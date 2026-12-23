@@ -13,7 +13,10 @@
 //! * **A stake stands behind a staker**, itself unless it names another, whose signature on a certificate counts for all that is behind it
 //!   ([`crate::finality`]). What that is, and was when each of the last epochs began, is in that staker's own account. All of it together is never more than the
 //!   table's total (Lean `Certify.weights_within_total`).
-//! * **A staker loses its bond on its own signatures alone**: two blocks for one slot, two promises that cannot both be kept, a promise that L1 has seen
+//! * **Stake that stands behind a staker shares its conviction** for two statements of one number: all that stood behind it in the table by which they are certified is taken
+//!   with its own, or a staker with little of its own and much behind it could sign twice for little. Each staker's account says behind whom it stood when each of the last
+//!   epochs began ([`Stood`]), so the convicted account needs to say only of which tables ([`Staker::liable`]), and anybody has the rest taken ([`Staker::shares`]).
+//! * **Of its own a staker loses its bond on its own signatures alone**: two blocks for one slot, two promises that cannot both be kept, a promise that L1 has seen
 //!   broken, two statements of one number, a strip that is not the header's. To be away costs nothing (Lean `offline_or_ddosed_staker_never_slashed`): the next winner of a slot goes on.
 
 use crate::bridge_vault::{HISTORY, V_PLACES, V_STAKED, V_TABLE, V_VACANT, VAULT_LEN, settled_digest};
@@ -158,7 +161,10 @@ const SNAPSHOT: usize = 32 + 8;
 /// The last certified statement without its tag and instance, and the epoch whose table certifies the next ([`crate::finality`]).
 pub const V_FINAL: usize = V_SNAPSHOTS + SNAPSHOTS as usize * SNAPSHOT;
 pub const V_FINAL_EPOCH: usize = V_FINAL + 8 + 32 + 8 + 32;
-pub const VAULT_END: usize = V_FINAL_EPOCH + 8;
+/// When the next statement was last measured by the table of later days, for the last [`SNAPSHOTS`] such tables: one more than the number of the statement before, and the epoch,
+/// at `epoch % SNAPSHOTS` ([`crate::finality::anew`]).
+pub const V_RENEWED: usize = V_FINAL_EPOCH + 8;
+pub const VAULT_END: usize = V_RENEWED + 16 * SNAPSHOTS as usize;
 
 fn word(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(b[at..at + 8].try_into().expect("8 bytes"))
@@ -316,6 +322,16 @@ pub fn give_up_place(vault: &mut [u8], page: &mut [u8; PAGE_LEN], place: u32) {
 
 pub const STAKER_SEED: &[u8; 8] = b"SSQSTAKE";
 
+/// Behind whom a stake stood when an epoch began: that staker's key, its account's [`Staker::since`], and how much of the stake is not taken since.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stood {
+    pub to: Key,
+    pub since: u64,
+    pub stake: u64,
+}
+
+const STOOD: usize = 32 + 8 + 8;
+
 /// A staker's account.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Staker {
@@ -342,9 +358,16 @@ pub struct Staker {
     /// How many epochs have begun of which this account has the weight, and the weights of the last [`SNAPSHOTS`], as the vault has its tables.
     pub begun: u64,
     pub weights: [u64; SNAPSHOTS as usize],
+    /// The epoch in which it was convicted, and the tables, that of epoch `convicted_in - i` at bit `i`, by which it signed two statements of one number.
+    pub convicted_in: u64,
+    pub liable: u8,
+    /// How many epochs have begun of which this account says where its stake stood, and where it did for the last [`SNAPSHOTS`]. Only its owner changes that.
+    pub stood_begun: u64,
+    pub stood: [Stood; SNAPSHOTS as usize],
 }
 
-pub const STAKER_LEN: usize = 8 + 3 * 32 + 3 * 8 + 4 + 1 + 8 + 32 + 3 * 8 + 8 * SNAPSHOTS as usize;
+const S_STOOD: usize = 8 + 3 * 32 + 3 * 8 + 4 + 1 + 8 + 32 + 3 * 8 + 8 * SNAPSHOTS as usize + 8 + 1 + 8;
+pub const STAKER_LEN: usize = S_STOOD + STOOD * SNAPSHOTS as usize;
 
 impl Staker {
     pub fn to_bytes(&self) -> [u8; STAKER_LEN] {
@@ -364,6 +387,15 @@ impl Staker {
         put(&mut b, 181, &self.behind.to_le_bytes());
         put(&mut b, 189, &self.begun.to_le_bytes());
         put(&mut b, 197, &crate::ledger_run::bytes(&self.weights));
+        put(&mut b, 229, &self.convicted_in.to_le_bytes());
+        b[237] = self.liable;
+        put(&mut b, 238, &self.stood_begun.to_le_bytes());
+        for (i, s) in self.stood.iter().enumerate() {
+            let at = S_STOOD + STOOD * i;
+            put(&mut b, at, &s.to);
+            put(&mut b, at + 32, &s.since.to_le_bytes());
+            put(&mut b, at + 40, &s.stake.to_le_bytes());
+        }
         b
     }
 
@@ -385,12 +417,20 @@ impl Staker {
             behind: word(b, 181),
             begun: word(b, 189),
             weights: dg(b, 197),
+            convicted_in: word(b, 229),
+            liable: b[237],
+            stood_begun: word(b, 238),
+            stood: core::array::from_fn(|i| {
+                let at = S_STOOD + STOOD * i;
+                Stood { to: key(at), since: word(b, at + 32), stake: word(b, at + 40) }
+            }),
         })
     }
 
     /// A new account, at the slot `now` of L1 and `at` of the ledger: it had no weight when the epochs before began.
     pub fn new(key: Key, place: u32, now: u64, at: Option<u64>) -> Self {
-        Staker { key, place, since: now, to: key, to_since: now, begun: at.map_or(0, |s| epoch_of(s) + 1), ..Staker::default() }
+        let begun = at.map_or(0, |s| epoch_of(s) + 1);
+        Staker { key, place, since: now, to: key, to_since: now, begun, stood_begun: begun, ..Staker::default() }
     }
 
     /// What its signature counts for: the stake behind it, while it has a stake of its own to lose.
@@ -422,6 +462,77 @@ impl Staker {
     /// Whether the stake of `s` is counted behind this one. It is not when this one left since, came back or was convicted: until it is moved it counts for nobody.
     pub fn holds(&self, s: &Staker) -> bool {
         !self.convicted && (self.key, self.since) == (s.to, s.to_since)
+    }
+
+    // What a stake owes for whom it stands behind.
+
+    /// Where its stake stands now.
+    fn stands(&self) -> Stood {
+        Stood { to: self.to, since: self.to_since, stake: self.bonded }
+    }
+
+    /// Say where its stake stood for the epochs that began since it last changed: before its owner changes it, and after nothing is owed for what this forgets.
+    pub fn begin_standing(&mut self, now: Option<u64>) {
+        let Some(now) = now else { return };
+        let next = epoch_of(now) + 1;
+        for e in self.stood_begun.max(next.saturating_sub(SNAPSHOTS))..next {
+            self.stood[(e % SNAPSHOTS) as usize] = self.stands();
+        }
+        self.stood_begun = self.stood_begun.max(next);
+    }
+
+    /// Where its stake stood when epoch `epoch` began, as far back as the account says.
+    pub fn stood_at(&self, epoch: u64) -> Option<Stood> {
+        if epoch >= self.stood_begun {
+            Some(self.stands())
+        } else {
+            (self.stood_begun - epoch <= SNAPSHOTS).then(|| self.stood[(epoch % SNAPSHOTS) as usize])
+        }
+    }
+
+    /// The other stakers it stood behind with something, each with its account's `since`, that it may owe for. The same one may come twice.
+    pub fn stood_behind(&self) -> impl Iterator<Item = Stood> + '_ {
+        core::iter::once(self.stands()).chain(self.stood).filter(|s| s.stake != 0 && s.to != self.key)
+    }
+
+    /// Whether the table of `epoch` is one by which it was found to have signed twice.
+    pub fn liable_for(&self, epoch: u64) -> bool {
+        self.convicted && self.convicted_in.checked_sub(epoch).is_some_and(|i| i < SNAPSHOTS && self.liable >> i & 1 == 1)
+    }
+
+    /// Note that it signed two statements by the table of `epoch`, after its conviction is noted. `None` when that is known, or when it had no weight in that table.
+    pub fn find_liable(&mut self, epoch: u64) -> Option<()> {
+        let i = self.convicted_in.checked_sub(epoch).filter(|i| *i < SNAPSHOTS)?;
+        (!self.liable_for(epoch) && self.weights[(epoch % SNAPSHOTS) as usize] != 0).then_some(())?;
+        self.liable |= 1 << i;
+        Some(())
+    }
+
+    /// Convict it, in the slot `now` of the ledger. Its weights stay as they were when the epochs began up to then.
+    pub fn convict(&mut self, now: Option<u64>) {
+        self.begin_epochs(now);
+        (self.convicted, self.convicted_in) = (true, now.map_or(0, epoch_of));
+        (self.bonded, self.unbonding) = (0, 0);
+    }
+
+    /// What this stake owes for `holder`: the most that stood behind it in one of the tables it is liable for.
+    pub fn owes(&self, holder: &Staker) -> u64 {
+        let of = |e: u64| self.stood_at(e).filter(|s| holder.liable_for(e) && holder.key != self.key && (s.to, s.since) == (holder.key, holder.since));
+        let most = (0..SNAPSHOTS).filter_map(|i| of(holder.convicted_in.checked_sub(i)?)).map(|s| s.stake).max();
+        most.unwrap_or(0).min(self.bonded.saturating_add(self.unbonding))
+    }
+
+    /// Take what it owes for `holder`, at the slot `now` of L1, from what is in the table first; what is left stays at risk until `until`. The stake that stood elsewhere, or then, is the same
+    /// stake: that much less is owed for it. The amount.
+    pub fn shares(&mut self, holder: &Staker, until: u64) -> Option<u64> {
+        let owed = Some(self.owes(holder)).filter(|n| *n != 0)?;
+        self.stood.iter_mut().for_each(|s| s.stake = s.stake.saturating_sub(owed));
+        let from_table = owed.min(self.bonded);
+        if from_table != 0 {
+            self.release = self.release.max(until);
+        }
+        (self.bonded, self.unbonding) = (self.bonded - from_table, self.unbonding - (owed - from_table));
+        Some(owed)
     }
 
     /// Change what stands behind it by one stake, from `was` to `is`.
@@ -827,6 +938,114 @@ mod tests {
         assert!(behind_another > 500 && lost > 50 && again > 50, "{behind_another} {lost} {again}");
     }
 
+    /// Whoever stood behind a staker in a table by which that one signed twice loses what stood there, once, and nobody else anything; whatever was staked, taken out or moved in between, and
+    /// however late it is collected (Lean `share_takes_it_all`, `offline_or_ddosed_staker_never_slashed`).
+    #[test]
+    fn stakes_share_a_conviction() {
+        const N: usize = 7;
+        const WINDOW_: u64 = EPOCH_SLOTS - 1;
+        let mut d = Draw(33);
+        let (mut found, mut late, mut twice, mut spared) = (0, 0, 0, 0);
+        for _ in 0..1_000 {
+            let mut all: [Staker; N] = core::array::from_fn(|i| Staker::new([i as u8; 32], i as u32, 0, None));
+            // By the definition: where each stood at the beginning of each epoch, less what was taken since; which are liable; what each lost, and was paid.
+            let mut starts: Vec<[(usize, u64); N]> = vec![];
+            let mut liable: Vec<(usize, u64)> = vec![];
+            let (mut put_in, mut paid, mut lost) = ([0u64; N], [0u64; N], [0u64; N]);
+            let mut now = 0;
+            let out = |now: u64| released_after(0, 1, WINDOW_, now);
+            for _ in 0..60 {
+                now += 1 + if d.below(3) == 0 { d.below(EPOCH_SLOTS) } else { d.below(500) };
+                while starts.len() as u64 <= epoch_of(now) {
+                    starts.push(core::array::from_fn(|i| (all[i].to[0] as usize, all[i].bonded)));
+                }
+                let (at, i) = (Some(now), d.below(N as u64) as usize);
+                if d.below(6) == 0 {
+                    // A staker is found to have signed twice by some table that evidence may still be of.
+                    let e = d.below(starts.len() as u64);
+                    if now <= crate::finality::liable_until(0, 1, WINDOW_, e) {
+                        let took = all[i].bonded + all[i].unbonding;
+                        if !all[i].convicted {
+                            lost[i] += took;
+                            let (to, was) = (all[i].to[0] as usize, all[i].bonded);
+                            if to != i && !all[to].convicted {
+                                all[to].begin_epochs(at);
+                                all[to].stand(was, 0).unwrap();
+                            } else if to == i {
+                                all[i].begin_epochs(at);
+                                all[i].stand(was, 0).unwrap();
+                            }
+                            all[i].convict(at);
+                        }
+                        if e <= all[i].convicted_in && all[i].find_liable(e).is_some() {
+                            twice += u32::from(liable.iter().any(|x| x.0 == i));
+                            liable.push((i, e));
+                            found += 1;
+                        }
+                    }
+                    continue;
+                }
+                let owes = |all: &[Staker; N], i: usize| all.iter().map(|h| all[i].owes(h)).max().unwrap();
+                // The definition: the most that stood in one liable table and is still to be taken.
+                let due = liable.iter().filter(|(h, e)| *h != i && starts[*e as usize][i].0 == *h && !all[i].convicted).map(|(_, e)| starts[*e as usize][i].1).max().unwrap_or(0);
+                assert_eq!(owes(&all, i), due, "what stood there is still there, all of it");
+                if due > 0 {
+                    // Nothing else can be done with it before it is taken.
+                    let h = (0..N).find(|h| all[i].owes(&all[*h]) > 0).unwrap();
+                    let (holder, was) = (all[h], all[i].bonded);
+                    let took = all[i].shares(&holder, out(now)).unwrap();
+                    late += u32::from(now > crate::finality::liable_until(0, 1, WINDOW_, holder.convicted_in));
+                    let (to, is) = (all[i].to[0] as usize, all[i].bonded);
+                    if !all[to].convicted {
+                        all[to].begin_epochs(at);
+                        all[to].stand(was, is).unwrap();
+                    }
+                    lost[i] += took;
+                    starts.iter_mut().for_each(|s| s[i].1 = s[i].1.saturating_sub(took));
+                    continue;
+                }
+                if all[i].convicted {
+                    continue;
+                }
+                if all[i].unbonding > 0 && now > all[i].release {
+                    paid[i] += core::mem::take(&mut all[i].unbonding);
+                    continue;
+                }
+                let to = if d.below(3) == 0 { i } else { d.below(N as u64) as usize };
+                let to = if all[to].convicted { i } else { to };
+                let (old, was) = (all[i].to[0] as usize, all[i].bonded);
+                all[i].begin_standing(at);
+                if !all[old].convicted {
+                    all[old].begin_epochs(at);
+                    all[old].stand(was, 0).unwrap();
+                }
+                // The weight says that it has a stake: written before that changes.
+                all[i].begin_epochs(at);
+                if d.below(3) == 0 && was > 0 {
+                    let n = 1 + d.below(was);
+                    (all[i].bonded, all[i].unbonding, all[i].release) = (was - n, all[i].unbonding + n, out(now));
+                } else {
+                    let n = 1 + d.below(100);
+                    all[i].bonded += n;
+                    put_in[i] += n;
+                }
+                let is = all[i].bonded;
+                let since = all[to].since;
+                (all[i].to, all[i].to_since) = ([to as u8; 32], since);
+                all[to].begin_epochs(at);
+                all[to].stand(0, is).unwrap();
+            }
+            for i in 0..N {
+                assert_eq!(all[i].bonded + all[i].unbonding + paid[i] + lost[i], put_in[i]);
+                if !all[i].convicted && !liable.iter().any(|(h, e)| starts[*e as usize][i].0 == *h) {
+                    assert_eq!(lost[i], 0, "it stood behind nobody that signed twice");
+                    spared += 1;
+                }
+            }
+        }
+        assert!(found > 300 && late > 20 && twice > 5 && spared > 300, "{found} {late} {twice} {spared}");
+    }
+
     /// Before the genesis nothing is drawn; after it a stake is drawn with until the end of the next epoch.
     #[test]
     fn at_risk_while_drawn() {
@@ -847,7 +1066,8 @@ mod tests {
     fn statements_and_stakers() {
         let s = Staker {
             key: [1; 32], vrf: [2; 4], payout: [3; 32], bonded: 4, unbonding: 5, release: 6, place: 7, convicted: true,
-            since: 8, to: [9; 32], to_since: 10, behind: 11, begun: 12, weights: [13, 14, 15, 16],
+            since: 8, to: [9; 32], to_since: 10, behind: 11, begun: 12, weights: [13, 14, 15, 16], convicted_in: 17, liable: 9, stood_begun: 18,
+            stood: core::array::from_fn(|i| Stood { to: [i as u8; 32], since: 19 + i as u64, stake: 29 + i as u64 }),
         };
         assert_eq!(Staker::from_bytes(&s.to_bytes()), Some(s));
         let b = Block { instance: [1; 32], slot: 2, digest: [3; 32] };

@@ -346,8 +346,8 @@ fn what_a_staker_signed_costs_it_its_bond() {
         (s.to_bytes().to_vec(), k[3].sign(&s.to_bytes()).to_bytes())
     };
     let opening = [rows[2], rows[3], left];
-    assert!(bad_state(p.l.convict(&at(&k[3]), &[strip(rows[2])], &k[3], &opening)), "a strip that is the header's");
-    assert!(bad_state(p.l.convict(&at(&k[3]), &[strip(rows[1])], &k[3], &[rows[0], rows[3], left])), "shown by nothing");
+    assert!(bad_state(p.l.convict(&at(&k[3]), &[strip(rows[2])], &k[3], opening.as_flattened())), "a strip that is the header's");
+    assert!(bad_state(p.l.convict(&at(&k[3]), &[strip(rows[1])], &k[3], [rows[0], rows[3], left].as_flattened())), "shown by nothing");
 
     let cases: [(&str, usize, Vec<_>, Vec<_>); 4] = [
         ("two blocks for a slot", 0, vec![block(0, 5, 1), block(0, 5, 2)], vec![]),
@@ -358,7 +358,7 @@ fn what_a_staker_signed_costs_it_its_bond() {
     let (mut supply, mut found) = (SUPPLY, 0);
     for (what, i, said, shown) in &cases {
         let others: Vec<_> = (0..4).filter(|j| j != i).map(|j| p.of(j)).collect();
-        let done = p.l.convict(&at(&k[*i]), said, &k[*i], shown).unwrap();
+        let done = p.l.convict(&at(&k[*i]), said, &k[*i], shown.as_flattened()).unwrap();
         println!("{what}: {} units", done.compute_units_consumed);
         (supply, found) = (supply - 1_800, found + 200);
         assert_eq!((p.l.dregg(DREGG), p.l.dregg(token_account(FINDER_TOKENS))), (supply, found), "{what}");
@@ -367,7 +367,7 @@ fn what_a_staker_signed_costs_it_its_bond() {
         assert!(s.convicted && s.at_risk() == Some(0));
         p.sound();
         // Once, and it stakes no more with that key: what it signed stays evidence.
-        assert!(bad_state(p.l.convict(&at(&k[*i]), said, &k[*i], shown)));
+        assert!(bad_state(p.l.convict(&at(&k[*i]), said, &k[*i], shown.as_flattened())));
         assert!(denied(p.stake(*i, 2_000)));
         assert!(bad_state(p.unstake(*i, 1)) && bad_state(p.release(*i)));
     }
@@ -556,21 +556,33 @@ fn a_certificate_is_by_the_table_before() {
     assert_eq!((p.last(), finality::table_epoch(&p.vault())), (one, 2));
     assert!(bad_state(p.anew()) && denied(p.certify(&two, &[0])));
     p.certify(&two, &[1]).unwrap();
-    assert_eq!(finality::table_epoch(&p.vault()), 1);
+    assert_eq!((finality::certified_with(&two), finality::table_epoch(&p.vault())), (1, 2), "the later of the two goes on");
     let three = two.then(&H, 3 * EPOCH_SLOTS, [3; 32]).unwrap();
     p.certify(&three, &[1]).unwrap();
 }
 
-/// Two statements of one number take the bond of who signed them and nobody else's; and who stands behind a staker that is convicted, or has left, waits for nothing
-/// (Lean `slash_takes_its_own`, `Certify.nobody_is_held`).
+/// The staker `i` signed two statements after `before`, by the table of `epoch`: what is shown beside the signatures.
+fn after(before: &Final, epoch: u64) -> Vec<u8> {
+    [&before.to_bytes()[..], &epoch.to_le_bytes()].concat()
+}
+
+/// Two statements of one number take the bond of who signed them, and what stood behind it in the table it signed by. Nobody else loses anything: not who stood there before, or came later
+/// (Lean `slash_takes_its_own`, `share_takes_it_all`, `offline_or_ddosed_staker_never_slashed`).
 #[test]
 fn two_statements_of_a_number() {
-    let mut p = People::certifying(4);
+    let mut p = People::certifying(6);
     for i in [0, 1, 3] {
         p.stake(i, 2_000).unwrap();
     }
+    // 2 stands behind 0 when the ledger begins, 4 does not any more, 5 not yet.
     p.back(2, 4_000, 0).unwrap();
+    p.back(4, 1_000, 0).unwrap();
+    p.back(4, 0, 1).unwrap();
     p.l.warp(BEFORE + 3);
+    p.back(5, 1_500, 0).unwrap();
+    // Neither moving nor taking out helps 2.
+    p.back(2, 0, 3).unwrap();
+    p.unstake(2, 1_000).unwrap();
     let k = p.who.clone();
     let g = p.last();
     let sign = |i: usize, f: Final| (f.to_bytes().to_vec(), k[i].sign(&f.to_bytes()).to_bytes());
@@ -579,20 +591,117 @@ fn two_statements_of_a_number() {
     let who = at(&k[0]);
     // What a staker on the rules signs: one statement a number, however often.
     for said in [vec![sign(0, f), sign(0, f)], vec![sign(0, f), sign(0, next)]] {
-        assert!(bad_state(p.l.convict(&who, &said, &k[0], &[])));
+        assert!(bad_state(p.l.convict(&who, &said, &k[0], &[])) && bad_state(p.l.convict(&who, &said, &k[0], &after(&g, 0))));
     }
     assert!(denied(p.l.convict(&who, &[sign(0, f), sign(0, Final { instance: [9; 32], ..other })], &k[0], &[])));
     assert!(denied(p.l.convict(&who, &[sign(1, f), sign(1, other)], &k[1], &[])));
 
-    let others: Vec<_> = (1..4).map(|i| p.of(i)).collect();
-    println!("two statements of a number: {} units", p.l.convict(&who, &[sign(0, f), sign(0, other)], &k[0], &[]).unwrap().compute_units_consumed);
+    // 0 is convicted of less first, by a friend. That takes its own, and spares nobody.
+    let said = [sign(0, f), sign(0, other)];
+    let others: Vec<_> = (1..6).map(|i| p.of(i)).collect();
+    println!("two statements of a number: {} units", p.l.convict(&who, &said, &k[0], &[]).unwrap().compute_units_consumed);
     assert_eq!((p.l.dregg(DREGG), p.l.dregg(token_account(FINDER_TOKENS))), (SUPPLY - 1_800, 200));
-    assert_eq!((1..4).map(|i| p.of(i)).collect::<Vec<_>>(), others);
+    assert_eq!((1..6).map(|i| p.of(i)).collect::<Vec<_>>(), others);
     assert!(p.of(0).unwrap().convicted && p.of(0).unwrap().weight_at(0) == Some(0));
-    // It had 6,000 of 11,000 behind it. They count for nothing now.
-    assert!(denied(p.certify(&f, &[0, 1, 3])));
+    assert!(denied(p.certify(&f, &[0, 1, 3])), "what stood behind it counts for nothing");
+    assert!(bad_state(p.l.share(&at(&k[2]), &who)), "by no table so far");
+    // By a table that does not measure what follows the genesis, or with another statement before, or two that do not follow it.
+    assert!(bad_state(p.l.convict(&who, &said, &k[0], &[])));
+    assert!(bad_state(p.l.convict(&who, &said, &k[0], &after(&g, 1))) && bad_state(p.l.convict(&who, &said, &k[0], &after(&f, 0))));
+    let apart = [sign(0, f), sign(0, Final { before: [7; 32], ..other })];
+    assert!(bad_state(p.l.convict(&who, &apart, &k[0], &after(&g, 0))));
+    println!("by which table: {} units", p.l.convict(&who, &said, &k[0], &after(&g, 0)).unwrap().compute_units_consumed);
+    assert!(bad_state(p.l.convict(&who, &said, &k[0], &after(&g, 0))), "once");
+    assert_eq!((p.l.dregg(DREGG), (1..6).map(|i| p.of(i)).collect::<Vec<_>>()), (SUPPLY - 1_800, others));
 
-    // 2 stood behind it: it adds, takes out and moves, and may not name the convicted one again.
+    // 2 cannot do anything with its stake before, nor hide whom it stood behind.
+    assert!(bad_state(p.unstake(2, 500)) && bad_state(p.back(2, 100, 1)));
+    let hidden = {
+        let (me, key) = (at(&k[2]), pair(&k[2]));
+        let mut a = vec![AccountMeta::new(me, true), rw(p.l.vault), rw(p.l.staker(&me)), rw(p.l.holder(&me))];
+        a.extend(p.l.pages(p.l.place_of(&me)));
+        let ix = p.l.ix(a, [&[l1::STAKER_UNBOND][..], &500u64.to_le_bytes()].concat());
+        error_of(p.l.send_by(&key, &[ix]))
+    };
+    assert!(hidden.contains("InvalidInstructionData"));
+    // Whoever did not stand there then owes nothing, and goes on with its stake.
+    for i in [1, 3, 4, 5] {
+        assert!(bad_state(p.l.share(&at(&k[i]), &who)), "{i}");
+    }
+    let spared = [1, 4, 5].map(|i| p.of(i));
+    println!("a share of a conviction: {} units", p.l.share(&at(&k[2]), &who).unwrap().compute_units_consumed);
+    assert_eq!((p.l.dregg(DREGG), p.l.dregg(token_account(FINDER_TOKENS))), (SUPPLY - 1_800 - 3_600, 200 + 400));
+    assert_eq!([1, 4, 5].map(|i| p.of(i)), spared);
+    assert_eq!((p.of(2).unwrap().at_risk(), p.of(3).unwrap().weight(), p.sound().total), (Some(0), 2_000, BOND + 2_000 + 2_000 + 1_000 + 1_500));
+    assert!(bad_state(p.l.share(&at(&k[2]), &who)), "once");
+    p.unstake(5, 600).unwrap_err();
+    p.unstake(5, 1_500).unwrap();
+    p.back(4, 100, 3).unwrap();
+    // 2 may stake again, or have its account closed when its time is over.
+    p.back(2, 1_200, 1).unwrap();
+    p.unstake(2, 1_200).unwrap();
+    assert!(bad_state(p.release(2)));
+    p.l.warp(OUT + EPOCH_SLOTS);
+    p.release(2).unwrap();
+    p.release(5).unwrap();
+    assert_eq!((p.l.dregg(purse(&k[2])), p.l.dregg(purse(&k[5])), p.of(2)), (HAS - 4_000, HAS, None));
+    p.sound();
+}
+
+/// A table has its time: evidence by it shares a conviction for the window after the last certificate it could be used for, and then what stood behind takes no part in it. The table that was taken up later
+/// has its own (Lean `slashable_while_certifying`).
+#[test]
+fn a_conviction_is_shared_in_time() {
+    let mut p = People::certifying(4);
+    p.stake(0, 2_000).unwrap();
+    p.stake(1, 1_000).unwrap();
+    p.back(2, 4_000, 0).unwrap();
+    p.l.warp(BEFORE + 1);
+    p.back(3, 3_000, 0).unwrap();
+    let genesis = p.l.vault_u64(l1::V_GENESIS);
+    // 2 leaves 0 right after the table was taken down.
+    p.back(2, 0, 1).unwrap();
+    p.l.warp(genesis + 3 * EPOCH_SLOTS - p.l.now());
+    p.anew().unwrap();
+    let (g, k) = (p.last(), p.who.clone());
+    let sign = |f: Final| (f.to_bytes().to_vec(), k[0].sign(&f.to_bytes()).to_bytes());
+    let said = [sign(g.then(&H, 1, [1; 32]).unwrap()), sign(g.then(&H, 2, [2; 32]).unwrap())];
+    let who = at(&k[0]);
+    let last = finality::liable_until(genesis, 1, UNBOND_WINDOW, 0);
+    assert_eq!(last, genesis + 3 * EPOCH_SLOTS + UNBOND_WINDOW);
+    p.l.warp(last + 1 - p.l.now());
+    assert!(bad_state(p.l.convict(&who, &said, &k[0], &after(&g, 0))), "a slot too late");
+    p.l.convict(&who, &said, &k[0], &after(&g, 2)).unwrap();
+    assert!(bad_state(p.l.share(&at(&k[2]), &who)), "it stood there by the first table alone");
+    p.unstake(2, 4_000).unwrap();
+    // 3 was there by the second, and stays to be found however late.
+    p.l.warp(9 * EPOCH_SLOTS);
+    assert!(bad_state(p.unstake(3, 3_000)));
+    p.l.share(&at(&k[3]), &who).unwrap();
+    assert_eq!(p.l.dregg(DREGG), SUPPLY - 9 * (2_000 + 3_000) / 10);
+    // Nothing is left of its stake: its account closes after its time.
+    assert!(bad_state(p.release(3)));
+    p.l.warp(OUT + EPOCH_SLOTS);
+    p.release(3).unwrap();
+    p.release(2).unwrap();
+    assert_eq!((p.of(3), p.l.dregg(purse(&k[3])), p.l.dregg(purse(&k[2]))), (None, HAS - 3_000, HAS));
+    assert_eq!(p.sound().total, BOND + 1_000);
+}
+
+/// Who stands behind a staker that is convicted, or has left, waits for nothing (Lean `Certify.nobody_is_held`).
+#[test]
+fn nobody_is_held_by_whom_it_stands_behind() {
+    let mut p = People::certifying(4);
+    for i in [0, 1, 3] {
+        p.stake(i, 2_000).unwrap();
+    }
+    p.l.warp(BEFORE + 3);
+    p.back(2, 4_000, 0).unwrap();
+    let k = p.who.clone();
+    let (f, other) = (p.last().then(&H, 1, [1; 32]).unwrap(), p.last().then(&H, 2, [2; 32]).unwrap());
+    let sign = |f: Final| (f.to_bytes().to_vec(), k[0].sign(&f.to_bytes()).to_bytes());
+    p.l.convict(&at(&k[0]), &[sign(f), sign(other)], &k[0], &after(&p.last(), 0)).unwrap();
+    // 2 adds, takes out and moves, and may not name the convicted one again.
     assert!(denied(p.back(2, 100, 0)));
     p.unstake(2, 1_000).unwrap();
     p.back(2, 500, 1).unwrap();

@@ -10,7 +10,7 @@ use crate::{
     claim_run::{Reader, Refused},
     keccak::{Digest, SolKeccak256 as H},
     ledger_run::{self, CALL, Counters, Crossing, Dg, RUN_LEN, RUN_SEED, Run, VALUE, ZERO, carried},
-    samasika::{MAX_SLOT_LEN, V_DENSITY, V_TIP, begin, density, slot_at, tip},
+    samasika::{EPOCH_SLOTS, MAX_SLOT_LEN, V_DENSITY, V_TIP, begin, density, slot_at, tip},
     sealed::SEALED,
     wind_out::{self, Escape, WENT, Went},
 };
@@ -151,7 +151,8 @@ fn open(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     // The ledger's clock is L1's. It may begin later, so that the first epoch is drawn with those who staked until then.
     let (now, genesis, len) = (Clock::get()?.slot, rd_u64(rest, 72 + MEMPOOL), rd_u64(rest, 80 + MEMPOOL));
     let genesis = if genesis == 0 { now } else { genesis };
-    if !(1..=MAX_SLOT_LEN).contains(&len) || !(now..=now.saturating_add(MAX_WIND_SLOTS)).contains(&genesis) {
+    // An account says behind whom a stake stood for four epochs, so what it may owe for that has to be known by then ([`finality::liable_until`]).
+    if unbond >= EPOCH_SLOTS * len.min(MAX_SLOT_LEN) || !(1..=MAX_SLOT_LEN).contains(&len) || !(now..=now.saturating_add(MAX_WIND_SLOTS)).contains(&genesis) {
         return Err(BAD);
     }
     // A vault of entries alone settles on proofs, so it names what they are of.

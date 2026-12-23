@@ -709,6 +709,11 @@ impl<R: L1Rpc> VaultClient<R> {
         std::array::from_fn(|l| rw(self.pda(&[samasika::PAGE_SEED, &self.vault_address, &[l as u8], &samasika::page_of(place, l).to_le_bytes()])))
     }
 
+    /// The accounts of those `s` stood behind in the last epochs: what moves its stake shows that it owes nothing for them.
+    fn stood_behind(&self, s: &Staker) -> Vec<AccountMeta> {
+        s.stood_behind().map(|b| ro(self.staker_address(&b.to))).collect()
+    }
+
     /// What the vault has of a staker.
     pub fn staker(&self, staker: &Address) -> Result<Option<Staker>, String> {
         let of = |a: L1Account| Staker::from_bytes(&a.data).filter(|_| a.owner == self.program_id).ok_or("an account that is no staker's");
@@ -746,7 +751,9 @@ impl<R: L1Rpc> VaultClient<R> {
                 None => samasika::next_place(&self.vault_data()?).ok_or_else(|| "the table of stakes is full".into()),
             }
         };
-        let left = self.staker(&me)?.map_or(me, |s| s.to);
+        let was = self.staker(&me)?;
+        let left = was.map_or(me, |s| s.to);
+        let stood = was.map_or(vec![], |s| self.stood_behind(&s));
         let mut at = place()?;
         loop {
             let tokens = self.operator_tokens;
@@ -755,6 +762,7 @@ impl<R: L1Rpc> VaultClient<R> {
             accounts.extend(holders);
             accounts.extend([rw(tokens), ro(tokens), rw(self.bond_account), ro(TOKEN), ro(SYSTEM)]);
             accounts.extend(self.pages(at));
+            accounts.extend(stood.iter().cloned());
             match self.send(&[self.ix(accounts, data.clone())], &[key], CALL_UNITS) {
                 Ok(units) => return Ok(units),
                 Err(e) => {
@@ -805,6 +813,7 @@ impl<R: L1Rpc> VaultClient<R> {
         let s = self.staker(&me)?.ok_or("no stake")?;
         let mut accounts = vec![signer(key), rw(self.vault()), rw(self.staker_address(&me)), rw(self.staker_address(&s.to))];
         accounts.extend(self.pages(s.place));
+        accounts.extend(self.stood_behind(&s));
         self.send(&[self.ix(accounts, [&[vault::STAKER_UNBOND][..], &amount.to_le_bytes()].concat())], &[key], CALL_UNITS)
     }
 
@@ -813,8 +822,18 @@ impl<R: L1Rpc> VaultClient<R> {
         let s = self.staker(staker)?.ok_or("no stake")?;
         let [leaves, ..] = self.pages(s.place);
         let (who, to) = (Pubkey::new_from_array(*staker), Pubkey::new_from_array(s.payout));
-        let accounts = vec![rw(who), rw(self.vault()), rw(self.staker_address(staker)), rw(to), rw(self.bond_account), ro(TOKEN), leaves];
+        let mut accounts = vec![rw(who), rw(self.vault()), rw(self.staker_address(staker)), rw(to), rw(self.bond_account), ro(TOKEN), leaves];
+        accounts.extend(self.stood_behind(&s));
         self.send(&[self.ix(accounts, vec![vault::STAKER_RELEASE])], &[self.payer()?], CALL_UNITS)
+    }
+
+    /// Take from a stake what it shares of the conviction of `guilty`, behind whom it stood in a table by which that one signed twice: anybody may, and has a tenth.
+    pub fn share_conviction(&self, staker: &Address, guilty: &Address) -> Result<u64, String> {
+        let s = self.staker(staker)?.ok_or("no stake")?;
+        let of = |k: &Address| rw(self.staker_address(k));
+        let mut accounts = vec![rw(self.vault()), of(staker), of(guilty), of(&s.to), rw(self.bond_account), rw(self.mint), rw(self.finder_tokens), ro(TOKEN)];
+        accounts.extend(self.pages(s.place));
+        self.send(&[self.ix(accounts, vec![vault::STAKER_SHARE])], &[self.payer()?], CALL_UNITS)
     }
 
     fn ix(&self, accounts: Vec<AccountMeta>, data: Vec<u8>) -> Instruction {

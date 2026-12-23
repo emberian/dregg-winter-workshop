@@ -14,13 +14,11 @@ The rules by which L1 takes the statements of `Finality` (`solana-squared-sbf`, 
   of an epoch is what there was when it began, so a certificate is measured against one table (`tableAt`). `takes_is_certified`: signatures that L1 counts to
   more than two thirds are a `Finality.Table.Quorum` of it.
 * **While it can be taken.** L1 takes certificates by the table of epoch `e` until epoch `e + 3` begins. `slashable_while_certifying`: a stake that left that table is there for the vault's window after
-  that. `stake_of_a_table_stays`: whatever its owner did since, all it had in the table is at risk until then, or was taken; `evidence_takes_it`: so two statements of one number, shown in
-  that time, take as much. `tooth_a_kept_table_is_too_old`: the vault has tables for longer than that, and a certificate by one of those can be signed by stake
+  that. `evidence_takes_it`: so two statements of one number, shown in that time, take all that stood behind who signed them in that table, its own and others', whatever they did since. `conflict_costs_a_third`: two
+  certificates after one statement by one table have more than a third of all its stake behind those who signed both, so that is what they cost. `tooth_a_kept_table_is_too_old`: the vault has tables for longer than that, and a certificate by one of those can be signed by stake
   that was paid back.
 * `settles_as_certified`: the digests certified ahead and those of settled batches share places, and each batch that settled is the one certified for its number.
 * `one_statement_a_number_is_no_fault`: a staker on the rules of `Finality.Net.Ruled` is honest to the judge.
-
-What a conviction takes is the signer's own stake, not what others have behind it.
 -/
 
 namespace PanZk.Zkvm.Samasika.Certify
@@ -396,87 +394,80 @@ theorem slashable_while_certifying (R : Rules) {now e : Nat} (had : begins R e �
   simp only [Rules.releasedAfter, ite_eq_left begun, until_, begins]
   omega
 
-theorem Run.forward {R : Rules} {E : Sight} {t u : Nat} {ops : List Op} {v w : Vault} (r : Run R E t v ops u w) : t ≤ u := by
-  induction r with
-  | stay => exact Nat.le_refl _
-  | wait h _ ih => exact Nat.le_trans h ih
-  | act _ _ ih => exact ih
+/-- **Two statements of one number take all that stood behind who signed them.** `v` is any vault that an opening leads to, `h` a staker whose signatures are on both, by the table of epoch `e`, and the
+evidence comes before the window after the last certificate by that table is over. Whoever sends it, `h` is convicted; it is found liable for that table; and from each staker `k` whose stake stood behind it then,
+and who was not convicted itself, all that stood there is taken. `k` can have moved it or be on its way out: it is there. -/
+theorem evidence_takes_it {R : Rules} {E : Sight} {t u h k e : Nat} {ops : List Op} {v : Vault} (r : Run R E t .opened ops u v) {f₁ f₂ : FinalBlock}
+    (s₁ : E.verify h (.final f₁) = true) (s₂ : E.verify h (.final f₂) = true) (vault : f₁.instanceId = f₂.instanceId) (number : f₁.number = f₂.number) (two : f₁.name ≠ f₂.name)
+    (t₁ : E.table f₁ e = true) (t₂ : E.table f₂ e = true) (begun : e < R.begunAt u) (in_time : u ≤ R.deadline e) (convicted : (v.stake h).convicted = true ∨ 0 < (v.stake h).atRisk)
+    (stood : (v.standing k e).1 = h) (other : k ≠ h) (free : (v.stake k).convicted = false) (some_ : 0 < (v.standing k e).2) :
+    ∃ ops' w, Run R E u v ops' u w ∧ (w.stake h).convicted = true ∧ w.liable h e = true ∧ (w.stake k).atRisk + (v.standing k e).2 = (v.stake k).atRisk ∧
+      (w.burnt - v.burnt) + (w.bounties - v.bounties) = (v.standing k e).2 + (if (v.stake h).convicted = true then 0 else (v.stake h).atRisk) := by
+  have guilty : ∀ c, judge (E.verify h) E.stripOk c (.twoFinals f₁ f₂) = true := fun c => by simp [judge, s₁, s₂, vault, number, two]
+  -- Its own.
+  obtain ⟨ops₁, a, ra, ca, ka, sa, ba⟩ : ∃ ops₁ a, Run R E u v ops₁ u a ∧ (a.stake h).convicted = true ∧ a.stake k = v.stake k ∧ a.standing k = v.standing k ∧
+      (a.burnt - v.burnt) + (a.bounties - v.bounties) = (if (v.stake h).convicted = true then 0 else (v.stake h).atRisk) ∧ v.burnt ≤ a.burnt ∧ v.bounties ≤ a.bounties := by
+    cases c : (v.stake h).convicted
+    · obtain ⟨a, ha⟩ := the_guilty_is_convicted (R := R) (E := E) (now := u) (F := .twoFinals f₁ f₂) (convicted.resolve_left (by simp [c])) ((covered r).one h) (guilty _)
+      have x := slash_takes_its_own ha
+      have ne : (Op.slash h (.twoFinals f₁ f₂)).of ≠ some k := by simpa [Op.of] using fun e => other e.symm
+      refine ⟨_, a, .act ha .stay, x.2.1, (others_do_not_matter ha ne).1, (others_leave_standing ha ne).1, by simpa using x.2.2.2.2.1, ?_⟩
+      simp only [Vault.apply] at ha
+      split at ha <;> cases ha
+      exact ⟨Nat.le_add_right .., Nat.le_add_right ..⟩
+    · exact ⟨[], v, .stay, c, rfl, rfl, by simp, Nat.le_refl _, Nat.le_refl _⟩
+  -- For which table.
+  obtain ⟨ops₂, b, rb, cb, lb, kb, sb, bb⟩ : ∃ ops₂ b, Run R E u a ops₂ u b ∧ (b.stake h).convicted = true ∧ b.liable h e = true ∧ b.stake k = a.stake k ∧ b.standing k = a.standing k ∧
+      b.burnt = a.burnt ∧ b.bounties = a.bounties := by
+    rcases answers_for_each_table R E (now := u) (v := a) ca (guilty _) t₁ t₂ in_time begun with l | ⟨b, hb, l, same⟩
+    · exact ⟨[], a, .stay, ca, l, rfl, rfl, rfl, rfl⟩
+    · refine ⟨_, b, .act hb .stay, same ▸ ca, l, by rw [same], (others_leave_standing hb (by simp [Op.of])).1, ?_⟩
+      simp only [Vault.apply] at hb
+      split at hb <;> cases hb
+      exact ⟨rfl, rfl⟩
+  have rv := (r.append ra).append rb
+  -- And what stood there.
+  have at_ : b.standing k e = v.standing k e := by rw [sb, sa]
+  have free' : (b.stake k).convicted = false := by rw [kb, ka]; exact free
+  obtain ⟨w, hw⟩ := share_is_taken (sound rv) (covered rv) E (k := k) (e := e) begun (by rw [at_, stood]; exact lb) (by rw [at_, stood]; exact other.symm) free' (by rw [at_]; exact some_)
+  have x := share_takes_it_all (sound rv) hw
+  rw [at_, kb, ka] at x
+  have lw := liable_stays hw lb
+  have cw : (w.stake h).convicted = true := by rw [x.2.2.1 h other.symm]; exact cb
+  refine ⟨_, w, (ra.append rb).append (.act hw .stay), cw, lw, x.1, ?_⟩
+  have up : b.burnt ≤ w.burnt ∧ b.bounties ≤ w.bounties := by
+    simp only [Vault.apply] at hw
+    split at hw <;> cases hw
+    exact ⟨Nat.le_add_right .., Nat.le_add_right ..⟩
+  have := x.2.2.2.2.1
+  omega
 
-/-- Convicted, or `b` is still staked, or at risk to the slot `D` at least. -/
-def Held (D b : Nat) (s : Stake) : Prop := s.convicted = true ∨ b ≤ s.bonded ∨ (b ≤ s.atRisk ∧ D ≤ s.release)
-
-theorem held_step {R : Rules} {E : Sight} {now e b k : Nat} {v w : Vault} {op : Op} (h : v.apply R E now op = some w) (after_ : begins R e ≤ now)
-    (before : now ≤ until_ R e + R.window) (had : Held (until_ R e + R.window) b (v.stake k)) : Held (until_ R e + R.window) b (w.stake k) := by
-  by_cases hk : op.of = some k
-  · have rel := slashable_while_certifying R after_
-    cases op with
-    | settle _ _ => cases hk
-    | slash j F =>
-      cases (Option.some.inj hk : j = k)
-      simp only [Vault.apply] at h
-      split at h <;> cases h
-      exact .inl (by simp)
-    | bond j n =>
-      cases (Option.some.inj hk : j = k)
-      simp only [Vault.apply] at h
-      split at h <;> cases h
-      rcases had with c | c | c
-      · exact .inl (by simpa using c)
-      · exact .inr (.inl (by simp only [put_same]; omega))
-      · exact .inr (.inr (by simp only [put_same, Stake.atRisk] at c ⊢; omega))
-    | unbond j n =>
-      cases (Option.some.inj hk : j = k)
-      simp only [Vault.apply] at h
-      split at h
-      · next g =>
-        cases h
-        rcases had with c | c | c
-        · exact .inl (by simpa using c)
-        · exact .inr (.inr (by simp only [put_same, Stake.atRisk]; omega))
-        · exact .inr (.inr (by simp only [put_same, Stake.atRisk] at c ⊢; omega))
-      · cases h
-    | release j =>
-      cases (Option.some.inj hk : j = k)
-      simp only [Vault.apply] at h
-      split at h
-      · next g =>
-        cases h
-        rcases had with c | c | c
-        · exact .inl (by simpa using c)
-        · exact .inr (.inl (by simpa using c))
-        · omega
-      · cases h
-  · rw [(others_do_not_matter h hk).1]; exact had
-
-/-- **All that a staker had in the table is at risk until the evidence's time is over**, or was taken: whatever it, or anybody, did since the epoch of the table began. -/
-theorem stake_of_a_table_stays {R : Rules} {E : Sight} {t u e k : Nat} {ops : List Op} {v w : Vault} (r : Run R E t v ops u w) (after_ : begins R e ≤ t)
-    (before : u ≤ until_ R e + R.window) : (w.stake k).convicted = true ∨ (v.stake k).bonded ≤ (w.stake k).atRisk := by
-  have run : ∀ b, Held (until_ R e + R.window) b (v.stake k) → Held (until_ R e + R.window) b (w.stake k) := by
-    intro b
-    induction r with
-    | stay => exact id
-    | wait h _ ih => exact ih (Nat.le_trans after_ h) before
-    | act h r ih => exact fun had => ih after_ before (held_step h after_ (Nat.le_trans (Run.forward r) before) had)
-  rcases run _ (.inr (.inl (Nat.le_refl _))) with c | c | c
-  · exact .inl c
-  · exact .inr (by simp only [Stake.atRisk]; omega)
-  · exact .inr c.1
-
-/-- **Two statements of one number take it.** `v` is the vault when the table's epoch began, `w` when the evidence comes: in the window after the last certificate by that table, or before. If the
-staker was not convicted already, the vault takes the evidence from anybody, and burns and pays at least all the staker had in the table. -/
-theorem evidence_takes_it {R : Rules} {E : Sight} {t u e k : Nat} {ops : List Op} {v w : Vault} (r : Run R E t v ops u w) (after_ : begins R e ≤ t)
-    (before : u ≤ until_ R e + R.window) (covered : Covered v) (had : 0 < (v.stake k).bonded) (free : (w.stake k).convicted = false) {f₁ f₂ : FinalBlock}
-    (s₁ : E.verify k (.final f₁) = true) (s₂ : E.verify k (.final f₂) = true) (vault : f₁.instanceId = f₂.instanceId) (number : f₁.number = f₂.number)
-    (two : f₁.name ≠ f₂.name) : ∃ x, w.apply R E u (.slash k (.twoFinals f₁ f₂)) = some x ∧ (v.stake k).bonded ≤ (x.burnt - w.burnt) + (x.bounties - w.bounties) := by
-  have there := (stake_of_a_table_stays (k := k) r after_ before).resolve_left (by simp [free])
-  have cov : Covered w := by
-    clear there free s₁ s₂ had
-    induction r with
-    | stay => exact covered
-    | wait h _ ih => exact ih (Nat.le_trans after_ h) before covered
-    | act h _ ih => exact ih after_ before (covered_step h covered)
-  obtain ⟨x, hx⟩ := the_guilty_is_convicted (R := R) (E := E) (now := u) (F := .twoFinals f₁ f₂) (by omega) (cov.one k) (by simp [judge, s₁, s₂, vault, number, two])
-  exact ⟨x, hx, by have := slash_takes_its_own hx; omega⟩
+/-- **Two certificates that conflict cost more than a third of the stake.** Two statements after one, both of which L1's rule takes by one table: behind stakers who signed both stood more than a third of all the
+stake there was when the table's epoch began, by who owns it. `evidence_takes_it` takes that from each of them. -/
+theorem conflict_costs_a_third {l : List Nat} (nd : l.Nodup) (r : List (Nat × Move)) (on : ∀ c ∈ r, c.2.of ∈ l) (e : Nat) {key : Nat → Nat} {a b : List Nat}
+    (ha : ∀ i ∈ a, i ∈ l) (hb : ∀ i ∈ b, i ∈ l) (ta : Takes key (startOf r e) a) (tb : Takes key (startOf r e) b) :
+    (startOf r e).total < 3 * weight (startOf r e).bonded l fun k => decide ((startOf r e).to k ∈ a) && decide ((startOf r e).to k ∈ b) := by
+  have share := two_takes_share nd r on e ha hb ta tb
+  have s : Seats.Sound l (startOf r e) := was_has _ (Seats.sound_none l) (after_sound nd r _ (Seats.sound_none l) on) e
+  generalize startOf r e = S at share s ⊢
+  let both : Nat → Bool := fun i => decide (i ∈ a) && decide (i ∈ b)
+  have behind_ : weight S.weight l both ≤ weight (Finality.behind S.bonded l S.to) l both := by
+    generalize hm : Finality.behind S.bonded l S.to = m
+    clear share
+    have each : ∀ j, S.weight j ≤ m j := fun j => by
+      subst hm
+      unfold Seats.weight
+      split
+      · exact Nat.zero_le _
+      · next h => exact Nat.le_of_eq (s.behind_eq j (by simpa using fun g => h (.inl g)))
+    clear s hm on ha hb nd
+    induction l with
+    | nil => exact Nat.le_refl _
+    | cons j l ih => simp only [weight_cons]; have := each j; split <;> omega
+  rw [weight_behind S.bonded l S.to both l nd] at behind_
+  have fewer : weight S.bonded l (fun i => both (S.to i) && decide (S.to i ∈ l)) ≤ weight S.bonded l fun k => both (S.to k) :=
+    weight_mono S.bonded fun i _ h => by simp only [Bool.and_eq_true] at h; exact h.1
+  exact Nat.lt_of_lt_of_le share (Nat.mul_le_mul_left 3 (Nat.le_trans behind_ fewer))
 
 /-- **A table that the vault still has is too old to certify.** Epochs of ten slots and a window of three. A stake leaves in slot 0, right after epoch 0 began, and may be paid back after slot 33. In epoch
 4 the vault has the table of epoch 0 still, with the stake in it. The last certificate by that table was taken before slot 30. -/
@@ -565,6 +556,6 @@ theorem one_statement_a_number_is_no_fault {ι α : Type} {N : Finality.Net ι �
   exact ne (by rw [m₁, m₂, ruled.once h₁ h₂ s₁ s₂ (by omega)])
 
 #assert_std_axioms Seats.weights_within_total Seats.nobody_is_held Seats.gone_counts_for_nothing weight_at_start total_at_start takes_is_certified two_takes_share
-  slashable_while_certifying stake_of_a_table_stays evidence_takes_it tooth_a_kept_table_is_too_old settles_as_certified one_statement_a_number_is_no_fault
+  slashable_while_certifying evidence_takes_it conflict_costs_a_third tooth_a_kept_table_is_too_old settles_as_certified one_statement_a_number_is_no_fault
 
 end PanZk.Zkvm.Samasika.Certify

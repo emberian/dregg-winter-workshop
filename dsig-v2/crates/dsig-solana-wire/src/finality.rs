@@ -21,13 +21,14 @@
 //!   the state after it; L1 knows a batch by its header. So a statement has both.
 //! * **A table certifies while its stake is at risk** ([`takes_until`]): up to the epoch [`CERTIFIES`] after it. A stake that left right after the table was
 //!   taken down is paid back no sooner than the vault's window after that, so whoever signs a statement that L1 takes, and another of that number, has
-//!   its bond there for the whole window (Lean `slashable_while_certifying`).
+//!   its bond there for the whole window (Lean `slashable_while_certifying`). That window is shorter than an epoch, so by the time an account forgets an epoch
+//!   nobody can be found liable for its table any more ([`liable_until`]).
 //! * **When that time is over** no signature moves the chain of statements. Anybody then has the next one certified by the stakes that these days' slots are drawn
 //!   with ([`anew`]). The statement stays what it was, so nobody who signed it has to sign another of its number.
 
 use crate::bridge_vault::{HISTORY, V_LAST_BATCH, V_SEQ, V_STATE, settled_at};
 use crate::keccak::Keccak256Oracle;
-use crate::samasika::{CERTIFIES, V_FINAL, V_FINAL_EPOCH, drawn_with, epoch_of};
+use crate::samasika::{CERTIFIES, EPOCH_SLOTS, SNAPSHOTS, V_FINAL, V_FINAL_EPOCH, V_RENEWED, drawn_with, epoch_of};
 
 type Key = [u8; 32];
 
@@ -132,7 +133,7 @@ pub fn last(vault: &[u8], instance: Key) -> Final {
     Final { instance, number: word(vault, V_FINAL), before: key(V_FINAL + 8), slot: word(vault, V_FINAL + 40), digest: key(V_FINAL + 48) }
 }
 
-/// The epoch whose table certifies the next statement: [`certified_with`] the last, or what [`anew`] made it.
+/// The epoch whose table certifies the next statement: [`certified_with`] the last, or what [`anew`] made it if that is later.
 pub fn table_epoch(vault: &[u8]) -> u64 {
     word(vault, V_FINAL_EPOCH)
 }
@@ -165,14 +166,37 @@ pub fn takes(vault: &[u8], h: &impl Keccak256Oracle, instance: Key, now: u64, ne
 pub fn take(vault: &mut [u8], next: &Final) {
     let at = settled_at(next.number - 1);
     vault[at..at + 32].copy_from_slice(&next.digest);
-    keep(vault, next, certified_with(next));
+    let epoch = certified_with(next).max(table_epoch(vault));
+    keep(vault, next, epoch);
 }
 
 /// Have the next statement certified by the table that the slot `now` is drawn with, if the time of the one it had is over.
 pub fn anew(vault: &mut [u8], now: u64) -> Option<()> {
     (epoch_of(now) >= takes_until(table_epoch(vault))).then_some(())?;
-    vault[V_FINAL_EPOCH..V_FINAL_EPOCH + 8].copy_from_slice(&drawn_with(epoch_of(now)).to_le_bytes());
+    let epoch = drawn_with(epoch_of(now));
+    vault[V_FINAL_EPOCH..V_FINAL_EPOCH + 8].copy_from_slice(&epoch.to_le_bytes());
+    let at = renewed_at(epoch);
+    let number = word(vault, V_FINAL) + 1;
+    vault[at..at + 8].copy_from_slice(&number.to_le_bytes());
+    vault[at + 8..at + 16].copy_from_slice(&epoch.to_le_bytes());
     Some(())
+}
+
+fn renewed_at(epoch: u64) -> usize {
+    V_RENEWED + 16 * (epoch % SNAPSHOTS) as usize
+}
+
+/// Whether a statement after `before` is measured by the table of `epoch`: [`certified_with`] it, or a later one that [`anew`] took up at `before` or earlier.
+pub fn measured_by(vault: &[u8], before: &Final, epoch: u64) -> bool {
+    let (at, with) = (renewed_at(epoch), certified_with(before));
+    let number = word(vault, at);
+    epoch == with || (epoch > with && (1..=before.number.saturating_add(1)).contains(&number) && word(vault, at + 8) == epoch)
+}
+
+/// The last slot of L1 in which a staker may be found to have signed twice by the table of `epoch`: the window after certificates by it are taken. No stake that was in the
+/// table is paid back before (Lean `slashable_while_certifying`).
+pub fn liable_until(genesis: u64, len: u64, window: u64, epoch: u64) -> u64 {
+    genesis.saturating_add(takes_until(epoch).saturating_mul(EPOCH_SLOTS).saturating_mul(len)).saturating_add(window)
 }
 
 /// The digest certified for the batch `seq`, which has not settled.
@@ -390,6 +414,21 @@ mod tests {
         anew(&mut v, late).unwrap();
         assert_eq!((table_epoch(&v), last(&v, [1; 32])), (6, a), "the statement before is the same");
         assert!(takes(&v, &H, [1; 32], late, &b) && anew(&mut v, late).is_none());
+        // Two tables measure what follows `a`: that of its own days, and the one taken up there. What comes after goes on by the later one until its own is as late.
+        assert_eq!([0, 1, 2, 5, 6, 7].map(|x| measured_by(&v, &a, x)), [false, true, false, false, true, false]);
+        assert!(!measured_by(&v, &g, 6), "a table taken up later");
+        take(&mut v, &b);
+        assert_eq!((certified_with(&b), table_epoch(&v)), (2, 6));
+        assert!(measured_by(&v, &b, 6) && measured_by(&v, &b, 2) && !measured_by(&v, &b, 5));
+        let c = b.then(&H, 9 * e, [5; 32]).unwrap();
+        take(&mut v, &c);
+        assert_eq!(table_epoch(&v), 8);
+        // Found out in time is before the stake that left first may go, and before any account forgets the epoch.
+        for x in 0..9 {
+            let begins = 100 + 2 * e * x;
+            assert_eq!(liable_until(100, 2, 2 * e - 1, x), crate::samasika::released_after(100, 2, 2 * e - 1, begins));
+            assert!(liable_until(100, 2, 2 * e - 1, x) < 100 + 2 * e * (x + SNAPSHOTS));
+        }
     }
 
     /// The table is that of the block certified before, not of the block being certified: two statements after one are measured alike.

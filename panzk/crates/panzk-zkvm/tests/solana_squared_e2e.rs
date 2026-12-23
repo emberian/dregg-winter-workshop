@@ -578,6 +578,20 @@ impl L1 {
         self.staker(&self.staked(who).map_or(*who, |s| Pubkey::new_from_array(s.to)))
     }
 
+    /// The accounts of those the stake of `who` stood behind in the last epochs.
+    fn stood_behind(&self, who: &Pubkey) -> Vec<AccountMeta> {
+        self.staked(who).map_or(vec![], |s| s.stood_behind().map(|b| ro(self.staker(&Pubkey::new_from_array(b.to)))).collect())
+    }
+
+    /// Take from the stake of `who` what it shares of the conviction of `guilty`. The payer sends it.
+    fn share(&mut self, who: &Pubkey, guilty: &Pubkey) -> TransactionResult {
+        let token = |n| rw(token_account(n));
+        let mut accounts =
+            vec![rw(self.vault), rw(self.staker(who)), ro(self.staker(guilty)), rw(self.holder(who)), token(BOND_ACCOUNT), rw(DREGG), token(FINDER_TOKENS), ro(Pubkey::new_from_array(TOKEN))];
+        accounts.extend(self.pages(self.place_of(who)));
+        self.send(&[self.ix(accounts, vec![l1::STAKER_SHARE])], false)
+    }
+
     /// `who` stakes `amount` more of the tokens in `from`, where they go back to, behind itself.
     fn stake(&mut self, who: &Keypair, from: Pubkey, amount: u64) -> TransactionResult {
         self.stake_behind(who, from, amount, &who.pubkey())
@@ -590,6 +604,7 @@ impl L1 {
         let mut accounts =
             vec![AccountMeta::new(me, true), rw(self.vault), rw(self.staker(&me)), rw(self.holder(&me)), rw(self.staker(to)), rw(from), ro(from), rw(token_account(BOND_ACCOUNT)), token, ro(Pubkey::default())];
         accounts.extend(self.pages(self.place_of(&me)));
+        accounts.extend(self.stood_behind(&me));
         self.send_by(who, &[self.ix(accounts, data)])
     }
 
@@ -597,24 +612,26 @@ impl L1 {
         let me = who.pubkey();
         let mut accounts = vec![AccountMeta::new(me, true), rw(self.vault), rw(self.staker(&me)), rw(self.holder(&me))];
         accounts.extend(self.pages(self.place_of(&me)));
+        accounts.extend(self.stood_behind(&me));
         self.send_by(who, &[self.ix(accounts, [&[l1::STAKER_UNBOND][..], &amount.to_le_bytes()].concat())])
     }
 
     /// Pay `who` back what waited, to `to`. The payer sends it, who is nobody to the staker.
     fn release(&mut self, who: &Pubkey, to: Pubkey) -> TransactionResult {
         let [leaves, ..] = self.pages(self.place_of(who));
-        let accounts = vec![rw(*who), rw(self.vault), rw(self.staker(who)), rw(to), rw(token_account(BOND_ACCOUNT)), ro(Pubkey::new_from_array(TOKEN)), leaves];
+        let mut accounts = vec![rw(*who), rw(self.vault), rw(self.staker(who)), rw(to), rw(token_account(BOND_ACCOUNT)), ro(Pubkey::new_from_array(TOKEN)), leaves];
+        accounts.extend(self.stood_behind(who));
         self.send(&[self.ix(accounts, vec![l1::STAKER_RELEASE])], false)
     }
 
-    /// Show what `who` signed, with what shows a strip to be false.
-    fn convict(&mut self, who: &Pubkey, signed: &[(Vec<u8>, [u8; 64])], by: &SigningKey, shown: &[[u8; 48]]) -> TransactionResult {
+    /// Show what `who` signed, with what shows a strip to be false, or by which table two statements were signed.
+    fn convict(&mut self, who: &Pubkey, signed: &[(Vec<u8>, [u8; 64])], by: &SigningKey, shown: &[u8]) -> TransactionResult {
         let evidence = ed25519_ix(&signed.iter().map(|(m, s)| (addr(by), *s, m.clone())).collect::<Vec<_>>());
         let token = |n| rw(token_account(n));
         let mut accounts =
             vec![rw(self.vault), rw(self.staker(who)), rw(self.holder(who)), token(BOND_ACCOUNT), rw(DREGG), token(FINDER_TOKENS), ro(Pubkey::new_from_array(TOKEN)), ro(SYSVAR_INSTRUCTIONS)];
         accounts.extend(self.pages(self.place_of(who)));
-        self.send(&[evidence, self.ix(accounts, [&[l1::STAKER_SLASH, 0][..], shown.as_flattened()].concat())], false)
+        self.send(&[evidence, self.ix(accounts, [&[l1::STAKER_SLASH, 0][..], shown].concat())], false)
     }
 
     fn now(&self) -> u64 {

@@ -59,6 +59,8 @@ pub const STAKER_SLASH: u8 = 40;
 /// Take the stakers' certificate of the next block; or, with no data, have the next one certified by the stakes of these days, when those of the last block's are too old
 /// ([`crate::finality`]).
 pub const CERTIFY: u8 = 41;
+/// Take what a staker's stake shares of the conviction of another, behind whom it stood ([`crate::samasika::Staker::shares`]).
+pub const STAKER_SHARE: u8 = 69;
 /// Begin a run at the vault's state, add items to it, and give its rent back.
 pub const RUN_OPEN: u8 = 42;
 pub const RUN_ITEMS: u8 = 43;
