@@ -682,6 +682,90 @@ theorem way_out (hl : Lawful I.alu) {id : Identity} {im : Impl} (adm : Admits id
   obtain ⟨inn, out, post, lv, w⟩ := fe s hi
   exact ⟨inn, out, post, lv, fun au chals => wins_played _ _ _ _ chals (w au)⟩
 
+/-! ### The three verifiers of the wallet, as values
+
+The closed terms the statements of `AgileVerifier.Proofs` are about, named: that each theorem below is its
+proof there is the check that the names are those terms. -/
+
+def wallet : Identity := ⟨walletPorts, 0, .nil⟩
+
+def treeCom : Tm := Tm.hash (Tm.hash T(n0, n1) T(n0, n2)) T(n0, n0)
+def treeView : Tms := Tms.cons T(n0, n1) (Tms.cons T(n0, n2) (Tms.cons T(n0, n0) Tms.nil))
+
+/-- A message on tape `m` holds the old balances and key, the new ones, and a signature. -/
+def assetsAt (m : Bits) : Fm :=
+  Fm.and (Fm.eq (Tm.add T(m, n0) T(n2, n0)) (Tm.add T(m, n3) T(n3, n0)))
+    (Fm.eq (Tm.add T(m, n1) T(n2, n1)) (Tm.add T(m, n4) T(n3, n1)))
+
+def guardAt (m : Bits) : Fm :=
+  Fm.or (Fm.and (Fm.eq T(n3, n0) L(n0)) (Fm.and (Fm.eq T(n3, n1) L(n0)) (Fm.eq T(m, n5) T(m, n2))))
+    (Fm.eq (Tm.sig T(m, n2) stepDigest T(m, n6) T(m, n7)) L(n1))
+
+def opensTreeAt (m : Bits) : Fm :=
+  Fm.and (Fm.eq (Tm.hash (Tm.hash T(m, n0) T(m, n1)) T(m, n2)) T(n1, n0))
+    (Fm.eq (Tm.hash (Tm.hash T(m, n3) T(m, n4)) T(m, n5)) T(n1, n1))
+
+def directCode : Code :=
+  Code.assert (Fm.and (Fm.eq (Tm.hash T(n5, n0) (Tm.hash T(n5, n1) (Tm.hash T(n5, n2) L(n0)))) T(n1, n0))
+    (Fm.and (Fm.eq (Tm.hash T(n5, n3) (Tm.hash T(n5, n4) (Tm.hash T(n5, n5) L(n0)))) T(n1, n1))
+      (Fm.and (assetsAt n5) (guardAt n5))))
+
+def treeCode : Code := Code.assert (Fm.and (opensTreeAt n5) (Fm.and (assetsAt n5) (guardAt n5)))
+
+def foldBody : Code :=
+  Code.seq
+    (Code.set (Tm.add (Tm.reg 2) (Tm.mul (Tm.add (Tm.rd L(n7) (Tm.reg 0)) (Tm.rd L(n2) (Tm.reg 0))) (Tm.rd L(n4) (Tm.reg 0)))))
+    (Code.seq
+      (Code.set (Tm.add (Tm.reg 2)
+        (Tm.mul (Tm.add (Tm.rd L(n7) (Tm.add (Tm.reg 1) L(n3))) (Tm.rd L(n3) (Tm.reg 1))) (Tm.rd L(n4) (Tm.reg 1)))))
+      (Code.set (Tm.add (Tm.reg 2) L(n1))))
+
+def foldCode : Code :=
+  Code.seq (Code.assert (Fm.and (opensTreeAt n7) (guardAt n7)))
+    (Code.seq (Code.set L(n0)) (Code.seq (Code.set L(n0)) (Code.seq (Code.set L(n0))
+      (Code.seq (Code.loop n2 foldBody) (Code.assert (Fm.eq (Tm.reg 2) (Tm.reg 1)))))))
+
+def directImpl : Impl := ⟨directCode, .nil, 0, n0, chainCom, chainView, .tt, .nil⟩
+def treeImpl : Impl := ⟨treeCode, .nil, 0, n0, treeCom, treeView, .tt, .nil⟩
+def foldImpl : Impl := ⟨foldCode, .nil, 2, n1, treeCom, treeView, .tt, .nil⟩
+
+/-- The verifiers of the changes of layout: the message is the state and both roots are recomputed; and, with
+no change of layout, the root stays. -/
+def toTree : Mig :=
+  ⟨Code.assert (Fm.and (Fm.eq (Tm.hash T(n5, n0) (Tm.hash T(n5, n1) (Tm.hash T(n5, n2) L(n0)))) T(n1, n0))
+    (Fm.eq (Tm.hash (Tm.hash T(n5, n0) T(n5, n1)) T(n5, n2)) T(n1, n1))), .nil, 0, n0⟩
+def toChain : Mig :=
+  ⟨Code.assert (Fm.and (Fm.eq (Tm.hash (Tm.hash T(n5, n0) T(n5, n1)) T(n5, n2)) T(n1, n0))
+    (Fm.eq (Tm.hash T(n5, n0) (Tm.hash T(n5, n1) (Tm.hash T(n5, n2) L(n0)))) T(n1, n1))), .nil, 0, n0⟩
+def stay : Mig := ⟨Code.assert (Fm.eq T(n1, n0) T(n1, n1)), .nil, 0, n0⟩
+
+/-- **Three verifiers inhabit one identity with no assumption**: a chain opened word by word, a tree of
+another layout, and a protocol of two rounds. -/
+theorem direct_admits : Admits wallet directImpl := Proofs.direct_admitted _
+theorem tree_admits : Admits wallet treeImpl := Proofs.tree_admitted _
+theorem fold_admits : Admits wallet foldImpl := Proofs.fold_admitted _
+
+theorem chain_to_tree : Carries toTree directImpl treeImpl := Proofs.migrate_a_b
+theorem tree_to_chain : Carries toChain treeImpl directImpl := Proofs.migrate_b_a
+theorem stay_carries (a b : Impl) (hc : a.com = b.com) (hv : a.view = b.view) (hi : a.inv = b.inv) : Carries stay a b := by
+  unfold Carries
+  rw [← hc, ← hv, ← hi]
+  exact Proofs.migrate_same _ _ _
+
+/-- **The chain's rule is taken**: under any reading of the symbols, a cell that starts under `direct` is
+moved to the tree's layout and then to `fold`, by two replacements nobody signs. -/
+theorem replaced_twice (s₀ : Nat → Nat) :
+    ∃ (es : List Event) (c : Cell),
+      Run I wallet ⟨directImpl, root I.H I.alu I.sg I.ex chainCom s₀⟩ es c ∧ c.impl = foldImpl ∧ es.length = 2 :=
+  ⟨_, _,
+    .upgrade (post := root I.H I.alu I.sg I.ex treeCom (push (s₀ 2) (push (s₀ 0) (push (s₀ 1) zeros))))
+        (msgs := fun _ => zeros) (chals := zeros)
+      (.upgrade (post := root I.H I.alu I.sg I.ex treeCom (push (s₀ 2) (push (s₀ 0) (push (s₀ 1) zeros))))
+          (msgs := fun _ => push (s₀ 0) (push (s₀ 1) (push (s₀ 2) zeros))) (chals := zeros)
+        .nil tree_admits chain_to_tree ⟨rfl, rfl⟩)
+      fold_admits (stay_carries _ _ rfl rfl rfl) rfl,
+    rfl, rfl⟩
+
 /-! ### What an asset port holds through all of it -/
 
 /-- What came in at port `i` over a history, and what went out. -/
@@ -731,6 +815,6 @@ end Chain
 
 #assert_std_axioms alu64_lawful no_clash dead_verifier_refuted minting_verifier_refuted leaky_auth_refuted
   unpermitted_label_refuted sound_located bad_few lucky_count run_admits genealogy_chain_sound wins_played way_out
-  asset_conserved
+  direct_admits tree_admits fold_admits chain_to_tree tree_to_chain stay_carries replaced_twice asset_conserved
 
 end PanZk.ZkLean.AgileVerifier
