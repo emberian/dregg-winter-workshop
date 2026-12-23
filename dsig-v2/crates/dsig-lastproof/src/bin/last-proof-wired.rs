@@ -6,13 +6,16 @@
 //!   `solana-lift-last-proof program` is given after the program's file.
 //! * `last-proof-wired prove PLAN DIR`: from `DIR/lastproof.rows` and `DIR/streams.bin`, the statement and the proof, to `DIR/lastproof.statement`
 //!   and `DIR/lastproof.proof`; says how long each part took.
-//! * `last-proof-wired fill DIR`: only the circuit's run on the streams, or what is wrong with it.
+//! * `last-proof-wired fill DIR`: only the circuit's run on the streams, or what is wrong with it; and how many cells of the table it fills
+//!   do not satisfy the hashing's equations, and how many of the lanes' columns are not the lanes' bits.
 //! * `last-proof-wired sample K USED DIR [hashed | lanes]`: the circuit the tests and timings prove, with `USED` gates of `2^K` rows, as those two files; `hashed`, the one
 //!   whose streams are hashed in its rows; `lanes`, the one whose transcript takes the opening's lanes.
 
 use dsig_lastproof::circuit::{Circuit, read_streams, sample, sample_hashed, sample_lanes, streams_bytes};
+use dsig_lastproof::hashing::defect;
 use dsig_lastproof::prover::Plan;
 use dsig_lastproof::wired::{Key, prove_in, statement_bytes};
+use rayon::prelude::*;
 use std::path::Path;
 use std::time::Instant;
 
@@ -44,7 +47,20 @@ fn run(args: &[&str]) -> Result<(), String> {
         let (table, statement) = circuit.fill(&read_streams(&read(&dir.join("streams.bin"))?)?)?;
         let used = table.iter().filter(|d| **d != 0).count();
         println!("{} gates of 2^{} rows hold; {used} of {} cells are not zero; the statement {statement:x?}", circuit.gates.len(), circuit.k, table.len());
-        return Ok(());
+        // The first two rows hash nothing.
+        let wrong: usize = (2..1usize << circuit.k).into_par_iter().map(|r| (0..2048).filter(|c| defect(&table, r, c % 32, c / 32) != [0; 2]).count()).sum();
+        let h = &circuit.hashing;
+        println!("{} rows that hash from {} on, {} calls of the transcript and {} messages of the trees: {wrong} cells with an equation that does not hold", h.rows, h.base, h.calls.len(), h.sponges.len());
+        let cell = |r: usize, b: usize, u: usize| table[(r << 11) + b + 32 * u];
+        let columns = circuit.lanes.map(|(_, right)| {
+            let cells = (0..64).flat_map(|i| (0..64).flat_map(move |u| (0..3).map(move |e| (i, u, e))));
+            cells.filter(|(i, u, e)| cell(h.base as usize + i, *e, *u) != cell(right as usize + u, *e, *i)).count()
+        });
+        match columns {
+            Some(wrong) => println!("the lanes' columns: {wrong} cells that are not the lanes' bits"),
+            None => println!("no lanes"),
+        }
+        return if wrong == 0 && columns.unwrap_or(0) == 0 { Ok(()) } else { Err("the table is not the hashing's".into()) };
     }
     let [what @ ("cap" | "prove"), plan, dir] = args else {
         return Err("usage: last-proof-wired cap PLAN DIR | prove PLAN DIR | fill DIR | sample K USED DIR [hashed | lanes]".into());
