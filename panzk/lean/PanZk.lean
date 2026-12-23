@@ -168,6 +168,7 @@ import PanZk.Zkvm.ProofFission.Sound
 import PanZk.Zkvm.ProofFission.ClmmSound
 import PanZk.Zkvm.ProofFission.OrderbookSound
 import PanZk.Zkvm.SolanaSquaredVault
+import PanZk.Zkvm.SolanaSquaredBounty
 import PanZk.Zkvm.SemVmHiddenSettlement
 import PanZk.Zkvm.TransparentRuns
 import PanZk.Zkvm.SemVmHiddenTwist
@@ -275,6 +276,7 @@ import PanZk.ZkLean.VkRefinement
 import PanZk.ZkLean.VaultFloor
 import PanZk.ZkLean.EnvGrounded
 import PanZk.ZkLean.ParetoRatchetFloor
+import PanZk.ZkLean.ParetoBountyAccount
 import PanZk.ZkLean.KernelReps
 import PanZk.ZkLean.VaultFloorEnv
 import PanZk.ZkLean.VaultFloorValues

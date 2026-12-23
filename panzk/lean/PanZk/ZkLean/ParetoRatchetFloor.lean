@@ -20,7 +20,8 @@ circuit costs: one with ten times the rows is as admissible. The public statemen
 admitted, accepts exactly the updates of the first one, never evaluates more gates or reads more wires, and costs at least one
 row less for each upgrade. So there are at most `cost b₀` of them (`chain_length`).
 
-* `steps_ratchets`: a fixed amount paid in `k ≥ 2` rows becomes one row (`payVk u s k` to `payVk u (s * k) 1`).
+* `steps_ratchets`: a fixed amount paid in `k ≥ 2` rows becomes one row (`payVk u s k` to `payVk u (s * k) 1`); `fold_ratchets`: or
+  any fewer rows. `pay_admitted`: the circuit with `k` rows is admitted for the floor of what it pays.
 * `regress_weak`: the way back is the same circuit for more. It has a genuine proof of `WeakRatchets`, the statement without the
   costs, and none of `Ratchets` (`regress_not_ratchets`).
 * `exit_lost_not_ratchets`: a successor that cannot pay from some count is refused whatever it costs; `dead_not_ratchets` is the
@@ -175,6 +176,34 @@ theorem steps_ratchets (u s j k a : Nat) (hk : S (S j) = k) (h : mul s k = a) :
     (And.intro (pay_within u s k a uno (one_row u s k a h)) (pay_within u a uno s k (eqS (one_row u s k a h))))
     (And.intro (rows_lt (S (S Z)) j k hk) (And.intro (rows_le (S (S Z)) j k hk) (rows_le (S (S Z)) j k hk)))
 
+/-- `l` rows' worth and `j + 1` more are `l + j + 1` rows' worth. -/
+theorem more_rows (g l j k : Nat) (h : add l (S j) = k) : add (mul g l) (mul g (S j)) = mul g k :=
+  eqT (eqS (mul_add g l (S j))) (congrArg (fun t => mul g t) h)
+
+/-- **An amount paid in `k = l + j + 1` rows, paid in `l`.** -/
+theorem fold_ratchets (u s k t l j a : Nat) (hk : add l (S j) = k) (hs : mul s k = a) (ht : mul t l = a) :
+    Ratchets (Step.mk payVk(u, s, k) payVk(u, t, l)) :=
+  have e : mul (mul u s) k = mul (mul u t) l :=
+    eqT (mul_assoc u s k) (eqT (congrArg (fun x => mul u x) (eqT hs (eqS ht))) (eqS (mul_assoc u t l)))
+  And.intro (And.intro (pay_within u s k t l e) (pay_within u t l s k (eqS e)))
+    (And.intro (Exists.intro (add (mul (S (S (S Z))) j) (S (S Z))) (more_rows (S (S (S Z))) l j k hk))
+      (And.intro (Exists.intro (mul (S (S Z)) (S j)) (more_rows (S (S Z)) l j k hk))
+        (Exists.intro (mul (S (S Z)) (S j)) (more_rows (S (S Z)) l j k hk))))
+
+/-- **Payments of one amount are admitted** for the floor of what they come to: what is paid is the cap, and it can be. -/
+theorem pay_admitted (u s k c : Nat) (hu : Pos u) (hs : Pos s) (hk : Pos k) (h : mul s k = c) :
+    VaultAdmits (Claim.mk (FloorSpec.mk u c) payVk(u, s, k)) :=
+  have e : mul (mul u s) k = mul u c := eqT (mul_assoc u s k) (congrArg (fun x => mul u x) h)
+  And.intro
+    (fun i o w sat =>
+      Exists.intro (mul (mul u s) k) (And.intro (pay_total u s i w k o sat) (Exists.intro Z e)))
+    (fun i =>
+      Exists.rec (motive := fun _ => Exists (fun w : Nat =>
+          Exists (fun wit : Nat → Nat → Nat => CircuitSat payVk(u, s, k) i (add i (S w)) wit)))
+        (fun m q => Exists.intro m (Exists.intro (fun _ _ => mul u s)
+          (Eq.rec (motive := fun t _ => rowsSat payGates(u, s) (fun _ _ => mul u s) k i (add i t)) (pay_runs u s i k) (eqS q))))
+        (pos_mul (mul u s) k (pos_mul u s hu hs) hk))
+
 /-- **The way back** does the same. -/
 theorem regress_weak (u s k a : Nat) (h : mul s k = a) : WeakRatchets (Step.mk payVk(u, a, uno) payVk(u, s, k)) :=
   And.intro (pay_within u a uno s k (eqS (one_row u s k a h))) (pay_within u s k a uno (one_row u s k a h))
@@ -183,7 +212,7 @@ end
 
 end Proofs
 
-#assert_std_axioms Proofs.steps_ratchets Proofs.regress_weak
+#assert_std_axioms Proofs.steps_ratchets Proofs.fold_ratchets Proofs.pay_admitted Proofs.regress_weak
 
 /-! ## What it means
 

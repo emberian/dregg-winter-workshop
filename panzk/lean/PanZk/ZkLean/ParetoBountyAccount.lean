@@ -1,0 +1,253 @@
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+import PanZk.ZkLean.ParetoRatchetFloor
+
+/-!
+# PanZk.ZkLean.ParetoBountyAccount — an account that pays whoever makes its circuit cheaper
+
+A `Contract` has a circuit in force, the count of lamports it has released, a principal, and a bounty. There are three moves:
+
+* `fund`: anybody adds to the principal or the bounty;
+* `pay`: the owner releases what the circuit accepts, out of the principal;
+* `improve`: anybody puts another circuit in force, on a proof of `Ratchets` about the one in force and theirs
+  (`PanZk.ZkLean.ParetoRatchetFloor`), and is paid `prize`: `reward` lamports for each constraint row saved, or what is left of the
+  bounty.
+
+`Run` is any number of moves by anybody, with what was paid in prizes. Over every run:
+
+* `books`: the principal changes by what was funded and what was paid, never by a prize; the bounty by what was funded and the
+  prizes. `principal_conservation_under_any_ratchet_sequence` is the case of improvements alone;
+* `keeps_floor`: a circuit admitted for a floor (`VaultAdmits`) stays admitted, and the updates accepted are those of the first
+  circuit. So one floor proof, about the first circuit, does for all that follow;
+* `exit_live`: while the principal covers the cap the owner has a payment of a lamport or more, whoever improved the circuit;
+* `prizes_bounded`: the prizes are at most `reward` for each row by which the circuit is cheaper at the end. Going there in more
+  steps earns nothing more, and `no_bounce`: no circuit is in force again once it was improved on;
+* `prizes_exact`: with a bounty that covers the rows there are, they are exactly that, whatever the steps.
+-/
+
+namespace PanZk.ZkLean.ParetoBountyAccount
+
+set_option autoImplicit false
+
+open PanZk.ZkLean.VkRefinement (CircuitDesc add)
+open PanZk.ZkLean.VaultFloor (FloorSpec VaultAdmits allows_iff add_eq)
+open PanZk.ZkLean.ParetoRatchetFloor
+
+structure Contract where
+  circuit : CircuitDesc
+  /-- Lamports paid out so far: what the circuit takes from before to after. -/
+  released : Nat
+  principal : Nat
+  bounty : Nat
+
+inductive Move where
+  | fund (principal bounty : Nat)
+  | pay (amount : Nat)
+  | improve (next : CircuitDesc)
+
+noncomputable section
+
+/-- What an improvement to `next` earns. -/
+def prize (reward : Nat) (s : Contract) (next : CircuitDesc) : Nat :=
+  min s.bounty (reward * (cost s.circuit - cost next))
+
+/-- What a move pays in prizes. -/
+def Move.won (reward : Nat) (s : Contract) : Move → Nat
+  | .improve next => prize reward s next
+  | _ => 0
+
+/-- What a move puts into the account, less what it takes out. -/
+def Move.gain (reward : Nat) (s : Contract) : Move → Int
+  | .fund p b => (p : Int) + b
+  | .pay w => -(w : Int)
+  | .improve next => -(prize reward s next : Int)
+
+def Move.toPrincipal : Move → Nat
+  | .fund p _ => p
+  | _ => 0
+def Move.toBounty : Move → Nat
+  | .fund _ b => b
+  | _ => 0
+def Move.paid : Move → Nat
+  | .pay w => w
+  | _ => 0
+/-- One for an improvement. -/
+def Move.improves : Move → Nat
+  | .improve _ => 1
+  | _ => 0
+
+def sumOf (f : Move → Nat) : List Move → Nat
+  | [] => 0
+  | m :: l => f m + sumOf f l
+
+/-- **One move.** That the owner signed a payment, and who is paid, is not said here. -/
+inductive Step (reward : Nat) (s : Contract) : Move → Contract → Prop where
+  | fund (p b : Nat) : Step reward s (.fund p b) { s with principal := s.principal + p, bounty := s.bounty + b }
+  | pay (w : Nat) (sat : Accepts s.circuit s.released (s.released + w)) (has : w ≤ s.principal) :
+      Step reward s (.pay w) { s with released := s.released + w, principal := s.principal - w }
+  | improve (next : CircuitDesc) (proved : Ratchets (.mk s.circuit next)) :
+      Step reward s (.improve next) { s with circuit := next, bounty := s.bounty - prize reward s next }
+
+/-- Moves one after another, and what they paid in prizes. -/
+inductive Run (reward : Nat) : Contract → List Move → Nat → Contract → Prop where
+  | nil (s : Contract) : Run reward s [] 0 s
+  | cons {s s' s'' : Contract} {m : Move} {ms : List Move} {n : Nat} (one : Step reward s m s') (rest : Run reward s' ms n s'') :
+      Run reward s (m :: ms) (m.won reward s + n) s''
+
+variable {reward : Nat} {s s' : Contract} {m : Move} {ms : List Move} {n : Nat}
+
+theorem Run.append {t : Contract} {l : List Move} {k : Nat} (a : Run reward s ms n s') (b : Run reward s' l k t) :
+    Run reward s (ms ++ l) (n + k) t := by
+  induction a with
+  | nil => simpa using b
+  | cons one _ ih => rw [Nat.add_assoc]; exact .cons one (ih b)
+
+theorem prize_le_bounty (next : CircuitDesc) : prize reward s next ≤ s.bounty := Nat.min_le_left _ _
+
+/-- What the account holds for its principal and its bounty changes by what a move puts in, less what it takes out. -/
+theorem Step.gains (h : Step reward s m s') :
+    ((s'.principal + s'.bounty : Nat) : Int) = ((s.principal + s.bounty : Nat) : Int) + m.gain reward s := by
+  cases h with
+  | fund p b => simp only [Move.gain]; omega
+  | pay w _ has => simp only [Move.gain]; omega
+  | improve next _ => have := prize_le_bounty (reward := reward) (s := s) next; simp only [Move.gain]; omega
+
+/-! ## The principal and the bounty -/
+
+/-- **The books of a contract.** Prizes come out of the bounty and out of nothing else. -/
+theorem books (h : Run reward s ms n s') :
+    s'.principal + sumOf Move.paid ms = s.principal + sumOf Move.toPrincipal ms ∧
+      s'.released = s.released + sumOf Move.paid ms ∧ s'.bounty + n = s.bounty + sumOf Move.toBounty ms := by
+  induction h with
+  | nil => exact ⟨rfl, rfl, rfl⟩
+  | @cons s _ _ _ _ _ one _ ih =>
+    obtain ⟨i1, i2, i3⟩ := ih
+    cases one with
+    | fund p b => simp only [sumOf, Move.paid, Move.toPrincipal, Move.toBounty, Move.won] at *; omega
+    | pay w _ has => simp only [sumOf, Move.paid, Move.toPrincipal, Move.toBounty, Move.won] at *; omega
+    | improve next _ =>
+      have := prize_le_bounty (reward := reward) (s := s) next
+      simp only [sumOf, Move.paid, Move.toPrincipal, Move.toBounty, Move.won] at *; omega
+
+/-- **Improvements never touch the principal**, however many there are and whoever sends them: it is what it was, nothing was
+released, and all they were paid came out of the bounty. -/
+theorem principal_conservation_under_any_ratchet_sequence (h : Run reward s ms n s') (only : ∀ m ∈ ms, ∃ next, m = .improve next) :
+    s'.principal = s.principal ∧ s'.released = s.released ∧ s'.bounty + n = s.bounty := by
+  have none_ : ∀ l : List Move, (∀ m ∈ l, ∃ next, m = .improve next) →
+      sumOf Move.paid l = 0 ∧ sumOf Move.toPrincipal l = 0 ∧ sumOf Move.toBounty l = 0 := by
+    intro l
+    induction l with
+    | nil => exact fun _ => ⟨rfl, rfl, rfl⟩
+    | cons m l ih =>
+      intro hl
+      obtain ⟨next, rfl⟩ := hl m List.mem_cons_self
+      simpa [sumOf, Move.paid, Move.toPrincipal, Move.toBounty] using ih fun m hm => hl m (List.mem_cons_of_mem _ hm)
+  have b := books h
+  obtain ⟨z1, z2, z3⟩ := none_ ms only
+  omega
+
+/-! ## The floor -/
+
+/-- The circuit at the end accepts what the first one did, and costs a row less for each improvement at least. -/
+theorem same_updates (h : Run reward s ms n s') :
+    (∀ i o, Accepts s'.circuit i o ↔ Accepts s.circuit i o) ∧ cost s'.circuit + sumOf Move.improves ms ≤ cost s.circuit := by
+  induction h with
+  | nil => exact ⟨fun _ _ => Iff.rfl, Nat.le_refl _⟩
+  | cons one _ ih =>
+    obtain ⟨i1, i2⟩ := ih
+    cases one with
+    | fund | pay => exact ⟨i1, by simpa [sumOf, Move.improves] using i2⟩
+    | improve next proved =>
+      obtain ⟨r1, r2, _⟩ := ratchets_iff.1 proved
+      exact ⟨fun i o => (i1 i o).trans (r1 i o).symm, by simp only [sumOf, Move.improves] at *; omega⟩
+
+/-- **A floor proof about the first circuit is one about every circuit that is ever in force.** -/
+theorem keeps_floor {f : FloorSpec} (h : Run reward s ms n s') (adm : VaultAdmits (.mk f s.circuit)) :
+    VaultAdmits (.mk f s'.circuit) := by
+  rw [admits_iff] at adm ⊢
+  have same := (same_updates h).1
+  exact ⟨fun i o a => adm.1 i o ((same i o).1 a), fun i => (adm.2 i).imp fun _ a => (same i _).2 a⟩
+
+/-- **The way out is there**: while the principal covers the cap, a payment of a lamport or more and no more than the cap. -/
+theorem exit_live {unit count : Nat} (adm : VaultAdmits (.mk (.mk unit count) s.circuit)) (has : unit * count ≤ s.principal) :
+    ∃ w s', 0 < w ∧ w ≤ unit * count ∧ Step reward s (.pay w) s' := by
+  obtain ⟨safe, live⟩ := admits_iff _ _ |>.1 adm
+  obtain ⟨w, a⟩ := live s.released
+  have cap := (allows_iff.1 (safe _ _ a)).2
+  rw [add_eq] at a cap
+  have : w.succ ≤ unit * count := by omega
+  exact ⟨w.succ, _, Nat.succ_pos w, this, .pay _ a (Nat.le_trans this has)⟩
+
+/-- **Nobody's improvements take the way out from the owner**, or let a payment go over the cap. -/
+theorem exit_live_after {unit count : Nat} (h : Run reward s ms n s') (adm : VaultAdmits (.mk (.mk unit count) s.circuit))
+    (has : unit * count ≤ s'.principal) : ∃ w t, 0 < w ∧ w ≤ unit * count ∧ Step reward s' (.pay w) t :=
+  exit_live (keeps_floor h adm) has
+
+theorem pay_capped {unit count w : Nat} (adm : VaultAdmits (.mk (.mk unit count) s.circuit)) (h : Step reward s (.pay w) s') :
+    w ≤ unit * count := by
+  cases h with
+  | pay _ sat _ => have := (allows_iff.1 ((admits_iff _ _ |>.1 adm).1 _ _ sat)).2; omega
+
+/-! ## The prizes -/
+
+theorem rows_saved {a b : Nat} (h : b ≤ a) : reward * (a - b) + reward * b = reward * a := by
+  rw [← Nat.mul_add, Nat.sub_add_cancel h]
+
+/-- **At most `reward` for each row saved in all.** An improvement cut into small ones earns no more than at once. -/
+theorem prizes_bounded (h : Run reward s ms n s') : n + reward * cost s'.circuit ≤ reward * cost s.circuit := by
+  induction h with
+  | nil => simp
+  | @cons s _ _ _ _ _ one _ ih =>
+    cases one with
+    | fund | pay => simpa [Move.won] using ih
+    | improve next proved =>
+      have := rows_saved (reward := reward) (Nat.le_of_lt (ratchets_iff.1 proved).2.1)
+      have : prize reward s next ≤ reward * (cost s.circuit - cost next) := Nat.min_le_right _ _
+      simp only [Move.won] at *; omega
+
+/-- **Exactly that**, when the bounty covers all the rows there are. -/
+theorem prizes_exact (h : Run reward s ms n s') (covers : reward * cost s.circuit ≤ s.bounty) :
+    n + reward * cost s'.circuit = reward * cost s.circuit := by
+  induction h with
+  | nil => simp
+  | @cons s _ _ _ _ _ one _ ih =>
+    cases one with
+    | fund p b => simpa [Move.won] using ih (Nat.le_trans covers (Nat.le_add_right _ _))
+    | pay => simpa [Move.won] using ih covers
+    | improve next proved =>
+      have saved := rows_saved (reward := reward) (Nat.le_of_lt (ratchets_iff.1 proved).2.1)
+      have full : prize reward s next = reward * (cost s.circuit - cost next) := Nat.min_eq_right (by omega)
+      have := ih (by show reward * cost next ≤ s.bounty - prize reward s next; omega)
+      simp only [Move.won] at *; omega
+
+/-- **No circuit comes back**: after an improvement, whatever follows, another circuit is in force than before it. So a prize is
+not to be had twice for the same rows. -/
+theorem no_bounce (h : Run reward s ms n s') (some_ : 0 < sumOf Move.improves ms) : s'.circuit ≠ s.circuit := by
+  intro e
+  have := (same_updates h).2
+  rw [e] at this; omega
+
+/-! ## What is not taken -/
+
+/-- A circuit that costs as much or more is put in force by nobody. -/
+theorem no_dearer {next : CircuitDesc} (h : cost s.circuit ≤ cost next) : ¬ Step reward s (.improve next) s' := by
+  intro st; cases st with
+  | improve _ proved => exact not_ratchets_of_cost h proved
+
+/-- Nor one that accepts an update the circuit in force does not, or lacks one that it accepts. -/
+theorem no_other {next : CircuitDesc} {i o : Nat} (h : ¬ (Accepts s.circuit i o ↔ Accepts next i o)) :
+    ¬ Step reward s (.improve next) s' := by
+  intro st; cases st with
+  | improve _ proved => exact h ((ratchets_iff.1 proved).1 i o)
+
+/-- `1 + 0 = 0`: cheaper than any, and it pays nobody. -/
+theorem no_dead {f : FloorSpec} (adm : VaultAdmits (.mk f s.circuit)) :
+    ¬ Step reward s (.improve (.mk (.succ .zero) (.cons (.add (.lit (.succ .zero)) (.lit .zero) (.lit .zero)) .nil))) s' := by
+  intro st; cases st with
+  | improve _ proved => exact dead_not_ratchets adm.2 proved
+
+end
+
+#assert_std_axioms books principal_conservation_under_any_ratchet_sequence same_updates keeps_floor exit_live exit_live_after
+  pay_capped prizes_bounded prizes_exact no_bounce no_dearer no_other no_dead
+
+end PanZk.ZkLean.ParetoBountyAccount
