@@ -53,8 +53,7 @@ panzk/fp-parallel-q22	lean	panzk/lean	panzk-fp-pcs-emit	--positional --parallel 
 panzk/fp-bank-product	lean	panzk/lean	panzk-fp-bank-product-emit	@OUT@/panzk/crates/panzk-zkvm/artifacts/sem_vm	panzk/crates/panzk-zkvm/artifacts/sem_vm/fp_bank_entry_product.sembook	4	-
 panzk/fp-ragged	lean	panzk/lean	panzk-fp-ragged-emit	@OUT@/panzk/crates/panzk-zkvm/artifacts/sem_vm/fp_ragged.sembook	panzk/crates/panzk-zkvm/artifacts/sem_vm/fp_ragged.sembook	4	-
 panzk/zktls-hkdf	lean	panzk/lean	panzk-artifact-emit	zktls-hkdf @OUT@/panzk/crates/panzk-zktls/artifacts	panzk/crates/panzk-zktls/artifacts/sha256_compress.wprog panzk/crates/panzk-zktls/artifacts/xor3.wprog	2	-
-panzk/zktls-http-header	lean	panzk/lean	panzk-http-header-emit	@OUT@/panzk/crates/panzk-zktls/artifacts	panzk/crates/panzk-zktls/artifacts/http11_header_value_byte.wprog	2	-
-panzk/zktls-json-string	lean	panzk/lean	panzk-artifact-emit	zktls-json-string @OUT@/panzk/crates/panzk-zktls/artifacts	panzk/crates/panzk-zktls/artifacts/json_string_byte.wprog	2	-
+panzk/zktls-byte-classes	lean	panzk/lean	panzk-artifact-emit	zktls-byte-classes @OUT@/panzk/crates/panzk-zktls/artifacts	panzk/crates/panzk-zktls/artifacts/printable_word.wprog panzk/crates/panzk-zktls/artifacts/json_string_word.wprog	2	-
 onion/stamp-d16	lean	panzk/lean	panzk-artifact-emit	onion-stamp @OUT@/onion/crates/dregg-onion/descriptors/onion_stamp_d16.slbc	onion/crates/dregg-onion/descriptors/onion_stamp_d16.slbc	4	-
 panzk/prefix-spine	lean	panzk/lean	panzk-artifact-emit	prefix-spine @OUT@/panzk/crates/panzk-zkvm/descriptors/prefix_spine_d4.slbc	panzk/crates/panzk-zkvm/descriptors/prefix_spine_d4.slbc	4	-
 panzk/uniform-blind-vc	lean	panzk/lean	panzk-artifact-emit	uniform-blind-vc 5 5 2 @OUT@/panzk/crates/panzk-zkvm/descriptors/uniform_blind_vc_c5_r5_h2.slbc	panzk/crates/panzk-zkvm/descriptors/uniform_blind_vc_c5_r5_h2.slbc	4	-

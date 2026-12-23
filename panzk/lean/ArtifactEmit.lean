@@ -10,7 +10,7 @@ import PanZk.Zkvm.SbpfCallRegions
 import PanZk.Zkvm.SbpfSparse
 import PanZk.Zkvm.PancakeSemVmWeld
 import PanZk.ZkTls.HkdfSha256Emit
-import PanZk.ZkTls.JsonStringByteEmit
+import PanZk.ZkTls.ByteClassEmit
 
 /-! `panzk-artifact-emit`: the circuits and books whose modules define an emitter but no
 executable of their own. Each subcommand writes the bytes its consumer embeds.
@@ -40,7 +40,8 @@ executable of their own. Each subcommand writes the bytes its consumer embeds.
   line (`PanZk.ZkLean.U64RoundtripFutamura`, `benchmarks/zklean_reproducible`).
 * `zktls-hkdf OUT_DIR`: `sha256_compress.wprog` and `xor3.wprog`
   (`PanZk.ZkTls.HkdfSha256Emit`, `panzk-zktls/artifacts`).
-* `zktls-json-string OUT_DIR`: `json_string_byte.wprog` (`PanZk.ZkTls.JsonStringByteEmit`). -/
+* `zktls-byte-classes OUT_DIR`: `printable_word.wprog` and `json_string_word.wprog`
+  (`PanZk.ZkTls.ByteClassEmit`, `panzk-zktls/artifacts`). -/
 
 open PanZk.Pool.Pool5JoinSplitAndPoi
 
@@ -48,7 +49,7 @@ def usage : String :=
   "usage: panzk-artifact-emit onion-stamp OUT | prefix-spine OUT | uniform-blind-vc C R H OUT | " ++
   "pool5-poi D OUT | pool5-joinsplit D OUT | futamura-upgrade-policy OUT | rv64im OUT | " ++
   "sbpf-zk-exec DIR | pancake-cap-ring OUT | defeasible-policy OUT | u64-roundtrip DIR | zktls-hkdf DIR | " ++
-  "zktls-json-string DIR"
+  "zktls-byte-classes DIR"
 
 def natArg (s : String) : IO Nat :=
   match s.toNat? with
@@ -80,5 +81,5 @@ def main (args : List String) : IO UInt32 := do
     return 0
   | ["u64-roundtrip", dir] => PanZk.ZkLean.U64RoundtripFutamura.emitU64RoundtripArtifacts dir; return 0
   | ["zktls-hkdf", dir] => PanZk.ZkTls.HkdfSha256Emit.main [dir]
-  | ["zktls-json-string", dir] => PanZk.ZkTls.JsonStringByteEmit.main [dir]
+  | ["zktls-byte-classes", dir] => PanZk.ZkTls.ByteClassEmit.emit dir; return 0
   | _ => IO.eprintln usage; return 2

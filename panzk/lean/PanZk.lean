@@ -299,8 +299,7 @@ import PanZk.Pool.Pool5SpendSlabEmit
 import PanZk.Bushel.HolDerivExport
 import PanZk.ZkTls.ChaChaPolyEmit
 import PanZk.ZkTls.HkdfSha256Emit
-import PanZk.ZkTls.JsonStringByteEmit
-import PanZk.ZkTls.HttpHeaderValueEmit
+import PanZk.ZkTls.ByteClassEmit
 import PanZk.Pool.CoReceiptFillSlabEmit
 import PanZk.Pool.SwapClearSlabEmit
 import PanZk.Pool.NoteLedger

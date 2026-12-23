@@ -235,11 +235,6 @@ root = "CapFoldEmit"
 name = "panzk-artifact-emit"
 root = "ArtifactEmit"
 
-# The zkTLS HTTP/1.1 header-value byte gadget: `lake exe panzk-http-header-emit ../crates/panzk-zktls/artifacts`.
-[[lean_exe]]
-name = "panzk-http-header-emit"
-root = "PanZk.ZkTls.HttpHeaderValueEmit"
-
 # tab_step.wprog, tab_escrow.wprog and tab_step.ports, the tab's circuits and its cycle ports:
 # `lake exe panzk-cycle-tab-emit ../crates/panzk-zkvm/artifacts`.
 [[lean_exe]]

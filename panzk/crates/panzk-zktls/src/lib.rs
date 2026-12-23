@@ -174,6 +174,29 @@ fn word_record_limits_cover_header_and_circuit_boundaries() {
     }
 }
 
+/// The emitted gadgets accept a word exactly when each of its bytes is in the class, for every byte
+/// value at every position.
+#[cfg(test)]
+#[test]
+fn byte_class_gadgets_decide_every_byte_at_every_position() {
+    let g = pinned_chacha_poly_gadgets();
+    let classes: [(&WordSystem, fn(u8) -> bool); 2] =
+        [(&g.printable_word, |b| (0x20..=0x7E).contains(&b)), (&g.json_string_word, json::is_hideable_json_string_byte)];
+    for (gadget, admits) in classes {
+        let aux: Vec<usize> = (1..gadget.word_count).collect();
+        for lane in 0..8 {
+            for byte in 0..=255u8 {
+                let mut bytes = [CLASS_FILLER; 8];
+                bytes[lane] = byte;
+                let mut words = vec![0u64; gadget.word_count];
+                words[0] = u64::from_le_bytes(bytes);
+                solve_unknown_words(gadget, &mut words, &aux).unwrap();
+                assert_eq!(gadget.eval_check(&words), admits(byte), "byte {byte:#04x} at {lane}");
+            }
+        }
+    }
+}
+
 /// Construct the canonical 5-byte RFC 8446 §5.2 TLS 1.3 `TLSCiphertext` AAD header
 /// `[0x17, 0x03, 0x03, len_hi, len_lo]` where `len = inner_pt_bytes + 16`.
 pub fn tls13_record_aad(inner_pt_bytes: usize) -> Result<[u8; 5], ZkTlsError> {
@@ -293,9 +316,10 @@ pub const POLY1305_STEP_SHA256: &str = "6b5b80efc8578f8ad7265dedec17988cca5578ad
 pub const POLY1305_FINALIZE_WPROG: &[u8] = include_bytes!("../artifacts/poly1305_finalize.wprog");
 pub const POLY1305_FINALIZE_SHA256: &str = "1f8077e5c61b94e549ec88b241fa0bfe4b78a0b43cbd721dfaa9fec65db68e31";
 
-/// Lean-emitted printable-ASCII hidden request-header value byte (`0x20..=0x7e`).
-pub const HTTP11_HEADER_VALUE_BYTE_WPROG: &[u8] = include_bytes!("../artifacts/http11_header_value_byte.wprog");
-pub const HTTP11_HEADER_VALUE_BYTE_SHA256: &str = "20e56cfecc4aa2a9cef7bc222c52b011dd5b61f61f79cd2eb108b6309514c08e";
+/// Lean-emitted check that the eight bytes of a word are printable ASCII, `0x20..=0x7e`
+/// (`PanZk.ZkTls.ByteClassEmit.printableProg`).
+pub const PRINTABLE_WORD_WPROG: &[u8] = include_bytes!("../artifacts/printable_word.wprog");
+pub const PRINTABLE_WORD_SHA256: &str = "00230dda9ab9c1ef7fb0cdf1c60c040524f4b45322e0fe88a3c85a86d73ea044";
 
 /// Lean-emitted SHA-256 compression (`PanZk.ZkTls.HkdfSha256Emit.sha256CompressProg`).
 pub const SHA256_COMPRESS_WPROG: &[u8] = include_bytes!("../artifacts/sha256_compress.wprog");
@@ -305,10 +329,10 @@ pub const SHA256_COMPRESS_SHA256: &str = "d3b849958ce3d75ab61b3032d3240234a3963d
 pub const XOR3_WPROG: &[u8] = include_bytes!("../artifacts/xor3.wprog");
 pub const XOR3_SHA256: &str = "2e795036813a7a94242b193d80ea0a381915284cf012587008a40d1c401a8b60";
 
-/// Lean-emitted hidden JSON string byte, not a control byte, `"` or `\`
-/// (`PanZk.ZkTls.JsonStringByteEmit.jsonStringByteProg`).
-pub const JSON_STRING_BYTE_WPROG: &[u8] = include_bytes!("../artifacts/json_string_byte.wprog");
-pub const JSON_STRING_BYTE_SHA256: &str = "617fcbbd8f877dec1d9c8d8686cd0f40e22c8eebf2f2aa0e9c4a7ab6610737bb";
+/// Lean-emitted check that no byte of a word is a control byte, `"` or `\`
+/// (`PanZk.ZkTls.ByteClassEmit.jsonStringProg`).
+pub const JSON_STRING_WORD_WPROG: &[u8] = include_bytes!("../artifacts/json_string_word.wprog");
+pub const JSON_STRING_WORD_SHA256: &str = "466d3fc4cf3054306a92995d50093eb21485f780b515712712cfc9d04e1d3742";
 
 fn sha256_hex(bytes: &[u8]) -> String {
     sha256(bytes).iter().map(|b| format!("{b:02x}")).collect()
@@ -333,10 +357,10 @@ struct PinnedChaChaPolyGadgets {
     poly1305_step0: WordSystem,
     poly1305_step: WordSystem,
     poly1305_finalize: WordSystem,
-    http11_header_value_byte: WordSystem,
+    printable_word: WordSystem,
     sha256_compress: WordSystem,
     xor3: WordSystem,
-    json_string_byte: WordSystem,
+    json_string_word: WordSystem,
 }
 
 fn pinned_chacha_poly_gadgets() -> &'static PinnedChaChaPolyGadgets {
@@ -359,13 +383,7 @@ fn pinned_chacha_poly_gadgets() -> &'static PinnedChaChaPolyGadgets {
             10,
             "poly1305_finalize",
         ),
-        http11_header_value_byte: load_pinned_wprg(
-            HTTP11_HEADER_VALUE_BYTE_WPROG,
-            HTTP11_HEADER_VALUE_BYTE_SHA256,
-            16,
-            18,
-            "http11_header_value_byte",
-        ),
+        printable_word: load_pinned_wprg(PRINTABLE_WORD_WPROG, PRINTABLE_WORD_SHA256, 5, 7, "printable_word"),
         sha256_compress: load_pinned_wprg(
             SHA256_COMPRESS_WPROG,
             SHA256_COMPRESS_SHA256,
@@ -374,7 +392,7 @@ fn pinned_chacha_poly_gadgets() -> &'static PinnedChaChaPolyGadgets {
             "sha256_compress",
         ),
         xor3: load_pinned_wprg(XOR3_WPROG, XOR3_SHA256, 3, 1, "xor3"),
-        json_string_byte: load_pinned_wprg(JSON_STRING_BYTE_WPROG, JSON_STRING_BYTE_SHA256, 24, 27, "json_string_byte"),
+        json_string_word: load_pinned_wprg(JSON_STRING_WORD_WPROG, JSON_STRING_WORD_SHA256, 9, 11, "json_string_word"),
     })
 }
 
@@ -489,15 +507,44 @@ struct PolyStepLayout {
     pc: [usize; 3],
 }
 
-struct PrintableByteLayout {
-    byte_idx: usize,
-    words: [usize; 16],
+/// One embedding of a byte-class gadget: the hidden bytes of one plaintext word.
+struct ByteClassLayout {
+    /// The plaintext word, and which of its bytes are hidden under this class.
+    pt_word: usize,
+    lanes: Range<usize>,
+    /// The word the gadget reads. It is `pt_word` when all eight bytes are hidden; otherwise a
+    /// word of its own, equal to the plaintext on `lanes` and [`CLASS_FILLER`] elsewhere.
+    class_word: usize,
+    /// The gadget's other words, which its rows determine.
+    aux: Vec<usize>,
 }
 
-/// One hidden JSON string byte: its plaintext index and the gadget's words, bits first.
-struct JsonStringByteLayout {
-    byte_idx: usize,
-    words: [usize; 24],
+/// A space, which both byte classes admit.
+const CLASS_FILLER: u8 = b' ';
+
+/// Constrain every plaintext byte of `ranges` with `gadget`, one embedding per plaintext word.
+fn embed_byte_class(
+    comp: &mut WordSystemComposer,
+    gadget: &WordSystem,
+    ranges: &[Range<usize>],
+    enc_blocks: &[EncBlockLayout],
+) -> Vec<ByteClassLayout> {
+    let mut out = Vec::new();
+    for range in ranges {
+        let mut at = range.start;
+        while at < range.end {
+            let end = range.end.min(at - at % 8 + 8);
+            let lanes = at % 8..at % 8 + (end - at);
+            let pt_word = enc_blocks[at / 64].pt_words[(at % 64) / 8];
+            let class_word = if lanes.len() == 8 { pt_word } else { comp.alloc_word() };
+            let aux = comp.alloc_vec(gadget.word_count - 1);
+            let words: Vec<usize> = core::iter::once(class_word).chain(aux.iter().copied()).collect();
+            comp.embed(gadget, &words).expect("embed byte class");
+            out.push(ByteClassLayout { pt_word, lanes, class_word, aux });
+            at = end;
+        }
+    }
+    out
 }
 
 struct WordChaChaPolyLayout {
@@ -506,8 +553,7 @@ struct WordChaChaPolyLayout {
     otk_intermediates: Vec<usize>,
     otk: [usize; 4],
     enc_blocks: Vec<EncBlockLayout>,
-    printable_bytes: Vec<PrintableByteLayout>,
-    json_bytes: Vec<JsonStringByteLayout>,
+    byte_classes: Vec<ByteClassLayout>,
     schedule: Option<ScheduleLayout>,
     mac_data: Vec<u8>,
     poly_steps: Vec<PolyStepLayout>,
@@ -606,27 +652,10 @@ fn build_word_chacha_poly_system(
         enc_blocks.push(EncBlockLayout { ctr_nonce0, pt_words, ct_words, intermediates });
     }
 
-    // Hidden request-header value bytes are still constrained: the Lean-emitted Boolean gadget
-    // proves 0x20..=0x7e for every byte without revealing it.
-    let printable_count = printable.iter().map(|r| r.len()).sum();
-    let mut printable_bytes = Vec::with_capacity(printable_count);
-    for range in printable {
-        for byte_idx in range.clone() {
-            let words = comp.alloc_words::<16>();
-            comp.embed(&g.http11_header_value_byte, &words).expect("embed printable header byte");
-            printable_bytes.push(PrintableByteLayout { byte_idx, words });
-        }
-    }
-
-    // Hidden JSON string bytes: the Lean-emitted gadget excludes control bytes, `"` and `\`.
-    let mut json_bytes = Vec::with_capacity(json_hidden.iter().map(|r| r.len()).sum());
-    for range in json_hidden {
-        for byte_idx in range.clone() {
-            let words = comp.alloc_words::<24>();
-            comp.embed(&g.json_string_byte, &words).expect("embed hidden JSON string byte");
-            json_bytes.push(JsonStringByteLayout { byte_idx, words });
-        }
-    }
+    // Hidden bytes are still constrained: header values are printable ASCII, JSON string content
+    // is neither a control byte nor `"` nor `\`.
+    let mut byte_classes = embed_byte_class(&mut comp, &g.printable_word, printable, &enc_blocks);
+    byte_classes.extend(embed_byte_class(&mut comp, &g.json_string_word, json_hidden, &enc_blocks));
 
     // A record bound to its handshake derives the key, the nonce and every block counter from
     // the hidden handshake secret instead of taking them from the prover.
@@ -749,8 +778,7 @@ fn build_word_chacha_poly_system(
         otk_intermediates,
         otk,
         enc_blocks,
-        printable_bytes,
-        json_bytes,
+        byte_classes,
         schedule,
         mac_data,
         poly_steps,
@@ -846,26 +874,18 @@ fn build_word_chacha_poly_wiring(
         }
     }
 
-    // 2c. Wire each hidden printable byte's eight Boolean witnesses to the corresponding secret
-    //     plaintext bits. The gadget constrains those witnesses to 0/1; no value bit is fixed public.
-    for printable in &wlayout.printable_bytes {
-        let in_blk = printable.byte_idx % 64;
-        let pt_word = wlayout.enc_blocks[printable.byte_idx / 64].pt_words[in_blk / 8];
-        for bit in 0..8 {
-            let src = word_co.bit_position(spine_layout, pt_word, 8 * (in_blk % 8) + bit);
-            let dst = word_co.bit_position(spine_layout, printable.words[bit], 0);
-            w.equal(src, dst);
-        }
-    }
-
-    // 2d. The same for each hidden JSON string byte and its gadget.
-    for class in &wlayout.json_bytes {
-        let in_blk = class.byte_idx % 64;
-        let pt_word = wlayout.enc_blocks[class.byte_idx / 64].pt_words[in_blk / 8];
-        for bit in 0..8 {
-            let src = word_co.bit_position(spine_layout, pt_word, 8 * (in_blk % 8) + bit);
-            let dst = word_co.bit_position(spine_layout, class.words[bit], 0);
-            w.equal(src, dst);
+    // 2c. A class word that is not the plaintext word itself: its hidden bytes are the plaintext's,
+    //     the others are filler.
+    for class in wlayout.byte_classes.iter().filter(|class| class.class_word != class.pt_word) {
+        for lane in 0..8 {
+            if class.lanes.contains(&lane) {
+                for bit in 0..8 {
+                    let src = word_co.bit_position(spine_layout, class.pt_word, 8 * lane + bit);
+                    w.equal(src, word_co.bit_position(spine_layout, class.class_word, 8 * lane + bit));
+                }
+            } else {
+                w.fix_word(word_co.bit_position(spine_layout, class.class_word, 8 * lane), CLASS_FILLER as u64, 8);
+            }
         }
     }
 
@@ -1250,20 +1270,10 @@ pub(crate) fn prove_word_spine_with(
         }
     }
 
-    for printable in &wlayout.printable_bytes {
-        let byte = pt[printable.byte_idx];
-        let bits: [u64; 8] = core::array::from_fn(|bit| ((byte >> bit) & 1) as u64);
-        for (dst, bit) in printable.words[..8].iter().zip(bits) {
-            words[*dst] = bit;
-        }
-        words[printable.words[8]] = bits[5] & bits[6];
-        words[printable.words[9]] = bits[5] ^ bits[6] ^ bits[5] & bits[6];
-        words[printable.words[10]] = bits[0] & bits[1];
-        let mut previous = words[printable.words[10]];
-        for (word, next_bit) in [(11, 2), (12, 3), (13, 4), (14, 5), (15, 6)] {
-            previous &= bits[next_bit];
-            words[printable.words[word]] = previous;
-        }
+    for class in &wlayout.byte_classes {
+        let mut bytes = [CLASS_FILLER; 8];
+        bytes[class.lanes.clone()].copy_from_slice(&words[class.pt_word].to_le_bytes()[class.lanes.clone()]);
+        words[class.class_word] = u64::from_le_bytes(bytes);
     }
 
     // Poly1305 steps and the multiplications' operands:
@@ -1353,16 +1363,9 @@ pub(crate) fn prove_word_spine_with(
     words[wlayout.tag_words[1]] = t1;
     words[wlayout.tag_tc0] = tc0;
 
-    // Gadget words nobody computes by hand: each hidden JSON byte's chains and the whole key
-    // schedule below the handshake secret.
-    let mut unknown = Vec::new();
-    for class in &wlayout.json_bytes {
-        let byte = pt[class.byte_idx];
-        for (bit, &word) in class.words[..8].iter().enumerate() {
-            words[word] = ((byte >> bit) & 1) as u64;
-        }
-        unknown.extend_from_slice(&class.words[8..]);
-    }
+    // Gadget words nobody computes by hand: the byte classes' and the whole key schedule below the
+    // handshake secret.
+    let mut unknown: Vec<usize> = wlayout.byte_classes.iter().flat_map(|class| class.aux.iter().copied()).collect();
     let derived_iv = match (&wlayout.schedule, bound) {
         (Some(schedule), Some((handshake_secret, binding))) => {
             let secret = application_traffic_secret(handshake_secret, binding.direction, &binding.handshake_hash);

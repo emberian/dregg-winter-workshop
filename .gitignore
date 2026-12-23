@@ -922,8 +922,8 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/fp_ragged.sembook
 /panzk/crates/panzk-zktls/artifacts/sha256_compress.wprog
 /panzk/crates/panzk-zktls/artifacts/xor3.wprog
-/panzk/crates/panzk-zktls/artifacts/http11_header_value_byte.wprog
-/panzk/crates/panzk-zktls/artifacts/json_string_byte.wprog
+/panzk/crates/panzk-zktls/artifacts/printable_word.wprog
+/panzk/crates/panzk-zktls/artifacts/json_string_word.wprog
 /panzk/crates/panzk-zkvm/descriptors/prefix_spine_d4.slbc
 /panzk/crates/panzk-zkvm/descriptors/uniform_blind_vc_c5_r5_h2.slbc
 /panzk/crates/panzk-zkvm/artifacts/zolean/futamura_upgrade_policy.sembook

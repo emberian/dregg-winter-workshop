@@ -7,7 +7,7 @@
 //!
 //! The verifier parses the document itself. It sees every byte except the *hidden* ones, which
 //! the proof constrains to be ordinary string content: not a control byte, not `"`, not `\`
-//! (`PanZk.ZkTls.JsonStringByteEmit`, one gadget per hidden byte). A hidden byte may sit only in
+//! (`PanZk.ZkTls.ByteClassEmit`, one gadget per plaintext word). A hidden byte may sit only in
 //! the body of a string *value*, never in a key, in structure or inside an escape sequence, so it
 //! cannot end its string, start an escape or stand for punctuation, and the parse of the visible
 //! bytes is the parse of the real document. [`extract_json_path`] is that parse:

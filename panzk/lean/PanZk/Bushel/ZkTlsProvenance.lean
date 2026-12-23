@@ -1,5 +1,6 @@
+import Dsig.Prelude.CollisionIn
 import PanZk.ZkTls.HkdfSha256Emit
-import PanZk.ZkTls.HttpHeaderValueEmit
+import PanZk.ZkTls.ByteClassEmit
 
 /-! # `PanZk.Bushel.ZkTlsProvenance` — what an accepted zkTLS oracle discharge proves
 
@@ -26,7 +27,8 @@ them. What can go wrong is named instead, each as the winning condition of a sta
 
 * `SigForgery`: a signature that verifies under the pinned proxy's key on a message the proxy
   never signed;
-* `KeyHashCollision`, `RecordCollision`: two keys, or two records, with one digest;
+* `KeyHashCollision`, `RecordCollision`: the transcript's key collides with the pinned proxy's key,
+  or a server-sent record at that server and timestamp collides with the transcript's record;
 * `ProofForgery`: a verifying proof of a statement no key opens;
 * `AeadForgery`: a key that opens a record some server sent to a plaintext other than the one
   the server encrypted (the cipher does not commit to its key, so this is the event a holder
@@ -52,7 +54,7 @@ sign the transcript (`threshold_discharge_provenance`). With fewer than `t` memb
 honest member signed, and the server alone held the key while the response was in flight; the
 AEAD event left is ciphertext integrity, not key commitment. `Concrete` instantiates the schedule
 with `HMAC-SHA256` over the emitted `sha256_compress.wprog` (`ScheduleRun.sound`, from
-`sha256Compress_sound`), ties hidden header bytes to `http11HeaderValueByte_sound`, and reduces
+`sha256Compress_sound`), ties hidden header bytes to `printable_sat_iff`, and reduces
 `ProofForgery` to the knowledge soundness of the record argument (`CircuitExtraction`).
 
 Bytes are modelled as natural numbers; `23` is the content type `0x17`. -/
@@ -180,11 +182,11 @@ structure World (P : Prims) where
 abbrev SigForgery {P : Prims} (W : World P) : Prop :=
   ∃ m σ, P.sigVerify W.proxyKey m σ = true ∧ ¬W.signed m
 
-abbrev KeyHashCollision {P : Prims} (W : World P) : Prop :=
-  ∃ pk, pk ≠ W.proxyKey ∧ P.hashKey pk = P.hashKey W.proxyKey
+abbrev KeyHashCollision {P : Prims} (W : World P) (t : Transcript P) : Prop :=
+  Dsig.CollisionIn P.hashKey [t.pk, W.proxyKey]
 
-abbrev RecordCollision (P : Prims) : Prop :=
-  ∃ r r' : Record, r ≠ r' ∧ P.hashRecord r = P.hashRecord r'
+abbrev RecordCollision {P : Prims} (W : World P) (t : Transcript P) : Prop :=
+  ∃ r pt, W.sent t.sni t.ts r pt ∧ Dsig.CollisionIn P.hashRecord [r, t.record]
 
 abbrev ProofForgery (P : Prims) : Prop :=
   ∃ st π, P.proofVerify st π = true ∧ ¬Opens P st
@@ -206,7 +208,7 @@ opens the record to a framed response carrying the attested slice; or a signatur
 key hashes collide, or the proof system was broken. -/
 theorem discharge_sound {P : Prims} (W : World P) (c : Caveat P) (t : Transcript P)
     (hpin : c.keyHash = P.hashKey W.proxyKey) (hacc : accepts c t = true) :
-    SigForgery W ∨ KeyHashCollision W ∨ ProofForgery P ∨
+    SigForgery W ∨ KeyHashCollision W t ∨ ProofForgery P ∨
       (W.signed t.msg ∧ t.sni = c.sni ∧ c.minTs ≤ t.ts ∧ t.ts ≤ c.maxTs ∧
         P.framed t.header t.record.ct.length = true ∧ Opens P (statement c t) ∧
         requestPinOk c t = true ∧ recordSeqPinOk c t = true) := by
@@ -219,7 +221,8 @@ theorem discharge_sound {P : Prims} (W : World P) (c : Caveat P) (t : Transcript
     · refine Or.inl ⟨t.msg, t.sig, ?_, hsigned⟩
       rw [← hpk]
       exact hsig
-  · exact Or.inr (Or.inl ⟨t.pk, hpk, hkey.trans hpin⟩)
+  · exact Or.inr (Or.inl ⟨t.pk, List.mem_cons_self, W.proxyKey,
+      List.mem_cons_of_mem _ List.mem_cons_self, hpk, hkey.trans hpin⟩)
 
 /-- Provenance. If the proxy signs only for records it relayed from the server it names, an
 accepted discharge means the named server sent this record inside the caveat's window, and the
@@ -229,7 +232,7 @@ theorem discharge_provenance {P : Prims} (W : World P) (c : Caveat P) (t : Trans
     (hpin : c.keyHash = P.hashKey W.proxyKey)
     (hproxy : ∀ m, W.signed m → ∃ r pt, P.hashRecord r = m.record ∧ W.sent m.sni m.ts r pt)
     (hacc : accepts c t = true) :
-    SigForgery W ∨ KeyHashCollision W ∨ RecordCollision P ∨ ProofForgery P ∨ AeadForgery W ∨
+    SigForgery W ∨ KeyHashCollision W t ∨ RecordCollision W t ∨ ProofForgery P ∨ AeadForgery W ∨
       ∃ pt, W.sent c.sni t.ts t.record pt ∧ c.minTs ≤ t.ts ∧ t.ts ≤ c.maxTs ∧
         P.framed t.header t.record.ct.length = true ∧ Carries (statement c t) pt ∧
         requestPinOk c t = true ∧ recordSeqPinOk c t = true := by
@@ -245,7 +248,8 @@ theorem discharge_provenance {P : Prims} (W : World P) (c : Caveat P) (t : Trans
         rw [← hsni]
         exact hsent
       · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨t.sni, t.ts, t.record, pt, k, pt', hsent, hopen, hpt⟩))))
-    · exact Or.inr (Or.inr (Or.inl ⟨r, t.record, hrec, hr⟩))
+    · exact Or.inr (Or.inr (Or.inl ⟨r, pt, hsent, r, List.mem_cons_self, t.record,
+        List.mem_cons_of_mem _ List.mem_cons_self, hrec, hr⟩))
 
 /-! ## Each clause of the check refuses on its own -/
 
@@ -354,18 +358,18 @@ def fabricatedTranscript : Transcript fabricationPrims where
 
 theorem tooth_without_the_notary_a_fabricated_record_is_accepted :
     acceptsWithoutNotary fabricatedCaveat fabricatedTranscript = true ∧
-      ¬SigForgery fabricationWorld ∧ ¬KeyHashCollision fabricationWorld ∧
-      ¬RecordCollision fabricationPrims ∧ ¬ProofForgery fabricationPrims ∧
+      ¬SigForgery fabricationWorld ∧ ¬KeyHashCollision fabricationWorld fabricatedTranscript ∧
+      ¬RecordCollision fabricationWorld fabricatedTranscript ∧ ¬ProofForgery fabricationPrims ∧
       ¬AeadForgery fabricationWorld ∧
       ¬∃ pt, fabricationWorld.sent fabricatedCaveat.sni fabricatedTranscript.ts
         fabricatedTranscript.record pt := by
   refine ⟨by decide, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · rintro ⟨_, _, h, _⟩
     exact Bool.false_ne_true h
-  · rintro ⟨pk, hne, _⟩
+  · rintro ⟨a, _, b, _, hne, _⟩
     exact hne rfl
-  · rintro ⟨r, r', hne, h⟩
-    exact hne h
+  · rintro ⟨_, _, h, _⟩
+    exact h
   · rintro ⟨st, π, hv, hno⟩
     exact hno ⟨π, π, rfl, of_decide_eq_true hv⟩
   · rintro ⟨_, _, _, _, _, _, h, _⟩
@@ -512,8 +516,8 @@ structure World (P : Prims) where
 abbrev SigForgery {P : Prims} (W : World P) : Prop :=
   ∃ m σ, P.sigVerify W.proxyKey m σ = true ∧ ¬W.signed m
 
-abbrev KeyHashCollision {P : Prims} (W : World P) : Prop :=
-  ∃ pk, pk ≠ W.proxyKey ∧ P.hashKey pk = P.hashKey W.proxyKey
+abbrev KeyHashCollision {P : Prims} (W : World P) (t : Transcript P) : Prop :=
+  Dsig.CollisionIn P.hashKey [t.pk, W.proxyKey]
 
 abbrev ProofForgery (P : Prims) : Prop :=
   ∃ st π, P.proofVerify st π = true ∧ ¬Opens P st
@@ -534,7 +538,7 @@ that both records open to their claimed HTTP statements, unless a signature, key
 was forged. In particular, the request pin is over the opened request line, not an external label. -/
 theorem discharge_sound {P : Prims} (W : World P) (c : Caveat P) (t : Transcript P)
     (hpin : c.keyHash = P.hashKey W.proxyKey) (hacc : accepts c t = true) :
-    SigForgery W ∨ KeyHashCollision W ∨ ProofForgery P ∨
+    SigForgery W ∨ KeyHashCollision W t ∨ ProofForgery P ∨
       (W.signed t.msg ∧ t.sni = c.sni ∧ c.minTs ≤ t.ts ∧ t.ts ≤ c.maxTs ∧
         P.requestFramed t.requestHeader t.requestRecord.ct.length t.sni t.methodTarget = true ∧
         P.responseFramed t.responseHeader t.responseRecord.ct.length = true ∧
@@ -556,7 +560,8 @@ theorem discharge_sound {P : Prims} (W : World P) (c : Caveat P) (t : Transcript
         exact Or.inr (Or.inr (Or.inr
           ⟨hsigned, hsni, hmin, hmax, hreqframe, hrespframe, hopenReq, hopenResp, hrequest, hseq⟩))
     · exact Or.inl ⟨t.msg, t.sig, hsig', hsigned⟩
-  · exact Or.inr (Or.inl ⟨t.pk, hpk, hkey.trans hpin⟩)
+  · exact Or.inr (Or.inl ⟨t.pk, List.mem_cons_self, W.proxyKey,
+      List.mem_cons_of_mem _ List.mem_cons_self, hpk, hkey.trans hpin⟩)
 
 theorem tooth_request_proof_refused {P : Prims} (c : Caveat P) (t : Transcript P)
     (h : P.proofVerify (requestStatement c t) t.requestProof = false) : accepts c t = false :=
@@ -779,11 +784,11 @@ abbrev CtxtForgery {P : Prims} {n : Nat} (W : World P n) : Prop :=
 abbrev SigForgery {P : Prims} {n : Nat} (W : World P n) : Prop :=
   ∃ i m σ, i ∉ W.corrupt ∧ P.sigVerify (W.keys i) m σ = true ∧ ¬W.signed i m
 
-abbrev KeyHashCollision {P : Prims} {n : Nat} (W : World P n) : Prop :=
-  ∃ i pk, pk ≠ W.keys i ∧ P.hashKey pk = P.hashKey (W.keys i)
+abbrev KeyHashCollision {P : Prims} {n : Nat} (W : World P n) (t : Transcript P n) : Prop :=
+  ∃ s ∈ t.signatures, Dsig.CollisionIn P.hashKey [s.pk, W.keys s.member]
 
-abbrev RecordCollision (P : Prims) : Prop :=
-  ∃ r r' : Record, r ≠ r' ∧ P.hashRecord r = P.hashRecord r'
+abbrev RecordCollision {P : Prims} {n : Nat} (W : World P n) (t : Transcript P n) : Prop :=
+  ∃ r, W.relayed t.msg.responseSeq r ∧ Dsig.CollisionIn P.hashRecord [r, t.response]
 
 abbrev ProofForgery (P : Prims) : Prop :=
   ∃ st π, P.proofVerify st π = true ∧ ¬ScheduleOpens P st
@@ -838,7 +843,7 @@ commit to its key: the opening key is derived. -/
 theorem threshold_discharge_provenance {P : Prims} {n : Nat} (W : World P n) (c : Caveat P n)
     (t : Transcript P n) (hproto : Protocol W) (hthr : c.threshold = W.threshold)
     (hpin : ∀ i, c.keyHash i = P.hashKey (W.keys i)) (hacc : accepts c t = true) :
-    SigForgery W ∨ KeyHashCollision W ∨ RecordCollision P ∨ ProofForgery P ∨ ShtsSecondPreimage W ∨
+    SigForgery W ∨ KeyHashCollision W t ∨ RecordCollision W t ∨ ProofForgery P ∨ ShtsSecondPreimage W ∨
       CtxtForgery W ∨
       ((∃ pt, W.serverSent t.msg.responseSeq t.response pt ∧ Carries (responseStatement c t) pt) ∧
         (∃ pt, P.aeadOpen (P.S.recordKey W.hs .client W.handshakeHash t.msg.requestSeq) t.request = some pt ∧
@@ -854,7 +859,9 @@ theorem threshold_discharge_provenance {P : Prims} {n : Nat} (W : World P n) (c 
   simp only [Bool.and_eq_true, decide_eq_true_eq] at hsig
   obtain ⟨hkey, hver⟩ := hsig
   rcases Classical.em (s.pk = W.keys s.member) with hpk | hpk
-  case inr => exact Or.inr (Or.inl ⟨s.member, s.pk, hpk, hkey.trans (hpin _)⟩)
+  case inr =>
+    exact Or.inr (Or.inl ⟨s, hs, s.pk, List.mem_cons_self, W.keys s.member,
+      List.mem_cons_of_mem _ List.mem_cons_self, hpk, hkey.trans (hpin _)⟩)
   rw [hpk] at hver
   rcases Classical.em (W.signed s.member t.msg) with hsigned | hsigned
   case inr => exact Or.inl ⟨s.member, t.msg, s.sig, hhonest, hver, hsigned⟩
@@ -877,7 +884,9 @@ theorem threshold_discharge_provenance {P : Prims} {n : Nat} (W : World P n) (c 
   rw [hhs] at hdec hdecq
   -- The relayed record is this response, or digests collide.
   rcases Classical.em (r = t.response) with hrr | hrr
-  case inr => exact Or.inr (Or.inr (Or.inl ⟨r, t.response, hrr, hr.trans hresp⟩))
+  case inr =>
+    exact Or.inr (Or.inr (Or.inl ⟨r, hrelay, r, List.mem_cons_self, t.response,
+      List.mem_cons_of_mem _ List.mem_cons_self, hrr, hr.trans hresp⟩))
   subst hrr
   -- It was sent by the server, or forged without the key.
   rcases Classical.em (W.serverSent t.msg.responseSeq t.response pt) with hsent | hsent
@@ -977,15 +986,16 @@ def fabTranscript : Transcript fabPrims 1 where
 
 theorem tooth_without_deferred_release_a_fabricated_response_is_accepted :
     accepts fabCaveat fabTranscript = true ∧ ¬(fabWorld.corrupt.length < fabWorld.threshold) ∧
-      ¬SigForgery fabWorld ∧ ¬KeyHashCollision fabWorld ∧ ¬RecordCollision fabPrims ∧
+      ¬SigForgery fabWorld ∧ ¬KeyHashCollision fabWorld fabTranscript ∧
+      ¬RecordCollision fabWorld fabTranscript ∧
       ¬ProofForgery fabPrims ∧ ¬ShtsSecondPreimage fabWorld ∧ ¬CtxtForgery fabWorld ∧
       ¬∃ pt, fabWorld.serverSent fabTranscript.msg.responseSeq fabTranscript.response pt := by
   refine ⟨rfl, by decide, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · rintro ⟨i, _, _, hi, _, _⟩
     exact hi (List.mem_singleton.mpr (Fin.ext (Nat.lt_one_iff.mp i.isLt)))
-  · rintro ⟨_, pk, hne, _⟩
+  · rintro ⟨_, _, a, _, b, _, hne, _⟩
     exact hne rfl
-  · rintro ⟨r, r', hne, h⟩
+  · rintro ⟨_, _, r, _, r', _, hne, h⟩
     exact hne h
   · rintro ⟨st, π, hv, hno⟩
     simp only [Bool.and_eq_true, decide_eq_true_eq] at hv
@@ -1022,7 +1032,7 @@ whose row-level soundness is proved in `PanZk.ZkTls`. -/
 namespace PanZk.Bushel.ZkTlsProvenance.Concrete
 
 open PanZk.ZkTls.HkdfSha256Emit (sha256CompressProg sha256Compress_sound)
-open PanZk.ZkTls.HttpHeaderValueEmit (http11HeaderValueByteProg http11HeaderValueByte http11HeaderValueByte_sound)
+open PanZk.ZkTls.ByteClassEmit (printableProg printable byteAt printable_sat_iff)
 open PanZk.Passkey.Sha256Slab (u sIdx wIdx oIdx)
 open Dsig.Emit.RealCrypto (sha256Compress shaH0)
 open PanZk.Bushel.ZkTlsProvenance (Bytes Record)
@@ -1181,10 +1191,12 @@ theorem ScheduleRun.sound {hs helloHash handshakeHash : Word8} {dir : Dir}
   · rw [r.ivRun.sound, ht, hm, hd]
     rfl
 
-/-- A hidden header byte the gadget accepts is in the class `HeaderCarries` asks of it. -/
-theorem hidden_header_byte_in_class (w : Nat → BitVec 64) (hsat : http11HeaderValueByteProg.Sat w) :
-    32 ≤ (http11HeaderValueByte w).toNat ∧ (http11HeaderValueByte w).toNat ≤ 126 := by
-  have h := http11HeaderValueByte_sound w hsat
+/-- The hidden header bytes of a word the gadget accepts are in the class `HeaderCarries` asks of
+them. -/
+theorem hidden_header_bytes_in_class (w : Nat → BitVec 64) (hsat : printableProg.Sat w) (k : Nat)
+    (hk : k < 8) : 32 ≤ (byteAt (w 0) k).toNat ∧ (byteAt (w 0) k).toNat ≤ 126 := by
+  have h := (printable_sat_iff (w 0)).mp ⟨w, rfl, hsat⟩ k hk
+  simp only [printable, Bool.and_eq_true, decide_eq_true_eq] at h
   exact ⟨BitVec.le_def.mp h.1, BitVec.le_def.mp h.2⟩
 
 /-- `Threshold.Prims` over the concrete schedule. -/
