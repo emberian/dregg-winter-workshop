@@ -208,9 +208,13 @@ theorem wfSt_stepOp {b : SemBook} {src : SemSrc} (st : RSt) (op : SOp) (hop : wf
     exact h.cons (es := [_]) (by simp only [stepOp, opTwistRd, pushVal, M, E]; rfl) (by simp [WfEffect])
   case twistWr cell v =>
     exact h.cons (es := [_]) (by simp only [stepOp, opTwistWr, M]; rfl) (by simp [WfEffect])
+  case and a b =>
+    refine h.of_eq ?_
+    simp only [stepOp, opAnd]
+    split <;> rfl
   all_goals
-    exact h.of_eq (by simp only [stepOp, opAnd, opOr, opAdd, opLtu, opZero, opBit0, opMux, opTrap,
-      trapState, pushVal, A, I, E])
+    exact h.of_eq (by simp only [stepOp, opOr, opAdd, opLtu, opZero, opBit0, opMux, opTrap,
+      trapState, pushVal, A, I, M])
 
 /-- The extension-field operations add field rows and no port. -/
 theorem wfSt_stepX {b : SemBook} {src : SemSrc} (sb : Nat) (p : RSt × XSt) (op : SOp)

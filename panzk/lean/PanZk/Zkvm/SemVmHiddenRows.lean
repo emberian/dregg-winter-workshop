@@ -113,6 +113,9 @@ theorem step_words (sb : Nat) (p : RSt × XSt) (op : SOp) (h : justWords op = tr
   case shift =>
     simp only [stepX, stepOp, opShift]
     split <;> simp [pushVal, mat_muls]
+  case and =>
+    simp only [stepX, stepOp, opAnd]
+    split <;> rfl
   all_goals
     simp [stepX, stepOp, opTrap, trapState, opAdd, opBit0, opMux, opRead, opAlloc, opHashRead, opHashAlloc,
       opHash, opHashAl, opCall, callState, opLook, opPeek, opTread, opTwistRd, opTwistWr, pushVal, pushVals,

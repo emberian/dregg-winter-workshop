@@ -100,9 +100,12 @@ theorem keys_stepOp (st : RSt) (op : SOp) :
   case block c ins => exact keys_add [_] _ (by simp only [stepOp, opBlock, L]; rfl) rfl
   case twistRd p cell c a => exact keys_add [_] _ (by simp only [stepOp, opTwistRd, pushVal, M, E]; rfl) rfl
   case twistWr cell v => exact keys_add [_] _ (by simp only [stepOp, opTwistWr, M]; rfl) rfl
+  case and a b =>
+    simp only [stepOp, opAnd]
+    split <;> rfl
   all_goals
-    exact keys_add [] _ (by simp only [stepOp, opAnd, opOr, opAdd, opLtu, opZero, opBit0, opMux, opTrap,
-      trapState, pushVal, A, I, E]; rfl) rfl
+    exact keys_add [] _ (by simp only [stepOp, opOr, opAdd, opLtu, opZero, opBit0, opMux, opTrap,
+      trapState, pushVal, A, I, M]; rfl) rfl
 
 theorem keys_stepX (sb : Nat) (p : RSt × XSt) (op : SOp) :
     (stepX sb p op).1.effects.filterMap effKey = (opKey op).toList ++ p.1.effects.filterMap effKey := by

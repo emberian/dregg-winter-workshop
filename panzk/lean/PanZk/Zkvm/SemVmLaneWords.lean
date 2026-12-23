@@ -287,7 +287,7 @@ theorem next_stepOp (st : RSt) (op : SOp) : st.next ≤ (stepOp st op).next := b
     exact Nat.le_add_right_of_le (Nat.le_trans h1 h2)
   | bit0 a => exact next_mask _ _
   | mux m t f => exact Nat.le_succ_of_le (next_mask _ _)
-  | trap c => exact Nat.le_add_right_of_le (next_enable _ _)
+  | trap c => exact Nat.le_succ_of_le (Nat.le_trans (next_mask _ _) (next_mat _ _))
   | consRead c p => exact Nat.le_add_right_of_le (Nat.le_trans (next_enable _ _) (next_mat _ _))
   | consAlloc c f g =>
     exact Nat.le_add_right_of_le (Nat.le_trans (next_enable _ _) (Nat.le_trans (next_mat _ _) (next_mat _ _)))
@@ -312,7 +312,11 @@ theorem next_stepOp (st : RSt) (op : SOp) : st.next ≤ (stepOp st op).next := b
   | twistRd p cell c a => exact Nat.le_trans (next_enable _ _) (next_mat _ _)
   | twistWr cell v => exact next_mat _ _
   | reserve n => exact Nat.le_add_right _ _
-  | and a b => exact Nat.le_succ _
+  | and a b =>
+    simp only [stepOp, opAnd]
+    split
+    · exact Nat.le_refl _
+    · exact Nat.le_succ _
   | or a b => exact Nat.le_succ _
   | ltu a b => exact Nat.le_succ _
   | isZero a => exact Nat.le_succ _
@@ -389,7 +393,19 @@ theorem below_stepOp {st : RSt} (h : Below M st) (op : SOp) (hop : tidyOp M op =
   | const c => exact h.add [_] [] rfl rfl rfl rfl rfl rfl rfl (by simp) (by simp)
   | xor a b => exact h.add [_] [] rfl rfl rfl rfl rfl rfl rfl (by simpa using lb_xor (V a) (V b)) (by simp)
   | not a => exact h.add [_] [] rfl rfl rfl rfl rfl rfl rfl (by simpa using lb_not (V a)) (by simp)
-  | and a b => exact h.add [_] [] rfl rfl rfl rfl rfl rfl rfl (by simp; exact hM) (by simp)
+  | and a b =>
+    simp only [stepOp, opAnd] at hM ⊢
+    split
+    · rename_i l hl
+      refine h.add [l] [] rfl rfl rfl rfl rfl rfl rfl (fun l' hl' => ?_) (by simp)
+      rw [List.mem_singleton.mp hl']
+      intro t ht
+      obtain ⟨u, hu, e⟩ := WordLin.andFuse?_mem hl t ht
+      rw [← e]
+      exact (List.mem_append.mp hu).elim (V a u) (V b u)
+    · rename_i hn
+      rw [hn] at hM
+      exact h.add [_] [] rfl rfl rfl rfl rfl rfl rfl (by simp; exact hM) (by simp)
   | or a b => exact h.add [_] [] rfl rfl rfl rfl rfl rfl rfl (by simp; exact hM) (by simp)
   | shift a op =>
     simp only [stepOp, opShift] at hM ⊢
@@ -420,10 +436,14 @@ theorem below_stepOp {st : RSt} (h : Below M st) (op : SOp) (hop : tidyOp M op =
     obtain ⟨h1, _⟩ := below_mask h (V m) (Nat.le_of_lt hM')
     exact h1.add [_] [] rfl rfl rfl rfl rfl rfl rfl (by simp; exact hM') (by simp)
   | trap c =>
-    have hM' : (enable (val st c) st).2.next + 2 ≤ M := hM
-    obtain ⟨h1, _, _⟩ := below_enable h (V c) (by omega)
+    have hM' : (materialize (asMask (val st c) st).2.ok (asMask (val st c) st).2).2.next < M := hM
+    have m2 := next_mat (asMask (val st c) st).2.ok (asMask (val st c) st).2
+    obtain ⟨h0, _⟩ := below_mask h (V c) (by omega)
+    obtain ⟨h1, ho⟩ := below_mat h0 h0.ok (Nat.le_of_lt hM')
+    have two : ∀ i, i < M → LB M (maskTwo i) := fun i hi =>
+      lb_xor ((lb_shift _ _).mpr hi) ((lb_shift _ _).mpr hi)
     refine ⟨h1.pos, h1.env, fun e he => ?_, h1.ens, (lb_shift _ _).mpr hM',
-      lb_xor h1.status ((lb_word _).mpr (Nat.lt_of_succ_lt hM')), h1.fuel, h1.eff⟩
+      lb_xor (lb_xor h1.status (two _ ho)) (two _ hM'), h1.fuel, h1.eff⟩
     rcases List.mem_cons.mp he with rfl | he
     · exact hM'
     · exact h1.mat e he

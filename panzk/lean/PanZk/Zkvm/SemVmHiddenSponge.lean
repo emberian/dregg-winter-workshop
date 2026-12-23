@@ -25,7 +25,10 @@ theorem lookup_step (st : RSt) (op : SOp) (h : lookupOnly op = true) :
     (stepOp st op).effects.flatMap Effect.alignedPorts = st.effects.flatMap Effect.alignedPorts := by
   cases op
   case hashAl => cases h
-  case and | or | ltu | isZero | neZero => rfl
+  case or | ltu | isZero | neZero => rfl
+  case and =>
+    simp only [stepOp, opAnd]
+    split <;> rfl
   case shift =>
     simp only [stepOp, opShift]
     split <;> simp [pushVal, materialize_effects_eq]

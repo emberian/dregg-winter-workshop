@@ -15,7 +15,7 @@
 //!      topological `rank` compaction.
 //! * **Half A ([`OneTimeFutamuraBridge`] & [`futamura_upgrade_policy_program`])**:
 //!   Public-predicate First-Futamura specialization to `PanZk.Zkvm.SemDsl` (`upgradePolicySemBook`,
-//!   `49` `WordAnd` rows `< 50`, `0` `IntMul` rows) + one-time hiding `.zolean` meta-implication
+//!   `29` `WordAnd` rows `< 50`, `0` `IntMul` rows) + one-time hiding `.zolean` meta-implication
 //!   `(FastCheckOk -> Goal)` linked via [`ZoleanCert::prove_modus_ponens_link`] over
 //!   `DRGLINK/BUS/v1` (`ZKU1`).
 
@@ -36,13 +36,13 @@ use crate::zolean::{
 };
 
 /// Embedded Lean-emitted First-Futamura specialized `UpgradeFloor` policy `SemBook`
-/// (`PanZk.ZkLean.ProofCompiler.upgradePolicySemBook`, `49` `WordAnd` rows `< 50`, `0` `IntMul` rows).
+/// (`PanZk.ZkLean.ProofCompiler.upgradePolicySemBook`, `29` `WordAnd` rows `< 50`, `0` `IntMul` rows).
 pub const FUTAMURA_UPGRADE_POLICY_SEMBOOK: &[u8] =
     include_bytes!("../artifacts/zolean/futamura_upgrade_policy.sembook");
 
 /// Canonical 48-byte `SemVmBookDigest` hex of `futamura_upgrade_policy.sembook`.
 pub const FUTAMURA_UPGRADE_POLICY_BOOK_DIGEST_HEX: &str =
-    "d2470c1efa2fd26c73d0ce871839b8375d7b9265a90f10bc047b177e417bcbcab5c803d3e9960ae493bd8a48e0198d66";
+    "143ea89b9a4021c848ad3155d4ed4ea91d2eb012a62066cbd9d39f9dcea98adf46639ae9f3c50885fbf84015f4001d91";
 
 /// Cached specialized First-Futamura `SemVmProgram` (`futamura_upgrade_policy.sembook`).
 pub fn futamura_upgrade_policy_program() -> &'static SemVmProgram {
@@ -1724,7 +1724,7 @@ impl UpgradePolicyPubInput {
 }
 
 /// Zero-knowledge `sem_vm` proof of the specialized First-Futamura `SemDsl` predicate
-/// `futamura_upgrade_policy.sembook` (`49` `WordAnd` rows `< 50`, `ZKU1`).
+/// `futamura_upgrade_policy.sembook` (`29` `WordAnd` rows `< 50`, `ZKU1`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpecializedPolicyZkCert {
     pub book_digest: BinDigest,
@@ -1789,7 +1789,7 @@ impl SpecializedPolicyZkCert {
 }
 
 /// Complete verification bundle emitted per instance by [`OneTimeFutamuraBridge::prove_instance`]:
-/// * `specialized_zk`: native 49-row `sem_vm` hiding ZK proof of `src_P(pub_i, batch_i) = 1`;
+/// * `specialized_zk`: native 29-row `sem_vm` hiding ZK proof of `src_P(pub_i, batch_i) = 1`;
 /// * `cert_fast_ok`: compact 2-step reflection `.zolean` exporting `⊢ FastCheckOk(code_i)`;
 /// * `cert_goal`: linked hiding `.zolean` theorem certificate proving `⊢ FloorStatement(code_i)`!
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1803,7 +1803,7 @@ pub struct LinkedFutamuraBundle {
 /// 1. Proves the meta-implication `⊢ FastCheckOk(code) -> FloorStatement(code)` **once** per target
 ///    code family as a reusable hiding [`ZoleanCert`] (`ZKU1`) exporting on `DRGLINK/BUS/v1`;
 /// 2. For arbitrarily many dynamic policy instances `(pub_i, secret_batch_i)`, runs & proves the
-///    49-row specialized `SemDsl` circuit `futamura_upgrade_policy.sembook` at native word speed and
+///    29-row specialized `SemDsl` circuit `futamura_upgrade_policy.sembook` at native word speed and
 ///    links it via [`ZoleanCert::prove_modus_ponens_link`] into a verified `.zolean` theorem certificate!
 pub struct OneTimeFutamuraBridge {
     pub env: HolographicEnv,
@@ -2043,7 +2043,7 @@ impl OneTimeFutamuraBridge {
         })
     }
 
-    /// Prove a policy instance `(input, secret_batch)` via the First-Futamura specialized 49-row
+    /// Prove a policy instance `(input, secret_batch)` via the First-Futamura specialized 29-row
     /// `SemDsl` circuit + **reusing** the pre-proved `meta_certs[code]` `.zolean` via
     /// [`ZoleanCert::prove_modus_ponens_link`]!
     pub fn prove_instance(
@@ -2055,9 +2055,9 @@ impl OneTimeFutamuraBridge {
         target: BinTarget,
         seed_tag: u8,
     ) -> Result<(LinkedFutamuraBundle, SemExecution), ZoleanError> {
-        // 1. Run & prove the 49-row specialized First-Futamura `SemDsl` book (`ZKU1`)!
+        // 1. Run & prove the 29-row specialized First-Futamura `SemDsl` book (`ZKU1`)!
         //    Any invalid policy (`DEAD_CODE`, `BAD_CODE`, `max_batch == 0`, `secret_batch == 0`,
-        //    `secret_batch > max_batch`) traps right here in 49 rows!
+        //    `secret_batch > max_batch`) traps right here in 29 rows!
         let (specialized_zk, sem_exec) =
             SpecializedPolicyZkCert::prove_zk(input, secret_batch, profile, [seed_tag; 32])?;
 
@@ -3507,7 +3507,7 @@ mod tests {
         assert_eq!(prog.regions().len(), 1);
         let and_rows = prog.regions()[0].system.consts.len();
         let mul_rows = prog.regions()[0].muls.len();
-        assert_eq!(and_rows, 49, "Lean-compiled SemDsl UpgradePolicy circuit has exactly 49 WordAnd rows");
+        assert_eq!(and_rows, 29, "Lean-compiled SemDsl UpgradePolicy circuit has exactly 29 WordAnd rows");
         assert!(and_rows < 50, "First-Futamura specialized region must be < 50 rows");
         assert_eq!(mul_rows, 0, "0 IntMul rows");
 
@@ -3537,7 +3537,7 @@ mod tests {
             OneTimeFutamuraBridge::setup_once(BinZkProfile::Standard128, 0x40).expect("setup once");
         let setup_once_ms = t_setup.elapsed().as_secs_f64() * 1000.0;
 
-        // 2. Prove specialized `futamura_upgrade_policy.sembook` (`49` rows!) standalone & linked across
+        // 2. Prove specialized `futamura_upgrade_policy.sembook` (`29` rows!) standalone & linked across
         //    multiple distinct policy instances (`NEW_CODE` and `FLOOR_CODE`) reusing the one-time meta-ZKP!
         let inst_new = UpgradePolicyPubInput {
             code: UpgradeCode::NEW_CODE,
@@ -3550,16 +3550,16 @@ mod tests {
             BinZkProfile::Standard128,
             [0x51; 32],
         )
-        .expect("prove 49-row specialized SemDsl in ZK");
+        .expect("prove 29-row specialized SemDsl in ZK");
         let spec_zk_ms = t_spec_only.elapsed().as_secs_f64() * 1000.0;
         assert!(matches!(
             &spec_cert.proof.opening,
             dsig_slab::zk::ZkSlabOpening::Uniform(_)
         ));
-        assert_eq!(spec_exec.activation_counts, vec![1], "1 lane activation of 49-row region");
+        assert_eq!(spec_exec.activation_counts, vec![1], "1 lane activation of 29-row region");
         spec_cert
             .verify(inst_new.pack_word(), BinZkProfile::Standard128)
-            .expect("verify 49-row specialized ZK proof");
+            .expect("verify 29-row specialized ZK proof");
 
         let t_link1 = Instant::now();
         let (bundle_new, _) = bridge
@@ -3617,7 +3617,7 @@ mod tests {
         );
 
         // 3. Negative Soundness Teeth (matching `ProofCompiler.lean` teeth 1:1):
-        // Tooth #1: `DEAD_CODE` (`on_settle = Refuse`) traps in 49 rows!
+        // Tooth #1: `DEAD_CODE` (`on_settle = Refuse`) traps in 29 rows!
         let dead_in = UpgradePolicyPubInput {
             code: UpgradeCode::DEAD_CODE,
             max_batch: 64,
@@ -3629,7 +3629,7 @@ mod tests {
             "DEAD_CODE must trap in specialized SemDsl circuit"
         );
 
-        // Tooth #2: `BAD_CODE` (`on_expired = Settle`, dropping expiry guard) traps in 49 rows!
+        // Tooth #2: `BAD_CODE` (`on_expired = Settle`, dropping expiry guard) traps in 29 rows!
         let bad_in = UpgradePolicyPubInput {
             code: UpgradeCode::BAD_CODE,
             max_batch: 64,

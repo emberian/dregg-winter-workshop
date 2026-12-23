@@ -76,7 +76,7 @@ const U64_ROUNDTRIP_FORALL_SEMBOOK: &[u8] =
     include_bytes!("../../../benchmarks/zklean_reproducible/u64_roundtrip_forall_symbolic.sembook");
 
 const U64_ROUNDTRIP_BOOK_DIGEST_HEX: &str =
-    "61a15fbf962a57b132dbc11ea2f3d706fe16dd906d09c0210af9fbd50e65f38a6027ad95a03b93278fc97fd630d06a9b";
+    "44c1a042502e3f4277d29d78750d4fcf58b404ad8e7d318ff7c4abcbc3a7416e4afd080775d35aacea16e5eb7d48c2ae";
 
 const CANON_MASK_WORD: u64 = 0x00FF_00FF_00FF_00FF;
 

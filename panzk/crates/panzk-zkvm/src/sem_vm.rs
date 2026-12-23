@@ -413,7 +413,7 @@ pub const DYNAMIC_DISPATCH_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/
 pub const DYNAMIC_DISPATCH_SEMBOOK_SHA256: &str = "cf29464db7db3af1bc338cda3d785337a2b5d5597cedc13ceae7cf68b05d06c5";
 
 pub const GUARDED_TRAP_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/guarded_trap.sembook");
-pub const GUARDED_TRAP_SEMBOOK_SHA256: &str = "795bdd9c3dd2d483c121c1e1575cbee203480d680a238ec43101c0b8b5b6b3c0";
+pub const GUARDED_TRAP_SEMBOOK_SHA256: &str = "6583f0d9f8f30a0c6b6030495fb1550ea159656ee04db2693af91e7697c65b25";
 
 pub const SKEWED_MULTI_REGION_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/skewed_multi_region.sembook");
 pub const SKEWED_MULTI_REGION_SEMBOOK_SHA256: &str = "4d65e31e7cd31f2c8848f3788ba5d506ffb5e38c03dbe088611d61c73eaf347c";
@@ -425,13 +425,13 @@ pub const SECRET_TRIP_COUNT_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm
 pub const SECRET_TRIP_COUNT_SEMBOOK_SHA256: &str = "f9101895571a2b18c4da442190beca886c384eb500c97cf17d4b6243949c7f63";
 
 pub const SUMCHECK_ROUNDS_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/sumcheck_rounds.sembook");
-pub const SUMCHECK_ROUNDS_SEMBOOK_SHA256: &str = "a26edcddb93c45e1110e5c1f002efc88a4eddfa5fceac7ec94bf55f324d6db49";
+pub const SUMCHECK_ROUNDS_SEMBOOK_SHA256: &str = "36a93f64a9b701c793d70e7460c580627d8f6ac58e3416bde959ad0c5398d587";
 
 pub const LAZY_MERKLE_ADJACENT_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/lazy_merkle_adjacent.sembook");
 pub const LAZY_MERKLE_ADJACENT_SEMBOOK_SHA256: &str = "d3879e0cd048348675528a340623a09ac3a602c046b2070626e7e9d8032110f1";
 
 pub const SUMCHECK_ROUNDS_ADJACENT_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/sumcheck_rounds_adjacent.sembook");
-pub const SUMCHECK_ROUNDS_ADJACENT_SEMBOOK_SHA256: &str = "f6102a21039e2a196e3b1507f0d6e1ab7992776199a7250350ef2927f4ae59f8";
+pub const SUMCHECK_ROUNDS_ADJACENT_SEMBOOK_SHA256: &str = "0117d969c37897bb8168d972dbae17cfcab1b3cc12fb990eefd26e5467aa844b";
 
 pub const PERM_CHAIN_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/perm_chain.sembook");
 pub const PERM_CHAIN_SEMBOOK_SHA256: &str = "400e0c7e34320159350bc14f3393156e20b57e342b5aa3e91955b69175d49369";
@@ -440,7 +440,7 @@ pub const LAZY_MERKLE_CARRIED_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_
 pub const LAZY_MERKLE_CARRIED_SEMBOOK_SHA256: &str = "1ff39e976ace7ab448b0d95c46fc8633f7e8f08971701a3276ac578019f13cd8";
 
 pub const DIGEST50_CLIMB_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/digest50_climb.sembook");
-pub const DIGEST50_CLIMB_SEMBOOK_SHA256: &str = "82b8e0493679c4d20e74479e6b25ec2a7a69ce37dccb2c83267105d11a6f349a";
+pub const DIGEST50_CLIMB_SEMBOOK_SHA256: &str = "e15cce0a9a11e3eab6c9aa164917f945406b4f00e62024e6adbb620992bfb48b";
 
 pub const FC_BUTTERFLY_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/fc_butterfly.sembook");
 pub const FC_BUTTERFLY_SEMBOOK_SHA256: &str = "e4614bae27b37e9e1856b4875d815fb2584296030ce90e2234fce7634348591a";
@@ -449,26 +449,26 @@ pub const FC_BUTTERFLY_ROWS_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm
 pub const FC_BUTTERFLY_ROWS_SEMBOOK_SHA256: &str = "5ada685edd778cca317251dab0f05acd0331f1150ad81cf12dd0ab603841387d";
 
 pub const STATIC_READS_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/static_reads.sembook");
-pub const STATIC_READS_SEMBOOK_SHA256: &str = "5ac2eeeeaa2599f9ca81982cfceb9bbfa472ca1c0ce11b26c9326c602c320fb7";
+pub const STATIC_READS_SEMBOOK_SHA256: &str = "91ac6cd8d0e2e0872aed38c292a2eb3ed733f6332718c9d49b81b35ee2e77491";
 
 pub const CHACHA20_BLOCK_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/chacha20_block.sembook");
-pub const CHACHA20_BLOCK_SEMBOOK_SHA256: &str = "fc2d9939eea030236e236fd282ad19204028989f563959ca3aafc03242dea7ee";
+pub const CHACHA20_BLOCK_SEMBOOK_SHA256: &str = "eccb0dd9425fcd37dfb087789d9c9367fefbef2f9ff3a52994f6649aed90c141";
 
 /// The Bushel tab escrow step as a state book (Lean `PanZk.Zkvm.SemVmTabTurn.tabTurnStateBook`;
 /// its digest is the line of `artifacts/sem_vm/state_book_digests.txt`).
 pub const TAB_TURN_SEMSTATE: &[u8] = include_bytes!("../artifacts/sem_vm/tab_turn.semstate");
-pub const TAB_TURN_SEMSTATE_SHA256: &str = "0b73ecd578b476b36c201136bc974aafcfbda58e8e9f1f875d4e186b597318e8";
+pub const TAB_TURN_SEMSTATE_SHA256: &str = "e1c0818b56e5bc003397d17057acc01c973fe0ea7a6d1c44be188f7593a01bf5";
 
 /// `n` Bushel tab escrow calls under one context as a state book (Lean
 /// `PanZk.Zkvm.SemVmTabBatch.tabBatchStateBook`; digest line in `state_book_digests.txt`).
 pub const TAB_BATCH_SEMSTATE: &[u8] = include_bytes!("../artifacts/sem_vm/tab_batch.semstate");
-pub const TAB_BATCH_SEMSTATE_SHA256: &str = "e44049b34bc73425d520426523dd685978afbfc30a9105be08bb85a8cd5ada8a";
+pub const TAB_BATCH_SEMSTATE_SHA256: &str = "38110391c3b3bae7fa8292aad22b002292289f9fb3a97a276b36f33e3bff2d97";
 
 /// Adding to one leaf of a committed tree of depth 16, as a root-bound book (Lean
 /// `PanZk.Zkvm.SemVmDagTally.tallyRootBook`; its digest is the line of
 /// `artifacts/sem_vm/root_book_digests.txt`).
 pub const DAG_TALLY_SEMROOT: &[u8] = include_bytes!("../artifacts/sem_vm/dag_tally.semroot");
-pub const DAG_TALLY_SEMROOT_SHA256: &str = "bb29b2dd1350cbd415cbe4965e92c2e7266d4c0771259d67cc2988409d88df8d";
+pub const DAG_TALLY_SEMROOT_SHA256: &str = "64642b156ed2ba190a16d507cc364bc1957b5f37914a86c79e52a3837e8e8b0a";
 
 fn sha256_hex(bytes: &[u8]) -> String {
     sha256(bytes).iter().map(|b| format!("{b:02x}")).collect()

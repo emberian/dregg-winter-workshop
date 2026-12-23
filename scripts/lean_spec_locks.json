@@ -42,8 +42,8 @@
     "panzk/lean/PanZk/Bushel/UmemPcm.lean": "7658c070a7d2ac0eb088d4f93a884b21fc9179d68762a8b6eade3380009f12c1",
     "panzk/lean/PanZk/Zkvm/ExecLookup.lean": "685c96b3d34b5556e7e46d9df9cf6a00aca6c2f6a19d69ca53a26501e6529a32",
     "panzk/lean/PanZk/Zkvm/SemVmFuelDescent.lean": "af795cd168bd9e518c5675e76d7b4b92ad8367f607a0c1eaf34b6b028f63d7ce",
-    "panzk/lean/PanZk/Zkvm/SemVmRefine.lean": "8f692284a213c553ab3f91c6524bc44c8118c2a7f7870c6a0316138c2887a072",
-    "panzk/lean/PanZk/Zkvm/SemVmRefineCanaries.lean": "1657a838bc8f689b9fe49fc918a1dbca98888c4390d55ec22abfa0bc40015160",
+    "panzk/lean/PanZk/Zkvm/SemVmRefine.lean": "5be9e0306de289ad9458478a12327b1b316fff3e4e6ad695ade7f22266883e26",
+    "panzk/lean/PanZk/Zkvm/SemVmRefineCanaries.lean": "5fc21b4919e91d5b03f24d1f4c4e731afb0d927e1fb3b02fd8af1ba7136addc6",
     "veil/CommonsMind.lean": "92adf7d1c1ab681072e2b0c59f23770fd17aff49aa53a9e2caef5d714fc8294c"
   },
   "anticheat": {

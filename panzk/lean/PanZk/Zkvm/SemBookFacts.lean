@@ -102,10 +102,13 @@ private theorem stepOp_anchorEff (st : RSt) (op : SOp) :
     (stepOp st op).effects.filterMap Effect.anchorEff =
       op.anchorEff.toList ++ st.effects.filterMap Effect.anchorEff := by
   cases op
-  case const | xor | not | and | or | ltu | isZero | neZero | extLin | extMul | extFromWords | extToWords =>
+  case const | xor | not | or | ltu | isZero | neZero | extLin | extMul | extFromWords | extToWords =>
     rfl
+  case and a b =>
+    dsimp only [stepOp, opAnd]
+    split <;> rfl
   case trap c =>
-    simp [stepOp, opTrap, trapState, enable_effects, SOp.anchorEff]
+    simp [stepOp, opTrap, trapState, asMask_effects, materialize_effects, SOp.anchorEff]
   case shift a sh =>
     dsimp only [stepOp, opShift]
     cases bareWord? (val st a) with

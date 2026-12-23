@@ -70,10 +70,13 @@ private theorem stepOp_asLook (st : RSt) (op : SOp) (h : sopNoLook op = true) :
     (stepOp st op).effects.filterMap Effect.asLook = st.effects.filterMap Effect.asLook := by
   cases op
   case look | peek => simp [sopNoLook] at h
-  case const | xor | not | and | or | ltu | isZero | neZero | extLin | extMul | extFromWords | extToWords =>
+  case const | xor | not | or | ltu | isZero | neZero | extLin | extMul | extFromWords | extToWords =>
     rfl
+  case and a b =>
+    dsimp only [stepOp, opAnd]
+    split <;> rfl
   case trap c =>
-    simp [stepOp, opTrap, trapState, enable_effects]
+    simp [stepOp, opTrap, trapState, asMask_effects, materialize_effects]
   case shift a sh =>
     dsimp only [stepOp, opShift]
     cases bareWord? (val st a) with

@@ -2079,7 +2079,7 @@ const U64_ROUNDTRIP_FORALL_WPROG: &[u8] =
     include_bytes!("../../../../panzk/benchmarks/zklean_reproducible/u64_roundtrip_forall_symbolic.wprog");
 
 const U64_ROUNDTRIP_FORALL_WPROG_SHA256: &str =
-    "54e0cd1b8955c6fae040d49c10cb5d4a61511256210b8059ff33840c74c9f0f7";
+    "cb309ca03b208cd94b9700dc6249c88e956b1677a66e1fd2ab98e0138160d5cf";
 
 fn solve_semreg_wprg_trace(wprg: &WprgView<'_>, inputs: &[u64]) -> Option<Vec<u64>> {
     if inputs.len() != wprg.input_words {
