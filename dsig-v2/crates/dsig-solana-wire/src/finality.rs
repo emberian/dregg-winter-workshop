@@ -23,6 +23,9 @@
 //!   taken down is paid back no sooner than the vault's window after that, so whoever signs a statement that L1 takes, and another of that number, has
 //!   its bond there for the whole window (Lean `slashable_while_certifying`). That window is shorter than an epoch, so by the time an account forgets an epoch
 //!   nobody can be found liable for its table any more ([`liable_until`]).
+//! * **Convicted stake leaves the total** a quorum is measured against, in every table that is kept, with the weight it had there ([`crate::samasika::left_at`]). It signs
+//!   nothing more, so the others go on by the same table; and two statements after one still show more than a third of the whole table convicted or signing twice
+//!   (Lean `Table.quorums_share_without`, `conflict_costs_a_third`).
 //! * **When that time is over** no signature moves the chain of statements. Anybody then has the next one certified by the stakes that these days' slots are drawn
 //!   with ([`anew`]). The statement stays what it was, so nobody who signed it has to sign another of its number.
 

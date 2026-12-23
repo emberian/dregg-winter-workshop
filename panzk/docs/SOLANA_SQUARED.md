@@ -327,6 +327,10 @@ L1 takes certificates by the table of epoch `e` until epoch `e + 3` begins, so w
 nothing was certified for that long, anybody has the next statement measured by the table of these days (`CERTIFY` without data). The statement stays the same, so nobody signs a number
 twice.
 
+**Convicted stake leaves the total.** A convicted staker signs nothing more, so with a third of the stake convicted no quorum of the whole could form until a later table. Beside each of the four tables it
+keeps, the vault has the weight in it of the stakers convicted since its epoch began, and `CERTIFY` measures a quorum against the rest. The lottery's slots are drawn with the whole table still. Two
+certificates that conflict show all the same that more than a third of the whole table is convicted or signed both.
+
 **Stake behind a staker shares its conviction** for two statements of one number. Its weight is mostly others' stake, so if only its own were taken, two certificates that conflict would cost little. The
 evidence shows the statement before the two, whose slot says by which table they were signed, and `STAKER_SLASH` notes that table in the convicted account, once for each such table, also when the
 staker was convicted before. Everybody's account says behind whom its stake stood when each of the last four epochs began. `STAKER_SHARE` takes all that stood there from one such stake, 90% burnt and 10% to
@@ -555,7 +559,7 @@ gives a vault that names its step ledger neither pool nor notes, and a committee
 | `Samasika/Slashing.slashable_while_drawn`, `Tables.table_at_start` | A stake is at risk while an epoch is drawn with it and for the window after; the vault has the table of each of the last epochs | `samasika::released_after`, `table_at` |
 | `Samasika/Certify.weights_within_total`, `weight_at_start`, `takes_is_certified` | What stands behind all stakers together is within the table's total, at the beginning of every epoch; signatures that L1 counts to two thirds are a quorum as `Finality` has it | `samasika::Staker`, `finality::quorum` |
 | `Samasika/Certify.slashable_while_certifying`, `evidence_takes_it`, `Slashing.share_takes_it_all`, `what_stood_is_there` | Two statements of a number, shown before the window after the last certificate by their table is over, take the signer's stake and exactly what stood behind it in that table, whatever was done with it since | `finality::liable_until`, `STAKER_SLASH`, `STAKER_SHARE` |
-| `Samasika/Certify.conflict_costs_a_third` | Behind those who signed two certificates that conflict stood more than a third of all the stake | `finality::quorum` |
+| `Samasika/Certify.conflict_costs_a_third`, `convicted_weight` | Behind those convicted by the second of two certificates that conflict, and those who signed both, stood more than a third of all the stake; what the vault takes out of a table is what the convicted had in it | `finality::quorum`, `samasika::left_at` |
 | `Samasika/Certify.settles_as_certified`, `one_statement_a_number_is_no_fault` | Each batch that settled is the one certified for its number; a staker that signs one statement a number is convicted by nobody | `finality::certified_at`, `operator::judge` |
 | `Samasika/Checkpoint.span_exact`, `one_block_settles`, `span_goes_on` | The least window density that L1 works out is the whole chain's; a batch of one block settles after any gap; what settles is longer and later | `samasika::Tip::span` |
 | `SolanaSquaredBook/ClosedSound.closed_settles_on_l1`, `SolanaLift/SolanaSquaredClosed.closed_write_is_execution`, `paid_is_execution` | A proof without claims settles whoever signed: each Solana account written is written by a transfer that ran, whose message the queue carried for this instance, and what it wrote is what the runtime leaves, the Token program's bytecode included. No function that stands for L1's own execution (`Native`) is in the statement | `step/closed.rs` |

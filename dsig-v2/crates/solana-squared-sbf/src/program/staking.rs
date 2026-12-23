@@ -21,8 +21,8 @@ use crate::finality::{FINAL_BYTES, Final, Tally, anew, liable_until, measured_by
 use crate::keccak::SolKeccak256 as H;
 use crate::ledger_run::Dg;
 use crate::samasika::{
-    BOND_DATA, Block, MAX_STRIP_PATH, PAGE_LEN, PAGE_SEED, PAGES, Preconf, STAKER_LEN, STAKER_SEED, STRIP_BYTES, Staker, Strip, begin_epochs, give_up_place,
-    next_place, page_of, released_after, set_leaf, set_table, slot_at, table_at, take_place,
+    BOND_DATA, Block, MAX_STRIP_PATH, PAGE_LEN, PAGE_SEED, PAGES, Preconf, STAKER_LEN, STAKER_SEED, STRIP_BYTES, Staker, Strip, begin_epochs, convicted_leaves, give_up_place, left_at,
+    next_place, page_of, released_after, set_leaf, set_table, slot_at, take_place,
 };
 
 type Vault = [u8; VAULT_LEN];
@@ -349,6 +349,7 @@ fn slash(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
         s.convict(at);
         enter(vault, pages, s.place, &s.leaf(), was, 0, now)?;
         give_up(vault, &mut pages[0], s.place)?;
+        convicted_leaves(&mut vault.try_borrow_mut()?, &s).ok_or(OVERFLOW)?;
     }
     if let Some(epoch) = by_table {
         s.find_liable(epoch).ok_or(STATE)?;
@@ -396,7 +397,7 @@ fn share(id: &Address, a: &mut [AccountView]) -> ProgramResult {
 }
 
 /// Take the certificate of the next block (Lean `Certify.takes`): the statement after the vault's last, signed by stakers behind whom stood more than two thirds of the stake when the
-/// epoch of its table began. Anybody sends it. Data: the instruction with the signatures, all of the statement, which follows. Accounts: vault, instructions
+/// epoch of its table began, without that of stakers convicted since. Anybody sends it. Data: the instruction with the signatures, all of the statement, which follows. Accounts: vault, instructions
 /// sysvar, and the records of those who signed, in the order of the signatures, which is that of their keys.
 ///
 /// Without data, and with the vault alone: the time of the table is over, and the next statement is certified by that of these days.
@@ -414,13 +415,13 @@ fn certify(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let ([sysvar, signers @ ..], Some((&index, said))) = (rest, data.split_first()) else { return Err(BAD) };
     let said: &[u8; FINAL_BYTES] = said.try_into().map_err(|_| BAD)?;
     let next = Final::from_bytes(said).ok_or(BAD)?;
-    let (epoch, table) = {
+    let (epoch, left) = {
         let b = vault.try_borrow()?;
         if !takes(&b, &H, *vault.address().as_array(), now, &next) {
             return Err(STATE);
         }
         let epoch = table_epoch(&b);
-        (epoch, table_at(&b, epoch).ok_or(STATE)?)
+        (epoch, left_at(&b, epoch).ok_or(STATE)?)
     };
     let (mut tally, mut signed) = (Tally::NONE, signers.iter());
     signatures(sysvar, index, |key, m| {
@@ -434,7 +435,7 @@ fn certify(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     if signed.next().is_some() {
         return Err(BAD);
     }
-    if !quorum(tally.signed, table.total) {
+    if !quorum(tally.signed, left) {
         return Err(DENIED);
     }
     take(&mut vault.try_borrow_mut()?, &next);

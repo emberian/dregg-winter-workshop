@@ -11,11 +11,11 @@ The rules by which L1 takes the statements of `Finality` (`solana-squared-sbf`, 
   `nobody_is_held`: it does so whatever the other accounts are, one that is convicted or gone too. `weights_within_total`: all weights together are within
   the table's total.
 * **At the beginning of an epoch.** The vault and the accounts write down what they had only when they change (`Tables`). `weight_at_start`, `total_at_start`: what is read
-  of an epoch is what there was when it began, so a certificate is measured against one table (`tableAt`). `takes_is_certified`: signatures that L1 counts to
-  more than two thirds are a `Finality.Table.Quorum` of it.
+  of an epoch is what there was when it began, so a certificate is measured against one table (`tableAt`), without the weight in it of whoever was convicted since. `convicted_weight`: what the vault has taken out of
+  it is that and no more, and it only grows. `takes_is_certified`: signatures that L1 counts to more than two thirds of what is left are a `Finality.Table.QuorumWithout` of it.
 * **While it can be taken.** L1 takes certificates by the table of epoch `e` until epoch `e + 3` begins. `slashable_while_certifying`: a stake that left that table is there for the vault's window after
-  that. `evidence_takes_it`: so two statements of one number, shown in that time, take all that stood behind who signed them in that table, its own and others', whatever they did since. `conflict_costs_a_third`: two
-  certificates after one statement by one table have more than a third of all its stake behind those who signed both, so that is what they cost. `tooth_a_kept_table_is_too_old`: the vault has tables for longer than that, and a certificate by one of those can be signed by stake
+  that. `evidence_takes_it`: so two statements of one number, shown in that time, take all that stood behind who signed them in that table, its own and others', whatever they did since. `conflict_costs_a_third`: of two
+  certificates after one statement by one table, however many were convicted between, more than a third of all its stake stood behind those who were convicted by the second or signed both, so that is what they cost. `tooth_a_kept_table_is_too_old`: the vault has tables for longer than that, and a certificate by one of those can be signed by stake
   that was paid back.
 * `settles_as_certified`: the digests certified ahead and those of settled batches share places, and each batch that settled is the one certified for its number.
 * `one_statement_a_number_is_no_fault`: a staker on the rules of `Finality.Net.Ruled` is honest to the judge.
@@ -35,7 +35,7 @@ structure Seats where
   bonded : Nat → Nat
   /-- The account that the stake stands behind. -/
   to : Nat → Nat
-  /-- Convicted, or closed. -/
+  /-- Convicted. An account that is closed has nothing bonded for good, and so no weight. -/
   gone : Nat → Bool
   /-- What the account says stands behind it. -/
   behind : Nat → Nat
@@ -44,7 +44,7 @@ structure Seats where
 
 def Seats.none : Seats := ⟨fun _ => 0, id, fun _ => false, fun _ => 0, 0⟩
 
-/-- What an instruction does to the stake of account `i`: it is `n` from now on, behind `t` (bond, unbond, and naming another); or it is taken, and the account with it. -/
+/-- What an instruction does to the stake of account `i`: it is `n` from now on, behind `t` (bond, unbond, and naming another); or it is convicted, and all of it taken. -/
 inductive Move where
   | stake (i n t : Nat)
   | leave (i : Nat)
@@ -342,8 +342,95 @@ end Start
 
 /-! ## What L1 takes -/
 
-/-- **L1's rule** for the signers `by_` of a statement and the table of epoch `e`: their keys ascend, and what stood behind them is more than two thirds of the total. -/
-def Takes (key : Nat → Nat) (S : Seats) (by_ : List Nat) : Prop := by_.Pairwise (fun a b => key a < key b) ∧ 2 * S.total < 3 * (by_.map S.weight).sum
+/-- The accounts after the moves `r`. -/
+def last (S : Seats) (r : List (Nat × Move)) : Seats := r.foldl (fun S c => S.move c.2) S
+
+/-- What the vault has taken out of the table of epoch `e`, in which the weights were `W` (`convicted_leaves`): at each conviction in that epoch or later, the weight there of whoever is convicted, for the first
+time. -/
+def out (W : Nat → Nat) (e : Nat) (S : Seats) : List (Nat × Move) → Nat
+  | [] => 0
+  | (c, m) :: r => (match m with | .leave i => if e ≤ c ∧ S.gone i = false then W i else 0 | .stake _ _ _ => 0) + out W e (S.move m) r
+
+theorem gone_stays {i : Nat} : ∀ (r : List (Nat × Move)) (S : Seats), S.gone i = true → (last S r).gone i = true
+  | [], _, h => h
+  | (_, m) :: r, S, h => gone_stays r (S.move m) (by
+      cases m with
+      | stake _ _ _ => exact h
+      | leave j => by_cases e : i = j <;> simp [Seats.move, Seats.restake, put, e, h])
+
+/-- **What is taken out of a table is the weight in it of those convicted since its epoch began**, each once. -/
+theorem convicted_weight {l : List Nat} (nd : l.Nodup) (W : Nat → Nat) (e : Nat) : ∀ (r : List (Nat × Move)) (S : Seats), (∀ c ∈ r, c.2.of ∈ l) → (r.map Prod.fst).Pairwise (· ≤ ·) →
+    out W e S r = weight W l fun i => (last S r).gone i && !(Tables.was S (after S r) e).gone i
+  | [], S, _, _ => by
+    simp only [out, last, List.foldl_nil, after, Tables.was, List.filter_nil, List.getLast?_nil, Option.elim_none, Bool.and_not_self]
+    exact (Finality.weight_none W l).symm
+  | (c, m) :: r, S, on, order => by
+    rw [List.map_cons, List.pairwise_cons] at order
+    have ih := convicted_weight nd W e r (S.move m) (fun c hc => on c (List.mem_cons_of_mem _ hc)) order.2
+    have la : last S ((c, m) :: r) = last (S.move m) r := rfl
+    simp only [out, after]
+    rw [la, was_cons, ih]
+    by_cases h : c < e
+    · simp only [h, ite_true]
+      cases m <;> simp [Nat.not_le.mpr h]
+    · have late : ∀ x ∈ after (S.move m) r, e ≤ x.1 := fun x hx =>
+        Nat.le_trans (Nat.le_of_not_lt h) (order.1 _ (after_epochs r (S.move m) ▸ List.mem_map_of_mem hx))
+      simp only [h, ite_false]
+      rw [was_first _ _ e late, was_first _ _ e late]
+      cases m with
+      | stake i n t => simp only [Nat.zero_add]; rfl
+      | leave i =>
+        have hi : i ∈ l := on (c, .leave i) (List.mem_cons_self ..)
+        have g : (S.move (.leave i)).gone = put S.gone i true := rfl
+        have fin : (last (S.move (.leave i)) r).gone i = true := gone_stays r _ (by rw [g, put_same])
+        generalize (last (S.move (.leave i)) r).gone = F at fin ⊢
+        rw [g]
+        by_cases was : S.gone i = true
+        · simp only [was, Bool.true_eq_false, and_false, ite_false, Nat.zero_add]
+          exact weight_congr W fun j _ => by by_cases q : j = i <;> simp [put, q, was]
+        · have was : S.gone i = false := by simpa using was
+          simp only [Nat.le_of_not_lt h, was, and_self, ite_true]
+          have split : weight W l (fun j => F j && !S.gone j) = weight W l (fun j => decide (j = i)) + weight W l (fun j => F j && !(put S.gone i true) j) := by
+            rw [← weight_disjoint W l fun j _ q => by have := of_decide_eq_true q; subst this; simp]
+            exact weight_congr W fun j _ => by by_cases q : j = i <;> simp [put, q, fin, was]
+          have one : ∀ l : List Nat, l.Nodup → i ∈ l → weight W l (fun j => decide (j = i)) = W i := by
+            intro l
+            induction l with
+            | nil => simp
+            | cons y l ih =>
+              intro nd hi
+              rw [List.nodup_cons] at nd
+              rw [weight_cons]
+              by_cases q : y = i
+              · subst q
+                have : weight W l (fun j => decide (j = y)) = weight W l (fun _ => false) := weight_congr W fun j hj => by simp; exact fun e => nd.1 (e ▸ hj)
+                rw [this, Finality.weight_none]; simp
+              · have := ih nd.2 ((List.mem_cons.mp hi).resolve_left fun e => q e.symm); simp [q, this]
+          rw [split, one l nd hi]
+
+/-- Whoever was convicted before the epoch began has no weight in its table, so that is the weight in it of all who are convicted. -/
+theorem out_is_convicted {l : List Nat} (nd : l.Nodup) (r : List (Nat × Move)) (on : ∀ c ∈ r, c.2.of ∈ l) (order : (r.map Prod.fst).Pairwise (· ≤ ·)) (e : Nat) :
+    out (startOf r e).weight e .none r = weight (startOf r e).weight l (last .none r).gone := by
+  rw [convicted_weight nd _ e r _ on order]
+  show weight (startOf r e).weight l (fun i => (last .none r).gone i && !(startOf r e).gone i) = _
+  generalize startOf r e = S
+  induction l with
+  | nil => rfl
+  | cons j l ih =>
+    rw [List.nodup_cons] at nd
+    simp only [weight_cons]
+    rw [show weight S.weight l (fun i => (last .none r).gone i && !S.gone i) = weight S.weight l (last .none r).gone from by
+      clear ih nd on order
+      induction l with
+      | nil => rfl
+      | cons k l ih => simp only [weight_cons, ih]; cases g : S.gone k <;> simp [Seats.weight, g]]
+    cases g : S.gone j <;> simp [Seats.weight, g]
+
+/-- **L1's rule** for the signers `by_` of a statement, after the moves `r`, by the table of epoch `e`: their keys ascend; none of them is convicted; and what stood behind them is more than two thirds of what
+is left of the total. (The program counts nothing for a convicted signer, which is to leave it out.) -/
+def Takes (key : Nat → Nat) (r : List (Nat × Move)) (e : Nat) (by_ : List Nat) : Prop :=
+  by_.Pairwise (fun a b => key a < key b) ∧ (∀ i ∈ by_, (last .none r).gone i = false) ∧
+    2 * ((startOf r e).total - out (startOf r e).weight e .none r) < 3 * (by_.map (startOf r e).weight).sum
 
 /-- Each signer is there once, so what they are counted for is what a set of them has. -/
 theorem sum_le_weight (f : Nat → Nat) (l : List Nat) : ∀ s : List Nat, s.Nodup → (∀ i ∈ s, i ∈ l) → (s.map f).sum ≤ weight f l (fun i => decide (i ∈ s))
@@ -367,17 +454,65 @@ theorem sum_le_weight (f : Nat → Nat) (l : List Nat) : ∀ s : List Nat, s.Nod
     have := one l (sub x (List.mem_cons_self ..))
     rw [two, List.map_cons, List.sum_cons]; omega
 
-/-- **What L1 takes is a quorum** of the table at the beginning of the epoch, as `Finality` counts one: `Finality.Table.quorums_share` and `conflict_convicts` hold of it. -/
-theorem takes_is_certified {l : List Nat} (nd : l.Nodup) (r : List (Nat × Move)) (on : ∀ c ∈ r, c.2.of ∈ l) (e : Nat) {key : Nat → Nat} {by_ : List Nat}
-    (accounts : ∀ i ∈ by_, i ∈ l) (t : Takes key (startOf r e) by_) : (tableAt nd r on e).Quorum fun i => decide (i ∈ by_) := by
+/-- **What L1 takes is a quorum** of what is left of the table at the beginning of the epoch, as `Finality` counts one. -/
+theorem takes_is_certified {l : List Nat} (nd : l.Nodup) (r : List (Nat × Move)) (on : ∀ c ∈ r, c.2.of ∈ l) (order : (r.map Prod.fst).Pairwise (· ≤ ·)) (e : Nat) {key : Nat → Nat} {by_ : List Nat}
+    (accounts : ∀ i ∈ by_, i ∈ l) (t : Takes key r e by_) : (tableAt nd r on e).QuorumWithout (last .none r).gone fun i => decide (i ∈ by_) := by
   have once : by_.Nodup := t.1.imp fun lt e => by subst e; exact Nat.lt_irrefl _ lt
-  exact Nat.lt_of_lt_of_le t.2 (Nat.mul_le_mul_left 3 (sum_le_weight _ l by_ once accounts))
+  have q := t.2.2
+  rw [out_is_convicted nd r on order e] at q
+  exact Nat.lt_of_lt_of_le q (Nat.mul_le_mul_left 3 (sum_le_weight _ l by_ once accounts))
 
-/-- So two statements after one, both of which L1's rule takes by one table, were both signed by stakers with more than a third of it. -/
-theorem two_takes_share {l : List Nat} (nd : l.Nodup) (r : List (Nat × Move)) (on : ∀ c ∈ r, c.2.of ∈ l) (e : Nat) {key : Nat → Nat} {a b : List Nat}
-    (ha : ∀ i ∈ a, i ∈ l) (hb : ∀ i ∈ b, i ∈ l) (ta : Takes key (startOf r e) a) (tb : Takes key (startOf r e) b) :
-    (startOf r e).total < 3 * weight (startOf r e).weight l (fun i => decide (i ∈ a) && decide (i ∈ b)) :=
-  Finality.Table.quorums_share (T := tableAt nd r on e) (takes_is_certified nd r on e ha ta) (takes_is_certified nd r on e hb tb)
+/-- What is done after an epoch began does not change what there was then. -/
+theorem startOf_append (r more : List (Nat × Move)) (e : Nat) (late : ∀ c ∈ more, e ≤ c.1) : startOf (r ++ more) e = startOf r e := by
+  have run : ∀ (r : List (Nat × Move)) (S : Seats), Tables.was S (after S (r ++ more)) e = Tables.was S (after S r) e := by
+    intro r
+    induction r with
+    | nil =>
+      intro S
+      rw [List.nil_append]
+      refine was_first S _ e fun c hc => ?_
+      have : c.1 ∈ more.map Prod.fst := after_epochs more S ▸ List.mem_map_of_mem hc
+      obtain ⟨d, hd, q⟩ := List.mem_map.mp this
+      exact q ▸ late d hd
+    | cons c r ih =>
+      intro S
+      simp only [List.cons_append, after]
+      rw [was_cons, was_cons]
+      by_cases h : c.1 < e
+      · simp only [h, ite_true]; exact ih _
+      · -- The first move is late already: so far the state is the one before it, whatever follows.
+        have go : ∀ (r : List (Nat × Move)) (S₀ S : Seats), Tables.was S₀ (after S (r ++ more)) e = Tables.was S₀ (after S r) e := by
+          intro r
+          induction r with
+          | nil =>
+            intro S₀ S
+            rw [List.nil_append]
+            refine was_first S₀ _ e fun c hc => ?_
+            have : c.1 ∈ more.map Prod.fst := after_epochs more S ▸ List.mem_map_of_mem hc
+            obtain ⟨d, hd, q⟩ := List.mem_map.mp this
+            exact q ▸ late d hd
+          | cons c r ih => intro S₀ S; simp only [List.cons_append, after]; rw [was_cons, was_cons]; exact ih _ _
+        simp only [h, ite_false]; exact go _ _ _
+  exact run r .none
+
+/-- **Two statements after one, both of which L1's rule takes by one table**, the second after `more` was done, convictions too: stakers that are convicted by then, and those who signed both, have more than a third of
+the whole table. -/
+theorem two_takes_share {l : List Nat} (nd : l.Nodup) (r more : List (Nat × Move)) (on : ∀ c ∈ r ++ more, c.2.of ∈ l) (order : ((r ++ more).map Prod.fst).Pairwise (· ≤ ·)) (e : Nat)
+    (begun : ∀ c ∈ more, e ≤ c.1) {key : Nat → Nat} {a b : List Nat} (ha : ∀ i ∈ a, i ∈ l) (hb : ∀ i ∈ b, i ∈ l) (ta : Takes key r e a) (tb : Takes key (r ++ more) e b) :
+    (startOf r e).total < 3 * weight (startOf r e).weight l fun i => (last .none (r ++ more)).gone i || (decide (i ∈ a) && decide (i ∈ b)) := by
+  have on₁ : ∀ c ∈ r, c.2.of ∈ l := fun c hc => on c (List.mem_append_left _ hc)
+  have order₁ : (r.map Prod.fst).Pairwise (· ≤ ·) := by rw [List.map_append, List.pairwise_append] at order; exact order.1
+  have qa := takes_is_certified nd r on₁ order₁ e ha ta
+  have qb := takes_is_certified nd (r ++ more) on order e hb tb
+  have same : (tableAt nd (r ++ more) on e).QuorumWithout (last .none (r ++ more)).gone (fun i => decide (i ∈ b)) → (tableAt nd r on₁ e).QuorumWithout (last .none (r ++ more)).gone (fun i => decide (i ∈ b)) := by
+    unfold Finality.Table.QuorumWithout Finality.Table.signed tableAt
+    simp only [startOf_append r more e begun]
+    exact id
+  have grow : ∀ i ∈ l, (last .none r).gone i = true → (last .none (r ++ more)).gone i = true := fun i _ h => by
+    unfold last at h ⊢
+    rw [List.foldl_append]
+    exact gone_stays more _ h
+  exact Finality.Table.quorums_share_without (T := tableAt nd r on₁ e) grow (fun i _ h => ta.2.1 i (of_decide_eq_true h)) (fun i _ h => tb.2.1 i (of_decide_eq_true h)) qa (same qb)
 
 /-! ## At risk while it certifies -/
 
@@ -442,30 +577,31 @@ theorem evidence_takes_it {R : Rules} {E : Sight} {t u h k e : Nat} {ops : List 
   have := x.2.2.2.2.1
   omega
 
-/-- **Two certificates that conflict cost more than a third of the stake.** Two statements after one, both of which L1's rule takes by one table: behind stakers who signed both stood more than a third of all the
-stake there was when the table's epoch began, by who owns it. `evidence_takes_it` takes that from each of them. -/
-theorem conflict_costs_a_third {l : List Nat} (nd : l.Nodup) (r : List (Nat × Move)) (on : ∀ c ∈ r, c.2.of ∈ l) (e : Nat) {key : Nat → Nat} {a b : List Nat}
-    (ha : ∀ i ∈ a, i ∈ l) (hb : ∀ i ∈ b, i ∈ l) (ta : Takes key (startOf r e) a) (tb : Takes key (startOf r e) b) :
-    (startOf r e).total < 3 * weight (startOf r e).bonded l fun k => decide ((startOf r e).to k ∈ a) && decide ((startOf r e).to k ∈ b) := by
-  have share := two_takes_share nd r on e ha hb ta tb
-  have s : Seats.Sound l (startOf r e) := was_has _ (Seats.sound_none l) (after_sound nd r _ (Seats.sound_none l) on) e
-  generalize startOf r e = S at share s ⊢
-  let both : Nat → Bool := fun i => decide (i ∈ a) && decide (i ∈ b)
-  have behind_ : weight S.weight l both ≤ weight (Finality.behind S.bonded l S.to) l both := by
-    generalize hm : Finality.behind S.bonded l S.to = m
-    clear share
-    have each : ∀ j, S.weight j ≤ m j := fun j => by
-      subst hm
+/-- **Two certificates that conflict cost more than a third of the stake.** Two statements after one, both of which L1's rule takes by one table, however many were convicted between: behind stakers who are
+convicted by the second, and those who signed both, stood more than a third of all the stake there was when the table's epoch began, by who owns it. `evidence_takes_it` takes that from each who stood behind one that signed both. -/
+theorem conflict_costs_a_third {l : List Nat} (nd : l.Nodup) (r more : List (Nat × Move)) (on : ∀ c ∈ r ++ more, c.2.of ∈ l) (order : ((r ++ more).map Prod.fst).Pairwise (· ≤ ·)) (e : Nat)
+    (begun : ∀ c ∈ more, e ≤ c.1) {key : Nat → Nat} {a b : List Nat} (ha : ∀ i ∈ a, i ∈ l) (hb : ∀ i ∈ b, i ∈ l) (ta : Takes key r e a) (tb : Takes key (r ++ more) e b) :
+    let S := startOf r e
+    S.total < 3 * weight S.bonded l fun k => (last .none (r ++ more)).gone (S.to k) || (decide (S.to k ∈ a) && decide (S.to k ∈ b)) := by
+  have share := two_takes_share nd r more on order e begun ha hb ta tb
+  have s : Seats.Sound l (startOf r e) := was_has _ (Seats.sound_none l) (after_sound nd r _ (Seats.sound_none l) fun c hc => on c (List.mem_append_left _ hc)) e
+  generalize startOf r e = S at share s
+  intro S'
+  let who : Nat → Bool := fun i => (last .none (r ++ more)).gone i || (decide (i ∈ a) && decide (i ∈ b))
+  have behind_ : weight S.weight l who ≤ weight (Finality.behind S.bonded l S.to) l who := by
+    generalize who = q
+    have each : ∀ j, S.weight j ≤ Finality.behind S.bonded l S.to j := fun j => by
       unfold Seats.weight
       split
       · exact Nat.zero_le _
       · next h => exact Nat.le_of_eq (s.behind_eq j (by simpa using fun g => h (.inl g)))
-    clear s hm on ha hb nd
+    generalize Finality.behind S.bonded l S.to = m at each
+    clear share s on ha hb nd S'
     induction l with
     | nil => exact Nat.le_refl _
     | cons j l ih => simp only [weight_cons]; have := each j; split <;> omega
-  rw [weight_behind S.bonded l S.to both l nd] at behind_
-  have fewer : weight S.bonded l (fun i => both (S.to i) && decide (S.to i ∈ l)) ≤ weight S.bonded l fun k => both (S.to k) :=
+  rw [weight_behind S.bonded l S.to who l nd] at behind_
+  have fewer : weight S.bonded l (fun i => who (S.to i) && decide (S.to i ∈ l)) ≤ weight S.bonded l fun k => who (S.to k) :=
     weight_mono S.bonded fun i _ h => by simp only [Bool.and_eq_true] at h; exact h.1
   exact Nat.lt_of_lt_of_le share (Nat.mul_le_mul_left 3 (Nat.le_trans behind_ fewer))
 
@@ -555,7 +691,7 @@ theorem one_statement_a_number_is_no_fault {ι α : Type} {N : Finality.Net ι �
   obtain ⟨h₂, s₂, l₂, m₂⟩ := says f₂ (key _ v₂)
   exact ne (by rw [m₁, m₂, ruled.once h₁ h₂ s₁ s₂ (by omega)])
 
-#assert_std_axioms Seats.weights_within_total Seats.nobody_is_held Seats.gone_counts_for_nothing weight_at_start total_at_start takes_is_certified two_takes_share
+#assert_std_axioms Seats.weights_within_total Seats.nobody_is_held Seats.gone_counts_for_nothing weight_at_start total_at_start convicted_weight out_is_convicted takes_is_certified two_takes_share
   slashable_while_certifying evidence_takes_it conflict_costs_a_third tooth_a_kept_table_is_too_old settles_as_certified one_statement_a_number_is_no_fault
 
 end PanZk.Zkvm.Samasika.Certify

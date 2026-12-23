@@ -164,7 +164,9 @@ pub const V_FINAL_EPOCH: usize = V_FINAL + 8 + 32 + 8 + 32;
 /// When the next statement was last measured by the table of later days, for the last [`SNAPSHOTS`] such tables: one more than the number of the statement before, and the epoch,
 /// at `epoch % SNAPSHOTS` ([`crate::finality::anew`]).
 pub const V_RENEWED: usize = V_FINAL_EPOCH + 8;
-pub const VAULT_END: usize = V_RENEWED + 16 * SNAPSHOTS as usize;
+/// Of each table that the vault keeps, the weight in it of the stakers convicted since its epoch began, that of epoch `e` at `e % SNAPSHOTS` ([`left_at`]).
+pub const V_CONVICTED: usize = V_RENEWED + 16 * SNAPSHOTS as usize;
+pub const VAULT_END: usize = V_CONVICTED + 8 * SNAPSHOTS as usize;
 
 fn word(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(b[at..at + 8].try_into().expect("8 bytes"))
@@ -217,6 +219,8 @@ pub fn begin_epochs(vault: &mut [u8], now: Option<u64>) {
         let at = V_SNAPSHOTS + (e % SNAPSHOTS) as usize * SNAPSHOT;
         put(vault, at, &crate::ledger_run::bytes(&t.root));
         put(vault, at + 32, &t.total.to_le_bytes());
+        // Nobody was convicted since that epoch began.
+        put(vault, convicted_at(e), &[0; 8]);
     }
     put(vault, V_EPOCHS, &next.max(begun).to_le_bytes());
 }
@@ -232,6 +236,28 @@ pub fn table_at(vault: &[u8], epoch: u64) -> Option<Table> {
     }
     let at = V_SNAPSHOTS + (epoch % SNAPSHOTS) as usize * SNAPSHOT;
     Some(Table { root: dg(vault, at), total: word(vault, at + 32) })
+}
+
+fn convicted_at(epoch: u64) -> usize {
+    V_CONVICTED + 8 * (epoch % SNAPSHOTS) as usize
+}
+
+/// What a certificate by the table of epoch `epoch` is measured against: its total without the weight that stakers convicted since had in it (Lean `Finality.Table.QuorumWithout`). They sign nothing more, so
+/// the others need no later table to go on. The slots of the lottery are drawn with the whole table still ([`table_at`]).
+pub fn left_at(vault: &[u8], epoch: u64) -> Option<u64> {
+    let total = table_at(vault, epoch)?.total;
+    if epoch >= word(vault, V_EPOCHS) { Some(total) } else { total.checked_sub(word(vault, convicted_at(epoch))) }
+}
+
+/// Take the weight that `s`, convicted now, had in each table that the vault keeps out of what a quorum is measured against. Once, after the vault and `s` have written down the epochs that began.
+pub fn convicted_leaves(vault: &mut [u8], s: &Staker) -> Option<()> {
+    let begun = word(vault, V_EPOCHS);
+    for e in begun.saturating_sub(SNAPSHOTS)..begun {
+        let at = convicted_at(e);
+        let out = word(vault, at).checked_add(s.weights[(e % SNAPSHOTS) as usize])?;
+        put(vault, at, &out.to_le_bytes());
+    }
+    Some(())
 }
 
 /// Move the active stake by one staker's, from `was` to `is`, and the table to `root`.
@@ -853,12 +879,13 @@ mod tests {
     }
 
     /// Stakers that stake, take out, move, leave, come back and are convicted at random: at the beginning of every epoch their weights are within the
-    /// table's total, and each is what stood behind that staker then (Lean `Certify.weights_within_total`, `weight_at_start`).
+    /// table's total, and each is what stood behind that staker then; and what is left of a table is without the weight in it of whoever was convicted since (Lean
+    /// `Certify.weights_within_total`, `weight_at_start`, `convicted_weight`).
     #[test]
     fn weights_of_epochs() {
         const N: usize = 9;
         let mut d = Draw(21);
-        let (mut behind_another, mut lost, mut again) = (0, 0, 0);
+        let (mut behind_another, mut lost, mut again, mut lighter) = (0, 0, 0, 0);
         for _ in 0..30 {
             let mut v = vec![0; VAULT_SPACE];
             begin(&mut v);
@@ -866,6 +893,8 @@ mod tests {
             let mut dead = [false; N];
             // The weights and the total at the beginning of each epoch, by the definition.
             let mut starts: Vec<([u64; N], u64)> = vec![];
+            // Of each epoch, the weight of those convicted since it began.
+            let mut out: Vec<u64> = vec![];
             let by_definition = |all: &[Option<Staker>; N]| -> ([u64; N], u64) {
                 let w = core::array::from_fn(|j| match &all[j] {
                     Some(h) if !h.convicted && h.bonded > 0 => all.iter().flatten().filter(|s| (s.to, s.to_since) == (h.key, h.since)).map(|s| s.bonded).sum(),
@@ -878,6 +907,7 @@ mod tests {
                 now += 1 + if d.below(4) == 0 { d.below(EPOCH_SLOTS * 3 / 2) } else { d.below(1000) };
                 while starts.len() as u64 <= epoch_of(now) {
                     starts.push(by_definition(&all));
+                    out.push(0);
                 }
                 let i = d.below(N as u64) as usize;
                 if dead[i] {
@@ -909,7 +939,13 @@ mod tests {
                 let s = all[i].as_mut().unwrap();
                 s.bonded = is;
                 if what == 1 {
-                    (s.convicted, dead[i], s.behind) = (true, true, 0);
+                    s.bonded = was;
+                    s.convict(Some(now));
+                    dead[i] = true;
+                    // Its account's, that is: here one may be closed and made again at once, where L1 has it wait until no kept table is of use.
+                    let since = all[i].unwrap().since;
+                    out.iter_mut().zip(&starts).zip(0..).filter(|(_, e)| since <= e * EPOCH_SLOTS).for_each(|((o, (w, _)), _)| *o += w[i]);
+                    convicted_leaves(&mut v, &all[i].unwrap()).unwrap();
                 } else {
                     let named = all[to].filter(|h| !h.convicted).map_or(i, |_| to);
                     let since = all[named].unwrap().since;
@@ -926,7 +962,8 @@ mod tests {
                 let begun = starts.len() as u64;
                 for e in begun.saturating_sub(CERTIFIES)..begun {
                     let (w, total) = starts[e as usize];
-                    assert_eq!(table_at(&v, e).unwrap().total, total);
+                    assert_eq!((table_at(&v, e).unwrap().total, left_at(&v, e).unwrap()), (total, total - out[e as usize]));
+                    lighter += u32::from(out[e as usize] > 0);
                     let got = all.map(|s| s.map_or(0, |s| s.weight_at(e).unwrap()));
                     for (j, (got, w)) in got.iter().zip(w).enumerate() {
                         assert!(*got == w || (*got == 0 && all[j].is_none_or(|s| s.convicted || s.since > e * EPOCH_SLOTS)), "{j} at {e}");
@@ -935,7 +972,7 @@ mod tests {
                 }
             }
         }
-        assert!(behind_another > 500 && lost > 50 && again > 50, "{behind_another} {lost} {again}");
+        assert!(behind_another > 500 && lost > 50 && again > 50 && lighter > 200, "{behind_another} {lost} {again} {lighter}");
     }
 
     /// Whoever stood behind a staker in a table by which that one signed twice loses what stood there, once, and nobody else anything; whatever was staked, taken out or moved in between, and

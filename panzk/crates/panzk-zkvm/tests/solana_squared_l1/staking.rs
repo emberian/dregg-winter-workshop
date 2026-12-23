@@ -603,7 +603,9 @@ fn two_statements_of_a_number() {
     assert_eq!((p.l.dregg(DREGG), p.l.dregg(token_account(FINDER_TOKENS))), (SUPPLY - 1_800, 200));
     assert_eq!((1..6).map(|i| p.of(i)).collect::<Vec<_>>(), others);
     assert!(p.of(0).unwrap().convicted && p.of(0).unwrap().weight_at(0) == Some(0));
-    assert!(denied(p.certify(&f, &[0, 1, 3])), "what stood behind it counts for nothing");
+    // It had 6,000 of 12,000 behind it, and 1 has 3,000 of the rest: half, whatever 0 signs.
+    assert_eq!(samasika::left_at(&p.vault(), 0), Some(6_000));
+    assert!(denied(p.certify(&f, &[0, 1])), "what stood behind it counts for nothing");
     assert!(bad_state(p.l.share(&at(&k[2]), &who)), "by no table so far");
     // By a table that does not measure what follows the genesis, or with another statement before, or two that do not follow it.
     assert!(bad_state(p.l.convict(&who, &said, &k[0], &[])));
@@ -686,6 +688,56 @@ fn a_conviction_is_shared_in_time() {
     p.release(2).unwrap();
     assert_eq!((p.of(3), p.l.dregg(purse(&k[3])), p.l.dregg(purse(&k[2]))), (None, HAS - 3_000, HAS));
     assert_eq!(p.sound().total, BOND + 1_000);
+}
+
+/// A third of the stake is convicted, and the rest certify the next statement by the same table: they are measured against what is left of it, and need two thirds of that. The lottery's table is as it was
+/// (Lean `takes_is_certified`, `conflict_costs_a_third`).
+#[test]
+fn the_rest_certify_without_the_convicted() {
+    let mut p = People::certifying(6);
+    // 0 has 3,000 of 9,000 behind it, a third of that another's.
+    for (i, n) in [(0, 2_000), (1, 3_000), (3, 1_000), (4, 1_000)] {
+        p.stake(i, n).unwrap();
+    }
+    p.back(2, 1_000, 0).unwrap();
+    p.l.warp(BEFORE + 3);
+    let (k, g) = (p.who.clone(), p.last());
+    let left = |p: &People, e| samasika::left_at(&p.vault(), e).unwrap();
+    let one = g.then(&H, 1, [1; 32]).unwrap();
+    assert_eq!((p.sound().total, left(&p, 0)), (9_000, 9_000));
+    assert!(denied(p.certify(&one, &[1, 3, 4])), "5,000 of 9,000");
+    let guilty = |by: usize, before: &Final| [[8; 32], [9; 32]].map(|d| {
+        let f = before.then(&H, before.slot + 1, d).unwrap();
+        (f.to_bytes().to_vec(), k[by].sign(&f.to_bytes()).to_bytes())
+    });
+    println!("a third is convicted: {} units", p.l.convict(&at(&k[0]), &guilty(0, &g), &k[0], &after(&g, 0)).unwrap().compute_units_consumed);
+    let drawn = table_at(&p.vault(), 0).unwrap();
+    assert_eq!((drawn.total, left(&p, 0)), (9_000, 6_000), "slots are drawn with the whole table");
+    assert!(denied(p.certify(&one, &[1, 3])), "two thirds of the rest");
+    assert!(denied(p.certify(&one, &[0, 1, 3])), "the convicted staker's signature adds nothing");
+    println!("the rest certify: {} units", p.certify(&one, &[1, 3, 4]).unwrap().compute_units_consumed);
+    // What stood behind it is taken, which was counted with it.
+    p.l.share(&at(&k[2]), &at(&k[0])).unwrap();
+    assert_eq!(left(&p, 0), 6_000);
+
+    // A later table has none of its stake, and what is convicted since leaves that one too, and the one before.
+    let genesis = p.l.vault_u64(l1::V_GENESIS);
+    p.l.warp(genesis + 3 * EPOCH_SLOTS - p.l.now());
+    p.anew().unwrap();
+    assert_eq!((finality::table_epoch(&p.vault()), left(&p, 2), left(&p, 0)), (2, 6_000, 6_000));
+    let two = one.then(&H, 5, [2; 32]).unwrap();
+    assert!(denied(p.certify(&two, &[1, 3])));
+    // By signatures that name no table: a conviction all the same.
+    p.l.convict(&at(&k[4]), &guilty(4, &one), &k[4], &[]).unwrap();
+    assert_eq!([0, 1, 2, 3].map(|e| left(&p, e)), [5_000; 4]);
+    assert_eq!([0, 1, 2, 3].map(|e| table_at(&p.vault(), e).unwrap().total), [9_000, 6_000, 6_000, 6_000]);
+    p.certify(&two, &[1, 3]).unwrap();
+    assert_eq!(p.last(), two);
+    // An epoch that begins later starts with nobody convicted since.
+    p.l.warp(2 * EPOCH_SLOTS);
+    p.stake(5, 1_000).unwrap();
+    assert_eq!([2, 3, 4, 5].map(|e| left(&p, e)), [5_000; 4]);
+    assert_eq!(p.sound().total, 6_000);
 }
 
 /// Who stands behind a staker that is convicted, or has left, waits for nothing (Lean `Certify.nobody_is_held`).
