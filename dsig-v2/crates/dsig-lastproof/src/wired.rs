@@ -307,7 +307,7 @@ pub fn prove_in(key: &Key, table: &[u8], statement: &[u64; WORDS], told: &mut dy
     clock.part("the rows' check");
 
     // The rows that hash.
-    let hashed = hashed::check(table, k, sorted != 0, &mut wire);
+    let hashed = hashed::check(table, k, sorted != 0, &mut wire, clock.told);
     // The lanes' columns: the cells of words 0 to 2 of the 64 rows from `left` on are those of the rows from `right` on, row and place
     // exchanged. Both sides at one point: its first six coordinates the row of the one and the place of the other.
     let columns = key.circuit.lanes.map(|(_, right)| {

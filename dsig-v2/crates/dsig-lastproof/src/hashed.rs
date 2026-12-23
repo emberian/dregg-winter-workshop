@@ -1086,8 +1086,8 @@ pub(crate) struct Ended {
 }
 
 /// The check on a table of `2^k` rows: the coin of the two equations and the point are drawn, the rounds sent, and the 42 values. `digits`:
-/// every cell is below five, and the first round is made on whole numbers.
-pub(crate) fn check(table: &[u8], k: usize, digits: bool, wire: &mut Wire) -> Ended {
+/// every cell is below five, and the first round is made on whole numbers. `told` is given the seconds of its parts.
+pub(crate) fn check(table: &[u8], k: usize, digits: bool, wire: &mut Wire, told: &mut dyn FnMut(&str, f64)) -> Ended {
     let n = ROW + k;
     assert_eq!(table.len(), 1 << n);
     let lam = wire.challenge();
@@ -1095,7 +1095,10 @@ pub(crate) fn check(table: &[u8], k: usize, digits: bool, wire: &mut Wire) -> En
     let (eqw, eqp) = (eq_table(&tau[k..k + 5]), eq_table(&tau[k + 5..]));
     let mut rounds = EqRounds::new(&tau);
     let mut bound: Option<Bound> = None;
+    // Seconds: the first round, the second, the later ones, the table's folds.
+    let mut spent = [0f64; 4];
     for m in 0..k {
+        let clock = std::time::Instant::now();
         let half = 1 << (k - 1 - m);
         // Bit `j` of a pair's row is variable `k - 1 - j`.
         let rest: Vec<E> = tau[m + 1..k].iter().rev().copied().collect();
@@ -1106,10 +1109,16 @@ pub(crate) fn check(table: &[u8], k: usize, digits: bool, wire: &mut Wire) -> En
             Some(rows) => round(rows, &r),
         };
         let x = rounds.round(&interpolate(&values), wire);
+        spent[m.min(2)] += clock.elapsed().as_secs_f64();
+        let clock = std::time::Instant::now();
         match &mut bound {
             None => bound = Some(Bound::first(table, half, x)),
             Some(rows) => rows.fold(half, x),
         }
+        spent[3] += clock.elapsed().as_secs_f64();
+    }
+    for (part, s) in [" the rows' first round", " their second", " their others", " the table bound to them"].iter().zip(spent) {
+        told(part, s);
     }
     let rows = bound.expect("a table of two rows at least").ends();
     // The words and the places: every read and public table as a table of the cells of a row.
@@ -1158,7 +1167,7 @@ pub fn alone(table: &[u8], k: usize, digits: bool, name: [u8; 32]) -> (E, Vec<E>
     let lam = wire.challenge();
     let mut drawn = Wire { state: name, out: vec![] };
     let tau = (0..ROW + k).map(|_| drawn.draw()).collect();
-    let ended = check(table, k, digits, &mut wire);
+    let ended = check(table, k, digits, &mut wire, &mut |_, _| ());
     let sent = wire.out.as_chunks::<24>().0.iter().map(|b| E(std::array::from_fn(|i| u32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap())))).collect();
     (lam, tau, sent, ended.point)
 }
