@@ -1,28 +1,21 @@
-//! Falsifier (formerly an attack): a keyless ML-DSA-65 forgery that `MlDsaCircuit::verify` used to
-//! accept.
+//! A keyless ML-DSA-65 forgery is refused by `MlDsaCircuit::verify`.
 //!
 //! The forger uses no secret key and no signature: for a message the key never signed it takes
 //! `z = 0`, `h = 0` and Keccak outputs of its own choosing, so `c_tilde` and the challenge `c` are
-//! whatever it likes. Against the descriptor without Keccak tables this assignment satisfied every
-//! constraint and `verify_zk` accepted its proof, leaving the Keccak relation as an obligation no
-//! verifier discharged. The pinned descriptor computes the permutations in its `kf` tables, so the
-//! forged outputs break the `kf_wout` link and the proof is rejected.
+//! whatever it likes, and every gate of the signature equation holds. The descriptor computes the
+//! permutations in its `kf` tables, so the chosen outputs break the `kf_wout` link and nothing else.
 
 use dsig_field::keccak::{State, keccak_f};
 use dsig_field::rng::XofRng;
-use dsig_realcrypto::hex;
-use dsig_realcrypto::mldsa65::{CTILDE_BYTES, K, L, N, PK_BYTES, Signature, format_message, verify, verify_internal};
+use dsig_realcrypto::mldsa65::{CTILDE_BYTES, K, L, N, Signature, format_message, verify, verify_internal};
 use dsig_realcrypto::mldsa65_circuit::*;
+
+#[path = "common/mldsa65.rs"]
+mod vectors;
 
 /// The public key of the first KAT line. The forger only reads it.
 fn kat_pk() -> Vec<u8> {
-    let line = include_str!("kat/mldsa65.kat.txt")
-        .lines()
-        .find(|l| !l.starts_with('#') && !l.trim().is_empty())
-        .expect("a KAT line");
-    let pk = hex(line.split_whitespace().nth(1).expect("pk field"));
-    assert_eq!(pk.len(), PK_BYTES);
-    pk
+    vectors::kats().swap_remove(0).pk
 }
 
 /// The forger's choices: no key, no signature. Every Keccak output is a constant it picks.
@@ -70,7 +63,7 @@ fn rejects_forged_signature_on_unsigned_message() {
         assert!(!verify_internal(&pk, &m_prime, &sig), "FIPS 204 rejects the forged signature ({reading})");
         assert!(!verify(&pk, msg, ctx, &sig), "{reading}");
     }
-    assert_ne!(ctilde_of(&kin6), ctilde_of(&ch.kout[6]), "the two readings differ without hkeccak");
+    assert_ne!(ctilde_of(&kin6), ctilde_of(&ch.kout[6]), "the claimed output is not Keccak-f of the committed input");
 
     let proof = c.prove_assignment(&a, &mut XofRng::from_seed([0x5a; 32]));
     assert_eq!(
@@ -80,13 +73,16 @@ fn rejects_forged_signature_on_unsigned_message() {
     );
 }
 
-/// The same forger with other `c_tilde`: each forged assignment is refused by the same link.
+/// The same forger with other `c_tilde`: each forged assignment is refused by the same link, and the
+/// key's own signature violates nothing.
 #[test]
 fn forged_assignments_violate_only_the_keccak_f_output_bus() {
     let pk = kat_pk();
     let m_prime = format_message(b"another unsigned message", b"").expect("context length");
     let st = Statement::for_message(&pk, &m_prime).expect("public key");
     let c = MlDsaCircuit::get();
+    let (signed, honest) = vectors::instance(0);
+    assert_eq!(c.violations(&c.assign(&signed, &honest)), Vec::<String>::new());
     for seed in [1u8, 2, 3] {
         let a = c.assign(&st, &forged_choices(seed));
         assert!(a.closes, "seed {seed}");

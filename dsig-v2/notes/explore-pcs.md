@@ -2,8 +2,7 @@
 
 2026-11-29/30. Every number below is from our own code: the WHIR schedule
 calculator (`crates/dsig-whir/src/schedule.rs`, printed by `examples/size_breakdown.rs`), the
-measured breakdown of the shipped proofs (`dsig_realcrypto::proof_size::breakdown`, run on the
-build box at `5b30dee`), and `examples/pair_bench.rs`.
+breakdown of the shipped proofs by part (measured on the build box at `5b30dee`), and `examples/pair_bench.rs`.
 
 ## 1. Soundness audit: what each shipped parameter set rests on
 

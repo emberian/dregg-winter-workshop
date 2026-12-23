@@ -653,7 +653,7 @@ macro_rules! mlkem_parameter_set {
             }
         }
 
-        #[doc = concat!("Zeroizing prepared shared-matrix encryption context for ", $name, " (`P-05`: samples `y` NTT once across all `S` policy slots).")]
+        #[doc = concat!("Zeroizing prepared shared-matrix encryption context for ", $name, ": samples `y` in the NTT domain once for all policy slots.")]
         pub struct SharedMatrixEncapsContext {
             core: $crate::mlkem::SharedMatrixEncapsSession<K>,
             shared_u: [u8; CT_U_BYTES],
@@ -710,20 +710,21 @@ macro_rules! mlkem_parameter_set {
             Ok(v_out)
         }
 
-        /// Maximum cohort seat count supported by the canonical WIBE `eph_root` Merkle verifier.
+        /// Most seats of an `eph_root` tree.
         pub const WIBE_EPH_MAX_SEATS: usize = $crate::mlkem::WIBE_EPH_MAX_SEATS;
 
-        /// Canonical `eph_root` binary Merkle leaf digest (`TurboSHAKE256_0x1F("DRG/WIBE/EPH-LEAF/v1" || u32_le(j) || ek_j)`).
+        /// Leaf digest of an `eph_root` tree (`TurboSHAKE256_0x1F("DRG/WIBE/EPH-LEAF/v1" || u32_le(j) || ek_j)`).
         pub fn wibe_eph_leaf_digest(seat_idx: usize, ek_eph: &[u8; EK_BYTES]) -> [u8; 32] {
             $crate::mlkem::wibe_eph_leaf_digest(seat_idx, ek_eph)
         }
 
-        /// Canonical `eph_root` binary Merkle internal node digest (`TurboSHAKE256_0x1F("DRG/WIBE/EPH-NODE/v1" || left || right)`).
+        /// Inner node digest of an `eph_root` tree (`TurboSHAKE256_0x1F("DRG/WIBE/EPH-NODE/v1" || left || right)`).
         pub fn wibe_eph_node_digest(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
             $crate::mlkem::wibe_eph_node_digest(left, right)
         }
 
-        /// Canonical constant-time WIBE `eph_root` Merkle proof verifier enforcing `1 <= n_seats <= WIBE_EPH_MAX_SEATS`.
+        /// Whether `(seat_idx, ek_eph)` opens to `eph_root` in a tree of `n_seats` leaves; see
+        /// [`crate::mlkem::verify_wibe_eph_merkle_proof`].
         pub fn verify_wibe_eph_merkle_proof(
             eph_root: &[u8; 32],
             seat_idx: usize,
@@ -1056,8 +1057,8 @@ impl<const K: usize> SharedRoleCore<K> {
     }
 }
 
-/// Prepared zeroizing shared-matrix K-PKE encryption state that samples `y` in the NTT domain
-/// ONCE and reuses it across the shared header `U` and every policy slot `v_j`.
+/// Shared-matrix K-PKE encryption state, zeroized on drop: samples `y` in the NTT domain once and
+/// reuses it across the shared header `U` and every policy slot `v_j`.
 pub(crate) struct SharedMatrixEncapsSession<const K: usize> {
     y: [Poly; K],
 }
@@ -1149,29 +1150,29 @@ pub(crate) fn encrypt_shared_v<const K: usize, const DV: usize>(
 }
 
 // ---------------------------------------------------------------------------------------------
-// Canonical Ephemeral One-Time `ML-KEM` Merkle Tree Verifier (Single-Source Shared Core).
+// Merkle tree over a cohort's one-time encapsulation keys (`eph_root`).
 // ---------------------------------------------------------------------------------------------
 
 /// RFC 9861 `TurboSHAKE256` domain byte (`0x1F`) used by `eph_root` trees.
 const WIBE_EPH_TURBOSHAKE_DOMAIN: u8 = 0x1F;
-/// Maximum cohort seat count supported by canonical `eph_root` Merkle trees (`1..=64`).
+/// Most seats of an `eph_root` tree.
 pub const WIBE_EPH_MAX_SEATS: usize = 64;
 
-/// Compute canonical `eph_root` binary Merkle leaf digest:
+/// Leaf digest of an `eph_root` tree:
 /// `TurboSHAKE256_0x1F("DRG/WIBE/EPH-LEAF/v1" || u32_le(seat_idx) || ek_eph)`.
+/// Panics unless `seat_idx < WIBE_EPH_MAX_SEATS`.
 pub fn wibe_eph_leaf_digest(seat_idx: usize, ek_eph: &[u8]) -> [u8; 32] {
-    debug_assert!(seat_idx < WIBE_EPH_MAX_SEATS);
-    let idx_u32 = u32::try_from(seat_idx).unwrap_or(u32::MAX);
+    assert!(seat_idx < WIBE_EPH_MAX_SEATS, "seat {seat_idx} of at most {WIBE_EPH_MAX_SEATS}");
     let mut h = TurboShake256::new(WIBE_EPH_TURBOSHAKE_DOMAIN);
     h.absorb(b"DRG/WIBE/EPH-LEAF/v1");
-    h.absorb_u32(idx_u32);
+    h.absorb_u32(seat_idx as u32);
     h.absorb(ek_eph);
     let mut out = [0u8; 32];
     h.squeeze(&mut out);
     out
 }
 
-/// Compute canonical `eph_root` binary Merkle internal node digest:
+/// Inner node digest of an `eph_root` tree:
 /// `TurboSHAKE256_0x1F("DRG/WIBE/EPH-NODE/v1" || left || right)`.
 pub fn wibe_eph_node_digest(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
     let mut h = TurboShake256::new(WIBE_EPH_TURBOSHAKE_DOMAIN);
@@ -1183,9 +1184,9 @@ pub fn wibe_eph_node_digest(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
     out
 }
 
-/// Canonical constant-time verifier that `(seat_idx, ek_eph)` opens to `eph_root` inside an
-/// `n_seats`-leaf binary Merkle tree. Strictly enforces `1 <= n_seats <= WIBE_EPH_MAX_SEATS`,
-/// `seat_idx < n_seats`, and checked power-of-two depth (zero overflow/truncation on untrusted input).
+/// Whether `(seat_idx, ek_eph)` opens to `eph_root` in a tree of `n_seats` leaves padded to a power of
+/// two. Refuses `n_seats` outside `1..=WIBE_EPH_MAX_SEATS`, `seat_idx >= n_seats` and a path of another
+/// depth.
 pub fn verify_wibe_eph_merkle_proof(
     eph_root: &[u8; 32],
     seat_idx: usize,
@@ -1247,7 +1248,7 @@ mod tests {
             combine_encapsulation_key::<4>(&rho, &[zero_share.as_slice()]),
             Err(MlKemError::InvalidKey)
         );
-        // Two cancelling shares summing to zero must also be rejected!
+        // Two shares that cancel to zero are refused too.
         let (_, share_a) = AdditiveKeyShare::<4>::generate(&rho, &[0x21u8; 32]);
         let mut neg_a = vec![0u8; POLY_BYTES * 4];
         for i in 0..4 {
@@ -1274,5 +1275,11 @@ mod tests {
         assert!(!mlkem1024::verify_wibe_eph_merkle_proof(&root, 3, 3, &ek, &[[0u8; 32]; 2]));
         let single_root = mlkem1024::wibe_eph_leaf_digest(0, &ek);
         assert!(mlkem1024::verify_wibe_eph_merkle_proof(&single_root, 0, 1, &ek, &[]));
+    }
+
+    #[test]
+    #[should_panic(expected = "seat 4294967296 of at most 64")]
+    fn wibe_eph_leaf_of_a_seat_past_the_cap_has_no_digest() {
+        mlkem1024::wibe_eph_leaf_digest(1 << 32, &[0x44; mlkem1024::EK_BYTES]);
     }
 }

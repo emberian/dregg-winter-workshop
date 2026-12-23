@@ -3,7 +3,7 @@
 //! canonical `[0, q)` in and out, equal to FIPS 204 Algorithms 41, 42 and 45, with no
 //! secret-dependent branch, shift or division.
 
-use crate::fips204::{FIPS204_ZETAS_CONST, MLDSA_INV_256, MLDSA_N, MLDSA_Q, fq_mul};
+use crate::fips204::{FIPS204_ZETAS, MLDSA_INV_256, MLDSA_N, MLDSA_Q, fq_mul};
 use crate::wipe::volatile_fill;
 
 /// $q^{-1} \bmod^\pm 2^{32} = 58\_728\_449$ (`8380417 * 58728449 == 1 mod 2^32`).
@@ -44,14 +44,14 @@ const fn build_ntt_mont_tables() -> NttMontTables {
     let mut neg_zetas_mont = [0i32; MLDSA_N];
     let mut i = 0usize;
     while i < MLDSA_N {
-        let z = FIPS204_ZETAS_CONST[i];
+        let z = FIPS204_ZETAS[i];
         zetas_mont[i] = to_mont_centered(z);
         let z_neg = if z == 0 { 0 } else { MLDSA_Q - z };
         neg_zetas_mont[i] = to_mont_centered(z_neg);
         i += 1;
     }
     let inv256_mont = to_mont_centered(MLDSA_INV_256);
-    let neg_z1 = MLDSA_Q - FIPS204_ZETAS_CONST[1];
+    let neg_z1 = MLDSA_Q - FIPS204_ZETAS[1];
     let neg_zeta1_inv256_mont = to_mont_centered(fq_mul(neg_z1, MLDSA_INV_256));
     NttMontTables {
         zetas_mont,

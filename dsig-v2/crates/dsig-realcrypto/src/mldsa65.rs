@@ -441,10 +441,13 @@ impl Signature {
         Some(Self { c_tilde, z, h })
     }
 
-    /// Algorithm 26 `sigEncode` (the inverse of [`Signature::from_bytes`] on well-formed input;
-    /// `z` coefficients must lie in `[-gamma1 + 1, gamma1]` and `h` must have at most `omega`
-    /// ones).
+    /// Algorithm 26 `sigEncode`, the inverse of [`Signature::from_bytes`]. Panics on what the encoding
+    /// cannot hold: another number of polynomials, a `z` coefficient outside `[-gamma1 + 1, gamma1]`,
+    /// or more than `omega` ones in `h`.
     pub fn to_bytes(&self) -> Vec<u8> {
+        assert!(self.z.len() == L && self.h.len() == K, "l polynomials in z and k in h");
+        assert!(self.z.iter().flatten().all(|&c| (1 - GAMMA1..=GAMMA1).contains(&(c as i64))), "z coefficient out of range");
+        assert!(self.h.iter().flatten().filter(|&&b| b).count() <= OMEGA, "more than omega hints");
         let mut out = self.c_tilde.to_vec();
         for p in &self.z {
             let mut acc = 0u64;
@@ -710,6 +713,21 @@ mod tests {
         assert!(!z_norm_ok(&z));
         z[2][17] = -((GAMMA1 - BETA) as i32);
         assert!(!z_norm_ok(&z));
+    }
+
+    #[test]
+    fn signature_encoding_holds_its_bounds_and_nothing_beyond() {
+        let mut s = Signature { c_tilde: [9; CTILDE_BYTES], z: vec![[0; N]; L], h: vec![[false; N]; K] };
+        (s.z[0][0], s.z[4][255]) = (GAMMA1 as i32, 1 - GAMMA1 as i32);
+        s.h[5][..OMEGA].fill(true);
+        assert_eq!(Signature::from_bytes(&s.to_bytes()), Some(s.clone()));
+        let refused = |s: Signature| std::panic::catch_unwind(move || s.to_bytes()).is_err();
+        let mut bad = s.clone();
+        bad.h[0][0] = true;
+        assert!(refused(bad), "omega + 1 hints");
+        let mut bad = s.clone();
+        bad.z[1][7] = -(GAMMA1 as i32);
+        assert!(refused(bad), "z = -gamma1");
     }
 
     #[test]

@@ -1110,8 +1110,9 @@ mod tests {
 
     #[test]
     fn p256_constants() {
-        let p =
-            U256::from_be_hex("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff");
+        // `2^256 - 2^224 + 2^192 + 2^96 - 1`, modulo `2^256`.
+        let pow2 = |k: usize| U256(core::array::from_fn(|i| if i == k / 64 { 1 << (k % 64) } else { 0 }));
+        let p = U256::ZERO.sbb(&pow2(224)).0.adc(&pow2(192)).0.adc(&pow2(96)).0.sbb(&U256::ONE).0;
         assert_eq!(p, P);
         let n1 = N.sbb(&U256::ONE).0;
         assert_eq!(

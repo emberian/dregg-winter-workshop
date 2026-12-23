@@ -1,12 +1,15 @@
 //! HVZK proof of an ECDSA P-256 signature: for a public digest `e` and public key `Q` the prover
 //! knows `(r, s)` that FIPS 186-5 verification accepts.
 //!
-//! The constraint systems are `Dsig.Emit.P256.p256EcdsaDescriptor` and `p256ModmulDescriptor`,
-//! loaded under their pins ([`crate::pinned`]). This module only fills columns by name:
+//! The constraint systems are `Dsig.Emit.P256.p256EcdsaDescriptor` ([`LAYOUT`]), its byte-limb forms
+//! `p256EcdsaDescriptorA` ([`LAYOUT_A`]) and `p256EcdsaDescriptorAShared` ([`LAYOUT_A_SHARED`]), and
+//! `p256ModmulDescriptor`, loaded under their pins ([`crate::pinned`]). This module only fills columns
+//! by name:
 //!
 //! * `ec` (512 rows): one affine point addition per row. Row `0` is `G + Q`; row `2k + 1` adds
 //!   the table entry for scalar bit `255 - k`; row `2k` (`k >= 1`) doubles. Coordinates, slopes,
-//!   inverses and quotients are numbers of 13-bit limbs committed as bits.
+//!   inverses and quotients are numbers of 13-bit limbs committed as bits, or of byte limbs pulled
+//!   into a range table.
 //! * `fin`: `s w = 1`, `e w = u1`, `xc w = u2 (mod n)`, `u1, u2 < n`.
 //! * `key`: the canonical abscissa `xc < p` of the result, `xc != 0, n`, and `Q` on the curve.
 //!

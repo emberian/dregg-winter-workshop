@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Exact NIST `FIPS 204` (`ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87`) Ring Arithmetic, NTT, Bit-Packing,
-//! `Power2Round`, Division-Free `Decompose`/`MakeHint`/`UseHint`, `SampleInBall`, and Standalone
-//! Standard Verifier (`ml_dsa_verify`, FIPS 204 Algorithm 3 / Algorithm 8).
+//! FIPS 204 `ML-DSA-44`, `ML-DSA-65` and `ML-DSA-87`: ring arithmetic, sampling, rounding, encodings,
+//! seeded key generation, deterministic signing and verification.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -71,21 +70,6 @@ pub const fn fq_reduce_u64(x: u64) -> u32 {
     ct_select_u64(ge, rem.wrapping_sub(MLDSA_Q as u64), rem) as u32
 }
 
-/// Constant-time Fermat inversion $a^{q - 2} \bmod q$ (`0 -> 0`).
-pub const fn fq_inv_or_zero(a: u32) -> u32 {
-    let mut base = a;
-    let mut exp = MLDSA_Q - 2;
-    let mut acc = 1u32;
-    while exp > 0 {
-        if (exp & 1) == 1 {
-            acc = fq_mul(acc, base);
-        }
-        base = fq_mul(base, base);
-        exp >>= 1;
-    }
-    acc
-}
-
 const fn bitrev8(mut x: u8) -> u8 {
     let mut out = 0u8;
     let mut i = 0;
@@ -120,9 +104,8 @@ const fn build_fips204_zetas() -> [u32; MLDSA_N] {
     arr
 }
 
-/// Exact FIPS 204 Appendix B bit-reversed NTT twiddle table (`ZETAS[i] = 1753^{BitRev_8(i)} mod q`).
-pub static FIPS204_ZETAS: [u32; MLDSA_N] = FIPS204_ZETAS_CONST;
-pub(crate) const FIPS204_ZETAS_CONST: [u32; MLDSA_N] = build_fips204_zetas();
+/// FIPS 204 Appendix B bit-reversed NTT twiddle table (`ZETAS[i] = 1753^{BitRev_8(i)} mod q`).
+pub(crate) const FIPS204_ZETAS: [u32; MLDSA_N] = build_fips204_zetas();
 
 /// All three NIST FIPS 204 parameter sets (`ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -296,18 +279,19 @@ impl Poly256 {
         Self { coeffs: out }
     }
 
-    /// Exact FIPS 204 Algorithm 41 forward `NTT` (Cooley-Tukey in place, no secret branches).
+    /// FIPS 204 Algorithm 41 forward `NTT` (Cooley-Tukey in place, no secret branches).
     pub fn ntt(&mut self) {
         ntt::ntt(&mut self.coeffs);
     }
 
-    /// Exact FIPS 204 Algorithm 42 inverse `NTT^{-1}` (Gentleman-Sande in place, no secret branches).
+    /// FIPS 204 Algorithm 42 inverse `NTT^{-1}` (Gentleman-Sande in place, no secret branches).
     pub fn inv_ntt(&mut self) {
         ntt::inv_ntt(&mut self.coeffs);
     }
 
-    /// Portable scalar reference forward `NTT` (`Algorithm 41`) using `FIPS204_ZETAS`.
-    pub fn ntt_scalar_ref(&mut self) {
+    /// `Algorithm 41` as FIPS 204 writes it, which the tests compare [`Self::ntt`] with.
+    #[cfg(test)]
+    fn ntt_scalar_ref(&mut self) {
         let mut m = 0usize;
         let mut len = 128usize;
         while len >= 1 {
@@ -326,8 +310,9 @@ impl Poly256 {
         }
     }
 
-    /// Portable scalar reference inverse `NTT^{-1}` (`Algorithm 42`) using `FIPS204_ZETAS` and `MLDSA_INV_256`.
-    pub fn inv_ntt_scalar_ref(&mut self) {
+    /// `Algorithm 42` as FIPS 204 writes it, which the tests compare [`Self::inv_ntt`] with.
+    #[cfg(test)]
+    fn inv_ntt_scalar_ref(&mut self) {
         let mut m = 256usize;
         let mut len = 1usize;
         while len < MLDSA_N {
@@ -349,7 +334,7 @@ impl Poly256 {
         }
     }
 
-    /// Exact constant-time centered infinity norm $\|f\|_\infty = \max_j |f_j \bmod^\pm q|$.
+    /// Constant-time centered infinity norm $\|f\|_\infty = \max_j |f_j \bmod^\pm q|$.
     pub fn inf_norm(&self) -> u32 {
         let half_q = (MLDSA_Q / 2) as u64;
         let mut max_v = 0u64;
@@ -567,7 +552,7 @@ pub fn power2round(r: u32) -> (u32, u32) {
 }
 
 /// Division-free, branchless FIPS 204 `Decompose(r)` (`Algorithm 36`):
-/// Returns `(r1, r0_signed)` with `r0_signed in [-gamma2, gamma2]` and **0 hardware `div`/`rem`**!
+/// returns `(r1, r0_signed)` with `r0_signed in [-gamma2, gamma2]`.
 #[inline]
 pub fn decompose_ct(r: u32, gamma2: u32) -> (u32, i32) {
     const ALPHA_88: u128 = 2 * ((MLDSA_Q - 1) / 88) as u128;
@@ -581,7 +566,7 @@ pub fn decompose_ct(r: u32, gamma2: u32) -> (u32, i32) {
         M48_32
     };
     let q_quot = (((r as u128) * m48) >> 48) as u32;
-    let rem = r - q_quot * alpha; // exact `r % alpha` in `[0, alpha)`!
+    let rem = r - q_quot * alpha; // `r % alpha`, in `[0, alpha)`
 
     let gt_g2 = ct_lt_u64(gamma2 as u64, rem as u64);
     let r0_base = ct_select_u64(gt_g2, (rem as i64 - alpha as i64) as u64, rem as u64) as i32;
@@ -609,12 +594,13 @@ pub fn low_bits_abs_ct(r: u32, gamma2: u32) -> u32 {
     ((r0 ^ sign) - sign) as u32
 }
 
-/// FIPS 204 `MakeHint(z, r)` (`Algorithm 39`).
+/// FIPS 204 `MakeHint(z, r)` (`Algorithm 39`). The high bits compared are secret while an attempt may
+/// still be rejected.
 #[inline]
 pub fn make_hint_ct(z_mod_q: u32, r_mod_q: u32, gamma2: u32) -> u8 {
     let r1 = high_bits_ct(r_mod_q, gamma2);
     let v1 = high_bits_ct(fq_add(r_mod_q, z_mod_q), gamma2);
-    (r1 != v1) as u8
+    !ct_eq_u64(r1 as u64, v1 as u64) as u8
 }
 
 /// FIPS 204 `UseHint(h, r)` (`Algorithm 40`).
@@ -638,7 +624,10 @@ pub fn use_hint(hint: u8, r_mod_q: u32, gamma2: u32) -> u32 {
     }
 }
 
-/// FIPS 204 `SampleInBall(c_tilde)` (`Algorithm 29`) on public challenge seed `c_tilde`.
+/// FIPS 204 `SampleInBall(c_tilde)` (`Algorithm 29`). Its running time and memory accesses depend on
+/// `c_tilde`. The verifier's `c_tilde` is public. The signer also calls it on attempts it then rejects,
+/// where they show a hash of `mu || w1`; `w1` cannot be guessed from a challenge, and the rejection
+/// bounds are chosen so that a rejection does not depend on `c s1`.
 pub fn sample_in_ball(c_tilde: &[u8], tau: usize) -> Poly256 {
     let mut sp = Shake256::new();
     sp.absorb(c_tilde);
@@ -664,10 +653,6 @@ pub fn sample_in_ball(c_tilde: &[u8], tau: usize) -> Poly256 {
     }
     Poly256 { coeffs }
 }
-
-// ============================================================================
-// Exact FIPS 204 Bit-Packing (`pkEncode`, `pkDecode`, `w1Encode`, `sigEncode`, `sigDecode`)
-// ============================================================================
 
 fn pack_t1_poly(t1: &Poly256, out: &mut [u8]) {
     debug_assert_eq!(out.len(), 320);
@@ -822,7 +807,9 @@ fn unpack_z_poly(params: &MlDsaParams, src: &[u8]) -> Poly256 {
     Poly256 { coeffs }
 }
 
-/// FIPS 204 `sigEncode(c_tilde, z, hints)` (`Algorithm 26`) -> exact `2420` / `3309` / `4627` bytes!
+/// FIPS 204 `sigEncode(c_tilde, z, hints)` (`Algorithm 26`): `2420`, `3309` or `4627` bytes.
+///
+/// Panics unless the hints have at most `omega` ones, which is all the encoding has room for.
 pub fn sig_encode(
     params: &MlDsaParams,
     c_tilde: &[u8],
@@ -841,7 +828,9 @@ pub fn sig_encode(
         off += params.z_poly_bytes;
     }
 
-    // `HintBitPack` (`Algorithm 20`):
+    // `HintBitPack` (`Algorithm 20`).
+    let ones = hints.iter().flatten().filter(|&&bit| bit != 0).count();
+    assert!(ones <= params.omega, "more than omega hints");
     let hint_buf = &mut out[off..];
     let mut cursor = 0usize;
     for (row_idx, h_row) in hints.iter().enumerate() {
@@ -859,7 +848,7 @@ pub fn sig_encode(
 /// `(c_tilde, z, hints)` of a decoded signature.
 pub type DecodedSignature = (Vec<u8>, Vec<Poly256>, Vec<[u8; MLDSA_N]>);
 
-/// FIPS 204 `sigDecode(sig)` (`Algorithm 27` + strict `HintBitUnpack` `Algorithm 21` validation!).
+/// FIPS 204 `sigDecode(sig)` (`Algorithm 27`, with every rejection of `HintBitUnpack`, `Algorithm 21`).
 pub fn sig_decode(params: &MlDsaParams, sig: &[u8]) -> Option<DecodedSignature> {
     if *params != params.level.params() || sig.len() != params.sig_bytes {
         return None;
@@ -872,7 +861,7 @@ pub fn sig_decode(params: &MlDsaParams, sig: &[u8]) -> Option<DecodedSignature> 
         off += params.z_poly_bytes;
     }
 
-    // Strict `HintBitUnpack` (`Algorithm 21`): rejects unsorted indices, `count > omega`, or nonzero padding!
+    // `HintBitUnpack` (`Algorithm 21`) rejects unsorted indices, a count above `omega` and nonzero padding.
     let y = &sig[off..];
     let mut hints = vec![[0u8; MLDSA_N]; params.k];
     let mut k_idx = 0usize;
@@ -922,8 +911,8 @@ pub fn compute_fips204_mu(pk_bytes: &[u8], msg: &[u8], ctx: &[u8]) -> Option<[u8
     Some(mu)
 }
 
-/// Standalone **100% Standard NIST `FIPS 204` `ML-DSA.Verify`** (`Algorithm 3` + `Algorithm 8`)!
-/// Accepts standard `(pk_bytes, msg, ctx, sig_bytes)` with zero threshold-specific modifications.
+/// FIPS 204 `ML-DSA.Verify` (`Algorithm 3` over `Algorithm 8`): pure ML-DSA with context string `ctx`.
+/// Malformed keys and signatures and contexts above 255 bytes are refused.
 pub fn ml_dsa_verify(
     level: MlDsaLevel,
     pk_bytes: &[u8],
@@ -983,7 +972,7 @@ pub fn ml_dsa_verify(
         w1_prime.push(w1_row);
     }
 
-    // 4. Recompute `c_tilde' = SHAKE256(mu || w1Encode(w'_1), c_tilde_bytes)` and compare in constant time!
+    // 4. Recompute `c_tilde' = SHAKE256(mu || w1Encode(w'_1), c_tilde_bytes)` and compare.
     let w1_bytes = w1_encode(&params, &w1_prime);
     let mut sp_c = Shake256::new();
     sp_c.absorb(&mu);
@@ -1497,6 +1486,26 @@ mod signing_tests {
             );
             assert!(ml_dsa_sign_deterministic(&sk, b"message", &[0; 256]).is_none());
         }
+    }
+
+    fn encode_with_hints(ones: usize) -> bool {
+        let params = MlDsaLevel::MlDsa65.params();
+        let mut hints = vec![[0u8; MLDSA_N]; params.k];
+        hints[0][..ones].fill(1);
+        let z = vec![Poly256::zero(); params.ell];
+        let sig = sig_encode(&params, &[7; 48], &z, &hints);
+        sig_decode(&params, &sig).is_some_and(|(_, _, decoded)| decoded == hints)
+    }
+
+    #[test]
+    fn omega_hints_round_trip() {
+        assert!(encode_with_hints(MlDsaLevel::MlDsa65.params().omega));
+    }
+
+    #[test]
+    #[should_panic(expected = "more than omega hints")]
+    fn more_than_omega_hints_are_not_encoded() {
+        encode_with_hints(MlDsaLevel::MlDsa65.params().omega + 1);
     }
 }
 

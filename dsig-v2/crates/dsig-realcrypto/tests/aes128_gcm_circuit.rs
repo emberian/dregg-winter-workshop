@@ -1,34 +1,17 @@
 //! `aes128_gcm_circuit`: HVZK proofs of AES-128-GCM tags against the Lean-emitted descriptors.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::time::Instant;
 
 use dsig_field::Fp;
 use dsig_field::rng::XofRng;
-use dsig_piop::ZkVerifyError;
-use dsig_piop::ir::ColumnKind;
 use dsig_realcrypto::aes128_gcm::{Aes128, Aes128Gcm, gf256_mul, sbox_table};
 use dsig_realcrypto::aes128_gcm_circuit::*;
-use dsig_realcrypto::hex;
 
-struct Kat {
-    key: [u8; 16],
-    iv: [u8; 12],
-    aad: Vec<u8>,
-    ct: Vec<u8>,
-    tag: [u8; 16],
-}
+#[path = "common/aes128_gcm.rs"]
+mod common;
 
-fn kat(key: &str, iv: &str, aad: &str, ct: &str, tag: &str) -> Kat {
-    let field = |s: &str| if s == "-" { Vec::new() } else { hex(s) };
-    Kat {
-        key: field(key).try_into().expect("key"),
-        iv: field(iv).try_into().expect("iv"),
-        aad: field(aad),
-        ct: field(ct),
-        tag: field(tag).try_into().expect("tag"),
-    }
-}
+use common::{CHANNEL_BALANCE, Kat, at, case2, case4, kat, named, violations, zerocheck};
 
 /// Fields `key nonce aad pt ct tag` of the vector file.
 fn file_kats() -> Vec<Kat> {
@@ -37,32 +20,9 @@ fn file_kats() -> Vec<Kat> {
         .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
         .map(|l| {
             let f: Vec<&str> = l.split_whitespace().collect();
-            kat(f[0], f[1], f[2], f[4], f[5])
+            kat(f[0], f[1], f[2], f[3], f[4], f[5])
         })
         .collect()
-}
-
-/// GCM specification test case 2: no AAD, one ciphertext block, `m = 2`.
-fn case2() -> Kat {
-    kat(
-        "00000000000000000000000000000000",
-        "000000000000000000000000",
-        "-",
-        "0388dace60b6a392f328c2b971b2fe78",
-        "ab6e47d42cec13bdf53a67b21257bddf",
-    )
-}
-
-/// GCM specification test case 4: 20 bytes of AAD, 60 bytes of ciphertext, `m = 7`.
-fn case4() -> Kat {
-    kat(
-        "feffe9928665731c6d6a8f9467308308",
-        "cafebabefacedbaddecaf888",
-        "feedfacedeadbeeffeedfacedeadbeefabaddad2",
-        "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e\
-         21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091",
-        "5bc94fbc3221a5db94fae95ae7121a47",
-    )
 }
 
 /// Prove with the key, verify against the vector's tag, and print sizes and wall-clock times
@@ -100,6 +60,7 @@ fn trace_agrees_with_the_reference_cipher() {
     assert_eq!(tr.aes[LAST_ROUND].j.o, aes.encrypt_block(&j0));
     assert_eq!(tr.tag, k.tag);
     assert_eq!(tr.x.len(), 16 * 7);
+    assert_eq!(Aes128Gcm::new(&k.key).open(&k.iv, &k.aad, &k.ct, &k.tag), Some(k.pt));
 }
 
 #[test]
@@ -128,7 +89,7 @@ fn honest_two_aad_blocks_one_ciphertext_block_verifies() {
     let (aad, pt) = ([0x17u8; 20], [0x2eu8; 9]);
     let (ct, tag) = Aes128Gcm::new(&key).seal(&iv, &aad, &pt);
     assert_eq!(ghash_blocks(&aad, &ct), 4);
-    prove_and_verify("reference cipher, 20 + 9 bytes", &Kat { key, iv, aad: aad.to_vec(), ct, tag }, 5);
+    prove_and_verify("reference cipher, 20 + 9 bytes", &Kat { key, iv, aad: aad.to_vec(), pt: pt.to_vec(), ct, tag }, 5);
 }
 
 #[test]
@@ -140,67 +101,6 @@ fn block_counts_without_a_pinned_shape_are_refused() {
     assert_eq!(prove(&k.key, &k.iv, &k.aad, &k.ct, &mut rng).err(), Some(Aes128GcmError::UnsupportedBlocks(3)));
     let two = Aes128GcmCircuit::for_blocks(2).expect("m = 2");
     assert_eq!(two.trace(&k.key, &k.iv, &k.aad, &k.ct).err(), Some(Aes128GcmError::BlockCount { circuit: 2, message: 3 }));
-}
-
-fn zerocheck(table: &str) -> Result<(), Aes128GcmError> {
-    Err(Aes128GcmError::Verify(ZkVerifyError::Zerocheck { table: table.into() }))
-}
-
-const CHANNEL_BALANCE: Result<(), Aes128GcmError> = Err(Aes128GcmError::Verify(ZkVerifyError::ChannelBalance));
-
-/// What `tr` violates, read off the pinned descriptor by interpreting its gates and buses on the
-/// assignment: every `(gate, row)` whose polynomial is nonzero, and every bus whose signed tuple
-/// multiset does not cancel. This lets a falsifier state exactly which constraint family it breaks,
-/// which the verifier's `Zerocheck { table }` does not.
-fn violations(c: &Aes128GcmCircuit, tr: &Aes128GcmTrace) -> (BTreeSet<(String, usize)>, BTreeSet<String>) {
-    let desc = c.descriptor();
-    let wit = c.witness(tr);
-    let cols: Vec<Vec<Vec<Fp>>> = desc
-        .tables()
-        .iter()
-        .map(|t| {
-            (0..t.columns().len())
-                .map(|i| match t.columns()[i].kind() {
-                    ColumnKind::Preprocessed => t.preprocessed_values(i).expect("preprocessed"),
-                    _ => wit.get(t.name(), t.columns()[i].name()).expect("assigned").to_vec(),
-                })
-                .collect()
-        })
-        .collect();
-    let mut gates = BTreeSet::new();
-    for g in desc.poly_gates() {
-        let col = &cols[g.table()];
-        for r in 0..desc.tables()[g.table()].rows() {
-            if g.expr().eval(|i| col[i][r]) != Fp::ZERO {
-                gates.insert((g.name().to_string(), r));
-            }
-        }
-    }
-    let mut buses = BTreeSet::new();
-    for b in desc.buses() {
-        let mut sum: HashMap<Vec<u64>, Fp> = HashMap::new();
-        for term in b.terms() {
-            let col = &cols[term.table()];
-            for r in 0..desc.tables()[term.table()].rows() {
-                let n = term.numerator().eval(|i| col[i][r]);
-                if n != Fp::ZERO {
-                    *sum.entry(term.tuple().iter().map(|e| e.eval(|i| col[i][r]).value()).collect()).or_insert(Fp::ZERO) += n;
-                }
-            }
-        }
-        if sum.values().any(|n| *n != Fp::ZERO) {
-            buses.insert(b.name().to_string());
-        }
-    }
-    (gates, buses)
-}
-
-fn at(rows: &[(&str, usize)]) -> BTreeSet<(String, usize)> {
-    rows.iter().map(|(g, r)| (g.to_string(), *r)).collect()
-}
-
-fn named(buses: &[&str]) -> BTreeSet<String> {
-    buses.iter().map(|b| b.to_string()).collect()
 }
 
 struct Fixture {
@@ -217,6 +117,10 @@ impl Fixture {
 
     fn honest(&self) -> Aes128GcmTrace {
         self.c.trace(&self.k.key, &self.k.iv, &self.k.aad, &self.k.ct).expect("matching shape")
+    }
+
+    fn violations(&self, tr: &Aes128GcmTrace) -> (BTreeSet<(String, usize)>, BTreeSet<String>) {
+        violations(self.c.descriptor(), &self.c.witness(tr))
     }
 
     /// Prove `tr` and verify against the fixture's `(iv, aad, ct)` and the tag `tr` claims.
@@ -249,7 +153,7 @@ fn next_round_key(k: &[u8; 16], round: usize) -> [u8; 16] {
 fn honest_trace_violates_nothing() {
     for k in [case2(), case4()] {
         let f = Fixture::new(k, 9);
-        assert_eq!(violations(f.c, &f.honest()), (at(&[]), named(&[])));
+        assert_eq!(f.violations(&f.honest()), (at(&[]), named(&[])));
     }
 }
 
@@ -343,7 +247,7 @@ fn regression_flipped_sbox_output_bit_rejected() {
         let sub = |at: SboxSite, b: u8| sbox_table()[b as usize] ^ if at == site { 0x04 } else { 0 };
         let tr = f.c.trace_with(&keys, &f.k.iv, &honest.x, &sub);
         assert_ne!(tr.tag, honest.tag);
-        assert_eq!(violations(f.c, &tr), (at(&[]), named(&[pull])));
+        assert_eq!(f.violations(&tr), (at(&[]), named(&[pull])));
         assert_eq!(f.prove_then_verify(&tr), CHANNEL_BALANCE);
     }
 }
@@ -368,7 +272,7 @@ fn regression_forged_key_schedule_sbox_output_rejected() {
     };
     let tr = f.c.trace_with(&keys, &f.k.iv, &honest.x, &sub);
     assert_ne!(tr.tag, honest.tag);
-    assert_eq!(violations(f.c, &tr), (at(&[]), named(&["sb_k1"])));
+    assert_eq!(f.violations(&tr), (at(&[]), named(&["sb_k1"])));
     assert_eq!(f.prove_then_verify(&tr), CHANNEL_BALANCE);
 }
 
@@ -404,7 +308,7 @@ fn regression_wrong_ghash_product_byte_rejected() {
     let honest = f.honest();
     let mut tr = honest.clone();
     tr.gh[200].z[5] += Fp::ONE;
-    assert_eq!(violations(f.c, &tr), (at(&[("gh_z5", 200)]), named(&["gh_chain"])));
+    assert_eq!(f.violations(&tr), (at(&[("gh_z5", 200)]), named(&["gh_chain"])));
     assert_eq!(f.prove_then_verify(&tr), zerocheck(GH_TABLE));
 
     // A wrong product bit on row 200 carried through: GHASH from row 201 on, `Y_m`, the tag and
@@ -419,7 +323,7 @@ fn regression_wrong_ghash_product_byte_rejected() {
     tr.gh[200].z = z.to_be_bytes().map(|b| Fp::new(b as u64));
     rerun_ghash_from(&mut tr, 201, z);
     assert_ne!(tr.tag, honest.tag);
-    assert_eq!(violations(f.c, &tr), (at(&[("gh_z5", 200)]), named(&[])));
+    assert_eq!(f.violations(&tr), (at(&[("gh_z5", 200)]), named(&[])));
     assert_eq!(f.prove_then_verify(&tr), zerocheck(GH_TABLE));
 }
 
@@ -438,7 +342,7 @@ fn regression_truncated_ghash_rejected() {
     tr.tag = core::array::from_fn(|i| fin.h.t[i] ^ fin.j.t[i]);
     tr.count_multiplicities();
     assert_eq!(tr.gh[GH_STEPS * 7 - 1].mfs, Fp::ZERO);
-    assert_eq!(violations(f.c, &tr), (at(&[]), named(&["aes_fin_s"])));
+    assert_eq!(f.violations(&tr), (at(&[]), named(&["aes_fin_s"])));
     assert_eq!(f.prove_then_verify(&tr), CHANNEL_BALANCE);
 }
 
@@ -460,7 +364,7 @@ fn regression_flipped_round_key_bit_rejected() {
     }
     let tr = f.c.trace_with(&keys, &f.k.iv, &honest.x, &|_, b| sbox_table()[b as usize]);
     assert_ne!(tr.tag, honest.tag);
-    assert_eq!(violations(f.c, &tr), (at(&[("key18", 4), ("key50", 4)]), named(&[])));
+    assert_eq!(f.violations(&tr), (at(&[("key18", 4), ("key50", 4)]), named(&[])));
     assert_eq!(f.prove_then_verify(&tr), zerocheck(AES_TABLE));
 }
 
@@ -470,14 +374,14 @@ fn regression_wrong_multiplicity_rejected() {
     let mut f = Fixture::new(case2(), 20);
     let mut tr = f.honest();
     tr.sbox[0x63].mh[0] += Fp::ONE;
-    assert_eq!(violations(f.c, &tr), (at(&[]), named(&["sb_h0"])));
+    assert_eq!(f.violations(&tr), (at(&[]), named(&["sb_h0"])));
     assert_eq!(f.prove_then_verify(&tr), CHANNEL_BALANCE);
 
     // `mhk` on row 10 of `aes` (pull `gh_h`): one block start fewer than `m` reads `H`.
     let mut tr = f.honest();
     assert_eq!(tr.aes[LAST_ROUND].mhk, Fp::new(2));
     tr.aes[LAST_ROUND].mhk = Fp::ONE;
-    assert_eq!(violations(f.c, &tr), (at(&[]), named(&["gh_h"])));
+    assert_eq!(f.violations(&tr), (at(&[]), named(&["gh_h"])));
     assert_eq!(f.prove_then_verify(&tr), CHANNEL_BALANCE);
 
     // `mch` on row 127 of `gh` (pull `gh_chain`): the last step of block 0 is read by `gh_next`,
@@ -485,7 +389,7 @@ fn regression_wrong_multiplicity_rejected() {
     let mut tr = f.honest();
     assert_eq!((tr.gh[127].mch, tr.gh[127].mnb), (Fp::ZERO, Fp::ONE));
     tr.gh[127].mch = Fp::ONE;
-    assert_eq!(violations(f.c, &tr), (at(&[]), named(&["gh_chain"])));
+    assert_eq!(f.violations(&tr), (at(&[]), named(&["gh_chain"])));
     assert_eq!(f.prove_then_verify(&tr), CHANNEL_BALANCE);
 }
 

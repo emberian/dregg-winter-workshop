@@ -358,7 +358,7 @@ mod tests {
         assert_eq!(w.scan(&cts), want);
     }
 
-    /// Latency: `cargo test --release -p dsig-realcrypto --lib mlkem_diversified::tests::latency
+    /// Latency: `cargo test --profile measure -p dsig-realcrypto --lib mlkem_diversified::tests::latency
     /// -- --ignored --nocapture`, on a quiet core.
     #[test]
     #[ignore]
@@ -390,8 +390,7 @@ mod tests {
         // a batch of 4,096 records, one in 64 the wallet's own
         let batch: Vec<[u8; CT_BYTES]> = (0..4096u64)
             .map(|i| {
-                let (o, mine) = if i % 64 == 0 { (&w, true) } else { (&other, false) };
-                let _ = mine;
+                let o = if i % 64 == 0 { &w } else { &other };
                 encapsulate(&o.address(&o.index(&i.to_le_bytes())), &[i as u8; 32]).unwrap().1
             })
             .collect();

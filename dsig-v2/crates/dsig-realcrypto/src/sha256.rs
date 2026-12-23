@@ -63,16 +63,21 @@ pub struct CompressionTrace {
     pub h_out: [u32; 8],
 }
 
+/// §6.2.2 step 3, one round: the working variables `(a..h)` after round `t` with schedule word `w`.
+#[inline(always)]
+fn round([a, b, c, d, e, f, g, h]: [u32; 8], t: usize, w: u32) -> [u32; 8] {
+    let t1 = h.wrapping_add(big_sigma1(e)).wrapping_add(ch(e, f, g)).wrapping_add(K[t]).wrapping_add(w);
+    let t2 = big_sigma0(a).wrapping_add(maj(a, b, c));
+    [t1.wrapping_add(t2), a, b, c, d.wrapping_add(t1), e, f, g]
+}
+
 /// §6.2.2 steps 2–4.
 pub fn compress_trace(h: &[u32; 8], block: &[u8; 64]) -> CompressionTrace {
     let w = schedule(block);
     let mut vars = [[0u32; 8]; 65];
     vars[0] = *h;
     for t in 0..64 {
-        let [a, b, c, d, e, f, g, hh] = vars[t];
-        let t1 = hh.wrapping_add(big_sigma1(e)).wrapping_add(ch(e, f, g)).wrapping_add(K[t]).wrapping_add(w[t]);
-        let t2 = big_sigma0(a).wrapping_add(maj(a, b, c));
-        vars[t + 1] = [t1.wrapping_add(t2), a, b, c, d.wrapping_add(t1), e, f, g];
+        vars[t + 1] = round(vars[t], t, w[t]);
     }
     let mut h_out = [0u32; 8];
     for i in 0..8 {
@@ -81,8 +86,12 @@ pub fn compress_trace(h: &[u32; 8], block: &[u8; 64]) -> CompressionTrace {
     CompressionTrace { h_in: *h, w, vars, h_out }
 }
 
+/// [`compress_trace`]'s `h_out`, in place.
 pub fn compress(h: &mut [u32; 8], block: &[u8; 64]) {
-    *h = compress_trace(h, block).h_out;
+    let v = schedule(block).iter().enumerate().fold(*h, |v, (t, &w)| round(v, t, w));
+    for (x, y) in h.iter_mut().zip(v) {
+        *x = x.wrapping_add(y);
+    }
 }
 
 /// §5.1.1 padding: `M || 1 || 0^k || len64`, as whole 64-byte blocks.
@@ -161,15 +170,16 @@ impl Sha256 {
 
     pub fn finalize(&self) -> [u8; 32] {
         let mut h = self.h;
-        let mut tail = self.buf[..self.buf_len].to_vec();
-        tail.push(0x80);
-        while tail.len() % 64 != 56 {
-            tail.push(0);
+        // §5.1.1 padding of the buffered bytes: a second block when the length does not fit the first.
+        let mut block = [0u8; 64];
+        block[..self.buf_len].copy_from_slice(&self.buf[..self.buf_len]);
+        block[self.buf_len] = 0x80;
+        if self.buf_len >= 56 {
+            compress(&mut h, &block);
+            block = [0u8; 64];
         }
-        tail.extend_from_slice(&self.total.wrapping_mul(8).to_be_bytes());
-        for b in tail.chunks_exact(64) {
-            compress(&mut h, b.try_into().expect("64 bytes"));
-        }
+        block[56..].copy_from_slice(&self.total.wrapping_mul(8).to_be_bytes());
+        compress(&mut h, &block);
         digest_bytes(&h)
     }
 }
@@ -186,10 +196,8 @@ pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     } else {
         k[..key.len()].copy_from_slice(key);
     }
-    let ipad: Vec<u8> = k.iter().map(|b| b ^ 0x36).collect();
-    let opad: Vec<u8> = k.iter().map(|b| b ^ 0x5c).collect();
-    let inner = Sha256::new().update(&ipad).update(msg).finalize();
-    Sha256::new().update(&opad).update(&inner).finalize()
+    let inner = Sha256::new().update(&k.map(|b| b ^ 0x36)).update(msg).finalize();
+    Sha256::new().update(&k.map(|b| b ^ 0x5c)).update(&inner).finalize()
 }
 
 #[cfg(test)]
@@ -226,8 +234,11 @@ mod tests {
             h.update(&data[..split]).update(&data[split..]);
             assert_eq!(h.finalize(), sha256(&data), "split {split}");
         }
-        let blocks = hash_trace(&data);
-        assert_eq!(digest_bytes(&blocks.last().expect("block").h_out), sha256(&data));
+        // The hasher against the traced blocks of `pad`, at every length up to two blocks and a tail.
+        for n in 0..=130 {
+            let blocks = hash_trace(&data[..n]);
+            assert_eq!(digest_bytes(&blocks.last().expect("block").h_out), sha256(&data[..n]), "{n} bytes");
+        }
     }
 
     #[test]

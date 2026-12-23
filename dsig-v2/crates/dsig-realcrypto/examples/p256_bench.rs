@@ -7,7 +7,7 @@
 //!
 //! Build with `RUSTFLAGS="-C target-cpu=native"`; time on a quiet box.
 //!
-//! `cargo run --release -p dsig-realcrypto --example p256_bench -- [runs] [a|shared|bits|both] [k,k,..]`
+//! `cargo run --profile measure -p dsig-realcrypto --example p256_bench -- [runs] [a|shared|bits|both] [k,k,..]`
 
 use std::time::Instant;
 

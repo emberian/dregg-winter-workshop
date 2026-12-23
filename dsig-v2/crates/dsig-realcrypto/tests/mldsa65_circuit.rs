@@ -6,49 +6,14 @@ use std::time::Instant;
 use dsig_field::keccak::{PI_SRC, RC, RHO, State, keccak_f};
 use dsig_field::rng::XofRng;
 use dsig_piop::ZkVerifyError;
-use dsig_realcrypto::hex;
-use dsig_realcrypto::mldsa65::{BETA, GAMMA1, K, N, OMEGA, PK_BYTES, SIG_BYTES, TAU, format_message, verify_trace};
+use dsig_realcrypto::mldsa65::{BETA, GAMMA1, K, N, OMEGA, TAU, verify_trace};
 use dsig_realcrypto::mldsa65_circuit::*;
 use dsig_realcrypto::pinned::Pinned;
 
-struct Kat {
-    pk: Vec<u8>,
-    m_prime: Vec<u8>,
-    sig: Vec<u8>,
-}
+#[path = "common/mldsa65.rs"]
+mod vectors;
 
-fn field(s: &str) -> Vec<u8> {
-    if s == "-" { Vec::new() } else { hex(s) }
-}
-
-fn kats() -> Vec<Kat> {
-    include_str!("kat/mldsa65.kat.txt")
-        .lines()
-        .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
-        .map(|l| {
-            let f: Vec<&str> = l.split_whitespace().collect();
-            assert_eq!(f.len(), 5, "malformed KAT line");
-            let (msg, ctx) = (field(f[2]), field(f[3]));
-            let m_prime = match f[0] {
-                "pure" => format_message(&msg, &ctx).expect("context length"),
-                "internal" => msg,
-                m => panic!("unknown mode {m}"),
-            };
-            let k = Kat { pk: field(f[1]), m_prime, sig: field(f[4]) };
-            assert_eq!((k.pk.len(), k.sig.len()), (PK_BYTES, SIG_BYTES));
-            k
-        })
-        .collect()
-}
-
-/// The statement and honest choices of KAT `i`.
-fn instance(i: usize) -> (Statement, Choices) {
-    let k = &kats()[i];
-    let tr = verify_trace(&k.pk, &k.m_prime, &k.sig).expect("decodes");
-    let st = Statement::for_message(&k.pk, &k.m_prime).expect("public key");
-    assert_eq!(st.mu, tr.mu);
-    (st, Choices::honest(&tr))
-}
+use vectors::{instance, kats};
 
 fn prove(st: &Statement, ch: &Choices, seed: u8) -> Result<(), VerifyError> {
     let c = MlDsaCircuit::get();
@@ -325,8 +290,7 @@ fn regression_tampered_kout8_rejected_by_keccak_tables() {
 fn regression_tampered_ctilde_rejected_by_the_keccak_tables() {
     // The prover claims a different `c_tilde` as the output of the last absorb. `kf` computes the
     // permutations from `kin`, so its round-23 output of permutations 6 and 7 differs from the
-    // claimed `kout`; only the `kf_wout` link between them refuses it. Before the Keccak tables
-    // this assignment satisfied the descriptor and `verify_zk` accepted it.
+    // claimed `kout`; only the `kf_wout` link between them refuses it.
     let (st, mut ch) = instance(0);
     ch.kout[6][0] ^= 1;
     let a = MlDsaCircuit::get().assign(&st, &ch);

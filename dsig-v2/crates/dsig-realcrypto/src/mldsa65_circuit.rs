@@ -29,11 +29,10 @@
 //! and the sponge and SampleInBall tables ([`Shared`]); only the filling of the tables each has
 //! alone and the public columns differ.
 
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use dsig_field::keccak::{RC, State, keccak_f, round};
+use dsig_field::keccak::{RC, State, keccak_f, round, shake256_parts};
 use dsig_field::rng::XofRng;
 use dsig_field::{Fp, Transcript};
 use dsig_piop::ir::{ColumnKind, EvalCheck, EvalPoly};
@@ -205,7 +204,7 @@ impl Statement {
         let mut tr = [0u8; 64];
         mldsa65::shake256(pk, &mut tr);
         let mut mu = [0u8; 64];
-        mldsa65::shake256(&[&tr[..], m_prime].concat(), &mut mu);
+        shake256_parts(&[&tr, m_prime], &mut mu);
         Statement::new(pk, &mu)
     }
 
@@ -340,7 +339,6 @@ impl Assignment {
         })
     }
 }
-
 
 /// Which pinned ML-DSA-65 descriptor a [`MlDsaCircuit`] proves against.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -594,7 +592,7 @@ impl MlDsaCircuit {
         self.verify(&Statement::for_message(pk, m_prime)?, proof)
     }
 
-    /// Run `verify_zk` on `proof` for the public columns of `st`. The descriptor constrains
+    /// Run `verify_zk_closed` on `proof` for the public columns of `st`. The descriptor constrains
     /// Keccak-f itself, so an accepting result leaves nothing to discharge. The proof is about
     /// the `A_hat`, `t1` and `mu` in `st` as given; [`Self::verify_message`] computes them from a
     /// public key and message. The residue descriptor's public `A = NTT^{-1}(A_hat)` is computed
@@ -904,16 +902,6 @@ impl Shared {
     }
 }
 
-thread_local! {
-    static ROW_MACHINE_RUNS: Cell<usize> = const { Cell::new(0) };
-}
-
-/// How many times this thread has run the row machine `m` (the NTTs and pointwise products of
-/// `mldsa65_verify`, [`run_program`]).
-pub fn row_machine_runs() -> usize {
-    ROW_MACHINE_RUNS.with(Cell::get)
-}
-
 /// Fill `kf`, `kpin`, `kpout`: the 24 rounds of Keccak-f[1600] of each `kin` state, and the state
 /// bits of `kin` / `kout` 32 to a row. `kf` is computed from `kin`, so a `kout` that is not
 /// Keccak-f of `kin` breaks the `kf_wout` / `kf_bout` link.
@@ -957,7 +945,6 @@ fn fill_keccak(kin: &Fill, kout: &Fill, kf: &mut Fill, kpin: &mut Fill, kpout: &
 /// reduced pair `(t mod q, t / q)`. Returns whether every computed row closes: quotients below
 /// `2^24`, `[k] = 0` on exact rows and `x + zp y ≡ 0` on zero rows.
 fn run_program(m: &mut Fill, free: &[Option<u64>]) -> bool {
-    ROW_MACHINE_RUNS.with(|n| n.set(n.get() + 1));
     let rows = m.rows();
     let mut val: Vec<Option<u64>> = vec![None; rows];
     let mut ok = true;

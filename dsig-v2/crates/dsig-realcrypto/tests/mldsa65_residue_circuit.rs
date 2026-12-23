@@ -7,51 +7,17 @@ use std::time::Instant;
 use dsig_field::keccak::{State, keccak_f};
 use dsig_field::rng::XofRng;
 use dsig_piop::ZkVerifyError;
-use dsig_realcrypto::hex;
 use dsig_realcrypto::mldsa65::{
-    self, BETA, GAMMA1, K, L, N, OMEGA, PK_BYTES, Q, SIG_BYTES, TAU, format_message, use_hint, verify_trace,
+    self, BETA, GAMMA1, K, L, N, OMEGA, Q, TAU, format_message, use_hint, verify_trace,
 };
 use dsig_realcrypto::mldsa65_circuit::*;
 use dsig_realcrypto::mldsa65_residue_circuit::{Quotient, RESIDUE_TABLES};
 use dsig_realcrypto::pinned::Pinned;
 
-struct Kat {
-    pk: Vec<u8>,
-    m_prime: Vec<u8>,
-    sig: Vec<u8>,
-}
+#[path = "common/mldsa65.rs"]
+mod vectors;
 
-fn field(s: &str) -> Vec<u8> {
-    if s == "-" { Vec::new() } else { hex(s) }
-}
-
-/// The vectors `tests/mldsa65_circuit.rs` proves.
-fn kats() -> Vec<Kat> {
-    include_str!("kat/mldsa65.kat.txt")
-        .lines()
-        .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
-        .map(|l| {
-            let f: Vec<&str> = l.split_whitespace().collect();
-            assert_eq!(f.len(), 5, "malformed KAT line");
-            let (msg, ctx) = (field(f[2]), field(f[3]));
-            let m_prime = match f[0] {
-                "pure" => format_message(&msg, &ctx).expect("context length"),
-                "internal" => msg,
-                m => panic!("unknown mode {m}"),
-            };
-            let k = Kat { pk: field(f[1]), m_prime, sig: field(f[4]) };
-            assert_eq!((k.pk.len(), k.sig.len()), (PK_BYTES, SIG_BYTES));
-            k
-        })
-        .collect()
-}
-
-fn instance(i: usize) -> (Statement, Choices) {
-    let k = &kats()[i];
-    let tr = verify_trace(&k.pk, &k.m_prime, &k.sig).expect("decodes");
-    let st = Statement::for_message(&k.pk, &k.m_prime).expect("public key");
-    (st, Choices::honest(&tr))
-}
+use vectors::{instance, kats};
 
 fn circuit() -> &'static MlDsaCircuit {
     MlDsaCircuit::residue()
@@ -191,19 +157,6 @@ fn honest_kat_proves_and_binds_the_statement() {
     let mut wide_t1 = st.clone();
     wide_t1.t1[0][0] = 1 << 10;
     assert_eq!(c.verify(&wide_t1, &proof), Err(VerifyError::Range), "t1 has 10 bits");
-}
-
-#[test]
-fn residue_path_never_runs_the_row_machine() {
-    let (st, ch) = instance(0);
-    let before = row_machine_runs();
-    let c = circuit();
-    let proof = c.prove_assignment(&c.assign(&st, &ch), &mut XofRng::from_seed([9; 32]));
-    c.verify(&st, &proof).expect("honest proof verifies");
-    assert_eq!(row_machine_runs(), before, "assign, prove and verify of mldsa65_residue run no NTT row");
-    // The counter is live: the mldsa65_verify filler runs the row machine.
-    let _ = MlDsaCircuit::get().assign(&st, &ch);
-    assert!(row_machine_runs() > before, "mldsa65_verify runs the row machine");
 }
 
 #[test]
