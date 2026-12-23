@@ -90,27 +90,26 @@ impl Deployment {
     }
 }
 
+/// The descriptions the site ships and the fixtures the Pool5 tests and binaries read.
 #[test]
 fn every_committed_description_with_a_solana_section_names_a_deployment() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/ops/network");
+    let dreggference = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut read = 0;
-    for entry in std::fs::read_dir(&dir).unwrap() {
-        let path = entry.unwrap().path();
-        let description = Description::read(&path, Some(std::path::Path::new("/run"))).unwrap();
-        if description.section("solana").unwrap().is_none() {
-            continue;
+    for dir in ["web/ops/network", "fixtures/network"] {
+        for entry in std::fs::read_dir(dreggference.join(dir)).unwrap() {
+            let path = entry.unwrap().path();
+            let description = Description::read(&path, Some(std::path::Path::new("/run"))).unwrap();
+            if description.section("solana").unwrap().is_none() {
+                continue;
+            }
+            let deployment = Deployment::from_description(&description)
+                .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            deployment
+                .pool
+                .check_genesis(deployment.genesis.as_array())
+                .unwrap();
+            read += 1;
         }
-        let deployment = Deployment::from_description(&description)
-            .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        deployment
-            .pool
-            .check_genesis(deployment.genesis.as_array())
-            .unwrap();
-        read += 1;
     }
-    assert!(
-        read > 0,
-        "no description in {} has a solana section",
-        dir.display()
-    );
+    assert!(read > 0, "no committed description has a solana section");
 }

@@ -495,7 +495,7 @@ mod tests {
     }
 
     fn unhex_all(s: &Value) -> Vec<u8> {
-        unhex(s.as_str().unwrap()).unwrap()
+        hex::decode(s.as_str().unwrap()).unwrap()
     }
 
     /// One pass over the bench: a grant minted, narrowed and handed to the agent, the agent's

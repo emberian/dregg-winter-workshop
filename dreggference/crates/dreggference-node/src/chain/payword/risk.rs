@@ -33,7 +33,17 @@ pub(super) struct Charge {
     pub unknown: bool,
 }
 
-fn lock(path: &Path) -> Result<File, ChainError> {
+/// The advisory lock on a sponsor book. It is let go by name: a child process forked while it is held has
+/// a copy of the descriptor until it execs, and closing ours alone would leave the book locked that long.
+struct BookLock(File);
+
+impl Drop for BookLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn lock(path: &Path) -> Result<BookLock, ChainError> {
     let mut name = path.as_os_str().to_owned();
     name.push(".lock");
     let file = File::options()
@@ -43,7 +53,7 @@ fn lock(path: &Path) -> Result<File, ChainError> {
         .open(name)?;
     file.try_lock()
         .map_err(|_| bad("sponsor book already active"))?;
-    Ok(file)
+    Ok(BookLock(file))
 }
 
 impl SponsorBook {
@@ -173,7 +183,7 @@ impl SponsorBook {
 }
 
 pub(super) struct Journal<'a> {
-    _guard: File,
+    _guard: BookLock,
     path: &'a Path,
     book: SponsorBook,
     key: String,
