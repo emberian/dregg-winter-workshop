@@ -5,7 +5,7 @@ import Dsig.LastProof.Gate
 /-!
 # The steps of a proof's verifier as rows that read their operands by address
 
-A transparent proof over `GF(2^192)` is checked by straight-line programs over three streams of words (`TransparentRun.accepts`). Here a
+A transparent proof over `GF(2^192)` is checked by straight-line programs over streams of words (`TransparentRun.accepts`). Here a
 list of such programs becomes a list of rows of the last proof's table (`Dsig.LastProof.Gate`): each row says one equation of a memory of
 words, and a memory on which every row holds makes every program accept the streams it holds (`Circuit.check_sound`).
 
@@ -863,6 +863,20 @@ theorem check_sound (progs : List (List (VOp bin192))) (C : Circuit) (h : C.chec
     unfold streams
     rw [same _ _ _ h2]
 
+/-- Address 0 holds the zero word. -/
+theorem check_zero (progs : List (List (VOp bin192))) (C : Circuit) (h : C.check progs = true)
+    (W : Nat → GF2_64) (hrows : ∀ r, r < C.rows.size → RowHolds W (C.rows.getD r default) r)
+    (h1 : memValue W (32 * 16) = one) : W 0 = zero := by
+  simp only [check, Bool.and_eq_true, beq_iff_eq] at h
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨hz, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩ := h
+  have h2 : mv W 0 = mv W (32 * 16) * mv W (32 * 16) + (wordE 1 + (mv W (32 * 16) + mv W (32 * 16))) := by
+    obtain ⟨hr, _⟩ := Array.getElem?_eq_some_iff.mp hz
+    have := hrows 0 hr
+    rwa [Array.getD_eq_getD_getElem?, hz] at this
+  rw [show mv W (32 * 16) = 1 from h1, wordE_one] at h2
+  have h0 : mv W 0 = 0 := by rw [h2]; have := add_self 1; grind
+  exact (mk3_inj (show K192.mk3 (W 0) (W 1) (W 2) = K192.mk3 zero zero zero from h0)).1
+
 /-- **The lanes' rows hold the lanes**, and a value of stream 4 is one word of the 64 rows from `base` on. -/
 theorem check_lanes (progs : List (List (VOp bin192))) (C : Circuit) (h : C.check progs = true)
     (W : Nat → GF2_64) (hrows : ∀ r, r < C.rows.size → RowHolds W (C.rows.getD r default) r)
@@ -1246,6 +1260,8 @@ structure Hashing where
   calls : List (Nat × Bool) := []
   /-- The trees' sponges, in order: the words of each block, all of 17 but the last, and the domain byte. -/
   sponges : List (List Nat × Nat) := []
+  /-- The words of stream 3 that a program reads alone, each as a value whose other words are zero: stream 5 has them in this order. -/
+  aliases : List Nat := []
   deriving Repr, Inhabited
 
 namespace Hashing
@@ -1262,7 +1278,8 @@ def rows : Nat := H.spongeRows.2
 /-- Where the streams' words are. Stream 0 is what the transcript absorbs and stream 1 what it draws, 17 words a call that is drawn from.
 Stream 2 has no word in these rows (`compile` gives it rows after them). Stream 3 is the trees': of each sponge the words of its blocks, then the 17 words of its last state.
 Stream 4 is the 192 words of the leading rows, word `j` in block `j / 64` of row `j % 64`, each followed by two zero words, so that a value
-read at `3 j` is that word alone. -/
+read at `3 j` is that word alone. Stream 5 is the words of stream 3 that `aliases` names, the same way: its word `3 i` is word `aliases[i]` of
+stream 3, at that word's address, and the two after it are zero words. -/
 def layout : Layout := Id.run do
   let mut absorbed : Array Place := #[]
   let mut drawn : Array Place := #[]
@@ -1278,7 +1295,9 @@ def layout : Layout := Id.run do
   let mut cols : Array Place := #[]
   if H.lead ≥ 64 then
     for j in [0:192] do cols := cols ++ #[.after (32 * (j % 64) + j / 64), .fixed 0, .fixed 0]
-  return #[absorbed, drawn, #[], trees, cols]
+  let mut alone : Array Place := #[]
+  for a in H.aliases do alone := alone ++ #[trees.getD a (.fixed 0), .fixed 0, .fixed 0]
+  return #[absorbed, drawn, #[], trees, cols, alone]
 
 end Hashing
 
@@ -1291,7 +1310,7 @@ def streamWords (progs : List (List (VOp bin192))) (absorbed : List Nat) : Array
   progs.foldl (fun t p => p.foldl (fun t op => match op with
     | .input s off => t.modify s (max · (off + 3))
     | .word s off _ => t.modify s (max · (off + 1))
-    | _ => t) t) #[absorbed.foldl (fun m a => max m (a + 1)) 0, 0, 0, 0, 0]
+    | _ => t) t) #[absorbed.foldl (fun m a => max m (a + 1)) 0, 0, 0, 0, 0, 0]
 
 /-- The rows of the programs, of a statement of `words` words at `header` in stream 0, and of the words the wiring run has again, for streams
 laid out as `L` says with `after` rows after the programs'; and how many words of each stream are read. The words that are read and that `L`
@@ -1466,6 +1485,6 @@ def Circuit.inOrder (C : Circuit) : Bool :=
     let g := C.gate r
     r == 0 || [g.a0, g.a1, g.a2, g.a3].all fun a => let q := a / 32; q < r || (16 ≤ q && q < 32) || C.base ≤ q
 
-#assert_std_axioms Circuit.check_ok Circuit.check_size Circuit.check_stmt Circuit.check_sound Circuit.check_lanes compile
+#assert_std_axioms Circuit.check_ok Circuit.check_size Circuit.check_stmt Circuit.check_sound Circuit.check_zero Circuit.check_lanes compile
 
 end PanZk.Zkvm.LastProofSteps

@@ -27,13 +27,13 @@ open Dsig.BinField
 
 set_option autoImplicit false
 
-/-- Where a native opening's words are, its trees' apart: the grinding word in the drawn stream and each step's coins; the first given value of
-the exports stream and the words from one to the next; the word of the absorbed stream each tree's root starts at; the stream of single words. -/
+/-- Where a native opening's words are, its trees' apart: the grinding word in the drawn stream and each step's coins; the word of the exports
+stream each given value starts at, the values numbered as `bitAt` and `highAt` number them; the word of the absorbed stream each tree's root
+starts at; the stream of single words. -/
 structure Places where
   drawn : Nat
   coin : Nat → Nat
-  given : Nat
-  stride : Nat
+  given : Nat → Nat
   root : Nat → Nat
   alias : Nat
 
@@ -88,14 +88,27 @@ def aliases : List Nat :=
     ((List.range (2 ^ sh.folds.getD 0 0)).map fun u => leafOff F sh q 0 + u) ++
       (List.range sh.folds.length).map fun s => leafOff F sh q s + symWords F sh s
 
+/-- The drawn words that are taken apart: the grinding word, the queries' words, and those that fill the last value. -/
+def drawnWords : Nat := F.words * ((sh.queries + F.words) / F.words)
+
+/-- The number of the given value that is bit `p` of drawn word `i`, for a position below the place's bits. -/
+def bitAt (i p : Nat) : Nat := sh.placeBits * i + p
+
+/-- The number of the given value that holds position `p` of the words of drawn value `j`, for a position from the place's bits on: its word
+`l` is bit `p` of word `l` of the value. -/
+def highAt (j p : Nat) : Nat := sh.placeBits * drawnWords F sh + (64 - sh.placeBits) * j + (p - sh.placeBits)
+
+/-- The given values. -/
+def givenCount : Nat := sh.placeBits * drawnWords F sh + (64 - sh.placeBits) * ((sh.queries + F.words) / F.words)
+
 variable {F}
 
 /-- **Where the words of a native opening's queries are.** -/
 def layout (P : Places) : Layout F where
   drawn := P.drawn
   coin := P.coin
-  bit i p := (2, P.given + P.stride * (64 * i + p))
-  high j p := (2, P.given + P.stride * (64 * (F.words * ((sh.queries + F.words) / F.words)) + 64 * j + p))
+  bit i p := (2, P.given (bitAt sh i p))
+  high j p := (2, P.given (highAt F sh j p))
   sym q s u := if s = 0 then (P.alias, F.words * (q * aliasCount sh + u)) else (3, leafOff F sh q s + F.words * u)
   leaf q s v := (3, leafOff F sh q s + symWords F sh s + 1 + v)
   leafAddr q s := [((P.alias, F.words * (q * aliasCount sh + 2 ^ sh.folds.getD 0 0 + s)), F.base (s * 2 ^ 56), F.base 1)]

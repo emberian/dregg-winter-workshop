@@ -18,6 +18,7 @@ proof's (`Whole`):
 * every sponge's 17 words in stream 3 are `TurboSHAKE256` of its message (`Trees`);
 * where the opening has lanes, stream 4 is their bits by columns, each word alone in a value (`Transposed`, `Pads`), which is what
   `TransparentOpeningClaim.start_accepts_ringClaim` asks of the words its program is given.
+* a word of stream 5 is the word of stream 3 it is named for, alone in a value.
 
 `accepted_whole`: an accepted proof (`Dsig.LastProof.AcceptsH`, its opening taken as true of a table) is of such streams, but for the
 fifteen cases of the coins that `Dsig.LastProof.accepted_hashed` counts.
@@ -119,6 +120,8 @@ structure Whole (progs : List (List (VOp bin192))) (C : Circuit) (H : Hashing) (
   trees : Trees S H.sponges
   /-- The words the opening's first claim is given are the lanes' bits by columns, each alone in a value. -/
   columns : ∀ off R, C.lanes = some (off, R) → Transposed bin192 S off 4 0 ∧ ∀ j, j < 192 → Pads bin192 S 4 (3 * j)
+  /-- A word of stream 5 is the word of stream 3 it is named for, and the two words after it are zero. -/
+  alone : ∀ i, i < H.aliases.length → S 5 (3 * i) = S 3 (H.aliases.getD i 0) ∧ S 5 (3 * i + 1) = 0#64 ∧ S 5 (3 * i + 2) = 0#64
 
 /-- **A table whose rows hold and whose cells are hashed holds a binary proof that its verifier accepts.** `p` is any number above 81
 below which the numbers are distinct in the field. -/
@@ -142,7 +145,8 @@ theorem whole_of_table (progs : List (List (VOp bin192))) (C : Circuit) (H : Has
   obtain ⟨hacc, hst, hwir⟩ := Circuit.check_sound progs C hc (memWord T) hrows h1
     ((hpub 1 (by decide)).trans (valueOf_pub_Z stmt)) ((hpub 2 (by decide)).trans (valueOf_pub_Z2 stmt))
   have hH : Hashed C.k (H.Q C.base) T := hashed_of_accepted p hp hinj hfix.kinds (fun r _ => (H.rows_ok C.base hok r).1) hT hh
-  refine ⟨hacc, fun j hj => ?_, hwir, transcript_of_hashed H C hH hok hpl, trees_of_hashed H C hH hok hpl, fun off R hl => ?_⟩
+  refine ⟨hacc, fun j hj => ?_, hwir, transcript_of_hashed H C hH hok hpl, trees_of_hashed H C hH hok hpl, fun off R hl => ?_,
+    fun i hi => ?_⟩
   · have hl := C.check_stmt progs hc
     have h4 := stmt_word (memWord T) stmt _ (j / 3) (j % 3) (Nat.mod_lt _ (by decide)) (hpub (3 + j / 3) (by omega))
     rw [show 32 * (16 + (3 + j / 3)) = 32 * (19 + j / 3) by omega, Nat.div_add_mod] at h4
@@ -181,6 +185,15 @@ theorem whole_of_table (progs : List (List (VOp bin192))) (C : Circuit) (H : Has
       match l, hl' with
       | 0, _ => exact hz _ (given j hj).2.1
       | 1, _ => exact hz _ (given j hj).2.2
+  · obtain ⟨e0, e1, e2⟩ := H.placed_alone C hpl i hi
+    have h0 := Circuit.check_zero progs C hc (memWord T) hrows h1
+    refine ⟨?_, ?_, ?_⟩
+    · show BitVec.ofNat 64 (memWord T (C.wordAddr 5 (3 * i))).val = BitVec.ofNat 64 (memWord T (C.wordAddr 3 (H.aliases.getD i 0))).val
+      rw [e0]
+    · show BitVec.ofNat 64 (memWord T (C.wordAddr 5 (3 * i + 1))).val = 0#64
+      rw [e1, h0]; rfl
+    · show BitVec.ofNat 64 (memWord T (C.wordAddr 5 (3 * i + 2))).val = 0#64
+      rw [e2, h0]; rfl
 
 /-- **An accepted last proof is of a binary proof that its verifier accepts**, or the coins fell in one of the fifteen cases of
 `Dsig.LastProof.accepted_hashed`, whose table names the theorem that counts each. The checks are those of a table of `2^k` rows whose

@@ -14,6 +14,8 @@ a digest's values), and a `Layout`, which says where each word is. The constants
   the point the stage before ends at, plus the low bit of its place in the fiber and the other bits times the basis elements of its first step;
 * a tree's levels are the bits of the fiber's index from the low one, up to the canopy, whose node the top bits choose.
 
+The constants are the same for every query: `constsOf` reads the table once.
+
 `Layout` is the one definition that changes with the encoding of the trees' blocks and with where a table puts the given values.
 -/
 
@@ -98,26 +100,38 @@ variable {F : ChallengeField}
 /-- An element of the base field as a constant of the challenge field. -/
 def emb (c : G) : F.E := F.base c.val
 
-/-- The fold at step `t` with `2^m` pairs. -/
-def levelAt (sh : Shape) (L : Layout F) (t m : Nat) : LevelAt F where
-  g := emb (gNext sh.tws t)
+/-- The fold at step `t` with `2^m` pairs, for the code's table `tws`. -/
+def levelAt (tws : Subspaces) (L : Layout F) (t m : Nat) : LevelAt F where
+  g := emb (gNext tws t)
   a := L.coin t
   b := L.coin t + F.words
   δ := (List.range (2 ^ m - 1)).map fun u =>
-    (emb (twOff sh.tws t (u + 1)), emb (CommRingOps.mul (sqAdd (twOff sh.tws t (u + 1))) (gNext sh.tws t)))
+    (emb (twOff tws t (u + 1)), emb (CommRingOps.mul (sqAdd (twOff tws t (u + 1))) (gNext tws t)))
 
 def addrOf (i : Nat) (a : At × F.E × F.E) : AddrAt F := ⟨a.1, a.2.1, a.2.2, i⟩
 
-/-- Stage `s` of query `q`. -/
-def stageAt (sh : Shape) (L : Layout F) (q s : Nat) : StageAt F :=
+/-- What stage `s` has that no query changes: its folds, and the constant and the coefficients of its first point. -/
+structure StageConst (F : ChallengeField) where
+  levels : List (LevelAt F)
+  startC : F.E
+  startCoef : List F.E
+
+def stageConst (sh : Shape) (tws : Subspaces) (L : Layout F) (s : Nat) : StageConst F :=
   let k := sh.folds.getD s 0
   let t0 := sh.firstStep s
-  let tw := (entry sh.tws t0).2
-  let below := (List.range k).map fun i => L.bit (q + 1) (sh.shift (s - 1) + i)
-  { levels := (List.range k).map fun loc => levelAt sh L (t0 + loc) (k - 1 - loc)
-    startC := if s = 0 then emb (entry sh.tws 0).1 else 0
+  let tw := (entry tws t0).2
+  { levels := (List.range k).map fun loc => levelAt tws L (t0 + loc) (k - 1 - loc)
+    startC := if s = 0 then emb (entry tws 0).1 else 0
     startCoef := if s = 0 then [emb (tw.getD (k - 1) CommRingOps.zero)]
-      else 1 :: 1 :: (List.range (k - 1)).map fun i => emb (tw.getD i CommRingOps.zero)
+      else 1 :: 1 :: (List.range (k - 1)).map fun i => emb (tw.getD i CommRingOps.zero) }
+
+/-- Stage `s` of query `q`, with the stage's constants `c`. -/
+def stageAt (sh : Shape) (L : Layout F) (c : StageConst F) (q s : Nat) : StageAt F :=
+  let k := sh.folds.getD s 0
+  let below := (List.range k).map fun i => L.bit (q + 1) (sh.shift (s - 1) + i)
+  { levels := c.levels
+    startC := c.startC
+    startCoef := c.startCoef
     startBits := if s = 0 then [] else below
     syms := (List.range (2 ^ k)).map (L.sym q s)
     mux := if s = 0 then [] else below
@@ -132,16 +146,28 @@ def stageAt (sh : Shape) (L : Layout F) (q s : Nat) : StageAt F :=
     canopy := (List.range sh.dig).map fun v => (List.range (2 ^ sh.canopy)).map fun n => L.top s n v
     canopyBits := (List.range sh.canopy).map fun i => L.bit (q + 1) (sh.shift s + sh.height s - sh.canopy + i) }
 
+/-- What the queries of a shape share: each stage's constants, and the constants of the last polynomial's points. -/
+structure Consts (F : ChallengeField) where
+  stages : List (StageConst F)
+  gs : List F.E
+
+/-- **The constants of a shape's queries**, read from the code's table once. -/
+def constsOf (sh : Shape) (L : Layout F) : Consts F :=
+  let tws := sh.tws
+  { stages := (List.range sh.folds.length).map (stageConst sh tws L)
+    gs := (List.range sh.final).map fun t => emb (gNext tws (sh.folds.sum + t)) }
+
 /-- Query `q`. -/
-def queryAt (sh : Shape) (L : Layout F) (q : Nat) : QueryAt F where
+def queryAt (sh : Shape) (L : Layout F) (c : Consts F) (q : Nat) : QueryAt F where
   bits := (List.range sh.placeBits).map (L.bit (q + 1))
   xc := F.base 2
-  first := stageAt sh L q 0
-  rest := (List.range (sh.folds.length - 1)).map fun s => stageAt sh L q (s + 1)
-  gs := (List.range sh.final).map fun t => emb (gNext sh.tws (sh.folds.sum + t))
+  first := stageAt sh L (c.stages.getD 0 ⟨[], 0, []⟩) q 0
+  rest := (List.range (sh.folds.length - 1)).map fun s => stageAt sh L (c.stages.getD (s + 1) ⟨[], 0, []⟩) q (s + 1)
+  gs := c.gs
 
-/-- The low positions of drawn word `i` that are said to be zero: the grinding word's, and all of a word no query reads. -/
-def skipOf (sh : Shape) (i : Nat) : Nat := if i = 0 then min sh.grind sh.placeBits else if i ≤ sh.queries then 0 else sh.placeBits
+/-- The low positions of drawn word `i` that are said to be zero: the grinding word's. A word after the queries', which fills the last value,
+is taken apart as theirs are, and nothing is said of its bits. -/
+def skipOf (sh : Shape) (i : Nat) : Nat := if i = 0 then min sh.grind sh.placeBits else 0
 
 /-- Drawn value `j`: the words `F.words j` to `F.words (j + 1) - 1` after the grinding word. -/
 def bitsAt (sh : Shape) (L : Layout F) (j : Nat) : BitsAt F where
@@ -161,6 +187,6 @@ def rest (sh : Shape) (L : Layout F) (tc : List (List F.E)) (colS colAt : Nat) :
   colAt := colAt
   queries := sh.queries
   bits := (List.range ((sh.queries + F.words) / F.words)).map (bitsAt sh L)
-  qs := (List.range sh.queries).map (queryAt sh L)
+  qs := let c := constsOf sh L; (List.range sh.queries).map (queryAt sh L c)
 
 end PanZk.Zkvm.TransparentOpeningPlan

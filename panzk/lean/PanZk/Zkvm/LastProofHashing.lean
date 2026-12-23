@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.LastProofSteps
+import PanZk.Zkvm.TransparentOpeningNative
 import Dsig.LastProof.KeccakSponge
 
 /-!
@@ -16,6 +17,11 @@ equations of their kinds (`Hashed`). Here the two meet:
   that is drawn from, the first lanes of the word duplex's state after that call, from the zero state on the blocks of stream 0.
 * `trees_of_hashed`: and its trees' (`Trees`): of each sponge, the 17 words of stream 3 after its message are the first 136 bytes of
   `TurboSHAKE256` of the message's bytes with the sponge's domain byte.
+* `Hashing.placed_alone`: a word of stream 5 is the word of stream 3 it is named for, at one address, and the two after it are at address 0.
+
+`emit` writes the rows of a binary proof's whole verifier: the programs of its runs and its claim batch (`SolanaSquared.Fold.shape`) and the
+program of its opening (`opening`, `TransparentOpeningWhole.openingWholeProg` at the native wire's places), with the transcript's calls and the
+trees' sponges that the opening's shape has (`TransparentOpeningNative.sponges`).
 -/
 
 namespace PanZk.Zkvm.LastProofSteps
@@ -133,7 +139,7 @@ def ok (base k : Nat) : Bool :=
 
 /-- The rows that hash come after the programs', and the streams' words are the calls' words: stream 0 the transcript's blocks, stream 1
 the first 17 words of the last state of each call that is drawn from, stream 3 each sponge's blocks and then the first 17 words of its last
-state. -/
+state; stream 5 the words of stream 3 that are read alone, each before two zero words. -/
 def placed (C : Circuit) : Bool :=
   let s0 := C.base + H.lead
   let lens := H.calls.map (·.1)
@@ -143,14 +149,16 @@ def placed (C : Circuit) : Bool :=
     let d := 17 * drawnBefore H.calls i
     (List.range (lens.getD i 0)).all (fun j => C.wordAddr 0 (a + j) == 32 * (if i = 0 then s0 else s0 + 27 * i - 1) + j) &&
     (!(H.calls.getD i (0, false)).2 || (List.range 17).all fun j => C.wordAddr 1 (d + j) == 32 * (s0 + 27 * i + 25) + j)) &&
-  (List.range H.sponges.length).all fun t =>
+  (List.range H.sponges.length).all (fun t =>
     let p := H.sponges.getD t ([], 0)
     let s := C.base + H.spongeRows.1.getD t 0
     let a := spongeAt H.sponges t
     (List.range p.1.length).all (fun i =>
       let b := a + before p.1 i
       (List.range (p.1.getD i 0)).all fun j => C.wordAddr 3 (b + j) == 32 * (if i = 0 then s else s + 27 * i - 1) + j) &&
-    (List.range 17).all fun j => C.wordAddr 3 (a + p.1.sum + j) == 32 * (s + 27 * (p.1.length - 1) + 25) + j
+    (List.range 17).all fun j => C.wordAddr 3 (a + p.1.sum + j) == 32 * (s + 27 * (p.1.length - 1) + 25) + j) &&
+  (List.range H.aliases.length).all fun i =>
+    C.wordAddr 5 (3 * i) == C.wordAddr 3 (H.aliases.getD i 0) && C.wordAddr 5 (3 * i + 1) == 0 && C.wordAddr 5 (3 * i + 2) == 0
 
 end Hashing
 
@@ -232,7 +240,14 @@ theorem Hashing.chain_of_ok (H : Hashing) (base : Nat) (h : H.ok base k = true) 
 /-- The programs' rows are before the rows that hash. -/
 theorem Hashing.placed_base (H : Hashing) (C : Circuit) (hp : H.placed C = true) : C.rows.size ≤ C.base := by
   simp only [Hashing.placed, Bool.and_eq_true, decide_eq_true_eq] at hp
-  exact hp.1.1
+  exact hp.1.1.1
+
+/-- A word of stream 5 is at the address of the word of stream 3 it is named for, and the two words after it are at address 0. -/
+theorem Hashing.placed_alone (H : Hashing) (C : Circuit) (hp : H.placed C = true) (i : Nat) (hi : i < H.aliases.length) :
+    C.wordAddr 5 (3 * i) = C.wordAddr 3 (H.aliases.getD i 0) ∧ C.wordAddr 5 (3 * i + 1) = 0 ∧ C.wordAddr 5 (3 * i + 2) = 0 := by
+  simp only [Hashing.placed, Bool.and_eq_true, List.all_eq_true, List.mem_range, beq_iff_eq] at hp
+  obtain ⟨⟨h1, h2⟩, h3⟩ := hp.2 i hi
+  exact ⟨h1, h2, h3⟩
 
 /-- Every row's kind takes at most 17 words, and at most 16 in a last block; and its constant is a word. -/
 theorem Hashing.rows_ok (H : Hashing) (base : Nat) (h : H.ok base k = true) :
@@ -257,7 +272,7 @@ theorem transcript_of_hashed (H : Hashing) (C : Circuit) (hH : Hashed k (H.Q C.b
   obtain ⟨hchain, hfit⟩ := H.chain_of_ok C.base hok
   simp only [Hashing.placed, Bool.and_eq_true, List.all_eq_true, List.mem_range, beq_iff_eq, Bool.or_eq_true, Bool.not_eq_true',
     decide_eq_true_eq] at hp
-  obtain ⟨⟨_, hcalls⟩, _⟩ := hp
+  obtain ⟨⟨⟨_, hcalls⟩, _⟩, _⟩ := hp
   intro n hn hsq j hj
   have hlen : n < (H.calls.map (·.1)).length := by rw [List.length_map]; exact hn
   have hst := chain_of_hashed hH (C.base + H.lead) (H.calls.map (·.1)) hchain n hlen (hfit n hn)
@@ -286,7 +301,7 @@ theorem trees_of_hashed (H : Hashing) (C : Circuit) (hH : Hashed k (H.Q C.base) 
   simp only [Hashing.ok, Bool.and_eq_true, List.all_eq_true, List.mem_range, decide_eq_true_eq, Bool.not_eq_true'] at hok
   obtain ⟨⟨_, hsp⟩, _⟩ := hok
   simp only [Hashing.placed, Bool.and_eq_true, List.all_eq_true, List.mem_range, beq_iff_eq, decide_eq_true_eq] at hp
-  obtain ⟨_, hpl⟩ := hp
+  obtain ⟨⟨_, hpl⟩, _⟩ := hp
   intro t ht i hi
   obtain ⟨⟨⟨⟨⟨⟨hpos, hcall⟩, hfull⟩, hfin⟩, hlast⟩, hdom⟩, hfit⟩ := hsp t ht
   obtain ⟨hmsg, hout⟩ := hpl t ht
@@ -312,39 +327,100 @@ def numbers (path : String) : IO (List (List Nat)) := do
     | some n => pure n
     | none => throw (IO.userError s!"{path}: {w} is no number")
 
-/-- What a proof of the shape in `dir` hashes: `calls.txt` has a line `<words> <drawn from: 0 or 1>` for each call of its transcript, and
-`trees.txt`, where there is one, a line `<domain byte> <words of each block>` for each sponge of its trees. -/
-def hashing (dir : String) : IO Hashing := do
+open PanZk.Zkvm.TransparentOpeningPlan (Shape) in
+/-- The opening's parameters, from `shape.txt`: the lines `opening_folds <rounds of each stage>`, `opening_final_vars`,
+`opening_log_inv_rate`, `opening_queries`, `opening_grinding_bits`, `opening_canopy_depth` and `opening_digest_words`, a number each. A
+digest of the native wire at `bin192` is four words, which the steps read as two values, of words 0 to 2 and of words 1 to 3. -/
+def openingShape (dir : String) : IO Shape := do
+  let shape := PanZk.Zkvm.TransparentEmit.rows (← IO.FS.readFile s!"{dir}/shape.txt")
+  let line := fun (key : String) => match PanZk.Zkvm.TransparentEmit.shapeLine shape [key] with
+    | some ns => pure ns
+    | none => throw (IO.userError s!"shape.txt: no {key} line of numbers")
+  let one := fun (key : String) => do
+    match ← line key with
+    | [n] => pure n
+    | _ => throw (IO.userError s!"shape.txt: {key} takes one number")
+  let folds ← line "opening_folds"
+  let sh : Shape := ⟨folds, ← one "opening_final_vars", ← one "opening_log_inv_rate", ← one "opening_queries",
+    ← one "opening_grinding_bits", ← one "opening_canopy_depth", 2⟩
+  unless (← one "opening_digest_words") == bin192.words + 1 do
+    throw (IO.userError "shape.txt: a digest of the native wire over bin192 is 4 words")
+  unless !folds.isEmpty ∧ folds.all (0 < ·) ∧ (List.range folds.length).all (fun s => sh.canopy ≤ sh.height s) ∧ 0 < sh.queries do
+    throw (IO.userError "shape.txt: an opening has a stage, a query, and trees no lower than their canopy")
+  return sh
+
+/-- What a proof of the shape in `dir` hashes: `calls.txt` has a line `<words> <drawn from: 0 or 1>` for each call of its transcript, the
+opening's too, and its trees are those of an opening of the shape `sh` with the native wire. -/
+def hashing (dir : String) (sh : PanZk.Zkvm.TransparentOpeningPlan.Shape) : IO Hashing := do
   let calls ← (← numbers s!"{dir}/calls.txt").mapM fun
     | [len, sq] => if len ≤ 16 ∧ sq ≤ 1 then pure (len, sq == 1) else throw (IO.userError "calls.txt: a call of more than 16 words")
     | _ => throw (IO.userError "calls.txt: expected <words> <drawn from>")
-  let trees := s!"{dir}/trees.txt"
-  let sponges ← if ← System.FilePath.pathExists trees then
-      (← numbers trees).mapM fun
-        | dom :: lens =>
-          if dom < 256 ∧ !lens.isEmpty ∧ lens.dropLast.all (· == 17) ∧ lens.getLast?.all (· ≤ 16) then pure (lens, dom)
-          else throw (IO.userError "trees.txt: a sponge's blocks are of 17 words but the last, of at most 16")
-        | _ => throw (IO.userError "trees.txt: expected <domain> <words> ..")
-    else pure []
-  return { lead := if sponges.isEmpty then 0 else 64, calls, sponges }
+  return { lead := 64, calls, sponges := PanZk.Zkvm.TransparentOpeningNative.sponges bin192 sh,
+           aliases := PanZk.Zkvm.TransparentOpeningNative.aliases bin192 sh }
+
+/-- The word of the exports stream at which given value `j` starts, the first at `g`: eight values in 25 words, so that from a multiple of
+25 each value's three words are in one row of the rows `compile` gives the stream. -/
+def givenAt (g j : Nat) : Nat := g + 25 * (j / 8) + 3 * (j % 8)
+
+open PanZk.Zkvm.TransparentOpeningPlan (Shape) in
+open PanZk.Zkvm.TransparentOpeningRounds (Form stagesWords) in
+/-- **Where the words of the opening of a proof are**, of an opening of the shape `sh` that starts at the absorbed word `a` with `b` blocks
+drawn: the coins of fold `t` are the first values of drawn block `b + 1 + t`, the grinding word the first of the block after the last
+rounds'; a tree's root is the commitment root at absorbed word `rootPos` or the root absorbed after the stage before; the given values are
+from word `g` of the exports stream on; and the stream of single words is stream 5. -/
+def openingPlaces (sh : Shape) (rootPos rootLen a b g : Nat) : PanZk.Zkvm.TransparentOpeningNative.Places where
+  drawn := 17 * (b + 1 + sh.folds.sum + sh.final)
+  coin t := 17 * (b + 1 + t)
+  given := givenAt g
+  root s := if s = 0 then rootPos else a + 64 * bin192.words + stagesWords bin192.words rootLen (sh.folds.take s)
+  alias := 5
+
+open PanZk.Zkvm.TransparentOpeningPlan (Shape) in
+open PanZk.Zkvm.TransparentOpeningRounds (Form) in
+/-- The data of the opening at those places: the weight's constants are `dualZ192`, and the column words are stream 4. -/
+def openingRest (sh : Shape) (rootPos rootLen a b g : Nat) : PanZk.Zkvm.TransparentOpeningWhole.Rest bin192 :=
+  PanZk.Zkvm.TransparentOpeningNative.rest sh (openingPlaces sh rootPos rootLen a b g) PanZk.Zkvm.TransparentOpeningWeight.dualZ192 4 0
+
+open PanZk.Zkvm.TransparentOpeningPlan (Shape) in
+open PanZk.Zkvm.TransparentOpeningRounds (Form) in
+/-- **The opening's program**: `openingWholeProg` from the duplex position `cur`, for the claim of `n` coordinates at word `claimOff` of the
+exports stream. -/
+def opening (sh : Shape) (rootPos rootLen g : Nat) (cur : PanZk.Zkvm.TransparentVm.Cursor) (epos claimOff n : Nat) :
+    PanZk.Zkvm.TransparentVm.St bin192 :=
+  ((PanZk.Zkvm.TransparentOpeningWhole.openingWholeProg ⟨sh.folds, rootLen, sh.final⟩
+    (openingRest sh rootPos rootLen cur.apos cur.sblocks g) cur.sblocks n claimOff).run { cur, epos }).2
 
 open PanZk.Zkvm.SolanaSquared (Fold.shape) in
 open PanZk.Zkvm.SolanaSquared.L1 (u8 u32 u64) in
 /-- `ssq-lastproof-emit <dir>`: the rows of the verifier of a proof over `bin192` of the shape in `dir`, to `<dir>/lastproof.rows`: the
 programs' rows; of each stream how many words are read and the address of each word; what the rows after the programs' hash, from
-which row on; the statement's places; and the lanes' rows where the opening has them. -/
+which row on; the statement's places; the lanes' rows; and the words of stream 3 that stream 5 has. -/
 def emit (dir : String) : IO Unit := do
   let { verifier, places, words, .. } ← Fold.shape bin192 dir
   unless words ≤ 39 do throw (IO.userError s!"a statement of {words} words is more than the public rows hold")
-  let progs := verifier.steps.map (·.prog)
-  let H ← hashing dir
-  let (C, count) := compile progs places.header words places.wiring H.layout H.rows
+  let runs := verifier.steps.map (·.prog)
+  let sh ← openingShape dir
+  let start := verifier.openStart
+  -- The given values come after every word of the exports stream that a run reads.
+  let g := ((streamWords runs []).getD 2 0 + 24) / 25 * 25
+  let op := opening sh verifier.rootPos verifier.rootLen g start.cur start.epos verifier.claimOff verifier.claimVars
+  unless 6 ≤ verifier.claimVars do throw (IO.userError "the claim's point has fewer than six coordinates")
+  unless op.cur == verifier.close.cur do
+    throw (IO.userError s!"the opening ends at {repr op.cur}, the transcript at {repr verifier.close.cur}")
+  unless op.calls == verifier.allCalls.drop start.ncalls do
+    throw (IO.userError s!"the opening's {op.calls.length} duplex calls are not the native verifier's calls from {start.ncalls} on: {op.calls}")
+  unless op.epos == start.epos do throw (IO.userError "the opening takes words of the exports stream in order")
+  unless 17 * op.cur.sblocks == 17 * (start.cur.sblocks + 1 + sh.folds.sum + sh.final) + 17 * ((sh.queries + 17) / 17) do
+    throw (IO.userError "the grinding word is not the first drawn after the rounds")
+  let progs := runs ++ [op.prog]
+  let H ← hashing dir sh
+  let (C, count) := compile progs places.header words places.wiring H.layout H.rows (some start.cur.apos)
   unless C.check progs do throw (IO.userError "the rows do not say what the programs check")
   unless C.inOrder do throw (IO.userError "a row reads a later one")
   unless H.ok C.base C.k do throw (IO.userError "the rows' kinds are not the calls'")
   unless H.placed C do throw (IO.userError "a stream's word is not where its call has it")
   let mut b := ByteArray.emptyWithCapacity (25 * C.rows.size + 4 * (C.words.foldl (· + ·.size) 0) + 4096)
-  b := "LPROWS03".toUTF8.toList.foldl (fun b c => b.push c) b
+  b := "LPROWS04".toUTF8.toList.foldl (fun b c => b.push c) b
   b := u32 (u32 (u32 b C.k) C.nch) C.rows.size
   for g in C.rows do
     b := u32 (u32 (u32 (u32 (u64 b g.kappa) g.a0) g.a1) g.a2) g.a3
@@ -359,6 +435,7 @@ def emit (dir : String) : IO Unit := do
   b := match C.lanes with
     | some (off, R) => u32 (u32 (u32 b 1) off) R
     | none => u32 b 0
+  b := H.aliases.foldl u32 (u32 b H.aliases.length)
   IO.FS.writeBinFile s!"{dir}/lastproof.rows" b
   let kind := fun (p : Gate → Bool) => (C.rows.toList.filter p).length
   let product := fun (g : Gate) => g.a0 != 0 && g.a1 != 0
@@ -368,13 +445,14 @@ def emit (dir : String) : IO Unit := do
     s!"k = {C.k}, streams of {count.toList} words; " ++
     s!"{kind (·.cp)} copy, {kind (·.cm)} compare, {kind fun g => plain g && g.sv && product g} products with a value, " ++
     s!"{kind fun g => plain g && g.sv && !product g} sums with a value, {kind fun g => plain g && !g.sv && product g} products and " ++
-    s!"{kind fun g => plain g && !g.sv && !product g && g != default} sums that are zero")
+    s!"{kind fun g => plain g && !g.sv && !product g && g != default} sums that are zero; " ++
+    s!"the opening is {op.prog.length} steps, its given values {PanZk.Zkvm.TransparentOpeningNative.givenCount bin192 sh} from exports word {g}")
 
 def main (args : List String) : IO Unit :=
   match args with
   | [dir] => emit dir
   | _ => throw (IO.userError "usage: ssq-lastproof-emit <dir>")
 
-#assert_std_axioms isCall_sound Hashing.chain_of_ok Hashing.rows_ok transcript_of_hashed trees_of_hashed main
+#assert_std_axioms isCall_sound Hashing.chain_of_ok Hashing.rows_ok Hashing.placed_alone transcript_of_hashed trees_of_hashed main
 
 end PanZk.Zkvm.LastProofSteps
