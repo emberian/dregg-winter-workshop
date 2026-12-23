@@ -117,6 +117,11 @@ pub fn signed_action(signed: &[u8]) -> Digest50 {
     digest50(b"authmesh.record.signed.v1", &[signed])
 }
 
+/// The mask of one operation; empty, which no gate admits, for an operation no word has a bit for.
+fn op_mask(op: u32) -> u64 {
+    1u64.checked_shl(op).unwrap_or(0)
+}
+
 /// A chain of delegation links from a root, with the key that tagged each link.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct GrantRecord {
@@ -210,7 +215,8 @@ impl GrantRecord {
 
     fn gate(root: PrincipalId, ctx: &AuthCtx, target: Target, required_ops_mask: u64) -> Result<(), RecordError> {
         let gate = PolicyGate { root, scope: GrantScope::on(target), required_ops_mask, max_era: u64::MAX };
-        if !gate.admits(ctx, target) {
+        // A gate that requires no operation admits a grant for any object.
+        if !gate.requires_ops() || !gate.admits(ctx, target) {
             return Err(RecordError::NotGranted);
         }
         Ok(())
@@ -244,7 +250,7 @@ impl GrantRecord {
         let evidence: CallEvidence = CallEvidence::default();
         let p = Presentation { caller, root: root_id, target, action, authority: &authority, evidence: &evidence };
         let ctx = Verifier { auth: &ring, host_id }.context(&ConsumedDischarges::default(), &p, &p.message(), era)?;
-        Self::gate(root_id, &ctx, target, 1 << op)?;
+        Self::gate(root_id, &ctx, target, op_mask(op))?;
         Ok(ctx)
     }
 
@@ -339,7 +345,7 @@ impl GrantRecord {
         tag: &[u8],
         era: u64,
     ) -> Result<AuthCtx, RecordError> {
-        self.authorize_ops(host_id, root, holder_key, target, 1 << op, action, tag, era)
+        self.authorize_ops(host_id, root, holder_key, target, op_mask(op), action, tag, era)
     }
 }
 
@@ -347,6 +353,16 @@ impl GrantRecord {
 mod tests {
     use super::*;
     use crate::word::ObjectName;
+
+    #[test]
+    fn a_gate_that_names_no_operation_admits_nothing() {
+        let target = Target::index(5, 6);
+        let elsewhere = AuthGrant { scope: GrantScope::on(Target::index(5, 7)), ..AuthGrant::own(11) };
+        let ctx = AuthCtx::of_grant(elsewhere, target, 0).unwrap();
+        assert_eq!(GrantRecord::gate(11, &ctx, target, 0), Err(RecordError::NotGranted));
+        assert_eq!(GrantRecord::gate(11, &AuthCtx::of_grant(AuthGrant::own(11), target, 0).unwrap(), target, op_mask(64)), Err(RecordError::NotGranted));
+        assert_eq!(GrantRecord::gate(11, &AuthCtx::of_grant(AuthGrant::own(11), target, 0).unwrap(), target, op_mask(63)), Ok(()));
+    }
 
     #[test]
     fn a_record_reads_back_as_written_and_refuses_other_bytes() {

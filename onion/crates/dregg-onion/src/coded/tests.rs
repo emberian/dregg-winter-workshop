@@ -88,8 +88,8 @@ fn route_forward(
     Some(pkt.payload)
 }
 
-/// Route one backward packet `R_3 -> R_2 -> R_1` (no per-hop auth on the return path; the client's
-/// end-to-end SURB AEAD and the shard tag catch tampering).
+/// Route one backward packet `R_3 -> R_2 -> R_1` . Each relay checks its payload tag, so a
+/// frame altered after hop `h` is dropped by the next relay.
 fn route_backward(
     relays: &[RelayNode; HOPS],
     mut pkt: BackwardPacket,
@@ -252,7 +252,8 @@ fn one_failure_beyond_m_is_reported_not_misdecoded() {
 }
 
 /// A `64 KiB` snapshot returned over `SURB-AHDR` replies: `k = 17` + `m = 2` across 19 circuits, with
-/// one backward relay dropping its reply and another rewriting its reply payload.
+/// one backward relay dropping its reply and another altering its reply payload, which the next relay
+/// then drops.
 #[test]
 fn snapshot_reply_survives_backward_droppers_and_tamperers() {
     let class = CellClass::Small4KiB;
@@ -289,7 +290,7 @@ fn snapshot_reply_survives_backward_droppers_and_tamperers() {
             route_backward(&relays[i], r, fault)
         })
         .collect();
-    assert_eq!(arrived.iter().filter(|r| r.is_none()).count(), 1);
+    assert!(arrived.iter().enumerate().all(|(i, r)| r.is_none() == [5, 11].contains(&i)));
 
     let opened = conveyor.open_coded_reply(TICK, &states, &arrived).unwrap();
     assert_eq!(opened.payload, snapshot);

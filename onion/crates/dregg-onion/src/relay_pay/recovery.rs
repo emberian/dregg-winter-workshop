@@ -104,9 +104,11 @@ impl Store {
         })
     }
 
+    /// Wait for the lock. It is held for one mutation at a time, but also for a moment by a child
+    /// this process forks meanwhile, until the child's `exec` closes the descriptor it inherited.
     fn lock(&self) -> Result<File> {
         let file = writable(&self.dir.join("lock")).map_err(storage)?;
-        file.try_lock().map_err(storage)?;
+        file.lock().map_err(storage)?;
         Ok(file)
     }
 

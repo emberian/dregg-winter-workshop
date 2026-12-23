@@ -207,18 +207,19 @@ fn sample_matrix(rho: &[u8], row: usize, col: usize) -> Poly {
     xof.update(&[col as u8, row as u8]);
     let mut out = Poly::zero();
     let mut pos = 0usize;
+    // One SHAKE128 block at a time: 168 bytes, 56 triples.
+    let mut block = [0u8; 168];
     while pos < 256 {
-        let mut triple = [0u8; 3];
-        xof.squeeze(&mut triple);
-        let d0 = (triple[0] as u16) | (((triple[1] as u16) & 0x0f) << 8);
-        let d1 = ((triple[1] as u16) >> 4) | ((triple[2] as u16) << 4);
-        if d0 < Q {
-            out.0[pos] = d0;
-            pos += 1;
-        }
-        if d1 < Q && pos < 256 {
-            out.0[pos] = d1;
-            pos += 1;
+        xof.squeeze(&mut block);
+        for triple in block.chunks_exact(3) {
+            let d0 = (triple[0] as u16) | (((triple[1] as u16) & 0x0f) << 8);
+            let d1 = ((triple[1] as u16) >> 4) | ((triple[2] as u16) << 4);
+            for d in [d0, d1] {
+                if d < Q && pos < 256 {
+                    out.0[pos] = d;
+                    pos += 1;
+                }
+            }
         }
     }
     out
@@ -350,6 +351,15 @@ pub(crate) fn expand_matrix<const K: usize>(rho: &[u8]) -> [[Poly; K]; K] {
     core::array::from_fn(|i| core::array::from_fn(|j| sample_matrix(rho, i, j)))
 }
 
+/// `t_hat` of an encapsulation key, or `None` when a coefficient is not canonical.
+fn unpack_t<const K: usize>(ek: &[u8]) -> Option<[Poly; K]> {
+    let mut t: [Poly; K] = core::array::from_fn(|_| Poly::zero());
+    for (ti, bytes) in t.iter_mut().zip(ek.chunks_exact(POLY_BYTES)) {
+        *ti = unpack12_checked(bytes)?;
+    }
+    Some(t)
+}
+
 /// K-PKE.Encrypt (FIPS 203 Algorithm 14) of `message` under `ek` with randomness `coins`,
 /// writing the `32 (d_u K + d_v)`-byte ciphertext to `ct`. Fails only on a non-canonical `ek`, before
 /// writing anything.
@@ -360,10 +370,7 @@ pub(crate) fn kpke_encrypt<const K: usize, const DU: usize, const DV: usize>(
     ct: &mut [u8],
 ) -> Result<(), MlKemError> {
     debug_assert_eq!(ek.len(), POLY_BYTES * K + 32);
-    let mut t: [Poly; K] = core::array::from_fn(|_| Poly::zero());
-    for (i, ti) in t.iter_mut().enumerate() {
-        *ti = unpack12_checked(&ek[i * POLY_BYTES..(i + 1) * POLY_BYTES]).ok_or(MlKemError::InvalidKey)?;
-    }
+    let t = unpack_t::<K>(ek).ok_or(MlKemError::InvalidKey)?;
     let a = expand_matrix::<K>(&ek[POLY_BYTES * K..]);
     kpke_encrypt_expanded::<K, DU, DV>(&a, &t, message, coins, ct);
     Ok(())
@@ -461,6 +468,9 @@ pub(crate) struct DecapsCore<const K: usize> {
     ek_hash: [u8; 32],
     /// Implicit-rejection seed.
     z: [u8; 32],
+    /// `A_hat` and `t_hat` of `ek`, expanded once: every decapsulation re-encrypts under them.
+    a: [[Poly; K]; K],
+    t: [Poly; K],
 }
 
 impl<const K: usize> Drop for DecapsCore<K> {
@@ -480,10 +490,10 @@ impl<const K: usize> DecapsCore<K> {
         let (rho, sigma) = seeds.split_at(32);
         let s: [Poly; K] = core::array::from_fn(|i| sample_cbd2_ntt(sigma, i as u8));
         let a = expand_matrix::<K>(rho);
-        public_share::<K>(&a, rho, &s, |i| sample_cbd2_ntt(sigma, (K + i) as u8), ek);
+        let t = public_share::<K>(&a, rho, &s, |i| sample_cbd2_ntt(sigma, (K + i) as u8), ek);
         let ek_hash = sha3_256(ek);
         seeds.zeroize();
-        Self { s, ek_hash, z: *z }
+        Self { s, ek_hash, z: *z, a, t }
     }
 
     /// Parse `dk = ByteEncode_12(s_hat) || ek || H(ek) || z` (`768 K + 96` bytes), copying `ek`
@@ -499,14 +509,14 @@ impl<const K: usize> DecapsCore<K> {
         if sha3_256(ek_in)[..] != h_in[..] {
             return Err(MlKemError::InvalidDecapsKey);
         }
-        validate_ek::<K>(ek_in).map_err(|_| MlKemError::InvalidDecapsKey)?;
+        let t = unpack_t::<K>(ek_in).ok_or(MlKemError::InvalidDecapsKey)?;
         ek.copy_from_slice(ek_in);
         let s: [Poly; K] = core::array::from_fn(|i| unpack12_secret(&dk[i * POLY_BYTES..(i + 1) * POLY_BYTES]));
         let mut ek_hash = [0u8; 32];
         ek_hash.copy_from_slice(h_in);
         let mut z = [0u8; 32];
         z.copy_from_slice(&dk[dk.len() - 32..]);
-        Ok(Self { s, ek_hash, z })
+        Ok(Self { s, ek_hash, z, a: expand_matrix::<K>(&ek_in[POLY_BYTES * K..]), t })
     }
 
     /// Serialise `dk = ByteEncode_12(s_hat) || ek || H(ek) || z` into `out` (`768 K + 96` bytes).
@@ -526,10 +536,9 @@ impl<const K: usize> DecapsCore<K> {
     /// and implicit rejection. `scratch` holds the re-encryption and must be `ct.len()` bytes.
     pub(crate) fn decapsulate<const DU: usize, const DV: usize>(
         &self,
-        ek: &[u8],
         ct: &[u8],
         scratch: &mut [u8],
-    ) -> Result<[u8; SHARED_SECRET_BYTES], MlKemError> {
+    ) -> [u8; SHARED_SECRET_BYTES] {
         debug_assert_eq!(ct.len(), 32 * (DU * K + DV));
         let mut m = [0u8; 32];
         kpke_decrypt::<K, DU, DV>(&self.s, ct, &mut m);
@@ -538,13 +547,8 @@ impl<const K: usize> DecapsCore<K> {
         let mut kr = sha3_512_parts(&[&m, &self.ek_hash]);
         let mut reject = [0u8; SHARED_SECRET_BYTES];
         shake256_parts(&[&self.z, ct], &mut reject);
-        let enc = kpke_encrypt::<K, DU, DV>(ek, &m, &kr[32..], scratch);
+        kpke_encrypt_expanded::<K, DU, DV>(&self.a, &self.t, &m, &kr[32..], scratch);
         m.zeroize();
-        if let Err(e) = enc {
-            kr.zeroize();
-            reject.zeroize();
-            return Err(e);
-        }
 
         // Full-length, fault-hardened comparison; on mismatch the masked select keeps J(z || c).
         let ct_ok = ct_eq_full(scratch, ct);
@@ -555,7 +559,7 @@ impl<const K: usize> DecapsCore<K> {
         kr.zeroize();
         reject.zeroize();
         scratch.zeroize();
-        Ok(out)
+        out
     }
 }
 
@@ -798,7 +802,7 @@ macro_rules! mlkem_parameter_set {
             #[doc = concat!("FIPS 203 ", $name, " decapsulation with constant-time full-length ciphertext comparison and implicit rejection: a ciphertext that does not re-encrypt bit-for-bit yields `J(z || c)`. Never fails for a key built by this type (its `ek` is canonical by construction).")]
             pub fn decapsulate(&self, ct: &[u8; CT_BYTES]) -> Result<[u8; SHARED_SECRET_BYTES], $Error> {
                 let mut scratch = [0u8; CT_BYTES];
-                self.core.decapsulate::<DU, DV>(&self.ek, ct, &mut scratch)
+                Ok(self.core.decapsulate::<DU, DV>(ct, &mut scratch))
             }
         }
 

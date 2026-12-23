@@ -1,71 +1,56 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `DRGBLND1`: a two-hop stateful post-quantum blind stream tunnel.
-//!
-//! [`crate::hornet`] carries its whole route in every cell (`3,648 B` `AHDR` + `3,692 B` `SURB`),
-//! which buys relays that keep no per-flow state. A long inference session does not need that: its
-//! content is already encrypted to the worker and its payment is already unlinkable, so what is
-//! left to hide is who talks to which worker. Two relays that each keep one small per-connection
-//! state do that at `28 B` a frame:
+//! `DRGBLND1`: a two-hop post-quantum tunnel for long byte streams.
 //!
 //! ```text
 //! client ──TCP──▶ ingress ──TCP──▶ egress ──TCP──▶ worker
-//!   knows all      sees client IP    sees ingress     sees egress
-//!                  and egress        and worker
-//!                  never the worker  never the client
+//!                  sees the         sees the
+//!                  client address   ingress and
+//!                  and the egress   the worker
 //! ```
 //!
-//! **Handshake (one message, fixed size).** The client encapsulates one hybrid
-//! `ML-KEM-768 + Decaf448` key to the ingress relay and one to the egress relay. Under the ingress
-//! key it seals the egress address and the egress hello; under the egress key it seals the worker
-//! address. The ingress opens its layer, connects to the egress and passes the inner hello on; the
-//! egress opens that and connects to the worker. Both address fields are padded to
-//! [`BLIND_ADDR_FIELD_LEN`], so every hello is [`BLIND_CLIENT_HELLO_LEN`] bytes. The ingress answers
-//! with a status byte and a MAC under its key, the egress with a first frame under the stream
-//! keys, so the client knows both relays hold the keys it encapsulated. Client data may follow the
-//! hello at once ([`BlindStreamClient::connect_with_early_data`]).
+//! Neither relay alone can connect a client address to a worker. The egress relay decrypts the
+//! stream, so what the client sends the worker should itself be encrypted to the worker when the
+//! egress must not read it.
 //!
-//! **Freshness.** Each sealed layer carries a fresh `32 B` client nonce and the client's clock.
-//! Every key of the stream is derived from the hybrid secret *and* that nonce, and each relay keeps
-//! a bounded replay cache of the nonces it accepted within [`BLIND_MAX_CLOCK_SKEW`] plus its
-//! handshake timeout, refusing any hello outside that window. A recorded `hello ‖ frames`
-//! transcript therefore never reaches the egress relay or the worker a second time.
+//! **Handshake.** One fixed-size client message. The client encapsulates one hybrid
+//! `ML-KEM-768 + Decaf448` key to each relay. Under the ingress key it seals the egress address and
+//! the egress hello; under the egress key, the worker address. Addresses are padded to
+//! [`BLIND_ADDR_FIELD_LEN`]. The ingress answers with a status byte and a MAC under its key, the
+//! egress with a first frame under the stream keys. Client data may follow the hello at once
+//! ([`BlindStreamClient::connect_with_early_data`]). The relay keys are long-term: whoever later
+//! obtains both the ML-KEM and the Decaf448 secret of a relay can open the recorded hellos sent
+//! to it.
 //!
-//! **Ingress authentication.** The egress relay serves only ingress relays it pins
-//! ([`BlindEgressRelay::with_ingress`]). The ingress names itself by [`blind_relay_id`], the egress
-//! encapsulates a fresh hybrid challenge to that pinned key, and the ingress must answer with a MAC
-//! under the decapsulated secret over the challenge and the inner hello before the egress opens
-//! anything. An arbitrary TCP peer cannot use the egress as a pivot or hold its authenticated slots;
-//! unauthenticated handshakes live in a separate, smaller pending budget
-//! ([`BlindRelayPolicy::max_pending_handshakes`]). Next hops are refused unless listed: the
-//! default policy allows none, and an open proxy needs [`BlindRelayPolicy::unsafe_open_proxy_for_testing`].
+//! **Freshness.** Each sealed layer carries a fresh `32 B` nonce and the client's clock, and every
+//! key of the stream depends on them. A relay remembers the nonces it accepted for as long as their
+//! stamps are acceptable ([`BLIND_MAX_CLOCK_SKEW`] plus its handshake timeout) and refuses repeats.
+//! That memory does not survive a restart, so a relay also refuses stamps from before it started; a
+//! hello stamped by a client whose clock runs ahead can be replayed to a relay restarted within
+//! that lead.
 //!
-//! **Data.** End-to-end frames run between client and egress, one `ChaCha20-Poly1305` key per
-//! direction: `4 B` length, `8 B` sequence number and flags, ciphertext, `16 B` tag
-//! ([`BLIND_FRAME_OVERHEAD`]). Every frame is padded to the stream's mandatory `pad_to`
-//! ([`BLIND_DEFAULT_PAD_TO`]), so every frame of a stream has one size on every link, and the
-//! `12 B` header is masked by a `ChaCha20` keystream under a header key separate from the payload
-//! AEAD (nonce: the expected sequence number), so neither the cover flag, the `FIN` flag, the
-//! length nor the sequence number is visible between the relays. The sequence number is checked
-//! only as part of the AEAD: a dropped, repeated, reordered or altered frame is one indistinguishable
-//! [`BlindStreamError::FrameAuth`] and ends the stream; a stream that ends without a `FIN` frame is
-//! an error. Every `rekey_frames` frames each key is replaced by a one-way function of itself.
-//! The client-ingress link wraps each complete inner frame in a second independently sequenced and
-//! ratcheted AEAD frame ([`BLIND_LINK_OVERHEAD`]). The ingress authenticates and re-transforms only
-//! this outer layer; it holds no end-to-end stream key. [`BlindSendHalf::send_cover`] sends frames
-//! the other end drops, indistinguishable on the wire from data frames.
+//! **Ingress authentication.** The egress relay serves only the ingress relays it pins
+//! ([`BlindEgressRelay::with_ingress`]): it encapsulates a fresh hybrid challenge to the pinned key
+//! and expects a MAC under the decapsulated secret over the challenge and the inner hello. Peers
+//! that have proven nothing hold slots of a separate, smaller budget
+//! ([`BlindRelayPolicy::max_pending_handshakes`]). Relays connect only to listed next hops.
 //!
-//! **Observer model: a point-to-point tunnel, not a mix.** The outer re-encryption, the masked
-//! headers and the fixed frame size prevent byte-substrate and header correlation between the
-//! client-ingress and ingress-egress links. They do not hide *when* and *how many* frames move:
-//! each relay forwards a frame as it arrives, so an observer who sees both sides of a relay can
-//! match the streams by volume and timing unless the client paces cover frames itself. This is the
-//! relay model of a MASQUE proxy pair. Use [`crate::conveyor`] whenever a network-level observer
-//! of more than one link is in scope.
+//! **Data.** Client and egress exchange frames under one `ChaCha20-Poly1305` key per direction:
+//! `4 B` length, `8 B` sequence number and flags, ciphertext, `16 B` tag. Every frame of a stream is
+//! padded to the same `pad_to` and its header is masked, so between the relays cover frames, the
+//! final frame and data look alike. A dropped, repeated, reordered or altered frame ends the stream
+//! with [`BlindStreamError::FrameAuth`]; a stream that ends without its `FIN` frame is an error.
+//! Keys are replaced by a one-way function of themselves every `rekey_frames` frames. On the
+//! client-ingress link each frame is wrapped in a second AEAD frame that the ingress removes and
+//! adds, so the two links share no bytes.
 //!
-//! **Paying the ingress.** The hello carries a `32 B` pay session id only the ingress reads. A
-//! relay built with [`BlindIngressRelay::with_meter`] asks its [`BlindMeterFactory`] for a meter
-//! of that session and forwards bytes only while the meter admits them; [`pay_table_meter`] meters
-//! against a [`crate::relay_pay::RelayPayTable`], whose ticks arrive on the relay's own channel.
+//! **What an observer still sees.** When frames move, and how many. Each relay forwards what it has
+//! as soon as it arrives, so someone watching both sides of a relay can match streams by volume and
+//! timing unless the client paces its own [`BlindSendHalf::send_cover`] frames. Use
+//! [`crate::conveyor`] when a network observer of more than one link matters.
+//!
+//! **Payment.** The hello carries a `32 B` pay session id for the ingress. A relay built with
+//! [`BlindIngressRelay::with_meter`] forwards a frame only when the session's meter admits it;
+//! [`pay_table_meter`] meters against a [`crate::relay_pay::RelayPayTable`].
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
@@ -73,22 +58,22 @@ use std::fmt;
 use std::future::Future;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chacha20::cipher::{KeyIvInit, StreamCipher};
 use chacha20::ChaCha20;
 use chacha20poly1305::{AeadInPlace, ChaCha20Poly1305, KeyInit, Nonce, Tag};
-use rand::RngCore;
 use dregg_id::decaf448::{CompressedDecaf448, DECAF448_LEN};
 use dregg_id::mlkem768;
 use rand::rngs::OsRng;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use rand::RngCore;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener as TokioTcpListener, TcpStream as TokioTcpStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -120,7 +105,7 @@ pub const BLIND_LINK_HEADER_LEN: usize = 12;
 pub const BLIND_LINK_OVERHEAD: usize = BLIND_LINK_HEADER_LEN + BLIND_TAG_LEN;
 /// Largest frame plaintext accepted.
 pub const BLIND_MAX_FRAME_PLAINTEXT: usize = 1 << 20;
-/// Read buffer of the egress relay's worker side.
+/// Most bytes a relay or client moves with one read or write (one frame, when a frame is larger).
 pub const BLIND_DATA_CHUNK: usize = 64 * 1024;
 /// Plaintext size every frame is padded to unless the client chooses another (mandatory, `>= 8`).
 pub const BLIND_DEFAULT_PAD_TO: u32 = 4096;
@@ -182,6 +167,8 @@ pub const BLIND_STATUS_REFUSED: u8 = 1;
 pub const BLIND_STATUS_UNREACHABLE: u8 = 2;
 /// The ingress relay meters and knows no such pay session.
 pub const BLIND_STATUS_UNPAID: u8 = 3;
+/// The relay is full: every authenticated slot is taken.
+pub const BLIND_STATUS_BUSY: u8 = 4;
 
 const FLAG_COVER: u8 = 1;
 const FLAG_FIN: u8 = 2;
@@ -457,6 +444,9 @@ fn now_unix_s() -> u64 {
 /// refuses everyone, a relay only [`Self::admit`]s a nonce for a stream it is about to carry; a
 /// hello it refuses is only [`Self::check`]ed, so refused hellos cannot fill it.
 struct ReplayCache {
+    /// Hellos stamped before this second are refused: an earlier run of the relay may have
+    /// accepted them.
+    not_before: u64,
     seen: HashMap<[u8; 32], u64>,
     /// Every remembered nonce keyed by its expiry, earliest first.
     expiries: BinaryHeap<Reverse<(u64, [u8; 32])>>,
@@ -464,15 +454,18 @@ struct ReplayCache {
 }
 
 impl ReplayCache {
-    fn new(cap: usize) -> Self {
-        Self { seen: HashMap::new(), expiries: BinaryHeap::new(), cap }
+    fn new(cap: usize, not_before: u64) -> Self {
+        Self { not_before, seen: HashMap::new(), expiries: BinaryHeap::new(), cap }
     }
 
     /// Refuse `nonce` stamped `client_unix_s` at relay time `now` as stale or replayed, without
     /// remembering it.
     fn check(&mut self, nonce: &[u8; 32], client_unix_s: u64, now: u64, window: u64) -> Result<(), BlindStreamError> {
         let skew = BLIND_MAX_CLOCK_SKEW.as_secs();
-        if client_unix_s > now.saturating_add(skew) || client_unix_s.saturating_add(window) < now {
+        if client_unix_s < self.not_before
+            || client_unix_s > now.saturating_add(skew)
+            || client_unix_s.saturating_add(window) < now
+        {
             return Err(BlindStreamError::Stale);
         }
         self.sweep(now);
@@ -756,16 +749,22 @@ fn ingress_auth_mac(
 // Frames
 // ============================================================================
 
-/// One direction's key, its position, and its ratchet. The `12 B` frame header is masked by a
-/// `ChaCha20` keystream under a header key separate from the payload AEAD key; the nonce of both
-/// is the sequence number the receiver expects, so a frame out of place unmasks to garbage and
-/// fails the AEAD like any other alteration.
+/// One direction's end-to-end key, its position, and its ratchet. The `12 B` frame header is
+/// masked by a `ChaCha20` keystream under a header key separate from the payload AEAD key; the
+/// nonce of both is the sequence number the receiver expects, so a frame out of place unmasks to
+/// garbage and fails the AEAD like any other alteration.
 struct FrameKey {
     key: Zeroizing<[u8; 32]>,
     cipher: ChaCha20Poly1305,
     mask: Zeroizing<[u8; 32]>,
     seq: u64,
     rekey_frames: u64,
+}
+
+fn seq_nonce(seq: u64) -> [u8; 12] {
+    let mut n = [0u8; 12];
+    n[4..].copy_from_slice(&seq.to_le_bytes());
+    n
 }
 
 impl FrameKey {
@@ -775,25 +774,17 @@ impl FrameKey {
         Self { key, cipher, mask, seq: 0, rekey_frames }
     }
 
-    fn nonce(&self) -> [u8; 12] {
-        let mut n = [0u8; 12];
-        n[4..].copy_from_slice(&self.seq.to_le_bytes());
-        n
-    }
-
     fn advance(&mut self) {
         self.seq += 1;
         if self.seq % self.rekey_frames == 0 {
-            let next = blake3::derive_key(CTX_RATCHET, &*self.key);
-            self.key = Zeroizing::new(next);
+            self.key = Zeroizing::new(blake3::derive_key(CTX_RATCHET, &*self.key));
             self.cipher = ChaCha20Poly1305::new((&*self.key).into());
             self.mask = subkey(&self.key, LABEL_HEADER_MASK);
         }
     }
 
     fn xor_header_mask(&self, header: &mut [u8; BLIND_FRAME_HEADER_LEN]) {
-        let nonce = self.nonce();
-        ChaCha20::new((&*self.mask).into(), (&nonce).into()).apply_keystream(header);
+        ChaCha20::new((&*self.mask).into(), (&seq_nonce(self.seq)).into()).apply_keystream(header);
     }
 
     /// Append the frame of `payload`, padded to `pad_to` plaintext bytes, to `out`.
@@ -810,57 +801,51 @@ impl FrameKey {
         let mut header = [0u8; BLIND_FRAME_HEADER_LEN];
         header[..4].copy_from_slice(&(pad_to as u32).to_le_bytes());
         header[4..].copy_from_slice(&((self.seq << 8) | u64::from(flags)).to_le_bytes());
-        let header_at = out.len();
-        out.extend_from_slice(&header);
+        let mut masked = header;
+        self.xor_header_mask(&mut masked);
+        out.extend_from_slice(&masked);
         let body = out.len();
         out.extend_from_slice(payload);
         out.resize(body + pad_to - 4, 0);
         out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         let tag = self
             .cipher
-            .encrypt_in_place_detached(Nonce::from_slice(&self.nonce()), &header, &mut out[body..])
+            .encrypt_in_place_detached(Nonce::from_slice(&seq_nonce(self.seq)), &header, &mut out[body..])
             .map_err(|_| BlindStreamError::FrameAuth)?;
         out.extend_from_slice(tag.as_slice());
-        self.xor_header_mask(&mut header);
-        out[header_at..body].copy_from_slice(&header);
         self.advance();
         Ok(())
     }
 
-    /// Open `body` (ciphertext and tag) behind the masked `header` in place, leaving the payload.
-    /// Returns the flags. Every failure, including a frame that is not the next one, is
+    /// Open one whole frame (masked header, ciphertext, tag) in place; returns its flags and its
+    /// payload. Every failure, including a frame that is not the next one, is
     /// [`BlindStreamError::FrameAuth`] and leaves the receiver where it was.
-    fn open(&mut self, header: &[u8; BLIND_FRAME_HEADER_LEN], body: &mut Vec<u8>) -> Result<u8, BlindStreamError> {
-        if body.len() < BLIND_TAG_LEN + 4 {
+    fn open<'a>(&mut self, frame: &'a mut [u8]) -> Result<(u8, &'a mut [u8]), BlindStreamError> {
+        if frame.len() < BLIND_FRAME_OVERHEAD + 4 {
             return Err(BlindStreamError::FrameAuth);
         }
-        let mut plain = *header;
+        let (header, rest) = frame.split_at_mut(BLIND_FRAME_HEADER_LEN);
+        let (body, tag) = rest.split_at_mut(rest.len() - BLIND_TAG_LEN);
+        let mut plain = [0u8; BLIND_FRAME_HEADER_LEN];
+        plain.copy_from_slice(header);
         self.xor_header_mask(&mut plain);
-        let ct_len = body.len() - BLIND_TAG_LEN;
-        let tag = *Tag::from_slice(&body[ct_len..]);
-        body.truncate(ct_len);
         self.cipher
-            .decrypt_in_place_detached(Nonce::from_slice(&self.nonce()), &plain, body.as_mut_slice(), &tag)
+            .decrypt_in_place_detached(Nonce::from_slice(&seq_nonce(self.seq)), &plain, body, Tag::from_slice(tag))
             .map_err(|_| BlindStreamError::FrameAuth)?;
         let word = read_u64(&plain[4..]);
         let (seq, flags) = (word >> 8, word as u8);
-        let len = read_u32(&plain) as usize;
-        if seq != self.seq || flags & !FLAGS_KNOWN != 0 || len != body.len() {
+        let data_max = body.len() - 4;
+        let real = read_u32(&body[data_max..]) as usize;
+        if seq != self.seq || flags & !FLAGS_KNOWN != 0 || read_u32(&plain) as usize != body.len() || real > data_max {
             return Err(BlindStreamError::FrameAuth);
         }
-        let at = body.len() - 4;
-        let real = read_u32(&body[at..]) as usize;
-        if real > at {
-            return Err(BlindStreamError::FrameAuth);
-        }
-        body.truncate(real);
         self.advance();
-        Ok(flags)
+        Ok((flags, &mut body[..real]))
     }
 }
 
-/// One client-ingress direction's outer AEAD key, strict sequence, and independent ratchet. Its
-/// header stays in the clear: the length is the stream's one frame size and the sequence number a
+/// One client-ingress direction's outer AEAD key, sequence, and independent ratchet. Its header
+/// stays in the clear: the length is the stream's one frame size and the sequence number a
 /// counter, so it says nothing the frame count does not.
 struct LinkKey {
     key: Zeroizing<[u8; 32]>,
@@ -875,12 +860,6 @@ impl LinkKey {
         Self { key, cipher, seq: 0, rekey_frames }
     }
 
-    fn nonce(&self) -> [u8; 12] {
-        let mut nonce = [0u8; 12];
-        nonce[4..].copy_from_slice(&self.seq.to_le_bytes());
-        nonce
-    }
-
     fn advance(&mut self) {
         self.seq += 1;
         if self.seq % self.rekey_frames == 0 {
@@ -889,124 +868,137 @@ impl LinkKey {
         }
     }
 
-    fn seal(&mut self, inner: &[u8], out: &mut Vec<u8>) -> Result<(), BlindStreamError> {
+    /// Append to `out` the link frame of the inner frame that `write_inner` appends.
+    fn seal(
+        &mut self,
+        out: &mut Vec<u8>,
+        write_inner: impl FnOnce(&mut Vec<u8>) -> Result<(), BlindStreamError>,
+    ) -> Result<(), BlindStreamError> {
         if self.seq >= MAX_SEQ {
             return Err(BlindStreamError::SequenceExhausted);
         }
-        if !(BLIND_FRAME_OVERHEAD..=BLIND_MAX_FRAME_PLAINTEXT + BLIND_FRAME_OVERHEAD).contains(&inner.len()) {
-            return Err(BlindStreamError::FrameTooLarge(inner.len()));
+        let header_at = out.len();
+        out.extend_from_slice(&[0u8; BLIND_LINK_HEADER_LEN]);
+        let body = out.len();
+        write_inner(out)?;
+        let inner_len = out.len() - body;
+        if !(BLIND_FRAME_OVERHEAD..=BLIND_MAX_FRAME_PLAINTEXT + BLIND_FRAME_OVERHEAD).contains(&inner_len) {
+            return Err(BlindStreamError::FrameTooLarge(inner_len));
         }
         let mut header = [0u8; BLIND_LINK_HEADER_LEN];
-        header[..4].copy_from_slice(&(inner.len() as u32).to_le_bytes());
+        header[..4].copy_from_slice(&(inner_len as u32).to_le_bytes());
         header[4..].copy_from_slice(&self.seq.to_le_bytes());
-        out.extend_from_slice(&header);
-        let body = out.len();
-        out.extend_from_slice(inner);
+        out[header_at..body].copy_from_slice(&header);
         let tag = self
             .cipher
-            .encrypt_in_place_detached(Nonce::from_slice(&self.nonce()), &header, &mut out[body..])
+            .encrypt_in_place_detached(Nonce::from_slice(&seq_nonce(self.seq)), &header, &mut out[body..])
             .map_err(|_| BlindStreamError::FrameAuth)?;
         out.extend_from_slice(tag.as_slice());
         self.advance();
         Ok(())
     }
 
-    /// The sequence number is checked after the tag, under the expected nonce: an out-of-place
-    /// frame is the same [`BlindStreamError::FrameAuth`] as an altered one.
-    fn open(&mut self, header: &[u8; BLIND_LINK_HEADER_LEN], body: &mut Vec<u8>) -> Result<(), BlindStreamError> {
-        if body.len() < BLIND_TAG_LEN {
+    /// Open one whole link frame in place and return the inner frame. An out-of-place frame is the
+    /// same [`BlindStreamError::FrameAuth`] as an altered one.
+    fn open<'a>(&mut self, frame: &'a mut [u8]) -> Result<&'a mut [u8], BlindStreamError> {
+        if frame.len() < BLIND_LINK_OVERHEAD {
             return Err(BlindStreamError::FrameAuth);
         }
-        let ct_len = body.len() - BLIND_TAG_LEN;
-        let tag = *Tag::from_slice(&body[ct_len..]);
-        body.truncate(ct_len);
+        let (header, rest) = frame.split_at_mut(BLIND_LINK_HEADER_LEN);
+        let (inner, tag) = rest.split_at_mut(rest.len() - BLIND_TAG_LEN);
+        if read_u32(header) as usize != inner.len() || read_u64(&header[4..]) != self.seq {
+            return Err(BlindStreamError::FrameAuth);
+        }
         self.cipher
-            .decrypt_in_place_detached(Nonce::from_slice(&self.nonce()), header, body.as_mut_slice(), &tag)
+            .decrypt_in_place_detached(Nonce::from_slice(&seq_nonce(self.seq)), header, inner, Tag::from_slice(tag))
             .map_err(|_| BlindStreamError::FrameAuth)?;
-        if read_u64(&header[4..]) != self.seq {
-            return Err(BlindStreamError::FrameAuth);
-        }
         self.advance();
-        Ok(())
+        Ok(inner)
     }
 }
 
-/// Read one inner frame of `frame_len` bytes, removing the outer link AEAD first when `link` is
-/// present. `None` is a clean EOF exactly at a frame boundary; a truncated frame is an error.
-fn read_frame_bytes(
-    stream: &mut TcpStream,
-    link: Option<&mut LinkKey>,
-    frame_len: usize,
-) -> Result<Option<Vec<u8>>, BlindStreamError> {
-    let mut first = [0u8; 1];
-    match stream.read(&mut first) {
-        Ok(0) => return Ok(None),
-        Ok(_) => {}
-        Err(e) => return Err(e.into()),
+/// Receive buffer of a connection that carries units of one fixed size. One read takes as many
+/// units as have arrived; a unit cut off by the end of a read stays buffered, so a read that times
+/// out loses nothing.
+struct UnitBuf {
+    buf: Vec<u8>,
+    at: usize,
+    end: usize,
+    unit: usize,
+}
+
+impl UnitBuf {
+    fn new(unit: usize) -> Self {
+        Self { buf: vec![0u8; (BLIND_DATA_CHUNK / unit).max(1) * unit], at: 0, end: 0, unit }
     }
-    if let Some(link) = link {
-        let mut header = [0u8; BLIND_LINK_HEADER_LEN];
-        header[0] = first[0];
-        stream.read_exact(&mut header[1..])?;
-        if read_u32(&header) as usize != frame_len {
-            return Err(BlindStreamError::FrameAuth);
+
+    /// The next complete unit, if one is buffered.
+    fn next_unit(&mut self) -> Option<&mut [u8]> {
+        if self.end - self.at < self.unit {
+            return None;
         }
-        let mut inner = vec![0u8; frame_len + BLIND_TAG_LEN];
-        stream.read_exact(&mut inner)?;
-        link.open(&header, &mut inner)?;
-        Ok(Some(inner))
-    } else {
-        let mut inner = vec![0u8; frame_len];
-        inner[0] = first[0];
-        stream.read_exact(&mut inner[1..])?;
-        Ok(Some(inner))
+        let from = self.at;
+        self.at += self.unit;
+        Some(&mut self.buf[from..self.at])
+    }
+
+    /// Room for the next read. Call only when [`Self::next_unit`] has returned `None`: units
+    /// already handed out are overwritten.
+    fn spare(&mut self) -> &mut [u8] {
+        self.buf.copy_within(self.at..self.end, 0);
+        self.end -= self.at;
+        self.at = 0;
+        &mut self.buf[self.end..]
+    }
+
+    /// Record a read of `n` bytes into [`Self::spare`]. `false` is an end of stream between units;
+    /// one inside a unit is an error.
+    fn filled(&mut self, n: usize) -> io::Result<bool> {
+        self.end += n;
+        if n > 0 {
+            return Ok(true);
+        }
+        if self.end > self.at {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "stream ended inside a frame"));
+        }
+        Ok(false)
     }
 }
 
-/// The sending direction of a stream.
+/// End of a stream direction whose sender never sent its `FIN` frame.
+fn missing_fin() -> BlindStreamError {
+    BlindStreamError::Io(io::Error::new(io::ErrorKind::UnexpectedEof, "stream ended without a FIN frame"))
+}
+
+/// The sending direction of a client stream.
 pub struct BlindSendHalf {
     stream: TcpStream,
     key: FrameKey,
-    link: Option<LinkKey>,
+    link: LinkKey,
     pad_to: usize,
+    /// Sealed frames not yet written; empty between calls.
     buf: Vec<u8>,
-    link_buf: Vec<u8>,
     finished: bool,
 }
 
 impl BlindSendHalf {
-    fn new(
-        stream: TcpStream,
-        key: Zeroizing<[u8; 32]>,
-        rekey_frames: u64,
-        pad_to: u32,
-        link_key: Option<Zeroizing<[u8; 32]>>,
-    ) -> Self {
-        Self {
-            stream,
-            key: FrameKey::new(key, rekey_frames),
-            link: link_key.map(|key| LinkKey::new(key, rekey_frames)),
-            pad_to: pad_to as usize,
-            buf: Vec::new(),
-            link_buf: Vec::new(),
-            finished: false,
-        }
-    }
-
-    fn send_frame(&mut self, flags: u8, payload: &[u8]) -> Result<(), BlindStreamError> {
+    fn seal_frame(&mut self, flags: u8, payload: &[u8]) -> Result<(), BlindStreamError> {
         if self.finished {
             return Err(BlindStreamError::UnexpectedFrame(flags));
         }
+        let (key, pad_to) = (&mut self.key, self.pad_to);
+        self.link.seal(&mut self.buf, |out| key.seal(flags, payload, pad_to, out))
+    }
+
+    fn write_sealed(&mut self) -> Result<(), BlindStreamError> {
+        let written = self.stream.write_all(&self.buf);
         self.buf.clear();
-        self.key.seal(flags, payload, self.pad_to, &mut self.buf)?;
-        if let Some(link) = &mut self.link {
-            self.link_buf.clear();
-            link.seal(&self.buf, &mut self.link_buf)?;
-            self.stream.write_all(&self.link_buf)?;
-        } else {
-            self.stream.write_all(&self.buf)?;
-        }
-        Ok(())
+        Ok(written?)
+    }
+
+    fn send_frame(&mut self, flags: u8, payload: &[u8]) -> Result<(), BlindStreamError> {
+        self.seal_frame(flags, payload)?;
+        self.write_sealed()
     }
 
     fn chunk_len(&self) -> usize {
@@ -1016,9 +1008,12 @@ impl BlindSendHalf {
     /// Send `data`, in as many frames as it takes.
     pub fn send(&mut self, data: &[u8]) -> Result<(), BlindStreamError> {
         for chunk in data.chunks(self.chunk_len()) {
-            self.send_frame(0, chunk)?;
+            self.seal_frame(0, chunk)?;
+            if self.buf.len() >= BLIND_DATA_CHUNK {
+                self.write_sealed()?;
+            }
         }
-        Ok(())
+        self.write_sealed()
     }
 
     /// Send one frame the receiver drops. It has the size of every other frame and a masked header.
@@ -1045,10 +1040,8 @@ impl BlindSendHalf {
 
 impl Write for BlindSendHalf {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        let n = data.len().min(self.chunk_len());
-        if n > 0 {
-            self.send_frame(0, &data[..n])?;
-        }
+        let n = data.len().min(self.chunk_len().max(BLIND_DATA_CHUNK));
+        self.send(&data[..n])?;
         Ok(n)
     }
 
@@ -1057,65 +1050,74 @@ impl Write for BlindSendHalf {
     }
 }
 
-/// The receiving direction of a stream.
+/// The receiving direction of a client stream.
 pub struct BlindRecvHalf {
     stream: TcpStream,
     key: FrameKey,
-    link: Option<LinkKey>,
-    frame_len: usize,
+    link: LinkKey,
+    units: UnitBuf,
+    /// Data of the last opened frame not yet returned.
     pending: Vec<u8>,
     pending_at: usize,
     finished: bool,
 }
 
 impl BlindRecvHalf {
-    fn new(
-        stream: TcpStream,
-        key: Zeroizing<[u8; 32]>,
-        rekey_frames: u64,
-        pad_to: u32,
-        link_key: Option<Zeroizing<[u8; 32]>>,
-    ) -> Self {
-        Self {
-            stream,
-            key: FrameKey::new(key, rekey_frames),
-            link: link_key.map(|key| LinkKey::new(key, rekey_frames)),
-            frame_len: frame_wire_len(pad_to),
-            pending: Vec::new(),
-            pending_at: 0,
-            finished: false,
+    /// Open the next frame, leaving its data in `pending`. Waits until `deadline` when there is
+    /// one, else as long as the socket's read timeout allows; after a timeout the call can be
+    /// repeated.
+    fn recv_frame(&mut self, deadline: Option<HandshakeDeadline>) -> Result<u8, BlindStreamError> {
+        loop {
+            if let Some(unit) = self.units.next_unit() {
+                let (flags, data) = self.key.open(self.link.open(unit)?)?;
+                self.pending.clear();
+                self.pending.extend_from_slice(data);
+                self.pending_at = 0;
+                return Ok(flags);
+            }
+            let spare = self.units.spare();
+            let n = match deadline {
+                Some(deadline) => deadline.read(&mut self.stream, spare)?,
+                None => loop {
+                    match self.stream.read(spare) {
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                        other => break other?,
+                    }
+                },
+            };
+            if !self.units.filled(n)? {
+                return Err(missing_fin());
+            }
         }
     }
 
-    fn recv_frame(&mut self) -> Result<(u8, Vec<u8>), BlindStreamError> {
-        let mut frame = read_frame_bytes(&mut self.stream, self.link.as_mut(), self.frame_len)?.ok_or_else(|| {
-            BlindStreamError::Io(io::Error::new(io::ErrorKind::UnexpectedEof, "stream ended between frames"))
-        })?;
-        let mut header = [0u8; BLIND_FRAME_HEADER_LEN];
-        header.copy_from_slice(&frame[..BLIND_FRAME_HEADER_LEN]);
-        let mut body = frame.split_off(BLIND_FRAME_HEADER_LEN);
-        let flags = self.key.open(&header, &mut body)?;
-        Ok((flags, body))
-    }
-
-    /// The data of the next frame, or `None` once the sender finished. Cover frames are skipped.
-    pub fn recv(&mut self) -> Result<Option<Vec<u8>>, BlindStreamError> {
-        loop {
+    /// Make `pending` hold unread data; `false` once the sender finished. Cover frames are skipped.
+    fn fill_pending(&mut self) -> Result<bool, BlindStreamError> {
+        while self.pending_at == self.pending.len() {
             if self.finished {
-                return Ok(None);
+                return Ok(false);
             }
-            let (flags, data) = self.recv_frame()?;
+            let flags = self.recv_frame(None)?;
             if flags & FLAG_OPEN != 0 {
                 return Err(BlindStreamError::UnexpectedFrame(flags));
             }
-            if flags & FLAG_FIN != 0 {
-                self.finished = true;
-                return Ok(None);
-            }
-            if flags & FLAG_COVER == 0 {
-                return Ok(Some(data));
+            if flags & (FLAG_FIN | FLAG_COVER) != 0 {
+                self.pending.clear();
+                self.finished = flags & FLAG_FIN != 0;
             }
         }
+        Ok(true)
+    }
+
+    /// The unread data of the current frame, else of the next frame that carries any, or `None`
+    /// once the sender finished.
+    pub fn recv(&mut self) -> Result<Option<Vec<u8>>, BlindStreamError> {
+        if !self.fill_pending()? {
+            return Ok(None);
+        }
+        let mut data = std::mem::take(&mut self.pending);
+        data.drain(..std::mem::take(&mut self.pending_at));
+        Ok(Some(data))
     }
 
     /// Frames received so far, cover frames included.
@@ -1126,14 +1128,8 @@ impl BlindRecvHalf {
 
 impl Read for BlindRecvHalf {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        while self.pending_at == self.pending.len() {
-            match self.recv()? {
-                Some(data) => {
-                    self.pending = data;
-                    self.pending_at = 0;
-                }
-                None => return Ok(0),
-            }
+        if out.is_empty() || !self.fill_pending()? {
+            return Ok(0);
         }
         let n = out.len().min(self.pending.len() - self.pending_at);
         out[..n].copy_from_slice(&self.pending[self.pending_at..self.pending_at + n]);
@@ -1157,11 +1153,6 @@ impl HandshakeDeadline {
         Self(Instant::now() + limit)
     }
 
-    /// The earlier of this deadline and `limit` from now.
-    fn within(self, limit: Duration) -> Self {
-        Self(self.0.min(Instant::now() + limit))
-    }
-
     fn remaining(self) -> io::Result<Duration> {
         let left = self.0.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -1177,18 +1168,25 @@ impl HandshakeDeadline {
         stream.set_write_timeout(Some(left))
     }
 
-    fn read_exact(self, stream: &mut TcpStream, buf: &mut [u8]) -> io::Result<()> {
-        let mut filled = 0;
-        while filled < buf.len() {
+    fn read(self, stream: &mut TcpStream, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
             self.arm(stream)?;
-            match stream.read(&mut buf[filled..]) {
-                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
-                Ok(n) => filled += n,
+            match stream.read(buf) {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
                     return Err(blind_timeout())
                 }
-                Err(e) => return Err(e),
+                other => return other,
+            }
+        }
+    }
+
+    fn read_exact(self, stream: &mut TcpStream, buf: &mut [u8]) -> io::Result<()> {
+        let mut filled = 0;
+        while filled < buf.len() {
+            match self.read(stream, &mut buf[filled..])? {
+                0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+                n => filled += n,
             }
         }
         Ok(())
@@ -1213,12 +1211,6 @@ impl HandshakeDeadline {
     fn connect(self, addr: &str) -> io::Result<TcpStream> {
         connect_timeout(addr, self.remaining()?)
     }
-}
-
-/// Leave handshake timeouts behind: reads wait at most `idle`, writes block.
-fn set_stream_timeouts(stream: &TcpStream, idle: Option<Duration>) -> io::Result<()> {
-    stream.set_read_timeout(idle)?;
-    stream.set_write_timeout(None)
 }
 
 fn connect_timeout(addr: &str, timeout: Duration) -> io::Result<TcpStream> {
@@ -1283,21 +1275,25 @@ impl BlindStreamClient {
         early_data: &[u8],
     ) -> Result<Self, BlindStreamError> {
         let hello = build_client_hello(route, cfg)?;
-        let mut stream = connect_timeout(route.ingress_addr, cfg.handshake_timeout)?;
-        stream.set_read_timeout(Some(cfg.handshake_timeout))?;
-        stream.write_all(&hello.wire)?;
+        let deadline = HandshakeDeadline::after(cfg.handshake_timeout);
+        let mut stream = deadline.connect(route.ingress_addr)?;
+        deadline.write_all(&mut stream, &hello.wire)?;
 
-        let mut send = BlindSendHalf::new(
-            stream.try_clone()?,
-            subkey(&hello.egress_secret, LABEL_TO_WORKER),
-            cfg.rekey_frames,
-            cfg.pad_to,
-            Some(subkey(&hello.ingress_secret, LABEL_LINK_TO_INGRESS)),
-        );
+        let link = |label| LinkKey::new(subkey(&hello.ingress_secret, label), cfg.rekey_frames);
+        let key = |label| FrameKey::new(subkey(&hello.egress_secret, label), cfg.rekey_frames);
+        let mut send = BlindSendHalf {
+            stream: stream.try_clone()?,
+            key: key(LABEL_TO_WORKER),
+            link: link(LABEL_LINK_TO_INGRESS),
+            pad_to: cfg.pad_to as usize,
+            buf: Vec::new(),
+            finished: false,
+        };
+        deadline.arm(&stream)?;
         send.send(early_data)?;
 
         let mut reply = [0u8; BLIND_INGRESS_REPLY_LEN];
-        stream.read_exact(&mut reply)?;
+        deadline.read_exact(&mut stream, &mut reply)?;
         let want = ingress_confirm(&hello.ingress_secret, reply[0], &hello.wire);
         let mut got = [0u8; 32];
         got.copy_from_slice(&reply[1..]);
@@ -1309,21 +1305,26 @@ impl BlindStreamClient {
             return Err(BlindStreamError::IngressRefused(reply[0]));
         }
 
-        let mut recv = BlindRecvHalf::new(
+        let mut recv = BlindRecvHalf {
             stream,
-            subkey(&hello.egress_secret, LABEL_TO_CLIENT),
-            cfg.rekey_frames,
-            cfg.pad_to,
-            Some(subkey(&hello.ingress_secret, LABEL_LINK_TO_CLIENT)),
-        );
-        let (flags, status) = recv.recv_frame()?;
-        if flags & FLAG_OPEN == 0 || status.len() != 1 {
+            key: key(LABEL_TO_CLIENT),
+            link: link(LABEL_LINK_TO_CLIENT),
+            units: UnitBuf::new(frame_wire_len(cfg.pad_to) + BLIND_LINK_OVERHEAD),
+            pending: Vec::new(),
+            pending_at: 0,
+            finished: false,
+        };
+        let flags = recv.recv_frame(Some(deadline))?;
+        if flags & FLAG_OPEN == 0 || recv.pending.len() != 1 {
             return Err(BlindStreamError::UnexpectedFrame(flags));
         }
-        if status[0] != BLIND_STATUS_OK {
-            return Err(BlindStreamError::EgressRefused(status[0]));
+        let status = recv.pending[0];
+        recv.pending.clear();
+        if status != BLIND_STATUS_OK {
+            return Err(BlindStreamError::EgressRefused(status));
         }
         recv.stream.set_read_timeout(None)?;
+        recv.stream.set_write_timeout(None)?;
         Ok(Self { send, recv })
     }
 
@@ -1414,7 +1415,7 @@ pub struct BlindRelayPolicy {
     /// ingress relay, the challenge exchange at an egress relay), within `handshake_timeout`. This
     /// bounds how long one peer holds a pending-handshake slot without having proven anything.
     pub preauth_timeout: Duration,
-    /// Close a stream on which nothing arrived for this long (`None`: never).
+    /// Close a stream on which no byte moved in either direction for this long (`None`: never).
     pub idle_timeout: Option<Duration>,
     open_proxy: bool,
 }
@@ -1472,7 +1473,7 @@ struct PayTableMeter {
 impl BlindByteMeter for PayTableMeter {
     fn admit(&mut self, wire_bytes: usize) -> bool {
         self.carried += wire_bytes;
-        let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
+        let mut table = lock(&self.table);
         let class = table.terms().class;
         let cell = class.payload_bytes();
         while self.carried >= cell {
@@ -1490,7 +1491,7 @@ impl BlindByteMeter for PayTableMeter {
 /// the table's bound. The ticks that pay for them reach the table by the relay's own channel.
 pub fn pay_table_meter(table: Arc<Mutex<RelayPayTable>>) -> BlindMeterFactory {
     Arc::new(move |session: &PaySessionId| {
-        let known = table.lock().unwrap_or_else(|e| e.into_inner()).gate(session).is_some();
+        let known = lock(&table).gate(session).is_some();
         known.then(|| {
             Box::new(PayTableMeter { table: Arc::clone(&table), session: *session, carried: 0 })
                 as Box<dyn BlindByteMeter>
@@ -1498,399 +1499,387 @@ pub fn pay_table_meter(table: Arc<Mutex<RelayPayTable>>) -> BlindMeterFactory {
     })
 }
 
-type SharedMeter = Option<Arc<Mutex<Box<dyn BlindByteMeter>>>>;
+/// The meter of one stream, shared by its two directions.
+type SharedMeter = Option<Mutex<Box<dyn BlindByteMeter>>>;
 
-fn meter_admits(meter: &SharedMeter, wire_bytes: usize) -> bool {
-    meter
-        .as_ref()
-        .is_none_or(|m| wire_bytes == 0 || m.lock().unwrap_or_else(|e| e.into_inner()).admit(wire_bytes))
+fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The meter of `session`: `Some(None)` at a relay that meters nothing, `None` for a session a
+/// metering relay does not know.
+fn open_meter(factory: Option<&BlindMeterFactory>, session: &PaySessionId) -> Option<SharedMeter> {
+    match factory {
+        None => Some(None),
+        Some(factory) => factory(session).map(|meter| Some(Mutex::new(meter))),
+    }
+}
+
+fn meter_admits(meter: &SharedMeter, wire_bytes: usize) -> bool {
+    meter.as_ref().is_none_or(|m| lock(m).admit(wire_bytes))
+}
 
 // ============================================================================
-// Evented tokio relay engine
+// Relay I/O
 // ============================================================================
 
 fn blind_timeout() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "blind stream deadline elapsed")
 }
 
-async fn read_deadline<R: AsyncRead + Unpin>(
-    stream: &mut R,
-    buf: &mut [u8],
-    deadline: Option<Duration>,
-) -> io::Result<usize> {
-    match deadline {
-        Some(limit) => match timeout(limit, stream.read(buf)).await {
-            Ok(result) => result,
-            Err(_) => Err(blind_timeout()),
-        },
-        None => stream.read(buf).await,
-    }
+/// When bytes last moved on a stream, in either direction. Both directions share it: a client that
+/// is silent while a long reply streams to it is not idle.
+struct Activity {
+    limit: Option<Duration>,
+    start: Instant,
+    /// Milliseconds from `start` to the last byte moved.
+    last_ms: AtomicU64,
 }
 
-async fn read_exact_deadline<R: AsyncRead + Unpin>(
-    stream: &mut R,
-    buf: &mut [u8],
-    deadline: Option<Duration>,
-) -> io::Result<()> {
-    match deadline {
-        Some(limit) => match timeout(limit, stream.read_exact(buf)).await {
-            Ok(Ok(_)) => Ok(()),
-            Ok(Err(e)) => Err(e),
-            Err(_) => Err(blind_timeout()),
-        },
-        None => stream.read_exact(buf).await.map(|_| ()),
+impl Activity {
+    fn new(limit: Option<Duration>) -> Self {
+        Self { limit, start: Instant::now(), last_ms: AtomicU64::new(0) }
     }
-}
 
-async fn write_all_deadline<W: AsyncWrite + Unpin>(
-    stream: &mut W,
-    buf: &[u8],
-    deadline: Option<Duration>,
-) -> io::Result<()> {
-    match deadline {
-        Some(limit) => match timeout(limit, stream.write_all(buf)).await {
-            Ok(result) => result,
-            Err(_) => Err(blind_timeout()),
-        },
-        None => stream.write_all(buf).await,
+    fn touch(&self) {
+        self.last_ms.store(self.start.elapsed().as_millis() as u64, Ordering::Relaxed);
     }
-}
 
-async fn shutdown_write_deadline<W: AsyncWrite + Unpin>(stream: &mut W, deadline: Option<Duration>) -> io::Result<()> {
-    match deadline {
-        Some(limit) => match timeout(limit, stream.shutdown()).await {
-            Ok(result) => result,
-            Err(_) => Err(blind_timeout()),
-        },
-        None => stream.shutdown().await,
-    }
-}
-
-/// Async equivalent of [`read_frame_bytes`]: one exact fixed-size inner frame, with the outer
-/// client-link AEAD removed first when `link` is present. `None` is a clean EOF exactly at a frame
-/// boundary; a truncated frame or a bad outer tag is an error and ends the stream.
-async fn read_frame_bytes_async<R: AsyncRead + Unpin>(
-    stream: &mut R,
-    link: Option<&mut LinkKey>,
-    frame_len: usize,
-    deadline: Option<Duration>,
-) -> Result<Option<Vec<u8>>, BlindStreamError> {
-    let mut first = [0u8; 1];
-    if read_deadline(stream, &mut first, deadline).await? == 0 {
-        return Ok(None);
-    }
-    if let Some(link) = link {
-        let mut header = [0u8; BLIND_LINK_HEADER_LEN];
-        header[0] = first[0];
-        read_exact_deadline(stream, &mut header[1..], deadline).await?;
-        if read_u32(&header) as usize != frame_len {
-            return Err(BlindStreamError::FrameAuth);
-        }
-        let mut inner = vec![0u8; frame_len + BLIND_TAG_LEN];
-        read_exact_deadline(stream, &mut inner, deadline).await?;
-        link.open(&header, &mut inner)?;
-        Ok(Some(inner))
-    } else {
-        let mut inner = vec![0u8; frame_len];
-        inner[0] = first[0];
-        read_exact_deadline(stream, &mut inner[1..], deadline).await?;
-        Ok(Some(inner))
-    }
-}
-
-/// Drive two independent directions of one stream on the same task. A clean end in one direction
-/// half-closes only that direction; the first error drops the other future and with it both socket
-/// halves it owns, so tampering or an exhausted meter cuts the whole stream without spawning a
-/// thread or a task per direction.
-async fn drive_bidirectional<U, D>(up: U, down: D) -> Result<(), BlindStreamError>
-where
-    U: Future<Output = Result<(), BlindStreamError>>,
-    D: Future<Output = Result<(), BlindStreamError>>,
-{
-    tokio::pin!(up);
-    tokio::pin!(down);
-    let (mut up_done, mut down_done) = (false, false);
-    loop {
-        if up_done && down_done {
-            return Ok(());
-        }
-        let result = tokio::select! {
-            r = up.as_mut(), if !up_done => {
-                up_done = true;
-                r
-            }
-            r = down.as_mut(), if !down_done => {
-                down_done = true;
-                r
-            }
+    /// Run one read or write, failing it once nothing has moved on the stream for `limit`.
+    async fn guard(&self, op: impl Future<Output = io::Result<usize>>) -> io::Result<usize> {
+        tokio::pin!(op);
+        let n = match self.limit {
+            None => op.await?,
+            Some(limit) => loop {
+                let idle_at = self.start + Duration::from_millis(self.last_ms.load(Ordering::Relaxed)) + limit;
+                match timeout(idle_at.saturating_duration_since(Instant::now()), op.as_mut()).await {
+                    Ok(done) => break done?,
+                    Err(_) => {
+                        // The other direction may have moved bytes while this one waited.
+                        let last = self.start + Duration::from_millis(self.last_ms.load(Ordering::Relaxed));
+                        if last.elapsed() >= limit {
+                            return Err(blind_timeout());
+                        }
+                    }
+                }
+            },
         };
-        result?;
+        self.touch();
+        Ok(n)
+    }
+
+    async fn write_all(&self, to: &mut OwnedWriteHalf, mut bytes: &[u8]) -> io::Result<()> {
+        while !bytes.is_empty() {
+            match self.guard(to.write(bytes)).await? {
+                0 => return Err(io::ErrorKind::WriteZero.into()),
+                n => bytes = &bytes[n..],
+            }
+        }
+        Ok(())
+    }
+
+    /// Read into `units`; `false` at an end of stream between units.
+    async fn fill(&self, from: &mut OwnedReadHalf, units: &mut UnitBuf) -> io::Result<bool> {
+        let n = self.guard(from.read(units.spare())).await?;
+        units.filled(n)
     }
 }
 
-async fn connect_timeout_async(addr: &str, handshake_timeout: Duration) -> io::Result<TokioTcpStream> {
-    let stream = match timeout(handshake_timeout, TokioTcpStream::connect(addr)).await {
-        Ok(Ok(stream)) => stream,
-        Ok(Err(e)) => return Err(e),
-        Err(_) => return Err(blind_timeout()),
-    };
+async fn connect_nodelay(addr: &str) -> io::Result<TokioTcpStream> {
+    let stream = TokioTcpStream::connect(addr).await?;
     stream.set_nodelay(true)?;
     Ok(stream)
 }
 
-async fn write_stream_frame_async<W: AsyncWrite + Unpin>(
-    stream: &mut W,
-    key: &mut FrameKey,
-    flags: u8,
-    payload: &[u8],
-    pad_to: usize,
-    deadline: Option<Duration>,
-) -> Result<(), BlindStreamError> {
-    let mut frame = Vec::new();
-    key.seal(flags, payload, pad_to, &mut frame)?;
-    write_all_deadline(stream, &frame, deadline).await?;
-    Ok(())
-}
+// The four pumps below take every frame one read delivered, transform them in memory, and write
+// the result with one call. Frames that were authenticated and admitted before a bad or unpaid one
+// are still delivered; the error then ends the stream.
 
-/// Client-to-egress direction of an async ingress relay: unlink the outer client-link AEAD, meter
-/// the fixed-size inner frame, and forward it byte-for-byte without ever holding a stream key.
-async fn ingress_client_to_egress_async(
-    mut client_rd: OwnedReadHalf,
-    mut egress_wr: OwnedWriteHalf,
-    meter: SharedMeter,
+/// Client to egress at an ingress relay: open the link AEAD, meter the inner frame, pass it on.
+async fn ingress_up(
+    mut client: OwnedReadHalf,
+    mut egress: OwnedWriteHalf,
+    meter: &SharedMeter,
     frame_len: usize,
-    mut read_link: LinkKey,
-    idle_timeout: Option<Duration>,
+    mut link: LinkKey,
+    activity: &Activity,
 ) -> Result<(), BlindStreamError> {
-    loop {
-        let Some(frame) =
-            read_frame_bytes_async(&mut client_rd, Some(&mut read_link), frame_len, idle_timeout).await?
-        else {
-            shutdown_write_deadline(&mut egress_wr, idle_timeout).await?;
-            return Ok(());
-        };
-        if !meter_admits(&meter, frame.len()) {
-            return Err(BlindStreamError::IngressRefused(BLIND_STATUS_UNPAID));
-        }
-        write_all_deadline(&mut egress_wr, &frame, idle_timeout).await?;
-    }
-}
-
-/// Egress-to-client direction of an async ingress relay: every authenticated fixed-size inner frame
-/// is wrapped in a fresh outer link AEAD frame before it can appear on the client link.
-async fn ingress_egress_to_client_async(
-    mut egress_rd: OwnedReadHalf,
-    mut client_wr: OwnedWriteHalf,
-    meter: SharedMeter,
-    frame_len: usize,
-    mut write_link: LinkKey,
-    idle_timeout: Option<Duration>,
-) -> Result<(), BlindStreamError> {
-    let mut outer = Vec::new();
-    loop {
-        let Some(frame) = read_frame_bytes_async(&mut egress_rd, None, frame_len, idle_timeout).await? else {
-            shutdown_write_deadline(&mut client_wr, idle_timeout).await?;
-            return Ok(());
-        };
-        if !meter_admits(&meter, frame.len()) {
-            return Err(BlindStreamError::IngressRefused(BLIND_STATUS_UNPAID));
-        }
-        outer.clear();
-        write_link.seal(&frame, &mut outer)?;
-        write_all_deadline(&mut client_wr, &outer, idle_timeout).await?;
-    }
-}
-
-/// Client-to-worker direction of an async egress relay. The post-MAC sequence check is exactly the
-/// synchronous `FrameKey::open`: drops, replays, reordering and bit flips are one indistinguishable
-/// `FrameAuth` failure. EOF without an authenticated `FIN` is a cut stream, never a clean end.
-async fn egress_client_to_worker_async(
-    mut ingress_rd: OwnedReadHalf,
-    mut worker_wr: OwnedWriteHalf,
-    mut key: FrameKey,
-    meter: SharedMeter,
-    frame_len: usize,
-    idle_timeout: Option<Duration>,
-) -> Result<(), BlindStreamError> {
-    loop {
-        let Some(mut frame) = read_frame_bytes_async(&mut ingress_rd, None, frame_len, idle_timeout).await? else {
-            return Err(BlindStreamError::Io(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "stream ended between frames",
-            )));
-        };
-        let mut header = [0u8; BLIND_FRAME_HEADER_LEN];
-        header.copy_from_slice(&frame[..BLIND_FRAME_HEADER_LEN]);
-        let mut body = frame.split_off(BLIND_FRAME_HEADER_LEN);
-        let flags = key.open(&header, &mut body)?;
-        if !meter_admits(&meter, frame_len) {
-            return Err(BlindStreamError::EgressRefused(BLIND_STATUS_UNPAID));
-        }
-        if flags & FLAG_OPEN != 0 {
-            return Err(BlindStreamError::UnexpectedFrame(flags));
-        }
-        if flags & FLAG_FIN != 0 {
-            shutdown_write_deadline(&mut worker_wr, idle_timeout).await?;
-            return Ok(());
-        }
-        if flags & FLAG_COVER == 0 {
-            write_all_deadline(&mut worker_wr, &body, idle_timeout).await?;
-        }
-    }
-}
-
-/// Worker-to-client direction of an async egress relay. Cover-free worker bytes are chopped into
-/// the stream's mandatory fixed-size padded frames; the final authenticated `FIN` is generated by
-/// the egress when the worker half-closes.
-async fn egress_worker_to_client_async(
-    mut worker_rd: OwnedReadHalf,
-    mut ingress_wr: OwnedWriteHalf,
-    mut key: FrameKey,
-    meter: SharedMeter,
-    frame_len: usize,
-    pad_to: usize,
-    idle_timeout: Option<Duration>,
-) -> Result<(), BlindStreamError> {
-    let mut buf = vec![0u8; BLIND_DATA_CHUNK];
-    loop {
-        let n = read_deadline(&mut worker_rd, &mut buf, idle_timeout).await?;
-        if n == 0 {
-            write_stream_frame_async(&mut ingress_wr, &mut key, FLAG_FIN, &[], pad_to, idle_timeout).await?;
-            shutdown_write_deadline(&mut ingress_wr, idle_timeout).await?;
-            return Ok(());
-        }
-        let chunk_len = pad_to - 4;
-        let frames = n.div_ceil(chunk_len);
-        if !meter_admits(&meter, frames * frame_len) {
-            return Err(BlindStreamError::EgressRefused(BLIND_STATUS_UNPAID));
-        }
-        for chunk in buf[..n].chunks(chunk_len) {
-            write_stream_frame_async(&mut ingress_wr, &mut key, 0, chunk, pad_to, idle_timeout).await?;
-        }
-    }
-}
-
-/// Forward whole fixed-size inner frames, removing and/or adding the outer client-link AEAD. No
-/// byte from an authenticated inner frame is exposed on the client link without an outer
-/// re-encryption.
-fn splice_frames(
-    mut from: TcpStream,
-    mut to: TcpStream,
-    meter: SharedMeter,
-    frame_len: usize,
-    mut read_link: Option<LinkKey>,
-    mut write_link: Option<LinkKey>,
-) {
-    let mut outer = Vec::new();
-    loop {
-        let frame = match read_frame_bytes(&mut from, read_link.as_mut(), frame_len) {
-            Ok(Some(frame)) => frame,
-            Ok(None) => break,
-            Err(_) => {
-                let _ = from.shutdown(Shutdown::Both);
-                let _ = to.shutdown(Shutdown::Both);
-                return;
+    let mut units = UnitBuf::new(frame_len + BLIND_LINK_OVERHEAD);
+    let mut out = Vec::new();
+    while activity.fill(&mut client, &mut units).await? {
+        out.clear();
+        let mut end = Ok(());
+        while let Some(unit) = units.next_unit() {
+            match link.open(unit) {
+                Ok(_) if !meter_admits(meter, frame_len) => {
+                    end = Err(BlindStreamError::IngressRefused(BLIND_STATUS_UNPAID));
+                }
+                Ok(inner) => {
+                    out.extend_from_slice(inner);
+                    continue;
+                }
+                Err(e) => end = Err(e),
             }
-        };
-        if !meter_admits(&meter, frame.len()) {
-            let _ = from.shutdown(Shutdown::Both);
-            let _ = to.shutdown(Shutdown::Both);
-            return;
+            break;
         }
-        let written = if let Some(link) = &mut write_link {
-            outer.clear();
-            link.seal(&frame, &mut outer)
-                .and_then(|()| to.write_all(&outer).map_err(Into::into))
-        } else {
-            to.write_all(&frame).map_err(Into::into)
-        };
-        if written.is_err() {
-            let _ = from.shutdown(Shutdown::Both);
-            let _ = to.shutdown(Shutdown::Both);
-            return;
-        }
+        activity.write_all(&mut egress, &out).await?;
+        end?;
     }
-    let _ = to.shutdown(Shutdown::Write);
+    Ok(egress.shutdown().await?)
 }
 
-/// A relay's two connection budgets: handshakes in flight, and authenticated streams.
+/// Egress to client at an ingress relay: wrap every inner frame in the link AEAD.
+async fn ingress_down(
+    mut egress: OwnedReadHalf,
+    mut client: OwnedWriteHalf,
+    meter: &SharedMeter,
+    frame_len: usize,
+    mut link: LinkKey,
+    activity: &Activity,
+) -> Result<(), BlindStreamError> {
+    let mut units = UnitBuf::new(frame_len);
+    let mut out = Vec::new();
+    while activity.fill(&mut egress, &mut units).await? {
+        out.clear();
+        let mut end = Ok(());
+        while let Some(inner) = units.next_unit() {
+            if !meter_admits(meter, frame_len) {
+                end = Err(BlindStreamError::IngressRefused(BLIND_STATUS_UNPAID));
+                break;
+            }
+            link.seal(&mut out, |out| {
+                out.extend_from_slice(inner);
+                Ok(())
+            })?;
+        }
+        activity.write_all(&mut client, &out).await?;
+        end?;
+    }
+    Ok(client.shutdown().await?)
+}
+
+/// Client to worker at an egress relay. An end of stream without an authenticated `FIN` is a cut
+/// stream, never a clean end.
+async fn egress_up(
+    mut ingress: OwnedReadHalf,
+    mut worker: OwnedWriteHalf,
+    meter: &SharedMeter,
+    frame_len: usize,
+    mut key: FrameKey,
+    activity: &Activity,
+) -> Result<(), BlindStreamError> {
+    let mut units = UnitBuf::new(frame_len);
+    let mut out = Vec::new();
+    while activity.fill(&mut ingress, &mut units).await? {
+        out.clear();
+        let mut end = Ok(());
+        let mut finished = false;
+        while let Some(unit) = units.next_unit() {
+            match key.open(unit) {
+                Ok(_) if !meter_admits(meter, frame_len) => {
+                    end = Err(BlindStreamError::EgressRefused(BLIND_STATUS_UNPAID));
+                }
+                Ok((flags, _)) if flags & FLAG_OPEN != 0 => end = Err(BlindStreamError::UnexpectedFrame(flags)),
+                Ok((flags, _)) if flags & FLAG_FIN != 0 => finished = true,
+                Ok((flags, data)) => {
+                    if flags & FLAG_COVER == 0 {
+                        out.extend_from_slice(data);
+                    }
+                    continue;
+                }
+                Err(e) => end = Err(e),
+            }
+            break;
+        }
+        activity.write_all(&mut worker, &out).await?;
+        end?;
+        if finished {
+            return Ok(worker.shutdown().await?);
+        }
+    }
+    Err(missing_fin())
+}
+
+/// Worker to client at an egress relay: cut the worker's bytes into padded frames, and end with a
+/// `FIN` only when the worker closed its side cleanly.
+async fn egress_down(
+    mut worker: OwnedReadHalf,
+    mut ingress: OwnedWriteHalf,
+    meter: &SharedMeter,
+    pad_to: usize,
+    mut key: FrameKey,
+    activity: &Activity,
+) -> Result<(), BlindStreamError> {
+    let chunk_len = pad_to - 4;
+    let mut buf = vec![0u8; (BLIND_DATA_CHUNK / chunk_len).max(1) * chunk_len];
+    let mut out = Vec::new();
+    loop {
+        let n = activity.guard(worker.read(&mut buf)).await?;
+        out.clear();
+        if n == 0 {
+            key.seal(FLAG_FIN, &[], pad_to, &mut out)?;
+            activity.write_all(&mut ingress, &out).await?;
+            return Ok(ingress.shutdown().await?);
+        }
+        let mut end = Ok(());
+        for chunk in buf[..n].chunks(chunk_len) {
+            if !meter_admits(meter, frame_wire_len(pad_to as u32)) {
+                end = Err(BlindStreamError::EgressRefused(BLIND_STATUS_UNPAID));
+                break;
+            }
+            key.seal(0, chunk, pad_to, &mut out)?;
+        }
+        activity.write_all(&mut ingress, &out).await?;
+        end?;
+    }
+}
+
+// ============================================================================
+// Accepting
+// ============================================================================
+
+/// A relay's two connection budgets: handshakes in flight, and authenticated streams. A peer that
+/// has proven nothing holds only a pending slot.
+#[derive(Clone)]
 struct Slots {
-    pending: AtomicUsize,
-    active: AtomicUsize,
+    pending: Arc<Semaphore>,
+    active: Arc<Semaphore>,
     max_pending: usize,
     max_active: usize,
 }
 
-/// One connection's hold on [`Slots`]: pending until [`Self::promote`] moves it to active.
-struct SlotGuard {
-    slots: Arc<Slots>,
-    active: bool,
-}
-
-impl SlotGuard {
-    fn try_pending(slots: &Arc<Slots>) -> Option<Self> {
-        if slots.pending.fetch_add(1, Ordering::AcqRel) >= slots.max_pending {
-            slots.pending.fetch_sub(1, Ordering::AcqRel);
-            return None;
+impl Slots {
+    fn new(policy: &BlindRelayPolicy) -> Self {
+        let max_pending = policy.max_pending_handshakes.min(Semaphore::MAX_PERMITS);
+        let max_active = policy.max_connections.min(Semaphore::MAX_PERMITS);
+        Self {
+            pending: Arc::new(Semaphore::new(max_pending)),
+            active: Arc::new(Semaphore::new(max_active)),
+            max_pending,
+            max_active,
         }
-        Some(Self { slots: Arc::clone(slots), active: false })
     }
 
+    fn try_pending(&self) -> Option<Slot> {
+        let permit = Arc::clone(&self.pending).try_acquire_owned().ok()?;
+        Some(Slot { active: Arc::clone(&self.active), permit })
+    }
+}
+
+/// One connection's hold on [`Slots`]: pending until [`Self::promote`] moves it to active.
+struct Slot {
+    active: Arc<Semaphore>,
+    permit: OwnedSemaphorePermit,
+}
+
+impl Slot {
     /// Trade the pending slot for an active one; `false` when every active slot is taken.
     fn promote(&mut self) -> bool {
-        if self.active {
-            return true;
+        match Arc::clone(&self.active).try_acquire_owned() {
+            Ok(permit) => {
+                self.permit = permit;
+                true
+            }
+            Err(_) => false,
         }
-        if self.slots.active.fetch_add(1, Ordering::AcqRel) >= self.slots.max_active {
-            self.slots.active.fetch_sub(1, Ordering::AcqRel);
-            return false;
-        }
-        self.slots.pending.fetch_sub(1, Ordering::AcqRel);
-        self.active = true;
-        true
     }
 }
 
-impl Drop for SlotGuard {
-    fn drop(&mut self) {
-        let counter = if self.active { &self.slots.active } else { &self.slots.pending };
-        counter.fetch_sub(1, Ordering::AcqRel);
+/// The part of a relay that differs between the two hops: serve one accepted connection.
+trait BlindRelay: Send + Sync + 'static {
+    fn serve_conn(&self, conn: TokioTcpStream, slot: Slot) -> impl Future<Output = Result<(), BlindStreamError>> + Send;
+}
+
+/// Held by every connection task; the receiving end learns when the last one is gone.
+type OpenConns = Option<tokio::sync::mpsc::Sender<()>>;
+
+/// Accept connections as tasks of the current runtime, dropping those beyond the pending budget.
+async fn accept_loop<R: BlindRelay>(relay: Arc<R>, listener: TokioTcpListener, slots: Slots, open: OpenConns) {
+    loop {
+        let conn = match listener.accept().await {
+            Ok((conn, _)) => conn,
+            Err(_) => {
+                // Out of descriptors, or a peer that left before it was accepted: neither closes
+                // the relay.
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                continue;
+            }
+        };
+        let Some(slot) = slots.try_pending() else { continue };
+        let relay = Arc::clone(&relay);
+        let open = open.clone();
+        tokio::spawn(async move {
+            let _open = open;
+            let _ = conn.set_nodelay(true);
+            let _ = relay.serve_conn(conn, slot).await;
+        });
     }
 }
 
-/// A relay accepting on its own thread. Dropping the handle stops accepting; streams already
-/// open run on until they end.
+/// Worker threads of a relay started with `spawn`, at most. A host that wants more gives the relay
+/// its own runtime through `serve_async`.
+const RELAY_THREADS: usize = 4;
+
+/// A relay on its own runtime. Dropping the handle stops accepting; streams already open run on
+/// until they end.
 pub struct BlindRelayHandle {
     addr: SocketAddr,
-    stop: Arc<AtomicBool>,
-    slots: Arc<Slots>,
-    accept: Option<thread::JoinHandle<()>>,
+    slots: Slots,
+    stop: Option<oneshot::Sender<()>>,
+    stopped: mpsc::Receiver<()>,
 }
 
 impl BlindRelayHandle {
+    fn spawn<R: BlindRelay>(relay: R, policy: &BlindRelayPolicy, listener: TcpListener) -> io::Result<Self> {
+        let addr = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+        let slots = Slots::new(policy);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(thread::available_parallelism().map_or(1, |n| n.get()).min(RELAY_THREADS))
+            .thread_name("blind-relay")
+            .enable_all()
+            .build()?;
+        let (stop, stop_rx) = oneshot::channel::<()>();
+        let (stopped_tx, stopped) = mpsc::channel();
+        let relay_slots = slots.clone();
+        // The runtime lives on a thread of its own, because dropping one inside another panics.
+        thread::Builder::new().name("blind-relay".into()).spawn(move || {
+            runtime.block_on(async move {
+                let (open, mut all_closed) = tokio::sync::mpsc::channel(1);
+                if let Ok(listener) = TokioTcpListener::from_std(listener) {
+                    tokio::select! {
+                        _ = stop_rx => {}
+                        () = accept_loop(Arc::new(relay), listener, relay_slots, Some(open)) => {}
+                    }
+                }
+                // The listener is closed here.
+                let _ = stopped_tx.send(());
+                // Every sender is gone once the last connection has ended; nothing is ever sent.
+                let _ = all_closed.recv().await;
+            });
+        })?;
+        Ok(Self { addr, slots, stop: Some(stop), stopped })
+    }
+
     pub fn local_addr(&self) -> SocketAddr {
         self.addr
     }
 
     /// Authenticated streams being served now.
     pub fn active_connections(&self) -> usize {
-        self.slots.active.load(Ordering::Acquire)
+        self.slots.max_active - self.slots.active.available_permits()
     }
 
     /// Connections still in their handshake.
     pub fn pending_handshakes(&self) -> usize {
-        self.slots.pending.load(Ordering::Acquire)
+        self.slots.max_pending - self.slots.pending.available_permits()
     }
 
-    /// Stop accepting and wait for the accept thread.
+    /// Stop accepting and wait until the listening socket is closed.
     pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        // The accept thread is blocked in `accept`: a connection wakes it.
-        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_secs(1));
-        if let Some(accept) = self.accept.take() {
-            let _ = accept.join();
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+            let _ = self.stopped.recv();
         }
     }
 }
@@ -1901,71 +1890,21 @@ impl Drop for BlindRelayHandle {
     }
 }
 
-type ServeFn = Arc<dyn Fn(TcpStream, &mut SlotGuard) + Send + Sync>;
-
-fn spawn_relay(listener: TcpListener, policy: &BlindRelayPolicy, serve: ServeFn) -> io::Result<BlindRelayHandle> {
-    let addr = listener.local_addr()?;
-    let stop = Arc::new(AtomicBool::new(false));
-    let slots = Arc::new(Slots {
-        pending: AtomicUsize::new(0),
-        active: AtomicUsize::new(0),
-        max_pending: policy.max_pending_handshakes,
-        max_active: policy.max_connections,
-    });
-    let (stop_flag, accept_slots) = (Arc::clone(&stop), Arc::clone(&slots));
-    let accept = thread::spawn(move || {
-        for conn in listener.incoming() {
-            if stop_flag.load(Ordering::Acquire) {
-                break;
-            }
-            let Ok(stream) = conn else {
-                thread::sleep(Duration::from_millis(20));
-                continue;
-            };
-            let Some(mut slot) = SlotGuard::try_pending(&accept_slots) else {
-                continue;
-            };
-            let serve = Arc::clone(&serve);
-            thread::spawn(move || serve(stream, &mut slot));
-        }
-    });
-    Ok(BlindRelayHandle { addr, stop, slots, accept: Some(accept) })
-}
-
-/// A slot budget for a connection served outside [`spawn_relay`].
-fn unbounded_slot() -> SlotGuard {
-    let slots = Arc::new(Slots {
-        pending: AtomicUsize::new(1),
-        active: AtomicUsize::new(0),
-        max_pending: usize::MAX,
-        max_active: usize::MAX,
-    });
-    SlotGuard { slots, active: false }
-}
-
-/// The first hop: sees the client's address and the egress relay, and re-encrypts outer link frames
-/// without learning the end-to-end client-egress stream keys.
+/// The first hop: sees the client's address and the egress relay, and re-encrypts link frames
+/// without holding the client-egress stream keys.
 pub struct BlindIngressRelay {
-    keypair: Arc<WorkerKeypair>,
+    keypair: WorkerKeypair,
     id: [u8; 32],
     policy: BlindRelayPolicy,
     meter: Option<BlindMeterFactory>,
     replay: Mutex<ReplayCache>,
 }
 
-/// The relay is full: every authenticated slot is taken.
-pub const BLIND_STATUS_BUSY: u8 = 4;
-
 impl BlindIngressRelay {
     pub fn new(keypair: WorkerKeypair, policy: BlindRelayPolicy) -> Self {
         let id = blind_relay_id(&keypair.public);
-        Self {
-            keypair: Arc::new(keypair),
-            id,
-            policy,
-            meter: None,
-            replay: Mutex::new(ReplayCache::new(BLIND_REPLAY_CACHE_CAP)),
-        }
+        let replay = Mutex::new(ReplayCache::new(BLIND_REPLAY_CACHE_CAP, now_unix_s()));
+        Self { keypair, id, policy, meter: None, replay }
     }
 
     /// Serve only clients whose hello names a pay session `meter` knows, while it admits them.
@@ -1978,265 +1917,98 @@ impl BlindIngressRelay {
         &self.keypair.public
     }
 
-    /// Accept clients on `listener` until the handle is stopped or dropped.
+    /// Accept clients on `listener`, on a runtime of the relay's own, until the handle is stopped
+    /// or dropped.
     pub fn spawn(self, listener: TcpListener) -> io::Result<BlindRelayHandle> {
         let policy = self.policy.clone();
-        let relay = Arc::new(self);
-        spawn_relay(
-            listener,
-            &policy,
-            Arc::new(move |client: TcpStream, slot: &mut SlotGuard| {
-                let _ = relay.serve_in(client, slot);
-            }),
-        )
+        BlindRelayHandle::spawn(self, &policy, listener)
     }
 
-    /// Serve one accepted client to the end of its stream.
-    pub fn serve(&self, client: TcpStream) -> Result<(), BlindStreamError> {
-        self.serve_in(client, &mut unbounded_slot())
+    /// Accept clients on `listener` as tasks of the caller's runtime until this future is dropped.
+    pub async fn serve_async(self, listener: TokioTcpListener) {
+        let slots = Slots::new(&self.policy);
+        accept_loop(Arc::new(self), listener, slots, None).await;
     }
 
-
-    /// Serve one already accepted tokio client connection. This direct form mirrors [`Self::serve`]
-    /// and is unbounded; use [`Self::serve_async`] for the semaphore-bounded accept loop.
-    pub async fn serve_connection_async(&self, client: TokioTcpStream) -> Result<(), BlindStreamError> {
-        let pending = Arc::new(Semaphore::new(1));
-        let active = Arc::new(Semaphore::new(1));
-        let permit = pending.try_acquire_owned().expect("a single pending permit");
-        self.serve_conn_async(client, permit, active).await
+    /// Dial the egress relay, answer its challenge for this relay's pinned key, and pass the inner
+    /// hello on.
+    async fn open_egress(&self, view: &IngressView) -> Result<TokioTcpStream, BlindStreamError> {
+        let mut egress = connect_nodelay(&view.egress_addr).await?;
+        let mut request = [0u8; BLIND_EGRESS_AUTH_REQUEST_LEN];
+        request[..8].copy_from_slice(&BLIND_EGRESS_MAGIC);
+        request[8..].copy_from_slice(&self.id);
+        egress.write_all(&request).await?;
+        let mut challenge = [0u8; BLIND_EGRESS_CHALLENGE_LEN];
+        egress.read_exact(&mut challenge).await?;
+        let secret = decapsulate(&self.keypair, &challenge, ROLE_INGRESS_AUTH)?;
+        let mut answer = Vec::with_capacity(BLIND_EGRESS_AUTH_MAC_LEN + BLIND_INNER_HELLO_LEN);
+        answer.extend_from_slice(&ingress_auth_mac(&secret, &self.id, &challenge, &view.inner_hello));
+        answer.extend_from_slice(&view.inner_hello);
+        egress.write_all(&answer).await?;
+        Ok(egress)
     }
 
-    /// Accept clients on `listener` as tokio tasks until the listener errors or this future is
-    /// cancelled. Pending handshakes and authenticated streams have separate [`tokio::Semaphore`]
-    /// budgets, exactly like the threaded relay: unauthenticated peers cannot occupy paid stream
-    /// slots. Every connection and both of its directions are evented futures; this spawns no OS
-    /// thread per accepted connection or per stream direction.
-    pub async fn serve_async(self, listener: TokioTcpListener) -> io::Result<()> {
-        let pending = Arc::new(Semaphore::new(self.policy.max_pending_handshakes));
-        let active = Arc::new(Semaphore::new(self.policy.max_connections));
-        let relay = Arc::new(self);
-        loop {
-            let (stream, _) = listener.accept().await?;
-            let Ok(permit) = Arc::clone(&pending).try_acquire_owned() else {
-                continue;
-            };
-            let relay = Arc::clone(&relay);
-            let active = Arc::clone(&active);
-            tokio::spawn(async move {
-                let _ = relay.serve_conn_async(stream, permit, active).await;
-            });
+    /// Admit the client, or name the status it is refused with.
+    fn admit(&self, view: &IngressView, slot: &mut Slot) -> Result<SharedMeter, u8> {
+        if !slot.promote() {
+            return Err(BLIND_STATUS_BUSY);
         }
+        let meter = open_meter(self.meter.as_ref(), &view.pay_session).ok_or(BLIND_STATUS_UNPAID)?;
+        if !self.policy.allows(&view.egress_addr) {
+            return Err(BLIND_STATUS_REFUSED);
+        }
+        Ok(meter)
     }
 
-    /// Dial the egress relay asynchronously, answer its pinned-ingress hybrid challenge, and pass
-    /// the opaque inner hello on. The caller wraps the whole handshake in `handshake_timeout`.
-    async fn open_egress_async(&self, view: &IngressView) -> Result<TokioTcpStream, u8> {
-        let deadline = Some(self.policy.handshake_timeout);
-        let mut egress = connect_timeout_async(&view.egress_addr, self.policy.handshake_timeout)
-            .await
-            .map_err(|_| BLIND_STATUS_UNREACHABLE)?;
-        let mut request = [0u8; BLIND_EGRESS_AUTH_REQUEST_LEN];
-        request[..8].copy_from_slice(&BLIND_EGRESS_MAGIC);
-        request[8..].copy_from_slice(&self.id);
-        write_all_deadline(&mut egress, &request, deadline).await.map_err(|_| BLIND_STATUS_UNREACHABLE)?;
-        let mut challenge = [0u8; BLIND_EGRESS_CHALLENGE_LEN];
-        read_exact_deadline(&mut egress, &mut challenge, deadline)
-            .await
-            .map_err(|_| BLIND_STATUS_UNREACHABLE)?;
-        let secret =
-            decapsulate(&self.keypair, &challenge, ROLE_INGRESS_AUTH).map_err(|_| BLIND_STATUS_UNREACHABLE)?;
-        let mac = ingress_auth_mac(&secret, &self.id, &challenge, &view.inner_hello);
-        let mut answer = Vec::with_capacity(BLIND_EGRESS_AUTH_MAC_LEN + BLIND_INNER_HELLO_LEN);
-        answer.extend_from_slice(&mac);
-        answer.extend_from_slice(&view.inner_hello);
-        write_all_deadline(&mut egress, &answer, deadline).await.map_err(|_| BLIND_STATUS_UNREACHABLE)?;
-        Ok(egress)
-    }
-
-    async fn serve_conn_async(
+    async fn handshake(
         &self,
-        mut client: TokioTcpStream,
-        pending: OwnedSemaphorePermit,
-        active: Arc<Semaphore>,
-    ) -> Result<(), BlindStreamError> {
-        let handshake = timeout(self.policy.handshake_timeout, async {
-            let mut hello = vec![0u8; BLIND_CLIENT_HELLO_LEN];
-            read_exact_deadline(&mut client, &mut hello, Some(self.policy.preauth_timeout)).await?;
-            let view = open_client_hello(&self.keypair, &hello)?;
-            let window = freshness_window(self.policy.handshake_timeout);
-            // A replayed or stale hello is dropped without an answer, before anything behind it moves.
-            // Anyone holding this relay's public key can mint fresh hellos, so nothing is remembered
-            // until the stream has an active permit, a known pay session and an allowed egress.
-            self.replay.lock().unwrap_or_else(|e| e.into_inner()).check(
-                &view.nonce,
-                view.client_unix_s,
-                now_unix_s(),
-                window,
-            )?;
-
-            let admitted = (|| {
-                let active_permit = active.try_acquire_owned().map_err(|_| BLIND_STATUS_BUSY)?;
-                // The active permit is held before the pending permit is released, mirroring
-                // `SlotGuard::promote`: a full active budget never becomes a pending-slot leak.
-                drop(pending);
-                let meter: SharedMeter = match &self.meter {
-                    None => None,
-                    Some(factory) => {
-                        Some(Arc::new(Mutex::new(factory(&view.pay_session).ok_or(BLIND_STATUS_UNPAID)?)))
-                    }
-                };
-                if !self.policy.allows(&view.egress_addr) {
-                    return Err(BLIND_STATUS_REFUSED);
-                }
-                Ok((meter, active_permit))
-            })();
-            let next = match admitted {
-                Ok((meter, active_permit)) => {
-                    // The nonce is taken only now, just before the inner hello moves on. A racing
-                    // copy that took it first makes this one a replay, dropped unanswered.
-                    self.replay.lock().unwrap_or_else(|e| e.into_inner()).admit(
-                        &view.nonce,
-                        view.client_unix_s,
-                        now_unix_s(),
-                        window,
-                    )?;
-                    self.open_egress_async(&view).await.map(|egress| (egress, meter, active_permit))
-                }
-                Err(status) => Err(status),
-            };
-            let status = match &next {
-                Ok(_) => BLIND_STATUS_OK,
-                Err(status) => *status,
-            };
-            let mut reply = [0u8; BLIND_INGRESS_REPLY_LEN];
-            reply[0] = status;
-            reply[1..].copy_from_slice(&ingress_confirm(&view.secret, status, &hello));
-            write_all_deadline(&mut client, &reply, None).await?;
-            match next {
-                Ok((egress, meter, active_permit)) => Ok::<
-                    (IngressView, TokioTcpStream, SharedMeter, OwnedSemaphorePermit),
-                    BlindStreamError,
-                >((view, egress, meter, active_permit)),
-                Err(status) => Err(BlindStreamError::IngressRefused(status)),
-            }
-        })
-        .await;
-        let (view, egress, meter, _active_permit) = match handshake {
-            Ok(Ok(parts)) => parts,
-            Ok(Err(e)) => return Err(e),
-            Err(_) => return Err(blind_timeout().into()),
-        };
-
-        let frame_len = frame_wire_len(view.pad_to);
-        let (client_rd, client_wr) = client.into_split();
-        let (egress_rd, egress_wr) = egress.into_split();
-        let up_link = LinkKey::new(subkey(&view.secret, LABEL_LINK_TO_INGRESS), view.rekey_frames);
-        let down_link = LinkKey::new(subkey(&view.secret, LABEL_LINK_TO_CLIENT), view.rekey_frames);
-        let up = ingress_client_to_egress_async(
-            client_rd,
-            egress_wr,
-            meter.clone(),
-            frame_len,
-            up_link,
-            self.policy.idle_timeout,
-        );
-        let down = ingress_egress_to_client_async(
-            egress_rd,
-            client_wr,
-            meter,
-            frame_len,
-            down_link,
-            self.policy.idle_timeout,
-        );
-        drive_bidirectional(up, down).await
-    }
-
-    /// Dial the egress relay, answer its challenge for this relay's pinned key, and pass the
-    /// inner hello on, all before `deadline`.
-    fn open_egress(&self, view: &IngressView, deadline: HandshakeDeadline) -> Result<TcpStream, u8> {
-        let mut egress = deadline.connect(&view.egress_addr).map_err(|_| BLIND_STATUS_UNREACHABLE)?;
-        let mut request = [0u8; BLIND_EGRESS_AUTH_REQUEST_LEN];
-        request[..8].copy_from_slice(&BLIND_EGRESS_MAGIC);
-        request[8..].copy_from_slice(&self.id);
-        deadline.write_all(&mut egress, &request).map_err(|_| BLIND_STATUS_UNREACHABLE)?;
-        let mut challenge = [0u8; BLIND_EGRESS_CHALLENGE_LEN];
-        deadline.read_exact(&mut egress, &mut challenge).map_err(|_| BLIND_STATUS_UNREACHABLE)?;
-        let secret =
-            decapsulate(&self.keypair, &challenge, ROLE_INGRESS_AUTH).map_err(|_| BLIND_STATUS_UNREACHABLE)?;
-        let mac = ingress_auth_mac(&secret, &self.id, &challenge, &view.inner_hello);
-        let mut answer = Vec::with_capacity(BLIND_EGRESS_AUTH_MAC_LEN + BLIND_INNER_HELLO_LEN);
-        answer.extend_from_slice(&mac);
-        answer.extend_from_slice(&view.inner_hello);
-        deadline.write_all(&mut egress, &answer).map_err(|_| BLIND_STATUS_UNREACHABLE)?;
-        Ok(egress)
-    }
-
-    fn serve_in(&self, mut client: TcpStream, slot: &mut SlotGuard) -> Result<(), BlindStreamError> {
-        let _ = client.set_nodelay(true);
-        let deadline = HandshakeDeadline::after(self.policy.handshake_timeout);
+        client: &mut TokioTcpStream,
+        slot: &mut Slot,
+    ) -> Result<(IngressView, TokioTcpStream, SharedMeter), BlindStreamError> {
         let mut hello = vec![0u8; BLIND_CLIENT_HELLO_LEN];
-        deadline.within(self.policy.preauth_timeout).read_exact(&mut client, &mut hello)?;
+        timeout(self.policy.preauth_timeout, client.read_exact(&mut hello)).await.map_err(|_| blind_timeout())??;
         let view = open_client_hello(&self.keypair, &hello)?;
         let window = freshness_window(self.policy.handshake_timeout);
         // A replayed or stale hello is dropped without an answer, before anything behind it moves.
         // Anyone holding this relay's public key can mint fresh hellos, so nothing is remembered
         // until the stream has an active slot, a known pay session and an allowed egress.
-        self.replay.lock().unwrap_or_else(|e| e.into_inner()).check(
-            &view.nonce,
-            view.client_unix_s,
-            now_unix_s(),
-            window,
-        )?;
-
-        let admitted = (|| {
-            if !slot.promote() {
-                return Err(BLIND_STATUS_BUSY);
-            }
-            let meter: SharedMeter = match &self.meter {
-                None => None,
-                Some(factory) => Some(Arc::new(Mutex::new(factory(&view.pay_session).ok_or(BLIND_STATUS_UNPAID)?))),
-            };
-            if !self.policy.allows(&view.egress_addr) {
-                return Err(BLIND_STATUS_REFUSED);
-            }
-            Ok(meter)
-        })();
-        let next = match admitted {
+        lock(&self.replay).check(&view.nonce, view.client_unix_s, now_unix_s(), window)?;
+        let next = match self.admit(&view, slot) {
             Ok(meter) => {
                 // The nonce is taken only now, just before the inner hello moves on. A racing copy
                 // that took it first makes this one a replay, dropped unanswered.
-                self.replay.lock().unwrap_or_else(|e| e.into_inner()).admit(
-                    &view.nonce,
-                    view.client_unix_s,
-                    now_unix_s(),
-                    window,
-                )?;
-                self.open_egress(&view, deadline).map(|egress| (egress, meter))
+                lock(&self.replay).admit(&view.nonce, view.client_unix_s, now_unix_s(), window)?;
+                self.open_egress(&view).await.map(|egress| (egress, meter)).map_err(|_| BLIND_STATUS_UNREACHABLE)
             }
             Err(status) => Err(status),
         };
-        let status = match &next {
-            Ok(_) => BLIND_STATUS_OK,
-            Err(status) => *status,
-        };
+        let status = next.as_ref().err().copied().unwrap_or(BLIND_STATUS_OK);
         let mut reply = [0u8; BLIND_INGRESS_REPLY_LEN];
         reply[0] = status;
         reply[1..].copy_from_slice(&ingress_confirm(&view.secret, status, &hello));
-        deadline.write_all(&mut client, &reply)?;
-        let Ok((egress, meter)) = next else {
-            return Err(BlindStreamError::IngressRefused(status));
-        };
+        client.write_all(&reply).await?;
+        let (egress, meter) = next.map_err(BlindStreamError::IngressRefused)?;
+        Ok((view, egress, meter))
+    }
+}
 
-        set_stream_timeouts(&client, self.policy.idle_timeout)?;
-        set_stream_timeouts(&egress, self.policy.idle_timeout)?;
+impl BlindRelay for BlindIngressRelay {
+    async fn serve_conn(&self, mut client: TokioTcpStream, mut slot: Slot) -> Result<(), BlindStreamError> {
+        let (view, egress, meter) =
+            timeout(self.policy.handshake_timeout, self.handshake(&mut client, &mut slot))
+                .await
+                .map_err(|_| blind_timeout())??;
         let frame_len = frame_wire_len(view.pad_to);
-        let (client_rd, egress_wr) = (client.try_clone()?, egress.try_clone()?);
-        let up_meter = meter.clone();
+        let (client_rd, client_wr) = client.into_split();
+        let (egress_rd, egress_wr) = egress.into_split();
         let up_link = LinkKey::new(subkey(&view.secret, LABEL_LINK_TO_INGRESS), view.rekey_frames);
         let down_link = LinkKey::new(subkey(&view.secret, LABEL_LINK_TO_CLIENT), view.rekey_frames);
-        let up = thread::spawn(move || splice_frames(client_rd, egress_wr, up_meter, frame_len, Some(up_link), None));
-        splice_frames(egress, client, meter, frame_len, None, Some(down_link));
-        let _ = up.join();
+        let activity = Activity::new(self.policy.idle_timeout);
+        // The first error drops the other direction, and with it both sockets.
+        tokio::try_join!(
+            ingress_up(client_rd, egress_wr, &meter, frame_len, up_link, &activity),
+            ingress_down(egress_rd, client_wr, &meter, frame_len, down_link, &activity),
+        )?;
         Ok(())
     }
 }
@@ -2245,7 +2017,7 @@ impl BlindIngressRelay {
 /// client's frames into the plain byte stream the worker speaks. It serves only ingress relays it
 /// pins, each proven by a fresh hybrid challenge.
 pub struct BlindEgressRelay {
-    keypair: Arc<WorkerKeypair>,
+    keypair: WorkerKeypair,
     policy: BlindRelayPolicy,
     pinned_ingress: HashMap<[u8; 32], WorkerPublicKey>,
     meter: Option<BlindMeterFactory>,
@@ -2256,13 +2028,8 @@ impl BlindEgressRelay {
     /// An egress relay pinning no ingress relay yet: it refuses every connection until
     /// [`Self::with_ingress`] pins one.
     pub fn new(keypair: WorkerKeypair, policy: BlindRelayPolicy) -> Self {
-        Self {
-            keypair: Arc::new(keypair),
-            policy,
-            pinned_ingress: HashMap::new(),
-            meter: None,
-            replay: Mutex::new(ReplayCache::new(BLIND_REPLAY_CACHE_CAP)),
-        }
+        let replay = Mutex::new(ReplayCache::new(BLIND_REPLAY_CACHE_CAP, now_unix_s()));
+        Self { keypair, policy, pinned_ingress: HashMap::new(), meter: None, replay }
     }
 
     /// Serve the ingress relay holding the secret key of `ingress_pk`.
@@ -2282,63 +2049,27 @@ impl BlindEgressRelay {
         &self.keypair.public
     }
 
-    /// Accept ingress relays on `listener` until the handle is stopped or dropped.
+    /// Accept ingress relays on `listener`, on a runtime of the relay's own, until the handle is
+    /// stopped or dropped.
     pub fn spawn(self, listener: TcpListener) -> io::Result<BlindRelayHandle> {
         let policy = self.policy.clone();
-        let relay = Arc::new(self);
-        spawn_relay(
-            listener,
-            &policy,
-            Arc::new(move |ingress: TcpStream, slot: &mut SlotGuard| {
-                let _ = relay.serve_in(ingress, slot);
-            }),
-        )
+        BlindRelayHandle::spawn(self, &policy, listener)
     }
 
-    /// Serve one accepted ingress connection to the end of its stream.
-    pub fn serve(&self, ingress: TcpStream) -> Result<(), BlindStreamError> {
-        self.serve_in(ingress, &mut unbounded_slot())
-    }
-
-
-    /// Serve one already accepted tokio ingress connection. This direct form mirrors
-    /// [`Self::serve`] and is unbounded; use [`Self::serve_async`] for the semaphore-bounded accept
-    /// loop.
-    pub async fn serve_connection_async(&self, ingress: TokioTcpStream) -> Result<(), BlindStreamError> {
-        let pending = Arc::new(Semaphore::new(1));
-        let active = Arc::new(Semaphore::new(1));
-        let permit = pending.try_acquire_owned().expect("a single pending permit");
-        self.serve_conn_async(ingress, permit, active).await
-    }
-
-    /// Accept pinned ingress relays on `listener` as tokio tasks until the listener errors or this
-    /// future is cancelled. The pending/active semaphore split is the same fail-closed budget as
-    /// the threaded relay, but no OS thread is spawned per connection or per stream direction.
-    pub async fn serve_async(self, listener: TokioTcpListener) -> io::Result<()> {
-        let pending = Arc::new(Semaphore::new(self.policy.max_pending_handshakes));
-        let active = Arc::new(Semaphore::new(self.policy.max_connections));
-        let relay = Arc::new(self);
-        loop {
-            let (stream, _) = listener.accept().await?;
-            let Ok(permit) = Arc::clone(&pending).try_acquire_owned() else {
-                continue;
-            };
-            let relay = Arc::clone(&relay);
-            let active = Arc::clone(&active);
-            tokio::spawn(async move {
-                let _ = relay.serve_conn_async(stream, permit, active).await;
-            });
-        }
+    /// Accept ingress relays on `listener` as tasks of the caller's runtime until this future is
+    /// dropped.
+    pub async fn serve_async(self, listener: TokioTcpListener) {
+        let slots = Slots::new(&self.policy);
+        accept_loop(Arc::new(self), listener, slots, None).await;
     }
 
     /// Challenge the connecting peer for a pinned ingress key and return the inner hello it passes.
-    /// The caller wraps the complete exchange in `handshake_timeout`.
-    async fn authenticate_ingress_async(
+    async fn authenticate_ingress(
         &self,
         ingress: &mut TokioTcpStream,
     ) -> Result<([u8; 32], Vec<u8>), BlindStreamError> {
         let mut request = [0u8; BLIND_EGRESS_AUTH_REQUEST_LEN];
-        read_exact_deadline(ingress, &mut request, None).await?;
+        ingress.read_exact(&mut request).await?;
         if request[..8] != BLIND_EGRESS_MAGIC {
             return Err(BlindStreamError::HandshakeAuth);
         }
@@ -2346,12 +2077,11 @@ impl BlindEgressRelay {
         ingress_id.copy_from_slice(&request[8..]);
         let ingress_pk = self.pinned_ingress.get(&ingress_id).ok_or(BlindStreamError::IngressUnpinned)?;
         let (challenge, secret) = encapsulate(ingress_pk, ROLE_INGRESS_AUTH)?;
-        write_all_deadline(ingress, &challenge, None).await?;
-        let mut answer = vec![0u8; BLIND_EGRESS_AUTH_MAC_LEN + BLIND_INNER_HELLO_LEN];
-        read_exact_deadline(ingress, &mut answer, None).await?;
-        let inner_hello = answer.split_off(BLIND_EGRESS_AUTH_MAC_LEN);
-        let mut got = [0u8; 32];
-        got.copy_from_slice(&answer);
+        ingress.write_all(&challenge).await?;
+        let mut got = [0u8; BLIND_EGRESS_AUTH_MAC_LEN];
+        ingress.read_exact(&mut got).await?;
+        let mut inner_hello = vec![0u8; BLIND_INNER_HELLO_LEN];
+        ingress.read_exact(&mut inner_hello).await?;
         let want = ingress_auth_mac(&secret, &ingress_id, &challenge, &inner_hello);
         // `blake3::Hash` compares in constant time.
         if blake3::Hash::from(want) != blake3::Hash::from(got) {
@@ -2360,234 +2090,61 @@ impl BlindEgressRelay {
         Ok((ingress_id, inner_hello))
     }
 
-    async fn serve_conn_async(
+    async fn handshake(
         &self,
-        mut ingress: TokioTcpStream,
-        pending: OwnedSemaphorePermit,
-        active: Arc<Semaphore>,
-    ) -> Result<(), BlindStreamError> {
-        let handshake = timeout(self.policy.handshake_timeout, async {
-            let (ingress_id, inner_hello) =
-                match timeout(self.policy.preauth_timeout, self.authenticate_ingress_async(&mut ingress)).await {
-                    Ok(authenticated) => authenticated?,
-                    Err(_) => return Err(blind_timeout().into()),
-                };
-            let active_permit = match active.try_acquire_owned() {
-                Ok(permit) => permit,
-                Err(_) => return Err(BlindStreamError::EgressRefused(BLIND_STATUS_BUSY)),
-            };
-            drop(pending);
-            let meter: SharedMeter = match &self.meter {
-                None => None,
-                Some(factory) => Some(Arc::new(Mutex::new(
-                    factory(&ingress_id).ok_or(BlindStreamError::EgressRefused(BLIND_STATUS_UNPAID))?,
-                ))),
-            };
-            let view = open_inner_hello(&self.keypair, &inner_hello)?;
-            self.replay.lock().unwrap_or_else(|e| e.into_inner()).admit(
-                &view.nonce,
-                view.client_unix_s,
-                now_unix_s(),
-                freshness_window(self.policy.handshake_timeout),
-            )?;
-
-            let mut down_key = FrameKey::new(subkey(&view.secret, LABEL_TO_CLIENT), view.rekey_frames);
-            let worker = if self.policy.allows(&view.worker_addr) {
-                connect_timeout_async(&view.worker_addr, self.policy.handshake_timeout)
-                    .await
-                    .map_err(|_| BLIND_STATUS_UNREACHABLE)
-            } else {
-                Err(BLIND_STATUS_REFUSED)
-            };
-            let worker = match worker {
-                Ok(worker) => worker,
-                Err(status) => {
-                    write_stream_frame_async(&mut ingress, &mut down_key, FLAG_OPEN, &[status], view.pad_to as usize, None)
-                        .await?;
-                    write_stream_frame_async(&mut ingress, &mut down_key, FLAG_FIN, &[], view.pad_to as usize, None).await?;
-                    return Err(BlindStreamError::EgressRefused(status));
-                }
-            };
-            write_stream_frame_async(&mut ingress, &mut down_key, FLAG_OPEN, &[BLIND_STATUS_OK], view.pad_to as usize, None)
-                .await?;
-            Ok::<(EgressView, TokioTcpStream, SharedMeter, OwnedSemaphorePermit, FrameKey), BlindStreamError>(
-                (view, worker, meter, active_permit, down_key),
-            )
-        })
-        .await;
-        let (view, worker, meter, _active_permit, down_key) = match handshake {
-            Ok(Ok(parts)) => parts,
-            Ok(Err(e)) => return Err(e),
-            Err(_) => return Err(blind_timeout().into()),
-        };
-
-        let frame_len = frame_wire_len(view.pad_to);
-        let up_key = FrameKey::new(subkey(&view.secret, LABEL_TO_WORKER), view.rekey_frames);
-        let (ingress_rd, ingress_wr) = ingress.into_split();
-        let (worker_rd, worker_wr) = worker.into_split();
-        let up = egress_client_to_worker_async(
-            ingress_rd,
-            worker_wr,
-            up_key,
-            meter.clone(),
-            frame_len,
-            self.policy.idle_timeout,
-        );
-        let down = egress_worker_to_client_async(
-            worker_rd,
-            ingress_wr,
-            down_key,
-            meter,
-            frame_len,
-            view.pad_to as usize,
-            self.policy.idle_timeout,
-        );
-        drive_bidirectional(up, down).await
-    }
-
-    /// Challenge the connecting peer for a pinned ingress key and return the inner hello it passes,
-    /// all before `deadline`.
-    fn authenticate_ingress(
-        &self,
-        ingress: &mut TcpStream,
-        deadline: HandshakeDeadline,
-    ) -> Result<([u8; 32], Vec<u8>), BlindStreamError> {
-        let mut request = [0u8; BLIND_EGRESS_AUTH_REQUEST_LEN];
-        deadline.read_exact(ingress, &mut request)?;
-        if request[..8] != BLIND_EGRESS_MAGIC {
-            return Err(BlindStreamError::HandshakeAuth);
-        }
-        let mut ingress_id = [0u8; 32];
-        ingress_id.copy_from_slice(&request[8..]);
-        let ingress_pk = self.pinned_ingress.get(&ingress_id).ok_or(BlindStreamError::IngressUnpinned)?;
-        let (challenge, secret) = encapsulate(ingress_pk, ROLE_INGRESS_AUTH)?;
-        deadline.write_all(ingress, &challenge)?;
-        let mut answer = vec![0u8; BLIND_EGRESS_AUTH_MAC_LEN + BLIND_INNER_HELLO_LEN];
-        deadline.read_exact(ingress, &mut answer)?;
-        let inner_hello = answer.split_off(BLIND_EGRESS_AUTH_MAC_LEN);
-        let mut got = [0u8; 32];
-        got.copy_from_slice(&answer);
-        let want = ingress_auth_mac(&secret, &ingress_id, &challenge, &inner_hello);
-        // `blake3::Hash` compares in constant time.
-        if blake3::Hash::from(want) != blake3::Hash::from(got) {
-            return Err(BlindStreamError::IngressUnpinned);
-        }
-        Ok((ingress_id, inner_hello))
-    }
-
-    fn serve_in(&self, mut ingress: TcpStream, slot: &mut SlotGuard) -> Result<(), BlindStreamError> {
-        let _ = ingress.set_nodelay(true);
-        let deadline = HandshakeDeadline::after(self.policy.handshake_timeout);
-        let (ingress_id, inner_hello) =
-            self.authenticate_ingress(&mut ingress, deadline.within(self.policy.preauth_timeout))?;
+        ingress: &mut TokioTcpStream,
+        slot: &mut Slot,
+    ) -> Result<(EgressView, TokioTcpStream, SharedMeter, FrameKey), BlindStreamError> {
+        let (ingress_id, inner_hello) = timeout(self.policy.preauth_timeout, self.authenticate_ingress(ingress))
+            .await
+            .map_err(|_| blind_timeout())??;
         if !slot.promote() {
             return Err(BlindStreamError::EgressRefused(BLIND_STATUS_BUSY));
         }
-        let meter: SharedMeter = match &self.meter {
-            None => None,
-            Some(factory) => Some(Arc::new(Mutex::new(
-                factory(&ingress_id).ok_or(BlindStreamError::EgressRefused(BLIND_STATUS_UNPAID))?,
-            ))),
-        };
+        let meter = open_meter(self.meter.as_ref(), &ingress_id)
+            .ok_or(BlindStreamError::EgressRefused(BLIND_STATUS_UNPAID))?;
         let view = open_inner_hello(&self.keypair, &inner_hello)?;
-        self.replay.lock().unwrap_or_else(|e| e.into_inner()).admit(
+        lock(&self.replay).admit(
             &view.nonce,
             view.client_unix_s,
             now_unix_s(),
             freshness_window(self.policy.handshake_timeout),
         )?;
-        // Nothing more is read from the ingress during the handshake; the opening frame below is
-        // still written under the handshake deadline.
-        deadline.arm(&ingress)?;
-        ingress.set_read_timeout(self.policy.idle_timeout)?;
-
-        let frame_len = frame_wire_len(view.pad_to);
-        let mut down = BlindSendHalf::new(
-            ingress.try_clone()?,
-            subkey(&view.secret, LABEL_TO_CLIENT),
-            view.rekey_frames,
-            view.pad_to,
-            None,
-        );
-        let mut up = BlindRecvHalf::new(
-            ingress,
-            subkey(&view.secret, LABEL_TO_WORKER),
-            view.rekey_frames,
-            view.pad_to,
-            None,
-        );
-
         let worker = if self.policy.allows(&view.worker_addr) {
-            deadline.connect(&view.worker_addr).map_err(|_| BLIND_STATUS_UNREACHABLE)
+            connect_nodelay(&view.worker_addr).await.map_err(|_| BLIND_STATUS_UNREACHABLE)
         } else {
             Err(BLIND_STATUS_REFUSED)
         };
-        let mut worker = match worker {
-            Ok(worker) => worker,
-            Err(status) => {
-                down.send_frame(FLAG_OPEN, &[status])?;
-                down.finish()?;
-                return Err(BlindStreamError::EgressRefused(status));
-            }
-        };
-        down.send_frame(FLAG_OPEN, &[BLIND_STATUS_OK])?;
-        set_stream_timeouts(&down.stream, self.policy.idle_timeout)?;
-        set_stream_timeouts(&worker, self.policy.idle_timeout)?;
-
-        let mut worker_rd = worker.try_clone()?;
-        let down_meter = meter.clone();
-        let chunk_len = view.pad_to as usize - 4;
-        let to_client = thread::spawn(move || {
-            let mut buf = vec![0u8; BLIND_DATA_CHUNK];
-            loop {
-                match worker_rd.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        // Metered before sending, frame for frame as `send` will cut them, so a
-                        // refused meter delivers nothing unbilled.
-                        let frames = n.div_ceil(chunk_len);
-                        if !meter_admits(&down_meter, frames * frame_len) || down.send(&buf[..n]).is_err() {
-                            let _ = worker_rd.shutdown(Shutdown::Both);
-                            let _ = down.stream.shutdown(Shutdown::Both);
-                            return;
-                        }
-                    }
-                }
-            }
-            let _ = down.finish();
-        });
-
-        let result = loop {
-            let before = up.frames_received();
-            let got = up.recv();
-            let frames = (up.frames_received() - before) as usize;
-            if !meter_admits(&meter, frames * frame_len) {
-                break Err(BlindStreamError::EgressRefused(BLIND_STATUS_UNPAID));
-            }
-            match got {
-                Ok(Some(data)) => {
-                    if worker.write_all(&data).is_err() {
-                        break Ok(());
-                    }
-                }
-                Ok(None) => break Ok(()),
-                Err(e) => break Err(e),
-            }
-        };
-        match &result {
-            // The client finished its direction; the worker may still be answering.
-            Ok(()) => {
-                let _ = worker.shutdown(Shutdown::Write);
-            }
-            // A frame that does not verify, a cut stream, or an exhausted meter: nothing more goes
-            // either way.
-            Err(_) => {
-                let _ = worker.shutdown(Shutdown::Both);
-                let _ = up.stream.shutdown(Shutdown::Both);
-            }
+        let status = worker.as_ref().err().copied().unwrap_or(BLIND_STATUS_OK);
+        let mut key = FrameKey::new(subkey(&view.secret, LABEL_TO_CLIENT), view.rekey_frames);
+        let pad_to = view.pad_to as usize;
+        let mut opening = Vec::with_capacity(2 * frame_wire_len(view.pad_to));
+        key.seal(FLAG_OPEN, &[status], pad_to, &mut opening)?;
+        if status != BLIND_STATUS_OK {
+            key.seal(FLAG_FIN, &[], pad_to, &mut opening)?;
         }
-        let _ = to_client.join();
-        result
+        ingress.write_all(&opening).await?;
+        let worker = worker.map_err(BlindStreamError::EgressRefused)?;
+        Ok((view, worker, meter, key))
+    }
+}
+
+impl BlindRelay for BlindEgressRelay {
+    async fn serve_conn(&self, mut ingress: TokioTcpStream, mut slot: Slot) -> Result<(), BlindStreamError> {
+        let (view, worker, meter, down_key) =
+            timeout(self.policy.handshake_timeout, self.handshake(&mut ingress, &mut slot))
+                .await
+                .map_err(|_| blind_timeout())??;
+        let up_key = FrameKey::new(subkey(&view.secret, LABEL_TO_WORKER), view.rekey_frames);
+        let (ingress_rd, ingress_wr) = ingress.into_split();
+        let (worker_rd, worker_wr) = worker.into_split();
+        let activity = Activity::new(self.policy.idle_timeout);
+        // The first error drops the other direction, and with it both sockets.
+        tokio::try_join!(
+            egress_up(ingress_rd, worker_wr, &meter, frame_wire_len(view.pad_to), up_key, &activity),
+            egress_down(worker_rd, ingress_wr, &meter, view.pad_to as usize, down_key, &activity),
+        )?;
+        Ok(())
     }
 }
 
@@ -2595,6 +2152,7 @@ impl BlindEgressRelay {
 mod tests {
     use super::*;
     use crate::hornet::generate_worker_keypair;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     /// A worker that answers every byte with itself until the peer finishes.
     fn spawn_echo_worker() -> (SocketAddr, thread::JoinHandle<Vec<SocketAddr>>) {
@@ -2643,128 +2201,6 @@ mod tests {
 
     fn pattern(len: usize, salt: u8) -> Vec<u8> {
         (0..len).map(|i| (i as u8).wrapping_mul(31).wrapping_add(salt)).collect()
-    }
-
-
-    /// Minimal evented `DRGBLND1` client used to prove that the relay path itself never needs a
-    /// blocking client thread. It speaks exactly the production wire format through the same
-    /// `FrameKey`/`LinkKey` implementations.
-    struct AsyncTestClient {
-        rd: OwnedReadHalf,
-        wr: OwnedWriteHalf,
-        send_key: FrameKey,
-        recv_key: FrameKey,
-        send_link: LinkKey,
-        recv_link: LinkKey,
-        pad_to: usize,
-        frame_len: usize,
-        finished: bool,
-    }
-
-    impl AsyncTestClient {
-        async fn connect(route: &BlindRoute<'_>, cfg: &BlindStreamConfig) -> Result<Self, BlindStreamError> {
-            let hello = build_client_hello(route, cfg)?;
-            let mut stream = connect_timeout_async(route.ingress_addr, cfg.handshake_timeout).await?;
-            write_all_deadline(&mut stream, &hello.wire, Some(cfg.handshake_timeout)).await?;
-            let mut reply = [0u8; BLIND_INGRESS_REPLY_LEN];
-            read_exact_deadline(&mut stream, &mut reply, Some(cfg.handshake_timeout)).await?;
-            let want = ingress_confirm(&hello.ingress_secret, reply[0], &hello.wire);
-            let mut got = [0u8; 32];
-            got.copy_from_slice(&reply[1..]);
-            if blake3::Hash::from(want) != blake3::Hash::from(got) {
-                return Err(BlindStreamError::IngressAuth);
-            }
-            if reply[0] != BLIND_STATUS_OK {
-                return Err(BlindStreamError::IngressRefused(reply[0]));
-            }
-            let (rd, wr) = stream.into_split();
-            let frame_len = frame_wire_len(cfg.pad_to);
-            let mut client = Self {
-                rd,
-                wr,
-                send_key: FrameKey::new(subkey(&hello.egress_secret, LABEL_TO_WORKER), cfg.rekey_frames),
-                recv_key: FrameKey::new(subkey(&hello.egress_secret, LABEL_TO_CLIENT), cfg.rekey_frames),
-                send_link: LinkKey::new(subkey(&hello.ingress_secret, LABEL_LINK_TO_INGRESS), cfg.rekey_frames),
-                recv_link: LinkKey::new(subkey(&hello.ingress_secret, LABEL_LINK_TO_CLIENT), cfg.rekey_frames),
-                pad_to: cfg.pad_to as usize,
-                frame_len,
-                finished: false,
-            };
-            let (flags, status) = client.recv_frame().await?;
-            if flags & FLAG_OPEN == 0 || status.len() != 1 {
-                return Err(BlindStreamError::UnexpectedFrame(flags));
-            }
-            if status[0] != BLIND_STATUS_OK {
-                return Err(BlindStreamError::EgressRefused(status[0]));
-            }
-            Ok(client)
-        }
-
-        async fn send_frame(&mut self, flags: u8, payload: &[u8]) -> Result<(), BlindStreamError> {
-            if self.finished {
-                return Err(BlindStreamError::UnexpectedFrame(flags));
-            }
-            let mut inner = Vec::new();
-            self.send_key.seal(flags, payload, self.pad_to, &mut inner)?;
-            let mut outer = Vec::new();
-            self.send_link.seal(&inner, &mut outer)?;
-            write_all_deadline(&mut self.wr, &outer, Some(Duration::from_secs(10))).await?;
-            Ok(())
-        }
-
-        async fn send(&mut self, data: &[u8]) -> Result<(), BlindStreamError> {
-            for chunk in data.chunks(self.pad_to - 4) {
-                self.send_frame(0, chunk).await?;
-            }
-            Ok(())
-        }
-
-        async fn send_cover(&mut self) -> Result<(), BlindStreamError> {
-            self.send_frame(FLAG_COVER, &[]).await
-        }
-
-        async fn finish(&mut self) -> Result<(), BlindStreamError> {
-            if self.finished {
-                return Ok(());
-            }
-            self.send_frame(FLAG_FIN, &[]).await?;
-            self.finished = true;
-            shutdown_write_deadline(&mut self.wr, Some(Duration::from_secs(10))).await?;
-            Ok(())
-        }
-
-        async fn recv_frame(&mut self) -> Result<(u8, Vec<u8>), BlindStreamError> {
-            let mut frame = read_frame_bytes_async(
-                &mut self.rd,
-                Some(&mut self.recv_link),
-                self.frame_len,
-                Some(Duration::from_secs(10)),
-            )
-            .await?
-            .ok_or_else(|| {
-                BlindStreamError::Io(io::Error::new(io::ErrorKind::UnexpectedEof, "stream ended between frames"))
-            })?;
-            let mut header = [0u8; BLIND_FRAME_HEADER_LEN];
-            header.copy_from_slice(&frame[..BLIND_FRAME_HEADER_LEN]);
-            let mut body = frame.split_off(BLIND_FRAME_HEADER_LEN);
-            let flags = self.recv_key.open(&header, &mut body)?;
-            Ok((flags, body))
-        }
-
-        async fn recv(&mut self) -> Result<Option<Vec<u8>>, BlindStreamError> {
-            loop {
-                let (flags, data) = self.recv_frame().await?;
-                if flags & FLAG_OPEN != 0 {
-                    return Err(BlindStreamError::UnexpectedFrame(flags));
-                }
-                if flags & FLAG_FIN != 0 {
-                    return Ok(None);
-                }
-                if flags & FLAG_COVER == 0 {
-                    return Ok(Some(data));
-                }
-            }
-        }
     }
 
     #[test]
@@ -2868,10 +2304,7 @@ mod tests {
         }
         assert!(matches!(tx.seal(0, &[], 0, &mut Vec::new()), Err(BlindStreamError::InvalidConfig)));
         let open = |rx: &mut FrameKey, frame: &[u8]| {
-            let mut header = [0u8; BLIND_FRAME_HEADER_LEN];
-            header.copy_from_slice(&frame[..BLIND_FRAME_HEADER_LEN]);
-            let mut body = frame[BLIND_FRAME_HEADER_LEN..].to_vec();
-            rx.open(&header, &mut body).map(|_| body)
+            rx.open(&mut frame.to_vec()).map(|(_, data)| data.to_vec())
         };
         assert!(open(&mut rx, &frames[0]).unwrap() == [0u8; 100]);
         // Replay of frame 0 and a skip to frame 2 fail exactly like tampering: no sequence oracle.
@@ -3124,8 +2557,8 @@ mod tests {
         want.extend_from_slice(b"tail");
         assert_eq!(echoed, want);
         assert!(client.send.frames_sent() > 4 && client.recv.frames_received() > 4);
-        assert!(client.send.link.as_ref().unwrap().seq > 4);
-        assert!(client.recv.link.as_ref().unwrap().seq > 4);
+        assert!(client.send.link.seq > 4);
+        assert!(client.recv.link.seq > 4);
         drop(client);
         worker.join().unwrap();
         ci_join.join().unwrap();
@@ -3216,7 +2649,7 @@ mod tests {
 
     #[test]
     fn blind_replay_cache_refuses_repeats_and_stamps_outside_the_window() {
-        let mut cache = ReplayCache::new(2);
+        let mut cache = ReplayCache::new(2, 0);
         let window = freshness_window(Duration::from_secs(10));
         let now = 1_000_000;
         cache.admit(&[1; 32], now, now, window).unwrap();
@@ -3338,7 +2771,7 @@ mod tests {
             let (ingress_addr, egress_addr, worker_addr) =
                 (ingress_addr.to_string(), egress_addr.to_string(), worker_addr.to_string());
             let (ingress_pk, egress_pk) = (ingress_pk.clone(), egress_pk.clone());
-            clients.push(tokio::spawn(async move {
+            clients.push(tokio::task::spawn_blocking(move || {
                 let route = BlindRoute {
                     ingress_addr: &ingress_addr,
                     ingress_pk: &ingress_pk,
@@ -3346,30 +2779,23 @@ mod tests {
                     egress_pk: &egress_pk,
                     worker_addr: &worker_addr,
                 };
-                let cfg = BlindStreamConfig {
-                    rekey_frames: 3,
-                    pad_to: 1024,
-                    handshake_timeout: Duration::from_secs(10),
-                    pay_session: [0u8; 32],
-                };
-                let mut client = AsyncTestClient::connect(&route, &cfg).await.unwrap();
-                let payload = pattern(4096 + 17 * i, (i as u8).wrapping_add(1));
-                client.send(&payload).await.unwrap();
-                client.send_cover().await.unwrap();
-                client.send(b"tail").await.unwrap();
-                client.finish().await.unwrap();
+                let cfg = BlindStreamConfig { rekey_frames: 3, pad_to: 1024, ..BlindStreamConfig::default() };
+                let mut client = BlindStreamClient::connect(&route, &cfg).unwrap();
+                let mut want = pattern(4096 + 17 * i, (i as u8).wrapping_add(1));
+                client.send(&want).unwrap();
+                client.send_cover().unwrap();
+                client.send(b"tail").unwrap();
+                client.finish().unwrap();
+                want.extend_from_slice(b"tail");
                 let mut echoed = Vec::new();
-                while let Some(chunk) = client.recv().await.unwrap() {
+                while let Some(chunk) = client.recv().unwrap() {
                     echoed.extend_from_slice(&chunk);
                 }
-                let mut want = payload;
-                want.extend_from_slice(b"tail");
                 assert_eq!(echoed, want, "stream {i} corrupted");
-                i
             }));
         }
         for client in clients {
-            assert!(client.await.unwrap() < STREAMS);
+            client.await.unwrap();
         }
         assert_eq!(worker.await.unwrap(), STREAMS, "every stream reached the worker exactly once");
         ingress_task.abort();
@@ -3390,32 +2816,30 @@ mod tests {
             let clear_word = ((seq as u64) << 8) | u64::from(flags);
             assert_ne!(read_u64(&out[4..]), clear_word, "sequence and flags travel masked");
             assert_ne!(read_u32(&out) as usize, pad, "length travels masked");
-            let mut header = [0u8; BLIND_FRAME_HEADER_LEN];
-            header.copy_from_slice(&out[..BLIND_FRAME_HEADER_LEN]);
-            let mut body = out[BLIND_FRAME_HEADER_LEN..].to_vec();
-            assert_eq!(rx.open(&header, &mut body).unwrap(), flags);
-            assert_eq!(body, payload);
+            let (got_flags, data) = rx.open(&mut out).unwrap();
+            assert_eq!(got_flags, flags);
+            assert_eq!(data, payload);
         }
     }
 
     #[test]
     fn blind_pending_handshakes_never_hold_authenticated_slots() {
-        let slots = Arc::new(Slots {
-            pending: AtomicUsize::new(0),
-            active: AtomicUsize::new(0),
-            max_pending: 2,
-            max_active: 1,
+        let slots = Slots::new(&BlindRelayPolicy {
+            max_pending_handshakes: 2,
+            max_connections: 1,
+            ..BlindRelayPolicy::default()
         });
-        let mut a = SlotGuard::try_pending(&slots).unwrap();
-        let mut b = SlotGuard::try_pending(&slots).unwrap();
-        assert!(SlotGuard::try_pending(&slots).is_none());
+        let free = |slots: &Slots| (slots.pending.available_permits(), slots.active.available_permits());
+        let mut a = slots.try_pending().unwrap();
+        let mut b = slots.try_pending().unwrap();
+        assert!(slots.try_pending().is_none());
         assert!(a.promote());
-        assert_eq!((slots.pending.load(Ordering::Acquire), slots.active.load(Ordering::Acquire)), (1, 1));
+        assert_eq!(free(&slots), (1, 0));
         assert!(!b.promote(), "the active budget is full");
         drop(b);
-        let c = SlotGuard::try_pending(&slots).unwrap();
+        let c = slots.try_pending().unwrap();
         drop((a, c));
-        assert_eq!((slots.pending.load(Ordering::Acquire), slots.active.load(Ordering::Acquire)), (0, 0));
+        assert_eq!(free(&slots), (2, 1));
     }
 
     /// Send `wire` as a hello on a fresh raw connection and return the ingress status byte, or
@@ -3457,7 +2881,7 @@ mod tests {
         let mut ingress =
             BlindIngressRelay::new(ingress_keypair, BlindRelayPolicy::only([egress.local_addr().to_string()]))
                 .with_meter(paid_session_meter());
-        ingress.replay = Mutex::new(ReplayCache::new(CAP));
+        ingress.replay = Mutex::new(ReplayCache::new(CAP, 0));
         let ingress = ingress.spawn(TcpListener::bind("127.0.0.1:0").unwrap()).unwrap();
         let (ingress_addr, egress_addr, worker_addr) =
             (ingress.local_addr().to_string(), egress.local_addr().to_string(), worker_addr.to_string());
@@ -3499,7 +2923,7 @@ mod tests {
         const CAP: usize = 4;
         let mut ingress = BlindIngressRelay::new(generate_worker_keypair(), BlindRelayPolicy::only(["127.0.0.1:1"]))
             .with_meter(paid_session_meter());
-        ingress.replay = Mutex::new(ReplayCache::new(CAP));
+        ingress.replay = Mutex::new(ReplayCache::new(CAP, 0));
         let ingress_pk = ingress.public_key().clone();
         let listener = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
         let ingress_addr = listener.local_addr().unwrap();
@@ -3537,7 +2961,7 @@ mod tests {
         let window = freshness_window(Duration::from_secs(10));
         let skew = BLIND_MAX_CLOCK_SKEW.as_secs();
         let now = 1_000_000;
-        let mut cache = ReplayCache::new(2);
+        let mut cache = ReplayCache::new(2, 0);
         for i in 0..16u8 {
             cache.check(&[i; 32], now, now, window).unwrap();
         }
@@ -3548,7 +2972,7 @@ mod tests {
         assert!(matches!(cache.admit(&[1; 32], now, now, window), Err(BlindStreamError::Replay)));
 
         // A future-stamped nonce admitted first does not hold back one that expires earlier.
-        let mut cache = ReplayCache::new(2);
+        let mut cache = ReplayCache::new(2, 0);
         cache.admit(&[0xf0; 32], now + skew, now, window).unwrap();
         cache.admit(&[0x0e; 32], now + 1 - window, now, window).unwrap();
         cache.sweep(now + 2);
@@ -3577,6 +3001,17 @@ mod tests {
         (client, server)
     }
 
+    /// Serve one accepted connection to its end.
+    fn serve_one<R: BlindRelay>(relay: &R, conn: TcpStream) -> Result<(), BlindStreamError> {
+        conn.set_nonblocking(true).unwrap();
+        let slot = Slots::new(&BlindRelayPolicy::default()).try_pending().unwrap();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async { relay.serve_conn(TokioTcpStream::from_std(conn).unwrap(), slot).await })
+    }
+
     fn assert_cut_by_deadline(result: Result<(), BlindStreamError>, took: Duration, by: Duration) {
         assert!(
             matches!(&result, Err(BlindStreamError::Io(e)) if e.kind() == io::ErrorKind::TimedOut),
@@ -3599,7 +3034,7 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let dribble = spawn_dribbler(client, policy.preauth_timeout / 2, Arc::clone(&stop));
         let started = Instant::now();
-        let result = ingress.serve(server);
+        let result = serve_one(&ingress, server);
         assert_cut_by_deadline(result, started.elapsed(), policy.preauth_timeout);
         stop.store(true, Ordering::Release);
         dribble.join().unwrap();
@@ -3621,9 +3056,152 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let dribble = spawn_dribbler(client, policy.handshake_timeout / 2, Arc::clone(&stop));
         let started = Instant::now();
-        let result = egress.serve(server);
+        let result = serve_one(&egress, server);
         assert_cut_by_deadline(result, started.elapsed(), policy.handshake_timeout);
         stop.store(true, Ordering::Release);
         dribble.join().unwrap();
+    }
+
+    /// Relays in front of a worker that runs `serve` on its one connection, and a client stream.
+    fn stream_to(
+        serve: impl FnOnce(TcpStream) + Send + 'static,
+        idle_timeout: Option<Duration>,
+        cfg: &BlindStreamConfig,
+    ) -> (Net, BlindStreamClient) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let worker_addr = listener.local_addr().unwrap().to_string();
+        thread::spawn(move || serve(listener.accept().unwrap().0));
+        let ingress_keypair = generate_worker_keypair();
+        let ingress_pk = ingress_keypair.public.clone();
+        let policy = |hop: &str| BlindRelayPolicy { idle_timeout, ..BlindRelayPolicy::only([hop]) };
+        let egress = BlindEgressRelay::new(generate_worker_keypair(), policy(&worker_addr)).with_ingress(ingress_pk.clone());
+        let egress_pk = egress.public_key().clone();
+        let egress = egress.spawn(TcpListener::bind("127.0.0.1:0").unwrap()).unwrap();
+        let egress_addr = egress.local_addr().to_string();
+        let ingress = BlindIngressRelay::new(ingress_keypair, policy(&egress_addr))
+            .spawn(TcpListener::bind("127.0.0.1:0").unwrap())
+            .unwrap();
+        let ingress_addr = ingress.local_addr().to_string();
+        let route = BlindRoute {
+            ingress_addr: &ingress_addr,
+            ingress_pk: &ingress_pk,
+            egress_addr: &egress_addr,
+            egress_pk: &egress_pk,
+            worker_addr: &worker_addr,
+        };
+        let client = BlindStreamClient::connect(&route, cfg).unwrap();
+        (Net { ingress, egress, ingress_pk, egress_pk }, client)
+    }
+
+    #[test]
+    fn a_reply_longer_than_the_idle_timeout_is_not_cut_while_the_client_is_silent() {
+        let idle = Duration::from_millis(400);
+        let reply = |mut conn: TcpStream| {
+            for i in 0..12u8 {
+                conn.write_all(&[i; 100]).unwrap();
+                thread::sleep(Duration::from_millis(100));
+            }
+        };
+        let (_net, mut client) = stream_to(reply, Some(idle), &BlindStreamConfig::default());
+        let mut got = Vec::new();
+        client.read_to_end(&mut got).unwrap();
+        assert_eq!(got.len(), 1200);
+
+        // With nothing moving either way the stream does end, as an error.
+        let (_net, mut client) =
+            stream_to(|conn| { thread::sleep(Duration::from_secs(5)); drop(conn) }, Some(idle), &BlindStreamConfig::default());
+        let started = Instant::now();
+        assert!(client.recv().is_err());
+        assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
+    fn a_worker_that_resets_its_connection_is_not_a_clean_end() {
+        let (_net, mut client) = stream_to(
+            |mut conn| {
+                conn.write_all(b"half a rep").unwrap();
+                // Closing with unread bytes in the receive buffer resets the connection.
+                thread::sleep(Duration::from_millis(300));
+            },
+            None,
+            &BlindStreamConfig::default(),
+        );
+        client.send(b"a request the worker never reads").unwrap();
+        let mut got = Vec::new();
+        assert!(client.read_to_end(&mut got).is_err(), "a cut reply read as a complete one");
+    }
+
+    #[test]
+    fn a_timed_out_receive_can_be_repeated() {
+        let cfg = BlindStreamConfig { pad_to: 64 * 1024, ..BlindStreamConfig::default() };
+        let late = |mut conn: TcpStream| {
+            thread::sleep(Duration::from_millis(300));
+            conn.write_all(b"late").unwrap();
+        };
+        let (_net, mut client) = stream_to(late, None, &cfg);
+        client.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+        let mut timeouts = 0;
+        let got = loop {
+            match client.recv() {
+                Ok(data) => break data,
+                Err(BlindStreamError::Io(e)) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                    timeouts += 1;
+                }
+                Err(e) => panic!("{e}"),
+            }
+        };
+        assert_eq!(got.as_deref(), Some(&b"late"[..]));
+        assert!(timeouts > 0);
+    }
+
+    #[test]
+    fn units_survive_reads_cut_at_every_byte() {
+        let wire = pattern(35, 1);
+        for step in 1..=35 {
+            let mut units = UnitBuf::new(7);
+            let mut got = Vec::new();
+            for piece in wire.chunks(step) {
+                units.spare()[..piece.len()].copy_from_slice(piece);
+                assert!(units.filled(piece.len()).unwrap());
+                while let Some(unit) = units.next_unit() {
+                    got.extend_from_slice(unit);
+                }
+            }
+            assert_eq!(got, wire);
+            assert!(!units.filled(0).unwrap());
+            units.spare()[0] = 1;
+            assert!(units.filled(1).unwrap());
+            assert!(units.next_unit().is_none());
+            assert!(units.filled(0).is_err(), "an end inside a unit");
+        }
+    }
+
+    #[test]
+    fn a_restarted_relay_refuses_hellos_from_before_its_start() {
+        let window = freshness_window(Duration::from_secs(10));
+        let now = 1_000_000;
+        let mut restarted = ReplayCache::new(2, now);
+        assert!(matches!(restarted.admit(&[1; 32], now - 1, now, window), Err(BlindStreamError::Stale)));
+        restarted.admit(&[1; 32], now, now, window).unwrap();
+    }
+
+    #[test]
+    fn stopping_a_relay_closes_its_listener_and_lets_open_streams_finish() {
+        let echo = |mut conn: TcpStream| {
+            let mut buf = [0u8; 64];
+            while let Ok(n @ 1..) = conn.read(&mut buf) {
+                conn.write_all(&buf[..n]).unwrap();
+            }
+        };
+        let (mut net, mut client) = stream_to(echo, None, &BlindStreamConfig::default());
+        net.ingress.stop();
+        net.egress.stop();
+        assert!(TcpStream::connect(net.ingress.local_addr()).is_err());
+        assert_eq!(net.ingress.active_connections(), 1);
+        client.send(b"still here").unwrap();
+        client.finish().unwrap();
+        let mut got = Vec::new();
+        client.read_to_end(&mut got).unwrap();
+        assert_eq!(got, b"still here");
     }
 }

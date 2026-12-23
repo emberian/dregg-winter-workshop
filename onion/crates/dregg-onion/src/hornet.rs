@@ -1,41 +1,38 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `DRGHOR03`: Post-quantum (`ML-KEM-768` + `Decaf448`), active-tagging-immune HORNET onion data plane.
+//! `DRGHOR03`: three-hop onion packets with post-quantum hybrid keys.
 //!
-//! ## Protocol Summary
-//! - **1-RTT Hybrid `ML-KEM-768 + Decaf448` 3-Hop Setup with Epoch Forward Secrecy:**
-//!   Each relay holds epoch-rotated hybrid onion keypairs (`MlKem768DecapsKey` + `Decaf448Scalar`
-//!   for current and previous epoch), an Ed448 `NodeDescriptor` (`ROLE_ONION_RELAY`, binding
-//!   `mlkem768_ek_hash = BLAKE3(mlkem768_ek)`) + `OperatorId`, and two rotating local symmetric
-//!   keys `(SV_e, SV_{e-1})` (`64 B` symmetric state, `0 B` per-flow relay RAM).
-//!   Each hop receives an independent hybrid [`SetupCapsule`] (`1,088 B` FIPS 203 `ML-KEM-768`
-//!   ciphertext + `56 B` ephemeral `Decaf448` public key = `1,144 B`) whose shared key mixes both
-//!   secrets with full transcript binding. Calling [`RelayNode::rotate_sv`] rotates both `SV` and
-//!   the relay's epoch onion KEM/DH keypairs, zeroizing and evicting two-epochs-old secrets so
-//!   harvest-now-decrypt-later quantum adversaries cannot decrypt recorded past setups or ticks.
-//!   Optional Mode A `DRGSTMP2` post-quantum ZK [`EpochPass`] credentials are verified once during
-//!   setup and bound into the sealed forwarding segment's `[t_start, t_end)` tick cap.
-//! - **Active-Tagging-Immune Forward Onion (`AHDR_fwd = 3,648 B`):**
-//!   Three `1,216 B` slots (`1,196 B` per-tick ephemeral FIPS 203 `ML-KEM-768` re-sealed `FS_wire`
-//!   with a `16 B` stateless epoch-rotated symmetric pre-screen cookie MAC gating KEM work,
-//!   wrapping a `76 B` `ChaCha20-Poly1305(SV_i)` `FSHeader` + `16 B` RFC 8439 Poly1305 tag `tau_i`
-//!   + `4 B` authenticated flags). Each hop derives independent forward/backward keys
-//!   `(k_fwd_i, k_bwd_i)`, chains an unlinkable IV `iv_{i+1} = BLAKE3_keyed(k_fwd_i, "IV" || iv_i)[..12]`,
-//!   verifies the `O(1)` symmetric pre-screen cookie before `ML-KEM-768` decapsulation, unwraps its
-//!   ephemeral `FS_wire` (IND-CCA2 / MLWE-indistinguishable on every link and tick with `0 B`
-//!   per-flow relay state), deduplicates on per-tick PRF tokens, and appends backward-precomputed
-//!   deterministic padding. Any 1-bit tamper in header, flags, or payload is rejected at the next
-//!   honest hop before burning the slot's per-tick deduplication entry.
-//! - **End-to-End Hybrid PQ Worker Payload Encryption:**
-//!   - Session key establishment uses hybrid `ML-KEM-768 + Decaf448`
-//!     ([`encapsulate_worker_session_key`] / [`decapsulate_worker_session_key`]) with `28 B`
-//!     per-cell symmetric AEAD overhead ([`WORKER_E2E_OVERHEAD`]).
-//!   - Stateless multi-client anonymous sealed boxes ([`seal_worker_payload_anonymous`] /
-//!     [`open_worker_payload_anonymous`]) encapsulate under hybrid `ML-KEM-768 + Decaf448`
-//!     (`1,088 + 56 + 16 = 1,160 B`, [`WORKER_SEALED_OVERHEAD`]).
-//! - **Return Onion (`SURB-AHDR = 3,648 B`, [`SurbEnvelope`] = `3,692 B`):**
-//!   Three `1,216 B` slots (`1,196 B` ephemeral `ML-KEM-768` re-sealed `FS_wire^{bwd}` with `16 B`
-//!   pre-screen cookie MAC + `16 B` header MAC `beta_i` + `4 B` flags) carrying an end-to-end
-//!   `ChaCha20-Poly1305` sealed worker reply back through `R_3 -> R_2 -> R_1 -> Client`.
+//! **Setup.** The client encapsulates one hybrid `ML-KEM-768 + Decaf448` key to each relay
+//! ([`SetupCapsule`]) and sends it the circuit's cohort, tick range and neighbours, optionally with
+//! an [`EpochPass`]. The relay answers with two forwarding segments, one per direction: the hop key
+//! and routing data sealed under the relay's own symmetric key `SV`. The client keeps the segments
+//! and presents them again in each packet.
+//!
+//! **What a relay keeps.** `SV` and its onion keypair for the current and previous epoch, and a
+//! bounded table ([`PREAUTH_TABLE_CAP`]) with one row per live circuit: the pre-screen cookie, both
+//! sealed segments, and the ids the circuit's packets carry in the indexed ticks. A row expires with
+//! its epoch, after [`PREAUTH_MAX_STRIKES`] bad packets, or when idle in a full table.
+//! [`RelayNode::rotate_sv`] replaces `SV` and the keypair and erases those two epochs old, after
+//! which recorded setups and packets of that epoch cannot be opened with the relay's keys. A relay
+//! on a network must have a tick clock ([`RelayNode::attach_tick_clock`]): without one, each packet
+//! claiming a new tick makes the relay recompute the ids of every circuit in the table.
+//!
+//! **Forward packets** ([`ForwardPacket`]). `tick(8) || cohort(4) || iv(12) || three slots ||
+//! payload`. A slot is the hop's segment re-encrypted to the relay's ML-KEM key for this packet
+//! (so packets of one circuit share no bytes), behind an 8-byte per-tick circuit id and an 8-byte
+//! MAC that gate the KEM work, then a Poly1305 tag and flags. The tag covers all later slots and the
+//! payload, so a relay rejects anything altered by the hop before it. A relay admits one packet per
+//! circuit, direction and tick; a rejected packet does not use up that admission.
+//!
+//! **Return packets** ([`SurbEnvelope`]). The client builds the return header in advance and sends
+//! it to the worker with a reply key. Each relay checks a header MAC and a POLYVAL tag of the
+//! payload before it removes its layer.
+//!
+//! **Compact packets** ([`CompactForwardPacket`], [`AffineSurbEnvelope`]). The same route with a
+//! 16-byte per-tick label in place of the re-encrypted segment; the relay takes the segment from
+//! its table and does no KEM work. Hiding of the label across ticks rests on the cookie alone.
+//!
+//! **Worker payloads** are encrypted end to end, under a session key
+//! ([`encapsulate_worker_session_key`]) or as sealed boxes ([`seal_worker_payload_anonymous`]).
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
@@ -414,13 +411,12 @@ impl TickDedupSet {
 }
 
 // ============================================================================
-// Relay State (0 B Per-Flow RAM; Rotating Epoch SV + ML-KEM-768 + Decaf448)
+// Relay state
 // ============================================================================
 
-/// A HORNET relay holding epoch-rotated post-quantum hybrid (`ML-KEM-768` + `Decaf448`) onion
-/// keypairs, an authenticated `dregg-id` `NodeDescriptor` (`ROLE_ONION_RELAY`, binding
-/// `mlkem768_ek_hash`) + `OperatorId`, and rotating local symmetric keys `(sv_current, sv_prev)`
-/// (`64 B` symmetric state, `0 B` per-flow RAM).
+/// One relay: its onion keypairs and symmetric keys for the current and previous epoch, its signed
+/// `NodeDescriptor`, and its circuit table. Clones share the table and the counters but not the
+/// keys, so rotate a relay before cloning it, never one clone alone.
 #[derive(Clone)]
 pub struct RelayNode {
     pub id: u32,
@@ -1231,11 +1227,6 @@ impl RelayNode {
         );
     }
 
-    /// Total local symmetric key bytes retained across all flows (`64 B`).
-    pub const fn symmetric_state_bytes() -> usize {
-        64
-    }
-
     #[inline]
     fn fs_aad(&self, dir: u8) -> [u8; 16] {
         let mut aad = [0u8; 16];
@@ -1505,6 +1496,10 @@ impl RelayNode {
             });
         }
         if let Some(v) = verifier {
+            // A pass is spent for good, so not on a circuit the table has no room for.
+            if !self.preauth.lock().unwrap_or_else(|e| e.into_inner()).make_room(cur_tick) {
+                return Err(HornetError::PreauthTableFull);
+            }
             let pass = EpochPass::from_bytes(&pt[SETUP_META_LEN..])?;
             v.verify_and_spend_epoch_pass(&pass, meta.t_end - meta.t_start)?;
         }
@@ -1624,7 +1619,7 @@ impl RelayNode {
         pkt: &mut ForwardPacket,
         tick_seen: &mut TickDedupSet,
     ) -> Result<u32, HornetError> {
-        let mut work = Vec::with_capacity((FWD_AHDR_LEN - FWD_SLOT_LEN) + pkt.payload.len());
+        let mut work = Vec::new();
         self.process_forward_scratch(pkt, tick_seen, &mut work)
     }
 
@@ -1664,7 +1659,6 @@ impl RelayNode {
             .map(|(next_hop, token, _)| (next_hop, token))
     }
 
-    #[inline]
     pub(crate) fn process_forward_scratch_inner(
         &self,
         pkt: &mut ForwardPacket,
@@ -1672,75 +1666,63 @@ impl RelayNode {
         work: &mut Vec<u8>,
         pay_session: Option<&mut [u8; 32]>,
     ) -> Result<(u32, [u8; 16], RelayCircuitTag), HornetError> {
+        pkt.write_wire(work);
+        let out = self.forward_hop(work, tick_seen, pay_session)?;
+        read_wire_back(work, &mut pkt.iv, &mut pkt.ahdr, &mut pkt.payload);
+        Ok(out)
+    }
+
+    /// Process one hop of a [`ForwardPacket`] on its wire bytes, in place: nothing is allocated,
+    /// and only the header moves. On an error the bytes are unchanged. Returns the next hop.
+    pub fn process_forward_wire(&self, wire: &mut [u8], tick_seen: &mut TickDedupSet) -> Result<u32, HornetError> {
+        self.forward_hop(wire, Some(tick_seen), None).map(|(next_hop, _, _)| next_hop)
+    }
+
+    /// The forward hop: open this relay's segment, authenticate and decrypt everything behind it,
+    /// shift the header by one slot and fill the freed one with pseudorandom padding.
+    pub(crate) fn forward_hop(
+        &self,
+        wire: &mut [u8],
+        tick_seen: Option<&mut TickDedupSet>,
+        pay_session: Option<&mut [u8; 32]>,
+    ) -> Result<(u32, [u8; 16], RelayCircuitTag), HornetError> {
+        if wire.len() < FWD_WIRE_HDR_LEN {
+            return Err(HornetError::TruncatedWirePacket { have: wire.len(), min: FWD_WIRE_HDR_LEN });
+        }
         let _ = self.advance_tick_from_clock();
-        let (fs, circuit) = self.open_fs_wire(
-            &pkt.ahdr[..FS_WIRE_LEN],
-            0,
-            pkt.tick_id,
-            pkt.cohort_id,
-            &pkt.iv,
-        )?;
-        if pkt.cohort_id != fs.cohort_id {
-            return Err(HornetError::CohortMismatch {
-                have: pkt.cohort_id,
-                want: fs.cohort_id,
-            });
-        }
-        if pkt.tick_id < fs.t_start as u64 || pkt.tick_id >= fs.t_end as u64 {
-            return Err(HornetError::TickOutOfRange {
-                tick: pkt.tick_id,
-                t_start: fs.t_start,
-                t_end: fs.t_end,
-            });
-        }
-        let tick_token = derive_tick_slot_token(&fs.k_i, 0, pkt.tick_id);
-        if let Some(seen) = tick_seen.as_deref() {
-            if seen.contains(&tick_token) {
-                return Err(HornetError::DuplicateSlotInTick);
-            }
-        }
+        let (tick_id, cohort_id, iv) = wire_prefix(wire);
+        let (head, sealed) = wire.split_at_mut(WIRE_PREFIX_LEN + FWD_SLOT_LEN);
+        let slot = &head[WIRE_PREFIX_LEN..];
+        let (fs, circuit) = self.open_fs_wire(&slot[..FS_WIRE_LEN], 0, tick_id, cohort_id, &iv)?;
+        let tick_token = fs.check(tick_id, cohort_id, 0, tick_seen.as_deref())?;
 
-        let mut tag_bytes = [0u8; 16];
-        tag_bytes.copy_from_slice(&pkt.ahdr[FS_WIRE_LEN..FS_WIRE_LEN + 16]);
         let mut flags = [0u8; 4];
-        flags.copy_from_slice(&pkt.ahdr[FS_WIRE_LEN + 16..FWD_SLOT_LEN]);
-        let nonce = fwd_nonce(pkt.tick_id, &pkt.iv);
-        let aad = packet_aad(0, pkt.tick_id, pkt.cohort_id, flags);
-
-        let rest_len = FWD_AHDR_LEN - FWD_SLOT_LEN;
-        work.clear();
-        work.extend_from_slice(&pkt.ahdr[FWD_SLOT_LEN..]);
-        work.extend_from_slice(&pkt.payload);
-
-        let cipher = ChaCha20Poly1305::new((&fs.k_i).into());
-        cipher
+        flags.copy_from_slice(&slot[FS_WIRE_LEN + 16..]);
+        ChaCha20Poly1305::new((&fs.k_i).into())
             .decrypt_in_place_detached(
-                Nonce::from_slice(&nonce),
-                &aad,
-                work,
-                Tag::from_slice(&tag_bytes),
+                Nonce::from_slice(&fwd_nonce(tick_id, &iv)),
+                &packet_aad(0, tick_id, cohort_id, flags),
+                sealed,
+                Tag::from_slice(&slot[FS_WIRE_LEN..FS_WIRE_LEN + 16]),
             )
             .map_err(|_| HornetError::ActiveTaggingRejected)?;
 
         if let Some(seen) = tick_seen {
-            if !seen.insert(&tick_token) {
-                return Err(HornetError::DuplicateSlotInTick);
-            }
+            // Not seen by `check` above, and nothing else holds the set.
+            seen.insert(&tick_token);
         }
-
         if self.tick_clock.is_none() {
-            let _ = self.advance_tick(pkt.tick_id);
+            let _ = self.advance_tick(tick_id);
         }
-
-        let pad = prg_pad_fwd(&fs.k_i, pkt.tick_id, &pkt.iv);
-        pkt.ahdr[..rest_len].copy_from_slice(&work[..rest_len]);
-        pkt.ahdr[rest_len..].copy_from_slice(&pad);
-        pkt.payload.copy_from_slice(&work[rest_len..]);
-        pkt.iv = derive_next_iv(&fs.k_i, &pkt.iv);
+        shift_wire_header::<FWD_SLOT_LEN>(
+            wire,
+            FWD_AHDR_LEN,
+            &prg_pad_fwd(&fs.k_i, tick_id, &iv),
+            &derive_next_iv(&fs.k_i, &iv),
+        );
         if let Some(out) = pay_session {
             *out = derive_relay_pay_session(&fs.k_i);
         }
-
         Ok((fs.next_hop_id, tick_token, circuit))
     }
 
@@ -1775,31 +1757,9 @@ impl RelayNode {
             pkt.cohort_id,
             &pkt.iv,
         )?;
-        if pkt.cohort_id != fs.cohort_id {
-            return Err(HornetError::CohortMismatch {
-                have: pkt.cohort_id,
-                want: fs.cohort_id,
-            });
-        }
-        if pkt.tick_id < fs.t_start as u64 || pkt.tick_id >= fs.t_end as u64 {
-            return Err(HornetError::TickOutOfRange {
-                tick: pkt.tick_id,
-                t_start: fs.t_start,
-                t_end: fs.t_end,
-            });
-        }
-        let tick_token = derive_tick_slot_token(&fs.k_i, 1, pkt.tick_id);
-        if let Some(seen) = tick_seen.as_deref() {
-            if seen.contains(&tick_token) {
-                return Err(HornetError::DuplicateSlotInTick);
-            }
-        }
+        let tick_token = fs.check(pkt.tick_id, pkt.cohort_id, 1, tick_seen.as_deref())?;
         let want = bwd_header_mac(&fs.k_i, pkt.tick_id, &pkt.iv, &pkt.ahdr[FS_WIRE_LEN + BWD_MAC_LEN..]);
-        let mut diff = 0u8;
-        for (a, b) in want.iter().zip(&pkt.ahdr[FS_WIRE_LEN..FS_WIRE_LEN + BWD_MAC_LEN]) {
-            diff |= a ^ b;
-        }
-        if diff != 0 {
+        if !tags_equal_ct(&want, &pkt.ahdr[FS_WIRE_LEN..FS_WIRE_LEN + BWD_MAC_LEN]) {
             return Err(HornetError::ActiveTaggingRejected);
         }
         let auth = open_bwd_hop_auth(
@@ -1850,7 +1810,7 @@ impl RelayNode {
         pkt: &mut CompactForwardPacket,
         tick_seen: &mut TickDedupSet,
     ) -> Result<u32, HornetError> {
-        let mut work = Vec::with_capacity((COMPACT_FWD_AHDR_LEN - COMPACT_FWD_SLOT_LEN) + pkt.payload.len());
+        let mut work = Vec::new();
         self.process_compact_forward_scratch(pkt, Some(tick_seen), &mut work)
             .map(|(next_hop, _, _)| next_hop)
     }
@@ -1861,74 +1821,71 @@ impl RelayNode {
         tick_seen: Option<&mut TickDedupSet>,
         work: &mut Vec<u8>,
     ) -> Result<(u32, [u8; 16], RelayCircuitTag), HornetError> {
+        pkt.write_wire(work);
+        let out = self.compact_forward_hop(work, tick_seen)?;
+        read_wire_back(work, &mut pkt.iv, &mut pkt.ahdr, &mut pkt.payload);
+        Ok(out)
+    }
+
+    /// [`Self::process_forward_wire`] for a [`CompactForwardPacket`].
+    pub fn process_compact_forward_wire(
+        &self,
+        wire: &mut [u8],
+        tick_seen: &mut TickDedupSet,
+    ) -> Result<u32, HornetError> {
+        self.compact_forward_hop(wire, Some(tick_seen)).map(|(next_hop, _, _)| next_hop)
+    }
+
+    fn compact_forward_hop(
+        &self,
+        wire: &mut [u8],
+        tick_seen: Option<&mut TickDedupSet>,
+    ) -> Result<(u32, [u8; 16], RelayCircuitTag), HornetError> {
+        if wire.len() < COMPACT_FWD_WIRE_HDR_LEN {
+            return Err(HornetError::TruncatedWirePacket { have: wire.len(), min: COMPACT_FWD_WIRE_HDR_LEN });
+        }
         let _ = self.advance_tick_from_clock();
+        let (tick_id, cohort_id, iv) = wire_prefix(wire);
+        let (head, sealed) = wire.split_at_mut(WIRE_PREFIX_LEN + COMPACT_FWD_SLOT_LEN);
+        let slot = &head[WIRE_PREFIX_LEN..];
         let mut label = [0u8; COMPACT_LABEL_LEN];
-        label.copy_from_slice(&pkt.ahdr[..COMPACT_LABEL_LEN]);
-        let (fs, circuit_tag, setup_transcript) = self.open_compact_label(&label, 0, pkt.tick_id)?;
-        if pkt.cohort_id != fs.cohort_id {
-            return Err(HornetError::CohortMismatch {
-                have: pkt.cohort_id,
-                want: fs.cohort_id,
-            });
-        }
-        if pkt.tick_id < fs.t_start as u64 || pkt.tick_id >= fs.t_end as u64 {
-            return Err(HornetError::TickOutOfRange {
-                tick: pkt.tick_id,
-                t_start: fs.t_start,
-                t_end: fs.t_end,
-            });
-        }
-        let tick_token = derive_tick_slot_token(&fs.k_i, 0, pkt.tick_id);
-        if let Some(seen) = tick_seen.as_deref() {
-            if seen.contains(&tick_token) {
-                return Err(HornetError::DuplicateSlotInTick);
-            }
-        }
+        label.copy_from_slice(&slot[..COMPACT_LABEL_LEN]);
+        let (fs, circuit_tag, setup_transcript) = self.open_compact_label(&label, 0, tick_id)?;
+        let tick_token = fs.check(tick_id, cohort_id, 0, tick_seen.as_deref())?;
 
-        let mut tag_bytes = [0u8; 16];
-        tag_bytes.copy_from_slice(&pkt.ahdr[COMPACT_LABEL_LEN..COMPACT_LABEL_LEN + 16]);
         let mut flags = [0u8; 4];
-        flags.copy_from_slice(&pkt.ahdr[COMPACT_LABEL_LEN + 16..COMPACT_FWD_SLOT_LEN]);
+        flags.copy_from_slice(&slot[COMPACT_LABEL_LEN + 16..]);
         let k_cf = compact_fwd_hop_key(&fs.k_i, &setup_transcript);
-        let nonce = fwd_nonce(pkt.tick_id, &pkt.iv);
-        let aad = compact_fwd_aad(pkt.tick_id, pkt.cohort_id, flags, &label);
-
-        let rest_len = COMPACT_FWD_AHDR_LEN - COMPACT_FWD_SLOT_LEN;
-        work.clear();
-        work.extend_from_slice(&pkt.ahdr[COMPACT_FWD_SLOT_LEN..]);
-        work.extend_from_slice(&pkt.payload);
-
-        let cipher = ChaCha20Poly1305::new((&*k_cf).into());
-        cipher
+        ChaCha20Poly1305::new((&*k_cf).into())
             .decrypt_in_place_detached(
-                Nonce::from_slice(&nonce),
-                &aad,
-                work,
-                Tag::from_slice(&tag_bytes),
+                Nonce::from_slice(&fwd_nonce(tick_id, &iv)),
+                &compact_fwd_aad(tick_id, cohort_id, flags, &label),
+                sealed,
+                Tag::from_slice(&slot[COMPACT_LABEL_LEN..COMPACT_LABEL_LEN + 16]),
             )
             .map_err(|_| HornetError::ActiveTaggingRejected)?;
 
         if let Some(seen) = tick_seen {
-            if !seen.insert(&tick_token) {
-                return Err(HornetError::DuplicateSlotInTick);
-            }
+            seen.insert(&tick_token);
         }
-        let tick_now = self.current_tick();
-        self.preauth
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .touch_used(&circuit_tag, pkt.tick_id, tick_now);
+        self.record_compact_use(&circuit_tag, tick_id);
+        shift_wire_header::<COMPACT_FWD_SLOT_LEN>(
+            wire,
+            COMPACT_FWD_AHDR_LEN,
+            &prg_pad_compact_fwd(&k_cf, tick_id, &iv),
+            &derive_next_iv(&fs.k_i, &iv),
+        );
+        Ok((fs.next_hop_id, tick_token, RelayCircuitTag(circuit_tag)))
+    }
+
+    /// Count an authenticated compact packet and keep its circuit from being evicted as idle.
+    fn record_compact_use(&self, circuit_tag: &[u8; 16], tick_id: u64) {
+        let now = self.current_tick();
+        self.preauth.lock().unwrap_or_else(|e| e.into_inner()).touch_used(circuit_tag, tick_id, now);
         self.compact_label_lookups.fetch_add(1, Ordering::Relaxed);
         if self.tick_clock.is_none() {
-            let _ = self.advance_tick(pkt.tick_id);
+            let _ = self.advance_tick(tick_id);
         }
-
-        let pad = prg_pad_compact_fwd(&k_cf, pkt.tick_id, &pkt.iv);
-        pkt.ahdr[..rest_len].copy_from_slice(&work[..rest_len]);
-        pkt.ahdr[rest_len..].copy_from_slice(&pad);
-        pkt.payload.copy_from_slice(&work[rest_len..]);
-        pkt.iv = derive_next_iv(&fs.k_i, &pkt.iv);
-        Ok((fs.next_hop_id, tick_token, RelayCircuitTag(circuit_tag)))
     }
 
     /// Process one hop of an affine-compiled `POLYVAL` return packet (`108 B` 1-MAC / `156 B` 2-MAC
@@ -1971,25 +1928,7 @@ impl RelayNode {
         let mut label = [0u8; COMPACT_LABEL_LEN];
         label.copy_from_slice(&pkt.header_slots[..COMPACT_LABEL_LEN]);
         let (fs, circuit_tag, setup_transcript) = self.open_compact_label(&label, 1, pkt.tick_id)?;
-        if pkt.cohort_id != fs.cohort_id {
-            return Err(HornetError::CohortMismatch {
-                have: pkt.cohort_id,
-                want: fs.cohort_id,
-            });
-        }
-        if pkt.tick_id < fs.t_start as u64 || pkt.tick_id >= fs.t_end as u64 {
-            return Err(HornetError::TickOutOfRange {
-                tick: pkt.tick_id,
-                t_start: fs.t_start,
-                t_end: fs.t_end,
-            });
-        }
-        let tick_token = derive_tick_slot_token(&fs.k_i, 1, pkt.tick_id);
-        if let Some(seen) = tick_seen.as_deref() {
-            if seen.contains(&tick_token) {
-                return Err(HornetError::DuplicateSlotInTick);
-            }
-        }
+        let tick_token = fs.check(pkt.tick_id, pkt.cohort_id, 1, tick_seen.as_deref())?;
 
         let hop = derive_affine_bwd_hop(
             &fs.k_i,
@@ -2028,15 +1967,7 @@ impl RelayNode {
                 return Err(HornetError::DuplicateSlotInTick);
             }
         }
-        let tick_now = self.current_tick();
-        self.preauth
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .touch_used(&circuit_tag, pkt.tick_id, tick_now);
-        self.compact_label_lookups.fetch_add(1, Ordering::Relaxed);
-        if self.tick_clock.is_none() {
-            let _ = self.advance_tick(pkt.tick_id);
-        }
+        self.record_compact_use(&circuit_tag, pkt.tick_id);
 
         // Shift off hop i's slot, XOR the two remaining slots and payload with the per-hop stream,
         // and append this hop's derived dummy slot before the payload.
@@ -2082,7 +2013,6 @@ impl NestedSetupHopOutput {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct RelayCircuitTag([u8; 16]);
 
-#[derive(Clone, Debug)]
 struct FsPlain {
     k_i: [u8; 32],
     cohort_id: u32,
@@ -2098,6 +2028,28 @@ impl Drop for FsPlain {
 }
 
 impl FsPlain {
+    /// Check a packet's cohort and tick against this segment, and that its circuit has sent no
+    /// packet in direction `dir` this tick; returns the token that records it.
+    fn check(
+        &self,
+        tick_id: u64,
+        cohort_id: u32,
+        dir: u8,
+        tick_seen: Option<&TickDedupSet>,
+    ) -> Result<[u8; 16], HornetError> {
+        if cohort_id != self.cohort_id {
+            return Err(HornetError::CohortMismatch { have: cohort_id, want: self.cohort_id });
+        }
+        if tick_id < u64::from(self.t_start) || tick_id >= u64::from(self.t_end) {
+            return Err(HornetError::TickOutOfRange { tick: tick_id, t_start: self.t_start, t_end: self.t_end });
+        }
+        let token = derive_tick_slot_token(&self.k_i, dir, tick_id);
+        if tick_seen.is_some_and(|seen| seen.contains(&token)) {
+            return Err(HornetError::DuplicateSlotInTick);
+        }
+        Ok(token)
+    }
+
     fn encode(&self) -> [u8; FS_PT_LEN] {
         let mut b = [0u8; FS_PT_LEN];
         b[0..32].copy_from_slice(&self.k_i);
@@ -2156,6 +2108,47 @@ impl SetupMeta {
     }
 }
 
+/// Bytes before the header of a forward packet: `tick_id(8) || cohort_id(4) || iv(12)`.
+const WIRE_PREFIX_LEN: usize = 8 + 4 + 12;
+
+/// The prefix of a forward packet at least [`WIRE_PREFIX_LEN`] long.
+fn wire_prefix(wire: &[u8]) -> (u64, u32, [u8; 12]) {
+    let mut tick = [0u8; 8];
+    let mut cohort = [0u8; 4];
+    let mut iv = [0u8; 12];
+    tick.copy_from_slice(&wire[..8]);
+    cohort.copy_from_slice(&wire[8..12]);
+    iv.copy_from_slice(&wire[12..24]);
+    (u64::from_le_bytes(tick), u32::from_le_bytes(cohort), iv)
+}
+
+/// Drop the first `S`-byte slot of a forward packet's `ahdr_len`-byte header, put `pad` in the
+/// last one, and replace the iv.
+fn shift_wire_header<const S: usize>(wire: &mut [u8], ahdr_len: usize, pad: &[u8; S], iv: &[u8; 12]) {
+    let end = WIRE_PREFIX_LEN + ahdr_len;
+    wire.copy_within(WIRE_PREFIX_LEN + S..end, WIRE_PREFIX_LEN);
+    wire[end - S..end].copy_from_slice(pad);
+    wire[12..24].copy_from_slice(iv);
+}
+
+fn write_forward_wire(out: &mut Vec<u8>, tick_id: u64, cohort_id: u32, iv: &[u8; 12], ahdr: &[u8], payload: &[u8]) {
+    out.clear();
+    out.reserve(WIRE_PREFIX_LEN + ahdr.len() + payload.len());
+    out.extend_from_slice(&tick_id.to_le_bytes());
+    out.extend_from_slice(&cohort_id.to_le_bytes());
+    out.extend_from_slice(iv);
+    out.extend_from_slice(ahdr);
+    out.extend_from_slice(payload);
+}
+
+/// Copy the fields a hop changes back from the wire form.
+fn read_wire_back(wire: &[u8], iv: &mut [u8; 12], ahdr: &mut [u8], payload: &mut [u8]) {
+    iv.copy_from_slice(&wire[12..24]);
+    let (header, body) = wire[WIRE_PREFIX_LEN..].split_at(ahdr.len());
+    ahdr.copy_from_slice(header);
+    payload.copy_from_slice(body);
+}
+
 /// Forward onion packet (`3,672 B` header + fixed-size cell payload).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ForwardPacket {
@@ -2168,13 +2161,14 @@ pub struct ForwardPacket {
 
 impl ForwardPacket {
     pub fn to_wire(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(FWD_WIRE_HDR_LEN + self.payload.len());
-        out.extend_from_slice(&self.tick_id.to_le_bytes());
-        out.extend_from_slice(&self.cohort_id.to_le_bytes());
-        out.extend_from_slice(&self.iv);
-        out.extend_from_slice(&self.ahdr);
-        out.extend_from_slice(&self.payload);
+        let mut out = Vec::new();
+        self.write_wire(&mut out);
         out
+    }
+
+    /// Replace the contents of `out` with this packet's wire bytes.
+    pub fn write_wire(&self, out: &mut Vec<u8>) {
+        write_forward_wire(out, self.tick_id, self.cohort_id, &self.iv, &self.ahdr, &self.payload);
     }
 
     pub fn from_wire(buf: &[u8]) -> Result<Self, HornetError> {
@@ -2336,12 +2330,19 @@ impl BackwardPacket {
 /// own backward AHDR slot.
 ///
 /// Single use: the end-to-end nonce is fixed by `(tick_id, iv_2)`, so sealing consumes `self`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SurbEnvelope {
     pub ahdr_bwd: [u8; BWD_AHDR_LEN],
     pub iv_2: [u8; 12],
     pub reply_key: [u8; 32],
     reply_payload_len: u64,
+}
+
+/// Without the keys.
+impl fmt::Debug for SurbEnvelope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SurbEnvelope").finish_non_exhaustive()
+    }
 }
 
 impl Drop for SurbEnvelope {
@@ -2533,13 +2534,14 @@ pub struct CompactForwardPacket {
 
 impl CompactForwardPacket {
     pub fn to_wire(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(COMPACT_FWD_WIRE_HDR_LEN + self.payload.len());
-        out.extend_from_slice(&self.tick_id.to_le_bytes());
-        out.extend_from_slice(&self.cohort_id.to_le_bytes());
-        out.extend_from_slice(&self.iv);
-        out.extend_from_slice(&self.ahdr);
-        out.extend_from_slice(&self.payload);
+        let mut out = Vec::new();
+        self.write_wire(&mut out);
         out
+    }
+
+    /// Replace the contents of `out` with this packet's wire bytes.
+    pub fn write_wire(&self, out: &mut Vec<u8>) {
+        write_forward_wire(out, self.tick_id, self.cohort_id, &self.iv, &self.ahdr, &self.payload);
     }
 
     pub fn from_wire(buf: &[u8]) -> Result<Self, HornetError> {
@@ -2629,10 +2631,17 @@ impl AffineBackwardPacket {
 
 /// One compiled `GF(2^128)` affine `POLYVAL` evaluation key `(h_i, v_i)` given to the worker:
 /// `T_i = v_i ^ P_{h_i}(E_i(X, T_{i+1}, ..., T_2))`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AffineEvalKey {
     pub h_key: [u8; 16],
     pub v_const: [u8; 16],
+}
+
+/// Without the keys.
+impl fmt::Debug for AffineEvalKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AffineEvalKey").finish_non_exhaustive()
+    }
 }
 
 impl Drop for AffineEvalKey {
@@ -2646,13 +2655,20 @@ impl Drop for AffineEvalKey {
 ///
 /// Single use: consuming `self` in [`Self::try_seal_reply`] prevents evaluation-key reuse, and the
 /// E2E payload uses a 128-bit synthetic-IV (SIV) AEAD so crash-replay cannot induce a two-time pad.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AffineSurbEnvelope {
     mode: AffineSurbMode,
     pub cohort_id: u32,
     pub initial_labels: [[u8; COMPACT_LABEL_LEN]; HOPS],
     eval_keys: Vec<AffineEvalKey>,
     pub reply_key: [u8; 32],
+}
+
+/// Without the keys.
+impl fmt::Debug for AffineSurbEnvelope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AffineSurbEnvelope").finish_non_exhaustive()
+    }
 }
 
 impl Drop for AffineSurbEnvelope {

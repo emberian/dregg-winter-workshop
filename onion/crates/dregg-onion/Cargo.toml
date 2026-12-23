@@ -1,6 +1,6 @@
 [package]
 name = "dregg-onion"
-description = "DRGHOR03 post-quantum ML-KEM-768 + Decaf448 HORNET onion data plane, DRGCONV01 sticky-cohort conveyor scheduler, DRGSTMP2 post-quantum ZK-Merkle bandwidth stamps, and DRGRPAY1 per-hop PayWord relay metering"
+description = "Post-quantum relayed transport: two-relay streams, three-hop onion cells with cover traffic, erasure coding, anonymous passes and per-relay payment"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
