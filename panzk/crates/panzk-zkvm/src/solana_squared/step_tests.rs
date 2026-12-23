@@ -294,6 +294,17 @@ fn the_program_refuses() {
     let mut other = good.clone();
     other.legs[0].commitment = r(5);
     assert_eq!(run(&other), refused);
+    // The same with the one-time key that did sign beside it: the account has that key, and the signature does not open to it.
+    let once = |t: &Transaction| {
+        let mut b = Batch::new(INST, &from);
+        b.transaction(t).unwrap();
+        let at = b.tape[item_at(&b, 8) + 35] as usize;
+        (b, at)
+    };
+    let ((b, at), (mut false_, there)) = (once(&good), once(&other));
+    assert_ne!(false_.far[there], b.far[at]);
+    false_.far[there] = b.far[at];
+    assert!(matches!(false_.run(), Err(StepError::Refused)));
     let mut stolen = good.clone();
     stolen.legs[0].auth = stolen.legs[1].auth.clone();
     assert_eq!(run(&stolen), refused);

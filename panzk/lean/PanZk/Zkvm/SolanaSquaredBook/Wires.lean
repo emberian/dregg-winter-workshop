@@ -55,11 +55,17 @@ def readD (p : W .u64) : SemM DW := do
 
 def allocD (x : DW) : SemM (W .hashPtr) := hashAllocW x.a x.b x.c x.d
 
+/-- One test of the four words together: a test and its trap are five words of a lane, an `or` is one. -/
 def sameD (x y : DW) : SemM Unit := do
-  requireEqW x.a y.a
-  requireEqW x.b y.b
-  requireEqW x.c y.c
-  requireEqW x.d y.d
+  let a ← xorW x.a y.a
+  let b ← xorW x.b y.b
+  let c ← xorW x.c y.c
+  let d ← xorW x.d y.d
+  let e ← a ||w b
+  let f ← c ||w d
+  let o ← e ||w f
+  let z ← constW 0#64
+  requireEqW o z
 
 def muxD (c : W .mask) (x y : DW) : SemM DW := do
   let a ← muxW c x.a y.a
@@ -107,18 +113,32 @@ theorem allocD_bwp {x : DW} (hx : x.Lt n) :
 
 theorem sameD_bwp {x y : DW} (hx : x.Lt n) (hy : y.Lt n) :
     SemBWP mem sponge CallOk V g gVal n es (sameD x y) (fun _ n' _ => n ≤ n' ∧ (gVal = true → x.v V = y.v V)) := by
+  obtain ⟨_, _, _, _⟩ := hx
+  obtain ⟨_, _, _, _⟩ := hy
   unfold sameD
-  refine (SemBWP.of_semWP (wp_requireEqW hx.a hy.a)).step ?_
-  intro _ n₁ _ l₁ ⟨_, _, h₁⟩
-  refine (SemBWP.of_semWP (wp_requireEqW (Nat.lt_of_lt_of_le hx.b l₁) (Nat.lt_of_lt_of_le hy.b l₁))).step ?_
-  intro _ n₂ _ l₂ ⟨_, _, h₂⟩
-  have l₂ := Nat.le_trans l₁ l₂
-  refine (SemBWP.of_semWP (wp_requireEqW (Nat.lt_of_lt_of_le hx.c l₂) (Nat.lt_of_lt_of_le hy.c l₂))).step ?_
-  intro _ n₃ _ l₃ ⟨_, _, h₃⟩
-  have l₃ := Nat.le_trans l₂ l₃
-  refine (SemBWP.of_semWP (wp_requireEqW (Nat.lt_of_lt_of_le hx.d l₃) (Nat.lt_of_lt_of_le hy.d l₃))).weaken ?_
-  intro _ n₄ _ l₄ ⟨_, _, h₄⟩
-  exact ⟨Nat.le_trans l₃ l₄, fun t => Dg.ext (h₁ t) (h₂ t) (h₃ t) (h₄ t)⟩
+  refine (SemBWP.of_semWP (wp_xorW (by omega) (by omega))).step ?_
+  intro a _ _ _ ⟨_, _, _, ha⟩
+  refine (SemBWP.of_semWP (wp_xorW (by omega) (by omega))).step ?_
+  intro b _ _ _ ⟨_, _, _, hb⟩
+  refine (SemBWP.of_semWP (wp_xorW (by omega) (by omega))).step ?_
+  intro c _ _ _ ⟨_, _, _, hc⟩
+  refine (SemBWP.of_semWP (wp_xorW (by omega) (by omega))).step ?_
+  intro d _ _ _ ⟨_, _, _, hd⟩
+  refine (SemBWP.of_semWP (wp_orW (by omega) (by omega))).step ?_
+  intro e _ _ _ ⟨_, _, _, he⟩
+  refine (SemBWP.of_semWP (wp_orW (by omega) (by omega))).step ?_
+  intro f _ _ _ ⟨_, _, _, hf⟩
+  refine (SemBWP.of_semWP (wp_orW (by omega) (by omega))).step ?_
+  intro o _ _ _ ⟨_, _, _, ho⟩
+  refine (SemBWP.of_semWP (wp_constW _)).step ?_
+  intro z _ _ _ ⟨_, _, _, hz⟩
+  refine (SemBWP.of_semWP (wp_requireEqW (by omega) (by omega))).weaken ?_
+  intro _ _ _ _ ⟨_, _, h⟩
+  refine ⟨by omega, fun t => ?_⟩
+  have h := h t
+  rw [ho, he, hf, hz, ha, hb, hc, hd, BitVec.or_eq_zero_iff, BitVec.or_eq_zero_iff, BitVec.or_eq_zero_iff] at h
+  obtain ⟨⟨h₁, h₂⟩, h₃, h₄⟩ := h
+  exact Dg.ext (BitVec.xor_eq_zero_iff.1 h₁) (BitVec.xor_eq_zero_iff.1 h₂) (BitVec.xor_eq_zero_iff.1 h₃) (BitVec.xor_eq_zero_iff.1 h₄)
 
 theorem muxD_bwp {c : W .mask} {x y : DW} (hc : c.id < n) (hx : x.Lt n) (hy : y.Lt n) :
     SemBWP mem sponge CallOk V g gVal n es (muxD c x y) (fun o n' _ => n ≤ n' ∧ o.Lt n' ∧

@@ -1,13 +1,13 @@
 # name absorbed squeeze_blocks calls pending squeeze_pos(-1: absorbing) claims export_start: the transcript position at the start of each run, then after the last run (end), where the opening resumes (opening_start) and after the opening (close)
-regions 543 0 33 15 -1 11 0
-arena_link 1805 181 221 3 -1 23 1320
-keccak 4456 345 501 2 -1 3 4080
-hash_link 8502 684 936 3 -1 19 4440
-exec_link 10754 828 1194 6 -1 9 6720
-exec_link 11767 909 1299 8 -1 3 7800
-exec_link 12270 966 1365 6 -1 21 8160
-adjacent_link 16124 1140 1715 10 -1 2 10680
-wiring 16686 1229 1804 3 -1 2 10920
-end 16957 1257 1838 3 -1 0 11160
-opening_start 17408 1286 1885 0 -1 0 11276
-close 19362 1316 2022 0 -1 0 11276
+regions 538 0 33 10 -1 11 0
+arena_link 1794 180 219 3 -1 23 1276
+keccak 4403 342 495 2 -1 3 3944
+hash_link 8449 681 930 3 -1 19 4292
+exec_link 10701 826 1189 6 -1 7 6496
+exec_link 11450 892 1274 2 -1 3 7308
+exec_link 11935 948 1338 6 -1 21 7656
+adjacent_link 15789 1122 1688 10 -1 2 10092
+wiring 16345 1210 1776 3 -1 2 10324
+end 16616 1238 1810 3 -1 0 10556
+opening_start 17061 1267 1857 0 -1 0 10672
+close 19015 1297 1994 0 -1 0 10672

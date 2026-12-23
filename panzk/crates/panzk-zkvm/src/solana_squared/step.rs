@@ -183,6 +183,16 @@ pub struct Signature {
     pub path: Vec<Root>,
 }
 
+impl Signature {
+    /// Lean `openKey`: the one-time key that the pairs open to on the bits of `m`.
+    fn one_time_key(&self, m: &Root) -> Root {
+        (0..256).zip(&self.pairs).fold(ZERO, |acc, (i, (x, y))| {
+            let x = h(*x, ZERO);
+            if bit(m, i) { h(h(acc, *y), x) } else { h(h(acc, x), *y) }
+        })
+    }
+}
+
 fn bit(m: &Root, i: usize) -> bool {
     m[i / 64] >> (i % 64) & 1 == 1
 }
@@ -235,11 +245,7 @@ pub fn sig_ok(vk: &Root, nonce: u64, m: &Root, s: &Signature) -> bool {
     if s.pairs.len() != 256 || s.path.len() != KEY_DEPTH || nonce >> KEY_DEPTH != 0 {
         return false;
     }
-    let key = s.pairs.iter().enumerate().fold(ZERO, |acc, (i, (x, y))| {
-        let x = h(*x, ZERO);
-        if bit(m, i) { h(h(acc, *y), x) } else { h(h(acc, x), *y) }
-    });
-    s.path.iter().enumerate().fold(key, |v, (l, sib)| if nonce >> l & 1 == 1 { h(*sib, v) } else { h(v, *sib) }) == *vk
+    s.path.iter().enumerate().fold(s.one_time_key(m), |v, (l, sib)| if nonce >> l & 1 == 1 { h(*sib, v) } else { h(v, *sib) }) == *vk
 }
 
 // --- Records ---
@@ -904,7 +910,7 @@ impl Batch {
                     self.far(sibs);
                     self.far(s.pairs.iter().flat_map(|(x, y)| [*x, *y]));
                     self.far(s.path.iter().copied());
-                    self.tape.push(0);
+                    self.far([s.one_time_key(&claim.digest(&self.inst).ok_or(StepError::Shape("an account"))?)]);
                 }
                 Auth::Claimed => {
                     self.tape.push(0);

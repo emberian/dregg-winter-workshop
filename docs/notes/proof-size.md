@@ -156,7 +156,28 @@ key. That is 257 lanes and 771 permutations a signature.
 | The signature in the arena, 2,048 words | 0.13M |
 | **Total** | **5.1M** |
 
-The lane of the leg it signs is 393 words, 25,152 bits. Three things multiply:
+### The lane of a bit is 92 words
+
+Later the same day. The table above has it at 138, of which 46 were not about the bit. Every lane held what only the last one needs: a call that
+climbs from the one-time key to the account's key, the read of its answer, and the words carried for it. The leg makes that climb now, once, from a
+one-time key its tape names, and the signature's region checks that the pairs open to that key. And a comparison of two digests was four tests of a
+word with a trap each, 20 words; it is one test of the four differences together, 8 words, in every region that compares digests. Keys, signatures
+and the public words are as they were, and so are the three permutations of a lane: the climb was a call and never a part of it.
+
+Both columns are of one tree and one machine, eight threads, the times the middle of three runs taken in turn:
+
+| Room | Words of `ssq_sig` in the table | All segments | Table | Proof | Prover's instructions | Proved in |
+|---|---|---|---|---|---|---|
+| `small` | 6.8M to 4.5M bits | 18.7M to 16.2M | `2^25` to `2^24` | 194,424 B to 182,880 B | 42.4G to 26.6G | 0.49 s to 0.32 s, 0.73 GB to 0.40 GB |
+| `large` | 70.4M to 46.9M | 189.4M to 162.9M | `2^28` | 240,368 B to 238,176 B | 305.8G to 305.1G | 4.05 s to 3.82 s |
+| `open` | 70.4M to 46.9M | 198.0M to 171.4M | `2^28` | 293,952 B to 292,328 B | 306.3G to 305.2G | |
+| `claims` | 34.1M to 22.7M | 114.9M to 102.0M | `2^27` | 325,656 B to 322,000 B | 60.4G to 59.2G | |
+| `huge` | 288.3M to 192.2M | 777.7M to 669.0M | `2^30` | 312,280 B to 310,752 B | 371.7G to 368.3G | |
+
+A room gains when its table passes under a power of two, and `small` did. `large` would have to lose 28.6M bits more, and 92.4M of what it has are
+Keccak states: what follows is where they go.
+
+The lane of the leg it signs was 393 words and is 421, 26,944 bits. Three things multiply:
 
 * **Both whole states of a permutation.** A call has eight words in and four out, 768 bits; the table holds 3,200. The other 17 words of the input
   state are constants a verifier evaluates itself, and a GKR whose first claim is on the four digest words needs no more of the output. That takes
@@ -167,7 +188,7 @@ The lane of the leg it signs is 393 words, 25,152 bits. Three things multiply:
 * **The scheme.** `dsig-agg`'s leanXMSS walks 68 chain steps a layer (`CHAIN_HASHES`), about 92 permutations with its leaf and a path of 16
   (*estimate*, from its constants), against 771. It hashes to 16 bytes where the ledger's digests are 32, so the comparison is of shape, not of level.
 
-The first two leave the lanes as they are: a signature is 2.8M bits and this room `2^27`. A signature of chains has a third of the lanes as well, under a
+The first two leave the lanes as they are: a signature is about 2M bits and this room `2^27`. A signature of chains has a third of the lanes as well, under a
 million bits, and the room is `2^26` (*estimate*): the prover's time and memory fall with the table, a room of today's size holds four times the
 transactions, and the proof loses two levels of every path and two rounds of every sum-check, about 10 KB. The Keccak run also loses the sum-check
 that today shows the 17 constant words are the constants.

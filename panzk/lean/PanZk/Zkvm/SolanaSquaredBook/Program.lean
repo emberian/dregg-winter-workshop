@@ -455,9 +455,9 @@ def cw : CW where
 def Climbs (idx : Nat) (n : Nat) (v w r r' : Dg) : Prop :=
   ∃ sibs : List Dg, sibs.length = n ∧ Path H Q sibs idx v r ∧ Path H Q sibs idx w r'
 
-/-- `n` pairs of a signature left, on the message `m` from `acc`. -/
-def SigLeft (n : Nat) (m acc vk : Dg) (i : Nat) : Prop :=
-  ∃ ps path, ps.length = n ∧ path.length = keyDepth ∧ Path H Q path i (openKey H ps m acc) vk
+/-- `n` pairs of a signature left, on the message `m` from `acc`: they open to the one-time key `key`. -/
+def SigLeft (n : Nat) (m acc key : Dg) : Prop :=
+  ∃ ps : List (Dg × Dg), ps.length = n ∧ openKey H ps m acc = key
 
 /-! ## The programs -/
 
@@ -566,21 +566,19 @@ def climbProg : SemM (W .u64) := do
     consAllocW x.fromHashPtr y.fromHashPtr)
   muxW more r (⟨e.id⟩ : W .u64)
 
-/-- `2`: one lane a bit of the message; carried are the message left, the key so far, the account's key, the nonce and the
-siblings of the one-time key. -/
+/-- `2`: one lane a bit of the message; carried are the message left, the one-time key so far, and the whole one. That the account's key
+has it is the caller's to check, once: what the last lane alone needs is in every lane. -/
 def sigProg : SemM (W .u64) := do
   let p ← arg0W
   let n ← arg1W
   let m : DW := dwAt 2
   let acc : DW := dwAt 6
-  let vk : DW := dwAt 10
-  let i ← carryInW 12
-  let sib ← carryInW 13
+  let key : DW := dwAt 10
   let zero ← constW 0#64
   let one ← constW 1#64
   let two ← constW 2#64
   let more ← neZeroW n
-  let r ← withGuard more (do
+  let _ ← withGuard more (do
     let x ← readD p
     let q ← addKW p 2#64
     let y ← readD q
@@ -602,12 +600,10 @@ def sigProg : SemM (W .u64) := do
     let md ← shrW m.d 1
     let p' ← addKW p 4#64
     let n' ← n -w one
-    callNextW two p' n' ([ma, mb, mc, md] ++ a₂.wires ++ vk.wires ++ [i, sib]))
+    callNextW two p' n' ([ma, mb, mc, md] ++ a₂.wires ++ key.wires))
   let last ← ~w more
-  let _ ← withGuard last (do
-    let x ← climbM sib i (BitVec.ofNat 64 keyDepth) acc acc
-    sameD x.1 vk)
-  muxW more r zero
+  let _ ← withGuard last (sameD acc key)
+  pure zero
 
 /-- `3`: the last root, and the digests. -/
 def haltProg : SemM (W .u64) := do
@@ -820,7 +816,7 @@ def writeProg : SemM (W .u64) := do
   jumpM q { c with acc, nm, ev, fn, fa := f₂.1, fv := f₂.2, wr := one }
 
 /-- `8`: the record; the commitment after; `(lamports, asset)`, `(amount, how)`, `(siblings, signature)`, `(siblings of the
-one-time key, _)`. -/
+one-time key, the one-time key)`. -/
 def legProg : SemM (W .u64) := do
   let p ← arg0W
   let c := cw
@@ -840,7 +836,7 @@ def legProg : SemM (W .u64) := do
   let p₉ ← addKW p 16#64
   let (sib, sig) ← consReadW p₉.toConsPtr
   let p₁₀ ← addKW p 17#64
-  let (ksib, _) ← consReadW p₁₀.toConsPtr
+  let (ksib, once) ← consReadW p₁₀.toConsPtr
   let _ ← tagM m.a
   let nonce ← m.b +w one
   let ok ← neZeroW nonce
@@ -860,7 +856,11 @@ def legProg : SemM (W .u64) := do
   let nm ← hashD c.nm k
   let signed ← bit0W how
   let bits ← constW 256#64
-  let _ ← withGuard signed (callW two sig bits (l.wires ++ z.wires ++ vk.wires ++ [m.b, ksib]))
+  let _ ← withGuard signed (do
+    let key ← readD once
+    let _ ← callW two sig bits (l.wires ++ z.wires ++ key.wires)
+    let x ← climbM ksib m.b (BitVec.ofNat 64 keyDepth) key key
+    sameD x.1 vk)
   let not ← ~w signed
   let cl ← withGuard not (hashD c.claims l)
   let claims ← muxD signed c.claims cl
@@ -1240,7 +1240,7 @@ def entryProg : SemM (W .u64) := do
 
 def entrySrc : SemSrc := SemM.regionC 0 "ssq_entry" 1 8 entryProg
 def climbSrc : SemSrc := SemM.regionC 1 "ssq_climb" 1 9 climbProg
-def sigSrc : SemSrc := SemM.regionC 2 "ssq_sig" 1 14 sigProg
+def sigSrc : SemSrc := SemM.regionC 2 "ssq_sig" 1 12 sigProg
 def haltSrc : SemSrc := SemM.regionC 3 "ssq_halt" 1 ncarry haltProg
 def tickSrc : SemSrc := SemM.regionC 4 "ssq_tick" 1 ncarry tickProg
 def depositSrc : SemSrc := SemM.regionC 5 "ssq_deposit" 1 ncarry depositProg
@@ -1278,7 +1278,7 @@ def stepContracts : BookContracts solanaSquaredStepBook
   | 0, mem, _, _, cs, ret => Entry H Q mem (dgAt cs 0) (dgAt cs 4) ret
   | 1, mem, _, n, cs, ret =>
       Climbs H Q (cs.getD 0 0#64).toNat n.toNat (dgAt cs 1) (dgAt cs 5) (recAt mem (mem ret).1) (recAt mem (mem ret).2)
-  | 2, _, _, n, cs, _ => SigLeft H Q n.toNat (dgAt cs 0) (dgAt cs 4) (dgAt cs 8) (cs.getD 12 0#64).toNat
+  | 2, _, _, n, cs, _ => SigLeft H n.toNat (dgAt cs 0) (dgAt cs 4) (dgAt cs 8)
   | k + 3, mem, _, _, cs, ret => Item H Q (k + 3) mem (Cx.of cs) (Ac.of cs) ret
 
 end PanZk.Zkvm.SolanaSquared.Book
