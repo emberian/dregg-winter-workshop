@@ -58,7 +58,7 @@ FLOOR_GB = 10 if FORGE else 30                       # no step starts with less 
 LIGHT_JOBS, LIGHT_S, MERGED_S = 8 if FORGE else 4, 300, 1500      # one gate's limit; of one executable for all its gates
 MEM_SUM = 13 if FORGE else 48                        # GB: the caps of the light runs together; forge has other tenants
 SLICE = "dwwinteg.slice"
-BUILD_MEM, BUILD_JOBS = ("17G", 12) if FORGE else ("48G", 14)
+BUILD_MEM, BUILD_JOBS = ("19G", 9) if FORGE else ("48G", 14)
 SLOW_S = 90                                          # a light gate that took longer leaves the batches
 HEAVY_MEM, HEAVY_S = "48G", 90 * 60
 WIDE_S = 3600                                        # gates of a feature set are built this often
@@ -712,7 +712,7 @@ def build(src, commit, gates, d, crates, ws, last):
         what = man if man != "Cargo.toml" else one or f"{len(crates)} crates"
         want = {tuple(t) for g in gs for t in g["targets"]}
         pick = [one] if one else sorted(crates) if man == "Cargo.toml" else []
-        said, secs, peak = {}, 0, 0
+        said, secs, peak, jobs = {}, 0, 0, BUILD_JOBS if man == "Cargo.toml" else 4
         for k in range(12):
             sel = [x for c in pick for x in ("-p", c)] if man == "Cargo.toml" else ["--manifest-path", man]
             sel += ["--lib"] if any(t[0] == "lib" for t in want) else []
@@ -721,9 +721,9 @@ def build(src, commit, gates, d, crates, ws, last):
             doing("batch", f"building {what}{' with ' + feat if feat else ''} at {commit[:9]}{f', again without {len(said)} that failed' if said else ''}")
             quick = "" if man != "Cargo.toml" else "".join(f" --config profile.test.package.{c}.opt-level=1" for c in QUICK if c in ws.member)
             cmd = f"cargo test{quick} --locked --no-run --timings --message-format=json-render-diagnostics " + " ".join(map(shlex.quote, sel)) + f" > {lg}.json"
-            rc, s, pk, _ = step("batch", "build", cmd, lg, BUILD_MEM, 2 * 3600, src,
+            rc, s, pk, killed = step("batch", "build", cmd, lg, BUILD_MEM, 2 * 3600, src,
                                 BUILD_ENV | {"CARGO_TARGET_DIR": str(GATE / ("target" if man == "Cargo.toml" else "target-standalone"))},
-                                "integ-build" if man == "Cargo.toml" else "integ-build2", BUILD_JOBS if man == "Cargo.toml" else 4, weight=400)
+                                "integ-build" if man == "Cargo.toml" else "integ-build2", jobs, weight=400)
             secs, peak = secs + s, max(peak, pk)
             if not Path(f"{lg}.json").exists():
                 raise RuntimeError("cargo did not start: " + lg.read_text(errors="replace")[-300:])
@@ -739,6 +739,9 @@ def build(src, commit, gates, d, crates, ws, last):
                         exe[(e["package_id"], feat, kind, e["target"]["name"])] = e["executable"]
             if rc == 0:
                 break
+            if killed and jobs > 2:           # out of memory: what was compiled stays, the rest with fewer at once
+                jobs //= 2
+                continue
             text = lg.read_text(errors="replace")
             blocks = [b.strip() for b in re.split(r"\n(?=error|warning)", "\n" + text) if b.strip().startswith("error")]
             blocks = [b for b in blocks if "could not compile" not in b.split("\n")[0]]
