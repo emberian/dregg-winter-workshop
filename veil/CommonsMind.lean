@@ -7,18 +7,22 @@ public import CommonsMind.MailGasTreasury
 public import CommonsMind.SuccessorDeprecation
 public import CommonsMind.SpineRespondOrSlash
 
-/-! # `CommonsMind` — Unified Adversarial Veil 2.0 Model of the Operatorless Public Agent & Spine-Bridge Protocol
+/-! # An agent nobody operates: the joint model
 
-Re-exports all five dedicated subsystem verification suites (exhaustive `#model_check`, LTL
-`#temporal_check`, symbolic `sat`/`unsat trace`, unbounded `#check_invariants`, and 18 compile-time
-verified `#guard_msgs` attack-mutation counterexamples) and defines the **unified coupled**
-`CommonsMind` transition system combining all six hard protocol mechanics in one joint model:
+A mind whose mail, model access, funds and succession are run by keepers that nobody trusts. This module puts the
+five parts below in one transition system, because their failures interact; each part also has its own module with
+larger bounds:
 
-- **(A) Two-Phase Frontier Seal + Anti-Reroll Cognition + `single_enclave_compromised` Toggle**
-- **(B) Three-Way HTTP Fault Split (`401/403/429`, `5xx`, `400/413/422`) + Poison Quorum + Binary Split**
-- **(C) Mail-Pays-Its-Own-Gas (`mail_gas_escrow`) vs. Self-Scheduled Treasury Wakeups (`floor_reserve`)**
-- **(D) Hibernation on Silence (Never Auto-Downgrade) + `K`-Episode Successor Reaffirmation With Single-Dissent Veto + Bonded Universal-Negative Deprecation Beacon With Canary-Probe `200 OK` Refutation**
-- **(E) Three-Class `Respond-or-Slash` Over `Sheetpan` Spine Tips (`ZkSpineVault` Keyless Settlement)**
+- cognition (`CognitionAntiReroll`): which completion becomes the mind's, when a keeper may retry or peek;
+- provider errors (`HttpFaultBinarySplit`): who pays for a failed call, and how one unanswerable message is isolated;
+- gas (`MailGasTreasury`): senders pay for their mail, the treasury only for wakeups the mind scheduled;
+- succession (`SuccessorDeprecation`): hibernation, a change of model, a claim that the provider is gone;
+- settlement (`SpineRespondOrSlash`): bonded state tips, challenges and payouts.
+
+`#model_check` explores all states of a small instance (here two keepers, two messages and one nonce). Each defense is
+a Boolean of the theory; switching one off gives a violation, whose trace `#guard_msgs` pins. The five part modules
+also prove their invariants for every size with `#check_invariants`, from the assumptions stated above it; the joint
+model is checked only at that small size.
 -/
 
 set_option maxRecDepth 2048
@@ -261,7 +265,7 @@ action ft_notary_quorum_commit {
   phase := cmQuorumCommitted
 }
 
--- (A/B/C) Settle external-mail episode (mail pays its own gas from mail_gas_escrow!)
+-- (A/B/C) Settle external-mail episode (mail pays its own gas from mail_gas_escrow)
 action settle_mail_episode {
   require lifecycle = cmActive
   require (substrate = cmFrontierZkTls ∧ phase = cmQuorumCommitted) ∨
@@ -284,7 +288,7 @@ action settle_mail_episode {
   phase := cmIdle
 }
 
--- (C) SelfScheduledWakeup: ONLY path allowed to spend keyless treasury (preserves floor_reserve!)
+-- (C) SelfScheduledWakeup: only path allowed to spend keyless treasury (preserves floor_reserve)
 action settle_self_wakeup_episode (schedule_next : Bool) {
   require lifecycle = cmActive ∧ phase = cmIdle ∧ self_wakeup_pending ∧ episode_seq < max_episodes
   require treasury ≥ floor_reserve + 1
@@ -443,7 +447,7 @@ action claim_zk_spine_outbox (n : nonce) {
     breached brPaidFraudulent := true
 }
 
--- Master Unified Safety Properties covering ALL 6 protocol mechanics!
+-- Master Unified Safety Properties covering ALL 6 protocol mechanics.
 safety [no_forged_200_accepted] ¬ breached brForged200
 safety [no_precommit_peek] ¬ breached brPrecommitPeek
 safety [no_frontier_grinding] ¬ breached brFrontierGrind
@@ -466,7 +470,7 @@ safety [anti_sybil_self_slash_loss] ¬ breached brSybilFreeSlash
 /-! ### Unified Coupled Exhaustive `#model_check` (Compiled Native Binary)
 
 Exhaustively checks ALL 6 protocol mechanics simultaneously with `single_enclave_compromised := true`
-under multi-vendor split-key (`1 < 2`) + `(2, 3)` deferred-decryption rollback committee! -/
+under multi-vendor split-key (`1 < 2`) + `(2, 3)` deferred-decryption rollback committee. -/
 #model_check { keeper := Fin 2, mail := Fin 2, nonce := Fin 1 } {
   mail_idx := fun m => m.val,
   is_poison := fun m => m.val == 1,
@@ -500,7 +504,7 @@ under multi-vendor split-key (`1 < 2`) + `(2, 3)` deferred-decryption rollback c
 }
 
 -- Unified Toggle Attack: flipping `single_enclave_mode := true` with `single_enclave_compromised := true`
--- immediately breaks `no_forged_200_accepted` in the full coupled protocol!
+-- immediately breaks `no_forged_200_accepted` in the full coupled protocol.
 /--
 error: ❌ Violation: safety_failure (violates: no_forged_200_accepted)
   Theory:

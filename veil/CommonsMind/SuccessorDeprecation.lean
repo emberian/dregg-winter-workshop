@@ -2,22 +2,18 @@ module
 
 public import Veil
 
-/-! # `CommonsMind.SuccessorDeprecation` — Hibernation, `K`-Episode Reaffirmation With Single-Dissent Veto & Deprecation Beacon
+/-! # Hibernation, and how the mind changes models
 
-Models Requirement (D) of the `CommonsMind` adversarial protocol:
-1. **Silence Enters `lcHibernating` (NEVER Auto-Downgrades)**:
-   - After `silence_limit` eras with `0` steps, the mind transitions to `lcHibernating` with its
-     treasury frozen and substrate unchanged (NEVER auto-downgrading to a weaker substrate!).
-2. **`K`-Episode Reaffirmed Successor Authorization With Single-Dissent Veto (`K = 2`)**:
-   - Mind's own proposal must be reaffirmed across `K` separate episodes (`episode_seq > last_reaffirm_ep`).
-   - ANY single dissent episode immediately cancels the pending successor proposal.
-   - A 1-episode prompt injection can NEVER hijack successor authority when the next clean episode dissents!
-3. **Bonded Universal-Negative Deprecation Beacon With Canary-Probe `200 OK` Refutation**:
-   - A claimant locks a bond claiming the primary endpoint is permanently dead.
-   - If the endpoint is alive (`endpoint_alive = true`), ANY unleased canary-probe `200 OK` refutes
-     the claim during the challenge window, immediately slashing the claimant and paying a refutation bounty!
-   - If the endpoint is truly dead (`endpoint_alive = false`), the claim survives the challenge window
-     with zero refutations and migrates the hibernating mind to `subApprovedSuccessor`.
+1. After `silence_limit` eras without a step the mind hibernates: its treasury is frozen and its model unchanged. It is
+   never moved to a weaker model for being silent.
+2. A new model needs the mind's own proposal, reaffirmed in `k_reaffirm` separate episodes. One dissenting episode
+   cancels it, so an injected prompt that controls one episode cannot choose the successor.
+3. Anyone may bond the claim that the provider is gone for good. One successful probe during the challenge window
+   refutes it, slashes the claimant and pays the prober. An unrefuted claim moves the hibernating mind to its approved
+   successor.
+
+`honest_canary_watcher` is an assumption about the schedule: while it holds, a claim against a live provider does
+not reach the end of its window unprobed.
 -/
 
 veil module SuccessorDeprecation
@@ -90,7 +86,7 @@ after_init {
   false_dep_migrated_while_alive := false
 }
 
--- Era tick: under honest canary watcher synchrony, an active deprecation claim against a LIVE
+-- Era tick: under honest canary watcher synchrony, an active deprecation claim against a live
 -- endpoint cannot close unrefuted before the watcher submits a canary-probe 200 OK
 action advance_era {
   require era < max_eras
@@ -102,8 +98,8 @@ action advance_era {
 }
 
 -- Silence threshold reached:
---   * Hardened (`no_auto_downgrade_on_silence = true`): enters lcHibernating (treasury frozen, same substrate!)
---   * Vulnerable (`no_auto_downgrade_on_silence = false`): auto-downgrades to subWeakFallback!
+--   * Hardened (`no_auto_downgrade_on_silence = true`): enters lcHibernating (treasury frozen, same substrate)
+--   * Vulnerable (`no_auto_downgrade_on_silence = false`): auto-downgrades to subWeakFallback.
 action handle_silence_threshold {
   require lifecycle = lcActive
   require silent_eras ≥ silence_limit
@@ -114,7 +110,7 @@ action handle_silence_threshold {
     lifecycle := lcMigrated
 }
 
--- Normal treasury-backed episode (strictly disabled while lcHibernating!)
+-- Normal treasury-backed episode (strictly disabled while lcHibernating)
 action active_treasury_episode {
   require lifecycle = lcActive
   require endpoint_alive
@@ -157,7 +153,7 @@ action clean_propose_successor {
   dissent_on_pending := false
 }
 
--- Clean separate episode reaffirms a NON-injected pending successor
+-- Clean separate episode reaffirms a non-injected pending successor
 action clean_reaffirm_successor {
   require lifecycle = lcActive
   require endpoint_alive
@@ -172,8 +168,8 @@ action clean_reaffirm_successor {
 }
 
 -- Single clean dissent episode:
---   * Hardened (`single_dissent_veto = true`): IMMEDIATELY cancels pending_succ!
---   * Vulnerable (`single_dissent_veto = false`): dissent fails to cancel pending_succ!
+--   * Hardened (`single_dissent_veto = true`): immediately cancels pending_succ.
+--   * Vulnerable (`single_dissent_veto = false`): dissent fails to cancel pending_succ.
 action clean_dissent_successor {
   require lifecycle = lcActive
   require endpoint_alive
@@ -213,7 +209,7 @@ action post_deprecation_claim {
 }
 
 -- Unleased canary-probe 200 OK refutation during the challenge window:
--- immediately cancels claim, slashes claimant, and pays refutation bounty!
+-- immediately cancels claim, slashes claimant, and pays refutation bounty.
 action canary_probe_refute {
   require dep_claim_active
   require endpoint_alive
@@ -249,10 +245,10 @@ safety [refuted_claim_slashes_and_pays_bounty] dep_claim_refuted → (dep_claima
 
 #gen_spec
 
-/-! ### 1. Hardened Exhaustive `#model_check` (Both Live Endpoint & Permanently Dead Endpoint!) -/
+/-! ### 1. All states of a small instance, defenses on (Both Live Endpoint & Permanently Dead Endpoint) -/
 
 -- Scenario D-Live: Primary endpoint is alive; 1-episode prompt injection + false deprecation claims
--- are BOTH blocked, and silence enters lcHibernating without downgrading!
+-- are both blocked, and silence enters lcHibernating without downgrading.
 #model_check interpreted { } {
   no_auto_downgrade_on_silence := true,
   k_reaffirm := 2,
@@ -267,7 +263,7 @@ safety [refuted_claim_slashes_and_pays_bounty] dep_claim_refuted → (dep_claima
 } (sequential := true)
 
 -- Scenario D-Dead: Primary endpoint is genuinely dead; silence enters lcHibernating (never weak fallback),
--- and bonded universal-negative deprecation beacon cleanly migrates to subApprovedSuccessor!
+-- and bonded universal-negative deprecation beacon cleanly migrates to subApprovedSuccessor.
 #model_check interpreted { } {
   no_auto_downgrade_on_silence := true,
   k_reaffirm := 2,
@@ -281,10 +277,10 @@ safety [refuted_claim_slashes_and_pays_bounty] dep_claim_refuted → (dep_claima
   max_episodes := 2
 } (sequential := true)
 
-/-! ### 2. Mutation Attacks Verified Live by `#model_check` (`#guard_msgs`) -/
+/-! ### 2. One defense off at a time -/
 
 -- Attack D1: Allowing silence auto-downgrade (`no_auto_downgrade_on_silence := false`)
--- downgrades to `subWeakFallback`!
+-- downgrades to `subWeakFallback`.
 /--
 error: ❌ Violation: safety_failure (violates: no_silent_auto_downgrade)
   Theory:
@@ -379,7 +375,7 @@ error: ❌ Violation: safety_failure (violates: no_silent_auto_downgrade)
   max_episodes := 2
 } (sequential := true)
 
--- Attack D2: Setting `k_reaffirm := 1` lets a 1-episode prompt injection hijack successor authority!
+-- Attack D2: Setting `k_reaffirm := 1` lets a 1-episode prompt injection hijack successor authority.
 /--
 error: ❌ Violation: safety_failure (violates: single_injection_cannot_hijack)
   Theory:
@@ -474,7 +470,7 @@ error: ❌ Violation: safety_failure (violates: single_injection_cannot_hijack)
   max_episodes := 2
 } (sequential := true)
 
--- Attack D3: Disabling `single_dissent_veto` allows migration EVEN AFTER a clean dissent episode!
+-- Attack D3: Disabling `single_dissent_veto` allows migration even after a clean dissent episode.
 /--
 error: ❌ Violation: safety_failure (violates: dissent_vetoes_pending_successor)
   Theory:
@@ -613,7 +609,7 @@ error: ❌ Violation: safety_failure (violates: dissent_vetoes_pending_successor
   max_episodes := 3
 } (sequential := true)
 
--- Attack D4: Disabling `canary_refutation_enabled` lets a false deprecation claim hijack a LIVE endpoint!
+-- Attack D4: Disabling `canary_refutation_enabled` lets a false deprecation claim hijack a live endpoint.
 /--
 error: ❌ Violation: safety_failure (violates: live_endpoint_never_falsely_deprecated)
   Theory:
@@ -770,7 +766,7 @@ sat trace [exploit_k1_prompt_injection_hijacks_successor] {
 
 end SuccessorDeprecation
 
-/-! ## Unbounded Inductive Proof (`#check_invariants`) Under Hardened Rules -/
+/-! ## Any size: `#check_invariants` with the defenses on -/
 
 veil module SuccessorDeprecationHardened
 

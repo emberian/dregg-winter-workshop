@@ -2,22 +2,19 @@ module
 
 public import Veil
 
-/-! # `CommonsMind.CognitionAntiReroll` — Two-Phase Frontier Seal, Deferred-Decryption zkTLS & `SingleEnclaveCompromised`
+/-! # Which completion becomes the mind's
 
-Models Requirement (A) of the `CommonsMind` adversarial protocol:
-1. **Open-Weights Substrate (`subOpenWeights`)**: Two-phase commit (`ow_seal_inbox_frontier` freezes the
-   inbox batch *before* `ow_reveal_beacon` draws the public beacon), fixing a deterministic completion
-   and defeating frontier-grinding / rerolling keepers.
-2. **Frontier zkTLS Substrate (`subFrontierZkTls`)**: Sealed inbox frontier + ordinary server-side
-   sampling (NOT `temperature: 0` shadow-previewable!) + ticketed `(t, N)` threshold deferred-decryption
-   notary committee (`SATS_0` withheld until `t` notaries commit `(episode_seq, req_digest, resp_digest)`),
-   with lease-bond forfeiture on abandon.
-3. **Explicit `single_enclave_compromised : Bool` Toggle**:
-   - Under a 1-enclave TLS client (`single_enclave_mode = true`), `single_enclave_compromised = true`
-     allows the adversary to forge fake `200 OK` replies (`#model_check` + `sat trace` counterexample!).
-   - Under multi-vendor split-key (`enclave_vendors_compromised < vendor_threshold`) + `(t, N)` rollback
-     committee (`corrupt_notaries < notary_threshold`), EVEN WITH `single_enclave_compromised = true`,
-     forgery and pre-commit peeking are impossible (`#model_check` ✅, `unsat trace` ✅, `#check_invariants` ✅).
+A keeper that dislikes a completion would like to try again, and one that can predict it would like to choose the
+input. Two kinds of model access are covered:
+
+1. Open weights. The inbox is sealed before the public beacon is drawn, and the beacon fixes the completion.
+2. A hosted model over zkTLS. The inbox is sealed, the server samples as usual (a fixed temperature of 0 could be
+   previewed), and a `(t, N)` committee of notaries withholds the decryption key until `t` of them have committed to
+   the request and response digests. A keeper that walks away loses its bond.
+
+`single_enclave_compromised` is left free. With one enclave as the TLS client it lets the adversary forge a reply,
+and the check exhibits that. With the key split across vendors (`enclave_vendors_compromised < vendor_threshold`)
+and fewer than `notary_threshold` corrupt notaries, forging and early reading stay impossible while it is true.
 -/
 
 veil module CognitionAntiReroll
@@ -93,7 +90,7 @@ action ow_seal_inbox_frontier (b : batch) {
   phase := epSealed
 }
 
--- Open-Weights Phase 2: draw public randomness beacon AFTER inbox is sealed
+-- Open-Weights Phase 2: draw public randomness beacon after inbox is sealed
 action ow_reveal_beacon (bv : Bool) {
   require substrate = subOpenWeights
   require phase = epSealed
@@ -141,7 +138,7 @@ action ft_notary_quorum_commit {
   phase := epQuorumCommitted
 }
 
--- Frontier zkTLS Phase 3: deferred decryption releases SATS_0 AFTER quorum commit and settles
+-- Frontier zkTLS Phase 3: deferred decryption releases SATS_0 after quorum commit and settles
 action ft_release_sats0_and_settle {
   require substrate = subFrontierZkTls
   require phase = epQuorumCommitted
@@ -206,11 +203,11 @@ safety [sats0_only_after_quorum_commit] sats0_known → quorum_committed
 
 #gen_spec
 
-/-! ### 1. Hardened Exhaustive `#model_check` (Even With `single_enclave_compromised := true`!)
+/-! ### 1. All states of a small instance, defenses on (Even With `single_enclave_compromised := true`)
 
 With multi-vendor split-key (`1 < 2` vendors compromised) + `(2, 3)` deferred-decryption notary
 committee (`1 < 2` corrupt notaries), ordinary sampling, and 2-phase frontier seal, compromising
-a single enclave CANNOT forge `200 OK`, CANNOT peek pre-commit, and CANNOT grind the frontier. -/
+a single enclave cannot forge `200 OK`, cannot peek pre-commit, and cannot grind the frontier. -/
 #model_check interpreted { keeper := Fin 2, batch := Fin 2 } {
   single_enclave_mode := false,
   single_enclave_compromised := true,
@@ -224,10 +221,10 @@ a single enclave CANNOT forge `200 OK`, CANNOT peek pre-commit, and CANNOT grind
   max_episodes := 2
 } (sequential := true)
 
-/-! ### 2. Mutation Attacks Verified Live by `#model_check` (`#guard_msgs`) -/
+/-! ### 2. One defense off at a time -/
 
 -- Attack A1: 1-enclave TLS client (`single_enclave_mode := true`) + `single_enclave_compromised := true`
--- immediately allows forging fake `200 OK` replies!
+-- immediately allows forging fake `200 OK` replies.
 /--
 error: ❌ Violation: safety_failure (violates: no_forged_200_accepted)
   Theory:
@@ -286,7 +283,7 @@ error: ❌ Violation: safety_failure (violates: no_forged_200_accepted)
   max_episodes := 2
 } (sequential := true)
 
--- Attack A2: Pinning `temperature = 0` (`ordinary_sampling := false`) enables shadow-preview peeking!
+-- Attack A2: Pinning `temperature = 0` (`ordinary_sampling := false`) enables shadow-preview peeking.
 /--
 error: ❌ Violation: safety_failure (violates: no_precommit_peek)
   Theory:
@@ -345,7 +342,7 @@ error: ❌ Violation: safety_failure (violates: no_precommit_peek)
   max_episodes := 2
 } (sequential := true)
 
--- Attack A3: Disabling deferred decryption (`deferred_decryption := false`) enables early SATS_0 peek!
+-- Attack A3: Disabling deferred decryption (`deferred_decryption := false`) enables early SATS_0 peek.
 /--
 error: ❌ Violation: safety_failure (violates: no_precommit_peek, sats0_only_after_quorum_commit)
   Theory:
@@ -419,7 +416,7 @@ error: ❌ Violation: safety_failure (violates: no_precommit_peek, sats0_only_af
   max_episodes := 2
 } (sequential := true)
 
--- Attack A4: Disabling 2-phase seal (`require_seal_before_beacon := false`) enables frontier grinding!
+-- Attack A4: Disabling 2-phase seal (`require_seal_before_beacon := false`) enables frontier grinding.
 /--
 error: ❌ Violation: safety_failure (violates: no_frontier_grinding)
   Theory:
@@ -524,7 +521,7 @@ error: ❌ Violation: safety_failure (violates: no_frontier_grinding)
 } (sequential := true)
 
 -- Attack A5: Compromising >= t rollback notaries (`corrupt_notaries := 2, notary_threshold := 2`)
--- breaks both forgery resistance and deferred decryption!
+-- breaks both forgery resistance and deferred decryption.
 /--
 error: ❌ Violation: safety_failure (violates: no_forged_200_accepted)
   Theory:
@@ -625,7 +622,7 @@ unsat trace [hardened_no_forgery_or_peek_in_6_steps] {
 
 end CognitionAntiReroll
 
-/-! ## Unbounded Inductive Proof (`#check_invariants`) Under Hardened Security Assumptions -/
+/-! ## Any size: `#check_invariants` with the defenses on -/
 
 veil module CognitionAntiRerollHardened
 
@@ -660,7 +657,7 @@ relation bond_forfeited (k : keeper) : Bool
 
 #gen_state
 
--- Hardened theory assumptions (note: single_enclave_compromised is UNCONSTRAINED — may be true!)
+-- Hardened theory assumptions (note: single_enclave_compromised is unconstrained — may be true)
 assumption [multi_vendor_mode] ¬ single_enclave_mode
 assumption [vendor_threshold_holds] enclave_vendors_compromised < vendor_threshold
 assumption [notary_threshold_holds] corrupt_notaries < notary_threshold

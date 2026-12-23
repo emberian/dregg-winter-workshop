@@ -31,7 +31,7 @@
     "dsig-v2/lean/Dsig/Spine/ClaimBatch.lean": "c55734b99ff8091bfa49728e2a0f2c3ed95141e050f35fb2e669471ee6a40a1e",
     "dsig-v2/lean/Dsig/Spine/Tiling.lean": "bdc311c14ae1c0face69bb69eb37f9b5df416537e7736b31dd243b4979e98c8c",
     "dsig-v2/lean/Dsig/Spine/WiringBlocks.lean": "6bcd0cd889ce66ba4715e5df84961bcc3d8a5cf3ce5a5aceabb4665bc8141c48",
-    "hfhss/lean/Hfhss/PreDecryptSketch.lean": "516c55b9987332361e1a028793d9aeb2a07eda36c21d7bf218d512010f9df5dc",
+    "hfhss/lean/Hfhss/PreDecryptSketch.lean": "15f19531c1c71677b57f1f75f836a011f134d3a7f5c59da2527f07689e52ed0d",
     "hfhss/lean/Hfhss/StreamReinsPire.lean": "955a9fdb23b9b77087ef56b7931322daf422d76c122a4a0498e5638e5c14f9bf",
     "hfhss/lean/Hfhss/StreamReinsPireGame.lean": "668d415971c2e87e94be0168bbd1ebf10194be97b98203a67fb3d9f181fa374d",
     "hfhss/lean/Hfhss/ThresholdQuorumPhaseSim.lean": "9fde6ca7b8ca44f438dc2e5451e3a47360abfb4c10179aabea122d4bd6ac72c2",
@@ -44,7 +44,7 @@
     "panzk/lean/PanZk/Zkvm/SemVmFuelDescent.lean": "af795cd168bd9e518c5675e76d7b4b92ad8367f607a0c1eaf34b6b028f63d7ce",
     "panzk/lean/PanZk/Zkvm/SemVmRefine.lean": "8f692284a213c553ab3f91c6524bc44c8118c2a7f7870c6a0316138c2887a072",
     "panzk/lean/PanZk/Zkvm/SemVmRefineCanaries.lean": "1657a838bc8f689b9fe49fc918a1dbca98888c4390d55ec22abfa0bc40015160",
-    "veil/CommonsMind.lean": "5a808e82090e1122218c39051bab60cfae44fd6e513115248033575c382efe74"
+    "veil/CommonsMind.lean": "d81baab89ba91684c741abda22735415deb8cb94388c5db9870a7218cf372ac5"
   },
   "anticheat": {
     "roots": [

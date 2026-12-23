@@ -2,18 +2,14 @@ module
 
 public import Veil
 
-/-! # `CommonsMind.HttpFaultBinarySplit` — Three-Way HTTP Fault Split, Poison-Mail Quorum & Batch Binary-Split
+/-! # Provider errors, and one message the provider will not answer
 
-Models Requirement (B) of the `CommonsMind` adversarial protocol:
-1. **`401 / 403 / 429` (keeper credential fault)**: sealed batch NOT consumed, lease released,
-   faulty lease-holding keeper forfeits lease fee.
-2. **`5xx` (provider transient fault)**: sealed batch NOT consumed, lease released, retryable,
-   ZERO keeper penalty.
-3. **`400 / 413 / 422` (prompt rejection)**: requires pinned `Authorization: Bearer ` header template
-   (so Sybil keepers cannot trigger a fake `400` via malformed headers!). After `m` distinct keepers
-   observe `400` on a batch of size `> 1`, the batch **binary-splits** (`[lo, hi] → [lo, (lo+hi)/2]`)
-   down to singleton items so ONLY the poison message is quarantined as `mRefusedPoison` and honest
-   co-batched messages still execute (`mExecuted`)!
+1. `401 / 403 / 429` is the keeper's fault: the batch stays, the lease ends, the keeper loses its fee.
+2. `5xx` is nobody's fault: the batch stays, the lease ends, no penalty.
+3. `400 / 413 / 422` means the provider rejects the prompt. The authorization header is a fixed template, so a keeper
+   cannot provoke a `400` with a malformed one. When `m` distinct keepers have seen it for a batch of more than one
+   message, the batch is halved (`[lo, hi]` becomes `[lo, (lo + hi) / 2]`); a batch of one is set aside as
+   `mRefusedPoison`. The other messages of the original batch still run.
 -/
 
 veil module HttpFaultBinarySplit
@@ -118,7 +114,7 @@ action http_200_execute {
   obs400_count := 0
 }
 
--- HTTP 401/403/429 (keeper credential fault): inbox NOT consumed, lease released, keeper forfeits fee
+-- HTTP 401/403/429 (keeper credential fault): inbox not consumed, lease released, keeper forfeits fee
 action http_401_403_429_cred_fault {
   require batch_active
   require lease_active
@@ -129,7 +125,7 @@ action http_401_403_429_cred_fault {
   cred_fault_count := cred_fault_count + 1
 }
 
--- HTTP 5xx (provider transient fault): inbox NOT consumed, lease released, ZERO penalty
+-- HTTP 5xx (provider transient fault): inbox not consumed, lease released, zero penalty
 action http_5xx_transient_fault {
   require batch_active
   require lease_active
@@ -151,7 +147,7 @@ action http_400_prompt_reject {
 }
 
 -- Adversary: Sybil malformed Authorization header elicits fake 400 on an honest batch
--- ONLY possible when `pin_auth_header_template` is disabled!
+-- only possible when `pin_auth_header_template` is disabled.
 action adv_sybil_malformed_header_400 {
   require batch_active
   require lease_active
@@ -200,7 +196,7 @@ temporal [poison_isolated_and_honest_executes]
 
 #gen_spec
 
-/-! ### 1. Hardened Exhaustive `#model_check` + LTL `#temporal_check` on Co-Batched `{honest, poison, honest}` -/
+/-! ### 1. All states of a small instance, defenses on + LTL `#temporal_check` on Co-Batched `{honest, poison, honest}` -/
 
 #model_check interpreted { keeper := Fin 2, mail := Fin 3 } {
   mail_idx := fun m => m.val,
@@ -220,10 +216,10 @@ temporal [poison_isolated_and_honest_executes]
   max_fault_events := 1
 }
 
-/-! ### 2. Mutation Attacks Verified Live by `#model_check` (`#guard_msgs`) -/
+/-! ### 2. One defense off at a time -/
 
 -- Attack B1: Disabling binary split (`binary_split_enabled := false`) causes co-batched honest
--- messages (0 and 2) to be censored alongside poison message (1)!
+-- messages (0 and 2) to be censored alongside poison message (1).
 /--
 error: ❌ Violation: safety_failure (violates: no_honest_mail_censored)
   Theory:
@@ -336,7 +332,7 @@ error: ❌ Violation: safety_failure (violates: no_honest_mail_censored)
 } (sequential := true)
 
 -- Attack B2: Unpinning `Authorization: Bearer ` header template (`pin_auth_header_template := false`)
--- lets Sybil keepers elicit fake 400s on an ALL-HONEST inbox and censor honest mail!
+-- lets Sybil keepers elicit fake 400s on an all-honest inbox and censor honest mail.
 /--
 error: ❌ Violation: safety_failure (violates: no_honest_mail_censored)
   Theory:
@@ -533,7 +529,7 @@ sat trace [exploit_unpinned_auth_header_censors_honest] {
 
 end HttpFaultBinarySplit
 
-/-! ## Unbounded Inductive Proof (`#check_invariants`) Under Hardened Configuration -/
+/-! ## Any size: `#check_invariants` with the defenses on -/
 
 veil module HttpFaultBinarySplitHardened
 

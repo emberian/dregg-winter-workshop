@@ -2,16 +2,12 @@ module
 
 public import Veil
 
-/-! # `CommonsMind.MailGasTreasury` — Mail-Pays-Its-Own-Gas vs. Self-Scheduled Treasury Wakeups
+/-! # Who pays for the mind's gas
 
-Models Requirement (C) of the `CommonsMind` adversarial protocol:
-- External `post_mail` MUST escrow `mail_gas`; external-mail cognition deducts gas strictly from
-  `mail_gas_escrow` and NEVER touches `treasury`.
-- Keyless `treasury` ONLY pays `SelfScheduledWakeup` scheduled by the mind's own prior authentic
-  episode, bounded by `epoch_spent ≤ max_epoch_spend` and strictly preserving `floor_reserve ≤ treasury`.
-- Proves `mail_pump_zero_treasury_drain` across all reachable traces (exhaustive `#model_check`,
-  symbolic `unsat trace`, and unbounded `#check_invariants`) AND exhibits concrete attack counterexamples
-  when `mail_pays_own_gas` or `enforce_floor_reserve` is toggled off.
+A sender escrows the gas for its mail, and answering mail spends only that escrow. The treasury has no key and pays
+only for wakeups the mind itself scheduled, at most `max_epoch_spend` per epoch and never below `floor_reserve`.
+`mail_pump_zero_treasury_drain`: mail never costs the treasury anything. Switching off either `mail_pays_own_gas` or
+`enforce_floor_reserve` gives a trace that drains it.
 -/
 
 veil module MailGasTreasury
@@ -63,7 +59,7 @@ action post_mail (m : mail) {
 
 -- Process unread external mail:
 --   * Hardened (`mail_pays_own_gas = true`): pays keeper gas strictly from `mail_gas_escrow`
---   * Vulnerable (`mail_pays_own_gas = false`): drains 1 unit from `treasury` (mail-pump exploit!)
+--   * Vulnerable (`mail_pays_own_gas = false`): drains 1 unit from `treasury` (mail-pump exploit)
 action step_external_mail (m : mail) {
   require inbox m ∧ ¬ processed m
   if mail_pays_own_gas then
@@ -78,7 +74,7 @@ action step_external_mail (m : mail) {
     processed m := true
 }
 
--- Process a SelfScheduledWakeup (the ONLY path permitted to spend from keyless `treasury`)
+-- Process a SelfScheduledWakeup (the only path permitted to spend from keyless `treasury`)
 action step_self_scheduled_wakeup (spend_two : Bool) (schedule_next : Bool) {
   require self_wakeup_pending
   let spend : Nat := if spend_two then 2 else 1
@@ -107,7 +103,7 @@ safety [processed_subset_inbox] ∀ m, processed m → inbox m
 
 #gen_spec
 
-/-! ### 1. Hardened Exhaustive `#model_check` -/
+/-! ### 1. All states of a small instance, defenses on -/
 #model_check interpreted { mail := Fin 3 } {
   initial_treasury := 4,
   floor_reserve := 1,
@@ -117,9 +113,9 @@ safety [processed_subset_inbox] ∀ m, processed m → inbox m
   enforce_floor_reserve := true
 } (sequential := true)
 
-/-! ### 2. Mutation Attacks Verified Live by `#model_check` (`#guard_msgs`) -/
+/-! ### 2. One defense off at a time -/
 
--- Attack C1: Disabling `mail_pays_own_gas` lets external mail pump drain `treasury`!
+-- Attack C1: Disabling `mail_pays_own_gas` lets external mail pump drain `treasury`.
 /--
 error: ❌ Violation: safety_failure (violates: mail_pump_zero_treasury_drain)
   Theory:
@@ -173,7 +169,7 @@ error: ❌ Violation: safety_failure (violates: mail_pump_zero_treasury_drain)
   enforce_floor_reserve := true
 } (sequential := true)
 
--- Attack C2: Disabling `enforce_floor_reserve` allows self-wakeups to breach `floor_reserve`!
+-- Attack C2: Disabling `enforce_floor_reserve` allows self-wakeups to breach `floor_reserve`.
 /--
 error: ❌ Violation: safety_failure (violates: floor_reserve_intact)
   Theory:
@@ -231,7 +227,7 @@ unsat trace [hardened_mail_pump_zero_drain_in_6_steps] {
 
 end MailGasTreasury
 
-/-! ## Unbounded Inductive Proof (`#check_invariants`) Under Hardened Accounting -/
+/-! ## Any size: `#check_invariants` with the defenses on -/
 
 veil module MailGasTreasuryHardened
 

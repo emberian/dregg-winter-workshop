@@ -2,17 +2,20 @@ module
 
 public import Veil
 
-/-! # `CommonsMind.SpineRespondOrSlash` — Three-Class `Respond-or-Slash` Over `Sheetpan` Spine Tips (`ZkSpineVault`)
+/-! # Bonded state tips: challenge, respond, slash, pay
 
-Models Requirement (E) of the `CommonsMind` adversarial protocol:
-- Optimistic `Sheetpan` spine tip assertions `(h, T_h)` over `ZkSpineVault` with **3 distinct fault classes**:
-  1. `fcReceiptFold` (`ReceiptFoldFault`): resolved in 1 tx by deterministic header/balance fold check;
-  2. `fcNullifierGap` (`NullifierGapFault`): resolved in 1 tx by sorted-gap Merkle transition check;
-  3. `fcObjectLaneZk` (`ObjectLaneZkFault`): respond-or-slash requiring `PHASE_VERIFIED` ZK proof before `respond_deadline`.
-- Unanswered challenges slash the asserter (`10%` finder / `90%` vault-or-burn anti-Sybil split) and
-  reject the tip; defended bogus challenges slash the challenger and mark that class defended.
-- Keyless `ZkSpineVault` outbox settlement (`claim_zk_spine_outbox`) pays out strictly from finalized
-  valid tips with replay-nullifier enforcement and zero owner private key!
+An asserter bonds a tip `(h, T_h)` of the vault's state. During the challenge window anyone may bond a challenge of one
+fault class:
+  1. `fcReceiptFold`: decided by folding headers and balances in one transaction;
+  2. `fcNullifierGap`: decided by one step of the sorted-gap tree;
+  3. `fcObjectLaneZk`: decided by a verified proof, which the asserter must supply before `respond_deadline`.
+
+An unanswered challenge rejects the tip and slashes the asserter: 10% to the finder, 90% to the vault, so slashing
+oneself is a loss. A challenge that fails costs the challenger its bond and settles that class. The vault pays only
+from finalized valid tips, once per nullifier, and no owner key can make it pay.
+
+`honest_watcher_active` is an assumption about the schedule: while it holds, the slot does not pass the end of the
+window with a fraudulent tip unchallenged.
 -/
 
 veil module SpineRespondOrSlash
@@ -147,17 +150,17 @@ action respond_spine_tip {
   tip_state := tsPending
 }
 
--- Unanswered challenge past respond_deadline: slash asserter (10% finder / 90% vault) & reject tip!
+-- Unanswered challenge past respond_deadline: slash asserter (10% finder / 90% vault) & reject tip.
 action slash_unanswered_spine_tip {
   require tip_state = tsChallenged
   require slot ≥ respond_deadline
   tip_state := tsSlashed
   asserter_slashed := true
   if anti_sybil_slash_split then
-    -- 90% of bond (9 units) credited to ZkSpineVault / burned: self-slash strictly loses 9!
+    -- 90% of bond (9 units) credited to ZkSpineVault / burned: self-slash strictly loses 9.
     vault_balance := vault_balance + 9
   else
-    -- 100% finder bounty allows Sybil self-slash with 0 net loss!
+    -- 100% finder bounty allows Sybil self-slash with 0 net loss.
     if tip_challenger = tip_asserter then
       sybil_self_slash_free := true
 }
@@ -200,7 +203,7 @@ safety [anti_sybil_self_slash_loss] ¬ sybil_self_slash_free
 
 #gen_spec
 
-/-! ### 1. Hardened Exhaustive `#model_check` -/
+/-! ### 1. All states of a small instance, defenses on -/
 #model_check interpreted { actor := Fin 2, nonce := Fin 2 } {
   require_finalized_tip_for_payout := true,
   verify_receipt_fold := true,
@@ -214,9 +217,9 @@ safety [anti_sybil_self_slash_loss] ¬ sybil_self_slash_free
   max_slots := 3
 } (sequential := true)
 
-/-! ### 2. Mutation Attacks Verified Live by `#model_check` (`#guard_msgs`) -/
+/-! ### 2. One defense off at a time -/
 
--- Attack E1: Allowing payout before tip finalization drains ZkSpineVault from an unfinalized tip!
+-- Attack E1: Allowing payout before tip finalization drains ZkSpineVault from an unfinalized tip.
 /--
 error: ❌ Violation: safety_failure (violates: no_payout_from_unfinalized_tip)
   Theory:
@@ -315,7 +318,7 @@ error: ❌ Violation: safety_failure (violates: no_payout_from_unfinalized_tip)
 } (sequential := true)
 
 -- Attack E2: Skipping `PHASE_VERIFIED` check on `ObjectLaneZkFault` lets a fraudulent tip defend,
--- finalize, and pay out from `ZkSpineVault`!
+-- finalize, and pay out from `ZkSpineVault`.
 /--
 error: ❌ Violation: safety_failure (violates: no_bad_class_defended)
   Theory:
@@ -436,7 +439,7 @@ error: ❌ Violation: safety_failure (violates: no_bad_class_defended)
   max_slots := 3
 } (sequential := true)
 
--- Attack E3: Skipping `SortedGapNft` check on `NullifierGapFault` lets a fraudulent tip defend!
+-- Attack E3: Skipping `SortedGapNft` check on `NullifierGapFault` lets a fraudulent tip defend.
 /--
 error: ❌ Violation: safety_failure (violates: no_bad_class_defended)
   Theory:
@@ -557,7 +560,7 @@ error: ❌ Violation: safety_failure (violates: no_bad_class_defended)
   max_slots := 3
 } (sequential := true)
 
--- Attack E4: 100% finder bounty (`anti_sybil_slash_split := false`) allows free Sybil self-slash!
+-- Attack E4: 100% finder bounty (`anti_sybil_slash_split := false`) allows free Sybil self-slash.
 /--
 error: ❌ Violation: safety_failure (violates: anti_sybil_self_slash_loss)
   Theory:
@@ -701,12 +704,12 @@ error: ❌ Violation: safety_failure (violates: anti_sybil_self_slash_loss)
   max_slots := 3
 } (sequential := true)
 
--- Attack E5 (Protocol-level window-masking attack!): If `respond_spine_tip` does NOT extend
+-- Attack E5 (Protocol-level window-masking attack): If `respond_spine_tip` does not extend
 -- `tip_deadline` when returning from a bogus challenge (`extend_deadline_on_defend := false`,
--- `respond_window = 2 > challenge_window = 1`), an accomplice challenges a VALID fault class
+-- `respond_window = 2 > challenge_window = 1`), an accomplice challenges a valid fault class
 -- (`fcReceiptFold`), stalls past `tip_deadline`, lets the asserter defend `fcReceiptFold`, and
 -- immediately finalizes a fraudulent `ObjectLaneZkFault` tip without an honest watcher ever getting
--- a turn!
+-- a turn.
 /--
 error: ❌ Violation: safety_failure (violates: finalized_tips_always_valid)
   Theory:
@@ -905,7 +908,7 @@ sat trace [bogus_challenge_on_valid_tip_defended_and_challenger_slashed] {
 
 end SpineRespondOrSlash
 
-/-! ## Unbounded Inductive Proof (`#check_invariants`) Under Hardened Rules -/
+/-! ## Any size: `#check_invariants` with the defenses on -/
 
 veil module SpineRespondOrSlashHardened
 
