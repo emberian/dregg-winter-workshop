@@ -27,10 +27,10 @@ set_option autoImplicit false
 @[match_pattern] abbrev iPortsNil : Nat := 27
 @[match_pattern] abbrev iPortsCons : Nat := 28
 @[match_pattern] abbrev iPortsRec : Nat := 29
-@[match_pattern] abbrev iNats : Nat := 30
-@[match_pattern] abbrev iNatsNil : Nat := 31
-@[match_pattern] abbrev iNatsCons : Nat := 32
-@[match_pattern] abbrev iNatsRec : Nat := 33
+@[match_pattern] abbrev iLbls : Nat := 30
+@[match_pattern] abbrev iLblsNil : Nat := 31
+@[match_pattern] abbrev iLblsCons : Nat := 32
+@[match_pattern] abbrev iLblsRec : Nat := 33
 @[match_pattern] abbrev iCode : Nat := 34
 @[match_pattern] abbrev iCodeSet : Nat := 35
 @[match_pattern] abbrev iCodeAssert : Nat := 36
@@ -58,62 +58,58 @@ set_option autoImplicit false
 @[match_pattern] abbrev iTmsNil : Nat := 58
 @[match_pattern] abbrev iTmsCons : Nat := 59
 @[match_pattern] abbrev iTmsRec : Nat := 60
-@[match_pattern] abbrev iLbls : Nat := 61
-@[match_pattern] abbrev iLblsNil : Nat := 62
-@[match_pattern] abbrev iLblsCons : Nat := 63
-@[match_pattern] abbrev iLblsRec : Nat := 64
-@[match_pattern] abbrev iAbsurd : Nat := 65
-@[match_pattern] abbrev iEither : Nat := 66
-@[match_pattern] abbrev iMemL : Nat := 67
-@[match_pattern] abbrev iMemN : Nat := 68
-@[match_pattern] abbrev iWithin : Nat := 69
-@[match_pattern] abbrev iLt : Nat := 70
-@[match_pattern] abbrev iTwo64 : Nat := 71
-@[match_pattern] abbrev iMul : Nat := 72
-@[match_pattern] abbrev iLe : Nat := 73
-@[match_pattern] abbrev iLawful : Nat := 74
-@[match_pattern] abbrev iPushT : Nat := 75
-@[match_pattern] abbrev iTapes : Nat := 76
-@[match_pattern] abbrev iZeros : Nat := 77
-@[match_pattern] abbrev iNoMsgs : Nat := 78
-@[match_pattern] abbrev iSingle : Nat := 79
-@[match_pattern] abbrev iVal : Nat := 80
-@[match_pattern] abbrev iSat : Nat := 81
-@[match_pattern] abbrev iPush : Nat := 82
-@[match_pattern] abbrev iExec : Nat := 83
-@[match_pattern] abbrev iRun : Nat := 84
-@[match_pattern] abbrev iAcc : Nat := 85
-@[match_pattern] abbrev iExtOk : Nat := 86
-@[match_pattern] abbrev iHolds : Nat := 87
-@[match_pattern] abbrev iTab : Nat := 88
-@[match_pattern] abbrev iOwn : Nat := 89
-@[match_pattern] abbrev iLook : Nat := 90
-@[match_pattern] abbrev iInvHolds : Nat := 91
-@[match_pattern] abbrev iDistinct : Nat := 92
-@[match_pattern] abbrev iSound : Nat := 93
-@[match_pattern] abbrev iPair : Nat := 94
-@[match_pattern] abbrev iRoot : Nat := 95
-@[match_pattern] abbrev iSigned : Nat := 96
-@[match_pattern] abbrev iKindAt : Nat := 97
-@[match_pattern] abbrev iNoneOut : Nat := 98
-@[match_pattern] abbrev iFloorAt : Nat := 99
-@[match_pattern] abbrev iCapAt : Nat := 100
-@[match_pattern] abbrev iFloor : Nat := 101
-@[match_pattern] abbrev iShift : Nat := 102
-@[match_pattern] abbrev iFlows : Nat := 103
-@[match_pattern] abbrev iDig : Nat := 104
-@[match_pattern] abbrev iKept : Nat := 105
-@[match_pattern] abbrev iClash : Nat := 106
-@[match_pattern] abbrev iCage : Nat := 107
-@[match_pattern] abbrev iLeaves : Nat := 108
-@[match_pattern] abbrev iAuthd : Nat := 109
-@[match_pattern] abbrev iWins : Nat := 110
-@[match_pattern] abbrev iFireExit : Nat := 111
-@[match_pattern] abbrev iAdmitsVerifier : Nat := 112
-@[match_pattern] abbrev iCagedVerifier : Nat := 113
-@[match_pattern] abbrev iRefines : Nat := 114
-@[match_pattern] abbrev iCarried : Nat := 115
-@[match_pattern] abbrev iMigrates : Nat := 116
+@[match_pattern] abbrev iAbsurd : Nat := 61
+@[match_pattern] abbrev iEither : Nat := 62
+@[match_pattern] abbrev iMemL : Nat := 63
+@[match_pattern] abbrev iWithin : Nat := 64
+@[match_pattern] abbrev iLt : Nat := 65
+@[match_pattern] abbrev iTwo64 : Nat := 66
+@[match_pattern] abbrev iMul : Nat := 67
+@[match_pattern] abbrev iLe : Nat := 68
+@[match_pattern] abbrev iLawful : Nat := 69
+@[match_pattern] abbrev iPushT : Nat := 70
+@[match_pattern] abbrev iTapes : Nat := 71
+@[match_pattern] abbrev iZeros : Nat := 72
+@[match_pattern] abbrev iNoMsgs : Nat := 73
+@[match_pattern] abbrev iSingle : Nat := 74
+@[match_pattern] abbrev iVal : Nat := 75
+@[match_pattern] abbrev iSat : Nat := 76
+@[match_pattern] abbrev iPush : Nat := 77
+@[match_pattern] abbrev iExec : Nat := 78
+@[match_pattern] abbrev iRun : Nat := 79
+@[match_pattern] abbrev iAcc : Nat := 80
+@[match_pattern] abbrev iExtOk : Nat := 81
+@[match_pattern] abbrev iHolds : Nat := 82
+@[match_pattern] abbrev iTab : Nat := 83
+@[match_pattern] abbrev iOwn : Nat := 84
+@[match_pattern] abbrev iLook : Nat := 85
+@[match_pattern] abbrev iInvHolds : Nat := 86
+@[match_pattern] abbrev iDistinct : Nat := 87
+@[match_pattern] abbrev iSound : Nat := 88
+@[match_pattern] abbrev iHead : Nat := 89
+@[match_pattern] abbrev iRoot : Nat := 90
+@[match_pattern] abbrev iSigned : Nat := 91
+@[match_pattern] abbrev iKindAt : Nat := 92
+@[match_pattern] abbrev iNoneOut : Nat := 93
+@[match_pattern] abbrev iFloorAt : Nat := 94
+@[match_pattern] abbrev iCapAt : Nat := 95
+@[match_pattern] abbrev iFloor : Nat := 96
+@[match_pattern] abbrev iShift : Nat := 97
+@[match_pattern] abbrev iFlows : Nat := 98
+@[match_pattern] abbrev iDig : Nat := 99
+@[match_pattern] abbrev iKept : Nat := 100
+@[match_pattern] abbrev iClash : Nat := 101
+@[match_pattern] abbrev iCage : Nat := 102
+@[match_pattern] abbrev iLeaves : Nat := 103
+@[match_pattern] abbrev iAuthd : Nat := 104
+@[match_pattern] abbrev iWins : Nat := 105
+@[match_pattern] abbrev iFireExit : Nat := 106
+@[match_pattern] abbrev iAdmitsVerifier : Nat := 107
+@[match_pattern] abbrev iCagedVerifier : Nat := 108
+@[match_pattern] abbrev iRefines : Nat := 109
+@[match_pattern] abbrev iPair : Nat := 110
+@[match_pattern] abbrev iCarried : Nat := 111
+@[match_pattern] abbrev iMigrates : Nat := 112
 
 /-! ## Declarations -/
 
@@ -126,11 +122,11 @@ local infixl:90 " ⬝ " => Expr.app
 
 def absurdBody : Expr := .const iEq [(.succ .zero)] ⬝ (k iNat) ⬝ (k iNatZero) ⬝ (k iNatSucc ⬝ (k iNatZero))
 def eitherBody : Expr := L propS (L propS (Pi propS (Pi (Pi (v 2) (v 1)) (Pi (Pi (v 2) (v 2)) (v 2)))))
-def memLBody : Expr := L (k iNat) (L (k iLbls) (.const iLblsRec [(.succ .zero)] ⬝ (L (k iLbls) propS) ⬝ (k iAbsurd) ⬝ (L (k iNat) (L (k iCode) (L (k
-  iLbls) (L propS (k iEither ⬝ (.const iEq [(.succ .zero)] ⬝ (k iNat) ⬝ (v 5) ⬝ (v 3)) ⬝ (v 0)))))) ⬝ (v 0)))
-def memNBody : Expr := L (k iNat) (L (k iNats) (.const iNatsRec [(.succ .zero)] ⬝ (L (k iNats) propS) ⬝ (k iAbsurd) ⬝ (L (k iNat) (L (k iNats) (L
-  propS (k iEither ⬝ (.const iEq [(.succ .zero)] ⬝ (k iNat) ⬝ (v 4) ⬝ (v 2)) ⬝ (v 0))))) ⬝ (v 0)))
-def withinBody : Expr := L (k iLbls) (L (k iNats) (Pi (k iNat) (Pi (k iMemL ⬝ (v 0) ⬝ (v 2)) (k iMemN ⬝ (v 1) ⬝ (v 2)))))
+def memLBody : Expr := L (k iNat) (L (k iCode) (L (k iLbls) (.const iLblsRec [(.succ .zero)] ⬝ (L (k iLbls) propS) ⬝ (k iAbsurd) ⬝ (L (k iNat) (L (k
+  iCode) (L (k iLbls) (L propS (k iEither ⬝ (k iAnd ⬝ (.const iEq [(.succ .zero)] ⬝ (k iNat) ⬝ (v 6) ⬝ (v 3)) ⬝ (.const iEq [(.succ .zero)] ⬝ (k
+  iCode) ⬝ (v 5) ⬝ (v 2))) ⬝ (v 0)))))) ⬝ (v 0))))
+def withinBody : Expr := L (k iLbls) (L (k iLbls) (Pi (k iNat) (Pi (k iCode) (Pi (k iMemL ⬝ (v 1) ⬝ (v 0) ⬝ (v 3)) (k iMemL ⬝ (v 2) ⬝ (v 1) ⬝ (v
+  3))))))
 def ltBody : Expr := L (k iNat) (L (k iNat) (.const iExists [(.succ .zero)] ⬝ (k iNat) ⬝ (L (k iNat) (.const iEq [(.succ .zero)] ⬝ (k iNat) ⬝ (k
   iNatSucc ⬝ (k iAdd ⬝ (v 2) ⬝ (v 0))) ⬝ (v 1)))))
 def two64Body : Expr := .const iNatRec [(.succ .zero)] ⬝ (L (k iNat) (k iNat)) ⬝ (k iNatSucc ⬝ (k iNatZero)) ⬝ (L (k iNat) (L (k iNat) (k iAdd ⬝ (v
@@ -237,7 +233,7 @@ def soundBody : Expr := L (Pi (Pi (k iNat) (Pi (k iNat) (k iNat))) (Pi (Pi (k iN
   iNat) (k iNat)) (Pi (Pi (k iNat) (k iNat)) (Pi (k iDistinct ⬝ (v 0) ⬝ (v 8)) (.const iExists [(.succ .zero)] ⬝ (k iNat) ⬝ (L (k iNat) (.const
   iExists [(.succ .zero)] ⬝ (k iNat) ⬝ (L (k iNat) (k iAnd ⬝ (.const iEq [(.succ .zero)] ⬝ (k iNat) ⬝ (k iAdd ⬝ (v 1) ⬝ (v 0)) ⬝ (v 11)) ⬝ (v 7 ⬝ (k
   iPushT ⬝ (v 4) ⬝ (v 6)) ⬝ (k iPush ⬝ (v 3 ⬝ (v 1)) ⬝ (v 5))))))))))))))) ⬝ (v 0)))))
-def pairBody : Expr := L (k iNat) (L (k iNat) (k iPush ⬝ (v 1) ⬝ (k iPush ⬝ (v 0) ⬝ (k iZeros))))
+def headBody : Expr := L (k iNat) (L (k iNat) (L (k iNat) (k iPush ⬝ (v 2) ⬝ (k iPush ⬝ (v 1) ⬝ (k iPush ⬝ (v 0) ⬝ (k iZeros))))))
 def rootBody : Expr := L (Pi (k iNat) (Pi (k iNat) (k iNat))) (L (Pi (k iNat) (Pi (k iNat) (Pi (k iNat) (k iNat)))) (L (Pi (k iNat) (Pi (k iNat) (Pi
   (k iNat) (Pi (k iNat) (k iNat))))) (L (Pi (k iNat) (Pi (Pi (k iNat) (Pi (k iNat) (k iNat))) (k iNat))) (L (k iTm) (L (Pi (k iNat) (k iNat)) (k
   iVal ⬝ (v 5) ⬝ (v 4) ⬝ (v 3) ⬝ (v 2) ⬝ (k iOwn ⬝ (v 0)) ⬝ (v 1) ⬝ (k iZeros)))))))
@@ -269,15 +265,15 @@ def flowsBody : Expr := L (Pi (k iNat) (Pi (k iNat) (k iNat))) (L (k iPorts) (.c
   iNat)) (Pi (Pi (k iNat) (k iNat)) (k iNat)))) ⬝ (L (Pi (k iNat) (k iNat)) (L (Pi (k iNat) (k iNat)) (k iNatZero))) ⬝ (L (k iNat) (L (k iBits) (L
   (k iPorts) (L (Pi (Pi (k iNat) (k iNat)) (Pi (Pi (k iNat) (k iNat)) (k iNat))) (L (Pi (k iNat) (k iNat)) (L (Pi (k iNat) (k iNat)) (v 7 ⬝ (v 1 ⬝
   (k iNatZero)) ⬝ (v 7 ⬝ (v 0 ⬝ (k iNatZero)) ⬝ (v 2 ⬝ (k iShift ⬝ (v 1)) ⬝ (k iShift ⬝ (v 0))))))))))) ⬝ (v 0)))
-def digBody : Expr := L (Pi (k iNat) (Pi (k iNat) (k iNat))) (L (k iPorts) (L (k iNat) (L (k iNat) (L (Pi (k iNat) (k iNat)) (L (Pi (k iNat) (k
-  iNat)) (v 5 ⬝ (v 3) ⬝ (v 5 ⬝ (v 2) ⬝ (k iFlows ⬝ (v 5) ⬝ (v 4) ⬝ (v 1) ⬝ (v 0)))))))))
+def digBody : Expr := L (Pi (k iNat) (Pi (k iNat) (k iNat))) (L (k iPorts) (L (k iNat) (L (k iNat) (L (k iNat) (L (Pi (k iNat) (k iNat)) (L (Pi (k
+  iNat) (k iNat)) (v 6 ⬝ (v 4) ⬝ (v 6 ⬝ (v 3) ⬝ (v 6 ⬝ (v 2) ⬝ (k iFlows ⬝ (v 6) ⬝ (v 5) ⬝ (v 1) ⬝ (v 0)))))))))))
 def keptBody : Expr := L (Pi (k iNat) (Pi (k iNat) (k iNat))) (L (Pi (k iNat) (Pi (k iNat) (Pi (k iNat) (k iNat)))) (L (Pi (k iNat) (Pi (k iNat) (Pi
   (k iNat) (Pi (k iNat) (k iNat))))) (L (Pi (k iNat) (Pi (Pi (k iNat) (Pi (k iNat) (k iNat))) (k iNat))) (L (k iPorts) (L (k iTm) (L (k iTms) (L (k
-  iFm) (L (Pi (k iNat) (k iNat)) (L (k iNat) (L (Pi (k iNat) (k iNat)) (L (Pi (k iNat) (k iNat)) (.const iExists [(.succ .zero)] ⬝ (Pi (k iNat) (k
-  iNat)) ⬝ (L (Pi (k iNat) (k iNat)) (k iAnd ⬝ (.const iEq [(.succ .zero)] ⬝ (k iNat) ⬝ (v 3) ⬝ (k iRoot ⬝ (v 12) ⬝ (v 11) ⬝ (v 10) ⬝ (v 9) ⬝ (v 7)
-  ⬝ (v 0))) ⬝ (k iAnd ⬝ (k iFloor ⬝ (v 12) ⬝ (v 11) ⬝ (v 10) ⬝ (v 9) ⬝ (v 8) ⬝ (v 6) ⬝ (k iDig ⬝ (v 12) ⬝ (v 8) ⬝ (k iRoot ⬝ (v 12) ⬝ (v 11) ⬝ (v
-  10) ⬝ (v 9) ⬝ (v 7) ⬝ (v 4)) ⬝ (v 3) ⬝ (v 2) ⬝ (v 1)) ⬝ (v 4) ⬝ (v 0) ⬝ (v 2) ⬝ (v 1)) ⬝ (k iInvHolds ⬝ (v 12) ⬝ (v 11) ⬝ (v 10) ⬝ (v 9) ⬝ (v 5) ⬝
-  (v 0)))))))))))))))))
+  iFm) (L (Pi (k iNat) (k iNat)) (L (k iNat) (L (k iNat) (L (Pi (k iNat) (k iNat)) (L (Pi (k iNat) (k iNat)) (.const iExists [(.succ .zero)] ⬝ (Pi
+  (k iNat) (k iNat)) ⬝ (L (Pi (k iNat) (k iNat)) (k iAnd ⬝ (.const iEq [(.succ .zero)] ⬝ (k iNat) ⬝ (v 4) ⬝ (k iRoot ⬝ (v 13) ⬝ (v 12) ⬝ (v 11) ⬝ (v
+  10) ⬝ (v 8) ⬝ (v 0))) ⬝ (k iAnd ⬝ (k iFloor ⬝ (v 13) ⬝ (v 12) ⬝ (v 11) ⬝ (v 10) ⬝ (v 9) ⬝ (v 7) ⬝ (k iDig ⬝ (v 13) ⬝ (v 9) ⬝ (v 3) ⬝ (k iRoot ⬝ (v
+  13) ⬝ (v 12) ⬝ (v 11) ⬝ (v 10) ⬝ (v 8) ⬝ (v 5)) ⬝ (v 4) ⬝ (v 2) ⬝ (v 1)) ⬝ (v 5) ⬝ (v 0) ⬝ (v 2) ⬝ (v 1)) ⬝ (k iInvHolds ⬝ (v 13) ⬝ (v 12) ⬝ (v
+  11) ⬝ (v 10) ⬝ (v 6) ⬝ (v 0))))))))))))))))))
 def clashBody : Expr := L (Pi (k iNat) (Pi (k iNat) (k iNat))) (L (Pi (k iNat) (Pi (k iNat) (Pi (k iNat) (k iNat)))) (L (Pi (k iNat) (Pi (k iNat)
   (Pi (k iNat) (Pi (k iNat) (k iNat))))) (L (Pi (k iNat) (Pi (Pi (k iNat) (Pi (k iNat) (k iNat))) (k iNat))) (L (k iTm) (L (Pi (k iNat) (k iNat))
   (.const iTmRec [(.succ .zero)] ⬝ (L (k iTm) propS) ⬝ (L (k iBits) (k iAbsurd)) ⬝ (L (k iNat) (k iAbsurd)) ⬝ (L (k iTm) (L (k iTm) (L propS (L
@@ -292,12 +288,12 @@ def clashBody : Expr := L (Pi (k iNat) (Pi (k iNat) (k iNat))) (L (Pi (k iNat) (
   (v 1) ⬝ (v 0)))))))))))) ⬝ (L (k iNat) (k iAbsurd)) ⬝ (v 1)))))))
 def cageBody : Expr := L (Pi (k iNat) (Pi (k iNat) (k iNat))) (L (Pi (k iNat) (Pi (k iNat) (Pi (k iNat) (k iNat)))) (L (Pi (k iNat) (Pi (k iNat) (Pi
   (k iNat) (Pi (k iNat) (k iNat))))) (L (Pi (k iNat) (Pi (Pi (k iNat) (Pi (k iNat) (k iNat))) (k iNat))) (L (k iPorts) (L (k iCode) (L (Pi (k iNat)
-  (k iNat)) (L (k iNat) (L (k iNat) (L (k iTm) (L (k iTms) (L (k iFm) (Pi (Pi (k iNat) (k iNat)) (Pi (k iNat) (Pi (Pi (k iNat) (k iNat)) (Pi (Pi (k
-  iNat) (k iNat)) (Pi (k iInvHolds ⬝ (v 15) ⬝ (v 14) ⬝ (v 13) ⬝ (v 12) ⬝ (v 4) ⬝ (v 3)) (k iSound ⬝ (L (Pi (k iNat) (Pi (k iNat) (k iNat))) (L (Pi
-  (k iNat) (k iNat)) (k iAcc ⬝ (v 18) ⬝ (v 17) ⬝ (v 16) ⬝ (v 15) ⬝ (v 13) ⬝ (v 12) ⬝ (k iPair ⬝ (k iRoot ⬝ (v 18) ⬝ (v 17) ⬝ (v 16) ⬝ (v 15) ⬝ (v 9)
-  ⬝ (v 6)) ⬝ (v 5)) ⬝ (v 4) ⬝ (v 3) ⬝ (v 1) ⬝ (v 0)))) ⬝ (v 8) ⬝ (k iEither ⬝ (k iKept ⬝ (v 16) ⬝ (v 15) ⬝ (v 14) ⬝ (v 13) ⬝ (v 12) ⬝ (v 7) ⬝ (v 6)
-  ⬝ (v 5) ⬝ (v 4) ⬝ (v 3) ⬝ (v 2) ⬝ (v 1)) ⬝ (k iClash ⬝ (v 16) ⬝ (v 15) ⬝ (v 14) ⬝ (v 13) ⬝ (v 7) ⬝ (v 4))) ⬝ (v 9) ⬝ (k iNoMsgs) ⬝ (k
-  iZeros))))))))))))))))))
+  (k iNat)) (L (k iNat) (L (k iNat) (L (k iTm) (L (k iTms) (L (k iFm) (Pi (Pi (k iNat) (k iNat)) (Pi (k iNat) (Pi (k iNat) (Pi (Pi (k iNat) (k
+  iNat)) (Pi (Pi (k iNat) (k iNat)) (Pi (k iInvHolds ⬝ (v 16) ⬝ (v 15) ⬝ (v 14) ⬝ (v 13) ⬝ (v 5) ⬝ (v 4)) (k iSound ⬝ (L (Pi (k iNat) (Pi (k iNat)
+  (k iNat))) (L (Pi (k iNat) (k iNat)) (k iAcc ⬝ (v 19) ⬝ (v 18) ⬝ (v 17) ⬝ (v 16) ⬝ (v 14) ⬝ (v 13) ⬝ (k iHead ⬝ (k iRoot ⬝ (v 19) ⬝ (v 18) ⬝ (v
+  17) ⬝ (v 16) ⬝ (v 10) ⬝ (v 7)) ⬝ (v 6) ⬝ (v 5)) ⬝ (v 4) ⬝ (v 3) ⬝ (v 1) ⬝ (v 0)))) ⬝ (v 9) ⬝ (k iEither ⬝ (k iKept ⬝ (v 17) ⬝ (v 16) ⬝ (v 15) ⬝ (v
+  14) ⬝ (v 13) ⬝ (v 8) ⬝ (v 7) ⬝ (v 6) ⬝ (v 5) ⬝ (v 4) ⬝ (v 3) ⬝ (v 2) ⬝ (v 1)) ⬝ (k iClash ⬝ (v 17) ⬝ (v 16) ⬝ (v 15) ⬝ (v 14) ⬝ (v 8) ⬝ (v 5))) ⬝
+  (v 10) ⬝ (k iNoMsgs) ⬝ (k iZeros)))))))))))))))))))
 def leavesBody : Expr := L (Pi (k iNat) (Pi (k iNat) (k iNat))) (L (Pi (k iNat) (Pi (k iNat) (Pi (k iNat) (k iNat)))) (L (Pi (k iNat) (Pi (k iNat)
   (Pi (k iNat) (Pi (k iNat) (k iNat))))) (L (Pi (k iNat) (Pi (Pi (k iNat) (Pi (k iNat) (k iNat))) (k iNat))) (L (k iPorts) (L (k iNat) (L (k iTms)
   (L (Pi (k iNat) (k iNat)) (L (Pi (k iNat) (k iNat)) (L (Pi (k iNat) (k iNat)) (Pi (k iNat) (.const iNatRec [(.succ .zero)] ⬝ (L (k iNat) propS) ⬝
@@ -326,22 +322,22 @@ def winsBody : Expr := L (Pi (Pi (k iNat) (Pi (k iNat) (k iNat))) (Pi (Pi (k iNa
   iPush ⬝ (v 0) ⬝ (v 2)))))))))) ⬝ (v 0)))
 def fireExitBody : Expr := L (Pi (k iNat) (Pi (k iNat) (k iNat))) (L (Pi (k iNat) (Pi (k iNat) (Pi (k iNat) (k iNat)))) (L (Pi (k iNat) (Pi (k iNat)
   (Pi (k iNat) (Pi (k iNat) (k iNat))))) (L (Pi (k iNat) (Pi (Pi (k iNat) (Pi (k iNat) (k iNat))) (k iNat))) (L (k iPorts) (L (k iNat) (L (k iCode)
-  (L (Pi (k iNat) (k iNat)) (L (k iNat) (L (k iTm) (L (k iTms) (L (k iFm) (Pi (Pi (k iNat) (k iNat)) (Pi (k iInvHolds ⬝ (v 12) ⬝ (v 11) ⬝ (v 10) ⬝
-  (v 9) ⬝ (v 1) ⬝ (v 0)) (.const iExists [(.succ .zero)] ⬝ (Pi (k iNat) (k iNat)) ⬝ (L (Pi (k iNat) (k iNat)) (.const iExists [(.succ .zero)] ⬝ (Pi
-  (k iNat) (k iNat)) ⬝ (L (Pi (k iNat) (k iNat)) (.const iExists [(.succ .zero)] ⬝ (k iNat) ⬝ (L (k iNat) (k iAnd ⬝ (k iLeaves ⬝ (v 16) ⬝ (v 15) ⬝
-  (v 14) ⬝ (v 13) ⬝ (v 12) ⬝ (v 11) ⬝ (v 6) ⬝ (v 4) ⬝ (v 2) ⬝ (v 1)) ⬝ (Pi (k iAuthd ⬝ (v 16) ⬝ (v 15) ⬝ (v 14) ⬝ (v 13) ⬝ (v 12) ⬝ (v 11) ⬝ (v 6) ⬝
-  (k iDig ⬝ (v 16) ⬝ (v 12) ⬝ (k iRoot ⬝ (v 16) ⬝ (v 15) ⬝ (v 14) ⬝ (v 13) ⬝ (v 7) ⬝ (v 4)) ⬝ (v 0) ⬝ (v 2) ⬝ (v 1)) ⬝ (v 4)) (k iWins ⬝ (L (Pi (k
-  iNat) (Pi (k iNat) (k iNat))) (L (Pi (k iNat) (k iNat)) (k iAcc ⬝ (v 19) ⬝ (v 18) ⬝ (v 17) ⬝ (v 16) ⬝ (v 13) ⬝ (v 12) ⬝ (k iPair ⬝ (k iRoot ⬝ (v
-  19) ⬝ (v 18) ⬝ (v 17) ⬝ (v 16) ⬝ (v 10) ⬝ (v 7)) ⬝ (v 3)) ⬝ (v 5) ⬝ (v 4) ⬝ (v 1) ⬝ (v 0)))) ⬝ (v 9) ⬝ (k iNoMsgs) ⬝ (k
-  iZeros)))))))))))))))))))))))
-def admitsVerifierBody : Expr := L (k iPorts) (L (k iNat) (L (k iNats) (L (k iCode) (L (k iTms) (L (k iNat) (L (k iBits) (L (k iTm) (L (k iTms) (L
+  (L (Pi (k iNat) (k iNat)) (L (k iNat) (L (k iTm) (L (k iTms) (L (k iFm) (Pi (Pi (k iNat) (k iNat)) (Pi (k iNat) (Pi (k iInvHolds ⬝ (v 13) ⬝ (v 12)
+  ⬝ (v 11) ⬝ (v 10) ⬝ (v 2) ⬝ (v 1)) (.const iExists [(.succ .zero)] ⬝ (Pi (k iNat) (k iNat)) ⬝ (L (Pi (k iNat) (k iNat)) (.const iExists [(.succ
+  .zero)] ⬝ (Pi (k iNat) (k iNat)) ⬝ (L (Pi (k iNat) (k iNat)) (.const iExists [(.succ .zero)] ⬝ (k iNat) ⬝ (L (k iNat) (k iAnd ⬝ (k iLeaves ⬝ (v
+  17) ⬝ (v 16) ⬝ (v 15) ⬝ (v 14) ⬝ (v 13) ⬝ (v 12) ⬝ (v 7) ⬝ (v 5) ⬝ (v 2) ⬝ (v 1)) ⬝ (Pi (k iAuthd ⬝ (v 17) ⬝ (v 16) ⬝ (v 15) ⬝ (v 14) ⬝ (v 13) ⬝
+  (v 12) ⬝ (v 7) ⬝ (k iDig ⬝ (v 17) ⬝ (v 13) ⬝ (v 4) ⬝ (k iRoot ⬝ (v 17) ⬝ (v 16) ⬝ (v 15) ⬝ (v 14) ⬝ (v 8) ⬝ (v 5)) ⬝ (v 0) ⬝ (v 2) ⬝ (v 1)) ⬝ (v
+  5)) (k iWins ⬝ (L (Pi (k iNat) (Pi (k iNat) (k iNat))) (L (Pi (k iNat) (k iNat)) (k iAcc ⬝ (v 20) ⬝ (v 19) ⬝ (v 18) ⬝ (v 17) ⬝ (v 14) ⬝ (v 13) ⬝
+  (k iHead ⬝ (k iRoot ⬝ (v 20) ⬝ (v 19) ⬝ (v 18) ⬝ (v 17) ⬝ (v 11) ⬝ (v 8)) ⬝ (v 3) ⬝ (v 7)) ⬝ (v 5) ⬝ (v 4) ⬝ (v 1) ⬝ (v 0)))) ⬝ (v 10) ⬝ (k
+  iNoMsgs) ⬝ (k iZeros))))))))))))))))))))))))
+def admitsVerifierBody : Expr := L (k iPorts) (L (k iNat) (L (k iLbls) (L (k iCode) (L (k iTms) (L (k iNat) (L (k iBits) (L (k iTm) (L (k iTms) (L
   (k iFm) (L (k iLbls) (k iAnd ⬝ (k iWithin ⬝ (v 0) ⬝ (v 8)) ⬝ (Pi (Pi (k iNat) (Pi (k iNat) (k iNat))) (Pi (Pi (k iNat) (Pi (k iNat) (Pi (k iNat)
   (k iNat)))) (Pi (Pi (k iNat) (Pi (k iNat) (Pi (k iNat) (Pi (k iNat) (k iNat))))) (Pi (Pi (k iNat) (Pi (Pi (k iNat) (Pi (k iNat) (k iNat))) (k
   iNat))) (Pi (k iLawful ⬝ (v 2)) (Pi (k iHolds ⬝ (v 4) ⬝ (v 3) ⬝ (v 2) ⬝ (v 1) ⬝ (k iLook ⬝ (v 4) ⬝ (v 3) ⬝ (v 2) ⬝ (v 1) ⬝ (v 11) ⬝ (k iZeros)) ⬝
   (v 5)) (k iAnd ⬝ (k iCage ⬝ (v 5) ⬝ (v 4) ⬝ (v 3) ⬝ (v 2) ⬝ (v 16) ⬝ (v 13) ⬝ (k iLook ⬝ (v 5) ⬝ (v 4) ⬝ (v 3) ⬝ (v 2) ⬝ (v 12) ⬝ (k iZeros)) ⬝ (v
   11) ⬝ (k iNum ⬝ (v 10)) ⬝ (v 9) ⬝ (v 8) ⬝ (v 7)) ⬝ (k iFireExit ⬝ (v 5) ⬝ (v 4) ⬝ (v 3) ⬝ (v 2) ⬝ (v 16) ⬝ (v 15) ⬝ (v 13) ⬝ (k iLook ⬝ (v 5) ⬝ (v
   4) ⬝ (v 3) ⬝ (v 2) ⬝ (v 12) ⬝ (k iZeros)) ⬝ (v 11) ⬝ (v 9) ⬝ (v 8) ⬝ (v 7))))))))))))))))))))
-def cagedVerifierBody : Expr := L (k iPorts) (L (k iNats) (L (k iCode) (L (k iTms) (L (k iNat) (L (k iBits) (L (k iTm) (L (k iTms) (L (k iFm) (L (k
+def cagedVerifierBody : Expr := L (k iPorts) (L (k iLbls) (L (k iCode) (L (k iTms) (L (k iNat) (L (k iBits) (L (k iTm) (L (k iTms) (L (k iFm) (L (k
   iLbls) (k iAnd ⬝ (k iWithin ⬝ (v 0) ⬝ (v 8)) ⬝ (Pi (Pi (k iNat) (Pi (k iNat) (k iNat))) (Pi (Pi (k iNat) (Pi (k iNat) (Pi (k iNat) (k iNat)))) (Pi
   (Pi (k iNat) (Pi (k iNat) (Pi (k iNat) (Pi (k iNat) (k iNat))))) (Pi (Pi (k iNat) (Pi (Pi (k iNat) (Pi (k iNat) (k iNat))) (k iNat))) (Pi (k
   iLawful ⬝ (v 2)) (Pi (k iHolds ⬝ (v 4) ⬝ (v 3) ⬝ (v 2) ⬝ (v 1) ⬝ (k iLook ⬝ (v 4) ⬝ (v 3) ⬝ (v 2) ⬝ (v 1) ⬝ (v 11) ⬝ (k iZeros)) ⬝ (v 5)) (k iCage
@@ -358,6 +354,7 @@ def refinesBody : Expr := L (k iCode) (L (k iTms) (L (k iNat) (L (k iBits) (L (k
   iSingle ⬝ (v 0)) ⬝ (k iZeros)) (k iWins ⬝ (L (Pi (k iNat) (Pi (k iNat) (k iNat))) (L (Pi (k iNat) (k iNat)) (k iAcc ⬝ (v 11) ⬝ (v 10) ⬝ (v 9) ⬝ (v
   8) ⬝ (v 16) ⬝ (k iLook ⬝ (v 11) ⬝ (v 10) ⬝ (v 9) ⬝ (v 8) ⬝ (v 15) ⬝ (k iZeros)) ⬝ (v 6) ⬝ (v 5) ⬝ (v 4) ⬝ (v 1) ⬝ (v 0)))) ⬝ (v 12) ⬝ (k iNoMsgs)
   ⬝ (k iZeros)))))))))))))))))
+def pairBody : Expr := L (k iNat) (L (k iNat) (k iPush ⬝ (v 1) ⬝ (k iPush ⬝ (v 0) ⬝ (k iZeros))))
 def carriedBody : Expr := L (Pi (k iNat) (Pi (k iNat) (k iNat))) (L (Pi (k iNat) (Pi (k iNat) (Pi (k iNat) (k iNat)))) (L (Pi (k iNat) (Pi (k iNat)
   (Pi (k iNat) (Pi (k iNat) (k iNat))))) (L (Pi (k iNat) (Pi (Pi (k iNat) (Pi (k iNat) (k iNat))) (k iNat))) (L (k iTms) (L (k iTm) (L (k iTms) (L
   (k iFm) (L (Pi (k iNat) (k iNat)) (L (k iNat) (.const iExists [(.succ .zero)] ⬝ (Pi (k iNat) (k iNat)) ⬝ (L (Pi (k iNat) (k iNat)) (k iAnd ⬝
@@ -383,10 +380,11 @@ def entries : List ConstInfo :=
    ⟨iCarried, [], (Pi (Pi (k iNat) (Pi (k iNat) (k iNat))) (Pi (Pi (k iNat) (Pi (k iNat) (Pi (k iNat) (k iNat)))) (Pi (Pi (k iNat) (Pi (k iNat) (Pi
      (k iNat) (Pi (k iNat) (k iNat))))) (Pi (Pi (k iNat) (Pi (Pi (k iNat) (Pi (k iNat) (k iNat))) (k iNat))) (Pi (k iTms) (Pi (k iTm) (Pi (k iTms)
      (Pi (k iFm) (Pi (Pi (k iNat) (k iNat)) (Pi (k iNat) propS)))))))))), .defn carriedBody⟩,
+   ⟨iPair, [], (Pi (k iNat) (Pi (k iNat) (Pi (k iNat) (k iNat)))), .defn pairBody⟩,
    ⟨iRefines, [], (Pi (k iCode) (Pi (k iTms) (Pi (k iNat) (Pi (k iBits) (Pi (k iCode) propS))))), .defn refinesBody⟩,
-   ⟨iCagedVerifier, [], (Pi (k iPorts) (Pi (k iNats) (Pi (k iCode) (Pi (k iTms) (Pi (k iNat) (Pi (k iBits) (Pi (k iTm) (Pi (k iTms) (Pi (k iFm) (Pi
+   ⟨iCagedVerifier, [], (Pi (k iPorts) (Pi (k iLbls) (Pi (k iCode) (Pi (k iTms) (Pi (k iNat) (Pi (k iBits) (Pi (k iTm) (Pi (k iTms) (Pi (k iFm) (Pi
      (k iLbls) propS)))))))))), .defn cagedVerifierBody⟩,
-   ⟨iAdmitsVerifier, [], (Pi (k iPorts) (Pi (k iNat) (Pi (k iNats) (Pi (k iCode) (Pi (k iTms) (Pi (k iNat) (Pi (k iBits) (Pi (k iTm) (Pi (k iTms)
+   ⟨iAdmitsVerifier, [], (Pi (k iPorts) (Pi (k iNat) (Pi (k iLbls) (Pi (k iCode) (Pi (k iTms) (Pi (k iNat) (Pi (k iBits) (Pi (k iTm) (Pi (k iTms)
      (Pi (k iFm) (Pi (k iLbls) propS))))))))))), .defn admitsVerifierBody⟩,
    ⟨iFireExit, [], (Pi (Pi (k iNat) (Pi (k iNat) (k iNat))) (Pi (Pi (k iNat) (Pi (k iNat) (Pi (k iNat) (k iNat)))) (Pi (Pi (k iNat) (Pi (k iNat) (Pi
      (k iNat) (Pi (k iNat) (k iNat))))) (Pi (Pi (k iNat) (Pi (Pi (k iNat) (Pi (k iNat) (k iNat))) (k iNat))) (Pi (k iPorts) (Pi (k iNat) (Pi (k
@@ -407,9 +405,10 @@ def entries : List ConstInfo :=
      propS)))))), .defn clashBody⟩,
    ⟨iKept, [], (Pi (Pi (k iNat) (Pi (k iNat) (k iNat))) (Pi (Pi (k iNat) (Pi (k iNat) (Pi (k iNat) (k iNat)))) (Pi (Pi (k iNat) (Pi (k iNat) (Pi (k
      iNat) (Pi (k iNat) (k iNat))))) (Pi (Pi (k iNat) (Pi (Pi (k iNat) (Pi (k iNat) (k iNat))) (k iNat))) (Pi (k iPorts) (Pi (k iTm) (Pi (k iTms)
-     (Pi (k iFm) (Pi (Pi (k iNat) (k iNat)) (Pi (k iNat) (Pi (Pi (k iNat) (k iNat)) (Pi (Pi (k iNat) (k iNat)) propS)))))))))))), .defn keptBody⟩,
-   ⟨iDig, [], (Pi (Pi (k iNat) (Pi (k iNat) (k iNat))) (Pi (k iPorts) (Pi (k iNat) (Pi (k iNat) (Pi (Pi (k iNat) (k iNat)) (Pi (Pi (k iNat) (k
-     iNat)) (k iNat))))))), .defn digBody⟩,
+     (Pi (k iFm) (Pi (Pi (k iNat) (k iNat)) (Pi (k iNat) (Pi (k iNat) (Pi (Pi (k iNat) (k iNat)) (Pi (Pi (k iNat) (k iNat)) propS))))))))))))),
+     .defn keptBody⟩,
+   ⟨iDig, [], (Pi (Pi (k iNat) (Pi (k iNat) (k iNat))) (Pi (k iPorts) (Pi (k iNat) (Pi (k iNat) (Pi (k iNat) (Pi (Pi (k iNat) (k iNat)) (Pi (Pi (k
+     iNat) (k iNat)) (k iNat)))))))), .defn digBody⟩,
    ⟨iFlows, [], (Pi (Pi (k iNat) (Pi (k iNat) (k iNat))) (Pi (k iPorts) (Pi (Pi (k iNat) (k iNat)) (Pi (Pi (k iNat) (k iNat)) (k iNat))))), .defn
      flowsBody⟩,
    ⟨iShift, [], (Pi (Pi (k iNat) (k iNat)) (Pi (k iNat) (k iNat))), .defn shiftBody⟩,
@@ -425,7 +424,7 @@ def entries : List ConstInfo :=
    ⟨iRoot, [], (Pi (Pi (k iNat) (Pi (k iNat) (k iNat))) (Pi (Pi (k iNat) (Pi (k iNat) (Pi (k iNat) (k iNat)))) (Pi (Pi (k iNat) (Pi (k iNat) (Pi (k
      iNat) (Pi (k iNat) (k iNat))))) (Pi (Pi (k iNat) (Pi (Pi (k iNat) (Pi (k iNat) (k iNat))) (k iNat))) (Pi (k iTm) (Pi (Pi (k iNat) (k iNat)) (k
      iNat))))))), .defn rootBody⟩,
-   ⟨iPair, [], (Pi (k iNat) (Pi (k iNat) (Pi (k iNat) (k iNat)))), .defn pairBody⟩,
+   ⟨iHead, [], (Pi (k iNat) (Pi (k iNat) (Pi (k iNat) (Pi (k iNat) (k iNat))))), .defn headBody⟩,
    ⟨iSound, [], (Pi (Pi (Pi (k iNat) (Pi (k iNat) (k iNat))) (Pi (Pi (k iNat) (k iNat)) propS)) (Pi (k iNat) (Pi propS (Pi (k iNat) (Pi (Pi (k iNat)
      (Pi (k iNat) (k iNat))) (Pi (Pi (k iNat) (k iNat)) propS)))))), .defn soundBody⟩,
    ⟨iDistinct, [], (Pi (Pi (k iNat) (k iNat)) (Pi (k iNat) propS)), .defn distinctBody⟩,
@@ -473,11 +472,18 @@ def entries : List ConstInfo :=
    ⟨iMul, [], (Pi (k iNat) (Pi (k iNat) (k iNat))), .defn mulBody⟩,
    ⟨iTwo64, [], (k iNat), .defn two64Body⟩,
    ⟨iLt, [], (Pi (k iNat) (Pi (k iNat) propS)), .defn ltBody⟩,
-   ⟨iWithin, [], (Pi (k iLbls) (Pi (k iNats) propS)), .defn withinBody⟩,
-   ⟨iMemN, [], (Pi (k iNat) (Pi (k iNats) propS)), .defn memNBody⟩,
-   ⟨iMemL, [], (Pi (k iNat) (Pi (k iLbls) propS)), .defn memLBody⟩,
+   ⟨iWithin, [], (Pi (k iLbls) (Pi (k iLbls) propS)), .defn withinBody⟩,
+   ⟨iMemL, [], (Pi (k iNat) (Pi (k iCode) (Pi (k iLbls) propS))), .defn memLBody⟩,
    ⟨iEither, [], (Pi propS (Pi propS propS)), .defn eitherBody⟩,
    ⟨iAbsurd, [], propS, .defn absurdBody⟩,
+   ⟨iTms, [], typeS, .induct ⟨0, 0, [iTmsNil, iTmsCons], [iTms], true, (.succ .zero), []⟩⟩,
+   ⟨iTmsNil, [], (k iTms), .ctor iTms 0 0 0⟩,
+   ⟨iTmsCons, [], (Pi (k iTm) (Pi (k iTms) (k iTms))), .ctor iTms 1 0 2⟩,
+   ⟨iTmsRec, [1], (Pi (Pi (k iTms) (.sort (.param 1))) (Pi (v 0 ⬝ (k iTmsNil)) (Pi (Pi (k iTm) (Pi (k iTms) (Pi (v 3 ⬝ (v 0)) (v 4 ⬝ (k iTmsCons ⬝
+     (v 2) ⬝ (v 1)))))) (Pi (k iTms) (v 3 ⬝ (v 0)))))), .recursor ⟨iTms, 0, 1, 2, 0, [⟨iTmsNil, 0, (L (Pi (k iTms) (.sort (.param 1))) (L (v 0 ⬝ (k
+     iTmsNil)) (L (Pi (k iTm) (Pi (k iTms) (Pi (v 3 ⬝ (v 0)) (v 4 ⬝ (k iTmsCons ⬝ (v 2) ⬝ (v 1)))))) (v 1))))⟩, ⟨iTmsCons, 2, (L (Pi (k iTms) (.sort
+     (.param 1))) (L (v 0 ⬝ (k iTmsNil)) (L (Pi (k iTm) (Pi (k iTms) (Pi (v 3 ⬝ (v 0)) (v 4 ⬝ (k iTmsCons ⬝ (v 2) ⬝ (v 1)))))) (L (k iTm) (L (k
+     iTms) (v 2 ⬝ (v 1) ⬝ (v 0) ⬝ (.const iTmsRec [(.param 1)] ⬝ (v 4) ⬝ (v 3) ⬝ (v 2) ⬝ (v 0))))))))⟩], true⟩⟩,
    ⟨iLbls, [], typeS, .induct ⟨0, 0, [iLblsNil, iLblsCons], [iLbls], true, (.succ .zero), []⟩⟩,
    ⟨iLblsNil, [], (k iLbls), .ctor iLbls 0 0 0⟩,
    ⟨iLblsCons, [], (Pi (k iNat) (Pi (k iCode) (Pi (k iLbls) (k iLbls)))), .ctor iLbls 1 0 3⟩,
@@ -487,14 +493,6 @@ def entries : List ConstInfo :=
      (v 1))))))) (v 1))))⟩, ⟨iLblsCons, 3, (L (Pi (k iLbls) (.sort (.param 1))) (L (v 0 ⬝ (k iLblsNil)) (L (Pi (k iNat) (Pi (k iCode) (Pi (k iLbls)
      (Pi (v 4 ⬝ (v 0)) (v 5 ⬝ (k iLblsCons ⬝ (v 3) ⬝ (v 2) ⬝ (v 1))))))) (L (k iNat) (L (k iCode) (L (k iLbls) (v 3 ⬝ (v 2) ⬝ (v 1) ⬝ (v 0) ⬝
      (.const iLblsRec [(.param 1)] ⬝ (v 5) ⬝ (v 4) ⬝ (v 3) ⬝ (v 0)))))))))⟩], true⟩⟩,
-   ⟨iTms, [], typeS, .induct ⟨0, 0, [iTmsNil, iTmsCons], [iTms], true, (.succ .zero), []⟩⟩,
-   ⟨iTmsNil, [], (k iTms), .ctor iTms 0 0 0⟩,
-   ⟨iTmsCons, [], (Pi (k iTm) (Pi (k iTms) (k iTms))), .ctor iTms 1 0 2⟩,
-   ⟨iTmsRec, [1], (Pi (Pi (k iTms) (.sort (.param 1))) (Pi (v 0 ⬝ (k iTmsNil)) (Pi (Pi (k iTm) (Pi (k iTms) (Pi (v 3 ⬝ (v 0)) (v 4 ⬝ (k iTmsCons ⬝
-     (v 2) ⬝ (v 1)))))) (Pi (k iTms) (v 3 ⬝ (v 0)))))), .recursor ⟨iTms, 0, 1, 2, 0, [⟨iTmsNil, 0, (L (Pi (k iTms) (.sort (.param 1))) (L (v 0 ⬝ (k
-     iTmsNil)) (L (Pi (k iTm) (Pi (k iTms) (Pi (v 3 ⬝ (v 0)) (v 4 ⬝ (k iTmsCons ⬝ (v 2) ⬝ (v 1)))))) (v 1))))⟩, ⟨iTmsCons, 2, (L (Pi (k iTms) (.sort
-     (.param 1))) (L (v 0 ⬝ (k iTmsNil)) (L (Pi (k iTm) (Pi (k iTms) (Pi (v 3 ⬝ (v 0)) (v 4 ⬝ (k iTmsCons ⬝ (v 2) ⬝ (v 1)))))) (L (k iTm) (L (k
-     iTms) (v 2 ⬝ (v 1) ⬝ (v 0) ⬝ (.const iTmsRec [(.param 1)] ⬝ (v 4) ⬝ (v 3) ⬝ (v 2) ⬝ (v 0))))))))⟩], true⟩⟩,
    ⟨iCode, [], typeS, .induct ⟨0, 0, [iCodeSet, iCodeAssert, iCodeSeq, iCodeLoop], [iCode], true, (.succ .zero), []⟩⟩,
    ⟨iCodeSet, [], (Pi (k iTm) (k iCode)), .ctor iCode 0 0 1⟩,
    ⟨iCodeAssert, [], (Pi (k iFm) (k iCode)), .ctor iCode 1 0 1⟩,
@@ -627,14 +625,6 @@ def entries : List ConstInfo :=
      9 ⬝ (v 1)) (Pi (v 10 ⬝ (v 1)) (v 11 ⬝ (k iTmOp ⬝ (v 4) ⬝ (v 3) ⬝ (v 2)))))))) (L (Pi (k iTm) (Pi (k iTm) (Pi (k iTm) (Pi (k iTm) (Pi (v 11 ⬝ (v
      3)) (Pi (v 12 ⬝ (v 3)) (Pi (v 13 ⬝ (v 3)) (Pi (v 14 ⬝ (v 3)) (v 15 ⬝ (k iTmSig ⬝ (v 7) ⬝ (v 6) ⬝ (v 5) ⬝ (v 4))))))))))) (L (Pi (k iNat) (v 9 ⬝
      (k iTmExt ⬝ (v 0)))) (L (k iNat) (v 1 ⬝ (v 0)))))))))))))⟩], true⟩⟩,
-   ⟨iNats, [], typeS, .induct ⟨0, 0, [iNatsNil, iNatsCons], [iNats], true, (.succ .zero), []⟩⟩,
-   ⟨iNatsNil, [], (k iNats), .ctor iNats 0 0 0⟩,
-   ⟨iNatsCons, [], (Pi (k iNat) (Pi (k iNats) (k iNats))), .ctor iNats 1 0 2⟩,
-   ⟨iNatsRec, [1], (Pi (Pi (k iNats) (.sort (.param 1))) (Pi (v 0 ⬝ (k iNatsNil)) (Pi (Pi (k iNat) (Pi (k iNats) (Pi (v 3 ⬝ (v 0)) (v 4 ⬝ (k
-     iNatsCons ⬝ (v 2) ⬝ (v 1)))))) (Pi (k iNats) (v 3 ⬝ (v 0)))))), .recursor ⟨iNats, 0, 1, 2, 0, [⟨iNatsNil, 0, (L (Pi (k iNats) (.sort (.param
-     1))) (L (v 0 ⬝ (k iNatsNil)) (L (Pi (k iNat) (Pi (k iNats) (Pi (v 3 ⬝ (v 0)) (v 4 ⬝ (k iNatsCons ⬝ (v 2) ⬝ (v 1)))))) (v 1))))⟩, ⟨iNatsCons, 2,
-     (L (Pi (k iNats) (.sort (.param 1))) (L (v 0 ⬝ (k iNatsNil)) (L (Pi (k iNat) (Pi (k iNats) (Pi (v 3 ⬝ (v 0)) (v 4 ⬝ (k iNatsCons ⬝ (v 2) ⬝ (v
-     1)))))) (L (k iNat) (L (k iNats) (v 2 ⬝ (v 1) ⬝ (v 0) ⬝ (.const iNatsRec [(.param 1)] ⬝ (v 4) ⬝ (v 3) ⬝ (v 2) ⬝ (v 0))))))))⟩], true⟩⟩,
    ⟨iPorts, [], typeS, .induct ⟨0, 0, [iPortsNil, iPortsCons], [iPorts], true, (.succ .zero), []⟩⟩,
    ⟨iPortsNil, [], (k iPorts), .ctor iPorts 0 0 0⟩,
    ⟨iPortsCons, [], (Pi (k iNat) (Pi (k iBits) (Pi (k iPorts) (k iPorts)))), .ctor iPorts 1 0 3⟩,
@@ -650,7 +640,7 @@ def env : Env := ⟨entries, none⟩
 /-! ## The statements about given arguments -/
 
 open PanZk.ZkLean.VaultFloor (Bits)
-open PanZk.ZkLean.AgileVerifier (Tm Fm Code Tms Nats Ports Lbls)
+open PanZk.ZkLean.AgileVerifier (Tm Fm Code Tms Ports Lbls)
 
 def tmE : Tm → Expr
   | .lit b => k iTmLit ⬝ bitsE b
@@ -679,10 +669,6 @@ def tmsE : Tms → Expr
   | .nil => k iTmsNil
   | .cons t r => k iTmsCons ⬝ tmE t ⬝ tmsE r
 
-def natsE : Nats → Expr
-  | .nil => k iNatsNil
-  | .cons n r => k iNatsCons ⬝ indexE n ⬝ natsE r
-
 def portsE : Ports → Expr
   | .nil => k iPortsNil
   | .cons kind cap r => k iPortsCons ⬝ indexE kind ⬝ bitsE cap ⬝ portsE r
@@ -692,15 +678,15 @@ def lblsE : Lbls → Expr
   | .cons n spec r => k iLblsCons ⬝ indexE n ⬝ codeE spec ⬝ lblsE r
 
 /-- `AdmitsVerifier ports exit permitted code vk rounds bound com view inv labels`. -/
-def goalE (ports : Ports) (exit : Nat) (permitted : Nats) (code : Code) (vk : Tms) (rounds : Nat) (bound : Bits) (com : Tm) (view : Tms) (inv : Fm)
+def goalE (ports : Ports) (exit : Nat) (permitted : Lbls) (code : Code) (vk : Tms) (rounds : Nat) (bound : Bits) (com : Tm) (view : Tms) (inv : Fm)
     (labels : Lbls) : Expr :=
-  k iAdmitsVerifier ⬝ portsE ports ⬝ indexE exit ⬝ natsE permitted ⬝ codeE code ⬝ tmsE vk ⬝ indexE rounds ⬝ bitsE bound ⬝ tmE com ⬝ tmsE view ⬝
+  k iAdmitsVerifier ⬝ portsE ports ⬝ indexE exit ⬝ lblsE permitted ⬝ codeE code ⬝ tmsE vk ⬝ indexE rounds ⬝ bitsE bound ⬝ tmE com ⬝ tmsE view ⬝
     fmE inv ⬝ lblsE labels
 
 /-- `CagedVerifier ports permitted code vk rounds bound com view inv labels`. -/
-def goalCagedE (ports : Ports) (permitted : Nats) (code : Code) (vk : Tms) (rounds : Nat) (bound : Bits) (com : Tm) (view : Tms) (inv : Fm)
+def goalCagedE (ports : Ports) (permitted : Lbls) (code : Code) (vk : Tms) (rounds : Nat) (bound : Bits) (com : Tm) (view : Tms) (inv : Fm)
     (labels : Lbls) : Expr :=
-  k iCagedVerifier ⬝ portsE ports ⬝ natsE permitted ⬝ codeE code ⬝ tmsE vk ⬝ indexE rounds ⬝ bitsE bound ⬝ tmE com ⬝ tmsE view ⬝ fmE inv ⬝
+  k iCagedVerifier ⬝ portsE ports ⬝ lblsE permitted ⬝ codeE code ⬝ tmsE vk ⬝ indexE rounds ⬝ bitsE bound ⬝ tmE com ⬝ tmsE view ⬝ fmE inv ⬝
     lblsE labels
 
 /-- `Refines code vk rounds bound spec`. -/

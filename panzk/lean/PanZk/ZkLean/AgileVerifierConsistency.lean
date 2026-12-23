@@ -22,7 +22,7 @@ open PanZk.ZkLean PanZk.ZkLean.KernelPrelude PanZk.ZkLean.AgileVerifierEnv PanZk
 open PanZk.ZkLean.KernelModel hiding entries val constVal
 open PanZk.ZkLean.KernelConsistency (Below)
 open PanZk.ZkLean.VaultFloor (Bits)
-open PanZk.ZkLean.AgileVerifier (Tm Fm Code Tms Nats Ports Lbls AdmitsVerifier CagedVerifier Refines Migrates)
+open PanZk.ZkLean.AgileVerifier (Tm Fm Code Tms Ports Lbls AdmitsVerifier CagedVerifier Refines Migrates)
 
 set_option autoImplicit false
 
@@ -58,10 +58,6 @@ theorem v_tmsE : ∀ l, V (vals M) ℓ ρ (tmsE l) σ l
   | .nil => v_const rfl
   | .cons t r => v_app (v_app (v_const (t := Tms.cons) rfl) (v_tmE t)) (v_tmsE r)
 
-theorem v_natsE : ∀ l, V (vals M) ℓ ρ (natsE l) σ l
-  | .nil => v_const rfl
-  | .cons n r => v_app (v_app (v_const (t := Nats.cons) rfl) (v_index n)) (v_natsE r)
-
 theorem v_portsE : ∀ l, V (vals M) ℓ ρ (portsE l) σ l
   | .nil => v_const rfl
   | .cons n b r => v_app (v_app (v_app (v_const (t := Ports.cons) rfl) (v_index n)) (v_bitsE b)) (v_portsE r)
@@ -71,17 +67,17 @@ theorem v_lblsE : ∀ l, V (vals M) ℓ ρ (lblsE l) σ l
   | .cons n e r => v_app (v_app (v_app (v_const (t := Lbls.cons) rfl) (v_index n)) (v_codeE e)) (v_lblsE r)
 
 section Goals
-variable (ports : Ports) (exit : Nat) (permitted : Nats) (code : Code) (vk : Tms) (rounds : Nat) (bound : Bits) (com : Tm) (view : Tms) (inv : Fm)
+variable (ports : Ports) (exit : Nat) (permitted : Lbls) (code : Code) (vk : Tms) (rounds : Nat) (bound : Bits) (com : Tm) (view : Tms) (inv : Fm)
   (labels : Lbls)
 
 theorem v_goalE : V (vals M) ℓ ρ (goalE ports exit permitted code vk rounds bound com view inv labels) σ
     (AdmitsVerifier ports exit permitted code vk rounds bound com view inv labels) :=
   v_app (v_app (v_app (v_app (v_app (v_app (v_app (v_app (v_app (v_app (v_app (v_const (t := AdmitsVerifier) rfl) (v_portsE ports)) (v_index exit))
-    (v_natsE permitted)) (v_codeE code)) (v_tmsE vk)) (v_index rounds)) (v_bitsE bound)) (v_tmE com)) (v_tmsE view)) (v_fmE inv)) (v_lblsE labels)
+    (v_lblsE permitted)) (v_codeE code)) (v_tmsE vk)) (v_index rounds)) (v_bitsE bound)) (v_tmE com)) (v_tmsE view)) (v_fmE inv)) (v_lblsE labels)
 
 theorem v_goalCagedE : V (vals M) ℓ ρ (goalCagedE ports permitted code vk rounds bound com view inv labels) σ
     (CagedVerifier ports permitted code vk rounds bound com view inv labels) :=
-  v_app (v_app (v_app (v_app (v_app (v_app (v_app (v_app (v_app (v_app (v_const (t := CagedVerifier) rfl) (v_portsE ports)) (v_natsE permitted))
+  v_app (v_app (v_app (v_app (v_app (v_app (v_app (v_app (v_app (v_app (v_const (t := CagedVerifier) rfl) (v_portsE ports)) (v_lblsE permitted))
     (v_codeE code)) (v_tmsE vk)) (v_index rounds)) (v_bitsE bound)) (v_tmE com)) (v_tmsE view)) (v_fmE inv)) (v_lblsE labels)
 
 theorem v_goalRefinesE (spec : Code) : V (vals M) ℓ ρ (goalRefinesE code vk rounds bound spec) σ (Refines code vk rounds bound spec) :=
@@ -106,7 +102,7 @@ theorem of_model (M : SetModel.{w} N) (hN : 0 < N) {lps : List Nat} {pf g : Expr
   prop_of_proof (agileModel M hN) hg h
 
 section Below
-variable {lps : List Nat} {ports : Ports} {exit : Nat} {permitted : Nats} {code : Code} {vk : Tms} {rounds : Nat} {bound : Bits} {com : Tm}
+variable {lps : List Nat} {ports : Ports} {exit : Nat} {permitted : Lbls} {code : Code} {vk : Tms} {rounds : Nat} {bound : Bits} {com : Tm}
   {view : Tms} {inv : Fm} {labels : Lbls} {pf : Expr}
 
 /-- **A kernel proof of the statement about a cell's verifier makes Lean's statement about it true**, if it types only `Prop`, `Type` and

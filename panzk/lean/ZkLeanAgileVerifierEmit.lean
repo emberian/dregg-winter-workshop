@@ -39,7 +39,7 @@ def iface : List Name :=
   [``Eq, ``rfl, ``congrArg, ``And, ``Exists, ``True, ``Nat, ``PanZk.ZkLean.VaultFloor.num] ++ formers.map (·.1)
 
 /-- No external verifier is permitted. -/
-def noneE : Lean.Expr := .const ``AgileVerifier.Nats.nil []
+def noneE : Lean.Expr := .const ``AgileVerifier.Lbls.nil []
 
 /-- What is exported: the name of the files, the theorem and its arguments. -/
 def statements : List (String × String × List Lean.Expr) :=
@@ -59,7 +59,7 @@ def fuelOfRefusals : Nat := 60
 /-! ## Reading a goal's arguments -/
 
 open PanZk.ZkLean.VaultFloor (Bits)
-open PanZk.ZkLean.AgileVerifier (Tm Fm Code Tms Nats Ports Lbls)
+open PanZk.ZkLean.AgileVerifier (Tm Fm Code Tms Ports Lbls)
 
 /-- The constructor or former at the head of a term, and its arguments. -/
 def headOf (e : Lean.Expr) : Name × List Lean.Expr := (e.getAppFn.constName, e.getAppArgs.toList)
@@ -106,11 +106,6 @@ partial def tmsOf (e : Lean.Expr) : Option Tms := match headOf e with
   | (``Tms.cons, [t, r]) => return .cons (← tmOf t) (← tmsOf r)
   | _ => none
 
-partial def natsOf (e : Lean.Expr) : Option Nats := match headOf e with
-  | (``Nats.nil, []) => some .nil
-  | (``Nats.cons, [n, r]) => return .cons (← natOf n) (← natsOf r)
-  | _ => none
-
 partial def portsOf (e : Lean.Expr) : Option Ports := match headOf e with
   | (``Ports.nil, []) => some .nil
   | (``Ports.cons, [k, c, r]) => return .cons (← natOf k) (← bitsOf c) (← portsOf r)
@@ -125,10 +120,10 @@ open PanZk.ZkLean.AgileVerifierEnv in
 /-- The goal as the environment's file writes it, from the statement's arguments. -/
 def goalOf (e : Lean.Expr) : Option PanZk.ZkLean.Expr := match headOf e with
   | (``AgileVerifier.AdmitsVerifier, [p, x, per, c, vk, n, b, com, view, inv, l]) =>
-    return goalE (← portsOf p) (← natOf x) (← natsOf per) (← codeOf c) (← tmsOf vk) (← natOf n) (← bitsOf b) (← tmOf com) (← tmsOf view) (← fmOf inv)
+    return goalE (← portsOf p) (← natOf x) (← lblsOf per) (← codeOf c) (← tmsOf vk) (← natOf n) (← bitsOf b) (← tmOf com) (← tmsOf view) (← fmOf inv)
       (← lblsOf l)
   | (``AgileVerifier.CagedVerifier, [p, per, c, vk, n, b, com, view, inv, l]) =>
-    return goalCagedE (← portsOf p) (← natsOf per) (← codeOf c) (← tmsOf vk) (← natOf n) (← bitsOf b) (← tmOf com) (← tmsOf view) (← fmOf inv)
+    return goalCagedE (← portsOf p) (← lblsOf per) (← codeOf c) (← tmsOf vk) (← natOf n) (← bitsOf b) (← tmOf com) (← tmsOf view) (← fmOf inv)
       (← lblsOf l)
   | (``AgileVerifier.Refines, [c, vk, n, b, spec]) =>
     return goalRefinesE (← codeOf c) (← tmsOf vk) (← natOf n) (← bitsOf b) (← codeOf spec)

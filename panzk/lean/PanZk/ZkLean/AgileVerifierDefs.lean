@@ -13,7 +13,7 @@ namespace PanZk.ZkLean.AgileVerifierModel
 open PanZk.ZkLean PanZk.ZkLean.KernelPrelude PanZk.ZkLean.AgileVerifierEnv PanZk.ZkLean.KernelData PanZk.ZkLean.KernelPreludeModel
 open PanZk.ZkLean.KernelModel hiding val entries constVal
 open PanZk.ZkLean.VaultFloor (Bits)
-open PanZk.ZkLean.AgileVerifier (Tm Fm Code Tms Nats Ports Lbls)
+open PanZk.ZkLean.AgileVerifier (Tm Fm Code Tms Ports Lbls)
 open Rep
 open PanZk.ZkLean.KernelDen
 
@@ -30,8 +30,6 @@ theorem d_either (hN : 0 < N) : V (vals M) ℓ ρ eitherBody σ @AgileVerifier.E
   delta eitherBody AgileVerifier.Either; den
 theorem d_memL (hN : 0 < N) : V (vals M) ℓ ρ memLBody σ @AgileVerifier.MemL := by
   delta memLBody AgileVerifier.MemL; den
-theorem d_memN (hN : 0 < N) : V (vals M) ℓ ρ memNBody σ @AgileVerifier.MemN := by
-  delta memNBody AgileVerifier.MemN; den
 theorem d_within : V (vals M) ℓ ρ withinBody σ @AgileVerifier.Within := by
   delta withinBody AgileVerifier.Within; den
 theorem d_lt : V (vals M) ℓ ρ ltBody σ @AgileVerifier.Lt := by
@@ -82,8 +80,8 @@ theorem d_distinct : V (vals M) ℓ ρ distinctBody σ @AgileVerifier.Distinct :
   delta distinctBody AgileVerifier.Distinct; den
 theorem d_sound (hN : 0 < N) : V (vals M) ℓ ρ soundBody σ @AgileVerifier.Sound := by
   delta soundBody AgileVerifier.Sound; den
-theorem d_pair : V (vals M) ℓ ρ pairBody σ @AgileVerifier.pair := by
-  delta pairBody AgileVerifier.pair; den
+theorem d_head : V (vals M) ℓ ρ headBody σ @AgileVerifier.head := by
+  delta headBody AgileVerifier.head; den
 theorem d_root : V (vals M) ℓ ρ rootBody σ @AgileVerifier.root := by
   delta rootBody AgileVerifier.root; den
 theorem d_signed : V (vals M) ℓ ρ signedBody σ @AgileVerifier.Signed := by
@@ -124,6 +122,8 @@ theorem d_cagedVerifier : V (vals M) ℓ ρ cagedVerifierBody σ @AgileVerifier.
   delta cagedVerifierBody AgileVerifier.CagedVerifier; den
 theorem d_refines : V (vals M) ℓ ρ refinesBody σ @AgileVerifier.Refines := by
   delta refinesBody AgileVerifier.Refines; den
+theorem d_pair : V (vals M) ℓ ρ pairBody σ @AgileVerifier.pair := by
+  delta pairBody AgileVerifier.pair; den
 theorem d_carried : V (vals M) ℓ ρ carriedBody σ @AgileVerifier.Carried := by
   delta carriedBody AgileVerifier.Carried; den
 theorem d_migrates : V (vals M) ℓ ρ migratesBody σ @AgileVerifier.Migrates := by

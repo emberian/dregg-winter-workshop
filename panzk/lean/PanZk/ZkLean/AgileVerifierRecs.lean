@@ -13,7 +13,7 @@ namespace PanZk.ZkLean.AgileVerifierModel
 open PanZk.ZkLean PanZk.ZkLean.KernelPrelude PanZk.ZkLean.AgileVerifierEnv PanZk.ZkLean.KernelData PanZk.ZkLean.KernelPreludeModel
 open PanZk.ZkLean.KernelModel hiding val entries constVal
 open PanZk.ZkLean.VaultFloor (Bits)
-open PanZk.ZkLean.AgileVerifier (Tm Fm Code Tms Nats Ports Lbls)
+open PanZk.ZkLean.AgileVerifier (Tm Fm Code Tms Ports Lbls)
 open Rep
 
 set_option autoImplicit false
@@ -91,21 +91,6 @@ theorem v_tmsRec {X : Type} [Rep M X] {R e0 e1 : Expr} {A' : X} {B' : Tm → Tms
     ⟨h0, h1, trivial⟩ fun t => by induction t <;> rec_case
 
 macro_rules | `(tactic| den_rec) => `(tactic| refine v_tmsRec (fun _ => ?_) ?_ ?_)
-
-/-! ## `Nats` -/
-
-theorem isNats : IsData (vals M) natsData :=
-  isData rfl (fun _ => rfl) (by simp [Data.others, natsData] <;> repeat' first | exact rfl | apply And.intro)
-    ⟨fun _ => Data.con_nil (T := Nats) rfl,
-     fun _ => Data.con_step (A := Nat) fun _ => Data.con_step (A := Nats) fun _ => Data.con_nil (T := Nats) rfl, trivial⟩ fun _ => rfl
-
-theorem v_natsRec {X : Type} [Rep M X] {R e0 e1 : Expr} {A' : X} {B' : Nat → Nats → X → X}
-    (hR : ∀ p, IsT (vals M) ℓ ρ R (p :: σ) X) (h0 : V (vals M) ℓ ρ e0 σ A') (h1 : V (vals M) ℓ ρ e1 σ B') :
-    V (vals M) ℓ ρ (.app (.app (.app (.const iNatsRec [.succ .zero]) (.lam (k iNats) R)) e0) e1) σ (@Nats.rec (fun _ => X) A' B' : Nats → X) :=
-  Data.v_rec (T := Nats) (S := natsData) (es := [e0, e1]) (hs := [c A', c B']) isNats hR
-    ⟨h0, h1, trivial⟩ fun t => by induction t <;> rec_case
-
-macro_rules | `(tactic| den_rec) => `(tactic| refine v_natsRec (fun _ => ?_) ?_ ?_)
 
 /-! ## `Ports` -/
 

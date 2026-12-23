@@ -5,7 +5,7 @@ import PanZk.ZkLean.KernelDen
 /-!
 # PanZk.ZkLean.AgileVerifierValues — what the constants of the verifier statements stand for in a set model
 
-The programs a cell's verifier is written in, `Tm`, `Fm`, `Code`, and the lists `Tms`, `Nats`, `Ports` and `Lbls` are plain inductive types: each
+The programs a cell's verifier is written in, `Tm`, `Fm`, `Code`, and the lists `Tms`, `Ports` and `Lbls` are plain inductive types: each
 is described (`tmData` …), and is the set of numbers by a code that every number is of one term (`tmCode`, `tmAt`). A constructor and a
 definition denote Lean's own, and a recursor is its description's. `vals M` gives every name of `AgileVerifierEnv.env` its value.
 -/
@@ -15,7 +15,7 @@ namespace PanZk.ZkLean.AgileVerifierModel
 open PanZk.ZkLean PanZk.ZkLean.KernelPrelude PanZk.ZkLean.AgileVerifierEnv PanZk.ZkLean.KernelData PanZk.ZkLean.KernelPreludeModel
 open PanZk.ZkLean.KernelModel hiding val entries constVal
 open PanZk.ZkLean.VaultFloor (Bits)
-open PanZk.ZkLean.AgileVerifier (Tm Fm Code Tms Nats Ports Lbls)
+open PanZk.ZkLean.AgileVerifier (Tm Fm Code Tms Ports Lbls)
 open Rep
 
 set_option autoImplicit false
@@ -154,30 +154,6 @@ theorem tms_surj : ∀ n, ∃ t, tmsCode t = n :=
 noncomputable instance : Rep M Tms := .coded tmsCode tmsAt tmsAt_code (enc_dec tmsAt_code tms_surj)
 instance : IsCode M Tms tmsCode := ⟨rfl, fun _ => rfl, tms_surj⟩
 
-def natsData : Data :=
-  ⟨iNats, iNatsRec, 1, [(iNatsNil, []), (iNatsCons, [.of iNat, .self])]⟩
-
-def natsCode : Nats → Nat
-  | .nil => natsData.con 0 []
-  | .cons a b => natsData.con 1 [a, natsCode b]
-
-def natsAlg : Nat → List Nat → List Nats → Nats
-  | 0, _, _ => .nil
-  | 1, [a, _], [b] => .cons a b
-  | _, _, _ => .nil
-
-abbrev natsAt : Nat → Nats := natsData.fold rfl natsAlg
-
-theorem natsAt_code (t : Nats) : natsAt (natsCode t) = t := by induction t <;> code_case
-
-theorem nats_surj : ∀ n, ∃ t, natsCode t = n :=
-  Data.ind_ctors (S := natsData) rfl
-    ⟨⟨.nil, rfl⟩,
-     fun a _ ⟨b, hb⟩ => ⟨.cons a b, hb ▸ rfl⟩, trivial⟩
-
-noncomputable instance : Rep M Nats := .coded natsCode natsAt natsAt_code (enc_dec natsAt_code nats_surj)
-instance : IsCode M Nats natsCode := ⟨rfl, fun _ => rfl, nats_surj⟩
-
 def portsData : Data :=
   ⟨iPorts, iPortsRec, 1, [(iPortsNil, []), (iPortsCons, [.of iNat, .of iBits, .self])]⟩
 
@@ -231,13 +207,13 @@ instance : IsCode M Lbls lblsCode := ⟨rfl, fun _ => rfl, lbls_surj⟩
 variable (M) in
 noncomputable def constVal (i : Nat) (ns : List Nat) : Pt M :=
   match i with
-  | iTm | iFm | iCode | iTms | iNats | iPorts | iLbls => (M.nat, M.U 1)
+  | iTm | iFm | iCode | iTms | iPorts | iLbls => (M.nat, M.U 1)
   | iPortsNil => lean M Ports.nil
   | iPortsCons => lean M Ports.cons
   | iPortsRec => portsData.recV rfl (ns.getD 0 0)
-  | iNatsNil => lean M Nats.nil
-  | iNatsCons => lean M Nats.cons
-  | iNatsRec => natsData.recV rfl (ns.getD 0 0)
+  | iLblsNil => lean M Lbls.nil
+  | iLblsCons => lean M Lbls.cons
+  | iLblsRec => lblsData.recV rfl (ns.getD 0 0)
   | iCodeSet => lean M Code.set
   | iCodeAssert => lean M Code.assert
   | iCodeSeq => lean M Code.seq
@@ -261,13 +237,9 @@ noncomputable def constVal (i : Nat) (ns : List Nat) : Pt M :=
   | iTmsNil => lean M Tms.nil
   | iTmsCons => lean M Tms.cons
   | iTmsRec => tmsData.recV rfl (ns.getD 0 0)
-  | iLblsNil => lean M Lbls.nil
-  | iLblsCons => lean M Lbls.cons
-  | iLblsRec => lblsData.recV rfl (ns.getD 0 0)
   | iAbsurd => lean M AgileVerifier.Absurd
   | iEither => lean M AgileVerifier.Either
   | iMemL => lean M AgileVerifier.MemL
-  | iMemN => lean M AgileVerifier.MemN
   | iWithin => lean M AgileVerifier.Within
   | iLt => lean M AgileVerifier.Lt
   | iTwo64 => lean M AgileVerifier.two64
@@ -293,7 +265,7 @@ noncomputable def constVal (i : Nat) (ns : List Nat) : Pt M :=
   | iInvHolds => lean M AgileVerifier.holds
   | iDistinct => lean M AgileVerifier.Distinct
   | iSound => lean M AgileVerifier.Sound
-  | iPair => lean M AgileVerifier.pair
+  | iHead => lean M AgileVerifier.head
   | iRoot => lean M AgileVerifier.root
   | iSigned => lean M AgileVerifier.Signed
   | iKindAt => lean M AgileVerifier.kindAt
@@ -314,6 +286,7 @@ noncomputable def constVal (i : Nat) (ns : List Nat) : Pt M :=
   | iAdmitsVerifier => lean M AgileVerifier.AdmitsVerifier
   | iCagedVerifier => lean M AgileVerifier.CagedVerifier
   | iRefines => lean M AgileVerifier.Refines
+  | iPair => lean M AgileVerifier.pair
   | iCarried => lean M AgileVerifier.Carried
   | iMigrates => lean M AgileVerifier.Migrates
   | _ => preludeVal M i ns
