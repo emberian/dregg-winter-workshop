@@ -290,6 +290,7 @@ import PanZk.ZkLean.VaultFloorDefs
 import PanZk.ZkLean.VaultFloorModel
 import PanZk.ZkLean.VaultFloorConsistency
 import PanZk.ZkLean.VaultFloorRun
+import PanZk.ZkLean.AgileVerifier
 import PanZk.ZkLean.SemVmBook
 import PanZk.Authmesh.CapFoldSlabEmit
 import PanZk.Authmesh.Decision
