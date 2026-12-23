@@ -1747,7 +1747,7 @@ def zlCheckEqStructSrc : SemSrc := SP.region 9 "check_eq_struct" 1 do
   SP.hashAlloc one fw0 fw1 fw2 z
 
 /-- **`R_10: check_cong_subst_app`** (`cost = 1`):
-Covers `CongApp (0)`, `SortEq/ConstLevels (2)`, `TySort (3)`, `TyFVar (4)`,
+Covers `CongApp (0)`, `SortEq/ConstLevels (2)`, `TySort (3)` for a level below three, `TyFVar (4)`,
 `TyLit (5)`, `TyApp / ModusPonens (6)`, `OpKeep/OpAbsKeep/LInstKeep (7)`, `OpLeaf/OpVar (8)`,
 `OpCong (9)`, and `HashEquiv (10)`. No row types a projection, so there is no congruence for one:
 `sub = 1` traps. `CongApp` takes `f ≡ f' : Π (x : A), B` and `a ≡ a' : A` and concludes at `B[a]`,
@@ -2026,6 +2026,10 @@ def zlCheckCongSubstAppSrc : SemSrc := SP.region 10 "check_cong_subst_app" 1 do
   let ehL ← SP.hashRead s10 (← SP.addK eL 2#64)
   let ehR ← SP.hashRead s10 (← SP.addK eR 2#64)
   requireHashEqWhen s10 ehL ehR
+  -- `s3: TySort` again: the level is closed and below three, so a run types `Prop`, `Type` and `Type 1` and no higher sort
+  -- (`PanZk.ZkLean.KernelLow`), and what it proves is true in a set model with three universes:
+  requireEqWhen s3 (← SP.and (← SP.shr lmL 8) one) z
+  requireLtWhen s3 (← SP.shr lmL 16) (← SP.const 3#64)
   SP.hashAlloc one fw0 fw1 fw2 fw3
 
 /-- **`R_11: check_bind_iota`** (`cost = 1`):

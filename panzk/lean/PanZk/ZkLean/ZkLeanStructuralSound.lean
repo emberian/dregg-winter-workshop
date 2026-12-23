@@ -126,13 +126,14 @@ def RowLevels : Prop :=
       (entD2 (rd eL) ≠ entD2 (rd eR) →
         LvlListEqAt CallOk bundlePtr (entD2 (rd eL)) (entD2 (rd eR))))
 
-/-- `sub = 3`: `sort u : sort (succ u)` for a level without parameters. -/
+/-- `sub = 3`: `sort u : sort (succ u)` for a level without parameters, below three. -/
 def RowTySort : Prop :=
   ∃ eL eR lL lR, Open (factA row) eL ∧ Open (factB row) eR ∧ OpenLvl (entD2 (rd eL)) lL ∧
     OpenLvl (entD2 (rd eR)) lR ∧
     factCls row = 1#64 ∧ entTag (rd eL) = 2#64 ∧ entLp (rd eL) = 0#64 ∧ entTag (rd eR) = 2#64 ∧
     entTag (rd lR) = 1#64 ∧ entK1 (rd lR) = entD2 (rd eL) ∧
-    CtxCited mem CallOk advPtr bundlePtr (factG row) spec1
+    CtxCited mem CallOk advPtr bundlePtr (factG row) spec1 ∧
+    entBit8 (rd lL) = 0#64 ∧ (lvlVal (rd lL)).toNat < 3
 
 /-- `sub = 4`: a variable has its declared type. -/
 def RowTyFVar : Prop :=

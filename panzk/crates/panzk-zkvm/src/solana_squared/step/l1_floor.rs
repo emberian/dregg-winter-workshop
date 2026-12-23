@@ -22,7 +22,7 @@ pub const ROOM: &str = "floor";
 /// Regions a closed theorem of the interface does not use have none: imports, multiplication, upgrades by reflection, and new inductive
 /// types. The statement of four payments (`split_admitted`) takes 89 of a hundred lanes of the largest.
 pub fn room() -> SemTileCounts {
-    let mut activations = vec![1, 1 << 10, 1 << 7, 0, 1 << 16, 1 << 7, 1 << 8, 1 << 14, 1 << 12, 1 << 13, 1 << 15, 1 << 12, 1 << 17, 1 << 16];
+    let mut activations = vec![1, 1 << 10, 1 << 7, 0, 1 << 16, 1 << 8, 1 << 8, 1 << 14, 1 << 12, 1 << 13, 1 << 15, 1 << 12, 1 << 17, 1 << 16];
     activations.resize(zklean_semvm_program().regions().len(), 0);
     SemTileCounts { activations, arena_words: 1 << 21, hash_ops: 1 << 15 }
 }

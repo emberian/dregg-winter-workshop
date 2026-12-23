@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.SolanaSquaredBook.BatchSpan
 import PanZk.Zkvm.SolanaSquaredVault
+import PanZk.ZkLean.VaultFloorRun
 
 /-!
 # A treasury's upgrade on L1, on nobody's word
@@ -11,8 +12,10 @@ itself (`Call.finds`, `.vaultFloor`): it writes the statement about the floor an
 finished the check of a proof that the `.zolean` kernel accepts a proof of *that* statement, under the key the instance names; and it
 makes the key's digest. An update of the treasury it evaluates, gate by gate (`evalCircuit`, `evalCircuit_sat`).
 
-`Sight` is what that takes to be true of: a finished check means the statement, which is the soundness of the proof system and of the
-kernel's book and is not proved here; and the digests of what L1 saw tell apart what they are of.
+`Sight` is what that takes to be true of. A finished check stands for an accepted run of the `.zolean` book at the statement, which is the
+soundness of the proof system and is not proved here; and the digests of what L1 saw tell apart what they are of. That such a run makes the
+statement true is a theorem (`Sight.admits`, from `VaultFloorRun.run_admits`): of the book, of the kernel's rules and of the environment the
+statement is in.
 
 * `l1_treasury_conserves`: when L1 settles, then in the kernel's run the treasury has the same floor under a key that refines it, and
   each action leaves lamports held plus lamports released as they were, or is a deposit.
@@ -107,8 +110,10 @@ count a commitment holds. -/
 structure Sight (H : Comp) (Q : Asked) (N : Native M) (circuitAt : Digest → CircuitDesc) (floorAt : Dg → FloorSpec) (read : Digest → Nat) : Prop where
   /-- The gates it evaluates are those of the circuit with the digest, on counts of 64 bits. -/
   evaluates : ∀ {c i o ws}, N.satisfied c i o ws = true → evalCircuit (circuitAt c) i o ws = true ∧ i < 2 ^ 64 ∧ o < 2 ^ 64
-  /-- **A finished check is of a true statement**: the soundness of the proof L1 checks, of the `.zolean` book and of the kernel. -/
-  checked : ∀ {f c}, N.admitted f c = true → VaultAdmits (.mk (floorAt f) (circuitAt c))
+  /-- **A finished check is of an accepted run**: the soundness of the proof L1 checks. The run is of the `.zolean` book at the statement about
+  the floor and the circuit, in the floor's environment, and none of the blocks it hashes collide, hash to zero or to the head of a node. -/
+  checked : ∀ {f c}, N.admitted f c = true → ∃ (S : ZkLean.SemVmBook.Sponge64)
+    (r : ZkLean.KernelConsistencyBook.AcceptedRun S ZkLean.VaultFloorEnv.env (ZkLean.VaultFloorEnv.goalE (.mk (floorAt f) (circuitAt c)))), ¬ r.Event
   counts : ∀ {n}, n < 2 ^ 64 → read (wide (N.cell n)) = n
   /-- Two keys L1 made have two digests, and none is a tree of one-time keys L1 hashed. -/
   keys : ∀ {a b}, N.made a = true → N.made b = true → N.vk a = N.vk b → a = b
@@ -117,6 +122,12 @@ structure Sight (H : Comp) (Q : Asked) (N : Native M) (circuitAt : Digest → Ci
   proofs : ∀ {a d}, N.made a = true → N.proves (N.vk a) d = false
 
 variable {N : Native M} {circuitAt : Digest → CircuitDesc} {floorAt : Dg → FloorSpec} {read : Digest → Nat} {inst : Dg}
+
+/-- **A finished check is of a true statement.** -/
+theorem Sight.admits (S : Sight H Q N circuitAt floorAt read) {f : Dg} {c : Digest} (h : N.admitted f c = true) :
+    VaultAdmits (.mk (floorAt f) (circuitAt c)) := by
+  obtain ⟨_, r, e⟩ := S.checked h
+  exact (ZkLean.VaultFloorRun.run_admits r).resolve_left e
 
 /-- **A leg L1 accepts under a treasury's key is an update of its circuit**, and moves out in lamports what the count gained. -/
 theorem l1_vault_leg (S : Sight H Q N circuitAt floorAt read) {f : Dg} {c owner : Digest} (made : N.made (.vault f c owner) = true) :
@@ -166,7 +177,7 @@ theorem l1_floor_sound (S : Sight H Q N circuitAt floorAt read) {allows : Floors
     simp only [l1Backend, decide_eq_true_eq] at h
     obtain ⟨made, rfl, rfl, adm⟩ := h
     obtain ⟨unit, count, ef, means⟩ := A.vaults adm
-    exact vaultHolds_of_admits means (l1_vault_leg S made) (ef ▸ S.checked adm)
+    exact vaultHolds_of_admits means (l1_vault_leg S made) (ef ▸ S.admits adm)
   | signer pk => simp [l1Backend] at h
   | tx m => simp [l1Backend] at h
   | oneTime ps path => simp [l1Backend] at h
@@ -246,7 +257,7 @@ under the floor `f` names it, and all `n` of `n` members sign. L1 has no check o
 /-- The evaluator accepts something: one payment of 3 from 10, `3 * 1 = w0`, `inp + w0 = out`. -/
 example : evalCircuit (.mk 1 (.cons (.mul (.lit 3) (.lit 1) (.wit 0)) (.cons (.add .inp (.wit 0) .out) .nil))) 10 13 [([3], 13)] = true := by decide
 
-#assert_std_axioms evalCircuit_sat l1_vault_leg l1_floor_sound l1_treasury_conserves corrupt_committee_cannot_upgrade_unadmitted
+#assert_std_axioms evalCircuit_sat Sight.admits l1_vault_leg l1_floor_sound l1_treasury_conserves corrupt_committee_cannot_upgrade_unadmitted
   tooth_weaker_floor_is_not_the_floor tooth_no_check_no_floor
 
 end PanZk.Zkvm.SolanaSquared.Book

@@ -148,7 +148,7 @@ theorem zkLeanSemBook_trace_typed (S : List R) (hS : S.Nodup) (T : Trace)
     (hEnv : EnvStatement (realSponge rounds dom) (· ∈ stmt) env tree entries count (readHash4 (heapOf T.arena) e.arg0))
     (goalExpr : Expr) (hGoal : HashOf (realSponge rounds dom) (· ∈ stmt) goalExpr (readHash4 (heapOf T.arena) (e.arg0 + 4#64)))
     (hClosed : nPort (heapOf T.arena) (hdrBundle (heapOf T.arena) e.arg0) = 0#64) :
-    (∃ pf : Expr, HasType ⟨env, []⟩ [] pf goalExpr) ∨
+    (∃ pf : Expr, LowTyped ⟨env, []⟩ [] pf goalExpr) ∨
     (∃ traceBlocks : List Block64,
       (∀ x ∈ traceBlocks, TraceQueriedSponge zkLeanSemBook (heapOf T.arena) (realSponge rounds dom) x e) ∧
       HashEvent (realSponge rounds dom)

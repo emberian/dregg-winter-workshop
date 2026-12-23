@@ -797,7 +797,7 @@ theorem frozen_treasury_keeps_its_floor {circuitAt : Digest → CircuitDesc} {fl
   | treasury _ _ _ _ _ _ f' c' o' i _ ws _ made' sat =>
     obtain ⟨rfl, rfl, rfl⟩ := KeyOf.vault.inj (S.keys made made' ex)
     obtain ⟨wit, sat⟩ := evalCircuit_sat (S.evaluates sat).1
-    have safe := S.checked adm
+    have safe := S.admits adm
     rw [ef] at safe
     exact ⟨by have := (allows_iff.1 (safe.1 _ _ wit sat)).2; omega, i, wit, rfl, sat⟩
 

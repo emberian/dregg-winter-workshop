@@ -5,7 +5,8 @@ import PanZk.ZkLean.ZkLeanFacts
 
 `zkLeanSemBook_regions_sound`: an accepting run of the CIC book on a certificate without ports, whose
 header carries the root of an environment tree and the hash of a goal, gives a closed term of the goal
-in the typing judgment over that environment, and settles the root of that environment, goal and
+in the typing judgment over that environment, `Prop`, `Type` and `Type 1` being the only sorts it types
+(`LowTyped`), and settles the root of that environment, goal and
 mode; or it exhibits one of three events among the blocks that the run and the statement hash:
 
 * two of them collide;
@@ -142,7 +143,7 @@ theorem runFacts_of_root {d : Nat} {tree : MerkleTree H d} {count : BitVec 64} {
 closed term. -/
 theorem goal_of_root {hdr mode ret : BitVec 64} (F : RunFacts H Q env entries mem (hdrBundle mem hdr))
     (hNat : NatOk env mem (hdrBundle mem hdr)) (hR : RootSpec H Q (Ran H Q mem) mem hdr mode ret) :
-    ∃ pf goal, HashOf H Q goal (readHash4 mem (hdr + 4#64)) ∧ HasType ⟨env, []⟩ [] pf goal := by
+    ∃ pf goal, HashOf H Q goal (readHash4 mem (hdr + 4#64)) ∧ LowTyped ⟨env, []⟩ [] pf goal := by
   have hcuts := cuts_derived hR.cuts
   have hsound := facts_sound F hR.small hNat hcuts
   obtain ⟨p, e, hp, hcls, hg, he, hh⟩ := hR.goal
@@ -183,7 +184,7 @@ theorem zkLeanSemBook_regions_sound (H : Sponge64) (mem : Heap) (rec : SRec) (hs
     (hClosed : nPort mem (hdrBundle mem rec.arg0) = 0#64) :
     ∃ traceBlocks : List Block64, (∀ x ∈ traceBlocks, TraceQueriedSponge zkLeanSemBook mem H x rec) ∧
       (HashEvent H (fun x => x ∈ traceBlocks ∨ x ∈ stmt) ∨
-        ((∃ pf : Expr, HasType ⟨env, []⟩ [] pf goalExpr) ∧
+        ((∃ pf : Expr, LowTyped ⟨env, []⟩ [] pf goalExpr) ∧
           readHash4 mem rec.ret = zlSettledRoot H (H (envRootBlock d count tree.root)) (mem (rec.arg0 + 2#64)).1
             (mem (rec.arg0 + 2#64)).2 (BitVec.ofNat 64 d) (readHash4 mem (rec.arg0 + 4#64)) (mem (rec.arg0 + 6#64)).1
             (mem (rec.arg0 + 6#64)).2 rec.arg1)) := by
@@ -231,7 +232,7 @@ theorem zkLeanSemBook_reflect_sound (H : Sponge64) (mem : Heap) (rec : SRec) (hs
     ∃ traceBlocks : List Block64, (∀ x ∈ traceBlocks, TraceQueriedSponge zkLeanSemBook mem H x rec) ∧
       (HashEvent H (fun x => x ∈ traceBlocks ∨ x ∈ stmt) ∨
         (isCtorNF env code = true ∧
-          ∃ pf : Expr, HasType ⟨env, []⟩ [] pf (.app (.const (mem (rec.arg0 ^^^ 1#64)).2.toNat []) code))) := by
+          ∃ pf : Expr, LowTyped ⟨env, []⟩ [] pf (.app (.const (mem (rec.arg0 ^^^ 1#64)).2.toNat []) code))) := by
   intro acts code
   obtain ⟨blocks, hqd, hscoped⟩ := bookSem_extract_spongeQueries hsem
   refine ⟨blocks, hqd, ?_⟩
@@ -275,7 +276,7 @@ theorem zkLeanSemBook_built_env_sound (H : Sponge64) (mem : Heap) (rec : SRec)
     ∃ traceBlocks : List Block64, (∀ x ∈ traceBlocks, TraceQueriedSponge zkLeanSemBook mem H x rec) ∧
       (HashEvent H (fun x => x ∈ traceBlocks ∨
           x ∈ envStatementBlocks H env₀ d entries count ++ exprHashBlocks H env₁ goalExpr) ∨
-        ((∃ pf : Expr, HasType ⟨env, []⟩ [] pf goalExpr) ∧
+        ((∃ pf : Expr, LowTyped ⟨env, []⟩ [] pf goalExpr) ∧
           readHash4 mem rec.ret = zlSettledRoot H (envStatementRoot H env₀ d entries count) (mem (rec.arg0 + 2#64)).1
             (mem (rec.arg0 + 2#64)).2 (BitVec.ofNat 64 d) (exprHash H env₁ goalExpr) (mem (rec.arg0 + 6#64)).1
             (mem (rec.arg0 + 6#64)).2 rec.arg1)) := by

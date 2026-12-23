@@ -1,3 +1,4 @@
+import PanZk.ZkLean.KernelLow
 import PanZk.ZkLean.ZkLeanExprTable
 import PanZk.ZkLean.ZkLeanRegionsMerkle
 
@@ -246,8 +247,8 @@ equal, at that type, to the literal of the result. The calculus has no rule for 
 the book's `Nat.add` and `Nat.mul` rows rest on this property of the two definitions in `env`. -/
 def NatOpOk (env : Env) (op : Nat) (f : Nat → Nat → Nat) : Prop :=
   ∀ (Γ : LCtx) (x y : Nat) (A : Expr),
-    HasType ⟨env, []⟩ Γ (.app (.app (.const op []) (.lit (.natVal x))) (.lit (.natVal y))) A →
-      DefEq ⟨env, []⟩ Γ (.app (.app (.const op []) (.lit (.natVal x))) (.lit (.natVal y))) (.lit (.natVal (f x y))) A
+    LowTyped ⟨env, []⟩ Γ (.app (.app (.const op []) (.lit (.natVal x))) (.lit (.natVal y))) A →
+      LowEq ⟨env, []⟩ Γ (.app (.app (.const op []) (.lit (.natVal x))) (.lit (.natVal y))) (.lit (.natVal (f x y))) A
 
 /-- What the entry says is true of `env`, and `P` holds of the blocks hashed under its leaf. -/
 def EnvEntry.Holds (H : Sponge64) (P : Block64 → Prop) (env : Env) : EnvEntry → Prop

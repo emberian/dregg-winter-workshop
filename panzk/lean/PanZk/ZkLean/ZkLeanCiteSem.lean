@@ -168,7 +168,7 @@ theorem citeTyping_sem (F : RunFacts H Q env entries mem b) {adv ea el eb : BitV
     (h : CiteCommon H Q (Ran H Q mem) mem adv b ea el eb rh) {k : BitVec 64}
     (leaf : EnvLeaf H Q (Ran H Q mem) mem b (domEnvLeaf, 0#64, (mem ea).2,
         recVal mem el ||| (k &&& 0xFF#64) <<< 8, rh.1, rh.2.1, rh.2.2.1, rh.2.2.2)) (Γ : LCtx) :
-    HasType ⟨env, []⟩ Γ (exprOf entries mem b (factA (rowFact mem adv)).toNat)
+    LowTyped ⟨env, []⟩ Γ (exprOf entries mem b (factA (rowFact mem adv)).toNat)
       (exprOf entries mem b (factB (rowFact mem adv)).toNat) := by
   obtain ⟨us₀, us, hc, hr, _, hcl, hlen, hbody⟩ := citeCommon_sem F hP h
   obtain ⟨en, hmem, hb⟩ := F.leaf _ leaf
@@ -184,7 +184,7 @@ theorem citeTyping_sem (F : RunFacts H Q env entries mem b) {adv ea el eb : BitV
       (hash256_of_words h0 h1 h2 h3).symm with hbad | ⟨hl, he⟩
     · exact absurd hbad F.noNode
     · rw [hc, he, hcn]
-      have ht : HasType ⟨env, []⟩ Γ (.const c us) (ci.type.instLevels ci.lparams us) :=
+      have ht : LowTyped ⟨env, []⟩ Γ (.const c us) (ci.type.instLevels ci.lparams us) :=
         .const hfind hl (paramsIn_of_closed hcl)
       exact .ofDefEq (.constLevels (equivList_symm hr.1) (paramsIn_of_closed (hr.2 hcl)) ht)
   | pad => simp [EnvEntry.block] at hb

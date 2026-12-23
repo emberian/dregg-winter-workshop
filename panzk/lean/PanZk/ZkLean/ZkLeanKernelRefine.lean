@@ -1,3 +1,4 @@
+import PanZk.ZkLean.KernelLow
 import PanZk.ZkLean.ZkLeanStructuralSound
 import PanZk.ZkLean.ZkLeanDefeqSound
 import PanZk.ZkLean.ZkLeanHashOf
@@ -8,7 +9,7 @@ import PanZk.ZkLean.ZkLeanHashOf
 What the book's records mean over decoded tables, and the theorems that the rule regions preserve it.
 
 * `FactRecDenotes T G E S r`: what the fact record `r` asserts, by its class: a typed equation
-  `DefEq`, a typing `HasType`, a context, a membership, an operation on expressions, a walk over an
+  `LowEq`, a typing `LowTyped`, a context, a membership, an operation on expressions, a walk over an
   iota redex, an iota schema, a definition, a constant's typing.
 * `ExprEntryDenotes`, `LvlEntryDenotes`: what an entry of the expression and level tables says of the
   expression or level at its index.
@@ -281,8 +282,8 @@ def DeltaDenotes (r : Hash256) : Prop :=
 handles and the schema records `S` at theirs. -/
 structure FactRecDenotes (S : Nat → Hash256) (r : Hash256) : Prop where
   conv : factCls r = 0#64 →
-    DefEq T (G (factG r).toNat) (E (factA r).toNat) (E (factB r).toNat) (E (factC r).toNat)
-  typing : factCls r = 1#64 → HasType T (G (factG r).toNat) (E (factA r).toNat) (E (factB r).toNat)
+    LowEq T (G (factG r).toNat) (E (factA r).toNat) (E (factB r).toNat) (E (factC r).toNat)
+  typing : factCls r = 1#64 → LowTyped T (G (factG r).toNat) (E (factA r).toNat) (E (factB r).toNat)
   ctx : factCls r = 2#64 → CtxDenotes G E r
   mem : factCls r = 3#64 → ∃ d : LDecl, (G (factG r).toNat).find? (factLo r).toNat = some d ∧
     d.ty = E (factA r).toNat ∧
@@ -291,17 +292,17 @@ structure FactRecDenotes (S : Nat → Hash256) (r : Hash256) : Prop where
   walk : factCls r = 5#64 → WalkDenotes E (S (factG r).toNat) r
   schema : factCls r = 6#64 → S (factG r).toNat = r ∧ SchemaDenotes T E r
   delta : factCls r = 7#64 → DeltaDenotes T E r
-  constTy : factCls r = 8#64 → ∀ Γ, HasType T Γ (E (factA r).toNat) (E (factB r).toNat)
+  constTy : factCls r = 8#64 → ∀ Γ, LowTyped T Γ (E (factA r).toNat) (E (factB r).toNat)
 
 variable {T G E} {S : Nat → Hash256} {r : Hash256}
 
 theorem FactRecDenotes.ofConv (h : factCls r = 0#64)
-    (d : DefEq T (G (factG r).toNat) (E (factA r).toNat) (E (factB r).toNat) (E (factC r).toNat)) :
+    (d : LowEq T (G (factG r).toNat) (E (factA r).toNat) (E (factB r).toNat) (E (factC r).toNat)) :
     FactRecDenotes T G E S r := by
   constructor <;> intro h' <;> first | exact d | exact absurd (h.symm.trans h') (by decide)
 
 theorem FactRecDenotes.ofTyping (h : factCls r = 1#64)
-    (d : HasType T (G (factG r).toNat) (E (factA r).toNat) (E (factB r).toNat)) :
+    (d : LowTyped T (G (factG r).toNat) (E (factA r).toNat) (E (factB r).toNat)) :
     FactRecDenotes T G E S r := by
   constructor <;> intro h' <;> first | exact d | exact absurd (h.symm.trans h') (by decide)
 
@@ -446,7 +447,7 @@ theorem CalleesOk.abs (hc : Callees) {spec p : BitVec 64} (q : PremAt mem CallOk
 
 theorem CalleesOk.typesLeft (hc : Callees) {spec p : BitVec 64}
     (q : PremAt mem CallOk advPtr bundlePtr spec p) (h : TypesLeft row (rd p)) :
-    HasType T (G (factG row).toNat) (E (factA row).toNat) (E (factC row).toNat) := by
+    LowTyped T (G (factG row).toNat) (E (factA row).toNat) (E (factC row).toNat) := by
   obtain ⟨h1, h2, h3, h4⟩ := h
   rw [h2, h3, h4]
   exact (hc.prem q).typing h1
@@ -575,7 +576,10 @@ theorem RowProofIrrel.sound (hc : Callees) (h : RowProofIrrel mem CallOk advPtr 
   rw [← g3, a3, b3] at h3
   refine .ofConv c0 ?_
   rw [hC]
-  exact .proofIrrel (h1.conv (.sortEq hz rfl (.sort (level_paramsIn_of_closed hcl _)))) h2 h3
+  have low : LowSort u := by
+    unfold LowSort
+    rw [(Level.equiv_iff _ _).1 hz]; exact Nat.zero_lt_succ _
+  exact .proofIrrel (h1.conv (.sortEq hz rfl (.sort low (level_paramsIn_of_closed hcl _)))) h2 h3
 
 theorem RowNatLit.sound (hc : Callees) (h : RowNatLit mem CallOk advPtr bundlePtr) : Denotes := by
   obtain ⟨eL, p1, eR, oL, q1, oR, c0, tL, ty, hids, hzero, hsucc⟩ := h
@@ -750,7 +754,7 @@ theorem RowIota.sound (hc : Callees) (h : RowIota mem CallOk advPtr bundlePtr) :
   have eL' : E (factA row).toNat = Expr.app (Expr.mkApps (.const rn us) pre) (Expr.mkApps (.const kn cus) cargs) := by
     rw [(hc.exprLo oL).app tL, k1, k2, hA, hC, hrH, hkH]
   rw [eL'] at hy
-  have hiota := DefEq.iota (T := T) (Γ := G (factG row).toNat) (pre := pre) (cargs := cargs) (extra := [])
+  have hiota := LowEq.iota (T := T) (Γ := G (factG row).toNat) (pre := pre) (cargs := cargs) (extra := [])
     (cus := cus) (A := E (factC row).toNat) hri hrule hus (by omega) (by omega)
     (by rw [List.append_nil, mkApps_append]; exact hy)
   rw [List.append_nil, List.append_nil, mkApps_append] at hiota
@@ -814,18 +818,21 @@ theorem RowLevels.sound (hc : Callees) (h : RowLevels mem CallOk advPtr bundlePt
     exact .constLevels huv hv h1
 
 theorem RowTySort.sound (hc : Callees) (h : RowTySort mem CallOk advPtr bundlePtr) : Denotes := by
-  obtain ⟨eL, eR, lL, lR, oL, oR, _, olR, c0, tL, lp, tR, tlR, k, _⟩ := h
+  obtain ⟨eL, eR, lL, lR, oL, oR, olL, olR, c0, tL, lp, tR, tlR, k, _, b8, low⟩ := h
   obtain ⟨u, lu, hL⟩ := (hc.exprLo oL).sort tL
   obtain ⟨v, lv, hR⟩ := (hc.exprHi oR).sort tR
   obtain ⟨u', hu, hv⟩ := (hc.lvl olR).succ tlR
   have hlp := (hc.exprLo oL).noLParam lp
   rw [hL] at hlp
+  have hlow : LowSort u := by
+    unfold LowSort
+    rw [((hc.lvl olL).closed b8 u lu).2 fun _ => 0]; exact low
   rw [k, lu] at hu
   rw [lv] at hv
   cases hu; cases hv
   refine .ofTyping c0 ?_
   rw [hL, hR]
-  exact .sort (level_paramsIn_of_closed (hlp u (by simp [Expr.levels])) _)
+  exact .sort hlow (level_paramsIn_of_closed (hlp u (by simp [Expr.levels])) _)
 
 theorem RowTyFVar.sound (hc : Callees) (h : RowTyFVar mem CallOk advPtr bundlePtr) : Denotes := by
   obtain ⟨eL, p1, oL, q1, c0, tL, c1, g1, x1, b1⟩ := h
