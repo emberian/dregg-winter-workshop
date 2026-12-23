@@ -6,7 +6,7 @@ import PanZk.Zkvm.Samasika.Types
 # Stakers' bonds in the vault
 
 The vault keeps an entry for each staker: what it has in the table of stakes, what is on its way out, and from when that may be paid. `Vault.apply` is the rule of each
-instruction (`solana-squared-sbf`, `staking.rs` and `SETTLE`), `Run` any sequence of them at any times, sent by anybody.
+instruction (`solana-squared-sbf`, `staking.rs` and `SETTLE`), `VaultRun` any sequence of them at any times, sent by anybody.
 
 * `offline_or_ddosed_staker_never_slashed`: a staker that signs one block a slot, one certified block a number, promises that are kept, and strips that open has at the end of every run all it put in, in the
   vault or paid back. The run may have any gaps, settle others' batches or none, and carry any evidence. It is not asked to be there. It is asked to have stood behind nobody else who signed two
@@ -179,12 +179,12 @@ def Vault.apply (R : Rules) (E : Sight) (now : Nat) (v : Vault) : Op → Option 
   | .settle seq d => if v.settled seq = none then some { v with settled := put v.settled seq (some d) } else none
 
 /-- A run from `v` to `v'`: instructions the vault took, each at a slot no earlier than the one before. -/
-inductive Run (R : Rules) (E : Sight) : Nat → Vault → List Op → Nat → Vault → Prop
-  | stay {t v} : Run R E t v [] t v
-  | wait {t t' v ops u v'} : t ≤ t' → Run R E t' v ops u v' → Run R E t v ops u v'
-  | act {t v op w ops u v'} : v.apply R E t op = some w → Run R E t w ops u v' → Run R E t v (op :: ops) u v'
+inductive VaultRun (R : Rules) (E : Sight) : Nat → Vault → List Op → Nat → Vault → Prop
+  | stay {t v} : VaultRun R E t v [] t v
+  | wait {t t' v ops u v'} : t ≤ t' → VaultRun R E t' v ops u v' → VaultRun R E t v ops u v'
+  | act {t v op w ops u v'} : v.apply R E t op = some w → VaultRun R E t w ops u v' → VaultRun R E t v (op :: ops) u v'
 
-theorem Run.append {R : Rules} {E : Sight} {t u x : Nat} {a b : List Op} {v w z : Vault} (r : Run R E t v a u w) (q : Run R E u w b x z) : Run R E t v (a ++ b) x z := by
+theorem VaultRun.append {R : Rules} {E : Sight} {t u x : Nat} {a b : List Op} {v w z : Vault} (r : VaultRun R E t v a u w) (q : VaultRun R E u w b x z) : VaultRun R E t v (a ++ b) x z := by
   induction r with
   | stay => exact q
   | wait h _ ih => exact .wait h (ih q)
@@ -267,7 +267,7 @@ theorem settled_stays {op : Op} (h : v.apply R E now op = some w) {seq d : Nat} 
     split at h <;> cases h
     exact hd
 
-theorem Run.settled_stays {t u : Nat} {ops : List Op} {v v' : Vault} (r : Run R E t v ops u v') {seq d : Nat} (hd : v.settled seq = some d) :
+theorem VaultRun.settled_stays {t u : Nat} {ops : List Op} {v v' : Vault} (r : VaultRun R E t v ops u v') {seq d : Nat} (hd : v.settled seq = some d) :
     v'.settled seq = some d := by
   induction r with
   | stay => exact hd
@@ -314,7 +314,7 @@ theorem Rules.begunAt_mono (R : Rules) {t u : Nat} (h : t ≤ u) : R.begunAt t �
     exact Nat.succ_le_succ (Nat.div_le_div_right (by omega))
   · exact Nat.zero_le _
 
-theorem Run.stays {t u : Nat} {ops : List Op} {v v' : Vault} (r : Run R E t v ops u v') {k e : Nat} (begun : e < R.begunAt t) :
+theorem VaultRun.stays {t u : Nat} {ops : List Op} {v v' : Vault} (r : VaultRun R E t v ops u v') {k e : Nat} (begun : e < R.begunAt t) :
     (v'.standing k e).1 = (v.standing k e).1 ∧ ∀ j, v.liable j e = true → v'.liable j e = true := by
   induction r with
   | stay => exact ⟨rfl, fun _ h => h⟩
@@ -365,7 +365,7 @@ theorem added_cons (k : Nat) (op : Op) (ops : List Op) : added k (op :: ops) = a
 contradicts (`BlindSequencing.promise_of_the_lock_is_kept`), strips that open. Then after any run, with any gaps in it, of anybody's instructions, with whatever evidence they
 show, `k` has all that it had and all that it added, at risk or paid back, and is not convicted. Nothing is assumed of what `k` does, or when, or that it does anything, but for `chose`: when no epoch began did its
 stake stand behind another staker who was found to have signed two statements by the table of that epoch. One that stands behind itself has nothing to ask of anybody. -/
-theorem offline_or_ddosed_staker_never_slashed {t u : Nat} {ops : List Op} {v v' : Vault} (r : Run R E t v ops u v') {k : Nat} {log : List Signed}
+theorem offline_or_ddosed_staker_never_slashed {t u : Nat} {ops : List Op} {v v' : Vault} (r : VaultRun R E t v ops u v') {k : Nat} {log : List Signed}
     (honest : HonestStaker log E.stripOk v'.view) (key : ∀ m, E.verify k m = true → m ∈ log)
     (chose : ∀ e, v'.liable (v'.standing k e).1 e = true → (v'.standing k e).1 = k) :
     v'.of k = v.of k + added k ops ∧ (v'.stake k).convicted = (v.stake k).convicted := by
@@ -417,7 +417,7 @@ theorem the_guilty_is_convicted {k : Nat} {F : Fault} (some_ : 0 < (v.stake k).a
   ⟨_, ite_eq_left ⟨some_, pool, guilty⟩⟩
 
 /-- **A conviction is once.** What was signed stays evidence for good; the key that signed it stakes no more, so it costs one bond. -/
-theorem a_conviction_is_once {t u : Nat} {ops : List Op} {v v' : Vault} (r : Run R E t v ops u v') {k : Nat} (h : (v.stake k).convicted = true) (none_ : (v.stake k).atRisk = 0) :
+theorem a_conviction_is_once {t u : Nat} {ops : List Op} {v v' : Vault} (r : VaultRun R E t v ops u v') {k : Nat} (h : (v.stake k).convicted = true) (none_ : (v.stake k).atRisk = 0) :
     v'.stake k = v.stake k := by
   induction r with
   | stay => rfl
@@ -493,7 +493,7 @@ theorem covered_step {op : Op} (h : v.apply R E now op = some w) (c : Covered v)
     · cases h
 
 /-- **Every stake is there to be paid**, in every run from the opening: nobody's can be paid out of another's. -/
-theorem covered {t u : Nat} {ops : List Op} {v : Vault} (r : Run R E t .opened ops u v) : Covered v := by
+theorem covered {t u : Nat} {ops : List Op} {v : Vault} (r : VaultRun R E t .opened ops u v) : Covered v := by
   have zero : ∀ l, total Vault.opened.stake l = 0 := fun l => by
     induction l with
     | nil => rfl
@@ -675,7 +675,7 @@ theorem sound_step {op : Op} (h : v.apply R E now op = some w) (s : Sound R now 
         · cases h
     · exact one k hk
 
-theorem sound {t u : Nat} {ops : List Op} {v : Vault} (r : Run R E t .opened ops u v) : Sound R u v := by
+theorem sound {t u : Nat} {ops : List Op} {v : Vault} (r : VaultRun R E t .opened ops u v) : Sound R u v := by
   have start : Sound R t .opened := ⟨fun _ => Nat.zero_le _, fun _ h => by simp [Vault.opened, Stake.none] at h, fun k e => .inr (.inl (by simp [Vault.standing, Vault.opened]))⟩
   generalize Vault.opened = o at r start
   induction r with

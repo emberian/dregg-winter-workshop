@@ -532,15 +532,15 @@ theorem slashable_while_certifying (R : Rules) {now e : Nat} (had : begins R e �
 /-- **Two statements of one number take all that stood behind who signed them.** `v` is any vault that an opening leads to, `h` a staker whose signatures are on both, by the table of epoch `e`, and the
 evidence comes before the window after the last certificate by that table is over. Whoever sends it, `h` is convicted; it is found liable for that table; and from each staker `k` whose stake stood behind it then,
 and who was not convicted itself, all that stood there is taken. `k` can have moved it or be on its way out: it is there. -/
-theorem evidence_takes_it {R : Rules} {E : Sight} {t u h k e : Nat} {ops : List Op} {v : Vault} (r : Run R E t .opened ops u v) {f₁ f₂ : FinalBlock}
+theorem evidence_takes_it {R : Rules} {E : Sight} {t u h k e : Nat} {ops : List Op} {v : Vault} (r : VaultRun R E t .opened ops u v) {f₁ f₂ : FinalBlock}
     (s₁ : E.verify h (.final f₁) = true) (s₂ : E.verify h (.final f₂) = true) (vault : f₁.instanceId = f₂.instanceId) (number : f₁.number = f₂.number) (two : f₁.name ≠ f₂.name)
     (t₁ : E.table f₁ e = true) (t₂ : E.table f₂ e = true) (begun : e < R.begunAt u) (in_time : u ≤ R.deadline e) (convicted : (v.stake h).convicted = true ∨ 0 < (v.stake h).atRisk)
     (stood : (v.standing k e).1 = h) (other : k ≠ h) (free : (v.stake k).convicted = false) (some_ : 0 < (v.standing k e).2) :
-    ∃ ops' w, Run R E u v ops' u w ∧ (w.stake h).convicted = true ∧ w.liable h e = true ∧ (w.stake k).atRisk + (v.standing k e).2 = (v.stake k).atRisk ∧
+    ∃ ops' w, VaultRun R E u v ops' u w ∧ (w.stake h).convicted = true ∧ w.liable h e = true ∧ (w.stake k).atRisk + (v.standing k e).2 = (v.stake k).atRisk ∧
       (w.burnt - v.burnt) + (w.bounties - v.bounties) = (v.standing k e).2 + (if (v.stake h).convicted = true then 0 else (v.stake h).atRisk) := by
   have guilty : ∀ c, judge (E.verify h) E.stripOk c (.twoFinals f₁ f₂) = true := fun c => by simp [judge, s₁, s₂, vault, number, two]
   -- Its own.
-  obtain ⟨ops₁, a, ra, ca, ka, sa, ba⟩ : ∃ ops₁ a, Run R E u v ops₁ u a ∧ (a.stake h).convicted = true ∧ a.stake k = v.stake k ∧ a.standing k = v.standing k ∧
+  obtain ⟨ops₁, a, ra, ca, ka, sa, ba⟩ : ∃ ops₁ a, VaultRun R E u v ops₁ u a ∧ (a.stake h).convicted = true ∧ a.stake k = v.stake k ∧ a.standing k = v.standing k ∧
       (a.burnt - v.burnt) + (a.bounties - v.bounties) = (if (v.stake h).convicted = true then 0 else (v.stake h).atRisk) ∧ v.burnt ≤ a.burnt ∧ v.bounties ≤ a.bounties := by
     cases c : (v.stake h).convicted
     · obtain ⟨a, ha⟩ := the_guilty_is_convicted (R := R) (E := E) (now := u) (F := .twoFinals f₁ f₂) (convicted.resolve_left (by simp [c])) ((covered r).one h) (guilty _)
@@ -552,7 +552,7 @@ theorem evidence_takes_it {R : Rules} {E : Sight} {t u h k e : Nat} {ops : List 
       exact ⟨Nat.le_add_right .., Nat.le_add_right ..⟩
     · exact ⟨[], v, .stay, c, rfl, rfl, by simp, Nat.le_refl _, Nat.le_refl _⟩
   -- For which table.
-  obtain ⟨ops₂, b, rb, cb, lb, kb, sb, bb⟩ : ∃ ops₂ b, Run R E u a ops₂ u b ∧ (b.stake h).convicted = true ∧ b.liable h e = true ∧ b.stake k = a.stake k ∧ b.standing k = a.standing k ∧
+  obtain ⟨ops₂, b, rb, cb, lb, kb, sb, bb⟩ : ∃ ops₂ b, VaultRun R E u a ops₂ u b ∧ (b.stake h).convicted = true ∧ b.liable h e = true ∧ b.stake k = a.stake k ∧ b.standing k = a.standing k ∧
       b.burnt = a.burnt ∧ b.bounties = a.bounties := by
     rcases answers_for_each_table R E (now := u) (v := a) ca (guilty _) t₁ t₂ in_time begun with l | ⟨b, hb, l, same⟩
     · exact ⟨[], a, .stay, ca, l, rfl, rfl, rfl, rfl⟩
