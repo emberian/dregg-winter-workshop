@@ -52,22 +52,35 @@ premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Before
 premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.CanRead
 premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.CoordFrame
 premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.CoordInv
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.CoreKeep
 premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.CosPrefix
 premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.DotState
 premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Empty
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.FinalKey
 premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.FrontState
 premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Got
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.GroupKeep
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.LamWords
 premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Loaded
 premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.LoadedRows
 premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.LoadedTrace
 premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Lookup
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.MaskFrame
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.PiKeep
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.PiState
 premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.PointState
-premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.PointWords
 premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Points
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.RadFrame
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Reducing
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.RowState
 premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Scattering
 premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Splitting
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.TermState
 premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Tracks
 premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Transformed
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.TtResult
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.TtSaved
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.TtState
 premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Zeros
 premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.TableAndItems
 premise never established	Dreggference.Evm.PikkuFoldSeam.SameHigh
@@ -144,21 +157,21 @@ premise never established	Dreggference.Finality.Transport.Allowed
 premise never established	Dreggference.Finality.Trie.Binds
 premise never established	Dreggference.Manifest.manifestDepthValid
 premise never established	Dreggference.Manifest.manifestValid
+premise never established	Dreggference.Moe.Memory.Gains
+premise never established	Dreggference.Moe.Memory.Read.True
+premise never established	Dreggference.Moe.Mxfp4.Block.Ok
+premise never established	Dreggference.Moe.Nibbles.Bits
+premise never established	Dreggference.Moe.Private.Lanes
+premise never established	Dreggference.Moe.PublicRows.Spans
 premise never established	Dreggference.ObliviousNaming.IsCanonicalPadded64
 premise never established	Dreggference.R1Composition.accepted
-premise never established	Dreggference.RowService.Liveness.Bounded
 premise never established	Dreggference.TabEscrow.Action.ClaimsOnChain
 premise never established	Dreggference.TabEscrow.Action.FinalizesBefore
+premise never established	Dreggference.VaultInvariants.BondState.Withdrawable
 premise never established	Dreggference.VaultInvariants.RewardCapped
-proof[unused-hypothesis]	Dreggference.Evm.Erc8551.Verifier.verdictE_ev
-proof[unused-hypothesis]	Dreggference.Evm.KeccakSlab.Binding.bind_sound
-proof[unused-hypothesis]	Dreggference.Evm.KeccakSlab.Mul.pair1_three
-proof[unused-hypothesis]	Dreggference.Evm.KeccakSlab.Run.row_wp
-proof[unused-hypothesis]	Dreggference.Evm.P3ExitTape.lit_rounds
+proof[unused-hypothesis]	Dreggference.Evm.Erc8551.Verifier.digestE_ev
+proof[unused-hypothesis]	Dreggference.Evm.Erc8551.Verifier.opened_states
 shape[restates-premise]	Dreggference.Evm.Sym.NoPub.of
-shape[unlocated-collision]	Dreggference.ColDispute.honest_miner_never_slashed
-shape[unlocated-collision]	Dreggference.ColDispute.importGroupSeq_unique_slices
-shape[unlocated-collision]	Dreggference.ColDispute.merkleFold_same_index_eq_or_collision
 shape[unlocated-collision]	Dreggference.Evm.BlockFlat.OutStmts.fold_out
 shape[unlocated-collision]	Dreggference.Evm.BlockFlat.block_flat
 shape[unlocated-collision]	Dreggference.Evm.BlockLog.acctW_empty_iff

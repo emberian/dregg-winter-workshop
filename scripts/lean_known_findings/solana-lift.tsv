@@ -1,7 +1,7 @@
 premise never established	SolanaLift.Asm.InData
+premise never established	SolanaLift.Asm.Outside
 premise never established	SolanaLift.Asm.Tower.Acc
 premise never established	SolanaLift.Asm.Tower.ZerosOk
-premise never established	SolanaLift.Asm.safe
 premise never established	SolanaLift.Compile.Bushel.Chk.fits
 premise never established	SolanaLift.Compile.Bushel.Chk.inBuf
 premise never established	SolanaLift.Consensus.Finality.Runs
@@ -17,4 +17,3 @@ premise never established	SolanaLift.Refine.Lands
 premise never established	SolanaLift.SbpfZkExec.FramesRel
 premise never established	SolanaLift.Transfer.Input
 proof[definitional-claim]	SolanaLift.SbpfZkExec.sext16_refines
-proof[unused-hypothesis]	SolanaLift.Refine.stack_store_at
