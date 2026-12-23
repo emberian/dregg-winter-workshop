@@ -4,6 +4,7 @@
 //!
 //!   maverick audit <requests>...           all 128 experts in the release; the verifier reads the weights it needs
 //!   maverick open <requests>...            one expert and the shared one, committed; the verifier has a root
+//!   maverick open=<width> <requests>...    the same with experts of another width: the full one takes 21 GiB
 //!
 //! `DSIG_THREADS` sets the threads. A block has no attention, and the numbers are of one block.
 use std::borrow::Cow;
@@ -27,7 +28,7 @@ fn next(s: &mut u64) -> u64 {
     z ^ z >> 31
 }
 
-type Kept = BTreeMap<(MatrixId, usize), Arc<Vec<u8>>>;
+type Kept = BTreeMap<(MatrixId, usize, usize), Arc<Vec<u8>>>;
 
 /// Weights that are a function of their place. Tiles read while `keep` is set stay in memory, like a loaded model's.
 #[derive(Default)]
@@ -61,7 +62,7 @@ impl BlockSource for Generated {
             return Ok(Cow::Owned(blocks(m, start, rows)));
         }
         let mut kept = self.kept.lock().unwrap();
-        let b = kept.entry((m.id, start)).or_insert_with(|| Arc::new(blocks(m, start, rows))).clone();
+        let b = kept.entry((m.id, start, rows)).or_insert_with(|| Arc::new(blocks(m, start, rows))).clone();
         Ok(Cow::Owned(b.to_vec()))
     }
 }
@@ -111,8 +112,9 @@ fn window(shape: &Shape, tables: &Tables, src: &Generated, prover: Prover<'_>, n
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let sizes: Vec<usize> = a[1..].iter().map(|n| n.parse().expect("a number of requests")).collect();
-    let open = match a[0].as_str() { "audit" => false, "open" => true, _ => panic!("audit | open") };
-    let shape = Shape { d: 5120, h: 8192, layers: 1, experts: if open { 1 } else { 128 }, k: 1, shared: true, outputs: 2, memory: None };
+    let (mode, width) = a[0].split_once('=').unwrap_or((&a[0], "8192"));
+    let open = match mode { "audit" => false, "open" => true, _ => panic!("audit | open") };
+    let shape = Shape { d: 5120, h: width.parse().expect("a width"), layers: 1, experts: if open { 1 } else { 128 }, k: 1, shared: true, outputs: 2, memory: None };
     let tables = Tables::default();
     println!("threads {}, load {}", dsig_field::par::threads(), std::fs::read_to_string("/proc/loadavg").unwrap_or_default().trim());
     let stream = Generated::default();

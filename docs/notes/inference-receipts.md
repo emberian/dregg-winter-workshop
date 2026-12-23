@@ -59,6 +59,85 @@ What the comparison does show is why Sekisho needs the wrap and a light client h
 receipt that checks in a tenth of a second and 24 MiB can be checked by the wallet, the watcher or
 the operator that acts on it.
 
+## A window through routed experts
+
+`dreggference/crates/dreggference-moe-verify` makes receipts for networks of routed mixture-of-experts blocks with packed
+`MXFP4` weights. The verifier runs the network with the prover's own code: routes, normalization, SiLU, gates and residuals are
+recomputed, in integers with every rounding fixed, and the receipt supplies the matrix products. Those are proved by
+`dsig-projection`, the protocol `bonsai-model` uses for its ternary weights. Lean: `Dreggference.Moe`.
+
+* **Experts.** Only those some request was routed to are read, by the prover and by an auditor who holds the weights.
+* **A window.** `K` requests cost one pass over each matrix they use. A verifier without the weights checks one opening of each
+  group of matrices. The check of a whole window at one point is wrong with probability at most `n / |E|`, `n` the logarithm of the
+  claimed table's size and `|E|` above `2^304` (`Window.window_bound`), however many of its requests are false.
+* **What a receipt means.** The outputs are the network's over the committed weights, or one of the products is false
+  (`Receipt.accepted`).
+* **On SolanaSquared.** The gate of `qwen_gate` takes either model. `Move::Settle` names the withdrawals of a window and carries
+  one receipt for them; they are settled in order, all or none (`InferenceGateVault.Moves`).
+
+What it does not do:
+
+* The blocks have no attention. A request is one vector, or a token of one sequence in a network with memory (below). No published
+  model is proved.
+* The activations are in the receipt. They are most of it, and they make it unfit for private weights: spanning rows of activations
+  determine the weights, block scales included (`PublicRows.rows_determine_weights`), whatever else the proof hides. The leak of
+  ePrint 2026/3228 is of scales published for a private model. It does not touch Maverick, whose weights are public. The
+  requantization under hidden scales is `Dsig.Infer.SingleHop.hiddenScale_requant_sound`, for a proof whose activations are committed.
+* The screen's network is written by hand, and running it costs less than checking its receipt. It exercises the gate.
+
+### A recurrent memory
+
+A block can have the memory of a gated delta net (`memory`): each head keeps a matrix `S`, and a token makes it
+`S := alpha S + k (beta (v - alpha S^T k))^T` and reads `S^T q`. The queries, keys, values and gates are one product and the way back is
+another, both proved like the rest. The verifier runs the recurrence itself, so it adds nothing to a receipt. No cell of `S` is rounded:
+what is kept is `S` times a gain that grows as the memory decays (`Memory.lifted_state`).
+
+A proof can check the reads without `S`: for a random `v` it is enough to follow `S v`, one number a key, and all the reads of a sequence
+are checked at the one `v` (`Memory.reads_bound`). No state is opened. It is for proofs whose activations are committed. A receipt with
+its activations in the clear would have to carry the reads, four vectors a token and head, and at usual widths they cost more to send
+than the recurrence costs to run. One token of one head, one core of an M2 Max under load:
+
+| Width | Run the recurrence | Check claimed reads | Claimed values |
+|---|---|---|---|
+| 64 | 6.8 us | 6.0 us | 256 |
+| 128 | 26 us | 11 us | 512 |
+| 256 | 104 us | 22 us | 1024 |
+
+### One block at Maverick's shape
+
+5120 wide, experts 8192 wide, one of 128 experts and the shared one for each request, generated weights and a two-output head
+(`examples/maverick.rs`). Products only; the network's other steps are recomputed.
+
+An auditor with the weights, one Zen 5 core pinned at 4 GHz. The release's tree over all 16.2 billion weights took 11 s on that core.
+
+| Requests | Experts used | Weights read | Prove | Verify | Proof | Activations | Peak memory, both |
+|---|---|---|---|---|---|---|---|
+| 1 | 1 | 252M | 296 ms | 433 ms | 20,170 B | 211,090 B | 152 MiB |
+| 4 | 4 | 630M | 733 ms | 1,065 ms | 43,162 B | 850,042 B | 348 MiB |
+| 16 | 14 | 1,888M | 2,194 ms | 3,188 ms | 119,652 B | 3,405,571 B | 1,003 MiB |
+
+A verifier with a root and no weights, all requests at one expert. Eight threads of a workstation at a load of 35 to 40 on 24, so the
+times are upper estimates; the commitments are made once.
+
+| Expert width | Requests | Commit | Prove | Verify | Proof | Peak memory |
+|---|---|---|---|---|---|---|
+| 8192 | 1 | 81 s | 252 s | 58 ms | 1,492,622 B | 21,208 MiB |
+| 2048 | 1 | 15 s | 46.8 s | 46 ms | 1,166,080 B | 5,361 MiB |
+| 2048 | 4 | | 47.7 s | 44 ms | 1,162,538 B | 5,361 MiB |
+| 2048 | 16 | | 45.0 s | 83 ms | 1,170,508 B | 5,386 MiB |
+
+The opening does not grow with the window: sixteen requests cost a sixteenth each. The activations do, 211 kB a request for one block
+of the full shape. For 1,024 tokens through 48 of them that would be 10 GB, so a whole model needs its activations committed and its
+elementwise steps proved, as the 24-layer receipt does.
+
+### FlashProve does these too
+
+A token of Maverick goes through one of 128 experts and the shared one in each routed layer, 17 of 400 billion weights. FlashProve's
+prover pays for the experts that ran, hides which they were, and opens the weights once for a batch of up to 64 requests (its
+technical report, sections 5 and 6): 24 requests of 1,024 tokens in 223 s on one H100, 9.3 s a request, against 58 s for one alone. It
+proves the whole model with its attention, keeps weights and activations hidden, and its verifier checks 18.78 MB. Routing, windows and
+4-bit weights are therefore no advantage over it. What is left is what the first table shows: the wrap.
+
 ## On a chain
 
 No public chain checks a receipt directly.

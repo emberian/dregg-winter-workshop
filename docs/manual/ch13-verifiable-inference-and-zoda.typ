@@ -313,7 +313,7 @@ A succinct proof of the sampled generation would also have to rule out the negat
 
 === A release read one tile at a time <sec-segmented-release>
 
-A checkpoint table holds every matrix it commits, so its prover needs memory in proportion to the model. `segmented` cuts each matrix into row tiles instead and commits to the release with a Merkle tree over the tiles. A leaf fixes the matrix (layer, slot, expert), its shape and tiling, the tile's place, digests of its `PTQ1_0` blocks and scales, and any optional WHIR or tensor ZODA commitments.
+A checkpoint table holds every matrix it commits, so its prover needs memory in proportion to the model. `segmented` cuts each matrix into row tiles instead and commits to the release with a Merkle tree over the tiles. A leaf fixes the matrix (layer, slot, expert), its shape and tiling, the tile's place, a digest of its blocks under the name of their format, a bound on its weights, and any optional WHIR or tensor ZODA commitments. The protocol is `dsig-projection`'s and takes any packed format that can fold a tile's rows: `PTQ1_0` here, and `MXFP4` below.
 
 Split the row point as $bold(r)_n = (bold(r)_"lo", bold(r)_"hi")$, with $bold(r)_"lo"$ the variables inside a tile. Then
 $ tilde(W)(bold(r)_n, bold(r)_k) = sum_i "eq"(bold(r)_"hi", i) thin tilde(W)_i (bold(r)_"lo", bold(r)_k), $
@@ -336,6 +336,16 @@ The prover reads the source by tile and holds a codeword for the group. It may r
 On `blk.3.attn_k.weight` from the 27B file, the two tile openings together with the sumcheck cost 787,536 bytes. With one group opening the proof was 433,578 bytes and took 9.46 ms to decode and verify. A generated Qwen3-30B-A3B shape with one token, 128 logits and eight selected experts used a precommitted group of 25 matrices (router, gate, up and down). Its proof was 627,864 bytes and took 19.37 ms to decode and verify, with another 295,936 bytes of public activations. The example `segmented_release` runs these checks in modes `layer` and `qwen-group`. Call `proof_bytes_bound` on shapes and projection names to budget a group before encoding it.
 
 For one token at layer 0 of the real 27B file, one proof covered the six `PTQ1_0` projections (382,730,240 weights across 150 tiles). The proof took 901,696 bytes, including 890,710 bytes for WHIR. The verifier decoded and checked it in 43.04 ms using the 32-byte pin and 843,776 bytes of public activations. The worst-case bound including Merkle siblings is 934,296 bytes. On a shared workstation, committing the $2^29$ table took 322.5 s and proving took another 399.7 s. Peak process memory was 26.7 GiB. The group saves verifier bandwidth at a substantial cost in prover memory.
+
+=== The steps between the products <sec-moe-receipt>
+
+`dreggference-moe-verify` closes the gap for a network of routed blocks with `MXFP4` weights. The network is a program that asks for matrix products and computes the rest itself, in integers with every rounding fixed. The prover answers with the weights. The verifier runs the same program, answers from the receipt and keeps each answer as a claim. Its routes, norms, SiLU values, gates and residuals are its own, and the input of each product is what its own run makes of the products before. If the claims are the weights' products, its outputs are the network's (`Receipt.replay_exact`). The claims are then proved as above, by tiles or by one opening of each group.
+
+An `MXFP4` block is 32 elements of four bits and a scale $2^(b - 127)$. Twice an element is an integer of at most 12, so in units of $2^(-25)$ every weight is an integer and a row's product is exact. The products are proved modulo $p$. Both the claimed and the true ones are below $p / 2$, so equal residues are equal integers (`Mxfp4.residue_is_integer`).
+
+The rows of one proof may belong to different requests. The verifier compares the multilinear extensions of claimed and true products at one random point, so $K$ requests cost one pass over each matrix they use. Tables that differ anywhere agree on at most $n |E|^(n-1)$ of the $|E|^n$ points (`Window.window_bound`). The withdrawal gate on SolanaSquared settles a window of withdrawals by one such receipt.
+
+The activations travel with the receipt, so it is for public weights. Enough public rows of $X$ and $X W^top$ determine $W$ (`PublicRows.rows_determine_weights`). The blocks have no attention.
 
 == Making public weights available
 
