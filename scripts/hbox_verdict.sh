@@ -132,16 +132,14 @@ absent_checkout() { # the path manifest $1 reads outside the repository, if it i
   done
 }
 
-# Crates the web app builds for the browser (dreggference/web/scripts/build-*.sh), as
+# Crates that run in the browser (dreggference/web/scripts/build-wasm.sh), as
 # "<target> <manifest> [cargo args]".
 WASM_STEPS=(
-  "wasm32-unknown-unknown dreggference/web/wasm/Cargo.toml"
-  "wasm32-unknown-unknown dreggference/web/explorer/verify/Cargo.toml"
-  "wasm32-unknown-unknown dreggference/web/explorer/notice/Cargo.toml"
+  "wasm32-unknown-unknown dreggference/web/wallet-ext/wallet-wasm/Cargo.toml"
+  "wasm32-unknown-unknown dreggference/web/wallet-ext/prover-wasm/Cargo.toml"
   "wasm32-unknown-unknown dreggference/web/action-gate-wasm/Cargo.toml"
   "wasm32-unknown-unknown consensus/Cargo.toml --features browser-finality --example history_web --example finality_web"
-  "wasm32-wasip1-threads dreggference/web/wasm/Cargo.toml"
-  "wasm32-wasip1 dreggference/web/buyer-wasm/Cargo.toml"
+  "wasm32-wasip1 dreggference/web/webgpu-prover/wasm/Cargo.toml"
 )
 
 run_step() { # name, memcap, command string (run with bash -c in the source root)

@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file:; style-src 'self' file:; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Local inference bill · DreggFi</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="./viewer.css">
+  <!-- Classic scripts allow directly opening this page from disk. -->
+  <script defer src="./service-receipt.js"></script>
+  <script defer src="./viewer.js"></script>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <svg viewBox="0 0 40 40" width="34" height="34" aria-hidden="true"><path fill="currentColor" d="M8 6h11c11 0 16 5 16 14S30 34 19 34H8V6zm8 8v12h3c5 0 7-2 7-6s-2-6-7-6h-3z"/></svg>
+      DreggFi <span>Market</span>
+    </div>
+    <span class="local">
+      <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="4" y="9" width="12" height="9" rx="2"/><path d="M6 9V6a4 4 0 0 1 8 0v3M10 12v3"/></svg>
+      Local only
+    </span>
+  </header>
+  <main id="drop">
+    <div class="title">
+      <h1>Local inference bill</h1>
+      <div class="actions">
+        <input type="file" id="file" accept=".json,application/json" hidden autocomplete="off">
+        <button type="button" id="replace" hidden>Open another</button>
+        <button type="button" id="clear" hidden>Clear</button>
+      </div>
+    </div>
+    <p id="status" role="status" aria-live="polite"></p>
+    <a id="summary" href="#compare" hidden></a>
+    <noscript>This local receipt reader needs JavaScript.</noscript>
+    <section id="intro" aria-labelledby="intro-title">
+      <div>
+        <p class="label">Pool5 &nbsp; / &nbsp; Local exercise</p>
+        <h2 id="intro-title">Follow the funds</h2>
+        <p>See how much of the recovered auction balance went to inference, what each worker earned, fees and what came back.</p>
+        <button class="primary" type="button" id="open">Choose receipt <span aria-hidden="true">↑</span></button>
+        <small>Or drop the JSON bill that <code>service_network</code> saves at <code>DREGG_BILL</code> here.</small>
+      </div>
+      <svg class="art" aria-hidden="true" viewBox="0 0 300 246" fill="none">
+        <defs>
+          <pattern id="dots" width="12" height="12" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r="1" fill="#76dbb0" opacity=".38"/></pattern>
+          <linearGradient id="sheet" x2=".7" y2="1"><stop stop-color="#caffdd"/><stop offset="1" stop-color="#68d5ac"/></linearGradient>
+        </defs>
+        <path fill="url(#dots)" d="M0 0h300v246H0z"/>
+        <circle cx="150" cy="122" r="105" stroke="#41735f"/><circle cx="150" cy="122" r="89" stroke="#41735f" stroke-dasharray="3 7"/>
+        <g transform="rotate(8 145 122)">
+          <path d="M91 39h124v153l-10 9-10-9-10 9-10-9-10 9-10-9-10 9-10-9-10 9-10-9-10 9-14-9z" fill="#15392f" stroke="#72bea0"/>
+          <path d="M81 33h124v153l-10 9-10-9-10 9-10-9-10 9-10-9-10 9-10-9-10 9-10-9-10 9-14-9z" fill="url(#sheet)"/>
+          <path d="M101 56h28M101 80h84M101 93h55m13 0h16M101 106h55m13 0h16M101 119h55m13 0h16" stroke="#194f40" stroke-width="4"/>
+          <path d="M81 138h124" stroke="#194f40" stroke-dasharray="4 4"/>
+          <path d="M101 160h28m28 0h28" stroke="#194f40" stroke-width="7"/>
+        </g>
+      </svg>
+    </section>
+    <section id="bill" hidden aria-label="Imported bill">
+      <div class="heading"><h2>Buyer balance</h2><span class="label">Quote units</span></div>
+      <div class="balance">
+        <div class="headline">
+          <div>Remaining<strong id="remaining"></strong></div>
+          <div>Recovered at auction<strong id="recovered"></strong></div>
+        </div>
+        <svg viewBox="0 0 100 1" preserveAspectRatio="none" aria-hidden="true" class="bar">
+          <rect id="change-bar" height="1" class="change"/><rect id="refund-bar" height="1" class="refund"/><rect id="paid-bar" height="1" class="paid"/><rect id="fees-bar" height="1" class="fees"/>
+        </svg>
+        <dl class="parts">
+          <div><dt><i class="change"></i>Unreserved change</dt><dd id="change"></dd></div>
+          <div><dt><i class="refund"></i>Unused funds returned</dt><dd id="refund"></dd></div>
+          <div><dt><i class="paid"></i>Paid to workers</dt><dd id="paid"></dd></div>
+          <div><dt><i class="fees"></i>Fees</dt><dd id="fees"></dd></div>
+        </dl>
+      </div>
+      <p id="seller"></p>
+      <div class="heading"><h2>Worker payments</h2><span class="label" id="steps"></span></div>
+      <p id="no-leases" hidden>No worker leases are recorded in this bill.</p>
+      <div id="lease-table" class="scroll" tabindex="0" role="region" aria-label="Worker charges in quote units">
+        <table>
+          <thead><tr><th scope="col">Lease</th><th scope="col">Ticks</th><th scope="col">Per tick</th><th scope="col">Reserved</th><th scope="col">Paid</th><th scope="col">Returned</th></tr></thead>
+          <tbody id="workers"></tbody><tfoot id="totals"></tfoot>
+        </table>
+      </div>
+      <section class="evidence">
+        <h2>What the bill reports</h2>
+        <dl class="details">
+          <div><dt>Purchase ID</dt><dd id="purchase"></dd></div>
+          <div><dt>Proof tier</dt><dd id="tier"></dd></div>
+          <div><dt>Model source</dt><dd id="model"></dd></div>
+          <div><dt>Guarantee</dt><dd id="guarantee"></dd></div>
+        </dl>
+        <p>This unsigned summary excludes real network and operator costs. The reader checks the numbers and compares your order. It cannot authenticate the bill, replay the model or confirm a live transfer.</p>
+      </section>
+    </section>
+    <section id="compare" aria-labelledby="compare-title">
+      <h2 id="compare-title">Compare with your order <small>Optional</small></h2>
+      <p>Enter your budget for reservations plus fees and select the tier and model you requested. To compare purchase identity, use the ID from the separate file saved with <code>--order-pin</code>. Never copy the expected ID from this bill. Without that independent reference, you can compare accounting only.</p>
+      <div class="fields">
+        <label>Budget in quote units<input id="budget" type="text" inputmode="numeric" autocomplete="off" placeholder="Whole units"></label>
+        <label>Maximum per tick · optional<input id="limit" type="text" inputmode="numeric" autocomplete="off" placeholder="Whole units"></label>
+        <label>Expected tier<select id="expected-tier" autocomplete="off"><option>Everyday80</option><option>Standard128</option></select></label>
+        <label>Expected model<select id="expected-model" autocomplete="off"><option value="synthetic">Synthetic</option><option value="registered">Registered</option></select></label>
+        <label class="wide">Expected fees · optional<input id="expected-fees" type="text" inputmode="numeric" autocomplete="off" placeholder="Whole units"></label>
+        <label class="wide">Expected purchase ID · optional<input type="text" id="expected-id" autocomplete="off" spellcheck="false" placeholder="64 lowercase hex digits"></label>
+      </div>
+      <p id="comparison" role="status"></p>
+    </section>
+    <footer>Files stay on this device. Clear removes the open bill and comparison from this page.</footer>
+  </main>
+</body>
+</html>

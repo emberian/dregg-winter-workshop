@@ -33,7 +33,7 @@ The proof takes all eleven 32-byte words. The router publishes the 352-byte stat
 
 == Recovering a spendable balance
 
-Supply the restored wallet with the intended chain, pinned vault and router addresses, deployment block and complete history. The browser's `discoverEvmPayments` finds historical deliveries, including notes already used. For a balance, call `discoverUnspentEvmPayments` in `dreggference/web/src/evm-discovery.ts`. It combines four checks at one observed block.
+Supply the restored wallet with the intended chain, pinned vault and router addresses, deployment block and complete history. One scan finds historical deliveries, including notes already used. A balance combines four checks at one observed block.
 
 + *Fix the view.* Read the chain ID, block number, block hash, vault scope, published root and leaf count. Scan through that block even if a new head arrives. Reject a changed chain ID or original block hash before returning.
 + *Reconstruct the public events.* Check the router's ABI framing, both digests and scope. Match each delivery to that transaction's `ShieldedSpend` and `SpendMemo`, including both nullifiers and the public withdrawal terms. Match the preceding `NoteInserted` records in reverse slot order to recover each nonzero commitment's actual insertion index.
@@ -142,11 +142,9 @@ Soundness has its own assumptions. In the interactive model for the earlier N01 
 
 == Reproducing the checks
 
-Run these independent checks from the repository root.
+Run this check from the repository root.
 
 ```sh
-(cd dreggference/web && node scripts/evm-discovery-check.mjs &&
-  node scripts/evm-spent-check.mjs)
 (cd dreggference/lean && lean -j1 ../../docs/notes/PreparedExit.lean)
 ```
 

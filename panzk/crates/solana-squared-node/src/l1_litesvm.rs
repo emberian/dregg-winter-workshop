@@ -459,11 +459,17 @@ async fn respond(rpc: Arc<LiteSvmRpc>, request: Request<Incoming>) -> Result<Res
     let reply = |status, kind, body: Vec<u8>| {
         let mut r = Response::new(Full::new(Bytes::from(body)));
         *r.status_mut() = status;
-        r.headers_mut().insert(hyper::header::CONTENT_TYPE, hyper::header::HeaderValue::from_static(kind));
+        let h = r.headers_mut();
+        h.insert(hyper::header::CONTENT_TYPE, hyper::header::HeaderValue::from_static(kind));
+        // As a validator answers: any web page may ask.
+        h.insert(hyper::header::ACCESS_CONTROL_ALLOW_ORIGIN, hyper::header::HeaderValue::from_static("*"));
+        h.insert(hyper::header::ACCESS_CONTROL_ALLOW_METHODS, hyper::header::HeaderValue::from_static("POST, GET, OPTIONS"));
+        h.insert(hyper::header::ACCESS_CONTROL_ALLOW_HEADERS, hyper::header::HeaderValue::from_static("Content-Type"));
         r
     };
     let text = |status, s: &str| reply(status, "text/plain", s.into());
     Ok(match (request.method(), request.uri().path()) {
+        (&Method::OPTIONS, _) => reply(StatusCode::NO_CONTENT, "text/plain", Vec::new()),
         (&Method::GET, "/health") => text(StatusCode::OK, "ok"),
         (&Method::POST, _) => match Limited::new(request.into_body(), MOST_BODY).collect().await {
             Ok(body) => {

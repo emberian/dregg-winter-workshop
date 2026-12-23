@@ -1,0 +1,303 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// The built app in Chromium against a SolanaSquared network that runs: `solana-squared localnet` starts Solana with the vault program, a
+// sequencer, four members, two provers, a watchtower and a light client, each a process. One user has the wallet in the page, another
+// the extension. What the page says is held against what Solana and the node say to this script.
+//   npm run build:wasm && npm run build
+//   NODE_PATH=~/tools/playwright/node_modules node scripts/live-check.mjs --bin SOLANA_SQUARED [--program VAULT_SO] [--dist DIR] [--shots DIR]
+// The binary is `cargo build -p solana-squared-node --bin solana-squared`, and the program `cargo build-sbf` in dsig-v2/crates/solana-squared-sbf.
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { createServer, request as httpRequest } from "node:http";
+import { createRequire } from "node:module";
+import { createServer as tcp } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { preview } from "vite";
+import { buildExtension } from "../wallet-ext/build.mjs";
+
+const { chromium } = createRequire(import.meta.url)("playwright");
+const root = fileURLToPath(new URL("..", import.meta.url)), repo = join(root, "../.."), arg = n => process.argv.includes(n) ? process.argv[process.argv.indexOf(n) + 1] : undefined;
+const BIN = arg("--bin") ?? process.env.SOLANA_SQUARED_BIN, PROGRAM = arg("--program") ?? process.env.SOLANA_SQUARED_SBF_SO ?? join(repo, "dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so");
+if (!BIN) throw new Error("Name the solana-squared binary with --bin.");
+const shots = arg("--shots"), dist = arg("--dist") ?? join(root, "dist"), PASS = "correct horse battery";
+if (shots) await mkdir(shots, { recursive: true });
+const tmp = await mkdtemp(join(tmpdir(), "solana2-app-")), net = join(tmp, "net");
+const began = Date.now(), step = s => console.log(((Date.now() - began) / 1000).toFixed(1).padStart(6) + " s  " + s);
+
+const run = (...args) => execFileSync(BIN, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 240_000 });
+const free = p => new Promise(r => { const s = tcp(); s.once("error", () => r(false)); s.listen(p, "127.0.0.1", () => s.close(() => r(true))); });
+async function ports(n) {
+  for (let base = 21_000 + process.pid % 400 * 80; ; base = 21_000 + (base - 21_000 + 80) % 32_000) if ((await Promise.all(Array.from({ length: n }, (_, i) => free(base + i)))).every(Boolean)) return base;
+}
+const answer = async r => { const v = await r.json(); if (v.error) throw new Error(typeof v.error === "string" ? v.error : v.error.message); return v.ok ?? v.result; };
+// Long, for a machine that is busy with other work.
+const until = async (what, f, within = 90_000) => { for (const end = Date.now() + within; Date.now() < end; await new Promise(r => setTimeout(r, 80))) { const x = await f(); if (x) return x; } throw new Error(what + ": not in " + within / 1000 + " s"); };
+
+/** Between a page and its node. `lie` changes an answer on the way; `cut` leaves none. */
+let to, lie, cut = false;
+const between = createServer(async (q, s) => {
+  if (cut) return q.socket.destroy();
+  const body = Buffer.concat(await Array.fromAsync(q)), { host: _, "content-length": __, ...headers } = q.headers, u = new URL(to);
+  const r = httpRequest({ host: u.hostname, port: u.port, path: q.url, method: q.method, headers: { ...headers, "content-length": body.length } }, async a => {
+    let b = Buffer.concat(await Array.fromAsync(a)).toString();
+    if (lie && q.method === "GET") b = lie(q.url, b);
+    const { "content-length": _, "transfer-encoding": __, ...h } = a.headers;
+    s.writeHead(a.statusCode, h).end(b);
+  });
+  r.on("error", () => s.writeHead(502).end()); r.end(body);
+});
+await new Promise(r => between.listen(0, "127.0.0.1", r));
+const PROXY = "http://127.0.0.1:" + between.address().port;
+
+const open = []; let up = false, server;
+try {
+  // --- The network and the site ---
+  const [extension, base] = await Promise.all([buildExtension(join(tmp, "ext"), join(root, "src/wasm")).then(d => d.chrome), ports(24)]);
+  run("keygen", "--out-dir", net, "--base-port", String(base));
+  up = true;
+  run("localnet", "up", "--dir", net, "--program", PROGRAM);
+  const manifest = await readFile(join(net, "network.toml"), "utf8"), named = k => manifest.match(new RegExp(`^${k} = "(.*)"`, "m"))[1];
+  const NODE = to = named("light_client_url").replace(/\/$/, ""), l1 = named("l1_rpc_url");
+  const ask = (path, body) => fetch(NODE + path, body === undefined ? {} : { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }).then(answer);
+  const rpc = (method, ...params) => fetch(l1, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) }).then(answer);
+  const balance = async a => BigInt((await rpc("getBalance", a)).value);
+  await until("the first batch", () => ask("/state").then(s => s.batches !== "0"));
+  step("a network of processes has certified its first batch");
+  server = await preview({ root, configFile: join(root, "vite.config.ts"), logLevel: "error", build: { outDir: dist }, preview: { port: 0, strictPort: false } });
+  const SITE = "http://127.0.0.1:" + server.httpServer.address().port;
+
+  const errors = [];
+  function heard(who, page) {
+    page.on("console", m => { if (m.type() === "error" || m.type() === "warning") errors.push(who + ": " + m.text()); });
+    page.on("pageerror", e => errors.push(who + ": " + e));
+  }
+  /** What a user of the page does, whichever wallet answers. */
+  async function user(who, context, inWallet) {
+    context.setDefaultTimeout(90_000);
+    // The system's clipboard is one for all windows, and answers the one in front.
+    await context.addInitScript(() => { if (navigator.clipboard) navigator.clipboard.writeText = async t => { window.copied = t; }; });
+    const page = await context.newPage(); heard(who, page);
+    const go = async (view, title) => { await page.goto(SITE + "/#/" + view); await page.getByRole("heading", { level: 1, name: title }).waitFor(); };
+    const panel = name => page.getByRole("region", { name, exact: true }), press = (name, at = page) => at.getByRole("button", { name, exact: true }).click();
+    const said = async (button, says) => {
+      const go = page.locator(".go", { has: page.getByRole("button", { name: button, exact: true }) }), out = go.locator(".outcome");
+      const text = await until(`${who}: ${button}`, async () => { const is = await out.getAttribute("data-is"); return is === "done" || is === "failed" ? out.innerText() : undefined; });
+      assert.match(text, says);
+      return text;
+    };
+    const shot = async name => { if (shots) await page.screenshot({ path: join(shots, `${who}-${name}.png`), fullPage: true }); };
+    const notes = async (...want) => until(who + "'s notes " + want, async () => { const l = await panel("Your notes").locator("li:not([data-spent]) strong").allInnerTexts(); return want.every(w => l.includes(w)) && l; });
+    return { who, page, context, go, panel, press, said, shot, notes, wallet: inWallet(page, context), choose: name => press(name, page.getByRole("group", { name: "What to do" })) };
+  }
+
+  // --- The wallet in the page, whose dialog is in a closed shadow root: the test, and not the page, opens it ---
+  async function embedded(who) {
+    const browser = await chromium.launch(); open.push(browser);
+    const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    await context.addInitScript(node => { localStorage.setItem("solana2/node", localStorage.getItem("solana2/node") ?? node); const f = Element.prototype.attachShadow; Element.prototype.attachShadow = function (o) { return f.call(this, { ...o, mode: "open" }); }; }, who === "ana" ? PROXY : NODE);
+    const u = await user(who, context, page => async (title, name) => {
+      const d = page.locator("dialog[open]").filter({ has: page.getByRole("heading", { name: title }) });
+      await d.waitFor();
+      const text = await d.innerText();
+      await d.getByRole("button", { name, exact: true }).click();
+      await d.waitFor({ state: "detached" });
+      return text;
+    });
+    await u.go("", "Private cash, private activity, public liquidity");
+    await u.press("Connect wallet");
+    const box = u.page.locator("dialog[open]"), code = await box.locator(".backup").textContent();
+    await box.locator("input[name=code]").fill(code.split("-").at(-1));
+    for (const n of ["passphrase", "again"]) await box.locator(`input[name=${n}]`).fill(PASS);
+    await box.getByRole("button", { name: "Create vault" }).click();
+    assert((await u.wallet("Change the pinned network", "Pin the new one")).includes(named("vault_address_hex")));
+    await u.wallet("Connect", "Allow");
+    return u;
+  }
+  /** The extension, whose questions are windows. It is set up from its own page first. Chrome runs an extension without a window at the lowest
+   *  priority, which on a busy machine is next to none: here it does not. */
+  async function extended(who) {
+    const context = await chromium.launchPersistentContext(join(tmp, "profile"), { channel: "chromium", headless: true, viewport: { width: 1280, height: 900 }, args: ["--disable-renderer-backgrounding", "--disable-extensions-except=" + extension, "--load-extension=" + extension]}); open.push(context);
+    await context.addInitScript(node => { if (location.protocol === "http:") localStorage.setItem("solana2/node", node); }, NODE);
+    const opened = [];
+    context.on("page", p => { if (p.url().includes("request=") || !p.url() || p.url() === "about:blank") opened.push(p); });
+    const [worker] = context.serviceWorkers().length ? context.serviceWorkers() : [await context.waitForEvent("serviceworker")], own = await context.newPage();
+    const inWindow = async (title, press) => until(`${who}: the question ${title}`, async () => {
+      for (const p of opened) if (!p.isClosed() && await p.locator("h1", { hasText: title }).count().catch(() => 0)) {
+        opened.splice(opened.indexOf(p), 1);
+        const text = await p.locator("main").innerText();
+        await p.getByRole("button", { name: press, exact: true }).click();
+        return text;
+      }
+    });
+    await own.goto(new URL("/popup.html", worker.url()).href);
+    const code = await own.locator(".backup").textContent();
+    await own.locator("input[name=code]").fill(code.split("-").at(-1));
+    for (const n of ["passphrase", "again"]) await own.locator(`input[name=${n}]`).fill(PASS);
+    await own.getByRole("button", { name: "Create vault" }).click();
+    await own.locator("input[name=node]").fill(NODE);
+    await own.getByRole("button", { name: "Connect" }).click();
+    await inWindow("Change the pinned network", "Pin the new one");
+    const u = await user(who, context, () => inWindow);
+    await u.go("", "Private cash, private activity, public liquidity");
+    await u.press("Connect wallet");
+    await u.wallet("Connect", "Allow");
+    assert.equal(await u.page.evaluate(() => localStorage.getItem("solana2-cipherclerk/2/vault")), null, "the wallet in the page steps aside");
+    return u;
+  }
+
+  /** Swap `give` SOL of a shielded note: for this wallet, or for the one at the address `pay`. */
+  async function swaps(u, give, pay, asks) {
+    await u.choose("Private swap");
+    await u.page.getByLabel("Give").fill(give);
+    if (pay) await u.page.getByLabel("Pay the result to another wallet").fill(pay);
+    await u.page.getByText(/The pool pays [\d.,]+ tUSD now/).waitFor();
+    const before = await ask("/state"), t = Date.now();
+    await u.press("Swap");
+    if (asks) await u.wallet("Allow a site to ask", "Allow");
+    assert.match(await u.wallet("Swap a shielded note", "Approve"), new RegExp(`Gives\\s+${give} SOL, of a shielded note`));
+    await u.said("Swap", pay ? /The holder of the other address is paid [\d.,]+ tUSD/ : /Proved on this device in \d+ bytes, and paid [\d.,]+ tUSD/);
+    const after = await ask("/state");
+    assert(BigInt(after.pool.lamports) > BigInt(before.pool.lamports) && after.of.spent.length > before.of.spent.length, "the node's pool traded, and a nullifier is spent");
+    step(`${u.who}: a private swap, proved in the browser and certified in ${((Date.now() - t) / 1000).toFixed(1)} s`);
+  }
+  async function receives(u) {
+    await u.choose("Receive");
+    await u.press("Get test notes");
+    // A payment address, and then the sight of the notes.
+    await u.wallet("Allow a site to ask", "Allow"); await u.wallet("Allow a site to ask", "Allow");
+    await u.said("Get test notes", /Two notes were paid/);
+    await u.notes("5 SOL", "1,000 tUSD");
+  }
+
+  const [ana, ben] = await Promise.all([embedded("ana"), extended("ben")]);
+  step("two users: one with the wallet in the page, one with the extension");
+  const me = await ana.page.locator(".top button.chip").getAttribute("title").then(t => t.split(".")[0]);
+  // --- Ana trades in private, sends out a note, brings SOL in, trades in the open, and takes it back ---
+  async function works() {
+    await receives(ana); await swaps(ana, "2", undefined, true);
+    assert(!(await ana.notes("3 SOL")).includes("5 SOL"), "the note that was given is spent, and its change is here");
+    await rpc("requestAirdrop", me, 10_000_000_000);
+    const other = "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu";
+    await rpc("requestAirdrop", other, 1_000_000_000);
+    await ana.choose("Send to Solana");
+    await ana.page.getByLabel("Amount").fill("0.5"); await ana.page.getByLabel("To the Solana address").fill(other);
+    await ana.press("Send");
+    assert.match(await ana.wallet("Take a shielded note out", "Approve"), new RegExp(`0\\.5 SOL to ${other}`));
+    await ana.said("Send", /certified batch/);
+    await ana.go("crossing", "One account, on Solana or here");
+    await ana.press("Open a public account");
+    const here = ana.panel("On Solana²");
+    await here.getByText("public account under your key").waitFor();
+    await ana.page.getByLabel("Amount").fill("2");
+    await ana.press("Bring here →");
+    await ana.wallet("Allow a site to ask", "Allow");
+    assert.match(await ana.wallet("Sign a transaction", "Approve"), /Deposit into SolanaSquared\s+2 SOL/);
+    await ana.said("Bring here →", /and the account has it/);
+    await here.getByText("2 SOL", { exact: true }).waitFor();
+    step("SOL came from Solana into the public account");
+    await ana.go("cash", "Private cash, private activity, public liquidity");
+    await ana.choose("Public order"); await ana.page.getByLabel("Give").fill("0.25");
+    await ana.page.getByText(/The pool pays [\d.,]+ tUSD now/).waitFor();
+    await ana.press("Place the order");
+    await ana.wallet("Allow a site to ask", "Allow");
+    assert.match(await ana.wallet("Swap with a public pool", "Approve"), /Gives\s+0\.25 SOL/);
+    await ana.said("Place the order", /^Filled: [\d.]+ tUSD/);
+    await ana.go("crossing", "One account, on Solana or here");
+    await ana.page.getByLabel("Amount").fill("0.75");
+    await ana.press("← Take to Solana");
+    await ana.wallet("Approve an update of an account", "Approve");
+    await ana.said("← Take to Solana", /certified batch/);
+    await here.getByText("0.99999 SOL").waitFor();
+    for (const [to, lamports, fee] of [[other, 500_000_000n, 0n], [me, 750_000_000n, 5_000n]]) {
+      const row = ana.page.locator(".exits > li", { hasText: (Number(lamports) / 1e9) + " SOL" }), before = await balance(to);
+      await row.getByRole("button", { name: "Claim" }).click();
+      await ana.wallet("Sign a transaction", "Approve");
+      await row.locator("[data-done]", { hasText: "claimed" }).waitFor();
+      assert.equal(await balance(to), before + lamports - fee, "Solana paid the exit");
+  }
+  await ana.page.getByLabel("Address", { exact: true }).fill(me);
+  await ana.press("Look"); await ana.page.locator(".found").getByText("On Solana.").waitFor();
+  await ana.shot("crossing");
+  step("an order in the open, a withdrawal, and two exits claimed and paid on Solana");
+  }
+
+  // --- Ben gets notes and an address, and tries the gate ---
+  async function tries() {
+    await receives(ben); await ben.press("New address");
+    const address = await until("ben's address", async () => { await ben.page.locator(".address .copy").click(); const t = await ben.page.evaluate(() => window.copied); return /^[0-9a-f]{1000,}$/.test(t) && t; });
+    step("the extension: notes, and an address to be paid at");
+    await ben.go("gate", "A model's word, with a receipt");
+    await ben.press("Judge and prove");
+    await until("the rulings", async () => (await ben.page.locator("td[data-ruling]").allInnerTexts()).join() === "Pay now,Pay now,Hold for review,Hold for review");
+    await ben.press("Check the receipt again"); await ben.said("Check the receipt again", /^Accepted/);
+    await ben.press("Change one bit of it"); await ben.said("Change one bit of it", /^Refused/);
+    const amount = ben.page.getByLabel("Amount of withdrawal 1"); await amount.fill("5"); await amount.blur();
+    await ben.press("Check the receipt again"); await ben.said("Check the receipt again", /^Refused/);
+    await ben.press("Check the receipt"); await ben.said("Check the receipt", /^Accepted\. The gate pays/);
+    await ben.page.getByLabel("Amount in the gate").fill("3");
+    await ben.press("Check the receipt"); await ben.said("Check the receipt", /^Refused/);
+    await ben.shot("gate");
+    step("a window of withdrawals judged, proved and checked in the browser; what was changed is refused");
+    return address;
+  }
+
+  const [, address] = await Promise.all([works(), tries()]);
+  // Ana pays Ben with a swap, and his wallet finds it.
+  await Promise.all([ana, ben].map(u => u.go("cash", "Private cash, private activity, public liquidity")));
+  await swaps(ana, "1", address, false);
+  assert.equal((await until("ana's payment, found by ben", async () => { const l = await ben.panel("Your notes").locator("li:not([data-spent]) strong").allInnerTexts(); return l.length === 3 && l; })).filter(t => t.endsWith("tUSD")).length, 2, "one from the faucet, and Ana's");
+  await Promise.all([ana.shot("cash"), ben.shot("cash")]);
+  step("a payment from one wallet to the other, found by its receiver");
+
+  // --- The ledger, which any visitor's browser checks ---
+  await ana.go("ledger", "Every batch, checked in this browser");
+  const total = Number((await ask("/state")).batches), rows = ana.page.locator("table tbody tr");
+  await until("every batch", async () => await rows.count() === Math.min(total, 24));
+  assert.equal(await ana.page.locator("tr[data-bad]").count(), 0);
+  assert.match(await rows.last().innerText(), /2 in from Solana/);
+  await until("their settlement", async () => !(await ana.page.locator(".waits").count()));
+  await ana.shot("ledger");
+  await rows.filter({ hasText: "out to Solana" }).first().getByRole("link").click();
+  await ana.page.getByText(/data checked in/).waitFor();
+  assert.match(await ana.panel("What it did").innerText(), /Out\s+0\.75 SOL to \S+ on Solana/);
+  await ana.shot("batch");
+  await ana.go("ledger/account/" + me, /…/);
+  await ana.page.getByText("0.99999 SOL").waitFor(); await ana.page.getByText("The account has no floor").waitFor();
+  await ana.shot("account");
+  step(`${total} batches checked byte by byte, and an account opened under the last header`);
+
+  assert.deepEqual(errors, [], "nothing on any console");
+
+  // --- A node that lies, and one that is gone ---
+  lie = (path, b) => path.startsWith("/light/batch/") ? b.replace(/("data_hex":"[0-9a-f]{900})(.)/, (_, a, c) => a + (c === "0" ? "1" : "0")) : b;
+  await ana.go("ledger", "Every batch, checked in this browser"); await ana.page.reload();
+  await until("the refusals", async () => await ana.page.locator("tr[data-bad]").count() === Math.min(total, 24));
+  assert.match(await ana.page.locator("tr[data-bad]").first().innerText(), /not what the header commits to/);
+  lie = (path, b) => path === "/state" ? b.replace(/"commitment":"../, m => m.slice(0, -2) + (m.endsWith("00") ? "01" : "00")) : b;
+  await ana.page.reload(); await ana.page.getByText("another state than the committee signed").first().waitFor();
+  lie = undefined; cut = true;
+  await ana.page.reload(); await ana.page.getByRole("heading", { name: "No ledger to show" }).waitFor(); await ana.shot("offline");
+  cut = false;
+  await ana.page.getByRole("heading", { name: "Every batch, checked in this browser" }).waitFor();
+  assert.deepEqual(errors.filter(e => !/ERR_|WebSocket/.test(e)), [], "a browser logs the connections it lost, and nothing else");
+  step("changed data and a changed state are refused, and the page comes back when its node does");
+
+  if (shots) for (const [name, size, scheme] of [["phone", { width: 390, height: 844 }, "light"], ["dark", { width: 1280, height: 900 }, "dark"]]) {
+    await ana.page.setViewportSize(size); await ana.page.emulateMedia({ colorScheme: scheme });
+    for (const v of ["", "crossing", "ledger", "gate", "node"]) { await ana.page.goto(SITE + "/#/" + v); await ana.page.locator("h1").waitFor(); assert(await ana.page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${name}: ${v} is wider than the screen`); await ana.shot(`${name}-${v || "cash"}`); }
+  }
+  console.log("The app, two wallets, a live network and Solana agree: ok");
+} catch (e) {
+  // What the users saw.
+  for (const [i, p] of open.flatMap(c => "contexts" in c ? c.contexts() : [c]).flatMap(c => c.pages()).filter(p => p.url().startsWith("http")).entries()) {
+    console.error(p.url() + "\n" + await p.locator("main").first().innerText({ timeout: 1000 }).catch(() => "")); if (shots) await p.screenshot({ path: join(shots, `failed-${i}.png`), fullPage: true }).catch(() => {});
+  }
+  throw e;
+} finally {
+  await Promise.race([Promise.allSettled([...open.map(c => c.close()), server?.close()]), new Promise(r => setTimeout(r, 5000))]);
+  if (up) try { run("localnet", "down", "--dir", net); } catch (e) { console.error("the network was not stopped: " + e.message); }
+  await rm(tmp, { recursive: true, force: true, maxRetries: 5 });
+}
+process.exit(process.exitCode ?? 0);

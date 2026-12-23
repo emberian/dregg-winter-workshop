@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Verify the Lean policy and compare the buyer's exact table to its output.
+# Verify the Lean policy and compare the exact table in the node to its output.
 set -euo pipefail
 cd "$(dirname "$0")/../dreggference/lean"
 generated=$(mktemp "${TMPDIR:-/tmp}/r1-schedule.XXXXXXXX")
@@ -16,4 +16,3 @@ case "$*" in
     *) echo "usage: scripts/check-r1-schedule [--write]" >&2; exit 2 ;;
 esac
 emit R1ScheduleRust.lean ../crates/dreggference-node/src/paid_service/r1_group/schedule.rs
-emit R1ScheduleWeb.lean ../web/src/flows/native-r1-plan.ts

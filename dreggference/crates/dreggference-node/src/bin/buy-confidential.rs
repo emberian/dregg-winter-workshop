@@ -46,7 +46,7 @@ const HOST: &str = "fi-demo.dregg.pro";
 /// The terms this buyer pays on (network, pool, asset, model and price), the same file the
 /// browser buyer installs. No operator is pinned: its keys, payee and endpoint come from its
 /// signed offer, which the registry confirms.
-const PINS: &str = include_str!("../../../../web/src/flows/service-pins.json");
+const PINS: &str = include_str!("../../../../fixtures/inference/service-pins.json");
 /// The deployment the site is built for: the registry program and cluster an offer must be
 /// enrolled in, the RPC the registry is read from, the Pool5 pool id and the serving root
 /// (`authority.serve_root`, which the owner writes when the market grant key exists).

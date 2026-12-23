@@ -1,19 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The verifiers behind the action gate page (`src/pages/gate.ts`), one call per check.
+//! The receipts of the withdrawal gate (`src/views/gate.tsx`), one call per check, with the code a SolanaSquared ledger
+//! judges them by (`solana_squared::qwen_gate`): one of the 24-layer language model for one withdrawal, and one of a
+//! network of `MXFP4` experts for a window of them, which this module also makes.
 //!
-//! The page writes an input at `reserve(len)`, calls a check and reads `out_len()` bytes of
-//! `name=value` lines at `out_ptr()`. A check returns 1 when its evidence was accepted and 0 when
+//! The page writes an input at `reserve(len)`, calls a check and reads `out_len()` bytes at `out_ptr()`: `name=value`
+//! lines, or the receipt that [`prove_window`] made. A check returns 1 when its evidence was accepted and 0 when
 //! it was refused; the `refused` line is then the verifier's own reason.
 
+use dreggference_moe_verify::receipt::Groups;
+use dreggference_moe_verify::screen::{MoeScreen, Weights, demonstration_screen};
 use dreggference_qwen_verify::{
     WeightModelRoot24L, canonical_full_24l_soundness_summary,
     claim::{InferenceClaim, Ruling, Screen, Withdrawal, evm_address, uint},
-    vagent::verify_public_redacted_vagent01_bytes,
 };
 use std::cell::RefCell;
 use std::fmt::{Display, Write};
-
-pub mod hop;
 
 const MODEL_ROOT: usize = 170;
 /// `chain id(8) || gate(20) || action id(32) || recipient(20) || amount(16) || free balance(16) ||
@@ -23,8 +24,10 @@ pub const WITHDRAWAL: usize = 113;
 #[derive(Default)]
 struct State {
     input: Vec<u8>,
-    out: String,
+    out: Vec<u8>,
     screen: Option<Screen>,
+    /// The network of experts, with what its prover keeps.
+    experts: Option<(MoeScreen, Groups, Weights)>,
 }
 
 thread_local! {
@@ -50,6 +53,14 @@ pub fn hex(b: &[u8]) -> String {
         write!(s, "{x:02x}").unwrap();
         s
     })
+}
+
+fn word(r: Ruling) -> &'static str {
+    if r == Ruling::Clean {
+        "CLEAN"
+    } else {
+        "SUSPICIOUS"
+    }
 }
 
 fn withdrawal(b: &[u8; WITHDRAWAL]) -> Withdrawal {
@@ -102,14 +113,7 @@ fn screen(s: &Screen, input: &[u8], out: &mut Lines) -> Result<(), String> {
     let prompt: Vec<String> = w.prompt().iter().map(u32::to_string).collect();
     out.put("prompt", prompt.join(" "));
     let ruling = s.rule(&w, evidence)?;
-    out.put(
-        "ruling",
-        if ruling == Ruling::Clean {
-            "CLEAN"
-        } else {
-            "SUSPICIOUS"
-        },
-    );
+    out.put("ruling", word(ruling));
     let claim = s.claim(&w, ruling);
     put_claim(out, &claim);
     if claim.digest() == *digest {
@@ -119,15 +123,30 @@ fn screen(s: &Screen, input: &[u8], out: &mut Lines) -> Result<(), String> {
     }
 }
 
-/// Input: `weight root(32) || binding(32) || public bundle`.
-fn agent(input: &[u8], out: &mut Lines) -> Result<(), String> {
-    let (root, rest) = input.split_first_chunk::<32>().ok_or("input too short")?;
-    let (binding, bundle) = rest.split_first_chunk::<32>().ok_or("input too short")?;
-    let stmt = verify_public_redacted_vagent01_bytes(bundle, Some(root), Some(binding))?;
-    out.put("value", &stmt.claimed_ast);
-    out.put("raw_length", stmt.raw_length);
-    out.put("clean_length", stmt.clean_length);
-    Ok(())
+/// The withdrawals of `count(4, big-endian) || withdrawal* || rest`, and the rest.
+fn window(input: &[u8]) -> Result<(Vec<Withdrawal>, &[u8]), String> {
+    let (n, rest) = input.split_first_chunk::<4>().ok_or("input too short")?;
+    let (all, rest) = rest
+        .split_at_checked(u32::from_be_bytes(*n) as usize * WITHDRAWAL)
+        .ok_or("input too short")?;
+    Ok((all.as_chunks().0.iter().map(withdrawal).collect(), rest))
+}
+
+fn rulings(out: &mut Lines, s: &MoeScreen, window: &[Withdrawal], of: &[Ruling]) {
+    out.bytes("model", &s.model_commitment());
+    out.put(
+        "rulings",
+        of.iter().map(|r| word(*r)).collect::<Vec<_>>().join(" "),
+    );
+    out.put(
+        "digests",
+        window
+            .iter()
+            .zip(of)
+            .map(|(w, r)| hex(&s.claim(w, *r).digest()))
+            .collect::<Vec<_>>()
+            .join(" "),
+    );
 }
 
 fn run(check: impl FnOnce(&mut State, &[u8], &mut Lines) -> Result<(), String>) -> u32 {
@@ -138,7 +157,7 @@ fn run(check: impl FnOnce(&mut State, &[u8], &mut Lines) -> Result<(), String>) 
         if let Err(reason) = &verdict {
             out.put("refused", reason);
         }
-        state.out = out.0;
+        state.out = out.0.into_bytes();
         verdict.is_ok() as u32
     })
 }
@@ -174,12 +193,92 @@ pub extern "C" fn check_receipt() -> u32 {
     run(|state, input, out| screen(state.screen.as_ref().ok_or("no model loaded")?, input, out))
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn check_agent() -> u32 {
-    run(|_, input, out| agent(input, out))
+/// The network of experts, made once.
+fn experts(state: &mut State) -> Result<&(MoeScreen, Groups, Weights), String> {
+    if state.experts.is_none() {
+        state.experts = Some(demonstration_screen()?);
+    }
+    state.experts.as_ref().ok_or_else(|| "no network".into())
 }
 
+/// Input: a [`window`] of withdrawals. The output is a receipt for all of them, or the reason there is none.
 #[unsafe(no_mangle)]
-pub extern "C" fn check_hop() -> u32 {
-    run(|_, input, out| hop::judge(input, out))
+pub extern "C" fn prove_window() -> u32 {
+    STATE.with_borrow_mut(|state| {
+        let input = std::mem::take(&mut state.input);
+        let made = window(&input).and_then(|(w, _)| {
+            let (screen, groups, weights) = experts(state)?;
+            Ok(screen.prove(groups, weights, &w)?.1)
+        });
+        let ok = made.is_ok();
+        state.out = made.unwrap_or_else(|e| format!("refused={e}\n").into_bytes());
+        ok as u32
+    })
+}
+
+/// Input: a [`window`] of withdrawals and then a receipt. The rulings are what the receipt proves.
+#[unsafe(no_mangle)]
+pub extern "C" fn check_window() -> u32 {
+    run(|state, input, out| {
+        let (w, receipt) = window(input)?;
+        let (screen, ..) = experts(state)?;
+        let of = screen.rule(&w, receipt)?;
+        rulings(out, screen, &w, &of);
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(f: extern "C" fn() -> u32, input: &[u8]) -> (bool, Vec<u8>) {
+        reserve(input.len());
+        STATE.with_borrow_mut(|s| s.input.copy_from_slice(input));
+        (f() == 1, STATE.with_borrow(|s| s.out.clone()))
+    }
+
+    fn input(all: &[(u128, u8)]) -> Vec<u8> {
+        let mut b = (all.len() as u32).to_be_bytes().to_vec();
+        for (i, (amount, new)) in all.iter().enumerate() {
+            b.extend(
+                [
+                    &7u64.to_be_bytes()[..],
+                    &[0x5e; 20],
+                    &[i as u8; 32],
+                    &[0xa1; 20],
+                    &amount.to_be_bytes(),
+                    &1_000u128.to_be_bytes(),
+                    &[*new],
+                ]
+                .concat(),
+            );
+        }
+        b
+    }
+
+    #[test]
+    fn a_window_is_proved_and_no_other_is_shown_by_its_receipt() {
+        // New recipients are flagged from a tenth of the free balance, old ones from half.
+        let w = input(&[(99, 1), (100, 1), (499, 0), (500, 0)]);
+        let (ok, receipt) = call(prove_window, &w);
+        assert!(ok, "{}", String::from_utf8_lossy(&receipt));
+        let (ok, says) = call(check_window, &[&w[..], &receipt].concat());
+        assert!(
+            ok && String::from_utf8(says)
+                .unwrap()
+                .contains("rulings=CLEAN SUSPICIOUS CLEAN SUSPICIOUS\n")
+        );
+        // Another amount with the same ruling is another window.
+        for other in [
+            input(&[(98, 1), (100, 1), (499, 0), (500, 0)]),
+            input(&[(100, 1), (99, 1), (499, 0), (500, 0)]),
+            input(&[(99, 1), (100, 1), (499, 0)]),
+        ] {
+            assert!(!call(check_window, &[&other[..], &receipt].concat()).0);
+        }
+        let mut bent = receipt.clone();
+        bent[receipt.len() / 2] ^= 1;
+        assert!(!call(check_window, &[&w[..], &bent].concat()).0);
+    }
 }

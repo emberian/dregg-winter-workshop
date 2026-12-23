@@ -32,7 +32,6 @@ From `dreggference/web`, after `npm ci`. The module needs the Rust target `wasm3
 `dsig-v2/lean`, and Binaryen (`wasm-opt`, `wasm-metadce`). Nothing built is in Git.
 
     node wallet-ext/build.mjs                                   # dist/chrome, dist/firefox, dist/{wallet,prover}.wasm
-    npm run build:wallet                                        # the two modules for the desk, in public/solana2
     (cd wallet-ext/wallet-wasm && cargo test --locked)           # the readings, the light client, notes, guardians
     (cd wallet-ext/prover-wasm && cargo test --locked)           # spends proved, and jobs that do not add up
     node --test wallet-ext/tests/                                # who may answer a question, permissions, rates, the vault
@@ -44,10 +43,8 @@ when it is given `--relay`. Its head says what to build first.
 
     NODE_PATH=~/tools/playwright/node_modules node wallet-ext/live-check.mjs --bin target/debug/solana-squared --relay target/debug/dreggference-node
 
-The desk's Solana² page (`src/pages/solana2.ts`) uses the wallet, the extension's or its own, against a ledger on this machine:
-
-    cargo run --profile measure -p panzk-zkvm --bin solana-squared-desk
-    NODE_PATH=~/tools/playwright/node_modules node scripts/check-solana2.mjs
+The app beside it (`../README.md`) works the network by the same `src/ledger.ts`, through the wallet's Wallet Standard features, and has a live check of
+its own (`../scripts/live-check.mjs`).
 
 `WRITE_FIXTURES=1 cargo test` in `wallet-wasm` writes `fixtures/vectors.txt` and `fixtures/light.json` again. `fixtures/guardian.txt` is
 from `pqtr-sched`.

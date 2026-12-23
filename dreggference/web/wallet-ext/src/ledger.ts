@@ -5,7 +5,8 @@
 // The node is not believed: a state counts when the pinned committee signed its header, and an account when it opens under that header.
 // The list of notes is the node's word. One that is made up cannot be spent, and one kept back is missing here.
 import { Node, type NodeBatch, type NodeState, Solana, U64, words } from "./node.ts";
-import type { Holding, Network, Wallet } from "./wallet.ts";
+import type { Core } from "./core.ts";
+import type { Holding, Network, ShieldedAccount, Store } from "./wallet.ts";
 import { address32, unhex } from "./wire.ts";
 
 type Checked = { seq: string; postState: string; signers: number; soundnessBits: number };
@@ -43,24 +44,37 @@ const said = (e: unknown) => e instanceof Error ? e.message : String(e);
 const failing = <T>(p: Promise<T>): Promise<Or<T>> => p.catch(e => ({ error: said(e) }));
 const wait = (ms: number) => new Promise(r => setTimeout(r, ms));
 
+/** Who works the network: the wallet itself, or a page of ours that asks it through its Wallet Standard features. */
+export interface Party {
+  /** Of a page, the module without keys. */
+  readonly core: Core;
+  readonly store: Store;
+  readonly account: { address: string; publicKey: string } | undefined;
+  network(): Promise<Network | undefined>;
+  pins(): Promise<Record<string, unknown>>;
+  /** Have the user approve a request, and get what it was signed or proved to. */
+  approve(request: Record<string, unknown>): Promise<Record<string, unknown>>;
+  holdings(of: ShieldedAccount): Promise<Holding[]>;
+  /** A payment address of the wallet. */
+  receive(nonce: bigint): Promise<string>;
+}
+
 export class Ledger {
-  readonly wallet: Wallet;
+  readonly wallet: Party;
   /** What this instance is at. An entry of an earlier one that still says so was cut short. */
   readonly #working = new Set<string>();
   #writes: Promise<unknown> = Promise.resolve();
-  constructor(wallet: Wallet) { this.wallet = wallet; }
+  constructor(wallet: Party) { this.wallet = wallet; }
 
-  /** Pin the network that the node at `url` is of, when the user has seen it. The wallet goes on asking that very URL, whatever the node calls itself. */
-  async connect(url: string): Promise<boolean> {
-    const node = new Node(url);
-    return this.wallet.setNetwork({ ...await node.network(), sequencer: node.url });
-  }
-
-  async #pinned(): Promise<{ n: Network; node: Node; solana: Solana; me: string; address: string }> {
-    const n = await this.wallet.network(), a = this.wallet.account;
+  async #sides(): Promise<{ n: Network; node: Node; solana: Solana }> {
+    const n = await this.wallet.network();
     if (!n) throw new Error("No network is pinned.");
+    return { n, node: new Node(n.sequencer), solana: new Solana(n.rpc) };
+  }
+  async #pinned(): Promise<{ n: Network; node: Node; solana: Solana; me: string; address: string }> {
+    const a = this.wallet.account;
     if (!a) throw new Error("The wallet is locked.");
-    return { n, node: new Node(n.sequencer), solana: new Solana(n.rpc), me: a.publicKey, address: a.address };
+    return { ...await this.#sides(), me: a.publicKey, address: a.address };
   }
 
   // --- What there is ---
@@ -74,13 +88,11 @@ export class Ledger {
   }
 
   async #account(address: string): Promise<Shown | null> {
-    const { n, node } = await this.#pinned();
-    let a;
-    try { a = await node.account(address); } catch (e) { if (/no account there|no certified batch/.test(said(e))) return null; throw e; }
+    const { n, node } = await this.#sides(), a = await node.account(address), me = this.wallet.account?.publicKey;
     if (a === null) return null;
     const opening = a.escape.self ?? a.escape.signer ?? a.escape.one_time ?? a.escape.owner;
     if (!opening) throw new Error("The node does not open the account.");
-    const shown = this.wallet.core.call<Shown>({ verifyAccount: { anchor: n.anchor, account: { address, opening,
+    const shown = this.wallet.core.call<Shown>({ verifyAccount: { anchor: n.anchor, me, account: { address, opening,
       held: a.owner_hex === null ? null : { owner: a.owner_hex, data: a.data_hex, number: a.number } } } }, unhex(a.package_hex));
     // What an account that left leaves behind: an address where nothing is.
     return shown.plain && shown.lamports === "0" ? null : shown;
@@ -99,7 +111,7 @@ export class Ledger {
     let batch: Overview["batch"];
     try { const c = this.#checked(n, s); batch = c && { seq: c.seq, postState: c.postState, signers: c.signers, soundnessBits: c.soundnessBits, bytes: s.light.length / 2 }; } catch (e) { batch = { error: said(e) }; }
     const good = !batch || !("error" in batch);
-    const notes = good && s.of ? this.wallet.core.call<Holding[]>({ holdings: { of: s.of, pins: await this.wallet.pins() } }) : [];
+    const notes = good && s.of ? await this.wallet.holdings(s.of) : [];
     const activity = await this.activity();
     const exits = await Promise.all(activity.filter(a => a.exit && a.seq).map(async (a): Promise<Exit> => {
       const settled = !("error" in l1) && BigInt(l1.settled) > BigInt(a.seq!);
@@ -110,7 +122,7 @@ export class Ledger {
 
   /** Where the Solana account at `text` is, as each side says it. */
   async crossing(text: string): Promise<Crossing> {
-    const { solana } = await this.#pinned(), address = address32(text), pins = await this.wallet.pins();
+    const { solana } = await this.#sides(), address = address32(text), pins = await this.wallet.pins();
     const places = this.wallet.core.call<{ shell: string }>({ places: { pins, account: address } });
     const [above, kept, ledger] = await Promise.all([solana.account(text.trim()), solana.account(places.shell), this.#account(address)]);
     const shell = kept?.data.length ? this.wallet.core.call<{ phase: string; owner: string; number: string }>({ shell: { pins, account: address } }, kept.data) : null;
@@ -176,22 +188,26 @@ export class Ledger {
   faucet(): Promise<Entry> {
     return this.#do("Test notes", async () => {
       const { node, n } = await this.#pinned();
-      const { address } = this.wallet.core.call<{ address: string }>({ address: { nonce: String(crypto.getRandomValues(new BigUint64Array(1))[0]) } });
+      const address = await this.wallet.receive(crypto.getRandomValues(new BigUint64Array(1))[0]!);
       await node.desk("/faucet", { address });
       const s = await node.state();
       return { seq: this.#checked(n, s)?.seq ?? "0", detail: "Two notes were paid to a new address of this wallet." };
     });
   }
 
-  swap(sell: boolean, amount: bigint, least: bigint): Promise<Entry> {
+  /** `to` is a payment address of somebody else, who is paid instead of this wallet. */
+  swap(sell: boolean, amount: bigint, least: bigint, to?: string): Promise<Entry> {
     return this.#do("Shielded swap", async () => {
       const { node, n } = await this.#pinned(), { of, slot } = await this.#shielded(node, n), until = BigInt(slot) + GOOD_FOR;
-      const p = await this.wallet.approve({ shieldedSwap: { of, sell, amount, least, until } });
+      const p = await this.wallet.approve({ shieldedSwap: { of, sell, amount, least, until, to } });
       const done = await node.desk<{ paid: string; commitment: string }>("/swap", { offer: p.offer, until, spend: p.spend, payout: p.payout, change: p.change });
-      const s = await this.#shielded(node, n), held = this.wallet.core.call<Holding[]>({ holdings: { of: s.of, pins: await this.wallet.pins() } });
-      const got = held.find(h => h.commitment === done.commitment);
+      const s = await this.#shielded(node, n), seq = this.#checked(n, s)!.seq, proved = `Proved on this device in ${String(p.spend).length / 2} bytes`;
+      if (to !== undefined) return { seq, detail: `${proved}. The holder of the other address is paid ${done.paid} ${sell ? "lamports" : "units of asset " + of.asset}, as the node says.` };
+      const held = await this.wallet.holdings(s.of), got = held.find(h => h.commitment === done.commitment);
+      // A page that the user showed no notes has only the node's word.
+      if (!held.length) return { seq, detail: `${proved}. The node says it paid ${done.paid} ${sell ? "lamports" : "units of asset " + of.asset} as a new note.` };
       if (!got || BigInt(got.amount) < least) throw new Error("The node says the swap was made, and shows no note of it that pays the limit.");
-      return { seq: this.#checked(n, s)!.seq, detail: `Proved on this device in ${String(p.spend).length / 2} bytes, and paid ${got.amount} ${got.asset === "0" ? "lamports" : "units of asset " + got.asset} as a new note.` };
+      return { seq, detail: `${proved}, and paid ${got.amount} ${got.asset === "0" ? "lamports" : "units of asset " + got.asset} as a new note.` };
     });
   }
 
@@ -230,7 +246,7 @@ export class Ledger {
   /** Make the account at the wallet's own address, under its Ed25519 key. */
   open(): Promise<Entry> {
     return this.#do("Public account", async () => {
-      const { node, n, me } = await this.#pinned(), vk = this.wallet.core.call<string>("signerKey");
+      const { node, n, me } = await this.#pinned(), vk = this.wallet.core.call<string>({ signerKey: { me } });
       const { seq } = await node.submit({ kind: "create_account", key: words(me), vk: words(vk), commitment: words(PLAIN), signer_pubkey_hex: me });
       await this.#until(node, n, BigInt(seq));
       await this.#mine();
@@ -244,7 +260,7 @@ export class Ledger {
       const { n, solana, me } = await this.#pinned(), pins = await this.wallet.pins(), at = await this.#account(me);
       const before = at?.plain || (at === null && n.solana !== null) ? at : await this.#mine();
       const { data } = await this.#settled(n, solana), blockhash = address32(await solana.blockhash());
-      const transaction = this.wallet.core.call<string>({ deposit: { pins, deposit: { to: me, lamports: String(lamports), blockhash } } }, data);
+      const transaction = this.wallet.core.call<string>({ deposit: { pins, me, deposit: { to: me, lamports: String(lamports), blockhash } } }, data);
       const signature = await this.#sendL1(solana, transaction);
       for (const end = Date.now() + 90_000; Date.now() < end; await wait(500)) {
         const now = await this.#account(me);
@@ -280,7 +296,7 @@ export class Ledger {
       const { node, n, me } = await this.#pinned(), s = await node.state(), at = await this.#account(me);
       if (at?.plain) {
         const nonce = String(crypto.getRandomValues(new BigUint64Array(1))[0]);
-        const transaction = this.wallet.core.call<string>({ home: { pins: await this.wallet.pins(), lamports: String(lamports), nonce } });
+        const transaction = this.wallet.core.call<string>({ home: { pins: await this.wallet.pins(), me, lamports: String(lamports), nonce } });
         const signed = String((await this.wallet.approve({ transaction: { transaction } })).signedTransaction);
         // One signature, and the message.
         const { seq } = await node.submit({ kind: "message", message_hex: signed.slice(2 + 128), signatures_hex: [signed.slice(2, 2 + 128)] });
@@ -315,13 +331,13 @@ export class Ledger {
 
   claim(id: string): Promise<Entry> {
     return this.#do("Claim on Solana", async () => {
-      const a = (await this.activity()).find(e => e.id === id), { n, solana } = await this.#pinned();
+      const a = (await this.activity()).find(e => e.id === id), { n, solana, me } = await this.#pinned();
       if (!a?.exit || a.seq === undefined) throw new Error("There is no such exit.");
       if (BigInt((await this.#settled(n, solana)).settled) <= BigInt(a.seq)) throw new Error("Its batch is not settled on Solana yet.");
       const { batch, record, claimed } = await this.#claim(a);
       if (!claimed) {
         const blockhash = address32(await solana.blockhash());
-        const signature = await this.#sendL1(solana, this.wallet.core.call<string>({ claim: { pins: await this.wallet.pins(), claim: { of: this.#exits(batch), index: a.exit.index, blockhash } } }, record));
+        const signature = await this.#sendL1(solana, this.wallet.core.call<string>({ claim: { pins: await this.wallet.pins(), me, claim: { of: this.#exits(batch), index: a.exit.index, blockhash } } }, record));
         await this.#note(id, { exit: { ...a.exit, claimed: true } });
         return { seq: a.seq, detail: "Solana paid it by " + signature + "." };
       }

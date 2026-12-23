@@ -254,7 +254,6 @@ fn native_r1_partial_first_group() {
     let again = reopen("42");
     assert_eq!(again.status.code(), Some(76));
     assert_eq!(again.stdout, out.stdout);
-    receipt::browser(tmp.path(), true);
     assert_eq!(LocalMarket::open(&root).unwrap().pin(), Some(terminal));
     assert!(!buyer.join("authorized").exists());
     assert!(!order.join("replacement").exists());

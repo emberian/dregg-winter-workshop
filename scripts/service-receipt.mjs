@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Offline comparison only. No wallet input, network access or settlement authority.
 import { closeSync, openSync, readSync, fstatSync, constants } from "node:fs";
-import "../dreggference/web/src/service-receipt.js";
+import "../dreggference/market-bill/service-receipt.js";
 const { parseReceipt, validateServiceBill, maxBytes } = globalThis.DreggServiceBill;
 const usage = `Usage: node scripts/service-receipt.mjs BILL.json --budget N --tier Everyday80|Standard128 --model synthetic|registered [--max-unit-price N] [--purchase-id HEX64] [--order APPROVED.json]
 Use - to read JSON from stdin. Supply the maximum reservation in quote units,

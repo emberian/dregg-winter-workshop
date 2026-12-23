@@ -6,7 +6,7 @@ import {join} from "node:path";
 import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import "../dreggference/web/src/service-receipt.js";
+import "../dreggference/market-bill/service-receipt.js";
 const { parseReceipt, validateServiceBill } = globalThis.DreggServiceBill;
 const sample = {
   schema: "dregg.service.bill.v2", mode: "local_fixture", purchase_id: "ab".repeat(32),

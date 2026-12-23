@@ -383,7 +383,7 @@ in the instance's name. `localnet up` puts them on its L1, and opening the vault
 * When the committee is gone, `GET /light/account/<key>` has what lands an account as it last was (`L1Action::LandEscaped`), and `L1Action::ReclaimDeposit` gives
   back one that no batch took in.
 
-**For wallets.** The light client serves what the Solana² Cipherclerk and the web desk ask (`VITE_SOLANA2_LEDGER` names it to the desk).
+**For wallets.** The light client serves what the Solana² Cipherclerk and the web desk ask (`dreggference/web` finds it on this machine, or by `VITE_SOLANA2_NODE`).
 Answers are `{"ok": …}` or `{"error": "…"}`. What changes the ledger goes on to the sequencer.
 
 | Request | Answer |

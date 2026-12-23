@@ -144,17 +144,12 @@ name = "market-reserve-book"
 srcDir = "../crates/dreggference-node/src/market/mandate"
 root = "Reserve"
 
-# The R1 group schedule rows (Dreggference.R1Schedule) as the generated sources
-# dreggference-node/src/paid_service/r1_group/schedule.rs and web/src/flows/native-r1-plan.ts:
-# `r1-schedule-rust > ../crates/dreggference-node/src/paid_service/r1_group/schedule.rs`,
-# `r1-schedule-web > ../web/src/flows/native-r1-plan.ts`.
+# The R1 group schedule rows (Dreggference.R1Schedule) as the generated source
+# dreggference-node/src/paid_service/r1_group/schedule.rs:
+# `r1-schedule-rust > ../crates/dreggference-node/src/paid_service/r1_group/schedule.rs`.
 [[lean_exe]]
 name = "r1-schedule-rust"
 root = "R1ScheduleRust"
-
-[[lean_exe]]
-name = "r1-schedule-web"
-root = "R1ScheduleWeb"
 
 # The Ethereum light client (Dreggference.Finality.EthereumCheck) on a recorded mainnet file:
 # `eth-light-check ../../consensus/research/eth/mainnet-periods-1934-1939.json`.

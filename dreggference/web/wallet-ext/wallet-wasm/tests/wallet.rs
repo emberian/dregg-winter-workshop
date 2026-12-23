@@ -383,6 +383,39 @@ fn package(word_vars: u8) -> (Handoff, Package) {
     (anchor, Package { walk, header, cert, word_vars, published, plan, sample })
 }
 
+/// A batch's bytes are taken when the header commits to every one of them.
+#[test]
+fn a_batch_is_the_bytes_that_its_header_commits_to() {
+    let data: Vec<u8> = (0..4_099u32).map(|i| (i * 7 + i / 256) as u8).collect();
+    let show = |committed: &[u8], shown: &[u8], published: &[u8]| {
+        let mut words = vec![GF2_64(committed.len() as u64)];
+        words.extend(committed.chunks(8).map(|c| GF2_64(c.iter().rev().fold(0, |w, b| w << 8 | u64::from(*b)))));
+        words.resize(1 << 10, GF2_64(0));
+        let (anchor, mut p) = package(10);
+        let (com, state) = commit_zoda(&p.plan, &words).unwrap();
+        (p.header.zoda, p.published) = (com.to_bytes(), digest50(b"solana-squared.published/v1", &[published]));
+        let mut t = BinTranscript::new(b"solana-squared/availability/v1");
+        t.absorb_header(b"header", &p.header.to_bytes());
+        t.absorb_header(b"published", &p.published);
+        let col: Vec<_> = (0..p.plan.col_vars).map(|_| t.challenge_ext()).collect();
+        let row: Vec<_> = (0..p.plan.row_vars).map(|_| t.challenge_ext()).collect();
+        p.sample = open_zoda_mle(&state, &row, &col, &mut t).unwrap().0;
+        p.cert = certificate(&committee(30), &cert_message(&p.header.digest(&H)), &[1, 2, 3]);
+        let light = p.to_bytes();
+        call(json!({ "verifyBatch": { "anchor": hex(&anchor.to_bytes()), "light": light.len() } }).to_string().as_bytes(), &[&light[..], shown].concat())
+    };
+    show(&data, &data, &data).unwrap();
+    // A node that shows other bytes, with the digest of either.
+    for at in [0, 2_000, 4_098] {
+        let mut other = data.clone();
+        other[at] ^= 1;
+        for published in [&data, &other] {
+            assert!(show(&data, &other, published).unwrap_err().contains("not what the header commits to"));
+        }
+    }
+    assert!(show(&data, &data[..4_098], &data[..4_098]).is_err());
+}
+
 /// An account opens under the header that the committee signed, at its own address and with its own bytes.
 #[test]
 fn an_account_is_taken_under_a_certified_header() {
@@ -391,7 +424,7 @@ fn an_account_is_taken_under_a_certified_header() {
     use solana2_wallet::engine::step::wide;
     let me = me();
     let mine: Vec<u8> = un(&me["publicKey"]);
-    let signer = un(&ask(json!("signerKey")).unwrap());
+    let signer = un(&ask(json!({ "signerKey": {} })).unwrap());
     let key = |a: &[u8]| -> Dg { short(&[a, &[0; 18]].concat()) };
     let (owner, data) = ([0xc0; 32], vec![1, 2, 3]);
     let under = |vk: Dg| [key(&mine), vk, [5, 9, 0, 0], ZERO, [1, 0, 0, 0], [2, 1_000, 7, 50]];

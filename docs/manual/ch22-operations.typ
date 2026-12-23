@@ -15,49 +15,26 @@ machine in this chain belongs to the recipient.
 
 == What exactly did the browser do?
 
-Start from the DreggFi workbench in the source distribution. Its initial
-page loads without unlocking a wallet. The address fragment selects a
-question. In the swap experiment, make the browser verify the original
-delivery. Change the amount, leaving the proof bytes untouched, and
-verify again. Both checks use the same verifier. The second changes the
-public statement. Now disconnect the browser and repeat. Which part of
-the experiment was ever dependent on a running solver?
+Start a SolanaSquared network on one machine and open its web page
+(`dreggference/web`). The page loads without a wallet. Choose a batch
+in the ledger. The browser has checked the committee's signatures on
+its header, and that every published byte is one the header commits to.
+Put a program between the page and its node that changes one byte of the
+data, and reload. The row turns into a refusal. Then stop the node.
+Which part of the experiment was ever dependent on trusting it?
 
 #manual-table(
   (77pt, 1fr, 1fr),
-  [*Entry*], [*What a visitor can repeat*], [*What would require more evidence*],
-  [Swap], [Rebuild the Devnet statement and run the Rust verifier in WebAssembly.], [That a solver is now willing and able to take a new order.],
-  [Payments], [Prove a new split of a synthetic 100-unit note. Inspect the separate browser payment measurements.], [Acceptance of that new proof by a deployed vault.],
-  [Market], [Vary the payout and the refund time under recorded auction terms.], [Inclusion of a funded order and a payment to the winner.],
-  [Interchain], [Check archived evidence against a supplied tip and reconstruct a payee opening.], [An independent decision that the supplied tip is final.],
-  [Inference], [Make and retry vouchers. Check the arithmetic of a published purchase.], [A new GPU computation with the buyer's private checks.],
-  [Authority], [Run a pinned program emitted from Lean under changed role assumptions.], [The live host's signature, grant and current revocation checks.],
-  [Recursion], [Rebuild the ordered history and check its frame and canopy roots.], [The native verifier's decision on the recursive proof.],
+  [*View*], [*What the browser checks itself*], [*What remains somebody's word*],
+  [Ledger], [A quorum of the pinned committee signed each header, and the data shown is the data committed to.], [That the committee checked the batch's proofs before it signed.],
+  [Account], [It opens under the last certified header.], [That nothing is at an address where the node shows nothing.],
+  [Cash], [Which notes are the wallet's. The spend is proved on the device.], [That the node's list of notes is complete.],
+  [Crossing], [The exit is under the header's root, and Solana paid the claim.], [The answers of the Solana RPC.],
+  [AI gate], [The receipt proves what the model said of these withdrawals.], [That the model's judgment is a good one.],
 )
 
-The distinction is easiest to see in the payments view. The proof the
-visitor just made and the evidence in #link(<ch-browser>)[Chapter 19]
-belong to different experiments. Modifying the example gives an
-immediate way to test the prover. It changes none of the balances in
-the archived run. An interface should name the input, verifier and
-ledger for each action separately.
-
-#block(breakable: false)[
-#rationale("Reproduce the browser experiment")[
-  From `dreggference/web`, build the WebAssembly assets as described
-  in its README. With the web dependencies, Chrome and a locally
-  resolvable Playwright module installed, run
-  ```sh
-  out=$(mktemp -d)
-  node scripts/pack-workbench.mjs "$out/DreggFi.html"
-  node scripts/workbench-check.mjs "$out/DreggFi.html"
-  ```
-  The single file carries the public fixtures. A link out to a network
-  tool still needs connectivity. Keep wallet secrets out of the bundle.
-  In a served build, `/?task=recover` selects the wallet's recovery
-  pane. Opening a link confers no power to sign.
-]
-]
+An interface should name the input, verifier and ledger for each action
+separately.
 
 == From a running process to a usable service
 

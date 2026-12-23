@@ -44,7 +44,7 @@ assert.throws(()=>check(bills[0],{...expected,workers:expected.workers.slice(1)}
         .arg("--input-type=module")
         .arg("-e")
         .arg(script)
-        .arg(root.join("dreggference/web/src/service-receipt.js"))
+        .arg(root.join("dreggference/market-bill/service-receipt.js"))
         .stdin(Stdio::piped())
         .spawn()
         .expect("Node must be available for consumer parity");
@@ -83,7 +83,7 @@ assert.throws(()=>check(bills[0],{...expected,workers:expected.workers.slice(1)}
         "actual JS consumer disagreed with Rust bill"
     );
     let mut viewer = Command::new("node")
-        .arg(root.join("dreggference/web/scripts/market-bill-check.mjs"))
+        .arg(root.join("dreggference/market-bill/check.mjs"))
         .arg("--jsonl")
         .stdin(Stdio::piped())
         .spawn()

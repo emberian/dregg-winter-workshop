@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // The page's side of `gate.worker.ts`.
-export type CheckName = "load_model" | "check_receipt" | "check_agent" | "check_hop";
-/** `lines.refused` is the verifier's reason. `failed` means the check did not run to a verdict. */
-export type Reply = { ok: boolean; ms: number; lines: Record<string, string>; failed?: string };
+export type CheckName = "load_model" | "check_receipt" | "prove_window" | "check_window";
+/** `lines.refused` is the verifier's reason. `failed` means the check did not run to a verdict. `made` is a receipt. */
+export type Reply = { ok: boolean; ms: number; lines: Record<string, string>; failed?: string; made?: Uint8Array };
 
 export function gateChecks() {
   const worker = new Worker(new URL("./gate.worker.ts", import.meta.url), { type: "module", name: "action-gate" });

@@ -44,7 +44,7 @@ pub(super) fn artifacts() -> Result<(Vec<u8>, Vec<u8>)> {
     let kernel =
         fs::read(&kernel_path).with_context(|| format!("missing {}", kernel_path.display()))?;
     // Compiled as src/Experiment.sol with Foundry defaults: the Sepolia escrow
-    // in web/public/inference-deployment.json was built this way, and the
+    // in fixtures/sepolia/inference-deployment.json was built this way, and the
     // source path is part of the metadata hash in the creation code.
     let source = include_str!("../../../../evm/script/InferenceLease.sol");
     let temp = tempfile::tempdir()?;

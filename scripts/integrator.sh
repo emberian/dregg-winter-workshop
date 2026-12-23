@@ -325,14 +325,13 @@ standalone_checks() { # changed-files file, pass id: the standalone workspaces (
     # These two build against checkouts kept outside this repository (breadstuffs' eth-lightclient;
     # adaptor-faest at 98c53a75, docs/notes/faest-applications.md): no box holds them.
     case "$d" in consensus/research/cost|dreggference/research/faest) continue ;; esac
-    local tgt=(); case "$d" in dreggference/web/buyer-wasm) tgt=(--target wasm32-wasip1) ;; esac
     f=$ST/standalone/$(tr / _ <<< "$d")
     if [ -f "$f.status" ] && ! grep -q "^$d/" "$changed"; then continue; fi
     id=sa-$cyc-$(tr / _ <<< "$d")
-    JOB_SLOT=integ-check JOB_JOBS=12 JOB_TARGET=$(hroot persvati)/target-standalone rjob persvati "$id" 8G 30m cargo check --locked --manifest-path "$d/Cargo.toml" ${tgt[@]+"${tgt[@]}"} --all-targets --keep-going --message-format=short
+    JOB_SLOT=integ-check JOB_JOBS=12 JOB_TARGET=$(hroot persvati)/target-standalone rjob persvati "$id" 8G 30m cargo check --locked --manifest-path "$d/Cargo.toml" --all-targets --keep-going --message-format=short
     if [ "$RC" != 0 ] && grep -q 'cannot update the lock file' "$ST/logs/$id.log" && standalone_lock_fix "$d"; then
       sync_to persvati "$(hroot persvati)/wt" "$REPO" >> "$changed" || return 1
-      JOB_SLOT=integ-check JOB_JOBS=12 JOB_TARGET=$(hroot persvati)/target-standalone rjob persvati "$id-b" 8G 30m cargo check --locked --manifest-path "$d/Cargo.toml" ${tgt[@]+"${tgt[@]}"} --all-targets --keep-going --message-format=short
+      JOB_SLOT=integ-check JOB_JOBS=12 JOB_TARGET=$(hroot persvati)/target-standalone rjob persvati "$id-b" 8G 30m cargo check --locked --manifest-path "$d/Cargo.toml" --all-targets --keep-going --message-format=short
       id=$id-b
     fi
     echo "$( [ "$RC" = 0 ] && echo green || echo red ) $cyc $ST/logs/$id.log" > "$f.status"
@@ -751,10 +750,9 @@ sbf_build() { # cycle
   echo "$( [ "$RC" = 0 ] && echo green || echo "red ($(grep -m1 '^failed:' "$ST/logs/sbf-$1.log"))" ) $1 $ST/logs/sbf-$1.log" > "$ST/sbf.txt"
 }
 
-# The web app's wasm (gitignored outputs in dreggference/web/public: the two wallet vaults, the
-# explorer, notice, history and finality modules, the confidential buyer and its digest, the
-# finality inputs) built by the app's own scripts on hbox, in their own copy of the Mac tree and
-# their own target, then copied back into the Mac's public/ so the served wallet matches the Rust.
+# The web app's wasm (gitignored outputs in dreggference/web/public: the wallet, its prover, the
+# action gate and its receipts) built by the app's own script on hbox, in its own copy of the Mac
+# tree and its own target, then copied back into the Mac's public/ so the served wallet matches the Rust.
 # A batch starts it in the background when Rust changed and no web build ran in 30 minutes.
 web_build() {
   local R id; R=$(hroot hbox); id=web-$(date +%Y%m%d-%H%M%S)
@@ -763,9 +761,9 @@ web_build() {
     echo "red $id source sync failed" > "$ST/web.txt"; rmdir "$ST/web.lock"; return 1
   fi
   JOB_SLOT=integ-web JOB_JOBS=2 JOB_DIR=$R/web-src/dreggference/web JOB_TARGET=$(hroot hbox)/target-web rjob hbox "$id" 24G 2h \
-    bash -c 'bash scripts/build-wasm.sh && bash scripts/build-explorer.sh && sh buyer-wasm/build.sh'
+    bash scripts/build-wasm.sh
   if [ "$RC" = 0 ]; then
-    remote_rsync "$id download" -rc --include '*.wasm' --include confidential-buyer.json --include 'finality/***' --exclude '*' \
+    remote_rsync "$id download" -rc --include '*.wasm' --include 'solana2/***' --include 'gate/***' --exclude '*' \
       "hbox:$R/web-src/dreggference/web/public/" "$REPO/dreggference/web/public/" || {
         echo "red $id download failed" > "$ST/web.txt"; rmdir "$ST/web.lock"; return 1
       }

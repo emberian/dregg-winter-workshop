@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// The node this page reads, and what the page itself finds out about what it says. The wallet's WebAssembly module runs here without
+// any keys: it checks each header against the committee's entry that was pinned when the node was first seen.
+import { createSignal } from "solid-js";
+import { Core } from "../wallet-ext/src/core";
+import { Node, type NodeState, baseUrl } from "../wallet-ext/src/node";
+import { fetched } from "../wallet-ext/src/prover";
+import { type Network, readNetwork } from "../wallet-ext/src/wallet";
+import { unhex } from "../wallet-ext/src/wire";
+import { type Header, type RawBatch, type Step, evidence, header, steps } from "./batch";
+import { concat, said } from "./format";
+import walletModule from "./wasm/wallet.wasm?url";
+
+/** Where `solana-squared localnet up` serves wallets. */
+export const LOCAL = "http://127.0.0.1:18902";
+const START = import.meta.env.VITE_SOLANA2_NODE as string | undefined ?? LOCAL;
+
+/** `GET /status` of a node that serves wallets. */
+export type Status = {
+  role: string; epoch: number; certified_seq: number | null; l1_slot: number; shows_settled: boolean;
+  vault: { seq: number; inbox: number; deposits_waiting: number; frozen: boolean; seated: boolean; bonded: number; lease_slots_left: number | null;
+    wind_slots_left: number | null; held_lamports: string; owed_lamports: string | null; solvent: boolean | null } | null;
+  l1?: { answered_ms_ago: number | null; error: string | null };
+};
+export type Light = { seq: string; signers: number; soundnessBits: number; sampled: [number, number]; postState: string; ms: number; bytes: number };
+export type Checked = { seq: number; raw: RawBatch; header: Header; steps: Step[]; signers: number; ms: number };
+export type Seen = { at: number; text: string; seq?: number };
+
+let module: Promise<ArrayBuffer> | undefined;
+/** The wallet's module, fetched once. */
+export const walletBytes = () => module ??= fetched(walletModule).catch(e => { module = undefined; throw e; });
+let keyless: Promise<Core> | undefined;
+/** The module with no keys in it. */
+export const checker = () => keyless ??= walletBytes().then(b => Core.load(b)).catch(e => { keyless = undefined; throw e; });
+
+const PINS = "solana2/pins", NODE = "solana2/node";
+const pins = (): Record<string, string> => JSON.parse(localStorage.getItem(PINS) ?? "{}") as Record<string, string>;
+
+export function createChain() {
+  const [url, setUrl] = createSignal(localStorage.getItem(NODE) ?? START);
+  const [link, setLink] = createSignal<{ is: "connecting" | "up" } | { is: "down"; why: string }>({ is: "connecting" });
+  const [network, setNetwork] = createSignal<Network>(), [stranger, setStranger] = createSignal<string>();
+  const [status, setStatus] = createSignal<Status>(), [state, setState] = createSignal<NodeState>();
+  const [light, setLight] = createSignal<Light | { error: string }>();
+  const [batches, setBatches] = createSignal<readonly (Checked | { seq: number; error: string })[]>([]);
+  const [seen, setSeen] = createSignal<readonly Seen[]>([]);
+  let run = 0;
+
+  const note = (text: string, seq?: number) => setSeen(l => [{ at: Date.now(), text, ...(seq !== undefined && { seq }) }, ...l].slice(0, 40));
+
+  async function look(node: Node, mine: number, n: Network) {
+    const s = await asked<Status>(node, "/status");
+    if (mine !== run) return;
+    const settled = status()?.vault?.seq;
+    if (settled !== undefined && s.vault && s.vault.seq > settled) note(`Solana settled batch ${s.vault.seq - 1}`, s.vault.seq - 1);
+    setStatus(s);
+    if (s.certified_seq === null ? state() : state()?.batches === String(s.certified_seq + 1)) return;
+    const next = await node.state(), core = await checker(), from = performance.now();
+    if (mine !== run) return;
+    if (next.light) {
+      const bytes = unhex(next.light);
+      try {
+        const c = core.call<Omit<Light, "ms" | "bytes">>({ verifyLight: { anchor: n.anchor } }, bytes), took = performance.now() - from;
+        if (c.postState !== next.commitment) throw new Error("The node shows another state than the committee signed.");
+        setLight({ ...c, ms: took, bytes: bytes.length });
+      } catch (e) { setLight({ error: said(e) }); }
+    }
+    setState(next);
+    // The table has the newest ones; a batch's own page asks for an older one.
+    const top = Number(next.batches), have = new Map(batches().map(b => [b.seq, b]));
+    const wanted = Array.from({ length: Math.min(top, 24) }, (_, i) => top - 1 - i);
+    const got = await Promise.all(wanted.map(async seq => { const old = have.get(seq); return old && !("error" in old) ? old : batch(seq).catch(e => ({ seq, error: said(e) })); }));
+    if (mine === run) setBatches(got);
+  }
+
+  /** Batch `seq`, every byte of it checked against the header that the committee signed. */
+  async function batch(seq: number): Promise<Checked> {
+    const n = network();
+    if (!n) throw new Error("No network yet.");
+    const raw = await asked<RawBatch>(new Node(url()), "/light/batch/" + seq), { package: light, data } = evidence(raw), core = await checker(), from = performance.now();
+    const c = core.call<{ seq: string; signers: number }>({ verifyBatch: { anchor: n.anchor, light: light.length } }, concat([light, data]));
+    const took = performance.now() - from, h = header(raw.header_hex);
+    if (c.seq !== String(seq)) throw new Error("The node shows another batch.");
+    return { seq, raw, header: h, steps: steps(raw.data_hex), signers: c.signers, ms: took };
+  }
+
+  async function follow(at: string) {
+    const mine = ++run;
+    let node: Node, n: Network | undefined, socket: WebSocket | undefined, wake: (() => void) | undefined;
+    setLink({ is: "connecting" }); setStranger(undefined); setNetwork(undefined); setStatus(undefined); setState(undefined); setLight(undefined); setBatches([]);
+    try { node = new Node(at); } catch (e) { setLink({ is: "down", why: said(e) }); return; }
+    const listen = () => {
+      const ws = socket = new WebSocket(node.url.replace(/^http/, "ws") + "/ws");
+      ws.onmessage = ({ data }) => {
+        const e = JSON.parse(String(data)) as { event: string; seq?: number; kind?: string; detail?: string };
+        if (e.event === "batch_certified") note(`The committee certified batch ${e.seq}`, e.seq);
+        else if (e.event === "watchtower_alert") note(`Watchtower: ${e.detail}`);
+        wake?.();
+      };
+      // The poll below goes on without it. A node behind an onion gateway has none.
+      ws.onerror = ws.onclose = () => { if (socket === ws) socket = undefined; };
+    };
+    while (mine === run) {
+      try {
+        if (!n) {
+          // This page and the wallet in it go on asking the address the user gave, which may be a gateway, whatever the node calls itself.
+          const got = readNetwork({ ...await node.network(), sequencer: node.url }), known = pins()[node.url];
+          if (mine !== run) return;
+          if (known !== undefined && known !== got.anchor) { setStranger(got.anchor); setLink({ is: "down", why: "This address served another network before. Its vault and committee are not the ones this page pinned." }); return; }
+          localStorage.setItem(PINS, JSON.stringify({ ...pins(), [node.url]: got.anchor }));
+          setNetwork(n = got);
+          listen();
+        }
+        await look(node, mine, n);
+        if (mine === run) setLink({ is: "up" });
+      } catch (e) { if (mine === run) setLink({ is: "down", why: said(e) }); }
+      await new Promise<void>(r => { const t = setTimeout(r, document.visibilityState === "visible" ? 1500 : 10_000); wake = () => { clearTimeout(t); r(); }; });
+    }
+    socket?.close();
+  }
+
+  void follow(url());
+  return {
+    url, link, network, status, state, light, batches, seen, stranger, batch, node: () => new Node(url()),
+    /** Read another node from now on. */
+    use(text: string) { const at = baseUrl(text, "node's address"); localStorage.setItem(NODE, at); setUrl(at); void follow(at); },
+    /** Pin the network that is at this address now. */
+    accept() { const all = pins(); delete all[new Node(url()).url]; localStorage.setItem(PINS, JSON.stringify(all)); void follow(url()); },
+    retry() { void follow(url()); },
+  };
+}
+export type Chain = ReturnType<typeof createChain>;
+
+export async function asked<T>(node: Node, path: string): Promise<T> {
+  let r: Response;
+  try { r = await fetch(node.url + path, { cache: "no-store", credentials: "omit", signal: AbortSignal.timeout(20_000) }); } catch { throw new Error("The node does not answer."); }
+  const v = await r.json().catch(() => undefined) as { ok?: T; error?: string } | undefined;
+  if (v?.ok === undefined) throw new Error("The node: " + (v?.error ?? "HTTP " + r.status));
+  return v.ok;
+}

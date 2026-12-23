@@ -547,10 +547,10 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const PUBLIC: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/public");
+    const RECORDED: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/sepolia");
 
     fn source(path: &str) -> Value {
-        serde_json::from_reader(File::open(format!("{PUBLIC}/{path}")).unwrap()).unwrap()
+        serde_json::from_reader(File::open(format!("{RECORDED}/{path}")).unwrap()).unwrap()
     }
 
     // Replay the checked-in transaction archive with caller-controlled
@@ -581,7 +581,7 @@ mod tests {
             for step in source("proofs/sepolia.json")["steps"].as_array().unwrap() {
                 let receipt = source(step["receiptUrl"].as_str().unwrap());
                 let input =
-                    fs::read(format!("{PUBLIC}{}", step["calldataUrl"].as_str().unwrap())).unwrap();
+                    fs::read(format!("{RECORDED}{}", step["calldataUrl"].as_str().unwrap())).unwrap();
                 let hash = step["tx"].as_str().unwrap();
                 let value = step["valueWei"].as_str().unwrap().parse::<u64>().unwrap();
                 txs.insert(hash.into(), json!({

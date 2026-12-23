@@ -1,21 +1,15 @@
 {
-  "name": "dreggfi-devnet-wallet",
+  "name": "solana-squared-web",
   "version": "0.1.0",
   "private": true,
   "type": "module",
   "scripts": {
-    "predev": "npm run build:wasm",
     "dev": "vite",
-    "prebuild": "npm run build:wasm",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
-    "preview:watch": "node scripts/live-preview.mjs",
-    "build:wasm": "bash scripts/build-wasm.sh && bash scripts/build-explorer.sh && npm run build:buyer && npm run build:wallet",
-    "build:wallet": "bash wallet-ext/wallet-wasm/build.sh \"$PWD/public/solana2\" && bash wallet-ext/prover-wasm/build.sh \"$PWD/public/solana2\"",
-    "build:buyer": "sh buyer-wasm/build.sh",
-    "test:buyer-wasm": "node buyer-wasm/smoke.mjs",
-    "test:buyer-rust": "sh buyer-wasm/unit.sh",
-    "check": "tsc --noEmit"
+    "check": "tsc --noEmit",
+    "build:wasm": "bash scripts/build-wasm.sh",
+    "test:live": "node scripts/live-check.mjs"
   },
   "devDependencies": {
     "@types/chrome": "0.3.10",
@@ -25,10 +19,8 @@
     "vite-plugin-solid": "2.11.17"
   },
   "dependencies": {
-    "@kobalte/core": "0.13.15",
     "@noble/curves": "2.0.1",
     "@noble/hashes": "2.0.1",
-    "@noble/post-quantum": "0.8.1",
     "@solana/wallet-standard-features": "1.5.0",
     "@wallet-standard/core": "1.1.2",
     "solid-js": "1.9.21"

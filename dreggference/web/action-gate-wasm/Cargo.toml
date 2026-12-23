@@ -4,18 +4,14 @@ version = "0.1.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
 publish = false
-description = "The verifiers behind the action gate page: the 24-layer receipt, the agent bundle and the hop fault."
+description = "The receipts of the withdrawal gate in a browser: the 24-layer language model's, and a network of MXFP4 experts', which it also makes."
 
 [lib]
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-dreggference-qwen-verify = { path = "../../crates/dreggference-qwen-verify", features = ["vagent"] }
-dreggference-wire = { path = "../../crates/dreggference-wire" }
-
-[dev-dependencies]
-dreggference-wire = { path = "../../crates/dreggference-wire", features = ["pq-sign"] }
-dsig-mldsa = { path = "../../../dsig-v2/crates/dsig-mldsa" }
+dreggference-moe-verify = { path = "../../crates/dreggference-moe-verify" }
+dreggference-qwen-verify = { path = "../../crates/dreggference-qwen-verify" }
 
 [workspace]
 

@@ -74,7 +74,7 @@ record! {
 }
 
 impl Account {
-    pub fn verify(&self, anchor: &[u8; light::ANCHOR_BYTES], package: &[u8], me: Option<&keys::Account>) -> Result<Shown, String> {
+    pub fn verify(&self, anchor: &[u8; light::ANCHOR_BYTES], package: &[u8], me: Option<&Address>) -> Result<Shown, String> {
         let h = light::verify(anchor, package)?;
         let mut r = Reader(self.opening.0.get(1..).ok_or("Not an account's opening.")?);
         let rec = wind_out::account(&h.post_state.0, h.inbox.0, &mut r).ok().filter(|_| r.0.is_empty());
@@ -95,7 +95,7 @@ impl Account {
                 Ok(Shown { held: Some(held.clone()), ..if m[0] == 2 { shown(m[1], m[2], m[3]) } else { shown(m[1], NATIVE, 0) } })
             }
             5 | 6 => {
-                let mine = me.is_some_and(|a| x == short(&KeyDesc::Signer { key: a.public_key }.digest()));
+                let mine = me.is_some_and(|a| x == short(&KeyDesc::Signer { key: Hex(*a) }.digest()));
                 let holds = match port[0] {
                     0 => shown(0, NATIVE, 0),
                     1 => shown(port[1], NATIVE, 0),

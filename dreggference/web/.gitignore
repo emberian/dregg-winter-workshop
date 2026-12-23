@@ -1,9 +1,5 @@
 node_modules/
 dist/
-wasm/target/
 *.log
-explorer/verify/target/
-public/confidential-buyer.json
-public/finality/
 public/gate/
-public/solana2/
+src/wasm/

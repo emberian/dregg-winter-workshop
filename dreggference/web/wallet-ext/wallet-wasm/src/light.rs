@@ -4,8 +4,10 @@
 //! under the header's 144 bytes. What the batch did is the committee's word.
 
 use dsig_binfield::zoda::verify_zoda_mle;
-use dsig_binfield::{BinTranscript, TensorZodaPlan, ZodaCommitment, ZodaSampleProof, ZodaSecurityTarget};
+use dsig_binfield::poly::mle_eval_gf64;
+use dsig_binfield::{BinExt, BinTranscript, GF2_64, TensorZodaPlan, ZodaCommitment, ZodaSampleProof, ZodaSecurityTarget};
 use dsig_solana_wire::bridge_vault::{HANDOFF_BODY, HANDOFF_BYTES, HANDOFF_TAG, HEADER_BYTES, Handoff, Header, MAX_MEMBERS, cert_message};
+use dsig_field::keccak::digest50_framed;
 use dsig_solana_wire::keccak::HostKeccak256;
 
 use crate::engine::operator::{Certificate, Step, certified, follow};
@@ -151,20 +153,46 @@ impl Package {
         Some(Package { walk, header, cert, word_vars, published, plan, sample })
     }
 
-    /// The sample opens under the header (`Availability::sample_ok`).
-    fn sampled(&self) -> bool {
+    /// The sample opens under the header (`Availability::evaluation`): the evaluation of the data that it shows, and its point.
+    fn sampled(&self) -> Option<(BinExt, Vec<BinExt>)> {
         let mut t = BinTranscript::new(b"solana-squared/availability/v1");
         t.absorb_header(b"header", &self.header.to_bytes());
         t.absorb_header(b"published", &self.published);
         let col: Vec<_> = (0..self.plan.col_vars).map(|_| t.challenge_ext()).collect();
         let row: Vec<_> = (0..self.plan.row_vars).map(|_| t.challenge_ext()).collect();
-        verify_zoda_mle(&self.plan, &ZodaCommitment::from_bytes(&self.header.zoda), &row, &col, &self.sample, &mut t).is_ok()
+        let v = verify_zoda_mle(&self.plan, &ZodaCommitment::from_bytes(&self.header.zoda), &row, &col, &self.sample, &mut t).ok()?;
+        Some((v, [col, row].concat()))
+    }
+
+    /// The header commits to `data` (`Availability::binds`).
+    fn binds(&self, data: &[u8]) -> bool {
+        let mut words = vec![GF2_64(data.len() as u64)];
+        words.extend(data.chunks(8).map(|c| {
+            let mut w = [0; 8];
+            w[..c.len()].copy_from_slice(c);
+            GF2_64(u64::from_le_bytes(w))
+        }));
+        let vars = (words.len().next_power_of_two().ilog2() as usize).max(8);
+        words.resize(1 << vars, GF2_64(0));
+        vars == self.word_vars as usize
+            && self.published == digest50_framed(b"solana-squared.published/v1", &[data])
+            && self.sampled().is_some_and(|(v, at)| v == mle_eval_gf64(&words, &at))
     }
 }
 
 pub fn verify(anchor: &[u8; ANCHOR_BYTES], package: &[u8]) -> Result<Checked, String> {
-    let anchor = entry(anchor)?;
+    check(anchor, &Package::from_bytes(package).ok_or("Not a header with its evidence.")?)
+}
+
+/// [`verify`], and that `data` is what the batch published.
+pub fn verify_published(anchor: &[u8; ANCHOR_BYTES], package: &[u8], data: &[u8]) -> Result<Checked, String> {
     let p = Package::from_bytes(package).ok_or("Not a header with its evidence.")?;
+    let checked = check(anchor, &p)?;
+    if p.binds(data) { Ok(checked) } else { Err("The published data is not what the header commits to.".into()) }
+}
+
+fn check(anchor: &[u8; ANCHOR_BYTES], p: &Package) -> Result<Checked, String> {
+    let anchor = entry(anchor)?;
     let roster = follow(&anchor, &p.walk).ok_or("The hand-offs do not lead from the pinned committee.")?;
     let h = &p.header;
     if h.instance != anchor.instance || h.epoch != roster.epoch {
@@ -173,7 +201,7 @@ pub fn verify(anchor: &[u8; ANCHOR_BYTES], package: &[u8]) -> Result<Checked, St
     if !certified(&roster, &cert_message(&h.digest(&HostKeccak256)), &p.cert) {
         return Err("No quorum of the committee signed the header.".into());
     }
-    if !p.sampled() {
+    if p.sampled().is_none() {
         return Err("The sampled data does not open under the header.".into());
     }
     Ok(Checked {

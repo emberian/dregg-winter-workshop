@@ -232,7 +232,6 @@ fn purchase(lose_ack: bool) {
     assert_eq!(report["after"], 242);
     assert_eq!(report["remaining"], 132);
     if lose_ack {
-        receipt::browser(t.path(), false);
         assert_eq!(LocalMarket::open(&root).unwrap().pin(), Some(terminal));
     }
     assert_eq!(

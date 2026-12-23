@@ -42,7 +42,6 @@ dreggference/crates/dreggference-node/src/operator_enrolment.rs	mesh-offers
 dreggference/crates/dreggference-node/tests/full_system/enrolment.rs	mesh-offers
 dreggference/crates/dreggference-lease/src/bin/supervisor/offer.rs	mesh-offers
 dreggference/crates/dreggference-lease/src/bin/fi-roles.rs	mesh-offers
-dreggference/web/wasm/src/service_offer.rs	mesh-offers
 dreggference/crates/dreggference-node/src/protocol_lab/grants.rs	fidemo
 dreggference/web/src/	fidemo
 dreggference/crates/dreggference-fiat/	mesh-fiat

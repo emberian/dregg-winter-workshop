@@ -5,7 +5,7 @@ import type { Account, Core, Review } from "./core.ts";
 import { type Attempt, type Kind, type Method, type Permissions, allowed, readPermissions } from "./gate.ts";
 import type { Prove } from "./prover.ts";
 import { type Sealed, open, seal, seedOf } from "./vault.ts";
-import { baseUrl } from "./node.ts";
+import { Node, baseUrl } from "./node.ts";
 import { encode, hex, unhex } from "./wire.ts";
 
 /** Test networks only: the wallet signs for no other chain. */
@@ -151,6 +151,12 @@ export class Wallet {
     return true;
   }
 
+  /** Pin the network that the node at `url` is of, when the user has seen it. The wallet goes on asking that very URL, whatever the node calls itself. */
+  async connect(url: string): Promise<boolean> {
+    const node = new Node(url);
+    return this.setNetwork({ ...await node.network(), sequencer: node.url });
+  }
+
   async #allow(origin: string, method: Method): Promise<void> {
     if (allowed(await this.permissions(), origin, method, Date.now())) return;
     if (await this.ask<boolean>("permission", { origin, method }) !== true) throw new Error(DECLINED);
@@ -200,7 +206,7 @@ export class Wallet {
       case "notes":
         await this.#allow(origin, "viewNotes");
         await this.#unlocked(origin);
-        return this.core.call({ holdings: { of: r.of, pins: await this.pins() } });
+        return this.holdings(r.of);
       case "requestDisclosure": return this.#disclose(origin, r.about);
       case "sign": return this.#sign(origin, r);
       default: throw new Error("Not a request this wallet knows.");
@@ -238,6 +244,9 @@ export class Wallet {
       return job ? { ...signed, spend: hex(await this.prove(job)) } : signed;
     } finally { done(); }
   }
+
+  async holdings(of: ShieldedAccount): Promise<Holding[]> { return this.core.call({ holdings: { of, pins: await this.pins() } }); }
+  async receive(nonce: bigint): Promise<string> { return this.core.call<{ address: string }>({ address: { nonce: String(nonce) } }).address; }
 
   async pins(): Promise<Record<string, unknown>> {
     const n = await this.network();

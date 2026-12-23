@@ -1,38 +1,7 @@
-//! Exercise the same detached report consumed by fi-demo, with the buyer,
-//! provider, model and signing service offline.
+//! The detached report of an R1 order, read with the buyer, provider, model and signing service offline.
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde_json::Value;
 use std::{path::Path, process::Command};
-
-/// Optional composition with the real fi-demo build. Each case first
-/// exercises its recovery protocol without a browser or running server.
-pub fn browser(root: &Path, refunded: bool) {
-    let Some(dist) = std::env::var_os("DREGG_R1_WEB_DIST") else {
-        return;
-    };
-    let mut cmd = Command::new("node");
-    cmd.arg(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../web/scripts/native-r1-check.mjs"
-    ))
-    .arg(dist)
-    .arg(root)
-    .arg("--reopen")
-    .env("MARKET_NODE", env!("CARGO_BIN_EXE_market-node"))
-    .env_remove("NATIVE_R1_SCREENSHOT")
-    .env_remove("DREGG_R1_PROVIDER")
-    .env_remove("DREGG_R1_IDENTITY");
-    if refunded {
-        cmd.arg("--refund")
-            .env_remove("DPW_LIVE_WORKER_BIN")
-            .env_remove("DREGG_BONSAI_2B_GGUF")
-            .env_remove("PRIVATE_PURCHASE")
-            .env_remove("PRIVATE_BUYER")
-            .env_remove("EARNED_EXIT")
-            .env_remove("PRIVATE_SKETCH_DIR");
-    }
-    assert!(cmd.status().unwrap().success());
-}
 
 fn from_hex<const N: usize>(value: &Value) -> [u8; N] {
     let text = value.as_str().unwrap();

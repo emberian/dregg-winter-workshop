@@ -3,92 +3,16 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self'; connect-src 'self' http: https: wss://fi-demo.dregg.pro; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; connect-src 'self' http: https: ws: wss:; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'">
   <meta name="referrer" content="no-referrer">
-  <meta name="theme-color" content="#f6f6f2">
-  <script src="/appearance.js"></script>
-  <meta name="description" content="A live bench over a research system on Solana Devnet and Ethereum Sepolia, with test assets: private payments, names, grants, an operatorless agent, paid inference, interchain payments, and the proofs behind each, checked in your browser.">
-  <title>DreggFi</title>
-  <link rel="icon" href="/dreggfi.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/src/desk.css">
-  <link rel="stylesheet" href="/src/enamel.css">
-  <link rel="stylesheet" href="/src/instrument-faces.css">
-  <link rel="stylesheet" href="/src/workbench.css">
-  <link rel="stylesheet" href="/src/bench.css">
+  <meta name="color-scheme" content="light dark">
+  <meta name="description" content="Solana²: private cash, private activity, public liquidity. A desk for shielded notes, accounts that cross to Solana and back, and a ledger your browser checks.">
+  <title>Solana²</title>
+  <link rel="icon" href="/solana2.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/src/style.css">
 </head>
 <body>
-  <a class="df-skip" href="#desk-page">Skip to content</a>
-  <header class="df-top">
-    <div class="df-top-inner">
-      <a class="df-brand" aria-label="DreggFi desk" href="#desk"><img src="/dreggfi.svg" width="30" height="30" alt="">DreggFi</a>
-      <nav class="df-nav" aria-label="Main">
-        <a data-section="wallet" href="#wallet"><svg aria-hidden="true"><use href="#wi-wallet"/></svg>Wallet</a>
-        <a data-section="names" href="#names"><svg aria-hidden="true"><use href="#wi-names"/></svg>Names</a>
-        <a data-section="grants" href="#grants"><svg aria-hidden="true"><use href="#wi-grants"/></svg>Grants</a>
-        <a data-section="agent" href="#agent"><svg aria-hidden="true"><use href="#wi-agent"/></svg>Agent</a>
-        <a data-section="inference" href="#buy"><svg aria-hidden="true"><use href="#wi-compute"/></svg>Inference</a>
-        <a data-section="interchain" href="#interchain"><svg aria-hidden="true"><use href="#wi-interchain"/></svg>Interchain</a>
-        <a data-section="proofs" href="#proofs"><svg aria-hidden="true"><use href="#wi-verify"/></svg>Proofs</a>
-      </nav>
-      <div class="df-end">
-        <button type="button" id="find-page" aria-label="Find anything on the bench" aria-keyshortcuts="/ Control+k Meta+k" title="Find a page, experiment or recorded run (/)">
-          <svg aria-hidden="true"><use href="#wi-explorer"/></svg><span>Find</span><kbd>/</kbd>
-        </button>
-        <label class="df-theme" title="Appearance">
-          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path fill="currentColor" d="M12 3a9 9 0 0 1 0 18Z"/></svg>
-          <select id="appearance" aria-label="Appearance"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select>
-        </label>
-        <a href="#network" id="deployment-chip" title="The networks and deployment this page talks to"></a>
-        <a href="#wallet" id="account-state" aria-label="Wallet locked">
-          <svg width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.65" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M7 10V7a5 5 0 0 1 10 0v3M12 14v3"/></svg>
-          <span>Wallet locked</span>
-        </a>
-      </div>
-    </div>
-  </header>
-  <aside class="df-sessions" hidden aria-label="Other unlocked buyers">
-    <span>Buyer unlocked</span>
-    <a href="#buy" data-buyer="solana" hidden>Solana Devnet</a>
-    <a href="#buy/ethereum" data-buyer="ethereum" hidden>Ethereum Sepolia</a>
-  </aside>
-  <main id="desk-page" tabindex="-1">
-    <nav class="df-tabs" aria-label="Section" hidden></nav>
-    <noscript>Enable JavaScript to use DreggFi.</noscript>
-    <div id="desk-message" role="status" hidden></div>
-    <div id="home-view" hidden></div>
-    <div id="names-view" hidden></div>
-    <div id="grants-view" hidden></div>
-    <div id="agent-view" hidden></div>
-    <div id="interchain-view" hidden></div>
-    <div id="proofs-view" hidden></div>
-    <div id="account-view" hidden></div>
-    <div id="compute-view" hidden></div>
-    <div id="gate-view" hidden></div>
-    <div id="solana2-view" hidden></div>
-    <div id="receipt-view" hidden></div>
-    <div id="finality-view" hidden></div>
-    <div id="pool-view" hidden></div>
-    <div id="explorer-view" hidden></div>
-    <div id="image-view" hidden></div>
-    <div id="ethereum-view" hidden></div>
-    <div id="lab-view" hidden></div>
-    <div id="protocol-view" hidden></div>
-  </main>
-  <dialog id="df-jump" aria-labelledby="df-jump-caption">
-    <section>
-      <header>
-        <div><label id="df-jump-caption" for="df-finder">Find anything on the bench</label><button type="button" aria-label="Close finder">×</button></div>
-        <input id="df-finder" type="search" role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls="jump-results"
-          placeholder="Try “name”, “grant”, “finality” or “WebGPU”" autocomplete="off" spellcheck="false" autofocus>
-      </header>
-      <div id="jump-results" role="listbox" aria-label="Destinations"></div>
-      <footer><span role="status"></span><span>↑ ↓ Select &nbsp; ↵ Open &nbsp; Esc Close</span></footer>
-    </section>
-  </dialog>
-  <footer class="df-footer"><span id="df-deployment">Test networks, test assets only</span><nav>
-    <a href="#network" class="df-badge"><svg aria-hidden="true"><use href="#wi-activity"/></svg>Deployment</a><a id="book" class="df-badge" target="_blank" rel="noopener"><svg aria-hidden="true"><use href="#wi-manual"/></svg>Manual</a>
-    <a href="https://github.com/emberian/dregg-winter-workshop" class="df-badge df-source" target="_blank" rel="noopener"><span aria-hidden="true">&gt;_</span> Source</a>
-  </nav></footer>
-  <script type="module" src="/src/entry.ts"></script>
+  <div id="app"><noscript>Solana² checks the ledger in your browser, and needs JavaScript.</noscript></div>
+  <script type="module" src="/src/main.tsx"></script>
 </body>
 </html>

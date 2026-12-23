@@ -21,13 +21,13 @@ use std::{
 const ORIGIN: &str = "https://fi-demo.dregg.pro";
 const MODEL: &str = "36061ad406df8a4903a6db005be350c50fabfaf717f9ef0acf4b76adcd9929fa";
 const SEPOLIA: u64 = 11_155_111;
-const PINS: &str = include_str!("../../../../web/src/flows/service-pins.json");
+const PINS: &str = include_str!("../../../../fixtures/inference/service-pins.json");
 #[cfg(not(test))]
 const NETWORK: &str = include_str!("../../../../web/ops/network/devnet.json");
 #[cfg(test)]
 const NETWORK: &str = include_str!("../../../../fixtures/network/pool5-devnet.json");
-const ETH_PINS: &str = include_str!("../../../../web/src/flows/eth-service-pins.json");
-const MANIFEST: &[u8] = include_bytes!("../../../../web/public/ethereum-deployment.json");
+const ETH_PINS: &str = include_str!("../../../../fixtures/inference/eth-service-pins.json");
+const MANIFEST: &[u8] = include_bytes!("../../../../fixtures/sepolia/ethereum-deployment.json");
 const PREFLIGHT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../scripts/fi-pool-preflight.mjs");
 const HOSTS: [(&str, &str, &[&str]); 2] = [
     (

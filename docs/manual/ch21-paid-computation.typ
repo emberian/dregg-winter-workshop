@@ -296,15 +296,6 @@ seconds with warm rows, from funding through acknowledgement, excluding
 withdrawal. These local observations cover different work. The fixture
 clock cannot establish that a live lease will last long enough.
 
-From the repository root, Node 22.18 or later can check the published
-byte counts, billing arithmetic and malformed-log controls offline.
-An invented but consistent log could pass. The checker has no proof body
-or authenticated ledger.
-
-```sh
-node dreggference/web/scripts/inference-receipt-check.mjs
-```
-
 For a local interruption and replay, follow `docs/notes/compute-log.md`
 to set up the warm examples and Vulkan worker. Set `PRIVATE_BUYER` to
 the buyer executable, `DPW_LIVE_WORKER_BIN` to the worker and

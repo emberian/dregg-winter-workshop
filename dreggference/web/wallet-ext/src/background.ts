@@ -53,7 +53,7 @@ async function own(m: Record<string, unknown>): Promise<unknown> {
     case "unlock": return w.unlock(String(m.passphrase), m.prf as string | undefined);
     case "lock": return lock();
     case "network": return w.setNetwork(m.network);
-    case "connect": return l.connect(String(m.url));
+    case "connect": return w.connect(String(m.url));
     case "overview": return l.overview();
     case "quote": return l.quote(m.sell === true, amount("amount"));
     case "faucet": return l.faucet();
