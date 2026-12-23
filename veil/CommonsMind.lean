@@ -81,7 +81,7 @@ immutable individual max_episodes : Nat
 immutable individual max_eras : Nat
 immutable individual max_slots : Nat
 
--- Compact 29-field coupled protocol state across all 6 mechanics
+-- The coupled state of the six parts
 individual lifecycle : CmLifecycle
 individual substrate : CmSubstrate
 individual phase : CmPhase

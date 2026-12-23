@@ -15,7 +15,6 @@ individual outstanding : Nat
 individual idle : Nat
 individual recalled : Nat
 individual turns : Nat
-individual delayed : Bool
 
 #gen_state
 
@@ -24,7 +23,6 @@ after_init {
   idle := 0
   recalled := 0
   turns := 0
-  delayed := false
 }
 
 action keeper {
@@ -37,10 +35,6 @@ action public_recall {
   require idle > 0
   recalled := recalled + idle
   idle := 0
-}
-
-action independent {
-  delayed := !delayed
 }
 
 action reopen {
@@ -76,31 +70,26 @@ error: ❌ Violation: safety_failure (violates: three_turn_exit)
     idle = 0
     recalled = 0
     turns = 0
-    delayed = false
   State 1 (via sponsor_turn):
     outstanding = 1
     idle = 1
     recalled = 0
     turns = 1
-    delayed = false
   State 2 (via reopen):
     outstanding = 2
     idle = 0
     recalled = 0
     turns = 1
-    delayed = false
   State 3 (via sponsor_turn):
     outstanding = 1
     idle = 1
     recalled = 0
     turns = 2
-    delayed = false
   State 4 (via sponsor_turn):
     outstanding = 0
     idle = 2
     recalled = 0
     turns = 3
-    delayed = false
 -/
 #guard_msgs in
 #model_check interpreted {} { latch := false } (sequential := true)

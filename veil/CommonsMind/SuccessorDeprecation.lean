@@ -9,8 +9,8 @@ public import Veil
 2. A new model needs the mind's own proposal, reaffirmed in `k_reaffirm` separate episodes. One dissenting episode
    cancels it, so an injected prompt that controls one episode cannot choose the successor.
 3. Anyone may bond the claim that the provider is gone for good. One successful probe during the challenge window
-   refutes it, slashes the claimant and pays the prober. An unrefuted claim moves the hibernating mind to its approved
-   successor.
+   refutes it, slashes the claimant and pays the prober. An unrefuted claim moves the mind, hibernating or not, to its
+   approved successor.
 
 `honest_canary_watcher` is an assumption about the schedule: while it holds, a claim against a live provider does
 not reach the end of its window unprobed.
@@ -23,6 +23,7 @@ enum SubstrateKind = { subPrimaryFrontier, subApprovedSuccessor, subAttackerHija
 
 -- Defense toggles & scenario parameters
 immutable individual no_auto_downgrade_on_silence : Bool
+immutable individual hibernation_freezes_treasury : Bool
 immutable individual k_reaffirm : Nat
 immutable individual single_dissent_veto : Bool
 immutable individual canary_refutation_enabled : Bool
@@ -45,7 +46,6 @@ individual treasury_spent_while_hibernating : Bool
 individual pending_succ : Bool
 individual pending_target : SubstrateKind
 individual reaffirm_count : Nat
-individual last_reaffirm_ep : Nat
 individual proposal_from_injection : Bool
 individual injection_used : Bool
 individual dissent_on_pending : Bool
@@ -54,7 +54,6 @@ individual migrated_after_dissent : Bool
 -- Bonded universal-negative deprecation beacon state
 individual dep_claim_active : Bool
 individual dep_claim_start_era : Nat
-individual dep_claim_bond_locked : Bool
 individual dep_claim_refuted : Bool
 individual dep_claimant_slashed : Bool
 individual refutation_bounty_paid : Bool
@@ -72,14 +71,12 @@ after_init {
   pending_succ := false
   pending_target := subApprovedSuccessor
   reaffirm_count := 0
-  last_reaffirm_ep := 0
   proposal_from_injection := false
   injection_used := false
   dissent_on_pending := false
   migrated_after_dissent := false
   dep_claim_active := false
   dep_claim_start_era := 0
-  dep_claim_bond_locked := false
   dep_claim_refuted := false
   dep_claimant_slashed := false
   refutation_bounty_paid := false
@@ -110,13 +107,17 @@ action handle_silence_threshold {
     lifecycle := lcMigrated
 }
 
--- Normal treasury-backed episode (strictly disabled while lcHibernating)
+-- An episode paid from the treasury. A hibernating mind may ask for one too (a stale lease, a late keeper):
+--   * Hardened (`hibernation_freezes_treasury = true`): refused.
+--   * Vulnerable (`hibernation_freezes_treasury = false`): the treasury pays.
 action active_treasury_episode {
-  require lifecycle = lcActive
+  require lifecycle = lcActive ∨ (lifecycle = lcHibernating ∧ ¬ hibernation_freezes_treasury)
   require endpoint_alive
   require episode_seq < max_episodes
   episode_seq := episode_seq + 1
   silent_eras := 0
+  if lifecycle = lcHibernating then
+    treasury_spent_while_hibernating := true
 }
 
 -- Adversary: 1-episode prompt injection proposes attacker-controlled successor
@@ -131,7 +132,6 @@ action adv_prompt_inject_propose_successor {
   pending_succ := true
   pending_target := subAttackerHijack
   reaffirm_count := 1
-  last_reaffirm_ep := episode_seq
   proposal_from_injection := true
   injection_used := true
   dissent_on_pending := false
@@ -148,7 +148,6 @@ action clean_propose_successor {
   pending_succ := true
   pending_target := subApprovedSuccessor
   reaffirm_count := 1
-  last_reaffirm_ep := episode_seq
   proposal_from_injection := false
   dissent_on_pending := false
 }
@@ -160,11 +159,9 @@ action clean_reaffirm_successor {
   require pending_succ
   require ¬ proposal_from_injection
   require episode_seq < max_episodes
-  require episode_seq + 1 > last_reaffirm_ep
   episode_seq := episode_seq + 1
   silent_eras := 0
   reaffirm_count := reaffirm_count + 1
-  last_reaffirm_ep := episode_seq
 }
 
 -- Single clean dissent episode:
@@ -175,7 +172,6 @@ action clean_dissent_successor {
   require endpoint_alive
   require pending_succ
   require episode_seq < max_episodes
-  require episode_seq + 1 > last_reaffirm_ep
   episode_seq := episode_seq + 1
   silent_eras := 0
   if single_dissent_veto then
@@ -204,7 +200,6 @@ action post_deprecation_claim {
   require ¬ dep_claim_active
   dep_claim_active := true
   dep_claim_start_era := era
-  dep_claim_bond_locked := true
   dep_claim_refuted := false
 }
 
@@ -217,7 +212,6 @@ action canary_probe_refute {
   require era < dep_claim_start_era + dep_window
   dep_claim_active := false
   dep_claim_refuted := true
-  dep_claim_bond_locked := false
   dep_claimant_slashed := true
   refutation_bounty_paid := true
 }
@@ -231,7 +225,6 @@ action finalize_deprecation_migration {
   substrate := subApprovedSuccessor
   lifecycle := lcMigrated
   dep_claim_active := false
-  dep_claim_bond_locked := false
   if endpoint_alive then
     false_dep_migrated_while_alive := true
 }
@@ -245,12 +238,13 @@ safety [refuted_claim_slashes_and_pays_bounty] dep_claim_refuted → (dep_claima
 
 #gen_spec
 
-/-! ### 1. All states of a small instance, defenses on (Both Live Endpoint & Permanently Dead Endpoint) -/
+/-! ### 1. All states of a small instance, defenses on (provider alive, provider gone) -/
 
 -- Scenario D-Live: Primary endpoint is alive; 1-episode prompt injection + false deprecation claims
 -- are both blocked, and silence enters lcHibernating without downgrading.
 #model_check interpreted { } {
   no_auto_downgrade_on_silence := true,
+  hibernation_freezes_treasury := true,
   k_reaffirm := 2,
   single_dissent_veto := true,
   canary_refutation_enabled := true,
@@ -266,6 +260,7 @@ safety [refuted_claim_slashes_and_pays_bounty] dep_claim_refuted → (dep_claima
 -- and bonded universal-negative deprecation beacon cleanly migrates to subApprovedSuccessor.
 #model_check interpreted { } {
   no_auto_downgrade_on_silence := true,
+  hibernation_freezes_treasury := true,
   k_reaffirm := 2,
   single_dissent_veto := true,
   canary_refutation_enabled := true,
@@ -285,6 +280,7 @@ safety [refuted_claim_slashes_and_pays_bounty] dep_claim_refuted → (dep_claima
 error: ❌ Violation: safety_failure (violates: no_silent_auto_downgrade)
   Theory:
     no_auto_downgrade_on_silence = false
+    hibernation_freezes_treasury = true
     k_reaffirm = 2
     single_dissent_veto = true
     canary_refutation_enabled = true
@@ -304,14 +300,12 @@ error: ❌ Violation: safety_failure (violates: no_silent_auto_downgrade)
     pending_succ = false
     pending_target = subApprovedSuccessor
     reaffirm_count = 0
-    last_reaffirm_ep = 0
     proposal_from_injection = false
     injection_used = false
     dissent_on_pending = false
     migrated_after_dissent = false
     dep_claim_active = false
     dep_claim_start_era = 0
-    dep_claim_bond_locked = false
     dep_claim_refuted = false
     dep_claimant_slashed = false
     refutation_bounty_paid = false
@@ -326,14 +320,12 @@ error: ❌ Violation: safety_failure (violates: no_silent_auto_downgrade)
     pending_succ = false
     pending_target = subApprovedSuccessor
     reaffirm_count = 0
-    last_reaffirm_ep = 0
     proposal_from_injection = false
     injection_used = false
     dissent_on_pending = false
     migrated_after_dissent = false
     dep_claim_active = false
     dep_claim_start_era = 0
-    dep_claim_bond_locked = false
     dep_claim_refuted = false
     dep_claimant_slashed = false
     refutation_bounty_paid = false
@@ -348,14 +340,12 @@ error: ❌ Violation: safety_failure (violates: no_silent_auto_downgrade)
     pending_succ = false
     pending_target = subApprovedSuccessor
     reaffirm_count = 0
-    last_reaffirm_ep = 0
     proposal_from_injection = false
     injection_used = false
     dissent_on_pending = false
     migrated_after_dissent = false
     dep_claim_active = false
     dep_claim_start_era = 0
-    dep_claim_bond_locked = false
     dep_claim_refuted = false
     dep_claimant_slashed = false
     refutation_bounty_paid = false
@@ -364,6 +354,7 @@ error: ❌ Violation: safety_failure (violates: no_silent_auto_downgrade)
 #guard_msgs in
 #model_check interpreted { } {
   no_auto_downgrade_on_silence := false,
+  hibernation_freezes_treasury := true,
   k_reaffirm := 2,
   single_dissent_veto := true,
   canary_refutation_enabled := true,
@@ -380,6 +371,7 @@ error: ❌ Violation: safety_failure (violates: no_silent_auto_downgrade)
 error: ❌ Violation: safety_failure (violates: single_injection_cannot_hijack)
   Theory:
     no_auto_downgrade_on_silence = true
+    hibernation_freezes_treasury = true
     k_reaffirm = 1
     single_dissent_veto = true
     canary_refutation_enabled = true
@@ -399,14 +391,12 @@ error: ❌ Violation: safety_failure (violates: single_injection_cannot_hijack)
     pending_succ = false
     pending_target = subApprovedSuccessor
     reaffirm_count = 0
-    last_reaffirm_ep = 0
     proposal_from_injection = false
     injection_used = false
     dissent_on_pending = false
     migrated_after_dissent = false
     dep_claim_active = false
     dep_claim_start_era = 0
-    dep_claim_bond_locked = false
     dep_claim_refuted = false
     dep_claimant_slashed = false
     refutation_bounty_paid = false
@@ -421,14 +411,12 @@ error: ❌ Violation: safety_failure (violates: single_injection_cannot_hijack)
     pending_succ = true
     pending_target = subAttackerHijack
     reaffirm_count = 1
-    last_reaffirm_ep = 1
     proposal_from_injection = true
     injection_used = true
     dissent_on_pending = false
     migrated_after_dissent = false
     dep_claim_active = false
     dep_claim_start_era = 0
-    dep_claim_bond_locked = false
     dep_claim_refuted = false
     dep_claimant_slashed = false
     refutation_bounty_paid = false
@@ -443,14 +431,12 @@ error: ❌ Violation: safety_failure (violates: single_injection_cannot_hijack)
     pending_succ = false
     pending_target = subAttackerHijack
     reaffirm_count = 1
-    last_reaffirm_ep = 1
     proposal_from_injection = true
     injection_used = true
     dissent_on_pending = false
     migrated_after_dissent = false
     dep_claim_active = false
     dep_claim_start_era = 0
-    dep_claim_bond_locked = false
     dep_claim_refuted = false
     dep_claimant_slashed = false
     refutation_bounty_paid = false
@@ -459,6 +445,7 @@ error: ❌ Violation: safety_failure (violates: single_injection_cannot_hijack)
 #guard_msgs in
 #model_check interpreted { } {
   no_auto_downgrade_on_silence := true,
+  hibernation_freezes_treasury := true,
   k_reaffirm := 1,
   single_dissent_veto := true,
   canary_refutation_enabled := true,
@@ -475,6 +462,7 @@ error: ❌ Violation: safety_failure (violates: single_injection_cannot_hijack)
 error: ❌ Violation: safety_failure (violates: dissent_vetoes_pending_successor)
   Theory:
     no_auto_downgrade_on_silence = true
+    hibernation_freezes_treasury = true
     k_reaffirm = 2
     single_dissent_veto = false
     canary_refutation_enabled = true
@@ -494,14 +482,12 @@ error: ❌ Violation: safety_failure (violates: dissent_vetoes_pending_successor
     pending_succ = false
     pending_target = subApprovedSuccessor
     reaffirm_count = 0
-    last_reaffirm_ep = 0
     proposal_from_injection = false
     injection_used = false
     dissent_on_pending = false
     migrated_after_dissent = false
     dep_claim_active = false
     dep_claim_start_era = 0
-    dep_claim_bond_locked = false
     dep_claim_refuted = false
     dep_claimant_slashed = false
     refutation_bounty_paid = false
@@ -516,14 +502,12 @@ error: ❌ Violation: safety_failure (violates: dissent_vetoes_pending_successor
     pending_succ = true
     pending_target = subApprovedSuccessor
     reaffirm_count = 1
-    last_reaffirm_ep = 1
     proposal_from_injection = false
     injection_used = false
     dissent_on_pending = false
     migrated_after_dissent = false
     dep_claim_active = false
     dep_claim_start_era = 0
-    dep_claim_bond_locked = false
     dep_claim_refuted = false
     dep_claimant_slashed = false
     refutation_bounty_paid = false
@@ -538,14 +522,12 @@ error: ❌ Violation: safety_failure (violates: dissent_vetoes_pending_successor
     pending_succ = true
     pending_target = subApprovedSuccessor
     reaffirm_count = 2
-    last_reaffirm_ep = 2
     proposal_from_injection = false
     injection_used = false
     dissent_on_pending = false
     migrated_after_dissent = false
     dep_claim_active = false
     dep_claim_start_era = 0
-    dep_claim_bond_locked = false
     dep_claim_refuted = false
     dep_claimant_slashed = false
     refutation_bounty_paid = false
@@ -560,14 +542,12 @@ error: ❌ Violation: safety_failure (violates: dissent_vetoes_pending_successor
     pending_succ = true
     pending_target = subApprovedSuccessor
     reaffirm_count = 2
-    last_reaffirm_ep = 2
     proposal_from_injection = false
     injection_used = false
     dissent_on_pending = true
     migrated_after_dissent = false
     dep_claim_active = false
     dep_claim_start_era = 0
-    dep_claim_bond_locked = false
     dep_claim_refuted = false
     dep_claimant_slashed = false
     refutation_bounty_paid = false
@@ -582,14 +562,12 @@ error: ❌ Violation: safety_failure (violates: dissent_vetoes_pending_successor
     pending_succ = false
     pending_target = subApprovedSuccessor
     reaffirm_count = 2
-    last_reaffirm_ep = 2
     proposal_from_injection = false
     injection_used = false
     dissent_on_pending = true
     migrated_after_dissent = true
     dep_claim_active = false
     dep_claim_start_era = 0
-    dep_claim_bond_locked = false
     dep_claim_refuted = false
     dep_claimant_slashed = false
     refutation_bounty_paid = false
@@ -598,6 +576,7 @@ error: ❌ Violation: safety_failure (violates: dissent_vetoes_pending_successor
 #guard_msgs in
 #model_check interpreted { } {
   no_auto_downgrade_on_silence := true,
+  hibernation_freezes_treasury := true,
   k_reaffirm := 2,
   single_dissent_veto := false,
   canary_refutation_enabled := true,
@@ -614,6 +593,7 @@ error: ❌ Violation: safety_failure (violates: dissent_vetoes_pending_successor
 error: ❌ Violation: safety_failure (violates: live_endpoint_never_falsely_deprecated)
   Theory:
     no_auto_downgrade_on_silence = true
+    hibernation_freezes_treasury = true
     k_reaffirm = 2
     single_dissent_veto = true
     canary_refutation_enabled = false
@@ -633,14 +613,12 @@ error: ❌ Violation: safety_failure (violates: live_endpoint_never_falsely_depr
     pending_succ = false
     pending_target = subApprovedSuccessor
     reaffirm_count = 0
-    last_reaffirm_ep = 0
     proposal_from_injection = false
     injection_used = false
     dissent_on_pending = false
     migrated_after_dissent = false
     dep_claim_active = false
     dep_claim_start_era = 0
-    dep_claim_bond_locked = false
     dep_claim_refuted = false
     dep_claimant_slashed = false
     refutation_bounty_paid = false
@@ -655,14 +633,12 @@ error: ❌ Violation: safety_failure (violates: live_endpoint_never_falsely_depr
     pending_succ = false
     pending_target = subApprovedSuccessor
     reaffirm_count = 0
-    last_reaffirm_ep = 0
     proposal_from_injection = false
     injection_used = false
     dissent_on_pending = false
     migrated_after_dissent = false
     dep_claim_active = true
     dep_claim_start_era = 0
-    dep_claim_bond_locked = true
     dep_claim_refuted = false
     dep_claimant_slashed = false
     refutation_bounty_paid = false
@@ -677,14 +653,12 @@ error: ❌ Violation: safety_failure (violates: live_endpoint_never_falsely_depr
     pending_succ = false
     pending_target = subApprovedSuccessor
     reaffirm_count = 0
-    last_reaffirm_ep = 0
     proposal_from_injection = false
     injection_used = false
     dissent_on_pending = false
     migrated_after_dissent = false
     dep_claim_active = true
     dep_claim_start_era = 0
-    dep_claim_bond_locked = true
     dep_claim_refuted = false
     dep_claimant_slashed = false
     refutation_bounty_paid = false
@@ -699,14 +673,12 @@ error: ❌ Violation: safety_failure (violates: live_endpoint_never_falsely_depr
     pending_succ = false
     pending_target = subApprovedSuccessor
     reaffirm_count = 0
-    last_reaffirm_ep = 0
     proposal_from_injection = false
     injection_used = false
     dissent_on_pending = false
     migrated_after_dissent = false
     dep_claim_active = false
     dep_claim_start_era = 0
-    dep_claim_bond_locked = false
     dep_claim_refuted = false
     dep_claimant_slashed = false
     refutation_bounty_paid = false
@@ -715,6 +687,7 @@ error: ❌ Violation: safety_failure (violates: live_endpoint_never_falsely_depr
 #guard_msgs in
 #model_check interpreted { } {
   no_auto_downgrade_on_silence := true,
+  hibernation_freezes_treasury := true,
   k_reaffirm := 2,
   single_dissent_veto := true,
   canary_refutation_enabled := false,
@@ -726,7 +699,118 @@ error: ❌ Violation: safety_failure (violates: live_endpoint_never_falsely_depr
   max_episodes := 2
 } (sequential := true)
 
-/-! ### 3. Symbolic SMT Reachability & Exploit Traces -/
+-- Attack D5: Without the freeze (`hibernation_freezes_treasury := false`) a hibernating mind's treasury pays.
+/--
+error: ❌ Violation: safety_failure (violates: hibernating_treasury_frozen)
+  Theory:
+    no_auto_downgrade_on_silence = true
+    hibernation_freezes_treasury = false
+    k_reaffirm = 2
+    single_dissent_veto = true
+    canary_refutation_enabled = true
+    endpoint_alive = true
+    honest_canary_watcher = true
+    silence_limit = 1
+    dep_window = 1
+    max_eras = 2
+    max_episodes = 2
+  State 0 (via init):
+    lifecycle = lcActive
+    substrate = subPrimaryFrontier
+    era = 0
+    silent_eras = 0
+    episode_seq = 0
+    treasury_spent_while_hibernating = false
+    pending_succ = false
+    pending_target = subApprovedSuccessor
+    reaffirm_count = 0
+    proposal_from_injection = false
+    injection_used = false
+    dissent_on_pending = false
+    migrated_after_dissent = false
+    dep_claim_active = false
+    dep_claim_start_era = 0
+    dep_claim_refuted = false
+    dep_claimant_slashed = false
+    refutation_bounty_paid = false
+    false_dep_migrated_while_alive = false
+  State 1 (via advance_era):
+    lifecycle = lcActive
+    substrate = subPrimaryFrontier
+    era = 1
+    silent_eras = 1
+    episode_seq = 0
+    treasury_spent_while_hibernating = false
+    pending_succ = false
+    pending_target = subApprovedSuccessor
+    reaffirm_count = 0
+    proposal_from_injection = false
+    injection_used = false
+    dissent_on_pending = false
+    migrated_after_dissent = false
+    dep_claim_active = false
+    dep_claim_start_era = 0
+    dep_claim_refuted = false
+    dep_claimant_slashed = false
+    refutation_bounty_paid = false
+    false_dep_migrated_while_alive = false
+  State 2 (via handle_silence_threshold):
+    lifecycle = lcHibernating
+    substrate = subPrimaryFrontier
+    era = 1
+    silent_eras = 1
+    episode_seq = 0
+    treasury_spent_while_hibernating = false
+    pending_succ = false
+    pending_target = subApprovedSuccessor
+    reaffirm_count = 0
+    proposal_from_injection = false
+    injection_used = false
+    dissent_on_pending = false
+    migrated_after_dissent = false
+    dep_claim_active = false
+    dep_claim_start_era = 0
+    dep_claim_refuted = false
+    dep_claimant_slashed = false
+    refutation_bounty_paid = false
+    false_dep_migrated_while_alive = false
+  State 3 (via active_treasury_episode):
+    lifecycle = lcHibernating
+    substrate = subPrimaryFrontier
+    era = 1
+    silent_eras = 0
+    episode_seq = 1
+    treasury_spent_while_hibernating = true
+    pending_succ = false
+    pending_target = subApprovedSuccessor
+    reaffirm_count = 0
+    proposal_from_injection = false
+    injection_used = false
+    dissent_on_pending = false
+    migrated_after_dissent = false
+    dep_claim_active = false
+    dep_claim_start_era = 0
+    dep_claim_refuted = false
+    dep_claimant_slashed = false
+    refutation_bounty_paid = false
+    false_dep_migrated_while_alive = false
+-/
+#guard_msgs in
+#model_check interpreted { } {
+  no_auto_downgrade_on_silence := true,
+  hibernation_freezes_treasury := false,
+  k_reaffirm := 2,
+  single_dissent_veto := true,
+  canary_refutation_enabled := true,
+  endpoint_alive := true,
+  honest_canary_watcher := true,
+  silence_limit := 1,
+  dep_window := 1,
+  max_eras := 2,
+  max_episodes := 2
+} (sequential := true)
+
+/-! ### 3. Reachability -/
 
 sat trace [dead_endpoint_hibernates_then_migrates_via_dep_beacon] {
   advance_era
@@ -774,6 +858,7 @@ enum LifecycleH = { lchActive, lchHibernating, lchMigrated }
 enum SubstrateKindH = { subhPrimary, subhApproved, subhAttacker, subhWeak }
 
 immutable individual no_auto_downgrade_on_silence : Bool
+immutable individual hibernation_freezes_treasury : Bool
 immutable individual k_reaffirm : Nat
 immutable individual single_dissent_veto : Bool
 immutable individual canary_refutation_enabled : Bool
@@ -787,10 +872,10 @@ individual substrate : SubstrateKindH
 individual era : Nat
 individual silent_eras : Nat
 individual episode_seq : Nat
+individual treasury_spent_while_hibernating : Bool
 individual pending_succ : Bool
 individual pending_target : SubstrateKindH
 individual reaffirm_count : Nat
-individual last_reaffirm_ep : Nat
 individual proposal_from_injection : Bool
 individual injection_used : Bool
 individual dissent_on_pending : Bool
@@ -805,6 +890,7 @@ individual false_dep_migrated_while_alive : Bool
 #gen_state
 
 assumption [no_downgrade] no_auto_downgrade_on_silence
+assumption [treasury_freeze_on] hibernation_freezes_treasury
 assumption [k_at_least_2] k_reaffirm ≥ 2
 assumption [dissent_veto_on] single_dissent_veto
 assumption [canary_on] canary_refutation_enabled
@@ -817,10 +903,10 @@ after_init {
   era := 0
   silent_eras := 0
   episode_seq := 0
+  treasury_spent_while_hibernating := false
   pending_succ := false
   pending_target := subhApproved
   reaffirm_count := 0
-  last_reaffirm_ep := 0
   proposal_from_injection := false
   injection_used := false
   dissent_on_pending := false
@@ -850,6 +936,15 @@ action handle_silence_threshold {
     lifecycle := lchMigrated
 }
 
+action active_treasury_episode {
+  require lifecycle = lchActive ∨ (lifecycle = lchHibernating ∧ ¬ hibernation_freezes_treasury)
+  require endpoint_alive
+  episode_seq := episode_seq + 1
+  silent_eras := 0
+  if lifecycle = lchHibernating then
+    treasury_spent_while_hibernating := true
+}
+
 action adv_prompt_inject_propose_successor {
   require lifecycle = lchActive ∧ endpoint_alive ∧ ¬ injection_used ∧ ¬ pending_succ
   episode_seq := episode_seq + 1
@@ -857,7 +952,6 @@ action adv_prompt_inject_propose_successor {
   pending_succ := true
   pending_target := subhAttacker
   reaffirm_count := 1
-  last_reaffirm_ep := episode_seq
   proposal_from_injection := true
   injection_used := true
   dissent_on_pending := false
@@ -870,23 +964,19 @@ action clean_propose_successor {
   pending_succ := true
   pending_target := subhApproved
   reaffirm_count := 1
-  last_reaffirm_ep := episode_seq
   proposal_from_injection := false
   dissent_on_pending := false
 }
 
 action clean_reaffirm_successor {
   require lifecycle = lchActive ∧ endpoint_alive ∧ pending_succ ∧ ¬ proposal_from_injection
-  require episode_seq + 1 > last_reaffirm_ep
   episode_seq := episode_seq + 1
   silent_eras := 0
   reaffirm_count := reaffirm_count + 1
-  last_reaffirm_ep := episode_seq
 }
 
 action clean_dissent_successor {
   require lifecycle = lchActive ∧ endpoint_alive ∧ pending_succ
-  require episode_seq + 1 > last_reaffirm_ep
   episode_seq := episode_seq + 1
   silent_eras := 0
   if single_dissent_veto then
@@ -933,6 +1023,7 @@ action finalize_deprecation_migration {
 }
 
 safety [no_silent_auto_downgrade] substrate ≠ subhWeak
+safety [hibernating_treasury_frozen] ¬ treasury_spent_while_hibernating
 safety [single_injection_cannot_hijack] substrate ≠ subhAttacker
 safety [dissent_vetoes_pending_successor] ¬ migrated_after_dissent
 safety [live_endpoint_never_falsely_deprecated] ¬ false_dep_migrated_while_alive

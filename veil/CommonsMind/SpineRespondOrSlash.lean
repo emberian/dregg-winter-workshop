@@ -706,10 +706,9 @@ error: ❌ Violation: safety_failure (violates: anti_sybil_self_slash_loss)
 
 -- Attack E5 (Protocol-level window-masking attack): If `respond_spine_tip` does not extend
 -- `tip_deadline` when returning from a bogus challenge (`extend_deadline_on_defend := false`,
--- `respond_window = 2 > challenge_window = 1`), an accomplice challenges a valid fault class
--- (`fcReceiptFold`), stalls past `tip_deadline`, lets the asserter defend `fcReceiptFold`, and
--- immediately finalizes a fraudulent `ObjectLaneZkFault` tip without an honest watcher ever getting
--- a turn.
+-- `respond_window = 2 > challenge_window = 1`), an accomplice challenges the one valid fault class
+-- (`fcObjectLaneZk`), stalls past `tip_deadline`, lets the asserter defend it, and immediately
+-- finalizes a tip whose receipt fold and nullifier gap are bad, before an honest watcher gets a turn.
 /--
 error: ❌ Violation: safety_failure (violates: finalized_tips_always_valid)
   Theory:

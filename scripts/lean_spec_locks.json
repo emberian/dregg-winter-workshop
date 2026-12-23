@@ -44,7 +44,7 @@
     "panzk/lean/PanZk/Zkvm/SemVmFuelDescent.lean": "af795cd168bd9e518c5675e76d7b4b92ad8367f607a0c1eaf34b6b028f63d7ce",
     "panzk/lean/PanZk/Zkvm/SemVmRefine.lean": "8f692284a213c553ab3f91c6524bc44c8118c2a7f7870c6a0316138c2887a072",
     "panzk/lean/PanZk/Zkvm/SemVmRefineCanaries.lean": "1657a838bc8f689b9fe49fc918a1dbca98888c4390d55ec22abfa0bc40015160",
-    "veil/CommonsMind.lean": "d81baab89ba91684c741abda22735415deb8cb94388c5db9870a7218cf372ac5"
+    "veil/CommonsMind.lean": "92adf7d1c1ab681072e2b0c59f23770fd17aff49aa53a9e2caef5d714fc8294c"
   },
   "anticheat": {
     "roots": [
