@@ -2,13 +2,13 @@ import Dsig.Emit.Duplex
 
 /-! # `Dsig.Emit.SpongeBlocks` — a sponge call as a chain of block permutations
 
-`spongeWith F msg dom 32` (Keccak-256 at `F = keccakF1600, dom = 0x01`, TurboSHAKE256 at
+`spongeWith F msg dom n` (Keccak-256 at `F = keccakF1600, dom = 0x01`, TurboSHAKE256 at
 `F = keccakP12`) absorbs the message byte by byte and permutes whenever the rate fills. A proof
 system that commits to a table of permutations sees the same computation block by block: block `b`
 of the padded message (`padBlockByte`: the message, then `dom`, zeros and `0x80` at byte 135 of
 the last block) is xored into the rate of the previous permutation's output (`xorRate`), from the
-zero state, and the digest is the first 32 bytes of the last output. `spongeWith_32` states that the
-two agree for every permutation `F`; `stateBit_xorRate` and `state_ext` let a statement about a
+zero state, and an `n ≤ 136` byte digest is the first `n` bytes of the last output.
+`spongeWith_bytes` states that the two agree for every permutation `F`; `stateBit_xorRate` and `state_ext` let a statement about a
 table's bits (bit `n = 64 l + z` is bit `z` of lane `l`, `stateBit`) be read as one about states.
 -/
 
@@ -415,15 +415,16 @@ private theorem absorb_eq_blocks (F : KeccakState → KeccakState) (dom : UInt8)
     exact foldl_congr' _ _ _ _ (fun acc b => by rw [padBlockByte_drop msg dom b hge])
 
 private theorem squeezeWith_bytes (F : KeccakState → KeccakState) (st : KeccakState) :
-    ∀ (m pos : Nat), pos + m ≤ 32 →
+    ∀ (m pos : Nat), pos + m ≤ 136 →
       squeezeWith F m pos st = (List.range m).map (fun j => stateByte st (pos + j))
   | 0, _, _ => rfl
   | m + 1, pos, hle => by
     unfold squeezeWith keccakRate
     dsimp only
     have hne : (pos + 1 == 136 && decide (m > 0)) = false := by
-      have : (pos + 1 == 136) = false := beq_eq_false_iff_ne.mpr (by omega)
-      simp [this]
+      cases m with
+      | zero => simp
+      | succ m => rw [beq_eq_false_iff_ne.mpr (by omega : pos + 1 ≠ 136), Bool.false_and]
     rw [hne]
     simp only [Bool.false_eq_true, ↓reduceIte]
     rw [squeezeWith_bytes F st m (pos + 1) (by omega), List.range_succ_eq_map, List.map_cons, List.map_map]
@@ -433,16 +434,22 @@ private theorem squeezeWith_bytes (F : KeccakState → KeccakState) (st : Keccak
       | (apply List.map_congr_left; intro j _
          simp only [Function.comp_apply, show pos + 1 + j = pos + (j + 1) by omega])
 
-/-- **A sponge call is its block permutations.** The 32 bytes `spongeWith F msg dom` squeezes are
-the first 32 bytes of the state that `msg.length / 136 + 1` block permutations reach: block `b` of
-the padded message xored into the rate of the previous output (the zero state before block 0). -/
-theorem spongeWith_32 (F : KeccakState → KeccakState) (msg : List UInt8) (dom : UInt8) :
-    spongeWith F msg dom 32 = (List.range 32).map (stateByte (blockSponge F msg dom)) := by
+/-- **A sponge call is its block permutations.** The `n ≤ 136` bytes `spongeWith F msg dom n`
+squeezes are the first `n` bytes of the state that `msg.length / 136 + 1` block permutations reach:
+block `b` of the padded message xored into the rate of the previous output (the zero state before
+block 0). -/
+theorem spongeWith_bytes (F : KeccakState → KeccakState) (msg : List UInt8) (dom : UInt8) (n : Nat)
+    (hn : n ≤ 136) :
+    spongeWith F msg dom n = (List.range n).map (stateByte (blockSponge F msg dom)) := by
   unfold spongeWith
   dsimp only
   have h := absorb_eq_blocks F dom (msg.length / 136) msg {} rfl
-  rw [show keccakRate - 1 = 135 from rfl, h, squeezeWith_bytes F _ 32 0 (by decide)]
+  rw [show keccakRate - 1 = 135 from rfl, h, squeezeWith_bytes F _ n 0 (by omega)]
   simp only [Nat.zero_add]
   rfl
+
+theorem spongeWith_32 (F : KeccakState → KeccakState) (msg : List UInt8) (dom : UInt8) :
+    spongeWith F msg dom 32 = (List.range 32).map (stateByte (blockSponge F msg dom)) :=
+  spongeWith_bytes F msg dom 32 (by decide)
 
 end Dsig.Emit

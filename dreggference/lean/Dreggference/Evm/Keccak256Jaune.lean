@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Evm.KeccakBridge
 import Dsig.Emit.Keccak256
-import Dsig.CallTree.CallTree
+import Dsig.Emit.KeccakStateBits
 import Dsig.Spine.OpeningExtractHonest
 
 /-!
@@ -17,7 +17,7 @@ Jaune's): the two Lean sponges agree lane by lane.
 
 * `lane_keccakRound` / `lane_keccakF1600`: a round of `Dsig.Emit.keccakRound` on a
   `KeccakState` is `SlabKeccak.keccakRoundBV` on its lanes (both are `roundB` bit by bit,
-  `CallTree.ksBit_keccakRound`, `SlabKeccak.keccakRoundBV_bit`), so `keccakF1600` is
+  `KeccakStateBits.stateBit_keccakRound`, `SlabKeccak.keccakRoundBV_bit`), so `keccakF1600` is
   `Dsig.Compiler.SlabKeccak.keccakF` on the lanes.
 * `agree_stAt`: the byte sponge's state before block `k` (`OpeningExtractHonest.stAt`) has the
   lanes of `Keccak256Slab.spongeState (k256Pad msg) k`; `agree_inAt_last`: the last call's input
@@ -44,15 +44,15 @@ def Agree (st : KeccakState) (f : Nat → BitVec 64) : Prop := ∀ j, j < 25 →
 
 /-! ## The permutation -/
 
-theorem stateBits_lanes (st : KeccakState) : stateBits (lanes st) = Dsig.CallTree.ksBit st := rfl
+theorem stateBits_lanes (st : KeccakState) : stateBits (lanes st) = stateBit st := rfl
 
 theorem lane_keccakRound (st : KeccakState) (rc : UInt64) (j : Nat) (hj : j < 25) :
     lanes (keccakRound st rc) j = keccakRoundBV rc.toBitVec (lanes st) j := by
   apply BitVec.eq_of_getLsbD_eq
   intro z hz
   rw [keccakRoundBV_bit rc _ j z hz, stateBits_lanes]
-  have h := Dsig.CallTree.ksBit_keccakRound st rc (kn j z) (by unfold kn; omega)
-  unfold Dsig.CallTree.ksBit at h
+  have h := stateBit_keccakRound st rc (kn j z) (by unfold kn; omega)
+  unfold stateBit at h
   unfold kn at h ⊢
   rw [show (64 * j + z) / 64 = j by omega, show (64 * j + z) % 64 = z by omega] at h
   exact h

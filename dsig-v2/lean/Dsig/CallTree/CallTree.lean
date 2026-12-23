@@ -2,7 +2,7 @@ import Dsig.Emit.Relations
 import Dsig.Automata.DcborTreeAut
 import Dsig.Ir.LogUpBridge
 import Dsig.Emit.TurboShake
-import Dsig.Emit.MlDsa.KeccakBits
+import Dsig.Emit.KeccakStateBits
 import Dsig.Tactics.StdAxioms
 
 /-! # `Dsig.CallTree.CallTree` — Descriptors of the three-hop agentic call tree
@@ -74,12 +74,6 @@ def zkKfLive : Nat := zkSegMaxPerms * 12 * 64
 def zkSegNumBlocks (len : Nat) : Nat :=
   (zkSegSaltBytes + len) / zkSegRate + 1
 
-/-- Last 12 round constants of `Keccak-f[1600]` (`Keccak-p[1600, 12]`). -/
-def zkRc12 : List UInt64 :=
-  [0x000000008000808B, 0x800000000000008B, 0x8000000000008089, 0x8000000000008003,
-   0x8000000000008002, 0x8000000000000080, 0x000000000000800A, 0x800000008000000A,
-   0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008]
-
 /-- RFC 9861 padding byte at byte offset `pos < 136` of block `b` for a message of total byte
     length `totalLen` (`salt ‖ bs`). Handles `pos == 135` coinciding with `136 * b + pos == totalLen`
     (`0x2A ^^^ 0x80 = 0xAA`). -/
@@ -92,694 +86,23 @@ def zkPadByte (totalLen b pos : Nat) : UInt8 :=
 def zkSegmentCommit (bs : List Nat) (salt : List Nat) : List Nat :=
   (turboShake256List ((salt ++ bs).map UInt8.ofNat) zkCallTreeDomain zkSegCommitBytes).map UInt8.toNat
 
-/-! ### Bit-level equivalence between `Dsig.Emit.keccakP12` and `KeccakBits.roundB` -/
-
-section KeccakBitBridge
-
-/-- Bit `n = 64 * l + z` of a `KeccakState`. -/
-def ksBit (s : KeccakState) (n : Nat) : Bool :=
-  (getLaneKs s (n / 64)).toBitVec.getLsbD (n % 64)
-
-/-- 12 rounds of bit-level `roundB` (`Keccak-p[1600, 12]`). -/
-def keccakP12Bits (f : Nat → Bool) : Nat → Bool :=
-  zkRc12.foldl (fun acc rc => roundB acc rc) f
-
-private theorem rotl64_emit_eq (x r : UInt64) :
-    Dsig.Emit.rotl64 x r = Dsig.Emit.MlDsa.rotl64 x r := by
-  unfold Dsig.Emit.rotl64 Dsig.Emit.MlDsa.rotl64
-  by_cases h : r = 0 <;> simp [h]
-
-private theorem bt_rotl64_emit (x r : UInt64) (hr : r.toNat < 64) (z : Nat) (hz : z < 64) :
-    bt (Dsig.Emit.rotl64 x r) z = bt x ((z + 64 - r.toNat) % 64) := by
-  rw [rotl64_emit_eq]
-  exact bt_rotl64 x r hr z hz
-
-private def ksToArray (s : KeccakState) : Array UInt64 :=
-  #[s.a00, s.a01, s.a02, s.a03, s.a04,
-    s.a05, s.a06, s.a07, s.a08, s.a09,
-    s.a10, s.a11, s.a12, s.a13, s.a14,
-    s.a15, s.a16, s.a17, s.a18, s.a19,
-    s.a20, s.a21, s.a22, s.a23, s.a24]
-
-private theorem ksToArray_size (s : KeccakState) : (ksToArray s).size = 25 := rfl
-
-private theorem ksToArray_get (s : KeccakState) (l : Nat) (hl : l < 25) :
-    (ksToArray s)[l]! = getLaneKs s l := by
-  match l, hl with
-  | 0, _ | 1, _ | 2, _ | 3, _ | 4, _
-  | 5, _ | 6, _ | 7, _ | 8, _ | 9, _
-  | 10, _ | 11, _ | 12, _ | 13, _ | 14, _
-  | 15, _ | 16, _ | 17, _ | 18, _ | 19, _
-  | 20, _ | 21, _ | 22, _ | 23, _ | 24, _ => rfl
-  | _ + 25, h => omega
-
-private theorem ksToArray_getD (s : KeccakState) (l : Nat) (hl : l < 25) :
-    (ksToArray s).getD l 0 = getLaneKs s l := by
-  match l, hl with
-  | 0, _ | 1, _ | 2, _ | 3, _ | 4, _
-  | 5, _ | 6, _ | 7, _ | 8, _ | 9, _
-  | 10, _ | 11, _ | 12, _ | 13, _ | 14, _
-  | 15, _ | 16, _ | 17, _ | 18, _ | 19, _
-  | 20, _ | 21, _ | 22, _ | 23, _ | 24, _ => rfl
-  | _ + 25, h => omega
-
-private theorem laneBit_ksToArray (s : KeccakState) (n : Nat) (hn : n < 1600) :
-    laneBit (ksToArray s) n = ksBit s n := by
-  unfold laneBit ksBit
-  rw [ksToArray_getD s (n / 64) (by omega)]
-  rfl
-
-private theorem ksToArray_ofBits (s : KeccakState) :
-    ofBits (ksBit s) = ksToArray s := by
-  have h1 := ofBits_laneBit (ksToArray s) (ksToArray_size s)
-  rw [← h1]
-  exact ofBits_congr _ _ (fun n hn => (laneBit_ksToArray s n hn).symm)
-
-private theorem keccakRound_lane_eq (s : KeccakState) (rc : UInt64) (l : Nat) (hl : l < 25) :
-    getLaneKs (Dsig.Emit.keccakRound s rc) l = (Dsig.Emit.MlDsa.keccakRound (ksToArray s) rc)[l]! := by
-  rw [keccakRound_eq]
-  let C := kC (ksToArray s)
-  let D := kD C
-  let A := kA (ksToArray s) D
-  let B := kB A
-  let E := kE B
-  have hC : ∀ x < 5, C[x]! =
-      getLaneKs s x ^^^ getLaneKs s (x + 5) ^^^ getLaneKs s (x + 10) ^^^
-        getLaneKs s (x + 15) ^^^ getLaneKs s (x + 20) := by
-    intro x hx
-    change (kC (ksToArray s))[x]! = _
-    unfold kC
-    rw [ofFn_get! _ x hx]
-    simp only [ksToArray_get s x (by omega), ksToArray_get s (x + 5) (by omega),
-      ksToArray_get s (x + 10) (by omega), ksToArray_get s (x + 15) (by omega),
-      ksToArray_get s (x + 20) (by omega)]
-  have hD : ∀ x < 5, D[x]! = C[(x + 4) % 5]! ^^^ Dsig.Emit.rotl64 C[(x + 1) % 5]! 1 := by
-    intro x hx
-    change (kD C)[x]! = _
-    unfold kD
-    rw [ofFn_get! _ x hx, ← rotl64_emit_eq]
-  have hA : ∀ j < 25, A[j]! = getLaneKs s j ^^^ D[j % 5]! := by
-    intro j hj
-    change (kA (ksToArray s) D)[j]! = _
-    unfold kA
-    rw [ofFn_get! _ j hj, ksToArray_get s j hj]
-  have hB : ∀ i < 25, B[i]! = Dsig.Emit.rotl64 A[piSrc i]! (keccakRho[piSrc i]!) := by
-    intro i hi
-    change (kB A)[i]! = _
-    unfold kB
-    rw [ofFn_get! _ i hi]
-    dsimp only
-    rw [← rotl64_emit_eq]
-    rfl
-  have hE : ∀ i < 25, E[i]! =
-      B[i]! ^^^ ((~~~ B[(i + 1) % 5 + 5 * (i / 5)]!) &&& B[(i + 2) % 5 + 5 * (i / 5)]!) := by
-    intro i hi
-    change (kE B)[i]! = _
-    unfold kE
-    rw [ofFn_get! _ i hi]
-  have hSet : ∀ i < 25, (E.set! 0 (E[0]! ^^^ rc))[i]! = if i = 0 then E[0]! ^^^ rc else E[i]! := by
-    intro i hi
-    have hsz : E.size = 25 := Array.size_ofFn
-    by_cases h0 : i = 0
-    · subst h0; simp [Array.getElem!_eq_getD, Array.getD, Array.set!_eq_setIfInBounds, hsz]
-    · simp [Array.getElem!_eq_getD, Array.getD, Array.set!_eq_setIfInBounds, hsz, hi, h0, Ne.symm h0]
-  change getLaneKs (Dsig.Emit.keccakRound s rc) l = (E.set! 0 (E[0]! ^^^ rc))[l]!
-  rw [hSet l hl]
-  unfold Dsig.Emit.keccakRound
-  dsimp only
-  have hc0 : C[0]! = s.a00 ^^^ s.a05 ^^^ s.a10 ^^^ s.a15 ^^^ s.a20 := hC 0 (by decide)
-  have hc1 : C[1]! = s.a01 ^^^ s.a06 ^^^ s.a11 ^^^ s.a16 ^^^ s.a21 := hC 1 (by decide)
-  have hc2 : C[2]! = s.a02 ^^^ s.a07 ^^^ s.a12 ^^^ s.a17 ^^^ s.a22 := hC 2 (by decide)
-  have hc3 : C[3]! = s.a03 ^^^ s.a08 ^^^ s.a13 ^^^ s.a18 ^^^ s.a23 := hC 3 (by decide)
-  have hc4 : C[4]! = s.a04 ^^^ s.a09 ^^^ s.a14 ^^^ s.a19 ^^^ s.a24 := hC 4 (by decide)
-  have hd0 : D[0]! = C[4]! ^^^ Dsig.Emit.rotl64 C[1]! 1 := hD 0 (by decide)
-  have hd1 : D[1]! = C[0]! ^^^ Dsig.Emit.rotl64 C[2]! 1 := hD 1 (by decide)
-  have hd2 : D[2]! = C[1]! ^^^ Dsig.Emit.rotl64 C[3]! 1 := hD 2 (by decide)
-  have hd3 : D[3]! = C[2]! ^^^ Dsig.Emit.rotl64 C[4]! 1 := hD 3 (by decide)
-  have hd4 : D[4]! = C[3]! ^^^ Dsig.Emit.rotl64 C[0]! 1 := hD 4 (by decide)
-  rw [hc4, hc1] at hd0; rw [hc0, hc2] at hd1; rw [hc1, hc3] at hd2; rw [hc2, hc4] at hd3; rw [hc3, hc0] at hd4
-  have ha : ∀ j < 25, A[j]! = getLaneKs s j ^^^ D[j % 5]! := hA
-  have hRot0 : ∀ x : UInt64, Dsig.Emit.rotl64 x 0 = x := fun x => by simp [Dsig.Emit.rotl64]
-  have hb00 : B[0]! = s.a00 ^^^ D[0]! := by rw [hB 0 (by decide)]; simp only [piSrc, keccakRho, hRot0]; exact ha 0 (by decide)
-  have hb01 : B[1]! = Dsig.Emit.rotl64 (s.a06 ^^^ D[1]!) 44 := by rw [hB 1 (by decide)]; simp only [piSrc, keccakRho]; rw [ha 6 (by decide)]; rfl
-  have hb02 : B[2]! = Dsig.Emit.rotl64 (s.a12 ^^^ D[2]!) 43 := by rw [hB 2 (by decide)]; simp only [piSrc, keccakRho]; rw [ha 12 (by decide)]; rfl
-  have hb03 : B[3]! = Dsig.Emit.rotl64 (s.a18 ^^^ D[3]!) 21 := by rw [hB 3 (by decide)]; simp only [piSrc, keccakRho]; rw [ha 18 (by decide)]; rfl
-  have hb04 : B[4]! = Dsig.Emit.rotl64 (s.a24 ^^^ D[4]!) 14 := by rw [hB 4 (by decide)]; simp only [piSrc, keccakRho]; rw [ha 24 (by decide)]; rfl
-  have hb05 : B[5]! = Dsig.Emit.rotl64 (s.a03 ^^^ D[3]!) 28 := by rw [hB 5 (by decide)]; simp only [piSrc, keccakRho]; rw [ha 3 (by decide)]; rfl
-  have hb06 : B[6]! = Dsig.Emit.rotl64 (s.a09 ^^^ D[4]!) 20 := by rw [hB 6 (by decide)]; simp only [piSrc, keccakRho]; rw [ha 9 (by decide)]; rfl
-  have hb07 : B[7]! = Dsig.Emit.rotl64 (s.a10 ^^^ D[0]!) 3 := by rw [hB 7 (by decide)]; simp only [piSrc, keccakRho]; rw [ha 10 (by decide)]; rfl
-  have hb08 : B[8]! = Dsig.Emit.rotl64 (s.a16 ^^^ D[1]!) 45 := by rw [hB 8 (by decide)]; simp only [piSrc, keccakRho]; rw [ha 16 (by decide)]; rfl
-  have hb09 : B[9]! = Dsig.Emit.rotl64 (s.a22 ^^^ D[2]!) 61 := by rw [hB 9 (by decide)]; simp only [piSrc, keccakRho]; rw [ha 22 (by decide)]; rfl
-  have hb10 : B[10]! = Dsig.Emit.rotl64 (s.a01 ^^^ D[1]!) 1 := by rw [hB 10 (by decide)]; simp only [piSrc, keccakRho]; rw [ha 1 (by decide)]; rfl
-  have hb11 : B[11]! = Dsig.Emit.rotl64 (s.a07 ^^^ D[2]!) 6 := by rw [hB 11 (by decide)]; simp only [piSrc, keccakRho]; rw [ha 7 (by decide)]; rfl
-  have hb12 : B[12]! = Dsig.Emit.rotl64 (s.a13 ^^^ D[3]!) 25 := by rw [hB 12 (by decide)]; simp only [piSrc, keccakRho]; rw [ha 13 (by decide)]; rfl
-  have hb13 : B[13]! = Dsig.Emit.rotl64 (s.a19 ^^^ D[4]!) 8 := by rw [hB 13 (by decide)]; simp only [piSrc, keccakRho]; rw [ha 19 (by decide)]; rfl
-  have hb14 : B[14]! = Dsig.Emit.rotl64 (s.a20 ^^^ D[0]!) 18 := by rw [hB 14 (by decide)]; simp only [piSrc, keccakRho]; rw [ha 20 (by decide)]; rfl
-  have hb15 : B[15]! = Dsig.Emit.rotl64 (s.a04 ^^^ D[4]!) 27 := by rw [hB 15 (by decide)]; simp only [piSrc, keccakRho]; rw [ha 4 (by decide)]; rfl
-  have hb16 : B[16]! = Dsig.Emit.rotl64 (s.a05 ^^^ D[0]!) 36 := by rw [hB 16 (by decide)]; simp only [piSrc, keccakRho]; rw [ha 5 (by decide)]; rfl
-  have hb17 : B[17]! = Dsig.Emit.rotl64 (s.a11 ^^^ D[1]!) 10 := by rw [hB 17 (by decide)]; simp only [piSrc, keccakRho]; rw [ha 11 (by decide)]; rfl
-  have hb18 : B[18]! = Dsig.Emit.rotl64 (s.a17 ^^^ D[2]!) 15 := by rw [hB 18 (by decide)]; simp only [piSrc, keccakRho]; rw [ha 17 (by decide)]; rfl
-  have hb19 : B[19]! = Dsig.Emit.rotl64 (s.a23 ^^^ D[3]!) 56 := by rw [hB 19 (by decide)]; simp only [piSrc, keccakRho]; rw [ha 23 (by decide)]; rfl
-  have hb20 : B[20]! = Dsig.Emit.rotl64 (s.a02 ^^^ D[2]!) 62 := by rw [hB 20 (by decide)]; simp only [piSrc, keccakRho]; rw [ha 2 (by decide)]; rfl
-  have hb21 : B[21]! = Dsig.Emit.rotl64 (s.a08 ^^^ D[3]!) 55 := by rw [hB 21 (by decide)]; simp only [piSrc, keccakRho]; rw [ha 8 (by decide)]; rfl
-  have hb22 : B[22]! = Dsig.Emit.rotl64 (s.a14 ^^^ D[4]!) 39 := by rw [hB 22 (by decide)]; simp only [piSrc, keccakRho]; rw [ha 14 (by decide)]; rfl
-  have hb23 : B[23]! = Dsig.Emit.rotl64 (s.a15 ^^^ D[0]!) 41 := by rw [hB 23 (by decide)]; simp only [piSrc, keccakRho]; rw [ha 15 (by decide)]; rfl
-  have hb24 : B[24]! = Dsig.Emit.rotl64 (s.a21 ^^^ D[1]!) 2 := by rw [hB 24 (by decide)]; simp only [piSrc, keccakRho]; rw [ha 21 (by decide)]; rfl
-  match l, hl with
-  | 0, _ => simp only [↓reduceIte, getLaneKs, hE 0 (by decide), hb00, hb01, hb02, hd0, hd1, hd2]
-  | 1, _ => simp only [show (1 : Nat) ≠ 0 by decide, ↓reduceIte, getLaneKs, hE 1 (by decide), hb01, hb02, hb03, hd1, hd2, hd3]
-  | 2, _ => simp only [show (2 : Nat) ≠ 0 by decide, ↓reduceIte, getLaneKs, hE 2 (by decide), hb02, hb03, hb04, hd2, hd3, hd4]
-  | 3, _ => simp only [show (3 : Nat) ≠ 0 by decide, ↓reduceIte, getLaneKs, hE 3 (by decide), hb03, hb04, hb00, hd3, hd4, hd0]
-  | 4, _ => simp only [show (4 : Nat) ≠ 0 by decide, ↓reduceIte, getLaneKs, hE 4 (by decide), hb04, hb00, hb01, hd4, hd0, hd1]
-  | 5, _ => simp only [show (5 : Nat) ≠ 0 by decide, ↓reduceIte, getLaneKs, hE 5 (by decide), hb05, hb06, hb07, hd3, hd4, hd0]
-  | 6, _ => simp only [show (6 : Nat) ≠ 0 by decide, ↓reduceIte, getLaneKs, hE 6 (by decide), hb06, hb07, hb08, hd4, hd0, hd1]
-  | 7, _ => simp only [show (7 : Nat) ≠ 0 by decide, ↓reduceIte, getLaneKs, hE 7 (by decide), hb07, hb08, hb09, hd0, hd1, hd2]
-  | 8, _ => simp only [show (8 : Nat) ≠ 0 by decide, ↓reduceIte, getLaneKs, hE 8 (by decide), hb08, hb09, hb05, hd1, hd2, hd3]
-  | 9, _ => simp only [show (9 : Nat) ≠ 0 by decide, ↓reduceIte, getLaneKs, hE 9 (by decide), hb09, hb05, hb06, hd2, hd3, hd4]
-  | 10, _ => simp only [show (10 : Nat) ≠ 0 by decide, ↓reduceIte, getLaneKs, hE 10 (by decide), hb10, hb11, hb12, hd1, hd2, hd3]
-  | 11, _ => simp only [show (11 : Nat) ≠ 0 by decide, ↓reduceIte, getLaneKs, hE 11 (by decide), hb11, hb12, hb13, hd2, hd3, hd4]
-  | 12, _ => simp only [show (12 : Nat) ≠ 0 by decide, ↓reduceIte, getLaneKs, hE 12 (by decide), hb12, hb13, hb14, hd3, hd4, hd0]
-  | 13, _ => simp only [show (13 : Nat) ≠ 0 by decide, ↓reduceIte, getLaneKs, hE 13 (by decide), hb13, hb14, hb10, hd4, hd0, hd1]
-  | 14, _ => simp only [show (14 : Nat) ≠ 0 by decide, ↓reduceIte, getLaneKs, hE 14 (by decide), hb14, hb10, hb11, hd0, hd1, hd2]
-  | 15, _ => simp only [show (15 : Nat) ≠ 0 by decide, ↓reduceIte, getLaneKs, hE 15 (by decide), hb15, hb16, hb17, hd4, hd0, hd1]
-  | 16, _ => simp only [show (16 : Nat) ≠ 0 by decide, ↓reduceIte, getLaneKs, hE 16 (by decide), hb16, hb17, hb18, hd0, hd1, hd2]
-  | 17, _ => simp only [show (17 : Nat) ≠ 0 by decide, ↓reduceIte, getLaneKs, hE 17 (by decide), hb17, hb18, hb19, hd1, hd2, hd3]
-  | 18, _ => simp only [show (18 : Nat) ≠ 0 by decide, ↓reduceIte, getLaneKs, hE 18 (by decide), hb18, hb19, hb15, hd2, hd3, hd4]
-  | 19, _ => simp only [show (19 : Nat) ≠ 0 by decide, ↓reduceIte, getLaneKs, hE 19 (by decide), hb19, hb15, hb16, hd3, hd4, hd0]
-  | 20, _ => simp only [show (20 : Nat) ≠ 0 by decide, ↓reduceIte, getLaneKs, hE 20 (by decide), hb20, hb21, hb22, hd2, hd3, hd4]
-  | 21, _ => simp only [show (21 : Nat) ≠ 0 by decide, ↓reduceIte, getLaneKs, hE 21 (by decide), hb21, hb22, hb23, hd3, hd4, hd0]
-  | 22, _ => simp only [show (22 : Nat) ≠ 0 by decide, ↓reduceIte, getLaneKs, hE 22 (by decide), hb22, hb23, hb24, hd4, hd0, hd1]
-  | 23, _ => simp only [show (23 : Nat) ≠ 0 by decide, ↓reduceIte, getLaneKs, hE 23 (by decide), hb23, hb24, hb20, hd0, hd1, hd2]
-  | 24, _ => simp only [show (24 : Nat) ≠ 0 by decide, ↓reduceIte, getLaneKs, hE 24 (by decide), hb24, hb20, hb21, hd1, hd2, hd3]
-  | _ + 25, h => omega
-
-theorem ksBit_keccakRound (s : KeccakState) (rc : UInt64) (n : Nat) (hn : n < 1600) :
-    ksBit (Dsig.Emit.keccakRound s rc) n = roundB (ksBit s) rc n := by
-  unfold ksBit
-  rw [keccakRound_lane_eq s rc (n / 64) (by omega), ← ksToArray_ofBits s, Array.getElem!_eq_getD]
-  exact laneBit_keccakRound_ofBits (ksBit s) rc n hn
-
-private theorem roundB_congr {f g : Nat → Bool} (h : ∀ n < 1600, f n = g n) (rc : UInt64)
-    (n : Nat) (hn : n < 1600) : roundB f rc n = roundB g rc n := by
-  have hPar : ∀ x z, x < 5 → z < 64 → parB f x z = parB g x z := by
-    intro x z hx hz
-    unfold parB kn
-    rw [h _ (by omega), h _ (by omega), h _ (by omega), h _ (by omega), h _ (by omega)]
-  have hD : ∀ x z, x < 5 → z < 64 → dB f x z = dB g x z := by
-    intro x z hx hz
-    unfold dB
-    rw [hPar _ _ (by omega) hz, hPar _ _ (by omega) (by omega)]
-  have hTh : ∀ l z, l < 25 → z < 64 → thB f l z = thB g l z := by
-    intro l z hl hz
-    unfold thB kn
-    rw [h _ (by omega), hD _ _ (by omega) hz]
-  have hE : ∀ i z, i < 25 → z < 64 → eB f i z = eB g i z := by
-    intro i z hi hz
-    unfold eB
-    have hp : piSrc i < 25 := by unfold piSrc; omega
-    have hr : rhoSrc (piSrc i) z < 64 := by unfold rhoSrc; omega
-    exact hTh _ _ hp hr
-  unfold roundB
-  dsimp only
-  have hi : n / 64 < 25 := by omega
-  have hz : n % 64 < 64 := Nat.mod_lt _ (by decide)
-  rw [hE _ _ hi hz, hE _ _ (by omega) hz, hE _ _ (by omega) hz]
-
-theorem ksBit_keccakP12 (s : KeccakState) (n : Nat) (hn : n < 1600) :
-    ksBit (Dsig.Emit.keccakP12 s) n = keccakP12Bits (ksBit s) n := by
-  unfold Dsig.Emit.keccakP12 keccakP12Bits zkRc12
-  simp only [List.foldl_cons, List.foldl_nil]
-  have step : ∀ (st : KeccakState) (rc : UInt64) (f : Nat → Bool),
-      (∀ m < 1600, ksBit st m = f m) →
-      ∀ m < 1600, ksBit (Dsig.Emit.keccakRound st rc) m = roundB f rc m := fun st rc f hf m hm =>
-    (ksBit_keccakRound st rc m hm).trans (roundB_congr hf rc m hm)
-  have h1 := step s 0x000000008000808B (ksBit s) (fun _ _ => rfl)
-  have h2 := step _ 0x800000000000008B _ h1
-  have h3 := step _ 0x8000000000008089 _ h2
-  have h4 := step _ 0x8000000000008003 _ h3
-  have h5 := step _ 0x8000000000008002 _ h4
-  have h6 := step _ 0x8000000000000080 _ h5
-  have h7 := step _ 0x000000000000800A _ h6
-  have h8 := step _ 0x800000008000000A _ h7
-  have h9 := step _ 0x8000000080008081 _ h8
-  have h10 := step _ 0x8000000000008080 _ h9
-  have h11 := step _ 0x0000000080000001 _ h10
-  exact step _ 0x8000000080008008 _ h11 n hn
-
-/-- XOR a single 136-byte block `blk` (as a function `pos → UInt8`) into `s`. -/
-def xorBlockKs (s : KeccakState) (blk : Nat → UInt8) : KeccakState :=
-  (List.range zkSegRate).foldl (fun acc pos => xorByteKs acc pos (blk pos)) s
-
-private theorem getLaneKs_xorLaneKs (s : KeccakState) (lane l : Nat) (v : UInt64)
-    (hlane : lane < 25) (hl : l < 25) :
-    getLaneKs (xorLaneKs s lane v) l = if l = lane then getLaneKs s l ^^^ v else getLaneKs s l := by
-  match lane, hlane with
-  | 0, _ | 1, _ | 2, _ | 3, _ | 4, _
-  | 5, _ | 6, _ | 7, _ | 8, _ | 9, _
-  | 10, _ | 11, _ | 12, _ | 13, _ | 14, _
-  | 15, _ | 16, _ | 17, _ | 18, _ | 19, _
-  | 20, _ | 21, _ | 22, _ | 23, _ | 24, _ =>
-    match l, hl with
-    | 0, _ | 1, _ | 2, _ | 3, _ | 4, _
-    | 5, _ | 6, _ | 7, _ | 8, _ | 9, _
-    | 10, _ | 11, _ | 12, _ | 13, _ | 14, _
-    | 15, _ | 16, _ | 17, _ | 18, _ | 19, _
-    | 20, _ | 21, _ | 22, _ | 23, _ | 24, _ => rfl
-    | _ + 25, h => omega
-  | _ + 25, h => omega
-
-private theorem ksBit_xorByteKs (s : KeccakState) (pos : Nat) (hpos : pos < 136) (b : UInt8)
-    (l z : Nat) (hl : l < 25) (hz : z < 64) :
-    ksBit (xorByteKs s pos b) (64 * l + z) =
-      if l = pos / 8 ∧ z / 8 = pos % 8 then ksBit s (64 * l + z) ^^ b.toNat.testBit (z % 8)
-      else ksBit s (64 * l + z) := by
-  unfold ksBit xorByteKs
-  have hDiv : (64 * l + z) / 64 = l := by omega
-  have hMod : (64 * l + z) % 64 = z := by omega
-  rw [hDiv, hMod, getLaneKs_xorLaneKs s (pos / 8) l _ (by omega) hl]
-  by_cases hlEq : l = pos / 8
-  · subst hlEq
-    simp only [↓reduceIte, UInt64.toBitVec_xor, BitVec.getLsbD_xor]
-    have hShLt : ((pos % 8) * 8).toUInt64.toNat = (pos % 8) * 8 := by
-      have : (pos % 8) * 8 < 2 ^ 64 := by omega
-      simp [Nat.mod_eq_of_lt this]
-    have hSh64 : ((pos % 8) * 8).toUInt64.toNat < 64 := by rw [hShLt]; omega
-    have hShBit : (b.toUInt64 <<< ((pos % 8) * 8).toUInt64).toBitVec.getLsbD z =
-        if z / 8 = pos % 8 then b.toNat.testBit (z % 8) else false := by
-      rw [toBitVec_shl64 _ _ hSh64, BitVec.getLsbD_shiftLeft, hShLt]
-      by_cases hIn : z / 8 = pos % 8
-      · have hge : (pos % 8) * 8 ≤ z := by omega
-        have hSub : z - (pos % 8) * 8 = z % 8 := by omega
-        simp only [hIn, ↓reduceIte, decide_eq_true_eq, hz, Bool.true_and,
-          decide_eq_false_iff_not.mpr (Nat.not_lt.mpr hge), Bool.not_false, Bool.true_and, hSub]
-        show b.toUInt64.toNat.testBit (z % 8) = b.toNat.testBit (z % 8)
-        simp
-      · simp only [hIn, ↓reduceIte]
-        by_cases hlt : z < (pos % 8) * 8
-        · simp [hlt]
-        · have hbig : 8 ≤ z - (pos % 8) * 8 := by omega
-          simp only [decide_eq_true_eq, hz, Bool.true_and, decide_eq_false_iff_not.mpr hlt,
-            Bool.not_false, Bool.true_and]
-          show b.toUInt64.toNat.testBit (z - (pos % 8) * 8) = false
-          have hblt : b.toUInt64.toNat < 2 ^ 8 := by
-            have := b.toBitVec.isLt
-            simpa using this
-          exact Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hblt (Nat.pow_le_pow_right (by decide) hbig))
-    rw [hShBit]
-    by_cases hIn : z / 8 = pos % 8 <;> simp [hIn]
-  · simp [hlEq]
-
-private theorem ksBit_xorBlockKs_range (s : KeccakState) (blk : Nat → UInt8) :
-    ∀ (m : Nat), m ≤ 136 → ∀ l < 25, ∀ z < 64,
-      ksBit ((List.range m).foldl (fun acc pos => xorByteKs acc pos (blk pos)) s) (64 * l + z) =
-        if 8 * l + z / 8 < m then ksBit s (64 * l + z) ^^ (blk (8 * l + z / 8)).toNat.testBit (z % 8)
-        else ksBit s (64 * l + z)
-  | 0, _, l, _, z, _ => by simp
-  | m + 1, hm, l, hl, z, hz => by
-    rw [List.range_succ, List.foldl_append, List.foldl_cons, List.foldl_nil,
-      ksBit_xorByteKs _ m (by omega) (blk m) l z hl hz,
-      ksBit_xorBlockKs_range s blk m (by omega) l hl z hz]
-    by_cases heq : 8 * l + z / 8 = m
-    · have h1 : l = m / 8 ∧ z / 8 = m % 8 := by omega
-      have h2 : ¬ (8 * l + z / 8 < m) := by omega
-      have h3 : 8 * l + z / 8 < m + 1 := by omega
-      rw [ite_cond_eq_true _ _ (eq_true h1), ite_cond_eq_false _ _ (eq_false h2),
-          ite_cond_eq_true _ _ (eq_true h3), heq]
-    · have h1 : ¬ (l = m / 8 ∧ z / 8 = m % 8) := by omega
-      have hlt : (8 * l + z / 8 < m) ↔ (8 * l + z / 8 < m + 1) := by omega
-      simp only [h1, ↓reduceIte, hlt]
-
-theorem ksBit_xorBlockKs (s : KeccakState) (blk : Nat → UInt8) (l z : Nat) (hl : l < 25) (hz : z < 64) :
-    ksBit (xorBlockKs s blk) (64 * l + z) =
-      if l < 17 then ksBit s (64 * l + z) ^^ (blk (8 * l + z / 8)).toNat.testBit (z % 8)
-      else ksBit s (64 * l + z) := by
-  unfold xorBlockKs zkSegRate
-  rw [ksBit_xorBlockKs_range s blk 136 (Nat.le_refl _) l hl z hz]
-  have hiff : (8 * l + z / 8 < 136) ↔ l < 17 := by omega
-  simp only [hiff]
-
-private theorem ks_ext_bit (s₁ s₂ : KeccakState) (h : ∀ n < 1600, ksBit s₁ n = ksBit s₂ n) : s₁ = s₂ := by
-  have hLane : ∀ l < 25, getLaneKs s₁ l = getLaneKs s₂ l := by
-    intro l hl
-    apply UInt64.eq_of_toBitVec_eq
-    apply BitVec.eq_of_getLsbD_eq
-    intro z hz
-    have hn := h (64 * l + z) (by omega)
-    unfold ksBit at hn
-    rwa [show (64 * l + z) / 64 = l by omega, show (64 * l + z) % 64 = z by omega] at hn
-  cases s₁; cases s₂
-  have h0 := hLane 0 (by decide); have h1 := hLane 1 (by decide); have h2 := hLane 2 (by decide)
-  have h3 := hLane 3 (by decide); have h4 := hLane 4 (by decide); have h5 := hLane 5 (by decide)
-  have h6 := hLane 6 (by decide); have h7 := hLane 7 (by decide); have h8 := hLane 8 (by decide)
-  have h9 := hLane 9 (by decide); have h10 := hLane 10 (by decide); have h11 := hLane 11 (by decide)
-  have h12 := hLane 12 (by decide); have h13 := hLane 13 (by decide); have h14 := hLane 14 (by decide)
-  have h15 := hLane 15 (by decide); have h16 := hLane 16 (by decide); have h17 := hLane 17 (by decide)
-  have h18 := hLane 18 (by decide); have h19 := hLane 19 (by decide); have h20 := hLane 20 (by decide)
-  have h21 := hLane 21 (by decide); have h22 := hLane 22 (by decide); have h23 := hLane 23 (by decide)
-  have h24 := hLane 24 (by decide)
-  simp only [getLaneKs] at h0 h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24
-  subst_vars; rfl
-
-/-- Absorb byte list `xs` in `136`-byte blocks with RFC 9861 `TurboSHAKE256` padding using
-    `xorBlockKs`, proved equal to `absorbByteList` + padding in `turboShake256List`. -/
-def blockSpongeFinal (msg : List UInt8) (domain : UInt8) : KeccakState :=
-  let nBlks := msg.length / 136 + 1
-  (List.range nBlks).foldl (fun st b =>
-    let blk : Nat → UInt8 := fun pos =>
-      let gPos := 136 * b + pos
-      if gPos < msg.length then msg.getD gPos 0
-      else (if gPos == msg.length then domain else 0) ^^^ (if pos == 135 then 0x80 else 0)
-    Dsig.Emit.keccakP12 (xorBlockKs st blk)) {}
-
-private theorem xorByteKs_zero (s : KeccakState) (pos : Nat) (hpos : pos < 136) :
-    xorByteKs s pos 0 = s := by
-  apply ks_ext_bit
-  intro n hn
-  have := ksBit_xorByteKs s pos hpos 0 (n / 64) (n % 64) (by omega) (Nat.mod_lt _ (by decide))
-  rw [show 64 * (n / 64) + n % 64 = n by omega] at this
-  rw [this]
-  split <;> simp
-
-private theorem xorByteKs_xor (s : KeccakState) (pos : Nat) (hpos : pos < 136) (a b : UInt8) :
-    xorByteKs (xorByteKs s pos a) pos b = xorByteKs s pos (a ^^^ b) := by
-  apply ks_ext_bit
-  intro n hn
-  have h1 := ksBit_xorByteKs (xorByteKs s pos a) pos hpos b (n / 64) (n % 64) (by omega) (Nat.mod_lt _ (by decide))
-  have h2 := ksBit_xorByteKs s pos hpos a (n / 64) (n % 64) (by omega) (Nat.mod_lt _ (by decide))
-  have h3 := ksBit_xorByteKs s pos hpos (a ^^^ b) (n / 64) (n % 64) (by omega) (Nat.mod_lt _ (by decide))
-  rw [show 64 * (n / 64) + n % 64 = n by omega] at h1 h2 h3
-  rw [h1, h2, h3]
-  split
-  · have hx : (a ^^^ b).toNat.testBit (n % 64 % 8) = (a.toNat.testBit (n % 64 % 8) ^^ b.toNat.testBit (n % 64 % 8)) := by
-      show (a ^^^ b).toBitVec.getLsbD (n % 64 % 8) = (a.toBitVec.getLsbD (n % 64 % 8) ^^ b.toBitVec.getLsbD (n % 64 % 8))
-      rw [UInt8.toBitVec_xor, BitVec.getLsbD_xor]
-    rw [hx, Bool.xor_assoc]
-  · rfl
-
-private theorem absorbByteList_lt_rate :
-    ∀ (xs : List UInt8) (st : KeccakState) (pos : Nat), pos + xs.length < 136 →
-      absorbByteList xs st pos =
-        ((List.range xs.length).foldl (fun acc j => xorByteKs acc (pos + j) (xs.getD j 0)) st,
-         pos + xs.length)
-  | [], st, pos, _ => by simp [absorbByteList]
-  | x :: xs, st, pos, hlt => by
-    simp only [List.length_cons] at hlt ⊢
-    unfold absorbByteList keccakRate
-    dsimp only
-    have hne : (pos + 1 == 136) = false := beq_eq_false_iff_ne.mpr (by omega)
-    rw [hne]
-    simp only [Bool.false_eq_true, ↓reduceIte]
-    rw [absorbByteList_lt_rate xs (xorByteKs st pos x) (pos + 1) (by omega)]
-    refine Prod.ext ?_ (by omega)
-    have hRange : List.range (xs.length + 1) = 0 :: (List.range xs.length).map (· + 1) := by
-      rw [List.range_succ_eq_map]
-    rw [hRange, List.foldl_cons, List.foldl_map]
-    simp only [Nat.add_zero, List.getD_cons_zero]
-    have hCon : ∀ (l : List Nat) (acc : KeccakState),
-        l.foldl (fun a j => xorByteKs a (pos + 1 + j) (xs.getD j 0)) acc =
-        l.foldl (fun a j => xorByteKs a (pos + (j + 1)) ((x :: xs).getD (j + 1) 0)) acc := by
-      intro l acc
-      induction l generalizing acc with
-      | nil => rfl
-      | cons j js ih =>
-        simp only [List.foldl_cons, List.getD_cons_succ, show pos + 1 + j = pos + (j + 1) by omega]
-        exact ih _
-    exact hCon (List.range xs.length) (xorByteKs st pos x)
-
-private theorem absorbByteList_full_block (xs : List UInt8) (st : KeccakState) (hLen : 136 ≤ xs.length) :
-    absorbByteList xs st 0 =
-      absorbByteList (xs.drop 136)
-        (Dsig.Emit.keccakP12 (xorBlockKs st (fun pos => xs.getD pos 0))) 0 := by
-  have hStep : ∀ (k : Nat) (rem : List UInt8) (acc : KeccakState),
-      k < 136 → 136 - k ≤ rem.length →
-      absorbByteList rem acc k =
-        absorbByteList (rem.drop (136 - k))
-          (Dsig.Emit.keccakP12 ((List.range (136 - k)).foldl
-            (fun a j => xorByteKs a (k + j) (rem.getD j 0)) acc)) 0 := by
-    intro k
-    induction hRem : (136 - k) generalizing k with
-    | zero => intro _ _ hk _; omega
-    | succ d ih =>
-      intro rem acc hk hlen
-      cases rem with
-      | nil => simp at hlen
-      | cons b bs =>
-        have hStep1 : absorbByteList (b :: bs) acc k =
-            if k + 1 == 136 then absorbByteList bs (Dsig.Emit.keccakP12 (xorByteKs acc k b)) 0
-            else absorbByteList bs (xorByteKs acc k b) (k + 1) := rfl
-        rw [hStep1]
-        by_cases hd : d = 0
-        · subst hd
-          have hk135 : k = 135 := by omega
-          subst hk135
-          simp [List.range_one]
-        · have hne : (k + 1 == 136) = false := beq_eq_false_iff_ne.mpr (by omega)
-          rw [hne]
-          simp only [Bool.false_eq_true, ↓reduceIte]
-          have hSub := ih (k + 1) (by omega) bs (xorByteKs acc k b) (by omega) (by simp at hlen; omega)
-          rw [hSub]
-          have hDrop : (b :: bs).drop (d + 1) = bs.drop d := rfl
-          rw [hDrop]
-          congr 2
-          rw [List.range_succ_eq_map, List.foldl_cons, List.foldl_map]
-          simp only [Nat.add_zero, List.getD_cons_zero]
-          have hCon : ∀ (l : List Nat) (a : KeccakState),
-              l.foldl (fun a j => xorByteKs a (k + 1 + j) (bs.getD j 0)) a =
-              l.foldl (fun a j => xorByteKs a (k + (j + 1)) ((b :: bs).getD (j + 1) 0)) a := by
-            intro l a
-            induction l generalizing a with
-            | nil => rfl
-            | cons j js ih2 =>
-              simp only [List.foldl_cons, List.getD_cons_succ, show k + 1 + j = k + (j + 1) by omega]
-              exact ih2 _
-          exact hCon (List.range d) (xorByteKs acc k b)
-  simpa [xorBlockKs, zkSegRate] using hStep 0 xs st (by decide) hLen
-
-private theorem xorBlockKs_pad_last (st : KeccakState) (rem : List UInt8) (hLen : rem.length < 136) (domain : UInt8) :
-    xorByteKs (xorByteKs ((List.range rem.length).foldl (fun acc j => xorByteKs acc j (rem.getD j 0)) st) rem.length domain) 135 0x80 =
-      xorBlockKs st (fun pos =>
-        if pos < rem.length then rem.getD pos 0
-        else (if pos == rem.length then domain else 0) ^^^ (if pos == 135 then 0x80 else 0)) := by
-  apply ks_ext_bit
-  intro n hn
-  let l := n / 64
-  let z := n % 64
-  have hl : l < 25 := by omega
-  have hz : z < 64 := Nat.mod_lt _ (by decide)
-  have hne : 64 * l + z = n := by omega
-  rw [← hne]
-  rw [ksBit_xorByteKs _ 135 (by decide) 0x80 l z hl hz,
-      ksBit_xorByteKs _ rem.length hLen domain l z hl hz,
-      ksBit_xorBlockKs_range st (fun j => rem.getD j 0) rem.length (by omega) l hl z hz,
-      ksBit_xorBlockKs st _ l z hl hz]
-  by_cases hl17 : l < 17
-  · simp only [hl17, ↓reduceIte]
-    let p := 8 * l + z / 8
-    have h135 : (l = 135 / 8 ∧ z / 8 = 135 % 8) ↔ p = 135 := by omega
-    have hrem : (l = rem.length / 8 ∧ z / 8 = rem.length % 8) ↔ p = rem.length := by omega
-    by_cases hlt : p < rem.length
-    · have hne1 : ¬ (l = 135 / 8 ∧ z / 8 = 135 % 8) := by rw [h135]; omega
-      have hne2 : ¬ (l = rem.length / 8 ∧ z / 8 = rem.length % 8) := by rw [hrem]; omega
-      simp [hne1, hne2, hlt, p]
-    · have hlt' : ¬ (8 * l + z / 8 < rem.length) := hlt
-      simp only [hlt', ↓reduceIte]
-      by_cases hp135 : p = 135 <;> by_cases hprem : p = rem.length
-      · have hc1 : l = 135 / 8 ∧ z / 8 = 135 % 8 := h135.mpr hp135
-        have hc2 : l = rem.length / 8 ∧ z / 8 = rem.length % 8 := hrem.mpr hprem
-        have hx : (domain ^^^ 0x80).toNat.testBit (z % 8) =
-            (domain.toNat.testBit (z % 8) ^^ (0x80 : UInt8).toNat.testBit (z % 8)) := by
-          show (domain ^^^ 0x80).toBitVec.getLsbD (z % 8) =
-            (domain.toBitVec.getLsbD (z % 8) ^^ (0x80 : UInt8).toBitVec.getLsbD (z % 8))
-          rw [UInt8.toBitVec_xor, BitVec.getLsbD_xor]
-        have hEq1 : (8 * l + z / 8 == 135) = true := beq_iff_eq.mpr hp135
-        have hEq2 : (8 * l + z / 8 == rem.length) = true := beq_iff_eq.mpr hprem
-        rw [ite_cond_eq_true _ _ (eq_true hc1), ite_cond_eq_true _ _ (eq_true hc2), hEq1, hEq2]
-        simp [hx, Bool.xor_assoc]
-      · have hc1 : l = 135 / 8 ∧ z / 8 = 135 % 8 := h135.mpr hp135
-        have hc2 : ¬ (l = rem.length / 8 ∧ z / 8 = rem.length % 8) := mt hrem.mp hprem
-        have hEq1 : (8 * l + z / 8 == 135) = true := beq_iff_eq.mpr hp135
-        have hNe2 : (8 * l + z / 8 == rem.length) = false := beq_eq_false_iff_ne.mpr hprem
-        rw [ite_cond_eq_true _ _ (eq_true hc1), ite_cond_eq_false _ _ (eq_false hc2), hEq1, hNe2]
-        simp
-      · have hc1 : ¬ (l = 135 / 8 ∧ z / 8 = 135 % 8) := mt h135.mp hp135
-        have hc2 : l = rem.length / 8 ∧ z / 8 = rem.length % 8 := hrem.mpr hprem
-        have hNe1 : (8 * l + z / 8 == 135) = false := beq_eq_false_iff_ne.mpr hp135
-        have hEq2 : (8 * l + z / 8 == rem.length) = true := beq_iff_eq.mpr hprem
-        rw [ite_cond_eq_false _ _ (eq_false hc1), ite_cond_eq_true _ _ (eq_true hc2), hNe1, hEq2]
-        simp
-      · have hc1 : ¬ (l = 135 / 8 ∧ z / 8 = 135 % 8) := mt h135.mp hp135
-        have hc2 : ¬ (l = rem.length / 8 ∧ z / 8 = rem.length % 8) := mt hrem.mp hprem
-        have hNe1 : (8 * l + z / 8 == 135) = false := beq_eq_false_iff_ne.mpr hp135
-        have hNe2 : (8 * l + z / 8 == rem.length) = false := beq_eq_false_iff_ne.mpr hprem
-        rw [ite_cond_eq_false _ _ (eq_false hc1), ite_cond_eq_false _ _ (eq_false hc2), hNe1, hNe2]
-        simp
-  · have h1 : ¬ (l = 135 / 8 ∧ z / 8 = 135 % 8) := by omega
-    have h2 : ¬ (l = rem.length / 8 ∧ z / 8 = rem.length % 8) := by omega
-    have h3 : ¬ (8 * l + z / 8 < rem.length) := by omega
-    simp [hl17, h1, h2, h3]
-
-private theorem blockSponge_eq_absorb (domain : UInt8) :
-    ∀ (k : Nat) (msg : List UInt8) (st : KeccakState), msg.length / 136 = k →
-      let (st1, pos1) := absorbByteList msg st 0
-      Dsig.Emit.keccakP12 (xorByteKs (xorByteKs st1 pos1 domain) 135 0x80) =
-        (List.range (k + 1)).foldl (fun acc b =>
-          let blk : Nat → UInt8 := fun pos =>
-            let gPos := 136 * b + pos
-            if gPos < msg.length then msg.getD gPos 0
-            else (if gPos == msg.length then domain else 0) ^^^ (if pos == 135 then 0x80 else 0)
-          Dsig.Emit.keccakP12 (xorBlockKs acc blk)) st
-  | 0, msg, st, hk => by
-    have hlt : msg.length < 136 := by omega
-    simp only [List.range_one, List.foldl_cons, List.foldl_nil, Nat.mul_zero, Nat.zero_add]
-    rw [absorbByteList_lt_rate msg st 0 (by omega)]
-    simp only [Nat.zero_add]
-    exact congrArg Dsig.Emit.keccakP12 (xorBlockKs_pad_last st msg hlt domain)
-  | k + 1, msg, st, hk => by
-    have hge : 136 ≤ msg.length := by omega
-    dsimp only
-    rw [absorbByteList_full_block msg st hge]
-    have hDropLen : (msg.drop 136).length / 136 = k := by simp; omega
-    have ih := blockSponge_eq_absorb domain k (msg.drop 136)
-      (Dsig.Emit.keccakP12 (xorBlockKs st (fun pos => msg.getD pos 0))) hDropLen
-    dsimp only at ih
-    rw [ih]
-    have hRhs :
-        (List.range (k + 1 + 1)).foldl (fun acc b =>
-          let blk : Nat → UInt8 := fun pos =>
-            let gPos := 136 * b + pos
-            if gPos < msg.length then msg.getD gPos 0
-            else (if gPos == msg.length then domain else 0) ^^^ (if pos == 135 then 0x80 else 0)
-          Dsig.Emit.keccakP12 (xorBlockKs acc blk)) st =
-        (List.range (k + 1)).foldl (fun acc b =>
-          let blk : Nat → UInt8 := fun pos =>
-            let gPos := 136 * (b + 1) + pos
-            if gPos < msg.length then msg.getD gPos 0
-            else (if gPos == msg.length then domain else 0) ^^^ (if pos == 135 then 0x80 else 0)
-          Dsig.Emit.keccakP12 (xorBlockKs acc blk))
-          (Dsig.Emit.keccakP12 (xorBlockKs st (fun pos =>
-            let gPos := 136 * 0 + pos
-            if gPos < msg.length then msg.getD gPos 0
-            else (if gPos == msg.length then domain else 0) ^^^ (if pos == 135 then 0x80 else 0)))) := by
-      rw [List.range_succ_eq_map, List.foldl_cons, List.foldl_map]
-    rw [hRhs]
-    have hX0 : xorBlockKs st (fun pos => msg.getD pos 0) =
-        xorBlockKs st (fun pos =>
-          let gPos := 136 * 0 + pos
-          if gPos < msg.length then msg.getD gPos 0
-          else (if gPos == msg.length then domain else 0) ^^^ (if pos == 135 then 0x80 else 0)) := by
-      apply ks_ext_bit
-      intro n hn
-      have h1 := ksBit_xorBlockKs st (fun pos => msg.getD pos 0) (n / 64) (n % 64) (by omega) (Nat.mod_lt _ (by decide))
-      have h2 := ksBit_xorBlockKs st (fun pos =>
-          let gPos := 136 * 0 + pos
-          if gPos < msg.length then msg.getD gPos 0
-          else (if gPos == msg.length then domain else 0) ^^^ (if pos == 135 then 0x80 else 0))
-          (n / 64) (n % 64) (by omega) (Nat.mod_lt _ (by decide))
-      rw [show 64 * (n / 64) + n % 64 = n by omega] at h1 h2
-      rw [h1, h2]
-      by_cases hl : n / 64 < 17
-      · have hp : 8 * (n / 64) + (n % 64) / 8 < msg.length := by omega
-        simp [hl, hp]
-      · simp [hl]
-    rw [hX0]
-    have hStepEq : ∀ b,
-        (fun pos =>
-          let gPos := 136 * b + pos
-          if gPos < (msg.drop 136).length then (msg.drop 136).getD gPos 0
-          else (if gPos == (msg.drop 136).length then domain else 0) ^^^ (if pos == 135 then 0x80 else 0)) =
-        (fun pos =>
-          let gPos := 136 * (b + 1) + pos
-          if gPos < msg.length then msg.getD gPos 0
-          else (if gPos == msg.length then domain else 0) ^^^ (if pos == 135 then 0x80 else 0)) := by
-      intro b
-      funext pos
-      simp only [List.length_drop]
-      have h1 : (136 * b + pos < msg.length - 136) ↔ (136 * (b + 1) + pos < msg.length) := by omega
-      have h2 : (136 * b + pos == msg.length - 136) = (136 * (b + 1) + pos == msg.length) := by
-        by_cases he : 136 * b + pos = msg.length - 136
-        · have he2 : 136 * (b + 1) + pos = msg.length := by omega
-          rw [beq_iff_eq.mpr he, beq_iff_eq.mpr he2]
-        · have he2 : 136 * (b + 1) + pos ≠ msg.length := by omega
-          rw [beq_eq_false_iff_ne.mpr he, beq_eq_false_iff_ne.mpr he2]
-      by_cases hlt : 136 * (b + 1) + pos < msg.length
-      · simp only [h1.mpr hlt, hlt, ↓reduceIte, List.getD_eq_getElem?_getD, List.getElem?_drop]
-        rw [show 136 + (136 * b + pos) = 136 * (b + 1) + pos by omega]
-      · simp only [mt h1.mp hlt, hlt, ↓reduceIte, h2]
-    have hFoldCong : ∀ {α β : Type} (l : List α) (acc : β) (f g : β → α → β),
-        (∀ acc b, f acc b = g acc b) → l.foldl f acc = l.foldl g acc := by
-      intro α β l
-      induction l with
-      | nil => intro acc f g _; rfl
-      | cons x xs ihL => intro acc f g hfg; simp only [List.foldl_cons, hfg]; exact ihL _ f g hfg
-    apply hFoldCong
-    intro acc b
-    dsimp only
-    rw [hStepEq b]
-
-private theorem squeezeByteList_32_get (st : KeccakState) :
-    ∀ (m pos : Nat), pos + m ≤ 32 →
-      (squeezeByteList m pos st).length = m ∧
-      ∀ j < m, (squeezeByteList m pos st).getD j 0 =
-        ((getLaneKs st ((pos + j) / 8)) >>> ((((pos + j) % 8) * 8).toUInt64)).toUInt8
-  | 0, _, _ => ⟨rfl, fun _ h => absurd h (Nat.not_lt_zero _)⟩
-  | m + 1, pos, hle => by
-    unfold squeezeByteList keccakRate
-    dsimp only
-    have hne : (pos + 1 == 136 && m > 0) = false := by
-      have : (pos + 1 == 136) = false := beq_eq_false_iff_ne.mpr (by omega)
-      simp [this]
-    rw [hne]
-    simp only [Bool.false_eq_true, ↓reduceIte]
-    have ih := squeezeByteList_32_get st m (pos + 1) (by omega)
-    refine ⟨by simp [ih.1], ?_⟩
-    intro j hj
-    cases j with
-    | zero => simp [Nat.add_zero]
-    | succ j' =>
-      simp only [List.getD_cons_succ, show pos + (j' + 1) = pos + 1 + j' by omega]
-      exact ih.2 j' (by omega)
+private theorem turboShake256List_32 (msg : List UInt8) (domain : UInt8) :
+    turboShake256List msg domain 32 =
+      (List.range 32).map (Dsig.Emit.stateByte (blockSponge Dsig.Emit.keccakP12 msg domain)) := by
+  rw [← Dsig.Emit.Duplex.spongeWith_keccakP12]
+  exact spongeWith_32 Dsig.Emit.keccakP12 msg domain
 
 theorem turboShake256List_32_bit (msg : List UInt8) (domain : UInt8) (i : Nat) (hi : i < 32) (k : Nat) (hk : k < 8) :
     ((turboShake256List msg domain 32).getD i 0).toNat.testBit k =
-      ksBit (blockSpongeFinal msg domain) (64 * (i / 8) + 8 * (i % 8) + k) := by
-  unfold turboShake256List
-  dsimp only
-  have hS := blockSponge_eq_absorb domain (msg.length / 136) msg {} rfl
-  dsimp only at hS
-  have hAbs : Dsig.Emit.keccakP12
-      (xorByteKs (xorByteKs (absorbByteList msg {} 0).1 (absorbByteList msg {} 0).2 domain) (keccakRate - 1) 0x80) =
-      blockSpongeFinal msg domain := by
-    simpa [blockSpongeFinal, keccakRate] using hS
-  rw [hAbs]
-  have hSq := (squeezeByteList_32_get (blockSpongeFinal msg domain) 32 0 (by decide)).2 i hi
-  simp only [Nat.zero_add] at hSq
-  rw [hSq]
-  unfold ksBit
-  have hDiv : (64 * (i / 8) + 8 * (i % 8) + k) / 64 = i / 8 := by omega
-  have hMod : (64 * (i / 8) + 8 * (i % 8) + k) % 64 = 8 * (i % 8) + k := by omega
-  rw [hDiv, hMod]
-  let lane := getLaneKs (blockSpongeFinal msg domain) (i / 8)
-  have hShNat : (((i % 8) * 8).toUInt64).toNat = (i % 8) * 8 := by
-    have : (i % 8) * 8 < 2 ^ 64 := by omega
-    simp [Nat.mod_eq_of_lt this]
-  show (lane >>> ((i % 8) * 8).toUInt64).toUInt8.toNat.testBit k = lane.toBitVec.getLsbD (8 * (i % 8) + k)
-  rw [show (lane >>> ((i % 8) * 8).toUInt64).toUInt8.toNat =
-      (lane >>> ((i % 8) * 8).toUInt64).toNat % (2 ^ 8) by rfl]
-  rw [Nat.testBit_mod_two_pow, show decide (k < 8) = true by simp [hk], Bool.true_and]
-  show (lane >>> ((i % 8) * 8).toUInt64).toBitVec.getLsbD k = lane.toBitVec.getLsbD (8 * (i % 8) + k)
-  have hUshr : (lane >>> ((i % 8) * 8).toUInt64).toBitVec = lane.toBitVec >>> ((i % 8) * 8) := by
-    rw [UInt64.toBitVec_shiftRight, BitVec.ushiftRight_eq', BitVec.toNat_umod,
-      show (64 : BitVec 64).toNat = 64 by decide]
-    have hlt : ((i % 8) * 8).toUInt64.toBitVec.toNat = (i % 8) * 8 := hShNat
-    rw [hlt, Nat.mod_eq_of_lt (by omega)]
-  rw [hUshr, BitVec.getLsbD_ushiftRight, Nat.mul_comm]
+      stateBit (blockSponge Dsig.Emit.keccakP12 msg domain) (64 * (i / 8) + 8 * (i % 8) + k) := by
+  rw [turboShake256List_32, List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range hi,
+    Option.map_some, Option.getD_some, Dsig.Emit.stateByte_testBit _ _ _ hk]
+  congr 1
+  omega
 
 theorem turboShake256List_32_length (msg : List UInt8) (domain : UInt8) :
     (turboShake256List msg domain 32).length = 32 := by
-  unfold turboShake256List
-  exact (squeezeByteList_32_get _ 32 0 (by decide)).1
-
-end KeccakBitBridge
+  rw [turboShake256List_32, List.length_map, List.length_range]
 
 /-! ### Z-sliced `kblk` and `kf` PIOP tables, gates, and buses -/
 
@@ -787,7 +110,7 @@ private def preCol (rows : Nat) (name : String) (f : Nat → Nat) : EmitColumn :
   .preprocessedValues name ((List.range rows).map f)
 
 private def zkRc12Bit (r z : Nat) : Nat :=
-  b2n ((zkRc12.getD r 0).toNat.testBit z)
+  b2n ((rc12.getD r 0).toNat.testBit z)
 
 private def zkRhoOf (l : Nat) : Nat :=
   (keccakRho.getD l 0).toNat % 64
@@ -1655,9 +978,9 @@ private theorem kf_perm_sound {d : CanonicalDescriptor} {pub w : TableAssignment
     rcases hKfABool _ hRow l hl with h0 | h1
     · simp only [aBit, hDiv, hMod, h0]; decide
     · simp only [aBit, hDiv, hMod, h1]; decide
-  -- One round soundness on `kf` for any `r < 12`: `oBit r = roundB (aBit r) (zkRc12.getD r 0)`.
+  -- One round soundness on `kf` for any `r < 12`: `oBit r = roundB (aBit r) (rc12.getD r 0)`.
   have hOneRound : ∀ r < 12, ∀ l < 25, ∀ z < 64,
-      w "kf" s!"o{l}" (768 * p + 64 * r + z) = fpOfBool (roundB (aBit r) (zkRc12.getD r 0) (64 * l + z)) := by
+      w "kf" s!"o{l}" (768 * p + 64 * r + z) = fpOfBool (roundB (aBit r) (rc12.getD r 0) (64 * l + z)) := by
     intro r hr
     -- (a) Column parity `c[x][z] = parB (aBit r) x z`
     have hCPar : ∀ x < 5, ∀ z < 64,
@@ -1846,7 +1169,7 @@ private theorem kf_perm_sound {d : CanonicalDescriptor} {pub w : TableAssignment
           rw [← htEq.2.2, hLaneEq, hρEq]
           exact hT (piSrc i) (by unfold piSrc; omega) (rhoSrc (piSrc i) z) (by unfold rhoSrc; omega)
         · dsimp only at hto; exact absurd hto (by decide)
-    -- (f) `chi + iota`: `o[l][z] = roundB (aBit r) (zkRc12.getD r 0) (64 * l + z)`
+    -- (f) `chi + iota`: `o[l][z] = roundB (aBit r) (rc12.getD r 0) (64 * l + z)`
     intro l hl z hz
     let row := 768 * p + 64 * r + z
     have hRowLive : row < zkKfLive := by unfold zkKfLive zkSegMaxPerms at *; omega
@@ -1860,7 +1183,7 @@ private theorem kf_perm_sound {d : CanonicalDescriptor} {pub w : TableAssignment
         (eval_gate_at hKf (hGates _ (mem_zkCommitGates_kfOut0 byteTable byteCol)) hRowLt)
       have hPre := eval_kf_pre (d := d) pub w row hRowLt
       have hRc : evalEmitExpr (evalEmitColAt (d := d) pub w zkKfTable row) (.col "rc") =
-          fpOfBool ((zkRc12.getD r 0).toNat.testBit z) := by
+          fpOfBool ((rc12.getD r 0).toNat.testBit z) := by
         rw [evalEmitExpr, hPre.2.2.2.2.2.2.2.1]
         simp only [hRowLive, ↓reduceIte, zkRc12Bit, row,
           show (768 * p + 64 * r + z) / 64 % 12 = r by omega,
@@ -1972,7 +1295,7 @@ private theorem kf_perm_sound {d : CanonicalDescriptor} {pub w : TableAssignment
       simpa [l, z, show 64 * (n / 64) + n % 64 = n by omega] using hBit.symm
     · exact absurd hto (by decide)
   -- Link `kf_chain`: `aBit (r + 1) = oBit r` for `r + 1 < 12`.
-  have hChain : ∀ r, r + 1 < 12 → ∀ n < 1600, aBit (r + 1) n = roundB (aBit r) (zkRc12.getD r 0) n := by
+  have hChain : ∀ r, r + 1 < 12 → ∀ n < 1600, aBit (r + 1) n = roundB (aBit r) (rc12.getD r 0) n := by
     intro r hr n hn
     let l := n / 64; let z := n % 64
     have hl : l < 25 := by omega
@@ -2021,15 +1344,15 @@ private theorem kf_perm_sound {d : CanonicalDescriptor} {pub w : TableAssignment
       subst hρEq
       have hPack : evalEmitExpr (evalEmitColAt (d := d) pub w zkKfTable (768 * p + 64 * r + z))
           (packCols (fun j => s!"o{j}") 25) =
-          Fp61.ofNat (bitsNatSum (fun j => roundB (aBit r) (zkRc12.getD r 0) (64 * j + z)) 25) :=
+          Fp61.ofNat (bitsNatSum (fun j => roundB (aBit r) (rc12.getD r 0) (64 * j + z)) 25) :=
         eval_packCols _ _ 25 _ (fun j hj => by
           rw [hWρ.2.2.2.2.2.2.2.2 j hj]; exact hOneRound r (by omega) j hj z hz)
       rw [hPack] at htEq
       have hBit := bitsNatSum_inj (by decide) htEq.2 l hl
       simpa [l, z, show 64 * (n / 64) + n % 64 = n by omega] using hBit.symm
     · exact absurd hto (by decide)
-  -- Link `kblk_out`: `outBits = roundB (aBit 11) (zkRc12.getD 11 0)`.
-  have hOut11 : ∀ n < 1600, outBits n = roundB (aBit 11) (zkRc12.getD 11 0) n := by
+  -- Link `kblk_out`: `outBits = roundB (aBit 11) (rc12.getD 11 0)`.
+  have hOut11 : ∀ n < 1600, outBits n = roundB (aBit 11) (rc12.getD 11 0) n := by
     intro n hn
     let l := n / 64; let z := n % 64
     have hl : l < 25 := by omega
@@ -2078,7 +1401,7 @@ private theorem kf_perm_sound {d : CanonicalDescriptor} {pub w : TableAssignment
       subst hρEq
       have hPack : evalEmitExpr (evalEmitColAt (d := d) pub w zkKfTable (768 * p + 64 * 11 + z))
           (packCols (fun j => s!"o{j}") 25) =
-          Fp61.ofNat (bitsNatSum (fun j => roundB (aBit 11) (zkRc12.getD 11 0) (64 * j + z)) 25) :=
+          Fp61.ofNat (bitsNatSum (fun j => roundB (aBit 11) (rc12.getD 11 0) (64 * j + z)) 25) :=
         eval_packCols _ _ 25 _ (fun j hj => by
           rw [hWρ.2.2.2.2.2.2.2.2 j hj]; exact hOneRound 11 (by decide) j hj z hz)
       rw [hPack] at htEq
@@ -2089,7 +1412,7 @@ private theorem kf_perm_sound {d : CanonicalDescriptor} {pub w : TableAssignment
   refine ⟨hInOutBool, ?_⟩
   have hStep : ∀ (r : Nat) (hr : r + 1 < 12) (f : Nat → Bool),
       (∀ m < 1600, aBit r m = f m) →
-      ∀ m < 1600, aBit (r + 1) m = roundB f (zkRc12.getD r 0) m := fun r hr f hf m hm =>
+      ∀ m < 1600, aBit (r + 1) m = roundB f (rc12.getD r 0) m := fun r hr f hf m hm =>
     (hChain r hr m hm).trans (roundB_congr hf _ m hm)
   have r1 := hStep 0 (by decide) _ hRound0
   have r2 := hStep 1 (by decide) _ r1
@@ -2103,10 +1426,10 @@ private theorem kf_perm_sound {d : CanonicalDescriptor} {pub w : TableAssignment
   have r10 := hStep 9 (by decide) _ r9
   have r11 := hStep 10 (by decide) _ r10
   intro n hn
-  have hFin := (hOut11 n hn).trans (roundB_congr r11 (zkRc12.getD 11 0) n hn)
+  have hFin := (hOut11 n hn).trans (roundB_congr r11 (rc12.getD 11 0) n hn)
   unfold keccakP12Bits
-  simp only [zkRc12, List.foldl_cons, List.foldl_nil]
-  simp only [zkRc12, List.getD_cons_zero, List.getD_cons_succ] at hFin
+  simp only [rc12, List.foldl_cons, List.foldl_nil]
+  simp only [rc12, List.getD_cons_zero, List.getD_cons_succ] at hFin
   exact hFin
 
 /-- Generic in-circuit `TurboSHAKE256` segment commitment soundness: if a descriptor satisfies
@@ -2312,11 +1635,11 @@ theorem zkSegmentBinding_sound
         rw [hBlkEq]; rfl
   -- 4. Block-by-block sponge state induction across `b = 0 .. zkSegNumBlocks sp.len - 1`.
   let spongeAt (m : Nat) : KeccakState :=
-    (List.range m).foldl (fun st b => Dsig.Emit.keccakP12 (xorBlockKs st (blockByte b))) {}
+    (List.range m).foldl (fun st b => Dsig.Emit.keccakP12 (xorRate st (blockByte b))) {}
   have hBlockInd : ∀ m, 1 ≤ m → m ≤ zkSegNumBlocks sp.len →
       ∀ n < 1600,
         w "kblk" s!"out_{n / 64}" (64 * (sp.blk0 + (m - 1)) + n % 64) =
-          fpOfBool (ksBit (spongeAt m) n) := by
+          fpOfBool (stateBit (spongeAt m) n) := by
     intro m hm1 hm2
     induction m with
     | zero => omega
@@ -2325,7 +1648,7 @@ theorem zkSegmentBinding_sound
       have hb : m < zkSegNumBlocks sp.len := by omega
       have hPermLt : sp.blk0 + m < zkSegMaxPerms := by have := hLay.in_perm; omega
       have hPrevEq : ∀ l < 25, ∀ z < 64,
-          w "kblk" s!"prev_{l}" (64 * (sp.blk0 + m) + z) = fpOfBool (ksBit (spongeAt m) (64 * l + z)) := by
+          w "kblk" s!"prev_{l}" (64 * (sp.blk0 + m) + z) = fpOfBool (stateBit (spongeAt m) (64 * l + z)) := by
         cases m with
         | zero =>
           intro l hl z hz
@@ -2337,8 +1660,8 @@ theorem zkSegmentBinding_sound
           simp only [evalEmitExpr, evalEmitMul, LawfulCommRing.mul_one, hK.2.2.1,
             hK.2.2.2.2.2.2.2.2.2.2.1 l hl] at hE
           rw [hLay.first_blk_on z hz, fp61_one_mul] at hE
-          have hZeroKs : ksBit (spongeAt 0) (64 * l + z) = false := by
-            simp only [spongeAt, List.range_zero, List.foldl_nil, ksBit,
+          have hZeroKs : stateBit (spongeAt 0) (64 * l + z) = false := by
+            simp only [spongeAt, List.range_zero, List.foldl_nil, stateBit,
               show (64 * l + z) / 64 = l by omega]
             match l, hl with
             | 0, _ | 1, _ | 2, _ | 3, _ | 4, _ | 5, _ | 6, _ | 7, _ | 8, _
@@ -2388,7 +1711,7 @@ theorem zkSegmentBinding_sound
             subst hρEq
             have hPack : evalEmitExpr (evalEmitColAt (d := d) pub w zkKblkTable (64 * (sp.blk0 + m') + z))
                 (packCols (fun j => s!"out_{j}") 25) =
-                Fp61.ofNat (bitsNatSum (fun j => ksBit (spongeAt (m' + 1)) (64 * j + z)) 25) :=
+                Fp61.ofNat (bitsNatSum (fun j => stateBit (spongeAt (m' + 1)) (64 * j + z)) 25) :=
               eval_packCols _ _ 25 _ (fun j hj => by
                 rw [hKρ.2.2.2.2.2.2.2.2.2.2.2.2.2 j hj]
                 have ho := hPrevOut (64 * j + z) (by omega)
@@ -2403,14 +1726,14 @@ theorem zkSegmentBinding_sound
       have hInMatch : ∀ n < 1600,
           decide (w "kblk" (if n / 64 < 17 then s!"in_{n / 64}" else s!"prev_{n / 64}")
             (64 * (sp.blk0 + m) + n % 64) = Fp61.ofNat 1) =
-          ksBit (xorBlockKs (spongeAt m) (blockByte m)) n := by
+          stateBit (xorRate (spongeAt m) (blockByte m)) n := by
         intro n hn
         let l := n / 64; let z := n % 64
         have hl : l < 25 := by omega
         have hz : z < 64 := Nat.mod_lt _ (by decide)
         have hRowLt : 64 * (sp.blk0 + m) + z < zkKblkRows := by
           unfold zkKblkRows zkKblkLogRows zkSegMaxPerms at *; omega
-        have hXorKs := ksBit_xorBlockKs (spongeAt m) (blockByte m) l z hl hz
+        have hXorKs := stateBit_xorRate (spongeAt m) (blockByte m) l z hl hz
         rw [show 64 * l + z = n by omega] at hXorKs
         rw [hXorKs]
         apply fpOfBool_inj
@@ -2438,26 +1761,18 @@ theorem zkSegmentBinding_sound
       have hOutW := (hInOutB (n / 64) (by omega) (n % 64) (Nat.mod_lt _ (by decide))).2
       rw [show 64 * (n / 64) + n % 64 = n by omega] at hOutW
       rw [hOutW, hPermEq n hn]
-      have hStepP : spongeAt (m + 1) = Dsig.Emit.keccakP12 (xorBlockKs (spongeAt m) (blockByte m)) := by
+      have hStepP : spongeAt (m + 1) = Dsig.Emit.keccakP12 (xorRate (spongeAt m) (blockByte m)) := by
         simp [spongeAt, List.range_succ, List.foldl_append]
-      rw [hStepP, ksBit_keccakP12 _ n hn]
-      have hP12Cong : ∀ (rcs : List UInt64) (f g : Nat → Bool), (∀ j < 1600, f j = g j) →
-          ∀ j < 1600, rcs.foldl (fun acc rc => roundB acc rc) f j = rcs.foldl (fun acc rc => roundB acc rc) g j := by
-        intro rcs
-        induction rcs with
-        | nil => intro f g hfg j hj; exact hfg j hj
-        | cons rc rest ihR =>
-          intro f g hfg j hj
-          exact ihR _ _ (fun m hm => roundB_congr hfg rc m hm) j hj
-      unfold keccakP12Bits
-      rw [hP12Cong zkRc12 _ _ hInMatch n hn]
+      rw [hStepP, stateBit_keccakP12 _ n hn]
+      exact congrArg fpOfBool (keccakP12Bits_congr hInMatch n hn)
   -- 5. Final block `commit_0..3`: every bit of `out_0..3` equals `commit`, hence `zkSegmentCommit = commit`!
   have hNumPos : 1 ≤ zkSegNumBlocks sp.len := Nat.succ_le_succ (Nat.zero_le _)
-  have hFinSponge : spongeAt (zkSegNumBlocks sp.len) = blockSpongeFinal msg zkCallTreeDomain := by
+  have hFinSponge : spongeAt (zkSegNumBlocks sp.len) = blockSponge Dsig.Emit.keccakP12 msg zkCallTreeDomain := by
     have hLenEq : zkSegNumBlocks sp.len = msg.length / 136 + 1 := by
       unfold zkSegNumBlocks zkSegRate; rw [hMsgLen]
-    unfold spongeAt blockSpongeFinal
-    rw [hLenEq]
+    unfold blockSponge
+    rw [← hLenEq]
+    rfl
   have hFinOut := hBlockInd (zkSegNumBlocks sp.len) hNumPos (Nat.le_refl _)
   rw [hFinSponge] at hFinOut
   have hLastRow : ∀ z < 64, 64 * (sp.blk0 + (zkSegNumBlocks sp.len - 1)) + z =
@@ -3195,7 +2510,7 @@ def callTreeKatLines : List String :=
 end Dsig.CallTree
 
 #assert_std_axioms
-  Dsig.CallTree.ksBit_keccakP12
+  Dsig.Emit.stateBit_keccakP12
   Dsig.CallTree.turboShake256List_32_bit
   Dsig.CallTree.zkSegmentBinding_sound
   Dsig.CallTree.callTreeJson_sound
