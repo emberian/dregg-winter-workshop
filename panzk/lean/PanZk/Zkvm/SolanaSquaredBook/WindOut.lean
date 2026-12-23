@@ -147,7 +147,7 @@ saw `p` (`bridge.rs`'s `escape`). A treasury's updates go on from the count in i
 inductive Takes {M : Type} (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) : List Dg → Nat → Option (Seen M) → Dg → Nat → Prop where
   | itself (k x m a b c : Dg) (paid : Nat) (sol : m.a = 1#64 ∨ m.a = 2#64 ∨ m.a = 3#64) :
       Takes H Q N vault [k, x, m, a, b, c] paid none k (lamportsOf [k, x, m, a, b, c])
-  | oneTime (k x m fl cm pt to : Dg) (paid : Nat) (ps : List (Dg × Dg)) (path : List Dg) (tag : Keyed m)
+  | oneTime (k x m fl cm pt to : Dg) (paid : Nat) (ps : Sig) (path : List Dg) (tag : Keyed m)
       (sig : SigOk H Q x lastKey (consentFor H vault k to) ps path) :
       Takes H Q N vault [k, x, m, fl, cm, pt] paid (some (.oneTime ps path)) to (lamportsOf [k, x, m, fl, cm, pt])
   | signer (k m fl cm pt to : Dg) (paid : Nat) (pk : Digest) (tag : Keyed m) (made : N.made (.signer pk) = true)

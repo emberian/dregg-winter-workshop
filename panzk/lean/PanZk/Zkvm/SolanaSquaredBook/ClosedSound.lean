@@ -189,7 +189,7 @@ theorem closed_settles [Nonempty E] (bc : BookCfg H Q cfg) {pre inst post : Dg} 
   exact ⟨acts, s', run, g', w', r', e', by rw [len]; exact n0, by rw [ex, e0]⟩
 
 /-- What shows a transaction or a leg to `closedBackend`: an order, or a one-time signature. -/
-abbrev Seal := Order ⊕ (List (Dg × Dg) × List Dg)
+abbrev Seal := Order ⊕ (Sig × List Dg)
 
 open Classical in
 /-- **The verifiers a closed proof stands for**: an order that ran, of a message for this instance that the queue carried; and one-time signatures. No other
@@ -325,7 +325,7 @@ theorem closed_settles_on_l1 (bc : BookCfg H Q cfg) {pre inst post : Dg} {n : Wo
       rootOf H s' = post ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map (fun e => (native, e.n.toNat)) ∧
       ∀ before x after, acts = before ++ .exec x :: after → x.writes ≠ [] →
         ∃ m t, applyAll cfg (closedBackend H Q P inst) s before = some m ∧ RanAt H P cfg inst m x t := by
-  haveI : Nonempty Seal := ⟨.inr ([], [])⟩
+  haveI : Nonempty Seal := ⟨.inr (default, [])⟩
   refine (closed_settles bc (closedBackend_sigs inst) (closedBackend_orders inst) hd he h g w ri e nd).imp id ?_
   rintro ⟨acts, s', run, _, _, _, e', len, ex⟩
   exact ⟨acts, s', run, e', len, ex, closed_batch_is_orders bc run⟩

@@ -9,12 +9,14 @@ import PanZk.Zkvm.SolanaSquaredBook.MempoolLive
 import PanZk.Zkvm.SolanaSquaredBook.SettlerPay
 import PanZk.Zkvm.SolanaSquaredBook.OrderFill
 import PanZk.Zkvm.SolanaSquaredBook.Pays
+import PanZk.Zkvm.SolanaSquaredBook.Signature
 
 /-!
 # `solanaSquaredStepBook`: a batch of the SolanaSquared kernel as one proof
 
 * `Commit`: the commitment of an `L2State` the book opens: hash chains and trees whose collisions can be written down.
 * `Wires`, `Program`: the book's eighteen regions, and the relation `Run` they compute.
+* `Signature`: a one-time key signs once. A second signature under it shows a value whose steps reach one the first showed.
 * `Rules`, `RulesAccount`, `Regions*`: every region meets its contract.
 * `Accounts`, `Meaning`, `Refine`, `RefineExec`: a `Run` is `applyAll` of some actions of the kernel.
 * `Sound`: what an accepted proof says, for one batch, with the claims it leaves discharged, and for a recursion over batches.
