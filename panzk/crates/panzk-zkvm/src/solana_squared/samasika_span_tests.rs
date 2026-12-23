@@ -1,17 +1,77 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Spans the program must take, and blocks it must not.
 use super::*;
+use crate::solana_squared::samasika_keys::Kept;
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 const PLACES: [u32; 5] = [0, 1, 77, 0x8_0000, 0xf_ffff];
 const STAKES: [u64; 5] = [400_000_002_800, 250_000_001_750, 200_000_001_400, 100_000_000_700, 50_000_000_350];
 const SEED: Root = [9, 8, 7, 6];
 
-fn secret(i: usize) -> Secret {
-    Secret::new([i as u8 + 1; 32])
+/// What producer `i` keeps of its key, with nothing erased.
+fn kept(i: usize) -> Kept {
+    Kept::new(KEY_DEPTH as u32, [i as u64 + 1; 4]).expect("a key of 2^26 places")
 }
 
-/// Who leads the first slot somebody wins at or after each of `from`: found from the secrets alone, as a producer looks ahead in
+/// A key with leaves for a few slots and none elsewhere: an empty place is zero. All `2^26` leaves of a key take two core-hours
+/// to make, so the spans here are of keys that can lead only the slots they are made for. The seeds are a whole key's, and are
+/// erased as a whole key's are.
+#[derive(Clone)]
+struct FewSlots {
+    kept: Kept,
+    period: u64,
+    /// The nodes of a level that are not empty, from the leaves up, and what an empty one is there.
+    levels: Vec<(BTreeMap<u64, Root>, Root)>,
+}
+
+impl FewSlots {
+    /// The key that can lead in `slots`, which are of one span of epochs, and in no other.
+    fn over(p: &Params, kept: Kept, slots: impl IntoIterator<Item = u64>) -> Option<Self> {
+        let mut leaves = BTreeMap::new();
+        let mut period = None;
+        for slot in slots {
+            if *period.get_or_insert(key_period(p.epoch_of(slot))) != key_period(p.epoch_of(slot)) {
+                return None;
+            }
+            leaves.insert(place_of(p, slot), kept.seed_of(place_of(p, slot))?.leaf());
+        }
+        let mut levels = vec![(leaves, ZERO)];
+        for l in 0..KEY_DEPTH {
+            let (nodes, none): &(BTreeMap<u64, Root>, Root) = &levels[l];
+            let at = |i: u64| nodes.get(&i).copied().unwrap_or(*none);
+            let up = nodes.keys().map(|i| (i / 2, h(at(i & !1), at(i | 1)))).collect();
+            let none = h(*none, *none);
+            levels.push((up, none));
+        }
+        Some(FewSlots { kept, period: period?, levels })
+    }
+}
+
+impl SlotKey for FewSlots {
+    fn period(&self) -> u64 {
+        self.period
+    }
+
+    fn root(&self) -> Root {
+        let (top, none) = self.levels.last().expect("a level");
+        top.get(&0).copied().unwrap_or(*none)
+    }
+
+    fn rho(&self, place: u64) -> Option<Root> {
+        self.levels[0].0.contains_key(&place).then(|| self.kept.seed_of(place)).flatten().map(|s| s.rho())
+    }
+
+    fn take(&mut self, place: u64) -> io::Result<Option<(SlotSeed, Vec<Root>)>> {
+        if !self.levels[0].0.contains_key(&place) {
+            return Ok(None);
+        }
+        let siblings = self.levels[..KEY_DEPTH].iter().enumerate().map(|(l, (nodes, none))| nodes.get(&(place >> l ^ 1)).copied().unwrap_or(*none)).collect();
+        Ok(self.kept.take(place).map(|seed| (seed, siblings)))
+    }
+}
+
+/// Who leads the first slot somebody wins at or after each of `from`: found from the seeds alone, as a producer looks ahead in
 /// their own slots before the keys' trees exist.
 fn schedule(from: &[u64]) -> Vec<(usize, u64)> {
     let total = STAKES.iter().sum();
@@ -21,7 +81,10 @@ fn schedule(from: &[u64]) -> Vec<(usize, u64)> {
             let (i, slot, vrf_out) = (f.max(s.global_slot + 1)..)
                 .find_map(|slot| {
                     let seed = s.drawn_with(&SSQ, slot).0;
-                    (0..5).find_map(|i| Some((i, slot, secret(i).output(&seed, slot))).filter(|w| threshold_check(&w.2, STAKES[i], total)))
+                    (0..5).find_map(|i| {
+                        let rho = kept(i).seed_of(place_of(&SSQ, slot)).expect("a place of the key").rho();
+                        Some((i, slot, output(&rho, &seed, slot))).filter(|w| threshold_check(&w.2, STAKES[i], total))
+                    })
                 })
                 .expect("somebody wins");
             s = s.step(&SSQ, &Block { slot, vrf_out, parent_hash: ZERO, parent_stakes: ZERO }).expect("a later slot");
@@ -31,30 +94,31 @@ fn schedule(from: &[u64]) -> Vec<(usize, u64)> {
 }
 
 struct World {
-    keys: Vec<SlotKeys>,
+    keys: Vec<FewSlots>,
     table: StakeTable,
     genesis: Header,
 }
 
 /// Five producers of unequal stake whose keys have leaves for the slots of `sched` they lead, and for one slot nobody leads.
 fn world(sched: &[(usize, u64)]) -> World {
-    let keys: Vec<SlotKeys> = (0..5)
-        .map(|i| SlotKeys::over(&SSQ, &secret(i), sched.iter().filter(|s| s.0 == i).map(|s| s.1).chain([0])).expect("slots of one span of epochs"))
+    let keys: Vec<FewSlots> = (0..5)
+        .map(|i| FewSlots::over(&SSQ, kept(i), sched.iter().filter(|s| s.0 == i).map(|s| s.1).chain([0])).expect("slots of one span of epochs"))
         .collect();
     let mut table = StakeTable::default();
-    (0..5).for_each(|i| table.set(PLACES[i], keys[i].public(), STAKES[i]));
+    (0..5).for_each(|i| table.set(PLACES[i], public(&keys[i]), STAKES[i]));
     let genesis = Header { summary: Summary::genesis(&SSQ, SEED, table.commitment(), [1, 2, 3, 4]), ledger: [5; 4] };
     World { keys, table, genesis }
 }
 
-/// The blocks of `sched` after the world's genesis, each sealed by its leader.
+/// The blocks of `sched` after the world's genesis, each sealed by its leader, from keys as the world has them.
 fn chain(w: &World, sched: &[(usize, u64)]) -> Vec<(Header, Seal)> {
+    let mut keys = w.keys.clone();
     let mut at = w.genesis;
     sched
         .iter()
         .enumerate()
         .map(|(k, &(i, slot))| {
-            let l = lead(&SSQ, &w.keys[i], &w.table, PLACES[i], &at.summary, slot).expect("the leader of the schedule leads");
+            let l = lead(&SSQ, &mut keys[i], &w.table, PLACES[i], &at.summary, slot).expect("a key in memory").expect("the leader of the schedule leads");
             let (next, seal) = l.seal(&SSQ, &at, [k as u64 + 6; 4], w.table.commitment()).expect("a block after its parent");
             at = next;
             (next, seal)
@@ -154,7 +218,24 @@ fn a_changed_block_is_refused() {
     assert!(seal.verify(&w.genesis, &Header { ledger: [77; 4], ..*next }).is_err());
     // A slot the producer has no leaf for is not led, whatever its output.
     let decoy = schedule(&[40]);
-    assert!(lead(&SSQ, &w.keys[decoy[0].0], &w.table, PLACES[decoy[0].0], &w.genesis.summary, decoy[0].1).is_none());
+    assert!(lead(&SSQ, &mut w.keys[decoy[0].0].clone(), &w.table, PLACES[decoy[0].0], &w.genesis.summary, decoy[0].1).unwrap().is_none());
+}
+
+/// A key leads a slot once, and after it no slot behind it: the seeds are gone from what the key keeps.
+#[test]
+fn a_slot_is_led_once() {
+    let sched = schedule(&[5, 60]);
+    let w = world(&sched);
+    let (i, slot) = sched[1];
+    let mut key = w.keys[i].clone();
+    let before = key.rho(place_of(&SSQ, 0));
+    let first = lead(&SSQ, &mut key, &w.table, PLACES[i], &w.genesis.summary, slot).unwrap().expect("the slot is won");
+    assert!(before.is_some() && key.rho(place_of(&SSQ, 0)).is_none() && key.rho(place_of(&SSQ, slot)).is_none());
+    assert!(lead(&SSQ, &mut key, &w.table, PLACES[i], &w.genesis.summary, slot).unwrap().is_none());
+    // The one block the slot's seed seals is the leader's, and the key as it was still leads the slot.
+    let (next, seal) = first.seal(&SSQ, &w.genesis, [6; 4], w.table.commitment()).unwrap();
+    assert_eq!(seal.verify(&w.genesis, &next).unwrap().tape, tape(&w.genesis, &[(next, seal.clone())]));
+    assert!(lead(&SSQ, &mut w.keys[i].clone(), &w.table, PLACES[i], &w.genesis.summary, slot).unwrap().is_some());
 }
 
 /// A span is one proof, whatever its length: its reader holds the two headers and the tape. `SSQ_SPAN_BLOCKS` lists the lengths.

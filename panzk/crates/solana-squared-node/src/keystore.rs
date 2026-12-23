@@ -6,7 +6,8 @@
 //! * `<name>.key`: the seeds still kept, as the two records of a [`Store`] at fixed places of one private file. A record is
 //!   written whole over the older one and made durable before the other is touched, so the file never holds a seed once the call
 //!   that erased it has returned. One process has the file at a time.
-//! * `<name>.tree`: the digests of the chunks of the key's tree, written when the key is made. Nothing in it is secret.
+//! * `<name>.tree`: which span of epochs the key is for and the digests of the chunks of its tree, written when the key is made.
+//!   Nothing in it is secret.
 //! * `<name>.chunk`: the leaves of the chunk the clock is in, written before the first place of the chunk is erased: the places
 //!   after an erased one still need its leaf as a sibling, and it cannot be made again.
 //!
@@ -21,6 +22,7 @@ use std::io;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
+use panzk_zkvm::solana_squared::samasika::span::SlotKey;
 use panzk_zkvm::solana_squared::samasika_keys::{Disk, Kept, KeyTree, RECORD, SlotSeed, Store};
 use panzk_zkvm::solana_squared::step::Root;
 
@@ -94,6 +96,7 @@ fn bytes_of(roots: &[Root]) -> Vec<u8> {
 pub struct ProducerKey {
     store: Store<FileDisk>,
     tree: KeyTree,
+    period: u64,
     chunk_file: PathBuf,
 }
 
@@ -102,9 +105,9 @@ impl ProducerKey {
         ["key", "tree", "chunk"].map(|ext| dir.join(format!("{name}.{ext}")))
     }
 
-    /// Make a key of `2^depth` places, in chunks of `2^chunk`, from a uniform seed: every leaf of its tree is made here, on all
-    /// the cores there are. Fails when `dir` has a key of that name.
-    pub fn create(dir: &Path, name: &str, depth: u32, chunk: u32, seed: Root) -> io::Result<Self> {
+    /// Make a key of `2^depth` places for the span of epochs `period`, in chunks of `2^chunk`, from a uniform seed: every leaf of
+    /// its tree is made here, on all the cores there are. Fails when `dir` has a key of that name.
+    pub fn create(dir: &Path, name: &str, depth: u32, chunk: u32, period: u64, seed: Root) -> io::Result<Self> {
         let [key_file, tree_file, chunk_file] = Self::paths(dir, name);
         let kept = Kept::new(depth, seed).filter(|_| chunk <= depth).ok_or_else(|| refused("a key of no such size"))?;
         let disk = FileDisk::create(&key_file)?;
@@ -120,9 +123,9 @@ impl ProducerKey {
                 });
             }
         });
-        replace(&tree_file, &[&depth.to_le_bytes()[..], &chunk.to_le_bytes(), &bytes_of(&digests)].concat())?;
+        replace(&tree_file, &[&depth.to_le_bytes()[..], &chunk.to_le_bytes(), &period.to_le_bytes(), &bytes_of(&digests)].concat())?;
         let tree = KeyTree::from_chunks(depth, chunk, digests).ok_or_else(|| refused("a key of no such size"))?;
-        Ok(ProducerKey { store: Store::create(disk, kept)?, tree, chunk_file })
+        Ok(ProducerKey { store: Store::create(disk, kept)?, tree, period, chunk_file })
     }
 
     /// The key of that name in `dir`, as its last erasure left it.
@@ -130,8 +133,9 @@ impl ProducerKey {
         let [key_file, tree_file, chunk_file] = Self::paths(dir, name);
         let store = Store::open(FileDisk::open(&key_file)?)?;
         let raw = fs::read(&tree_file)?;
-        let (head, digests) = raw.split_at_checked(8).ok_or_else(|| refused("the key's tree is cut short"))?;
-        let (depth, chunk) = (u32::from_le_bytes(head[..4].try_into().expect("4 bytes")), u32::from_le_bytes(head[4..].try_into().expect("4 bytes")));
+        let (head, digests) = raw.split_at_checked(16).ok_or_else(|| refused("the key's tree is cut short"))?;
+        let (depth, chunk) = (u32::from_le_bytes(head[..4].try_into().expect("4 bytes")), u32::from_le_bytes(head[4..8].try_into().expect("4 bytes")));
+        let period = u64::from_le_bytes(head[8..].try_into().expect("8 bytes"));
         let mut tree: KeyTree = roots_of(digests).and_then(|d| KeyTree::from_chunks(depth, chunk, d)).filter(|_| depth == store.kept().depth()).ok_or_else(|| refused("the tree is not this key's"))?;
         if let Ok(raw) = fs::read(&chunk_file) {
             let held = raw.split_at_checked(8).and_then(|(i, l)| Some((u64::from_le_bytes(i.try_into().ok()?), roots_of(l)?)));
@@ -148,7 +152,7 @@ impl ProducerKey {
         if next & ((1 << chunk) - 1) != 0 && tree.held() != Some(next >> chunk) {
             return Err(refused("the leaves of the clock's chunk are lost: the key leads again from the next chunk"));
         }
-        Ok(ProducerKey { store, tree, chunk_file })
+        Ok(ProducerKey { store, tree, period, chunk_file })
     }
 
     /// What the stake table commits of the key, under the tag of its span of epochs.
@@ -203,6 +207,24 @@ impl ProducerKey {
     }
 }
 
+impl SlotKey for ProducerKey {
+    fn period(&self) -> u64 {
+        self.period
+    }
+
+    fn root(&self) -> Root {
+        ProducerKey::root(self)
+    }
+
+    fn rho(&self, place: u64) -> Option<Root> {
+        ProducerKey::rho(self, place)
+    }
+
+    fn take(&mut self, place: u64) -> io::Result<Option<(SlotSeed, Vec<Root>)>> {
+        ProducerKey::take(self, place)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,16 +242,16 @@ mod tests {
     #[test]
     fn a_key_outlives_its_process() {
         let dir = tempfile::tempdir().unwrap();
-        let mut key = ProducerKey::create(dir.path(), "p0", 8, 3, SEED).unwrap();
+        let mut key = ProducerKey::create(dir.path(), "p0", 8, 3, 0, SEED).unwrap();
         let root = key.root();
-        assert!(ProducerKey::create(dir.path(), "p0", 8, 3, SEED).is_err());
+        assert!(ProducerKey::create(dir.path(), "p0", 8, 3, 0, SEED).is_err());
         assert!(ProducerKey::open(dir.path(), "p0").is_err(), "one process has a key");
         assert!(opens(&mut key, 0) && opens(&mut key, 3) && opens(&mut key, 9) && key.next() == 10);
         assert!(key.take(9).unwrap().is_none() && key.take(256).unwrap().is_none() && key.rho(9).is_none() && key.rho(10).is_some());
         drop(key);
 
         let mut key = ProducerKey::open(dir.path(), "p0").unwrap();
-        assert!(key.root() == root && key.next() == 10 && key.take(9).unwrap().is_none());
+        assert!(key.root() == root && key.next() == 10 && key.take(9).unwrap().is_none() && SlotKey::period(&key) == 0);
         // The chunk of place 10 was held before place 9 was erased: its leaves come from the disk.
         assert!(opens(&mut key, 10));
         // A slot that is over in the middle of a later chunk, and the places after it in that chunk.
@@ -249,7 +271,7 @@ mod tests {
     fn the_file_forgets() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("p1.key");
-        let mut key = ProducerKey::create(dir.path(), "p1", 8, 3, SEED).unwrap();
+        let mut key = ProducerKey::create(dir.path(), "p1", 8, 3, 0, SEED).unwrap();
         let seeds = |n: u64| -> Vec<Vec<u8>> {
             let mut k = Kept::<Turbo>::new(8, SEED).unwrap();
             k.advance(n);
@@ -267,7 +289,7 @@ mod tests {
         // Another key's tree, or a chunk of another key's leaves, is refused.
         drop(key);
         let other = tempfile::tempdir().unwrap();
-        drop(ProducerKey::create(other.path(), "p1", 8, 3, [9, 9, 9, 9]).unwrap());
+        drop(ProducerKey::create(other.path(), "p1", 8, 3, 0, [9, 9, 9, 9]).unwrap());
         fs::copy(other.path().join("p1.tree"), dir.path().join("p1.tree")).unwrap();
         assert!(ProducerKey::open(dir.path(), "p1").is_err());
     }
