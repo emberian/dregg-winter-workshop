@@ -110,6 +110,67 @@ pub fn keccak_f_batch(states: &mut [State]) {
     permute_batch::<24>(states);
 }
 
+/// The first four words of the Keccak-256 state of each of up to eight messages, which lie one after another in `padded`, each of `size`
+/// bytes, a multiple of the rate, its padding in it: eight digests, as little-endian words.
+///
+/// With AVX-512 the eight states stay a lane each from a message's first block to its last, where [`keccak_f_batch`] would turn them to
+/// lanes and back at every block.
+pub fn keccak256_padded_batch(padded: &[u8], size: usize) -> [[u64; 4]; 8] {
+    const RATE: usize = 136;
+    let n = padded.len() / size;
+    assert!(size > 0 && size.is_multiple_of(RATE) && padded.len() == n * size && n <= 8, "up to eight messages of whole blocks");
+    #[cfg(target_arch = "x86_64")]
+    if n == 8 && matches!(backend(), KeccakBackend::Avx512x8) {
+        super::count_permutations(24, (8 * size / RATE) as u64);
+        // SAFETY: AVX-512F was detected by `backend`, and `padded` holds eight messages of `size` bytes.
+        return unsafe { keccak256_padded_x8_avx512(padded.as_ptr(), size) };
+    }
+    let mut states = [[0u64; 25]; 8];
+    let states = &mut states[..n];
+    for block in (0..size).step_by(RATE) {
+        for (state, m) in states.iter_mut().zip(padded.chunks_exact(size)) {
+            for (word, bytes) in state.iter_mut().zip(m[block..block + RATE].as_chunks::<8>().0) {
+                *word ^= u64::from_le_bytes(*bytes);
+            }
+        }
+        keccak_f_batch(states);
+    }
+    let mut out = [[0; 4]; 8];
+    for (out, state) in out.iter_mut().zip(states) {
+        out.copy_from_slice(&state[..4]);
+    }
+    out
+}
+
+/// # Safety
+/// The processor has AVX-512F; `padded` is eight messages of `size` bytes, a multiple of 136.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn keccak256_padded_x8_avx512(padded: *const u8, size: usize) -> [[u64; 4]; 8] {
+    use core::arch::x86_64::*;
+    let mut a = [_mm512_setzero_si512(); 25];
+    for block in (0..size).step_by(136) {
+        let at = |k: usize, word: usize| padded.wrapping_add(k * size + block + 8 * word);
+        for part in 0..2 {
+            // SAFETY: words 0 to 15 of a block, eight at a time, are inside message `k`.
+            let rows = core::array::from_fn(|k| unsafe { _mm512_loadu_si512(at(k, 8 * part).cast()) });
+            for (i, w) in transpose8x8_u64_avx512(rows).into_iter().enumerate() {
+                a[8 * part + i] = _mm512_xor_si512(a[8 * part + i], w);
+            }
+        }
+        // SAFETY: word 16 is the block's last.
+        let last: [i64; 8] = core::array::from_fn(|k| unsafe { at(k, 16).cast::<i64>().read_unaligned() });
+        a[16] = _mm512_xor_si512(a[16], _mm512_set_epi64(last[7], last[6], last[5], last[4], last[3], last[2], last[1], last[0]));
+        keccak_p_x8_avx512_core::<24>(&mut a);
+    }
+    let mut words = [[0u64; 8]; 4];
+    for (to, w) in words.iter_mut().zip(a) {
+        // SAFETY: `to` is 64 writable bytes.
+        unsafe { _mm512_storeu_si512(to.as_mut_ptr().cast(), w) };
+    }
+    core::array::from_fn(|k| core::array::from_fn(|i| words[i][k]))
+}
+
 fn permute_batch<const ROUNDS: usize>(states: &mut [State]) {
     if states.is_empty() {
         return;

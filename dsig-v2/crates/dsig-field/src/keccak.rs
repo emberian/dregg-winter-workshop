@@ -17,7 +17,7 @@ use crate::fp::{Fp, P};
 
 pub use simd::{
     KeccakBackend, NodeBatchError, hash_addressed_nodes_batch, hash_nodes32_batch, hash_nodes_batch,
-    hash_nodes_batch_n, hash_salted_nodes_batch, keccak_f_batch, keccak_p12_batch, keccak_p12_x4_portable,
+    hash_nodes_batch_n, hash_salted_nodes_batch, keccak256_padded_batch, keccak_f_batch, keccak_p12_batch, keccak_p12_x4_portable,
     keccak_p12_x4_transposed, try_hash_addressed_nodes_batch, try_hash_nodes_batch_n,
     try_hash_salted_nodes_batch,
 };

@@ -1,5 +1,5 @@
 use super::*;
-use dsig_field::keccak::{DOMAIN_NODE, keccak256, keccak_f_batch};
+use dsig_field::keccak::{DOMAIN_NODE, keccak256, keccak256_padded_batch};
 
 /// Which permutation-based hash a binary Merkle commitment uses at every level.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
@@ -77,20 +77,10 @@ fn keccak_digests(width: DigestWidth, message: impl Fn(usize, &mut Vec<u8>), out
             size = padded;
         }
         for branch in 0..w.div_ceil(32) {
-            let mut states = [[0u64; 25]; LANES];
-            let states = &mut states[..out.len()];
             input.chunks_exact_mut(size).for_each(|m| m[BRANCH_OFFSET] = branch as u8);
-            for block in (0..size).step_by(RATE) {
-                for (state, m) in states.iter_mut().zip(input.chunks_exact(size)) {
-                    for (word, bytes) in state.iter_mut().zip(m[block..block + RATE].as_chunks::<8>().0) {
-                        *word ^= u64::from_le_bytes(*bytes);
-                    }
-                }
-                keccak_f_batch(states);
-            }
-            for (digest, state) in out.iter_mut().zip(states.iter()) {
+            for (digest, words) in out.iter_mut().zip(keccak256_padded_batch(&input, size)) {
                 let mut bytes = [0; 32];
-                for (b, word) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(state) {
+                for (b, word) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(words) {
                     *b = word.to_le_bytes();
                 }
                 if branch == 0 {
@@ -270,7 +260,7 @@ impl BinMerkleHash {
     pub fn hash_leaves_gf64_at(self, tree: u64, first: usize, values: &[GF2_64], width: usize, out: &mut [BinDigest]) {
         match self.kind {
             MerkleKind::TurboShake => hash_gf64_columns(self.width, tree, first, width, out, |col, row| values[col * width + row]),
-            MerkleKind::Keccak => hash_keccak_leaves_into(self.width, tree, first, values, width, out),
+            MerkleKind::Keccak => hash_keccak_leaves_into(self.width, tree, first, values, width, append_gf64, out),
         }
     }
 
@@ -290,7 +280,7 @@ impl BinMerkleHash {
     ) {
         match self.kind {
             MerkleKind::TurboShake => hash_ext_fibers(self.width, tree, values, width, out),
-            MerkleKind::Keccak => hash_keccak_leaves_into(self.width, tree, 0, values, width, out),
+            MerkleKind::Keccak => hash_keccak_leaves_into(self.width, tree, 0, values, width, append_each, out),
         }
     }
 
@@ -319,13 +309,38 @@ impl BinMerkleHash {
     }
 }
 
-fn hash_keccak_leaves_into<F: Field>(digest: DigestWidth, tree: u64, first: usize, values: &[F], width: usize, out: &mut [BinDigest]) {
+/// The canonical bytes of `values`, all at once: a residue class is its word, and words here lie as their little-endian bytes.
+#[cfg(target_endian = "little")]
+fn append_gf64(values: &[GF2_64], input: &mut Vec<u8>) {
+    const { assert!(size_of::<GF2_64>() == 8) };
+    // SAFETY: `GF2_64` is one `u64`, any bytes of which may be read.
+    input.extend_from_slice(unsafe { core::slice::from_raw_parts(values.as_ptr().cast(), size_of_val(values)) });
+}
+#[cfg(not(target_endian = "little"))]
+fn append_gf64(values: &[GF2_64], input: &mut Vec<u8>) {
+    values.iter().for_each(|value| value.append_bytes(input));
+}
+
+fn append_each<F: Field>(values: &[F], input: &mut Vec<u8>) {
+    values.iter().for_each(|value| value.append_bytes(input));
+}
+
+/// `append(values, input)` appends the canonical bytes of a leaf's values.
+fn hash_keccak_leaves_into<F: Field>(
+    digest: DigestWidth,
+    tree: u64,
+    first: usize,
+    values: &[F],
+    width: usize,
+    append: impl Fn(&[F], &mut Vec<u8>) + Sync,
+    out: &mut [BinDigest],
+) {
     assert!(width > 0 && values.len() == out.len() * width);
     par::for_each_chunk_mut(out, 256, |offset, chunk| {
         let leaf = |i: usize, input: &mut Vec<u8>| {
             let index = offset + i;
             input.extend_from_slice(&keccak_header(DOMAIN_LEAF, tree, 0, (first + index) as u64));
-            values[index * width..][..width].iter().for_each(|value| value.append_bytes(input));
+            append(&values[index * width..][..width], input);
         };
         keccak_digests(digest, leaf, chunk);
     });
