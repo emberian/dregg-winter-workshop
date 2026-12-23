@@ -829,6 +829,7 @@ mod tests {
     use dsig_field::rng::SplitMix64;
     use crate::commit::commit_bits_packed;
     use crate::dovetail_lift::{lift_parity, place_words, word_balance};
+    use crate::ring71::SecurityTier;
 
     fn rand_ext(rng: &mut SplitMix64) -> BinExt {
         let w: [u64; 5] = core::array::from_fn(|_| rng.next_u64());

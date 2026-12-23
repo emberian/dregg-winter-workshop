@@ -57,7 +57,9 @@ HEAVY_MEM, HEAVY_S = "48G", 3 * 3600
 ARTIFACT_WAIT_S = 15 * 60                            # a batch waits this long for the newest artifacts
 GATES = "scripts/integrator-gates.tsv"
 
-BUILD_ENV = {"CARGO_INCREMENTAL": "0", "RUSTC_WRAPPER": "sccache", "CARGO_TERM_COLOR": "never",
+# No sccache: the targets here are kept, and the box's one sccache server shares a single job limit
+# among every lane's compilers (a cold build stood still behind other lanes' for minutes).
+BUILD_ENV = {"CARGO_INCREMENTAL": "0", "RUSTC_WRAPPER": "", "CARGO_TERM_COLOR": "never",
              "CARGO_PROFILE_DEV_DEBUG": "0", "CARGO_PROFILE_TEST_DEBUG": "0"}
 SBF_IMAGES = [  # variable, manifest directory, file cargo writes, file in sbf/current, extra arguments
     ("DREGG_PROGRAM_SO", "dreggference/crates/dreggference-program", "dreggference_program.so", None, ""),
@@ -888,7 +890,7 @@ def batch(c):
                 continue
             try:
                 good.append(resolve(src, c, g))
-            except (KeyError, RuntimeError, OSError) as x:
+            except Exception as x:
                 bad.append((g, str(x).strip("'\"")[:300]))
         ids = {g["id"] for g in good} | {g["id"] for g, _ in bad}
         with LOCK:
