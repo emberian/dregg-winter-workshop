@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Pure `(d, N)` layer execution on a [`ClusterSession`]: 100% multi-dealer preprocessing (zero single dealer),
-//! batched barriers, and all three Bonsai 2.5 sub-layers (FFN, Gated-DeltaNet mixer, and GQA full-attention mixer).
+//! Pure `(d, N)` layer execution on a [`ClusterSession`]: preprocessing by many dealers,
+//! batched barriers, and the three Bonsai 2.5 sub-layers (FFN, Gated-DeltaNet mixer, and GQA full-attention mixer).
 //!
 //! Packing is cross-token: slot `s` of every sharing belongs to token (user x MTP draft) `s`, and each hidden
 //! channel is one degree-`d` sharing. Ternary projections are then local at every holder (`0` rounds), and every
 //! barrier is slot-wise. All channels of a layer step go through each barrier together, so a barrier's round
 //! count does not depend on the width of the layer.
 //!
-//! Preprocessing has **no single dealer**:
+//! Preprocessing has no single dealer:
 //! - Double sharings `([[r]]_d, [[r]]_{2d})` come from every live holder, are filtered by `mu`-quotient `SCRAPE`
 //!   ([`crate::ceremony::extract_verified_double_sharings`], malformed dealers are rejected, never aborted on) and
 //!   mixed by a Cauchy hyper-invertible matrix, so they stay uniform while at most `t` dealers are corrupt.
@@ -19,12 +19,12 @@
 //! - Zero-slot blinds above degree `2d` are dealt by every holder as `mu(X) U_i(X)`, checked by `SCRAPE` on
 //!   `z_i / mu` (degree `<= deg_budget - l`) and Cauchy-mixed like the double sharings.
 //! - One-hot spline payloads ([`OneHotGatePreproc`] / [`OneHotQuadPreproc`]) for power-of-two rings (`ring_buckets
-//!   = 64 = 2^6`) are built 100% multi-dealer in MPC from 61 verified Damgard bits in `3` offline batched rounds
+//!   = 64 = 2^6`) are built multi-dealer in MPC from 61 verified Damgard bits in `3` offline batched rounds
 //!   (`4` when `r_u` products are needed in minimal-budget mode) — matching the `ceil(log2(deg))` depth lower bound
 //!   with zero trusted dealer.
 //!
-//! **Degree budget.** With [`crate::cluster::ClusterGeometry::deg_budget`] `>= 2 (d + l - 1)` every truncation
-//! output stays at degree `d + l - 1` and feeds the next product directly, so a truncation costs ONE round
+//! Degree budget. With [`crate::cluster::ClusterGeometry::deg_budget`] `>= 2 (d + l - 1)` every truncation
+//! output stays at degree `d + l - 1` and feeds the next product directly, so a truncation costs one round
 //! instead of two, `bit_decompose` skips the initial `gen`/`prop` pre-reduction, and `SwiGLU` multiplies
 //! `[[SiLU(g)]]_{d+l-1}` by the secret `[[u]]` instead of opening `u + r_u`, which halves its download. With the
 //! minimal budget `2d` the engine reduces after every truncation and opens both `SwiGLU` inputs.
@@ -128,7 +128,7 @@ fn combine_bits_u61(bits: &[Vec<u64>], n: usize) -> Vec<u64> {
 }
 
 // =========================================================================================================
-// Multi-dealer preprocessing (zero single dealer)
+// Preprocessing by many dealers
 // =========================================================================================================
 
 /// Truncation correlation `([[r]]_d, [[r >> f]]_d, [[r_60]]_d)` built from 61 verified random bits.
@@ -138,7 +138,7 @@ struct TruncCorr {
     r_msb: Vec<u64>,
 }
 
-/// Preprocessing pools filled by every live holder (zero single-dealer state).
+/// Preprocessing pools filled by every live holder.
 pub struct ClusterPreproc {
     dealer_rngs: Vec<FountainRng>,
     doubles: Vec<(Vec<u64>, Vec<u64>)>,
@@ -458,7 +458,7 @@ impl ClusterPreproc {
     }
 
     /// DIK degree reduction of every sharing in `zs` (degree `<= deg`, `deg <= deg_budget`) to degree `d` in
-    /// ONE round.
+    /// one round.
     fn reduce_with(
         &mut self,
         s: &mut ClusterSession,
@@ -508,10 +508,10 @@ impl ClusterPreproc {
             .collect())
     }
 
-    /// 100% multi-dealer MPC generation of `count` [`OneHotGatePreproc`] blocks for any power-of-two ring
+    /// multi-dealer MPC generation of `count` [`OneHotGatePreproc`] blocks for any power-of-two ring
     /// (`ring_buckets = 2^m >= 4`). Uses 61 verified Damgard random bits per block (`r_g = sum 2^k b_k`) and
-    /// builds `(e_j, e_j * r_g, e_j * r_g^2)` in **3 batched offline rounds** for `ring_buckets = 64` (exact
-    /// `ceil(log2(8))` depth lower bound, zero single dealer).
+    /// builds `(e_j, e_j * r_g, e_j * r_g^2)` in 3 batched offline rounds for `ring_buckets = 64` (exact
+    /// `ceil(log2(8))` depth lower bound).
     pub fn take_onehot_gate_batch(
         &mut self,
         s: &mut ClusterSession,
@@ -610,7 +610,7 @@ impl ClusterPreproc {
             }
 
             // Reduce group count down to 2 via sum-preserving tensor products. When len == 3 (the penultimate
-            // step for m = 5, 6), piggyback `right * rg` and `right * rg2` into the same round!
+            // step for m = 5, 6), send `right * rg` and `right * rg2` in the same round.
             let mut right_rg: Vec<Vec<Vec<u64>>> = Vec::new();
             let mut right_rg2: Vec<Vec<Vec<u64>>> = Vec::new();
             while groups[0].len() > 2 {
@@ -730,7 +730,7 @@ impl ClusterPreproc {
         })
     }
 
-    /// 100% multi-dealer MPC generation of `count` full [`OneHotQuadPreproc`] blocks (for two-open `SwiGLU` in
+    /// multi-dealer MPC generation of `count` full [`OneHotQuadPreproc`] blocks (for two-open `SwiGLU` in
     /// minimal-budget mode): `take_onehot_gate_batch` + 1 offline round multiplying by uniform `[[r_u]]_d`
     /// (`4` offline rounds total for `ring_buckets = 64`, exact `ceil(log2(9))` lower bound).
     pub fn take_onehot_quad_batch(
@@ -1335,7 +1335,7 @@ pub struct FfnOutput {
 // Engine: batched barriers & Bonsai 2.5 sub-layers
 // =========================================================================================================
 
-/// A cluster session plus its 100% multi-dealer preprocessing pools and 1-hop activation spline tables.
+/// A cluster session plus its multi-dealer preprocessing pools and 1-hop activation spline tables.
 #[derive(Debug)]
 pub struct ClusterEngine {
     pub session: ClusterSession,
@@ -1408,7 +1408,7 @@ impl ClusterEngine {
             .collect()
     }
 
-    /// Reduce every sharing in `zs` (degree `<= deg`) to a fresh degree-`d` sharing in ONE round.
+    /// Reduce every sharing in `zs` (degree `<= deg`) to a fresh degree-`d` sharing in one round.
     pub fn reduce_batch(&mut self, zs: &[Vec<u64>], deg: usize) -> Result<Vec<Vec<u64>>, ClusterError> {
         if zs.is_empty() {
             return Ok(Vec::new());
@@ -1417,13 +1417,13 @@ impl ClusterEngine {
         self.pre.reduce_with(&mut self.session, zs, deg)
     }
 
-    /// Products `a (.) b` of sharings of degree `<= deg_each`, all reduced to degree `d` in ONE round.
+    /// Products `a (.) b` of sharings of degree `<= deg_each`, all reduced to degree `d` in one round.
     pub fn mul_batch(&mut self, pairs: &[(&[u64], &[u64])], deg_each: usize) -> Result<Vec<Vec<u64>>, ClusterError> {
         let zs: Vec<Vec<u64>> = pairs.iter().map(|(a, b)| hadamard(a, b)).collect();
         self.reduce_batch(&zs, 2 * deg_each)
     }
 
-    /// Inner products `sum_k a_k (.) b_k` of degree-`d` sharings, all reduced in ONE round.
+    /// Inner products `sum_k a_k (.) b_k` of degree-`d` sharings, all reduced in one round.
     pub fn dot_batch(&mut self, items: &[(&[Vec<u64>], &[Vec<u64>])]) -> Result<Vec<Vec<u64>>, ClusterError> {
         let n = self.session.ctx.n;
         let d2 = 2 * self.session.ctx.d;
@@ -1441,7 +1441,7 @@ impl ClusterEngine {
     }
 
     /// Signed fixed-point truncation `x_j >> f_j` (`|x_j| < 2^59`, degree `<= deg_in`) with per-item shift `f_j`
-    /// in ONE opening round (+ 1 reduction round outside high mode).
+    /// in one opening round (+ 1 reduction round outside high mode).
     pub fn trunc_batch_mixed(
         &mut self,
         items: &[(&[u64], u32)],
@@ -1543,8 +1543,8 @@ impl ClusterEngine {
     ///
     /// - High mode (`deg_budget >= 2 (d + l - 1)`): skips the `gen`/`prop` pre-reduction because
     ///   `deg(prop_raw * gen_raw) = 2 (d + l - 1) <= deg_budget` and `deg((1 - 2c) * r * B) = 2 (d + l - 1)`
-    ///   -> **8 rounds** for `60` bits regardless of batch size `ss.len()`.
-    /// - Minimal-budget mode (`deg_budget == 2d`): **10 rounds** for `60` bits.
+    ///   -> 8 rounds for `60` bits regardless of batch size `ss.len()`.
+    /// - Minimal-budget mode (`deg_budget == 2d`): 10 rounds for `60` bits.
     fn bit_decompose_batch(
         &mut self,
         ss: &[Vec<u64>],
@@ -1721,8 +1721,8 @@ impl ClusterEngine {
     /// scale `2^F_S`, `1 <= s < 2^60`), returned at scale `2^F_OUT` and degree [`Self::act_deg`].
     ///
     /// Round count is independent of batch size `ss.len()`:
-    /// - High mode: `8 (bit_decompose) + 6 (suffix-OR + adj_and) + 1 (dot_batch with q11) + 1 (c1u) + 3 (fused Newton + pow_scale) = 19 rounds`!
-    /// - Minimal-budget mode: `10 + 6 + 1 + 2 + 6 = 25 rounds`!
+    /// - High mode: `8 (bit_decompose) + 6 (suffix-OR + adj_and) + 1 (dot_batch with q11) + 1 (c1u) + 3 (fused Newton + pow_scale) = 19 rounds`.
+    /// - Minimal-budget mode: `10 + 6 + 1 + 2 + 6 = 25 rounds`.
     pub fn rsqrt_slots_batch(
         &mut self,
         ss: &[Vec<u64>],
@@ -1807,7 +1807,7 @@ impl ClusterEngine {
             windows_all.push(windows);
         }
 
-        // Compute (u_fp, sub1, sub0, q11) for all channels in ONE dot_batch round!
+        // Compute (u_fp, sub1, sub0, q11) for all channels in one dot_batch round.
         let mut dot_items: Vec<(&[Vec<u64>], &[Vec<u64>])> = Vec::with_capacity(4 * m_ch);
         for ch in 0..m_ch {
             dot_items.push((&msbs[ch][..], &windows_all[ch][..]));
@@ -1856,7 +1856,7 @@ impl ClusterEngine {
         let mut ys: Vec<Vec<u64>> = c0s.iter().zip(&c1us).map(|(c0, c1u)| vadd(c0, c1u)).collect();
 
         // Precompute pow_scale locally (degree d, scale 2^F_OUT) so the final Newton step computes
-        // `yp = trunc(y * pow_scale, F_WORK)` in parallel with `uy2 = trunc(u_fp * y2, F_WORK)`!
+        // `yp = trunc(y * pow_scale, F_WORK)` in parallel with `uy2 = trunc(u_fp * y2, F_WORK)`.
         let scale_out = (1u64 << F_OUT) as f64;
         let mut pow_scales = Vec::with_capacity(m_ch);
         for ch in 0..m_ch {
@@ -1917,7 +1917,7 @@ impl ClusterEngine {
     /// (degree `x_deg`). Requires `|x| < 64` at scale `2^CLUSTER_F_X`.
     ///
     /// Scales `sumsq` left locally by `F_S - 2 * CLUSTER_F_X = 10` bits and folds `sqrt(dim)` into `rsqrt`'s
-    /// `pow_scale` table — **zero pre-truncation round** (`20` rounds high / `27` rounds low)!
+    /// `pow_scale` table — zero pre-truncation round (`20` rounds high / `27` rounds low).
     pub fn rmsnorm(&mut self, xs: &[Vec<u64>], x_deg: usize, gain: &[f64], eps: f64) -> Result<Vec<Vec<u64>>, ClusterError> {
         let n = self.session.ctx.n;
         let dim = xs.len();
@@ -2002,7 +2002,7 @@ impl ClusterEngine {
         Ok(out)
     }
 
-    /// Ternary projections of the same input (degree `x_deg`), local at every holder, then ONE truncation batch
+    /// Ternary projections of the same input (degree `x_deg`), local at every holder, then one truncation batch
     /// for all output rows of all `projs`. Outputs have degree [`Self::act_deg`].
     pub fn project(
         &mut self,
@@ -2019,7 +2019,7 @@ impl ClusterEngine {
     }
 
     /// Evaluate multiple independent univariate 1-hop activation spline groups in **ONE opening round + ONE
-    /// mixed-shift truncation round** (`2` rounds high / `3` rounds low) using 100% multi-dealer one-hot
+    /// mixed-shift truncation round** (`2` rounds high / `3` rounds low) using multi-dealer one-hot
     /// preprocessing. Each group is `(table, inputs, trunc_shift, optional_post_scales)`.
     #[allow(clippy::type_complexity)]
     pub fn eval_splines_multi(
@@ -2071,8 +2071,8 @@ impl ClusterEngine {
         Ok(groups.iter().map(|g| flat.by_ref().take(g.1.len()).collect()).collect())
     }
 
-    /// `SwiGLU` of every channel (inputs of degree `deg`) with ONE opening round for the whole layer, using
-    /// **100% multi-dealer one-hot preprocessing** (zero single dealer):
+    /// `SwiGLU` of every channel (inputs of degree `deg`) with one opening round for the whole layer, using
+    /// multi-dealer one-hot preprocessing:
     /// - when `d + l - 1 + deg <= deg_budget` only `c_g = g + r_g` is opened, `[[SiLU(g)]]_{d+l-1}` is
     ///   multiplied by the secret `[[u]]`, and one truncation follows (`l` slot words down per channel);
     /// - otherwise both `c_g` and `c_u = u + r_u` are opened (`2l` words down per channel) and the one-hot
@@ -2123,7 +2123,7 @@ impl ClusterEngine {
     }
 
     /// Bonsai FFN sub-layer `x + down(SwiGLU(gate(h), up(h)))`, `h = RMSNorm(x)`, entirely in `(d, N)` packed
-    /// Shamir on the cluster with zero single dealer (`24` online rounds high / `34` low).
+    /// Shamir on the cluster (`24` online rounds high / `34` low).
     pub fn ffn_forward(&mut self, w: &ClusterFfnWeights, xs: &[Vec<u64>], x_deg: usize) -> Result<FfnOutput, ClusterError> {
         let start = self.session.log.clone();
         let mut stages = Vec::new();
@@ -2153,7 +2153,7 @@ impl ClusterEngine {
         })
     }
 
-    /// Bonsai 2.5 Gated-DeltaNet (GDN) mixer sub-layer on the native `(d, N)` cluster (100% multi-dealer,
+    /// Bonsai 2.5 Gated-DeltaNet (GDN) mixer sub-layer on the native `(d, N)` cluster (multi-dealer,
     /// constant-size recurrent state `S` across `l` parallel token streams).
     ///
     /// Uses a 3-round algebraic fusion of the delta-rule recurrence (`o = alpha * (S^T q) + (k . q) * delta`
@@ -2438,7 +2438,7 @@ impl ClusterEngine {
         })
     }
 
-    /// Bonsai 2.5 full-GQA attention mixer sub-layer on the native `(d, N)` cluster (100% multi-dealer):
+    /// Bonsai 2.5 full-GQA attention mixer sub-layer on the native `(d, N)` cluster (multi-dealer):
     /// `RMSNorm` -> `[q | gate | k | v]` -> batched per-head `q_norm`/`k_norm` with zero-round folded partial RoPE
     /// -> secret KV cache -> `Q K^T / sqrt(hd)` -> oblivious `ceil(log2 T)` max-tree softmax (`relu` + fused
     /// `[exp_neg | sigmoid(gate)]` + batched `rsqrt` `1/Z`) -> gated `P V` -> `o_proj` + residual.

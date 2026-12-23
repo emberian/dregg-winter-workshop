@@ -1,22 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Nonlinearity Barriers over `M61 = 2^61 - 1` Packed Shamir Secret Sharing:
-//! 1. **`K = 32` / `K = 64` Overlap-Fitted Carry-Aware Quadratic One-Hot `SwiGLU`:**
-//!    - Fits each bucket `b` on the symmetric 2-bucket overlap window `[x_{b-1}, x_{b+1}]`, eliminating
-//!      carry-borrow extrapolation (`0.34%` Rel-L2 at `K = 32`, `0.045%` at `K = 64`).
-//!    - Evaluates fused `SwiGLU(g, u) = SiLU(g) * u` across all `l` packed slots in **1 masked-open hop**
-//!      using the 6-monomial correlated one-hot payload `(1, r_u, r_g, r_g r_u, r_g^2, r_g^2 r_u)`.
-//!    - Gates outside `[-16, 16)` saturate to the boundary segments (`0` and the top carry segment `K`)
-//!      across a configurable guard band instead of wrapping modulo the bucket ring.
-//!    - Local Lagrange expansion + local signed Walsh-Hadamard `H_512` / `H_1024` (`0` extra rounds) feeding
-//!      directly into `StreamReinsPIRe` `Delta'` absorption.
-//! 2. **Log-Bucket Linear `K = 64 + N1` `RMSNorm` + Correlated Sum-Pair Norm Blinding:**
-//!    - Log-spaced bucket Chebyshev linear initializer + 1 Newton-Raphson step (`2.3e-5` relMax).
-//!    - Correlated Sum-Pair norm blinding (`1` round, `16 B`/party for all `D` dims, leaking `0` bits of
-//!      `||x||_2^2`).
-//!    - Secret-shared `rsqrt`: Kogge-Stone parallel-prefix bit decomposition and parallel suffix-OR MSB
-//!      (`O(log n_bits)` rounds, not `O(n_bits)`); every multi-round cost is counted in [`MpcRoundLog`].
+//! The nonlinear steps of a layer on packed `M61` sharings.
 //!
-//! Every opening in this module goes through [`PssContext::open_verified`] (`SCRAPE` + Berlekamp-Welch).
+//! `SwiGLU` ([`OneHotQuadSwiGlu`]): a piecewise quadratic of `SiLU` with `K` buckets, evaluated on all `l` slots
+//! after one masked opening from the one-hot payload `(1, r_u, r_g, r_g r_u, r_g^2, r_g^2 r_u)`. The opened bucket
+//! index can be one too high, so each bucket is fitted on the window `[x_{b-1}, x_{b+1}]` that covers both cases
+//! (relative L2 error `0.34%` at `K = 32`, `0.045%` at `K = 64`). Gates outside `[-16, 16)` use the end segments
+//! across a guard band. The output feeds the signed Walsh-Hadamard step of the worker bridge without a round.
+//!
+//! `RMSNorm` ([`LogBucketRsqrt`], [`rmsnorm_mpc_m61`]): the squared norm is opened under a correlated pair of
+//! sharings, `16 B` per holder whatever the width. `1 / sqrt` is a linear initial value per logarithmic bucket and
+//! one Newton step; the bucket comes from a Kogge-Stone bit decomposition in `O(log n_bits)` rounds, counted in
+//! [`MpcRoundLog`].
+//!
+//! Every opening goes through [`PssContext::open_verified`].
 
 use crate::packed_pss::{
     m61_add, m61_dot, m61_from_i128, m61_mul, m61_neg, m61_reduce128, m61_sub, FountainRng, PssContext, M61,
@@ -58,7 +54,7 @@ pub fn relu(x: f64) -> f64 {
     if x > 0.0 { x } else { 0.0 }
 }
 
-/// Fit degree-`deg` polynomial to `f` on `[lo, hi]` in the Chebyshev basis (near-minimax!), returning
+/// Fit degree-`deg` polynomial to `f` on `[lo, hi]` in the Chebyshev basis (near-minimax), returning
 /// monomial coefficients `[c_0, c_1, ..., c_deg]` in global `x`.
 pub fn fit_cheb_poly(lo: f64, hi: f64, deg: usize, f: impl Fn(f64) -> f64) -> Vec<f64> {
     let m = deg + 1;
@@ -139,7 +135,7 @@ pub fn eval_poly_f64(c: &[f64], x: f64) -> f64 {
 }
 
 // =========================================================================================================
-// 1. Overlap-Fitted Carry-Aware Quadratic One-Hot SwiGLU Barrier (1-Hop Packed Shamir)
+// 1. SwiGLU from one opening
 // =========================================================================================================
 
 /// Uniform piecewise spline over `[x_min, x_max]` with `K` buckets of width `W = (x_max - x_min) / K`.
@@ -155,11 +151,9 @@ pub struct UniformOverlapSpline {
 }
 
 impl UniformOverlapSpline {
-    /// **Overlap-Fitted Carry-Aware Spline:** fits bucket `b` on the symmetric 2-bucket window
-    /// `[x_{b-1}, x_{b+1}]` centered at `x_b`. Both `carry = 0` (`x in [x_b, x_{b+1}]`) and `carry = 1`
-    /// (`x in [x_{b-1}, x_b]`) lie strictly inside the fitted window (zero extrapolation, `12.4x` lower max error!).
-    /// Generalized **Overlap-Fitted Carry-Aware Spline** for any smooth univariate function `f`:
-    /// fits bucket `b` on the symmetric 2-bucket window `[x_{b-1}, x_{b+1}]` centered at `x_b`.
+    /// Fits bucket `b` of `f` on the window `[x_{b-1}, x_{b+1}]`, which holds `x` whether the carry into the
+    /// bucket index is 0 (`x in [x_b, x_{b+1}]`) or 1 (`x in [x_{b-1}, x_b]`). For `SiLU` the maximum error is
+    /// `12.4x` below that of [`Self::build_non_overlap`].
     pub fn build_overlap_fn(x_min: f64, x_max: f64, k: usize, deg: usize, f: impl Fn(f64) -> f64) -> Self {
         assert!(k.is_power_of_two() && k >= 2);
         let width = (x_max - x_min) / k as f64;
@@ -176,7 +170,7 @@ impl UniformOverlapSpline {
         Self::build_overlap_fn(x_min, x_max, k, deg, silu)
     }
 
-    /// Standard non-overlapping spline fitting bucket `b` only on `[x_b, x_{b+1}]` (for carry-borrow comparison).
+    /// Fits bucket `b` on `[x_b, x_{b+1}]` alone, so a carry extrapolates. For comparison.
     pub fn build_non_overlap(x_min: f64, x_max: f64, k: usize, deg: usize) -> Self {
         assert!(k.is_power_of_two() && k >= 2);
         let width = (x_max - x_min) / k as f64;
@@ -199,7 +193,7 @@ impl UniformOverlapSpline {
     }
 }
 
-/// Fixed-point 1-hop Overlap-Quad One-Hot `SwiGLU` configuration over `F_M61`.
+/// Fixed-point tables of the one-opening `SwiGLU` over `F_M61`.
 ///
 /// The spline domain is `[-16, 16)` (`span = 32 = 2^5`), partitioned into `K` buckets of width
 /// `2^fb = 2^(5 + f_g - log2(K))` plus the carry segment `K` (`n_segments = K + 1` fitted segments).
@@ -211,7 +205,7 @@ impl UniformOverlapSpline {
 /// `>= 1 - 2^{-45}`). Ring index `i` evaluates spline segment `clamp(i - G, 0, K)`: inside `[-16, 16)` this
 /// is exactly the overlap segment `b_g + carry`, and gates in the guard band
 /// `[-16 - G w, -16)` / `[16, 16 + G w)` (`w` the bucket width) saturate to segment `0` / `K` instead of
-/// wrapping (`g = 20` used to land in bucket 3). Gates beyond the guard band still wrap modulo the ring, so
+/// wrapping. Gates beyond the guard band still wrap modulo the ring, so
 /// callers must keep `|g| < 16 + G w` ([`Self::guard_domain`]).
 #[derive(Clone, Debug)]
 pub struct OneHotQuadSwiGlu {
@@ -273,7 +267,7 @@ impl OneHotQuadSwiGlu {
     /// storing all `K + 1` overlap spline segments (including the `K`-th carry segment).
     ///
     /// Recommended fixed-point scaling: `f_g = 8, f_u = 8, f_a = 12` (total output scale `2^{36}`,
-    /// leaving `15+` bits of headroom inside `M61` for local `H_1024` + `StreamReinsPIRe` `Delta'` absorption!).
+    /// leaving `15+` bits of headroom inside `M61` for local `H_1024` + `StreamReinsPIRe` `Delta'` absorption).
     ///
     /// Uses `guard_buckets = K / 2` (saturating gates on `[-32, 16)` / `[16, 32)`, ring of `2K + 1` buckets).
     pub fn new(k_buckets: usize, f_g: u32, f_u: u32, f_a: u32) -> Self {
@@ -283,7 +277,7 @@ impl OneHotQuadSwiGlu {
     /// Generalized 1-hop Overlap-Quad table for any smooth function `f` on `[x_min, x_max)` (`x_min <= 0`,
     /// `span = x_max - x_min` an integer power of two) with asymmetric saturation guards `(guard_left, guard_right)`.
     /// Setting `guard_left = K/2 - 1, guard_right = K/2` makes `ring_buckets = 2*K` an exact power of two so the
-    /// one-hot ring can be generated 100% multi-dealer in MPC from verified Damgard bits (zero trusted dealer!).
+    /// one-hot ring can be generated multi-dealer in MPC from verified Damgard bits, without a trusted dealer.
     #[allow(clippy::too_many_arguments)]
     pub fn for_fn_with_guards(
         x_min: f64,
@@ -353,7 +347,7 @@ impl OneHotQuadSwiGlu {
     }
 
     /// Power-of-two ring `K = 32` `SiLU` preset (`ring_buckets = 64 = 2^6`, `ring_mod = 2^14`, guard domain `[-31, 32)`)
-    /// for 100% multi-dealer MPC one-hot preprocessing from verified Damgard bits.
+    /// for multi-dealer MPC one-hot preprocessing from verified Damgard bits.
     pub fn k32_pow2() -> Self {
         Self::for_fn_with_guards(-16.0, 16.0, 32, 8, 8, 12, 15, 16, silu)
     }
@@ -585,14 +579,8 @@ impl OneHotQuadSwiGlu {
         Ok(HighDegreeShare::new(out_shares, ctx.deg_high()))
     }
 
-    /// Execute **1-Hop** Fused Overlap-Quad One-Hot `SwiGLU(g, u)` on degree-`d` packed shares `(sh_g, sh_u)`.
-    ///
-    /// - **Online Round 1 (ONLY 1 HOP!):** Open `(c_g_sh, c_u) = (g + x_min_ticks + r_g, u + r_u)`, both
-    ///   `SCRAPE`-verified with Berlekamp-Welch fallback.
-    /// - **Local Evaluation (0 extra rounds):** Evaluates all `6` slot-interpolated public degree-`(l-1)`
-    ///   polynomials via precomputed `ctx.l_to_alpha[p]` and accumulates against the `6 * ring_buckets` one-hot
-    ///   correlations (carry segment `K` and the saturation guard band handled without wrapping), producing a
-    ///   [`HighDegreeShare`] of degree `d + l - 1 < N`.
+    /// `SwiGLU(g, u)` on degree-`d` packed shares: one round opens `(g + x_min_ticks + r_g, u + r_u)`, then
+    /// [`Self::eval_local`] combines them with the one-hot correlations.
     pub fn eval_one_hop(
         &self,
         ctx: &PssContext,
@@ -655,7 +643,6 @@ impl OneHotQuadSwiGlu {
             })
             .collect();
 
-        // SoA buffers reused across all ring buckets `j` + fused 3-way SIMD dot products over flat `l_to_alpha`.
         let mut t0 = vec![0u64; l];
         let mut t1 = vec![0u64; l];
         let mut t2 = vec![0u64; l];
@@ -710,7 +697,7 @@ impl OneHotQuadSwiGlu {
 }
 
 // =========================================================================================================
-// 2. Local Lagrange Expansion + Local Signed Walsh-Hadamard (H_512 / H_1024) over M61 (0 Extra Rounds!)
+// 2. Local Lagrange Expansion + Local Signed Walsh-Hadamard (H_512 / H_1024) over M61 (0 Extra Rounds)
 // =========================================================================================================
 
 /// Unnormalized in-place signed Walsh-Hadamard transform `H_block(signs * v)` over `F_M61`
@@ -726,10 +713,10 @@ pub fn signed_fwht_m61(v: &mut [u64], signs: &[i8], block: usize) {
 }
 
 /// Zero-round local Lagrange expansion of `n_blocks` degree-`(d + l - 1)` packed shares into per-holder
-/// additive `M61` shares followed by local signed `H_512` / `H_1024` FWHT (`0` peer bytes, `0` repacking!).
+/// additive `M61` shares followed by local signed `H_512` / `H_1024` FWHT (`0` peer bytes, `0` repacking).
 ///
 /// Returns `additive_rotated[p]` (`len = n_blocks * ctx.l`) for each participating holder `p in 0..=deg_high`,
-/// satisfying `sum_{p=0}^{deg_high} additive_rotated[p] == H_block(signs * y) (mod M61)` identically!
+/// satisfying `sum_{p=0}^{deg_high} additive_rotated[p] == H_block(signs * y) (mod M61)` identically.
 pub fn local_lagrange_expand_and_fwht_m61(
     ctx: &PssContext,
     block_shares: &[HighDegreeShare],
@@ -759,13 +746,13 @@ pub fn local_lagrange_expand_and_fwht_m61(
 }
 
 // =========================================================================================================
-// 3. Log-Bucket Linear K=64 + N1 RMSNorm & Correlated Sum-Pair Norm Blinding (16 B, 0 Bits Leaked)
+// 3. RMSNorm
 // =========================================================================================================
 
 /// Log-spaced bucket piecewise-linear `rsqrt(s) = 1 / sqrt(s)` initializer + Newton-Raphson refinement.
 ///
 /// At `K = 64 + N1` across wide uncalibrated variances `s in [1e-4, 1e4]`, achieves `relMax <= 2.3e-5`
-/// with **0 divergences** (eliminating `FESC NeRMS K=8 N1`'s `12.8%` divergence cliff!).
+/// and always converges (with `K = 8` buckets, one step diverges on `12.8%` of that range).
 #[derive(Clone, Debug)]
 pub struct LogBucketRsqrt {
     pub lo: f64,
@@ -824,28 +811,27 @@ impl LogBucketRsqrt {
         y
     }
 
-    /// Genuine **secret-shared `M61` MPC** evaluation of `rsqrt(s) = 1 / sqrt(s)` on a replicated
+    /// Secret-shared evaluation of `rsqrt(s) = 1 / sqrt(s)` on a replicated
     /// degree-`d` packed sharing `sh_s_rep_d` of positive fixed-point `s_fp = round(s * 2^{f_s})`
     /// (`1 <= s_fp < 2^{n_bits}`, `n_bits <= 60`).
     ///
     /// Every opening is `SCRAPE`-verified with Berlekamp-Welch fallback ([`PssContext::open_verified`]); the
     /// returned [`MpcRoundLog`] counts sequential rounds, openings, per-holder words and blamed holders.
     ///
-    /// 1. Bit decomposition: ONE masked opening `c = (s_fp + r) mod M61` (uniform, `0` bits leaked), exact
-    ///    Mersenne wrap bit `w = (1 - c_60) r_60`, then the borrow chain of `c - r - w` as a **Kogge-Stone
-    ///    parallel prefix**: generate/propagate `(g_k, p_k)` are LINEAR in `[[r_k]]` because `c` is public, and
+    /// 1. Bit decomposition: one masked opening `c = (s_fp + r) mod M61` (uniform, `0` bits leaked), exact
+    ///    Mersenne wrap bit `w = (1 - c_60) r_60`, then the borrow chain of `c - r - w` as a Kogge-Stone
+    ///    parallel prefix: generate/propagate `(g_k, p_k)` are linear in `[[r_k]]` because `c` is public, and
     ///    each of the `ceil(log2(n_bits + 1))` levels is one batch of multiplications in one round; one more
     ///    batched round forms `s_k = c_k XOR r_k XOR B_k`.
     /// 2. Oblivious MSB one-hot via a parallel suffix-OR (`ceil(log2(n_bits))` batched rounds).
-    /// 3. Oblivious mantissa normalization `[[u_fp]]_d in [2^{22}, 2^{23})` and the 4-sub-bucket selectors in ONE
+    /// 3. Oblivious mantissa normalization `[[u_fp]]_d in [2^{22}, 2^{23})` and the 4-sub-bucket selectors in one
     ///    batched dot-product round, 4-sub-bucket Chebyshev linear initializer, and `self.newton_steps.max(1)`
     ///    Newton-Raphson step(s) `y_{t+1} = y_t * (3 - u * y_t^2) / 2`.
     /// 4. Oblivious power-of-2 exponent recombination `2^{(f_s - m)/2}` at scale `2^{f_out}`.
     ///
-    /// With `n_bits = 60` (what [`rmsnorm_mpc_m61`] uses) the decomposition is exact for EVERY non-negative
+    /// With `n_bits = 60` (what [`rmsnorm_mpc_m61`] uses) the decomposition is exact for every non-negative
     /// centered `M61` value (`< 2^60`), so no out-of-range variance can silently produce wrong bits; the
-    /// Kogge-Stone depth is still 6 levels. Measured with `n_bits = 60` and 1 Newton step: 26 rounds
-    /// (the old sequential borrow chain + sequential prefix-OR alone cost `2 * n_bits - 1` rounds).
+    /// Kogge-Stone depth is still 6 levels. Measured with `n_bits = 60` and 1 Newton step: 26 rounds.
     pub fn eval_mpc_m61(
         &self,
         ctx: &PssContext,
@@ -880,11 +866,11 @@ impl LogBucketRsqrt {
         let n = ctx.n;
         let mut log = MpcRoundLog::default();
 
-        // 1. Kogge-Stone bit decomposition (opens ONLY uniform c = (s_fp + r) mod M61 -> 0 bits leaked!).
+        // 1. Kogge-Stone bit decomposition (opens only uniform c = (s_fp + r) mod M61 -> 0 bits leaked).
         let (sh_bits, masked_c) = mpc_bit_decompose_m61(ctx, sh_s_rep_d, n_bits, rng, &mut log)?;
 
         // 2. Parallel suffix-OR pref[k] = OR_{j >= k} s_j (Kogge-Stone, one batched round per level),
-        //    piggybacking `adj_and[k] = s_{k+1} * s_k` on the final level so `q11` folds into step 3 (-1 round!).
+        //    piggybacking `adj_and[k] = s_{k+1} * s_k` on the final level so `q11` folds into step 3 (-1 round).
         let mut sh_pref = sh_bits.clone();
         let mut sh_adj_and: Vec<Vec<u64>> = Vec::new();
         let mut span = 1usize;
@@ -918,7 +904,7 @@ impl LogBucketRsqrt {
         }
 
         // 3. Oblivious mantissa extraction `[[u_fp]]_d` AND all 4 sub-bucket bits `(sub1, sub0, q11 = sub1*sub0)`
-        //    in ONE batched dot-product round (zero extra round for `q11`!).
+        //    in one batched dot-product round (zero extra round for `q11`).
         let mut windows = vec![vec![0u64; n]; n_bits];
         for k in 0..n_bits {
             let r_max = k.min(F_WORK as usize);
@@ -973,9 +959,9 @@ impl LogBucketRsqrt {
         let mut sh_y = vec![0u64; n];
         m61_add_slice(&sh_c0, &sh_c1_u, &mut sh_y);
 
-        // 4-5. Oblivious power-of-2 exponent recombination `pow_scale = 2^{(f_s - k)/2} * 2^{f_out}` (0 rounds!)
-        //      folded into the final Newton-Raphson step: `yp = trunc(y * pow_scale, F_WORK)` runs in PARALLEL
-        //      with `uy2 = trunc(u * y^2, F_WORK)`, then `res = trunc(yp * (3 - uy2), F_WORK + 1)` (-2 rounds!).
+        // 4-5. Oblivious power-of-2 exponent recombination `pow_scale = 2^{(f_s - k)/2} * 2^{f_out}` (0 rounds)
+        //      folded into the final Newton-Raphson step: `yp = trunc(y * pow_scale, F_WORK)` runs in parallel
+        //      with `uy2 = trunc(u * y^2, F_WORK)`, then `res = trunc(yp * (3 - uy2), F_WORK + 1)` (-2 rounds).
         let scale_out = (1u64 << f_out) as f64;
         let mut sh_pow_scale = vec![0u64; n];
         for k in 0..n_bits {
@@ -1103,7 +1089,7 @@ fn dik_rep(
     Ok(red.shares)
 }
 
-/// A batch of independent replicated multiplications, all reduced in ONE round.
+/// A batch of independent replicated multiplications, all reduced in one round.
 fn mpc_mul_batch_rep(
     ctx: &PssContext,
     pairs: &[(&[u64], &[u64])],
@@ -1121,7 +1107,7 @@ fn mpc_mul_batch_rep(
         .collect()
 }
 
-/// A batch of independent replicated inner products `sum_k a_k * b_k`, all reduced in ONE round.
+/// A batch of independent replicated inner products `sum_k a_k * b_k`, all reduced in one round.
 fn mpc_dot_batch_rep(
     ctx: &PssContext,
     items: &[(&[Vec<u64>], &[Vec<u64>])],
@@ -1197,7 +1183,7 @@ fn mpc_trunc_batch_rep_m61(
 }
 
 /// Secret-shared `n_bits`-bit decomposition of unsigned `[[s]]_d` (`0 <= s < 2^{n_bits}`, `n_bits <= 60`)
-/// over `F_M61`: ONE uniformly masked opening `c = (s + r) mod M61`, exact Mersenne wrap bit
+/// over `F_M61`: one uniformly masked opening `c = (s + r) mod M61`, exact Mersenne wrap bit
 /// `w = (1 - c_60) * r_60`, and `s = (c - r - w) mod 2^{n_bits}` with the borrow chain computed as a
 /// Kogge-Stone parallel prefix over `(g_k, p_k) = (!c_k & r_k, !(c_k ^ r_k))` with the borrow-in `w` as
 /// position `0`. Rounds: `1 + ceil(log2(n_bits + 1)) + 1`.
@@ -1216,7 +1202,7 @@ fn mpc_bit_decompose_m61(
         .map(|k| ctx.share_replicated((r >> k) & 1, rng))
         .collect();
 
-    // Round 1: open ONLY uniform c = (s + r) mod M61 (verified; 0 bits leaked).
+    // Round 1: open only uniform c = (s + r) mod M61 (verified; 0 bits leaked).
     let sh_c: Vec<u64> = (0..n).map(|i| m61_add(sh_s_rep_d[i], sh_r[i])).collect();
     let opened = ctx.open_d(&sh_c)?;
     log.rounds += 1;
@@ -1303,13 +1289,13 @@ fn mpc_bit_decompose_m61(
 
 /// Single-use offline Correlated Sum-Pair `([[r]]_{2d}, [[rho * 1]]_d)` for zero-leakage `RMSNorm` norm blinding.
 ///
-/// Intentionally does NOT implement `Clone` or `Copy`, is consumed **by value (`move`)** in
+/// Has no `Clone` or `Copy`, is consumed by value (`move`) in
 /// [`rmsnorm_correlated_sum_pair_fold`], and zeroizes its share vectors on [`Drop`] so single-use
-/// preprocessing masks cannot be reused at compile time!
+/// preprocessing masks cannot be reused at compile time.
 ///
-/// Here `r` is **unconstrained uniform** in `F_M61^l` and `rho = sum_{s=0}^{l-1} r_s` is replicated across all
-/// `l` slots. Unlike a zero-sum mask (which leaks exact `||x||_2^2` to King!), the King sees only uniform
-/// `C = ||x||_2^2 + rho (mod M61)` — leaking **0 bits** of `||x||_2^2` in **1 round (`16 B`/party total)**!
+/// Here `r` is unconstrained uniform in `F_M61^l` and `rho = sum_{s=0}^{l-1} r_s` is replicated across all
+/// `l` slots. Unlike a zero-sum mask (which leaks exact `||x||_2^2` to King), the King sees only uniform
+/// `C = ||x||_2^2 + rho (mod M61)` — leaking 0 bits of `||x||_2^2` in 1 round (`16 B`/party total).
 #[derive(Debug)]
 pub struct CorrelatedSumPair {
     sh_r_2d: Vec<u64>,
@@ -1340,7 +1326,7 @@ impl CorrelatedSumPair {
 /// Output of the 1-round `16 B` Correlated Sum-Pair `RMSNorm` squared-norm fold.
 #[derive(Clone, Debug)]
 pub struct BlindedNormFoldResult {
-    /// Public uniformly random scalar `C = ||x||_2^2 + rho (mod M61)` seen by King (0 bits leaked!).
+    /// Public uniformly random scalar `C = ||x||_2^2 + rho (mod M61)` seen by King (0 bits leaked).
     pub king_blinded_scalar: u64,
     /// Fresh degree-`d` replicated packed sharing `[[ ||x||_2^2 * 1 ]]_d` across all `N` holders.
     pub sh_norm_sq_rep_d: Vec<u64>,
@@ -1351,13 +1337,13 @@ pub struct BlindedNormFoldResult {
 }
 
 /// Collapse `D / l` degree-`d` packed blocks `sh_x_blocks` into a fresh degree-`d` replicated sharing of
-/// `||x||_2^2` in **1 round (`16 B`/party total, 0 bits of `||x||_2^2` leaked!)**.
+/// `||x||_2^2` in 1 round (`16 B`/party total, 0 bits of `||x||_2^2` leaked).
 ///
 /// The King first runs the `O(N)` `SCRAPE` check over all `N` masked degree-`2d` contributions; on the happy
-/// path it then folds all `l` slots with ONE length-`(2d + 1)` dot product, otherwise it Berlekamp-Welch
+/// path it then folds all `l` slots with one length-`(2d + 1)` dot product, otherwise it Berlekamp-Welch
 /// decodes (blaming liars) or aborts beyond the decoding radius.
 ///
-/// Consumes `pair: CorrelatedSumPair` **by value** so single-use mask material cannot be reused;
+/// Consumes `pair: CorrelatedSumPair` by value so single-use mask material cannot be reused;
 /// `pair` is automatically zeroized when dropped at the end of this function.
 pub fn rmsnorm_correlated_sum_pair_fold(
     ctx: &PssContext,
@@ -1375,7 +1361,7 @@ pub fn rmsnorm_correlated_sum_pair_fold(
     };
     let n = ctx.n;
 
-    // 1. Local square & collapse across all D/l blocks -> ONE degree-2d polynomial (0 rounds, 0 bytes):
+    // 1. Local square & collapse across all D/l blocks -> one degree-2d polynomial (0 rounds, 0 bytes):
     let mut sh_sq_sum = vec![0u64; n];
     for blk in sh_x_blocks {
         if blk.len() != n {
@@ -1400,7 +1386,7 @@ pub fn rmsnorm_correlated_sum_pair_fold(
     let mut sh_norm_sq_rep_d = vec![0u64; n];
     m61_sub_from_const_slice(king_blinded_scalar, &pair.sh_rho_rep_d, &mut sh_norm_sq_rep_d);
 
-    // `pair` is dropped and zeroized here!
+    // `pair` is dropped and zeroized here.
     Ok(BlindedNormFoldResult {
         king_blinded_scalar,
         sh_norm_sq_rep_d,
@@ -1429,8 +1415,8 @@ pub struct RmsNormMpcResult {
     pub scalar_log: MpcRoundLog,
 }
 
-/// End-to-end **secret-shared `M61` `RMSNorm`** across all `D = sh_x_blocks.len() * ctx.l` dimensions
-/// (e.g., `D = 5120`), leaking **0 bits** of `x` or `||x||_2^2` (even of its magnitude!).
+/// End-to-end secret-shared `M61` `RMSNorm` across all `D = sh_x_blocks.len() * ctx.l` dimensions
+/// (e.g., `D = 5120`), leaking 0 bits of `x` or `||x||_2^2` (even of its magnitude).
 ///
 /// Pipeline (every opening `SCRAPE`-verified, rounds counted in [`RmsNormMpcResult::log`]):
 /// 1. `rmsnorm_correlated_sum_pair_fold` (1 round, consumes `pair` by value, `16 B`/holder).
@@ -1458,7 +1444,7 @@ pub fn rmsnorm_mpc_m61(
     }
     let mut log = MpcRoundLog::default();
 
-    // 1. 1-round 16 B Correlated Sum-Pair squared-norm fold (consumes single-use `pair`!).
+    // 1. 1-round 16 B Correlated Sum-Pair squared-norm fold (consumes single-use `pair`).
     let fold = rmsnorm_correlated_sum_pair_fold(ctx, sh_x_blocks, pair)?;
     log.rounds += 1;
     log.openings += 1;
@@ -1498,7 +1484,7 @@ pub fn rmsnorm_mpc_m61(
     let mut sh_s_fp = vec![0u64; ctx.n];
     m61_add_const_slice(&sh_mean_sq, eps_fp, &mut sh_s_fp);
 
-    // 3. Oblivious secret-shared rsqrt(s) over the FULL non-negative M61 range (no 40-bit wrap hazard).
+    // 3. rsqrt(s) over the whole non-negative M61 range.
     let rsqrt_res = rsqrt.eval_mpc_m61(ctx, &sh_s_fp, F_S, F_OUT, RSQRT_INPUT_BITS, rng)?;
     log.absorb(&rsqrt_res.log);
 

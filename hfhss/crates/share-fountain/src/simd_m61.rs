@@ -109,7 +109,7 @@ mod avx2 {
     }
 
     /// Exact canonical `(a * b) mod M61` using 4 `vpmuludq` with `32b / 29b` split (`2^61 == 1, 2^64 == 8`):
-    /// `vpmuludq` ignores the high 32 bits natively, eliminating BOTH input `vpand` masks!
+    /// `vpmuludq` ignores the high 32 bits natively, eliminating both input `vpand` masks.
     #[target_feature(enable = "avx2")]
     #[inline]
     unsafe fn m61_mul_pre_x4(
@@ -1358,7 +1358,7 @@ mod avx2 {
         mul_q_pre_x4(a, b0, b1, m29, m30, m58, q, two_q, zero)
     }
 
-    /// 8-lane (2x4 ILP) parallel Horner evaluation mod `Q_STREAM` (used by `PssContext::rand_zero` over `Q_STREAM`!).
+    /// 8-lane (2x4 ILP) parallel Horner evaluation mod `Q_STREAM` (used by `PssContext::rand_zero` over `Q_STREAM`).
     #[target_feature(enable = "avx2")]
     pub unsafe fn qstream_horner_eval_multi_avx2(
         coeffs: &[u64],
@@ -1496,7 +1496,7 @@ mod avx2 {
         let bp = b.as_ptr();
         let mut res = 0u64;
         let mut i = 0usize;
-        // 16 vectors = 64 elements per lazy Proth-58 fold (zero inner-loop reduction!).
+        // 16 vectors = 64 elements per lazy Proth-58 fold (zero inner-loop reduction).
         while i + 4 <= n {
             let chunk_end = (i + 64).min(n & !3);
             let (mut acc00, mut accmid, mut acc11) = (zero, zero, zero);

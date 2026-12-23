@@ -1,39 +1,35 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Unsigned-Shift `2^{b-f}` Dense `C_msb(X)` Truncation over Mersenne primes (`M61 = 2^61 - 1`, `M31 = 2^31 - 1`)
-//! with mandatory degree-`(d + l - 1)` mask blinding (preventing Trap 2B polynomial-division `r_msb` leaks).
+//! One-round truncation by a dense `C_msb(X)` polynomial over a Mersenne prime `p = 2^b - 1` (`M61` or `M31`).
 //!
-//! ## Exact Mersenne Wrap Identity (Theorem 2.1)
-//! For prime `p = 2^b - 1`, signed input `x in [-2^{b-2}, 2^{b-2} - 1]`, shifted unsigned
-//! `x_tilde = x + 2^{b-2} in [0, 2^{b-1} - 1]`, and uniform `r in [0, p - 1]`:
-//! let `c = (x_tilde + r) mod p`, `r_msb = floor(r / 2^{b-1})`, `c_msb = floor(c / 2^{b-1})`.
-//! Then the wrap bit `w = 1[x_tilde + r >= p]` satisfies `w == (1 - c_msb) * r_msb` identically (`0` failure
-//! probability!), and:
+//! ## The wrap bit
+//! Let `x in [-2^{b-2}, 2^{b-2} - 1]`, `x_tilde = x + 2^{b-2} in [0, 2^{b-1} - 1]`, `r` uniform in `[0, p - 1]`,
+//! `c = (x_tilde + r) mod p`, `r_msb = floor(r / 2^{b-1})` and `c_msb = floor(c / 2^{b-1})`. The wrap bit
+//! `w = 1[x_tilde + r >= p]` is always `(1 - c_msb) * r_msb`, so
 //!
 //! `[[x_hat]]_{d+l-1} = C_sh(X) - [[r >> f]]_d + 2^{b-f} * C_bar_msb(X) * [[r_msb]]_d - 2^{b-f-2} (mod p)`
 //!
-//! has error `x_hat - floor(x / 2^f) in {0, +1}` strictly (eliminating the `-0.25` ULP systematic bias caused
-//! by dropping the `+w` term in signed truncation), with unbiased stochastic rounding (`|bias| <= 2^{-(f+1)}`).
+//! satisfies `x_hat - floor(x / 2^f) in {0, 1}`, and rounds stochastically with bias at most `2^{-(f+1)}`.
 //!
-//! ## Trap 2B Masking Law
-//! Because `C_bar_msb(X) * [[r_msb]]_d` has degree `d + l - 1`, opening the output directly under a degree-`d`
-//! mask leaves the top `l - 1` coefficients of `2^{b-f} * C_bar_msb(X) * R_msb(X)` completely unmasked!
-//! [`HighDegreeShare`] enforces in the type/runtime API that any masked opening uses a mask of degree
-//! `>= d + l - 1` (or reduces via `dik_deg_red` back to degree `d` first).
+//! ## Which masks may open the result
+//! `C_bar_msb(X) * [[r_msb]]_d` has degree `d + l - 1`. Opening it under a mask of degree `d` leaves its top `l - 1`
+//! coefficients in the clear, and dividing them by the public `C_bar_msb(X)` gives the top coefficients of the
+//! sharing of `r_msb`: with `t` shares, that is every bit of it ([`recover_low_degree_masked_msb_m61`] does this).
+//! [`HighDegreeShare`] therefore opens only under a mask of degree `>= d + l - 1`, or after `dik_deg_red`.
 
 use crate::packed_pss::{
-    m61_add, m61_from_i128, m61_inv, m61_mul, m61_neg, m61_pow, m61_sub, mod_add, mod_mul, mod_sub,
+    m61_add, m61_inv, m61_mul, m61_neg, m61_pow, m61_sub, mod_add, mod_mul, mod_sub,
     poly_eval_m61, poly_interp_m61, DecodeError, FountainRng, PssContext, M31, M61,
 };
 use crate::simd_m61::{
     m61_add_assign, m61_add_const_inplace, m61_add_slice, m61_mul_scalar_inplace, m61_mul_slice, m61_sub_slice,
 };
 
-/// Unified error type for `share-fountain` truncation, high-degree share masking, and Regime B execution.
+/// Errors of truncation, masking and the worker bridge.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FountainError {
     /// Input `x` lies outside the exact wrap-free domain `[-2^{b-2}, 2^{b-2} - 1]`.
     OutOfDomain { x: i64, min_allowed: i64, max_allowed: i64 },
-    /// Attempted to blind/open a degree-`share_deg` polynomial with a lower-degree mask `mask_deg` (Trap 2B!).
+    /// Attempted to blind/open a degree-`share_deg` polynomial with a lower-degree mask `mask_deg`.
     MaskDegreeTooLow { share_deg: usize, mask_deg: usize },
     /// Opening degree `open_deg` equals or exceeds committee size `committee_n` (`open_deg >= N`).
     OpenDegreeExceedsCommittee { open_deg: usize, committee_n: usize },
@@ -52,7 +48,7 @@ pub enum FountainError {
     CommitteeAbort { stage: &'static str },
 }
 
-/// Backwards-compatible alias for [`FountainError`].
+/// [`FountainError`] under the name the truncation functions use.
 pub type TruncError = FountainError;
 
 impl std::fmt::Display for FountainError {
@@ -64,7 +60,7 @@ impl std::fmt::Display for FountainError {
             Self::MaskDegreeTooLow { share_deg, mask_deg } => {
                 write!(
                     f,
-                    "Trap 2B violation: refusing to mask degree-{share_deg} share with degree-{mask_deg} mask (need >= {share_deg})"
+                    "refusing to mask degree-{share_deg} share with degree-{mask_deg} mask (need >= {share_deg})"
                 )
             }
             Self::OpenDegreeExceedsCommittee { open_deg, committee_n } => {
@@ -166,12 +162,12 @@ pub fn scalar_unsigned_shift_trunc_checked(x: i64, r: u64, bits: u32, f: u32) ->
 }
 
 // =========================================================================================================
-// Packed Shamir Dense C_msb(X) Truncation with Mandatory Degree-(d + l - 1) Mask Discipline
+// Packed truncation and the masks its output needs
 // =========================================================================================================
 
 /// Preprocessed 1-correlation dense `C_msb` truncation tuple over `PssContext`.
 ///
-/// Stores ONLY **1** dense packed sharing `sh_r_msb` (vs `l` sparse sharings in naive approaches!).
+/// Stores only 1 dense packed sharing `sh_r_msb` (vs `l` sparse sharings in naive approaches).
 #[derive(Clone, Debug)]
 pub struct DenseCmsbPreproc {
     /// Random mask `r` shared at degree `deg_in` (`d` or `2d`) matching the input share degree.
@@ -187,7 +183,7 @@ pub struct DenseCmsbPreproc {
 }
 
 impl DenseCmsbPreproc {
-    /// Generate a fresh offline correlated tuple `(sh_r_in, sh_r_shift, sh_r_msb)` for shift `f`.
+    /// Deal a fresh tuple `(sh_r_in, sh_r_shift, sh_r_msb)` for shift `f`.
     pub fn generate(ctx: &PssContext, deg_in: usize, shift_f: u32, rng: &mut FountainRng) -> Result<(Self, Vec<u64>), TruncError> {
         let bits = mersenne_bits(ctx.q)?;
         assert!(shift_f > 0 && shift_f < bits - 1);
@@ -206,7 +202,7 @@ impl DenseCmsbPreproc {
 }
 
 /// Typed high-degree blinding mask enforcing `mask_deg >= ctx.d + ctx.l - 1` (`ctx.deg_high()`)
-/// and `mask_deg < ctx.n` so Trap 2B polynomial-division leaks cannot occur on [`HighDegreeShare`].
+/// and `mask_deg < ctx.n`, the masks a [`HighDegreeShare`] may be opened under.
 #[derive(Debug)]
 pub struct Degree2dZeroMask {
     shares: Vec<u64>,
@@ -222,7 +218,7 @@ impl Drop for Degree2dZeroMask {
 
 impl Degree2dZeroMask {
     /// Construct a typed mask from explicit shares and degree, rejecting `mask_deg < ctx.d + ctx.l - 1`,
-    /// `mask_deg >= ctx.n`, or share length mismatch with `Err(FountainError)` (zero raw panics!).
+    /// `mask_deg >= ctx.n`, or share length mismatch with `Err(FountainError)`.
     pub fn new(ctx: &PssContext, shares: Vec<u64>, mask_deg: usize) -> Result<Self, FountainError> {
         if shares.len() != ctx.n {
             return Err(FountainError::ShareLengthMismatch {
@@ -306,7 +302,7 @@ impl Degree2dZeroMask {
 /// 1-hop One-Hot `SwiGLU`.
 ///
 /// Fields `shares` and `deg` are private (read-only getters only) to prevent callers from mutating
-/// the degree tag or bypassing Trap 2B masking checks. Callers must blind with a typed
+/// the degree tag or bypassing the mask check. Callers must blind with a typed
 /// [`Degree2dZeroMask`] (`mask_deg >= ctx.d + ctx.l - 1`), reduce back to degree `d` via
 /// [`Self::reduce_to_deg_d`], or consume the share linearly inside RLWE `StreamReinsPIRe`.
 #[derive(Clone, Debug)]
@@ -335,7 +331,7 @@ impl HighDegreeShare {
     /// Blind `self` with a typed [`Degree2dZeroMask`] (`mask.deg() >= ctx.d + ctx.l - 1`) and open
     /// the masked polynomial.
     ///
-    /// Returns `Err(FountainError)` (zero raw panics!) if `mask.deg() < self.deg.max(ctx.deg_high())`,
+    /// Returns `Err(FountainError)` if `mask.deg() < self.deg.max(ctx.deg_high())`,
     /// `open_deg >= ctx.n`, or share lengths mismatch `ctx.n`.
     pub fn open_masked_checked(
         &self,
@@ -531,36 +527,34 @@ pub fn packed_dense_cmsb_trunc(
     })
 }
 
-/// Result of running the Trap 2B polynomial-division key-recovery attack against an opened degree-`(d+l-1)`
-/// truncation output.
+/// What [`recover_low_degree_masked_msb_m61`] recovered.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Trap2BAttackReport {
+pub struct MaskRecoveryReport {
     /// How many of the top `l - 1` coefficients of `R_msb(X)` were recovered verbatim.
     pub top_coeffs_recovered: usize,
     /// Total top coefficients (`l - 1`).
     pub top_coeffs_total: usize,
-    /// Whether the adversary recovered ALL `l/l` secret `r_msb` bits using its `t` shares + 1-bit guess!
+    /// Whether the adversary recovered all `l/l` secret `r_msb` bits using its `t` shares + 1-bit guess.
     pub full_rmsb_recovered: bool,
     /// Number of secret `r_msb` bits matched (when `full_rmsb_recovered == true`, equals `l`).
     pub bits_matched: usize,
 }
 
-/// Execute the Trap 2B polynomial-division attack over `M61` given an opened masked sharing
+/// Recovers `r_msb` from an opened truncation output whose mask had too low a degree, given the opened sharing
 /// `sh_opened = H_{d+l-1} + M` (together with public `bar_c_msb_slots`, adversary's `t` corrupt shares
 /// `sh_rmsb[0..t]`, and ground truth `true_rmsb_poly` / `true_rmsb_bits` for scoring).
 ///
-/// - When `M` has degree `d` (vulnerable!): recovers **`(l-1)/(l-1)`** top coefficients and **`l/l` (`64/64`)**
-///   secret `r_msb` bits (`full_rmsb_recovered == true`).
-/// - When `M` has degree `d + l - 1` (our mandatory fix!): top `l - 1` coefficients are uniformly blinded
-///   (`top_coeffs_recovered == 0`, `full_rmsb_recovered == false`).
-pub fn trap2b_poly_division_attack_m61(
+/// - `M` of degree `d`: the top `l - 1` coefficients of the sharing of `r_msb` come out exactly, and with the `t`
+///   shares and a guess of one bit, all `l` bits.
+/// - `M` of degree `d + l - 1`: the top coefficients are uniform and nothing is recovered.
+pub fn recover_low_degree_masked_msb_m61(
     ctx: &PssContext,
     sh_opened: &[u64],
     bar_c_msb_slots: &[u64],
     sh_rmsb: &[u64],
     true_rmsb_bits: &[u64],
     shift_f: u32,
-) -> Trap2BAttackReport {
+) -> MaskRecoveryReport {
     assert_eq!(ctx.q, M61);
     let d = ctx.d;
     let l = ctx.l;
@@ -575,7 +569,7 @@ pub fn trap2b_poly_division_attack_m61(
     let deg_q = l - 1;
     let lead_q = poly_bar_cmsb[deg_q];
     if lead_q == 0 {
-        return Trap2BAttackReport {
+        return MaskRecoveryReport {
             top_coeffs_recovered: 0,
             top_coeffs_total: l - 1,
             full_rmsb_recovered: false,
@@ -646,8 +640,7 @@ pub fn trap2b_poly_division_attack_m61(
         }
     }
 
-    let _ = m61_from_i128(0);
-    Trap2BAttackReport {
+    MaskRecoveryReport {
         top_coeffs_recovered,
         top_coeffs_total: l - 1,
         full_rmsb_recovered,

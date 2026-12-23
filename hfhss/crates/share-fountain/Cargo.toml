@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 license = "AGPL-3.0-or-later"
-description = "M61 grief-repelling packed Shamir share-fountain, SCRAPE-verified openings, 1-hop overlap-quad SwiGLU and Kogge-Stone RMSNorm barriers, fused packed StreamReinsPIRe bridge, and T=8 MTP speculative conveyor"
+description = "Packed Shamir secret sharing over M61 for private inference by a committee: checked openings, liar correction with exportable slash receipts, and the layers of a Bonsai model"
 
 [dependencies]
 blake3 = { workspace = true }

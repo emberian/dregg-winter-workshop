@@ -1,21 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Constant-Cadence `T = 8` Multi-Token Prediction (MTP) Speculative Conveyor without leaking the secret
-//! accepted draft count `k in {1, ..., 8}`.
+//! Speculative decoding in ticks of `T = 8` drafts whose accepted count `k in 1..=8` stays secret.
 //!
-//! Implements all four cryptographically verified conveyor primitives over `M61 = 2^61 - 1`:
-//! 1. **[`SecretRopePhasor`]:** `F = 28b` fixed-point complex RoPE phasor recurrence (`theta = 10^7`,
-//!    `32` pairs = `64`-dim partial RoPE on `256`-dim GQA heads) with periodic 1-step Newton unit-circle
-//!    renormalization every `64` ticks (`max_err < 2e-5`, `|c^2 + s^2 - 1| < 1e-8` over `73k+` tokens!).
-//! 2. **[`TwoStageMaskedSoftmax`] & [`ObliviousKvCache`]:** Deterministic `8m`-slot GQA KV cache +
-//!    two-stage valid-bit masking (`l_tilde = l - M*(1 - v)` for `max`, then `w = v * poly_exp(v * (l - l_max))`),
-//!    eliminating the `3.43e30` polynomial `exp` explosion while guaranteeing exact `0.0` weight on rejected drafts!
-//! 3. **[`ObliviousConv1dState`]:** Causal `W_conv = 4` (`3`-slot history buffer) 1-round oblivious rollback
-//!    across all `48` GDN layers (`C^{(m+1)}[r] = sum_{j=0}^7 e_k[j] * Z[j + 1 + r]`), bit-exact for every
-//!    `k in 1..=8` (both scalar and packed `M61` Shamir shares).
-//! 4. **[`DivisionFreeGdnConveyor`]:** Chunkwise WY parallel forward + **division-free rank-1 suffix-decay
-//!    GDN state rollback** `S_{t+k} = Gamma_sel * S_t + sum_{j=1}^8 k_j (w_j * delta_j)^T` (`< 1e-12` exactness
-//!    even at extreme forget gate `alpha = 1e-4`, generalized to `TreeShape` speculative trees, and `7.94x` less
-//!    communication than `8x` matrix mux!).
+//! Every tick has the same shape whatever `k` is; `k` enters only as a shared one-hot vector `e_k`.
+//! 1. [`SecretRopePhasor`]: the RoPE phase of a secret position as a fixed-point (`F = 28`) rotation, with a Newton
+//!    step back to the unit circle every 64 ticks.
+//! 2. [`two_stage_masked_softmax`] and [`ObliviousKvCache`]: all eight drafts are appended with validity bits.
+//!    Invalid logits are excluded from the maximum by a shift and from the weights by a product, so the
+//!    polynomial `exp` never sees an argument outside its domain.
+//! 3. [`ObliviousConv1dState`]: the 3-slot history of a causal width-4 `conv1d` after `k` drafts, one inner
+//!    product with `e_k` per slot.
+//! 4. [`DivisionFreeGdnConveyor`]: the GDN state after `k` drafts as one rank-8 update with suffix decays, instead
+//!    of selecting among eight matrices. Also for draft trees.
+//!
+//! The `f64` versions are the cleartext reference; the `*_packed_m61` functions are their share-level steps.
 
 use crate::packed_pss::{m61_add, m61_mul, DecodeError, PssContext, M61};
 
@@ -38,7 +35,7 @@ pub const GDN_DIM: usize = 128;
 pub const CONV1D_WIDTH: usize = 4;
 
 /// Derive local prefix validity bits `v[j] = sum_{r=j}^7 e_k[r]` from secret one-hot accepted count
-/// `e_k[r] = 1[k == r + 1]` (`0` multiplications!). Notice `v[0] == 1` always.
+/// `e_k[r] = 1[k == r + 1]` (`0` multiplications). Notice `v[0] == 1` always.
 pub fn prefix_valid_bits_from_onehot_u64(e_k: &[u64; T_MTP]) -> [u64; T_MTP] {
     let mut v = [0u64; T_MTP];
     let mut acc = 0u64;
@@ -98,7 +95,7 @@ pub fn rope_partial_clear(v: &mut [f64], pos: usize, rotary_pairs: usize, theta:
 }
 
 /// Secret-position complex RoPE phasor state `(cos(L_true * omega_f), sin(L_true * omega_f))` maintained
-/// in fixed-point `F = 28b` (products `56b < 61b` fit cleanly inside `M61`!) with periodic 1-step Newton
+/// in fixed-point `F = 28b` (products `56b < 61b` fit cleanly inside `M61`) with periodic 1-step Newton
 /// unit-circle renormalization every `renorm_every` ticks (`64` default).
 #[derive(Clone, Debug)]
 pub struct SecretRopePhasor {
@@ -113,7 +110,7 @@ pub struct SecretRopePhasor {
     /// Current fixed-point phasor state (`c_st[f]`, `s_st[f]`) scaled by `2^f_bits`.
     pub c_st: Vec<i64>,
     pub s_st: Vec<i64>,
-    /// Total conveyor ticks executed (public; leaks 0 bits of accepted counts!).
+    /// Total conveyor ticks executed (public; leaks 0 bits of accepted counts).
     pub ticks: usize,
 }
 
@@ -154,7 +151,7 @@ impl SecretRopePhasor {
     }
 
     /// Compute the rotated phasor `(c_delta, s_delta)` for draft offset `delta in 0..8` via local
-    /// public `2 x 2` rotation `R_f(delta) * (c_st, s_st)` (`0` secret multiplications!).
+    /// public `2 x 2` rotation `R_f(delta) * (c_st, s_st)` (`0` secret multiplications).
     pub fn draft_phasor_at_offset(&self, delta: usize) -> (Vec<i64>, Vec<i64>) {
         let mut c_out = vec![0i64; self.rotary_pairs];
         let mut s_out = vec![0i64; self.rotary_pairs];
@@ -245,15 +242,15 @@ impl SecretRopePhasor {
 // =========================================================================================================
 
 /// Standard unclamped MPC degree-64 polynomial `exp(u) = (1 + u / 64)^64` (6 squarings in MPC).
-/// Accurate on `[-12, 0]`, explodes catastrophically to `3.43e30` at `u = -256` if fed naive `-M*(1-v)`!
+/// Accurate on `[-12, 0]`, explodes catastrophically to `3.43e30` at `u = -256` if fed naive `-M*(1-v)`.
 #[inline]
 pub fn poly_exp_deg64(u: f64) -> f64 {
     (1.0 + u / 64.0).powi(64)
 }
 
-/// Compute **two-stage masked softmax weights** over physical KV logits `logits` and secret validity bits
+/// Compute two-stage masked softmax weights over physical KV logits `logits` and secret validity bits
 /// `valid in {0.0, 1.0}` (with at least one `valid[s] == 1.0`):
-/// 1. Stage 1 (linear shift): `l_tilde[s] = logits[s] - big_m * (1 - valid[s])` -> exact `l_max` over valid slots!
+/// 1. Stage 1 (linear shift): `l_tilde[s] = logits[s] - big_m * (1 - valid[s])` -> exact `l_max` over valid slots.
 /// 2. Stage 2 (domain-safe exp + exact zeroing): `u_hat[s] = valid[s] * (logits[s] - l_max)` ->
 ///    `w[s] = valid[s] * exp_fn(u_hat[s])`, normalized by `sum_s w[s]`.
 pub fn two_stage_masked_softmax(
@@ -272,7 +269,7 @@ pub fn two_stage_masked_softmax(
             l_max = l_tilde;
         }
     }
-    // Stage 2: clamp invalid inputs to u_hat = 0 (strictly inside poly_exp domain!) and multiply output by v_s
+    // Stage 2: clamp invalid inputs to u_hat = 0 (strictly inside poly_exp domain) and multiply output by v_s
     let mut weights = Vec::with_capacity(logits.len());
     let mut denom = 0.0f64;
     for (&l, &v) in logits.iter().zip(valid) {
@@ -288,7 +285,7 @@ pub fn two_stage_masked_softmax(
 }
 
 /// Deterministic fixed-shape (`8m` physical slots after `m` ticks) oblivious GQA KV cache.
-/// Leaks **0 bits** of the accepted counts `k_0, ..., k_{m-1}`!
+/// Leaks 0 bits of the accepted counts `k_0, ..., k_{m-1}`.
 #[derive(Clone, Debug)]
 pub struct ObliviousKvCache {
     pub head_dim: usize,
@@ -399,7 +396,7 @@ impl ObliviousConv1dState {
 }
 
 /// Full `N`-holder Packed Shamir `M61` 1-round `conv1d` 3-slot rollback (3 fused `DIK` degree reductions
-/// per packed block of `l` channels!).
+/// per packed block of `l` channels).
 ///
 /// Inputs:
 /// - `sh_slots[0..3]`: degree-`d` packed shares of `[c_{-3}, c_{-2}, c_{-1}]` (for 1 block of `l` channels),
@@ -431,7 +428,7 @@ pub fn conv1d_rollback_packed_m61(
                 acc_2d[i] = m61_add(acc_2d[i], m61_mul(sh_ek_rep[j][i], z[j + 1 + r][i]));
             }
         }
-        // 1 fused DIK degree reduction back to degree d (verified degree-2d opening)!
+        // 1 fused DIK degree reduction back to degree d (verified degree-2d opening).
         *slot_out = ctx.dik_deg_red(&acc_2d, &double_sharings[r].0, &double_sharings[r].1)?.shares;
     }
     Ok(out)
@@ -441,7 +438,7 @@ pub fn conv1d_rollback_packed_m61(
 // 4. Division-Free Rank-1 Suffix-Decay GDN State Rollback (Chain + TreeShape + Packed M61)
 // =========================================================================================================
 
-/// Outputs of the chunkwise WY parallel GDN forward pass over `T = 8` drafts (never materializes `S_1..S_8`!).
+/// Outputs of the chunkwise WY parallel GDN forward pass over `T = 8` drafts (never materializes `S_1..S_8`).
 #[derive(Clone, Debug)]
 pub struct GdnChunkForward {
     /// Parallel chunkwise attention outputs `o_0..o_7` (each len `dim`).
@@ -451,12 +448,12 @@ pub struct GdnChunkForward {
     /// Prefix decays `Gamma[m] = prod_{r=0..=m} alpha[r]`.
     pub gamma_pref: [f64; T_MTP],
     /// Division-free suffix decays `gamma_suf[j][m] = prod_{r=j+1..=m} alpha[r]` (`gamma_suf[j][j] = 1.0`,
-    /// `0.0` for `m < j`), strictly in `[0, 1]` with ZERO division!
+    /// `0.0` for `m < j`), strictly in `[0, 1]` with zero division.
     pub gamma_suf: [[f64; T_MTP]; T_MTP],
 }
 
 /// Constant-size `dim x dim` Gated-DeltaNet recurrent state with exact division-free rank-1 suffix-decay
-/// `T = 8` speculative rollback (`< 1e-12` exactness even at extreme forget gate `alpha = 1e-4`!).
+/// `T = 8` speculative rollback (`< 1e-12` exactness even at extreme forget gate `alpha = 1e-4`).
 #[derive(Clone, Debug)]
 pub struct DivisionFreeGdnConveyor {
     pub dim: usize,
@@ -526,7 +523,7 @@ impl DivisionFreeGdnConveyor {
         (states, outs)
     }
 
-    /// Chunkwise WY parallel forward pass over `T = 8` drafts (reads `S_t` once, NEVER materializes `S_1..S_8`!).
+    /// Chunkwise WY parallel forward pass over `T = 8` drafts (reads `S_t` once, never materializes `S_1..S_8`).
     pub fn chunkwise_forward(
         &self,
         ks: &[Vec<f64>],
@@ -542,7 +539,7 @@ impl DivisionFreeGdnConveyor {
         assert_eq!(betas.len(), T_MTP);
         let d = self.dim;
 
-        // 1. Prefix and division-free suffix decays (strictly in [0, 1], zero division!)
+        // 1. Prefix and division-free suffix decays (strictly in [0, 1], zero division)
         let mut gamma_pref = [0.0f64; T_MTP];
         let mut prod = 1.0f64;
         for m in 0..T_MTP {
@@ -573,7 +570,7 @@ impl DivisionFreeGdnConveyor {
             }
         }
 
-        // 3. Tiny 8x8 triangular solve for deltas and outputs (vectors only!)
+        // 3. Tiny 8x8 triangular solve for deltas and outputs (vectors only)
         let mut deltas = vec![vec![0.0f64; d]; T_MTP];
         let mut outputs = vec![vec![0.0f64; d]; T_MTP];
         for j in 0..T_MTP {
@@ -611,7 +608,7 @@ impl DivisionFreeGdnConveyor {
         }
     }
 
-    /// **Division-Free Rank-1 Suffix-Decay GDN Rollback** (`ZERO 8x matrix mux`, `1` fused degree reduction!):
+    /// Division-Free Rank-1 Suffix-Decay GDN Rollback (`zero 8x matrix mux`, `1` fused degree reduction):
     ///
     /// `Gamma_sel = sum_{m=0}^7 e_k[m] * Gamma[m]`
     /// `w_j       = sum_{m=j}^7 e_k[m] * gamma_suf[j][m]`
@@ -645,7 +642,7 @@ impl DivisionFreeGdnConveyor {
         }
     }
 
-    /// **Generalized Tree-Speculation Rank-1 Suffix-Decay Rollback** (e.g., `TreeShape::default_tree()`
+    /// Generalized Tree-Speculation Rank-1 Suffix-Decay Rollback (e.g., `TreeShape::default_tree()`
     /// with `parents = [usize::MAX, 0, 1, 2, 3, 0, 1, 2]`): replaces chain suffix decay with tree-ancestor
     /// path decay `gamma_tree[j][v] = prod_{u on strict path (j -> v]} alpha[u]` (`0` if `j` is not an ancestor of `v`).
     pub fn rollback_tree(
@@ -694,7 +691,7 @@ impl DivisionFreeGdnConveyor {
 }
 
 /// Packed `M61` Shamir 1-row fused GDN rank-1 rollback (`1` single `DIK` degree reduction for an entire
-/// `l = 128` row of `S_t`, achieving `7.94x` less online comm than an `8x` matrix mux!).
+/// `l = 128` row of `S_t`, achieving `7.94x` less online comm than an `8x` matrix mux).
 ///
 /// Computes `[[S_{t+k}[row, :]]]_d` from:
 /// - `sh_s_row_d`: degree-`d` packed sharing of row `i` of `S_t` (`l = 128` columns),

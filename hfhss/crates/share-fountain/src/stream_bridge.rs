@@ -1,34 +1,28 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Fused Algebraic Packed `StreamReinsPIRe` Bridge (Regime B), Cross-`(User x MTP-Token)`
-//! Uniform-Share Projection Adapter (Regime A, `0` GEMM repack!), and [`ShareFountainBackend`] wiring
-//! for `bonsai-model`.
+//! Projections by untrusted workers, for shares held by the committee.
 //!
-//! ## Regime B (1 Cloud GPU + 58-bit Proth `Q_STREAM` `StreamReinsPIRe`)
-//! - Uses `dark_pouw::stream_reinspire::Q_STREAM = 288_230_373_735_792_641` (`2^58 - 9 * 2^28 + 1`,
-//!   `r_Q == 1`, `2^28 | (Q_STREAM - 1)`), natively supporting exact radix-2 negacyclic NTT for every
-//!   power-of-two ring degree `n <= 4096` and exact Proth Delta alignment `Q_STREAM % 2^k == 1` (`k <= 28`).
-//! - **Fused Algebraic Packed Query:** Holders keep replicated degree-`d` shares `U_k(alpha_i)` of the RLWE
-//!   secret `S`, compute `u_i = -U(alpha_i) * A` via `ProthNtt`, apply `L^{-1}` (inverting both per-channel
-//!   `RMSNorm` gain `g` and `H_block(signs * ·)`), pack `l`-slices with `ell_s(alpha_i)`, add offline
-//!   small-noise share `E_b(alpha_i)` AND **mandatory degree-`2d` zero-slot blinding `[[0]]_{2d}`** (eliminating
-//!   the 100% degree distinguisher between `x = 0` and `x != 0`!), uploading ONLY `K / l` scalars/holder!
-//! - **GPU-Prepacked `B*_b(alpha_i)` + Packed BFV Decryption (`Q_STREAM -> M61`):** GPU pre-packs public `b*`
-//!   into `N_out / l` scalars/holder (`l`-fold smaller egress); holders decrypt in the packed domain and lift
-//!   back to `M61` using exact BFV rounding + dense `C_msb` wrap-lift enforcing the exact noise margin
+//! ## Regime B: one GPU worker, encrypted queries
+//! The worker evaluates `StreamReinsPIRe` over the 58-bit prime `Q_STREAM = 2^58 - 9 * 2^28 + 1`, which has an NTT
+//! for every ring degree up to 4096 and is 1 modulo every `2^k`, `k <= 28`.
+//! - Query: holders keep degree-`d` shares `U_k(alpha_i)` of the RLWE secret. Each computes `-U(alpha_i) * A`,
+//!   applies `L^{-1}` (the `RMSNorm` gain and `H_block(signs * .)`), packs slices of `l`, and adds its share of the
+//!   noise and a degree-`2d` sharing of zero. Without that last term the degree of the message tells `x = 0` from
+//!   `x != 0`. It uploads `K / l` words.
+//! - Reply: the worker packs its public `b*` into `N_out / l` words per holder. Holders decrypt in packed form and
+//!   lift to `M61` by BFV rounding and the wrap bit of [`crate::trunc_m61`], exact while
 //!   `|e_tot + e_smudge| < Delta / 2 - 2 * (Q % P_msg)`.
+//!
+//! ## Regime A: a fleet of workers, uniform shares
+//! `l = min(128, U * T)` user and draft tokens are packed across slots, so each holder's share vector is itself a
+//! valid input: a worker applies the ternary weights to it and returns a degree-`d` share of the product, with
+//! no repacking round.
 //!
 //! ## Scope of the 3-party adapter
 //! [`ShareFountainBonsaiExecutor`] serves `bonsai_model::ShareFountainExecutor`, whose inputs and outputs are
 //! 3-party `dark-3pc-core` shares. Its King roles are therefore held by parties 0 and 1, and party 2 cannot tell
 //! which of two disagreeing King copies lied without seeing `c`, so a forged re-deal ends in
-//! [`FountainError::CommitteeAbort`]. The native `N`-holder path ([`crate::cluster`], [`crate::cluster_layer`])
-//! has no 3-party boundary: Kings are hedged across vendors, disagreements are settled by public recomputation
-//! from signed arrival sets, and the forger is convicted while the round completes.
-//!
-//! ## Regime A (Distributed GPU Fleet, No FHE)
-//! - Cross-`(User x MTP-Token)` packing (`l = min(128, U * T)`): each holder evaluates `ternary_matvec_mod_q`
-//!   directly on its uniform share vector `p_i = (P_0(alpha_i), ..., P_{K-1}(alpha_i))` with **0 GEMM repack
-//!   rounds and 0 extra bytes**, preserving native `PTQ1_0` ternary weights!
+//! [`FountainError::CommitteeAbort`]. Party 2 also deals the cross-field masks alone. The native `N`-holder path
+//! ([`crate::cluster`], [`crate::cluster_layer`]) has neither limit.
 
 use crate::barriers::MpcRoundLog;
 use crate::packed_pss::{
@@ -188,14 +182,14 @@ impl ProthNtt {
         prod
     }
 
-    /// Zero-allocation fused RLWE decryption phase `a1 * u + a2 * tau_{-1}(u)` into `out` (`len = n`).
+    /// Fused RLWE decryption phase `a1 * u + a2 * tau_{-1}(u)` into `out` (`len = n`).
     #[inline]
     pub fn decrypt_phase_pair_into(&self, a1_ntt: &[u64], a2_ntt: &[u64], u_hat: &[u64], out: &mut [u64]) {
         ntt_q_simd::pointwise_decrypt_phase_q(a1_ntt, a2_ntt, u_hat, out);
         self.inv(out);
     }
 
-    /// Fused RLWE decryption phase `a1 * u + a2 * tau_{-1}(u) mod (X^n + 1, Q_STREAM)` in ONE inverse NTT,
+    /// Fused RLWE decryption phase `a1 * u + a2 * tau_{-1}(u) mod (X^n + 1, Q_STREAM)` in one inverse NTT,
     /// using `u_hat` already in NTT domain (`tau_{-1}(u)_hat[i] == u_hat[n - 1 - i]`).
     pub fn decrypt_phase_pair(&self, a1_ntt: &[u64], a2_ntt: &[u64], u_hat: &[u64]) -> Vec<u64> {
         let mut acc = vec![0u64; self.n];
@@ -290,7 +284,7 @@ pub fn apply_l_qstream(x: &[u64], signs: &[i8], gain: &[u64], block: usize) -> V
     v
 }
 
-/// In-place `L^{-1}(v) = gain^{-1} * signs * (block^{-1} * H_block(v)) mod Q_STREAM` (zero alloc).
+/// In-place `L^{-1}(v) = gain^{-1} * signs * (block^{-1} * H_block(v)) mod Q_STREAM`.
 fn apply_l_inv_qstream_inplace(v: &mut [u64], signs: &[i8], gain_inv: &[u64], gain_is_one: bool, block: usize) {
     assert!(block.is_power_of_two() && block >= 1);
     assert_eq!(v.len(), signs.len());
@@ -352,7 +346,7 @@ impl BfvWrapLiftParams {
         Self { q, k_msg, p_msg, delta, rem_q }
     }
 
-    /// 58-bit Proth `Q_STREAM` profile: for every `k_msg <= 28`, `rem_q == 1` (`r_Q == 1`!).
+    /// 58-bit Proth `Q_STREAM` profile: for every `k_msg <= 28`, `rem_q == 1` (`r_Q == 1`).
     pub fn proth_58b(k_msg: u32) -> Self {
         let p = Self::new(Q_STREAM as u128, k_msg);
         if k_msg <= STREAM_PROTH_MAX_DELTA_BITS {
@@ -366,9 +360,9 @@ impl BfvWrapLiftParams {
         Self::new((1u128 << 88) - 255, k_msg)
     }
 
-    /// Exact zero-failure noise margin `Delta / 2 - 2 * (Q % P_msg)`.
+    /// Noise margin `Delta / 2 - 2 * (Q % P_msg)`.
     ///
-    /// Keeping `|e_tot + e_smudge| < max_noise_margin()` guarantees **0** BFV off-by-1 wrap failures across
+    /// Keeping `|e_tot + e_smudge| < max_noise_margin()` guarantees 0 BFV off-by-1 wrap failures across
     /// the entire signed message domain `[-2^{k_msg - 2}, 2^{k_msg - 2} - 1]`.
     #[inline]
     pub fn max_noise_margin(&self) -> u128 {
@@ -387,7 +381,7 @@ impl BfvWrapLiftParams {
     #[inline]
     pub fn round_and_lift_scalar(&self, z: u128, r: u64, r_msb: u64) -> i64 {
         debug_assert!(z < self.q);
-        // Compute (z * p_msg + q / 2) / q using exact 256-bit split (safe up to 88b * 40b = 128b!)
+        // Compute (z * p_msg + q / 2) / q using exact 256-bit split (safe up to 88b * 40b = 128b)
         let c = (((z * self.p_msg + self.q / 2) / self.q) & (self.p_msg - 1)) as u64;
         let c_msb = (c >> (self.k_msg - 1)) & 1;
         let w = (1 - c_msb) * r_msb;
@@ -396,10 +390,10 @@ impl BfvWrapLiftParams {
 }
 
 // =========================================================================================================
-// 3. Regime B: Fused Algebraic Packed Query + GPU-Prepacked B* + Packed BFV Decrypt (Q_STREAM -> M61)
+// 3. Regime B: packed query, packed reply, packed decryption (Q_STREAM -> M61)
 // =========================================================================================================
 
-/// Public + offline session material for Regime B Fused Algebraic Packed `StreamReinsPIRe` over `Q_STREAM`.
+/// Public + offline session material for Regime B Packed `StreamReinsPIRe` over `Q_STREAM`.
 #[derive(Clone, Debug)]
 pub struct RegimeBSessionMaterial {
     pub ctx_q: PssContext,
@@ -416,17 +410,17 @@ pub struct RegimeBSessionMaterial {
     pub holder_u: Vec<Vec<u64>>,
     /// Ground-truth ternary RLWE secret `S mod Q_STREAM` (for test/audit reference).
     pub secret_s_mod_q: Vec<u64>,
-    /// Pre-transformed forward NTTs of `holder_u[i]` (reused across query & multi-block decrypt!).
+    /// Pre-transformed forward NTTs of `holder_u[i]` (reused across query & multi-block decrypt).
     holder_u_hat: Vec<Vec<u64>>,
     gain_inv_is_one: bool,
 }
 
-/// Offline preprocessing for one Regime B Fused Algebraic Packed Query (`K / l` blocks).
+/// Offline preprocessing for one Regime B Packed Query (`K / l` blocks).
 #[derive(Clone, Debug)]
 pub struct FusedQueryPreproc {
     /// Offline small-noise packed shares `sh_e_d[b][i]` encoding `L^{-1}(E)` at degree `d`.
     pub sh_e_d: Vec<Vec<u64>>,
-    /// **Mandatory** degree-`2d` zero-slot blinding `sh_zero_2d[b][i]` preventing high-degree distinguishers!
+    /// Degree-`2d` zero-slot blinding `sh_zero_2d[b][i]` preventing high-degree distinguishers.
     pub sh_zero_2d: Vec<Vec<u64>>,
     /// Ground-truth total noise `E mod Q_STREAM` (for exact noise-check / testing).
     pub e_mod_q: Vec<u64>,
@@ -571,7 +565,7 @@ impl RegimeBSessionMaterial {
         }
 
         // Build matching Galois key KskUpload: b_l = -ksk_a[l] * S + e_l + z^l * tau_5(S) mod Q_STREAM.
-        // Forward-NTT `secret_s_mod_q` ONCE outside the `ell` loop!
+        // Forward-NTT `secret_s_mod_q` once outside the `ell` loop.
         let s_t5 = tau_stream(5, &secret_s_mod_q);
         let mut s_hat = secret_s_mod_q.clone();
         ntt.fwd(&mut s_hat);
@@ -611,7 +605,7 @@ impl RegimeBSessionMaterial {
         (sess, KskUpload { b: b_polys })
     }
 
-    /// Generate offline small-noise `E` + mandatory degree-`2d` zero-slot blinding `[[0]]_{2d}` for 1 query.
+    /// Generate offline small-noise `E` + degree-`2d` zero-slot blinding `[[0]]_{2d}` for 1 query.
     pub fn preprocess_fused_query(&self, cbd_eta: u32, rng: &mut FountainRng) -> FusedQueryPreproc {
         let l = self.ctx_q.l;
         let blocks_k = self.k_dim / l;
@@ -637,10 +631,10 @@ impl RegimeBSessionMaterial {
         }
     }
 
-    /// **Holder-side Fused Algebraic Packed Query** (`0` extra rounds, ONLY `K / l` scalars uploaded per holder!).
+    /// Holder-side Packed Query (`0` extra rounds, only `K / l` scalars uploaded per holder).
     ///
-    /// Always adds mandatory `[[0]]_{2d}` degree-blinding (`pre.sh_zero_2d`) so all non-slot polynomial
-    /// degrees of freedom are information-theoretically uniform (zero degree distinguisher on `x == 0`!).
+    /// Always adds `[[0]]_{2d}` degree-blinding (`pre.sh_zero_2d`) so all non-slot polynomial
+    /// degrees of freedom are information-theoretically uniform (zero degree distinguisher on `x == 0`).
     pub fn build_fused_packed_query(
         &self,
         sh_x_2d: &[Vec<u64>],
@@ -650,8 +644,8 @@ impl RegimeBSessionMaterial {
         self.build_fused_packed_query_inner(sh_x_2d, delta, pre, true)
     }
 
-    /// Internal builder allowing falsifier tests to demonstrate the 100% degree distinguisher when `[[0]]_{2d}`
-    /// is omitted (`include_zero_2d = false`). Production callers MUST use [`Self::build_fused_packed_query`].
+    /// Internal builder allowing falsifier tests to demonstrate the degree distinguisher when `[[0]]_{2d}`
+    /// is omitted (`include_zero_2d = false`). Everything else uses [`Self::build_fused_packed_query`].
     #[doc(hidden)]
     pub fn build_fused_packed_query_inner(
         &self,
@@ -700,11 +694,11 @@ impl RegimeBSessionMaterial {
         holder_msgs
     }
 
-    /// **GPU-side Unpack** of the `K / l` fused packed query scalars per holder into exact LWE query
-    /// `B_in = -S * A + E + Delta * L(x) mod Q_STREAM`!
+    /// GPU-side Unpack of the `K / l` fused packed query scalars per holder into exact LWE query
+    /// `B_in = -S * A + E + Delta * L(x) mod Q_STREAM`.
     ///
     /// # Panics
-    /// Fail-closed abort when a block's holder messages are corrupted beyond the Berlekamp-Welch radius (or the
+    /// When a block's holder messages are corrupted beyond the Berlekamp-Welch radius (or the
     /// committee has no redundancy at degree `2d`); [`Self::try_gpu_unpack_fused_query`] returns that as an error.
     pub fn gpu_unpack_fused_query(&self, holder_msgs: &[Vec<u64>]) -> Vec<u64> {
         self.try_gpu_unpack_fused_query(holder_msgs)
@@ -732,7 +726,7 @@ impl RegimeBSessionMaterial {
         Ok(apply_l_qstream(&v_gpu, &self.signs, &self.gain, self.hadamard_block))
     }
 
-    /// **GPU-Prepacked `B*_b(alpha_i)`:** pre-packs public `b_star` (`len = l`) into `1` scalar per holder!
+    /// Packs public `b_star` (`len = l`) into `1` scalar per holder.
     pub fn gpu_prepack_b_star_block(&self, b_star_block: &[u64]) -> Vec<u64> {
         assert_eq!(b_star_block.len(), self.ctx_q.l);
         self.ctx_q.encode_public(b_star_block)
@@ -777,11 +771,11 @@ impl RegimeBSessionMaterial {
         }
     }
 
-    /// **End-to-End Packed BFV Decryption + MSB Wrap-Lift (`Q_STREAM -> M61`)** for 1 `l`-slot output block
-    /// starting at RLWE polynomial coefficient `coeff_offset` (`coeff_offset + l <= n_rlwe`)!
+    /// End-to-End Packed BFV Decryption + MSB Wrap-Lift (`Q_STREAM -> M61`) for 1 `l`-slot output block
+    /// starting at RLWE polynomial coefficient `coeff_offset` (`coeff_offset + l <= n_rlwe`).
     ///
     /// # Panics
-    /// Fail-closed abort when the masked phase opening fails verification; see
+    /// When the masked phase opening fails verification; see
     /// [`Self::try_packed_decrypt_block_slice_to_m61`].
     pub fn packed_decrypt_block_slice_to_m61(
         &self,
@@ -818,7 +812,7 @@ impl RegimeBSessionMaterial {
         self.ntt.fwd(&mut a1_ntt);
         self.ntt.fwd(&mut a2_ntt);
 
-        // 1. Holder local phase share + smudged mask mod Q_STREAM (1 scalar up to King!)
+        // 1. Holder local phase share + smudged mask mod Q_STREAM (1 scalar up to King)
         let mut to_king = vec![0u64; n];
         let mut p_total = vec![0u64; n_rlwe];
         for i in 0..n {
@@ -830,7 +824,7 @@ impl RegimeBSessionMaterial {
         }
 
         // 2. King reconstructs masked noisy phase mod Q_STREAM, BFV-rounds to c_s in [0, 2^k),
-        //    encodes C(alpha_i) and C_bar_msb(alpha_i) in M61 (2 scalars down!).
+        //    encodes C(alpha_i) and C_bar_msb(alpha_i) in M61 (2 scalars down).
         let z_slots = self.ctx_q.open_high(&to_king)?.slots;
         let p_msg = pre.bfv.p_msg;
         let q128 = Q_STREAM as u128;
@@ -859,12 +853,12 @@ impl RegimeBSessionMaterial {
         Ok(HighDegreeShare::new(sh_y_m61, self.ctx_m61.deg_high()))
     }
 
-    /// **End-to-End Packed BFV Decryption + MSB Wrap-Lift (`Q_STREAM -> M61`)** for 1 `l`-slot output block!
+    /// End-to-End Packed BFV Decryption + MSB Wrap-Lift (`Q_STREAM -> M61`) for 1 `l`-slot output block.
     ///
     /// Given GPU-prepacked `b_star_packed[i] = B*_b(alpha_i)` and public RLWE masks `(a1, a2)` (len `n_rlwe`),
     /// each holder decrypts in the packed domain, blinds with `sh_mask_q_high` (`deg = d + l - 1`), King
     /// BFV-rounds `c_s = round(2^k z_s / Q_STREAM) mod 2^k` and broadcasts `(C(alpha_i), C_bar_msb(alpha_i))`
-    /// over `M61`, and holders locally obtain exact degree-`(d + l - 1)` `M61` shares [`HighDegreeShare`] of `y`!
+    /// over `M61`, and holders locally obtain exact degree-`(d + l - 1)` `M61` shares [`HighDegreeShare`] of `y`.
     pub fn packed_decrypt_block_to_m61(
         &self,
         b_star_packed: &[u64],
@@ -877,11 +871,11 @@ impl RegimeBSessionMaterial {
 
     /// Batched Packed BFV Decryption + MSB Wrap-Lift (`Q_STREAM -> M61`) for all `l`-slot output blocks
     /// packed inside one `n_rlwe`-coefficient RLWE ciphertext `(a1, a2)`: computes `a1 * holder_u[i]` and
-    /// `a2 * tau_{-1}(holder_u[i])` ONCE per holder per RLWE block and lifts every sub-block `s_blk`
+    /// `a2 * tau_{-1}(holder_u[i])` once per holder per RLWE block and lifts every sub-block `s_blk`
     /// (`coeff_offset = s_blk * l`) into a degree-`(d + l - 1)` `M61` [`HighDegreeShare`].
     ///
     /// # Panics
-    /// Fail-closed abort when any masked phase opening fails verification; see
+    /// When any masked phase opening fails verification; see
     /// [`Self::try_packed_decrypt_rlwe_block_to_m61`].
     pub fn packed_decrypt_rlwe_block_to_m61(
         &self,
@@ -991,7 +985,7 @@ impl WireWordEncoding {
 ///
 /// Modeled per layer and token: every projection group (fused query upload, prepacked `b*` download, King
 /// decrypt up + `(C, C_bar_msb)` down), 2 `RMSNorm`s, the one-hop `SwiGLU`, and (GDN layers only) the
-/// rank-1 state rollback. NOT modeled: attention scores / softmax / KV cache, `conv1d`, the MTP head,
+/// rank-1 state rollback. Not modeled: attention scores / softmax / KV cache, `conv1d`, the MTP head,
 /// embedding and LM head. Those add to both the packed and unpacked columns.
 #[derive(Clone, Debug)]
 pub struct RegimeBBandwidthConfig {
@@ -1001,7 +995,7 @@ pub struct RegimeBBandwidthConfig {
     /// Draft tokens processed per speculative step (`T = 8` MTP): every draft pays the per-token costs.
     pub draft_tokens_per_step: usize,
     /// Tokens accepted per speculative step (`1 <= accepted <= draft_tokens_per_step`). Reported traffic is per
-    /// ACCEPTED token: `(draft_tokens_per_step * per_token + per_step) / accepted`.
+    /// accepted token: `(draft_tokens_per_step * per_token + per_step) / accepted`.
     pub expected_accepted_mtp_tokens: f64,
     pub wire: WireWordEncoding,
     /// Measured cost of one `RMSNorm` excluding its per-block output scaling
@@ -1032,7 +1026,7 @@ impl RegimeBBandwidthConfig {
     }
 }
 
-/// Per-holder traffic per ACCEPTED token.
+/// Per-holder traffic per accepted token.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RegimeBTraffic {
     pub q_stream_words: f64,
@@ -1129,17 +1123,17 @@ impl RegimeBBandwidthReport {
 }
 
 // =========================================================================================================
-// 4. Regime A: Cross-(User x MTP-Token) Uniform-Share Projection Adapter (0 GEMM Repack!)
+// 4. Regime A: Cross-(User x MTP-Token) Uniform-Share Projection Adapter (0 GEMM Repack)
 // =========================================================================================================
 
-/// **Regime A Cross-`(User x MTP-Token)` Packed Uniform-Share Projection Adapter.**
+/// Regime A Cross-`(User x MTP-Token)` Packed Uniform-Share Projection Adapter.
 ///
 /// Packs `l = min(128, U * T)` independent user/MTP-token vectors across slots `beta_0..beta_{l-1}`.
-/// Each committee holder `i in 0..N` holds `p_i = (P_0(alpha_i), ..., P_{K-1}(alpha_i))` and runs ONE plain
+/// Each committee holder `i in 0..N` holds `p_i = (P_0(alpha_i), ..., P_{K-1}(alpha_i))` and runs one plain
 /// `ternary_matvec_mod_q` directly on `p_i` against native `PTQ1_0` ternary weights `ProjR`:
-/// - **0** GEMM repacking rounds,
-/// - **0** extra peer bytes,
-/// - Output `Q_j(alpha_i)` is immediately a valid degree-`d` packed sharing of `(x^{(u)} W^T)_j` for all `l` slots!
+/// - 0 GEMM repacking rounds,
+/// - 0 extra peer bytes,
+/// - Output `Q_j(alpha_i)` is immediately a valid degree-`d` packed sharing of `(x^{(u)} W^T)_j` for all `l` slots.
 #[derive(Clone, Debug)]
 pub struct RegimeACrossTokenAdapter {
     pub ctx: PssContext,
@@ -1170,7 +1164,7 @@ impl RegimeACrossTokenAdapter {
         holder_x
     }
 
-    /// Local 0-round uniform-share ternary GEMM across all `N` holders (ZERO repacking, ZERO peer traffic!).
+    /// Local 0-round uniform-share ternary GEMM across all `N` holders (zero repacking, zero peer traffic).
     pub fn project_packed_zero_repack(&self, proj: &ProjR, holder_x: &[Vec<u64>]) -> Vec<Vec<u64>> {
         assert_eq!(holder_x.len(), self.ctx.n);
         let q = self.ctx.q;
@@ -1181,7 +1175,7 @@ impl RegimeACrossTokenAdapter {
             .collect()
     }
 
-    /// Reconstruct all `l` output vectors (`l x N_out` mod `q`) from ALL `N` holder outputs, every column
+    /// Reconstruct all `l` output vectors (`l x N_out` mod `q`) from all `N` holder outputs, every column
     /// `SCRAPE`-verified with Berlekamp-Welch fallback (requires `N >= d + 2`).
     pub fn open_cross_token_outputs(&self, holder_y: &[Vec<u64>]) -> Result<Vec<Vec<u64>>, DecodeError> {
         let l = self.ctx.l;
@@ -1236,15 +1230,15 @@ pub enum CommitteeFaultInjection {
 /// Audit counters and masked wire samples recorded during [`ShareFountainBonsaiExecutor::project_shares`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ShareFountainAudit {
-    /// Cleartext `x` openings inside the executor (ALWAYS `0`!).
+    /// Cleartext `x` openings inside the executor (always `0`).
     pub cleartext_x_openings: u64,
-    /// Cleartext `y` openings inside the executor (ALWAYS `0`!).
+    /// Cleartext `y` openings inside the executor (always `0`).
     pub cleartext_y_openings: u64,
     /// Masked 3PC `ZmExt2 -> M61/Q_STREAM` input conversions executed.
     pub masked_input_conversions: u64,
-    /// Fused Algebraic Packed Queries built with mandatory `[[0]]_{2d}` degree-blinding.
+    /// Packed Queries built with `[[0]]_{2d}` degree-blinding.
     pub fused_queries_built: u64,
-    /// Confirms mandatory `[[0]]_{2d}` degree-blinding was applied on every fused query.
+    /// Confirms `[[0]]_{2d}` degree-blinding was applied on every fused query.
     pub zero_2d_blinding_enforced: bool,
     /// Worker RLWE/NTT responses verified via `DirectStreamSketch` + mask digest before decryption.
     pub rlwe_ntt_responses_verified: u64,
@@ -1300,7 +1294,7 @@ fn enc_u64_slice(v: &[u64]) -> Vec<u8> {
     out
 }
 
-/// Fast SIMD-accelerated dot product mod `Q_STREAM` (zero 128-bit division).
+/// Dot product mod `Q_STREAM`.
 #[inline]
 fn dot_qstream(a: &[u64], b: &[u64]) -> u64 {
     qstream_dot_simd(a, b)
@@ -1426,17 +1420,17 @@ fn build_ternary_group_weight(desc: ProjDescriptor, proj: &ProjR, l_pack: usize)
     (iw, ng, n_cols_raw)
 }
 
-/// Live `bonsai-model` [`ShareFountainExecutor`] adapter supporting BOTH:
+/// [`ShareFountainExecutor`] adapter with both regimes:
 /// - [`ShareFountainRegime::RegimeACrossToken`]: exports 3PC additive shares via checked `ZmExt2 <-> Z_q`,
-///   packs the `t` token rows via Cross-`(User x MTP-Token)` packed Shamir (`0` GEMM repack!), and evaluates
+///   packs the `t` token rows via Cross-`(User x MTP-Token)` packed Shamir (`0` GEMM repack), and evaluates
 ///   `ProjR` uniformly on every holder share with CSPRNG randomness;
-/// - [`ShareFountainRegime::RegimeBPackedStream`]: **zero-cleartext-opening** end-to-end protocol converting
+/// - [`ShareFountainRegime::RegimeBPackedStream`]: zero-cleartext-opening end-to-end protocol converting
 ///   3PC `ZmExt2` shares -> packed `M61`/`Q_STREAM` Shamir shares via masked share conversion (every party owns
-///   strictly `<= t` holders!), executing holder-side Fused Algebraic Packed Queries with mandatory
+///   strictly `<= t` holders), executing holder-side Packed Queries with mandatory
 ///   `[[0]]_{2d}` degree-blinding, running real 58-bit `Q_STREAM` RLWE/NTT `StreamServerLayer::respond`,
-///   verifying responses with `DirectStreamSketch` (`2^{-116}` soundness) + mask digest BEFORE decryption,
+///   verifying responses with `DirectStreamSketch` (`2^{-116}` soundness) + mask digest before decryption,
 ///   lifting per-holder `Q_STREAM -> M61` shares via `BfvWrapLiftParams`, and converting `M61` output shares
-///   back to authenticated 3PC `Aw<ZmExt2>` shares via exact Mersenne `C_msb` masked conversion!
+///   back to authenticated 3PC `Aw<ZmExt2>` shares via exact Mersenne `C_msb` masked conversion.
 ///
 /// Wraps cleanly in `bonsai_model::ShareFountainBackend::new(adapter)` to satisfy `ProjectionBackend<ZmExt2>`.
 #[derive(Clone)]
@@ -1602,7 +1596,7 @@ impl ShareFountainBonsaiExecutor {
                 } else {
                     xr
                 };
-                // Each party exports ONLY its uniform additive share mod q (never opening cleartext x!).
+                // Each party exports only its uniform additive share mod q (never opening cleartext x).
                 let x_q = p.convert_to_mod_checked(&x_in, self.q, self.export_vb.min(58));
                 self.audit.masked_input_conversions += 1;
                 let l = t.max(1);
@@ -1643,15 +1637,15 @@ impl ShareFountainBonsaiExecutor {
         let mut rng = self.next_csprng(b"DRG-SF-REGB-v1");
 
         // 0. Optional activation shift truncation on authenticated 3PC ZmExt2 shares (still unrotated;
-        //    L(x) = H_block(proj.signs * x) is fused inside Regime B's algebraic packed query!).
+        //    L(x) = H_block(proj.signs * x) is fused inside Regime B's algebraic packed query).
         let x_in = if self.act_shift > 0 {
             tv(p, x, (desc.in_frac + 8).min(58), self.act_shift)
         } else {
             x.clone()
         };
 
-        // 1. Fresh 3-party CSPRNG pairwise seeds (unknown to the 3rd party!) + commit-reveal public coin
-        //    deriving `layer_seed` and `sketch_seed` without any hardcoded toy seeds!
+        // 1. Fresh 3-party CSPRNG pairwise seeds (unknown to the 3rd party) + commit-reveal public coin
+        //    deriving `layer_seed` and `sketch_seed`.
         let mut seed_to_nx = [0u8; 32];
         let mut coin_me = [0u8; 32];
         rng.fill_bytes(&mut seed_to_nx);
@@ -1712,8 +1706,8 @@ impl ShareFountainBonsaiExecutor {
             }
         };
 
-        // 2. Committee geometry enforcing BOTH `2d + 1 <= N` AND `N / 3 == t_eff <= t_eff`,
-        //    so each 3PC party hosts strictly `t_eff` Share-Fountain holders (NEVER > privacy threshold t!).
+        // 2. Committee geometry enforcing both `2d + 1 <= N` AND `N / 3 == t_eff <= t_eff`,
+        //    so each 3PC party hosts strictly `t_eff` Share-Fountain holders (never more than the privacy threshold).
         let l_pack = [16usize, 8, 4, 2, 1]
             .into_iter()
             .find(|&cand| k % cand == 0)
@@ -1738,7 +1732,7 @@ impl ShareFountainBonsaiExecutor {
         self.audit.shamir_privacy_threshold = t_eff;
 
         // 3. Masked Share Conversion `Aw<ZmExt2>` -> Packed `M61` Shamir `[[x_in]]_{M61, d}` (0 cleartext opens,
-        //    perfect 0-bit IT privacy!). Each pair (i, j) samples uniform `m_ij in F_M61`; NO single party knows
+        //    perfect privacy). Each pair (i, j) samples uniform `m_ij in F_M61`; NO single party knows
         //    `m = m_01 + m_12 + m_02 (mod M61)`, so `z = (x_in + m) mod M61` is perfectly uniform in `F_M61`.
         let total_in = t * k;
         let pairs = [(0usize, 1usize), (1, 2), (2, 0)];
@@ -1758,7 +1752,7 @@ impl ShareFountainBonsaiExecutor {
             z_w = z_w.add(&mw);
         }
 
-        // Open ONLY the uniformly masked M61 plane `z = (x_in + m) mod M61` with full Ext2 MAC verification!
+        // Open only the uniformly masked M61 plane `z = (x_in + m) mod M61` with full Ext2 MAC verification.
         let (z_raw, mz_raw) = p.open_any_r::<ZmExt2>(2, &z_w, "sf_regb_in_mask");
         if me != 2 {
             p.record_r::<ZmExt2>(2, &z_raw, &mz_raw);
@@ -1787,7 +1781,7 @@ impl ShareFountainBonsaiExecutor {
         }
 
         // Party `me` deals packed degree-d M61 shares of its owned pair `pairs[me] = (me, nx)`
-        // and distributes ONLY each peer's `t_eff`-holder slice!
+        // and distributes only each peer's `t_eff`-holder slice.
         let blocks_k = k / l_pack;
         let my_m_vec = &pair_m_u64[me];
         let mut my_m_m61 = vec![vec![vec![0u64; t_eff]; blocks_k]; t];
@@ -1811,7 +1805,7 @@ impl ShareFountainBonsaiExecutor {
         let rx_m_nx = try_dec_u64_slice(&rx_m[0], slice_m_elems).ok_or_else(|| FountainError::CommitteeAbort { stage: "malformed pair-mask share frame from next custodian" })?;
         let rx_m_pv = try_dec_u64_slice(&rx_m[1], slice_m_elems).ok_or_else(|| FountainError::CommitteeAbort { stage: "malformed pair-mask share frame from previous custodian" })?;
 
-        // Assemble this party's `t_eff` holders' packed M61 shares `[[x_in]]_{M61, d}`!
+        // Assemble this party's `t_eff` holders' packed M61 shares `[[x_in]]_{M61, d}`.
         let mut sh_x_m61 = vec![vec![vec![0u64; t_eff]; blocks_k]; t];
         let mut cursor = 0usize;
         for r in 0..t {
@@ -1832,15 +1826,15 @@ impl ShareFountainBonsaiExecutor {
         }
 
         // 3b. Exact Mersenne C_msb Masked Share Conversion `[[x_in]]_{M61, d} -> [[x_in]]_{Q_STREAM, 2d}`
-        //     (0 cleartext openings, perfect 0-bit IT privacy across all `x_in in [-2^59, 2^59 - 1]`!):
-        //     - Party 2 deals uniform `r in [0, M61)`, `r % Q_STREAM`, and `r_msb = (r >> 60) & 1`, NEVER seeing `c`.
+        //     (0 cleartext openings, perfect privacy across all `x_in in [-2^59, 2^59 - 1]`):
+        //     - Party 2 deals uniform `r in [0, M61)`, `r % Q_STREAM`, and `r_msb = (r >> 60) & 1`, never seeing `c`.
         //       This cross-field correlation is trusted to the single dealer: a party that knows `r` must never see
         //       `c`, and the King role below needs two parties, so the dealer cannot also be duplicated; in-field
         //       binary checks would need degree-2d openings, which in this n = 3t geometry a party holding t
         //       holders can steer (n - 2d <= t), so they are not added as false assurance.
-        //     - Parties 0 AND 1 (dual King) open ONLY uniform `c = (x_in + 2^59 + r) mod M61` and deterministically
+        //     - Parties 0 AND 1 (dual King) open only uniform `c = (x_in + 2^59 + r) mod M61` and deterministically
         //       re-deal `([[c % Q_STREAM]]_d, [[1 - c_msb]]_d)`; party 2 cross-checks the two copies.
-        //     - Every holder locally lifts to exact degree-`2d` Q_STREAM shares `sh_x_q`!
+        //     - Every holder locally lifts to exact degree-`2d` Q_STREAM shares `sh_x_q`.
         let lift_slice_len = t * blocks_k * t_eff * 3;
         let mut sh_r_in_m61 = vec![vec![vec![0u64; t_eff]; blocks_k]; t];
         let mut sh_r_in_q = vec![vec![vec![0u64; t_eff]; blocks_k]; t];
@@ -2019,7 +2013,7 @@ impl ShareFountainBonsaiExecutor {
             }
         }
 
-        // 4. Public StreamServerLayer + DirectStreamSketch + Distributed Threshold RLWE secret S & KskUpload!
+        // 4. Public StreamServerLayer + DirectStreamSketch + Distributed Threshold RLWE secret S & KskUpload.
         let (w_grp, ng, n_cols_raw) = build_ternary_group_weight(desc, proj, l_pack);
         let n_cols = w_grp.n;
         let (server, expected_mask) =
@@ -2052,8 +2046,8 @@ impl ShareFountainBonsaiExecutor {
             ksk_a_ntt.push(p_hat);
         }
 
-        // Distributed RLWE secret `S_r = s_{r,0} + s_{r,1} + s_{r,2}` (each party keeps ONLY `t_eff` holder shares!)
-        // and public Galois key `KskUpload` (no single party ever knows `S_r`!).
+        // Distributed RLWE secret `S_r = s_{r,0} + s_{r,1} + s_{r,2}` (each party keeps only `t_eff` holder shares)
+        // and public Galois key `KskUpload` (no single party ever knows `S_r`).
         let u_slice_len = t * t_eff * n_rlwe;
         let ksk_len = t * stream_params.ell * n_rlwe;
         let mut holder_u = vec![vec![vec![0u64; n_rlwe]; t_eff]; t];
@@ -2144,10 +2138,10 @@ impl ShareFountainBonsaiExecutor {
             uploads.push(KskUpload { b: b_polys });
         }
 
-        // 5. Holder-Side Fused Algebraic Packed Query with MANDATORY `[[0]]_{2d}` degree-blinding!
-        // BFV plaintext width and smudging from the layer's DERIVED decryption noise bound (it grows with the
+        // 5. Holder-Side Packed Query with the degree-`2d` zero sharing.
+        // BFV plaintext width and smudging from the layer's derived decryption noise bound (it grows with the
         // ring degree): largest Proth-aligned `k_msg` whose margin exceeds `2 * noise_bound + 16`, smudge from the
-        // remaining slack. A fixed `k_msg = 28` only fit the old `n = 32` test ring.
+        // remaining slack.
         let noise_bound = server.public.noise_bound as u128;
         let bfv = (6..=STREAM_PROTH_MAX_DELTA_BITS)
             .rev()
@@ -2210,7 +2204,7 @@ impl ShareFountainBonsaiExecutor {
             }
         }
 
-        // Compute my `t_eff` holders' Fused Algebraic Packed Query messages (`K / l` scalars/holder)!
+        // Compute my `t_eff` holders' Packed Query messages (`K / l` scalars/holder).
         let qmsg_len = t * t_eff * blocks_k;
         let mut my_qmsgs = Vec::with_capacity(qmsg_len);
         for r in 0..t {
@@ -2236,7 +2230,7 @@ impl ShareFountainBonsaiExecutor {
         self.audit.fused_queries_built += t as u64;
         self.audit.zero_2d_blinding_enforced = true;
 
-        // Exchange fused query shares to GPU-unpack ONLY the RLWE ciphertext `B_in = -S*A + E + Delta*L(x)`!
+        // Exchange fused query shares to GPU-unpack only the RLWE ciphertext `B_in = -S*A + E + Delta*L(x)`.
         let my_q_bytes = enc_u64_slice(&my_qmsgs);
         let rx_q = p.net.exchange(
             vec![(nx, my_q_bytes.clone()), (pv, my_q_bytes)],
@@ -2272,7 +2266,7 @@ impl ShareFountainBonsaiExecutor {
             }
         }
 
-        // 6. Real Worker RLWE/NTT Evaluation (`StreamServerLayer::respond`) + Mandatory Pre-Decryption Verification!
+        // 6. Real Worker RLWE/NTT Evaluation (`StreamServerLayer::respond`) + Mandatory Pre-Decryption Verification.
         let query = StreamQuery {
             layer: desc.layer as u64,
             rows: t,
@@ -2298,7 +2292,7 @@ impl ShareFountainBonsaiExecutor {
             }
         }
 
-        // Mandatory pre-decryption integrity verification (0 secret reads before both pass!):
+        // Mandatory pre-decryption integrity verification (0 secret reads before both pass):
         if resp.rows != t
             || resp.n_cols != n_cols
             || resp.b_star.len() != t * n_cols
@@ -2327,12 +2321,12 @@ impl ShareFountainBonsaiExecutor {
         }
         self.audit.rlwe_ntt_responses_verified += t as u64;
 
-        // 7. Per-Holder GPU-Prepacked `B*_b(alpha_i)` + `BfvWrapLiftParams` (`Q_STREAM -> M61`) Share-Lift!
-        //    - Party 2 deals `(sh_mask_q_high, sh_r_m61, sh_r_msb_m61)` and NEVER sees `z_slots` or `c_slots`
+        // 7. Per-Holder GPU-Prepacked `B*_b(alpha_i)` + `BfvWrapLiftParams` (`Q_STREAM -> M61`) Share-Lift.
+        //    - Party 2 deals `(sh_mask_q_high, sh_r_m61, sh_r_msb_m61)` and never sees `z_slots` or `c_slots`
         //      (single-dealer correlation, same trust note as the input lift).
-        //    - Parties 0 AND 1 (dual King) open ONLY uniformly masked `z_slots`, BFV-round `c_slots`, and
+        //    - Parties 0 AND 1 (dual King) open only uniformly masked `z_slots`, BFV-round `c_slots`, and
         //      deterministically re-deal M61 shares `([[c]]_d, [[1 - c_msb]]_d)`; party 2 cross-checks both copies.
-        //    - Every party locally computes its `t_eff` holders' exact degree-`2d` `M61` shares `[[y_grp]]_{2d}`!
+        //    - Every party locally computes its `t_eff` holders' exact degree-`2d` `M61` shares `[[y_grp]]_{2d}`.
         let blocks_out = n_cols / l_pack;
         let dec_slice_len = t * blocks_out * t_eff * 3;
         let mut sh_mask_q = vec![vec![vec![0u64; t_eff]; blocks_out]; t];
@@ -2389,7 +2383,7 @@ impl ShareFountainBonsaiExecutor {
             }
         }
 
-        // Pre-NTT public masks `(a1, a2)` and compute local decryption phase shares for my `t_eff` holders!
+        // Pre-NTT public masks `(a1, a2)` and compute local decryption phase shares for my `t_eff` holders.
         let n_rlwe_blocks = server.public.blocks();
         let mut a1_ntt = Vec::with_capacity(n_rlwe_blocks);
         let mut a2_ntt = Vec::with_capacity(n_rlwe_blocks);
@@ -2410,7 +2404,7 @@ impl ShareFountainBonsaiExecutor {
         for r in 0..t {
             for lh in 0..t_eff {
                 let h = my_start + lh;
-                // Compute forward NTT of holder_u ONCE outside the RLWE block loop; tau_{-1} is reverse in NTT domain!
+                // Compute forward NTT of holder_u once outside the RLWE block loop; tau_{-1} is reverse in NTT domain.
                 u_hat.copy_from_slice(&holder_u[r][lh]);
                 ntt.fwd(&mut u_hat);
                 let ell_h = ctx_q.l_to_alpha_row(h);
@@ -2550,7 +2544,7 @@ impl ShareFountainBonsaiExecutor {
             });
         }
 
-        // Per-holder exact BFV wrap-lift into degree-2d M61 shares (0 rounds!)
+        // Per-holder exact BFV wrap-lift into degree-2d M61 shares (0 rounds)
         let shift_off_m61 = m61_from_i64(-(1i64 << (bfv.k_msg - 2)));
         let p_msg_m61 = bfv.p_msg as u64;
         let d2_mat = ctx_m61.d2_to_beta.as_ref().expect("2d + 1 <= N guaranteed");
@@ -2567,7 +2561,7 @@ impl ShareFountainBonsaiExecutor {
                     );
                     sh_y_2d[lh] = m61_add(lifted, shift_off_m61);
                 }
-                // Zero-round Lagrange fold from my owned holders `h in my_start..my_end` into 3PC additive M61 shares!
+                // Zero-round Lagrange fold from my owned holders `h in my_start..my_end` into 3PC additive M61 shares.
                 for s in 0..l_pack {
                     let col = blk * l_pack + s;
                     if col >= n_cols_raw {
@@ -2586,7 +2580,7 @@ impl ShareFountainBonsaiExecutor {
         }
         self.audit.bfv_wrap_lifts_executed += (t * blocks_out) as u64;
 
-        // 8. Local public group-scale `q_g` recombination in M61 + pairwise zero-sum re-randomization!
+        // 8. Local public group-scale `q_g` recombination in M61 + pairwise zero-sum re-randomization.
         let out_len = t * n_out;
         let half_sc = if self.scale_shift > 0 { 1i128 << (self.scale_shift - 1) } else { 0 };
         let mut prng_nx = FountainRng::from_seed_with_domain(&seed_to_nx, b"DRG-SF-OUTRERAND-v1", 0);
@@ -2612,10 +2606,10 @@ impl ShareFountainBonsaiExecutor {
             }
         }
 
-        // 9. Exact Mersenne C_msb Masked Share Conversion `3PC M61 -> Authenticated 3PC Aw<ZmExt2>` (0 cleartext opens!).
+        // 9. Exact Mersenne C_msb Masked Share Conversion `3PC M61 -> Authenticated 3PC Aw<ZmExt2>` (0 cleartext opens).
         //    Party 2 deals uniform `u in [0, M61)` and `u_msb = (u >> 60) & 1` split as uniform ZmExt2 pair values,
-        //    and NEVER sees `v = (y_out + 2^59 + u) mod M61`. Evaluators (0, 1) open ONLY uniform `v` and reconstruct
-        //    `[y_out]_{ZmExt2} = [v] - [u] + M61 * ([1 - v_msb] * [u_msb]) - 2^59` with full Ext2 MACs!
+        //    and never sees `v = (y_out + 2^59 + u) mod M61`. Evaluators (0, 1) open only uniform `v` and reconstruct
+        //    `[y_out]_{ZmExt2} = [v] - [u] + M61 * ([1 - v_msb] * [u_msb]) - 2^59` with full Ext2 MACs.
         let mut u_a_zm = vec![(0u64, 0u64); out_len];
         let mut u_b_zm = vec![(0u64, 0u64); out_len];
         let mut um_a_zm = vec![(0u64, 0u64); out_len];

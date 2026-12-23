@@ -2,18 +2,18 @@
 //! Pure `(d, N)` packed Shamir cluster rounds with hedged, failover Kings.
 //!
 //! Every communication round of the native cluster path goes through [`ClusterSession::open_round`], which
-//! opens a whole batch of sharings (every block / channel of a layer step) in ONE round:
+//! opens a whole batch of sharings (every block / channel of a layer step) in one round:
 //!
-//! 1. **Signed contributions, straggler hedging.** Every live holder signs (Ed448) one message carrying its
+//! 1. Signed contributions, straggler hedging. Every live holder signs (Ed448) one message carrying its
 //!    share of every sharing in the batch and sends it to each King of the round's hedge set. A King starts
 //!    decoding as soon as the fastest `max_deg + 1 + 2 e_rem` contributions arrived (`e_rem` = Byzantine budget
 //!    not yet spent on convicted holders), so up to `N - (deg_budget + 2e + 1)` dead or slow holders never stall a
 //!    round.
-//! 2. **In-band correction.** Each King runs the `SCRAPE` dual-codeword check over its arrival set and falls back
+//! 2. In-band correction. Each King runs the `SCRAPE` dual-codeword check over its arrival set and falls back
 //!    to Berlekamp-Welch, so up to `e_rem` lying holders are corrected without a retry. The output of a correct
 //!    decode is unique, so every honest King computes the same canonical broadcast and the same Merkle root over
 //!    the per-holder payloads.
-//! 3. **Hedged Kings, zero aborts.** Holders accept a root only when every King of the hedge set (`hedge >= 2`
+//! 3. Hedged Kings, zero aborts. Holders accept a root only when every King of the hedge set (`hedge >= 2`
 //!    Kings, pairwise distinct vendors) signed it; the primary King delivers the payload with a Merkle path.
 //!    - A withholding King is replaced by the next King of the deterministic schedule and leaves the rotation.
 //!    - Disagreeing roots open a dispute. The Kings publish their signed arrival sets, anyone decodes a valid set
@@ -22,7 +22,7 @@
 //!      rotation and its shares become erasures.
 //!    - A King that hands one holder a payload off its own signed root only costs that holder a re-fetch from
 //!      the next hedge King. Unsigned delivery complaints never evict anyone, so holders cannot frame Kings.
-//! 4. **Exact blame.** Kings publish a [`SlashReceipt::HolderOffCodeword`] for every holder their decode
+//! 4. Exact blame. Kings publish a [`SlashReceipt::HolderOffCodeword`] for every holder their decode
 //!    corrected, and hedge Kings cross-check per-holder contribution digests, so a holder that signs two different
 //!    contributions for one round is convicted by [`SlashReceipt::HolderEquivocation`]. A King that publishes a
 //!    receipt that does not verify is itself convicted ([`SlashReceipt::KingFalseAccusation`]). Convicted holders
@@ -41,8 +41,8 @@ use dregg_id::slash::{FraudKind, FraudProofEnvelope, FraudStatement};
 use dreggference_wire::ed448_slash::AttestedCompFaultProof;
 
 use crate::packed_pss::{
-    berlekamp_welch_decode_mod, lagrange_matrix_mod, m61_add, m61_batch_inv, m61_sqrt, mod_dot, poly_eval_mod,
-    DecodeError, FountainRng, PssContext, M61,
+    berlekamp_welch_decode_mod, lagrange_matrix_mod, m61_add, m61_batch_inv, m61_sqrt, matvec_mod, mod_dot,
+    poly_eval_mod, scrape_dual_weights, DecodeError, FountainRng, PssContext, M61,
 };
 use crate::roster::{
     FraudStatementPqKey, HolderRoster, PqAttestation, SignedScrapeShareCommitment,
@@ -429,7 +429,28 @@ impl SignedAccusation {
     }
 }
 
-/// Publicly verifiable conviction. [`Self::verify`] needs only the session id, the context, the roster and the
+/// What a [`SlashReceipt`] shows to a verifier with a given Byzantine budget.
+///
+/// `Refuted` and `Inconclusive` are kept apart because a King is convicted for signing a false accusation: that
+/// needs proof that the accusation is false, and a receipt that is merely too small for this verifier's budget is
+/// no such proof. A verdict of `Refuted` therefore never depends on the budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// The offender broke the protocol, whatever at most `e_budget` corrupt members signed.
+    Proven,
+    /// No honest King produces this receipt: it is malformed, badly signed, or its own evidence clears the accused.
+    Refuted,
+    /// The evidence points at the accused, but the arrival set is too small for this budget.
+    Inconclusive,
+}
+
+impl Verdict {
+    fn proven_if(ok: bool) -> Self {
+        if ok { Self::Proven } else { Self::Refuted }
+    }
+}
+
+/// Publicly verifiable conviction. [`Self::judge`] needs only the session id, the context, the roster and the
 /// Byzantine budget; it never trusts the party that produced the receipt.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SlashReceipt {
@@ -474,22 +495,31 @@ impl SlashReceipt {
     /// Maximum supported nesting depth for [`SlashReceipt::KingFalseAccusation`] (prevents stack-exhaustion DoS).
     pub const MAX_VERIFY_DEPTH: usize = 4;
 
-    /// Verify the conviction from public data. `e_budget` bounds the liars any arrival set may contain.
+    /// Whether the receipt proves the conviction when at most `e_budget` members are corrupt.
     pub fn verify(&self, ctx: &PssContext, session_id: &[u8; 32], roster: &HolderRoster, e_budget: usize) -> bool {
-        self.verify_with_depth(ctx, session_id, roster, e_budget, 0)
+        self.judge(ctx, session_id, roster, e_budget, &BTreeSet::new()) == Verdict::Proven
     }
 
-    fn verify_with_depth(
+    /// Judge the receipt from public data, given that every member of `convicted` is corrupt and at most
+    /// `e_budget` others are.
+    pub fn judge(
         &self,
         ctx: &PssContext,
         session_id: &[u8; 32],
         roster: &HolderRoster,
         e_budget: usize,
-        depth: usize,
-    ) -> bool {
-        if depth > Self::MAX_VERIFY_DEPTH {
-            return false;
-        }
+        convicted: &BTreeSet<usize>,
+    ) -> Verdict {
+        // An arrival set decodes to the canonical polynomials when it outnumbers the corrupt members it can hold.
+        let sized = |specs: &[JobSpec], arrivals: &[SignedContribution], verdict: Verdict| {
+            let max_deg = specs.iter().map(|s| s.deg).max().unwrap_or(0);
+            let corrupt = e_budget + arrivals.iter().filter(|c| convicted.contains(&c.holder)).count();
+            if verdict == Verdict::Proven && arrivals.len() < max_deg + 1 + 2 * corrupt {
+                Verdict::Inconclusive
+            } else {
+                verdict
+            }
+        };
         match self {
             Self::HolderOffCodeword {
                 job,
@@ -500,63 +530,63 @@ impl SlashReceipt {
                 if *job >= specs.len()
                     || contribution.holder >= ctx.n
                     || !verify_contribution(session_id, roster, contribution, Some(specs))
+                    // The accused contribution and the arrival set belong to one round.
+                    || arrivals.first().map(|c| c.round) != Some(contribution.round)
+                    || !verify_arrivals_set(ctx, session_id, roster, specs, arrivals)
                 {
-                    return false;
-                }
-                // Bind the accused contribution to the exact same round as the arrival set (prevents cross-round framing!).
-                if arrivals.is_empty() || contribution.round != arrivals[0].round {
-                    return false;
-                }
-                if !verify_arrivals_set(ctx, session_id, roster, specs, arrivals, e_budget) {
-                    return false;
+                    return Verdict::Refuted;
                 }
                 let Some(poly) = decode_job_poly(ctx, specs[*job].deg, arrivals, *job) else {
-                    return false;
+                    return Verdict::Refuted;
                 };
-                // Any non-canonical value >= ctx.q is strictly off the canonical codeword (< ctx.q).
+                // A word >= q is off every codeword.
                 let val = contribution.values[*job];
-                val >= ctx.q || poly_eval_mod(&poly, ctx.alphas[contribution.holder], ctx.q) != val
+                let off = val >= ctx.q || poly_eval_mod(&poly, ctx.alphas[contribution.holder], ctx.q) != val;
+                sized(specs, arrivals, Verdict::proven_if(off))
             }
-            Self::HolderEquivocation { a, b } => {
+            Self::HolderEquivocation { a, b } => Verdict::proven_if(
                 a.holder < ctx.n
                     && a.holder == b.holder
                     && a.round == b.round
                     && (a.values != b.values || a.specs_digest != b.specs_digest)
                     && verify_contribution(session_id, roster, a, None)
-                    && verify_contribution(session_id, roster, b, None)
-            }
+                    && verify_contribution(session_id, roster, b, None),
+            ),
             Self::KingForgedRoot { root, specs, arrivals } => {
                 if root.king >= ctx.n
                     || !root.verify(session_id, roster)
                     || root.specs_digest != specs_digest(session_id, root.round, specs)
+                    || arrivals.first().map(|c| c.round) != Some(root.round)
+                    || !verify_arrivals_set(ctx, session_id, roster, specs, arrivals)
                 {
-                    return false;
+                    return Verdict::Refuted;
                 }
-                if arrivals.is_empty() || arrivals.iter().any(|c| c.round != root.round) {
-                    return false;
-                }
-                let Some(slots) = decode_valid_arrivals(ctx, session_id, roster, specs, arrivals, e_budget) else {
-                    return false;
+                let Ok((slots, _)) = king_decode(ctx, root.round, specs, arrivals) else {
+                    return Verdict::Refuted;
                 };
-                Broadcast::build(ctx, session_id, root.round, specs, &slots).root != root.root
+                let forged = Broadcast::build(ctx, session_id, root.round, specs, slots).root != root.root;
+                sized(specs, arrivals, Verdict::proven_if(forged))
             }
             Self::KingFalseAccusation { accusation } => {
-                if accusation.king >= ctx.n {
-                    return false;
+                if accusation.king >= ctx.n
+                    || receipt_depth(self) > Self::MAX_VERIFY_DEPTH
+                    || !accusation.verify(session_id, roster)
+                {
+                    return Verdict::Refuted;
                 }
-                if receipt_depth(&accusation.receipt) + depth + 1 > Self::MAX_VERIFY_DEPTH {
-                    return false;
+                match accusation.receipt.judge(ctx, session_id, roster, e_budget, convicted) {
+                    Verdict::Proven => Verdict::Refuted,
+                    Verdict::Refuted => Verdict::Proven,
+                    Verdict::Inconclusive => Verdict::Inconclusive,
                 }
-                accusation.verify(session_id, roster)
-                    && !accusation.receipt.verify_with_depth(ctx, session_id, roster, e_budget, depth + 1)
             }
-            Self::ScrapeParityFault { commitment } => {
+            Self::ScrapeParityFault { commitment } => Verdict::proven_if(
                 commitment.signer < ctx.n
                     && (commitment.session_id == *session_id
                         || commitment.session_id == scrape_dealing_session_id(session_id))
                     && commitment.verify_signature(roster)
-                    && commitment.find_fault_subset().is_some()
-            }
+                    && commitment.find_fault_subset().is_some(),
+            ),
         }
     }
 
@@ -905,8 +935,9 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Third-party sequential verification of an ordered conviction transcript against the session's initial
-/// Byzantine budget `initial_e`, decrementing the remaining liar budget after each newly convicted offender.
+/// Third-party verification of an ordered conviction transcript against the session's Byzantine budget
+/// `initial_e`. Every member convicted so far is one of those `initial_e`, so later receipts face a smaller
+/// budget, except for contributions that convicted members themselves made to a receipt's arrival set.
 pub fn verify_slash_sequence(
     ctx: &PssContext,
     session_id: &[u8; 32],
@@ -917,7 +948,7 @@ pub fn verify_slash_sequence(
     let mut convicted: BTreeSet<usize> = BTreeSet::new();
     for receipt in receipts {
         let e_rem = initial_e.saturating_sub(convicted.len());
-        if !receipt.verify(ctx, session_id, roster, e_rem) {
+        if receipt.judge(ctx, session_id, roster, e_rem, &convicted) != Verdict::Proven {
             return false;
         }
         convicted.insert(receipt.offender());
@@ -1010,32 +1041,19 @@ fn verify_contribution(
     c.verify(session_id, roster)
 }
 
-/// Fast SIMD-accelerated canonical dot product mod `q`.
-#[inline]
-fn fast_dot_mod(a: &[u64], b: &[u64], q: u64) -> u64 {
-    if q == M61 {
-        crate::simd_m61::m61_dot_simd(a, b)
-    } else if q == crate::packed_pss::Q_STREAM {
-        crate::simd_m61::qstream_dot_simd(a, b)
-    } else {
-        mod_dot(a, b, q)
-    }
-}
-
-/// Verify arrival set header invariants: non-empty, large enough for `max_deg + 1 + 2 * e_budget`,
-/// single round, distinct in-bounds holders `< ctx.n`, and valid Ed448 contribution signatures binding `specs`.
+/// Whether `arrivals` is a set some honest King could have decoded: one round, distinct holders `< ctx.n`, enough
+/// of them to check the highest degree at all, every contribution signed and bound to `specs`.
 fn verify_arrivals_set(
     ctx: &PssContext,
     session_id: &[u8; 32],
     roster: &HolderRoster,
     specs: &[JobSpec],
     arrivals: &[SignedContribution],
-    e_budget: usize,
 ) -> bool {
     let Some(max_deg) = specs.iter().map(|s| s.deg).max() else {
         return false;
     };
-    if arrivals.len() < max_deg + 1 + 2 * e_budget {
+    if arrivals.len() < max_deg + 2 {
         return false;
     }
     let round = arrivals[0].round;
@@ -1065,82 +1083,134 @@ fn decode_valid_arrivals(
     arrivals: &[SignedContribution],
     e_budget: usize,
 ) -> Option<Vec<Vec<u64>>> {
-    if !verify_arrivals_set(ctx, session_id, roster, specs, arrivals, e_budget) {
+    let max_deg = specs.iter().map(|s| s.deg).max()?;
+    if arrivals.len() < max_deg + 1 + 2 * e_budget || !verify_arrivals_set(ctx, session_id, roster, specs, arrivals) {
         return None;
     }
     let (slots, _) = king_decode(ctx, arrivals[0].round, specs, arrivals).ok()?;
     Some(slots)
 }
 
-/// Decode a single job's polynomial over canonical (`< ctx.q`) arrivals; any out-of-range (`>= ctx.q`)
-/// arrival is treated as an erasure/liar rather than corrupting modular field arithmetic.
+/// Decode one sharing's polynomial from an arrival set.
 fn decode_job_poly(ctx: &PssContext, deg: usize, arrivals: &[SignedContribution], job: usize) -> Option<Vec<u64>> {
-    let mut xs = Vec::with_capacity(arrivals.len());
-    let mut ys = Vec::with_capacity(arrivals.len());
-    for c in arrivals {
-        if c.holder >= ctx.n {
-            return None;
-        }
-        let v = c.values[job];
-        if v < ctx.q {
-            xs.push(ctx.alphas[c.holder]);
-            ys.push(v);
-        }
-    }
-    if xs.len() < deg + 1 {
-        return None;
-    }
+    let xs: Vec<u64> = arrivals.iter().map(|c| ctx.alphas[c.holder]).collect();
+    let ys: Vec<u64> = arrivals.iter().map(|c| c.values[job]).collect();
     berlekamp_welch_decode_mod(&xs, &ys, deg, ctx.q).ok().map(|bw| bw.poly)
 }
 
-/// Derive one Fiat-Shamir `SCRAPE` challenge `rho` binding all canonical jobs sharing degree `deg`,
-/// then precompute the single dual-codeword vector `v_perp` shared across all those jobs (`O(m)` once per `deg`).
-fn batch_scrape_weights(
+/// Fiat-Shamir `SCRAPE` challenge for all sharings of degree `deg` in one arrival set.
+fn batch_scrape_rho(
     round: u64,
-    q: u64,
+    ctx: &PssContext,
     deg: usize,
-    l: usize,
     xs: &[u64],
-    bary: &[u64],
     arrivals: &[SignedContribution],
-    job_indices: &[usize],
-) -> Vec<u64> {
-    let m = xs.len();
+    jobs: &[usize],
+) -> u64 {
     let mut h = blake3::Hasher::new();
     h.update(b"DRG-SCRAPE-FS-v1/cluster-king-batch");
     h.update(&round.to_le_bytes());
-    h.update(&q.to_le_bytes());
+    h.update(&ctx.q.to_le_bytes());
     h.update(&(deg as u64).to_le_bytes());
-    h.update(&(l as u64).to_le_bytes());
-    h.update(&(m as u64).to_le_bytes());
+    h.update(&(ctx.l as u64).to_le_bytes());
+    h.update(&(xs.len() as u64).to_le_bytes());
     for &x in xs {
         h.update(&x.to_le_bytes());
     }
-    h.update(&(job_indices.len() as u64).to_le_bytes());
-    for &j in job_indices {
+    h.update(&(jobs.len() as u64).to_le_bytes());
+    for &j in jobs {
         for c in arrivals {
             h.update(&c.values[j].to_le_bytes());
         }
     }
     let mut xof = h.finalize_xof();
-    let mask = q.next_power_of_two() - 1;
+    let mask = ctx.q.next_power_of_two() - 1;
     let mut word = [0u8; 8];
-    let rho = loop {
+    loop {
         xof.fill(&mut word);
         let v = u64::from_le_bytes(word) & mask;
-        if v != 0 && v < q {
-            break v;
+        if v != 0 && v < ctx.q {
+            return v;
         }
-    };
-    crate::packed_pss::scrape_dual_weights(xs, bary, deg, rho, q)
+    }
+}
+
+/// The arrivals a King reads sharings from: all of them, or all but the holders it already caught lying.
+struct ArrivalSubset {
+    /// Positions in the arrival set, in arrival order.
+    kept: Vec<usize>,
+    dropped: Vec<usize>,
+    xs: Vec<u64>,
+    bary: Vec<u64>,
+    /// Per degree: the `SCRAPE` weights on `xs`, and the matrix taking the first `deg + 1` values to the `l`
+    /// slots followed by the values at the dropped holders' points.
+    tables: BTreeMap<usize, (Vec<u64>, Vec<u64>)>,
+}
+
+impl ArrivalSubset {
+    fn new(ctx: &PssContext, arrivals: &[SignedContribution], dropped: Vec<usize>) -> Self {
+        let kept: Vec<usize> = (0..arrivals.len()).filter(|p| !dropped.contains(p)).collect();
+        let ids: Vec<usize> = kept.iter().map(|&p| arrivals[p].holder).collect();
+        let xs: Vec<u64> = ids.iter().map(|&h| ctx.alphas[h]).collect();
+        let bary = ctx.subset_barycentric_weights(&ids, &xs);
+        Self {
+            kept,
+            dropped,
+            xs,
+            bary,
+            tables: BTreeMap::new(),
+        }
+    }
+
+    /// If the kept values lie on one polynomial of degree `<= deg`: its slots, and the dropped positions whose
+    /// values are off it.
+    fn read(
+        &mut self,
+        ctx: &PssContext,
+        arrivals: &[SignedContribution],
+        job: usize,
+        deg: usize,
+        rho: u64,
+    ) -> Option<(Vec<u64>, Vec<usize>)> {
+        let ys: Vec<u64> = self.kept.iter().map(|&p| arrivals[p].values[job]).collect();
+        if ys.len() < deg + 2 || ys.iter().any(|&y| y >= ctx.q) {
+            return None;
+        }
+        let (xs, bary, dropped, k) = (&self.xs, &self.bary, &self.dropped, deg + 1);
+        let (weights, matrix) = self.tables.entry(deg).or_insert_with(|| {
+            let mut targets = ctx.betas.clone();
+            targets.extend(dropped.iter().map(|&p| ctx.alphas[arrivals[p].holder]));
+            (
+                scrape_dual_weights(xs, bary, deg, rho, ctx.q),
+                lagrange_matrix_mod(&xs[..k], &targets, ctx.q).concat(),
+            )
+        });
+        if mod_dot(weights, &ys, ctx.q) != 0 {
+            return None;
+        }
+        let mut out = vec![0u64; ctx.l + dropped.len()];
+        let rows = out.len();
+        matvec_mod(matrix, rows, k, &ys[..k], &mut out, ctx.q);
+        let at_dropped = out.split_off(ctx.l);
+        let off = dropped
+            .iter()
+            .zip(at_dropped)
+            .filter(|&(&p, v)| arrivals[p].values[job] != v)
+            .map(|(&p, _)| p)
+            .collect();
+        Some((out, off))
+    }
 }
 
 /// Canonical slots of every sharing, and the sharings each corrected holder lied in.
 type KingDecode = (Vec<Vec<u64>>, BTreeMap<usize, Vec<usize>>);
 
-/// Deterministic King decode of every sharing from one arrival set: batched `SCRAPE` per distinct degree
-/// (one `v_perp` dual vector per degree instead of per job), fast interpolation of the first `deg + 1`,
-/// or Berlekamp-Welch with out-of-range (`>= q`) and off-codeword holders returned in `blamed`.
+/// Deterministic King decode of every sharing from one arrival set.
+///
+/// Each sharing gets one `SCRAPE` check (a dot product) and an interpolation of its first `deg + 1` values. The
+/// first sharing that fails is decoded in full, which names its liars; later sharings are first read from the
+/// other holders, so a persistent liar costs one decode per batch. Dropping at most `(m - deg - 1) / 2` holders
+/// keeps the answer the unique decode: a polynomial through all the others is within the decoding radius.
 fn king_decode(
     ctx: &PssContext,
     round: u64,
@@ -1148,104 +1218,51 @@ fn king_decode(
     arrivals: &[SignedContribution],
 ) -> Result<KingDecode, DecodeError> {
     let m = arrivals.len();
-    let ids: Vec<usize> = arrivals.iter().map(|c| c.holder).collect();
-    let xs: Vec<u64> = ids.iter().map(|&h| ctx.alphas[h]).collect();
-    let bary = ctx.subset_barycentric_weights(&ids, &xs);
     let mut deg_jobs: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    let mut job_has_oob = vec![false; specs.len()];
     for (j, spec) in specs.iter().enumerate() {
         if m < spec.deg + 2 {
             return Err(DecodeError::NoRedundancy { deg: spec.deg, received: m });
         }
-        if arrivals.iter().any(|c| c.values[j] >= ctx.q) {
-            job_has_oob[j] = true;
-        } else {
-            deg_jobs.entry(spec.deg).or_default().push(j);
-        }
+        deg_jobs.entry(spec.deg).or_default().push(j);
     }
+    let mut everyone = ArrivalSubset::new(ctx, arrivals, Vec::new());
+    let mut trusted: Option<ArrivalSubset> = None;
+    let rhos: BTreeMap<usize, u64> = deg_jobs
+        .iter()
+        .map(|(&deg, jobs)| (deg, batch_scrape_rho(round, ctx, deg, &everyone.xs, arrivals, jobs)))
+        .collect();
 
-    let mut dual_by_deg: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
-    for (&deg, indices) in &deg_jobs {
-        dual_by_deg.insert(deg, batch_scrape_weights(round, ctx.q, deg, ctx.l, &xs, &bary, arrivals, indices));
-    }
-
-    let mut interp: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
     let mut slots_out = Vec::with_capacity(specs.len());
     let mut blamed: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    let mut ys = vec![0u64; m];
     for (j, spec) in specs.iter().enumerate() {
-        let deg = spec.deg;
-        if job_has_oob[j] {
-            let mut valid_xs = Vec::with_capacity(m);
-            let mut valid_ys = Vec::with_capacity(m);
-            let mut valid_holders = Vec::with_capacity(m);
-            for c in arrivals {
-                let v = c.values[j];
-                if v < ctx.q {
-                    valid_xs.push(ctx.alphas[c.holder]);
-                    valid_ys.push(v);
-                    valid_holders.push(c.holder);
-                } else {
-                    blamed.entry(c.holder).or_default().push(j);
-                }
-            }
-            if valid_xs.len() < deg + 1 {
-                return Err(DecodeError::NoRedundancy { deg, received: valid_xs.len() });
-            }
-            let bw = berlekamp_welch_decode_mod(&valid_xs, &valid_ys, deg, ctx.q)?;
-            let mut sl = vec![0u64; ctx.l];
-            if ctx.q == M61 {
-                crate::simd_m61::m61_horner_eval_multi(&bw.poly, &ctx.betas, None, &mut sl);
-            } else {
-                for s in 0..ctx.l {
-                    sl[s] = poly_eval_mod(&bw.poly, ctx.betas[s], ctx.q);
-                }
-            }
-            slots_out.push(sl);
-            for pos in bw.liar_positions {
-                blamed.entry(valid_holders[pos]).or_default().push(j);
-            }
-            continue;
+        let (deg, rho) = (spec.deg, rhos[&spec.deg]);
+        let radius = (m - deg - 1) / 2;
+        let mut read = everyone.read(ctx, arrivals, j, deg, rho);
+        if read.is_none() {
+            read = trusted
+                .as_mut()
+                .filter(|t| t.dropped.len() <= radius)
+                .and_then(|t| t.read(ctx, arrivals, j, deg, rho));
         }
-        for (y, c) in ys.iter_mut().zip(arrivals) {
-            *y = c.values[j];
-        }
-        let weights = &dual_by_deg[&deg];
-        if fast_dot_mod(weights, &ys, ctx.q) == 0 {
-            let k = deg + 1;
-            let flat_mat = interp.entry(deg).or_insert_with(|| {
-                let mat = lagrange_matrix_mod(&xs[..k], &ctx.betas, ctx.q);
-                let mut flat = Vec::with_capacity(ctx.l * k);
-                for row in &mat {
-                    flat.extend_from_slice(row);
+        let (slots, liars) = match read {
+            Some(found) => found,
+            None => {
+                let ys: Vec<u64> = arrivals.iter().map(|c| c.values[j]).collect();
+                let bw = berlekamp_welch_decode_mod(&everyone.xs, &ys, deg, ctx.q)?;
+                let mut known = trusted.take().map_or(Vec::new(), |t| t.dropped);
+                known.extend(&bw.liar_positions);
+                known.sort_unstable();
+                known.dedup();
+                if known.len() > radius {
+                    known.clone_from(&bw.liar_positions);
                 }
-                flat
-            });
-            let mut sl = vec![0u64; ctx.l];
-            if ctx.q == M61 {
-                crate::simd_m61::m61_matvec_flat(flat_mat, ctx.l, k, &ys[..k], &mut sl);
-            } else if ctx.q == crate::packed_pss::Q_STREAM {
-                crate::simd_m61::qstream_matvec_flat(flat_mat, ctx.l, k, &ys[..k], &mut sl);
-            } else {
-                for s in 0..ctx.l {
-                    sl[s] = fast_dot_mod(&flat_mat[s * k..(s + 1) * k], &ys[..k], ctx.q);
-                }
+                trusted = Some(ArrivalSubset::new(ctx, arrivals, known));
+                (ctx.slots_of(&bw.poly), bw.liar_positions)
             }
-            slots_out.push(sl);
-        } else {
-            let bw = berlekamp_welch_decode_mod(&xs, &ys, deg, ctx.q)?;
-            let mut sl = vec![0u64; ctx.l];
-            if ctx.q == M61 {
-                crate::simd_m61::m61_horner_eval_multi(&bw.poly, &ctx.betas, None, &mut sl);
-            } else {
-                for s in 0..ctx.l {
-                    sl[s] = poly_eval_mod(&bw.poly, ctx.betas[s], ctx.q);
-                }
-            }
-            slots_out.push(sl);
-            for pos in bw.liar_positions {
-                blamed.entry(arrivals[pos].holder).or_default().push(j);
-            }
+        };
+        slots_out.push(slots);
+        for pos in liars {
+            blamed.entry(arrivals[pos].holder).or_default().push(j);
         }
     }
     Ok((slots_out, blamed))
@@ -1312,13 +1329,13 @@ struct Broadcast {
 }
 
 impl Broadcast {
-    fn build(ctx: &PssContext, session_id: &[u8; 32], round: u64, specs: &[JobSpec], slots: &[Vec<u64>]) -> Self {
+    fn build(ctx: &PssContext, session_id: &[u8; 32], round: u64, specs: &[JobSpec], slots: Vec<Vec<u64>>) -> Self {
         let mut common = blake3::Hasher::new();
         common.update(DOMAIN);
         common.update(b"/common");
         common.update(session_id);
         common.update(&round.to_le_bytes());
-        for (spec, s) in specs.iter().zip(slots) {
+        for (spec, s) in specs.iter().zip(&slots) {
             common.update(&(spec.deg as u64).to_le_bytes());
             match spec.delivery {
                 Delivery::Slots => {
@@ -1344,13 +1361,12 @@ impl Broadcast {
             .iter()
             .map(|spec| match spec.delivery {
                 Delivery::Slots => 0,
-                Delivery::Evals(Derive::TruncCmsb { .. }) => 2,
-                Delivery::Evals(_) => 1,
+                Delivery::Evals(derive) => derive.width(),
             })
             .sum();
         let mut holder_evals: Vec<Vec<u64>> = (0..ctx.n).map(|_| Vec::with_capacity(eval_polys_total)).collect();
         let mut evals_buf = vec![0u64; ctx.n];
-        for (spec, s) in specs.iter().zip(slots) {
+        for (spec, s) in specs.iter().zip(&slots) {
             if let Delivery::Evals(derive) = spec.delivery {
                 for poly in derive.apply(s) {
                     ctx.encode_public_into(&poly, &mut evals_buf);
@@ -1367,7 +1383,7 @@ impl Broadcast {
         let top = levels.last().unwrap()[0];
         let root = hash_node(&common_hash, &top);
         Self {
-            slots: slots.to_vec(),
+            slots,
             holder_evals,
             levels,
             root,
@@ -1721,7 +1737,7 @@ impl ClusterSession {
     ///
     /// Respects `self.faults[dealer].holder`:
     /// - `HolderBehavior::BadDealer`: deals an off-codeword degree-`(degree_d + 1)` sharing
-    ///   (guaranteed non-zero SCRAPE dual-parity syndrome, directly slashable on-chain!).
+    ///   (guaranteed non-zero SCRAPE dual-parity syndrome, directly slashable on-chain).
     /// - `HolderBehavior::Lie { delta }`: corrupts share `0` by `+delta mod M61`.
     /// - Honest dealers produce an exact degree-`<= degree_d` codeword (zero framing risk).
     pub fn deal_signed_scrape_sharing(
@@ -2011,7 +2027,7 @@ impl ClusterSession {
         if let KingBehavior::Forge { delta } = self.faults[king].king {
             slots[0][0] = (slots[0][0] + delta % self.ctx.q) % self.ctx.q;
         }
-        let broadcast = Broadcast::build(&self.ctx, &self.session_id, round, specs, &slots);
+        let broadcast = Broadcast::build(&self.ctx, &self.session_id, round, specs, slots);
         let mut signed = SignedRoot {
             king,
             round,
@@ -2029,7 +2045,7 @@ impl ClusterSession {
         })
     }
 
-    /// Open every sharing in `jobs` in ONE round (plus failover rounds only if a King misbehaves).
+    /// Open every sharing in `jobs` in one round (plus failover rounds only if a King misbehaves).
     pub fn open_round(&mut self, jobs: &[OpenJob<'_>]) -> Result<RoundOutput, ClusterError> {
         let n = self.geo.n;
         if jobs.is_empty() {
@@ -2135,7 +2151,7 @@ impl ClusterSession {
                 self.log.failover_rounds += 1;
                 if let Some((slots, evidence)) = canonical {
                     self.log.dispute_words_per_holder += evidence.len() * words_per_round;
-                    let canon = Broadcast::build(&self.ctx, &self.session_id, round, &specs, &slots);
+                    let canon = Broadcast::build(&self.ctx, &self.session_id, round, &specs, slots);
                     let mut forgers = Vec::new();
                     for v in &views {
                         if let Some(sr) = &v.signed {
@@ -2317,32 +2333,35 @@ impl ClusterSession {
             if self.convicted.contains(&receipt.offender()) && seen_offenders.contains(&receipt.offender()) {
                 continue;
             }
-            if receipt.verify(&self.ctx, &self.session_id, &self.roster, e_rem) {
-                seen_offenders.insert(receipt.offender());
-                if !self.convicted.contains(&receipt.offender()) {
-                    self.convict(receipt);
+            match receipt.judge(&self.ctx, &self.session_id, &self.roster, e_rem, &BTreeSet::new()) {
+                Verdict::Proven => {
+                    seen_offenders.insert(receipt.offender());
+                    if !self.convicted.contains(&receipt.offender()) {
+                        self.convict(receipt);
+                    }
                 }
-            } else {
-                self.log.rejected_accusations += 1;
-                let accusation = self.sign_accusation(king, receipt);
-                let counter = SlashReceipt::KingFalseAccusation { accusation };
-                if counter.verify(&self.ctx, &self.session_id, &self.roster, e_rem) && !self.convicted.contains(&king) {
-                    self.convict(counter);
+                // A short round corrects liars without the redundancy to convict them.
+                Verdict::Inconclusive => {}
+                Verdict::Refuted => {
+                    self.log.rejected_accusations += 1;
+                    let accusation = self.sign_accusation(king, receipt);
+                    let counter = SlashReceipt::KingFalseAccusation { accusation };
+                    if !self.convicted.contains(&king)
+                        && counter.verify(&self.ctx, &self.session_id, &self.roster, e_rem)
+                    {
+                        self.convict(counter);
+                    }
                 }
             }
         }
 
-        // Reuse per-holder evaluations already computed inside `accepted.holder_evals` (zero redundant encode_public!).
         let mut eval_col = 0usize;
         let evals = specs
             .iter()
             .map(|spec| match spec.delivery {
                 Delivery::Slots => Vec::new(),
                 Delivery::Evals(derive) => {
-                    let count = match derive {
-                        Derive::TruncCmsb { .. } => 2,
-                        _ => 1,
-                    };
+                    let count = derive.width();
                     let mut job_evals = Vec::with_capacity(count);
                     for _ in 0..count {
                         let col = eval_col;
@@ -2595,6 +2614,149 @@ mod tests {
         assert!(matches!(open_all(&mut s, &shares, &degs), Err(ClusterError::InsufficientLiveHolders { .. })));
     }
 
+    /// With fewer live holders than `need`, a King still corrects a liar but its arrival set is too small to
+    /// convict it under the full budget. That King is not a false accuser.
+    #[test]
+    fn short_round_blame_never_convicts_the_king_that_corrected_it() {
+        let g = geo();
+        let mut rng = FountainRng::new(11);
+        let mut s = session(g, 11, 6);
+        let (secrets, shares, degs) = random_jobs(&s.ctx, 4, &mut rng);
+        for i in 0..=g.straggler_slack() {
+            s.faults[i].holder = HolderBehavior::Dead;
+        }
+        let liar = g.n - 1;
+        s.faults[liar].holder = HolderBehavior::Lie { delta: 5 };
+        let out = open_all(&mut s, &shares, &degs).unwrap();
+        assert_eq!(out.slots, secrets);
+        assert_eq!(s.log.short_rounds, 1);
+        assert_eq!(s.log.blamed_holders, vec![liar]);
+        assert!(s.log.convicted().is_empty(), "convicted {:?}", s.log.convicted());
+        assert!(s.evicted_kings().is_empty());
+    }
+
+    /// Receipts are judged by third parties that may hold another budget, or see convictions in another order.
+    #[test]
+    fn slash_verdicts_do_not_depend_on_the_order_a_verifier_learns_convictions() {
+        let g = geo();
+        let s = session(g, g.n as u32, 0xA7);
+        let mut rng = FountainRng::new(0x0D0E);
+        let (_, sh, degs) = random_jobs(&s.ctx, 2, &mut rng);
+        let specs: Vec<JobSpec> = degs.iter().map(|&deg| JobSpec { deg, delivery: Delivery::Slots }).collect();
+        let max_deg = degs.iter().copied().max().unwrap();
+        let sd = specs_digest(&s.session_id, 0, &specs);
+        let honest = |i: usize| s.sign_contribution(0, i, sd, vec![sh[0][i], sh[1][i]]);
+        let lying = |i: usize| s.sign_contribution(0, i, sd, vec![m61_add(sh[0][i], 1), sh[1][i]]);
+
+        // King 5 accuses liar 0 after one earlier conviction, so its arrival set is sized for budget e - 1.
+        let mut arrivals: Vec<SignedContribution> = (0..max_deg + 1 + 2 * (g.e - 1)).map(honest).collect();
+        arrivals[0] = lying(0);
+        let accusation = SlashReceipt::HolderOffCodeword {
+            job: 0,
+            specs: specs.clone(),
+            contribution: arrivals[0].clone(),
+            arrivals: arrivals.clone(),
+        };
+        assert!(accusation.verify(&s.ctx, &s.session_id, &s.roster, g.e - 1));
+        let counter = SlashReceipt::KingFalseAccusation { accusation: s.sign_accusation(5, accusation) };
+        for e in 0..=g.e {
+            assert!(!counter.verify(&s.ctx, &s.session_id, &s.roster, e), "truthful King framed at budget {e}");
+        }
+        assert!(!verify_slash_sequence(&s.ctx, &s.session_id, &s.roster, g.e, &[counter]));
+
+        // Two liars of one round are both convicted from the same arrival set, in either order.
+        let mut arrivals: Vec<SignedContribution> = (0..max_deg + 1 + 2 * g.e).map(honest).collect();
+        arrivals[0] = lying(0);
+        arrivals[1] = lying(1);
+        let off = |i: usize| SlashReceipt::HolderOffCodeword {
+            job: 0,
+            specs: specs.clone(),
+            contribution: arrivals[i].clone(),
+            arrivals: arrivals.clone(),
+        };
+        assert!(verify_slash_sequence(&s.ctx, &s.session_id, &s.roster, g.e, &[off(0), off(1)]));
+        assert!(verify_slash_sequence(&s.ctx, &s.session_id, &s.roster, g.e, &[off(1), off(0)]));
+    }
+
+    /// Members already convicted do not shrink the arrival set a receipt needs when their own contributions are
+    /// in it: `e` colluders, some of them convicted, could otherwise outvote an honest holder.
+    #[test]
+    fn convicted_members_inside_an_arrival_set_still_count_against_it() {
+        let g = geo();
+        let s = session(g, g.n as u32, 0xA8);
+        let mut rng = FountainRng::new(0xF4A3);
+        let d = s.ctx.d;
+        let slots: Vec<u64> = (0..s.ctx.l).map(|_| rng.next_m61()).collect();
+        let sh = s.ctx.share_d(&slots, &mut rng);
+        let specs = vec![JobSpec { deg: d, delivery: Delivery::Slots }];
+        let sd = specs_digest(&s.session_id, 0, &specs);
+
+        // Convict members 0 and 1 by equivocation, which leaves a budget of 1 out of e = 3.
+        let mut receipts: Vec<SlashReceipt> = (0..2)
+            .map(|i| SlashReceipt::HolderEquivocation {
+                a: s.sign_contribution(0, i, sd, vec![sh[i]]),
+                b: s.sign_contribution(0, i, sd, vec![m61_add(sh[i], 1)]),
+            })
+            .collect();
+        assert!(verify_slash_sequence(&s.ctx, &s.session_id, &s.roster, g.e, &receipts));
+
+        // Colluders 0, 1, 2 sign shares of another degree-d polynomial that agrees with the honest one on d
+        // holders. Among d + 3 arrivals only honest holder d + 2 is off it: one error, inside the radius.
+        let m = d + 3;
+        let agree: Vec<usize> = (3..3 + d - 1).collect();
+        let victim = m - 1;
+        let bump = |i: usize| agree.iter().fold(1u64, |acc, &a| crate::packed_pss::m61_mul(acc, crate::packed_pss::m61_sub(s.ctx.alphas[i], s.ctx.alphas[a])));
+        let arrivals: Vec<SignedContribution> = (0..m)
+            .map(|i| s.sign_contribution(0, i, sd, vec![if i < 3 { m61_add(sh[i], bump(i)) } else { sh[i] }]))
+            .collect();
+        assert!(agree.iter().all(|&a| a < victim));
+        receipts.push(SlashReceipt::HolderOffCodeword {
+            job: 0,
+            specs: specs.clone(),
+            contribution: arrivals[victim].clone(),
+            arrivals,
+        });
+        assert!(!verify_slash_sequence(&s.ctx, &s.session_id, &s.roster, g.e, &receipts), "honest holder framed");
+    }
+
+    /// Reading later sharings from the holders not yet caught gives what a full decode of each sharing gives.
+    #[test]
+    fn king_decode_matches_a_full_decode_of_every_sharing() {
+        let g = geo();
+        let s = session(g, g.n as u32, 0xA9);
+        let mut rng = FountainRng::new(0xDEC0);
+        let (secrets, sh, degs) = random_jobs(&s.ctx, 12, &mut rng);
+        let specs: Vec<JobSpec> = degs.iter().map(|&deg| JobSpec { deg, delivery: Delivery::Slots }).collect();
+        let sd = specs_digest(&s.session_id, 0, &specs);
+        // Member 3 always lies, 8 lies in every third sharing, 12 sends words outside the field from sharing 6 on,
+        // and 15 to 17 lie only in degree-d sharings, whose radius is wider.
+        let wrong = |i: usize, j: usize| match i {
+            3 => true,
+            8 => j % 3 == 1,
+            12 => j >= 6,
+            15..=17 => j % 4 == 2,
+            _ => false,
+        };
+        let arrivals: Vec<SignedContribution> = (0..g.n)
+            .map(|i| {
+                let values = (0..degs.len())
+                    .map(|j| match (wrong(i, j), i) {
+                        (true, 12) => sh[j][i] + M61,
+                        (true, _) => m61_add(sh[j][i], 1 + j as u64),
+                        _ => sh[j][i],
+                    })
+                    .collect();
+                s.sign_contribution(0, i, sd, values)
+            })
+            .collect();
+        let (slots, blamed) = king_decode(&s.ctx, 0, &specs, &arrivals).unwrap();
+        assert_eq!(slots, secrets);
+        for i in 0..g.n {
+            let expect: Vec<usize> = (0..degs.len()).filter(|&j| wrong(i, j)).collect();
+            assert_eq!(blamed.get(&i).cloned().unwrap_or_default(), expect, "holder {i}");
+        }
+    }
+
     #[test]
     fn cross_round_framing_and_oob_values_are_rejected_and_caught() {
         let g = geo();
@@ -2641,9 +2803,9 @@ mod tests {
         };
         assert!(!honest_same_round.verify(&s.ctx, &s.session_id, &s.roster, g.e));
 
-        // Out-of-range (>= M61) Byzantine contribution in round 1 MUST be blamed cleanly without corrupting decode.
+        // Out-of-range (>= M61) Byzantine contribution in round 1 must be blamed cleanly without corrupting decode.
         let mut oob_arrivals = r1_contribs.clone();
-        let bad_val = sh1[0][0] + M61; // congruent to honest share mod M61, but non-canonical >= M61!
+        let bad_val = sh1[0][0] + M61; // congruent to honest share mod M61, but non-canonical >= M61.
         oob_arrivals[0] = s.sign_contribution(1, 0, sd1, vec![bad_val, sh1[1][0]]);
         let (decoded_slots, blamed) = king_decode(&s.ctx, 1, &specs, &oob_arrivals).expect("decode must survive OOB liar");
         assert_eq!(decoded_slots, sec1, "OOB liar must not corrupt decoded slots");

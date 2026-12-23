@@ -1,17 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Grief-repelling offline preprocessing ceremony over `M61 = 2^61 - 1`:
-//! 1. `ScrapeChecker`: dual Reed-Solomon codeword check (`soundness <= 1 / M61 = 2^-61`).
-//! 2. `MuQuotientScrape`: simultaneous verification of `deg(f_d) <= d`, `deg(f_2d) <= 2d`, AND
-//!    `mu(X) | (f_2d(X) - f_d(X))` (`deg((f_2d - f_d) / mu) <= 2d - l`), catching 100% of
-//!    secret-mismatch dealers with 0 batch aborts via Cauchy hyper-invertible submatrix extraction!
-//! 3. Damgard square-root packed random bits (`M61 == 3 mod 4 -> sqrt(a) = a^(2^59)` + batch inv).
-//! 4. Exact 0/1 Knapsack `$DREGG` stake virtual-share allocator (`Goel-Wang` ramp compression,
-//!    default `W = 512`) so heavy-tailed Pareto 80/20 or Zipf adversary stake (`<= alpha`) NEVER
-//!    rounds above virtual threshold `t_virt`.
+//! Preprocessing from many dealers over `M61`.
+//! 1. [`ScrapeChecker`]: dual Reed-Solomon codeword check, false accept probability `1 / M61`.
+//! 2. [`MuQuotientScrape`]: one check that `deg f_d <= d`, `deg f_2d <= 2d` and the two agree on every slot
+//!    (`mu(X) | f_2d(X) - f_d(X)`). Dealers that fail it are dropped and a Cauchy matrix extracts from the rest.
+//! 3. Damgard's square-root method for packed random bits (`M61 = 3 mod 4`, so `sqrt(a) = a^(2^59)`).
+//! 4. Virtual shares for stake: a knapsack bound on how many of `W` virtual shares a coalition holding a given
+//!    fraction of the stake can control, which is the privacy threshold to use.
 
 use crate::packed_pss::{
     barycentric_weights_mod, commit_dealer_double_shares, commit_share_vec, derive_scrape_dual_coeffs,
-    m61_batch_inv, m61_dot, m61_inv, m61_sqrt, m61_sub, DecodeError, PssContext, M61,
+    m61_batch_inv, m61_dot, m61_sqrt, m61_sub, DecodeError, PssContext, M61,
 };
 use crate::simd_m61::{
     m61_add_const_inplace, m61_dot_diff, m61_horner_eval_multi, m61_matvec_flat, m61_mul_scalar_inplace,
@@ -19,7 +17,7 @@ use crate::simd_m61::{
 };
 
 // =========================================================================================================
-// 1. BLAKE3 Fiat-Shamir ("DRG-SCRAPE-FS-v1") SCRAPE Dual-RS & mu-Quotient Double-Sharing Verifier
+// 1. SCRAPE checks of dealt sharings
 // =========================================================================================================
 
 /// Precomputed `SCRAPE` dual Reed-Solomon checker over `F_M61` for code length `N` and max degree `D`.
@@ -27,9 +25,8 @@ use crate::simd_m61::{
 /// A vector `y[0..N]` lies on a polynomial of degree `<= D` iff `<v_perp, y> == 0` where
 /// `v_perp[j] = bary[j] * g(alpha_j)` for `deg(g) <= N - D - 2` (false-accept prob `<= 2^-61`).
 ///
-/// All dual polynomial coefficients `g` are derived strictly from a **BLAKE3 Fiat-Shamir transcript**
-/// (`"DRG-SCRAPE-FS-v1"`) binding `(N, deg, l)` AND cryptographic commitments to ALL dealers' share
-/// vectors BEFORE drawing `g`, defeating adaptive dealers that know prior seeds!
+/// The coefficients of `g` come from a Fiat-Shamir transcript that binds `(N, deg, l)` and a commitment to every
+/// dealer's share vector, so no dealer can fit its errors to `g`.
 #[derive(Clone, Debug)]
 pub struct ScrapeChecker {
     pub n: usize,
@@ -65,7 +62,7 @@ impl ScrapeChecker {
         }
     }
 
-    /// Construct a Fiat-Shamir `SCRAPE` checker binding ALL share vectors in `dealer_shares`.
+    /// Construct a Fiat-Shamir `SCRAPE` checker binding all share vectors in `dealer_shares`.
     pub fn for_batch(ctx: &PssContext, deg: usize, dealer_shares: &[Vec<u64>]) -> Self {
         assert_eq!(ctx.q, M61);
         let commitments: Vec<[u8; 32]> = dealer_shares.iter().map(|s| commit_share_vec(s)).collect();
@@ -79,24 +76,19 @@ impl ScrapeChecker {
         Self::from_commitments(&ctx.alphas, &ctx.alpha_bary, deg, ctx.l, b"/single", &[commit])
     }
 
-    /// Return `true` iff `shares` passes the dual-RS codeword check `<v_perp, shares> == 0`.
+    /// Whether `shares` are `N` canonical words with `<v_perp, shares> == 0`.
     #[inline]
     pub fn check(&self, shares: &[u64]) -> bool {
-        debug_assert_eq!(shares.len(), self.n);
-        m61_dot(&self.v_perp, shares) == 0
+        shares.len() == self.n && shares.iter().all(|&v| v < M61) && m61_dot(&self.v_perp, shares) == 0
     }
 }
 
-/// Simultaneous degree + secret-equality `SCRAPE` verifier for double-sharings `(f_d, f_2d)`.
+/// Checks a double sharing `(f_d, f_2d)`: both degrees, and that the two carry the same secrets.
 ///
-/// Checking `SCRAPE(f_d, d)` and `SCRAPE(f_2d, 2d)` separately misses a malicious dealer whose valid
-/// degree-`d` and degree-`2d` polynomials encode *different* secrets on `beta_0..beta_{l-1}`!
-/// Instead, checking `SCRAPE(f_d, d)` AND `SCRAPE((f_2d - f_d) / mu, 2d - l)` enforces all three invariants
-/// simultaneously (`deg(f_d) <= d`, `deg(f_2d) <= 2d`, and `f_2d(beta_s) == f_d(beta_s)` for all `s`)
-/// with soundness `1 / M61 = 2^-61` and zero batch abort.
-///
-/// Both dual checkers derive their randomness via **BLAKE3 Fiat-Shamir** (`"DRG-SCRAPE-FS-v1"`) binding
-/// `(N, d, l)` + commitments to ALL dealers' `(sh_d, sh_2d)` vectors before sampling `g`.
+/// Two separate degree checks miss a dealer whose polynomials have the right degrees and different secrets.
+/// `SCRAPE(f_d, d)` together with `SCRAPE((f_2d - f_d) / mu, 2d - l)` covers `deg f_d <= d`, `deg f_2d <= 2d` and
+/// `f_2d(beta_s) = f_d(beta_s)` for every `s`, each with error `1 / M61`. The transcript binds every dealer's
+/// pair of share vectors.
 #[derive(Clone, Debug)]
 pub struct MuQuotientScrape {
     pub scrape_d: ScrapeChecker,
@@ -107,7 +99,7 @@ pub struct MuQuotientScrape {
 }
 
 impl MuQuotientScrape {
-    /// Construct a Fiat-Shamir `mu`-Quotient `SCRAPE` verifier bound to ALL dealers' double-sharings.
+    /// Construct a Fiat-Shamir `mu`-Quotient `SCRAPE` verifier bound to all dealers' double-sharings.
     pub fn from_dealer_batch(
         ctx: &PssContext,
         dealer_sh_d: &[Vec<u64>],
@@ -119,7 +111,7 @@ impl MuQuotientScrape {
         let d2 = 2 * ctx.d;
         assert!(d2 + 1 < ctx.n, "mu-quotient SCRAPE requires 2d + 1 < N (got 2d={d2}, N={})", ctx.n);
 
-        // Commit to ALL dealers' (sh_d, sh_2d) vectors BEFORE drawing any dual check weights!
+        // Commit to all dealers' (sh_d, sh_2d) vectors before drawing any dual check weights.
         let dealer_commitments: Vec<[u8; 32]> = (0..dealer_sh_d.len())
             .map(|i| commit_dealer_double_shares(i, &dealer_sh_d[i], &dealer_sh_2d[i]))
             .collect();
@@ -151,10 +143,11 @@ impl MuQuotientScrape {
         }
     }
 
-    /// Verify a dealer's double-sharing `(sh_d, sh_2d)` across all `N` holders (fused SIMD quotient check, zero `Vec` alloc).
+    /// Verify a dealer's double sharing `(sh_d, sh_2d)` across all `N` holders. Dealers choose these words, so a
+    /// share that is no canonical field element (`>= M61`) fails the dealer before it reaches the arithmetic.
     pub fn verify_dealer(&self, sh_d: &[u64], sh_2d: &[u64]) -> bool {
         let n = self.scrape_d.n;
-        if sh_d.len() != n || sh_2d.len() != n {
+        if sh_d.len() != n || sh_2d.len() != n || sh_d.iter().chain(sh_2d).any(|&v| v >= M61) {
             return false;
         }
         if !self.scrape_d.check(sh_d) {
@@ -165,7 +158,7 @@ impl MuQuotientScrape {
 }
 
 // =========================================================================================================
-// 2. Cauchy Hyper-Invertible Matrix & Grief-Free Double-Sharing Extraction
+// 2. Extraction of uniform double sharings
 // =========================================================================================================
 
 /// Build an `rows x cols` Cauchy matrix `M[r][c] = 1 / (gamma_r - delta_c) mod M61`.
@@ -187,12 +180,12 @@ pub fn apply_cauchy_vec_m61(mat: &[u64], rows: usize, cols: usize, inp: &[u64], 
     m61_matvec_flat(mat, rows, cols, inp, out);
 }
 
-/// Result of a grief-free Cauchy double-sharing extraction round over verified contributors.
+/// Output of [`extract_verified_double_sharings`].
 #[derive(Clone, Debug)]
 pub struct CeremonyDoubleOutput {
-    /// Dealer IDs that passed `mu`-Quotient `SCRAPE`.
+    /// Dealers that passed [`MuQuotientScrape::verify_dealer`].
     pub valid_dealers: Vec<usize>,
-    /// Malicious dealer IDs caught and expelled (0 batch abort!).
+    /// Dealers that did not; the batch goes on without them.
     pub rejected_dealers: Vec<usize>,
     /// Extracted degree-`d` sharings: `shares_d[r][holder]` (`m - t` independent uniform sharings).
     pub shares_d: Vec<Vec<u64>>,
@@ -200,9 +193,9 @@ pub struct CeremonyDoubleOutput {
     pub shares_2d: Vec<Vec<u64>>,
 }
 
-/// Filter dealer double-sharing contributions via BLAKE3 Fiat-Shamir `mu`-Quotient `SCRAPE`
-/// (`"DRG-SCRAPE-FS-v1"`) and extract `m - t` uniformly random verified double-sharings
-/// `(shares_d, shares_2d)` via Cauchy submatrix extraction — ZERO aborts!
+/// Drop the dealers whose double sharings fail [`MuQuotientScrape`] and extract `m - t` double sharings from the
+/// `m` that remain. They are uniform as long as at most `t` of those dealers are corrupt. With `m <= t` there is
+/// nothing to extract and both share lists are empty.
 pub fn extract_verified_double_sharings(
     ctx: &PssContext,
     dealer_sh_d: &[Vec<u64>],
@@ -222,8 +215,8 @@ pub fn extract_verified_double_sharings(
     }
 
     let m = valid_dealers.len();
-    assert!(m > ctx.t, "need more than t={} honest verified dealers (got {m})", ctx.t);
-    let out_cnt = m - ctx.t;
+    // With at most `t` dealers left an adversary may know every contribution, so nothing uniform can be extracted.
+    let out_cnt = m.saturating_sub(ctx.t);
     let cauchy = build_cauchy_m61(out_cnt, m);
 
     let mut shares_d = vec![vec![0u64; ctx.n]; out_cnt];
@@ -316,7 +309,7 @@ pub struct StakeVirtualAllocation {
     /// Per-custodian assigned integer virtual shares `v_i` (`sum_i v_i == W`).
     pub virtual_shares: Vec<usize>,
     /// Exact worst-case virtual shares capturable by ANY subset with real stake `<= alpha`.
-    /// Setting `t_virt = worst_adv_virt` guarantees `<= alpha` adversary stake NEVER exceeds privacy threshold!
+    /// Setting `t_virt = worst_adv_virt` guarantees `<= alpha` adversary stake never exceeds privacy threshold.
     pub t_virt: usize,
     /// Exact minimum virtual shares held by ANY subset with real stake `>= beta`.
     pub min_honest_virt: usize,
@@ -329,8 +322,8 @@ pub struct StakeVirtualAllocation {
 }
 
 /// Allocate `total_virtual_shares` (`W`, recommended `512`) across bonded custodians with real stakes `raw_stakes`,
-/// then size `t_virt` via **exact 0/1 knapsack DP** (resolution `dp_resolution`, e.g., `10_000` or `100_000`)
-/// so NO adversary coalition with real stake `<= alpha` can EVER round above `t_virt`!
+/// then size `t_virt` via exact 0/1 knapsack DP (resolution `dp_resolution`, e.g., `10_000` or `100_000`)
+/// so NO adversary coalition with real stake `<= alpha` can ever round above `t_virt`.
 ///
 /// Using floor-quantized stake weights (`floor(w_i * R)`) in the adversary's knapsack strictly upper-bounds
 /// the continuous worst-case virtual share count (sound conservative bound: any real subset with `sum w_i <= alpha`
@@ -383,7 +376,7 @@ pub fn allocate_virtual_shares_knapsack(
 
     // 3. Exact 0/1 knapsack upper bound on adversarial virtual shares for any coalition with stake <= alpha.
     //    Soundness check: since floor(w_i * R) <= w_i * R, sum_{i in C} w_i <= alpha =>
-    //    sum_{i in C} floor(w_i * R) <= floor(alpha * R). Thus DP over floored weights cannot miss ANY feasible C!
+    //    sum_{i in C} floor(w_i * R) <= floor(alpha * R). Thus DP over floored weights cannot miss ANY feasible C.
     let cap_adv = (alpha * dp_resolution as f64).floor() as usize;
     let mut dp_adv = vec![0usize; cap_adv + 1];
     for i in 0..n {
@@ -443,12 +436,36 @@ pub fn knapsack_rounding_excess(alloc: &StakeVirtualAllocation, alpha: f64) -> i
     alloc.t_virt as isize - naive_t
 }
 
-/// Keep `barycentric_weights_mod` and `m61_inv` accessible for callers verifying custom evaluation sets
-/// under BLAKE3 Fiat-Shamir `"DRG-SCRAPE-FS-v1"`.
+/// [`ScrapeChecker`] for one share vector over a caller's own evaluation points.
 pub fn check_single_degree_scrape(alphas: &[u64], shares: &[u64], deg: usize, l: usize) -> bool {
     let bary = barycentric_weights_mod(alphas, M61);
     let commit = commit_share_vec(shares);
-    let checker = ScrapeChecker::from_commitments(alphas, &bary, deg, l, b"/custom-single", &[commit]);
-    let _ = m61_inv(1);
-    checker.check(shares)
+    ScrapeChecker::from_commitments(alphas, &bary, deg, l, b"/custom-single", &[commit]).check(shares)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::packed_pss::FountainRng;
+
+    #[test]
+    fn dealers_with_words_outside_the_field_are_dropped_and_too_few_dealers_yield_nothing() {
+        let ctx = PssContext::new_m61(16, 2, 2);
+        let mut rng = FountainRng::new(0xCE1);
+        let (mut dd, mut d2) = (Vec::new(), Vec::new());
+        for _ in 0..4 {
+            let slots: Vec<u64> = (0..ctx.l).map(|_| rng.next_m61()).collect();
+            let (a, b) = ctx.share_double(&slots, &mut rng);
+            dd.push(a);
+            d2.push(b);
+        }
+        // Congruent to the honest share, but not canonical.
+        dd[1][3] += M61;
+        let out = extract_verified_double_sharings(&ctx, &dd, &d2);
+        assert_eq!((out.rejected_dealers, out.shares_d.len()), (vec![1], 1));
+        d2[2][0] += M61;
+        let out = extract_verified_double_sharings(&ctx, &dd, &d2);
+        assert_eq!(out.valid_dealers, vec![0, 3]);
+        assert!(out.shares_d.is_empty() && out.shares_2d.is_empty(), "t = 2 dealers could know every input");
+    }
 }
