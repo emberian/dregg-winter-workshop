@@ -36,6 +36,8 @@ Every term is a product of at most four cells.
   transcript with those calls draws is the word of the table at its place.
 * `hash_point`: a cell that fails its equation is hidden by at most `(11 + k) / |S|` of the points of the check that sums `hashDefect`.
 * `xorDefect_honest`, `keepDefect_honest`, `padDefect_honest`: on bits the equations of a first state hold.
+* `rowDefectR`, `rowDefectR_off`, `row_points_on`: a hashing row's own equation of `K192` is switched off by a fixed cell, and the rows that
+  are on are bound as before.
 -/
 
 namespace Dsig.LastProof
@@ -679,9 +681,35 @@ theorem padDefect_honest (r l u : Nat) (hs : T (cellAt r l u) = padE T r l u) : 
   unfold padDefect
   rw [hs, sub_self, mul_zero]
 
+/-! ## Rows whose own product is off
+
+A hashing row holds states, offsets and carries in the words where a row of `Dsig.LastProof.Wired` holds its quotients and carries, so
+its own equation of `K192` cannot hold. Cell 7 of word 31, fixed, switches it off: the rows' check sums `(1 - raw) · rowDefectW`. -/
+
+/-- A row's equation of `K192` at `β`, off where the row's fixed cell 7 of word 31 is one. -/
+def rowDefectR (T : Nat → E) (G : Nat → Gate) (β : E) (r : Nat) : E := mul (sub one (T (cellAt r 31 7))) (rowDefectW T G β r)
+
+/-- A row that is switched off satisfies the rows' equation whatever its words hold. -/
+theorem rowDefectR_off (G : Nat → Gate) (β : E) {r : Nat} (hraw : T (cellAt r 31 7) = one) : rowDefectR T G β r = zero := by
+  unfold rowDefectR
+  rw [hraw, sub_self, zero_mul]
+
+/-- **A row that is on.** Where a row that is not switched off does not hold in `K192`, its equation holds at no more than 383 points
+`β`: what `Dsig.LastProof.beta_pointsW` says of every row, of the rows that are on. -/
+theorem row_points_on (p : Nat) (hp : 5400 < p) (hinj : ∀ a b : Nat, a < p → b < p → (natToRing a : E) = natToRing b → a = b)
+    (nch : Nat) (G : Nat → Gate) (hG : ∀ r, r < 2 ^ k → (G r).ok k nch = true) (hT : Cells T (11 + k)) (hfix : FixedIs T G k nch)
+    {r : Nat} (hr : r < 2 ^ k) (hraw : T (cellAt r 31 7) = zero) (hne : ¬ RowHolds (memWord T) (G r) r) (S : List E) (hS : S.Nodup) :
+    (S.filter fun β => decide (rowDefectR T G β r = zero)).length ≤ 383 := by
+  refine Nat.le_trans (length_filter_mono S _ _ fun β _ hβ => ?_)
+    (row_pointsK p hp hinj (rowW_ok T (G r) r) (fun h => hne (rowHolds_of_value hfix hG hr h)) S hS)
+  have h := of_decide_eq_true hβ
+  unfold rowDefectR at h
+  rw [hraw, sub_one_zero, one_mul, rowDefectW_kron hT hfix hG β hr] at h
+  exact decide_eq_true (LawfulCommRing.eq_of_sub_eq_zero h)
+
 end Sponge
 
 #assert_std_axioms call_eq_xorRate padBlock_bit wordAt_output hash_point absorb_state first_state perm_rows hashed_of_defects
-  chain_of_hashed draw_of_hashed xorDefect_honest keepDefect_honest padDefect_honest
+  chain_of_hashed draw_of_hashed xorDefect_honest keepDefect_honest padDefect_honest rowDefectR_off row_points_on
 
 end Dsig.LastProof
