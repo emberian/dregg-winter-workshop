@@ -87,6 +87,7 @@ pub const ESCAPE_CONSENT: u8 = 63;
 
 /// Close the record of a deposit that a batch took in, for whoever paid for it.
 pub const DEPOSIT_CLOSE: u8 = 66;
+// 67 and 68 are `crate::vault_order`'s.
 
 /// A state or account digest of the engine.
 pub type Digest50 = [u8; 50];

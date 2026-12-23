@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Evm.Erc8551RefuteSound
-import Dreggference.Evm.Cost.GasRun
+import Dreggference.Evm.SendRun
 import Dreggference.Evm.KeccakSlabVerifier
 import Dreggference.Evm.KeccakSlabPcs
 
@@ -72,8 +72,6 @@ def gateP : Gate.Params := {
   bridge_lt := by decide, council_lt := by decide, lock_lt := by decide, lock_pos := by decide, review_lt := by decide
   delay_lt := by decide, delay_pos := by decide }
 
-def ether : Nat := 10 ^ 18
-
 open PanZk.Zkvm.WithdrawalScreen (policy verdict hiddenLayer outputLayer)
 
 def verifierP : Verifier.Params := {
@@ -85,44 +83,10 @@ def verifierP : Verifier.Params := {
   words_lt := by decide
   bond_lt := by decide, period_lt := by decide, period_pos := by decide }
 
-def codeOf (c : Cmd) : ByteArray := match c.prog.compile with | .ok b => b | .error _ => .empty
-
 -- An error of the compiler (EIP-170's limit) is an empty code.
 #guard (codeOf (Gate.gate gateP)).size > 0 && (codeOf (Verifier.verifier verifierP)).size > 0 && slabCode.size > 0 && pcsCode.size > 0
 
 /-! ## Calls -/
-
-def adr (n : Nat) : Address := (Nat.toU256 n).toAddress
-
-structure Sent where
-  world : Jaune.State
-  ok : Bool
-  output : List UInt8
-  gas : Nat
-  tx : Nat
-  logs : List Log
-
-/-- One transaction's top-level call, from a fresh access list. A failed call leaves the state. -/
-def send (w : Jaune.State) (time src dst value : Nat) (data : List UInt8) : Sent :=
-  let code := (w.get (adr dst)).code
-  let w1 := ((w.subtractBalance (adr src) (Nat.toU256 value)).getD w).addBalance (adr dst) (Nat.toU256 value)
-  let ctx0 := GasRun.callCtx (adr dst) code ⟨data.toArray⟩
-  let ctx : CallContext := { ctx0 with
-    caller := adr src, value := Nat.toU256 value
-    block := { ctx0.block with timestamp := Nat.toU256 time }
-    tx := { ctx0.tx with origin := adr src, originalState := w } }
-  let nz := (data.filter (· ≠ 0)).length
-  let z := data.length - nz
-  let gas := 2 ^ 24 - 21000 - (4 * z + 16 * nz)
-  let (out, _) := GasRun.runFrame false 0 ⟨0, ctx, GasRun.frameState w1 (adr dst) gas⟩ #[]
-  let total (used : Nat) := 21000 + max (4 * z + 16 * nz + used) (10 * (z + 4 * nz))
-  match out with
-  | .ok (.finished o s) =>
-    let used := gas - s.machine.gasLeft
-    ⟨s.world.state, true, o, used, total used, s.substate.logs⟩
-  | .ok (.reverted o s) => ⟨w, false, o, gas - s.machine.gasLeft, total (gas - s.machine.gasLeft), []⟩
-  | .ok (.halted _ _) => ⟨w, false, [0xff], gas, total gas, []⟩
-  | .error _ => ⟨w, false, [0xfe], gas, total gas, []⟩
 
 def sel (n : Nat) : List UInt8 := natToBytesBE 4 n
 def pad (b : List UInt8) : List UInt8 := b ++ List.replicate ((32 - b.length % 32) % 32) 0

@@ -2411,6 +2411,118 @@ fn a_check_pays_who_carried_it() {
     pays_who_carried(&mut l, &h, &above, 1_000_000, worker, signer);
 }
 
+impl L1 {
+    /// Fill the order `terms` by `invoice` for `payee`, or have it expire.
+    fn order(&mut self, terms: &[u8], fill: Option<(&[u8], [u8; 20])>, operator: bool) -> TransactionResult {
+        use dsig_solana_wire::vault_order as order;
+        let by = if operator { self.operator.pubkey() } else { self.payer.pubkey() };
+        let id = H.keccak256_slices(&[b"DRGXC/TERMS/v1", terms]);
+        let record = Pubkey::find_program_address(&[order::MAGIC, &id], &PROGRAM).0;
+        let mut accounts = vec![AccountMeta::new(by, true), rw(self.vault)];
+        let mut data = [&[order::EXPIRE][..], &GENESIS, terms].concat();
+        if let Some((invoice, payee)) = fill {
+            accounts.push(rw(self.record(l1::DEPOSIT_SEED, self.vault_u64(l1::V_DEPOSITS))));
+            data[0] = order::FILL;
+            data.extend([invoice, &payee].concat());
+        }
+        accounts.extend([ro(Pubkey::default()), rw(record)]);
+        self.send(&[self.ix(accounts, data)], operator)
+    }
+
+    fn outcome(&self, terms: &[u8]) -> Option<(Pubkey, Vec<u8>)> {
+        use dsig_solana_wire::vault_order as order;
+        let id = H.keccak256_slices(&[b"DRGXC/TERMS/v1", terms]);
+        let k = Pubkey::find_program_address(&[order::MAGIC, &id], &PROGRAM).0;
+        self.svm.get_account(&k).filter(|a| a.owner == PROGRAM).map(|a| (k, a.data))
+    }
+
+    fn at_time(&mut self, unix: i64) {
+        let mut c: solana_clock::Clock = self.svm.get_sysvar();
+        c.unix_timestamp = unix;
+        self.svm.set_sysvar(&c);
+    }
+}
+
+const GENESIS: [u8; 32] = [0x6E; 32];
+
+/// An order's one record: a fill in time with its deposit, or an expiry after it; and of two solvers one is paid. The deposit is the terms', so
+/// when the committee dies before it is taken in, its lamports go to whom the terms name and not to the solver.
+#[test]
+fn an_order_is_filled_once_or_expires() {
+    use dsig_solana_wire::vault_order::{self as order, Invoice, Order, Outcome};
+    let (buyer, buyers_ledger_account) = (addr(&users().carol), A);
+    let vault = L1::vault_address();
+    let c = step_ledger(solana_key(&vault.to_bytes()));
+    let name: Vec<u8> = c.chain.instance().iter().flat_map(|w| w.to_le_bytes()).collect();
+    let mut l = L1::open_with(&c.ledger.commitment(), name.try_into().unwrap());
+    let scope = order::scope(&H, &PROGRAM.to_bytes(), &GENESIS, &vault.to_bytes());
+    let invoice = Invoice { scope, amount: 5_000_000, to: solana_key(&buyers_ledger_account), back: buyer };
+    let terms = |i: &Invoice, nonce: u8| {
+        let mut t = [nonce; order::TERMS];
+        t[..32].fill(0x0E);
+        t[32..64].copy_from_slice(&scope);
+        t[96..128].fill(0);
+        t[144..176].fill(0);
+        t[176..192].copy_from_slice(&u128::from(i.amount).to_be_bytes());
+        t[192..224].copy_from_slice(&i.pin(&H));
+        t[256..288].copy_from_slice(&i.pin(&H));
+        t[288..296].copy_from_slice(&1_000u64.to_be_bytes());
+        t[128..144].copy_from_slice(&1_000_000_000_000_000u128.to_be_bytes());
+        t[224..256].copy_from_slice(&[[0; 12].as_slice(), &[0xAA; 20]].concat());
+        t
+    };
+    let (t, b, payee) = (terms(&invoice, 1), invoice.encode(), [0xEE; 20]);
+    let failed = |r: TransactionResult| r.is_err();
+    l.at_time(1_000);
+    // Before its time is over it does not expire; and it is not filled by another deposit than its own, or for nobody.
+    assert!(failed(l.order(&t, None, false)));
+    let theirs = Invoice { back: l.payer.pubkey().to_bytes(), ..invoice }.encode();
+    assert!(failed(l.order(&t, Some((&theirs, payee)), false)), "the solver names itself");
+    assert!(failed(l.order(&t, Some((&b, [0; 20])), false)));
+    assert_eq!((l.outcome(&t), l.vault_u64(l1::V_DEPOSITS)), (None, 0));
+    let held = l.svm.get_balance(&l.vault).unwrap();
+    let units = l.order(&t, Some((&b, payee)), false).unwrap().compute_units_consumed;
+    println!("an order filled on L1: {units} units");
+    assert_eq!(l.svm.get_balance(&l.vault).unwrap(), held + 5_000_000);
+    let queue = l.queue();
+    assert_eq!((queue.len(), queue[0].amount, queue[0].to), (1, 5_000_000, solana_key(&buyers_ledger_account)));
+    let read = |l: &L1, t: &[u8]| Outcome::decode(&Order::parse(&H, t, &scope).unwrap(), &l.outcome(t).unwrap().1).unwrap();
+    let filled = Outcome { intent_id: H.keccak256_slices(&[b"DRGXC/TERMS/v1", &t]), kind: order::FILLED, timestamp: 1_000, payer: l.payer.pubkey().to_bytes(), payee };
+    assert_eq!(read(&l, &t), filled);
+    l.svm.expire_blockhash();
+    assert!(failed(l.order(&t, Some((&b, [0xDD; 20])), true)), "another solver, the same order");
+    // The same invoice in another order is another deposit.
+    let late = terms(&invoice, 2);
+    l.at_time(1_001);
+    assert!(failed(l.order(&late, Some((&b, payee)), false)), "too late");
+    assert!(failed(l.order(&t, None, true)), "a filled order does not expire");
+    l.order(&late, None, true).unwrap();
+    assert_eq!(read(&l, &late).kind, order::EXPIRED);
+    l.at_time(1_000);
+    assert!(failed(l.order(&late, Some((&b, payee)), false)), "an expired order is not filled");
+    assert_eq!((l.vault_u64(l1::V_DEPOSITS), read(&l, &t)), (1, filled));
+    // For `evm-order-escrow`, which pays by these.
+    if let Ok(dir) = std::env::var("ORDER_RECORDS") {
+        for (name, t) in [("filled", &t), ("expired", &late)] {
+            let (at, data) = l.outcome(t).unwrap();
+            std::fs::write(format!("{dir}/{name}.terms"), t).unwrap();
+            std::fs::write(format!("{dir}/{name}.record"), [&PROGRAM.to_bytes()[..], &GENESIS, &at.to_bytes(), &data].concat()).unwrap();
+        }
+    }
+    // The committee dies with the deposit in the queue.
+    l.warp(l.vault_u64(l1::V_LEASE_SLOTS) + l.vault_u64(l1::V_WIND_SLOTS) + 1);
+    l.wind_out().unwrap();
+    assert!(l.reclaim(0, l.payer.pubkey().to_bytes()).is_err(), "the solver");
+    l.reclaim(0, buyer).unwrap();
+    assert_eq!(l.svm.get_balance(&Pubkey::new_from_array(buyer)), Some(5_000_000));
+    // A frozen vault takes no fill, and lets an order expire.
+    let last = terms(&invoice, 3);
+    l.at_time(999);
+    assert!(failed(l.order(&last, Some((&b, payee)), false)));
+    l.at_time(1_001);
+    l.order(&last, None, false).unwrap();
+}
+
 /// L1 checks a real proof of a batch and settles it, in transactions below 1.35M units each, the proof written by the same
 /// transactions that check it. What that costs hardly grows with the batch, so past some length it is less than running the batch
 /// there; and an opening at the Common128 target, of fewer queries, costs less than one at Everyday80.

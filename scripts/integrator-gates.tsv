@@ -402,6 +402,8 @@ ssq18-l1-proof	panzk-zkvm	test:solana_squared_e2e	-	l1_checks l1_refuses	light	-
 ssq26-l1-claims	panzk-zkvm	lib	-	solana_squared::step::l1_claims::	light	-	--nocapture
 ssq26-l1-claims	dsig-solana-wire	lib	std	wind_out::	light	-	-
 ssq26-l1-claims	panzk-zkvm	test:solana_squared_e2e	-	l1_settles_claims l1_finds_out a_dead_committee a_frozen_vault	heavy	-	--nocapture
+order-fill	dsig-solana-wire	lib	std	vault_order::	light	-	-
+order-fill	panzk-zkvm	test:solana_squared_e2e	-	an_order_is_filled_once_or_expires	light	-	--nocapture
 settler-pay	panzk-zkvm	test:solana_squared_e2e	-	a_run_pays_who_carried_it a_check_pays_who_carried_it	light	-	--nocapture
 ssq14-step-book	panzk-zkvm	test:solana_squared_e2e	-	a_child_settles a_proved_child l1_runs l1_takes	light	-	--nocapture
 vfhe1	dsig-lattice-pcs	lib	-	conf_transfer lnp_lite	light	-	-

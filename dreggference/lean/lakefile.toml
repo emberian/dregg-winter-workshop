@@ -63,6 +63,11 @@ root = "Dreggference.Evm.CensusMain"
 name = "evm-erc8551"
 root = "Dreggference.Evm.Erc8551Run"
 
+# The escrow of an order filled on Solana, run by Jaune on the records that the Solana program's test wrote (OrderEscrowRun.lean).
+[[lean_exe]]
+name = "evm-order-escrow"
+root = "Dreggference.Evm.OrderEscrowRun"
+
 # Research and gate modules outside Dreggference/, under their own module names.
 # scripts/bank_gate: the bank footer, account XOF and code-path projection, and their axiom check.
 [[lean_lib]]

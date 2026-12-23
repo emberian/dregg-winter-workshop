@@ -2,6 +2,7 @@
 //! The instructions, by [`crate::bridge_vault`]'s opcodes, and those on keys.
 mod bridge;
 mod claims;
+mod order;
 mod semvm;
 
 use crate::bridge_vault as op;
@@ -16,6 +17,7 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
         op::OPEN..=op::RUN_CLOSE | op::WIND_OUT..=op::ESCAPE_CONSENT | op::DEPOSIT_CLOSE => bridge::process(id, accounts, op, data),
         op::CHECK_OPEN..=op::CHECK_SETTLE => semvm::process(id, accounts, op, data),
         op::CLAIMS_OPEN..=op::CLAIMS_PROGRAM | op::CLAIMS_ADMITTED | op::CLAIMS_NUMERAL => claims::process(id, accounts, op, data),
+        crate::vault_order::FILL | crate::vault_order::EXPIRE => order::process(id, accounts, op, data),
         _ => key_account(id, accounts, op, data, |_, payload| admitted(payload)),
     }
 }

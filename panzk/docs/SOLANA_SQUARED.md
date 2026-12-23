@@ -148,6 +148,12 @@ first batch's root to the last's, with one digest each for all their claims, dep
 Settling by proof (`CHECK_*`) needs no role to check the proof: anybody may open a check of it and carry it, and every call of one is
 signed by the key that opened it. Another cannot go on with it; they open their own.
 
+**Orders from an EVM chain.** Somebody who wants lamports in this ledger for ether locks the ether in an escrow (`OrderEscrow.lean`, a Jaune program)
+under terms that name a deposit: lamports, the account in the ledger, and who has them back should the vault be frozen first. A solver makes the
+deposit with `vault_order::FILL`, and the program writes one permanent record of the order; after the order's time `EXPIRE` writes that it expired. The
+escrow pays the solver by the first record and gives the ether back by the second. It takes a record on the word of its gate, today `t` of some
+members. It never gives ether back without a record, so it waits for as long as Solana or the gate does.
+
 **Pay for settling.** An exit addressed to the 32 bytes `SSQ exit to whoever settled this` (`bridge_vault::SETTLER`) is paid to the key that carried
 the check, or the run, beside which its batch settled. Who signs `SETTLE` or `CLAIM` changes nothing about that; where a quorum alone settles, it is
 the signer of `SETTLE`. So a batch the committee certified with such an exit pays whoever brings it to L1, also after the operator's
@@ -252,6 +258,8 @@ of a public pool and of shielded notes have no holder it knows. So `keygen` give
 | `SolanaSquaredBook/L1Claims.corrupt_committee_cannot_settle_unverified_claim`, `WindOut.windout_solvent`, `no_permanent_lock_under_dead_committee` | In a vault that names a step ledger: no quorum settles a claim L1 has not established; a frozen vault has the lamports of everybody, and each move that pays them out needs neither the committee nor the operator | `claim_run.rs`, `wind_out.rs`, `bridge.rs` |
 | `WindOut.who_could_move_it_can_leave`, `unread_key_never_moves`, `frozen_treasury_keeps_its_floor`, `treasury_has_a_next_update` | Whoever could take lamports out of an account by a leg on L1 can take as many out of the frozen vault; an account whose key L1 does not read moved in neither; a treasury is paid by updates no larger than its floor lets one be, and has a next one from every count | `wind_out.rs`, `bridge.rs` |
 | `SolanaSquaredBook/BatchSpan.span_is_one_run`, `span_settles_on_l1` | Batches one after another are one run of the book; one proof settles them, and the kernel goes through each one's root. A batch's claims or exits left out do not settle | `step/span.rs` |
+| `SolanaSquaredBook/OrderFill.records_agree`, `filled_is_delivered`, `expired_is_not_delivered`, `solver_takes_nothing_back` | An order from another chain has one record: filled, and its deposit is in the queue as its terms say, or expired, and it never is; a frozen vault gives the deposit to whom the terms name | `vault_order.rs`, `order.rs` |
+| `Dreggference/Evm/OrderEscrow.escrow_outcome`, `vouch_said` | Of the EVM escrow's bytes: a call that finishes funds a new order with its amount, or closes a funded one and pays once, by a record its gate knows; the members' gate knows what `t` of them sent | `evm-order-escrow` |
 | `SolanaSquaredBook/SettlerPay.settler_is_who_carried`, `paying_the_signer_robs` | The settler's exit goes to a key that signed every call of the work, and nobody else signed one; paying the settlement's signer instead lets another take it all | `bridge.rs` `settle`, `claim`; `bridge_vault::paid_to` |
 | `SolanaSquaredBook/L1Vault.l1_treasury_conserves`, `corrupt_committee_cannot_upgrade_unadmitted` | Where L1 checks the certificates, a treasury keeps its floor and its books whoever signs; no quorum upgrades one to a circuit without a finished check for that floor | `vault_floor.rs`, `claim_run.rs`, `step/l1_floor.rs` |
 | `VaultFloor.Proofs.fixed_admitted`, `split_admitted` | The two treasury circuits are safe and live | exported as `.zolean`; `vault.rs` admits by them |

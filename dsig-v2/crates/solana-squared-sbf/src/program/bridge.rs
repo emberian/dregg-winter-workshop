@@ -173,7 +173,7 @@ fn open(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
 /// one, the address the deposit is for. An account of a key has no holder at its address here. Accounts: payer (signer), vault, record, system program. A step ledger's
 /// addresses are 32 bytes: a deposit to a longer one could never be taken in, and the ones behind it would wait.
 #[inline(never)]
-fn deposit(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
+pub(super) fn deposit(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let [payer, vault, record, system] = a else { return Err(BAD) };
     if !matches!(data.len(), 58 | 90) || system.address() != &pinocchio_system::ID {
         return Err(BAD);
