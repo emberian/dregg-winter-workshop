@@ -175,18 +175,6 @@ instance : LawfulBEq TmVarKey where
     simp only [instBEqTmVarKey.beq, Bool.and_eq_true, beq_iff_eq] at h'
     simp [h'.1, h'.2]
 
-instance : LawfulBEq CloseKey where
-  rfl {a} := by
-    cases a
-    show instBEqCloseKey.beq _ _ = true
-    simp [instBEqCloseKey.beq]
-  eq_of_beq {a b} h := by
-    cases a
-    cases b
-    have h' : instBEqCloseKey.beq _ _ = true := h
-    simp only [instBEqCloseKey.beq, Bool.and_eq_true, beq_iff_eq] at h'
-    simp [h'.1, h'.2.1, h'.2.2.1, h'.2.2.2]
-
 /-!
 Identity of interned terms.
 

@@ -315,18 +315,48 @@ theorem defEq_seqs {s : Store} (hs : StoreOk s) : {a b : DefTag} → DefOk s a �
     defEq a b = true → defSeqs a = defSeqs b
   | .cdef n r, .cdef n' r', ha, hb, h => by
     simp only [defEq, Bool.and_eq_true, beq_iff_eq] at h
-    rw [h.1, hs.inv.tmUniq r r' ha.cdef_inv.1 hb.cdef_inv.1 h.2]
+    rw [h.2, hs.inv.tmUniq r r' ha.cdef_inv.1 hb.cdef_inv.1 h.1]
   | .tdef n a r vs p _ _ _, .tdef n' a' r' vs' p' _ _ _, ha, hb, h => by
     simp only [defEq, Bool.and_eq_true, beq_iff_eq] at h
-    rw [h.1.1.1.1, h.1.1.1.2, h.1.1.2, h.1.2, hs.inv.tmUniq p p' ha.tdef_inv.1 hb.tdef_inv.1 h.2]
+    rw [h.1.1.1.2, h.1.1.2, h.1.2, h.2, hs.inv.tmUniq p p' ha.tdef_inv.1 hb.tdef_inv.1 h.1.1.1.1]
     rfl
   | .cdef _ _, .tdef _ _ _ _ _ _ _ _, _, _, h => by simp [defEq] at h
   | .tdef _ _ _ _ _ _ _ _, .cdef _ _, _, _, h => by simp [defEq] at h
 
+theorem allEq_mem {α : Type} {eq : α → α → Bool} : {xs ys : List α} → allEq eq xs ys = true →
+    ∀ x, x ∈ xs → ∃ y, y ∈ ys ∧ eq x y = true
+  | [], [], _, _, h => by cases h
+  | x :: xs, y :: ys, h, z, hz => by
+    simp only [allEq, Bool.and_eq_true] at h
+    cases hz with
+    | head => exact ⟨y, List.mem_cons_self, h.1⟩
+    | tail _ hz =>
+      obtain ⟨w, hw, he⟩ := allEq_mem h.2 z hz
+      exact ⟨w, List.mem_cons_of_mem _ hw, he⟩
+  | [], _ :: _, h, _, _ | _ :: _, [], h, _, _ => by simp [allEq] at h
+
+/-- What `mergeBy` keeps: all of the first list, a copy of each element of the second, nothing else. -/
+theorem mergeBy_spec {α : Type} (eq : α → α → Bool) (a b : List α) :
+    (∀ y, y ∈ a → y ∈ mergeBy eq a b) ∧
+    (∀ x, x ∈ b → ∃ y, y ∈ mergeBy eq a b ∧ (y = x ∨ eq x y = true)) ∧
+    (∀ y, y ∈ mergeBy eq a b → y ∈ a ∨ y ∈ b) := by
+  unfold mergeBy
+  split
+  · next h =>
+    rw [List.isEmpty_iff] at h
+    subst h
+    exact ⟨fun _ h => (by cases h), fun x hx => ⟨x, hx, Or.inl rfl⟩, fun _ h => Or.inr h⟩
+  · split
+    · next h =>
+      refine ⟨fun _ h => h, fun x hx => ?_, fun _ h => Or.inl h⟩
+      obtain ⟨y, hy, he⟩ := allEq_mem h x hx
+      exact ⟨y, hy, Or.inr he⟩
+    · exact foldl_dedup eq b a
+
 theorem mergeAxs_mem {s : Store} (hs : StoreOk s) {a b : List Ax}
     (ha : ∀ x, x ∈ a → AxOk s x) (hb : ∀ x, x ∈ b → AxOk s x) (x : Ax) :
     x ∈ mergeAxs a b ↔ x ∈ a ∨ x ∈ b := by
-  obtain ⟨k, r, m⟩ := foldl_dedup axEq b a
+  obtain ⟨k, r, m⟩ := mergeBy_spec axEq a b
   constructor
   · exact m x
   · intro h
@@ -345,32 +375,22 @@ theorem mergeAxs_mem {s : Store} (hs : StoreOk s) {a b : List Ax}
         exact hy
 
 /-- Every kept tag comes from one of the lists. -/
-theorem mergeDefs_sub {a b : List DefTag} (x : DefTag) (h : x ∈ mergeDefs a b) : x ∈ a ∨ x ∈ b := by
-  obtain ⟨_, _, m⟩ := foldl_dedup defEq (a ++ b) []
-  cases m x h with
-  | inl h => cases h
-  | inr h => exact List.mem_append.mp h
+theorem mergeDefs_sub {a b : List DefTag} (x : DefTag) (h : x ∈ mergeDefs a b) : x ∈ a ∨ x ∈ b :=
+  (mergeBy_spec defEq a b).2.2 x h
 
 /-- Every tag of either list has a kept tag with the same sequents. -/
 theorem mergeDefs_cover {s : Store} (hs : StoreOk s) {a b : List DefTag}
     (ha : ∀ x, x ∈ a → DefOk s x) (hb : ∀ x, x ∈ b → DefOk s x) (x : DefTag)
     (h : x ∈ a ∨ x ∈ b) : ∃ y, y ∈ mergeDefs a b ∧ defSeqs y = defSeqs x := by
-  obtain ⟨_, r, m⟩ := foldl_dedup defEq (a ++ b) []
-  have hall : ∀ y, y ∈ a ++ b → DefOk s y := by
-    intro y hy
-    cases List.mem_append.mp hy with
-    | inl h => exact ha y h
-    | inr h => exact hb y h
-  obtain ⟨y, hy, he⟩ := r x (List.mem_append.mpr h)
-  refine ⟨y, hy, ?_⟩
-  cases he with
-  | inl he => rw [he]
-  | inr he =>
-    have hyok : DefOk s y := by
-      cases m y hy with
-      | inl h' => cases h'
-      | inr h' => exact hall y h'
-    exact (defEq_seqs hs (hall x (List.mem_append.mpr h)) hyok he).symm
+  obtain ⟨k, r, m⟩ := mergeBy_spec defEq a b
+  cases h with
+  | inl h => exact ⟨x, k x h, rfl⟩
+  | inr h =>
+    obtain ⟨y, hy, he⟩ := r x h
+    refine ⟨y, hy, ?_⟩
+    cases he with
+    | inl he => rw [he]
+    | inr he => exact (defEq_seqs hs (hb x h) ((m y hy).elim (ha y) (hb y)) he).symm
 
 theorem thAxs_sub {axs axs' : List Ax} {defs defs' : List DefTag}
     (ha : ∀ x, x ∈ axs → x ∈ axs')

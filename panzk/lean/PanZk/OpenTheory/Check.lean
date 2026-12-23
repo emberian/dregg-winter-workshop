@@ -72,13 +72,8 @@ inductive TmKey where
   | abs (bty : Nat) (body : Nat) (ty : Nat)
   deriving BEq, Hashable, Repr
 
-structure CloseKey where
-  k : Nat
-  name : OTName
-  ty : Nat
-  tm : Nat
-  deriving BEq, Hashable, Repr
-
+/-- A subterm and the number of binders above it: the key of the memo tables of one closing or one
+instantiation. -/
 structure InstKey where
   k : Nat
   tm : Nat
@@ -378,7 +373,7 @@ structure Store where
   tms : HashMap TmKey Term
   tyCache : HashMap Nat HolType
   tmCache : HashMap Nat Term
-  closeCache : HashMap CloseKey Term
+  closeCache : HashMap InstKey Term
   instCache : HashMap InstKey Term
   stack : List Obj
   dict : HashMap Nat Obj
@@ -571,19 +566,28 @@ def substTm (sigma : HashMap String HolType) (smap : HashMap TmVarKey Term) (t :
   return r
 termination_by sizeOf t
 
+/-- Replace the variable `name : ty` by index `k`. A subterm without the variable comes back as itself. -/
 def closeAt (k : Nat) (name : OTName) (ty : HolType) (t : Term) : M Term := do
-  let key : CloseKey := ⟨k, name, ty.id, t.id⟩
-  if let some r := (← get).closeCache.get? key then
+  match t with
+  | .mk _ (.fvar n tty) =>
+    if tty.id == ty.id && n == name then mkBvar k ty else pure t
+  | .mk _ (.bvar _ _) => pure t
+  | .mk _ (.const _ _ _) => pure t
+  | .mk i (.app f a _) =>
+    if let some r := (← get).closeCache.get? ⟨k, i⟩ then
+      return r
+    let f' ← closeAt k name ty f
+    let a' ← closeAt k name ty a
+    let r ← if f'.id == f.id && a'.id == a.id then pure t else mkApp f' a'
+    modify fun st => { st with closeCache := st.closeCache.insert ⟨k, i⟩ r }
     return r
-  let r ← match t with
-    | .mk _ (.fvar n tty) =>
-      if n == name && tty.id == ty.id then mkBvar k ty else pure t
-    | .mk _ (.bvar _ _) => pure t
-    | .mk _ (.const _ _ _) => pure t
-    | .mk _ (.app f a _) => mkApp (← closeAt k name ty f) (← closeAt k name ty a)
-    | .mk _ (.abs bty body _) => mkAbs bty (← closeAt (k + 1) name ty body)
-  modify fun st => { st with closeCache := st.closeCache.insert key r }
-  return r
+  | .mk i (.abs bty body _) =>
+    if let some r := (← get).closeCache.get? ⟨k, i⟩ then
+      return r
+    let body' ← closeAt (k + 1) name ty body
+    let r ← if body'.id == body.id then pure t else mkAbs bty body'
+    modify fun st => { st with closeCache := st.closeCache.insert ⟨k, i⟩ r }
+    return r
 termination_by sizeOf t
 
 def closeTerm (name : OTName) (ty : HolType) (body : Term) : M Term := do
@@ -595,20 +599,28 @@ def mkAbsVar (name : OTName) (ty : HolType) (body : Term) : M Term := do
 
 /-- `arg` is locally closed, so it is not shifted under binders. -/
 def instAt (k : Nat) (arg : Term) (t : Term) : M Term := do
-  let key : InstKey := ⟨k, t.id⟩
-  if let some r := (← get).instCache.get? key then
+  match t with
+  | .mk _ (.bvar i ty) =>
+    if i == k then pure arg
+    else if i > k then mkBvar (i - 1) ty
+    else pure t
+  | .mk _ (.fvar _ _) => pure t
+  | .mk _ (.const _ _ _) => pure t
+  | .mk i (.app f a _) =>
+    if let some r := (← get).instCache.get? ⟨k, i⟩ then
+      return r
+    let f' ← instAt k arg f
+    let a' ← instAt k arg a
+    let r ← if f'.id == f.id && a'.id == a.id then pure t else mkApp f' a'
+    modify fun st => { st with instCache := st.instCache.insert ⟨k, i⟩ r }
     return r
-  let r ← match t with
-    | .mk _ (.bvar i ty) =>
-      if i == k then pure arg
-      else if i > k then mkBvar (i - 1) ty
-      else pure t
-    | .mk _ (.fvar _ _) => pure t
-    | .mk _ (.const _ _ _) => pure t
-    | .mk _ (.app f a _) => mkApp (← instAt k arg f) (← instAt k arg a)
-    | .mk _ (.abs bty body _) => mkAbs bty (← instAt (k + 1) arg body)
-  modify fun st => { st with instCache := st.instCache.insert key r }
-  return r
+  | .mk i (.abs bty body _) =>
+    if let some r := (← get).instCache.get? ⟨k, i⟩ then
+      return r
+    let body' ← instAt (k + 1) arg body
+    let r ← if body'.id == body.id then pure t else mkAbs bty body'
+    modify fun st => { st with instCache := st.instCache.insert ⟨k, i⟩ r }
+    return r
 termination_by sizeOf t
 
 def instTerm (arg body : Term) : M Term := do
@@ -698,20 +710,31 @@ def sortUnique (msg : String) (xs : List Term) : M (List Term) := do
 def axEq (a b : Ax) : Bool :=
   a.concl.id == b.concl.id && sameHyps a.hyps b.hyps
 
-def mergeAxs (a b : List Ax) : List Ax :=
-  b.foldl (fun acc x => if acc.any (axEq x) then acc else acc ++ [x]) a
+/-- Two lists agree position by position. -/
+def allEq {α : Type} (eq : α → α → Bool) : List α → List α → Bool
+  | [], [] => true
+  | x :: xs, y :: ys => eq x y && allEq eq xs ys
+  | _, _ => false
+
+/-- The union of two lists up to `eq`, first copies kept. The two theorems of a rule mostly record the same
+list, or one of them nothing. -/
+def mergeBy {α : Type} (eq : α → α → Bool) (a b : List α) : List α :=
+  if a.isEmpty then b
+  else if allEq eq b a then a
+  else b.foldl (fun acc x => if acc.any (eq x) then acc else acc ++ [x]) a
+
+def mergeAxs (a b : List Ax) : List Ax := mergeBy axEq a b
 
 def defEq : DefTag → DefTag → Bool
-  | .cdef n r, .cdef n' r' => n == n' && r.id == r'.id
+  | .cdef n r, .cdef n' r' => r.id == r'.id && n == n'
   | .tdef n a r vs p _ _ _, .tdef n' a' r' vs' p' _ _ _ =>
-      n == n' && a == a' && r == r' && vs == vs' && p.id == p'.id
+      p.id == p'.id && n == n' && a == a' && r == r' && vs == vs'
   | _, _ => false
 
 /-- The union of two definition lists. Tags `defEq` identifies are kept
 once, the first copy: two copies of a type definition may differ in the
 existence theorem they carry, and either one is a valid record. -/
-def mergeDefs (a b : List DefTag) : List DefTag :=
-  (a ++ b).foldl (fun acc d => if acc.any (defEq d) then acc else acc ++ [d]) []
+def mergeDefs (a b : List DefTag) : List DefTag := mergeBy defEq a b
 
 def hypsBool (b : HolType) : List Term → Bool
   | [] => true

@@ -198,148 +198,159 @@ theorem instAt_rel (arg : Term) : ∀ (n : Nat) (t : Term), sizeOf t ≤ n →
     intro t hsz k s s' r Γi Γo hs harg ht hk ho h
     obtain ⟨i, kind⟩ := t
     have hn := hs.tmOk _ ht.1
-    cases hg : s.instCache.get? ⟨k, i⟩ with
-    | some r' =>
-      unfold instAt at h
-      simp only [bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, pure, modify,
-        modifyGet, MonadStateOf.modifyGet, Term.id] at h
-      rw [hg] at h
-      obtain ⟨hp₁, hp₂⟩ := pure_ok h
-      subst hp₁ hp₂
-      exact ⟨hs, Ext.refl s, ho, inst_hit hs ho ht.1 hg⟩
-    | none =>
-      cases kind with
+    cases kind with
       | bvar j ty =>
         unfold instAt at h
         simp only [bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, pure, modify,
-          modifyGet, MonadStateOf.modifyGet, Term.id] at h
-        rw [hg] at h
-        dsimp only at h
+          modifyGet, MonadStateOf.modifyGet] at h
         have hget := tmIn_bvar ht rfl
         by_cases hjk : (j == k) = true
-        · rw [if_pos hjk] at h
-          obtain ⟨r₀, s₁, hx, hrec⟩ := ebind_ok h
-          obtain ⟨hp₁, hp₂⟩ := pure_ok hx
+        · rw [ite_eq_left hjk] at h
+          obtain ⟨hp₁, hp₂⟩ := pure_ok h
           subst hp₁ hp₂
-          obtain ⟨hq₁, hq₂⟩ := inst_record_ok hrec
-          subst hq₁ hq₂
           have hjk' : j = k := by simpa using hjk
           have hty : eraseTy ty = eraseTy arg.typeOf :=
             get_length_eq Γi _ Γo (hjk'.trans hk.symm) hget
           have hty' : ty = arg.typeOf := eraseTy_inj hs hn (typeOf_image hs harg) hty
-          refine inst_finish hs (Ext.refl s) ho ht.1 ⟨harg, hty'.symm, ?_⟩
-          simp [eraseTm, eraseTKind, termSubst, hjk']
-        · rw [if_neg hjk] at h
+          exact ⟨hs, Ext.refl s, ho, harg, hty'.symm, by simp [eraseTm, eraseTKind, termSubst, hjk']⟩
+        · rw [ite_eq_right hjk] at h
           have hjk' : j ≠ k := by simpa using hjk
           by_cases hgt : j > k
-          · rw [if_pos hgt] at h
-            obtain ⟨r₀, s₁, hx, hrec⟩ := ebind_ok h
-            obtain ⟨hq₁, hq₂⟩ := inst_record_ok hrec
-            subst hq₁ hq₂
-            obtain ⟨hs₁, e₁, hri, hrk⟩ := internTm_rel hs (kind := .bvar (j - 1) ty) hn hx
-            refine inst_finish hs₁ e₁ (ho.mono e₁ (internTm_cache hx)) ht.1
-              ⟨hri, typeOf_bvar hrk, ?_⟩
+          · rw [ite_eq_left hgt] at h
+            obtain ⟨hs₁, e₁, hri, hrk⟩ := internTm_rel hs (kind := .bvar (j - 1) ty) hn h
+            refine ⟨hs₁, e₁, ho.mono e₁ (internTm_cache h), hri, typeOf_bvar hrk, ?_⟩
             rw [eraseTm_kind hrk]
             simp [eraseTm, eraseTKind, termSubst, hjk', hgt]
-          · rw [if_neg hgt] at h
-            obtain ⟨r₀, s₁, hx, hrec⟩ := ebind_ok h
-            obtain ⟨hp₁, hp₂⟩ := pure_ok hx
+          · rw [ite_eq_right hgt] at h
+            obtain ⟨hp₁, hp₂⟩ := pure_ok h
             subst hp₁ hp₂
-            obtain ⟨hq₁, hq₂⟩ := inst_record_ok hrec
-            subst hq₁ hq₂
-            refine inst_finish hs (Ext.refl s) ho ht.1 ⟨ht.1, rfl, ?_⟩
-            simp [eraseTm, eraseTKind, termSubst, hjk', hgt]
+            exact ⟨hs, Ext.refl s, ho, ht.1, rfl, by simp [eraseTm, eraseTKind, termSubst, hjk', hgt]⟩
       | fvar name ty =>
         unfold instAt at h
         simp only [bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, pure, modify,
-          modifyGet, MonadStateOf.modifyGet, Term.id] at h
-        rw [hg] at h
-        dsimp only at h
-        obtain ⟨r₀, s₁, hx, hrec⟩ := ebind_ok h
-        obtain ⟨hp₁, hp₂⟩ := pure_ok hx
+          modifyGet, MonadStateOf.modifyGet] at h
+        obtain ⟨hp₁, hp₂⟩ := pure_ok h
         subst hp₁ hp₂
-        obtain ⟨hq₁, hq₂⟩ := inst_record_ok hrec
-        subst hq₁ hq₂
-        refine inst_finish hs (Ext.refl s) ho ht.1 ⟨ht.1, rfl, ?_⟩
-        simp [eraseTm, eraseTKind, termSubst]
+        exact ⟨hs, Ext.refl s, ho, ht.1, rfl, by simp [eraseTm, eraseTKind, termSubst]⟩
       | const name prov ty =>
         unfold instAt at h
         simp only [bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, pure, modify,
-          modifyGet, MonadStateOf.modifyGet, Term.id] at h
-        rw [hg] at h
-        dsimp only at h
-        obtain ⟨r₀, s₁, hx, hrec⟩ := ebind_ok h
-        obtain ⟨hp₁, hp₂⟩ := pure_ok hx
+          modifyGet, MonadStateOf.modifyGet] at h
+        obtain ⟨hp₁, hp₂⟩ := pure_ok h
         subst hp₁ hp₂
-        obtain ⟨hq₁, hq₂⟩ := inst_record_ok hrec
-        subst hq₁ hq₂
-        refine inst_finish hs (Ext.refl s) ho ht.1 ⟨ht.1, rfl, ?_⟩
-        simp [eraseTm, eraseTKind, termSubst]
+        exact ⟨hs, Ext.refl s, ho, ht.1, rfl, by simp [eraseTm, eraseTKind, termSubst]⟩
       | app f a ty =>
         unfold instAt at h
         simp only [bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, pure, modify,
-          modifyGet, MonadStateOf.modifyGet, Term.id] at h
-        rw [hg] at h
-        dsimp only at h
-        have hsz' : sizeOf (Term.mk i (.app f a ty)) =
-            1 + sizeOf i + (1 + sizeOf f + sizeOf a + sizeOf ty) := by simp
-        obtain ⟨hf, ha⟩ := tmIn_app hs ht rfl
-        have htyeq := tmIn_app_ty ht rfl
-        obtain ⟨f', s₁, hx₁, h₁⟩ := ebind_ok h
-        obtain ⟨hs₁, e₁, ho₁, rf⟩ :=
-          ih f (by omega) k s s₁ f' Γi Γo hs harg hf hk ho hx₁
-        obtain ⟨a', s₂, hx₂, h₂⟩ := ebind_ok h₁
-        obtain ⟨hs₂, e₂, ho₂, ra⟩ :=
-          ih a (by omega) k s₁ s₂ a' Γi Γo hs₁ (e₁.tm _ harg) (ha.mono e₁) hk ho₁ hx₂
-        obtain ⟨r₀, s₃, hx₃, hrec⟩ := ebind_ok h₂
-        obtain ⟨hq₁, hq₂⟩ := inst_record_ok hrec
-        subst hq₁ hq₂
-        obtain ⟨hs₃, e₃, hri, cod, hcod, hrk⟩ := mkApp_rel hs₂ (e₂.tm _ rf.1) ra.1 hx₃
-        have e₁₃ := (e₁.trans e₂).trans e₃
-        have hcodi : tyImage s₂ cod := by
-          have := hs₂.tyOk _ (typeOf_image hs₂ (e₂.tm _ rf.1))
-          rw [hcod] at this
-          exact this.2 cod (by simp)
-        have hce : eraseTy ty = eraseTy cod := by
-          have h₁ := eraseTy_arrow_kind hcod
-          rw [rf.2.1, ra.2.1, htyeq] at h₁
-          exact (arrowAt_inj h₁).2.2
-        have hcod' : ty = cod :=
-          eraseTy_inj hs₂ ((e₁.trans e₂).ty _ hn.2.2) hcodi hce
-        subst hcod'
-        refine inst_finish hs₃ e₁₃ ((ho₂.mono e₃ (mkApp_cache hx₃))) ht.1
-          ⟨hri, typeOf_app hrk, ?_⟩
-        rw [eraseTm_kind hrk, eraseTKind, rf.2.2, ra.2.2]
-        simp [eraseTm, eraseTKind, termSubst]
+          modifyGet, MonadStateOf.modifyGet] at h
+        cases hg : s.instCache.get? ⟨k, i⟩ with
+        | some r' =>
+          rw [hg] at h
+          obtain ⟨hp₁, hp₂⟩ := pure_ok h
+          subst hp₁ hp₂
+          exact ⟨hs, Ext.refl s, ho, inst_hit hs ho ht.1 hg⟩
+        | none =>
+          rw [hg] at h
+          dsimp only at h
+          have hsz' : sizeOf (Term.mk i (.app f a ty)) =
+              1 + sizeOf i + (1 + sizeOf f + sizeOf a + sizeOf ty) := by simp
+          obtain ⟨hf, ha⟩ := tmIn_app hs ht rfl
+          have htyeq := tmIn_app_ty ht rfl
+          obtain ⟨f', s₁, hx₁, h₁⟩ := ebind_ok h
+          obtain ⟨hs₁, e₁, ho₁, rf⟩ :=
+            ih f (by omega) k s s₁ f' Γi Γo hs harg hf hk ho hx₁
+          obtain ⟨a', s₂, hx₂, h₂⟩ := ebind_ok h₁
+          obtain ⟨hs₂, e₂, ho₂, ra⟩ :=
+            ih a (by omega) k s₁ s₂ a' Γi Γo hs₁ (e₁.tm _ harg) (ha.mono e₁) hk ho₁ hx₂
+          by_cases hsame : (f'.id == f.id && a'.id == a.id) = true
+          · rw [ite_eq_left hsame] at h₂
+            obtain ⟨r₀, s₃, hx₃, hrec⟩ := ebind_ok h₂
+            obtain ⟨hp₁, hp₂⟩ := pure_ok hx₃
+            subst hp₁ hp₂
+            obtain ⟨hq₁, hq₂⟩ := inst_record_ok hrec
+            subst hq₁ hq₂
+            simp only [Bool.and_eq_true, beq_iff_eq] at hsame
+            have e₁₂ := e₁.trans e₂
+            have hff := hs₂.inv.tmUniq _ _ (e₂.tm _ rf.1) (e₁₂.tm _ hf.1) hsame.1
+            have haa := hs₂.inv.tmUniq _ _ ra.1 (e₁₂.tm _ ha.1) hsame.2
+            refine inst_finish hs₂ e₁₂ ho₂ ht.1 ⟨e₁₂.tm _ ht.1, rfl, ?_⟩
+            have g₁ := rf.2.2
+            have g₂ := ra.2.2
+            rw [hff] at g₁
+            rw [haa] at g₂
+            simp only [eraseTm, eraseTKind, termSubst]
+            rw [← g₁, ← g₂]
+          rw [ite_eq_right hsame] at h₂
+          obtain ⟨r₀, s₃, hx₃, hrec⟩ := ebind_ok h₂
+          obtain ⟨hq₁, hq₂⟩ := inst_record_ok hrec
+          subst hq₁ hq₂
+          obtain ⟨hs₃, e₃, hri, cod, hcod, hrk⟩ := mkApp_rel hs₂ (e₂.tm _ rf.1) ra.1 hx₃
+          have e₁₃ := (e₁.trans e₂).trans e₃
+          have hcodi : tyImage s₂ cod := by
+            have := hs₂.tyOk _ (typeOf_image hs₂ (e₂.tm _ rf.1))
+            rw [hcod] at this
+            exact this.2 cod (by simp)
+          have hce : eraseTy ty = eraseTy cod := by
+            have h₁ := eraseTy_arrow_kind hcod
+            rw [rf.2.1, ra.2.1, htyeq] at h₁
+            exact (arrowAt_inj h₁).2.2
+          have hcod' : ty = cod :=
+            eraseTy_inj hs₂ ((e₁.trans e₂).ty _ hn.2.2) hcodi hce
+          subst hcod'
+          refine inst_finish hs₃ e₁₃ ((ho₂.mono e₃ (mkApp_cache hx₃))) ht.1
+            ⟨hri, typeOf_app hrk, ?_⟩
+          rw [eraseTm_kind hrk, eraseTKind, rf.2.2, ra.2.2]
+          simp [eraseTm, eraseTKind, termSubst]
       | abs bty body ty =>
         unfold instAt at h
         simp only [bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, pure, modify,
-          modifyGet, MonadStateOf.modifyGet, Term.id] at h
-        rw [hg] at h
-        dsimp only at h
-        have hsz' : sizeOf (Term.mk i (.abs bty body ty)) =
-            1 + sizeOf i + (1 + sizeOf bty + sizeOf body + sizeOf ty) := by simp
-        obtain ⟨hbty, htyi, hbody, htye⟩ := tmIn_abs hs ht rfl
-        obtain ⟨body', s₁, hx₁, h₁⟩ := ebind_ok h
-        obtain ⟨hs₁, e₁, ho₁, rb⟩ :=
-          ih body (by omega) (k + 1) s s₁ body' (eraseTy bty :: Γi) Γo hs harg hbody
-            (by simp [hk]) ho hx₁
-        obtain ⟨r₀, s₂, hx₂, hrec⟩ := ebind_ok h₁
-        obtain ⟨hq₁, hq₂⟩ := inst_record_ok hrec
-        subst hq₁ hq₂
-        obtain ⟨hs₂, e₂, hri, ty', hty', hrk⟩ := mkAbs_rel hs₁ (e₁.ty _ hbty) rb.1 hx₂
-        have hty'i : tyImage s₂ ty' := by
-          have := hs₂.tmOk _ hri
-          rw [hrk] at this
-          exact this.2.2
-        have hte : eraseTy ty = eraseTy ty' := by
-          rw [htye, eraseTy_arrow_kind hty', rb.2.1]
-        have htt : ty = ty' := eraseTy_inj hs₂ ((e₁.trans e₂).ty _ htyi) hty'i hte
-        subst htt
-        refine inst_finish hs₂ (e₁.trans e₂) (ho₁.mono e₂ (mkAbs_cache hx₂)) ht.1
-          ⟨hri, typeOf_abs hrk, ?_⟩
-        rw [eraseTm_kind hrk, eraseTKind, rb.2.2]
-        simp [eraseTm, eraseTKind, termSubst]
+          modifyGet, MonadStateOf.modifyGet] at h
+        cases hg : s.instCache.get? ⟨k, i⟩ with
+        | some r' =>
+          rw [hg] at h
+          obtain ⟨hp₁, hp₂⟩ := pure_ok h
+          subst hp₁ hp₂
+          exact ⟨hs, Ext.refl s, ho, inst_hit hs ho ht.1 hg⟩
+        | none =>
+          rw [hg] at h
+          dsimp only at h
+          have hsz' : sizeOf (Term.mk i (.abs bty body ty)) =
+              1 + sizeOf i + (1 + sizeOf bty + sizeOf body + sizeOf ty) := by simp
+          obtain ⟨hbty, htyi, hbody, htye⟩ := tmIn_abs hs ht rfl
+          obtain ⟨body', s₁, hx₁, h₁⟩ := ebind_ok h
+          obtain ⟨hs₁, e₁, ho₁, rb⟩ :=
+            ih body (by omega) (k + 1) s s₁ body' (eraseTy bty :: Γi) Γo hs harg hbody
+              (by simp [hk]) ho hx₁
+          by_cases hsame : (body'.id == body.id) = true
+          · rw [ite_eq_left hsame] at h₁
+            obtain ⟨r₀, s₂, hx₂, hrec⟩ := ebind_ok h₁
+            obtain ⟨hp₁, hp₂⟩ := pure_ok hx₂
+            subst hp₁ hp₂
+            obtain ⟨hq₁, hq₂⟩ := inst_record_ok hrec
+            subst hq₁ hq₂
+            have hbb := hs₁.inv.tmUniq _ _ rb.1 (e₁.tm _ hbody.1) (by simpa using hsame)
+            refine inst_finish hs₁ e₁ ho₁ ht.1 ⟨e₁.tm _ ht.1, rfl, ?_⟩
+            have g₁ := rb.2.2
+            rw [hbb] at g₁
+            simp only [eraseTm, eraseTKind, termSubst]
+            rw [← g₁]
+          rw [ite_eq_right hsame] at h₁
+          obtain ⟨r₀, s₂, hx₂, hrec⟩ := ebind_ok h₁
+          obtain ⟨hq₁, hq₂⟩ := inst_record_ok hrec
+          subst hq₁ hq₂
+          obtain ⟨hs₂, e₂, hri, ty', hty', hrk⟩ := mkAbs_rel hs₁ (e₁.ty _ hbty) rb.1 hx₂
+          have hty'i : tyImage s₂ ty' := by
+            have := hs₂.tmOk _ hri
+            rw [hrk] at this
+            exact this.2.2
+          have hte : eraseTy ty = eraseTy ty' := by
+            rw [htye, eraseTy_arrow_kind hty', rb.2.1]
+          have htt : ty = ty' := eraseTy_inj hs₂ ((e₁.trans e₂).ty _ htyi) hty'i hte
+          subst htt
+          refine inst_finish hs₂ (e₁.trans e₂) (ho₁.mono e₂ (mkAbs_cache hx₂)) ht.1
+            ⟨hri, typeOf_abs hrk, ?_⟩
+          rw [eraseTm_kind hrk, eraseTKind, rb.2.2]
+          simp [eraseTm, eraseTKind, termSubst]
 
 /-!
 ## `betaConv`
