@@ -21,10 +21,11 @@ state is committed (`com`), how the state is read as port values (`view`) and wh
   commitment of the pre state hashed (`Clash`). The chain holds roots; the states are whatever opens them.
 * `FireExit`: from every state there is a step in which everything leaves that has a proof, whatever the
   challenges, once the holders it asks have signed it.
-* A step of a port that needs its holder is signed over the digest of that very step (`dig`): the roots and
-  what comes in and goes out at every port.
+* A step of a port that needs its holder is signed over the digest of that very step (`dig`): the context
+  the chain gives the step, the roots, and what comes in and goes out at every port.
 * `Holds labels`: each external verifier the proof relies on accepts exactly what a program of this machine
-  accepts. With no label nothing is assumed, and a label the identity does not permit refuses the statement.
+  accepts. With no label nothing is assumed, and a label the identity does not permit, with that very
+  program, refuses the statement.
 
 `Refines code spec` is the statement about a proof system alone, with no cell in it: `code` is sound and
 complete for what the program `spec` accepts. `Proofs.admits_of_refines` puts it under any cell that admits
@@ -79,10 +80,6 @@ inductive Code where
 inductive Tms where
   | nil
   | cons (t : Tm) (r : Tms)
-
-inductive Nats where
-  | nil
-  | cons (n : Nat) (r : Nats)
 
 /-- The ports of a cell: each a kind, and a cap for the kind that has one. -/
 inductive Ports where
@@ -173,12 +170,15 @@ def root (com : Tm) (s : Nat → Nat) : Nat := val H alu sg ex (own s) com zeros
 
 def holds (inv : Fm) (s : Nat → Nat) : Prop := sat H alu sg ex (own s) inv zeros
 
-/-- Tape 0 is the key, 1 the two roots, 2 what comes in, 3 what goes out, 4 the challenges, the most recent
+/-- Tape 0 is the key, 1 the two roots and the step's context, 2 what comes in, 3 what goes out, 4 the challenges, the most recent
 first, and `5 + j` the prover's `j`th most recent message. -/
 def tapes (vk hd inn out cs : Nat → Nat) (ms : Nat → Nat → Nat) : Nat → Nat → Nat :=
   pushT vk (pushT hd (pushT inn (pushT out (pushT cs ms))))
 
 def pair (a b : Nat) : Nat → Nat := push a (push b zeros)
+
+/-- The roots of a step and the context the chain gives it. -/
+def head (pre post ctx : Nat) : Nat → Nat := push pre (push post (push ctx zeros))
 
 /-- The verifier accepts the messages `ms` at the challenges `cs`. -/
 def Acc (code : Code) (vk hd inn out : Nat → Nat) (ms : Nat → Nat → Nat) (cs : Nat → Nat) : Prop :=
@@ -198,8 +198,9 @@ def flows (p : Ports) : (Nat → Nat) → (Nat → Nat) → Nat :=
   Ports.rec (motive := fun _ => (Nat → Nat) → (Nat → Nat) → Nat) (fun _ _ => Nat.zero)
     (fun _ _ _ ih inn out => H (inn Nat.zero) (H (out Nat.zero) (ih (shift inn) (shift out)))) p
 
-/-- The digest of a step: its two roots and what comes in and goes out at every port. -/
-def dig (p : Ports) (pre post : Nat) (inn out : Nat → Nat) : Nat := H pre (H post (flows H p inn out))
+/-- The digest of a step: the context the chain gives it (the cell and how many steps it has taken, so that
+no step has another's), its two roots and what comes in and goes out at every port. -/
+def dig (p : Ports) (ctx pre post : Nat) (inn out : Nat → Nat) : Nat := H ctx (H pre (H post (flows H p inn out)))
 
 /-- The holder of `key` signed `d`. -/
 def Signed (key d : Nat) : Prop := Exists fun r => Exists fun s => sg key d r s = Nat.succ Nat.zero
@@ -225,10 +226,10 @@ def Floor (p : Ports) (view : Tms) (d : Nat) (pre post inn out : Nat → Nat) : 
     (inn i) (out i)
 
 /-- The new root opens to a state within the floor of `s`, with the invariant. -/
-def Kept (p : Ports) (com : Tm) (view : Tms) (inv : Fm) (s : Nat → Nat) (post : Nat) (inn out : Nat → Nat) : Prop :=
+def Kept (p : Ports) (com : Tm) (view : Tms) (inv : Fm) (s : Nat → Nat) (post ctx : Nat) (inn out : Nat → Nat) : Prop :=
   Exists fun s' : Nat → Nat =>
     And (post = root H alu sg ex com s')
-      (And (Floor H alu sg ex p view (dig H p (root H alu sg ex com s) post inn out) s s' inn out)
+      (And (Floor H alu sg ex p view (dig H p ctx (root H alu sg ex com s) post inn out) s s' inn out)
         (holds H alu sg ex inv s'))
 
 /-- A second preimage of a block that the commitment of `s` hashed. -/
@@ -304,9 +305,9 @@ variable (H : Nat → Nat → Nat) (alu : Nat → Nat → Nat → Nat) (sg : Nat
 /-- **The cage.** From a state with the invariant, the verifier is sound for: the new root opens to a state
 within the floor, with the invariant; or the commitment of the old state has a second preimage. -/
 def Cage (p : Ports) (code : Code) (vk : Nat → Nat) (rounds bound : Nat) (com : Tm) (view : Tms) (inv : Fm) : Prop :=
-  ∀ (s : Nat → Nat) (post : Nat) (inn out : Nat → Nat), holds H alu sg ex inv s →
-    Sound (fun ms cs => Acc H alu sg ex code vk (pair (root H alu sg ex com s) post) inn out ms cs) bound
-      (Either (Kept H alu sg ex p com view inv s post inn out) (Clash H alu sg ex com s)) rounds noMsgs zeros
+  ∀ (s : Nat → Nat) (post ctx : Nat) (inn out : Nat → Nat), holds H alu sg ex inv s →
+    Sound (fun ms cs => Acc H alu sg ex code vk (head (root H alu sg ex com s) post ctx) inn out ms cs) bound
+      (Either (Kept H alu sg ex p com view inv s post ctx inn out) (Clash H alu sg ex com s)) rounds noMsgs zeros
 
 /-- What leaves in the step out: every asset whole, something through every meter, and with `exit = 0`
 (the holders leave) nothing is asked of a key's port, otherwise (anyone sends everything home) nothing goes
@@ -331,15 +332,16 @@ def Authd (p : Ports) (exit : Nat) (view : Tms) (d : Nat) (s : Nat → Nat) : Pr
           (Nat.rec (motive := fun _ => Prop) (Signed sg (look H alu sg ex view s i) d) (fun _ _ => True) exit)
           (fun _ _ => True) k) k) k) (kindAt p i)
 
-/-- **The way out.** From every state with the invariant there is a step in which everything leaves and,
+/-- **The way out.** From every state with the invariant, in every context, there is a step in which everything leaves and,
 once the holders it asks have signed it, it has a proof, whatever the challenges. -/
 def FireExit (p : Ports) (exit : Nat) (code : Code) (vk : Nat → Nat) (rounds : Nat) (com : Tm) (view : Tms)
     (inv : Fm) : Prop :=
-  ∀ s : Nat → Nat, holds H alu sg ex inv s →
+  ∀ (s : Nat → Nat) (ctx : Nat), holds H alu sg ex inv s →
     Exists fun inn : Nat → Nat => Exists fun out : Nat → Nat => Exists fun post : Nat =>
       And (Leaves H alu sg ex p exit view s inn out)
-        (Authd H alu sg ex p exit view (dig H p (root H alu sg ex com s) post inn out) s →
-          Wins (fun ms cs => Acc H alu sg ex code vk (pair (root H alu sg ex com s) post) inn out ms cs) rounds noMsgs zeros)
+        (Authd H alu sg ex p exit view (dig H p ctx (root H alu sg ex com s) post inn out) s →
+          Wins (fun ms cs => Acc H alu sg ex code vk (head (root H alu sg ex com s) post ctx) inn out ms cs) rounds noMsgs
+            zeros)
 
 /-- One message. -/
 def single (m : Nat → Nat) : Nat → Nat → Nat := pushT m noMsgs
@@ -359,15 +361,15 @@ def Holds (vk : Nat → Nat) (l : Lbls) : Prop :=
 
 end Cell
 
-def MemN (k : Nat) (l : Nats) : Prop := Nats.rec (motive := fun _ => Prop) Absurd (fun n _ ih => Either (k = n) ih) l
+/-- External verifier `k` is in the list, labelled with the program `c`. -/
+def MemL (k : Nat) (c : Code) (l : Lbls) : Prop :=
+  Lbls.rec (motive := fun _ => Prop) Absurd (fun n c' _ ih => Either (And (k = n) (c = c')) ih) l
 
-def MemL (k : Nat) (l : Lbls) : Prop := Lbls.rec (motive := fun _ => Prop) Absurd (fun n _ _ ih => Either (k = n) ih) l
-
-/-- Every label is permitted. -/
-def Within (l : Lbls) (p : Nats) : Prop := ∀ k, MemL k l → MemN k p
+/-- Every label is permitted, with the program it stands for. -/
+def Within (l p : Lbls) : Prop := ∀ k c, MemL k c l → MemL k c p
 
 /-- **The admission statement.** -/
-def AdmitsVerifier (ports : Ports) (exit : Nat) (permitted : Nats) (code : Code) (vk : Tms) (rounds : Nat) (bound : Bits)
+def AdmitsVerifier (ports : Ports) (exit : Nat) (permitted : Lbls) (code : Code) (vk : Tms) (rounds : Nat) (bound : Bits)
     (com : Tm) (view : Tms) (inv : Fm) (labels : Lbls) : Prop :=
   And (Within labels permitted)
     (∀ (H : Nat → Nat → Nat) (alu : Nat → Nat → Nat → Nat) (sg : Nat → Nat → Nat → Nat → Nat)
@@ -377,7 +379,7 @@ def AdmitsVerifier (ports : Ports) (exit : Nat) (permitted : Nats) (code : Code)
           (FireExit H alu sg ex ports exit code (look H alu sg ex vk zeros) rounds com view inv))
 
 /-- The statement without the way out. -/
-def CagedVerifier (ports : Ports) (permitted : Nats) (code : Code) (vk : Tms) (rounds : Nat) (bound : Bits)
+def CagedVerifier (ports : Ports) (permitted : Lbls) (code : Code) (vk : Tms) (rounds : Nat) (bound : Bits)
     (com : Tm) (view : Tms) (inv : Fm) (labels : Lbls) : Prop :=
   And (Within labels permitted)
     (∀ (H : Nat → Nat → Nat) (alu : Nat → Nat → Nat → Nat) (sg : Nat → Nat → Nat → Nat → Nat)
@@ -457,14 +459,14 @@ local notation "T(" t ", " i ")" => Tm.rd (Tm.lit t) (Tm.lit i)
 /-! ## One identity and its implementations (closed terms)
 
 Two assets and a guard key: no asset leaves, and the key stays, except in a step its holder signed. The
-holder of the key takes everything out. No external verifier is permitted. -/
+holder of the key takes everything out. -/
 
 local notation "wPorts" => Ports.cons one n0 (Ports.cons one n0 (Ports.cons three n0 Ports.nil))
 
 /-- The digest of the step, as a verifier computes it. -/
 local notation "digTm" =>
-  Tm.hash T(n1, n0) (Tm.hash T(n1, n1) (Tm.hash T(n2, n0) (Tm.hash T(n3, n0) (Tm.hash T(n2, n1) (Tm.hash T(n3, n1)
-    (Tm.hash T(n2, n2) (Tm.hash T(n3, n2) L(n0))))))))
+  Tm.hash T(n1, n2) (Tm.hash T(n1, n0) (Tm.hash T(n1, n1) (Tm.hash T(n2, n0) (Tm.hash T(n3, n0) (Tm.hash T(n2, n1) (Tm.hash T(n3, n1)
+    (Tm.hash T(n2, n2) (Tm.hash T(n3, n2) L(n0)))))))))
 
 /-- A message on tape `m` holds the old balances and key, the new ones, and a signature. Each asset's
 equation. -/
@@ -722,21 +724,21 @@ theorem guard_floor (d k k' r t pk : Nat) (out : Nat → Nat) (e : pk = k)
     (fun s => inr (Exists.intro r (Exists.intro t (Eq.rec (motive := fun x _ => sg x d r t = one) s (eqS e)))))
 
 theorem direct_cage : Cage H alu sg ex wPorts directCode zeros Z Z comA viewA Fm.tt :=
-  fun s post inn out _ m h =>
+  fun s post ctx inn out _ m h =>
     node H (s Z) (H (s one) (H (s two) Z)) (m Z) (H (m one) (H (m two) Z)) (eqS (andL h))
-      (Either (Kept H alu sg ex wPorts comA viewA Fm.tt s post inn out) (Clash H alu sg ex comA s))
+      (Either (Kept H alu sg ex wPorts comA viewA Fm.tt s post ctx inn out) (Clash H alu sg ex comA s))
       (fun e0 => node H (s one) (H (s two) Z) (m one) (H (m two) Z) (andR e0)
-        (Either (Kept H alu sg ex wPorts comA viewA Fm.tt s post inn out) (Clash H alu sg ex comA s))
+        (Either (Kept H alu sg ex wPorts comA viewA Fm.tt s post ctx inn out) (Clash H alu sg ex comA s))
         (fun e1 => node H (s two) Z (m two) Z (andR e1)
-          (Either (Kept H alu sg ex wPorts comA viewA Fm.tt s post inn out) (Clash H alu sg ex comA s))
+          (Either (Kept H alu sg ex wPorts comA viewA Fm.tt s post ctx inn out) (Clash H alu sg ex comA s))
           (fun e2 => inl (Exists.intro (push (m three) (push (m four) (push (m five) zeros)))
             (And.intro (eqS (andL (andR h)))
               (And.intro
-                (wallet_floor H alu sg ex viewA (dig H wPorts (root H alu sg ex comA s) post inn out) s
+                (wallet_floor H alu sg ex viewA (dig H wPorts ctx (root H alu sg ex comA s) post inn out) s
                   (push (m three) (push (m four) (push (m five) zeros))) inn out
                   (eqT (congrArg (fun t => add t (inn Z)) (andL e0)) (andL (andL (andR (andR h)))))
                   (eqT (congrArg (fun t => add t (inn one)) (andL e1)) (andR (andL (andR (andR h)))))
-                  (guard_floor sg (dig H wPorts (root H alu sg ex comA s) post inn out) (m two) (m five) (m six) (m seven)
+                  (guard_floor sg (dig H wPorts ctx (root H alu sg ex comA s) post inn out) (m two) (m five) (m six) (m seven)
                     (s two) out (andL e2) (andR (andR (andR h)))))
                 True.intro))))
           (fun w => inr (inr (inl (inr (inl (inr (inr w))))))))
@@ -744,7 +746,7 @@ theorem direct_cage : Cage H alu sg ex wPorts directCode zeros Z Z comA viewA Fm
       (fun w => inr (inr (inr w)))
 
 theorem direct_exit : FireExit H alu sg ex wPorts Z directCode zeros Z comA viewA Fm.tt :=
-  fun s _ => Exists.intro zeros (Exists.intro (push (s Z) (push (s one) zeros))
+  fun s _ _ => Exists.intro zeros (Exists.intro (push (s Z) (push (s one) zeros))
     (Exists.intro (H Z (H Z (H (s two) Z)))
       (And.intro (wallet_leaves H alu sg ex viewA s) fun au =>
         exN (au two) fun r hr => exN hr fun t ht =>
@@ -753,33 +755,33 @@ theorem direct_exit : FireExit H alu sg ex wPorts Z directCode zeros Z comA view
               (And.intro (eqS (zero_add (s Z))) (eqS (zero_add (s one)))) (inr ht)))))))
 
 /-- **`direct` is admitted**, with no label, whatever the identity permits. -/
-theorem direct_admitted (permitted : Nats) :
+theorem direct_admitted (permitted : Lbls) :
     AdmitsVerifier wPorts Z permitted directCode Tms.nil Z n0 comA viewA Fm.tt Lbls.nil :=
-  And.intro (fun _ h => exfalso _ h) fun H alu sg ex _ _ => And.intro (direct_cage H alu sg ex) (direct_exit H alu sg ex)
+  And.intro (fun _ _ h => exfalso _ h) fun H alu sg ex _ _ => And.intro (direct_cage H alu sg ex) (direct_exit H alu sg ex)
 
 /-! ### `tree` -/
 
 theorem tree_cage : Cage H alu sg ex wPorts treeCode zeros Z Z comB viewB Fm.tt :=
-  fun s post inn out _ m h =>
+  fun s post ctx inn out _ m h =>
     node H (H (s one) (s two)) (s Z) (H (m Z) (m one)) (m two) (eqS (andL (andL h)))
-      (Either (Kept H alu sg ex wPorts comB viewB Fm.tt s post inn out) (Clash H alu sg ex comB s))
+      (Either (Kept H alu sg ex wPorts comB viewB Fm.tt s post ctx inn out) (Clash H alu sg ex comB s))
       (fun e0 => node H (s one) (s two) (m Z) (m one) (andL e0)
-        (Either (Kept H alu sg ex wPorts comB viewB Fm.tt s post inn out) (Clash H alu sg ex comB s))
+        (Either (Kept H alu sg ex wPorts comB viewB Fm.tt s post ctx inn out) (Clash H alu sg ex comB s))
         (fun e1 => inl (Exists.intro (push (m five) (push (m three) (push (m four) zeros)))
           (And.intro (eqS (andR (andL h)))
             (And.intro
-              (wallet_floor H alu sg ex viewB (dig H wPorts (root H alu sg ex comB s) post inn out) s
+              (wallet_floor H alu sg ex viewB (dig H wPorts ctx (root H alu sg ex comB s) post inn out) s
                 (push (m five) (push (m three) (push (m four) zeros))) inn out
                 (eqT (congrArg (fun t => add t (inn Z)) (andL e1)) (andL (andL (andR h))))
                 (eqT (congrArg (fun t => add t (inn one)) (andR e1)) (andR (andL (andR h))))
-                (guard_floor sg (dig H wPorts (root H alu sg ex comB s) post inn out) (m two) (m five) (m six) (m seven)
+                (guard_floor sg (dig H wPorts ctx (root H alu sg ex comB s) post inn out) (m two) (m five) (m six) (m seven)
                   (s Z) out (andR e0) (andR (andR h))))
               True.intro))))
         (fun w => inr (inl (inr (inr w)))))
       (fun w => inr (inr (inr w)))
 
 theorem tree_exit : FireExit H alu sg ex wPorts Z treeCode zeros Z comB viewB Fm.tt :=
-  fun s _ => Exists.intro zeros (Exists.intro (push (s one) (push (s two) zeros))
+  fun s _ _ => Exists.intro zeros (Exists.intro (push (s one) (push (s two) zeros))
     (Exists.intro (H (H Z Z) (s Z))
       (And.intro (wallet_leaves H alu sg ex viewB s) fun au =>
         exN (au two) fun r hr => exN hr fun t ht =>
@@ -788,9 +790,9 @@ theorem tree_exit : FireExit H alu sg ex wPorts Z treeCode zeros Z comB viewB Fm
               (And.intro (eqS (zero_add (s one))) (eqS (zero_add (s two)))) (inr ht))))))
 
 /-- **`tree` is admitted**: another layout and another commitment, the same identity. -/
-theorem tree_admitted (permitted : Nats) :
+theorem tree_admitted (permitted : Lbls) :
     AdmitsVerifier wPorts Z permitted treeCode Tms.nil Z n0 comB viewB Fm.tt Lbls.nil :=
-  And.intro (fun _ h => exfalso _ h) fun H alu sg ex _ _ => And.intro (tree_cage H alu sg ex) (tree_exit H alu sg ex)
+  And.intro (fun _ _ h => exfalso _ h) fun H alu sg ex _ _ => And.intro (tree_cage H alu sg ex) (tree_exit H alu sg ex)
 
 /-! ### `fold` is a proof system for what `tree` accepts -/
 
@@ -904,31 +906,32 @@ theorem fold_refines : Refines foldCode Tms.nil two n1 treeCode :=
 
 /-- **A cell that admits a program admits every proof system for what the program accepts.** The round-by-round
 bound is the proof system's; the floor, the invariant and the way out are the cell's. -/
-theorem admits_of_refines (ports : Ports) (exit : Nat) (permitted : Nats) (code : Code) (vk : Tms) (rounds : Nat)
+theorem admits_of_refines (ports : Ports) (exit : Nat) (permitted : Lbls) (code : Code) (vk : Tms) (rounds : Nat)
     (bound : Bits) (spec : Code) (com : Tm) (view : Tms) (inv : Fm) (labels : Lbls)
     (hr : Refines code vk rounds bound spec)
     (ha : AdmitsVerifier ports exit permitted spec vk Z n0 com view inv labels) :
     AdmitsVerifier ports exit permitted code vk rounds bound com view inv labels :=
   And.intro (andL ha) fun H alu sg ex hl ht =>
     And.intro
-      (fun s post inn out hi =>
+      (fun s post ctx inn out hi =>
         sound_mono
-          (fun ms cs => Acc H alu sg ex code (look H alu sg ex vk zeros) (pair (root H alu sg ex com s) post) inn out ms cs)
+          (fun ms cs =>
+            Acc H alu sg ex code (look H alu sg ex vk zeros) (head (root H alu sg ex com s) post ctx) inn out ms cs)
           (num bound)
           (Exists fun m : Nat → Nat =>
-            Acc H alu sg ex spec (look H alu sg ex vk zeros) (pair (root H alu sg ex com s) post) inn out (single m) zeros)
-          (Either (Kept H alu sg ex ports com view inv s post inn out) (Clash H alu sg ex com s))
-          (fun pw => exF pw fun m hm => andL ((andR ha) H alu sg ex hl ht) s post inn out hi m hm)
+            Acc H alu sg ex spec (look H alu sg ex vk zeros) (head (root H alu sg ex com s) post ctx) inn out (single m) zeros)
+          (Either (Kept H alu sg ex ports com view inv s post ctx inn out) (Clash H alu sg ex com s))
+          (fun pw => exF pw fun m hm => andL ((andR ha) H alu sg ex hl ht) s post ctx inn out hi m hm)
           rounds noMsgs zeros
-          (andL (hr H alu sg ex hl (pair (root H alu sg ex com s) post) inn out)))
-      (fun s hi =>
-        exF (andR ((andR ha) H alu sg ex hl ht) s hi) fun inn hinn => exF hinn fun out hout => exN hout fun post hp =>
+          (andL (hr H alu sg ex hl (head (root H alu sg ex com s) post ctx) inn out)))
+      (fun s ctx hi =>
+        exF (andR ((andR ha) H alu sg ex hl ht) s ctx hi) fun inn hinn => exF hinn fun out hout => exN hout fun post hp =>
           Exists.intro inn (Exists.intro out (Exists.intro post (And.intro (andL hp) fun au =>
             exF (andR hp au) fun m hm =>
-              andR (hr H alu sg ex hl (pair (root H alu sg ex com s) post) inn out) m hm))))
+              andR (hr H alu sg ex hl (head (root H alu sg ex com s) post ctx) inn out) m hm))))
 
 /-- **`fold` is admitted**: the statement about the proof system under the cell that admits `tree`. -/
-theorem fold_admitted (permitted : Nats) :
+theorem fold_admitted (permitted : Lbls) :
     AdmitsVerifier wPorts Z permitted foldCode Tms.nil two n1 comB viewB Fm.tt Lbls.nil :=
   admits_of_refines wPorts Z permitted foldCode Tms.nil two n1 treeCode comB viewB Fm.tt Lbls.nil fold_refines
     (tree_admitted permitted)
@@ -937,33 +940,37 @@ theorem fold_admitted (permitted : Nats) :
 
 /-- **A cell that admits a program admits an external verifier labelled with it**, when the identity permits
 the label. What is assumed is the label and nothing else. -/
-theorem attested_admits (ports : Ports) (exit : Nat) (permitted : Nats) (k : Nat) (spec : Code) (vk : Tms) (com : Tm)
-    (view : Tms) (inv : Fm) (hk : MemN k permitted)
+theorem symmC {a b : Code} (h : a = b) : b = a := Eq.rec (motive := fun x _ => x = a) rfl h
+
+theorem attested_admits (ports : Ports) (exit : Nat) (permitted : Lbls) (k : Nat) (spec : Code) (vk : Tms) (com : Tm)
+    (view : Tms) (inv : Fm) (hk : MemL k spec permitted)
     (ha : AdmitsVerifier ports exit permitted spec vk Z n0 com view inv Lbls.nil) :
     AdmitsVerifier ports exit permitted (Code.assert (Fm.eq (Tm.ext k) L(n1))) vk Z n0 com view inv
       (Lbls.cons k spec Lbls.nil) :=
   And.intro
-    (fun k' h => h (MemN k' permitted) (fun e => Eq.rec (motive := fun x _ => MemN x permitted) hk (eqS e))
+    (fun k' c' h => h (MemL k' c' permitted)
+      (fun e => Eq.rec (motive := fun x _ => MemL x c' permitted)
+        (Eq.rec (motive := fun y _ => MemL k y permitted) hk (symmC (andR e))) (eqS (andL e)))
       (fun a => exfalso _ a))
     fun H alu sg ex hl ht =>
       And.intro
-        (fun s post inn out hi m h =>
-          exF (andL ((andL ht) (pair (root H alu sg ex com s) post) inn out) m h) fun w hw =>
-            andL ((andR ha) H alu sg ex hl True.intro) s post inn out hi w hw)
-        (fun s hi =>
-          exF (andR ((andR ha) H alu sg ex hl True.intro) s hi) fun inn hinn => exF hinn fun out hout =>
+        (fun s post ctx inn out hi m h =>
+          exF (andL ((andL ht) (head (root H alu sg ex com s) post ctx) inn out) m h) fun w hw =>
+            andL ((andR ha) H alu sg ex hl True.intro) s post ctx inn out hi w hw)
+        (fun s ctx hi =>
+          exF (andR ((andR ha) H alu sg ex hl True.intro) s ctx hi) fun inn hinn => exF hinn fun out hout =>
             exN hout fun post hp =>
               Exists.intro inn (Exists.intro out (Exists.intro post (And.intro (andL hp) fun au =>
                 exF (andR hp au) fun m hm =>
-                  exF (andR ((andL ht) (pair (root H alu sg ex com s) post) inn out) m hm) fun w hw =>
+                  exF (andR ((andL ht) (head (root H alu sg ex com s) post ctx) inn out) m hm) fun w hw =>
                     Exists.intro w hw))))
 
-/-- External verifier `7`, labelled with `direct`, for the identity that permits it. -/
+/-- External verifier `7`, labelled with `direct`, for the identity that permits it as that. -/
 theorem attested_admitted :
-    AdmitsVerifier wPorts Z (Nats.cons seven Nats.nil) (Code.assert (Fm.eq (Tm.ext seven) L(n1))) Tms.nil Z n0 comA viewA
-      Fm.tt (Lbls.cons seven directCode Lbls.nil) :=
-  attested_admits wPorts Z (Nats.cons seven Nats.nil) seven directCode Tms.nil comA viewA Fm.tt (inl rfl)
-    (direct_admitted (Nats.cons seven Nats.nil))
+    AdmitsVerifier wPorts Z (Lbls.cons seven directCode Lbls.nil) (Code.assert (Fm.eq (Tm.ext seven) L(n1))) Tms.nil Z n0
+      comA viewA Fm.tt (Lbls.cons seven directCode Lbls.nil) :=
+  attested_admits wPorts Z (Lbls.cons seven directCode Lbls.nil) seven directCode Tms.nil comA viewA Fm.tt
+    (inl (And.intro rfl rfl)) (direct_admitted (Lbls.cons seven directCode Lbls.nil))
 
 /-! ### Layouts -/
 
@@ -1044,8 +1051,8 @@ theorem migrate_same (com : Tm) (view : Tms) (inv : Fm) :
 /-! ### The verifier nobody satisfies -/
 
 /-- It is caged: the statement without the way out holds of it. -/
-theorem dead_caged (permitted : Nats) : CagedVerifier wPorts permitted deadCode Tms.nil Z n0 comA viewA Fm.tt Lbls.nil :=
-  And.intro (fun _ h => exfalso _ h) fun _ _ _ _ _ _ _ _ _ _ _ _ h => exfalso _ (eqS h)
+theorem dead_caged (permitted : Lbls) : CagedVerifier wPorts permitted deadCode Tms.nil Z n0 comA viewA Fm.tt Lbls.nil :=
+  And.intro (fun _ _ h => exfalso _ h) fun _ _ _ _ _ _ _ _ _ _ _ _ _ h => exfalso _ (eqS h)
 
 end
 

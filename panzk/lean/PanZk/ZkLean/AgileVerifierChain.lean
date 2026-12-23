@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.ZkLean.AgileVerifier
-import PanZk.ZkLean.VaultFloorValues
+import PanZk.ZkLean.KernelData
 
 /-!
 # PanZk.ZkLean.AgileVerifierChain — what admission refuses, what a run of a cell keeps, and the machine
@@ -12,8 +12,8 @@ About the statements of `PanZk.ZkLean.AgileVerifier`, none of this exported:
   `Lawful`. So a statement proved for every lawful unit is about this one.
 * What has no proof, whatever the kernel is shown: the verifier that accepts nothing (`dead_verifier_refuted`),
   the one that does not check the assets' equations (`minting_verifier_refuted`), the one whose signature is
-  not over the step (`leaky_auth_refuted`), and an external verifier the identity does not permit
-  (`unpermitted_label_refuted`).
+  not over the step (`leaky_auth_refuted`), an external verifier the identity does not permit
+  (`unpermitted_label_refuted`), and a permitted one taken to stand for another program (`relabelled_refuted`).
 * `sound_located`: against a round-by-round sound verifier, an accepted transcript gives the property or
   names the round whose challenge was one of the few bad ones (`bad_few`). `lucky_count` counts: of the
   `R ^ n` ways to answer `n` queries, each with at most `b` bad answers whatever was answered before, at most
@@ -172,7 +172,7 @@ structure Interp where
 structure Identity where
   ports : Ports
   exit : Nat
-  permitted : Nats
+  permitted : Lbls
 
 /-- What verifies it now. -/
 structure Impl where
@@ -201,12 +201,12 @@ def Carries (mg : Mig) (a b : Impl) : Prop :=
 /-! ## What admission refuses -/
 
 /-- A hash with no two blocks alike, and never zero. -/
-def hashInj (a b : Nat) : Nat := VaultFloorModel.pr a b + 1
+def hashInj (a b : Nat) : Nat := KernelData.pr a b + 1
 
 theorem hashInj_inj {a b a' b' : Nat} (h : hashInj a b = hashInj a' b') : a = a' ∧ b = b' := by
-  have e : VaultFloorModel.pr a b = VaultFloorModel.pr a' b' := Nat.succ.inj h
-  have := congrArg VaultFloorModel.unpr e
-  rw [VaultFloorModel.unpr_pr, VaultFloorModel.unpr_pr] at this
+  have e : KernelData.pr a b = KernelData.pr a' b' := Nat.succ.inj h
+  have := congrArg KernelData.unpr e
+  rw [KernelData.unpr_pr, KernelData.unpr_pr] at this
   exact ⟨congrArg Prod.fst this, congrArg Prod.snd this⟩
 
 /-- Under a hash with no two blocks alike nothing has a second preimage. -/
@@ -263,8 +263,8 @@ def chainCom : Tm := Tm.hash T(n0, n0) (Tm.hash T(n0, n1) (Tm.hash T(n0, n2) L(n
 def chainView : Tms := Tms.cons T(n0, n0) (Tms.cons T(n0, n1) (Tms.cons T(n0, n2) Tms.nil))
 
 def stepDigest : Tm :=
-  Tm.hash T(n1, n0) (Tm.hash T(n1, n1) (Tm.hash T(n2, n0) (Tm.hash T(n3, n0) (Tm.hash T(n2, n1) (Tm.hash T(n3, n1)
-    (Tm.hash T(n2, n2) (Tm.hash T(n3, n2) L(n0))))))))
+  Tm.hash T(n1, n2) (Tm.hash T(n1, n0) (Tm.hash T(n1, n1) (Tm.hash T(n2, n0) (Tm.hash T(n3, n0) (Tm.hash T(n2, n1)
+    (Tm.hash T(n3, n1) (Tm.hash T(n2, n2) (Tm.hash T(n3, n2) L(n0)))))))))
 
 def opensChain : Fm :=
   Fm.and (Fm.eq (Tm.hash T(n5, n0) (Tm.hash T(n5, n1) (Tm.hash T(n5, n2) L(n0)))) T(n1, n0))
@@ -281,12 +281,12 @@ def guardOver (d : Tm) : Fm :=
 
 /-- **The verifier that accepts nothing is not admitted**, for any identity, key, bound, commitment and view:
 no step out of the state of zeros has a proof. -/
-theorem dead_verifier_refuted (ports : Ports) (exit : Nat) (permitted : Nats) (vk : Tms) (bound : Bits) (com : Tm)
+theorem dead_verifier_refuted (ports : Ports) (exit : Nat) (permitted : Lbls) (vk : Tms) (bound : Bits) (com : Tm)
     (view : Tms) :
     ¬ AdmitsVerifier ports exit permitted (Code.assert (Fm.eq L(n1) L(n0))) vk Z bound com view Fm.tt Lbls.nil := by
   rintro ⟨_, h⟩
   obtain ⟨_, fe⟩ := h hashInj alu64 (fun _ _ _ _ => 1) (fun _ _ => 0) alu64_lawful trivial
-  obtain ⟨inn, out, post, _, w⟩ := fe zeros trivial
+  obtain ⟨inn, out, post, _, w⟩ := fe zeros 0 trivial
   obtain ⟨m, hm⟩ := w (authd_all _ _ _ _ _ _ _ _)
   have : (1 : Nat) = 0 := hm
   omega
@@ -294,15 +294,15 @@ theorem dead_verifier_refuted (ports : Ports) (exit : Nat) (permitted : Nats) (v
 /-- **The verifier that does not check the assets' equations is not admitted**: it accepts a step in which
 an asset appears from nothing. -/
 theorem minting_verifier_refuted :
-    ¬ AdmitsVerifier walletPorts Z Nats.nil (Code.assert (Fm.and opensChain (guardOver stepDigest))) Tms.nil Z n0
+    ¬ AdmitsVerifier walletPorts Z Lbls.nil (Code.assert (Fm.and opensChain (guardOver stepDigest))) Tms.nil Z n0
       chainCom chainView Fm.tt Lbls.nil := by
   rintro ⟨_, h⟩
   obtain ⟨cage, _⟩ := h hashInj alu64 (fun _ _ _ _ => 0) (fun _ _ => 0) alu64_lawful trivial
-  have := cage zeros (hashInj 5 (hashInj 0 (hashInj 0 0))) zeros zeros trivial
+  have := cage zeros (hashInj 5 (hashInj 0 (hashInj 0 0))) 0 zeros zeros trivial
     (push 0 (push 0 (push 0 (push 5 zeros)))) ⟨⟨rfl, rfl⟩, fun _ f _ => f ⟨rfl, rfl, rfl⟩⟩
   rcases either_iff.1 this with ⟨s', hpost, hfloor, _⟩ | c
   · have f0 : (0 : Nat) = s' 0 := hfloor 0
-    have f5 : (5 : Nat) = s' 0 := (hashInj_inj hpost).1
+    have f5 : (5 : Nat) = s' 0 := (hashInj_inj (b' := hashInj (s' 1) (hashInj (s' 2) 0)) hpost).1
     omega
   · exact no_clash _ _ _ (fun _ _ _ _ => hashInj_inj) _ _ c
 
@@ -314,11 +314,11 @@ theorem sgZero_ne {k d r t : Nat} (h : d ≠ 0) : sgZero k d r t ≠ 1 := by sim
 /-- **The verifier whose signature is not over the step is not admitted**: a signature seen once lets every
 asset out in a step its holder never signed. -/
 theorem leaky_auth_refuted :
-    ¬ AdmitsVerifier walletPorts Z Nats.nil (Code.assert (Fm.and opensChain (Fm.and assetsFm (guardOver L(n0))))) Tms.nil Z
+    ¬ AdmitsVerifier walletPorts Z Lbls.nil (Code.assert (Fm.and opensChain (Fm.and assetsFm (guardOver L(n0))))) Tms.nil Z
       n0 chainCom chainView Fm.tt Lbls.nil := by
   rintro ⟨_, h⟩
   obtain ⟨cage, _⟩ := h hashInj alu64 sgZero (fun _ _ => 0) alu64_lawful trivial
-  have := cage (push 5 zeros) (hashInj 0 (hashInj 0 (hashInj 0 0))) zeros (push 5 zeros) trivial
+  have := cage (push 5 zeros) (hashInj 0 (hashInj 0 (hashInj 0 0))) 0 zeros (push 5 zeros) trivial
     (push 5 zeros) ⟨⟨rfl, rfl⟩, ⟨rfl, rfl⟩, fun _ _ g => g rfl⟩
   rcases either_iff.1 this with ⟨s', _, hfloor, _⟩ | c
   · rcases either_iff.1 (hfloor 2) with ⟨no, _⟩ | ⟨r, t, hs⟩
@@ -330,8 +330,16 @@ theorem leaky_auth_refuted :
 /-- **A label the identity does not permit refuses the statement**, whatever the label is of. -/
 theorem unpermitted_label_refuted (ports : Ports) (exit : Nat) (code : Code) (vk : Tms) (rounds : Nat) (bound : Bits)
     (com : Tm) (view : Tms) (inv : Fm) (k : Nat) (spec : Code) (rest : Lbls) :
-    ¬ AdmitsVerifier ports exit Nats.nil code vk rounds bound com view inv (Lbls.cons k spec rest) :=
-  fun h => absurd_iff.1 (h.1 k fun _ f _ => f rfl)
+    ¬ AdmitsVerifier ports exit Lbls.nil code vk rounds bound com view inv (Lbls.cons k spec rest) :=
+  fun h => absurd_iff.1 (h.1 k spec fun _ f _ => f ⟨rfl, rfl⟩)
+
+/-- **So does a permitted verifier relabelled**: the identity permits verifier `k` as the program `spec`, and
+an implementation that takes the same verifier to stand for another program is not admitted. -/
+theorem relabelled_refuted (ports : Ports) (exit : Nat) (code : Code) (vk : Tms) (rounds : Nat) (bound : Bits)
+    (com : Tm) (view : Tms) (inv : Fm) (k : Nat) (spec spec' : Code) (hne : spec' ≠ spec) :
+    ¬ AdmitsVerifier ports exit (Lbls.cons k spec Lbls.nil) code vk rounds bound com view inv
+      (Lbls.cons k spec' Lbls.nil) :=
+  fun h => (either_iff.1 (h.1 k spec' fun _ f _ => f ⟨rfl, rfl⟩)).elim (fun e => hne e.2) absurd_iff.1
 
 /-! ## Round by round, located -/
 
@@ -547,13 +555,13 @@ def Took (code : Code) (vk : Tms) (rounds : Nat) (hd inn out : Nat → Nat) (msg
     (played rounds noMsgs zeros msgs chals).2
 
 /-- **The chain's rule.** A step is taken when the verifier in force accepts a transcript from the root held
-to the new one. A replacement is taken when the new implementation is admitted for the identity, the change
+to the new one, in the context of how many events the cell has had: no two steps have one context. A replacement is taken when the new implementation is admitted for the identity, the change
 of layout to it is one that carries, and its verifier accepts a transcript from the root held to the new
 one. Nobody's key is asked. -/
 inductive Run (id : Identity) (start : Cell) : List Event → Cell → Prop where
   | nil : Run id start [] start
   | step {es : List Event} {c : Cell} {post : Nat} {inn out : Nat → Nat} {msgs : Nat → Nat → Nat} {chals : Nat → Nat} :
-      Run id start es c → Took I c.impl.code c.impl.vk c.impl.rounds (pair c.root post) inn out msgs chals →
+      Run id start es c → Took I c.impl.code c.impl.vk c.impl.rounds (head c.root post es.length) inn out msgs chals →
       Run id start (es ++ [.step post inn out msgs chals]) ⟨c.impl, post⟩
   | upgrade {es : List Event} {c : Cell} {new : Impl} {mg : Mig} {post : Nat} {msgs : Nat → Nat → Nat} {chals : Nat → Nat} :
       Run id start es c → Admits id new → Carries mg c.impl new →
@@ -568,7 +576,7 @@ inductive Tracks (id : Identity) (g : Impl) (s₀ : Nat → Nat) : List Event �
   | step {es : List Event} {im : Impl} {s s' : Nat → Nat} {post : Nat} {inn out : Nat → Nat} {msgs : Nat → Nat → Nat}
       {chals : Nat → Nat} : Tracks id g s₀ es im s →
       Floor I.H I.alu I.sg I.ex id.ports im.view
-        (dig I.H id.ports (root I.H I.alu I.sg I.ex im.com s) post inn out) s s' inn out →
+        (dig I.H id.ports es.length (root I.H I.alu I.sg I.ex im.com s) post inn out) s s' inn out →
       Tracks id g s₀ (es ++ [.step post inn out msgs chals]) im s'
   | upgrade {es : List Event} {im new : Impl} {mg : Mig} {s s' : Nat → Nat} {post : Nat} {msgs : Nat → Nat → Nat}
       {chals : Nat → Nat} : Tracks id g s₀ es im s →
@@ -576,8 +584,8 @@ inductive Tracks (id : Identity) (g : Impl) (s₀ : Nat → Nat) : List Event �
       Tracks id g s₀ (es ++ [.upgrade new mg post msgs chals]) new s'
 
 /-- What a step's verifier is sound for. -/
-def stepGoal (id : Identity) (im : Impl) (s : Nat → Nat) (post : Nat) (inn out : Nat → Nat) : Prop :=
-  Either (Kept I.H I.alu I.sg I.ex id.ports im.com im.view im.inv s post inn out) (Clash I.H I.alu I.sg I.ex im.com s)
+def stepGoal (id : Identity) (im : Impl) (s : Nat → Nat) (post ctx : Nat) (inn out : Nat → Nat) : Prop :=
+  Either (Kept I.H I.alu I.sg I.ex id.ports im.com im.view im.inv s post ctx inn out) (Clash I.H I.alu I.sg I.ex im.com s)
 
 /-- What the verifier of a change of layout is sound for. -/
 def moveGoal (im new : Impl) (s : Nat → Nat) (post : Nat) : Prop :=
@@ -590,8 +598,8 @@ inductive Excused (id : Identity) (g : Impl) (s₀ : Nat → Nat) : List Event �
       Clash I.H I.alu I.sg I.ex im.com s → Excused id g s₀ es
   | luckyStep {es : List Event} {im : Impl} {s : Nat → Nat} {post : Nat} {inn out : Nat → Nat} {msgs : Nat → Nat → Nat}
       {chals : Nat → Nat} : Tracks I id g s₀ es im s →
-      Lucky (accOf I im.code im.vk (pair (root I.H I.alu I.sg I.ex im.com s) post) inn out) (num im.bound)
-        (stepGoal I id im s post inn out) im.rounds noMsgs zeros msgs chals →
+      Lucky (accOf I im.code im.vk (head (root I.H I.alu I.sg I.ex im.com s) post es.length) inn out) (num im.bound)
+        (stepGoal I id im s post es.length inn out) im.rounds noMsgs zeros msgs chals →
       Excused id g s₀ (es ++ [.step post inn out msgs chals])
   | luckyUpgrade {es : List Event} {im new : Impl} {mg : Mig} {s : Nat → Nat} {post : Nat} {msgs : Nat → Nat → Nat}
       {chals : Nat → Nat} : Tracks I id g s₀ es im s →
@@ -637,7 +645,7 @@ theorem genealogy_chain_sound (hl : Lawful I.alu) {id : Identity} {g : Impl} {s�
     obtain ⟨⟨_, adm⟩, lbl⟩ := run_admits hg run' cost'
     rcases ih cost' with ⟨s, hr, hi, tr⟩ | ex
     · obtain ⟨cage, _⟩ := adm I.H I.alu I.sg I.ex hl lbl
-      have snd := cage s post inn out hi
+      have snd := cage s post es.length inn out hi
       rw [hr] at took
       rcases sound_located _ _ _ _ _ _ msgs chals snd took with p | l
       · rcases either_iff.1 p with ⟨s', hp, hf, hi'⟩ | cl
@@ -672,14 +680,15 @@ theorem wins_played (acc : (Nat → Nat → Nat) → (Nat → Nat) → Prop) :
 there is a step in which everything leaves that the chain takes, whatever the challenges, once the holders
 it asks have signed it. -/
 theorem way_out (hl : Lawful I.alu) {id : Identity} {im : Impl} (adm : Admits id im)
-    (lbl : Holds I.H I.alu I.sg I.ex (vkOf I im.vk) im.labels) (s : Nat → Nat) (hi : holds I.H I.alu I.sg I.ex im.inv s) :
+    (lbl : Holds I.H I.alu I.sg I.ex (vkOf I im.vk) im.labels) (s : Nat → Nat) (hi : holds I.H I.alu I.sg I.ex im.inv s)
+    (ctx : Nat) :
     ∃ (inn out : Nat → Nat) (post : Nat), Leaves I.H I.alu I.sg I.ex id.ports id.exit im.view s inn out ∧
       (Authd I.H I.alu I.sg I.ex id.ports id.exit im.view
-          (dig I.H id.ports (root I.H I.alu I.sg I.ex im.com s) post inn out) s →
+          (dig I.H id.ports ctx (root I.H I.alu I.sg I.ex im.com s) post inn out) s →
         ∀ chals : Nat → Nat, ∃ msgs : Nat → Nat → Nat,
-          Took I im.code im.vk im.rounds (pair (root I.H I.alu I.sg I.ex im.com s) post) inn out msgs chals) := by
+          Took I im.code im.vk im.rounds (head (root I.H I.alu I.sg I.ex im.com s) post ctx) inn out msgs chals) := by
   obtain ⟨_, fe⟩ := adm.2 I.H I.alu I.sg I.ex hl lbl
-  obtain ⟨inn, out, post, lv, w⟩ := fe s hi
+  obtain ⟨inn, out, post, lv, w⟩ := fe s ctx hi
   exact ⟨inn, out, post, lv, fun au chals => wins_played _ _ _ _ chals (w au)⟩
 
 /-! ### The three verifiers of the wallet, as values
@@ -814,7 +823,7 @@ theorem asset_conserved {id : Identity} {g : Impl} {s₀ : Nat → Nat} {es : Li
 end Chain
 
 #assert_std_axioms alu64_lawful no_clash dead_verifier_refuted minting_verifier_refuted leaky_auth_refuted
-  unpermitted_label_refuted sound_located bad_few lucky_count run_admits genealogy_chain_sound wins_played way_out
+  unpermitted_label_refuted relabelled_refuted sound_located bad_few lucky_count run_admits genealogy_chain_sound wins_played way_out
   direct_admits tree_admits fold_admits chain_to_tree tree_to_chain stay_carries replaced_twice asset_conserved
 
 end PanZk.ZkLean.AgileVerifier
