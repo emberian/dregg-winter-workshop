@@ -81,4 +81,39 @@ theorem opened_ring (S : Streams) (sh : Shape) (rootPos rootLen g : Nat) (cur : 
 
 #assert_std_axioms coins_fst opened_ring
 
+section Accepted
+
+open PanZk.Zkvm.LastProofSteps PanZk.Zkvm.TransparentVm Dsig.LastProof Dsig.Emit PanZk.Zkvm.TransparentOpeningNative
+
+variable {E : Type} [LawfulIntegralDomain E] [DecidableEq E]
+
+/-- **An accepted last proof is of a binary proof whose opening the binary verifier checks, but the queries; or the coins fell in a counted
+case.** `accepted_opened` and `opened_ring` together: the streams the table holds are a binary proof's (`Whole`), and on them
+`binPcsVerifyAt` over `GF(2^192)` of the opening's claim is its query check alone. -/
+theorem accepted_binary (progs : List (List (VOp bin192))) (C : Circuit) (H : Hashing) (hc : C.check progs = true)
+    (hok : H.ok C.base C.k = true) (hpl : H.placed C = true) (stmt : List Nat) (T : Nat → E)
+    (p : Nat) (hp : 81 < p) (hinj : ∀ a b : Nat, a < p → b < p → (natToRing a : E) = natToRing b → a = b)
+    (hfix : Fixed C H T) (c : CoinsH E) (pr : SentH E) (h : AcceptsH C.k C.nch (pubOf stmt) (colsOf C) T c pr)
+    (sh : Shape) (rootPos rootLen g : Nat) (cur : Cursor) (epos claimOff n R : Nat) (hB : sh.placeBits < 64)
+    (hprog : (opening sh rootPos rootLen g cur epos claimOff n).prog ∈ progs) (hlanes : C.lanes = some (cur.apos, R))
+    (hsp : H.sponges = sponges bin192 sh) (hal : H.aliases = aliases bin192 sh)
+    (ps : BinPcsShape) (hN : ps.totalFolds = sh.folds.sum) (hT : ps.finalVars = sh.final) (hn : n = 6 + (sh.folds.sum + sh.final))
+    (bfa : bin192.E → bin192.E → List (bin192.E × bin192.E) → List bin192.E → List Nat → Bool) (qIdx : List Nat) :
+    (Whole progs C H stmt (C.streams (memWord T)) ∧
+      let S := C.streams (memWord T)
+      binPcsVerifyAt bin192 ps [(pointOf S claimOff n, valueOf S claimOff n)] none (fun _ u => laneAt S cur.apos u)
+          (fun _ α' => proverOf sh.folds.sum (msgOf S (formOf sh rootLen) cur.apos) (coinOf S (formOf sh rootLen) cur.sblocks)
+            (ringClaim (laneAt S cur.apos) α'))
+          (fun _ _ _ => finalOfS S (formOf sh rootLen) cur.apos) (finalEvalM sh.final) (wTrue (pointOf S claimOff n) (valueOf S claimOff n))
+          bfa (extAt S 1 (17 * cur.sblocks)) (extAt S 1 (17 * cur.sblocks + bin192.words)) (coinsOf S (formOf sh rootLen) cur.sblocks) qIdx =
+        bfa (extAt S 1 (17 * cur.sblocks)) (extAt S 1 (17 * cur.sblocks + bin192.words))
+          ((coinsOf S (formOf sh rootLen) cur.sblocks).take ps.totalFolds) (finalOfS S (formOf sh rootLen) cur.apos) qIdx) ∨
+      Counted C H stmt T c pr :=
+  (accepted_opened progs C H hc hok hpl stmt T p hp hinj hfix c pr h sh rootPos rootLen g cur epos claimOff n R (by omega) hB hprog
+    hlanes hsp hal).imp_left fun ⟨hw, ho⟩ => ⟨hw, opened_ring _ sh rootPos rootLen g cur claimOff n ho ps hN hT hn bfa qIdx⟩
+
+end Accepted
+
+#assert_std_axioms accepted_binary
+
 end PanZk.Zkvm.LastProofVerifier
