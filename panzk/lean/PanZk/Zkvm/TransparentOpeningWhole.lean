@@ -19,7 +19,7 @@ namespace PanZk.Zkvm.TransparentOpeningWhole
 open PanZk.Zkvm.TransparentRun PanZk.Zkvm.TransparentVm PanZk.Zkvm.TransparentVmSpec PanZk.Zkvm.TransparentVmSumcheck
 open PanZk.Zkvm.TransparentOpeningRounds PanZk.Zkvm.TransparentOpeningClaim PanZk.Zkvm.TransparentOpeningWeight
 open PanZk.Zkvm.TransparentOpeningFoldSteps PanZk.Zkvm.TransparentOpeningBits
-open PanZk.Zkvm.TransparentOpeningQueries (QueryAt QueriesOk queriesSteps queriesSteps_spec)
+open PanZk.Zkvm.TransparentOpeningQueries (At QueryAt QueriesOk queriesSteps queriesSteps_spec)
 open Dsig.BinField Dsig.Piop
 
 set_option autoImplicit false
@@ -27,7 +27,9 @@ set_option autoImplicit false
 variable {F : ChallengeField} {S : Streams}
 
 /-- What an opening has besides its rounds' form: the constants of the weight; the stream and the word the column words start at; the number of
-queries; the drawn values to take apart; the queries. -/
+queries; the drawn values to take apart; the queries; and what the trees have that no query chooses: values of the streams that are equal
+(a canopy's digests in the blocks above them, its root and the root the transcript absorbed) and values that are constants (the addresses of a
+canopy's blocks). -/
 structure Rest (F : ChallengeField) where
   tc : List (List F.E)
   colS : Nat
@@ -35,6 +37,56 @@ structure Rest (F : ChallengeField) where
   queries : Nat
   bits : List (BitsAt F)
   qs : List (QueryAt F)
+  ties : List (At × At) := []
+  consts : List (At × F.E) := []
+
+/-- The values at the two places of each pair are equal. -/
+def TiesOk (S : Streams) : List (At × At) → Prop
+  | [] => True
+  | t :: ts => (extAt S t.1.1 t.1.2 : F.E) = extAt S t.2.1 t.2.2 ∧ TiesOk S ts
+
+def tiesSteps : List (At × At) → VM F Unit
+  | [] => pure ()
+  | t :: ts => do
+    let x ← value (.input t.1.1 t.1.2)
+    let y ← value (.input t.2.1 t.2.2)
+    assertEq x y
+    tiesSteps ts
+
+theorem tiesSteps_spec : ∀ (ts : List (At × At)) (s : St F), Inv S s → Spec S s (tiesSteps ts) (TiesOk (F := F) S ts) (fun _ s' => Same s s')
+  | [], s, h => Spec.pure h _ ⟨rfl, rfl⟩
+  | t :: ts, s, h => by
+    refine Spec.bindT (value_spec h (op := .input t.1.1 t.1.2) rfl) ?_
+    rintro x s1 hE1 ⟨hx, c1, e1⟩
+    refine Spec.bindT (value_spec hE1.inv (op := .input t.2.1 t.2.2) rfl) ?_
+    rintro y s2 hE2 ⟨hy, c2, e2⟩
+    refine Spec.bind (assertEq_spec hE2.inv (hx.mono hE2) hy) ?_
+    rintro _ s3 hE3 ⟨c3, e3⟩
+    exact (tiesSteps_spec ts s3 hE3.inv).conseq Iff.rfl fun _ _ _ hq => ⟨by rw [hq.1, c3, c2, c1], by rw [hq.2, e3, e2, e1]⟩
+
+/-- The value at each place is its constant. -/
+def ConstsOk (S : Streams) : List (At × F.E) → Prop
+  | [] => True
+  | t :: ts => (extAt S t.1.1 t.1.2 : F.E) = t.2 ∧ ConstsOk S ts
+
+def constsSteps : List (At × F.E) → VM F Unit
+  | [] => pure ()
+  | t :: ts => do
+    let x ← value (.input t.1.1 t.1.2)
+    let c ← const t.2
+    assertEq x c
+    constsSteps ts
+
+theorem constsSteps_spec : ∀ (ts : List (At × F.E)) (s : St F), Inv S s → Spec S s (constsSteps ts) (ConstsOk S ts) (fun _ s' => Same s s')
+  | [], s, h => Spec.pure h _ ⟨rfl, rfl⟩
+  | t :: ts, s, h => by
+    refine Spec.bindT (value_spec h (op := .input t.1.1 t.1.2) rfl) ?_
+    rintro x s1 hE1 ⟨hx, c1, e1⟩
+    refine Spec.bindT (const_spec hE1.inv t.2) ?_
+    rintro y s2 hE2 ⟨hy, c2, e2⟩
+    refine Spec.bind (assertEq_spec hE2.inv (hx.mono hE2) hy) ?_
+    rintro _ s3 hE3 ⟨c3, e3⟩
+    exact (constsSteps_spec ts s3 hE3.inv).conseq Iff.rfl fun _ _ _ hq => ⟨by rw [hq.1, c3, c2, c1], by rw [hq.2, e3, e2, e1]⟩
 
 /-- The claim the sum-check starts from: the column words' sum by powers of the coin `α`, the second value of drawn block `b`. -/
 def startOf (S : Streams) (R : Rest F) (b : Nat) : F.E :=
@@ -54,7 +106,7 @@ drawn values' bits; and the queries, on the last polynomial the rounds absorb. -
 def Opened (S : Streams) (o : Form) (R : Rest F) (a b : Nat) (z : List F.E) (v : F.E) : Prop :=
   Rounds S o a b z v (startOf S R b) (weightOf S R b z) ∧ AllBitsOk S R.bits ∧
     QueriesOk S ((List.range (2 ^ o.final)).map fun k => extAt S 0 (lowOf F o a + F.words * k)) (extAt S 0 (lowOf F o a + F.words * 2 ^ o.final))
-      R.qs
+      R.qs ∧ TiesOk (F := F) S R.ties ∧ ConstsOk S R.consts
 
 /-- The second equation of `Rounds`: the sum-check from `start` ends in the last polynomial's value times `weight`. -/
 def RoundsEnd (S : Streams) (o : Form) (a b : Nat) (start weight : F.E) : Prop :=
@@ -85,6 +137,8 @@ def openingWholeSteps (o : Form) (R : Rest F) (b : Nat) (z : List V) (v : V) : V
   let _ ← drawWords (1 + R.queries)
   allBitsSteps R.bits
   queriesSteps cs high R.qs
+  tiesSteps R.ties
+  constsSteps R.consts
 
 theorem HoldsL.drop {s : St F} {vs : List V} {xs : List F.E} (h : HoldsL S s vs xs) (n : Nat) : HoldsL S s (vs.drop n) (xs.drop n) := by
   induction h generalizing n with
@@ -112,7 +166,7 @@ theorem openingWholeSteps_spec [OneBlock F] [TwoInBlock F] (o : Form) (R : Rest 
   have hE03 : Ext S s s3 True := ((hE1.trans hE2).trans hE3).congr (by simp)
   refine (Spec.bind (c₂ := RoundsEnd S o s.cur.apos s.cur.sblocks (startOf S R s.cur.sblocks) (weightOf S R s.cur.sblocks zv) ∧
       AllBitsOk S R.bits ∧ QueriesOk S ((List.range (2 ^ o.final)).map fun k => (extAt S 0 (lowOf F o s.cur.apos + F.words * k) : F.E))
-        (extAt S 0 (lowOf F o s.cur.apos + F.words * 2 ^ o.final)) R.qs)
+        (extAt S 0 (lowOf F o s.cur.apos + F.words * 2 ^ o.final)) R.qs ∧ TiesOk (F := F) S R.ties ∧ ConstsOk S R.consts)
     (assertEq_spec hE3.inv hl1 (hx.mono hE03)) ?_).conseq (c' := Opened S o R s.cur.apos s.cur.sblocks zv x)
     ⟨fun ⟨h1, h2, h3⟩ => ⟨⟨h1, h2⟩, h3⟩, fun ⟨⟨h1, h2⟩, h3⟩ => ⟨h1, h2, h3⟩⟩ fun _ _ _ hq => hq
   rintro _ s4 hE4 ⟨c4, e4⟩
@@ -151,7 +205,8 @@ theorem openingWholeSteps_spec [OneBlock F] [TwoInBlock F] (o : Form) (R : Rest 
   have B9 : s9.cur.sblocks = s.cur.sblocks + 1 + o.folds.sum := by rw [b9, b8, B7]
   have A8 : s8.cur.apos = s.cur.apos + 64 * F.words + stagesWords F.words o.root o.folds + F.words * 2 ^ o.final := by rw [a8, A7]
   refine Spec.bind (c₂ := AllBitsOk S R.bits ∧ QueriesOk S ((List.range (2 ^ o.final)).map fun k =>
-      (extAt S 0 (lowOf F o s.cur.apos + F.words * k) : F.E)) (extAt S 0 (lowOf F o s.cur.apos + F.words * 2 ^ o.final)) R.qs)
+      (extAt S 0 (lowOf F o s.cur.apos + F.words * k) : F.E)) (extAt S 0 (lowOf F o s.cur.apos + F.words * 2 ^ o.final)) R.qs ∧
+      TiesOk (F := F) S R.ties ∧ ConstsOk S R.consts)
     ((assertEq_spec hE14.inv ((((hc'.mono hE11).mono hE12).mono hE13).mono hE14) hp).conseq
       (c' := RoundsEnd S o s.cur.apos s.cur.sblocks (startOf S R s.cur.sblocks) (weightOf S R s.cur.sblocks zv))
       (by rw [hc5, A2, B2, A9, B9, A7, hzl]; exact Iff.rfl) fun _ _ _ hq => hq) ?_
@@ -171,7 +226,11 @@ theorem openingWholeSteps_spec [OneBlock F] [TwoInBlock F] (o : Form) (R : Rest 
   have hh18 : Holds S s18 high (extAt S 0 (s.cur.apos + 64 * F.words + stagesWords F.words o.root o.folds + F.words * 2 ^ o.final)) := by
     rw [← A8]
     exact hE918 hhigh
-  exact (queriesSteps_spec R.qs s18 hE18.inv hcs18 hh18).conseq Iff.rfl fun _ _ _ _ => trivial
+  refine Spec.bind (queriesSteps_spec R.qs s18 hE18.inv hcs18 hh18) ?_
+  rintro _ s19 hE19 -
+  refine Spec.bind (tiesSteps_spec R.ties s19 hE19.inv) ?_
+  rintro _ s20 hE20 -
+  exact (constsSteps_spec R.consts s20 hE20.inv).conseq Iff.rfl fun _ _ _ _ => trivial
 
 /-- The steps for a claim of `n` coordinates that the exports stream has from word `at_` on, the point and then the value, from a position whose
 drawn blocks so far are `b`. -/
@@ -196,6 +255,6 @@ theorem openingWhole_accepts [OneBlock F] [TwoInBlock F] (o : Form) (R : Rest F)
   rw [hc] at this
   exact this
 
-#assert_std_axioms openingWholeSteps_spec openingWhole_accepts
+#assert_std_axioms tiesSteps_spec constsSteps_spec openingWholeSteps_spec openingWhole_accepts
 
 end PanZk.Zkvm.TransparentOpeningWhole
