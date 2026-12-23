@@ -2,7 +2,7 @@
 //! Who makes the next batch, in a network of many producers: [`samasika`] over the committee's locks.
 //!
 //! **A slot.** L1's clock counts the slots. In each, every producer draws in private against its stake. One slot in forty has a winner, and
-//! nobody knows who it is before the block is out. A winner proposes a batch with a [`Block`]: a header that says the whole chain in 320 bytes, a
+//! nobody knows who it is before the block is out. A winner proposes a batch with a [`Block`]: a header that says the whole chain in 352 bytes, a
 //! proof that it follows the one before and that the slot was won, and the producer's signature. A slot without a winner is a slot without a block.
 //! Nobody owes one, so a producer that is away has done nothing wrong.
 //!
@@ -13,8 +13,11 @@
 //!
 //! **Another history.** Whoever comes late, or was away, is told chains by others and has to choose ([`Chain::consider`]). Keys of an old committee
 //! and of producers that have left can sign any history they like, and a longer one than ours. What they cannot do is fill the slots right after they left the honest chain,
-//! where they had little stake: their minimum window density says so for good, and the denser chain is taken however long the other is. A chain that
-//! loses is not checked further. One that would win has its proofs checked first. What a node itself saw locked it never gives up.
+//! where they had little stake. So two chains that parted long ago are compared there and nowhere else: a header holds a digest of its chain's blocks at
+//! the sub-window boundaries, the headers on both sides of the fork open it ([`Chain::fork_cert`]), and the chain with more blocks in the window after
+//! the fork is taken, however long the other is and whatever either was before (Lean `better_long_iff`). A stretch without blocks that both chains have
+//! costs neither. A chain that loses is not checked further. One that would win has its proofs checked first. What a node itself saw locked it never
+//! gives up.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -27,7 +30,9 @@ use panzk_zkvm::sem_vm::SemVmZkProof;
 use panzk_zkvm::solana_squared::Digest;
 use panzk_zkvm::solana_squared::blind_seq::BlindBatch;
 use panzk_zkvm::solana_squared::operator::signed_by;
-use panzk_zkvm::solana_squared::samasika::{self, Header, SSQ, SlotProof, StakeTable, Summary, Tip, VrfPublicKey, VrfSecretKey, Win, better_chain, canonical_tip, draw};
+use panzk_zkvm::solana_squared::samasika::{
+    self, ForkCert, Header, Record, SSQ, SlotProof, StakeTable, Summary, Tip, VrfPublicKey, VrfSecretKey, Win, better_chain, better_with, canonical_tip, draw, short_range,
+};
 use panzk_zkvm::solana_squared::step::{Root, short, wide};
 use serde::{Deserialize, Serialize};
 
@@ -602,8 +607,17 @@ impl Chain {
         if parent.summary.global_slot > now {
             return Err("a chain from the future".into());
         }
-        if first.seq < self.next_seq() && !better_chain(&SSQ, now, &Tip::from(parent), &Tip::from(self.tip())) {
-            return Ok(Verdict::Worse);
+        if first.seq < self.next_seq() {
+            let (theirs, ours) = (Tip::from(parent), Tip::from(self.tip()));
+            // Two that parted lately by length. Two that parted long ago by their blocks in the window after the fork, which the headers of both show.
+            let better = if short_range(&SSQ, now, &theirs, &ours) {
+                better_chain(&SSQ, now, &theirs, &ours)
+            } else {
+                better_with(&SSQ, now, &theirs, &ours, &self.fork_cert(first.seq, new)?.swap())
+            };
+            if !better {
+                return Ok(Verdict::Worse);
+            }
         }
         if first.seq < self.seen {
             return Err(format!("another chain, against the lock this node saw at {}", first.seq));
@@ -619,6 +633,43 @@ impl Chain {
             self.blocks.push(b.clone());
         }
         Ok(Verdict::Taken)
+    }
+
+    /// The records the blocks add after the header `parent` (Lean `recordsFrom`): the header before each block that is in a later sub-window.
+    fn records<'a>(parent: &'a Header, blocks: impl IntoIterator<Item = &'a Block>) -> Vec<Record> {
+        let (mut at, mut out) = (parent, vec![]);
+        for b in blocks {
+            if at.summary.passes(&SSQ, b.slot()) {
+                out.push(at.summary.record(at.root()));
+            }
+            at = &b.header;
+        }
+        out
+    }
+
+    /// What shows where this chain and `new` part, `new` going on from this chain's block before number `seq` (Lean `ForkCert`, this chain's records on
+    /// the left): the last records both have, with the digest of the ones before them, and each chain's records after those. A node has them in the
+    /// headers it kept, 48 bytes of each that begins a sub-window. One that began at a later block ([`Self::anchor`]) and has no such header before the
+    /// fork cannot show a shared record: it is told it by a node that kept its headers.
+    pub fn fork_cert(&self, seq: u64, new: &[Block]) -> Result<ForkCert, String> {
+        let parent = self.header_before(seq)?;
+        let own = self.blocks.get((seq - self.first) as usize..).unwrap_or_default();
+        let (left, right) = (Self::records(parent, own), Self::records(parent, new));
+        // The block before `seq` is recorded by both chains when the next block of each begins a sub-window: what they share goes first.
+        let same = left.iter().zip(&right).take_while(|(x, y)| x == y).count();
+        let (mut before, mut shared) = (parent.summary.boundaries, left[..same].to_vec());
+        // The last block before `seq` that is in a later sub-window than its parent: that parent's record is the last one before those.
+        for k in (self.first..seq).rev() {
+            let (Some(b), Ok(p)) = (self.block(k), self.header_before(k)) else { break };
+            if p.summary.passes(&SSQ, b.slot()) {
+                (before, shared) = (p.summary.boundaries, [vec![p.summary.record(p.root())], shared].concat());
+                break;
+            }
+        }
+        if shared.is_empty() && before != [0; 4] {
+            return Err("no boundary record of this node's before the fork".into());
+        }
+        Ok(ForkCert { before, shared, left: left[same..].to_vec(), right: right[same..].to_vec() })
     }
 
     /// A block after this chain's tip whose slot nobody has shown to be won: what a test makes a history of.

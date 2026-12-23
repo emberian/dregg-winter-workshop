@@ -696,6 +696,86 @@ fn a_longer_chain_that_was_sparse_is_not_taken() {
     assert_eq!((late.next_seq(), late.tip().root()), (from as u64 + 2, ours.blocks()[from + 1].header.root()));
 }
 
+/// The honest chain had an outage once: twelve sub-windows without a block, so its minimum window density is 0 for ever. Much later somebody with old
+/// keys leaves it, makes hardly a block for a while and then one in every 500 slots, until their chain is longer. By the summaries the two tie at 0
+/// and the longer one wins. By the blocks in the window after the fork the honest chain wins: what both chains have before the fork costs neither.
+#[test]
+fn an_old_outage_does_not_give_the_chain_to_a_later_fork() {
+    use panzk_zkvm::solana_squared::samasika::{Tip, better_chain, better_with, short_range};
+    use solana_squared_node::core::{Chain, ProducerEntry, ProducersConfig, Verdict, vrf_pubkey_hex};
+    let keys: Vec<SigningKey> = (1..=3).map(|n| SigningKey::from_bytes(&[n; 32])).collect();
+    let entry = |k: &SigningKey, stake| ProducerEntry { ed25519_pubkey_hex: hex::encode(address(k)), vrf_pubkey_hex: vrf_pubkey_hex(&vrf_secret(k)), stake, endpoint: String::new() };
+    let of = ProducersConfig { seed_hex: "05".repeat(32), list: vec![entry(&keys[0], 80), entry(&keys[1], 15), entry(&keys[2], 5)] };
+    let dir = tempfile::tempdir().unwrap();
+    let open = |name: &str| {
+        let mut c = Chain::open(&of, [7; 32], dsig_binfield::BinZkProfile::Everyday80, dir.path().join(name)).unwrap();
+        c.set_clock(0, 1);
+        c.stakes_at(1, of.stakes().unwrap());
+        c
+    };
+    let (sub, now) = (SSQ.sub_window_slots, SSQ.slots_per_epoch + 12 * SSQ.sub_window_slots);
+    // `c` with a block of `by` at every `every`-th slot from `from` up to `to`.
+    let grow = |c: &mut Chain, by: &SigningKey, from: u64, to: u64, every: u64| {
+        for slot in (from..to).step_by(every as usize) {
+            let b = c.unproved(by, slot, [slot, 9, 9, 9], [slot as u8; 50]).unwrap();
+            c.lock(b).unwrap();
+        }
+    };
+    // The outage is sub-windows 21 to 32. The fork leaves at sub-window 34.
+    let mut shared = open("shared");
+    grow(&mut shared, &keys[0], 2_000, 21 * sub, 2_000);
+    grow(&mut shared, &keys[0], 33 * sub, 34 * sub, 2_000);
+    let from = |name: &str| {
+        let mut c = open(name);
+        shared.blocks().iter().for_each(|b| c.lock(b.clone()).unwrap());
+        c
+    };
+    let mut ours = from("honest");
+    grow(&mut ours, &keys[0], 34 * sub, now, 2_000);
+    let mut fork = from("old keys");
+    grow(&mut fork, &keys[2], 34 * sub + 1, 56 * sub, 8_000);
+    grow(&mut fork, &keys[2], 56 * sub, now, 500);
+    let (a, b) = (Tip::from(ours.tip()), Tip::from(fork.tip()));
+    assert_eq!((a.summary.density_at(&SSQ, now), b.summary.density_at(&SSQ, now)), (0, 0));
+    assert!(b.summary.chain_length > a.summary.chain_length && !short_range(&SSQ, now, &a, &b));
+    assert!(better_chain(&SSQ, now, &b, &a), "from the summaries alone the fork is taken");
+
+    // A node that has the honest chain by hearsay is told the fork: the headers of both show where they part, and it keeps its own.
+    let mut node = open("node");
+    ours.blocks().iter().for_each(|b| node.told(b.clone()).unwrap());
+    let parted = shared.blocks().len();
+    let c = node.fork_cert(parted as u64, &fork.blocks()[parted..]).unwrap();
+    let (start, end) = c.window(&SSQ, &a, &b);
+    let (left, right) = c.counts(&SSQ, &a, &b);
+    println!("fork in sub-window {}, compared on slots {start} to {end}: {left} blocks against {right}; {} and {} records after {} shared", c.fork_at(&SSQ, &a, &b), c.left.len(), c.right.len(), c.shared.len());
+    assert!(c.check(&a, &b), "{:?} {:?} {:?}", c.shared, c.left.first(), c.right.first());
+    assert_eq!((c.fork_at(&SSQ, &a, &b), start, end), (34, 40 * sub as u128, 55 * sub as u128));
+    // The same from the chains' whole records, as a node that kept every header has them.
+    let whole = |c: &Chain| {
+        let mut at = Chain::open(&of, [7; 32], dsig_binfield::BinZkProfile::Everyday80, dir.path().join("none")).unwrap().tip().clone();
+        let mut records = vec![];
+        for b in c.blocks() {
+            if at.summary.passes(&SSQ, b.slot()) {
+                records.push(at.summary.record(at.root()));
+            }
+            at = b.header;
+        }
+        records
+    };
+    let all = panzk_zkvm::solana_squared::samasika::ForkCert::between(&whole(&ours), &whole(&fork));
+    assert!(all.check(&a, &b) && all.shared.len() > 2 && all.clone().short() == c.clone().short(), "from the headers at the fork, or from all of them: one short form");
+    assert_eq!((all.fork_at(&SSQ, &a, &b), all.counts(&SSQ, &a, &b)), (34, (left, right)));
+    let inside = |c: &Chain| c.blocks().iter().filter(|b| (start..end).contains(&(b.slot() as u128))).count() as u64;
+    assert_eq!((left, right), (inside(&ours), inside(&fork)));
+    assert!(left > right && better_with(&SSQ, now, &a, &b, &c) && !better_with(&SSQ, now, &b, &a, &c.swap()));
+    assert_eq!(node.consider(fork.blocks(), now), Ok(Verdict::Worse));
+    assert_eq!(node.tip().root(), ours.tip().root());
+    // The other way round, whoever was told the fork first would give it up for the honest chain, once that is proved.
+    let mut misled = open("misled");
+    fork.blocks().iter().for_each(|b| misled.told(b.clone()).unwrap());
+    assert_eq!(misled.consider(ours.blocks(), now), Err("a block without its proof".into()));
+}
+
 /// Packets are lost, late and doubled, and producers and members go down at any moment and come back with their logs. No producer makes two blocks in a slot,
 /// no number has two locks, and when the network is calm again everybody has one chain and one state.
 #[test]
