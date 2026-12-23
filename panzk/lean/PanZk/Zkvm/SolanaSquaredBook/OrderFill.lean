@@ -225,7 +225,7 @@ theorem records_agree {a b c : Desk'} (o : Opened a) (h : Then H Q N vault here 
   exact one_of (orders_kept o (all h')).once (record_stays h' hx) hy
 
 /-- The invoices that one order names are one. -/
-theorem names_one (nb : ¬ Broken H Q) {a : Asks} {i i' : Invoice} (n : Names H a i) (n' : Names H a i') (q : ChainIn H Q Dg.zero i.blocks)
+theorem one_invoice (nb : ¬ Broken H Q) {a : Asks} {i i' : Invoice} (n : Names H a i) (n' : Names H a i') (q : ChainIn H Q Dg.zero i.blocks)
     (q' : ChainIn H Q Dg.zero i'.blocks) : i = i' := by
   have e := chain_eq nb q q' (n.pin.trans n'.pin.symm)
   cases i; cases i'
@@ -264,7 +264,7 @@ theorem filled_as_invoiced {a d : Desk'} (o : Opened a) (h : Then H Q N vault he
   by_cases nb : Broken H Q
   · exact .inl nb
   · obtain ⟨_, _, i', y, n', q', _, _, e⟩ := filled_is_delivered o h m
-    obtain rfl := names_one nb n n' q q'
+    obtain rfl := one_invoice nb n n' q q'
     exact .inr ⟨y, n.amount ▸ e⟩
 
 /-- **One deposit fills one order.** -/
@@ -358,9 +358,9 @@ name, or a collision is shown. -/
   refine ⟨_, new, d, v', ⟨rfl, rfl, _, _, _, _, rfl⟩, n, h, m, r, ?_⟩
   by_cases nb : Broken H Q
   · exact .inl nb
-  · exact .inr fun n' => other (congrArg Invoice.back (names_one nb n n' hashed hashed')).symm
+  · exact .inr fun n' => other (congrArg Invoice.back (one_invoice nb n n' hashed hashed')).symm
 
-#assert_std_axioms order_vault deposits_stay record_stays orders_kept one_of records_agree names_one one_vaults_order filled_is_delivered
+#assert_std_axioms order_vault deposits_stay record_stays orders_kept one_of records_agree one_invoice one_vaults_order filled_is_delivered
   filled_as_invoiced fills_are_apart fill_and_reclaim expired_is_not_delivered solver_takes_nothing_back tooth_depositor_names_the_holder tooth_without_scope_check_cross_vault_fill_accepted
   tooth_without_invoice_pin_mismatched_deposit_accepted
 
