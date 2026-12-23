@@ -41,7 +41,7 @@ proximity bounds.
 |---|---|---|---|---|---|
 | Today's: binary, `GF(2^192)` | 55 to 77M | 61 to 84 | 194 to 300 KB | 0.4 to 2 s | ROM |
 | Today's, with products and their number cut (*estimate*) | 20 to 30M | the same: bytes set it | the same | the same | ROM |
-| **Prime field, one layer, saying "the binary check accepts"** (*estimate*; its runs and claim batch alone are measured: 1.8M units, 195 KB, see *A real batch*) | 3 to 5M | 55 and more | 195 KB and more | 67 s of one core for the steps of a batch, measured | ROM |
+| **Prime field, one layer, saying "the binary check accepts"** (*estimate*; its runs and claim batch alone are measured: 1.8M units, 195 KB, see *A real batch*) | 3 to 5M | 55 and more | 195 KB and more | 39 s of one core for the steps of a batch, measured | ROM |
 | The same, two layers, the inner one hashed with Poseidon2 (*estimate*) | 1 to 1.5M | 22 to 25 | 75 to 85 KB | more | ROM, and Poseidon2 as a hash |
 | Lattice opening (OuterLab71; Akita's figures) | over 100M | 20 and more to carry it, 80 and more to compute | 59 to 76 KB | seconds | Module-SIS |
 | Lattice fold a batch (PikkuFold) with a decider now and then | 2 to 3.4M a fold, and the batch's sum-checks | 3 to 5 for the fold | 11 to 17 KB for the fold | small | Module-SIS; the decider is not built |
@@ -134,13 +134,15 @@ program Lean writes for this circuit's commitment accepts it in LiteSVM.
 |---|---|
 | Units, one call with the limit raised | 1,804,878 |
 | Proof | 194,641 B, 55 uploads |
-| One core at 4.0 GHz, isolated (the machine's other cores at load 20) | 66.7 s |
-| Instructions, the circuit's tree among them | 790 G |
+| One core at 4.0 GHz, isolated, the machine quiet, with the prover of `9cea05489` and huge pages off | **39.2 s**, 525 G instructions |
+| The same with huge pages as the crate asks for them by default | 54.3 s: 13,945 stalls of the kernel's compaction |
+| The same core with the prover as it landed (`f07f43e4f`), the machine's other cores at load 20 | 66.7 s, 790 G instructions |
 | Memory | 33.3 GB |
 | 8 threads of a machine at load 17 (the same room as first compiled, 99,121 rows) | 17.6 s |
 | The circuit's own tree, once a room | 14 s of one core |
 
-Of the 66.7 s: the first code and its tree 33.5 s, the cells' check 11.8 s, the second code and its tree 11.6 s, the three other sum-checks 2.1 s. Of
+The three provers make the same bytes. Of the 39.2 s: the first code and its tree 22.3 s (transforms 12.7, rows' digests 5.6, tree 2.8), the second
+code and its tree 7.8 s, the cells' check 2.5 s, the three other sum-checks 1.9 s, the rows read and the later rounds 2.8 s. Of
 the units: the rows read in the five rounds 1,027,340, the weights of the rounds and the last comparison 343,927, the weights of the claim 113,949, the
 four sum-checks 192,678, the folds 79,984, the public rows and the table that is sent 47,178. The check is more than one transaction's, so the program runs it in two calls (`Verifier.twoCalls`; a plan says after which round's rows it is
 cut). The first call ends after the second round's rows and saves, in an account of the program's own, the heap, the first account's address and a
@@ -263,5 +265,5 @@ was not measured.
 4. **Fewer rows.** The table is the emitted steps. Each loop the on-chain machine has and the Lean emitter lacks (tables of `eq` by doubling, the
    rounds' interpolation, the links' runs) is rows to save, with its theorem; at the machine's count the steps of a room might fit `2^16` rows (*estimate*). A
    fixed cell that switches a row's own equation off would let a stream's row hold 27 words and save the copies.
-5. **The prover.** At `2^28` cells the plan in the tree is 67 s of one core. The dial below applies: the rates `2^-2`, `2^-4` took 47% of the time
+5. **The prover.** At `2^28` cells the plan in the tree is 39 s of one core, more than half of it the first code. The dial below applies: the rates `2^-2`, `2^-4` took 47% of the time
    of the plan's at 41% more units on the run.
