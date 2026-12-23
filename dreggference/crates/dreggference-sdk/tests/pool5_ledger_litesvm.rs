@@ -488,14 +488,14 @@ fn retained_ticket_reserves_room_and_releases_with_its_spend() {
         decimals: 6,
     };
     let spl = Some((&payee_tok, &tok_prog));
-    // The ordinary spend cannot run the ticket's statement.
-    refused(
-        &mut svm,
-        &[ix_spend_pool5_private(&program, &relayer.pubkey(), &verifier, &spend_stage, &pool_id, &payee_wallet, &args, spl)],
-        &relayer,
-        DreggError::AnonPoolUnprovenOpen as u32,
-        "ticket spend through 98",
-    );
+    // The ordinary spend may not use the room the tickets hold. With no ticket outstanding there is
+    // room, and it still cannot run the ticket's statement.
+    let ordinary = [ix_spend_pool5_private(&program, &relayer.pubkey(), &verifier, &spend_stage, &pool_id, &payee_wallet, &args, spl)];
+    refused(&mut svm, &ordinary, &relayer, DreggError::AnonPoolFull as u32, "ordinary spend into reserved room");
+    let mut no_tickets = svm.clone();
+    no_tickets.set_account(ledger, Account::default()).unwrap();
+    assert_eq!(tickets(&no_tickets), 0);
+    refused(&mut no_tickets, &ordinary, &relayer, DreggError::AnonPoolUnprovenOpen as u32, "ticket spend through 98");
     let digest = ticket_spend_job_digest(&program, &pool_id, &args1.nullifier, &effect, &stmt.statements_root());
     let release = with_job(
         ix_spend_pool5_ticket(&program, &relayer.pubkey(), &verifier, &spend_stage, &pool_id, &payee_wallet, &args, &[], spl, &args1.nullifier, &operator.pubkey()),
