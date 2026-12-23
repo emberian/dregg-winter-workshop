@@ -74,6 +74,10 @@ def ixd : E := at_ dataAt
 def ixl : E := at_ lenAt
 def pid : E := at_ idAt
 
+/-- The most bytes of an account or of an instruction's data that the walk goes over: more than the runtime ever hands over. So its pointers stay in the input, whatever the input is
+(`Walk.walked`). -/
+def maxLen : Nat := 2 ^ 24
+
 /-- Walk the input. An account given before is one byte that says which, and seven more. -/
 def accounts : Stm := .all [
   must 1 (le (w8 (lit input)) (lit maxAccounts)),
@@ -83,12 +87,13 @@ def accounts : Stm := .all [
       .unless (eq (at_ walkT) 0xff) <| .all [
         must 2 (lt (at_ walkT) (at_ walkI)),
         put walkA (w8 (lit table + .bin .lsh (at_ walkT) 3))],
-      .unless (ne (at_ walkT) 0xff) <|
-        put walkN (.bin .and (w8 (at_ walkP) aLen + lit (aData + growth + 7)) (.lit (0 - 8)) + 8),
+      .unless (ne (at_ walkT) 0xff) <| .all [
+        must 3 (le (w8 (at_ walkP) aLen) (lit maxLen)),
+        put walkN (.bin .lsh (.bin .rsh (w8 (at_ walkP) aLen + lit (aData + growth + 15)) 3) 3)],
       .st .b8 (lit table + .bin .lsh (at_ walkI) 3) 0 (at_ walkA),
       put walkP (at_ walkP + at_ walkN), put walkI (at_ walkI + 1)])
     (lt (at_ walkI) (at_ countAt)),
-  put lenAt (w8 (at_ walkP)), put dataAt (at_ walkP + 8), put idAt (at_ walkP + 8 + at_ lenAt)]
+  must 3 (le (w8 (at_ walkP)) (lit maxLen)), put lenAt (w8 (at_ walkP)), put dataAt (at_ walkP + 8), put idAt (at_ walkP + 8 + at_ lenAt)]
 
 /-! ## Hashes -/
 
