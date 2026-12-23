@@ -35,9 +35,10 @@
 #   cap:        expected peak memory in GiB; with EMIT_WRAP set, each run is wrapped by it with
 #               {cap} replaced, e.g. EMIT_WRAP='env SWARM_MEM_MAX={cap}G swarm-build' on hbox, or
 #               EMIT_WRAP='/path/to/memcap {cap}' on the Mac.
-#   after:      comma-separated job names that must finish first ('-' for none). A cmd job also
-#               waits for every lean job that does not itself come after a cmd job: it may compile
-#               crates that include any emitted file, and a fresh clone has none until then.
+#   after:      comma-separated job names that must finish first ('-' for none). A cmd job
+#               whose dir is not a Lake project also waits for every lean job that does not itself
+#               come after a cmd job: it may compile crates that include any emitted file, and a
+#               fresh clone has none until then.
 #
 # Idempotent: a rerun installs nothing when the sources did not change. Outputs ending in .gz are
 # compared by their decompressed bytes (gzip programs differ in the stream they write). Emitters stay the authority on content; a pinned
@@ -220,7 +221,7 @@ after_cmd() { # index
   done
   return 1
 }
-FIRST=()    # the lean jobs every cmd job waits for
+FIRST=()    # the lean jobs a cmd job outside the Lake projects waits for
 for i in "${!N[@]}"; do
   if [ "${K[$i]}" = lean ] && ! after_cmd "$i"; then FIRST+=("$i"); fi
 done
@@ -253,7 +254,7 @@ while :; do
         done
       done
     fi
-    if [ "${K[$i]}" = cmd ]; then
+    if [ "${K[$i]}" = cmd ] && ! compgen -G "$REPO/${D[$i]}/lakefile.*" > /dev/null; then
       for j in "${FIRST[@]}"; do case ${STATE[$j]} in wait|run) ready=0; break ;; esac; done
     fi
     if [ "${K[$i]}" = lean ]; then
