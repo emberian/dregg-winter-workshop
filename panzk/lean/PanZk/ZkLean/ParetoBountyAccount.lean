@@ -17,7 +17,8 @@ A `Contract` has a circuit in force, the count of lamports it has released, a pr
 * `books`: the principal changes by what was funded and what was paid, never by a prize; the bounty by what was funded and the
   prizes. `principal_conservation_under_any_ratchet_sequence` is the case of improvements alone;
 * `keeps_floor`: a circuit admitted for a floor (`VaultAdmits`) stays admitted, and the updates accepted are those of the first
-  circuit. So one floor proof, about the first circuit, does for all that follow;
+  circuit. So one floor proof, about the first circuit, does for all that follow, and each is a verifier admitted for the
+  treasury's identity (`AgileVerifier.vault_admits_agile`);
 * `exit_live`: while the principal covers the cap the owner has a payment of a lamport or more, whoever improved the circuit;
 * `prizes_bounded`: the prizes are at most `reward` for each row by which the circuit is cheaper at the end. Going there in more
   steps earns nothing more, and `no_bounce`: no circuit is in force again once it was improved on;

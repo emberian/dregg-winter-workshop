@@ -18,7 +18,8 @@ circuit costs: one with ten times the rows is as admissible. The public statemen
 
 `ratchet_chain_preserves_floor_and_drops_cost`: through any number of such upgrades a circuit admitted for a floor stays
 admitted, accepts exactly the updates of the first one, never evaluates more gates or reads more wires, and costs at least one
-row less for each upgrade. So there are at most `cost b₀` of them (`chain_length`).
+row less for each upgrade. So there are at most `cost b₀` of them (`chain_length`). An admitted circuit is a verifier admitted for the
+treasury's identity (`AgileVerifier.vault_admits_agile`), and its successor is one for every identity it was (`AgileVerifier.same_admits_agile`).
 
 * `steps_ratchets`: a fixed amount paid in `k ≥ 2` rows becomes one row (`payVk u s k` to `payVk u (s * k) 1`); `fold_ratchets`: or
   any fewer rows. `pay_admitted`: the circuit with `k` rows is admitted for the floor of what it pays.

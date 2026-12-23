@@ -40,6 +40,8 @@ the provers of this repository load.
 The proofs stay private when exported: every lemma of the namespaces `Proofs` is bound by a `let` inside
 the proof term. As in `VkRefinement`, everything exported applies recursors directly.
 `PanZk.Zkvm.SolanaSquaredVault` is what an admitted circuit means for an account of SolanaSquared.
+An admitted circuit is a verifier admitted for the treasury's identity, a cell with one meter capped at
+`unit * count` (`AgileVerifier.vault_admits_agile`).
 -/
 
 namespace PanZk.ZkLean.VaultFloor

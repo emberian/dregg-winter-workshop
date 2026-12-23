@@ -15,6 +15,7 @@ What a run *shows* leaves out how it was reached: a circuit's private words, a r
 same as itself.
 
 * `vault`: the circuits of `VaultFloor`, where `ParetoRatchetFloor.Ratchets` is a statement of the `.zolean` kernel (`ratchets_vault`).
+  An admitted one is a verifier admitted for the treasury's identity (`AgileVerifier.vault_admits_agile`).
 * `slab`: word circuits. A run is public words for which there is a witness. `driven_ratchet`: the circuit
   `Dsig.Compiler.WRegion.Loop.compileBest` finds is a ratchet from the one without driving whenever it has fewer rows.
 * `sem`: regions of the VM (`SemSrc`). A run is a heap, a sponge, inputs and the word returned, for some fuel that suffices. Steps are
