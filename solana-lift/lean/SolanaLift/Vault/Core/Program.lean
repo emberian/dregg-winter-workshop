@@ -136,15 +136,16 @@ def fresh : Act := four fun k => putH k (n 0)
 
 Accounts: the vault, which signs; the clock. Data: 0; the root, the ledger's name, the checking program, the circuit's name; the window, the lease, the slots past
 it, the least deposit. -/
-def openF : Act := .all <|
-  let args := 21
-  [shape 2 args, mine args V vaultWords, isClock A1, .need .eq (.imm .and (w V) 0xffff) (n 0x01ff), same (w (v 0)) (n 0)] ++
-  (List.range 3).map (fun k => .seq (.need .ne (x (18 + k)) (n 0)) (.need .le (x (18 + k)) (n (2 ^ 26)))) ++
-  [.need .ne (x 21) (n 0), .need .le (x 21) (n (2 ^ 60)),
-    putW (v 0) (n tagVault), putW (v 1) (n 0), putW (v 2) (w (lamports V)), putW (v 3) (n 0)] ++
-  (List.range 16).map (fun k => putW (v (4 + k)) (x (2 + k))) ++
-  (List.range 3).map (fun k => putW (v (20 + k)) (x (18 + k))) ++
-  [putW (v 23) (w (dat A1))] ++ (List.range 9).map (fun k => putW (v (24 + k)) (n 0)) ++ [putW (v 33) (x 21)]
+def openChecks : List Act :=
+  [shape 2 21, mine 21 V vaultWords, isClock A1, .need .eq (.imm .and (w V) 0xffff) (n 0x01ff), same (w (v 0)) (n 0),
+    .need .ne (x 18) (n 0), .need .le (x 18) (n (2 ^ 26)), .need .ne (x 19) (n 0), .need .le (x 19) (n (2 ^ 26)), .need .ne (x 20) (n 0), .need .le (x 20) (n (2 ^ 26)),
+    .need .ne (x 21) (n 0), .need .le (x 21) (n (2 ^ 60))]
+def openNames : List Act :=
+  [four fun k => putW (v (4 + k)) (x (2 + k)), four fun k => putW (v (8 + k)) (x (6 + k)), four fun k => putW (v (12 + k)) (x (10 + k)), four fun k => putW (v (16 + k)) (x (14 + k))]
+def openNumbers : List Act :=
+  [putW (v 0) (n tagVault), putW (v 1) (n 0), putW (v 2) (w (lamports V)), putW (v 3) (n 0), putW (v 20) (x 18), putW (v 21) (x 19), putW (v 22) (x 20), putW (v 23) (w (dat A1)),
+    four fun k => putW (v (24 + k)) (n 0), four fun k => putW (v (28 + k)) (n 0), putW (v 32) (n 0), putW (v 33) (x 21)]
+def openF : Act := .all (openChecks ++ (openNames ++ openNumbers))
 
 /-- Entry `e` of the queue: its address. -/
 def entryAt (e : Ex) : Ex := plus (n (inputBase + 8 * v 64)) (.imm .lsh (.imm .and e 127) 7)
@@ -231,14 +232,14 @@ def pay (a : Nat) (e : Ex) (i : Nat) : Act := .all
   [.need .le e (w (v 3)), bump (lamports a) e, putW (lamports V) (minus (w (lamports V)) e), putW (v 3) (minus (w (v 3)) e), bump (v i) e]
 
 /-- An exit. Accounts: the vault, the record, whom it is for. Data: 3; its number. -/
-def claimF : Act := .all <|
-  let args := 2
-  let to := A1 + room recordWords
-  let r := fun k => w (dat A1 + k)
-  [shape 3 args, mine args V vaultWords, same (w (v 0)) (n tagVault), mine args A1 recordWords, same (r 0) (n tagRecord), sameW (dat A1 + 1) (key V),
-    .need .lt (x 2) (r 6), .set 7 (plus (n (inputBase + 8 * (dat A1 + 16))) (.imm .lsh (x 2) 6)), same (e7 5) (n 1),
-    four fun k => same (e7 k) (w (key to + k)),
-    put7 5 (n 0), putW (dat A1 + 7) (minus (r 7) (n 1)), pay to (e7 4) 30]
+def claimChecks : List Act :=
+  [shape 3 2, mine 2 V vaultWords, same (w (v 0)) (n tagVault), mine 2 A1 recordWords, same (w (dat A1)) (n tagRecord), sameW (dat A1 + 1) (key V),
+    .need .lt (x 2) (w (dat A1 + 6)), .need .le (w (dat A1 + 6)) (n exitsMost)]
+def claimPays : List Act :=
+  [.set 7 (plus (n (inputBase + 8 * (dat A1 + 16))) (.imm .lsh (x 2) 6)), same (e7 5) (n 1),
+    four fun k => same (e7 k) (w (key (A1 + room recordWords) + k)),
+    put7 5 (n 0), putW (dat A1 + 7) (minus (w (dat A1 + 7)) (n 1)), pay (A1 + room recordWords) (e7 4) 30]
+def claimF : Act := .all (claimChecks ++ claimPays)
 
 /-- The end. Accounts: the vault, the clock, a new node, which is before every place. Data: 4. -/
 def freezeF : Act := .all <|
