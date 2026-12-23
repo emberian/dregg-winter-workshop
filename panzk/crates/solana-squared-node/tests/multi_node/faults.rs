@@ -263,9 +263,10 @@ fn a_committee_that_shrinks_stops_and_its_users_leave() {
     let (n, wire, hers) = (&c.n, wire.unwrap(), c.hers);
     let counter = Keypair::new_from_array([0xC1; 32]);
     let (k, bob) = (counter.pubkey(), user(61));
+    let his_account = account_of(&bob);
     c.make(&counter);
     n.open_account(&bob);
-    n.deposit(&addr(&bob), 4_000_000);
+    n.deposit(&address_of(&his_account), 4_000_000);
     n.deposit(&hers, 100_000);
     c.leave(k);
     n.still();
@@ -278,17 +279,17 @@ fn a_committee_that_shrinks_stops_and_its_users_leave() {
 
     n.of.kill("committee-2").unwrap();
     let before = n.see();
-    n.l1.deposit(2_000_000, &solana_key(&addr(&bob)), None).unwrap();
+    n.l1.deposit(2_000_000, &wide(&his_account), None).unwrap();
     std::thread::sleep(Duration::from_secs(6));
     let stopped = n.see();
     assert_eq!((stopped.seq, &stopped.state, stopped.inbox), (before.seq, &before.state, before.inbox), "two members settle nothing");
     assert_eq!((stopped.bonded, stopped.frozen), (before.bonded, false));
-    assert_eq!(n.shown(&key_of(&addr(&bob))).lamports, 4_000_000, "and what was certified is still shown");
+    assert_eq!(n.shown(&his_account).lamports, 4_000_000, "and what was certified is still shown");
     let (ok, said) = n.tool(&["status", "--manifest", &n.file("network.toml")]);
     assert!(!ok && said.contains("2 of 7 nodes are not ready"), "{said}");
     n.of.start("committee-2").unwrap();
     n.still();
-    assert_eq!(n.shown(&key_of(&addr(&bob))).lamports, 6_000_000);
+    assert_eq!(n.shown(&his_account).lamports, 6_000_000);
     println!("two stop, and go on when a third is back");
 
     // The next batch is certified, and L1 never has it.
@@ -304,7 +305,7 @@ fn a_committee_that_shrinks_stops_and_its_users_leave() {
     let s = n.see();
     assert_eq!(s.seq, seq);
     let index = s.deposits_total_count;
-    n.l1.deposit(1_500_000, &solana_key(&addr(&bob)), Some(addr(&user(68)))).unwrap();
+    n.l1.deposit(1_500_000, &wide(&his_account), Some(addr(&user(68)))).unwrap();
     assert!(!n.tool(&["wind-out", "--manifest", &n.file("network.toml"), "--payer-key", &n.file("keys/payer.key")]).0, "not before its time");
     // Whoever is left and starts again has what was published before.
     for p in ["light-client", "committee-0"] {
@@ -332,7 +333,7 @@ fn a_committee_that_shrinks_stops_and_its_users_leave() {
         solana_squared_node::config::write_secret_0600(&path, &k.to_bytes()).unwrap();
         path.to_string_lossy().into_owned()
     };
-    let (was, bobs, to) = (n.balances(&[home, named]), Pubkey::new_from_array(addr(&bob)).to_string(), Pubkey::new_from_array(home).to_string());
+    let (was, bobs, to) = (n.balances(&[home, named]), Pubkey::new_from_array(address_of(&his_account)).to_string(), Pubkey::new_from_array(home).to_string());
     let network = [n.file("network.toml"), n.file("keys/payer.key")];
     let thief = holds(&user(200));
     let (ok, _) = n.tool(&["escape", "--manifest", &network[0], "--payer-key", &network[1], "--address", &bobs, "--to", &to, "--signer-key", &thief]);
@@ -377,7 +378,7 @@ fn what_is_bent_is_refused_and_only_who_signed_it_pays() {
 
     // The provers are gone, and somebody else asks for the work.
     ["prover-0", "prover-1"].iter().for_each(|p| n.of.kill(p).unwrap());
-    n.l1.deposit(9_000_000, &solana_key(&addr(&alice)), None).unwrap();
+    n.l1.deposit(9_000_000, &wide(&account_of(&alice)), None).unwrap();
     let me = PeerId::Prover(7);
     let job = until("a job", || match &peer(&n.sequencer, me, &WireMsg::PollProverJob { prover_id: 7 }).unwrap()[..] {
         [WireMsg::ProverJobAssigned { job: Some(j) }] => Some(j.clone()),
@@ -395,7 +396,7 @@ fn what_is_bent_is_refused_and_only_who_signed_it_pays() {
     assert_eq!(n.see().seq, *seq, "nothing settled by those");
     ["prover-0", "prover-1"].iter().for_each(|p| n.of.start(p).unwrap());
     n.still();
-    assert_eq!(n.shown(&key_of(&addr(&alice))).lamports, 9_000_000);
+    assert_eq!(n.shown(&account_of(&alice)).lamports, 9_000_000);
 
     // The operator's program: what a batch pays is claimed by whoever asks for it.
     let (salt, was) = (n.salt(), n.balances(&[home]));

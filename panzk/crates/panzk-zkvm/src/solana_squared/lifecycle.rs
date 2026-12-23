@@ -5,9 +5,9 @@
 //!
 //! * **By its committee.** An instance of the kernel ([`super::batch`]) takes lamports in from L1, moves them between Solana
 //!   accounts by the System program's rule, and keeps a wallet of three ML-DSA-65 devices whose signatures one proof a batch
-//!   stands for. A child of it is a step ledger, whose batch is one proof to its parent. In the child a gate holds 1,000 SOL and
-//!   releases 2 of them on a receipt of all 24 layers of Qwen3.5-0.8B. The receipt is the recorded one of
-//!   `dreggference-qwen-verify`: it is checked here and was made elsewhere, for the addresses the gate and its ledger have.
+//!   stands for. A child of it is a step ledger, whose batch is one proof to its parent. In the child a gate under a language model holds
+//!   1,000 SOL and releases 2 of them on a verdict its operator posted, once the time to refute it has passed, with 10 SOL of the operator's behind it. (A
+//!   receipt of the model names the ledger it is for, and a child's name is of its account, so the recorded one is for another: `solana_squared_qwen24l_gate` checks it.)
 //! * **By its proof.** L1 checks the proof of a step ledger's batch itself, call by call, and the committee's signatures alone
 //!   would not settle it.
 
@@ -16,7 +16,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use dreggference_qwen_verify::WeightModelRoot24L;
-use dreggference_qwen_verify::claim::{Screen, evm_address, uint};
+use dreggference_qwen_verify::claim::{Ruling, Screen, evm_address};
 use dsig_binfield::BinZkProfile;
 use dsig_solana_wire::keccak::HostKeccak256;
 use dsig_solana_wire::semvm::settle;
@@ -27,7 +27,7 @@ use super::batch::{LightProof, Node, Proposer, Settled, light_verify, publish};
 use super::devnet::Devnet;
 use super::evidence::{home, Address, BRIDGE_PROGRAM, Chain, Exit, Instruction, Proof, StepChain, StepProof, VkDesc, World, deposit_data, exit_data, message};
 use super::pq_wallet::{Aggregate, Keyset, WALLET_CTX, strip};
-use super::qwen_gate::{Config, Gate, GateKey, GateLeg, Move, OPTIMISTIC, Opening, Place, VALIDITY_PROOF, signer};
+use super::qwen_gate::{Config, Gate, GateKey, GateLeg, Move, OPTIMISTIC, Opening, Place, VALIDITY_PROOF, address_of, signer};
 use super::step::claims::{ClaimBundle, key_of, vk_of};
 use super::step::l1::{self as l1_proof, Opening1, ROOMS};
 use super::step::settle::header_of;
@@ -109,11 +109,7 @@ fn send(
 
 // --- The child: a gate under a language model ---
 
-/// The names the recorded receipt was made for: the child's, and its gate's address, where the child's ledger begins with it.
-fn child_name() -> Address {
-    uint(11_155_111)
-}
-
+/// The gate's address, where the child's ledger begins with it.
 fn gate_address() -> Address {
     evm_address(&[0x5e; 20])
 }
@@ -125,13 +121,17 @@ fn payee() -> Address {
 const FUNDER: Address = [0x46; 32];
 const BROUGHT: u64 = 4_000 * SOL;
 const RELEASED: u64 = 2 * SOL;
+/// Slots a posted verdict waits to be refuted.
+const WINDOW: u64 = 4;
 
 struct GateRun<'a> {
     world: &'a World,
     b: Batch,
     key: GateKey,
     gate: Gate,
+    at: Place,
     owner: &'a [Device],
+    operator: &'a [Device],
     funder: Keys,
     proofs: Vec<Proof>,
     salt: u64,
@@ -140,8 +140,7 @@ struct GateRun<'a> {
 impl GateRun<'_> {
     /// Make the move `m`: a transaction of the gate, and of the funder too when the move takes lamports in.
     fn go(&mut self, m: Move) -> Result<(), String> {
-        let at = Place { ledger: child_name(), gate: gate_address() };
-        let (after, flow) = self.gate.step(&self.key, &at, self.b.ledger().slot, &self.world.screens, &m)?;
+        let (after, flow) = self.gate.step(&self.key, &self.at, self.b.ledger().slot, &self.world.screens, &m)?;
         self.salt += 1;
         let (salt, key) = ([self.salt, 0, 0, 0], key_of(&gate_address()));
         let exits: Vec<Crossing> = flow.paid.iter().map(|(to, n)| Crossing::value(key_of(to), *n)).collect();
@@ -156,8 +155,9 @@ impl GateRun<'_> {
             legs.push(StepLeg { key: k, commitment: c, moves: n, auth: Auth::Signed(s) });
         }
         let usage = wide(&self.b.leg_digest(&tx, &gate.0, &gate.1, &gate.2).ok_or("no gate")?);
+        let devices = if let Move::Post { .. } = m { self.operator } else { self.owner };
         let approval = match signer(&self.key, &m) {
-            Some(_) => [2u8, 0].iter().map(|&i| Ok((i, self.owner[i as usize].sign(&usage)?))).collect::<Result<_, String>>()?,
+            Some(_) => [2u8, 0].iter().map(|&i| Ok((i, devices[i as usize].sign(&usage)?))).collect::<Result<_, String>>()?,
             None => Vec::new(),
         };
         legs.push(StepLeg { key: gate.0, commitment: gate.1, moves: gate.2, auth: Auth::Claimed });
@@ -218,8 +218,9 @@ fn by_committee(so: &[u8], root: &Path, out: &mut Out<'_>) -> Result<(), String>
     let programs = Programs { deployed: Vec::new(), token: SPL_TOKEN_PROGRAM_ID, reserved: Reserved::runtime(), rent: crate::sbpf_zk_exec::cpi::RENT };
     let id = solana_key(&Devnet::vault_address());
     let chain = w.add(Chain { id, assets: Default::default(), bridged: Default::default(), programs, profile: PROFILE });
-    let of = StepChain { id: solana_key(&child_name()), profile: PROFILE, solana: None, floors: None };
-    let step = VkDesc::Step(w.add_step(of));
+    // The child's key is of its code, its account's address is of the key, and its name is of the address.
+    let child_at = |id| StepChain { id, profile: PROFILE, solana: None, floors: None };
+    let step = VkDesc::Step(child_at([0; 50]).code(&w).ok_or("the child's code")?);
     let devices: Vec<Device> = (0x30..0x33).chain(0x40..0x49).map(Device::new).collect();
     let known: Vec<Digest> = devices.iter().map(|d| w.devices.add(&d.pk).ok_or("a device key")).collect::<Result<_, _>>()?;
     let keyset = |i: usize| Keyset { need: 2, devices: known[3 * i..3 * i + 3].to_vec() };
@@ -227,16 +228,18 @@ fn by_committee(so: &[u8], root: &Path, out: &mut Out<'_>) -> Result<(), String>
     let key = GateKey { owner: keyset(1), council: keyset(2), operator: keyset(3), lock: 6, review: 3, delay: 5 };
     let (model, policy) = w.screens.add(Screen::new(WeightModelRoot24L::from_bytes(&fixture("model_root.bin")?)?));
 
-    let mut node = Node::new(&w, chain, Vec::new())?;
     let funder = Keys::new([0x46; 32]);
     let gate = Gate::new(
-        Config { model, policy, classes: VALIDITY_PROOF | OPTIMISTIC, cap: 950 * SOL, audit_bps: 5_000, window: 4, grace: 10, activates_at: 0 },
+        Config { model, policy, classes: VALIDITY_PROOF | OPTIMISTIC, cap: 950 * SOL, audit_bps: 5_000, window: WINDOW, grace: 10, activates_at: 0 },
         vec![payee()],
     );
     let gated = account(&vk_of(&VkDesc::QwenGate(key.clone())), &short(&gate.commitment()));
     let mut kid = Ledger::genesis(vec![(key_of(&FUNDER), account(&funder.vk(), &[1, 0, 0, 0])), (key_of(&gate_address()), gated)], &[]).map_err(why)?;
     let made = |vk: &Digest, commitment: &Digest| -> Address { home(vk, None, commitment, 0)[..32].try_into().expect("32 bytes") };
     let (wallet, child) = (made(&pq.digest(), &[1; 50]), made(&step.digest(), &kid.commitment()));
+    let of = child_at(w.chains[&chain].child_id(&solana_key(&child)));
+    w.add_step(of);
+    let mut node = Node::new(&w, chain, Vec::new())?;
     let t = Instant::now();
     let mut l = Devnet::open(so, &node.state.commitment(), [0; 32])?;
     let units = l.deposit(5_000 * SOL, &address(&alice))?;
@@ -279,13 +282,15 @@ fn by_committee(so: &[u8], root: &Path, out: &mut Out<'_>) -> Result<(), String>
     let mut b = Batch::new(of.instance(), &kid);
     // Alice pays it in above, so she is who has it back.
     b.deposit_back(key_of(&FUNDER), BROUGHT, key_of(&address(&alice))).map_err(why)?;
-    let mut g = GateRun { world: &w, b, key, gate, owner: &devices[3..6], funder, proofs: Vec::new(), salt: 0 };
-    let receipt = fixture("ordinary.evidence")?;
-    let what = format!("L3 child: a gate of 1,000 SOL, 2 released on a {} B Qwen3.5 receipt", receipt.len());
-    out.time(&what, || {
+    let at = Place { ledger: address_of(&of.id)?, gate: gate_address() };
+    let mut g = GateRun { world: &w, b, key, gate, at, owner: &devices[3..6], operator: &devices[9..12], funder, proofs: Vec::new(), salt: 0 };
+    out.time("L3 child: a gate of 1,000 SOL, 2 released on a verdict with 10 SOL behind it", || {
         g.go(Move::Fund { amount: 1_000 * SOL })?;
+        g.go(Move::Bond { amount: 10 * SOL })?;
         g.go(Move::Queue { recipient: payee(), amount: RELEASED })?;
-        g.go(Move::Settle { ids: vec![1], evidence: receipt })
+        g.go(Move::Post { id: 1, ruling: Ruling::Clean })?;
+        (0..WINDOW).for_each(|_| g.b.tick());
+        g.go(Move::Mature { id: 1 })
     })?;
     let (b, proofs) = (g.b, g.proofs);
     let (z, after) = out.time("L3 batch proved", || b.prove(PROFILE, seed()?).map_err(why))?;
@@ -302,7 +307,7 @@ fn by_committee(so: &[u8], root: &Path, out: &mut Out<'_>) -> Result<(), String>
         };
         send(&mut p, &alice, 3, &[into, transfer(child, false, payee(), RELEASED)], |_, m| {
             let claims = ClaimBundle { proofs, pq: None };
-            let proof = Proof::Step(Box::new(StepProof { chain: of.digest(), message: m.to_vec(), called: Vec::new(), batch: z, claims }));
+            let proof = Proof::Step(Box::new(StepProof { chain: of.code(&w).ok_or("the child's code")?, message: m.to_vec(), called: Vec::new(), batch: z, claims }));
             Ok(vec![Leg { key: solana_key(&child), commitment: kid.commitment(), deltas: lamports((BROUGHT - RELEASED) as i64), proof }])
         })?;
         let leave = Instruction { program: BRIDGE_PROGRAM, accounts: vec![(address(&bob), true, true)], data: exit_data(SOL, &above) };

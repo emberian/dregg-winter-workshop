@@ -507,10 +507,11 @@ struct Nested {
 
 fn nested() -> Nested {
     let of = StepChain { id: solana_key(&[0xc0; 32]), profile: E80, solana: None, floors: None };
-    let child = StepChain { id: solana_key(&CHILD), profile: E80, solana: None, floors: None };
+    let child = StepChain { id: of.child_id(&solana_key(&CHILD)), profile: E80, solana: None, floors: None };
     let mut w = World::default();
     w.add_step(of);
-    let chain = w.add_step(child);
+    w.add_step(child);
+    let chain = child.code(&w).unwrap();
     let (inst, inner) = (of.instance(), child.instance());
 
     // The child: a user under one-time keys, and a vault of the private program that the user may withdraw from.

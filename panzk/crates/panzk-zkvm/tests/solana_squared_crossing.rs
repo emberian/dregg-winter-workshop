@@ -189,8 +189,8 @@ const INNER: Address = [0xCC; 32];
 fn nested() -> Nested {
     let mut world = World::default();
     let chain = chain();
-    let inner = Chain { id: solana_key(&INNER), ..chain.clone() };
     let above = StepChain { id: chain.id, profile: chain.profile, solana: Some(world.add(chain.clone())), floors: None };
+    let inner = Chain { id: above.child_id(&solana_key(&INNER)), ..chain.clone() };
     let below = StepChain { id: inner.id, profile: chain.profile, solana: Some(world.add(inner.clone())), floors: None };
     world.add_step(below);
     Nested { world, above, chain, below, inner }
@@ -215,7 +215,7 @@ impl Parent<'_> {
         let (key, mut legs, mut shown) = (at(&INNER), vec![], vec![]);
         if let Some((batch, claims, lamports)) = leg {
             legs.push(StepLeg { key, commitment: batch.post, moves: Moves::lamports(lamports), auth: Auth::Claimed });
-            shown.push(Proof::Step(Box::new(StepProof { chain: self.n.below.digest(), message: m.clone(), called: vec![key], batch, claims })));
+            shown.push(Proof::Step(Box::new(StepProof { chain: self.n.below.code(&self.n.world).unwrap(), message: m.clone(), called: vec![key], batch, claims })));
         }
         let before = message_accounts(&m)?.iter().filter_map(|k| self.images.get(k).cloned()).collect();
         let aside = Aside { marks: self.marks.clone(), brought: brought.iter().cloned().collect() };
@@ -270,7 +270,7 @@ fn an_account_goes_two_levels_down_and_comes_home() {
     let n = nested();
     let mark = |c: u64| marked(MARK, &COUNTER_PROGRAM, &counter(&hers, c).data);
     let mut inner = Ledger::genesis(vec![], &[]).unwrap();
-    let vk = vk_of(&VkDesc::Step(n.below.digest()));
+    let vk = vk_of(&VkDesc::Step(n.below.code(&n.world).unwrap()));
     let genesis = Ledger::genesis(vec![(at(&INNER), step::account(&vk, &inner.root()))], &[vk]).unwrap();
     let mut b = Batch::new(n.above.instance(), &genesis);
     b.deposit(at(&hers), 1_000_000).unwrap();
@@ -599,7 +599,7 @@ fn a_token_account_goes_two_levels_down() {
     let ((alice, hers), (_, his)) = (holder(1), holder(2));
     let n = nested();
     let mut inner = Ledger::genesis(vec![], &[]).unwrap();
-    let vk = vk_of(&VkDesc::Step(n.below.digest()));
+    let vk = vk_of(&VkDesc::Step(n.below.code(&n.world).unwrap()));
     let genesis = Ledger::genesis(vec![(at(&INNER), step::account(&vk, &inner.root()))], &[vk]).unwrap();
     let mut b = Batch::new(n.above.instance(), &genesis);
     let was = token_account(HERS, &hers, 100);
@@ -663,7 +663,7 @@ fn an_account_is_made_two_levels_down() {
     let (k, _) = place(&hers);
     let n = nested();
     let mut inner = Ledger::genesis(vec![], &[]).unwrap();
-    let vk = vk_of(&VkDesc::Step(n.below.digest()));
+    let vk = vk_of(&VkDesc::Step(n.below.code(&n.world).unwrap()));
     let genesis = Ledger::genesis(vec![(at(&INNER), step::account(&vk, &inner.root()))], &[vk]).unwrap();
     let mut b = Batch::new(n.above.instance(), &genesis);
     let empty = marked(MARK, &SYSTEM, &[]);

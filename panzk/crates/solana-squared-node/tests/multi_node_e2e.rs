@@ -27,7 +27,7 @@ use futures_util::StreamExt as _;
 use panzk_zkvm::sbpf_zk_exec::{SbpfVersion, insn};
 use panzk_zkvm::solana_squared::batch::Place;
 use panzk_zkvm::solana_squared::blind_seq::{self, Ballot, BlindBatch, Certificate, Committee, Phase, Reservation, SealedOrder, Vote};
-use panzk_zkvm::solana_squared::evidence::{BRIDGE_PROGRAM, Chain, Instruction, Proof, StepChain, VkDesc, message, release_data};
+use panzk_zkvm::solana_squared::evidence::{BRIDGE_PROGRAM, Chain, Instruction, Proof, StepChain, VkDesc, World, message, release_data};
 use panzk_zkvm::solana_squared::fission::{Ask, Order};
 use panzk_zkvm::solana_squared::operator::signed_by;
 use panzk_zkvm::solana_squared::private_l3::{self, App, Called, Data, Pays};
@@ -816,14 +816,16 @@ fn private_vault() -> App {
 fn a_private_child_settles(n: &Net, alice: &SigningKey) {
     let env = PoolEnv::of(n.m()).unwrap().expect("a pool");
     let a = account_of(alice);
-    let child = StepChain { id: [0xd3; 50], profile: n.chain.profile, solana: None, floors: None };
-    let inner = child.instance();
     let app = private_vault();
     let (keys, who, vault): (_, Root, Root) = (Keys::new([77; 32]), [0xa11ce, 0x5a17, 7, 8], [0x7a017, 0x5a18, 9, 10]);
     let mut data: Data = [0, 0, 0, 0, who[0], who[1], who[2], who[3]];
     let l3 = Ledger::genesis(vec![(who, step::account(&keys.vk(), &[0x5ec, 1, 2, 3])), (vault, private_l3::account(&app, &data))], &[]).unwrap();
-    let child_vk = vk_of(&VkDesc::PrivateStep(child.digest()));
+    // Its key is of its code, its account's address of the key, and its name of the address.
+    let child_at = |id| StepChain { id, profile: n.chain.profile, solana: None, floors: None };
+    let child_vk = vk_of(&VkDesc::PrivateStep(child_at([0; 50]).code(&World::default()).unwrap()));
     let child_key = home_of(&child_vk, None, &l3.root(), 0);
+    let child = child_at(n.chain.child_id(&wide(&child_key)));
+    let inner = child.instance();
     n.act(|_| MempoolAction::CreateAccount { vk: child_vk, commitment: l3.root(), number: 0, signer_pubkey_hex: None });
 
     let wire = |l: private_l3::PrivateLeg| {

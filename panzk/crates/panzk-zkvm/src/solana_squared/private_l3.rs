@@ -24,7 +24,7 @@ use dsig_field::rng::XofRng;
 use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit};
 use dsig_solana_wire::ledger_run::owed;
 
-use super::evidence::StepChain;
+use super::evidence::{StepChain, World};
 use super::fission::Book;
 use super::shielded_amm::{Buy, Opening, bytes};
 use super::step::claims::Claim;
@@ -201,7 +201,7 @@ impl Pays {
 /// The leg of a private child's account.
 #[derive(Clone, Debug)]
 pub struct PrivateLeg {
-    /// The child's configuration ([`StepChain::digest`]).
+    /// The child's [`StepChain::code`].
     pub chain: Digest,
     pub batch: HiddenBatch,
     pub calls: Vec<HiddenCall>,
@@ -462,7 +462,7 @@ fn call_seed(seed: &[u8; 32], i: usize) -> [u8; 32] {
 pub fn prove(
     of: &StepChain, batch: Batch, called: &[Called], deposits: Vec<Crossing>, pays: Vec<Pays>, nonce: u64, opening: Opening, seed: [u8; 32],
 ) -> Result<(PrivateLeg, Ledger), String> {
-    let (inst, chain) = (of.instance(), of.digest());
+    let (inst, chain) = (of.instance(), of.code(&World::default()).ok_or("a private child of Solana programs")?);
     let claims = batch.claims().to_vec();
     if claims.len() != called.len() {
         return Err(format!("{} calls for {} claims", called.len(), claims.len()));

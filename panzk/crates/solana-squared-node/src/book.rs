@@ -198,7 +198,7 @@ impl Env {
 
     /// A child ledger of private programs, by its account here.
     pub fn child_of(&self, account: &Root) -> StepChain {
-        StepChain { id: wide(account), profile: self.of.profile, solana: None, floors: None }
+        StepChain { id: self.of.child_id(&wide(account)), profile: self.of.profile, solana: None, floors: None }
     }
 
     /// Know what the proofs `of` claims name: a private child, and the floors of treasuries.
@@ -207,7 +207,7 @@ impl Env {
             match (c, p) {
                 (Claim::Leg { key, .. }, Proof::PrivateStep(leg)) => {
                     let child = self.child_of(key);
-                    if child.digest() == leg.chain {
+                    if child.code(&self.world) == Some(leg.chain) {
                         self.world.add_step(child);
                     }
                 }

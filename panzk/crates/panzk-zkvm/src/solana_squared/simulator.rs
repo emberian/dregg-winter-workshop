@@ -192,9 +192,10 @@ impl Rerunning<'_> {
     }
 
     fn child(&self, vk: &Digest, st: &LegStatement, message: &[u8], b: &Actions) -> Option<()> {
-        let (id, child) = self.world.chains.iter().find(|c| VkDesc::Instance(*c.0).digest() == *vk)?;
+        let id = self.chain.child_id(&st.key);
+        let child = self.world.chains.values().find(|c| c.id == id && VkDesc::Instance(c.code()).digest() == *vk)?;
         let post = replay(self.world, child, b).ok()?;
-        let ok = tx_digest(message) == st.tx && b.pre.commitment() == st.before && post.commitment() == st.after && child.digest() == *id;
+        let ok = tx_digest(message) == st.tx && b.pre.commitment() == st.before && post.commitment() == st.after;
         let exits = exits_made(b).ok()?;
         let address: Address = *st.key.first_chunk()?;
         let moved: i128 = st.deltas.iter().map(|d| i128::from(d.delta)).sum();
@@ -655,7 +656,7 @@ impl<'a> Sim<'a> {
             profile: dsig_binfield::BinZkProfile::Everyday80,
         };
         let parent = world.add(chain(solana_key(&instance), deployed));
-        let child = world.add(chain(solana_key(&CHILD), Vec::new()));
+        let child = world.add(chain(world.chains[&parent].child_id(&solana_key(&CHILD)), Vec::new()));
         let users: Vec<_> = (0..12).map(|n| person(0, n)).collect();
         let maker = person(1, 0);
         let roles = Roles { settler: addr(&person(2, 0)), prover: addr(&person(2, 1)), seat: addr(&person(2, 2)), committee: addr(&person(2, 3)) };
@@ -672,7 +673,7 @@ impl<'a> Sim<'a> {
             super::bump(&mut node.state.vault, NATIVE, i128::from(lamports));
             node.state.accounts.put(solana_key(k), Account::Vk(VkAccount { vk, floor: None, commitment, port, nonce: 0 })).expect("a whole tree");
         };
-        put(&CHILD, VkDesc::Instance(child).digest(), kid.state.commitment(), 0);
+        put(&CHILD, VkDesc::Instance(world.chains[&child].code()).digest(), kid.state.commitment(), 0);
         let devices = cfg.wallet.iter().flat_map(|w| w.keys).map(|k| world.devices.add(k).ok_or("a device key")).collect::<Result<_, _>>()?;
         let keyset = Keyset { need: 2, devices };
         if cfg.wallet.is_some() {

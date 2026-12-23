@@ -219,7 +219,7 @@ fn world(vault: &Address, programs: Vec<(Address, Program)>) -> (World, Digest, 
         profile: E80,
     };
     let parent = w.add(chain(solana_key(vault), programs));
-    let child = w.add(chain(solana_key(&CHILD), Vec::new()));
+    let child = w.add(chain(w.chains[&parent].child_id(&solana_key(&CHILD)), Vec::new()));
     (w, parent, child)
 }
 
@@ -881,8 +881,8 @@ fn deposit_batch_settle_withdraw() {
     w.registry = registry();
     let (u, holder) = (users(), user(50));
     let (alice, bob, carol) = (addr(&u.alice), addr(&u.bob), addr(&u.carol));
-    let (mut n, mut c) = (parent_node(&w, parent), child_node(&w, child));
-    begin_with(&mut n, &CHILD, VkDesc::Instance(child).digest(), c.state.commitment());
+    let (mut n, mut c, code) = (parent_node(&w, parent), child_node(&w, child), w.chains[&child].code());
+    begin_with(&mut n, &CHILD, VkDesc::Instance(code).digest(), c.state.commitment());
     let genesis = n.state.commitment();
     let mut l = L1::open(&genesis);
     l.deposit(9_000_000, alice);
@@ -896,7 +896,7 @@ fn deposit_batch_settle_withdraw() {
     let mut p = n.propose(&w, l.queue());
     p.act(Action::Deposit).unwrap();
     p.act(Action::Deposit).unwrap();
-    let keys = [unrolled.desc(&holder), folded.desc(&holder), VkDesc::Instance(child)].map(|d| d.digest());
+    let keys = [unrolled.desc(&holder), folded.desc(&holder), VkDesc::Instance(code)].map(|d| d.digest());
     keys.iter().for_each(|k| p.act(Action::Register(*k)).unwrap());
     p.act(Action::Create { vk: keys[0], floor: Some(floor), commitment: cell_commitment(1_000), number: 0, admission: Some(unrolled.proof(&holder)) }).unwrap();
     // (a) A transfer by the System program's rule: nothing is run.
@@ -926,7 +926,7 @@ fn deposit_batch_settle_withdraw() {
     let inner = published(&batch);
     let after = c.state.commitment();
     send_with(&mut p, &u.alice, &asked, |_, m| {
-        let proof = Proof::Instance(Box::new(InstanceProof { chain: child, message: m.to_vec(), batch }));
+        let proof = Proof::Instance(Box::new(InstanceProof { chain: code, message: m.to_vec(), batch }));
         vec![Leg { key: solana_key(&CHILD), commitment: after, deltas: lamports(380_000), proof }]
     })
     .unwrap();
@@ -1377,7 +1377,8 @@ const A: Address = [0xA1; 32];
 const B: Address = [0xB2; 32];
 
 fn step_child() -> Child {
-    step_ledger(solana_key(&CHILD))
+    let (w, parent, _) = world(&[0x11; 32], Vec::new());
+    step_ledger(w.chains[&parent].child_id(&solana_key(&CHILD)))
 }
 
 /// The entry of `n` lamports for `to`, which go back there.
@@ -1433,7 +1434,8 @@ impl Child {
 /// The parent, with 10,000,000 lamports of alice and an account CHILD of the child's instance.
 fn with_step_child(c: &Child) -> (World, Node) {
     let (mut w, chain, _) = world(&[0x11; 32], Vec::new());
-    let vk = VkDesc::Step(w.add_step(c.chain)).digest();
+    w.add_step(c.chain);
+    let vk = VkDesc::Step(c.chain.code(&w).unwrap()).digest();
     let (mut n, u) = (parent_node(&w, chain), users());
     begin_with(&mut n, &CHILD, vk, c.ledger.commitment());
     let mut p = n.propose(&w, vec![Deposit::value(10_000_000, solana_key(&addr(&u.alice)))]);
@@ -1444,7 +1446,7 @@ fn with_step_child(c: &Child) -> (World, Node) {
 }
 
 fn step_leg(c: &Child, m: &[u8], batch: BatchZk, after: Digest, delta: i64) -> Vec<Leg<Proof>> {
-    let proof = Proof::Step(Box::new(StepProof { chain: c.chain.digest(), message: m.to_vec(), called: vec![], batch, claims: Default::default() }));
+    let proof = Proof::Step(Box::new(StepProof { chain: c.chain.code(&World::default()).unwrap(), message: m.to_vec(), called: vec![], batch, claims: Default::default() }));
     vec![Leg { key: solana_key(&CHILD), commitment: after, deltas: lamports(delta), proof }]
 }
 
@@ -1501,6 +1503,37 @@ fn a_child_settles_as_one_proof() {
         cost.push(z.proof.byte_len());
     }
     assert!(cost[1] < 2 * cost[0], "{cost:?}");
+}
+
+/// Two accounts of one key, with one first state: what the owners of the first signed settles there, and in the second nothing of it does.
+#[test]
+fn a_childs_batch_is_of_one_account() {
+    const TWIN: Address = [0xCE; 32];
+    let u = users();
+    let (alice, bob) = (addr(&u.alice), addr(&u.bob));
+    let mut c = step_child();
+    let (mut w, mut parent) = with_step_child(&c);
+    let twin = StepChain { id: w.chains[&parent.chain].child_id(&solana_key(&TWIN)), ..c.chain };
+    let code = |c: &StepChain, w: &World| c.code(w).unwrap();
+    assert_eq!(code(&twin, &w), code(&c.chain, &w));
+    assert_ne!(twin.instance(), c.chain.instance());
+    w.add_step(twin);
+    begin_with(&mut parent, &TWIN, VkDesc::Step(code(&twin, &w)).digest(), c.ledger.commitment());
+    let (z, _) = c.busy(1, bob);
+    let after = c.ledger.commitment();
+    let mut p = parent.propose(&w, Vec::new());
+    let mut settle = |at: Address| {
+        let mut into = into_child(alice, 500_000, A);
+        into.accounts[1].0 = at;
+        send_with(&mut p, &u.alice, &[into, transfer(at, false, bob, 120_000)], |_, m| {
+            step_leg(&c, m, z.clone(), after, 380_000).into_iter().map(|g| Leg { key: solana_key(&at), ..g }).collect()
+        })
+    };
+    assert_eq!(refused(settle(TWIN)), Refused::Leg);
+    settle(CHILD).unwrap();
+    assert_eq!(refused(settle(TWIN)), Refused::Leg);
+    p.finish();
+    assert_eq!((port(&parent, &CHILD), port(&parent, &TWIN)), (380_000, 0));
 }
 
 /// The parent's port is what a child can take, whatever ledger it proves things about.
@@ -1612,8 +1645,8 @@ fn a_child_settles_with_what_it_claims() {
     w.registry = registry();
     let programs = vec![(TOKEN, load_elf(&root().join("solana-lift/programs/spl_token.so")))];
     let programs = Programs { deployed: programs, token: TOKEN, reserved: Reserved::runtime(), rent: panzk_zkvm::sbpf_zk_exec::cpi::RENT };
-    let chain = Chain { id: solana_key(&CHILD), assets: BTreeMap::new(), bridged: Default::default(), programs, profile: E80 };
-    let of = StepChain { id: solana_key(&CHILD), profile: E80, solana: Some(w.add(chain.clone())), floors: None };
+    let chain = Chain { id: w.chains[&parent].child_id(&solana_key(&CHILD)), assets: BTreeMap::new(), bridged: Default::default(), programs, profile: E80 };
+    let of = StepChain { id: chain.id, profile: E80, solana: Some(w.add(chain.clone())), floors: None };
     let devices: Vec<Device> = (0..3).map(|i| Device::new(0x30 + i)).collect();
     let keyset = Keyset { need: 2, devices: devices.iter().map(|d| w.devices.add(&d.pk).unwrap()).collect() };
     let images = [
@@ -1726,7 +1759,9 @@ fn a_child_settles_with_what_it_claims() {
     let t = Instant::now();
     let (z, _) = c.b.prove(E80, [6; 32]).unwrap();
     println!("proved in {:?}: {} bytes, {} actions", t.elapsed(), z.proof.byte_len(), z.acts);
-    let vk = VkDesc::Step(w.add_step(of)).digest();
+    w.add_step(of);
+    let code = of.code(&w).unwrap();
+    let vk = VkDesc::Step(code).digest();
     let mut n = parent_node(&w, parent);
     begin_with(&mut n, &CHILD, vk, ledger.commitment());
     let mut p = n.propose(&w, vec![Deposit::value(10_000_000, solana_key(&alice))]);
@@ -1735,7 +1770,7 @@ fn a_child_settles_with_what_it_claims() {
     let mut asked: Vec<_> = [(alice, 100_000), (wallet_at, 50_000), (holder_at, 20_000), (squat, 70_000)].map(|(to, n)| into_child(alice, n, to)).to_vec();
     asked.extend([give_back(alice, 70_000, 3), transfer(CHILD, false, carol, 30_000)]);
     let leg = |z: &BatchZk, b: &ClaimBundle, m: &[u8]| {
-        let proof = StepProof { chain: of.digest(), message: m.to_vec(), called: vec![], batch: z.clone(), claims: b.clone() };
+        let proof = StepProof { chain: code, message: m.to_vec(), called: vec![], batch: z.clone(), claims: b.clone() };
         vec![Leg { key: solana_key(&CHILD), commitment: after, deltas: lamports(140_000), proof: Proof::Step(Box::new(proof)) }]
     };
     let mut run = |z: &BatchZk, b: &ClaimBundle| send_with(&mut p, &u.alice, &asked, |_, m| leg(z, b, m));

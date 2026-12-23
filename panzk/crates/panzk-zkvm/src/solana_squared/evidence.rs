@@ -21,11 +21,11 @@
 //!   old state to the new one, and the owner signs what the leg states;
 //! * a treasury's circuit, admitted for its floor ([`vault`]), and an owner's signature key. The commitment holds the count of
 //!   lamports released, and what a leg moves out is what it adds to the count;
-//! * an instance of SolanaSquared, by its configuration ([`Chain::digest`]). The commitment is its
+//! * an instance of SolanaSquared, by its code ([`Chain::code`]). Which instance of that code it is, its account says ([`child_id`]). The commitment is its
 //!   state, a leg is a batch of it ([`InstanceProof`]), and the lamports the leg moves are the change
 //!   of the child's vault. The parent's message must pay the child's exits to the accounts they name,
 //!   and its deposits are the ones the child took in. The parent runs the child's actions again;
-//! * an instance whose batches are one proof ([`StepChain::digest`], [`step`](super::step)). The leg is a
+//! * an instance whose batches are one proof ([`StepChain::code`], [`step`](super::step)). The leg is a
 //!   [`StepProof`], held to the same lamports, deposits and exits. The parent sees none of the child's
 //!   actions, and checks a proof whose size does not follow their number. It does not publish the
 //!   child's data either: whoever holds an account there needs the child's operator, or its own copy, to
@@ -108,7 +108,7 @@ pub fn tx_digest(message: &[u8]) -> Digest {
 /// The configuration of an instance.
 #[derive(Clone, Debug)]
 pub struct Chain {
-    /// Tells apart instances with one configuration: the L1 vault's address, or the parent's account.
+    /// Tells apart instances with one configuration: the L1 vault's address, or for a child [`child_id`].
     pub id: Digest,
     /// The mints whose tokens the ledger knows, by the asset id each was registered with.
     pub assets: BTreeMap<Address, Asset>,
@@ -118,8 +118,29 @@ pub struct Chain {
     pub profile: BinZkProfile,
 }
 
+/// The identity of the child whose account is at `key` of the instance `parent` (Lean `childOf`). An account's address is of its key, so its key cannot name it
+/// (Lean `tooth_a_key_that_names_its_account`): a key names a child's code, and the account it is on says which child of that code it is. No two accounts are one child, here or under
+/// another parent, so what an owner signs in one is good in no other.
+pub fn child_id(parent: &Root, key: &Key) -> Digest {
+    step::wide(&step::chain(&[*parent, step::short(key), [13, 0, 0, 0]]))
+}
+
 impl Chain {
     pub fn digest(&self) -> Digest {
+        self.named(b"solana-squared.chain/v1", &self.id)
+    }
+
+    /// All of the configuration but which instance it is: what the key of a child's account names.
+    pub fn code(&self) -> Digest {
+        self.named(b"solana-squared.chain-code/v1", &[])
+    }
+
+    /// The identity of a child of this instance, by its account here.
+    pub fn child_id(&self, key: &Key) -> Digest {
+        child_id(&step::short(&self.digest()), key)
+    }
+
+    fn named(&self, what: &[u8], id: &[u8]) -> Digest {
         let assets: Vec<u8> = self.assets.iter().flat_map(|(k, a)| [&k[..], &a.to_le_bytes()].concat()).collect();
         let bridged: Vec<u8> = self.bridged.iter().flat_map(|a| a.to_le_bytes()).collect();
         let programs: Vec<u8> = self
@@ -132,7 +153,7 @@ impl Chain {
                 digest50(b"solana-squared.program/v1", &[k, &shape, &code, &p.rodata])
             })
             .collect();
-        digest50(b"solana-squared.chain/v1", &[&self.id, &assets, &bridged, &programs, &self.programs.token, &[self.profile.id()], &self.programs.rent])
+        digest50(what, &[id, &assets, &bridged, &programs, &self.programs.token, &[self.profile.id()], &self.programs.rent])
     }
 
     /// What a message for this instance has in place of a recent blockhash: 24 bytes of the instance's
@@ -251,7 +272,9 @@ pub enum VkDesc {
     Program { prog: Digest, circuit: Digest, owner: Address },
     /// A treasury's, whose circuit is admitted for `floor`.
     Vault { floor: Digest, circuit: Digest, owner: Address },
+    /// A child, by its [`Chain::code`].
     Instance(Digest),
+    /// A child whose batches are one proof, by its [`StepChain::code`].
     Step(Digest),
     PqWallet(Keyset),
     GuardedWallet(Policy),
@@ -263,7 +286,7 @@ pub enum VkDesc {
     FissionedClmm(ClmmKey),
     FissionedOrderbook(LobKey),
     Shielded(ShieldedKey),
-    /// A child ledger of private programs, by its [`StepChain::digest`].
+    /// A child ledger of private programs, by its [`StepChain::code`].
     PrivateStep(Digest),
 }
 
@@ -402,6 +425,7 @@ pub struct ProgramProof {
 
 #[derive(Clone, Debug)]
 pub struct InstanceProof {
+    /// The child's [`Chain::code`].
     pub chain: Digest,
     /// The parent's transaction.
     pub message: Vec<u8>,
@@ -411,7 +435,7 @@ pub struct InstanceProof {
 /// The configuration of an instance whose batches are one proof.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StepChain {
-    /// The parent's account, or the L1 vault.
+    /// The L1 vault's address, or for a child [`child_id`].
     pub id: Digest,
     pub profile: BinZkProfile,
     /// The digest of the [`Chain`] whose Solana programs its ledger runs. `None`: its accounts are keys' alone, and evidence
@@ -428,6 +452,21 @@ impl StepChain {
         let solana = self.solana.as_ref().map_or(&[][..], |d| d);
         let floors = self.floors.as_ref().map_or(&[][..], |d| d);
         digest50(b"solana-squared.step-chain/v3", &[&self.id, step::step_book().book_digest(), &[self.profile.id()], solana, floors])
+    }
+
+    /// All of the configuration but which instance it is: what the key of a child's account names. `None` where `world` does not know the Solana programs it runs.
+    pub fn code(&self, world: &World) -> Option<Digest> {
+        let solana = match &self.solana {
+            Some(d) => Some(world.chains.get(d)?.code()),
+            None => None,
+        };
+        let (solana, floors) = (solana.as_ref().map_or(&[][..], |d| d), self.floors.as_ref().map_or(&[][..], |d| d));
+        Some(digest50(b"solana-squared.step-code/v1", &[step::step_book().book_digest(), &[self.profile.id()], solana, floors]))
+    }
+
+    /// The identity of a child of this instance, by its account here.
+    pub fn child_id(&self, key: &Key) -> Digest {
+        child_id(&self.instance(), key)
     }
 
     /// The instance's name in what its accounts' owners sign.
@@ -464,6 +503,7 @@ impl StepChain {
 /// A batch of a child instance as one proof.
 #[derive(Clone, Debug)]
 pub struct StepProof {
+    /// The child's [`StepChain::code`].
     pub chain: Digest,
     /// The parent's transaction.
     pub message: Vec<u8>,
@@ -1258,6 +1298,16 @@ impl World {
         self.steps.insert(d, chain);
         d
     }
+
+    /// The child `id`, if its code is `code`.
+    fn child(&self, id: &Digest, code: &Digest) -> Result<&Chain, String> {
+        self.chains.values().find(|c| c.id == *id && c.code() == *code).ok_or_else(|| "an instance this receiver does not know".into())
+    }
+
+    /// The child `id` whose batches are one proof, if its code is `code`.
+    fn step_child(&self, id: &Digest, code: &Digest) -> Result<&StepChain, String> {
+        self.steps.values().find(|c| c.id == *id && c.code(self) == Some(*code)).ok_or_else(|| "an instance this receiver does not know".into())
+    }
 }
 
 /// The verifiers of one instance's kernel.
@@ -1325,6 +1375,14 @@ impl<'a> Verifier<'a> {
         match self.form {
             Form::Kernel(_) => *tx,
             Form::Step(of) => step_consent(&of.instance(), tx),
+        }
+    }
+
+    /// The identity of the child whose account is at `key`.
+    fn child_id(&self, key: &Key) -> Digest {
+        match self.form {
+            Form::Kernel(chain) => chain.child_id(key),
+            Form::Step(of) => of.child_id(key),
         }
     }
 
@@ -1416,7 +1474,7 @@ impl<'a> Verifier<'a> {
         if tx_digest(&p.message) != st.tx {
             return Err("a batch settled in another transaction".into());
         }
-        let child = self.world.chains.get(&p.chain).ok_or("an instance this receiver does not know")?;
+        let child = self.world.child(&self.child_id(&st.key), &p.chain)?;
         let got = receive(self.world, child, &p.batch, &st.before).map_err(|e| format!("the child's batch: {e:?}"))?;
         if got.post.commitment() != st.after {
             return Err("the child's state after".into());
@@ -1451,7 +1509,7 @@ impl<'a> Verifier<'a> {
         if tx != st.tx {
             return Err("a batch settled in another transaction".into());
         }
-        let child = self.world.steps.get(&p.chain).ok_or("an instance this receiver does not know")?;
+        let child = self.world.step_child(&self.child_id(&st.key), &p.chain)?;
         let address: Address = st.key[..32].try_into().expect("32 bytes");
         // The parent's own message is what the child took in and paid.
         let (deposits, exits) = bridged_with(&p.message, &address)?;
@@ -1584,7 +1642,7 @@ impl Backend<Proof> for Verifier<'_> {
                 self.step_ledger().and_then(|of| p.verify(&of.instance(), st, &self.orders, of.profile))
             }
             Proof::PrivateStep(p) if self.name(&private_l3::vk_digest(&p.chain)) == *vk => self.step_ledger().and_then(|_| {
-                p.verify(self.world.steps.get(&p.chain).ok_or("an instance this receiver does not know")?, st, &self.orders)
+                p.verify(self.world.step_child(&self.child_id(&st.key), &p.chain)?, st, &self.orders)
             }),
             Proof::Filled(f) if self.name(&VkDesc::Signer(f.signer).digest()) == *vk => {
                 self.step_ledger().and_then(|of| self.orders.filled(&step::wide(&of.instance()), st, f))
