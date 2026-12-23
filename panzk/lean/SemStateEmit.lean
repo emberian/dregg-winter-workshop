@@ -5,6 +5,7 @@ import PanZk.Zkvm.ProofFission.Sound
 import PanZk.Zkvm.ProofFission.ClmmSound
 import PanZk.Zkvm.ProofFission.OrderbookSound
 import PanZk.Zkvm.SamasikaBook.Sound
+import PanZk.Zkvm.SamasikaBook.SpanSound
 import PanZk.Zkvm.SamasikaBook.Vectors
 
 /-! `panzk-semstate-emit OUT_DIR`: the SemVM state books (`SVS1`: a book with its plain and
@@ -18,6 +19,7 @@ book: its file name and the digest that names it in a statement.
 * `clmm_fission.semstate`: a batch of orders on one concentrated-liquidity pool (`PanZk.Zkvm.ProofFission.Clmm.clmmStateBook`).
 * `lob_fission.semstate`: a batch of makers' and takers' operations on one order book (`PanZk.Zkvm.ProofFission.Lob.lobStateBook`).
 * `samasika_block.semstate`: one block of a Samasika chain (`PanZk.Zkvm.Samasika.Book.samasikaStateBook`).
+* `samasika_span.semstate`: a span of blocks of a Samasika chain (`PanZk.Zkvm.Samasika.Book.samasikaSpanStateBook`).
 
 Beside them `samasika_vectors.txt`, known answers of the consensus rules (`PanZk.Zkvm.Samasika.Book.vectors`). -/
 
@@ -31,7 +33,8 @@ def stateBooks (_ : Unit) : List (String × ByteArray × List UInt8) :=
    ("cpmm_fission.semstate", ProofFission.Book.cpmmStateBook, ProofFission.Book.cpmmBookDigest),
    ("clmm_fission.semstate", ProofFission.Clmm.clmmStateBook, ProofFission.Clmm.clmmBookDigest),
    ("lob_fission.semstate", ProofFission.Lob.lobStateBook, ProofFission.Lob.lobBookDigest),
-   ("samasika_block.semstate", Samasika.Book.samasikaStateBook, Samasika.Book.samasikaBookDigest)]
+   ("samasika_block.semstate", Samasika.Book.samasikaStateBook, Samasika.Book.samasikaBookDigest),
+   ("samasika_span.semstate", Samasika.Book.samasikaSpanStateBook, Samasika.Book.samasikaSpanBookDigest)]
 
 def main (args : List String) : IO UInt32 := do
   match args with

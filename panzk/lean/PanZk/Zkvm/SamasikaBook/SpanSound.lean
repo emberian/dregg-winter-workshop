@@ -113,10 +113,51 @@ theorem one_draw (nb : ¬ Broken H Q) {seed stakes out out' w w' : Dg} {slot e r
   obtain ⟨rfl, rfl⟩ := block_inj nb k₁ k₁' (path_inj nb (hl.trans hl'.symm) p p')
   exact ⟨o.trans o'.symm, rfl⟩
 
+/-! ## An honest producer -/
+
+/-- **Whoever holds a slot's secrets leads it when its output wins.** With the slot's leaf under their key, the key in the stake
+table, and a message whose digits meet the target, the lead the book asks for exists, signed as `signWots` signs: the only
+condition on the message is the sum of its digits, which a nonce brings about. -/
+theorem led_of_secrets {seed stakes ρ root table msg : Dg} {slot e r stake total : Word} {i : Nat} (xs : List Dg)
+    (hx : xs.length = wotsChains.toNat)
+    (leaf : Q ρ (keyWots H xs wotsChains Dg.zero) ∧
+      Climb H Q keyDepth (keyPlace e r).toNat (H ρ (keyWots H xs wotsChains Dg.zero)) root ∧ Q root (keyTag (keyPeriod e)))
+    (place : Q (vrfKey H root e) ⟨stake, 0#64, 0#64, 0#64⟩ ∧ Climb H Q stakeDepth i (stakeLeaf H (vrfKey H root e) stake) table ∧
+      Q table ⟨total, 0#64, 0#64, 0#64⟩ ∧ stakesOf H table total = stakes)
+    (asked : Q (evalTag slot) seed ∧ Q ρ (H (evalTag slot) seed))
+    (win : wins (vrfOut H ρ seed slot) stake.toNat total.toNat = true)
+    (hm : digitSum wotsChains.toNat msg 0#64 = wotsTarget) :
+    Led H Q seed stakes slot e r (vrfOut H ρ seed slot) msg :=
+  ⟨keyWots H xs wotsChains Dg.zero, i, ⟨ρ, root, table, stake, total, leaf, place, ⟨asked.1, asked.2, rfl⟩, win⟩,
+    signs_of_secrets H xs msg hx hm⟩
+
+theorem keyPlace_toNat (e r : Word) (hr : r.toNat < 2 ^ 20) : (keyPlace e r).toNat = e.toNat % 64 * 1048576 + r.toNat := by
+  unfold keyPlace
+  have h63 : (e &&& 63#64).toNat = e.toNat % 64 := by
+    rw [BitVec.toNat_and]
+    exact Nat.and_two_pow_sub_one_eq_mod e.toNat 6
+  rw [BitVec.toNat_add, BitVec.toNat_shiftLeft, h63, Nat.shiftLeft_eq]
+  have := Nat.mod_lt e.toNat (show 0 < 64 by decide)
+  omega
+
+theorem keyPeriod_toNat (e : Word) : (keyPeriod e).toNat = e.toNat / 64 := by
+  unfold keyPeriod
+  rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
+
+/-- **A key has one leaf a slot**: two slots of one span of epochs with the same leaf are the same slot. A place in an epoch is
+below `2^20` (`epoch_fits`). -/
+theorem keyPlace_inj {e e' r r' : Word} (hr : r.toNat < 2 ^ 20) (hr' : r'.toNat < 2 ^ 20) (p : keyPeriod e = keyPeriod e')
+    (k : keyPlace e r = keyPlace e' r') : e = e' ∧ r = r' := by
+  have p := congrArg BitVec.toNat p
+  have k := congrArg BitVec.toNat k
+  rw [keyPeriod_toNat, keyPeriod_toNat] at p
+  rw [keyPlace_toNat e r hr, keyPlace_toNat e' r' hr'] at k
+  exact ⟨BitVec.eq_of_toNat_eq (by omega), BitVec.eq_of_toNat_eq (by omega)⟩
+
 /-- The digest that names the state book in a statement. -/
 def samasikaSpanBookDigest : List UInt8 :=
   Dsig.Emit.turboShake256List samasikaSpanStateBook.data.toList SemVmBookDigest.bookDomain SemVmBookDigest.digestBytes
 
-#assert_std_axioms samasikaSpanBook_semantics samasikaSpan_sound Run.append Run.ends one_draw
+#assert_std_axioms samasikaSpanBook_semantics samasikaSpan_sound Run.append Run.ends one_draw led_of_secrets keyPlace_inj
 
 end PanZk.Zkvm.Samasika.Book
