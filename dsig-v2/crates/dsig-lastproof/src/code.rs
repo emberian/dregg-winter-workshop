@@ -638,7 +638,7 @@ mod tests {
     fn a_leaf_is_the_digest_of_the_words_at_its_point() {
         for (log, d) in [(1usize, 2usize), (2, 4), (3, 3), (5, 7), (8, 9), (11, 12)] {
             for words in [1usize, 8, 10, 16, 22, 26, 54, 96] {
-                let entry = |w: usize, j: usize| ((w * 7919 + j + 1) as u64 * 0x9E37_79B9_7F4A_7C15 >> 33) as u32 % P;
+                let entry = |w: usize, j: usize| (((w * 7919 + j + 1) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 33) as u32 % P;
                 let code = Words::new(words, log, |j, out| out.iter_mut().enumerate().for_each(|(w, o)| *o = entry(w, j)));
                 let leaves = code.leaves(d, &mut [0.0; 2]);
                 let points: Vec<usize> = (0..1 << d).step_by(((1 << d) / 13).max(1)).collect();
