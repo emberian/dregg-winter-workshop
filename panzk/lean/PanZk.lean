@@ -168,6 +168,8 @@ import PanZk.Zkvm.SemVmHiddenRows
 import PanZk.Zkvm.SemVmHiddenSolanaSquared
 import PanZk.Zkvm.SolanaSquaredVault
 import PanZk.Zkvm.ProofFission.Sound
+import PanZk.Zkvm.ProofFission.ClmmSound
+import PanZk.Zkvm.ProofFission.OrderbookSound
 import PanZk.Zkvm.SemVmHiddenSettlement
 import PanZk.Zkvm.TransparentRuns
 import PanZk.Zkvm.SemVmHiddenTwist

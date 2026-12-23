@@ -18,6 +18,8 @@ use std::sync::OnceLock;
 
 use dsig_binfield::{BinZkProfile, Destination};
 
+use super::fission_clmm::ClmmLeg;
+use super::fission_lob::{LobLeg, MakerFilled};
 use super::step::{LIMIT, Root, chain, h, narrow, wide};
 use super::{Asset, Digest, Key, LegStatement, NATIVE};
 use crate::bushel_host::digest50;
@@ -57,7 +59,7 @@ pub struct Terms {
 }
 
 impl Terms {
-    fn words(&self) -> Root {
+    pub(super) fn words(&self) -> Root {
         [self.fee.parts, self.fee.cap, self.transfer.parts, self.transfer.cap]
     }
 
@@ -101,13 +103,13 @@ pub struct Ask {
 }
 
 /// `⌈amount * r⌉` before and after the cap.
-fn fee_of(r: Rate, amount: u64) -> (u64, u64) {
+pub(super) fn fee_of(r: Rate, amount: u64) -> (u64, u64) {
     let f = (amount as u128 * r.parts as u128).div_ceil(PARTS as u128) as u64;
     (f, f.min(r.cap))
 }
 
 impl Pool {
-    fn words(&self) -> Root {
+    pub(super) fn words(&self) -> Root {
         [self.lamports, self.tokens, self.fees, self.withheld]
     }
 
@@ -122,7 +124,7 @@ impl Pool {
     }
 
     /// Lean `Pool.Ok`.
-    fn ok(&self) -> bool {
+    pub(super) fn ok(&self) -> bool {
         self.holds().iter().all(|h| *h < LIMIT)
     }
 
@@ -163,6 +165,22 @@ impl Pool {
 /// An order with what it was paid, as the proof's digest has it.
 fn block(ask: &Ask, paid: u64) -> Root {
     [ask.sell as u64, ask.amount, ask.least, paid]
+}
+
+/// The first word of an order's block, for the pools that take orders with a price limit: bit 1 says that there is one.
+pub(super) fn how(ask: &Ask, limited: bool) -> u64 {
+    ask.sell as u64 | (limited as u64) << 1
+}
+
+/// An order with what it was paid, as the digest of a pool that takes limits has it (Lean `Slip.blocks`): one without a limit is
+/// what [`block`] makes of it, and a limit is a second block.
+pub(super) fn blocks(ask: &Ask, limit: Option<u128>, paid: u64) -> Vec<Root> {
+    let mut l = vec![block(ask, paid)];
+    if let Some(p) = limit {
+        l[0][0] = how(ask, true);
+        l.push([p as u64, (p >> 64) as u64, 0, 0]);
+    }
+    l
 }
 
 /// A leg of a pool's account: the proof of the orders it took.
@@ -240,21 +258,29 @@ pub fn prove(key: &PoolKey, pool: &Pool, asks: &[Ask], profile: BinZkProfile, en
     Ok((outcome, leg))
 }
 
+/// What a venue's proof states: `orders` with the digest `fills` take its commitment from `before` to `after` under `terms`, and
+/// its account gains `gained`.
+pub(super) fn statement(
+    terms: &Terms, orders: u64, fills: &Root, [ret0, fuel_out]: [u64; 2], before: &Root, after: &Root, gained: &[i64; 2],
+) -> SemVmStatement {
+    SemVmStatement {
+        entry_region: 0,
+        arg0: 0,
+        arg1: 0,
+        fuel_limit: FUEL,
+        pre_root: *before,
+        ret0,
+        fuel_out,
+        outcome: SemOutcome::Ok,
+        settled_root: *after,
+        args: terms.words().to_vec(),
+        outs: [&[orders, gained[0] as u64, gained[1] as u64][..], fills].concat(),
+    }
+}
+
 impl PoolLeg {
     fn statement(&self, before: &Root, after: &Root, gained: &[i64; 2]) -> SemVmStatement {
-        SemVmStatement {
-            entry_region: 0,
-            arg0: 0,
-            arg1: 0,
-            fuel_limit: FUEL,
-            pre_root: *before,
-            ret0: self.ret0,
-            fuel_out: self.fuel_out,
-            outcome: SemOutcome::Ok,
-            settled_root: *after,
-            args: self.key.terms.words().to_vec(),
-            outs: [&[self.orders, gained[0] as u64, gained[1] as u64][..], &self.fills].concat(),
-        }
+        statement(&self.key.terms, self.orders, &self.fills, [self.ret0, self.fuel_out], before, after, gained)
     }
 
     /// Check that the leg's orders take the pool committed by `before` to the one committed by `after`, and move `gained` into its
@@ -330,14 +356,51 @@ pub struct Filled {
     pub paid: u64,
 }
 
-/// A transaction, a pool's account in it and the pool's token.
+/// A leg of an owner's account by an order with a price limit: the pool may not go past it. A concentrated pool's is the square root
+/// of its price in Q64.64, an order book's its price; a constant-product pool has none.
+#[derive(Clone, Debug)]
+pub struct Limited {
+    pub filled: Filled,
+    pub limit: u128,
+}
+
+impl Order {
+    /// [`Self::digest`] of the order with a limit.
+    fn limited_digest(&self, ledger: &Digest, owner: &Key, nonce: u64, limit: u128) -> Digest {
+        digest50(b"solana-squared.limit-order/v1", &[&self.digest(ledger, owner, nonce), &limit.to_le_bytes()])
+    }
+
+    /// What the owner of `owner` signs for the step ledger `inst` when the order has a limit.
+    pub fn signed_limited_digest(&self, inst: &Root, owner: &Root, nonce: u64, limit: u128) -> Digest {
+        self.limited_digest(&wide(inst), &wide(owner), nonce, limit)
+    }
+}
+
+/// A transaction, a venue's account in it and its token.
 type Place = (Digest, Key, Asset);
 
-/// The orders of the legs a receiver saw, and what the pools' proofs say of theirs.
+/// Orders in their order: how many, and the blocks they and their answers make.
+#[derive(Clone, Debug, Default)]
+struct Slips {
+    orders: u64,
+    blocks: Vec<Root>,
+}
+
+/// What a venue's proof says of its orders, and the accounts of its makers.
+#[derive(Clone, Debug)]
+struct Proved {
+    orders: u64,
+    fills: Root,
+    makers: Vec<Key>,
+}
+
+/// The orders of the legs a receiver saw, and what the venues' proofs say of theirs.
 #[derive(Debug, Default)]
 pub struct Book {
-    filled: RefCell<BTreeMap<Place, Vec<Root>>>,
-    pools: RefCell<BTreeMap<Place, (u64, Root)>>,
+    filled: RefCell<BTreeMap<Place, Slips>>,
+    venues: RefCell<BTreeMap<Place, Proved>>,
+    /// The makers whose quotes were seen: the number each quote names, and the account whose leg it is.
+    makers: RefCell<Vec<(Place, u64, Key)>>,
     /// What private children pay for their orders, less what was delivered for them: by transaction and order, the lamports of each.
     owed: RefCell<BTreeMap<(Digest, Root, u64), i64>>,
 }
@@ -345,25 +408,45 @@ pub struct Book {
 impl Book {
     /// Check the leg of an owner's account, but for what [`Self::settle`] checks.
     pub(super) fn filled(&self, ledger: &Digest, st: &LegStatement, f: &Filled) -> Result<(), String> {
-        if !super::operator::signed_by(&f.signer, &f.order.digest(ledger, &st.key, st.nonce), &f.signature) {
+        self.owners(st, f, None, &f.order.digest(ledger, &st.key, st.nonce))
+    }
+
+    /// [`Self::filled`] for an order with a limit.
+    pub(super) fn limited(&self, ledger: &Digest, st: &LegStatement, l: &Limited) -> Result<(), String> {
+        self.owners(st, &l.filled, Some(l.limit), &l.filled.order.limited_digest(ledger, &st.key, st.nonce, l.limit))
+    }
+
+    fn owners(&self, st: &LegStatement, f: &Filled, limit: Option<u128>, signed: &Digest) -> Result<(), String> {
+        if !super::operator::signed_by(&f.signer, signed, &f.signature) {
             return Err("the owner's signature of an order".into());
         }
-        if st.slot > f.order.until {
-            return Err("an order past its last slot".into());
-        }
-        if st.after != st.before {
-            return Err("an order changes no commitment".into());
-        }
-        if Some(moved(st, f.order.asset)?) != f.order.moves(f.paid) {
-            return Err("the leg does not move what the order was paid".into());
-        }
-        self.filled.borrow_mut().entry((st.tx, f.order.pool, f.order.asset)).or_default().push(block(&f.order.ask, f.paid));
+        orders_leg(st, f.order.until, f.order.asset, f.order.moves(f.paid))?;
+        self.add((st.tx, f.order.pool, f.order.asset), blocks(&f.order.ask, limit, f.paid));
         Ok(())
+    }
+
+    /// Check the leg of a maker's account by its quote, but for what [`Self::settle`] checks.
+    pub(super) fn quoted(&self, ledger: &Digest, st: &LegStatement, m: &MakerFilled) -> Result<(), String> {
+        if !super::operator::signed_by(&m.signer, &m.order.digest(ledger, &st.key, st.nonce), &m.signature) {
+            return Err("the maker's signature of a quote".into());
+        }
+        orders_leg(st, m.order.until, m.order.asset, m.order.moves(m.gained))?;
+        let at = (st.tx, m.order.book, m.order.asset);
+        self.makers.borrow_mut().push((at, m.order.maker, st.key));
+        self.add(at, m.order.quote.blocks(m.order.maker, m.gained));
+        Ok(())
+    }
+
+    fn add(&self, at: Place, blocks: Vec<Root>) {
+        let mut all = self.filled.borrow_mut();
+        let slips = all.entry(at).or_default();
+        slips.orders += 1;
+        slips.blocks.extend(blocks);
     }
 
     /// An order of a leg that shows by itself what it asks ([`super::shielded_amm`]), and what it was paid.
     pub(super) fn order(&self, tx: Digest, pool: Key, asset: Asset, ask: &Ask, paid: u64) {
-        self.filled.borrow_mut().entry((tx, pool, asset)).or_default().push(block(ask, paid));
+        self.add((tx, pool, asset), vec![block(ask, paid)]);
     }
 
     /// A private child pays `lamports` for the order with the digest `order`.
@@ -379,21 +462,59 @@ impl Book {
     /// Check the leg of a pool's account, and keep what it says of its orders.
     pub(super) fn pool(&self, st: &LegStatement, p: &PoolLeg, profile: BinZkProfile) -> Result<(), String> {
         p.verify_leg(st, profile)?;
-        match self.pools.borrow_mut().insert((st.tx, st.key, p.key.asset), (p.orders, p.fills)) {
+        self.venue(st, p.key.asset, Proved { orders: p.orders, fills: p.fills, makers: Vec::new() })
+    }
+
+    /// [`Self::pool`] for a concentrated-liquidity pool.
+    pub(super) fn clmm(&self, st: &LegStatement, p: &ClmmLeg, profile: BinZkProfile) -> Result<(), String> {
+        p.verify_leg(st, profile)?;
+        self.venue(st, p.key.asset, Proved { orders: p.orders, fills: p.fills, makers: Vec::new() })
+    }
+
+    /// [`Self::pool`] for an order book.
+    pub(super) fn orderbook(&self, st: &LegStatement, p: &LobLeg, profile: BinZkProfile) -> Result<(), String> {
+        p.verify_leg(st, profile)?;
+        self.venue(st, p.key.asset, Proved { orders: p.orders, fills: p.fills, makers: p.key.makers.clone() })
+    }
+
+    fn venue(&self, st: &LegStatement, asset: Asset, said: Proved) -> Result<(), String> {
+        match self.venues.borrow_mut().insert((st.tx, st.key, asset), said) {
             None => Ok(()),
             Some(_) => Err("a pool with two legs in one transaction".into()),
         }
     }
 
-    /// Check that the legs by orders are the orders of the pools' proofs, all of them, in the proofs' order (Lean `batch_fills`).
+    /// Check that the legs by orders are the orders of the venues' proofs, all of them, in the proofs' order (Lean `batch_fills`,
+    /// `clmm_batch_fills`, `lob_batch_fills`), and that every quote is of the account its book's ring has under the maker's number.
     /// Every order a private child pays for is delivered, once.
     pub(super) fn settle(&self) -> Result<(), String> {
         if self.owed.borrow().values().any(|n| *n != 0) {
             return Err("a child's order that is not delivered, or not paid for".into());
         }
-        let ours: BTreeMap<_, _> = self.filled.borrow().iter().map(|(k, l)| (*k, (l.len() as u64, chain(l)))).collect();
-        if ours == *self.pools.borrow() { Ok(()) } else { Err("the orders of a pool's proof are not the legs'".into()) }
+        let (filled, venues) = (self.filled.borrow(), self.venues.borrow());
+        let same = |((a, l), (b, p)): ((&Place, &Slips), (&Place, &Proved))| a == b && l.orders == p.orders && chain(&l.blocks) == p.fills;
+        if filled.len() != venues.len() || !filled.iter().zip(venues.iter()).all(same) {
+            return Err("the orders of a pool's proof are not the legs'".into());
+        }
+        let ringed = |(at, n, key): &(Place, u64, Key)| {
+            venues.get(at).and_then(|p| p.makers.get(usize::try_from(n.checked_sub(1)?).ok()?)).is_some_and(|k| k == key)
+        };
+        if self.makers.borrow().iter().all(ringed) { Ok(()) } else { Err("a quote under another maker's number".into()) }
     }
+}
+
+/// Check the leg `st` of an account by an order that is good until the slot `until` and moves `moves` of `asset`.
+fn orders_leg(st: &LegStatement, until: u64, asset: Asset, moves: Option<[i64; 2]>) -> Result<(), String> {
+    if st.slot > until {
+        return Err("an order past its last slot".into());
+    }
+    if st.after != st.before {
+        return Err("an order changes no commitment".into());
+    }
+    if Some(moved(st, asset)?) != moves {
+        return Err("the leg does not move what the order was paid".into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

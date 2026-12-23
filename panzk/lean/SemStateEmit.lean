@@ -2,6 +2,8 @@ import PanZk.Zkvm.SemVmTabTurnSound
 import PanZk.Zkvm.SemVmTabBatchSound
 import PanZk.Zkvm.SolanaSquaredBook.Sound
 import PanZk.Zkvm.ProofFission.Sound
+import PanZk.Zkvm.ProofFission.ClmmSound
+import PanZk.Zkvm.ProofFission.OrderbookSound
 
 /-! `panzk-semstate-emit OUT_DIR`: the SemVM state books (`SVS1`: a book with its plain and
 oblivious state entries) that `panzk-zkvm` embeds, and `state_book_digests.txt`, one line per
@@ -10,7 +12,9 @@ book: its file name and the digest that names it in a statement.
 * `tab_turn.semstate`: one Bushel tab escrow call (`PanZk.Zkvm.SemVmTabTurn.tabTurnStateBook`).
 * `tab_batch.semstate`: `n` calls under one context (`PanZk.Zkvm.SemVmTabBatch.tabBatchStateBook`).
 * `solana_squared_step.semstate`: a batch of a SolanaSquared ledger (`PanZk.Zkvm.SolanaSquared.Book.stepStateBook`).
-* `cpmm_fission.semstate`: a batch of orders on one pool (`PanZk.Zkvm.ProofFission.Book.cpmmStateBook`). -/
+* `cpmm_fission.semstate`: a batch of orders on one pool (`PanZk.Zkvm.ProofFission.Book.cpmmStateBook`).
+* `clmm_fission.semstate`: a batch of orders on one concentrated-liquidity pool (`PanZk.Zkvm.ProofFission.Clmm.clmmStateBook`).
+* `lob_fission.semstate`: a batch of makers' and takers' operations on one order book (`PanZk.Zkvm.ProofFission.Lob.lobStateBook`). -/
 
 open PanZk.Zkvm
 
@@ -19,7 +23,9 @@ def stateBooks (_ : Unit) : List (String × ByteArray × List UInt8) :=
   [("tab_turn.semstate", SemVmTabTurn.tabTurnStateBook, SemVmTabTurn.tabTurnDigest),
    ("tab_batch.semstate", SemVmTabBatch.tabBatchStateBook, SemVmTabBatch.tabBatchDigest),
    ("solana_squared_step.semstate", SolanaSquared.Book.stepStateBook, SolanaSquared.Book.stepBookDigest),
-   ("cpmm_fission.semstate", ProofFission.Book.cpmmStateBook, ProofFission.Book.cpmmBookDigest)]
+   ("cpmm_fission.semstate", ProofFission.Book.cpmmStateBook, ProofFission.Book.cpmmBookDigest),
+   ("clmm_fission.semstate", ProofFission.Clmm.clmmStateBook, ProofFission.Clmm.clmmBookDigest),
+   ("lob_fission.semstate", ProofFission.Lob.lobStateBook, ProofFission.Lob.lobBookDigest)]
 
 def main (args : List String) : IO UInt32 := do
   match args with

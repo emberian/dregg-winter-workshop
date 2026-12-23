@@ -47,6 +47,8 @@ pub mod economics;
 pub mod clock;
 pub mod evidence;
 pub mod fission;
+pub mod fission_clmm;
+pub mod fission_lob;
 pub mod gate;
 #[cfg(feature = "devnet")]
 pub mod lifecycle;

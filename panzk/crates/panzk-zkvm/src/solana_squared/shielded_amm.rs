@@ -7,7 +7,8 @@
 //! is one [`Op`]:
 //!
 //! * [`Op::Shield`] makes notes of what another account of the transaction pays in;
-//! * [`Op::Swap`] trades many owners' notes with the ledger's public pool ([`super::fission`]), at once;
+//! * [`Op::Swap`] trades many owners' notes with one public venue of the ledger, at once: a constant-product pool ([`super::fission`]),
+//!   a concentrated-liquidity pool ([`super::fission_clmm`]) or an order book ([`super::fission_lob`]), whichever account the key names;
 //! * [`Op::Bought`] makes the notes that a private child's orders bought ([`super::private_l3`]);
 //! * [`Op::Exit`] spends a note to an address above.
 //!
@@ -41,6 +42,8 @@ use dsig_sheetpan::sorted_gap_nft::BatchInsertWitness;
 use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit};
 
 use super::fission::{self, Ask, Book, Order, Pool, PoolKey};
+use super::fission_clmm::{self, ClmmKey, ClmmPool};
+use super::fission_lob::{self, LobKey, Orderbook};
 use super::routed_nullifiers::{Block, Refusal, RoutedArchive, RoutedParams, RoutedVerifier, SpendTx, closing, cover};
 use super::shielded_note::{LADDER_DEPTH, LADDER_LEVELS, TERMS_TAG, exit_binding, exit_notes, intent_notes, swap_binding};
 pub use super::shielded_note::{
@@ -229,15 +232,68 @@ fn moves(key: &ShieldedKey, ask: &Ask, paid: u64, fee: u64) -> Option<[i64; 2]> 
     (m.iter().all(|n| n.unsigned_abs() >= key.floor.max(1)) && (m[0] > 0) != (m[1] > 0)).then_some(m)
 }
 
-/// Net `offers` against `pool`: every offer is paid at the pool's price for the net order, `fee` included. `Err` has the offers whose
-/// limit that price does not meet; none when there is no net order at all.
+/// The public venue a shielded account trades with, as it is before the order.
+#[derive(Clone, Copy, Debug)]
+pub enum PublicVenue<'a> {
+    Pool(&'a PoolKey, &'a Pool),
+    Clmm(&'a ClmmKey, &'a ClmmPool),
+    Orderbook(&'a LobKey, &'a Orderbook),
+}
+
+impl PublicVenue<'_> {
+    /// What the venue pays for an order alone; `0` when it is not filled, and `None` for one it has no lane for.
+    pub fn paid(&self, ask: Ask) -> Option<u64> {
+        Some(match self {
+            PublicVenue::Pool(key, pool) => fission::replay(key, pool, &[ask])?.1[0],
+            PublicVenue::Clmm(key, pool) => fission_clmm::replay(key, pool, &[ask.into()])?.1[0],
+            PublicVenue::Orderbook(key, book) => fission_lob::replay_asks(key, book, &[ask])?.1[0],
+        })
+    }
+
+    /// The largest order of at most `max` that the venue fills: ticks and resting quotes end somewhere. `0` when it fills none.
+    fn deepest(&self, sell: bool, max: u64) -> u64 {
+        let fills = |amount: u64| self.paid(Ask { sell, amount, least: 1 }).is_some_and(|p| p != 0);
+        if fills(max) {
+            return max;
+        }
+        // An order that fills, by halves; then the last one below the least that does not.
+        let mut lo = max / 2;
+        while lo != 0 && !fills(lo) {
+            lo /= 2;
+        }
+        let mut hi = (2 * lo + 1).min(max);
+        while hi - lo > 1 && lo != 0 {
+            let mid = lo + (hi - lo) / 2;
+            if fills(mid) { lo = mid } else { hi = mid }
+        }
+        lo
+    }
+}
+
+/// [`clear_on`] a constant-product pool.
 pub fn clear(key: &ShieldedKey, amm: &PoolKey, pool: &Pool, offers: &[Offer], fee: u64) -> Result<Clearing, Vec<usize>> {
+    clear_on(key, PublicVenue::Pool(amm, pool), offers, fee)
+}
+
+/// [`clear_on`] a concentrated-liquidity pool.
+pub fn clear_clmm(key: &ShieldedKey, amm: &ClmmKey, pool: &ClmmPool, offers: &[Offer], fee: u64) -> Result<Clearing, Vec<usize>> {
+    clear_on(key, PublicVenue::Clmm(amm, pool), offers, fee)
+}
+
+/// [`clear_on`] an order book.
+pub fn clear_lob(key: &ShieldedKey, lob: &LobKey, book: &Orderbook, offers: &[Offer], fee: u64) -> Result<Clearing, Vec<usize>> {
+    clear_on(key, PublicVenue::Orderbook(lob, book), offers, fee)
+}
+
+/// Net `offers` against `venue`: every offer is paid at the venue's price for the net order, `fee` included. `Err` has the offers whose
+/// limit that price does not meet; none when there is no net order at all, or the venue is not deep enough for it.
+pub fn clear_on(key: &ShieldedKey, venue: PublicVenue<'_>, offers: &[Offer], fee: u64) -> Result<Clearing, Vec<usize>> {
     let total = |sell| offers.iter().filter(|o| o.sell == sell).map(|o| o.amount as i128).sum::<i128>();
     let given = [total(false), total(true)];
     // The rests at a net order of `amount`, and what it is paid.
     let at = |sell: bool, amount: u64| -> Option<(u64, [i64; 2], [i128; 2])> {
         let ask = Ask { sell, amount, least: 1 };
-        let paid = fission::replay(amm, pool, &[ask])?.1[0];
+        let paid = venue.paid(ask)?;
         let m = moves(key, &ask, paid, fee)?;
         let mut rest = [given[0] + m[0] as i128, given[1] + m[1] as i128];
         for o in offers {
@@ -250,7 +306,7 @@ pub fn clear(key: &ShieldedKey, amm: &PoolKey, pool: &Pool, offers: &[Offer], fe
         let short_of = !sell as usize;
         let enough = |n: u64| at(sell, n).is_some_and(|r| r.2[short_of] >= 0);
         // Under the floor the account does not trade.
-        let (mut lo, mut hi) = (0, given[sell as usize].min(LIMIT as i128 - 1) as u64);
+        let (mut lo, mut hi) = (0, venue.deepest(sell, given[sell as usize].min(LIMIT as i128 - 1) as u64));
         if hi == 0 || !enough(hi) {
             continue;
         }

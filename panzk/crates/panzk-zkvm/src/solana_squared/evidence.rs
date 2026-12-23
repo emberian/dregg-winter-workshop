@@ -44,6 +44,9 @@
 //!   machine, with a receipt of the model, a quorum's signatures or neither, as the move asks;
 //! * a pool's terms ([`fission`]), in a step ledger: one leg is a proof of all the orders a transaction brings to the pool. The
 //!   legs of the orders' owners ([`Proof::Filled`]) show their signed orders, and the orders are the proof's;
+//! * a concentrated-liquidity pool's terms ([`fission_clmm`](super::fission_clmm)) or an order book's, with its ring of makers
+//!   ([`fission_lob`](super::fission_lob)), in the same way: an order for either may have a price limit ([`Proof::Limited`]), and a leg of
+//!   a maker's account shows its signed quote ([`Proof::LobMaker`]);
 //! * a shielded account's asset and pool ([`shielded_amm`](super::shielded_amm)), in a step ledger: the commitment is of its notes,
 //!   and a leg makes notes, spends them, or trades many owners' notes with the public pool by one order;
 //! * a child ledger whose programs are private ([`private_l3`]), in a step ledger: like an instance whose batches are one proof, with
@@ -57,7 +60,9 @@ use dsig_field::rng::XofRng;
 use dsig_slab::SlabCircuitProof;
 
 use super::batch::{BatchProof, receive};
-use super::fission::{self, Filled, PoolKey, PoolLeg};
+use super::fission::{self, Filled, Limited, PoolKey, PoolLeg};
+use super::fission_clmm::{ClmmKey, ClmmLeg};
+use super::fission_lob::{LobKey, LobLeg, MakerFilled};
 use super::gate::{self, GateProof};
 use super::guarded_wallet::{Policy, WalletLeg};
 use super::operator::signed_by;
@@ -220,6 +225,8 @@ pub enum VkDesc {
     Gate,
     QwenGate(GateKey),
     FissionedPool(PoolKey),
+    FissionedClmm(ClmmKey),
+    FissionedOrderbook(LobKey),
     Shielded(ShieldedKey),
     /// A child ledger of private programs, by its [`StepChain::digest`].
     PrivateStep(Digest),
@@ -239,6 +246,8 @@ impl VkDesc {
             VkDesc::Gate => gate::key_digest(),
             VkDesc::QwenGate(key) => key.digest(),
             VkDesc::FissionedPool(key) => key.digest(),
+            VkDesc::FissionedClmm(key) => key.digest(),
+            VkDesc::FissionedOrderbook(key) => key.digest(),
             VkDesc::Shielded(key) => key.digest(),
             VkDesc::PrivateStep(chain) => private_l3::vk_digest(chain),
         }
@@ -257,6 +266,8 @@ impl VkDesc {
             | VkDesc::Gate
             | VkDesc::QwenGate(_)
             | VkDesc::FissionedPool(_)
+            | VkDesc::FissionedClmm(_)
+            | VkDesc::FissionedOrderbook(_)
             | VkDesc::Shielded(_)
             | VkDesc::PrivateStep(_) => None,
         }
@@ -302,6 +313,14 @@ pub enum Proof {
     FissionedPool(Box<PoolLeg>),
     /// The leg of a signature key's account by an order its owner signed.
     Filled(Box<Filled>),
+    /// The orders a concentrated-liquidity pool took.
+    FissionedClmm(Box<ClmmLeg>),
+    /// The operations an order book took.
+    FissionedOrderbook(Box<LobLeg>),
+    /// [`Proof::Filled`] by an order with a price limit.
+    Limited(Box<Limited>),
+    /// The leg of a signature key's account by a quote it signed for an order book.
+    LobMaker(Box<MakerFilled>),
     /// A leg of an account of shielded notes.
     Shielded(Box<ShieldedLeg>),
     /// A batch of a child ledger of private programs.
@@ -1161,6 +1180,16 @@ impl Backend<Proof> for Verifier<'_> {
             },
             Proof::QwenGate(p) => self.check_qwen_gate(vk, st, p),
             Proof::FissionedPool(p) if self.name(&p.key.digest()) == *vk => self.step_ledger().and_then(|of| self.orders.pool(st, p, of.profile)),
+            Proof::FissionedClmm(p) if self.name(&p.key.digest()) == *vk => self.step_ledger().and_then(|of| self.orders.clmm(st, p, of.profile)),
+            Proof::FissionedOrderbook(p) if self.name(&p.key.digest()) == *vk => {
+                self.step_ledger().and_then(|of| self.orders.orderbook(st, p, of.profile))
+            }
+            Proof::Limited(l) if self.name(&VkDesc::Signer(l.filled.signer).digest()) == *vk => {
+                self.step_ledger().and_then(|of| self.orders.limited(&step::wide(&of.instance()), st, l))
+            }
+            Proof::LobMaker(m) if self.name(&VkDesc::Signer(m.signer).digest()) == *vk => {
+                self.step_ledger().and_then(|of| self.orders.quoted(&step::wide(&of.instance()), st, m))
+            }
             Proof::Shielded(p) if self.name(&p.key.digest()) == *vk => {
                 self.step_ledger().and_then(|of| p.verify(&of.instance(), st, &self.orders, of.profile))
             }
