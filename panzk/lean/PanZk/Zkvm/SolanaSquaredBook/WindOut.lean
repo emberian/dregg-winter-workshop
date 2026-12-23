@@ -19,8 +19,12 @@ and `ESCAPE`, by their checks. An escape shows a path from the settled root to a
   (`l1Backend`), the holder of the same key has at least as many out of the frozen vault. An account without a floor leaves whole. One
   whose floor is a program leaves whole when the program runs on its state, as a leg does. A treasury is paid by updates of its circuit, one after
   another, so its floor holds to the end (`frozen_treasury_keeps_its_floor`), and it always has a next one (`treasury_has_a_next_update`).
-* `unread_key_never_moves`: an account under a key L1 does not read (a post-quantum wallet's, a pool's, a child ledger's) has no way out of a
-  frozen vault. No leg of it settles in the live one either, so its lamports are out of reach from the day they come.
+* `every_vk_account_can_escape_frozen_vault`: **an account under any other key goes on by proofs.** A post-quantum wallet, a pool or a child ledger is
+  its key's to move. A finished check of a proof under that key, of a leg that names this vault and a recipient, pays what the leg releases, and the next leg goes on
+  from the commitment it left (`Moves.leave`). `proved_exit_keeps_the_floor`: each is a leg like any other, so what the account's floor asks of
+  its key holds of it. The ledger's clock goes on with Solana's, so a key that waits for a slot gets there.
+* `unread_key_never_moves`: under a key that is none L1 makes, no tree of one-time keys, and that no finished check is under, an account does not move, in the frozen vault or
+  the live one. `only_lamports_are_owed`: what else accounts hold is of the ledger's own mints. The vault has none of it.
 
 Two things may stay behind. A treasury keeps what is less than any update of its circuit releases. And a Solana account is paid at its own address:
 where that is an address some program of the ledger derives, whoever can move it on L1 is that program there, if it is deployed.
@@ -113,6 +117,8 @@ structure Vault where
   reclaimed : List Nat
   /-- What was paid to accounts of the ledger: the place of each, and lamports. -/
   escaped : List (Nat × Nat)
+  /-- Where a proved leg out of the frozen vault left its account: the place, and the commitment after. The last leg first. -/
+  went : List (Nat × Dg)
   lamports : Nat
 
 def Vault.taken (v : Vault) : Nat := amt (v.deposits.take v.inbox)
@@ -174,6 +180,29 @@ def Opens (H : Comp) (Q : Asked) (root : Dg) (i : Nat) (R : List Dg) : Prop :=
     (∃ sibs : List Dg, sibs.length = depth ∧ Path H Q sibs i (chain H R) acc) ∧
     ChainIn H Q Dg.zero [acc, done, x] ∧ ChainIn H Q Dg.zero [chain H [acc, done, x], reg, y] ∧ root = chain H [chain H [acc, done, x], reg, y]
 
+/-- The commitment of the account at the place `i`, which the settled state has with `c`. -/
+def stand : List (Nat × Dg) → Nat → Dg → Dg
+  | [], _, c => c
+  | e :: m, i, c => if e.1 = i then e.2 else stand m i c
+
+/-- How many legs the account at the place `i` has had since. -/
+def legs (went : List (Nat × Dg)) (i : Nat) : Nat := went.countP fun e => e.1 == i
+
+/-- What a leg out of the frozen vault names as its transaction: the vault, the account, and who is paid. -/
+def exitTx (H : Comp) (vault k to : Dg) : Dg := chain H [vault, k, to, ⟨12#64, 0#64, 0#64, 0#64⟩]
+
+/-- **A leg out of the frozen vault**, as the holder of a key proves it: the account at `k`, under `x`, goes from `before` to `com` and releases what `d0` takes, to
+`to`. For the instance it names the vault, which no live ledger's leg does. -/
+def exitLeg (H : Comp) (vault k x to before com : Dg) (d0 nonce slot : Word) : Dg :=
+  chain H (legOf (exitTx H vault k to) k com d0 0#64 0#64 before x vault nonce slot)
+
+/-- The settled ledger's slot, by the blocks over its root. -/
+def Clock (H : Comp) (Q : Asked) (root : Dg) (slot : Word) : Prop :=
+  ∃ (a reg : Dg) (vault bond : Word), ChainIn H Q Dg.zero [a, reg, ⟨vault, slot, bond, 0#64⟩] ∧ root = chain H [a, reg, ⟨vault, slot, bond, 0#64⟩]
+
+/-- How many slots a proof may take from when it is made for until it is shown. -/
+def proofAge : Nat := 9000
+
 /-- One instruction in slot `now`, with whom it pays. -/
 inductive Moves {M : Type} (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (now : Nat) : Vault → List (Dg × Nat) → Vault → Prop where
   | deposit (v : Vault) (back : Dg) (n : Nat) (live : v.frozen = false) :
@@ -192,10 +221,18 @@ inductive Moves {M : Type} (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (n
       (takes : Takes H Q N vault R (out v.escaped i) p to n) (some_ : 0 < n) (fits : out v.escaped i + n ≤ lamportsOf R)
       (within : v.left + n ≤ v.taken - amt v.exits) (rich : n ≤ v.lamports) :
       Moves H Q N vault now v [(to, n)] { v with escaped := (i, n) :: v.escaped, lamports := v.lamports - n }
+  /-- A leg of a key's account, proved under the key for the slot `t` of Solana. It may release nothing and only change the state. -/
+  | leave (v : Vault) (k x m fl cm pt to com : Dg) (n t : Nat) (d0 began slot : Word) (frozen : v.frozen = true)
+      (opens : Opens H Q v.root (slotOf k) [k, x, m, fl, cm, pt]) (keyed : Keyed m) (clock : Clock H Q v.root began)
+      (when : v.settledAt ≤ t ∧ t ≤ now ∧ now ≤ t + proofAge) (at_ : slot.toNat = began.toNat + (t - v.settledAt)) (moves : d0.toInt = -(n : Int))
+      (shown : N.proves x (exitLeg H vault k x to (stand v.went (slotOf k) cm) com d0 (m.b + w64 (legs v.went (slotOf k))) slot) = true)
+      (fits : out v.escaped (slotOf k) + n ≤ lamportsOf [k, x, m, fl, cm, pt]) (within : v.left + n ≤ v.taken - amt v.exits) (rich : n ≤ v.lamports) :
+      Moves H Q N vault now v [(to, n)]
+        { v with escaped := (slotOf k, n) :: v.escaped, went := (slotOf k, com) :: v.went, lamports := v.lamports - n }
 
 /-- A vault some instructions led to from an opened one. -/
 inductive Reached {M : Type} (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) : Vault → Prop where
-  | opened (root : Dg) (now lease wind : Nat) : Reached H Q N vault ⟨[], 0, [], root, now, lease, wind, false, [], [], [], 0⟩
+  | opened (root : Dg) (now lease wind : Nat) : Reached H Q N vault ⟨[], 0, [], root, now, lease, wind, false, [], [], [], [], 0⟩
   | then_ {v v' : Vault} {ps : List (Dg × Nat)} (now : Nat) (h : Reached H Q N vault v) (m : Moves H Q N vault now v ps v') : Reached H Q N vault v'
 
 variable {M : Type} {N : Native M} {vault : Dg}
@@ -268,6 +305,11 @@ theorem reached_kept {v : Vault} (h : Reached H Q N vault v) : Kept' v := by
       refine ⟨?_, k.inbox, ?_, fun q => absurd (frozen.symm.trans q) (by decide), k.once, k.untaken, k.exits⟩
       · simp only [Vault.untaken, Vault.left, List.map_cons, List.sum_cons] at hs ⊢; omega
       · have := k.covered; simp only [Vault.taken, Vault.left, List.map_cons, List.sum_cons] at this within ⊢; omega
+    | leave k' x m fl cm pt to com n t d0 began slot frozen opens keyed clock when at_ moves shown fits within rich =>
+      have hs := k.sum
+      refine ⟨?_, k.inbox, ?_, fun q => absurd (frozen.symm.trans q) (by decide), k.once, k.untaken, k.exits⟩
+      · simp only [Vault.untaken, Vault.left, List.map_cons, List.sum_cons] at hs ⊢; omega
+      · have := k.covered; simp only [Vault.taken, Vault.left, List.map_cons, List.sum_cons] at this within ⊢; omega
 
 /-- **No exit and no deposit is paid twice**, and no deposit that a batch took in is reclaimed: it is in the ledger's accounts. -/
 theorem windout_no_double_claim {v : Vault} (h : Reached H Q N vault v) :
@@ -284,6 +326,7 @@ theorem frozen_for_good {now : Nat} {v v' : Vault} {ps : List (Dg × Nat)} (m : 
   | claim => exact ⟨f, rfl, rfl, rfl, rfl⟩
   | reclaim => exact ⟨f, rfl, rfl, rfl, rfl⟩
   | escape => exact ⟨f, rfl, rfl, rfl, rfl⟩
+  | leave => exact ⟨f, rfl, rfl, rfl, rfl⟩
 
 /-! ## The ledger under the root -/
 
@@ -417,6 +460,21 @@ theorem left_is (nb : ¬ Broken H Q) {v : Vault} (h : Reached H Q N vault v) : �
         · obtain rfl := one_at_place u.good.ledger.slots m hx q
           simp only [out, ite_true]; omega
         · simp only [out, q, ite_false]; omega
+    | leave k' x m fl cm pt to com n t d0 began slot' frozen opens keyed clock when at_ moves shown fits within rich =>
+      have u' : Under H Q v s := ⟨u.good, u.within, u.asked, u.root, u.backed, u.vault⟩
+      obtain ⟨l, b⟩ := ih u'
+      obtain ⟨e, m, pl, q⟩ := opens_account nb u' opens
+      rw [← pl] at fits ⊢
+      rw [← q] at fits
+      have c := outOf_cons (n := n) (m := v.escaped) u.good.ledger.slots m
+      rw [lamportsOf_enc (u.good.ledger.accounts e m)] at fits
+      refine ⟨?_, fun x hx => ?_⟩
+      · simp only [Vault.left, List.map_cons, List.sum_cons] at l ⊢; omega
+      · have hb := b x hx
+        by_cases q : slot e.1 = slot x.1
+        · obtain rfl := one_at_place u.good.ledger.slots m hx q
+          simp only [out, ite_true]; omega
+        · simp only [out, q, ite_false]; omega
 
 /-- **No account is paid more than it had.** -/
 theorem escapes_within (nb : ¬ Broken H Q) {v : Vault} (h : Reached H Q N vault v) {s : L2State} (u : Under H Q v s) :
@@ -523,13 +581,14 @@ theorem no_permanent_lock_under_dead_committee (nb : ¬ Broken H Q) {v : Vault} 
 
 /-! ## A freeze takes no account from its holder -/
 
-/-- The holder of the key L1 saw in `p` signs for `to`: the consent, or for a treasury this update of it. -/
+/-- The holder of the key L1 saw in `p` signs for `to`: the consent, or for a treasury this update of it. (A key that L1 knows by proofs alone proves its
+exit instead: `every_vk_account_can_escape_frozen_vault`.) -/
 def Agrees (H : Comp) (Q : Asked) (N : Native M) (vault k x to : Dg) : Seen M → Prop
   | .signer pk => N.signs pk (wide (consentFor H vault k to)) = true
   | .program _ _ owner _ _ => N.signs owner (wide (consentFor H vault k to)) = true
   | .vault _ _ owner i o _ => N.signs owner (wide (releaseTo H vault k to i o)) = true
   | .oneTime _ _ => ∃ ps path, SigOk H Q x lastKey (consentFor H vault k to) ps path
-  | .tx _ => False
+  | .tx _ | .proof => False
 
 theorem keyed_vk (k : Key) (v : VkAccount) : ∃ m fl pt, enc k (.vk v) = [nar k, nar v.vk, m, fl, nar v.commitment, pt] ∧ Keyed m ∧
     (m.a = tagPlain ∨ m.a = tagFloor) := by
@@ -572,6 +631,7 @@ theorem taken_as_by_a_leg {inst : Dg} {k : Key} {v : VkAccount} (gv : GoodVk v) 
     exact ⟨_, n, .treasury _ _ _ _ to 0 floor circuit owner i n ws keyed made (by simpa using sat) (by simpa [Agrees] using agrees),
       by omega, by omega, by omega⟩
   | tx m => exact absurd h id
+  | proof => exact absurd agrees id
 
 /-- **A freeze takes no account from its holder**: in a frozen vault that has paid an account nothing yet, whoever could have moved lamports out of
 it by a leg on L1 is paid at least as many. -/
@@ -587,12 +647,110 @@ theorem who_could_move_it_can_leave (nb : ¬ Broken H Q) {v : Vault} (h : Reache
     show out v.escaped (slot k) + n ≤ lam (.vk w); rw [whole]; omega)
   exact ⟨v', n, m, le⟩
 
-/-- **A key L1 does not read never moved its account.** Where the key of an account is no key L1 makes and signs nothing as a tree of one-time
-keys, the frozen vault pays it to nobody, and the live one accepts no leg of it: the freeze is not what locks it. -/
+/-! ## An account goes on by proofs -/
+
+/-- The slot shown is the settled ledger's. -/
+theorem clock_true (nb : ¬ Broken H Q) {v : Vault} {s : L2State} (u : Under H Q v s) {began : Word} (h : Clock H Q v.root began) : began.toNat = s.slot := by
+  obtain ⟨a, reg, vlt, bond, hq, e⟩ := h
+  have e' : chain H [a, reg, ⟨vlt, began, bond, 0#64⟩] = chain H [nar (header (commit H) s).accountTreeRoot, treeRoot H depth (setLeaf s.registry),
+      ⟨vaultW s.vault, w64 s.slot, w64 s.bondPool, 0#64⟩] := by
+    rw [← e, u.root]; simp only [rootOf, headerRoot, header, commit, nar_wide]
+  have t := (List.cons.inj (List.cons.inj (List.cons.inj (chain_eq nb hq u.asked.2 e')).2).2).1
+  simp only [Dg.mk.injEq] at t
+  rw [t.2.1]
+  exact Nat.mod_eq_of_lt u.good.slot
+
+/-- Whoever has the ledger shows its slot. -/
+theorem clock_opens {v : Vault} {s : L2State} (u : Under H Q v s) : Clock H Q v.root (w64 s.slot) :=
+  ⟨_, _, _, _, u.asked.2, by rw [u.root]; simp only [rootOf, headerRoot, header, commit, nar_wide]⟩
+
+/-- A proved exit is a leg L1 accepts of the account's own key, as it would a live ledger's. -/
+theorem proved_leg {k x to before com : Dg} {d0 nonce slot : Word} (h : N.proves x (exitLeg H vault k x to before com d0 nonce slot) = true) :
+    (l1Backend H Q N vault).leg (wide x) (legSt (exitTx H vault k to) k com d0 0#64 0#64 before nonce slot) .proof = true := by
+  simp only [l1Backend, decide_eq_true_eq]
+  exact ⟨_, _, _, _, _, _, _, _, _, _, rfl, rfl, h⟩
+
+/-- **Every account of a key can leave a frozen vault by its own key.** The holder has a proof under the key, whatever kind of key it is, of a leg that takes the account from
+the commitment it stands at, for a slot the ledger's clock has come to, and releases `n` lamports to `to`. If the account still has them, the vault pays them, whatever
+it paid before; and the account stands where the leg left it, so the holder goes on from there. Nobody else is asked for anything. -/
+theorem every_vk_account_can_escape_frozen_vault (nb : ¬ Broken H Q) {v : Vault} (h : Reached H Q N vault v) (f : v.frozen = true) {s : L2State}
+    (u : Under H Q v s) {k : Key} {w : VkAccount} (here : (k, .vk w) ∈ s.accounts) {now t n : Nat} {to com : Dg} {d0 slot' : Word}
+    (when : v.settledAt ≤ t ∧ t ≤ now ∧ now ≤ t + proofAge) (at_ : slot'.toNat = s.slot + (t - v.settledAt)) (moves : d0.toInt = -(n : Int))
+    (shown : N.proves (nar w.vk) (exitLeg H vault (nar k) (nar w.vk) to (stand v.went (slot k) (nar w.commitment)) com d0
+      (w64 w.nonce + w64 (legs v.went (slot k))) slot') = true)
+    (fits : out v.escaped (slot k) + n ≤ lam (.vk w)) :
+    ∃ v', Moves H Q N vault now v [(to, n)] v' ∧ v'.frozen = true ∧ Under H Q v' s ∧ out v'.escaped (slot k) = out v.escaped (slot k) + n ∧
+      stand v'.went (slot k) (nar w.commitment) = com ∧ legs v'.went (slot k) = legs v.went (slot k) + 1 := by
+  have g := u.good.ledger.accounts _ here
+  have open_ := account_opens u here
+  have still_ := stays_ge (m := v.escaped) here
+  obtain ⟨l, low⟩ := left_is nb h u
+  have sol := (windout_solvent h u).resolve_left nb
+  have c := outOf_stays u.good.ledger.accounts low
+  have b := u.backed
+  have hv := u.vault
+  unfold Backed supply at b
+  simp only [ite_true] at b
+  have all := lamportsOf_enc (k := k) g
+  obtain ⟨m, fl, pt, e, keyed, _⟩ := keyed_vk k w
+  have mb : m.b = w64 w.nonce := by
+    have := e; simp only [enc, List.cons.injEq] at this; rw [← this.2.2.1]
+  have pl : slotOf (nar k) = slot k := rfl
+  simp only at open_ still_
+  rw [e] at open_ all
+  refine ⟨_, .leave v (nar k) (nar w.vk) m fl (nar w.commitment) pt to com n t d0 (w64 s.slot) slot' f open_ keyed (clock_opens u) when
+    (by rw [at_, w64_toNat u.good.slot]) moves (by rw [mb]; exact shown) (by rw [all]; exact fits) (by omega) (by omega), f,
+    ⟨u.good, u.within, u.asked, u.root, u.backed, u.vault⟩, ?_, ?_, ?_⟩
+  · simp only [out, pl, ite_true]; omega
+  · simp only [stand, pl, ite_true]
+  · simp only [legs, pl, List.countP_cons, beq_self_eq_true, ite_true]
+
+/-- With one leg for all it still has, nothing stays behind. -/
+theorem leaves_whole (nb : ¬ Broken H Q) {v : Vault} (h : Reached H Q N vault v) (f : v.frozen = true) {s : L2State}
+    (u : Under H Q v s) {k : Key} {w : VkAccount} (here : (k, .vk w) ∈ s.accounts) {now t : Nat} {to com : Dg} {d0 slot' : Word}
+    (when : v.settledAt ≤ t ∧ t ≤ now ∧ now ≤ t + proofAge) (at_ : slot'.toNat = s.slot + (t - v.settledAt))
+    (moves : d0.toInt = -((lam (.vk w) - out v.escaped (slot k) : Nat) : Int))
+    (shown : N.proves (nar w.vk) (exitLeg H vault (nar k) (nar w.vk) to (stand v.went (slot k) (nar w.commitment)) com d0
+      (w64 w.nonce + w64 (legs v.went (slot k))) slot') = true) :
+    ∃ v', Moves H Q N vault now v [(to, lam (.vk w) - out v.escaped (slot k))] v' ∧ out v'.escaped (slot k) = lam (.vk w) := by
+  have le := escapes_within nb h u _ here
+  simp only at le
+  obtain ⟨v', m, _, _, o, _⟩ := every_vk_account_can_escape_frozen_vault nb h f u here when at_ moves shown (by omega)
+  exact ⟨v', m, by omega⟩
+
+/-- **A proved exit is one the account's floor allows**, as every leg of its key is. The committee's end lets nobody around a floor. -/
+theorem proved_exit_keeps_the_floor {allows : Floors} {f : Digest} {x : Dg} (holds : FloorHolds (l1Backend H Q N vault) allows f (wide x))
+    {k to before com : Dg} {d0 nonce slot : Word} (h : N.proves x (exitLeg H vault k x to before com d0 nonce slot) = true) :
+    allows f (legSt (exitTx H vault k to) k com d0 0#64 0#64 before nonce slot) := holds _ _ (proved_leg h)
+
+/-- **Lamports are all a vault owes.** It has nothing of any other asset, and never took any in: what an account's port holds beside lamports is of a mint of the
+ledger's own, and its worth ends with the ledger. -/
+theorem only_lamports_are_owed {v : Vault} {s : L2State} (u : Under H Q v s) {a : Asset} (other : a ≠ native) : net s.vault a = 0 := by
+  obtain ⟨n, _, e⟩ := u.good.vault
+  simp [e, net, other.symm]
+
+/-- **A proof for one recipient pays no other**: the statement a proof is of names who is paid, and the vault, the account and the commitment it goes from. -/
+#tooth tooth_a_proof_for_one_is_no_proof_for_another : ¬ Broken H Q → ∀ {k x to before com k' x' to' before' com' vault' : Dg} {d0 nonce slot d0' nonce' slot' : Word},
+    ChainIn H Q Dg.zero [vault, k, to, ⟨12#64, 0#64, 0#64, 0#64⟩] → ChainIn H Q Dg.zero [vault', k', to', ⟨12#64, 0#64, 0#64, 0#64⟩] →
+    ChainIn H Q Dg.zero (legOf (exitTx H vault k to) k com d0 0#64 0#64 before x vault nonce slot) →
+    ChainIn H Q Dg.zero (legOf (exitTx H vault' k' to') k' com' d0' 0#64 0#64 before' x' vault' nonce' slot') →
+    exitLeg H vault k x to before com d0 nonce slot = exitLeg H vault' k' x' to' before' com' d0' nonce' slot' →
+    vault = vault' ∧ k = k' ∧ x = x' ∧ to = to' ∧ before = before' ∧ com = com' ∧ d0 = d0' ∧ nonce = nonce' ∧ slot = slot' := by
+  intro nb k x to before com k' x' to' before' com' vault' d0 nonce slot d0' nonce' slot' ht ht' hl hl' e
+  have e := chain_eq nb hl hl' e
+  simp only [legOf, callOf, List.cons_append, List.nil_append, List.cons.injEq, Dg.mk.injEq, and_true, true_and] at e
+  obtain ⟨et, ek, ec, ed, eb, ex, ev, en, es⟩ := e
+  have t := chain_eq nb ht ht' et
+  simp only [List.cons.injEq, and_true] at t
+  exact ⟨ev, ek, ex, t.2.2, eb, ec, ed, en, es⟩
+
+/-- **An account under a key nobody can show anything of does not move**: where it is no key L1 makes, signs nothing as a tree of one-time
+keys, and no finished check is under it, the frozen vault pays it to nobody, and the live one accepts no leg of it. The freeze is not what locks it. -/
 theorem unread_key_never_moves {inst : Dg} {k : Key} {v : VkAccount} (none_ : ∀ q, N.made q = true → nar v.vk ≠ N.vk q)
-    (tree : ∀ i m ps path, ¬ SigOk H Q (nar v.vk) i m ps path) :
-    (∀ st p, (l1Backend H Q N inst).leg v.vk st p = false) ∧ ∀ paid p to n, ¬ Takes H Q N vault (enc k (.vk v)) paid p to n := by
-  refine ⟨fun st p => ?_, fun paid p to n t => ?_⟩
+    (tree : ∀ i m ps path, ¬ SigOk H Q (nar v.vk) i m ps path) (unproved : ∀ d, N.proves (nar v.vk) d = false) :
+    (∀ st p, (l1Backend H Q N inst).leg v.vk st p = false) ∧ (∀ paid p to n, ¬ Takes H Q N vault (enc k (.vk v)) paid p to n) ∧
+      ∀ to before com d0 nonce slot, N.proves (nar v.vk) (exitLeg H vault (nar k) (nar v.vk) to before com d0 nonce slot) = false := by
+  refine ⟨fun st p => ?_, fun paid p to n t => ?_, fun _ _ _ _ _ _ => unproved _⟩
   · refine Bool.eq_false_iff.2 fun h => ?_
     simp only [l1Backend, decide_eq_true_eq] at h
     obtain ⟨tx, key, com, d0, a, d1, before, x, nonce, slot, ev, _, h⟩ := h
@@ -604,6 +762,7 @@ theorem unread_key_never_moves {inst : Dg} {k : Key} {v : VkAccount} (none_ : �
     | vault => exact none_ _ h.1 h.2.1
     | oneTime ps path => exact tree _ _ _ _ h
     | tx m => exact h
+    | proof => rw [unproved] at h; cases h
   · obtain ⟨m, fl, pt, e, keyed, _⟩ := keyed_vk k v
     rw [e] at t
     generalize ex : nar v.vk = x at t none_ tree
@@ -712,7 +871,7 @@ theorem treasury_has_a_next_update {unit count : Nat} {c : CircuitDesc} (adm : V
 example (H : Comp) (Q : Asked) (vault k fl to : Dg) (f : Dg) (c o : Digest) :
     let N : Native Unit := ⟨fun _ _ => true, fun _ => Dg.zero, fun _ => true, fun _ _ => none,
       fun _ i o ws => evalCircuit (.mk 1 (.cons (.mul (.lit 3) (.lit 1) (.wit 0)) (.cons (.add .inp (.wit 0) .out) .nil))) i o ws,
-      fun _ _ => true, fun n => ⟨w64 n, 0#64, 0#64, 0#64⟩, fun _ => 0, fun _ => none, fun _ => none, fun _ _ _ _ _ _ => false⟩
+      fun _ _ => true, fun n => ⟨w64 n, 0#64, 0#64, 0#64⟩, fun _ => 0, fun _ => none, fun _ => none, fun _ _ _ _ _ _ => false, fun _ _ => false⟩
     ∃ p, Takes H Q N vault [k, N.vk (.vault f c o), ⟨tagFloor, 0#64, 0#64, 0#64⟩, fl, N.cell 10, ⟨1#64, 50#64, 0#64, 0#64⟩] 0 p to 3 :=
   ⟨_, .treasury _ _ _ _ _ 0 f c o 10 3 [([3], 13)] (.inr rfl) rfl
     (show evalCircuit (.mk 1 (.cons (.mul (.lit 3) (.lit 1) (.wit 0)) (.cons (.add .inp (.wit 0) .out) .nil))) 10 13 [([3], 13)] = true by decide) rfl⟩
@@ -727,14 +886,15 @@ example (H : Comp) (Q : Asked) (vault k fl to : Dg) (f : Dg) (c o : Digest) :
   | windOut _ late => omega
   | reclaim _ _ _ f => rw [live] at f; cases f
   | escape _ _ _ _ _ f => rw [live] at f; cases f
+  | leave _ _ _ _ _ _ _ _ _ _ _ _ _ f => rw [live] at f; cases f
   | deposit => exact live
   | settle => exact live
   | claim => exact live
 
 /-- **An account that was paid all it had is paid no more.** -/
 #tooth tooth_double_escape : ¬ Broken H Q → ∀ {now : Nat} {v v' : Vault} {s : L2State} {ps : List (Dg × Nat)}, Under H Q v s → ∀ {e : Key × Account} {n : Nat},
-    e ∈ s.accounts → out v.escaped (slot e.1) = lam e.2 → Moves H Q N vault now v ps v' → v'.escaped ≠ (slot e.1, n) :: v.escaped := by
-  intro nb now v v' s ps u e n here gone_ m
+    e ∈ s.accounts → out v.escaped (slot e.1) = lam e.2 → 0 < n → Moves H Q N vault now v ps v' → v'.escaped ≠ (slot e.1, n) :: v.escaped := by
+  intro nb now v v' s ps u e n here gone_ pos m
   have self : ∀ {α : Type} (x : α) (l : List α), l ≠ x :: l := fun x l e => by have := congrArg List.length e; simp at this
   cases m with
   | escape j _ R _ n' _ opens _ some_ fits =>
@@ -743,6 +903,13 @@ example (H : Comp) (Q : Asked) (vault k fl to : Dg) (f : Dg) (c o : Digest) :
     obtain ⟨x, hx, ps, rfl⟩ := opens_account nb u opens
     obtain rfl := one_at_place u.good.ledger.slots hx here ps
     rw [lamportsOf_enc (u.good.ledger.accounts _ hx)] at fits
+    omega
+  | leave k' x m fl cm pt to com n' t d0 began slot' _ opens _ _ _ _ _ _ fits =>
+    intro q
+    obtain ⟨ei, rfl⟩ := Prod.mk.inj (List.cons.inj q).1
+    obtain ⟨y, hy, ps, eq⟩ := opens_account nb u opens
+    obtain rfl := one_at_place u.good.ledger.slots hy here (ps.trans ei)
+    rw [← eq, lamportsOf_enc (u.good.ledger.accounts _ hy), ← ps] at fits
     omega
   | _ => exact self _ _
 
@@ -776,7 +943,8 @@ treasury's key: with lamports beyond what the floor lets one update release, no 
   fun nb _ _ u _ _ no h => let ⟨e, m, _, q⟩ := opens_account nb u h; no e m q
 
 #assert_std_axioms reached_kept windout_no_double_claim frozen_for_good opens_account left_is windout_solvent account_opens
-  escapes_within no_permanent_lock_under_dead_committee taken_as_by_a_leg who_could_move_it_can_leave unread_key_never_moves
+  escapes_within no_permanent_lock_under_dead_committee taken_as_by_a_leg who_could_move_it_can_leave clock_true proved_leg every_vk_account_can_escape_frozen_vault leaves_whole proved_exit_keeps_the_floor only_lamports_are_owed
+  unread_key_never_moves tooth_a_proof_for_one_is_no_proof_for_another
   frozen_treasury_keeps_its_floor evalCircuit_of_sat treasury_has_a_next_update tooth_an_owner_does_not_empty_a_treasury tooth_no_early_freeze tooth_double_escape tooth_reclaim_a_taken_deposit tooth_frozen_takes_nothing
   tooth_forged_escape
 

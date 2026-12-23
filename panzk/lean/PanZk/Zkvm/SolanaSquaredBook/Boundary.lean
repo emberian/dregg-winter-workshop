@@ -49,7 +49,7 @@ inductive Acts (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (now : Nat) : 
 
 /-- A port some instructions led to, the last of them in slot `clock`. -/
 inductive Since (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) : Nat → Port → Prop where
-  | opened (root : Dg) (now lease wind window : Nat) : Since H Q N vault now ⟨⟨[], 0, [], root, now, lease, wind, false, [], [], [], 0⟩, [], window⟩
+  | opened (root : Dg) (now lease wind window : Nat) : Since H Q N vault now ⟨⟨[], 0, [], root, now, lease, wind, false, [], [], [], [], 0⟩, [], window⟩
   | then_ {clock : Nat} {p p' : Port} {ps : List (Dg × Nat)} (now : Nat) (on : clock ≤ now) (h : Since H Q N vault clock p)
       (m : Acts H Q N vault now p ps p') : Since H Q N vault now p'
 
@@ -167,7 +167,7 @@ def SettlesAnyway (now : Nat) (p p' : Port) : Prop :=
 
 /-- **Without it an operator that goes on settling keeps an entry for ever**: whatever the slot, it is not taken in and the vault cannot be frozen. -/
 #tooth tooth_an_entry_left_behind : ∀ (now lease wind window n : Nat) (back root : Dg),
-    let p : Port := ⟨⟨[(back, n)], 0, [], root, 0, lease, wind, false, [], [], [], n⟩, [0], window⟩
+    let p : Port := ⟨⟨[(back, n)], 0, [], root, 0, lease, wind, false, [], [], [], [], n⟩, [0], window⟩
     ∃ p', SettlesAnyway now p p' ∧ p'.v.inbox = 0 ∧ ∀ v', Moves H Q N vault (now + lease + wind) p'.v [] v' → v'.frozen = false := by
   intro now lease wind window n back root p
   refine ⟨⟨{ p.v with root := root, settledAt := now }, p.sent, p.window⟩, ⟨root, rfl⟩, rfl, fun v' m => ?_⟩
@@ -175,7 +175,7 @@ def SettlesAnyway (now : Nat) (p p' : Port) : Prop :=
   cases m with
   | deposit _ _ live | settle _ _ _ live => exact live
   | windOut live late => simp only [p] at late; exact absurd late (Nat.lt_irrefl _)
-  | claim | reclaim | escape => cases e
+  | claim | reclaim | escape | leave => cases e
 
 /-! ## Reading below -/
 
@@ -192,7 +192,7 @@ theorem read_true {root : Dg} {s : L2State} (g : Good s) (w : StateIn H Q s) (ri
     unfold supply
     have := lamports_held g.ledger.accounts
     simp only [ite_true]; omega
-  let v : Vault := ⟨[(Dg.zero, n)], 1, [], root, 0, 0, 0, false, [], [], [], n⟩
+  let v : Vault := ⟨[(Dg.zero, n)], 1, [], root, 0, 0, 0, false, [], [], [], [], n⟩
   exact .inr (opens_account nb (v := v) ⟨g, w, ri, e, b, by simp [v, n, Vault.taken, amt, Int.toNat_of_nonneg pos]⟩ h)
 where
   lamports_held {l : Ledger} (g : ∀ e ∈ l, GoodAcc e.2) : 0 ≤ net (SolanaSquared.held l) native := by

@@ -113,6 +113,8 @@ structure Sight (H : Comp) (Q : Asked) (N : Native M) (circuitAt : Digest → Ci
   /-- Two keys L1 made have two digests, and none is a tree of one-time keys L1 hashed. -/
   keys : ∀ {a b}, N.made a = true → N.made b = true → N.vk a = N.vk b → a = b
   trees : ∀ {a n m ps path}, N.made a = true → ¬ SigOk H Q (N.vk a) n m ps path
+  /-- Nor is one the key of a proof: a key L1 reads it reads itself. -/
+  proofs : ∀ {a d}, N.made a = true → N.proves (N.vk a) d = false
 
 variable {N : Native M} {circuitAt : Digest → CircuitDesc} {floorAt : Dg → FloorSpec} {read : Digest → Nat} {inst : Dg}
 
@@ -130,6 +132,7 @@ theorem l1_vault_leg (S : Sight H Q N circuitAt floorAt read) {f : Dg} {c owner 
     | program prog c' o' i o => exact absurd (S.keys made h.1 (ev.trans h.2.1)) (by simp)
     | tx m => exact absurd h id
     | oneTime ps path => subst ev; exact absurd h (S.trees made)
+    | proof => subst ev; simp only [S.proofs made] at h; exact absurd h (by decide)
     | vault f' c' o' i o ws =>
       obtain ⟨made', e, sat, rfl, rfl, ⟨rfl, rfl, moved⟩, _⟩ := h
       obtain ⟨rfl, rfl, rfl⟩ := KeyOf.vault.inj (S.keys made made' (ev.trans e))
@@ -167,6 +170,7 @@ theorem l1_floor_sound (S : Sight H Q N circuitAt floorAt read) {allows : Floors
   | signer pk => simp [l1Backend] at h
   | tx m => simp [l1Backend] at h
   | oneTime ps path => simp [l1Backend] at h
+  | proof => simp [l1Backend] at h
 
 /-- **A treasury keeps its books on L1, across its own upgrades, on nobody's word.** L1 moved from the state `s` by a proof (of one batch
 or of a span) and the claims it established. Then the kernel's run it moved by leaves the treasury at `k` with the same floor, under a
@@ -219,6 +223,7 @@ theorem corrupt_committee_cannot_upgrade_unadmitted {claims f vk : Dg} {x : Left
   | signer pk => simp [l1Backend] at h
   | tx m => simp [l1Backend] at h
   | oneTime ps path => simp [l1Backend] at h
+  | proof => simp [l1Backend] at h
 
 /-- **A genuine proof of a weaker floor.** The circuit `c` is admitted for the floor `g`, and L1 has the finished check of that. An upgrade
 under the floor `f` names it, and all `n` of `n` members sign. L1 has no check of the statement about `f`, and refuses. -/

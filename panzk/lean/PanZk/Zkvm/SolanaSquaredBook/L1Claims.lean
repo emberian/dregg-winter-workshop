@@ -64,6 +64,8 @@ structure Native (M : Type) where
   /-- L1 carried the message with this salt out, on the accounts that paths open under a root, with these lamports for the account that pays for it, and
   came to an instruction that it does not carry out; or for an account, a path shows what is in its place. -/
   stuck : M → Dg → Dg → Dg → Word → Word → Bool
+  /-- There is a finished check, for accounts under the key with this digest, of a proof of the statement with this digest. -/
+  proves : Dg → Dg → Bool
 
 /-- What L1 saw. -/
 inductive Seen (M : Type) where
@@ -73,6 +75,8 @@ inductive Seen (M : Type) where
   | tx (m : M)
   /-- A one-time signature, which the book itself checks. -/
   | oneTime (pairs : List (Dg × Dg)) (path : List Dg)
+  /-- A finished check of a proof under the account's own key. -/
+  | proof
 
 variable {M : Type}
 
@@ -104,6 +108,7 @@ noncomputable def l1Backend (H : Comp) (Q : Asked) (N : Native M) (inst : Dg) : 
     | .vault floor circuit owner i o ws => N.made (.vault floor circuit owner) = true ∧ v = N.vk (.vault floor circuit owner) ∧ N.satisfied circuit i o ws = true ∧ before = N.cell i ∧ com = N.cell o ∧
         (a = 0#64 ∧ d1 = 0#64 ∧ d0.toInt = (i : Int) - o) ∧ N.signs owner (wide (chain H (legOf tx key com d0 a d1 before v inst nonce slot))) = true
     | .oneTime ps path => SigOk H Q v nonce.toNat (chain H (legOf tx key com d0 a d1 before v inst nonce slot)) ps path
+    | .proof => N.proves v (chain H (legOf tx key com d0 a d1 before v inst nonce slot)) = true
     | .tx _ => False)
   handover vk u _ _ _ p := decide (∃ k, Seen.key p = some k ∧ N.made k = true ∧ vk = wide (N.vk k) ∧ N.signs k.owner (N.consentTo (nar u)) = true)
   floor f vk p := match p with
@@ -126,6 +131,8 @@ inductive Call (M : Type) where
   | programLeg (tx key : Dg) (d0 a d1 : Word) (nonce slot : Word) (prog : Dg) (circuit owner : Digest) (i o : Nat)
   | vaultLeg (tx key : Dg) (d0 a d1 : Word) (nonce slot : Word) (floor : Dg) (circuit owner : Digest) (i o : Nat)
       (wires : List (List Nat × Nat))
+  /-- A leg under any key, by a finished check of a proof of it. -/
+  | provenLeg (tx key com : Dg) (d0 a d1 : Word) (before vk : Dg) (nonce slot : Word)
   | consent (by_ : Seen M) (key next : Dg) (nonce : Word)
   | floor (prog : Dg) (circuit owner : Digest)
   | vaultFloor (floor : Dg) (circuit owner : Digest)
@@ -148,6 +155,9 @@ def Call.finds (H : Comp) (N : Native M) (inst : Dg) : Call M → Option (Discha
     if N.made (.vault fl circuit owner) = true ∧ N.satisfied circuit i o ws = true ∧ (a = 0#64 ∧ d1 = 0#64 ∧ d0.toInt = (i : Int) - o) ∧
         N.signs owner (wide (chain H (legOf tx key (N.cell o) d0 a d1 (N.cell i) (N.vk (.vault fl circuit owner)) inst nonce slot))) = true then
       some (.leg tx key (N.cell o) d0 a d1 (N.cell i) (N.vk (.vault fl circuit owner)) nonce slot (.vault fl circuit owner i o ws)) else none
+  | .provenLeg tx key com d0 a d1 before vk nonce slot =>
+    if N.proves vk (chain H (legOf tx key com d0 a d1 before vk inst nonce slot)) = true then
+      some (.leg tx key com d0 a d1 before vk nonce slot .proof) else none
   | .consent p key next nonce =>
     match Seen.key p with
     | some k =>
@@ -194,6 +204,12 @@ theorem Call.finds_ok {N : Native M} {inst : Dg} {c : Call M} {d : Discharge (Se
     split at h
     · rename_i s; cases h
       exact decide_eq_true ⟨tx, key, _, d0, a, d1, _, _, nonce, slot, rfl, rfl, s.1, rfl, s.2.1, rfl, rfl, s.2.2.1, s.2.2.2⟩
+    · cases h
+  | provenLeg tx key com d0 a d1 before vk nonce slot =>
+    simp only [Call.finds] at h
+    split at h
+    · rename_i s; cases h
+      exact decide_eq_true ⟨tx, key, com, d0, a, d1, before, vk, nonce, slot, rfl, rfl, s⟩
     · cases h
   | consent p key next nonce =>
     simp only [Call.finds] at h
