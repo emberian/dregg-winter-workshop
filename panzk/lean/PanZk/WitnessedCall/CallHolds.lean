@@ -49,6 +49,16 @@ def SpongeBreakIn (qs : List (List W)) : Prop :=
 abbrev VcCollisionIn (qs : List (List UInt8)) : Prop :=
   Dsig.CollisionIn (fun x => Dsig.Emit.turboShake256List x 0x2A 32) qs
 
+/-- Two different inputs among `qs` with one output break the sponge among `qs`. -/
+theorem SpongeBreakIn.of_collision {qs : List (List W)} {x y : List W} (hx : x ∈ qs) (hy : y ∈ qs)
+    (ne : x ≠ y) (eq : Hr x = Hr y) : SpongeBreakIn qs :=
+  .inl ⟨x, hx, y, hy, ne, eq⟩
+
+/-- An input among `qs` whose output is four zero words breaks the sponge among `qs`. -/
+theorem SpongeBreakIn.of_zero {qs : List (List W)} {x : List W} (hx : x ∈ qs) (eq : Hr x = zero4) :
+    SpongeBreakIn qs :=
+  .inr ⟨x, hx, eq⟩
+
 theorem SpongeBreakIn.mono {qs rs : List (List W)} (h : SpongeBreakIn qs)
     (s : ∀ x ∈ qs, x ∈ rs) : SpongeBreakIn rs :=
   h.imp (fun c => c.mono s) fun ⟨x, hx, he⟩ => ⟨x, s x hx, he⟩
@@ -66,11 +76,11 @@ theorem Hr_length (x : List W) : (Hr x).length = 4 := by
 
 theorem hr_inj_in {qs : List (List W)} (hno : ¬ SpongeBreakIn qs) {x y : List W}
     (hx : x ∈ qs) (hy : y ∈ qs) (h : Hr x = Hr y) : x = y :=
-  Classical.byContradiction fun hne => hno (.inl ⟨x, hx, y, hy, hne, h⟩)
+  Classical.byContradiction fun hne => hno (.of_collision hx hy hne h)
 
 theorem hr_nz_in {qs : List (List W)} (hno : ¬ SpongeBreakIn qs) {x : List W}
     (hx : x ∈ qs) : Hr x ≠ zero4 :=
-  fun h => hno (.inr ⟨x, hx, h⟩)
+  fun h => hno (.of_zero hx h)
 
 /-- One sponge step pins its two four-word halves among `qs`. -/
 theorem hr_pair_in {qs : List (List W)} (hno : ¬ SpongeBreakIn qs) {a b a' b' : List W}

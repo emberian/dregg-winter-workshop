@@ -358,10 +358,3 @@ shape[restates-premise]	Dsig.Tactics.AxiomAudit.vacuous_conj_extract
 shape[restates-premise]	Dsig.Tactics.AxiomAudit.vacuous_disguised_p_to_p
 shape[restates-premise]	Dsig.Tactics.AxiomAudit.vacuous_p_to_p
 shape[restates-premise]	Dsig.Verifier.UnifiedCDyn.At.eq
-shape[unlocated-collision]	Dsig.Compiler.SlabKey.accepts_means
-shape[unlocated-collision]	Dsig.Compiler.SlabKey.call_linked
-shape[unlocated-collision]	Dsig.Compiler.SlabKey.chain_inj
-shape[unlocated-collision]	Dsig.Compiler.SlabKey.direct_binding
-shape[unlocated-collision]	Dsig.Compiler.SlabKey.root_accepts
-shape[unlocated-collision]	Dsig.Compiler.SlabKey.root_inj
-shape[unlocated-collision]	Dsig.Compiler.SlabKey.shown_mem

@@ -18,10 +18,3 @@ premise never established	SolanaLift.SbpfZkExec.FramesRel
 premise never established	SolanaLift.Transfer.Input
 proof[definitional-claim]	SolanaLift.SbpfZkExec.sext16_refines
 proof[unused-hypothesis]	SolanaLift.Refine.stack_store_at
-shape[unlocated-collision]	SolanaLift.Consensus.ChainReceipt.chain_received_is_execution
-shape[unlocated-collision]	SolanaLift.Consensus.ChainReceipt.chain_received_roots_are_execution
-shape[unlocated-collision]	SolanaLift.Consensus.ChainReceipt.slot_chain_is_execution
-shape[unlocated-collision]	SolanaLift.Consensus.Finality.received_roots_are_execution
-shape[unlocated-collision]	SolanaLift.Consensus.Finality.slot_is_execution
-shape[unlocated-collision]	SolanaLift.Consensus.SpanFinality.span_accepted_is_execution
-shape[unlocated-collision]	SolanaLift.Consensus.SpanFinality.span_is_execution

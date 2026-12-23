@@ -240,7 +240,6 @@ shape[unlocated-collision]	Dreggference.Evm.TxTreeStmt.view_sweepFold
 shape[unlocated-collision]	Dreggference.Evm.Weth9Block.chain_from
 shape[unlocated-collision]	Dreggference.Evm.Weth9Block.eq_of_root
 shape[unlocated-collision]	Dreggference.Evm.Weth9Block.writes_at
-shape[unlocated-collision]	Dreggference.Evm.Weth9Keys.transfer_called
 shape[unlocated-collision]	Dreggference.Evm.Weth9TxCall.weth9_root
 shape[unlocated-collision]	Dreggference.Finality.EthereumChain.attested_canonical
 shape[unlocated-collision]	Dreggference.Finality.EthereumChain.execution_binds
