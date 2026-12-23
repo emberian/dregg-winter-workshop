@@ -14,6 +14,11 @@ open Trjitt.Sbpf
 
 set_option autoImplicit false
 
+/-- A call, its function being known. -/
+theorem calls_at {fs : List Act} {f : Nat} {b : Act} (h : fs[f]? = some b) (d : Nat) (s : St) :
+    calls fs (d + 1) f s = (b.evalWith (calls fs d) s.enter).map s.leave := by
+  simp only [calls, h, Option.bind_some]
+
 inductive SEx where
   | slot (i : Nat)
   /-- What `r7` has. -/
