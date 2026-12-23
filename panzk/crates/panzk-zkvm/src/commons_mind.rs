@@ -1,9 +1,10 @@
 //! `CommonsMind`: an operatorless public agent living in a [`PrefixRadixUmem`] region.
 //!
-//! The state machine of `PanZk.Bushel.CommonsMindModel` (dual-substrate `CommonsMind`: 2-phase
-//! sealed-inbox + beacon open-weights `DreggWorker` `ScanSlash` AND ticketed `(t, N)` threshold
+//! Two substrates: 2-phase sealed-inbox + beacon open-weights `DreggWorker` `ScanSlash` AND ticketed `(t, N)` threshold
 //! deferred-decryption `panzk-zktls::threshold_notary` frontier APIs, anti-mail-pump escrow,
-//! floor-reserve protection on `S_floor * S_ext`, and `Immutable | SelfTimelocked` upgrades).
+//! floor-reserve protection on `S_floor * S_ext`, and `Immutable | SelfTimelocked` upgrades. It is
+//! for thoughts that need a worker's receipt or a provider's transcript. An agent whose thoughts
+//! everybody can recompute needs no lease and no court: [`crate::solana_squared::agent`].
 //!
 //! What a keeper step may take from the vault or the mail escrow, and which conditions an
 //! open-weights step, its worker and each of its receipts must meet, are decided by functions
@@ -155,7 +156,7 @@ impl core::fmt::Display for CommonsMindError {
 
 impl std::error::Error for CommonsMindError {}
 
-/// First-class cognition substrates of `CommonsMind` (`PanZk.Bushel.CommonsMindModel.CognitionSubstrate`).
+/// First-class cognition substrates of `CommonsMind`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CognitionSubstrate {
     /// Frontier API behind a ticketed `(t, N)` threshold deferred-decryption notary (`panzk-zktls`).
@@ -164,7 +165,7 @@ pub enum CognitionSubstrate {
     OpenWeights,
 }
 
-/// Constitutional upgrade policy pinned at genesis (`PanZk.Bushel.CommonsMindModel.ConstitutionMode`).
+/// Constitutional upgrade policy pinned at genesis.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConstitutionMode {
     Immutable,
@@ -568,7 +569,7 @@ impl KeeperStepCheck {
     /// The slice of [`CommonsMindSpec::epoch_grant`] the accepted step `bundle` handed to its
     /// keeper: what the Authmesh meter debits on the epoch grant, from the epoch total before
     /// the step to the total after it. `None` for a step that spent nothing.
-    /// `CommonsMindModel.spend64_debits_epoch_grant` says the meter admits every positive spend
+    /// `PanZk.Zkvm.SovereignAgent.spend_debits_epoch_grant` says the meter admits every positive spend
     /// the treasury decision accepted and ends at the same total, so slices of one epoch's
     /// accepted steps are adjacent, each attenuates the epoch grant, and no two share a unit.
     pub fn spend_grant(&self, spec: &CommonsMindSpec, bundle: &KeeperStepBundle) -> Option<AuthGrant> {

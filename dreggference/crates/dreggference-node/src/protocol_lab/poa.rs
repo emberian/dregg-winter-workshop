@@ -5,7 +5,7 @@
 //! The lab holds a single agent: a [`CommonsMindSpec`], its [`CommonsMindState`], the keyless
 //! [`UserVault`] the spec pins, and the agent's [`PrefixRadixUmem`] tree (floor prefix `0`,
 //! extension prefix `1`). Every turn is the open-weights 2-phase step of
-//! `PanZk.Bushel.CommonsMindModel` (`sealInboxFrontier`, then `revealBeacon`), submitted as a
+//! `commons_mind` (the inbox is sealed, then the beacon is known), submitted as a
 //! [`KeeperStepBundle`] to [`CommonsMindState::apply_keeper_step`] through
 //! [`crate::open_agent`]. The lab's worker runs the engine's four-layer synthetic Bonsai on the
 //! agent's tokens (constitution, cortex, sealed mail) and signs one replay receipt per generated

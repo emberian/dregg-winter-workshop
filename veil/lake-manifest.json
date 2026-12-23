@@ -175,6 +175,6 @@
    "inputRev": "v4.37.0-rc1-for-veil",
    "inherited": true,
    "configFile": "lakefile.lean"}],
- "name": "«commonsmind-veil»",
+ "name": "«closed-world»",
  "lakeDir": ".lake",
  "fixedToolchain": false}

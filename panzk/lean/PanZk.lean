@@ -296,7 +296,7 @@ import PanZk.Authmesh.DecisionSound
 import PanZk.Bushel.PrefixUmem
 import PanZk.Bushel.UmemPcm
 import PanZk.Bushel.CoreCalculus
-import PanZk.Bushel.CommonsMindModel
+import PanZk.Bushel.CommonsMindDecide
 import PanZk.Bushel.PrefixSpineSlabEmit
 import PanZk.Bushel.IdealVatWorld
 import PanZk.Bushel.RefinementContract

@@ -1,7 +1,7 @@
 import Lake
 open Lake DSL
 
-package «commonsmind-veil» where
+package «closed-world» where
   preferReleaseBuild := true
 
 -- Veil has no v4.37 tag yet: this is the head of its branch bump-v4.37.0-rc1.
@@ -12,11 +12,6 @@ require veil from git "https://github.com/verse-lab/veil.git" @ "b14c7a61bb6fc2a
 require cvc5 from git "https://github.com/abdoo8080/lean-cvc5.git" @ "25ee3a853ba38bfdcac65c146331fe8320a380ab"
 require panzk from "../panzk/lean"
 require solanaLift from "../solana-lift/lean"
-
-@[default_target]
-lean_lib «CommonsMind» where
-  srcDir := "."
-  globs := #[`CommonsMind, .submodules `CommonsMind]
 
 /-- SolanaSquared's own definitions, searched by Veil's model checker (docs/notes/solana-squared-closed-world.md). -/
 @[default_target]

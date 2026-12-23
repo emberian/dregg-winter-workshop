@@ -1,7 +1,6 @@
 import Dsig.Tooth
 import Dsig.Tactics.StdAxioms
 import PanZk.Bushel.PrefixUmem
-import PanZk.Bushel.CommonsMindModel
 
 /-! # `PanZk.Bushel.IdealVatWorld` — what a distributed actor program means
 
@@ -42,8 +41,7 @@ evaluation (`applyAction`, `idealStep_iff`).
 `vat_refusal_preserves_state`, `vat_local_abort_refines_id`, `vat_confluent_diamond`,
 `vat_suspended_no_permanent_lock`, `vat_value_and_slice_conservation`, `vat_sensory_confinement`,
 `vat_floor_exit_reserve_adequacy`, `vat_slash_forfeits_bond_and_cancels_effect`,
-`watched_step_is_ideal`, the `CommonsMind` embedding (`commonsMind_postMail_is_confluent_step`,
-`commonsMind_any_keeper_steps`), and `#tooth` falsifiers for dropped guards and assumptions.
+`watched_step_is_ideal`, `hostless_any_keeper_steps`, and `#tooth` falsifiers for dropped guards and assumptions.
 
 ## What the optimistic rules do and do not promise
 
@@ -1470,11 +1468,11 @@ Each attack below is a trace. The ideal world either has no such trace, or has i
 an assumption that is named.
 
 1. **Rerolling keeper.** A keeper of a hostless vat reruns a turn hoping for a different thought.
-   *Forbidden.* The stepper is not an input of `runTurn`: `commonsMind_any_keeper_steps`. A keeper
+   *Forbidden.* The stepper is not an input of `runTurn`: `hostless_any_keeper_steps`. A keeper
    chooses which enabled envelope to deliver and when. For confluent mail the order does not
    matter (`vat_confluent_diamond`). For ordinary turns the order is the keeper's, so a program
-   that needs one must read it from its own state (the sealed inbox frontier of
-   `CommonsMindModel`), and any sampling randomness must arrive in the envelope or the state:
+   that needs one must read it from its own state (the cut of
+   `PanZk.Zkvm.SovereignAgent`), and any sampling randomness must arrive in the envelope or the state:
    `TurnInput` has no other source.
 2. **State-withholding host.** Every host of a hosted vat stops. *Admitted, and contained.*
    Turns, bursts and claims of that vat need a host (`withholding_host_blocks_own_steps_only`);
@@ -2342,14 +2340,12 @@ theorem vat_sensory_confinement (B : Behaviors) (w : IdealVatWorld) :
       rw [mount_eq_of_sensory, mount_eq_of_sensory, runOps_sensory ops vsu.mem mem' hr]
     · simp only [List.getElem?_set_ne (Ne.symm hmu)]
 
-/-! ## 13. `CommonsMind`, `PrivateInfer`, `Keygate`, `SensorySubVat` are ordinary vats
+/-! ## 13. An agent without a host, `PrivateInfer`, `Keygate`, `SensorySubVat` are ordinary vats
 
 None of them has a rule of its own. Each is a `VatState` and a `Behavior`:
 
-* `CommonsMind` is a vat with `hosts = []`. Its `postMail` is `step_confluent`
-  (`commonsMind_postMail_is_confluent_step`), any keeper's turn is the same turn
-  (`commonsMind_any_keeper_steps`), and `CommonsMindModel.CMInv` gives its floor reserve
-  (`commonsMind_reserve`).
+* An agent that anybody may run is a vat with `hosts = []`: any keeper's turn is the same turn
+  (`hostless_any_keeper_steps`). `PanZk.Zkvm.SovereignAgent` is one on a ledger.
 * `PrivateInfer` keeps weights and prompts in `ValLeaf.sealed` leaves and speaks through
   `step_optimistic_post`.
 * `Keygate` keeps a key in a `sealed (mpcThreshold t cohort)` leaf and refuses requests that
@@ -2358,72 +2354,14 @@ None of them has a rule of its own. Each is a `VatState` and a `Behavior`:
 
 `Demo` below runs all four in one world. -/
 
-section CommonsMind
-
-open CommonsMindModel
-
-/-- A `CommonsMind` state as a vat: mailbox at `[false]`, cortex at `[true]`, no host. -/
-def cmVat (P : CMParams) (s : CMState) : VatState where
-  mem := .branch (.leaf (.joined s.inboxMask))
-    (.leaf (.rw [s.cortexHash, s.episodeSeq, s.constitutionId]))
-  slices := []
-  facts := []
-  balance := s.vaultFree + s.mailGasEscrow
-  pendingHoles := []
-  hosts := []
-  mailbox := [false]
-  floorReserve := P.floorReserve
-
-def cmWorld (P : CMParams) (s : CMState) (soup : List Envelope) : IdealVatWorld :=
-  ⟨s.epoch, [cmVat P s], soup, [], 0⟩
-
-/-- External mail for stimulus `stimId`, escrowing `gas`. -/
-def cmMail (stimId gas : Nat) : Envelope := ⟨0, 0, confluentPort, 1 <<< stimId, gas, [], 0⟩
-
-/-- **`postMail` is `step_confluent`.** Every accepted `CommonsMindModel.cmStep … (.postMail …)`
-is one confluent delivery to the vat `cmVat`: the stimulus bit is joined into the mailbox and the
-escrowed gas is the envelope's value. -/
-theorem commonsMind_postMail_is_confluent_step (P : CMParams) (s s' : CMState)
-    (stimId gasPaid : Nat) (h : cmStep P s (.postMail stimId gasPaid) = .accepted s') :
-    confluentStep
-        (cmWorld P s [cmMail stimId (s'.mailGasEscrow - s.mailGasEscrow)])
-        (cmMail stimId (s'.mailGasEscrow - s.mailGasEscrow)) =
-      some (cmWorld P s' []) := by
-  simp only [cmStep] at h
-  split at h
-  · cases h
-  · split at h
-    · cases h
-    · simp only [StepOutcome.accepted.injEq] at h
-      subst h
-      by_cases hin : bitSet s.inboxMask stimId = true
-      · simp [confluentStep, deposit, joinMailbox, MemOp.apply, cmWorld, cmVat, cmMail,
-          confluentPort, setBit, hin]
-      · simp [confluentStep, deposit, joinMailbox, MemOp.apply, cmWorld, cmVat, cmMail,
-          confluentPort, setBit, hin]
-        omega
-
 /-- **Any keeper can step a hostless vat, and it does not matter which.** -/
-theorem commonsMind_any_keeper_steps (B : Behaviors) (w : IdealVatWorld) (v : VatId)
+theorem hostless_any_keeper_steps (B : Behaviors) (w : IdealVatWorld) (v : VatId)
     (vs : VatState) (hid : HoleId) (env : Envelope) (k1 k2 : Nat)
     (hv : w.vats[v]? = some vs) (hhost : vs.hosts = []) :
     turnStep B w v k1 env = turnStep B w v k2 env ∧
     suspendStep B w v k1 env = suspendStep B w v k2 env ∧
     resumeStep B w v k1 hid env = resumeStep B w v k2 hid env := by
   simp [turnStep, suspendStep, resumeStep, hv, canStep, hhost]
-
-/-- `CMInv` gives the vat-world reserve invariant for the `CommonsMind` vat. -/
-theorem commonsMind_reserve (P : CMParams) (s : CMState) (soup : List Envelope)
-    (hinv : CMInv P s) : WorldInv (cmWorld P s soup) := by
-  refine ⟨?_, by simp [cmWorld]⟩
-  intro vs hvs
-  simp only [cmWorld, List.mem_singleton] at hvs
-  subst hvs
-  have := hinv.2.2.1
-  show P.floorReserve ≤ s.vaultFree + s.mailGasEscrow
-  omega
-
-end CommonsMind
 
 /-! ## 14. Falsifiers: what each guard is for -/
 
@@ -2541,7 +2479,7 @@ def piId : VatId := 1
 def kgId : VatId := 2
 def subId : VatId := 3
 
-/-- `CommonsMind`: a wake-up asks `PrivateInfer`, pays `5` and suspends on hole `7`. -/
+/-- The agent: a wake-up asks `PrivateInfer`, pays `5` and suspends on hole `7`. -/
 def cmBehavior : Behavior := fun inp =>
   match inp.hole, inp.env.port with
   | none, 1 =>

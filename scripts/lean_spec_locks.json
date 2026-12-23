@@ -35,16 +35,14 @@
     "hfhss/lean/Hfhss/StreamReinsPire.lean": "955a9fdb23b9b77087ef56b7931322daf422d76c122a4a0498e5638e5c14f9bf",
     "hfhss/lean/Hfhss/StreamReinsPireGame.lean": "668d415971c2e87e94be0168bbd1ebf10194be97b98203a67fb3d9f181fa374d",
     "hfhss/lean/Hfhss/ThresholdQuorumPhaseSim.lean": "9fde6ca7b8ca44f438dc2e5451e3a47360abfb4c10179aabea122d4bd6ac72c2",
-    "panzk/lean/PanZk/Bushel/CommonsMindModel.lean": "7622d3e7a84458b32cd938580a6cafe33c8fd97d4b5c53abb4b07e1266881e1c",
-    "panzk/lean/PanZk/Bushel/IdealVatWorld.lean": "16641b7d6bbfb63dac8fe4f38e31abd3fe96e1e91b4fb2f4da3ccecff5ce3244",
+    "panzk/lean/PanZk/Bushel/IdealVatWorld.lean": "f889ee6f8d174f3447f7769bd9d9661f913551a2c0759aa7cd76122229f487f6",
     "panzk/lean/PanZk/Bushel/PrefixUmem.lean": "5082e96404d87779af154e673eafc1c81040034dc667cfd7fc1db3ae9a4c3a11",
     "panzk/lean/PanZk/Bushel/RefinementContract.lean": "9fb2aebd50918784ce9796551f68f647261f2645d1f2373e0a3c9ea2aa9a81c0",
     "panzk/lean/PanZk/Bushel/UmemPcm.lean": "7658c070a7d2ac0eb088d4f93a884b21fc9179d68762a8b6eade3380009f12c1",
     "panzk/lean/PanZk/Zkvm/ExecLookup.lean": "685c96b3d34b5556e7e46d9df9cf6a00aca6c2f6a19d69ca53a26501e6529a32",
     "panzk/lean/PanZk/Zkvm/SemVmFuelDescent.lean": "af795cd168bd9e518c5675e76d7b4b92ad8367f607a0c1eaf34b6b028f63d7ce",
     "panzk/lean/PanZk/Zkvm/SemVmRefine.lean": "5be9e0306de289ad9458478a12327b1b316fff3e4e6ad695ade7f22266883e26",
-    "panzk/lean/PanZk/Zkvm/SemVmRefineCanaries.lean": "5fc21b4919e91d5b03f24d1f4c4e731afb0d927e1fb3b02fd8af1ba7136addc6",
-    "veil/CommonsMind.lean": "92adf7d1c1ab681072e2b0c59f23770fd17aff49aa53a9e2caef5d714fc8294c"
+    "panzk/lean/PanZk/Zkvm/SemVmRefineCanaries.lean": "5fc21b4919e91d5b03f24d1f4c4e731afb0d927e1fb3b02fd8af1ba7136addc6"
   },
   "anticheat": {
     "roots": [
@@ -318,7 +316,7 @@
     },
     {
       "package": "veil",
-      "module": "CommonsMind"
+      "module": "ClosedWorld.Ledger"
     }
   ],
   "kat_exes": [
