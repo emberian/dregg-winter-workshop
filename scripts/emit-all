@@ -4,9 +4,10 @@
 # runs this once before any cargo build; the files it writes are ignored by Git.
 #
 #   scripts/emit-all [options] [job|family ...]
-#     (default)      emit into a scratch root, then install into the tree each output whose bytes
-#                    differ from the file there (atomically, by rename); identical files keep their
-#                    timestamps, so cargo rebuilds nothing for them.
+#     (default)      emit into a scratch root and, as each job ends well, install into the tree
+#                    each of its outputs whose bytes differ from the file there (atomically, by
+#                    rename); identical files keep their timestamps, so cargo rebuilds nothing for
+#                    them.
 #     --check        emit into a scratch root and report each declared output that differs from,
 #                    or is missing in, the working tree; the tree is not touched. Exit 1 on any
 #                    difference or failed job.
@@ -34,7 +35,9 @@
 #   cap:        expected peak memory in GiB; with EMIT_WRAP set, each run is wrapped by it with
 #               {cap} replaced, e.g. EMIT_WRAP='env SWARM_MEM_MAX={cap}G swarm-build' on hbox, or
 #               EMIT_WRAP='/path/to/memcap {cap}' on the Mac.
-#   after:      comma-separated job names that must finish first ('-' for none).
+#   after:      comma-separated job names that must finish first ('-' for none). A cmd job also
+#               waits for every lean job that does not itself come after a cmd job: it may compile
+#               crates that include any emitted file, and a fresh clone has none until then.
 #
 # Idempotent: a rerun installs nothing when the sources did not change. Outputs ending in .gz are
 # compared by their decompressed bytes (gzip programs differ in the stream they write). Emitters stay the authority on content; a pinned
@@ -163,47 +166,6 @@ run_job() { # index
   (cd "$cwd" && echo "+ $cmd" && $wrap bash -c "$cmd") > "$log" 2>&1
 }
 
-declare -A STATE=() PIDOF=()
-for i in "${!N[@]}"; do STATE[$i]=wait; done
-failed=()
-while :; do
-  pending=0 running=0
-  for i in "${!N[@]}"; do
-    case ${STATE[$i]} in
-      run)
-        if ! kill -0 "${PIDOF[$i]}" 2>/dev/null; then
-          if wait "${PIDOF[$i]}"; then STATE[$i]=ok; echo "emit-all: ok   ${N[$i]}"
-          else STATE[$i]=fail; failed+=("${N[$i]}"); echo "emit-all: FAIL ${N[$i]} (log $LOGS/$(tr '/' '_' <<<"${N[$i]}").log)" >&2; fi
-        else running=$((running + 1)); fi ;;
-      wait) pending=$((pending + 1)) ;;
-    esac
-  done
-  [ $pending = 0 ] && [ $running = 0 ] && break
-  for i in "${!N[@]}"; do
-    [ "${STATE[$i]}" = wait ] && [ $running -lt "$JOBS" ] || continue
-    ready=1 blocked=0
-    if [ "${F[$i]}" != - ]; then
-      IFS=, read -ra deps <<<"${F[$i]}"
-      for d in "${deps[@]}"; do
-        for j in "${!N[@]}"; do
-          [ "${N[$j]}" = "$d" ] || continue
-          case ${STATE[$j]} in ok) ;; fail|skip) blocked=1 ;; *) ready=0 ;; esac
-        done
-      done
-    fi
-    if [ "${K[$i]}" = lean ]; then
-      for x in "${BROKEN[@]}"; do
-        [ "$x" = "${D[$i]}:${T[$i]}" ] && { STATE[$i]=fail; failed+=("${N[$i]} (its emitter does not build)"); echo "emit-all: FAIL ${N[$i]} (${T[$i]} does not build)" >&2; }
-      done
-      [ "${STATE[$i]}" = wait ] || continue
-    fi
-    if [ $blocked = 1 ]; then STATE[$i]=skip; failed+=("${N[$i]} (after a failed job)"); echo "emit-all: SKIP ${N[$i]}" >&2; continue; fi
-    [ $ready = 1 ] || continue
-    run_job "$i" & PIDOF[$i]=$!; STATE[$i]=run; running=$((running + 1))
-  done
-  sleep 1
-done
-
 # A .gz output is compared by its decompressed bytes: gzip implementations (GNU, Apple, zlib
 # versions) write different streams for the same content, and the content is what consumers read.
 same_bytes() {
@@ -214,9 +176,10 @@ same_bytes() {
 }
 
 # ---- compare / install ---------------------------------------------------------------------------
+# With --check, compares a finished job's outputs with the tree; otherwise installs those that differ.
 status=0 differ=0 same=0
-for i in "${!N[@]}"; do
-  [ "${STATE[$i]}" = ok ] || continue
+settle_outputs() { # index
+  local i=$1 o f files all new n
   for o in ${O[$i]}; do
     if [[ $o == */ && $CHECK = 0 && -d $OUT/$o ]]; then
       # A directory (a recorded block's is 55,000 files) in one pass with the same rules: contents
@@ -242,7 +205,70 @@ for i in "${!N[@]}"; do
       fi
     done
   done
+}
+
+# Whether lean job i comes after a cmd job, directly or through other jobs.
+after_cmd() { # index
+  local d j deps
+  [ "${F[$1]}" != - ] || return 1
+  IFS=, read -ra deps <<<"${F[$1]}"
+  for d in "${deps[@]}"; do
+    for j in "${!N[@]}"; do
+      [ "${N[$j]}" = "$d" ] || continue
+      if [ "${K[$j]}" = cmd ] || after_cmd "$j"; then return 0; fi
+    done
+  done
+  return 1
+}
+FIRST=()    # the lean jobs every cmd job waits for
+for i in "${!N[@]}"; do
+  if [ "${K[$i]}" = lean ] && ! after_cmd "$i"; then FIRST+=("$i"); fi
 done
+
+declare -A STATE=() PIDOF=()
+for i in "${!N[@]}"; do STATE[$i]=wait; done
+failed=()
+while :; do
+  pending=0 running=0
+  for i in "${!N[@]}"; do
+    case ${STATE[$i]} in
+      run)
+        if ! kill -0 "${PIDOF[$i]}" 2>/dev/null; then
+          if wait "${PIDOF[$i]}"; then STATE[$i]=ok; echo "emit-all: ok   ${N[$i]}"; settle_outputs "$i"
+          else STATE[$i]=fail; failed+=("${N[$i]}"); echo "emit-all: FAIL ${N[$i]} (log $LOGS/$(tr '/' '_' <<<"${N[$i]}").log)" >&2; fi
+        else running=$((running + 1)); fi ;;
+      wait) pending=$((pending + 1)) ;;
+    esac
+  done
+  [ $pending = 0 ] && [ $running = 0 ] && break
+  for i in "${!N[@]}"; do
+    [ "${STATE[$i]}" = wait ] && [ $running -lt "$JOBS" ] || continue
+    ready=1 blocked=0
+    if [ "${F[$i]}" != - ]; then
+      IFS=, read -ra deps <<<"${F[$i]}"
+      for d in "${deps[@]}"; do
+        for j in "${!N[@]}"; do
+          [ "${N[$j]}" = "$d" ] || continue
+          case ${STATE[$j]} in ok) ;; fail|skip) blocked=1 ;; *) ready=0 ;; esac
+        done
+      done
+    fi
+    if [ "${K[$i]}" = cmd ]; then
+      for j in "${FIRST[@]}"; do case ${STATE[$j]} in wait|run) ready=0; break ;; esac; done
+    fi
+    if [ "${K[$i]}" = lean ]; then
+      for x in "${BROKEN[@]}"; do
+        [ "$x" = "${D[$i]}:${T[$i]}" ] && { STATE[$i]=fail; failed+=("${N[$i]} (its emitter does not build)"); echo "emit-all: FAIL ${N[$i]} (${T[$i]} does not build)" >&2; }
+      done
+      [ "${STATE[$i]}" = wait ] || continue
+    fi
+    if [ $blocked = 1 ]; then STATE[$i]=skip; failed+=("${N[$i]} (after a failed job)"); echo "emit-all: SKIP ${N[$i]}" >&2; continue; fi
+    [ $ready = 1 ] || continue
+    run_job "$i" & PIDOF[$i]=$!; STATE[$i]=run; running=$((running + 1))
+  done
+  sleep 1
+done
+
 if [ $CHECK = 1 ]; then
   echo "emit-all --check: $same identical, $differ differ or missing, ${#failed[@]} job(s) failed"
 else
