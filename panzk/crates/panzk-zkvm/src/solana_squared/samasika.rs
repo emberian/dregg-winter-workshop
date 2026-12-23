@@ -752,6 +752,9 @@ impl SlotProof {
     }
 }
 
+#[path = "samasika_span.rs"]
+pub mod span;
+
 #[cfg(test)]
 #[path = "samasika_tests.rs"]
 mod tests;
