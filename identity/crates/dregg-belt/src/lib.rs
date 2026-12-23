@@ -8,6 +8,9 @@
 //! [`BeltLatchState`] is the record (`no_std` + `alloc`, for the browser vault), and [`FsBeltWal`]
 //! (feature `std`) the file it lives in for the keygate broker. Who may bind which epoch is the
 //! caller's rule; this crate keeps what was bound.
+//!
+//! [`jorts_keccak`] is a hash signature whose one-time leaves are epochs of this latch, and
+//! [`cut_the_hash`] the `(t, N)` quorum over one of its keys.
 
 extern crate alloc;
 
@@ -15,6 +18,8 @@ use alloc::vec::Vec;
 use dsig_mldsa::ct::ct_eq_bytes;
 use dsig_mldsa::keccak::{Shake256, finalize_cshake256, init_cshake256};
 
+pub mod cut_the_hash;
+pub mod jorts_keccak;
 #[cfg(feature = "std")]
 mod locked_record;
 #[cfg(feature = "std")]
