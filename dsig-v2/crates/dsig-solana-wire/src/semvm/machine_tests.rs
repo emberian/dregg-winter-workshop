@@ -104,14 +104,21 @@ fn sums_over_runs_of_words_are_their_definition() {
     let mut rng = rng();
     let ports: [&[u64]; 3] = [&[6, 4, 4, 4, 4, 9, 10, 11, 12, 21, 22, 23, 24], &[6, 21, 22, 23, 24, 0, 1, 2, 3, 13, 14, 15, 16], &[7, 13, 14, 15, 16, 30, 2, 31, 4, 9, 10, 11, 12]];
     let whole: alloc::vec::Vec<u64> = (0..32).chain([5]).collect();
-    for (ports, before, vars, coordinates) in [(&ports[..], 1, 5usize, 2usize), (&ports[1..2], 1, 5, 0), (&ports[..2], 0, 6, 1), (&[&whole[..]][..], 0, 5, 0)] {
+    // Ports of one word each, the first: there is no sum over words after it.
+    let firsts: [&[u64]; 3] = [&[6], &[21], &[7]];
+    for (ports, before, vars, coordinates) in
+        [(&ports[..], 1, 5usize, 2usize), (&ports[1..2], 1, 5, 0), (&ports[..2], 0, 6, 1), (&[&whole[..]][..], 0, 5, 0), (&firsts[..], 1, 5, 2)]
+    {
         // Drawn: beta, x, r.
         let draws: alloc::vec::Vec<E> = (0..1 + vars + coordinates).map(|_| core::array::from_fn(|_| rng.next_u64())).collect();
         let words: alloc::vec::Vec<u64> = draws.iter().flat_map(|x| x.to_vec()).collect();
         let (beta, x, r) = (&draws[0], &draws[1..1 + vars], &draws[1 + vars..]);
         let eq = |p: &[E], w: usize| p.iter().enumerate().fold(ONE, |e, (t, x)| mul(&e, &if w >> t & 1 == 1 { *x } else { add(x, &ONE) }));
         let sum = |of: &dyn Fn(&[u64]) -> E| ports.iter().enumerate().fold(ZERO, |s, (p, w)| add(&s, &mul(&eq(r, p), &of(w))));
-        let mut want = alloc::vec![sum(&|w| w[before..].iter().rev().fold(ZERO, |s, w| add(&mul(&s, beta), &eq(x, *w as usize))))];
+        let mut want = alloc::vec::Vec::new();
+        if ports.iter().all(|w| w.len() > before) {
+            want.push(sum(&|w| w[before..].iter().rev().fold(ZERO, |s, w| add(&mul(&s, beta), &eq(x, *w as usize)))));
+        }
         if before == 1 {
             want.push(sum(&|w| eq(x, w[0] as usize)));
         }

@@ -14,8 +14,9 @@ family at different shapes (`Link`).
 one-hot pointer selects:
 
 * the index sum-check `Σ_j access(j) M(j) = rv` over the `w` entry variables,
-  ending at `access~(r) · M~(r)` with `M~(r)` computed from the sent part
-  column values, the part selectors and the address polynomial;
+  ending at `access~(r) · M~(r)` with `M~(r)` computed from the parts' sent
+  values (a part's columns combined by the powers of `γ`), the part selectors
+  and the address polynomial;
 * the hosts' shares add up to `access~(r)` and `rv`;
 * per host, the row sum-check of degree `max(d + 2, 3)` against
   `access_k + λ₂ rv_k + λ live_k Σ_i α_i π(r_i)`, ending at the row summand of
@@ -331,12 +332,12 @@ def verifyBatch (bitVars : Nat) (g : SegClaims F) : VM F (List V × V) := do
 
 /-! ## The verifier's parts -/
 
-/-- `pointer_link::Coins` before the row coins: the bit point `τ_b`, one `γ`
-per coordinate, and per host its row point `τ_k`, weight `μ_k` and one mirror
+/-- `pointer_link::Coins` before the row coins: the bit point `τ_b`, the one `γ`
+whose power `c` weighs coordinate `c`, and per host its row point `τ_k`, weight `μ_k` and one mirror
 weight `α` per chunk. -/
 structure Coins where
   tauB : List V
-  gamma : List V
+  gamma : V
   tau : List (List V)
   mu : List V
   alpha : List (List V)
@@ -347,7 +348,7 @@ def bind (L : Link) : VM F Coins := do
   if L.shared then
     absorbConst SemVmLabels.pointerLinkSharedWord
   let tauB ← challenges 6
-  let gamma ← challenges L.coords
+  let gamma ← challenge
   let mut tau := []
   let mut mu := []
   let mut alpha := []
@@ -357,34 +358,42 @@ def bind (L : Link) : VM F Coins := do
     alpha := alpha ++ [← challenges L.widths.length]
   return { tauB, gamma, tau, mu, alpha }
 
-/-- `PointerLinkCo::entry_eval`: `M~(r)` from the sent part column values
-`tVals` (part-major), each part weighted by its selector
-`eq(r_≥w_k, first_k >> w_k)` (`LinkTarget::part_selectors`), and for an indexed
-target `γ_a Σ_{b < w} eq(τ_b, b) r_b`. -/
+/-- `x^n`, for `n` at least one. -/
+def power (x : V) (n : Nat) : VM F V := (List.range (n - 1)).foldlM (fun acc _ => mul acc x) x
+
+/-- `PointerLinkCo::entry_eval`: `M~(r)` from the parts' sent values `tVals`,
+each weighted by its selector `eq(r_≥w_k, first_k >> w_k)`
+(`LinkTarget::part_selectors`), and for an indexed target
+`γ^nc Σ_{b < w} eq(τ_b, b) r_b`. -/
 def entryEval (L : Link) (c : Coins) (tVals r : List V) : VM F V := do
-  let nc := L.ncols
   let mut terms := []
   for ((p, first), k) in (L.parts.zip L.placement.2).zipIdx do
     let sel ← eqIndexFactors (r.drop p.entryVars) (first >>> p.entryVars)
-    let part ← dot ((tVals.drop (k * nc)).take nc) c.gamma
-    terms := terms ++ [← prod (part :: sel)]
+    terms := terms ++ [← prod (tVals.getD k 0 :: sel)]
   if L.indexed then
     let eqB ← eqTable c.tauB
-    terms := terms ++ [← mul (c.gamma.getD nc 0) (← dot eqB r)]
+    terms := terms ++ [← mul (← power c.gamma L.ncols) (← dot eqB r)]
   sum terms
 
-/-- `PointerLinkCo::target_claims`: per part, one claim per column at the
-part's entry point `r_<w_k`. Column `c`'s weight is `eq` of
-`TargetPart::column_point`, whose coordinates are `τ_b` and then the bits of
-the column's word in the slot and above the entries. -/
+/-- Per column of a part, `eq(column_point_c, x)`: `eq` of `TargetPart::column_point`, whose coordinates are `τ_b` and then the bits
+of the column's word in the slot and above the entries. -/
+def columnPoints (c : Coins) (p : Part) (x : List V) : VM F (List V) := do
+  let low ← eqFactors c.tauB (x.take 6)
+  columnWeights low (x.drop 6) (p.columns.map p.word)
+
+/-- `Σ_c γ^c eq(column_point_c, x)`, the weight of a part's one claim: its columns' weights (`columnPoints`) combined by the powers of
+`γ`. One structured operation (`TransparentVm.Kind.runs`). -/
+def columnsWeight (c : Coins) (p : Part) (x : List V) : VM F V :=
+  let words := p.columns.map p.word
+  marked .runs (0 :: 0 :: words.length :: words) (c.tauB ++ x ++ [c.gamma]) (fun v => [v]) do
+    horner (← columnPoints c p x) c.gamma
+
+/-- `PointerLinkCo::target_claims`: per part, one claim at the part's entry
+point `r_<w_k`: its columns, combined by the powers of `γ`. -/
 def targetClaims (L : Link) (c : Coins) (r tVals : List V) : List (SegClaims F) :=
-  let nc := L.ncols
   L.parts.zipIdx.map fun (p, k) =>
-    { seg := p.seg, lo := p.slotVars, shared := r.take p.entryVars, values := (tVals.drop (k * nc)).take nc,
-      weights := fun x => do
-        let low ← eqFactors c.tauB (x.take 6)
-        columnWeights low (x.drop 6) (p.columns.map p.word)
-      runs := wordRuns 0 0 p.columns.length (p.columns.map p.word) c.tauB }
+    { seg := p.seg, lo := p.slotVars, shared := r.take p.entryVars, values := [tVals.getD k 0],
+      weights := fun x => do return [← columnsWeight c p x] }
 
 /-- `pointer_link::mirror_pi` of each chunk's part of `r`:
 `π_w(x) = Π_h x_h (1 + x_h)`. -/
@@ -401,52 +410,59 @@ def rowTarget (h : Host) (tau alpha pis : List V) (lambda lambda2 access rv : V)
   let oh ← dot alpha pis
   lin 0 [(access, 1), (← mul rv lambda2, 1), (← mul (← mul lambda live) oh, 1)]
 
-/-- `PointerLinkCo::row_summand`: from the row values `v = [en, coords..,
-chunk.., mirror..]`, `μ en (Π_i chunk_i + λ₂ Σ_c γ_c coord_c) + λ Σ_i α_i
-chunk_i mirror_i`. -/
-def rowSummand (L : Link) (c : Coins) (mu : V) (alpha : List V) (lambda lambda2 : V) (v : List V) : VM F V := do
-  let (d, nc) := (L.widths.length, L.coords)
-  let chunk := (v.drop (1 + nc)).take d
-  let mirror := v.drop (1 + nc + d)
-  let val ← dot ((v.drop 1).take nc) c.gamma
+/-- `PointerLinkCo::row_summand`: from the row values `v = [en, val, chunk..,
+mirror..]`, `val` the coordinates combined by the powers of `γ`,
+`μ en (Π_i chunk_i + λ₂ val) + λ Σ_i α_i chunk_i mirror_i`. -/
+def rowSummand (L : Link) (mu : V) (alpha : List V) (lambda lambda2 : V) (v : List V) : VM F V := do
+  let d := L.widths.length
+  let chunk := (v.drop 2).take d
+  let mirror := v.drop (2 + d)
   let oh ← dot (← (chunk.zip mirror).mapM fun (a, b) => mul a b) alpha
-  let inner ← add (← prod chunk) (← mul val lambda2)
+  let inner ← add (← prod chunk) (← mul (v.getD 1 0) lambda2)
   add (← mul (← mul (v.getD 0 0) inner) mu) (← mul oh lambda)
+
+/-- Per column `col < n` of the ports' words, `Σ_p π_p eq(word_p,col, high)`: `words` has those of each port and `π` its `eq` of the
+port. -/
+def portColumns (n : Nat) (words : List (List Nat)) (eqPi high : List V) : VM F (List V) := do
+  let used := words.flatten.eraseDups
+  -- One `eq` product per word the ports name, or the table of `high` when that is cheaper.
+  let wordEq : List (Nat × V) ←
+    if used.length * high.length ≤ 2 ^ high.length then
+      wordProducts high used
+    else do
+      let table ← eqTable high
+      pure (used.map fun w => (w, table.getD w 0))
+  (List.range n).mapM fun col => dot eqPi (words.map fun ws => (wordEq.lookup (ws.getD col 0)).getD 0)
+
+/-- `eq(low, x_<6) Σ_c γ^c Σ_p π_p eq(word_pc, x_≥6)`, the weight of a claim on words of a host's ports (`Gather::eval`): `words` has
+those of each port, `π` its `eq` of the port, and `low` is zero for the `en` words and `τ_b` for the coordinates. One structured
+operation (`TransparentVm.Kind.runs`). -/
+def portsWeight (c : Coins) (en : Bool) (words : List (List Nat)) (eqPi x : List V) : VM F V :=
+  let n := (words.headD []).length
+  marked .runs ((if en then 1 else 0) :: words.length :: n :: words.flatten) (c.tauB ++ eqPi.take words.length ++ x ++ [c.gamma])
+    (fun v => [v]) do
+    let cols ← portColumns n words eqPi (x.drop 6)
+    let low ← (if en then eqIndexFactors (x.take 6) 0 else eqFactors c.tauB (x.take 6))
+    prod ((← horner cols c.gamma) :: low)
 
 /-- `PointerLinkCo::row_claims`: the claims the row side of host `h` leaves at
 its row point `(π, ρ)`, from the row values.
 
-On the host at `ρ`: `en` and each coordinate as the `Gather` of the ports'
-words with the weights `eq(π, port)`. `Gather::eval` at `x` is
-`eq(low, x_<6) Σ_p eq(π, p) eq_at_index(x_≥6, word_p)` with `low` zero for `en`
-and `τ_b` for a coordinate.
+On the host at `ρ`: `en`, and the coordinates combined by the powers of `γ`,
+each the `Gather` of the ports' words with the weights `eq(π, port)`
+(`portsWeight`).
 
 On the pointer segment at `(π, ρ)`: each chunk's two forms, at the points
 `r_i` and `1 + r_i` followed by the bits of the chunk's offset. -/
 def rowClaims (L : Link) (c : Coins) (h : Host) (r point vals : List V) : VM F (SegClaims F × SegClaims F) := do
-  let (d, nc) := (L.widths.length, L.coords)
+  let d := L.widths.length
   let eqPi ← eqTable (point.take h.portVars)
-  let words := h.ports.map fun p => p.enWord :: p.coordWords
   let host : SegClaims F :=
-    { seg := h.seg, lo := h.strideVars, shared := point.drop h.portVars, values := vals.take (1 + nc),
+    { seg := h.seg, lo := h.strideVars, shared := point.drop h.portVars, values := vals.take 2,
       weights := fun x => do
-        let high := x.drop 6
-        let used := words.flatten.eraseDups
-        -- One `eq` product per word the ports name, or the table of `x_≥6` when that is cheaper.
-        let wordEq : List (Nat × V) ←
-          if used.length * high.length ≤ 2 ^ high.length then
-            wordProducts high used
-          else do
-            let table ← eqTable high
-            pure (used.map fun w => (w, table.getD w 0))
-        let lowEn ← eqIndexFactors (x.take 6) 0
-        let lowCoord ← eqFactors c.tauB (x.take 6)
-        (List.range (1 + nc)).mapM fun col => do
-          let gathered ← dot eqPi (words.map fun ws => (wordEq.lookup (ws.getD col 0)).getD 0)
-          prod (gathered :: (if col == 0 then lowEn else lowCoord))
-      runs := wordRuns 1 h.ports.length (1 + nc) words.flatten (c.tauB ++ eqPi.take h.ports.length) }
-  let chunk := (vals.drop (1 + nc)).take d
-  let mirror := vals.drop (1 + nc + d)
+        return [← portsWeight c true (h.ports.map fun p => [p.enWord]) eqPi x, ← portsWeight c false (h.ports.map Port.coordWords) eqPi x] }
+  let chunk := (vals.drop 2).take d
+  let mirror := vals.drop (2 + d)
   let ptr : SegClaims F :=
     { seg := h.ptrSeg, lo := 6, shared := point, values := (chunk.zip mirror).flatMap fun (a, b) => [a, b],
       weights := fun x => do
@@ -502,10 +518,10 @@ def sharedVerify (L : Link) (groups : List (SegClaims F × SegClaims F)) : VM F 
 after the run's counter word. It ends by exporting the table claims. -/
 def verify (L : Link) : VM F Unit := do
   let c ← bind L
-  let (d, nc) := (L.widths.length, L.coords)
+  let d := L.widths.length
   let rv ← recv1
   let (r, reduced) ← verifyRounds rv L.entryVars 2
-  let tVals ← recv (L.parts.length * L.ncols)
+  let tVals ← recv L.parts.length
   let access ← recv1
   let mR ← entryEval L c tVals r
   assertZero (← add reduced (← mul access mR))
@@ -524,8 +540,8 @@ def verify (L : Link) : VM F Unit := do
     let (tau, mu, alpha) := (c.tau.getD k [], c.mu.getD k 0, c.alpha.getD k [])
     let target ← rowTarget h tau alpha pis lambda lambda2 (share.getD 0 0) (share.getD 1 0)
     let (point, reduced) ← verifyRounds target h.rowVars L.rowDegree
-    let vals ← recv (1 + nc + 2 * d)
-    let summand ← rowSummand L c mu alpha lambda lambda2 vals
+    let vals ← recv (2 + 2 * d)
+    let summand ← rowSummand L mu alpha lambda lambda2 vals
     assertZero (← add reduced (← prod (summand :: (← eqFactors tau point))))
     let (host, ptr) ← rowClaims L c h r point vals
     if L.shared then

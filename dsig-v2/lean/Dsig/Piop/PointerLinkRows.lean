@@ -153,6 +153,40 @@ def rowsDefect (K : Nat) (pv m P : Nat → Nat) (en : Nat → Nat → Nat → R)
     (fun k x => σ k (x % 2 ^ pv k) (x / 2 ^ pv k))
     (fun k x => port k (x % 2 ^ pv k) (x / 2 ^ pv k)) entry τb γ τ μ
 
+/-- The lookup over rows rejects, for any way of making `τ_b` and `γ` of `q` coins that hides the
+misread port's defect on at most `B · |S|^(q-1)` of them (`lookup_link_rejects_of`). -/
+theorem rows_lookup_rejects_of (q B : Nat) (tb gm : List R → List R) (S : List R) (hS : S.Nodup) (K : Nat) (pv m P : Nat → Nat)
+    (en : Nat → Nat → Nat → R) (σ : Nat → Nat → Nat → Nat) (port : Nat → Nat → Nat → List Nat)
+    (entry : Nat → List Nat) (k₀ p₀ u₀ : Nat) (hk : k₀ < K) (hp : p₀ < P k₀)
+    (hP : P k₀ ≤ 2 ^ pv k₀) (hu : u₀ < 2 ^ m k₀) (hen : en k₀ p₀ u₀ ≠ zero)
+    (hA : ((tuples S q).filter (fun cz => decide
+        (portDefect (tb cz) (gm cz) (entry (σ k₀ p₀ u₀)) (port k₀ p₀ u₀) = zero))).length * S.length ≤ B * S.length ^ q) :
+    ((tuples S (q + ((rowVars K pv m).sum + K))).filter (fun z => decide
+        (rowsDefect K pv m P en σ port entry (tb (z.take q)) (gm (z.take q))
+          ((z.drop q).take (rowVars K pv m).sum) ((z.drop q).drop (rowVars K pv m).sum)
+          = zero))).length * S.length
+      ≤ (B + (pv k₀ + m k₀ + K)) * S.length ^ (q + ((rowVars K pv m).sum + K)) := by
+  have hp' : p₀ < 2 ^ pv k₀ := Nat.lt_of_lt_of_le hp hP
+  have hx : p₀ + 2 ^ pv k₀ * u₀ < 2 ^ (pv k₀ + m k₀) := by
+    rw [Nat.pow_add]
+    calc p₀ + 2 ^ pv k₀ * u₀ < 2 ^ pv k₀ + 2 ^ pv k₀ * u₀ := by omega
+      _ = 2 ^ pv k₀ * (u₀ + 1) := by rw [Nat.mul_add, Nat.mul_one, Nat.add_comm]
+      _ ≤ 2 ^ pv k₀ * 2 ^ m k₀ := Nat.mul_le_mul_left _ hu
+  have hmod : (p₀ + 2 ^ pv k₀ * u₀) % 2 ^ pv k₀ = p₀ := by
+    rw [Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hp']
+  have hdiv : (p₀ + 2 ^ pv k₀ * u₀) / 2 ^ pv k₀ = u₀ := by
+    rw [Nat.add_mul_div_left _ _ (Nat.two_pow_pos (pv k₀)), Nat.div_eq_of_lt hp', Nat.zero_add]
+  have h := lookup_link_rejects_of q B tb gm S hS (rowVars K pv m) (fun k => k) K
+    (fun k x => portRows (pv k) (P k) (en k) x)
+    (fun k x => σ k (x % 2 ^ pv k) (x / 2 ^ pv k))
+    (fun k x => port k (x % 2 ^ pv k) (x / 2 ^ pv k)) entry k₀ (p₀ + 2 ^ pv k₀ * u₀) hk
+    (by simp [rowVars, hk])
+    (by rw [rowVars_getD K pv m k₀ hk]; exact hx)
+    (by rw [portRows_at _ _ _ _ _ hp hP]; exact hen)
+    (by rw [hmod, hdiv]; exact hA)
+  rw [rowVars_getD K pv m k₀ hk] at h
+  exact h
+
 /-- **The lookup over rows rejects.** If an enabled port `p₀ < P_k` of lane `u₀` of host `k₀`
 reads a tuple of `C` words different from the entry its pointer selects, the defect vanishes on at
 most `(6 + C + pv_k + m_k + K) · |S|^(n-1)` of the coins `(τ_b, γ, τ_1 … τ_K, μ) ∈ S^n`,
@@ -169,30 +203,9 @@ theorem rows_lookup_rejects (S : List R) (hS : S.Nodup) (K : Nat) (pv m P : Nat 
           ((z.drop (6 + C)).take (rowVars K pv m).sum) ((z.drop (6 + C)).drop (rowVars K pv m).sum)
           = zero))).length * S.length
       ≤ ((6 + C) + (pv k₀ + m k₀ + K)) * S.length ^ ((6 + C) + ((rowVars K pv m).sum + K)) := by
-  have hp' : p₀ < 2 ^ pv k₀ := Nat.lt_of_lt_of_le hp hP
-  have hx : p₀ + 2 ^ pv k₀ * u₀ < 2 ^ (pv k₀ + m k₀) := by
-    rw [Nat.pow_add]
-    calc p₀ + 2 ^ pv k₀ * u₀ < 2 ^ pv k₀ + 2 ^ pv k₀ * u₀ := by omega
-      _ = 2 ^ pv k₀ * (u₀ + 1) := by rw [Nat.mul_add, Nat.mul_one, Nat.add_comm]
-      _ ≤ 2 ^ pv k₀ * 2 ^ m k₀ := Nat.mul_le_mul_left _ hu
-  have hmod : (p₀ + 2 ^ pv k₀ * u₀) % 2 ^ pv k₀ = p₀ := by
-    rw [Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hp']
-  have hdiv : (p₀ + 2 ^ pv k₀ * u₀) / 2 ^ pv k₀ = u₀ := by
-    rw [Nat.add_mul_div_left _ _ (Nat.two_pow_pos (pv k₀)), Nat.div_eq_of_lt hp', Nat.zero_add]
-  have h := lookup_link_rejects S hS (rowVars K pv m) (fun k => k) K C
-    (fun k x => portRows (pv k) (P k) (en k) x)
-    (fun k x => σ k (x % 2 ^ pv k) (x / 2 ^ pv k))
-    (fun k x => port k (x % 2 ^ pv k) (x / 2 ^ pv k)) entry k₀ (p₀ + 2 ^ pv k₀ * u₀) hk
-    (by simp [rowVars, hk])
-    (by rw [rowVars_getD K pv m k₀ hk]; exact hx)
-    (by rw [portRows_at _ _ _ _ _ hp hP]; exact hen)
-    (by rw [hmod, hdiv]; exact hlp)
-    (by rw [hmod, hdiv]; exact hle)
-    (by rw [hmod, hdiv]; exact hwp)
-    (by rw [hmod, hdiv]; exact hwe)
-    (by rw [hmod, hdiv]; exact hbad)
-  rw [rowVars_getD K pv m k₀ hk] at h
-  exact h
+  refine rows_lookup_rejects_of (6 + C) (6 + C) (·.take 6) (·.drop 6) S hS K pv m P en σ port entry k₀ p₀ u₀ hk hp hP hu hen ?_
+  have := port_defect_rejects S hS _ _ (hle.trans hlp.symm) hwe hwp hbad
+  rwa [hlp] at this
 
 /-- **Completeness.** If every enabled port holds the entry its pointer selects, the defect over
 rows is zero at every coin. -/

@@ -4,8 +4,9 @@ import Dsig.Tactics.StdAxioms
 
 /-! # A batched weight over runs of consecutive words, in closed form
 
-The pointer link's claims weigh words of a record: `L_i(x) = eq(x, w_i)`, and the verifier needs `Σ_i β^i L_i(x)`. Where the
-words are consecutive the sum has a closed form. For the `2^k` words from `p · 2^k` on (`block_value`)
+A pointer link's claim weighs words of a record, each by a power of one value: with `L_i(x) = eq(x, w_i)` the verifier needs
+`Σ_i β^i L_i(x)`, `β` the link's `γ`, whose powers combine a port's coordinates. Where the words are consecutive the sum has a closed
+form. For the `2^k` words from `p · 2^k` on (`block_value`)
 
     Σ_{d < 2^k} β^d eq(x, p 2^k + d) = eq(x_{≥k}, p) · Π_{t<k} ((1 + x_t) + x_t β^(2^t)),
 
@@ -13,10 +14,10 @@ since `β^d` is the product of the `β^(2^t)` over the bits `t` of `d`. `blocks`
 as the words allow, and `runs_sum` says that the blocks' values, each by the power of `β` at its first word, add up to the sum over
 the words.
 
-`target_weight` and `host_weight` are the two sums the pointer link needs: over a target part's columns, and over the columns that a
-host's ports gather, as `TransparentLinksSpec.tWeights_spec` and `hWeights_spec` say them. `targetClaims_weightEval` and
-`hostClaims_weightEval` say that the register the verifier's steps leave holds the closed form. A machine that knows the mark
-`TransparentVm.Kind.runs` computes it that way (`dsig_solana_wire::semvm`). -/
+`target_weight` and `ports_sum` are the two sums the pointer link needs: over a target part's columns, and over the words that a
+host's ports gather (their coordinates, or the one enable word of each), as `TransparentLinksSpec.columnsWeight_spec` and
+`portsWeight_spec` say them. `columnsWeight_runs` and `portsWeight_runs` say that the register the verifier's steps leave holds the
+closed form. A machine that knows the mark `TransparentVm.Kind.runs` computes it that way (`dsig_solana_wire::semvm`). -/
 
 namespace PanZk.Zkvm.TransparentRuns
 
@@ -258,85 +259,65 @@ theorem map_getD_range (ws : List Nat) : (List.range ws.length).map (fun i => ws
   intro i h1 h2
   simp [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem h2]
 
-/-- **A host's gathered columns**: the sum `weightEval_spec` leaves over the weights of `hWeights_spec`. The enable word is one `eq` a
-port, and the columns after it are, for each port, blocks of its words. -/
-theorem host_weight (β : BinExt320) (τv πv xv : List BinExt320) (nc most : Nat) (hm : most ≤ (xv.drop 6).length)
-    (words : List (List Nat)) (hlen : ∀ ws ∈ words, ws.length = 1 + nc) :
-    rlc β ((List.range (1 + nc)).map (gatherV τv πv xv words)) =
-      prodL (F := bin320) (facs 0 (xv.take 6) 0) * wsum (F := bin320) πv (words.map fun ws => eqKj (ws.headD 0) (xv.drop 6) 0) +
-      β * (prodL (F := bin320) (List.zipWith (fun a b => 1 + a + b) τv (xv.take 6)) *
-        wsum (F := bin320) πv (words.map fun ws => sumBlocks (F := bin320) β (xv.drop 6) (blocks most ws.tail))) := by
-  have hcols : (List.range nc).map (fun c => gatherV τv πv xv words (c + 1)) = (List.range nc).map fun c =>
-      prodL (F := bin320) (List.zipWith (fun a b => 1 + a + b) τv (xv.take 6)) *
-        wsum (F := bin320) πv (words.map fun ws => prodL (F := bin320) (facs (ws.getD (c + 1) 0) (xv.drop 6) 0)) := by
-    refine List.map_congr_left fun c _ => ?_
-    show wsum (F := bin320) πv _ * prodL (F := bin320) _ = _
-    grind
-  rw [Nat.add_comm 1 nc, List.range_succ_eq_map, List.map_cons, List.map_map]
-  show rlc β (gatherV τv πv xv words 0 :: (List.range nc).map fun c => gatherV τv πv xv words (c + 1)) = _
-  rw [hcols, rlc_cons (F := bin320), rlc_scale (F := bin320) β _ (fun c => wsum (F := bin320) πv
-    (words.map fun ws => prodL (F := bin320) (facs (ws.getD (c + 1) 0) (xv.drop 6) 0))),
-    rlc_wsum (F := bin320) β πv words (fun c ws => prodL (F := bin320) (facs (ws.getD (c + 1) 0) (xv.drop 6) 0))]
-  have hcol : ∀ ws ∈ words, rlc β ((List.range nc).map fun c => prodL (F := bin320) (facs (ws.getD (c + 1) 0) (xv.drop 6) 0)) =
-      sumBlocks (F := bin320) β (xv.drop 6) (blocks most ws.tail) := by
-    intro ws hws
-    rw [runs_sum (F := bin320) β (xv.drop 6) most hm ws.tail]
-    congr 1
-    have hl := hlen ws hws
-    cases ws with
-    | nil => simp at hl; omega
-    | cons w ws =>
-      have hn : nc = ws.length := by simp at hl; omega
-      subst hn
-      conv => rhs; rw [List.tail_cons, ← map_getD_range ws, List.map_map]
-      rfl
-  rw [List.map_congr_left hcol]
-  have h0 : words.map (fun ws => prodL (F := bin320) (facs (ws.getD 0 0) (xv.drop 6) 0)) =
-      words.map fun ws => eqKj (F := bin320) (ws.headD 0) (xv.drop 6) 0 := by
-    refine List.map_congr_left fun ws _ => ?_
-    rw [prodL_facs]
-    cases ws <;> rfl
-  show wsum (F := bin320) πv (words.map fun ws => prodL (F := bin320) (facs (ws.getD 0 0) (xv.drop 6) 0)) *
-    prodL (F := bin320) (facs 0 (xv.take 6) 0) + _ = _
-  rw [h0]; grind
+/-- **The words a host's ports gather**: the sum `portsWeight_spec` leaves over the columns of the ports' words (`colV`) is, for
+each port, the sum over the blocks of its words. -/
+theorem ports_sum (γ : BinExt320) (πv hi : List BinExt320) (n most : Nat) (hm : most ≤ hi.length)
+    (words : List (List Nat)) (hlen : ∀ ws ∈ words, ws.length = n) :
+    rlc γ ((List.range n).map (colV πv hi words)) =
+      wsum (F := bin320) πv (words.map fun ws => sumBlocks (F := bin320) γ hi (blocks most ws)) := by
+  show rlc γ ((List.range n).map fun c =>
+    wsum (F := bin320) πv (words.map fun ws => prodL (F := bin320) (facs (ws.getD c 0) hi 0))) = _
+  rw [rlc_wsum (F := bin320) γ πv words (fun c ws => prodL (F := bin320) (facs (ws.getD c 0) hi 0))]
+  congr 1
+  refine List.map_congr_left fun ws hws => ?_
+  rw [runs_sum (F := bin320) γ hi most hm ws]
+  congr 1
+  have hl := hlen ws hws
+  subst hl
+  conv => rhs; rw [← map_getD_range ws, List.map_map]
+  rfl
 
 /-! ## The verifier's registers -/
 
 variable {S : Streams}
 
-/-- **The batched weight of a target part's claims** is left in a register as the closed form over the blocks of its columns' words. -/
-theorem targetClaims_weightEval {s : St bin320} (h : Inv S s) (L : Link) (p : Part) (hp : L.parts = [p]) (c : Coins)
-    (r tVals : List V) {τv : List BinExt320} (htau : HoldsL S s c.tauB τv) {x : List V} {xv : List BinExt320} (hx : HoldsL S s x xv)
-    {beta : V} {β : BinExt320} (hb : Holds S s beta β) (most : Nat) (hm : most ≤ (xv.drop 6).length) :
-    ∀ g ∈ targetClaims L c r tVals, Spec S s (g.weightEval beta x) True (Val S s
+/-- **The weight of a target part's claim** is left in a register as the closed form over the blocks of its columns' words. -/
+theorem columnsWeight_runs {s : St bin320} (h : Inv S s) (c : Coins) (p : Part) {τv : List BinExt320}
+    (htau : HoldsL S s c.tauB τv) {γ : BinExt320} (hg : Holds S s c.gamma γ) {x : List V} {xv : List BinExt320}
+    (hx : HoldsL S s x xv) (most : Nat) (hm : most ≤ (xv.drop 6).length) :
+    Spec S s (columnsWeight c p x) True (Val S s
       (prodL (F := bin320) (List.zipWith (fun a b => 1 + a + b) τv (xv.take 6)) *
-        sumBlocks (F := bin320) β (xv.drop 6) (blocks most (p.columns.map p.word)))) := by
-  intro g hg
-  rw [targetClaims_one L p hp, List.mem_singleton] at hg
-  subst hg
-  rw [← target_weight (F := bin320) β _ (xv.drop 6) most hm, List.map_map]
-  exact weightEval_spec _ hb (tWeights_spec h c p htau hx)
+        sumBlocks (F := bin320) γ (xv.drop 6) (blocks most (p.columns.map p.word)))) := by
+  rw [← target_weight (F := bin320) γ _ (xv.drop 6) most hm, List.map_map]
+  exact columnsWeight_spec h c p htau hg hx
 
-/-- **The batched weight of a host segment's claims** (`rowClaims`, whose first claims have the weights `hWeights`: `rowClaims_eq`) is
-left in a register as the closed form over the blocks of its ports' words. -/
-theorem hostClaims_weightEval {s : St bin320} (h : Inv S s) (g : SegClaims bin320) (nc : Nat) (c : Coins) (words : List (List Nat))
-    {eqPi : List V} (hg : g.weights = hWeights nc c words eqPi)
+/-- **The weight of a claim on words of a host's ports** (`portsWeight`: the ports' enable words, one each, or their coordinates'
+words, `n` each) is left in a register as the closed form over the blocks of each port's words. -/
+theorem portsWeight_runs {s : St bin320} (h : Inv S s) (c : Coins) (en : Bool) (words : List (List Nat)) {eqPi : List V}
     {πv : List BinExt320} (hpi : HoldsL S s eqPi πv) {τv : List BinExt320} (htau : HoldsL S s c.tauB τv)
-    {x : List V} {xv : List BinExt320} (hx : HoldsL S s x xv) (hlen : ∀ ws ∈ words, ws.length = 1 + nc)
-    (hw : ∀ ws ∈ words, ∀ w ∈ ws, w < 2 ^ (xv.length - 6))
-    {beta : V} {β : BinExt320} (hb : Holds S s beta β) (most : Nat) (hm : most ≤ (xv.drop 6).length) :
-    Spec S s (g.weightEval beta x) True (Val S s
-      (prodL (F := bin320) (facs 0 (xv.take 6) 0) * wsum (F := bin320) πv (words.map fun ws => eqKj (ws.headD 0) (xv.drop 6) 0) +
-      β * (prodL (F := bin320) (List.zipWith (fun a b => 1 + a + b) τv (xv.take 6)) *
-        wsum (F := bin320) πv (words.map fun ws => sumBlocks (F := bin320) β (xv.drop 6) (blocks most ws.tail))))) := by
-  rw [← host_weight β τv πv xv nc most hm words hlen]
-  refine weightEval_spec g hb ?_
-  rw [hg]
-  exact hWeights_spec h nc c words hpi htau hx (fun ws hws => Nat.le_of_eq (hlen ws hws).symm) hw
+    {γ : BinExt320} (hg : Holds S s c.gamma γ) {x : List V} {xv : List BinExt320} (hx : HoldsL S s x xv)
+    (n : Nat) (hne : words ≠ []) (hlen : ∀ ws ∈ words, ws.length = n)
+    (hw : ∀ ws ∈ words, ∀ w ∈ ws, w < 2 ^ (xv.length - 6)) (most : Nat) (hm : most ≤ (xv.drop 6).length) :
+    Spec S s (portsWeight c en words eqPi x) True (Val S s
+      (prodL (F := bin320) (if en then facs 0 (xv.take 6) 0 else List.zipWith (fun a b => 1 + a + b) τv (xv.take 6)) *
+        wsum (F := bin320) πv (words.map fun ws => sumBlocks (F := bin320) γ (xv.drop 6) (blocks most ws)))) := by
+  have e : (words.headD []).length = n := by
+    cases words with
+    | nil => exact absurd rfl hne
+    | cons w rest => exact hlen w (List.mem_cons_self ..)
+  rw [← ports_sum γ πv (xv.drop 6) n most hm words hlen]
+  refine (portsWeight_spec h c en words hpi htau hg hx (headD_length_le words hlen) hw).conseq Iff.rfl ?_
+  rintro v s' _ ⟨hv, hc, he⟩
+  refine ⟨?_, hc, he⟩
+  rw [e] at hv
+  have comm : ∀ (a : BinExt320) (l : List BinExt320), prodL (F := bin320) (a :: l) = prodL (F := bin320) l * a := fun a l => by
+    show a * prodL (F := bin320) l = _; grind
+  rw [comm] at hv
+  exact hv
 
 -- A run that starts and ends inside aligned blocks, with a word out of order before it.
 #guard blocks 5 [4, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17] == [⟨0, 4⟩, ⟨0, 7⟩, ⟨3, 1⟩, ⟨1, 8⟩]
 
-#assert_std_axioms block_value blocks_words runs_sum target_weight host_weight targetClaims_weightEval hostClaims_weightEval
+#assert_std_axioms block_value blocks_words runs_sum target_weight ports_sum columnsWeight_runs portsWeight_runs
 
 end PanZk.Zkvm.TransparentRuns

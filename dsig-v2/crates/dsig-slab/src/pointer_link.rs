@@ -29,8 +29,9 @@
 //! pointer and nothing reads them. With `e_i~(x, u)` the extension of chunk `i` of
 //! row `u`, `prod_i e_i~(r_i, u) = eq(r, sigma(u))` whenever every chunk is one-hot.
 //!
-//! Protocol, after the commitment. Challenges: `tau_b` (6 bit variables), and `gamma_c` per
-//! column and `gamma_a` for the address, which compress a port's coordinates to
+//! Protocol, after the commitment. Challenges: `tau_b` (6 bit variables), and one `g` whose powers
+//! are `gamma_c = g^c` per column and then `gamma_a` for the address, which compress a port's
+//! coordinates to
 //! `V(u) = sum_c gamma_c val_c,tau(u) + gamma_a addr_tau(u)` with `x_tau = sum_b eq(tau_b, b) x_b`,
 //! and entry `j` to `M(j) = sum_c gamma_c T_c,tau(j) + gamma_a idx_tau(j)` (no `gamma_a` terms
 //! for a target that is not indexed).
@@ -44,9 +45,9 @@
 //! 1. The prover sends `rv = sum_{k,x} eq(tau_k, x) mu_k en(x) V(x)`.
 //! 2. *Index side*, degree 2 over the `w` entry variables:
 //!    `sum_j access(j) M(j) = rv`, `access(j) = sum_{k,x} eq(tau_k, x) mu_k en(x) [sigma(x) = j]`.
-//!    It ends at `r`; the prover sends `T_kc,tau~(r_<w_k)` for every part `k` and column `c` (claims
-//!    on the part) and `access~(r)`; the verifier computes
-//!    `T_c,tau~(r) = sum_k eq(r_>=w_k, first_k >> w_k) T_kc,tau~(r_<w_k)` and
+//!    It ends at `r`; the prover sends `T_k = sum_c gamma_c T_kc,tau~(r_<w_k)` for every part `k` (one
+//!    claim on the part, whose weight is that combination of the columns') and `access~(r)`; the
+//!    verifier computes `M~(r) = sum_k eq(r_>=w_k, first_k >> w_k) T_k + gamma_a idx_tau~(r)` with
 //!    `idx_tau~(r) = sum_{b < w} eq(tau_b, b) r_b`.
 //! 3. *Row side*, per host, degree `max(d + 2, 3)` over its rows. The prover sends every
 //!    host's shares `access_k` and `rv_k` (they must add up to `access~(r)` and `rv`); only then
@@ -65,15 +66,16 @@
 //!    iff `e` is one-hot, and `e~(X) e~(1 + X) = 0` iff `e` is zero, so it can be checked at the
 //!    index point `r`, which is drawn after the pointers are committed and the `alpha` fixed. It
 //!    asks every port's pointer, enabled or not, to be one-hot, and every row of no port to hold
-//!    the zero word. The sum-check ends at `(pi, rho)`, and the prover sends one value per column
-//!    of the rows: `en`, the coordinates, and each chunk's two forms.
+//!    the zero word. The sum-check ends at `(pi, rho)`, and the prover sends the rows' values there:
+//!    `en`, the compressed coordinates `V`, and each chunk's two forms.
 //! 4. Each segment's claims share the values of one block of variables (the entry point `r` on
 //!    the target, the lane point `rho` on a host, the row point `(pi, rho)` on a pointer segment)
 //!    and differ in the others. The pointer segment is indexed by rows, so its claims are points.
-//!    A host's are *gathers* ([`Gather`]): a row column at `(pi, rho)` is
-//!    `sum_{p < P} eq(pi, p) Host~(word_p, rho)`, a claim on the host whose weights are the public
-//!    port list. Each segment's claims are batched by one degree-2 sum-check over the other
-//!    variables into one claim ([`fold_shared`]).
+//!    A host's two are *gathers* ([`Gather`]): `en` at `(pi, rho)` is
+//!    `sum_{p < P} eq(pi, p) Host~(en_p, rho)` and `V` there is
+//!    `sum_{p < P, c} eq(pi, p) gamma_c Host~(word_pc, rho)`, claims on the host whose weights are the
+//!    public port list. So is a part's one claim, over its columns. Each segment's claims are batched
+//!    by one degree-2 sum-check over the other variables into one claim ([`fold_shared`]).
 //!
 //! If every claim is true, every enabled port's coordinates are the columns (and the address) of
 //! the entry its pointer selects, up to the Schwartz-Zippel errors of the compressions, the row
@@ -146,6 +148,13 @@ impl TargetPart {
     /// Word index of column `c` of entry `j` inside the segment.
     pub(crate) fn word_of(&self, c: usize, j: usize) -> usize {
         (self.columns[c] >> BIT_VARS) + (j << (self.slot_vars - BIT_VARS))
+    }
+
+    /// Column `c`'s word among those of the part's variables other than the entry's: the word in the
+    /// slot, then the column's high bits.
+    pub(crate) fn free_word(&self, c: usize) -> usize {
+        let (s, w, base) = (self.slot_vars, self.entry_vars, self.columns[c]);
+        ((base & ((1 << s) - 1)) >> BIT_VARS) | ((base >> (s + w)) << (s - BIT_VARS))
     }
 
     /// The segment's variables for column `c`, given the bit variables (`tau_b` or a point) and
@@ -338,8 +347,8 @@ pub struct HostLinkProof<E: ChallengeField = BinExt> {
     pub row_rounds: Vec<Vec<E>>,
     /// The row columns at the row point `(pi, rho)`: `en`.
     pub en: E,
-    /// Per coordinate (columns, then address): the compressed word.
-    pub coords: Vec<E>,
+    /// The port's coordinates (columns, then address) compressed: `V = sum_c gamma_c x_c,tau`.
+    pub val: E,
     /// Per chunk: `e~(r_i, .)` and `e~(1 + r_i, .)`.
     pub chunk: Vec<E>,
     pub mirror: Vec<E>,
@@ -351,7 +360,7 @@ pub struct HostLinkProof<E: ChallengeField = BinExt> {
 pub struct PointerLinkProof<E: ChallengeField = BinExt> {
     pub rv: E,
     pub index_rounds: Vec<Vec<E>>,
-    /// `T_kc,tau~(r_<w_k)` per part and column (part-major).
+    /// Per part: its columns at the entry point, compressed: `sum_c gamma_c T_kc,tau~(r_<w_k)`.
     pub t_vals: Vec<E>,
     pub access: E,
     /// One claim batch per part.
@@ -446,8 +455,7 @@ impl<E: ChallengeField> PointerLinkProof<E> {
         }
         for h in &self.hosts {
             log.extend(h.row_rounds.iter().flatten().copied());
-            log.push(h.en);
-            log.extend(&h.coords);
+            log.extend([h.en, h.val]);
             log.extend(&h.chunk);
             log.extend(&h.mirror);
             if !shared {
@@ -472,9 +480,8 @@ impl<E: ChallengeField> PointerLinkProof<E> {
         let mut elems = 2 + self.index_rounds.iter().map(Vec::len).sum::<usize>() + self.t_vals.len();
         elems += self.target_batches.iter().map(batch).sum::<usize>();
         for h in &self.hosts {
-            elems += 3
+            elems += 4
                 + h.row_rounds.iter().map(Vec::len).sum::<usize>()
-                + h.coords.len()
                 + h.chunk.len()
                 + h.mirror.len()
                 + batch(&h.host_batch)
@@ -498,8 +505,8 @@ impl<E: ChallengeField> PointerLinkProof<E> {
         for h in &self.hosts {
             w.exts(&[h.access, h.rv]);
             w.rounds(&h.row_rounds);
-            w.ext(h.en);
-            for v in [&h.coords, &h.chunk, &h.mirror] {
+            w.exts(&[h.en, h.val]);
+            for v in [&h.chunk, &h.mirror] {
                 w.count(v.len());
                 w.exts(v);
             }
@@ -528,15 +535,14 @@ impl<E: ChallengeField> PointerLinkProof<E> {
         for _ in 0..n {
             let (access, rv) = (r.field()?, r.field()?);
             let row_rounds = r.field_rounds()?;
-            let en = r.field()?;
-            let mut vecs = Vec::with_capacity(3);
-            for _ in 0..3 {
+            let (en, val) = (r.field()?, r.field()?);
+            let mut list = || {
                 let len = r.count()?;
-                vecs.push(r.fields(len)?);
-            }
-            let [coords, chunk, mirror]: [Vec<E>; 3] = vecs.try_into().ok()?;
+                r.fields(len)
+            };
+            let (chunk, mirror) = (list()?, list()?);
             let (host_batch, ptr_batch) = (read_batch(&mut r)?, read_batch(&mut r)?);
-            hosts.push(HostLinkProof { access, rv, row_rounds, en, coords, chunk, mirror, host_batch, ptr_batch });
+            hosts.push(HostLinkProof { access, rv, row_rounds, en, val, chunk, mirror, host_batch, ptr_batch });
         }
         r.finish()?;
         Some(Self { rv, index_rounds, t_vals, access, target_batches, hosts })
@@ -639,7 +645,8 @@ pub(crate) fn mirror_pi<E: ChallengeField>(x: &[E]) -> E {
 /// Coefficients drawn before the index side.
 struct Coins<E: ChallengeField> {
     tau_b: Vec<E>,
-    /// One per coordinate: the columns, then the address if the target is indexed.
+    /// One per coordinate, the powers of one draw: the columns, then the address if the target is
+    /// indexed (Lean `Dsig.Piop.PointerLink.pows`).
     gamma: Vec<E>,
     /// Per host: the row point (port variables, then lane variables), the host's weight, the
     /// chunk mirror weights.
@@ -679,7 +686,8 @@ impl<E: ChallengeField> Weight<E> for Vec<E> {
 /// A gather: `L(x) = eq(low, x_<k) sum_t coef_t [x_>=k = at_t]` with `k = low.len()`. A row
 /// column of a host at `(pi, rho)` is the gather of its ports' words at `rho` with
 /// `coef_p = eq(pi, p)`: `low` the point of the bits of a word, `at_p` the word of port `p`
-/// (Lean `Dsig.Piop.PointerLinkRows.mle_portRows`, `mle_gather`).
+/// (Lean `Dsig.Piop.PointerLinkRows.mle_portRows`, `mle_gather`). A combination of columns at one
+/// `low` is one gather, over the words of all of them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Gather<E: ChallengeField = BinExt> {
     pub(crate) low: Vec<E>,
@@ -1531,17 +1539,13 @@ pub(crate) fn part_lanes<E: ChallengeField>(layout: &Layout, words: &[u64], p: &
     fold_shared(&words[layout.word_range(p.seg)], layout.segment(p.seg).vars, p.slot_vars, &r[..p.entry_vars])
 }
 
-/// `T_pc,tau~(r_<w_p)` per column of part `p` from its [`part_lanes`]: column `c`'s 64 lane
+/// `sum_c gamma_c T_pc,tau~(r_<w_p)` of part `p` from its [`part_lanes`]: column `c`'s 64 lane
 /// values weighted by `eq(tau_b, .)`.
-fn part_values<E: ChallengeField>(p: &TargetPart, lanes: &[E], eq_b: &[E]) -> Vec<E> {
-    let (s, w) = (p.slot_vars, p.entry_vars);
-    p.columns
-        .iter()
-        .map(|&base| {
-            let at = ((base >> (s + w)) << s) | (base & ((1 << s) - 1));
-            lanes[at..at + 64].iter().zip(eq_b).fold(E::ZERO, |acc, (&l, &e)| acc ^ (l * e))
-        })
-        .collect()
+fn part_value<E: ChallengeField>(p: &TargetPart, lanes: &[E], eq_b: &[E], gamma: &[E]) -> E {
+    (0..p.columns.len()).zip(gamma).fold(E::ZERO, |acc, (c, &g)| {
+        let at = p.free_word(c) << BIT_VARS;
+        acc ^ (g * dot(eq_b, &lanes[at..at + 64]))
+    })
 }
 
 /// [`PointerLinkCo::prove_batch_in`] for the gathers of a host of one lane (no shared block, the
@@ -1704,11 +1708,11 @@ impl<E: ChallengeField> PointerLinkCo<E> {
         let z = E::ZERO;
         let batch = |free: usize| ClaimBatchProof { rounds: vec![vec![z; 2]; free], value: z };
         let tg = &self.target;
-        let (d, nc) = (self.widths.len(), tg.coords());
+        let d = self.widths.len();
         PointerLinkProof {
             rv: z,
             index_rounds: vec![vec![z; 2]; tg.entry_vars()],
-            t_vals: vec![z; tg.parts.len() * tg.columns()],
+            t_vals: vec![z; tg.parts.len()],
             access: z,
             target_batches: tg.parts.iter().map(|p| batch(layout.segment(p.seg).vars - p.entry_vars)).collect(),
             hosts: self
@@ -1719,7 +1723,7 @@ impl<E: ChallengeField> PointerLinkCo<E> {
                     rv: z,
                     row_rounds: vec![vec![z; self.row_degree()]; h.row_vars()],
                     en: z,
-                    coords: vec![z; nc],
+                    val: z,
                     chunk: vec![z; d],
                     mirror: vec![z; d],
                     host_batch: batch(h.stride_vars),
@@ -1866,7 +1870,8 @@ impl<E: ChallengeField> PointerLinkCo<E> {
         }
         t.absorb_words(LABEL, &desc);
         let tau_b = t.draw_fields(BIT_VARS);
-        let gamma = t.draw_fields(tg.coords());
+        let g = t.draw_field();
+        let gamma = core::iter::successors(Some(E::ONE), |&p| Some(p * g)).take(tg.coords()).collect();
         let d = self.widths.len();
         let mut coins = Coins { tau_b, gamma, tau: vec![], mu: vec![], alpha: vec![], lambda: E::ZERO, lambda2: E::ZERO };
         for h in &self.hosts {
@@ -1888,22 +1893,14 @@ impl<E: ChallengeField> PointerLinkCo<E> {
         coins.lambda2 = t.challenge_field();
     }
 
-    /// `M~(r)` from the sent part column values (`T_c~(r)` is their selector-weighted sum) and,
-    /// for an indexed target, `idx_tau~(r) = sum_{b < w} eq(tau_b, b) r_b`.
+    /// `M~(r)`: the selector-weighted sum of the parts' sent values and, for an indexed target,
+    /// `gamma_a idx_tau~(r)` with `idx_tau~(r) = sum_{b < w} eq(tau_b, b) r_b` (Lean `entryEvalRs`).
     fn entry_eval<V: Val<E>>(&self, coins: &Coins<E>, eq_b: &[E], t_vals: &[V], r: &[E]) -> V {
-        let nc = self.target.columns();
         let sel = self.target.part_selectors(r);
-        let mut m = V::from(E::ZERO);
-        for (k, &sk) in sel.iter().enumerate() {
-            let part = t_vals[k * nc..(k + 1) * nc]
-                .iter()
-                .zip(&coins.gamma)
-                .fold(V::from(E::ZERO), |acc, (t, &g)| acc + t.clone() * g);
-            m = m + part * sk;
-        }
+        let mut m = t_vals.iter().zip(sel).fold(V::from(E::ZERO), |acc, (t, s)| acc + t.clone() * s);
         if self.target.indexed {
             let idx = r.iter().enumerate().fold(E::ZERO, |acc, (b, &x)| acc ^ (eq_b[b] * x));
-            m = m + V::from(coins.gamma[nc] * idx);
+            m = m + V::from(coins.gamma[self.target.columns()] * idx);
         }
         m
     }
@@ -1912,20 +1909,20 @@ impl<E: ChallengeField> PointerLinkCo<E> {
         (self.widths.len() + 2).max(3)
     }
 
-    /// The row summand without `eq(tau_k, x)`, from the values of one row in the order of the row
-    /// tables: `en`, the coordinates, the chunk forms, the mirror forms (Lean `rowSummandRs`).
+    /// The row summand without `eq(tau_k, x)`, from the values of one row in the order the prover
+    /// sends them: `en`, the compressed coordinates, the chunk forms, the mirror forms (Lean
+    /// `rowSummandRs`).
     fn row_summand<A: Algebra<E>>(&self, a: &mut A, coins: &Coins<E>, k: usize, v: &[A::V]) -> A::V {
-        let (d, nc) = (self.widths.len(), self.target.coords());
-        let (coords, chunk, mirror) = (&v[1..1 + nc], &v[1 + nc..1 + nc + d], &v[1 + nc + d..]);
+        let d = self.widths.len();
+        let (val, chunk, mirror) = (&v[1], &v[2..2 + d], &v[2 + d..]);
         let mut prod = chunk[0].clone();
         for c in &chunk[1..] {
             prod = a.mul(prod, c.clone());
         }
-        let val = coords.iter().zip(&coins.gamma).fold(A::V::from(E::ZERO), |acc, (x, &g)| acc + x.clone() * g);
         let oh = (0..d).fold(A::V::from(E::ZERO), |acc, i| {
             acc + a.mul(chunk[i].clone(), mirror[i].clone()) * coins.alpha[k][i]
         });
-        a.mul(v[0].clone(), prod + val * coins.lambda2) * coins.mu[k] + oh * coins.lambda
+        a.mul(v[0].clone(), prod + val.clone() * coins.lambda2) * coins.mu[k] + oh * coins.lambda
     }
 
     /// `access ^ lambda2 rv ^ lambda live sum_i alpha_i pi(r_i)`, `live` the weight of the rows
@@ -1940,45 +1937,44 @@ impl<E: ChallengeField> PointerLinkCo<E> {
         access + rv * coins.lambda2 + V::from(coins.lambda * live * oh)
     }
 
-    /// The claims on each part at its entry point `r_<w_k`: one per column.
-    fn target_claims<V: Val<E>>(&self, layout: &Layout, coins: &Coins<E>, r: &[E], t_vals: &[V]) -> Vec<SegClaims<V, Vec<E>, E>> {
-        let nc = self.target.columns();
+    /// The claim on each part at its entry point `r_<w_k`: the gather of its columns' words with
+    /// the weights `gamma_c`, which is `sum_c gamma_c eq(column_point_c, .)`.
+    fn target_claims<V: Val<E>>(&self, layout: &Layout, coins: &Coins<E>, r: &[E], t_vals: &[V]) -> Vec<SegClaims<V, Gather<E>, E>> {
         self.target
             .parts
             .iter()
-            .enumerate()
-            .map(|(k, part)| {
-                let vars = layout.segment(part.seg).vars;
-                let claims = (0..nc)
-                    .map(|c| (part.column_point(vars, c, &coins.tau_b, &[]), t_vals[k * nc + c].clone()))
-                    .collect();
-                SegClaims { seg: part.seg, vars, lo: part.slot_vars, shared: r[..part.entry_vars].to_vec(), claims }
+            .zip(t_vals)
+            .map(|(part, v)| {
+                let terms = (0..part.columns.len()).zip(&coins.gamma).map(|(c, &g)| (g, part.free_word(c))).collect();
+                SegClaims {
+                    seg: part.seg,
+                    vars: layout.segment(part.seg).vars,
+                    lo: part.slot_vars,
+                    shared: r[..part.entry_vars].to_vec(),
+                    claims: vec![(Gather { low: coins.tau_b.clone(), terms }, v.clone())],
+                }
             })
             .collect()
     }
 
     /// The claims the row side of host `k` leaves at its row point `(pi, rho)`, from the row
-    /// values in the order `[en, coords..., chunk..., mirror...]`. On the host, at `rho`: the
-    /// gather of each row column (`en`, the coordinates) over the ports, with the weights
-    /// `eq(pi, port)`. On the pointer segment, at `(pi, rho)`: each chunk's two forms.
+    /// values in the order `[en, val, chunk..., mirror...]`. On the host, at `rho`: the gather of
+    /// `en` over the ports with the weights `eq(pi, port)`, and that of all coordinate words with
+    /// the weights `eq(pi, port) gamma_c`. On the pointer segment, at `(pi, rho)`: each chunk's two
+    /// forms.
     fn row_claims<V: Val<E>>(&self, coins: &Coins<E>, k: usize, r: &[E], point: &[E], vals: &[V]) -> (SegClaims<V, Gather<E>, E>, SegClaims<V, Vec<E>, E>) {
         let h = &self.hosts[k];
         let (pi, rho) = point.split_at(h.port_vars());
         let eq_pi = eq_table(pi);
-        let nc = self.target.coords();
         let d = self.widths.len();
-        // Per port: its `en` word, then its coordinate words.
-        let words: Vec<usize> = h.ports.iter().flat_map(|port| core::iter::once(port.en_word).chain(port.coord_words())).collect();
-        let gather = |low: &[E], col: usize| Gather {
-            low: low.to_vec(),
-            terms: eq_pi.iter().zip(words.chunks(1 + nc)).map(|(&e, w)| (e, w[col])).collect(),
-        };
-        let mut host = Vec::with_capacity(1 + nc);
-        host.push((gather(&[E::ZERO; BIT_VARS], 0), vals[0].clone()));
-        for (c, v) in vals[1..1 + nc].iter().enumerate() {
-            host.push((gather(&coins.tau_b, 1 + c), v.clone()));
-        }
-        let (chunk, mirror) = (&vals[1 + nc..1 + nc + d], &vals[1 + nc + d..]);
+        let ports = || eq_pi.iter().zip(&h.ports);
+        let en = ports().map(|(&e, port)| (e, port.en_word)).collect();
+        let val = ports().flat_map(|(&e, port)| port.coord_words().zip(&coins.gamma).map(move |(x, &g)| (e * g, x))).collect();
+        let host = vec![
+            (Gather { low: vec![E::ZERO; BIT_VARS], terms: en }, vals[0].clone()),
+            (Gather { low: coins.tau_b.clone(), terms: val }, vals[1].clone()),
+        ];
+        let (chunk, mirror) = (&vals[2..2 + d], &vals[2 + d..]);
         let mut ptr = Vec::with_capacity(2 * d);
         for i in 0..d {
             let (wi, off) = (self.widths[i], self.chunk_offset(i));
@@ -2154,18 +2150,18 @@ impl<E: ChallengeField> Coprocessor<E> for PointerLinkCo<E> {
 
     fn hidden_shape(&self, layout: &Layout) -> HiddenShape {
         let tg = &self.target;
-        let (w, d, nc) = (tg.entry_vars(), self.widths.len(), tg.coords());
+        let (w, d) = (tg.entry_vars(), self.widths.len());
         let batch = |free_vars: usize| 2 * free_vars + 1;
-        // `rv`, `index_rounds`, `t_vals`, `access`, and one claim batch per target part.
-        let mut sends = 1 + 2 * w + tg.parts.len() * tg.columns() + 1;
+        // `rv`, `index_rounds`, a value per part, `access`, and one claim batch per part.
+        let mut sends = 1 + 2 * w + tg.parts.len() + 1;
         for part in &tg.parts {
             let free = layout.segments().get(part.seg.0).map_or(0, |s| s.vars.saturating_sub(part.entry_vars));
             sends += batch(free);
         }
         let row_deg = self.row_degree();
         for h in &self.hosts {
-            // `[share_access, share_rv]`, `row_rounds`, `[en, coords, chunk, mirror]`, host batch, ptr batch.
-            sends += 2 + h.row_vars() * row_deg + (1 + nc + 2 * d);
+            // `[share_access, share_rv]`, `row_rounds`, `[en, val, chunk, mirror]`, host batch, ptr batch.
+            sends += 2 + h.row_vars() * row_deg + (2 + 2 * d);
             sends += if self.shared_batches { 2 } else { batch(h.stride_vars) + batch(BIT_VARS) };
         }
         if self.shared_batches {
@@ -2180,7 +2176,7 @@ impl<E: ChallengeField> Coprocessor<E> for PointerLinkCo<E> {
         let layout = table.layout;
         let mut coins = tx.bind_public_header(|h| self.bind(layout, h))?;
         let tg = &self.target;
-        let (w, d, nc) = (tg.entry_vars(), self.widths.len(), tg.coords());
+        let (w, d) = (tg.entry_vars(), self.widths.len());
         let eq_b = eq_table(&coins.tau_b);
         // `DSIG_SLAB_TRACE=1`: the wall time of each prover phase, by name `link/<phase>`.
         let mut phase = crate::slab::Span::now();
@@ -2250,9 +2246,9 @@ impl<E: ChallengeField> Coprocessor<E> for PointerLinkCo<E> {
         let (r, fin) = prove_index(access, &pairs, &entries, &coord_luts, tx.rounds(LABEL_INDEX, &mut index_rounds));
         let access_r = fin[0];
         lap("link/index-sumcheck");
-        // Each part's lane values at `r`: its columns' values, and the `m` of its claim batch.
+        // Each part's lane values at `r`: its columns' compressed value, and the `m` of its claim batch.
         let lanes: Vec<Vec<E>> = tg.parts.iter().map(|p| part_lanes(layout, table.words, p, &r)).collect();
-        let t_vals: Vec<E> = tg.parts.iter().zip(&lanes).flat_map(|(p, l)| part_values(p, l, &eq_b)).collect();
+        let t_vals: Vec<E> = tg.parts.iter().zip(&lanes).map(|(p, l)| part_value(p, l, &eq_b, &coins.gamma)).collect();
         debug_assert_eq!(fin[1], self.entry_eval(&coins, &eq_b, &t_vals, &r));
         let sent_t_vals = tx.send(LABEL_INDEX_FINALS, &t_vals);
         let sent_access = tx.send(LABEL_INDEX_FINALS, &[access_r])[0];
@@ -2347,40 +2343,12 @@ impl<E: ChallengeField> Coprocessor<E> for PointerLinkCo<E> {
                 &|first, cols| fill_rows(h, first, cols),
                 tx,
             );
-            // Recover per-coordinate finals directly from `m_host` (which `host_batch` reuses!),
-            // avoiding `nc` full row tables and their `fold` passes. A host of one lane has no
-            // `m_host`: its coordinates are its words compressed, and its claim batch reads the
+            // `m` of the host's claim batch. A host of one lane has none: its claim batch reads the
             // words ([`prove_lane_gathers_in`]).
-            let (pi, rho) = point.split_at(h.port_vars());
-            let eq_pi = eq_table(pi);
+            let rho = &point[h.port_vars()..];
             let one_lane = h.lane_vars == 0 && !self.shared_batches;
-            let host = table.segment(h.seg);
-            let m_host = if one_lane { Vec::new() } else { fold_shared(host, h.lane_vars + h.stride_vars, h.stride_vars, rho) };
-            let mut coords_vals = vec![E::ZERO; nc];
-            for (p_idx, port) in h.ports.iter().enumerate() {
-                let ep = eq_pi[p_idx];
-                if ep == E::ZERO {
-                    continue;
-                }
-                for (c, w_idx) in port.coord_words().enumerate() {
-                    coords_vals[c] ^= ep * if one_lane {
-                        compress(&eq_b, host[w_idx])
-                    } else {
-                        let base = w_idx << BIT_VARS;
-                        dot(&eq_b, &m_host[base..base + 64])
-                    };
-                }
-            }
-            debug_assert_eq!(
-                coords_vals.iter().zip(&coins.gamma).fold(E::ZERO, |acc, (&v, &g)| acc ^ (v * g)),
-                v_val
-            );
-
-            let mut vals = Vec::with_capacity(1 + nc + 2 * d);
-            vals.push(en_val);
-            vals.extend_from_slice(&coords_vals);
-            vals.extend_from_slice(&chunk_vals);
-            vals.extend_from_slice(&mirror_vals);
+            let m_host = if one_lane { Vec::new() } else { fold_shared(table.segment(h.seg), h.lane_vars + h.stride_vars, h.stride_vars, rho) };
+            let vals: Vec<E> = [en_val, v_val].into_iter().chain(chunk_vals).chain(mirror_vals).collect();
             let sent_vals = tx.send(LABEL_ROW_FINALS, &vals);
             lap("link/row-sumcheck");
             let (host_g, ptr_g) = self.row_claims(&coins, k, &r, &point, &vals);
@@ -2404,9 +2372,9 @@ impl<E: ChallengeField> Coprocessor<E> for PointerLinkCo<E> {
                 rv: share_rv,
                 row_rounds,
                 en: sent_vals[0],
-                coords: sent_vals[1..1 + nc].to_vec(),
-                chunk: sent_vals[1 + nc..1 + nc + d].to_vec(),
-                mirror: sent_vals[1 + nc + d..].to_vec(),
+                val: sent_vals[1],
+                chunk: sent_vals[2..2 + d].to_vec(),
+                mirror: sent_vals[2 + d..].to_vec(),
                 host_batch,
                 ptr_batch,
             });
@@ -2426,12 +2394,12 @@ impl<E: ChallengeField> Coprocessor<E> for PointerLinkCo<E> {
         t: &mut BinTranscript,
     ) -> Result<Vec<(Vec<E>, A::V)>, PointerLinkError> {
         let mut coins = self.bind(layout, &mut PublicHeader::new(t))?;
-        let (w, d, nc) = (self.target.entry_vars(), self.widths.len(), self.target.coords());
+        let (w, d) = (self.target.entry_vars(), self.widths.len());
         let n_parts = self.target.parts.len();
         if proof.hosts.len() != self.hosts.len()
-            || proof.t_vals.len() != n_parts * self.target.columns()
+            || proof.t_vals.len() != n_parts
             || proof.target_batches.len() != n_parts
-            || proof.hosts.iter().any(|hp| hp.coords.len() != nc || hp.chunk.len() != d || hp.mirror.len() != d)
+            || proof.hosts.iter().any(|hp| hp.chunk.len() != d || hp.mirror.len() != d)
         {
             return Err(PointerLinkError::ProofShape);
         }
@@ -2470,7 +2438,7 @@ impl<E: ChallengeField> Coprocessor<E> for PointerLinkCo<E> {
             let target = self.row_target(&coins, k, sh_access, sh_rv, &r);
             let (point, reduced) = hidden::verify_rounds(a, t, LABEL_ROW, target, &hp.row_rounds, h.row_vars(), self.row_degree())
                 .ok_or(PointerLinkError::ProofShape)?;
-            let raw_vals: Vec<E> = core::iter::once(&hp.en).chain(&hp.coords).chain(&hp.chunk).chain(&hp.mirror).copied().collect();
+            let raw_vals: Vec<E> = [&hp.en, &hp.val].into_iter().chain(&hp.chunk).chain(&hp.mirror).copied().collect();
             let vals = a.recv(t, LABEL_ROW_FINALS, &raw_vals);
             let summand = self.row_summand(a, &coins, k, &vals);
             if !a.zero(reduced + summand * eq_eval(&coins.tau[k], &point)) {

@@ -216,7 +216,7 @@ fn a_tampered_proof_is_rejected() {
     bad.hosts[1].access ^= one;
     assert!(verify(&f, &bad, &opening).is_err(), "shares moved between hosts");
     let mut bad = proof.clone();
-    bad.hosts[0].coords[1] ^= one;
+    bad.hosts[0].val ^= one;
     assert!(verify(&f, &bad, &opening).is_err());
     let mut bad = proof.clone();
     bad.hosts[0].en ^= one;
@@ -251,30 +251,58 @@ fn a_row_of_no_port_must_hold_no_pointer() {
     assert!(check(&f, words).unwrap_err().contains("RowFinal"));
 }
 
-/// The row check sees a row's coordinates only through `sum_c gamma_c coord_c`: finals moved
-/// along its kernel pass it, and are caught by the host's claim batch, where each is a gather
-/// of the ports' words.
+/// The row check sees the row's values only through its summand: a compressed value moved by
+/// `delta` and a mirror form moved by what cancels it there pass the row check, and are caught by
+/// the segments' claim batches.
 #[test]
-fn finals_that_cancel_in_the_row_summand_are_caught_by_the_host_batch() {
+fn finals_that_cancel_in_the_row_summand_are_caught_by_the_batches() {
     let f = fixture(9);
     let table = Bits { layout: &f.layout, words: &f.words };
     let mut t = BinTranscript::new(b"gather");
     let (proof, _) = f.co.prove(&table, &mut XofRng::from_seed([3; 32]), &mut t).unwrap();
     let mut tv = BinTranscript::new(b"gather");
     assert!(f.co.verify(&f.layout, &proof, &mut tv).is_ok());
-    let gamma = f.co.bind(&f.layout, &mut PublicHeader::new(&mut BinTranscript::new(b"gather"))).unwrap().gamma;
+    // The transcript up to `lambda` and `lambda2`.
+    let mut t = BinTranscript::new(b"gather");
+    let mut coins = f.co.bind(&f.layout, &mut PublicHeader::new(&mut t)).unwrap();
+    let rounds = |t: &mut BinTranscript, rs: &[Vec<BinExt>]| {
+        for m in rs {
+            t.absorb_ext(LABEL_BATCH, m);
+            t.challenge_ext();
+        }
+    };
+    t.absorb_ext(LABEL_RV, &[proof.rv]);
+    rounds(&mut t, &proof.index_rounds);
+    t.absorb_ext(LABEL_INDEX_FINALS, &proof.t_vals);
+    t.absorb_ext(LABEL_INDEX_FINALS, &[proof.access]);
+    for b in &proof.target_batches {
+        t.challenge_ext();
+        rounds(&mut t, &b.rounds);
+        t.absorb_ext(LABEL_BATCH_FINAL, &[b.value]);
+    }
+    for h in &proof.hosts {
+        t.absorb_ext(LABEL_SHARES, &[h.access, h.rv]);
+    }
+    PointerLinkCo::draw_row_coins(&mut coins, &mut t);
+    let summand = |k: usize, h: &HostLinkProof| {
+        let vals: Vec<BinExt> = [&h.en, &h.val].into_iter().chain(&h.chunk).chain(&h.mirror).copied().collect();
+        f.co.row_summand(&mut Plain, &coins, k, &vals)
+    };
     for k in 0..2 {
         let mut bad = proof.clone();
-        bad.hosts[k].coords[0] ^= gamma[1];
-        bad.hosts[k].coords[1] ^= gamma[0];
+        let h = &mut bad.hosts[k];
+        h.val ^= BinExt::ONE;
+        let by_val = summand(k, &proof.hosts[k]) ^ summand(k, h);
+        h.mirror[0] ^= by_val * (coins.lambda * coins.alpha[k][0] * h.chunk[0]).inverse();
+        assert_eq!(summand(k, h), summand(k, &proof.hosts[k]), "host {k}: the row check passes");
         let mut tv = BinTranscript::new(b"gather");
         assert_eq!(f.co.verify(&f.layout, &bad, &mut tv), Err(PointerLinkError::BatchFinal), "host {k}");
     }
 }
 
-/// The gather against its definition, for every row column of both hosts at a random row point:
-/// the column of rows `port | lane << port_vars` (zero on a row of no port), extended at
-/// `(pi, rho)`, is the gather's weight table against the host at `rho`; the weight the verifier
+/// The gathers against their definition, for `en` and the compressed coordinates of both hosts at
+/// a random row point: the column of rows `port | lane << port_vars` (zero on a row of no port),
+/// extended at `(pi, rho)`, is the gather's weight table against the host at `rho`; the weight the verifier
 /// computes is that table's extension; and a gather whose value is off by one is refused by the
 /// claim batch.
 #[test]
@@ -290,7 +318,7 @@ fn a_gather_is_the_row_columns_extension_and_a_false_one_is_refused() {
         let (pv, lane_words) = (h.port_vars(), 1usize << (h.stride_vars - 6));
         let host = table.segment(h.seg);
         let point = t.challenge_exts(h.row_vars());
-        // The row columns by definition: `en`, then the compressed value and address.
+        // The row columns by definition: `en`, then the value and the address, compressed.
         let column = |word: &dyn Fn(&LinkPort) -> usize, bit0: bool| -> BinExt {
             let col: Vec<BinExt> = (0..1usize << h.row_vars())
                 .map(|x| match h.ports.get(x & ((1 << pv) - 1)) {
@@ -305,15 +333,14 @@ fn a_gather_is_the_row_columns_extension_and_a_false_one_is_refused() {
         };
         let mut vals = vec![
             column(&|p| p.en_word, true),
-            column(&|p| p.val_words[0], false),
-            column(&|p| p.addr_word.unwrap(), false),
+            coins.gamma[0] * column(&|p| p.val_words[0], false) ^ coins.gamma[1] * column(&|p| p.addr_word.unwrap(), false),
         ];
         vals.extend(core::iter::repeat_n(BinExt::ZERO, 2 * f.co.widths().len()));
         let (mut host_g, _) = f.co.row_claims(&coins, k, &r, &point, &vals);
         let m = fold_shared(host, host_g.vars, host_g.lo, &host_g.shared);
         let x = t.challenge_exts(host_g.vars - host_g.shared.len());
         for (c, (l, v)) in host_g.claims.iter().enumerate() {
-            assert_eq!(l.terms.len(), h.ports.len(), "one term per port");
+            assert_eq!(l.terms.len(), (1 + c) * h.ports.len(), "one term per port and word");
             let mut w = vec![BinExt::ZERO; m.len()];
             l.add_to(BinExt::ONE, &mut w);
             let got = w.iter().zip(&m).fold(BinExt::ZERO, |acc, (&a, &b)| acc ^ (a * b));
@@ -532,7 +559,7 @@ mod coin_order {
         };
 
         let tg = &co.target;
-        let (w, d, nc) = (tg.entry_vars(), co.widths.len(), tg.coords());
+        let (w, d) = (tg.entry_vars(), co.widths.len());
         let eq_b = eq_table(&coins.tau_b);
         let target = table.segment(tg.parts[0].seg);
         let h = &co.hosts[0];
@@ -569,7 +596,7 @@ mod coin_order {
         t.absorb_ext(LABEL_RV, &[rv]);
         let mut index_rounds = Vec::new();
         let (r, fin) = prove_multivariate_with(
-            vec![access.iter().map(|&a| a ^ delta).collect(), m, col],
+            vec![access.iter().map(|&a| a ^ delta).collect(), m, col.iter().map(|&x| coins.gamma[0] * x).collect()],
             2,
             |v: &[BinExt]| v[0] * v[1],
             transcript_channel(t, LABEL_INDEX, &mut index_rounds),
@@ -587,14 +614,14 @@ mod coin_order {
                 (eq_table(ri), eq_table(&ri.iter().map(|&x| BinExt::ONE ^ x).collect::<Vec<_>>()))
             })
             .collect();
-        let (o_coord, o_chunk, o_mirror) = (2, 2 + nc, 2 + nc + d);
+        let (o_val, o_chunk, o_mirror) = (2, 3, 3 + d);
         let mut tabs = vec![vec![BinExt::ZERO; lanes]; o_mirror + d];
         tabs[0] = eq_table(&coins.tau[0]);
         for lane in 0..lanes {
             let lw = &host[lane * lane_words..(lane + 1) * lane_words];
             tabs[1][lane] = BinExt::from_bit(lw[port.en_word] & 1 == 1);
-            for (c, x) in port.coord_words().enumerate() {
-                tabs[o_coord + c][lane] = compress(&eq_b, lw[x]);
+            for (x, &g) in port.coord_words().zip(&coins.gamma) {
+                tabs[o_val][lane] ^= g * compress(&eq_b, lw[x]);
             }
             let pw = ptrs[lane * ptr_lane_words];
             for (i, (e_r, e_1r)) in chunk_eqs.iter().enumerate() {
@@ -625,9 +652,9 @@ mod coin_order {
             rv,
             row_rounds,
             en: vals[0],
-            coords: vals[1..1 + nc].to_vec(),
-            chunk: vals[1 + nc..1 + nc + d].to_vec(),
-            mirror: vals[1 + nc + d..].to_vec(),
+            val: vals[1],
+            chunk: vals[2..2 + d].to_vec(),
+            mirror: vals[2 + d..].to_vec(),
             host_batch: ClaimBatchProof { rounds: vec![], value: BinExt::ZERO },
             ptr_batch: ClaimBatchProof { rounds: vec![], value: BinExt::ZERO },
         };
@@ -839,8 +866,8 @@ mod lane_passes {
                 prove_multivariate_with(vec![access, m], 2, |v: &[BinExt]| v[0] * v[1], transcript_channel(&mut ty, b"r", &mut my));
             assert_eq!((mx, px, fx.to_vec()), (my, py, fy), "indexed {indexed}");
             for (p, pc) in tg.parts.iter().zip(&cols) {
-                let want: Vec<BinExt> = pc.iter().map(|col| mle_eval(col, &r[..p.entry_vars])).collect();
-                assert_eq!(part_values(p, &part_lanes(&layout, &words, p, &r), &eq_b), want);
+                let want = pc.iter().zip(&gamma).fold(BinExt::ZERO, |acc, (col, &g)| acc ^ (g * mle_eval(col, &r[..p.entry_vars])));
+                assert_eq!(part_value(p, &part_lanes(&layout, &words, p, &r), &eq_b, &gamma), want);
             }
         }
     }
@@ -1020,7 +1047,7 @@ fn shared_host_ragged_dot_products() {
     let coins = f.co.bind(&f.layout, &mut PublicHeader::new(&mut t)).unwrap();
     let r = t.challenge_exts(W);
     let mut terms = Vec::new();
-    let vals = vec![BinExt::ZERO; 3 + 2 * f.co.widths().len()];
+    let vals = vec![BinExt::ZERO; 2 + 2 * f.co.widths().len()];
     for (k, h) in f.co.hosts.iter().enumerate() {
         let point = t.challenge_exts(h.row_vars());
         // Only the public forms are used. Compute their true targets below.

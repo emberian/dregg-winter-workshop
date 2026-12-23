@@ -107,7 +107,7 @@ have the same verdict at `u` and send the same claimed values. -/
 theorem accepts_congr (Sh : One.Shape) (P P' : One.Prover R) (node : Nat → R) (u : List R) (hu : u.length = Sh.N)
     (hrv : P.rv (u.take Sh.c1) = P'.rv (u.take Sh.c1))
     (hidx : ∀ i, i < Sh.w → P.idx (u.take (Sh.c1 + i)) = P'.idx (u.take (Sh.c1 + i)))
-    (htv : P.tvals (u.take Sh.c2) = P'.tvals (u.take Sh.c2))
+    (htv : P.tval (u.take Sh.c2) = P'.tval (u.take Sh.c2))
     (hacc : P.access (u.take Sh.c2) = P'.access (u.take Sh.c2))
     (htb : ∀ i, i < Sh.ft → P.tb (u.take (Sh.c2 + 1 + i)) = P'.tb (u.take (Sh.c2 + 1 + i)))
     (htbv : P.tbv (u.take Sh.c3) = P'.tbv (u.take Sh.c3))
@@ -134,7 +134,7 @@ theorem accepts_congr (Sh : One.Shape) (P P' : One.Prover R) (node : Nat → R) 
     simp only [List.nil_append]
     rw [take_seg u m k i (by omega)]
     exact hfg i hi
-  have hco : One.V.vCo Sh P u = One.V.vCo Sh P' u := by funext c; simp [One.V.vCo, One.V.vals, hvals]
+  have hvv : One.V.vV Sh P u = One.V.vV Sh P' u := by simp [One.V.vV, One.V.vals, hvals]
   have hch : One.V.vCh Sh P u = One.V.vCh Sh P' u := by funext c; simp [One.V.vCh, One.V.vals, hvals]
   have hmi : One.V.vMi Sh P u = One.V.vMi Sh P' u := by funext c; simp [One.V.vMi, One.V.vals, hvals]
   refine ⟨?_, htbv, hhbv, hpbv⟩
@@ -144,7 +144,7 @@ theorem accepts_congr (Sh : One.Shape) (P P' : One.Prover R) (node : Nat → R) 
     run_eq P.row P'.row _ _ _ _ hc.2.2.1 hrow, run_eq P.hb P'.hb _ _ _ _ hc.2.2.2.1 hhb,
     run_eq P.pb P'.pb _ _ _ _ hc.2.2.2.2 hpb]
   simp only [One.V.rvM, One.V.tv, One.V.acc, One.V.tbv, One.V.shr, One.V.vals, One.V.hbv, One.V.pbv, One.V.mSent,
-    One.V.rowT, One.V.summ, One.V.vEn, One.V.ptrVals, hco, hch, hmi, hrv, htv, hacc, htbv, hsh,
+    One.V.rowT, One.V.summ, One.V.vEn, One.V.ptrVals, hvv, hch, hmi, hrv, htv, hacc, htbv, hsh,
     hvals, hhbv, hpbv]
 
 end Congr
@@ -163,35 +163,35 @@ theorem fitL_of_length (d : Nat) (l : List BinExt320) (h : l.length = d) : fitL 
 messages have those lengths is its own fit (`fitL_of_length`). -/
 def fitP (Sh : One.Shape) (P : One.Prover BinExt320) : One.Prover BinExt320 :=
   { P with
-    idx := fun q => fitL 2 (P.idx q), tvals := fun q => fitL Sh.C (P.tvals q), tb := fun q => fitL 2 (P.tb q),
-    row := fun q => fitL Sh.D (P.row q), vals := fun q => fitL (1 + Sh.K + 2 * Sh.d) (P.vals q),
+    idx := fun q => fitL 2 (P.idx q), tb := fun q => fitL 2 (P.tb q),
+    row := fun q => fitL Sh.D (P.row q), vals := fun q => fitL (2 + 2 * Sh.d) (P.vals q),
     hb := fun q => fitL 2 (P.hb q), pb := fun q => fitL 2 (P.pb q) }
 
 /-- The absorbed values in order, value `j` in cell `j` (words `5 j .. 5 j + 4`): `rv`, the index
-rounds, the part's values, `access`, the target rounds, its value, the shares, the row rounds, the
+rounds, the part's value, `access`, the target rounds, its value, the shares, the row rounds, the
 row values, the host rounds, its value, the pointer rounds, its value. -/
 def absVal (Sh : One.Shape) (P : One.Prover BinExt320) (u : List BinExt320) (j : Nat) : BinExt320 :=
   let iTv := 1 + 2 * Sh.w
-  let iAcc := iTv + Sh.C
+  let iAcc := iTv + 1
   let iTb := iAcc + 1
   let iTbv := iTb + 2 * Sh.ft
   let iSh := iTbv + 1
   let iRow := iSh + 2
   let iVals := iRow + Sh.D * Sh.n
-  let iHb := iVals + (1 + Sh.K + 2 * Sh.d)
+  let iHb := iVals + (2 + 2 * Sh.d)
   let iHbv := iHb + 2 * Sh.st
   let iPb := iHbv + 1
   let iPbv := iPb + 12
   if j = 0 then P.rv (u.take Sh.c1)
   else if j < iTv then (fitL 2 (P.idx (u.take (Sh.c1 + (j - 1) / 2)))).getD ((j - 1) % 2) 0
-  else if j < iAcc then (fitL Sh.C (P.tvals (u.take Sh.c2))).getD (j - iTv) 0
+  else if j < iAcc then P.tval (u.take Sh.c2)
   else if j = iAcc then P.access (u.take Sh.c2)
   else if j < iTbv then (fitL 2 (P.tb (u.take (Sh.c2 + 1 + (j - iTb) / 2)))).getD ((j - iTb) % 2) 0
   else if j = iTbv then P.tbv (u.take Sh.c3)
   else if j = iSh then (P.shares (u.take Sh.c3)).1
   else if j = iSh + 1 then (P.shares (u.take Sh.c3)).2
   else if j < iVals then (fitL Sh.D (P.row (u.take (Sh.c3 + 2 + (j - iRow) / Sh.D)))).getD ((j - iRow) % Sh.D) 0
-  else if j < iHb then (fitL (1 + Sh.K + 2 * Sh.d) (P.vals (u.take Sh.c4))).getD (j - iVals) 0
+  else if j < iHb then (fitL (2 + 2 * Sh.d) (P.vals (u.take Sh.c4))).getD (j - iVals) 0
   else if j < iHbv then (fitL 2 (P.hb (u.take (Sh.c4 + 1 + (j - iHb) / 2)))).getD ((j - iHb) % 2) 0
   else if j = iHbv then P.hbv (u.take Sh.c5)
   else if j < iPbv then (fitL 2 (P.pb (u.take (Sh.c5 + 1 + (j - iPb) / 2)))).getD ((j - iPb) % 2) 0
@@ -247,74 +247,73 @@ theorem av_idx (i k : Nat) (hi : i < Sh.w) (hk : k < 2) :
   simp only [absVal, show ¬ 1 + 2 * i + k = 0 by omega, show 1 + 2 * i + k < 1 + 2 * Sh.w by omega, ↓reduceIte,
     show (1 + 2 * i + k - 1) / 2 = i by omega, show (1 + 2 * i + k - 1) % 2 = k by omega]
 
-theorem av_tv (k : Nat) (hk : k < Sh.C) :
-    absVal Sh P u (1 + 2 * Sh.w + k) = (fitL Sh.C (P.tvals (u.take Sh.c2))).getD k 0 := by
-  simp only [absVal, show ¬ 1 + 2 * Sh.w + k = 0 by omega, show ¬ 1 + 2 * Sh.w + k < 1 + 2 * Sh.w by omega,
-    show 1 + 2 * Sh.w + k < 1 + 2 * Sh.w + Sh.C by omega, ↓reduceIte, Nat.add_sub_cancel_left]
+theorem av_tv : absVal Sh P u (1 + 2 * Sh.w) = P.tval (u.take Sh.c2) := by
+  simp only [absVal, show ¬ 1 + 2 * Sh.w = 0 by omega, Nat.lt_irrefl, show 1 + 2 * Sh.w < 1 + 2 * Sh.w + 1 by omega,
+    ↓reduceIte]
 
-theorem av_acc : absVal Sh P u (1 + 2 * Sh.w + Sh.C) = P.access (u.take Sh.c2) := by
-  simp only [absVal, show ¬ 1 + 2 * Sh.w + Sh.C = 0 by omega, show ¬ 1 + 2 * Sh.w + Sh.C < 1 + 2 * Sh.w by omega,
+theorem av_acc : absVal Sh P u (1 + 2 * Sh.w + 1) = P.access (u.take Sh.c2) := by
+  simp only [absVal, show ¬ 1 + 2 * Sh.w + 1 = 0 by omega, show ¬ 1 + 2 * Sh.w + 1 < 1 + 2 * Sh.w by omega,
     Nat.lt_irrefl, ↓reduceIte]
 
 theorem av_tb (i k : Nat) (hi : i < Sh.ft) (hk : k < 2) :
-    absVal Sh P u (1 + 2 * Sh.w + Sh.C + 1 + 2 * i + k) = (fitL 2 (P.tb (u.take (Sh.c2 + 1 + i)))).getD k 0 := by
-  simp only [absVal, show ¬ 1 + 2 * Sh.w + Sh.C + 1 + 2 * i + k = 0 by omega,
-    show ¬ 1 + 2 * Sh.w + Sh.C + 1 + 2 * i + k < 1 + 2 * Sh.w by omega,
-    show ¬ 1 + 2 * Sh.w + Sh.C + 1 + 2 * i + k < 1 + 2 * Sh.w + Sh.C by omega,
-    show ¬ 1 + 2 * Sh.w + Sh.C + 1 + 2 * i + k = 1 + 2 * Sh.w + Sh.C by omega,
-    show 1 + 2 * Sh.w + Sh.C + 1 + 2 * i + k < 1 + 2 * Sh.w + Sh.C + 1 + 2 * Sh.ft by omega, ↓reduceIte,
-    show (1 + 2 * Sh.w + Sh.C + 1 + 2 * i + k - (1 + 2 * Sh.w + Sh.C + 1)) / 2 = i by omega,
-    show (1 + 2 * Sh.w + Sh.C + 1 + 2 * i + k - (1 + 2 * Sh.w + Sh.C + 1)) % 2 = k by omega]
+    absVal Sh P u (1 + 2 * Sh.w + 1 + 1 + 2 * i + k) = (fitL 2 (P.tb (u.take (Sh.c2 + 1 + i)))).getD k 0 := by
+  simp only [absVal, show ¬ 1 + 2 * Sh.w + 1 + 1 + 2 * i + k = 0 by omega,
+    show ¬ 1 + 2 * Sh.w + 1 + 1 + 2 * i + k < 1 + 2 * Sh.w by omega,
+    show ¬ 1 + 2 * Sh.w + 1 + 1 + 2 * i + k < 1 + 2 * Sh.w + 1 by omega,
+    show ¬ 1 + 2 * Sh.w + 1 + 1 + 2 * i + k = 1 + 2 * Sh.w + 1 by omega,
+    show 1 + 2 * Sh.w + 1 + 1 + 2 * i + k < 1 + 2 * Sh.w + 1 + 1 + 2 * Sh.ft by omega, ↓reduceIte,
+    show (1 + 2 * Sh.w + 1 + 1 + 2 * i + k - (1 + 2 * Sh.w + 1 + 1)) / 2 = i by omega,
+    show (1 + 2 * Sh.w + 1 + 1 + 2 * i + k - (1 + 2 * Sh.w + 1 + 1)) % 2 = k by omega]
 
 /-- The cell of the target batch's value. -/
-def iTbv (Sh : One.Shape) : Nat := 1 + 2 * Sh.w + Sh.C + 1 + 2 * Sh.ft
+def iTbv (Sh : One.Shape) : Nat := 1 + 2 * Sh.w + 1 + 1 + 2 * Sh.ft
 
 theorem av_tbv : absVal Sh P u (iTbv Sh) = P.tbv (u.take Sh.c3) := by
   unfold iTbv
-  simp only [absVal, show ¬ 1 + 2 * Sh.w + Sh.C + 1 + 2 * Sh.ft = 0 by omega,
-    show ¬ 1 + 2 * Sh.w + Sh.C + 1 + 2 * Sh.ft < 1 + 2 * Sh.w by omega,
-    show ¬ 1 + 2 * Sh.w + Sh.C + 1 + 2 * Sh.ft < 1 + 2 * Sh.w + Sh.C by omega,
-    show ¬ 1 + 2 * Sh.w + Sh.C + 1 + 2 * Sh.ft = 1 + 2 * Sh.w + Sh.C by omega, Nat.lt_irrefl, ↓reduceIte]
+  simp only [absVal, show ¬ 1 + 2 * Sh.w + 1 + 1 + 2 * Sh.ft = 0 by omega,
+    show ¬ 1 + 2 * Sh.w + 1 + 1 + 2 * Sh.ft < 1 + 2 * Sh.w by omega,
+    show ¬ 1 + 2 * Sh.w + 1 + 1 + 2 * Sh.ft < 1 + 2 * Sh.w + 1 by omega,
+    show ¬ 1 + 2 * Sh.w + 1 + 1 + 2 * Sh.ft = 1 + 2 * Sh.w + 1 by omega, Nat.lt_irrefl, ↓reduceIte]
 
 theorem av_s0 : absVal Sh P u (iTbv Sh + 1) = (P.shares (u.take Sh.c3)).1 := by
   unfold iTbv
-  simp only [absVal, show ¬ 1 + 2 * Sh.w + Sh.C + 1 + 2 * Sh.ft + 1 = 0 by omega,
-    show ¬ 1 + 2 * Sh.w + Sh.C + 1 + 2 * Sh.ft + 1 < 1 + 2 * Sh.w by omega,
-    show ¬ 1 + 2 * Sh.w + Sh.C + 1 + 2 * Sh.ft + 1 < 1 + 2 * Sh.w + Sh.C by omega,
-    show ¬ 1 + 2 * Sh.w + Sh.C + 1 + 2 * Sh.ft + 1 = 1 + 2 * Sh.w + Sh.C by omega,
-    show ¬ 1 + 2 * Sh.w + Sh.C + 1 + 2 * Sh.ft + 1 < 1 + 2 * Sh.w + Sh.C + 1 + 2 * Sh.ft by omega,
-    show ¬ 1 + 2 * Sh.w + Sh.C + 1 + 2 * Sh.ft + 1 = 1 + 2 * Sh.w + Sh.C + 1 + 2 * Sh.ft by omega, ↓reduceIte]
+  simp only [absVal, show ¬ 1 + 2 * Sh.w + 1 + 1 + 2 * Sh.ft + 1 = 0 by omega,
+    show ¬ 1 + 2 * Sh.w + 1 + 1 + 2 * Sh.ft + 1 < 1 + 2 * Sh.w by omega,
+    show ¬ 1 + 2 * Sh.w + 1 + 1 + 2 * Sh.ft + 1 < 1 + 2 * Sh.w + 1 by omega,
+    show ¬ 1 + 2 * Sh.w + 1 + 1 + 2 * Sh.ft + 1 = 1 + 2 * Sh.w + 1 by omega,
+    show ¬ 1 + 2 * Sh.w + 1 + 1 + 2 * Sh.ft + 1 < 1 + 2 * Sh.w + 1 + 1 + 2 * Sh.ft by omega,
+    show ¬ 1 + 2 * Sh.w + 1 + 1 + 2 * Sh.ft + 1 = 1 + 2 * Sh.w + 1 + 1 + 2 * Sh.ft by omega, ↓reduceIte]
 
 theorem av_s1 : absVal Sh P u (iTbv Sh + 2) = (P.shares (u.take Sh.c3)).2 := by
   unfold iTbv
-  simp only [absVal, show ¬ 1 + 2 * Sh.w + Sh.C + 1 + 2 * Sh.ft + 2 = 0 by omega,
-    show ¬ 1 + 2 * Sh.w + Sh.C + 1 + 2 * Sh.ft + 2 < 1 + 2 * Sh.w by omega,
-    show ¬ 1 + 2 * Sh.w + Sh.C + 1 + 2 * Sh.ft + 2 < 1 + 2 * Sh.w + Sh.C by omega,
-    show ¬ 1 + 2 * Sh.w + Sh.C + 1 + 2 * Sh.ft + 2 = 1 + 2 * Sh.w + Sh.C by omega,
-    show ¬ 1 + 2 * Sh.w + Sh.C + 1 + 2 * Sh.ft + 2 < 1 + 2 * Sh.w + Sh.C + 1 + 2 * Sh.ft by omega,
-    show ¬ 1 + 2 * Sh.w + Sh.C + 1 + 2 * Sh.ft + 2 = 1 + 2 * Sh.w + Sh.C + 1 + 2 * Sh.ft by omega,
-    show ¬ 1 + 2 * Sh.w + Sh.C + 1 + 2 * Sh.ft + 2 = 1 + 2 * Sh.w + Sh.C + 1 + 2 * Sh.ft + 1 by omega, ↓reduceIte]
+  simp only [absVal, show ¬ 1 + 2 * Sh.w + 1 + 1 + 2 * Sh.ft + 2 = 0 by omega,
+    show ¬ 1 + 2 * Sh.w + 1 + 1 + 2 * Sh.ft + 2 < 1 + 2 * Sh.w by omega,
+    show ¬ 1 + 2 * Sh.w + 1 + 1 + 2 * Sh.ft + 2 < 1 + 2 * Sh.w + 1 by omega,
+    show ¬ 1 + 2 * Sh.w + 1 + 1 + 2 * Sh.ft + 2 = 1 + 2 * Sh.w + 1 by omega,
+    show ¬ 1 + 2 * Sh.w + 1 + 1 + 2 * Sh.ft + 2 < 1 + 2 * Sh.w + 1 + 1 + 2 * Sh.ft by omega,
+    show ¬ 1 + 2 * Sh.w + 1 + 1 + 2 * Sh.ft + 2 = 1 + 2 * Sh.w + 1 + 1 + 2 * Sh.ft by omega,
+    show ¬ 1 + 2 * Sh.w + 1 + 1 + 2 * Sh.ft + 2 = 1 + 2 * Sh.w + 1 + 1 + 2 * Sh.ft + 1 by omega, ↓reduceIte]
 
 /-- The generic tail of `absVal` past the shares, for an index `j ≥ iTbv + 3`. -/
 theorem av_tail (j : Nat) (hj : iTbv Sh + 3 ≤ j) :
     absVal Sh P u j =
       if j < iTbv Sh + 3 + Sh.D * Sh.n then
         (fitL Sh.D (P.row (u.take (Sh.c3 + 2 + (j - (iTbv Sh + 3)) / Sh.D)))).getD ((j - (iTbv Sh + 3)) % Sh.D) 0
-      else if j < iTbv Sh + 3 + Sh.D * Sh.n + (1 + Sh.K + 2 * Sh.d) then
-        (fitL (1 + Sh.K + 2 * Sh.d) (P.vals (u.take Sh.c4))).getD (j - (iTbv Sh + 3 + Sh.D * Sh.n)) 0
-      else if j < iTbv Sh + 3 + Sh.D * Sh.n + (1 + Sh.K + 2 * Sh.d) + 2 * Sh.st then
-        (fitL 2 (P.hb (u.take (Sh.c4 + 1 + (j - (iTbv Sh + 3 + Sh.D * Sh.n + (1 + Sh.K + 2 * Sh.d))) / 2)))).getD
-          ((j - (iTbv Sh + 3 + Sh.D * Sh.n + (1 + Sh.K + 2 * Sh.d))) % 2) 0
-      else if j = iTbv Sh + 3 + Sh.D * Sh.n + (1 + Sh.K + 2 * Sh.d) + 2 * Sh.st then P.hbv (u.take Sh.c5)
-      else if j < iTbv Sh + 3 + Sh.D * Sh.n + (1 + Sh.K + 2 * Sh.d) + 2 * Sh.st + 1 + 12 then
-        (fitL 2 (P.pb (u.take (Sh.c5 + 1 + (j - (iTbv Sh + 3 + Sh.D * Sh.n + (1 + Sh.K + 2 * Sh.d) + 2 * Sh.st + 1)) / 2)))).getD
-          ((j - (iTbv Sh + 3 + Sh.D * Sh.n + (1 + Sh.K + 2 * Sh.d) + 2 * Sh.st + 1)) % 2) 0
+      else if j < iTbv Sh + 3 + Sh.D * Sh.n + (2 + 2 * Sh.d) then
+        (fitL (2 + 2 * Sh.d) (P.vals (u.take Sh.c4))).getD (j - (iTbv Sh + 3 + Sh.D * Sh.n)) 0
+      else if j < iTbv Sh + 3 + Sh.D * Sh.n + (2 + 2 * Sh.d) + 2 * Sh.st then
+        (fitL 2 (P.hb (u.take (Sh.c4 + 1 + (j - (iTbv Sh + 3 + Sh.D * Sh.n + (2 + 2 * Sh.d))) / 2)))).getD
+          ((j - (iTbv Sh + 3 + Sh.D * Sh.n + (2 + 2 * Sh.d))) % 2) 0
+      else if j = iTbv Sh + 3 + Sh.D * Sh.n + (2 + 2 * Sh.d) + 2 * Sh.st then P.hbv (u.take Sh.c5)
+      else if j < iTbv Sh + 3 + Sh.D * Sh.n + (2 + 2 * Sh.d) + 2 * Sh.st + 1 + 12 then
+        (fitL 2 (P.pb (u.take (Sh.c5 + 1 + (j - (iTbv Sh + 3 + Sh.D * Sh.n + (2 + 2 * Sh.d) + 2 * Sh.st + 1)) / 2)))).getD
+          ((j - (iTbv Sh + 3 + Sh.D * Sh.n + (2 + 2 * Sh.d) + 2 * Sh.st + 1)) % 2) 0
       else P.pbv (u.take Sh.N) := by
   unfold iTbv at *
-  simp only [absVal, show ¬ j = 0 by omega, show ¬ j < 1 + 2 * Sh.w by omega, show ¬ j < 1 + 2 * Sh.w + Sh.C by omega,
-    show ¬ j = 1 + 2 * Sh.w + Sh.C by omega, show ¬ j < 1 + 2 * Sh.w + Sh.C + 1 + 2 * Sh.ft by omega,
-    show ¬ j = 1 + 2 * Sh.w + Sh.C + 1 + 2 * Sh.ft by omega, show ¬ j = 1 + 2 * Sh.w + Sh.C + 1 + 2 * Sh.ft + 1 by omega,
-    show ¬ j = 1 + 2 * Sh.w + Sh.C + 1 + 2 * Sh.ft + 1 + 1 by omega, ↓reduceIte]
+  simp only [absVal, show ¬ j = 0 by omega, show ¬ j < 1 + 2 * Sh.w by omega, show ¬ j < 1 + 2 * Sh.w + 1 by omega,
+    show ¬ j = 1 + 2 * Sh.w + 1 by omega, show ¬ j < 1 + 2 * Sh.w + 1 + 1 + 2 * Sh.ft by omega,
+    show ¬ j = 1 + 2 * Sh.w + 1 + 1 + 2 * Sh.ft by omega, show ¬ j = 1 + 2 * Sh.w + 1 + 1 + 2 * Sh.ft + 1 by omega,
+    show ¬ j = 1 + 2 * Sh.w + 1 + 1 + 2 * Sh.ft + 1 + 1 by omega, ↓reduceIte]
 
 end AbsVal
 
@@ -408,28 +407,26 @@ theorem rndMsg_abs (a d i : Nat) :
 /-- The positions from a fresh duplex, as cells of the absorbed stream. -/
 theorem pos_cells : (pos L p h 0 0).a0 = 5 * 0 ∧ (pos L p h 0 0).a0 + 5 = 5 * 1 ∧
     (pos L p h 0 0).a1 = 5 * (1 + 2 * (shapeOf L).w) ∧
-    (pos L p h 0 0).a2 = 5 * (1 + 2 * (shapeOf L).w + (shapeOf L).C + 1) ∧
+    (pos L p h 0 0).a2 = 5 * (1 + 2 * (shapeOf L).w + 1 + 1) ∧
     (pos L p h 0 0).a3 = 5 * (iTbv (shapeOf L) + 3) ∧
-    (pos L p h 0 0).a4 = 5 * (iTbv (shapeOf L) + 3 + (shapeOf L).D * (shapeOf L).n + (1 + (shapeOf L).K + 2 * (shapeOf L).d)) ∧
-    (pos L p h 0 0).a5 = 5 * (iTbv (shapeOf L) + 3 + (shapeOf L).D * (shapeOf L).n + (1 + (shapeOf L).K + 2 * (shapeOf L).d) +
+    (pos L p h 0 0).a4 = 5 * (iTbv (shapeOf L) + 3 + (shapeOf L).D * (shapeOf L).n + (2 + 2 * (shapeOf L).d)) ∧
+    (pos L p h 0 0).a5 = 5 * (iTbv (shapeOf L) + 3 + (shapeOf L).D * (shapeOf L).n + (2 + 2 * (shapeOf L).d) +
       2 * (shapeOf L).st + 1) := by
   have hw := sh_w H
-  have hC := sh_C H
-  have hK := sh_K H
   have hn := sh_n H
   have hft := sh_ft H
   have hst := sh_st H
   have hD : (shapeOf L).D = L.rowDegree := rfl
   have hd : (shapeOf L).d = L.widths.length := rfl
   unfold iTbv
-  rw [hw, hC, hK, hn, hft, hst, hD, hd]
+  rw [hw, hn, hft, hst, hD, hd]
   refine ⟨rfl, rfl, ?_, ?_, ?_, ?_, ?_⟩ <;> simp only [pos, Nat.mul_assoc] <;> omega
 
 theorem prover_streams :
     proverOf (streamsOf L P u W) L {} =
       { rv := fun _ => (run (streamsOf L P u W) L p h (pos L p h 0 0)).rv,
         idx := fun q => rndMsg (F := bin320) (streamsOf L P u W) ((pos L p h 0 0).a0 + 5) 2 (q.length - (shapeOf L).c1),
-        tvals := fun _ => (run (streamsOf L P u W) L p h (pos L p h 0 0)).tv,
+        tval := fun _ => (run (streamsOf L P u W) L p h (pos L p h 0 0)).tv,
         access := fun _ => (run (streamsOf L P u W) L p h (pos L p h 0 0)).acc,
         tb := fun q => rndMsg (F := bin320) (streamsOf L P u W) (pos L p h 0 0).a2 2 (q.length - ((shapeOf L).c2 + 1)),
         tbv := fun _ => (run (streamsOf L P u W) L p h (pos L p h 0 0)).tbv,
@@ -451,7 +448,7 @@ theorem len_take_u (hu : u.length = (shapeOf L).N) (k : Nat) (hk : k ≤ (shapeO
 theorem streams_agree (hu : u.length = (shapeOf L).N) :
     (proverOf (streamsOf L P u W) L {}).rv (u.take (shapeOf L).c1) = (fitP (shapeOf L) P).rv (u.take (shapeOf L).c1) ∧
     (∀ i, i < (shapeOf L).w → (proverOf (streamsOf L P u W) L {}).idx (u.take ((shapeOf L).c1 + i)) = (fitP (shapeOf L) P).idx (u.take ((shapeOf L).c1 + i))) ∧
-    (proverOf (streamsOf L P u W) L {}).tvals (u.take (shapeOf L).c2) = (fitP (shapeOf L) P).tvals (u.take (shapeOf L).c2) ∧ (proverOf (streamsOf L P u W) L {}).access (u.take (shapeOf L).c2) = (fitP (shapeOf L) P).access (u.take (shapeOf L).c2) ∧
+    (proverOf (streamsOf L P u W) L {}).tval (u.take (shapeOf L).c2) = (fitP (shapeOf L) P).tval (u.take (shapeOf L).c2) ∧ (proverOf (streamsOf L P u W) L {}).access (u.take (shapeOf L).c2) = (fitP (shapeOf L) P).access (u.take (shapeOf L).c2) ∧
     (∀ i, i < (shapeOf L).ft → (proverOf (streamsOf L P u W) L {}).tb (u.take ((shapeOf L).c2 + 1 + i)) = (fitP (shapeOf L) P).tb (u.take ((shapeOf L).c2 + 1 + i))) ∧
     (proverOf (streamsOf L P u W) L {}).tbv (u.take (shapeOf L).c3) = (fitP (shapeOf L) P).tbv (u.take (shapeOf L).c3) ∧ (proverOf (streamsOf L P u W) L {}).shares (u.take (shapeOf L).c3) = (fitP (shapeOf L) P).shares (u.take (shapeOf L).c3) ∧
     (∀ i, i < (shapeOf L).n → (proverOf (streamsOf L P u W) L {}).row (u.take ((shapeOf L).c3 + 2 + i)) = (fitP (shapeOf L) P).row (u.take ((shapeOf L).c3 + 2 + i))) ∧
@@ -463,7 +460,7 @@ theorem streams_agree (hu : u.length = (shapeOf L).N) :
   have hc := c_eqs H
   have pc := pos_cells H
   have hP' := prover_streams H P u W
-  have hcs : (shapeOf L).c1 = 6 + (shapeOf L).K + (shapeOf L).n + 1 + (shapeOf L).d ∧
+  have hcs : (shapeOf L).c1 = 7 + (shapeOf L).n + 1 + (shapeOf L).d ∧
       (shapeOf L).c2 = (shapeOf L).c1 + (shapeOf L).w ∧ (shapeOf L).c3 = (shapeOf L).c2 + 1 + (shapeOf L).ft ∧
       (shapeOf L).c4 = (shapeOf L).c3 + 2 + (shapeOf L).n ∧ (shapeOf L).c5 = (shapeOf L).c4 + 1 + (shapeOf L).st ∧
       (shapeOf L).N = (shapeOf L).c5 + 7 := ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
@@ -480,13 +477,11 @@ theorem streams_agree (hu : u.length = (shapeOf L).N) :
     rw [← range_getD_eq (fitL 2 (P.idx (u.take ((shapeOf L).c1 + i)))) 2 (fitL_length _ _)]
     exact List.map_congr_left fun k hk => av_idx _ P u i k hi (List.mem_range.mp hk)
   case tv =>
-    show (List.range L.ncols).map (fun k => extAt _ 0 ((pos L p h 0 0).a1 + 5 * k)) = fitL (shapeOf L).C _
-    rw [← sh_C H, ← range_getD_eq (fitL (shapeOf L).C (P.tvals (u.take (shapeOf L).c2))) (shapeOf L).C (fitL_length _ _)]
-    refine List.map_congr_left fun k hk => ?_
-    rw [pc.2.2.1, ← Nat.mul_add, extAt_abs, av_tv _ P u k (List.mem_range.mp hk)]
+    show extAt _ 0 (pos L p h 0 0).a1 = P.tval _
+    rw [pc.2.2.1, extAt_abs, av_tv]
   case acc =>
-    show extAt _ 0 ((pos L p h 0 0).a1 + 5 * L.ncols) = P.access _
-    rw [pc.2.2.1, ← sh_C H, ← Nat.mul_add, extAt_abs, av_acc]
+    show extAt _ 0 ((pos L p h 0 0).a1 + 5) = P.access _
+    rw [pc.2.2.1, show 5 * (1 + 2 * (shapeOf L).w) + 5 = 5 * (1 + 2 * (shapeOf L).w + 1) by omega, extAt_abs, av_acc]
   case tb =>
     intro i hi
     show rndMsg _ _ 2 _ = fitL 2 _
@@ -495,14 +490,14 @@ theorem streams_agree (hu : u.length = (shapeOf L).N) :
     exact List.map_congr_left fun k hk => av_tb _ P u i k hi (List.mem_range.mp hk)
   case tbv =>
     show extAt _ 0 ((pos L p h 0 0).a2 + 10 * (p.seg.vars - p.entryVars)) = P.tbv _
-    rw [pc.2.2.2.1, ← sh_ft H, show 5 * (1 + 2 * (shapeOf L).w + (shapeOf L).C + 1) + 10 * (shapeOf L).ft = 5 * iTbv (shapeOf L) by unfold iTbv; omega,
+    rw [pc.2.2.2.1, ← sh_ft H, show 5 * (1 + 2 * (shapeOf L).w + 1 + 1) + 10 * (shapeOf L).ft = 5 * iTbv (shapeOf L) by unfold iTbv; omega,
       extAt_abs, av_tbv]
   case sh =>
     show (extAt _ 0 ((pos L p h 0 0).a2 + 10 * (p.seg.vars - p.entryVars) + 5),
       extAt _ 0 ((pos L p h 0 0).a2 + 10 * (p.seg.vars - p.entryVars) + 10)) = P.shares _
     rw [pc.2.2.2.1, ← sh_ft H,
-      show 5 * (1 + 2 * (shapeOf L).w + (shapeOf L).C + 1) + 10 * (shapeOf L).ft + 5 = 5 * (iTbv (shapeOf L) + 1) by unfold iTbv; omega,
-      show 5 * (1 + 2 * (shapeOf L).w + (shapeOf L).C + 1) + 10 * (shapeOf L).ft + 10 = 5 * (iTbv (shapeOf L) + 2) by unfold iTbv; omega,
+      show 5 * (1 + 2 * (shapeOf L).w + 1 + 1) + 10 * (shapeOf L).ft + 5 = 5 * (iTbv (shapeOf L) + 1) by unfold iTbv; omega,
+      show 5 * (1 + 2 * (shapeOf L).w + 1 + 1) + 10 * (shapeOf L).ft + 10 = 5 * (iTbv (shapeOf L) + 2) by unfold iTbv; omega,
       extAt_abs, extAt_abs, av_s0, av_s1]
   case row =>
     intro i hi
@@ -519,10 +514,10 @@ theorem streams_agree (hu : u.length = (shapeOf L).N) :
       Nat.mul_add_div (by omega), Nat.div_eq_of_lt hk', Nat.mul_add_mod, Nat.mod_eq_of_lt hk']
     rfl
   case vals =>
-    show (List.range (1 + L.coords + 2 * L.widths.length)).map
+    show (List.range (2 + 2 * L.widths.length)).map
         (fun k => extAt _ 0 ((pos L p h 0 0).a3 + 5 * L.rowDegree * h.rowVars + 5 * k)) = fitL _ _
-    rw [← sh_K H, ← sh_n H, show L.rowDegree = (shapeOf L).D from rfl, show L.widths.length = (shapeOf L).d from rfl,
-      ← range_getD_eq (fitL (1 + (shapeOf L).K + 2 * (shapeOf L).d) (P.vals (u.take (shapeOf L).c4))) _ (fitL_length _ _)]
+    rw [← sh_n H, show L.rowDegree = (shapeOf L).D from rfl, show L.widths.length = (shapeOf L).d from rfl,
+      ← range_getD_eq (fitL (2 + 2 * (shapeOf L).d) (P.vals (u.take (shapeOf L).c4))) _ (fitL_length _ _)]
     refine List.map_congr_left fun k hk => ?_
     have hk' := List.mem_range.mp hk
     rw [pc.2.2.2.2.1, show 5 * (iTbv (shapeOf L) + 3) + 5 * (shapeOf L).D * (shapeOf L).n + 5 * k = 5 * (iTbv (shapeOf L) + 3 + (shapeOf L).D * (shapeOf L).n + k) by
@@ -636,7 +631,7 @@ theorem claims_lift (hu : u.length = (shapeOf L).N) :
   unfold claimPts tablesOf
   simp only [hpd, hhd, List.getD_cons_zero, List.getD_cons_succ]
   have hev := H.entryVars
-  have hcs : (shapeOf L).c1 = 6 + (shapeOf L).K + (shapeOf L).n + 1 + (shapeOf L).d ∧
+  have hcs : (shapeOf L).c1 = 7 + (shapeOf L).n + 1 + (shapeOf L).d ∧
       (shapeOf L).c2 = (shapeOf L).c1 + (shapeOf L).w ∧ (shapeOf L).c3 = (shapeOf L).c2 + 1 + (shapeOf L).ft ∧
       (shapeOf L).c4 = (shapeOf L).c3 + 2 + (shapeOf L).n ∧ (shapeOf L).c5 = (shapeOf L).c4 + 1 + (shapeOf L).st ∧
       (shapeOf L).N = (shapeOf L).c5 + 7 := ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩

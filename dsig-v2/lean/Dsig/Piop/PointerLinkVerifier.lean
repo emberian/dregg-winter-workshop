@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dsig.Piop.PointerLinkRust
-import Dsig.Piop.PointerLinkRows
+import Dsig.Piop.PointerLinkPowers
 import Dsig.Piop.PointerLinkParts
 import Dsig.Piop.TwistNodes
 import Dsig.Piop.TwistSharedAlg
@@ -23,8 +23,8 @@ returns is on the multilinear extension of a segment's bit table at a point of t
 **Prover** (`One.Prover`): every message as a function of the challenges drawn before it, in the
 order `prove_in` sends them.
 
-**Challenges** (`Shape.c1` … `Shape.N`, in the order `verify_in` draws them): `τ_b` (6), `γ`
-(`K = C + 1`: one per column, then the address), the host's row point `τ` (`n = pv + m`), its
+**Challenges** (`Shape.c1` … `Shape.N`, in the order `verify_in` draws them): `τ_b` (6), the
+coin of `γ` (`γ_c` is its power `c`: the columns, then the address, `K = C + 1` coordinates), the host's row point `τ` (`n = pv + m`), its
 weight `μ`, its mirror weights `α` (`d`, one per chunk) · the index rounds `r` (`w`) · the target
 batch's `β` and rounds (`tv - wk`) · `λ, λ2` (`draw_row_coins`, after the shares) · the row rounds
 (`n`) · the host batch's `β` and rounds (`st`) · the pointer batch's `β` and rounds (`6`).
@@ -32,16 +32,15 @@ batch's `β` and rounds (`tv - wk`) · `λ, λ2` (`draw_row_coins`, after the sh
 **Verifier** (`V.Accepts`): the checks of `verify_in`, in order:
 
 * `ChkI`: the index sum-check from `rv` (degree 2, `w` rounds) ends at `access · M(r)`, with
-  `M(r) = eq(r_≥wk, 0) Σ_c γ_c t_c + γ_a idx~(r)` (`entry_eval` for one part at `first = 0`);
-* `ChkT`: the part's column values are one per column (the shape check `verify_in` makes on
-  `t_vals` before any check; a longer list would batch entries the index check never reads), and the
-  target batch: from `Σ_c β^c t_c`, degree 2 over the part's free variables, ends at
-  `value · Σ_c β^c eq(column_point_c, x)` (`verify_batch_in`, `TargetPart::column_point`);
+  `M(r) = eq(r_≥wk, 0) t + γ_a idx~(r)` (`entry_eval` for one part at `first = 0`), `t` the one value
+  the prover sends for the part: its columns at the entry point, combined by `γ`;
+* `ChkT`: the target batch of that one claim: from `t`, degree 2 over the part's free variables, ends
+  at `value · Σ_c γ_c eq(column_point_c, x)` (`verify_batch_in`, `TargetPart::column_point`);
 * `ChkS`: the host's shares are `(access, rv)`;
 * `ChkR`: the row sum-check from `row_target` (degree `max(d + 2, 3)`, `n` rounds) ends at
   `row_summand(vals) · eq(τ, point)`;
-* `ChkH`: the host batch: the gathers of `en` and the coordinates over the ports at `ρ`
-  (`row_claims`, `Gather`);
+* `ChkH`: the host batch of two claims: the gather of `en` over the ports at `ρ`, and the gathers of
+  the coordinates combined by `γ` (`row_claims`, `Gather`);
 * `ChkP`: the pointer batch: each chunk's two forms at `r_i ++ tail_i` and `(1 + r_i) ++ tail_i`.
 
 Each formula is in its model form (`1 - x` for `1 ^ x`, `mle` of a weight table for its closed form,
@@ -67,8 +66,8 @@ with an instance. The identities are in `PointerLinkOneTrue` and `PointerLinkOne
 
 **Not modelled.** Several hosts or parts, `shared_batches` (SemVM's links), targets that are not
 indexed, the description `bind` absorbs when the link is not bound, Fiat-Shamir (challenges are the
-coordinates of `u`), and the proof-shape checks other than the one on `t_vals` (a round of the wrong
-length is a rejected round here, `scRunNodes`; the row values are read at fixed positions).
+coordinates of `u`), and the proof-shape checks (a round of the wrong length is a rejected round
+here, `scRunNodes`; the row values are read at fixed positions).
 -/
 
 namespace Dsig.Piop.PointerLink
@@ -163,7 +162,7 @@ structure Valid : Prop where
 
 /-! ## 2. The challenge layout -/
 
-def oτ : Nat := 6 + L.K
+def oτ (_ : Shape) : Nat := 7
 def oμ : Nat := L.oτ + L.n
 def oα : Nat := L.oμ + 1
 /-- End of the coins `bind` draws. -/
@@ -225,7 +224,8 @@ drawn before it. -/
 structure Prover (R : Type) where
   rv : List R → R
   idx : List R → List R
-  tvals : List R → List R
+  /-- The part's columns at the entry point, combined by `γ`: one value. -/
+  tval : List R → R
   access : List R → R
   tb : List R → List R
   tbv : List R → R
@@ -250,7 +250,8 @@ variable (P : Prover R) (node : Nat → R)
 /-! ### `bind` -/
 
 def τb (u : List R) : List R := u.take 6
-def γ (u : List R) : List R := seg u 6 L.K
+/-- The coordinates' weights: the powers of one coin. -/
+def γ (u : List R) : List R := pows (u.getD 6 zero) L.K
 def τ (u : List R) : List R := seg u L.oτ L.n
 def μ (u : List R) : R := u.getD L.oμ zero
 def α (u : List R) : List R := seg u L.oα L.d
@@ -261,13 +262,13 @@ def rvM (u : List R) : R := P.rv (u.take L.c1)
 def rI (u : List R) : List R := seg u L.c1 L.w
 def runI (u : List R) : Option R :=
   scRunNodes node (fun pref => P.idx (u.take L.c1 ++ pref)) (fun _ => 2) [] (rvM L P u) (rI L u)
-def tv (u : List R) : List R := P.tvals (u.take L.c2)
+def tv (u : List R) : R := P.tval (u.take L.c2)
 def acc (u : List R) : R := P.access (u.take L.c2)
 
-/-- `entry_eval` for one part placed at entry `0`: the part's selector `eq(r_≥wk, 0)` times
-`Σ_c γ_c t_c`, plus `γ_a idx~(r)` (`idx(j) = j` compressed by `τ_b`). -/
+/-- `entry_eval` for one part placed at entry `0`: the part's selector `eq(r_≥wk, 0)` times the
+part's value, plus `γ_a idx~(r)` (`idx(j) = j` compressed by `τ_b`). -/
 def mSent (u : List R) : R :=
-  add (mul (mle (ind 0) ((rI L u).drop L.wk)) (linComb zero (tv L P u) (γ L u)))
+  add (mul (mle (ind 0) ((rI L u).drop L.wk)) (tv L P u))
     (mul ((γ L u).getD L.C zero) (mle (compress (τb u)) (rI L u)))
 
 /-- The index check: `reduced + access · M(r) = 0`, in characteristic 2 `reduced = access · M(r)`. -/
@@ -283,14 +284,12 @@ def colPt (u : List R) (c : Nat) : List R :=
 def βt (u : List R) : R := u.getD L.c2 zero
 def xt (u : List R) : List R := seg u (L.c2 + 1) L.ft
 def runT (u : List R) : Option R :=
-  scRunNodes node (fun pref => P.tb (u.take (L.c2 + 1) ++ pref)) (fun _ => 2) [] (Spine.rlc (βt L u) (tv L P u))
-    (xt L u)
+  scRunNodes node (fun pref => P.tb (u.take (L.c2 + 1) ++ pref)) (fun _ => 2) [] (tv L P u) (xt L u)
 def tbv (u : List R) : R := P.tbv (u.take L.c3)
-/-- `weight_eval`: `Σ_c β^c eq(column_point_c, x)`. -/
-def wT (u : List R) : R := Spine.rlc (βt L u) ((List.range L.C).map fun c => mle (eqTab (colPt L u c)) (xt L u))
-/-- The target batch, with `verify_in`'s shape check on the column values (`t_vals.len()` is the
-number of columns). -/
-abbrev ChkT (u : List R) : Prop := (tv L P u).length = L.C ∧ runT L P node u = some (mul (tbv L P u) (wT L u))
+/-- `weight_eval` of the part's one claim: `Σ_c γ_c eq(column_point_c, x)`. -/
+def wT (u : List R) : R := linComb zero ((List.range L.C).map fun c => mle (eqTab (colPt L u c)) (xt L u)) (γ L u)
+/-- The target batch. Its batching challenge `βt` is drawn and, with one claim, not used. -/
+abbrev ChkT (u : List R) : Prop := runT L P node u = some (mul (tbv L P u) (wT L u))
 /-- The part's segment point: the free point with the entry point `r_<wk` spliced in at `slot_vars`. -/
 def ptT (u : List R) : List R := (xt L u).take L.sv ++ (rI L u).take L.wk ++ (xt L u).drop L.sv
 
@@ -310,16 +309,18 @@ def rowT (u : List R) : R :=
 def rpt (u : List R) : List R := seg u (L.c3 + 2) L.n
 def runR (u : List R) : Option R :=
   scRunNodes node (fun pref => P.row (u.take (L.c3 + 2) ++ pref)) (fun _ => L.D) [] (rowT L P u) (rpt L u)
-/-- The row values: `en`, the `K` coordinates, the `d` chunk forms, the `d` mirror forms. -/
+/-- The row values: `en`, the coordinates combined by `γ` (one value), the `d` chunk forms, the `d`
+mirror forms. -/
 def vals (u : List R) : List R := P.vals (u.take L.c4)
 def vEn (u : List R) : R := (vals L P u).getD 0 zero
-def vCo (u : List R) (c : Nat) : R := (vals L P u).getD (1 + c) zero
-def vCh (u : List R) (i : Nat) : R := (vals L P u).getD (1 + L.K + i) zero
-def vMi (u : List R) (i : Nat) : R := (vals L P u).getD (1 + L.K + L.d + i) zero
-/-- `row_summand`: `μ en (Π_i chunk_i + λ2 Σ_c γ_c coord_c) + λ Σ_i α_i chunk_i mirror_i`. -/
+def vV (u : List R) : R := (vals L P u).getD 1 zero
+def vCh (u : List R) (i : Nat) : R := (vals L P u).getD (2 + i) zero
+def vMi (u : List R) (i : Nat) : R := (vals L P u).getD (2 + L.d + i) zero
+/-- `row_summand`: `μ en (Π_i chunk_i + λ2 V) + λ Σ_i α_i chunk_i mirror_i`, `V` the combined
+coordinate value. -/
 def summ (u : List R) : R :=
   rowSummandModel L.d (μ L u) (vEn L P u)
-    (linComb zero ((List.range L.K).map (vCo L P u)) (γ L u))
+    (vV L P u)
     ((List.range L.d).foldl (fun acc i => mul acc (vCh L P u i)) one)
     (fun i => (α L u).getD i zero) (vCh L P u) (vMi L P u) (lam L u) (lam2 L u)
 abbrev ChkR (u : List R) : Prop := runR L P node u = some (mul (summ L P u) (mle (eqTab (τ L u)) (rpt L u)))
@@ -337,9 +338,12 @@ def βh (u : List R) : R := u.getD L.c4 zero
 def xh (u : List R) : List R := seg u (L.c4 + 1) L.st
 def runH (u : List R) : Option R :=
   scRunNodes node (fun pref => P.hb (u.take (L.c4 + 1) ++ pref)) (fun _ => 2) []
-    (Spine.rlc (βh L u) ((List.range (1 + L.K)).map fun col => (vals L P u).getD col zero)) (xh L u)
+    (Spine.rlc (βh L u) [vEn L P u, vV L P u]) (xh L u)
 def hbv (u : List R) : R := P.hbv (u.take L.c5)
-def wH (u : List R) : R := Spine.rlc (βh L u) ((List.range (1 + L.K)).map fun col => mle (gatherTab L u col) (xh L u))
+/-- The gathers of the `K` coordinates at `x`, combined by `γ`: the weight of the host's value claim. -/
+def wV (u : List R) : R := linComb zero ((List.range L.K).map fun c => mle (gatherTab L u (1 + c)) (xh L u)) (γ L u)
+/-- `weight_eval` of the host's two claims, `en` and the combined coordinates. -/
+def wH (u : List R) : R := Spine.rlc (βh L u) [mle (gatherTab L u 0) (xh L u), wV L u]
 abbrev ChkH (u : List R) : Prop := runH L P node u = some (mul (hbv L P u) (wH L u))
 /-- The host's segment point: the lane bits and words, then the row point's lane part `ρ`. -/
 def ptH (u : List R) : List R := xh L u ++ (rpt L u).drop L.pv
@@ -383,10 +387,10 @@ end V
 /-! ## 6. The error -/
 
 /-- The soundness-error numerator, stage by stage, in `verify_in`'s coin order: the coins and the
-index rounds (`6 + K + n + 1 + d` for the coins, `2w` for the index rounds), the target batch, `λ, λ2`,
-the row sum-check, the host batch and the pointer batch. -/
+index rounds (`6 + C + n + 1 + d` for the coins, `γ`'s one coin counting `C = K - 1`, `2w` for the index rounds), the target batch (one
+claim), `λ, λ2`, the row sum-check, the host batch (two claims) and the pointer batch. -/
 def errorNumerator (L : Shape) : Nat :=
-  (6 + L.K + L.n + 1 + L.d) + 2 * L.w + ((L.C - 1) + 2 * L.ft) + 2 + L.D * L.n + (L.K + 2 * L.st)
+  (6 + L.C + L.n + 1 + L.d) + 2 * L.w + 2 * L.ft + 2 + L.D * L.n + (1 + 2 * L.st)
     + ((2 * L.d - 1) + 2 * 6)
 
 end One

@@ -128,8 +128,9 @@ inductive Kind where
   | scale
   /-- The first half of the values, each added to one of the second (`TransparentRows.halveTable`). -/
   | halve
-  /-- `Σ_i β^i L_i(x)` for the claims `i < n` of one segment that weigh words of a record (`TransparentLinks.SegClaims.runs`), the
-  parameters `e q n` and then the words `w p i`, `n` of each port `p`: `L_i(x) = low_i · Σ_p π_p · eq(x_≥6, w p i)`, where `low_i` is
+  /-- `Σ_i β^i L_i(x)` for `n` weights on one segment that are words of a record: a batch's claims (`TransparentLinks.SegClaims.runs`), or
+  the words one claim of a pointer link combines, `β` its `γ` (`TransparentLinks.columnsWeight`, `portsWeight`). The parameters are
+  `e q n` and then the words `w p i`, `n` of each port `p`: `L_i(x) = low_i · Σ_p π_p · eq(x_≥6, w p i)`, where `low_i` is
   `eq(x_<6, 0)` when `i < e` and `eq(x_<6, τ)` otherwise. The values are the six of `τ`, the `q` of `π`, those of `x`, then `β`; `q = 0`
   is one port of weight one. `TransparentRuns` has the closed form of the sum over consecutive words. -/
   | runs

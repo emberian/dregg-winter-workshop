@@ -10,20 +10,20 @@ The verifier model of `Dsig.Piop.PointerLinkVerifier` as twelve reductions in th
 receiver's state is `St`; the prover's messages are one strategy under the tags of `enc`.
 
 1. `stCoins`: over the coins `τ_b, γ, τ, μ, α`, two grid tests side by side (`Red.par`): the lookup
-   defect `FL` on `{0, 1}^c1` and the batched mirror defect `FO` on `{0, 1, g}^(c1 + w)`, of which these
+   defect `FL` on `G^c1`, `G` a grid that tells tuples apart (`Separates`), and the batched mirror defect `FO` on `{0, 1, g}^(c1 + w)`, of which these
    coins are the first `c1` variables.
 2. `stRv`: `rv`.
 3. `stIdx`: the index sum-check from `rv` (degree 2, `w` rounds) beside the mirror's grid test on the
    index point `r`, on the same challenges.
-4. `stTv`: `access` and the column values; the index check `reduced = access · M(r)` and the number of
-   column values.
-5. `stT`: the target batch (`batchRed`).
+4. `stTv`: `access` and the part's value, its columns combined by `γ`; the index check
+   `reduced = access · M(r)`.
+5. `stT`: the target batch (`batchRed`) of one claim, whose weight is the columns' combined by `γ`.
 6. `stSh`: the shares are `(access, rv)`.
 7. `stGap`: the row gap of `λ, λ2` on `{0, 1}^2` (`rowGap`).
 8. `stLm`: `row_target`.
 9. `stRow`: the row sum-check (degree `D`, `n` rounds).
 10. `stVal`: the row values; the row check.
-11. `stH`: the host batch.
+11. `stH`: the host batch of two claims, `en` and the coordinates combined by `γ`.
 12. `stP`: the pointer batch.
 
 `chain_sound`: the chain is round-by-round sound from the relation `Good` to `finalOut` (the lengths and
@@ -51,7 +51,7 @@ structure St (R : Type) where
   cs : List R
   rv : R
   r : List R
-  tv : List R
+  tv : R
   acc : R
   bt : R
   xt : List R
@@ -71,7 +71,7 @@ section Chain
 
 variable {R : Type} [LawfulField R] [DecidableEq R] (L : Shape) (T : Tables) (node : Nat → R) (g : R)
 
-def st0 : St R := ⟨[], zero, [], [], zero, zero, [], zero, (zero, zero), [], [], [], zero, [], zero, zero, [], zero⟩
+def st0 : St R := ⟨[], zero, [], zero, zero, zero, [], zero, (zero, zero), [], [], [], zero, [], zero, zero, [], zero⟩
 
 /-! ### Quantities of a state -/
 
@@ -83,9 +83,9 @@ def St.α (s : St R) : List R := αU L s.cs
 def St.lm1 (s : St R) : R := s.lm.getD 0 zero
 def St.lm2 (s : St R) : R := s.lm.getD 1 zero
 
-/-- `entry_eval` from the sent column values. -/
-def mOf (s : St R) (r tv : List R) : R :=
-  add (mul (mle (ind 0) (r.drop L.wk)) (linComb zero tv (s.γ L))) (mul ((s.γ L).getD L.C zero) (mle (compress s.τb) r))
+/-- `entry_eval` from the part's sent value. -/
+def mOf (s : St R) (r : List R) (t : R) : R :=
+  add (mul (mle (ind 0) (r.drop L.wk)) t) (mul ((s.γ L).getD L.C zero) (mle (compress s.τb) r))
 
 def idxT (s : St R) : List (Term R) := twoTerms (aTab L T (s.τ L) (s.μ L)) (mTab L T s.τb (s.γ L))
 
@@ -99,13 +99,13 @@ def rowTs (s : St R) : List (Term R) := rowT' L T s.τb (s.γ L) (s.τ L) (s.μ 
 /-- `row_summand` of sent values. -/
 def summOf (s : St R) (v : List R) : R :=
   rowSummandModel L.d (s.μ L) (v.getD 0 zero)
-    (linComb zero ((List.range L.K).map (fun c => v.getD (1 + c) zero)) (s.γ L))
-    ((List.range L.d).foldl (fun acc i => mul acc (v.getD (1 + L.K + i) zero)) one)
-    (fun i => (s.α L).getD i zero) (fun i => v.getD (1 + L.K + i) zero) (fun i => v.getD (1 + L.K + L.d + i) zero)
+    (v.getD 1 zero)
+    ((List.range L.d).foldl (fun acc i => mul acc (v.getD (2 + i) zero)) one)
+    (fun i => (s.α L).getD i zero) (fun i => v.getD (2 + i) zero) (fun i => v.getD (2 + L.d + i) zero)
     s.lm1 s.lm2
 
 def ptrValsOf (v : List R) : List R :=
-  (List.range L.d).flatMap fun i => [v.getD (1 + L.K + i) zero, v.getD (1 + L.K + L.d + i) zero]
+  (List.range L.d).flatMap fun i => [v.getD (2 + i) zero, v.getD (2 + L.d + i) zero]
 
 def ptrPtsOf (s : St R) : List (List R) :=
   (List.range L.d).flatMap fun i => [sl L s.r i ++ V.tail L i, mirrorPt (sl L s.r i) ++ V.tail L i]
@@ -201,7 +201,7 @@ end Lists
 
 noncomputable section Stages
 
-variable {R : Type} [LawfulField R] [DecidableEq R] (L : Shape) (T : Tables) (node : Nat → R) (g : R)
+variable {R : Type} [LawfulField R] [DecidableEq R] (L : Shape) (T : Tables) (node : Nat → R) (g : R) (G : List R)
 
 private instance instAssocAddC : Std.Associative (α := R) add := ⟨add_assoc⟩
 private instance instCommAddC : Std.Commutative (α := R) add := ⟨add_comm⟩
@@ -209,13 +209,13 @@ private instance instAssocMulC : Std.Associative (α := R) mul := ⟨mul_assoc�
 private instance instCommMulC : Std.Commutative (α := R) mul := ⟨mul_comm⟩
 
 /-- The prover's messages under their tags: `0` `rv`, `1` the index rounds, `2` `access` and the
-column values, `3` the target rounds, `4` its value, `5` the shares, `6` the row rounds, `7` the row
+part's value, `3` the target rounds, `4` its value, `5` the shares, `6` the row rounds, `7` the row
 values, `8` the host rounds, `9` its value, `10` the pointer rounds, `11` its value. -/
 def enc (P : Prover R) : Strat R := fun pref k =>
   match k with
   | 0 => [P.rv pref]
   | 1 => P.idx pref
-  | 2 => P.access pref :: P.tvals pref
+  | 2 => [P.access pref, P.tval pref]
   | 3 => P.tb pref
   | 4 => [P.tbv pref]
   | 5 => [(P.shares pref).1, (P.shares pref).2]
@@ -232,14 +232,13 @@ theorem cubeSum_two (A B : Nat → R) (m : Nat) : cubeSum (twoTerms A B) m = sum
 theorem evalMle_two (A B : Nat → R) (rs : List R) : evalMle (twoTerms A B) rs = mul (mle A rs) (mle B rs) := by
   rw [evalMle_eq, evalWith_two]; rfl
 
-theorem c1_ge (L : Shape) : 6 + L.K + L.n + 1 + L.d = L.c1 := by
+theorem c1_ge (L : Shape) : 7 + L.n + 1 + L.d = L.c1 := by
   simp only [Shape.c1, Shape.oα, Shape.oμ, Shape.oτ]
 
 theorem St.τb_length (s : St R) (h : s.cs.length = L.c1) : s.τb.length = 6 := by
   have := c1_ge L; simp [St.τb, τbU, h]; omega
 
-theorem St.γ_length (s : St R) (h : s.cs.length = L.c1) : (s.γ L).length = L.K := by
-  have := c1_ge L; unfold St.γ γU; rw [seg_length _ _ _ (by omega)]
+theorem St.γ_length (s : St R) : (s.γ L).length = L.K := length_pows _ _
 
 theorem St.τ_length (s : St R) (h : s.cs.length = L.c1) : (s.τ L).length = L.n := by
   have := c1_ge L; unfold St.τ τU; rw [seg_length _ _ _ (by simp only [Shape.oτ]; omega)]
@@ -247,19 +246,19 @@ theorem St.τ_length (s : St R) (h : s.cs.length = L.c1) : (s.τ L).length = L.n
 /-! ### Stage 1: the two grid tests on the coins -/
 
 def coinsIn (_ : Unit × Unit) : Bool :=
-  gridLive (FL (R := R) L T) [zero, one] L.c1 [] && gridLive (FO (R := R) L T) [zero, one, g] (L.c1 + L.w) []
+  gridLive (FL (R := R) L T) G L.c1 [] && gridLive (FO (R := R) L T) [zero, one, g] (L.c1 + L.w) []
 
 def coinsOut (b : (Unit × List R) × (Unit × List R)) : Bool :=
-  (decide (b.1.2.length = L.c1) && gridLive (FL L T) [zero, one] L.c1 b.1.2) &&
+  (decide (b.1.2.length = L.c1) && gridLive (FL L T) G L.c1 b.1.2) &&
     (decide (b.2.2.length = L.c1) && gridLive (FO L T) [zero, one, g] (L.c1 + L.w) b.2.2)
 
 noncomputable def stCoins : Red R (Unit × Unit) ((Unit × List R) × (Unit × List R)) :=
-  (gridRed [zero, one] L.c1 L.c1 (degL L) (fun (_ : Unit) => FL (R := R) L T) (fun _ => true)).par
+  (gridRed G L.c1 L.c1 (degL L) (fun (_ : Unit) => FL (R := R) L T) (fun _ => true)).par
     (gridRed [zero, one, g] (L.c1 + L.w) L.c1 (degO L) (fun (_ : Unit) => FO (R := R) L T) (fun _ => true))
 
-theorem stCoins_sound : (stCoins L T g).Sound (coinsIn L T g) (coinsOut L T g) := by
+theorem stCoins_sound : (stCoins L T g G).Sound (coinsIn L T g G) (coinsOut L T g G) := by
   have h := Red.par_sound (by rfl)
-    (gridRed_sound [zero, one] L.c1 L.c1 (Nat.le_refl _) (degL L) (fun (_ : Unit) => FL (R := R) L T) (fun _ => true)
+    (gridRed_sound G L.c1 L.c1 (Nat.le_refl _) (degL L) (fun (_ : Unit) => FL (R := R) L T) (fun _ => true)
       (fun _ => pd_FL L T))
     (gridRed_sound [zero, one, g] (L.c1 + L.w) L.c1 (by omega) (degO L) (fun (_ : Unit) => FO (R := R) L T) (fun _ => true)
       (fun _ => pd_FO L T))
@@ -274,7 +273,7 @@ def rvF (b : (Unit × List R) × (Unit × List R)) (msg : List R) : Option ((St 
   else none
 
 noncomputable def stRv : Red R ((Unit × List R) × (Unit × List R)) ((St R × R) × List R) :=
-  Red.step 0 rvF (coinsOut L T g)
+  Red.step 0 rvF (coinsOut L T g G)
 
 /-- The coins have their length and `rv` is true. -/
 def okA (s : St R) : Bool := decide (s.cs.length = L.c1) && okRv L T s
@@ -285,7 +284,7 @@ def mirF (cs rr : List R) : R := FO L T (cs ++ rr)
 def idxIn (a : (St R × R) × List R) : Bool :=
   scIn L.w (idxT L T) (okA L T) a.1 && (okB L a.2 && gridLive (mirF L T a.2) [zero, one, g] L.w [])
 
-theorem stRv_sound : (stRv L T g).Sound (coinsOut L T g) (idxIn L T g) := by
+theorem stRv_sound : (stRv L T g G).Sound (coinsOut L T g G) (idxIn L T g) := by
   refine Red.step_sound 0 _ _ _ (fun a msg b hb hin => ?_)
   obtain ⟨⟨_, cs⟩, ⟨_, cs'⟩⟩ := a
   unfold rvF at hb
@@ -332,31 +331,34 @@ theorem stIdx_sound (h0 : node 0 = zero) (h1 : node 1 = one) (hnd : NodesDistinc
       (fun cs pref suf => polyDeg_mono (degO_le_two L _)
         (polyDeg_congr (fun r => by simp only [mirF, List.append_assoc]) (pd_FO L T (cs ++ pref) suf))))
 
-/-! ### Stage 4: `access` and the column values -/
+/-! ### Stage 4: `access` and the part's value -/
 
 def tvF (b : (St R × List R × R) × (List R × List R)) (msg : List R) : Option (St R) :=
-  if b.2.1 = b.1.1.cs ∧ b.2.2 = b.1.2.1 ∧ (msg.drop 1).length = L.C ∧
-      b.1.2.2 = mul (msg.getD 0 zero) (mOf L b.1.1 b.1.2.1 (msg.drop 1))
-  then some { b.1.1 with r := b.1.2.1, tv := msg.drop 1, acc := msg.getD 0 zero } else none
+  if b.2.1 = b.1.1.cs ∧ b.2.2 = b.1.2.1 ∧
+      b.1.2.2 = mul (msg.getD 0 zero) (mOf L b.1.1 b.1.2.1 (msg.getD 1 zero))
+  then some { b.1.1 with r := b.1.2.1, tv := msg.getD 1 zero, acc := msg.getD 0 zero } else none
 
 noncomputable def stTv : Red R ((St R × List R × R) × (List R × List R)) (St R) := Red.step 2 (tvF L) (idxOut L T g)
 
 def ok5 (s : St R) : Bool :=
-  decide (s.cs.length = L.c1) && decide (s.r.length = L.w) && decide (s.tv.length = L.C) && okRv L T s && okAcc L T s
-def LsT (s : St R) : List (Nat → R) := (List.range L.C).map (fun c => eqTab (colPtOf L s.τb c))
-def tIn (s : St R) : Bool := ok5 L T s && decide (s.tv = batchTrue L.ft (LsT L s) (mT L T s.r))
+  decide (s.cs.length = L.c1) && decide (s.r.length = L.w) && okRv L T s && okAcc L T s
+/-- The columns' weights, and their combination: the weight of the part's one claim. -/
+def colLs (τb : List R) : List (Nat → R) := (List.range L.C).map (fun c => eqTab (colPtOf L τb c))
+def LsT (s : St R) : List (Nat → R) := [gamTab (s.γ L) (colLs L s.τb)]
+def tIn (s : St R) : Bool := ok5 L T s && decide ([s.tv] = batchTrue L.ft (LsT L s) (mT L T s.r))
 
-theorem batchTrue_T (hv : L.Valid) (τb r : List R) (hτ : τb.length = 6) (hr : L.wk ≤ r.length) :
-    batchTrue L.ft ((List.range L.C).map (fun c => eqTab (colPtOf L τb c))) (mT L T r)
-      = (List.range L.C).map (tcol L T τb r) := by
-  unfold batchTrue
-  rw [List.map_map]
+theorem batchTrue_T (hv : L.Valid) (τb γ r : List R) (hτ : τb.length = 6) (hr : L.wk ≤ r.length) :
+    batchTrue L.ft [gamTab γ (colLs L τb)] (mT L T r)
+      = [linComb zero ((List.range L.C).map (tcol L T τb r)) γ] := by
+  unfold batchTrue colLs
+  rw [List.map_cons, List.map_nil, sum_gamTab, List.map_map]
+  congr 2
   apply List.map_congr_left
   intro c hc
   exact col_true L T hv τb r hτ hr c (List.mem_range.mp hc)
 
 theorem mOf_true (hv : L.Valid) (s : St R) (r : List R) (hγ : (s.γ L).length = L.K) (hr : r.length = L.w) :
-    mOf L s r ((List.range L.C).map (tcol L T s.τb r)) = mle (mTab L T s.τb (s.γ L)) r := by
+    mOf L s r (linComb zero ((List.range L.C).map (tcol L T s.τb r)) (s.γ L)) = mle (mTab L T s.τb (s.γ L)) r := by
   rw [mle_mTab L T hv _ _ r hγ hr]
   unfold mOf
   rw [linComb_eq_sumTo', zero_add, List.length_map, List.length_range,
@@ -375,21 +377,22 @@ theorem stTv_sound (hv : L.Valid) : (stTv L T g).Sound (idxOut L T g) (tIn L T) 
   unfold tvF at hb
   split at hb
   · next hc =>
-    obtain ⟨hcs, hrr, htl, hred⟩ := hc
+    obtain ⟨hcs, hrr, hred⟩ := hc
     simp only at hcs hrr hred
     cases hb
     subst hcs hrr
     simp only [tIn, ok5, okRv, okAcc, Bool.and_eq_true, decide_eq_true_eq] at hin
     dsimp only [St.τb, St.γ, St.τ, St.μ, St.α, LsT] at hin ⊢
-    obtain ⟨⟨⟨⟨⟨hcl, hrl⟩, -⟩, hrv⟩, hA, hO⟩, htv⟩ := hin
+    obtain ⟨⟨⟨⟨hcl, hrl⟩, hrv⟩, hA, hO⟩, htv⟩ := hin
     have hτ : (τbU s.cs).length = 6 := St.τb_length L s hcl
-    have hγ : (γU L s.cs).length = L.K := St.γ_length L s hcl
+    have hγ : (γU L s.cs).length = L.K := St.γ_length L s
     simp only [idxOut, scOut, okA, okB, okRv, Bool.and_eq_true, decide_eq_true_eq]
     dsimp only [St.τb, St.γ, St.τ, St.μ, St.α, idxT]
     refine ⟨⟨⟨⟨hcl, hrv⟩, hrl⟩, ?_⟩, ⟨hcl, hrl⟩, ?_⟩
     · rw [hred, evalMle_two, mle_aTab L T _ _ _ hrl, ← hA]
       congr 1
-      rw [htv, batchTrue_T L T hv _ _ hτ (by rw [hrl, hv.wsum]; omega)]
+      rw [batchTrue_T L T hv _ _ _ hτ (by rw [hrl, hv.wsum]; omega)] at htv
+      rw [(List.cons.inj htv).1]
       exact mOf_true L T hv s _ hγ hrl
     · rw [← hrl, gridLive_full]
       apply decide_eq_true
@@ -403,17 +406,14 @@ theorem stTv_sound (hv : L.Valid) : (stTv L T g).Sound (idxOut L T g) (tIn L T) 
 def finT (s : St R) (β : R) (x : List R) (v : R) : St R := { s with bt := β, xt := x, tbv := v }
 
 def stT : Red R (St R) (St R) :=
-  batchRed node 3 4 L.ft L.C (fun s : St R => s.tv) (LsT L) (fun s => mT L T s.r) (ok5 L T) finT
+  batchRed node 3 4 L.ft 1 (fun s : St R => [s.tv]) (LsT L) (fun s => mT L T s.r) (ok5 L T) finT
 
 def tOut (s : St R) : Bool := ok5 L T s && okT L T s
 
 theorem stT_sound (h0 : node 0 = zero) (h1 : node 1 = one) (hnd : NodesDistinct node 3) :
     (stT L T node).Sound (tIn L T) (tOut L T) :=
-  batchRed_sound node h0 h1 hnd 3 4 L.ft L.C _ (LsT L) _ (ok5 L T) finT (tOut L T)
-    (fun s hok => by
-      simp only [ok5, Bool.and_eq_true, decide_eq_true_eq] at hok
-      simp only [LsT, List.length_map, List.length_range]
-      exact ⟨hok.1.1.2, Nat.le_of_eq hok.1.1.2⟩)
+  batchRed_sound node h0 h1 hnd 3 4 L.ft 1 _ (LsT L) _ (ok5 L T) finT (tOut L T)
+    (fun _ _ => ⟨rfl, Nat.le_refl 1⟩)
     (fun s β x v h => by
       have e : ok5 L T (finT s β x v) = ok5 L T s := rfl
       have e2 : okT L T (finT s β x v) = (decide (v = mle (mT L T s.r) x) && decide (x.length = L.ft)) := rfl
@@ -429,7 +429,7 @@ def shF (s : St R) (msg : List R) : Option (St R) :=
 noncomputable def stSh : Red R (St R) (St R) := Red.step 5 (shF (R := R)) (tOut L T)
 
 def ok7 (s : St R) : Bool :=
-  decide (s.cs.length = L.c1) && decide (s.r.length = L.w) && decide (s.tv.length = L.C) && okT L T s
+  decide (s.cs.length = L.c1) && decide (s.r.length = L.w) && okT L T s
 
 /-- The row gap at `(λ, λ2)`, with the row side's true values and the sent shares. -/
 def gapF (s : St R) (l : List R) : R :=
@@ -449,7 +449,7 @@ theorem stSh_sound : (stSh (R := R) L T).Sound (tOut L T) (gapIn L T) := by
     simp only [ok7, okT, Bool.and_eq_true, decide_eq_true_eq] at hok
     simp only [hc.1, hc.2] at hA hR
     simp only [tOut, ok5, okRv, okAcc, okT, Bool.and_eq_true, decide_eq_true_eq]
-    exact ⟨⟨⟨⟨⟨hok.1.1.1, hok.1.1.2⟩, hok.1.2⟩, hR⟩, hA, hO⟩, hok.2⟩
+    exact ⟨⟨⟨⟨hok.1.1, hok.1.2⟩, hR⟩, hA, hO⟩, hok.2⟩
   · cases hb
 
 /-! ### Stage 7: `λ, λ2` -/
@@ -499,7 +499,7 @@ theorem stLm_sound (hv : L.Valid) : (stLm (R := R) L T).Sound (gapOut L T) (rowI
   simp only [rowIn, scIn, ok9, e, Bool.and_eq_true, decide_eq_true_eq] at hin
   obtain ⟨⟨hok, hl⟩, hsum⟩ := hin
   simp only [gapOut, hok, hl, Bool.true_and, decide_true]
-  have hcl : s.cs.length = L.c1 := by simp only [ok7, Bool.and_eq_true, decide_eq_true_eq] at hok; exact hok.1.1.1
+  have hcl : s.cs.length = L.c1 := by simp only [ok7, Bool.and_eq_true, decide_eq_true_eq] at hok; exact hok.1.1
   match l, hl with
   | [a, b], _ =>
     rw [show (2 : Nat) = [a, b].length from rfl, gridLive_full]
@@ -557,9 +557,11 @@ def valF (o : St R × List R × R) (msg : List R) : Option (St R) :=
 noncomputable def stVal : Red R (St R × List R × R) (St R) := Red.step 7 (valF L) (rowOut L T)
 
 def ok11 (s : St R) : Bool := ok9 L T s && decide (s.pt.length = L.n) && okPtr L T s
-def vsH (s : St R) : List R := (List.range (1 + L.K)).map (fun col => s.vals.getD col zero)
-def LsH (s : St R) : List (Nat → R) := (List.range (1 + L.K)).map (fun col => gT L s.τb (s.pt.take L.pv) col)
-def hIn (s : St R) : Bool := ok11 L T s && decide (vsH L s = batchTrue L.st (LsH L s) (hF L T (s.pt.drop L.pv)))
+def vsH (s : St R) : List R := [s.vals.getD 0 zero, s.vals.getD 1 zero]
+/-- The coordinates' gathers at the port point `π`. -/
+def coLs (τb π : List R) : List (Nat → R) := (List.range L.K).map (fun c => gT L τb π (1 + c))
+def LsH (s : St R) : List (Nat → R) := [gT L s.τb (s.pt.take L.pv) 0, gamTab (s.γ L) (coLs L s.τb (s.pt.take L.pv))]
+def hIn (s : St R) : Bool := ok11 L T s && decide (vsH s = batchTrue L.st (LsH L s) (hF L T (s.pt.drop L.pv)))
 
 theorem rsm_congr (d : Nat) (mu en en' V V' prod prod' : R) (α e e' f f' : Nat → R) (lam lam2 : R)
     (hen : en = en') (hV : V = V') (hp : prod = prod') (he : ∀ i, i < d → e i = f i) (he' : ∀ i, i < d → e' i = f' i) :
@@ -577,9 +579,9 @@ theorem mle_vRow (τb γ pt : List R) (hγ : γ.length = L.K) :
 /-- **The row summand of true row values** is the row terms' value at the row point. -/
 theorem summOf_true (s : St R) (pt vals : List R) (hγ : (s.γ L).length = L.K)
     (hen : vals.getD 0 zero = mle (enRow L T) pt)
-    (hco : ∀ c, c < L.K → vals.getD (1 + c) zero = mle (coRow L T s.τb c) pt)
-    (hch : ∀ i, i < L.d → vals.getD (1 + L.K + i) zero = mle (fun x => chE L T s.r i x) pt)
-    (hmi : ∀ i, i < L.d → vals.getD (1 + L.K + L.d + i) zero = mle (fun x => miE L T s.r i x) pt) :
+    (hco : vals.getD 1 zero = linComb zero ((List.range L.K).map (fun c => mle (coRow L T s.τb c) pt)) (s.γ L))
+    (hch : ∀ i, i < L.d → vals.getD (2 + i) zero = mle (fun x => chE L T s.r i x) pt)
+    (hmi : ∀ i, i < L.d → vals.getD (2 + L.d + i) zero = mle (fun x => miE L T s.r i x) pt) :
     mul (summOf L s vals) (mle (eqTab (s.τ L)) pt) = evalMle (rowTs L T s) pt := by
   rw [evalMle_eq]
   unfold rowTs rowT'
@@ -589,8 +591,7 @@ theorem summOf_true (s : St R) (pt vals : List R) (hγ : (s.γ L).length = L.K)
   apply rsm_congr _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ hen
   · show _ = mle (vRow L T s.τb (s.γ L)) pt
     rw [mle_vRow L T _ _ _ hγ]
-    congr 1
-    exact List.map_congr_left (fun c hc => hco c (List.mem_range.mp hc))
+    exact hco
   · unfold chProd
     rw [← one_mul (prodWith _ _), prodWith_foldl]
     exact foldl_congr' _ _ _ _ (fun acc i hi => by rw [hch i (List.mem_range.mp hi)]; rfl)
@@ -598,14 +599,21 @@ theorem summOf_true (s : St R) (pt vals : List R) (hγ : (s.γ L).length = L.K)
   · exact hmi
 
 theorem batchTrue_H (hv : L.Valid) (s : St R) (hτ : s.τb.length = 6) (hpt : s.pt.length = L.n) :
-    batchTrue L.st (LsH L s) (hF L T (s.pt.drop L.pv)) = (List.range (1 + L.K)).map (fun col => mle (rowTab L T s.τb col) s.pt) := by
-  unfold batchTrue LsH
-  rw [List.map_map]
+    batchTrue L.st (LsH L s) (hF L T (s.pt.drop L.pv)) = [mle (enRow L T) s.pt,
+      linComb zero ((List.range L.K).map (fun c => mle (coRow L T s.τb c) s.pt)) (s.γ L)] := by
+  have col : ∀ c, c < 1 + L.K → sumTo (fun y => mul (gT L s.τb (s.pt.take L.pv) c y) (hF L T (s.pt.drop L.pv) y)) (2 ^ L.st)
+      = mle (rowTab L T s.τb c) s.pt := fun c hc => by
+    have := gather_true L T hv s.τb (s.pt.take L.pv) (s.pt.drop L.pv) hτ (by simp [hpt, Shape.n]) c hc
+    rwa [List.take_append_drop] at this
+  unfold batchTrue LsH coLs
+  rw [List.map_cons, List.map_cons, List.map_nil, sum_gamTab, List.map_map, col 0 (by omega)]
+  congr 3
   apply List.map_congr_left
-  intro col hc
-  have := gather_true L T hv s.τb (s.pt.take L.pv) (s.pt.drop L.pv) hτ (by simp [hpt, Shape.n]) col (List.mem_range.mp hc)
-  rw [List.take_append_drop] at this
-  exact this
+  intro c hc
+  have e : rowTab L T s.τb (1 + c) = coRow L T s.τb c := by
+    funext x; unfold rowTab; rw [ite_eq_right (by omega), show 1 + c - 1 = c by omega]
+  rw [← e]
+  exact col (1 + c) (by have := List.mem_range.mp hc; omega)
 
 theorem stVal_sound (hv : L.Valid) : (stVal (R := R) L T).Sound (rowOut L T) (hIn L T) := by
   refine Red.step_sound 7 _ _ _ (fun o msg b hb hin => ?_)
@@ -617,25 +625,19 @@ theorem stVal_sound (hv : L.Valid) : (stVal (R := R) L T).Sound (rowOut L T) (hI
     have e : ok9 L T { s with pt := pt, vals := msg } = ok9 L T s := rfl
     simp only [hIn, ok11, okPtr, ptrTrue, e, Bool.and_eq_true, decide_eq_true_eq] at hin
     obtain ⟨⟨⟨hok, hpt⟩, hptr⟩, hH⟩ := hin
-    have hcl : s.cs.length = L.c1 := by simp only [ok9, ok7, Bool.and_eq_true, decide_eq_true_eq] at hok; exact hok.1.1.1.1
+    have hcl : s.cs.length = L.c1 := by simp only [ok9, ok7, Bool.and_eq_true, decide_eq_true_eq] at hok; exact hok.1.1.1
     have hτ : s.τb.length = 6 := St.τb_length L s hcl
-    rw [show vsH L { s with pt := pt, vals := msg } = (List.range (1 + L.K)).map (fun col => msg.getD col zero) from rfl,
+    rw [show vsH { s with pt := pt, vals := msg } = [msg.getD 0 zero, msg.getD 1 zero] from rfl,
       batchTrue_H L T hv { s with pt := pt, vals := msg } hτ hpt] at hH
-    have hcol := List.map_inj_left.mp hH
+    obtain ⟨hen, hco⟩ := List.cons.inj hH
     have hp0 := of_decide_eq_true hptr
     unfold ptrValsOf at hp0
     have hptr' := flatMap_pair_eq L.d hp0
     simp only [rowOut, scOut, hok, hpt, Bool.true_and, decide_true, decide_eq_true_eq]
     dsimp only at hc
     rw [hc]
-    refine summOf_true L T s pt msg (St.γ_length L s hcl) ?_ ?_ (fun i hi => (hptr' i hi).1) (fun i hi => (hptr' i hi).2)
-    · exact hcol 0 (List.mem_range.mpr (by omega))
-    · intro c hc'
-      have := hcol (1 + c) (List.mem_range.mpr (by omega))
-      have e3 : rowTab L T s.τb (1 + c) = coRow L T s.τb c := by
-        funext x; unfold rowTab; rw [ite_eq_right (by omega), show 1 + c - 1 = c by omega]
-      rw [this]
-      exact congrArg (fun f => mle f pt) e3
+    exact summOf_true L T s pt msg (St.γ_length L s) hen (List.cons.inj hco).1 (fun i hi => (hptr' i hi).1)
+      (fun i hi => (hptr' i hi).2)
   · cases hb
 
 /-! ### Stage 11: the host batch -/
@@ -643,14 +645,14 @@ theorem stVal_sound (hv : L.Valid) : (stVal (R := R) L T).Sound (rowOut L T) (hI
 def finH (s : St R) (β : R) (x : List R) (v : R) : St R := { s with bh := β, xh := x, hbv := v }
 
 def stH : Red R (St R) (St R) :=
-  batchRed node 8 9 L.st (1 + L.K) (vsH L) (LsH L) (fun s => hF L T (s.pt.drop L.pv)) (ok11 L T) finH
+  batchRed node 8 9 L.st 2 vsH (LsH L) (fun s => hF L T (s.pt.drop L.pv)) (ok11 L T) finH
 
 def hOut (s : St R) : Bool := ok11 L T s && okH L T s
 
 theorem stH_sound (h0 : node 0 = zero) (h1 : node 1 = one) (hnd : NodesDistinct node 3) :
     (stH L T node).Sound (hIn L T) (hOut L T) :=
-  batchRed_sound node h0 h1 hnd 8 9 L.st (1 + L.K) (vsH L) (LsH L) _ (ok11 L T) finH (hOut L T)
-    (fun _ _ => by simp [vsH, LsH])
+  batchRed_sound node h0 h1 hnd 8 9 L.st 2 vsH (LsH L) _ (ok11 L T) finH (hOut L T)
+    (fun _ _ => ⟨rfl, Nat.le_refl 2⟩)
     (fun s β x v h => by
       have e : ok11 L T (finH s β x v) = ok11 L T s := rfl
       have e2 : okH L T (finH s β x v) = (decide (v = mle (hF L T (s.pt.drop L.pv)) x) && decide (x.length = L.st)) := rfl
@@ -706,7 +708,7 @@ theorem stP_sound (h0 : node 0 = zero) (h1 : node 1 = one) (hnd : NodesDistinct 
 theorem pIn_hOut (hv : L.Valid) (s : St R) (h : pIn L T s = true) : hOut L T s = true := by
   simp only [pIn, ok12, Bool.and_eq_true, decide_eq_true_eq] at h
   obtain ⟨⟨⟨hok, hpt⟩, hH⟩, hP⟩ := h
-  have hr : s.r.length = L.w := by simp only [ok9, ok7, Bool.and_eq_true, decide_eq_true_eq] at hok; exact hok.1.1.1.2
+  have hr : s.r.length = L.w := by simp only [ok9, ok7, Bool.and_eq_true, decide_eq_true_eq] at hok; exact hok.1.1.2
   rw [batchTrue_P L T hv s hr] at hP
   simp only [hOut, ok11, okPtr, hok, hpt, hH, hP, Bool.and_self, decide_true]
 
@@ -717,11 +719,11 @@ end Stages
 
 noncomputable section Whole
 
-variable {R : Type} [LawfulField R] [DecidableEq R] (L : Shape) (T : Tables) (node : Nat → R) (g : R)
+variable {R : Type} [LawfulField R] [DecidableEq R] (L : Shape) (T : Tables) (node : Nat → R) (g : R) (G : List R)
 
 /-- **The pointer link's verifier as a chain of reductions**, in `verify_in`'s order. -/
 def chain : Red R (Unit × Unit) (St R) :=
-  (((((((((((stCoins L T g).comp (stRv L T g)).comp (stIdx L T node g)).comp (stTv L T g)).comp (stT L T node)).comp
+  (((((((((((stCoins L T g G).comp (stRv L T g G)).comp (stIdx L T node g)).comp (stTv L T g)).comp (stT L T node)).comp
     (stSh L T)).comp (stGap L T)).comp (stLm L T)).comp (stRow L T node)).comp (stVal L T)).comp (stH L T node)).comp
     (stP L T node)
 
@@ -730,14 +732,14 @@ theorem nodes3 (hnd : NodesDistinct node (L.D + 1)) : NodesDistinct node 3 :=
 
 open Classical in
 /-- **Round-by-round soundness of the chain**: from the relation `Good` to the final claim. -/
-theorem chain_sound (h2 : Char2 R) (hv : L.Valid) (hT : ∀ q, T.tW q < 2 ^ 64 ∧ T.hW q < 2 ^ 64)
+theorem chain_sound (hG : Separates G L.K) (h2 : Char2 R) (hv : L.Valid) (hT : ∀ q, T.tW q < 2 ^ 64 ∧ T.hW q < 2 ^ 64)
     (hg0 : g ≠ zero) (hg1 : g ≠ one) (h0 : node 0 = zero) (h1 : node 1 = one)
     (hnd : NodesDistinct node (L.D + 1)) :
-    (chain L T node g).Sound (fun _ => decide (Good L T)) (finalOut L T) := by
+    (chain L T node g G).Sound (fun _ => decide (Good L T)) (finalOut L T) := by
   have hnd3 := nodes3 L node hnd
   have c := Red.comp_sound (Red.comp_sound (Red.comp_sound (Red.comp_sound (Red.comp_sound
-    (Red.comp_sound (Red.comp_sound (Red.comp_sound (Red.comp_sound (Red.comp_sound (stCoins_sound L T g)
-    (stRv_sound L T g)) (stIdx_sound L T node g h0 h1 hnd3)) (stTv_sound L T g hv)) (stT_sound L T node h0 h1 hnd3))
+    (Red.comp_sound (Red.comp_sound (Red.comp_sound (Red.comp_sound (Red.comp_sound (stCoins_sound L T g G)
+    (stRv_sound L T g G)) (stIdx_sound L T node g h0 h1 hnd3)) (stTv_sound L T g hv)) (stT_sound L T node h0 h1 hnd3))
     (stSh_sound L T)) (stGap_sound L T)) (stLm_sound L T hv)) (stRow_sound L T node h0 h1 hnd))
     (stVal_sound L T hv)) (stH_sound L T node h0 h1 hnd3)
   have c' := Red.comp_sound' c (stP_sound L T node h0 h1 hnd3) (fun s h => pIn_hOut L T hv s h)
@@ -745,13 +747,13 @@ theorem chain_sound (h2 : Char2 R) (hv : L.Valid) (hT : ∀ q, T.tW q < 2 ^ 64 �
   by_cases hg : Good L T
   · exact decide_eq_true hg
   · exfalso
-    rcases bad_witness L T h2 hv hT g hg0 hg1 hg with ⟨c, hc, hne⟩ | ⟨c, hc, hne⟩
-    · have := gridLive_false_of (FL L T) [zero, one] L.c1 c hc hne
+    rcases bad_witness L T G hG h2 hv hT g hg0 hg1 hg with ⟨c, hc, hne⟩ | ⟨c, hc, hne⟩
+    · have := gridLive_false_of (FL L T) G L.c1 c hc hne
       simp [coinsIn, this] at ha
     · have := gridLive_false_of (FO L T) [zero, one, g] (L.c1 + L.w) c hc hne
       simp [coinsIn, this] at ha
 
-theorem chain_N : (chain L T node g).N = L.N := by
+theorem chain_N : (chain L T node g G).N = L.N := by
   show L.c1 + 0 + L.w + 0 + (1 + L.ft + 0) + 0 + 2 + 0 + L.n + 0 + (1 + L.st + 0) + (1 + 6 + 0) = L.N
   simp only [Shape.N, Shape.c5, Shape.c4, Shape.c3, Shape.c2]
   omega
@@ -765,28 +767,41 @@ theorem batchRed_degSum {X Y : Type} (kR kV f M : Nat) (vs : X → List R) (Ls :
   rw [degSum_const _ 2 f 0 (fun _ _ => rfl)]
   simp [degSum]
 
+theorem degSum_add (f : Nat → Nat) : ∀ (m s n : Nat), degSum f s (m + n) = degSum f s m + degSum f (s + m) n
+  | 0, s, n => by simp [degSum]
+  | m + 1, s, n => by
+    rw [show m + 1 + n = (m + n) + 1 by omega, degSum, degSum, degSum_add f m (s + 1) n,
+      show s + 1 + m = s + (m + 1) by omega, Nat.add_assoc]
+
 theorem step_degSum {A B : Type} (k : Nat) (f : A → List R → Option B) (inA : A → Bool) :
     degSum (Red.step k f inA).deg 0 (Red.step k f inA).N = 0 := rfl
 
 /-- **The chain's error** is `errorNumerator`. -/
-theorem chain_degSum : degSum (chain L T node g).deg 0 (chain L T node g).N = errorNumerator L := by
+theorem chain_degSum : degSum (chain L T node g G).deg 0 (chain L T node g G).N = errorNumerator L := by
   unfold chain
   simp only [Red.comp_degSum]
   unfold stRv stTv stSh stLm stVal stT stH stP
   rw [step_degSum, step_degSum, step_degSum, step_degSum, step_degSum, batchRed_degSum, batchRed_degSum, batchRed_degSum]
-  have e1 : degSum (stCoins L T g).deg 0 (stCoins L T g).N = L.c1 := by
-    show degSum (fun i => max (degL L i) (degO L i)) 0 L.c1 = L.c1
-    rw [degSum_const _ 1 L.c1 0 (fun i hi => ?_), Nat.mul_one]
-    · show max (degL L (0 + i)) (degO L (0 + i)) = 1
-      have hi' : i < L.c1 := hi
-      have e0 : L.oμ = L.oτ + L.n := rfl
-      have e2 : L.oα = L.oμ + 1 := rfl
-      have e3 : L.c1 = L.oα + L.d := rfl
-      rw [Nat.zero_add]
-      have ha : degL L i ≤ 1 := by unfold degL; split <;> omega
+  have e1 : degSum (stCoins L T g G).deg 0 (stCoins L T g G).N = 6 + L.C + L.n + 1 + L.d := by
+    show degSum (fun i => max (degL L i) (degO L i)) 0 L.c1 = _
+    have e0 : L.oμ = 7 + L.n := rfl
+    have e2 : L.oα = L.oμ + 1 := rfl
+    have e3 : L.c1 = L.oα + L.d := rfl
+    have e4 : L.oτ = 7 := rfl
+    have hone : ∀ i, i < L.c1 → i ≠ 6 → max (degL L i) (degO L i) = 1 := fun i hi h6 => by
+      have ha : degL L i ≤ 1 := by unfold degL; rw [ite_eq_right h6]; split <;> omega
       have hb : degO L i ≤ 1 := by unfold degO; (repeat' split) <;> omega
-      have hab : degL L i = 1 ∨ degO L i = 1 := by unfold degL degO; (repeat' split) <;> omega
+      have hab : degL L i = 1 ∨ degO L i = 1 := by unfold degL degO; rw [ite_eq_right h6]; (repeat' split) <;> omega
       omega
+    have hsix : max (degL L 6) (degO L 6) = L.C := by
+      have : degO L 6 = 0 := by unfold degO; (repeat' split) <;> omega
+      rw [this]; unfold degL; rw [ite_eq_left rfl]; exact Nat.max_eq_left (Nat.zero_le _)
+    rw [show L.c1 = 6 + (1 + (L.n + 1 + L.d)) by omega, degSum_add, degSum_add,
+      degSum_const _ 1 6 0 (fun i hi => hone (0 + i) (by omega) (by omega)),
+      degSum_const _ 1 (L.n + 1 + L.d) _ (fun i hi => hone (0 + 6 + 1 + i) (by omega) (by omega))]
+    show 6 * 1 + ((max (degL L 6) (degO L 6) + 0) + _) = _
+    rw [hsix]
+    omega
   have e3 : degSum (stIdx L T node g).deg 0 (stIdx L T node g).N = L.w * 2 :=
     degSum_const _ 2 L.w 0 (fun _ _ => rfl)
   have e7 : degSum (stGap (R := R) L T).deg 0 (stGap (R := R) L T).N = 2 :=
@@ -795,7 +810,6 @@ theorem chain_degSum : degSum (chain L T node g).deg 0 (chain L T node g).N = er
     degSum_const _ L.D L.n 0 (fun _ _ => rfl)
   rw [e1, e3, e7, e9]
   unfold errorNumerator
-  have := c1_ge L
   rw [Nat.mul_comm L.D L.n]
   omega
 

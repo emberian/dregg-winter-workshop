@@ -345,10 +345,9 @@ fn what_a_proof_is_made_of() {
             let of = |f: &dyn Fn(&dsig_slab::pointer_link::HostLinkProof<BinExt192>) -> usize| l.hosts.iter().map(f).sum::<usize>();
             let (host, ptr) = (batches(&mut l.hosts.iter().map(|h| &h.host_batch)), batches(&mut l.hosts.iter().map(|h| &h.ptr_batch)));
             println!(
-                "    hosts: row {} rounds {} values; coords {} chunk {} mirror {}; host batches {} rounds {} values; pointer batches {} rounds {} values",
+                "    hosts: row {} rounds {} values; chunk {} mirror {}; host batches {} rounds {} values; pointer batches {} rounds {} values",
                 of(&|h| h.row_rounds.len()),
                 of(&|h| sum(&h.row_rounds)),
-                of(&|h| h.coords.len()),
                 of(&|h| h.chunk.len()),
                 of(&|h| h.mirror.len()),
                 host.0,

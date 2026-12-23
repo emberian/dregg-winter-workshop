@@ -10,15 +10,15 @@ import PanZk.Zkvm.SemVmLinkChecks
 builds the exec, arena and hash links) as a `Dsig.Crypto.HiddenRun.VProg` over the points of the
 committed table, in its order:
 
-* `bind`: `τ_b`, `γ`, then per host `(τ_k, μ_k, α_k)`; the tables of
+* `bind`: `τ_b`, the coin whose powers are `γ`, then per host `(τ_k, μ_k, α_k)`; the tables of
   `SemVmHiddenPointerTables` read them in the order `(τ_b, γ, τ_s, μ_s, α_s)` (`toTab`);
-* `rv`; the index rounds (degree 2, `w` rounds); `t_vals` (part-major, one per column); `access`;
+* `rv`; the index rounds (degree 2, `w` rounds); `t_vals` (one a part: its columns combined by `γ`); `access`;
   the product `access · M~(r)` (`entry_eval`) and the check `reduced + product = 0`;
 * one claim batch per target part (`verify_batch_in`: `segBatch`);
 * the shares `(access_k, rv_k)` of every host and the two checks `Σ access_k = access`,
   `Σ rv_k = rv`; `λ, λ2`;
 * per host: the row rounds (degree `max(d + 2, 3)`, `pv + m` rounds) from `row_target`; the row
-  values `[en, coords, chunk, mirror]`; `row_summand` (`d - 1` products for the chunks, `d` for
+  values `[en, val, chunk, mirror]`, `val` the coordinates combined by `γ`; `row_summand` (`d - 1` products for the chunks, `d` for
   the mirrors, one for `en`); the check `reduced + summand · eq(τ_k, point) = 0`; its host and
   pointer `SegClaims` (`row_claims`);
 * `shared::verify` on the hosts' pairs (`Dsig.Crypto.HiddenRun.sharedProg`).
@@ -38,7 +38,7 @@ judged against its extension (`hQ`). `tabLink L W` is the link those words hold.
   rows is nonzero except on few bind coins (`rows_lookup_rejects`, `count_toTab`) and the index sum
   misses the hosts' `R_k` (`index_defect`); otherwise a mirror sum is nonzero except on few bind coins
   and index points together (`PLink.Ok_rejects`, `count_joint`, `Bound.joint`). Either way some
-  value is false: the index final, `access` or a part's column (`index_tail`, `mle_mTab`,
+  value is false: the index final, `access` or a part's value (`index_tail`, `mle_mTab`,
   `partsProg_bad`), a share (`shares_bound`, `lam_bound`), a row claim (`hosts_bound`,
   `row_final_true`) or a row value (`shared_bad`, `Dsig.Crypto.HiddenRun.Bound.shared`).
 * `pointer_checked`: a SemVM `Link` checked by a run that is `pointerProg` on a layout whose words
@@ -125,8 +125,8 @@ def pws : List Nat := L.parts.map (·.wk)
 def place : List (Nat × Nat) := placeAlong L.pws (rustOrder L.pws) 0
 /-- The first entry of part `k`. -/
 def first (k : Nat) : Nat := ((L.place.find? (·.1 = k)).map (·.2)).getD 0
-/-- The coins `bind` draws: `τ_b`, `γ`, and `(τ_k, μ_k, α_k)` a host. -/
-def N0 : Nat := (6 + L.C) + ((L.hosts.map fun h => h.n + 1 + L.d).sum)
+/-- The coins `bind` draws: `τ_b`, the coin of `γ`, and `(τ_k, μ_k, α_k)` a host. -/
+def N0 : Nat := 7 + ((L.hosts.map fun h => h.n + 1 + L.d).sum)
 end PLay
 
 /-! ## 2. Counting is blind to the order of the coins -/
@@ -463,29 +463,33 @@ variable {R : Type} [LawfulField R]
 
 variable (L : PLay)
 
-/-- The claims of part `k` at `τ_b`: one per column, the values the wires from `n0 + k · nc`. -/
-def partClaims (τb : List R) (n0 k : Nat) : List (BClaim R) :=
-  (List.range L.nc).map fun c => ⟨eqTab (tgtZ (L.part k).wk (L.part k).ap τb c), Lin.at' (n0 + (k * L.nc + c))⟩
+/-- The weight of part `k`'s claim: its columns' point weights at `τ_b`, combined by `γ`
+(`target_claims`: a `Gather` over the columns' words). -/
+def partW (τb γ : List R) (k : Nat) (j : Nat) : R :=
+  sumTo (fun c => mul (γ.getD c zero) (eqTab (tgtZ (L.part k).wk (L.part k).ap τb c) j)) L.nc
+
+/-- The claim of part `k`: one, its value the wire `n0 + k`. -/
+def partClaims (τb γ : List R) (n0 k : Nat) : List (BClaim R) := [⟨partW L τb γ k, Lin.at' (n0 + k)⟩]
 
 /-- The parts' claim batches from part `k` on (`verify_batch_in` per `target_claims`). -/
-def partsProg (node : Nat → R) (τb r : List R) (n0 : Nat) (cont : Nat → VProg R (List R)) :
+def partsProg (node : Nat → R) (τb γ r : List R) (n0 : Nat) (cont : Nat → VProg R (List R)) :
     Nat → Nat → VProg R (List R)
   | 0, nw => cont nw
   | j + 1, nw =>
     let k := L.parts.length - (j + 1)
-    segBatch node (L.part k).free nw (tgtPt L.nv (L.part k).ap (r.take (L.part k).wk)) (partClaims L τb n0 k)
-      fun nw' => partsProg node τb r n0 cont j nw'
+    segBatch node (L.part k).free nw (tgtPt L.nv (L.part k).ap (r.take (L.part k).wk)) (partClaims L τb γ n0 k)
+      fun nw' => partsProg node τb γ r n0 cont j nw'
 
-/-- The parts' terms of `entry_eval`, over the placement `(k, first_k)`: `Σ_k sel_k(r) Σ_c γ_c t_kc`. -/
-def partsForm (γ r : List R) (n0 : Nat) : List (Nat × Nat) → Lin R
+/-- The parts' terms of `entry_eval`, over the placement `(k, first_k)`: `Σ_k sel_k(r) t_k`. -/
+def partsForm (r : List R) (n0 : Nat) : List (Nat × Nat) → Lin R
   | [] => Lin.const zero
-  | (k, f) :: pl => ((Lin.sum (fun c => (Lin.at' (n0 + (k * L.nc + c))).smul (γ.getD c zero)) L.nc).smul
-      (eqAtIndexRs (r.drop (L.part k).wk) (f / 2 ^ (L.part k).wk))).plus (partsForm γ r n0 pl)
+  | (k, f) :: pl => ((Lin.at' (n0 + k)).smul
+      (eqAtIndexRs (r.drop (L.part k).wk) (f / 2 ^ (L.part k).wk))).plus (partsForm r n0 pl)
 
-/-- `entry_eval` on the wires of `t_vals` from `n0` (`part_selectors` and the columns' `γ`, the parts
+/-- `entry_eval` on the wires of `t_vals` from `n0` (`part_selectors`, the parts
 taken in their placement; for an indexed target `γ_nc Σ_{b < w} eq(τ_b, b) r_b`). -/
 def entryForm (τb γ r : List R) (n0 : Nat) : Lin R :=
-  (partsForm L γ r n0 L.place).plus
+  (partsForm L r n0 L.place).plus
     (Lin.const (if L.indexed then mul (γ.getD L.nc zero) (sumTo (fun b => mul (eqTab τb b) (r.getD b zero)) L.w)
       else zero))
 
@@ -501,16 +505,21 @@ def PHost.word (h : PHost) (p col : Nat) : Nat := (h.enW p :: h.coW p).getD col 
 def gatherW (h : PHost) (π low : List R) (col : Nat) (j : Nat) : R :=
   sumTo (fun p => mul (eqTab π p) (eqTab (hostZ h.ah low (h.word p col)) j)) h.P
 
+/-- The weight of a host's value claim: the coordinates' gathers combined by `γ` (one `Gather` over all coordinate
+words, with the weights `eq(π, port) γ_c`). -/
+def valW (h : PHost) (π τb γ : List R) (j : Nat) : R :=
+  sumTo (fun c => mul (γ.getD c zero) (gatherW h π τb (1 + c) j)) L.C
+
 /-- The pair of `SegClaims` of host `k` at its row point `pt`, the row values on the wires from
 `base` (`row_claims`). -/
-def groupOf (τb r : List R) (k : Nat) (pt : List R) (base : Nat) : SSeg R (List R) × SSeg R (List R) :=
+def groupOf (τb γ r : List R) (k : Nat) (pt : List R) (base : Nat) : SSeg R (List R) × SSeg R (List R) :=
   let h := L.host k
-  (⟨h.st, ⟨gatherW h (pt.take h.pv) (bitsPt 0 6) 0, Lin.at' base⟩ ::
-      (List.range L.C).map (fun c => ⟨gatherW h (pt.take h.pv) τb (1 + c), Lin.at' (base + 1 + c)⟩),
+  (⟨h.st, [⟨gatherW h (pt.take h.pv) (bitsPt 0 6) 0, Lin.at' base⟩,
+      ⟨valW L h (pt.take h.pv) τb γ, Lin.at' (base + 1)⟩],
     hostPt L.nv h.ah (pt.drop h.pv)⟩,
    ⟨6, (List.range L.d).flatMap (fun i =>
-      [⟨eqTab (slR L r i ++ tail L i), Lin.at' (base + 1 + L.C + i)⟩,
-       ⟨eqTab (mirrorPt (slR L r i) ++ tail L i), Lin.at' (base + 1 + L.C + L.d + i)⟩]),
+      [⟨eqTab (slR L r i ++ tail L i), Lin.at' (base + 2 + i)⟩,
+       ⟨eqTab (mirrorPt (slR L r i) ++ tail L i), Lin.at' (base + 2 + L.d + i)⟩]),
     hostPt L.nv h.ap pt⟩)
 
 /-- The product of the chunk values: `prod = chunk_0`, then `prod = prod · chunk_c`. -/
@@ -543,32 +552,32 @@ products, the final check; the shared batch after the last. `acc` holds each hos
 first value wire. -/
 def hostsProg (node : Nat → R) (z r : List R) (lam lam2 : R) (nb : Nat) :
     Nat → Nat → Nat → List (Nat × List R × Nat) → VProg R (List R)
-  | 0, _, nw, acc => sharedProg node (acc.map fun a => groupOf L ((shape L).τb z) r a.1 a.2.1 a.2.2) nw
+  | 0, _, nw, acc => sharedProg node (acc.map fun a => groupOf L ((shape L).τb z) ((shape L).γ z) r a.1 a.2.1 a.2.2) nw
   | j + 1, k, nw, acc =>
     rounds node L.D (L.host k).n nw
       (targetForm L ((shape L).τ z k) ((shape L).α z k) r lam lam2 (L.host k) (nb + 2 * k)) [] fun nw' pt red =>
-      recvs (1 + L.C + 2 * L.d) (
-        prodChain (Lin.at' (nw' + 1 + L.C)) ((List.range (L.d - 1)).map (nw' + 1 + L.C + 1 + ·))
-          (nw' + (1 + L.C + 2 * L.d)) fun prod n1 =>
-        ohChain ((shape L).α z k) (nw' + 1 + L.C) (nw' + 1 + L.C + L.d) (Lin.const zero) L.d 0 n1 fun oh n2 =>
+      recvs (2 + 2 * L.d) (
+        prodChain (Lin.at' (nw' + 2)) ((List.range (L.d - 1)).map (nw' + 2 + 1 + ·))
+          (nw' + (2 + 2 * L.d)) fun prod n1 =>
+        ohChain ((shape L).α z k) (nw' + 2) (nw' + 2 + L.d) (Lin.const zero) L.d 0 n1 fun oh n2 =>
         .mul (Lin.at' nw')
-          (prod.plus ((Lin.sum (fun c => (Lin.at' (nw' + 1 + c)).smul (((shape L).γ z).getD c zero)) L.C).smul lam2))
+          (prod.plus ((Lin.at' (nw' + 1)).smul lam2))
           (.check (red.plus ((((Lin.at' n2).smul ((shape L).μ z k)).plus (oh.smul lam)).smul
               (mle (eqTab ((shape L).τ z k)) pt)))
             (hostsProg node z r lam lam2 nb j (k + 1) (n2 + 1) (acc ++ [(k, pt, nw')]))))
 
-/-- The parts' values from wire `n1`, `access`, and the wire of `access · M~(r)`. -/
-def nt : Nat := L.parts.length * L.nc
+/-- The parts' values from wire `n1`, one a part; then `access`, and the wire of `access · M~(r)`. -/
+def nt : Nat := L.parts.length
 
 /-- **`PointerLinkCo::verify_in`** with `shared_batches`. -/
 def pointerProg (node : Nat → R) : VProg R (List R) :=
   coins L.N0 fun zR =>
-    let z := toTab (6 + L.C) L.d (L.hosts.map (·.n)) zR
+    let z := toTab 7 L.d (L.hosts.map (·.n)) zR
     .recv (rounds node 2 L.w 1 (Lin.at' 0) [] fun n1 r red =>
       recvs (nt L) (.recv (
         .mul (Lin.at' (n1 + nt L)) (entryForm L ((shape L).τb z) ((shape L).γ z) r n1)
           (.check (red.plus (Lin.at' (n1 + nt L + 1)))
-            (partsProg L node ((shape L).τb z) r n1 (fun nb =>
+            (partsProg L node ((shape L).τb z) ((shape L).γ z) r n1 (fun nb =>
               recvs (2 * L.K) (
                 .check ((Lin.sum (fun k => Lin.at' (nb + 2 * k)) L.K).plus (Lin.at' (n1 + nt L)))
                   (.check ((Lin.sum (fun k => Lin.at' (nb + 2 * k + 1)) L.K).plus (Lin.at' 0))
@@ -675,19 +684,50 @@ theorem chunk_point (hv : L.RowValid) (i : Nat) (hi : i < L.d) (X : Nat) (y : Li
   show (One.bits W (lo + L.off i + 2 ^ 6 * X) : R) = _
   rw [bits_at W _ _ (by omega), Nat.add_comm lo]
 
-/-- **The true values of host `k`'s host claims**: `en` and the coordinates of its row table at
-the row point. -/
-theorem host_truths (z r : List R) (hz : z.length = (tabLink (R := R) L W).N0) (k : Nat) (hk : k < L.K) (hv : L.RowValid)
-    (pt : List R) (hpt : pt.length = (L.host k).n) (base : Nat) :
-    (groupOf L ((shape L).τb z) r k pt base).1.cl.map (fun c => sumTo (fun x => mul (c.w x)
-        (hostTab L.nv (L.host k).ah (pt.drop (L.host k).pv) (One.bits W) x)) (2 ^ (L.host k).st))
-      = mle ((tabLink L W).enR k) pt :: (List.range L.C).map fun c => mle ((tabLink L W).coR z k c) pt := by
+/-- **The true value of a coordinate's gather** is the coordinate of the host's row table at the row point. -/
+theorem co_truth (z : List R) (hz : z.length = (tabLink (R := R) L W).N0) (k : Nat) (hk : k < L.K) (hv : L.RowValid)
+    (pt : List R) (hpt : pt.length = (L.host k).n) (c : Nat) (hc : c < L.C) :
+    sumTo (fun x => mul (gatherW (L.host k) (pt.take (L.host k).pv) ((shape L).τb z) (1 + c) x)
+        (hostTab L.nv (L.host k).ah (pt.drop (L.host k).pv) (One.bits W) x)) (2 ^ (L.host k).st)
+      = mle ((tabLink L W).coR z k c) pt := by
   have hfit := hv.fit k hk
   have hπ : (pt.take (L.host k).pv).length = (L.host k).pv := by simp [PHost.n] at hpt ⊢; omega
   have hρ : (pt.drop (L.host k).pv).length = (L.host k).m := by simp [PHost.n] at hpt ⊢; omega
   have hsplit : pt = pt.take (L.host k).pv ++ pt.drop (L.host k).pv := (List.take_append_drop _ _).symm
   have hτb : ((shape L).τb z).length = 6 := (tabLink L W).len_τb hz
-  simp only [groupOf, List.map_cons, List.map_map]
+  rw [gather_truth L W k hk hv _ _ _ hρ hτb (1 + c)]
+  conv => rhs; rw [hsplit]
+  unfold PLink.coR
+  have hm := mle_portRows (R := R) (L.host k).P
+    (fun p u => compress ((tabLink (R := R) L W).τb z) (((tabLink (R := R) L W).port k p u).getD c 0)) (pt.take (L.host k).pv)
+    (pt.drop (L.host k).pv) (by rw [hπ]; exact hfit)
+  rw [hπ] at hm
+  show _ = mle (portRows (L.host k).pv (L.host k).P _) _
+  rw [hm]
+  refine sumTo_congr _ fun p hp => congrArg _ (mle_congr _ fun u _ => ?_)
+  have hl := hv.coLen k hk p hp
+  have e1 : ((shape L).τb z : List R) = (tabLink (R := R) L W).τb z := rfl
+  have e2 : ((tabLink (R := R) L W).port k p u).getD c 0 = W (hostWord L.nv (L.host k).ah ((L.host k).word p (1 + c)) u) := by
+    show (((L.host k).coW p).map fun q => W (hostWord L.nv (L.host k).ah q u)).getD c 0 = _
+    rw [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_eq_getElem (by omega), Option.map_some,
+      Option.getD_some]
+    unfold PHost.word
+    rw [show 1 + c = c + 1 from Nat.add_comm 1 c, List.getD_cons_succ, List.getD_eq_getElem?_getD,
+      List.getElem?_eq_getElem (by omega), Option.getD_some]
+  rw [e1, e2]
+
+/-- **The true values of host `k`'s host claims**: `en` and the compressed coordinates of its row table at
+the row point. -/
+theorem host_truths (z r : List R) (hz : z.length = (tabLink (R := R) L W).N0) (k : Nat) (hk : k < L.K) (hv : L.RowValid)
+    (pt : List R) (hpt : pt.length = (L.host k).n) (base : Nat) :
+    (groupOf L ((shape L).τb z) ((shape L).γ z) r k pt base).1.cl.map (fun c => sumTo (fun x => mul (c.w x)
+        (hostTab L.nv (L.host k).ah (pt.drop (L.host k).pv) (One.bits W) x)) (2 ^ (L.host k).st))
+      = [mle ((tabLink L W).enR k) pt, mle ((tabLink L W).vR z k) pt] := by
+  have hfit := hv.fit k hk
+  have hπ : (pt.take (L.host k).pv).length = (L.host k).pv := by simp [PHost.n] at hpt ⊢; omega
+  have hρ : (pt.drop (L.host k).pv).length = (L.host k).m := by simp [PHost.n] at hpt ⊢; omega
+  have hsplit : pt = pt.take (L.host k).pv ++ pt.drop (L.host k).pv := (List.take_append_drop _ _).symm
+  simp only [groupOf, List.map_cons, List.map_nil]
   congr 1
   · rw [gather_truth L W k hk hv _ _ _ hρ (by simp [bitsPt]) 0]
     conv => rhs; rw [hsplit]
@@ -702,30 +742,14 @@ theorem host_truths (z r : List R) (hz : z.length = (tabLink (R := R) L W).N0) (
     unfold compress
     rw [mle_bitsPt]
     rfl
-  · refine List.map_congr_left fun c hc => ?_
-    rw [List.mem_range] at hc
-    show sumTo (fun x => mul (gatherW (L.host k) (pt.take (L.host k).pv) ((shape L).τb z) (1 + c) x)
+  · congr 1
+    show sumTo (fun x => mul (valW L (L.host k) (pt.take (L.host k).pv) ((shape L).τb z) ((shape L).γ z) x)
       (hostTab L.nv (L.host k).ah (pt.drop (L.host k).pv) (One.bits W) x)) (2 ^ (L.host k).st) = _
-    rw [gather_truth L W k hk hv _ _ _ hρ hτb (1 + c)]
-    conv => rhs; rw [hsplit]
-    unfold PLink.coR
-    have hm := mle_portRows (R := R) (L.host k).P
-      (fun p u => compress ((tabLink (R := R) L W).τb z) (((tabLink (R := R) L W).port k p u).getD c 0)) (pt.take (L.host k).pv)
-      (pt.drop (L.host k).pv) (by rw [hπ]; exact hfit)
-    rw [hπ] at hm
-    show _ = mle (portRows (L.host k).pv (L.host k).P _) _
-    rw [hm]
-    refine sumTo_congr _ fun p hp => congrArg _ (mle_congr _ fun u _ => ?_)
-    have hl := hv.coLen k hk p hp
-    have e1 : ((shape L).τb z : List R) = (tabLink (R := R) L W).τb z := rfl
-    have e2 : ((tabLink (R := R) L W).port k p u).getD c 0 = W (hostWord L.nv (L.host k).ah ((L.host k).word p (1 + c)) u) := by
-      show (((L.host k).coW p).map fun q => W (hostWord L.nv (L.host k).ah q u)).getD c 0 = _
-      rw [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_eq_getElem (by omega), Option.map_some,
-        Option.getD_some]
-      unfold PHost.word
-      rw [show 1 + c = c + 1 from Nat.add_comm 1 c, List.getD_cons_succ, List.getD_eq_getElem?_getD,
-        List.getElem?_eq_getElem (by omega), Option.getD_some]
-    rw [e1, e2]
+    unfold valW
+    rw [sumTo_congr _ (fun x _ => (pl_sumTo_mul_right _ _ _).symm), pl_sumTo_swap, PLink.mle_vR]
+    refine sumTo_congr _ fun c hc => ?_
+    rw [sumTo_congr _ (fun x _ => mul_assoc _ _ _), pl_sumTo_mul_left, co_truth L W z hz k hk hv pt hpt c hc]
+    rfl
 
 theorem slR_length (r : List R) (hr : r.length = L.w) (i : Nat) (hi : i < L.d) : (slR L r i).length = L.wd i := by
   have := (tabLink (R := R) L (fun _ => 0)).sh_wd_le hi
@@ -752,9 +776,9 @@ theorem ptr_point (k : Nat) (hv : L.RowValid) (i : Nat) (hi : i < L.d) (pt y : L
   exact chunk_point L W hv i hi _ y hy
 
 /-- **The true values of host `k`'s pointer claims**: each chunk's two forms at the row point. -/
-theorem ptr_truths (τb r : List R) (hr : r.length = L.w) (k : Nat) (hv : L.RowValid) (pt : List R)
+theorem ptr_truths (τb γ r : List R) (hr : r.length = L.w) (k : Nat) (hv : L.RowValid) (pt : List R)
     (hpt : pt.length = (L.host k).n) (base : Nat) :
-    (groupOf L τb r k pt base).2.cl.map (fun c => sumTo (fun x => mul (c.w x)
+    (groupOf L τb γ r k pt base).2.cl.map (fun c => sumTo (fun x => mul (c.w x)
         (hostTab L.nv (L.host k).ap pt (One.bits W) x)) (2 ^ 6))
       = (List.range L.d).flatMap fun i => [mle ((tabLink L W).chE r k i) pt, mle ((tabLink L W).miE r k i) pt] := by
   simp only [groupOf, List.map_flatMap]
@@ -858,23 +882,22 @@ variable {R : Type} [LawfulField R] [DecidableEq R] {Q : List R → R → Bool} 
 variable (L : PLay) (W : Nat → Nat)
 
 /-- The values of a host's row claims on the wires from `base`, and their true values. -/
-def hostVals (env : List R) (base : Nat) : List R :=
-  env.getD base zero :: (List.range L.C).map fun c => env.getD (base + 1 + c) zero
+def hostVals (env : List R) (base : Nat) : List R := [env.getD base zero, env.getD (base + 1) zero]
 def ptrVals (env : List R) (base : Nat) : List R :=
-  (List.range L.d).flatMap fun i => [env.getD (base + 1 + L.C + i) zero, env.getD (base + 1 + L.C + L.d + i) zero]
+  (List.range L.d).flatMap fun i => [env.getD (base + 2 + i) zero, env.getD (base + 2 + L.d + i) zero]
 def hostTru (z : List R) (k : Nat) (pt : List R) : List R :=
-  mle ((tabLink L W).enR k) pt :: (List.range L.C).map fun c => mle ((tabLink L W).coR z k c) pt
+  [mle ((tabLink L W).enR k) pt, mle ((tabLink L W).vR z k) pt]
 def ptrTru (r : List R) (k : Nat) (pt : List R) : List R :=
   (List.range L.d).flatMap fun i => [mle ((tabLink L W).chE r k i) pt, mle ((tabLink L W).miE r k i) pt]
 
 /-- The hosts' row points and first value wires so far. -/
 structure AccOk (acc : List (Nat × List R × Nat)) (k : Nat) (env : List R) : Prop where
   idx : acc.map (·.1) = List.range k
-  lens : ∀ a ∈ acc, a.2.1.length = (L.host a.1).n ∧ a.2.2 + (1 + L.C + 2 * L.d) ≤ env.length
+  lens : ∀ a ∈ acc, a.2.1.length = (L.host a.1).n ∧ a.2.2 + (2 + 2 * L.d) ≤ env.length
 
 /-- Some host's row values are not its tables' extensions at its row point. -/
 def BadAcc (z r env : List R) (acc : List (Nat × List R × Nat)) : Prop :=
-  ∃ a ∈ acc, hostVals L env a.2.2 ≠ hostTru L W z a.1 a.2.1 ∨ ptrVals L env a.2.2 ≠ ptrTru L W r a.1 a.2.1
+  ∃ a ∈ acc, hostVals env a.2.2 ≠ hostTru L W z a.1 a.2.1 ∨ ptrVals L env a.2.2 ≠ ptrTru L W r a.1 a.2.1
 
 /-- The row rounds of the hosts from `k` on. -/
 def rowsN : Nat → Nat → Nat
@@ -882,9 +905,9 @@ def rowsN : Nat → Nat → Nat
   | j + 1, k => (L.host k).n + rowsN j (k + 1)
 
 /-- The shared batch's shape: its coins and its cost. -/
-def G0 : List (SSeg R (List R) × SSeg R (List R)) := (List.range L.K).map fun k => groupOf L [] [] k [] 0
+def G0 : List (SSeg R (List R) × SSeg R (List R)) := (List.range L.K).map fun k => groupOf L [] [] [] k [] 0
 def shN : Nat := sharedN (G0 (R := R) L)
-def shX : Nat := (1 + L.C + 2 * L.d) + (loopN (sdim (G0 (R := R) L)) (flat (G0 (R := R) L)) (sdim (G0 (R := R) L)) +
+def shX : Nat := (2 + 2 * L.d) + (loopN (sdim (G0 (R := R) L)) (flat (G0 (R := R) L)) (sdim (G0 (R := R) L)) +
   sdim (G0 (R := R) L))
 
 omit [DecidableEq R] in
@@ -902,34 +925,34 @@ theorem loopN_congr {P : Type} (n : Nat) (segs segs' : List (SSeg R P)) (h : seg
   | j + 1 => by simp only [loopN, mixCount_map, h, loopN_congr n segs segs' h j]
 
 omit [DecidableEq R] in
-theorem flat_groups_f (τb r : List R) : ∀ acc : List (Nat × List R × Nat),
-    (flat (acc.map fun a => groupOf L τb r a.1 a.2.1 a.2.2)).map (·.f)
+theorem flat_groups_f (τb γ r : List R) : ∀ acc : List (Nat × List R × Nat),
+    (flat (acc.map fun a => groupOf L τb γ r a.1 a.2.1 a.2.2)).map (·.f)
       = (acc.map (·.1)).flatMap fun k => [(L.host k).st, 6]
   | [] => rfl
   | a :: acc => by
     simp only [List.map_cons, flat, List.flatMap_cons]
-    rw [flat_groups_f τb r acc]
+    rw [flat_groups_f τb γ r acc]
     rfl
 
 omit [DecidableEq R] in
-theorem sharedN_full (τb r : List R) (acc : List (Nat × List R × Nat)) (h : acc.map (·.1) = List.range L.K) :
-    sharedN (acc.map fun a => groupOf L τb r a.1 a.2.1 a.2.2) = shN (R := R) L ∧
-      loopN (sdim (acc.map fun a => groupOf L τb r a.1 a.2.1 a.2.2)) (flat (acc.map fun a => groupOf L τb r a.1 a.2.1 a.2.2))
-          (sdim (acc.map fun a => groupOf L τb r a.1 a.2.1 a.2.2)) + sdim (acc.map fun a => groupOf L τb r a.1 a.2.1 a.2.2)
+theorem sharedN_full (τb γ r : List R) (acc : List (Nat × List R × Nat)) (h : acc.map (·.1) = List.range L.K) :
+    sharedN (acc.map fun a => groupOf L τb γ r a.1 a.2.1 a.2.2) = shN (R := R) L ∧
+      loopN (sdim (acc.map fun a => groupOf L τb γ r a.1 a.2.1 a.2.2)) (flat (acc.map fun a => groupOf L τb γ r a.1 a.2.1 a.2.2))
+          (sdim (acc.map fun a => groupOf L τb γ r a.1 a.2.1 a.2.2)) + sdim (acc.map fun a => groupOf L τb γ r a.1 a.2.1 a.2.2)
         = loopN (sdim (G0 (R := R) L)) (flat (G0 (R := R) L)) (sdim (G0 (R := R) L)) + sdim (G0 (R := R) L) := by
-  have hf : (flat (acc.map fun a => groupOf L τb r a.1 a.2.1 a.2.2)).map (·.f) = (flat (G0 (R := R) L)).map (·.f) := by
+  have hf : (flat (acc.map fun a => groupOf L τb γ r a.1 a.2.1 a.2.2)).map (·.f) = (flat (G0 (R := R) L)).map (·.f) := by
     rw [flat_groups_f, h]
-    have := flat_groups_f (R := R) L [] [] ((List.range L.K).map fun k => (k, ([] : List R), 0))
+    have := flat_groups_f (R := R) L [] [] [] ((List.range L.K).map fun k => (k, ([] : List R), 0))
     simp only [List.map_map] at this
     unfold G0
-    rw [show ((List.range L.K).map fun k => groupOf (R := R) L [] [] k [] 0)
-      = ((List.range L.K).map fun k => (k, ([] : List R), 0)).map (fun a => groupOf L [] [] a.1 a.2.1 a.2.2) by
+    rw [show ((List.range L.K).map fun k => groupOf (R := R) L [] [] [] k [] 0)
+      = ((List.range L.K).map fun k => (k, ([] : List R), 0)).map (fun a => groupOf L [] [] [] a.1 a.2.1 a.2.2) by
         simp [List.map_map]]
     rw [flat_groups_f]
     simp [List.map_map, Function.comp_def]
-  have hd : sdim (acc.map fun a => groupOf L τb r a.1 a.2.1 a.2.2) = sdim (G0 (R := R) L) := by
+  have hd : sdim (acc.map fun a => groupOf L τb γ r a.1 a.2.1 a.2.2) = sdim (G0 (R := R) L) := by
     unfold sdim; rw [hf]
-  have hl : (flat (acc.map fun a => groupOf L τb r a.1 a.2.1 a.2.2)).length = (flat (G0 (R := R) L)).length := by
+  have hl : (flat (acc.map fun a => groupOf L τb γ r a.1 a.2.1 a.2.2)).length = (flat (G0 (R := R) L)).length := by
     rw [← List.length_map (f := (·.f)), hf, List.length_map]
   refine ⟨?_, ?_⟩
   · unfold shN sharedN
@@ -955,33 +978,33 @@ theorem flat_getElem? {P : Type} : ∀ (G : List (SSeg R P × SSeg R P)) (s : Na
     rfl
 
 omit [DecidableEq R] in
-theorem host_cvals (τb r env : List R) (k : Nat) (pt : List R) (base : Nat) :
-    (groupOf L τb r k pt base).1.cl.map (fun c => c.v.eval (wire zero env)) = hostVals L env base := by
+theorem host_cvals (τb γ r env : List R) (k : Nat) (pt : List R) (base : Nat) :
+    (groupOf L τb γ r k pt base).1.cl.map (fun c => c.v.eval (wire zero env)) = hostVals env base := by
   simp [groupOf, hostVals, Lin.eval_at, wire]
 
 omit [DecidableEq R] in
-theorem ptr_cvals (τb r env : List R) (k : Nat) (pt : List R) (base : Nat) :
-    (groupOf L τb r k pt base).2.cl.map (fun c => c.v.eval (wire zero env)) = ptrVals L env base := by
+theorem ptr_cvals (τb γ r env : List R) (k : Nat) (pt : List R) (base : Nat) :
+    (groupOf L τb γ r k pt base).2.cl.map (fun c => c.v.eval (wire zero env)) = ptrVals L env base := by
   simp [groupOf, ptrVals, Lin.eval_at, wire, List.map_flatMap]
 
 omit [DecidableEq R] in
-theorem group_claimVals (τb r env : List R) (k : Nat) (pt : List R) (base : Nat)
-    (hb : base + (1 + L.C + 2 * L.d) ≤ env.length) (g : SSeg R (List R))
-    (hg : g = (groupOf L τb r k pt base).1 ∨ g = (groupOf L τb r k pt base).2) :
+theorem group_claimVals (τb γ r env : List R) (k : Nat) (pt : List R) (base : Nat)
+    (hb : base + (2 + 2 * L.d) ≤ env.length) (g : SSeg R (List R))
+    (hg : g = (groupOf L τb γ r k pt base).1 ∨ g = (groupOf L τb γ r k pt base).2) :
     ClaimVals env g.cl (g.cl.map fun c => c.v.eval (wire zero env)) := by
   have h := ClaimVals.map (env := env) (fun c => c) (fun c => c.v.eval (wire zero env)) g.cl ?_
   · rwa [List.map_id'] at h
   intro c hc
   have hw : ∃ w, c.v = Lin.at' w ∧ w < env.length := by
     rcases hg with rfl | rfl
-    · simp only [groupOf, List.mem_cons, List.mem_map, List.mem_range] at hc
-      rcases hc with rfl | ⟨t, ht, rfl⟩
+    · simp only [groupOf, List.mem_cons, List.not_mem_nil, or_false] at hc
+      rcases hc with rfl | rfl
       · exact ⟨base, rfl, by omega⟩
-      · exact ⟨base + 1 + t, rfl, by omega⟩
+      · exact ⟨base + 1, rfl, by omega⟩
     · simp only [groupOf, List.mem_flatMap, List.mem_range, List.mem_cons, List.not_mem_nil, or_false] at hc
       obtain ⟨t, ht, rfl | rfl⟩ := hc
-      · exact ⟨base + 1 + L.C + t, rfl, by omega⟩
-      · exact ⟨base + 1 + L.C + L.d + t, rfl, by omega⟩
+      · exact ⟨base + 2 + t, rfl, by omega⟩
+      · exact ⟨base + 2 + L.d + t, rfl, by omega⟩
   obtain ⟨w, hcw, hwl⟩ := hw
   show Val env c.v (c.v.eval (wire zero env))
   rw [hcw, Lin.eval_at]
@@ -993,9 +1016,9 @@ theorem shared_bad (h2 : Char2 R) (hS : S.Nodup) (node : Nat → R) (h0 : node 0
     (z r : List R) (hz : z.length = (tabLink (R := R) L W).N0) (hr : r.length = L.w)
     (acc : List (Nat × List R × Nat)) (env : List R) (hacc : AccOk L acc L.K env) (hbad : BadAcc L W z r env acc)
     (i : Nat) (dr : List R) :
-    Bound Q msg S (sharedProg node (acc.map fun a => groupOf L ((shape L).τb z) r a.1 a.2.1 a.2.2) env.length) i dr env
+    Bound Q msg S (sharedProg node (acc.map fun a => groupOf L ((shape L).τb z) ((shape L).γ z) r a.1 a.2.1 a.2.2) env.length) i dr env
       (shN (R := R) L) (shX (R := R) L) := by
-  let G := acc.map fun a => groupOf L ((shape L).τb z) r a.1 a.2.1 a.2.2
+  let G := acc.map fun a => groupOf L ((shape L).τb z) ((shape L).γ z) r a.1 a.2.1 a.2.2
   have hK : ∀ a ∈ acc, a.1 < L.K := fun a ha => by
     have : a.1 ∈ acc.map (·.1) := List.mem_map.mpr ⟨a, ha, rfl⟩
     rw [hacc.idx, List.mem_range] at this; exact this
@@ -1004,7 +1027,7 @@ theorem shared_bad (h2 : Char2 R) (hS : S.Nodup) (node : Nat → R) (h0 : node 0
       else hostTab L.nv (L.host a.1).ap a.2.1 (One.bits W)
     | none => fun _ => zero
   have hseg : ∀ s g, (flat G)[s]? = some g → ∃ a, acc[s / 2]? = some a ∧
-      g = if s % 2 = 0 then (groupOf L ((shape L).τb z) r a.1 a.2.1 a.2.2).1 else (groupOf L ((shape L).τb z) r a.1 a.2.1 a.2.2).2 := by
+      g = if s % 2 = 0 then (groupOf L ((shape L).τb z) ((shape L).γ z) r a.1 a.2.1 a.2.2).1 else (groupOf L ((shape L).τb z) ((shape L).γ z) r a.1 a.2.1 a.2.2).2 := by
     intro s g hs
     rw [flat_getElem?] at hs
     simp only [G, List.getElem?_map] at hs
@@ -1039,21 +1062,21 @@ theorem shared_bad (h2 : Char2 R) (hS : S.Nodup) (node : Nat → R) (h0 : node 0
     obtain ⟨a, hacs, hg⟩ := hseg s g hs
     show ClaimVals env g.cl (((flat G)[s]?.map _).getD [])
     rw [hs]
-    refine group_claimVals L ((shape L).τb z) r env a.1 a.2.1 a.2.2 (hacc.lens a (List.mem_of_getElem? hacs)).2 g ?_
+    refine group_claimVals L ((shape L).τb z) ((shape L).γ z) r env a.1 a.2.1 a.2.2 (hacc.lens a (List.mem_of_getElem? hacs)).2 g ?_
     by_cases hp : s % 2 = 0 <;> simp [hp] at hg <;> simp [hg]
   obtain ⟨a, ha, hb⟩ := hbad
   obtain ⟨q, hq, rfl⟩ := List.getElem_of_mem ha
   have hqa : acc[q]? = some acc[q] := List.getElem?_eq_getElem hq
   obtain ⟨hl1, hl2⟩ := hacc.lens _ ha
   have hk := hK _ ha
-  have hN := sharedN_full (R := R) L ((shape L).τb z) r acc hacc.idx
-  have hcl1 : (groupOf L ((shape L).τb z) r acc[q].1 acc[q].2.1 acc[q].2.2).1.cl.length = 1 + L.C := by
-    simp [groupOf]; omega
-  have hcl2 : (groupOf L ((shape L).τb z) r acc[q].1 acc[q].2.1 acc[q].2.2).2.cl.length = 2 * L.d := by
+  have hN := sharedN_full (R := R) L ((shape L).τb z) ((shape L).γ z) r acc hacc.idx
+  have hcl1 : (groupOf L ((shape L).τb z) ((shape L).γ z) r acc[q].1 acc[q].2.1 acc[q].2.2).1.cl.length = 2 := by
+    simp [groupOf]
+  have hcl2 : (groupOf L ((shape L).τb z) ((shape L).γ z) r acc[q].1 acc[q].2.1 acc[q].2.2).2.cl.length = 2 * L.d := by
     simp only [groupOf]; exact length_flatMap_pair _ _ _
   rw [← hN.1]
   rcases hb with hb | hb
-  · have hg₀ : (flat G)[2 * q]? = some (groupOf L ((shape L).τb z) r acc[q].1 acc[q].2.1 acc[q].2.2).1 := by
+  · have hg₀ : (flat G)[2 * q]? = some (groupOf L ((shape L).τb z) ((shape L).γ z) r acc[q].1 acc[q].2.1 acc[q].2.2).1 := by
       rw [flat_getElem?]; simp [G, hqa, Nat.mul_div_cancel_left q (by decide : 0 < 2)]
     have hF : F (2 * q) = hostTab L.nv (L.host acc[q].1).ah (acc[q].2.1.drop (L.host acc[q].1).pv) (One.bits W) := by
       show (match acc[2 * q / 2]? with
@@ -1066,12 +1089,12 @@ theorem shared_bad (h2 : Char2 R) (hS : S.Nodup) (node : Nat → R) (h0 : node 0
       show (((flat G)[2 * q]?.map _).getD []) ≠ _
       rw [hg₀, Option.map_some, Option.getD_some, host_cvals, hF]
       show _ ≠ List.map _ _
-      rw [show (groupOf L ((shape L).τb z) r acc[q].1 acc[q].2.1 acc[q].2.2).1.f = (L.host acc[q].1).st from rfl,
+      rw [show (groupOf L ((shape L).τb z) ((shape L).γ z) r acc[q].1 acc[q].2.1 acc[q].2.2).1.f = (L.host acc[q].1).st from rfl,
         host_truths L W z r hz _ hk hv _ hl1]
       exact hb) i dr
     refine Bound.mono hB ?_
     rw [hcl1, hN.2]; unfold shX; omega
-  · have hg₀ : (flat G)[2 * q + 1]? = some (groupOf L ((shape L).τb z) r acc[q].1 acc[q].2.1 acc[q].2.2).2 := by
+  · have hg₀ : (flat G)[2 * q + 1]? = some (groupOf L ((shape L).τb z) ((shape L).γ z) r acc[q].1 acc[q].2.1 acc[q].2.2).2 := by
       rw [flat_getElem?]
       simp [G, hqa, show (2 * q + 1) / 2 = q by omega, show (2 * q + 1) % 2 = 1 by omega]
     have hF : F (2 * q + 1) = hostTab L.nv (L.host acc[q].1).ap acc[q].2.1 (One.bits W) := by
@@ -1085,8 +1108,8 @@ theorem shared_bad (h2 : Char2 R) (hS : S.Nodup) (node : Nat → R) (h0 : node 0
       show (((flat G)[2 * q + 1]?.map _).getD []) ≠ _
       rw [hg₀, Option.map_some, Option.getD_some, ptr_cvals, hF]
       show _ ≠ List.map _ _
-      rw [show (groupOf L ((shape L).τb z) r acc[q].1 acc[q].2.1 acc[q].2.2).2.f = 6 from rfl,
-        ptr_truths L W _ r hr _ hv _ hl1]
+      rw [show (groupOf L ((shape L).τb z) ((shape L).γ z) r acc[q].1 acc[q].2.1 acc[q].2.2).2.f = 6 from rfl,
+        ptr_truths L W _ _ r hr _ hv _ hl1]
       exact hb) i dr
     refine Bound.mono hB ?_
     rw [hcl2, hN.2]; unfold shX; omega
@@ -1101,40 +1124,35 @@ theorem prod_fold (g : Nat → R) (cw : Nat) : ∀ d, 0 < d →
     exact One.foldl_congr' _ _ _ _ fun acc i _ => by rw [show cw + 1 + i = cw + (i + 1) by omega]
 
 /-- **The row final with true values** ends at the row sum-check's last value. -/
-theorem row_final_true (h2 : Char2 R) (z r ρ : List R) (lam lam2 : R) (k : Nat) (c' en : R) (co ch mi : Nat → R)
-    (hen : en = mle ((tabLink L W).enR k) ρ) (hco : ∀ c, c < L.C → co c = mle ((tabLink L W).coR z k c) ρ)
+theorem row_final_true (h2 : Char2 R) (z r ρ : List R) (lam lam2 : R) (k : Nat) (c' en val : R) (ch mi : Nat → R)
+    (hen : en = mle ((tabLink L W).enR k) ρ) (hval : val = mle ((tabLink L W).vR z k) ρ)
     (hch : ∀ i, i < L.d → ch i = mle ((tabLink L W).chE r k i) ρ)
     (hmi : ∀ i, i < L.d → mi i = mle ((tabLink L W).miE r k i) ρ)
     (h0 : add c' (CommRingOps.mul (mle (eqTab ((tabLink L W).τ z k)) ρ)
       (add (CommRingOps.mul ((tabLink L W).μ z k) (CommRingOps.mul en (add ((List.range L.d).foldl
           (fun a i => CommRingOps.mul a (ch i)) one)
-          (CommRingOps.mul lam2 (sumTo (fun c => CommRingOps.mul (((tabLink L W).γ z).getD c zero) (co c)) L.C)))))
+          (CommRingOps.mul lam2 val))))
         (CommRingOps.mul lam (add zero (sumTo (fun t => CommRingOps.mul (((tabLink L W).α z k).getD (0 + t) zero)
           (CommRingOps.mul (ch (0 + t)) (mi (0 + t)))) L.d))))) = zero) :
     c' = evalMle ((tabLink L W).rowT z r lam lam2 k) ρ := by
   have e1 : (List.range L.d).foldl (fun a i => CommRingOps.mul a (ch i)) one
       = (List.range L.d).foldl (fun a i => CommRingOps.mul a (mle ((tabLink L W).chE r k i) ρ)) one :=
     One.foldl_congr' _ _ _ _ fun acc i hi => by rw [hch i (List.mem_range.mp hi)]
-  have e2 : sumTo (fun c => CommRingOps.mul (((tabLink L W).γ z).getD c zero) (co c)) L.C
-      = sumTo (fun c => CommRingOps.mul (((tabLink L W).γ z).getD c zero) (mle ((tabLink L W).coR z k c) ρ)) L.C :=
-    sumTo_congr _ fun c hc => by rw [hco c hc]
   have e3 : sumTo (fun t => CommRingOps.mul (((tabLink L W).α z k).getD (0 + t) zero) (CommRingOps.mul (ch (0 + t)) (mi (0 + t)))) L.d
       = sumTo (fun i => CommRingOps.mul (CommRingOps.mul (((tabLink L W).α z k).getD i zero) (mle ((tabLink L W).chE r k i) ρ))
           (mle ((tabLink L W).miE r k i) ρ)) L.d :=
     sumTo_congr _ fun t ht => by rw [Nat.zero_add, hch t ht, hmi t ht, mul_assoc]
-  rw [e1, e2, e3, hen] at h0
+  rw [e1, e3, hen, hval] at h0
   rw [PLink.rowT_end]
   unfold rowSummandModel
   have hc : c' = add (add c' (CommRingOps.mul (mle (eqTab ((tabLink L W).τ z k)) ρ) (add (CommRingOps.mul ((tabLink L W).μ z k)
       (CommRingOps.mul (mle ((tabLink L W).enR k) ρ) (add ((List.range L.d).foldl (fun a i =>
-        CommRingOps.mul a (mle ((tabLink L W).chE r k i) ρ)) one) (CommRingOps.mul lam2 (sumTo (fun c =>
-          CommRingOps.mul (((tabLink L W).γ z).getD c zero) (mle ((tabLink L W).coR z k c) ρ)) L.C)))))
+        CommRingOps.mul a (mle ((tabLink L W).chE r k i) ρ)) one) (CommRingOps.mul lam2 (mle ((tabLink L W).vR z k) ρ)))))
       (CommRingOps.mul lam (add zero (sumTo (fun i => CommRingOps.mul (CommRingOps.mul (((tabLink L W).α z k).getD i zero)
         (mle ((tabLink L W).chE r k i) ρ)) (mle ((tabLink L W).miE r k i) ρ)) L.d))))))
       (CommRingOps.mul (mle (eqTab ((tabLink L W).τ z k)) ρ) (add (CommRingOps.mul ((tabLink L W).μ z k)
       (CommRingOps.mul (mle ((tabLink L W).enR k) ρ) (add ((List.range L.d).foldl (fun a i =>
-        CommRingOps.mul a (mle ((tabLink L W).chE r k i) ρ)) one) (CommRingOps.mul lam2 (sumTo (fun c =>
-          CommRingOps.mul (((tabLink L W).γ z).getD c zero) (mle ((tabLink L W).coR z k c) ρ)) L.C)))))
+        CommRingOps.mul a (mle ((tabLink L W).chE r k i) ρ)) one) (CommRingOps.mul lam2 (mle ((tabLink L W).vR z k) ρ)))))
       (CommRingOps.mul lam (add zero (sumTo (fun i => CommRingOps.mul (CommRingOps.mul (((tabLink L W).α z k).getD i zero)
         (mle ((tabLink L W).chE r k i) ρ)) (mle ((tabLink L W).miE r k i) ρ)) L.d))))) := by
     rw [add_assoc, add_self_char2 h2, add_zero]
@@ -1147,13 +1165,11 @@ def BadRow (z r : List R) (lam lam2 : R) (nb : Nat) (env : List R) (k₀ : Nat) 
     ≠ cubeSum ((tabLink L W).rowT z r lam lam2 k₀) (L.host k₀).n
 
 omit [DecidableEq R] in
-theorem hostVals_ext (env e : List R) (base : Nat) (h : base + (1 + L.C + 2 * L.d) ≤ env.length) :
-    hostVals L (env ++ e) base = hostVals L env base ∧ ptrVals L (env ++ e) base = ptrVals L env base := by
+theorem hostVals_ext (env e : List R) (base : Nat) (h : base + (2 + 2 * L.d) ≤ env.length) :
+    hostVals (env ++ e) base = hostVals env base ∧ ptrVals L (env ++ e) base = ptrVals L env base := by
   constructor
   · unfold hostVals
-    rw [getD_append_lt' (by omega)]
-    congr 1
-    exact List.map_congr_left fun c hc => getD_append_lt' (by rw [List.mem_range] at hc; omega)
+    rw [getD_append_lt' (by omega), getD_append_lt' (by omega)]
   · unfold ptrVals
     unfold List.flatMap
     congr 1
@@ -1212,12 +1228,12 @@ theorem hosts_bound (h2 : Char2 R) (hS : S.Nodup) (node : Nat → R) (h0 : node 
         rw [mul_assoc]
       rw [e]; exact hval
     let K : Nat → List R → Lin R → VProg R (List R) := fun nw' pt red =>
-      recvs (1 + L.C + 2 * L.d) (
-        prodChain (Lin.at' (nw' + 1 + L.C)) ((List.range (L.d - 1)).map (nw' + 1 + L.C + 1 + ·))
-          (nw' + (1 + L.C + 2 * L.d)) fun prod n1 =>
-        ohChain ((shape L).α z k) (nw' + 1 + L.C) (nw' + 1 + L.C + L.d) (Lin.const zero) L.d 0 n1 fun oh n2 =>
+      recvs (2 + 2 * L.d) (
+        prodChain (Lin.at' (nw' + 2)) ((List.range (L.d - 1)).map (nw' + 2 + 1 + ·))
+          (nw' + (2 + 2 * L.d)) fun prod n1 =>
+        ohChain ((shape L).α z k) (nw' + 2) (nw' + 2 + L.d) (Lin.const zero) L.d 0 n1 fun oh n2 =>
         .mul (Lin.at' nw')
-          (prod.plus ((Lin.sum (fun c => (Lin.at' (nw' + 1 + c)).smul (((shape L).γ z).getD c zero)) L.C).smul lam2))
+          (prod.plus ((Lin.at' (nw' + 1)).smul lam2))
           (.check (red.plus ((((Lin.at' n2).smul ((shape L).μ z k)).plus (oh.smul lam)).smul
               (mle (eqTab ((shape L).τ z k)) pt)))
             (hostsProg L node z r lam lam2 nb j (k + 1) (n2 + 1) (acc ++ [(k, pt, nw')]))))
@@ -1229,39 +1245,33 @@ theorem hosts_bound (h2 : Char2 R) (hS : S.Nodup) (node : Nat → R) (h0 : node 
           (rowsN L j (k + 1) + shN (R := R) L) (L.D * rowsN L j (k + 1) + shX (R := R) L) := by
       intro ρ hρ ext f' c' hl hf' hcase
       have hρl : ρ.length = (L.host k).n := tuples_length S _ ρ hρ
-      refine Bound.recvs (s := 1 + L.C + 2 * L.d) ?_
-      generalize hms : (List.range (1 + L.C + 2 * L.d)).map (fun t => msg (i + L.D * (L.host k).n + t) (dr ++ ρ)) = ms
-      have hmsl : ms.length = 1 + L.C + 2 * L.d := by rw [← hms]; simp
+      refine Bound.recvs (s := 2 + 2 * L.d) ?_
+      generalize hms : (List.range (2 + 2 * L.d)).map (fun t => msg (i + L.D * (L.host k).n + t) (dr ++ ρ)) = ms
+      have hmsl : ms.length = 2 + 2 * L.d := by rw [← hms]; simp
       have hl1 : (env ++ ext).length = env.length + ext.length := List.length_append
-      have hl2 : (env ++ ext ++ ms).length = (env ++ ext).length + (1 + L.C + 2 * L.d) := by simp [hmsl]; omega
-      show Bound Q msg S (prodChain _ _ ((env ++ ext).length + (1 + L.C + 2 * L.d)) _) _ _ (env ++ ext ++ ms) _ _
+      have hl2 : (env ++ ext ++ ms).length = (env ++ ext).length + (2 + 2 * L.d) := by simp [hmsl]; omega
+      show Bound Q msg S (prodChain _ _ ((env ++ ext).length + (2 + 2 * L.d)) _) _ _ (env ++ ext ++ ms) _ _
       rw [← hl2]
       have hd0 := hv.chunks
       refine prodChain_bound (fun w => (env ++ ext ++ ms).getD w zero) _ _ _ (env ++ ext ++ ms) (Val.at (by omega))
         (fun w hw => ⟨by
           obtain ⟨t, ht, rfl⟩ := List.mem_map.mp hw
           rw [List.mem_range] at ht; omega, rfl⟩) fun e f hf => ?_
-      refine ohChain_bound ((shape L).α z k) ((env ++ ext).length + 1 + L.C) ((env ++ ext).length + 1 + L.C + L.d)
-        (fun t => (env ++ ext ++ ms).getD ((env ++ ext).length + 1 + L.C + t) zero)
-        (fun t => (env ++ ext ++ ms).getD ((env ++ ext).length + 1 + L.C + L.d + t) zero) L.d 0 (Lin.const zero) zero
+      refine ohChain_bound ((shape L).α z k) ((env ++ ext).length + 2) ((env ++ ext).length + 2 + L.d)
+        (fun t => (env ++ ext ++ ms).getD ((env ++ ext).length + 2 + t) zero)
+        (fun t => (env ++ ext ++ ms).getD ((env ++ ext).length + 2 + L.d + t) zero) L.d 0 (Lin.const zero) zero
         (env ++ ext ++ ms ++ e) (Val.const _ _) (fun t ht => ⟨by simp; omega, by simp; omega,
           getD_append_lt' (by omega), getD_append_lt' (by omega)⟩) fun e' f'' hf'' => ?_
       refine Bound.mul ?_
       have hen := (((Val.at (env := env ++ ext ++ ms) (i := (env ++ ext).length) (by omega)).ext e).ext e').here
-      have hvs : Val (env ++ ext ++ ms ++ e ++ e')
-          (Lin.sum (fun c => (Lin.at' ((env ++ ext).length + 1 + c)).smul (((shape L).γ z).getD c zero)) L.C)
-          (sumTo (fun c => CommRingOps.mul (((shape L).γ z).getD c zero)
-            ((env ++ ext ++ ms).getD ((env ++ ext).length + 1 + c) zero)) L.C) :=
-        Val.sum L.C fun c hc => ((((Val.at (env := env ++ ext ++ ms) (i := (env ++ ext).length + 1 + c) (by omega)).ext e).ext
-          e').smul _)
+      have hvs := (((Val.at (env := env ++ ext ++ ms) (i := (env ++ ext).length + 1) (by omega)).ext e).ext e')
       rw [hen, ((hf.ext e').plus (hvs.smul lam2)).here]
       refine Bound.check fun hc0 => ?_
       generalize hx : CommRingOps.mul ((env ++ ext ++ ms).getD (env ++ ext).length zero) (add
-        ((List.map ((env ++ ext).length + 1 + L.C + 1 + ·) (List.range (L.d - 1))).foldl
+        ((List.map ((env ++ ext).length + 2 + 1 + ·) (List.range (L.d - 1))).foldl
           (fun b w => CommRingOps.mul b ((env ++ ext ++ ms).getD w zero))
-          ((env ++ ext ++ ms).getD ((env ++ ext).length + 1 + L.C) zero))
-        (CommRingOps.mul lam2 (sumTo (fun c => CommRingOps.mul (((shape L).γ z).getD c zero)
-          ((env ++ ext ++ ms).getD ((env ++ ext).length + 1 + c) zero)) L.C))) = x at hc0 ⊢
+          ((env ++ ext ++ ms).getD ((env ++ ext).length + 2) zero))
+        (CommRingOps.mul lam2 ((env ++ ext ++ ms).getD ((env ++ ext).length + 1) zero))) = x at hc0 ⊢
       have hchk := (((((hf'.ext ms).ext e).ext e').ext [x]).plus (((((val_last (env ++ ext ++ ms ++ e ++ e') x).smul
         ((shape L).μ z k)).plus ((hf''.ext [x]).smul lam)).smul (mle (eqTab ((shape L).τ z k)) ρ))))
       rw [hchk.here] at hc0
@@ -1279,24 +1289,24 @@ theorem hosts_bound (h2 : Char2 R) (hS : S.Nodup) (node : Nat → R) (h0 : node 
           exact ⟨hρl, by simp; omega⟩
       · rcases hcase with hne | ⟨k₀, hk₀, hk₀K, hb₀⟩ | ⟨a, ha, hb⟩
         · refine Or.inr ⟨(k, ρ, (env ++ ext).length), List.mem_append_right _ (List.mem_singleton_self _), ?_⟩
-          have hH : hostVals L (env ++ ext ++ ms ++ e ++ e' ++ [x]) (env ++ ext).length
-              = hostVals L (env ++ ext ++ ms) (env ++ ext).length := by
+          have hH : hostVals (env ++ ext ++ ms ++ e ++ e' ++ [x]) (env ++ ext).length
+              = hostVals (env ++ ext ++ ms) (env ++ ext).length := by
             rw [hsplit2]; exact (hostVals_ext L _ _ _ (by omega)).1
           have hP : ptrVals L (env ++ ext ++ ms ++ e ++ e' ++ [x]) (env ++ ext).length
               = ptrVals L (env ++ ext ++ ms) (env ++ ext).length := by
             rw [hsplit2]; exact (hostVals_ext L _ _ _ (by omega)).2
           rw [hH, hP]
-          by_cases hh : hostVals L (env ++ ext ++ ms) (env ++ ext).length = hostTru L W z k ρ
+          by_cases hh : hostVals (env ++ ext ++ ms) (env ++ ext).length = hostTru L W z k ρ
           · by_cases hp : ptrVals L (env ++ ext ++ ms) (env ++ ext).length = ptrTru L W r k ρ
             · exfalso
               unfold hostVals hostTru at hh
               obtain ⟨hen', hco'⟩ := List.cons.inj hh
-              have hco'' := List.map_inj_left.mp hco'
+              have hval' := (List.cons.inj hco').1
               have hcm := flatMap_pair_eq _ _ _ _ L.d hp
               rw [prod_fold _ _ L.d hd0] at hx
               subst hx
-              exact hne (row_final_true L W h2 z r ρ lam lam2 k c' _ _ _ _ hen'
-                (fun c hc => hco'' c (List.mem_range.mpr hc)) (fun i hi => (hcm i hi).1) (fun i hi => (hcm i hi).2) hc0)
+              exact hne (row_final_true L W h2 z r ρ lam lam2 k c' _ _ _ _ hen' hval'
+                (fun i hi => (hcm i hi).1) (fun i hi => (hcm i hi).2) hc0)
             · exact Or.inr hp
           · exact Or.inl hh
         · refine Or.inl ⟨k₀, hk₀, hk₀K, ?_⟩
@@ -1452,31 +1462,29 @@ def partsN : Nat → Nat
   | j + 1 => 1 + ((L.part (L.parts.length - (j + 1))).free + partsN j)
 
 /-- A bound on any one part's batch. -/
-def partsX : Nat := ((List.range L.parts.length).map fun k => (L.nc - 1) + (L.part k).free * 2).sum
+def partsX : Nat := ((List.range L.parts.length).map fun k => (L.part k).free * 2).sum
 
 omit [DecidableEq R] in
-theorem partClaims_vals (τb : List R) (n0 k : Nat) (env : List R) (hk : k < L.parts.length)
+theorem partClaims_vals (τb γ : List R) (n0 k : Nat) (env : List R) (hk : k < L.parts.length)
     (h : n0 + nt L ≤ env.length) :
-    ClaimVals env (partClaims L τb n0 k) ((List.range L.nc).map fun c => env.getD (n0 + (k * L.nc + c)) zero) := by
-  have hkn : (k + 1) * L.nc ≤ nt L := Nat.mul_le_mul_right _ hk
-  rw [Nat.succ_mul] at hkn
-  exact ClaimVals.map _ _ _ fun c hc => Val.at (by rw [List.mem_range] at hc; unfold nt at *; omega)
+    ClaimVals env (partClaims L τb γ n0 k) [env.getD (n0 + k) zero] :=
+  .cons (Val.at (by unfold nt at h; omega)) .nil
 
 /-- The parts' batches pass their continuation's bound on. -/
-theorem partsProg_any (h2 : Char2 R) (node : Nat → R) (τb r : List R) (n0 : Nat) (env0 : List R)
+theorem partsProg_any (h2 : Char2 R) (node : Nat → R) (τb γ r : List R) (n0 : Nat) (env0 : List R)
     {cont : Nat → VProg R (List R)} {N Y : Nat}
     (hk : ∀ i' dr' ext, Bound Q msg S (cont (env0 ++ ext).length) i' dr' (env0 ++ ext) N Y) :
     ∀ (j i : Nat) (dr ext : List R), n0 + nt L ≤ env0.length → j ≤ L.parts.length →
-      Bound Q msg S (partsProg L node τb r n0 cont j (env0 ++ ext).length) i dr (env0 ++ ext) (partsN L j + N) Y
+      Bound Q msg S (partsProg L node τb γ r n0 cont j (env0 ++ ext).length) i dr (env0 ++ ext) (partsN L j + N) Y
   | 0, i, dr, ext, _, _ => by simpa [partsProg, partsN] using hk i dr ext
   | j + 1, i, dr, ext, hn, hj => by
     have hb := Bound.segBatch_any (Q := Q) (msg := msg) (S := S) (i := i) (dr := dr) h2 node
-      (partClaims_vals L τb n0 (L.parts.length - (j + 1)) (env0 ++ ext) (by omega) (by simp; omega))
+      (partClaims_vals L τb γ n0 (L.parts.length - (j + 1)) (env0 ++ ext) (by omega) (by simp; omega))
       (N := partsN L j + N) (Y := Y)
-      (k := fun nw' => partsProg L node τb r n0 cont j nw') (free := (L.part (L.parts.length - (j + 1))).free)
+      (k := fun nw' => partsProg L node τb γ r n0 cont j nw') (free := (L.part (L.parts.length - (j + 1))).free)
       (pt := tgtPt L.nv (L.part (L.parts.length - (j + 1))).ap (r.take (L.part (L.parts.length - (j + 1))).wk))
       (fun i' dr' ext' => by
-        have := partsProg_any h2 node τb r n0 env0 hk j i' dr' (ext ++ ext') hn (by omega)
+        have := partsProg_any h2 node τb γ r n0 env0 hk j i' dr' (ext ++ ext') hn (by omega)
         simpa [List.append_assoc] using this)
     show Bound Q msg S (segBatch node _ (env0 ++ ext).length _ _ _) i dr (env0 ++ ext) (1 + (_ + partsN L j) + N) Y
     rw [show 1 + ((L.part (L.parts.length - (j + 1))).free + partsN L j) + N
@@ -1502,30 +1510,30 @@ theorem le_sum_range (f : Nat → Nat) : ∀ n k, k < n → f k ≤ ((List.range
     · subst h; simp
     · have := le_sum_range f n k (by omega); omega
 
-theorem le_partsX (k : Nat) (hk : k < L.parts.length) : (L.nc - 1) + (L.part k).free * 2 ≤ partsX L :=
-  le_sum_range (fun k => (L.nc - 1) + (L.part k).free * 2) _ k hk
+theorem le_partsX (k : Nat) (hk : k < L.parts.length) : (L.part k).free * 2 ≤ partsX L :=
+  le_sum_range (fun k => (L.part k).free * 2) _ k hk
 
-/-- **A part's batch with a false column value** bounds the parts' batches, whatever follows. -/
+/-- **A part's batch with a false value** bounds the parts' batches, whatever follows: the value a part's claim
+is true of is its columns' extensions at the entry point, combined by `γ`. -/
 theorem partsProg_bad (h2 : Char2 R) (hS : S.Nodup) (node : Nat → R) (h0 : node 0 = zero) (h1 : node 1 = one)
-    (hnd : NodesDistinct node 3) (hQ : ∀ x e, Q x e = true → mle (One.bits W) x = e) (τb r : List R)
+    (hnd : NodesDistinct node 3) (hQ : ∀ x e, Q x e = true → mle (One.bits W) x = e) (τb γ r : List R)
     (hτ : τb.length = 6) (hr : r.length = L.w) (hpv : L.PartsValid) (n0 : Nat) (env0 : List R)
     {cont : Nat → VProg R (List R)} {N : Nat} :
     ∀ (j i : Nat) (dr ext : List R), n0 + nt L ≤ env0.length → j ≤ L.parts.length → ∀ q, L.parts.length - j ≤ q →
-      q < L.parts.length → (∃ c, c < L.nc ∧ env0.getD (n0 + (q * L.nc + c)) zero
-        ≠ mle (tgtTab L.nv (L.part q).wk (L.part q).ap (r.take (L.part q).wk) (One.bits W)) (tgtZ (L.part q).wk (L.part q).ap τb c)) →
-      Bound Q msg S (partsProg L node τb r n0 cont j (env0 ++ ext).length) i dr (env0 ++ ext) (partsN L j + N) (partsX L)
+      q < L.parts.length → env0.getD (n0 + q) zero ≠ sumTo (fun c => CommRingOps.mul (γ.getD c zero)
+        (mle (tgtTab L.nv (L.part q).wk (L.part q).ap (r.take (L.part q).wk) (One.bits W))
+          (tgtZ (L.part q).wk (L.part q).ap τb c))) L.nc →
+      Bound Q msg S (partsProg L node τb γ r n0 cont j (env0 ++ ext).length) i dr (env0 ++ ext) (partsN L j + N) (partsX L)
   | 0, i, dr, ext, _, _, q, hq, hqp, _ => by omega
-  | j + 1, i, dr, ext, hn, hj, q, hq, hqp, ⟨c, hc, hne⟩ => by
+  | j + 1, i, dr, ext, hn, hj, q, hq, hqp, hne => by
     let k := L.parts.length - (j + 1)
     have hk : k < L.parts.length := by omega
     show Bound Q msg S (segBatch node _ (env0 ++ ext).length _ _ _) i dr (env0 ++ ext) (1 + ((L.part k).free + partsN L j) + N) _
     rw [show 1 + ((L.part k).free + partsN L j) + N = 1 + ((L.part k).free + (partsN L j + N)) by omega]
-    have hvals := partClaims_vals L τb n0 k (env0 ++ ext) hk (by simp; omega)
+    have hvals := partClaims_vals L τb γ n0 k (env0 ++ ext) hk (by simp; omega)
     by_cases hqk : q = k
     · subst hqk
-      have hlt : n0 + (k * L.nc + c) < env0.length := by
-        have : (k + 1) * L.nc ≤ L.parts.length * L.nc := Nat.mul_le_mul_right _ hk
-        rw [Nat.succ_mul] at this; unfold nt at hn; omega
+      have hlt : n0 + k < env0.length := by unfold nt at hn; omega
       have hsv := hpv.sv6 _ hk
       have hfit := hpv.fits _ hk
       have hwk := hpv.wkw _ hk
@@ -1536,18 +1544,23 @@ theorem partsProg_bad (h2 : Char2 R) (hS : S.Nodup) (node : Nat → R) (h0 : nod
             (by rw [hx]; show (L.part k).sv ≤ (L.part k).tv - (L.part k).wk; omega) (by rw [hx]; rfl)]
           exact hQ _ e he) hvals (by
           unfold partClaims
-          rw [List.map_map]
-          refine HiddenAligned.vals_ne hc ?_
-          show (env0 ++ ext).getD (n0 + (k * L.nc + c)) zero ≠ sumTo (fun x => CommRingOps.mul
-            (eqTab (tgtZ (L.part k).wk (L.part k).ap τb c) x) (tgtTab L.nv (L.part k).wk (L.part k).ap
-              (r.take (L.part k).wk) (One.bits W) x)) (2 ^ (L.part k).free)
-          rw [← tgtZ_length L k hpv hk τb hτ c, sum_eq_mul_eq_mle, getD_append_lt' hlt]
-          exact hne) (partsN L j + N)) ?_
+          show [(env0 ++ ext).getD (n0 + k) zero] ≠ [sumTo (fun x => CommRingOps.mul (partW L τb γ k x)
+            (tgtTab L.nv (L.part k).wk (L.part k).ap (r.take (L.part k).wk) (One.bits W) x)) (2 ^ (L.part k).free)]
+          intro heq
+          apply hne
+          have h1' := (List.cons.inj heq).1
+          rw [getD_append_lt' hlt] at h1'
+          rw [h1']
+          unfold partW
+          rw [sumTo_congr _ (fun x _ => (pl_sumTo_mul_right _ _ _).symm), pl_sumTo_swap]
+          refine sumTo_congr _ fun c _ => ?_
+          rw [sumTo_congr _ (fun x _ => mul_assoc _ _ _), pl_sumTo_mul_left, ← tgtZ_length L k hpv hk τb hτ c,
+            sum_eq_mul_eq_mle]) (partsN L j + N)) ?_
       simpa [partClaims] using le_partsX L k hk
     · refine Bound.segBatch_any h2 node hvals fun i' dr' ext' => ?_
-      have := partsProg_bad (cont := cont) (N := N) h2 hS node h0 h1 hnd hQ τb r hτ hr hpv n0 env0
+      have := partsProg_bad (cont := cont) (N := N) h2 hS node h0 h1 hnd hQ τb γ r hτ hr hpv n0 env0
         j i' dr' (ext ++ ext') hn (by omega) q
-        (by omega) hqp ⟨c, hc, hne⟩
+        (by omega) hqp hne
       simpa [List.append_assoc] using this
 
 end Parts
@@ -1579,17 +1592,14 @@ def selSum (r : List R) (t : Nat → R) : List (Nat × Nat) → R
   | (k, f) :: pl => add (mul (eqAtIndexRs (r.drop (L.part k).wk) (f / 2 ^ (L.part k).wk)) (t k)) (selSum r t pl)
 
 /-- The value of the parts' terms of `entry_eval`. -/
-theorem partsForm_val (γ r : List R) (n0 : Nat) (env : List R) (hn : n0 + nt L ≤ env.length) :
+theorem partsForm_val (r : List R) (n0 : Nat) (env : List R) (hn : n0 + nt L ≤ env.length) :
     ∀ pl : List (Nat × Nat), (∀ k f, (k, f) ∈ pl → k < L.parts.length) →
-      Val env (partsForm L γ r n0 pl)
-        (selSum L r (fun k => sumTo (fun c => CommRingOps.mul (γ.getD c zero) (env.getD (n0 + (k * L.nc + c)) zero)) L.nc) pl)
+      Val env (partsForm L r n0 pl) (selSum L r (fun k => env.getD (n0 + k) zero) pl)
   | [], _ => Val.const env zero
   | (k, f) :: pl, h => by
     have hk := h k f List.mem_cons_self
-    have hkn : (k + 1) * L.nc ≤ nt L := Nat.mul_le_mul_right _ hk
-    rw [Nat.succ_mul] at hkn
-    refine (Val.smul _ (Val.sum L.nc fun c hc => (Val.at (by omega)).smul _)).plus
-      (partsForm_val γ r n0 env hn pl fun k' f' h' => h k' f' (List.mem_cons_of_mem _ h'))
+    refine (Val.smul _ (Val.at (by unfold nt at hn; omega))).plus
+      (partsForm_val r n0 env hn pl fun k' f' h' => h k' f' (List.mem_cons_of_mem _ h'))
 
 /-- `mle` of the address column of an indexed target: `Σ_{b < w} eq(τ_b, b) r_b`. -/
 theorem mle_compress_index (τb r : List R) (hτ : τb.length = 6) (hr : r.length ≤ 64) :
@@ -1767,7 +1777,7 @@ theorem index_tail (h2 : Char2 R) (hS : S.Nodup) (node : Nat → R) (h0 : node 0
     Bound Q msg S (recvs (nt L) (.recv (
         .mul (Lin.at' (env.length + nt L)) (entryForm L ((shape L).τb z) ((shape L).γ z) r env.length)
           (.check (red.plus (Lin.at' (env.length + nt L + 1)))
-            (partsProg L node ((shape L).τb z) r env.length (fun nb =>
+            (partsProg L node ((shape L).τb z) ((shape L).γ z) r env.length (fun nb =>
               recvs (2 * L.K) (
                 .check ((Lin.sum (fun k => Lin.at' (nb + 2 * k)) L.K).plus (Lin.at' (env.length + nt L)))
                   (.check ((Lin.sum (fun k => Lin.at' (nb + 2 * k + 1)) L.K).plus (Lin.at' 0))
@@ -1788,17 +1798,15 @@ theorem index_tail (h2 : Char2 R) (hS : S.Nodup) (node : Nat → R) (h0 : node 0
     have := val_last (env ++ ms) acc
     rwa [show (env ++ ms).length = env.length + nt L by simp [hmsl]] at this
   have hM : Val (env ++ ms ++ [acc]) (entryForm L ((shape L).τb z) ((shape L).γ z) r env.length)
-      (add (selSum L r (fun k => sumTo (fun c => CommRingOps.mul (((shape L).γ z).getD c zero)
-        ((env ++ ms ++ [acc]).getD (env.length + (k * L.nc + c)) zero)) L.nc) L.place)
+      (add (selSum L r (fun k => (env ++ ms ++ [acc]).getD (env.length + k) zero) L.place)
       (if L.indexed then CommRingOps.mul (((shape L).γ z).getD L.nc zero)
         (sumTo (fun b => CommRingOps.mul (eqTab ((shape L).τb z) b) (r.getD b zero)) L.w) else zero)) :=
-    (partsForm_val L ((shape L).γ z) r env.length (env ++ ms ++ [acc]) (by omega) L.place (place_keys L)).plus
+    (partsForm_val L r env.length (env ++ ms ++ [acc]) (by omega) L.place (place_keys L)).plus
       (Val.const (env ++ ms ++ [acc]) _)
   refine Bound.mul ?_
   rw [hacc.here, hM.here]
   refine Bound.check fun hc0 => ?_
-  generalize hMv : add (selSum L r (fun k => sumTo (fun c => CommRingOps.mul (((shape L).γ z).getD c zero)
-      ((env ++ ms ++ [acc]).getD (env.length + (k * L.nc + c)) zero)) L.nc) L.place)
+  generalize hMv : add (selSum L r (fun k => (env ++ ms ++ [acc]).getD (env.length + k) zero) L.place)
     (if L.indexed then CommRingOps.mul (((shape L).γ z).getD L.nc zero)
       (sumTo (fun b => CommRingOps.mul (eqTab ((shape L).τb z) b) (r.getD b zero)) L.w) else zero) = Mv at hc0 ⊢
   have hchk := ((((hred.ext ms).ext [acc]).ext [CommRingOps.mul acc Mv]).plus
@@ -1824,43 +1832,43 @@ theorem index_tail (h2 : Char2 R) (hS : S.Nodup) (node : Nat → R) (h0 : node 0
       (by simp [E4, hmsl] <;> omega) (by simp [E4] <;> omega) i' dr' (by rw [hgacc, hg0]; exact hb')
   have hany : ∀ (hb' : acc ≠ sumTo (fun k => (tabLink L W).Ak z r k) L.K ∨
       env.getD 0 zero ≠ sumTo (fun k => (tabLink L W).Rk z k) L.K ∨ ∃ k₀, k₀ < L.K ∧ (tabLink L W).Ok z r k₀ ≠ zero),
-      Bound Q msg S (partsProg L node ((shape L).τb z) r env.length cont L.parts.length E4.length) (i + nt L + 1)
+      Bound Q msg S (partsProg L node ((shape L).τb z) ((shape L).γ z) r env.length cont L.parts.length E4.length) (i + nt L + 1)
       dr E4 (partsN L L.parts.length + (2 + (rowsN L L.K 0 + shN (R := R) L)))
       (partsX L + (2 + (L.D * rowsN L L.K 0 + shX (R := R) L))) := fun hb' => by
-    have := partsProg_any L h2 node ((shape L).τb z) r env.length E4 (hsh hb') L.parts.length (i + nt L + 1) dr []
+    have := partsProg_any L h2 node ((shape L).τb z) ((shape L).γ z) r env.length E4 (hsh hb') L.parts.length (i + nt L + 1) dr []
       (by simp [E4, hmsl] <;> omega) (Nat.le_refl _)
     rw [List.append_nil] at this
     exact Bound.mono this (Nat.le_add_left _ _)
   rcases hbad with hb | hb | hb
-  · by_cases htrue : ∀ q, q < L.parts.length → ∀ c, c < L.nc →
-        (env ++ ms ++ [acc]).getD (env.length + (q * L.nc + c)) zero
-          = mle (tgtTab L.nv (L.part q).wk (L.part q).ap (r.take (L.part q).wk) (One.bits W))
-            (tgtZ (L.part q).wk (L.part q).ap ((shape L).τb z) c)
+  · by_cases htrue : ∀ q, q < L.parts.length →
+        (env ++ ms ++ [acc]).getD (env.length + q) zero
+          = sumTo (fun c => CommRingOps.mul (((shape L).γ z).getD c zero)
+              (mle (tgtTab L.nv (L.part q).wk (L.part q).ap (r.take (L.part q).wk) (One.bits W))
+                (tgtZ (L.part q).wk (L.part q).ap ((shape L).τb z) c))) L.nc
     · refine hany (Or.inl fun he => hb ?_)
       have hMv : Mv = mle ((tabLink L W).mTab z) r := by
         rw [← hMv, mle_mTab L W z r hz hr hev]
         congr 1
-        exact selSum_congr L r _ _ L.place fun k f hkf => sumTo_congr _ fun c hc => by
-          rw [htrue k (place_keys L k f hkf) c hc, part_truth L W hpv k (place_keys L k f hkf) _ r hτ hr c hc]
-          rfl
+        exact selSum_congr L r _ _ L.place fun k f hkf => by
+          rw [htrue k (place_keys L k f hkf)]
+          exact sumTo_congr _ fun c hc => by
+            rw [part_truth L W hpv k (place_keys L k f hkf) _ r hτ hr c hc]
+            rfl
       rw [(tabLink (R := R) L W).mle_aTab z r hr]
       show c' = CommRingOps.mul (sumTo (fun k => (tabLink L W).Ak z r k) L.K) _
       rw [← he, ← hMv]
       exact (eq_of_add_zero h2 hc0)
     · obtain ⟨q, hq⟩ := Classical.not_forall.mp htrue
-      obtain ⟨hq, hq'⟩ := Classical.not_imp.mp hq
-      obtain ⟨c, hc⟩ := Classical.not_forall.mp hq'
-      obtain ⟨hc, hne⟩ := Classical.not_imp.mp hc
+      obtain ⟨hq, hne⟩ := Classical.not_imp.mp hq
       have := partsProg_bad (Q := Q) (msg := msg) (cont := cont) (N := 2 + (rowsN L L.K 0 + shN (R := R) L)) L W h2 hS node
-        h0 h1 hnd hQ ((shape L).τb z) r hτ hr hpv env.length E4 L.parts.length (i + nt L + 1) dr []
-        (by simp [E4, hmsl] <;> omega) (Nat.le_refl _) q (by omega) hq ⟨c, hc, by
-          rw [show E4.getD (env.length + (q * L.nc + c)) zero = (env ++ ms ++ [acc]).getD (env.length + (q * L.nc + c)) zero by
-            have : (q + 1) * L.nc ≤ L.parts.length * L.nc := Nat.mul_le_mul_right _ hq
-            rw [Nat.succ_mul] at this
-            exact getD_append_lt' (by simp [hmsl]; unfold nt at *; omega)]
-          exact hne⟩
+        h0 h1 hnd hQ ((shape L).τb z) ((shape L).γ z) r hτ hr hpv env.length E4 L.parts.length (i + nt L + 1) dr []
+        (by simp [E4, hmsl] <;> omega) (Nat.le_refl _) q (by omega) hq (by
+          rw [show E4.getD (env.length + q) zero = (env ++ ms ++ [acc]).getD (env.length + q) zero from
+            getD_append_lt' (by simp [hmsl]; unfold nt at *; omega)]
+          exact hne)
       rw [List.append_nil] at this
       exact Bound.mono this (Nat.le_add_right _ _)
+
   · exact hany (Or.inr (Or.inl hb))
   · exact hany (Or.inr (Or.inr hb))
 
@@ -1961,7 +1969,7 @@ theorem n0_eq : L.N0 = (tabLink (R := R) L W).N0 := by
     simp [h1]
   unfold PLay.N0 PLink.N0 PLink.N1
   rw [hm, map_sum_eq, hr]
-  show _ = 6 + L.C + ((L.hosts.map (·.n)).sum + L.K) + L.K * L.d
+  show _ = 7 + ((L.hosts.map (·.n)).sum + L.K) + L.K * L.d
   simp [PLay.K, PLay.d]; omega
 
 /-- **The pointer link's bound.** If an enabled port `p₀` of lane `u₀` of host `k₀` of the committed
@@ -1981,11 +1989,11 @@ theorem pointer_bound (h2 : Char2 R) (hS : S.Nodup) (node : Nat → R) (h0 : nod
     Bound Q msg S (pointerProg L node) 0 [] [] (PLay.coins (R := R) L) (PLay.X (R := R) L) := by
   let TL := tabLink (R := R) L W
   have hN0 := n0_eq (R := R) L W
-  have htb := toTab_bij S (6 + L.C) L.d (L.hosts.map (·.n))
-  have hmapN : (6 + L.C) + ((L.hosts.map (·.n)).map fun n => n + 1 + L.d).sum = L.N0 := by
+  have htb := toTab_bij S 7 L.d (L.hosts.map (·.n))
+  have hmapN : 7 + ((L.hosts.map (·.n)).map fun n => n + 1 + L.d).sum = L.N0 := by
     simp [PLay.N0, List.map_map, Function.comp_def]
   rw [hmapN] at htb
-  have hzlen : ∀ zR ∈ tuples S L.N0, (toTab (6 + L.C) L.d (L.hosts.map (·.n)) zR).length = TL.N0 := fun zR h => by
+  have hzlen : ∀ zR ∈ tuples S L.N0, (toTab 7 L.d (L.hosts.map (·.n)) zR).length = TL.N0 := fun zR h => by
     rw [tuples_length S _ _ (htb.1 zR h), hN0]
   have hrowle := le_rowsN L k₀ L.K 0 (Nat.zero_le _) (by omega)
   have htail : ∀ (z r : List R), z.length = TL.N0 → r.length = L.w → ∀ (env : List R), 0 < env.length →
@@ -1995,7 +2003,7 @@ theorem pointer_bound (h2 : Char2 R) (hS : S.Nodup) (node : Nat → R) (h0 : nod
       Bound Q msg S (recvs (nt L) (.recv (
         .mul (Lin.at' (env.length + nt L)) (entryForm L ((shape L).τb z) ((shape L).γ z) r env.length)
           (.check (red.plus (Lin.at' (env.length + nt L + 1)))
-            (partsProg L node ((shape L).τb z) r env.length (fun nb =>
+            (partsProg L node ((shape L).τb z) ((shape L).γ z) r env.length (fun nb =>
               recvs (2 * L.K) (
                 .check ((Lin.sum (fun k => Lin.at' (nb + 2 * k)) L.K).plus (Lin.at' (env.length + nt L)))
                   (.check ((Lin.sum (fun k => Lin.at' (nb + 2 * k + 1)) L.K).plus (Lin.at' 0))
@@ -2030,7 +2038,7 @@ theorem pointer_bound (h2 : Char2 R) (hS : S.Nodup) (node : Nat → R) (h0 : nod
     have hEnc : TL.Encodes σ := fun k p u hk' hp' hu' => by
       rw [hσ k p u ⟨hk', hp', hu'⟩]
       exact Classical.choose_spec (hdec k p u hk' hp' hu')
-    have hrows := rows_lookup_rejects S hS TL.K TL.pv TL.m TL.P TL.C TL.en (TL.σr σ) TL.port TL.entry k₀ p₀ u₀ hk hp
+    have hrows := rows_lookup_rejects_pows S hS TL.K TL.pv TL.m TL.P TL.C TL.en (TL.σr σ) TL.port TL.entry k₀ p₀ u₀ hk hp
       (hv.fit k₀ hk) hu hen hlp (hle _) hwp (hwe _ (Classical.choose_spec (hdec k₀ p₀ u₀ hk hp hu)).1 |> fun h => by
         have : TL.σr σ k₀ p₀ u₀ = Classical.choose (hdec k₀ p₀ u₀ hk hp hu) := by
           show (if p₀ < (L.host k₀).P ∧ u₀ < 2 ^ (L.host k₀).m then σ k₀ p₀ u₀ else 0) = _
@@ -2043,18 +2051,18 @@ theorem pointer_bound (h2 : Char2 R) (hS : S.Nodup) (node : Nat → R) (h0 : nod
         rw [this]
         exact hbad _ hs.1 hs.2)
     let P0 : List R → Bool := fun z => decide (rowsDefect TL.K TL.pv TL.m TL.P TL.en (TL.σr σ) TL.port TL.entry
-      ((z.take (6 + TL.C)).take 6) ((z.take (6 + TL.C)).drop 6) ((z.drop (6 + TL.C)).take TL.rv.sum)
-      ((z.drop (6 + TL.C)).drop TL.rv.sum) = zero)
+      ((z.take 7).take 6) (pows ((z.take 7).getD 6 zero) TL.C) ((z.drop 7).take TL.rv.sum)
+      ((z.drop 7).drop TL.rv.sum) = zero)
     have hA1 := Dsig.Piop.PointerLink.count_take S TL.N1 (TL.K * TL.d) _ P0 hrows
-    have hA2 := count_toTab S hS (6 + L.C) L.d (L.hosts.map (·.n)) (fun z => P0 (z.take TL.N1))
+    have hA2 := count_toTab S hS 7 L.d (L.hosts.map (·.n)) (fun z => P0 (z.take TL.N1))
     rw [hmapN] at hA2
-    have hA : ((tuples S L.N0).filter fun zR => P0 ((toTab (6 + L.C) L.d (L.hosts.map (·.n)) zR).take TL.N1)).length
+    have hA : ((tuples S L.N0).filter fun zR => P0 ((toTab 7 L.d (L.hosts.map (·.n)) zR).take TL.N1)).length
         * S.length ≤ ((6 + L.C) + ((L.host k₀).pv + (L.host k₀).m + L.K)) * S.length ^ L.N0 := by
       rw [hA2, hN0]; exact hA1
     refine Bound.mono (Bound.coins (a := L.N0) (n := L.w + (partsN L L.parts.length + (2 + (rowsN L L.K 0 + shN (R := R) L))))
       (Y := L.w * 2 + (partsX L + (2 + (L.D * rowsN L L.K 0 + shX (R := R) L)))) _ hA fun zR hzR hAz => ?_) (by
         unfold PLay.X; simp only [PHost.n] at hrowle; omega)
-    let z := toTab (6 + L.C) L.d (L.hosts.map (·.n)) zR
+    let z := toTab 7 L.d (L.hosts.map (·.n)) zR
     have hz : z.length = TL.N0 := hzlen zR hzR
     have hdef : sub (sumTo (fun j => CommRingOps.mul (TL.aTab z j) (TL.mTab z j)) (2 ^ TL.w)) (sumTo (fun k => TL.Rk z k) TL.K)
         ≠ zero := by
@@ -2092,16 +2100,16 @@ theorem pointer_bound (h2 : Char2 R) (hS : S.Nodup) (node : Nat → R) (h0 : nod
     obtain ⟨i₁, hi₁⟩ := Classical.not_forall.mp h'
     obtain ⟨hi₁, hno⟩ := Classical.not_imp.mp hi₁
     have hOk := TL.Ok_rejects h2 S hS (tabLink_valid L W hv) k₁ i₁ p₁ u₁ hk₁ hi₁ hp₁ hu₁ hno
-    have hJ := count_joint S hS (6 + L.C) L.d (L.hosts.map (·.n)) L.w
+    have hJ := count_joint S hS 7 L.d (L.hosts.map (·.n)) L.w
       (fun v => decide (TL.Ok (v.drop L.w) (v.take L.w) k₁ = zero))
     rw [hmapN] at hJ
-    let E : List R → Bool := fun u => decide (TL.Ok (toTab (6 + L.C) L.d (L.hosts.map (·.n)) (u.take L.N0))
+    let E : List R → Bool := fun u => decide (TL.Ok (toTab 7 L.d (L.hosts.map (·.n)) (u.take L.N0))
       (u.drop L.N0) k₁ = zero)
     have hE : ((tuples S (L.N0 + L.w)).filter E).length * S.length
         ≤ (2 * L.wd i₁ + ((L.host k₁).n + L.d)) * S.length ^ (L.N0 + L.w) := by
       have hc : (tuples S (L.N0 + L.w)).filter E = (tuples S (L.N0 + L.w)).filter fun u =>
-          decide (TL.Ok ((u.drop L.N0 ++ toTab (6 + L.C) L.d (L.hosts.map (·.n)) (u.take L.N0)).drop L.w)
-            ((u.drop L.N0 ++ toTab (6 + L.C) L.d (L.hosts.map (·.n)) (u.take L.N0)).take L.w) k₁ = zero) :=
+          decide (TL.Ok ((u.drop L.N0 ++ toTab 7 L.d (L.hosts.map (·.n)) (u.take L.N0)).drop L.w)
+            ((u.drop L.N0 ++ toTab 7 L.d (L.hosts.map (·.n)) (u.take L.N0)).take L.w) k₁ = zero) :=
         List.filter_congr fun u hu => by
           have hl := tuples_length S L.w _ (take_drop_mem hu).2
           rw [List.drop_left' hl, List.take_left' hl]
@@ -2114,7 +2122,7 @@ theorem pointer_bound (h2 : Char2 R) (hS : S.Nodup) (node : Nat → R) (h0 : nod
         (Or.inr (Or.inr ⟨k₁, hk₁, fun h0 => by
           have hzl := tuples_length S L.N0 zR hzR
           have : E (zR ++ ρ) = true := by
-            show decide (TL.Ok (toTab (6 + L.C) L.d (L.hosts.map (·.n)) ((zR ++ ρ).take L.N0)) ((zR ++ ρ).drop L.N0) k₁ = zero) = true
+            show decide (TL.Ok (toTab 7 L.d (L.hosts.map (·.n)) ((zR ++ ρ).take L.N0)) ((zR ++ ρ).drop L.N0) k₁ = zero) = true
             rw [← hzl, List.take_left' rfl, List.drop_left' rfl]
             exact decide_eq_true h0
           rw [this] at hEz; exact absurd hEz (by decide)⟩))) ?_

@@ -905,14 +905,18 @@ impl Plan {
     }
 }
 
-/// The plans of `sum_p eq(r, p) sum_i beta^i eq(x, w_(p, i))` for the words `w` of the ports after each one's first `before`, and with one
-/// before them of `sum_p eq(r, p) eq(x, w_(p, 0))`: by way of cutting the words, the list, how many values it keeps, and its products.
+/// The plans of `sum_p eq(r, p) sum_i beta^i eq(x, w_(p, i))` for the words `w` of the ports after each one's first `before`, when there
+/// are any, and with one after it of `sum_p eq(r, p) eq(x, w_(p, 0))` when `before` is one: by way of cutting the words, the list, how
+/// many values it keeps, and its products.
 pub(super) fn plans(ports: &[&[u64]], before: usize, vars: u32, coordinates: u32) -> Vec<(Vec<u16>, u32, usize)> {
     let after: Vec<&[u64]> = ports.iter().map(|w| &w[before..]).collect();
     let of = |cut: Cut| {
         let mut plan = Plan::default();
-        let sums = plan.sums(&after, vars, cut);
-        let mut outs = vec![plan.chosen(sums, coordinates)];
+        let mut outs = Vec::new();
+        if after.iter().all(|w| !w.is_empty()) {
+            let sums = plan.sums(&after, vars, cut);
+            outs.push(plan.chosen(sums, coordinates));
+        }
         if before == 1 {
             let firsts = ports.iter().map(|w| plan.run(w[0] as u32, 1, vars, cut)).collect();
             outs.push(plan.chosen(firsts, coordinates));
@@ -928,7 +932,7 @@ fn batched(g: &mut Graph, span: &Span, v: &[Id], parts: &Parts<'_>) -> Made<Opti
     let ([before, ports, n, words @ ..], kind::RUNS) = (&span.params[..], span.kind) else { return Ok(None) };
     let args: Vec<Id> = span.args.iter().map(|x| v[*x as usize]).collect();
     let (before, ports, n) = (*before as usize, *ports as usize, *n as usize);
-    if args.len() < 14 + ports || words.len() != n * ports.max(1) || before > 1 || n <= before || args.iter().any(|x| matches!(g.get(*x), Node::Bit(..))) {
+    if args.len() < 14 + ports || words.len() != n * ports.max(1) || before > 1 || n < before || n == 0 || args.iter().any(|x| matches!(g.get(*x), Node::Bit(..))) {
         return Ok(None);
     }
     let (tau, rest) = args.split_at(6);
@@ -955,20 +959,25 @@ fn batched(g: &mut Graph, span: &Span, v: &[Id], parts: &Parts<'_>) -> Made<Opti
     // The way of cutting the words that leaves the fewest products.
     let plans = plans(&words.chunks(n).collect::<Vec<_>>(), before, vars, point.len() as u32);
     let (list, work, _) = plans.into_iter().min_by_key(|(list, _, products)| (*products, list.len())).ok_or("no way to cut")?;
-    let outs = 1 + before as u32;
+    // The words after each port's first, when a port has any: the claim on the enable words alone has none.
+    let rest = n > before;
+    let outs = u32::from(rest) + before as u32;
     let kind = Kind::Runs { list: parts.list(list)?, vars, outs, work };
     let sums = g.put(Node::Loop(Box::new(Loop { kind, args: [x, &point, beta].concat(), at: (0, 0) })));
     // `eq` of the low six coordinates: at `tau`, by one more power for the words after the first, and at zero for that.
-    let at: Vec<Id> = low.iter().zip(tau).map(|(x, t)| g.sum(ONE, [(*x, ONE), (*t, ONE)])).collect();
-    let mut value = g.put(Node::Out(sums, 0));
-    value = g.prod(at.into_iter().chain([value]).chain(beta.iter().copied().take(before)));
+    let mut value = None;
+    if rest {
+        let at: Vec<Id> = low.iter().zip(tau).map(|(x, t)| g.sum(ONE, [(*x, ONE), (*t, ONE)])).collect();
+        let sum = g.put(Node::Out(sums, 0));
+        value = Some(g.prod(at.into_iter().chain([sum]).chain(beta.iter().copied().take(before))));
+    }
     if before == 1 {
         let zero: Vec<Id> = low.iter().map(|x| g.sum(ONE, [(*x, ONE)])).collect();
-        let first = g.put(Node::Out(sums, 1));
+        let first = g.put(Node::Out(sums, u32::from(rest)));
         let first = g.prod(zero.into_iter().chain([first]));
-        value = g.add(value, first);
+        value = Some(value.map_or(first, |v| g.add(v, first)));
     }
-    Ok(Some(value))
+    Ok(value)
 }
 
 /// The structured operation of `span`, a value of the graph, if the machine runs its kind.

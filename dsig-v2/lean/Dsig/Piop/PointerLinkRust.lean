@@ -11,7 +11,7 @@ or `ONE`, indices as the Rust slices them) and is proved equal to the model form
 | `compress(eq_b, x)` | `compressRs` | `compress τ_b x = x̃(τ_b)` |
 | `mirror_pi(x)` | `mirrorPiRs` | `piW x = Π x_h (1 - x_h)` |
 | `entry_eval` (index part) | `idxEvalRs` | `Σ_{b<w} eq(τ_b, b) r_b`, the extension of `j ↦ compress τ_b j` at `r` |
-| `entry_eval` | `entryEvalRs` | `linComb` of `t_vals ++ [idx]` with `γ` |
+| `entry_eval` | `entryEvalRs` | `Σ_k sel_k t_k (+ γ_C idx)`: one value `t_k` a part |
 | `row_summand` (one row: a port of a lane) | `rowSummandRs` | `rowSummandModel` |
 | `row_target` | `rowTargetRs` | `rowTargetModel` |
 
@@ -83,20 +83,19 @@ def idxEvalAux (eqB : Nat → R) : Nat → R → List R → R
 
 def idxEvalRs (eqB : Nat → R) (r : List R) : R := idxEvalAux eqB 0 zero r
 
-/-- `entry_eval`: `t_vals.zip(gamma).fold(ZERO, |acc, (t, g)| acc ^ (g * t))`, then
-`^= gamma[C] * idx` if indexed. -/
-def entryEvalRs (eqB : Nat → R) (gamma tVals r : List R) (indexed : Bool) : R :=
-  let m := (tVals.zip gamma).foldl (fun acc tg => add acc (mul tg.2 tg.1)) zero
-  if indexed then add m (mul (gamma.getD tVals.length zero) (idxEvalRs eqB r)) else m
+/-- `entry_eval`: `t_vals.zip(sel).fold(ZERO, |acc, (t, s)| acc ^ (s * t))`, one value and one
+selector a part, then `^= gamma[C] * idx` if indexed (`C` columns). -/
+def entryEvalRs (eqB : Nat → R) (gamma : List R) (C : Nat) (sels tVals r : List R) (indexed : Bool) : R :=
+  let m := (tVals.zip sels).foldl (fun acc ts => add acc (mul ts.2 ts.1)) zero
+  if indexed then add m (mul (gamma.getD C zero) (idxEvalRs eqB r)) else m
 
-/-- `row_summand(v)` of one row of a host with `nc` coordinates and `d` chunks:
-`v = [en] ++ coords[nc] ++ chunk[d] ++ mirror[d]`, `mu` the host's weight. -/
-def rowSummandRs (nc d : Nat) (mu : R) (alpha gamma : List R) (lam lam2 : R) (v : List R) : R :=
-  let coords := (v.drop 1).take nc
-  let chunk := (v.drop (1 + nc)).take d
-  let mirror := v.drop (1 + nc + d)
+/-- `row_summand(v)` of one row of a host with `d` chunks:
+`v = [en, val] ++ chunk[d] ++ mirror[d]`, `val` the compressed coordinates, `mu` the host's weight. -/
+def rowSummandRs (d : Nat) (mu : R) (alpha : List R) (lam lam2 : R) (v : List R) : R :=
+  let val := v.getD 1 zero
+  let chunk := (v.drop 2).take d
+  let mirror := v.drop (2 + d)
   let prod := (List.range d).foldl (fun acc i => mul acc (chunk.getD i zero)) one
-  let val := (coords.zip gamma).foldl (fun acc xg => add acc (mul xg.2 xg.1)) zero
   let oh := (List.range d).foldl (fun acc i => add acc
     (mul (mul (alpha.getD i zero) (chunk.getD i zero)) (mirror.getD i zero))) zero
   add (mul (mul mu (v.getD 0 zero)) (add prod (mul lam2 val))) (mul lam oh)
@@ -228,19 +227,26 @@ theorem idxEvalRs_eq (τb : List R) (hτ : τb.length = 6) (r : List R) (hr : r.
     rw [LawfulCommRing.mul_zero, add_zero]
 
 omit h2 in
-/-- **`entry_eval` is the compressed entry at `r`**: `Σ_c γ_c t_c (+ γ_C idx)` as a `linComb`. -/
-theorem entryEvalRs_eq (eqB : Nat → R) (gamma tVals r : List R) (indexed : Bool)
-    (hγ : gamma.length = tVals.length + (if indexed then 1 else 0)) :
-    entryEvalRs eqB gamma tVals r indexed
-      = linComb zero (tVals ++ (if indexed then [idxEvalRs eqB r] else [])) gamma := by
+/-- **`entry_eval` is the compressed entry at `r`**: the parts' values by their selectors as a
+`linComb`, and `γ_C idx` for an indexed target. -/
+theorem entryEvalRs_eq (eqB : Nat → R) (gamma : List R) (C : Nat) (sels tVals r : List R) (indexed : Bool)
+    (hs : tVals.length = sels.length) :
+    entryEvalRs eqB gamma C sels tVals r indexed
+      = add (linComb zero tVals sels) (if indexed then mul (gamma.getD C zero) (idxEvalRs eqB r) else zero) := by
   unfold entryEvalRs
-  cases indexed with
-  | false =>
-    simp only [Bool.false_eq_true, ↓reduceIte, List.append_nil] at hγ ⊢
-    exact foldl_zip_lin tVals gamma zero (by omega)
-  | true =>
-    simp only [↓reduceIte] at hγ ⊢
-    rw [foldl_zip_lin tVals gamma zero (by omega), linComb_snoc _ tVals gamma zero (by omega)]
+  simp only [foldl_zip_lin tVals sels zero (by omega)]
+  cases indexed
+  · exact (add_zero _).symm
+  · rfl
+
+omit h2 in
+/-- For one part, `entry_eval` is the model's `sel · t + γ_C idx`. -/
+theorem entryEvalRs_one (eqB : Nat → R) (gamma : List R) (C : Nat) (sel t : R) (r : List R) :
+    entryEvalRs eqB gamma C [sel] [t] r true = add (mul sel t) (mul (gamma.getD C zero) (idxEvalRs eqB r)) := by
+  rw [entryEvalRs_eq eqB gamma C [sel] [t] r true rfl]
+  show add (add zero (mul sel t)) _ = _
+  rw [zero_add]
+  rfl
 
 end Rust
 
@@ -269,30 +275,28 @@ theorem foldl_pair (step : R × R → Nat → R × R) (F G : Nat → R)
     rw [add_assoc, add_assoc]
 
 /-- **`row_summand` is the model summand**, with the row's values read from `v` at the Rust's
-offsets: `en = v[0]`, the `nc` coordinates at `1`, chunk `i` at `1 + nc + i` and its mirror form
-`d` further; `V = Σ_c γ_c coord_c`. -/
-theorem rowSummandRs_eq (nc d : Nat) (mu : R) (alpha gamma : List R) (lam lam2 : R) (v : List R)
-    (hγ : nc ≤ gamma.length) :
-    rowSummandRs nc d mu alpha gamma lam lam2 v
+offsets: `en = v[0]`, the compressed coordinates `V = v[1]`, chunk `i` at `2 + i` and its mirror
+form `d` further. -/
+theorem rowSummandRs_eq (d : Nat) (mu : R) (alpha : List R) (lam lam2 : R) (v : List R) :
+    rowSummandRs d mu alpha lam lam2 v
       = rowSummandModel d mu (v.getD 0 zero)
-          (linComb zero ((v.drop 1).take nc) gamma)
-          (prodTo (fun i => v.getD (1 + nc + i) zero) d)
+          (v.getD 1 zero)
+          (prodTo (fun i => v.getD (2 + i) zero) d)
           (fun i => alpha.getD i zero)
-          (fun i => v.getD (1 + nc + i) zero)
-          (fun i => v.getD (1 + nc + d + i) zero) lam lam2 := by
-  have hc : ∀ i, i < d → ((v.drop (1 + nc)).take d).getD i zero = v.getD (1 + nc + i) zero :=
+          (fun i => v.getD (2 + i) zero)
+          (fun i => v.getD (2 + d + i) zero) lam lam2 := by
+  have hc : ∀ i, i < d → ((v.drop (2)).take d).getD i zero = v.getD (2 + i) zero :=
     fun i hi => by rw [getD_take' _ _ _ _ hi, getD_drop']
-  have hp : prodTo (fun i => ((v.drop (1 + nc)).take d).getD i zero) d
-      = prodTo (fun i => v.getD (1 + nc + i) zero) d := prodTo_congr d hc
-  have ho : sumTo (fun i => mul (mul (alpha.getD i zero) (((v.drop (1 + nc)).take d).getD i zero))
-        ((v.drop (1 + nc + d)).getD i zero)) d
-      = sumTo (fun i => mul (mul (alpha.getD i zero) (v.getD (1 + nc + i) zero))
-        (v.getD (1 + nc + d + i) zero)) d :=
+  have hp : prodTo (fun i => ((v.drop (2)).take d).getD i zero) d
+      = prodTo (fun i => v.getD (2 + i) zero) d := prodTo_congr d hc
+  have ho : sumTo (fun i => mul (mul (alpha.getD i zero) (((v.drop (2)).take d).getD i zero))
+        ((v.drop (2 + d)).getD i zero)) d
+      = sumTo (fun i => mul (mul (alpha.getD i zero) (v.getD (2 + i) zero))
+        (v.getD (2 + d + i) zero)) d :=
     sumTo_congr d (fun i hi => by rw [hc i hi, getD_drop'])
   unfold rowSummandRs rowSummandModel
   simp only []
-  rw [foldl_range_mul, one_mul, foldl_range_add, zero_add, foldl_zip_lin _ _ _ (by simp; omega),
-    hp, ho]
+  rw [foldl_range_mul, one_mul, foldl_range_add, zero_add, hp, ho]
 
 local instance addAssocR : Std.Associative (CommRingOps.add (R := R)) := ⟨LawfulCommRing.add_assoc⟩
 local instance addCommR : Std.Commutative (CommRingOps.add (R := R)) := ⟨LawfulCommRing.add_comm⟩

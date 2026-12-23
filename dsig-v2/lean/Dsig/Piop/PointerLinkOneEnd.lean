@@ -84,14 +84,14 @@ end Runs
 
 section Bridge
 
-variable {R : Type} [LawfulField R] [DecidableEq R] (L : Shape) (T : Tables) (node : Nat → R) (g : R)
+variable {R : Type} [LawfulField R] [DecidableEq R] (L : Shape) (T : Tables) (node : Nat → R) (g : R) (G : List R)
   (P : Prover R) (u : List R)
 
 theorem take_c1_take6 : (u.take L.c1).take 6 = u.take 6 := by
   have := c1_ge L; rw [List.take_take, Nat.min_eq_left (by omega)]
 
 theorem γU_take : γU L (u.take L.c1) = V.γ L u := by
-  have := c1_ge L; unfold γU V.γ; rw [seg_take' _ _ _ _ (by omega)]
+  have := c1_ge L; unfold γU V.γ; rw [getD_take' _ _ _ (by omega)]
 
 theorem τU_take : τU L (u.take L.c1) = V.τ L u := by
   have := c1_ge L; unfold τU V.τ; rw [seg_take' _ _ _ _ (by simp only [Shape.oτ]; omega)]
@@ -133,7 +133,7 @@ theorem lay (hu : u.length = L.N) :
 
 /-! ### The stages' runs -/
 
-theorem run_rv : (stRv L T g).run (fun p => enc P (u.take L.c1 ++ p)) (((), u.take L.c1), ((), u.take L.c1)) (seg u L.c1 0)
+theorem run_rv : (stRv L T g G).run (fun p => enc P (u.take L.c1 ++ p)) (((), u.take L.c1), ((), u.take L.c1)) (seg u L.c1 0)
     = some ((s2 L P u, V.rvM L P u), u.take L.c1) := by
   show rvF _ (enc P (u.take L.c1 ++ []) 0) = _
   rw [List.append_nil]
@@ -151,19 +151,19 @@ theorem run_idx (hI : V.ChkI L P node u) :
   rfl
 
 theorem mOf_s2 : mOf L (s2 L P u) (V.rI L u) (V.tv L P u) = V.mSent L P u := by
-  show add (mul (mle (ind 0) ((V.rI L u).drop L.wk)) (linComb zero (V.tv L P u) (γU L (u.take L.c1))))
+  show add (mul (mle (ind 0) ((V.rI L u).drop L.wk)) (V.tv L P u))
     (mul ((γU L (u.take L.c1)).getD L.C zero) (mle (compress ((u.take L.c1).take 6)) (V.rI L u))) = _
   rw [γU_take, take_c1_take6]
   rfl
 
-theorem run_tv (hT1 : (V.tv L P u).length = L.C) :
+theorem run_tv :
     (stTv L T g).run (fun p => enc P (u.take L.c2 ++ p))
       ((s2 L P u, V.rI L u, mul (V.acc L P u) (V.mSent L P u)), (u.take L.c1, V.rI L u)) (seg u L.c2 0)
       = some (s4 L P u) := by
   show tvF L _ (enc P (u.take L.c2 ++ []) 2) = _
   rw [List.append_nil]
   unfold tvF
-  refine (ite_eq_left ⟨rfl, rfl, hT1, ?_⟩).trans rfl
+  refine (ite_eq_left ⟨rfl, rfl, ?_⟩).trans rfl
   show mul (V.acc L P u) (V.mSent L P u) = mul (V.acc L P u) (mOf L (s2 L P u) (V.rI L u) (V.tv L P u))
   rw [mOf_s2]
 
@@ -179,14 +179,17 @@ theorem run_T (hT : V.ChkT L P node u) (hu : u.length = L.N) :
     funext pref
     show P.tb (u.take L.c2 ++ u.getD L.c2 zero :: pref) = _
     rw [take_cons_append u _ _ hlt]
-  have hrun := batchRed_run node 3 4 L.ft L.C (fun s : St R => s.tv) (LsT L) (fun s => mT L T s.r) (ok5 L T) finT
+  have hrun := batchRed_run node 3 4 L.ft 1 (fun s : St R => [s.tv]) (LsT L) (fun s => mT L T s.r) (ok5 L T) finT
     (fun p => enc P (u.take L.c2 ++ p)) (s4 L P u) (V.βt L u) (V.xt L u) (seg_length _ _ _ (by omega))
-    (mul (V.tbv L P u) (V.wT L u)) (by rw [hfun]; exact hT.2) (by
+    (mul (V.tbv L P u) (V.wT L u)) (by rw [hfun, rlc_single]; exact hT) (by
       rw [hv4]
       congr 1
-      show _ = Spine.rlc (V.βt L u) (((List.range L.C).map (fun c => eqTab (colPtOf L ((u.take L.c1).take 6) c))).map
-        (fun t => mle t (V.xt L u)))
-      rw [take_c1_take6, List.map_map]
+      show _ = Spine.rlc (V.βt L u) [mle (gamTab (γU L (u.take L.c1)) (colLs L ((u.take L.c1).take 6))) (V.xt L u)]
+      have hγ : (V.γ L u).length = L.K := length_pows _ _
+      rw [take_c1_take6, γU_take, rlc_single, mle_gamTab _ _ _ (by
+        simp only [colLs, List.length_map, List.length_range, hγ, Shape.K]; omega)]
+      unfold colLs
+      rw [List.map_map]
       rfl)
   refine hrun.trans ?_
   rw [hv4]
@@ -216,9 +219,9 @@ theorem run_row (hR : V.ChkR L P node u) :
   rfl
 
 theorem summOf_s8 : summOf L (s8 L P u) (V.vals L P u) = V.summ L P u := by
-  show rowSummandModel L.d (μU L (u.take L.c1)) _ (linComb zero _ (γU L (u.take L.c1))) _
+  show rowSummandModel L.d (μU L (u.take L.c1)) _ _ _
     (fun i => (αU L (u.take L.c1)).getD i zero) _ _ ((seg u L.c3 2).getD 0 zero) ((seg u L.c3 2).getD 1 zero) = _
-  rw [μU_take, γU_take, αU_take, seg_getD _ _ _ _ (by decide), seg_getD _ _ _ _ (by decide), Nat.add_zero]
+  rw [μU_take, αU_take, seg_getD _ _ _ _ (by decide), seg_getD _ _ _ _ (by decide), Nat.add_zero]
   rfl
 
 theorem run_val :
@@ -244,14 +247,17 @@ theorem run_H (hH : V.ChkH L P node u) (hu : u.length = L.N) :
     funext pref
     show P.hb (u.take L.c4 ++ u.getD L.c4 zero :: pref) = _
     rw [take_cons_append u _ _ hlt]
-  have hrun := batchRed_run node 8 9 L.st (1 + L.K) (vsH L) (LsH L) (fun s => hF L T (s.pt.drop L.pv)) (ok11 L T) finH
+  have hrun := batchRed_run node 8 9 L.st 2 vsH (LsH L) (fun s => hF L T (s.pt.drop L.pv)) (ok11 L T) finH
     (fun p => enc P (u.take L.c4 ++ p)) (s10 L P u) (V.βh L u) (V.xh L u) (seg_length _ _ _ (by omega))
     (mul (V.hbv L P u) (V.wH L u)) (by rw [hfun]; exact hH) (by
       rw [hv9]
       congr 1
-      show _ = Spine.rlc (V.βh L u) (((List.range (1 + L.K)).map
-        (fun col => gT L ((u.take L.c1).take 6) ((V.rpt L u).take L.pv) col)).map (fun t => mle t (V.xh L u)))
-      rw [take_c1_take6, List.map_map]
+      show _ = Spine.rlc (V.βh L u) [mle (gT L ((u.take L.c1).take 6) ((V.rpt L u).take L.pv) 0) (V.xh L u),
+        mle (gamTab (γU L (u.take L.c1)) (coLs L ((u.take L.c1).take 6) ((V.rpt L u).take L.pv))) (V.xh L u)]
+      have hγ : (V.γ L u).length = L.K := length_pows _ _
+      rw [take_c1_take6, γU_take, mle_gamTab _ _ _ (by simp only [coLs, List.length_map, List.length_range, hγ]; omega)]
+      unfold coLs
+      rw [List.map_map]
       rfl)
   refine hrun.trans ?_
   rw [hv9]
@@ -283,7 +289,7 @@ theorem run_P (hP : V.ChkP L P node u) (hu : u.length = L.N) :
   rfl
 
 /-- The final state's claim holds when the verifier's three claims do. -/
-theorem final_ok (hv : L.Valid) (hu : u.length = L.N) (hT1 : (V.tv L P u).length = L.C) (hcl : V.ClaimsHold L T P u) :
+theorem final_ok (hv : L.Valid) (hu : u.length = L.N) (hcl : V.ClaimsHold L T P u) :
     finalOut L T (s12 L P u) = true := by
   obtain ⟨e2, e3, e4, e5, eN⟩ := lay L u hu
   have := c1_ge L
@@ -296,7 +302,7 @@ theorem final_ok (hv : L.Valid) (hu : u.length = L.N) (hT1 : (V.tv L P u).length
   have hpt : (V.rpt L u).length = L.n := seg_length _ _ _ (by omega)
   obtain ⟨hcT, hcH, hcP⟩ := hcl
   simp only [finalOut, ok12, ok9, ok7, okT, okH, okP, Bool.and_eq_true, decide_eq_true_eq]
-  refine ⟨⟨⟨⟨⟨⟨⟨by simp [s12, s11, s10, s8, s6, s5, s4, s2]; omega, hr⟩, hT1⟩, ?_, hxt⟩, seg_length _ _ _ (by omega)⟩, hpt⟩,
+  refine ⟨⟨⟨⟨⟨⟨by simp [s12, s11, s10, s8, s6, s5, s4, s2]; omega, hr⟩, ?_, hxt⟩, seg_length _ _ _ (by omega)⟩, hpt⟩,
     ?_, hxh⟩, ?_, hxp⟩
   · show V.tbv L P u = mle (mT L T (V.rI L u)) (V.xt L u)
     rw [mle_mT L T _ _ (by omega) (by unfold Shape.ft at hxt; omega)]
@@ -312,12 +318,12 @@ theorem final_ok (hv : L.Valid) (hu : u.length = L.N) (hT1 : (V.tv L P u).length
 with a true final claim. -/
 theorem chain_accepts (hv : L.Valid) (hu : u.length = L.N) (hacc : V.Accepts L P node u)
     (hcl : V.ClaimsHold L T P u) :
-    (chain L T node g).accepts (finalOut L T) (enc P) ((), ()) u = true := by
+    (chain L T node g G).accepts (finalOut L T) (enc P) ((), ()) u = true := by
   obtain ⟨hI, hT, hS, hR, hH, hP⟩ := hacc
   obtain ⟨e2, e3, e4, e5, eN⟩ := lay L u hu
-  have r2 := comp_run_take (stCoins L T g) (stRv L T g) (enc P) ((), ()) u L.c1 L.c1 rfl rfl _ _ rfl (run_rv L T g P u)
+  have r2 := comp_run_take (stCoins L T g G) (stRv L T g G) (enc P) ((), ()) u L.c1 L.c1 rfl rfl _ _ rfl (run_rv L T g G P u)
   have r3 := comp_run_take _ (stIdx L T node g) (enc P) ((), ()) u L.c1 L.c2 r2.1 rfl _ _ r2.2 (run_idx L T node g P u hI)
-  have r4 := comp_run_take _ (stTv L T g) (enc P) ((), ()) u L.c2 L.c2 r3.1 rfl _ _ r3.2 (run_tv L T g P u hT.1)
+  have r4 := comp_run_take _ (stTv L T g) (enc P) ((), ()) u L.c2 L.c2 r3.1 rfl _ _ r3.2 (run_tv L T g P u)
   have r5 := comp_run_take _ (stT L T node) (enc P) ((), ()) u L.c2 L.c3 r4.1 (by show L.c2 + (1 + L.ft + 0) = _; omega)
     _ _ r4.2 (run_T L T node P u hT hu)
   have r6 := comp_run_take _ (stSh (R := R) L T) (enc P) ((), ()) u L.c3 L.c3 r5.1 rfl _ _ r5.2 (run_sh L T P u hS)
@@ -331,13 +337,13 @@ theorem chain_accepts (hv : L.Valid) (hu : u.length = L.N) (hacc : V.Accepts L P
     _ _ r10.2 (run_H L T node P u hH hu)
   have r12 := comp_run_take _ (stP L T node) (enc P) ((), ()) u L.c5 L.N r11.1 (by show L.c5 + (1 + 6 + 0) = _; rfl)
     _ _ r11.2 (run_P L T node P u hP hu)
-  have hrun : (chain L T node g).run (enc P) ((), ()) u = some (s12 L P u) := by
+  have hrun : (chain L T node g G).run (enc P) ((), ()) u = some (s12 L P u) := by
     have := r12.2
     rw [List.take_of_length_le (by omega)] at this
     exact this
   unfold Red.accepts
   rw [hrun]
-  exact final_ok L T P u hv hu hT.1 hcl
+  exact final_ok L T P u hv hu hcl
 
 end Bridge
 
@@ -360,12 +366,22 @@ theorem pointer_link_sound (h2 : Char2 R) (L : Shape) (hL : L.Valid)
     (hg1 : g ≠ one) (P : Prover R) (hbad : ¬ Good L T) :
     ((tuples S L.N).filter (fun u => decide (V.Accepts L P node u ∧ V.ClaimsHold L T P u))).length * S.length
       ≤ errorNumerator L * S.length ^ L.N := by
-  have hc := Red.count (chain_sound L T node g h2 hL hT hg0 hg1 h0 h1 hnd) S hS (enc P) ((), ())
+  -- With fewer values than coordinates the bound is above every count.
+  by_cases hK : L.K ≤ S.length
+  case neg =>
+    have hle := Nat.le_trans (List.length_filter_le (fun u => decide (V.Accepts L P node u ∧ V.ClaimsHold L T P u))
+      (tuples S L.N)) (tuples_length_le S L.N)
+    have : S.length ≤ errorNumerator L := by unfold errorNumerator; unfold Shape.K at hK; omega
+    calc _ ≤ S.length ^ L.N * S.length := Nat.mul_le_mul_right _ hle
+      _ ≤ S.length ^ L.N * errorNumerator L := Nat.mul_le_mul_left _ this
+      _ = _ := Nat.mul_comm _ _
+  let G := zero :: one :: S
+  have hc := Red.count (chain_sound L T node g G (separates_of S hS L.K hK) h2 hL hT hg0 hg1 h0 h1 hnd) S hS (enc P) ((), ())
     (by simp only [hbad, decide_false])
   rw [chain_degSum, chain_N] at hc
   refine Nat.le_trans (Nat.mul_le_mul_right _ (length_filter_mono _ _ _ (fun u hu h => ?_))) hc
   obtain ⟨hacc, hcl⟩ := of_decide_eq_true h
-  exact chain_accepts L T node g P u hL (tuples_length S L.N u hu) hacc hcl
+  exact chain_accepts L T node g G P u hL (tuples_length S L.N u hu) hacc hcl
 
 end End
 

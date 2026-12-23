@@ -8,15 +8,16 @@ import Dsig.Tactics.StdAxioms
 The first stage of `Dsig.Piop.PointerLinkOneSound` tests two functions of the challenges on grids
 (`Dsig.Spine.IntMulSound.gridRed`), in the order `verify_in` draws them:
 
-* `FL`, the lookup defect `Σ_j a(j) M(j) - rv` over `τ_b, γ, τ, μ` (degree `1` in each), taken when
-  every port's chunks are one-hot (`AllOneHot`), on the grid `{0, 1}`;
+* `FL`, the lookup defect `Σ_j a(j) M(j) - rv` over `τ_b, γ, τ, μ` (degree `C` in the one coin whose
+  powers are `γ`, `1` in the others), taken when every port's chunks are one-hot (`AllOneHot`), on a
+  grid that holds `0, 1` and tells tuples of `K` values apart by their combination (`Separates`);
 * `FO`, the batched mirror defect `O(τ, α, r)` over the coins and the index point (degree `1` in
   `τ` and `α`, `2` in `r`), on the grid `{0, 1, g}`.
 
 `pd_FL`, `pd_FO`: their per-variable degrees. `bad_witness`: if the relation fails, one of them is
 nonzero at a point of its grid: a chunk that is not one-hot gives a point of `FO`
-(`PointerLink.mirror_witness`), and otherwise a misread port gives a Boolean point of `FL`
-(`PointerLinkSound.wordBits_differ`).
+(`PointerLink.mirror_witness`), and otherwise a misread port gives a point of `FL`, Boolean but for
+the coin of `γ` (`PointerLinkSound.wordBits_differ`, `PointerLinkPowers.exists_separating`).
 -/
 
 namespace Dsig.Piop.PointerLink
@@ -36,7 +37,7 @@ def AllOneHot : Prop :=
   ∀ x, x < 2 ^ L.n → x % 2 ^ L.pv < L.P → ∀ i, i < L.d → OneHot (chunkF (R := R) L T i x) (L.wd i)
 
 def τbU (u : List R) : List R := u.take 6
-def γU (u : List R) : List R := seg u 6 L.K
+def γU (u : List R) : List R := pows (u.getD 6 zero) L.K
 def τU (u : List R) : List R := seg u L.oτ L.n
 def μU (u : List R) : R := u.getD L.oμ zero
 def αU (u : List R) : List R := seg u L.oα L.d
@@ -53,8 +54,8 @@ noncomputable def FL (u : List R) : R :=
 /-- The batched mirror defect at the coins and the index point. -/
 def FO (u : List R) : R := Oof L T (τU L u) (αU L u) (rU L u)
 
-/-- `1` on `τ_b, γ, τ, μ`, `0` on `α` and after. -/
-def degL (i : Nat) : Nat := if i < L.oα then 1 else 0
+/-- `C` on the coin of `γ`, `1` on `τ_b, τ, μ`, `0` on `α` and after. -/
+def degL (i : Nat) : Nat := if i = 6 then L.C else if i < L.oα then 1 else 0
 
 /-- `1` on `τ` and `α`, `2` on the index point, `0` elsewhere. -/
 def degO (i : Nat) : Nat :=
@@ -149,19 +150,25 @@ theorem linComb_eq_sumTo' : ∀ (xs gs : List R) (a : R),
     simp only [List.getD_cons_zero, List.getD_cons_succ]
     rw [add_assoc]
 
-/-- A combination of functions of the challenges with the scalars a slice of the challenges. -/
-theorem pd_linComb_seg {β : Type} (l : List β) (F : β → List R → R) (dF : Nat → Nat)
-    (hF : ∀ b, b ∈ l → PolyDegs (F b) dF) (a K : Nat) (hl : l.length ≤ K) :
-    PolyDegs (fun u => linComb zero (l.map (fun b => F b u)) (seg u a K))
-      (fun i => (if a ≤ i ∧ i < a + K then 1 else 0) + dF i) := by
+/-- A power of a challenge. -/
+theorem pd_pows (a : Nat) : ∀ (K c : Nat), PolyDegs (fun u : List R => (pows (u.getD a zero) K).getD c zero)
+    (fun i => if i = a then c else 0)
+  | 0, _ => pd_const _ _
+  | _ + 1, 0 => pd_const _ _
+  | K + 1, c + 1 => pd_congr (fun u => (getD_pows_succ _ K c).symm)
+      (pd_mono (pd_mul (pd_coord a) (pd_pows a K c)) (fun i => by split <;> omega))
+
+/-- A combination of functions of the challenges by the powers of a challenge. -/
+theorem pd_linComb_pows {β : Type} (l : List β) (F : β → List R → R) (dF : Nat → Nat)
+    (hF : ∀ b, b ∈ l → PolyDegs (F b) dF) (a K : Nat) :
+    PolyDegs (fun u => linComb zero (l.map (fun b => F b u)) (pows (u.getD a zero) K))
+      (fun i => (if i = a then l.length - 1 else 0) + dF i) := by
   refine pd_congr (fun u => (linComb_eq_sumTo' _ _ _).symm) ?_
   refine pd_add (pd_const _ _) ?_
   simp only [List.length_map]
   refine pd_sumTo _ (fun c hc => ?_)
-  have hco : PolyDegs (fun u : List R => (seg u a K).getD c zero) (fun i => if a ≤ i ∧ i < a + K then 1 else 0) :=
-    pd_mono (pd_congr (fun u => (seg_getD u a K c (by omega)).symm) (pd_coord (a + c)))
-      (fun i => by (repeat' split) <;> omega)
-  refine pd_congr (fun u => ?_) (pd_mul hco (hF (l[c]'hc) (List.getElem_mem hc)))
+  refine pd_congr (fun u => ?_) (pd_mono (pd_mul (pd_pows a K c) (hF (l[c]'hc) (List.getElem_mem hc)))
+    (fun i => by split <;> omega))
   congr 1
   rw [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_eq_getElem hc]
   rfl
@@ -181,24 +188,28 @@ theorem entryTuple_length (j : Nat) : (entryTuple L T j).length = L.K := by
 
 theorem pd_mTab (j : Nat) :
     PolyDegs (fun u : List R => mTab L T (τbU u) (γU L u) j)
-      (fun i => (if 6 ≤ i ∧ i < 6 + L.K then 1 else 0) + if i < 6 then 1 else 0) :=
-  pd_congr (fun _ => rfl) (pd_linComb_seg (entryTuple L T j) (fun b u => compress (τbU u) b) _
-    (fun _ _ => pd_compress _) 6 L.K (Nat.le_of_eq (entryTuple_length L T j)))
+      (fun i => (if i = 6 then L.C else 0) + if i < 6 then 1 else 0) := by
+  have h := pd_linComb_pows (R := R) (entryTuple L T j) (fun b u => compress (τbU u) b) _ (fun _ _ => pd_compress _) 6 L.K
+  rw [entryTuple_length] at h
+  exact h
 
 theorem pd_vRow (x : Nat) :
     PolyDegs (fun u : List R => vRow L T (τbU u) (γU L u) x)
-      (fun i => (if 6 ≤ i ∧ i < 6 + L.K then 1 else 0) + if i < 6 then 1 else 0) := by
-  refine pd_congr (fun u => rfl) (pd_linComb_seg (List.range L.K) (fun c u => coRow L T (τbU u) c x) _
-    (fun c _ => ?_) 6 L.K (by simp))
-  unfold coRow portRows
-  by_cases hx : x % 2 ^ L.pv < L.P
-  · simp only [hx, ite_true]
-    exact pd_compress _
-  · simp only [hx, ite_false]
-    exact pd_const _ _
+      (fun i => (if i = 6 then L.C else 0) + if i < 6 then 1 else 0) := by
+  have hco : ∀ c, c ∈ List.range L.K → PolyDegs (fun u : List R => coRow L T (τbU u) c x) (fun i => if i < 6 then 1 else 0) := by
+    intro c _
+    unfold coRow portRows
+    by_cases hx : x % 2 ^ L.pv < L.P
+    · simp only [hx, ite_true]
+      exact pd_compress _
+    · simp only [hx, ite_false]
+      exact pd_const _ _
+  have h := pd_linComb_pows (List.range L.K) (fun c u => coRow L T (τbU u) c x) _ hco 6 L.K
+  rw [List.length_range] at h
+  exact h
 
 theorem pd_FL : PolyDegs (FL (R := R) L T) (degL L) := by
-  have e0 : L.oτ = 6 + L.K := rfl
+  have e0 : L.oτ = 7 := rfl
   have e1 : L.oμ = L.oτ + L.n := rfl
   have e2 : L.oα = L.oμ + 1 := rfl
   by_cases h : AllOneHot (R := R) L T
@@ -426,11 +437,26 @@ theorem fo_witness (h2 : Char2 R) (g : R) (hg0 : g ≠ zero) (hg1 : g ≠ one) (
     rw [hsl', hreal, one_mul]
     exact hsne
 
-/-- Every chunk one-hot and a misread port: a Boolean point where the lookup defect is the
-difference of one bit of one coordinate. -/
-theorem fl_witness (hv : L.Valid) (hT : ∀ q, T.tW q < 2 ^ 64 ∧ T.hW q < 2 ^ 64)
+/-- The grid of `FL`: it holds `0` and `1`, and two different lists of at most `K` values have
+different combinations by the powers of one of its points. -/
+structure Separates (G : List R) (K : Nat) : Prop where
+  zero_mem : zero ∈ G
+  one_mem : one ∈ G
+  sep : ∀ as bs : List R, as.length = bs.length → as.length ≤ K → as ≠ bs → ∃ s ∈ G, Spine.rlc s as ≠ Spine.rlc s bs
+
+/-- `K` distinct values, with `0` and `1`. -/
+theorem separates_of (S : List R) (hS : S.Nodup) (K : Nat) (h : K ≤ S.length) : Separates (zero :: one :: S) K where
+  zero_mem := by simp
+  one_mem := by simp
+  sep as bs hl hK hne := by
+    obtain ⟨s, hs, hr⟩ := exists_separating S hS as bs hl (Nat.le_trans hK h) hne
+    exact ⟨s, by simp [hs], hr⟩
+
+/-- Every chunk one-hot and a misread port: a point, Boolean but for the coin of `γ`, where the
+lookup defect is the difference of the two tuples' combinations of one bit a coordinate. -/
+theorem fl_witness (G : List R) (hG : Separates G L.K) (hv : L.Valid) (hT : ∀ q, T.tW q < 2 ^ 64 ∧ T.hW q < 2 ^ 64)
     (hall : AllOneHot (R := R) L T) (hbad : ¬ Good L T) :
-    ∃ c ∈ tuples [zero, one] L.c1, FL (R := R) L T c ≠ zero := by
+    ∃ c ∈ tuples G L.c1, FL (R := R) L T c ≠ zero := by
   apply Classical.byContradiction
   intro hno
   apply hbad
@@ -511,48 +537,49 @@ theorem fl_witness (hv : L.Valid) (hT : ∀ q, T.tW q < 2 ^ 64 ∧ T.hW q < 2 ^ 
       simp only [List.mem_append, List.mem_singleton, List.mem_map] at hy
       rcases hy with ⟨q, _, rfl⟩ | rfl <;> exact (hT _).2
     obtain ⟨b, hb, hbne⟩ := wordBits_differ (R := R) hE hPw hcne
-    -- the Boolean point
-    let γ : List R := (List.range L.K).map (fun c => (ind c0 c : R))
+    -- the point: `γ` the powers of a coin that tells the two tuples' bits `b` apart
     let τ : List R := bitsPt (p + 2 ^ L.pv * u) L.n
     let tb : List R := bitsPt b 6
-    have hγl : γ.length = L.K := by simp [γ]
     have hτl : τ.length = L.n := length_bitsPt _ _
     have htbl : tb.length = 6 := length_bitsPt _ _
-    have h0 : (zero : R) ∈ [zero, one] := by simp
-    have h1 : (one : R) ∈ [zero, one] := by simp
-    refine hno ⟨tb ++ γ ++ τ ++ [one] ++ List.replicate L.d zero, ?_, ?_⟩
+    have h0 := hG.zero_mem
+    have h1 := hG.one_mem
+    have hdiff : (entryTuple L T (combine L.ws σs)).map (compress tb) ≠ (portTuple L T p u).map (compress tb) := fun h => by
+      apply hbne
+      have := congrArg (·.getD c0 zero) h
+      rw [getD_map_lt _ _ c0 (by omega) zero 0, getD_map_lt _ _ c0 (by omega) zero 0, compress_bitsPt b _ hb,
+        compress_bitsPt b _ hb] at this
+      rw [this]
+      exact LawfulCommRing.sub_self _
+    obtain ⟨s, hs, hsne⟩ := hG.sep _ _ (by rw [List.length_map, List.length_map, hlenE, hlenP])
+      (by rw [List.length_map, hlenE]; exact Nat.le_refl _) hdiff
+    refine hno ⟨tb ++ [s] ++ τ ++ [one] ++ List.replicate L.d zero, ?_, ?_⟩
     · exact mem_tuples_append _ _ _ (replicate_mem_tuples _ zero h0 L.d) _ _
-        (mem_tuples_append _ [one] 1 (mem_tuples_of _ [one] (by simp)) _ _
+        (mem_tuples_append _ [one] 1 (mem_tuples_of _ [one] (by simpa using h1)) _ _
           (mem_tuples_append _ _ _ (bits_mem_tuples _ h0 h1 L.n _) _ _
-            (mem_tuples_append _ _ _ (bits_mem_tuples _ h0 h1 L.K (fun c => decide (c = c0))) _ _
+            (mem_tuples_append _ [s] 1 (mem_tuples_of _ [s] (by simpa using hs)) _ _
               (bits_mem_tuples _ h0 h1 6 _))))
-    · have hτb : τbU (tb ++ γ ++ τ ++ [one] ++ List.replicate L.d zero) = tb := by
+    · have hτb : τbU (tb ++ [s] ++ τ ++ [one] ++ List.replicate L.d zero) = tb := by
         unfold τbU
         simp only [List.append_assoc]
         exact List.take_left' htbl
-      have hγ : γU L (tb ++ γ ++ τ ++ [one] ++ List.replicate L.d zero) = γ := by
+      have hγ : γU L (tb ++ [s] ++ τ ++ [one] ++ List.replicate L.d zero) = pows s L.K := by
         unfold γU
-        rw [show tb ++ γ ++ τ ++ [one] ++ List.replicate L.d zero = tb ++ γ ++ (τ ++ [one] ++ List.replicate L.d zero) by
+        rw [show tb ++ [s] ++ τ ++ [one] ++ List.replicate L.d zero = tb ++ [s] ++ (τ ++ [one] ++ List.replicate L.d zero) by
           simp only [List.append_assoc]]
-        exact seg_mid _ _ _ _ _ htbl hγl
-      have hτ : τU L (tb ++ γ ++ τ ++ [one] ++ List.replicate L.d zero) = τ := by
+        rw [getD_mid _ _ _ htbl]
+      have hτ : τU L (tb ++ [s] ++ τ ++ [one] ++ List.replicate L.d zero) = τ := by
         unfold τU
-        rw [show tb ++ γ ++ τ ++ [one] ++ List.replicate L.d zero = (tb ++ γ) ++ τ ++ ([one] ++ List.replicate L.d zero) by
+        rw [show tb ++ [s] ++ τ ++ [one] ++ List.replicate L.d zero = (tb ++ [s]) ++ τ ++ ([one] ++ List.replicate L.d zero) by
           simp only [List.append_assoc]]
-        exact seg_mid _ _ _ _ _ (by simp [htbl, hγl]; rfl) hτl
-      have hμ : μU L (tb ++ γ ++ τ ++ [one] ++ List.replicate L.d zero) = one := by
+        exact seg_mid _ _ _ _ _ (by simp [htbl]; rfl) hτl
+      have hμ : μU L (tb ++ [s] ++ τ ++ [one] ++ List.replicate L.d zero) = one := by
         unfold μU
-        exact getD_mid _ _ _ (by simp [htbl, hγl, hτl]; have : L.oμ = 6 + L.K + L.n := rfl; omega) _
+        exact getD_mid _ _ _ (by simp [htbl, hτl]; have : L.oμ = 7 + L.n := rfl; omega) _
       have hen' : enRow (R := R) L T (p + 2 ^ L.pv * u) = one := by
         unfold enRow
         rw [portRows_at _ _ _ _ _ hp hP, hen]
         rfl
-      have hγg : ∀ c, c < L.K → γ.getD c zero = ind c0 c := fun c hc => getD_range_ind L.K c0 c hc
-      have hsum : ∀ (M : Nat → R), linComb zero ((List.range L.K).map M) γ = M c0 := fun M => by
-        rw [linComb_eq_sumTo', zero_add, List.length_map, List.length_range,
-          sumTo_single (k := c0) _ hc0 (fun c hc hne => by rw [hγg c hc, ind_ne hne]; exact LawfulCommRing.zero_mul _),
-          hγg c0 hc0, ind_self, one_mul, getD_map_lt _ _ c0 (by simpa using hc0) zero 0, getD_lt _ _ (by simpa using hc0),
-          List.getElem_range]
       have haTab : ∀ j, j < 2 ^ L.w → aTab L T τ one j = ind (combine L.ws σs) j := by
         intro j hj
         unfold aTab
@@ -560,49 +587,50 @@ theorem fl_witness (hv : L.Valid) (hT : ∀ q, T.tW q < 2 ^ 64 ∧ T.hW q < 2 ^ 
           rw [eqTab_bitsPt _ L.n x hx0 hx, ind_ne hne]; exact LawfulCommRing.zero_mul _),
           eqTab_bitsPt _ L.n _ hx0 hx0, ind_self, one_mul, one_mul, hen', one_mul]
         exact prodW_ind L.ws _ σs hσl (fun i hi => hσs i hi) j hj
-      have hRof : Rof L T tb γ τ one = vRow L T tb γ (p + 2 ^ L.pv * u) := by
+      have hRof : Rof L T tb (pows s L.K) τ one = vRow L T tb (pows s L.K) (p + 2 ^ L.pv * u) := by
         unfold Rof
         rw [sumTo_single (k := p + 2 ^ L.pv * u) _ hx0 (fun x hx hne => by
           rw [eqTab_bitsPt _ L.n x hx0 hx, ind_ne hne]; exact LawfulCommRing.zero_mul _),
           eqTab_bitsPt _ L.n _ hx0 hx0, ind_self, one_mul, one_mul, hen', one_mul]
-      have hM : mTab L T tb γ (combine L.ws σs) = wordBits ((entryTuple L T (combine L.ws σs)).getD c0 0) b := by
+      have hM : mTab L T tb (pows s L.K) (combine L.ws σs) = Spine.rlc s ((entryTuple L T (combine L.ws σs)).map (compress tb)) := by
         unfold mTab coord
-        have hl : ((entryTuple L T (combine L.ws σs)).map (compress tb)).length = L.K := by
-          rw [List.length_map, hlenE]
-        rw [linComb_eq_sumTo', zero_add, hl,
-          sumTo_single (k := c0) _ hc0 (fun c hc hne => by rw [hγg c hc, ind_ne hne]; exact LawfulCommRing.zero_mul _),
-          hγg c0 hc0, ind_self, one_mul, getD_map_lt _ _ c0 (by omega) zero 0]
-        exact compress_bitsPt b _ hb
-      have hV : vRow L T tb γ (p + 2 ^ L.pv * u) = wordBits ((portTuple L T p u).getD c0 0) b := by
+        exact linComb_pows s _ _ (by rw [List.length_map, hlenE]; exact Nat.le_refl _)
+      have hV : vRow L T tb (pows s L.K) (p + 2 ^ L.pv * u) = Spine.rlc s ((portTuple L T p u).map (compress tb)) := by
         unfold vRow
-        rw [hsum]
-        unfold coRow
-        rw [portRows_at _ _ _ _ _ hp hP, compress_bitsPt b _ hb]
+        rw [linComb_pows s _ _ (by simp)]
         congr 1
+        apply List.ext_getElem (by simp [hlenP])
+        intro c h1' h2'
+        have hc : c < L.K := by simpa using h1'
+        rw [List.getElem_map, List.getElem_map, List.getElem_range]
+        unfold coRow
+        rw [portRows_at _ _ _ _ _ hp hP]
+        congr 1
+        rw [← getD_lt _ 0 (by omega : c < (portTuple L T p u).length)]
         unfold portTuple Shape.colW
         rw [show (L.valW p).map (fun q => hostWord L T u q) ++ [hostWord L T u (L.addrW p)]
             = (L.valW p ++ [L.addrW p]).map (fun q => hostWord L T u q) by simp,
-          getD_map_lt _ _ c0 (by simp [hvl]; unfold Shape.K at hc0; omega) 0 0, List.cons_append,
-          Nat.add_comm 1 c0, List.getD_cons_succ]
+          getD_map_lt _ _ c (by simp [hvl]; unfold Shape.K at hc; omega) 0 0, List.cons_append,
+          Nat.add_comm 1 c, List.getD_cons_succ]
       unfold FL
       rw [ite_eq_left hall, hτb, hγ, hτ, hμ,
         sumTo_single (k := combine L.ws σs) _ hσ (fun j hj hne => by
           rw [haTab j hj, ind_ne hne]; exact LawfulCommRing.zero_mul _),
         haTab _ hσ, ind_self, one_mul, hRof, hM, hV]
-      exact hbne
+      exact fun h => hsne (eq_of_sub_eq_zero h)
 
 /-- **A false relation is a nonzero grid point.** -/
-theorem bad_witness (h2 : Char2 R) (hv : L.Valid) (hT : ∀ q, T.tW q < 2 ^ 64 ∧ T.hW q < 2 ^ 64)
+theorem bad_witness (G : List R) (hG : Separates G L.K) (h2 : Char2 R) (hv : L.Valid) (hT : ∀ q, T.tW q < 2 ^ 64 ∧ T.hW q < 2 ^ 64)
     (g : R) (hg0 : g ≠ zero) (hg1 : g ≠ one) (hbad : ¬ Good L T) :
-    (∃ c ∈ tuples [zero, one] L.c1, FL (R := R) L T c ≠ zero) ∨
+    (∃ c ∈ tuples G L.c1, FL (R := R) L T c ≠ zero) ∨
       (∃ c ∈ tuples [zero, one, g] (L.c1 + L.w), FO (R := R) L T c ≠ zero) := by
   by_cases hall : AllOneHot (R := R) L T
-  · exact Or.inl (fl_witness L T hv hT hall hbad)
+  · exact Or.inl (fl_witness L T G hG hv hT hall hbad)
   · exact Or.inr (fo_witness L T h2 g hg0 hg1 hall)
 
 end Witness
 
-#assert_std_axioms pd_FL pd_FO bad_witness
+#assert_std_axioms pd_FL pd_FO separates_of bad_witness
 
 end One
 

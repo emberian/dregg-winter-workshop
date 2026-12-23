@@ -62,8 +62,8 @@ def wd (i : Nat) : Nat := L.ws.getD i 0
 def n (k : Nat) : Nat := L.pv k + L.m k
 /-- The row variables of every host. -/
 def rv : List Nat := rowVars L.K L.pv L.m
-/-- Coins of the lookup defect: `τ_b`, `γ`, the row points, the hosts' weights. -/
-def N1 : Nat := (6 + L.C) + (L.rv.sum + L.K)
+/-- Coins of the lookup defect: `τ_b`, the coin whose powers are `γ`, the row points, the hosts' weights. -/
+def N1 : Nat := 7 + (L.rv.sum + L.K)
 /-- Coins drawn at `bind`: those and `d` mirror weights a host. -/
 def N0 : Nat := L.N1 + L.K * L.d
 
@@ -73,10 +73,11 @@ structure Valid : Prop where
   chunks : 0 < L.d
 
 /-! The coins by name. -/
-def τb (z : List R) : List R := ((z.take L.N1).take (6 + L.C)).take 6
-def γ (z : List R) : List R := ((z.take L.N1).take (6 + L.C)).drop 6
-def τs (z : List R) : List R := ((z.take L.N1).drop (6 + L.C)).take L.rv.sum
-def μs (z : List R) : List R := ((z.take L.N1).drop (6 + L.C)).drop L.rv.sum
+def τb (z : List R) : List R := ((z.take L.N1).take 7).take 6
+/-- The coordinates' weights: the powers of one coin (`PointerLinkCo::bind`, `PointerLink.pows`). -/
+def γ [LawfulField R] (z : List R) : List R := pows (((z.take L.N1).take 7).getD 6 zero) L.C
+def τs (z : List R) : List R := ((z.take L.N1).drop 7).take L.rv.sum
+def μs (z : List R) : List R := ((z.take L.N1).drop 7).drop L.rv.sum
 def τ (z : List R) (k : Nat) : List R := hostPt L.rv k (L.τs z)
 def α (z : List R) (k : Nat) : List R := ((z.drop L.N1).drop (k * L.d)).take L.d
 /-- Chunk `i`'s slice of a point. -/
@@ -92,11 +93,7 @@ variable {R : Type} (L : PLink R) {z : List R}
 
 theorem len_rv : L.rv.length = L.K := by simp [rv, rowVars]
 
-theorem len_γ (hz : z.length = L.N0) : (L.γ z).length = L.C := by
-  have : L.N1 ≤ z.length := by rw [hz]; unfold N0; omega
-  unfold γ N1 at *
-  simp only [List.length_drop, List.length_take]
-  omega
+theorem len_γ [LawfulField R] (_ : z.length = L.N0) : (L.γ z).length = L.C := length_pows _ _
 
 theorem len_τb (hz : z.length = L.N0) : (L.τb z).length = 6 := by
   have : L.N1 ≤ z.length := by rw [hz]; unfold N0; omega
@@ -383,19 +380,23 @@ theorem row_gap (hL : L.Valid) (z r : List R) (hz : z.length = L.N0) (lam lam2 a
     = sub (add (add (L.Ak z r k) (mul lam2 (L.Rk z k))) (mul lam (L.Ok z r k))) (add acc (mul lam2 rv))
   field_alg
 
-/-- **What the row sum-check ends at**: `eq(τ_k, ρ)` times the summand of the columns' extensions. -/
+omit [DecidableEq R] in
+/-- The compressed coordinates' extension is the coordinates' extensions combined by `γ`. -/
+theorem mle_vR (z ρ : List R) (k : Nat) :
+    mle (L.vR z k) ρ = sumTo (fun c => mul ((L.γ z).getD c zero) (mle (L.coR z k c) ρ)) L.C := by
+  show mle (fun x => sumTo (fun c => mul ((L.γ z).getD c zero) (L.coR z k c x)) L.C) ρ = _
+  rw [mle_sumTo]
+  exact sumTo_congr _ (fun c _ => mle_scale _ _ _)
+
+/-- **What the row sum-check ends at**: `eq(τ_k, ρ)` times the summand of the columns' extensions, the coordinates
+compressed. -/
 theorem rowT_end (z r ρ : List R) (lam lam2 : R) (k : Nat) :
     evalMle (L.rowT z r lam lam2 k) ρ = mul (mle (eqTab (L.τ z k)) ρ)
-      (rowSummandModel L.d (L.μ z k) (mle (L.enR k) ρ)
-        (sumTo (fun c => mul ((L.γ z).getD c zero) (mle (L.coR z k c) ρ)) L.C)
+      (rowSummandModel L.d (L.μ z k) (mle (L.enR k) ρ) (mle (L.vR z k) ρ)
         ((List.range L.d).foldl (fun a i => mul a (mle (L.chE r k i) ρ)) one)
         (fun i => (L.α z k).getD i zero) (fun i => mle (L.chE r k i) ρ) (fun i => mle (L.miE r k i) ρ) lam lam2) := by
   unfold rowT
   rw [Shared.evalMle_eq, One.evalWith_rowTerms]
-  have hv : mle (L.vR z k) ρ = sumTo (fun c => mul ((L.γ z).getD c zero) (mle (L.coR z k c) ρ)) L.C := by
-    show mle (fun x => sumTo (fun c => mul ((L.γ z).getD c zero) (L.coR z k c x)) L.C) ρ = _
-    rw [mle_sumTo]
-    exact sumTo_congr _ (fun c _ => mle_scale _ _ _)
   have hc : One.chProd (fun f => mle f.tab ρ) L.d (L.chE r k)
       = (List.range L.d).foldl (fun a i => mul a (mle (L.chE r k i) ρ)) one := by
     unfold One.chProd
@@ -403,7 +404,7 @@ theorem rowT_end (z r ρ : List R) (lam lam2 : R) (k : Nat) :
     rw [one_mul] at h1
     rw [h1]; rfl
   show mul (mle (eqTab (L.τ z k)) ρ) (rowSummandModel L.d (L.μ z k) (mle (L.enR k) ρ) (mle (L.vR z k) ρ) _ _ _ _ lam lam2) = _
-  rw [hv, hc]
+  rw [hc]
   rfl
 
 end Row
@@ -462,14 +463,14 @@ theorem Ok_rejects (h2 : Char2 R) (S : List R) (hS : S.Nodup) (hL : L.Valid) (k�
   -- the coins as: before the row point, the row point, between, the mirror weights, the rest
   obtain ⟨c, hc⟩ := offset_split L.rv k₀ (by rw [L.len_rv]; exact hk)
   rw [L.getD_rv hk] at hc
-  let a := (6 + L.C) + (L.rv.take k₀).sum
+  let a := 7 + (L.rv.take k₀).sum
   -- the first `N1` coins, then the weights
-  have hB1 : ((tuples S L.N1).filter fun z₁ => decide (f i₀ (hostPt L.rv k₀ ((z₁.drop (6 + L.C)).take L.rv.sum)) = zero)).length
+  have hB1 : ((tuples S L.N1).filter fun z₁ => decide (f i₀ (hostPt L.rv k₀ ((z₁.drop 7).take L.rv.sum)) = zero)).length
       * S.length ≤ L.n k₀ * S.length ^ L.N1 := by
     have h := count_slice S a (L.n k₀) (c + L.K) (L.n k₀) (fun t => decide (f i₀ t = zero))
       (mle_zero_count S hS _ _ ⟨x₀, hx, hne⟩)
     have he : a + (L.n k₀ + (c + L.K)) = L.N1 := by
-      unfold N1; show (6 + L.C) + (L.rv.take k₀).sum + _ = _; omega
+      unfold N1; show 7 + (L.rv.take k₀).sum + _ = _; omega
     rw [he] at h
     refine Nat.le_trans (Nat.le_of_eq ?_) h
     congr 2
@@ -482,9 +483,9 @@ theorem Ok_rejects (h2 : Char2 R) (S : List R) (hS : S.Nodup) (hL : L.Valid) (k�
     omega
   refine count_compose S L.N1 (L.K * L.d) _ _ _ _ hB1 (fun z₁ hz₁ hBz => ?_)
   have hl₁ := tuples_length S _ z₁ hz₁
-  have hne2 : f i₀ (hostPt L.rv k₀ ((z₁.drop (6 + L.C)).take L.rv.sum)) ≠ zero := fun h0 => by
+  have hne2 : f i₀ (hostPt L.rv k₀ ((z₁.drop 7).take L.rv.sum)) ≠ zero := fun h0 => by
     rw [decide_eq_true h0] at hBz; exact absurd hBz (by decide)
-  let vals : List R := (List.range L.d).map fun i => f i (hostPt L.rv k₀ ((z₁.drop (6 + L.C)).take L.rv.sum))
+  let vals : List R := (List.range L.d).map fun i => f i (hostPt L.rv k₀ ((z₁.drop 7).take L.rv.sum))
   have hlen : vals.length = L.d := by simp [vals]
   have hlin := lin_zero_count S hS vals ⟨_, List.mem_map.mpr ⟨i₀, List.mem_range.mpr hi, rfl⟩, hne2⟩
   rw [hlen] at hlin
@@ -510,7 +511,7 @@ end Mirror
 
 end PLink
 
-#assert_std_axioms PLink.mle_aTab PLink.prodW_ind PLink.index_defect PLink.row_gap PLink.rowT_end PLink.Ok_eq
+#assert_std_axioms PLink.mle_aTab PLink.prodW_ind PLink.index_defect PLink.row_gap PLink.mle_vR PLink.rowT_end PLink.Ok_eq
   PLink.Ok_rejects
 
 end PanZk.Zkvm.HiddenPointer

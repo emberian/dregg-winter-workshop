@@ -500,6 +500,63 @@ def lookupDefect (ms : List Nat) (host : Nat → Nat) (P : Nat) (en : Nat → Na
   sumTo (fun s => mul (μ.getD s zero) (mle (fun u => mul (en s u)
     (portDefect τb γ (entry (σ s u)) (port s u))) (hostPt ms (host s) τ))) P
 
+/-- The lookup link rejects, for any way of making `τ_b` and `γ` of `q` coins: if they hide the
+defect of the misread port on at most `B · |S|^(q-1)` of the `q` coins (`hA`), the lookup defect
+vanishes on at most `(B + m_k + P) · |S|^(n-1)` of the coins `(cz, τ_1 … τ_K, μ) ∈ S^n`,
+`n = q + Σ_k m_k + P`. -/
+theorem lookup_link_rejects_of (q B : Nat) (tb gm : List R → List R) (S : List R) (hS : S.Nodup) (ms : List Nat) (host : Nat → Nat)
+    (P : Nat) (en : Nat → Nat → R) (σ : Nat → Nat → Nat) (port : Nat → Nat → List Nat)
+    (entry : Nat → List Nat) (s₀ u₀ : Nat) (hs : s₀ < P) (hk : host s₀ < ms.length)
+    (hu : u₀ < 2 ^ ms.getD (host s₀) 0) (hen : en s₀ u₀ ≠ zero)
+    (hA : ((tuples S q).filter (fun cz => decide
+        (portDefect (tb cz) (gm cz) (entry (σ s₀ u₀)) (port s₀ u₀) = zero))).length * S.length ≤ B * S.length ^ q) :
+    ((tuples S (q + (ms.sum + P))).filter (fun z => decide
+        (lookupDefect ms host P en σ port entry (tb (z.take q)) (gm (z.take q))
+          ((z.drop q).take ms.sum) ((z.drop q).drop ms.sum) = zero))).length * S.length
+      ≤ (B + (ms.getD (host s₀) 0 + P)) * S.length ^ (q + (ms.sum + P)) := by
+  refine count_compose S q (ms.sum + P) B (ms.getD (host s₀) 0 + P) _ _ hA
+    (fun cz hcz hAcz => ?_)
+  have hlc := tuples_length S _ cz hcz
+  have hdne : portDefect (tb cz) (gm cz) (entry (σ s₀ u₀)) (port s₀ u₀) ≠ zero := fun h0 => by
+    rw [decide_eq_true h0] at hAcz; exact absurd hAcz (by decide)
+  have hc1 : (tuples S (ms.sum + P)).filter (fun s => decide (lookupDefect ms host P en σ port entry
+        (tb ((cz ++ s).take q)) (gm ((cz ++ s).take q))
+        (((cz ++ s).drop q).take ms.sum) (((cz ++ s).drop q).drop ms.sum) = zero))
+      = (tuples S (ms.sum + P)).filter (fun s => decide (lookupDefect ms host P en σ port entry
+        (tb cz) (gm cz) (s.take ms.sum) (s.drop ms.sum) = zero)) := by
+    apply List.filter_congr
+    intro s _
+    rw [← hlc, List.take_left, List.drop_left]
+  rw [hc1]
+  let tab : Nat → R := fun u => mul (en s₀ u) (portDefect (tb cz) (gm cz)
+    (entry (σ s₀ u)) (port s₀ u))
+  -- the row point of the bad port's host
+  have hA2 : ((tuples S ms.sum).filter (fun τ => decide (mle tab (hostPt ms (host s₀) τ) = zero))).length
+      * S.length ≤ ms.getD (host s₀) 0 * S.length ^ ms.sum := by
+    obtain ⟨c, hc⟩ := offset_split ms (host s₀) hk
+    rw [hc]
+    exact count_slice S _ _ c _ (fun x => decide (mle tab x = zero))
+      (mle_zero_count S hS tab _ ⟨u₀, hu, LawfulIntegralDomain.mul_ne_zero hen hdne⟩)
+  refine count_compose S ms.sum P (ms.getD (host s₀) 0) P _ _ hA2 (fun τ hτ hAτ => ?_)
+  have hlτ := tuples_length S _ τ hτ
+  have hne : mle tab (hostPt ms (host s₀) τ) ≠ zero := fun h0 => by
+    rw [decide_eq_true h0] at hAτ; exact absurd hAτ (by decide)
+  let f : Nat → R := fun s => mle (fun u => mul (en s u)
+    (portDefect (tb cz) (gm cz) (entry (σ s u)) (port s u))) (hostPt ms (host s) τ)
+  have hc2 : (tuples S P).filter (fun s => decide (lookupDefect ms host P en σ port entry
+        (tb cz) (gm cz) ((τ ++ s).take ms.sum) ((τ ++ s).drop ms.sum) = zero))
+      = (tuples S P).filter (fun μ => decide (linComb zero ((List.range P).map f) μ = zero)) := by
+    apply List.filter_congr
+    intro μ hμ
+    rw [← hlτ, List.take_left, List.drop_left, linComb_range f P μ (tuples_length S P μ hμ)]
+    rfl
+  rw [hc2]
+  have hlen : ((List.range P).map f).length = P := by simp
+  have hlin := lin_zero_count S hS ((List.range P).map f)
+    ⟨f s₀, List.mem_map.mpr ⟨s₀, List.mem_range.mpr hs, rfl⟩, hne⟩
+  rw [hlen] at hlin
+  exact hlin
+
 /-- **The lookup link rejects.** If an enabled port (`en ≠ 0`) of row `u₀` of slot `s₀` reads a
 tuple of `C` words different from the entry its pointer selects, the lookup defect vanishes on at
 most `(6 + C + m_k + P) · |S|^(n-1)` of the coins `(τ_b, γ, τ_1 … τ_K, μ) ∈ S^n`,
@@ -515,55 +572,9 @@ theorem lookup_link_rejects (S : List R) (hS : S.Nodup) (ms : List Nat) (host : 
         (lookupDefect ms host P en σ port entry ((z.take (6 + C)).take 6) ((z.take (6 + C)).drop 6)
           ((z.drop (6 + C)).take ms.sum) ((z.drop (6 + C)).drop ms.sum) = zero))).length * S.length
       ≤ ((6 + C) + (ms.getD (host s₀) 0 + P)) * S.length ^ ((6 + C) + (ms.sum + P)) := by
-  let e₀ := entry (σ s₀ u₀)
-  let p₀ := port s₀ u₀
-  have hA : ((tuples S (6 + C)).filter
-      (fun cz => decide (portDefect (cz.take 6) (cz.drop 6) e₀ p₀ = zero))).length * S.length
-      ≤ (6 + C) * S.length ^ (6 + C) := by
-    have := port_defect_rejects S hS e₀ p₀ (hle.trans hlp.symm) hwe hwp hbad
-    rwa [hlp] at this
-  refine count_compose S (6 + C) (ms.sum + P) (6 + C) (ms.getD (host s₀) 0 + P) _ _ hA
-    (fun cz hcz hAcz => ?_)
-  have hlc := tuples_length S _ cz hcz
-  have hdne : portDefect (cz.take 6) (cz.drop 6) e₀ p₀ ≠ zero := fun h0 => by
-    rw [decide_eq_true h0] at hAcz; exact absurd hAcz (by decide)
-  have hc1 : (tuples S (ms.sum + P)).filter (fun s => decide (lookupDefect ms host P en σ port entry
-        (((cz ++ s).take (6 + C)).take 6) (((cz ++ s).take (6 + C)).drop 6)
-        (((cz ++ s).drop (6 + C)).take ms.sum) (((cz ++ s).drop (6 + C)).drop ms.sum) = zero))
-      = (tuples S (ms.sum + P)).filter (fun s => decide (lookupDefect ms host P en σ port entry
-        (cz.take 6) (cz.drop 6) (s.take ms.sum) (s.drop ms.sum) = zero)) := by
-    apply List.filter_congr
-    intro s _
-    rw [← hlc, List.take_left, List.drop_left]
-  rw [hc1]
-  let tab : Nat → R := fun u => mul (en s₀ u) (portDefect (cz.take 6) (cz.drop 6)
-    (entry (σ s₀ u)) (port s₀ u))
-  -- the row point of the bad port's host
-  have hA2 : ((tuples S ms.sum).filter (fun τ => decide (mle tab (hostPt ms (host s₀) τ) = zero))).length
-      * S.length ≤ ms.getD (host s₀) 0 * S.length ^ ms.sum := by
-    obtain ⟨c, hc⟩ := offset_split ms (host s₀) hk
-    rw [hc]
-    exact count_slice S _ _ c _ (fun x => decide (mle tab x = zero))
-      (mle_zero_count S hS tab _ ⟨u₀, hu, LawfulIntegralDomain.mul_ne_zero hen hdne⟩)
-  refine count_compose S ms.sum P (ms.getD (host s₀) 0) P _ _ hA2 (fun τ hτ hAτ => ?_)
-  have hlτ := tuples_length S _ τ hτ
-  have hne : mle tab (hostPt ms (host s₀) τ) ≠ zero := fun h0 => by
-    rw [decide_eq_true h0] at hAτ; exact absurd hAτ (by decide)
-  let f : Nat → R := fun s => mle (fun u => mul (en s u)
-    (portDefect (cz.take 6) (cz.drop 6) (entry (σ s u)) (port s u))) (hostPt ms (host s) τ)
-  have hc2 : (tuples S P).filter (fun s => decide (lookupDefect ms host P en σ port entry
-        (cz.take 6) (cz.drop 6) ((τ ++ s).take ms.sum) ((τ ++ s).drop ms.sum) = zero))
-      = (tuples S P).filter (fun μ => decide (linComb zero ((List.range P).map f) μ = zero)) := by
-    apply List.filter_congr
-    intro μ hμ
-    rw [← hlτ, List.take_left, List.drop_left, linComb_range f P μ (tuples_length S P μ hμ)]
-    rfl
-  rw [hc2]
-  have hlen : ((List.range P).map f).length = P := by simp
-  have hlin := lin_zero_count S hS ((List.range P).map f)
-    ⟨f s₀, List.mem_map.mpr ⟨s₀, List.mem_range.mpr hs, rfl⟩, hne⟩
-  rw [hlen] at hlin
-  exact hlin
+  refine lookup_link_rejects_of (6 + C) (6 + C) (·.take 6) (·.drop 6) S hS ms host P en σ port entry s₀ u₀ hs hk hu hen ?_
+  have := port_defect_rejects S hS _ _ (hle.trans hlp.symm) hwe hwp hbad
+  rwa [hlp] at this
 
 end Lookup
 

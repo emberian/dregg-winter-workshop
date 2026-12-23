@@ -443,7 +443,7 @@ mod tests {
         spec.binext_regions.push(link.region(&layout).unwrap());
         spec.check_witness(&Bits { layout: &layout, words: &words }, &[]).unwrap();
         let mut bad = proof.clone();
-        bad.hosts[0].coords[0] += E::ONE;
+        bad.hosts[0].val += E::ONE;
         assert!(run(&bad).2.is_err());
         let mut bad = proof;
         bad.index_rounds[4][1] += E::ONE;

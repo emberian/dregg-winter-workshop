@@ -14,6 +14,8 @@ The end theorem is `PointerLinkOneEnd.pointer_link_sound`; this file proves:
   over the free variables with node-value rounds (`scRedNodes`), then the last value checked against
   `value · Σ_i β^i L_i~(x)` (`valueStep`). From claims `v_i = Σ_y L_i(y) m(y)` it reaches the claim
   `value = m~(x)`; `sum_wTab` and `mle_wTab` are the linearity it needs.
+* `sum_gamTab`, `mle_gamTab`: the same linearity for a combination of weights by given scalars
+  (`gamTab`): one claim whose weight is `Σ_c γ_c L_c` has the true value `Σ_c γ_c Σ_y L_c(y) m(y)`.
 * `rowSum_gap`: the row sum-check's true sum over the row terms (`rowT'`) less `row_target` is the
   row gap `(A + λ2 R + λ O) - (access + λ2 rv)` of `PointerLinkSound.lambda_separation`, with `A`,
   `R`, `O` the row side's true access value, `rv` and batched mirror defect (`PointerLinkRust.row_identity`,
@@ -65,6 +67,36 @@ theorem mle_wTab (β : R) (pt : List R) : ∀ Ls : List (Nat → R),
   | L :: Ls => by
     simp only [List.map_cons, rlc_cons]
     rw [show wTab β (L :: Ls) = fun y => add (L y) (mul β (wTab β Ls y)) from rfl, mle_add, mle_scale, mle_wTab β pt Ls]
+
+/-- `Σ_c γ_c L_c` as a table: the weight of a claim on a combination of columns. -/
+def gamTab (γ : List R) (Ls : List (Nat → R)) (y : Nat) : R := linComb zero (Ls.map (fun L => L y)) γ
+
+theorem sum_gamTab_from (m : Nat → R) (N : Nat) : ∀ (Ls : List (Nat → R)) (γ : List R) (a : Nat → R),
+    sumTo (fun y => mul (linComb (a y) (Ls.map (fun L => L y)) γ) (m y)) N
+      = linComb (sumTo (fun y => mul (a y) (m y)) N) (Ls.map (fun L => sumTo (fun y => mul (L y) (m y)) N)) γ
+  | [], _, _ => rfl
+  | _ :: _, [], _ => rfl
+  | L :: Ls, g :: γ, a => by
+    simp only [List.map_cons, linComb]
+    rw [sum_gamTab_from m N Ls γ (fun y => add (a y) (mul g (L y)))]
+    congr 1
+    rw [show (fun y => mul (add (a y) (mul g (L y))) (m y)) = fun y => add (mul (a y) (m y)) (mul g (mul (L y) (m y)))
+      from funext fun y => by rw [right_distrib, mul_assoc], sumTo_add, sumTo_mul_left]
+
+/-- **The true value of a claim on a combination of columns** is the combination of the columns' true values. -/
+theorem sum_gamTab (γ : List R) (m : Nat → R) (N : Nat) (Ls : List (Nat → R)) :
+    sumTo (fun y => mul (gamTab γ Ls y) (m y)) N = linComb zero (Ls.map (fun L => sumTo (fun y => mul (L y) (m y)) N)) γ := by
+  have h := sum_gamTab_from m N Ls γ (fun _ => zero)
+  rwa [sumTo_eq_zero N (fun _ _ => LawfulCommRing.zero_mul _)] at h
+
+theorem mle_gamTab (γ : List R) (Ls : List (Nat → R)) (pt : List R) (h : Ls.length ≤ γ.length) :
+    mle (gamTab γ Ls) pt = linComb zero (Ls.map (fun L => mle L pt)) γ := mle_linComb Ls γ pt h
+
+/-- One claim batches to itself. -/
+theorem rlc_single (β a : R) : Spine.rlc β [a] = a := by
+  rw [rlc_cons]
+  show add a (mul β zero) = a
+  rw [LawfulCommRing.mul_zero, add_zero]
 
 /-- Draw `β` and batch the claims `vs` (claimed `Σ_y L_i(y) m(y)`) into one sum-check claim. -/
 def betaRed {X : Type} (f M : Nat) (vs : X → List R) (Ls : X → List (Nat → R)) (m : X → Nat → R) (ok : X → Bool) :
@@ -258,7 +290,7 @@ theorem rowGap_grid (A Rt O acc rv : R) (h : gridLive (rowGap A Rt O acc rv) [ze
 
 end Row
 
-#assert_std_axioms batchRed_sound betaRed_sound rowSum_gap rowGap_grid chProd_tab
+#assert_std_axioms sum_gamTab mle_gamTab batchRed_sound betaRed_sound rowSum_gap rowGap_grid chProd_tab
 
 end One
 

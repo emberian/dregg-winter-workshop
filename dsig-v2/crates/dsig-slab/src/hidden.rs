@@ -735,15 +735,13 @@ impl<E: ChallengeField> ApprovedHidingPayload for crate::pointer_link::PointerLi
     fn payload_field_count(&self) -> Option<usize> {
         if self.target_batches.is_empty()
             || self.hosts.is_empty()
-            || self.t_vals.is_empty()
-            || !self.t_vals.len().is_multiple_of(self.target_batches.len())
+            || self.t_vals.len() != self.target_batches.len()
             || !self.index_rounds.iter().all(|r| r.len() == 2)
         {
             return None;
         }
         let d = self.hosts[0].chunk.len();
-        let nc = self.hosts[0].coords.len();
-        if d == 0 || nc == 0 {
+        if d == 0 {
             return None;
         }
         let row_deg = d.checked_add(2)?.max(3);
@@ -756,7 +754,6 @@ impl<E: ChallengeField> ApprovedHidingPayload for crate::pointer_link::PointerLi
         for h in &self.hosts {
             if h.chunk.len() != d
                 || h.mirror.len() != d
-                || h.coords.len() != nc
                 || !h.row_rounds.iter().all(|r| r.len() == row_deg)
             {
                 return None;
@@ -765,9 +762,8 @@ impl<E: ChallengeField> ApprovedHidingPayload for crate::pointer_link::PointerLi
             let hb = claim_batch_field_count(&h.host_batch)?;
             let pb = claim_batch_field_count(&h.ptr_batch)?;
             total = total
-                .checked_add(3)?
+                .checked_add(4)?
                 .checked_add(row_r)?
-                .checked_add(nc)?
                 .checked_add(d.checked_mul(2)?)?
                 .checked_add(hb)?
                 .checked_add(pb)?;

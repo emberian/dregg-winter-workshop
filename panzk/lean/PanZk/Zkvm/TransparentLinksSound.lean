@@ -421,7 +421,7 @@ def proverOf (S : Streams) (L : Link) (cur : Cursor) : One.Prover BinExt320 :=
   let Sh := shapeOf L
   let P := posL L cur
   let R := runL S L cur
-  { rv := fun _ => R.rv, idx := fun q => rndMsg (F := bin320) S (P.a0 + 5) 2 (q.length - Sh.c1), tvals := fun _ => R.tv,
+  { rv := fun _ => R.rv, idx := fun q => rndMsg (F := bin320) S (P.a0 + 5) 2 (q.length - Sh.c1), tval := fun _ => R.tv,
     access := fun _ => R.acc, tb := fun q => rndMsg (F := bin320) S P.a2 2 (q.length - (Sh.c2 + 1)), tbv := fun _ => R.tbv,
     shares := fun _ => (R.s0, R.s1), row := fun q => rndMsg (F := bin320) S P.a3 Sh.D (q.length - (Sh.c3 + 2)),
     vals := fun _ => R.vals, hb := fun q => rndMsg (F := bin320) S P.a4 2 (q.length - (Sh.c4 + 1)), hbv := fun _ => R.hbv,
@@ -468,13 +468,13 @@ variable {L : Link} {p : Part} {h : Host} (H : OneShape L p h) (S : Streams) (cu
 include H
 
 
-theorem c_eqs : (shapeOf L).c1 = 6 + L.coords + h.rowVars + 1 + L.widths.length ∧
+theorem c_eqs : (shapeOf L).c1 = 7 + h.rowVars + 1 + L.widths.length ∧
     (shapeOf L).c2 = (shapeOf L).c1 + L.entryVars ∧
     (shapeOf L).c3 = (shapeOf L).c1 + L.entryVars + 1 + (p.seg.vars - p.entryVars) ∧
     (shapeOf L).c4 = (shapeOf L).c3 + 2 + h.rowVars ∧ (shapeOf L).c5 = (shapeOf L).c4 + 1 + h.strideVars ∧
     (shapeOf L).N = (shapeOf L).c5 + 7 := by
   refine ⟨?_, ?_, ?_, ?_, ?_, rfl⟩
-  · show 6 + (shapeOf L).K + (shapeOf L).n + 1 + (shapeOf L).d = _; rw [sh_K H, sh_n H]; rfl
+  · show 7 + (shapeOf L).n + 1 + (shapeOf L).d = _; rw [sh_n H]; rfl
   · show (shapeOf L).c1 + (shapeOf L).w = _; rw [sh_w H]
   · show (shapeOf L).c1 + (shapeOf L).w + 1 + (shapeOf L).ft = _; rw [sh_w H, sh_ft H]
   · show (shapeOf L).c3 + 2 + (shapeOf L).n = _; rw [sh_n H]
@@ -508,34 +508,34 @@ theorem acc_tb : One.V.τb (chalOf S L cur) = (run S L p h (pos L p h cur.apos c
   rw [← List.map_take, List.take_range, Nat.min_eq_left (by omega)]
   exact List.map_congr_left fun j hj => by rw [coin_lo H S cur j (by simp at hj; omega), Nat.zero_add]
 
-theorem acc_ga : One.V.γ (shapeOf L) (chalOf S L cur) = (run S L p h (pos L p h cur.apos cur.sblocks)).ga := by
+theorem acc_ga : One.V.γ (shapeOf L) (chalOf S L cur) =
+    pows (run S L p h (pos L p h cur.apos cur.sblocks)).ga L.coords := by
   have := c_eqs H
   unfold One.V.γ chalOf
-  rw [seg_map _ _ _ _ (by rw [sh_K H]; omega), sh_K H]
-  exact List.map_congr_left fun j hj => by rw [coin_lo H S cur _ (by simp at hj; omega)]; rfl
+  rw [getD_map _ _ _ _ (by omega), coin_lo H S cur _ (by omega), sh_K H]; rfl
 
 theorem acc_tau : One.V.τ (shapeOf L) (chalOf S L cur) = (run S L p h (pos L p h cur.apos cur.sblocks)).tau := by
   have := c_eqs H
   unfold One.V.τ chalOf
-  rw [seg_map _ _ _ _ (by rw [One.Shape.oτ, sh_K H, sh_n H]; omega), sh_n H]
+  rw [seg_map _ _ _ _ (by rw [One.Shape.oτ, sh_n H]; omega), sh_n H]
   exact List.map_congr_left fun j hj => by
-    rw [coin_lo H S cur _ (by rw [One.Shape.oτ, sh_K H]; simp at hj; omega), One.Shape.oτ, sh_K H]; rfl
+    rw [coin_lo H S cur _ (by rw [One.Shape.oτ]; simp at hj; omega), One.Shape.oτ]; rfl
 
 theorem acc_mu : One.V.μ (shapeOf L) (chalOf S L cur) = (run S L p h (pos L p h cur.apos cur.sblocks)).mu := by
   have := c_eqs H
   unfold One.V.μ chalOf
-  rw [getD_map _ _ _ _ (by rw [One.Shape.oμ, One.Shape.oτ, sh_K H, sh_n H]; omega),
-    coin_lo H S cur _ (by rw [One.Shape.oμ, One.Shape.oτ, sh_K H, sh_n H]; omega), One.Shape.oμ, One.Shape.oτ,
-    sh_K H, sh_n H]; rfl
+  rw [getD_map _ _ _ _ (by rw [One.Shape.oμ, One.Shape.oτ, sh_n H]; omega),
+    coin_lo H S cur _ (by rw [One.Shape.oμ, One.Shape.oτ, sh_n H]; omega), One.Shape.oμ, One.Shape.oτ,
+    sh_n H]; rfl
 
 theorem acc_al : One.V.α (shapeOf L) (chalOf S L cur) = (run S L p h (pos L p h cur.apos cur.sblocks)).al := by
   have := c_eqs H
   unfold One.V.α chalOf
   have hd : (shapeOf L).d = L.widths.length := rfl
-  rw [seg_map _ _ _ _ (by rw [One.Shape.oα, One.Shape.oμ, One.Shape.oτ, sh_K H, sh_n H, hd]; omega), hd]
+  rw [seg_map _ _ _ _ (by rw [One.Shape.oα, One.Shape.oμ, One.Shape.oτ, sh_n H, hd]; omega), hd]
   exact List.map_congr_left fun j hj => by
-    rw [coin_lo H S cur _ (by rw [One.Shape.oα, One.Shape.oμ, One.Shape.oτ, sh_K H, sh_n H]; simp at hj; omega),
-      One.Shape.oα, One.Shape.oμ, One.Shape.oτ, sh_K H, sh_n H]; rfl
+    rw [coin_lo H S cur _ (by rw [One.Shape.oα, One.Shape.oμ, One.Shape.oτ, sh_n H]; simp at hj; omega),
+      One.Shape.oα, One.Shape.oμ, One.Shape.oτ, sh_n H]; rfl
 
 theorem acc_rI : One.V.rI (shapeOf L) (chalOf S L cur) = (run S L p h (pos L p h cur.apos cur.sblocks)).r := by
   have := c_eqs H
@@ -618,7 +618,7 @@ theorem acc_xp : One.V.xp (shapeOf L) (chalOf S L cur) = (run S L p h (pos L p h
 theorem prover_eq : proverOf S L cur =
     { rv := fun _ => (run S L p h (pos L p h cur.apos cur.sblocks)).rv,
       idx := fun q => rndMsg (F := bin320) S ((pos L p h cur.apos cur.sblocks).a0 + 5) 2 (q.length - (shapeOf L).c1),
-      tvals := fun _ => (run S L p h (pos L p h cur.apos cur.sblocks)).tv,
+      tval := fun _ => (run S L p h (pos L p h cur.apos cur.sblocks)).tv,
       access := fun _ => (run S L p h (pos L p h cur.apos cur.sblocks)).acc,
       tb := fun q => rndMsg (F := bin320) S (pos L p h cur.apos cur.sblocks).a2 2 (q.length - ((shapeOf L).c2 + 1)),
       tbv := fun _ => (run S L p h (pos L p h cur.apos cur.sblocks)).tbv,
@@ -652,13 +652,29 @@ open CommRingOps
 
 theorem sumL_pair (a b : BinExt320) : sumL [a, b] = a + b := by show a + (b + 0) = a + b; grind
 
+theorem powV_succ (g : BinExt320) (n : Nat) : powV g (n + 2) = powV g (n + 1) * g := by
+  show (List.range (n + 1)).foldl (fun acc _ => acc * g) g = (List.range n).foldl (fun acc _ => acc * g) g * g
+  rw [List.range_succ, List.foldl_append]; rfl
+
+/-- The program's power of `γ` is the model's weight of the address: the last of the powers. -/
+theorem powV_pows (g : BinExt320) : ∀ n, powV g (n + 1) = (pows g (n + 2)).getD (n + 1) zero
+  | 0 => by
+    show g = mul g one
+    exact (LawfulCommRing.mul_one g).symm
+  | n + 1 => by
+    rw [powV_succ, powV_pows g n, getD_pows_succ g (n + 2) (n + 1)]
+    exact LawfulCommRing.mul_comm _ _
+
 /-- **`entry_eval`**: the program's `M~(r)` is the model's `mSent`. -/
-theorem entry_eq (tb ga tv r : List BinExt320) (wk C : Nat) (htb : tb.length = 6) (hr : r.length ≤ 64) :
-    sumL [prodL (wsum tv ga :: facs 0 (r.drop wk) 0), ga.getD C 0 * wsum (eqTabL tb) r] =
-      add (mul (mle (PointerLink.ind 0) (r.drop wk)) (linComb zero tv ga))
-        (mul (ga.getD C zero) (mle (compress tb) r)) := by
+theorem entry_eq (tb r : List BinExt320) (g t : BinExt320) (wk C K : Nat) (htb : tb.length = 6) (hr : r.length ≤ 64)
+    (hC : 0 < C) (hK : K = C + 1) :
+    sumL [prodL (t :: facs 0 (r.drop wk) 0), powV g C * wsum (eqTabL tb) r] =
+      add (mul (mle (PointerLink.ind 0) (r.drop wk)) t)
+        (mul ((pows g K).getD C zero) (mle (compress tb) r)) := by
+  obtain ⟨n, rfl⟩ : ∃ n, C = n + 1 := ⟨C - 1, by omega⟩
+  subst hK
   have hc : mle (compress tb) r = idxEvalRs (eqTab tb) r := (idxEvalRs_eq tb htb r hr).symm
-  rw [sumL_pair, mle_ind_facs _ 0 (Nat.two_pow_pos _), linComb_wsum, hc]
+  rw [sumL_pair, mle_ind_facs _ 0 (Nat.two_pow_pos _), hc, ← powV_pows]
   unfold idxEvalRs
   rw [idxEvalAux_eq]
   obtain ⟨hl, hv⟩ := eqTabL_getD tb
@@ -668,9 +684,8 @@ theorem entry_eq (tb ga tv r : List BinExt320) (wk C : Nat) (htb : tb.length = 6
     sumTo_congr _ fun i hi => by
       rw [hv i (by rw [htb]; omega), prodL_facs_eqTab, Nat.shiftRight_zero, Nat.zero_add]; rfl
   rw [e]
-  show prodL (wsum tv ga :: facs 0 (List.drop wk r) 0) + _ = _
-  show wsum tv ga * prodL (facs 0 (List.drop wk r) 0) + ga.getD C 0 * _ =
-    prodL (facs 0 (List.drop wk r) 0) * (0 + wsum tv ga) + ga.getD C 0 * (0 + _)
+  show t * prodL (facs 0 (List.drop wk r) 0) + powV g (n + 1) * _ =
+    prodL (facs 0 (List.drop wk r) 0) * t + powV g (n + 1) * (0 + _)
   grind
 
 theorem bitsPt_eq_range (a k : Nat) :
@@ -763,45 +778,39 @@ theorem rowT_eq (L : Link) (al r tau : List BinExt320) (pv P : Nat) (s0 s1 lam l
   grind
 
 /-- **`row_summand`**: the program's summand is the model's. -/
-theorem summ_eq (K d : Nat) (vals ga al : List BinExt320) (mu lam lam2 : BinExt320) (hv : vals.length = 1 + K + 2 * d)
+theorem summ_eq (d : Nat) (vals al : List BinExt320) (mu lam lam2 : BinExt320) (hv : vals.length = 2 + 2 * d)
     (hal : al.length = d) :
-    vals.getD 0 0 * (prodL ((vals.drop (1 + K)).take d) + wsum ((vals.drop 1).take K) ga * lam2) * mu +
-        wsum (List.zipWith (· * ·) ((vals.drop (1 + K)).take d) (vals.drop (1 + K + d))) al * lam =
-      rowSummandModel d mu (vals.getD 0 zero) (linComb zero ((List.range K).map fun c => vals.getD (1 + c) zero) ga)
-        ((List.range d).foldl (fun acc i => mul acc (vals.getD (1 + K + i) zero)) one)
-        (fun i => al.getD i zero) (fun i => vals.getD (1 + K + i) zero) (fun i => vals.getD (1 + K + d + i) zero)
+    vals.getD 0 0 * (prodL ((vals.drop 2).take d) + vals.getD 1 0 * lam2) * mu +
+        wsum (List.zipWith (· * ·) ((vals.drop 2).take d) (vals.drop (2 + d))) al * lam =
+      rowSummandModel d mu (vals.getD 0 zero) (vals.getD 1 zero)
+        ((List.range d).foldl (fun acc i => mul acc (vals.getD (2 + i) zero)) one)
+        (fun i => al.getD i zero) (fun i => vals.getD (2 + i) zero) (fun i => vals.getD (2 + d + i) zero)
         lam lam2 := by
-  have hco : (vals.drop 1).take K = (List.range K).map fun c => vals.getD (1 + c) zero := by
-    apply List.ext_getElem
-    · rw [List.length_take, List.length_drop, List.length_map, List.length_range, hv]; omega
-    · intro i h1 h2
-      rw [List.getElem_take, List.getElem_drop, List.getElem_map, List.getElem_range, List.getD_eq_getElem?_getD,
-        List.getElem?_eq_getElem]; rfl
-  have hch : prodL ((vals.drop (1 + K)).take d) = (List.range d).foldl (fun acc i => mul acc (vals.getD (1 + K + i) zero)) one := by
-    rw [foldl_range_mul, prodL_prodTo, show ((vals.drop (1 + K)).take d).length = d by simp; omega, LawfulCommRing.one_mul]
+  have hch : prodL ((vals.drop 2).take d) = (List.range d).foldl (fun acc i => mul acc (vals.getD (2 + i) zero)) one := by
+    rw [foldl_range_mul, prodL_prodTo, show ((vals.drop 2).take d).length = d by simp; omega, LawfulCommRing.one_mul]
     exact prodTo_congr d fun i hi => by
       simp [List.getD_eq_getElem?_getD, hi]; rfl
-  have hz : (List.zipWith (· * ·) ((vals.drop (1 + K)).take d) (vals.drop (1 + K + d))).length = d := by
+  have hz : (List.zipWith (· * ·) ((vals.drop 2).take d) (vals.drop (2 + d))).length = d := by
     simp; omega
-  rw [hco, hch, linComb_wsum, wsum_sumTo (List.zipWith (· * ·) ((vals.drop (1 + K)).take d) (vals.drop (1 + K + d))) al
+  rw [hch, wsum_sumTo (List.zipWith (· * ·) ((vals.drop 2).take d) (vals.drop (2 + d))) al
     (by rw [hz, hal]; exact Nat.le_refl d)]
-  have e : sumTo (fun i => (List.zipWith (· * ·) ((vals.drop (1 + K)).take d) (vals.drop (1 + K + d))).getD i 0 *
+  have e : sumTo (fun i => (List.zipWith (· * ·) ((vals.drop 2).take d) (vals.drop (2 + d))).getD i 0 *
         al.getD i 0) al.length =
-      sumTo (fun i => mul (mul (al.getD i zero) (vals.getD (1 + K + i) zero)) (vals.getD (1 + K + d + i) zero)) d := by
+      sumTo (fun i => mul (mul (al.getD i zero) (vals.getD (2 + i) zero)) (vals.getD (2 + d + i) zero)) d := by
     rw [hal]
     refine sumTo_congr d fun i hi => ?_
-    have hzi : (List.zipWith (· * ·) ((vals.drop (1 + K)).take d) (vals.drop (1 + K + d))).getD i 0 =
-        vals.getD (1 + K + i) 0 * vals.getD (1 + K + d + i) 0 := by
+    have hzi : (List.zipWith (· * ·) ((vals.drop 2).take d) (vals.drop (2 + d))).getD i 0 =
+        vals.getD (2 + i) 0 * vals.getD (2 + d + i) 0 := by
       rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by rw [hz]; exact hi), List.getElem_zipWith,
         List.getElem_take, List.getElem_drop, List.getElem_drop, Option.getD_some, List.getD_eq_getElem?_getD,
         List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by omega), List.getElem?_eq_getElem (by omega)]
       rfl
     rw [hzi]
-    show _ = al.getD i 0 * vals.getD (1 + K + i) 0 * vals.getD (1 + K + d + i) 0
+    show _ = al.getD i 0 * vals.getD (2 + i) 0 * vals.getD (2 + d + i) 0
     grind
   rw [e]
   unfold rowSummandModel
-  show _ = mu * vals.getD 0 0 * (_ + lam2 * (0 + _)) + lam * _
+  show _ = mu * vals.getD 0 0 * (_ + lam2 * vals.getD 1 0) + lam * _
   grind
 
 theorem eq_zip (a b : List BinExt320) (h : a.length = b.length) :
@@ -978,11 +987,11 @@ theorem zipIdx_eq_range (l : List Nat) : l.zipIdx = (List.range l.length).map fu
     simp only [List.getElem_zipIdx, List.getElem_map, List.getElem_range, Nat.zero_add, List.getD_eq_getElem?_getD]
     rw [List.getElem?_eq_getElem (by simpa using h1)]; rfl
 
-theorem ptrVals_eq (vals : List BinExt320) (K d : Nat) (hv : vals.length = 1 + K + 2 * d) :
-    (List.range d).flatMap (fun i => [vals.getD (1 + K + i) CommRingOps.zero, vals.getD (1 + K + d + i) CommRingOps.zero]) =
-      (((vals.drop (1 + K)).take d).zip (vals.drop (1 + K + d))).flatMap fun q => [q.1, q.2] := by
-  have hz : ((vals.drop (1 + K)).take d).zip (vals.drop (1 + K + d)) =
-      (List.range d).map fun i => (vals.getD (1 + K + i) CommRingOps.zero, vals.getD (1 + K + d + i) CommRingOps.zero) := by
+theorem ptrVals_eq (vals : List BinExt320) (d : Nat) (hv : vals.length = 2 + 2 * d) :
+    (List.range d).flatMap (fun i => [vals.getD (2 + i) CommRingOps.zero, vals.getD (2 + d + i) CommRingOps.zero]) =
+      (((vals.drop 2).take d).zip (vals.drop (2 + d))).flatMap fun q => [q.1, q.2] := by
+  have hz : ((vals.drop 2).take d).zip (vals.drop (2 + d)) =
+      (List.range d).map fun i => (vals.getD (2 + i) CommRingOps.zero, vals.getD (2 + d + i) CommRingOps.zero) := by
     apply List.ext_getElem
     · simp; omega
     · intro i h1 h2
@@ -1017,6 +1026,10 @@ theorem pointV_full (sh xs : List BinExt320) (lo : Nat) (h : xs.length = lo) : p
 
 theorem mul_congr2 {a b c d : BinExt320} (h1 : a = c) (h2 : b = d) : a * b = CommRingOps.mul c d := by
   rw [h1, h2]; rfl
+
+/-- One claim batches to itself. -/
+theorem rlc_one (β a : BinExt320) : Dsig.Spine.rlc β [a] = a := by
+  show a + β * 0 = a; grind
 
 theorem sh_wk {L : Link} {p : Part} {h : Host} (H : OneShape L p h) : (shapeOf L).wk = p.entryVars := by
   rw [shapeOf_eq H]
@@ -1053,19 +1066,20 @@ theorem verify_refines {L : Link} {p : Part} {h : Host} (H : OneShape L p h) (S 
   have F := H.facts
   have hev := H.entryVars
   have hcl : 0 < p.columns.length := List.length_pos_iff.mpr F.cols_ne
-  have hwords : ∀ ws ∈ h.ports.map (fun q => q.enWord :: q.coordWords), 1 + L.coords ≤ ws.length ∧
-      ∀ w ∈ ws, w < 2 ^ (h.strideVars - 6) := by
-    intro ws hws
-    obtain ⟨q, hq', rfl⟩ := List.mem_map.mp hws
+  have hco : ∀ q ∈ h.ports, q.coordWords.length = L.coords := by
+    intro q hq'
     have hp := F.ports q hq'
     obtain ⟨a, ha⟩ := Option.isSome_iff_exists.mp hp.1.2
-    refine ⟨by simp [Port.coordWords, ha, hp.1.1, F.coords]; omega, fun w hw => ?_⟩
+    simp [Port.coordWords, ha, hp.1.1, F.coords]
+  have hwd : ∀ q ∈ h.ports, ∀ w ∈ q.enWord :: q.coordWords, w < 2 ^ (h.strideVars - 6) := by
+    intro q hq' w hw
+    have hp := F.ports q hq'
     rcases List.mem_cons.mp hw with e | e
     · rw [e]; exact hp.2.1
     · exact hp.2.2 w e
   have hV := (verify_accepts_iff L p h H.parts H.hosts H.shared H.indexed (by rw [F.placement])
-    (by rw [hev]; exact Nat.le_max_left _ _) (by rw [F.ncols]; exact hcl) (by unfold Link.rowDegree; omega)
-    F.hvars F.pvars (fun ws hws => (hwords ws hws).1) (fun ws hws => (hwords ws hws).2) cur hq epos).mp hacc
+    (by rw [hev]; exact Nat.le_max_left _ _) (by unfold Link.rowDegree; omega)
+    F.hvars F.pvars F.ports_ne hco hwd cur hq epos).mp hacc
   dsimp only [VChecks] at hV
   obtain ⟨cI, cT, cS0, cS1, cR, cH, cP, e1, e2, e3⟩ := hV
   have hS := c_eqs H
@@ -1089,21 +1103,21 @@ theorem verify_refines {L : Link} {p : Part} {h : Host} (H : OneShape L p h) (S 
     show _ * _ = CommRingOps.mul _ (One.V.mSent (shapeOf L) _ (chalOf S L cur))
     unfold One.V.mSent
     rw [acc_rI H S cur, acc_ga H S cur, acc_tb H S cur, sh_wk H, sh_C H]
-    rw [← entry_eq _ _ _ _ _ _ (by simp [TransparentLinksSpec.run]) (by simp [TransparentLinksSpec.run]; have := F.w32; omega)]
+    rw [← entry_eq _ _ _ _ _ _ _ (by simp [TransparentLinksSpec.run]) (by simp [TransparentLinksSpec.run]; have := F.w32; omega)
+      (by rw [F.ncols]; exact hcl) (by rw [F.coords, F.ncols])]
     rfl
   case T =>
-    refine ⟨by show (run S L p h (pos L p h cur.apos cur.sblocks)).tv.length = _
-               rw [sh_C H]; simp [TransparentLinksSpec.run], ?_⟩
     show scRunNodes (TransparentVm.node (F := bin320))
         (fun pref => rndMsg (F := bin320) S (pos L p h cur.apos cur.sblocks).a2 2
           ((List.take ((shapeOf L).c2 + 1) (chalOf S L cur) ++ pref).length - ((shapeOf L).c2 + 1)))
-        (fun _ => 2) [] (Dsig.Spine.rlc (One.V.βt (shapeOf L) (chalOf S L cur)) (run S L p h (pos L p h cur.apos cur.sblocks)).tv)
+        (fun _ => 2) [] (run S L p h (pos L p h cur.apos cur.sblocks)).tv
         (One.V.xt (shapeOf L) (chalOf S L cur)) = _
     have hQ : (fun pref => rndMsg (F := bin320) S (pos L p h cur.apos cur.sblocks).a2 2
           ((List.take ((shapeOf L).c2 + 1) (chalOf S L cur) ++ pref).length - ((shapeOf L).c2 + 1))) =
         fun pref => rndMsg (F := bin320) S (pos L p h cur.apos cur.sblocks).a2 2 pref.length :=
       funext fun pref => by rw [len_pref (L := L) S cur _ (by omega)]
-    rw [hQ, acc_xt H S cur, acc_bt H S cur]
+    rw [hQ, acc_xt H S cur]
+    rw [rlc_one, rlc_one] at cT
     have hx : (run S L p h (pos L p h cur.apos cur.sblocks)).xt =
         (List.range (p.seg.vars - p.entryVars)).map
           (roundCh (F := bin320) S ((pos L p h cur.apos cur.sblocks).b1 + L.entryVars + 1)) := rfl
@@ -1112,7 +1126,8 @@ theorem verify_refines {L : Link} {p : Part} {h : Host} (H : OneShape L p h) (S 
     rw [TransparentSheetpan.eq_of_add_eq_zero cT]
     show _ * _ = CommRingOps.mul _ (One.V.wT (shapeOf L) (chalOf S L cur))
     unfold One.V.wT
-    rw [acc_bt H S cur, acc_xt H S cur]
+    rw [acc_xt H S cur, acc_ga H S cur,
+      linComb_pows _ _ _ (by rw [List.length_map, List.length_range, sh_C H, F.coords, F.ncols]; omega)]
     refine congrArg (CommRingOps.mul _) (congrArg (Dsig.Spine.rlc _) ?_)
     rw [sh_C H, F.ncols, ← map_range_getD _ p.columns]
     refine List.map_congr_left fun c hc => ?_
@@ -1170,23 +1185,23 @@ theorem verify_refines {L : Link} {p : Part} {h : Host} (H : OneShape L p h) (S 
     · rw [acc_tau H S cur]
       exact eq_zip (run S L p h (pos L p h cur.apos cur.sblocks)).tau (run S L p h (pos L p h cur.apos cur.sblocks)).pt
         (by simp [TransparentLinksSpec.run])
-    unfold One.V.summ One.V.vEn One.V.vCo One.V.vCh One.V.vMi One.V.vals
-    rw [acc_mu H S cur, acc_ga H S cur, acc_al H S cur, acc_lam H S cur, acc_lam2 H S cur, sh_K H]
-    exact summ_eq L.coords L.widths.length _ _ _ _ _ _ (by simp [TransparentLinksSpec.run])
+    unfold One.V.summ One.V.vEn One.V.vV One.V.vCh One.V.vMi One.V.vals
+    rw [acc_mu H S cur, acc_al H S cur, acc_lam H S cur, acc_lam2 H S cur]
+    exact summ_eq L.widths.length _ _ _ _ _ (by simp [TransparentLinksSpec.run])
       (by simp [TransparentLinksSpec.run])
   case Hh =>
     show scRunNodes (TransparentVm.node (F := bin320))
         (fun pref => rndMsg (F := bin320) S (pos L p h cur.apos cur.sblocks).a4 2
           ((List.take ((shapeOf L).c4 + 1) (chalOf S L cur) ++ pref).length - ((shapeOf L).c4 + 1)))
         (fun _ => 2) []
-        (Dsig.Spine.rlc (One.V.βh (shapeOf L) (chalOf S L cur)) ((List.range (1 + (shapeOf L).K)).map fun col =>
+        (Dsig.Spine.rlc (One.V.βh (shapeOf L) (chalOf S L cur)) ((List.range 2).map fun col =>
           (run S L p h (pos L p h cur.apos cur.sblocks)).vals.getD col CommRingOps.zero))
         (One.V.xh (shapeOf L) (chalOf S L cur)) = _
     have hQ : (fun pref => rndMsg (F := bin320) S (pos L p h cur.apos cur.sblocks).a4 2
           ((List.take ((shapeOf L).c4 + 1) (chalOf S L cur) ++ pref).length - ((shapeOf L).c4 + 1))) =
         fun pref => rndMsg (F := bin320) S (pos L p h cur.apos cur.sblocks).a4 2 pref.length :=
       funext fun pref => by rw [len_pref (L := L) S cur _ (by omega)]
-    rw [hQ, acc_xh H S cur, acc_bh H S cur, sh_K H,
+    rw [hQ, acc_xh H S cur, acc_bh H S cur,
       range_getD_take _ _ (by simp [TransparentLinksSpec.run])]
     have hx : (run S L p h (pos L p h cur.apos cur.sblocks)).xh =
         (List.range h.strideVars).map (roundCh (F := bin320) S ((pos L p h cur.apos cur.sblocks).b3 + 1 + h.rowVars + 1)) := rfl
@@ -1194,31 +1209,37 @@ theorem verify_refines {L : Link} {p : Part} {h : Host} (H : OneShape L p h) (S 
     refine congrArg some ?_
     rw [TransparentSheetpan.eq_of_add_eq_zero cH]
     refine mul_congr2 rfl ?_
-    unfold One.V.wH
-    rw [acc_bh H S cur, acc_xh H S cur, sh_K H]
-    refine congrArg (Dsig.Spine.rlc _) (List.map_congr_left fun col hcol => ?_)
-    unfold One.V.gatherTab
-    rw [acc_tb H S cur, acc_rpt H S cur, sh_pv H, sh_P H]
     have hpvl : ((run S L p h (pos L p h cur.apos cur.sblocks)).pt.take h.portVars).length = h.portVars := by
       simp [TransparentLinksSpec.run, Host.rowVars]
-    refine (gather_eq _ _ _ (fun q => (shapeOf L).colW q col) h.ports.length col _ (by simp [TransparentLinksSpec.run])
-      (by simp [TransparentLinksSpec.run]; exact F.st6)
-      (by rw [hpvl, Host.portVars]; exact Nat.le_trans (Nat.le_max_left _ _) (le_pow_ceilLog2 _))
-      (by simp) (fun q hq' => ?_) (fun q hq' => ?_)).symm
-    · have hwq : (List.map (fun q => q.enWord :: q.coordWords) h.ports).getD q [] =
-          h.ports[q].enWord :: h.ports[q].coordWords := by
-        rw [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_eq_getElem hq']; rfl
-      rw [hwq, (colW_spec H q col hq').1]
-    · have := (colW_spec H q col hq').2
-      simpa [TransparentLinksSpec.run] using this
+    have hgt : ∀ col, mle (One.V.gatherTab (shapeOf L) (chalOf S L cur) col) (run S L p h (pos L p h cur.apos cur.sblocks)).xh =
+        gatherV (run S L p h (pos L p h cur.apos cur.sblocks)).tb
+          (eqTabL ((run S L p h (pos L p h cur.apos cur.sblocks)).pt.take h.portVars))
+          (run S L p h (pos L p h cur.apos cur.sblocks)).xh (h.ports.map fun q => q.enWord :: q.coordWords) col := by
+      intro col
+      unfold One.V.gatherTab
+      rw [acc_tb H S cur, acc_rpt H S cur, sh_pv H, sh_P H]
+      refine gather_eq _ _ _ (fun q => (shapeOf L).colW q col) h.ports.length col _ (by simp [TransparentLinksSpec.run])
+        (by simp [TransparentLinksSpec.run]; exact F.st6)
+        (by rw [hpvl, Host.portVars]; exact Nat.le_trans (Nat.le_max_left _ _) (le_pow_ceilLog2 _))
+        (by simp) (fun q hq' => ?_) (fun q hq' => ?_)
+      · have hwq : (List.map (fun q => q.enWord :: q.coordWords) h.ports).getD q [] =
+            h.ports[q].enWord :: h.ports[q].coordWords := by
+          rw [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_eq_getElem hq']; rfl
+        rw [hwq, (colW_spec H q col hq').1]
+      · have := (colW_spec H q col hq').2
+        simpa [TransparentLinksSpec.run] using this
+    unfold One.V.wH One.V.wV
+    rw [acc_bh H S cur, acc_xh H S cur, acc_ga H S cur, sh_K H,
+      linComb_pows _ _ _ (by rw [List.length_map, List.length_range]; exact Nat.le_refl _)]
+    simp only [hgt]
   case P =>
     show scRunNodes (TransparentVm.node (F := bin320))
         (fun pref => rndMsg (F := bin320) S (pos L p h cur.apos cur.sblocks).a5 2
           ((List.take ((shapeOf L).c5 + 1) (chalOf S L cur) ++ pref).length - ((shapeOf L).c5 + 1)))
         (fun _ => 2) []
         (Dsig.Spine.rlc (One.V.βp (shapeOf L) (chalOf S L cur)) ((List.range (shapeOf L).d).flatMap fun i =>
-          [(run S L p h (pos L p h cur.apos cur.sblocks)).vals.getD (1 + (shapeOf L).K + i) CommRingOps.zero,
-           (run S L p h (pos L p h cur.apos cur.sblocks)).vals.getD (1 + (shapeOf L).K + (shapeOf L).d + i)
+          [(run S L p h (pos L p h cur.apos cur.sblocks)).vals.getD (2 + i) CommRingOps.zero,
+           (run S L p h (pos L p h cur.apos cur.sblocks)).vals.getD (2 + (shapeOf L).d + i)
              CommRingOps.zero]))
         (One.V.xp (shapeOf L) (chalOf S L cur)) = _
     have hQ : (fun pref => rndMsg (F := bin320) S (pos L p h cur.apos cur.sblocks).a5 2
@@ -1226,8 +1247,8 @@ theorem verify_refines {L : Link} {p : Part} {h : Host} (H : OneShape L p h) (S 
         fun pref => rndMsg (F := bin320) S (pos L p h cur.apos cur.sblocks).a5 2 pref.length :=
       funext fun pref => by rw [len_pref (L := L) S cur _ (by omega)]
     have hd : (shapeOf L).d = L.widths.length := rfl
-    rw [hQ, acc_xp H S cur, acc_bp H S cur, sh_K H, hd,
-      ptrVals_eq _ L.coords L.widths.length (by simp [TransparentLinksSpec.run])]
+    rw [hQ, acc_xp H S cur, acc_bp H S cur, hd,
+      ptrVals_eq _ L.widths.length (by simp [TransparentLinksSpec.run])]
     have hx : (run S L p h (pos L p h cur.apos cur.sblocks)).xp =
         (List.range 6).map (roundCh (F := bin320) S ((pos L p h cur.apos cur.sblocks).b3 + 1 + h.rowVars + 1 + h.strideVars + 1)) :=
       rfl

@@ -174,8 +174,7 @@ fn visit_lookup(p: &mut PointerLinkProof, v: &mut Visit<'_>) {
     for h in &mut p.hosts {
         exts(v, "lookup: host access, read value", [&mut h.access, &mut h.rv]);
         exts(v, "lookup: row rounds", h.row_rounds.iter_mut().flatten());
-        exts(v, "lookup: enable", [&mut h.en]);
-        exts(v, "lookup: coordinates", &mut h.coords);
+        exts(v, "lookup: enable, coordinates", [&mut h.en, &mut h.val]);
         exts(v, "lookup: chunks", &mut h.chunk);
         exts(v, "lookup: mirrors", &mut h.mirror);
         exts(v, "lookup: host batch rounds", h.host_batch.rounds.iter_mut().flatten());

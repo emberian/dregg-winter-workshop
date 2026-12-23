@@ -14,7 +14,7 @@ An instance with every hypothesis discharged. `exL` is a shape with one column a
 one chunk of width `1`, and one lane with one port; `exL_valid` is decided. Over it, `exT` satisfies
 the relation (`exT_good`). Its twin `exT'` differs in one host word, the port's value, and fails it
 (`exT'_bad`, decided over the two possible pointers). `pointer_link_sound_example`: against the twin,
-on at most `57` of every `2^320` challenge vectors in `BinExt320^36` does the model's verifier accept
+on at most `55` of every `2^320` challenge vectors in `BinExt320^35` does the model's verifier accept
 with true claims, for any prover.
 -/
 
@@ -91,9 +91,9 @@ theorem exL_valid : exL.Valid where
     have h : ∀ p, p < exL.P → ∀ col, col < exL.K + 1 → exL.colW p col < exL.lw := by decide
     exact h p hp col hc
 
-theorem exL_N : exL.N = 36 := by decide
+theorem exL_N : exL.N = 35 := by decide
 
-theorem exL_error : errorNumerator exL = 57 := by decide
+theorem exL_error : errorNumerator exL = 55 := by decide
 
 /-- The part holds `42` in column `0` of entry `1`; the pointer word selects entry `1`, the port is
 enabled and reads `(42, 1)`. -/
@@ -131,12 +131,12 @@ theorem exT'_bad : ¬ Good exL exT' := by
     decide
   exact key σ hσ ⟨hch, hrd⟩
 
-/-- **The instance**: for the misreading twin, any prover is caught except on at most `57` in `2^320`
+/-- **The instance**: for the misreading twin, any prover is caught except on at most `55` in `2^320`
 of the challenge vectors. -/
 theorem pointer_link_sound_example (P : Prover BinExt320) :
-    ((tuples BinExt320.elems 36).filter
+    ((tuples BinExt320.elems 35).filter
         (fun u => decide (V.Accepts exL P binNode u ∧ V.ClaimsHold exL exT' P u))).length * 2 ^ 320
-      ≤ 57 * (2 ^ 320) ^ 36 := by
+      ≤ 55 * (2 ^ 320) ^ 35 := by
   have h := pointer_link_sound_binExt exL exL_valid exT' exT_words P exT'_bad
   rwa [exL_N, exL_error] at h
 

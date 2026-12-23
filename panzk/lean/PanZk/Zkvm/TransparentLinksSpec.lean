@@ -18,9 +18,10 @@ the program computes it (`eqTabL` for `eqTable`, Horner's rule for
 * `target_spec`, `weightEval_spec`: `Σ_i β^i v_i` (`Spine.rlc`).
 * `verifyBatch_spec`: a claim batch's draw, rounds, value and check.
 * `chunkPis_spec`, `rowTarget_spec`, `rowSummand_spec`, `entryEval_spec` and
-  the weights of `targetClaims` and `rowClaims` (`tWeights_spec`,
-  `hWeights_spec`, `pWeights_spec`) at the consumers' shape (one part, one
-  host).
+  the weights of `targetClaims` and `rowClaims` (`columnsWeight_spec`,
+  `hostWeights_spec`, `pWeights_spec`) at the consumers' shape (one part, one
+  host): a part's one claim weighs its columns by the powers of `γ`, and a host's
+  two weigh the ports' `en` words and their coordinates by those powers.
 * **`verify_accepts_iff`**: at one indexed part, one host and separate
   batches, the program `verify L` built from a position after an absorb
   accepts the streams exactly when `VChecks` holds: the index sum-check's end,
@@ -566,39 +567,32 @@ theorem rowTarget_spec {s : St bin320} (h : Inv S s) (hs : Host) {tau alpha pis 
   rintro v s7 _ ⟨hv, hc7, he7⟩
   exact ⟨hv, by rw [hc7, hc6, hc5, hc4, hc3, hc2, hc1], by rw [he7, he6, he5, he4, he3, he2, he1]⟩
 
-/-- **`rowSummand`**: `(en (Π chunk + val λ₂)) μ + (Σ_i chunk_i mirror_i α_i) λ`, `val` the coordinates
-against `γ`. -/
-theorem rowSummand_spec {s : St bin320} (h : Inv S s) (L : Link) (c : Coins) {γv : List BinExt320}
-    (hg : HoldsL S s c.gamma γv) {mu lam lam2 : V} {μ l l2 : BinExt320} (hmu : Holds S s mu μ)
+/-- **`rowSummand`**: `(en (Π chunk + val λ₂)) μ + (Σ_i chunk_i mirror_i α_i) λ`, `val` the second of the row's
+values: the coordinates combined by the powers of `γ`. -/
+theorem rowSummand_spec {s : St bin320} (h : Inv S s) (L : Link) {mu lam lam2 : V} {μ l l2 : BinExt320} (hmu : Holds S s mu μ)
     (hl : Holds S s lam l) (hl2 : Holds S s lam2 l2) {alpha v : List V} {αv vv : List BinExt320}
-    (hal : HoldsL S s alpha αv) (hv : HoldsL S s v vv) (hv0 : 0 < v.length) :
-    Spec S s (rowSummand L c mu alpha lam lam2 v) True
-      (Val S s (vv.getD 0 0 * (prodL ((vv.drop (1 + L.coords)).take L.widths.length) +
-          wsum ((vv.drop 1).take L.coords) γv * l2) * μ +
-        wsum (List.zipWith (· * ·) ((vv.drop (1 + L.coords)).take L.widths.length)
-          (vv.drop (1 + L.coords + L.widths.length))) αv * l)) := by
+    (hal : HoldsL S s alpha αv) (hv : HoldsL S s v vv) (hv1 : 1 < v.length) :
+    Spec S s (rowSummand L mu alpha lam lam2 v) True
+      (Val S s (vv.getD 0 0 * (prodL ((vv.drop 2).take L.widths.length) + vv.getD 1 0 * l2) * μ +
+        wsum (List.zipWith (· * ·) ((vv.drop 2).take L.widths.length)
+          (vv.drop (2 + L.widths.length))) αv * l)) := by
   unfold rowSummand
   dsimp only
-  refine Spec.bindT (ldot_spec h (All₂.takeN L.coords (All₂.dropN 1 hv)) hg) ?_
-  rintro val s1 hE1 ⟨hval, hc1, he1⟩
-  have hv1 := HoldsL.mono hE1 hv
-  refine Spec.bindT (mulZip_spec _ _ _ _ hE1.inv (All₂.takeN L.widths.length (All₂.dropN (1 + L.coords) hv1))
-    (All₂.dropN (1 + L.coords + L.widths.length) hv1)) ?_
+  refine Spec.bindT (mulZip_spec _ _ _ _ h (All₂.takeN L.widths.length (All₂.dropN 2 hv))
+    (All₂.dropN (2 + L.widths.length) hv)) ?_
   rintro pr s2 hE2 ⟨hpr, hc2, he2⟩
-  have hE12 := hE1.trans hE2
-  refine Spec.bindT (ldot_spec hE2.inv hpr (HoldsL.mono hE12 hal)) ?_
+  refine Spec.bindT (ldot_spec hE2.inv hpr (HoldsL.mono hE2 hal)) ?_
   rintro oh s3 hE3 ⟨hoh, hc3, he3⟩
-  have hE13 := hE12.trans hE3
+  have hE13 := hE2.trans hE3
   have hv3 := HoldsL.mono hE13 hv
-  refine Spec.bindT (prod_spec hE3.inv (All₂.takeN L.widths.length (All₂.dropN (1 + L.coords) hv3))) ?_
+  refine Spec.bindT (prod_spec hE3.inv (All₂.takeN L.widths.length (All₂.dropN 2 hv3))) ?_
   rintro pp s4 hE4 ⟨hpp, hc4, he4⟩
-  have hE24 := (hE2.trans hE3).trans hE4
-  refine Spec.bindT (mul_spec hE4.inv (hval.mono hE24) ((hl2.mono hE13).mono hE4)) ?_
+  refine Spec.bindT (mul_spec hE4.inv ((HoldsL.getD hv3 1 hv1).mono hE4) ((hl2.mono hE13).mono hE4)) ?_
   rintro m1 s5 hE5 ⟨hm1, hc5, he5⟩
   refine Spec.bindT (add_spec hE5.inv (hpp.mono hE5) hm1) ?_
   rintro inner s6 hE6 ⟨hinner, hc6, he6⟩
   have hE46 := (hE4.trans hE5).trans hE6
-  refine Spec.bindT (mul_spec hE6.inv ((HoldsL.getD hv3 0 hv0).mono hE46) hinner) ?_
+  refine Spec.bindT (mul_spec hE6.inv ((HoldsL.getD hv3 0 (by omega)).mono hE46) hinner) ?_
   rintro m2 s7 hE7 ⟨hm2, hc7, he7⟩
   have hE17 := (hE13.trans hE46).trans hE7
   refine Spec.bindT (mul_spec hE7.inv hm2 (hmu.mono hE17)) ?_
@@ -608,77 +602,82 @@ theorem rowSummand_spec {s : St bin320} (h : Inv S s) (L : Link) (c : Coins) {γ
   rintro m4 s9 hE9 ⟨hm4, hc9, he9⟩
   refine (add_spec hE9.inv (hm3.mono hE9) hm4).conseq Iff.rfl ?_
   rintro r s10 _ ⟨hr, hc10, he10⟩
-  exact ⟨hr, by rw [hc10, hc9, hc8, hc7, hc6, hc5, hc4, hc3, hc2, hc1],
-    by rw [he10, he9, he8, he7, he6, he5, he4, he3, he2, he1]⟩
+  exact ⟨hr, by rw [hc10, hc9, hc8, hc7, hc6, hc5, hc4, hc3, hc2],
+    by rw [he10, he9, he8, he7, he6, he5, he4, he3, he2]⟩
 
 #assert_std_axioms mapV_spec chunkPis_spec rowTarget_spec rowSummand_spec
 
 /-! ## The verifier's pieces at one part and one host -/
 
+/-- The value of `power`: `x` times itself `n - 1` times, `x^n` for `n` at least one. -/
+def powV (x : BinExt320) (n : Nat) : BinExt320 := (List.range (n - 1)).foldl (fun acc _ => acc * x) x
+
+theorem power_loop : ∀ {s : St bin320} (l : List Nat) (acc x : V) (a xv : BinExt320), Inv S s → Holds S s acc a →
+    Holds S s x xv →
+    Spec S s (l.foldlM (fun acc _ => TransparentVm.mul acc x) acc) True (Val S s (l.foldl (fun acc _ => acc * xv) a))
+  | s, [], acc, _, _, _, h, ha, _ => by
+    rw [List.foldlM_nil]
+    exact Spec.pure h acc ⟨ha, rfl, rfl⟩
+  | s, _ :: l, acc, x, a, xv, h, ha, hx => by
+    rw [List.foldlM_cons]
+    refine Spec.bindT (mul_spec h ha hx) ?_
+    rintro m s1 hE ⟨hm, hc, he⟩
+    refine (power_loop l m x _ xv hE.inv hm (hx.mono hE)).conseq Iff.rfl ?_
+    rintro r s2 _ ⟨hr, hc2, he2⟩
+    exact ⟨hr, hc2.trans hc, he2.trans he⟩
+
+/-- **`power`** holds `powV`. -/
+theorem power_spec {s : St bin320} (h : Inv S s) {x : V} {xv : BinExt320} (hx : Holds S s x xv) (n : Nat) :
+    Spec S s (power x n) True (Val S s (powV xv n)) := power_loop _ x x xv xv h hx hx
+
 /-- **`entryEval`** for one part placed at entry `0` of an indexed target: the part's selector
-`Π (1 + r_i)` over the index point above its entries times its columns against `γ`, plus
-`γ_C` times the index point against the `eq` table of `τ_b`. -/
+`Π (1 + r_i)` over the index point above its entries times the part's value, plus `γ^C` times the
+index point against the `eq` table of `τ_b`. -/
 theorem entryEval_spec {s : St bin320} (h : Inv S s) (L : Link) (p : Part) (hp : L.parts = [p])
-    (hpl : L.placement.2 = [0]) (hix : L.indexed = true) (c : Coins) {γv τv tv rv : List BinExt320}
-    (hg : HoldsL S s c.gamma γv) (hgl : L.ncols < c.gamma.length) (htau : HoldsL S s c.tauB τv)
-    {tVals r : List V} (ht : HoldsL S s tVals tv) (hr : HoldsL S s r rv) :
+    (hpl : L.placement.2 = [0]) (hix : L.indexed = true) (c : Coins) {γ t : BinExt320} {τv rv : List BinExt320}
+    (hg : Holds S s c.gamma γ) (htau : HoldsL S s c.tauB τv)
+    {tVals r : List V} (ht : Holds S s (tVals.getD 0 0) t) (hr : HoldsL S s r rv) :
     Spec S s (entryEval L c tVals r) True
-      (Val S s (sumL [prodL (wsum (tv.take L.ncols) γv :: facs 0 (rv.drop p.entryVars) 0),
-        γv.getD L.ncols 0 * wsum (eqTabL τv) rv])) := by
+      (Val S s (sumL [prodL (t :: facs 0 (rv.drop p.entryVars) 0),
+        powV γ L.ncols * wsum (eqTabL τv) rv])) := by
   unfold entryEval
   simp only [hp, hpl, hix, List.zip_cons_cons, List.zip_nil_right, List.zipIdx_cons, List.zipIdx_nil,
-    List.forIn_cons, List.forIn_nil, Nat.zero_shiftRight, Nat.zero_mul, List.drop_zero, bind_assoc, pure_bind,
+    List.forIn_cons, List.forIn_nil, Nat.zero_shiftRight, bind_assoc, pure_bind,
     ite_true, List.nil_append]
   refine Spec.bindT (eqIdx_spec h (All₂.dropN p.entryVars hr) 0) ?_
   rintro sel s1 hE1 ⟨hsel, hc1, he1⟩
-  refine Spec.bindT (ldot_spec hE1.inv (All₂.takeN L.ncols (HoldsL.mono hE1 ht)) (HoldsL.mono hE1 hg)) ?_
-  rintro part s2 hE2 ⟨hpart, hc2, he2⟩
-  refine Spec.bindT (prod_spec hE2.inv (.cons hpart (HoldsL.mono hE2 hsel))) ?_
+  refine Spec.bindT (prod_spec hE1.inv (.cons (ht.mono hE1) hsel)) ?_
   rintro t1 s3 hE3 ⟨ht1, hc3, he3⟩
-  have hE13 := (hE1.trans hE2).trans hE3
+  have hE13 := hE1.trans hE3
   refine Spec.bindT (eqTable_spec hE3.inv (HoldsL.mono hE13 htau)) ?_
   rintro eqB s4 hE4 ⟨heqB, hc4, he4⟩
-  refine Spec.bindT (ldot_spec hE4.inv heqB (HoldsL.mono hE4 (HoldsL.mono hE13 hr))) ?_
-  rintro dI s5 hE5 ⟨hdI, hc5, he5⟩
-  have hE15 := (hE13.trans hE4).trans hE5
-  refine Spec.bindT (mul_spec hE5.inv ((HoldsL.getD hg L.ncols hgl).mono hE15) hdI) ?_
-  rintro t2 s6 hE6 ⟨ht2, hc6, he6⟩
-  refine (sum_spec hE6.inv (.cons ((ht1.mono (hE4.trans hE5)).mono hE6) (.cons ht2 .nil))).conseq Iff.rfl ?_
-  rintro v s7 _ ⟨hv, hc7, he7⟩
-  exact ⟨hv, by rw [hc7, hc6, hc5, hc4, hc3, hc2, hc1], by rw [he7, he6, he5, he4, he3, he2, he1]⟩
+  refine Spec.bindT (power_spec hE4.inv ((hg.mono hE13).mono hE4) L.ncols) ?_
+  rintro pw s5 hE5 ⟨hpw, hc5, he5⟩
+  refine Spec.bindT (ldot_spec hE5.inv (HoldsL.mono hE5 heqB)
+    (HoldsL.mono hE5 (HoldsL.mono hE4 (HoldsL.mono hE13 hr)))) ?_
+  rintro dI s6 hE6 ⟨hdI, hc6, he6⟩
+  refine Spec.bindT (mul_spec hE6.inv (hpw.mono hE6) hdI) ?_
+  rintro t2 s7 hE7 ⟨ht2, hc7, he7⟩
+  refine (sum_spec hE7.inv (.cons ((((ht1.mono hE4).mono hE5).mono hE6).mono hE7) (.cons ht2 .nil))).conseq Iff.rfl ?_
+  rintro v s8 _ ⟨hv, hc8, he8⟩
+  exact ⟨hv, by rw [hc8, hc7, hc6, hc5, hc4, hc3, hc1], by rw [he8, he7, he6, he5, he4, he3, he1]⟩
 
-#assert_std_axioms entryEval_spec
+#assert_std_axioms power_spec entryEval_spec
 
-/-- The weights of the target part's claims (`targetClaims`, one per column). -/
-def tWeights (c : Coins) (p : Part) (x : List V) : VM bin320 (List V) := do
-  let low ← eqFactors c.tauB (x.take 6)
-  columnWeights low (x.drop 6) (p.columns.map p.word)
+/-- The weight of the target part's one claim (`targetClaims`). -/
+def tWeights (c : Coins) (p : Part) (x : List V) : VM bin320 (List V) := do return [← columnsWeight c p x]
 
 theorem targetClaims_one (L : Link) (p : Part) (hp : L.parts = [p]) (c : Coins) (r tVals : List V) :
     targetClaims L c r tVals =
-      [{ seg := p.seg, lo := p.slotVars, shared := r.take p.entryVars, values := (tVals.drop 0).take L.ncols,
-         weights := tWeights c p,
-         runs := wordRuns 0 0 p.columns.length (p.columns.map p.word) c.tauB }] := by
+      [{ seg := p.seg, lo := p.slotVars, shared := r.take p.entryVars, values := [tVals.getD 0 0],
+         weights := tWeights c p }] := by
   unfold targetClaims; rw [hp]
-  simp only [List.zipIdx_cons, List.zipIdx_nil, List.map_cons, List.map_nil, Nat.zero_mul]
   rfl
 
-/-- The weights of the host segment's claims (`rowClaims`): per row column, the `Gather` of the
-ports' words. -/
-def hWeights (nc : Nat) (c : Coins) (words : List (List Nat)) (eqPi : List V) (x : List V) : VM bin320 (List V) := do
-  let high := x.drop 6
-  let used := words.flatten.eraseDups
-  let wordEq : List (Nat × V) ←
-    if used.length * high.length ≤ 2 ^ high.length then
-      wordProducts high used
-    else do
-      let table ← eqTable high
-      pure (used.map fun w => (w, table.getD w 0))
-  let lowEn ← eqIndexFactors (x.take 6) 0
-  let lowCoord ← eqFactors c.tauB (x.take 6)
-  (List.range (1 + nc)).mapM fun col => do
-    let gathered ← dot eqPi (words.map fun ws => (wordEq.lookup (ws.getD col 0)).getD 0)
-    prod (gathered :: (if col == 0 then lowEn else lowCoord))
+/-- The weights of the host segment's two claims (`rowClaims`): the `Gather` of the ports' `en` words, and that of their
+coordinates' words combined by the powers of `γ`. -/
+def hWeights (c : Coins) (h : Host) (eqPi : List V) (x : List V) : VM bin320 (List V) := do
+  return [← portsWeight c true (h.ports.map fun p => [p.enWord]) eqPi x, ← portsWeight c false (h.ports.map Port.coordWords) eqPi x]
 
 /-- The weights of the pointer segment's claims (`rowClaims`): per chunk its two forms. -/
 def pWeights (L : Link) (r : List V) (x : List V) : VM bin320 (List V) := do
@@ -801,14 +800,14 @@ its bits above the entries. -/
 def tWord (p : Part) (base : Nat) : Nat :=
   base % 2 ^ p.slotVars / 64 + base / 2 ^ (p.slotVars + p.entryVars) * 2 ^ (p.slotVars - 6)
 
-/-- **The target part's weights** at a free point `x`: per column, `Π_i (1 + τ_b,i + x_i)` over the
+/-- **The target part's columns** at a free point `x`: per column, `Π_i (1 + τ_b,i + x_i)` over the
 low six variables times the factors of the column's word over the rest. -/
-theorem tWeights_spec {s : St bin320} (h : Inv S s) (c : Coins) (p : Part) {τv : List BinExt320}
+theorem columnPoints_spec {s : St bin320} (h : Inv S s) (c : Coins) (p : Part) {τv : List BinExt320}
     (htau : HoldsL S s c.tauB τv) {x : List V} {xv : List BinExt320} (hx : HoldsL S s x xv) :
-    Spec S s (tWeights c p x) True (fun out s' => HoldsL S s' out (p.columns.map fun base =>
+    Spec S s (columnPoints c p x) True (fun out s' => HoldsL S s' out (p.columns.map fun base =>
       prodL (List.zipWith (fun a b => 1 + a + b) τv (xv.take 6) ++ facs (tWord p base) (xv.drop 6) 0)) ∧
       Same s s') := by
-  unfold tWeights
+  unfold columnPoints
   refine Spec.bindT (eqFactors_spec _ _ _ _ h htau (All₂.takeN 6 hx)) ?_
   rintro low s1 hE1 ⟨hlow, hc1, he1⟩
   unfold columnWeights
@@ -826,6 +825,29 @@ theorem tWeights_spec {s : St bin320} (h : Inv S s) (c : Coins) (p : Part) {τv 
     exact ⟨hv, hc4.trans hc3, he4.trans he3⟩
   · rintro out s' _ ⟨hout, hc, he⟩
     exact ⟨All₂.map_of hout, hc.trans hc1, he.trans he1⟩
+
+/-- **The target part's weight** at a free point `x`: its columns' weights (`columnPoints_spec`) by the powers of `γ`. -/
+theorem columnsWeight_spec {s : St bin320} (h : Inv S s) (c : Coins) (p : Part) {τv : List BinExt320}
+    (htau : HoldsL S s c.tauB τv) {γ : BinExt320} (hg : Holds S s c.gamma γ) {x : List V} {xv : List BinExt320}
+    (hx : HoldsL S s x xv) :
+    Spec S s (columnsWeight c p x) True (Val S s (Dsig.Spine.rlc γ (p.columns.map fun base =>
+      prodL (List.zipWith (fun a b => 1 + a + b) τv (xv.take 6) ++ facs (tWord p base) (xv.drop 6) 0)))) := by
+  unfold columnsWeight
+  refine marked_spec _ _ _ _ ?_ fun _ _ _ h => h
+  refine Spec.bindT (columnPoints_spec h c p htau hx) ?_
+  rintro ls s1 hE ⟨hls, hc, he⟩
+  rw [← hornerV_eq]
+  exact (horner_spec hE.inv hls (hg.mono hE)).conseq Iff.rfl fun _ _ _ hq => ⟨hq.1, hq.2.1.trans hc, hq.2.2.trans he⟩
+
+/-- **The weight of the target part's one claim.** -/
+theorem tWeights_spec {s : St bin320} (h : Inv S s) (c : Coins) (p : Part) {τv : List BinExt320}
+    (htau : HoldsL S s c.tauB τv) {γ : BinExt320} (hg : Holds S s c.gamma γ) {x : List V} {xv : List BinExt320}
+    (hx : HoldsL S s x xv) :
+    Spec S s (tWeights c p x) True (fun out s' => HoldsL S s' out [Dsig.Spine.rlc γ (p.columns.map fun base =>
+      prodL (List.zipWith (fun a b => 1 + a + b) τv (xv.take 6) ++ facs (tWord p base) (xv.drop 6) 0))] ∧ Same s s') := by
+  refine Spec.bindT (columnsWeight_spec h c p htau hg hx) ?_
+  rintro v s1 hE ⟨hv, hc, he⟩
+  exact Spec.pure hE.inv _ ⟨.cons hv .nil, hc, he⟩
 
 /-- A lookup in a list of words with registers, each holding the value of its word. -/
 theorem lookup_holds {s : St bin320} (F : Nat → BinExt320) : ∀ (we : List (Nat × V)), (∀ q ∈ we, Holds S s q.2 (F q.1)) →
@@ -847,7 +869,7 @@ theorem lookup_holds {s : St bin320} (F : Nat → BinExt320) : ∀ (we : List (N
             · exact absurd h' e
             · exact h')
 
-#assert_std_axioms eqTabL_getD tWeights_spec lookup_holds
+#assert_std_axioms eqTabL_getD columnPoints_spec columnsWeight_spec tWeights_spec lookup_holds
 
 theorem All₂.of_map {α β : Type} {R : α → β → Prop} (f : β → α) : ∀ (l : List β), (∀ b ∈ l, R (f b) b) →
     All₂ R (l.map f) l
@@ -861,50 +883,35 @@ def gatherV (τv πv xv : List BinExt320) (words : List (List Nat)) (col : Nat) 
   prodL (wsum πv (words.map fun ws => prodL (facs (ws.getD col 0) (xv.drop 6) 0)) ::
     (if col == 0 then facs 0 (xv.take 6) 0 else List.zipWith (fun a b => 1 + a + b) τv (xv.take 6)))
 
-theorem gather_spec {s : St bin320} (h : Inv S s) (nc : Nat) (c : Coins) (words : List (List Nat)) {eqPi : List V}
-    {πv : List BinExt320} (hpi : HoldsL S s eqPi πv) {τv : List BinExt320} (htau : HoldsL S s c.tauB τv)
-    {x : List V} {xv : List BinExt320} (hx : HoldsL S s x xv) (hlen : ∀ ws ∈ words, 1 + nc ≤ ws.length)
-    (we : List (Nat × V)) (hwe : ∀ q ∈ we, Holds S s q.2 (prodL (facs q.1 (xv.drop 6) 0)))
+/-- The ports' sum of column `col`: the ports' weights `πv` against the `eq` factors of each port's word of the column
+over `hv`. -/
+def colV (πv hv : List BinExt320) (words : List (List Nat)) (col : Nat) : BinExt320 :=
+  wsum πv (words.map fun ws => prodL (facs (ws.getD col 0) hv 0))
+
+/-- The ports' sums per column: `eqPi` against the `eq` products of each port's word of the column, read from a list
+of the words with their registers. -/
+theorem portCols_spec {s : St bin320} (h : Inv S s) (n : Nat) (words : List (List Nat)) {eqPi : List V}
+    {πv : List BinExt320} (hpi : HoldsL S s eqPi πv) {hv : List BinExt320} (hlen : ∀ ws ∈ words, n ≤ ws.length)
+    (we : List (Nat × V)) (hwe : ∀ q ∈ we, Holds S s q.2 (prodL (facs q.1 hv 0)))
     (hmem : ∀ w ∈ words.flatten, w ∈ we.map Prod.fst) :
-    Spec S s (do
-      let lowEn ← eqIndexFactors (x.take 6) 0
-      let lowCoord ← eqFactors c.tauB (x.take 6)
-      (List.range (1 + nc)).mapM fun col => do
-        let gathered ← TransparentLinks.dot eqPi (words.map fun ws => (we.lookup (ws.getD col 0)).getD 0)
-        prod (gathered :: (if col == 0 then lowEn else lowCoord))) True
-      (fun out s' => HoldsL S s' out ((List.range (1 + nc)).map (gatherV τv πv xv words)) ∧ Same s s') := by
-  refine Spec.bindT (eqIdx_spec h (All₂.takeN 6 hx) 0) ?_
-  rintro lowEn s1 hE1 ⟨hEn, hc1, he1⟩
-  refine Spec.bindT (eqFactors_spec _ _ _ _ hE1.inv (HoldsL.mono hE1 htau) (All₂.takeN 6 (HoldsL.mono hE1 hx))) ?_
-  rintro lowCo s2 hE2 ⟨hCo, hc2, he2⟩
-  have hE12 := hE1.trans hE2
-  refine (mapM_mem _ (fun g (col : Nat) s' => Holds S s' g (gatherV τv πv xv words col))
-    (fun s' => HoldsL S s' eqPi πv ∧ HoldsL S s' lowEn (facs 0 (xv.take 6) 0) ∧
-      HoldsL S s' lowCo (List.zipWith (fun a b => 1 + a + b) τv (xv.take 6)) ∧
-      ∀ q ∈ we, Holds S s' q.2 (prodL (facs q.1 (xv.drop 6) 0)))
+    Spec S s ((List.range n).mapM fun col =>
+        TransparentLinks.dot eqPi (words.map fun ws => (we.lookup (ws.getD col 0)).getD 0)) True
+      (fun out s' => HoldsL S s' out ((List.range n).map (colV πv hv words)) ∧ Same s s') := by
+  refine (mapM_mem _ (fun g (col : Nat) s' => Holds S s' g (colV πv hv words col))
+    (fun s' => HoldsL S s' eqPi πv ∧ ∀ q ∈ we, Holds S s' q.2 (prodL (facs q.1 hv 0)))
     (fun _ _ _ _ _ hE hg => Holds.mono hE hg)
-    (fun _ _ _ hE hp => ⟨HoldsL.mono hE hp.1, HoldsL.mono hE hp.2.1, HoldsL.mono hE hp.2.2.1,
-      fun q hq => (hp.2.2.2 q hq).mono hE⟩)
-    (List.range (1 + nc)) ?_ s2 hE2.inv
-    ⟨HoldsL.mono hE12 hpi, HoldsL.mono hE2 hEn, hCo, fun q hq => (hwe q hq).mono hE12⟩).conseq Iff.rfl ?_
-  · rintro col hcolr s3 h3 ⟨hpi3, hEn3, hCo3, hwe3⟩
-    refine Spec.bindT (ldot_spec h3 hpi3 (All₂.map_of (F := fun ws => prodL (facs (ws.getD col 0) (xv.drop 6) 0))
-      (All₂.of_map _ words fun ws hws => ?_))) ?_
-    · refine lookup_holds (fun w => prodL (facs w (xv.drop 6) 0)) we hwe3 _ (hmem _ ?_)
-      have hcol : col < ws.length := by have := hlen ws hws; have := List.mem_range.mp hcolr; omega
-      rw [List.mem_flatten]
-      exact ⟨ws, hws, by rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hcol]; exact List.getElem_mem hcol⟩
-    rintro gv s4 hE4 ⟨hgv, hc4, he4⟩
-    have hlow : HoldsL S s4 (if col == 0 then lowEn else lowCo)
-        (if col == 0 then facs 0 (xv.take 6) 0 else List.zipWith (fun a b => 1 + a + b) τv (xv.take 6)) := by
-      split
-      · exact HoldsL.mono hE4 hEn3
-      · exact HoldsL.mono hE4 hCo3
-    refine (prod_spec hE4.inv (.cons hgv hlow)).conseq Iff.rfl ?_
-    rintro v s5 _ ⟨hv, hc5, he5⟩
-    exact ⟨hv, hc5.trans hc4, he5.trans he4⟩
+    (fun _ _ _ hE hp => ⟨HoldsL.mono hE hp.1, fun q hq => (hp.2 q hq).mono hE⟩)
+    (List.range n) ?_ s h ⟨hpi, hwe⟩).conseq Iff.rfl ?_
+  · rintro col hcolr s3 h3 ⟨hpi3, hwe3⟩
+    unfold colV
+    refine (ldot_spec h3 hpi3 (All₂.map_of (F := fun ws => prodL (facs (ws.getD col 0) hv 0))
+      (All₂.of_map _ words fun ws hws => ?_))).conseq Iff.rfl fun _ _ _ hq => ⟨hq.1, hq.2.1, hq.2.2⟩
+    refine lookup_holds (fun w => prodL (facs w hv 0)) we hwe3 _ (hmem _ ?_)
+    have hcol : col < ws.length := by have := hlen ws hws; have := List.mem_range.mp hcolr; omega
+    rw [List.mem_flatten]
+    exact ⟨ws, hws, by rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hcol]; exact List.getElem_mem hcol⟩
   · rintro out s' _ ⟨hout, hc, he⟩
-    exact ⟨All₂.map_of hout, by rw [hc, hc2, hc1], by rw [he, he2, he1]⟩
+    exact ⟨All₂.map_of hout, hc, he⟩
 
 theorem All₂.pairs_holds {β : Type} {F : β → BinExt320} {s : St bin320} :
     ∀ {gs : List (β × V)} {l : List β}, All₂ (fun g w => g.1 = w ∧ Holds S s g.2 (F w)) gs l →
@@ -923,44 +930,41 @@ theorem All₂.mem_fst {β γ : Type} {P : β × γ → β → Prop} :
     · subst e; exact List.mem_cons.mpr (Or.inl h1.1.symm)
     · exact List.mem_cons_of_mem _ (All₂.mem_fst ht w e)
 
-/-- **The host segment's weights** at a free point `x`: the `Gather` of each row column. Each port
-names `1 + nc` words, all below `2 ^ (|x| - 6)`. -/
-theorem hWeights_spec {s : St bin320} (h : Inv S s) (nc : Nat) (c : Coins) (words : List (List Nat)) {eqPi : List V}
-    {πv : List BinExt320} (hpi : HoldsL S s eqPi πv) {τv : List BinExt320} (htau : HoldsL S s c.tauB τv)
-    {x : List V} {xv : List BinExt320} (hx : HoldsL S s x xv) (hlen : ∀ ws ∈ words, 1 + nc ≤ ws.length)
-    (hw : ∀ ws ∈ words, ∀ w ∈ ws, w < 2 ^ (xv.length - 6)) :
-    Spec S s (hWeights nc c words eqPi x) True
-      (fun out s' => HoldsL S s' out ((List.range (1 + nc)).map (gatherV τv πv xv words)) ∧ Same s s') := by
-  have hxl : x.length = xv.length := All₂.length hx
-  unfold hWeights
+/-- **`portColumns`**: per column `col < n`, the ports' weights `πv` against the `eq` factors of each port's word of the
+column over `high`. Each port names at least `n` words, all below `2 ^ |high|`. -/
+theorem portColumns_spec {s : St bin320} (h : Inv S s) (n : Nat) (words : List (List Nat)) {eqPi : List V}
+    {πv : List BinExt320} (hpi : HoldsL S s eqPi πv) {high : List V} {hv : List BinExt320} (hhi : HoldsL S s high hv)
+    (hlen : ∀ ws ∈ words, n ≤ ws.length) (hw : ∀ ws ∈ words, ∀ w ∈ ws, w < 2 ^ hv.length) :
+    Spec S s (portColumns n words eqPi high) True
+      (fun out s' => HoldsL S s' out ((List.range n).map (colV πv hv words)) ∧ Same s s') := by
+  unfold portColumns
   dsimp only
   split
-  · refine Spec.bindT (marked_spec _ _ _ _ (mapM_mem _ (fun (g : Nat × V) (w : Nat) s' => g.1 = w ∧ Holds S s' g.2 (prodL (facs w (xv.drop 6) 0)))
-      (fun s' => HoldsL S s' x xv) (fun _ _ _ _ _ hE hg => ⟨hg.1, hg.2.mono hE⟩) (fun _ _ _ hE hp => HoldsL.mono hE hp)
-      _ ?_ s h hx) fun _ _ _ h => h) ?_
+  · refine Spec.bindT (marked_spec _ _ _ _ (mapM_mem _ (fun (g : Nat × V) (w : Nat) s' => g.1 = w ∧ Holds S s' g.2 (prodL (facs w hv 0)))
+      (fun s' => HoldsL S s' high hv) (fun _ _ _ _ _ hE hg => ⟨hg.1, hg.2.mono hE⟩) (fun _ _ _ hE hp => HoldsL.mono hE hp)
+      _ ?_ s h hhi) fun _ _ _ h => h) ?_
     · intro w _ s1 h1 hx1
-      refine Spec.bindT (eqIdx_spec h1 (All₂.dropN 6 hx1) w) ?_
+      refine Spec.bindT (eqIdx_spec h1 hx1 w) ?_
       rintro fs s2 hE2 ⟨hfs, hc2, he2⟩
       refine Spec.bindT (prod_spec hE2.inv hfs) ?_
-      rintro v s3 hE3 ⟨hv, hc3, he3⟩
-      exact Spec.pure hE3.inv _ ⟨⟨rfl, by rw [prodL_facs, ← prodL_facs]; exact hv⟩, hc3.trans hc2, he3.trans he2⟩
+      rintro v s3 hE3 ⟨hv', hc3, he3⟩
+      exact Spec.pure hE3.inv _ ⟨⟨rfl, by rw [prodL_facs, ← prodL_facs]; exact hv'⟩, hc3.trans hc2, he3.trans he2⟩
     · rintro we s1 hE1 ⟨hwe, hc1, he1⟩
-      have hq : ∀ q ∈ we, Holds S s1 q.2 (prodL (facs q.1 (xv.drop 6) 0)) := All₂.pairs_holds hwe
+      have hq : ∀ q ∈ we, Holds S s1 q.2 (prodL (facs q.1 hv 0)) := All₂.pairs_holds hwe
       have hm : ∀ w ∈ words.flatten, w ∈ we.map Prod.fst := fun w hw' =>
         All₂.mem_fst hwe w (List.mem_eraseDups.mpr hw')
-      refine (gather_spec hE1.inv nc c words (HoldsL.mono hE1 hpi) (HoldsL.mono hE1 htau) (HoldsL.mono hE1 hx) hlen
-        we hq hm).conseq Iff.rfl ?_
+      refine (portCols_spec hE1.inv n words (HoldsL.mono hE1 hpi) hlen we hq hm).conseq Iff.rfl ?_
       rintro out s2 _ ⟨hout, hc2, he2⟩
       exact ⟨hout, hc2.trans hc1, he2.trans he1⟩
-  · refine Spec.bindT (eqTable_spec h (All₂.dropN 6 hx)) ?_
+  · refine Spec.bindT (eqTable_spec h hhi) ?_
     rintro T s1 hE1 ⟨hT, hc1, he1⟩
-    obtain ⟨hTl, hTv⟩ := eqTabL_getD (xv.drop 6)
+    obtain ⟨hTl, hTv⟩ := eqTabL_getD hv
     have hq : ∀ q ∈ words.flatten.eraseDups.map (fun w => (w, T.getD w 0)),
-        Holds S s1 q.2 (prodL (facs q.1 (xv.drop 6) 0)) := by
+        Holds S s1 q.2 (prodL (facs q.1 hv 0)) := by
       intro q hq
       obtain ⟨w, hw', rfl⟩ := List.mem_map.mp hq
       obtain ⟨ws, hws, hwws⟩ := List.mem_flatten.mp (List.mem_eraseDups.mp hw')
-      have hwlt : w < 2 ^ (xv.drop 6).length := by rw [List.length_drop]; exact hw ws hws w hwws
+      have hwlt : w < 2 ^ hv.length := hw ws hws w hwws
       have := HoldsL.getD hT w (by rw [All₂.length hT, hTl]; exact hwlt)
       rw [hTv w hwlt] at this
       exact this
@@ -968,12 +972,135 @@ theorem hWeights_spec {s : St bin320} (h : Inv S s) (nc : Nat) (c : Coins) (word
       intro w hw'
       rw [List.map_map]
       exact List.mem_map.mpr ⟨w, List.mem_eraseDups.mpr hw', rfl⟩
-    refine (gather_spec hE1.inv nc c words (HoldsL.mono hE1 hpi) (HoldsL.mono hE1 htau) (HoldsL.mono hE1 hx) hlen
-      _ hq hm).conseq Iff.rfl ?_
+    refine (portCols_spec hE1.inv n words (HoldsL.mono hE1 hpi) hlen _ hq hm).conseq Iff.rfl ?_
     rintro out s2 _ ⟨hout, hc2, he2⟩
     exact ⟨hout, hc2.trans hc1, he2.trans he1⟩
 
-#assert_std_axioms gather_spec hWeights_spec
+/-- **`portsWeight`**: the low factors (`x_<6` against `0` for `en`, against `τ_b` otherwise) times the ports' sums
+per column (`portColumns_spec`) by the powers of `γ`. -/
+theorem portsWeight_spec {s : St bin320} (h : Inv S s) (c : Coins) (en : Bool) (words : List (List Nat)) {eqPi : List V}
+    {πv : List BinExt320} (hpi : HoldsL S s eqPi πv) {τv : List BinExt320} (htau : HoldsL S s c.tauB τv)
+    {γ : BinExt320} (hg : Holds S s c.gamma γ) {x : List V} {xv : List BinExt320} (hx : HoldsL S s x xv)
+    (hlen : ∀ ws ∈ words, (words.headD []).length ≤ ws.length) (hw : ∀ ws ∈ words, ∀ w ∈ ws, w < 2 ^ (xv.length - 6)) :
+    Spec S s (portsWeight c en words eqPi x) True
+      (Val S s (prodL (Dsig.Spine.rlc γ ((List.range (words.headD []).length).map (colV πv (xv.drop 6) words)) ::
+        (if en then facs 0 (xv.take 6) 0 else List.zipWith (fun a b => 1 + a + b) τv (xv.take 6))))) := by
+  unfold portsWeight
+  refine marked_spec _ _ _ _ ?_ fun _ _ _ h => h
+  refine Spec.bindT (portColumns_spec h _ words hpi (All₂.dropN 6 hx) hlen (by rw [List.length_drop]; exact hw)) ?_
+  rintro cols s1 hE1 ⟨hcols, hc1, he1⟩
+  have hlow : Spec S s1 (if en then eqIndexFactors (x.take 6) 0 else eqFactors c.tauB (x.take 6)) True
+      (fun low s' => HoldsL S s' low
+        (if en then facs 0 (xv.take 6) 0 else List.zipWith (fun a b => 1 + a + b) τv (xv.take 6)) ∧ Same s1 s') := by
+    cases en
+    · exact eqFactors_spec _ _ _ _ hE1.inv (HoldsL.mono hE1 htau) (All₂.takeN 6 (HoldsL.mono hE1 hx))
+    · exact eqIdx_spec hE1.inv (All₂.takeN 6 (HoldsL.mono hE1 hx)) 0
+  refine Spec.bindT hlow ?_
+  rintro low s2 hE2 ⟨hlo, hc2, he2⟩
+  refine Spec.bindT (horner_spec hE2.inv (HoldsL.mono hE2 hcols) ((hg.mono hE1).mono hE2)) ?_
+  rintro hz s3 hE3 ⟨hhz, hc3, he3⟩
+  rw [hornerV_eq] at hhz
+  refine (prod_spec hE3.inv (.cons hhz (HoldsL.mono hE3 hlo))).conseq Iff.rfl ?_
+  rintro v s4 _ ⟨hv, hc4, he4⟩
+  exact ⟨hv, by rw [hc4, hc3, hc2, hc1], by rw [he4, he3, he2, he1]⟩
+
+theorem rlc_scaleR (β k : BinExt320) : ∀ l : List BinExt320,
+    Dsig.Spine.rlc β l * k = Dsig.Spine.rlc β (l.map (· * k))
+  | [] => by show (0 : BinExt320) * k = 0; grind
+  | a :: l => by
+    show (a + β * Dsig.Spine.rlc β l) * k = a * k + β * Dsig.Spine.rlc β (l.map (· * k))
+    rw [← rlc_scaleR β k l]; grind
+
+/-- The weight of the claim on the ports' `en` words is the `Gather` of column `0` of the ports' words. -/
+theorem enWeight_eq (γ : BinExt320) (τv πv xv : List BinExt320) (ports : List Port) (hne : ports ≠ []) :
+    prodL (Dsig.Spine.rlc γ ((List.range ((ports.map fun p => [p.enWord]).headD []).length).map
+        (colV πv (xv.drop 6) (ports.map fun p => [p.enWord]))) :: facs 0 (xv.take 6) 0) =
+      gatherV τv πv xv (ports.map fun p => p.enWord :: p.coordWords) 0 := by
+  cases ports with
+  | nil => exact absurd rfl hne
+  | cons q qs =>
+    have e : ((q :: qs).map fun p => [p.enWord]).map (fun ws => prodL (facs (ws.getD 0 0) (xv.drop 6) 0)) =
+        ((q :: qs).map fun p => p.enWord :: p.coordWords).map fun ws => prodL (facs (ws.getD 0 0) (xv.drop 6) 0) := by
+      rw [List.map_map, List.map_map]; rfl
+    show prodL ((wsum πv _ + γ * 0) :: _) = prodL (wsum πv _ :: _)
+    rw [e]
+    show (_ + γ * 0) * _ = _ * _
+    grind
+
+/-- The weight of the claim on the ports' coordinates is the `Gather`s of the columns after the first, by the powers of
+`γ`. -/
+theorem coWeight_eq (γ : BinExt320) (τv πv xv : List BinExt320) (ports : List Port) (K : Nat)
+    (hK : ((ports.map Port.coordWords).headD []).length = K) :
+    prodL (Dsig.Spine.rlc γ ((List.range ((ports.map Port.coordWords).headD []).length).map
+        (colV πv (xv.drop 6) (ports.map Port.coordWords))) :: List.zipWith (fun a b => 1 + a + b) τv (xv.take 6)) =
+      Dsig.Spine.rlc γ ((List.range K).map fun k =>
+        gatherV τv πv xv (ports.map fun p => p.enWord :: p.coordWords) (1 + k)) := by
+  rw [hK]
+  show Dsig.Spine.rlc γ _ * prodL _ = _
+  rw [rlc_scaleR, List.map_map]
+  congr 1
+  refine List.map_congr_left fun k _ => ?_
+  show colV πv (xv.drop 6) (ports.map Port.coordWords) k * prodL _ = _
+  unfold colV
+  have e : (ports.map Port.coordWords).map (fun ws => prodL (facs (ws.getD k 0) (xv.drop 6) 0)) =
+      (ports.map fun p => p.enWord :: p.coordWords).map fun ws => prodL (facs (ws.getD (1 + k) 0) (xv.drop 6) 0) := by
+    rw [List.map_map, List.map_map]
+    refine List.map_congr_left fun p _ => ?_
+    show prodL (facs (p.coordWords.getD k 0) _ 0) = prodL (facs ((p.enWord :: p.coordWords).getD (1 + k) 0) _ 0)
+    rw [Nat.add_comm 1 k, List.getD_cons_succ]
+  unfold gatherV
+  rw [show (1 + k == 0) = false by rw [Nat.add_comm]; rfl, ← e]
+  rfl
+
+theorem headD_length_le {n : Nat} (words : List (List Nat)) (h : ∀ ws ∈ words, ws.length = n) :
+    ∀ ws ∈ words, (words.headD []).length ≤ ws.length := by
+  intro ws hws
+  cases words with
+  | nil => simp at hws
+  | cons w rest => rw [List.headD_cons, h w (List.mem_cons_self ..), h ws hws]; exact Nat.le_refl _
+
+/-- **The host segment's weights** at a free point `x`: the `Gather` of the `en` column, and the `Gather`s of the
+coordinates' columns by the powers of `γ`. Each port names its `en` word and `K` coordinate words, all below
+`2 ^ (|x| - 6)`. -/
+theorem hostWeights_spec {s : St bin320} (h0 : Inv S s) (c : Coins) (h : Host) (K : Nat) (hne : h.ports ≠ [])
+    (hco : ∀ q ∈ h.ports, q.coordWords.length = K) {eqPi : List V} {πv : List BinExt320} (hpi : HoldsL S s eqPi πv)
+    {τv : List BinExt320} (htau : HoldsL S s c.tauB τv) {γ : BinExt320} (hg : Holds S s c.gamma γ)
+    {x : List V} {xv : List BinExt320} (hx : HoldsL S s x xv)
+    (hw : ∀ q ∈ h.ports, ∀ w ∈ q.enWord :: q.coordWords, w < 2 ^ (xv.length - 6)) :
+    Spec S s (hWeights c h eqPi x) True (fun out s' => HoldsL S s' out
+      [gatherV τv πv xv (h.ports.map fun q => q.enWord :: q.coordWords) 0,
+        Dsig.Spine.rlc γ ((List.range K).map fun k =>
+          gatherV τv πv xv (h.ports.map fun q => q.enWord :: q.coordWords) (1 + k))] ∧ Same s s') := by
+  have hK : ((h.ports.map Port.coordWords).headD []).length = K := by
+    cases hp : h.ports with
+    | nil => exact absurd hp hne
+    | cons q qs => exact hco q (by rw [hp]; exact List.mem_cons_self ..)
+  have l1 : ∀ ws ∈ h.ports.map (fun p => [p.enWord]), ((h.ports.map fun p => [p.enWord]).headD []).length ≤ ws.length :=
+    headD_length_le (n := 1) _ fun ws hws => by obtain ⟨q, -, rfl⟩ := List.mem_map.mp hws; rfl
+  have w1 : ∀ ws ∈ h.ports.map (fun p => [p.enWord]), ∀ w ∈ ws, w < 2 ^ (xv.length - 6) := fun ws hws w hw' => by
+    obtain ⟨q, hq, rfl⟩ := List.mem_map.mp hws
+    rw [List.mem_singleton] at hw'
+    exact hw q hq w (by rw [hw']; exact List.mem_cons_self ..)
+  have l2 : ∀ ws ∈ h.ports.map Port.coordWords, ((h.ports.map Port.coordWords).headD []).length ≤ ws.length :=
+    headD_length_le (n := K) _ fun ws hws => by obtain ⟨q, hq, rfl⟩ := List.mem_map.mp hws; exact hco q hq
+  have w2 : ∀ ws ∈ h.ports.map Port.coordWords, ∀ w ∈ ws, w < 2 ^ (xv.length - 6) := fun ws hws w hw' => by
+    obtain ⟨q, hq, rfl⟩ := List.mem_map.mp hws
+    exact hw q hq w (List.mem_cons_of_mem _ hw')
+  have hA := portsWeight_spec h0 c true (h.ports.map fun p => [p.enWord]) hpi htau hg hx l1 w1
+  unfold hWeights
+  refine Spec.bindT hA ?_
+  rintro a s1 hE1 ⟨ha, hc1, he1⟩
+  have hB := portsWeight_spec hE1.inv c false (h.ports.map Port.coordWords) (HoldsL.mono hE1 hpi)
+    (HoldsL.mono hE1 htau) (hg.mono hE1) (HoldsL.mono hE1 hx) l2 w2
+  refine Spec.bindT hB ?_
+  rintro b s2 hE2 ⟨hb, hc2, he2⟩
+  refine Spec.pure hE2.inv _ ⟨.cons ?_ (.cons ?_ .nil), hc2.trans hc1, he2.trans he1⟩
+  · rw [← enWeight_eq γ τv πv xv h.ports hne]
+    exact ha.mono hE2
+  · rw [← coWeight_eq γ τv πv xv h.ports K hK]
+    exact hb
+
+#assert_std_axioms portColumns_spec portsWeight_spec enWeight_eq coWeight_eq hostWeights_spec
 
 /-- `(ri.zip xw).mapM add`, the pair's components named by projections. -/
 theorem addZipP_spec : ∀ {s : St bin320} (ts hs : List V) (tv hv : List BinExt320), Inv S s → HoldsL S s ts tv →
@@ -1125,18 +1252,18 @@ theorem challenge_at' {s : St bin320} (h : Inv S s) {b o : Nat} (hd : DrawAt s.c
     hq.2.2⟩
 
 /-- **`bind`** for a bound link of one host without shared batches: `τ_b`, `γ`, the host's `τ`, `μ`
-and `α` are consecutive draws, at draw offsets `0`, `6`, `6 + K`, `6 + K + n`, `6 + K + n + 1`. -/
+and `α` are consecutive draws, at draw offsets `0`, `6`, `7`, `7 + n`, `7 + n + 1`. -/
 theorem bind_spec {s : St bin320} (h0 : Inv S s) (L : Link) (h : Host) (hh : L.hosts = [h]) (hsh : L.shared = false)
     (hq : s.cur.squeezing = false) :
     Spec S s (TransparentLinks.bind L) True (fun c s' =>
       HoldsL S s' c.tauB ((List.range 6).map fun j => extAt (F := bin320) S 1 (17 * s.cur.sblocks + 5 * (0 + j))) ∧
-      HoldsL S s' c.gamma ((List.range L.coords).map fun j => extAt (F := bin320) S 1 (17 * s.cur.sblocks + 5 * (6 + j))) ∧
+      Holds S s' c.gamma (extAt (F := bin320) S 1 (17 * s.cur.sblocks + 5 * 6)) ∧
       HoldsL S s' (c.tau.getD 0 []) ((List.range h.rowVars).map fun j =>
-        extAt (F := bin320) S 1 (17 * s.cur.sblocks + 5 * (6 + L.coords + j))) ∧
-      Holds S s' (c.mu.getD 0 0) (extAt (F := bin320) S 1 (17 * s.cur.sblocks + 5 * (6 + L.coords + h.rowVars))) ∧
+        extAt (F := bin320) S 1 (17 * s.cur.sblocks + 5 * (7 + j))) ∧
+      Holds S s' (c.mu.getD 0 0) (extAt (F := bin320) S 1 (17 * s.cur.sblocks + 5 * (7 + h.rowVars))) ∧
       HoldsL S s' (c.alpha.getD 0 []) ((List.range L.widths.length).map fun j =>
-        extAt (F := bin320) S 1 (17 * s.cur.sblocks + 5 * (6 + L.coords + h.rowVars + 1 + j))) ∧
-      DrawAt s'.cur s.cur.sblocks (5 * (6 + L.coords + h.rowVars + 1 + L.widths.length)) ∧
+        extAt (F := bin320) S 1 (17 * s.cur.sblocks + 5 * (7 + h.rowVars + 1 + j))) ∧
+      DrawAt s'.cur s.cur.sblocks (5 * (7 + h.rowVars + 1 + L.widths.length)) ∧
       s'.cur.apos = s.cur.apos ∧ s'.epos = s.epos) := by
   unfold TransparentLinks.bind
   simp only [hh, hsh, List.forIn_cons, List.forIn_nil, bind_assoc, pure_bind, Bool.false_eq_true, ite_false,
@@ -1144,7 +1271,7 @@ theorem bind_spec {s : St bin320} (h0 : Inv S s) (L : Link) (h : Host) (hh : L.h
   have hd0 : DrawAt s.cur s.cur.sblocks (5 * 0) := drawAt_start hq
   refine Spec.bindT (challenges_at h0 hd0 6) ?_
   rintro tauB s1 hE1 ⟨htb, hd1, ha1, he1⟩
-  refine Spec.bindT (challenges_at hE1.inv hd1 L.coords) ?_
+  refine Spec.bindT (challenge_at' hE1.inv hd1) ?_
   rintro gamma s2 hE2 ⟨hg, hd2, ha2, he2⟩
   refine Spec.bindT (challenges_at hE2.inv hd2 h.rowVars) ?_
   rintro tau s3 hE3 ⟨ht, hd3, ha3, he3⟩
@@ -1154,13 +1281,10 @@ theorem bind_spec {s : St bin320} (h0 : Inv S s) (L : Link) (h : Host) (hh : L.h
   rintro alpha s5 hE5 ⟨hal, hd5, ha5, he5⟩
   refine Spec.pure hE5.inv _ ⟨?_, ?_, ?_, ?_, hal, ?_, ?_, ?_⟩
   · exact HoldsL.mono hE5 (HoldsL.mono hE4 (HoldsL.mono hE3 (HoldsL.mono hE2 htb)))
-  · simp only [Nat.zero_add] at hg
-    exact HoldsL.mono hE5 (HoldsL.mono hE4 (HoldsL.mono hE3 hg))
-  · simp only [Nat.zero_add] at ht
-    exact HoldsL.mono hE5 (HoldsL.mono hE4 ht)
-  · simp only [Nat.zero_add] at hm
-    exact hm.mono hE5
-  · simp only [Nat.zero_add] at hd5; exact hd5
+  · exact ((hg.mono hE3).mono hE4).mono hE5
+  · exact HoldsL.mono hE5 (HoldsL.mono hE4 ht)
+  · exact hm.mono hE5
+  · exact hd5
   · rw [ha5, ha4, ha3, ha2, ha1]
   · rw [he5, he4, he3, he2, he1]
 
@@ -1170,7 +1294,7 @@ theorem bind_spec {s : St bin320} (h0 : Inv S s) (L : Link) (h : Host) (hh : L.h
 
 /-- The duplex positions of one run of `verify` at one part and one host, from `a0` absorbed words
 and `b0` drawn-from calls after an absorb: `b1` the calls after `bind`, `b3` after the target
-batch; `a1` the part's values, `a2` the target batch's rounds, `a3` the row rounds, `a4` the host
+batch; `a1` the part's value, `a2` the target batch's rounds, `a3` the row rounds, `a4` the host
 batch's rounds, `a5` the pointer batch's rounds. -/
 structure Pos where
   a0 : Nat
@@ -1186,23 +1310,23 @@ structure Pos where
 def pos (L : Link) (p : Part) (h : Host) (a0 b0 : Nat) : Pos :=
   let w := L.entryVars
   let ft := p.seg.vars - p.entryVars
-  let b1 := b0 + (5 * (6 + L.coords + h.rowVars + 1 + L.widths.length) + 16) / 17
+  let b1 := b0 + (5 * (7 + h.rowVars + 1 + L.widths.length) + 16) / 17
   let a1 := a0 + 5 + 10 * w
-  let a2 := a1 + 5 * L.ncols + 5
+  let a2 := a1 + 10
   let a3 := a2 + 10 * ft + 15
-  let a4 := a3 + 5 * L.rowDegree * h.rowVars + 5 * (1 + L.coords + 2 * L.widths.length)
+  let a4 := a3 + 5 * L.rowDegree * h.rowVars + 5 * (2 + 2 * L.widths.length)
   { a0, b0, b1, b3 := b1 + w + 1 + ft, a1, a2, a3, a4, a5 := a4 + 10 * h.strideVars + 5 }
 
 /-- The values one run of `verify` reads, by their stream offsets. -/
 structure Run where
   tb : List BinExt320
-  ga : List BinExt320
+  ga : BinExt320
   tau : List BinExt320
   mu : BinExt320
   al : List BinExt320
   rv : BinExt320
   r : List BinExt320
-  tv : List BinExt320
+  tv : BinExt320
   acc : BinExt320
   bt : BinExt320
   xt : List BinExt320
@@ -1221,20 +1345,19 @@ structure Run where
   pbv : BinExt320
 
 def run (S : Streams) (L : Link) (p : Part) (h : Host) (P : Pos) : Run :=
-  let K := L.coords
   let n := h.rowVars
   let d := L.widths.length
   let ft := p.seg.vars - p.entryVars
   let st := h.strideVars
   { tb := (List.range 6).map fun j => extAt (F := bin320) S 1 (17 * P.b0 + 5 * (0 + j))
-    ga := (List.range K).map fun j => extAt (F := bin320) S 1 (17 * P.b0 + 5 * (6 + j))
-    tau := (List.range n).map fun j => extAt (F := bin320) S 1 (17 * P.b0 + 5 * (6 + K + j))
-    mu := extAt (F := bin320) S 1 (17 * P.b0 + 5 * (6 + K + n))
-    al := (List.range d).map fun j => extAt (F := bin320) S 1 (17 * P.b0 + 5 * (6 + K + n + 1 + j))
+    ga := extAt (F := bin320) S 1 (17 * P.b0 + 5 * 6)
+    tau := (List.range n).map fun j => extAt (F := bin320) S 1 (17 * P.b0 + 5 * (7 + j))
+    mu := extAt (F := bin320) S 1 (17 * P.b0 + 5 * (7 + n))
+    al := (List.range d).map fun j => extAt (F := bin320) S 1 (17 * P.b0 + 5 * (7 + n + 1 + j))
     rv := extAt (F := bin320) S 0 P.a0
     r := (List.range L.entryVars).map (roundCh S P.b1)
-    tv := (List.range L.ncols).map fun k => extAt (F := bin320) S 0 (P.a1 + 5 * k)
-    acc := extAt (F := bin320) S 0 (P.a1 + 5 * L.ncols)
+    tv := extAt (F := bin320) S 0 P.a1
+    acc := extAt (F := bin320) S 0 (P.a1 + 5)
     bt := extAt (F := bin320) S 1 (17 * (P.b1 + L.entryVars))
     xt := (List.range ft).map (roundCh S (P.b1 + L.entryVars + 1))
     tbv := extAt (F := bin320) S 0 (P.a2 + 10 * ft)
@@ -1243,7 +1366,7 @@ def run (S : Streams) (L : Link) (p : Part) (h : Host) (P : Pos) : Run :=
     lam := extAt (F := bin320) S 1 (17 * P.b3)
     lam2 := extAt (F := bin320) S 1 (17 * P.b3 + 5)
     pt := (List.range n).map (roundCh S (P.b3 + 1))
-    vals := (List.range (1 + K + 2 * d)).map fun k => extAt (F := bin320) S 0 (P.a3 + 5 * L.rowDegree * n + 5 * k)
+    vals := (List.range (2 + 2 * d)).map fun k => extAt (F := bin320) S 0 (P.a3 + 5 * L.rowDegree * n + 5 * k)
     bh := extAt (F := bin320) S 1 (17 * (P.b3 + 1 + n))
     xh := (List.range st).map (roundCh S (P.b3 + 1 + n + 1))
     hbv := extAt (F := bin320) S 0 (P.a4 + 10 * st)
@@ -1265,26 +1388,28 @@ def VChecks (S : Streams) (L : Link) (p : Part) (h : Host) (P : Pos) (R : Run) (
   let ft := p.seg.vars - p.entryVars
   let st := h.strideVars
   let pv := h.portVars
-  let entryV := sumL [prodL (wsum R.tv R.ga :: facs 0 (R.r.drop p.entryVars) 0),
-    R.ga.getD L.ncols 0 * wsum (eqTabL R.tb) R.r]
+  let entryV := sumL [prodL (R.tv :: facs 0 (R.r.drop p.entryVars) 0),
+    powV R.ga L.ncols * wsum (eqTabL R.tb) R.r]
   let tW := p.columns.map fun base =>
     prodL (List.zipWith (fun a b => 1 + a + b) R.tb (R.xt.take 6) ++ facs (tWord p base) (R.xt.drop 6) 0)
   let pis := L.widths.zipIdx.map fun q => prodL ((sliceV L R.r q.1 q.2).map fun x => x * (1 + x))
   let tgt := R.s0 + R.s1 * R.lam2 + R.lam * sumL ((eqTabL (R.tau.take pv)).take h.ports.length) * wsum R.al pis
-  let chunk := (R.vals.drop (1 + K)).take d
-  let mirror := R.vals.drop (1 + K + d)
-  let summ := R.vals.getD 0 0 * (prodL chunk + wsum ((R.vals.drop 1).take K) R.ga * R.lam2) * R.mu +
+  let chunk := (R.vals.drop 2).take d
+  let mirror := R.vals.drop (2 + d)
+  let summ := R.vals.getD 0 0 * (prodL chunk + R.vals.getD 1 0 * R.lam2) * R.mu +
     wsum (List.zipWith (· * ·) chunk mirror) R.al * R.lam
   let words := h.ports.map fun q => q.enWord :: q.coordWords
   let E1 := pointV p.slotVars (R.r.take p.entryVars) R.xt ++ bitsV p.seg.sel (L.bitVars - p.seg.vars) ++ [R.tbv]
   let E2 := pointV st (R.pt.drop pv) R.xh ++ bitsV h.seg.sel (L.bitVars - h.seg.vars) ++ [R.hbv]
   let E3 := pointV 6 R.pt R.xp ++ bitsV h.ptrSeg.sel (L.bitVars - h.ptrSeg.vars) ++ [R.pbv]
   rndClaim S (P.a0 + 5) P.b1 2 R.rv L.entryVars + R.acc * entryV = 0 ∧
-  rndClaim S P.a2 (P.b1 + L.entryVars + 1) 2 (Dsig.Spine.rlc R.bt R.tv) ft + R.tbv * Dsig.Spine.rlc R.bt tW = 0 ∧
+  rndClaim S P.a2 (P.b1 + L.entryVars + 1) 2 (Dsig.Spine.rlc R.bt [R.tv]) ft +
+    R.tbv * Dsig.Spine.rlc R.bt [Dsig.Spine.rlc R.ga tW] = 0 ∧
   sumL [R.acc, R.s0] = 0 ∧ sumL [R.rv, R.s1] = 0 ∧
   rndClaim S P.a3 (P.b3 + 1) L.rowDegree tgt n + prodL (summ :: List.zipWith (fun a b => 1 + a + b) R.tau R.pt) = 0 ∧
-  rndClaim S P.a4 (P.b3 + 1 + n + 1) 2 (Dsig.Spine.rlc R.bh (R.vals.take (1 + K))) st +
-    R.hbv * Dsig.Spine.rlc R.bh ((List.range (1 + K)).map (gatherV R.tb (eqTabL (R.pt.take pv)) R.xh words)) = 0 ∧
+  rndClaim S P.a4 (P.b3 + 1 + n + 1) 2 (Dsig.Spine.rlc R.bh (R.vals.take 2)) st +
+    R.hbv * Dsig.Spine.rlc R.bh [gatherV R.tb (eqTabL (R.pt.take pv)) R.xh words 0,
+      Dsig.Spine.rlc R.ga ((List.range K).map fun k => gatherV R.tb (eqTabL (R.pt.take pv)) R.xh words (1 + k))] = 0 ∧
   rndClaim S P.a5 (P.b3 + 1 + n + 1 + st + 1) 2
       (Dsig.Spine.rlc R.bp ((chunk.zip mirror).flatMap fun q => [q.1, q.2])) 6 +
     R.pbv * Dsig.Spine.rlc R.bp (L.widths.zipIdx.flatMap fun q => ptrW L R.r R.xp q.1 q.2) = 0 ∧
@@ -1294,13 +1419,11 @@ theorem rowClaims_eq (L : Link) (c : Coins) (h : Host) (r point vals : List V) :
     rowClaims L c h r point vals = (do
       let eqPi ← eqTable (point.take h.portVars)
       pure
-        ({ seg := h.seg, lo := h.strideVars, shared := point.drop h.portVars, values := vals.take (1 + L.coords),
-           weights := hWeights L.coords c (h.ports.map fun p => p.enWord :: p.coordWords) eqPi,
-           runs := wordRuns 1 h.ports.length (1 + L.coords) (h.ports.map fun p => p.enWord :: p.coordWords).flatten
-             (c.tauB ++ eqPi.take h.ports.length) },
+        ({ seg := h.seg, lo := h.strideVars, shared := point.drop h.portVars, values := vals.take 2,
+           weights := hWeights c h eqPi },
          { seg := h.ptrSeg, lo := 6, shared := point,
-           values := (((vals.drop (1 + L.coords)).take L.widths.length).zip
-             (vals.drop (1 + L.coords + L.widths.length))).flatMap fun (a, b) => [a, b],
+           values := (((vals.drop 2).take L.widths.length).zip
+             (vals.drop (2 + L.widths.length))).flatMap fun (a, b) => [a, b],
            weights := pWeights L r })) := by
   rfl
 
@@ -1333,21 +1456,20 @@ theorem HoldsL.zipFlat {s : St bin320} : ∀ {as bs : List V} {av bv : List BinE
 checks exactly `VChecks` on the values at the stream offsets `pos` and `run` name. -/
 theorem verify_spec (L : Link) (p : Part) (h : Host) (hp : L.parts = [p]) (hh : L.hosts = [h])
     (hsh : L.shared = false) (hix : L.indexed = true) (hpl : L.placement.2 = [0])
-    (hwk : p.entryVars ≤ L.entryVars) (hC : 0 < L.ncols) (hD : 0 < L.rowDegree)
+    (hwk : p.entryVars ≤ L.entryVars) (hD : 0 < L.rowDegree)
     (hhs : h.seg.vars = h.laneVars + h.strideVars) (hps : h.ptrSeg.vars = h.laneVars + 6 + h.portVars)
-    (hlen : ∀ ws ∈ h.ports.map (fun q => q.enWord :: q.coordWords), 1 + L.coords ≤ ws.length)
-    (hwd : ∀ ws ∈ h.ports.map (fun q => q.enWord :: q.coordWords), ∀ w ∈ ws, w < 2 ^ (h.strideVars - 6))
+    (hpne : h.ports ≠ []) (hco : ∀ q ∈ h.ports, q.coordWords.length = L.coords)
+    (hwd : ∀ q ∈ h.ports, ∀ w ∈ q.enWord :: q.coordWords, w < 2 ^ (h.strideVars - 6))
     (cur : Cursor) (hq : cur.squeezing = false) (epos : Nat) :
     Spec S { cur, epos } (verify (F := bin320) L)
       (VChecks S L p h (pos L p h cur.apos cur.sblocks) (run S L p h (pos L p h cur.apos cur.sblocks)) epos)
       (fun _ _ => True) := by
   have h0 : Inv S ({ cur, epos } : St bin320) := inv_init cur epos
-  have hK : L.coords = L.ncols + 1 := by simp [Link.coords, hix]
   unfold verify
   simp only [hp, hh, hsh, targetClaims_one L p hp, rowClaims_eq, List.forIn_cons, List.forIn_nil, List.mapM_cons,
     List.mapM_nil, List.zip_cons_cons, List.zip_nil_left, List.zipIdx_cons, List.zipIdx_nil, bind_assoc, pure_bind,
     Bool.false_eq_true, ite_false, List.length_cons, List.length_nil, List.nil_append, List.cons_append,
-    List.map_cons, List.map_nil, Nat.zero_add, Nat.one_mul, List.drop_zero]
+    List.map_cons, List.map_nil, Nat.zero_add]
   refine Spec.bindT (bind_spec h0 L h hh hsh hq) ?_
   rintro c s1 hE1 ⟨htb, hga, htau, hmu, hal, hd1, ha1, he1⟩
   have hb1 := hd1.sblocks
@@ -1365,44 +1487,43 @@ theorem verify_spec (L : Link) (p : Part) (h : Host) (hp : L.parts = [p]) (hh : 
   have hrR : HoldsL S s3 r R.r := by rw [eb2] at hr; exact hr
   have hredR : Holds S s3 red (rndClaim S (P.a0 + 5) P.b1 2 R.rv L.entryVars) := by
     rw [eb2, ea2, ha1] at hred; exact hred
-  refine Spec.bindT (recv_at hE3.inv L.ncols hC) ?_
-  rintro tVals s4 hE4 ⟨htv, -, ha4, hb4, -, he4⟩
-  have htvR : HoldsL S s4 tVals R.tv := by rw [ea3] at htv; exact htv
+  refine Spec.bindT (recv_at hE3.inv 1 (by decide)) ?_
+  rintro tVals s4 hE4 ⟨htv, htvl, ha4, hb4, -, he4⟩
+  have htvR : Holds S s4 (tVals.getD 0 0) R.tv := by
+    have := HoldsL.getD htv 0 (by rw [htvl]; decide)
+    rw [ea3] at this
+    exact this
   refine Spec.bindT (recv1_at hE4.inv) ?_
   rintro access s5 hE5 ⟨hacc, ha5, hb5, hq5, he5⟩
   have haccR : Holds S s5 access R.acc := by rw [ha4, ea3] at hacc; exact hacc
   have hE15 := (((hE2.trans hE3).trans hE4).trans hE5)
-  have hgl : L.ncols < c.gamma.length := by rw [All₂.length hga, List.length_map, List.length_range, hK]; omega
-  refine Spec.bindT (entryEval_spec hE5.inv L p hp hpl hix c (HoldsL.mono hE15 hga) hgl (HoldsL.mono hE15 htb)
-    (HoldsL.mono hE5 htvR) (HoldsL.mono hE5 (HoldsL.mono hE4 hrR))) ?_
+  refine Spec.bindT (entryEval_spec hE5.inv L p hp hpl hix c (hga.mono hE15) (HoldsL.mono hE15 htb)
+    (htvR.mono hE5) (HoldsL.mono hE5 (HoldsL.mono hE4 hrR))) ?_
   rintro mR s6 hE6 ⟨hmR, hc6, he6⟩
   refine Spec.bindT (mul_spec hE6.inv (haccR.mono hE6) hmR) ?_
   rintro m1 s7 hE7 ⟨hm1, hc7, he7⟩
   refine Spec.bindT (add_spec hE7.inv ((((hredR.mono hE4).mono hE5).mono hE6).mono hE7) hm1) ?_
   rintro z1 s8 hE8 ⟨hz1, hc8, he8⟩
-  have htvl : R.tv.length = L.ncols := by simp [R, run]
-  rw [List.take_of_length_le (Nat.le_of_eq htvl)] at hz1
   refine Spec.bind (assertZero_spec hE8.inv hz1) ?_
   rintro _ s9 hE9 ⟨hc9, he9⟩
   have hc95 : s9.cur = s5.cur := by rw [hc9, hc8, hc7, hc6]
   have ea9 : s9.cur.apos = P.a2 := by
-    rw [hc95, ha5, ha4, ea3]; show _ = cur.apos + 5 + 10 * L.entryVars + 5 * L.ncols + 5; omega
+    rw [hc95, ha5, ha4, ea3]; show _ = cur.apos + 5 + 10 * L.entryVars + 10; omega
   have eb9 : s9.cur.sblocks = P.b1 + L.entryVars := by rw [hc95, hb5, hb4, eb3]
   have hE19 := ((((hE15.trans hE6).trans hE7).trans hE8).trans hE9)
   have hE59 := (((hE6.trans hE7).trans hE8).trans hE9)
   have hrl : r.length = L.entryVars := by rw [All₂.length hrR]; simp [R, run]
   have hB := verifyBatch_spec hE9.inv L.bitVars
-    { seg := p.seg, lo := p.slotVars, shared := List.take p.entryVars r, values := List.take L.ncols tVals,
-      weights := tWeights c p, runs := wordRuns 0 0 p.columns.length (p.columns.map p.word) c.tauB }
-    (vs := R.tv) (sh := R.r.take p.entryVars)
-    (by
-      have := All₂.takeN L.ncols (HoldsL.mono hE59 (HoldsL.mono hE5 htvR))
-      rwa [List.take_of_length_le (Nat.le_of_eq htvl)] at this)
+    { seg := p.seg, lo := p.slotVars, shared := List.take p.entryVars r, values := [tVals.getD 0 0],
+      weights := tWeights c p }
+    (vs := [R.tv]) (sh := R.r.take p.entryVars)
+    (.cons ((htvR.mono hE5).mono hE59) .nil)
     (All₂.takeN _ (HoldsL.mono hE59 (HoldsL.mono hE5 (HoldsL.mono hE4 hrR))))
     (by rw [hc95]; exact hq5)
-    (fun xv => p.columns.map fun base =>
-      prodL (List.zipWith (fun a b => 1 + a + b) R.tb (xv.take 6) ++ facs (tWord p base) (xv.drop 6) 0))
-    (fun x xv s' c' hE hx _ => tWeights_spec hE.inv c p (HoldsL.mono hE (HoldsL.mono hE19 htb)) hx)
+    (fun xv => [Dsig.Spine.rlc R.ga (p.columns.map fun base =>
+      prodL (List.zipWith (fun a b => 1 + a + b) R.tb (xv.take 6) ++ facs (tWord p base) (xv.drop 6) 0))])
+    (fun x xv s' c' hE hx _ => tWeights_spec hE.inv c p (HoldsL.mono hE (HoldsL.mono hE19 htb))
+      ((hga.mono hE19).mono hE) hx)
   have hfv : p.seg.vars - (List.take p.entryVars r).length = p.seg.vars - p.entryVars := by
     rw [List.length_take, hrl, Nat.min_eq_left hwk]
   simp only [SegClaims.freeVars, hfv, ea9, eb9] at hB
@@ -1466,13 +1587,13 @@ theorem verify_spec (L : Link) (p : Part) (h : Host) (hp : L.parts = [p]) (hh : 
   refine Spec.bindT hrnd ?_
   rintro ⟨pt, red2⟩ s20 hE20 ⟨hpt, hred2, ha20, hb20, -, -, he20⟩
   dsimp only at hpt hred2
-  refine Spec.bindT (recv_at hE20.inv (1 + L.coords + 2 * L.widths.length) (by omega)) ?_
+  refine Spec.bindT (recv_at hE20.inv (2 + 2 * L.widths.length) (by omega)) ?_
   rintro vals s21 hE21 ⟨hvals, hvl, ha21, hb21, hq21, he21⟩
   rw [ha20] at hvals
   have hE1921 := hE20.trans hE21
   have hE1121 := ((hE117.trans hE18).trans hE19').trans hE1921
   have hvR : HoldsL S s21 vals R.vals := hvals
-  refine Spec.bindT (rowSummand_spec hE21.inv L c (HoldsL.mono hE1121 hga) (hmu.mono hE1121)
+  refine Spec.bindT (rowSummand_spec hE21.inv L (hmu.mono hE1121)
     (((hlam.mono hE17).mono hE18 |>.mono hE19').mono hE1921) ((hlam2.mono hE18 |>.mono hE19').mono hE1921)
     (HoldsL.mono hE1121 hal) hvR (by rw [hvl]; omega)) ?_
   rintro summ s22 hE22 ⟨hsumm, hc22, he22⟩
@@ -1495,28 +1616,27 @@ theorem verify_spec (L : Link) (p : Part) (h : Host) (hp : L.parts = [p]) (hh : 
   have hptl : pt.length = h.rowVars := by rw [All₂.length hpt26]; simp [R, run]
   -- the host batch
   have hB2 := verifyBatch_spec hE27.inv L.bitVars
-    { seg := h.seg, lo := h.strideVars, shared := List.drop h.portVars pt, values := List.take (1 + L.coords) vals,
-      weights := hWeights L.coords c (List.map (fun p => p.enWord :: p.coordWords) h.ports) eqPi,
-      runs := wordRuns 1 h.ports.length (1 + L.coords) (List.map (fun p => p.enWord :: p.coordWords) h.ports).flatten
-        (c.tauB ++ eqPi.take h.ports.length) }
-    (vs := R.vals.take (1 + L.coords)) (sh := R.pt.drop h.portVars)
+    { seg := h.seg, lo := h.strideVars, shared := List.drop h.portVars pt, values := List.take 2 vals,
+      weights := hWeights c h eqPi }
+    (vs := R.vals.take 2) (sh := R.pt.drop h.portVars)
     (All₂.takeN _ (HoldsL.mono hE27 (HoldsL.mono hE2126 hvR)))
     (All₂.dropN _ (HoldsL.mono hE27 hpt26))
     (by rw [hc27, hc2621]; exact hq21)
-    (fun xv => (List.range (1 + L.coords)).map (gatherV R.tb (eqTabL (R.pt.take h.portVars)) xv
-      (h.ports.map fun (q : Port) => q.enWord :: q.coordWords)))
-    (fun x xv s' c' hE hx hxl => hWeights_spec hE.inv L.coords c _ (HoldsL.mono hE hpi)
-      (HoldsL.mono hE (HoldsL.mono hE127 htb)) hx hlen (fun ws hws w hw => by
+    (fun xv => [gatherV R.tb (eqTabL (R.pt.take h.portVars)) xv (h.ports.map fun (q : Port) => q.enWord :: q.coordWords) 0,
+      Dsig.Spine.rlc R.ga ((List.range L.coords).map fun k => gatherV R.tb (eqTabL (R.pt.take h.portVars)) xv
+        (h.ports.map fun (q : Port) => q.enWord :: q.coordWords) (1 + k))])
+    (fun x xv s' c' hE hx hxl => hostWeights_spec hE.inv c h L.coords hpne hco (HoldsL.mono hE hpi)
+      (HoldsL.mono hE (HoldsL.mono hE127 htb)) ((hga.mono hE127).mono hE) hx (fun q hq' w hw => by
         rw [hxl]
         show w < 2 ^ (h.seg.vars - (List.drop h.portVars pt).length - 6)
         rw [List.length_drop, hptl, hhs, Host.rowVars]
-        have := hwd ws hws w hw
+        have := hwd q hq' w hw
         rwa [show h.laneVars + h.strideVars - (h.portVars + h.laneVars - h.portVars) = h.strideVars by omega]))
   have hfv2 : h.seg.vars - (List.drop h.portVars pt).length = h.strideVars := by
     rw [List.length_drop, hptl, hhs, Host.rowVars]; omega
   have ea27 : s27.cur.apos = P.a4 := by
     rw [hc27, hc2621, ha21, ha20]
-    show _ = P.a3 + 5 * L.rowDegree * h.rowVars + 5 * (1 + L.coords + 2 * L.widths.length); omega
+    show _ = P.a3 + 5 * L.rowDegree * h.rowVars + 5 * (2 + 2 * L.widths.length); omega
   have eb27 : s27.cur.sblocks = P.b3 + 1 + h.rowVars := by rw [hc27, hc2621, hb21, hb20]
   simp only [SegClaims.freeVars, hfv2, ea27, eb27] at hB2
   refine Spec.bind hB2 ?_
@@ -1527,9 +1647,9 @@ theorem verify_spec (L : Link) (p : Part) (h : Host) (hp : L.parts = [p]) (hh : 
   have hB3 := verifyBatch_spec hE28.inv L.bitVars
     { seg := h.ptrSeg, lo := 6, shared := pt,
       values := List.flatMap (fun x => [x.fst, x.snd])
-        ((List.take L.widths.length (List.drop (1 + L.coords) vals)).zip (List.drop (1 + L.coords + L.widths.length) vals)),
+        ((List.take L.widths.length (List.drop 2 vals)).zip (List.drop (2 + L.widths.length) vals)),
       weights := pWeights L r }
-    (vs := ((R.vals.drop (1 + L.coords)).take L.widths.length |>.zip (R.vals.drop (1 + L.coords + L.widths.length))).flatMap
+    (vs := ((R.vals.drop 2).take L.widths.length |>.zip (R.vals.drop (2 + L.widths.length))).flatMap
       fun q => [q.1, q.2]) (sh := R.pt)
     (HoldsL.zipFlat (All₂.takeN _ (All₂.dropN _ (HoldsL.mono hE2128 hvR))) (All₂.dropN _ (HoldsL.mono hE2128 hvR)))
     (HoldsL.mono hE28 (HoldsL.mono hE27 hpt26))
@@ -1587,14 +1707,14 @@ theorem verify_spec (L : Link) (p : Part) (h : Host) (hp : L.parts = [p]) (hh : 
 exactly when `VChecks` holds of the values at the stream offsets `pos` and `run` name. -/
 theorem verify_accepts_iff (L : Link) (p : Part) (h : Host) (hp : L.parts = [p]) (hh : L.hosts = [h])
     (hsh : L.shared = false) (hix : L.indexed = true) (hpl : L.placement.2 = [0])
-    (hwk : p.entryVars ≤ L.entryVars) (hC : 0 < L.ncols) (hD : 0 < L.rowDegree)
+    (hwk : p.entryVars ≤ L.entryVars) (hD : 0 < L.rowDegree)
     (hhs : h.seg.vars = h.laneVars + h.strideVars) (hps : h.ptrSeg.vars = h.laneVars + 6 + h.portVars)
-    (hlen : ∀ ws ∈ h.ports.map (fun q => q.enWord :: q.coordWords), 1 + L.coords ≤ ws.length)
-    (hwd : ∀ ws ∈ h.ports.map (fun q => q.enWord :: q.coordWords), ∀ w ∈ ws, w < 2 ^ (h.strideVars - 6))
+    (hpne : h.ports ≠ []) (hco : ∀ q ∈ h.ports, q.coordWords.length = L.coords)
+    (hwd : ∀ q ∈ h.ports, ∀ w ∈ q.enWord :: q.coordWords, w < 2 ^ (h.strideVars - 6))
     (cur : Cursor) (hq : cur.squeezing = false) (epos : Nat) :
     accepts ((verify (F := bin320) L).run { cur, epos }).2.prog S ↔
       VChecks S L p h (pos L p h cur.apos cur.sblocks) (run S L p h (pos L p h cur.apos cur.sblocks)) epos :=
-  accepts_iff _ cur epos (verify_spec L p h hp hh hsh hix hpl hwk hC hD hhs hps hlen hwd cur hq epos).1
+  accepts_iff _ cur epos (verify_spec L p h hp hh hsh hix hpl hwk hD hhs hps hpne hco hwd cur hq epos).1
 
 #assert_std_axioms verify_spec verify_accepts_iff
 

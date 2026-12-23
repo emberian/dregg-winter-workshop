@@ -1269,7 +1269,6 @@ fn same_link_shape(a: &PointerLinkProof, b: &PointerLinkProof) -> bool {
         && a.hosts.len() == b.hosts.len()
         && a.hosts.iter().zip(&b.hosts).all(|(x, y)| {
             rows(&x.row_rounds, &y.row_rounds)
-                && x.coords.len() == y.coords.len()
                 && x.chunk.len() == y.chunk.len()
                 && x.mirror.len() == y.mirror.len()
                 && batch(&x.host_batch, &y.host_batch)
