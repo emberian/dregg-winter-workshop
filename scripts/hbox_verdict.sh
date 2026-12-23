@@ -133,9 +133,10 @@ absent_checkout() { # the path manifest $1 reads outside the repository, if it i
 }
 
 # Crates that run in the browser (dreggference/web/scripts/build-wasm.sh), as
-# "<target> <manifest> [cargo args]".
+# "<target> <manifest> [cargo args]". The wallet's module has no imports: getrandom 0.4 ends in its own
+# `__getrandom_v03_custom`, behind the cfg its build.sh sets.
 WASM_STEPS=(
-  "wasm32-unknown-unknown dreggference/web/wallet-ext/wallet-wasm/Cargo.toml"
+  "wasm32-unknown-unknown dreggference/web/wallet-ext/wallet-wasm/Cargo.toml --config 'target.wasm32-unknown-unknown.rustflags=[\"--cfg=getrandom_backend=\\\"custom\\\"\"]'"
   "wasm32-unknown-unknown dreggference/web/wallet-ext/prover-wasm/Cargo.toml"
   "wasm32-unknown-unknown dreggference/web/action-gate-wasm/Cargo.toml"
   "wasm32-unknown-unknown consensus/Cargo.toml --features browser-finality --example history_web --example finality_web"

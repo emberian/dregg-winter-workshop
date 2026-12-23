@@ -166,6 +166,7 @@ mod tests {
     use crate::commit::commit_fp;
     use crate::params::ColumnKind;
     use crate::prover::prove_open;
+    use crate::ring71::SecurityTier;
     use crate::verifier::verify_open;
     use dsig_field::ext5::Ext5;
     use dsig_field::rng::SplitMix64;
