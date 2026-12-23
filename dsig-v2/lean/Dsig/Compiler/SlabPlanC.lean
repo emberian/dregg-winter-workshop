@@ -542,6 +542,33 @@ end Group
 
 /-! ## The slot table: each template word's input port or slot rank -/
 
+/-- Each input port's word with its first position, so that a template of many ports costs one lookup a
+word. -/
+def portIdx (ins : List Nat) : Std.HashMap Nat Nat :=
+  ins.zipIdx.foldl (fun m p => m.insertIfNew p.1 p.2) {}
+
+theorem portIdx_go (i : Nat) : ∀ (l : List Nat) (k : Nat) (m : Std.HashMap Nat Nat),
+    ((l.zipIdx k).foldl (fun m p => m.insertIfNew p.1 p.2) m)[i]? = (m[i]?).or ((posOf i l).map (· + k))
+  | [], k, m => by simp [posOf]
+  | y :: l, k, m => by
+    rw [List.zipIdx_cons, List.foldl_cons, portIdx_go i l (k + 1), Std.HashMap.getElem?_insertIfNew,
+      show posOf i (y :: l) = if y = i then some 0 else (posOf i l).map (· + 1) from rfl]
+    by_cases hy : y = i
+    · subst hy
+      cases hm : m[y]? with
+      | none =>
+        have : y ∉ m := by rw [← Std.HashMap.isSome_getElem?_iff_mem, hm]; simp
+        simp [this]
+      | some v =>
+        have : y ∈ m := by rw [← Std.HashMap.isSome_getElem?_iff_mem, hm]; rfl
+        simp [this]
+    · simp only [beq_iff_eq, hy, false_and, ite_false, Option.map_map]
+      congr 2
+      funext p; simp only [Function.comp]; omega
+
+theorem portIdx_eq (ins : List Nat) (i : Nat) : (portIdx ins)[i]? = posOf i ins := by
+  rw [portIdx, portIdx_go]; simp
+
 def slotStep (ins : List Nat) (acc : Array (Nat ⊕ Nat) × Nat) (i : Nat) : Array (Nat ⊕ Nat) × Nat :=
   match posOf i ins with
   | some p => (acc.1.push (.inl p), acc.2)
@@ -551,6 +578,32 @@ def slotStep (ins : List Nat) (acc : Array (Nat ⊕ Nat) × Nat) (i : Nat) : Arr
 the `r`-th slot word. One pass. -/
 def slotTbl (ins : List Nat) (n : Nat) : Array (Nat ⊕ Nat) :=
   ((List.range n).foldl (slotStep ins) (#[], 0)).1
+
+/-- `slotTbl` with the ports looked up in `portIdx`. -/
+def slotTblF (ins : List Nat) (n : Nat) : Array (Nat ⊕ Nat) :=
+  let m := portIdx ins
+  ((List.range n).foldl (fun (acc : Array (Nat ⊕ Nat) × Nat) i => match m[i]? with
+    | some p => (acc.1.push (.inl p), acc.2)
+    | none => (acc.1.push (.inr acc.2), acc.2 + 1)) (#[], 0)).1
+
+@[csimp] theorem slotTbl_eq_F : @slotTbl = @slotTblF := by
+  funext ins n
+  simp only [slotTbl, slotTblF, portIdx_eq]
+  rfl
+
+/-- A template's slot words, its ports looked up in `portIdx`. -/
+def freeC (tm : Tmpl) : List Nat :=
+  let m := portIdx tm.ins
+  (List.range tm.key.base.numWords).filter fun x => (m[x]?).isNone
+
+@[csimp] theorem free_eq_C : @Tmpl.free = @freeC := by
+  funext tm
+  symm
+  simp only [freeC, Tmpl.free, portIdx_eq]
+  refine List.filter_congr fun x _ => ?_
+  cases h : posOf x tm.ins with
+  | none => have := posOf_eq_none.1 h; simp [this]
+  | some p => have := posOf_mem h; simp [this]
 
 /-- The table's entry for word `i`, as a formula. -/
 def entry (ins : List Nat) (i : Nat) : Nat ⊕ Nat :=
@@ -628,6 +681,17 @@ theorem slotMapC_eq (ins : List Nat) (n : Nat) (base : Nat → Nat) (al : Array 
       rw [posOf_free ins n i hi hp]
       rfl
   · simp [hi]
+
+/-- `gend` with each template's slot words counted by `freeC`. -/
+def gendC (lay : Layout) : Nat → List (Tmpl × List Nat × Nat) → Nat
+  | b, [] => b
+  | _, g :: L => gendC lay (lay.fin (freeC g.1).length g.2.1.length g.2.2) L
+
+@[csimp] theorem gend_eq_C : @gend = @gendC := by
+  funext lay b L
+  induction L generalizing b with
+  | nil => rfl
+  | cons g L ih => simp only [gend, gendC, ih, ← free_eq_C]; rfl
 
 /-! ## The groups' records -/
 

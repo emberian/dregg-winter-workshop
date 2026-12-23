@@ -3,9 +3,11 @@
 //! On the zkVM targets (`riscv64im-succinct-zkvm-elf`, `riscv32im-succinct-zkvm-elf`), `_start`
 //! sets `sp` and calls the guest; the calls are ECALLs of the ABI of `RvLift.Isa.Sem`:
 //! `a7 = 93` exit(a0), `a7 = 64` write(fd = a0 = 1, ptr = a1, len = a2), `a7 = 0x100` marker(a0),
-//! which delimits the measured region. On any other target the same guests run natively
-//! (standard output, process exit status), which gives their expected outputs.
+//! which delimits the measured region, `a7 = 63` read(fd = a0 = 0, ptr = a1, len = a2) of the private input. On any other target the same guests run natively
+//! (standard input and output, process exit status), which gives their expected outputs.
 #![cfg_attr(target_os = "zkvm", no_std)]
+
+pub mod art;
 
 #[cfg(target_os = "zkvm")]
 mod rt {
@@ -21,6 +23,12 @@ mod rt {
     }
     pub fn write(bytes: &[u8]) {
         unsafe { asm!("ecall", in("a0") 1usize, in("a1") bytes.as_ptr(), in("a2") bytes.len(), in("a7") 64usize) }
+    }
+    /// Fill `words` from the private input; how many whole words it held.
+    pub fn read(words: &mut [u64]) -> usize {
+        let mut n = 0usize;
+        unsafe { asm!("ecall", inlateout("a0") n, in("a1") words.as_mut_ptr(), in("a2") 8 * words.len(), in("a7") 63usize) }
+        n / 8
     }
 
     #[panic_handler]
@@ -39,9 +47,26 @@ mod rt {
         use std::io::Write;
         std::io::stdout().write_all(bytes).unwrap();
     }
+    pub fn read(words: &mut [u64]) -> usize {
+        use std::io::Read;
+        for (k, w) in words.iter_mut().enumerate() {
+            let mut b = [0u8; 8];
+            if std::io::stdin().read_exact(&mut b).is_err() { return k; }
+            *w = u64::from_le_bytes(b);
+        }
+        words.len()
+    }
 }
 
-pub use rt::{exit, marker, write};
+pub use rt::{exit, marker, read, write};
+
+/// Write the first `n` bytes of `words`.
+pub fn write_digest_tail(words: &[u64], n: usize) {
+    // the words' own bytes: both the guest and the machines it runs on natively are little-endian
+    write(&unsafe { core::slice::from_raw_parts(words.as_ptr().cast::<u8>(), 8 * words.len()) }[..n]);
+}
+
+pub fn write_digest(d: &art::Digest) { write_digest_tail(d, art::DIGEST_BYTES); }
 
 pub fn write_hex(bytes: &[u8]) {
     let hex = b"0123456789abcdef";

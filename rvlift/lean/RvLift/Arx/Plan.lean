@@ -22,9 +22,15 @@ tier, whose `next` is `segNext`, and what the receiver computes from the ELF and
 once, with the constants of the abstract state where the segment starts (`segCfg`), and for each
 instance checks that the abstract state agrees with the constants the program was lifted with
 (`AState.check`), computes where each input word comes from (`AState.links`: a constant or an
-earlier output word, which the proof's wiring enforces), the output words it pins (`AState.pins`:
-condition registers to `1`, output bytes to the public output) and the abstract state after it
+earlier output word, which the proof's wiring enforces), the output words it pins (`AState.pins`: condition registers to `1`) and the abstract state after it
 (`AState.next`).
+
+**Private input and public output.** The bytes a run writes are words of the instances
+(`AState.out`), so a plan does not depend on what is written: the key's public words are those words
+(`RvLift.Arx.rvKey`). The bytes a run reads are free words: a `read` call is a region of its own
+(`Piece.read`, `readNext`), one instance with no operation whose port words are the input's next
+eight-byte words, stored at the buffer (`readRecs`). `AState.inp` lists them in the order they were
+read; nothing else of the key names them, and `RvLift.Arx.tier_run` says some input holds them.
 -/
 
 namespace RvLift.Arx
@@ -49,10 +55,12 @@ structure AState where
   /-- The stores since the last time the stores went into the port (or the start), newest last,
   over the port's cells. -/
   log : List (Rec AVal)
-  /-- How many bytes of the public output have been written. -/
-  outLen : Nat
+  /-- The public output written so far, each byte the low byte of a word. -/
+  out : List AVal := []
   /-- Every port access so far, in order. -/
   acc : List AAcc := []
+  /-- The private input read so far, eight bytes a word. -/
+  inp : List AVal := []
   deriving DecidableEq, Repr
 
 def AState.reg (A : AState) (r : Reg) : AVal := if r = 0 then .const 0 else A.regs.getD r.val (.const 0)
@@ -62,7 +70,6 @@ def AState.init (e : Elf) : AState where
   pc := e.entry.toBitVec
   regs := (List.range 32).map fun i => if i = 2 then .const ABI.initialSp else .const 0
   log := []
-  outLen := 0
 
 /-- The image's byte at `x` when no port access may have written it: before the first access, or
 a byte of a non-writable segment (the port holds no cell with one). -/
@@ -283,67 +290,97 @@ def accA (L : Lifted) (k : Nat) (x : PA) : AAcc :=
 
 /-- The abstract state after instance `k` of `L`: stores of earlier instances that the instance
 overwrote entirely are dropped, and all of them when the instance wrote the stores into the port;
-its port accesses are appended. -/
+its port accesses and the bytes it wrote are appended. -/
 def AState.next (L : Lifted) (k : Nat) (A : AState) : Option AState :=
   if (List.finRange 32).all (fun r => (symA L k A (L.fin.rd r)).isSome) &&
       L.fin.log.all (fun r => (symA L k A r.y).isSome) &&
+      L.fin.out.all (fun y => (symA L k A y).isSome) &&
       L.fin.acc.all (fun x => L.prog.outputs.contains x.key && x.wr.all L.prog.outputs.contains) then
     some { pc := L.fin.pc
            regs := (List.range 32).map fun i => if h : i < 32 then (symA L k A (L.fin.rd ⟨i, h⟩)).getD (.const 0)
              else .const 0
            log := (if L.fin.flushed then [] else A.log.filter (fun r => !L.fin.log.any (r.within ·))) ++
              L.fin.log.map fun r => { r with y := (symA L k A r.y).getD (.const 0) }
-           outLen := A.outLen + L.fin.out.size
-           acc := A.acc ++ L.fin.acc.toList.map (accA L k) }
+           out := A.out ++ L.fin.out.toList.map fun y => (symA L k A y).getD (.const 0)
+           acc := A.acc ++ L.fin.acc.toList.map (accA L k)
+           inp := A.inp }
   else none
 
-/-- The output words the receiver pins: each condition register to `1`, and each output byte the
-region computed to the public byte at its place. Output bytes that are constants are checked here. -/
-def AState.pins (L : Lifted) (A : AState) (pub : List (BitVec 8)) : Option (List (Nat × Word)) :=
-  let outs := L.fin.out.toList.zipIdx
-  if A.outLen + L.fin.out.size ≤ pub.length &&
-      outs.all (fun (y, k) => match y with
-        | .const c => c.setWidth 8 == pub.getD (A.outLen + k) 0
-        | .reg i _ => i ∈ L.prog.outputs
-        | _ => false) then
-    some ((List.range L.fin.conds.size).map (fun q => (q, 1)) ++
-      outs.filterMap fun (y, k) => match y with
-        | .reg i _ => some (L.prog.outputs.idxOf i, (pub.getD (A.outLen + k) 0).setWidth 64)
-        | _ => none)
+/-- The output words the receiver pins: each condition register to `1`. -/
+def AState.pins (L : Lifted) : List (Nat × Word) := (List.range L.fin.conds.size).map (·, 1)
+
+/-! ## A read of the private input -/
+
+/-- The records of the words `vs` stored from `a` on, eight bytes each. -/
+def readRecs (a : Word) : List AVal → List (Rec AVal)
+  | [] => []
+  | v :: vs => ⟨a, .sd, v⟩ :: readRecs (a + 8) vs
+
+/-- The instruction at `A`'s pc is the one the ELF holds there: no store shares a byte with it, and
+once the plan made a port access it lies in a non-writable segment. -/
+def AState.fetches (e : Elf) (A : AState) (i : Instr) : Bool :=
+  aligned2 A.pc && decodeWord (e.codeWord A.pc) == some (i, 4) && (A.log.all fun r => !r.overlaps A.pc 4) &&
+    (A.acc.isEmpty || (List.range 4).all fun i => (e.romByte (A.pc + BitVec.ofNat 64 i)).isSome)
+
+/-- The words a `read` region's one instance takes from the input. -/
+def readWords (k m : Nat) : List AVal := (List.range m).map (.out k ·)
+
+/-- **A `read` call of `8 * m` bytes** at a buffer whose address `A` knows: one instance, of the
+program with no operation and no output whose `m` inputs are free; the state after it holds them at
+the buffer, and their count of bytes in `a0`. -/
+def readNext (e : Elf) (A : AState) (k m : Nat) : Option (AState × List (Inst (Prog 64 × Nat))) :=
+  if A.fetches e .ecall && A.reg ABI.regA7 == .const ABI.callRead && A.reg ABI.regA0 == .const 0 &&
+      A.reg ABI.regA2 == .const (BitVec.ofNat 64 (8 * m)) && decide (8 * m < 2 ^ 64) then
+    match A.reg ABI.regA1 with
+    | .const a => some ({ A with
+        pc := A.pc + 4
+        regs := (List.range 32).map fun i => if i = 10 then .const (BitVec.ofNat 64 (8 * m)) else A.regs.getD i (.const 0)
+        log := A.log ++ readRecs a (readWords k m)
+        inp := A.inp ++ readWords k m }, [⟨(⟨m, [], []⟩, m), [], []⟩])
+    | .out .. => none
   else none
 
 /-! ## The whole plan -/
 
 /-- `reps` instances of `L` from instance number `k` in state `A`: each one's program, the sources of
 its input words and its pinned output words, and the abstract state after them. -/
-def expandReps (e : Elf) (pub : List (BitVec 8)) (g : Seg) (cfg : Cfg) (L : Lifted) :
+def expandReps (e : Elf) (g : Seg) (cfg : Cfg) (L : Lifted) :
     Nat → Nat → AState → Option (AState × List (Inst (Prog 64 × Nat)))
   | 0, _, A => some (A, [])
   | r + 1, k, A =>
     if A.check e cfg L g.pc then
-      match A.links e g.srcs, A.pins L pub, A.next L k with
-      | some ls, some ps, some A' =>
-        (expandReps e pub g cfg L r (k + 1) A').map fun res => (res.1, ⟨(L.prog, g.nport), ls, ps⟩ :: res.2)
-      | _, _, _ => none
+      match A.links e g.srcs, A.next L k with
+      | some ls, some A' =>
+        (expandReps e g cfg L r (k + 1) A').map fun res => (res.1, ⟨(L.prog, g.nport), ls, AState.pins L⟩ :: res.2)
+      | _, _ => none
     else none
 
 instance : Inhabited (Inst (Prog 64 × Nat)) := ⟨⟨(⟨0, [], []⟩, 0), [], []⟩⟩
 
 /-- **One segment of the plan**, from instance number `k` in state `A`: its region lifted once with
 every constant `A` knows (`segCfg`), then `reps` instances of the lifted program. This is the
-segment tier's `next` (`RvLift.Arx.liftTier`); a plan's instances are `Tier.expand` of it from
+segment tier's `next` at a segment (`RvLift.Arx.liftTier`); a plan's instances are `Tier.expand` of it from
 `AState.init`. -/
-def segNext (e : Elf) (pub : List (BitVec 8)) (A : AState) (k : Nat) (g : Seg) :
+def segNext (e : Elf) (A : AState) (k : Nat) (g : Seg) :
     Option (AState × List (Inst (Prog 64 × Nat))) :=
   let cfg := segCfg e A g
   match lift cfg g.pc g.n g.dirs with
-  | some L => expandReps e pub g cfg L.flat g.reps k A
+  | some L => expandReps e g cfg L.flat g.reps k A
   | none => none
 
-/-- The abstract state at the end of a plan is the exit call with code `0`, all of `pub` written. -/
-def AState.exits (e : Elf) (A : AState) (pub : List (BitVec 8)) : Bool :=
-  aligned2 A.pc && decodeWord (e.codeWord A.pc) == some (.ecall, 4) && A.reg ABI.regA7 == .const ABI.callExit &&
-    A.reg ABI.regA0 == .const 0 && A.outLen == pub.length &&
-    (A.log.all fun r => !r.overlaps A.pc 4) && (A.acc.isEmpty || (List.range 4).all fun i => (e.romByte (A.pc + BitVec.ofNat 64 i)).isSome)
+/-- A region of a plan: a segment, or a `read` call of that many eight-byte words. -/
+inductive Piece where
+  | seg (g : Seg)
+  | read (words : Nat)
+  deriving Repr
+
+/-- One region of the plan, from instance number `k` in state `A`. -/
+def Piece.next (e : Elf) (A : AState) (k : Nat) : Piece → Option (AState × List (Inst (Prog 64 × Nat)))
+  | .seg g => segNext e A k g
+  | .read m => readNext e A k m
+
+/-- The abstract state at the end of a plan is the exit call with code `0`. -/
+def AState.exits (e : Elf) (A : AState) : Bool :=
+  A.fetches e .ecall && A.reg ABI.regA7 == .const ABI.callExit && A.reg ABI.regA0 == .const 0
 
 end RvLift.Arx

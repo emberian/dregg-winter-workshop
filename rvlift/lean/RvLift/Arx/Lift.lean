@@ -38,12 +38,15 @@ instructions, AND with a constant and the OR of operands whose possibly-set bits
 (the masks: `slli` then `srliw` then `or` is a rotation) are linear and cost no advice word; an
 addition, a subtraction, an unsigned comparison and the AND or OR of two registers cost one. A
 conditional branch becomes a **condition register**, which must be `1` for the region to go the
-listed way. A branch that goes the way of `off r m c w ≠ 0` (a counter tested against zero) writes
-no op: it is a **pending condition**, and at the region's end (`St.finish`) the pending
-conditions on one register are checked together: the values `-c` they exclude form runs of
-consecutive numbers, and one comparison per run (`B.chk`) says the register avoids the whole run.
-A loop body unrolled `k` times whose counter counts down by one checks its exit once, not `k`
-times. A product (`mul`, `mulhu`, `mulw`) is a `mul`, `mulhi` pair, the one row of the
+listed way. A branch that goes the way of a lazy sum differing from a constant (a counter tested against zero, a
+pointer against its end) writes
+no op: it is a **pending condition**, on the register that the sum's register is itself a constant more
+than (`B.root`), and at the region's end (`St.finish`) the pending
+conditions on one register are checked together: the values they exclude form runs, consecutive or
+evenly spaced, and one comparison per run (`B.chk`) says the register avoids the whole range.
+A loop body unrolled `k` times checks its exit once, not `k`
+times. A range is wider than what a spaced run excludes, so a program that skips over an excluded value
+does not meet its own check: `rv-arx` runs the plan it wrote and says so. A product (`mul`, `mulhu`, `mulw`) is a `mul`, `mulhi` pair, the one row of the
 multiplier that gives both words of the 128-bit product; the low and the high word of the same
 operands share it (`B.prodPair`, through `B.find`, the lookup of an op already written); the signed
 high words are that row less the operands the signs select (`B.mulhs`). A shift by a register is one
@@ -1103,12 +1106,25 @@ def St.lookup (cfg : Cfg) (σ : St) (r : Nat) (m base : Word) (op : LOp) : Optio
     else none
   else none
 
-/-- A branch on `x ≠ 0` (`bne x, x0` taken, `beq x, x0` not taken). -/
-def neZero (op : BOp) (d : Bool) : Bool := (op == .bne && d) || (op == .beq && !d)
+/-- A branch that goes the way of `x ≠ y` (`bne` taken, `beq` not taken). -/
+def neDir (op : BOp) (d : Bool) : Bool := (op == .bne && d) || (op == .beq && !d)
+
+/-- `x ≠ y` as a lazy sum being nonzero: its register, its constant and its width. -/
+def neOff : Sym → Sym → Option (Nat × Word × Bool)
+  | .off r _ c w, .const k => if k = 0 then some (r, c, w) else if w then none else some (r, c - k, false)
+  | .const k, .off r _ c false => some (r, c - k, false)
+  | _, _ => none
+
+/-- The register and constant that `r + c` is after following the constant additions `r` was made by. -/
+def B.root (b : B) : Nat → Nat → Word → Nat × Word
+  | 0, r, c => (r, c)
+  | n + 1, r, c => match b.ops[r - b.nin]? with
+    | some (.addc i d) => if b.holds r (.addc i d) then b.root n i (c + d) else (r, c)
+    | _ => (r, c)
 
 /-- The instructions that read an `off` symbol without writing it: adding a constant, a load
-from a read-only table at a constant plus a register (`St.lookup`), and a branch on it being
-nonzero, which becomes a pending condition. `none` when the instruction or its operand is not of
+from a read-only table at a constant plus a register (`St.lookup`), and a branch on its differing from a
+constant, which becomes a pending condition. `none` when the instruction or its operand is not of
 that kind. -/
 def St.lazy (cfg : Cfg) (σ : St) (len : Word) (i : Instr) (dirs : List Bool) : Option (St × List Bool) :=
   match i with
@@ -1136,12 +1152,11 @@ def St.lazy (cfg : Cfg) (σ : St) (len : Word) (i : Instr) (dirs : List Bool) : 
   | .branch op rs1 rs2 imm =>
     match dirs with
     | d :: dirs' =>
-      if neZero op d && rs2 == 0 && (!d || aligned2 (σ.pc + imm.signExtend 64)) then
-        match σ.rd rs1 with
-        | .off r m c w =>
-          some ({ σ with pc := (if d then σ.pc + imm.signExtend 64 else σ.pc + len),
-                         pend := σ.pend ++ [(r, m, c, w)] }, dirs')
-        | _ => none
+      if neDir op d && (!d || aligned2 (σ.pc + imm.signExtend 64)) then
+        (neOff (σ.rd rs1) (σ.rd rs2)).map fun p =>
+          let q := σ.b.root σ.b.ops.size p.1 p.2.1
+          ({ σ with pc := (if d then σ.pc + imm.signExtend 64 else σ.pc + len),
+                    pend := σ.pend ++ [(q.1, ones, q.2, p.2.2)] }, dirs')
       else none
     | [] => none
   | _ => none
@@ -1200,13 +1215,25 @@ def B.chks (b : B) : List Chk → B × List Nat
     let ps := p.1.chks ks
     (ps.1, p.2 :: ps.2)
 
-/-- Split sorted distinct numbers into runs of consecutive ones: (first, length). -/
-def runsOf : List Nat → List (Nat × Nat)
-  | [] => []
-  | x :: xs =>
-    match runsOf xs with
-    | (y, n) :: rs => if x + 1 = y then (x, n + 1) :: rs else (x, 1) :: (y, n) :: rs
-    | [] => [(x, 1)]
+/-- Sorted distinct numbers as ranges (first, how many numbers it spans): consecutive ones, or three and
+more evenly spaced by at most a page, as one range. -/
+def runsOf (ns : List Nat) : List (Nat × Nat) := Id.run do
+  let xs := ns.toArray
+  let mut out : Array (Nat × Nat) := #[]
+  let mut i := 0
+  for _ in ns do
+    if i ≥ xs.size then break
+    let gap := xs.getD (i + 1) 0 - xs[i]!
+    let mut j := i
+    for _ in ns do
+      if j + 1 < xs.size && xs.getD (j + 1) 0 - xs[j]! == gap then j := j + 1 else break
+    if j > i && (gap == 1 || (j ≥ i + 2 && gap ≤ 4096)) then
+      out := out.push (xs[i]!, xs[j]! - xs[i]! + 1)
+      i := j + 1
+    else
+      out := out.push (xs[i]!, 1)
+      i := i + 1
+  return out.toList
 
 /-- The checks for the pending conditions: per register and width, one per run of the values the
 conditions exclude. `St.finish` checks that they cover every pending condition. -/

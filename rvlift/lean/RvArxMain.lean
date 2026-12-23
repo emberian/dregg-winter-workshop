@@ -1,22 +1,23 @@
 import RvLift
 import RvLift.Arx.PlanFile
+import RvLift.Arx.Free
 
 /-!
-`rv-arx whole PROGRAM.elf OUTDIR [--unroll K] [--target T]`: run the guest from its ELF's entry to
-its exit call, cut the run into segments (`cutRange`: runs of equal loop turns longer than 4,096
+`rv-arx whole PROGRAM.elf OUTDIR [--unroll K] [--target T] [--input FILE] [--no-port]`: run the guest on the private
+input `FILE` (empty unless given) from its ELF's entry to its exit call, cut the run into segments (`cutRange`: runs of equal loop turns longer than 4,096
 instructions become instances of the turn unrolled `K` times, or enough times to reach `T` instructions,
 of a loop nest the loop that leaves the least program text; everything else joins into single instances),
 lift each segment's region into an `Arx.Prog 64` (`RvLift.Arx.lift`, with every register and byte
 the abstract state knows as a constant: `RvLift.Arx.segCfg`), and write `OUTDIR/seg<i>.arxp` and
-`OUTDIR/plan.txt`, the plan the receiver reads (`RvLift.Arx.PlanFile`: the ELF's SHA-256, the public
-output and per segment the fields of its `Seg`, no instance), and the expansion the proof check reads
+`OUTDIR/plan.txt`, the plan the receiver reads (`RvLift.Arx.PlanFile`: the ELF's SHA-256 and per region
+the fields of its `Seg`, or a read of the input; no instance, no byte of the input or the output), and the expansion the proof check reads
 (`OUTDIR/insts.txt` and `OUTDIR/seg<i>.arxp`: per segment its program, per instance its links and pins).
 The expansion written is the receiver's own computation (`RvLift.Arx.PlanFile.expandBy`, `Tier.expand` of
 the segment tier), checked to agree byte for byte with the instances the emitter computed while cutting;
-`rv-recv` writes the same files from the ELF and `plan.txt` alone. When the plan makes port accesses or divisions the
-prover's `OUTDIR/free.txt` has a line `free <instance> <hex,…>` per instance: the values of the program's
-inputs after its links, in input order (`freeWords`). It checks that the run
-ends at the exit call with code `0` and the whole output (`RvLift.Arx.AState.exits`), which is what
+`rv-recv` writes the same files from the ELF and `plan.txt` alone. A `read` of the input
+is a region of its own. The plan is of the run's control path: another input whose run takes the same
+path has the same plan, and `rv-wit` computes its free words. It checks that the run
+ends at the exit call with code `0` (`RvLift.Arx.AState.exits`), which is what
 `RvLift.Arx.plan_sound` and `RvLift.Arx.whole_received` need.
 -/
 
@@ -56,6 +57,12 @@ def walk (e : Elf) (c : DCache) (known : Reg → Bool) (rom : UInt64 → Bool) (
     | .store sw rs1 _ imm =>
       let a := s.reg rs1 + UInt64.ofBitVec (imm.signExtend 64)
       for k in List.range sw.bytes do w := { w with stored := w.stored.insert (a + k.toUInt64) }
+    | .ecall =>
+      if s.regs[17] == 64 then
+        for k in List.range s.regs[12].toNat do
+          let x := s.regs[11] + k.toUInt64
+          if !rom x && !w.stored.contains x && !w.srcs.any (fun | .mem m => (x.toBitVec - m).toNat < 8 | _ => false) then
+            w := { w with srcs := w.srcs.push (.mem (word x).toBitVec) }
     | _ => pure ()
     if let some d := (sem i).writeReg then
       unless w.written.contains d do w := { w with written := w.written.push d }
@@ -63,17 +70,23 @@ def walk (e : Elf) (c : DCache) (known : Reg → Bool) (rom : UInt64 → Bool) (
     if let .branch .. := i then w := { w with dirs := w.dirs.push (s'.pc != s.pc + ⟨len⟩) }
     walk e c known rom word n s' w
 
-/-! ## The whole run: `rv-arx whole PROGRAM.elf OUTDIR [--unroll K] [--target T]` -/
+/-! ## The whole run -/
 
 /-- The pcs of every instruction the run executes before its exit call, then the exit call's pc,
-and the state at the exit call. -/
-def traceRun (c : DCache) (s0 : IState) (fuel : Nat) : Except String (Array UInt64 × IState) := Id.run do
+the trace positions of its reads of the input with their eight-byte words, and the state at the exit call. -/
+def traceRun (c : DCache) (s0 : IState) (fuel : Nat) : Except String (Array UInt64 × Array (Nat × Nat) × IState) := Id.run do
   let mut s := s0
   let mut pcs : Array UInt64 := #[]
+  let mut reads : Array (Nat × Nat) := #[]
   for _ in [0:fuel] do
     if s.status != .running then return .error s!"the run stopped at {s.pc} without the exit call"
     if (c.decodeAt s.pc (fetchI s)).map (·.1) == some .ecall && s.regs[17] == 93 then
-      return .ok (pcs.push s.pc, s)
+      return .ok (pcs.push s.pc, reads, s)
+    if (c.decodeAt s.pc (fetchI s)).map (·.1) == some .ecall && s.regs[17] == 63 then
+      let n := s.regs[12].toNat
+      if n % 8 != 0 then return .error s!"the read at {s.pc} asks for {n} bytes, not whole words"
+      if s.input.length < n then return .error s!"the read at {s.pc} asks for {n} bytes and the input has {s.input.length} left"
+      reads := reads.push (pcs.size, n / 8)
     pcs := pcs.push s.pc
     s := stepI c s
   return .error "fuel exhausted"
@@ -83,6 +96,8 @@ structure Region where
   start : Nat
   n : Nat
   reps : Nat
+  /-- The words of the input the region's one instruction reads. -/
+  read : Option Nat := none
   deriving Repr
 
 /-- Two stretches of the trace of `n` instructions (and the pc after them) are the same path. -/
@@ -150,18 +165,18 @@ partial def cutRange (pcs : Array UInt64) (h : PathHash) (heads : Array (Array N
       let runs := (runsOfHead pcs h vs lo hi big).filter fun (_, p, m) => m / turns p ≥ 1
       let text := runs.foldl (fun t (_, p, m) => t + turns p * p - (m / turns p) * turns p * p) (hi - lo)
       if text < best.1 then best := (text, runs)
-  if best.2.isEmpty then return #[⟨lo, hi - lo, 1⟩]
+  if best.2.isEmpty then return #[{ start := lo, n := hi - lo, reps := 1 }]
   let mut out := #[]
   let mut cur := lo
   for (s, p, m) in best.2 do
     let k := turns p
     out := out ++ cutRange pcs h heads unroll target big cur s
-    out := out.push ⟨s, k * p, m / k⟩
+    out := out.push { start := s, n := k * p, reps := m / k }
     cur := s + (m / k) * k * p
   return out ++ cutRange pcs h heads unroll target big cur hi
 
-/-- Cut the run (`pcs`, the exit call's pc last) into regions (`cutRange`). -/
-def cutRegions (pcs : Array UInt64) (unroll : Option Nat) (target big : Nat) : Array Region := Id.run do
+/-- Cut the run (`pcs`, the exit call's pc last) into regions: each read alone, the rest by `cutRange`. -/
+def cutRegions (pcs : Array UInt64) (reads : Array (Nat × Nat)) (unroll : Option Nat) (target big : Nat) : Array Region := Id.run do
   let len := pcs.size - 1
   let mut back : Std.HashMap UInt64 Nat := {}
   for t in [0:len] do
@@ -177,7 +192,14 @@ def cutRegions (pcs : Array UInt64) (unroll : Option Nat) (target big : Nat) : A
       if back.getD x 0 ≥ 2 then
         at_ := at_.insert x heads.size
         heads := heads.push #[t]
-  return cutRange pcs (PathHash.build pcs) heads unroll target big 0 len
+  let h := PathHash.build pcs
+  let mut out := #[]
+  let mut lo := 0
+  for (t, m) in reads do
+    out := out ++ cutRange pcs h heads unroll target big lo t
+    out := out.push { start := t, n := 1, reps := 1, read := some m }
+    lo := t + 1
+  return out ++ cutRange pcs h heads unroll target big lo len
 
 /-- The branch directions of `n` instructions from trace position `t`. -/
 def dirsAt (c : DCache) (mem : RvLift.Run.PMem) (pcs : Array UInt64) (t n : Nat) : List Bool := Id.run do
@@ -215,7 +237,7 @@ structure Clash where
 /-- One step of the abstract state through `reps` instances of `L` from instance `k`: the state
 after them and the instances, or the first instance that does not agree with `L` (`Clash`), or why
 the instances cannot be expanded. -/
-def tryReps (e : Elf) (pub : List (BitVec 8)) (g : Seg) (cfg : Cfg) (L : Lifted) :
+def tryReps (e : Elf) (g : Seg) (cfg : Cfg) (L : Lifted) :
     Nat → Nat → AState → Array (Inst (Prog 64 × Nat)) →
       Except String (Sum Clash (AState × Array (Inst (Prog 64 × Nat))))
   | 0, _, A, acc => .ok (.inr (A, acc))
@@ -233,9 +255,8 @@ def tryReps (e : Elf) (pub : List (BitVec 8)) (g : Seg) (cfg : Cfg) (L : Lifted)
       return .inl { regs := badR, bytes := badB.eraseDups, carry := badC, srcs := badS, at_ := A, insts := acc }
     unless A.check e cfg L g.pc do throw s!"instance {k}: a store covers the region's code, or the code is not in a non-writable segment"
     let some ls := A.links e g.srcs | throw s!"instance {k}: an input word has no source"
-    let some ps := A.pins L pub | throw s!"instance {k}: an output byte is not the public output's"
     let some A' := A.next L k | throw s!"instance {k}: a value of the final state is not known to the receiver"
-    tryReps e pub g cfg L r (k + 1) A' (acc.push ⟨(L.prog, g.nport), ls, ps⟩)
+    tryReps e g cfg L r (k + 1) A' (acc.push ⟨(L.prog, g.nport), ls, AState.pins L⟩)
 
 /-- The first instruction of a region the lifter refuses, found by bisecting on the prefix that
 lifts: its index, pc and decoding. `none` when every instruction lifts and the region's end does
@@ -263,10 +284,12 @@ instance disagrees (`tryReps`), found by lifting again; an input word with no so
 instance is read through the port instead. Where no one program serves all `reps` instances the
 segment is the longest prefix found that one does (`best`), and the caller plans the rest from the
 state after it: the first turn of a loop writes the stores before the loop into the port, and the
-later turns find them there. -/
-partial def segOf (e : Elf) (c' : DCache) (pub : List (BitVec 8)) (A : AState) (s : IState)
+later turns find them there. Without `port` no access goes through it: a region whose instances differ in an
+address is as many segments. That is the plan of a program whose addresses are all constants, whose stack stays
+known. -/
+partial def segOf (e : Elf) (c' : DCache) (A : AState) (s : IState)
     (pc : Word) (n reps : Nat) (dirs : List Bool) (k : Nat) (dReg : List Reg) (dByte : List Word)
-    (cr : List (Word × SWidth)) (dSrc : List Src) (best : Option Cut) : Except String Cut := do
+    (cr : List (Word × SWidth)) (dSrc : List Src) (best : Option Cut) (port : Bool) : Except String Cut := do
   let known := (List.finRange 32).filterMap fun r =>
     if r.val ≠ 0 && !dReg.contains r then match A.reg r with
       | .const v => some (r, v)
@@ -288,6 +311,7 @@ partial def segOf (e : Elf) (c' : DCache) (pub : List (BitVec 8)) (A : AState) (
   let lifted : Except String (Seg × Lifted) := match lift (segCfg e A g0) pc n dirs, cr.isEmpty && dSrc.isEmpty with
     | some L, true => pure (g0, L)
     | _, _ => do
+      unless port do throw (refusal (segCfg e A g0))
       -- with the port: the carried ranges, their entry words as inputs, every input linkable
       let carry := ((A.log.map fun r => (r.a, r.w)) ++ cr).eraseDups
       let cfg0 := segCfg e A g0
@@ -311,7 +335,7 @@ partial def segOf (e : Elf) (c' : DCache) (pub : List (BitVec 8)) (A : AState) (
   | .error _, some b => return b
   | .ok (g, L), _ =>
     let L := L.flat
-    match ← tryReps e pub g (segCfg e A g) L reps k A #[] with
+    match ← tryReps e g (segCfg e A g) L reps k A #[] with
     | .inr (A', insts) => return (g, L, A', insts)
     | .inl c =>
       let i := c.insts.size
@@ -321,76 +345,8 @@ partial def segOf (e : Elf) (c' : DCache) (pub : List (BitVec 8)) (A : AState) (
       -- what a clash says of memory was found with the registers taken as constants (a store through a
       -- constant pointer has an address to carry), so it is dropped when one of them no longer is
       if c.regs.isEmpty then
-        segOf e c' pub A s pc n reps dirs k dReg (dByte ++ c.bytes) (cr ++ c.carry) (dSrc ++ c.srcs) best
-      else segOf e c' pub A s pc n reps dirs k (dReg ++ c.regs) [] [] [] best
-
-/-! ## The free words' values, for the prover -/
-
-/-- An op's value on the registers in an array: `evalOp` (`evalOpA_eq`), each read in constant time. -/
-def evalOpA (vs : Array Word) : Op 64 → Word
-  | .add i j => vs.getD i 0 + vs.getD j 0
-  | .addc i c => vs.getD i 0 + c
-  | .lin c ts => ts.foldl (fun acc t => acc ^^^ t.2.eval (vs.getD t.1 0)) c
-  | .andx i j k => (vs.getD i 0 &&& vs.getD j 0) ^^^ vs.getD k 0
-  | .mul i j => vs.getD i 0 * vs.getD j 0
-  | .mulhi i j => Dsig.Compiler.Arx.mulHigh (vs.getD i 0) (vs.getD j 0)
-  | .copy i => vs.getD i 0
-  | .sub i j => vs.getD i 0 - vs.getD j 0
-  | .ltu i j => Dsig.Compiler.Arx.ltWord (vs.getD i 0) (vs.getD j 0)
-  | .andc i c => vs.getD i 0 &&& c
-  | .sar i k => (vs.getD i 0).sshiftRight k
-
-theorem evalOpA_eq (vs : Array Word) (op : Op 64) : evalOpA vs op = Dsig.Compiler.Arx.evalOp vs.toList op := by
-  have h (i : Nat) : vs.getD i 0 = vs.toList.getD i 0 := by
-    simp [Array.getD_eq_getD_getElem?, List.getD_eq_getElem?_getD]
-  cases op <;> simp only [evalOpA, Dsig.Compiler.Arx.evalOp, Dsig.Compiler.Arx.linVal, h]
-
-/-- The words of every instance's free inputs, its port reads and quotients: each instance's program run
-on its links' values, a quotient computed when its operands are (`B.quos`), an
-access reading its cell (the image's, `Elf.cell`, until an access writes it) as soon as its key is
-computed and the accesses before it have written. A pinned output word that does not get its pinned
-value is an error. -/
-def freeWords (e : Elf) (segs : Array (Prog 64 × Nat × Array PA × Array Quo)) (groups : Array (List (Inst (Prog 64 × Nat)))) :
-    Except String (Array (Array Word)) := do
-  let mut cells : Std.HashMap Nat Word := {}
-  let mut outs : Array (Array Word) := #[]
-  let mut frees : Array (Array Word) := #[]
-  for ((p, nl, acc, quos), xs) in segs.toList.zip groups.toList do
-    let ops := p.ops.toArray
-    for x in xs do
-      let k := outs.size
-      let mut vs : Array Word := (x.links.map fun | .const c => c | .out k q => (outs.getD k #[]).getD q 0).toArray
-      vs := vs ++ Array.replicate (p.inputs - nl) (0 : Word)
-      let mut j := 0
-      let mut read := false
-      for t in [0:ops.size + 1] do
-        -- the accesses whose words are computed by now
-        for _ in [0:2 * acc.size] do
-          let some a := acc[j]? | break
-          let key := vs.getD a.key 0
-          if !read then
-            if a.key ≥ vs.size then break
-            vs := vs.set! a.rd (cells.getD key.toNat (e.cell key))
-            read := true
-          else
-            if let some w := a.wr then
-              if w ≥ vs.size then break
-              cells := cells.insert key.toNat (vs.getD w 0)
-            read := false
-            j := j + 1
-        for u in quos do
-          if u.pos == t then
-            let val : Sym → Word := fun | .const c => c | .reg r _ => vs.getD r 0 | _ => 0
-            let d := val u.den
-            vs := vs.set! u.q (if d == 0 then 0 else val u.num / d)
-        if let some op := ops[t]? then vs := vs.push (evalOpA vs op)
-      if j != acc.size then throw s!"instance {k}: port access {j} has no key or written word"
-      let out := p.outputs.toArray.map fun r => vs.getD r 0
-      for (q, v) in x.pins do
-        if out.getD q 0 != v then throw s!"instance {k}: output {q} is {(out.getD q 0).toHex}, pinned to {v.toHex}"
-      outs := outs.push out
-      frees := frees.push (vs.extract nl p.inputs)
-  return frees
+        segOf e c' A s pc n reps dirs k dReg (dByte ++ c.bytes) (cr ++ c.carry) (dSrc ++ c.srcs) best port
+      else segOf e c' A s pc n reps dirs k (dReg ++ c.regs) [] [] [] best port
 
 /-- How a region's loads were answered: from the stores of the region or its input words, from
 constant bytes only, and through the port. -/
@@ -420,21 +376,23 @@ def loadsOf (cfg : Cfg) (pc : Word) (n : Nat) (dirs : List Bool) : Loads := Id.r
     dirs := dirs'
   return r
 
-def whole (path outDir : String) (unroll : Option Nat) (target : Nat) : IO UInt32 := do
+def whole (path outDir : String) (unroll : Option Nat) (target : Nat) (input : Option String) (port : Bool) : IO UInt32 := do
   let bytes ← IO.FS.readBinFile path
   let elf ← match Elf.parse bytes with
     | .ok e => pure e
     | .error e => IO.eprintln s!"{path}: {e}"; return 2
-  let s0 := elf.initI []
+  let input ← match input with
+    | some f => IO.FS.readBinFile f
+    | none => pure .empty
+  let s0 := elf.initI input.toList
   let cache := elf.codeCache s0.mem
   let t0 ← IO.monoMsNow
-  let (pcs, sEnd) ← match traceRun cache s0 10_000_000_000 with
+  let (pcs, reads, sEnd) ← match traceRun cache s0 10_000_000_000 with
     | .ok r => pure r
     | .error e => IO.eprintln e; return 1
   unless sEnd.regs[10] == 0 do IO.eprintln s!"the run exits with code {sEnd.regs[10]}"; return 1
-  let pub := sEnd.output.toList.map UInt8.toBitVec
   let t1 ← IO.monoMsNow
-  let regions := cutRegions pcs unroll target 4096
+  let regions := cutRegions pcs reads unroll target 4096
   let t2 ← IO.monoMsNow
   let states := statesAt cache s0 (regions.map (·.start))
   let t3 ← IO.monoMsNow
@@ -446,44 +404,42 @@ def whole (path outDir : String) (unroll : Option Nat) (target : Nat) : IO UInt3
   let mut nacc := 0
   let mut nfl := 0
   let mut nflr := 0
-  let mut segs : Array Seg := #[]
+  let mut plan : Array Piece := #[]
   let mut groups : Array (List (Inst (Prog 64 × Nat))) := #[]
   let mut loads : Loads := {}
-  let mut progs : Array (Prog 64 × Nat × Array PA × Array Quo) := #[]
   let mut nquo := 0
   for h : gi in [0:regions.size] do
     let rg := regions[gi]
     let pc := (pcs[rg.start]!).toBitVec
+    if let some m := rg.read then
+      let some (A', xs) := readNext elf A k m
+        | IO.eprintln s!"the read at {pc.toHex}: its buffer or its count is not a constant of the plan"; return 1
+      summary := summary.push s!"read {plan.size} pc {pc.toHex}: {m} words of the private input"
+      plan := plan.push (.read m)
+      groups := groups.push xs
+      total := total + 1
+      k := k + xs.length
+      A := A'
+      continue
     let dirs := dirsAt cache s0.mem pcs rg.start rg.n
     let some st0 := states[gi]? | IO.eprintln "no state"; return 1
     let mut st := st0
     let mut left := rg.reps
     -- a region is one segment, or several in a row where its instances do not all agree
     while left > 0 do
-      let (g, L, A', insts) ← match segOf elf cache pub A st pc rg.n left dirs k [] [] [] [] none with
+      let (g, L, A', insts) ← match segOf elf cache A st pc rg.n left dirs k [] [] [] [] none port with
         | .ok r => pure r
         | .error e => IO.eprintln e; return 1
       let ld := loadsOf (segCfg elf A g) pc rg.n dirs
       let p := L.prog
       let empty := p.inputs == 0 && p.ops.isEmpty && p.outputs.isEmpty
-      -- the strided chain of a repeated segment, for `arx_floor_bench`: input `j` of instance
-      -- `i + 1` is output `q` of instance `i`
-      let chain := if insts.size ≥ 2 then
-          (insts[1]!.links.zipIdx).filterMap fun (l, j) => match l with
-            | .out k' q => if k' == k then some s!"{q}:{j}" else none
-            | _ => none
-        else []
-      let init := match insts[0]? with
-        | some ins => ins.links.map fun | .const c => s!"{c.toNat}" | _ => "0"
-        | none => []
-      summary := summary.push s!"seg {segs.size} pc {pc.toHex} {rg.n} instructions x {g.reps}: inputs {p.inputs} (memory {(g.srcs.filter fun | .mem _ => true | _ => false).length}), advice {p.adviceWords}, outputs {p.outputs.length} (conditions {L.fin.conds.size}), committed {p.inputs + p.adviceWords + p.outputs.length}{if empty then " (constant: nothing to prove)" else ""}; known {g.known.length} drop {g.drop.length}; chain {",".intercalate chain} ones {L.fin.conds.size} init {",".intercalate init}{if g.nport == 0 then "" else s!"; port: accesses {L.fin.acc.size} per instance ({L.fin.acc.size - L.fin.nflr} by instructions, {L.fin.nflr} records in {L.fin.nfl} flushes), carried ranges {g.carry.length}"}; loads: forwarded {ld.fwd}, image {ld.image}, port {ld.port}"
+      summary := summary.push s!"seg {plan.size} pc {pc.toHex} {rg.n} instructions x {g.reps}: inputs {p.inputs} (memory {(g.srcs.filter fun | .mem _ => true | _ => false).length}), advice {p.adviceWords}, outputs {p.outputs.length} (conditions {L.fin.conds.size}), committed {p.inputs + p.adviceWords + p.outputs.length}{if empty then " (constant: nothing to prove)" else ""}; known {g.known.length} drop {g.drop.length}{if g.nport == 0 then "" else s!"; port: accesses {L.fin.acc.size} per instance ({L.fin.acc.size - L.fin.nflr} by instructions, {L.fin.nflr} records in {L.fin.nfl} flushes), carried ranges {g.carry.length}"}; loads: forwarded {ld.fwd}, image {ld.image}, port {ld.port}"
       total := total + rg.n * g.reps
       nacc := nacc + L.fin.acc.size * g.reps
       nfl := nfl + L.fin.nfl * g.reps
       loads := ⟨loads.fwd + ld.fwd * g.reps, loads.image + ld.image * g.reps, loads.port + ld.port * g.reps⟩
       nflr := nflr + L.fin.nflr * g.reps
-      segs := segs.push g
-      progs := progs.push (p, g.srcs.length, L.fin.acc, L.fin.b.quos)
+      plan := plan.push (.seg g)
       nquo := nquo + L.fin.b.quos.size * g.reps
       groups := groups.push insts.toList
       k := k + insts.size
@@ -492,39 +448,40 @@ def whole (path outDir : String) (unroll : Option Nat) (target : Nat) : IO UInt3
       if left > 0 then
         for _ in [0:rg.n * g.reps] do st := stepI cache st
   let t4 ← IO.monoMsNow
-  unless A.exits elf pub do IO.eprintln "the plan's final state is not the exit call with code 0 and the whole output"; return 1
+  unless A.exits elf do IO.eprintln "the plan's final state is not the exit call with code 0"; return 1
   -- the receiver's computation from the ELF and the plan (`expandBy`, the segment tier's
   -- `Tier.expand`) gives, byte for byte, the expansion of the instances computed while cutting
-  let some (Af, yss) := expandBy elf pub (AState.init elf) 0 segs.toList
+  let some (Af, yss) := expandBy elf (AState.init elf) 0 plan.toList
     | IO.eprintln "the receiver's expansion fails on the plan"; return 1
   let t5 ← IO.monoMsNow
-  let own := expansionFiles segs.toList groups.toList A
-  let recv := expansionFiles segs.toList yss Af
+  let own := expansionFiles plan.toList groups.toList A
+  let recv := expansionFiles plan.toList yss Af
   unless Af == A && own.1 == recv.1 && own.2.map (fun (f, b) => (f, b.data)) == recv.2.map (fun (f, b) => (f, b.data)) do
     IO.eprintln "the receiver's expansion disagrees with the emitter's instances"; return 1
-  IO.FS.writeFile (outDir ++ "/plan.txt") (planText ⟨Sha256.hex (Sha256.hash bytes), pub, segs.toList⟩)
-  writeExpansion outDir segs.toList yss Af
-  if nacc + nquo > 0 then
-    match freeWords elf progs groups with
-    | .error m => IO.eprintln m; return 1
-    | .ok fs => IO.FS.writeFile (outDir ++ "/free.txt") ("".intercalate (fs.toList.zipIdx.map fun (f, k) =>
-        s!"free {k} {PlanFile.listStr (f.toList.map (·.toHex))}\n"))
+  IO.FS.writeFile (outDir ++ "/plan.txt") (planText ⟨Sha256.hex (Sha256.hash bytes), plan.toList⟩)
+  writeExpansion outDir plan.toList yss Af
+  -- the plan's free words on this input give the run's own output
+  match freeWords elf plan.toList input with
+  | .error m => IO.eprintln m; return 1
+  | .ok f => unless f.out.data == sEnd.output do IO.eprintln "the plan's words do not write the run's output"; return 1
   let t6 ← IO.monoMsNow
   for l in summary do IO.println l
-  IO.println s!"run: {pcs.size} instructions with the exit call, {total} in {segs.size} segments and {k} instances; output {pub.length} bytes"
+  IO.println s!"run: {pcs.size} instructions with the exit call, {total} in {plan.size} regions and {k} instances; input {8 * reads.foldl (· + ·.2) 0} bytes, output {sEnd.output.size} bytes"
   IO.println s!"port: {nacc} accesses ({nacc - nflr} by instructions, {nflr} records in {nfl} flushes), {if total == 0 then 0 else nacc * 1000 / total} per 1000 instructions"
   IO.println s!"divisions: {nquo}"
   IO.println s!"loads: forwarded {loads.fwd}, image {loads.image}, port {loads.port}"
-  IO.println s!"emitter ms: run {t1 - t0}, cut {t2 - t1}, states {t3 - t2}, segments {t4 - t3}, receiver's expand {t5 - t4}, compare and write {t6 - t5}"
+  IO.println s!"emitter ms: run {t1 - t0}, cut {t2 - t1}, states {t3 - t2}, segments {t4 - t3}, receiver's expand {t5 - t4}, free words, compare and write {t6 - t5}"
   return 0
 
 def main (args : List String) : IO UInt32 := do
-  let usage := "usage: rv-arx whole PROGRAM.elf OUTDIR [--unroll K] [--target T]"
+  let usage := "usage: rv-arx whole PROGRAM.elf OUTDIR [--unroll K] [--target T] [--input FILE] [--no-port]"
   let "whole" :: path :: outDir :: rest := args | IO.eprintln usage; return 2
-  let rec opts : List String → Option Nat → Nat → Option (Option Nat × Nat)
-    | [], u, t => some (u, t)
-    | "--unroll" :: v :: r, _, t => v.toNat?.bind fun k => opts r (some k) t
-    | "--target" :: v :: r, u, _ => v.toNat?.bind fun t => opts r u t
-    | _, _, _ => none
-  let some (u, t) := opts rest none 370 | IO.eprintln usage; return 2
-  whole path outDir u t
+  let rec opts : List String → Option Nat → Nat → Option String → Bool → Option (Option Nat × Nat × Option String × Bool)
+    | [], u, t, i, p => some (u, t, i, p)
+    | "--unroll" :: v :: r, _, t, i, p => v.toNat?.bind fun k => opts r (some k) t i p
+    | "--target" :: v :: r, u, _, i, p => v.toNat?.bind fun t => opts r u t i p
+    | "--input" :: f :: r, u, t, _, p => opts r u t (some f) p
+    | "--no-port" :: r, u, t, i, _ => opts r u t i false
+    | _, _, _, _, _ => none
+  let some (u, t, i, p) := opts rest none 370 none true | IO.eprintln usage; return 2
+  whole path outDir u t i p

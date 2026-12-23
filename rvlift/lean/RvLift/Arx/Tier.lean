@@ -2,6 +2,7 @@ import RvLift.Arx.PlanSound
 import RvLift.Arx.PortArg
 import Dsig.Compiler.SlabCallArx
 import Dsig.Compiler.ArxEncode
+import Dsig.Compiler.SlabPlanC
 
 /-!
 # The RISC-V plan's key and what its receiver establishes
@@ -16,15 +17,14 @@ the segment tier over the library `arxLib` is `segTier`, `liftTier` read through
 (`Tier.mono`).
 
 The key of a whole proof is `rvKey` of what the receiver's expansion gives (`Tier.expand` from
-`AState.init e`): the plan's one key (`SlabPlan.planKey`'s, `SlabPlan.keyOf` of its placement), and
-when the plan makes port accesses one call `rvmem` with the image's parameters (`memParams`) whose
-input ports are every access's key, read and written words, in order. With no access it is the
-plan's key itself. `rvKey_sat`: a witness of it makes every instance hold of the outputs it reads,
-and when the node's memory argument enforces the port's contract (`MemRel`) the accesses meet it
-(`PortValid`). `tier_received` is the receiver's theorem for any tier over the RISC-V interface:
-the run from the ELF's initial state halts with code `0` and writes exactly the public output, or
-the proof system's failure event. `whole_received` is it at `segTier`; this is the statement the
-Rust receiver has to meet.
+`AState.init e`): the plan's one key (`SlabPlan.planKey`'s), with one call `rvmem` on every access's key,
+read and written words, in order, when the plan makes port accesses, and the words the run wrote as its
+public words. `rvKey_sat`: a witness of it makes every instance hold of the outputs it reads, and when
+the node's memory argument enforces the port's contract (`MemRel`) the accesses meet it (`PortValid`).
+`tier_received` is the receiver's theorem for any tier over the RISC-V interface: on some private input
+the run from the ELF's initial state halts with code `0` and writes exactly the proof's public words, or
+the proof system's failure event. `whole_received` is it at `segTier`; this is the statement the Rust
+receiver has to meet.
 -/
 
 namespace RvLift.Arx
@@ -32,8 +32,7 @@ namespace RvLift.Arx
 open RvLift RvLift.Isa Dsig.Compiler.Arx
 open Dsig.Compiler.SlabCall (arxCo Family)
 open Dsig.Compiler.SlabKey (Rels Key CallForm)
-open Dsig.Compiler.SlabPlan (AVal Outs Inst Iface Tier Tmpl Slot libRel planKey planParts planOuts outWord
-  constPool flatKey readsIn keyWords)
+open Dsig.Compiler.SlabPlan (AVal Outs Inst Iface Tier Tmpl libRel planOuts flatKey readsIn keyWords)
 
 set_option autoImplicit false
 
@@ -259,169 +258,237 @@ theorem progRel_of_arx {R : Rels} (hR : ArxRel R) :
 `segNext`'s) whose instances are the templates `arxTmpl` of their programs: a plan's instances
 hold under the library `arxLib` when a witness of its key exists (`rvKey_sat`), and then they hold
 under `progRel` by `arxTmpl_rel`. -/
-def segTier {e : Elf} (he : e.imageOk = true) (pub : List (BitVec 8)) {R : Rels} (hR : ArxRel R) :
-    Tier Leads (iface e pub) (Prog 64 × Nat) (libRel R arxLib) :=
-  (liftTier he pub).mono (progRel_of_arx hR)
+def segTier {e : Elf} (he : e.imageOk = true) (I : List (BitVec 8)) {R : Rels} (hR : ArxRel R) :
+    Tier Leads (iface e I) (Prog 64 × Nat) (libRel R arxLib) :=
+  (liftTier he I).mono (progRel_of_arx hR)
 
-/-! ## The memory argument's call -/
+/-! ## The key: the plan's instances, the memory's call, the public words
 
-/-- A receiver's word for a value: an output word's place in the plan's key. -/
-def avalWord (ss : List Slot) : AVal → Option Nat
-  | .out k q => some (outWord ss k q)
-  | .const _ => none
+The accesses' words and the output's words are linked like any instance's inputs: the key is the plan's
+key (`SlabPlan.planKey`) of the instances and two more. `memTmpl`'s instance links every access's key,
+read and written words, in order, and its template is the `rvmem` call on them; `ioTmpl`'s links the words
+the run wrote, and its template is a call named `io` on them that no node runs: `ioOut` takes it away and
+makes its words the key's public words. A constant among them is a word of the plan's pool. -/
 
-/-- The key's words of the accesses, three per access. -/
-def accWords (ss : List Slot) : List AAcc → Option (List Nat)
-  | [] => some []
-  | x :: t =>
-    match avalWord ss x.key, avalWord ss x.rd, avalWord ss x.wr, accWords ss t with
-    | some a, some b, some c, some r => some (a :: b :: c :: r)
-    | _, _, _, _ => none
+instance : DecidableEq (Prog 64) := fun p q =>
+  decidable_of_iff (p.inputs = q.inputs ∧ p.ops = q.ops ∧ p.outputs = q.outputs)
+    ⟨fun ⟨a, b, c⟩ => by cases p; cases q; simp_all, fun h => h ▸ ⟨rfl, rfl, rfl⟩⟩
 
-theorem accWords_eval {ss : List Slot} {w : Nat → Word} :
-    ∀ {acc : List AAcc} {ws : List Nat}, accWords ss acc = some ws →
-      triples (ws.map w) = acc.map (AAcc.eval fun k q => w (outWord ss k q))
-  | [], ws, h => by simp only [accWords, Option.some.injEq] at h; subst h; rfl
-  | x :: t, ws, h => by
-    simp only [accWords] at h
-    split at h
-    · rename_i a b c r ha hb hc hr
-      simp only [Option.some.injEq] at h; subst h
-      have ev : ∀ {v : AVal} {i : Nat}, avalWord ss v = some i → w i = v.eval fun k q => w (outWord ss k q) := by
-        intro v i hv
-        cases v with
-        | out k q => simp only [avalWord, Option.some.injEq] at hv; subst hv; rfl
-        | const c => cases hv
-      simp only [List.map_cons, triples, AAcc.eval, ev ha, ev hb, ev hc, accWords_eval hr]
-    · cases h
+instance : Hashable (Prog 64) := ⟨fun p => mixHash (hash p.ops) (hash p.outputs)⟩
 
-/-- The `rvmem` call on the accesses' words. -/
-def memForm (e : Elf) (ss : List Slot) (acc : List AAcc) : Option CallForm :=
-  (accWords ss acc).map fun ws => ⟨"rvmem", memParams e, ws.length, 0, [Family.one ws []]⟩
+/-- A template of the plan, the memory's call, or the public words. -/
+inductive Ext (T : Type) where
+  | inst (t : T)
+  | mem
+  | io
+  deriving DecidableEq, Hashable
 
-/-- **The key of a whole RISC-V proof**, from the final abstract state and the instances the
-receiver's expansion gives: the plan's key, and when the plan makes port accesses the `rvmem` call
-on their words. With no access it is `planKey lib insts`. -/
-def rvKey (e : Elf) {T : Type} (lib : T → Option Tmpl) (r : AState × List (Inst T)) : Option Key :=
-  (planParts lib r.2).bind fun p =>
-    let K := Dsig.Compiler.SlabPlan.keyOf .exact (constPool r.2) p.1 p.2
-    if r.1.acc.isEmpty then some K else (memForm e p.2 r.1.acc).map fun f => { K with calls := K.calls ++ [f] }
+/-- `n` linked words under one call and nothing else. -/
+def callTmpl (tag : String) (params : List UInt8) (n : Nat) : Tmpl :=
+  ⟨⟨{ numWords := n, pubIoWords := List.range n, andRows := [] },
+    [⟨tag, params, n, 0, [Family.one (List.range n) []]⟩]⟩, n⟩
 
-theorem rvKey_planKey (e : Elf) {T : Type} (lib : T → Option Tmpl) {A : AState} {insts : List (Inst T)}
-    (h : A.acc = []) : rvKey e lib (A, insts) = planKey lib insts := by
-  simp only [rvKey, h, List.isEmpty_nil, ite_true, planKey]
-  cases planParts lib insts <;> rfl
+def AAcc.vals (x : AAcc) : List AVal := [x.key, x.rd, x.wr]
 
-theorem rvKey_pub {e : Elf} {T : Type} {lib : T → Option Tmpl} {r : AState × List (Inst T)} {K : Key}
-    (h : rvKey e lib r = some K) : K.base.pubIoWords = [] := by
-  obtain ⟨p, -, hK⟩ := Option.bind_eq_some_iff.1 h
-  dsimp only at hK
-  split at hK
-  · simp only [Option.some.injEq] at hK; subst hK; rfl
-  · obtain ⟨f, -, rfl⟩ := Option.map_eq_some_iff.1 hK; rfl
+/-- The library with the two templates of `rvInsts` added. -/
+def extLib (e : Elf) {T : Type} (lib : T → Option Tmpl) (acc : List AAcc) (out : List AVal) : Ext T → Option Tmpl
+  | .inst t => lib t
+  | .mem => some (callTmpl "rvmem" (memParams e) (acc.flatMap AAcc.vals).length)
+  | .io => some (callTmpl "io" [] out.length)
+
+/-- The plan's instances, then the memory's when there are accesses, then the public words'. -/
+def rvInsts {T : Type} (acc : List AAcc) (out : List AVal) (insts : List (Inst T)) : List (Inst (Ext T)) :=
+  insts.map (Inst.map .inst) ++ ((if acc.isEmpty then [] else [⟨.mem, acc.flatMap AAcc.vals, []⟩]) ++
+    [⟨.io, out, []⟩])
+
+/-- The key with the words of its one `io` call public and the call gone; `none` when it is not one call. -/
+def ioOut (K : Key) : Option Key :=
+  match K.calls.filter (·.tag == "io") with
+  | [b] => match Dsig.Compiler.SlabCall.expandAll b.families with
+    | [(ws, [])] => some ⟨{ K.base with pubIoWords := ws }, K.calls.filter (·.tag != "io")⟩
+    | _ => none
+  | _ => none
+
+/-- **The key of a whole RISC-V proof**, from the accesses and the output of the final abstract state
+and the instances the receiver's expansion gives. Its public words are the output's. -/
+def rvKey (e : Elf) {T : Type} [DecidableEq T] [Hashable T] (lib : T → Option Tmpl) (acc : List AAcc) (out : List AVal)
+    (insts : List (Inst T)) : Option Key :=
+  (Dsig.Compiler.SlabPlanC.planKeyC .exact (extLib e lib acc out) (rvInsts acc out insts)).bind ioOut
+
+/-- The node's relations with `io` naming the public words. -/
+def withIo (io : List Word) (R : Rels) : Rels := fun tag params i o => if tag = "io" then i = io else R tag params i o
+
+theorem withIo_key {io : List Word} {R : Rels} {k : Key} (h : ∀ b ∈ k.calls, b.tag ≠ "io") {pub : List Word} {w : Nat → Word}
+    (hs : k.Sat (withIo io R) pub w) : k.Sat R pub w := by
+  refine ⟨hs.1, fun b hb f hf r hr => ?_⟩
+  have := hs.2 b hb f hf r hr
+  simpa only [withIo, h b hb, ite_false] using this
+
+theorem ioOut_sat {K K' : Key} (h : ioOut K = some K') (h0 : K.base.pubIoWords = []) {R : Rels} {io : List Word}
+    {w : Nat → Word} (hs : K'.Sat R io w) : K.Sat (withIo io R) [] w := by
+  unfold ioOut at h
+  split at h
+  case h_2 => cases h
+  rename_i b hb
+  split at h
+  case h_2 => cases h
+  rename_i ws hws
+  simp only [Option.some.injEq] at h; subst h
+  obtain ⟨⟨hlen, hpub, hand, hmul, hsh⟩, hcalls⟩ := hs
+  refine ⟨⟨by rw [h0]; rfl, fun k hk => (by cases hk), hand, hmul, hsh⟩, fun c hc => ?_⟩
+  by_cases ht : c.tag = "io"
+  · have hcb : c = b := by
+      have : c ∈ K.calls.filter (·.tag == "io") := List.mem_filter.2 ⟨hc, by simp [ht]⟩
+      rw [hb] at this; exact List.mem_singleton.1 this
+    subst hcb
+    refine (Dsig.Compiler.SlabCall.sat_iff_expand ⟨c.tag, c.params, c.ins, c.outs, withIo io R c.tag c.params⟩ c.families w).2 ?_
+    rw [hws]
+    intro p hp
+    rw [List.mem_singleton.1 hp]
+    simp only [withIo, ht, ite_true]
+    apply List.ext_getElem
+    · simpa using hlen.symm
+    · intro k h1 h2
+      simp only [List.length_map] at h1
+      simpa using hpub k h2 h1
+  · intro f hf r hr
+    have := hcalls c (List.mem_filter.2 ⟨hc, by simp [ht]⟩) f hf r hr
+    simpa only [withIo, ht, ite_false] using this
+
+/-- What a call's template says: the call holds of its links' values. -/
+theorem callTmpl_rel {R : Rels} {tag : String} {params : List UInt8} {n : Nat} {ins : List Word} {outs : Nat → Word}
+    (h : (callTmpl tag params n).rel R ins outs) : R tag params ins [] := by
+  obtain ⟨w, ⟨hlen, hpub, -, -, -⟩, hcalls⟩ := h
+  have hn : (callTmpl tag params n).key.base.pubIoWords.length - (callTmpl tag params n).nin = 0 := by simp [callTmpl]
+  rw [hn] at hlen hpub
+  simp only [List.range_zero, List.map_nil, List.append_nil] at hlen hpub
+  have hin : ins.length = n := by simpa [callTmpl] using hlen
+  have hc := hcalls _ (List.mem_singleton_self _) _ (List.mem_singleton_self _) 0 (by simp [Family.one])
+  simp only [Family.one_inWords, Family.one_outWords, List.map_nil] at hc
+  have : (List.range n).map w = ins := by
+    apply List.ext_getElem
+    · simp [hin]
+    · intro k h1 h2
+      have := hpub k h2 (by simp [callTmpl]; omega)
+      simpa [callTmpl] using this
+  rwa [this] at hc
+
+theorem triples_vals (W : Outs) : ∀ acc : List AAcc,
+    triples ((acc.flatMap AAcc.vals).map (AVal.eval W)) = acc.map (AAcc.eval W)
+  | [] => rfl
+  | x :: t => by
+    have := triples_vals W t
+    simp only [List.flatMap_cons, AAcc.vals, List.map_append, List.map_cons, List.map_nil, List.cons_append,
+      List.nil_append, triples, AAcc.eval] at this ⊢
+    rw [this]
 
 theorem portValid_nil (e : Elf) : PortValid e [] :=
   ⟨[], [], by simp, fun k => ⟨[], List.Perm.refl _, rfl⟩⟩
 
-/-- **A witness of the key proves the plan and its accesses.** Every instance holds of the outputs
-the witness's words carry, and when the node's memory argument enforces the port's contract
-(`MemRel`), the accesses under those outputs meet it. Who discharges `hM`: the node's `rvmem`
-prover. -/
-theorem rvKey_sat {e : Elf} {R : Rels} (hM : MemRel R e) {T : Type} {lib : T → Option Tmpl} {A : AState}
-    {insts : List (Inst T)} {K : Key} {w : Nat → Word} (h : rvKey e lib (A, insts) = some K) (hs : K.Sat R [] w) :
-    (∀ k (hk : k < insts.length), (insts[k]).Ok (libRel R lib) (planOuts .exact lib insts w) k) ∧
-      PortValid e (A.acc.map (AAcc.eval (planOuts .exact lib insts w))) := by
-  obtain ⟨p, hpp, hK⟩ := Option.bind_eq_some_iff.1 h
-  have hK0 : planKey lib insts = some (Dsig.Compiler.SlabPlan.keyOf .exact (constPool insts) p.1 p.2) := by
-    simp [planKey, hpp]
-  have hW : planOuts .exact lib insts w = fun k q => w (outWord p.2 k q) := by
-    funext k q; simp [planOuts, hpp]
-  dsimp only at hK
-  split at hK
-  · rename_i he
-    simp only [Option.some.injEq] at hK; subst hK
-    refine ⟨Dsig.Compiler.SlabPlan.planKey_sat R lib insts _ w hK0 hs, ?_⟩
-    rw [List.isEmpty_iff.1 he]; exact portValid_nil e
-  · obtain ⟨f, hf, rfl⟩ := Option.map_eq_some_iff.1 hK
-    obtain ⟨hb, hc⟩ := hs
-    have hs0 : (Dsig.Compiler.SlabPlan.keyOf .exact (constPool insts) p.1 p.2).Sat R [] w :=
-      ⟨hb, fun b hb' => hc b (List.mem_append_left _ hb')⟩
-    refine ⟨Dsig.Compiler.SlabPlan.planKey_sat R lib insts _ w hK0 hs0, ?_⟩
-    obtain ⟨ws, hws, rfl⟩ := Option.map_eq_some_iff.1 hf
-    have hcall := hc _ (List.mem_append_right _ (List.mem_singleton_self _)) _ (List.mem_singleton_self _) 0
-      (by simp [Family.one])
-    simp only [Family.one_inWords, Family.one_outWords] at hcall
-    rw [hW, ← accWords_eval hws]
-    exact hM _ _ hcall
+/-- **A witness of the key proves the plan, its accesses and its output.** For some outputs `W`, every
+instance holds, the accesses meet the port's contract when the node's memory argument enforces it
+(`MemRel`), and the public words are the words the final abstract state says were written. Who
+discharges `hM`: the node's `rvmem` prover; `hlib` is a fact of the library (`arxLib_io`). -/
+theorem rvKey_sat {e : Elf} {R : Rels} (hM : MemRel R e) {T : Type} [DecidableEq T] [Hashable T] {lib : T → Option Tmpl}
+    (hlib : ∀ t tm, lib t = some tm → ∀ b ∈ tm.key.calls, b.tag ≠ "io") {acc : List AAcc} {out : List AVal}
+    {insts : List (Inst T)} {K : Key} {w : Nat → Word} {io : List Word} (h : rvKey e lib acc out insts = some K)
+    (hs : K.Sat R io w) :
+    ∃ W : Outs, (∀ k (hk : k < insts.length), (insts[k]).Ok (libRel R lib) W k) ∧
+      PortValid e (acc.map (AAcc.eval W)) ∧ out.map (AVal.eval W) = io := by
+  obtain ⟨K₁, h1, h2⟩ := Option.bind_eq_some_iff.1 h
+  rw [Dsig.Compiler.SlabPlanC.planKeyC_eq] at h1
+  have hs1 := ioOut_sat h2 (Dsig.Compiler.SlabPlan.planKey_pub h1) hs
+  have hok := Dsig.Compiler.SlabPlan.planKey_sat (withIo io R) _ _ _ w h1 hs1
+  refine ⟨planOuts .exact (extLib e lib acc out) (rvInsts acc out insts) w, fun k hk => ?_, ?_, ?_⟩
+  · have hk' : k < (rvInsts acc out insts).length := by simp only [rvInsts, List.length_append, List.length_map]; omega
+    obtain ⟨⟨tm, htm, hrel⟩, hpin⟩ := hok k hk'
+    have hg : (rvInsts acc out insts)[k] = (insts[k]).map .inst := by
+      simp only [rvInsts]; rw [List.getElem_append_left (by simpa using hk), List.getElem_map]
+    rw [hg] at htm hrel hpin
+    obtain ⟨v, hv⟩ := hrel
+    exact ⟨⟨tm, htm, v, withIo_key (hlib _ _ htm) hv⟩, hpin⟩
+  · cases hac : acc.isEmpty with
+    | true => rw [List.isEmpty_iff.1 hac]; exact portValid_nil e
+    | false =>
+      have hk' : insts.length < (rvInsts acc out insts).length := by
+        simp only [rvInsts, List.length_append, List.length_map, hac, Bool.false_eq_true, ite_false, List.length_singleton]; omega
+      obtain ⟨⟨tm, htm, hrel⟩, -⟩ := hok _ hk'
+      have hg : (rvInsts acc out insts)[insts.length] = ⟨.mem, acc.flatMap AAcc.vals, []⟩ := by
+        simp [rvInsts, hac]
+      rw [hg] at htm hrel
+      simp only [extLib, Option.some.injEq] at htm; subst htm
+      have := callTmpl_rel hrel
+      rw [show withIo io R "rvmem" (memParams e) = R "rvmem" (memParams e) from by
+        funext i o; simp only [withIo, show ¬ "rvmem" = "io" by decide, ite_false]] at this
+      have := hM _ _ this
+      rwa [triples_vals] at this
+  · have hk' : (rvInsts acc out insts).length - 1 < (rvInsts acc out insts).length := by
+      simp only [rvInsts, List.length_append, List.length_singleton]; omega
+    obtain ⟨⟨tm, htm, hrel⟩, -⟩ := hok _ hk'
+    have hg : (rvInsts acc out insts)[(rvInsts acc out insts).length - 1] = ⟨.io, out, []⟩ := by
+      simp only [rvInsts, ← List.append_assoc]
+      rw [List.getElem_append_right (by simp)]
+      simp
+    rw [hg] at htm hrel
+    simp only [extLib, Option.some.injEq] at htm; subst htm
+    have := callTmpl_rel hrel
+    simpa only [withIo, ite_true] using this
+
+theorem arxLib_io : ∀ t tm, arxLib t = some tm → ∀ b ∈ tm.key.calls, b.tag ≠ "io" := by
+  intro t tm h b hb
+  simp only [arxLib] at h
+  split at h
+  · cases h
+    simp only [arxTmpl, List.mem_singleton] at hb
+    subst hb
+    show ¬ "arx" = "io"
+    decide
+  · cases h
 
 /-! ## What the receiver establishes -/
 
-/-- **What a receiver of a whole RISC-V proof establishes, for any tier.** The claim carries the
-ELF and the plan; the receiver expands the plan (`hx`), checks that the final abstract state is the
-exit call with code `0` and all of `pub` written (`hex`), computes the wiring value of the proof's
-key `rvKey` at the proof's point (`hval`) and runs the rest of the verification with it
-(`hcheck`). Then the machine run from the ELF's initial state halts with exit code `0` and has
-written exactly `pub`, or `Bad` occurred.
+/-- **What a receiver of a whole RISC-V proof establishes, for any tier.** The claim carries the ELF and
+the plan; the receiver expands the plan (`hx`), checks that the final abstract state is the exit call
+with code `0` (`hex`), computes the proof's key `rvKey` (`hK`) and accepts the proof under it with the
+public words `io` (`hcheck`). Then on some private input, of eight bytes per word the plan read, the
+machine run from the ELF's initial state halts with exit code `0` and has written exactly the bytes of
+`io`, or `Bad` occurred.
 
-Who discharges the hypotheses: `sound` is the proof system's soundness with the key entering as its
-one wiring value (the verifier of `dsig_slab::slab_circuit`); `hw` is the theorem of the receiver's
-evaluator of the key's wiring value (`SlabKey.expand_spec` for the one that materialises `rvKey`);
-`hM` is the node's memory argument (`MemRel`: its `rvmem` prover enforces the port's contract);
-the tier's `sound`, inside `t`, is the lane's local theorem (`expandReps_sound` for segments);
-`he` is checked by `Elf.parse`; `hx`, `hex`, `hval` and `hcheck` are the receiver's computations
-and checks. -/
-theorem tier_received {e : Elf} (he : e.imageOk = true) {pub : List (BitVec 8)} {R : Rels} (hM : MemRel R e)
-    {T : Type} {lib : T → Option Tmpl} (t : Tier Leads (iface e pub) T (libRel R lib))
-    {Proof Pt Val : Type} {Bad : Prop} {wiring : Key → Pt → Val} {point : List Word → Proof → Pt}
-    {check : List Word → Proof → Val → Prop}
-    (sound : ∀ k io π, check io π (wiring k (point io π)) → Bad ∨ k.proves R io)
-    {weight : AState × List t.Region → Pt → Option Val}
-    (hw : ∀ c x v, weight c x = some v →
-      ∃ K, ((t.expand c.1 0 c.2).bind (rvKey e lib)) = some K ∧ wiring K x = v)
-    {plan : List t.Region} {io : List Word} {π : Proof} {v : Val}
-    (hval : weight (AState.init e, plan) (point io π) = some v) (hcheck : check io π v)
-    {Af : AState} {insts : List (Inst T)} (hx : t.expand (AState.init e) 0 plan = some (Af, insts))
-    (hex : Af.exits e pub = true) :
-    Bad ∨ ∃ N, (run N (e.initState [])).2.status = .halted 0 ∧ (run N (e.initState [])).2.output = pub := by
-  obtain ⟨K, hK, rfl⟩ := hw _ _ v hval
+Who discharges the hypotheses: `sound` is the proof system's soundness (the verifier of
+`dsig_slab::slab_circuit`); `hM` is the node's memory argument (`MemRel`: its `rvmem` prover enforces the
+port's contract); the tier's `sound`, inside `t`, is the machine's local theorem; the tier is given for
+every private input because its regions and their expansion do not depend on it; `he` is checked by
+`Elf.parse`; `hx`, `hex`, `hK` and `hcheck` are the receiver's computations and checks. -/
+theorem tier_received {e : Elf} (he : e.imageOk = true) {R : Rels} (hM : MemRel R e)
+    {T : Type} [DecidableEq T] [Hashable T] {lib : T → Option Tmpl} (hlib : ∀ t tm, lib t = some tm → ∀ b ∈ tm.key.calls, b.tag ≠ "io")
+    (t : ∀ I, Tier Leads (iface e I) T (libRel R lib)) {Proof : Type} {Bad : Prop} {check : Key → List Word → Proof → Prop}
+    (sound : ∀ k io π, check k io π → Bad ∨ k.proves R io)
+    {plan : ∀ I, List (t I).Region} {Af : AState} {insts : List (Inst T)}
+    (hx : ∀ I, (t I).expand (AState.init e) 0 (plan I) = some (Af, insts)) (hex : Af.exits e = true)
+    {K : Key} (hK : rvKey e lib Af.acc Af.out insts = some K) {io : List Word} {π : Proof} (hcheck : check K io π) :
+    Bad ∨ e.Writes (8 * Af.inp.length) (io.map (·.setWidth 8)) := by
   rcases sound K io π hcheck with hb | ⟨w, hs⟩
   · exact .inl hb
-  · simp only [hx, Option.bind_some] at hK
-    have hio : io = [] := by
-      have h1 := hs.1.1
-      rw [rvKey_pub hK] at h1
-      exact List.eq_nil_of_length_eq_zero h1
-    subst hio
-    obtain ⟨hok, hport⟩ := rvKey_sat hM hK hs
-    exact .inr (tier_run he t hx hex _ hok hport)
+  · obtain ⟨W, hok, hport, rfl⟩ := rvKey_sat hM hlib hK hs
+    have := tier_run he (t (Af.read W)) (hx _) hex hok hport
+    rw [List.map_map]; exact .inr this
 
-/-- **What a receiver of a whole RISC-V proof planned by segments establishes.** `tier_received`
-at `segTier`: the proof's key is `rvKey` of the instances the segment tier expands (the plan's key,
-with the `rvmem` call on the port's accesses when there are any); with the node enforcing the lifted
-programs' relations (`hR`) and accepting a memory call only on the coprocessor's acceptance (`hM`), a receiver that checks the rest of the
-proof against it and checks `AState.exits` on the final abstract state establishes that the run
-from the ELF's initial state halts with exit code `0` and writes exactly `pub`, or `Bad` occurred.
-Who discharges the hypotheses: as for `tier_received`; `hR` is the node's `ArxCo` prover; `hn` is
-`nodes_bin320` or `nodes_bin192`; `hM` is the soundness of the node's rule for the call `rvmem`
-(`MemAccepted`: more challenges accepted with true output claims than the coprocessor's error share),
-from which `memRel_of_accepted` proves the port's contract. -/
-theorem whole_received {e : Elf} (he : e.imageOk = true) {pub : List (BitVec 8)} {R : Rels}
+/-- **What a receiver of a whole RISC-V proof planned by segments and reads establishes.**
+`tier_received` at `segTier`. Who discharges the hypotheses: as for `tier_received`; `hR` is the node's
+`ArxCo` prover; `hn` is `nodes_bin320` or `nodes_bin192`; `hM` is the soundness of the node's rule for
+the call `rvmem` (`MemAccepted`: more challenges accepted with true output claims than the coprocessor's
+error share), from which `memRel_of_accepted` proves the port's contract. -/
+theorem whole_received {e : Elf} (he : e.imageOk = true) {R : Rels}
     (hR : ArxRel R) {F : Dsig.BinField.ChallengeField} {node : Nat → F.E} (hn : Nodes F node) (hM : MemAccepted F node R e)
-    {Proof Pt Val : Type} {Bad : Prop} {wiring : Key → Pt → Val} {point : List Word → Proof → Pt}
-    {check : List Word → Proof → Val → Prop}
-    (sound : ∀ k io π, check io π (wiring k (point io π)) → Bad ∨ k.proves R io)
-    {weight : AState × List Seg → Pt → Option Val}
-    (hw : ∀ c x v, weight c x = some v →
-      ∃ K, (((segTier he pub hR).expand c.1 0 c.2).bind (rvKey e arxLib)) = some K ∧ wiring K x = v)
-    {plan : List Seg} {io : List Word} {π : Proof} {v : Val}
-    (hval : weight (AState.init e, plan) (point io π) = some v) (hcheck : check io π v)
-    {Af : AState} {insts : List (Inst (Prog 64 × Nat))}
-    (hx : (segTier he pub hR).expand (AState.init e) 0 plan = some (Af, insts))
-    (hex : Af.exits e pub = true) :
-    Bad ∨ ∃ N, (run N (e.initState [])).2.status = .halted 0 ∧ (run N (e.initState [])).2.output = pub :=
-  tier_received he (memRel_of_accepted hn hM) (segTier he pub hR) sound hw hval hcheck hx hex
+    {Proof : Type} {Bad : Prop} {check : Key → List Word → Proof → Prop}
+    (sound : ∀ k io π, check k io π → Bad ∨ k.proves R io)
+    {plan : List Piece} {Af : AState} {insts : List (Inst (Prog 64 × Nat))}
+    (hx : ∀ I, (segTier he I hR).expand (AState.init e) 0 plan = some (Af, insts)) (hex : Af.exits e = true)
+    {K : Key} (hK : rvKey e arxLib Af.acc Af.out insts = some K) {io : List Word} {π : Proof} (hcheck : check K io π) :
+    Bad ∨ e.Writes (8 * Af.inp.length) (io.map (·.setWidth 8)) :=
+  tier_received he (memRel_of_accepted hn hM) arxLib_io (fun I => segTier he I hR) sound hx hex hK hcheck
 
-#assert_std_axioms arxTmpl_readsIn arxTmpl_rel arxTmpl_rel_of rvNode_arxRel rvNode_arxComplete rvNode_memAccepted progRel_of_arx segTier accWords_eval rvKey_planKey rvKey_pub portValid_nil
-  rvKey_sat tier_received whole_received
+#assert_std_axioms arxTmpl_readsIn arxTmpl_rel arxTmpl_rel_of rvNode_arxRel rvNode_arxComplete rvNode_memAccepted progRel_of_arx segTier
+  ioOut_sat callTmpl_rel triples_vals portValid_nil rvKey_sat tier_received whole_received
 
 end RvLift.Arx

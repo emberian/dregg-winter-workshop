@@ -8,13 +8,14 @@ A whole-guest proof is planned by `rv-arx whole` (the prover's side) and receive
 (the receiver's side). Two kinds of file pass between them, and the format keeps them apart:
 
 * **The plan** (`plan.txt`), the only thing the receiver reads besides the ELF: the ELF's SHA-256
-  (`elf <hex>`), the public output (`output <hex>`), and one line per segment holding exactly the
-  fields of a `Seg` (`segLine`):
+  (`elf <hex>`), and one line per region: `read <i> words <m>` for a read of the private input, or
+  the fields of a `Seg` (`segLine`):
   `seg <i> pc <hex> n <n> reps <r> dirs <bits> known <r=hex,…> srcs <r<i>|m<hex>,…> drop <hex,…>
   nport <k> carry <hex:bytes,…>` (`-` for an empty list). Nothing in it is an instance.
 * **The expansion** (`insts.txt` and `seg<i>.arxp`), what the proof check consumes: per segment its
   lifted program (`seg <i> n <n> reps <r> prog <file|none>`), per instance its segment, links and pins
-  (`inst <k> seg <i> links <…> pins <…>`), and the port accesses (`acc <key> <rd> <wr>`).
+  (`inst <k> seg <i> links <…> pins <…>`), the port accesses (`acc <key> <rd> <wr>`) and the output's words
+  (`out <word>`).
   `writeExpansion` writes it from the expansion `expandBy` computes, segment by segment.
 
 The receiver computes the expansion from the ELF and the plan alone: `expandBy` is
@@ -35,16 +36,16 @@ set_option autoImplicit false
 
 /-! ## The expansion, segment by segment -/
 
-/-- The receiver's expansion of a plan: `Tier.expand` of the segment tier (`segNext` per segment)
+/-- The receiver's expansion of a plan: `Tier.expand` of the segment tier (`Piece.next` per region)
 with each segment's instances in a list of their own. -/
-def expandBy (e : Elf) (pub : List (BitVec 8)) :
-    AState → Nat → List Seg → Option (AState × List (List (Inst (Prog 64 × Nat))))
+def expandBy (e : Elf) :
+    AState → Nat → List Piece → Option (AState × List (List (Inst (Prog 64 × Nat))))
   | A, _, [] => some (A, [])
   | A, k, g :: gs =>
-    match segNext e pub A k g with
+    match Piece.next e A k g with
     | none => none
     | some (A₁, xs) =>
-      match expandBy e pub A₁ (k + xs.length) gs with
+      match expandBy e A₁ (k + xs.length) gs with
       | none => none
       | some (A₂, yss) => some (A₂, xs :: yss)
 
@@ -52,10 +53,10 @@ def expandBy (e : Elf) (pub : List (BitVec 8)) :
 state `Af` and the segments' instances `yss`, `Tier.expand` of `segTier` (the tier of
 `whole_received`) from the same state gives `Af` and the instances in order: `hx` of
 `whole_received`, discharged by running `expandBy`. -/
-theorem expandBy_expand {e : Elf} (he : e.imageOk = true) (pub : List (BitVec 8))
+theorem expandBy_expand {e : Elf} (he : e.imageOk = true) (I : List (BitVec 8))
     {R : Dsig.Compiler.SlabKey.Rels} (hR : ArxRel R) :
-    ∀ (gs : List Seg) (A : AState) (k : Nat) (Af : AState) (yss : List (List (Inst (Prog 64 × Nat)))),
-      expandBy e pub A k gs = some (Af, yss) → (segTier he pub hR).expand A k gs = some (Af, yss.flatten)
+    ∀ (gs : List Piece) (A : AState) (k : Nat) (Af : AState) (yss : List (List (Inst (Prog 64 × Nat)))),
+      expandBy e A k gs = some (Af, yss) → (segTier he I hR).expand A k gs = some (Af, yss.flatten)
   | [], A, k, Af, yss, h => by
     simp only [expandBy, Option.some.injEq, Prod.mk.injEq] at h
     obtain ⟨rfl, rfl⟩ := h
@@ -70,14 +71,37 @@ theorem expandBy_expand {e : Elf} (he : e.imageOk = true) (pub : List (BitVec 8)
       · rename_i A₂ yss' hy
         simp only [Option.some.injEq, Prod.mk.injEq] at h
         obtain ⟨rfl, rfl⟩ := h
-        have ih := expandBy_expand he pub hR gs A₁ (k + xs.length) A₂ yss' hy
-        have hn' : (segTier he pub hR).next A k g = some (A₁, xs) := hn
+        have ih := expandBy_expand he I hR gs A₁ (k + xs.length) A₂ yss' hy
+        have hn' : (segTier he I hR).next A k g = some (A₁, xs) := hn
         simp only [Tier.expand, hn', ih, List.flatten_cons]
         rfl
 
-theorem expandReps_tmpl {e : Elf} {pub : List (BitVec 8)} {g : Seg} {cfg : Cfg} {L : Lifted} :
+/-- `expandBy_expand` at the tier over the programs' own relation. -/
+theorem expandBy_lift {e : Elf} (he : e.imageOk = true) (I : List (BitVec 8)) :
+    ∀ (gs : List Piece) (A : AState) (k : Nat) (Af : AState) (yss : List (List (Inst (Prog 64 × Nat)))),
+      expandBy e A k gs = some (Af, yss) → (liftTier he I).expand A k gs = some (Af, yss.flatten)
+  | [], A, k, Af, yss, h => by
+    simp only [expandBy, Option.some.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl⟩ := h
+    rfl
+  | g :: gs, A, k, Af, yss, h => by
+    simp only [expandBy] at h
+    split at h
+    · cases h
+    · rename_i A₁ xs hn
+      split at h
+      · cases h
+      · rename_i A₂ yss' hy
+        simp only [Option.some.injEq, Prod.mk.injEq] at h
+        obtain ⟨rfl, rfl⟩ := h
+        have ih := expandBy_lift he I gs A₁ (k + xs.length) A₂ yss' hy
+        have hn' : (liftTier he I).next A k g = some (A₁, xs) := hn
+        simp only [Tier.expand, hn', ih, List.flatten_cons]
+        rfl
+
+theorem expandReps_tmpl {e : Elf} {g : Seg} {cfg : Cfg} {L : Lifted} :
     ∀ (r k : Nat) (A A' : AState) (xs : List (Inst (Prog 64 × Nat))),
-      expandReps e pub g cfg L r k A = some (A', xs) → ∀ x ∈ xs, x.tmpl = (L.prog, g.nport)
+      expandReps e g cfg L r k A = some (A', xs) → ∀ x ∈ xs, x.tmpl = (L.prog, g.nport)
   | 0, _, _, _, xs, h, x, hx => by
     simp only [expandReps, Option.some.injEq, Prod.mk.injEq] at h
     obtain ⟨-, rfl⟩ := h
@@ -86,7 +110,7 @@ theorem expandReps_tmpl {e : Elf} {pub : List (BitVec 8)} {g : Seg} {cfg : Cfg} 
     simp only [expandReps] at h
     split at h
     · split at h
-      · rename_i ls ps A₁ _ _ _
+      · rename_i ls A₁ _ _
         obtain ⟨res, hres, he⟩ := Option.map_eq_some_iff.1 h
         simp only [Prod.mk.injEq] at he
         obtain ⟨-, rfl⟩ := he
@@ -98,8 +122,8 @@ theorem expandReps_tmpl {e : Elf} {pub : List (BitVec 8)} {g : Seg} {cfg : Cfg} 
 
 /-- **One program per segment.** Every instance a segment expands to has the segment's lifted
 program (and its port reads) as its template, so the expansion names the program once per segment. -/
-theorem segNext_tmpl {e : Elf} {pub : List (BitVec 8)} {A A' : AState} {k : Nat} {g : Seg}
-    {xs : List (Inst (Prog 64 × Nat))} (h : segNext e pub A k g = some (A', xs)) :
+theorem segNext_tmpl {e : Elf} {A A' : AState} {k : Nat} {g : Seg}
+    {xs : List (Inst (Prog 64 × Nat))} (h : segNext e A k g = some (A', xs)) :
     ∀ x ∈ xs, ∀ y ∈ xs, x.tmpl = y.tmpl := by
   simp only [segNext] at h
   split at h
@@ -108,10 +132,25 @@ theorem segNext_tmpl {e : Elf} {pub : List (BitVec 8)} {A A' : AState} {k : Nat}
     rw [expandReps_tmpl _ _ _ _ _ h x hx, expandReps_tmpl _ _ _ _ _ h y hy]
   · cases h
 
-/-- Every segment's instances share one template (`segNext_tmpl` along the plan). -/
-theorem expandBy_tmpl {e : Elf} {pub : List (BitVec 8)} :
-    ∀ (gs : List Seg) (A : AState) (k : Nat) (Af : AState) (yss : List (List (Inst (Prog 64 × Nat)))),
-      expandBy e pub A k gs = some (Af, yss) → ∀ xs ∈ yss, ∀ x ∈ xs, ∀ y ∈ xs, x.tmpl = y.tmpl
+theorem piece_tmpl {e : Elf} {A A' : AState} {k : Nat} {g : Piece} {xs : List (Inst (Prog 64 × Nat))}
+    (h : g.next e A k = some (A', xs)) : ∀ x ∈ xs, ∀ y ∈ xs, x.tmpl = y.tmpl := by
+  cases g with
+  | seg g => exact segNext_tmpl h
+  | read m =>
+    simp only [Piece.next, readNext] at h
+    split at h
+    · split at h
+      · simp only [Option.some.injEq, Prod.mk.injEq] at h
+        obtain ⟨-, rfl⟩ := h
+        intro x hx y hy
+        rw [List.mem_singleton.1 hx, List.mem_singleton.1 hy]
+      · cases h
+    · cases h
+
+/-- Every region's instances share one template (`segNext_tmpl` along the plan). -/
+theorem expandBy_tmpl {e : Elf} :
+    ∀ (gs : List Piece) (A : AState) (k : Nat) (Af : AState) (yss : List (List (Inst (Prog 64 × Nat)))),
+      expandBy e A k gs = some (Af, yss) → ∀ xs ∈ yss, ∀ x ∈ xs, ∀ y ∈ xs, x.tmpl = y.tmpl
   | [], A, k, Af, yss, h => by
     simp only [expandBy, Option.some.injEq, Prod.mk.injEq] at h
     obtain ⟨-, rfl⟩ := h
@@ -128,7 +167,7 @@ theorem expandBy_tmpl {e : Elf} {pub : List (BitVec 8)} :
         obtain ⟨-, rfl⟩ := h
         intro zs hzs
         rcases List.mem_cons.1 hzs with rfl | hzs
-        · exact segNext_tmpl hn
+        · exact piece_tmpl hn
         · exact expandBy_tmpl gs A₁ (k + xs.length) A₂ yss' hy zs hzs
 
 /-! ## Hexadecimal -/
@@ -223,26 +262,36 @@ def segOfLine (i : Nat) (line : String) : Except String Seg :=
     | _, _, _, _, _, _, _, _, _ => bad "a field does not parse"
   | _ => bad "not a segment line"
 
-/-- What the receiver reads from the plan: the ELF's SHA-256, the public output, the segments. -/
+def pieceLine (i : Nat) : Piece → String
+  | .seg g => segLine i g
+  | .read m => s!"read {i} words {m}"
+
+def pieceOfLine (i : Nat) (line : String) : Except String Piece :=
+  match line.splitOn " " with
+  | ["read", j, "words", m] =>
+    if j.toNat? != some i then .error s!"plan line {i}: region number {j}, expected {i}" else
+    match m.toNat? with
+    | some m => .ok (.read m)
+    | none => .error s!"plan line {i}: a field does not parse"
+  | _ => (segOfLine i line).map .seg
+
+/-- What the receiver reads from the plan: the ELF's SHA-256 and the regions. -/
 structure Hints where
   elf : String
-  pub : List (BitVec 8)
-  segs : List Seg
+  plan : List Piece
 
-/-- The plan's text: `elf`, `output`, then the segments' lines. -/
+/-- The plan's text: `elf`, then the regions' lines. -/
 def planText (h : Hints) : String :=
-  "\n".intercalate ([s!"elf {h.elf}", s!"output {bytesHex h.pub}"] ++ (h.segs.zipIdx.map fun (g, i) => segLine i g)) ++ "\n"
+  "\n".intercalate ([s!"elf {h.elf}"] ++ (h.plan.zipIdx.map fun (g, i) => pieceLine i g)) ++ "\n"
 
 def parsePlan (text : String) : Except String Hints := do
   let lines := (text.splitOn "\n").filter (!·.isEmpty)
   match lines with
-  | l0 :: l1 :: rest =>
+  | l0 :: rest =>
     let some elf := l0.dropPrefix? "elf " | throw "plan: the first line is not `elf <sha256>`"
-    let some out := l1.dropPrefix? "output " | throw "plan: the second line is not `output <hex>`"
-    let some pub := hexBytes? out.toString | throw "plan: the output is not hexadecimal bytes"
-    let segs ← rest.zipIdx.mapM fun (l, i) => segOfLine i l
-    pure ⟨elf.toString, pub, segs⟩
-  | _ => throw "plan: fewer than two lines"
+    let plan ← rest.zipIdx.mapM fun (l, i) => pieceOfLine i l
+    pure ⟨elf.toString, plan⟩
+  | _ => throw "plan: an empty file"
 
 /-! ## The expansion: what the proof check reads -/
 
@@ -256,34 +305,36 @@ def progEmpty (p : Prog 64) : Bool := p.inputs == 0 && p.ops.isEmpty && p.output
 /-- The expansion's text and its programs' files (`seg<i>.arxp` and its bytes, one per segment
 whose program is not empty): per segment its region's size and its program (its first instance's
 template, which is every instance's by `expandBy_tmpl`), per instance its segment, links and pins,
-then the final state's port accesses. -/
-def expansionFiles (segs : List Seg) (yss : List (List (Inst (Prog 64 × Nat)))) (Af : AState) :
+then the final state's port accesses and output words. -/
+def expansionFiles (plan : List Piece) (yss : List (List (Inst (Prog 64 × Nat)))) (Af : AState) :
     String × Array (String × ByteArray) := Id.run do
   let mut lines : Array String := #[]
   let mut files : Array (String × ByteArray) := #[]
   let mut k := 0
-  for (g, xs, i) in (segs.zip yss).zipIdx.map fun ((g, xs), i) => (g, xs, i) do
+  for (g, xs, i) in (plan.zip yss).zipIdx.map fun ((g, xs), i) => (g, xs, i) do
     let prog := match xs.head? with
       | some x => if progEmpty x.tmpl.1 then none else some x.tmpl.1
       | none => none
     let file := s!"seg{i}.arxp"
     if let some p := prog then files := files.push (file, encode p)
-    lines := lines.push s!"seg {i} n {g.n} reps {g.reps} prog {if prog.isSome then file else "none"}"
+    let (n, reps) := match g with | .seg g => (g.n, g.reps) | .read _ => (1, 1)
+    lines := lines.push s!"seg {i} n {n} reps {reps} prog {if prog.isSome then file else "none"}"
     for x in xs do
       lines := lines.push s!"inst {k} seg {i} links {listStr (x.links.map avalStr)} pins {listStr (x.pins.map fun (q, v) => s!"{q}={v.toHex}")}"
       k := k + 1
   for x in Af.acc do
     lines := lines.push s!"acc {avalStr x.key} {avalStr x.rd} {avalStr x.wr}"
+  for v in Af.out do lines := lines.push s!"out {avalStr v}"
   return ("\n".intercalate lines.toList ++ "\n", files)
 
 /-- Write the expansion into `dir`. -/
-def writeExpansion (dir : String) (segs : List Seg) (yss : List (List (Inst (Prog 64 × Nat)))) (Af : AState) :
+def writeExpansion (dir : String) (plan : List Piece) (yss : List (List (Inst (Prog 64 × Nat)))) (Af : AState) :
     IO Unit := do
   IO.FS.createDirAll dir
-  let (text, files) := expansionFiles segs yss Af
+  let (text, files) := expansionFiles plan yss Af
   for (f, b) in files do IO.FS.writeBinFile (dir ++ "/" ++ f) b
   IO.FS.writeFile (dir ++ "/insts.txt") text
 
-#assert_std_axioms expandBy_expand expandReps_tmpl segNext_tmpl expandBy_tmpl
+#assert_std_axioms expandBy_expand expandBy_lift expandReps_tmpl segNext_tmpl expandBy_tmpl
 
 end RvLift.Arx.PlanFile

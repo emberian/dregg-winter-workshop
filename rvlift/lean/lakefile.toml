@@ -1,6 +1,6 @@
 name = "rvLift"
 version = "0.1.0"
-defaultTargets = ["RvLift", "rv-run", "rv-arx", "rv-recv", "rv-key"]
+defaultTargets = ["RvLift", "rv-run", "rv-arx", "rv-recv", "rv-key", "rv-wit"]
 
 # The RV64IM unprivileged machine (RvLift.Isa), the ELF loader (RvLift.Elf) and a
 # compiled runner of the machine proved equal to it (RvLift.Run). Later modules
@@ -40,3 +40,9 @@ root = "RvRecvMain"
 [[lean_exe]]
 name = "rv-key"
 root = "RvKeyMain"
+
+# The free words of one private input under a guest's plan, and the bytes its run writes:
+# `rv-wit PROGRAM.elf PLANDIR INPUT|- OUTDIR` (`RvLift.Arx.freeWords`).
+[[lean_exe]]
+name = "rv-wit"
+root = "RvWitMain"

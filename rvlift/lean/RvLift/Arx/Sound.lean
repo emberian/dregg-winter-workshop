@@ -2988,6 +2988,53 @@ theorem lookup_ok (hinp : Entry cfg s0 P0 inp) {σ σ1 : St} {r : Nat} {m base :
     · simp at hl
   · simp at hl
 
+/-- `B.root` names the same value, in a register of the program. -/
+theorem root_val {b : B} (hl : inp.length = b.nin) : ∀ (n r : Nat) (c : Word), r < (b.vals inp).length →
+    (b.root n r c).1 < (b.vals inp).length ∧
+      (b.vals inp).getD (b.root n r c).1 0 + (b.root n r c).2 = (b.vals inp).getD r 0 + c
+  | 0, _, _, h => ⟨h, rfl⟩
+  | n + 1, r, c, h => by
+    unfold B.root
+    split
+    · rename_i i d _
+      split
+      · rename_i hh
+        obtain ⟨-, hv⟩ := B.holds_get hl hh
+        have hw : i < r := by
+          simp only [B.holds, Bool.and_eq_true, decide_eq_true_eq] at hh; exact hh.2
+        obtain ⟨h1, h2⟩ := root_val hl n i (c + d) (by omega)
+        refine ⟨h1, h2.trans ?_⟩
+        rw [hv]
+        show _ = (b.vals inp).getD i 0 + d + c
+        rw [BitVec.add_assoc, BitVec.add_comm d c]
+      · exact ⟨h, rfl⟩
+    · exact ⟨h, rfl⟩
+
+/-- `neOff` says when two values differ. -/
+theorem neOff_ne {vs : List Word} {x y : Sym} {p : Nat × Word × Bool} (h : neOff x y = some p) (hx : x.Ok vs) (hy : y.Ok vs) :
+    p.1 < vs.length ∧ (offVal (vs.getD p.1 0) p.2.1 p.2.2 ≠ 0 → x.val s0 vs ≠ y.val s0 vs) := by
+  unfold neOff at h
+  split at h
+  · rename_i r m c w k
+    split at h
+    · rename_i hk
+      simp only [Option.some.injEq] at h; subst h
+      exact ⟨hx.1, fun hn => by simp only [Sym.val, hk]; exact hn⟩
+    · split at h
+      · cases h
+      · rename_i hw
+        simp only [Option.some.injEq] at h; subst h
+        refine ⟨hx.1, fun hn he => hn ?_⟩
+        simp only [Bool.not_eq_true] at hw
+        simp only [Sym.val, offVal, hw, Bool.false_eq_true, ite_false] at he ⊢
+        bv_omega
+  · rename_i k r m c
+    simp only [Option.some.injEq] at h; subst h
+    refine ⟨hy.1, fun hn he => hn ?_⟩
+    simp only [Sym.val, offVal, Bool.false_eq_true, ite_false] at he ⊢
+    bv_omega
+  · cases h
+
 theorem lazy_ok (hinp : Entry cfg s0 P0 inp) {len : Word} {σ σ' : St} {i : Instr} {dirs dirs' : List Bool} (h : OkInv cfg inp σ)
     (hl : σ.lazy cfg len i dirs = some (σ', dirs')) :
     OkInv cfg inp σ' ∧ St.Le cfg σ σ' ∧ σ'.pcs = σ.pcs ∧
@@ -3131,31 +3178,33 @@ theorem lazy_ok (hinp : Entry cfg s0 P0 inp) {len : Word} {σ σ' : St} {i : Ins
     · rename_i d dirs''
       split at hl
       · rename_i hc
-        simp only [Bool.and_eq_true, beq_iff_eq, Bool.or_eq_true, Bool.not_eq_true'] at hc
-        obtain ⟨⟨hne, hr2⟩, hal⟩ := hc
-        split at hl
-        · rename_i r m c w hr
-          simp only [Option.some.injEq, Prod.mk.injEq] at hl; obtain ⟨rfl, rfl⟩ := hl
-          have hrk : (Sym.reg r m).Ok (σ.b.vals inp) := by have := h.regs rs1; rw [hr] at this; exact this
-          refine ⟨⟨h.nin, h.regs, h.log, h.out, h.conds, fun e he => ?_, h.nport, h.acc, h.unflushed, h.carry⟩,
-            ⟨B.Ext.refl _, ⟨[], by simp⟩, ⟨[], by simp⟩, ⟨[(r, m, c, w)], rfl⟩, LogLe.of_eq (by simp), ⟨[], by simp⟩,
-              ⟨[], by simp⟩, id⟩, rfl,
-            fun s ha hf hp _ _ => ?_⟩
-          · rcases List.mem_append.1 he with he | he
-            · exact h.pend e he
-            · rw [List.mem_singleton.1 he]; exact hrk
-          · have hv := hp (r, m, c, w) (by simp)
-            have hx : s.reg rs1 = offVal ((σ.b.vals inp).getD r 0) c w := by rw [ha.regs rs1, hr]; rfl
-            have hz : s.reg rs2 = 0 := by rw [hr2]; rfl
-            have hcd : op.cond (s.reg rs1) (s.reg rs2) = d := by
-              rw [hx, hz]
-              unfold neZero at hne
-              cases op <;> cases d <;> simp_all [BOp.cond, PendHolds]
-            have hef := step_branch hf (fun hcnd => by
-              rw [hcd] at hcnd; subst hcnd; rw [ha.pc]; simpa using hal)
-            rw [hcd, ha.pc] at hef
-            exact agrees_jump ha hef
-        · simp at hl
+        simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true'] at hc
+        obtain ⟨hne, hal⟩ := hc
+        obtain ⟨⟨r, c, w⟩, hoff, he⟩ := Option.map_eq_some_iff.1 hl
+        simp only [Prod.mk.injEq] at he; obtain ⟨rfl, rfl⟩ := he
+        obtain ⟨hr, hdiff⟩ := neOff_ne (s0 := s0) hoff (h.regs rs1) (h.regs rs2)
+        obtain ⟨hq, hqv⟩ := root_val h.nin σ.b.ops.size r c hr
+        generalize hqe : σ.b.root σ.b.ops.size r c = q at hq hqv ⊢
+        refine ⟨⟨h.nin, h.regs, h.log, h.out, h.conds, fun e he => ?_, h.nport, h.acc, h.unflushed, h.carry⟩,
+          ⟨B.Ext.refl _, ⟨[], by simp⟩, ⟨[], by simp⟩, ⟨[(q.1, ones, q.2, w)], rfl⟩, LogLe.of_eq (by simp), ⟨[], by simp⟩,
+            ⟨[], by simp⟩, id⟩, rfl,
+          fun s ha hf hp _ _ => ?_⟩
+        · rcases List.mem_append.1 he with he | he
+          · exact h.pend e he
+          · rw [List.mem_singleton.1 he]; exact ⟨hq, by simp [ones]⟩
+        · have hv := hp (q.1, ones, q.2, w) (by simp)
+          have hv' : offVal ((σ.b.vals inp).getD r 0) c w ≠ 0 := by
+            intro h0; apply hv
+            show offVal ((σ.b.vals inp).getD q.1 0) q.2 w = 0
+            unfold offVal at h0 ⊢; rw [hqv]; exact h0
+          have hx : s.reg rs1 ≠ s.reg rs2 := by rw [ha.regs rs1, ha.regs rs2]; exact hdiff hv'
+          have hcd : op.cond (s.reg rs1) (s.reg rs2) = d := by
+            unfold neDir at hne
+            cases op <;> cases d <;> simp_all [BOp.cond]
+          have hef := step_branch hf (fun hcnd => by
+            rw [hcd] at hcnd; subst hcnd; rw [ha.pc]; simpa using hal)
+          rw [hcd, ha.pc] at hef
+          exact agrees_jump ha hef
       · simp at hl
     · simp at hl
   · simp at hl

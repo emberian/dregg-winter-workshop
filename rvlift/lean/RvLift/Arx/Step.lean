@@ -36,13 +36,11 @@ port's key set). `liftSem_step` is the lifter's step on every such meaning from 
 before or after the flush, one proof from the operators' laws (`Op1.sym_plain`, `Op2.sym_plain`,
 constant folding in `Term.sym`) and the port's readiness (`portLoad_some`, `portStore_some`,
 `flush_some`). `stepNext_some` says it at every abstract state: if the pc holds an instruction with
-`covers = true`, the pc is aligned, no store of the abstract state covers the instruction, its bytes
-are non-writable once the plan made a port access, the output written so far fits the public
-output, and `operandsOk`, then `next` gives the next abstract state and the instance.
+`covers = true`, the pc is aligned, no store of the abstract state covers the instruction, its bytes are non-writable once the plan made a port access, and `operandsOk`, then `next` gives the next abstract state and the instance.
 
 `covers` leaves out quotients and remainders (each needs a free input word, which this tier's
 template does not have), and `ecall` and `ebreak` (the exit call ends the plan; `write` needs its
-arguments as constants and its bytes checked against the public output). `operandsOk` leaves out a
+arguments as constants). `operandsOk` leaves out a
 jump through a register that holds an output word (the abstract pc is a constant), an access that
 straddles two cells, and a port access while a store record of the abstract state cannot be
 carried (it straddles two cells, its cell holds a non-writable byte, or its entry bytes are neither
@@ -463,6 +461,13 @@ theorem St.forceRegs_id : ∀ (rs : List Reg) (σ : St), (∀ r ∈ rs, (σ.rd r
     simp only [St.forceRegs, h1, Option.bind_some]
     exact St.forceRegs_id rs σ fun r' hr' => h r' (List.mem_cons_of_mem _ hr')
 
+theorem neOff_none {x y : Sym} (hx : x.isOff = false) (hy : y.isOff = false) : neOff x y = none := by
+  unfold neOff
+  split
+  · cases hx
+  · cases hy
+  · rfl
+
 /-- A lazy step from a state with no lazy sum: an addition of a constant, which writes one register
 and keeps everything else. -/
 theorem St.lazy_frame {cfg : Cfg} {σ σ' : St} {len : Word} {i : Instr} {dirs dirs' : List Bool}
@@ -484,12 +489,10 @@ theorem St.lazy_frame {cfg : Cfg} {σ σ' : St} {len : Word} {i : Instr} {dirs d
   · split at h <;> first
       | (simp only [Option.some.injEq, Prod.mk.injEq] at h; obtain ⟨rfl, rfl⟩ := h; simp)
       | cases h
-  · rename_i rs1 _ _
+  · rename_i rs1 rs2 _
     split at h
     · split at h
-      · split at h
-        · rename_i heq; have := hno rs1; rw [heq] at this; cases this
-        · cases h
+      · rw [neOff_none (hno rs1) (hno rs2)] at h; cases h
       · cases h
     · cases h
   · cases h
@@ -676,10 +679,10 @@ def stepSeg (e : Elf) (A : AState) (i : Instr) (d : Bool) : Seg :=
 /-- **The one-instruction tier's `next`**: the instruction at the abstract state's pc, as the
 segment `stepSeg` (lifted once, one instance). `none` when no instruction decodes there or the
 lifter refuses it. -/
-def stepNext (e : Elf) (pub : List (BitVec 8)) (A : AState) (k : Nat) (d : Bool) :
+def stepNext (e : Elf) (A : AState) (k : Nat) (d : Bool) :
     Option (AState × List (Inst (Prog 64 × Nat))) :=
   match decode (e.codeWord A.pc) with
-  | some i => segNext e pub A k (stepSeg e A i d)
+  | some i => segNext e A k (stepSeg e A i d)
   | none => none
 
 /-- A port access of `n` bytes at the address term `a` that a one-instruction region can make:
@@ -1850,16 +1853,16 @@ covered instruction with operands the abstract state names.** For every ELF, pub
 abstract state `A`, instance number `k` and direction `d`: if the code at `A.pc` decodes to `i`,
 `covers i`, `A.pc` is aligned, no store of `A` shares a byte with the instruction, the
 instruction's bytes are non-writable once a port access was made (`AState.check` reads it), the
-output written so far fits the public output, and `operandsOk e A i`, then `stepNext` gives the next
+and `operandsOk e A i`, then `stepNext` gives the next
 abstract state and the instance. For a port access (`portAccess`) `operandsOk` asks, through
 `portOk`: the instruction falls through, its bytes are non-writable, every store record of `A` lies
 inside one cell of writable bytes and has its entry bytes known or linked (`carryOk`), and the
 access lies inside its cell at the offset its immediate gives. -/
-theorem stepNext_some {e : Elf} {pub : List (BitVec 8)} {A : AState} {i : Instr}
+theorem stepNext_some {e : Elf} {A : AState} {i : Instr}
     (hdec : decode (e.codeWord A.pc) = some i) (hc : covers i = true) (hal : aligned4 A.pc = true)
     (hcode : A.log.all (fun r => !r.overlaps A.pc 4) = true) (hcro : (A.acc.isEmpty || codeRo e A.pc) = true)
-    (hout : A.outLen ≤ pub.length) (hop : operandsOk e A i = true) (k : Nat) (d : Bool) :
-    ∃ r, stepNext e pub A k d = some r := by
+    (hop : operandsOk e A i = true) (k : Nat) (d : Bool) :
+    ∃ r, stepNext e A k d = some r := by
   let cfg := stepCfg e A i d
   let σ1 : St := { St.start cfg A.pc with pcs := #[A.pc] }
   have hs1 : Start cfg A.pc σ1 :=
@@ -2115,19 +2118,7 @@ theorem stepNext_some {e : Elf} {pub : List (BitVec 8)} {A : AState} {i : Instr}
           exact hok.2.resolve_left (by simpa using hb)
         · cases hx
     exact ⟨_, by unfold AState.links; simp only [hall, ↓reduceIte]; rfl⟩
-  have hpins : ∃ ps, A.pins L.flat pub = some ps := by
-    have h0 : L.flat.fin.out.size = 0 := hos
-    have h0' : L.flat.fin.out.toList = [] := by
-      rw [Array.eq_empty_of_size_eq_zero h0]
-    unfold AState.pins
-    dsimp only
-    split
-    · exact ⟨_, rfl⟩
-    · rename_i h
-      exfalso
-      apply h
-      simp only [h0, h0', Nat.add_zero, List.zipIdx_nil, List.all_nil, Bool.and_true, decide_eq_true_eq]
-      exact hout
+  have hout : L.flat.fin.out = #[] := Array.eq_empty_of_size_eq_zero hos
   have hnext : ∃ A', A.next L.flat k = some A' := by
     have hsym : ∀ y : Sym, y.isOff = false → (∀ j m, y = .reg j m → j ∈ L.prog.outputs) →
         (symA L.flat k A y).isSome = true := by
@@ -2142,10 +2133,11 @@ theorem stepNext_some {e : Elf} {pub : List (BitVec 8)} {A : AState} {i : Instr}
       | off => cases hy
     have hcond : ((List.finRange 32).all (fun r => (symA L.flat k A (L.flat.fin.rd r)).isSome) &&
         L.flat.fin.log.all (fun r => (symA L.flat k A r.y).isSome) &&
+        L.flat.fin.out.all (fun y => (symA L.flat k A y).isSome) &&
         L.flat.fin.acc.all (fun x => L.flat.prog.outputs.contains x.key &&
           x.wr.all L.flat.prog.outputs.contains)) = true := by
       simp only [Bool.and_eq_true, List.all_eq_true]
-      refine ⟨⟨fun r _ => ?_, fun r hr => ?_⟩, ?_⟩
+      refine ⟨⟨⟨fun r _ => ?_, fun r hr => ?_⟩, by rw [hout]; simp⟩, ?_⟩
       · rw [flat_rd]
         exact hsym _ (hrd r) fun j m h => by rw [hprog]; exact mem_outputsOf h
       · have hr' : r ∈ L.fin.log := hr
@@ -2162,77 +2154,72 @@ theorem stepNext_some {e : Elf} {pub : List (BitVec 8)} {A : AState} {i : Instr}
         | some j => simpa [List.contains_iff_mem] using mem_outputsOf_acc hx' (.inr hw)
     exact ⟨_, by unfold AState.next; simp only [hcond, ↓reduceIte]; rfl⟩
   obtain ⟨ls, hls⟩ := hlinks
-  obtain ⟨ps, hps⟩ := hpins
   obtain ⟨A', hA'⟩ := hnext
-  refine ⟨(A', [⟨(L.flat.prog, (stepSeg e A i d).nport), ls, ps⟩]), ?_⟩
+  refine ⟨(A', [⟨(L.flat.prog, (stepSeg e A i d).nport), ls, AState.pins L.flat⟩]), ?_⟩
   unfold stepNext
   rw [hdec]
-  show segNext e pub A k (stepSeg e A i d) = _
+  show segNext e A k (stepSeg e A i d) = _
   unfold segNext
   simp only
   rw [show lift (segCfg e A (stepSeg e A i d)) (stepSeg e A i d).pc (stepSeg e A i d).n
     (stepSeg e A i d).dirs = some L from hL]
-  show expandReps e pub (stepSeg e A i d) (segCfg e A (stepSeg e A i d)) L.flat (0 + 1) k A = _
+  show expandReps e (stepSeg e A i d) (segCfg e A (stepSeg e A i d)) L.flat (0 + 1) k A = _
   rw [expandReps]
   simp only [show A.check e (segCfg e A (stepSeg e A i d)) L.flat (stepSeg e A i d).pc = true from hchk,
     ↓reduceIte]
-  rw [hls, hps, hA']
+  rw [hls, hA']
   rfl
 
 /-- **The one-instruction tier**, over the lifted programs' relation: a region is the direction of
 the instruction at the abstract state's pc if it is a conditional branch; `next` is `stepNext`, and
 `sound` is the segment tier's at the segment `stepSeg` computes. -/
-def stepLiftTier {e : Elf} (he : e.imageOk = true) (pub : List (BitVec 8)) :
-    Tier Leads (iface e pub) (Prog 64 × Nat) progRel where
+def stepLiftTier {e : Elf} (he : e.imageOk = true) (I : List (BitVec 8)) :
+    Tier Leads (iface e I) (Prog 64 × Nat) progRel where
   Region := Bool
-  next := stepNext e pub
+  next := stepNext e
   sound := by
     intro A k d A' xs hn W s hok hd
     unfold stepNext at hn
     split at hn
-    · exact (liftTier he pub).sound A k _ A' xs hn W s hok hd
+    · exact (liftTier he I).sound A k (.seg _) A' xs hn W s hok hd
     · cases hn
 
 /-- The one-instruction tier over the library of lifted programs' templates. -/
-def stepTier {e : Elf} (he : e.imageOk = true) (pub : List (BitVec 8)) {R : Rels} (hR : ArxRel R) :
-    Tier Leads (iface e pub) (Prog 64 × Nat) (libRel R arxLib) :=
-  (stepLiftTier he pub).mono (progRel_of_arx hR)
+def stepTier {e : Elf} (he : e.imageOk = true) (I : List (BitVec 8)) {R : Rels} (hR : ArxRel R) :
+    Tier Leads (iface e I) (Prog 64 × Nat) (libRel R arxLib) :=
+  (stepLiftTier he I).mono (progRel_of_arx hR)
 
 /-- `stepNext_some` for the tier's `next`. -/
-theorem stepTier_next_some {e : Elf} (he : e.imageOk = true) {pub : List (BitVec 8)} {R : Rels}
+theorem stepTier_next_some {e : Elf} (he : e.imageOk = true) {I : List (BitVec 8)} {R : Rels}
     (hR : ArxRel R) {A : AState} {i : Instr} (hdec : decode (e.codeWord A.pc) = some i)
     (hc : covers i = true) (hal : aligned4 A.pc = true)
     (hcode : A.log.all (fun r => !r.overlaps A.pc 4) = true) (hcro : (A.acc.isEmpty || codeRo e A.pc) = true)
-    (hout : A.outLen ≤ pub.length) (hop : operandsOk e A i = true) (k : Nat) (d : Bool) :
-    ∃ r, (stepTier he pub hR).next A k d = some r :=
-  stepNext_some hdec hc hal hcode hcro hout hop k d
+    (hop : operandsOk e A i = true) (k : Nat) (d : Bool) :
+    ∃ r, (stepTier he I hR).next A k d = some r :=
+  stepNext_some hdec hc hal hcode hcro hop k d
 
-/-- **Segments and single instructions in one plan.** A region is a segment or one instruction;
-each keeps its templates (`arxLib` on both sides). -/
-def mixedTier {e : Elf} (he : e.imageOk = true) (pub : List (BitVec 8)) {R : Rels} (hR : ArxRel R) :
-    Tier Leads (iface e pub) (Prog 64 × Nat ⊕ Prog 64 × Nat) (libRel R (Sum.elim arxLib arxLib)) :=
-  Tier.sumLib (segTier he pub hR) (stepTier he pub hR)
+/-- **Segments, reads and single instructions in one plan.** A region is a segment, a read, or one
+instruction; each keeps its templates (`arxLib` on both sides). -/
+def mixedTier {e : Elf} (he : e.imageOk = true) (I : List (BitVec 8)) {R : Rels} (hR : ArxRel R) :
+    Tier Leads (iface e I) (Prog 64 × Nat ⊕ Prog 64 × Nat) (libRel R (Sum.elim arxLib arxLib)) :=
+  Tier.sumLib (segTier he I hR) (stepTier he I hR)
+
+instance : Hashable (Prog 64 × Nat ⊕ Prog 64 × Nat) := ⟨fun | .inl x => hash x | .inr x => mixHash 1 (hash x)⟩
 
 /-- **What a receiver of a whole RISC-V proof planned by segments and single instructions
 establishes.** `tier_received` at `mixedTier`: the proof's key is `rvKey` of the instances the
 mixed tier expands. Who discharges the hypotheses: as for `whole_received` (`hR` the node's `ArxCo`
 prover, `hn` `nodes_bin320` or `nodes_bin192`, `hM` its rule for the call `rvmem`). -/
-theorem mixed_received {e : Elf} (he : e.imageOk = true) {pub : List (BitVec 8)} {R : Rels}
+theorem mixed_received {e : Elf} (he : e.imageOk = true) {R : Rels}
     (hR : ArxRel R) {F : Dsig.BinField.ChallengeField} {node : Nat → F.E} (hn : Nodes F node) (hM : MemAccepted F node R e)
-    {Proof Pt Val : Type} {Bad : Prop} {wiring : Key → Pt → Val} {point : List Word → Proof → Pt}
-    {check : List Word → Proof → Val → Prop}
-    (sound : ∀ k io π, check io π (wiring k (point io π)) → Bad ∨ k.proves R io)
-    {weight : AState × List (Seg ⊕ Bool) → Pt → Option Val}
-    (hw : ∀ c x v, weight c x = some v →
-      ∃ K, (((mixedTier he pub hR).expand c.1 0 c.2).bind (rvKey e (Sum.elim arxLib arxLib))) = some K ∧
-        wiring K x = v)
-    {plan : List (Seg ⊕ Bool)} {io : List Word} {π : Proof} {v : Val}
-    (hval : weight (AState.init e, plan) (point io π) = some v) (hcheck : check io π v)
-    {Af : AState} {insts : List (Inst (Prog 64 × Nat ⊕ Prog 64 × Nat))}
-    (hx : (mixedTier he pub hR).expand (AState.init e) 0 plan = some (Af, insts))
-    (hex : Af.exits e pub = true) :
-    Bad ∨ ∃ N, (run N (e.initState [])).2.status = .halted 0 ∧ (run N (e.initState [])).2.output = pub :=
-  tier_received he (memRel_of_accepted hn hM) (mixedTier he pub hR) sound hw hval hcheck hx hex
+    {Proof : Type} {Bad : Prop} {check : Key → List Word → Proof → Prop}
+    (sound : ∀ k io π, check k io π → Bad ∨ k.proves R io)
+    {plan : List (Piece ⊕ Bool)} {Af : AState} {insts : List (Inst (Prog 64 × Nat ⊕ Prog 64 × Nat))}
+    (hx : ∀ I, (mixedTier he I hR).expand (AState.init e) 0 plan = some (Af, insts)) (hex : Af.exits e = true)
+    {K : Key} (hK : rvKey e (Sum.elim arxLib arxLib) Af.acc Af.out insts = some K) {io : List Word} {π : Proof}
+    (hcheck : check K io π) : Bad ∨ e.Writes (8 * Af.inp.length) (io.map (·.setWidth 8)) :=
+  tier_received he (memRel_of_accepted hn hM) (fun t tm h => by cases t <;> exact arxLib_io _ tm h)
+    (fun I => mixedTier he I hR) sound hx hex hK hcheck
 
 #assert_std_axioms St.finish_some St.forceRegs_spec St.forceLog_spec St.finish_flushed Term.sym_plain
   Term.sym_cval portLoad_some portStore_some flush_some writeSym_step storeSym_step liftSem_step
@@ -2263,15 +2250,15 @@ def stepStart : AState :=
 
 /-- The three instances and the abstract state after them, or `none`. -/
 def stepRun : Option (AState × List (Inst (Prog 64 × Nat))) := do
-  let (A1, x1) ← stepNext stepExample [] stepStart 1 false
-  let (A2, x2) ← stepNext stepExample [] A1 2 false
-  let (A3, x3) ← stepNext stepExample [] A2 3 false
+  let (A1, x1) ← stepNext stepExample stepStart 1 false
+  let (A2, x2) ← stepNext stepExample A1 2 false
+  let (A3, x3) ← stepNext stepExample A2 3 false
   pure (A3, x1 ++ x2 ++ x3)
 
 #guard (stepRun.map fun r => r.2.length) == some 3
 #guard (stepRun.map fun r => r.2.map (·.links)) == some [[.out 0 0], [.out 1 0], [.out 2 0]]
 #guard (stepRun.map fun r => r.1.reg 11) == some (.out 3 0)
-#guard ((stepRun.bind fun r => stepNext stepExample [] r.1 4 false).map fun r =>
+#guard ((stepRun.bind fun r => stepNext stepExample r.1 4 false).map fun r =>
   r.2.map fun x => (x.tmpl.1.ops.map fun o => match o with
     | .mul .. => 1 | .mulhi .. => 2 | .copy _ => 3 | _ => 0)) == some [[1, 2]]
 #guard covers (.mul .mul 10 10 11) && covers (.mul .mulhu 10 10 11) && covers (.mulw .mulw 10 10 11) &&
@@ -2296,9 +2283,9 @@ def portStart : AState :=
 
 /-- The three instances and the abstract state after them, or `none`. -/
 def portRun : Option (AState × List (Inst (Prog 64 × Nat))) := do
-  let (A1, x1) ← stepNext portExample [] portStart 1 false
-  let (A2, x2) ← stepNext portExample [] A1 2 false
-  let (A3, x3) ← stepNext portExample [] A2 3 false
+  let (A1, x1) ← stepNext portExample portStart 1 false
+  let (A2, x2) ← stepNext portExample A1 2 false
+  let (A3, x3) ← stepNext portExample A2 3 false
   pure (A3, x1 ++ x2 ++ x3)
 
 #guard (portRun.map fun r => r.2.map (·.tmpl.2)) == some [0, 2, 1]

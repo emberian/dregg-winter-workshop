@@ -26,4 +26,7 @@ import RvLift.Arx.PortArg
 import RvLift.Arx.Plan
 import RvLift.Arx.PlanSound
 import RvLift.Arx.Tier
+import RvLift.Arx.ProgOpt
+import RvLift.Arx.PlanOpt
+import RvLift.Arx.Free
 import RvLift.Arx.Step

@@ -3,22 +3,22 @@
 # each timed, with instructions, cycles, peak memory and bytes. Run on persvati, holding the bench
 # lock (node ~/.dww-xbus/xbus.mjs lock <you> bench:persvati-iso, from the Mac). Builds nothing.
 #
-#   RV_BIN=<dir with rv-arx and rv-key> RV_TEST=<measure binary of dsig-slab test rv_key> \
+#   RV_BIN=<dir with rv-arx, rv-key and rv-wit> RV_TEST=<measure binary of dsig-slab test rv_key> \
 #   RV_ELF=<guest ELF directory> RV_OUT=<work directory> RV_COMMIT=<commit> \
 #     scripts/rv_bench.sh [guest ...]            (default: every ELF in RV_ELF)
-#   RV_THREADS="1 16"  RV_TARGET=common128  RV_DEST=offchain  RV_TRIALS=3  RV_BJ=<TSV rows to append>
+#   RV_THREADS="1 16"  RV_MODE=transparent|hiding  RV_TARGET=common128  RV_DEST=offchain  RV_TRIALS=3  RV_BJ=<TSV rows to append>
 #
 # Writes $RV_OUT/rv.tsv, one row per guest and phase:
 #   commit system guest threads phase seconds instructions cycles peak_kb bytes status
 # `instructions`, `cycles` and `peak_kb` are of the whole process a phase runs in (all its trials):
-# rv-arx (plan), rv-key (key), guest_proves (prover-key-load, witness, prove), guest_receives
+# rv-arx (plan), rv-key (key), rv-wit (free-words; the private input is $RV_INPUTS/<guest>.bin when there is one), guest_proves (prover-key-load, witness, prove), guest_receives
 # (key-load, receive-first, receive); they stand on the process's first row only. `bytes` is the
 # proof's on `receive` and the key's on `key-load`. `system` is `ours` or `binary-jolt`; `status` is
 # `ok` or the first line of what the failing process said.
 set -uo pipefail
 : "${RV_BIN:?}" "${RV_TEST:?}" "${RV_ELF:?}" "${RV_OUT:?}" "${RV_COMMIT:?}"
 bench=/home/ember/mdpool/trjitt-bench/bin/bench-mode
-export RV_TARGET=${RV_TARGET:-common128} RV_DEST=${RV_DEST:-offchain} RV_TRIALS=${RV_TRIALS:-3} DSIG_HUGE_PAGES=0
+export RV_MODE=${RV_MODE:-transparent} RV_TARGET=${RV_TARGET:-common128} RV_DEST=${RV_DEST:-offchain} RV_TRIALS=${RV_TRIALS:-3} DSIG_HUGE_PAGES=0
 mkdir -p "$RV_OUT"
 tsv=$RV_OUT/rv.tsv
 printf 'commit\tsystem\tguest\tthreads\tphase\tseconds\tinstructions\tcycles\tpeak_kb\tbytes\tstatus\n' > "$tsv"
@@ -44,6 +44,7 @@ for g in "${guests[@]}"; do
   d=$RV_OUT/$g; mkdir -p "$d"
   extra=(); case $g in fib|fibonacci_u64) extra=(--unroll 37);; esac
   l=$d/plan
+  input=-; [ -e "${RV_INPUTS:-}/$g.bin" ] && input=$RV_INPUTS/$g.bin && extra+=(--input "$input")
   if ! measured "$l" 1 "$RV_BIN/rv-arx" whole "$RV_ELF/$g" "$d/plan-dir" "${extra[@]}"; then
     row "$g" 1 plan - - - - - "$(why "$l")"; continue
   fi
@@ -53,10 +54,15 @@ for g in "${guests[@]}"; do
     row "$g" 1 key - - - - - "$(why "$l")"; continue
   fi
   row "$g" 1 key "$(wall "$l")" "$(count "$l" instructions)" "$(count "$l" cycles)" "$(peak "$l")" "$(stat -c %s "$d/key-dir/guest.slcl")" ok
+  l=$d/wit
+  if ! measured "$l" 1 "$RV_BIN/rv-wit" "$RV_ELF/$g" "$d/plan-dir" "$input" "$d/wit-dir"; then
+    row "$g" 1 free-words - - - - - "$(why "$l")"; continue
+  fi
+  row "$g" 1 free-words "$(wall "$l")" "$(count "$l" instructions)" "$(count "$l" cycles)" "$(peak "$l")" - ok
   for thr in ${RV_THREADS:-1 16}; do
     for side in proves receives; do
       l=$d/$side-t$thr
-      if ! RV_KEY=$d/key-dir measured "$l" "$thr" "$RV_TEST" "guest_$side" --exact --ignored --nocapture --test-threads 1; then
+      if ! RV_KEY=$d/key-dir RV_WIT=$d/wit-dir measured "$l" "$thr" "$RV_TEST" "guest_$side" --exact --ignored --nocapture --test-threads 1; then
         row "$g" "$thr" "$side" - - - - - "$(why "$l")"; break
       fi
       i=$(count "$l" instructions) c=$(count "$l" cycles) k=$(peak "$l")
@@ -69,9 +75,9 @@ for g in "${guests[@]}"; do
       done < <(grep -o 'phase [a-z-]* [0-9.]*' "$l.out")  # libtest puts the first on its own line's tail
     done
     p=$d/proves-t$thr r=$d/receives-t$thr
-    [ -n "$(sec "$r" receive 2>/dev/null)" ] && awk -v g="$g" -v t="$thr" -v plan="$(wall "$d/plan")" -v w="$(sec "$p" witness)" \
+    [ -n "$(sec "$r" receive 2>/dev/null)" ] && awk -v g="$g" -v t="$thr" -v plan="$(wall "$d/wit")" -v w="$(sec "$p" witness)" \
       -v pr="$(sec "$p" prove)" -v rc="$(sec "$r" receive)" -v b="$(awk '$1 == "bytes" {print $2}' "$r.out")" \
-      'BEGIN {printf "%s, %d thread(s): end to end %.3f s = plan %.3f + witness %.3f + prove %.3f; receive %.4f s; proof %d B\n", g, t, plan + w + pr, plan, w, pr, rc, b}'
+      'BEGIN {printf "%s, %d thread(s): a run %.3f s = free words %.3f + witness %.3f + prove %.3f; receive %.4f s; proof %d B\n", g, t, plan + w + pr, plan, w, pr, rc, b}'
   done
 done
 [ -n "${RV_BJ:-}" ] && cat "$RV_BJ" >> "$tsv"
