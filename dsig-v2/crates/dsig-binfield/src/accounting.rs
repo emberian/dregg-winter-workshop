@@ -488,8 +488,10 @@ pub fn johnson_list(n: u128, agree: u128, inter: u128) -> Option<Big> {
 /// One level's `[CWYZ26]` Theorem 4.10 at `RS[n, d]`, threshold `a`, interpolation pair `(m, D)`:
 /// `None` unless every hypothesis holds (`a <= n`, `d + 1 < B < a`, `B^2 > n (d + 1)`, `M >= 1`
 /// and (4.5)); otherwise the integer `N` with `eps <= N / q^2`:
-/// `N = l_B q + D^2 + ceil(4 d^2 M^2 D^3 n^2 / (a - B)^2)`, `l_B = floor(n (B - d - 1) / (B^2 - n (d + 1)))`,
-/// `B = ceil((a + ceil(sqrt(d n))) / 2) - 1`. (`max(q, C(n, 2)) = q`: `n <= 2^64`.)
+/// `N = l_B max(q, C(n, 2)) + D^2 + ceil(4 d^2 M^2 D^3 n^2 / (a - B)^2)`,
+/// `l_B = floor(n (B - d - 1) / (B^2 - n (d + 1)))`, `B = ceil((a + ceil(sqrt(d n))) / 2) - 1`, at
+/// `q = 2^log_field` (Lean `BinPcsAffine.levelBoundAt`). The maximum is `q` from 128 bits on, as
+/// `n <= 2^64`; a narrower field with fewer elements than the domain has pairs pays `l_B C(n, 2)`.
 pub fn level_bound(n: u128, d: u128, a: u128, m: u128, big_d: u128, log_field: u64) -> Option<Big> {
     if a > n || n > 1 << 64 {
         return None;
@@ -504,7 +506,10 @@ pub fn level_bound(n: u128, d: u128, a: u128, m: u128, big_d: u128, log_field: u
     let (dd, mm, bd, nn) = (Big::from_u128(d), Big::from_u128(big_m), Big::from_u128(big_d), Big::from_u128(n));
     let gap = Big::from_u128(a - b);
     let interp = Big::from_u128(4).mul(&dd).mul(&dd).mul(&mm).mul(&mm).mul(&bd.pow(3)).mul(&nn).mul(&nn);
-    Some(l_b.mul(&Big::pow2(log_field)).add(&bd.mul(&bd)).add(&interp.div_ceil(&gap.mul(&gap))))
+    // `2 < a <= n <= 2^64` here, so the product fits.
+    let pairs = Big::from_u128(n * (n - 1) / 2);
+    let q_or_pairs = Big::pow2(log_field).max(pairs);
+    Some(l_b.mul(&q_or_pairs).add(&bd.mul(&bd)).add(&interp.div_ceil(&gap.mul(&gap))))
 }
 
 /// The shape the proximity analysis depends on.
@@ -999,6 +1004,14 @@ mod tests {
         let bound = level_bound(n, d, a, 3, 49, LOG_FIELD).unwrap();
         let l_b = johnson_list(n, 550_502, d + 1).unwrap();
         assert!(bound >= l_b.mul(&Big::pow2(LOG_FIELD)));
+        // The list term is `l_B max(q, C(n, 2))` (Lean `levelBoundAt_wide`, `levelBoundAt_narrow`):
+        // affine in `q` from 128 bits on, and `l_B C(n, 2)` at any field below the domain's pairs.
+        let at = |log_field| level_bound(n, d, a, 3, 49, log_field).unwrap();
+        assert_eq!(at(192).sub(&at(128)), l_b.mul(&Big::pow2(192).sub(&Big::pow2(128))));
+        assert_eq!(at(LOG_FIELD).sub(&at(192)), l_b.mul(&Big::pow2(LOG_FIELD).sub(&Big::pow2(192))));
+        let pairs = Big::from_u128(n * (n - 1) / 2);
+        assert_eq!(at(32), at(0));
+        assert_eq!(at(40).sub(&at(32)), l_b.mul(&Big::pow2(40).sub(&pairs)));
         // The closed form against the sums it replaces.
         for (m, big_d) in [(3u128, 49u128), (2, 30), (5, 100), (1, 7)] {
             let reference = interpolation_m(d, a, m, big_d).and_then(|big_m| {
