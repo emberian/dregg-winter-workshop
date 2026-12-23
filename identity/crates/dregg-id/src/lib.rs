@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Authoritative `#![no_std]`-first cryptographic identity, directory, fraud slashing, and
+//! `#![no_std]`-first cryptographic identity, directory, fraud slashing, and
 //! hybrid post-quantum transport core (`Ed448`, `X448`, `Decaf448`, `ML-KEM-768`/`ML-KEM-1024`,
 //! `NodeDescriptor`, `EpochDirectory`, `FraudProofEnvelope`, and `DRGNET01`).
 //!
 //! ## Feature Ladder
-//! - `default-features = false` (`no_std`, strictly zero-allocator): `ed448`, `x448`, `decaf448`,
+//! - `default-features = false` (`no_std`, no allocator): `ed448`, `x448`, `decaf448`,
 //!   `node` (`OperatorId`, `ExecutionDomain`, `NodeDescriptor`), `slash` (`FraudKind`,
 //!   `FraudStatement`, `verify_signed_statement`, `verify_equivocation`).
 //! - `alloc`: adds `mlkem768` and `mlkem1024` (FIPS 203 ML-KEM-768 / ML-KEM-1024, re-exported from

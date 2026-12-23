@@ -22,7 +22,7 @@
 //!    for reuse by [`Mldsa44Cursor::verify_prepared`].
 //! 4. [`Mldsa44Cursor::finish`] squeezes `c~'` and compares it with the signature's `c~`.
 //!
-//! [`mldsa44_verify`] runs all three. The cursor serializes to [`MLDSA44_CURSOR_LEN`] bytes.
+//! [`mldsa44_verify`] runs begin, the row steps and finish. The cursor serializes to [`MLDSA44_CURSOR_LEN`] bytes.
 
 #![no_std]
 

@@ -963,7 +963,7 @@ impl CheckpointedTabPayer {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "alloc"))]
 mod tests {
     use super::*;
 

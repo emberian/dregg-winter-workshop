@@ -4,8 +4,7 @@
 //!
 //! Uses streaming-carry pair-by-pair 4+4 Karatsuba multiplication and squaring
 //! with explicit wrapping arithmetic so `[profile.release] overflow-checks = true`
-//! emits zero overflow branches, register pressure stays minimal on host x86_64/aarch64,
-//! and SBPFv3 keeps every stack frame strictly `< 1,024 B` with zero `__multi3` calls.
+//! emits no overflow branches. Host only: `field_sbf` is the field on Solana.
 
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
 use zeroize::Zeroize;
@@ -37,10 +36,6 @@ const FOUR_P: [u64; 8] = [
 ];
 
 /// Exact 64x64 -> 128 unsigned widening multiply.
-///
-/// On host targets (`x86_64`/`aarch64`), lowers to a single hardware `mul`/`mulx`/`umulh`.
-/// On SBPFv3 (`target_os = "solana"`), uses four native 1-cycle `mul64` instructions on
-/// 32-bit halves so LLVM never emits software `__multi3` calls.
 #[inline(always)]
 pub(crate) fn mul_wide(x: u64, y: u64) -> u128 {
     (x as u128).wrapping_mul(y as u128)

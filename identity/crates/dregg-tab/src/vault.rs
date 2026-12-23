@@ -626,7 +626,9 @@ pub fn channel_payer(
     Ok(MerklePaywordPayer::new(*vault_id, *channel_id, seg_id, log2_len, log2_chains, cap_ticks, seed, 0)?)
 }
 
-/// The payee's streaming verifier of an open channel, continuing from the tick it has settled.
+/// The payee's streaming verifier of an open channel, from tick 0: the account keeps no preimage of
+/// its settled tick to resume from. A channel that has settled takes its next frame with a path, and
+/// what the payee is newly owed is `highest_tick - settled_tick` ticks, not `accrued_payout`.
 #[cfg(feature = "alloc")]
 pub fn channel_verifier(
     settle_dom: &Digest32,

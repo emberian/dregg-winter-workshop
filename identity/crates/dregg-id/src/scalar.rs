@@ -9,6 +9,14 @@ use crate::field::mul_wide;
 
 const MASK62: u64 = (1u64 << 62) - 1;
 
+/// Whether carry propagation goes on. On a host it always does, to the top limb, so its length says
+/// nothing of a secret scalar. The Solana build only verifies, on public scalars, and stops at a
+/// zero carry.
+#[inline(always)]
+fn carry_pending(c: u128) -> bool {
+    !cfg!(target_os = "solana") || c != 0
+}
+
 /// Prime group order `L` in 7 little-endian `u64` limbs.
 pub(crate) const L_LIMBS: [u64; 7] = [
     0x2378c292ab5844f3,
@@ -168,7 +176,8 @@ impl Scalar {
         Self::from_canonical_bytes(&lo)
     }
 
-    /// Reduce an arbitrary 15-limb integer (`< 2^912`) modulo `L` in constant time.
+    /// Reduce an arbitrary 15-limb integer (`< 2^912`) modulo `L`, in constant time where secret scalars are
+    /// reduced (see [`carry_pending`]).
     #[cfg_attr(target_os = "solana", inline(never))]
     fn reduce_15(x: &[u64; 15]) -> Self {
         // Step 1: y = x[0..7] + x[7..15] * 4C  (since 2^448 == 4C mod L).
@@ -181,7 +190,7 @@ impl Scalar {
         }
         let mut hi_i = 0;
         while hi_i < 8 {
-                        let mut c: u128 = 0;
+            let mut c: u128 = 0;
             let mut j = 0;
             while j < 4 {
                 let idx = hi_i + j;
@@ -193,7 +202,7 @@ impl Scalar {
                 j += 1;
             }
             let mut k = hi_i + 4;
-            while c != 0 && k < 12 {
+            while k < 12 && carry_pending(c) {
                 let sum = (y[k] as u128).wrapping_add(c);
                 y[k] = sum as u64;
                 c = sum >> 64;
@@ -212,7 +221,7 @@ impl Scalar {
         }
         let mut hi_y = 0;
         while hi_y < 5 {
-                        let mut c: u128 = 0;
+            let mut c: u128 = 0;
             let mut j = 0;
             while j < 4 {
                 let idx = hi_y + j;
@@ -224,7 +233,7 @@ impl Scalar {
                 j += 1;
             }
             let mut k = hi_y + 4;
-            while c != 0 && k < 9 {
+            while k < 9 && carry_pending(c) {
                 let sum = (z[k] as u128).wrapping_add(c);
                 z[k] = sum as u64;
                 c = sum >> 64;
@@ -237,7 +246,7 @@ impl Scalar {
         // z < 2^470 => q < 2^24.
         let q = (z[6] >> 62) | (z[7].wrapping_shl(2));
         z[6] &= MASK62;
-                let mut c: u128 = 0;
+        let mut c: u128 = 0;
         let mut j = 0;
         while j < 4 {
             let prod = mul_wide(q, C_LIMBS[j])
@@ -406,7 +415,7 @@ impl Scalar {
         let mut prod = [0u64; 15];
         let mut i = 0;
         while i < 7 {
-                        let mut c: u128 = 0;
+            let mut c: u128 = 0;
             let mut j = 0;
             while j < 7 {
                 let t = mul_wide(self.0[i], rhs.0[j])
