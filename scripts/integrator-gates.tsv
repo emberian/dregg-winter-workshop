@@ -496,3 +496,4 @@ fast-gate	panzk-zkvm	test:sem_vm_ports	-	-	light	-	-
 fast-gate	panzk-zkvm	lib	-	sem_vm:: perm_chain layerless_spine::tests bushel_host::tests::grant_slices_merge_only_when_exactly_adjacent	light	-	-
 fast-gate	dsig-sidecar	test:lean_concrete_security	-	-	light	-	-
 samasika-finality	dsig-solana-wire	lib	std	finality::	light	-	-
+samasika-fork	solana-squared-node	test:samasika_consensus	-	an_old_outage	light	-	--nocapture
