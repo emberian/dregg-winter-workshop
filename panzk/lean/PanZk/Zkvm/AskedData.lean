@@ -6,7 +6,8 @@ import Dsig.Tactics.StdAxioms
 
 A committee signs that a batch's data is published. If it signs and publishes nothing, the state after the batch is known to nobody else, and
 what it holds cannot come home (`AccountHomes.can_come_home` takes the state as known). The header that is settled commits to the state and
-to the data, so a question about either has at most one answer, and L1 can check it. This is the least that L1 has to do with that.
+to the data, so a question about either has at most one answer, and L1 can check it. This is a model of a vault that lets anybody ask, and of what that
+gives and costs.
 
 **The step.** A settled batch waits for a window before it is *final*: exits are paid out of final batches, and a dead vault winds out from the
 last final state. While a batch waits, anybody may ask on L1 a question about it (`ask`), and anybody may answer (`answer`), by an opening
@@ -30,7 +31,11 @@ question left open past its time ends the vault at the last final state (`stop`)
 
 **Why exits wait.** What was paid out of a batch that is then undone would be on Solana and in the state the vault winds out from.
 
-What it costs is time: lamports and accounts that leave wait for the window. With a window of nothing this is the vault without questions.
+**What it costs, and why it is a model and not the plan.** Nobody can prove that they were not given data, so a question says nothing about whose
+fault it is, and somebody pays for every answer. If asking is free, anybody can have the operator post on Solana for as long as they like. If the asker
+pays, an operator that withholds makes its users pay for their own data. And everything that leaves waits for the window, whether anybody asks or not. The
+theorems say that questions with answers do not stop a vault; they say nothing of who bears the answers. The program on L1 does not do this. Where the
+actions themselves are on Solana, in order, with what opens them, the state is a function of what Solana has and there is nothing to ask for.
 -/
 
 namespace PanZk.Zkvm.AskedData
