@@ -992,7 +992,7 @@ pub(crate) mod tests {
     use crate::aead::chacha20_poly1305_encrypt;
     use crate::key_schedule::{application_traffic_secret, hkdf_expand_label, record_nonce, traffic_key_and_iv};
     use dsig_realcrypto::sha256::{hmac_sha256, sha256};
-    use qsag_cred::{MlDsaLevel, MlDsaSigningKey, ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic};
+    use dsig_mldsa::{MlDsaLevel, MlDsaSigningKey, ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic};
 
     pub(crate) const SNI: &[u8] = b"api.oracle.example";
     pub(crate) const NOW: u64 = 1_765_152_000;

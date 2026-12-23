@@ -1601,9 +1601,9 @@ dependencies = [
  "dark-nonlin",
  "dark-pcg-custody",
  "dregg-id",
+ "dsig-mldsa",
  "hfhss-benches",
  "hfhss-wire",
- "qsag-cred",
  "rand_core 0.6.4",
  "serde",
  "serde_json",
@@ -2031,6 +2031,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "dregg-belt"
+version = "0.1.0"
+dependencies = [
+ "dsig-mldsa",
+ "getrandom 0.2.17",
+ "libc",
+ "tempfile",
+]
+
+[[package]]
 name = "dregg-id"
 version = "0.1.0"
 dependencies = [
@@ -2065,9 +2075,9 @@ dependencies = [
  "dregg-tab",
  "dsig-binfield",
  "dsig-field",
+ "dsig-mldsa",
  "dsig-slab",
  "polyval 0.6.2",
- "qsag-cred",
  "rand 0.8.8",
  "rand_core 0.6.4",
  "sha2 0.10.9",
@@ -2103,6 +2113,7 @@ dependencies = [
  "anyhow",
  "dregg-authmesh",
  "dreggference-wire",
+ "dsig-mldsa",
  "ed25519-dalek 2.2.0",
  "futures-util",
  "hex",
@@ -2111,7 +2122,6 @@ dependencies = [
  "libc",
  "mime_guess",
  "num-bigint",
- "qsag-cred",
  "rand 0.8.8",
  "rlp",
  "serde",
@@ -2151,6 +2161,7 @@ dependencies = [
  "dsig-dark-coord",
  "dsig-field",
  "dsig-lattice-pcs",
+ "dsig-mldsa",
  "dsig-realcrypto",
  "dsig-slab",
  "dsig-solana-wire",
@@ -2174,9 +2185,6 @@ dependencies = [
  "panzk-passkey-wasm",
  "panzk-zktls",
  "panzk-zkvm",
- "qsag-accel",
- "qsag-core",
- "qsag-cred",
  "rand_core 0.6.4",
  "rayon",
  "serde",
@@ -2237,6 +2245,7 @@ dependencies = [
  "dsig-calltree",
  "dsig-dark-coord",
  "dsig-field",
+ "dsig-mldsa",
  "dsig-realcrypto",
  "dsig-sheetpan",
  "dsig-slab",
@@ -2251,8 +2260,8 @@ dependencies = [
  "panzk-passkey-wasm",
  "panzk-zktls",
  "panzk-zkvm",
- "qsag-core",
- "qsag-cred",
+ "pqtlsn-sol-wire",
+ "pqtlsn-wire",
  "serde_json",
  "sha2 0.10.9",
  "share-fountain",
@@ -2297,6 +2306,7 @@ dependencies = [
  "dregg-tab",
  "dsig-binfield",
  "dsig-field",
+ "dsig-mldsa",
  "dsig-slab",
  "dsig-solana-wire",
  "dsig-whir",
@@ -2305,9 +2315,6 @@ dependencies = [
  "hfhss-wire",
  "pqtlsn-sol-wire",
  "pqtlsn-wire",
- "qsag-accel",
- "qsag-core",
- "qsag-cred",
  "sha2 0.10.9",
  "sha3 0.10.9",
  "zeroize",
@@ -2453,6 +2460,10 @@ dependencies = [
  "dsig-vulkan",
  "dsig-whir",
 ]
+
+[[package]]
+name = "dsig-mldsa"
+version = "0.1.0"
 
 [[package]]
 name = "dsig-piop"
@@ -4229,6 +4240,7 @@ dependencies = [
  "blake3",
  "bytes",
  "dregg-authmesh",
+ "dregg-belt",
  "dregg-id",
  "dregg-mldsa44",
  "dregg-tab",
@@ -4246,7 +4258,6 @@ dependencies = [
  "keygate-solana-policy",
  "libc",
  "p256 0.13.2",
- "qsag-core",
  "reqwest 0.12.28",
  "ring",
  "rustix",
@@ -4286,11 +4297,12 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "dregg-authmesh",
+ "dregg-mldsa44",
  "dregg-tab",
  "dreggference-wire",
  "dsig-field",
+ "dsig-mldsa",
  "panzk-passkey",
- "qsag-core",
  "ring",
  "serde",
  "serde_json",
@@ -4305,6 +4317,7 @@ dependencies = [
  "dregg-authmesh",
  "dregg-mldsa44",
  "dregg-toolcall",
+ "dsig-mldsa",
  "keygate-broker",
  "keygate-core",
  "panzk-zktls",
@@ -4313,7 +4326,6 @@ dependencies = [
  "pqtlsn-test-support",
  "pqtlsn-tls",
  "pqtlsn-wire",
- "qsag-cred",
  "tempfile",
 ]
 
@@ -5437,6 +5449,7 @@ name = "panzk-passkey-wasm"
 version = "0.1.0"
 dependencies = [
  "aes-gcm 0.10.3",
+ "dregg-belt",
  "dregg-id",
  "dregg-tab",
  "dreggference-wire",
@@ -5449,7 +5462,6 @@ dependencies = [
  "p256 0.14.0",
  "panzk-passkey",
  "panzk-xorand",
- "qsag-core",
  "sha2 0.11.3",
  "wasm-bindgen",
  "zeroize",
@@ -5487,13 +5499,13 @@ dependencies = [
  "dreggference-wire",
  "dsig-binfield",
  "dsig-field",
+ "dsig-mldsa",
  "dsig-realcrypto",
  "dsig-slab",
  "ed25519-dalek 2.2.0",
  "p256 0.13.2",
  "p384",
  "pqtlsn-wire",
- "qsag-cred",
  "rcgen",
  "rsa",
  "sha2 0.10.9",
@@ -5521,6 +5533,7 @@ dependencies = [
  "dsig-field",
  "dsig-hypergraph",
  "dsig-keccak-gkr",
+ "dsig-mldsa",
  "dsig-realcrypto",
  "dsig-sheetpan",
  "dsig-sidecar",
@@ -5535,7 +5548,6 @@ dependencies = [
  "panzk-zkvm",
  "pqtr-core",
  "pqtr-sched",
- "qsag-cred",
  "sha2 0.10.9",
  "solana-account",
  "solana-address 2.8.0",
@@ -6267,155 +6279,6 @@ name = "public-suffix"
 version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "51315bca45305dd8aa64b831b33e71abac528ca8058c0651346a39b8d3009498"
-
-[[package]]
-name = "qsag-accel"
-version = "0.1.0"
-dependencies = [
- "qsag-asm",
- "qsag-verified",
- "qsag-whir-verified",
-]
-
-[[package]]
-name = "qsag-addr"
-version = "0.1.0"
-dependencies = [
- "dregg-id",
- "qsag-accel",
- "qsag-verified",
-]
-
-[[package]]
-name = "qsag-agg"
-version = "0.1.0"
-dependencies = [
- "qsag-accel",
- "qsag-asm",
- "qsag-core",
- "qsag-fts",
- "qsag-quorum",
- "qsag-whir-verified",
-]
-
-[[package]]
-name = "qsag-asm"
-version = "0.1.0"
-
-[[package]]
-name = "qsag-cli"
-version = "0.1.0"
-dependencies = [
- "qsag-accel",
- "qsag-addr",
- "qsag-agg",
- "qsag-asm",
- "qsag-core",
- "qsag-cred",
- "qsag-fts",
- "qsag-hd",
- "qsag-migrate",
- "qsag-policy",
- "qsag-quorum",
-]
-
-[[package]]
-name = "qsag-core"
-version = "0.1.0"
-dependencies = [
- "qsag-accel",
- "qsag-addr",
- "qsag-asm",
- "qsag-policy",
- "qsag-verified",
-]
-
-[[package]]
-name = "qsag-cred"
-version = "0.1.0"
-dependencies = [
- "dregg-authmesh",
- "dregg-tab",
- "dsig-binfield",
- "dsig-compress",
- "dsig-field",
- "dsig-slab",
- "qsag-accel",
- "qsag-addr",
- "qsag-agg",
- "qsag-asm",
- "qsag-core",
- "qsag-policy",
- "qsag-verified",
-]
-
-[[package]]
-name = "qsag-fts"
-version = "0.1.0"
-dependencies = [
- "qsag-accel",
- "qsag-asm",
- "qsag-core",
- "qsag-verified",
-]
-
-[[package]]
-name = "qsag-hd"
-version = "0.1.0"
-dependencies = [
- "qsag-accel",
- "qsag-addr",
- "qsag-asm",
- "qsag-core",
- "qsag-verified",
-]
-
-[[package]]
-name = "qsag-migrate"
-version = "0.1.0"
-dependencies = [
- "qsag-accel",
- "qsag-addr",
- "qsag-agg",
- "qsag-asm",
- "qsag-core",
- "qsag-quorum",
-]
-
-[[package]]
-name = "qsag-policy"
-version = "0.1.0"
-dependencies = [
- "dregg-authmesh",
- "dregg-mldsa44",
- "qsag-accel",
- "qsag-addr",
- "qsag-asm",
- "qsag-core",
- "qsag-fts",
- "qsag-verified",
-]
-
-[[package]]
-name = "qsag-quorum"
-version = "0.1.0"
-dependencies = [
- "dregg-id",
- "qsag-accel",
- "qsag-agg",
- "qsag-asm",
- "qsag-core",
- "qsag-fts",
- "qsag-verified",
-]
-
-[[package]]
-name = "qsag-verified"
-version = "0.1.0"
-
-[[package]]
-name = "qsag-whir-verified"
-version = "0.1.0"
 
 [[package]]
 name = "qstring"

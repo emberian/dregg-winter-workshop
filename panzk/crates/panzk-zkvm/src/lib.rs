@@ -15,6 +15,8 @@ pub mod bundle;
 pub mod bushel_cap_fold;
 #[cfg(feature = "full")]
 pub mod bushel_host;
+#[cfg(feature = "cap-fold")]
+pub mod cap_fold;
 #[cfg(feature = "full")]
 pub mod captp_vat;
 #[cfg(feature = "full")]
@@ -90,6 +92,8 @@ pub mod spine_forks;
 pub mod spine_sheetpan;
 #[cfg(feature = "full")]
 pub mod spined;
+#[cfg(feature = "cap-fold")]
+pub mod tab;
 pub mod transparent_child;
 #[cfg(feature = "cap-fold")]
 pub mod uniform_blind_vc;

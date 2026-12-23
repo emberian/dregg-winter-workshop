@@ -47,7 +47,7 @@ It is a workshop. Parts run on public testnets, parts are theorems waiting for t
 | Witnessed calls and tool calls | [`panzk/lean/PanZk/WitnessedCall`](panzk/lean/PanZk/WitnessedCall), [`panzk/lean/PanZk/ToolCall`](panzk/lean/PanZk/ToolCall), [`keygate/`](keygate/) | A notary-witnessed HTTPS call proves. An agent's episode of calls under a grant runs end to end; folding it into one sealed transcript is in progress. |
 | Agent runtime (Bushel, Lair) | [`panzk/lean/PanZk/Bushel`](panzk/lean/PanZk/Bushel), [`panzk/crates/panzk-zkvm`](panzk/crates/panzk-zkvm) | The live path is Rust. Cells and classes are moving into Lean: escrow, capability and voice classes exist with their theorems. |
 | Verifiable inference | [`dsig-v2/lean/Dsig/Infer`](dsig-v2/lean/Dsig/Infer), [`dsig-v2/crates/dsig-hypergraph`](dsig-v2/crates/dsig-hypergraph) | A small model's token block folds into one receipt. The reference arithmetic for a real model is being chosen from measurements. |
-| Confidential inference, custody, transport | [`hfhss/`](hfhss/), [`qsag/`](qsag/), [`onion/`](onion/), [`tee-verify/`](tee-verify/), [`dragons-breath/`](dragons-breath/), [`aikwua/`](aikwua/), [`dark-pouw/`](dark-pouw/) | Research lines, some archived. See each directory and [`docs/ARCHIVED_CRATES.md`](docs/ARCHIVED_CRATES.md). |
+| Confidential inference, custody, transport | [`hfhss/`](hfhss/), [`onion/`](onion/), [`tee-verify/`](tee-verify/), [`dragons-breath/`](dragons-breath/), [`aikwua/`](aikwua/), [`dark-pouw/`](dark-pouw/) | Research lines, some archived. See each directory and [`docs/ARCHIVED_CRATES.md`](docs/ARCHIVED_CRATES.md). |
 
 ## Measured
 
@@ -81,7 +81,7 @@ Taken on 17 December 2026 on shared, loaded machines. Sizes are exact; times are
 | [`solana-lift/`](solana-lift/) | Lean tying lifted Solana programs to a formal runtime model |
 | [`consensus/`](consensus/) | The ordered ledger with Lean-compiled admission, and capture tools for chain data |
 | [`identity/`](identity/), [`keygate/`](keygate/), [`onion/`](onion/), [`tee-verify/`](tee-verify/) | Authorization and keys, the secrets broker, transport, attestation |
-| [`qsag/`](qsag/), [`hfhss/`](hfhss/), [`dark-pouw/`](dark-pouw/), [`dragons-breath/`](dragons-breath/), [`aikwua/`](aikwua/) | Threshold hash signatures and custody; confidential inference; GPU worker; tensor computing; meter telemetry |
+| [`hfhss/`](hfhss/), [`dark-pouw/`](dark-pouw/), [`dragons-breath/`](dragons-breath/), [`aikwua/`](aikwua/) | Confidential inference; GPU worker; tensor computing; meter telemetry |
 | [`veil/`](veil/), [`activities/`](activities/) | Protocol models and Lean-generated program logic |
 | [`docs/`](docs/) | The Manual, notes, design foundations, the map, papers |
 | [`scripts/`](scripts/) | Emit, check and release tooling |
@@ -105,7 +105,6 @@ The workspace has 77 member crates. Programs for Solana and a few formal-extract
 
 ```bash
 cargo check --manifest-path dreggference/crates/dreggference-program/Cargo.toml
-cargo check --manifest-path qsag/crates/qsag-solana-sbf/Cargo.toml
 ```
 
 Run tests narrowly, by crate and filter. Several suites are measurements that take minutes and gigabytes.

@@ -39,6 +39,7 @@ use dreggference_sdk::pq_tab::{
     ix_claim_pq_tab_ticks, pq_tab_claim_checkpoints, pq_tab_pda, TabPayees, TabToken,
 };
 use dreggference_sdk::{anon_pool_pda, anon_pool_vault_pda, pool_nullifier_pda};
+use dreggference_wire::mldsa44::{MLDSA44_PK_LEN, MLDSA44_SIG_LEN};
 use dreggference_wire::anon_pool::{spend_ticket_nonce, AnonPoolState, PoolNullifierRecord};
 use dreggference_wire::pool_spend::POOL_QUAD_DEPTH;
 use dreggference_wire::receipt::{manifest_root, sha256, ManifestEntry};
@@ -76,8 +77,8 @@ use crate::chain::{
     derive_ata, missing_ata_ixs, AccountInfoSummary, ChainClient, RpcChainClient, ATA_CREATE_COMPUTE_UNITS,
 };
 use crate::channel::{
-    decode_baggy_pk, hex_decode_fixed, hex_encode, AnonPoolLedger,
-    AnonPoolPolicyConfig, PqTabWorker, MAX_POOL_BUNDLE_BYTES, MAX_POOL_PQ_SIG_BYTES,
+    hex_decode_fixed, hex_encode, AnonPoolLedger, AnonPoolPolicyConfig, PqTabWorker,
+    MAX_POOL_BUNDLE_BYTES,
 };
 use crate::connections::Permit;
 use crate::worker_discovery::{
@@ -111,7 +112,6 @@ pub const DEFAULT_DEFENSE_CACHE_CAPACITY: usize = 4096;
 const MIN_DEFENSE_CACHE_CAPACITY: usize = 4096;
 /// Maximum base64 length of a `DRGDEL02` anonymous-pool bundle (`768 KiB` decoded).
 const MAX_POOL_BUNDLE_B64_LEN: usize = MAX_POOL_BUNDLE_BYTES.div_ceil(3) * 4 + 4;
-const MAX_POOL_PQ_SIG_B64_LEN: usize = MAX_POOL_PQ_SIG_BYTES.div_ceil(3) * 4 + 4;
 /// Maximum concurrent background wavefront prestage threads per worker process.
 const MAX_PRESTAGE_THREADS: usize = 8;
 /// Maximum cached sessions / escrows per worker before refusing new entries (memory cap).
@@ -806,22 +806,12 @@ pub struct TabClaimResponse {
     pub compute_units: u64,
 }
 
-fn default_direct_funding_mode() -> String {
-    "direct".into()
-}
-
 /// Request payload for `POST /v1/pool/deposit`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PoolDepositRequest {
     pub pool_id_hex: String,
     pub id_leaf_hex: String,
     pub amount: u64,
-    #[serde(default = "default_direct_funding_mode")]
-    pub funding_mode: String,
-    #[serde(default)]
-    pub qsag_spend_ix_b64: Option<String>,
-    #[serde(default)]
-    pub qsag_profile: Option<u8>,
 }
 
 /// Response payload for `POST /v1/pool/deposit`.
@@ -935,13 +925,13 @@ impl PoolTabTermsWire {
 pub struct PoolOpenTabRequest {
     pub pool_id_hex: String,
     /// Base64-encoded canonical `DRGDEL02` v4 `PoolDelegationBundle`, whose statement commits the
-    /// escrow address of `terms` and binds per-deposit `Baggy` `pq_key_id` inside `id_leaf`.
+    /// escrow address of `terms` and binds per-deposit ML-DSA-44 `pq_key_id` inside `id_leaf`.
     pub bundle_b64: String,
-    /// Hex-encoded 64-byte per-deposit `Baggy` (`SHA3_128F`) public key (`pk_seed || pk_root`).
+    /// Hex-encoded 1,312-byte per-deposit ML-DSA-44 public key.
     /// Omitting it is refused fail-closed with `403 PqLegMissing`.
     #[serde(default)]
     pub pq_key_hex: Option<String>,
-    /// Base64-encoded conjunctive `Baggy` (`SHA3_128F`) signature over
+    /// Base64-encoded conjunctive ML-DSA-44 signature over
     /// `"DRGPOOL/ANON-PQ-LEG/v1" || pool_id || pq_key_id || nullifier || challenge`.
     /// Omitting it is refused fail-closed with `403 PqLegMissing`.
     #[serde(default)]
@@ -6578,42 +6568,10 @@ fn handle_pool_deposit(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<u
         Ok(l) => l,
         Err(e) => return ("400 Bad Request", err_json(e)),
     };
-    let qsag_bytes = match req.funding_mode.as_str() {
-        "direct" => None,
-        "qsag_atomic_1tx" => {
-            let Some(profile) = req.qsag_profile else {
-                return (
-                    "400 Bad Request",
-                    err_json("qsag_profile is required for qsag_atomic_1tx funding"),
-                );
-            };
-            let Some(ref b64) = req.qsag_spend_ix_b64 else {
-                return (
-                    "400 Bad Request",
-                    err_json("qsag_spend_ix_b64 is required for qsag_atomic_1tx funding"),
-                );
-            };
-            let raw = match BASE64.decode(b64) {
-                Ok(b) => b,
-                Err(e) => return ("400 Bad Request", err_json(e)),
-            };
-            Some((profile, raw))
-        }
-        other => {
-            return (
-                "400 Bad Request",
-                err_json(format!("unsupported funding_mode '{other}'")),
-            )
-        }
-    };
-
     let ledger = match get_pool_ledger(state, &pool_id) {
         Ok(l) => l,
         Err(e) => return e,
     };
-    let qsag_ref = qsag_bytes
-        .as_ref()
-        .map(|(profile, raw)| (*profile, raw.as_slice()));
     let (
         base_quad_state,
         mut candidate,
@@ -6632,7 +6590,7 @@ fn handle_pool_deposit(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<u
         let base_quad_state = guard.quad_state().as_bytes().to_vec();
         let mut candidate = guard.clone();
         let (leaf_index, candidate_root, deposit_ix) =
-            match candidate.deposit_leaf(id_leaf, req.amount, qsag_ref) {
+            match candidate.deposit_leaf(id_leaf, req.amount) {
                 Ok(v) => v,
                 Err(e) => return (e.http_status(), err_json(e)),
             };
@@ -6658,7 +6616,7 @@ fn handle_pool_deposit(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<u
     if let Some(rpc) = state.rpc_client.as_ref() {
         match rpc.get_account_info(&pool_pda) {
             Ok(Some(info)) if info.owner == state.program_id => {
-                // Validate the live on-chain 10,006 B 4-ary TurboSHAKE256 `DRGPOOL4` account
+                // Validate the live on-chain 9,942 B 4-ary TurboSHAKE256 `DRGPOOL4` account
                 // header and root rings (op 17/18) instead of comparing against binary `DRGPOOL2`.
                 confirmed = candidate.confirm_onchain_quad_state(info.data.as_slice());
             }
@@ -6952,18 +6910,18 @@ fn handle_pool_open_tab(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<
         );
     }
     let pq_key = match &req.pq_key_hex {
-        Some(h) => match hex_decode_fixed::<64>(h) {
-            Ok(raw) => Some(decode_baggy_pk(&raw)),
+        Some(h) => match hex_decode_fixed::<MLDSA44_PK_LEN>(h) {
+            Ok(raw) => Some(raw),
             Err(e) => return ("400 Bad Request", err_json(e)),
         },
         None => None,
     };
     let pq_signature = match &req.pq_signature_b64 {
         Some(b64) => {
-            if b64.len() > MAX_POOL_PQ_SIG_B64_LEN {
+            if b64.len() > MLDSA44_SIG_LEN.div_ceil(3) * 4 {
                 return (
                     "413 Payload Too Large",
-                    err_json("pq_signature_b64 exceeds maximum Baggy signature size"),
+                    err_json("pq_signature_b64 exceeds an ML-DSA-44 signature"),
                 );
             }
             match BASE64.decode(b64) {
@@ -8383,8 +8341,7 @@ mod tests {
     use dark_pouw::xof::SeedSource;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use dreggference_wire::anon_pool::{
-        encode_qsag_spend_atomic_1tx, redelegation_ticket_nonce, OpenAnonPoolTabArgs,
-        PoolSpendGate, QSAG_EV80_SIG_BYTES, QSAG_EV80_SPEND_IX_BYTES, QSAG_PROFILE_EV80_1TX,
+        redelegation_ticket_nonce, OpenAnonPoolTabArgs, PoolSpendGate,
     };
     use dreggference_wire::protocol::ix as proto_ix;
     use p256::ecdsa::{signature::hazmat::PrehashSigner, Signature as P256Sig, SigningKey as P256Sk};
@@ -8395,14 +8352,11 @@ mod tests {
     };
     use panzk_passkey::statement::Assertion;
     use panzk_passkey::zk_passkey::PasskeyProfile;
-    use qsag_core::baggy::{
-        baggy_reference_keygen, baggy_reference_sign, BaggyKeyBinding, BaggyPublicKey,
-    };
-    use qsag_core::tsw_baggy::PqSecretKey;
+    use dsig_mldsa::{ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic, MlDsaLevel, MlDsaSigningKey};
     use sha2::{Digest, Sha256};
 
     use crate::channel::{
-        anon_pool_pq_leg_message, encode_baggy_pk, ANON_POOL_PQ_PARAMS,
+        anon_pool_pq_leg_message, pool_pq_key_id, PoolPqKey,
     };
     use dreggference_wire::tab_escrow::MIN_CLAIM_GRACE_SLOTS;
 
@@ -8436,7 +8390,7 @@ mod tests {
 
     /// The payer session of the escrow `passkey`'s spend of `pool_id` opens for `refund_owner`
     /// to `worker`: 100 ticks, expiring 10,000 slots after `slot`, with `payer_pq_root` bound
-    /// directly to `passkey`'s per-deposit `Baggy` verifying-key identity (`pq_key_id`).
+    /// directly to `passkey`'s per-deposit ML-DSA-44 key identity (`pq_key_id`).
     fn pool_session(
         program: Address,
         pool_id: [u8; 32],
@@ -8469,12 +8423,12 @@ mod tests {
     }
 
     /// The open request for `session`'s escrow, carrying both the `DRGDEL02` v4 bundle and its
-    /// conjunctive `Baggy` (`SHA3_128F`) post-quantum key + signature.
+    /// conjunctive ML-DSA-44 key and signature.
     #[allow(clippy::too_many_arguments)]
     fn open_tab_request(
         pool_id: &[u8; 32],
         bundle_b64: String,
-        pq_key: &BaggyPublicKey,
+        pq_key: &PoolPqKey,
         pq_sig: &[u8],
         session: &PqTabPayer,
         refund_owner_hex: Option<String>,
@@ -8484,7 +8438,7 @@ mod tests {
         PoolOpenTabRequest {
             pool_id_hex: hex_encode(pool_id),
             bundle_b64,
-            pq_key_hex: Some(hex_encode(&encode_baggy_pk(pq_key))),
+            pq_key_hex: Some(hex_encode(pq_key)),
             pq_signature_b64: Some(BASE64.encode(pq_sig)),
             terms: PoolTabTermsWire::from_terms(&session.pool_terms().unwrap()),
             refund_owner_hex,
@@ -8504,8 +8458,8 @@ mod tests {
         qy: [u8; 32],
         cose: Vec<u8>,
         prf: [u8; 32],
-        pq_sk: PqSecretKey,
-        pq_pk: BaggyPublicKey,
+        pq_sk: MlDsaSigningKey,
+        pq_pk: PoolPqKey,
     }
 
     impl TestPasskey {
@@ -8516,16 +8470,8 @@ mod tests {
             let qx: [u8; 32] = xy[..32].try_into().unwrap();
             let qy: [u8; 32] = xy[32..].try_into().unwrap();
             let cose = es256_cose_key(&qx, &qy).to_vec();
-            let part = |tag: u8| -> [u8; 32] {
-                Sha256::digest([b"dreggference test pool pq key".as_slice(), &[tag, seed]].concat())
-                    .into()
-            };
-            let pq_sk = PqSecretKey {
-                sk_seed: part(0),
-                sk_prf: part(1),
-                pk_seed: part(2),
-            };
-            let pq_pk = baggy_reference_keygen(&ANON_POOL_PQ_PARAMS, &pq_sk).unwrap();
+            let (pq_pk, pq_sk) = ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[seed; 32]);
+            let pq_pk = pq_pk.try_into().unwrap();
             Self {
                 sk,
                 qx,
@@ -8538,7 +8484,7 @@ mod tests {
         }
 
         fn pq_key_id(&self) -> [u8; 32] {
-            BaggyKeyBinding::new(&ANON_POOL_PQ_PARAMS, &self.pq_pk).identity()
+            pool_pq_key_id(&self.pq_pk)
         }
 
         fn nk(&self, pool_id: &[u8; 32]) -> [u8; 32] {
@@ -8557,9 +8503,7 @@ mod tests {
         ) -> Vec<u8> {
             let pq_id = self.pq_key_id();
             let msg = anon_pool_pq_leg_message(pool_id, &pq_id, nullifier, action_digest);
-            baggy_reference_sign(&ANON_POOL_PQ_PARAMS, &self.pq_sk, &self.pq_pk, &msg)
-                .unwrap()
-                .to_wire_bytes()
+            ml_dsa_sign_deterministic(&self.pq_sk, &msg, b"").unwrap()
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -8647,7 +8591,6 @@ mod tests {
         let weights = tiny_worker_weights();
         let pool_id = [0x42u8; 32];
         let denomination = 100_000_000u64;
-        let qsag_vault = [0x33u8; 32];
         let depth = 10u8;
 
         let srv = WorkerHttpServer::start_with_anon_pool(
@@ -8671,8 +8614,6 @@ mod tests {
                 pool_id,
                 depth,
                 denomination,
-                qsag_vault,
-                qsag_program_id: Some(Address::new_unique()),
                 rp_id: TEST_RP_ID.as_bytes().to_vec(),
                 origin: TEST_ORIGIN.into(),
                 require_uv: true,
@@ -8692,9 +8633,6 @@ mod tests {
                 pool_id_hex: hex_encode(&pool_id),
                 id_leaf_hex: hex_encode(&[0xEE; 32]),
                 amount: denomination,
-                funding_mode: "direct".into(),
-                qsag_spend_ix_b64: None,
-                qsag_profile: None,
             })
             .unwrap();
         assert!(!unconfirmed.confirmed);
@@ -8708,9 +8646,6 @@ mod tests {
                 pool_id_hex: hex_encode(&pool_id),
                 id_leaf_hex: hex_encode(&leaf_1),
                 amount: denomination,
-                funding_mode: "direct".into(),
-                qsag_spend_ix_b64: None,
-                qsag_profile: None,
             })
             .unwrap();
         assert_eq!(dep_1.leaf_index, 0);
@@ -8718,27 +8653,12 @@ mod tests {
         assert_eq!(dep_1.depth, depth);
         assert_eq!(dep_1.denomination, denomination);
 
-        // 2. Second user deposits via `qsag` `SPEND_ATOMIC_1TX_POOL` (`Ev80-1TX`, 941 B) funding mode!
-        let mut fake_ev80_sig = [0x55u8; QSAG_EV80_SIG_BYTES];
-        fake_ev80_sig[..4].copy_from_slice(&1u32.to_le_bytes());
-        let mut spend_ix = [0u8; QSAG_EV80_SPEND_IX_BYTES];
-        encode_qsag_spend_atomic_1tx(
-            QSAG_PROFILE_EV80_1TX,
-            &pool_id,
-            &passkey_2.id_leaf(&pool_id),
-            denomination,
-            &fake_ev80_sig,
-            &mut spend_ix,
-        )
-        .unwrap();
+        // 2. A second user deposits.
         let dep_2 = client
             .pool_deposit(&PoolDepositRequest {
                 pool_id_hex: hex_encode(&pool_id),
                 id_leaf_hex: hex_encode(&passkey_2.id_leaf(&pool_id)),
                 amount: denomination,
-                funding_mode: "qsag_atomic_1tx".into(),
-                qsag_spend_ix_b64: Some(BASE64.encode(&spend_ix)),
-                qsag_profile: Some(QSAG_PROFILE_EV80_1TX),
             })
             .unwrap();
         assert_eq!(dep_2.leaf_index, 1);
@@ -8821,7 +8741,7 @@ mod tests {
 
         // 4b. Conjunctive PQ custody guard on HTTP `/v1/pool/open-tab`:
         //     - P-256-only request (no pq_signature_b64) -> 403 PqLegMissing (nullifier unspent!)
-        //     - Wrong Baggy key (`passkey_2`) -> 403 PqLegBadSignature
+        //     - Wrong ML-DSA-44 key (`passkey_2`) -> 403 PqLegBadSignature
         //     - Mismatched `terms.payer_pq_root != bundle.pool.pq_key_id` -> 403 PolicyRejected
         let valid_req = open_tab_request(
             &pool_id,
@@ -8855,14 +8775,14 @@ mod tests {
         );
         let wrong_pq_err = client
             .pool_open_tab(&PoolOpenTabRequest {
-                pq_key_hex: Some(hex_encode(&encode_baggy_pk(&passkey_2.pq_pk))),
+                pq_key_hex: Some(hex_encode(&passkey_2.pq_pk)),
                 ..valid_req.clone()
             })
             .unwrap_err()
             .to_string();
         assert!(
             wrong_pq_err.contains("403") && wrong_pq_err.contains("PqLegBadSignature"),
-            "expected 403 PqLegBadSignature for wrong Baggy key, got: {wrong_pq_err}"
+            "expected 403 PqLegBadSignature for wrong ML-DSA-44 key, got: {wrong_pq_err}"
         );
         let mut wrong_root_terms = valid_req.terms.clone();
         wrong_root_terms.payer_pq_root_hex = hex_encode(&passkey_2.pq_key_id());
@@ -9270,8 +9190,6 @@ mod tests {
                 pool_id,
                 depth,
                 denomination,
-                qsag_vault: [0u8; 32],
-                qsag_program_id: None,
                 rp_id: TEST_RP_ID.as_bytes().to_vec(),
                 origin: TEST_ORIGIN.into(),
                 require_uv: true,
@@ -9292,9 +9210,6 @@ mod tests {
                 pool_id_hex: hex_encode(&pool_id),
                 id_leaf_hex: hex_encode(&leaf),
                 amount: denomination,
-                funding_mode: "direct".into(),
-                qsag_spend_ix_b64: None,
-                qsag_profile: None,
             })
             .unwrap();
         assert_eq!(dep.depth, 20);
@@ -9403,8 +9318,6 @@ mod tests {
                 pool_id,
                 depth,
                 denomination,
-                qsag_vault: [0u8; 32],
-                qsag_program_id: None,
                 rp_id: TEST_RP_ID.as_bytes().to_vec(),
                 origin: TEST_ORIGIN.into(),
                 require_uv: true,
@@ -9427,9 +9340,6 @@ mod tests {
                     pool_id_hex: hex_encode(&pool_id),
                     id_leaf_hex: hex_encode(&leaf),
                     amount: denomination,
-                    funding_mode: "direct".into(),
-                    qsag_spend_ix_b64: None,
-                    qsag_profile: None,
                 })
                 .unwrap()
         };
@@ -10641,7 +10551,7 @@ mod tests {
         assert_eq!(status(srv.state.charge_tab(&channel, 4, fee, Some(&key))).0, "410 Gone");
     }
 
-    /// Regression: `POST /v1/pool/deposit` confirms against the real on-chain `10,006 B` 4-ary
+    /// Regression: `POST /v1/pool/deposit` confirms against the real on-chain `9,942 B` 4-ary
     /// `TurboSHAKE256` `DRGPOOL4` account (written by op 17/18), rejects dead binary `DRGPOOL2`
     /// accounts and tampered roots, and `/v1/pool/merkle-proof` serves the matching 4-ary
     /// `QuadStep` path.
@@ -10725,8 +10635,6 @@ mod tests {
                 pool_id,
                 depth: 10u8,
                 denomination,
-                qsag_vault: [0u8; 32],
-                qsag_program_id: None,
                 rp_id: TEST_RP_ID.as_bytes().to_vec(),
                 origin: TEST_ORIGIN.into(),
                 require_uv: true,
@@ -10742,18 +10650,13 @@ mod tests {
             pool_id_hex: hex_encode(&pool_id),
             id_leaf_hex: hex_encode(&leaf_0),
             amount: denomination,
-            funding_mode: "direct".into(),
-            qsag_spend_ix_b64: None,
-            qsag_profile: None,
         };
 
-        // Build the real on-chain 10,006 B 4-ary `TurboSHAKE256` `DRGPOOL4` account (op 17/18).
+        // Build the real on-chain 9,942 B 4-ary `TurboSHAKE256` `DRGPOOL4` account (op 17/18).
         let mut onchain_quad = AnonPoolState::new_boxed(&AnonPoolParams {
             pool_id,
             payment_mint: NATIVE_SOL_MINT,
             denomination,
-            qsag_vault: [0u8; 32],
-            qsag_program: [0u8; 32],
             depth: POOL_QUAD_DEPTH as u8,
             bump: pool_bump,
         })
@@ -10769,7 +10672,7 @@ mod tests {
         assert!(!r_bin.confirmed, "dead legacy DRGPOOL2 account must be rejected");
         assert_eq!(srv.anon_pool_quad_state(&pool_id).unwrap().next_leaf_index(), 0);
 
-        // 2. Real on-chain 10,006 B 4-ary `TurboSHAKE256` `DRGPOOL4` bytes (matching op 17/18)
+        // 2. Real on-chain 9,942 B 4-ary `TurboSHAKE256` `DRGPOOL4` bytes (matching op 17/18)
         //    MUST confirm cleanly!
         *rpc_account_bytes.lock().unwrap() = Some(onchain_quad.as_bytes().to_vec());
         let r_quad = client.pool_deposit(&dep_req).unwrap();

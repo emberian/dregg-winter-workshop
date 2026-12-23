@@ -18,7 +18,7 @@
 //!   conversation-prefix tags `HMAC-SHA256(kv_index_key, "DRGCHN/KV-PREFIX/v1" || prefix)` so a
 //!   returning browser or second device matches cached KV prefill blocks without leaking prompts.
 //! * `latch_key = HKDF-SHA256("", prf, "DRGCHN/SNAP-LATCH-KEY/v1")` authenticates compact
-//!   `64`-byte [`SnapshotLatchAnchor`] high-water checkpoints modeled after `qsag-core`'s
+//!   `64`-byte [`SnapshotLatchAnchor`] high-water checkpoints modeled after `dregg-belt`'s
 //!   `BeltLatch` (`FsBeltWal::open_existing_at_least`), rejecting stale or equivocating
 //!   `DRGSNAP1` snapshots even on the very first restore.
 //! * `DTIK0001` ticks and `DVCH0001` settlement vouchers are emitted and checked through the one
@@ -53,9 +53,7 @@ pub use panzk_passkey::prf_custody::{
     verify_owner_branch1_guardian_recovery,
 };
 use panzk_xorand::blake3::{blake3_hash, blake3_keyed_hash};
-pub use qsag_core::belt_latch::{
-    BELT_LATCH_MAX_STATE_BYTES, BELT_LATCH_MIN_STATE_BYTES, BeltLatchFixedState,
-};
+pub use dregg_belt::{BELT_LATCH_IDLE_BYTES, BELT_LATCH_LATCHED_BYTES, BeltLatchRecord, BeltLatchState};
 
 pub const VAULT_INFO: &[u8] = b"DRGCHN/VAULT/v1";
 /// The key [`Session::vault_seal`] and [`Session::vault_open`] use, derived from `vault_key`. The
@@ -114,10 +112,10 @@ pub const ENCLAVE_MLDSA87_SIG_LEN: usize = 4627;
 pub const SNAP2_ENCLAVE_KEY_DOMAIN: &[u8] = b"DRGSNAP2/ENCLAVE-KEY/v2";
 /// RFC 8032 / FIPS 204 context string both legs of an enclave countersignature are made under.
 pub const SNAP2_ENCLAVE_SIG_CTX: &[u8] = b"DRGSNAP2/ENCLAVE-SIG/v2";
-/// Exact encoded byte length of an inner idle `QSAGBLT1` [`BeltLatchFixedState`] (`49 B`).
-pub const BELT_LATCH_IDLE_LEN: usize = BELT_LATCH_MIN_STATE_BYTES;
-/// Exact encoded byte length of an inner latched `QSAGBLT1` [`BeltLatchFixedState`] (`125 B`).
-pub const BELT_LATCH_LATCHED_LEN: usize = 125;
+/// Exact encoded byte length of an inner idle `QSAGBLT1` [`BeltLatchState`] (`49 B`).
+pub const BELT_LATCH_IDLE_LEN: usize = BELT_LATCH_IDLE_BYTES;
+/// Exact encoded byte length of an inner latched `QSAGBLT1` [`BeltLatchState`] (`125 B`).
+pub const BELT_LATCH_LATCHED_LEN: usize = BELT_LATCH_LATCHED_BYTES;
 /// Exact encoded byte length of a keyed AES-256-GCM sealed idle `DRGBLT2` belt record:
 /// `magic (8) || chan_nym (32) || nonce (12) || ct (49) || tag (16) = 117 B`.
 pub const BELT_SEALED_IDLE_LEN: usize = 8 + 32 + 12 + BELT_LATCH_IDLE_LEN + 16;
@@ -163,7 +161,7 @@ pub fn hkdf32(salt: &[u8], ikm: &[u8], info: &[u8]) -> [u8; 32] {
 }
 
 /// Monotonic high-water latch anchor for `DRGSNAP1` snapshots (`64` bytes encoded), modeled after
-/// `qsag-core`'s `BeltLatch` (`LedgerCheckpoint` / `FsBeltWal::open_existing_at_least`).
+/// `dregg-belt`'s `BeltLatch` (`LedgerCheckpoint` / `FsBeltWal::open_existing_at_least`).
 ///
 /// Retaining this anchor outside the untrusted snapshot blob store ensures that even the *very
 /// first* `snapshot_open` after a vault restore unconditionally rejects stale snapshots below
@@ -529,7 +527,7 @@ pub fn snap2_digest(
     blake3_hash(&pre)
 }
 
-/// Output of arming [`BeltLatchFixedState`] (wrapped in keyed AES-256-GCM `DRGBLT2`, `193 B`
+/// Output of arming [`BeltLatchState`] (wrapped in keyed AES-256-GCM `DRGBLT2`, `193 B`
 /// latched) before releasing a `DRGSNAP2` snapshot ciphertext or channel voucher.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snap2BeltAttempt {
@@ -541,7 +539,7 @@ pub struct Snap2BeltAttempt {
     /// `HKDF-SHA256(retry_salt, vault_key, "DRGSNAP2/NONCE/v1" || chan_nym || epoch_le8 || msg_digest)[:12]`.
     pub aead_nonce: [u8; 12],
     /// Authenticated `DRGBLT2` (`193 B`) sealed `QSAGBLT1` record for IndexedDB WAL persistence.
-    pub qsagblt1_latched: Vec<u8>,
+    pub belt_latched: Vec<u8>,
     pub floor_quorum: u64,
     pub was_idempotent_retry: bool,
 }
@@ -951,7 +949,7 @@ pub struct Session {
     /// `sk_chan`. Ed25519 because `pk_chan` is a Solana account key (the channel's refund owner
     /// and L1 transaction signer, checked by `VerifyingKey::from_bytes` in `dreggference-node`'s
     /// pool open), an external constraint; it never signs inside this module. Value it authorizes
-    /// is gated by the conjunctive post-quantum `Baggy` leg (`ANON_POOL_PQ_LEG_DOMAIN` in
+    /// is gated by the conjunctive ML-DSA-44 leg (`ANON_POOL_PQ_LEG_DOMAIN` in
     /// `keygate`/`dreggference-node`), not by this key or the passkey alone.
     key: SigningKey,
     vault_key: Option<Zeroizing<[u8; 32]>>,
@@ -963,7 +961,7 @@ pub struct Session {
     /// derived in linear memory from the same `WebAuthn prf` output (zero IndexedDB mnemonics).
     prf_custody: Option<FaceIdPrfCustody>,
     /// Per-`chan_nym` monotonic `QSAGBLT1` belt latch state (never shared across tabs).
-    belts: BTreeMap<[u8; 32], BeltLatchFixedState>,
+    belts: BTreeMap<[u8; 32], BeltLatchState>,
     /// Trusted TEE enclave keys pinned once for this session (never supplied per-call).
     pinned_enclaves: Option<Vec<QuorumEnclaveKey>>,
     /// Vault-internal monotonic counter & secret seed for minting fresh challenge nonces.
@@ -1260,20 +1258,20 @@ impl Session {
         Ok(nonce)
     }
 
-    /// Current per-`chan_nym` `qsag-core` [`BeltLatchFixedState`] (`QSAGBLT1`).
-    pub fn belt_state(&self, channel_pda: &[u8; 32]) -> Result<BeltLatchFixedState, String> {
+    /// Current per-`chan_nym` `dregg-belt` [`BeltLatchState`] (`QSAGBLT1`).
+    pub fn belt_state(&self, channel_pda: &[u8; 32]) -> Result<BeltLatchState, String> {
         let chan_nym = self
             .chan_nym(channel_pda)
             .ok_or_else(|| "vault is locked: call session_open or session_restore_anchored first".to_string())?;
         Ok(self.belt_state_by_nym(&chan_nym))
     }
 
-    /// Current `BeltLatchFixedState` indexed directly by `chan_nym`.
-    pub fn belt_state_by_nym(&self, chan_nym: &[u8; 32]) -> BeltLatchFixedState {
+    /// Current `BeltLatchState` indexed directly by `chan_nym`.
+    pub fn belt_state_by_nym(&self, chan_nym: &[u8; 32]) -> BeltLatchState {
         self.belts
             .get(chan_nym)
             .copied()
-            .unwrap_or_else(BeltLatchFixedState::new_empty)
+            .unwrap_or_else(BeltLatchState::new_empty)
     }
 
     fn belt_wal_aad(chan_nym: &[u8; 32]) -> Vec<u8> {
@@ -1283,11 +1281,11 @@ impl Session {
         aad
     }
 
-    fn belt_wal_siv_nonce(bwk: &[u8; 32], chan_nym: &[u8; 32], qsagblt1: &[u8]) -> [u8; 12] {
-        let mut msg = Vec::with_capacity(SNAP2_BELT_WAL_NONCE_DOMAIN.len() + 32 + qsagblt1.len());
+    fn belt_wal_siv_nonce(bwk: &[u8; 32], chan_nym: &[u8; 32], record: &[u8]) -> [u8; 12] {
+        let mut msg = Vec::with_capacity(SNAP2_BELT_WAL_NONCE_DOMAIN.len() + 32 + record.len());
         msg.extend_from_slice(SNAP2_BELT_WAL_NONCE_DOMAIN);
         msg.extend_from_slice(chan_nym);
-        msg.extend_from_slice(qsagblt1);
+        msg.extend_from_slice(record);
         let digest = blake3_keyed_hash(bwk, &msg);
         let mut nonce = [0u8; 12];
         nonce.copy_from_slice(&digest[..12]);
@@ -1297,20 +1295,16 @@ impl Session {
     fn seal_belt_state(
         &self,
         chan_nym: &[u8; 32],
-        belt: &BeltLatchFixedState,
+        belt: &BeltLatchState,
     ) -> Result<Vec<u8>, String> {
         let bwk = self
             .belt_wal_key
             .as_ref()
             .ok_or_else(|| "vault is locked: call session_open or session_restore_anchored first".to_string())?;
-        let mut buf = [0u8; BELT_LATCH_MAX_STATE_BYTES];
-        let n = belt
-            .encode_into(&mut buf)
-            .ok_or_else(|| "QSAGBLT1 encode failed".to_string())?;
-        let qsagblt1 = &buf[..n];
-        let nonce = Self::belt_wal_siv_nonce(&**bwk, chan_nym, qsagblt1);
+        let record = belt.to_bytes();
+        let nonce = Self::belt_wal_siv_nonce(&**bwk, chan_nym, &record);
         let aad = Self::belt_wal_aad(chan_nym);
-        let sealed = seal(&**bwk, nonce, &aad, qsagblt1);
+        let sealed = seal(&**bwk, nonce, &aad, &record);
         let mut out = Vec::with_capacity(8 + 32 + sealed.len());
         out.extend_from_slice(BELT_WAL_ENVELOPE_MAGIC);
         out.extend_from_slice(chan_nym);
@@ -1322,7 +1316,7 @@ impl Session {
         &self,
         expected_chan_nym: &[u8; 32],
         sealed: &[u8],
-    ) -> Result<BeltLatchFixedState, String> {
+    ) -> Result<BeltLatchState, String> {
         let bwk = self
             .belt_wal_key
             .as_ref()
@@ -1348,11 +1342,11 @@ impl Session {
         if diff != 0 {
             return Err("DRGBLT2 belt WAL non-canonical nonce".into());
         }
-        BeltLatchFixedState::decode_exact(&pt)
+        BeltLatchState::from_bytes(&pt)
             .ok_or_else(|| "corrupted inner QSAGBLT1 belt latch record".to_string())
     }
 
-    /// Export the authenticated `DRGBLT2` sealed [`BeltLatchFixedState`] (`117 B` idle or `193 B`
+    /// Export the authenticated `DRGBLT2` sealed [`BeltLatchState`] (`117 B` idle or `193 B`
     /// latched) for `channel_pda` under `HKDF(vault_key, "DRGSNAP2/BELT-WAL-KEY/v1")` bound to
     /// `chan_nym`. Never exposes unauthenticated `QSAGBLT1` or cleartext `retry_salt` to IndexedDB.
     pub fn belt_state_bytes(&self, channel_pda: &[u8; 32]) -> Result<Vec<u8>, String> {
@@ -1363,13 +1357,13 @@ impl Session {
         self.seal_belt_state(&chan_nym, &cur)
     }
 
-    /// Synchronize a module-level monotonic [`BeltLatchFixedState`] floor into this session for
+    /// Synchronize a module-level monotonic [`BeltLatchState`] floor into this session for
     /// `chan_nym` (used across `chan_clear` / reload inside the WASM module).
-    pub fn sync_belt_floor(&mut self, chan_nym: [u8; 32], floor: BeltLatchFixedState) {
+    pub fn sync_belt_floor(&mut self, chan_nym: [u8; 32], floor: BeltLatchState) {
         let cur = self.belt_state_by_nym(&chan_nym);
         if floor.next_epoch > cur.next_epoch
             || (floor.next_epoch == cur.next_epoch && cur.has_in_flight && !floor.has_in_flight)
-            || (cur == BeltLatchFixedState::new_empty() && floor != BeltLatchFixedState::new_empty())
+            || (cur == BeltLatchState::new_empty() && floor != BeltLatchState::new_empty())
         {
             self.belts.insert(chan_nym, floor);
         }
@@ -1383,7 +1377,7 @@ impl Session {
         &mut self,
         channel_pda: &[u8; 32],
         sealed_bytes: &[u8],
-    ) -> Result<BeltLatchFixedState, String> {
+    ) -> Result<BeltLatchState, String> {
         let chan_nym = self
             .chan_nym(channel_pda)
             .ok_or_else(|| "vault is locked: call session_open or session_restore_anchored first".to_string())?;
@@ -1525,15 +1519,15 @@ impl Session {
             }
             let retry_salt = cur.record.retry_salt;
             let aead_nonce = self.derive_snap2_nonce(&chan_nym, epoch, &msg_digest, &retry_salt)?;
-            let qsagblt1_latched = self.seal_belt_state(&chan_nym, &cur)?;
-            debug_assert_eq!(qsagblt1_latched.len(), BELT_SEALED_LATCHED_LEN);
+            let belt_latched = self.seal_belt_state(&chan_nym, &cur)?;
+            debug_assert_eq!(belt_latched.len(), BELT_SEALED_LATCHED_LEN);
             return Ok(Snap2BeltAttempt {
                 chan_nym,
                 epoch,
                 msg_digest,
                 retry_salt,
                 aead_nonce,
-                qsagblt1_latched,
+                belt_latched,
                 floor_quorum,
                 was_idempotent_retry: true,
             });
@@ -1558,17 +1552,11 @@ impl Session {
                 cur.next_epoch
             ));
         }
-        let next_epoch = epoch.checked_add(1).ok_or("DRGSNAP2 epoch overflow")?;
-        let mut armed = BeltLatchFixedState::new_empty();
-        armed.next_epoch = next_epoch;
-        armed.has_in_flight = true;
-        armed.record.epoch = epoch;
-        armed.record.msg_digest = msg_digest;
-        armed.record.retry_salt = fresh_retry_salt;
-        armed.record.digits.len = 0;
+        let armed = BeltLatchState::latched(BeltLatchRecord { epoch, msg_digest, retry_salt: fresh_retry_salt })
+            .ok_or("DRGSNAP2 epoch overflow")?;
         let aead_nonce = self.derive_snap2_nonce(&chan_nym, epoch, &msg_digest, &fresh_retry_salt)?;
-        let qsagblt1_latched = self.seal_belt_state(&chan_nym, &armed)?;
-        debug_assert_eq!(qsagblt1_latched.len(), BELT_SEALED_LATCHED_LEN);
+        let belt_latched = self.seal_belt_state(&chan_nym, &armed)?;
+        debug_assert_eq!(belt_latched.len(), BELT_SEALED_LATCHED_LEN);
         self.belts.insert(chan_nym, armed);
         Ok(Snap2BeltAttempt {
             chan_nym,
@@ -1576,7 +1564,7 @@ impl Session {
             msg_digest,
             retry_salt: fresh_retry_salt,
             aead_nonce,
-            qsagblt1_latched,
+            belt_latched,
             floor_quorum,
             was_idempotent_retry: false,
         })
@@ -1631,7 +1619,7 @@ impl Session {
             .checked_add(1)
             .ok_or("DRGSNAP2 epoch overflow")?
             .max(cur.next_epoch);
-        let mut idle = BeltLatchFixedState::new_empty();
+        let mut idle = BeltLatchState::new_empty();
         idle.next_epoch = next_epoch;
         idle.has_in_flight = false;
         let sealed_idle = self.seal_belt_state(&chan_nym, &idle)?;
@@ -1687,13 +1675,13 @@ impl Session {
             commit_quotes,
         )?;
         self.pending_commit_nonces.remove(&key);
-        let mut idle = BeltLatchFixedState::new_empty();
+        let mut idle = BeltLatchState::new_empty();
         idle.next_epoch = cur.next_epoch;
         idle.has_in_flight = false;
-        let qsagblt1_idle = self.seal_belt_state(&chan_nym, &idle)?;
-        debug_assert_eq!(qsagblt1_idle.len(), BELT_SEALED_IDLE_LEN);
+        let belt_idle = self.seal_belt_state(&chan_nym, &idle)?;
+        debug_assert_eq!(belt_idle.len(), BELT_SEALED_IDLE_LEN);
         self.belts.insert(chan_nym, idle);
-        Ok(qsagblt1_idle)
+        Ok(belt_idle)
     }
 
     fn wrap_aad(&self) -> Vec<u8> {
@@ -1797,7 +1785,7 @@ impl Session {
     }
 
     /// Recover a session from a wrapped key while enforcing an externally retained monotonic
-    /// [`SnapshotLatchAnchor`] (modeled after `qsag-core`'s `FsBeltWal::open_existing_at_least`).
+    /// [`SnapshotLatchAnchor`] (modeled after `dregg-belt`'s `FsBeltWal::open_existing_at_least`).
     ///
     /// * Rejects epoch rollback (`epoch < min_anchor.epoch`) immediately.
     /// * When `epoch == min_anchor.epoch`, latches the restored session so that:

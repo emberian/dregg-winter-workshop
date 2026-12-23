@@ -3,11 +3,9 @@
 //! `64..=71` and `80..=90`, `0 B` heap).
 
 use dreggference_wire::anon_pool::{
-    decode_qsag_spend_atomic_1tx, AnonPoolHeader, AnonPoolParams, AnonPoolState,
-    DepositAnonPoolLeafArgs, InitAnonPoolArgs, PoolVaultState,
-    ANON_POOL_STATE_LEN, DEPOSIT_MODE_DIRECT_SIGNER, DEPOSIT_MODE_QSAG_ATOMIC_1TX,
-    POOL_VAULT_STATE_LEN, QSAG_PROFILE_CAT1_1TX, QSAG_PROFILE_EV80_1TX, QSAG_VAULT_BYTES,
-    QSAG_VAULT_MAGIC, QSAG_VAULT_PROFILE_OFFSET, SEED_ANON_POOL, SEED_ANON_POOL_VAULT,
+    AnonPoolHeader, AnonPoolParams, AnonPoolState, DepositAnonPoolLeafArgs, InitAnonPoolArgs,
+    PoolVaultState, ANON_POOL_STATE_LEN, POOL_VAULT_STATE_LEN, SEED_ANON_POOL,
+    SEED_ANON_POOL_VAULT,
 };
 use dreggference_wire::pool_spend::POOL_QUAD_DEPTH;
 use dreggference_wire::receipt::{
@@ -29,7 +27,7 @@ use dreggference_wire::{node_hash, Prime, PRIMES18};
 use pinocchio::{
     cpi::{Seed, Signer},
     error::ProgramError,
-    sysvars::{clock::Clock, instructions::Instructions, rent::Rent, Sysvar},
+    sysvars::{clock::Clock, rent::Rent, Sysvar},
     AccountView, Address, ProgramResult,
 };
 use pinocchio_system::instructions::Transfer;
@@ -1451,8 +1449,6 @@ pub(crate) fn init_anon_pool_accounts_in_place(
                 pool_id: args.pool_id,
                 payment_mint: args.payment_mint,
                 denomination: args.denomination,
-                qsag_vault: args.qsag_vault,
-                qsag_program: args.qsag_program,
                 depth: args.depth,
                 bump: pool_bump,
             },
@@ -1495,7 +1491,6 @@ fn handle_init_anon_pool(
     if args.pool_id == [0u8; 32]
         || args.denomination == 0
         || usize::from(args.depth) != POOL_QUAD_DEPTH
-        || &args.qsag_program == program_id.as_array()
     {
         return Err(err(DreggError::AnonPoolInvalidConfig));
     }
@@ -1543,81 +1538,6 @@ fn handle_init_anon_pool(
     init_anon_pool_accounts_in_place(&mut head[2], &mut tail[0], &args, pool_bump, vault_bump)
 }
 
-/// Verify atomic co-execution with an immediately preceding `SPEND_ATOMIC_1TX_POOL` instruction
-/// (`Ev80-1TX` or `Cat1-1TX`) of the pool's pinned `qsag` program, transferring exactly
-/// `pool_hdr.denomination` lamports from `pool_hdr.qsag_vault` to `pool_vault_addr` under a
-/// signature that covers this pool's id and `id_leaf`. The QSAG program reciprocally requires this
-/// deposit as the next top-level instruction, so neither half can execute without the other.
-pub(crate) fn verify_qsag_spend_atomic_1tx_ix(
-    pool_hdr: &AnonPoolHeader,
-    id_leaf: &[u8; 32],
-    pool_vault_addr: &Address,
-    qsag_vault: &AccountView,
-    qsag_program: &AccountView,
-    instructions_sysvar: &AccountView,
-    program_id: &Address,
-) -> ProgramResult {
-    if pool_hdr.qsag_vault == [0u8; 32] || pool_hdr.qsag_program == [0u8; 32] {
-        return Err(err(DreggError::Unauthorized));
-    }
-    if qsag_vault.address().as_array() != &pool_hdr.qsag_vault
-        || qsag_program.address().as_array() != &pool_hdr.qsag_program
-        || !qsag_program.executable()
-        || qsag_program.address() == program_id
-        || !qsag_vault.owned_by(qsag_program.address())
-    {
-        return Err(err(DreggError::AnonPoolInvalidFunding));
-    }
-    let profile = {
-        let vdata = qsag_vault.try_borrow()?;
-        if vdata.len() != QSAG_VAULT_BYTES || vdata[..8] != QSAG_VAULT_MAGIC {
-            return Err(err(DreggError::AnonPoolInvalidFunding));
-        }
-        let p = vdata[QSAG_VAULT_PROFILE_OFFSET];
-        if p != QSAG_PROFILE_EV80_1TX && p != QSAG_PROFILE_CAT1_1TX {
-            return Err(err(DreggError::AnonPoolInvalidFunding));
-        }
-        p
-    };
-    let instructions = Instructions::try_from(instructions_sysvar)?;
-    let cur_idx = instructions.load_current_index();
-    let cur_ix = instructions.load_instruction_at(usize::from(cur_idx))?;
-    // Require top-level invocation so a malicious CPI wrapper cannot replay one `qsag` spend
-    // in a loop to drain surplus/donated lamports from `pool_vault`.
-    if cur_ix.get_program_id() != program_id {
-        return Err(err(DreggError::Unauthorized));
-    }
-    let prev_idx = cur_idx
-        .checked_sub(1)
-        .ok_or(err(DreggError::AnonPoolInvalidFunding))?;
-    let prev = instructions.load_instruction_at(usize::from(prev_idx))?;
-    if prev.get_program_id() != qsag_program.address() || prev.num_account_metas() != 3 {
-        return Err(err(DreggError::AnonPoolInvalidFunding));
-    }
-    let acc0 = prev.get_instruction_account_at(0)?;
-    let acc1 = prev.get_instruction_account_at(1)?;
-    let acc2 = prev.get_instruction_account_at(2)?;
-    if !acc0.is_writable()
-        || &acc0.key != qsag_vault.address()
-        || !acc1.is_writable()
-        || &acc1.key != pool_vault_addr
-        || acc2.is_writable()
-        || acc2.is_signer()
-        || &acc2.key != instructions_sysvar.address()
-    {
-        return Err(err(DreggError::AnonPoolInvalidFunding));
-    }
-    let decoded = decode_qsag_spend_atomic_1tx(prev.get_instruction_data(), profile)
-        .ok_or(err(DreggError::AnonPoolInvalidFunding))?;
-    if decoded.pool_id != pool_hdr.pool_id || &decoded.id_leaf != id_leaf {
-        return Err(err(DreggError::AnonPoolInvalidFunding));
-    }
-    if decoded.amount != pool_hdr.denomination {
-        return Err(err(DreggError::AnonPoolDenominationMismatch));
-    }
-    Ok(())
-}
-
 pub(crate) fn commit_deposit_anon_pool_leaf(
     pool_acc: &mut AccountView,
     vault_acc: &mut AccountView,
@@ -1653,11 +1573,8 @@ pub(crate) fn commit_deposit_anon_pool_leaf(
     })
 }
 
-/// Deposit `id_leaf` into `AnonPoolState` funded by `pool.denomination` lamports:
-/// - Mode `0` (`DirectSigner`, `4` accounts):
-///   `0: depositor(s,w) | 1: anon_pool(w) | 2: pool_vault(w) | 3: system_program(ro)`
-/// - Mode `1` (`QsagAtomic1Tx`, `5` accounts, immediately preceded by `qsag::SPEND_ATOMIC_1TX_POOL`):
-///   `0: anon_pool(w) | 1: pool_vault(w) | 2: qsag_vault(ro) | 3: qsag_program(ro) | 4: instructions_sysvar(ro)`
+/// Deposit `id_leaf` into `AnonPoolState`, funded by `pool.denomination` lamports of the depositor:
+/// `0: depositor(s,w) | 1: anon_pool(w) | 2: pool_vault(w) | 3: system_program(ro)`.
 #[inline(never)]
 fn handle_deposit_anon_pool_leaf(
     program_id: &Address,
@@ -1668,77 +1585,39 @@ fn handle_deposit_anon_pool_leaf(
     if args.id_leaf == [0u8; 32] {
         return Err(err(DreggError::AnonPoolZeroLeaf));
     }
-
-    match args.funding_mode {
-        DEPOSIT_MODE_DIRECT_SIGNER => {
-            if accounts.len() != 4 {
-                return Err(ProgramError::NotEnoughAccountKeys);
-            }
-            if accounts[3].address() != &pinocchio_system::ID {
-                return Err(ProgramError::IncorrectProgramId);
-            }
-            if !accounts[0].is_signer() {
-                return Err(ProgramError::MissingRequiredSignature);
-            }
-            let hdr = load_anon_pool_header(&accounts[1], program_id)?;
-            if hdr.payment_mint != NATIVE_SOL_MINT {
-                return Err(err(DreggError::MintMismatch));
-            }
-            if hdr.next_leaf_index >= hdr.capacity() {
-                return Err(err(DreggError::AnonPoolFull));
-            }
-            let liability = live_pool_vault_liability(&accounts[2], program_id, &hdr.pool_id)?;
-            Transfer {
-                from: &accounts[0],
-                to: &accounts[2],
-                lamports: hdr.denomination,
-            }
-            .invoke()?;
-            let vault_rent_min = Rent::get()?.try_minimum_balance(POOL_VAULT_STATE_LEN)?;
-            let (head, tail) = accounts.split_at_mut(2);
-            commit_deposit_anon_pool_leaf(
-                &mut head[1],
-                &mut tail[0],
-                &hdr,
-                liability,
-                args.id_leaf,
-                vault_rent_min,
-            )
-        }
-        DEPOSIT_MODE_QSAG_ATOMIC_1TX => {
-            if accounts.len() != 5 {
-                return Err(ProgramError::NotEnoughAccountKeys);
-            }
-            let hdr = load_anon_pool_header(&accounts[0], program_id)?;
-            if hdr.payment_mint != NATIVE_SOL_MINT {
-                return Err(err(DreggError::MintMismatch));
-            }
-            if hdr.next_leaf_index >= hdr.capacity() {
-                return Err(err(DreggError::AnonPoolFull));
-            }
-            let liability = live_pool_vault_liability(&accounts[1], program_id, &hdr.pool_id)?;
-            verify_qsag_spend_atomic_1tx_ix(
-                &hdr,
-                &args.id_leaf,
-                accounts[1].address(),
-                &accounts[2],
-                &accounts[3],
-                &accounts[4],
-                program_id,
-            )?;
-            let vault_rent_min = Rent::get()?.try_minimum_balance(POOL_VAULT_STATE_LEN)?;
-            let (head, tail) = accounts.split_at_mut(1);
-            commit_deposit_anon_pool_leaf(
-                &mut head[0],
-                &mut tail[0],
-                &hdr,
-                liability,
-                args.id_leaf,
-                vault_rent_min,
-            )
-        }
-        _ => Err(err(DreggError::InvalidInstruction)),
+    if accounts.len() != 4 {
+        return Err(ProgramError::NotEnoughAccountKeys);
     }
+    if accounts[3].address() != &pinocchio_system::ID {
+        return Err(ProgramError::IncorrectProgramId);
+    }
+    if !accounts[0].is_signer() {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
+    let hdr = load_anon_pool_header(&accounts[1], program_id)?;
+    if hdr.payment_mint != NATIVE_SOL_MINT {
+        return Err(err(DreggError::MintMismatch));
+    }
+    if hdr.next_leaf_index >= hdr.capacity() {
+        return Err(err(DreggError::AnonPoolFull));
+    }
+    let liability = live_pool_vault_liability(&accounts[2], program_id, &hdr.pool_id)?;
+    Transfer {
+        from: &accounts[0],
+        to: &accounts[2],
+        lamports: hdr.denomination,
+    }
+    .invoke()?;
+    let vault_rent_min = Rent::get()?.try_minimum_balance(POOL_VAULT_STATE_LEN)?;
+    let (head, tail) = accounts.split_at_mut(2);
+    commit_deposit_anon_pool_leaf(
+        &mut head[1],
+        &mut tail[0],
+        &hdr,
+        liability,
+        args.id_leaf,
+        vault_rent_min,
+    )
 }
 
 #[cfg(test)]

@@ -3039,8 +3039,8 @@ mod tests {
 
     fn capture_descriptor(role: RelayRole, addr: SocketAddr, public: WorkerPublicKey, seed: u8) -> SignedRelayDescriptor {
         let ed448 = dregg_id::ed448::Ed448SigningKey::from_seed([seed; 57]);
-        let (mldsa_pk, mldsa_sk) = qsag_cred::ml_dsa_keygen_from_seed(
-            qsag_cred::MlDsaLevel::MlDsa44,
+        let (mldsa_pk, mldsa_sk) = dsig_mldsa::ml_dsa_keygen_from_seed(
+            dsig_mldsa::MlDsaLevel::MlDsa44,
             &[seed.wrapping_add(1); 32],
         );
         let descriptor = crate::descriptor::RelayDescriptor {

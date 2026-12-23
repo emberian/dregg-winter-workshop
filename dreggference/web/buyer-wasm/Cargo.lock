@@ -356,9 +356,9 @@ dependencies = [
  "dark-nonlin",
  "dark-pcg-custody",
  "dregg-id",
+ "dsig-mldsa",
  "hfhss-benches",
  "hfhss-wire",
- "qsag-cred",
  "rand_core",
  "serde",
  "serde_json",
@@ -394,14 +394,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
 dependencies = [
  "crypto-common 0.2.2",
-]
-
-[[package]]
-name = "dregg-authmesh"
-version = "0.1.0"
-dependencies = [
- "dregg-mldsa44",
- "dsig-field",
 ]
 
 [[package]]
@@ -479,6 +471,10 @@ dependencies = [
  "dsig-field",
  "dsig-keccak-gkr",
 ]
+
+[[package]]
+name = "dsig-mldsa"
+version = "0.1.0"
 
 [[package]]
 name = "dsig-piop"
@@ -822,93 +818,6 @@ checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
 ]
-
-[[package]]
-name = "qsag-accel"
-version = "0.1.0"
-dependencies = [
- "qsag-asm",
- "qsag-verified",
- "qsag-whir-verified",
-]
-
-[[package]]
-name = "qsag-addr"
-version = "0.1.0"
-dependencies = [
- "dregg-id",
- "qsag-accel",
- "qsag-verified",
-]
-
-[[package]]
-name = "qsag-agg"
-version = "0.1.0"
-dependencies = [
- "qsag-asm",
- "qsag-core",
- "qsag-whir-verified",
-]
-
-[[package]]
-name = "qsag-asm"
-version = "0.1.0"
-
-[[package]]
-name = "qsag-core"
-version = "0.1.0"
-dependencies = [
- "qsag-accel",
- "qsag-asm",
- "qsag-verified",
-]
-
-[[package]]
-name = "qsag-cred"
-version = "0.1.0"
-dependencies = [
- "dregg-authmesh",
- "dregg-tab",
- "qsag-accel",
- "qsag-addr",
- "qsag-agg",
- "qsag-asm",
- "qsag-core",
- "qsag-policy",
- "qsag-verified",
-]
-
-[[package]]
-name = "qsag-fts"
-version = "0.1.0"
-dependencies = [
- "qsag-accel",
- "qsag-asm",
- "qsag-core",
- "qsag-verified",
-]
-
-[[package]]
-name = "qsag-policy"
-version = "0.1.0"
-dependencies = [
- "dregg-authmesh",
- "dregg-mldsa44",
- "qsag-accel",
- "qsag-addr",
- "qsag-asm",
- "qsag-core",
- "qsag-fts",
- "qsag-verified",
-]
-
-[[package]]
-name = "qsag-verified"
-version = "0.1.0"
-
-[[package]]
-name = "qsag-whir-verified"
-version = "0.1.0"
 
 [[package]]
 name = "quote"

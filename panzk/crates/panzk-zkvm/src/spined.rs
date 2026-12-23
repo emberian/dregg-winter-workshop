@@ -2695,7 +2695,7 @@ impl SpineRpcClient {
 mod tests {
     use super::*;
     use crate::bushel_host::{AuthFailure, Refusal, VaultOp, host_bound_message, principal_account};
-    use qsag_cred::{MlDsaLevel, MlDsaSigningKey, ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic};
+    use dsig_mldsa::{MlDsaLevel, MlDsaSigningKey, ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic};
 
     fn pq_principal(seed: u8) -> ([u8; MLDSA44_PK_LEN], MlDsaSigningKey) {
         let (public_key, signing_key) = ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[seed; 32]);
@@ -3269,7 +3269,7 @@ mod tests {
         use dark_pouw::vulkan_miner::{Ptq1Weight, TILE};
         use dark_pouw::weight_binding::Ptq1WeightTree;
         use dregg_id::ed448::{Ed448SigningKey, SECRET_KEY_LEN};
-        use qsag_cred::{MlDsaLevel, ml_dsa_keygen_from_seed};
+        use dsig_mldsa::{MlDsaLevel, ml_dsa_keygen_from_seed};
 
         use crate::co_receipt::{
             assemble_batch_co_receipts, assemble_co_receipt_turn, four_party_ring_edges,

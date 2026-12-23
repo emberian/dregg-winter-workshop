@@ -1,0 +1,23 @@
+[package]
+name = "dregg-belt"
+description = "The durable latch a release is bound to before it happens: a QSAGBLT1 state record and its file-backed, MACed, rollback-checked log"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+dsig-mldsa.workspace = true
+getrandom = { workspace = true, optional = true }
+libc = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[features]
+# The file-backed log (`FsBeltWal`), on unix hosts.
+std = ["dep:getrandom", "dep:libc"]
+
+[lints.rust]
+unsafe_code = "forbid"

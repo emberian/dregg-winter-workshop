@@ -5,8 +5,8 @@
 //! A pinned passkey is a custody root: enrolling a channel under it, or moving a channel to a
 //! later epoch, mints the owner-signed channel policy that authorizes spending up to
 //! `deposit_cap`. No such root action rests on P-256 alone. Every pin carries a
-//! [`RequireConjunctivePqSignature`] policy naming a `Baggy` (`qsag-core`, hash-based,
-//! [`ROOT_PQ_PARAMS`]) verifying key, and [`verify_root_authorization`] admits a root action
+//! [`RequireConjunctivePqSignature`] policy naming an ML-DSA-44 (FIPS 204)
+//! verifying key, and [`verify_root_authorization`] admits a root action
 //! only when both legs verify over the same action digest (the delegation `challenge` below):
 //!
 //! ```text
@@ -67,7 +67,7 @@ pub use panzk_passkey::delegation::{
 };
 use panzk_passkey::glue_gen::MAX_CDJ_LEN as MAX_ZK_CDJ_LEN;
 use panzk_passkey::zk_passkey::PasskeyProfile;
-use qsag_core::baggy::{baggy_verify, BaggyKeyBinding, BaggyParams, BaggyPublicKey, BaggySig};
+use dregg_mldsa44::{mldsa44_verify, MLDSA44_PK_LEN, MLDSA44_SIG_LEN};
 use ring::digest;
 use ring::signature;
 use serde::Deserialize;
@@ -90,9 +90,8 @@ const FLAG_EXTENSION_DATA: u8 = 0x80;
 /// data nor extensions is exactly this long.
 const ASSERTION_AUTH_DATA_LEN: usize = 37;
 
-/// Parameter set of the conjunctive post-quantum root leg (`h = 32`, `d = 16`, at most
-/// 71,654-byte signatures). Fixed: a pin cannot name weaker parameters.
-pub const ROOT_PQ_PARAMS: BaggyParams = BaggyParams::SHA3_128F;
+/// The verifying key of a post-quantum leg: a canonical FIPS 204 ML-DSA-44 public key.
+pub type PqLegKey = [u8; MLDSA44_PK_LEN];
 /// Domain of the message the post-quantum root leg signs.
 pub const ROOT_PQ_LEG_DOMAIN: &[u8] = b"DRGCHN/ROOT-PQ-LEG/v1";
 /// Domain of the message the anonymous-pool conjunctive post-quantum leg signs.
@@ -100,25 +99,35 @@ pub const ANON_POOL_PQ_LEG_DOMAIN: &[u8] = b"DRGPOOL/ANON-PQ-LEG/v1";
 /// Domain of [`PasskeyOwnerPin::id`].
 pub const CUSTODY_ROOT_DOMAIN: &[u8] = b"DRGCHN/CUSTODY-ROOT/v1";
 
-/// Custody-root policy: every root action needs the P-256 passkey leg AND a `Baggy` signature
+/// Custody-root policy: every root action needs the P-256 passkey leg AND an ML-DSA-44 signature
 /// under `pq_key` over [`root_pq_leg_message`] of the same root and action digest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RequireConjunctivePqSignature {
-    /// The post-quantum verifying key enrolled with the root, under [`ROOT_PQ_PARAMS`].
-    pub pq_key: BaggyPublicKey,
+    /// The post-quantum verifying key enrolled with the root.
+    pub pq_key: PqLegKey,
+}
+
+/// What names an ML-DSA-44 key in a root id or a pool leaf: `SHA-256(pk)`, as an operator pins it.
+pub fn pq_key_identity(pq_key: &PqLegKey) -> [u8; 32] {
+    digest::digest(&digest::SHA256, pq_key).as_ref().try_into().expect("SHA-256 is 32 bytes")
+}
+
+/// `pq_signature` is a signature of `message` under `pq_key` (empty FIPS 204 context; every message
+/// starts with its own domain).
+fn check_pq_leg(pq_key: &PqLegKey, message: &[u8], pq_signature: &[u8]) -> Result<(), PasskeyError> {
+    if pq_signature.len() != MLDSA44_SIG_LEN {
+        return Err(PasskeyError::PqLegMalformed);
+    }
+    if !mldsa44_verify(pq_key, message, b"", pq_signature) {
+        return Err(PasskeyError::PqLegBadSignature);
+    }
+    Ok(())
 }
 
 impl RequireConjunctivePqSignature {
-    /// The policy for the `Baggy` verifying key `(pk_seed, pk_root)`.
-    pub fn from_key_parts(pk_seed: [u8; 32], pk_root: [u8; 32]) -> Self {
-        RequireConjunctivePqSignature {
-            pq_key: BaggyPublicKey { pk_seed, pk_root },
-        }
-    }
-
-    /// [`BaggyKeyBinding::identity`] of `pq_key` under [`ROOT_PQ_PARAMS`].
+    /// [`pq_key_identity`] of `pq_key`.
     pub fn key_identity(&self) -> [u8; 32] {
-        BaggyKeyBinding::new(&ROOT_PQ_PARAMS, &self.pq_key).identity()
+        pq_key_identity(&self.pq_key)
     }
 
     /// Verify the post-quantum leg for `action_digest` under the root `root_id`.
@@ -129,17 +138,7 @@ impl RequireConjunctivePqSignature {
         pq_signature: Option<&[u8]>,
     ) -> Result<(), PasskeyError> {
         let raw = pq_signature.ok_or(PasskeyError::PqLegMissing)?;
-        let sig =
-            BaggySig::from_wire_bytes(&ROOT_PQ_PARAMS, raw).ok_or(PasskeyError::PqLegMalformed)?;
-        if !baggy_verify(
-            &ROOT_PQ_PARAMS,
-            &self.pq_key,
-            &root_pq_leg_message(root_id, action_digest),
-            &sig,
-        ) {
-            return Err(PasskeyError::PqLegBadSignature);
-        }
-        Ok(())
+        check_pq_leg(&self.pq_key, &root_pq_leg_message(root_id, action_digest), raw)
     }
 }
 
@@ -165,7 +164,7 @@ pub fn root_pq_leg_message(root_id: &[u8; 32], action_digest: &[u8; 32]) -> Vec<
 }
 
 /// `ANON_POOL_PQ_LEG_DOMAIN || pool_id || pq_key_id || nullifier || action_digest`:
-/// what the per-deposit conjunctive `Baggy` (`ROOT_PQ_PARAMS`) post-quantum leg signs for an
+/// what the per-deposit conjunctive ML-DSA-44 leg signs for an
 /// anonymous-pool spend or re-delegation.
 pub fn anon_pool_pq_leg_message(
     pool_id: &[u8; 32],
@@ -643,12 +642,11 @@ fn verify_passkey_zk_bundle(
 }
 
 /// Verify a known-key-unlinkable anonymous Merkle-pool `DRGDEL02` v4 [`PoolDelegationBundle`]
-/// conjoined with its per-deposit post-quantum `Baggy` (`ROOT_PQ_PARAMS`) signature against
+/// conjoined with its per-deposit ML-DSA-44 signature against
 /// `policy` (without knowing or pinning `(qx, qy)`), enforcing:
 /// * mandatory `pq_key` and `pq_signature` (refusing P-256-only requests with
 ///   [`PasskeyError::PqLegMissing`] BEFORE any ZK proof verification);
-/// * `BaggyKeyBinding::new(&ROOT_PQ_PARAMS, pq_key).identity() == bundle.pool.pq_key_id` and
-///   `baggy_verify` over [`anon_pool_pq_leg_message`];
+/// * [`pq_key_identity`]`(pq_key) == bundle.pool.pq_key_id` and the signature over [`anon_pool_pq_leg_message`];
 /// * non-zero `policy.pool_id` matching `bundle.pool.pool_id`, valid `policy.expected_depth`
 ///   matching `bundle.pool.depth`, `pool.pool_root` present in `policy.valid_pool_roots`,
 ///   non-zero `chan_nym`, `nullifier`, and `pq_key_id`, `pool.channel_pda == scope.channel_id`,
@@ -662,13 +660,14 @@ pub fn verify_anon_pool_zk_bundle(
     scope: &ChannelDelegationScope,
     expected_ticket_nonce: &[u8; 32],
     bundle_bytes: &[u8],
-    pq_key: Option<&BaggyPublicKey>,
+    pq_key: Option<&PqLegKey>,
     pq_signature: Option<&[u8]>,
 ) -> Result<VerifiedPoolDelegation, PasskeyError> {
     let pq_key = pq_key.ok_or(PasskeyError::PqLegMissing)?;
     let raw_pq_sig = pq_signature.ok_or(PasskeyError::PqLegMissing)?;
-    let pq_sig =
-        BaggySig::from_wire_bytes(&ROOT_PQ_PARAMS, raw_pq_sig).ok_or(PasskeyError::PqLegMalformed)?;
+    if raw_pq_sig.len() != MLDSA44_SIG_LEN {
+        return Err(PasskeyError::PqLegMalformed);
+    }
     validate_scope(epoch, scope)?;
     if policy.pool_id == [0u8; 32] {
         return Err(PasskeyError::ZeroPoolIdentifier("pool_id"));
@@ -758,10 +757,8 @@ pub fn verify_anon_pool_zk_bundle(
         return Err(PasskeyError::ScopeMismatch("expiry_epoch"));
     }
 
-    // Conjunctive post-quantum leg: verify Baggy key identity matches leaf-committed `pq_key_id`
-    // and verify the Baggy signature over `(pool_id, pq_key_id, nullifier, delegation_challenge)`.
-    let presented_pq_id = BaggyKeyBinding::new(&ROOT_PQ_PARAMS, pq_key).identity();
-    if presented_pq_id != bundle.pool.pq_key_id {
+    // Conjunctive post-quantum leg: the key is the one the leaf commits, and it signed `(pool_id, pq_key_id, nullifier, delegation_challenge)`.
+    if pq_key_identity(pq_key) != bundle.pool.pq_key_id {
         return Err(PasskeyError::PqLegBadSignature);
     }
     let action_digest = delegation_challenge(pk_chan, epoch, scope);
@@ -771,9 +768,7 @@ pub fn verify_anon_pool_zk_bundle(
         &bundle.pool.nullifier,
         &action_digest,
     );
-    if !baggy_verify(&ROOT_PQ_PARAMS, pq_key, &pq_msg, &pq_sig) {
-        return Err(PasskeyError::PqLegBadSignature);
-    }
+    check_pq_leg(pq_key, &pq_msg, raw_pq_sig)?;
 
     bundle
         .verify(policy.expected_depth, &policy.pool_id)
@@ -790,7 +785,7 @@ pub fn verify_anon_pool_zk_bundle(
     })
 }
 
-/// Verify an initial single-spend anonymous-pool `DRGDEL02` v4 bundle + conjunctive `Baggy` PQ leg
+/// Verify an initial single-spend anonymous-pool `DRGDEL02` v4 bundle + conjunctive ML-DSA-44 leg
 /// by pinning `expected_ticket_nonce = spend_ticket_nonce(&policy.pool_id)`.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_anon_pool_spend_zk_bundle(
@@ -799,7 +794,7 @@ pub fn verify_anon_pool_spend_zk_bundle(
     epoch: u64,
     scope: &ChannelDelegationScope,
     bundle_bytes: &[u8],
-    pq_key: Option<&BaggyPublicKey>,
+    pq_key: Option<&PqLegKey>,
     pq_signature: Option<&[u8]>,
 ) -> Result<VerifiedPoolDelegation, PasskeyError> {
     let expected_nonce = spend_ticket_nonce(&policy.pool_id);
@@ -878,8 +873,7 @@ pub mod testing {
     use panzk_passkey::delegation::DEFAULT_STATEMENT_BASE;
     use panzk_passkey::statement::{Assertion, Statement};
     use panzk_passkey::zk_passkey::ZkPasskeySystem;
-    use qsag_core::baggy::{baggy_reference_keygen, baggy_reference_sign};
-    use qsag_core::tsw_baggy::PqSecretKey;
+    use dsig_mldsa::{ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic, MlDsaLevel, MlDsaSigningKey};
     use ring::rand::{SecureRandom, SystemRandom};
     use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
 
@@ -907,28 +901,20 @@ pub mod testing {
         (r, s)
     }
 
-    /// A single-party `Baggy` key under [`ROOT_PQ_PARAMS`], derived from a fixed seed.
+    /// An ML-DSA-44 key derived from a fixed seed.
     pub struct SoftPqKey {
-        sk: PqSecretKey,
-        pub pk: BaggyPublicKey,
+        sk: MlDsaSigningKey,
+        pub pk: PqLegKey,
     }
 
     impl SoftPqKey {
         pub fn from_seed(seed: [u8; 32]) -> Self {
-            let part = |tag: u8| {
-                let mut ctx = digest::Context::new(&digest::SHA256);
-                ctx.update(b"keygate test root pq key");
-                ctx.update(&[tag]);
-                ctx.update(&seed);
-                <[u8; 32]>::try_from(ctx.finish().as_ref()).unwrap()
-            };
-            let sk = PqSecretKey {
-                sk_seed: part(0),
-                sk_prf: part(1),
-                pk_seed: part(2),
-            };
-            let pk = baggy_reference_keygen(&ROOT_PQ_PARAMS, &sk).unwrap();
-            Self { sk, pk }
+            let (pk, sk) = ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &seed);
+            Self { sk, pk: pk.try_into().expect("ML-DSA-44 public key length") }
+        }
+
+        fn sign_message(&self, message: &[u8]) -> Vec<u8> {
+            ml_dsa_sign_deterministic(&self.sk, message, b"").expect("empty context")
         }
 
         pub fn policy(&self) -> RequireConjunctivePqSignature {
@@ -939,19 +925,12 @@ pub mod testing {
             self.policy().key_identity()
         }
 
-        /// Wire-encoded signature over [`root_pq_leg_message`]`(root_id, action_digest)`.
+        /// The signature over [`root_pq_leg_message`]`(root_id, action_digest)`.
         pub fn sign(&self, root_id: &[u8; 32], action_digest: &[u8; 32]) -> Vec<u8> {
-            baggy_reference_sign(
-                &ROOT_PQ_PARAMS,
-                &self.sk,
-                &self.pk,
-                &root_pq_leg_message(root_id, action_digest),
-            )
-            .unwrap()
-            .to_wire_bytes()
+            self.sign_message(&root_pq_leg_message(root_id, action_digest))
         }
 
-        /// Wire-encoded conjunctive signature over [`anon_pool_pq_leg_message`].
+        /// The conjunctive signature over [`anon_pool_pq_leg_message`].
         pub fn sign_anon_pool(
             &self,
             pool_id: &[u8; 32],
@@ -959,14 +938,7 @@ pub mod testing {
             action_digest: &[u8; 32],
         ) -> Vec<u8> {
             let pq_key_id = self.key_id();
-            baggy_reference_sign(
-                &ROOT_PQ_PARAMS,
-                &self.sk,
-                &self.pk,
-                &anon_pool_pq_leg_message(pool_id, &pq_key_id, nullifier, action_digest),
-            )
-            .unwrap()
-            .to_wire_bytes()
+            self.sign_message(&anon_pool_pq_leg_message(pool_id, &pq_key_id, nullifier, action_digest))
         }
     }
 
@@ -1682,7 +1654,7 @@ mod tests {
             Some(&dep_pq.pk),
             Some(&pq_sig),
         )
-        .expect("honest anonymous pool bundle + Baggy PQ leg verifies");
+        .expect("honest anonymous pool bundle + ML-DSA-44 leg verifies");
         assert_eq!(verified.pool_id, pool_id);
         assert_eq!(verified.chan_nym, pool_chan_nym(&nk, &SCOPE.channel_id));
         assert_eq!(verified.nullifier, pool_nullifier(&nk, &ticket_nonce));

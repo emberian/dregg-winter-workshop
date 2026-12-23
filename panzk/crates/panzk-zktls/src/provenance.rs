@@ -923,7 +923,7 @@ pub fn verify_notarized_http_exchange(
 mod tests {
     use super::*;
     use crate::aead::chacha20_poly1305_encrypt;
-    use qsag_cred::{MlDsaLevel, MlDsaSigningKey, ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic};
+    use dsig_mldsa::{MlDsaLevel, MlDsaSigningKey, ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic};
 
     const SNI: &[u8] = b"api.oracle.example";
     const REQUEST: &[u8] = b"GET /v1/price";

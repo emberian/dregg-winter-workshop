@@ -17,7 +17,7 @@
 //! `DRGTAB01` (`dregg-tab` `DTIK0001`) post-quantum PayWord inference-tab ticks
 //! and authorizing `OPEN_PQ_TAB` / `OPEN_ANON_POOL_TAB` escrow terms. [`passkey`]
 //! authorizes delegating such a tab authority from a pinned custody root: the
-//! owner's WebAuthn P-256 passkey assertion AND a post-quantum `Baggy` signature
+//! owner's WebAuthn P-256 passkey assertion AND an ML-DSA-44 signature
 //! by the key enrolled with that root, over the same action digest.
 
 pub mod channel;
@@ -51,7 +51,7 @@ pub use passkey::{
     TabVoucherBinding, UnifiedDelegationBundle, VerifiedPoolDelegation, ANON_POOL_PQ_LEG_DOMAIN,
     CUSTODY_ROOT_DOMAIN, DEFAULT_POOL_DEPTH, DEFAULT_STATEMENT_BASE, DELEGATE_DOMAIN,
     FAST_POOL_DEPTH, KEY_COMMIT_DOMAIN, MAX_POOL_DEPTH, MAX_ZK_BUNDLE_BYTES, ROOT_PQ_LEG_DOMAIN,
-    ROOT_PQ_PARAMS, TAB_VOUCHER_BINDING_LEN,
+    PqLegKey, TAB_VOUCHER_BINDING_LEN,
 };
 
 pub use limits::{

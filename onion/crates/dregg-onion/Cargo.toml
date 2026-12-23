@@ -22,7 +22,7 @@ polyval = "0.6"
 dsig-binfield = { workspace = true }
 dsig-field = { workspace = true, features = ["std"] }
 dsig-slab = { workspace = true }
-qsag-cred = { workspace = true, features = ["std"] }
+dsig-mldsa = { workspace = true }
 rand = { workspace = true }
 rand_core = { workspace = true }
 sha2 = { workspace = true }

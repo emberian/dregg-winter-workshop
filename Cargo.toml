@@ -25,20 +25,7 @@ members = [
     "dsig-v2/crates/dsig-catena",
     "dsig-v2/crates/dsig-sidecar",
     "dsig-v2/crates/dsig-solana-wire",
-
-    # qsag (edition 2024)
-    "qsag/crates/qsag-core",
-    "qsag/crates/qsag-asm",
-    "qsag/crates/qsag-agg",
-    "qsag/crates/qsag-cli",
-    "qsag/crates/qsag-accel",
-    "qsag/crates/qsag-fts",
-    "qsag/crates/qsag-hd",
-    "qsag/crates/qsag-addr",
-    "qsag/crates/qsag-migrate",
-    "qsag/crates/qsag-cred",
-    "qsag/crates/qsag-policy",
-    "qsag/crates/qsag-quorum",
+    "dsig-v2/crates/dsig-mldsa",
 
     # panzk (edition 2024)
     "panzk/crates/panzk-passkey-wasm",
@@ -94,6 +81,7 @@ members = [
     "identity/crates/dregg-id",
     "identity/crates/dregg-tab",
     "identity/crates/dregg-authmesh",
+    "identity/crates/dregg-belt",
     "identity/crates/dregg-mldsa44",
     "identity/crates/dregg-toolcall",
 ]
@@ -102,13 +90,7 @@ members = [
 # and external differential validation / benchmark / fuzz harnesses.
 exclude = [
     "consensus",
-    "qsag/crates/qsag-solana-sbf",
     "dsig-v2/crates/dsig-solana-sbf",
-    "qsag/aeneas/qsag-verified",
-    "qsag/aeneas/qsag-whir-verified",
-    "qsag/fuzz",
-    "qsag/validation",
-    "qsag/validation/zcash",
     "dreggference/crates/dreggference-program",
     "dreggference/crates/dreggference-col-dispute",
     "hfhss/benches",
@@ -143,6 +125,7 @@ too_many_arguments = "allow"
 # Note: `dsig-field` and `hfhss-wire` specify `default-features = false` here so
 # `#![no_std]` wire and SBF crates stay zero-allocator; host crates enable `features = ["std"]`.
 dsig-field = { path = "dsig-v2/crates/dsig-field", default-features = false }
+dsig-mldsa = { path = "dsig-v2/crates/dsig-mldsa" }
 dsig-binfield = { path = "dsig-v2/crates/dsig-binfield" }
 dsig-piop = { path = "dsig-v2/crates/dsig-piop" }
 dsig-keccak-gkr = { path = "dsig-v2/crates/dsig-keccak-gkr" }
@@ -163,19 +146,6 @@ dsig-compress = { path = "dsig-v2/crates/dsig-compress" }
 dsig-sheetpan = { path = "dsig-v2/crates/dsig-sheetpan" }
 dsig-catena = { path = "dsig-v2/crates/dsig-catena" }
 dsig-sidecar = { path = "dsig-v2/crates/dsig-sidecar" }
-
-qsag-core = { path = "qsag/crates/qsag-core", default-features = false }
-qsag-asm = { path = "qsag/crates/qsag-asm", default-features = false }
-qsag-agg = { path = "qsag/crates/qsag-agg", default-features = false }
-qsag-cli = { path = "qsag/crates/qsag-cli" }
-qsag-accel = { path = "qsag/crates/qsag-accel", default-features = false }
-qsag-fts = { path = "qsag/crates/qsag-fts", default-features = false }
-qsag-hd = { path = "qsag/crates/qsag-hd", default-features = false }
-qsag-addr = { path = "qsag/crates/qsag-addr", default-features = false }
-qsag-migrate = { path = "qsag/crates/qsag-migrate", default-features = false }
-qsag-cred = { path = "qsag/crates/qsag-cred", default-features = false }
-qsag-policy = { path = "qsag/crates/qsag-policy", default-features = false }
-qsag-quorum = { path = "qsag/crates/qsag-quorum", default-features = false }
 
 panzk-passkey-wasm = { path = "panzk/crates/panzk-passkey-wasm" }
 panzk-passkey = { path = "panzk/crates/panzk-passkey" }
@@ -216,6 +186,7 @@ tee-verify-core = { path = "tee-verify/crates/tee-verify-core" }
 dregg-onion = { path = "onion/crates/dregg-onion" }
 dregg-tab = { path = "identity/crates/dregg-tab", default-features = false }
 dregg-authmesh = { path = "identity/crates/dregg-authmesh" }
+dregg-belt = { path = "identity/crates/dregg-belt" }
 dregg-mldsa44 = { path = "identity/crates/dregg-mldsa44" }
 dregg-toolcall = { path = "identity/crates/dregg-toolcall" }
 

@@ -679,8 +679,7 @@ async fn pin_and_enroll_zk_drgdel02_over_the_socket_then_the_agent_signs() {
             max_fee_per_prompt: CEIL.max_fee_per_prompt,
             max_window_secs: CEIL.max_window_secs,
             window_fee_cap: CEIL.window_fee_cap,
-            pq_pk_seed: pin.root_custody.pq_key.pk_seed,
-            pq_pk_root: pin.root_custody.pq_key.pk_root,
+            pq_pubkey: pin.root_custody.pq_key.to_vec(),
         })
         .await
         .unwrap()
@@ -1105,8 +1104,8 @@ fn anon_pool_enrollment_and_fs_belt_wal_crash_safe_retry_and_anti_rollback() {
         .begin_tab_release_latched(agent, &u1.to_dcbor_bytes(), Some(50))
         .expect("arm QSAGBLT1 latch");
     assert!(!attempt1.was_idempotent_retry);
-    assert_eq!(attempt1.qsagblt1_latched.len(), BELT_LATCH_LATCHED_BYTES);
-    assert_eq!(&attempt1.qsagblt1_latched[..8], b"QSAGBLT1");
+    assert_eq!(attempt1.belt_latched.len(), BELT_LATCH_LATCHED_BYTES);
+    assert_eq!(&attempt1.belt_latched[..8], b"QSAGBLT1");
     assert!(attempt1.released.verify());
     assert_eq!(attempt1.released.allowance_id, verified.chan_nym);
     let ckpt_latched = attempt1.wal_checkpoint;
@@ -1225,7 +1224,7 @@ fn anon_pool_enrollment_and_fs_belt_wal_crash_safe_retry_and_anti_rollback() {
     assert_eq!(retry1.retry_salt, attempt1.retry_salt);
     assert_eq!(retry1.aead_nonce, attempt1.aead_nonce);
     assert_eq!(retry1.released.frame_wire, attempt1.released.frame_wire);
-    assert_eq!(retry1.qsagblt1_latched, attempt1.qsagblt1_latched);
+    assert_eq!(retry1.belt_latched, attempt1.belt_latched);
 
     // Phase 2 commit now succeeds cleanly (because `.json` reached `last_tick == 50`)!
     let (idle_bytes, ckpt_committed) = broker

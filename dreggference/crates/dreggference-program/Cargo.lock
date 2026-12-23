@@ -914,14 +914,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dregg-authmesh"
-version = "0.1.0"
-dependencies = [
- "dregg-mldsa44",
- "dsig-field",
-]
-
-[[package]]
 name = "dregg-id"
 version = "0.1.0"
 dependencies = [
@@ -968,10 +960,10 @@ dependencies = [
  "dreggference-d12",
  "dreggference-fiat",
  "dreggference-wire",
+ "dsig-mldsa",
  "litesvm",
  "pinocchio 0.12.0",
  "pinocchio-system",
- "qsag-cred",
  "solana-account",
  "solana-address 2.8.0",
  "solana-clock 3.2.1",
@@ -1001,6 +993,10 @@ dependencies = [
 
 [[package]]
 name = "dsig-field"
+version = "0.1.0"
+
+[[package]]
+name = "dsig-mldsa"
 version = "0.1.0"
 
 [[package]]
@@ -2006,93 +2002,6 @@ checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
 ]
-
-[[package]]
-name = "qsag-accel"
-version = "0.1.0"
-dependencies = [
- "qsag-asm",
- "qsag-verified",
- "qsag-whir-verified",
-]
-
-[[package]]
-name = "qsag-addr"
-version = "0.1.0"
-dependencies = [
- "dregg-id",
- "qsag-accel",
- "qsag-verified",
-]
-
-[[package]]
-name = "qsag-agg"
-version = "0.1.0"
-dependencies = [
- "qsag-asm",
- "qsag-core",
- "qsag-whir-verified",
-]
-
-[[package]]
-name = "qsag-asm"
-version = "0.1.0"
-
-[[package]]
-name = "qsag-core"
-version = "0.1.0"
-dependencies = [
- "qsag-accel",
- "qsag-asm",
- "qsag-verified",
-]
-
-[[package]]
-name = "qsag-cred"
-version = "0.1.0"
-dependencies = [
- "dregg-authmesh",
- "dregg-tab",
- "qsag-accel",
- "qsag-addr",
- "qsag-agg",
- "qsag-asm",
- "qsag-core",
- "qsag-policy",
- "qsag-verified",
-]
-
-[[package]]
-name = "qsag-fts"
-version = "0.1.0"
-dependencies = [
- "qsag-accel",
- "qsag-asm",
- "qsag-core",
- "qsag-verified",
-]
-
-[[package]]
-name = "qsag-policy"
-version = "0.1.0"
-dependencies = [
- "dregg-authmesh",
- "dregg-mldsa44",
- "qsag-accel",
- "qsag-addr",
- "qsag-asm",
- "qsag-core",
- "qsag-fts",
- "qsag-verified",
-]
-
-[[package]]
-name = "qsag-verified"
-version = "0.1.0"
-
-[[package]]
-name = "qsag-whir-verified"
-version = "0.1.0"
 
 [[package]]
 name = "qstring"

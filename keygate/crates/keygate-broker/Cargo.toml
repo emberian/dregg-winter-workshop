@@ -12,10 +12,10 @@ unsafe_code = "deny"
 [dependencies]
 keygate-core.workspace = true
 dregg-authmesh.workspace = true
+dregg-belt = { workspace = true, features = ["std"] }
 dregg-mldsa44.workspace = true
 dregg-toolcall.workspace = true
 keygate-solana-policy.workspace = true
-qsag-core = { workspace = true, features = ["std"] }
 base64.workspace = true
 blake3.workspace = true
 bytes.workspace = true

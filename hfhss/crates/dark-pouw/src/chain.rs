@@ -22,7 +22,7 @@ use crate::weight_binding::{
 };
 use crate::xof::{ds, merkle_verify, Digest, Merkle, Ts};
 use dregg_id::ed448::{Ed448Signature, Ed448SigningKey, Ed448VerifyingKey, PUBLIC_KEY_LEN, SIGNATURE_LEN};
-use qsag_cred::{ml_dsa_sign_deterministic, ml_dsa_verify, pk_decode, MlDsaLevel, MlDsaSigningKey};
+use dsig_mldsa::{ml_dsa_sign_deterministic, ml_dsa_verify, pk_decode, MlDsaLevel, MlDsaSigningKey};
 use std::collections::HashMap;
 
 mod snapshot;
@@ -1281,7 +1281,7 @@ mod dpwt_consensus_tests {
     }
 
     fn test_mldsa44_key(tag: u8) -> (Vec<u8>, MlDsaSigningKey) {
-        qsag_cred::ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[tag; 32])
+        dsig_mldsa::ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[tag; 32])
     }
 
     fn test_ptq1_fixture(seed: u64) -> (IntWeight, Ptq1Weight, Ptq1WeightTree, LpnJob, Dims) {

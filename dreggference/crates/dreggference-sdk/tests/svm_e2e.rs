@@ -438,9 +438,9 @@ fn install_witness_account(svm: &mut LiteSVM, payload: &[u8]) -> Address {
 
 /// The `ML-DSA-44` receipt key of an operator whose `Ed448` seed is `ed448_seed`, derived as the
 /// worker derives it.
-fn operator_mldsa44(ed448_seed: &[u8; 57]) -> (Vec<u8>, qsag_cred::MlDsaSigningKey) {
+fn operator_mldsa44(ed448_seed: &[u8; 57]) -> (Vec<u8>, dsig_mldsa::MlDsaSigningKey) {
     let xi = derive_mldsa44_seed(WORKER_MLDSA44_SEED_DOMAIN, ed448_seed);
-    qsag_cred::ml_dsa_keygen_from_seed(qsag_cred::MlDsaLevel::MlDsa44, &xi)
+    dsig_mldsa::ml_dsa_keygen_from_seed(dsig_mldsa::MlDsaLevel::MlDsa44, &xi)
 }
 
 /// The `SHA-256` an operator pins at registration.
@@ -456,7 +456,7 @@ fn pq_attestation(ed448_seed: &[u8; 57], receipt_digest: &[u8; 32]) -> PqAttesta
 /// The operator's `ML-DSA-44` signature over the attestation of `digest` of a job of `kind`.
 fn pq_attestation_kind(ed448_seed: &[u8; 57], kind: MldsaJobKind, digest: &[u8; 32]) -> PqAttestation {
     let (pk, sk) = operator_mldsa44(ed448_seed);
-    let sig = qsag_cred::ml_dsa_sign_deterministic(&sk, &kind.attest_message(digest), kind.ctx()).unwrap();
+    let sig = dsig_mldsa::ml_dsa_sign_deterministic(&sk, &kind.attest_message(digest), kind.ctx()).unwrap();
     PqAttestation {
         pk: pk.try_into().unwrap(),
         signature: sig.try_into().unwrap(),
@@ -2962,8 +2962,6 @@ fn anon_pool_e2e_gate_is_pinned_at_init_and_opens_fail_closed_without_a_spend_re
             &InitAnonPoolArgs {
                 pool_id: [0xBA; 32],
                 payment_mint: NATIVE_SOL_MINT,
-                qsag_vault: [0u8; 32],
-                qsag_program: [0u8; 32],
                 denomination: 1_000_000,
                 depth,
                 gate: TEST_SPEND_GATE,
@@ -2984,8 +2982,6 @@ fn anon_pool_e2e_gate_is_pinned_at_init_and_opens_fail_closed_without_a_spend_re
             &InitAnonPoolArgs {
                 pool_id: [0xBA; 32],
                 payment_mint: NATIVE_SOL_MINT,
-                qsag_vault: [0u8; 32],
-                qsag_program: [0u8; 32],
                 denomination: 1_000_000,
                 depth: POOL_QUAD_DEPTH as u8,
                 gate,
@@ -3004,8 +3000,6 @@ fn anon_pool_e2e_gate_is_pinned_at_init_and_opens_fail_closed_without_a_spend_re
         &InitAnonPoolArgs {
             pool_id,
             payment_mint: NATIVE_SOL_MINT,
-            qsag_vault: [0u8; 32],
-            qsag_program: [0u8; 32],
             denomination: denom,
             depth: POOL_QUAD_DEPTH as u8,
             gate: TEST_SPEND_GATE,
@@ -3347,8 +3341,6 @@ fn anon_pool_e2e_zk_spend_opens_a_tab_through_the_pinned_verifier_and_the_worker
         &InitAnonPoolArgs {
             pool_id,
             payment_mint: NATIVE_SOL_MINT,
-            qsag_vault: [0u8; 32],
-            qsag_program: [0u8; 32],
             denomination: denom,
             depth: POOL_QUAD_DEPTH as u8,
             gate,
@@ -5689,7 +5681,7 @@ fn mldsa_v1_and_v2_deployment_bound_host_to_program_roundtrip_and_wrong_deployme
     let r_digest_a = receipt.digest_in(sha256, &domain_a);
     let r_att_a = PqAttestation {
         pk: *pq_key.pk(),
-        signature: qsag_cred::ml_dsa_sign_deterministic(
+        signature: dsig_mldsa::ml_dsa_sign_deterministic(
             &raw_mldsa_sk,
             &MldsaJobKind::StreamReceipt.attest_message_in(&domain_a, &r_digest_a),
             MldsaJobKind::StreamReceipt.ctx(),

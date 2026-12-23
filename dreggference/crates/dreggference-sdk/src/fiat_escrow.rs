@@ -15,12 +15,10 @@
 
 use dreggference_wire::fiat_escrow::{
     accounts as acc, encode_open, encode_post, sub, Endorsement, FiatEscrowSpec, SeatPin, Shared, WireKeccak,
-    JORTS_PK_LEN, OP, SEED_FIAT_CLAIM, SEED_FIAT_ESCROW, STATEMENT_LEN,
+    OP, SEED_FIAT_CLAIM, SEED_FIAT_ESCROW, STATEMENT_LEN,
 };
-use qsag_core::jorts_keccak::{
-    jorts_ev80_reference_sign, jorts_keccak_reference_keygen, JortsKeccakKeyMaterial, JortsKeccakProfile,
-    JORTS_KECCAK_TREE_HEIGHT,
-};
+use pqtlsn_sol_wire::jorts;
+use pqtlsn_wire::Keccak as _;
 use solana_address::Address;
 use solana_instruction::{AccountMeta, Instruction};
 use solana_system_interface::program as system_program;
@@ -186,34 +184,95 @@ pub fn payment_terms_digest(payment: &crate::dreggfi_router::PqtlsnFiatPaymentSp
     h.finalize()
 }
 
-/// A committee seat held in this process: its seat id and a Jorts Everyday80 key of height 10
-/// (`qsag_core::jorts_keccak`'s single-party reference key and signer), of which the first
+/// Height of a seat's tree: `2^10` one-time leaves.
+const SEAT_HEIGHT: usize = 10;
+
+/// A committee seat held in this process: its seat id and a Jorts Everyday80 key of height 10,
+/// hashed by the program's own definitions ([`pqtlsn_sol_wire::jorts`]), of which the first
 /// `leaves` one-time leaves sign. The holder never signs two digests with one leaf.
 pub struct FiatSeat {
     seat: [u8; 32],
     sk_seed: zeroize::Zeroizing<[u8; 32]>,
-    key: JortsKeccakKeyMaterial,
+    pk: [u8; jorts::PK_LEN],
+    leaves: u32,
+    /// Every node of the tree, `levels[0]` the leaves and `levels[SEAT_HEIGHT]` the root.
+    levels: Vec<Vec<[u8; jorts::N]>>,
+}
+
+/// The secret start of chain `c` of `leaf`: the profile's `WotsPrf` address over
+/// `pk_seed || sk_seed`.
+fn chain_start(pk_seed: &[u8; jorts::N], sk_seed: &[u8; 32], leaf: u32, c: u32) -> zeroize::Zeroizing<[u8; jorts::N]> {
+    let hash = zeroize::Zeroizing::new(
+        WireKeccak.hashv(&[&jorts::adrs(jorts::Role::WotsPrf, leaf, c, 0), pk_seed, sk_seed]),
+    );
+    let mut start = zeroize::Zeroizing::new([0u8; jorts::N]);
+    start.copy_from_slice(&hash[..jorts::N]);
+    start
 }
 
 impl FiatSeat {
-    pub fn generate(seat: [u8; 32], sk_seed: [u8; 32], pk_seed: [u8; 20], leaves: usize) -> Self {
-        let key = jorts_keccak_reference_keygen(JortsKeccakProfile::Ev80_1TX, &sk_seed, &pk_seed, leaves);
-        Self { seat, sk_seed: zeroize::Zeroizing::new(sk_seed), key }
+    /// The seat's key. A leaf at or past `leaves` never signs, and its tree node is a public
+    /// filler no signature opens.
+    pub fn generate(seat: [u8; 32], sk_seed: [u8; 32], pk_seed: [u8; jorts::N], leaves: usize) -> Self {
+        let sk_seed = zeroize::Zeroizing::new(sk_seed);
+        let leaves = leaves.min(jorts::leaves(SEAT_HEIGHT)) as u32;
+        let leaf_node = |leaf: u32| {
+            let mut endpoints = [0u8; jorts::V * jorts::N];
+            if leaf < leaves {
+                for (c, end) in endpoints.as_chunks_mut::<{ jorts::N }>().0.iter_mut().enumerate() {
+                    let start = chain_start(&pk_seed, &sk_seed, leaf, c as u32);
+                    *end = jorts::chain(&WireKeccak, &pk_seed, leaf, c as u32, 0, jorts::W_STEPS, &start);
+                }
+            }
+            jorts::leaf_digest(&WireKeccak, &pk_seed, leaf, &endpoints)
+        };
+        let mut levels = vec![(0..jorts::leaves(SEAT_HEIGHT) as u32).map(leaf_node).collect::<Vec<_>>()];
+        for level in 0..SEAT_HEIGHT {
+            let parents = levels[level]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .enumerate()
+                .map(|(i, [l, r])| jorts::tree_node(&WireKeccak, &pk_seed, level as u32, i as u32, l, r))
+                .collect();
+            levels.push(parents);
+        }
+        let mut pk = [0u8; jorts::PK_LEN];
+        pk[..jorts::N].copy_from_slice(&pk_seed);
+        pk[jorts::N..].copy_from_slice(&levels[SEAT_HEIGHT][0]);
+        Self { seat, sk_seed, pk, leaves, levels }
     }
 
     /// What a spec pins for this seat.
     pub fn pin(&self) -> SeatPin {
-        let mut jorts = [0u8; JORTS_PK_LEN];
-        jorts.copy_from_slice(&self.key.pk.to_bytes());
-        SeatPin { seat: self.seat, jorts, height: JORTS_KECCAK_TREE_HEIGHT as u8 }
+        SeatPin { seat: self.seat, jorts: self.pk, height: SEAT_HEIGHT as u8 }
     }
 
-    /// The seat's Jorts signature, with one-time `leaf`, of `endorsement`'s digest.
+    /// The seat's Jorts signature, with one-time `leaf`, of `endorsement`'s digest. The salt is the
+    /// digest's own prefix, so signing one endorsement again reproduces the same signature.
     pub fn sign(&self, leaf: u32, endorsement: &Endorsement) -> Option<Vec<u8>> {
+        if leaf >= self.leaves {
+            return None;
+        }
         let digest = endorsement.digest(&WireKeccak);
-        let mut salt = [0u8; 20];
-        salt.copy_from_slice(&digest[..20]);
-        jorts_ev80_reference_sign(&self.key, &self.sk_seed, leaf, &digest, salt).ok().map(|s| s.to_vec())
+        let salt: &[u8; jorts::N] = digest[..jorts::N].try_into().ok()?;
+        let pk_seed: &[u8; jorts::N] = self.pk[..jorts::N].try_into().ok()?;
+        let binding = jorts::message_binding(&WireKeccak, &self.pk, leaf, salt, &digest);
+        let mut digits = [0u8; jorts::V];
+        let ctr = (0..jorts::MAX_GRIND)
+            .find(|&ctr| jorts::digits(&jorts::codeword(&WireKeccak, pk_seed, leaf, ctr, &binding), &mut digits))?;
+        let mut sig = Vec::with_capacity(jorts::sig_len(SEAT_HEIGHT));
+        sig.extend_from_slice(&leaf.to_le_bytes());
+        sig.extend_from_slice(&ctr.to_le_bytes());
+        sig.extend_from_slice(salt);
+        for (c, &d) in digits.iter().enumerate() {
+            let start = chain_start(pk_seed, &self.sk_seed, leaf, c as u32);
+            sig.extend_from_slice(&jorts::chain(&WireKeccak, pk_seed, leaf, c as u32, 0, usize::from(d), &start));
+        }
+        for (level, nodes) in self.levels[..SEAT_HEIGHT].iter().enumerate() {
+            sig.extend_from_slice(&nodes[(leaf as usize >> level) ^ 1]);
+        }
+        Some(sig)
     }
 }
 

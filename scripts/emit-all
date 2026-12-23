@@ -63,8 +63,7 @@ done
 
 # Lake projects in dependency order (as scripts/hbox_verdict.sh builds them).
 LEAN_ORDER=(dsig-v2/lean panzk/lean hfhss/lean dragons-breath/lean aikwua/lean
-  hfhss/crates/witness-enc/lean dreggference/lean solana-lift/lean consensus docs activities
-  qsag/lean)
+  hfhss/crates/witness-enc/lean dreggference/lean solana-lift/lean consensus docs activities)
 
 N=() K=() D=() T=() A=() O=() C=() F=()
 while IFS=$'\t' read -r name kind dir target args outputs cap after; do

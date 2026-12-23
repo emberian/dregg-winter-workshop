@@ -26,11 +26,11 @@ use dreggference_sdk::pq_tab::{
     TabPayees, TabToken,
 };
 use dreggference_sdk::{
-    anon_pool_pda, anon_pool_vault_pda, ix_deposit_anon_pool_leaf,
-    ix_deposit_anon_pool_leaf_qsag_1tx, pool_nullifier_pda,
+    anon_pool_pda, anon_pool_vault_pda, ix_deposit_anon_pool_leaf, pool_nullifier_pda,
 };
+use dreggference_wire::mldsa44::{mldsa44_verify, MLDSA44_PK_LEN, MLDSA44_SIG_LEN};
 use dreggference_wire::anon_pool::{
-    decode_qsag_spend_atomic_1tx, spend_ticket_nonce, AnonPoolError, AnonPoolParams, AnonPoolState,
+    spend_ticket_nonce, AnonPoolError, AnonPoolParams, AnonPoolState,
     OpenAnonPoolTabArgs, PoolNullifierRecord, PoolOpenClaim, PoolSpendGate, PoolVaultState,
     CHECKPOINT_INTERVAL, CHECKPOINT_ROOTS_CAP, RECENT_ROOTS_CAP,
 };
@@ -50,7 +50,6 @@ use panzk_passkey::delegation::{
 };
 use panzk_passkey::glue_gen::MAX_CDJ_LEN as MAX_ZK_CDJ_LEN;
 use panzk_passkey::zk_passkey::PasskeyProfile;
-use qsag_core::baggy::{baggy_verify, BaggyKeyBinding, BaggyParams, BaggyPublicKey, BaggySig};
 use serde::{Deserialize, Serialize};
 use solana_address::Address;
 use solana_instruction::Instruction;
@@ -1202,14 +1201,18 @@ impl PqTabWorker {
 
 /// Maximum serialized `DRGDEL02` v4 [`PoolDelegationBundle`] accepted over HTTP (`768 KiB`).
 pub const MAX_POOL_BUNDLE_BYTES: usize = 768 << 10;
-/// Maximum wire-encoded `Baggy` (`SHA3_128F`) conjunctive PQ signature length (`96 KiB`).
-pub const MAX_POOL_PQ_SIG_BYTES: usize = 96 << 10;
-/// Fixed `Baggy` parameter set for anonymous-pool conjunctive post-quantum authorization.
-pub const ANON_POOL_PQ_PARAMS: BaggyParams = BaggyParams::SHA3_128F;
-/// Domain tag of the conjunctive post-quantum `Baggy` leg message (matching `keygate-solana-policy`).
+/// A deposit's ML-DSA-44 (FIPS 204) verifying key, whose signature every open must also carry.
+pub type PoolPqKey = [u8; MLDSA44_PK_LEN];
+
+/// The `pq_key_id` a deposit's leaf commits: `SHA-256(pk)`.
+pub fn pool_pq_key_id(pq_key: &PoolPqKey) -> [u8; 32] {
+    sha256(&[pq_key])
+}
+
+/// Domain tag of the conjunctive ML-DSA-44 leg message (matching `keygate-solana-policy`).
 pub const ANON_POOL_PQ_LEG_DOMAIN: &[u8] = b"DRGPOOL/ANON-PQ-LEG/v1";
 
-/// Canonical message signed by the per-deposit `Baggy` key for an anonymous-pool open:
+/// Canonical message signed by the per-deposit ML-DSA-44 key (empty FIPS 204 context) for an anonymous-pool open:
 /// `"DRGPOOL/ANON-PQ-LEG/v1" || pool_id || pq_key_id || nullifier || action_digest`.
 pub fn anon_pool_pq_leg_message(
     pool_id: &[u8; 32],
@@ -1224,22 +1227,6 @@ pub fn anon_pool_pq_leg_message(
     m.extend_from_slice(nullifier);
     m.extend_from_slice(action_digest);
     m
-}
-
-/// Encode a `BaggyPublicKey` into canonical 64 bytes (`pk_seed || pk_root`).
-pub fn encode_baggy_pk(pk: &BaggyPublicKey) -> [u8; 64] {
-    let mut out = [0u8; 64];
-    out[..32].copy_from_slice(&pk.pk_seed);
-    out[32..].copy_from_slice(&pk.pk_root);
-    out
-}
-
-/// Decode canonical 64 bytes (`pk_seed || pk_root`) into a `BaggyPublicKey`.
-pub fn decode_baggy_pk(bytes: &[u8; 64]) -> BaggyPublicKey {
-    BaggyPublicKey {
-        pk_seed: bytes[..32].try_into().unwrap(),
-        pk_root: bytes[32..].try_into().unwrap(),
-    }
 }
 
 /// Lamports a serving worker spends on one `OPEN_ANON_POOL_TAB` it submits: the rent of the
@@ -1286,8 +1273,6 @@ pub struct AnonPoolPolicyConfig {
     pub pool_id: [u8; 32],
     pub depth: u8,
     pub denomination: u64,
-    pub qsag_vault: [u8; 32],
-    pub qsag_program_id: Option<Address>,
     pub rp_id: Vec<u8>,
     pub origin: String,
     pub require_uv: bool,
@@ -1330,8 +1315,6 @@ pub enum AnonPoolOpenError {
     InvalidSpendTicketNonce,
     #[error("DenominationMismatch: amount {got} does not match pool denomination {expected}")]
     DenominationMismatch { expected: u64, got: u64 },
-    #[error("InvalidFunding: {0}")]
-    InvalidFunding(String),
     #[error("InsufficientVaultFunds: pool vault lacks denomination lamports")]
     InsufficientVaultFunds,
     #[error("InvalidBundle: {0}")]
@@ -1340,11 +1323,11 @@ pub enum AnonPoolOpenError {
     PolicyRejected(String),
     #[error("ZkProofRejected: {0}")]
     ZkProofRejected(String),
-    #[error("PqLegMissing: anonymous-pool open requires a conjunctive Baggy post-quantum signature")]
+    #[error("PqLegMissing: anonymous-pool open requires a conjunctive ML-DSA-44 signature")]
     PqLegMissing,
-    #[error("PqLegMalformed: conjunctive Baggy post-quantum signature is malformed")]
+    #[error("PqLegMalformed: conjunctive ML-DSA-44 signature is malformed")]
     PqLegMalformed,
-    #[error("PqLegBadSignature: conjunctive Baggy post-quantum key or signature does not verify")]
+    #[error("PqLegBadSignature: conjunctive ML-DSA-44 key or signature does not verify")]
     PqLegBadSignature,
     #[error("PoolError: {0:?}")]
     Pool(AnonPoolError),
@@ -1363,7 +1346,6 @@ impl AnonPoolOpenError {
             | Self::PoolIdMismatch
             | Self::InvalidSpendTicketNonce
             | Self::DenominationMismatch { .. }
-            | Self::InvalidFunding(_)
             | Self::InsufficientVaultFunds
             | Self::InvalidBundle(_)
             | Self::PqLegMalformed
@@ -1596,7 +1578,6 @@ impl PasskeyDelegationTree {
 fn deposit_refusal_preserves_both_trees_and_vault() {
     let policy = AnonPoolPolicyConfig {
         pool_id: [1; 32], depth: 1, denomination: 10,
-        qsag_vault: [0; 32], qsag_program_id: None,
         rp_id: b"example.org".to_vec(), origin: "https://example.org".into(),
         require_uv: true, min_epoch: 1, worker_ed448_id: [2; 32],
         spend_gate: PoolSpendGate { verifier_program: [3; 32], spend_vk_digest: [4; 32] },
@@ -1610,14 +1591,14 @@ fn deposit_refusal_preserves_both_trees_and_vault() {
     );
     pool.vault.set_liability_lamports(u64::MAX);
     let before = snapshot(&pool);
-    assert!(pool.deposit_leaf([1; 32], 10, None).is_err());
+    assert!(pool.deposit_leaf([1; 32], 10).is_err());
     assert_eq!(snapshot(&pool), before);
     pool.vault.set_liability_lamports(0);
     for i in 0..2 {
-        assert_eq!(pool.deposit_leaf([i + 1; 32], 10, None).unwrap().0, u32::from(i));
+        assert_eq!(pool.deposit_leaf([i + 1; 32], 10).unwrap().0, u32::from(i));
     }
     let before = snapshot(&pool);
-    assert!(matches!(pool.deposit_leaf([3; 32], 10, None),
+    assert!(matches!(pool.deposit_leaf([3; 32], 10),
         Err(AnonPoolOpenError::Pool(AnonPoolError::PoolFull))));
     assert_eq!(snapshot(&pool), before);
 }
@@ -1635,7 +1616,7 @@ pub struct AnonPoolLedger {
     payer: Address,
     policy: AnonPoolPolicyConfig,
     rp_id_hash: [u8; 32],
-    /// Canonical mirror of the on-chain `DRGPOOL4` 4-ary `TurboSHAKE256` account (`10,006 B`,
+    /// Canonical mirror of the on-chain `DRGPOOL4` 4-ary `TurboSHAKE256` account (`9,942 B`,
     /// `depth == POOL_QUAD_DEPTH`).
     state: AnonPoolState<Box<[u8]>>,
     /// Sparse 4-ary `TurboSHAKE256` mirror producing `DRGPOOL4` `QuadStep` openings for `op 19`.
@@ -1684,15 +1665,10 @@ impl AnonPoolLedger {
     ) -> Result<Self, AnonPoolError> {
         let (_, pool_bump) = anon_pool_pda(&program_id, &policy.pool_id);
         let (_, vault_bump) = anon_pool_vault_pda(&program_id, &policy.pool_id);
-        let qsag_program = policy
-            .qsag_program_id
-            .map_or([0u8; 32], |program| program.to_bytes());
         let state = AnonPoolState::new_boxed(&AnonPoolParams {
             pool_id: policy.pool_id,
             payment_mint: NATIVE_SOL_MINT,
             denomination: policy.denomination,
-            qsag_vault: policy.qsag_vault,
-            qsag_program,
             depth: POOL_QUAD_DEPTH as u8,
             bump: pool_bump,
         })?;
@@ -1808,63 +1784,21 @@ impl AnonPoolLedger {
         self.tabs_by_nym.get(chan_nym)
     }
 
-    /// Record a fixed-denomination deposit leaf (direct signer or verified `qsag` `SPEND_ATOMIC_1TX`
-    /// payload) and return `(leaf_index, new_root, deposit_ix)`.
+    /// Record a fixed-denomination deposit leaf and return `(leaf_index, new_root, deposit_ix)`.
     pub fn deposit_leaf(
         &mut self,
         id_leaf: [u8; 32],
         amount: u64,
-        qsag_funding: Option<(u8, &[u8])>,
     ) -> Result<(u32, [u8; 32], Instruction), AnonPoolOpenError> {
         let denomination = self.state.denomination();
         let pool_id = *self.state.pool_id();
-        let qsag_vault = *self.state.qsag_vault();
         if amount != denomination {
             return Err(AnonPoolOpenError::DenominationMismatch {
                 expected: denomination,
                 got: amount,
             });
         }
-        let deposit_ix = match qsag_funding {
-            Some((profile, ix_bytes)) => {
-                if qsag_vault == [0u8; 32] {
-                    return Err(AnonPoolOpenError::InvalidFunding(
-                        "pool has no configured qsag_vault".into(),
-                    ));
-                }
-                let decoded = decode_qsag_spend_atomic_1tx(ix_bytes, profile).ok_or_else(|| {
-                    AnonPoolOpenError::InvalidFunding(
-                        "invalid qsag SPEND_ATOMIC_1TX_POOL instruction payload".into(),
-                    )
-                })?;
-                if decoded.amount != denomination {
-                    return Err(AnonPoolOpenError::DenominationMismatch {
-                        expected: denomination,
-                        got: decoded.amount,
-                    });
-                }
-                if decoded.pool_id != pool_id || decoded.id_leaf != id_leaf {
-                    return Err(AnonPoolOpenError::InvalidFunding(
-                        "qsag spend is signed for another pool or leaf".into(),
-                    ));
-                }
-                let qsag_prog = Address::new_from_array(*self.state.qsag_program());
-                ix_deposit_anon_pool_leaf_qsag_1tx(
-                    &self.program_id,
-                    &pool_id,
-                    &qsag_prog,
-                    &Address::new_from_array(qsag_vault),
-                    id_leaf,
-                )
-            }
-            None => ix_deposit_anon_pool_leaf(
-                &self.program_id,
-                &self.payer,
-                &pool_id,
-                id_leaf,
-            ),
-        };
-
+        let deposit_ix = ix_deposit_anon_pool_leaf(&self.program_id, &self.payer, &pool_id, id_leaf);
         let (index, root) = self.record_deposit(id_leaf)?;
         Ok((index, root, deposit_ix))
     }
@@ -1991,7 +1925,7 @@ impl AnonPoolLedger {
     pub fn precheck_and_reserve_open_tab(
         &mut self,
         bundle_bytes: &[u8],
-        pq_key: Option<&BaggyPublicKey>,
+        pq_key: Option<&PoolPqKey>,
         pq_signature: Option<&[u8]>,
         terms: &PoolTabTerms,
         refund_owner: Option<[u8; 32]>,
@@ -2024,13 +1958,13 @@ impl AnonPoolLedger {
         })
     }
 
-    /// Fully verify (policy, conjunctive Baggy PQ leg, claim, and zero-knowledge proof) a bundle
+    /// Fully verify (policy, conjunctive ML-DSA-44 leg, claim, and zero-knowledge proof) a bundle
     /// opening an escrow with `terms`, without mutating state.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_open_tab(
         &self,
         bundle_bytes: &[u8],
-        pq_key: Option<&BaggyPublicKey>,
+        pq_key: Option<&PoolPqKey>,
         pq_signature: Option<&[u8]>,
         terms: &PoolTabTerms,
         refund_owner: Option<[u8; 32]>,
@@ -2064,7 +1998,7 @@ impl AnonPoolLedger {
     fn precheck_own_open(
         &self,
         bundle_bytes: &[u8],
-        pq_key: Option<&BaggyPublicKey>,
+        pq_key: Option<&PoolPqKey>,
         pq_signature: Option<&[u8]>,
         terms: &PoolTabTerms,
         refund_owner: Option<[u8; 32]>,
@@ -2126,7 +2060,7 @@ impl AnonPoolLedger {
     fn precheck_open_bundle(
         &self,
         bundle_bytes: &[u8],
-        pq_key: Option<&BaggyPublicKey>,
+        pq_key: Option<&PoolPqKey>,
         pq_signature: Option<&[u8]>,
         terms: &PoolTabTerms,
         refund_owner: Option<[u8; 32]>,
@@ -2136,11 +2070,9 @@ impl AnonPoolLedger {
     ) -> Result<(PoolDelegationBundle, VerifiedPoolBundle), AnonPoolOpenError> {
         let pq_key = pq_key.ok_or(AnonPoolOpenError::PqLegMissing)?;
         let raw_pq_sig = pq_signature.ok_or(AnonPoolOpenError::PqLegMissing)?;
-        if raw_pq_sig.len() > MAX_POOL_PQ_SIG_BYTES {
+        if raw_pq_sig.len() != MLDSA44_SIG_LEN {
             return Err(AnonPoolOpenError::PqLegMalformed);
         }
-        let pq_sig = BaggySig::from_wire_bytes(&ANON_POOL_PQ_PARAMS, raw_pq_sig)
-            .ok_or(AnonPoolOpenError::PqLegMalformed)?;
         if bundle_bytes.len() > MAX_POOL_BUNDLE_BYTES {
             return Err(AnonPoolOpenError::InvalidBundle(
                 "DRGDEL02 pool bundle exceeds 768 KiB limit".into(),
@@ -2202,7 +2134,6 @@ impl AnonPoolLedger {
         let pool_id = *self.state.pool_id();
         let depth = self.delegation_tree.depth_u8();
         let denomination = self.state.denomination();
-        let qsag_vault = *self.state.qsag_vault();
         if bundle.pool.pool_id != pool_id {
             return Err(AnonPoolOpenError::PoolIdMismatch);
         }
@@ -2234,8 +2165,7 @@ impl AnonPoolLedger {
                 "escrow terms.payer_pq_root does not match leaf-committed pq_key_id".into(),
             ));
         }
-        let presented_pq_id = BaggyKeyBinding::new(&ANON_POOL_PQ_PARAMS, pq_key).identity();
-        if presented_pq_id != bundle.pool.pq_key_id {
+        if pool_pq_key_id(pq_key) != bundle.pool.pq_key_id {
             return Err(AnonPoolOpenError::PqLegBadSignature);
         }
         let action_digest = delegation_challenge_in(
@@ -2250,7 +2180,7 @@ impl AnonPoolLedger {
             &bundle.pool.nullifier,
             &action_digest,
         );
-        if !baggy_verify(&ANON_POOL_PQ_PARAMS, pq_key, &pq_msg, &pq_sig) {
+        if !mldsa44_verify(pq_key, &pq_msg, b"", raw_pq_sig) {
             return Err(AnonPoolOpenError::PqLegBadSignature);
         }
         // The channel's grant spends a positive part of the deposit: a debit of `spend_cap` from a
@@ -2267,7 +2197,6 @@ impl AnonPoolLedger {
             || bundle.pk_chan == worker.to_bytes()
             || VerifyingKey::from_bytes(&bundle.pk_chan).is_err()
             || refund_owner_arr == [0u8; 32]
-            || (qsag_vault != [0u8; 32] && refund_owner_arr == qsag_vault)
         {
             return Err(AnonPoolOpenError::InvalidBundle(
                 "invalid pk_chan or refund_owner".into(),
@@ -2399,7 +2328,7 @@ impl AnonPoolLedger {
     pub fn verify_and_open_tab(
         &mut self,
         bundle_bytes: &[u8],
-        pq_key: Option<&BaggyPublicKey>,
+        pq_key: Option<&PoolPqKey>,
         pq_signature: Option<&[u8]>,
         terms: &PoolTabTerms,
         refund_owner: Option<[u8; 32]>,

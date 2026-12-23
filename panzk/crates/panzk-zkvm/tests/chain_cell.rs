@@ -30,7 +30,7 @@ use panzk_zkvm::chain_cell::{CHAIN_STEP_PORTS, CHAIN_STEP_WPROG, ChainClass, Cha
 use panzk_zkvm::layerless_spine::NftBatchProof;
 use panzk_zkvm::spine_forks::{ForkOutcome, ForkTracker};
 use panzk_zkvm::spined::{SpinedGenesis, SpinedGenesisWorker};
-use qsag_cred::{MlDsaLevel, ml_dsa_keygen_from_seed};
+use dsig_mldsa::{MlDsaLevel, ml_dsa_keygen_from_seed};
 
 /// The host and its load averages, printed beside every measurement.
 fn machine() -> String {

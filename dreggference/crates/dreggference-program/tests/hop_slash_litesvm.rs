@@ -121,7 +121,7 @@ struct World {
     svm: LiteSVM,
     program: Address,
     operator: Keypair,
-    op_sk: qsag_cred::MlDsaSigningKey,
+    op_sk: dsig_mldsa::MlDsaSigningKey,
     op_pk: Vec<u8>,
     treasury_dregg: Address,
     contract: RoundingContract,
@@ -230,7 +230,7 @@ impl World {
         put(&mut svm, bond, data, program);
 
         let (op_pk, op_sk) =
-            qsag_cred::ml_dsa_keygen_from_seed(qsag_cred::MlDsaLevel::MlDsa44, &[0x5A; 32]);
+            dsig_mldsa::ml_dsa_keygen_from_seed(dsig_mldsa::MlDsaLevel::MlDsa44, &[0x5A; 32]);
         let (node, bump) = find(&[SEED_NODE_ID, &op]);
         let mut data = vec![0u8; OperatorNodeIdentity::LEN];
         let record = OperatorNodeIdentity {
@@ -353,7 +353,7 @@ impl World {
         let digest = self.digest(r);
         let domain = DeploymentDomain::new(self.program.to_bytes(), GENESIS);
         let msg = kind.attest_message_in(&domain, &digest);
-        let sig = qsag_cred::ml_dsa_sign_deterministic(&self.op_sk, &msg, kind.ctx()).unwrap();
+        let sig = dsig_mldsa::ml_dsa_sign_deterministic(&self.op_sk, &msg, kind.ctx()).unwrap();
         let att = [&self.op_pk[..], &sig[..]].concat();
         assert_eq!(att.len(), PqAttestation::LEN);
         let (owner, program) = (who.pubkey(), self.program);

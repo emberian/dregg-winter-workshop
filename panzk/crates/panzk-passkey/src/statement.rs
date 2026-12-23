@@ -30,7 +30,7 @@ pub const POOL_REDELEGATE_NONCE_DOMAIN: &[u8] = b"DRGDEL02/REDELEGATE/v1";
 
 /// BLAKE3 `KEYED_HASH` (`flags = 0x1b`) domain tag for `pk_hash`.
 pub const POOL_DOM_PKHASH: &[u8] = b"DRGDEL02/DOM/PKHASH/v1";
-/// BLAKE3 `KEYED_HASH` (`flags = 0x1b`) domain tag binding the per-deposit post-quantum `Baggy`
+/// BLAKE3 `KEYED_HASH` (`flags = 0x1b`) domain tag binding the per-deposit ML-DSA-44
 /// verifying-key identity `pq_key_id` to `pk_hash` before mixing `nk`.
 pub const POOL_DOM_PQBIND: &[u8] = b"DRGDEL02/DOM/PQBIND/v1";
 /// BLAKE3 `KEYED_HASH` (`flags = 0x1b`) domain tag for `id_leaf`.
@@ -57,8 +57,8 @@ pub const BLAKE3_KEYED_ROOT_FLAGS: u32 = CHUNK_START | CHUNK_END | ROOT | KEYED_
 /// * `chan_nym = BLAKE3_KEYED(K_CHANYM, nk || channel_pda)`,
 /// * `nullifier = BLAKE3_KEYED(K_NULLIF, nk || ticket_nonce)`,
 ///
-/// Bound to `pool_id`, `depth`, and non-zero per-deposit post-quantum `Baggy` key identity
-/// `pq_key_id` (enforcing conjunctive `P-256 + Baggy` custody while preserving full deposit-to-open
+/// Bound to `pool_id`, `depth`, and non-zero per-deposit ML-DSA-44 key identity
+/// `pq_key_id` (enforcing conjunctive `P-256 + ML-DSA-44` custody while preserving full deposit-to-open
 /// and cross-deposit unlinkability).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PoolStatement {
@@ -78,7 +78,7 @@ pub struct PoolStatement {
     pub chan_nym: [u8; 32],
     /// Single-use spend/redelegation nullifier `BLAKE3_KEYED(K_NULLIF, nk || ticket_nonce)`.
     pub nullifier: [u8; 32],
-    /// Per-deposit post-quantum `Baggy` (`SHA3_128F`) verifying-key identity bound into `id_leaf`.
+    /// Per-deposit ML-DSA-44 verifying-key identity (`SHA-256(pk)`) bound into `id_leaf`.
     pub pq_key_id: [u8; 32],
 }
 
@@ -188,7 +188,7 @@ pub fn pool_pk_hash(qx: &[u8; 32], qy: &[u8; 32]) -> [u8; 32] {
 }
 
 /// Derive the 256-bit `KEYED_HASH` leaf chaining value `BLAKE3(POOL_DOM_PQBIND || pq_key_id)`
-/// that binds the per-deposit post-quantum `Baggy` key identity into [`pool_id_leaf`] at zero
+/// that binds the per-deposit ML-DSA-44 key identity into [`pool_id_leaf`] at zero
 /// extra in-circuit BLAKE3 compressions.
 pub fn pool_pq_bind(pq_key_id: &[u8; 32]) -> [u8; 32] {
     let mut pre = Vec::with_capacity(POOL_DOM_PQBIND.len() + 32);

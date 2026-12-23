@@ -51,7 +51,7 @@ use panzk_zkvm::bushel_host::{
     VAULT_CLOSE_GRACE_ERAS,
 };
 use panzk_zkvm::spined::{SpineRpcClient, SpinedError, MLDSA44_AUTH_CONTEXT};
-use qsag_cred::{ml_dsa_sign_deterministic, MlDsaSigningKey};
+use dsig_mldsa::{ml_dsa_sign_deterministic, MlDsaSigningKey};
 use solana_address::Address;
 use solana_instruction::Instruction;
 use solana_keypair::Keypair;
@@ -804,7 +804,7 @@ mod tests {
     use dreggference_wire::receipt::StreamReceipt;
     use dreggference_wire::scan_slash::host::{build_opening, ScanWitness};
     use panzk_zkvm::spined::{Spined, SpinedGenesis};
-    use qsag_cred::{ml_dsa_keygen_from_seed, MlDsaLevel};
+    use dsig_mldsa::{ml_dsa_keygen_from_seed, MlDsaLevel};
     use std::net::TcpListener;
     use crate::chain::{AccountInfoSummary, ProgramAccount, TxReceipt};
 

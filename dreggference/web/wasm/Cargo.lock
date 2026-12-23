@@ -293,6 +293,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "dregg-belt"
+version = "0.1.0"
+dependencies = [
+ "dsig-mldsa",
+]
+
+[[package]]
 name = "dregg-id"
 version = "0.1.0"
 dependencies = [
@@ -384,6 +391,10 @@ dependencies = [
  "dsig-field",
  "dsig-keccak-gkr",
 ]
+
+[[package]]
+name = "dsig-mldsa"
+version = "0.1.0"
 
 [[package]]
 name = "dsig-piop"
@@ -662,6 +673,7 @@ name = "panzk-passkey-wasm"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
+ "dregg-belt",
  "dregg-id",
  "dregg-tab",
  "dreggference-wire",
@@ -673,7 +685,6 @@ dependencies = [
  "ml-dsa",
  "panzk-passkey",
  "panzk-xorand",
- "qsag-core",
  "zeroize",
 ]
 
@@ -767,36 +778,6 @@ checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
 ]
-
-[[package]]
-name = "qsag-accel"
-version = "0.1.0"
-dependencies = [
- "qsag-asm",
- "qsag-verified",
- "qsag-whir-verified",
-]
-
-[[package]]
-name = "qsag-asm"
-version = "0.1.0"
-
-[[package]]
-name = "qsag-core"
-version = "0.1.0"
-dependencies = [
- "qsag-accel",
- "qsag-asm",
- "qsag-verified",
-]
-
-[[package]]
-name = "qsag-verified"
-version = "0.1.0"
-
-[[package]]
-name = "qsag-whir-verified"
-version = "0.1.0"
 
 [[package]]
 name = "quote"

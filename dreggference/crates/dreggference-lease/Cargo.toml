@@ -37,7 +37,7 @@ mime_guess = "2"
 
 [dev-dependencies]
 # Signs the serving grants of the supervisor tests.
-qsag-cred = { workspace = true }
+dsig-mldsa = { workspace = true }
 
 [build-dependencies]
 sha2 = "0.10"

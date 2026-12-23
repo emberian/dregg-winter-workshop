@@ -833,7 +833,7 @@ mod tests {
         let wire = operator.sign(offer.clone()).unwrap().to_bytes();
         // A grant from the root with key seed `seed` to the operator for `model`.
         let grant = |seed: u8, model: u64| {
-            let (pk, sk) = qsag_cred::ml_dsa_keygen_from_seed(qsag_cred::MlDsaLevel::MlDsa44, &[seed; 32]);
+            let (pk, sk) = dsig_mldsa::ml_dsa_keygen_from_seed(dsig_mldsa::MlDsaLevel::MlDsa44, &[seed; 32]);
             let pk: [u8; 1312] = pk.try_into().unwrap();
             let root = PrincipalGenesis::of_key(&pk).id();
             let (bushel, object) = authority::serve_target(model);
@@ -849,7 +849,7 @@ mod tests {
             };
             let mut record = GrantRecord::default();
             let message = record.delegation_message(&offer.authority_host(), root, &child);
-            let tag = qsag_cred::ml_dsa_sign_deterministic(&sk, &message, MLDSA44_AUTH_CONTEXT).unwrap();
+            let tag = dsig_mldsa::ml_dsa_sign_deterministic(&sk, &message, MLDSA44_AUTH_CONTEXT).unwrap();
             record.push(pk, child, tag);
             (PrincipalGenesis::of_key(&pk).pin(), record.to_bytes())
         };

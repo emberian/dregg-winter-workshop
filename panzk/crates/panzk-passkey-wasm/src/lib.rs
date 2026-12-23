@@ -71,7 +71,7 @@ use panzk_passkey::statement::{Assertion, COSE_CONSTANTS, COSE_KEY_LEN, COSE_X, 
 use panzk_passkey::zk_passkey::{PasskeyProfile, ZkPasskeySystem, ZkSpinePasskeyProof};
 
 use crate::chan::{
-    BeltLatchFixedState, CHECKPOINT_ENCODED_LEN, KV_ENTRY_ENCODED_LEN, KvPrefixEntry,
+    BeltLatchState, CHECKPOINT_ENCODED_LEN, KV_ENTRY_ENCODED_LEN, KvPrefixEntry,
     SNAPSHOT_LATCH_ANCHOR_LEN, SnapshotLatchAnchor, SteeringVector,
 };
 
@@ -462,7 +462,7 @@ static SNAPSHOT_LATCHES: Mutex<BTreeMap<[u8; 32], SnapshotLatchAnchor>> =
     Mutex::new(BTreeMap::new());
 /// Module-level monotonic `DRGSNAP2` `QSAGBLT1` belt latch cache keyed by `chan_nym` so
 /// `chan_clear` never wipes monotonic belt state inside the same WASM instance.
-static BELT_LATCHES: Mutex<BTreeMap<[u8; 32], BeltLatchFixedState>> = Mutex::new(BTreeMap::new());
+static BELT_LATCHES: Mutex<BTreeMap<[u8; 32], BeltLatchState>> = Mutex::new(BTreeMap::new());
 
 fn record_module_latch(pk_chan: [u8; 32], anchor: SnapshotLatchAnchor) {
     let mut map = SNAPSHOT_LATCHES.lock().expect("snapshot latches");
@@ -475,14 +475,14 @@ fn lookup_module_latch(pk_chan: [u8; 32]) -> Option<SnapshotLatchAnchor> {
     SNAPSHOT_LATCHES.lock().expect("snapshot latches").get(&pk_chan).copied()
 }
 
-fn record_module_belt(chan_nym: [u8; 32], state: BeltLatchFixedState) {
+fn record_module_belt(chan_nym: [u8; 32], state: BeltLatchState) {
     let mut map = BELT_LATCHES.lock().expect("belt latches");
     let replace = match map.get(&chan_nym) {
         None => true,
         Some(cur) => {
             state.next_epoch > cur.next_epoch
                 || (state.next_epoch == cur.next_epoch && cur.has_in_flight && !state.has_in_flight)
-                || (*cur == BeltLatchFixedState::new_empty() && state != BeltLatchFixedState::new_empty())
+                || (*cur == BeltLatchState::new_empty() && state != BeltLatchState::new_empty())
         }
     };
     if replace {
@@ -1165,7 +1165,7 @@ pub unsafe extern "C" fn pool_chan_nym_for(ptr: *const u8, len: usize) -> i32 {
 }
 
 /// `channel_pda (32)`: export the active session's authenticated `DRGBLT2` sealed `QSAGBLT1`
-/// [`qsag_core::belt_latch::BeltLatchFixedState`] bytes (`117 B` idle or `193 B` latched) for
+/// [`dregg_belt::BeltLatchState`] bytes (`117 B` idle or `193 B` latched) for
 /// IndexedDB WAL persistence.
 ///
 /// # Safety
@@ -1448,7 +1448,7 @@ pub fn begin_snap2_attempt_req(
                 &att.msg_digest,
                 &att.retry_salt,
                 &att.aead_nonce,
-                &att.qsagblt1_latched,
+                &att.belt_latched,
                 &fl_b,
                 &retry_b,
             ]),

@@ -468,7 +468,7 @@ impl ChannelPolicy {
 }
 
 /// A [`ChannelPolicy`] under its owner's Ed25519 signature (or broker-derived custody-root key
-/// after conjunctive WebAuthn passkey + post-quantum `Baggy` verification).
+/// after conjunctive WebAuthn passkey + ML-DSA-44 verification).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SignedChannelPolicy {
     pub policy: ChannelPolicy,

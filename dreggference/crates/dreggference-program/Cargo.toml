@@ -29,7 +29,7 @@ solana-address = { version = ">=2.7.0, <2.9", features = ["curve25519", "sha2"] 
 [dev-dependencies]
 dreggference-wire = { path = "../dreggference-wire", features = ["alloc"] }
 litesvm = "0.18.3"
-qsag-cred = { path = "../../../qsag/crates/qsag-cred", default-features = false }
+dsig-mldsa = { path = "../../../dsig-v2/crates/dsig-mldsa" }
 solana-account = "4.7"
 solana-clock = "~3.2.0"
 solana-instruction = "~3.5.0"

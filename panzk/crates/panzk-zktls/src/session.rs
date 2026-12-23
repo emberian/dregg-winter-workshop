@@ -784,7 +784,7 @@ mod tests {
         application_traffic_secret, hkdf_expand_label, record_nonce, server_handshake_traffic_secret, traffic_key_and_iv,
     };
     use dsig_realcrypto::sha256::{hmac_sha256, sha256};
-    use qsag_cred::{MlDsaLevel, MlDsaSigningKey, ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic};
+    use dsig_mldsa::{MlDsaLevel, MlDsaSigningKey, ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic};
 
     const SNI: &[u8] = b"api.oracle.example";
     const NOW: u64 = 1_765_152_000;

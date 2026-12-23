@@ -27,16 +27,11 @@ use keygate_solana_policy::{
     redelegation_ticket_nonce, spend_ticket_nonce, verify_anon_pool_zk_bundle,
     key_principal, verify_root_authorization, within_ceiling, AnonPoolPolicy, ChannelDelegationScope, ChannelError,
     ChannelLedger, ChannelPolicy, ChannelPolicyEngine, PasskeyCeilings, PasskeyError,
-    PasskeyOwnerPin, PasskeyProof, RequireConjunctivePqSignature, SignedChannelPolicy,
+    PasskeyOwnerPin, PasskeyProof, PqLegKey, RequireConjunctivePqSignature, SignedChannelPolicy,
     TabTickFrame, TabTickRelease, TabTickVoucher, VerifiedPoolDelegation, MAX_ALLOWANCE_TICKS,
     MAX_POOL_DEPTH, MAX_WINDOW_SECS, TAB_TICK_WIRE_BYTES,
 };
-use qsag_core::baggy::BaggyPublicKey;
-use qsag_core::belt_latch::{
-    BeltLatchFixedState, BeltLatchRecord, BeltLatchState, DurableWal, FsBeltWal,
-    BELT_LATCH_MAX_STATE_BYTES, BELT_LATCH_MIN_STATE_BYTES,
-};
-use qsag_core::LedgerCheckpoint;
+use dregg_belt::{BeltLatchRecord, BeltLatchState, FsBeltWal, LedgerCheckpoint};
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde::{Deserialize, Serialize};
@@ -72,10 +67,7 @@ const POOL_NULLIFIER_ANCHOR_LEN: usize = 8 + 8 + 16 + 24;
 /// Dedicated size cap for the append-only hash-chained anonymous-pool nullifier log (`256 MiB`,
 /// holding `> 2,200,000` 120-byte chained records — covering multiple full `D = 20` pools).
 pub const MAX_POOL_NULLIFIERS_FILE_BYTES: u64 = 256 << 20;
-/// Exact encoded byte length of an idle `QSAGBLT1` [`BeltLatchFixedState`] (`49 B`).
-pub const BELT_LATCH_IDLE_BYTES: usize = BELT_LATCH_MIN_STATE_BYTES;
-/// Exact encoded byte length of a latched `QSAGBLT1` [`BeltLatchFixedState`] with empty digits (`125 B`).
-pub const BELT_LATCH_LATCHED_BYTES: usize = 125;
+pub use dregg_belt::{BELT_LATCH_IDLE_BYTES, BELT_LATCH_LATCHED_BYTES};
 /// Most passkeys one broker pins.
 pub const MAX_PASSKEYS: usize = 256;
 /// Most anonymous Merkle pools one broker pins.
@@ -251,7 +243,7 @@ pub struct ChannelStatus {
 }
 
 /// Crash-safe pre-commit `DRGTAB01` tick release attempt armed in `FsBeltWal` with a `125 B`
-/// latched `QSAGBLT1` [`BeltLatchFixedState`] record. Restarting after a mid-write crash and
+/// latched `QSAGBLT1` [`BeltLatchState`] record. Restarting after a mid-write crash and
 /// retrying the exact same `(tick, msg_digest)` replays the identical persisted `retry_salt`,
 /// deterministic `aead_nonce`, and `DTIK0001` PayWord frame without equivocation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -261,7 +253,7 @@ pub struct LatchedTabReleaseAttempt {
     pub retry_salt: [u8; 32],
     pub aead_nonce: [u8; 12],
     /// Exact `125 B` latched `QSAGBLT1` wire record.
-    pub qsagblt1_latched: Vec<u8>,
+    pub belt_latched: Vec<u8>,
     /// `FsBeltWal` durable checkpoint (`LedgerCheckpoint { generation, tag }`).
     pub wal_checkpoint: LedgerCheckpoint,
     /// `true` iff this call recovered and replayed a mid-crash armed `QSAGBLT1` latch.
@@ -303,10 +295,10 @@ pub struct AnonPoolEnrollment {
     pub window_secs: u64,
     pub window_fee_cap: u64,
     pub bundle_bytes: Vec<u8>,
-    /// Per-deposit `Baggy` (`ROOT_PQ_PARAMS`) verifying key whose identity matches
+    /// Per-deposit ML-DSA-44 verifying key whose [`keygate_solana_policy::passkey::pq_key_identity`] is
     /// `bundle.pool.pq_key_id`. Omitting it is refused with [`PasskeyError::PqLegMissing`].
-    pub pq_key: Option<BaggyPublicKey>,
-    /// Conjunctive `Baggy` signature over [`keygate_solana_policy::anon_pool_pq_leg_message`].
+    pub pq_key: Option<PqLegKey>,
+    /// Conjunctive ML-DSA-44 signature over [`keygate_solana_policy::anon_pool_pq_leg_message`].
     /// Omitting it is refused with [`PasskeyError::PqLegMissing`].
     pub pq_signature: Option<Vec<u8>>,
 }
@@ -319,30 +311,6 @@ impl AnonPoolEnrollment {
             expiry_epoch: self.expiry_epoch,
         }
     }
-}
-
-fn encode_belt_fixed(belt: &BeltLatchFixedState) -> Result<Vec<u8>, ChannelVaultError> {
-    let mut buf = [0u8; BELT_LATCH_MAX_STATE_BYTES];
-    let n = belt
-        .encode_into(&mut buf)
-        .ok_or_else(|| ChannelVaultError::PersistFailed("QSAGBLT1 encode failed".into()))?;
-    Ok(buf[..n].to_vec())
-}
-
-fn fixed_to_wal_state(belt: &BeltLatchFixedState) -> BeltLatchState {
-    BeltLatchState {
-        next_epoch: belt.next_epoch,
-        in_flight: belt.has_in_flight.then(|| BeltLatchRecord {
-            epoch: belt.record.epoch,
-            msg_digest: belt.record.msg_digest,
-            retry_salt: belt.record.retry_salt,
-            target_sum_digits: Vec::new(),
-        }),
-    }
-}
-
-fn wal_state_to_fixed(state: &BeltLatchState) -> Option<BeltLatchFixedState> {
-    BeltLatchFixedState::decode_exact(&state.to_bytes())
 }
 
 fn derive_belt_aead_nonce(
@@ -600,10 +568,8 @@ struct PasskeyFile {
     max_fee_per_prompt: u64,
     max_window_secs: u64,
     window_fee_cap: u64,
-    /// `Baggy` `pk_seed` of the conjunctive post-quantum root key.
-    pq_pk_seed: String,
-    /// `Baggy` `pk_root` of the conjunctive post-quantum root key.
-    pq_pk_root: String,
+    /// The conjunctive ML-DSA-44 root key.
+    pq_pubkey: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     used_commitments: Vec<String>,
 }
@@ -624,8 +590,7 @@ fn encode_passkey_record(rec: &PasskeyRecord) -> io::Result<Vec<u8>> {
         max_fee_per_prompt: pin.ceilings.max_fee_per_prompt,
         max_window_secs: pin.ceilings.max_window_secs,
         window_fee_cap: pin.ceilings.window_fee_cap,
-        pq_pk_seed: hex::encode(pin.root_custody.pq_key.pk_seed),
-        pq_pk_root: hex::encode(pin.root_custody.pq_key.pk_root),
+        pq_pubkey: hex::encode(pin.root_custody.pq_key),
         used_commitments: rec.used_commitments.iter().map(hex::encode).collect(),
     })?)
 }
@@ -636,10 +601,8 @@ fn decode_passkey_record(bytes: &[u8]) -> Result<PasskeyRecord, String> {
     hex::decode_to_slice(&f.credential_pubkey, &mut credential_pubkey).map_err(|e| e.to_string())?;
     let mut rp_id_hash = [0u8; 32];
     hex::decode_to_slice(&f.rp_id_hash, &mut rp_id_hash).map_err(|e| e.to_string())?;
-    let mut pk_seed = [0u8; 32];
-    hex::decode_to_slice(&f.pq_pk_seed, &mut pk_seed).map_err(|e| e.to_string())?;
-    let mut pk_root = [0u8; 32];
-    hex::decode_to_slice(&f.pq_pk_root, &mut pk_root).map_err(|e| e.to_string())?;
+    let mut pq_key: PqLegKey = [0; dregg_mldsa44::MLDSA44_PK_LEN];
+    hex::decode_to_slice(&f.pq_pubkey, &mut pq_key).map_err(|e| e.to_string())?;
     let pin = PasskeyOwnerPin {
         credential_pubkey,
         rp_id_hash,
@@ -650,9 +613,7 @@ fn decode_passkey_record(bytes: &[u8]) -> Result<PasskeyRecord, String> {
             max_window_secs: f.max_window_secs,
             window_fee_cap: f.window_fee_cap,
         },
-        root_custody: RequireConjunctivePqSignature {
-            pq_key: BaggyPublicKey { pk_seed, pk_root },
-        },
+        root_custody: RequireConjunctivePqSignature { pq_key },
     };
     validate_pin(&pin).map_err(|e| e.to_string())?;
     let mut used_commitments = BTreeSet::new();
@@ -680,8 +641,7 @@ fn validate_pin(pin: &PasskeyOwnerPin) -> Result<(), ChannelVaultError> {
     if pin.ceilings.max_window_secs == 0 || pin.ceilings.max_window_secs > MAX_WINDOW_SECS {
         return Err(bad("max_window_secs out of range"));
     }
-    let pq = &pin.root_custody.pq_key;
-    if pq.pk_seed == [0u8; 32] || pq.pk_root == [0u8; 32] {
+    if pin.root_custody.pq_key == [0u8; dregg_mldsa44::MLDSA44_PK_LEN] {
         return Err(bad("post-quantum root key must be non-zero"));
     }
     Ok(())
@@ -797,7 +757,7 @@ pub struct PasskeyEnrollment {
     pub window_secs: u64,
     pub window_fee_cap: u64,
     pub proof: PasskeyProof,
-    /// Wire-encoded `Baggy` signature by the root's enrolled post-quantum key over
+    /// ML-DSA-44 signature by the root's enrolled post-quantum key over
     /// `root_pq_leg_message(passkey_id, delegation_challenge)`. `None` is refused.
     pub pq_signature: Option<Vec<u8>>,
 }
@@ -816,7 +776,7 @@ impl PasskeyEnrollment {
 struct State {
     engine: ChannelPolicyEngine,
     wal: FsBeltWal,
-    belt: BeltLatchFixedState,
+    belt: BeltLatchState,
     /// Set when the file or `FsBeltWal` on disk may disagree with `engine`.
     poisoned: Option<String>,
 }
@@ -965,12 +925,7 @@ impl ChannelVault {
                 Some(&min_ckpt) => FsBeltWal::open_existing_at_least(&wal_path, wal_key, min_ckpt)?,
                 None => FsBeltWal::open_existing(&wal_path, wal_key)?,
             };
-            let wal_state = wal
-                .load()
-                .map_err(|e| bad(format!("FsBeltWal load failed: {e:?}")))?
-                .ok_or_else(|| bad("FsBeltWal missing state".into()))?;
-            let belt = wal_state_to_fixed(&wal_state)
-                .ok_or_else(|| bad("FsBeltWal QSAGBLT1 decode failed".into()))?;
+            let belt = wal.load().map_err(|e| bad(format!("FsBeltWal load failed: {e:?}")))?;
             // Anti-rollback consistency check: an idle WAL must never be ahead of the JSON ledger.
             if !belt.has_in_flight && belt.next_epoch > 0 {
                 let committed_tick = belt.next_epoch - 1;
@@ -1029,16 +984,8 @@ impl ChannelVault {
                     format!("{}: orphan FsBeltWal load failed: {e:?}", wal_path.display()),
                 )
             })?;
-            // `FsBeltWal::provision_genesis` writes `TicketSeal::unanchored(1)` with empty
-            // `BeltLatchState { next_epoch: 0, in_flight: None }`.
-            let is_pure_genesis = wal.checkpoint().generation == 1
-                && matches!(
-                    wal_state,
-                    Some(BeltLatchState {
-                        next_epoch: 0,
-                        in_flight: None,
-                    })
-                );
+            // `FsBeltWal::provision_genesis` writes generation 1 of the empty state.
+            let is_pure_genesis = wal.checkpoint().generation == 1 && wal_state == BeltLatchState::new_empty();
             if !is_pure_genesis {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -1554,8 +1501,8 @@ impl ChannelVault {
         }
         self.precheck_policy_locked(&admin, &signed, now_unix_s)?;
         let proof_mode = match &e.proof {
-            PasskeyProof::ZkBundle { .. } => "zk_drgdel02+baggy",
-            PasskeyProof::DirectAssertion(_) => "direct_p256+baggy",
+            PasskeyProof::ZkBundle { .. } => "zk_drgdel02+mldsa44",
+            PasskeyProof::DirectAssertion(_) => "direct_p256+mldsa44",
         };
         audit
             .append(&AuditEvent::Admin {
@@ -2001,14 +1948,7 @@ impl ChannelVault {
             let existing_state = existing_wal
                 .load()
                 .map_err(|e| ChannelVaultError::PersistFailed(format!("orphan FsBeltWal load: {e:?}")))?;
-            let is_pure_genesis = existing_wal.checkpoint().generation == 1
-                && matches!(
-                    existing_state,
-                    Some(BeltLatchState {
-                        next_epoch: 0,
-                        in_flight: None,
-                    })
-                );
+            let is_pure_genesis = existing_wal.checkpoint().generation == 1 && existing_state == BeltLatchState::new_empty();
             if !is_pure_genesis {
                 return Err(ChannelVaultError::PersistFailed(
                     "refusing to adopt non-genesis orphaned FsBeltWal".into(),
@@ -2019,7 +1959,7 @@ impl ChannelVault {
             FsBeltWal::provision_genesis(&wal_path, wal_key)
                 .map_err(|e| ChannelVaultError::PersistFailed(format!("FsBeltWal genesis: {e}")))?
         };
-        let belt = BeltLatchFixedState::new_empty();
+        let belt = BeltLatchState::new_empty();
         let channel = Channel {
             pay_seed,
             wal_key: wal_key_secret,
@@ -2064,15 +2004,15 @@ impl ChannelVault {
         Ok(state.wal.checkpoint())
     }
 
-    /// Current [`BeltLatchFixedState`] (`QSAGBLT1`) and its exact wire encoding (`49 B` idle or
+    /// Current [`BeltLatchState`] (`QSAGBLT1`) and its exact wire encoding (`49 B` idle or
     /// `125 B` latched).
     pub(crate) fn belt_state(
         &self,
         channel_id: &[u8; 32],
-    ) -> Result<(BeltLatchFixedState, Vec<u8>), ChannelVaultError> {
+    ) -> Result<(BeltLatchState, Vec<u8>), ChannelVaultError> {
         let channel = self.get(channel_id)?;
         let state = channel.lock()?;
-        let encoded = encode_belt_fixed(&state.belt)?;
+        let encoded = state.belt.to_bytes();
         Ok((state.belt, encoded))
     }
 
@@ -2187,14 +2127,14 @@ impl ChannelVault {
                     &msg_digest,
                     &retry_salt,
                 );
-                let qsagblt1_latched = encode_belt_fixed(&state.belt)?;
-                debug_assert_eq!(qsagblt1_latched.len(), BELT_LATCH_LATCHED_BYTES);
+                let belt_latched = state.belt.to_bytes();
+                debug_assert_eq!(belt_latched.len(), BELT_LATCH_LATCHED_BYTES);
                 return Ok(LatchedTabReleaseAttempt {
                     released,
                     msg_digest,
                     retry_salt,
                     aead_nonce,
-                    qsagblt1_latched,
+                    belt_latched,
                     wal_checkpoint: state.wal.checkpoint(),
                     was_idempotent_retry: true,
                 });
@@ -2231,20 +2171,12 @@ impl ChannelVault {
         SystemRandom::new()
             .fill(&mut retry_salt)
             .map_err(|_| ChannelVaultError::Crypto)?;
-        let mut next_belt = BeltLatchFixedState::new_empty();
-        next_belt.next_epoch = tick_u64
-            .checked_add(1)
+        let next_belt = BeltLatchState::latched(BeltLatchRecord { epoch: tick_u64, msg_digest, retry_salt })
             .ok_or(ChannelVaultError::BeltLatchConflict { seq: tick_u64 })?;
-        next_belt.has_in_flight = true;
-        next_belt.record.epoch = tick_u64;
-        next_belt.record.msg_digest = msg_digest;
-        next_belt.record.retry_salt = retry_salt;
-        next_belt.record.digits.len = 0;
 
-        let qsagblt1_latched = encode_belt_fixed(&next_belt)?;
-        debug_assert_eq!(qsagblt1_latched.len(), BELT_LATCH_LATCHED_BYTES);
-        let wal_state = fixed_to_wal_state(&next_belt);
-        state.wal.sync_persist(&wal_state).map_err(|e| {
+        let belt_latched = next_belt.to_bytes();
+        debug_assert_eq!(belt_latched.len(), BELT_LATCH_LATCHED_BYTES);
+        state.wal.sync_persist(&next_belt).map_err(|e| {
             let msg = format!("FsBeltWal sync_persist failed: {e:?}");
             state.poisoned = Some(msg.clone());
             ChannelVaultError::PersistFailed(msg)
@@ -2267,7 +2199,7 @@ impl ChannelVault {
             msg_digest,
             retry_salt,
             aead_nonce,
-            qsagblt1_latched,
+            belt_latched,
             wal_checkpoint: state.wal.checkpoint(),
             was_idempotent_retry: false,
         })
@@ -2299,19 +2231,16 @@ impl ChannelVault {
         if u64::from(state.engine.ledger().last_tick) < tick {
             return Err(ChannelVaultError::BeltLatchConflict { seq: tick });
         }
-        let mut idle_belt = BeltLatchFixedState::new_empty();
-        idle_belt.next_epoch = state.belt.next_epoch;
-        idle_belt.has_in_flight = false;
-        let qsagblt1_idle = encode_belt_fixed(&idle_belt)?;
-        debug_assert_eq!(qsagblt1_idle.len(), BELT_LATCH_IDLE_BYTES);
-        let wal_state = fixed_to_wal_state(&idle_belt);
-        state.wal.sync_persist(&wal_state).map_err(|e| {
+        let idle_belt = BeltLatchState::idle_at(state.belt.next_epoch);
+        let belt_idle = idle_belt.to_bytes();
+        debug_assert_eq!(belt_idle.len(), BELT_LATCH_IDLE_BYTES);
+        state.wal.sync_persist(&idle_belt).map_err(|e| {
             let msg = format!("FsBeltWal commit sync_persist failed: {e:?}");
             state.poisoned = Some(msg.clone());
             ChannelVaultError::PersistFailed(msg)
         })?;
         state.belt = idle_belt;
-        Ok((qsagblt1_idle, state.wal.checkpoint()))
+        Ok((belt_idle, state.wal.checkpoint()))
     }
 
     /// Safely abandon an in-flight `QSAGBLT1` belt latch when the caller lost the original
@@ -2353,19 +2282,16 @@ impl ChannelVault {
                 ),
             })
             .map_err(|e| ChannelVaultError::AuditFailed(e.to_string()))?;
-        let mut idle_belt = BeltLatchFixedState::new_empty();
-        idle_belt.next_epoch = state.belt.next_epoch;
-        idle_belt.has_in_flight = false;
-        let qsagblt1_idle = encode_belt_fixed(&idle_belt)?;
-        debug_assert_eq!(qsagblt1_idle.len(), BELT_LATCH_IDLE_BYTES);
-        let wal_state = fixed_to_wal_state(&idle_belt);
-        state.wal.sync_persist(&wal_state).map_err(|e| {
+        let idle_belt = BeltLatchState::idle_at(state.belt.next_epoch);
+        let belt_idle = idle_belt.to_bytes();
+        debug_assert_eq!(belt_idle.len(), BELT_LATCH_IDLE_BYTES);
+        state.wal.sync_persist(&idle_belt).map_err(|e| {
             let msg = format!("FsBeltWal abandon sync_persist failed: {e:?}");
             state.poisoned = Some(msg.clone());
             ChannelVaultError::PersistFailed(msg)
         })?;
         state.belt = idle_belt;
-        Ok((qsagblt1_idle, state.wal.checkpoint()))
+        Ok((belt_idle, state.wal.checkpoint()))
     }
 
     pub(crate) fn release_tick(

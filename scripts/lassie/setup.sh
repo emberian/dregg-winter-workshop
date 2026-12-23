@@ -34,9 +34,7 @@ say "lean: $(cd dsig-v2/lean && lean --version 2>&1 | head -1)"
 
 # Generated artifacts, one family at a time so one family's missing tool (wasm, the Solana SBF
 # toolchain) does not stop the others. Each family's log is kept.
-# qsag/capfold only, not the qsag family: its two oracle jobs (qsag/pack256-oracle, qsag/external-oracle)
-# are declared at 4 GiB and grew past 700 GB on this box on 2026-12-17; nothing measured here reads them.
-for fam in dsig qsag/capfold panzk solift dregg consensus; do
+for fam in dsig panzk solift dregg consensus; do
   say "emit-all $fam ..."
   if scripts/emit-all -j 8 "$fam" >"$ROOT/logs/emit-${fam//\//-}.log" 2>&1; then say "emit-all $fam: ok"
   else say "emit-all $fam: FAILED jobs (logs/emit-$fam.log): $(grep -c -i 'fail' "$ROOT/logs/emit-${fam//\//-}.log") lines mention failure"; fi

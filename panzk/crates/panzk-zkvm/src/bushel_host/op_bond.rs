@@ -840,12 +840,12 @@ mod tests {
     /// An operator's `ML-DSA-44` receipt key.
     struct Signer {
         pk: Vec<u8>,
-        sk: qsag_cred::MlDsaSigningKey,
+        sk: dsig_mldsa::MlDsaSigningKey,
     }
 
     impl Signer {
         fn new(seed: u8) -> Self {
-            let (pk, sk) = qsag_cred::ml_dsa_keygen_from_seed(qsag_cred::MlDsaLevel::MlDsa44, &[seed; 32]);
+            let (pk, sk) = dsig_mldsa::ml_dsa_keygen_from_seed(dsig_mldsa::MlDsaLevel::MlDsa44, &[seed; 32]);
             Self { pk, sk }
         }
 
@@ -855,7 +855,7 @@ mod tests {
 
         fn attest(&self, receipt_digest: &[u8; 32]) -> PqAttestation {
             let kind = MldsaJobKind::StreamReceipt;
-            let sig = qsag_cred::ml_dsa_sign_deterministic(&self.sk, &kind.attest_message(receipt_digest), kind.ctx())
+            let sig = dsig_mldsa::ml_dsa_sign_deterministic(&self.sk, &kind.attest_message(receipt_digest), kind.ctx())
                 .unwrap();
             PqAttestation { pk: self.pk.clone().try_into().unwrap(), signature: sig.try_into().unwrap() }
         }

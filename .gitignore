@@ -959,13 +959,7 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/descriptors/pool5_poi_d6.slbc
 /panzk/crates/panzk-zkvm/descriptors/pool5_poi_d12.slbc
 /panzk/crates/panzk-zkvm/descriptors/pool5_joinsplit_d2.slbc
-/qsag/crates/qsag-cred/descriptors/cap_attenuation_d4.slbc
-/qsag/tests/kat_vectors.json
-/qsag/validation/tests/fixtures/lean_kat_snapshot.json
-/qsag/validation/tests/fixtures/lean_cross_kat.jsonl
-/qsag/validation/tests/fixtures/lean_external_oracle_vectors.json
-/qsag/validation/tests/fixtures/lean_pack256_limbs56.jsonl
-/qsag/crates/qsag-solana-sbf/artifacts/qsag_solana_sbf.so
+/panzk/crates/panzk-zkvm/descriptors/cap_attenuation_d4.slbc
 /dreggference/crates/weth-transfer-rs/artifacts/weth_transfer_lean.so
 /dreggference/crates/weth-transfer-rs/artifacts/weth_transfer_lean.so.stepbound
 /dreggference/crates/weth-transfer-rs/artifacts/weth_transfer_rs.so

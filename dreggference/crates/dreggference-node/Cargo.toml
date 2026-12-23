@@ -64,8 +64,7 @@ panzk-passkey = { workspace = true }
 panzk-passkey-wasm = { workspace = true }
 panzk-zktls = { workspace = true }
 panzk-zkvm = { workspace = true }
-qsag-core = { workspace = true }
-qsag-cred = { workspace = true }
+dsig-mldsa = { workspace = true }
 rand_core = { version = "0.6", features = ["getrandom"] }
 rayon = { workspace = true }
 serde = { version = "1.0", features = ["derive"] }
@@ -113,5 +112,4 @@ aikwua-telemetry = { path = "../../../aikwua/crates/aikwua-telemetry" }
 # The crate's own tests run the compiled programs in the in-process VM and drive the fault hooks.
 dreggference-node = { path = ".", features = ["litesvm-harness", "fault-injection"] }
 dsig-lattice-pcs = { workspace = true }
-qsag-accel = { workspace = true }
 p256 = { version = "0.13", features = ["ecdsa"] }

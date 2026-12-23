@@ -119,7 +119,7 @@ pub enum Request {
         signed_policy: Vec<u8>,
     },
     /// Operator: pin an owner custody root — a WebAuthn P-256 passkey credential and the
-    /// post-quantum `Baggy` key every root action must also be signed with — and the ceilings
+    /// ML-DSA-44 key every root action must also be signed with — and the ceilings
     /// tabs enrolled under it stay inside. Answers with its id, which commits to both keys.
     ChannelPasskeyPin {
         /// Uncompressed SEC1 P-256 point, base64.
@@ -133,12 +133,9 @@ pub enum Request {
         max_fee_per_prompt: u64,
         max_window_secs: u64,
         window_fee_cap: u64,
-        /// `Baggy` `pk_seed` of the root's post-quantum key.
-        #[serde(with = "crate::hexser")]
-        pq_pk_seed: [u8; 32],
-        /// `Baggy` `pk_root` of the root's post-quantum key.
-        #[serde(with = "crate::hexser")]
-        pq_pk_root: [u8; 32],
+        /// The root's ML-DSA-44 public key (`1,312` bytes), base64.
+        #[serde(with = "crate::b64")]
+        pq_pubkey: Vec<u8>,
     },
     /// Operator: enroll a `DRGTAB01` PayWord tab under a pinned custody root, or move it to a
     /// later epoch, on either a zero-knowledge `panzk-passkey` `DRGDEL02` bundle (+ 32-byte
@@ -183,7 +180,7 @@ pub enum Request {
         /// broker's pinned credential public key (ZK mode).
         #[serde(default, with = "crate::hexser_opt", skip_serializing_if = "Option::is_none")]
         commitment_blind: Option<[u8; 32]>,
-        /// Wire-encoded `Baggy` signature over the root post-quantum leg message, base64.
+        /// ML-DSA-44 signature over the root post-quantum leg message, base64.
         /// Required: an enrollment without it is refused.
         #[serde(default, with = "crate::b64_opt", skip_serializing_if = "Option::is_none")]
         pq_signature: Option<Vec<u8>>,

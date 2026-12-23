@@ -44,16 +44,8 @@ class SubrepoSpec:
     description: str
 
 
-# Topological order from roots (`qsag`, `dsig-v2`) to leaves (`dreggference`).
+# Topological order from roots (`dsig-v2`) to leaves (`dreggference`).
 SUBREPOS: tuple[SubrepoSpec, ...] = (
-    SubrepoSpec(
-        name="qsag",
-        upstream_repo=f"{GITHUB_ORG}/qsag.git",
-        upstream_branch="main",
-        deps=(),
-        kind="rust",
-        description="Zero-dependency no_std post-quantum threshold hash signatures, Hem WHIR aggregation, and Solana SBF treasury",
-    ),
     SubrepoSpec(
         name="dsig-v2",
         upstream_repo=f"{GITHUB_ORG}/dsig-v2.git",

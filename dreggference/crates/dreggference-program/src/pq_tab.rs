@@ -733,7 +733,7 @@ fn validate_open_anon_pool_tab(
     let nullifier_account = &accounts[pool::NULLIFIER];
     let nullifier_spent =
         nullifier_account.data_len() != 0 || !nullifier_account.owned_by(&pinocchio_system::ID);
-    let (pool_id, qsag_vault) = {
+    let pool_id = {
         let pool_data = accounts[pool::POOL].try_borrow()?;
         let state = AnonPoolState::load(&*pool_data).ok_or(err(DreggError::InvalidAccountData))?;
         check_bump(
@@ -748,7 +748,7 @@ fn validate_open_anon_pool_tab(
         state
             .verify_open_claim(&claim, nullifier_spent)
             .map_err(|e| err(DreggError::from(e)))?;
-        (*state.pool_id(), *state.qsag_vault())
+        *state.pool_id()
     };
     let (vault_liability, gate) =
         read_pool_vault(&accounts[pool::VAULT], program, &pool_id, |vault| {
@@ -787,7 +787,6 @@ fn validate_open_anon_pool_tab(
     let refund_to = |index: usize| accounts[index].address().as_array() == &args.refund_owner;
     if args.refund_owner == [0u8; 32]
         || args.refund_owner == worker
-        || (qsag_vault != [0u8; 32] && args.refund_owner == qsag_vault)
         || refund_to(pool::POOL)
         || refund_to(pool::VAULT)
         || refund_to(pool::NULLIFIER)
@@ -887,7 +886,7 @@ fn finalize_open_anon_pool_tab(
 
 /// Open an unlinkable SOL `DRGTAB01` escrow directly from a `DRGPOOL4` anonymous pool vault,
 /// creating the `[b"poolnull", pool_id, nullifier]` [`PoolNullifierRecord`] PDA and funding the
-/// escrow with `pool.denomination` lamports (zero link between depositor / `qsag` vault and the
+/// escrow with `pool.denomination` lamports (zero link between the depositor and the
 /// escrow). The escrow's committed payer is `refund_owner`.
 ///
 /// The open is authorized by a verified zero-knowledge pool-spend proof and by nothing else
@@ -946,16 +945,12 @@ mod tests {
     use dreggference_wire::ed448_slash::OperatorNodeIdentity;
     use dreggference_wire::tab_escrow::PoolTabTerms;
     use dreggference_wire::anon_pool::{
-        encode_qsag_spend_atomic_1tx,
         redelegation_ticket_nonce, spend_ticket_nonce, InitAnonPoolArgs, PoolOpenClaim,
-        PoolVaultState, ANON_POOL_STATE_LEN, QSAG_CAT1_SIG_BYTES,
-        QSAG_CAT1_SPEND_IX_BYTES, QSAG_EV80_SIG_BYTES, QSAG_EV80_SPEND_IX_BYTES,
-        QSAG_PROFILE_CAT1_1TX, QSAG_PROFILE_EV80_1TX, QSAG_VAULT_BYTES, QSAG_VAULT_MAGIC,
-        QSAG_VAULT_PROFILE_OFFSET, SEED_ANON_POOL, SEED_ANON_POOL_VAULT,
+        PoolVaultState, ANON_POOL_STATE_LEN, SEED_ANON_POOL, SEED_ANON_POOL_VAULT,
     };
     use dreggference_wire::protocol::{
         seeds as proto_seeds, ModelRecord, OperatorBond, DEFAULT_SLASH_BPS, DEFAULT_TREASURY_BPS,
-        INSTRUCTIONS_SYSVAR_ID, MIN_UNBOND_SLOTS,
+        MIN_UNBOND_SLOTS,
     };
     use pinocchio::account::{RuntimeAccount, NOT_BORROWED};
 
@@ -1017,51 +1012,16 @@ mod tests {
         }
     }
 
-    /// Serialize a genuine Solana `Sysvar1nstructions` buffer matching Agave / `pinocchio::sysvars::instructions`.
-    fn build_instructions_sysvar(
-        ixs: &[(Address, &[(Address, bool, bool)], &[u8])],
-        current_index: u16,
-    ) -> Vec<u8> {
-        let count = ixs.len();
-        let mut buf = Vec::new();
-        buf.extend_from_slice(&(count as u16).to_le_bytes());
-        let offsets_pos = buf.len();
-        buf.resize(offsets_pos + count * 2, 0);
-        for (i, (prog_id, metas, data)) in ixs.iter().enumerate() {
-            let off = buf.len() as u16;
-            buf[offsets_pos + i * 2..offsets_pos + (i + 1) * 2].copy_from_slice(&off.to_le_bytes());
-            buf.extend_from_slice(&(metas.len() as u16).to_le_bytes());
-            for (key, is_signer, is_writable) in *metas {
-                let mut flags = 0u8;
-                if *is_signer {
-                    flags |= 1;
-                }
-                if *is_writable {
-                    flags |= 2;
-                }
-                buf.push(flags);
-                buf.extend_from_slice(key.as_ref());
-            }
-            buf.extend_from_slice(prog_id.as_ref());
-            buf.extend_from_slice(&(data.len() as u16).to_le_bytes());
-            buf.extend_from_slice(data);
-        }
-        buf.extend_from_slice(&current_index.to_le_bytes());
-        buf
-    }
-
     #[test]
-    fn anon_pool_onchain_lifecycle_qsag_1tx_and_all_fail_closed_rejections() {
+    fn anon_pool_onchain_lifecycle_and_all_fail_closed_rejections() {
         let program_id = Address::new_from_array([0xA1; 32]);
         let court_id = Address::new_from_array([0xC2; 32]);
-        let qsag_program_id = Address::new_from_array([0xB3; 32]);
         let dregg_mint = Address::new_from_array([0xD4; 32]);
         let authority = Address::new_from_array([0x11; 32]);
         let gate = PoolSpendGate { verifier_program: [0xE7; 32], spend_vk_digest: [0x5C; 32] };
         let zk_verifier = Address::new_from_array(gate.verifier_program);
         let relayer = Address::new_from_array([0x33; 32]);
         let worker = Address::new_from_array([0x44; 32]);
-        let qsag_vault_addr = Address::new_from_array([0x55; 32]);
         let pool_id = [0x77u8; 32];
         let denomination = 100_000_000u64;
         let vault_rent_min = 2_000_000u64;
@@ -1154,8 +1114,6 @@ mod tests {
             pool_id,
             payment_mint: NATIVE_SOL_MINT,
             denomination,
-            qsag_vault: *qsag_vault_addr.as_array(),
-            qsag_program: *qsag_program_id.as_array(),
             depth,
             gate,
         };
@@ -1201,61 +1159,7 @@ mod tests {
             Ok(0)
         );
 
-        // 3. Deposit leaf 0 via verified `qsag` `SPEND_ATOMIC_1TX` (`Ev80-1TX`, 877 B) co-execution!
-        let mut qsag_vault_data = vec![0u8; QSAG_VAULT_BYTES];
-        qsag_vault_data[..8].copy_from_slice(&QSAG_VAULT_MAGIC);
-        qsag_vault_data[QSAG_VAULT_PROFILE_OFFSET] = QSAG_PROFILE_EV80_1TX;
-        let mut qsag_vault_buf = HostAccountBuf::new(
-            qsag_vault_addr,
-            qsag_program_id,
-            500_000_000,
-            &qsag_vault_data,
-            false,
-            false,
-            false,
-        );
-        let mut qsag_prog_buf =
-            HostAccountBuf::new(qsag_program_id, Address::new_from_array([0xFF; 32]), 1, &[], false, false, true);
-
-        let mut ev80_sig = [0x4Au8; QSAG_EV80_SIG_BYTES];
-        ev80_sig[..4].copy_from_slice(&7u32.to_le_bytes());
-        let mut spend_ix_data = [0u8; QSAG_EV80_SPEND_IX_BYTES];
-        let n = encode_qsag_spend_atomic_1tx(
-            QSAG_PROFILE_EV80_1TX,
-            &pool_id,
-            &[0x91u8; 32],
-            denomination,
-            &ev80_sig,
-            &mut spend_ix_data,
-        )
-        .unwrap();
-        assert_eq!(n, 941);
-
-        let sysvar_bytes = build_instructions_sysvar(
-            &[
-                (
-                    qsag_program_id,
-                    &[
-                    (qsag_vault_addr, false, true),
-                    (pool_vault_pda, false, true),
-                    (Address::new_from_array(INSTRUCTIONS_SYSVAR_ID), false, false),
-                ],
-                    &spend_ix_data,
-                ),
-                (program_id, &[], &[18]),
-            ],
-            1,
-        );
-        let mut sysvar_buf = HostAccountBuf::new(
-            Address::new_from_array(INSTRUCTIONS_SYSVAR_ID),
-            Address::new_from_array([0xFE; 32]),
-            1,
-            &sysvar_bytes,
-            false,
-            false,
-            false,
-        );
-
+        // 3. Deposit leaf 0.
         let hdr = crate::processor::load_anon_pool_header(&pool_buf.view(), &program_id).unwrap();
         let vault = crate::processor::live_pool_vault_liability(
             &pool_vault_buf.view(),
@@ -1263,64 +1167,6 @@ mod tests {
             &pool_id,
         )
         .unwrap();
-        crate::processor::verify_qsag_spend_atomic_1tx_ix(
-            &hdr,
-            &[0x91u8; 32],
-            &pool_vault_pda,
-            &qsag_vault_buf.view(),
-            &qsag_prog_buf.view(),
-            &sysvar_buf.view(),
-            &program_id,
-        )
-        .unwrap();
-        // The legacy two-account spend has no instructions sysvar and must no longer satisfy the
-        // deposit's backward half of the atomicity check.
-        let legacy_sysvar = build_instructions_sysvar(
-            &[
-                (
-                    qsag_program_id,
-                    &[(qsag_vault_addr, false, true), (pool_vault_pda, false, true)],
-                    &spend_ix_data,
-                ),
-                (program_id, &[], &[18]),
-            ],
-            1,
-        );
-        let mut legacy_buf = HostAccountBuf::new(
-            Address::new_from_array(INSTRUCTIONS_SYSVAR_ID),
-            Address::new_from_array([0xFE; 32]),
-            1,
-            &legacy_sysvar,
-            false,
-            false,
-            false,
-        );
-        assert_eq!(
-            crate::processor::verify_qsag_spend_atomic_1tx_ix(
-                &hdr,
-                &[0x91u8; 32],
-                &pool_vault_pda,
-                &qsag_vault_buf.view(),
-                &qsag_prog_buf.view(),
-                &legacy_buf.view(),
-                &program_id,
-            ),
-            Err(err(DreggError::AnonPoolInvalidFunding))
-        );
-        // The same funding instruction next to a deposit of another leaf funds nothing.
-        assert_eq!(
-            crate::processor::verify_qsag_spend_atomic_1tx_ix(
-                &hdr,
-                &[0x92u8; 32],
-                &pool_vault_pda,
-                &qsag_vault_buf.view(),
-                &qsag_prog_buf.view(),
-                &sysvar_buf.view(),
-                &program_id,
-            ),
-            Err(err(DreggError::AnonPoolInvalidFunding))
-        );
-
         // Trying to commit deposit BEFORE pool_vault actually receives lamports MUST FAIL CLOSED!
         let leaf_0 = [0x91u8; 32];
         assert_eq!(
@@ -1335,7 +1181,7 @@ mod tests {
             Err(err(DreggError::AnonPoolInsufficientVaultFunds))
         );
 
-        // Credit pool_vault with exact denomination (as qsag SPEND_ATOMIC_1TX does) -> deposit succeeds!
+        // Credit pool_vault with exact denomination (as the depositor transfer does) -> deposit succeeds!
         pool_vault_buf.set_lamports(vault_rent_min + denomination);
         crate::processor::commit_deposit_anon_pool_leaf(
             &mut pool_buf.view(),
@@ -1348,107 +1194,6 @@ mod tests {
         .unwrap();
         let root_after_0 = AnonPoolState::load(pool_buf.data()).unwrap().current_root();
         assert_ne!(root_after_0, empty_root);
-
-        // Non-adjacent `SPEND_ATOMIC_1TX` (ix 2 trying to reuse ix 0) MUST FAIL CLOSED!
-        let non_adj_sysvar = build_instructions_sysvar(
-            &[
-                (
-                    qsag_program_id,
-                    &[
-                    (qsag_vault_addr, false, true),
-                    (pool_vault_pda, false, true),
-                    (Address::new_from_array(INSTRUCTIONS_SYSVAR_ID), false, false),
-                ],
-                    &spend_ix_data,
-                ),
-                (program_id, &[], &[18]),
-                (program_id, &[], &[18]),
-            ],
-            2,
-        );
-        let mut non_adj_buf = HostAccountBuf::new(
-            Address::new_from_array(INSTRUCTIONS_SYSVAR_ID),
-            Address::new_from_array([0xFE; 32]),
-            1,
-            &non_adj_sysvar,
-            false,
-            false,
-            false,
-        );
-        assert_eq!(
-            crate::processor::verify_qsag_spend_atomic_1tx_ix(
-                &hdr,
-                &[0x91u8; 32],
-                &pool_vault_pda,
-                &qsag_vault_buf.view(),
-                &qsag_prog_buf.view(),
-                &non_adj_buf.view(),
-                &program_id,
-            ),
-            Err(err(DreggError::AnonPoolInvalidFunding))
-        );
-
-        // Cat1-1TX (705 B) with wrong amount MUST FAIL with AnonPoolDenominationMismatch!
-        let mut cat1_vault_data = vec![0u8; QSAG_VAULT_BYTES];
-        cat1_vault_data[..8].copy_from_slice(&QSAG_VAULT_MAGIC);
-        cat1_vault_data[QSAG_VAULT_PROFILE_OFFSET] = QSAG_PROFILE_CAT1_1TX;
-        let mut cat1_vault_buf = HostAccountBuf::new(
-            qsag_vault_addr,
-            qsag_program_id,
-            500_000_000,
-            &cat1_vault_data,
-            false,
-            false,
-            false,
-        );
-        let mut cat1_sig = [0x5Bu8; QSAG_CAT1_SIG_BYTES];
-        cat1_sig[..4].copy_from_slice(&8u32.to_le_bytes());
-        let mut bad_amt_ix = [0u8; QSAG_CAT1_SPEND_IX_BYTES];
-        encode_qsag_spend_atomic_1tx(
-            QSAG_PROFILE_CAT1_1TX,
-            &pool_id,
-            &[0x91u8; 32],
-            denomination - 1,
-            &cat1_sig,
-            &mut bad_amt_ix,
-        )
-        .unwrap();
-        let bad_amt_sysvar = build_instructions_sysvar(
-            &[
-                (
-                    qsag_program_id,
-                    &[
-                    (qsag_vault_addr, false, true),
-                    (pool_vault_pda, false, true),
-                    (Address::new_from_array(INSTRUCTIONS_SYSVAR_ID), false, false),
-                ],
-                    &bad_amt_ix,
-                ),
-                (program_id, &[], &[18]),
-            ],
-            1,
-        );
-        let mut bad_amt_buf = HostAccountBuf::new(
-            Address::new_from_array(INSTRUCTIONS_SYSVAR_ID),
-            Address::new_from_array([0xFE; 32]),
-            1,
-            &bad_amt_sysvar,
-            false,
-            false,
-            false,
-        );
-        assert_eq!(
-            crate::processor::verify_qsag_spend_atomic_1tx_ix(
-                &hdr,
-                &[0x91u8; 32],
-                &pool_vault_pda,
-                &cat1_vault_buf.view(),
-                &qsag_prog_buf.view(),
-                &bad_amt_buf.view(),
-                &program_id,
-            ),
-            Err(err(DreggError::AnonPoolDenominationMismatch))
-        );
 
         // 4. OPEN_ANON_POOL_TAB: verify honest open, double-spend rejection, D-1 rejection,
         //    unknown root rejection, redelegation nonce rejection, and term substitution!
@@ -1809,7 +1554,7 @@ mod tests {
         );
 
         // The escrow holds exactly the denomination, pays the bonded worker, refunds
-        // `refund_owner`, and carries zero depositor / qsag link.
+        // `refund_owner`, and carries zero depositor link.
         assert_eq!(tab_alloc_buf.lamports(), 3_000_000 + denomination);
         assert_eq!(pool_vault_buf.lamports(), vault_rent_min);
         let opened = TabEscrow::unpack(tab_alloc_buf.data()).unwrap();

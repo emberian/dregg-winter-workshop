@@ -8,7 +8,7 @@ constructions. Its closing experiment is an acceptance plan.
 
 # What is in this tree: look before you build
 
-This repository holds about 1.7 million lines of Lean in twenty Lake projects and 112 Rust crates, and
+This repository holds about 1.2 million lines of Lean in seventeen Lake projects and about 100 Rust crates, and
 its relatives hold more (`~/dev/obend` 0.65M lines, `~/dev/minidregg` 0.73M, `~/dev/trjitt` 0.2M,
 `~/dev/breadstuffs`). Several times a lane, and once the coordinating session, rebuilt something that
 was already here because nobody had listed the tree. Before you design or build, run
@@ -37,11 +37,14 @@ The table is a map by directory, from those headers. It is not a status report.
 | `dreggference/lean/Dreggference/Evm` (350) | The EVM lifter (`Sym*`, `Seg*`, `SegCost`, `LowerExpr`, `CompileSound*`), block and trie state, transactions, verifiers written in the EVM DSL |
 | `dreggference/lean/Dreggference` (rest) | Ethereum light-client finality, the row service, courts and disputes, vault and interchain conservation, naming |
 | `solana-lift/lean`, `rvlift/lean`, `rvlift/sail-bridge` | The sBPF lifter and its refinement to `Svm`; the RISC-V lifter, plans and the Sail bridge |
-| `qsag/lean/Qsag/Machine` (51 files) | Real hardware as Lean: decoded x86-64 and AArch64 semantics with leakage traces (`IsaCt`, `X86Step`, `Arm64Step`), constant-time verifiers, ELF and `.rlib` parsers, compiled machine-code bytes proved equivalent to specs (`ElfFunctionalEquiv/*`: Keccak, GFNI, carry-less multiply), cut-point translation validation (`SydTv`), binary SPIR-V compute semantics with data-race freedom and the shipped GPU kernels proved against field specs (`SpirvSimt`, `SpirvPoseidon2FullEquiv`, `SpirvNttFixture`) |
-| `qsag/lean` (rest; 390 files, 0.48M lines in all), `qsag/aeneas` | Custody: WHIR schedules and multi-round Fiat-Shamir in the QROM, hash-signature and threshold protocols, a UC execution engine, coding theory, ideal functionalities and end-to-end compositions; `Tactic/CathedralKit` (GPaco, polynomial (co)algebra proof repair, `#assert_no_scar`); Rust extracted by Aeneas with proofs |
 | `hfhss/lean` (237) | Homomorphic secret sharing and threshold computation: soundness, erasure, concrete security |
 | `consensus`, `activities`, `aikwua/lean`, `dragons-breath/lean`, `veil`, `docs/Coordination` | Recovery and dispatch compilers; finite activities; telemetry attestation; coded inference; the operatorless agent model (`CommonsMind`); coordination and clearing |
 | `docs/foundations/survey` | A survey (2026-12-10/11) of obend, breadstuffs, minidregg and this tree against one frame: `FRAME.md`, `SYNTHESIS.md` and a report per repository |
+
+The custody library `qsag` (threshold hash signatures, WHIR aggregation, constant-time and machine-code
+proofs) left this tree on 2026-12-22. An older copy is `~/dev/qsag`; the last one here is
+`git show 4ca030912:qsag/...`. Its single-signer ML-DSA is `dsig-v2/crates/dsig-mldsa`, its capability
+fold and tabs are `panzk_zkvm::{cap_fold, tab}`, and its release latch is `identity/crates/dregg-belt`.
 
 Relatives worth knowing before designing here: obend's `Judge` and `Format` (a registered certificate
 checker with its meaning, refuting clauses, a planted refusal and a trust base), `Slot` and `Intention`

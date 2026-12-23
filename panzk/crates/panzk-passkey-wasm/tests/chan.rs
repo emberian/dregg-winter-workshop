@@ -893,10 +893,10 @@ fn unlinkable_drgdel02_bundles_verify_share_zero_commitment_bytes_and_reject_tam
 }
 
 #[test]
-fn belt_latch_qsagblt1_and_chan_nym_2of3_quorum_block_rollback_and_preserve_idempotent_nonce() {
+fn belt_latch_belt_and_chan_nym_2of3_quorum_block_rollback_and_preserve_idempotent_nonce() {
     use panzk_passkey_wasm::chan::{
         BELT_SEALED_IDLE_LEN, BELT_SEALED_LATCHED_LEN, BELT_WAL_ENVELOPE_MAGIC,
-        BeltLatchFixedState, QuorumEnclaveKey, QuorumFloorAttestation, TeeVendor,
+        BeltLatchState, QuorumEnclaveKey, QuorumFloorAttestation, TeeVendor,
         quorum_commit_message, quorum_floor_message, verify_quorum_commit, verify_quorum_floor,
     };
     use panzk_passkey_wasm::{
@@ -993,10 +993,9 @@ fn belt_latch_qsagblt1_and_chan_nym_2of3_quorum_block_rollback_and_preserve_idem
     assert_eq!(idle0.len(), BELT_SEALED_IDLE_LEN);
     assert_eq!(&idle0[..8], BELT_WAL_ENVELOPE_MAGIC);
     // Raw unkeyed 49 B QSAGBLT1 bytes MUST be rejected by restore_belt_state (A-P0-2 / B-P1-6)!
-    let mut raw_unkeyed = [0u8; 256];
-    let raw_len = BeltLatchFixedState::new_empty().encode_into(&mut raw_unkeyed).unwrap();
+    let raw_unkeyed = BeltLatchState::new_empty().to_bytes();
     assert!(
-        sess.restore_belt_state(&channel_pda, &raw_unkeyed[..raw_len]).is_err(),
+        sess.restore_belt_state(&channel_pda, &raw_unkeyed).is_err(),
         "raw unkeyed QSAGBLT1 must never be trusted from IndexedDB"
     );
     // Cross-channel DRGBLT2 swap MUST fail!
@@ -1118,11 +1117,11 @@ fn belt_latch_qsagblt1_and_chan_nym_2of3_quorum_block_rollback_and_preserve_idem
         .unwrap();
     assert!(!attempt.was_idempotent_retry);
     assert_eq!(attempt.floor_quorum, 5);
-    assert_eq!(attempt.qsagblt1_latched.len(), BELT_SEALED_LATCHED_LEN);
-    assert_eq!(&attempt.qsagblt1_latched[..8], BELT_WAL_ENVELOPE_MAGIC);
+    assert_eq!(attempt.belt_latched.len(), BELT_SEALED_LATCHED_LEN);
+    assert_eq!(&attempt.belt_latched[..8], BELT_WAL_ENVELOPE_MAGIC);
     // retry_salt is encrypted inside DRGBLT2, never leaked in cleartext!
     assert!(
-        !attempt.qsagblt1_latched.windows(32).any(|w| w == attempt.retry_salt),
+        !attempt.belt_latched.windows(32).any(|w| w == attempt.retry_salt),
         "retry_salt must not appear in cleartext inside DRGBLT2"
     );
     // Context-bound nonce (A-P0-2): reusing exact same retry_salt for epoch 7 or channel 2 yields a different nonce!
@@ -1149,7 +1148,7 @@ fn belt_latch_qsagblt1_and_chan_nym_2of3_quorum_block_rollback_and_preserve_idem
     let mut unsynced = Session::restore_at_least(&prf, 1, &pk_chan, &wrapped, anchor).unwrap();
     unsynced.pin_quorum_enclaves(trusted.to_vec()).unwrap();
     assert!(unsynced.is_awaiting_anchor_sync());
-    unsynced.restore_belt_state(&channel_pda, &attempt.qsagblt1_latched).unwrap();
+    unsynced.restore_belt_state(&channel_pda, &attempt.belt_latched).unwrap();
     let un_floor_nonce = unsynced.mint_floor_challenge(&channel_pda, [0x05; 32]).unwrap();
     let un_floor_quotes = [
         sign_floor(&sk_tdx, TeeVendor::IntelTdx, nym, 5, [0x55; 32], un_floor_nonce),
@@ -1184,7 +1183,7 @@ fn belt_latch_qsagblt1_and_chan_nym_2of3_quorum_block_rollback_and_preserve_idem
     //     - Restoring latched record into idle session at equal next_epoch=7 (`false -> true`) MUST FAIL!
     assert!(
         unsynced
-            .restore_belt_state(&channel_pda, &attempt.qsagblt1_latched)
+            .restore_belt_state(&channel_pda, &attempt.belt_latched)
             .unwrap_err()
             .contains("false -> true")
     );
@@ -1199,7 +1198,7 @@ fn belt_latch_qsagblt1_and_chan_nym_2of3_quorum_block_rollback_and_preserve_idem
     //     idempotent retry at epoch 6 MUST be rejected cleanly, and `sync_superseded_belt` advances to idle!
     let mut sup_sess = Session::restore_genesis(&prf, 1, &pk_chan, &wrapped).unwrap();
     sup_sess.pin_quorum_enclaves(trusted.to_vec()).unwrap();
-    sup_sess.restore_belt_state(&channel_pda, &attempt.qsagblt1_latched).unwrap();
+    sup_sess.restore_belt_state(&channel_pda, &attempt.belt_latched).unwrap();
     let sup_nonce = sup_sess.mint_floor_challenge(&channel_pda, [0x07; 32]).unwrap();
     let sup_quotes = [
         sign_floor(&sk_tdx, TeeVendor::IntelTdx, nym, 7, [0x77; 32], sup_nonce),
@@ -1225,10 +1224,10 @@ fn belt_latch_qsagblt1_and_chan_nym_2of3_quorum_block_rollback_and_preserve_idem
     // Simulate browser tab crash & reload: restore session and persisted 193 B DRGBLT2 from IndexedDB!
     let mut crashed = Session::restore_genesis(&prf, 1, &pk_chan, &wrapped).unwrap();
     crashed.pin_quorum_enclaves(trusted.to_vec()).unwrap();
-    let mut tampered = attempt.qsagblt1_latched.clone();
+    let mut tampered = attempt.belt_latched.clone();
     tampered[60] ^= 1;
     assert!(crashed.restore_belt_state(&channel_pda, &tampered).is_err(), "tampered DRGBLT2 AEAD must fail");
-    crashed.restore_belt_state(&channel_pda, &attempt.qsagblt1_latched).unwrap();
+    crashed.restore_belt_state(&channel_pda, &attempt.belt_latched).unwrap();
 
     // Conflicting equivocating retry at epoch 6 (different mmr_root) MUST FAIL!
     let cr_nonce_eq = crashed.mint_floor_challenge(&channel_pda, [0x09; 32]).unwrap();

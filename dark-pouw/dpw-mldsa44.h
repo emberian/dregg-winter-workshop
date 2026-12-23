@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // FIPS 204 ML-DSA-44: key generation from a 32-byte seed, deterministic signing (rnd = 0^32) and verification of
 // pure messages with a context string (M' = 0 || |ctx| || ctx || M). Self-contained over dark-pouw's
-// Keccak-f[1600]; byte-for-byte equal to qsag-cred's fips204_ntt and to the NIST ACVP vectors in
+// Keccak-f[1600]; byte-for-byte equal to dsig-mldsa and to the NIST ACVP vectors in
 // qa/mldsa44-kat.txt (llama-dark-pouw-test-mldsa44).
 #pragma once
 

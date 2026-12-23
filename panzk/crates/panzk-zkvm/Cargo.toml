@@ -34,6 +34,7 @@ required-features = ["devnet"]
 [dependencies]
 dsig-field = { workspace = true, features = ["std"] }
 dsig-binfield = { workspace = true }
+dsig-mldsa = { workspace = true }
 dsig-calltree = { workspace = true, optional = true }
 dsig-keccak-gkr = { workspace = true }
 dsig-realcrypto = { workspace = true }
@@ -52,7 +53,6 @@ dreggference-qwen-verify = { workspace = true, optional = true }
 # The association prover for the Solana verifier (`pool5_joinsplit_poi::prove_pool5_association_sbf`).
 dsig-solana-wire = { path = "../../../dsig-v2/crates/dsig-solana-wire", default-features = false, features = ["std"], optional = true }
 panzk-zktls = { path = "../panzk-zktls", optional = true }
-qsag-cred = { path = "../../../qsag/crates/qsag-cred", features = ["cap-fold"], optional = true }
 # One receipt per Solana slot (`solana_slot`): the BLS and Ed25519 receivers, and blst's hash to G2
 # for the receiver's own H.
 dsig-sidecar = { workspace = true, optional = true }
@@ -96,7 +96,6 @@ dsig-slab = { workspace = true, features = ["test-tamper"] }
 # notary's real certificate policy.
 panzk-zktls = { path = "../panzk-zktls", features = ["test-fixtures"] }
 dregg-id = { path = "../../../identity/crates/dregg-id" }
-qsag-cred = { path = "../../../qsag/crates/qsag-cred" }
 # A post-quantum wallet's device keys and signatures (solana_squared_pq_wallet), checked by `dsig-realcrypto`.
 ml-dsa = { version = "0.1.1", default-features = false, features = ["alloc"] }
 # The L1 vault in an SVM, and the ELF loader of the deployed programs (solana_squared_e2e).
@@ -140,8 +139,8 @@ full = [
     "dep:pqtr-sched",
     "dep:pqtr-core",
 ]
-# `bushel_cap_fold`: zero-knowledge folded capability presentations as `BushelHost` call authority.
-cap-fold = ["full", "dep:qsag-cred"]
+# `cap_fold`, `tab` and `bushel_cap_fold`: zero-knowledge folded capability presentations as `BushelHost` call authority.
+cap-fold = ["full"]
 # The `solana_squared` program: the L1 vault in LiteSVM beside the engine.
 devnet = [
     "full",

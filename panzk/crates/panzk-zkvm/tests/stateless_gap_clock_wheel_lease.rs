@@ -30,7 +30,7 @@ use panzk_zkvm::uniform_blind_vc::{
     UNIFORM_CRED_DEPTH, UniformBlindVcCircuit, UniformBlindVcError, UniformBlindVcWitness,
     UniformBusLink, UniformCapRecord, UniformCapRegistry, issuer_pk_digest, vc_attr_leaf,
 };
-use qsag_cred::tab::TabSigner;
+use panzk_zkvm::tab::TabSigner;
 
 #[test]
 fn stateless_gap_accumulator_concurrent_split_fast_forward_wraparound_and_sharding() {

@@ -16,7 +16,7 @@ use dreggference_wire::pq_receipt::{
     fraud_stmt_digest, fraud_stmt_digest_in, MldsaJobKind, PqAttestation,
 };
 use dreggference_wire::receipt::{sha256, DeploymentDomain};
-use qsag_cred::{ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic, MlDsaLevel, MlDsaSigningKey};
+use dsig_mldsa::{ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic, MlDsaLevel, MlDsaSigningKey};
 
 pub struct ReceiptPqKey {
     pk: [u8; MLDSA44_PK_LEN],
@@ -149,7 +149,7 @@ mod tests {
         // `derive` line of `dark-pouw/qa/mldsa44-kat.txt`: Ed448 seed 00..38.
         let seed: [u8; 57] = core::array::from_fn(|i| i as u8);
         let key = ReceiptPqKey::from_ed448(&Ed448SigningKey::from_seed(seed));
-        let mut x = qsag_accel::keccak::Shake256::new();
+        let mut x = dsig_mldsa::keccak::Shake256::new();
         x.absorb(key.pk());
         x.finalize(0x1f);
         let mut h = [0u8; 32];

@@ -3511,7 +3511,7 @@ mod tests {
         DEFAULT_MAX_EPOCH_LEAD, FS_PREAUTH_TAG_LEN, SURB_ENVELOPE_LEN,
     };
     use dregg_id::ed448::Ed448SigningKey;
-    use qsag_cred::{ml_dsa_keygen_from_seed, MlDsaLevel};
+    use dsig_mldsa::{ml_dsa_keygen_from_seed, MlDsaLevel};
     use std::sync::Barrier;
 
     /// The middle relay's substitute replies toward `R_1` must be indistinguishable to `R_1` from

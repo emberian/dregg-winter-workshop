@@ -240,7 +240,6 @@ pub enum DreggError {
     AnonPoolUnknownRoot = 29,
     NullifierAlreadySpent = 30,
     AnonPoolDenominationMismatch = 31,
-    AnonPoolInvalidFunding = 32,
     AnonPoolInsufficientVaultFunds = 33,
     /// The pool vault's verifier program or spend verifying-key digest is zero.
     AnonPoolInvalidSpendGate = 34,
@@ -482,7 +481,6 @@ impl From<crate::anon_pool::AnonPoolError> for DreggError {
             AnonPoolError::ZeroPoolId
             | AnonPoolError::InvalidDepth
             | AnonPoolError::InvalidDenomination
-            | AnonPoolError::UnpinnedQsagProgram
             | AnonPoolError::ZeroNullifier
             | AnonPoolError::ZeroChanNym
             | AnonPoolError::ZeroChannelPda => Self::AnonPoolInvalidConfig,

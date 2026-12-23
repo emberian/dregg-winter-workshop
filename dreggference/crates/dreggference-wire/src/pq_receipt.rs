@@ -30,7 +30,7 @@ use crate::receipt::{
 #[cfg(feature = "pq-sign")]
 use crate::mldsa44::{derive_mldsa44_seed, WORKER_MLDSA44_SEED_DOMAIN};
 #[cfg(feature = "pq-sign")]
-use qsag_cred::{ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic, MlDsaLevel, MlDsaSigningKey};
+use dsig_mldsa::{ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic, MlDsaLevel, MlDsaSigningKey};
 
 /// `ML-DSA-44` context string of the stream-receipt attestation.
 pub const STREAM_RECEIPT_MLDSA44_CTX: &[u8] = b"dreggference/stream-receipt";

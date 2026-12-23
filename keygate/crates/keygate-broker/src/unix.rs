@@ -457,8 +457,7 @@ async fn channel_request(
             max_fee_per_prompt,
             max_window_secs,
             window_fee_cap,
-            pq_pk_seed,
-            pq_pk_root,
+            pq_pubkey,
         } => {
             operator?;
             let credential_pubkey: [u8; 65] = credential_pubkey.try_into().map_err(|_| {
@@ -477,10 +476,11 @@ async fn channel_request(
                     window_fee_cap,
                 },
                 root_custody: keygate_solana_policy::RequireConjunctivePqSignature {
-                    pq_key: qsag_core::baggy::BaggyPublicKey {
-                        pk_seed: pq_pk_seed,
-                        pk_root: pq_pk_root,
-                    },
+                    pq_key: pq_pubkey.try_into().map_err(|_| {
+                        crate::channel_vault::ChannelVaultError::InvalidPasskeyPin(
+                            "pq_pubkey must be an ML-DSA-44 public key (1312 bytes)",
+                        )
+                    })?,
                 },
             };
             let passkey_id = broker.disk(move |b| b.pin_channel_passkey(pin, caller)).await?;

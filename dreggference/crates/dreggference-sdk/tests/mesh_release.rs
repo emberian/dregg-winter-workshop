@@ -34,9 +34,9 @@ use panzk_zkvm::{
     prefix_umem::{BitPrefix, RegionScope},
     spined::{decode_signed_call, encode_signed_call, Mldsa44Keyring, MLDSA44_AUTH_CONTEXT},
 };
-use qsag_cred::cap_fold::{CapChain, CapFoldCircuit, CapPresentation, CapRecord, CapRegistry};
-use qsag_cred::tab::{PqVerifierKey, TabSigner};
-use qsag_cred::{ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic, MlDsaLevel, MlDsaSigningKey};
+use panzk_zkvm::cap_fold::{CapChain, CapFoldCircuit, CapPresentation, CapRecord, CapRegistry};
+use panzk_zkvm::tab::{PqVerifierKey, TabSigner};
+use dsig_mldsa::{ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic, MlDsaLevel, MlDsaSigningKey};
 
 const TAB_BUSHEL: u64 = 71;
 const TAB_INSTANCE: u64 = 42;

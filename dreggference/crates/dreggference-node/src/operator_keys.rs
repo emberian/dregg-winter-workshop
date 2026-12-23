@@ -228,8 +228,8 @@ mod tests {
         assert_eq!(k1.mldsa44_pk_hash(), from_ed448.pk_hash());
         assert_ne!(k1.mldsa44_pk_hash(), [0u8; 32]);
 
-        // 5. Cross-check SHAKE256 output against qsag_accel::keccak::Shake256 reference.
-        let mut ref_xof = qsag_accel::keccak::Shake256::new();
+        // 5. Cross-check SHAKE256 output against dsig_mldsa::keccak::Shake256 reference.
+        let mut ref_xof = dsig_mldsa::keccak::Shake256::new();
         ref_xof.absorb(OPERATOR_ED448_SEED_DOMAIN);
         ref_xof.absorb(&seed_a);
         ref_xof.finalize(0x1f);

@@ -1,7 +1,7 @@
 //! QROM-pinned pure-`TurboSHAKE256` post-quantum signature aggregation and subset-hiding
 //! anonymous `(t, N)` threshold quorum proofs (`QromBatchSigAggregator`).
 //!
-//! Eliminates all three gaps of legacy `qsag-agg` (`Quintic Hem` / `QSAGIVC2`):
+//! Eliminates all three gaps of the earlier Poseidon2 aggregator (`Quintic Hem` / `QSAGIVC2`):
 //! 1. **Zero Poseidon/Poseidon2**: every WOTS+C chain, leaf compression, signature Merkle node,
 //!    and `(t, N)` committee Merkle node uses pure `TurboSHAKE256` (`Keccak-p[1600, 12]`, `0x1F`
 //!    domain separator) or byte-exact `leanXMSS` (`Keccak-f[1600]`, `0x01`).
@@ -974,7 +974,7 @@ impl QromJortsBatchProof {
     }
 }
 
-/// Unified QROM-128 pure-Keccak batch & threshold signature aggregator surpassing `qsag-agg`.
+/// Unified QROM-128 pure-Keccak batch & threshold signature aggregator.
 pub struct QromBatchSigAggregator;
 
 impl QromBatchSigAggregator {
@@ -1467,7 +1467,7 @@ pub fn verify_anonymous_quorum_zku1(
     Ok(())
 }
 
-/// Summary benchmark record for comparing `QromBatchSigAggregator` against `qsag-agg`.
+/// Summary benchmark record for comparing `QromBatchSigAggregator` against the Poseidon2 aggregator.
 #[derive(Clone, Debug)]
 pub struct QromAggMetrics {
     pub label: String,

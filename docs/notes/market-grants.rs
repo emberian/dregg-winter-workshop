@@ -12,7 +12,7 @@ use dreggference_wire::{
     tab_escrow::{ClaimPqTabArgs, OpenPqTabArgs, TabEscrow, MIN_CLAIM_GRACE_SLOTS as GRACE},
     tab_voucher::TabTickVerifier,
 };
-use qsag_cred::tab::{
+use dsig_mldsa::tab::{
     AllowancePayeeVerifier, AllowancePayer, AllowanceScope, RequestContext, Tab, TabEscrowState,
     TabEscrowTerms, TabSigner, TabTickVoucher, TickVerifyLimits,
 };
@@ -117,7 +117,7 @@ fn public_tab() -> [u8; 108] {
 }
 
 use panzk_zkvm::bushel_host::{cap_digest, AuthGrant, CapTable, GrantScope};
-use qsag_cred::tab::Allowance;
+use dsig_mldsa::tab::Allowance;
 use std::{fs, io::Write, path::Path, process::Command};
 
 const OWNER: u64 = 1;
@@ -373,7 +373,7 @@ fn main() {
         .unwrap();
     assert_eq!(
         book.register_allowance(&overlap),
-        Err(qsag_cred::TabError::BudgetPartitionOverlap)
+        Err(dsig_mldsa::TabError::BudgetPartitionOverlap)
     );
     stale.sync_capacity(&book).unwrap();
     assert_eq!(stale.available_budget(), 0);

@@ -4137,7 +4137,7 @@ mod tests {
     use dark_pouw::vulkan_miner::{Ptq1Weight, TILE};
     use dark_pouw::weight_binding::Ptq1WeightTree;
     use dregg_id::ed448::{Ed448SigningKey, PUBLIC_KEY_LEN, SECRET_KEY_LEN};
-    use qsag_cred::{MlDsaLevel, MlDsaSigningKey, ml_dsa_keygen_from_seed};
+    use dsig_mldsa::{MlDsaLevel, MlDsaSigningKey, ml_dsa_keygen_from_seed};
 
     #[derive(Clone, Copy)]
     struct TestFloor;

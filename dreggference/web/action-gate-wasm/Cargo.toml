@@ -15,7 +15,7 @@ dreggference-wire = { path = "../../crates/dreggference-wire" }
 
 [dev-dependencies]
 dreggference-wire = { path = "../../crates/dreggference-wire", features = ["pq-sign"] }
-qsag-cred = { path = "../../../qsag/crates/qsag-cred" }
+dsig-mldsa = { path = "../../../dsig-v2/crates/dsig-mldsa" }
 
 [workspace]
 

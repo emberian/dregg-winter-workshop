@@ -99,15 +99,7 @@ version = "0.1.0"
 dependencies = [
  "dreggference-qwen-verify",
  "dreggference-wire",
- "qsag-cred",
-]
-
-[[package]]
-name = "dregg-authmesh"
-version = "0.1.0"
-dependencies = [
- "dregg-mldsa44",
- "dsig-field",
+ "dsig-mldsa",
 ]
 
 [[package]]
@@ -150,16 +142,20 @@ dependencies = [
  "dregg-mldsa44",
  "dregg-tab",
  "dsig-field",
+ "dsig-mldsa",
  "hfhss-wire",
  "pqtlsn-sol-wire",
  "pqtlsn-wire",
- "qsag-cred",
  "sha2",
  "zeroize",
 ]
 
 [[package]]
 name = "dsig-field"
+version = "0.1.0"
+
+[[package]]
+name = "dsig-mldsa"
 version = "0.1.0"
 
 [[package]]
@@ -230,93 +226,6 @@ dependencies = [
 name = "pqtlsn-wire"
 version = "0.1.0"
 source = "git+https://github.com/emberian/pqtlsn.git?rev=296709103ac728834a562b2f72ebd53415d8da29#296709103ac728834a562b2f72ebd53415d8da29"
-
-[[package]]
-name = "qsag-accel"
-version = "0.1.0"
-dependencies = [
- "qsag-asm",
- "qsag-verified",
- "qsag-whir-verified",
-]
-
-[[package]]
-name = "qsag-addr"
-version = "0.1.0"
-dependencies = [
- "dregg-id",
- "qsag-accel",
- "qsag-verified",
-]
-
-[[package]]
-name = "qsag-agg"
-version = "0.1.0"
-dependencies = [
- "qsag-asm",
- "qsag-core",
- "qsag-whir-verified",
-]
-
-[[package]]
-name = "qsag-asm"
-version = "0.1.0"
-
-[[package]]
-name = "qsag-core"
-version = "0.1.0"
-dependencies = [
- "qsag-accel",
- "qsag-asm",
- "qsag-verified",
-]
-
-[[package]]
-name = "qsag-cred"
-version = "0.1.0"
-dependencies = [
- "dregg-authmesh",
- "dregg-tab",
- "qsag-accel",
- "qsag-addr",
- "qsag-agg",
- "qsag-asm",
- "qsag-core",
- "qsag-policy",
- "qsag-verified",
-]
-
-[[package]]
-name = "qsag-fts"
-version = "0.1.0"
-dependencies = [
- "qsag-accel",
- "qsag-asm",
- "qsag-core",
- "qsag-verified",
-]
-
-[[package]]
-name = "qsag-policy"
-version = "0.1.0"
-dependencies = [
- "dregg-authmesh",
- "dregg-mldsa44",
- "qsag-accel",
- "qsag-addr",
- "qsag-asm",
- "qsag-core",
- "qsag-fts",
- "qsag-verified",
-]
-
-[[package]]
-name = "qsag-verified"
-version = "0.1.0"
-
-[[package]]
-name = "qsag-whir-verified"
-version = "0.1.0"
 
 [[package]]
 name = "rustversion"

@@ -7,7 +7,7 @@
 //! commitment to `CATS_0` as well as to `SATS_0`), the request templates
 //! ([`pqtlsn_wire::template`]), the record commitments ([`pqtlsn_wire::records`]) and the digests
 //! ([`pqtlsn_wire::digest`]). This module supplies what pqtlsn leaves to its caller: the Keccak-256
-//! ([`PqtlsnKeccak`]), the FIPS 204 ML-DSA-87 verifier (`qsag_cred::ml_dsa_verify`), SHA-256 and
+//! ([`PqtlsnKeccak`]), the FIPS 204 ML-DSA-87 verifier (`dsig_mldsa::ml_dsa_verify`), SHA-256 and
 //! the RFC 8446 record layer of `TLS_CHACHA20_POLY1305_SHA256` (this crate's `key_schedule` and
 //! `aead`), and it runs, natively, the check a verifier runs outside any proof
 //! ([`verify_receipt`]):
@@ -161,8 +161,8 @@ pub fn verify_signed_statement(
             return refused("a signature's key is not its seat's pinned key");
         }
         if !signers.contains(&s.seat)
-            && qsag_cred::ml_dsa_verify(
-                qsag_cred::MlDsaLevel::MlDsa87,
+            && dsig_mldsa::ml_dsa_verify(
+                dsig_mldsa::MlDsaLevel::MlDsa87,
                 &s.public_key,
                 statement_bytes,
                 pqtlsn_wire::statement::MLDSA_CONTEXT,
@@ -181,15 +181,15 @@ pub fn verify_signed_statement(
 /// An ML-DSA-87 seat key pair from a 32-byte seed (FIPS 204 `KeyGen_internal`): a seat held in
 /// this process, as devnet seats and tests run them. Returns the verification and signing keys.
 #[must_use]
-pub fn seat_key_pair(seed: &[u8; 32]) -> (Vec<u8>, qsag_cred::MlDsaSigningKey) {
-    qsag_cred::ml_dsa_keygen_from_seed(qsag_cred::MlDsaLevel::MlDsa87, seed)
+pub fn seat_key_pair(seed: &[u8; 32]) -> (Vec<u8>, dsig_mldsa::MlDsaSigningKey) {
+    dsig_mldsa::ml_dsa_keygen_from_seed(dsig_mldsa::MlDsaLevel::MlDsa87, seed)
 }
 
 /// Seat `seat`'s signature on `statement_bytes`, as a pqtlsn seat signs: ML-DSA-87 under
 /// [`pqtlsn_wire::statement::MLDSA_CONTEXT`] (deterministic signing).
 #[must_use]
-pub fn seat_sign(seat: usize, public_key: &[u8], signing_key: &qsag_cred::MlDsaSigningKey, statement_bytes: &[u8]) -> Option<SeatSignature> {
-    let signature = qsag_cred::ml_dsa_sign_deterministic(signing_key, statement_bytes, pqtlsn_wire::statement::MLDSA_CONTEXT)?;
+pub fn seat_sign(seat: usize, public_key: &[u8], signing_key: &dsig_mldsa::MlDsaSigningKey, statement_bytes: &[u8]) -> Option<SeatSignature> {
+    let signature = dsig_mldsa::ml_dsa_sign_deterministic(signing_key, statement_bytes, pqtlsn_wire::statement::MLDSA_CONTEXT)?;
     Some(SeatSignature { seat, public_key: public_key.to_vec(), signature })
 }
 

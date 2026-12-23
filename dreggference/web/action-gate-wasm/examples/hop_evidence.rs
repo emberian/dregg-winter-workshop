@@ -15,7 +15,7 @@ use dreggference_wire::hop_slash::{
 };
 use dreggference_wire::pq_receipt::{MldsaJobKind, PqAttestation};
 use dreggference_wire::receipt::{DeploymentDomain, sha256};
-use qsag_cred::{MlDsaLevel, ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic};
+use dsig_mldsa::{MlDsaLevel, ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic};
 use std::{
     env, fs,
     io::{Read, Seek, SeekFrom},

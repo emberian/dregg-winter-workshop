@@ -220,7 +220,7 @@ ledger over `dregg_tab::vault` (shared with the Solana program). No PanZk Lean.
 **`bushel_host/snapshot.rs`** (813) — **infrastructure**. `BUSHSNP4`/`5`/`6` codec.
 
 **`bushel_cap_fold.rs`** (297 / 131) — **infrastructure** (authenticator plug-in, feature
-`cap-fold`). ML-DSA-44 call tags and `qsag_cred::cap_fold` folded presentations as
+`cap-fold`). ML-DSA-44 call tags and `panzk_zkvm::cap_fold` folded presentations as
 `CallAuthority::Folded`.
 
 ### 2.4 Spines, chains and memories

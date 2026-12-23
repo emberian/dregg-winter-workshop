@@ -216,8 +216,8 @@ root = "WitnessedCallEmit"
 name = "panzk-cycle-segment-emit"
 root = "PanZk.Zkvm.CycleSegmentEmit"
 
-# The capability attenuation fold (PanZk.Authmesh.CapFold) embedded by qsag-cred:
-# `lake exe capfold-emit ../../qsag/crates/qsag-cred/descriptors/cap_attenuation_d4.slbc`.
+# The capability attenuation fold (PanZk.Authmesh.CapFold) embedded by panzk_zkvm::cap_fold:
+# `lake exe capfold-emit ../crates/panzk-zkvm/descriptors/cap_attenuation_d4.slbc`.
 [[lean_exe]]
 name = "capfold-emit"
 root = "CapFoldEmit"

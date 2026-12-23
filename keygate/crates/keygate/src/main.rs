@@ -178,19 +178,18 @@ enum ChannelCommand {
         #[arg(long)]
         policy_file: PathBuf,
     },
-    /// Offline: print the custody root id of a passkey credential and its post-quantum `Baggy`
+    /// Offline: print the custody root id of a passkey credential and its post-quantum ML-DSA-44
     /// key, the value to list in `[broker] channel_passkey_roots` before pinning.
     PasskeyRootId {
         /// Uncompressed SEC1 point, `04 || x || y`, as 130 hex digits.
         #[arg(long, value_name = "HEX130")]
         credential_pubkey: String,
-        #[arg(long, value_name = "HEX64", value_parser = hex32)]
-        pq_pk_seed: [u8; 32],
-        #[arg(long, value_name = "HEX64", value_parser = hex32)]
-        pq_pk_root: [u8; 32],
+        /// Path to the root's ML-DSA-44 public key (1312 bytes).
+        #[arg(long)]
+        pq_pubkey_file: PathBuf,
     },
     /// Operator: pin an owner custody root (WebAuthn P-256 passkey credential plus the
-    /// post-quantum `Baggy` key every root action must also be signed with) and the ceilings
+    /// ML-DSA-44 key every root action must also be signed with) and the ceilings
     /// channels enrolled under it stay inside. The root id must already be listed in
     /// `[broker] channel_passkey_roots`. Prints the root id.
     PasskeyPin {
@@ -210,12 +209,9 @@ enum ChannelCommand {
         max_window_secs: u64,
         #[arg(long)]
         window_fee_cap: u64,
-        /// `pk_seed` of the root's post-quantum `Baggy` key.
-        #[arg(long, value_name = "HEX64", value_parser = hex32)]
-        pq_pk_seed: [u8; 32],
-        /// `pk_root` of the root's post-quantum `Baggy` key.
-        #[arg(long, value_name = "HEX64", value_parser = hex32)]
-        pq_pk_root: [u8; 32],
+        /// Path to the root's ML-DSA-44 public key (1312 bytes).
+        #[arg(long)]
+        pq_pubkey_file: PathBuf,
     },
     /// Operator: enroll a `DRGTAB01` tab under a pinned custody root, or move it to a later epoch,
     /// on either a zero-knowledge `panzk-passkey` `DRGDEL02` bundle or a scoped WebAuthn assertion,
@@ -268,7 +264,7 @@ enum ChannelCommand {
         /// ASN.1 DER signature as hex (direct assertion mode).
         #[arg(long, conflicts_with = "zk_bundle_file")]
         signature: Option<String>,
-        /// Path to the binary wire-encoded `Baggy` signature by the root's post-quantum key over
+        /// Path to the raw ML-DSA-44 signature by the root's post-quantum key over
         /// `"DRGCHN/ROOT-PQ-LEG/v1" || root_id || delegation_challenge`.
         #[arg(long)]
         pq_signature_file: PathBuf,
@@ -405,13 +401,16 @@ async fn channel(target: &Target, command: ChannelCommand) -> Fallible<()> {
         },
         ChannelCommand::PasskeyRootId {
             credential_pubkey,
-            pq_pk_seed,
-            pq_pk_root,
+            pq_pubkey_file,
         } => {
             let credential_pubkey: [u8; 65] = hex::decode(credential_pubkey.trim())?
                 .try_into()
                 .map_err(|_| "credential_pubkey must be 65 bytes")?;
-            let custody = RequireConjunctivePqSignature::from_key_parts(pq_pk_seed, pq_pk_root);
+            let custody = RequireConjunctivePqSignature {
+                pq_key: read_source(&pq_pubkey_file)?[..]
+                    .try_into()
+                    .map_err(|_| "an ML-DSA-44 public key is 1312 bytes")?,
+            };
             println!("{}", hex::encode(custody_root_id(&credential_pubkey, &custody)));
             return Ok(());
         }
@@ -423,8 +422,7 @@ async fn channel(target: &Target, command: ChannelCommand) -> Fallible<()> {
             max_fee_per_prompt,
             max_window_secs,
             window_fee_cap,
-            pq_pk_seed,
-            pq_pk_root,
+            pq_pubkey_file,
         } => Request::ChannelPasskeyPin {
             credential_pubkey: hex::decode(credential_pubkey.trim())?,
             rp_id_hash,
@@ -433,8 +431,7 @@ async fn channel(target: &Target, command: ChannelCommand) -> Fallible<()> {
             max_fee_per_prompt,
             max_window_secs,
             window_fee_cap,
-            pq_pk_seed,
-            pq_pk_root,
+            pq_pubkey: read_source(&pq_pubkey_file)?.to_vec(),
         },
         ChannelCommand::PasskeyEnroll {
             passkey_id,

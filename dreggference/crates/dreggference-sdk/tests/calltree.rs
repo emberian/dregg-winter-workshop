@@ -47,7 +47,7 @@ use panzk_zkvm::{
     },
     spined::{Mldsa44Keyring, MLDSA44_AUTH_CONTEXT},
 };
-use qsag_cred::{ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic, MlDsaLevel, MlDsaSigningKey};
+use dsig_mldsa::{ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic, MlDsaLevel, MlDsaSigningKey};
 
 const ADMIN: u64 = 1;
 const AGENT: u64 = 7;

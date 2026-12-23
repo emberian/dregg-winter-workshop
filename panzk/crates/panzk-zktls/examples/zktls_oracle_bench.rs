@@ -12,7 +12,7 @@ use panzk_zktls::{
     prove_notarized_oracle_response, prove_tls_record_word_spine, proxy_key_hash, request_commitment, tls13_record_aad,
     verify_notarized_oracle_response, verify_tls_record_word_spine, word_chacha_poly_stats,
 };
-use qsag_cred::{MlDsaLevel, ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic};
+use dsig_mldsa::{MlDsaLevel, ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic};
 
 #[allow(clippy::too_many_arguments)]
 fn bench_word_spine_record(

@@ -39,8 +39,9 @@ run "compile, all targets" cargo check --all-targets \
 
 # A dsig-field item used only under one feature broke this crate's default build on 2026-12-12
 # (warnings are errors) while every crate above still compiled.
-run "compile, qsag-cred without and with cap-fold" bash -c \
-  'cargo check -p qsag-cred && cargo check -p qsag-cred --features cap-fold'
+run "compile, panzk-zkvm without and with cap-fold" bash -c \
+  'cargo check -p panzk-zkvm --no-default-features && cargo check -p panzk-zkvm --no-default-features --features cap-fold'
+run "ML-DSA against the NIST vectors" cargo test -p dsig-mldsa --lib
 
 # The test-vector features: no other check turns them on, and the verifier's trace stopped compiling
 # on 2026-12-18 without one.

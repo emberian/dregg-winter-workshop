@@ -12,7 +12,7 @@ use named_fixture::{inputs, Directory};
 
 // Deliberately bypass the honest issuer checks for malformed signed inputs.
 fn sign(binding: InvoiceBinding, invoice: &[u8]) -> PqAttestation {
-    use qsag_cred::{ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic, MlDsaLevel};
+    use dsig_mldsa::{ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic, MlDsaLevel};
     let (pk, sk) = ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[83; 32]);
     let msg = binding.message(invoice.try_into().unwrap());
     PqAttestation {

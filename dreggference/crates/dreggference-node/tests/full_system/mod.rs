@@ -5,8 +5,8 @@
 //! (`dpw_hello`).
 //!
 //! Tier 2 suites on the same harness: `court_defense` (packed batch court defense from the
-//! defense journal, and a panicking defense under the running watcher), `pool_atomic` (the real
-//! `qsag` treasury spend paired with the real pool deposit) and `blind_onion` (a paid session
+//! defense journal, and a panicking defense under the running watcher) and
+//! `blind_onion` (a paid session
 //! through a `DRGBLND1` tunnel, claimed on chain).
 
 mod blind_onion;
@@ -14,6 +14,5 @@ pub mod cluster;
 mod court_defense;
 mod enrolment;
 pub mod dpw_hello;
-mod pool_atomic;
 mod registry;
 pub mod rpc_bridge;

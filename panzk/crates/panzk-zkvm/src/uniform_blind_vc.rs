@@ -1,4 +1,4 @@
-//! Pure-Keccak `UniformPlan` `BlindVC` + Zero-Hop-Leak `CapFold` (`SlabDsl`, surpassing `qsag-cred`).
+//! Pure-Keccak `UniformPlan` `BlindVC` + Zero-Hop-Leak `CapFold` (`SlabDsl`).
 //!
 //! Single-source Lean 4 circuit (`PanZk.Authmesh.UniformBlindVc.uniformBlindVcCircuit 5 5 2`),
 //! emitted as `SLBC` v2 bytes ([`UNIFORM_BLIND_VC_SLBC`]) and proved/verified solely through
@@ -29,7 +29,7 @@ use dsig_sheetpan::stateless_gap::{GapWitness, StatelessGapError};
 use dsig_slab::slab_circuit::{
     LoadedSlabCircuit, SlabCircuitError, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit,
 };
-use qsag_cred::tab::{PartyId, PqSignature, PqVerifierKey, TabError, TabSigner};
+use crate::tab::{PartyId, PqSignature, PqVerifierKey, TabError, TabSigner};
 
 mod wire;
 pub use wire::{decode_folded_call, encode_folded_call};
@@ -2070,7 +2070,7 @@ mod tests {
             let proof_bytes = pres.zk_proof_bytes();
             let proof_kb = proof_bytes as f64 / 1024.0;
             eprintln!(
-                "UniformBlindVC + CapFold [{label}]: words={} andRows={} | zk_proof={} B ({proof_kb:.2} KiB) | prove={prove_ms:.2} ms | verify={verify_ms:.2} ms | vs qsag-cred (9.9-23.2 MB): {:.1}x-{:.1}x smaller",
+                "UniformBlindVC + CapFold [{label}]: words={} andRows={} | zk_proof={} B ({proof_kb:.2} KiB) | prove={prove_ms:.2} ms | verify={verify_ms:.2} ms | vs the Poseidon2 presentation (9.9-23.2 MB): {:.1}x-{:.1}x smaller",
                 UNIFORM_VC_NUM_WORDS,
                 UNIFORM_VC_AND_ROWS,
                 proof_bytes,

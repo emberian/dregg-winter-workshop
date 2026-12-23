@@ -1,7 +1,7 @@
 //! Folded capability presentations as the authority of [`BushelHost`](crate::bushel_host::BushelHost) calls.
 //!
 //! [`ZkCapFoldAuthenticator`] is a [`CallAuthenticator`] with post-quantum tags and
-//! [`CapPresentation`]s ([`qsag_cred::cap_fold`]) as its folded proofs. A call under
+//! [`CapPresentation`]s ([`crate::cap_fold`]) as its folded proofs. A call under
 //! [`CallAuthority::Folded`](crate::bushel_host::CallAuthority::Folded) shows the host no
 //! delegation chain: the presentation proves in zero knowledge that the root's pinned capability
 //! reaches, through at most `CAP_FOLD_DEPTH` registered, unrevoked, attenuating grants, a leaf
@@ -35,8 +35,8 @@
 use std::collections::BTreeMap;
 
 use dreggference_wire::mldsa44::MLDSA44_PK_LEN;
-use qsag_cred::cap_fold::{CapFoldCircuit, CapFoldError, CapPresentation, CapRecord, RegDigest};
-use qsag_cred::tab::{PqVerifierKey, TabSigner};
+use crate::cap_fold::{CapFoldCircuit, CapFoldError, CapPresentation, CapRecord, RegDigest};
+use crate::tab::{PqVerifierKey, TabSigner};
 
 use dregg_authmesh::{IdCommit, MLDSA44_AUTH_CONTEXT, Mldsa44Keyring};
 
@@ -279,7 +279,7 @@ mod tests {
         META_BUSHEL_ID, MetaState, OrderingDomain, Refusal, SignedCall, TAB_SETTLE_BIT, TabOp, TabParams, TabRefusal,
         table_digest,
     };
-    use qsag_cred::cap_fold::{CapChain, CapRegistry};
+    use crate::cap_fold::{CapChain, CapRegistry};
 
     #[derive(Clone)]
     struct AnyFloor;

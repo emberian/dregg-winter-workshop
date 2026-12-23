@@ -753,7 +753,7 @@ pub(crate) mod tests {
     use panzk_zktls::{
         ProxyExchangeAttestation, prove_notarized_http_exchange, proxy_key_hash, request_commitment,
     };
-    use qsag_cred::{MlDsaLevel, MlDsaSigningKey, ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic};
+    use dsig_mldsa::{MlDsaLevel, MlDsaSigningKey, ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic};
 
     pub(crate) const ATTESTED: &[u8] = b"\"price\":\"187.42\"";
     pub(crate) const FABRICATED: &[u8] = b"\"price\":\"987.42\"";

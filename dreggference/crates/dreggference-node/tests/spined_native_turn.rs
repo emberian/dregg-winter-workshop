@@ -33,7 +33,7 @@ use panzk_zkvm::{
     bushel_host::VaultOp,
     spined::{Spined, SpinedGenesis},
 };
-use qsag_cred::{ml_dsa_keygen_from_seed, MlDsaLevel};
+use dsig_mldsa::{ml_dsa_keygen_from_seed, MlDsaLevel};
 use std::{net::TcpListener, path::Path};
 
 const DOMAIN: [u8; 32] = [0x51; 32];

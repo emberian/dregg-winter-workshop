@@ -12,7 +12,7 @@ use panzk_zkvm::{
     prefix_umem::BitPrefix,
     spined::{SpineRpcClient, Spined, SpinedGenesis, TurnVerdict, MLDSA44_AUTH_CONTEXT},
 };
-use qsag_cred::ml_dsa_sign_deterministic;
+use dsig_mldsa::ml_dsa_sign_deterministic;
 use std::{
     env, fs,
     net::TcpListener,

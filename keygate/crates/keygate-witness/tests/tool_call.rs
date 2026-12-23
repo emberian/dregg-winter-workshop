@@ -23,7 +23,7 @@ use keygate_core::Namespace;
 use keygate_core::config::Config;
 use keygate_core::secret::SecretBytes;
 use keygate_witness::{Evidence, Pins, PqtlsnWitness, Rejected, StandIn, verify_call};
-use qsag_cred::{MlDsaLevel, MlDsaSigningKey, ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic};
+use dsig_mldsa::{MlDsaLevel, MlDsaSigningKey, ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic};
 
 /// The notes account's API key, which only the broker holds.
 const SECRET: &str = "sk-notes-live-7f3a9c2e1b5d8f04";

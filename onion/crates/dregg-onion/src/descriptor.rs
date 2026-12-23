@@ -9,7 +9,7 @@
 use std::fmt;
 
 use dregg_id::ed448::{Ed448Signature, Ed448SigningKey, Ed448VerifyingKey};
-use qsag_cred::{
+use dsig_mldsa::{
     MlDsaLevel, MlDsaSigningKey, ml_dsa_sign_deterministic, ml_dsa_verify,
 };
 
@@ -180,7 +180,7 @@ impl std::error::Error for RelayDescriptorError {}
 mod tests {
     use super::*;
     use crate::hornet::generate_worker_keypair;
-    use qsag_cred::ml_dsa_keygen_from_seed;
+    use dsig_mldsa::ml_dsa_keygen_from_seed;
 
     fn signed(role: RelayRole) -> SignedRelayDescriptor {
         let ed448_sk = Ed448SigningKey::from_seed([7u8; 57]);

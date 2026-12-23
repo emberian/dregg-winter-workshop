@@ -165,8 +165,8 @@ fn stage(
 }
 
 /// The operator's `ML-DSA-44` key, from a fixed seed.
-fn operator_key() -> (Vec<u8>, qsag_cred::MlDsaSigningKey) {
-    qsag_cred::ml_dsa_keygen_from_seed(qsag_cred::MlDsaLevel::MlDsa44, &[0x5E; 32])
+fn operator_key() -> (Vec<u8>, dsig_mldsa::MlDsaSigningKey) {
+    dsig_mldsa::ml_dsa_keygen_from_seed(dsig_mldsa::MlDsaLevel::MlDsa44, &[0x5E; 32])
 }
 
 /// An `OperatorNodeIdentity` for `operator` pinning [`operator_key`]. Registration and its proof
@@ -203,7 +203,7 @@ fn approve(svm: &mut LiteSVM, program: &Address, genesis: &[u8; 32], owner: &Key
     let (pk, sk) = operator_key();
     let att = PqAttestation {
         pk: pk.try_into().unwrap(),
-        signature: qsag_cred::ml_dsa_sign_deterministic(&sk, &msg, kind.ctx()).unwrap().try_into().unwrap(),
+        signature: dsig_mldsa::ml_dsa_sign_deterministic(&sk, &msg, kind.ctx()).unwrap().try_into().unwrap(),
     };
     let open = ix_open_mldsa_ledger_job_in(program, genesis, &owner.pubkey(), operator, digest).unwrap();
     send(svm, &[open], owner);

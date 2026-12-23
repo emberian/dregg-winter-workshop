@@ -57,7 +57,7 @@ SSH=(ssh -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4
 LEAN_ORDER=(
   dsig-v2/lean panzk/lean hfhss/lean dragons-breath/lean aikwua/lean
   hfhss/crates/witness-enc/lean dreggference/lean consensus docs activities
-  qsag/lean qsag/aeneas/lean qsag/aeneas/lean-whir veil
+  veil
   dsig-v2/lean-real hfhss/lean-real dsig-v2/lean-proximity
 )
 

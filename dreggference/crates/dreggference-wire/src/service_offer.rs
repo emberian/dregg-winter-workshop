@@ -622,7 +622,7 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(feature = "pq-sign")]
 pub struct OfferSigner {
     pk: [u8; MLDSA44_PK_LEN],
-    sk: qsag_cred::MlDsaSigningKey,
+    sk: dsig_mldsa::MlDsaSigningKey,
 }
 
 #[cfg(feature = "pq-sign")]
@@ -630,7 +630,7 @@ impl OfferSigner {
     pub fn from_ed448_seed(seed: &[u8; ED448_PK_LEN]) -> Self {
         use crate::mldsa44::{derive_mldsa44_seed, WORKER_MLDSA44_SEED_DOMAIN};
         let xi = derive_mldsa44_seed(WORKER_MLDSA44_SEED_DOMAIN, seed);
-        let (pk, sk) = qsag_cred::ml_dsa_keygen_from_seed(qsag_cred::MlDsaLevel::MlDsa44, &xi);
+        let (pk, sk) = dsig_mldsa::ml_dsa_keygen_from_seed(dsig_mldsa::MlDsaLevel::MlDsa44, &xi);
         Self { pk: pk.try_into().expect("ML-DSA-44 public key is 1312 B"), sk }
     }
 
@@ -641,7 +641,7 @@ impl OfferSigner {
     pub fn sign(&self, offer: ServiceOffer) -> Result<SignedServiceOffer, OfferError> {
         offer.check_shape()?;
         let msg = SignedServiceOffer::message(&offer, &self.pk);
-        let sig = qsag_cred::ml_dsa_sign_deterministic(&self.sk, &msg, MLDSA44_CTX)
+        let sig = dsig_mldsa::ml_dsa_sign_deterministic(&self.sk, &msg, MLDSA44_CTX)
             .ok_or(OfferError::Signature)?;
         Ok(SignedServiceOffer {
             offer,

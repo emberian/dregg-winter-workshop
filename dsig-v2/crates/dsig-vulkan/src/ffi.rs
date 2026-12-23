@@ -1,4 +1,4 @@
-//! Raw Vulkan 1.2 compute FFI over `dlopen`, adapted from the qsag-accel runtime (struct layouts
+//! Raw Vulkan 1.2 compute FFI over `dlopen`, adapted from an earlier runtime (struct layouts
 //! with their size assertions, loader policy, memory-type selection), reduced to what a
 //! synchronous storage-buffer compute job needs. Every `unsafe` call of the crate lives here.
 

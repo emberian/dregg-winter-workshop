@@ -7,7 +7,7 @@ use crate::{
     uniform_blind_vc::{UniformCapRecord, encode_folded_call},
     zktls_oracle::PqTlsnOracleCaveat,
 };
-use qsag_cred::tab::PqVerifierKey;
+use crate::tab::PqVerifierKey;
 
 pub(super) type Advance = dyn Fn(Digest50, Digest50) -> io::Result<()> + Send + Sync;
 

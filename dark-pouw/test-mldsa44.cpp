@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // llama-dark-pouw-test-mldsa44 [qa/mldsa44-kat.txt]: the C++ ML-DSA-44 signer and verifier against the NIST ACVP
-// and qsag-cred known answers shared with dreggference-wire/tests/mldsa44.rs, plus tamper rejection and timing.
+// and dsig-mldsa known answers shared with dreggference-wire/tests/mldsa44.rs, plus tamper rejection and timing.
 #include "dark-pouw.h"
 #include "dpw-mldsa44.h"
 #include "dpw-receipt.h"
@@ -149,7 +149,7 @@ int main(int argc, char ** argv) {
     const double verify_us = (now_us() - t0) / reps;
     CHECK(all, "timing verify");
 
-    std::printf("ML-DSA-44 KAT: %d NIST + %d qsag-cred + %d derive vectors, %s\n", nist, local, derive,
+    std::printf("ML-DSA-44 KAT: %d NIST + %d dsig-mldsa + %d derive vectors, %s\n", nist, local, derive,
                 g_fail ? "FAILED" : "all match");
     std::printf("keygen %.0f us, sign %.0f us, verify %.0f us (47 B message)\n", keygen_us, sign_us, verify_us);
     return g_fail ? 1 : 0;

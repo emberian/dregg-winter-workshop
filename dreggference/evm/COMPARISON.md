@@ -172,7 +172,7 @@ Keep pending outputs separate from spendable vault roots.
 
 The model uses one order per transaction. Its illustrative 4,648 bytes
 include 352 public bytes and two 64-byte keys with 2,084-byte
-[one-time signatures](../../qsag/crates/qsag-core/src/jorts_keccak.rs).
+one-time signatures.
 All bytes are priced as nonzero before framing. Each hidden note must bind
 its unique authorization key. The signatures must bind the entire order.
 The existing relation does neither. Standalone guard security needs review.

@@ -25,7 +25,7 @@ use panzk_zkvm::{
     bushel_host::{cap_digest, cap_turn_message, AuthGrant, CapTable, CapTurn, GrantScope},
     spined::{SpinedGenesis, SpinedHost, MLDSA44_AUTH_CONTEXT},
 };
-use qsag_cred::{ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic, MlDsaLevel, MlDsaSigningKey};
+use dsig_mldsa::{ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic, MlDsaLevel, MlDsaSigningKey};
 
 /// The issuer's ML-DSA-44 key pair.
 fn issuer_keys() -> (Vec<u8>, MlDsaSigningKey) {

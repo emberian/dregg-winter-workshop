@@ -15,7 +15,7 @@ use panzk_zkvm::uniform_blind_vc::{
     UniformBlindVcCircuit, UniformBlindVcError, UniformBlindVcPresentation, UniformBlindVcWitness, UniformBusLink,
     UniformCapRecord, UniformCapRegistry, issuer_pk_digest, vc_attr_leaf,
 };
-use qsag_cred::tab::{PqVerifierKey, TabSigner};
+use panzk_zkvm::tab::{PqVerifierKey, TabSigner};
 
 const OPS_ALL: u64 = 0b1111;
 const OPS_SETTLE: u64 = 0b0011;
@@ -193,7 +193,7 @@ fn uniform_blind_vc_e2e_teeth_bushel_host_and_benchmarks() {
         let proof_bytes = pres.zk_proof_bytes();
         let proof_kb = proof_bytes as f64 / 1024.0;
         eprintln!(
-            "UniformBlindVC + CapFold [{label}]: words={UNIFORM_VC_NUM_WORDS} andRows={UNIFORM_VC_AND_ROWS} | zk_proof={proof_bytes} B ({proof_kb:.2} KiB) | prove={prove_ms:.2} ms | verify={verify_ms:.2} ms | vs qsag-cred (9.9-23.2 MB): {:.1}x-{:.1}x smaller",
+            "UniformBlindVC + CapFold [{label}]: words={UNIFORM_VC_NUM_WORDS} andRows={UNIFORM_VC_AND_ROWS} | zk_proof={proof_bytes} B ({proof_kb:.2} KiB) | prove={prove_ms:.2} ms | verify={verify_ms:.2} ms | vs the Poseidon2 presentation (9.9-23.2 MB): {:.1}x-{:.1}x smaller",
             (9.9 * 1024.0 * 1024.0) / proof_bytes as f64,
             (23.2 * 1024.0 * 1024.0) / proof_bytes as f64,
         );

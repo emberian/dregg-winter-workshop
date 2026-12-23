@@ -13,11 +13,13 @@ unsafe_code = "deny"
 base64.workspace = true
 blake3.workspace = true
 dregg-authmesh.workspace = true
+dregg-mldsa44.workspace = true
 dregg-tab = { workspace = true, features = ["alloc"] }
 dreggference-wire = { workspace = true, features = ["alloc"] }
+# The software authenticator of `passkey::testing` signs its post-quantum leg.
+dsig-mldsa.workspace = true
 dsig-field = { workspace = true, features = ["std"] }
 panzk-passkey.workspace = true
-qsag-core.workspace = true
 ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true

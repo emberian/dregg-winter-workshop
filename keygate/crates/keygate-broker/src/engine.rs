@@ -128,7 +128,7 @@ pub struct BrokerOptions {
     pub guardrail_verifier: Option<Arc<dyn crate::guardrail::GuardrailVerifier>>,
     /// Externally retained per-channel `FsBeltWal` monotonic anti-rollback floors
     /// (`FsBeltWal::open_existing_at_least`) checked on broker boot.
-    pub channel_belt_floors: BTreeMap<[u8; 32], qsag_core::LedgerCheckpoint>,
+    pub channel_belt_floors: BTreeMap<[u8; 32], dregg_belt::LedgerCheckpoint>,
     /// Externally retained authenticated floor for the hash-chained `DRGPNFS2` anonymous-pool
     /// nullifier log, defeating deletion or whole-record truncation rollbacks across restarts.
     pub nullifier_log_floor: Option<crate::channel_vault::NullifierLogFloor>,
@@ -813,17 +813,17 @@ impl Broker {
     pub fn channel_belt_checkpoint(
         &self,
         channel_id: &[u8; 32],
-    ) -> Result<qsag_core::LedgerCheckpoint, crate::channel_vault::ChannelVaultError> {
+    ) -> Result<dregg_belt::LedgerCheckpoint, crate::channel_vault::ChannelVaultError> {
         self.inner.channels.belt_checkpoint(channel_id)
     }
 
-    /// Current `QSAGBLT1` [`qsag_core::belt_latch::BeltLatchFixedState`] and its wire bytes
+    /// Current `QSAGBLT1` [`dregg_belt::BeltLatchState`] and its wire bytes
     /// (`49 B` idle / `125 B` latched).
     pub fn channel_belt_state(
         &self,
         channel_id: &[u8; 32],
     ) -> Result<
-        (qsag_core::belt_latch::BeltLatchFixedState, Vec<u8>),
+        (dregg_belt::BeltLatchState, Vec<u8>),
         crate::channel_vault::ChannelVaultError,
     > {
         self.inner.channels.belt_state(channel_id)
@@ -860,7 +860,7 @@ impl Broker {
         channel_id: &[u8; 32],
         tick: u64,
         msg_digest: &[u8; 32],
-    ) -> Result<(Vec<u8>, qsag_core::LedgerCheckpoint), crate::channel_vault::ChannelVaultError> {
+    ) -> Result<(Vec<u8>, dregg_belt::LedgerCheckpoint), crate::channel_vault::ChannelVaultError> {
         use crate::channel_vault::ChannelVaultError;
         if *self.inner.shutdown.borrow() {
             return Err(ChannelVaultError::ShuttingDown);
@@ -887,7 +887,7 @@ impl Broker {
         caller: Caller,
         channel_id: &[u8; 32],
         tick: u64,
-    ) -> Result<(Vec<u8>, qsag_core::LedgerCheckpoint), crate::channel_vault::ChannelVaultError> {
+    ) -> Result<(Vec<u8>, dregg_belt::LedgerCheckpoint), crate::channel_vault::ChannelVaultError> {
         use crate::channel_vault::ChannelVaultError;
         if *self.inner.shutdown.borrow() {
             return Err(ChannelVaultError::ShuttingDown);

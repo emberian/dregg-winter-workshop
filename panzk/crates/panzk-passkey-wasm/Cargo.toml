@@ -21,7 +21,7 @@ dreggference-wire = { workspace = true, features = ["std"] }
 dsig-solana-wire = { path = "../../../dsig-v2/crates/dsig-solana-wire", default-features = false, features = ["std"] }
 panzk-passkey = { path = "../panzk-passkey" }
 panzk-xorand = { path = "../panzk-xorand" }
-qsag-core = { workspace = true }
+dregg-belt = { workspace = true }
 dsig-realcrypto = { workspace = true }
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
 ed25519-dalek = { version = "3", default-features = false }

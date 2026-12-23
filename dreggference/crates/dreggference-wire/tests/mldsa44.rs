@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The zero-alloc `ML-DSA-44` verifier against `qsag-cred` (which passes the NIST ACVP vectors), and the
+//! The zero-alloc `ML-DSA-44` verifier against `dsig-mldsa` (which passes the NIST ACVP vectors), and the
 //! shared known-answer file that the C++ signer in `dark-pouw/dpw-mldsa44.cpp` is checked against.
 
 use dreggference_wire::mldsa44::{
     derive_mldsa44_seed, mldsa44_verify, Mldsa44Cursor, MLDSA44_CURSOR_LEN, MLDSA44_PK_LEN,
     MLDSA44_SIG_LEN, WORKER_MLDSA44_SEED_DOMAIN,
 };
-use qsag_accel::keccak::Shake256;
-use qsag_cred::{ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic, ml_dsa_verify, MlDsaLevel};
+use dsig_mldsa::keccak::Shake256;
+use dsig_mldsa::{ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic, ml_dsa_verify, MlDsaLevel};
 
 const KAT: &str = include_str!("../../../../dark-pouw/qa/mldsa44-kat.txt");
 
@@ -36,7 +36,7 @@ fn field<'a>(line: &'a str, key: &str) -> &'a str {
         .unwrap_or_else(|| panic!("KAT line lacks {key}: {line}"))
 }
 
-fn keypair(xi: &[u8]) -> (Vec<u8>, qsag_cred::MlDsaSigningKey) {
+fn keypair(xi: &[u8]) -> (Vec<u8>, dsig_mldsa::MlDsaSigningKey) {
     ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, xi.try_into().expect("32-byte xi"))
 }
 
@@ -81,7 +81,7 @@ fn print_kat() {
 }
 
 #[test]
-fn kat_file_matches_qsag_cred_and_zero_alloc_verifier() {
+fn kat_file_matches_dsig_mldsa_and_zero_alloc_verifier() {
     let (mut nist, mut local, mut derive) = (0, 0, 0);
     for line in KAT.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
         let kind = line.split_whitespace().next().unwrap();
@@ -126,7 +126,7 @@ fn sample(seed: u8, msg_len: usize) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
 }
 
 #[test]
-fn verifier_agrees_with_qsag_cred_on_honest_and_tampered_inputs() {
+fn verifier_agrees_with_dsig_mldsa_on_honest_and_tampered_inputs() {
     for seed in [1u8, 7, 200] {
         let (pk, msg, ctx, sig) = sample(seed, 47);
         assert_eq!((pk.len(), sig.len()), (MLDSA44_PK_LEN, MLDSA44_SIG_LEN));

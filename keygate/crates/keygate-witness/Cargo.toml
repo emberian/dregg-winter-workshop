@@ -21,7 +21,7 @@ pqtlsn-test-support.workspace = true
 
 [dev-dependencies]
 keygate-core.workspace = true
-qsag-cred.workspace = true
+dsig-mldsa.workspace = true
 tempfile.workspace = true
 
 [lints]

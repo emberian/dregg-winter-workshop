@@ -1,0 +1,10 @@
+[package]
+name = "dsig-mldsa"
+description = "FIPS 204 ML-DSA-44/65/87 key generation, deterministic signing and verification, no_std + alloc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]

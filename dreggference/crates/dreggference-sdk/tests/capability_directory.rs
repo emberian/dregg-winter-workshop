@@ -6,7 +6,7 @@ use dreggference_sdk::capability_directory::{
 use dreggference_wire::{interchain::CrossChainCoReceiptTerms, mldsa44::MLDSA44_PK_LEN};
 use panzk_passkey::prf_custody::{FaceIdPrfCustody, NoteDiscoveryEnvelope};
 use panzk_zkvm::{bushel_host::CapTurn, spined::MLDSA44_AUTH_CONTEXT};
-use qsag_cred::{ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic, MlDsaLevel};
+use dsig_mldsa::{ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic, MlDsaLevel};
 use routes::{contact, service, Fixture};
 
 fn reply<'a>(keys: &'a [[u8; MLDSA44_PK_LEN]; 2], i: usize, signature: &'a [u8]) -> Reply<'a> {

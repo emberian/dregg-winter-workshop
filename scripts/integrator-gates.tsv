@@ -29,7 +29,7 @@ mesh	dreggference-node	bin:payword-settlement	-	sponsor	light	-	-
 mesh	dreggference-node	lib	-	every_committed_description_with_a_solana_section_names_a_deployment	light	-	-
 int-stack	dreggference-node	lib	-	network::tests cold_callback_and_lost_ack listener_tests	light	-	-
 int-stack	dreggference-node	test:fi_journey	-	-	light	-	--nocapture --test-threads=1
-integration	dreggference-node	test:full_system_litesvm_acceptance	-	registry_roster	light	DREGG_PROGRAM_SO=/home/ember/mdpool/dww-integ/sbf/current/dreggference_program.so DREGG_COL_DISPUTE_SO=/home/ember/mdpool/dww-integ/sbf/current/dreggference_col_dispute.so QSAG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/qsag_solana_sbf.so	-
+integration	dreggference-node	test:full_system_litesvm_acceptance	-	registry_roster	light	DREGG_PROGRAM_SO=/home/ember/mdpool/dww-integ/sbf/current/dreggference_program.so DREGG_COL_DISPUTE_SO=/home/ember/mdpool/dww-integ/sbf/current/dreggference_col_dispute.so	-
 keygate-authmesh	keygate	all	-	keygate-worker grant_ tooth_pod_claim_token every_grant_matches	light	-	-
 keygate-authmesh	keygate	test:cli	-	tooth_cli_init_serve_set_mint_attenuate_forward_revoke	light	-	-
 keygate-authmesh	keygate-broker	lib	-	guardrail_policy_fails_closed gateway_extracts_and_strips_guardrail bearer_sources tooth_begin_and_cut_watch tooth_flight_snapshot	light	-	-
@@ -117,7 +117,7 @@ semvm	panzk-zkvm	test:zkhol_library_theorem	-	-	light	-	--test-threads=1 --nocap
 pyret	panzk-zkvm	test:pool5_joinsplit_poi	-	association_pair_batch_receiver_checks	light	-	-
 sp-lanes	panzk-zkvm	test:cycle_tab	-	tab_escrow_batch_capacity	heavy	PANZK_TAB_COPIES=1,8,32 DSIG_THREADS=4 RAYON_NUM_THREADS=4	--ignored --nocapture
 pyret-g3	path:panzk/research/bank	bin:bank-xof	-	plan::tests::equal_suffix_with_different_predecessors_stays_distinct	light	-	-
-mesh-market	dreggference-node	test:full_system_litesvm_acceptance	-	enrolment registry_roster	light	DREGG_PROGRAM_SO=/home/ember/mdpool/dww-integ/sbf/current/dreggference_program.so DREGG_COL_DISPUTE_SO=/home/ember/mdpool/dww-integ/sbf/current/dreggference_col_dispute.so QSAG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/qsag_solana_sbf.so	--nocapture
+mesh-market	dreggference-node	test:full_system_litesvm_acceptance	-	enrolment registry_roster	light	DREGG_PROGRAM_SO=/home/ember/mdpool/dww-integ/sbf/current/dreggference_program.so DREGG_COL_DISPUTE_SO=/home/ember/mdpool/dww-integ/sbf/current/dreggference_col_dispute.so	--nocapture
 pyret-g5	dreggference-node	bin:buy-confidential	-	-	light	-	-
 pyret-g5	dreggference-node	example:private_step	-	delivery::tests	light	-	-
 pyret-g5	dreggference-sdk	example:private_purchase	-	tender::tests	light	-	-
@@ -210,7 +210,6 @@ certcall-receipt-zkvm	panzk-zkvm	lib	-	zktls_oracle::tests::pqtlsn:: a_pqtlsn_or
 certcall-receipt-zkvm	panzk-zkvm	lib	-	everyday80_folded_delegation_and_private_api_evidence_settle_one_tab_action	heavy	-	--nocapture
 mesh-market	dreggference-wire	lib	-	fiat_escrow::tests	light	-	-
 mesh-market	dreggference-sdk	lib	-	fiat_escrow::tests	light	-	-
-mesh-market	qsag-core	lib	-	reference_ev80_signature_checks_at_its_leaf	light	-	-
 mesh-market	dreggference-sdk	test:pool5_payword102_and_relayer_litesvm	-	litesvm_opcode124_fiat_escrow_released_by_its_committee	light	DREGG_PROGRAM_SO=/home/ember/mdpool/dww-integ/sbf/current/dreggference_program.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture
 provercore	dsig-binfield	lib	-	ext::tests::every_backend_kernel_matches_schoolbook pcs::tests::fiber_folds_are_the_stepwise_folds	light	-	-
 provercore	dsig-binfield	lib	-	ext::tests::every_backend_kernel_matches_schoolbook pcs::tests::fiber_folds_are_the_stepwise_folds verify_kat	light	DSIG_CLMUL=portable	-
@@ -228,15 +227,13 @@ semvm-cost	panzk-zkvm	lib	-	dag_pcd_reconvergent_diamond_cone_hiding_standard128
 evmlift	dreggference-sdk	test:evm_weth9_cycle	-	weth9_transfers_fold	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 provercore	dsig-sheetpan	lib	-	structured::tests::evaluator_tables_and_kept_sums_match_direct_evaluation structured::tests::shifted_and_child_eq_kernels_match_dense_sums weight_sink::tests::word_grids_match_their_word_products	light	-	-
 authmesh	dreggference-sdk	test:mesh_release	-	a_folded_claim_releases_through_two_seats_without_showing_its_chain	light	-	-
-authmesh	qsag-cred	lib	cap-fold	cap_fold::tests::presentation_round_trip_and_context_binding	light	-	-
+authmesh	panzk-zkvm	lib	-	cap_fold::tests::presentation_round_trip_and_context_binding	light	-	-
 authmesh	panzk-zkvm	lib	-	bushel_cap_fold::tests::a_folded_presentation_authorizes bushel_cap_fold::tests::a_presentation_is_bound bushel_cap_fold::tests::enrollment_names_each_key	light	-	-
 sp-work	dsig-sheetpan	lib	-	work::tests::program_blocks	light	-	--nocapture
 authmesh	panzk-passkey	lib	-	delegation::tests::	light	-	-
 authmesh	keygate-solana-policy	lib	-	passkey::tests::the_owners_tap passkey::tests::challenge_matches channel::tests::rejects_fee_misaccounting channel::tests::an_expired_policy	light	-	-
 authmesh	keygate-broker	test:passkey_channel	-	enrollment_binds_channel_cap_and_expiry a_delegation_whose_expiry_epoch_has_passed one_tap_enrolls	light	-	-
 certcall-gates	dsig-dark-coord	lib	-	pqtlsn_gates_release_for_a_receipt_bound_to_the_claimants_eph_root	light	-	-
-authmesh	qsag-policy	lib	-	capability_binding_distinguishes_complete_intents	light	-	-
-authmesh	path:qsag/validation	test:cross_crate_custody_cred_policy_e2e	-	e2e_policy_authmesh_grant_to_threshold_mldsa_signing	heavy	-	-
 authmesh	dregg-authmesh	lib	-	record::	light	-	-
 runtime	panzk-zkvm	test:cell_tab	-	tab_cell_is_called_proved_forked_and_adopted	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 runtime	panzk-zkvm	test:cell_kit	-	a_voice_cell_is_opened_speaks_in_order_and_is_proved a_capability_is_minted_derived_and_exercised_only_when_vouched	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
@@ -244,7 +241,7 @@ runtime	panzk-zkvm	test:cell_kit	-	a_voice_turn_costs a_capability_turn_costs an
 runtime	panzk-zkvm	test:cell_kit	-	a_derived_capability_is_exercised_once_after_a_join_with_its_parent	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 runtime	panzk-zkvm	test:cell_home	-	a_voice_a_capability_and_an_escrow_are_cells_of_one_home_registration	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 runtime-hash	panzk-zkvm	test:cell_kit	-	an_escrow_pins_the_chain_id_its_class_computes	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
-authmesh	qsag-cred	lib	-	tab::tests::tab_sibling_double_grant tab::tests::tab_delegation_tree_ceiling tab::tests::tab_rolling_lease tab::tests::tab_ten_worker_fanout tab::tests::tab_payword_caveats tab::tests::partitioned_counters_spend_locally	light	-	-
+authmesh	panzk-zkvm	lib	-	tab::tests::tab_sibling_double_grant tab::tests::tab_delegation_tree_ceiling tab::tests::tab_rolling_lease tab::tests::tab_ten_worker_fanout tab::tests::tab_payword_caveats tab::tests::partitioned_counters_spend_locally	light	-	-
 toolcalls	dregg-toolcall	lib	-	tests::	light	-	-
 certcall-gates	panzk-zktls	test:witnessed_call_receipt	-	a_receipts_fact_names_its_server_under_the_verifiers_roots	light	-	-
 certcall-gates	panzk-zkvm	lib	-	a_pqtlsn_fact_discharges_a_pin_naming_its_server_under_its_roots expressive_semdsl_defeasible_zolean_and_pqtlsn_membranes_gate_co_receipts	light	-	-
@@ -447,3 +444,5 @@ ssq34-span	panzk-zkvm	test:solana_squared_e2e	-	span::l1_refuses	light	-	--nocap
 ssq34-treasury	panzk-zkvm	lib	-	solana_squared::step::l1_floor::	heavy	-	--nocapture
 ssq34-treasury	panzk-zkvm	test:solana_squared_e2e	-	treasury::l1_admits	heavy	-	--nocapture
 webgpu	dsig-binfield	lib	-	pcs::code_device::tests	light	-	-
+authmesh	dsig-mldsa	lib	-	-	light	-	-
+mesh-market	dregg-belt	lib	std	-	light	-	-

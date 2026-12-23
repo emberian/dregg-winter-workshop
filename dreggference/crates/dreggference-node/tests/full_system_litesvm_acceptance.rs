@@ -120,7 +120,7 @@ fn forged_escrow_refused_at_http_tab_register() {
 
     // Foreign owner: valid bytes at the canonical address, owned by another deployed SBF program.
     let (forged, bytes) = escrow_bytes_for_fresh_payer(&d, [0x44; 32]);
-    d.rpc.lock().chain.set_raw_account(forged, bytes.clone(), d.foreign_id).unwrap();
+    d.rpc.lock().chain.set_raw_account(forged, bytes.clone(), d.court_id).unwrap();
     let err = client.register_tab(forged.as_array()).unwrap_err().to_string();
     assert!(err.contains("400") && err.contains("not the escrow program"), "{err}");
     assert!(!registered(&srv, &forged));

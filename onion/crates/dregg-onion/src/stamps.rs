@@ -6,7 +6,7 @@
 //!   Replaces Blind RSA-2048 with a hash-based Merkle-anonymous credential backed by a
 //!   single-source Lean 4 `SlabCircuit` (`PanZk.Authmesh.OnionStampSlabEmit`, embedded as
 //!   [`ONION_STAMP_D16_SLBC`]) and NIST FIPS 204 `ML-DSA-44` batch-root signatures
-//!   (`qsag_cred::fips204_ntt`). Because blind issuance is a single non-interactive commitment
+//!   (`dsig_mldsa`). Because blind issuance is a single non-interactive commitment
 //!   admission (`leaf = TurboSHAKE256("DRGSTMP2/LEAF/v1" || epoch || relay_tier || auth_ticks || secret)`)
 //!   with zero linear interactive blind rounds, concurrent issuance has no ROS / Wagner `k`-tree
 //!   problem.
@@ -79,7 +79,7 @@ use dsig_slab::blinded_port::{digest50_pub_words, turboshake12_commit_trace};
 use dsig_slab::slab_circuit::{
     LoadedSlabCircuit, SlabCircuitError, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit,
 };
-use qsag_cred::fips204_ntt::{
+use dsig_mldsa::{
     MlDsaLevel, MlDsaSigningKey, ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic, ml_dsa_verify,
 };
 use rand::RngCore;
@@ -769,7 +769,7 @@ pub struct PqMintPublicKey {
 impl PqMintPublicKey {
     /// Parse a canonical `1,312 B` FIPS 204 `ML-DSA-44` public key.
     pub fn from_bytes(bytes: [u8; MLDSA44_PK_BYTES]) -> Result<Self, StampError> {
-        if qsag_cred::fips204_ntt::pk_decode(&MlDsaLevel::MlDsa44.params(), &bytes).is_none() {
+        if dsig_mldsa::pk_decode(&MlDsaLevel::MlDsa44.params(), &bytes).is_none() {
             return Err(StampError::BadPublicKey("invalid ML-DSA-44 public key encoding"));
         }
         Ok(Self { principal: PrincipalGenesis::of_key(&bytes).id(), pk_bytes: bytes })

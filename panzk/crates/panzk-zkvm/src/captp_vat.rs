@@ -220,18 +220,18 @@ pub trait WormholeSigner {
     fn sign(&self, msg: &[u8], ctx: &[u8]) -> Result<[u8; MLDSA44_SIG_LEN], CapTpError>;
 }
 
-/// Real post-quantum FIPS 204 `ML-DSA-44` vat signer backed by `qsag_cred`.
+/// Real post-quantum FIPS 204 `ML-DSA-44` vat signer backed by `dsig_mldsa`.
 #[cfg(any(test, feature = "cap-fold"))]
 pub struct MlDsa44VatSigner {
     pk: [u8; MLDSA44_PK_LEN],
-    sk: qsag_cred::MlDsaSigningKey,
+    sk: dsig_mldsa::MlDsaSigningKey,
 }
 
 #[cfg(any(test, feature = "cap-fold"))]
 impl MlDsa44VatSigner {
     pub fn from_seed(seed: [u8; 32]) -> Self {
         let (pk_vec, sk) =
-            qsag_cred::ml_dsa_keygen_from_seed(qsag_cred::MlDsaLevel::MlDsa44, &seed);
+            dsig_mldsa::ml_dsa_keygen_from_seed(dsig_mldsa::MlDsaLevel::MlDsa44, &seed);
         let pk: [u8; MLDSA44_PK_LEN] = pk_vec
             .try_into()
             .expect("FIPS 204 ML-DSA-44 public key is 1312 bytes");
@@ -250,7 +250,7 @@ impl WormholeSigner for MlDsa44VatSigner {
     }
 
     fn sign(&self, msg: &[u8], ctx: &[u8]) -> Result<[u8; MLDSA44_SIG_LEN], CapTpError> {
-        let sig_vec = qsag_cred::ml_dsa_sign_deterministic(&self.sk, msg, ctx)
+        let sig_vec = dsig_mldsa::ml_dsa_sign_deterministic(&self.sk, msg, ctx)
             .ok_or(CapTpError::SigningFailed)?;
         sig_vec.try_into().map_err(|_| CapTpError::SigningFailed)
     }

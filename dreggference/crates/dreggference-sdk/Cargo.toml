@@ -25,8 +25,10 @@ dsig-solana-wire = { path = "../../../dsig-v2/crates/dsig-solana-wire", default-
 panzk-passkey = { workspace = true }
 panzk-zktls = { workspace = true }
 panzk-zkvm = { workspace = true }
-qsag-core = { workspace = true }
-qsag-cred = { workspace = true }
+dsig-mldsa = { workspace = true }
+# The hash steps of a fiat seat's Jorts key, shared with the program that checks it.
+pqtlsn-sol-wire = { workspace = true }
+pqtlsn-wire = { workspace = true }
 solana-address = { version = ">=2.7.0, <2.9", features = ["curve25519", "sha2"] }
 solana-compute-budget-interface = "~3.1.0"
 solana-instruction = "~3.5.0"

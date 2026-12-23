@@ -2213,11 +2213,11 @@ mod tests {
     #[test]
     fn a_worker_stream_receipt_fills_a_model_call_only_under_the_pinned_key_and_query() {
         let (pk, sk) =
-            qsag_cred::ml_dsa_keygen_from_seed(qsag_cred::MlDsaLevel::MlDsa44, &[0x21; 32]);
+            dsig_mldsa::ml_dsa_keygen_from_seed(dsig_mldsa::MlDsaLevel::MlDsa44, &[0x21; 32]);
         let pk_hash = sha256(&[&pk]);
         let attest = |body: &WorkerStreamReceiptBody| {
             let kind = MldsaJobKind::StreamReceipt;
-            let sig = qsag_cred::ml_dsa_sign_deterministic(
+            let sig = dsig_mldsa::ml_dsa_sign_deterministic(
                 &sk,
                 &kind.attest_message(&body.digest(sha256)),
                 kind.ctx(),
@@ -2282,10 +2282,10 @@ mod tests {
         ));
         // A receipt signed by a key the form did not pin, whichever hash the body claims.
         let (pk2, sk2) =
-            qsag_cred::ml_dsa_keygen_from_seed(qsag_cred::MlDsaLevel::MlDsa44, &[0x22; 32]);
+            dsig_mldsa::ml_dsa_keygen_from_seed(dsig_mldsa::MlDsaLevel::MlDsa44, &[0x22; 32]);
         let by_other = |body: &WorkerStreamReceiptBody| {
             let kind = MldsaJobKind::StreamReceipt;
-            let sig = qsag_cred::ml_dsa_sign_deterministic(
+            let sig = dsig_mldsa::ml_dsa_sign_deterministic(
                 &sk2,
                 &kind.attest_message(&body.digest(sha256)),
                 kind.ctx(),

@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! `#![no_std]` `DRGPOOL4` anonymous 4-ary `TurboSHAKE256` Merkle pool (`D = 10`, `4^10 = 1,048,576`
 //! leaves), its two-tier root history, the `DRGPVLT4` pool vault with its pinned zero-knowledge
-//! spend gate, the `[b"poolnull", pool_id, nullifier]` single-use spend record, and `qsag`
-//! `PQVAULT2` `SPEND_ATOMIC_1TX_POOL` (`Ev80-1TX` / `Cat1-1TX`) pool-funding wire helpers.
+//! spend gate, and the `[b"poolnull", pool_id, nullifier]` single-use spend record.
 //!
 //! **Root history.** A prover's proof names one pool root, which must still be known when the
 //! claim lands. A ring of recent roots alone lets anyone evict that root by depositing as many
@@ -51,19 +50,6 @@ pub const SEED_ANON_POOL_VAULT: &[u8] = b"anonpool_vault";
 /// `[SEED_POOL_NULLIFIER, pool_id, nullifier]`.
 pub const SEED_POOL_NULLIFIER: &[u8] = b"poolnull";
 
-/// `DEPOSIT_ANON_POOL_LEAF` funding mode: direct signer System Program lamport transfer.
-pub const DEPOSIT_MODE_DIRECT_SIGNER: u8 = 0;
-/// `DEPOSIT_ANON_POOL_LEAF` funding mode: atomic co-execution with immediately preceding
-/// `qsag` `PQVAULT2` `SPEND_ATOMIC_1TX_POOL` instruction in the same Solana transaction.
-pub const DEPOSIT_MODE_QSAG_ATOMIC_1TX: u8 = 1;
-
-/// `qsag` `PQVAULT2` account discriminator (`8` bytes).
-pub const QSAG_VAULT_MAGIC: [u8; 8] = *b"PQVAULT2";
-/// Byte offset of vault profile tag inside a `qsag` `PQVAULT2` account.
-pub const QSAG_VAULT_PROFILE_OFFSET: usize = 8;
-/// Exact byte length of a `qsag` `PQVAULT2` account (`360 B`).
-pub const QSAG_VAULT_BYTES: usize = 360;
-
 /// Domain tag for deriving the canonical single-spend `ticket_nonce` for a pool (`pool_id`).
 pub const POOL_SPEND_NONCE_DOMAIN: &[u8] = b"DRGDEL02/SPEND-TICKET/v1";
 /// Domain tag for deriving per-channel re-delegation `ticket_nonce` values (disjoint from spend).
@@ -71,7 +57,7 @@ pub const POOL_REDELEGATE_NONCE_DOMAIN: &[u8] = b"DRGDEL02/REDELEGATE/v1";
 
 /// Production 4-ary `TurboSHAKE256` `DRGPOOL4` Merkle pool depth (`4^10 = 1,048,576` leaves).
 pub const ANON_POOL_DEPTH: usize = POOL_QUAD_DEPTH;
-/// Fast-ring capacity of a `DRGPOOL4` 4-ary pool (`214` recent roots; `10,006 B` packed account).
+/// Fast-ring capacity of a `DRGPOOL4` 4-ary pool (`214` recent roots; `9,942 B` packed account).
 pub const RECENT_ROOTS_CAP: usize = 214;
 /// Checkpoint-ring capacity: the roots after the last `64` deposits whose count is a multiple of
 /// [`CHECKPOINT_INTERVAL`].
@@ -146,28 +132,6 @@ pub const fn zk_stage_payload_off_for_tier(tier: u8) -> Option<usize> {
 pub const ZK_PHASE_FROZEN: u8 = 1;
 /// Phase of a stage whose proof verified.
 pub const ZK_PHASE_VERIFIED: u8 = 3;
-
-/// `qsag` `PQVAULT2` `SPEND_ATOMIC_1TX_POOL` instruction opcode: an atomic spend whose signed
-/// digest ([`qsag_pool_spend_digest_1tx`]) also covers the `(pool_id, id_leaf)` it carries.
-pub const QSAG_OP_SPEND_ATOMIC_1TX_POOL: u8 = 6;
-/// `qsag` `Ev80-1TX` vault profile ID (`n = 20`, `868 B` signature, `941 B` pool-spend ix data).
-pub const QSAG_PROFILE_EV80_1TX: u8 = 1;
-/// `qsag` `Cat1-1TX` vault profile ID (`n = 16`, `696 B` signature, `769 B` pool-spend ix data).
-pub const QSAG_PROFILE_CAT1_1TX: u8 = 4;
-pub const QSAG_EV80_N: usize = 20;
-pub const QSAG_CAT1_N: usize = 16;
-pub const QSAG_EV80_SIG_BYTES: usize = 868;
-pub const QSAG_CAT1_SIG_BYTES: usize = 696;
-pub const QSAG_MAX_LEAVES: usize = 1 << 10;
-/// Exact `SPEND_ATOMIC_1TX_POOL` instruction length for `Ev80-1TX`:
-/// `1 (op) + 64 (pool_id, id_leaf) + 8 (amount) + 868 (sig)`.
-pub const QSAG_EV80_SPEND_IX_BYTES: usize = 1 + 64 + 8 + QSAG_EV80_SIG_BYTES;
-/// Exact `SPEND_ATOMIC_1TX_POOL` instruction length for `Cat1-1TX`:
-/// `1 (op) + 64 (pool_id, id_leaf) + 8 (amount) + 696 (sig)`.
-pub const QSAG_CAT1_SPEND_IX_BYTES: usize = 1 + 64 + 8 + QSAG_CAT1_SIG_BYTES;
-
-const QSAG_DOMAIN_TAG: &[u8; 18] = b"QSAG.SOL.DOMAIN.v2";
-const QSAG_POOL_SPEND1_TAG: &[u8; 23] = b"QSAG.SOL.POOL.SPEND1.v2";
 
 // ---------------------------------------------------------------------------
 // Zero-dependency `#![no_std]` BLAKE3 single-block compression (`0x0b` / `0x1b`)
@@ -379,8 +343,6 @@ pub enum AnonPoolError {
     InvalidDepth,
     DepthMismatch,
     InvalidDenomination,
-    /// Exactly one of `qsag_vault` and `qsag_program` is zero.
-    UnpinnedQsagProgram,
     InvalidSpendTicketNonce,
     ZeroLeaf,
     PoolFull,
@@ -647,25 +609,23 @@ pub mod pool_off {
     pub const POOL_ID: usize = 8; // 32
     pub const PAYMENT_MINT: usize = 40; // 32
     pub const DENOMINATION: usize = 72; // 8
-    pub const QSAG_VAULT: usize = 80; // 32
-    pub const QSAG_PROGRAM: usize = 112; // 32
-    pub const DEPTH: usize = 144; // 1
-    pub const BUMP: usize = 145; // 1
-    pub const NEXT_LEAF_INDEX: usize = 146; // 4
+    pub const DEPTH: usize = 80; // 1
+    pub const BUMP: usize = 81; // 1
+    pub const NEXT_LEAF_INDEX: usize = 82; // 4
     /// 4-ary frontier: `POOL_QUAD_DEPTH * 3 * 32 = 960 B`.
-    pub const FRONTIER: usize = 150;
+    pub const FRONTIER: usize = 86;
     /// Fast root ring: `RECENT_ROOTS_CAP * 32 = 6,848 B`.
     pub const RECENT_ROOTS: usize = FRONTIER + super::POOL_QUAD_DEPTH * 96;
     /// Checkpoint root ring: `CHECKPOINT_ROOTS_CAP * 32 = 2,048 B`.
     pub const CHECKPOINT_ROOTS: usize = RECENT_ROOTS + super::RECENT_ROOTS_CAP * 32;
 }
 
-/// Exact packed `DRGPOOL4` account size (`10,006 B`, under the `10,240 B` one `create_account` CPI
+/// Exact packed `DRGPOOL4` account size (`9,942 B`, under the `10,240 B` one `create_account` CPI
 /// may allocate).
 pub const ANON_POOL_STATE_LEN: usize = pool_off::CHECKPOINT_ROOTS + CHECKPOINT_ROOTS_CAP * 32;
 
 const _: () = {
-    assert!(ANON_POOL_STATE_LEN == 10_006);
+    assert!(ANON_POOL_STATE_LEN == 9_942);
 };
 
 /// Creation parameters of a `DRGPOOL4` pool.
@@ -675,25 +635,17 @@ pub struct AnonPoolParams {
     pub payment_mint: [u8; 32],
     /// Fixed deposit and channel-open denomination (prevents deposit/open amount correlation).
     pub denomination: u64,
-    /// Authorized `qsag` `PQVAULT2` treasury PDA that funds deposits via `SPEND_ATOMIC_1TX_POOL`
-    /// (all-zero: the pool takes no `qsag`-funded deposit).
-    pub qsag_vault: [u8; 32],
-    /// The `qsag` program that owns `qsag_vault`, the only program whose spend funds a deposit
-    /// (all-zero exactly when `qsag_vault` is).
-    pub qsag_program: [u8; 32],
     /// 4-ary tree depth `D` in `1..=POOL_QUAD_DEPTH` (`10` => `4^10 = 1,048,576` leaves).
     pub depth: u8,
     pub bump: u8,
 }
 
-/// Compact header snapshot of an on-chain `DRGPOOL4` [`AnonPoolState`] (`150 B`, safe on SBF stack).
+/// Compact header snapshot of an on-chain `DRGPOOL4` [`AnonPoolState`] (`86 B`, safe on SBF stack).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AnonPoolHeader {
     pub pool_id: [u8; 32],
     pub payment_mint: [u8; 32],
     pub denomination: u64,
-    pub qsag_vault: [u8; 32],
-    pub qsag_program: [u8; 32],
     pub depth: u8,
     pub bump: u8,
     pub next_leaf_index: u32,
@@ -729,11 +681,11 @@ impl AnonPoolHeader {
 }
 
 /// Zero-copy view of an on-chain `DRGPOOL4` incremental 4-ary `TurboSHAKE256` Merkle pool account
-/// (`10,006 B`): header, `D`-level 3-sibling frontier, `214`-entry fast root ring, and
+/// (`9,942 B`): header, `D`-level 3-sibling frontier, `214`-entry fast root ring, and
 /// `64`-entry checkpoint root ring (every `64`th deposit, `4,096`-deposit eviction resistance).
 ///
 /// Ring positions and fill counts are derived purely from `next_leaf_index`. Every accessor reads
-/// the account bytes in place, so SBF handlers never copy the `10,006 B` account onto their `4 KiB`
+/// the account bytes in place, so SBF handlers never copy the `9,942 B` account onto their `4 KiB`
 /// stack frame. `D` is `&[u8]` for reads, `&mut [u8]` for inserts, and `Box<[u8]>` on host
 /// coordinators.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -806,7 +758,7 @@ impl<D: AsRef<[u8]>> AnonPoolState<D> {
         self.data.as_ref()
     }
 
-    /// Underlying packed `DRGPOOL4` account bytes (`ANON_POOL_STATE_LEN = 10,006 B`).
+    /// Underlying packed `DRGPOOL4` account bytes (`ANON_POOL_STATE_LEN = 9,942 B`).
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
         self.data.as_ref()
@@ -833,16 +785,6 @@ impl<D: AsRef<[u8]>> AnonPoolState<D> {
     }
 
     #[inline]
-    pub fn qsag_vault(&self) -> &[u8; 32] {
-        arr32(self.bytes(), pool_off::QSAG_VAULT)
-    }
-
-    #[inline]
-    pub fn qsag_program(&self) -> &[u8; 32] {
-        arr32(self.bytes(), pool_off::QSAG_PROGRAM)
-    }
-
-    #[inline]
     pub fn depth(&self) -> u8 {
         self.bytes()[pool_off::DEPTH]
     }
@@ -863,15 +805,13 @@ impl<D: AsRef<[u8]>> AnonPoolState<D> {
         )
     }
 
-    /// Compact `150 B` header snapshot safe to copy across account borrow boundaries on SBF.
+    /// Compact `86 B` header snapshot safe to copy across account borrow boundaries on SBF.
     #[inline]
     pub fn header(&self) -> AnonPoolHeader {
         AnonPoolHeader {
             pool_id: *self.pool_id(),
             payment_mint: *self.payment_mint(),
             denomination: self.denomination(),
-            qsag_vault: *self.qsag_vault(),
-            qsag_program: *self.qsag_program(),
             depth: self.depth(),
             bump: self.bump(),
             next_leaf_index: self.next_leaf_index(),
@@ -1068,9 +1008,6 @@ impl<D: AsRef<[u8]> + AsMut<[u8]>> AnonPoolState<D> {
         if p.denomination == 0 {
             return Err(AnonPoolError::InvalidDenomination);
         }
-        if is_zero_32(&p.qsag_vault) != is_zero_32(&p.qsag_program) {
-            return Err(AnonPoolError::UnpinnedQsagProgram);
-        }
         let b = data.as_mut();
         if b.len() != ANON_POOL_STATE_LEN || b[pool_off::DISC..pool_off::DISC + 8] != [0u8; 8] {
             return Err(AnonPoolError::AlreadyInitialized);
@@ -1081,8 +1018,6 @@ impl<D: AsRef<[u8]> + AsMut<[u8]>> AnonPoolState<D> {
         b[pool_off::PAYMENT_MINT..pool_off::PAYMENT_MINT + 32].copy_from_slice(&p.payment_mint);
         b[pool_off::DENOMINATION..pool_off::DENOMINATION + 8]
             .copy_from_slice(&p.denomination.to_le_bytes());
-        b[pool_off::QSAG_VAULT..pool_off::QSAG_VAULT + 32].copy_from_slice(&p.qsag_vault);
-        b[pool_off::QSAG_PROGRAM..pool_off::QSAG_PROGRAM + 32].copy_from_slice(&p.qsag_program);
         b[pool_off::DEPTH] = p.depth;
         b[pool_off::BUMP] = p.bump;
         b[pool_off::RECENT_ROOTS..pool_off::RECENT_ROOTS + 32]
@@ -1143,7 +1078,7 @@ impl<D: AsRef<[u8]> + AsMut<[u8]>> AnonPoolState<D> {
 #[cfg(feature = "alloc")]
 impl AnonPoolState<Box<[u8]>> {
     /// Allocate a zero-initialized `ANON_POOL_STATE_LEN`-byte buffer on the heap and initialize a
-    /// 4-ary `TurboSHAKE256` `DRGPOOL4` pool in place without ever placing `10,006 B` on the stack.
+    /// 4-ary `TurboSHAKE256` `DRGPOOL4` pool in place without ever placing `9,942 B` on the stack.
     pub fn new_boxed(p: &AnonPoolParams) -> Result<Self, AnonPoolError> {
         let buf = alloc::vec![0u8; ANON_POOL_STATE_LEN].into_boxed_slice();
         Self::init(buf, p)
@@ -1170,8 +1105,8 @@ pub const POOL_VAULT_STATE_LEN: usize = vault_off::SPEND_VK_DIGEST + 32;
 /// (`DRGPVLT4`, `136 B`, `#![no_std]`).
 ///
 /// Tracks `liability_lamports` across every `DEPOSIT_ANON_POOL_LEAF` (`+denomination`) and
-/// `OPEN_ANON_POOL_TAB` (`-denomination`) so neither a malformed `qsag` co-execution nor a
-/// rent-draining debit can violate pool SOL conservation, and pins the pool's [`PoolSpendGate`].
+/// `OPEN_ANON_POOL_TAB` (`-denomination`) so no underfunded deposit or rent-draining
+/// debit can violate pool SOL conservation, and pins the pool's [`PoolSpendGate`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PoolVaultState<D> {
     data: D,
@@ -1365,21 +1300,19 @@ impl PoolNullifierRecord {
 // On-Chain Instruction Payloads (`INIT_ANON_POOL`, `DEPOSIT_ANON_POOL_LEAF`, `OPEN_ANON_POOL_TAB`)
 // ---------------------------------------------------------------------------
 
-/// Instruction payload for `INIT_ANON_POOL` (opcode `17`, `201 B` body): the pool parameters and
+/// Instruction payload for `INIT_ANON_POOL` (opcode `17`, `137 B` body): the pool parameters and
 /// the vault's [`PoolSpendGate`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InitAnonPoolArgs {
     pub pool_id: [u8; 32],
     pub payment_mint: [u8; 32],
     pub denomination: u64,
-    pub qsag_vault: [u8; 32],
-    pub qsag_program: [u8; 32],
     pub depth: u8,
     pub gate: PoolSpendGate,
 }
 
 impl InitAnonPoolArgs {
-    pub const BODY_LEN: usize = 32 + 32 + 8 + 32 + 32 + 1 + 32 + 32;
+    pub const BODY_LEN: usize = 32 + 32 + 8 + 1 + 32 + 32;
 
     pub fn encode_bytes(&self) -> [u8; 1 + Self::BODY_LEN] {
         let mut out = [0u8; 1 + Self::BODY_LEN];
@@ -1387,11 +1320,9 @@ impl InitAnonPoolArgs {
         out[1..33].copy_from_slice(&self.pool_id);
         out[33..65].copy_from_slice(&self.payment_mint);
         out[65..73].copy_from_slice(&self.denomination.to_le_bytes());
-        out[73..105].copy_from_slice(&self.qsag_vault);
-        out[105..137].copy_from_slice(&self.qsag_program);
-        out[137] = self.depth;
-        out[138..170].copy_from_slice(&self.gate.verifier_program);
-        out[170..202].copy_from_slice(&self.gate.spend_vk_digest);
+        out[73] = self.depth;
+        out[74..106].copy_from_slice(&self.gate.verifier_program);
+        out[106..138].copy_from_slice(&self.gate.spend_vk_digest);
         out
     }
 
@@ -1403,50 +1334,33 @@ impl InitAnonPoolArgs {
             pool_id: body[0..32].try_into().ok()?,
             payment_mint: body[32..64].try_into().ok()?,
             denomination: u64::from_le_bytes(body[64..72].try_into().ok()?),
-            qsag_vault: body[72..104].try_into().ok()?,
-            qsag_program: body[104..136].try_into().ok()?,
-            depth: body[136],
+            depth: body[72],
             gate: PoolSpendGate {
-                verifier_program: body[137..169].try_into().ok()?,
-                spend_vk_digest: body[169..201].try_into().ok()?,
+                verifier_program: body[73..105].try_into().ok()?,
+                spend_vk_digest: body[105..137].try_into().ok()?,
             },
         })
     }
 }
 
-/// Instruction payload for `DEPOSIT_ANON_POOL_LEAF` (opcode `18`, `33 B` body).
+/// Instruction payload for `DEPOSIT_ANON_POOL_LEAF` (opcode `18`, `32 B` body).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DepositAnonPoolLeafArgs {
-    /// [`DEPOSIT_MODE_DIRECT_SIGNER`] (`0`) or [`DEPOSIT_MODE_QSAG_ATOMIC_1TX`] (`1`).
-    pub funding_mode: u8,
     pub id_leaf: [u8; 32],
 }
 
 impl DepositAnonPoolLeafArgs {
-    pub const BODY_LEN: usize = 1 + 32;
+    pub const BODY_LEN: usize = 32;
 
     pub fn encode_bytes(&self) -> [u8; 1 + Self::BODY_LEN] {
         let mut out = [0u8; 1 + Self::BODY_LEN];
         out[0] = crate::protocol::ix::DEPOSIT_ANON_POOL_LEAF;
-        out[1] = self.funding_mode;
-        out[2..34].copy_from_slice(&self.id_leaf);
+        out[1..].copy_from_slice(&self.id_leaf);
         out
     }
 
     pub fn decode(body: &[u8]) -> Option<Self> {
-        if body.len() != Self::BODY_LEN {
-            return None;
-        }
-        let funding_mode = body[0];
-        if funding_mode != DEPOSIT_MODE_DIRECT_SIGNER
-            && funding_mode != DEPOSIT_MODE_QSAG_ATOMIC_1TX
-        {
-            return None;
-        }
-        Some(Self {
-            funding_mode,
-            id_leaf: body[1..33].try_into().ok()?,
-        })
+        Some(Self { id_leaf: body.try_into().ok()? })
     }
 }
 
@@ -1492,7 +1406,7 @@ impl OpenAnonPoolTabArgs {
 }
 
 // ---------------------------------------------------------------------------
-// `qsag` `PQVAULT2` `SPEND_ATOMIC_1TX_POOL` Pool Funding Helpers (`#![no_std]`)
+// Keccak-256 over the runtime syscall or the host sponge
 // ---------------------------------------------------------------------------
 
 /// Murmur3-32 Solana SBPFv3 static syscall hash (identical to `solana_define_syscall::sys_hash`).
@@ -1572,158 +1486,6 @@ pub(crate) fn keccak256_parts(parts: &[&[u8]]) -> [u8; 32] {
     }
 }
 
-/// Compute the `qsag` `PQVAULT2` migration domain (`Keccak-256`, byte-identical to
-/// `qsag-solana-sbf::wire::migration_domain`; uses `sol_keccak256` on `target_os = "solana"`).
-pub fn qsag_migration_domain(
-    genesis: &[u8; 32],
-    qsag_program_id: &[u8; 32],
-    qsag_vault: &[u8; 32],
-) -> [u8; 32] {
-    let mut frame = [0u8; 18 + 32 + 32 + 32];
-    frame[..18].copy_from_slice(QSAG_DOMAIN_TAG);
-    frame[18..50].copy_from_slice(genesis);
-    frame[50..82].copy_from_slice(qsag_program_id);
-    frame[82..114].copy_from_slice(qsag_vault);
-    keccak256_hash(&frame)
-}
-
-/// Compute the exact `SPEND_ATOMIC_1TX_POOL` anonymous-pool funding digest (`Ev80-1TX` or `Cat1-1TX`)
-/// binding `(domain, vault, profile, pk_seed, pk_root, pool_id, id_leaf, recipient, amount, leaf)`
-/// under domain tag `QSAG.SOL.POOL.SPEND1.v2` (uses `sol_keccak256` on `target_os = "solana"`).
-///
-/// Binding `pool_id` and `id_leaf` directly into the signed one-time digest prevents a mempool
-/// observer from hijacking a pending funding signature and substituting their own `id_leaf`.
-#[allow(clippy::too_many_arguments)]
-pub fn qsag_pool_spend_digest_1tx(
-    domain: &[u8; 32],
-    qsag_vault: &[u8; 32],
-    profile: u8,
-    pk_seed: &[u8],
-    pk_root: &[u8],
-    pool_id: &[u8; 32],
-    id_leaf: &[u8; 32],
-    recipient: &[u8; 32],
-    amount: u64,
-    leaf: u32,
-) -> Option<[u8; 32]> {
-    let expected_n = match profile {
-        QSAG_PROFILE_EV80_1TX => QSAG_EV80_N,
-        QSAG_PROFILE_CAT1_1TX => QSAG_CAT1_N,
-        _ => return None,
-    };
-    if pk_seed.len() != expected_n || pk_root.len() != expected_n {
-        return None;
-    }
-    if is_zero_32(pool_id) || is_zero_32(id_leaf) {
-        return None;
-    }
-    let mut frame = [0u8; 23 + 1 + 32 + 32 + 2 * QSAG_EV80_N + 32 + 32 + 32 + 8 + 4];
-    let mut p = 0;
-    frame[p..p + 23].copy_from_slice(QSAG_POOL_SPEND1_TAG);
-    p += 23;
-    frame[p] = profile;
-    p += 1;
-    frame[p..p + 32].copy_from_slice(domain);
-    p += 32;
-    frame[p..p + 32].copy_from_slice(qsag_vault);
-    p += 32;
-    frame[p..p + expected_n].copy_from_slice(pk_seed);
-    p += expected_n;
-    frame[p..p + expected_n].copy_from_slice(pk_root);
-    p += expected_n;
-    frame[p..p + 32].copy_from_slice(pool_id);
-    p += 32;
-    frame[p..p + 32].copy_from_slice(id_leaf);
-    p += 32;
-    frame[p..p + 32].copy_from_slice(recipient);
-    p += 32;
-    frame[p..p + 8].copy_from_slice(&amount.to_le_bytes());
-    p += 8;
-    frame[p..p + 4].copy_from_slice(&leaf.to_le_bytes());
-    p += 4;
-    Some(keccak256_hash(&frame[..p]))
-}
-
-/// Decoded `qsag` `SPEND_ATOMIC_1TX_POOL` pool-funding instruction (`941 B` for `Ev80-1TX`,
-/// `769 B` for `Cat1-1TX`). The `qsag` program verifies `sig` over
-/// [`qsag_pool_spend_digest_1tx`] of `pool_id` and `id_leaf`, so the deposit that follows it can
-/// insert no other leaf into no other pool.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct QsagPoolFundingIx<'a> {
-    pub profile: u8,
-    pub pool_id: [u8; 32],
-    pub id_leaf: [u8; 32],
-    pub amount: u64,
-    pub leaf: u32,
-    pub sig: &'a [u8],
-}
-
-const fn qsag_atomic_sig_bytes(profile: u8) -> Option<usize> {
-    match profile {
-        QSAG_PROFILE_EV80_1TX => Some(QSAG_EV80_SIG_BYTES),
-        QSAG_PROFILE_CAT1_1TX => Some(QSAG_CAT1_SIG_BYTES),
-        _ => None,
-    }
-}
-
-/// Encode a `qsag` `SPEND_ATOMIC_1TX_POOL` instruction
-/// (`[6] || pool_id || id_leaf || amount_le8 || jorts_sig`) into `dst`, returning its length
-/// (`941` for `Ev80-1TX`, `769` for `Cat1-1TX`).
-pub fn encode_qsag_spend_atomic_1tx(
-    profile: u8,
-    pool_id: &[u8; 32],
-    id_leaf: &[u8; 32],
-    amount: u64,
-    sig: &[u8],
-    dst: &mut [u8],
-) -> Option<usize> {
-    let want_sig = qsag_atomic_sig_bytes(profile)?;
-    let len = 1 + 64 + 8 + want_sig;
-    if sig.len() != want_sig || dst.len() < len || is_zero_32(pool_id) || is_zero_32(id_leaf) {
-        return None;
-    }
-    let leaf = u32::from_le_bytes(sig[0..4].try_into().ok()?);
-    if (leaf as usize) >= QSAG_MAX_LEAVES {
-        return None;
-    }
-    dst[0] = QSAG_OP_SPEND_ATOMIC_1TX_POOL;
-    dst[1..33].copy_from_slice(pool_id);
-    dst[33..65].copy_from_slice(id_leaf);
-    dst[65..73].copy_from_slice(&amount.to_le_bytes());
-    dst[73..len].copy_from_slice(sig);
-    Some(len)
-}
-
-/// Strictly decode a `qsag` `SPEND_ATOMIC_1TX_POOL` instruction for `profile`.
-pub fn decode_qsag_spend_atomic_1tx<'a>(
-    ix_data: &'a [u8],
-    profile: u8,
-) -> Option<QsagPoolFundingIx<'a>> {
-    let want_sig = qsag_atomic_sig_bytes(profile)?;
-    if ix_data.len() != 1 + 64 + 8 + want_sig || ix_data[0] != QSAG_OP_SPEND_ATOMIC_1TX_POOL {
-        return None;
-    }
-    let pool_id: [u8; 32] = ix_data[1..33].try_into().ok()?;
-    let id_leaf: [u8; 32] = ix_data[33..65].try_into().ok()?;
-    if is_zero_32(&pool_id) || is_zero_32(&id_leaf) {
-        return None;
-    }
-    let amount = u64::from_le_bytes(ix_data[65..73].try_into().ok()?);
-    let sig = &ix_data[73..];
-    let leaf = u32::from_le_bytes(sig[0..4].try_into().ok()?);
-    if (leaf as usize) >= QSAG_MAX_LEAVES {
-        return None;
-    }
-    Some(QsagPoolFundingIx {
-        profile,
-        pool_id,
-        id_leaf,
-        amount,
-        leaf,
-        sig,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1751,8 +1513,6 @@ mod tests {
             pool_id: [0x11; 32],
             payment_mint: [0x00; 32],
             denomination: 100_000_000,
-            qsag_vault: [0x22; 32],
-            qsag_program: [0x2B; 32],
             depth: ANON_POOL_DEPTH as u8,
             bump: 254,
         };
@@ -1806,9 +1566,9 @@ mod tests {
             );
         }
 
-        // Exact 10,006 B layout (< 10,240 B one-CPI PDA allocation), legacy `DRGPOOL2` rejection,
+        // Exact 9,942 B layout (< 10,240 B one-CPI PDA allocation), legacy `DRGPOOL2` rejection,
         // re-init refusal, and strict zero-fill canonical encoding checks.
-        assert_eq!(ANON_POOL_STATE_LEN, 10_006);
+        assert_eq!(ANON_POOL_STATE_LEN, 9_942);
         assert!(ANON_POOL_STATE_LEN < 10_240);
         assert_eq!(
             AnonPoolState::init(&mut acct.clone()[..], &params).err(),
@@ -1834,14 +1594,6 @@ mod tests {
         let pool = AnonPoolState::load_strict(&acct[..]).unwrap();
         assert_eq!(pool.current_root(), *roots.last().unwrap());
         assert_eq!(pool.next_leaf_index(), RECENT_ROOTS_CAP as u32 + 6);
-        assert_eq!(pool.qsag_vault(), &params.qsag_vault);
-        assert_eq!(pool.qsag_program(), &params.qsag_program);
-        for (qsag_vault, qsag_program) in [([0x22; 32], [0u8; 32]), ([0u8; 32], [0x2B; 32])] {
-            assert_eq!(
-                AnonPoolState::new_boxed(&AnonPoolParams { qsag_vault, qsag_program, ..params }).err(),
-                Some(AnonPoolError::UnpinnedQsagProgram)
-            );
-        }
 
         // Verify `#![no_std]` spend_ticket_nonce & redelegation_ticket_nonce match official blake3 crate.
         let want_spend_key = *blake3::hash(POOL_SPEND_NONCE_DOMAIN).as_bytes();
@@ -1908,291 +1660,20 @@ mod tests {
         assert_eq!(PoolNullifierRecord::unpack(&nbuf), Some(rec));
     }
 
+    /// The SBPFv3 static syscall hash of `sol_keccak256` is Agave's.
     #[test]
-    fn qsag_spend_atomic_1tx_wire_codec_and_mtu_fit() {
-        let mut fake_ev80_sig = [0xABu8; QSAG_EV80_SIG_BYTES];
-        fake_ev80_sig[0..4].copy_from_slice(&42u32.to_le_bytes());
-        let mut ix = [0u8; QSAG_EV80_SPEND_IX_BYTES];
-        let (bound_pool, bound_leaf) = ([0x11u8; 32], [0x77u8; 32]);
-        let n = encode_qsag_spend_atomic_1tx(
-            QSAG_PROFILE_EV80_1TX,
-            &bound_pool,
-            &bound_leaf,
-            100_000_000,
-            &fake_ev80_sig,
-            &mut ix,
-        )
-        .expect("encode Ev80-1TX");
-        assert_eq!(n, 941);
-        // 204 B Solana legacy tx envelope + 941 B ix = 1,145 B <= 1,232 B MTU!
-        assert!(204 + n <= 1_232);
-
-        let dec = decode_qsag_spend_atomic_1tx(&ix, QSAG_PROFILE_EV80_1TX).expect("decode");
-        assert_eq!((dec.pool_id, dec.id_leaf), (bound_pool, bound_leaf));
-        // The plain `SPEND_ATOMIC_1TX` opcode, whose signature covers no pool or leaf, and a
-        // zero pool or leaf are not pool funding.
-        let mut plain = ix;
-        plain[0] = 1;
-        assert!(decode_qsag_spend_atomic_1tx(&plain, QSAG_PROFILE_EV80_1TX).is_none());
-        let mut unbound = ix;
-        unbound[33..65].fill(0);
-        assert!(decode_qsag_spend_atomic_1tx(&unbound, QSAG_PROFILE_EV80_1TX).is_none());
-        assert_eq!(dec.amount, 100_000_000);
-        assert_eq!(dec.leaf, 42);
-        assert_eq!(dec.sig, &fake_ev80_sig[..]);
-
-        // Out-of-range leaf >= 1024 rejected.
-        fake_ev80_sig[0..4].copy_from_slice(&(QSAG_MAX_LEAVES as u32).to_le_bytes());
-        assert!(encode_qsag_spend_atomic_1tx(
-            QSAG_PROFILE_EV80_1TX,
-            &bound_pool,
-            &bound_leaf,
-            100_000_000,
-            &fake_ev80_sig,
-            &mut ix
-        )
-        .is_none());
-
-        let dom = qsag_migration_domain(&[1; 32], &[2; 32], &[3; 32]);
-        let pool_id = [0x11; 32];
-        let id_leaf = [0x77; 32];
-        // Zero pool_id or id_leaf MUST fail closed!
-        assert!(qsag_pool_spend_digest_1tx(
-            &dom,
-            &[3; 32],
-            QSAG_PROFILE_EV80_1TX,
-            &[4; QSAG_EV80_N],
-            &[5; QSAG_EV80_N],
-            &[0; 32],
-            &id_leaf,
-            &[6; 32],
-            100_000_000,
-            42,
-        )
-        .is_none());
-        assert!(qsag_pool_spend_digest_1tx(
-            &dom,
-            &[3; 32],
-            QSAG_PROFILE_EV80_1TX,
-            &[4; QSAG_EV80_N],
-            &[5; QSAG_EV80_N],
-            &pool_id,
-            &[0; 32],
-            &[6; 32],
-            100_000_000,
-            42,
-        )
-        .is_none());
-        let d1 = qsag_pool_spend_digest_1tx(
-            &dom,
-            &[3; 32],
-            QSAG_PROFILE_EV80_1TX,
-            &[4; QSAG_EV80_N],
-            &[5; QSAG_EV80_N],
-            &pool_id,
-            &id_leaf,
-            &[6; 32],
-            100_000_000,
-            42,
-        )
-        .unwrap();
-        let d2 = qsag_pool_spend_digest_1tx(
-            &dom,
-            &[3; 32],
-            QSAG_PROFILE_EV80_1TX,
-            &[4; QSAG_EV80_N],
-            &[5; QSAG_EV80_N],
-            &pool_id,
-            &id_leaf,
-            &[6; 32],
-            100_000_000,
-            43,
-        )
-        .unwrap();
-        let d_other_leaf = qsag_pool_spend_digest_1tx(
-            &dom,
-            &[3; 32],
-            QSAG_PROFILE_EV80_1TX,
-            &[4; QSAG_EV80_N],
-            &[5; QSAG_EV80_N],
-            &pool_id,
-            &[0x78; 32],
-            &[6; 32],
-            100_000_000,
-            42,
-        )
-        .unwrap();
-        let d_other_pool = qsag_pool_spend_digest_1tx(
-            &dom,
-            &[3; 32],
-            QSAG_PROFILE_EV80_1TX,
-            &[4; QSAG_EV80_N],
-            &[5; QSAG_EV80_N],
-            &[0x12; 32],
-            &id_leaf,
-            &[6; 32],
-            100_000_000,
-            42,
-        )
-        .unwrap();
-        assert_ne!(d1, d2);
-        assert_ne!(d1, d_other_leaf);
-        assert_ne!(d1, d_other_pool);
-        // Verify SBPFv3 static syscall hash for `sol_keccak256` matches Agave (`0xd7793abb`).
+    fn keccak_syscall_hash_is_agaves() {
         assert_eq!(sol_syscall_hash(b"sol_keccak256"), 0xd779_3abb);
-    }
-
-    #[test]
-    fn qsag_ev80_1tx_spend_funds_drgpool4_and_latches_belt_state() {
-        use qsag_core::belt_latch::{
-            BELT_LATCH_MAX_STATE_BYTES, BELT_LATCH_MIN_STATE_BYTES, BeltLatchFixedState,
-        };
-        use qsag_core::jorts_keccak::{
-            EV80_N, EV80_SIG_BYTES, HostKeccak256, JORTS_KECCAK_TREE_HEIGHT, JortsKeccakProfile,
-            JortsKeccakShamirQuorum, verify_jorts_ev80_wire,
-        };
-
-        let pool_id = [0x11u8; 32];
-        let qsag_program = [0x22u8; 32];
-        let qsag_vault = [0x33u8; 32];
-        let genesis = [0x44u8; 32];
-        let channel_pda = [0x55u8; 32];
-        let denomination = 100_000_000u64; // 0.1 SOL fixed denomination
-
-        let mut acct = vec![0u8; ANON_POOL_STATE_LEN];
-        let mut pool = AnonPoolState::init(
-            &mut acct[..],
-            &AnonPoolParams {
-                pool_id,
-                payment_mint: [0u8; 32],
-                denomination,
-                qsag_vault,
-                qsag_program: [0x2B; 32],
-                depth: ANON_POOL_DEPTH as u8,
-                bump: 254,
-            },
-        )
-        .unwrap();
-        let deposited_leaf = [0x77u8; 32];
-        let (_, root_after_deposit) = pool.insert_leaf(deposited_leaf).unwrap();
-
-        // 2-of-3 `qsag` Ev80-1TX quorum signs a 1-TX atomic pool spend funding `(pool_id, id_leaf, channel_pda)`.
-        let mut quorum =
-            JortsKeccakShamirQuorum::stage(JortsKeccakProfile::Ev80_1TX, [0x2A; 32], 2, 3, 2)
-                .unwrap();
-        let pk_bytes = quorum.public_key().to_bytes();
-        let pk_seed: &[u8; EV80_N] = pk_bytes[..EV80_N].try_into().unwrap();
-        let pk_root: &[u8; EV80_N] = pk_bytes[EV80_N..2 * EV80_N].try_into().unwrap();
-
-        let domain = qsag_migration_domain(&genesis, &qsag_program, &qsag_vault);
-        let leaf = 0u32;
-        let spend_digest = qsag_pool_spend_digest_1tx(
-            &domain,
-            &qsag_vault,
-            QSAG_PROFILE_EV80_1TX,
-            pk_seed,
-            pk_root,
-            &pool_id,
-            &deposited_leaf,
-            &channel_pda,
-            denomination,
-            leaf,
-        )
-        .unwrap();
-
-        let (signed_leaf, sig) = quorum.sign_quorum(&[0, 2], &[0, 1, 2], &spend_digest).unwrap();
-        assert_eq!(signed_leaf, 0);
-        let raw_sig = sig.to_bytes();
-        assert_eq!(raw_sig.len(), EV80_SIG_BYTES);
-
-        // Encode into the exact 941 B `SPEND_ATOMIC_1TX_POOL` instruction and verify via `verify_jorts_ev80_wire`.
-        let mut ix = [0u8; QSAG_EV80_SPEND_IX_BYTES];
-        let ix_len = encode_qsag_spend_atomic_1tx(
-            QSAG_PROFILE_EV80_1TX,
-            &pool_id,
-            &deposited_leaf,
-            denomination,
-            &raw_sig,
-            &mut ix,
-        )
-        .unwrap();
-        assert_eq!(ix_len, 941);
-        let dec = decode_qsag_spend_atomic_1tx(&ix, QSAG_PROFILE_EV80_1TX).unwrap();
-        assert_eq!((dec.pool_id, dec.id_leaf), (pool_id, deposited_leaf));
-        let sig_arr: &[u8; EV80_SIG_BYTES] = dec.sig.try_into().unwrap();
-        assert_eq!(
-            verify_jorts_ev80_wire(&HostKeccak256, pk_seed, pk_root, &spend_digest, sig_arr),
-            Some(0)
-        );
-        // Substituting attacker's `id_leaf` against the same one-time Jorts signature MUST FAIL (B-P1-7)!
-        let hijacked_digest = qsag_pool_spend_digest_1tx(
-            &domain,
-            &qsag_vault,
-            QSAG_PROFILE_EV80_1TX,
-            pk_seed,
-            pk_root,
-            &pool_id,
-            &[0xEEu8; 32],
-            &channel_pda,
-            denomination,
-            leaf,
-        )
-        .unwrap();
-        assert_eq!(
-            verify_jorts_ev80_wire(&HostKeccak256, pk_seed, pk_root, &hijacked_digest, sig_arr),
-            None
-        );
-
-        // Verify `BeltLatchFixedState` transitions from 49 B idle -> 125 B latched and blocks replay.
-        let mut latch = BeltLatchFixedState::new_empty();
-        let mut buf = [0u8; BELT_LATCH_MAX_STATE_BYTES];
-        let idle_len = latch.encode_into(&mut buf).unwrap();
-        assert_eq!(idle_len, BELT_LATCH_MIN_STATE_BYTES); // 49 B idle!
-        assert_eq!(&buf[..8], b"QSAGBLT1");
-
-        let mut salt32 = [0u8; 32];
-        salt32[..EV80_N].copy_from_slice(&dec.sig[8..8 + EV80_N]);
-        latch
-            .bind_consensus_slot(JORTS_KECCAK_TREE_HEIGHT, dec.leaf.into(), &spend_digest, &salt32, &[])
-            .unwrap();
-        let latched_len = latch.encode_into(&mut buf).unwrap();
-        assert_eq!(latched_len, 125); // 125 B latched!
-        assert_eq!(BeltLatchFixedState::decode_exact(&buf[..latched_len]), Some(latch));
-
-        // Replaying leaf 0 on BeltLatchFixedState is rejected!
-        assert!(latch
-            .bind_consensus_slot(JORTS_KECCAK_TREE_HEIGHT, 0, &spend_digest, &salt32, &[])
-            .is_err());
-
-        // Pool open claim verifies on fresh nullifier and rejects double-spend.
-        let claim = PoolOpenClaim {
-            pool_id,
-            depth: ANON_POOL_DEPTH as u8,
-            pool_root: root_after_deposit,
-            ticket_nonce: spend_ticket_nonce(&pool_id),
-            nullifier: [0x66; 32],
-            chan_nym: [0x88; 32],
-            channel_pda,
-            amount: dec.amount,
-        };
-        assert_eq!(pool.verify_open_claim(&claim, false), Ok(()));
-        assert_eq!(
-            pool.verify_open_claim(&claim, true),
-            Err(AnonPoolError::NullifierAlreadySpent)
-        );
     }
 
     #[test]
     fn zero_copy_pool_ops_match_boxed_byte_for_byte_and_codecs_roundtrip() {
         let pool_id = [0x42u8; 32];
-        let qsag_vault = [0x24u8; 32];
         let denom = 50_000_000u64;
         let params = AnonPoolParams {
             pool_id,
             payment_mint: [0u8; 32],
             denomination: denom,
-            qsag_vault,
-            qsag_program: [0x2B; 32],
             depth: ANON_POOL_DEPTH as u8,
             bump: 251,
         };
@@ -2271,21 +1752,16 @@ mod tests {
             pool_id,
             payment_mint: [0u8; 32],
             denomination: denom,
-            qsag_vault,
-            qsag_program: [0x2B; 32],
             depth: ANON_POOL_DEPTH as u8,
             gate: GATE,
         };
         let enc_init = init_args.encode_bytes();
-        assert_eq!(enc_init.len(), 1 + 201);
+        assert_eq!(enc_init.len(), 1 + 137);
         assert_eq!(enc_init[0], crate::protocol::ix::INIT_ANON_POOL);
         assert_eq!(InitAnonPoolArgs::decode(&enc_init[1..]), Some(init_args));
         assert!(InitAnonPoolArgs::decode(&enc_init[1..enc_init.len() - 1]).is_none());
 
-        let dep_args = DepositAnonPoolLeafArgs {
-            funding_mode: DEPOSIT_MODE_QSAG_ATOMIC_1TX,
-            id_leaf: [0x77; 32],
-        };
+        let dep_args = DepositAnonPoolLeafArgs { id_leaf: [0x77; 32] };
         let enc_dep = dep_args.encode_bytes();
         assert_eq!(enc_dep[0], crate::protocol::ix::DEPOSIT_ANON_POOL_LEAF);
         assert_eq!(DepositAnonPoolLeafArgs::decode(&enc_dep[1..]), Some(dep_args));
@@ -2309,8 +1785,6 @@ mod tests {
             pool_id: [0x11; 32],
             payment_mint: [0; 32],
             denomination: 1,
-            qsag_vault: [0x22; 32],
-            qsag_program: [0x2B; 32],
             depth: ANON_POOL_DEPTH as u8,
             bump: 254,
         };
@@ -2616,8 +2090,6 @@ mod tests {
             pool_id: [0x51; 32],
             payment_mint: [0; 32],
             denomination: 1_000_000,
-            qsag_vault: [0x52; 32],
-            qsag_program: [0x2B; 32],
             depth: POOL_QUAD_DEPTH as u8,
             bump: 254,
         };

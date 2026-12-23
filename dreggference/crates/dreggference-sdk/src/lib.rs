@@ -41,9 +41,8 @@ pub mod uniform_memo;
 pub use pool_tab::ix_open_anon_pool_tab;
 
 use dreggference_wire::anon_pool::{
-    encode_qsag_spend_atomic_1tx, DepositAnonPoolLeafArgs, InitAnonPoolArgs,
-    DEPOSIT_MODE_DIRECT_SIGNER, DEPOSIT_MODE_QSAG_ATOMIC_1TX, QSAG_EV80_SPEND_IX_BYTES,
-    SEED_ANON_POOL, SEED_ANON_POOL_VAULT, SEED_POOL_NULLIFIER,
+    DepositAnonPoolLeafArgs, InitAnonPoolArgs, SEED_ANON_POOL, SEED_ANON_POOL_VAULT,
+    SEED_POOL_NULLIFIER,
 };
 use dreggference_wire::col_dispute::dispute58::host::sha256v;
 use dreggference_wire::col_dispute::dispute58::{
@@ -414,7 +413,7 @@ pub fn ix_advance_operator_epoch(
 }
 
 // -----------------------------------------------------------------------------------------------
-// `DRGPOOL4` Anonymous Merkle Pool & `qsag` `SPEND_ATOMIC_1TX` Instruction Builders
+// `DRGPOOL4` Anonymous Merkle Pool Instruction Builders
 // -----------------------------------------------------------------------------------------------
 
 /// `INIT_ANON_POOL` (opcode `17`) creating `[b"anonpool", pool_id]` (`DRGPOOL4`) and
@@ -441,7 +440,7 @@ pub fn ix_init_anon_pool(
     }
 }
 
-/// `DEPOSIT_ANON_POOL_LEAF` (opcode `18`, direct signer SOL transfer): transfers `denomination`
+/// `DEPOSIT_ANON_POOL_LEAF` (opcode `18`): transfers `denomination`
 /// lamports from `depositor` into `[b"anonpool_vault", pool_id]` and inserts `id_leaf`.
 pub fn ix_deposit_anon_pool_leaf(
     program_id: &Address,
@@ -459,72 +458,10 @@ pub fn ix_deposit_anon_pool_leaf(
             AccountMeta::new(vault, false),
             AccountMeta::new_readonly(system_program::ID, false),
         ],
-        data: DepositAnonPoolLeafArgs {
-            funding_mode: DEPOSIT_MODE_DIRECT_SIGNER,
-            id_leaf,
-        }
-        .encode_bytes()
-        .to_vec(),
+        data: DepositAnonPoolLeafArgs { id_leaf }
+            .encode_bytes()
+            .to_vec(),
     }
-}
-
-/// `DEPOSIT_ANON_POOL_LEAF` (opcode `18`, atomic `qsag` `SPEND_ATOMIC_1TX_POOL` co-execution):
-/// must immediately follow the [`ix_qsag_spend_atomic_1tx`] of the pool's pinned `qsag` program
-/// that funds `[b"anonpool_vault", pool_id]` for this `pool_id` and `id_leaf`, in the same
-/// Solana transaction.
-pub fn ix_deposit_anon_pool_leaf_qsag_1tx(
-    program_id: &Address,
-    pool_id: &[u8; 32],
-    qsag_program_id: &Address,
-    qsag_vault: &Address,
-    id_leaf: [u8; 32],
-) -> Instruction {
-    let (pool, _) = anon_pool_pda(program_id, pool_id);
-    let (vault, _) = anon_pool_vault_pda(program_id, pool_id);
-    Instruction {
-        program_id: *program_id,
-        accounts: vec![
-            AccountMeta::new(pool, false),
-            AccountMeta::new(vault, false),
-            AccountMeta::new_readonly(*qsag_vault, false),
-            AccountMeta::new_readonly(*qsag_program_id, false),
-            AccountMeta::new_readonly(instructions_sysvar_address(), false),
-        ],
-        data: DepositAnonPoolLeafArgs {
-            funding_mode: DEPOSIT_MODE_QSAG_ATOMIC_1TX,
-            id_leaf,
-        }
-        .encode_bytes()
-        .to_vec(),
-    }
-}
-
-/// Build the `qsag` `PQVAULT2` `SPEND_ATOMIC_1TX_POOL` instruction (`Ev80-1TX` 941 B or
-/// `Cat1-1TX` 769 B) transferring `amount` lamports from `qsag_vault` to `recipient` (the
-/// [`anon_pool_vault_pda`] of `pool_id`) as the funding of a deposit of `id_leaf`. `jorts_sig`
-/// signs [`dreggference_wire::anon_pool::qsag_pool_spend_digest_1tx`] of both.
-#[allow(clippy::too_many_arguments)]
-pub fn ix_qsag_spend_atomic_1tx(
-    qsag_program_id: &Address,
-    qsag_vault: &Address,
-    recipient: &Address,
-    profile: u8,
-    pool_id: &[u8; 32],
-    id_leaf: &[u8; 32],
-    amount: u64,
-    jorts_sig: &[u8],
-) -> Option<Instruction> {
-    let mut buf = [0u8; QSAG_EV80_SPEND_IX_BYTES];
-    let n = encode_qsag_spend_atomic_1tx(profile, pool_id, id_leaf, amount, jorts_sig, &mut buf)?;
-    Some(Instruction {
-        program_id: *qsag_program_id,
-        accounts: vec![
-            AccountMeta::new(*qsag_vault, false),
-            AccountMeta::new(*recipient, false),
-            AccountMeta::new_readonly(instructions_sysvar_address(), false),
-        ],
-        data: buf[..n].to_vec(),
-    })
 }
 
 // -----------------------------------------------------------------------------------------------
@@ -1094,19 +1031,16 @@ mod tests {
     #[test]
     fn sdk_anon_pool_pdas_and_instruction_builders_match_onchain_wire_layout() {
         use dreggference_wire::anon_pool::{
-            decode_qsag_spend_atomic_1tx, spend_ticket_nonce, OpenAnonPoolTabArgs, PoolOpenClaim,
-            PoolSpendGate, ANON_POOL_DEPTH, QSAG_CAT1_SIG_BYTES, QSAG_EV80_SIG_BYTES,
-            QSAG_PROFILE_CAT1_1TX, QSAG_PROFILE_EV80_1TX,
+            spend_ticket_nonce, OpenAnonPoolTabArgs, PoolOpenClaim, PoolSpendGate,
+            ANON_POOL_DEPTH,
         };
         use dreggference_wire::protocol::NATIVE_SOL_MINT;
 
         let program_id = Address::new_from_array([0xA1; 32]);
-        let qsag_program = Address::new_from_array([0xB2; 32]);
         let authority = Address::new_from_array([0x11; 32]);
         let depositor = Address::new_from_array([0x33; 32]);
         let relayer = Address::new_from_array([0x44; 32]);
         let worker = Address::new_from_array([0x55; 32]);
-        let qsag_vault = Address::new_from_array([0x66; 32]);
         let pool_id = [0x77u8; 32];
         let denom = 100_000_000u64;
 
@@ -1138,8 +1072,6 @@ mod tests {
             pool_id,
             payment_mint: NATIVE_SOL_MINT,
             denomination: denom,
-            qsag_vault: qsag_vault.to_bytes(),
-            qsag_program: qsag_program.to_bytes(),
             depth: ANON_POOL_DEPTH as u8,
             gate: PoolSpendGate {
                 verifier_program: zk_verifier.to_bytes(),
@@ -1158,79 +1090,18 @@ mod tests {
             AccountMeta::new_readonly(system_program::ID, false)
         );
 
-        // 3. DEPOSIT_ANON_POOL_LEAF (DirectSigner + QsagAtomic1Tx + SPEND_ATOMIC_1TX).
+        // 3. DEPOSIT_ANON_POOL_LEAF builder.
         let leaf = [0x99u8; 32];
         let ix_dep = ix_deposit_anon_pool_leaf(&program_id, &depositor, &pool_id, leaf);
         assert_eq!(ix_dep.data[0], ix::DEPOSIT_ANON_POOL_LEAF);
         assert_eq!(
             DepositAnonPoolLeafArgs::decode(&ix_dep.data[1..]),
-            Some(DepositAnonPoolLeafArgs {
-                funding_mode: DEPOSIT_MODE_DIRECT_SIGNER,
-                id_leaf: leaf,
-            })
+            Some(DepositAnonPoolLeafArgs { id_leaf: leaf })
         );
         assert_eq!(ix_dep.accounts.len(), 4);
         assert_eq!(ix_dep.accounts[0], AccountMeta::new(depositor, true));
         assert_eq!(ix_dep.accounts[1], AccountMeta::new(pool, false));
         assert_eq!(ix_dep.accounts[2], AccountMeta::new(vault, false));
-
-        let ix_dep_qsag = ix_deposit_anon_pool_leaf_qsag_1tx(
-            &program_id,
-            &pool_id,
-            &qsag_program,
-            &qsag_vault,
-            leaf,
-        );
-        assert_eq!(ix_dep_qsag.data[0], ix::DEPOSIT_ANON_POOL_LEAF);
-        assert_eq!(
-            DepositAnonPoolLeafArgs::decode(&ix_dep_qsag.data[1..]),
-            Some(DepositAnonPoolLeafArgs {
-                funding_mode: DEPOSIT_MODE_QSAG_ATOMIC_1TX,
-                id_leaf: leaf,
-            })
-        );
-        assert_eq!(ix_dep_qsag.accounts.len(), 5);
-        assert_eq!(
-            ix_dep_qsag.accounts[4],
-            AccountMeta::new_readonly(instructions_sysvar_address(), false)
-        );
-
-        let mut ev80_sig = [0x2Au8; QSAG_EV80_SIG_BYTES];
-        ev80_sig[..4].copy_from_slice(&3u32.to_le_bytes());
-        let ix_spend_ev80 = ix_qsag_spend_atomic_1tx(
-            &qsag_program,
-            &qsag_vault,
-            &vault,
-            QSAG_PROFILE_EV80_1TX,
-            &pool_id,
-            &leaf,
-            denom,
-            &ev80_sig,
-        )
-        .unwrap();
-        assert_eq!(ix_spend_ev80.data.len(), 941);
-        assert_eq!(ix_spend_ev80.accounts.len(), 3);
-        assert_eq!(
-            ix_spend_ev80.accounts[2],
-            AccountMeta::new_readonly(instructions_sysvar_address(), false)
-        );
-        let funding = decode_qsag_spend_atomic_1tx(&ix_spend_ev80.data, QSAG_PROFILE_EV80_1TX).unwrap();
-        assert_eq!((funding.pool_id, funding.id_leaf, funding.amount), (pool_id, leaf, denom));
-        let mut cat1_sig = [0x3Bu8; QSAG_CAT1_SIG_BYTES];
-        cat1_sig[..4].copy_from_slice(&4u32.to_le_bytes());
-        let ix_spend_cat1 = ix_qsag_spend_atomic_1tx(
-            &qsag_program,
-            &qsag_vault,
-            &vault,
-            QSAG_PROFILE_CAT1_1TX,
-            &pool_id,
-            &leaf,
-            denom,
-            &cat1_sig,
-        )
-        .unwrap();
-        assert_eq!(ix_spend_cat1.data.len(), 769);
-        assert_eq!(ix_spend_cat1.accounts, ix_spend_ev80.accounts);
 
         // 4. OPEN_ANON_POOL_TAB builder.
         let refund_owner = Address::new_from_array([0xC2; 32]);

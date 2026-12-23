@@ -9,7 +9,7 @@ publish.workspace = true
 [features]
 default = ["std"]
 # Grants, contexts, the verifier, the keyrings and grant records, with an allocator and without
-# std (a no_std consumer such as qsag-policy enables this alone). Without it only `word` remains
+# std (a no_std consumer enables this alone). Without it only `word` remains
 # (no allocator), for on-chain programs.
 alloc = ["dep:dsig-field", "dep:dregg-mldsa44"]
 std = ["alloc", "dsig-field/std"]

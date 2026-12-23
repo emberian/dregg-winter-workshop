@@ -30,7 +30,7 @@
 //! A verified bundle proves a classical ES256 (P-256) assertion and nothing post-quantum. It is
 //! one leg of an authorization, not a custody root on its own: `keygate` admits a delegation
 //! (a root custody action) only when the same `challenge` is also signed by the post-quantum
-//! `Baggy` key enrolled with the pinned root (`keygate_solana_policy::passkey::verify_root_authorization`).
+//! ML-DSA-44 key enrolled with the pinned root (`keygate_solana_policy::passkey::verify_root_authorization`).
 //!
 //! **The scope is an Authmesh grant** (`PanZk.Passkey.DelegationGrant`). A
 //! [`ChannelDelegationScope`] is the public statement of the grant
@@ -113,7 +113,7 @@ pub const DELEGATION_BUNDLE_MAGIC: &[u8; 8] = b"DRGDEL02";
 pub const DELEGATION_BUNDLE_VERSION: u8 = 2;
 
 /// Anonymous Merkle-pool [`PoolDelegationBundle`] wire format version (`DRGDEL02` v4, binding
-/// per-deposit post-quantum `Baggy` `pq_key_id` inside `id_leaf`; refuses P-256-only v3 bundles).
+/// per-deposit ML-DSA-44 `pq_key_id` inside `id_leaf`; refuses P-256-only v3 bundles).
 pub const POOL_DELEGATION_BUNDLE_VERSION: u8 = 4;
 
 /// Default memory base used by browser and node passkey statements (`1 MiB`).

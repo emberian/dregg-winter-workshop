@@ -4,7 +4,7 @@ use panzk_zkvm::{
     bushel_host::*,
     spined::{MLDSA44_AUTH_CONTEXT, OP_SUBMIT_TURN, Spined, SpinedGenesis, encode_signed_call},
 };
-use qsag_cred::{MlDsaLevel, MlDsaSigningKey, ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic};
+use dsig_mldsa::{MlDsaLevel, MlDsaSigningKey, ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic};
 use std::fs;
 
 const CHAIN: [u8; 32] = [0x51; 32];

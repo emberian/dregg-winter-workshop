@@ -34,13 +34,13 @@ keygate channel pay-root --key-id "$KEY_ID" --tab-id "$ID" --chain-id "$CHAIN" \
   --settle-dom "$SETTLE" --max-ticks 1000                                       # operator: PayWord root for that deployment
 keygate channel sign-policy ... --settle-dom "$SETTLE" --expiry-epoch "$LAST_DAY" < owner-seed.hex   # owner, offline
 keygate channel set-policy --policy-file policy.hex    # operator; the owner's key must be in [broker] channel_owner_pubkeys
-# Or authorize with a WebAuthn passkey AND a post-quantum Baggy key instead of an Ed25519 owner seed
+# Or authorize with a WebAuthn passkey AND a post-quantum ML-DSA-44 key instead of an Ed25519 owner seed
 # (SPEC 1.7). The passkey alone never authorizes an enrollment:
 # The root's id must be in [broker] channel_passkey_roots before it can be pinned (offline):
 keygate channel passkey-root-id --credential-pubkey "$P256_HEX" \
-  --pq-pk-seed "$BAGGY_PK_SEED" --pq-pk-root "$BAGGY_PK_ROOT"
+  --pq-pubkey-file root-mldsa44.pk
 keygate channel passkey-pin --credential-pubkey "$P256_HEX" --rp-id-hash "$RP_HASH" --origin "$ORIGIN" \
-  --pq-pk-seed "$BAGGY_PK_SEED" --pq-pk-root "$BAGGY_PK_ROOT" \
+  --pq-pubkey-file root-mldsa44.pk \
   --deposit-cap 1000000 --max-fee-per-prompt 100 --max-window-secs 3600 --window-fee-cap 500   # operator, once
 keygate channel passkey-enroll --passkey-id "$ROOT_ID" --channel-id "$ID" --allowance-id "$ALLOW" \
   --chain-id "$CHAIN" --settle-dom "$SETTLE" --key-id "$KEY_ID" --agent-uid "$UID" \

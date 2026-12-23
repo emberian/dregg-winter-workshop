@@ -47,7 +47,7 @@ DSIG_THREADS=2 cargo test -j2 --offline --locked -p dreggference-node --lib paid
 DSIG_THREADS=2 cargo test -j2 --offline --locked -p dreggference-node --lib live_chain_recheck_drops
 ```
 
-The following node tests load `dreggference_program.so`, `dreggference_col_dispute.so` and `qsag_solana_sbf.so` from [`dreggference/target/deploy`][deployment]. Set `DREGG_PROGRAM_SO` to override the first path for the node tests. The SDK relay test uses the [SDK's program lookup][sdklookup].
+The following node tests load `dreggference_program.so` and `dreggference_col_dispute.so` from [`dreggference/target/deploy`][deployment]. Set `DREGG_PROGRAM_SO` to override the first path for the node tests. The SDK relay test uses the [SDK's program lookup][sdklookup].
 
 ```sh
 DSIG_THREADS=2 cargo test -j2 --offline --locked -p dreggference-node --test full_system_litesvm_acceptance paid_inference_through_drgblnd1

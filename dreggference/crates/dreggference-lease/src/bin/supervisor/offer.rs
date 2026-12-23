@@ -172,8 +172,8 @@ impl Seller {
 
 /// The serving root of the test deployment.
 #[cfg(test)]
-fn test_root() -> ([u8; 1312], qsag_cred::MlDsaSigningKey) {
-    let (pk, sk) = qsag_cred::ml_dsa_keygen_from_seed(qsag_cred::MlDsaLevel::MlDsa44, &[0x52; 32]);
+fn test_root() -> ([u8; 1312], dsig_mldsa::MlDsaSigningKey) {
+    let (pk, sk) = dsig_mldsa::ml_dsa_keygen_from_seed(dsig_mldsa::MlDsaLevel::MlDsa44, &[0x52; 32]);
     (pk.try_into().unwrap(), sk)
 }
 
@@ -210,7 +210,7 @@ pub fn put_test_grant(root: &Path, expires_unix_s: u64) {
     };
     let mut record = GrantRecord::default();
     let message = record.delegation_message(&authority::host_id(&[1; 32], &[2; 32]), root_id, &child);
-    let tag = qsag_cred::ml_dsa_sign_deterministic(&root_sk, &message, MLDSA44_AUTH_CONTEXT).unwrap();
+    let tag = dsig_mldsa::ml_dsa_sign_deterministic(&root_sk, &message, MLDSA44_AUTH_CONTEXT).unwrap();
     record.push(root_pk, child, tag);
     let path = root.join("serve.grant");
     fs::write(&path, record.to_bytes()).unwrap();

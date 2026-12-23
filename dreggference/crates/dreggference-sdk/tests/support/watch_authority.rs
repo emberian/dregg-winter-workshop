@@ -4,7 +4,7 @@ use panzk_zkvm::bushel_host::{
     cap_turn_message, AuthGrant, BushelHost, CapTable, CapTurn, GrantScope, Target,
 };
 use panzk_zkvm::spined::{Mldsa44Keyring, MLDSA44_AUTH_CONTEXT};
-use qsag_cred::{ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic, MlDsaLevel, MlDsaSigningKey};
+use dsig_mldsa::{ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic, MlDsaLevel, MlDsaSigningKey};
 
 pub type Host = BushelHost<Mldsa44Keyring, observer::Fixed>;
 

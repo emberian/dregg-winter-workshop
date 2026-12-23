@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! One protocol deployment on the bridged `LiteSVM`: the compiled `dreggference_program.so`,
-//! `dreggference_col_dispute.so` and (as an unrelated SBF program that can own accounts)
-//! `qsag_solana_sbf.so`; `INIT_CONFIG`, a registered model, and one bonded operator whose Ed448
+//! One protocol deployment on the bridged `LiteSVM`: the compiled `dreggference_program.so`
+//! and `dreggference_col_dispute.so`; `INIT_CONFIG`, a registered model, and one bonded operator whose Ed448
 //! node identity was proven on chain. Workers started from [`Deployment::worker`] read the chain
 //! only through the JSON-RPC bridge.
 
@@ -43,7 +42,6 @@ pub fn deploy_so(name: &str) -> PathBuf {
     let var = match name {
         "dreggference_program.so" => Some("DREGG_PROGRAM_SO"),
         "dreggference_col_dispute.so" => Some("DREGG_COL_DISPUTE_SO"),
-        "qsag_solana_sbf.so" => Some("QSAG_SOLANA_SBF_SO"),
         _ => None,
     };
     if let Some(path) = var.and_then(std::env::var_os) {
@@ -59,9 +57,6 @@ pub struct Deployment {
     pub program_id: Address,
     /// The `Dispute58` column court the config names.
     pub court_id: Address,
-    /// A deployed SBF program that is not the escrow program: it can own escrow-shaped bytes.
-    /// It is the real `qsag` PQ treasury.
-    pub foreign_id: Address,
     /// The config and program upgrade authority (registers models, initializes pools).
     pub authority: Keypair,
     pub operator: Keypair,
@@ -73,11 +68,9 @@ impl Deployment {
         let mut chain = LiteSvmChainClient::new();
         let program_id = Address::new_unique();
         let court_id = Address::new_unique();
-        let foreign_id = Address::new_unique();
         for (id, so) in [
             (program_id, "dreggference_program.so"),
             (court_id, "dreggference_col_dispute.so"),
-            (foreign_id, "qsag_solana_sbf.so"),
         ] {
             chain.load_program_from_file(id, &deploy_so(so)).unwrap();
         }
@@ -156,7 +149,6 @@ impl Deployment {
             rpc: LiteSvmRpc::serve(chain),
             program_id,
             court_id,
-            foreign_id,
             authority,
             operator,
             operator_ed448_id,

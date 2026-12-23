@@ -13,7 +13,7 @@
 //! ```
 //!
 //! The same bytes are produced and checked by:
-//! - the credential-layer allowance payer and payee verifier (`qsag-cred`),
+//! - the credential-layer allowance payer and payee verifier (`panzk_zkvm::tab`),
 //! - the inference client and node sessions and the `DRGTAB01` escrow state machine
 //!   (`dreggference-wire`, which re-exports this crate as `tab_voucher`),
 //! - the C++ GPU worker's `tab_tick_verifier` (`dark-pouw/stream-reinspire.cpp`), and
