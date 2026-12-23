@@ -6,8 +6,8 @@ A network whose vault takes no batch without a proof that L1 checks. What it is 
 | | |
 |---|---|
 | Vault program | `Aoii4d3uEpiii7ghKw9ZRb7gvDn2KgdTWicFczRFH2T4`, upgradeable by `B1HbyyXjJoh2xmh3VjBAnUBwHtn1kUwNkU9Ma5S9tsmY` |
-| Vault | `EE1jKQUZ4ff7MtUJmnoxZTc5uj36ibQPM1iqA2kaoD5L` |
-| What a batch needs | A quorum of 3 of 4 members, and a proof in the room `open` under the sealed key `7DhbpTbsFKMg4HF6z1osDA2r5hHMnWkwZku3fsSL5BCB` |
+| Vault | `B1xBk5Xz1U6ivUWh8kqoK3PQ2nyp2efMsHL8wA3wi9p9` |
+| What a batch needs | A quorum of 3 of 4 members, and a proof in the room `open` under the sealed key `G1Pet71GTktvS1wAniu7bbwP9Eo2Hcuv4xgB4Jv1XKqt` |
 | Lease, unbonding | 216,000 slots each, about a day |
 | May be frozen | By anybody, for good, 6,480,000 slots after the lease, about a month without a batch |
 
@@ -36,7 +36,7 @@ solana -ud -k <deployer.json> program deploy --program-id <program.json> --upgra
 
 # 2. The network's keys and its manifest. Back up <dir>/keys: nothing makes them again.
 solana-squared keygen --out-dir <dir> --l1-rpc-url https://api.devnet.solana.com --program-id <program> \
-  --execution l1-proof --no-pool --provers 1 --lease-slots 216000 --unbond-slots 216000 --wind-slots 6480000 --max-seqs 16384 --ticket-bits 0 \
+  --execution l1-proof --no-pool --provers 1 --lease-slots 216000 --unbond-slots 216000 --wind-slots 6480000 --max-seqs 131072 --ticket-bits 0 \
   --public-url https://<host>/node
 
 # 3. The token, the sealed key, the vault and the bond. It looks before each step, so after an error run it again.
@@ -85,7 +85,7 @@ together have 60 actions a minute. The faucet pays 50 accounts a day.
 **What a stranger cannot.** Reach `/peer`, `/rpc`, the provers' paths, the members, or a file of the machine: the front answers 404 to what it does not
 name, and has given up all files and all TCP ports but two when it begins to listen (Landlock; it does not start on a kernel without version 4 of it).
 
-**What a stranger can still spoil.** Many addresses together can use up the day's faucet, and keep L1 busy: a batch takes five seconds to settle there, and two minutes with the program this vault has today (below), so
+**What a stranger can still spoil.** Many addresses together can use up the day's faucet, and keep L1 busy: a batch takes five seconds to settle there, so
 settling falls behind by as much. They can use up the committee's keys, of which each batch takes one, and the
 payer's lamports, which each batch costs. The ledger's tree has 2^32 places and an address is in the one that its first four bytes name. So somebody who sees an address before anything is at it can
 take its place with a deposit of one lamport to an address like it. What is paid to the first address then goes back to its sender, and its owner opens an account under another number. An account that is there,
@@ -109,7 +109,7 @@ while the program stays what it is. The page says all of this.
   vault's own layout, make a new vault.
 * **Money**: `payer.key` settles. It lends L1 the account of the check, and has it back with each batch. `bootstrap` tops it up.
 * **An idle network** settles an empty batch when L1 has waited for half of the time after which anybody may freeze the vault: about every two weeks. The committee has
-  keys for 16,384 batches, made in 12 seconds. With one ticket a round nobody can seal an order ahead, and the front lets none through.
+  keys for 131,072 batches, made in four minutes. No node hands over to a next committee yet, so when they are used up nothing more settles: that is a week of batches without a pause. With one ticket a round nobody can seal an order ahead, and the front lets none through.
 * **One RPC for all of it**: each node looks at L1 every two seconds, eight nodes at four calls a second. A batch that settles sends some 180 transactions within two
   seconds, 32 requests at a time.
 
@@ -170,8 +170,7 @@ A block has 20 million units for one account. The calls fill it: 19.1, 19.4, 19.
 rest is three rounds to the cluster and back. Less of either needs a cheaper check (the last proof's is 2.1 million units, `last-proof.md`), or an account that is there before the
 proof is.
 
-Until 2d0e6f4a4 each of 112 transactions waited for the one before to be confirmed: 130 to 134 s, of which 120 to 125 were 104 pieces, each with a call. The public vault above still runs that
-program. Its upgrade needs a new vault, because the vault's own layout has changed since as well.
+Until 2d0e6f4a4 each of 112 transactions waited for the one before to be confirmed: 130 to 134 s, of which 120 to 125 were 104 pieces, each with a call. The public vault runs the present program since 2026-12-23, 17:52 EST.
 
 An action has its receipt, and its batch
 the committee's certificate, in two to five seconds.
