@@ -208,7 +208,8 @@ fn a_wallet_of_devices_signs_its_legs_or_a_batch_proves_them() {
 
     let (raw, stripped) = (claims.len() * (1 + SIG_BYTES), claims.len() * 49 + aggregate.wire_len());
     // Four signatures are far below the batch size where the aggregate is the smaller: its bytes hardly
-    // grow with the batch (`bench_mldsa65_dovetail`: 1,514 B a signature at 128).
+    // grow with the batch (`bench_mldsa65_dovetail --tier standard128`, the wallet's tier: 1,652 B a
+    // signature at 128; 1,514 B at `Everyday80`).
     println!("4 signatures: {raw} B in signed approvals; {stripped} B stripped, {} B of them the aggregate", aggregate.wire_len());
 
     // --- What the aggregate binds ---
