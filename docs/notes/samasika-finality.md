@@ -29,6 +29,14 @@ which form is taken.
 
 Safety rests on the one signature a number, not on the votes. The votes are what lets honest stakers put that one signature on the same block.
 
+## How long a table certifies
+
+The statement after a block is signed with the table of the block's epoch, whenever the signatures are made. A stake that left that table is paid
+back at the end of the following epoch and the vault's window, and from then on its signature costs nothing. So L1 takes a certificate only
+while every stake of its table is still at risk, less the time that evidence of two statements needs to land, and counts a signer for no more
+than it still has there. Past that the chain of statements moves on L1 by a batch that L1 itself knows, settled by a proof or a run, and by nobody's
+signatures. A reader that was away for longer starts from L1's last statement, as it starts from L1's checkpoint for the lottery's chain.
+
 ## Stake and signers
 
 A certificate that names every signer is as long as its signers are many. So the table lists seat holders, and every other staker stands behind
