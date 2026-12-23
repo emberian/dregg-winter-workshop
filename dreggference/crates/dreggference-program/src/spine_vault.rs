@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Zero-alloc keyless `ZkSpineVault` treasury and its optimistic respond-or-slash `SpineTip`
-//! bridge (instructions `80..=90`, `0 B` heap).
+//! bridge (instructions `80..=92`), and the call membrane over it (`104..=108`). No heap.
 //!
 //! The rules, layouts and every fault check live in [`dreggference_wire::spine_vault`]; this
 //! module supplies account checks, custody and the verifier CPI. No instruction here reads an
@@ -321,7 +321,7 @@ pub(crate) fn assert_tip(program: &Address, accounts: &mut [AccountView], body: 
 /// `CHALLENGE_SPINE_TIP`, body `fault.code()`: `[challenger (signer, w), vault, tip (w),
 /// challenge (w), system]`. Opens one fault against the pending tip until its
 /// `challenge_deadline_slot` and escrows the challenger bond; the answer is due one window later.
-/// A fault the asserter already answered on this tip is refused (GLM V-2).
+/// A fault the asserter already answered on this tip is refused.
 #[inline(never)]
 pub(crate) fn challenge(program: &Address, accounts: &mut [AccountView], body: &[u8]) -> ProgramResult {
     if accounts.len() != acc::CHALLENGE_LEN {
@@ -623,8 +623,8 @@ pub(crate) fn slash_unanswered(program: &Address, accounts: &mut [AccountView], 
 /// `CLOSE_SPINE_CHALLENGE`: `[vault (w), tip (w), challenge (w), asserter (w), challenger (w)]`,
 /// anyone once the tip is cancelled: closes a challenge the slash did not settle. Its bond is
 /// forfeited to the vault and only the account's rent goes back to the challenger, so opening
-/// every fault on the last slot and collecting the rest back once one lands is not a free bet
-/// (GLM V-2). The slashing challenge itself was settled, bond refunded, by the slash.
+/// every fault on the last slot and collecting the rest back once one lands is not a free bet.
+/// The slashing challenge itself was settled, bond refunded, by the slash.
 #[inline(never)]
 pub(crate) fn close_challenge(program: &Address, accounts: &mut [AccountView], body: &[u8]) -> ProgramResult {
     if accounts.len() != acc::CLOSE_CHALLENGE_LEN || !body.is_empty() {
@@ -656,7 +656,7 @@ pub(crate) fn close_challenge(program: &Address, accounts: &mut [AccountView], b
 
 /// `FINALIZE_SPINE_TIP`:
 /// - Zero-payout tip (`3`): `[vault (w), tip (w), asserter (w)]`
-/// - Paying tip (`4`): `[vault (w), tip (w), asserter (w), domain_cap (w)]` (`H3` domain containment)
+/// - Paying tip (`4`): `[vault (w), tip (w), asserter (w), domain_cap (w)]`
 ///
 /// Anyone may finalize once the tip's challenge deadline has passed with no open challenge.
 /// Paying optimistic tips debit the originating domain's pessimistic [`DomainBalanceSheet`]
@@ -726,10 +726,12 @@ pub(crate) fn claim_outbox(program: &Address, accounts: &mut [AccountView], body
                 decode_spine_claim_body(body).ok_or(err(DreggError::InvalidInstruction))?;
             (root32, amount, nonce, Some(root50))
         }
-        _ => {
+        outbox_rail::POOL_QUAD => {
             let (root, amount, nonce) = decode_claim_outbox(body).ok_or(err(DreggError::InvalidInstruction))?;
             (root, amount, nonce, None)
         }
+        // `SpineVaultRules::validate` admits no other rail.
+        _ => return Err(invalid()),
     };
     if !accounts[acc::CLAIM_FEE_PAYER].is_signer() {
         return Err(ProgramError::MissingRequiredSignature);
@@ -815,7 +817,7 @@ pub(crate) fn claim_outbox(program: &Address, accounts: &mut [AccountView], body
 }
 
 // -------------------------------------------------------------------------------------------------
-// DEPOSIT_DOMAIN_INFLOW (92) — Pessimistic Per-Domain Balance Sheet Accounting
+// DEPOSIT_DOMAIN_INFLOW (92)
 // -------------------------------------------------------------------------------------------------
 
 fn load_domain_cap(
@@ -905,7 +907,7 @@ pub(crate) fn deposit_domain_inflow(
 }
 
 // -------------------------------------------------------------------------------------------------
-// SETTLE_SPINE_TIP_VERIFIED (91) — Upfront PQ Validity Settlement (0 Challenge Window!)
+// SETTLE_SPINE_TIP_VERIFIED (91)
 // -------------------------------------------------------------------------------------------------
 
 /// Separate `#[inline(never)]` frame for decoding [`SettleSpineTipVerifiedArgs`] and verifying
@@ -953,9 +955,9 @@ fn verify_upfront_tip_receipt(
 /// - zero-payout (`4`): `[settler (signer, w), zk_stage (w), vault (w), zk_verifier]`
 /// - paying (`5`): `[settler (signer, w), zk_stage (w), vault (w), zk_verifier, domain_cap (w)]`
 ///
-/// Verifies a whole-tip validity receipt upfront via the pinned verifier and promotes the tip
-/// **immediately in the same transaction** (`0` challenge window, `0` asserter bond, `0`
-/// watcher-censorship risk), enforcing non-zero sentinels and pessimistic per-domain balance caps.
+/// Checks a whole-tip validity receipt with the pinned verifier and promotes the tip in the same
+/// transaction, with no challenge window and no asserter bond. The sentinels must be non-zero, and
+/// a paying tip stays within its domain's balance sheet.
 #[inline(never)]
 pub(crate) fn settle_tip_verified(
     program: &Address,
@@ -980,8 +982,8 @@ pub(crate) fn settle_tip_verified(
         verify_upfront_tip_receipt(accounts, &vault_key, &vault, body)?;
     let vault_spendable = spendable(&accounts[acc::SETTLE_VAULT])?;
 
-    // Pessimistic per-domain balance sheet: any outflow MUST be backed by cumulative verified
-    // inflows from `source_domain_id` (`payouts_total <= domain_cap.net_deposited`).
+    // The domain's balance sheet: every outflow is backed by cumulative verified inflows from
+    // `source_domain_id` (`payouts_total <= domain_cap.net_deposited`).
     if fields.payouts_total > 0 {
         if accounts.len() < acc::SETTLE_VERIFIED_CAP_LEN || source_domain_id == 0 {
             return Err(serr(SpineError::DomainCapExceeded));
@@ -1215,7 +1217,7 @@ pub(crate) fn fulfill_powercall(
     if now_slot()? >= esc.expiry_slot {
         return Err(serr(SpineError::Window));
     }
-    // Zoe offer safety: return_lamports MUST meet or exceed min_return_lamports!
+    // Offer safety: the return is at least what the caller asked for.
     if args.return_lamports < esc.min_return_lamports {
         return Err(serr(SpineError::InvalidResponse));
     }

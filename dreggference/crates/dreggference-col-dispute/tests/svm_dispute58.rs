@@ -438,7 +438,6 @@ fn case_a_standard128_worst_depth_slashes_on_sbf_under_cu_ceiling() {
     let bad_step = 2_000usize;
     fake_dots[bad_step] = addq58(fake_dots[bad_step], 1);
     let (fake_prefix, fake_coarse) = build_prefix_coarse_q58(&fake_dots);
-    let _ = honest_prefix;
 
     let receipt = [0xA5; 32];
     let mut c = Court::new();
