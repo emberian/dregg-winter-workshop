@@ -110,7 +110,7 @@ fn transaction(chain: &Chain, claim: (&Root, u64, &[EvItem]), p: &SolanaProof) -
         match i {
             EvItem::Write { key, .. } => {
                 let was = p.before.iter().find(|a| solana_key(&a.pubkey) == wide(key));
-                let mark = was.and_then(|a| p.marks.get(&a.pubkey)).map_or(0, |m| m + 1);
+                let mark = was.and_then(|a| p.aside.marks.get(&a.pubkey)).map_or(0, |m| m + 1);
                 // One that came down may be given to the bridge, which writes before its data.
                 let room = if mark == 0 { 0 } else { crossing::SEALED };
                 let (len, cap) = was.map_or((0, 0), |a| (a.data.len(), (a.data.len() + room).next_multiple_of(8)));
@@ -436,7 +436,7 @@ mod tests {
         };
         let tx = message_tx(&chain, &m, &[]).unwrap();
         let claim = |items, fee| Claim::Evidence { tx, slot: 4, fee, items };
-        let expected = walk(&chain, &m, &before, &BTreeMap::new(), &BTreeMap::new(), &mut run).ok().map(|w| digest(&of, &[claim(steps(&w.after), w.fee)]).unwrap());
+        let expected = walk(&chain, &m, &before, &Default::default(), &BTreeMap::new(), &mut run).ok().map(|w| digest(&of, &[claim(steps(&w.after), w.fee)]).unwrap());
         // What L1 is given says nothing of the accounts after.
         let mut accounts = Vec::new();
         for a in &before {

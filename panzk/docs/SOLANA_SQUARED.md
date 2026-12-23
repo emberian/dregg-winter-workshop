@@ -170,7 +170,12 @@ documentation says what the program and the account have to be.
 * **On the instance** it arrives where nothing is or lamports alone, or goes back as it left (`Step.arrive`, `account_never_waits`). A program there gives it up with
   the same instruction it uses on Solana.
 * **What Solana takes it on**: the batch's proof, and its own run of the program on the account (section 6). For a vault of the first kind, the committee's certificate.
-* **When the committee is gone** `crossing::ESCAPE` lands it out of the last settled state, and `crossing::RECLAIM` one that no batch took in. Both are anybody's.
+* **Further down.** An account that came down can go on into an instance settled on this ledger, by the bridge's instruction 5 there, and come back up by 6, in the
+  transaction that settles that instance's batch. It keeps its number, so its digest is the same on every layer below Solana (`own_number_is_fresh`).
+  A vault of the first kind settles this. One that takes nobody's word does not yet: the leg of the instance below is a proof of its batch, which Solana does not
+  check among a batch's claims.
+* **When the committee is gone** `crossing::ESCAPE` lands it out of the last settled state, following it through up to two instances further down, out of
+  none of which more is paid than the ledger above it holds for it; and `crossing::RECLAIM` one that no batch took in. Both are anybody's.
 * **Why no program makes an account below yet.** That an address is empty is something a program reads, and it can be true on one layer only. `AccountBirths.lean` has the rule
   that lets a program make accounts on any layer without knowing which: the empty address is sent down first, as an account is.
 

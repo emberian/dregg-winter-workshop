@@ -18,7 +18,7 @@
 
 use dsig_solana_wire::ledger_run::Crossing;
 use super::super::evidence::{
-    Chain, Exit, Form, Marks, Proof, SolanaProof, StepChain, Stripped, Verifier, World, exits_of, ledger_accounts, message_accounts, step_account_of,
+    Aside, Chain, Exit, Form, Marks, Proof, SolanaProof, StepChain, Stripped, Verifier, World, exits_of, ledger_accounts, message_accounts, step_account_of,
     step_consent, tx_digest,
 };
 use super::super::pq_wallet::{Aggregate, SigClaim};
@@ -156,15 +156,15 @@ pub fn message_tx(chain: &Chain, message: &[u8], called: &[Root]) -> Result<Root
 }
 
 /// Make the transaction of `message` and the proof of its evidence. `before` are the Solana accounts it names that are there; the
-/// legs are of the accounts of keys it names. `marks` are the numbers of the accounts that came down. The accounts after are returned too.
+/// legs are of the accounts of keys it names. `aside` has the numbers of the accounts that came down, and the data of those that come back up. The accounts after are returned too.
 pub fn solana_transaction(
-    chain: &Chain, message: Vec<u8>, signatures: Vec<[u8; 64]>, before: Vec<AccountInfoSnapshot>, marks: &Marks, legs: Vec<StepLeg>, seed: [u8; 32],
+    chain: &Chain, message: Vec<u8>, signatures: Vec<[u8; 64]>, before: Vec<AccountInfoSnapshot>, aside: &Aside, legs: Vec<StepLeg>, seed: [u8; 32],
 ) -> Result<(Transaction, Proof, Vec<AccountInfoSnapshot>), String> {
     let calls: Vec<(Key, Vec<Delta>)> = legs.iter().map(|g| (wide(&g.key), deltas_of(&g.moves))).collect();
     let (_, named) = read_message(chain, &message, &calls.iter().map(|c| c.0).collect::<Vec<_>>())?;
     let (salt, exits) = (message_salt(&message), exit_roots(&exits_of(&message)?));
-    let marks: Marks = marks.iter().filter(|m| before.iter().any(|b| b.pubkey == *m.0)).map(|m| (*m.0, *m.1)).collect();
-    let (proof, w) = SolanaProof::prove(chain, message, signatures, &named, before, &marks, &calls, seed)?;
+    let marks: Marks = aside.marks.iter().filter(|m| before.iter().any(|b| b.pubkey == *m.0)).map(|m| (*m.0, *m.1)).collect();
+    let (proof, w) = SolanaProof::prove(chain, message, signatures, &named, before, &Aside { marks, brought: aside.brought.clone() }, &calls, seed)?;
     let writes = w.after.iter().map(|a| Ok((short(&solana_key(&a.pubkey)), step_account_of(a, &w.marks)?))).collect::<Result<_, String>>()?;
     Ok((Transaction { salt, writes, legs, exits, fee: w.fee }, Proof::Solana(Box::new(proof)), w.after))
 }

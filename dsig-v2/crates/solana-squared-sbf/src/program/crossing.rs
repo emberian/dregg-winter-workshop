@@ -8,11 +8,10 @@ use crate::bridge_vault::{
     D_AMOUNT, D_INDEX, D_KIND, D_PAYER, V_AUTHORITY, V_DEPOSITED, V_DEPOSITS, V_ESCAPED, V_EXECUTION, V_EXITED, V_INBOX, V_LAST_BATCH, V_NAMESPACE, V_RECLAIMED, V_STATE,
     V_TAKEN, V_WINDOW, VAULT_LEN,
 };
-use crate::claim_run::{self, BRIDGE, Reader, bytes, dg};
+use crate::claim_run::{self, Reader, bytes, dg};
 use crate::crossing::*;
-use crate::ledger_run::{ACCOUNT, BACK as GIVEN_BACK, LIMIT};
+use crate::ledger_run::{ACCOUNT, BACK as GIVEN_BACK};
 use crate::semvm::settle;
-use crate::wind_out;
 use pinocchio::{
     Resize,
     sysvars::{Sysvar, rent::Rent},
@@ -234,12 +233,14 @@ fn back(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     }
 }
 
-/// Land an account out of the last settled state of a frozen vault. Data: the opening [`wind_out::account`] reads; whether its program there had
-/// given it to the bridge to go home (1) or not (0); then the account's bytes ([`brought`]). Accounts: lander (signer), vault, the record of the places
-/// paid, the account, shell, system program, and the account that has the bytes.
+/// Land an account out of the last settled state of a frozen vault, whatever instance below its own it had gone on into: they died with it. Data,
+/// itself in the instruction or in an account ([`brought`]), since a transaction has no room for three openings: [`find`]'s; whether its program there
+/// had given it to the bridge (1, and to go where) or not (0); then the account's bytes ([`brought`]).
+/// Accounts: lander (signer), vault, the record of the places paid, the account, shell, system program, the account that has what is not in the instruction, and for each
+/// instance below the record of what was paid out of it.
 #[inline(never)]
 fn escape(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
-    let [lander, vault, paid, key, shell, system, from] = a else { return Err(BAD) };
+    let [lander, vault, paid, key, shell, system, from, ports @ ..] = a else { return Err(BAD) };
     if !lander.is_signer() || system.address() != &pinocchio_system::ID {
         return Err(BAD);
     }
@@ -249,23 +250,38 @@ fn escape(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
         return Err(STATE);
     }
     let refused = |e: claim_run::Refused| ProgramError::Custom(e as u32);
-    let mut r = Reader(data);
-    let [k, x, m, ..] = wind_out::account(&v[V_STATE..V_LAST_BATCH], rd_u64(&v, V_INBOX), &mut r).map_err(refused)?;
-    let given = r.u8().map_err(refused)?;
     let from = from.try_borrow()?;
-    let content = brought(&mut r, &from)?;
+    let mut r = Reader(brought(&mut Reader(data), &from)?);
     let own = s.owner.as_array();
-    let is = match given {
-        0 => marked(s.mark, own, content),
-        1 => sealed(s.mark, &BRIDGE, own, content),
+    let f = find(vault.address().as_array(), &v[V_STATE..V_LAST_BATCH], rd_u64(&v, V_INBOX), key.address().as_array(), own, s.mark, &mut r).map_err(refused)?;
+    let to: Option<&[u8; 32]> = match r.u8().map_err(refused)? {
+        0 => None,
+        1 => Some(r.take(32).map_err(refused)?.try_into().expect("32 bytes")),
         _ => return Err(BAD),
     };
-    if k != dg(key.address().as_ref()) || x != is || m[0] != 1 || m[1] >= LIMIT {
+    let content = brought(&mut r, &from)?;
+    if !f.is(s.mark, own, to, content) {
         return Err(DENIED);
     }
-    leave_place(id, lander, vault, paid, k[0] as u32, false)?;
+    leave_place(id, lander, vault, paid, f.place, false)?;
+    // No more comes out of an instance below than the ledger it is settled on holds for it.
+    if ports.len() != f.depth {
+        return Err(BAD);
+    }
+    for (record, (name, port, amount)) in ports.iter_mut().zip(&f.below) {
+        let seeds: [&[u8]; 3] = [PORT_SEED, vault.address().as_ref(), bytes(name)];
+        if !record.owned_by(id) {
+            create_pda_funded(id, lander, record, &seeds, PORT_LEN, PORT_LEN)?;
+            record.try_borrow_mut()?[..8].copy_from_slice(PORT_SEED);
+        } else if !is_at(record, &seeds, id) {
+            return Err(STATE);
+        }
+        let mut b = record.try_borrow_mut()?;
+        let sum = rd_u64(&b, 8).checked_add(*amount).filter(|n| n <= port).ok_or(SHORT)?;
+        put_u64(&mut b, 8, sum);
+    }
     let most = rd_u64(&v, V_TAKEN).checked_sub(rd_u64(&v, V_EXITED)).ok_or(SHORT)?;
-    pay(vault, key, &v, V_ESCAPED, m[1], most)?;
+    pay(vault, key, &v, V_ESCAPED, f.lamports, most)?;
     landed(key, lander, shell, 0, Some(content))
 }
 

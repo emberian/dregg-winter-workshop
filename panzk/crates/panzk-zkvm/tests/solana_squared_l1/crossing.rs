@@ -77,7 +77,7 @@ fn an_account_goes_down_is_changed_by_its_program_and_comes_home() {
     let m = message(&chain, 0, &hers, &[count, leave_below(hers), release]);
     let came = AccountInfoSnapshot { pubkey: COUNTER, lamports: HELD, owner: COUNTERS.to_bytes(), executable: false, data: counted(&hers, 3) };
     let marks = Marks::from([(COUNTER, mark)]);
-    let (t, evidence, _) = claims::solana_transaction(&chain, m.clone(), vec![alice.sign(&m).to_bytes()], vec![wallet(hers, PURSE), came], &marks, vec![], [4; 32]).unwrap();
+    let (t, evidence, _) = claims::solana_transaction(&chain, m.clone(), vec![alice.sign(&m).to_bytes()], vec![wallet(hers, PURSE), came], &marks.into(), vec![], [4; 32]).unwrap();
     let mut b = Batch::new(of.instance(), &genesis);
     b.deposit(root_of(&hers), PURSE).unwrap();
     b.arrive(key, HELD, root_of(&shell.to_bytes()), x).unwrap();

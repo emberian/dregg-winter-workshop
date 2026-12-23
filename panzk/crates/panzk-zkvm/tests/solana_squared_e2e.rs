@@ -1428,7 +1428,7 @@ fn with_step_child(c: &Child) -> (World, Node) {
 }
 
 fn step_leg(c: &Child, m: &[u8], batch: BatchZk, after: Digest, delta: i64) -> Vec<Leg<Proof>> {
-    let proof = Proof::Step(Box::new(StepProof { chain: c.chain.digest(), message: m.to_vec(), batch, claims: Default::default() }));
+    let proof = Proof::Step(Box::new(StepProof { chain: c.chain.digest(), message: m.to_vec(), called: vec![], batch, claims: Default::default() }));
     vec![Leg { key: solana_key(&CHILD), commitment: after, deltas: lamports(delta), proof }]
 }
 
@@ -1721,7 +1721,7 @@ fn a_child_settles_with_what_it_claims() {
     let mut asked: Vec<_> = [(alice, 100_000), (WALLET, 50_000), (HOLDER, 20_000), (squat, 70_000)].map(|(to, n)| into_child(alice, n, to)).to_vec();
     asked.extend([give_back(alice, 70_000, 3), transfer(CHILD, false, carol, 30_000)]);
     let leg = |z: &BatchZk, b: &ClaimBundle, m: &[u8]| {
-        let proof = StepProof { chain: of.digest(), message: m.to_vec(), batch: z.clone(), claims: b.clone() };
+        let proof = StepProof { chain: of.digest(), message: m.to_vec(), called: vec![], batch: z.clone(), claims: b.clone() };
         vec![Leg { key: solana_key(&CHILD), commitment: after, deltas: lamports(140_000), proof: Proof::Step(Box::new(proof)) }]
     };
     let mut run = |z: &BatchZk, b: &ClaimBundle| send_with(&mut p, &u.alice, &asked, |_, m| leg(z, b, m));

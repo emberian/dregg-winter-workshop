@@ -298,32 +298,115 @@ fn a_dead_instance_gives_its_accounts_back() {
     assert_eq!((net.get(&COUNTER).lamports, net.get(&COUNTER).data), (LAMPORTS, net.at_count(3)));
 
     // One that was below, at 12, when the last batch settled; and one its program below had already given up to go home.
-    for given in [0u8, 1] {
+    for given in [None, Some(BRIDGE)] {
         let mut net = gone();
         let twelve = net.at_count(12);
-        let x = if given == 0 { marked(0, COUNTERS.as_array(), &twelve) } else { sealed(0, &BRIDGE, COUNTERS.as_array(), &twelve) };
-        let k = dg(COUNTER.as_ref());
-        let record = [k, x, [1, LAMPORTS, 0, 0], ZERO, ZERO, ZERO];
-        let siblings = [[3u64; 4]; DEPTH];
-        let acc = siblings.iter().enumerate().fold(chain_from(ZERO, &record), |n, (l, s)| if k[0] >> l & 1 == 1 { compress(s, &n) } else { compress(&n, s) });
-        let (done, reg, counters) = ([1; 4], [2; 4], [LAMPORTS, 0, 5, 0]);
-        let top = chain_from(ZERO, &[acc, done, [counters[1], 1, 0, 0]]);
-        let state = wide(&chain_from(ZERO, &[top, reg, [counters[0], counters[2], counters[3], 0]]));
-        net.vault_put(v::V_STATE, &state);
-        net.vault_put(v::V_INBOX, &1u64.to_le_bytes());
-        net.vault_put(v::V_TAKEN, &LAMPORTS.to_le_bytes());
-        let opening: Vec<u8> = [&[done, reg, counters][..], &record, &siblings].concat().iter().flat_map(|x| *bytes(x)).collect();
-        let places = at(&[v::ESCAPE_SEED, vault.as_ref(), &(k[0] as u32 >> v::ESCAPE_BITS).to_le_bytes()], &PROGRAM);
-        let accounts = vec![AccountMeta::new(payer, true), rw(vault), rw(places), rw(COUNTER), rw(shell), ro(SYSTEM), ro(SYSTEM)];
-        let data = |n: &[u8]| [&[ESCAPE][..], &opening, &[given, 0], n].concat();
-        refused(net.send(PROGRAM, accounts.clone(), data(&twelve)), STATE); // The instance lives.
+        let x = given.map_or(marked(0, COUNTERS.as_array(), &twelve), |to| sealed(0, &to, COUNTERS.as_array(), &twelve));
+        let (state, opening) = state_of(1, &[[dg(COUNTER.as_ref()), x, [1, LAMPORTS, 0, 0], ZERO, ZERO, ZERO]]);
+        net.settled_at(&state, LAMPORTS);
+        let data = |n: &[u8]| escaping(&[&[0][..], &opening[0]].concat(), given, n);
+        refused(net.escape(data(&twelve), &[]), STATE); // The instance lives.
         net.vault_put(v::V_FROZEN, &[1]);
-        refused(net.send(PROGRAM, accounts.clone(), data(&net.at_count(13))), DENIED);
-        let units = net.send(PROGRAM, accounts.clone(), data(&twelve)).unwrap();
+        refused(net.escape(data(&net.at_count(13)), &[]), DENIED);
+        let units = net.escape(data(&twelve), &[]).unwrap();
         println!("units: out of a dead instance {units}");
-        refused(net.send(PROGRAM, accounts, data(&twelve)), STATE); // Once.
+        refused(net.escape(data(&twelve), &[]), STATE); // Once.
         net.fetch().unwrap();
         assert_eq!((net.get(&COUNTER).lamports, net.get(&COUNTER).data), (LAMPORTS, twelve));
+    }
+}
+
+const BOTTOM: [[u64; 4]; 2] = [[1; 4], [2; 4]];
+
+/// A state with `records` in it, at places that differ in their last bit alone, after `inbox` entries; and what opens each.
+fn state_of(inbox: u64, records: &[[[u64; 4]; 6]]) -> ([u8; 50], Vec<Vec<u8>>) {
+    let leaf = |r: &[[u64; 4]; 6]| chain_from(ZERO, r);
+    let lowest = |r: &[[u64; 4]; 6]| records.iter().find(|x| x[0] != r[0]).map_or([3; 4], leaf);
+    let up = |r: &[[u64; 4]; 6]| {
+        let sibs: Vec<[u64; 4]> = (0..DEPTH).map(|l| if l == 0 { lowest(r) } else { [3; 4] }).collect();
+        let acc = sibs.iter().enumerate().fold(leaf(r), |n, (l, s)| if r[0][0] >> l & 1 == 1 { compress(s, &n) } else { compress(&n, s) });
+        (acc, sibs)
+    };
+    let (acc, _) = up(&records[0]);
+    assert!(records.iter().all(|r| up(r).0 == acc), "places that share their path");
+    let counters = [LAMPORTS, 0, 5, 0];
+    let top = chain_from(ZERO, &[acc, BOTTOM[0], [counters[1], inbox, 0, 0]]);
+    let state = wide(&chain_from(ZERO, &[top, BOTTOM[1], [counters[0], counters[2], counters[3], 0]]));
+    let opening = |r: &[[u64; 4]; 6]| [&[BOTTOM[0], BOTTOM[1], counters][..], r, &up(r).1].concat().iter().flat_map(|x| *bytes(x)).collect();
+    (state, records.iter().map(opening).collect())
+}
+
+fn escaping(found: &[u8], given: Option<[u8; 32]>, data: &[u8]) -> Vec<u8> {
+    let given = given.map_or(vec![0], |to| [&[1][..], &to].concat());
+    [&[ESCAPE, 0][..], found, &given, &[0], data].concat()
+}
+
+impl Net {
+    fn settled_at(&mut self, state: &[u8; 50], taken: u64) {
+        self.vault_put(v::V_STATE, state);
+        self.vault_put(v::V_INBOX, &1u64.to_le_bytes());
+        self.vault_put(v::V_TAKEN, &taken.to_le_bytes());
+    }
+
+    /// The same out of an account, after 5 bytes of something else, when a transaction has no room for it.
+    fn escape(&mut self, mut data: Vec<u8>, ports: &[Address]) -> Result<u64, String> {
+        let mut from = SYSTEM;
+        if data.len() > 2_000 {
+            from = Address::new_from_array([0xBB; 32]);
+            let held = [&[9; 5][..], &data[2..]].concat();
+            data = [&[ESCAPE, 1][..], &5u32.to_le_bytes(), &(held.len() as u32 - 5).to_le_bytes()].concat();
+            self.put(from, SYSTEM, 100_000_000, held);
+        }
+        let place = dg(COUNTER.as_ref())[0] as u32;
+        let places = at(&[v::ESCAPE_SEED, self.vault.as_ref(), &(place >> v::ESCAPE_BITS).to_le_bytes()], &PROGRAM);
+        let mut accounts = vec![AccountMeta::new(self.payer.pubkey(), true), rw(self.vault), rw(places), rw(COUNTER), rw(self.shell()), ro(SYSTEM), ro(from)];
+        accounts.extend(ports.iter().map(|p| rw(*p)));
+        self.send(PROGRAM, accounts, data)
+    }
+}
+
+/// The instance dies with an account of it two levels further down. Solana follows the shells to where it is, and pays no more out of an instance on the
+/// way than the ledger above it holds for it.
+#[test]
+fn a_dead_instance_gives_back_what_went_on_below_it() {
+    let (k, own) = (dg(COUNTER.as_ref()), COUNTERS.as_array());
+    // Addresses beside the counter's place, so that one path serves both.
+    let beside = |n: u8| -> [u8; 32] { core::array::from_fn(|i| if i == 0 { COUNTER.as_ref()[0] ^ 1 } else if i < 4 { COUNTER.as_ref()[i] } else { n }) };
+    let (one, two) = (beside(1), beside(2));
+    let away = |child: &[u8; 32], left: &[u8]| marked(0, &BELOW, &[&child[..], own, &bytes(&marked(0, own, left))[..]].concat());
+    let sol = |x, n| [k, x, [1, n, 0, 0], ZERO, ZERO, ZERO];
+    let instance = |at: &[u8; 32], state: &[u8; 50], port: u64| [dg(at), [7; 4], [5, 3, 0, 0], ZERO, dg(&state[..32]), [1, port, 0, 0]];
+    for (ports, held, ok) in [([LAMPORTS, LAMPORTS], LAMPORTS, true), ([LAMPORTS, LAMPORTS - 1], LAMPORTS, false), ([LAMPORTS - 1, LAMPORTS], LAMPORTS, false), ([LAMPORTS + 9, LAMPORTS], LAMPORTS - 7, true)] {
+        let mut net = gone();
+        let (three, five, twelve) = (net.at_count(3), net.at_count(5), net.at_count(12));
+        let (s2, o2) = state_of(8, &[sol(marked(0, own, &twelve), held)]);
+        let (s1, o1) = state_of(6, &[sol(away(&two, &five), 0), instance(&two, &s2, ports[1])]);
+        let (s0, o0) = state_of(1, &[sol(away(&one, &three), 7), instance(&one, &s1, ports[0])]);
+        net.settled_at(&s0, 2 * LAMPORTS);
+        net.vault_put(v::V_FROZEN, &[1]);
+        let step = |child: &[u8; 32], left: &[u8], instance: &[u8], inbox: u64, there: &[u8]| [&child[..], bytes(&marked(0, own, left)), instance, &inbox.to_le_bytes(), there].concat();
+        let found = [&[2][..], &o0[0], &step(&one, &three, &o0[1], 6, &o1[0]), &step(&two, &five, &o1[1], 8, &o2[0])].concat();
+        let first = name_below(&dg(net.vault.as_ref()), &one);
+        let names = [first, name_below(&dg(&first), &two)];
+        let records = names.map(|n| at(&[PORT_SEED, net.vault.as_ref(), &n], &PROGRAM));
+        let data = escaping(&found, None, &twelve);
+        if !ok {
+            refused(net.escape(data, &records), "InsufficientFunds");
+            assert!(net.away());
+            continue;
+        }
+        // Not as it was on the way, not without the records of what is paid, and not with the instances in another order.
+        refused(net.escape(escaping(&found, None, &five), &records), DENIED);
+        refused(net.escape(data.clone(), &records[..1]), "InvalidInstructionData");
+        assert!(net.escape(data.clone(), &[records[1], records[0]]).is_err());
+        // Nor by stopping at the shell, which is not the account.
+        refused(net.escape(escaping(&[&[0][..], &o0[0]].concat(), None, &three), &[]), DENIED);
+        let units = net.escape(data, &records).unwrap();
+        println!("units: from two instances further down {units}");
+        net.fetch().unwrap();
+        // With what somebody paid its place above meanwhile.
+        assert_eq!((net.get(&COUNTER).lamports, net.get(&COUNTER).data.clone()), (held + 7, twelve));
+        assert_eq!(records.map(|r| word(&net.get(&r).data, 8)), [held; 2]);
     }
 }
 

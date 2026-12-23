@@ -26,8 +26,9 @@
 //! **Which programs.** Those the vault's ledger runs, whose code on Solana is the code the ledger has and can never change ([`MOVER`]). A
 //! program that was another below, or became another above, would find in its accounts what it never wrote.
 
-use crate::claim_run::{BRIDGE, Key, dg};
-use crate::ledger_run::Dg;
+use crate::claim_run::{BRIDGE, Key, Reader, Refused, bytes, dg};
+use crate::ledger_run::{Dg, LIMIT, ZERO, chain_from, wide};
+use crate::wind_out;
 use dsig_field::keccak::Sponge;
 
 pub const TAKE: u8 = 70;
@@ -86,6 +87,82 @@ pub fn sealed(mark: u64, to: &Key, owner: &Key, data: &[u8]) -> Dg {
 
 /// What the bridge's work costs a program on an instance, in the runtime's units.
 pub const TAKE_UNITS: u64 = 1_500;
+
+/// Who has, on an instance, the place of an account that went on into an instance below it: nobody. Its data is [`AWAY_LEN`] bytes: that instance's
+/// account, the program whose account it is, and the digest it left with, which is its digest there, for its number goes with it (Lean
+/// `own_number_is_fresh`).
+pub const BELOW: Key = *b"SolanaSquared account gone below";
+pub const AWAY_LEN: usize = 96;
+
+/// Instances below the vault's own that an account is followed into in one transaction, which has units for five openings; and what was paid out of one of them since the freeze, at
+/// `[PORT_SEED, vault, its name]` ([`Found`]).
+pub const MAX_BELOW: usize = 2;
+pub const PORT_SEED: &[u8; 8] = b"SSQPORTS";
+pub const PORT_LEN: usize = 16;
+
+/// An account of a settled state, followed down through the instances it went on into (Lean `At`, `Step.escape`).
+pub struct Found {
+    /// Its place in the ledger of the vault.
+    pub place: u32,
+    /// The digest of it where it is, and all its lamports, with what somebody paid its places above.
+    pub x: Dg,
+    pub lamports: u64,
+    /// Each instance on the way: its name, which is of all those above it too, what the ledger it is settled on holds for it, and the lamports that
+    /// come out of it.
+    pub below: [(Dg, u64, u64); MAX_BELOW],
+    pub depth: usize,
+}
+
+/// Find the account `key` of the program `own` that came down under `mark`, in the state `state` of the vault `vault`. Data: how many instances
+/// further down it is; [`wind_out::account`]'s of its record; then for each of those instances its address and the digest the account left with,
+/// `account`'s of the instance's record in the same state, how many entries it had taken in, and `account`'s of the record in its own state.
+pub fn find(vault: &Key, state: &[u8], inbox: u64, key: &Key, own: &Key, mark: u64, r: &mut Reader<'_>) -> Result<Found, Refused> {
+    let depth = r.u8()? as usize;
+    if depth > MAX_BELOW {
+        return Err(Refused::Account);
+    }
+    let k = dg(key);
+    let read = |state: &[u8], inbox: u64, r: &mut Reader<'_>| -> Result<(Dg, u64), Refused> {
+        let [at, x, m, ..] = wind_out::account(state, inbox, r)?;
+        if at != k || m[0] != 1 || m[1] >= LIMIT { Err(Refused::Account) } else { Ok((x, m[1])) }
+    };
+    let (mut x, lamports) = read(state, inbox, r)?;
+    let mut f = Found { place: k[0] as u32, x, lamports, below: [(ZERO, 0, 0); MAX_BELOW], depth };
+    let (mut at, mut inbox, mut name) = ([0; 50], inbox, dg(vault));
+    at.copy_from_slice(state);
+    for i in 0..depth {
+        let gone = r.take(64)?;
+        let child: &Key = gone[..32].try_into().expect("32 bytes");
+        if x != parts(mark, &BELOW, &[child, own, &gone[32..]]) {
+            return Err(Refused::Account);
+        }
+        let [c, _, m, _, commitment, port] = wind_out::account(&at, inbox, r)?;
+        if c != dg(child) || !matches!(m[0], 5 | 6) {
+            return Err(Refused::Account);
+        }
+        (at, inbox) = (wide(&commitment), r.u64()?);
+        let n;
+        (x, n) = read(&at, inbox, r)?;
+        name = chain_from(ZERO, &[name, c]);
+        f.below[i] = (name, if port[0] == 0 { 0 } else { port[1] }, 0);
+        f.lamports = f.lamports.checked_add(n).ok_or(Refused::Amount)?;
+        f.below[..=i].iter_mut().for_each(|b| b.2 += n);
+    }
+    f.x = x;
+    Ok(f)
+}
+
+impl Found {
+    /// Whether it is `data`, or what its program there gave to the bridge to go to `to`.
+    pub fn is(&self, mark: u64, own: &Key, to: Option<&Key>, data: &[u8]) -> bool {
+        self.x == to.map_or_else(|| marked(mark, own, data), |to| sealed(mark, to, own, data))
+    }
+}
+
+/// The name of an instance settled on the one of the name `of`; a vault's is its address.
+pub fn name_below(of: &Dg, child: &Key) -> Key {
+    *bytes(&chain_from(ZERO, &[*of, dg(child)]))
+}
 
 /// Bytes of a sealed account before its data.
 pub const SEALED: usize = 64;
