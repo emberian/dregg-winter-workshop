@@ -876,6 +876,8 @@ fn a_state_account_closed() {
 
 /// The check of a proof made elsewhere: `LAST_PROOF_OF` is a directory with `lastproof.statement`, `lastproof.proof`, `last-proof.plan` (the
 /// plan's file), `last-proof.so`, and `marked.so`. Says the units of each part. Several calls are held to a transaction's limit each; one is not.
+/// A check in several calls is then refused with a changed word of the statement and with a changed byte in the middle of the proof, and so is
+/// the statement and proof of the directory `LAST_PROOF_OTHER`, of another circuit, if that is set.
 #[test]
 #[ignore = "reads LAST_PROOF_OF"]
 fn a_proof_made_elsewhere() {
@@ -895,6 +897,21 @@ fn a_proof_made_elsewhere() {
         for part in marked.parts.clone() {
             let left = marks(&marked.call(&[part]).expect("a good proof").logs);
             println!("units before the first mark {}, between marks {:?}", LIMIT - left[0], between(&left));
+        }
+        let mut refused = |statement: &[u8], proof: &[u8], what: &str| {
+            two.hold(statement, proof);
+            let call = two.all().expect_err(what);
+            println!("{what}: refused by call {}", call + 1);
+        };
+        let mut other = statement.clone();
+        other[8 * 17 + 3] ^= 0x10;
+        refused(&other, &proof, "a changed word of the statement");
+        let mut other = proof.clone();
+        other[proof.len() / 2] ^= 1;
+        refused(&statement, &other, "a changed byte in the middle of the proof");
+        if let Some(dir) = std::env::var_os("LAST_PROOF_OTHER").map(std::path::PathBuf::from) {
+            let file = |name: &str| std::fs::read(dir.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+            refused(&file("lastproof.statement"), &file("lastproof.proof"), "the statement and proof of another circuit");
         }
     } else {
         let units = Chain::new(&file("last-proof.so")).check(&statement, &proof).expect("a good proof");
