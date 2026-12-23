@@ -1,5 +1,6 @@
 import PanZk.Solana.Blake3
 import PanZk.Solana.BankSlab
+import Dsig.Prelude.CollisionIn
 
 /-!
 # An authenticated map from Solana addresses to account commitments
@@ -18,7 +19,7 @@ is `leafHash (m k)`, a node hashes its two children. The two hash functions are 
 fold instantiates them with the Keccak-based hashes its recursion proves cheaply. `path_sound`:
 a path that evaluates to the root from leaf value `v` at address `k` shows `m k = v`, and
 evaluating the same siblings from any `v'` gives the root of the map updated at `k`, or two
-distinct inputs of one of the hash functions with equal outputs are exhibited (`Collision`).
+inputs hashed along the path collide under `leafHash` or `node`.
 
 **Consistency with the lattice (`Consistent`, `consistent_write`).** A map and a lattice vector
 are consistent when some account state has the map's values and the vector is the sum of the
@@ -109,10 +110,21 @@ def eval : List Bool → D → List D → D
   | _ :: _, h, [] => h
   | b :: path, h, s :: sibs => if b then node s (eval path h sibs) else node (eval path h sibs) s
 
-/-- Two distinct inputs of one of the hash functions with equal outputs. -/
-def Collision : Prop :=
-  (∃ a b : Option Val, a ≠ b ∧ leafHash a = leafHash b) ∨
-    (∃ l r l' r' : D, (l, r) ≠ (l', r') ∧ node l r = node l' r')
+/-- The child pairs `node` hashes while evaluating `path` from leaf hash `h` with `sibs`. -/
+def evalInputs : List Bool → D → List D → List (D × D)
+  | [], _, _ => []
+  | _ :: _, _, [] => []
+  | b :: path, h, s :: sibs =>
+    (if b then (s, eval node path h sibs) else (eval node path h sibs, s)) ::
+      evalInputs path h sibs
+
+/-- The child pairs `node` hashes along `path` inside the tree of `m` below prefix `p` at depth `d`. -/
+def rootPathInputs : Nat → (List Bool → Option Val) → List Bool → List Bool → List (D × D)
+  | 0, _, _, _ => []
+  | _ + 1, _, _, [] => []
+  | d + 1, m, p, b :: path =>
+    (rootAt leafHash node d m (false :: p), rootAt leafHash node d m (true :: p)) ::
+      rootPathInputs d m (b :: p) path
 
 /-- The map on bit strings updated at `q`. -/
 def setAt (m : List Bool → Option Val) (q : List Bool) (v : Option Val) : List Bool → Option Val :=
@@ -134,12 +146,16 @@ theorem rootAt_set_other : ∀ {d : Nat} {m : List Bool → Option Val} {p q : L
 /-- **Opening and updating.** If the path along `path` (of length `d`) from leaf value `v`
 evaluates to the root of the subtree below prefix `p`, then the map holds `v` at
 `p.reverse ++ path`, and the same siblings evaluate from any `v'` to the root of the map updated
-there; or a collision is exhibited. -/
+there; or the two leaf values collide under `leafHash`, or two child pairs along the path collide
+under `node`. -/
 theorem path_sound [DecidableEq D] : ∀ (d : Nat) (m : List Bool → Option Val) (p path : List Bool)
     (v : Option Val) (sibs : List D), path.length = d → sibs.length = d →
     eval node path (leafHash v) sibs = rootAt leafHash node d m p →
     (m (p.reverse ++ path) = v ∧ ∀ v', eval node path (leafHash v') sibs =
-      rootAt leafHash node d (setAt m (p.reverse ++ path) v') p) ∨ Collision leafHash node
+      rootAt leafHash node d (setAt m (p.reverse ++ path) v') p) ∨
+    Dsig.CollisionIn leafHash [v, m (p.reverse ++ path)] ∨
+    Dsig.CollisionIn (fun q : D × D => node q.1 q.2)
+      (evalInputs node path (leafHash v) sibs ++ rootPathInputs leafHash node d m p path)
   | 0, m, p, path, v, sibs, hp, _, h => by
     cases path with
     | cons _ _ => simp at hp
@@ -148,7 +164,8 @@ theorem path_sound [DecidableEq D] : ∀ (d : Nat) (m : List Bool → Option Val
       by_cases e : m p.reverse = v
       · refine .inl ⟨by simpa using e, fun v' => ?_⟩
         simp [eval, rootAt, setAt]
-      · exact .inr (.inl ⟨v, m p.reverse, Ne.symm e, h⟩)
+      · refine .inr (.inl (Dsig.CollisionIn.intro (by simp) (by simp) (Ne.symm e) ?_))
+        simpa using h
   | d + 1, m, p, path, v, sibs, hp, hs, h => by
     cases path with
     | nil => simp at hp
@@ -164,7 +181,7 @@ theorem path_sound [DecidableEq D] : ∀ (d : Nat) (m : List Bool → Option Val
           by_cases e : (eval node path (leafHash v) sibs, s) =
               (rootAt leafHash node d m (false :: p), rootAt leafHash node d m (true :: p))
           · obtain ⟨e1, e2⟩ := Prod.mk.inj e
-            rcases path_sound d m (false :: p) path v sibs hp hs e1 with ⟨get, upd⟩ | c
+            rcases path_sound d m (false :: p) path v sibs hp hs e1 with ⟨get, upd⟩ | cl | cn
             · refine .inl ⟨by simpa using get, fun v' => ?_⟩
               simp only [eval, rootAt, Bool.false_eq_true, ↓reduceIte]
               rw [upd v', e2]
@@ -174,14 +191,21 @@ theorem path_sound [DecidableEq D] : ∀ (d : Nat) (m : List Bool → Option Val
                 intro q hq
                 simp only [List.reverse_cons, List.append_assoc, List.singleton_append] at hq
                 exact absurd (List.append_cancel_left hq) (by simp)
-            · exact .inr c
-          · exact .inr (.inr ⟨_, _, _, _, e, h⟩)
+            · exact .inr (.inl (by simpa using cl))
+            · refine .inr (.inr (cn.mono fun q hq => ?_))
+              simp only [evalInputs, rootPathInputs, Bool.false_eq_true, ↓reduceIte]
+              rcases List.mem_append.1 hq with hq | hq
+              · exact List.mem_append_left _ (List.mem_cons_of_mem _ hq)
+              · exact List.mem_append_right _ (List.mem_cons_of_mem _ hq)
+          · refine .inr (.inr (Dsig.CollisionIn.intro ?_ ?_ e h))
+            · simp [evalInputs]
+            · exact List.mem_append_right _ List.mem_cons_self
         | true =>
           simp only [↓reduceIte] at h
           by_cases e : (s, eval node path (leafHash v) sibs) =
               (rootAt leafHash node d m (false :: p), rootAt leafHash node d m (true :: p))
           · obtain ⟨e1, e2⟩ := Prod.mk.inj e
-            rcases path_sound d m (true :: p) path v sibs hp hs e2 with ⟨get, upd⟩ | c
+            rcases path_sound d m (true :: p) path v sibs hp hs e2 with ⟨get, upd⟩ | cl | cn
             · refine .inl ⟨by simpa using get, fun v' => ?_⟩
               simp only [eval, rootAt, ↓reduceIte]
               rw [upd v', e1]
@@ -191,8 +215,15 @@ theorem path_sound [DecidableEq D] : ∀ (d : Nat) (m : List Bool → Option Val
                 simp only [List.reverse_cons, List.append_assoc, List.singleton_append] at hq
                 exact absurd (List.append_cancel_left hq) (by simp)
               · simp
-            · exact .inr c
-          · exact .inr (.inr ⟨_, _, _, _, e, h⟩)
+            · exact .inr (.inl (by simpa using cl))
+            · refine .inr (.inr (cn.mono fun q hq => ?_))
+              simp only [evalInputs, rootPathInputs, ↓reduceIte]
+              rcases List.mem_append.1 hq with hq | hq
+              · exact List.mem_append_left _ (List.mem_cons_of_mem _ hq)
+              · exact List.mem_append_right _ (List.mem_cons_of_mem _ hq)
+          · refine .inr (.inr (Dsig.CollisionIn.intro ?_ ?_ e h))
+            · simp [evalInputs]
+            · exact List.mem_append_right _ List.mem_cons_self
 
 end Tree
 
@@ -293,12 +324,16 @@ theorem consistent_write {M : List Bool → Option Val} {raw : Raw} (c : Consist
 
 /-- **Opening and writing an address.** A path along the bits of the 32-byte address `k` that
 evaluates from `v` to the root shows the map holds `v` at `k`, and the same siblings evaluate from
-any `v'` to the root of the map with `v'` written at `k`; or a collision is exhibited. -/
+any `v'` to the root of the map with `v'` written at `k`; or the two leaf values collide under
+`leafHash`, or two child pairs along the path collide under `node`. -/
 theorem open_write {D : Type} [DecidableEq D] (leafHash : Option Val → D) (node : D → D → D)
     (M : List Bool → Option Val) {k : Bytes} (hk : k.length = 32) (v : Option Val) (sibs : List D)
     (hs : sibs.length = 256) (h : eval node (bits k) (leafHash v) sibs = root leafHash node M) :
     (M (bits k) = v ∧ ∀ v', eval node (bits k) (leafHash v') sibs =
-      root leafHash node (setAt M (bits k) v')) ∨ Collision leafHash node := by
+      root leafHash node (setAt M (bits k) v')) ∨
+    Dsig.CollisionIn leafHash [v, M (bits k)] ∨
+    Dsig.CollisionIn (fun q : D × D => node q.1 q.2)
+      (evalInputs node (bits k) (leafHash v) sibs ++ rootPathInputs leafHash node 256 M [] (bits k)) := by
   have len : (bits k).length = 256 := by rw [bits_length, hk]
   simpa [root] using path_sound leafHash node 256 M [] (bits k) v sibs len hs h
 

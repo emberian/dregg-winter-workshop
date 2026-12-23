@@ -988,21 +988,25 @@ theorem openRowsAt_sat (b : Nat) (w : Nat → BitVec 64) (hF : ∀ r ∈ openFix
   · exact linkBlock_sound parentAccA (b + 16) _ (fun j => by simp [openMsgAt]; omega) w hB r hr
   · exact hF r (List.mem_append_right _ hr)
 
-/-- **An opening opens the parent.** On every trace satisfying the opening's rows and compressions
-from word `b`, the parent bank hash (the first 32 bytes of the inner message) is SHA-256 of some
-32 bytes and `serialize` of the parent's vector. -/
-theorem openRowsAt_sound (b : Nat) (w : Nat → BitVec 64) (rows : ∀ r ∈ openRowsAt b, r.Sat w)
+/-- The 32-byte parent inner hash read from the opening trace at word `b`. -/
+def openInnerAt (b : Nat) (w : Nat → BitVec 64) : Bytes :=
+  (msgBytes (openMsgAt b) (32 + 1) w).take 32
+
+theorem openInnerAt_length (b : Nat) (w : Nat → BitVec 64) : (openInnerAt b w).length = 32 := by
+  rw [openInnerAt, List.length_take, length_msgBytes]; decide
+
+/-- **An opening opens the parent at `openInnerAt b w`.** -/
+theorem openRowsAt_sound_at (b : Nat) (w : Nat → BitVec 64) (rows : ∀ r ∈ openRowsAt b, r.Sat w)
     (insts : ∀ x ∈ openInstsAt b, ShaSat w x) :
-    ∃ x : Bytes, x.length = 32 ∧ (BankSlab.innerOf w 0).take 32 =
-      PanZk.Passkey.sha256 (x ++ BankSlab.serialize (laneRaw w parentAccA)) := by
+    (BankSlab.innerOf w 0).take 32 =
+      PanZk.Passkey.sha256 (openInnerAt b w ++ BankSlab.serialize (laneRaw w parentAccA)) := by
   have hr : ∀ r ∈ hashRows (openIvAt b) (openMsgAt b) 2080 (32 + 1), r.Sat w := fun r hr =>
     rows r (List.mem_append_left _ (List.mem_append_left _ hr))
   have link : ∀ r ∈ laneLinkRows parentAccA (openMsgAt b), r.Sat w := fun r hr =>
     rows r (List.mem_append_left _ (List.mem_append_right _ hr))
   have opening := hash_sound w (openIvAt b) (openMsgAt b) (openOutAt b) 2080 32 (by decide) hr insts
   rw [laneLink_msg parentAccA (openMsgAt b) w link] at opening
-  refine ⟨(msgBytes (openMsgAt b) (32 + 1) w).take 32, by rw [List.length_take, length_msgBytes]; decide, ?_⟩
-  rw [opening]
+  rw [openInnerAt, opening]
   apply list_ext_getD
   · rw [List.length_take, BankSlab.innerOf, List.length_take, length_msgBytes, length_digestBytes]
     decide
@@ -1015,6 +1019,15 @@ theorem openRowsAt_sound (b : Nat) (w : Nat → BitVec 64) (rows : ∀ r ∈ ope
     rw [getD_take _ _ _ hp, BankSlab.innerOf, getD_take _ _ _ (by omega),
       msgBytes_getD _ _ _ _ (by omega), digestBytes_getD _ _ hp]
     simp [outVec, vget, show p / 4 < 8 by omega, e]
+
+/-- **An opening opens the parent.** On every trace satisfying the opening's rows and compressions
+from word `b`, the parent bank hash (the first 32 bytes of the inner message) is SHA-256 of some
+32 bytes and `serialize` of the parent's vector. -/
+theorem openRowsAt_sound (b : Nat) (w : Nat → BitVec 64) (rows : ∀ r ∈ openRowsAt b, r.Sat w)
+    (insts : ∀ x ∈ openInstsAt b, ShaSat w x) :
+    ∃ x : Bytes, x.length = 32 ∧ (BankSlab.innerOf w 0).take 32 =
+      PanZk.Passkey.sha256 (x ++ BankSlab.serialize (laneRaw w parentAccA)) :=
+  ⟨openInnerAt b w, openInnerAt_length b w, openRowsAt_sound_at b w rows insts⟩
 
 /-! ## The circuit of one bank -/
 
@@ -1085,17 +1098,24 @@ theorem stepCircuit_sound (s : List Change) (hs : ∀ c ∈ s, c.WF) (pubIo : Li
         (blks _ (List.mem_append_right _ (List.mem_cons_self ..))))
       (fun x hx => hsha x (List.mem_append_left _ hx))⟩
 
+/-- **The circuit opens its parent at `openInnerAt (openBase s) w`.** -/
+theorem stepCircuit_opens_at (s : List Change) (pubIo : List (BitVec 64)) (w : Nat → BitVec 64)
+    (h : (stepCircuit s).Sat pubIo w) :
+    (BankSlab.innerOf w 0).take 32 =
+      PanZk.Passkey.sha256 (openInnerAt (openBase s) w ++ BankSlab.serialize (laneRaw w parentAccA)) :=
+  openRowsAt_sound_at (openBase s) w
+    (openRowsAt_sat _ w (fun r hr => h.1.2.2.1 r (List.mem_append_right _ (List.mem_append_right _ hr)))
+      (fun r hr => h.1.2.2.1 r (List.mem_append_left _ (List.mem_flatMap.2 ⟨_,
+        List.mem_append_right _ (List.mem_cons_of_mem _ (List.mem_singleton_self _)), hr⟩))))
+    (fun x hx => (stepCircuit_calls s pubIo w h).2.1 x (List.mem_append_right _ hx))
+
 /-- **The circuit opens its parent.** On every satisfying trace the parent bank hash (the first 32
 bytes of the inner message) is SHA-256 of some 32 bytes and `serialize` of the parent's vector:
 the form of a bank hash, so the vector the changes are added to is the one that hash commits to. -/
 theorem stepCircuit_opens (s : List Change) (pubIo : List (BitVec 64)) (w : Nat → BitVec 64)
     (h : (stepCircuit s).Sat pubIo w) :
     ∃ x : Bytes, x.length = 32 ∧ (BankSlab.innerOf w 0).take 32 =
-      PanZk.Passkey.sha256 (x ++ BankSlab.serialize (laneRaw w parentAccA)) := by
-  exact openRowsAt_sound (openBase s) w
-    (openRowsAt_sat _ w (fun r hr => h.1.2.2.1 r (List.mem_append_right _ (List.mem_append_right _ hr)))
-      (fun r hr => h.1.2.2.1 r (List.mem_append_left _ (List.mem_flatMap.2 ⟨_,
-        List.mem_append_right _ (List.mem_cons_of_mem _ (List.mem_singleton_self _)), hr⟩))))
-    (fun x hx => (stepCircuit_calls s pubIo w h).2.1 x (List.mem_append_right _ hx))
+      PanZk.Passkey.sha256 (x ++ BankSlab.serialize (laneRaw w parentAccA)) :=
+  ⟨openInnerAt (openBase s) w, openInnerAt_length _ w, stepCircuit_opens_at s pubIo w h⟩
 
 end PanZk.Solana.BankStep

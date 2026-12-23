@@ -2346,16 +2346,22 @@ theorem stepCircuit_sound (s : Shape) (hs : s.Ok) (pubIo : List (BitVec 64))
 
 open Dsig.Compiler.SlabCall (ofArxBlock ofArxBlock_sat) in
 /-- **The circuit opens its parent**, as `BankStep.stepCircuit_opens`. -/
-theorem stepCircuit_opens (s : Shape) (pubIo : List (BitVec 64)) (w : Nat → BitVec 64)
+theorem stepCircuit_opens_at (s : Shape) (pubIo : List (BitVec 64)) (w : Nat → BitVec 64)
     (h : (stepCircuit s).Sat pubIo w) :
-    ∃ x : Bytes, x.length = 32 ∧ (BankSlab.innerOf w 0).take 32 =
-      PanZk.Passkey.sha256 (x ++ BankSlab.serialize (laneRaw w parentAccA)) :=
-  BankStep.openRowsAt_sound (openBase s) w
+    (BankSlab.innerOf w 0).take 32 =
+      PanZk.Passkey.sha256 (BankStep.openInnerAt (openBase s) w ++ BankSlab.serialize (laneRaw w parentAccA)) :=
+  BankStep.openRowsAt_sound_at (openBase s) w
     (BankStep.openRowsAt_sat _ w (fun r hr => h.1.2.2.1 r (List.mem_append_right _ (List.mem_append_right _ hr)))
       (fun r hr => h.1.2.2.1 r (List.mem_append_left _ (List.mem_flatMap.2 ⟨_,
         List.mem_append_right _ (List.mem_cons_of_mem _ (List.mem_singleton_self _)), hr⟩))))
     (fun x hx => (ofArxBlock_sat _ w).1 (h.2 _ (List.mem_cons_of_mem _ (List.mem_cons_self ..))) x
       (List.mem_append_right _ hx))
+
+theorem stepCircuit_opens (s : Shape) (pubIo : List (BitVec 64)) (w : Nat → BitVec 64)
+    (h : (stepCircuit s).Sat pubIo w) :
+    ∃ x : Bytes, x.length = 32 ∧ (BankSlab.innerOf w 0).take 32 =
+      PanZk.Passkey.sha256 (x ++ BankSlab.serialize (laneRaw w parentAccA)) :=
+  ⟨BankStep.openInnerAt (openBase s) w, BankStep.openInnerAt_length _ w, stepCircuit_opens_at s pubIo w h⟩
 
 /-! ### What a copy's records are -/
 

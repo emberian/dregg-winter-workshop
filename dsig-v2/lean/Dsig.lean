@@ -139,6 +139,8 @@ import Dsig.Emit.DcborEmit
 import Dsig.Emit.Generators
 import Dsig.Emit.GuardrailDescriptor
 import Dsig.Emit.GuardrailTurnSound
+import Dsig.Policy.GuardrailTree
+import Dsig.Emit.GuardrailSlab
 import Dsig.Emit.CertDescriptors
 import Dsig.Emit.CertDescriptorsSound
 import Dsig.Emit.NfaAbsenceSlab
@@ -375,6 +377,7 @@ import Dsig.Piop.SlabExtractorBridge
 import Dsig.Compiler.UniformRowBlockSound
 import Dsig.Compiler.SlabCircuitKat
 import Dsig.Spine.SheetpanObligationDemo
+import Dsig.Prelude.CollisionIn
 import Dsig.Prelude.CountingGame
 import Dsig.Crypto.FastBoolSumcheck
 import Dsig.Crypto.DovetailBitLift

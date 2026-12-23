@@ -501,8 +501,6 @@ shape[trivial-predicate]	PanZk.Zkvm.EqSatAndCfgBooks.LcrsMeta0.padOk
 shape[trivial-predicate]	PanZk.Zkvm.EqSatAndCfgBooks.LcrsMeta1.padOk
 shape[trivial-predicate]	PanZk.Zkvm.EqSatAndCfgBooks.LcrsNodeLink.padOk
 shape[trivial-predicate]	PanZk.Zkvm.EqSatAndCfgBooks.ProofStepHdr.padOk
-shape[unlocated-collision]	PanZk.Solana.AccountMap.open_write
-shape[unlocated-collision]	PanZk.Solana.AccountMap.path_sound
 shape[unlocated-collision]	PanZk.Solana.Blake3.Tree.root_binds
 shape[unlocated-collision]	PanZk.Solana.Blake3.Tree.same_binds
 shape[unlocated-collision]	PanZk.Solana.Blake3.Tree.spine_binds
