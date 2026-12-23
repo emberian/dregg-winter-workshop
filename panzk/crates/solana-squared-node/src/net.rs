@@ -463,6 +463,7 @@ struct NullifierRequest {
 struct PromiseRequest {
     #[serde(alias = "instance", alias = "instanceHex")]
     instance_hex: String,
+    slot: Num,
     seq: Num,
     #[serde(alias = "digest", alias = "digestHex")]
     digest_hex: String,
@@ -732,7 +733,7 @@ impl Server {
             },
             "/watchtower/preconf" => match parse::<PromiseRequest>(&body) {
                 Ok(r) => {
-                    let req = RpcRequest::ReportPreconf { instance_hex: r.instance_hex, seq: r.seq.0, digest_hex: r.digest_hex, signature_hex: r.signature_hex };
+                    let req = RpcRequest::ReportPreconf { instance_hex: r.instance_hex, slot: r.slot.0, seq: r.seq.0, digest_hex: r.digest_hex, signature_hex: r.signature_hex };
                     self.asked(req).await
                 }
                 Err(e) => bad(e),

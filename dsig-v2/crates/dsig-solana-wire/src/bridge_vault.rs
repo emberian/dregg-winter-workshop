@@ -3,7 +3,7 @@
 //! (`panzk_zkvm::solana_squared`) agree on: accounts, instruction data, signed bytes and hashes.
 //!
 //! The vault keeps the instance's bridged lamports, the digest of its settled state, its committee
-//! ([`Handoff`], Lean `FractalSolanaSquared.HandoffEntry`) and its operator's `$DREGG` bond.
+//! ([`Handoff`], Lean `FractalSolanaSquared.HandoffEntry`), how far its chain is and who has staked `$DREGG` on it ([`crate::samasika`]).
 //!
 //! * A deposit extends a hash chain ([`deposit_link`]); a batch names how many it took and the
 //!   chain's value there.
@@ -16,9 +16,8 @@
 //! * An exit is claimed with a path under the batch's exit root ([`exit_leaf`]). One addressed to [`SETTLER`] is for the work of
 //!   settling: it is paid to whoever carried the run or the check beside which the batch settled, every call of which that key signed,
 //!   and not to who signed the settlement (Lean `settler_is_who_carried`, `paying_the_signer_robs`).
-//! * The operator holds a lease on the next batch ([`may_prove`]). Two pre-confirmations of one
-//!   sequence number, one whose number settled another batch, or a lapsed lease, take the whole bond: nine
-//!   tenths burned, a tenth to whoever showed it ([`burn_and_bounty`]).
+//! * Whoever has a batch's certificate, or its proof, settles it: no staker has a turn on L1 that another could wait for. A batch names the
+//!   chain's tip after its blocks, in a later slot than the vault's and in none that L1's clock has not come to ([`crate::samasika::Tip`]).
 //!
 //! * A vault may name a step ledger ([`V_EXECUTION`]): the instance as its accounts' signatures name it.
 //!   A batch then settles only with the quorum and a run of its items by this program
@@ -41,6 +40,7 @@
 
 use crate::keccak::{Digest, Keccak256Oracle};
 use crate::ledger_run::{Crossing, Dg, bytes};
+use crate::samasika::{TIP_BYTES, Tip};
 use dsig_field::keccak::digest50_framed;
 
 pub const OPEN: u8 = 32;
@@ -48,12 +48,12 @@ pub const DEPOSIT: u8 = 33;
 pub const SETTLE: u8 = 34;
 pub const CLAIM: u8 = 35;
 pub const HANDOFF: u8 = 36;
-pub const BOND: u8 = 37;
-pub const UNBOND: u8 = 38;
-pub const RELEASE: u8 = 39;
-/// Slash an operator on its signed promises: two that conflict ([`Preconf::conflicts`]), or one that was broken ([`Preconf::broken`]).
-pub const SLASH_EQUIVOCATION: u8 = 40;
-pub const SLASH_LEASE: u8 = 41;
+/// Stake `$DREGG`, or more of it; take some out of the table; pay back what waited out its window; and convict a staker of what it signed
+/// ([`crate::samasika`]).
+pub const STAKER_BOND: u8 = 37;
+pub const STAKER_UNBOND: u8 = 38;
+pub const STAKER_RELEASE: u8 = 39;
+pub const STAKER_SLASH: u8 = 40;
 /// Begin a run at the vault's state, add items to it, and give its rent back.
 pub const RUN_OPEN: u8 = 42;
 pub const RUN_ITEMS: u8 = 43;
@@ -116,9 +116,6 @@ pub type Digest50 = [u8; 50];
 pub const VAULT_SEED: &[u8; 8] = b"SSQVAULT";
 pub const DEPOSIT_SEED: &[u8; 8] = b"SSQDEPST";
 pub const BATCH_SEED: &[u8; 8] = b"SSQBATCH";
-/// An operator convicted by its promises, at `[CONVICTED_SEED, vault, operator]`. It takes no seat again,
-/// so its promises, which stay signed for good, cost one bond.
-pub const CONVICTED_SEED: &[u8; 8] = b"SSQCONVD";
 /// The places of the ledger whose accounts have left a frozen vault, 2,048 to a record, at `[ESCAPE_SEED, vault, place >> 11]`.
 pub const ESCAPE_SEED: &[u8; 8] = b"SSQESCAP";
 pub const ESCAPE_BITS: u32 = 11;
@@ -134,11 +131,10 @@ pub const WENT_LEN: usize = 8 + crate::wind_out::WENT;
 pub const V_AUTHORITY: usize = 8;
 pub const V_NAMESPACE: usize = 40;
 pub const V_BUMP: usize = 72;
-/// Whether an operator holds the lease.
-pub const V_SEATED: usize = 73;
-pub const V_OPERATOR: usize = 74;
+/// The root of the table of stakes ([`crate::samasika`]). The byte after it, and the one before [`V_WIND_SLOTS`], are zero.
+pub const V_TABLE: usize = 73;
 pub const V_MINT: usize = 106;
-/// The token account that holds the bond, owned by the vault.
+/// The token account that holds every staker's bond, owned by the vault.
 pub const V_BOND_ACCOUNT: usize = 138;
 /// The current committee: [`Handoff::to_bytes`] without the instance, which is the vault's address.
 pub const V_COMMITTEE: usize = 170;
@@ -157,20 +153,22 @@ pub const V_TAKEN: usize = V_INBOX_CHAIN + 32;
 /// Paid out by settled batches, and what of it was claimed.
 pub const V_EXITED: usize = V_TAKEN + 8;
 pub const V_CLAIMED: usize = V_EXITED + 8;
+/// Slots of L1 within which a batch is expected after the last; [`V_WIND_SLOTS`] counts from there.
 pub const V_LEASE_SLOTS: usize = V_CLAIMED + 8;
-/// The last slot of the operator's lease on batch `V_SEQ`.
-pub const V_DEADLINE: usize = V_LEASE_SLOTS + 8;
-/// Whether a batch was settled after the seated operator's lease on it lapsed.
-pub const V_LATE: usize = V_DEADLINE + 8;
-pub const V_MIN_BOND: usize = V_LATE + 1;
-pub const V_BONDED: usize = V_MIN_BOND + 8;
-pub const V_UNBONDING: usize = V_BONDED + 8;
-pub const V_UNBOND_WINDOW: usize = V_UNBONDING + 8;
-pub const V_RELEASE_SLOT: usize = V_UNBOND_WINDOW + 8;
+/// The slot of L1 in which slot 0 of the ledger begins, and how many of L1's slots one of the ledger's has.
+pub const V_GENESIS: usize = V_LEASE_SLOTS + 8;
+pub const V_SLOT_LEN: usize = V_GENESIS + 8;
+/// The least stake a staker has in the table, and the slots of L1 one that left it stays at risk ([`crate::samasika::released_after`]).
+pub const V_MIN_BOND: usize = V_SLOT_LEN + 8;
+pub const V_UNBOND_WINDOW: usize = V_MIN_BOND + 8;
+/// The stake in the table, how many places of it were ever given, and one more than the last that was given up (its page names the one before).
+pub const V_STAKED: usize = V_UNBOND_WINDOW + 8;
+pub const V_PLACES: usize = V_STAKED + 8;
+pub const V_VACANT: usize = V_PLACES + 4;
 /// Slots past the lease without a settled batch after which the vault may be frozen. Zero: never, for its state is not one that L1 can open. Only
 /// a vault without [`V_EXECUTION`] may have zero, and one that has more says that its state is a step ledger's.
-pub const V_WIND_SLOTS: usize = V_RELEASE_SLOT + 8;
-/// The slot of the last settled batch, or of the opening. Taking the seat does not move it.
+pub const V_WIND_SLOTS: usize = V_VACANT + 5;
+/// The slot of L1 of the last settled batch, or of the opening, or the genesis where that is later.
 pub const V_SETTLED: usize = V_WIND_SLOTS + 8;
 pub const V_FROZEN: usize = V_SETTLED + 8;
 /// Paid back of the deposits no batch took, and paid to accounts of the last state.
@@ -191,15 +189,15 @@ pub const V_HOLDERS: usize = V_KEYS + 8;
 pub const V_HOLDERS_N: usize = V_HOLDERS + 32;
 pub const V_HOLDERS_T: usize = V_HOLDERS_N + 1;
 /// 1 for a vault whose batches are entries of the queue alone (Lean `Mempool`): it settles on a proof that says so, by whoever brings it, and has no use for the
-/// committee, the seat or the published data. Its state is a function of what Solana holds.
+/// committee, the stakers or the published data, and its tip stays where it began. Its state is a function of what Solana holds.
 pub const V_ENTRIES: usize = V_HOLDERS_T + 1;
 /// The part of the vault that every instruction reads whole.
 pub const VAULT_LEN: usize = V_ENTRIES + 1;
-/// The digests of the last [`HISTORY`] settled batches follow, batch `seq` at [`settled_at`]: what a promise is judged by ([`Preconf::broken`]).
+/// The digests of the last [`HISTORY`] settled batches follow, batch `seq` at [`settled_at`]: what a promise is judged by ([`crate::samasika::Preconf::broken`]).
 /// A batch's own record is no such evidence: it is there only when the batch pays an exit, and the last claim closes it.
 pub const HISTORY: usize = 256;
-/// The size of the vault's account.
-pub const VAULT_SPACE: usize = VAULT_LEN + 32 * HISTORY;
+/// The size of the vault's account. After the digests is its ledger's consensus ([`crate::samasika::V_TIP`]).
+pub const VAULT_SPACE: usize = crate::samasika::VAULT_END;
 
 pub fn settled_at(seq: u64) -> usize {
     VAULT_LEN + 32 * (seq % HISTORY as u64) as usize
@@ -254,8 +252,9 @@ pub const MAX_EXITS: usize = 1 << EXIT_DEPTH;
 pub const MAX_MEMBERS: usize = 64;
 
 /// `OPEN` data after the opcode: namespace, mint, genesis state, committee body, lease slots,
-/// unbonding window, least bond, slots to the wind-out ([`V_WIND_SLOTS`]), the step ledger's name, slots an entry may wait, the [`Mempool`].
-pub const OPEN_DATA: usize = 32 + 32 + 50 + HANDOFF_BODY + 32 + 32 + 8 + MEMPOOL;
+/// unbonding window, least bond, slots to the wind-out ([`V_WIND_SLOTS`]), the step ledger's name, slots an entry may wait, the [`Mempool`], and the slot
+/// of L1 in which the ledger's slot 0 begins (zero: this one) with the slots of L1 one of the ledger's has.
+pub const OPEN_DATA: usize = 32 + 32 + 50 + HANDOFF_BODY + 32 + 32 + 8 + MEMPOOL + 16;
 pub const MEMPOOL: usize = 8 + 32 + 1 + 1 + 1;
 
 /// What of a vault is about its queue: the vault's bytes from [`V_KEYS`] to [`VAULT_LEN`].
@@ -389,7 +388,7 @@ pub fn members_root(h: &impl Keccak256Oracle, members: &[u8]) -> Digest {
 
 // --- Batches ---
 
-pub const HEADER_BYTES: usize = 32 + 8 + 8 + 50 + 50 + 144 + 8 + 32 + 32 + 8;
+pub const HEADER_BYTES: usize = 32 + 8 + 8 + 50 + 50 + 144 + 8 + 32 + 32 + 8 + TIP_BYTES;
 pub const CERT_TAG: &[u8; 8] = b"SSQCERT1";
 pub const CERT_BYTES: usize = 40;
 
@@ -409,6 +408,8 @@ pub struct Header {
     pub inbox_chain: Digest,
     pub exits_root: Digest,
     pub exits_total: u64,
+    /// The chain's tip after the batch's blocks. Of a batch of entries alone, which has no block of a producer: the vault's.
+    pub tip: Tip,
 }
 
 impl Header {
@@ -424,6 +425,7 @@ impl Header {
         put(&mut out, &mut at, self.inbox_chain);
         put(&mut out, &mut at, self.exits_root);
         put(&mut out, &mut at, self.exits_total.to_le_bytes());
+        put(&mut out, &mut at, self.tip.to_bytes());
         out
     }
 
@@ -440,11 +442,12 @@ impl Header {
             inbox_chain: get(b, &mut at),
             exits_root: get(b, &mut at),
             exits_total: u64::from_le_bytes(get(b, &mut at)),
+            tip: Tip::from_bytes(&get(b, &mut at)),
         }
     }
 
     pub fn digest(&self, h: &impl Keccak256Oracle) -> Digest {
-        h.keccak256_slices(&[b"SSQHEAD1", &self.to_bytes()])
+        h.keccak256_slices(&[b"SSQHEAD2", &self.to_bytes()])
     }
 }
 
@@ -490,7 +493,7 @@ pub fn message_signers(message: &[u8]) -> Option<&[[u8; 32]]> {
 }
 
 /// Who signs, on this side, for the account `from` of the ledger of `vault`: the program address of `[CALLER_SEED, vault, from]`. The vault signs no
-/// call itself, for it owns the operator's bond.
+/// call itself, for it owns the stakers' bonds.
 pub const CALLER_SEED: &[u8; 8] = b"SSQCALLR";
 
 /// An instruction that an account of the ledger asks for here, as the bytes that the ledger's exit names: the program, whether
@@ -563,58 +566,7 @@ pub fn exit_root_of_path(h: &impl Keccak256Oracle, mut node: Digest, index: u32,
     node
 }
 
-// --- The operator ---
-
-pub const PRECONF_TAG: &[u8; 8] = b"SSQPREC1";
-pub const PRECONF_BYTES: usize = 80;
-
-/// The operator's promise of the batch digest at a sequence number (Lean `Preconf`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Preconf {
-    pub instance: [u8; 32],
-    pub seq: u64,
-    pub digest: Digest,
-}
-
-impl Preconf {
-    pub fn to_bytes(&self) -> [u8; PRECONF_BYTES] {
-        let mut m = [0; PRECONF_BYTES];
-        m[..8].copy_from_slice(PRECONF_TAG);
-        m[8..40].copy_from_slice(&self.instance);
-        m[40..48].copy_from_slice(&self.seq.to_le_bytes());
-        m[48..].copy_from_slice(&self.digest);
-        m
-    }
-
-    pub fn from_bytes(m: &[u8; PRECONF_BYTES]) -> Option<Self> {
-        if m[..8] != PRECONF_TAG[..] {
-            return None;
-        }
-        let mut at = 8;
-        Some(Preconf { instance: get(m, &mut at), seq: u64::from_le_bytes(get(m, &mut at)), digest: get(m, &mut at) })
-    }
-
-    /// Two promises that cannot both be kept (Lean `judge`, `.equivocation`, the signatures apart).
-    pub fn conflicts(&self, other: &Preconf) -> bool {
-        self.instance == other.instance && self.seq == other.seq && self.digest != other.digest
-    }
-
-    /// Whether the vault it names, whose account is `vault`, settled another batch at its number (Lean `judge`, `.brokenPreconf`).
-    pub fn broken(&self, vault: &[u8]) -> bool {
-        settled_digest(vault, self.seq).is_some_and(|d| d != self.digest)
-    }
-}
-
-/// Lean `lapsed`: the deadline passed with no settlement by then.
-pub fn lapsed(deadline: Option<u64>, settled_at: Option<u64>, now: u64) -> bool {
-    deadline.is_some_and(|d| d < now && settled_at.is_none_or(|s| d < s))
-}
-
-/// Lean `mayProve`: the lease holder, and anyone once the lease lapsed. With no operator seated
-/// there is no lease.
-pub fn may_prove(holder: Option<&[u8; 32]>, prover: &[u8; 32], lapsed: bool) -> bool {
-    lapsed || holder.is_none_or(|h| h == prover)
-}
+// --- The end of a vault, and of a bond ---
 
 /// Whether a vault whose last batch settled in slot `settled` may be frozen at `now` (Lean `Vault.windOut`).
 pub fn abandoned(settled: u64, lease: u64, wind: u64, now: u64) -> bool {
@@ -674,31 +626,13 @@ mod tests {
             inbox_chain: [8; 32],
             exits_root: [9; 32],
             exits_total: 10,
+            tip: Tip { length: 11, slot: 12, counts: [13; 11] },
         };
         assert_eq!(Header::from_bytes(&h.to_bytes()), h);
-        let p = Preconf { instance: [1; 32], seq: 9, digest: [2; 32] };
-        assert_eq!(Preconf::from_bytes(&p.to_bytes()), Some(p));
-        assert!(p.conflicts(&Preconf { digest: [3; 32], ..p }));
-        assert!(!p.conflicts(&p) && !p.conflicts(&Preconf { seq: 10, digest: [3; 32], ..p }));
-        // A vault that settled 300 batches, each with the digest of its number.
-        let digest = |seq: u64| H.keccak256(&seq.to_le_bytes());
-        let mut v = [0; VAULT_SPACE];
-        for seq in 0..300 {
-            assert!(settled_digest(&v, seq).is_none());
-            v[settled_at(seq)..settled_at(seq) + 32].copy_from_slice(&digest(seq));
-            v[V_SEQ..V_SEQ + 8].copy_from_slice(&(seq + 1).to_le_bytes());
-        }
-        for seq in [0, 43, 44, 45, 255, 256, 299, 300, u64::MAX] {
-            let kept = Preconf { seq, digest: digest(seq), ..p };
-            assert!(!kept.broken(&v));
-            assert_eq!(Preconf { digest: [2; 32], ..kept }.broken(&v), (44..300).contains(&seq), "{seq}");
-        }
         for s in [0, 9, 10, 99, 100, u64::MAX] {
             let (burn, bounty) = burn_and_bounty(s);
             assert!(burn + bounty == s && 9 * s as u128 <= 10 * burn as u128);
         }
-        assert!(lapsed(Some(5), None, 6) && !lapsed(Some(5), None, 5) && !lapsed(Some(5), Some(5), 9) && lapsed(Some(5), Some(6), 9));
-        assert!(!lapsed(None, None, 9));
         let mut leaf = exit_leaf(&H, &[1; 32], 0, 5, &Crossing::value([2; 4], 7));
         let path = [[0; 32]; EXIT_DEPTH];
         let root = exit_root_of_path(&H, leaf, 5, &path);

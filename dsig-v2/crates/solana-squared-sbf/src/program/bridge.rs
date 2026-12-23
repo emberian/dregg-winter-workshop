@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The L1 bridge vault of a SolanaSquared instance: deposits, batches settled on the committee's
 //! certificate, and on this program's own run of them or its check of their proof where the vault names a
-//! step ledger, exits, the operator's `$DREGG` bond, and the end of a vault whose committee is gone. Layouts and signed bytes are [`crate::bridge_vault`]'s.
+//! step ledger, exits, and the end of a vault whose committee is gone. Layouts and signed bytes are [`crate::bridge_vault`]'s.
 use dsig_solana_accounts::{BAD, STATE, create_pda_funded, credit, rd_u32, rd_u64, wipe_close_and_refund};
 pub(super) use crate::bridge_vault::CLAIM_DATA;
 use crate::{
@@ -9,6 +9,7 @@ use crate::{
     claim_run::{Reader, Refused},
     keccak::{Digest, SolKeccak256 as H},
     ledger_run::{self, CALL, Counters, Crossing, Dg, RUN_LEN, RUN_SEED, Run, VALUE, ZERO, carried},
+    samasika::{MAX_SLOT_LEN, V_DENSITY, V_TIP, begin, density, slot_at, tip},
     sealed::SEALED,
     wind_out::{self, Escape, WENT, Went},
 };
@@ -27,12 +28,12 @@ const ED25519: Address = Address::new_from_array([
     112, 68, 128, 0, 0, 0,
 ]);
 /// `TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA`.
-const TOKEN: Address = Address::new_from_array([
+pub(super) const TOKEN: Address = Address::new_from_array([
     6, 221, 246, 225, 215, 101, 161, 147, 217, 203, 225, 70, 206, 235, 121, 172, 28, 180, 133, 237, 95, 91, 55, 145, 58, 140,
     245, 133, 126, 255, 0, 169,
 ]);
-const DENIED: ProgramError = ProgramError::MissingRequiredSignature;
-const OVERFLOW: ProgramError = ProgramError::ArithmeticOverflow;
+pub(super) const DENIED: ProgramError = ProgramError::MissingRequiredSignature;
+pub(super) const OVERFLOW: ProgramError = ProgramError::ArithmeticOverflow;
 
 fn wr_u64(b: &mut [u8], at: usize, v: u64) {
     b[at..at + 8].copy_from_slice(&v.to_le_bytes());
@@ -142,6 +143,12 @@ fn open(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
         return Err(BAD);
     }
     let queue = rest[72..].first_chunk().ok_or(BAD)?;
+    // The ledger's clock is L1's. It may begin later, so that the first epoch is drawn with those who staked until then.
+    let (now, genesis, len) = (Clock::get()?.slot, rd_u64(rest, 72 + MEMPOOL), rd_u64(rest, 80 + MEMPOOL));
+    let genesis = if genesis == 0 { now } else { genesis };
+    if !(1..=MAX_SLOT_LEN).contains(&len) || !(now..=now.saturating_add(MAX_WIND_SLOTS)).contains(&genesis) {
+        return Err(BAD);
+    }
     // A vault of entries alone settles on proofs, so it names what they are of.
     if Mempool::read(queue).is_none_or(|q| q.entries && rest[32..64] == [0; 32]) {
         return Err(BAD);
@@ -177,7 +184,10 @@ fn open(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     wr_u64(&mut v, V_WINDOW, window);
     wr_u64(&mut v, V_MIN_BOND, least);
     wr_u64(&mut v, V_WIND_SLOTS, wind);
-    wr_u64(&mut v, V_SETTLED, Clock::get()?.slot);
+    wr_u64(&mut v, V_SETTLED, genesis);
+    wr_u64(&mut v, V_GENESIS, genesis);
+    wr_u64(&mut v, V_SLOT_LEN, len);
+    begin(&mut v);
     v[V_EXECUTION..V_WINDOW].copy_from_slice(&rest[32..64]);
     v[V_KEYS..VAULT_LEN].copy_from_slice(queue);
     Ok(())
@@ -409,6 +419,7 @@ fn proved(v: &[u8; VAULT_LEN], h: &Header, check: &AccountView, entries: bool) -
 /// Data: header, the signatures' instruction, the roster. Accounts: prover (signer), vault, batch
 /// record, the record of the last entry taken (any account when the batch takes none), that of the first entry left behind (any account when none is),
 /// instructions sysvar, system program; and the run of the batch, or the check of its proof, when the vault names a step ledger.
+/// Whoever has these settles the batch: nobody has a turn that another waits for.
 #[inline(never)]
 fn settle(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let [prover, vault, batch, last, next, sysvar, system, run @ ..] = a else { return Err(BAD) };
@@ -446,14 +457,21 @@ fn settle(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
             _ => return Err(BAD),
         }
     };
-    // The seat's lease.
     let now = Clock::get()?.slot;
-    let seated = v[V_SEATED] == 1;
-    let late = seated && lapsed(Some(rd_u64(&v, V_DEADLINE)), None, now);
-    let operator = digest_at(&v, V_OPERATOR);
-    if !may_prove(seated.then_some(&operator), prover.address().as_array(), late) {
-        return Err(DENIED);
+    let least = {
+        let b = vault.try_borrow()?;
+        let before = tip(&b);
+        if v[V_ENTRIES] == 1 {
+            // No producer, no block.
+            (h.tip == before).then_some(density(&b))
+        } else if slot_at(rd_u64(&v, V_GENESIS), rd_u64(&v, V_SLOT_LEN), now).is_none_or(|n| h.tip.slot > n) {
+            // A slot that is still to come would hold up every block before it.
+            None
+        } else {
+            before.span(density(&b), &h.tip)
+        }
     }
+    .ok_or(STATE)?;
     // Nothing is left behind that has waited longer than the window, and than the keys of what was sealed before it may take. The slots of the queue only grow, so its first speaks for the rest.
     if h.inbox < rd_u64(&v, V_DEPOSITS) {
         let r = deposit_of(id, vault, next)?;
@@ -503,9 +521,8 @@ fn settle(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     v[V_INBOX_CHAIN..V_TAKEN].copy_from_slice(&h.inbox_chain);
     wr_u64(&mut v, V_TAKEN, sum);
     wr_u64(&mut v, V_EXITED, exited);
-    v[V_LATE] |= u8::from(late);
-    let lease = rd_u64(&v, V_LEASE_SLOTS);
-    wr_u64(&mut v, V_DEADLINE, now.saturating_add(lease));
+    v[V_TIP..V_DENSITY].copy_from_slice(&h.tip.to_bytes());
+    v[V_DENSITY..V_DENSITY + 4].copy_from_slice(&least.to_le_bytes());
     wr_u64(&mut v, V_SETTLED, now);
     Ok(())
 }
@@ -683,161 +700,6 @@ fn hand_off(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     certified(&c, &rest[1..], sysvar, rest[0], &next.to_bytes())?;
     vault.try_borrow_mut()?[V_COMMITTEE..V_STATE].copy_from_slice(body);
     Ok(())
-}
-
-/// SPL Token `Transfer` (tag 3) or `Burn` (tag 8): both take the account debited, the other account
-/// and the authority.
-fn token(tag: u8, debited: &AccountView, other: &AccountView, authority: &AccountView, amount: u64, by: &[Signer]) -> ProgramResult {
-    let mut data = [tag; 9];
-    data[1..].copy_from_slice(&amount.to_le_bytes());
-    let ix = InstructionView {
-        program_id: &TOKEN,
-        accounts: &[
-            InstructionAccount::writable(debited.address()),
-            InstructionAccount::writable(other.address()),
-            InstructionAccount::readonly_signer(authority.address()),
-        ],
-        data: &data,
-    };
-    invoke_signed(&ix, &[debited, other, authority], by)
-}
-
-/// Take the empty seat. Data: amount. Accounts: operator (signer), vault, its token account, the
-/// bond account, token program, the record of its conviction, which must not be there.
-#[inline(never)]
-fn bond(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
-    let [operator, vault, from, bond, _token, convicted] = a else { return Err(BAD) };
-    let v = live(id, vault)?;
-    if data.len() != 8 || !operator.is_signer() || bond.address().as_ref() != &v[V_BOND_ACCOUNT..V_COMMITTEE] {
-        return Err(BAD);
-    }
-    let record = [CONVICTED_SEED, vault.address().as_ref(), operator.address().as_ref()];
-    if convicted.address() != &Address::find_program_address(&record, id).0 || convicted.owned_by(id) {
-        return Err(DENIED);
-    }
-    let amount = rd_u64(data, 0);
-    // A vault of entries alone has no seat.
-    if v[V_ENTRIES] == 1 || digest_at(&v, V_OPERATOR) != [0; 32] || amount < rd_u64(&v, V_MIN_BOND) {
-        return Err(STATE);
-    }
-    token(3, from, bond, operator, amount, &[])?;
-    let mut b = vault.try_borrow_mut()?;
-    b[V_SEATED] = 1;
-    b[V_LATE] = 0;
-    b[V_OPERATOR..V_MINT].copy_from_slice(operator.address().as_ref());
-    wr_u64(&mut b, V_BONDED, amount);
-    wr_u64(&mut b, V_DEADLINE, Clock::get()?.slot.saturating_add(rd_u64(&v, V_LEASE_SLOTS)));
-    Ok(())
-}
-
-/// Leave the seat: the lease ends and the bond waits out its window, still slashable. A lease that
-/// has lapsed is not left. Accounts: operator (signer), vault.
-#[inline(never)]
-fn unbond(id: &Address, a: &mut [AccountView]) -> ProgramResult {
-    let [operator, vault] = a else { return Err(BAD) };
-    let v = vault_of(id, vault)?;
-    let now = Clock::get()?.slot;
-    if !operator.is_signer() || operator.address().as_ref() != &v[V_OPERATOR..V_MINT] {
-        return Err(DENIED);
-    }
-    if v[V_SEATED] != 1 || v[V_LATE] != 0 || lapsed(Some(rd_u64(&v, V_DEADLINE)), None, now) {
-        return Err(STATE);
-    }
-    let mut b = vault.try_borrow_mut()?;
-    b[V_SEATED] = 0;
-    wr_u64(&mut b, V_BONDED, 0);
-    wr_u64(&mut b, V_UNBONDING, rd_u64(&v, V_BONDED));
-    wr_u64(&mut b, V_RELEASE_SLOT, now.saturating_add(rd_u64(&v, V_UNBOND_WINDOW)));
-    Ok(())
-}
-
-/// The seat is empty and holds no bond.
-fn clear_seat(vault: &mut AccountView) -> ProgramResult {
-    let mut b = vault.try_borrow_mut()?;
-    b[V_SEATED] = 0;
-    b[V_LATE] = 0;
-    b[V_OPERATOR..V_MINT].fill(0);
-    wr_u64(&mut b, V_BONDED, 0);
-    wr_u64(&mut b, V_UNBONDING, 0);
-    Ok(())
-}
-
-/// Accounts: operator (signer), vault, its token account, the bond account, token program.
-#[inline(never)]
-fn release(id: &Address, a: &mut [AccountView]) -> ProgramResult {
-    let [operator, vault, to, bond, _token] = a else { return Err(BAD) };
-    let v = vault_of(id, vault)?;
-    if !operator.is_signer()
-        || operator.address().as_ref() != &v[V_OPERATOR..V_MINT]
-        || bond.address().as_ref() != &v[V_BOND_ACCOUNT..V_COMMITTEE]
-    {
-        return Err(DENIED);
-    }
-    let amount = rd_u64(&v, V_UNBONDING);
-    if amount == 0 || Clock::get()?.slot <= rd_u64(&v, V_RELEASE_SLOT) {
-        return Err(STATE);
-    }
-    signs_with_vault(&v, |by| token(3, bond, to, vault, amount, by))?;
-    clear_seat(vault)
-}
-
-/// Convict the operator on one transaction's evidence (Lean `judge`), burn nine tenths of its bond
-/// and pay the rest to `bounty`. For its promises, data: the instruction with one that was broken or two that conflict, signed;
-/// accounts: vault, bond account, mint, bounty, token program, instructions sysvar, payer (signer), the
-/// record of the conviction, system program. A lapsed lease needs no data and the first five.
-#[inline(never)]
-fn slash(id: &Address, a: &mut [AccountView], op: u8, data: &[u8]) -> ProgramResult {
-    let [vault, bond, mint, bounty, _token, evidence @ ..] = a else { return Err(BAD) };
-    let v = vault_of(id, vault)?;
-    if bond.address().as_ref() != &v[V_BOND_ACCOUNT..V_COMMITTEE]
-        || mint.address().as_ref() != &v[V_MINT..V_BOND_ACCOUNT]
-        || bounty.address() == bond.address()
-    {
-        return Err(BAD);
-    }
-    let operator = digest_at(&v, V_OPERATOR);
-    let stake = rd_u64(&v, V_BONDED).checked_add(rd_u64(&v, V_UNBONDING)).ok_or(OVERFLOW)?;
-    if stake == 0 {
-        return Err(STATE);
-    }
-    match (op, evidence, data) {
-        (SLASH_EQUIVOCATION, [sysvar, payer, convicted, system], &[index]) => {
-            let mut said: [Option<Preconf>; 2] = [None; 2];
-            let mut n = 0;
-            signatures(sysvar, index, |key, m| {
-                let slot = said.get_mut(n).ok_or(BAD)?;
-                let p = <&[u8; PRECONF_BYTES]>::try_from(m).ok().and_then(Preconf::from_bytes);
-                if key != &operator || p.is_none_or(|p| &p.instance != vault.address().as_array()) {
-                    return Err(DENIED);
-                }
-                (*slot, n) = (p, n + 1);
-                Ok(())
-            })?;
-            match said {
-                [Some(p), Some(q)] if p.conflicts(&q) => {}
-                [Some(p), None] if p.broken(&vault.try_borrow()?) => {}
-                _ => return Err(STATE),
-            }
-            if system.address() != &pinocchio_system::ID {
-                return Err(BAD);
-            }
-            create_pda_funded(id, payer, convicted, &[CONVICTED_SEED, vault.address().as_ref(), &operator], 8, 8)?;
-            convicted.try_borrow_mut()?.copy_from_slice(CONVICTED_SEED);
-        }
-        (SLASH_LEASE, [], []) => {
-            let open = v[V_SEATED] == 1 && lapsed(Some(rd_u64(&v, V_DEADLINE)), None, Clock::get()?.slot);
-            if !open && v[V_LATE] != 1 {
-                return Err(STATE);
-            }
-        }
-        _ => return Err(BAD),
-    }
-    let (burn, pay) = burn_and_bounty(stake);
-    signs_with_vault(&v, |by| {
-        token(8, bond, mint, vault, burn, by)?;
-        token(3, bond, bounty, vault, pay, by)
-    })?;
-    clear_seat(vault)
 }
 
 // --- The end of a vault ---
@@ -1048,10 +910,6 @@ pub(super) fn process(id: &Address, a: &mut [AccountView], op: u8, data: &[u8]) 
         INVOKE => invoke(id, a, data),
         READ => read(id, a, data),
         HANDOFF => hand_off(id, a, data),
-        BOND => bond(id, a, data),
-        UNBOND if data.is_empty() => unbond(id, a),
-        RELEASE if data.is_empty() => release(id, a),
-        SLASH_EQUIVOCATION | SLASH_LEASE => slash(id, a, op, data),
         RUN_OPEN => run_open(id, a, data),
         RUN_ITEMS => run_items(id, a, data),
         RUN_CLOSE if data.is_empty() => run_close(id, a),

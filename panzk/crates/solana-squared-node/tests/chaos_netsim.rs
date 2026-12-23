@@ -15,7 +15,8 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use dsig_solana_wire::bridge_vault::{Header, Preconf};
+use dsig_solana_wire::bridge_vault::Header;
+use dsig_solana_wire::samasika::Preconf;
 use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::solana_squared::blind_seq::{
     Ballot, BlindBatch, Certificate, Committee, Lane, Member, Phase, Reservation, SealedOrder, Vote, seal,
@@ -34,7 +35,7 @@ use solana_squared_node::book::{blind_fee, blind_fee_message, blind_payload, tra
 use solana_squared_node::cli::{GeneratedCluster, KeygenOptions, bootstrap_l1, generate_cluster_configs};
 use solana_squared_node::config::{NetworkManifest, RiskToml, RoleConfig, load_ed25519_signing_key, load_secret_32, load_solana_keypair};
 use solana_squared_node::core::{BroadcastTarget, NodeCore, NodeEffect, NodeIn, execute_prover_job};
-use solana_squared_node::l1::{InMemoryLiteSvmL1, L1Action, L1Adapter, L1VaultSnapshot};
+use solana_squared_node::l1::{Evidence, InMemoryLiteSvmL1, L1Action, L1Adapter, L1VaultSnapshot};
 use solana_squared_node::wal::Wal;
 use solana_squared_node::wire::{
     MempoolAction, PeerId, PreconfReceipt, ProverOutput, RpcRequest, RpcResponse, WireMsg, WsEvent, decode_blind_batch, decode_ticket_key,
@@ -181,8 +182,8 @@ impl Audit {
             WireMsg::TicketReleaseReply { member, seq, release_wire_hex: Some(r), .. } => {
                 self.releases.push((*member, *seq, decode_ticket_release(&raw(r)).unwrap()));
             }
-            WireMsg::PreconfGossip { instance_hex, seq, digest_hex, .. } => {
-                self.promises.push(Preconf { instance: raw(instance_hex).try_into().unwrap(), seq: *seq, digest: raw(digest_hex).try_into().unwrap() });
+            WireMsg::PreconfGossip { instance_hex, slot, seq, digest_hex, .. } => {
+                self.promises.push(Preconf { instance: raw(instance_hex).try_into().unwrap(), slot: *slot, seq: *seq, digest: raw(digest_hex).try_into().unwrap() });
             }
             WireMsg::HeaderSignatureReply { member, seq, header_bytes_hex, .. } => {
                 self.headers.entry((*member, *seq)).or_default().insert(raw(header_bytes_hex));
@@ -313,13 +314,12 @@ struct Sim {
     acts: Vec<(PeerId, &'static str, Result<u64, String>)>,
 }
 
-fn name(a: &L1Action) -> &'static str {
+fn name(by: PeerId, a: &L1Action) -> &'static str {
     match a {
-        L1Action::SettleBatch { as_operator: true, .. } => "settle",
+        L1Action::SettleBatch { .. } if by == PeerId::Sequencer => "settle",
         L1Action::SettleBatch { .. } => "rescue",
-        L1Action::SlashEquivocation { .. } => "slash equivocation",
-        L1Action::SlashBrokenPreconf { .. } => "slash broken promise",
-        L1Action::SlashLease => "slash lease",
+        L1Action::Slash { evidence: Evidence::Broken(_), .. } => "slash broken promise",
+        L1Action::Slash { .. } => "slash equivocation",
         L1Action::WindOut => "wind out",
         _ => "other",
     }
@@ -483,8 +483,8 @@ impl Sim {
                         self.at(when, Event::Proved { by: p, output });
                     }
                 }
-                NodeEffect::SubmitL1(a) if matches!(p, PeerId::Watchtower(_)) && name(&a).starts_with("slash") && !self.lost.is_empty() => {
-                    self.acts.push((p, name(&a), Err("lost".into())));
+                NodeEffect::SubmitL1(a) if matches!(p, PeerId::Watchtower(_)) && name(p, &a).starts_with("slash") && !self.lost.is_empty() => {
+                    self.acts.push((p, name(p, &a), Err("lost".into())));
                     if self.lost.pop_front() == Some(true) {
                         self.down(p, true);
                         return;
@@ -494,9 +494,9 @@ impl Sim {
                     let by = if p == SEQ || matches!(p, PeerId::Prover(_)) { &self.l1 } else { &self.finder };
                     let r = by.execute_action(&a);
                     if std::env::var_os("CHAOS_LOG").is_some() {
-                        println!("{:>7} {p:?} {}: {r:?}", self.now, name(&a));
+                        println!("{:>7} {p:?} {}: {r:?}", self.now, name(p, &a));
                     }
-                    self.acts.push((p, name(&a), r));
+                    self.acts.push((p, name(p, &a), r));
                     let seen = self.l1.observe_vault().unwrap();
                     self.feed(p, NodeIn::L1Observed(seen));
                 }
@@ -936,7 +936,7 @@ fn crashes(c: &Arc<Cluster>, seed: u64) -> (Vec<(PeerId, Moment)>, usize, usize,
     s.audit.honest_are_clean(&s.com, 1, c.manifest.ticket_bits);
     assert!(s.acts.iter().all(|a| !a.1.starts_with("slash")), "seed {seed}: {:?}", s.acts);
     let v = s.vault();
-    assert!(v.seated && v.bonded == c.manifest.min_bond);
+    assert!(!v.convicted && v.bonded == c.manifest.min_bond);
     assert_eq!(s.sequencer().unwrap().head().unwrap().ledger.commitment()[..], v.state[..], "seed {seed}");
     // Bob's evidence: had anybody honest contradicted itself, these would convict. The corrupt member they do.
     assert_eq!(s.audit.double_voters(&s.com), BTreeSet::from([3]));
@@ -947,13 +947,13 @@ fn crashes(c: &Arc<Cluster>, seed: u64) -> (Vec<(PeerId, Moment)>, usize, usize,
     (done, torn, v.seq as usize, blind)
 }
 
-// --- The bond, the lease and a backup prover ---
+// --- The bond, a sequencer that is gone and a backup prover ---
 
 /// With no proofs, nothing settles and the promises use the bond up: batches go on without promises, and are promised again when L1 has settled
-/// the ones before. Then the sequencer and its prover are gone with a certified batch, the lease ends, the watchtower takes the bond, and
-/// another prover settles the batch with what the committee kept.
+/// the ones before. Then the sequencer and its prover are gone with a certified batch. When L1 has waited long enough for one, another prover settles it
+/// with what the committee kept; and the bond stays.
 #[test]
-fn prover_backlog_var_backpressure_and_lease_expiry_backup_prover_takeover() {
+fn prover_backlog_var_backpressure_and_a_batch_whose_sequencer_is_gone() {
     let c = cluster((4, 1), |_| ());
     // The bond is worth this much; a payment is of one SOL.
     let mut s = Sim::new(&c, 3, 0, Some(worth(&c, 12 * SOL)));
@@ -1015,23 +1015,22 @@ fn prover_backlog_var_backpressure_and_lease_expiry_backup_prover_takeover() {
     assert_eq!(s.receipt(again).unwrap().seq, seq);
     let certified = s.nodes[&PeerId::LightClient(0)].as_ref().unwrap().view().map(|v| v.header);
 
-    // In time, nobody may touch the bond or the batch.
+    // For a while the batch is left to who made it. Then a prover settles it, and that the sequencer is gone costs its stake nothing.
     s.run(2_000);
-    assert!(s.acts.iter().all(|a| a.1 != "slash lease" && a.1 != "rescue"));
+    assert!(s.acts.iter().all(|a| a.1 != "rescue"));
     s.l1.warp_slots(c.manifest.lease_slots + 2).unwrap();
     s.until("the batch on L1", 60_000, |s| s.vault().seq > seq);
-    s.until("the slash", 30_000, |s| s.vault().bonded == 0);
+    s.run(30_000);
     let v = s.vault();
-    let (burnt, bounty) = (dregg.1 / 10 * 9, dregg.1 / 10);
-    assert_eq!((v.dregg_supply, v.bonded, v.finder_dregg), (dregg.0 - burnt, 0, dregg.2 + bounty));
+    assert_eq!((v.dregg_supply, v.bonded, v.finder_dregg), dregg);
     let of = |what: &str| s.acts.iter().filter(|a| a.1 == what).map(|a| (a.0, a.2.is_ok())).collect::<Vec<_>>();
-    assert_eq!(of("slash lease"), [(PeerId::Watchtower(0), true)], "once a lease");
+    assert!(s.acts.iter().all(|a| !a.1.starts_with("slash")), "silence is no fault: {:?}", s.acts);
     assert!(of("rescue").contains(&(PeerId::Prover(1), true)), "{:?}", s.acts);
     let h: Header = s.nodes[&PeerId::LightClient(0)].as_ref().unwrap().view().map(|v| v.header).or(certified).unwrap();
     assert_eq!((h.seq, &h.post_state[..]), (seq, &v.state[..]), "L1 has the batch the committee certified");
     assert_eq!(s.wallet_check(), seq);
     s.audit.honest_are_clean(&s.com, 0, c.manifest.ticket_bits);
-    println!("{} of {} requests promised; {} batches; slashed and settled in {} ms", promised.iter().filter(|p| **p).count(), promised.len(), v.seq, s.now);
+    println!("{} of {} requests promised; {} batches; settled without it in {} ms", promised.iter().filter(|p| **p).count(), promised.len(), v.seq, s.now);
 }
 
 // --- One promise, broken ---
@@ -1047,7 +1046,7 @@ fn one_broken_promise_costs_the_bond_though_the_watchtower_forgets_and_l1_moves_
     let operator = load_ed25519_signing_key(c.key("operator.key")).unwrap();
     let vault = c.manifest.vault_address().unwrap();
     let promise = |seq, digest| {
-        let p = Preconf { instance: vault, seq, digest };
+        let p = Preconf { instance: vault, slot: seq + 1, seq, digest };
         (p, operator.sign(&p.to_bytes()).to_bytes())
     };
     let next = |s: &mut Sim, n: usize| {
@@ -1071,6 +1070,7 @@ fn one_broken_promise_costs_the_bond_though_the_watchtower_forgets_and_l1_moves_
     let (p, signature) = promise(1, [0xA1; 32]);
     let told = s.ask(tower, RpcRequest::ReportPreconf {
         instance_hex: hex::encode(p.instance),
+        slot: p.slot,
         seq: p.seq,
         digest_hex: hex::encode(p.digest),
         signature_hex: hex::encode(signature),
@@ -1090,7 +1090,7 @@ fn one_broken_promise_costs_the_bond_though_the_watchtower_forgets_and_l1_moves_
     // Of what was settled, no promise convicts, one ahead of L1 neither.
     let kept = (0..v.seq).map(|q| (q, v.settled[q as usize])).chain([(v.seq, [0xA1; 32])]);
     for (seq, digest) in kept {
-        let e = s.finder.execute_action(&L1Action::SlashBrokenPreconf { evidence: promise(seq, digest) }).unwrap_err();
+        let e = s.finder.execute_action(&L1Action::Slash { staker: c.manifest.operator_pubkey().unwrap(), evidence: Evidence::Broken(promise(seq, digest)) }).unwrap_err();
         assert!(e.contains("InvalidAccountData"), "{e}");
     }
     assert_eq!(s.vault().bonded, before.bonded);
@@ -1099,7 +1099,7 @@ fn one_broken_promise_costs_the_bond_though_the_watchtower_forgets_and_l1_moves_
     s.until("the bond taken", 5_000, |s| s.vault().bonded == 0);
     let (burnt, bounty) = (before.bonded - before.bonded / 10, before.bonded / 10);
     let v = s.vault();
-    assert_eq!((v.dregg_supply, v.finder_dregg, v.seated), (before.dregg_supply - burnt, before.finder_dregg + bounty, false));
+    assert_eq!((v.dregg_supply, v.finder_dregg, v.convicted), (before.dregg_supply - burnt, before.finder_dregg + bounty, true));
     s.run(20_000);
     assert_eq!(slashes(&s), [false, false, true].map(|ok| (tower, "slash broken promise", ok)), "once, when it lands");
     assert!(s.alerts.iter().filter(|a| a.1 == "broken_preconf").count() == 2, "once, and once more after the restart: {:?}", s.alerts);

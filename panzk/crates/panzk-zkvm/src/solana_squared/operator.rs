@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Committee certificates and hand-offs, and the operator's faults: Lean `FractalSolanaSquared`,
-//! sections 4 and 5. Signed bytes and the numbers' arithmetic are `dsig_solana_wire::bridge_vault`'s,
+//! Committee certificates and hand-offs, and a staker's faults: Lean `FractalSolanaSquared`,
+//! sections 4 and 5, and `Samasika.Slashing`. Signed bytes and the numbers' arithmetic are `dsig_solana_wire::bridge_vault`'s,
 //! which the L1 vault runs too.
 
 use std::collections::BTreeSet;
 
-use dsig_solana_wire::bridge_vault::{Handoff, Preconf, burn_and_bounty, lapsed, members_root};
+use dsig_solana_wire::bridge_vault::{Handoff, burn_and_bounty, members_root};
 use dsig_solana_wire::keccak::HostKeccak256;
+use dsig_solana_wire::samasika::{Block, Preconf};
 
 use super::evidence::Address;
 
@@ -52,41 +53,29 @@ pub fn follow(anchor: &Handoff, steps: &[Step]) -> Option<Handoff> {
     })
 }
 
-/// The evidence one transaction carries.
+/// The evidence one transaction carries: a staker's own signatures, and nothing about when it said nothing.
 #[derive(Clone, Debug)]
 pub enum Fault<S> {
+    /// Two blocks for one slot.
+    TwoBlocks([(Block, [u8; 64]); 2]),
+    /// Two promises that cannot both be kept.
     Equivocation([(Preconf, [u8; 64]); 2]),
     /// One promise, where another batch settled.
     BrokenPreconf((Preconf, [u8; 64])),
-    LeaseExpiry { seq: u64 },
-    /// A strip of published data the operator served, and its signature on it.
+    /// A strip of published data the staker served, and its signature on it.
     ZodaStrip { strip: S, signature: [u8; 64] },
 }
 
-/// What the judge reads from the chain about a sequence number.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Lease {
-    pub deadline: Option<u64>,
-    pub settled_at: Option<u64>,
-    /// The digest of the batch settled there (`bridge_vault::settled_digest`).
-    pub digest: Option<[u8; 32]>,
-}
-
-/// Lean `judge`, of the operator of `instance`. `strip` gives the bytes the operator signs of a strip and whether it opens under its
-/// header.
-pub fn judge<S>(operator: &Address, instance: &[u8; 32], now: u64, lease: impl Fn(u64) -> Lease, strip: impl Fn(&S) -> (Vec<u8>, bool), f: &Fault<S>) -> bool {
+/// Lean `judge`, of a staker of `instance`. `settled` is the digest of the batch settled at a number, where the vault has it
+/// (`bridge_vault::settled_digest`). `strip` gives the bytes the staker signs of a strip and whether it opens under its header.
+pub fn judge<S>(staker: &Address, instance: &[u8; 32], settled: impl Fn(u64) -> Option<[u8; 32]>, strip: impl Fn(&S) -> (Vec<u8>, bool), f: &Fault<S>) -> bool {
     match f {
-        Fault::Equivocation(said) => said[0].0.conflicts(&said[1].0) && said.iter().all(|(p, s)| p.instance == *instance && signed_by(operator, &p.to_bytes(), s)),
-        Fault::BrokenPreconf((p, s)) => {
-            p.instance == *instance && lease(p.seq).digest.is_some_and(|d| d != p.digest) && signed_by(operator, &p.to_bytes(), s)
-        }
-        Fault::LeaseExpiry { seq } => {
-            let l = lease(*seq);
-            lapsed(l.deadline, l.settled_at, now)
-        }
+        Fault::TwoBlocks(said) => said[0].0.conflicts(&said[1].0) && said.iter().all(|(b, s)| b.instance == *instance && signed_by(staker, &b.to_bytes(), s)),
+        Fault::Equivocation(said) => said[0].0.conflicts(&said[1].0) && said.iter().all(|(p, s)| p.instance == *instance && signed_by(staker, &p.to_bytes(), s)),
+        Fault::BrokenPreconf((p, s)) => p.instance == *instance && settled(p.seq).is_some_and(|d| d != p.digest) && signed_by(staker, &p.to_bytes(), s),
         Fault::ZodaStrip { strip: x, signature } => {
             let (bytes, opens) = strip(x);
-            signed_by(operator, &bytes, signature) && !opens
+            signed_by(staker, &bytes, signature) && !opens
         }
     }
 }

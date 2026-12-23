@@ -116,9 +116,14 @@ pub struct NetworkManifest {
     #[serde(default)]
     pub finder_pubkey_hex: String,
     pub operator_pubkey_hex: String,
+    /// The key the operator's wins of a slot are drawn with, 32 bytes. Empty for one that draws no slot.
+    #[serde(default)]
+    pub operator_vrf_hex: String,
     pub lease_slots: u64,
     pub unbond_slots: u64,
     pub min_bond: u64,
+    /// Slots of L1 that one of the ledger's has.
+    pub slot_len: u64,
     /// Slots past the lease without a settled batch after which anybody may freeze the vault for good. Zero: never, in a vault of the committee's.
     pub wind_slots: u64,
     pub ticket_bits: u8,
@@ -225,6 +230,11 @@ impl NetworkManifest {
 
     pub fn operator_pubkey(&self) -> Result<[u8; 32], String> {
         decode_hex_exact("operator_pubkey_hex", &self.operator_pubkey_hex)
+    }
+
+    /// The operator's key in the table of stakes: zero, which nobody has the secret of, for one that draws no slot.
+    pub fn operator_vrf(&self) -> Result<[u64; 4], String> {
+        if self.operator_vrf_hex.is_empty() { Ok([0; 4]) } else { decode_hex_exact::<32>("operator_vrf_hex", &self.operator_vrf_hex).map(|b| dsig_solana_wire::claim_run::dg(&b)) }
     }
 
     pub fn bin_profile(&self) -> BinZkProfile {

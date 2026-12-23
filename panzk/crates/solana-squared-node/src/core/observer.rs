@@ -3,8 +3,11 @@
 
 use std::collections::BTreeMap;
 
-use dsig_solana_wire::bridge_vault::{Preconf, abandoned, lapsed};
-use panzk_zkvm::solana_squared::operator::{Fault, Lease, judge, signed_by};
+use dsig_solana_wire::bridge_vault::abandoned;
+use dsig_solana_wire::samasika::Preconf;
+
+use crate::l1::Evidence;
+use panzk_zkvm::solana_squared::operator::{Fault, judge, signed_by};
 use panzk_zkvm::solana_squared::step::settle::header_of;
 use panzk_zkvm::solana_squared::step::narrow;
 
@@ -64,13 +67,12 @@ impl Worker {
         Ok(out)
     }
 
-    /// Settle the next batch for an operator whose lease on it is over.
+    /// Settle the next batch when L1 has waited for one for longer than a batch takes. Anybody may at any time; until then it is left to who made the batch.
     fn rescue(&mut self, c: &mut Common) -> Result<Effects, String> {
         let Some(l1) = &c.l1 else { return Ok(vec![]) };
-        // As L1 decides it: the lease is over, or a slash has cleared the seat and nobody holds one.
-        let lapsed = !l1.seated || lapsed(Some(l1.deadline), None, c.l1_slot);
+        let late = c.l1_slot > l1.last_settled_slot.saturating_add(l1.lease_slots);
         let wait = 4 * c.retry_ms();
-        if !lapsed || l1.frozen || self.rescue.is_some_and(|(s, t)| s == l1.seq && c.now_ms.saturating_sub(t) < wait) {
+        if !late || l1.frozen || self.rescue.is_some_and(|(s, t)| s == l1.seq && c.now_ms.saturating_sub(t) < wait) {
             return Ok(vec![]);
         }
         let seq = l1.seq;
@@ -84,11 +86,11 @@ impl Worker {
         let (header, cert) = (s.header, s.cert.clone());
         match &c.manifest.execution {
             L1ExecutionKind::CommitteeFastPath => {
-                Ok(vec![NodeEffect::SubmitL1(L1Action::SettleBatch { header, cert, as_operator: false })])
+                Ok(vec![NodeEffect::SubmitL1(L1Action::SettleBatch { header, cert })])
             }
             L1ExecutionKind::L1ZkProof { room, .. } => {
                 let (deposits, exits) = flows_of(&s.data).ok_or("published data that is no batch's")?;
-                let at = l1.place(c.env.instance)?;
+                let at = l1.place(c.env.instance, header.tip)?;
                 let made = header_of(&at, l1.inbox, &header.prev_state, &header.post_state, &deposits, &exits, header.zoda).map_err(why)?;
                 if made != header {
                     return Err("the published batch does not take L1's deposits".into());
@@ -113,7 +115,7 @@ impl Worker {
                 Ok(vec![NodeEffect::RunProverJob(job)])
             }
             // The run's items are the operator's: they are not in this form in the published data.
-            L1ExecutionKind::StepLedgerRun => Ok(vec![alert("lease_lapsed", format!("batch {seq} waits for its operator: L1 runs this vault's items"))]),
+            L1ExecutionKind::StepLedgerRun => Ok(vec![alert("batch_late", format!("batch {seq} waits for its operator: L1 runs this vault's items"))]),
         }
     }
 
@@ -129,7 +131,6 @@ impl Worker {
             let action = L1Action::SettleTrustlessProof {
                 header: s.header,
                 cert: s.cert.clone(),
-                as_operator: false,
                 vk_words: vk_words.clone(),
                 book_words: book_words.clone(),
                 proof_words: proof_words.clone(),
@@ -191,8 +192,6 @@ pub(super) struct Tower {
     broken: Option<u64>,
     /// The slot in which it last showed L1 the operator's promises.
     shown: Option<u64>,
-    /// The lapsed lease it has shown L1 (its deadline), and the slot in which it did.
-    lease: Option<(u64, u64)>,
     wound: Option<u64>,
 }
 
@@ -209,7 +208,6 @@ impl Tower {
     pub(super) fn status(&self) -> Value {
         json!({
             "promises": self.seen.len(), "equivocation": self.equivocation.is_some(), "broken_promise": self.broken,
-            "lease_shown": self.lease.map(|l| l.0),
         })
     }
 
@@ -242,42 +240,36 @@ impl Tower {
         self.take(p, sig);
         let mut out = vec![];
         if let (false, Some([(a, _), (b, _)])) = (had, &self.equivocation) {
-            out.push(alert("equivocation", format!("the operator promised two batches at {}: {} and {}", a.seq, hex::encode(a.digest), hex::encode(b.digest))));
+            out.push(alert("equivocation", format!("the operator promised two batches at {}, in slots {} and {}: {} and {}", a.seq, a.slot, b.slot, hex::encode(a.digest), hex::encode(b.digest))));
         }
         out.extend(self.look(c)?);
         Ok(out)
     }
 
     /// The operator's promises that L1 takes its bond for.
-    fn conviction(&mut self, l1: &L1VaultSnapshot, out: &mut Effects) -> Option<L1Action> {
+    fn conviction(&mut self, staker: [u8; 32], l1: &L1VaultSnapshot, out: &mut Effects) -> Option<L1Action> {
         if let Some(evidence) = self.equivocation {
-            return Some(L1Action::SlashEquivocation { evidence });
+            return Some(L1Action::Slash { staker, evidence: Evidence::Equivocation(evidence) });
         }
         let evidence = *self.seen.range(l1.kept()).map(|s| s.1).find(|s| l1.breaks(&s.0))?;
         let seq = evidence.0.seq;
         if self.broken.replace(seq) != Some(seq) {
             out.push(alert("broken_preconf", format!("the operator promised {} at {seq}, and L1 settled another batch", hex::encode(evidence.0.digest))));
         }
-        Some(L1Action::SlashBrokenPreconf { evidence })
+        Some(L1Action::Slash { staker, evidence: Evidence::Broken(evidence) })
     }
 
-    /// What L1 says of the operator's lease and of the vault.
+    /// What L1 says of the operator's stake and of the vault. That the operator is silent is no fault: others go on.
     pub(super) fn look(&mut self, c: &mut Common) -> Result<Effects, String> {
         let operator = c.operator()?;
         let Some(l1) = &c.l1 else { return Ok(vec![]) };
         let (mut out, now) = (Vec::new(), c.l1_slot);
-        let open = l1.late || (l1.seated && l1.deadline > 0 && lapsed(Some(l1.deadline), None, now));
-        // Once a fault. If L1 still has the bond a quarter of a lease later, the transaction was lost.
+        // Once a fault. If L1 still has the stake a quarter of a lease later, the transaction was lost.
         let (held, lost) = (l1.bonded.saturating_add(l1.unbonding) > 0, |at: u64| now > at + (l1.lease_slots / 4).max(1));
-        if let Some(a) = self.conviction(l1, &mut out).filter(|_| held && l1.operator == operator && self.shown.is_none_or(lost)) {
+        if let Some(a) = self.conviction(operator, l1, &mut out).filter(|_| held && self.shown.is_none_or(lost)) {
             self.shown = Some(now);
             out.push(NodeEffect::SubmitL1(a));
             return Ok(out);
-        }
-        if held && open && self.lease.is_none_or(|(deadline, at)| deadline != l1.deadline || lost(at)) {
-            self.lease = Some((l1.deadline, now));
-            out.push(NodeEffect::SubmitL1(L1Action::SlashLease));
-            out.push(alert("lease_lapsed", format!("batch {} was due in slot {}, and it is slot {now}", l1.seq, l1.deadline)));
         }
         if !l1.frozen && abandoned(l1.last_settled_slot, l1.lease_slots, l1.wind_slots, now) && self.wound.is_none_or(|at| now > at + 16) {
             self.wound = Some(now);
@@ -292,7 +284,7 @@ impl Tower {
         let (operator, signature, seq) = (c.operator()?, s.operator_sig, s.header.seq);
         let opens = |s: &Strip| (strip_message(&s.header, &s.data, &s.availability).to_vec(), s.availability.binds(&s.header, &s.data));
         let fault = Fault::ZodaStrip { strip: s, signature };
-        if judge(&operator, &c.env.instance, c.l1_slot, |_| Lease::default(), opens, &fault) {
+        if judge(&operator, &c.env.instance, |_| None, opens, &fault) {
             return Ok(vec![alert("zoda_strip", format!("the operator signed data of batch {seq} that does not open under its header"))]);
         }
         Ok(vec![])
@@ -300,8 +292,8 @@ impl Tower {
 
     pub(super) fn on_msg(&mut self, c: &mut Common, wal: &mut Wal, msg: WireMsg) -> Result<Effects, String> {
         match &msg {
-            WireMsg::PreconfGossip { instance_hex, seq, digest_hex, signature_hex } => {
-                let p = Preconf { instance: decode_hex_exact("instance_hex", instance_hex)?, seq: *seq, digest: decode_hex_exact("digest_hex", digest_hex)? };
+            WireMsg::PreconfGossip { instance_hex, slot, seq, digest_hex, signature_hex } => {
+                let p = Preconf { instance: decode_hex_exact("instance_hex", instance_hex)?, slot: *slot, seq: *seq, digest: decode_hex_exact("digest_hex", digest_hex)? };
                 self.promise(c, wal, p, decode_hex_exact("signature_hex", signature_hex)?)
             }
             WireMsg::PublishDaStrip { .. } => self.strip(c, &msg),

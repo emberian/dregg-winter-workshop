@@ -257,7 +257,7 @@ mod tests {
         assert_eq!(b.exits.len(), MAX_EXITS);
 
         // Off-chain `batch::header_of` returns `Err(BatchError::Exits)` rather than panicking in `exit_tree`.
-        let at = Place { instance: [0x42; 32], epoch: 0, seq: 0, inbox_chain: [0; 32] };
+        let at = Place { instance: [0x42; 32], epoch: 0, seq: 0, inbox_chain: [0; 32], tip: dsig_solana_wire::samasika::Tip::GENESIS };
         let dummy = BatchProof {
             pre: Default::default(),
             actions: Vec::new(),

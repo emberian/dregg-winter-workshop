@@ -209,6 +209,11 @@ impl Seat {
         }
         let public = PublicPart::from_bytes(&public)?;
         self.queued(c, seq, inbox, &public)?;
+        // A slot that is still to come would hold up every batch behind this one, on L1 too.
+        let l1 = c.l1.as_ref().ok_or("this member has not seen L1 yet")?;
+        if l1.slot_at(c.l1_slot.max(l1.slot)).is_none_or(|now| public.slot > now) {
+            return Err(format!("slot {} has not begun", public.slot));
+        }
         let mut keys = BTreeMap::new();
         for (t, l) in &how.ticket_keys {
             let l = l.iter().map(|k| decode_ticket_key(&unhex("a key", k)?).ok_or("not a key".to_string())).collect::<Result<Vec<_>, _>>()?;

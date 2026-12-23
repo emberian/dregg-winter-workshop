@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use dsig_binfield::BinZkProfile;
-use dsig_solana_wire::bridge_vault::Preconf;
+use dsig_solana_wire::samasika::{Block, Preconf};
 use dsig_solana_wire::keccak::HostKeccak256;
 use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::solana_squared::devnet::{BOND, Devnet, Dregg, LEASE_SLOTS, Slash};
@@ -119,12 +119,12 @@ fn taken(before: Dregg, after: Dregg) -> Result<(), String> {
 }
 
 fn slash(so: &[u8]) -> Result<(), String> {
-    println!("equivocation: the operator promises two batches under one number");
+    println!("equivocation: a staker promises two batches under one number");
     let op = Operator::new(&Devnet::vault_address(), BinZkProfile::Everyday80);
     let mut l = Devnet::open(so, &op.ledger.commitment(), [0; 32])?;
     let (key, instance) = (l.operator_key(), Devnet::vault_address());
     let promise = |by: &SigningKey, seq, digest| {
-        let p = Preconf { instance, seq, digest: [digest; 32] };
+        let p = Preconf { instance, slot: seq + 1, seq, digest: [digest; 32] };
         (p, by.sign(&p.to_bytes()).to_bytes())
     };
     let before = l.dregg();
@@ -136,30 +136,40 @@ fn slash(so: &[u8]) -> Result<(), String> {
     show(&format!("slashed ({units} units)"), l.dregg());
     taken(before, l.dregg())?;
 
-    println!("lease: the operator does not settle for {LEASE_SLOTS} slots");
+    println!("two blocks: a staker answers for one slot twice");
     let mut l = Devnet::open(so, &op.ledger.commitment(), [0; 32])?;
     let before = l.dregg();
     show("bonded", before);
-    let why = l.slash(&Slash::Lease).err().ok_or("an operator in time was slashed")?;
-    println!("  in time, it is not slashed: {why}");
+    let block = |slot, digest| {
+        let b = Block { instance, slot, digest: [digest; 32] };
+        (b, key.sign(&b.to_bytes()).to_bytes())
+    };
+    let why = l.slash(&Slash::TwoBlocks([block(4, 1), block(5, 2)])).err().ok_or("a staker with a block for each slot was slashed")?;
+    println!("  a block for each of two slots convicts nobody: {why}");
+    let units = l.slash(&Slash::TwoBlocks([block(5, 1), block(5, 2)]))?;
+    show(&format!("slashed ({units} units)"), l.dregg());
+    taken(before, l.dregg())?;
+
+    println!("away: the operator does nothing for {} slots", 10 * LEASE_SLOTS);
+    let mut l = Devnet::open(so, &op.ledger.commitment(), [0; 32])?;
+    let before = l.dregg();
     let mut d = op.draft();
     d.tick();
     let s = d.prove(BinZkProfile::Everyday80)?.settled(&l.place())?;
     let cert = l.certificate(&s.header, &[0, 1, 2]);
-    let why = l.settle(&s.header, &cert, false, None).err().ok_or("another settled in the operator's lease")?;
-    println!("  nor may another settle for it yet: {why}");
-    l.warp(LEASE_SLOTS + 1);
+    l.warp(10 * LEASE_SLOTS);
     let units = l.settle(&s.header, &cert, false, None)?;
-    println!("  past the deadline anybody does ({units} units)");
-    let units = l.slash(&Slash::Lease)?;
-    show(&format!("slashed ({units} units)"), l.dregg());
-    taken(before, l.dregg())?;
+    println!("  whoever has the batch settles it ({units} units)");
+    show("the operator keeps its bond", l.dregg());
+    if l.dregg() != before {
+        return Err("a staker lost its bond by being away".into());
+    }
 
-    println!("broken promise: the operator promises one batch, once, and settles another");
+    println!("broken promise: a staker promises one batch, once, and settles another");
     let mut l = Devnet::open(so, &op.ledger.commitment(), [0; 32])?;
     let before = l.dregg();
     l.settle(&s.header, &cert, true, None)?;
-    let kept = Preconf { instance, seq: s.header.seq, digest: s.header.digest(&HostKeccak256) };
+    let kept = Preconf { instance, slot: s.header.tip.slot, seq: s.header.seq, digest: s.header.digest(&HostKeccak256) };
     let why = l.slash(&Slash::BrokenPreconf((kept, key.sign(&kept.to_bytes()).to_bytes()))).err().ok_or("a kept promise was slashed")?;
     println!("  the promise of what it settled convicts nobody: {why}");
     let units = l.slash(&Slash::BrokenPreconf(promise(&key, s.header.seq, 2)))?;

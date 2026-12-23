@@ -6,7 +6,8 @@
 //! Ed25519 precompile is a builtin here that costs one unit, since LiteSVM's own needs OpenSSL.
 
 use dsig_solana_wire::ledger_run::Crossing;
-use dsig_solana_wire::bridge_vault::{self as l1, Handoff, Header, Preconf, cert_message, two_thirds_rule};
+use dsig_solana_wire::samasika::{self, Block, Preconf, Tip};
+use dsig_solana_wire::bridge_vault::{self as l1, Handoff, Header, cert_message, two_thirds_rule};
 use dsig_solana_wire::keccak::{HostKeccak256 as H, Keccak256Oracle as _};
 use dsig_solana_wire::semvm::{machine, settle};
 use dsig_solana_wire::wire;
@@ -111,12 +112,12 @@ fn token_bytes(mint: &Pubkey, owner: &Pubkey, amount: u64) -> Vec<u8> {
 
 /// Why an operator is slashed.
 pub enum Slash {
-    /// Two promises under one sequence number, with the operator's signatures.
+    /// Two blocks for one slot, with the operator's signatures.
+    TwoBlocks([(Block, [u8; 64]); 2]),
+    /// Two promises that cannot both be kept.
     Equivocation([(Preconf, [u8; 64]); 2]),
     /// One promise, where L1 settled another batch.
     BrokenPreconf((Preconf, [u8; 64])),
-    /// It let its lease lapse.
-    Lease,
 }
 
 /// `$DREGG` in the mint's supply, the operator's bond, and the finder's account.
@@ -202,12 +203,14 @@ impl Devnet {
         // L1 can wind out a vault only when it can open its state, a step ledger's.
         let wind = if execution == [0; 32] { 0 } else { WIND_SLOTS };
         let numbers = [LEASE_SLOTS, UNBOND_SLOTS, BOND, wind].map(u64::to_le_bytes).concat();
-        let data = [&[l1::OPEN][..], &[7; 32], DREGG.as_ref(), genesis, &roster.body(), &numbers, &execution, &WINDOW.to_le_bytes(), &l1::Mempool::default().to_bytes()].concat();
+        let data = [&[l1::OPEN][..], &[7; 32], DREGG.as_ref(), genesis, &roster.body(), &numbers, &execution, &WINDOW.to_le_bytes(), &l1::Mempool::default().to_bytes(), &[0; 8], &1u64.to_le_bytes()].concat();
         let accounts = vec![AccountMeta::new(l.payer.pubkey(), true), rw(vault), ro(BOND_ACCOUNT), ro(Pubkey::default())];
         l.send(&[ix(accounts, data)], false, 400_000)?;
-        let data = [&[l1::BOND][..], &BOND.to_le_bytes()].concat();
+        let data = [&[l1::STAKER_BOND][..], &BOND.to_le_bytes(), &[0x5E; 32]].concat();
         let op = AccountMeta::new(l.operator.pubkey(), true);
-        let accounts = vec![op, rw(vault), rw(OPERATOR_TOKENS), rw(BOND_ACCOUNT), ro(Pubkey::new_from_array(TOKEN)), ro(l.conviction())];
+        let token = ro(Pubkey::new_from_array(TOKEN));
+        let mut accounts = vec![op, rw(vault), rw(l.staker()), rw(OPERATOR_TOKENS), ro(OPERATOR_TOKENS), rw(BOND_ACCOUNT), token, ro(Pubkey::default())];
+        accounts.extend(l.pages(0));
         l.send(&[ix(accounts, data)], true, 400_000)?;
         Ok(l)
     }
@@ -267,12 +270,21 @@ impl Devnet {
     }
 
     pub fn warp(&mut self, slots: u64) {
-        let now = self.svm.get_sysvar::<solana_clock::Clock>().slot;
+        let now = self.now();
         self.svm.warp_to_slot(now + slots);
     }
 
-    fn conviction(&self) -> Pubkey {
-        Pubkey::find_program_address(&[l1::CONVICTED_SEED, self.vault.as_ref(), self.operator.pubkey().as_ref()], &PROGRAM).0
+    /// The operator's account as a staker.
+    fn staker(&self) -> Pubkey {
+        Pubkey::find_program_address(&[samasika::STAKER_SEED, self.vault.as_ref(), self.operator.pubkey().as_ref()], &PROGRAM).0
+    }
+
+    /// The accounts of the table above a place.
+    fn pages(&self, place: u32) -> [AccountMeta; samasika::PAGES] {
+        std::array::from_fn(|l| {
+            let n = samasika::page_of(place, l).to_le_bytes();
+            rw(Pubkey::find_program_address(&[samasika::PAGE_SEED, self.vault.as_ref(), &[l as u8], &n], &PROGRAM).0)
+        })
     }
 
     fn record(&self, seed: &[u8; 8], n: u64) -> Pubkey {
@@ -297,7 +309,17 @@ impl Devnet {
 
     pub fn place(&self) -> Place {
         let inbox_chain = self.vault_data()[l1::V_INBOX_CHAIN..l1::V_INBOX_CHAIN + 32].try_into().expect("32 bytes");
-        Place { instance: self.vault.to_bytes(), epoch: self.roster.epoch, seq: self.seq(), inbox_chain }
+        Place { instance: self.vault.to_bytes(), epoch: self.roster.epoch, seq: self.seq(), inbox_chain, tip: self.next_tip() }
+    }
+
+    fn now(&self) -> u64 {
+        self.svm.get_sysvar::<solana_clock::Clock>().slot
+    }
+
+    /// The tip with one block more, in this slot or the next one there is.
+    fn next_tip(&self) -> Tip {
+        let was = samasika::tip(&self.vault_data());
+        was.block((self.now() - self.vault_u64(l1::V_GENESIS)).max(was.slot + 1)).expect("a later slot")
     }
 
     /// The signatures of the members `who` on a header.
@@ -309,8 +331,9 @@ impl Devnet {
         }
     }
 
-    /// Settle a batch, by the operator or by the payer. `check` is a check of the batch's proof, for a vault that names a step ledger.
+    /// Settle a batch, by the operator or by the payer, in the slot of its last block or later. `check` is a check of the batch's proof, for a vault that names a step ledger.
     pub fn settle(&mut self, h: &Header, cert: &Certificate, operator: bool, check: Option<Address>) -> Result<u64, String> {
+        self.warp((self.vault_u64(l1::V_GENESIS) + h.tip.slot).saturating_sub(self.now()));
         let by = if operator { self.operator.pubkey() } else { self.payer.pubkey() };
         let data = [&[l1::SETTLE][..], &h.to_bytes(), &[0], cert.members.as_flattened()].concat();
         let last = if h.inbox == 0 { Pubkey::default() } else { self.record(l1::DEPOSIT_SEED, h.inbox - 1) };
@@ -336,20 +359,16 @@ impl Devnet {
 
     /// Take the operator's bond: 90% burnt, 10% to the finder.
     pub fn slash(&mut self, why: &Slash) -> Result<u64, String> {
-        let accounts = vec![rw(self.vault), rw(BOND_ACCOUNT), rw(DREGG), rw(FINDER_TOKENS), ro(Pubkey::new_from_array(TOKEN))];
-        match why {
-            Slash::Lease => self.send(&[ix(accounts, vec![l1::SLASH_LEASE])], false, 400_000),
-            Slash::Equivocation(said) => self.slash_promises(accounts, said),
-            Slash::BrokenPreconf(said) => self.slash_promises(accounts, std::slice::from_ref(said)),
-        }
-    }
-
-    fn slash_promises(&mut self, mut accounts: Vec<AccountMeta>, said: &[(Preconf, [u8; 64])]) -> Result<u64, String> {
+        let said: Vec<(Vec<u8>, [u8; 64])> = match why {
+            Slash::TwoBlocks(said) => said.iter().map(|(b, s)| (b.to_bytes().to_vec(), *s)).collect(),
+            Slash::Equivocation(said) => said.iter().map(|(p, s)| (p.to_bytes().to_vec(), *s)).collect(),
+            Slash::BrokenPreconf((p, s)) => vec![(p.to_bytes().to_vec(), *s)],
+        };
         let by = self.operator.pubkey().to_bytes();
-        let evidence = ed25519_ix(&said.iter().map(|(p, s)| (by, *s, p.to_bytes().to_vec())).collect::<Vec<_>>());
-        let payer = AccountMeta::new(self.payer.pubkey(), true);
-        accounts.extend([ro(SYSVAR_INSTRUCTIONS), payer, rw(self.conviction()), ro(Pubkey::default())]);
-        self.send(&[evidence, ix(accounts, vec![l1::SLASH_EQUIVOCATION, 0])], false, 400_000)
+        let evidence = ed25519_ix(&said.into_iter().map(|(m, s)| (by, s, m)).collect::<Vec<_>>());
+        let mut accounts = vec![rw(self.vault), rw(self.staker()), rw(BOND_ACCOUNT), rw(DREGG), rw(FINDER_TOKENS), ro(Pubkey::new_from_array(TOKEN)), ro(SYSVAR_INSTRUCTIONS)];
+        accounts.extend(self.pages(0));
+        self.send(&[evidence, ix(accounts, vec![l1::STAKER_SLASH, 0])], false, 400_000)
     }
 
     // --- A batch's proof on L1 ---

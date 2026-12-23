@@ -371,7 +371,7 @@ fn runtime() -> Result<tokio::runtime::Runtime, String> {
 /// Beside the manifest of a vault that checks proofs: the words of its key, and of the rows of circuits the key runs over, for [`crate::bootstrap`] to seal.
 pub(crate) const KEY_FILES: [&str; 2] = ["l1-key.words", "l1-circuits.words"];
 
-/// Slots the operator has to settle the next batch, the window an unbonding waits out, and the slots past the lease after which a vault
+/// Slots of L1 within which a batch is expected after the last, the window a stake waits out that nothing is drawn with any more, and the slots past the lease after which a vault
 /// that no batch settles in may be frozen for good, by anybody.
 const LEASE_SLOTS: u64 = 100;
 const UNBOND_SLOTS: u64 = 50;
@@ -632,9 +632,11 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
         finder_tokens_hex: hex::encode(associated_token_address(&finder, &mint)),
         finder_pubkey_hex: hex::encode(finder),
         operator_pubkey_hex: hex::encode(operator),
+        operator_vrf_hex: String::new(),
         lease_slots: o.lease_slots,
         unbond_slots: o.unbond_slots,
         min_bond: MIN_BOND,
+        slot_len: 1,
         wind_slots: o.wind_slots,
         ticket_bits: o.ticket_bits,
         max_rounds: o.max_rounds,
@@ -777,12 +779,29 @@ fn l1_server(bind_addr: &str, program: &Path, manifest: Option<&Path>, keys_dir:
         (None, None) => return Err("--manifest says at which address the program is".into()),
     };
     runtime()?.block_on(async {
+        let clock = rpc.clone();
         let server = LiteSvmRpcServer::bind_rpc(rpc, bind_addr).await?;
         println!("L1 at http://{}", server.local_addr()?);
-        server.serve(stop_signal()?).await;
-        Ok(())
+        // Its slots pass as Solana's do, and the ledger's with them.
+        let slots = async {
+            loop {
+                tokio::time::sleep(SLOT).await;
+                if let Err(e) = clock.warp_slots(1) {
+                    return Err(e);
+                }
+            }
+        };
+        let stop = stop_signal()?;
+        tokio::select! {
+            () = server.serve(stop) => Ok(()),
+            e = slots => e,
+        }
     })
 }
+
+/// How long a slot of Solana's is.
+#[cfg(feature = "litesvm-backend")]
+const SLOT: std::time::Duration = std::time::Duration::from_millis(400);
 
 #[cfg(not(feature = "litesvm-backend"))]
 fn l1_server(_bind_addr: &str, _program: &Path, _manifest: Option<&Path>, _keys_dir: Option<&Path>) -> Result<(), String> {

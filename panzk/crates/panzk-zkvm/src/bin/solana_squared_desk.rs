@@ -20,6 +20,7 @@ use dsig_field::keccak::digest50_framed as digest50;
 use dsig_realcrypto::mlkem_diversified::{ADDRESS_BYTES, Address as Payee};
 use dsig_solana_wire::bridge_vault::{Handoff, cert_message, members_root, two_thirds_rule};
 use dsig_solana_wire::keccak::HostKeccak256 as H;
+use dsig_solana_wire::samasika::Tip;
 use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::solana_squared::batch::Place;
 use panzk_zkvm::solana_squared::evidence::{Exit as Leaves, Proof, StepChain, VkDesc, World};
@@ -183,7 +184,7 @@ impl Desk {
             (key_of(&NOTES), account(&VkDesc::Shielded(key), notes.commitment(), 0)),
         ];
         let ledger = Ledger::genesis(accounts, &[]).map_err(why)?;
-        let at = Place { instance: VAULT, epoch: 0, seq: 0, inbox_chain: [0; 32] };
+        let at = Place { instance: VAULT, epoch: 0, seq: 0, inbox_chain: [0; 32], tip: Tip::GENESIS };
         let now = State { ledger, at, inbox: 0, notes, pool: START, leaves: vec![], spent: vec![], records: vec![], count: 0, light: vec![] };
         let mut d = Desk { world, of, key, committee, roster, faucet, now };
         // The first batch brings the lamports in.

@@ -16,6 +16,7 @@
 //! the message and the accounts, and runs it. An entry of the queue that cannot be taken in goes back to who sent it, and that it cannot is a claim
 //! like the others ([`stuck`](panzk_zkvm::solana_squared::step::stuck)): who makes a batch does not choose which those are.
 
+use dsig_solana_wire::samasika::Tip;
 use dsig_solana_wire::crossing::marked;
 use dsig_solana_wire::ledger_run::{ACCOUNT, CALL, Crossing, EMPTY_DATA, VALUE, carried};
 use std::collections::{BTreeMap, BTreeSet};
@@ -342,6 +343,8 @@ pub struct DeskState {
     /// The number of the next batch, and L1's chain of deposits up to the first one no batch took.
     pub seq: u64,
     pub inbox_chain: [u8; 32],
+    /// The chain's tip.
+    pub tip: Tip,
     pub ledger: Ledger,
     pub pool: Option<Pool>,
     pub notes: Option<Shielded>,
@@ -366,7 +369,7 @@ impl DeskState {
             ),
             _ => (None, None),
         };
-        let s = DeskState { seq: 0, inbox_chain: [0; 32], ledger, pool, notes, leaves: vec![], spent: vec![], records: vec![], admitted: BTreeSet::new(), svm: BTreeMap::new() };
+        let s = DeskState { seq: 0, inbox_chain: [0; 32], tip: Tip::GENESIS, ledger, pool, notes, leaves: vec![], spent: vec![], records: vec![], admitted: BTreeSet::new(), svm: BTreeMap::new() };
         s.holds(env)?;
         Ok(s)
     }
@@ -405,14 +408,16 @@ impl DeskState {
         (&self.leaves, &self.spent, &self.records, &self.admitted) == (&o.leaves, &o.spent, &o.records, &o.admitted)
     }
 
-    pub fn place(&self, env: &Env) -> Place {
-        Place { instance: env.instance, epoch: env.epoch, seq: self.seq, inbox_chain: self.inbox_chain }
+    /// Where the next batch settles, whose block is in `slot`; none in a slot that is not a later one.
+    pub fn place(&self, env: &Env, slot: u64) -> Option<Place> {
+        Some(Place { instance: env.instance, epoch: env.epoch, seq: self.seq, inbox_chain: self.inbox_chain, tip: self.tip.block(slot)? })
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut w = BinWriter::new();
         w.u64(self.seq);
         w.fixed(&self.inbox_chain);
+        w.fixed(&self.tip.to_bytes());
         w.bytes(&self.ledger.to_snapshot_bytes());
         w.opt(self.pool.as_ref(), |w, p| [p.lamports, p.tokens, p.fees, p.withheld].into_iter().for_each(|v| w.u64(v)));
         w.opt(self.notes.as_ref(), |w, n| {
@@ -445,7 +450,7 @@ impl DeskState {
         let mut r = BinReader::new(b);
         let hashes = |b: &[u8]| b.as_chunks::<32>().0.to_vec();
         let mut read = || {
-            let (seq, inbox_chain) = (r.u64()?, r.fixed()?);
+            let (seq, inbox_chain, tip) = (r.u64()?, r.fixed()?, Tip::from_bytes(&r.fixed()?));
             let ledger = Ledger::from_snapshot_bytes(r.slice(MOST)?)?;
             let pool = r.opt(|r| Some(Pool { lamports: r.u64()?, tokens: r.u64()?, fees: r.u64()?, withheld: r.u64()? }))?;
             let notes = r.opt(|r| {
@@ -456,10 +461,10 @@ impl DeskState {
             let records = serde_json::from_slice(r.slice(MOST)?).ok()?;
             let admitted = (0..r.u32()?).map(|_| Some((r.fixed()?, r.fixed()?))).collect::<Option<_>>()?;
             let svm = (0..r.u32()?).map(|_| Some((r.fixed()?, Held::read(&mut r)?))).collect::<Option<_>>()?;
-            r.is_empty().then_some((seq, inbox_chain, ledger, pool, notes, records, admitted, svm))
+            r.is_empty().then_some((seq, inbox_chain, tip, ledger, pool, notes, records, admitted, svm))
         };
-        let (seq, inbox_chain, ledger, pool, parts, records, admitted, svm) = read().ok_or("not a state")?;
-        let mut s = DeskState { seq, inbox_chain, ledger, pool, notes: None, leaves: vec![], spent: vec![], records, admitted, svm };
+        let (seq, inbox_chain, tip, ledger, pool, parts, records, admitted, svm) = read().ok_or("not a state")?;
+        let mut s = DeskState { seq, inbox_chain, tip, ledger, pool, notes: None, leaves: vec![], spent: vec![], records, admitted, svm };
         if let (Some((epoch, anchors, leaves, spent)), Some(p)) = (parts, &env.pool) {
             s.notes = Some(Shielded::restore(p.shielded, env.inst, p.notes, 0, &leaves, anchors, &spent, epoch)?);
             (s.leaves, s.spent) = (leaves, spent);
@@ -514,6 +519,8 @@ pub struct PublicItem {
 /// What a batch does in public. Its bytes are under the blind batch's `public` digest, which the committee locks.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PublicPart {
+    /// The slot of the ledger that the batch is the block of.
+    pub slot: u64,
     /// L1's next entries, each [`Entry::to_bytes`] in hex.
     pub deposits: Vec<String>,
     pub items: Vec<PublicItem>,
@@ -1374,11 +1381,11 @@ pub fn assemble(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[(S
     let data = tape.published();
     let exits: Vec<Exit> = tape.exits.iter().map(Exit::of).collect();
     let (zoda, coded) = publish(&data).map_err(why)?;
-    let place = pre.place(env);
+    let place = pre.place(env, public.slot).ok_or("a batch in a slot that is over")?;
     let header = header_of(&place, pre.ledger.inbox, &pre.ledger.commitment(), &wide(&tape.post), &tape.deposits, &exits, zoda).map_err(why)?;
     let availability = Availability::open(&header, &data, &coded).map_err(why)?;
     state.ledger = batch.ledger().clone();
-    (state.seq, state.inbox_chain) = (pre.seq + 1, header.inbox_chain);
+    (state.seq, state.inbox_chain, state.tip) = (pre.seq + 1, header.inbox_chain, header.tip);
     Ok(Assembled { place, inbox: pre.ledger.inbox, header, batch, tape, data, availability, proofs, notes_at, deposits, exits, after: state, results, ran })
 }
 
@@ -1531,6 +1538,7 @@ mod tests {
 
         fn take(&mut self, entries: Vec<Entry>, actions: Vec<MempoolAction>, blind: &[(SealedOrder, Option<Payload>)]) -> Assembled {
             let public = PublicPart {
+                slot: self.state.tip.slot + 1,
                 deposits: entries.iter().map(|e| hex::encode(e.to_bytes())).collect(),
                 items: actions
                     .into_iter()

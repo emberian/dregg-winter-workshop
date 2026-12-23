@@ -13,7 +13,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use dsig_solana_wire::bridge_vault::{HEADER_BYTES, PRECONF_BYTES, Preconf};
+use dsig_solana_wire::bridge_vault::HEADER_BYTES;
+use dsig_solana_wire::samasika::{PRECONF_BYTES, Preconf};
 use panzk_zkvm::solana_squared::Digest;
 use panzk_zkvm::solana_squared::blind_seq::{Phase, StandSnapshot};
 
@@ -40,6 +41,7 @@ pub enum WalRecord {
     /// Sequencer pre-confirmation promise for `(instance, seq)` (`Preconf`), persisted before returning/broadcasting.
     SequencerPreconf {
         instance: [u8; 32],
+        slot: u64,
         seq: u64,
         digest: [u8; 32],
         signature: [u8; 64],
@@ -187,9 +189,10 @@ impl WalRecord {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
         match self {
-            WalRecord::SequencerPreconf { instance, seq, digest, signature, value_at_risk, promised } => {
+            WalRecord::SequencerPreconf { instance, slot, seq, digest, signature, value_at_risk, promised } => {
                 out.push(1);
                 out.extend_from_slice(instance);
+                put_u64(&mut out, *slot);
                 put_u64(&mut out, *seq);
                 out.extend_from_slice(digest);
                 out.extend_from_slice(signature);
@@ -258,6 +261,7 @@ impl WalRecord {
         let rec = match tag {
             1 => {
                 let instance = take::<32>(&mut b)?;
+                let slot = take_u64(&mut b)?;
                 let seq = take_u64(&mut b)?;
                 let digest = take::<32>(&mut b)?;
                 let signature = take::<64>(&mut b)?;
@@ -267,7 +271,7 @@ impl WalRecord {
                     1 => true,
                     _ => return None,
                 };
-                WalRecord::SequencerPreconf { instance, seq, digest, signature, value_at_risk, promised }
+                WalRecord::SequencerPreconf { instance, slot, seq, digest, signature, value_at_risk, promised }
             }
             2 => {
                 let lane_bytes = take::<49>(&mut b)?;
@@ -381,12 +385,12 @@ impl ReplayState {
 
     pub fn apply(&mut self, r: &WalRecord) {
         match r {
-            WalRecord::SequencerPreconf { instance, seq, digest, signature, value_at_risk, promised } => {
+            WalRecord::SequencerPreconf { instance, slot, seq, digest, signature, value_at_risk, promised } => {
                 let is_new = !self.sequencer_preconfs.contains_key(seq);
                 self.sequencer_preconfs.insert(
                     *seq,
                     RecordedPreconf {
-                        preconf: Preconf { instance: *instance, seq: *seq, digest: *digest },
+                        preconf: Preconf { instance: *instance, slot: *slot, seq: *seq, digest: *digest },
                         signature: *signature,
                         value_at_risk: *value_at_risk,
                         promised: *promised,
@@ -632,6 +636,7 @@ mod tests {
         vec![
             WalRecord::SequencerPreconf {
                 instance: [0x11; 32],
+                slot: 1,
                 seq: 0,
                 digest: [0x22; 32],
                 signature: [0x33; 64],
@@ -663,7 +668,7 @@ mod tests {
                 post_state: [0x99; 50],
                 released_var: 500_000,
             },
-            WalRecord::WatchtowerPreconf { preconf: Preconf { instance: [0x11; 32], seq: 7, digest: [0x55; 32] }, signature: [0x66; 64] },
+            WalRecord::WatchtowerPreconf { preconf: Preconf { instance: [0x11; 32], slot: 8, seq: 7, digest: [0x55; 32] }, signature: [0x66; 64] },
         ]
     }
 
@@ -684,7 +689,7 @@ mod tests {
 
         let replay = ReplayState::from_records(&loaded);
         assert_eq!(replay.active_promised_var, 0);
-        assert_eq!(replay.watchtower_preconfs, [(Preconf { instance: [0x11; 32], seq: 7, digest: [0x55; 32] }, [0x66; 64])]);
+        assert_eq!(replay.watchtower_preconfs, [(Preconf { instance: [0x11; 32], slot: 8, seq: 7, digest: [0x55; 32] }, [0x66; 64])]);
         assert!(replay.committee_stands[&0].released);
         assert_eq!(replay.committee_stands[&0].locked, Some((0, [0xAB; 50])));
 

@@ -8,7 +8,7 @@
 //! **One batch.** The sequencer takes actions into a draft ([`crate::book`]), and closes it: a blind batch, whose `public` digest is of the
 //! draft's public part. The committee locks it in two votes a round; a round that ends without a lock is followed by one with the
 //! same batch and the certificate of its prevotes. The lock opens its orders. Now the batch is a function of what was locked, so its header
-//! is known before any proof, and the sequencer promises it: the digest of a [`Preconf`](dsig_solana_wire::bridge_vault::Preconf) is
+//! is known before any proof, and the sequencer promises it: the digest of a [`Preconf`](dsig_solana_wire::samasika::Preconf) is
 //! the digest L1 records when the batch settles. A prover proves it, each member makes the header again from the lock and the
 //! releases, checks the proofs and signs, and the batch is published and settled. The next batch is sequenced meanwhile.
 //!
@@ -29,6 +29,7 @@ mod committee;
 mod observer;
 mod sequencer;
 
+use dsig_solana_wire::samasika::Tip;
 use dsig_solana_wire::ledger_run::Crossing;
 use dsig_binfield::BinZkProfile;
 use dsig_field::keccak::digest50_framed;
@@ -303,7 +304,7 @@ impl Common {
     /// The state after a checked batch, as it says itself: the header's.
     fn state_of(&self, h: &Header, bytes: &[u8]) -> Result<DeskState, String> {
         let s = DeskState::from_bytes(&self.env, bytes)?;
-        if s.ledger.commitment() != h.post_state || (s.seq, s.inbox_chain) != (h.seq + 1, h.inbox_chain) {
+        if s.ledger.commitment() != h.post_state || (s.seq, s.inbox_chain, s.tip) != (h.seq + 1, h.inbox_chain, h.tip) {
             return Err("a state that is not the header's".into());
         }
         Ok(s)
@@ -557,9 +558,9 @@ impl NodeCore {
                 Role::Sequencer(s) => return Ok(s.ticket_keys(c, req_id, seq, round, ticket)),
                 _ => Err("the sequencer gathers the members' keys".into()),
             },
-            RpcRequest::ReportPreconf { instance_hex, seq, digest_hex, signature_hex } => match &mut self.of {
+            RpcRequest::ReportPreconf { instance_hex, slot, seq, digest_hex, signature_hex } => match &mut self.of {
                 Role::Watchtower(t) => {
-                    let mut out = t.on_msg(c, &mut self.wal, WireMsg::PreconfGossip { instance_hex, seq, digest_hex, signature_hex });
+                    let mut out = t.on_msg(c, &mut self.wal, WireMsg::PreconfGossip { instance_hex, slot, seq, digest_hex, signature_hex });
                     let resp = match &out {
                         Ok(_) => RpcResponse::Ok(json!({ "taken": true })),
                         Err(e) => RpcResponse::Err(e.clone()),
@@ -697,7 +698,7 @@ fn l1_seed(of: &[&[u8]]) -> [u8; 32] {
 pub fn execute_prover_job(job: &ProverJob, profile: BinZkProfile, prover_id: u32, gpu: bool) -> Result<ProverOutput, String> {
     match job {
         ProverJob::OffchainStepBatch {
-            job_id, seq, at_instance_hex, at_epoch, at_inbox_chain_hex, pre_ledger_snapshot_hex, tape_wire_hex, claim_proofs_wire_hex, deposits_wire, exits_wire, ..
+            job_id, seq, at_instance_hex, at_epoch, at_inbox_chain_hex, at_tip_hex, pre_ledger_snapshot_hex, tape_wire_hex, claim_proofs_wire_hex, deposits_wire, exits_wire, ..
         } => {
             let tape = wire::decode_proving_tape(&unhex("a tape", tape_wire_hex)?).ok_or("not a tape")?;
             let pre = Ledger::from_snapshot_bytes(&unhex("a ledger", pre_ledger_snapshot_hex)?).ok_or("not a ledger")?;
@@ -717,6 +718,7 @@ pub fn execute_prover_job(job: &ProverJob, profile: BinZkProfile, prover_id: u32
                 epoch: *at_epoch,
                 seq: *seq,
                 inbox_chain: decode_hex_exact("at_inbox_chain_hex", at_inbox_chain_hex)?,
+                tip: Tip::from_bytes(&decode_hex_exact("at_tip_hex", at_tip_hex)?),
             };
             let seed = panzk_zkvm::fresh_zk_seed(b"solana-squared/prover-job/v1", [0; 32]).map_err(why)?;
             let batch = on_device(gpu, || tape.prove_offchain(profile, seed))?.map_err(why)?;

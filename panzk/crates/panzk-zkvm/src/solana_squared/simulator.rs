@@ -15,8 +15,9 @@
 use dsig_solana_wire::ledger_run::bytes;
 use std::collections::{BTreeMap, BTreeSet};
 
-use dsig_solana_wire::bridge_vault::{self as l1, Handoff, Header, Preconf, cert_message, two_thirds_rule};
+use dsig_solana_wire::bridge_vault::{self as l1, Handoff, Header, cert_message, two_thirds_rule};
 use dsig_solana_wire::keccak::HostKeccak256 as H;
+use dsig_solana_wire::samasika::{self, Block, Preconf, Tip};
 use ed25519_dalek::{Signer as _, SigningKey};
 use pqtr_sched::{PublishedTicketKey, TicketRelease};
 
@@ -27,7 +28,7 @@ use super::evidence::{
     Address, BRIDGE_PROGRAM, Chain, Exit, INSTRUCTION_UNITS, Instruction, Proof, Verifier, VkDesc, World, bridged_with, deposit_data, exit_data,
     exits_of, handover_tx, ledger_accounts, message, rerun, tx_digest,
 };
-use super::operator::{Bond, Certificate, Fault, Lease, Step, certified, follow, judge};
+use super::operator::{Bond, Certificate, Fault, Step, certified, follow, judge};
 use super::pq_wallet::Keyset;
 use super::{
     Account, Action, Backend, Balances, Delta, Deposit, Digest, Evidence, Exec, Key, Leg, LegStatement, NATIVE, Refused, Rules, State, SvmStatement,
@@ -96,7 +97,7 @@ pub struct Outcome {
     pub double_votes_convicted: u64,
     pub equivocations: u64,
     pub broken_promises: u64,
-    pub lapses: u64,
+    pub away: u64,
     pub bad_strips: u64,
     /// Evidence made up against honest operators, all thrown out.
     pub false_accusations: u64,
@@ -419,17 +420,16 @@ struct L1 {
     inbox_chain: [u8; 32],
     seq: u64,
     state: Digest,
-    deadline: BTreeMap<u64, u64>,
-    /// The slot each batch settled in, and its digest.
-    settled: BTreeMap<u64, (u64, [u8; 32])>,
+    /// The digest of each settled batch.
+    settled: BTreeMap<u64, [u8; 32]>,
+    /// The chain's tip, and its least window.
+    tip: Tip,
+    least: u32,
     owed: u64,
     claimed: BTreeSet<(u64, u32)>,
     roster: Handoff,
     closing: [u8; 32],
 }
-
-/// Slots a seated operator has to settle a sequence number.
-const LEASE: u64 = 20;
 
 impl L1 {
     fn deposit(&mut self, to: Key, amount: u64) {
@@ -437,18 +437,8 @@ impl L1 {
         self.queue.push(Deposit::value(amount, to));
     }
 
-    fn lease(&self, seq: u64) -> Lease {
-        let settled = self.settled.get(&seq);
-        Lease { deadline: self.deadline.get(&seq).copied(), settled_at: settled.map(|s| s.0), digest: settled.map(|s| s.1) }
-    }
-
-    /// What the program checks of `SETTLE`.
-    fn settle(&mut self, h: &Header, cert: &Certificate, holder: &Address, prover: &Address) -> Result<(), &'static str> {
-        let lease = self.lease(h.seq);
-        let lapsed = l1::lapsed(lease.deadline, lease.settled_at, self.slot);
-        if !l1::may_prove(Some(holder), prover, lapsed) {
-            return Err("another's lease");
-        }
+    /// What the program checks of `SETTLE`, whoever sends it.
+    fn settle(&mut self, h: &Header, cert: &Certificate) -> Result<(), &'static str> {
         if (h.instance, h.epoch, h.seq, h.prev_state) != (self.roster.instance, self.roster.epoch, self.seq, self.state) {
             return Err("not the next batch");
         }
@@ -460,16 +450,17 @@ impl L1 {
         if !certified(&self.roster, &cert_message(&h.digest(&H)), cert) {
             return Err("no quorum");
         }
+        let least = if h.tip.slot > self.slot { None } else { self.tip.span(self.least, &h.tip) }.ok_or("no block of this chain")?;
+        (self.tip, self.least) = (h.tip, least);
         (self.inbox, self.inbox_chain, self.state, self.closing) = (h.inbox, chain, h.post_state, h.digest(&H));
-        self.settled.insert(h.seq, (self.slot, h.digest(&H)));
+        self.settled.insert(h.seq, h.digest(&H));
         self.owed += h.exits_total;
         self.seq += 1;
-        self.deadline.insert(self.seq, self.slot + LEASE);
         Ok(())
     }
 
     fn claim(&mut self, h: &Header, exits: &[Exit], i: usize) -> Result<(), &'static str> {
-        let (root, paths) = exit_tree(&Place { instance: h.instance, epoch: h.epoch, seq: h.seq, inbox_chain: h.inbox_chain }, exits);
+        let (root, paths) = exit_tree(&Place { instance: h.instance, epoch: h.epoch, seq: h.seq, inbox_chain: h.inbox_chain, tip: h.tip }, exits);
         let e = exits[i];
         let leaf = l1::exit_leaf(&H, &h.instance, h.seq, i as u32, &e.crossing());
         if root != h.exits_root || l1::exit_root_of_path(&H, leaf, i as u32, &paths[i]) != root {
@@ -531,7 +522,8 @@ fn roster(instance: [u8; 32], epoch: u64, keys: &[SigningKey], f: u32, prev: Opt
 enum Conduct {
     Honest,
     Equivocates,
-    Stalls,
+    /// It promised, and is not heard of again for longer than anybody waits.
+    IsAway,
     /// It promises one batch, once, and settles another.
     BreaksAPromise,
     ServesABadStrip,
@@ -697,7 +689,8 @@ impl<'a> Sim<'a> {
             inbox_chain: [0; 32],
             seq: 0,
             state: node.state.commitment(),
-            deadline: BTreeMap::from([(0, LEASE)]),
+            tip: Tip::GENESIS,
+            least: samasika::FULL_DENSITY,
             settled: BTreeMap::new(),
             owed: 0,
             claimed: BTreeSet::new(),
@@ -1158,7 +1151,8 @@ impl<'a> Sim<'a> {
         let exits = exits_made(acts)?;
         let took = acts.deposits.iter().zip(self.l1.inbox..);
         let inbox_chain = took.fold(self.l1.inbox_chain, |c, (d, i)| l1::deposit_link(&H, &c, i, d.amount, &d.to, d.kind, &bytes(&d.data())));
-        let at = Place { instance: self.l1.roster.instance, epoch: self.l1.roster.epoch, seq, inbox_chain };
+        let tip = self.l1.tip.block(self.l1.slot).ok_or("a slot that has its block")?;
+        let at = Place { instance: self.l1.roster.instance, epoch: self.l1.roster.epoch, seq, inbox_chain, tip };
         let bytes: Vec<u8> = acts.messages.values().flatten().copied().collect();
         let (zoda, state) = publish(&bytes).map_err(text("the published data"))?;
         let h = Header {
@@ -1172,13 +1166,14 @@ impl<'a> Sim<'a> {
             inbox_chain,
             exits_root: exit_tree(&at, &exits).0,
             exits_total: exits.iter().map(|e| e.amount).sum(),
+            tip,
         };
         let a = Availability::open(&h, &bytes, &state).map_err(text("the samples"))?;
         Ok((h, exits, (h, a)))
     }
 
     fn judged(&self, operator: &Address, f: &Fault<Strip>) -> bool {
-        judge(operator, &self.l1.roster.instance, self.l1.slot, |s| self.l1.lease(s), strip_of, f)
+        judge(operator, &self.l1.roster.instance, |s| self.l1.settled.get(&s).copied(), strip_of, f)
     }
 
     /// Settle the batch, by its operator or in its place.
@@ -1187,13 +1182,13 @@ impl<'a> Sim<'a> {
         let me = addr(&self.seat.key);
         let conduct = match self.rng.below(12) {
             0 => Conduct::Equivocates,
-            1 => Conduct::Stalls,
+            1 => Conduct::IsAway,
             2 => Conduct::ServesABadStrip,
             3 => Conduct::BreaksAPromise,
             _ => Conduct::Honest,
         };
         let say = |k: &SigningKey, digest| {
-            let p = Preconf { instance: h.instance, seq, digest };
+            let p = Preconf { instance: h.instance, slot: h.tip.slot, seq, digest };
             (p, k.sign(&p.to_bytes()).to_bytes())
         };
         let truth = say(&self.seat.key, h.digest(&H));
@@ -1205,36 +1200,37 @@ impl<'a> Sim<'a> {
         let quorum = self.seats.com.roster.quorum as usize;
         let cert = self.seats.certificate(&cert_message(&h.digest(&H)), 0..quorum);
         let few = self.seats.certificate(&cert_message(&h.digest(&H)), 0..quorum - 1);
-        ensure!(self.l1.settle(&h, &few, &me, &me) == Err("no quorum"), "settled without a quorum");
-        let backup = person(7, 0);
-        ensure!(self.l1.settle(&h, &cert, &me, &addr(&backup)) == Err("another's lease"), "settled over a lease");
+        ensure!(self.l1.settle(&h, &few) == Err("no quorum"), "settled without a quorum");
+        let early = Header { tip: Tip { slot: self.l1.slot + 1, ..h.tip }, ..h };
+        let signed = self.seats.certificate(&cert_message(&early.digest(&H)), 0..quorum);
+        ensure!(self.l1.settle(&early, &signed) == Err("no block of this chain"), "settled a block of a slot to come");
         match conduct {
-            Conduct::Honest => self.l1.settle(&h, &cert, &me, &me).map_err(text("settlement"))?,
+            Conduct::Honest => self.l1.settle(&h, &cert).map_err(text("settlement"))?,
             Conduct::Equivocates => {
                 let lie = say(&self.seat.key, [0xBB; 32]);
-                let f = Fault::Equivocation([truth, lie]);
-                ensure!(self.judged(&me, &f), "an equivocation goes free");
+                ensure!(self.judged(&me, &Fault::Equivocation([truth, lie])), "an equivocation goes free");
+                let block = |digest| {
+                    let b = Block { instance: h.instance, slot: h.tip.slot, digest };
+                    (b, self.seat.key.sign(&b.to_bytes()).to_bytes())
+                };
+                ensure!(self.judged(&me, &Fault::TwoBlocks([block(h.digest(&H)), block([0xBB; 32])])), "two blocks for a slot go free");
                 self.out.equivocations += 1;
                 self.convict()?;
                 // The seat's successor settles what the committee certified: no promise of it is broken.
-                let next = addr(&self.seat.key);
-                self.l1.settle(&h, &cert, &next, &next).map_err(text("the successor's settlement"))?;
+                self.l1.settle(&h, &cert).map_err(text("the successor's settlement"))?;
             }
-            Conduct::Stalls => {
-                let f = Fault::LeaseExpiry { seq };
-                self.l1.slot = self.l1.deadline[&seq];
-                ensure!(!self.judged(&me, &f), "convicted on the last slot of its lease");
-                self.l1.slot += 1;
-                ensure!(self.judged(&me, &f), "a lapse goes free");
-                self.out.lapses += 1;
-                self.l1.settle(&h, &cert, &me, &addr(&backup)).map_err(text("anyone's settlement"))?;
-                self.convict()?;
+            Conduct::IsAway => {
+                // It is gone for as long as may be, and somebody else settles what the committee certified. Nothing it signed is evidence, so it keeps its bond.
+                self.l1.slot += self.rng.below(100_000);
+                self.l1.settle(&h, &cert).map_err(text("anyone's settlement"))?;
+                self.accuse(&me, &truth, &strip)?;
+                self.out.away += 1;
             }
             Conduct::BreaksAPromise => {
                 // It said one thing, once, and settles another: what it said is evidence from then on, and what it settled is none.
                 let f = Fault::BrokenPreconf(say(&self.seat.key, [0xBB; 32]));
                 ensure!(!self.judged(&me, &f), "convicted before anything settled");
-                self.l1.settle(&h, &cert, &me, &me).map_err(text("settlement"))?;
+                self.l1.settle(&h, &cert).map_err(text("settlement"))?;
                 ensure!(self.judged(&me, &f), "a broken promise goes free");
                 ensure!(!self.judged(&me, &Fault::BrokenPreconf(truth)), "a kept promise convicted");
                 self.out.broken_promises += 1;
@@ -1246,13 +1242,13 @@ impl<'a> Sim<'a> {
                 bad.1.sample.x_rows[row][0].0 ^= 1;
                 ensure!(self.judged(&me, &serve(&self.seat.key, bad)), "a bad strip goes free");
                 self.out.bad_strips += 1;
-                self.l1.settle(&h, &cert, &me, &me).map_err(text("settlement"))?;
+                self.l1.settle(&h, &cert).map_err(text("settlement"))?;
                 self.convict()?;
             }
         }
         let settled = std::mem::take(&mut self.seat.promised);
         self.seat.desk.settled(settled);
-        ensure!(self.l1.settle(&h, &cert, &me, &me) == Err("not the next batch") || self.l1.seq != seq + 1, "settled twice");
+        ensure!(self.l1.settle(&h, &cert) == Err("not the next batch") || self.l1.seq != seq + 1, "settled twice");
         for i in 0..exits.len() {
             self.l1.claim(&h, &exits, i).map_err(text("a claim"))?;
             self.out.exits_claimed += 1;
@@ -1298,8 +1294,6 @@ impl<'a> Sim<'a> {
             Fault::BrokenPreconf(*truth),
             Fault::BrokenPreconf(earlier),
             Fault::BrokenPreconf(forged),
-            Fault::LeaseExpiry { seq: truth.0.seq },
-            Fault::LeaseExpiry { seq: truth.0.seq + 1 },
             Fault::ZodaStrip { strip: bad, signature },
         ];
         for f in &made_up {

@@ -64,6 +64,7 @@ pub fn header_of(
         inbox_chain: link,
         exits_root: exit_tree(at, exits).0,
         exits_total: exits.iter().try_fold(0u64, |s, e| s.checked_add(e.amount)).ok_or(BatchError::Exits)?,
+        tip: at.tip,
     })
 }
 

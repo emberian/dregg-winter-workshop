@@ -16,9 +16,10 @@ use std::time::Instant;
 
 use dsig_binfield::{BinExt, BinZkProfile};
 use dsig_field::rng::XofRng;
-use dsig_solana_wire::bridge_vault::{self as l1, Handoff, Header, Preconf, cert_message, two_thirds_rule};
+use dsig_solana_wire::bridge_vault::{self as l1, Handoff, Header, cert_message, two_thirds_rule};
 use dsig_solana_wire::keccak::HostKeccak256 as H;
-use dsig_solana_wire::ledger_run::{Crossing, carried};
+use dsig_solana_wire::ledger_run::{Crossing, bytes, carried};
+use dsig_solana_wire::samasika::{self, Block, Preconf, Staker, Strip, Tip};
 use ed25519_dalek::{Signer as _, SigningKey};
 use litesvm::{LiteSVM, types::TransactionResult};
 use panzk_zkvm::sbpf_zk_exec::cpi::{Program, Programs, Reserved};
@@ -36,7 +37,7 @@ use panzk_zkvm::solana_squared::evidence::{
 use panzk_zkvm::solana_squared::step::{self, Auth, Batch, BatchZk, Keys, Ledger as StepLedger, Moves, Root, StepError, StepLeg, Transaction, tx_of};
 use panzk_zkvm::solana_squared::pq_wallet::{Aggregate, Keyset, WALLET_CTX, strip};
 use panzk_zkvm::solana_squared::step::claims::{self, Claim, ClaimBundle, EvItem};
-use panzk_zkvm::solana_squared::operator::{Bond, Certificate, Fault, Lease, Step, certified, follow, judge};
+use panzk_zkvm::solana_squared::operator::{Certificate, Fault, Step, certified, follow, judge};
 use panzk_zkvm::solana_squared::*;
 use panzk_zkvm::vk_refine::{CanonProg, CircuitDesc, compile_vk};
 use panzk_zkvm::vk_registry::{AdmittedVkRegistry, VkInterface};
@@ -338,6 +339,8 @@ const SYSVAR_INSTRUCTIONS: Pubkey = Pubkey::from_str_const("Sysvar1nstructions11
 const DREGG: Pubkey = Pubkey::new_from_array([0xD9; 32]);
 const LEASE_SLOTS: u64 = 100;
 const BOND: u64 = 1_000;
+/// Slots a stake that nothing is drawn with any more stays at risk.
+const UNBOND_WINDOW: u64 = 50;
 /// Slots past the lease after which a vault of a step ledger may be frozen.
 const WIND_SLOTS: u64 = 500;
 /// Slots a deposit may wait while batches settle.
@@ -426,6 +429,11 @@ fn sign_all(members: &[SigningKey], who: &[usize], m: &[u8]) -> Certificate {
     }
 }
 
+/// The key a staker's wins are drawn with, which here nothing is drawn with.
+fn vrf_of(who: &Pubkey) -> [u64; 4] {
+    std::array::from_fn(|i| u64::from_le_bytes(who.as_ref()[8 * i..8 * i + 8].try_into().unwrap()) ^ 0x5E)
+}
+
 impl L1 {
     /// The address the vault will have: the instance's identity, before there is a vault.
     fn vault_address() -> Pubkey {
@@ -466,8 +474,8 @@ impl L1 {
         let roster = roster_of(&vault, 0, &committee, 1);
         let mut l = L1 { svm, payer, operator, vault, committee, roster, checks: BTreeMap::new() };
         let wind = if execution == [0; 32] { 0 } else { WIND_SLOTS };
-        let numbers = [LEASE_SLOTS, 50, BOND, wind].map(u64::to_le_bytes).concat();
-        let data = [&[l1::OPEN][..], &[7; 32], DREGG.as_ref(), genesis, &roster.body(), &numbers, &execution, &WINDOW.to_le_bytes(), &queue.to_bytes()].concat();
+        let numbers = [LEASE_SLOTS, UNBOND_WINDOW, BOND, wind].map(u64::to_le_bytes).concat();
+        let data = [&[l1::OPEN][..], &[7; 32], DREGG.as_ref(), genesis, &roster.body(), &numbers, &execution, &WINDOW.to_le_bytes(), &queue.to_bytes(), &[0; 8], &1u64.to_le_bytes()].concat();
         let accounts = vec![AccountMeta::new(l.payer.pubkey(), true), rw(vault), ro(token_account(BOND_ACCOUNT)), ro(Pubkey::default())];
         l.send(&[l.ix(accounts, data)], false).unwrap();
         if queue.entries {
@@ -511,26 +519,99 @@ impl L1 {
     }
 
     fn warp(&mut self, slots: u64) {
-        let now = self.svm.get_sysvar::<solana_clock::Clock>().slot;
+        let now = self.now();
         self.svm.warp_to_slot(now + slots);
     }
 
+    /// The operator stakes the least there may be.
     fn bond(&mut self) -> TransactionResult {
-        let data = [&[l1::BOND][..], &BOND.to_le_bytes()].concat();
-        let op = AccountMeta::new(self.operator.pubkey(), true);
-        let accounts = vec![
-            op,
-            rw(self.vault),
-            rw(token_account(OPERATOR_TOKENS)),
-            rw(token_account(BOND_ACCOUNT)),
-            ro(Pubkey::new_from_array(TOKEN)),
-            ro(self.conviction()),
-        ];
-        self.send(&[self.ix(accounts, data)], true)
+        let who = self.operator.insecure_clone();
+        self.stake(&who, token_account(OPERATOR_TOKENS), BOND)
     }
 
-    fn conviction(&self) -> Pubkey {
-        Pubkey::find_program_address(&[l1::CONVICTED_SEED, self.vault.as_ref(), self.operator.pubkey().as_ref()], &PROGRAM).0
+    fn staker(&self, who: &Pubkey) -> Pubkey {
+        Pubkey::find_program_address(&[samasika::STAKER_SEED, self.vault.as_ref(), who.as_ref()], &PROGRAM).0
+    }
+
+    /// What the vault has of a staker, if it has one.
+    fn staked(&self, who: &Pubkey) -> Option<Staker> {
+        self.svm.get_account(&self.staker(who)).and_then(|a| Staker::from_bytes(&a.data))
+    }
+
+    /// The accounts of the table above a place.
+    fn pages(&self, place: u32) -> [AccountMeta; samasika::PAGES] {
+        std::array::from_fn(|l| {
+            let n = samasika::page_of(place, l).to_le_bytes();
+            rw(Pubkey::find_program_address(&[samasika::PAGE_SEED, self.vault.as_ref(), &[l as u8], &n], &PROGRAM).0)
+        })
+    }
+
+    /// The place `who` has, or would have.
+    fn place_of(&self, who: &Pubkey) -> u32 {
+        let next = || samasika::next_place(&self.svm.get_account(&self.vault).unwrap().data).unwrap();
+        self.staked(who).map_or_else(next, |s| s.place)
+    }
+
+    /// One transaction that `by` signs and pays for.
+    fn send_by(&mut self, by: &Keypair, instructions: &[L1Instruction]) -> TransactionResult {
+        self.svm.expire_blockhash();
+        let config = v1::TransactionConfig::empty().with_compute_unit_limit(400_000).with_loaded_accounts_data_size_limit(64 << 20);
+        let m = v1::Message::try_compile_with_config(&by.pubkey(), instructions, self.svm.latest_blockhash(), config).unwrap();
+        self.svm.send_transaction(VersionedTransaction::try_new(VersionedMessage::V1(m), &[by]).unwrap())
+    }
+
+    /// `who` stakes `amount` more of the tokens in `from`, where they go back to.
+    fn stake(&mut self, who: &Keypair, from: Pubkey, amount: u64) -> TransactionResult {
+        let data = [&[l1::STAKER_BOND][..], &amount.to_le_bytes(), &bytes(&vrf_of(&who.pubkey()))].concat();
+        let (me, token) = (who.pubkey(), ro(Pubkey::new_from_array(TOKEN)));
+        let mut accounts =
+            vec![AccountMeta::new(me, true), rw(self.vault), rw(self.staker(&me)), rw(from), ro(from), rw(token_account(BOND_ACCOUNT)), token, ro(Pubkey::default())];
+        accounts.extend(self.pages(self.place_of(&me)));
+        self.send_by(who, &[self.ix(accounts, data)])
+    }
+
+    fn unstake(&mut self, who: &Keypair, amount: u64) -> TransactionResult {
+        let me = who.pubkey();
+        let mut accounts = vec![AccountMeta::new(me, true), rw(self.vault), rw(self.staker(&me))];
+        accounts.extend(self.pages(self.place_of(&me)));
+        self.send_by(who, &[self.ix(accounts, [&[l1::STAKER_UNBOND][..], &amount.to_le_bytes()].concat())])
+    }
+
+    /// Pay `who` back what waited, to `to`. The payer sends it, who is nobody to the staker.
+    fn release(&mut self, who: &Pubkey, to: Pubkey) -> TransactionResult {
+        let [leaves, ..] = self.pages(self.place_of(who));
+        let accounts = vec![rw(*who), rw(self.vault), rw(self.staker(who)), rw(to), rw(token_account(BOND_ACCOUNT)), ro(Pubkey::new_from_array(TOKEN)), leaves];
+        self.send(&[self.ix(accounts, vec![l1::STAKER_RELEASE])], false)
+    }
+
+    /// Show what `who` signed, with what shows a strip to be false.
+    fn convict(&mut self, who: &Pubkey, signed: &[(Vec<u8>, [u8; 64])], by: &SigningKey, shown: &[[u8; 48]]) -> TransactionResult {
+        let evidence = ed25519_ix(&signed.iter().map(|(m, s)| (addr(by), *s, m.clone())).collect::<Vec<_>>());
+        let token = |n| rw(token_account(n));
+        let mut accounts =
+            vec![rw(self.vault), rw(self.staker(who)), token(BOND_ACCOUNT), rw(DREGG), token(FINDER_TOKENS), ro(Pubkey::new_from_array(TOKEN)), ro(SYSVAR_INSTRUCTIONS)];
+        accounts.extend(self.pages(self.place_of(who)));
+        self.send(&[evidence, self.ix(accounts, [&[l1::STAKER_SLASH, 0][..], shown.as_flattened()].concat())], false)
+    }
+
+    fn now(&self) -> u64 {
+        self.svm.get_sysvar::<solana_clock::Clock>().slot
+    }
+
+    /// The slot of the ledger that has begun.
+    fn slot(&self) -> u64 {
+        self.now() - self.vault_u64(l1::V_GENESIS)
+    }
+
+    fn tip(&self) -> Tip {
+        samasika::tip(&self.svm.get_account(&self.vault).unwrap().data)
+    }
+
+    /// The tip after the next batch: one block more, in this slot or the next there is. A batch of entries alone has none.
+    fn next_tip(&self) -> Tip {
+        let was = self.tip();
+        let entries = self.svm.get_account(&self.vault).unwrap().data[l1::V_ENTRIES] == 1;
+        if entries { was } else { was.block(self.slot().max(was.slot + 1)).unwrap() }
     }
 
     fn record(&self, seed: &[u8; 8], n: u64) -> Pubkey {
@@ -565,6 +646,7 @@ impl L1 {
             epoch: self.roster.epoch,
             seq: self.vault_u64(l1::V_SEQ),
             inbox_chain: self.vault_32(l1::V_INBOX_CHAIN),
+            tip: self.next_tip(),
         }
     }
 
@@ -580,7 +662,13 @@ impl L1 {
         self.settle_with(h, cert, operator, &[])
     }
 
+    /// In the slot of the batch's last block, or later.
     fn settle_with(&mut self, h: &Header, cert: &Certificate, operator: bool, run: &[Pubkey]) -> TransactionResult {
+        self.warp(h.tip.slot.saturating_sub(self.slot()));
+        self.settle_now(h, cert, operator, run)
+    }
+
+    fn settle_now(&mut self, h: &Header, cert: &Certificate, operator: bool, run: &[Pubkey]) -> TransactionResult {
         let by = if operator { self.operator.pubkey() } else { self.payer.pubkey() };
         let data = [&[l1::SETTLE][..], &h.to_bytes(), &[0], cert.members.as_flattened()].concat();
         let last = if h.inbox == 0 { Pubkey::default() } else { self.record(l1::DEPOSIT_SEED, h.inbox - 1) };
@@ -623,23 +711,6 @@ impl L1 {
         self.send(&[Self::signed(&cert, m), ix], false)
     }
 
-    fn slash(&mut self, op: u8, evidence: Option<L1Instruction>) -> TransactionResult {
-        let mut accounts = vec![
-            rw(self.vault),
-            rw(token_account(BOND_ACCOUNT)),
-            rw(DREGG),
-            rw(token_account(FINDER_TOKENS)),
-            ro(Pubkey::new_from_array(TOKEN)),
-        ];
-        let mut data = vec![op];
-        if evidence.is_some() {
-            let payer = AccountMeta::new(self.payer.pubkey(), true);
-            accounts.extend([ro(SYSVAR_INSTRUCTIONS), payer, rw(self.conviction()), ro(Pubkey::default())]);
-            data.push(0);
-        }
-        let ix = self.ix(accounts, data);
-        self.send(&evidence.into_iter().chain([ix]).collect::<Vec<_>>(), false)
-    }
 }
 
 /// The program's own error, which is the last instruction's.
@@ -1081,7 +1152,7 @@ fn published_data_is_bound_and_sampled() {
         Fault::ZodaStrip { strip: x, signature }
     };
     let opens = |x: &Availability| (x.published.to_vec(), x.sample_ok(&h));
-    let judged = |x| judge(&addr(&operator), &h.instance, 0, |_| Lease::default(), opens, &fault(x));
+    let judged = |x| judge(&addr(&operator), &h.instance, |_| None, opens, &fault(x));
     let mut bad = a.clone();
     bad.sample.x_rows.pop();
     assert!(judged(bad) && !judged(a.clone()));
@@ -1155,155 +1226,6 @@ fn a_hand_off_signs_every_field() {
     light_verify(&anchor, &light, &key, account).unwrap();
     light.walk.clear();
     assert_eq!(light_verify(&anchor, &light, &key, account), Err(BatchError::Header("another instance or epoch")));
-}
-
-/// 8. Two promises for one sequence number, in one transaction: nine tenths of the bond burned, a tenth
-/// paid. An honest operator's promises convict it of nothing (Lean `honest_sequencer_never_slashed`).
-#[test]
-fn equivocation_burns_the_bond() {
-    let (_, _, mut l) = plain();
-    let operator = SigningKey::from_bytes(&[42; 32]);
-    assert_eq!(addr(&operator), l.operator.pubkey().to_bytes());
-    let (instance, me) = (l.vault.to_bytes(), addr(&operator));
-    let promise = |by: &SigningKey, seq, digest| {
-        let p = Preconf { instance, seq, digest: [digest; 32] };
-        (p, by.sign(&p.to_bytes()).to_bytes())
-    };
-    let judged = |said: [(Preconf, [u8; 64]); 2]| judge::<()>(&me, &instance, 0, |_| Lease::default(), |_| (vec![], true), &Fault::Equivocation(said));
-    let show = |l: &mut L1, said: [(Preconf, [u8; 64]); 2], by: &SigningKey| {
-        let ix = ed25519_ix(&said.map(|(p, s)| (addr(by), s, p.to_bytes().to_vec())));
-        l.slash(l1::SLASH_EQUIVOCATION, Some(ix))
-    };
-    // The honest log: one promise a number. No pair of it convicts, nor does another's signature.
-    let log = [promise(&operator, 4, 1), promise(&operator, 5, 2), promise(&operator, 6, 2)];
-    for (i, j) in [(0, 0), (0, 1), (1, 2)] {
-        assert!(!judged([log[i], log[j]]));
-        assert!(bad_state(show(&mut l, [log[i], log[j]], &operator)));
-    }
-    let framed = [promise(&user(9), 5, 1), promise(&user(9), 5, 2)];
-    assert!(!judged(framed) && error_of(show(&mut l, framed, &user(9))).contains("MissingRequiredSignature"));
-    // A signature the precompile refuses fails the whole transaction.
-    let forged = [log[1], (Preconf { digest: [7; 32], ..log[1].0 }, log[1].1)];
-    assert!(!judged(forged) && error_of(show(&mut l, forged, &operator)).contains("(0, Custom(2))"));
-    assert_eq!((l.vault_u64(l1::V_BONDED), l.dregg(DREGG)), (BOND, 5_000));
-
-    let pair = [log[1], promise(&operator, 5, 9)];
-    assert!(judged(pair));
-    let done = show(&mut l, pair, &operator).unwrap();
-    println!("slashed for equivocation in one transaction: {} units", done.compute_units_consumed);
-    assert_eq!(Bond { bonded: BOND, unbonding: 0 }.slash(), (900, 100));
-    assert_eq!((l.dregg(DREGG), l.dregg(token_account(FINDER_TOKENS)), l.dregg(token_account(BOND_ACCOUNT))), (4_100, 100, 0));
-    assert!(bad_state(show(&mut l, pair, &operator)), "there is no bond left");
-
-    // The promises stay signed for good; the operator they convicted takes no seat to lose again.
-    assert!(denied(l.bond()));
-    // A bond on its way out is still slashable, and one that waited out its window comes back whole.
-    let (_, _, mut l) = plain();
-    let leave = |l: &mut L1| {
-        let ix = l.ix(vec![AccountMeta::new(l.operator.pubkey(), true), rw(l.vault)], vec![l1::UNBOND]);
-        l.send(&[ix], true)
-    };
-    let release = |l: &mut L1| {
-        let op = AccountMeta::new(l.operator.pubkey(), true);
-        let accounts =
-            vec![op, rw(l.vault), rw(token_account(OPERATOR_TOKENS)), rw(token_account(BOND_ACCOUNT)), ro(Pubkey::new_from_array(TOKEN))];
-        l.send(&[l.ix(accounts, vec![l1::RELEASE])], true)
-    };
-    leave(&mut l).unwrap();
-    show(&mut l, pair, &operator).unwrap();
-    assert_eq!((l.dregg(DREGG), l.dregg(token_account(OPERATOR_TOKENS))), (4_100, 4_000));
-    let (_, _, mut l) = plain();
-    leave(&mut l).unwrap();
-    assert!(bad_state(release(&mut l)), "the window is open");
-    l.warp(51);
-    release(&mut l).unwrap();
-    assert_eq!((l.dregg(token_account(OPERATOR_TOKENS)), l.vault_u64(l1::V_UNBONDING)), (5_000, 0));
-    l.bond().unwrap();
-}
-
-/// One promise is enough where L1 settled another batch at its number, and stays enough when batches settle on top. The batches pay
-/// nothing out, so L1 has no records of them (Lean `broken_promise_is_convicted`, `tooth_one_digest_is_soon_overwritten`).
-#[test]
-fn a_broken_promise_burns_the_bond() {
-    let (w, mut n, mut l) = plain();
-    let operator = SigningKey::from_bytes(&[42; 32]);
-    let (instance, me) = (l.vault.to_bytes(), addr(&operator));
-    let promise = |by: &SigningKey, instance, seq, digest| {
-        let p = Preconf { instance, seq, digest };
-        (p, by.sign(&p.to_bytes()).to_bytes())
-    };
-    let show = |l: &mut L1, said: (Preconf, [u8; 64]), by: &SigningKey| {
-        let ix = ed25519_ix(&[(addr(by), said.1, said.0.to_bytes().to_vec())]);
-        l.slash(l1::SLASH_EQUIVOCATION, Some(ix))
-    };
-    let judged = |l: &L1, said| {
-        let vault = l.svm.get_account(&l.vault).unwrap().data;
-        let lease = |seq| Lease { digest: l1::settled_digest(&vault, seq), ..Lease::default() };
-        judge::<()>(&me, &instance, 0, lease, |_| (vec![], true), &Fault::BrokenPreconf(said))
-    };
-    let broken = promise(&operator, instance, 0, [7; 32]);
-    assert!(!judged(&l, broken) && bad_state(show(&mut l, broken, &operator)), "nothing settled there yet");
-    let mut settled = Vec::new();
-    for _ in 0..3 {
-        let (s, cert) = tick(&w, &mut n, &l);
-        l.settle(&s.header, &cert, true).unwrap();
-        settled.push(s.header.digest(&H));
-    }
-    for (seq, digest) in (0..).zip(&settled) {
-        let kept = promise(&operator, instance, seq, *digest);
-        assert!(!judged(&l, kept) && bad_state(show(&mut l, kept, &operator)), "the promise of {seq} was kept");
-    }
-    // A number L1 has not come to, another vault's, and another's promise.
-    for ahead in [3, u64::MAX] {
-        let p = promise(&operator, instance, ahead, [7; 32]);
-        assert!(!judged(&l, p) && bad_state(show(&mut l, p, &operator)));
-    }
-    let elsewhere = promise(&operator, [9; 32], 0, [7; 32]);
-    assert!(!judged(&l, elsewhere) && denied(show(&mut l, elsewhere, &operator)));
-    let framed = promise(&user(9), instance, 0, [7; 32]);
-    assert!(!judged(&l, framed) && denied(show(&mut l, framed, &user(9))));
-    assert_eq!((l.vault_u64(l1::V_BONDED), l.dregg(DREGG)), (BOND, 5_000));
-
-    assert!(judged(&l, broken));
-    let done = show(&mut l, broken, &operator).unwrap();
-    println!("slashed for one broken promise: {} units", done.compute_units_consumed);
-    assert_eq!((l.dregg(DREGG), l.dregg(token_account(FINDER_TOKENS)), l.dregg(token_account(BOND_ACCOUNT))), (4_100, 100, 0));
-    assert!(bad_state(show(&mut l, broken, &operator)), "there is no bond left");
-    assert!(denied(l.bond()), "it takes no seat again");
-}
-
-/// 9. Lean `lease_lapse_opens_proving`: before the deadline only the operator settles; after it anyone
-/// does, and the lapse costs the bond.
-#[test]
-fn a_lapsed_lease_opens_proving() {
-    let (w, mut n, mut l) = plain();
-    let (s, cert) = tick(&w, &mut n, &l);
-    // The payer is not the operator.
-    assert!(denied(l.settle(&s.header, &cert, false)));
-    l.warp(LEASE_SLOTS);
-    assert!(denied(l.settle(&s.header, &cert, false)), "the deadline's own slot is the operator's");
-    assert!(bad_state(l.slash(l1::SLASH_LEASE, None)), "an operator in time is not slashed");
-    l.settle(&s.header, &cert, true).unwrap();
-    assert!(bad_state(l.slash(l1::SLASH_LEASE, None)));
-    // The next one it lets lapse.
-    let (s, cert) = tick(&w, &mut n, &l);
-    let deadline = l.vault_u64(l1::V_DEADLINE);
-    l.warp(LEASE_SLOTS + 1);
-    let now = deadline + 1;
-    let judged = |settled_at| {
-        let lease = |_| Lease { deadline: Some(deadline), settled_at, digest: None };
-        judge::<()>(&[0; 32], &[0; 32], now, lease, |_| (vec![], true), &Fault::LeaseExpiry { seq: 1 })
-    };
-    assert!(judged(None) && judged(Some(now)) && !judged(Some(deadline)));
-    l.settle(&s.header, &cert, false).unwrap();
-    // Settled by another, late: still the operator's fault, once.
-    l.slash(l1::SLASH_LEASE, None).unwrap();
-    assert_eq!((l.dregg(DREGG), l.dregg(token_account(FINDER_TOKENS))), (4_100, 100));
-    assert!(bad_state(l.slash(l1::SLASH_LEASE, None)));
-    // With the seat empty nobody waits for an operator.
-    let (s, cert) = tick(&w, &mut n, &l);
-    l.settle(&s.header, &cert, false).unwrap();
-    assert_eq!(l.vault_u64(l1::V_SEQ), 3);
 }
 
 /// 10. Lean `double_spend_refused` and `no_replay`: a deposit taken twice, a transaction done twice, and
@@ -1874,6 +1796,7 @@ fn l1_runs_a_batch_whatever_the_quorum_signs() {
         inbox_chain: l.vault_32(l1::V_CHAIN),
         exits_root: exit_tree(&at, exits).0,
         exits_total: exits.iter().map(|e| e.amount).sum(),
+        tip: at.tip,
     };
     let exits = [Exit::pay(bob, 1_200_000)];
     let after = b.ledger().commitment();
@@ -2287,6 +2210,7 @@ fn header_of(l: &L1, genesis: &Digest, after: Digest, exits: &[Exit]) -> Header 
         inbox_chain: l.vault_32(l1::V_CHAIN),
         exits_root: exit_tree(&at, exits).0,
         exits_total: exits.iter().map(|e| e.amount).sum(),
+        tip: at.tip,
     }
 }
 
@@ -2917,6 +2841,8 @@ mod mempool;
 mod proved;
 #[path = "solana_squared_l1/span.rs"]
 mod span;
+#[path = "solana_squared_l1/staking.rs"]
+mod staking;
 #[path = "solana_squared_l1/treasury.rs"]
 mod treasury;
 
@@ -3378,7 +3304,7 @@ fn a_dead_committee_locks_nothing() {
     l.run_batch(r, &next.l1_items(PAIRS).unwrap()).unwrap();
     let late = Header { seq: 1, inbox: 4, inbox_chain: l.vault_32(l1::V_INBOX_CHAIN), ..header_of(&l, &last.commitment(), next.ledger().commitment(), &[]) };
 
-    // Not a slot early, and nothing leaves a vault that is not frozen. The seat's changes do not put it off.
+    // Not a slot early, and nothing leaves a vault that is not frozen. What stakers do does not put it off.
     let place = |k: &Address| of(k)[0] as u32;
     let to_itself = last.escape(&of(&carol), wind_out::SELF).unwrap();
     assert!(bad_state(l.wind_out()));
@@ -3386,16 +3312,15 @@ fn a_dead_committee_locks_nothing() {
     assert!(bad_state(l.wind_out()));
     assert!(bad_state(l.reclaim(4, carol)));
     assert!(bad_state(l.escape(place(&carol), carol, &to_itself, None, None)));
-    l.slash(l1::SLASH_LEASE, None).unwrap();
     l.bond().unwrap();
     l.warp(1);
     l.wind_out().unwrap();
 
-    // Frozen for good: no deposit, no seat, no hand-off, no second freeze, and no batch, whoever signs it.
+    // Frozen for good: no deposit, no stake, no hand-off, no second freeze, and no batch, whoever signs it.
     assert!(bad_state(l.wind_out()));
     assert!(bad_state(l.deposit_for(1, bob, &[])));
     assert!(bad_state(l.settle_with(&late, &l.certificate(&late, &[0, 1, 2, 3]), true, &[r])));
-    l.slash(l1::SLASH_LEASE, None).unwrap_err();
+    assert!(bad_state(l.bond()));
     let heir = Handoff { epoch: 1, prev_entry: l.roster.digest(&H), prev_closing_batch: l.vault_32(l1::V_LAST_BATCH), ..l.roster };
     assert!(bad_state(l.hand_off(&heir, &heir.to_bytes(), &[0, 1, 2, 3])));
 

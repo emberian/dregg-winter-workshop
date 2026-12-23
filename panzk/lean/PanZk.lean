@@ -394,5 +394,7 @@ import PanZk.Zkvm.Samasika.VrfThreshold
 import PanZk.Zkvm.Samasika.WindowDensity
 import PanZk.Zkvm.Samasika.ForkChoice
 import PanZk.Zkvm.Samasika.ConsensusSound
+import PanZk.Zkvm.Samasika.Checkpoint
+import PanZk.Zkvm.Samasika.Slashing
 import PanZk.Zkvm.SolanaSquaredPayWord
 import PanZk.Zkvm.UpgradeBridge

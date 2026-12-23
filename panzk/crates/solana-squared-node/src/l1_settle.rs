@@ -8,7 +8,8 @@
 //! The work of a batch, the check of its proof or the run of its items, is in one account at an address that the payer and the vault
 //! determine. Whoever restarts with the payer's key finds it there without having kept anything.
 
-use dsig_solana_wire::bridge_vault::{lapsed, may_prove, members_root};
+use dsig_solana_wire::bridge_vault::members_root;
+use dsig_solana_wire::samasika::slot_at;
 use dsig_solana_wire::ledger_run::{Counters, RUN_LEN, Run};
 
 use super::*;
@@ -147,8 +148,8 @@ pub(super) struct Settling<'a, R> {
 impl<R: L1Rpc> VaultClient<R> {
     /// Settle batch `h`, going on from wherever an earlier attempt with this payer stopped: the compute units it took. An error is
     /// L1's reasons not to have it, or that L1 did not answer, and then it is to be tried again.
-    pub(super) fn settle(&self, h: &Header, cert: &Certificate, as_operator: bool, work: Work<'_>) -> Result<u64, String> {
-        let by = if as_operator { self.operator()? } else { self.payer()? };
+    pub(super) fn settle(&self, h: &Header, cert: &Certificate, work: Work<'_>) -> Result<u64, String> {
+        let by = self.payer()?;
         let mut s = Settling { l1: self, h, cert, by, work, units: 0, refused: vec![] };
         let by_word = matches!(s.work, Work::Vouched);
         let ask = |op: SettlementOp| s.ask(op).map_err(|e| format!("the settlement of batch {} stopped at {:?}: {e}", h.seq, op.name()));
@@ -262,12 +263,11 @@ impl<R: L1Rpc> Settling<'_, R> {
             SettlementOp::Due => {
                 let mut read = l1.rpc.accounts(&[l1.vault(), SYSVAR_CLOCK])?.into_iter();
                 let (v, clock) = (l1.of_vault(read.next().flatten())?, read.next().flatten().ok_or("no clock on this L1")?);
-                let (now, deadline) = (u64_at(&clock.data, 0)?, u64_at(&v, vault::V_DEADLINE)?);
-                let holder: Option<Address> = (v[vault::V_SEATED] == 1).then(|| bytes_at(&v, vault::V_OPERATOR)).transpose()?;
-                if may_prove(holder.as_ref(), &self.by.pubkey().to_bytes(), holder.is_some() && lapsed(Some(deadline), None, now)) {
+                let now = slot_at(u64_at(&v, vault::V_GENESIS)?, u64_at(&v, vault::V_SLOT_LEN)?, u64_at(&clock.data, 0)?);
+                if now.is_some_and(|n| h.tip.slot <= n) {
                     return Ok(true);
                 }
-                self.no(format!("batch {} is the operator's to settle until slot {deadline}, and it is slot {now}", h.seq))
+                self.no(format!("batch {} is of slot {}, which has not begun: L1 is in {now:?}", h.seq, h.tip.slot))
             }
             SettlementOp::Held => Ok(self.account()?.is_some()),
             SettlementOp::Fits => {

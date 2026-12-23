@@ -24,6 +24,7 @@ use dsig_binfield::zoda::{ZodaProverState, commit_zoda, open_zoda_mle, verify_zo
 use dsig_binfield::{BinExt, BinTranscript, GF2_64, TensorZodaPlan, ZodaCommitment, ZodaSampleProof, ZodaSecurityTarget};
 use dsig_solana_wire::bridge_vault::{self as l1, EXIT_DEPTH, Handoff, Header, MAX_EXITS, cert_message};
 use dsig_solana_wire::keccak::HostKeccak256;
+use dsig_solana_wire::samasika::Tip;
 
 use super::evidence::{Address, Chain, Exit, Proof, SolanaProof, Stripped, Verifier, World, exits_of, handover_tx, ledger_accounts, tx_digest};
 use super::operator::{Certificate, Step, certified, follow};
@@ -406,11 +407,13 @@ pub struct Place {
     pub epoch: u64,
     pub seq: u64,
     pub inbox_chain: [u8; 32],
+    /// The chain's tip after the batch's blocks.
+    pub tip: Tip,
 }
 
 /// The data of L1's `CLAIM` of exit `i` of the batch `h`, whose exits are `exits`, which `INVOKE`'s begins with too.
 pub fn claim_data(h: &Header, exits: &[Exit], i: usize) -> Vec<u8> {
-    let at = Place { instance: h.instance, epoch: h.epoch, seq: h.seq, inbox_chain: [0; 32] };
+    let at = Place { instance: h.instance, epoch: h.epoch, seq: h.seq, inbox_chain: [0; 32], tip: h.tip };
     let (path, x) = (exit_tree(&at, exits).1[i], &exits[i]);
     [&h.seq.to_le_bytes()[..], &(i as u32).to_le_bytes(), &x.amount.to_le_bytes(), &x.kind.to_le_bytes(), &bytes(&x.data), path.as_flattened()].concat()
 }
@@ -455,6 +458,7 @@ pub fn header_of(at: &Place, b: &BatchProof, got: &Received, zoda: [u8; 144]) ->
         inbox_chain: chain,
         exits_root: exit_tree(at, &got.exits).0,
         exits_total: total,
+        tip: at.tip,
     })
 }
 

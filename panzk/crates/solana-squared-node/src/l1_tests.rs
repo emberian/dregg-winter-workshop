@@ -44,8 +44,11 @@ fn net() -> Net {
 }
 
 impl Net {
+    /// The vault, in the slot after its ledger's first, which is the genesis block's.
     fn open(&self) -> InMemoryLiteSvmL1 {
-        bootstrap_l1(&self.manifest, &program(), &self.keys).unwrap()
+        let l = bootstrap_l1(&self.manifest, &program(), &self.keys).unwrap();
+        l.warp_slots(1).unwrap();
+        l
     }
 
     /// A client of `url` with the network's payer, and its operator.
@@ -66,15 +69,16 @@ impl Net {
     }
 
     fn promise(&self, digest: u8) -> (Preconf, [u8; 64]) {
-        let p = Preconf { instance: self.manifest.vault_address().unwrap(), seq: 0, digest: [digest; 32] };
+        let p = Preconf { instance: self.manifest.vault_address().unwrap(), slot: 1, seq: 0, digest: [digest; 32] };
         (p, load_ed25519_signing_key(self.keys.join("operator.key")).unwrap().sign(&p.to_bytes()).to_bytes())
     }
 }
 
-/// The header of the vault's next batch, which takes every deposit there is.
+/// The header of the vault's next batch, which takes every deposit there is: of the slot that has begun, or the first after the tip's.
 fn next(l: &impl L1Adapter, vault: Address, post: Digest, exits: &[Exit]) -> Header {
     let s = l.observe_vault().unwrap();
-    let at = s.place(vault).unwrap();
+    let tip = s.tip().unwrap();
+    let at = s.place(vault, tip.block(s.slot_at(s.slot).unwrap().max(tip.slot + 1)).unwrap()).unwrap();
     let inbox_chain = s.pending_deposits.iter().fold(s.inbox_chain, |c, d| {
         let e = d.to_entry().unwrap().of;
         vault::deposit_link(&HostKeccak256, &c, d.index, d.amount, &e.to, e.kind, &dsig_solana_wire::ledger_run::bytes(&e.data()))
@@ -90,11 +94,12 @@ fn next(l: &impl L1Adapter, vault: Address, post: Digest, exits: &[Exit]) -> Hea
         inbox_chain,
         exits_root: panzk_zkvm::solana_squared::batch::exit_tree(&at, exits).0,
         exits_total: exits.iter().map(|e| e.amount).sum(),
+        tip: at.tip,
     }
 }
 
-fn settle(h: &Header, cert: Certificate, as_operator: bool) -> L1Action {
-    L1Action::SettleBatch { header: *h, cert, as_operator }
+fn settle(h: &Header, cert: Certificate) -> L1Action {
+    L1Action::SettleBatch { header: *h, cert }
 }
 
 fn refused(r: Result<u64, String>, why: &str) {
@@ -115,8 +120,8 @@ fn a_committee_vault_over_http() {
 
     let s = l.observe_vault().unwrap();
     assert_eq!(s, local.observe_vault().unwrap());
-    assert!(s.seated && !s.frozen && s.pending_deposits.is_empty());
-    assert_eq!((s.operator, s.bonded, s.dregg_supply, s.finder_dregg), (n.manifest.operator_pubkey().unwrap(), bond, 5 * bond, 0));
+    assert!(!s.convicted && !s.frozen && s.pending_deposits.is_empty());
+    assert_eq!((s.staked, s.bonded, s.dregg_supply, s.finder_dregg), (bond, bond, 5 * bond, 0));
     assert_eq!(s.roster.to_handoff().unwrap(), n.manifest.handoff().unwrap());
     assert_eq!(s.state, n.manifest.genesis_ledger().unwrap().commitment());
     assert_eq!((s.vault_lamports, s.wind_slots, s.execution), (s.rent_exempt_minimum, n.manifest.wind_slots, [0; 32]));
@@ -131,15 +136,16 @@ fn a_committee_vault_over_http() {
     // Three exits: one to an account that is not there, of less than an account's rent, and one for whoever settles the batch.
     let exits = [Exit::pay([0xE0; 32], 100), Exit::pay([0xE1; 32], 2_000_000), Exit::pay(vault::SETTLER, 1_000_000)];
     let h = next(&l, vault, [9; 50], &exits);
-    refused(l.execute_action(&settle(&h, n.certify(&h, &[0, 1]), true)), "a quorum of 3");
-    refused(l.execute_action(&settle(&h, n.certify(&h, &[0, 1, 2]), false)), "the operator's to settle");
+    refused(l.execute_action(&settle(&h, n.certify(&h, &[0, 1]))), "a quorum of 3");
+    let early = Header { tip: dsig_solana_wire::samasika::Tip::GENESIS.block(h.tip.slot + 1).unwrap(), ..h };
+    refused(l.execute_action(&settle(&early, n.certify(&early, &[0, 1, 2]))), "has not begun");
     let mut other = h;
     other.exits_total += 1;
-    refused(l.execute_action(&settle(&other, n.certify(&h, &[0, 1, 2]), true)), "a quorum of 3");
+    refused(l.execute_action(&settle(&other, n.certify(&h, &[0, 1, 2]))), "a quorum of 3");
     // One bad signature among enough good ones does not stop the batch.
     let mut cert = n.certify(&h, &[0, 1, 2, 3]);
     cert.signatures[1].1[0] ^= 1;
-    l.execute_action(&settle(&h, cert, true)).unwrap();
+    l.execute_action(&settle(&h, cert)).unwrap();
     let s = l.observe_vault().unwrap();
     assert_eq!((s.seq, s.inbox, s.state.clone(), s.pending_deposits.len()), (1, 2, vec![9; 50], 0));
     assert_eq!(s.last_batch, h.digest(&HostKeccak256));
@@ -147,22 +153,23 @@ fn a_committee_vault_over_http() {
     let claim = |index| L1Action::ClaimExit { header: h, exits: exits.to_vec(), index };
     l.execute_action(&claim(0)).unwrap();
     refused(l.execute_action(&claim(0)), STATE);
-    let had = l.balance(&s.operator).unwrap();
+    let payer = l.payer().unwrap().pubkey().to_bytes();
+    let had = l.balance(&payer).unwrap();
     l.execute_action(&claim(2)).unwrap();
-    assert_eq!(l.balance(&s.operator).unwrap(), had + 1_000_000, "the operator settled it");
+    assert!(l.balance(&payer).unwrap() > had + 900_000, "who settled it has the million, less the fee");
     l.execute_action(&claim(1)).unwrap();
     assert_eq!(l.balance(&exits[0].recipient).unwrap(), l.rpc.rent_exempt_minimum(0).unwrap());
     assert_eq!(l.balance(&exits[1].recipient).unwrap(), 2_000_000);
     refused(l.execute_action(&claim(1)), "all it pays is claimed");
     // The settlement closed the records of the deposits it took in, and the last claim the batch's.
     // Asked for again, it is settled, and another in its place is not.
-    l.execute_action(&settle(&h, n.certify(&h, &[0, 1, 2]), true)).unwrap();
+    l.execute_action(&settle(&h, n.certify(&h, &[0, 1, 2]))).unwrap();
     let other = Header { post_state: [8; 50], ..h };
-    refused(l.execute_action(&settle(&other, n.certify(&other, &[0, 1, 2]), true)), "does not follow the vault");
+    refused(l.execute_action(&settle(&other, n.certify(&other, &[0, 1, 2]))), "does not follow the vault");
     let records = [(vault::DEPOSIT_SEED, 0), (vault::DEPOSIT_SEED, 1), (vault::BATCH_SEED, 0)].map(|(seed, i)| l.record(seed, i));
     assert!(l.rpc.accounts(&records).unwrap().iter().all(|r| r.as_ref().is_none_or(|r| r.lamports == 0)));
 
-    // A lease that is over ends no vault.
+    // A batch that is late ends no vault.
     l.warp_slots_rpc(n.manifest.lease_slots + 1).unwrap();
     refused(l.execute_action(&L1Action::WindOut), STATE);
 
@@ -173,33 +180,47 @@ fn a_committee_vault_over_http() {
 
     // A promise that was kept is no fault, nor is one of a batch still to come.
     let key = load_ed25519_signing_key(n.keys.join("operator.key")).unwrap();
+    let staker = n.manifest.operator_pubkey().unwrap();
+    let slash = |evidence| L1Action::Slash { staker, evidence };
     for (seq, digest) in [(0, h.digest(&HostKeccak256)), (1, [1; 32])] {
-        let p = Preconf { instance: vault, seq, digest };
-        refused(l.execute_action(&L1Action::SlashBrokenPreconf { evidence: (p, key.sign(&p.to_bytes()).to_bytes()) }), STATE);
+        let p = Preconf { instance: vault, slot: seq + 1, seq, digest };
+        refused(l.execute_action(&slash(Evidence::Broken((p, key.sign(&p.to_bytes()).to_bytes())))), STATE);
     }
     // The same promise twice is no fault; two are, once.
-    refused(l.execute_action(&L1Action::SlashEquivocation { evidence: [n.promise(1), n.promise(1)] }), STATE);
-    let slash = L1Action::SlashEquivocation { evidence: [n.promise(1), n.promise(2)] };
+    refused(l.execute_action(&slash(Evidence::Equivocation([n.promise(1), n.promise(1)]))), STATE);
+    let slash = slash(Evidence::Equivocation([n.promise(1), n.promise(2)]));
     l.execute_action(&slash).unwrap();
     let s = l.observe_vault().unwrap();
-    assert_eq!((s.seated, s.bonded, s.finder_dregg, s.dregg_supply), (false, 0, bond / 10, 5 * bond - (bond - bond / 10)));
+    assert_eq!((s.convicted, s.bonded, s.staked, s.finder_dregg, s.dregg_supply), (true, 0, 0, bond / 10, 5 * bond - (bond - bond / 10)));
     assert!(l.execute_action(&slash).is_err());
 }
 
-/// An operator lets its lease lapse: another prover settles its batch, and it is slashed for being late.
+/// The operator says nothing for ten times as long as a batch is waited for: another prover settles its batch, and it has its stake. It takes it out, and
+/// somebody else has it paid back.
 #[test]
-fn a_lapsed_lease_is_anybodys() {
+fn an_operator_that_is_away_keeps_its_stake() {
     let n = net();
     let l = n.open();
+    let (bond, me) = (n.manifest.min_bond, n.manifest.operator_pubkey().unwrap());
     let h = next(&l, l.vault_address, [9; 50], &[]);
-    refused(l.execute_action(&L1Action::SlashLease), STATE);
-    l.warp_slots(n.manifest.lease_slots + 1).unwrap();
-    l.execute_action(&settle(&h, n.certify(&h, &[1, 2, 3]), false)).unwrap();
+    l.warp_slots(10 * n.manifest.lease_slots).unwrap();
+    let key = Keypair::new_from_array([0x77; 32]);
+    l.airdrop(&key.pubkey().to_bytes(), 1_000_000_000).unwrap();
+    let other = InMemoryLiteSvmL1::new(l.rpc.clone(), &n.manifest, Some(Arc::new(key)), None).unwrap();
+    other.execute_action(&settle(&h, n.certify(&h, &[1, 2, 3]))).unwrap();
     let s = l.observe_vault().unwrap();
-    assert!(s.late && s.seq == 1);
-    l.execute_action(&L1Action::SlashLease).unwrap();
-    let (s, bond) = (l.observe_vault().unwrap(), n.manifest.min_bond);
-    assert_eq!((s.seated, s.finder_dregg, s.dregg_supply), (false, bond / 10, 5 * bond - (bond - bond / 10)));
+    assert_eq!((s.seq, s.bonded, s.staked, s.finder_dregg, s.dregg_supply), (1, bond, bond, 0, 5 * bond));
+    assert!(other.stake(bond, &[1; 4]).unwrap_err().contains("no operator key"));
+    l.stake(bond, &[7; 4]).unwrap();
+    l.unstake(2 * bond).unwrap();
+    let s = l.observe_vault().unwrap();
+    assert_eq!((s.bonded, s.unbonding, s.staked), (0, 2 * bond, 0));
+    refused(other.release_stake(&me), STATE);
+    l.warp_slots(s.release_slot + 1 - s.slot).unwrap();
+    other.release_stake(&me).unwrap();
+    assert!(l.staker(&me).unwrap().is_none());
+    l.stake(bond, &[7; 4]).unwrap();
+    assert_eq!(l.observe_vault().unwrap().staked, bond);
 }
 
 /// What a client that is not ours may ask, and what it is told.
@@ -380,11 +401,10 @@ fn a_step_ledgers_vault_runs_its_batch_and_winds_out_over_http() {
     let run = |h: &Header| L1Action::SettleLedgerRun {
         header: *h,
         cert: n.certify(h, &[0, 1, 2]),
-        as_operator: true,
         opening: ledger.l1_opening(),
         items: b.l1_items(RUN_PAIRS).unwrap(),
     };
-    refused(l.execute_action(&settle(&h, n.certify(&h, &[0, 1, 2, 3]), true)), "InvalidInstructionData");
+    refused(l.execute_action(&settle(&h, n.certify(&h, &[0, 1, 2, 3]))), "InvalidInstructionData");
     // All of them sign a state the batch does not leave. The run is closed again, so the good one can be made.
     refused(l.execute_action(&run(&Header { post_state: [9; 50], ..h })), DENIED);
     let units = l.execute_action(&run(&h)).unwrap();
@@ -415,7 +435,6 @@ fn a_vault_that_checks_proofs_settles_by_one() {
     let by_proof = |h: &Header, proof_words: &[u64]| L1Action::SettleTrustlessProof {
         header: *h,
         cert: n.certify(h, &[0, 1, 2]),
-        as_operator: true,
         vk_words: vk_words.clone(),
         book_words: programs.book.clone(),
         proof_words: proof_words.to_vec(),
@@ -589,8 +608,7 @@ mod by_last_proof {
             L1Action::SettleLastProof {
                 header: *h,
                 cert: self.n.certify(h, &[0, 1, 2]),
-                as_operator: true,
-                proof: proof.clone(),
+                        proof: proof.clone(),
                 deposits: vec![Deposit::value(20_000_000, solana_key(&A)).crossing().unwrap()],
                 exits: vec![self.exits[0].crossing()],
             }
@@ -753,8 +771,8 @@ mod by_last_proof {
         for k in [&vk_words, &p.programs.book] {
             l.seal_key(k).unwrap();
         }
-        let L1Action::SettleLastProof { cert, as_operator, deposits, exits, .. } = p.action(&h, &last) else { unreachable!() };
-        let by_check = L1Action::SettleTrustlessProof { header: h, cert, as_operator, vk_words, book_words: p.programs.book.clone(), proof_words, deposits, exits };
+        let L1Action::SettleLastProof { cert, deposits, exits, .. } = p.action(&h, &last) else { unreachable!() };
+        let by_check = L1Action::SettleTrustlessProof { header: h, cert, vk_words, book_words: p.programs.book.clone(), proof_words, deposits, exits };
         measured("by the check of its proof", &p, &l, &by_check);
     }
 }
@@ -772,10 +790,9 @@ fn a_run_goes_on_where_it_stopped() {
         let h = next(&l, l.vault_address, b.ledger().commitment(), &exits);
         (l, h)
     };
-    let run = |h: &Header, as_operator, items: Vec<Vec<u8>>| L1Action::SettleLedgerRun {
+    let run = |h: &Header, items: Vec<Vec<u8>>| L1Action::SettleLedgerRun {
         header: *h,
         cert: n.certify(h, &[0, 1, 2]),
-        as_operator,
         opening: ledger.l1_opening(),
         items,
     };
@@ -786,7 +803,7 @@ fn a_run_goes_on_where_it_stopped() {
         let (l, h) = open();
         let payer = l.payer().unwrap().pubkey().to_bytes();
         let before = l.balance(&payer).unwrap();
-        assert_eq!(settles_when_nothing_is_answered(&n, &l, &run(&h, true, items.clone()), loses).0, sends);
+        assert_eq!(settles_when_nothing_is_answered(&n, &l, &run(&h, items.clone()), loses).0, sends);
         assert_eq!(l.observe_vault().unwrap().seq, 1);
         assert!(before < l.balance(&payer).unwrap() + l.rpc.rent_exempt_minimum(dsig_solana_wire::ledger_run::RUN_LEN).unwrap(), "only fees are gone");
     }
@@ -795,28 +812,23 @@ fn a_run_goes_on_where_it_stopped() {
     let (l, h) = open();
     let cut = n.cutting(&l, Loses::Answers);
     let other = vec![items[0].clone()];
-    (0..2).for_each(|_| drop(cut.execute_action(&run(&h, true, other.clone())).unwrap_err()));
+    (0..2).for_each(|_| drop(cut.execute_action(&run(&h, other.clone())).unwrap_err()));
     let at = l.run_address(u64::MAX).unwrap();
     assert!(l.account(&at).unwrap().is_some());
-    l.execute_action(&run(&h, true, items.clone())).unwrap();
+    l.execute_action(&run(&h, items.clone())).unwrap();
     assert!(l.account(&at).unwrap().is_none());
 
-    // The operator is gone in the middle. Before its lease is over nobody else may, and makes no account for it either.
+    // The operator is gone in the middle. Whoever has the batch settles it then, with an account of its own.
     let (l, h) = open();
     let gone = n.cutting(&l, Loses::Answers);
-    (0..3).for_each(|_| drop(gone.execute_action(&run(&h, true, items.clone())).unwrap_err()));
+    (0..3).for_each(|_| drop(gone.execute_action(&run(&h, items.clone())).unwrap_err()));
     let key = Keypair::new_from_array([0x77; 32]);
     l.airdrop(&key.pubkey().to_bytes(), 1_000_000_000).unwrap();
     let rescuer = InMemoryLiteSvmL1::new(l.rpc.clone(), &n.manifest, Some(Arc::new(key)), None).unwrap();
-    let purse = |l: &InMemoryLiteSvmL1| l.balance(&l.payer().unwrap().pubkey().to_bytes()).unwrap();
-    let full = purse(&rescuer);
-    refused(rescuer.execute_action(&run(&h, false, items.clone())), "the operator's to settle");
-    assert_eq!(purse(&rescuer), full);
-    l.warp_slots(n.manifest.lease_slots + 1).unwrap();
-    rescuer.execute_action(&run(&h, false, items.clone())).unwrap();
+    rescuer.execute_action(&run(&h, items.clone())).unwrap();
     // The operator is back: its batch is settled, and it has its rent.
     assert!(l.account(&at).unwrap().is_some());
-    l.execute_action(&run(&h, true, items)).unwrap();
+    l.execute_action(&run(&h, items)).unwrap();
     assert!(l.account(&at).unwrap().is_none());
     assert_eq!(l.observe_vault().unwrap().seq, 1);
 }
@@ -833,7 +845,6 @@ fn a_lost_proof_is_made_again() {
         last_seq: 0,
         room_name: "small".into(),
         tape_wire_hex: hex::encode(crate::wire::encode_proving_tape(&tape)),
-        lease_deadline_slot: 0,
     };
     let made = [1, 2].map(|prover| match crate::core::execute_prover_job(&job, n.manifest.bin_profile(), prover, false).unwrap() {
         crate::wire::ProverOutput::L1TransparentSpan { proof_words, .. } => proof_words,
@@ -926,7 +937,7 @@ fn accounts_leave_and_land() {
         Exit::of(&Crossing::given_back(panzk_zkvm::solana_squared::step::claims::key_of(&s.pending_deposits[2].back_pubkey), HELD, 2)),
     ];
     let h = next(l, l.vault_address, [5; 50], &exits);
-    l.execute_action(&settle(&h, n.certify(&h, &[0, 1, 2]), true)).unwrap();
+    l.execute_action(&settle(&h, n.certify(&h, &[0, 1, 2]))).unwrap();
     let land = |index: usize, data: &[u8]| l.execute_action(&L1Action::LandAccount { header: h, exits: exits.clone(), index, owner: COUNTERS.to_bytes(), data: data.to_vec() });
     assert!(land(0, &c.at_count(8)).is_err(), "other bytes than it went home with");
     for (i, k) in keys.iter().enumerate() {
@@ -957,7 +968,7 @@ fn a_token_account_leaves_and_is_fetched() {
     now[64..72].copy_from_slice(&(has.amount - 7).to_le_bytes());
     let exits = vec![Exit { recipient: k, amount: e.of.amount, kind: ACCOUNT, data: crossing::marked(0, &was.owner, &now) }];
     let h = next(l, l.vault_address, [5; 50], &exits);
-    l.execute_action(&settle(&h, n.certify(&h, &[0, 1, 2]), true)).unwrap();
+    l.execute_action(&settle(&h, n.certify(&h, &[0, 1, 2]))).unwrap();
     let fetch = L1Action::FetchToken { account: k };
     refused(l.execute_action(&fetch), STATE);
     let landed = l.execute_action(&L1Action::LandAccount { header: h, exits, index: 0, owner: was.owner, data: now.clone() }).unwrap();
@@ -984,7 +995,7 @@ fn a_committee_vault_ends_and_accounts_come_home() {
     }
     let last = b.ledger();
     let h = next(l, l.vault_address, last.commitment(), &[]);
-    l.execute_action(&settle(&h, n.certify(&h, &[0, 1, 2]), true)).unwrap();
+    l.execute_action(&settle(&h, n.certify(&h, &[0, 1, 2]))).unwrap();
     c.sent(&keys[3]);
 
     let land = |i: usize, data: &[u8]| {

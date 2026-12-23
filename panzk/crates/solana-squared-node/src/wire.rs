@@ -1703,6 +1703,7 @@ pub enum WireMsg {
     /// Pre-confirmation promise gossip observed by Watchtowers.
     PreconfGossip {
         instance_hex: String,
+        slot: u64,
         seq: u64,
         digest_hex: String,
         signature_hex: String,
@@ -1730,12 +1731,13 @@ pub enum ProverJob {
         at_instance_hex: String,
         at_epoch: u64,
         at_inbox_chain_hex: String,
+        /// The chain's tip after the batch.
+        at_tip_hex: String,
         pre_ledger_snapshot_hex: String,
         tape_wire_hex: String,
         claim_proofs_wire_hex: Vec<String>,
         deposits_wire: Vec<(String, u64)>,
         exits_wire: Vec<(String, u64)>,
-        lease_deadline_slot: u64,
     },
     L1TransparentSpan {
         job_id: u64,
@@ -1743,7 +1745,6 @@ pub enum ProverJob {
         last_seq: u64,
         room_name: String,
         tape_wire_hex: String,
-        lease_deadline_slot: u64,
     },
     PermissionlessDaFallback {
         job_id: u64,
@@ -1815,7 +1816,7 @@ pub enum RpcRequest {
     /// Fetch horizon-routed nullifier interval gap openings (`routed_nullifiers::SpendTx`) for `(nk, born, horizon)`.
     GetRoutedNullifierWitness { nk_hex: String, born: u64, horizon: u64 },
     /// Submit an observed `Preconf` directly to a Watchtower.
-    ReportPreconf { instance_hex: String, seq: u64, digest_hex: String, signature_hex: String },
+    ReportPreconf { instance_hex: String, slot: u64, seq: u64, digest_hex: String, signature_hex: String },
     /// Peer protocol message tunnelled over `POST /peer`.
     PeerMessage { from: PeerId, msg: WireMsg },
 }

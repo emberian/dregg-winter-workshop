@@ -6,7 +6,7 @@ import Dsig.Tactics.StdAxioms
 
 /-!
 # SolanaSquared inside SolanaSquared: nested settlement, hierarchy conservation, the ZODA header,
-# committee hand-offs and operator bonds
+# committee hand-offs and stakers' bonds
 
 1. **Nested settlement** (`fractalTree`, `fractal_settlement_sound`). A child SolanaSquared
    instance settles on its parent as a verifier-key account under the parent's own key: the parent
@@ -53,17 +53,18 @@ import Dsig.Tactics.StdAxioms
    `prevClosingBatchDigest` or the round out of the signed bytes or tag lets one signature or one
    pile of shares serve a different roster, a different history or a batch no round decided.
 
-5. **Operator bonds** (`honest_sequencer_never_slashed`, `operator_bond_deterrence`). The judge
-   reads one transaction's evidence and the chain: an equivocation pair at `(instanceId, seq)`, one
-   promise whose number settled another batch (`broken_promise_is_convicted`, from the digests the
-   vault keeps of its last batches, `History.at_settled`), a lease past its deadline slot (which also opens proving of that sequence number to anyone), or a
-   ZODA strip that fails its opening. An honest operator is convicted only through a forged
-   signature, and its unbonding is released in full. A slash takes `bonded + unbonding`, burns
+5. **Stakers' bonds** (`honest_staker_convicted_only_by_forgery`, `operator_bond_deterrence`). The judge
+   reads one transaction's evidence, which is a staker's own signatures, and what the vault settled: two blocks
+   for one slot, two promises for one slot or one `(instanceId, seq)`, one promise whose number settled another batch
+   (`broken_promise_is_convicted`, from the digests the vault keeps of its last batches, `History.at_settled`), or a
+   ZODA strip that fails its opening. No fault is about silence, and a block that lost its slot to another winner's is
+   none. An honest staker is convicted only through a forged signature. A slash takes `bonded + unbonding`, burns
    `s - s / 10` and pays `s / 10` as bounty, so a cheater that challenges itself keeps at most a
    tenth. The capacity law `inflightPreconfVaR ≤ pAudit * (bonded + unbonding)` is sufficient when
    no bounty can reach the cheater (victim routing); with finder-routed bounties the sufficient law
    is `inflightPreconfVaR ≤ pAudit * burn` (`tooth_full_bond_law_with_self_finder_profits`), and a
-   50/50 open bounty returns half (`tooth_open_bounty_5050_recovers_half`).
+   50/50 open bounty returns half (`tooth_open_bounty_5050_recovers_half`). The vault with its many stakers
+   is `Samasika.Slashing`.
 -/
 
 namespace PanZk.Zkvm.FractalSolanaSquared
@@ -978,89 +979,91 @@ end Handoff
   tooth_numbers_outside_signature_spoof tooth_closing_digest_outside_signature
   round_bound_release_blocks_cross_round_harvest tooth_round_free_tag_harvests_undecided_batch
 
-/-! ## 5. Operator bonds: one-transaction attribution and the slash split -/
+/-! ## 5. Stakers' bonds: one-transaction attribution and the slash split -/
 
 section OperatorBond
 
-/-- A fast pre-confirmation: the operator promises digest `digest` at `(instanceId, seq)`. -/
+/-- The block with which a slot's winner answers for the slot. -/
+structure SlotBlock where
+  instanceId : Nat
+  slot : Nat
+  digest : Nat
+  deriving DecidableEq, Repr
+
+/-- A fast pre-confirmation: the staker promises digest `digest`, of the batch whose last block is in `slot`, at `(instanceId, seq)`. -/
 structure Preconf where
   instanceId : Nat
+  slot : Nat
   seq : Nat
   digest : Nat
   deriving DecidableEq, Repr
 
-/-- A statement under the operator's key. -/
+/-- A statement under a staker's key. -/
 inductive Signed where
+  | block (b : SlotBlock)
   | preconf (p : Preconf)
   /-- A served ZODA strip: header, strip index, strip data. -/
   | strip (header strip data : Nat)
   deriving DecidableEq, Repr
 
-/-- The evidence one transaction carries. -/
+/-- The evidence one transaction carries: what a staker signed. That it said nothing, or came late, is no evidence and has no name here. -/
 inductive Fault where
+  | twoBlocks (b₁ b₂ : SlotBlock)
   | equivocation (p₁ p₂ : Preconf)
   /-- One promise, of a batch other than the one that settled. -/
   | brokenPreconf (p : Preconf)
-  | leaseExpiry (instanceId seq : Nat)
   | zodaStrip (header strip data : Nat)
 
 /-- What the judge reads from the chain. -/
 structure ChainView where
-  /-- The slot by which the operator's lease on `(instanceId, seq)` must be settled. -/
-  leaseDeadline : Nat → Nat → Option Nat
-  /-- The slot at which `(instanceId, seq)` was settled. -/
-  settledAt : Nat → Nat → Option Nat
   /-- The digest of the batch settled at `(instanceId, seq)`, where the vault still has it. -/
   settledDigest : Nat → Nat → Option Nat
-  now : Nat
 
-/-- The lease on `(inst, seq)` lapsed: its deadline passed with no settlement by then. -/
-def lapsed (c : ChainView) (inst seq : Nat) : Bool :=
-  match c.leaseDeadline inst seq with
-  | none => false
-  | some d => decide (d < c.now) &&
-      (match c.settledAt inst seq with
-       | none => true
-       | some s => decide (d < s))
-
-/-- The judge: a function of one transaction's evidence, the operator's verification, the strip
+/-- The judge: a function of one transaction's evidence, the staker's verification, the strip
 check and the chain. -/
 def judge (verify : Signed → Bool) (stripOk : Nat → Nat → Nat → Bool) (c : ChainView) :
     Fault → Bool
+  | .twoBlocks b₁ b₂ =>
+      verify (.block b₁) && verify (.block b₂) && decide (b₁.instanceId = b₂.instanceId) &&
+        decide (b₁.slot = b₂.slot) && !decide (b₁.digest = b₂.digest)
   | .equivocation p₁ p₂ =>
       verify (.preconf p₁) && verify (.preconf p₂) && decide (p₁.instanceId = p₂.instanceId) &&
-        decide (p₁.seq = p₂.seq) && !decide (p₁.digest = p₂.digest)
+        decide (p₁.slot = p₂.slot ∨ p₁.seq = p₂.seq) && !decide (p₁.digest = p₂.digest)
   | .brokenPreconf p =>
       verify (.preconf p) &&
         (match c.settledDigest p.instanceId p.seq with
          | none => false
          | some d => !decide (d = p.digest))
-  | .leaseExpiry inst seq => lapsed c inst seq
   | .zodaStrip h j x => verify (.strip h j x) && !stripOk h j x
 
-/-- Who may prove `(inst, seq)`: the lease holder, and anyone once the lease lapsed. -/
-def mayProve (c : ChainView) (holder prover inst seq : Nat) : Bool :=
-  decide (prover = holder) || lapsed c inst seq
-
-/-- An honest operator: one digest per `(instanceId, seq)`, of the batch that settles there if one
-does (`BlindSequencing.promise_of_the_lock_is_kept` is how it can know), only strips that open, and
-every leased sequence number settled by its deadline. `log` is what its key signed. -/
-structure HonestOperator (log : List Signed) (stripOk : Nat → Nat → Nat → Bool) (c : ChainView) :
+/-- An honest staker: one block for a slot, one digest for a slot and for an `(instanceId, seq)`, of the batch that settles there if one
+does (`BlindSequencing.promise_of_the_lock_is_kept` is how it can know), and only strips that open. Nothing is asked of it when it says
+nothing. `log` is what its key signed. -/
+structure HonestStaker (log : List Signed) (stripOk : Nat → Nat → Nat → Bool) (c : ChainView) :
     Prop where
+  block_once : ∀ b₁ b₂, Signed.block b₁ ∈ log → Signed.block b₂ ∈ log →
+    b₁.instanceId = b₂.instanceId → b₁.slot = b₂.slot → b₁.digest = b₂.digest
   preconf_once : ∀ p₁ p₂, Signed.preconf p₁ ∈ log → Signed.preconf p₂ ∈ log →
-    p₁.instanceId = p₂.instanceId → p₁.seq = p₂.seq → p₁.digest = p₂.digest
+    p₁.instanceId = p₂.instanceId → p₁.slot = p₂.slot ∨ p₁.seq = p₂.seq → p₁.digest = p₂.digest
   preconf_kept : ∀ p d, Signed.preconf p ∈ log → c.settledDigest p.instanceId p.seq = some d → d = p.digest
   strips_ok : ∀ h j x, Signed.strip h j x ∈ log → stripOk h j x = true
-  settles : ∀ inst seq d, c.leaseDeadline inst seq = some d →
-    ∃ s, c.settledAt inst seq = some s ∧ s ≤ d
 
-/-- **An honest operator is convicted only through a forgery.** Every fault the judge accepts
+/-- **An honest staker is convicted only through a forgery.** Every fault the judge accepts
 against it names a statement that verifies under its key and that it never signed. -/
-theorem honest_sequencer_never_slashed (log : List Signed) (verify : Signed → Bool)
-    (stripOk : Nat → Nat → Nat → Bool) (c : ChainView) (hh : HonestOperator log stripOk c)
+theorem honest_staker_convicted_only_by_forgery (log : List Signed) (verify : Signed → Bool)
+    (stripOk : Nat → Nat → Nat → Bool) (c : ChainView) (hh : HonestStaker log stripOk c)
     (F : Fault) (hj : judge verify stripOk c F = true) :
     ∃ m, verify m = true ∧ m ∉ log := by
   cases F with
+  | twoBlocks b₁ b₂ =>
+    simp only [judge, Bool.and_eq_true, decide_eq_true_eq, Bool.not_eq_true',
+      decide_eq_false_iff_not] at hj
+    obtain ⟨⟨⟨⟨hv₁, hv₂⟩, hi⟩, hs⟩, hd⟩ := hj
+    by_cases h₁ : Signed.block b₁ ∈ log
+    · by_cases h₂ : Signed.block b₂ ∈ log
+      · exact absurd (hh.block_once b₁ b₂ h₁ h₂ hi hs) hd
+      · exact ⟨_, hv₂, h₂⟩
+    · exact ⟨_, hv₁, h₁⟩
   | equivocation p₁ p₂ =>
     simp only [judge, Bool.and_eq_true, decide_eq_true_eq, Bool.not_eq_true',
       decide_eq_false_iff_not] at hj
@@ -1077,21 +1080,25 @@ theorem honest_sequencer_never_slashed (log : List Signed) (verify : Signed → 
     split at hd
     · cases hd
     · next d hs => simp [hh.preconf_kept p d hm hs] at hd
-  | leaseExpiry inst seq =>
-    exfalso
-    simp only [judge, lapsed] at hj
-    split at hj
-    · simp at hj
-    · next d hd =>
-      obtain ⟨s, hs, hsd⟩ := hh.settles inst seq d hd
-      rw [hs] at hj
-      simp only [Bool.and_eq_true, decide_eq_true_eq] at hj
-      omega
   | zodaStrip h j x =>
     simp only [judge, Bool.and_eq_true, Bool.not_eq_true'] at hj
     by_cases hm : Signed.strip h j x ∈ log
     · rw [hh.strips_ok h j x hm] at hj; simp at hj
     · exact ⟨_, hj.1, hm⟩
+
+/-- **A slot may have two winners**, and the chain takes one's block. A rule that convicts whoever signed another block for the slot than the one that
+settled takes the bond of the other, who signed once; the judge convicts it of nothing. -/
+#tooth tooth_the_other_winner_did_nothing_wrong :
+    let mine : SlotBlock := ⟨0, 5, 7⟩
+    let settledInSlot : Nat → Option Nat := fun s => if s = 5 then some 9 else none
+    let bySlot (b : SlotBlock) : Bool := settledInSlot b.slot != some b.digest && (settledInSlot b.slot).isSome
+    bySlot mine = true ∧ ∀ (c : ChainView) (F : Fault), judge (fun m => decide (m = .block mine)) (fun _ _ _ => true) c F = false := by
+  refine ⟨by decide, fun c F => ?_⟩
+  cases F with
+  | twoBlocks b₁ b₂ =>
+    simp only [judge, Signed.block.injEq]
+    by_cases h₁ : b₁ = ⟨0, 5, 7⟩ <;> by_cases h₂ : b₂ = ⟨0, 5, 7⟩ <;> simp [h₁, h₂]
+  | _ => simp [judge]
 
 /-- The digests of settled batches as the vault keeps them: that of batch `seq` at place `seq % N`. -/
 structure History where
@@ -1152,16 +1159,16 @@ theorem broken_promise_is_convicted {N : Nat} (verify : Signed → Bool) (stripO
   rw [History.at_settled, ite_eq_left near, settled] at vault
   simp [judge, signed, vault, broken]
 
-/-- **Two promises convict nobody who makes one.** An operator promises `7` at `(0, 0)` and settles `9`: no pair of what it
+/-- **Two promises convict nobody who makes one.** A staker promises `7` at `(0, 0)` and settles `9`: no pair of what it
 signed conflicts, and the one promise convicts it. -/
 #tooth tooth_one_promise_is_broken_for_free :
-    let log : List Signed := [.preconf ⟨0, 0, 7⟩]
-    let c : ChainView := ⟨fun _ _ => none, fun _ _ => some 1, fun _ => (History.of 256 [9]).at 256, 2⟩
+    let log : List Signed := [.preconf ⟨0, 1, 0, 7⟩]
+    let c : ChainView := ⟨fun _ => (History.of 256 [9]).at 256⟩
     (∀ p₁ p₂, judge (fun m => decide (m ∈ log)) (fun _ _ _ => true) c (.equivocation p₁ p₂) = false) ∧
-      judge (fun m => decide (m ∈ log)) (fun _ _ _ => true) c (.brokenPreconf ⟨0, 0, 7⟩) = true := by
+      judge (fun m => decide (m ∈ log)) (fun _ _ _ => true) c (.brokenPreconf ⟨0, 1, 0, 7⟩) = true := by
   refine ⟨fun p₁ p₂ => ?_, by decide⟩
   simp only [judge, List.mem_singleton, Signed.preconf.injEq]
-  by_cases h₁ : p₁ = ⟨0, 0, 7⟩ <;> by_cases h₂ : p₂ = ⟨0, 0, 7⟩ <;> simp [h₁, h₂]
+  by_cases h₁ : p₁ = ⟨0, 1, 0, 7⟩ <;> by_cases h₂ : p₂ = ⟨0, 1, 0, 7⟩ <;> simp [h₁, h₂]
 
 /-- **The last digest alone is no evidence for long**: the operator settles one more batch, and a vault that keeps one digest has
 forgotten the one it broke its promise with. -/
@@ -1169,45 +1176,13 @@ forgotten the one it broke its promise with. -/
     (History.of 1 [9]).at 1 0 = some 9 ∧ (History.of 1 [9, 8]).at 1 0 = none ∧ (History.of 256 [9, 8]).at 256 0 = some 9 := by
   decide
 
-/-- The operator's bond. -/
+/-- A staker's bond. -/
 structure Bond where
   bonded : Nat
   unbonding : Nat
 
 /-- A slash takes the bonded and the unbonding stake. -/
 def Bond.slashable (b : Bond) : Nat := b.bonded + b.unbonding
-
-/-- What the unbonding queue pays out once its window closes. -/
-def unbondRelease (b : Bond) (convicted : Bool) : Nat := if convicted then 0 else b.unbonding
-
-/-- With an unforgeable key, an honest operator's unbonding stake comes back in full whatever
-evidence anyone submits. -/
-theorem honest_unbond_released (log : List Signed) (verify : Signed → Bool)
-    (stripOk : Nat → Nat → Nat → Bool) (c : ChainView) (hh : HonestOperator log stripOk c)
-    (hunf : ∀ m, verify m = true → m ∈ log) (b : Bond) (evidence : List Fault) :
-    unbondRelease b (evidence.any (judge verify stripOk c)) = b.unbonding := by
-  have hnone : evidence.any (judge verify stripOk c) = false := by
-    rw [List.any_eq_false]
-    intro F _ hF
-    obtain ⟨m, hv, hm⟩ := honest_sequencer_never_slashed log verify stripOk c hh F hF
-    exact hm (hunf m hv)
-  simp [unbondRelease, hnone]
-
-/-- A lapsed lease opens proving of its sequence number to everyone; before the deadline only the
-holder may prove it. -/
-theorem lease_lapse_opens_proving (verify : Signed → Bool) (stripOk : Nat → Nat → Nat → Bool)
-    (c : ChainView) (holder inst seq : Nat) :
-    (judge verify stripOk c (.leaseExpiry inst seq) = true →
-      ∀ prover, mayProve c holder prover inst seq = true) ∧
-    (∀ d prover, c.leaseDeadline inst seq = some d → c.now ≤ d →
-      mayProve c holder prover inst seq = true → prover = holder) := by
-  refine ⟨fun hj prover => by simp [mayProve, judge] at hj ⊢; simp [hj], ?_⟩
-  intro d prover hd hnow hp
-  simp only [mayProve, lapsed, hd, Bool.or_eq_true, decide_eq_true_eq] at hp
-  rcases hp with hp | hp
-  · exact hp
-  · simp only [Bool.and_eq_true, decide_eq_true_eq] at hp
-    omega
 
 /-- The burned part of a slash of `s`. -/
 def burnOf (s : Nat) : Nat := s - s / 10
@@ -1267,7 +1242,7 @@ files its own evidence loses `90` for a gain of `100`. -/
 
 end OperatorBond
 
-#assert_std_axioms honest_sequencer_never_slashed honest_unbond_released lease_lapse_opens_proving
+#assert_std_axioms honest_staker_convicted_only_by_forgery tooth_the_other_winner_did_nothing_wrong
   History.at_settled broken_promise_is_convicted tooth_one_promise_is_broken_for_free tooth_one_digest_is_soon_overwritten
   slash_split operator_bond_deterrence capacity_law_no_recovery capacity_law_on_burn
   tooth_open_bounty_5050_recovers_half tooth_full_bond_law_with_self_finder_profits

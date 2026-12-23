@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 
 use dreggference_wire::pool5::{POOL5_QUAD_DEPTH, SparsePool5Tree, pool5_pk_prf};
 use dsig_realcrypto::mlkem_diversified::{Address as Payee, Wallet};
-use dsig_solana_wire::bridge_vault::{self as bridge, HEADER_BYTES, Header, Preconf, cert_message};
+use dsig_solana_wire::samasika::Preconf;
+use dsig_solana_wire::bridge_vault::{self as bridge, HEADER_BYTES, Header, cert_message};
 use dsig_solana_wire::crossing::{MOVER_SEED, SHELL_SEED, SIGNER_SEED, marked};
 use dsig_solana_wire::keccak::HostKeccak256;
 use ed25519_dalek::{Signer as _, SigningKey};
@@ -969,10 +970,10 @@ fn a_treasury_upgrades_itself(n: &Net) -> (Treasury, Candidates) {
 fn two_promises_cost_the_bond(n: &Net) {
     n.still();
     let (operator, before) = (n.key("operator.key"), n.see());
-    assert!(before.bonded >= before.min_bond && before.seated);
+    assert!(before.bonded >= before.min_bond && !before.convicted);
     let said = |digest: [u8; 32], by: &SigningKey| {
-        let p = Preconf { instance: n.vault(), seq: before.seq + 3, digest };
-        json!({ "instance_hex": hex::encode(p.instance), "seq": p.seq, "digest_hex": hex::encode(p.digest), "signature_hex": hex::encode(by.sign(&p.to_bytes()).to_bytes()) })
+        let p = Preconf { instance: n.vault(), slot: 1 << 30, seq: before.seq + 3, digest };
+        json!({ "instance_hex": hex::encode(p.instance), "slot": p.slot, "seq": p.seq, "digest_hex": hex::encode(p.digest), "signature_hex": hex::encode(by.sign(&p.to_bytes()).to_bytes()) })
     };
     let tell = |v: Value| ask("POST", &format!("{}/watchtower/preconf", n.tower), Some(&v));
     // One promise, twice, and one that somebody else signed, convict nobody.
@@ -1036,7 +1037,7 @@ fn members_sign_only_what_they_locked(n: &Net, events: &Events, t: &Treasury, c:
         statement_words: Some(c.v2.statement.clone()),
         zolean_cert_hex: Some(hex::encode(&c.v2.cert)),
     };
-    let public = PublicPart { deposits: vec![], items: vec![PublicItem { action, seed_hex: None }], prices: [1, 1, 1_000] };
+    let public = PublicPart { slot: pre.tip.slot + 1, deposits: vec![], items: vec![PublicItem { action, seed_hex: None }], prices: [1, 1, 1_000] };
 
     // Four members lock it in two votes.
     let prev = events.find("the lock before", |e| match e {

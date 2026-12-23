@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use dsig_solana_wire::bridge_vault::Preconf;
+use dsig_solana_wire::samasika::Preconf;
 use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::solana_squared::batch::Availability;
 use panzk_zkvm::solana_squared::blind_seq::{Ballot, Lane, Phase, Reservation, SealedOrder, Vote};
@@ -524,12 +524,17 @@ impl Sequencer {
     }
 
     /// Whether to close the draft now: a while after the first request, and when the holders of tickets have used them or had a round's
-    /// time to. An operator with nothing to do settles an empty batch before its lease ends.
+    /// time to; and one with nothing to do settles an empty batch
+    /// when L1 has waited for half of the time after which the vault may be wound out. A batch is the block of a slot, so there is one a slot.
     fn due(&mut self, c: &Common) -> bool {
         let Some(d) = &self.draft else { return false };
         let some = !d.is_empty() || !self.reservations.is_empty() || !self.blind.is_empty();
-        let lease = c.l1.as_ref().is_some_and(|l| l.seated && self.behind.is_empty() && l.seq == self.head.seq && c.l1_slot + l.lease_slots / 2 >= l.deadline);
-        if self.behind.len() >= MOST_UNSETTLED || self.head.seq >= c.manifest.max_seqs_per_epoch || !(some || lease) {
+        let quiet = c.l1.as_ref().is_some_and(|l| {
+            let half = l.lease_slots.saturating_add(l.wind_slots) / 2;
+            l.wind_slots != 0 && self.behind.is_empty() && l.seq == self.head.seq && c.l1_slot >= l.last_settled_slot.saturating_add(half)
+        });
+        let late = self.behind.len() >= MOST_UNSETTLED || self.head.seq >= c.manifest.max_seqs_per_epoch;
+        if late || !(some || quiet) || Self::slot(c).is_none_or(|now| now <= self.head.tip.slot) {
             return false;
         }
         let age = c.now_ms - *self.since.get_or_insert(c.now_ms);
@@ -537,11 +542,17 @@ impl Sequencer {
         age >= if holders > self.blind.len() { c.round_ms } else { 2 * c.poll_ms }
     }
 
+    /// The ledger's slot, by L1's clock.
+    fn slot(c: &Common) -> Option<u64> {
+        c.l1.as_ref()?.slot_at(c.l1_slot)
+    }
+
     fn close(&mut self, c: &mut Common, wal: &mut Wal) -> Result<Effects, String> {
         let d = self.draft.as_ref().ok_or("no draft")?;
         let n = d.deposits();
         let deposits = c.l1.iter().flat_map(|l| &l.pending_deposits).filter(|x| x.index >= self.head.ledger.inbox).take(n);
         let public = PublicPart {
+            slot: Self::slot(c).ok_or("the ledger has not begun")?,
             deposits: deposits.map(|x| Ok(hex::encode(x.to_entry()?.to_bytes()))).collect::<Result<_, String>>()?,
             items: d.items().to_vec(),
             prices: [self.prices.byte, self.prices.bit, self.prices.margin],
@@ -721,7 +732,7 @@ impl Sequencer {
             return if r.preconf == p { Ok(r.signature) } else { Err(format!("another batch was promised at {}", p.seq)) };
         }
         let signature = self.key.sign(&p.to_bytes()).to_bytes();
-        let r = WalRecord::SequencerPreconf { instance: p.instance, seq: p.seq, digest: p.digest, signature, value_at_risk, promised };
+        let r = WalRecord::SequencerPreconf { instance: p.instance, slot: p.slot, seq: p.seq, digest: p.digest, signature, value_at_risk, promised };
         wal.append(&r).map_err(|e| e.to_string())?;
         self.recorded.insert(p.seq, RecordedPreconf { preconf: p, signature, value_at_risk, promised });
         Ok(signature)
@@ -732,7 +743,7 @@ impl Sequencer {
         let f = self.flight.as_ref().ok_or("no flight")?;
         let var = f.waiting.iter().filter(|w| w.promised).map(|w| w.at_risk).sum();
         let promised = f.waiting.iter().any(|w| w.promised);
-        let p = Preconf { instance: c.env.instance, seq, digest };
+        let p = Preconf { instance: c.env.instance, slot: a.header.tip.slot, seq, digest };
         let signature = self.preconf(wal, p, var, promised)?;
         // It is promised. From here nothing fails but by a defect.
         let r = self.recorded[&seq].clone();
@@ -742,6 +753,7 @@ impl Sequencer {
         if r.promised {
             let gossip = WireMsg::PreconfGossip {
                 instance_hex: hex::encode(p.instance),
+                slot: p.slot,
                 seq,
                 digest_hex: hex::encode(digest),
                 signature_hex: hex::encode(signature),
@@ -797,12 +809,12 @@ impl Sequencer {
             at_instance_hex: hex::encode(a.place.instance),
             at_epoch: a.place.epoch,
             at_inbox_chain_hex: hex::encode(a.place.inbox_chain),
+            at_tip_hex: hex::encode(a.place.tip.to_bytes()),
             pre_ledger_snapshot_hex: hex::encode(self.head.ledger.to_snapshot_bytes()),
             tape_wire_hex: hex::encode(wire::encode_proving_tape(&a.tape)),
             claim_proofs_wire_hex: proofs,
             deposits_wire: a.deposits.iter().map(|d| (hex::encode(d.to_bytes()), d.amount)).collect(),
             exits_wire: a.exits.iter().map(|e| (hex::encode(e.crossing().to_bytes()), e.amount)).collect(),
-            lease_deadline_slot: c.l1.as_ref().map_or(0, |l| l.deadline),
         };
         let release = Self::release_msg(&f.p.blind, &lock)?;
         let (opening, pre_state) = (self.head.ledger.l1_opening(), self.head.ledger.commitment());
@@ -840,14 +852,13 @@ impl Sequencer {
             return Some(q.job.clone());
         }
         let L1ExecutionKind::L1ZkProof { room, .. } = execution else { return None };
-        let ProverJob::OffchainStepBatch { job_id, seq, tape_wire_hex, lease_deadline_slot, .. } = &q.job else { return None };
+        let ProverJob::OffchainStepBatch { job_id, seq, tape_wire_hex, .. } = &q.job else { return None };
         (q.cert.is_some() && q.l1_proof.is_none()).then(|| ProverJob::L1TransparentSpan {
             job_id: *job_id ^ 1,
             first_seq: *seq,
             last_seq: *seq,
             room_name: room.clone(),
             tape_wire_hex: tape_wire_hex.clone(),
-            lease_deadline_slot: *lease_deadline_slot,
         })
     }
 
@@ -977,15 +988,15 @@ impl Sequencer {
         }
         let header = q.a.header;
         let action = match &c.manifest.execution {
-            L1ExecutionKind::CommitteeFastPath => L1Action::SettleBatch { header, cert, as_operator: true },
+            L1ExecutionKind::CommitteeFastPath => L1Action::SettleBatch { header, cert },
             L1ExecutionKind::StepLedgerRun => {
                 let items = q.a.batch.l1_items(RUN_PAIRS).ok_or("a batch with a claim that L1 has nobody to check")?;
-                L1Action::SettleLedgerRun { header, cert, as_operator: true, opening: q.opening.clone(), items }
+                L1Action::SettleLedgerRun { header, cert, opening: q.opening.clone(), items }
             }
             L1ExecutionKind::L1ZkProof { .. } => {
                 let Some((vk_words, book_words, proof_words)) = q.l1_proof.clone() else { return Ok(out) };
                 let (deposits, exits) = (q.a.tape.deposits.clone(), q.a.tape.exits.clone());
-                L1Action::SettleTrustlessProof { header, cert, as_operator: true, vk_words, book_words, proof_words, deposits, exits }
+                L1Action::SettleTrustlessProof { header, cert, vk_words, book_words, proof_words, deposits, exits }
             }
         };
         q.l1_ms = Some(c.now_ms);
@@ -997,8 +1008,7 @@ impl Sequencer {
 
     pub(super) fn on_l1(&mut self, c: &mut Common, wal: &mut Wal) -> Result<Effects, String> {
         let l1 = c.l1.as_ref().ok_or("no observation")?;
-        let ours = l1.seated && !l1.frozen && l1.operator == self.key.verifying_key().to_bytes();
-        let bond = if ours { Bond { bonded: l1.bonded, unbonding: l1.unbonding } } else { Bond { bonded: 0, unbonding: 0 } };
+        let bond = if l1.frozen || l1.convicted { Bond { bonded: 0, unbonding: 0 } } else { Bond { bonded: l1.bonded, unbonding: l1.unbonding } };
         self.desk = Desk::restore(self.risk, bond, self.open, 0);
         let mut out = self.settled(c, wal)?;
         out.extend(self.push(c)?);
@@ -1041,6 +1051,7 @@ impl Sequencer {
         for (seq, r) in self.recorded.range(from..) {
             kept.push(WalRecord::SequencerPreconf {
                 instance: r.preconf.instance,
+                slot: r.preconf.slot,
                 seq: *seq,
                 digest: r.preconf.digest,
                 signature: r.signature,
@@ -1101,7 +1112,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let made = generate_cluster_configs(&KeygenOptions { max_seqs: 2, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
         let cfg = RoleConfig { wal_dir: dir.path().join("wal"), ..RoleConfig::load(&made.sequencer).unwrap() };
-        let promise = |seq, promised| WalRecord::SequencerPreconf { instance: [1; 32], seq, digest: [seq as u8; 32], signature: [0; 64], value_at_risk: 700, promised };
+        let promise = |seq, promised| WalRecord::SequencerPreconf { instance: [1; 32], slot: seq + 1, seq, digest: [seq as u8; 32], signature: [0; 64], value_at_risk: 700, promised };
         let (mut wal, _) = Wal::open(&cfg.wal_dir).unwrap();
         for r in [promise(0, true), promise(1, true), promise(2, false), WalRecord::SequencerSettled { seq: 0, post_state: [0; 50], released_var: 700 }] {
             wal.append(&r).unwrap();

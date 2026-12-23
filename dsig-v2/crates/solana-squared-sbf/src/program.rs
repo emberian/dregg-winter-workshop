@@ -8,6 +8,7 @@ mod last_proof;
 mod order;
 mod sealed;
 mod semvm;
+mod staking;
 mod token;
 
 use crate::bridge_vault as op;
@@ -19,6 +20,7 @@ use pinocchio::{AccountView, Address, ProgramResult, error::ProgramError};
 pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> ProgramResult {
     let (&op, data) = ix.split_first().ok_or(BAD)?;
     match op {
+        op::STAKER_BOND..=op::STAKER_SLASH => staking::process(id, accounts, op, data),
         op::OPEN..=op::RUN_CLOSE | op::WIND_OUT..=op::ESCAPE_CONSENT | op::DEPOSIT_CLOSE | op::POST..=op::READ => bridge::process(id, accounts, op, data),
         op::CHECK_OPEN..=op::CHECK_SETTLE => semvm::process(id, accounts, op, data),
         op::CLAIMS_OPEN..=op::CLAIMS_PROGRAM | op::CLAIMS_ADMITTED | op::CLAIMS_NUMBER | op::CLAIMS_STUCK | op::CLAIMS_OPENED | op::CLAIMS_PROVED => claims::process(id, accounts, op, data),

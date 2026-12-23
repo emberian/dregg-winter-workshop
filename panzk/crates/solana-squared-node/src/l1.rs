@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use dsig_solana_wire::bridge_vault::{self as vault, Handoff, Header, Preconf, cert_message};
+use dsig_solana_wire::samasika::{self, Block, Preconf, Staker, Tip};
+use dsig_solana_wire::bridge_vault::{self as vault, Handoff, Header, cert_message};
 use dsig_solana_wire::keccak::{HostKeccak256, Keccak256Oracle as _};
 use dsig_solana_wire::ledger_run::{self, RUN_SEED};
 use dsig_solana_wire::semvm::{machine, settle};
@@ -46,8 +47,6 @@ pub struct L1VaultSnapshot {
     pub slot: u64,
     pub vault_lamports: u64,
     pub rent_exempt_minimum: u64,
-    pub seated: bool,
-    pub operator: Address,
     pub roster: BridgeHandoffWire,
     pub state: Vec<u8>, // 50-byte Digest
     pub last_batch: [u8; 32],
@@ -58,12 +57,21 @@ pub struct L1VaultSnapshot {
     pub inbox: u64,
     pub inbox_chain: [u8; 32],
     pub lease_slots: u64,
-    pub deadline: u64,
-    pub late: bool,
+    /// The slot of L1 in which the ledger's slot 0 begins, and how many of L1's slots one of the ledger's has.
+    pub genesis: u64,
+    pub slot_len: u64,
+    /// The chain's tip, and its least window density as L1 worked it out.
+    pub tip_hex: String,
+    pub density: u32,
     pub min_bond: u64,
+    /// All that is staked, and the root of the table of it.
+    pub staked: u64,
+    pub table_root: [u8; 32],
+    /// The manifest's operator as a staker: in the table, on its way out, and until when.
     pub bonded: u64,
     pub unbonding: u64,
     pub release_slot: u64,
+    pub convicted: bool,
     pub wind_slots: u64,
     pub last_settled_slot: u64,
     pub frozen: bool,
@@ -138,18 +146,53 @@ impl L1VaultSnapshot {
         self.kept().contains(&p.seq) && self.settled[(p.seq - self.kept().start) as usize] != p.digest
     }
 
+    /// The chain's tip.
+    pub fn tip(&self) -> Result<Tip, String> {
+        crate::config::decode_hex_exact("tip_hex", &self.tip_hex).map(|b| Tip::from_bytes(&b))
+    }
+
+    /// The ledger's slot at the slot `now` of L1; none before its genesis.
+    pub fn slot_at(&self, now: u64) -> Option<u64> {
+        samasika::slot_at(self.genesis, self.slot_len, now)
+    }
+
     pub fn state_digest(&self) -> Result<Digest, String> {
         self.state.as_slice().try_into().map_err(|_| "vault state is not 50 bytes".into())
     }
 
-    pub fn place(&self, vault_address: [u8; 32]) -> Result<Place, String> {
+    /// Where the next batch settles, whose blocks end in `tip`.
+    pub fn place(&self, vault_address: [u8; 32], tip: Tip) -> Result<Place, String> {
         let epoch = self.roster.to_handoff()?.epoch;
         Ok(Place {
             instance: vault_address,
             epoch,
             seq: self.seq,
             inbox_chain: self.inbox_chain,
+            tip,
         })
+    }
+}
+
+/// What convicts a staker: its own signatures.
+#[derive(Clone, Debug)]
+pub enum Evidence {
+    /// Two blocks for one slot.
+    TwoBlocks([(Block, [u8; 64]); 2]),
+    /// Two promises that cannot both be kept.
+    Equivocation([(Preconf, [u8; 64]); 2]),
+    /// One promise, where L1 settled another batch.
+    Broken((Preconf, [u8; 64])),
+}
+
+impl Evidence {
+    /// The signed bytes, each with its signature.
+    fn signed(&self) -> Vec<(Vec<u8>, [u8; 64])> {
+        let promise = |(p, s): &(Preconf, [u8; 64])| (p.to_bytes().to_vec(), *s);
+        match self {
+            Evidence::TwoBlocks(said) => said.iter().map(|(b, s)| (b.to_bytes().to_vec(), *s)).collect(),
+            Evidence::Equivocation(said) => said.iter().map(promise).collect(),
+            Evidence::Broken(said) => vec![promise(said)],
+        }
     }
 }
 
@@ -160,13 +203,11 @@ pub enum L1Action {
     SettleBatch {
         header: Header,
         cert: Certificate,
-        as_operator: bool,
     },
     /// Trustless L1 proof check (`seal_vk` if needed + `CHECK_OPEN`/`WRITE`/`CRANK`/`FLOWS`/`SETTLE`) + `SETTLE`.
     SettleTrustlessProof {
         header: Header,
         cert: Certificate,
-        as_operator: bool,
         vk_words: Vec<u64>,
         /// The rows of the circuits the key runs over.
         book_words: Vec<u64>,
@@ -179,7 +220,6 @@ pub enum L1Action {
     SettleLastProof {
         header: Header,
         cert: Certificate,
-        as_operator: bool,
         proof: LastProof,
         deposits: Vec<Crossing>,
         exits: Vec<Crossing>,
@@ -188,7 +228,6 @@ pub enum L1Action {
     SettleLedgerRun {
         header: Header,
         cert: Certificate,
-        as_operator: bool,
         /// `Ledger::l1_opening` of the ledger the batch starts from.
         opening: Vec<u8>,
         /// `Batch::l1_items` with [`RUN_PAIRS`] pairs of a signature to an item.
@@ -214,16 +253,11 @@ pub enum L1Action {
     FetchToken {
         account: Address,
     },
-    /// Slash an equivocating operator on two conflicting signed `Preconf` promises (`SLASH_EQUIVOCATION`).
-    SlashEquivocation {
-        evidence: [(Preconf, [u8; 64]); 2],
+    /// Take a staker's bond for what it signed (`STAKER_SLASH`).
+    Slash {
+        staker: Address,
+        evidence: Evidence,
     },
-    /// Slash an operator on one signed `Preconf` promise, where L1 settled another batch (`SLASH_EQUIVOCATION`).
-    SlashBrokenPreconf {
-        evidence: (Preconf, [u8; 64]),
-    },
-    /// Slash an operator whose lease on the next batch lapsed (`SLASH_LEASE`).
-    SlashLease,
     /// Freeze a vault whose committee has gone silent past `V_LEASE_SLOTS + V_WIND_SLOTS` (`WIND_OUT`).
     WindOut,
     /// Land an account out of the last settled state of a frozen vault, as it last was there (`crossing::ESCAPE`). All of it is in what
@@ -544,10 +578,12 @@ pub struct VaultClient<R> {
     mint: Pubkey,
     bond_account: Pubkey,
     operator_tokens: Pubkey,
+    /// The staker whose stake a snapshot tells of.
+    staker: Address,
     finder_tokens: Pubkey,
     /// Pays for transactions and signs the ones anybody may send.
     payer: Option<Arc<Keypair>>,
-    /// Signs what only the bonded operator may.
+    /// Signs what only a staker may of its own stake.
     operator: Option<Arc<Keypair>>,
     /// Keys of proofs sealed by the payer, by digest. Held while one is written, so that it is written once.
     keys: Mutex<BTreeMap<[u8; 32], Pubkey>>,
@@ -566,6 +602,7 @@ impl<R: L1Rpc> VaultClient<R> {
             mint: Pubkey::new_from_array(manifest.dregg_mint()?),
             bond_account: Pubkey::new_from_array(manifest.bond_account()?),
             operator_tokens: Pubkey::new_from_array(manifest.operator_tokens()?),
+            staker: manifest.operator_pubkey()?,
             finder_tokens: Pubkey::new_from_array(manifest.finder_tokens()?),
             payer,
             operator,
@@ -597,8 +634,67 @@ impl<R: L1Rpc> VaultClient<R> {
         self.pda(&[seed, &self.vault_address, &n.to_le_bytes()])
     }
 
-    fn conviction(&self, operator: &Address) -> Pubkey {
-        self.pda(&[vault::CONVICTED_SEED, &self.vault_address, operator])
+    fn staker_address(&self, staker: &Address) -> Pubkey {
+        self.pda(&[samasika::STAKER_SEED, &self.vault_address, staker])
+    }
+
+    /// The accounts of the table of stakes above a place.
+    fn pages(&self, place: u32) -> [AccountMeta; samasika::PAGES] {
+        std::array::from_fn(|l| rw(self.pda(&[samasika::PAGE_SEED, &self.vault_address, &[l as u8], &samasika::page_of(place, l).to_le_bytes()])))
+    }
+
+    /// What the vault has of a staker.
+    pub fn staker(&self, staker: &Address) -> Result<Option<Staker>, String> {
+        let of = |a: L1Account| Staker::from_bytes(&a.data).filter(|_| a.owner == self.program_id).ok_or("an account that is no staker's");
+        self.account(&self.staker_address(staker))?.map(of).transpose().map_err(str::to_owned)
+    }
+
+    /// Stake `amount` more of the client's `$DREGG` under its key, for wins drawn with `vrf`. Another staker may take the place a new one asked for: then it asks again.
+    pub fn stake(&self, amount: u64, vrf: &[u64; 4]) -> Result<u64, String> {
+        let key = self.operator()?;
+        let me = key.pubkey().to_bytes();
+        let data = [&[vault::STAKER_BOND][..], &amount.to_le_bytes(), &ledger_run::bytes(vrf)].concat();
+        let place = || -> Result<u32, String> {
+            match self.staker(&me)? {
+                Some(s) => Ok(s.place),
+                None => samasika::next_place(&self.vault_data()?).ok_or_else(|| "the table of stakes is full".into()),
+            }
+        };
+        let mut at = place()?;
+        loop {
+            let tokens = self.operator_tokens;
+            let mut accounts = vec![signer(key), rw(self.vault()), rw(self.staker_address(&me)), rw(tokens), ro(tokens), rw(self.bond_account), ro(TOKEN), ro(SYSTEM)];
+            accounts.extend(self.pages(at));
+            match self.send(&[self.ix(accounts, data.clone())], &[key], CALL_UNITS) {
+                Ok(units) => return Ok(units),
+                Err(e) => {
+                    let now = place()?;
+                    if now == at {
+                        return Err(e);
+                    }
+                    at = now;
+                }
+            }
+        }
+    }
+
+    /// Take `amount` of the client's stake out of the table.
+    pub fn unstake(&self, amount: u64) -> Result<u64, String> {
+        let key = self.operator()?;
+        let me = key.pubkey().to_bytes();
+        let s = self.staker(&me)?.ok_or("no stake")?;
+        let mut accounts = vec![signer(key), rw(self.vault()), rw(self.staker_address(&me))];
+        accounts.extend(self.pages(s.place));
+        self.send(&[self.ix(accounts, [&[vault::STAKER_UNBOND][..], &amount.to_le_bytes()].concat())], &[key], CALL_UNITS)
+    }
+
+    /// Have a staker paid back what waited out its window: anybody may.
+    pub fn release_stake(&self, staker: &Address) -> Result<u64, String> {
+        let s = self.staker(staker)?.ok_or("no stake")?;
+        let [leaves, ..] = self.pages(s.place);
+        let (who, to) = (Pubkey::new_from_array(*staker), Pubkey::new_from_array(s.payout));
+        let accounts = vec![rw(who), rw(self.vault()), rw(self.staker_address(staker)), rw(to), rw(self.bond_account), ro(TOKEN), leaves];
+        self.send(&[self.ix(accounts, vec![vault::STAKER_RELEASE])], &[self.payer()?], CALL_UNITS)
     }
 
     fn ix(&self, accounts: Vec<AccountMeta>, data: Vec<u8>) -> Instruction {
@@ -631,7 +727,7 @@ impl<R: L1Rpc> VaultClient<R> {
         Ok(a.data)
     }
 
-    /// Open the manifest's vault in its genesis state, seat the operator on its least bond, and let the accounts of the manifest's programs cross
+    /// Open the manifest's vault in its genesis state, stake the operator's least bond, and let the accounts of the manifest's programs cross
     /// where the committee vouches for the ledger. The token accounts and the programs are there already.
     pub fn open_and_bond(&self, manifest: &NetworkManifest, authority: &Keypair) -> Result<u64, String> {
         let namespace = manifest.namespace()?;
@@ -644,20 +740,17 @@ impl<R: L1Rpc> VaultClient<R> {
         }
         let (execution, genesis) = (execution_name(manifest)?, manifest.genesis_ledger()?.commitment());
         // The ledger is a step ledger, whoever vouches for it, so the vault can end without its committee.
-        // An entry of the queue may wait as long as the operator may take over a batch: then no batch settles without it.
+        // An entry of the queue may wait as long as a batch is waited for: then none settles without it. The ledger's clock is L1's, from now on.
         let numbers = [manifest.lease_slots, manifest.unbond_slots, manifest.min_bond, manifest.wind_slots].map(u64::to_le_bytes).concat();
-        let data = [&[vault::OPEN][..], &namespace, self.mint.as_ref(), &genesis, &manifest.handoff()?.body(), &numbers, &execution, &manifest.lease_slots.to_le_bytes(), &vault::Mempool::default().to_bytes()].concat();
+        let data = [&[vault::OPEN][..], &namespace, self.mint.as_ref(), &genesis, &manifest.handoff()?.body(), &numbers, &execution, &manifest.lease_slots.to_le_bytes(), &vault::Mempool::default().to_bytes(), &[0; 8], &manifest.slot_len.to_le_bytes()].concat();
         let accounts = vec![signer(authority), rw(self.vault()), ro(self.bond_account), ro(SYSTEM)];
         // Begun again after it was stopped, it goes on from what is there.
         let mut units = 0;
         if self.account(&self.vault())?.is_none_or(|a| a.owner != self.program_id) {
             units += self.send(&[self.ix(accounts, data)], &[authority], CALL_UNITS).map_err(|e| format!("opening the vault: {e}"))?;
         }
-        let data = [&[vault::BOND][..], &manifest.min_bond.to_le_bytes()].concat();
-        let convicted = self.conviction(&operator.pubkey().to_bytes());
-        let accounts = vec![signer(operator), rw(self.vault()), rw(self.operator_tokens), rw(self.bond_account), ro(TOKEN), ro(convicted)];
-        if self.vault_data()?[vault::V_SEATED] != 1 {
-            units += self.send(&[self.ix(accounts, data)], &[operator], CALL_UNITS).map_err(|e| format!("bonding the operator: {e}"))?;
+        if self.staker(&operator.pubkey().to_bytes())?.is_none() {
+            units += self.stake(manifest.min_bond, &manifest.operator_vrf()?).map_err(|e| format!("bonding the operator: {e}"))?;
         }
         if execution == [0; 32] {
             for p in &manifest.programs {
@@ -850,17 +943,12 @@ impl<R: L1Rpc> VaultClient<R> {
         self.send(&[self.ix(vec![signer(payer), rw(run)], data)], &[payer], HEAVY_UNITS)
     }
 
-    fn slash_promises(&self, said: &[(Preconf, [u8; 64])]) -> Result<u64, String> {
-        let payer = self.payer()?;
-        let operator: Address = bytes_at(&self.vault_data()?, vault::V_OPERATOR)?;
-        let signed: Vec<_> = said.iter().map(|(p, s)| (operator, *s, p.to_bytes().to_vec())).collect();
-        let mut accounts = self.slash_accounts();
-        accounts.extend([ro(SYSVAR_INSTRUCTIONS), signer(payer), rw(self.conviction(&operator)), ro(SYSTEM)]);
-        self.send(&[ed25519_ix(&signed)?, self.ix(accounts, vec![vault::SLASH_EQUIVOCATION, 0])], &[payer], CALL_UNITS)
-    }
-
-    fn slash_accounts(&self) -> Vec<AccountMeta> {
-        vec![rw(self.vault()), rw(self.bond_account), rw(self.mint), rw(self.finder_tokens), ro(TOKEN)]
+    fn slash(&self, staker: &Address, evidence: &Evidence) -> Result<u64, String> {
+        let s = self.staker(staker)?.ok_or("no stake to take")?;
+        let signed: Vec<_> = evidence.signed().into_iter().map(|(m, sig)| (*staker, sig, m)).collect();
+        let mut accounts = vec![rw(self.vault()), rw(self.staker_address(staker)), rw(self.bond_account), rw(self.mint), rw(self.finder_tokens), ro(TOKEN), ro(SYSVAR_INSTRUCTIONS)];
+        accounts.extend(self.pages(s.place));
+        self.send(&[ed25519_ix(&signed)?, self.ix(accounts, vec![vault::STAKER_SLASH, 0])], &[self.payer()?], CALL_UNITS)
     }
 }
 
@@ -884,19 +972,19 @@ fn signatures_of(cert: &Certificate, message: &[u8], quorum: usize) -> Result<In
 
 impl<R: L1Rpc> L1Adapter for VaultClient<R> {
     fn observe_vault(&self) -> Result<L1VaultSnapshot, String> {
-        let keys = [self.vault(), SYSVAR_CLOCK, self.mint, self.bond_account, self.finder_tokens];
+        let keys = [self.vault(), SYSVAR_CLOCK, self.mint, self.bond_account, self.finder_tokens, self.staker_address(&self.staker)];
         let mut read = self.rpc.accounts(&keys)?.into_iter();
         let mut next = || read.next().flatten();
-        let (vault_account, clock, mint, bond, finder) = (next(), next(), next(), next(), next());
+        let (vault_account, clock, mint, bond, finder, staker) = (next(), next(), next(), next(), next(), next());
         let vault_lamports = vault_account.as_ref().map_or(0, |a| a.lamports);
         let v = self.of_vault(vault_account)?;
         let slot = u64_at(&clock.ok_or("no clock on this L1")?.data, 0)?;
         let word = |at| u64_at(&v, at);
         let seq = word(vault::V_SEQ)?;
-        let (bonded, unbonding) = (word(vault::V_BONDED)?, word(vault::V_UNBONDING)?);
-        let held = u64_at(&bond.ok_or("no bond account on this L1")?.data, 64)?;
-        if held < bonded.saturating_add(unbonding) {
-            return Err(format!("the bond account holds {held} $DREGG and the vault counts {bonded} bonded and {unbonding} unbonding"));
+        let staker = staker.and_then(|a| Staker::from_bytes(&a.data).filter(|_| a.owner == self.program_id)).unwrap_or_default();
+        let (staked, held) = (samasika::table(&v), u64_at(&bond.ok_or("no bond account on this L1")?.data, 64)?);
+        if held < staked.total {
+            return Err(format!("the bond account holds {held} $DREGG and the vault counts {} staked", staked.total));
         }
         let frozen = v[vault::V_FROZEN] == 1;
         // The entries that are accounts, whose bytes are in their shells.
@@ -946,8 +1034,6 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
             slot,
             vault_lamports,
             rent_exempt_minimum: self.rpc.rent_exempt_minimum(vault::VAULT_SPACE)?,
-            seated: v[vault::V_SEATED] == 1,
-            operator: bytes_at(&v, vault::V_OPERATOR)?,
             roster: BridgeHandoffWire::from_handoff(&Handoff::from_body(self.vault_address, &bytes_at(&v, vault::V_COMMITTEE)?)),
             state: v[vault::V_STATE..vault::V_LAST_BATCH].to_vec(),
             last_batch: bytes_at(&v, vault::V_LAST_BATCH)?,
@@ -957,12 +1043,17 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
             inbox,
             inbox_chain: bytes_at(&v, vault::V_INBOX_CHAIN)?,
             lease_slots: word(vault::V_LEASE_SLOTS)?,
-            deadline: word(vault::V_DEADLINE)?,
-            late: v[vault::V_LATE] == 1,
+            genesis: word(vault::V_GENESIS)?,
+            slot_len: word(vault::V_SLOT_LEN)?,
+            tip_hex: hex::encode(samasika::tip(&v).to_bytes()),
+            density: samasika::density(&v),
             min_bond: word(vault::V_MIN_BOND)?,
-            bonded,
-            unbonding,
-            release_slot: word(vault::V_RELEASE_SLOT)?,
+            staked: staked.total,
+            table_root: ledger_run::bytes(&staked.root),
+            bonded: staker.bonded,
+            unbonding: staker.unbonding,
+            release_slot: staker.release,
+            convicted: staker.convicted,
             wind_slots: word(vault::V_WIND_SLOTS)?,
             last_settled_slot: word(vault::V_SETTLED)?,
             frozen,
@@ -998,16 +1089,16 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
 
     fn execute_action(&self, action: &L1Action) -> Result<u64, String> {
         match action {
-            L1Action::SettleBatch { header, cert, as_operator } => self.settle(header, cert, *as_operator, Work::Vouched),
-            L1Action::SettleTrustlessProof { header, cert, as_operator, vk_words, book_words, proof_words, deposits, exits } => {
-                self.settle(header, cert, *as_operator, Work::Check(Check { vk_words, book_words, proof_words, flows: [deposits, exits] }))
+            L1Action::SettleBatch { header, cert } => self.settle(header, cert, Work::Vouched),
+            L1Action::SettleTrustlessProof { header, cert, vk_words, book_words, proof_words, deposits, exits } => {
+                self.settle(header, cert, Work::Check(Check { vk_words, book_words, proof_words, flows: [deposits, exits] }))
             }
             #[cfg(feature = "last-proof")]
-            L1Action::SettleLastProof { header, cert, as_operator, proof, deposits, exits } => {
-                self.settle(header, cert, *as_operator, Work::Last(settling::LastCheck { proof, flows: [deposits, exits] }))
+            L1Action::SettleLastProof { header, cert, proof, deposits, exits } => {
+                self.settle(header, cert, Work::Last(settling::LastCheck { proof, flows: [deposits, exits] }))
             }
-            L1Action::SettleLedgerRun { header, cert, as_operator, opening, items } => {
-                self.settle(header, cert, *as_operator, Work::Run(Steps { opening, packed: pack_items(items) }))
+            L1Action::SettleLedgerRun { header, cert, opening, items } => {
+                self.settle(header, cert, Work::Run(Steps { opening, packed: pack_items(items) }))
             }
             L1Action::ClaimExit { header, exits, index } => {
                 let payer = self.payer()?;
@@ -1032,9 +1123,7 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
             L1Action::LandAccount { header, exits, index, owner, data } => self.land(header, exits, *index, owner, data),
             L1Action::LandEscaped { account, escape_data, owner, data } => self.land_escaped(account, escape_data, owner, data),
             L1Action::FetchToken { account } => self.fetch_token(account),
-            L1Action::SlashEquivocation { evidence } => self.slash_promises(evidence),
-            L1Action::SlashBrokenPreconf { evidence } => self.slash_promises(std::slice::from_ref(evidence)),
-            L1Action::SlashLease => self.send(&[self.ix(self.slash_accounts(), vec![vault::SLASH_LEASE])], &[self.payer()?], CALL_UNITS),
+            L1Action::Slash { staker, evidence } => self.slash(staker, evidence),
             L1Action::WindOut => self.send(&[self.ix(vec![rw(self.vault())], vec![vault::WIND_OUT])], &[self.payer()?], CALL_UNITS),
             L1Action::ReclaimDeposit { index, recipient } => {
                 let record = self.record(vault::DEPOSIT_SEED, *index);

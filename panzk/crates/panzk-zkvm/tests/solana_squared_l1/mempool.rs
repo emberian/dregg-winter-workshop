@@ -168,6 +168,7 @@ impl Net {
             inbox_chain: self.l.svm.get_account(&self.l.record(l1::DEPOSIT_SEED, inbox - 1)).unwrap().data[l1::D_CHAIN..l1::D_SUM].try_into().unwrap(),
             exits_root: exit_tree(&place, exits).0,
             exits_total: exits.iter().map(|e| e.amount).sum(),
+            tip: self.l.next_tip(),
         }
     }
 

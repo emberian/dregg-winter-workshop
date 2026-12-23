@@ -53,7 +53,8 @@ Measured on persvati while other work ran on it (`measure` profile, 2026-12-22).
 | L1 settles a batch on three signatures; pays an exit | 4,936 units (15,482 for one that takes a deposit in); 3,464 to 9,464 units |
 | L1 checks a batch's proof itself (3 actions, Common128) | 94 calls, 106 M units, at most 1,346,515 a call; 322 KB of proof |
 | A light client's check of one account: treasury; Solana account | 1.7 to 2.1 ms, 33,656 B of samples and 1,128 B of path; 0.9 to 1.5 ms, 17,672 B and 167 B |
-| L1 slashes: equivocation; lapsed lease | 9,169 units; 2,828 units |
+| L1 slashes: two blocks for a slot; a broken promise; a false strip | 133,426 units; 131,708; 143,816 (LiteSVM; twenty levels of the table are hashed again) |
+| A stake; one that leaves the table; its release | 138,690 units; 136,224; 7,981 |
 
 ## 2. `self-upgrade`: a treasury that replaces its own key
 
@@ -124,9 +125,9 @@ Digests are four 64-bit words, of the Keccak permutation at 12 rounds (`HashSpon
 (`step::claims::Claim`): a leg under a key it does not read, a key's consent to its successor, a floor, or the evidence of what
 Solana programs wrote. A `ClaimBundle` has one proof for each. None can be left out, since the digests would differ.
 
-**The header** the committee signs and L1 settles (`bridge_vault::Header`, 372 bytes): the instance (32), epoch (8), number (8),
+**The header** the committee signs and L1 settles (`bridge_vault::Header`, 410 bytes): the instance (32), epoch (8), number (8),
 state before and after (50 each), the published data's **144-byte ZODA commitment**, how many deposits are taken (8) and their
-chain (32), the exits' Merkle root (32) and total (8). The claims' digest is not in the header: it is in the batch's proof.
+chain (32), the exits' Merkle root (32) and total (8), and the chain's tip after the batch (38: length, slot, and the blocks in each of the last eleven sub-windows). The claims' digest is not in the header: it is in the batch's proof.
 
 **The published data** of a step ledger's batch is its run's advice (`Batch::published`). A committee member runs it again before it
 signs, so the header cannot commit to something else. Who holds the data has every record the batch touched.
@@ -151,7 +152,7 @@ One shape goes both ways (`ledger_run::Crossing`, Lean `Crossing`): lamports, fo
 * **In time.** A vault has a window (`V_WINDOW`). No batch settles that leaves behind an entry older than that. So an entry made in slot `t` is taken in, or can
   be had back, from slot `t + window + lease + wind` on, whatever the operator and the committee do (`taken_or_returned`).
 * **Once.** An exit has one bit in its batch's record. A call that its program refuses has not happened, and waits. Whoever sends `INVOKE` pays for its compute.
-* **Who is calling.** The vault signs no call itself, because it owns the operator's bond. A program that has never heard of the ledger sees an ordinary signature
+* **Who is calling.** The vault signs no call itself, because it owns the stakers' bonds. A program that has never heard of the ledger sees an ordinary signature
   of an address that only that account below can have used. One that wants more asks to be told: the batch, the exit's number, the lamports and the
   account follow the instruction's data (`bridge_vault::ORIGIN`).
 * **Reading.** `READ` takes a path under the settled root and returns, as return data, the record of an account or the salt of a message that ran (`read_true`,
@@ -245,7 +246,7 @@ A vault opened with `Mempool { entries: true, .. }` takes entries of its queue a
 (`Mempool.settled_is_replay`, `readers_agree`). `solana_squared::mempool` is a party that reads Solana's history and has the ledger.
 
 * **What L1 compares.** A proof says how many actions its batch has. An entry is one, and a call that ran is two. `CHECK_FLOWS` adds up what the entries come to, and a batch
-  with anything else in it has more (`MempoolBook.acts_at_least`, `entries_alone`). It settles on that proof, for whoever brings it: no certificate, no seat, no published data.
+  with anything else in it has more (`MempoolBook.acts_at_least`, `entries_alone`). It settles on that proof, for whoever brings it: no certificate, no staker, no published data.
 * **Nothing is given back that stays.** `BOUNCE` leaves a claim: in the state with this root, this message does not run, or this account cannot be let in (`stuckOf`).
   `claim_run::stuck` establishes it by carrying the message out until it stops. This holds in every vault, not in this kind alone.
 * **Sealed entries** (`SEAL` 84, `RESOLVE` 85). The entry shows who signs it, its lamports, a commitment and an envelope. The vault names `n` key holders, `t` of whom open it together. A
@@ -292,11 +293,22 @@ table of `2^25` bits that `small` needs for four (`docs/notes/proof-size.md`).
 | Role | Holds | Does | Can do wrong, and what then |
 |---|---|---|---|
 | **User** | A Solana key, or any verifier key: hashes (`step::Keys`), Ed25519, a circuit, a quorum of ML-DSA-65 devices, a treasury's, a gate's | Deposits on L1 (`DEPOSIT`), signs or proves legs, claims exits (`CLAIM`) | Nothing about its own state mints anything: the kernel balances every action |
-| **Sequencer** (operator) | The lease on the next batch, and a `$DREGG` bond (`BOND`, `UNBOND`, `RELEASE`) | Orders actions, proves the batch, publishes its data, settles | Two promises of one number, one promise where L1 settled another batch, or a lapsed lease: the whole bond goes, 90% burnt and 10% to the finder. It can leave a user out of a batch |
+| **Sequencer** (a staker) | A `$DREGG` stake of its own on L1 (`STAKER_BOND`, `STAKER_UNBOND`, `STAKER_RELEASE`), beside any number of others | Orders actions, proves the batch, publishes its data | What it signed, and nothing else: two blocks for one slot, two promises for one slot or number, one promise where L1 settled another batch, or a strip that is not the header's. Its whole stake goes, 90% burnt and 10% to the finder, and no other's. To be away costs it nothing. It can leave a user out of a batch |
+| **Settler** (anybody) | The batch with its certificate, or its proof | `SETTLE` | L1 refuses what the certificate or the proof is not of, and a tip that no blocks lead to |
 | **Committee** `(t, N)` | A roster on L1 (`Handoff`); quorum by the two-thirds rule | Checks batch, claims and data; signs the header; signs the next roster (`HANDOFF`), and none while a batch it locked is not settled: the next roster would not know the lock, and could break the operator's promise of it | A dishonest quorum can settle a false batch in a vault of the first kind (section 6) and can withhold data in any |
-| **Watchtower** (anybody) | Signed promises it has seen | `SLASH_EQUIVOCATION`, `SLASH_LEASE`; `WIND_OUT` when the committee is dead | Evidence that convicts nobody is refused by L1 |
+| **Watchtower** (anybody) | Signed promises it has seen | `STAKER_SLASH`; `WIND_OUT` when the committee is dead | Evidence that convicts nobody is refused by L1 |
 | **Light client** | One roster it trusts | Follows hand-offs, checks a certificate, samples 144 bytes' worth of data, opens one account | It takes the batch's execution from the committee |
 | **Child instance** | An account of its parent, whose commitment is the child's state | Settles its batch in a leg: one proof, or its actions run again | It takes no more than its port, whatever it proves |
+
+**Stakes.** Each staker has an account of its own at `[SSQSTAKE, vault, staker]` (`samasika::Staker`): the key its wins of a slot are drawn with, the token account it is paid
+back to, what is in the table and what is on its way out. No instruction reads another staker's, so none can hold up another: anybody stakes the least or more at any time, and
+whoever asks has a staker paid back whose window is over (`STAKER_RELEASE`), to the account the staker named. The table is the Merkle tree of the active stakes, twenty levels
+deep, under the compression that the ledger's circuits have; its leaf is `H(vrf key, [stake, 0, 0, 0])`. L1 keeps the root and the total as they were when each of the last four epochs
+began, and epoch `e` is drawn with those of `e - 1`. So a stake that leaves the table is at risk until the end of the next epoch and then for the vault's window.
+
+**Time on L1.** A batch names the tip its blocks end in. L1 takes a later slot than the vault's and none that its own clock has not come to, checks the counts of the last eleven sub-windows
+against the ones it had, and works out the least window density itself; the batch does not say it. A batch whose blocks lie in more sub-windows than are counted settles in parts. A block that lost
+its slot to another winner's convicts nobody: only a promise, which is made after the committee's lock, says that a batch will settle.
 
 **What a promise is worth.** The vault keeps the digests of the last 256 batches it settled (`bridge_vault::HISTORY`). One promise with the operator's
 signature is enough to take the bond if L1 settled another batch at its number, until 256 more have settled. An honest operator promises only the header of a
@@ -313,8 +325,7 @@ members. It never gives ether back without a record, so it waits for as long as 
 
 **Pay for settling.** An exit addressed to the 32 bytes `SSQ exit to whoever settled this` (`bridge_vault::SETTLER`) is paid to the key that carried
 the check, or the run, beside which its batch settled. Who signs `SETTLE` or `CLAIM` changes nothing about that; where a quorum alone settles, it is
-the signer of `SETTLE`. So a batch the committee certified with such an exit pays whoever brings it to L1, also after the operator's
-lease has lapsed. Anybody can pay for it with a transfer that leaves the ledger (`TransferOrExit`) for those 32 bytes. No node makes this exit by itself, and
+the signer of `SETTLE`. So a batch the committee certified with such an exit pays whoever brings it to L1. Anybody can pay for it with a transfer that leaves the ledger (`TransferOrExit`) for those 32 bytes. No node makes this exit by itself, and
 the fees the kernel collects cannot be drawn to fund it.
 
 ## 6. The two kinds of vault
@@ -349,8 +360,8 @@ target/release/solana-squared localnet down --dir /tmp/ssq
 |---|---|---|
 | `sequencer` | The operator's key, and the faucet's | Takes actions, proposes each batch to the committee, promises its header, hands out proving jobs, publishes and settles |
 | `committee` | One member's Ed25519 key and the seed of its votes and ticket keys | Votes twice on a batch, releases the keys of its tickets, makes the header again from what was locked, checks the proofs, signs; serves the published data |
-| `prover` | A key that pays for L1 transactions | Asks the sequencer for a batch and proves it. When the operator's lease is over, settles what the committee certified |
-| `watchtower` | The same, for the finder | Keeps the promises it is shown in its log, compares them with each other and with what L1 settled, and sends again what L1 did not get; sends `SLASH_EQUIVOCATION`, `SLASH_LEASE`, `WIND_OUT` |
+| `prover` | A key that pays for L1 transactions | Asks the sequencer for a batch and proves it. When L1 has waited long for a batch, settles what the committee certified |
+| `watchtower` | The same, for the finder | Keeps the promises it is shown in its log, compares them with each other and with what L1 settled, and sends again what L1 did not get; sends `STAKER_SLASH`, `WIND_OUT` |
 | `light-client` | Nothing | Follows certified headers and answers wallets |
 
 **A batch.** The committee locks it by two votes of a quorum before anybody can read its sealed orders. The lock opens them. The batch is then a
@@ -410,7 +421,7 @@ host gets its own nodes' keys and no others. There is no container and no orches
 | `chaos_netsim` | The nodes' state machines, the ones the programs run, in one process under a simulated network that loses, delays and reorders messages, splits, and kills nodes |
 | `multi_node_e2e` | Ten processes over sockets with the L1 program. Transfers, a sealed order, trades with the pool in the open and shielded, a private child's batch, a treasury's upgrade, exits paid on L1, an operator that promises twice and loses its bond. In a second network the committee and the sequencer stop for good, the watchtower winds the vault out, and it is left with its rent. In a third a counter leaves Solana, is counted on by messages, and comes home to its program. In a fourth the committee stops with one counter below and one in the queue, and both come home |
 
-**What it does not do.** One sequencer has the seat, and the network does not choose another: when it is gone, provers settle what was certified and
+**What it does not do.** L1 has a stake for each of many producers, and this network runs one sequencer and does not choose another: when it is gone, provers settle what was certified and
 nothing new is sequenced. Rosters do not change by themselves (`HANDOFF` is an L1 action that no role sends). A vault that asks for a run
 or a proof of each batch does not settle one with claims from this network. **`ESCAPE` pays accounts of a key or of L1's own.** The lamports
 of a public pool and of shielded notes have no holder it knows, and the fees that the ledger collected are nobody's: they stay in a vault that is wound out. `keygen`
@@ -430,8 +441,11 @@ gives a vault that names its step ledger neither pool nor notes, and a committee
 | `SemVmHiddenSolanaSquared.solanaSquared_hiding_proof_settles`, `hiding_settles_with_claims` | From the hiding proof's checks to the kernel, but for a stated share of the coins | `sem_vm`'s verifier |
 | `FractalSolanaSquared.fractal_settlement_sound` | Settlement through a tree of instances | `Verifier::check_instance`, `check_step` |
 | `FractalSolanaSquared.zoda_header_is_da_and_pcs`, `handoff_chain_from_anchor_unique` | The 144 bytes serve as availability and as a commitment; one chain of rosters from an anchor | `batch.rs`, `operator.rs`, `step/settle.rs` |
-| `FractalSolanaSquared.broken_promise_is_convicted`, `History.at_settled`, `BlindSequencing.honest_operator_breaks_no_promise` | One promise convicts the operator that settled another batch, while the vault has its digest; the promise of a locked batch is always kept | `bridge.rs` `slash`, `bridge_vault::settled_digest` |
-| `FractalSolanaSquared.honest_sequencer_never_slashed`, `lease_lapse_opens_proving`, `capacity_law_on_burn` | The judge convicts an honest operator only by a forgery; after the deadline anybody proves; value at risk against the bond | `operator.rs`, `bridge.rs` |
+| `FractalSolanaSquared.broken_promise_is_convicted`, `History.at_settled`, `BlindSequencing.honest_operator_breaks_no_promise` | One promise convicts the operator that settled another batch, while the vault has its digest; the promise of a locked batch is always kept | `staking.rs` `slash`, `bridge_vault::settled_digest` |
+| `FractalSolanaSquared.honest_staker_convicted_only_by_forgery`, `capacity_law_on_burn` | The judge convicts an honest staker only by a forgery; value at risk against the bond | `operator.rs`, `staking.rs` |
+| `Samasika/Slashing.offline_or_ddosed_staker_never_slashed`, `others_do_not_matter`, `released_by_anyone`, `slash_takes_its_own`, `covered` | In every run of the vault: a staker that is away has all it put in; no staker waits for another; a conviction takes one staker's stake; the vault has what it owes to all | `staking.rs`, `solana_squared_e2e` `staking::` |
+| `Samasika/Slashing.slashable_while_drawn`, `Tables.table_at_start` | A stake is at risk while an epoch is drawn with it and for the window after; the vault has the table of each of the last epochs | `samasika::released_after`, `table_at` |
+| `Samasika/Checkpoint.span_exact`, `one_block_settles`, `span_goes_on` | The least window density that L1 works out is the whole chain's; a batch of one block settles after any gap; what settles is longer and later | `samasika::Tip::span` |
 | `SolanaSquaredBook/L1Claims.corrupt_committee_cannot_settle_unverified_claim`, `WindOut.windout_solvent`, `no_permanent_lock_under_dead_committee` | In a vault that names a step ledger: no quorum settles a claim L1 has not established; a frozen vault has the lamports of everybody, and each move that pays them out needs neither the committee nor the operator | `claim_run.rs`, `wind_out.rs`, `bridge.rs` |
 | `WindOut.who_could_move_it_can_leave`, `unread_key_never_moves`, `frozen_treasury_keeps_its_floor`, `treasury_has_a_next_update` | Whoever could take lamports out of an account by a leg on L1 can take as many out of the frozen vault; an account under a key nobody can show anything of moved in neither; a treasury is paid by updates no larger than its floor lets one be, and has a next one from every count | `wind_out.rs`, `bridge.rs` |
 | `WindOut.every_vk_account_can_escape_frozen_vault`, `proved_exit_keeps_the_floor`, `only_lamports_are_owed` | An account under any key goes on out of a frozen vault by proofs under that key, leg after leg, and each is one its floor allows. The vault holds lamports alone, so what else an account's port has is of the ledger's own mints | `wind_out.rs` `Escape::leaves`, for keys that are a `SemVm` book's (`claim_run::book_vk`). A wallet, a pool or a child ledger whose key is of another kind has no such book yet |
