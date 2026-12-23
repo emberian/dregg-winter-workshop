@@ -22,10 +22,10 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
 
 /// The key of a `SemVm` proof is whatever its digest says: whoever trusts a check has pinned that, and a check under any key writes
 /// nothing outside itself ([`crate::semvm::machine`]). So is a program that a step ledger's transactions run ([`crate::claim_run`]):
-/// its digest is in the ledger's name. The words of either start at a multiple of eight in the account.
+/// its digest is in the ledger's name. And so are the rows of the circuits that keys run over: a key has their digest. The words of each start at a multiple of eight in the account.
 fn admitted(payload: &[u8]) -> Result<bool, ProgramError> {
     let magic = payload.get(4..12).map(|m| rd_u64(m, 0));
-    if matches!(magic, Some(crate::semvm::machine::KEY_MAGIC | crate::claim_run::PROGRAM_MAGIC)) && payload[..4] == [0xFF; 4] && payload.len() % 8 == 4 {
+    if matches!(magic, Some(crate::semvm::machine::KEY_MAGIC | crate::semvm::machine::BOOK_MAGIC | crate::claim_run::PROGRAM_MAGIC)) && payload[..4] == [0xFF; 4] && payload.len() % 8 == 4 {
         Ok(true)
     } else {
         Err(ProgramError::Custom(ERR_INVALID_VK))

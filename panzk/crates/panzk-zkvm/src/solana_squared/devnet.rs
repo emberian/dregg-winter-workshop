@@ -351,7 +351,7 @@ impl Devnet {
 
     // --- A batch's proof on L1 ---
 
-    /// Seal the key `words`: its account, and the transactions that took.
+    /// Seal the key, or the rows of circuits, `words`: its account, and the transactions that took.
     pub fn seal(&mut self, words: &[u64]) -> Result<(Address, usize), String> {
         let payload = sealed(words);
         let (payer, salt) = (AccountMeta::new(self.payer.pubkey(), true), H.keccak256(&payload));
@@ -366,9 +366,9 @@ impl Devnet {
         Ok((account.to_bytes(), payload.len().div_ceil(CHUNK) + 2))
     }
 
-    /// Write `proof` and check it under the sealed key `words` at `account`, call by call. The account of the finished check.
-    pub fn check(&mut self, words: &[u64], account: &Address, proof: &[u64]) -> Result<(Address, Spent), String> {
-        let key = Pubkey::new_from_array(*account);
+    /// Write `proof` and check it under the sealed key `words` at `account`, whose circuits' rows are sealed at `book`, call by call. The account of the finished check.
+    pub fn check(&mut self, words: &[u64], account: &Address, book: &Address, proof: &[u64]) -> Result<(Address, Spent), String> {
+        let (key, book) = (Pubkey::new_from_array(*account), Pubkey::new_from_array(*book));
         let new = Keypair::new_from_array([50; 32]);
         let space = 8 * (machine::state_words(words).ok_or("not a key")? + proof.len());
         let lamports = self.svm.minimum_balance_for_rent_exemption(space);
@@ -395,7 +395,7 @@ impl Devnet {
                 ix(vec![payer.clone(), rw(check)], data)
             });
             let data = [&[l1::CHECK_CRANK][..], &CRANK.to_le_bytes(), &(there as u32).to_le_bytes()].concat();
-            let crank = ix(vec![payer.clone(), ro(key), rw(check)], data);
+            let crank = ix(vec![payer.clone(), ro(key), ro(book), rw(check)], data);
             spent.add(self.send(&write.into_iter().chain([crank]).collect::<Vec<_>>(), false, CRANK)?);
         }
     }

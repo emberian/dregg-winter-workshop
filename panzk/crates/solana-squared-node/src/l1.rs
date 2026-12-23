@@ -138,6 +138,8 @@ pub enum L1Action {
         cert: Certificate,
         as_operator: bool,
         vk_words: Vec<u64>,
+        /// The rows of the circuits the key runs over.
+        book_words: Vec<u64>,
         proof_words: Vec<u64>,
         deposits: Vec<(Root, u64)>,
         exits: Vec<(Root, u64)>,
@@ -566,7 +568,7 @@ impl<R: L1Rpc> VaultClient<R> {
         self.send(&[signatures, self.ix(accounts, data)], &[by], CALL_UNITS)
     }
 
-    /// The account of the sealed key `vk_words`, written and frozen unless it is there. A key half written by a client that stopped is
+    /// The account of the sealed key, or rows of circuits, `vk_words`, written and frozen unless it is there. A key half written by a client that stopped is
     /// written to its end.
     fn seal_key(&self, vk_words: &[u64]) -> Result<Pubkey, String> {
         let payer = self.payer()?;
@@ -612,7 +614,7 @@ impl<R: L1Rpc> VaultClient<R> {
 
     /// Write the proof and check it, call by call, then tell what its batch took in and paid.
     fn run_check(
-        &self, check: Pubkey, vk: Pubkey, vk_words: &[u64], proof_words: &[u64], deposits: &[(Root, u64)], exits: &[(Root, u64)],
+        &self, check: Pubkey, [vk, book]: [Pubkey; 2], vk_words: &[u64], proof_words: &[u64], deposits: &[(Root, u64)], exits: &[(Root, u64)],
     ) -> Result<u64, String> {
         let payer = self.payer()?;
         let bytes = machine::bytes(proof_words);
@@ -636,7 +638,7 @@ impl<R: L1Rpc> VaultClient<R> {
                 self.ix(vec![signer(payer), rw(check)], data)
             });
             let data = [&[vault::CHECK_CRANK][..], &CRANK_UNITS.to_le_bytes(), &(there as u32).to_le_bytes()].concat();
-            let crank = self.ix(vec![signer(payer), ro(vk), rw(check)], data);
+            let crank = self.ix(vec![signer(payer), ro(vk), ro(book), rw(check)], data);
             units += self.send(&write.into_iter().chain([crank]).collect::<Vec<_>>(), &[payer], CRANK_UNITS)?;
         }
         let accounts = vec![signer(payer), ro(self.vault()), rw(check)];
@@ -808,11 +810,11 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
             L1Action::SettleBatch { header, cert, as_operator, check_account } => {
                 self.settle(header, cert, *as_operator, check_account.map(Pubkey::new_from_array))
             }
-            L1Action::SettleTrustlessProof { header, cert, as_operator, vk_words, proof_words, deposits, exits } => {
-                let vk = self.seal_key(vk_words)?;
+            L1Action::SettleTrustlessProof { header, cert, as_operator, vk_words, book_words, proof_words, deposits, exits } => {
+                let (vk, book) = (self.seal_key(vk_words)?, self.seal_key(book_words)?);
                 let (check, opened) = self.open_check(vk, vk_words, proof_words)?;
                 let settled = self
-                    .run_check(check, vk, vk_words, proof_words, deposits, exits)
+                    .run_check(check, [vk, book], vk_words, proof_words, deposits, exits)
                     .and_then(|n| Ok(n + self.settle(header, cert, *as_operator, Some(check))?));
                 // As for a run: the rent comes back either way.
                 let closed = self.close(vault::CHECK_CLOSE, check).unwrap_or(0);

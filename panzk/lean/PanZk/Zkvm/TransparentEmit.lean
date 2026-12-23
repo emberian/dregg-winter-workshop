@@ -226,6 +226,8 @@ structure Step (F : ChallengeField) where
   first : Nat
   last : Nat
   prog : List (VOp F)
+  /-- The structured operations of `prog`, in the order they end. -/
+  marks : List Mark := []
 
 /-- `acc` with the step's program less its origin (`relProg`) added, named
 after the step, unless `acc` holds that program already. -/
@@ -389,7 +391,7 @@ def buildSteps (F : ChallengeField) (dir : String) (free : Nat → Bool := fun _
     throw (IO.userError s!"header ends at {repr st.cur}, the first run starts at {repr first.cur}")
   unless st.calls == allCalls.take first.ncalls do
     throw (IO.userError "the header's duplex calls are not the native verifier's")
-  let mut steps : List (Step F) := [⟨1, "header", 0, st.cur.apos, st.prog⟩]
+  let mut steps : List (Step F) := [⟨1, "header", 0, st.cur.apos, st.prog, []⟩]
   -- Each step's pinned words, in the order of `steps`, and the constant export coordinates the
   -- runs pass unread.
   let mut pins : List (List (Nat × BitVec 64)) := [st.pins.reverse]
@@ -426,7 +428,7 @@ def buildSteps (F : ChallengeField) (dir : String) (free : Nat → Bool := fun _
       -- `closing` exports its claim last: `committedVars` coordinates, then the value.
       let some C := TransparentClosing.parse ps | throw (IO.userError s!"runs.txt: closing rejects {ps}")
       closing := some (st.epos - exportWords F * (C.committedVars + 1), C.committedVars, C)
-    steps := steps ++ [⟨selector, start.name, start.cur.apos, next.cur.apos, st.prog⟩]
+    steps := steps ++ [⟨selector, start.name, start.cur.apos, next.cur.apos, st.prog, st.marks.reverse⟩]
     pins := pins ++ [st.pins.reverse]
     consts := consts ++ st.consts.reverse
   let some (claimOff, cv, C) := closing | throw (IO.userError "runs.txt: no closing step; the opening needs its claim")
@@ -455,7 +457,7 @@ def buildSteps (F : ChallengeField) (dir : String) (free : Nat → Bool := fun _
   steps := withPins
   if let some lo := (shared.map (·.1)).min? then
     let hi := (shared.map (·.1)).foldl max lo
-    steps := steps ++ [⟨pinsSelector, "pins", lo, hi + 1, shared.map fun (o, w) => .word 0 o w⟩]
+    steps := steps ++ [⟨pinsSelector, "pins", lo, hi + 1, shared.map fun (o, w) => .word 0 o w, []⟩]
   -- A selector names one step: `arg1 = k` runs exactly the steps with selector `k`, the replay
   -- chain or the opening.
   let sels := steps.map (·.selector) ++ [replaySelector, openingSelector]

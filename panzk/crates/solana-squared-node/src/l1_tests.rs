@@ -8,7 +8,7 @@ use dsig_binfield::BinExt192;
 use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::solana_squared::batch::publish;
 use panzk_zkvm::solana_squared::solana_key;
-use panzk_zkvm::solana_squared::step::l1::{Opening1, ROOMS, room_dir};
+use panzk_zkvm::solana_squared::step::l1::{Opening1, Programs, ROOMS};
 use panzk_zkvm::solana_squared::step::{self, Auth, Batch, Ledger, Moves, StepLeg, Transaction, tx_of};
 
 use super::*;
@@ -379,8 +379,7 @@ fn a_step_ledgers_vault_runs_its_batch_and_winds_out_over_http() {
 /// L1 checks a proof of the batch under the key its vault names, and settles by it.
 #[test]
 fn a_vault_that_checks_proofs_settles_by_one() {
-    let artifacts = workshop().join("panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1").join(room_dir::<BinExt192>("small")).join("verifier.vops");
-    let programs = std::fs::read(&artifacts).unwrap_or_else(|e| panic!("{}: {e} (scripts/emit-all panzk/solana-squared-l1)", artifacts.display()));
+    let programs = Programs::read::<BinExt192>(&workshop().join("panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1"), "small").unwrap();
     let counts = ROOMS[0].1.counts().unwrap();
     let exits = [Exit { recipient: [0xE1; 32], amount: 1_000_000 }];
     // The key names the vault, so the proof is made before there is one.
@@ -402,6 +401,7 @@ fn a_vault_that_checks_proofs_settles_by_one() {
         cert: n.certify(h, &[0, 1, 2]),
         as_operator: true,
         vk_words: vk_words.clone(),
+        book_words: programs.book.clone(),
         proof_words: proof_words.to_vec(),
         deposits: vec![(root_of(&A), 20_000_000)],
         exits: vec![(root_of(&exits[0].recipient), 1_000_000)],

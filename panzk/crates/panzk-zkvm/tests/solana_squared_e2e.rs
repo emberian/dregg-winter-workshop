@@ -1947,7 +1947,7 @@ use dsig_solana_wire::wire;
 use dsig_binfield::BinTarget;
 use dsig_binfield::BinExt192;
 use panzk_zkvm::sem_vm::{ChainOpening, SemField};
-use panzk_zkvm::solana_squared::step::l1::{L1Proof, Opening1, ROOMS, room_dir};
+use panzk_zkvm::solana_squared::step::l1::{L1Proof, Opening1, Programs as RoomPrograms, ROOMS, room_dir};
 
 /// What a call that checks spends, by its count; what its transaction may use, by the validator's.
 const CRANK: u32 = 1_350_000;
@@ -1957,10 +1957,11 @@ const CHUNK: usize = 3_600;
 /// Deposits or exits told in one call.
 const FLOWS: usize = 40;
 
-/// A key on L1, and what it cost to put there.
+/// A key on L1, with the rows of circuits it names, and what it cost to put the key there.
 struct L1Key {
     words: Vec<u64>,
     account: Pubkey,
+    book: Pubkey,
     digest: [u8; 32],
     uploads: usize,
 }
@@ -1994,17 +1995,19 @@ fn refused_by<T>(r: Result<T, String>, e: Unchecked) -> bool {
     r.is_err_and(|r| r.starts_with("InstructionError(") && r.ends_with(&format!(", Custom({}))", e as u32)))
 }
 
-/// Where the shape and the programs of the room `name` over `E` are.
-fn room_at<E: SemField>(name: &str) -> std::path::PathBuf {
-    let dir = std::env::var_os("SSQ_L1_DIR").map_or_else(|| root().join("panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1"), Into::into);
-    dir.join(room_dir::<E>(name))
+/// Where the rooms' shapes and programs are.
+fn rooms_at() -> std::path::PathBuf {
+    std::env::var_os("SSQ_L1_DIR").map_or_else(|| root().join("panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1"), Into::into)
 }
 
-/// The counts of the room `name` and Lean's programs for its proofs over `E`.
-fn room<E: SemField>(name: &str) -> (panzk_zkvm::sem_vm::SemTileCounts, Vec<u8>) {
-    let room = ROOMS.iter().find(|r| r.0 == name).unwrap().1;
-    let path = room_at::<E>(name).join("verifier.vops");
-    (room.counts().unwrap(), std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e} (scripts/emit-all panzk/solana-squared-l1)", path.display())))
+/// What the keys of the room `name` over `E` are made of.
+fn room_programs<E: SemField>(name: &str) -> RoomPrograms {
+    RoomPrograms::read::<E>(&rooms_at(), name).unwrap()
+}
+
+/// The counts of the room `name`, and what the keys of its proofs over `E` are made of.
+fn room<E: SemField>(name: &str) -> (panzk_zkvm::sem_vm::SemTileCounts, RoomPrograms) {
+    (ROOMS.iter().find(|r| r.0 == name).unwrap().1.counts().unwrap(), room_programs::<E>(name))
 }
 
 /// One bit of a word changed, and the grinding done again: a proof whose transcript a verifier follows up to what the word says.
@@ -2012,15 +2015,15 @@ fn changed(key: &[u64], proof: &[u64], at: usize) -> Vec<u64> {
     let mut w = proof.to_vec();
     w[at] ^= 1 << 9;
     // The transcript up to the turn that absorbs the nonce, its last word.
-    let n = key[key_word::TURNS + 1] as usize;
-    let turns = &key[key[key_word::TURNS] as usize..][..2 * n];
+    let runs = &key[key[key_word::TURNS] as usize..][..key[key_word::TURNS + 1] as usize];
+    let turns: Vec<[usize; 2]> = runs.iter().flat_map(|t| vec![[*t as u16 as usize, (t >> 16) as u16 as usize]; (t >> 32) as usize]).collect();
+    let n = turns.len();
     let (mut chain, mut consumed, mut from) = ([0u8; 64], 0u8, 0);
     let close = |chain: &[u8; 64], op: u8, consumed: u8, words: &[u64]| -> [u8; 64] {
         let half = |limb: u8| H.keccak256_slices(&[&[limb, op, consumed, b'D', b'R', b'G', b'F', b'1'], chain, machine::bytes(words)]);
         [half(4), half(5)].concat().try_into().unwrap()
     };
-    for (i, t) in turns.chunks_exact(2).enumerate() {
-        let (absorb, draw) = (t[0] as usize, t[1] as usize);
+    for (i, [absorb, draw]) in turns.into_iter().enumerate() {
         if i + 1 == n {
             let nonce = from + absorb - 1;
             assert_eq!(nonce + 1, key[key_word::ABSORBED] as usize);
@@ -2041,16 +2044,26 @@ fn changed(key: &[u64], proof: &[u64], at: usize) -> Vec<u64> {
 }
 
 impl L1 {
-    /// Seal the key of `proof`'s room.
-    fn seal<E: SemField>(&mut self, proof: &L1Proof<E>, programs: &[u8]) -> L1Key {
-        self.seal_words(proof.key(programs).unwrap())
+    /// Seal the key of `proof`'s room, and the rows it names unless they are there.
+    fn seal<E: SemField>(&mut self, proof: &L1Proof<E>, programs: &RoomPrograms) -> L1Key {
+        self.seal_key(proof.key(programs).unwrap(), &programs.book)
     }
 
-    /// Seal a key.
-    fn seal_words(&mut self, words: Vec<u64>) -> L1Key {
-        let payload = [&[0xFF; 4][..], machine::bytes(&words)].concat();
+    fn seal_key(&mut self, words: Vec<u64>, book: &[u64]) -> L1Key {
+        let book = self.seal_words(book).0;
+        let (account, digest, uploads) = self.seal_words(&words);
+        L1Key { words, account, book, digest, uploads }
+    }
+
+    /// Seal words: their account, their digest and the transactions that took.
+    fn seal_words(&mut self, words: &[u64]) -> (Pubkey, [u8; 32], usize) {
+        let payload = [&[0xFF; 4][..], machine::bytes(words)].concat();
         let (payer, salt) = (self.payer.pubkey(), H.keccak256(&payload));
         let account = Pubkey::find_program_address(&[wire::VK_SEED, payer.as_ref(), &salt], &PROGRAM).0;
+        let uploads = payload.len().div_ceil(CHUNK) + 2;
+        if self.svm.get_account(&account).is_some_and(|a| a.data.len() > payload.len()) {
+            return (account, salt, uploads);
+        }
         let of = |l: &L1, accounts, data| l.ix(accounts, data);
         let signer = AccountMeta::new(payer, true);
         let data = [&[wire::OP_INIT_VK][..], &salt, &(payload.len() as u32).to_le_bytes()].concat();
@@ -2063,7 +2076,7 @@ impl L1 {
         let freeze = of(self, vec![signer, rw(account)], vec![wire::OP_FREEZE_VK]);
         // It hashes the whole payload.
         self.send_in(&[freeze], false, 1_400_000).unwrap();
-        L1Key { digest: H.keccak256(&payload), uploads: payload.len().div_ceil(CHUNK) + 2, words, account }
+        (account, salt, uploads)
     }
 
     /// Make the account of a check of `proof`.
@@ -2099,7 +2112,7 @@ impl L1 {
 
     /// Write the next `more` of a check's proof and go on with it, `there` of the proof's words being written.
     fn crank(&mut self, key: &L1Key, check: Pubkey, more: Option<(usize, &[u8])>, there: usize) -> TransactionResult {
-        let accounts = vec![AccountMeta::new(self.payer.pubkey(), true), ro(key.account), rw(check)];
+        let accounts = vec![AccountMeta::new(self.payer.pubkey(), true), ro(key.account), ro(key.book), rw(check)];
         let data = [&[l1::CHECK_CRANK][..], &CRANK.to_le_bytes(), &(there as u32).to_le_bytes()].concat();
         let write = more.map(|(at, bytes)| self.write(check, at, bytes));
         let all: Vec<_> = write.into_iter().chain([self.ix(accounts, data)]).collect();
@@ -2119,7 +2132,7 @@ impl L1 {
         while self.phase(check) != machine::DONE {
             let d = self.svm.get_account(&check).unwrap().data;
             let head: Vec<u64> = d[..8 * machine::c::LEN].chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().unwrap())).collect();
-            let part = if machine::weighing(&head) { 1 } else if head[machine::c::PHASE] <= machine::PROGRAM { 0 } else { 2 };
+            let part = if machine::weighing(&key.words, &head) { 1 } else if head[machine::c::PHASE] <= machine::PROGRAM { 0 } else { 2 };
             let more = rest.next();
             let there = more.map_or(proof.len(), |(at, c)| (at + c.len()) / 8);
             let before = spent.units;
@@ -2460,7 +2473,7 @@ fn refuses_a_changed_proof_and_a_false_header<E: SemField>(opening: Opening1) {
     let key = l.seal(&proof, &programs);
 
     // Where each part of the transcript starts, from the shape the key's programs are of: its header is of other words.
-    let cursors = std::fs::read_to_string(room_at::<E>("small").join("cursors.txt")).unwrap();
+    let cursors = std::fs::read_to_string(rooms_at().join(room_dir::<E>("small")).join("cursors.txt")).unwrap();
     let starts: Vec<(&str, usize)> = cursors.lines().filter(|l| !l.starts_with('#')).map(|l| (l.split(' ').next().unwrap(), l.split(' ').nth(1).unwrap().parse().unwrap())).collect();
     let header = key.words[key_word::HEADER] as usize;
     let part = |name: &str, more: usize| header + starts.iter().find(|s| s.0 == name).unwrap().1 - starts[0].1 + more;
@@ -2504,7 +2517,7 @@ fn refuses_a_changed_proof_and_a_false_header<E: SemField>(opening: Opening1) {
     let last = machine::bytes(&words)[8 * absorbed - 1];
     let write = l.write(check, 8 * absorbed - 1, &[last]);
     l.send(&[write], false).unwrap();
-    let other = l.ix(vec![AccountMeta::new(l.operator.pubkey(), true), ro(key.account), rw(check)], [&[l1::CHECK_CRANK][..], &CRANK.to_le_bytes(), &(words.len() as u32).to_le_bytes()].concat());
+    let other = l.ix(vec![AccountMeta::new(l.operator.pubkey(), true), ro(key.account), ro(key.book), rw(check)], [&[l1::CHECK_CRANK][..], &CRANK.to_le_bytes(), &(words.len() as u32).to_le_bytes()].concat());
     assert!(l.send_in(&[other], true, CRANK_LIMIT).is_err());
     let all = [0, 1, 2, 3];
     let above = |to: Address, amount| Exit { recipient: to, amount };
@@ -2573,14 +2586,14 @@ fn refuses_a_changed_proof_and_a_false_header<E: SemField>(opening: Opening1) {
 fn priced_key(limbs: usize, ops: &[u16], absorbed: usize, draws: usize, scalars: &[u64]) -> Vec<u64> {
     use dsig_solana_wire::semvm::key;
     let mut k = vec![0u64; key_word::LEN];
-    (k[key_word::MAGIC], k[key_word::LIMBS], k[key_word::ABSORBED], k[key_word::DRAWS], k[key_word::REGS]) = (machine::KEY_MAGIC, limbs as u64, absorbed as u64 + 1, draws as u64, 100);
+    (k[key_word::MAGIC], k[key_word::LIMBS], k[key_word::ABSORBED], k[key_word::DRAWS], k[key_word::REGS]) = (machine::KEY_MAGIC, limbs as u64, absorbed as u64 + 1, draws as u64, 3_000);
     let mut table = |at: usize, words: Vec<u64>| {
         k[at] = k.len() as u64;
         k.extend(words);
     };
     let ops: Vec<u16> = ops.iter().copied().chain([machine::op::WORD as u16, absorbed as u16, 0, 0, 0, 0, machine::op::END as u16]).collect();
     table(key_word::OPS, ops.chunks(4).map(|c| c.iter().rev().fold(0, |w, u| w << 16 | *u as u64)).collect());
-    table(key_word::TURNS, vec![absorbed as u64, draws as u64, 1, 0]);
+    table(key_word::TURNS, key::packed(&[[absorbed as u64, draws as u64], [1, 0]]));
     table(key_word::SCALARS, scalars.iter().map(|x| key::scalar(*x)).collect());
     let (x, y) = key::ring_tables(limbs);
     table(key_word::FROB_X, x);
@@ -2597,13 +2610,28 @@ fn the_prices_of_a_check_cover_what_l1_counts() {
     let mut l = L1::open_with(&[0; 50], [0; 32]);
     l.svm.airdrop(&l.payer.pubkey(), 1_000_000_000_000).unwrap();
     let mut salt = 100;
+    // Constants of a region's rows, and terms of 512 words, each through three shifts, each in three places.
+    let place = |i: u16| i.wrapping_mul(7) % 1_500;
+    let constants: Vec<u16> = (0..64).flat_map(|i| [0x5a5a, 0xffff, 0x1234, i, 4, place(i), place(i + 1), place(i + 2), place(i + 3)]).collect();
+    let terms: Vec<u16> = (0..512).flat_map(|w| [w, 3, 9].into_iter().chain((0..3).flat_map(move |s| [s | 3 << 8, place(w + s), place(w + s + 9), place(w + s + 20)]))).collect();
+    let ends = [0, constants.len() as u64, (constants.len() + terms.len()) as u64];
+    let units = [constants, terms].concat();
+    let book: Vec<u64> = [machine::BOOK_MAGIC, 2].into_iter().chain(ends).chain(units.chunks(4).map(|c| c.iter().rev().fold(0, |w, u| w << 16 | *u as u64))).collect();
     for limbs in [3usize, 5] {
         let d = limbs as u16;
-        // Registers 0..8 are drawn values; a value read is the next of the absorbed.
-        let drawn: Vec<u16> = (0..8).flat_map(|i| [op::DRAWN as u16, i, d * i]).collect();
+        // Registers 0..12 are drawn values; a value read is the next of the absorbed.
+        let drawn: Vec<u16> = (0..12).flat_map(|i| [op::DRAWN as u16 | 1 << 8, i, d * i]).collect();
         // The variables of the larger rooms' tables, and of the largest.
         let (n, most) = (22u16, 28u16);
-        let work: [(&str, Vec<u16>, usize); 7] = [
+        // The table of ten of them, then a region's places.
+        let (table, places) = ([op::TABLE as u16 | 10 << 8, 100, 1 << 10, 0], [op::PLACES as u16, 1_200, 500, 100, 10, 11]);
+        let work: [(&str, Vec<u16>, usize); 13] = [
+            ("two tables of ten variables", [table, table].concat(), 0),
+            ("a table and the weights of 1,500 places", [&table[..], &places].concat(), 0),
+            ("96 rounds of degree 2", (0..8).flat_map(|i| [op::ROUNDS as u16 | 2 << 8, 100, 12, 0, i * 24 * d, 0, 0]).collect(), 192 * limbs),
+            ("48 rounds of degree 6", (0..4).flat_map(|i| [op::ROUNDS as u16 | 6 << 8, 100, 12, 0, i * 72 * d, 0, 0]).collect(), 288 * limbs),
+            ("96 rounds of two messages", (0..8).flat_map(|i| [op::QUADS as u16, 100, 12, 0, i * 24 * d, 0]).collect(), 192 * limbs),
+            ("the rows of a region", [&table[..], &places, &[op::CONSTANTS as u16, 50, 0, 1_200, 100, op::ROWS as u16, 51, 1, 1_200, 100, 0]].concat(), 0),
             ("1,500 products", (0..1500).flat_map(|i| [op::MUL as u16, 8 + i % 8, i % 8, (i + 3) % 8]).collect(), 0),
             ("1,500 products added", (0..1500).flat_map(|i| [op::MUL_ADD as u16, 8 + i % 8, i % 8, (i + 1) % 8, (i + 3) % 8]).collect(), 0),
             (
@@ -2617,13 +2645,15 @@ fn the_prices_of_a_check_cover_what_l1_counts() {
                     .collect(),
                 0,
             ),
-            ("3,000 values read", (0..3000).flat_map(|i| [op::ABSORBED as u16, 8 + i % 8, d * i]).collect(), 3000 * limbs),
+            ("3,000 values read", (0..3000).flat_map(|i| [op::ABSORBED as u16 | 1 << 8, 8 + i % 8, d * i]).collect(), 3000 * limbs),
             ("the ring switch's weight at 22 variables", [op::FROB as u16 | n << 8, 40, 0].into_iter().chain((0..2 * n).map(|i| 1 + i % 7)).collect(), 0),
             ("the ring switch's weight at 28 variables", [op::FROB as u16 | most << 8, 40, 0].into_iter().chain((0..2 * most).map(|i| 1 + i % 7)).collect(), 0),
             ("the ring switch's sum", vec![op::RING as u16, 40, 0, 0], 64 * limbs),
         ];
+        let scalars: Vec<u64> = (1..24u64).map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15)).collect();
         for (what, ops, absorbed) in work {
-            let key = priced_key(limbs, &[drawn.clone(), ops].concat(), absorbed, 8 * limbs, &[0x1234_5678_9abc_def1, 3]);
+            let mut key = priced_key(limbs, &[drawn.clone(), ops].concat(), absorbed, 12 * limbs, &scalars);
+            key[key_word::BOOK..key_word::BOOK + 4].copy_from_slice(&dsig_solana_wire::semvm::key::digest(&book));
             let proof: Vec<u64> = (0..absorbed as u64 + 1).map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x5555).collect();
             // By the machine's prices.
             let states = machine::state_words(&key).unwrap();
@@ -2632,7 +2662,7 @@ fn the_prices_of_a_check_cover_what_l1_counts() {
             account[states..].copy_from_slice(&proof);
             let mut priced = Vec::new();
             loop {
-                let (done, left) = machine::spend(&H, &key, &mut account, CRANK as u64, absorbed as u64).unwrap();
+                let (done, left) = machine::spend(&H, &key, &book, &mut account, CRANK as u64, absorbed as u64).unwrap();
                 assert!(!done);
                 if left == CRANK as u64 - machine::price::CALL {
                     break;
@@ -2640,7 +2670,7 @@ fn the_prices_of_a_check_cover_what_l1_counts() {
                 priced.push(CRANK as u64 - left);
             }
             // By the validator's count.
-            let sealed = l.seal_words(key);
+            let sealed = l.seal_key(key, &book);
             salt += 1;
             let (check, _) = l.upload(&sealed, &proof, salt);
             l.put(check, &proof[..absorbed.max(1)]);
@@ -2678,9 +2708,9 @@ impl L1 {
     fn seal_programs(&mut self, chain: &Chain) -> (Vec<Pubkey>, Vec<Pubkey>, Spent) {
         let (mut sealed, mut records, mut spent) = (Vec::new(), Vec::new(), Spent::default());
         for w in l1_claims::programs(chain) {
-            let k = self.seal_words(w);
-            let record = Pubkey::find_program_address(&[claimed::RECORD_SEED, &k.digest], &PROGRAM).0;
-            let accounts = vec![AccountMeta::new(self.payer.pubkey(), true), ro(k.account), rw(record), ro(Pubkey::default())];
+            let (account, digest, _) = self.seal_words(&w);
+            let record = Pubkey::find_program_address(&[claimed::RECORD_SEED, &digest], &PROGRAM).0;
+            let accounts = vec![AccountMeta::new(self.payer.pubkey(), true), ro(account), rw(record), ro(Pubkey::default())];
             loop {
                 let ix = self.ix(accounts.clone(), [&[l1::CLAIMS_PROGRAM][..], &1_200_000u32.to_le_bytes()].concat());
                 spent.add(self.send_in(&[ix], false, 1_400_000)).unwrap();
@@ -2688,7 +2718,7 @@ impl L1 {
                     break;
                 }
             }
-            (sealed.push(k.account), records.push(record));
+            (sealed.push(account), records.push(record));
         }
         (sealed, records, spent)
     }

@@ -221,6 +221,13 @@ theorem Spec.of_run {α : Type} {s : St F} {m m' : VM F α} {c : Prop} {Q : α �
     (h' : Spec S s m' c Q) : Spec S s m c Q := by
   unfold Spec at *; rw [h]; exact h'
 
+/-- **A structured operation is its steps**: marked, a computation checks and computes what it did, whatever is known of its end
+state from the program there. -/
+theorem marked_spec {α : Type} {s : St F} {m : VM F α} {c : Prop} {Q : α → St F → Prop} (kind : Kind) (params args : List Nat)
+    (outs : α → List V) (h : Spec S s m c Q) (hQ : ∀ a s' ms, Q a s' → Q a { s' with marks := ms }) :
+    Spec S s (marked kind params args outs m) c Q :=
+  ⟨⟨h.1.inv, h.1.mono, h.1.frame, h.1.ok⟩, hQ _ _ _ h.2⟩
+
 /-- **A `for` loop.** If every iteration from a state satisfying the invariant
 at its index checks `C i`, yields, and re-establishes the invariant, the loop
 checks every `C i` and ends in the invariant at the list's length. -/

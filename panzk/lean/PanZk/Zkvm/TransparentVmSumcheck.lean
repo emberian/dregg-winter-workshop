@@ -96,14 +96,14 @@ def roundCh (S : Streams) (b i : Nat) : F.E := extAt S 1 (17 * (b + i))
 /-- **`verifyQuadRounds`.** From a position with `a` absorbed words and `b`
 drawn-from calls, `vars` degree-two rounds on a claim register holding `x`
 check nothing and return the challenges and the reduced claim. -/
-theorem verifyQuadRounds_spec [OneBlock F] {s : St F} (h : Inv S s) {claim : V} {x : F.E} (hc : Holds S s claim x)
+theorem quadRoundsSteps_spec [OneBlock F] {s : St F} (h : Inv S s) {claim : V} {x : F.E} (hc : Holds S s claim x)
     (vars : Nat) :
-    Spec S s (verifyQuadRounds claim vars) True (fun r s' =>
+    Spec S s (quadRoundsSteps claim vars) True (fun r s' =>
       HoldsL S s' r.1 ((List.range vars).map (roundCh S s.cur.sblocks)) ∧
       Holds S s' r.2 (quadClaim S s.cur.apos s.cur.sblocks x vars) ∧
       s'.cur.apos = s.cur.apos + 2 * F.words * vars ∧ s'.cur.sblocks = s.cur.sblocks + vars ∧
       (0 < vars → s'.cur.squeezing = true) ∧ (vars = 0 → s'.cur = s.cur) ∧ s'.epos = s.epos) := by
-  unfold verifyQuadRounds
+  unfold quadRoundsSteps
   refine Spec.bindT ((Spec.forIn _ (List.range vars) (fun i g s' =>
       Holds S s' g.1 (quadClaim S s.cur.apos s.cur.sblocks x i) ∧
       HoldsL S s' g.2 ((List.range i).map (roundCh S s.cur.sblocks)) ∧
@@ -151,6 +151,15 @@ theorem verifyQuadRounds_spec [OneBlock F] {s : St F} (h : Inv S s) {claim : V} 
       rw [← hb, ← hb2, ← hb3]; exact hr8
     · rw [hcur, ha4, ha3, ha2, ha, Nat.mul_succ]; omega
     · rw [hcur, hb4, hb3, hb2, hb]; omega
+
+theorem verifyQuadRounds_spec [OneBlock F] {s : St F} (h : Inv S s) {claim : V} {x : F.E} (hc : Holds S s claim x)
+    (vars : Nat) :
+    Spec S s (verifyQuadRounds claim vars) True (fun r s' =>
+      HoldsL S s' r.1 ((List.range vars).map (roundCh S s.cur.sblocks)) ∧
+      Holds S s' r.2 (quadClaim S s.cur.apos s.cur.sblocks x vars) ∧
+      s'.cur.apos = s.cur.apos + 2 * F.words * vars ∧ s'.cur.sblocks = s.cur.sblocks + vars ∧
+      (0 < vars → s'.cur.squeezing = true) ∧ (vars = 0 → s'.cur = s.cur) ∧ s'.epos = s.epos) :=
+  marked_spec _ _ _ _ (quadRoundsSteps_spec (h) hc vars) fun _ _ _ h => h
 
 /-- The messages of `n` degree-two rounds from absorbed word `a`. -/
 def quadMsgs (S : Streams) (a n : Nat) : List (F.E × F.E) :=
@@ -592,14 +601,14 @@ def rndClaim (S : Streams) (a b d : Nat) (x : F.E) : Nat → F.E
 /-- **`verifyRounds`.** From a position with `a` absorbed words and `b`
 drawn-from calls, `vars` rounds of degree `d ≥ 1` on a claim register holding
 `x` check nothing and return the challenges and the reduced claim. -/
-theorem verifyRounds_spec [OneBlock F] {s : St F} (h : TransparentVmSpec.Inv S s) {claim : V} {x : F.E}
+theorem roundsSteps_spec [OneBlock F] {s : St F} (h : TransparentVmSpec.Inv S s) {claim : V} {x : F.E}
     (hc : Holds S s claim x) (vars d : Nat) (hd : 0 < d) :
-    Spec S s (TransparentVm.verifyRounds claim vars d) True (fun r s' =>
+    Spec S s (TransparentVm.roundsSteps claim vars d) True (fun r s' =>
       HoldsL S s' r.1 ((List.range vars).map (roundCh S s.cur.sblocks)) ∧
       Holds S s' r.2 (rndClaim S s.cur.apos s.cur.sblocks d x vars) ∧
       s'.cur.apos = s.cur.apos + F.words * d * vars ∧ s'.cur.sblocks = s.cur.sblocks + vars ∧
       (0 < vars → s'.cur.squeezing = true) ∧ (vars = 0 → s'.cur = s.cur) ∧ s'.epos = s.epos) := by
-  unfold TransparentVm.verifyRounds
+  unfold TransparentVm.roundsSteps
   refine Spec.bindT ((Spec.forIn _ (List.range vars) (fun i g s' =>
       Holds S s' g.1 (rndClaim S s.cur.apos s.cur.sblocks d x i) ∧
       HoldsL S s' g.2 ((List.range i).map (roundCh S s.cur.sblocks)) ∧
@@ -634,6 +643,15 @@ theorem verifyRounds_spec [OneBlock F] {s : St F} (h : TransparentVmSpec.Inv S s
       rw [← hb, ← hb2]; exact hr.mono hE4
     · rw [hc4, ha3, ha2, ha, Nat.mul_succ]; omega
     · rw [hc4, hb3, hb2, hb]; omega
+
+theorem verifyRounds_spec [OneBlock F] {s : St F} (h : TransparentVmSpec.Inv S s) {claim : V} {x : F.E}
+    (hc : Holds S s claim x) (vars d : Nat) (hd : 0 < d) :
+    Spec S s (TransparentVm.verifyRounds claim vars d) True (fun r s' =>
+      HoldsL S s' r.1 ((List.range vars).map (roundCh S s.cur.sblocks)) ∧
+      Holds S s' r.2 (rndClaim S s.cur.apos s.cur.sblocks d x vars) ∧
+      s'.cur.apos = s.cur.apos + F.words * d * vars ∧ s'.cur.sblocks = s.cur.sblocks + vars ∧
+      (0 < vars → s'.cur.squeezing = true) ∧ (vars = 0 → s'.cur = s.cur) ∧ s'.epos = s.epos) :=
+  marked_spec _ _ _ _ (roundsSteps_spec h hc vars d hd) fun _ _ _ h => h
 
 theorem rounds_snoc (d : Nat) (ch : Nat → F.E) :
     ∀ (l : List (List F.E)) (pos : Nat) (claim : F.E) (m : List F.E),

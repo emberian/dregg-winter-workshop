@@ -44,8 +44,13 @@ def op (b : ByteArray) : VOp F → ByteArray
   | .zero x => u32 (u8 b 4) x
   | .word s off w => u64 (u32 (u8 (u8 b 5) s) off) w.toNat
 
+/-- A structured operation: its kind, its steps, its parameters, and the values it reads and leaves. -/
+def mark (b : ByteArray) (m : TransparentVm.Mark) : ByteArray :=
+  let list (b : ByteArray) (put : ByteArray → Nat → ByteArray) (l : List Nat) := l.foldl put (u32 b l.length)
+  list (list (list (u32 (u32 (u8 b m.kind) m.first) m.last) u64 m.params) u32 m.args) u32 m.outs
+
 /-- `verifier.vops` of proofs over `F`, from the shape of a batch over `F` in `dir`. The number of steps, and of each its
-first absorbed word, one past its last, and its operations; the header's step, which L1 has from the receiver, is not
+first absorbed word, one past its last, its operations and which of them are structured ones; the header's step, which L1 has from the receiver, is not
 among them. Then of each varying statement word its places in the header and in the wiring run, and the exports word its
 bits are from. -/
 def emit (F : ChallengeField) (dir : String) : IO Unit := do
@@ -55,6 +60,7 @@ def emit (F : ChallengeField) (dir : String) : IO Unit := do
   for s in steps do
     b := u32 (u32 (u32 b s.first) s.last) s.prog.length
     b := s.prog.foldl op b
+    b := s.marks.foldl mark (u32 b s.marks.length)
   b := u32 b places.wiring.length
   for ((i, w), j) in places.wiring.zipIdx do
     b := u32 (u32 (u32 b (places.header + i)) w) (bitsAt + TransparentVm.exportWords F * 64 * j)

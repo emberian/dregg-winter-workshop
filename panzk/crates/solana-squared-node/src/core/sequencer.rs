@@ -143,7 +143,7 @@ struct Sequenced {
     cert: Option<Certificate>,
     sent_ms: u64,
     /// Its proof for L1, where the vault asks for one: the job, and the action it makes.
-    l1_proof: Option<(Vec<u64>, Vec<u64>)>,
+    l1_proof: Option<(Vec<u64>, Vec<u64>, Vec<u64>)>,
     l1_ms: Option<u64>,
 }
 
@@ -879,9 +879,9 @@ impl Sequencer {
                 q.settled = Some(settled_wire_hex);
                 self.certify(seq, c)
             }
-            ProverOutput::L1TransparentSpan { first_seq, vk_words, proof_words, .. } => {
+            ProverOutput::L1TransparentSpan { first_seq, vk_words, book_words, proof_words, .. } => {
                 let Some(q) = self.behind.get_mut(&first_seq) else { return Ok(vec![]) };
-                (q.assigned, q.l1_proof, q.l1_ms) = (None, Some((vk_words, proof_words)), None);
+                (q.assigned, q.l1_proof, q.l1_ms) = (None, Some((vk_words, book_words, proof_words)), None);
                 self.push(c)
             }
             ProverOutput::PermissionlessSettledOnL1 { .. } => Ok(vec![]),
@@ -981,9 +981,9 @@ impl Sequencer {
                 L1Action::SettleLedgerRun { header, cert, as_operator: true, opening: q.opening.clone(), items }
             }
             L1ExecutionKind::L1ZkProof { .. } => {
-                let Some((vk_words, proof_words)) = q.l1_proof.clone() else { return Ok(out) };
+                let Some((vk_words, book_words, proof_words)) = q.l1_proof.clone() else { return Ok(out) };
                 let (deposits, exits) = (q.a.tape.deposits.clone(), q.a.tape.exits.clone());
-                L1Action::SettleTrustlessProof { header, cert, as_operator: true, vk_words, proof_words, deposits, exits }
+                L1Action::SettleTrustlessProof { header, cert, as_operator: true, vk_words, book_words, proof_words, deposits, exits }
             }
         };
         q.l1_ms = Some(c.now_ms);

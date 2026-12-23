@@ -40,7 +40,7 @@ use panzk_zkvm::solana_squared::blind_seq::{BlindBatch, Certificate as BlindCert
 use panzk_zkvm::solana_squared::operator::{Certificate, certified, signed_by};
 use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Hash, Offer};
 use panzk_zkvm::solana_squared::step::claims::ClaimBundle;
-use panzk_zkvm::solana_squared::step::l1::{Opening1, ROOMS, room_dir};
+use panzk_zkvm::solana_squared::step::l1::{Opening1, Programs, ROOMS};
 use panzk_zkvm::solana_squared::step::settle::{LightProof, Settled, light_verify};
 use panzk_zkvm::solana_squared::step::{Ledger, Root, prove_published_da_l1_in, wide};
 use panzk_zkvm::solana_squared::{Deposit, Digest, NATIVE, net};
@@ -649,11 +649,10 @@ fn room(name: &str) -> Result<SemTileCounts, String> {
 }
 
 /// Lean's programs for L1's check of a proof in the room `name` over `GF(2^192)`.
-fn room_programs(name: &str) -> Result<Vec<u8>, String> {
+fn room_programs(name: &str) -> Result<Programs, String> {
     let base = std::env::var_os("SSQ_L1_DIR")
         .map_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/../panzk-zkvm/artifacts/sem_vm/solana_squared_l1").into(), std::path::PathBuf::from);
-    let path = base.join(room_dir::<BinExt192>(name)).join("verifier.vops");
-    std::fs::read(&path).map_err(|e| format!("{}: {e} (scripts/emit-all panzk/solana-squared-l1)", path.display()))
+    Programs::read::<BinExt192>(&base, name)
 }
 
 fn l1_opening(profile: BinZkProfile) -> Opening1 {
@@ -711,6 +710,7 @@ pub fn execute_prover_job(job: &ProverJob, profile: BinZkProfile, prover_id: u32
                 first_seq: *first_seq,
                 last_seq: *last_seq,
                 vk_words: p.key(&programs).map_err(why)?,
+                book_words: programs.book,
                 proof_words: p.words().map_err(why)?,
                 post_root: tape.post,
                 deposits: tape.deposits,
@@ -727,6 +727,7 @@ pub fn execute_prover_job(job: &ProverJob, profile: BinZkProfile, prover_id: u32
                 first_seq: *seq,
                 last_seq: *seq,
                 vk_words: p.key(&programs).map_err(why)?,
+                book_words: programs.book,
                 proof_words: p.words().map_err(why)?,
                 post_root: p.statement.settled_root,
                 deposits: deposits.clone(),

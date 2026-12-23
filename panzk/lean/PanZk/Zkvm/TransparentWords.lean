@@ -1,5 +1,5 @@
 import PanZk.Zkvm.TransparentMults
-import PanZk.Zkvm.TransparentShift
+import PanZk.Zkvm.TransparentRows
 
 /-! # The word-gate coprocessor's transparent verifier
 
@@ -55,52 +55,49 @@ def rowsP (n : Nat) : Parse (List Row) :=
 
 /-! ## Public scalars -/
 
-/-- `word_ops::const_bit_sum`: `Σ_{bit j of c} eq(r_j, j)` from the `eq` table
-of `r_j`. -/
-def constBitSum (c : Nat) (eqRJ : List V) : VM F V :=
-  lin 0 ((List.range 64).filterMap fun j => if c.testBit j then some (eqRJ.getD j 0, 1) else none)
+/-- The terms of rows: a term's place is its side's `rows.length` and its row's index. -/
+def terms (rows : List Row) : List TransparentRows.Term :=
+  rows.zipIdx.flatMap fun (row, i) => (List.range 3).flatMap fun side =>
+    (row.sides.getD side []).map fun t => (t.word, t.op, side * rows.length + i)
 
-/-- `word_ops::compute_const_sum` on flat rows placed at `0`: the rows'
-constants at `(r_j, r_i)`, `Σ_i eq(r_i, i) (A_i + γ B_i + γ² C_i)(r_j)`, from the
-`eq` tables of `r_j` and `r_i` (`flat_scale` is one: the rows fill `r_i`). -/
-def constSum (rows : List Row) (eqRJ eqRI : List V) (gamma g2 : V) : VM F V := do
-  let constSide := fun (side : Nat) => do
-    let perRow ← rows.zipIdx.mapM fun (row, i) => do
-      let c := row.consts.getD side 0
-      if c == 0 then return none
-      return some (← mul (eqRI.getD i 0) (← constBitSum c eqRJ))
-    sum perRow.reduceOption
-  let cA ← constSide 0
-  let cB ← constSide 1
-  let cC ← constSide 2
-  lin 0 [(cA, 1), (← mul cB gamma, 1), (← mul cC g2, 1)]
+/-- The constants of rows that are not zero, each with its place. -/
+def constsOf (rows : List Row) : List (Nat × Nat) :=
+  rows.zipIdx.flatMap fun (row, i) => (List.range 3).filterMap fun side =>
+    let c := row.consts.getD side 0
+    if c == 0 then none else some (c, side * rows.length + i)
 
-/-- `word_ops::eval_step_weight` on flat rows placed at `0`: per row, side and
-term `eq(r_i, i) · eq(ρ_w, word) · Σ_dst eq(r_j, dst) eq(ρ_j, src_op(dst))`,
-the sides weighted `1, γ, γ²`, from the points `r_j` and `ρ_j` and the `eq` tables of `r_i` and
-`ρ_w`; one shift form per distinct shift (`TransparentShift.shift_spec`), over blocks the shifts share. -/
-def stepWeight (rows : List Row) (rJ rhoJ eqRI eqRhoW : List V) (gamma g2 : V) : VM F V := do
+/-- The weights of the places of flat rows placed at `0`, from the point `r_i` of their row variables: `eq(r_i, i)`, and `γ` and
+`γ²` times it (`flat_scale` is one: the rows fill `r_i`). -/
+def placeWeights (rows : List Row) (rI : List V) (gamma g2 : V) : VM F (List V) := do
+  let eqRI ← marked .table [] rI id (eqTable rI)
+  let eqRI := eqRI.take rows.length
+  marked .places [] (gamma :: g2 :: eqRI) id (TransparentRows.places eqRI gamma g2)
+
+/-- `word_ops::compute_const_sum` on flat rows: the rows' constants at `(r_j, r_i)`,
+`Σ_i eq(r_i, i) (A_i + γ B_i + γ² C_i)(r_j)`, from the `eq` table of `r_j` (`TransparentRows.constants_spec`). -/
+def constSum (rows : List Row) (eqRJ places : List V) : VM F V :=
+  let cs := TransparentRows.group (constsOf rows)
+  marked .constants (places.length :: TransparentRows.flat cs) (places ++ eqRJ) (fun v => [v])
+    (TransparentRows.constants (eqRJ.getD · 0) (places.getD · 0) cs)
+
+/-- `word_ops::eval_step_weight` on flat rows: per row, side and term
+`eq(r_i, i) · γ^side · eq(ρ_w, word) · Σ_dst eq(r_j, dst) eq(ρ_j, src_op(dst))` (`TransparentRows.weight_spec`), from the points
+`r_j` and `ρ_j` and the `eq` table of `ρ_w`; one shift form per distinct shift (`TransparentShift.shift_spec`), over blocks the
+shifts share. -/
+def stepWeight (rows : List Row) (rJ rhoJ eqRhoW places : List V) : VM F V := do
   let both ← (rJ.zip rhoJ).mapM fun (x, y) => mul x y
+  let ts := terms rows
   let mut known : TransparentShift.Known := []
   let mut shifts : List (Nat × V) := []
-  for row in rows do
-    for side in row.sides do
-      for t in side do
-        if (shifts.lookup t.op).isNone then
-          let (v, k) ← TransparentShift.shift (rJ.getD · 0) (rhoJ.getD · 0) (both.getD · 0) t.op known
-          known := k
-          shifts := (t.op, v) :: shifts
-  let stepSide := fun (side : Nat) => do
-    let perRow ← rows.zipIdx.mapM fun (row, i) => do
-      let ts := row.sides.getD side []
-      if ts.isEmpty then return none
-      let s ← sum (← ts.mapM fun t => mul (eqRhoW.getD t.word 0) ((shifts.lookup t.op).getD 0))
-      return some (← mul (eqRI.getD i 0) s)
-    sum perRow.reduceOption
-  let sA ← stepSide 0
-  let sB ← stepSide 1
-  let sC ← stepSide 2
-  lin 0 [(sA, 1), (← mul sB gamma, 1), (← mul sC g2, 1)]
+  for op in (ts.map (·.2.1)).eraseDups do
+    let (v, k) ← TransparentShift.shift (rJ.getD · 0) (rhoJ.getD · 0) (both.getD · 0) op known
+    known := k
+    shifts := shifts ++ [(op, v)]
+  let gs := TransparentRows.byWord ts
+  let forms := shifts
+  marked .rows (places.length :: eqRhoW.length :: TransparentRows.flat2 (forms.map (·.1)) gs)
+    (places ++ eqRhoW ++ forms.map (·.2)) (fun v => [v])
+    (TransparentRows.weight (eqRhoW.getD · 0) (fun op => (forms.lookup op).getD 0) (places.getD · 0) gs)
 
 /-- The selector bits `Layout::lift` appends to a point of a segment of
 `segVars` variables at selector `sel`, in a table of `bitVars` variables. -/
@@ -224,19 +221,19 @@ def verifyRagged (G : Ragged) : VM F Unit := do
       | none => pure alpha
       | some p => mul p alpha
   assertZero (← add fOuter (← mul (← sum terms) eqTauRho))
-  let eqRJ ← eqTable (rOuter.take bitVarsWord)
+  let eqRJ ← marked .table [] (rOuter.take bitVarsWord) id (eqTable (rOuter.take bitVarsWord))
   let g2 ← mul gamma gamma
   for (R, fin) in G.regions.zip fins do
     let (rv, wv) := (R.rowVars, R.wordVars)
     let rI := (rOuter.drop bitVarsWord).take rv
     let rhoLane := (rOuter.drop (bitVarsWord + rv)).take R.laneVars
-    let eqRI ← eqTable rI
-    let cSum ← constSum R.rows eqRJ eqRI gamma g2
+    let places ← placeWeights R.rows rI gamma g2
+    let cSum ← constSum R.rows eqRJ places
     let target ← lin 0 [(fin.getD 0 0, 1), (← mul (fin.getD 1 0) gamma, 1), (← mul (fin.getD 2 0) g2, 1), (cSum, 1)]
     let (rho, fInner) ← verifyQuadRounds target (bitVarsWord + wv)
     let val ← recv1
-    let eqRhoW ← eqTable (rho.drop bitVarsWord)
-    let wRho ← stepWeight R.rows (rOuter.take bitVarsWord) (rho.take bitVarsWord) eqRI eqRhoW gamma g2
+    let eqRhoW ← marked .table [] (rho.drop bitVarsWord) id (eqTable (rho.drop bitVarsWord))
+    let wRho ← stepWeight R.rows (rOuter.take bitVarsWord) (rho.take bitVarsWord) eqRhoW places
     assertZero (← add fInner (← mul val wRho))
     «export» (rho ++ rhoLane ++ (← liftBits G.bitVars R.segVars R.sel) ++ [val])
 

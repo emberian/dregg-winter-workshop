@@ -93,9 +93,10 @@ pub(super) fn process(id: &Address, a: &mut [AccountView], op: u8, data: &[u8]) 
             d.get_mut(from..from + data.len() - 4).ok_or(BAD)?.copy_from_slice(&data[4..]);
             Ok(())
         }
-        // Data: the compute units to spend, and how many words of the proof are written. Accounts: payer (signer), sealed key, check.
-        (CHECK_CRANK, [payer, vk, check]) if data.len() == 8 => {
-            if !vk.owned_by(id) {
+        // Data: the compute units to spend, and how many words of the proof are written. Accounts: payer (signer), sealed key, the
+        // sealed rows of circuits it names, check.
+        (CHECK_CRANK, [payer, vk, book, check]) if data.len() == 8 => {
+            if !vk.owned_by(id) || !book.owned_by(id) {
                 return Err(STATE);
             }
             let owned = check.owned_by(id);
@@ -105,10 +106,15 @@ pub(super) fn process(id: &Address, a: &mut [AccountView], op: u8, data: &[u8]) 
             if bytes_of(&w[c::KEY..c::PHASE]) != &v[VK_DIGEST..VK_PHASE] {
                 return Err(STATE);
             }
+            let (k, b) = (key(&v)?, book.try_borrow()?);
+            let rows = key(&b)?;
+            if state_words(k).is_none() || bytes_of(&k[machine::k::BOOK..][..4]) != &b[VK_DIGEST..VK_PHASE] {
+                return Err(STATE);
+            }
             if w[c::PHASE] == UPLOAD {
                 w[c::PHASE] = PROGRAM;
             }
-            machine::crank(&SolKeccak256, key(&v)?, w, rd_u32(data, 0) as u64, rd_u32(data, 4) as u64).map_err(|e| ProgramError::Custom(e as u32))?;
+            machine::crank(&SolKeccak256, k, rows, w, rd_u32(data, 0) as u64, rd_u32(data, 4) as u64).map_err(|e| ProgramError::Custom(e as u32))?;
             Ok(())
         }
         // Data: 1 for deposits the batch took in or 2 for exits it paid, then the next of them, to whom and lamports each. Accounts:

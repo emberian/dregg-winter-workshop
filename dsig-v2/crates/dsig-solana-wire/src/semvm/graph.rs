@@ -4,7 +4,7 @@
 //! The graph starts as the straight-line programs Lean writes (`PanZk.Zkvm.TransparentRun.VOp`). Nothing here is trusted:
 //! [`super::key`] evaluates the program it writes and Lean's at random words and compares every check.
 
-use alloc::{collections::{BTreeMap, BTreeSet}, vec, vec::Vec};
+use alloc::{boxed::Box, collections::{BTreeMap, BTreeSet}, vec, vec::Vec};
 
 /// A challenge field as the proof system writes it: `limbs` words over `GF(2^64) = F_2[X]/(X^64 + X^4 + X^3 + X + 1)`, modulo
 /// `Y^5 + Y^2 + 1` for five (`GF(2^320)`) and `Y^3 + Y + 1` for three (`GF(2^192)`), the words past them zero.
@@ -73,6 +73,35 @@ pub enum Node {
     Sum(E, Vec<(Id, E)>),
     /// The product of these, with repeats, in order.
     Prod(Vec<Id>),
+    /// A structured operation. Its values are [`Node::Out`]s.
+    Loop(Box<Loop>),
+    /// The value `.1` of the structured operation `.0`.
+    Out(Id, u32),
+}
+
+/// A structured operation of a program (Lean `TransparentVm.Mark`), which the machine runs as a loop.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Loop {
+    pub kind: Kind,
+    pub args: Vec<Id>,
+    /// The first words of the transcript it reads, absorbed and drawn.
+    pub at: (u32, u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Kind {
+    /// `eq(x, i)` for the indices `i` of the coordinates.
+    Table,
+    /// Rounds of a sum-check of degree `degree` from the claim: the point, then the claim it leaves.
+    Rounds { degree: u32, vars: u32 },
+    /// Rounds `(c0, c2)` of degree 2, likewise.
+    Quads { vars: u32 },
+    /// The weights of a region's places, from `gamma`, its square and `eq` of each row.
+    Places,
+    /// The constants of a region's rows and the terms of one, which the book has as entry `entry`: `places` weights of places, `words`
+    /// values by word, then those by shift.
+    Constants { entry: u16, places: u32 },
+    Rows { entry: u16, places: u32, words: u32 },
 }
 
 pub struct Graph {
@@ -159,6 +188,8 @@ impl Graph {
         match self.get(i) {
             Node::Sum(_, t) => t.iter().map(|t| t.0).collect(),
             Node::Prod(f) => f.clone(),
+            Node::Loop(l) => l.args.clone(),
+            Node::Out(l, _) => vec![*l],
             _ => Vec::new(),
         }
     }
@@ -211,6 +242,8 @@ fn copy(old: &Graph, x: Id, g: &mut Graph, to: &dyn Fn(Id) -> Id) -> Id {
     match old.get(x) {
         Node::Sum(c, t) => g.sum(*c, t.iter().map(|(x, k)| (to(*x), *k)).collect::<Vec<_>>()),
         Node::Prod(f) => g.prod(f.iter().map(|x| to(*x)).collect::<Vec<_>>()),
+        Node::Loop(l) => g.put(Node::Loop(Box::new(Loop { args: l.args.iter().map(|x| to(*x)).collect(), ..**l }))),
+        Node::Out(l, i) => g.put(Node::Out(to(*l), *i)),
         n => g.put(n.clone()),
     }
 }

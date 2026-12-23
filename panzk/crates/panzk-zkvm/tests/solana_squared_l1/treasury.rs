@@ -103,8 +103,8 @@ struct Bench {
 }
 
 impl Bench {
-    /// `key` is the certificates' key, `batches` the digest of the batches'.
-    fn new(face: &FloorInterface, key: &[u64], batches: [u8; 32]) -> Self {
+    /// `key` is the certificates' key and `book` its circuits' rows, `batches` the digest of the batches'.
+    fn new(face: &FloorInterface, key: &[u64], book: &[u64], batches: [u8; 32]) -> Self {
         let vault = L1::vault_address();
         let mut world = receiver(&artifacts()).unwrap();
         let digest = H.keccak256(&[&[0xFF; 4][..], machine::bytes(key)].concat());
@@ -115,7 +115,7 @@ impl Bench {
         l.svm.airdrop(&l.payer.pubkey(), 1_000_000_000_000).unwrap();
         l.deposit(FUNDS, TREASURY);
         people().iter().for_each(|k| drop(l.svm.airdrop(&Pubkey::new_from_array(*k), 1_000_000).unwrap()));
-        let floors = l.seal_words(key.to_vec());
+        let floors = l.seal_key(key.to_vec(), book);
         assert_eq!(floors.digest, digest);
         Bench { l, world, op, floors, batches, genesis }
     }
@@ -167,7 +167,7 @@ fn l1_admits_a_treasurys_key_itself() {
     let t0 = Instant::now();
     let face = interface(&artifacts()).unwrap();
     let c = Candidates::load(&artifacts(), std::env::var_os("SSQ_ADMISSIONS").map(std::path::PathBuf::from).as_deref()).unwrap();
-    let programs = std::fs::read(room_at::<BinExt192>(l1_floor::ROOM).join("verifier.vops")).expect("scripts/emit-all panzk/solana-squared-l1");
+    let programs = room_programs::<BinExt192>(l1_floor::ROOM);
     let owner = user(0x0A);
     let treasury = || Treasury { address: TREASURY, floor: face.floor_digest(&c.v1.floor), owner: owner.clone(), circuit: c.v1.circuit.clone(), released: 0 };
     let [fixed, split, over, dead] = ["fixed", "split", "over", "dead_weak"].map(|s| certificate(&face, &format!("zklean_vaultfloor_{s}")));
@@ -185,7 +185,7 @@ fn l1_admits_a_treasurys_key_itself() {
     };
 
     // The honest span.
-    let mut b = Bench::new(&face, &key, batches);
+    let mut b = Bench::new(&face, &key, &programs.book, batches);
     let mut t = treasury();
     let next = t.desc_of(&c.v2.circuit);
     let s = span(&mut b.op, &mut t, &c.v1, (&c.v2, next), true, queue.clone());
@@ -250,7 +250,7 @@ fn l1_admits_a_treasurys_key_itself() {
     // Bad upgrades, each in a span whose own proof is good, all four signatures under its header.
     let lax = |circuit: &panzk_zkvm::vk_refine::CircuitDesc| VkDesc::Vault { floor, circuit: circuit.digest(), owner: addr(&owner) };
     for (what, bad, own) in [("one lamport over", &c.over, &over), ("never pays", &c.dead, &dead)] {
-        let mut b = Bench::new(&face, &key, batches);
+        let mut b = Bench::new(&face, &key, &programs.book, batches);
         let mut t = treasury();
         let s = span(&mut b.op, &mut t, &c.v1, (bad, lax(&bad.circuit)), false, queue.clone());
         let made = s.batch.claims().to_vec();

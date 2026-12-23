@@ -54,9 +54,9 @@ struct Spent {
     openings: u64,
 }
 
-/// The check of `proof` under `key` in calls of `budget`, its words written `chunk` more before each call, or all at once: what
+/// The check of `proof` under `key` and its book in calls of `budget`, its words written `chunk` more before each call, or all at once: what
 /// it spends, or where it is refused.
-fn check_in(key: &[u64], proof: &[u64], budget: u64, chunk: Option<usize>) -> Result<Spent, (u64, Refused)> {
+fn check_in(key: &[u64], book: &[u64], proof: &[u64], budget: u64, chunk: Option<usize>) -> Result<Spent, (u64, Refused)> {
     let n = state_words(key).unwrap();
     let mut account = vec![0; n + proof.len()];
     (account[c::MAGIC], account[c::PHASE], account[c::PROOF]) = (CHECK_MAGIC, PROGRAM, proof.len() as u64);
@@ -65,8 +65,8 @@ fn check_in(key: &[u64], proof: &[u64], budget: u64, chunk: Option<usize>) -> Re
         let to = chunk.map_or(proof.len(), |c| (there + c).min(proof.len()));
         account[n + there..n + to].copy_from_slice(&proof[there..to]);
         there = to;
-        let at = if machine::weighing(&account) { &mut spent.weight } else if account[c::PHASE] == PROGRAM { &mut spent.program } else { &mut spent.openings };
-        let r = machine::spend(&HostKeccak256, key, &mut account, budget, there as u64);
+        let at = if machine::weighing(key, &account) { &mut spent.weight } else if account[c::PHASE] == PROGRAM { &mut spent.program } else { &mut spent.openings };
+        let r = machine::spend(&HostKeccak256, key, book, &mut account, budget, there as u64);
         spent.calls += 1;
         match r {
             Ok((done, left)) => {
@@ -81,8 +81,8 @@ fn check_in(key: &[u64], proof: &[u64], budget: u64, chunk: Option<usize>) -> Re
     }
 }
 
-fn check(key: &[u64], proof: &[u64], budget: u64) -> Result<usize, (u64, Refused)> {
-    check_in(key, proof, budget, None).map(|s| s.calls)
+fn check(key: &[u64], book: &[u64], proof: &[u64], budget: u64) -> Result<usize, (u64, Refused)> {
+    check_in(key, book, proof, budget, None).map(|s| s.calls)
 }
 
 /// The rooms of one batch. The one of a span has its tests with the span's ([`super::super::span`]).
@@ -90,14 +90,13 @@ fn rooms() -> impl Iterator<Item = (&'static str, Room)> {
     ROOMS.into_iter().filter(|r| r.0 != "span")
 }
 
-fn programs(room: &str) -> Vec<u8> {
+fn programs(room: &str) -> Programs {
     programs_in::<BinExt>(room)
 }
 
 /// Lean's programs for proofs in `room` over `E`.
-fn programs_in<E: SemField>(room: &str) -> Vec<u8> {
-    let p = room_at::<E>(room).join("verifier.vops");
-    std::fs::read(&p).unwrap_or_else(|e| panic!("{}: {e} (scripts/emit-all panzk/solana-squared-l1)", p.display()))
+fn programs_in<E: SemField>(room: &str) -> Programs {
+    Programs::read::<E>(room_at::<E>(room).parent().unwrap(), room).unwrap()
 }
 
 /// The shapes the emitter reads are the rooms', over each field.
@@ -144,9 +143,9 @@ fn pieces<E: SemField>(opening: Opening1) {
             let of_this = p.key(&programs).unwrap();
             assert!(key.replace(of_this.clone()).is_none_or(|k| k == of_this), "a room has one key");
             let words = p.words().unwrap();
-            let all = check_in(&of_this, &words, 1_300_000, None).unwrap();
+            let all = check_in(&of_this, &programs.book, &words, 1_300_000, None).unwrap();
             // The proof written 450 words before each call: the check keeps up with it, and what the transcript took stays.
-            let beside = check_in(&of_this, &words, 1_300_000, Some(450)).unwrap();
+            let beside = check_in(&of_this, &programs.book, &words, 1_300_000, Some(450)).unwrap();
             assert!(beside.calls >= words.len().div_ceil(450) && beside.calls <= all.calls + words.len().div_ceil(450));
             println!("{name}, {} actions over {} bits at {:?}: proved in {proved:?}, {} bytes ({} absorbed), key {} bytes; {all:?}; beside its words {} calls", acts, E::BITS, opening.target, 8 * words.len(), 8 * of_this[machine::k::ABSORBED], 8 * of_this.len(), beside.calls);
             println!("  {:?}", dsig_solana_wire::semvm::key::profile(&of_this).unwrap());
@@ -173,7 +172,8 @@ fn a_changed_word_over_192_bits_is_refused_where_it_is_read() {
 fn changed_words<E: SemField>(opening: Opening1) {
     let room = ROOMS[0];
     let (p, _) = batch(1).prove_l1_in::<E>(opening, &room.1.counts().unwrap(), [9; 32]).unwrap();
-    let mut key = p.key(&programs_in::<E>(room.0)).unwrap();
+    let programs = programs_in::<E>(room.0);
+    let (mut key, book) = (p.key(&programs).unwrap(), &programs.book);
     // No grinding: what the program checks of the drawn word is that its low bits are zero.
     let ops = key[machine::k::OPS] as usize;
     let unit = |key: &[u64], i: usize| (key[ops + i / 4] >> (16 * (i % 4))) as u16;
@@ -182,7 +182,7 @@ fn changed_words<E: SemField>(opening: Opening1) {
         .unwrap();
     key[ops + (grind + 2) / 4] &= !(0xffff << (16 * ((grind + 2) % 4)));
     let words = p.words().unwrap();
-    check(&key, &words, u64::MAX).unwrap();
+    check(&key, book, &words, u64::MAX).unwrap();
     let (absorbed, n) = (key[machine::k::ABSORBED] as usize, words.len());
     let header = key[machine::k::HEADER] as usize;
     let last = key[machine::k::FINAL_AT] as usize;
@@ -190,7 +190,7 @@ fn changed_words<E: SemField>(opening: Opening1) {
     let mut refused = |i: usize, bit: u32| {
         let mut w = words.clone();
         w[i] ^= 1 << bit;
-        let (phase, why) = check(&key, &w, u64::MAX).expect_err("a changed word");
+        let (phase, why) = check(&key, book, &w, u64::MAX).expect_err("a changed word");
         *seen.entry(format!("{phase} {why:?}")).or_insert(0) += 1;
         (phase, why)
     };
@@ -214,9 +214,9 @@ fn changed_words<E: SemField>(opening: Opening1) {
     }
     let mut short = words.clone();
     short.pop();
-    assert!(check(&key, &short, u64::MAX).is_err());
+    assert!(check(&key, book, &short, u64::MAX).is_err());
     short.extend([0, 0]);
-    assert!(check(&key, &short, u64::MAX).is_err());
+    assert!(check(&key, book, &short, u64::MAX).is_err());
     println!("{seen:?}");
 }
 
@@ -247,8 +247,8 @@ fn the_openings_a_chain_can_check() {
                     }
                 };
                 let words = p.words().unwrap();
-                let all = check_in(&key, &words, 1_300_000, None).unwrap();
-                let beside = check_in(&key, &words, 1_300_000, Some(450)).unwrap();
+                let all = check_in(&key, &programs.book, &words, 1_300_000, None).unwrap();
+                let beside = check_in(&key, &programs.book, &words, 1_300_000, Some(450)).unwrap();
                 println!(
                     "{name} {target:?} 2^-{log_inv_rate} final {final_vars} grinding {grinding}: {} queries, {} bytes ({} absorbed), proved in {proved:?}; units {} = {} + {} + {}; {} calls, beside its words {}",
                     key[machine::k::QUERIES],

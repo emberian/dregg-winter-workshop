@@ -28,7 +28,7 @@ use super::evidence::{Address, BRIDGE_PROGRAM, Chain, Exit, Instruction, Proof, 
 use super::pq_wallet::{Aggregate, Keyset, WALLET_CTX, strip};
 use super::qwen_gate::{Config, Gate, GateKey, GateLeg, Move, OPTIMISTIC, Opening, Place, VALIDITY_PROOF, signer};
 use super::step::claims::{ClaimBundle, key_of, vk_of};
-use super::step::l1::{Opening1, ROOMS};
+use super::step::l1::{self as l1_proof, Opening1, ROOMS};
 use super::step::settle::header_of;
 use super::step::{Auth, Batch, Keys, Ledger, Moves, Root, StepLeg, Transaction, account, short, tx_of, wide};
 use super::{Account, Action, Delta, Deposit, Digest, Leg, NATIVE, solana_key};
@@ -365,8 +365,7 @@ fn pay(l: &mut Devnet, h: &dsig_solana_wire::bridge_vault::Header, exits: &[Exit
 fn by_proof(so: &[u8], root: &Path, out: &mut Out<'_>) -> Result<(), String> {
     out.title("a step ledger's batch, settled by its proof on L1");
     let name = "small";
-    let path = root.join("panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1").join(name).join("verifier.vops");
-    let programs = std::fs::read(&path).map_err(|e| format!("{}: {e} (scripts/emit-all panzk/solana-squared-l1)", path.display()))?;
+    let programs = l1_proof::Programs::read::<dsig_binfield::BinExt>(&root.join("panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1"), name)?;
     let room = ROOMS.iter().find(|r| r.0 == name).ok_or("the room")?.1.counts().map_err(why)?;
     let of = StepChain { id: solana_key(&Devnet::vault_address()), profile: PROFILE, solana: None, floors: None };
     let (a, b, to): (Address, Address, Address) = ([0xA1; 32], [0xB2; 32], [0xAC; 32]);
@@ -402,10 +401,11 @@ fn by_proof(so: &[u8], root: &Path, out: &mut Out<'_>) -> Result<(), String> {
     l.airdrop(&to, 1_000_000)?;
     l.deposit(brought, &a)?;
     let t = Instant::now();
-    let (sealed, uploads) = l.seal(&key)?;
-    out.line(format!("L1: the key sealed once, {} B in {uploads} transactions", 8 * key.len()), t.elapsed(), None);
+    let ((sealed, uploads), (book, more)) = (l.seal(&key)?, l.seal(&programs.book)?);
+    let bytes = 8 * (key.len() + programs.book.len());
+    out.line(format!("L1: the key and its circuits' rows sealed once, {bytes} B in {} transactions", uploads + more), t.elapsed(), None);
     let t = Instant::now();
-    let (check, spent) = l.check(&key, &sealed, &words)?;
+    let (check, spent) = l.check(&key, &sealed, &book, &words)?;
     let what = format!("L1: the {} B proof checked in {} calls, at most {} units each", 8 * words.len(), spent.calls, spent.most);
     out.line(what, t.elapsed(), Some(spent.units));
     let (deposits, exits) = ([Deposit { asset: NATIVE, amount: brought, to: solana_key(&a) }], [Exit { recipient: to, amount: leaves }]);

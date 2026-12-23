@@ -48,6 +48,19 @@ structure Cursor where
   sblocks : Nat := 0
   deriving Repr, DecidableEq, Inhabited
 
+/-- **A structured operation**: steps `first ..< last` of a program are one computation, named by its kind and parameters, that
+reads the values `args` (and the words of the streams its steps read) and leaves the values `outs` for the steps after it. The
+steps are its meaning. A machine that knows the kind may run it as a loop instead (`dsig_solana_wire::semvm`), and nothing that
+runs the steps reads this. -/
+structure Mark where
+  kind : Nat
+  params : List Nat
+  args : List Nat
+  outs : List Nat
+  first : Nat
+  last : Nat
+  deriving Repr, DecidableEq
+
 structure St (F : ChallengeField) where
   /-- The program, last step first. -/
   rops : List (VOp F) := []
@@ -65,6 +78,8 @@ structure St (F : ChallengeField) where
   the constant it must be (`skipExport`), last first. The emitter requires the
   closing step to check each. -/
   consts : List (Nat × Bool) := []
+  /-- The structured operations of the program, last first. -/
+  marks : List Mark := []
 
 variable {F : ChallengeField}
 
@@ -80,6 +95,33 @@ def value (op : VOp F) : VM F V :=
   modifyGet fun st => (st.nreg, { st with rops := op :: st.rops, nreg := st.nreg + 1 })
 
 def check (op : VOp F) : VM F Unit := modify fun st => { st with rops := op :: st.rops }
+
+/-- The kinds of structured operation. -/
+inductive Kind where
+  /-- `eq(x, i)` for every index `i` of the coordinates `args`, coordinate 0 the low bit. -/
+  | table
+  /-- Rounds of a sum-check of degree `params[0]` from the claim `args[0]`: the point, then the claim it leaves. -/
+  | rounds
+  /-- Rounds `(c0, c2)` of degree 2, likewise. -/
+  | quads
+  /-- The rows' weights in the three sides (`TransparentRows.places`). -/
+  | places
+  /-- The constants of a region's rows (`TransparentRows.constants`). -/
+  | constants
+  /-- The terms of a region's rows (`TransparentRows.weight`). -/
+  | rows
+  /-- `eq(x, i)` for each index `i` of `params`. -/
+  | index
+  /-- A computation that occurs more than once: its steps, read from its own first words, are the same each time. -/
+  | body
+  deriving Repr, DecidableEq
+
+/-- Run `m` and note that its steps are one structured operation. -/
+def marked {α : Type} (kind : Kind) (params : List Nat) (args : List V) (outs : α → List V) (m : VM F α) : VM F α := do
+  let first := (← get).rops.length
+  let a ← m
+  modify fun st => { st with marks := ⟨kind.ctorIdx, params, args, outs a, first, st.rops.length⟩ :: st.marks }
+  return a
 
 /-- `Duplex::absorb` on the position: the cursor after it and the call it
 makes, `[(16, false)]` when it flushes a full block. -/
@@ -297,7 +339,7 @@ def reduceRound (d : Nat) (claim : V) (msg : List V) (r : V) : VM F V := do
 
 /-- `dsig_slab::hidden::verify_rounds` in the transparent mode: `vars` rounds
 of degree `d` against `claim`; the point and the reduced claim. -/
-def verifyRounds (claim : V) (vars d : Nat) : VM F (List V × V) := do
+def roundsSteps (claim : V) (vars d : Nat) : VM F (List V × V) := do
   let mut claim := claim
   let mut point : List V := []
   for _ in List.range vars do
@@ -310,7 +352,7 @@ def verifyRounds (claim : V) (vars d : Nat) : VM F (List V × V) := do
 /-- `dsig_slab::hidden::verify_quad_rounds`: messages `(c0, c2)` of
 `g = c0 + c1 X + c2 X^2` with `c1 = claim + c2`, so
 `g(r) = c0 + (claim + c2 + c2 r) r`. -/
-def verifyQuadRounds (claim : V) (vars : Nat) : VM F (List V × V) := do
+def quadRoundsSteps (claim : V) (vars : Nat) : VM F (List V × V) := do
   let mut claim := claim
   let mut point : List V := []
   for _ in List.range vars do
@@ -321,6 +363,14 @@ def verifyQuadRounds (claim : V) (vars : Nat) : VM F (List V × V) := do
     claim ← add c0 (← mul inner r)
     point := point ++ [r]
   return (point, claim)
+
+/-- `roundsSteps`, one structured operation. -/
+def verifyRounds (claim : V) (vars d : Nat) : VM F (List V × V) :=
+  marked .rounds [d, vars] [claim] (fun r => r.1 ++ [r.2]) (roundsSteps claim vars d)
+
+/-- `quadRoundsSteps`, one structured operation. -/
+def verifyQuadRounds (claim : V) (vars : Nat) : VM F (List V × V) :=
+  marked .quads [vars] [claim] (fun r => r.1 ++ [r.2]) (quadRoundsSteps claim vars)
 
 /-- Run `m` from the duplex position `cur`. -/
 def build {α : Type} (cur : Cursor) (m : VM F α) : α × St F := m.run { cur }

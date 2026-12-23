@@ -29,7 +29,7 @@ fn machine(limbs: usize, ops: &[u16], draws: &[u64], absorbed: &[u64]) -> (alloc
 }
 
 fn made(key: &[u64], check: &mut [u64]) -> E {
-    match checks(&HostKeccak256, key, check).unwrap()[..] {
+    match checks(&HostKeccak256, key, &[], check).unwrap()[..] {
         [Check::Made(x)] => x.map(from_tower),
         ref other => panic!("{other:?}"),
     }
@@ -59,7 +59,7 @@ fn the_ring_switch_is_its_definition() {
             let draws: alloc::vec::Vec<E> = (0..1 + 2 * n).map(|_| value(&mut rng)).collect();
             let words: alloc::vec::Vec<u64> = draws.iter().flat_map(|x| x[..d].to_vec()).collect();
             let mut ops = alloc::vec::Vec::new();
-            (0..1 + 2 * n).for_each(|i| ops.extend([op::DRAWN as u16, i as u16, (d * i) as u16]));
+            (0..1 + 2 * n).for_each(|i| ops.extend([op::DRAWN as u16 | 1 << 8, i as u16, (d * i) as u16]));
             ops.extend([op::FROB as u16 | (n as u16) << 8, 150, 0]);
             ops.extend((1..=2 * n).map(|i| i as u16));
             ops.push(op::END as u16);
@@ -74,7 +74,7 @@ fn the_ring_switch_is_its_definition() {
                 check[c::AT + DRAWN] = words.len() as u64;
                 // The program ends in the openings, of which this key has none.
                 while check[c::PHASE] == PROGRAM {
-                    let r = crank(&HostKeccak256, &key, &mut check, budget, 0);
+                    let r = crank(&HostKeccak256, &key, &[], &mut check, budget, 0);
                     assert!(r == Ok(false) || check[c::PHASE] == FACTORS, "{r:?}");
                 }
                 let at = c::LEN + words.len() + d * 150;
@@ -86,7 +86,7 @@ fn the_ring_switch_is_its_definition() {
         let lanes: alloc::vec::Vec<E> = (0..64).map(|_| value(&mut rng)).collect();
         let alpha = value(&mut rng);
         let absorbed: alloc::vec::Vec<u64> = lanes.iter().flat_map(|x| x[..d].to_vec()).collect();
-        let ops = [op::DRAWN as u16, 0, 0, op::RING as u16, 150, 0, 0, op::END as u16];
+        let ops = [op::DRAWN as u16 | 1 << 8, 0, 0, op::RING as u16, 150, 0, 0, op::END as u16];
         let (key, mut check) = machine(d, &ops, &alpha[..d], &absorbed);
         let want = lanes.iter().enumerate().fold(ZERO, |s, (u, x)| add(&s, &mul(d, &[1 << u, 0, 0, 0, 0], &phi(d, &alpha, x))));
         assert_eq!(made(&key, &mut check), want, "{d} words");

@@ -11,7 +11,7 @@
 
 use dsig_binfield::transcript::{ChainEvent, with_chain_tap};
 use dsig_binfield::{BinExt, BinTarget, ChallengeField};
-use dsig_solana_wire::semvm::key::{Event, Form, Opening, make};
+use dsig_solana_wire::semvm::key::{self, Event, Form, Opening, make};
 
 use super::fold::shape_files_of;
 use crate::transparent_child::TransparentChild;
@@ -90,6 +90,27 @@ pub const ROOMS: [(&str, Room); 6] = [
 /// `GF(2^320)`, and that with the field's bits for another (`large-192`).
 pub fn room_dir<E: SemField>(name: &str) -> String {
     if E::WORDS == BinExt::WORDS { name.into() } else { format!("{name}-{}", E::BITS) }
+}
+
+/// What the keys of a room are made of.
+pub struct Programs {
+    /// The verifier that Lean emits for the room's proofs over one field.
+    pub programs: Vec<u8>,
+    /// The rows of the circuits those run over. The rooms of the step book share them: L1 holds them once.
+    pub book: Vec<u64>,
+}
+
+impl Programs {
+    /// Those of the room `name` over `E`, from the directory of all rooms (`artifacts/sem_vm/solana_squared_l1`).
+    pub fn read<E: SemField>(rooms: &std::path::Path, name: &str) -> Result<Self, String> {
+        let of = |name: &str| {
+            let path = rooms.join(room_dir::<E>(name)).join("verifier.vops");
+            std::fs::read(&path).map_err(|e| format!("{}: {e} (scripts/emit-all panzk/solana-squared-l1)", path.display()))
+        };
+        // The room of claims has every kind of item, so every circuit of the step book. A certificate's book has one room.
+        let whole = if name == super::l1_floor::ROOM { name } else { "claims" };
+        Ok(Self { programs: of(name)?, book: key::book(E::WORDS, &of(whole)?)? })
+    }
 }
 
 impl Room {
@@ -236,8 +257,8 @@ impl<E: SemField> L1Proof<E> {
         Ok(out)
     }
 
-    /// The key of the proofs in this one's room, from the programs Lean emits for it at this field's words.
-    pub fn key(&self, programs: &[u8]) -> Result<Vec<u64>, SemVmError> {
+    /// The key of the proofs in this one's room, which `programs` is of, over this field.
+    pub fn key(&self, programs: &Programs) -> Result<Vec<u64>, SemVmError> {
         let t = self.transcript()?;
         let (p, statement, root) = self.program.keccak_form(&self.statement, &self.policy(), &self.proof)?;
         let header: Vec<u64> = t.iter().map_while(|e| if let ChainEvent::Absorb(w) = e { Some(*w) } else { None }).take(root + 4).collect();
@@ -260,7 +281,7 @@ impl<E: SemField> L1Proof<E> {
             grinding: p.pow_bits,
             steps: (0..steps).map(|s| [subspaces.twiddle(s, 0).0].into_iter().chain(subspaces.step_basis(s).iter().map(|x| x.0)).collect()).collect(),
         };
-        make(&Form { limbs: E::WORDS, programs, events: &events, header: &header, statement, root, opening }).map_err(SemVmError::Opening)
+        make(&Form { limbs: E::WORDS, programs: &programs.programs, book: &programs.book, events: &events, header: &header, statement, root, opening }).map_err(SemVmError::Opening)
     }
 }
 

@@ -1713,6 +1713,8 @@ pub enum ProverOutput {
         first_seq: u64,
         last_seq: u64,
         vk_words: Vec<u64>,
+        /// The rows of the circuits the key runs over.
+        book_words: Vec<u64>,
         proof_words: Vec<u64>,
         post_root: Root,
         deposits: Vec<(Root, u64)>,

@@ -121,13 +121,14 @@ impl Worker {
         if self.busy.is_some_and(|b| b.0 == id) {
             self.busy = None;
         }
-        if let (true, ProverOutput::L1TransparentSpan { first_seq, vk_words, proof_words, deposits, exits, .. }) = (id & OWN_JOB != 0, &o) {
+        if let (true, ProverOutput::L1TransparentSpan { first_seq, vk_words, book_words, proof_words, deposits, exits, .. }) = (id & OWN_JOB != 0, &o) {
             let s = self.strips.get(first_seq).ok_or("a batch it does not have")?;
             return Ok(vec![NodeEffect::SubmitL1(L1Action::SettleTrustlessProof {
                 header: s.header,
                 cert: s.cert.clone(),
                 as_operator: false,
                 vk_words: vk_words.clone(),
+                book_words: book_words.clone(),
                 proof_words: proof_words.clone(),
                 deposits: deposits.clone(),
                 exits: exits.clone(),

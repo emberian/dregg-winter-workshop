@@ -179,8 +179,8 @@ def eqTabL : List BinExt320 → List BinExt320
   | [] => [1]
   | r0 :: rest => rest.foldl tabStep [1 + r0, r0]
 
-theorem eqTable_spec {s : St bin320} (h : Inv S s) {pt : List V} {ρ : List BinExt320} (hp : HoldsL S s pt ρ) :
-    Spec S s (eqTable pt) True (fun t s' => HoldsL S s' t (eqTabL ρ) ∧ Same s s') := by
+theorem eqTableSteps_spec {s : St bin320} (h : Inv S s) {pt : List V} {ρ : List BinExt320} (hp : HoldsL S s pt ρ) :
+    Spec S s (eqTableSteps pt) True (fun t s' => HoldsL S s' t (eqTabL ρ) ∧ Same s s') := by
   cases hp with
   | nil =>
     show Spec S s (TransparentVm.const 1 >>= fun x => pure [x]) _ _
@@ -189,7 +189,7 @@ theorem eqTable_spec {s : St bin320} (h : Inv S s) {pt : List V} {ρ : List BinE
     exact Spec.pure hE.inv _ ⟨.cons hv .nil, hc, he⟩
   | cons h0 hrest =>
     rename_i r0 x0 rest xs
-    unfold eqTable
+    unfold eqTableSteps
     refine Spec.bindT (lin1_spec h 1 h0) ?_
     rintro v s1 hE ⟨hv, hc, he⟩
     refine Spec.bindT ((Spec.forIn _ rest (fun i T s' => HoldsL S s' T ((xs.take i).foldl tabStep [1 + x0, x0]) ∧
@@ -216,6 +216,10 @@ theorem eqTable_spec {s : St bin320} (h : Inv S s) {pt : List V} {ρ : List BinE
       have hl : rest.length = xs.length := All₂.length hrest
       rw [hl, List.take_length] at hT
       exact Spec.pure hE2.inv _ ⟨hT, hc2, he2⟩
+
+theorem eqTable_spec {s : St bin320} (h : Inv S s) {pt : List V} {ρ : List BinExt320} (hp : HoldsL S s pt ρ) :
+    Spec S s (eqTable pt) True (fun t s' => HoldsL S s' t (eqTabL ρ) ∧ Same s s') :=
+  marked_spec _ _ _ _ (eqTableSteps_spec h hp) fun _ _ _ h => h
 
 #assert_std_axioms sum_spec mulBy_spec addZip_spec eqTable_spec
 

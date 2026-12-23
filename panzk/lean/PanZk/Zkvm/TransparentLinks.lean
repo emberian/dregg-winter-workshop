@@ -242,7 +242,7 @@ def eqIndexFactors (pt : List V) (idx : Nat) : VM F (List V) :=
   pt.zipIdx.mapM fun (r, i) => if idx.testBit i then pure r else lin 1 [(r, 1)]
 
 /-- `dsig_field::poly::eq_table`: `eq(pt, x)` for every `x`, variable 0 the low bit. -/
-def eqTable : List V → VM F (List V)
+def eqTableSteps : List V → VM F (List V)
   | [] => do return [← const 1]
   | r0 :: rest => do
     let mut table := [← lin 1 [(r0, 1)], r0]
@@ -251,6 +251,9 @@ def eqTable : List V → VM F (List V)
       let lo ← (table.zip hi).mapM fun (t, h) => add t h
       table := lo ++ hi
     return table
+
+/-- `eqTableSteps`, one structured operation. -/
+def eqTable (pt : List V) : VM F (List V) := marked .table [] pt id (eqTableSteps pt)
 
 /-- `pointer_link::bits_point`: the bits of `value` as field constants. -/
 def bitsPoint (value vars : Nat) : VM F (List V) :=
