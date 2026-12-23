@@ -118,6 +118,7 @@ import Dsig.DarkCoord.DispatchLocal
 import Dsig.DarkCoord.DispatchLocalSound
 import Dsig.DarkCoord.CircuitsEmit
 import Dsig.Crypto.HalfDimRingSwitch
+import Dsig.Crypto.BeltLatch
 import Dsig.Crypto.BitzMaskedRound
 import Dsig.Crypto.ZkSumcheckChar2
 import Dsig.Crypto.BitzZkGkr

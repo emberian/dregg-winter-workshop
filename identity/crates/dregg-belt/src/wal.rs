@@ -77,8 +77,10 @@ fn invalid(what: &'static str) -> io::Error {
 }
 
 impl FsBeltWal {
-    /// The checkpoint of the last write. Keep it outside this disk before releasing what it bound,
-    /// to detect a restored older snapshot.
+    /// The checkpoint of the last write. Keep it outside this disk before releasing what it bound
+    /// **and before the next write**: then no epoch releases two messages, whatever snapshot is put
+    /// back (Lean `Dsig.Crypto.BeltLatch.one_message_per_epoch`). Kept only at releases, it does not
+    /// say that (`tooth_floor_kept_only_at_release`).
     pub const fn checkpoint(&self) -> LedgerCheckpoint {
         self.checkpoint
     }

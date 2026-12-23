@@ -206,7 +206,7 @@ impl SnapshotLatchAnchor {
     }
 }
 
-/// Hardware TEE vendor class for the 2-of-3 distinct-vendor `chan_nym` monotone floor quorum.
+/// Hardware TEE vendor class. A quorum is [`ENCLAVE_QUORUM`] of the pinned enclaves, one per vendor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum TeeVendor {
@@ -353,6 +353,20 @@ impl QuorumFloorAttestation {
     }
 }
 
+/// Enclaves of distinct vendors that must countersign a commit, or answer for the floor.
+pub const ENCLAVE_QUORUM: usize = 2;
+
+/// Two quorums meet in an enclave, and not only in a vendor, when each vendor has one enclave: with
+/// two of one vendor, a commit by `{A1, B}` and a floor from `{A2, C}` share nobody (Lean
+/// `Dsig.Crypto.BeltLatch.tooth_disjoint_quorums`).
+fn one_enclave_per_vendor(enclaves: &[QuorumEnclaveKey]) -> Result<(), String> {
+    let vendors: BTreeSet<_> = enclaves.iter().map(|k| k.vendor).collect();
+    if vendors.len() != enclaves.len() {
+        return Err("quorum enclaves must be one per TEE vendor".into());
+    }
+    Ok(())
+}
+
 /// The pinned enclave `att` names (same vendor class and key id), if any.
 fn trusted_enclave<'a>(trusted_enclaves: &'a [QuorumEnclaveKey], att: &QuorumFloorAttestation) -> Option<&'a QuorumEnclaveKey> {
     trusted_enclaves
@@ -407,10 +421,10 @@ pub fn quorum_commit_message(
 /// `(chan_nym, challenge_nonce)`, and returns `max(epoch)` over
 /// all **validly verified** responses (preventing signature-poisoning DoS/rollback).
 ///
-/// *Quorum intersection note:* over a 3-vendor deployment, a `2`-of-`3` read/write quorum
-/// tolerates either 1 crash fault OR 1 lying vendor when both honest vendors answer; tolerating
-/// a simultaneous Byzantine vendor and a partitioned/lagging honest vendor requires writing to
-/// all 3 vendors (`W = 3, R = 2`) or using `N >= 4` distinct vendors (`W = R = 3`).
+/// With one enclave per vendor the quorum that committed an epoch and the one that answers here share
+/// an enclave, so the floor is at least every committed epoch when no enclave lies (Lean
+/// `Dsig.Crypto.BeltLatch.committed_epoch_reaches_floor`). If the shared one lies, the floor can be
+/// too low: two of three does not tolerate a lying enclave.
 pub fn verify_quorum_floor(
     chan_nym: &[u8; 32],
     challenge_nonce: &[u8; 32],
@@ -420,6 +434,7 @@ pub fn verify_quorum_floor(
     if ct_eq_32(challenge_nonce, &[0u8; 32]) {
         return Err("DRGSNAP2 quorum floor challenge_nonce must be non-zero".into());
     }
+    one_enclave_per_vendor(trusted_enclaves)?;
     let mut seen_keys = BTreeSet::new();
     let mut vendors = BTreeSet::new();
     let mut max_epoch = 0u64;
@@ -444,7 +459,7 @@ pub fn verify_quorum_floor(
             max_epoch = max_epoch.max(att.epoch);
         }
     }
-    if vendors.len() < 2 {
+    if vendors.len() < ENCLAVE_QUORUM {
         return Err(format!(
             "DRGSNAP2 quorum floor requires >= 2 distinct TEE vendors matching challenge_nonce, got {}",
             vendors.len()
@@ -466,6 +481,7 @@ pub fn verify_quorum_commit(
     if ct_eq_32(challenge_nonce, &[0u8; 32]) {
         return Err("DRGSNAP2 quorum commit challenge_nonce must be non-zero".into());
     }
+    one_enclave_per_vendor(trusted_enclaves)?;
     let mut seen_keys = BTreeSet::new();
     let mut vendors = BTreeSet::new();
     for att in attestations {
@@ -492,7 +508,7 @@ pub fn verify_quorum_commit(
             vendors.insert(att.vendor);
         }
     }
-    if vendors.len() < 2 {
+    if vendors.len() < ENCLAVE_QUORUM {
         return Err(format!(
             "DRGSNAP2 quorum commit requires >= 2 distinct TEE vendors matching challenge_nonce, got {}",
             vendors.len()
@@ -1148,22 +1164,17 @@ impl Session {
         Some(pool_chan_nym(&**nk, channel_pda))
     }
 
-    /// Pin the trusted distinct-vendor TEE quorum enclaves on this session once at init.
+    /// Pin the trusted TEE quorum enclaves, one per vendor, on this session once at init.
     /// Re-pinning to the exact same set is idempotent; attempting to swap to a different enclave
     /// set mid-session is refused.
     pub fn pin_quorum_enclaves(&mut self, enclaves: Vec<QuorumEnclaveKey>) -> Result<(), String> {
-        let mut vendors = BTreeSet::new();
-        let mut seen_keys = BTreeSet::new();
+        one_enclave_per_vendor(&enclaves)?;
         for k in &enclaves {
             if !k.is_well_formed() {
                 return Err("pinned quorum enclave key is not a valid Ed448 + ML-DSA-87 key pair".into());
             }
-            if !seen_keys.insert(k.key_id()) {
-                return Err("duplicate enclave pubkey in pinned quorum set".into());
-            }
-            vendors.insert(k.vendor);
         }
-        if vendors.len() < 2 {
+        if enclaves.len() < ENCLAVE_QUORUM {
             return Err("pinned quorum enclaves must span at least 2 distinct TEE vendors".into());
         }
         if let Some(existing) = &self.pinned_enclaves {

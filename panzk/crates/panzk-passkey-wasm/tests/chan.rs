@@ -970,6 +970,17 @@ fn belt_latch_belt_and_chan_nym_2of3_quorum_block_rollback_and_preserve_idempote
         weak[0].ed448 = [0u8; 57];
         weak[0].ed448[0] = 1;
         assert!(Session::new(9, [0x42; 32]).unwrap().pin_quorum_enclaves(weak).is_err());
+        // Two enclaves of one vendor: {SNP, TDX} could commit and {second TDX, Nitro} answer for the
+        // floor without ever having seen it, so neither the pin nor a floor check takes such a set.
+        let sk_tdx_2 = Enclave::new(TeeVendor::IntelTdx, 0xE2);
+        let mut two_tdx = trusted.to_vec();
+        two_tdx.push(sk_tdx_2.public());
+        let split = [
+            sign_floor(&sk_tdx_2, TeeVendor::IntelTdx, nym, 0, [0x44; 32], hy_nonce),
+            sign_floor(&sk_nitro, TeeVendor::AwsNitro, nym, 0, [0x44; 32], hy_nonce),
+        ];
+        assert!(verify_quorum_floor(&nym, &hy_nonce, &two_tdx, &split).is_err());
+        assert!(Session::new(9, [0x42; 32]).unwrap().pin_quorum_enclaves(two_tdx).is_err());
     }
 
     // Pin trusted enclaves on session once; swapping enclaves mid-session MUST fail (B-P1-5)!
