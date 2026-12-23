@@ -9,6 +9,7 @@ description = "The prover of the last proof before Solana: circuits of GF(2^192)
 resolver = "2"
 
 [dependencies]
+dsig-field = { path = "../dsig-field" }
 rayon = "1"
 sha2 = "0.10"
 

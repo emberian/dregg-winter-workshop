@@ -939,9 +939,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "dsig-field"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "dsig-lastproof"
 version = "0.1.0"
 dependencies = [
+ "dsig-field",
  "litesvm",
  "rayon",
  "sha2 0.10.9",

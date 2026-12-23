@@ -13,6 +13,8 @@ use dsig_lastproof::wired::{Key, prove_in, statement_bytes};
 use std::path::Path;
 use std::time::Instant;
 
+dsig_field::huge_pages_allocator!();
+
 fn read(path: &Path) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
 }

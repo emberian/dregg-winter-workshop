@@ -8,7 +8,7 @@
 //! and eights of digits into classes that share one polynomial.
 
 use crate::circuit::{BASE, ROW};
-use crate::field::{Coset, E, Fixed, P, Sum6, Transform, mul, pow, reversed, root, rows_of, sub, wide};
+use crate::field::{Coset, E, P, Sum6, Transform, mul, pow, reversed, root, rows_of, sub, wide};
 use crate::{hash, lanes};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
@@ -196,6 +196,9 @@ fn bytes_of(row: &[u32]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(row.as_ptr().cast(), 4 * row.len()) }
 }
 
+/// Words in half a page.
+const HALF_PAGE: usize = 512;
+
 /// Words of a table's code, committed row by row.
 pub struct Committed {
     /// The code's point `j + cosets t` is the `t`-th of coset `j`. Symbol `w` of its row lies at `(j words + w) dim + t'`, for `t'` the
@@ -228,14 +231,15 @@ impl Committed {
             clock = std::time::Instant::now();
         };
         // Eight words at a time, whose entries lie together.
-        let mut coef = vec![vec![0u32; dim]; words];
-        coef.par_chunks_mut(8).zip(which.par_chunks(8)).for_each(|(group, which)| {
+        // Half a page on, so that they do not want the same lines of the first cache as the values they become.
+        let mut coef = vec![0u32; HALF_PAGE + dim * words];
+        coef[HALF_PAGE..].par_chunks_mut(8 * dim).zip(which.par_chunks(8)).for_each(|(group, which)| {
             for j in 0..dim {
-                for (a, w) in group.iter_mut().zip(which) {
+                for (a, w) in group.chunks_exact_mut(dim).zip(which) {
                     a[j] = entry(*w, j);
                 }
             }
-            group.iter_mut().for_each(|a| coefficients(a));
+            group.chunks_exact_mut(dim).for_each(coefficients);
         });
         let transform = Transform::new(log);
         let mut rows = vec![0u32; words << d];
@@ -245,7 +249,7 @@ impl Committed {
         const SPAN: usize = 64;
         for (j, (rows, leaves)) in rows.chunks_exact_mut(dim * words).zip(leaves.chunks_exact_mut(dim)).enumerate() {
             let coset = Coset::new(pow(root(d), j as u64), log);
-            rows.par_chunks_exact_mut(dim).zip(&coef).for_each(|(v, c)| transform.run(c, &coset, v));
+            rows.par_chunks_exact_mut(dim).zip(coef[HALF_PAGE..].par_chunks_exact(dim)).for_each(|(v, c)| transform.run(c, &coset, v));
             lap(1);
             let rows = &*rows;
             leaves.par_chunks_mut(SPAN).enumerate().for_each_init(
@@ -537,11 +541,18 @@ pub(crate) fn opening(
             clock.part("the second code and tree");
         }
         let start = wire.state;
-        let good = |x: &u64| {
-            let d = Sha256::new().chain_update(start).chain_update(x.to_le_bytes()).finalize();
-            u64::from_le_bytes(d[..8].try_into().unwrap()) & ((1 << plan.grind) - 1) == 0
+        // The first nonce that is good, 64 tried together.
+        let good = |from: u64| {
+            let (mut tried, mut digests) = ([0u8; 40 * 64], [[0u8; 32]; 64]);
+            for (x, m) in (from..).zip(tried.as_chunks_mut::<40>().0) {
+                m[..32].copy_from_slice(&start);
+                m[32..].copy_from_slice(&x.to_le_bytes());
+            }
+            hash::digests(&tried, 40, &mut digests);
+            let zeros = |d: &[u8; 32]| u64::from_le_bytes(d[..8].try_into().unwrap()) & ((1 << plan.grind) - 1) == 0;
+            digests.iter().position(zeros).map(|i| from + i as u64)
         };
-        let nonce = (0u64..).find_map(|b| (b << 18..(b + 1) << 18).into_par_iter().find_first(good)).unwrap();
+        let nonce = (0u64..).find_map(|b| (b << 12..(b + 1) << 12).into_par_iter().find_map_first(|g| good(64 * g))).unwrap();
         wire.send(&nonce.to_le_bytes());
         let mut drawn = vec![];
         for q in 0..rd.t {
@@ -575,33 +586,17 @@ pub(crate) fn opening(
             let at_zeta = eq_table(&powers(zeta, vars));
             let l = vars / 2;
             let mut by = g;
-            let rows: Vec<(E, Vec<u32>, Vec<u32>)> = read
-                .iter()
-                .map(|index| {
-                    by = by * g;
-                    let y = pow(root(rd.d), *index as u64);
-                    (by, eq_powers(y, l), eq_powers(pow(y, 1 << l), vars - l))
-                })
-                .collect();
-            // Each coordinate of a row's weight is a fixed residue times the words of `low`: summed unreduced over the rows.
-            weight.par_chunks_exact_mut(1 << l).zip(at_zeta.par_chunks_exact(1 << l)).enumerate().for_each_init(
-                || vec![vec![0u64; 1 << l]; 6],
-                |sums, (x, (w, e))| {
-                    sums.iter_mut().for_each(|s| s.fill(0));
-                    for (by, low, high) in &rows {
-                        for (s, by) in sums.iter_mut().zip(by.scale(high[x]).0) {
-                            let by = Fixed::new(by);
-                            wide(
-                                #[inline(always)]
-                                || s.iter_mut().zip(low).for_each(|(s, e)| *s += by.times(*e) as u64),
-                            );
-                        }
-                    }
-                    for (i, (w, e)) in w.iter_mut().zip(e).enumerate() {
-                        *w = *w + g * *e + E(std::array::from_fn(|c| (sums[c][i] % P as u64) as u32));
-                    }
-                },
-            );
+            let (mut low, mut rows) = (vec![], vec![]);
+            for index in &read {
+                by = by * g;
+                let y = pow(root(rd.d), *index as u64);
+                low.extend(eq_powers(y, l));
+                rows.push((lanes::factor(by), eq_powers(pow(y, 1 << l), vars - l)));
+            }
+            weight.par_chunks_exact_mut(1 << l).zip(at_zeta.par_chunks_exact(1 << l)).enumerate().for_each(|(x, (w, e))| {
+                let by: Vec<E> = rows.iter().map(|(by, high)| by.scale(high[x])).collect();
+                lanes::weighted(w, e, g, &by, &low);
+            });
             tree = c;
         } else {
             wire.next();

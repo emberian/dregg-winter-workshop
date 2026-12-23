@@ -28,6 +28,13 @@ trait Eight: Copy {
     fn split(self) -> Self::Split;
     /// The sum of the products over `2^32`, reduced once: up to six of them.
     fn dot<const N: usize>(pairs: [(Self::Split, Self::Split); N]) -> Self;
+    /// A sum of products without end, kept below `p 2^32`: `none`, two more, and the sum over `2^32`.
+    type Sums: Copy;
+    fn none() -> Self::Sums;
+    fn more(s: Self::Sums, a: [(Self::Split, Self::Split); 2]) -> Self::Sums;
+    fn done(s: Self::Sums) -> Self;
+    /// The eight residues at `p`.
+    unsafe fn residues(p: *const u32) -> Self;
     /// The eight elements at `p`, `p + by`, `p + 2 by`, ….
     unsafe fn load(p: *const E, by: usize) -> [Self; 6];
     unsafe fn store(x: [Self; 6], p: *mut E);
@@ -36,6 +43,14 @@ trait Eight: Copy {
 /// Without vectors of the processor's, or with those the compiler finds.
 #[derive(Clone, Copy)]
 struct Plain([u32; 8]);
+
+/// `s / 2^32` for `s` below `p 2^32`.
+#[inline(always)]
+fn over(s: u64) -> u32 {
+    let q = (s as u32).wrapping_mul(INVERSE);
+    let d = ((s >> 32) as u32).wrapping_sub(((q as u64 * P64) >> 32) as u32);
+    d.min(d.wrapping_add(P))
+}
 
 impl Eight for Plain {
     type Split = [u32; 8];
@@ -83,11 +98,28 @@ impl Eight for Plain {
                 s.min(s.wrapping_sub(top))
             })
         };
-        Plain(s.map(|s| {
-            let q = (s as u32).wrapping_mul(INVERSE);
-            let d = ((s >> 32) as u32).wrapping_sub(((q as u64 * P64) >> 32) as u32);
-            d.min(d.wrapping_add(P))
-        }))
+        Plain(s.map(over))
+    }
+    type Sums = [u64; 8];
+    #[inline(always)]
+    fn none() -> [u64; 8] {
+        [0; 8]
+    }
+    #[inline(always)]
+    fn more(mut s: [u64; 8], [a, b]: [([u32; 8], [u32; 8]); 2]) -> [u64; 8] {
+        for i in 0..8 {
+            let x = s[i] + a.0[i] as u64 * a.1[i] as u64 + b.0[i] as u64 * b.1[i] as u64;
+            s[i] = x.min(x.wrapping_sub(P64 << 32));
+        }
+        s
+    }
+    #[inline(always)]
+    fn done(s: [u64; 8]) -> Self {
+        Plain(s.map(over))
+    }
+    #[inline(always)]
+    unsafe fn residues(p: *const u32) -> Self {
+        Plain(unsafe { *p.cast() })
     }
     #[inline(always)]
     unsafe fn load(p: *const E, by: usize) -> [Self; 6] {
@@ -129,13 +161,22 @@ mod avx2 {
         }
         if to - from > 2 { lower(s) } else { s }
     }
-    /// The sum, and the multiple of `p` with its low word.
     #[inline(always)]
-    fn halves<const N: usize>(x: [__m256i; N]) -> (__m256i, __m256i) {
+    fn whole<const N: usize>(x: [__m256i; N]) -> __m256i {
         unsafe {
-            let s = if N <= 3 { sum(&x, 0, N) } else { lower(_mm256_add_epi64(sum(&x, 0, N / 2), sum(&x, N / 2, N))) };
-            let q = _mm256_mul_epu32(s, _mm256_set1_epi32(INVERSE as i32));
-            (s, _mm256_mul_epu32(q, _mm256_set1_epi32(P as i32)))
+            if N <= 3 { sum(&x, 0, N) } else { lower(_mm256_add_epi64(sum(&x, 0, N / 2), sum(&x, N / 2, N))) }
+        }
+    }
+    /// The even and the odd places' sums over `2^32`.
+    #[inline(always)]
+    fn over(s0: __m256i, s1: __m256i) -> Avx2 {
+        unsafe {
+            // The multiples of `p` with their low words.
+            let (i, p) = (_mm256_set1_epi32(INVERSE as i32), _mm256_set1_epi32(P as i32));
+            let (q0, q1) = (_mm256_mul_epu32(_mm256_mul_epu32(s0, i), p), _mm256_mul_epu32(_mm256_mul_epu32(s1, i), p));
+            let s = _mm256_blend_epi32(_mm256_srli_epi64(s0, 32), s1, 0b1010_1010);
+            let q = _mm256_blend_epi32(_mm256_srli_epi64(q0, 32), q1, 0b1010_1010);
+            Avx2(s).sub(Avx2(q))
         }
     }
     /// The first four coordinates of the elements at `p` and `q`, and the last two.
@@ -187,11 +228,29 @@ mod avx2 {
                     even[i] = _mm256_mul_epu32(a.0, b.0);
                     odd[i] = _mm256_mul_epu32(a.1, b.1);
                 }
-                let ((s0, q0), (s1, q1)) = (halves(even), halves(odd));
-                let s = _mm256_blend_epi32(_mm256_srli_epi64(s0, 32), s1, 0b1010_1010);
-                let q = _mm256_blend_epi32(_mm256_srli_epi64(q0, 32), q1, 0b1010_1010);
-                Avx2(s).sub(Avx2(q))
+                over(whole(even), whole(odd))
             }
+        }
+        type Sums = (__m256i, __m256i);
+        #[inline(always)]
+        fn none() -> Self::Sums {
+            (Self::all(0).0, Self::all(0).0)
+        }
+        #[inline(always)]
+        fn more(s: Self::Sums, [(a, b), (c, d)]: [(Self::Split, Self::Split); 2]) -> Self::Sums {
+            unsafe {
+                let even = _mm256_add_epi64(_mm256_mul_epu32(a.0, b.0), _mm256_mul_epu32(c.0, d.0));
+                let odd = _mm256_add_epi64(_mm256_mul_epu32(a.1, b.1), _mm256_mul_epu32(c.1, d.1));
+                (lower(_mm256_add_epi64(s.0, even)), lower(_mm256_add_epi64(s.1, odd)))
+            }
+        }
+        #[inline(always)]
+        fn done(s: Self::Sums) -> Self {
+            over(s.0, s.1)
+        }
+        #[inline(always)]
+        unsafe fn residues(p: *const u32) -> Self {
+            Avx2(unsafe { _mm256_loadu_si256(p.cast()) })
         }
         #[inline(always)]
         unsafe fn load(p: *const E, by: usize) -> [Self; 6] {
@@ -434,6 +493,43 @@ pub fn scaled(t: &[E], r: E, out: &mut [E]) {
     best!(go::<_>(t, r, out))
 }
 
+/// `w[i] += g e[i] + Σ_r by[r] low_r[i]`, for `low_r` the `r`-th row of `low`; `by` are factors.
+pub fn weighted(w: &mut [E], e: &[E], g: E, by: &[E], low: &[u32]) {
+    #[inline(always)]
+    fn go<V: Eight>(w: &mut [E], e: &[E], g: E, by: &[E], low: &[u32]) {
+        let n = w.len();
+        assert!(n % 8 == 0 && e.len() == n && low.len() == by.len() * n);
+        let g = self::by(all::<V>(factor(g)));
+        let nothing = [V::all(0).split(); 6];
+        for i in (0..n).step_by(8) {
+            let mut sums = [V::none(); 6];
+            for (r, two) in by.chunks(2).enumerate() {
+                let at = |r: usize| unsafe { V::residues(low.as_ptr().add(r * n + i)) }.split();
+                let (x, a) = (at(2 * r), split(all::<V>(two[0])));
+                let (y, b) = if two.len() == 2 { (at(2 * r + 1), split(all::<V>(two[1]))) } else { (x, nothing) };
+                for c in 0..6 {
+                    sums[c] = V::more(sums[c], [(x, a[c]), (y, b[c])]);
+                }
+            }
+            unsafe {
+                let mut out = add(V::load(w.as_ptr().add(i), 1), times(V::load(e.as_ptr().add(i), 1), &g));
+                for c in 0..6 {
+                    out[c] = out[c].add(V::done(sums[c]));
+                }
+                V::store(out, w.as_mut_ptr().add(i));
+            }
+        }
+    }
+    let n = w.len();
+    if n < 8 {
+        for (i, (w, e)) in w.iter_mut().zip(e).enumerate() {
+            *w = *w + g * *e + by.iter().zip(low.chunks_exact(n)).map(|(b, l)| plain(b.scale(l[i]))).sum();
+        }
+        return;
+    }
+    best!(go::<_>(w, e, g, by, low))
+}
+
 /// `Σ_i f[2 i] w[2 i]` and `Σ_i (f[2 i + 1] - f[2 i]) (w[2 i + 1] - w[2 i])`.
 pub fn round2(f: &[E], w: &[E]) -> [E; 2] {
     #[inline(always)]
@@ -571,6 +667,13 @@ mod tests {
             let mut low = e.clone();
             part(&mut low, r[0], &mut out);
             assert!((0..n).all(|i| out[i] == e[i] * r[0] && low[i] == e[i] - out[i]));
+            for n in [2, 4, 8, 64] {
+                let (w, e, by, low) = (sample(n, 5), sample(n, 6), sample(2 * n - 1, 7), sample((2 * n - 1) * n, 8));
+                let (mut out, low): (_, Vec<u32>) = (w.clone(), low.iter().map(|e| e.0[0]).collect());
+                weighted(&mut out, &e, r[0], &by.iter().map(|b| factor(*b)).collect::<Vec<_>>(), &low);
+                let sum = |i: usize| by.iter().zip(low.chunks_exact(n)).map(|(b, l)| b.scale(l[i])).sum::<E>();
+                assert!((0..n).all(|i| out[i] == w[i] + r[0] * e[i] + sum(i)));
+            }
             let two = [
                 (0..n).map(|i| t[2 * i] * w[2 * i]).sum(),
                 (0..n).map(|i| (t[2 * i + 1] - t[2 * i]) * (w[2 * i + 1] - w[2 * i])).sum(),

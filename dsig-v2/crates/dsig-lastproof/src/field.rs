@@ -163,16 +163,56 @@ impl Factors {
     }
 }
 
+/// Factors of eight lanes, a cache line.
+#[derive(Clone, Copy)]
+#[repr(C, align(64))]
+struct Line {
+    w: [u32; 8],
+    q: [u32; 8],
+}
+
+impl Line {
+    fn new(f: impl Fn(usize) -> u32) -> Line {
+        let f: [Fixed; 8] = std::array::from_fn(|j| Fixed::new(f(j)));
+        Line { w: f.map(|f| f.0), q: f.map(|f| f.1) }
+    }
+}
+
+/// Passes made together, so that each place is read and written once: the widest of half-width `2^(h - 1)`, `n` of them, which join
+/// the `2^n` places at one distance `l = 2^(h - n)`. Their factors lie in the order they are used: for each eight places in turn, those of
+/// the widest pass at that eight and at the ones `l` and more beyond, then those of the next. In a stream of its own a factor does not
+/// push out of the first cache the `2^n` streams of places, which with `l` a power of two all want the same few lines there.
+struct Step {
+    h: usize,
+    n: usize,
+    lines: Vec<Line>,
+}
+
+impl Step {
+    fn new(h: usize, n: usize, powers: &[u32]) -> Step {
+        let l = 1usize << (h - n);
+        let mut lines = vec![];
+        for i in (0..l).step_by(8) {
+            for p in 0..n {
+                let half = 1usize << (h - 1 - p);
+                (0..1usize << (n - 1 - p)).for_each(|m| lines.push(Line::new(|j| powers[half - 1 + m * l + i + j])));
+            }
+        }
+        Step { h, n, lines }
+    }
+}
+
 /// `2^log` values of a polynomial from its coefficients.
 pub struct Transform {
     log: usize,
-    /// For the pass of half-width `2^h`: the powers below `2^h` of the root of order `2^(h + 1)`, from index `2^h - 1`.
-    powers: Factors,
+    /// Of few values: for the pass of half-width `2^h`, the powers below `2^h` of the root of order `2^(h + 1)`, from index `2^h - 1`.
+    powers: Vec<u32>,
+    /// The three widest passes; those on the whole, on blocks of `2^BLOCK` and on blocks of `2^FIRST`, or on the whole where that is less;
+    /// and the first three of the six narrowest.
+    steps: Vec<Step>,
     /// The powers below the fourth of the root of order eight, and below the second of the root of order four.
     eighth: [Fixed; 4],
     fourth: [Fixed; 2],
-    /// For the passes of half-width four and two, each lane's factor and its quotient.
-    narrow: ([[u32; 8]; 2], [[u32; 8]; 2]),
 }
 
 /// The coset `x` times the roots of order `2^log`: the powers of `x` below `2^(log - 3)`, and the powers below the eighth of the
@@ -191,10 +231,12 @@ impl Coset {
 
 /// Elements a pass may touch before the passes below it are done on them: half a megabyte.
 const BLOCK: usize = 17;
+/// And 16 or 32 kilobytes.
+const FIRST: usize = 12;
 
 /// A residue at a time.
 mod one {
-    use super::P;
+    use super::{Fixed, P, Transform};
     pub type V = u32;
     pub const WIDTH: usize = 1;
     #[inline(always)]
@@ -209,29 +251,31 @@ mod one {
     pub unsafe fn all(x: u32) -> V {
         x
     }
-    /// `(u + v, u - v)`.
+    /// `u - v` as a word below `2 p`, which `times` takes, and `u + v`.
     #[inline(always)]
-    pub unsafe fn both(u: V, v: V) -> (V, V) {
-        let (s, d) = (u.wrapping_add(v), u.wrapping_sub(v));
-        (s.min(s.wrapping_sub(P)), d.min(d.wrapping_add(P)))
+    pub unsafe fn less(u: V, v: V) -> V {
+        u.wrapping_sub(v).wrapping_add(P)
     }
-    /// `a w`, for `q = ⌊w 2^32 / p⌋`.
+    #[inline(always)]
+    pub unsafe fn sum(u: V, v: V) -> V {
+        let s = u.wrapping_add(v);
+        s.min(s.wrapping_sub(P))
+    }
+    /// `a w`, for any word `a` and `q = ⌊w 2^32 / p⌋`.
     #[inline(always)]
     pub unsafe fn times(a: V, w: V, q: V) -> V {
         let t = a.wrapping_mul(w).wrapping_sub((((a as u64 * q as u64) >> 32) as u32).wrapping_mul(P));
         t.min(t.wrapping_sub(P))
     }
-    /// The three narrowest passes on the eight residues from `a[i]`: `w` and `q` hold each lane's factor for the passes of half-width
-    /// four and two.
+    /// The three narrowest passes, on the 64 residues that the three before leave as eights.
     #[inline(always)]
-    pub unsafe fn narrow(a: &mut [u32], i: usize, w: &[[u32; 8]; 2], q: &[[u32; 8]; 2]) {
-        let x = &mut a[i..i + 8];
-        for (h, half) in [4usize, 2, 1].into_iter().enumerate() {
-            for j in (0..8).filter(|j| j & half == 0) {
-                unsafe {
-                    let (s, d) = both(x[j], x[j + half]);
-                    x[j] = s;
-                    x[j + half] = if h < 2 { times(d, w[h][j + half], q[h][j + half]) } else { d };
+    pub unsafe fn finish(t: &Transform, a: &mut [u32]) {
+        for x in a.chunks_exact_mut(8) {
+            for (half, f) in [(4usize, &t.eighth[..]), (2, &t.fourth[..]), (1, &[])] {
+                for j in (0..8).filter(|j| j & half == 0) {
+                    let (u, v) = (x[j], x[j + half]);
+                    x[j] = unsafe { sum(u, v) };
+                    x[j + half] = f.get(j % half).unwrap_or(&Fixed(1, 2)).times(unsafe { less(u, v) });
                 }
             }
         }
@@ -241,7 +285,7 @@ mod one {
 /// Eight residues at a time.
 #[cfg(target_arch = "x86_64")]
 mod eight {
-    use super::P;
+    use super::{P, Transform};
     use std::arch::x86_64::*;
     pub type V = __m256i;
     pub const WIDTH: usize = 8;
@@ -262,10 +306,14 @@ mod eight {
     }
     #[inline]
     #[target_feature(enable = "avx2")]
-    pub unsafe fn both(u: V, v: V) -> (V, V) {
-        let p = _mm256_set1_epi32(P as i32);
-        let (s, d) = (_mm256_add_epi32(u, v), _mm256_sub_epi32(u, v));
-        (_mm256_min_epu32(s, _mm256_sub_epi32(s, p)), _mm256_min_epu32(d, _mm256_add_epi32(d, p)))
+    pub unsafe fn less(u: V, v: V) -> V {
+        _mm256_add_epi32(_mm256_sub_epi32(u, v), _mm256_set1_epi32(P as i32))
+    }
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn sum(u: V, v: V) -> V {
+        let s = _mm256_add_epi32(u, v);
+        _mm256_min_epu32(s, _mm256_sub_epi32(s, _mm256_set1_epi32(P as i32)))
     }
     #[inline]
     #[target_feature(enable = "avx2")]
@@ -278,21 +326,69 @@ mod eight {
         let t = _mm256_sub_epi32(_mm256_mullo_epi32(a, w), _mm256_mullo_epi32(high, p));
         _mm256_min_epu32(t, _mm256_sub_epi32(t, p))
     }
+    /// Rows to columns.
     #[inline]
     #[target_feature(enable = "avx2")]
-    pub unsafe fn narrow(a: &mut [u32], i: usize, w: &[[u32; 8]; 2], q: &[[u32; 8]; 2]) {
+    fn turned(r: [V; 8]) -> [V; 8] {
+        let (a0, a1) = (_mm256_unpacklo_epi32(r[0], r[1]), _mm256_unpackhi_epi32(r[0], r[1]));
+        let (a2, a3) = (_mm256_unpacklo_epi32(r[2], r[3]), _mm256_unpackhi_epi32(r[2], r[3]));
+        let (a4, a5) = (_mm256_unpacklo_epi32(r[4], r[5]), _mm256_unpackhi_epi32(r[4], r[5]));
+        let (a6, a7) = (_mm256_unpacklo_epi32(r[6], r[7]), _mm256_unpackhi_epi32(r[6], r[7]));
+        let (b0, b1) = (_mm256_unpacklo_epi64(a0, a2), _mm256_unpackhi_epi64(a0, a2));
+        let (b2, b3) = (_mm256_unpacklo_epi64(a1, a3), _mm256_unpackhi_epi64(a1, a3));
+        let (b4, b5) = (_mm256_unpacklo_epi64(a4, a6), _mm256_unpackhi_epi64(a4, a6));
+        let (b6, b7) = (_mm256_unpacklo_epi64(a5, a7), _mm256_unpackhi_epi64(a5, a7));
+        [
+            _mm256_permute2x128_si256(b0, b4, 0x20),
+            _mm256_permute2x128_si256(b1, b5, 0x20),
+            _mm256_permute2x128_si256(b2, b6, 0x20),
+            _mm256_permute2x128_si256(b3, b7, 0x20),
+            _mm256_permute2x128_si256(b0, b4, 0x31),
+            _mm256_permute2x128_si256(b1, b5, 0x31),
+            _mm256_permute2x128_si256(b2, b6, 0x31),
+            _mm256_permute2x128_si256(b3, b7, 0x31),
+        ]
+    }
+    /// The three narrowest passes, on the 64 residues that the three before leave as eights: rows to columns, and back.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn finish(t: &Transform, a: &mut [u32]) {
         unsafe {
-            let x = load(a, i);
-            // Half-width four: the two halves of the vector.
-            let (s, d) = both(_mm256_permute2x128_si256(x, x, 0x00), _mm256_permute2x128_si256(x, x, 0x11));
-            let x = _mm256_blend_epi32(s, times(d, load(&w[0], 0), load(&q[0], 0)), 0b1111_0000);
-            // Half-width two: the pairs of each half.
-            let (s, d) = both(_mm256_shuffle_epi32(x, 0x44), _mm256_shuffle_epi32(x, 0xEE));
-            let x = _mm256_blend_epi32(s, times(d, load(&w[1], 0), load(&q[1], 0)), 0b1100_1100);
-            // Half-width one.
-            let (s, d) = both(_mm256_shuffle_epi32(x, 0xA0), _mm256_shuffle_epi32(x, 0xF5));
-            store(_mm256_blend_epi32(s, d, 0b1010_1010), a, i);
+            let e = t.eighth.map(|f| (f.0, f.1));
+            let d = t.fourth[1];
+            for a in a.chunks_exact_mut(64) {
+                let mut x = [_mm256_setzero_si256(); 8];
+                for m in 0..8 {
+                    x[m] = load(a, 8 * m);
+                }
+                x = turned(x);
+                for m in 0..4 {
+                    let (u, v) = (x[m], x[m + 4]);
+                    x[m] = sum(u, v);
+                    // The first factor is one, and what follows takes residues.
+                    x[m + 4] = if m == 0 { minus(u, v) } else { times(less(u, v), all(e[m].0), all(e[m].1)) };
+                }
+                for m in [0, 1, 4, 5] {
+                    let (u, v) = (x[m], x[m + 2]);
+                    x[m] = sum(u, v);
+                    x[m + 2] = if m % 2 == 0 { minus(u, v) } else { times(less(u, v), all(d.0), all(d.1)) };
+                }
+                for m in [0, 2, 4, 6] {
+                    let (u, v) = (x[m], x[m + 1]);
+                    (x[m], x[m + 1]) = (sum(u, v), minus(u, v));
+                }
+                x = turned(x);
+                for m in 0..8 {
+                    store(x[m], a, 8 * m);
+                }
+            }
         }
+    }
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn minus(u: V, v: V) -> V {
+        let d = _mm256_sub_epi32(u, v);
+        _mm256_min_epu32(d, _mm256_add_epi32(d, _mm256_set1_epi32(P as i32)))
     }
 }
 
@@ -301,110 +397,100 @@ macro_rules! kernels {
     ($(#[$feature:meta])* $name:ident, $ops:ident) => {
         mod $name {
             use super::$ops::*;
-            use super::{BLOCK, Coset, Transform};
+            use super::{BLOCK, Coset, FIRST, Line, Step, Transform};
 
-            /// One pass on one block: `(u, v) -> (u + v, (u - v) w)`.
+            /// The passes of a step that joins eight places, on the eight that start at `i`.
             #[inline]
             $(#[$feature])*
-            unsafe fn pass(lo: &mut [u32], hi: &mut [u32], w: &[u32], q: &[u32]) {
+            unsafe fn joined(mut x: [V; 8], lines: &[Line], i: usize) -> [V; 8] {
+                let by = |x: V, line: usize| unsafe { times(x, load(&lines.get_unchecked(line).w, i % 8), load(&lines.get_unchecked(line).q, i % 8)) };
+                debug_assert!(lines.len() == 7);
+                unsafe {
+                    for m in 0..4 {
+                        let (u, v) = (x[m], x[m + 4]);
+                        (x[m], x[m + 4]) = (sum(u, v), by(less(u, v), m));
+                    }
+                    for m in [0, 1, 4, 5] {
+                        let (u, v) = (x[m], x[m + 2]);
+                        (x[m], x[m + 2]) = (sum(u, v), by(less(u, v), 4 + m % 2));
+                    }
+                    for m in [0, 2, 4, 6] {
+                        let (u, v) = (x[m], x[m + 1]);
+                        (x[m], x[m + 1]) = (sum(u, v), by(less(u, v), 6));
+                    }
+                }
+                x
+            }
+
+            /// A step on one block.
+            #[inline]
+            $(#[$feature])*
+            unsafe fn step(s: &Step, a: &mut [u32]) {
+                let l = 1usize << (s.h - s.n);
+                assert!(a.len() == l << s.n && s.lines.len() == l / 8 * ((1 << s.n) - 1));
                 unsafe {
                     let mut i = 0;
-                    while i < lo.len() {
-                        let (s, d) = both(load(lo, i), load(hi, i));
-                        store(s, lo, i);
-                        store(times(d, load(w, i), load(q, i)), hi, i);
-                        i += WIDTH;
+                    match s.n {
+                        1 => {
+                            while i < l {
+                                let f = s.lines.get_unchecked(i / 8);
+                                let (u, v) = (load(a, i), load(a, l + i));
+                                store(sum(u, v), a, i);
+                                store(times(less(u, v), load(&f.w, i % 8), load(&f.q, i % 8)), a, l + i);
+                                i += WIDTH;
+                            }
+                        }
+                        2 => {
+                            while i < l {
+                                let f = s.lines.get_unchecked(i / 8 * 3..i / 8 * 3 + 3);
+                                let (x0, x1, x2, x3) = (load(a, i), load(a, l + i), load(a, 2 * l + i), load(a, 3 * l + i));
+                                let (u, v) = (sum(x0, x2), sum(x1, x3));
+                                let d = times(less(x0, x2), load(&f[0].w, i % 8), load(&f[0].q, i % 8));
+                                let e = times(less(x1, x3), load(&f[1].w, i % 8), load(&f[1].q, i % 8));
+                                let (w, q) = (load(&f[2].w, i % 8), load(&f[2].q, i % 8));
+                                store(sum(u, v), a, i);
+                                store(times(less(u, v), w, q), a, l + i);
+                                store(sum(d, e), a, 2 * l + i);
+                                store(times(less(d, e), w, q), a, 3 * l + i);
+                                i += WIDTH;
+                            }
+                        }
+                        _ => {
+                            while i < l {
+                                let mut x = [all(0); 8];
+                                for m in 0..8 {
+                                    x[m] = load(a, m * l + i);
+                                }
+                                x = joined(x, s.lines.get_unchecked(i / 8 * 7..i / 8 * 7 + 7), i);
+                                for m in 0..8 {
+                                    store(x[m], a, m * l + i);
+                                }
+                                i += WIDTH;
+                            }
+                        }
                     }
                 }
             }
 
-            /// The passes of half-width from `2^(from - 1)` down to `2^to`, on blocks of `a`.
-            #[inline]
-            $(#[$feature])*
-            unsafe fn passes(t: &Transform, a: &mut [u32], from: usize, to: usize) {
-                let mut h = from;
-                while h > to {
-                    h -= 1;
-                    if h < 3 && a.len() >= 8 {
-                        // The three narrowest together, eight residues at a time.
-                        debug_assert!(h == 2 && to == 0);
-                        let mut i = 0;
-                        while i < a.len() {
-                            unsafe { narrow(a, i, &t.narrow.0, &t.narrow.1) };
-                            i += 8;
-                        }
-                        return;
-                    }
-                    let (w, q) = t.at(h);
-                    for block in a.chunks_exact_mut(2 << h) {
-                        let (lo, hi) = block.split_at_mut(1 << h);
-                        unsafe {
-                            if (1 << h) < WIDTH { super::scalar_pass(lo, hi, w, q) } else { pass(lo, hi, w, q) }
-                        }
-                    }
-                }
-            }
-
-            /// `a[i] = c[i] x^i` and the three widest passes, in one sweep: place `i + m l` meets the seven others of the same `i`,
-            /// and its factors are those of `i` times a constant of `m`.
+            /// `a[i] = c[i] x^i` and the three widest passes, in one sweep: place `i + m l` meets the seven others of the same `i`.
             #[inline]
             $(#[$feature])*
             unsafe fn widest(t: &Transform, c: &[u32], on: &Coset, a: &mut [u32]) {
                 let l = 1usize << (t.log - 3);
-                let (a0, a) = a.split_at_mut(l);
-                let (a1, a) = a.split_at_mut(l);
-                let (a2, a) = a.split_at_mut(l);
-                let (a3, a) = a.split_at_mut(l);
-                let (a4, a) = a.split_at_mut(l);
-                let (a5, a) = a.split_at_mut(l);
-                let (a6, a7) = a.split_at_mut(l);
-                let (f, fq) = (&on.low.w[..l], &on.low.q[..l]);
-                let ((w2, q2), (w1, q1), (w0, q0)) = (t.at(t.log - 1), t.at(t.log - 2), t.at(t.log - 3));
+                let (f, fq, lines) = (&on.low.w[..l], &on.low.q[..l], &t.steps[0].lines[..]);
+                assert!(c.len() == 8 * l && a.len() == 8 * l && lines.len() == l / 8 * 7);
                 unsafe {
-                    let mut g = [(all(0), all(0)); 8];
-                    for m in 0..8 {
-                        g[m] = (all(on.high[m].0), all(on.high[m].1));
-                    }
-                    let e = [
-                        (all(t.eighth[0].0), all(t.eighth[0].1)),
-                        (all(t.eighth[1].0), all(t.eighth[1].1)),
-                        (all(t.eighth[2].0), all(t.eighth[2].1)),
-                        (all(t.eighth[3].0), all(t.eighth[3].1)),
-                    ];
-                    let d = [(all(t.fourth[0].0), all(t.fourth[0].1)), (all(t.fourth[1].0), all(t.fourth[1].1))];
                     let mut i = 0;
                     while i < l {
                         let (f, fq) = (load(f, i), load(fq, i));
                         let mut x = [all(0); 8];
                         for m in 0..8 {
-                            x[m] = times(times(load(&c[m * l..], i), f, fq), g[m].0, g[m].1);
+                            x[m] = times(times(load(c, m * l + i), f, fq), all(on.high[m].0), all(on.high[m].1));
                         }
-                        let (w, q) = (load(w2, i), load(q2, i));
-                        for m in 0..4 {
-                            let (s, y) = both(x[m], x[m + 4]);
-                            x[m] = s;
-                            x[m + 4] = times(times(y, w, q), e[m].0, e[m].1);
+                        x = joined(x, lines.get_unchecked(i / 8 * 7..i / 8 * 7 + 7), i);
+                        for m in 0..8 {
+                            store(x[m], a, m * l + i);
                         }
-                        let (w, q) = (load(w1, i), load(q1, i));
-                        for m in [0, 1, 4, 5] {
-                            let (s, y) = both(x[m], x[m + 2]);
-                            x[m] = s;
-                            x[m + 2] = times(times(y, w, q), d[m % 2].0, d[m % 2].1);
-                        }
-                        let (w, q) = (load(w0, i), load(q0, i));
-                        for m in [0, 2, 4, 6] {
-                            let (s, y) = both(x[m], x[m + 1]);
-                            x[m] = s;
-                            x[m + 1] = times(y, w, q);
-                        }
-                        store(x[0], a0, i);
-                        store(x[1], a1, i);
-                        store(x[2], a2, i);
-                        store(x[3], a3, i);
-                        store(x[4], a4, i);
-                        store(x[5], a5, i);
-                        store(x[6], a6, i);
-                        store(x[7], a7, i);
                         i += WIDTH;
                     }
                 }
@@ -413,51 +499,30 @@ macro_rules! kernels {
             $(#[$feature])*
             pub unsafe fn run(t: &Transform, c: &[u32], on: &Coset, a: &mut [u32]) {
                 unsafe {
-                    let l = 1usize << (t.log - 3);
-                    let done = if t.log > BLOCK {
-                        widest(t, c, on, a);
-                        t.log - 3
-                    } else if l < WIDTH {
-                        for m in 0..8 {
-                            for i in 0..l {
-                                a[m * l + i] = on.high[m].times(super::Fixed(on.low.w[i], on.low.q[i]).times(c[m * l + i]));
-                            }
+                    widest(t, c, on, a);
+                    // The wide passes over the whole, the next within what the second cache holds, the rest within the first.
+                    let steps = &t.steps[1..];
+                    let (whole, steps) = steps.split_at(steps.partition_point(|s| s.h > BLOCK));
+                    let (second, first) = steps.split_at(steps.partition_point(|s| s.h > FIRST));
+                    for s in whole {
+                        a.chunks_exact_mut(1 << s.h).for_each(|a| step(s, a));
+                    }
+                    let block = |steps: &[Step]| steps.first().map_or(64, |s| 64.max(1usize << s.h));
+                    for a in a.chunks_exact_mut(block(steps)) {
+                        for s in second {
+                            a.chunks_exact_mut(1 << s.h).for_each(|a| step(s, a));
                         }
-                        t.log
-                    } else {
-                        for m in 0..8 {
-                            let (g, gq) = (all(on.high[m].0), all(on.high[m].1));
-                            let mut i = 0;
-                            while i < l {
-                                let x = times(times(load(&c[m * l..], i), load(&on.low.w, i), load(&on.low.q, i)), g, gq);
-                                store(x, &mut a[m * l..], i);
-                                i += WIDTH;
+                        for a in a.chunks_exact_mut(block(first)) {
+                            for s in first {
+                                a.chunks_exact_mut(1 << s.h).for_each(|a| step(s, a));
                             }
+                            finish(t, a);
                         }
-                        t.log
-                    };
-                    // The wide passes over the whole, the rest block by block.
-                    let split = done.min(BLOCK);
-                    passes(t, a, done, split);
-                    for block in a.chunks_exact_mut(1 << split) {
-                        passes(t, block, split, 0);
                     }
                 }
             }
         }
     };
-}
-
-/// A pass too narrow for a vector.
-#[inline(always)]
-unsafe fn scalar_pass(lo: &mut [u32], hi: &mut [u32], w: &[u32], q: &[u32]) {
-    for (((l, r), w), q) in lo.iter_mut().zip(hi).zip(w).zip(q) {
-        unsafe {
-            let (s, d) = one::both(*l, *r);
-            *l = s;
-            *r = one::times(d, *w, *q);
-        }
-    }
 }
 
 kernels!(by_one, one);
@@ -479,30 +544,43 @@ impl Transform {
                 x = mul(x, w);
             }
         }
+        let mut steps = vec![];
+        if log >= 6 {
+            steps.push(Step::new(log, 3, &powers));
+            let mut h = log - 3;
+            while h > 3 {
+                // Three at a time, but for what would leave one alone; none across the size of a block.
+                let end = [BLOCK, FIRST, 3].into_iter().find(|b| h > *b && (*b != FIRST || h > FIRST + 1)).unwrap_or(3);
+                let n = match h - end {
+                    1 => 1,
+                    2 | 4 => 2,
+                    _ => 3,
+                };
+                steps.push(Step::new(h, n, &powers));
+                h -= n;
+            }
+            powers.clear();
+        }
         let eighth: [Fixed; 4] = std::array::from_fn(|m| Fixed::new(pow(root(3), m as u64)));
         let fourth: [Fixed; 2] = std::array::from_fn(|m| Fixed::new(pow(root(2), m as u64)));
-        let lanes = [std::array::from_fn(|j| eighth[j % 4]), std::array::from_fn(|j| fourth[j % 2])];
-        Transform { log, powers: Factors::new(powers), eighth, fourth, narrow: (lanes.map(|l: [Fixed; 8]| l.map(|f| f.0)), lanes.map(|l| l.map(|f| f.1))) }
-    }
-
-    #[inline(always)]
-    fn at(&self, h: usize) -> (&[u32], &[u32]) {
-        let half = 1usize << h;
-        (&self.powers.w[half - 1..2 * half - 1], &self.powers.q[half - 1..2 * half - 1])
+        Transform { log, powers, steps, eighth, fourth }
     }
 
     /// Into `a`, the values of the polynomial with coefficients `c` on the coset: the value at the coset's `i`-th point lies at the
     /// index that is `i` with its bits reversed.
     pub fn run(&self, c: &[u32], on: &Coset, a: &mut [u32]) {
         assert!(a.len() == 1 << self.log && c.len() == a.len());
-        if self.log < 3 {
-            // Two or four values: the powers of `x` are the coset's first constants.
-            a.iter_mut().zip(c).zip(on.high).for_each(|((a, c), g)| *a = g.times(*c));
+        if self.log < 6 {
+            for (i, (a, c)) in a.iter_mut().zip(c).enumerate() {
+                let l = on.low.w.len();
+                *a = on.high[i / l].times(Fixed(on.low.w[i % l], on.low.q[i % l]).times(*c));
+            }
             for h in (0..self.log).rev() {
-                let (w, q) = self.at(h);
                 for block in a.chunks_exact_mut(2 << h) {
                     let (lo, hi) = block.split_at_mut(1 << h);
-                    unsafe { scalar_pass(lo, hi, w, q) };
+                    for ((l, r), w) in lo.iter_mut().zip(hi).zip(&self.powers[(1 << h) - 1..]) {
+                        (*l, *r) = (add(*l, *r), mul(sub(*l, *r), *w));
+                    }
                 }
             }
             return;
@@ -535,16 +613,14 @@ pub fn wide<R>(f: impl FnOnce() -> R) -> R {
 pub fn rows_of(src: &[u32], dim: usize, from: usize, count: usize, out: &mut [u32]) {
     let words = src.len() / dim;
     assert!(from + count <= dim && out.len() >= words * count);
-    #[allow(unused_mut)]
-    let mut done = 0;
     #[cfg(target_arch = "x86_64")]
     {
         use std::arch::x86_64::*;
-        /// Eight words by eight rows at a time, of the words that make eights.
+        /// Eight words by eight rows at a time; the last eight words take in some of those before where the words make no eights.
         #[target_feature(enable = "avx2")]
         unsafe fn eights(src: &[u32], dim: usize, from: usize, count: usize, words: usize, out: &mut [u32]) {
             unsafe {
-                for w in (0..words & !7).step_by(8) {
+                for w in (0..words).step_by(8).map(|w| w.min(words - 8)) {
                     for u in (0..count).step_by(8) {
                         let r: [__m256i; 8] = std::array::from_fn(|m| _mm256_loadu_si256(src.as_ptr().add((w + m) * dim + from + u).cast()));
                         let t = [
@@ -577,12 +653,11 @@ pub fn rows_of(src: &[u32], dim: usize, from: usize, count: usize, out: &mut [u3
                 }
             }
         }
-        if count % 8 == 0 && is_x86_feature_detected!("avx2") {
-            done = words & !7;
-            unsafe { eights(src, dim, from, count, words, out) };
+        if words >= 8 && count % 8 == 0 && is_x86_feature_detected!("avx2") {
+            return unsafe { eights(src, dim, from, count, words, out) };
         }
     }
-    for (w, word) in src.chunks_exact(dim).enumerate().skip(done) {
+    for (w, word) in src.chunks_exact(dim).enumerate() {
         for (u, x) in word[from..from + count].iter().enumerate() {
             out[u * words + w] = *x;
         }
@@ -593,4 +668,42 @@ pub fn rows_of(src: &[u32], dim: usize, from: usize, count: usize, out: &mut [u3
 #[inline(always)]
 pub fn reversed(i: usize, log: usize) -> usize {
     if log == 0 { 0 } else { i.reverse_bits() >> (usize::BITS as usize - log) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_transform_has_the_values() {
+        for log in 0..19usize {
+            let n = 1usize << log;
+            let c: Vec<u32> = (0..n as u64).map(|i| if i % 7 == 0 { P - 1 } else { (i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 20) as u32 % P }).collect();
+            let (x, mut a) = (1_234_567, vec![0; n]);
+            Transform::new(log).run(&c, &Coset::new(x, log), &mut a);
+            for i in (0..n).step_by((n / 16).max(1)) {
+                let at = mul(x, pow(root(log), i as u64));
+                assert_eq!(a[reversed(i, log)], c.iter().rev().fold(0, |s, c| add(mul(s, at), *c)), "{log} {i}");
+            }
+            // And what the vectors give, a residue at a time.
+            let mut b = vec![0; n];
+            if log >= 6 {
+                unsafe { by_one::run(&Transform::new(log), &c, &Coset::new(x, log), &mut b) };
+                assert!(a == b);
+            }
+        }
+    }
+
+    #[test]
+    fn rows_are_the_words_across() {
+        for words in [3usize, 8, 12, 52, 64] {
+            for count in [5usize, 8, 64] {
+                let (dim, from) = (72, 8);
+                let src: Vec<u32> = (0..(words * dim) as u32).collect();
+                let mut out = vec![0; words * count];
+                rows_of(&src, dim, from, count, &mut out);
+                assert!((0..words * count).all(|i| out[i] == src[i % words * dim + from + i / words]));
+            }
+        }
+    }
 }

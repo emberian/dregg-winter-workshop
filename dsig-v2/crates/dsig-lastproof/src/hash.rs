@@ -18,7 +18,7 @@ const K: [u32; 64] = [
 #[cfg(target_arch = "x86_64")]
 const START: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
 
-/// The rounds' words, each with its constant, of the block that ends a message of `len` bytes, a multiple of 64.
+/// The rounds' words, each with its constant, of the block that ends a message of `len` bytes, where that is a multiple of 64.
 #[cfg(target_arch = "x86_64")]
 fn ending(len: usize) -> [u32; 64] {
     let bits = 8 * len as u64;
@@ -36,7 +36,7 @@ fn ending(len: usize) -> [u32; 64] {
 /// By the SHA instructions, `N` messages at a time. A message is given by its halves of blocks, 32 bytes each.
 #[cfg(target_arch = "x86_64")]
 mod side {
-    use super::{K, START};
+    use super::{K, START, ending};
     use std::arch::x86_64::*;
 
     #[target_feature(enable = "sha,sse4.1,ssse3")]
@@ -84,10 +84,19 @@ mod side {
             }
         }
     }
-    /// `out[n]`, the digest of the message of `blocks` blocks whose halves are at `half(n, 0)`, `half(n, 1)`, …; `end` is its `ending`.
-    /// As many of `out` as make groups of `N`.
+    /// `out[n]`, the digest of the message of `len` bytes whose halves of blocks are at `half(n, 0)`, `half(n, 1)`, …. As many of `out` as
+    /// make groups of `N`.
     #[target_feature(enable = "sha,sse4.1,ssse3")]
-    pub unsafe fn digests<const N: usize>(half: impl Fn(usize, usize) -> *const u8, blocks: usize, end: &[u32; 64], out: &mut [[u8; 32]]) {
+    pub unsafe fn digests<const N: usize>(half: impl Fn(usize, usize) -> *const u8, len: usize, out: &mut [[u8; 32]]) {
+        let (blocks, rest) = (len / 64, len % 64);
+        let end = ending(len);
+        // What follows the whole blocks where that is not `end`: the rest, a bit, zeros and the length.
+        let mut last = [[0u8; 128]; N];
+        let lasts = if rest < 56 { 1 } else { 2 };
+        for last in &mut last {
+            last[rest] = 0x80;
+            last[64 * lasts - 8..64 * lasts].copy_from_slice(&(8 * len as u64).to_be_bytes());
+        }
         unsafe {
             let swap = _mm_set_epi64x(0x0c0d_0e0f_0809_0a0b, 0x0405_0607_0001_0203);
             for (g, out) in out.chunks_exact_mut(N).enumerate() {
@@ -95,9 +104,24 @@ mod side {
                 for b in 0..blocks {
                     block(&mut s, std::array::from_fn(|n| [half(g * N + n, 2 * b), half(g * N + n, 2 * b + 1)]));
                 }
-                let before = s;
-                for i in 0..16 {
-                    four(&mut s, [_mm_loadu_si128(end.as_ptr().add(4 * i).cast()); N]);
+                let mut before = s;
+                if rest == 0 {
+                    for i in 0..16 {
+                        four(&mut s, [_mm_loadu_si128(end.as_ptr().add(4 * i).cast()); N]);
+                    }
+                } else {
+                    for n in 0..N {
+                        let first = rest.min(32);
+                        half(g * N + n, 2 * blocks).copy_to_nonoverlapping(last[n].as_mut_ptr(), first);
+                        if rest > 32 {
+                            half(g * N + n, 2 * blocks + 1).copy_to_nonoverlapping(last[n].as_mut_ptr().add(32), rest - 32);
+                        }
+                    }
+                    for b in 0..lasts {
+                        block(&mut s, std::array::from_fn(|n| [last[n].as_ptr().add(64 * b), last[n].as_ptr().add(64 * b + 32)]));
+                    }
+                    // `block` has added what a block starts from.
+                    before = [[_mm_setzero_si128(); 2]; N];
                 }
                 for n in 0..N {
                     let (x, y) = (_mm_add_epi32(s[n][0], before[n][0]), _mm_add_epi32(s[n][1], before[n][1]));
@@ -118,10 +142,10 @@ pub fn digests(messages: &[u8], len: usize, out: &mut [[u8; 32]]) {
     #[allow(unused_mut)]
     let mut done = 0;
     #[cfg(target_arch = "x86_64")]
-    if len % 64 == 0 && is_x86_feature_detected!("sha") && is_x86_feature_detected!("sse4.1") && is_x86_feature_detected!("ssse3") {
+    if is_x86_feature_detected!("sha") && is_x86_feature_detected!("sse4.1") && is_x86_feature_detected!("ssse3") {
         let p = messages.as_ptr();
         done = out.len() & !3;
-        unsafe { side::digests::<4>(|n, h| p.add(n * len + 32 * h), len / 64, &ending(len), out) };
+        unsafe { side::digests::<4>(|n, h| p.add(n * len + 32 * h), len, out) };
     }
     for (n, out) in out.iter_mut().enumerate().skip(done) {
         *out = Sha256::digest(&messages[n * len..(n + 1) * len]).into();
@@ -136,7 +160,7 @@ pub fn pairs(x: &[[u8; 32]], y: &[[u8; 32]], out: &mut [[u8; 32]]) {
     #[cfg(target_arch = "x86_64")]
     if is_x86_feature_detected!("sha") && is_x86_feature_detected!("sse4.1") && is_x86_feature_detected!("ssse3") {
         done = out.len() & !3;
-        unsafe { side::digests::<4>(|n, h| if h == 0 { x[n].as_ptr() } else { y[n].as_ptr() }, 1, &ending(64), out) };
+        unsafe { side::digests::<4>(|n, h| if h == 0 { x[n].as_ptr() } else { y[n].as_ptr() }, 64, out) };
     }
     for (n, out) in out.iter_mut().enumerate().skip(done) {
         *out = Sha256::new().chain_update(x[n]).chain_update(y[n]).finalize().into();
@@ -149,13 +173,13 @@ mod tests {
 
     #[test]
     fn as_one_at_a_time() {
-        for len in [32usize, 64, 100, 128, 256, 384] {
+        for len in [4usize, 32, 48, 55, 56, 63, 64, 100, 128, 208, 256, 384] {
             for n in 0..10 {
                 let bytes: Vec<u8> = (0..n * len).map(|i| (i * i >> 3) as u8 ^ i as u8).collect();
                 let mut out = vec![[0u8; 32]; n];
                 digests(&bytes, len, &mut out);
                 for (m, o) in bytes.chunks_exact(len).zip(&out) {
-                    assert_eq!(*o, <[u8; 32]>::from(Sha256::digest(m)));
+                    assert_eq!(*o, <[u8; 32]>::from(Sha256::digest(m)), "{len}");
                 }
                 let mut up = vec![[0u8; 32]; n / 2];
                 pairs(&out[..n / 2], &out[n - n / 2..], &mut up);
