@@ -434,8 +434,8 @@ These derivations replay and pass `check_dag`. Proving them is pending: the
 test's integrator gate on hbox has not run yet. Its prover and verifier
 numbers, activations and peak memory will go here with the pinned theory roots.
 
-`pairTheory.WF_LEX` (9,986 steps, 74,692 memo rows) checks natively. The book
-cannot take it: `countsWord` packs the four table lengths into 16-bit fields.
+`pairTheory.WF_LEX` (9,986 steps, 74,692 memo rows) is the widest. The book takes
+up to 2^24 memo rows and 2^20 arena rows or steps.
 
 ## Checking a Lean kernel proof term
 

@@ -29,8 +29,8 @@ private theorem bv64_toNat_of_eq_ofNat {x : BitVec 64} {n : Nat} (h : x = BitVec
 
 theorem zhStepSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
     RegionSatisfiesContract zkHolSemBook (ScopedSemSponge H QRun) (zkHolContracts H QRun) zhStepSrc := by
-  apply regionSatisfiesContract_of_opsBWP0 zkHolSemBook (ScopedSemSponge H QRun) (zkHolContracts H QRun)
-    zhStepSrc rfl (by decide +kernel)
+  refine regionSatisfiesContract_of_opsBWP0 zkHolSemBook (ScopedSemSponge H QRun) (zkHolContracts H QRun)
+    zhStepSrc (by decide +kernel) (by decide +kernel) ?_
   intro mem itemPtr bundlePtr fuelIn
   sop_bvcgen (kernel)
   sop_norm_traps
@@ -38,7 +38,7 @@ theorem zhStepSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
   have hOne : v2.getLsbD 0 = true := by show (1#64 : BitVec 64).getLsbD 0 = true; simp
   simp only [hOne, true_implies] at *
   sop_prune_wires
-  simp only [zkHolContracts, show zhStepSrc.regionId = 7 from rfl]
+  simp only [zkHolContracts, show zhStepSrc.regionId = 7 by decide +kernel]
   obtain ⟨hRet0, hRet1⟩ := ‹mem _ = _ ∧ mem (_ ^^^ 1#64) = _›
   refine ⟨readHash4_of_alloc hRet0 hRet1, ?_⟩
   intro hTab hItemEq hkLt
@@ -49,9 +49,9 @@ theorem zhStepSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
   let D  := extractHolDag mem bundlePtr tbExt
   have hDar : D.w.ar = extractHolArena mem bundlePtr := rfl
   let semAt := extractHolSemAt mem bundlePtr
-  let nA := ((mem (bundlePtr + 13#64)).2 &&& 0xFFFF#64).toNat
-  let nM := (((mem (bundlePtr + 13#64)).2 >>> 16) &&& 0xFFFF#64).toNat
-  let nS := (((mem (bundlePtr + 13#64)).2 >>> 32) &&& 0xFFFF#64).toNat
+  let nA := ((mem (bundlePtr + 13#64)).2 &&& 0xFFFFF#64).toNat
+  let nM := (((mem (bundlePtr + 13#64)).2 >>> 20) &&& 0xFFFFFF#64).toNat
+  let nS := ((mem (bundlePtr + 13#64)).2 >>> 44).toNat
   let hdr := (mem itemPtr).1
   let rule_aux := (mem itemPtr).2
   let p0_p1 := (mem (itemPtr ^^^ 1#64)).1
@@ -114,7 +114,7 @@ theorem zhStepSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
   have hkEq : ((readHash4 mem itemPtr).1 &&& 0xFFFFFFFF#64).toNat = myIdx := rfl
   have hItemEq' : (mem ((mem ((mem (bundlePtr + 14#64)).1 + 1#64)).1 + BitVec.ofNat 64 myIdx)).2 =
       itemPtr := hItemEq.symm
-  have hkLt' : myIdx < (((mem (bundlePtr + 13#64)).2 >>> 32) &&& 0xFFFF#64).toNat := hkLt
+  have hkLt' : myIdx < ((mem (bundlePtr + 13#64)).2 >>> 44).toNat := hkLt
 
   match hRN : ruleBv.toNat with
   | 0 =>
@@ -210,9 +210,9 @@ theorem zhStepSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
     obtain ⟨hcL, hcR, hcAl, -⟩ := hRC
     obtain ⟨he0L, he0R, he0Al, -⟩ := hR0
     obtain ⟨he1L, he1R, he1Al, -⟩ := hR1
-    have vn1 := (viewAt_of_tag (idx := (mem (v232 ^^^ 1#64)).1) ‹_ < nA›).2.2.2.1 ‹_ = 3#64›
-    have vn2 := (viewAt_of_tag (idx := (mem v224).1) ‹_ < nA›).2.2.2.2.2.2.2.1 ‹_ = 7#64›
-    have vn3 := (viewAt_of_tag (idx := (mem v224).2) ‹_ < nA›).2.2.2.2.2.2.2.1 ‹_ = 7#64›
+    have vn1 := (viewAt_of_tag (idx := (mem (v225 ^^^ 1#64)).1) ‹_ < nA›).2.2.2.1 ‹_ = 3#64›
+    have vn2 := (viewAt_of_tag (idx := (mem v217).1) ‹_ < nA›).2.2.2.2.2.2.2.1 ‹_ = 7#64›
+    have vn3 := (viewAt_of_tag (idx := (mem v217).2) ‹_ < nA›).2.2.2.2.2.2.2.1 ‹_ = 7#64›
     rw [bv64_toNat_of_eq_ofNat he0Al he0Al32] at vn1
     rw [bv64_toNat_of_eq_ofNat hcL hcL32] at vn2
     rw [bv64_toNat_of_eq_ofNat hcR hcR32] at vn3
@@ -248,13 +248,13 @@ theorem zhStepSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
     obtain ⟨hcL, hcR, hcAl, -⟩ := hRC
     obtain ⟨he0L, he0R, he0Al, -⟩ := hR0
     have hOb1 := obD_of_memoPinned (tbExt := tbExt) hMemoPin ‹o1Bv.toNat < nM›
-      (expK := 1#64) (expC := 0#64) (expS := (mem v232).1) (expE := auxBv)
-      (expD := (mem (mem ((mem (bundlePtr + 2#64)).1 + (mem v224).1)).2).2 &&& 0xFFFFFFFF#64)
+      (expK := 1#64) (expC := 0#64) (expS := (mem v225).1) (expE := auxBv)
+      (expD := (mem (mem ((mem (bundlePtr + 2#64)).1 + (mem v217).1)).2).2 &&& 0xFFFFFFFF#64)
       (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4])
       (by simpa [readHash4])
     have hOb2 := obD_of_memoPinned (tbExt := tbExt) hMemoPin ‹o2Bv.toNat < nM›
-      (expK := 1#64) (expC := 0#64) (expS := (mem v232).2) (expE := auxBv)
-      (expD := (mem (mem ((mem (bundlePtr + 2#64)).1 + (mem v224).2)).2).2 &&& 0xFFFFFFFF#64)
+      (expK := 1#64) (expC := 0#64) (expS := (mem v225).2) (expE := auxBv)
+      (expD := (mem (mem ((mem (bundlePtr + 2#64)).1 + (mem v217).2)).2).2 &&& 0xFFFFFFFF#64)
       (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4])
       (by simpa [readHash4])
     have hOb3 := obN_of_memoPinned (tbExt := tbExt) hMemoPin ‹o3Bv.toNat < nM›
@@ -268,9 +268,9 @@ theorem zhStepSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
     rw [bv64_toNat_of_eq_ofNat he0L he0L32] at hOb1
     rw [bv64_toNat_of_eq_ofNat he0R he0R32] at hOb2
     have vn1 := (viewAt_of_tag (idx := rule_aux >>> 32) ‹_ < nA›).2.2.2.2.2.1 ‹_ = 5#64›
-    have vn2 := (viewAt_of_tag (idx := (mem (v224 ^^^ 1#64)).1) ‹_ < nA›).2.2.2.1 ‹_ = 3#64›
-    have vn3 := (viewAt_of_tag (idx := (mem v224).1) ‹_ < nA›).2.2.2.2.2.2.2.2.1 ‹_ = 8#64›
-    have vcr := (viewAt_of_tag (idx := (mem v224).2) ‹_ < nA›).2.2.2.2.2.2.2.2.1 ‹_ = 8#64›
+    have vn2 := (viewAt_of_tag (idx := (mem (v217 ^^^ 1#64)).1) ‹_ < nA›).2.2.2.1 ‹_ = 3#64›
+    have vn3 := (viewAt_of_tag (idx := (mem v217).1) ‹_ < nA›).2.2.2.2.2.2.2.2.1 ‹_ = 8#64›
+    have vcr := (viewAt_of_tag (idx := (mem v217).2) ‹_ < nA›).2.2.2.2.2.2.2.2.1 ‹_ = 8#64›
     rw [bv64_toNat_of_eq_ofNat hcAl hcAl32] at vn2
     rw [bv64_toNat_of_eq_ofNat hcL hcL32] at vn3
     rw [bv64_toNat_of_eq_ofNat hcR hcR32] at vcr
@@ -304,15 +304,15 @@ theorem zhStepSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
     obtain ⟨hcL, hcR, hcAl, -⟩ := hRC
     have hOb1 := obD_of_memoPinned (tbExt := tbExt) hMemoPin ‹o1Bv.toNat < nM›
       (expK := 0#64) (expC := 0#64)
-      (expS := (mem (mem ((mem (bundlePtr + 2#64)).1 + ((mem (mem ((mem (bundlePtr + 2#64)).1 + (mem v224).1)).2).1 >>> 32))).2).2 &&& 0xFFFFFFFF#64)
-      (expE := (mem (mem ((mem (bundlePtr + 2#64)).1 + (mem v224).1)).2).2 &&& 0xFFFFFFFF#64)
-      (expD := (mem v224).2)
+      (expS := (mem (mem ((mem (bundlePtr + 2#64)).1 + ((mem (mem ((mem (bundlePtr + 2#64)).1 + (mem v217).1)).2).1 >>> 32))).2).2 &&& 0xFFFFFFFF#64)
+      (expE := (mem (mem ((mem (bundlePtr + 2#64)).1 + (mem v217).1)).2).2 &&& 0xFFFFFFFF#64)
+      (expD := (mem v217).2)
       (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4]) (by simpa [readHash4])
       (by simpa [readHash4])
     rw [bv64_toNat_of_eq_ofNat hcR hcR32] at hOb1
-    have vn1 := (viewAt_of_tag (idx := (mem v224).1) ‹_ < nA›).2.2.2.2.2.2.2.1 ‹_ = 7#64›
-    have vn2 := (viewAt_of_tag (idx := (mem (mem ((mem (bundlePtr + 2#64)).1 + (mem v224).1)).2).1 >>> 32) ‹_ < nA›).2.2.2.2.2.2.2.2.1 ‹_ = 8#64›
-    have vn3 := (viewAt_of_tag (idx := (mem (mem ((mem (bundlePtr + 2#64)).1 + ((mem (mem ((mem (bundlePtr + 2#64)).1 + (mem v224).1)).2).1 >>> 32))).2).2 >>> 32) ‹_ < nA›).2.2.2.1 ‹_ = 3#64›
+    have vn1 := (viewAt_of_tag (idx := (mem v217).1) ‹_ < nA›).2.2.2.2.2.2.2.1 ‹_ = 7#64›
+    have vn2 := (viewAt_of_tag (idx := (mem (mem ((mem (bundlePtr + 2#64)).1 + (mem v217).1)).2).1 >>> 32) ‹_ < nA›).2.2.2.2.2.2.2.2.1 ‹_ = 8#64›
+    have vn3 := (viewAt_of_tag (idx := (mem (mem ((mem (bundlePtr + 2#64)).1 + ((mem (mem ((mem (bundlePtr + 2#64)).1 + (mem v217).1)).2).1 >>> 32))).2).2 >>> 32) ‹_ < nA›).2.2.2.1 ‹_ = 3#64›
     rw [bv64_toNat_of_eq_ofNat hcL hcL32] at vn1
     unfold ruleOk decodeHolStep; dsimp only; rw [hRNk]
     change (match eqParts ar conclBv.toNat with | some (L, res, cod) => _ | none => false) = true
@@ -365,7 +365,7 @@ theorem zhStepSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
     dsimp only [readHash4] at hR0 s0C s1C s0H s1H
     simp only [Prod.mk.injEq] at hR0
     obtain ⟨he0L, he0R, he0Al, -⟩ := hR0
-    have vn1 := (viewAt_of_tag (idx := (mem (v232 ^^^ 1#64)).1) ‹_ < nA›).2.1 ‹_ = 1#64›
+    have vn1 := (viewAt_of_tag (idx := (mem (v225 ^^^ 1#64)).1) ‹_ < nA›).2.1 ‹_ = 1#64›
     rw [bv64_toNat_of_eq_ofNat he0Al he0Al32] at vn1
     unfold ruleOk decodeHolStep; dsimp only; rw [hRNk]
     change (decide (p0Bv.toNat < myIdx) && decide (p1Bv.toNat < myIdx) && _) = true
@@ -406,7 +406,7 @@ theorem zhStepSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
     dsimp only [readHash4] at hRC s0C s1C s0H s1H
     simp only [Prod.mk.injEq] at hRC
     obtain ⟨hcL, hcR, hcAl, -⟩ := hRC
-    have vn1 := (viewAt_of_tag (idx := (mem (v224 ^^^ 1#64)).1) ‹_ < nA›).2.1 ‹_ = 1#64›
+    have vn1 := (viewAt_of_tag (idx := (mem (v217 ^^^ 1#64)).1) ‹_ < nA›).2.1 ‹_ = 1#64›
     rw [bv64_toNat_of_eq_ofNat hcAl hcAl32] at vn1
     have hS0Lt : (mem (mem ((mem (bundlePtr + 3#64)).1 + p0Bv)).2).2.toNat < 2 ^ 32 := by
       sop_toNat_eqs; omega
@@ -543,10 +543,10 @@ theorem zhStepSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
         rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]; have := rule_aux.isLt; omega
       obtain ⟨uD, uI⟩ := pack_depth_idx_16 hThDLt16 hAuxLt48
       obtain ⟨hReq0, hReq1⟩ := ‹mem _ = (thDBv ||| (auxBv <<< 16), _) ∧ mem (_ ^^^ 1#64) = (bundlePtr, 0#64)›
-      obtain ⟨hLeaf0, hLeaf1⟩ := ‹mem v886 = _ ∧ mem (v886 ^^^ 1#64) = _›
-      obtain ⟨hqPair, e0, e1, e2, e3⟩ := ‹QRun _ ∧ v877 = _ ∧ _›
+      obtain ⟨hLeaf0, hLeaf1⟩ := ‹mem v756 = _ ∧ mem (v756 ^^^ 1#64) = _›
+      obtain ⟨hqPair, e0, e1, e2, e3⟩ := ‹QRun _ ∧ v747 = _ ∧ _›
       subst e0 e1 e2 e3
-      obtain ⟨hqLeaf, f0, f1, f2, f3⟩ := ‹QRun (domHolLeaf, _, _, _, _, _, _, _) ∧ v882 = _ ∧ _›
+      obtain ⟨hqLeaf, f0, f1, f2, f3⟩ := ‹QRun (domHolLeaf, _, _, _, _, _, _, _) ∧ v752 = _ ∧ _›
       subst f0 f1 f2 f3
       rw [readHash4_of_alloc hLeaf0 hLeaf1, hReq0] at hPBlocks hPClimb
       rw [hReq0] at hPLen hPIdx

@@ -278,7 +278,6 @@ theorem zlCheckEqStructSrc_eval_sound
   sop_norm_traps
   sop_prune_wires
   zl_words
-  zl_batched htrap247
   clear hok hlog
   dsimp only [ValidEqStructStep]
   generalize (mem advPtr).1 &&& 255#64 = T at *

@@ -118,6 +118,10 @@ def IsFullMask (m : BitVec 64) : Prop :=
 theorem isFullMask_maskOf (b : Bool) : IsFullMask (maskOf b) := by
   unfold IsFullMask; rw [maskOf_getLsbD_zero]
 
+theorem isFullMask_ones : IsFullMask 0xFFFFFFFFFFFFFFFF#64 := by unfold IsFullMask; decide
+
+theorem ones_bit0 : (0xFFFFFFFFFFFFFFFF#64 : BitVec 64).getLsbD 0 = true := by decide
+
 theorem isFullMask_ltu (a b : BitVec 64) : IsFullMask (ltuMask64 a b) :=
   isFullMask_maskOf _
 
@@ -261,6 +265,50 @@ theorem trap_requireHashEqWhen {cond a0 a1 a2 a3 b0 b1 b2 b3 : BitVec 64}
   rw [BitVec.getLsbD_and, hc, Bool.true_and] at htrap
   exact trap_requireHashEq htrap
 
+/-! What a word of a grouped zero test (`requireNone`) says, and the arms of a `pickW`. -/
+
+theorem isFullMask_xor {a b : BitVec 64} (ha : IsFullMask a) (hb : IsFullMask b) :
+    IsFullMask (a ^^^ b) := by
+  unfold IsFullMask at ha hb ⊢
+  rw [BitVec.getLsbD_xor, ha, hb]
+  cases a.getLsbD 0 <;> cases b.getLsbD 0 <;> decide
+
+theorem bit0_xor_eq {x y : BitVec 64} {bx by_ : Bool}
+    (hx : x.getLsbD 0 = bx) (hy : y.getLsbD 0 = by_) :
+    (x ^^^ y).getLsbD 0 = Bool.xor bx by_ := by
+  rw [BitVec.getLsbD_xor, hx, hy]
+
+theorem group_zero {x : BitVec 64} (h : (neZeroMask64 x).getLsbD 0 = false) : x = 0#64 := by
+  change (maskOf (decide (x ≠ 0#64))).getLsbD 0 = false at h
+  rwa [maskOf_getLsbD_zero, decide_eq_false_iff_not, Classical.not_not] at h
+
+theorem group_left {x y : BitVec 64} (h : x ||| y = 0#64) : x = 0#64 := (or_eq_zero_iff_and.mp h).1
+theorem group_right {x y : BitVec 64} (h : x ||| y = 0#64) : y = 0#64 := (or_eq_zero_iff_and.mp h).2
+
+theorem group_bit0 {x : BitVec 64} (h : x = 0#64) : x.getLsbD 0 = false := by rw [h]; rfl
+
+theorem group_eq {a b : BitVec 64} (h : a ^^^ b = 0#64) : a = b := xor_eq_zero_iff_eq.mp h
+
+theorem group_eq_when {cond a b : BitVec 64} (hMask : IsFullMask cond)
+    (h : cond &&& (a ^^^ b) = 0#64) : cond.getLsbD 0 = true → a = b := fun hc => by
+  rw [hMask, hc, show maskOf true = BitVec.allOnes 64 from rfl, BitVec.allOnes_and] at h
+  exact xor_eq_zero_iff_eq.mp h
+
+theorem arm_on {m v : BitVec 64} {b : Bool} (hm : IsFullMask m) (hb : m.getLsbD 0 = b) (h : b = true) :
+    m &&& v = v := by rw [hm, hb, h]; exact BitVec.allOnes_and
+
+theorem arm_off {m v : BitVec 64} {b : Bool} (hm : IsFullMask m) (hb : m.getLsbD 0 = b) (h : (!b) = true) :
+    m &&& v = 0#64 := by
+  rw [Bool.not_eq_true'] at h; rw [hm, hb, h]; simp [maskOf]
+
+theorem pick_right {a b c : BitVec 64} (ha : a = 0#64) (hb : b = c) : a ^^^ b = c := by
+  rw [ha, hb, BitVec.zero_xor]
+theorem pick_left {a b c : BitVec 64} (ha : a = c) (hb : b = 0#64) : a ^^^ b = c := by
+  rw [ha, hb, BitVec.xor_zero]
+
+theorem guard_left {a b : Bool} (h : (a && b) = true) : a = true := (Bool.and_eq_true_iff.mp h).1
+theorem guard_right {a b : Bool} (h : (a && b) = true) : b = true := (Bool.and_eq_true_iff.mp h).2
+
 theorem imp_bit0_true {g : BitVec 64} {b : Bool} {Q : Prop}
     (heq : g.getLsbD 0 = b) (h : g.getLsbD 0 = true → Q) :
     b = true → Q := by
@@ -293,6 +341,10 @@ private def inlineConst (lctx : LocalContext) (e : LExpr) : LExpr :=
   match peekLet? lctx e with
   | some v => if !v.hasFVar then v else e
   | none => e
+
+/-- The literal of 64 ones, the condition of a check that always runs. -/
+private def isOnes (e : LExpr) : Bool :=
+  e.isAppOfArity ``BitVec.ofNat 2 && e.getAppArgs[1]!.nat? == some (2 ^ 64 - 1)
 
 private def matchXor? (lctx : LocalContext) (e : LExpr) : Option (LExpr × LExpr) := do
   let v := (peekLet? lctx e).getD e
@@ -338,6 +390,46 @@ private def matchHashDiff4? (lctx : LocalContext) (oExpr : LExpr) :
   let (a2, b2) ← matchXor? lctx d2
   let (a3, b3) ← matchXor? lctx d3
   some (a0, a1, a2, a3, b0, b1, b2, b3)
+
+/-- An arm `m &&& v` of a `pickW`: the word, its mask, value, mask proof, guard and guard proof. -/
+private structure PickArm where
+  (m v isMask guard isGuard : LExpr)
+  deriving Inhabited
+
+/-- A `pickW` read back off its wires: the XOR of its arms. -/
+private inductive PickTree where
+  | arm (i : Nat)
+  | xor (x y : LExpr) (l r : PickTree)
+
+private partial def pickTree? (lctx : LocalContext) (mask? : LExpr → Option LExpr)
+    (bit0? : LExpr → Option (LExpr × LExpr)) (arms : Array PickArm) (e : LExpr) :
+    Option (PickTree × Array PickArm) := do
+  if let some (m, v) := matchAnd? lctx e then
+    let (b, pb) ← bit0? m
+    return (.arm arms.size, arms.push ⟨m, v, ← mask? m, b, pb⟩)
+  let v := (peekLet? lctx e).getD e
+  guard (v.isAppOfArity ``HXor.hXor 6)
+  let x := v.getAppArgs[4]!
+  let y := v.getAppArgs[5]!
+  let (l, arms) ← pickTree? lctx mask? bit0? arms x
+  let (r, arms) ← pickTree? lctx mask? bit0? arms y
+  return (.xor x y l r, arms)
+
+/-- The value of a `pickW` when arm `on` (or none) has its mask, by the proofs `hs` that the others do not. -/
+private def PickTree.eval (arms : Array PickArm) (hs : Array LExpr) (on : Option Nat) :
+    PickTree → LExpr × LExpr × Bool
+  | .arm i =>
+    let a := arms[i]!
+    if on == some i then
+      (a.v, mkAppN (mkConst ``arm_on) #[a.m, a.v, a.guard, a.isMask, a.isGuard, hs[i]!], true)
+    else
+      (mkApp2 (mkConst ``BitVec.ofNat) (mkNatLit 64) (mkNatLit 0),
+        mkAppN (mkConst ``arm_off) #[a.m, a.v, a.guard, a.isMask, a.isGuard, hs[i]!], false)
+  | .xor x y l r =>
+    let (vl, pl, onL) := l.eval arms hs on
+    let (vr, pr, onR) := r.eval arms hs on
+    if onL then (vl, mkAppN (mkConst ``pick_left) #[x, y, vl, pl, pr], true)
+    else (vr, mkAppN (mkConst ``pick_right) #[x, y, vr, pl, pr], onR)
 
 /-- Single-pass $O(N)$ `MetaM` post-processor for `sop_bvcgen`:
 1. Computes `IsFullMask` proofs and pure `Bool` bit-0 equations (`g.getLsbD 0 = B_g`) across all
@@ -406,6 +498,16 @@ elab "sop_norm_traps" : tactic => withMainContext do
         let bArg := val.getAppArgs[0]!
         maskMap := maskMap.insert fid (mkApp (mkConst ``isFullMask_maskOf) bArg)
         bit0Map := bit0Map.insert fid (bArg, mkApp (mkConst ``maskOf_getLsbD_zero) bArg)
+      else if isOnes val then
+        maskMap := maskMap.insert fid (mkConst ``isFullMask_ones)
+      else if val.isAppOfArity ``HXor.hXor 6 then
+        let x := val.getAppArgs[4]!
+        let y := val.getAppArgs[5]!
+        if let (some px, some py) := (lookupMask? maskMap x, lookupMask? maskMap y) then
+          maskMap := maskMap.insert fid (mkApp4 (mkConst ``isFullMask_xor) x y px py)
+        if let (some (bx, pfx), some (by_, pfy)) := (lookupBit0? bit0Map x, lookupBit0? bit0Map y) then
+          bit0Map := bit0Map.insert fid
+            (mkApp2 (mkConst ``Bool.xor) bx by_, mkApp6 (mkConst ``bit0_xor_eq) x y bx by_ pfx pfy)
       else if val.isAppOfArity ``Complement.complement 3 then
         let x := val.getAppArgs[2]!
         if let some px := lookupMask? maskMap x then
@@ -449,6 +551,8 @@ elab "sop_norm_traps" : tactic => withMainContext do
 
   let rewriteGuardImp (cond : LExpr) (isTrue : Bool) (qTy : LExpr) (rawPf : LExpr) :
       MetaM (LExpr × LExpr) := do
+    if isTrue && isOnes (inlineConst lctx cond) then
+      return (qTy, mkApp rawPf (mkConst ``ones_bit0))
     if let some (bExpr, eqPf) := lookupBit0? bit0Map cond then
       let lhs ← mkEq bExpr (mkConst (if isTrue then ``Bool.true else ``Bool.false))
       let ty ← mkArrow lhs qTy
@@ -461,6 +565,116 @@ elab "sop_norm_traps" : tactic => withMainContext do
       let ty ← mkArrow lhs qTy
       return (ty, rawPf)
 
+  -- What `vc.getLsbD 0 = false` says of a trap's word `vc`:
+  let ofBit (vc pf : LExpr) : MetaM (Option (LExpr × LExpr)) := do
+    let mut extracted? : Option (LExpr × LExpr) := none
+    -- Case 1: `vc := ~~~ok` (`requireMask` / `requireLt`)
+    if let some ok := matchNot? lctx vc then
+      if let some (la, lb) := matchLtu? lctx ok then
+        let pTy ← mkAppM ``LT.lt #[
+          mkApp2 (mkConst ``BitVec.toNat) (mkNatLit 64) la,
+          mkApp2 (mkConst ``BitVec.toNat) (mkNatLit 64) lb]
+        extracted? := some (pTy, mkApp3 (mkConst ``trap_requireLt) la lb pf)
+      else if let some (bOk, eqOk) := lookupBit0? bit0Map ok then
+        let pTy ← mkEq bOk (mkConst ``Bool.true)
+        let raw := mkApp2 (mkConst ``trap_requireMask) ok pf
+        extracted? := some (pTy, mkApp4 (mkConst ``eq_bit0_true) ok bOk eqOk raw)
+      else
+        let b0 ← mkAppM ``BitVec.getLsbD #[ok, mkNatLit 0]
+        let pTy ← mkEq b0 (mkConst ``Bool.true)
+        extracted? := some (pTy, mkApp2 (mkConst ``trap_requireMask) ok pf)
+    -- Case 2: `vc := neZeroMask64 inner` (`requireEq` / `requireEqWhen` / `requireHashEq`)
+    else if let some inner := matchNeZero? lctx vc then
+      if let some (xa, xb) := matchXor? lctx inner then
+        let pTy ← mkEq xa xb
+        extracted? := some (pTy, mkApp3 (mkConst ``trap_requireEq) xa xb pf)
+      else if let some (cond, d) := matchAnd? lctx inner then
+        if let (some (xa, xb), some hMask) := (matchXor? lctx d, lookupMask? maskMap cond) then
+          let qTy ← mkEq xa xb
+          let raw := mkApp5 (mkConst ``trap_requireEqWhen) cond xa xb hMask pf
+          extracted? := some (← rewriteGuardImp cond true qTy raw)
+      else if let some (a0, a1, a2, a3, b0, b1, b2, b3) := matchHashDiff4? lctx inner then
+        let e0 ← mkEq a0 b0; let e1 ← mkEq a1 b1; let e2 ← mkEq a2 b2; let e3 ← mkEq a3 b3
+        let pTy := mkApp2 (mkConst ``And) e0 (mkApp2 (mkConst ``And) e1 (mkApp2 (mkConst ``And) e2 e3))
+        let pf := mkAppN (mkConst ``trap_requireHashEq) #[a0, a1, a2, a3, b0, b1, b2, b3, pf]
+        extracted? := some (pTy, pf)
+    -- Case 3: `vc := cond &&& second` (`requireWhen` / `requireLtWhen` / `requireHashEqWhen`)
+    else if let some (cond, second) := matchAnd? lctx vc then
+      if let some ok := matchNot? lctx second then
+        if let some (la, lb) := matchLtu? lctx ok then
+          let qTy ← mkAppM ``LT.lt #[
+            mkApp2 (mkConst ``BitVec.toNat) (mkNatLit 64) la,
+            mkApp2 (mkConst ``BitVec.toNat) (mkNatLit 64) lb]
+          let raw := mkApp4 (mkConst ``trap_requireLtWhen) cond la lb pf
+          extracted? := some (← rewriteGuardImp cond true qTy raw)
+        else if let some (bOk, eqOk) := lookupBit0? bit0Map ok then
+          let qTy ← mkEq bOk (mkConst ``Bool.true)
+          let rawImp := mkApp3 (mkConst ``trap_requireWhen) cond ok pf
+          let b0Cond ← mkAppM ``BitVec.getLsbD #[cond, mkNatLit 0]
+          let cEq ← mkEq b0Cond (mkConst ``Bool.true)
+          let composed ← withLocalDeclD `hc cEq fun hc => do
+            let okTrue := mkApp rawImp hc
+            let bTrue := mkApp4 (mkConst ``eq_bit0_true) ok bOk eqOk okTrue
+            mkLambdaFVars #[hc] bTrue
+          extracted? := some (← rewriteGuardImp cond true qTy composed)
+        else
+          let b0Ok ← mkAppM ``BitVec.getLsbD #[ok, mkNatLit 0]
+          let qTy ← mkEq b0Ok (mkConst ``Bool.true)
+          let raw := mkApp3 (mkConst ``trap_requireWhen) cond ok pf
+          extracted? := some (← rewriteGuardImp cond true qTy raw)
+      else if let some oExpr := matchNeZero? lctx second then
+        if let some (a0, a1, a2, a3, b0, b1, b2, b3) := matchHashDiff4? lctx oExpr then
+          let e0 ← mkEq a0 b0; let e1 ← mkEq a1 b1; let e2 ← mkEq a2 b2; let e3 ← mkEq a3 b3
+          let qTy := mkApp2 (mkConst ``And) e0 (mkApp2 (mkConst ``And) e1 (mkApp2 (mkConst ``And) e2 e3))
+          let raw := mkAppN (mkConst ``trap_requireHashEqWhen) #[cond, a0, a1, a2, a3, b0, b1, b2, b3, pf]
+          extracted? := some (← rewriteGuardImp cond true qTy raw)
+    return extracted?
+
+  -- What `e = 0#64` says of one word of a grouped test:
+  let ofZero (e pf : LExpr) : MetaM (Array (LExpr × LExpr)) := do
+    if let some (a, b) := matchXor? lctx e then
+      return #[(← mkEq a b, mkApp3 (mkConst ``group_eq) a b pf)]
+    if let some (cond, d) := matchAnd? lctx e then
+      if let (some (a, b), some hMask) := (matchXor? lctx d, lookupMask? maskMap cond) then
+        let raw := mkApp5 (mkConst ``group_eq_when) cond a b hMask pf
+        if let (some (bc, pc), some (tree, arms)) := (lookupBit0? bit0Map cond,
+            pickTree? lctx (lookupMask? maskMap) (lookupBit0? bit0Map) #[] b) then
+          -- one fact for each arm, under the guard that it is the one, and one for none
+          let guarded := mkApp5 (mkConst ``imp_bit0_true) cond bc (← mkEq a b) pc raw
+          let mut out := #[]
+          for on in (List.range arms.size).map some ++ [none] do
+            let guards := arms.mapIdx fun i arm =>
+              if on == some i then arm.guard else mkApp (mkConst ``Bool.not) arm.guard
+            let tail := guards.pop.foldr (fun g acc => mkApp2 (mkConst ``Bool.and) g acc) guards.back!
+            let whole := mkApp2 (mkConst ``Bool.and) bc tail
+            let (ty, prf) ← withLocalDeclD `hg (← mkEq whole (mkConst ``Bool.true)) fun hg => do
+              let hc := mkApp3 (mkConst ``guard_left) bc tail hg
+              let mut h := mkApp3 (mkConst ``guard_right) bc tail hg
+              let mut hs := #[]
+              for i in [0:guards.size] do
+                if i + 1 == guards.size then hs := hs.push h
+                else
+                  let rest := (guards.extract (i + 1) (guards.size - 1)).foldr
+                    (fun g acc => mkApp2 (mkConst ``Bool.and) g acc) guards.back!
+                  hs := hs.push (mkApp3 (mkConst ``guard_left) guards[i]! rest h)
+                  h := mkApp3 (mkConst ``guard_right) guards[i]! rest h
+              let (v, pv, _) := tree.eval arms hs on
+              let q ← mkEq a (inlineConst lctx v)
+              let eqs ← mkEqTrans (mkApp guarded hc) (← mkExpectedTypeHint pv (← mkEq b v))
+              return (← mkArrow (← mkEq whole (mkConst ``Bool.true)) q, ← mkLambdaFVars #[hg] eqs)
+            out := out.push (ty, prf)
+          return out
+        return #[← rewriteGuardImp cond true (← mkEq a b) raw]
+    return (← ofBit e (mkApp2 (mkConst ``group_bit0) e pf)).toArray
+
+  -- The words of a grouped test, in the order they were listed:
+  let rec ofGroup (fuel : Nat) (e pf : LExpr) : MetaM (Array (LExpr × LExpr)) := do
+    match fuel, matchOr? lctx e with
+    | fuel + 1, some (x, y) =>
+      return (← ofGroup fuel x (mkApp3 (mkConst ``group_left) x y pf)) ++
+        (← ofGroup fuel y (mkApp3 (mkConst ``group_right) x y pf))
+    | _, _ => ofZero e pf
+
   for decl in lctx do
     if decl.value?.isNone then
       let uname := decl.userName.toString
@@ -472,72 +686,15 @@ elab "sop_norm_traps" : tactic => withMainContext do
           let rhs := ty.getAppArgs[2]!
           if rhs.isConstOf ``Bool.false && lhs.isAppOfArity ``BitVec.getLsbD 3 then
             let vc := lhs.getAppArgs[1]!
-            let mut extracted? : Option (LExpr × LExpr) := none
-            -- Case 1: `vc := ~~~ok` (`requireMask` / `requireLt`)
-            if let some ok := matchNot? lctx vc then
-              if let some (la, lb) := matchLtu? lctx ok then
-                let pTy ← mkAppM ``LT.lt #[
-                  mkApp2 (mkConst ``BitVec.toNat) (mkNatLit 64) la,
-                  mkApp2 (mkConst ``BitVec.toNat) (mkNatLit 64) lb]
-                extracted? := some (pTy, mkApp3 (mkConst ``trap_requireLt) la lb hFVar)
-              else if let some (bOk, eqOk) := lookupBit0? bit0Map ok then
-                let pTy ← mkEq bOk (mkConst ``Bool.true)
-                let raw := mkApp2 (mkConst ``trap_requireMask) ok hFVar
-                extracted? := some (pTy, mkApp4 (mkConst ``eq_bit0_true) ok bOk eqOk raw)
-              else
-                let b0 ← mkAppM ``BitVec.getLsbD #[ok, mkNatLit 0]
-                let pTy ← mkEq b0 (mkConst ``Bool.true)
-                extracted? := some (pTy, mkApp2 (mkConst ``trap_requireMask) ok hFVar)
-            -- Case 2: `vc := neZeroMask64 inner` (`requireEq` / `requireEqWhen` / `requireHashEq`)
-            else if let some inner := matchNeZero? lctx vc then
-              if let some (xa, xb) := matchXor? lctx inner then
-                let pTy ← mkEq xa xb
-                extracted? := some (pTy, mkApp3 (mkConst ``trap_requireEq) xa xb hFVar)
-              else if let some (cond, d) := matchAnd? lctx inner then
-                if let (some (xa, xb), some hMask) := (matchXor? lctx d, lookupMask? maskMap cond) then
-                  let qTy ← mkEq xa xb
-                  let raw := mkApp5 (mkConst ``trap_requireEqWhen) cond xa xb hMask hFVar
-                  extracted? := some (← rewriteGuardImp cond true qTy raw)
-              else if let some (a0, a1, a2, a3, b0, b1, b2, b3) := matchHashDiff4? lctx inner then
-                let e0 ← mkEq a0 b0; let e1 ← mkEq a1 b1; let e2 ← mkEq a2 b2; let e3 ← mkEq a3 b3
-                let pTy := mkApp2 (mkConst ``And) e0 (mkApp2 (mkConst ``And) e1 (mkApp2 (mkConst ``And) e2 e3))
-                let pf := mkAppN (mkConst ``trap_requireHashEq) #[a0, a1, a2, a3, b0, b1, b2, b3, hFVar]
-                extracted? := some (pTy, pf)
-            -- Case 3: `vc := cond &&& second` (`requireWhen` / `requireLtWhen` / `requireHashEqWhen`)
-            else if let some (cond, second) := matchAnd? lctx vc then
-              if let some ok := matchNot? lctx second then
-                if let some (la, lb) := matchLtu? lctx ok then
-                  let qTy ← mkAppM ``LT.lt #[
-                    mkApp2 (mkConst ``BitVec.toNat) (mkNatLit 64) la,
-                    mkApp2 (mkConst ``BitVec.toNat) (mkNatLit 64) lb]
-                  let raw := mkApp4 (mkConst ``trap_requireLtWhen) cond la lb hFVar
-                  extracted? := some (← rewriteGuardImp cond true qTy raw)
-                else if let some (bOk, eqOk) := lookupBit0? bit0Map ok then
-                  let qTy ← mkEq bOk (mkConst ``Bool.true)
-                  let rawImp := mkApp3 (mkConst ``trap_requireWhen) cond ok hFVar
-                  let b0Cond ← mkAppM ``BitVec.getLsbD #[cond, mkNatLit 0]
-                  let cEq ← mkEq b0Cond (mkConst ``Bool.true)
-                  let composed ← withLocalDeclD `hc cEq fun hc => do
-                    let okTrue := mkApp rawImp hc
-                    let bTrue := mkApp4 (mkConst ``eq_bit0_true) ok bOk eqOk okTrue
-                    mkLambdaFVars #[hc] bTrue
-                  extracted? := some (← rewriteGuardImp cond true qTy composed)
-                else
-                  let b0Ok ← mkAppM ``BitVec.getLsbD #[ok, mkNatLit 0]
-                  let qTy ← mkEq b0Ok (mkConst ``Bool.true)
-                  let raw := mkApp3 (mkConst ``trap_requireWhen) cond ok hFVar
-                  extracted? := some (← rewriteGuardImp cond true qTy raw)
-              else if let some oExpr := matchNeZero? lctx second then
-                if let some (a0, a1, a2, a3, b0, b1, b2, b3) := matchHashDiff4? lctx oExpr then
-                  let e0 ← mkEq a0 b0; let e1 ← mkEq a1 b1; let e2 ← mkEq a2 b2; let e3 ← mkEq a3 b3
-                  let qTy := mkApp2 (mkConst ``And) e0 (mkApp2 (mkConst ``And) e1 (mkApp2 (mkConst ``And) e2 e3))
-                  let raw := mkAppN (mkConst ``trap_requireHashEqWhen) #[cond, a0, a1, a2, a3, b0, b1, b2, b3, hFVar]
-                  extracted? := some (← rewriteGuardImp cond true qTy raw)
-
-            if let some (nTy, nPf) := extracted? then
+            let mut facts := (← ofBit vc hFVar).toArray
+            if facts.isEmpty then
+              if let some inner := matchNeZero? lctx vc then
+                if (matchOr? lctx inner).isSome then
+                  facts ← ofGroup 512 inner (mkApp2 (mkConst ``group_zero) inner hFVar)
+            for (nTy, nPf) in facts do
               counter := counter + 1
               newFacts := newFacts.push (Name.mkSimple s!"hn{counter}", nTy, nPf)
-              toClear := toClear.push decl.fvarId
+            unless facts.isEmpty do toClear := toClear.push decl.fvarId
       else if uname.startsWith "hcallT" || uname.startsWith "hallocT" || uname.startsWith "hhashT" ||
               uname.startsWith "hcallF" || uname.startsWith "hallocF" || uname.startsWith "hhashF" then
         if ty.isForall && !ty.bindingBody!.hasLooseBVars then
@@ -572,6 +729,9 @@ private theorem bool_and_false_left {a b : Bool} (ha : a = false) :
 
 private theorem bool_and_false_right {a b : Bool} (hb : b = false) :
     (a && b) = false := by rw [hb, Bool.and_false]
+
+private theorem bool_xor_of {a b x y : Bool} (ha : a = x) (hb : b = y) :
+    Bool.xor a b = Bool.xor x y := by rw [ha, hb]
 
 private theorem bool_or_true_left {a b : Bool} (ha : a = true) :
     (a || b) = true := by rw [ha]; rfl
@@ -665,7 +825,22 @@ private def fastDefEqNoMux (a b : LExpr) : MetaM Bool := do
   if a' == b' then return true
   withConfig (fun cfg => { cfg with zeta := false, zetaDelta := false, transparency := .instances }) (isDefEq a' b')
 
-private partial def evalGuardBool
+/-- The guards already evaluated against the facts of one `sop_fire`. -/
+private abbrev GuardCache := IO.Ref (Std.HashMap LExpr (Option (Bool × LExpr)))
+
+mutual
+
+private partial def evalGuardBool (cache : GuardCache)
+    (eqFacts : Array (LExpr × LExpr × LExpr))
+    (posFacts : Array (LExpr × LExpr))
+    (negFacts : Array (LExpr × LExpr))
+    (e : LExpr) : MetaM (Option (Bool × LExpr)) := do
+  if let some r := (← cache.get)[e]? then return r
+  let r ← evalGuardStep cache eqFacts posFacts negFacts e
+  cache.modify (·.insert e r)
+  return r
+
+private partial def evalGuardStep (cache : GuardCache)
     (eqFacts : Array (LExpr × LExpr × LExpr))
     (posFacts : Array (LExpr × LExpr))
     (negFacts : Array (LExpr × LExpr))
@@ -676,38 +851,44 @@ private partial def evalGuardBool
     return some (false, mkApp2 (mkConst ``Eq.refl [Level.one]) (mkConst ``Bool) (mkConst ``Bool.false))
   else if e.isAppOfArity ``Bool.not 1 then
     let a := e.getAppArgs[0]!
-    match ← evalGuardBool eqFacts posFacts negFacts a with
+    match ← evalGuardBool cache eqFacts posFacts negFacts a with
     | some (true, pa)  => return some (false, mkApp2 (mkConst ``bool_not_of_true) a pa)
     | some (false, pa) => return some (true,  mkApp2 (mkConst ``bool_not_false') a pa)
     | none             => return none
   else if e.isAppOfArity ``Bool.and 2 then
     let args := e.getAppArgs
     let a := args[0]!; let b := args[1]!
-    match ← evalGuardBool eqFacts posFacts negFacts a with
+    match ← evalGuardBool cache eqFacts posFacts negFacts a with
     | some (false, pa) =>
       return some (false, mkApp3 (mkConst ``bool_and_false_left) a b pa)
     | some (true, pa) =>
-      match ← evalGuardBool eqFacts posFacts negFacts b with
+      match ← evalGuardBool cache eqFacts posFacts negFacts b with
       | some (true, pb)  => return some (true,  mkApp4 (mkConst ``bool_and_true_true) a b pa pb)
       | some (false, pb) => return some (false, mkApp3 (mkConst ``bool_and_false_right) a b pb)
       | none             => return none
     | none =>
-      match ← evalGuardBool eqFacts posFacts negFacts b with
+      match ← evalGuardBool cache eqFacts posFacts negFacts b with
       | some (false, pb) => return some (false, mkApp3 (mkConst ``bool_and_false_right) a b pb)
       | _                => return none
+  else if e.isAppOfArity ``Bool.xor 2 then
+    let args := e.getAppArgs
+    let a := args[0]!; let b := args[1]!
+    let some (x, pa) ← evalGuardBool cache eqFacts posFacts negFacts a | return none
+    let some (y, pb) ← evalGuardBool cache eqFacts posFacts negFacts b | return none
+    return some (x != y, mkAppN (mkConst ``bool_xor_of) #[a, b, toExpr x, toExpr y, pa, pb])
   else if e.isAppOfArity ``Bool.or 2 then
     let args := e.getAppArgs
     let a := args[0]!; let b := args[1]!
-    match ← evalGuardBool eqFacts posFacts negFacts a with
+    match ← evalGuardBool cache eqFacts posFacts negFacts a with
     | some (true, pa) =>
       return some (true, mkApp3 (mkConst ``bool_or_true_left) a b pa)
     | some (false, pa) =>
-      match ← evalGuardBool eqFacts posFacts negFacts b with
+      match ← evalGuardBool cache eqFacts posFacts negFacts b with
       | some (true, pb)  => return some (true,  mkApp3 (mkConst ``bool_or_true_right) a b pb)
       | some (false, pb) => return some (false, mkApp4 (mkConst ``bool_or_false_false) a b pa pb)
       | none             => return none
     | none =>
-      match ← evalGuardBool eqFacts posFacts negFacts b with
+      match ← evalGuardBool cache eqFacts posFacts negFacts b with
       | some (true, pb)  => return some (true, mkApp3 (mkConst ``bool_or_true_right) a b pb)
       | _                => return none
   else if e.isAppOfArity ``decide 2 then
@@ -764,6 +945,8 @@ private partial def evalGuardBool
   else
     return none
 
+end
+
 /-- Specializes active guard implications `B_cond = true/false → Q` into `Q` and prunes inactive
 branch hypotheses from `LocalContext` in $< 5\text{ms}$ via direct short-circuiting `MetaM`
 `Bool` evaluation (zero `evalTacticAt`, zero `simp`, zero `omega`!). -/
@@ -812,6 +995,7 @@ elab "sop_fire" : tactic => withMainContext do
       else if ty.isAppOfArity ``LT.lt 4 || ty.isAppOfArity ``LE.le 4 then
         posFacts := posFacts.push (ty, hFVar)
 
+  let cache : GuardCache ← IO.mkRef {}
   let mut fired : Array (Name × LExpr × LExpr) := #[]
   let mut dead : Array FVarId := #[]
   let mut idx : Nat := 0
@@ -827,7 +1011,7 @@ elab "sop_fire" : tactic => withMainContext do
           let rhs := dArgs[2]!
           if rhs.isConstOf ``Bool.true || rhs.isConstOf ``Bool.false then
             let want := rhs.isConstOf ``Bool.true
-            if let some (got, pfGot) ← evalGuardBool eqFacts posFacts negFacts bExpr then
+            if let some (got, pfGot) ← evalGuardBool cache eqFacts posFacts negFacts bExpr then
               if got == want then
                 idx := idx + 1
                 let pfCod := mkApp (mkFVar decl.fvarId) pfGot

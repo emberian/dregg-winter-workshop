@@ -43,16 +43,19 @@ private theorem sub1Sat_toNat (x : BitVec 64) (hx : x.toNat < 65536) :
     simp only [muxVal64, hm, ↓reduceIte, BitVec.toNat_sub, BitVec.toNat_ofNat]
     omega
 
+/-- The kernel reads the region's constants as literals. -/
+private theorem domHolSem_lit : domHolSem = 6505536850969840945#64 := by decide
+
 /-- `R_4 (HOL): zhNodeSrc` satisfies its `NodeEntryCert` contract (`rowOk`, `NodeCanonicalFields`,
 `NodeSemHashStep`, and `absCovered` witness). -/
 theorem zhNodeSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
     RegionSatisfiesContract zkHolSemBook (ScopedSemSponge H QRun) (zkHolContracts H QRun) zhNodeSrc := by
-  apply regionSatisfiesContract_of_opsBWP0 zkHolSemBook (ScopedSemSponge H QRun) (zkHolContracts H QRun)
-    zhNodeSrc rfl (by decide +kernel)
+  refine regionSatisfiesContract_of_opsBWP0 zkHolSemBook (ScopedSemSponge H QRun) (zkHolContracts H QRun)
+    zhNodeSrc (by decide +kernel) (by decide +kernel) ?_
   intro mem itemPtr bundlePtr fuelIn
-  sop_bvcgen
+  sop_bvcgen (kernel)
   sop_norm_traps
-  simp only [zkHolContracts, show zhNodeSrc.regionId = 4 from rfl]
+  simp only [zkHolContracts, show zhNodeSrc.regionId = 4 by decide +kernel]
   -- Extract the 3 allocations at the end of `zhNodeSrc` (`hdrOut`, `semOut`, `ret`):
   have hRetPair : mem _ = (_, _) := ‹mem _ = (_, _)›
   refine ⟨_, _, hRetPair, ?_, ?_⟩
@@ -65,9 +68,9 @@ theorem zhNodeSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
     let w0 := (mem itemPtr).2
     let w1 := (mem (itemPtr ^^^ 1#64)).1
     let myIdxBv := (mem itemPtr).1 &&& 0xFFFFFFFF#64
-    have hArLen : ar.length = ((mem (bundlePtr + 13#64)).2 &&& 0xFFFF#64).toNat :=
+    have hArLen : ar.length = ((mem (bundlePtr + 13#64)).2 &&& 0xFFFFF#64).toNat :=
       extractHolArena_length mem bundlePtr
-    have hMyLtNA : myIdxBv.toNat < ((mem (bundlePtr + 13#64)).2 &&& 0xFFFF#64).toNat := by
+    have hMyLtNA : myIdxBv.toNat < ((mem (bundlePtr + 13#64)).2 &&& 0xFFFFF#64).toNat := by
       rwa [← hArLen]
     have hMyBv : BitVec.ofNat 64 myIdxBv.toNat = myIdxBv := bv64_ofNat_toNat _
     let tabPtr := (mem ((mem (bundlePtr + 2#64)).1 + BitVec.ofNat 64 myIdxBv.toNat)).2
@@ -127,7 +130,7 @@ theorem zhNodeSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
         refine ⟨ha32, ?_⟩
         rw [bv64_ofNat_toNat]
         unfold extractHolSemAt; dsimp only
-        rw [hTab2]; simp_all (config := { decide := true, zetaDelta := true }) only [readHash4, hashPair, hashPairBlock, muxVal64, isZeroMask64,
+        rw [hTab2]; simp_all (config := { decide := true, zetaDelta := true }) only [domHolSem_lit, readHash4, hashPair, hashPairBlock, muxVal64, isZeroMask64,
           ltuMask64, neZeroMask64, maskOf_getLsbD_zero, maskOf_getElem_zero, decide_true,
           decide_false, ↓reduceIte, reduceCtorEq, Prod.mk.injEq, and_self]
       · intro _ tbExt _ hStrs; refine ⟨?_, by rw [hView0]; trivial⟩
@@ -157,7 +160,7 @@ theorem zhNodeSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
         refine ⟨ha32, ?_⟩
         rw [bv64_ofNat_toNat]
         unfold extractHolSemAt; dsimp only
-        rw [hTab2]; simp_all (config := { decide := true, zetaDelta := true }) only [readHash4, hashPair, hashPairBlock, muxVal64, isZeroMask64,
+        rw [hTab2]; simp_all (config := { decide := true, zetaDelta := true }) only [domHolSem_lit, readHash4, hashPair, hashPairBlock, muxVal64, isZeroMask64,
           ltuMask64, neZeroMask64, maskOf_getLsbD_zero, maskOf_getElem_zero, decide_true,
           decide_false, ↓reduceIte, reduceCtorEq, Prod.mk.injEq, and_self]
       · intro _ tbExt hNames _; refine ⟨?_, by rw [hView1]; trivial⟩
@@ -181,7 +184,7 @@ theorem zhNodeSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
       have hView2 : viewAt ar myIdxBv.toNat = .tyop1 (w0 >>> 32).toNat (w1 &&& 0xFFFFFFFF#64).toNat := by
         rw [hViewMy]; unfold Node.view; rw [df.1, hTagN, df.2.2.1, df.2.2.2.1]; rfl
       have hbLt : (w1 &&& 0xFFFFFFFF#64).toNat < myIdxBv.toNat := ‹_›
-      have hbNA : (w1 &&& 0xFFFFFFFF#64).toNat < ((mem (bundlePtr + 13#64)).2 &&& 0xFFFF#64).toNat :=
+      have hbNA : (w1 &&& 0xFFFFFFFF#64).toNat < ((mem (bundlePtr + 13#64)).2 &&& 0xFFFFF#64).toNat :=
         Nat.lt_trans hbLt hMyLtNA
       refine ⟨hPad0, ⟨by omega, fun h => by omega, fun h => by omega,
         fun _ => by rw [df.2.2.2.2, ‹(w1 >>> 32) = 0#64›]; rfl,
@@ -191,7 +194,7 @@ theorem zhNodeSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
         rw [bv64_ofNat_toNat]
         unfold extractHolSemAt; dsimp only
         rw [bv64_ofNat_toNat, hTab2]
-        simp_all (config := { decide := true, zetaDelta := true }) only [readHash4, hashPair, hashPairBlock, muxVal64, isZeroMask64,
+        simp_all (config := { decide := true, zetaDelta := true }) only [domHolSem_lit, readHash4, hashPair, hashPairBlock, muxVal64, isZeroMask64,
           ltuMask64, neZeroMask64, maskOf_getLsbD_zero, maskOf_getElem_zero, decide_true,
           decide_false, ↓reduceIte, reduceCtorEq, Prod.mk.injEq, and_self]
       · intro _ tbExt hNames _; refine ⟨?_, by rw [hView2]; trivial⟩
@@ -231,7 +234,7 @@ theorem zhNodeSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
         rw [bv64_ofNat_toNat]
         unfold extractHolSemAt; dsimp only
         rw [bv64_ofNat_toNat, bv64_ofNat_toNat, hTab2]
-        simp_all (config := { decide := true, zetaDelta := true }) only [readHash4, hashPair, hashPairBlock, muxVal64, isZeroMask64,
+        simp_all (config := { decide := true, zetaDelta := true }) only [domHolSem_lit, readHash4, hashPair, hashPairBlock, muxVal64, isZeroMask64,
           ltuMask64, neZeroMask64, maskOf_getLsbD_zero, maskOf_getElem_zero, decide_true,
           decide_false, ↓reduceIte, reduceCtorEq, Prod.mk.injEq, and_self]
       · intro _ tbExt hNames _; refine ⟨?_, by rw [hView3]; trivial⟩
@@ -272,7 +275,7 @@ theorem zhNodeSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
         rw [bv64_ofNat_toNat]
         unfold extractHolSemAt; dsimp only
         rw [bv64_ofNat_toNat, hTab2]
-        simp_all (config := { decide := true, zetaDelta := true }) only [readHash4, hashPair, hashPairBlock, muxVal64, isZeroMask64,
+        simp_all (config := { decide := true, zetaDelta := true }) only [domHolSem_lit, readHash4, hashPair, hashPairBlock, muxVal64, isZeroMask64,
           ltuMask64, neZeroMask64, maskOf_getLsbD_zero, maskOf_getElem_zero, decide_true,
           decide_false, ↓reduceIte, reduceCtorEq, Prod.mk.injEq, and_self]
       · intro _ tbExt hNames _; refine ⟨?_, by rw [hView4]; trivial⟩
@@ -310,7 +313,7 @@ theorem zhNodeSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
         rw [bv64_ofNat_toNat]
         unfold extractHolSemAt; dsimp only
         rw [bv64_ofNat_toNat, hTab2]
-        simp_all (config := { decide := true, zetaDelta := true }) only [readHash4, hashPair, hashPairBlock, muxVal64, isZeroMask64,
+        simp_all (config := { decide := true, zetaDelta := true }) only [domHolSem_lit, readHash4, hashPair, hashPairBlock, muxVal64, isZeroMask64,
           ltuMask64, neZeroMask64, maskOf_getLsbD_zero, maskOf_getElem_zero, decide_true,
           decide_false, ↓reduceIte, reduceCtorEq, Prod.mk.injEq, and_self]
       · intro _ tbExt hNames _; refine ⟨?_, by rw [hView5]; trivial⟩
@@ -348,7 +351,7 @@ theorem zhNodeSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
         rw [bv64_ofNat_toNat]
         unfold extractHolSemAt; dsimp only
         rw [bv64_ofNat_toNat, hTab2]
-        simp_all (config := { decide := true, zetaDelta := true }) only [readHash4, hashPair, hashPairBlock, muxVal64, isZeroMask64,
+        simp_all (config := { decide := true, zetaDelta := true }) only [domHolSem_lit, readHash4, hashPair, hashPairBlock, muxVal64, isZeroMask64,
           ltuMask64, neZeroMask64, maskOf_getLsbD_zero, maskOf_getElem_zero, decide_true,
           decide_false, ↓reduceIte, reduceCtorEq, Prod.mk.injEq, and_self]
       · intro _ tbExt _ _; refine ⟨?_, by rw [hView6]; trivial⟩
@@ -390,7 +393,7 @@ theorem zhNodeSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
         refine ⟨haLt, hbLt, hcLt, ?_⟩
         unfold extractHolSemAt; dsimp only
         rw [bv64_ofNat_toNat, bv64_ofNat_toNat, bv64_ofNat_toNat, hTab2]
-        simp_all (config := { decide := true, zetaDelta := true }) only [readHash4, hashPair, hashPairBlock, muxVal64, isZeroMask64,
+        simp_all (config := { decide := true, zetaDelta := true }) only [domHolSem_lit, readHash4, hashPair, hashPairBlock, muxVal64, isZeroMask64,
           ltuMask64, neZeroMask64, maskOf_getLsbD_zero, maskOf_getElem_zero, decide_true,
           decide_false, ↓reduceIte, reduceCtorEq, Prod.mk.injEq, and_self]
       · intro _ tbExt _ _; refine ⟨?_, by rw [hView7]; trivial⟩
@@ -484,7 +487,7 @@ theorem zhNodeSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
         refine ⟨haLt, hbLt, hcLt, ?_⟩
         unfold extractHolSemAt; dsimp only
         rw [bv64_ofNat_toNat, bv64_ofNat_toNat, bv64_ofNat_toNat, hTab2]
-        simp_all (config := { decide := true, zetaDelta := true }) only [readHash4, hashPair, hashPairBlock, muxVal64, isZeroMask64,
+        simp_all (config := { decide := true, zetaDelta := true }) only [domHolSem_lit, readHash4, hashPair, hashPairBlock, muxVal64, isZeroMask64,
           ltuMask64, neZeroMask64, maskOf_getLsbD_zero, maskOf_getElem_zero, decide_true,
           decide_false, ↓reduceIte, reduceCtorEq, Prod.mk.injEq, and_self]
       · intro hMemoPin tbExt _ _
@@ -537,7 +540,7 @@ theorem zhNodeSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
           all_goals first | assumption | omega | rfl
         · -- `absCovered` witness in `memoCertArr[bvMemoIdx]`:
           let bvIdx := (mem (itemPtr ^^^ 1#64)).2
-          have hBvLtNM : bvIdx.toNat < (((mem (bundlePtr + 13#64)).2 >>> 16) &&& 0xFFFF#64).toNat := ‹_›
+          have hBvLtNM : bvIdx.toNat < (((mem (bundlePtr + 13#64)).2 >>> 20) &&& 0xFFFFFF#64).toNat := ‹_›
           obtain ⟨q, hqGet, qk, qc, qs, qe, _, _⟩ :=
             memoPinned_row_fields (tbExt := tbExt) hMemoPin hBvLtNM
           have hMw0 : (mem (mem ((mem (bundlePtr + 2#64)).2 + bvIdx)).2).1 = 3#64 := by
@@ -580,7 +583,7 @@ theorem zhNodeSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
         fun _ => by rw [df.2.1, ‹((w0 >>> 8) &&& 0xFFFF#64) = 0#64›]; rfl⟩, ?_, ?_⟩
       · unfold NodeSemHashStep; rw [hView9]
         unfold extractHolSemAt; dsimp only
-        rw [hTab2]; simp_all (config := { decide := true, zetaDelta := true }) only [readHash4, hashPair, hashPairBlock, muxVal64, isZeroMask64,
+        rw [hTab2]; simp_all (config := { decide := true, zetaDelta := true }) only [domHolSem_lit, readHash4, hashPair, hashPairBlock, muxVal64, isZeroMask64,
           ltuMask64, neZeroMask64, maskOf_getLsbD_zero, maskOf_getElem_zero, decide_true,
           decide_false, ↓reduceIte, reduceCtorEq, Prod.mk.injEq, and_self]
       · intro _ tbExt _ _; exact ⟨by unfold rowOk; rw [hView9], by rw [hView9]; trivial⟩
@@ -609,7 +612,7 @@ theorem zhNodeSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
         refine ⟨haLt, hbLt, ?_⟩
         unfold extractHolSemAt; dsimp only
         rw [bv64_ofNat_toNat, bv64_ofNat_toNat, hTab2]
-        simp_all (config := { decide := true, zetaDelta := true }) only [readHash4, hashPair, hashPairBlock, muxVal64, isZeroMask64,
+        simp_all (config := { decide := true, zetaDelta := true }) only [domHolSem_lit, readHash4, hashPair, hashPairBlock, muxVal64, isZeroMask64,
           ltuMask64, neZeroMask64, maskOf_getLsbD_zero, maskOf_getElem_zero, decide_true,
           decide_false, ↓reduceIte, reduceCtorEq, Prod.mk.injEq, and_self]
       · intro _ tbExt _ _; refine ⟨?_, by rw [hView10]; trivial⟩

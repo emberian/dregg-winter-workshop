@@ -92,14 +92,13 @@ end MemoFoldElab
 /-- `R_6 (HOL): zhMemoSrc` satisfies its `MemoEntryCert` contract (`PanZk.ZkHol.memoOk` across all 11 kinds `0..10`). -/
 theorem zhMemoSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
     RegionSatisfiesContract zkHolSemBook (ScopedSemSponge H QRun) (zkHolContracts H QRun) zhMemoSrc := by
-  apply regionSatisfiesContract_of_opsBWP0 zkHolSemBook (ScopedSemSponge H QRun) (zkHolContracts H QRun)
-    zhMemoSrc rfl (by decide +kernel)
+  refine regionSatisfiesContract_of_opsBWP0 zkHolSemBook (ScopedSemSponge H QRun) (zkHolContracts H QRun)
+    zhMemoSrc (by decide +kernel) (by decide +kernel) ?_
   intro mem itemPtr bundlePtr fuelIn
   sop_bvcgen (kernel)
   sop_norm_traps
   sop_prune_wires
-  simp only [true_implies] at *
-  simp only [zkHolContracts, show zhMemoSrc.regionId = 6 from rfl]
+  simp only [zkHolContracts, show zhMemoSrc.regionId = 6 by decide +kernel]
   obtain ⟨hRet0, hRet1⟩ := ‹mem _ = _ ∧ mem (_ ^^^ 1#64) = _›
   refine ⟨readHash4_of_alloc hRet0 hRet1, ?_⟩
   intro hTab hItemEq hIdxLt
@@ -108,8 +107,8 @@ theorem zhMemoSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
   let ar := extractHolArena mem bundlePtr
   let W  := extractHolWitness mem bundlePtr tbExt
   have hWar : (extractHolWitness mem bundlePtr tbExt).ar = extractHolArena mem bundlePtr := rfl
-  let nA := ((mem (bundlePtr + 13#64)).2 &&& 0xFFFF#64).toNat
-  let nM := (((mem (bundlePtr + 13#64)).2 >>> 16) &&& 0xFFFF#64).toNat
+  let nA := ((mem (bundlePtr + 13#64)).2 &&& 0xFFFFF#64).toNat
+  let nM := (((mem (bundlePtr + 13#64)).2 >>> 20) &&& 0xFFFFFF#64).toNat
   let hdr := (mem itemPtr).1
   let mw0 := (mem itemPtr).2
   let mw1 := (mem (itemPtr ^^^ 1#64)).1
@@ -195,19 +194,17 @@ theorem zhMemoSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
         rw [vS.2.2.2.2.2.2.1 hSTBv]
         by_cases hEqC : sA.toNat = cutBv.toNat
         · have hEqBv : sA = cutBv := BitVec.eq_of_toNat_eq hEqC
+          have hNotGt : ¬ cutBv.toNat < sA.toNat := by omega
           sop_fire_zeta
           simp [hEqC, congrArg BitVec.toNat ‹dstBv = envBv›]
-        · by_cases hGtC : cutBv.toNat < sA.toNat
+        · have hNeBv : sA ≠ cutBv := fun e => hEqC (congrArg BitVec.toNat e)
+          by_cases hGtC : cutBv.toNat < sA.toNat
           · sop_fire_zeta
             have hSub1 : dA.toNat = sA.toNat - 1 := by
-              have hA1 : dA + 1#64 = sA := ‹_›
-              have hdA32 : dA.toNat < 2 ^ 32 := by
-                rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]; have := (mem rD).1.isLt; omega
-              have hN := congrArg BitVec.toNat hA1
-              rw [BitVec.toNat_add, show (1#64 : BitVec 64).toNat = 1 by decide,
-                  Nat.mod_eq_of_lt (by omega)] at hN
-              omega
-            rw [vD.2.2.2.2.2.2.1 ‹dTag = 6#64›, hSub1, congrArg BitVec.toNat ‹dB = sB›]
+              have hN := congrArg BitVec.toNat (show dA = sA - 1#64 from ‹_›)
+              rw [hN, BitVec.toNat_sub, show (1#64 : BitVec 64).toNat = 1 by decide]
+              have := sA.isLt; omega
+            rw [vD.2.2.2.2.2.2.1 (‹dTag = sTag›.trans hSTBv), hSub1, congrArg BitVec.toNat ‹dB = sB›]
             simp [hEqC, hGtC]
           · have hLtC : sA.toNat < cutBv.toNat := by omega
             sop_fire_zeta
@@ -215,7 +212,7 @@ theorem zhMemoSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
       | 7 =>
         have hSTBv : sTag = 7#64 := BitVec.eq_of_toNat_eq hST
         sop_fire_zeta; sop_mux_facts; sop_fire_zeta
-        rw [vS.2.2.2.2.2.2.2.1 hSTBv, vD.2.2.2.2.2.2.2.1 ‹dTag = 7#64›]
+        rw [vS.2.2.2.2.2.2.2.1 hSTBv, vD.2.2.2.2.2.2.2.1 (‹dTag = sTag›.trans hSTBv)]
         obtain ⟨hp1, hd1⟩ := ptrOk_of_memoPinned (tbExt := tbExt) hMemoPin hMyLtNM ‹m1Bv.toNat < myIdx›
           (expK := 0#64) (expC := cutBv) (expS := sA) (expE := envBv)
           (by simp only [readHash4]; assumption) (by simp only [readHash4]; assumption)
@@ -234,7 +231,7 @@ theorem zhMemoSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
       | 8 =>
         have hSTBv : sTag = 8#64 := BitVec.eq_of_toNat_eq hST
         sop_fire_zeta; sop_mux_facts; sop_fire_zeta
-        rw [vS.2.2.2.2.2.2.2.2.1 hSTBv, vD.2.2.2.2.2.2.2.2.1 ‹dTag = 8#64›]
+        rw [vS.2.2.2.2.2.2.2.2.1 hSTBv, vD.2.2.2.2.2.2.2.2.1 (‹dTag = sTag›.trans hSTBv)]
         obtain ⟨hp1, hd1⟩ := ptrOk_of_memoPinned (tbExt := tbExt) hMemoPin hMyLtNM ‹m1Bv.toNat < myIdx›
           (expK := 0#64) (expC := cutBv + 1#64) (expS := sB) (expE := envBv)
           (by simp only [readHash4]; assumption) (by simp only [readHash4]; assumption)
@@ -302,7 +299,7 @@ theorem zhMemoSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
     | 7 =>
       have hSTBv : sTag = 7#64 := BitVec.eq_of_toNat_eq hST
       sop_fire_zeta; sop_mux_facts; sop_fire_zeta
-      rw [vS.2.2.2.2.2.2.2.1 hSTBv, vD.2.2.2.2.2.2.2.1 ‹dTag = 7#64›]
+      rw [vS.2.2.2.2.2.2.2.1 hSTBv, vD.2.2.2.2.2.2.2.1 (‹dTag = sTag›.trans hSTBv)]
       obtain ⟨hp1, hd1⟩ := ptrOk_of_memoPinned (tbExt := tbExt) hMemoPin hMyLtNM ‹m1Bv.toNat < myIdx›
         (expK := 1#64) (expC := cutBv) (expS := sA) (expE := envBv)
         (by simp only [readHash4]; assumption) (by simp only [readHash4]; assumption)
@@ -319,7 +316,7 @@ theorem zhMemoSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
     | 8 =>
       have hSTBv : sTag = 8#64 := BitVec.eq_of_toNat_eq hST
       sop_fire_zeta; sop_mux_facts; sop_fire_zeta
-      rw [vS.2.2.2.2.2.2.2.2.1 hSTBv, vD.2.2.2.2.2.2.2.2.1 ‹dTag = 8#64›]
+      rw [vS.2.2.2.2.2.2.2.2.1 hSTBv, vD.2.2.2.2.2.2.2.2.1 (‹dTag = sTag›.trans hSTBv)]
       obtain ⟨hp1, hd1⟩ := ptrOk_of_memoPinned (tbExt := tbExt) hMemoPin hMyLtNM ‹m1Bv.toNat < myIdx›
         (expK := 1#64) (expC := cutBv + 1#64) (expS := sB) (expE := envBv)
         (by simp only [readHash4]; assumption) (by simp only [readHash4]; assumption)
@@ -501,10 +498,10 @@ theorem zhMemoSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
         have hLo := ‹(if _ then (mem _).1 else 0#64).toNat < _›
         have hHi := ‹_ < (if _ then (mem _).1 else 0#64).toNat›
         memo_fold at hLo hHi
-        have hE1Lt : (eIdxBv + 1#64).toNat < ((mem (bundlePtr + 13#64)).2 >>> 48).toNat := ‹_›
-        have hNEnv16 : ((mem (bundlePtr + 13#64)).2 >>> 48).toNat < 65536 := by
-          rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]; have := (mem (bundlePtr + 13#64)).2.isLt; omega
-        have hEIdxLt16 : eIdxBv.toNat < 65536 := by
+        have hE1Lt : (eIdxBv + 1#64).toNat < ((mem (bundlePtr + 13#64)).1 >>> 40).toNat := ‹_›
+        have hNEnv24 : ((mem (bundlePtr + 13#64)).1 >>> 40).toNat < 2 ^ 24 := by
+          rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]; have := (mem (bundlePtr + 13#64)).1.isLt; omega
+        have hEIdxLt24 : eIdxBv.toNat < 2 ^ 24 := by
           have : eIdxBv.toNat < 2 ^ 32 := by
             rw [BitVec.toNat_and, show (0xFFFFFFFF#64 : BitVec 64).toNat = 2 ^ 32 - 1 by decide,
                 Nat.and_two_pow_sub_one_eq_mod]; omega
@@ -526,7 +523,7 @@ theorem zhMemoSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
         have hKeyF := ‹(if _ then (mem _).1 else 0#64) = _›
         have hDstF := ‹dstBv = (if _ then (mem _).2 else 0#64)›
         memo_fold at hKeyF hDstF
-        have hELt : eIdxBv.toNat < ((mem (bundlePtr + 13#64)).2 >>> 48).toNat := ‹_›
+        have hELt : eIdxBv.toNat < ((mem (bundlePtr + 13#64)).1 >>> 40).toNat := ‹_›
         have hHitEq := envTableSorted_lookTy_hit (tbExt := tbExt) hEnvSort hEid30 hSA32 hELt
           (vLo := (mem (mem ((mem (bundlePtr + 3#64)).2 + eIdxBv)).2).2)
           (by rw [hEIdxBv, ← hQKeyEq]; simpa [hSTBv, hHit, isZeroMask64, neZeroMask64, maskOf_getLsbD_zero] using hKeyF)
@@ -543,7 +540,7 @@ theorem zhMemoSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
     | 2 =>
       have hSTBv : sTag = 2#64 := BitVec.eq_of_toNat_eq hST
       sop_fire_zeta; sop_mux_facts; sop_fire_zeta
-      rw [vS.2.2.1 hSTBv, vD.2.2.1 ‹dTag = 2#64›]
+      rw [vS.2.2.1 hSTBv, vD.2.2.1 (‹dTag = sTag›.trans hSTBv)]
       obtain ⟨hp1, hd1⟩ := ptrOk_of_memoPinned (tbExt := tbExt) hMemoPin hMyLtNM ‹m1Bv.toNat < myIdx›
         (expK := 4#64) (expC := 0#64) (expS := sB) (expE := envBv)
         (by simp only [readHash4]; assumption) (by simp only [readHash4]; assumption)
@@ -555,7 +552,7 @@ theorem zhMemoSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
     | 3 =>
       have hSTBv : sTag = 3#64 := BitVec.eq_of_toNat_eq hST
       sop_fire_zeta; sop_mux_facts; sop_fire_zeta
-      rw [vS.2.2.2.1 hSTBv, vD.2.2.2.1 ‹dTag = 3#64›]
+      rw [vS.2.2.2.1 hSTBv, vD.2.2.2.1 (‹dTag = sTag›.trans hSTBv)]
       obtain ⟨hp1, hd1⟩ := ptrOk_of_memoPinned (tbExt := tbExt) hMemoPin hMyLtNM ‹m1Bv.toNat < myIdx›
         (expK := 4#64) (expC := 0#64) (expS := sB) (expE := envBv)
         (by simp only [readHash4]; assumption) (by simp only [readHash4]; assumption)
@@ -624,7 +621,7 @@ theorem zhMemoSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
     | 7 =>
       have hSTBv : sTag = 7#64 := BitVec.eq_of_toNat_eq hST
       sop_fire_zeta; sop_mux_facts; sop_fire_zeta
-      rw [vS.2.2.2.2.2.2.2.1 hSTBv, vD.2.2.2.2.2.2.2.1 ‹dTag = 7#64›]
+      rw [vS.2.2.2.2.2.2.2.1 hSTBv, vD.2.2.2.2.2.2.2.1 (‹dTag = sTag›.trans hSTBv)]
       obtain ⟨hp1, hd1⟩ := ptrOk_of_memoPinned (tbExt := tbExt) hMemoPin hMyLtNM ‹m1Bv.toNat < myIdx›
         (expK := 5#64) (expC := 0#64) (expS := sA) (expE := envBv)
         (by simp only [readHash4]; assumption) (by simp only [readHash4]; assumption)
@@ -646,7 +643,7 @@ theorem zhMemoSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
     | 8 =>
       have hSTBv : sTag = 8#64 := BitVec.eq_of_toNat_eq hST
       sop_fire_zeta; sop_mux_facts; sop_fire_zeta
-      rw [vS.2.2.2.2.2.2.2.2.1 hSTBv, vD.2.2.2.2.2.2.2.2.1 ‹dTag = 8#64›]
+      rw [vS.2.2.2.2.2.2.2.2.1 hSTBv, vD.2.2.2.2.2.2.2.2.1 (‹dTag = sTag›.trans hSTBv)]
       obtain ⟨hp1, hd1⟩ := ptrOk_of_memoPinned (tbExt := tbExt) hMemoPin hMyLtNM ‹m1Bv.toNat < myIdx›
         (expK := 4#64) (expC := 0#64) (expS := sA) (expE := envBv)
         (by simp only [readHash4]; assumption) (by simp only [readHash4]; assumption)
@@ -712,9 +709,9 @@ theorem zhMemoSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
         have hLo := ‹(if _ then (mem _).1 else 0#64).toNat < _›
         have hHi := ‹_ < (if _ then (mem _).1 else 0#64).toNat›
         memo_fold at hLo hHi
-        have hE1Lt : (eIdxBv + 1#64).toNat < ((mem (bundlePtr + 13#64)).2 >>> 48).toNat := ‹_›
-        have hNEnv16 : ((mem (bundlePtr + 13#64)).2 >>> 48).toNat < 65536 := by
-          rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]; have := (mem (bundlePtr + 13#64)).2.isLt; omega
+        have hE1Lt : (eIdxBv + 1#64).toNat < ((mem (bundlePtr + 13#64)).1 >>> 40).toNat := ‹_›
+        have hNEnv24 : ((mem (bundlePtr + 13#64)).1 >>> 40).toNat < 2 ^ 24 := by
+          rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]; have := (mem (bundlePtr + 13#64)).1.isLt; omega
         have hEIdxLt32 : eIdxBv.toNat < 2 ^ 32 := by
           rw [BitVec.toNat_and, show (0xFFFFFFFF#64 : BitVec 64).toNat = 2 ^ 32 - 1 by decide,
               Nat.and_two_pow_sub_one_eq_mod]; omega
@@ -732,7 +729,7 @@ theorem zhMemoSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
         have hKeyF := ‹(if _ then (mem _).1 else 0#64) = _›
         have hDstF := ‹dstBv = (if _ then (mem _).2 else 0#64)›
         memo_fold at hKeyF hDstF
-        have hELt : eIdxBv.toNat < ((mem (bundlePtr + 13#64)).2 >>> 48).toNat := ‹_›
+        have hELt : eIdxBv.toNat < ((mem (bundlePtr + 13#64)).1 >>> 40).toNat := ‹_›
         have hHitEq := envTableSorted_lookFv_hit (tbExt := tbExt) hEnvSort hTablesOk hEid30 hSrcAr hViewFv hELt
           (vLo := (mem (mem ((mem (bundlePtr + 3#64)).2 + eIdxBv)).2).2)
           (by rw [hEIdxBv, ← hQKeyEq]; simpa [hSTBv, hHit, isZeroMask64, neZeroMask64, maskOf_getLsbD_zero] using hKeyF)
@@ -749,7 +746,7 @@ theorem zhMemoSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
     | 7 =>
       have hSTBv : sTag = 7#64 := BitVec.eq_of_toNat_eq hST
       sop_fire_zeta; sop_mux_facts; sop_fire_zeta
-      rw [vS.2.2.2.2.2.2.2.1 hSTBv, vD.2.2.2.2.2.2.2.1 ‹dTag = 7#64›]
+      rw [vS.2.2.2.2.2.2.2.1 hSTBv, vD.2.2.2.2.2.2.2.1 (‹dTag = sTag›.trans hSTBv)]
       obtain ⟨hp1, hd1⟩ := ptrOk_of_memoPinned (tbExt := tbExt) hMemoPin hMyLtNM ‹m1Bv.toNat < myIdx›
         (expK := 6#64) (expC := 0#64) (expS := sA) (expE := envBv)
         (by simp only [readHash4]; assumption) (by simp only [readHash4]; assumption)
@@ -766,7 +763,7 @@ theorem zhMemoSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
     | 8 =>
       have hSTBv : sTag = 8#64 := BitVec.eq_of_toNat_eq hST
       sop_fire_zeta; sop_mux_facts; sop_fire_zeta
-      rw [vS.2.2.2.2.2.2.2.2.1 hSTBv, vD.2.2.2.2.2.2.2.2.1 ‹dTag = 8#64›]
+      rw [vS.2.2.2.2.2.2.2.2.1 hSTBv, vD.2.2.2.2.2.2.2.2.1 (‹dTag = sTag›.trans hSTBv)]
       obtain ⟨hp1, hd1⟩ := ptrOk_of_memoPinned (tbExt := tbExt) hMemoPin hMyLtNM ‹m1Bv.toNat < myIdx›
         (expK := 6#64) (expC := 0#64) (expS := sB) (expE := envBv)
         (by simp only [readHash4]; assumption) (by simp only [readHash4]; assumption)

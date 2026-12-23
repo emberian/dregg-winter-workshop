@@ -32,14 +32,14 @@ set_option maxRecDepth 8192
 set_option maxHeartbeats 800000
 
 theorem memoTablePinned_of_certs {mem : Heap} {bundlePtr : BitVec 64}
-    (hM : ∀ j < (((mem (bundlePtr + 13#64)).2 >>> 16) &&& 0xFFFF#64).toNat, MemoEntryCert mem bundlePtr j) :
+    (hM : ∀ j < (((mem (bundlePtr + 13#64)).2 >>> 20) &&& 0xFFFFFF#64).toNat, MemoEntryCert mem bundlePtr j) :
     MemoTablePinned mem bundlePtr := by
   intro j hj
   have hc := hM j hj (by rw [extractHolMemo_length]; exact hj)
   exact hc.1
 
 theorem stepTablePinned_of_certs {H : Sponge64} {QRun : Block64 → Prop} {mem : Heap} {bundlePtr : BitVec 64}
-    (hS : ∀ k < (((mem (bundlePtr + 13#64)).2 >>> 32) &&& 0xFFFF#64).toNat, StepEntryCert H QRun mem bundlePtr k) :
+    (hS : ∀ k < ((mem (bundlePtr + 13#64)).2 >>> 44).toNat, StepEntryCert H QRun mem bundlePtr k) :
     StepTablePinned mem bundlePtr := by
   intro k hk
   exact (hS k hk hk).1
@@ -123,14 +123,14 @@ theorem zkHolRootContract_implies_deriv
       have hMemoPin : MemoTablePinned mem bundlePtr := memoTablePinned_of_certs hMemoCerts
       have hStepPin : StepTablePinned mem bundlePtr := stepTablePinned_of_certs hStepCerts
       have hArLen : (extractHolArena mem bundlePtr).length =
-          ((mem (bundlePtr + 13#64)).2 &&& 0xFFFF#64).toNat :=
+          ((mem (bundlePtr + 13#64)).2 &&& 0xFFFFF#64).toNat :=
         extractHolArena_length mem bundlePtr
       have hArenaOk : arenaOk D.w.ar D.w.tb = true := by
         unfold arenaOk
         rw [List.all_eq_true]
         intro idx hIdxR
         rw [List.mem_range] at hIdxR
-        have hIdxNA : idx < ((mem (bundlePtr + 13#64)).2 &&& 0xFFFF#64).toNat := by
+        have hIdxNA : idx < ((mem (bundlePtr + 13#64)).2 &&& 0xFFFFF#64).toNat := by
           simpa [D, extractHolDag, extractHolWitness, hArLen] using hIdxR
         exact ((hNodeCerts idx hIdxNA (by rw [hArLen]; exact hIdxNA)).2.2.2 hMemoPin tbExt pLenN pLenS).1
       have hAbsCov : absCovered D.w = true := by
@@ -138,7 +138,7 @@ theorem zkHolRootContract_implies_deriv
         rw [List.all_eq_true]
         intro idx hIdxR
         rw [List.mem_range] at hIdxR
-        have hIdxNA : idx < ((mem (bundlePtr + 13#64)).2 &&& 0xFFFF#64).toNat := by
+        have hIdxNA : idx < ((mem (bundlePtr + 13#64)).2 &&& 0xFFFFF#64).toNat := by
           simpa [D, extractHolDag, extractHolWitness, hArLen] using hIdxR
         have hAbs := ((hNodeCerts idx hIdxNA (by rw [hArLen]; exact hIdxNA)).2.2.2 hMemoPin tbExt pLenN pLenS).2
         change (match viewAt (extractHolArena mem bundlePtr) idx with
@@ -155,7 +155,7 @@ theorem zkHolRootContract_implies_deriv
           (by intro o ho; rw [hArLen]; exact hSortIn o ho)
           hSortStrict
         intro i hi
-        have hiNA : i < ((mem (bundlePtr + 13#64)).2 &&& 0xFFFF#64).toNat := by rwa [← hArLen]
+        have hiNA : i < ((mem (bundlePtr + 13#64)).2 &&& 0xFFFFF#64).toNat := by rwa [← hArLen]
         obtain ⟨hp, hc, _⟩ := hNodeCerts i hiNA hi
         exact ⟨hp, hc⟩
       have hEnvsOk : envsOk D.w = true :=
@@ -165,7 +165,7 @@ theorem zkHolRootContract_implies_deriv
         rw [List.all_eq_true]
         intro j hjR
         rw [List.mem_range] at hjR
-        have hjNM : j < (((mem (bundlePtr + 13#64)).2 >>> 16) &&& 0xFFFF#64).toNat := by
+        have hjNM : j < (((mem (bundlePtr + 13#64)).2 >>> 20) &&& 0xFFFFFF#64).toNat := by
           simpa [D, extractHolDag, extractHolWitness, extractHolMemo_length] using hjR
         have hGetM : D.w.memo[j]? =
             some (let itemPtr := (mem ((mem (mem (bundlePtr + 14#64)).1).2 + BitVec.ofNat 64 j)).2
@@ -181,14 +181,14 @@ theorem zkHolRootContract_implies_deriv
       have hBaseOk : baseOk D.w = true := by
         unfold baseOk
         simp [hArenaOk, hTablesOk, hEnvsOk, hMemoAllOk, hAbsCov]
-      have hStepsLen : D.steps.length = (((mem (bundlePtr + 13#64)).2 >>> 32) &&& 0xFFFF#64).toNat := by
+      have hStepsLen : D.steps.length = ((mem (bundlePtr + 13#64)).2 >>> 44).toNat := by
         simp [D, extractHolDag]
       have hStepsOk : ((List.range D.steps.length).all fun k =>
           match D.steps[k]? with | some s => stepOk D k s | none => false) = true := by
         rw [List.all_eq_true]
         intro k hkR
         rw [List.mem_range] at hkR
-        have hkNS : k < (((mem (bundlePtr + 13#64)).2 >>> 32) &&& 0xFFFF#64).toNat := by
+        have hkNS : k < ((mem (bundlePtr + 13#64)).2 >>> 44).toNat := by
           rwa [← hStepsLen]
         have hGetS : D.steps[k]? =
             some (let itemPtr := (mem ((mem ((mem (bundlePtr + 14#64)).1 + 1#64)).1 + BitVec.ofNat 64 k)).2
@@ -223,7 +223,7 @@ theorem zkHolRootContract_implies_deriv
         exact ⟨hSH, hSC⟩
       have hSemAll : ∀ k < D.w.ar.length, NodeSemHashStep H QRun D.w.ar (extractHolSemAt mem bundlePtr) k := by
         intro k hk
-        have hkNA : k < ((mem (bundlePtr + 13#64)).2 &&& 0xFFFF#64).toNat := by
+        have hkNA : k < ((mem (bundlePtr + 13#64)).2 &&& 0xFFFFF#64).toNat := by
           simpa [D, extractHolDag, extractHolWitness, hArLen] using hk
         exact (hNodeCerts k hkNA (by rw [hArLen]; exact hkNA)).2.2.1
       have hTreeRootEq : readHash4 mem bundlePtr = thTree.root ∧

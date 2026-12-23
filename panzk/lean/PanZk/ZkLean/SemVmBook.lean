@@ -738,6 +738,35 @@ def requireLtWhen (cond a b : Nat) : SP Unit := do
   let ok ← SP.ltu a b
   requireWhen cond ok
 
+/-! ### Comparisons tested together
+
+A comparison is a word that is zero when it holds; `requireNone` traps when any of its words is not. One such word costs
+two AND rows, a trap of its own five. -/
+
+/-- Zero when `cond` is off or `a = b`. -/
+def unlessEq (cond a b : Nat) : SP Nat := do SP.and cond (← SP.xor a b)
+
+/-- Zero when `cond` is off or the mask `ok` is on. -/
+def unless' (cond ok : Nat) : SP Nat := do SP.and cond (← SP.not ok)
+
+/-- Zero when `cond` is off or `a < b`. -/
+def unlessLt (cond a b : Nat) : SP Nat := do unless' cond (← SP.ltu a b)
+
+/-- Trap unless every word of `ds` is zero. -/
+def requireNone : List Nat → SP Unit
+  | [] => pure ()
+  | d :: ds => do SP.trapIf (← SP.neZero (← ds.foldlM SP.or d))
+
+/-- The mask that one of `ms` is on, for masks of which at most one is: their XOR, which costs no row. -/
+def oneOf : List Nat → SP Nat
+  | [] => SP.const 0#64
+  | m :: ms => ms.foldlM SP.xor m
+
+/-- The value of the arm whose mask is on, or `0` when none is, for masks of which at most one is. -/
+def pickW : List (Nat × Nat) → SP Nat
+  | [] => SP.const 0#64
+  | (m, v) :: arms => do arms.foldlM (fun acc p => do SP.xor acc (← SP.and p.1 p.2)) (← SP.and m v)
+
 /-- Unsigned `a <= b` mask (`!(b < a)`). -/
 def leMask (a b : Nat) : SP Nat := do
   let gt ← SP.ltu b a
@@ -2783,6 +2812,14 @@ def zkLeanSemBook : SemBook :=
 
 /-! ### 7b. Universal Rule-Hiding `zkHolSemBook` Regions (`R_0 .. R_10`) -/
 
+/-! The lengths of a HOL bundle's tables, in its cell 13 `(depths, counts)`: `counts` is `nA` (20 bits), `nM` (24),
+`nS` (20) from the bottom; the top 24 bits of `depths` are `nEnvAll`, above one byte for each table's depth. -/
+
+def holCountA (countsWord : Nat) : SP Nat := do SP.and countsWord (← SP.const 0xFFFFF#64)
+def holCountM (countsWord : Nat) : SP Nat := do SP.and (← SP.shr countsWord 20) (← SP.const 0xFFFFFF#64)
+def holCountS (countsWord : Nat) : SP Nat := SP.shr countsWord 44
+def holCountE (depthsWord : Nat) : SP Nat := SP.shr depthsWord 40
+
 /-- **`R_4 (HOL): hol_node`** (`cost = 1`): checks `PanZk.ZkHol.rowOk` across all 11 node tags
 (`0..10`) with strict `child < myIdx` (Fable `T1`), canonical unused-field zeroing, arrow typing,
 `bool` closedness, `absCovered` (`K_BVOK` witness on `abs`), `rng` recomputation, and in-circuit
@@ -2800,20 +2837,20 @@ def zhNodeSrc : SemSrc := SP.region 4 "hol_node" 1 do
   let tag ← SP.and w0 m8
   let rng ← SP.and (← SP.shr w0 8) m16
   let padByte ← SP.and (← SP.shr w0 24) m8
-  requireEq padByte z
+  let b1 ← SP.xor padByte z
   let a ← SP.shr w0 32
   let (b, c) ← split32 w1
   let (nodeCertArr, memoCertArr) ← SP.consRead one (← SP.addK bundlePtr 2#64)
   let (nNames, nStrs) ← SP.consRead one (← SP.addK bundlePtr 12#64)
   let (_, countsWord) ← SP.consRead one (← SP.addK bundlePtr 13#64)
-  let nM ← SP.and (← SP.shr countsWord 16) m16
-  let openNode (cond cIdx : Nat) : SP (Nat × Nat × (Nat × Nat × Nat × Nat)) := do
-    requireLtWhen cond cIdx myIdx
+  let nM ← holCountM countsWord
+  let openNode (cond cIdx : Nat) : SP (Nat × Nat × (Nat × Nat × Nat × Nat) × List Nat) := do
+    let bLt ← unlessLt cond cIdx myIdx
     let (_, recPtr) ← SP.consRead cond (← SP.add nodeCertArr cIdx)
-    requireEqWhen cond (← SP.bit0 recPtr) z
+    let bPtr ← unlessEq cond (← SP.bit0 recPtr) z
     let (cw0, cw1, _, _) ← SP.hashRead cond recPtr
     let (ch0, ch1, ch2, ch3) ← SP.hashRead cond (← SP.addK recPtr 2#64)
-    return (cw0, cw1, (ch0, ch1, ch2, ch3))
+    return (cw0, cw1, (ch0, ch1, ch2, ch3), [bLt, bPtr])
   let t0 ← SP.eq tag z
   let t1 ← SP.eq tag one
   let t2 ← SP.eq tag (← SP.const 2#64)
@@ -2835,62 +2872,64 @@ def zhNodeSrc : SemSrc := SP.region 4 "hol_node" 1 do
     let e10 ← SP.eq tg (← SP.const 10#64)
     SP.or e9 e10
   let okTag ← SP.or (← SP.or (← isTyTag tag) (← isTmTag tag)) (← isListTag tag)
-  requireMask okTag
+  let b2 ← SP.not okTag
   -- Canonical zeroing of unused fields so `Node.view n₁ = Node.view n₂ ↔ n₁.pack = n₂.pack`:
-  requireEqWhen t9 a z
-  requireEqWhen (← SP.or t0 (← SP.or t1 t9)) b z
-  requireEqWhen (← SP.not (← SP.or t3 (← SP.or t7 t8))) c z
-  requireLtWhen t0 a nStrs
-  requireLtWhen (← SP.or (← SP.or t1 t2) (← SP.or t3 (← SP.or t4 t5))) a nNames
-  requireEqWhen (← SP.or (← isTyTag tag) (← isListTag tag)) rng z
-  requireEqWhen (← SP.or t4 t5) rng z
-  requireEqWhen t6 rng (← SP.addK a 1#64)
+  let b3 ← unlessEq t9 a z
+  let b4 ← unlessEq (← SP.or t0 (← SP.or t1 t9)) b z
+  let b5 ← unlessEq (← SP.not (← SP.or t3 (← SP.or t7 t8))) c z
+  let b6 ← unlessLt t0 a nStrs
+  let b7 ← unlessLt (← SP.or (← SP.or t1 t2) (← SP.or t3 (← SP.or t4 t5))) a nNames
+  let b8 ← unlessEq (← SP.or (← isTyTag tag) (← isListTag tag)) rng z
+  let b9 ← unlessEq (← SP.or t4 t5) rng z
+  let b10 ← unlessEq t6 rng (← SP.addK a 1#64)
   let openA ← SP.or (← SP.or t7 t8) t10
-  let (aw0, aw1, ah) ← openNode openA a
+  let (aw0, aw1, ah, bA) ← openNode openA a
   let aTag ← SP.and aw0 m8
   let aRng ← SP.and (← SP.shr aw0 8) m16
   let (aF2, aF3) ← split32 aw1
   let aTy ← SP.mux (← leMask (← SP.const 7#64) aTag) aF3 aF2
   let openB ← SP.or (← SP.or (← SP.or t2 t3) (← SP.or t4 t5)) (← SP.or (← SP.or t6 t7) (← SP.or t8 t10))
-  let (bw0, bw1, bh) ← openNode openB b
+  let (bw0, bw1, bh, bB) ← openNode openB b
   let bTag ← SP.and bw0 m8
   let bRng ← SP.and (← SP.shr bw0 8) m16
   let (bF2, bF3) ← split32 bw1
   let bTy ← SP.mux (← leMask (← SP.const 7#64) bTag) bF3 bF2
   let openC ← SP.or t3 (← SP.or t7 t8)
-  let (cw0, cw1, ch) ← openNode openC c
+  let (cw0, cw1, ch, bC) ← openNode openC c
   let cTag ← SP.and cw0 m8
   let cName ← SP.shr cw0 32
   let (cArg1, cArg2) ← split32 cw1
-  requireWhen (← SP.or t2 (← SP.or t3 (← SP.or t4 (← SP.or t5 t6)))) (← isTyTag bTag)
-  requireWhen openC (← isTyTag cTag)
-  requireWhen t8 (← isTyTag aTag)
-  requireWhen (← SP.or t7 t10) (← isTmTag aTag)
-  requireWhen (← SP.or t7 t8) (← isTmTag bTag)
-  requireWhen t10 (← isListTag bTag)
+  let b11 ← unless' (← SP.or t2 (← SP.or t3 (← SP.or t4 (← SP.or t5 t6)))) (← isTyTag bTag)
+  let b12 ← unless' openC (← isTyTag cTag)
+  let b13 ← unless' t8 (← isTyTag aTag)
+  let b14 ← unless' (← SP.or t7 t10) (← isTmTag aTag)
+  let b15 ← unless' (← SP.or t7 t8) (← isTmTag bTag)
+  let b16 ← unless' t10 (← isListTag bTag)
   let needATy ← SP.or t7 t10
-  let (ftw0, ftw1, _) ← openNode needATy aTy
-  requireEqWhen t7 (← SP.and ftw0 m8) (← SP.const 3#64)
-  requireEqWhen t7 (← SP.shr ftw0 32) one
+  let (ftw0, ftw1, _, bF) ← openNode needATy aTy
+  let b17 ← unlessEq t7 (← SP.and ftw0 m8) (← SP.const 3#64)
+  let b18 ← unlessEq t7 (← SP.shr ftw0 32) one
   let (ftDom, ftCod) ← split32 ftw1
-  requireEqWhen t7 ftDom bTy
-  requireEqWhen t7 ftCod c
-  requireEqWhen t7 rng (← maxU aRng bRng)
-  requireEqWhen t8 cTag (← SP.const 3#64)
-  requireEqWhen t8 cName one
-  requireEqWhen t8 cArg1 a
-  requireEqWhen t8 cArg2 bTy
-  requireEqWhen t8 rng (← sub1Sat bRng)
+  let b19 ← unlessEq t7 ftDom bTy
+  let b20 ← unlessEq t7 ftCod c
+  let b21 ← unlessEq t7 rng (← maxU aRng bRng)
+  let b22 ← unlessEq t8 cTag (← SP.const 3#64)
+  let b23 ← unlessEq t8 cName one
+  let b24 ← unlessEq t8 cArg1 a
+  let b25 ← unlessEq t8 cArg2 bTy
+  let b26 ← unlessEq t8 rng (← sub1Sat bRng)
   -- `absCovered` (`K_BVOK` in `memoCertArr[bvMemoIdx]`, 0 sponge hashes!):
-  requireLtWhen t8 bvMemoIdx nM
+  let b27 ← unlessLt t8 bvMemoIdx nM
   let (_, bvRecPtr) ← SP.consRead t8 (← SP.add memoCertArr bvMemoIdx)
-  requireEqWhen t8 (← SP.bit0 bvRecPtr) z
+  let b28 ← unlessEq t8 (← SP.bit0 bvRecPtr) z
   let (bvMw0, bvMw1, _, _) ← SP.hashRead t8 bvRecPtr
-  requireEqWhen t8 bvMw0 (← pack32 (← SP.const 3#64) z)
-  requireEqWhen t8 bvMw1 (← pack32 b a)
-  requireEqWhen t10 (← SP.and ftw0 m8) one
-  requireEqWhen t10 (← SP.shr ftw0 32) (← SP.const 2#64)
-  requireEqWhen t10 aRng z
+  let b29 ← unlessEq t8 bvMw0 (← pack32 (← SP.const 3#64) z)
+  let b30 ← unlessEq t8 bvMw1 (← pack32 b a)
+  let b31 ← unlessEq t10 (← SP.and ftw0 m8) one
+  let b32 ← unlessEq t10 (← SP.shr ftw0 32) (← SP.const 2#64)
+  let b33 ← unlessEq t10 aRng z
+  requireNone (bA ++ bB ++ bC ++ bF ++ [b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15, b16, b17, b18, b19, b20, b21, b22, b23,
+    b24, b25, b26, b27, b28, b29, b30, b31, b32, b33])
   -- Compute canonical arena-index-independent semantic AST hash `nh0..3`:
   let useAB ← SP.or (← SP.or t7 t8) t10
   let (pab0, pab1, pab2, pab3) ← hash8 useAB ah.1 ah.2.1 ah.2.2.1 ah.2.2.2 bh.1 bh.2.1 bh.2.2.1 bh.2.2.2
@@ -2960,11 +2999,11 @@ def zhEnvEntrySrc : SemSrc := SP.region 9 "hol_env_entry" 1 do
   let (myIdx, _) ← split32 hdr
   let (nodeCertArr, _) ← SP.consRead one (← SP.addK bundlePtr 2#64)
   let (_, nStrs) ← SP.consRead one (← SP.addK bundlePtr 12#64)
-  let (_, countsWord) ← SP.consRead one (← SP.addK bundlePtr 13#64)
+  let (depthsWord, countsWord) ← SP.consRead one (← SP.addK bundlePtr 13#64)
   let (_, sortPtrs) ← SP.consRead one (← SP.addK bundlePtr 14#64)
   let (nTyEnvs, nFvEnvs) ← SP.consRead one (← SP.addK sortPtrs 1#64)
-  let nA ← SP.and countsWord m16
-  let nEnvAll ← SP.shr countsWord 48
+  let nA ← holCountA countsWord
+  let nEnvAll ← holCountE depthsWord
   let isLo ← SP.isZero myIdx
   let isHi ← SP.eq (← SP.addK myIdx 1#64) nEnvAll
   let isReal ← SP.and (← SP.not isLo) (← SP.not isHi)
@@ -3043,7 +3082,7 @@ def zhEqPartsSrc : SemSrc := SP.region 8 "hol_eq_parts" 1 do
   let bundlePtr ← SP.arg1
   let (nodeCertArr, _) ← SP.consRead one (← SP.addK bundlePtr 2#64)
   let (_, countsWord) ← SP.consRead one (← SP.addK bundlePtr 13#64)
-  let nA ← SP.and countsWord m16
+  let nA ← holCountA countsWord
   let openN (nIdx : Nat) : SP (Nat × Nat) := do
     requireLt nIdx nA
     let (_, recPtr) ← SP.consRead one (← SP.add nodeCertArr nIdx)
@@ -3086,10 +3125,12 @@ def zhEqPartsSrc : SemSrc := SP.region 8 "hol_eq_parts" 1 do
   requireEq (← SP.shr tbw0 32) (← SP.const 2#64)
   SP.hashAlloc one l r al z
 
-/-- **`R_6 (HOL): hol_memo`** (`cost = 1`, **0 sponge hashes!**): checks **all 11**
-`PanZk.ZkHol.memoOk` kinds (`0..10`) with strict `m_k < myIdx` (Fable `T1`), $O(1)$ `rng <= cut`
-bypass, and authenticated hit/miss lookup in sorted `envCertArr` for `K_TYINST` (`TyVar`) and
-`K_FSUB` (`Fvar`). -/
+/-- **`R_6 (HOL): hol_memo`** (`cost = 1`, no sponge hash): checks a row of the substitution and alpha-equivalence
+memo, all 11 kinds of `PanZk.ZkHol.memoOk`, with every cited row earlier than this one, and `envCertArr` looked up
+for `K_TYINST` at a type variable and `K_FSUB` at a free variable.
+
+The kinds and the source's tags exclude one another, so each cited row and the result are compared once, with the
+value that the case at hand asks for (`pickW`), and all comparisons are tested together (`requireNone`). -/
 def zhMemoSrc : SemSrc := SP.region 6 "hol_memo" 1 do
   let one ← SP.const 1#64
   let z ← SP.const 0#64
@@ -3104,24 +3145,25 @@ def zhMemoSrc : SemSrc := SP.region 6 "hol_memo" 1 do
   let (src, env) ← split32 mw1
   let (dst, m1) ← split32 mw2
   let (m2, m3) ← split32 m2_m3
-  requireLt kind (← SP.const 11#64)
+  let bKind ← SP.not (← SP.ltu kind (← SP.const 11#64))
   let (nodeCertArr, memoCertArr) ← SP.consRead one (← SP.addK bundlePtr 2#64)
   let (_, envCertArr) ← SP.consRead one (← SP.addK bundlePtr 3#64)
-  let (_, countsWord) ← SP.consRead one (← SP.addK bundlePtr 13#64)
-  let nA ← SP.and countsWord m16
-  let nEnvAll ← SP.shr countsWord 48
-  let openN (cond nIdx : Nat) : SP (Nat × Nat) := do
-    requireLtWhen cond nIdx nA
+  let (depthsWord, countsWord) ← SP.consRead one (← SP.addK bundlePtr 13#64)
+  let nA ← holCountA countsWord
+  let nEnvAll ← holCountE depthsWord
+  let openN (cond nIdx : Nat) : SP (Nat × Nat × List Nat) := do
+    let bLt ← unlessLt cond nIdx nA
     let (_, recPtr) ← SP.consRead cond (← SP.add nodeCertArr nIdx)
-    requireEqWhen cond (← SP.bit0 recPtr) z
+    let bPtr ← unlessEq cond (← SP.bit0 recPtr) z
     let (nw0, nw1, _, _) ← SP.hashRead cond recPtr
-    return (nw0, nw1)
-  let (sw0, sw1) ← openN one src
+    return (nw0, nw1, [bLt, bPtr])
+  let on ← SP.const 0xFFFFFFFFFFFFFFFF#64
+  let (sw0, sw1, bSrc) ← openN on src
   let sTag ← SP.and sw0 m8
   let sRng ← SP.and (← SP.shr sw0 8) m16
   let sA ← SP.shr sw0 32
   let (sB, sC) ← split32 sw1
-  let (dw0, dw1) ← openN one dst
+  let (dw0, dw1, bDst) ← openN on dst
   let dTag ← SP.and dw0 m8
   let dA ← SP.shr dw0 32
   let (dB, dC) ← split32 dw1
@@ -3136,107 +3178,115 @@ def zhMemoSrc : SemSrc := SP.region 6 "hol_memo" 1 do
   let k8 ← SP.eq kind (← SP.const 8#64)
   let k9 ← SP.eq kind (← SP.const 9#64)
   let k10 ← SP.eq kind (← SP.const 10#64)
-  -- Open `env` node on `K_TSUB (0)`, `K_CLOSE (1)`, `K_NFREE (2)`:
+  -- `env` is a node of kinds 0, 1 and 2:
   let needEnvNode ← SP.or k0 (← SP.or k1 k2)
-  let (ew0, ew1) ← openN needEnvNode env
+  let (ew0, ew1, bEnv) ← openN needEnvNode env
   let eTag ← SP.and ew0 m8
   let eA ← SP.shr ew0 32
   let (eB, _) ← split32 ew1
   let isTm (tg : Nat) : SP Nat := do
     SP.and (← leMask (← SP.const 4#64) tg) (← SP.ltu tg (← SP.const 9#64))
-  requireWhen (← SP.or k0 (← SP.or k1 (← SP.or k2 (← SP.or k3 (← SP.or k5 k6))))) (← isTm sTag)
-  requireWhen k4 (← SP.ltu sTag (← SP.const 4#64))
-  requireWhen k0 (← isTm eTag)
-  requireEqWhen (← SP.or k1 k2) eTag (← SP.const 5#64)
-  -- Open earlier memo obligations `p < myIdx` (`Fable T1`!) directly in `memoCertArr`:
-  let openMemo (cond pIdx : Nat) : SP (Nat × Nat × Nat × Nat × Nat) := do
-    requireLtWhen cond pIdx myIdx
+  let s0 ← SP.isZero sTag
+  let s1 ← SP.eq sTag one
+  let s2 ← SP.eq sTag (← SP.const 2#64)
+  let s3 ← SP.eq sTag (← SP.const 3#64)
+  let s4 ← SP.eq sTag (← SP.const 4#64)
+  let s5 ← SP.eq sTag (← SP.const 5#64)
+  let s6 ← SP.eq sTag (← SP.const 6#64)
+  let s7 ← SP.eq sTag (← SP.const 7#64)
+  let s8 ← SP.eq sTag (← SP.const 8#64)
+  let s9 ← SP.eq sTag (← SP.const 9#64)
+  let s10 ← SP.eq sTag (← SP.const 10#64)
+  let bTags ← [
+    (do unless' (← oneOf [k0, k1, k2, k3, k5, k6]) (← isTm sTag)),
+    (do unless' k4 (← SP.ltu sTag (← SP.const 4#64))),
+    (do unless' k7 s10),
+    (do unless' (← oneOf [k8, k9, k10]) (← SP.or s9 s10)),
+    (do unless' k0 (← isTm eTag)),
+    (do unlessEq (← oneOf [k1, k2]) eTag (← SP.const 5#64))].mapM id
+  -- The cited rows, each earlier than this one:
+  let openMemo (cond pIdx : Nat) : SP (Nat × Nat × Nat × Nat × Nat × List Nat) := do
+    let bLt ← unlessLt cond pIdx myIdx
     let (_, recPtr) ← SP.consRead cond (← SP.add memoCertArr pIdx)
-    requireEqWhen cond (← SP.bit0 recPtr) z
+    let bPtr ← unlessEq cond (← SP.bit0 recPtr) z
     let (pmw0, pmw1, pDst, _) ← SP.hashRead cond recPtr
     let (pk, pc) ← split32 pmw0
     let (ps, pe) ← split32 pmw1
-    return (pk, pc, ps, pe, pDst)
+    return (pk, pc, ps, pe, pDst, [bLt, bPtr])
   let useM1 ← SP.neZero (← SP.and (← SP.shr hdr 32) one)
   let useM2 ← SP.neZero (← SP.and (← SP.shr hdr 33) one)
   let useM3 ← SP.neZero (← SP.and (← SP.shr hdr 34) one)
-  let (m1K, m1C, m1S, m1E, d1) ← openMemo useM1 m1
-  let (m2K, m2C, m2S, m2E, d2) ← openMemo useM2 m2
-  let (m3K, m3C, m3S, m3E, d3) ← openMemo useM3 m3
-  let checkPtr (cond : Nat) (uM pK pC pS pE expK expS expE expC : Nat) : SP Unit := do
-    requireWhen cond uM
-    requireEqWhen cond pK expK
-    requireEqWhen cond pS expS
-    requireEqWhen cond pE expE
-    requireEqWhen cond pC expC
-  let sIs4 ← SP.eq sTag (← SP.const 4#64)
-  let sIs5 ← SP.eq sTag (← SP.const 5#64)
-  let sIs6 ← SP.eq sTag (← SP.const 6#64)
-  let sIs7 ← SP.eq sTag (← SP.const 7#64)
-  let sIs8 ← SP.eq sTag (← SP.const 8#64)
-  let sIs9 ← SP.eq sTag (← SP.const 9#64)
-  let sIs10 ← SP.eq sTag (← SP.const 10#64)
+  let (m1K, m1C, m1S, m1E, d1, bM1) ← openMemo useM1 m1
+  let (m2K, m2C, m2S, m2E, d2, bM2) ← openMemo useM2 m2
+  let (m3K, m3C, m3S, m3E, d3, bM3) ← openMemo useM3 m3
+  -- The cases. Kinds 0 and 3 stop at a subterm without a loose index `cut` or above:
   let rngLe ← leMask sRng cut
-  let cutInc ← SP.addK cut 1#64
-  -- `K_TSUB (0)`:
-  requireEqWhen (← SP.and k0 rngLe) dst src
-  let k0Deep ← SP.and k0 (← SP.not rngLe)
-  requireEqWhen (← SP.and k0Deep (← SP.or sIs4 sIs5)) dst src
-  let k0Bv ← SP.and k0Deep sIs6
-  requireEqWhen (← SP.and k0Bv (← SP.ltu sA cut)) dst src
-  requireEqWhen (← SP.and k0Bv (← SP.eq sA cut)) dst env
-  let k0BvGt ← SP.and k0Bv (← SP.ltu cut sA)
-  requireEqWhen k0BvGt dTag (← SP.const 6#64)
-  requireEqWhen k0BvGt (← SP.addK dA 1#64) sA
-  requireEqWhen k0BvGt dB sB
-  let k0App ← SP.and k0Deep sIs7
-  checkPtr k0App useM1 m1K m1C m1S m1E z sA env cut
-  checkPtr k0App useM2 m2K m2C m2S m2E z sB env cut
-  requireEqWhen k0App dTag (← SP.const 7#64)
-  requireEqWhen k0App dA d1
-  requireEqWhen k0App dB d2
-  requireEqWhen k0App dC sC
-  let k0Abs ← SP.and k0Deep sIs8
-  checkPtr k0Abs useM1 m1K m1C m1S m1E z sB env cutInc
-  requireEqWhen k0Abs dTag (← SP.const 8#64)
-  requireEqWhen k0Abs dA sA
-  requireEqWhen k0Abs dB d1
-  requireEqWhen k0Abs dC sC
-  -- `K_CLOSE (1)`:
+  let deep ← SP.not (← SP.and (← SP.xor k0 k3) rngLe)
+  let walk ← SP.and (← oneOf [k0, k1, k2, k3, k5, k6]) deep
+  let app ← SP.and walk s7
+  let abs ← SP.and walk s8
+  let absTy ← SP.and k5 s8
+  let absTm ← SP.xor abs absTy
+  let appTy ← SP.and k5 s7
+  let sAIsCut ← SP.eq sA cut
+  let bvDeep ← SP.and (← SP.and k0 deep) s6
+  let bvGt ← SP.and bvDeep (← SP.ltu cut sA)
+  let bvEq ← SP.and bvDeep sAIsCut
   let fvEqEnv ← SP.and (← SP.eq sA eA) (← SP.eq sB eB)
-  let k1FvHit ← SP.and (← SP.and k1 sIs5) fvEqEnv
-  let k1FvMiss ← SP.and (← SP.and k1 sIs5) (← SP.not fvEqEnv)
-  requireEqWhen k1FvHit dTag (← SP.const 6#64)
-  requireEqWhen k1FvHit dA cut
-  requireEqWhen k1FvHit dB eB
-  requireEqWhen (← SP.or k1FvMiss (← SP.and k1 (← SP.or sIs4 sIs6))) dst src
-  let k1App ← SP.and k1 sIs7
-  checkPtr k1App useM1 m1K m1C m1S m1E one sA env cut
-  checkPtr k1App useM2 m2K m2C m2S m2E one sB env cut
-  requireEqWhen k1App dTag (← SP.const 7#64)
-  requireEqWhen k1App dA d1
-  requireEqWhen k1App dB d2
-  requireEqWhen k1App dC sC
-  let k1Abs ← SP.and k1 sIs8
-  checkPtr k1Abs useM1 m1K m1C m1S m1E one sB env cutInc
-  requireEqWhen k1Abs dTag (← SP.const 8#64)
-  requireEqWhen k1Abs dA sA
-  requireEqWhen k1Abs dB d1
-  requireEqWhen k1Abs dC sC
-  -- `K_NFREE (2)`:
-  requireWhen (← SP.and k2 sIs5) (← SP.not fvEqEnv)
-  checkPtr (← SP.and k2 sIs7) useM1 m1K m1C m1S m1E (← SP.const 2#64) sA env z
-  checkPtr (← SP.and k2 sIs7) useM2 m2K m2C m2S m2E (← SP.const 2#64) sB env z
-  checkPtr (← SP.and k2 sIs8) useM1 m1K m1C m1S m1E (← SP.const 2#64) sB env z
-  -- `K_BVOK (3)`:
-  let k3Deep ← SP.and k3 (← SP.not rngLe)
-  requireWhen (← SP.and k3Deep sIs6) (← SP.or (← SP.not (← SP.eq sA cut)) (← SP.eq sB env))
-  checkPtr (← SP.and k3Deep sIs7) useM1 m1K m1C m1S m1E (← SP.const 3#64) sA env cut
-  checkPtr (← SP.and k3Deep sIs7) useM2 m2K m2C m2S m2E (← SP.const 3#64) sB env cut
-  checkPtr (← SP.and k3Deep sIs8) useM1 m1K m1C m1S m1E (← SP.const 3#64) sB env cutInc
-  -- Authenticated `envCertArr` hit/miss lookup for `K_TYINST (4)` on `TyVar (sTag=0)` and `K_FSUB (6)` on `Fvar (sTag=5)`:
-  let doTyLook ← SP.and k4 (← SP.isZero sTag)
-  let doFvLook ← SP.and k6 sIs5
+  let closeHit ← SP.and (← SP.and k1 s5) fvEqEnv
+  let tyOp ← SP.and k4 (← SP.xor s2 s3)
+  let tyOp2 ← SP.and k4 s3
+  let leafTy ← SP.and k5 (← oneOf [s4, s5, s6])
+  let memTl ← SP.and k7 (← SP.not (← SP.eq env sA))
+  let sub ← SP.and k8 s10
+  let subSkip ← SP.and (← SP.neZero cut) (← SP.eq (← SP.addK sA 1#64) cut)
+  let subHd ← SP.and sub (← SP.not subSkip)
+  let free ← SP.and k9 s10
+  let map ← SP.and k10 s10
+  -- The case where a cut goes down: kinds 0, 1 and 3
+  let cuts ← oneOf [k0, k1, k3]
+  let c4 ← SP.const 4#64
+  let c7 ← SP.const 7#64
+  let mapKind ← SP.mux (← SP.isZero cut) (← SP.const 6#64) (← SP.const 5#64)
+  let on1 ← oneOf [app, abs, tyOp, leafTy, memTl, subHd, free, map]
+  let on2 ← oneOf [app, absTy, tyOp2, sub, free, map]
+  let on3 ← oneOf [appTy, absTy, map]
+  let citesCases ← [
+    unless' on1 useM1,
+    (do unlessEq on1 m1K (← pickW [(← oneOf [app, absTm, tyOp, memTl], kind), (← oneOf [absTy, leafTy], c4),
+      (subHd, c7), (free, ← SP.const 2#64), (map, mapKind)])),
+    (do unlessEq on1 m1S (← pickW [(← oneOf [app, absTy, free, map], sA), (← oneOf [absTm, tyOp, leafTy, memTl], sB),
+      (subHd, env)])),
+    (do unlessEq on1 m1E (← pickW [(← SP.xor on1 subHd, env), (subHd, sA)])),
+    (do unlessEq on1 m1C (← pickW [(← SP.and app cuts, cut), (← SP.and absTm cuts, ← SP.addK cut 1#64)])),
+    unless' on2 useM2,
+    (do unlessEq on2 m2K (← pickW [(← oneOf [app, absTy, sub, free], kind), (tyOp2, c4), (map, c7)])),
+    (do unlessEq on2 m2S (← pickW [(← oneOf [app, absTy, sub, free], sB), (tyOp2, sC), (map, dst)])),
+    (do unlessEq on2 m2E (← pickW [(← SP.xor on2 map, env), (map, d1)])),
+    (do unlessEq on2 m2C (← pickW [(← SP.xor (← SP.and app cuts) sub, cut)])),
+    unless' on3 useM3,
+    (do unlessEq on3 m3K (← pickW [(← SP.xor appTy absTy, c4), (map, kind)])),
+    (do unlessEq on3 m3S (← pickW [(← SP.xor appTy absTy, sC), (map, sB)])),
+    unlessEq on3 m3E env,
+    (do unlessEq on3 m3C (← pickW [(map, cut)]))].mapM id
+  -- The result's node, where the row says what it is:
+  let builds ← oneOf [k0, k1, k5, k6]
+  let appD ← SP.and app builds
+  let absD ← SP.and absTm builds
+  let onD ← oneOf [bvGt, appD, absD, absTy, closeHit, tyOp, leafTy]
+  let bNode ← [
+    (do unlessEq onD dTag (← pickW [(← SP.xor onD closeHit, sTag), (closeHit, ← SP.const 6#64)])),
+    (do unlessEq onD dA (← pickW [(bvGt, ← SP.subK sA 1#64), (← SP.xor appD absTy, d1),
+      (← oneOf [absD, tyOp, leafTy], sA), (closeHit, cut)])),
+    (do unlessEq onD dB (← pickW [(bvGt, sB), (← SP.xor appD absTy, d2), (← oneOf [absD, tyOp, leafTy], d1),
+      (closeHit, eB)])),
+    (do unlessEq (← oneOf [appD, absD, absTy, tyOp2]) dC (← pickW [(← oneOf [appD, appTy, absD], sC), (tyOp2, d2),
+      (← SP.xor appTy absTy, d3)])),
+    (do unless' (← SP.and k2 s5) (← SP.not fvEqEnv)),
+    (do unless' (← SP.and (← SP.and k3 deep) s6) (← SP.or (← SP.not sAIsCut) (← SP.eq sB env)))].mapM id
+  -- `envCertArr` at a type variable (kind 4) or a free variable (kind 6): the entry, or its two neighbours
+  let doTyLook ← SP.and k4 s0
+  let doFvLook ← SP.and k6 s5
   let doEnvLook ← SP.or doTyLook doFvLook
   let lookKey32 ← SP.mux doFvLook src sA
   let lookHi ← SP.or (← SP.and env (← SP.const 0x3FFFFFFF#64))
@@ -3245,92 +3295,27 @@ def zhMemoSrc : SemSrc := SP.region 6 "hol_memo" 1 do
   let (eIdx, hitFlag) ← split32 envLookWord
   let isHit ← SP.and doEnvLook (← SP.neZero hitFlag)
   let isMiss ← SP.and doEnvLook (← SP.isZero hitFlag)
-  requireLtWhen doEnvLook eIdx nEnvAll
+  let bE0 ← unlessLt doEnvLook eIdx nEnvAll
   let (_, loRecPtr) ← SP.consRead doEnvLook (← SP.add envCertArr eIdx)
-  requireEqWhen doEnvLook (← SP.bit0 loRecPtr) z
+  let bE1 ← unlessEq doEnvLook (← SP.bit0 loRecPtr) z
   let (kLo, vLo, _, _) ← SP.hashRead doEnvLook loRecPtr
-  requireEqWhen isHit kLo qKey64
-  requireEqWhen isHit dst vLo
+  let bE2 ← unlessEq isHit kLo qKey64
   let eIdx1 ← SP.addK eIdx 1#64
-  requireLtWhen isMiss eIdx1 nEnvAll
+  let bE3 ← unlessLt isMiss eIdx1 nEnvAll
   let (_, hiRecPtr) ← SP.consRead isMiss (← SP.add envCertArr eIdx1)
-  requireEqWhen isMiss (← SP.bit0 hiRecPtr) z
+  let bE4 ← unlessEq isMiss (← SP.bit0 hiRecPtr) z
   let (kHi, _, _, _) ← SP.hashRead isMiss hiRecPtr
-  requireLtWhen isMiss kLo qKey64
-  requireLtWhen isMiss qKey64 kHi
-  requireEqWhen isMiss dst src
-  -- `K_TYINST (4)` remaining tags (`1, 2, 3`):
-  requireEqWhen (← SP.and k4 (← SP.eq sTag one)) dst src
-  let k4Op1 ← SP.and k4 (← SP.eq sTag (← SP.const 2#64))
-  checkPtr k4Op1 useM1 m1K m1C m1S m1E (← SP.const 4#64) sB env z
-  requireEqWhen k4Op1 dTag (← SP.const 2#64)
-  requireEqWhen k4Op1 dA sA
-  requireEqWhen k4Op1 dB d1
-  let k4Op2 ← SP.and k4 (← SP.eq sTag (← SP.const 3#64))
-  checkPtr k4Op2 useM1 m1K m1C m1S m1E (← SP.const 4#64) sB env z
-  checkPtr k4Op2 useM2 m2K m2C m2S m2E (← SP.const 4#64) sC env z
-  requireEqWhen k4Op2 dTag (← SP.const 3#64)
-  requireEqWhen k4Op2 dA sA
-  requireEqWhen k4Op2 dB d1
-  requireEqWhen k4Op2 dC d2
-  -- `K_TMINST (5)`:
-  let k5Leaf ← SP.and k5 (← SP.or sIs4 (← SP.or sIs5 sIs6))
-  checkPtr k5Leaf useM1 m1K m1C m1S m1E (← SP.const 4#64) sB env z
-  requireEqWhen k5Leaf dTag sTag
-  requireEqWhen k5Leaf dA sA
-  requireEqWhen k5Leaf dB d1
-  let k5App ← SP.and k5 sIs7
-  checkPtr k5App useM1 m1K m1C m1S m1E (← SP.const 5#64) sA env z
-  checkPtr k5App useM2 m2K m2C m2S m2E (← SP.const 5#64) sB env z
-  checkPtr k5App useM3 m3K m3C m3S m3E (← SP.const 4#64) sC env z
-  requireEqWhen k5App dTag (← SP.const 7#64)
-  requireEqWhen k5App dA d1
-  requireEqWhen k5App dB d2
-  requireEqWhen k5App dC d3
-  let k5Abs ← SP.and k5 sIs8
-  checkPtr k5Abs useM1 m1K m1C m1S m1E (← SP.const 4#64) sA env z
-  checkPtr k5Abs useM2 m2K m2C m2S m2E (← SP.const 5#64) sB env z
-  checkPtr k5Abs useM3 m3K m3C m3S m3E (← SP.const 4#64) sC env z
-  requireEqWhen k5Abs dTag (← SP.const 8#64)
-  requireEqWhen k5Abs dA d1
-  requireEqWhen k5Abs dB d2
-  requireEqWhen k5Abs dC d3
-  -- `K_FSUB (6)` remaining tags (`4, 6, 7, 8`):
-  requireEqWhen (← SP.and k6 (← SP.or sIs4 sIs6)) dst src
-  let k6App ← SP.and k6 sIs7
-  checkPtr k6App useM1 m1K m1C m1S m1E (← SP.const 6#64) sA env z
-  checkPtr k6App useM2 m2K m2C m2S m2E (← SP.const 6#64) sB env z
-  requireEqWhen k6App dTag (← SP.const 7#64)
-  requireEqWhen k6App dA d1
-  requireEqWhen k6App dB d2
-  requireEqWhen k6App dC sC
-  let k6Abs ← SP.and k6 sIs8
-  checkPtr k6Abs useM1 m1K m1C m1S m1E (← SP.const 6#64) sB env z
-  requireEqWhen k6Abs dTag (← SP.const 8#64)
-  requireEqWhen k6Abs dA sA
-  requireEqWhen k6Abs dB d1
-  requireEqWhen k6Abs dC sC
-  -- `K_MEM (7)`: `src == HCons(sA, sB)` and `(env == sA || m1 == (K_MEM, sB, env, 0))`
-  requireWhen k7 sIs10
-  let k7Rec ← SP.and k7 (← SP.not (← SP.eq env sA))
-  checkPtr k7Rec useM1 m1K m1C m1S m1E (← SP.const 7#64) sB env z
-  -- `K_SUB (8)`: `HNil` or `HCons(sA, sB)` with `((cut != 0 && sA + 1 == cut) || m1 == (K_MEM, env, sA, 0)) && m2 == (K_SUB, sB, env, cut)`
-  requireWhen (← SP.or k8 (← SP.or k9 k10)) (← SP.or sIs9 sIs10)
-  let k8Cons ← SP.and k8 sIs10
-  let k8SkipHd ← SP.and (← SP.neZero cut) (← SP.eq (← SP.addK sA 1#64) cut)
-  checkPtr (← SP.and k8Cons (← SP.not k8SkipHd)) useM1 m1K m1C m1S m1E (← SP.const 7#64) env sA z
-  checkPtr k8Cons useM2 m2K m2C m2S m2E (← SP.const 8#64) sB env cut
-  -- `K_NFREEL (9)`:
-  let k9Cons ← SP.and k9 sIs10
-  checkPtr k9Cons useM1 m1K m1C m1S m1E (← SP.const 2#64) sA env z
-  checkPtr k9Cons useM2 m2K m2C m2S m2E (← SP.const 9#64) sB env z
-  -- `K_MAPSUB (10)`:
-  let k10Cons ← SP.and k10 sIs10
-  let k10SubKind ← SP.mux (← SP.isZero cut) (← SP.const 6#64) (← SP.const 5#64)
-  checkPtr k10Cons useM1 m1K m1C m1S m1E k10SubKind sA env z
-  checkPtr k10Cons useM2 m2K m2C m2S m2E (← SP.const 7#64) dst d1 z
-  checkPtr k10Cons useM3 m3K m3C m3S m3E (← SP.const 10#64) sB env cut
-  requireEqWhen k10Cons d3 dst
+  let bE5 ← unlessLt isMiss kLo qKey64
+  let bE6 ← unlessLt isMiss qKey64 kHi
+  -- The result, where it is a row the case names:
+  let isSrc ← oneOf [
+    ← SP.and k0 (← SP.not (← SP.and deep (← oneOf [bvEq, bvGt, s7, s8]))),
+    ← SP.and k1 (← SP.not (← oneOf [closeHit, s7, s8])),
+    ← SP.and k4 s1, ← SP.and k6 (← SP.xor s4 s6), isMiss]
+  let bIs ← unlessEq (← oneOf [isSrc, bvEq, isHit]) dst (← pickW [(isSrc, src), (bvEq, env), (isHit, vLo)])
+  let bMap ← unlessEq map d3 dst
+  requireNone (bKind :: bSrc ++ bDst ++ bEnv ++ bTags ++ bM1 ++ bM2 ++ bM3 ++ citesCases ++ bNode ++
+    [bE0, bE1, bE2, bE3, bE4, bE5, bE6, bIs, bMap])
   SP.hashAlloc one mw0 mw1 dst z
 
 /-- **`R_7 (HOL): hol_step`** (`cost = 1`): checks **all 11** `PanZk.ZkHol.stepOk` / `ruleOk`
@@ -3340,6 +3325,7 @@ verification, full `o1..o4` hypothesis-list obligations (`K_SUB`, `K_MAPSUB`, `K
 against 48-byte `HolTheoryRoot`! -/
 def zhStepSrc : SemSrc := SP.region 7 "hol_step" 1 do
   let one ← SP.const 1#64
+  let on ← SP.const 0xFFFFFFFFFFFFFFFF#64
   let z ← SP.const 0#64
   let openId ← SP.const 2#64
   let eqPartsId ← SP.const 8#64
@@ -3355,49 +3341,49 @@ def zhStepSrc : SemSrc := SP.region 7 "hol_step" 1 do
   let (hyps, concl) ← split32 hyps_concl
   let (o1, o2) ← split32 o1_o2
   let (o3, o4) ← split32 o3_o4
-  requireLt rule (← SP.const 11#64)
+  let bRule ← SP.not (← SP.ltu rule (← SP.const 11#64))
   let (nodeCertArr, memoCertArr) ← SP.consRead one (← SP.addK bundlePtr 2#64)
   let (stepCertArr, _) ← SP.consRead one (← SP.addK bundlePtr 3#64)
   let (depthsWord, countsWord) ← SP.consRead one (← SP.addK bundlePtr 13#64)
   let thDepth ← SP.and depthsWord m8
-  let nA ← SP.and countsWord m16
-  let nM ← SP.and (← SP.shr countsWord 16) m16
-  let openNode (cond nIdx : Nat) : SP (Nat × Nat × (Nat × Nat × Nat × Nat)) := do
-    requireLtWhen cond nIdx nA
+  let nA ← holCountA countsWord
+  let nM ← holCountM countsWord
+  let openNode (cond nIdx : Nat) : SP (Nat × Nat × (Nat × Nat × Nat × Nat) × List Nat) := do
+    let bLt ← unlessLt cond nIdx nA
     let (_, recPtr) ← SP.consRead cond (← SP.add nodeCertArr nIdx)
-    requireEqWhen cond (← SP.bit0 recPtr) z
+    let bPtr ← unlessEq cond (← SP.bit0 recPtr) z
     let (nw0, nw1, _, _) ← SP.hashRead cond recPtr
     let (nh0, nh1, nh2, nh3) ← SP.hashRead cond (← SP.addK recPtr 2#64)
-    return (nw0, nw1, (nh0, nh1, nh2, nh3))
+    return (nw0, nw1, (nh0, nh1, nh2, nh3), [bLt, bPtr])
   -- `stepOk` header: `concl` is a closed term of type `bool`, and `hyps` is a list (`HNil`/`HCons`):
-  let (cw0, cw1, conclSem) ← openNode one concl
+  let (cw0, cw1, conclSem, bN0) ← openNode on concl
   let cTag ← SP.and cw0 m8
   let cRng ← SP.and (← SP.shr cw0 8) m16
-  requireWhen one (← SP.and (← leMask (← SP.const 4#64) cTag) (← SP.ltu cTag (← SP.const 9#64)))
-  requireEq cRng z
+  let bC0 ← SP.not (← SP.and (← leMask (← SP.const 4#64) cTag) (← SP.ltu cTag (← SP.const 9#64)))
+  let bC1 ← SP.xor cRng z
   let (cF2, cF3) ← split32 cw1
   let conclTy ← SP.mux (← leMask (← SP.const 7#64) cTag) cF3 cF2
-  let (ctw0, _, _) ← openNode one conclTy
-  requireEq (← SP.and ctw0 m8) one
-  requireEq (← SP.shr ctw0 32) (← SP.const 2#64)
-  let (hw0, _, _) ← openNode one hyps
+  let (ctw0, _, _, bN1) ← openNode on conclTy
+  let bC2 ← SP.xor (← SP.and ctw0 m8) one
+  let bC3 ← SP.xor (← SP.shr ctw0 32) (← SP.const 2#64)
+  let (hw0, _, _, bN2) ← openNode on hyps
   let hTag ← SP.and hw0 m8
-  requireWhen one (← SP.or (← SP.eq hTag (← SP.const 9#64)) (← SP.eq hTag (← SP.const 10#64)))
+  let bC4 ← SP.not (← SP.or (← SP.eq hTag (← SP.const 9#64)) (← SP.eq hTag (← SP.const 10#64)))
   -- Premise step helper enforcing HARD FABLE `T1` (`p < myIdx`) directly in `stepCertArr`:
-  let openStep (cond sIdx : Nat) : SP (Nat × Nat) := do
-    requireLtWhen cond sIdx myIdx
+  let openStep (cond sIdx : Nat) : SP (Nat × Nat × List Nat) := do
+    let bLt ← unlessLt cond sIdx myIdx
     let (_, recPtr) ← SP.consRead cond (← SP.add stepCertArr sIdx)
-    requireEqWhen cond (← SP.bit0 recPtr) z
+    let bPtr ← unlessEq cond (← SP.bit0 recPtr) z
     let (sh, sc, _, _) ← SP.hashRead cond recPtr
-    return (sh, sc)
-  let openOb (cond oIdx : Nat) : SP (Nat × Nat × Nat × Nat × Nat) := do
-    requireLtWhen cond oIdx nM
+    return (sh, sc, [bLt, bPtr])
+  let openOb (cond oIdx : Nat) : SP (Nat × Nat × Nat × Nat × Nat × List Nat) := do
+    let bLt ← unlessLt cond oIdx nM
     let (_, recPtr) ← SP.consRead cond (← SP.add memoCertArr oIdx)
-    requireEqWhen cond (← SP.bit0 recPtr) z
+    let bPtr ← unlessEq cond (← SP.bit0 recPtr) z
     let (oMw0, oMw1, oDst, _) ← SP.hashRead cond recPtr
     let (ok, oc) ← split32 oMw0
     let (os, oe) ← split32 oMw1
-    return (ok, oc, os, oe, oDst)
+    return (ok, oc, os, oe, oDst, [bLt, bPtr])
   let r0 ← SP.isZero rule
   let r1 ← SP.eq rule one
   let r2 ← SP.eq rule (← SP.const 2#64)
@@ -3411,8 +3397,8 @@ def zhStepSrc : SemSrc := SP.region 7 "hol_step" 1 do
   let r10 ← SP.eq rule (← SP.const 10#64)
   let useP0 ← SP.or (← SP.or (← SP.or r1 r2) (← SP.or r3 r6)) (← SP.or r7 (← SP.or r8 r9))
   let useP1 ← SP.or (← SP.or r1 r2) (← SP.or r6 r7)
-  let (s0Hyps, s0Concl) ← openStep useP0 p0
-  let (s1Hyps, s1Concl) ← openStep useP1 p1
+  let (s0Hyps, s0Concl, bS0) ← openStep useP0 p0
+  let (s1Hyps, s1Concl, bS1) ← openStep useP1 p1
   -- Verify `eqParts` via `R_8: hol_eq_parts` (0 hashes!):
   let needEqC ← SP.or (← SP.or r0 r1) (← SP.or (← SP.or r2 r3) (← SP.or r4 r7))
   let eqCPtr ← SP.call needEqC eqPartsId concl bundlePtr
@@ -3426,119 +3412,81 @@ def zhStepSrc : SemSrc := SP.region 7 "hol_step" 1 do
   -- Open memo obligations `o1..o4`:
   let useO1 ← SP.not r0
   let useO2 ← SP.or (← SP.or r1 r2) (← SP.or r3 (← SP.or r6 (← SP.or r7 (← SP.or r8 r9))))
-  let (o1K, o1C, o1S, o1E, o1D) ← openOb useO1 o1
-  let (o2K, o2C, o2S, o2E, o2D) ← openOb useO2 o2
-  let (o3K, o3C, o3S, o3E, _) ← openOb r3 o3
-  let (o4K, o4C, o4S, o4E, _) ← openOb r3 o4
-  let reqObN (cond ok oc os oe expK expS expE expC : Nat) : SP Unit := do
-    requireEqWhen cond ok expK
-    requireEqWhen cond os expS
-    requireEqWhen cond oe expE
-    requireEqWhen cond oc expC
+  let (o1K, o1C, o1S, o1E, o1D, bO1) ← openOb useO1 o1
+  let (o2K, o2C, o2S, o2E, o2D, bO2) ← openOb useO2 o2
+  let (o3K, o3C, o3S, o3E, _, bO3) ← openOb r3 o3
+  let (o4K, o4C, o4S, o4E, _, bO4) ← openOb r3 o4
   let n1Idx ← SP.mux r2 e0Al (← SP.mux r3 aux (← SP.mux r4 cL (← SP.mux r6 e0Al (← SP.mux r7 cAl o1S))))
   let useN1 ← SP.or (← SP.or r2 r3) (← SP.or (← SP.or r4 r6) (← SP.or r7 r10))
-  let (n1w0, n1w1, n1Sem) ← openNode useN1 n1Idx
+  let (n1w0, n1w1, n1Sem, bN3) ← openNode useN1 n1Idx
   let n1Tag ← SP.and n1w0 m8
   let n1A ← SP.shr n1w0 32
   let (n1B, n1C) ← split32 n1w1
   let n2Idx ← SP.mux r2 cL (← SP.mux r3 cAl n1A)
   let useN2 ← SP.or r2 (← SP.or r3 r4)
-  let (n2w0, n2w1, _) ← openNode useN2 n2Idx
+  let (n2w0, n2w1, _, bN4) ← openNode useN2 n2Idx
   let n2Tag ← SP.and n2w0 m8
   let n2A ← SP.shr n2w0 32
   let (n2B, n2C) ← split32 n2w1
   let n3Idx ← SP.mux r2 cR (← SP.mux r3 cL n2C)
   let useN3 ← SP.or r2 (← SP.or r3 r4)
-  let (n3w0, n3w1, _) ← openNode useN3 n3Idx
+  let (n3w0, n3w1, _, bN5) ← openNode useN3 n3Idx
   let n3Tag ← SP.and n3w0 m8
   let n3A ← SP.shr n3w0 32
   let (n3B, n3C) ← split32 n3w1
-  -- `R_REFL (0)`:
-  requireEqWhen r0 cL cR
-  -- `R_TRANS (1)`:
-  requireEqWhen r1 e0R e1L
-  requireEqWhen r1 e0Al e1Al
-  requireEqWhen r1 cL e0L
-  requireEqWhen r1 cR e1R
-  requireEqWhen r1 cAl e0Al
-  reqObN r1 o1K o1C o1S o1E (← SP.const 8#64) s0Hyps hyps z
-  reqObN r1 o2K o2C o2S o2E (← SP.const 8#64) s1Hyps hyps z
-  -- `R_APP (2)`:
-  requireEqWhen r2 n1Tag (← SP.const 3#64)
-  requireEqWhen r2 n1A one
-  requireEqWhen r2 e1Al n1B
-  requireEqWhen r2 cAl n1C
-  requireEqWhen r2 n2Tag (← SP.const 7#64)
-  requireEqWhen r2 n2A e0L
-  requireEqWhen r2 n2B e1L
-  requireEqWhen r2 n2C n1C
-  requireEqWhen r2 n3Tag (← SP.const 7#64)
-  requireEqWhen r2 n3A e0R
-  requireEqWhen r2 n3B e1R
-  requireEqWhen r2 n3C n1C
-  reqObN r2 o1K o1C o1S o1E (← SP.const 8#64) s0Hyps hyps z
-  reqObN r2 o2K o2C o2S o2E (← SP.const 8#64) s1Hyps hyps z
-  -- `R_ABS (3)`:
-  requireEqWhen r3 n1Tag (← SP.const 5#64)
-  requireEqWhen r3 n2Tag (← SP.const 3#64)
-  requireEqWhen r3 n2A one
-  requireEqWhen r3 n2B n1B
-  requireEqWhen r3 n2C e0Al
-  requireEqWhen r3 n3Tag (← SP.const 8#64)
-  requireEqWhen r3 n3A n1B
-  requireEqWhen r3 n3C cAl
-  let (cr3w0, cr3w1, _) ← openNode r3 cR
-  requireEqWhen r3 (← SP.and cr3w0 m8) (← SP.const 8#64)
-  requireEqWhen r3 (← SP.shr cr3w0 32) n1B
+  let (cr3w0, cr3w1, _, bN6) ← openNode r3 cR
   let (br3, cr3Ty) ← split32 cr3w1
-  requireEqWhen r3 cr3Ty cAl
-  reqObN r3 o1K o1C o1S o1E one e0L aux z
-  requireEqWhen r3 o1D n3B
-  reqObN r3 o2K o2C o2S o2E one e0R aux z
-  requireEqWhen r3 o2D br3
-  reqObN r3 o3K o3C o3S o3E (← SP.const 9#64) s0Hyps aux z
-  reqObN r3 o4K o4C o4S o4E (← SP.const 8#64) s0Hyps hyps z
-  -- `R_BETA (4)`:
-  requireEqWhen r4 n1Tag (← SP.const 7#64)
-  requireEqWhen r4 n1C cAl
-  requireEqWhen r4 n2Tag (← SP.const 8#64)
-  requireEqWhen r4 n3Tag (← SP.const 3#64)
-  requireEqWhen r4 n3A one
-  requireEqWhen r4 n3B n2A
-  requireEqWhen r4 n3C cAl
-  reqObN r4 o1K o1C o1S o1E z n2B n1B z
-  requireEqWhen r4 o1D cR
-  -- `R_ASSUME (5)`:
-  reqObN r5 o1K o1C o1S o1E (← SP.const 7#64) hyps concl z
-  -- `R_EQMP (6)`:
-  requireEqWhen r6 n1Tag one
-  requireEqWhen r6 n1A (← SP.const 2#64)
-  requireEqWhen r6 e0L s1Concl
-  requireEqWhen r6 e0R concl
-  reqObN r6 o1K o1C o1S o1E (← SP.const 8#64) s0Hyps hyps z
-  reqObN r6 o2K o2C o2S o2E (← SP.const 8#64) s1Hyps hyps z
-  -- `R_DEDUCT (7)`:
-  requireEqWhen r7 cL s0Concl
-  requireEqWhen r7 cR s1Concl
-  requireEqWhen r7 n1Tag one
-  requireEqWhen r7 n1A (← SP.const 2#64)
-  reqObN r7 o1K o1C o1S o1E (← SP.const 8#64) s0Hyps hyps (← SP.addK s1Concl 1#64)
-  reqObN r7 o2K o2C o2S o2E (← SP.const 8#64) s1Hyps hyps (← SP.addK s0Concl 1#64)
-  -- `R_SUBST (8)` & `R_INST (9)`:
   let (_, sortPtrs) ← SP.consRead (← SP.or r8 r9) (← SP.addK bundlePtr 14#64)
   let (nTyEnvs, nFvEnvs) ← SP.consRead (← SP.or r8 r9) (← SP.addK sortPtrs 1#64)
-  requireLtWhen r8 aux nFvEnvs
-  reqObN r8 o1K o1C o1S o1E (← SP.const 6#64) s0Concl aux z
-  requireEqWhen r8 o1D concl
-  reqObN r8 o2K o2C o2S o2E (← SP.const 10#64) s0Hyps aux z
-  requireEqWhen r8 o2D hyps
-  requireLtWhen r9 aux nTyEnvs
-  reqObN r9 o1K o1C o1S o1E (← SP.const 5#64) s0Concl aux z
-  requireEqWhen r9 o1D concl
-  reqObN r9 o2K o2C o2S o2E (← SP.const 10#64) s0Hyps aux one
-  requireEqWhen r9 o2D hyps
+  let c1 := one
+  let c2 ← SP.const 2#64
+  let c3 ← SP.const 3#64
+  let c5 ← SP.const 5#64
+  let c7 ← SP.const 7#64
+  let c8 ← SP.const 8#64
+  let c10 ← SP.const 10#64
+  -- The obligations `o1` and `o2`, by rule: `K_SUB` of a premise's hypotheses for 1, 2, 6 and 7
+  let subs ← oneOf [r1, r2, r6, r7]
+  let subst ← SP.xor r8 r9
+  let bOb1 ← [
+    (do unlessEq useO1 o1K (← pickW [(← SP.xor subs r10, c8), (r3, c1), (r5, c7), (r8, ← SP.const 6#64), (r9, c5)])),
+    (do unlessEq (← SP.not (← SP.xor r0 r10)) o1S (← pickW [(subs, s0Hyps), (r3, e0L), (r4, n2B), (r5, hyps), (subst, s0Concl)])),
+    (do unlessEq useO1 o1E (← pickW [(← SP.xor subs r10, hyps), (← SP.xor r3 subst, aux), (r4, n1B), (r5, concl)])),
+    (do unlessEq useO1 o1C (← pickW [(r7, ← SP.addK s1Concl 1#64)])),
+    (do unlessEq (← oneOf [r3, r4, r8, r9]) o1D (← pickW [(r3, n3B), (r4, cR), (subst, concl)]))].mapM id
+  let bOb2 ← [
+    (do unlessEq useO2 o2K (← pickW [(subs, c8), (r3, c1), (subst, c10)])),
+    (do unlessEq useO2 o2S (← pickW [(subs, s1Hyps), (r3, e0R), (subst, s0Hyps)])),
+    (do unlessEq useO2 o2E (← pickW [(subs, hyps), (← SP.xor r3 subst, aux)])),
+    (do unlessEq useO2 o2C (← pickW [(r7, ← SP.addK s0Concl 1#64), (r9, one)])),
+    (do unlessEq (← SP.xor r3 subst) o2D (← pickW [(r3, br3), (subst, hyps)]))].mapM id
+  let bOb34 ← [
+    (do unlessEq r3 o3K (← SP.const 9#64)), unlessEq r3 o3S s0Hyps, unlessEq r3 o3E aux, unlessEq r3 o3C z,
+    unlessEq r3 o4K c8, unlessEq r3 o4S s0Hyps, unlessEq r3 o4E hyps, unlessEq r3 o4C z].mapM id
+  let bTags ← [
+    (do unlessEq (← oneOf [r2, r3, r4, r6, r7]) n1Tag (← pickW [(r2, c3), (r3, c5), (r4, c7), (← SP.xor r6 r7, one)])),
+    (do unlessEq (← oneOf [r2, r3, r4]) n2Tag (← pickW [(r2, c7), (r3, c3), (r4, c8)])),
+    (do unlessEq (← oneOf [r2, r3, r4]) n3Tag (← pickW [(r2, c7), (r3, c8), (r4, c3)])),
+    (do unlessEq (← oneOf [r2, r6, r7]) n1A (← pickW [(r2, one), (← SP.xor r6 r7, c2)]))].mapM id
+  let bRules ← [
+    -- `R_REFL (0)`, `R_TRANS (1)`:
+    unlessEq r0 cL cR,
+    unlessEq r1 e0R e1L, unlessEq r1 e0Al e1Al, unlessEq r1 cL e0L, unlessEq r1 cR e1R, unlessEq r1 cAl e0Al,
+    -- `R_APP (2)`:
+    unlessEq r2 e1Al n1B, unlessEq r2 cAl n1C, unlessEq r2 n2A e0L, unlessEq r2 n2B e1L, unlessEq r2 n2C n1C,
+    unlessEq r2 n3A e0R, unlessEq r2 n3B e1R, unlessEq r2 n3C n1C,
+    -- `R_ABS (3)`:
+    unlessEq r3 n2A one, unlessEq r3 n2B n1B, unlessEq r3 n2C e0Al, unlessEq r3 n3A n1B, unlessEq r3 n3C cAl,
+    (do unlessEq r3 (← SP.and cr3w0 m8) c8), (do unlessEq r3 (← SP.shr cr3w0 32) n1B), unlessEq r3 cr3Ty cAl,
+    -- `R_BETA (4)`:
+    unlessEq r4 n1C cAl, unlessEq r4 n3A one, unlessEq r4 n3B n2A, unlessEq r4 n3C cAl,
+    -- `R_EQMP (6)`, `R_DEDUCT (7)`:
+    unlessEq r6 e0L s1Concl, unlessEq r6 e0R concl, unlessEq r7 cL s0Concl, unlessEq r7 cR s1Concl,
+    -- `R_SUBST (8)`, `R_INST (9)`:
+    unlessLt r8 aux nFvEnvs, unlessLt r9 aux nTyEnvs].mapM id
+  requireNone (bRule :: bN0 ++ bN1 ++ bN2 ++ [bC0, bC1, bC2, bC3, bC4] ++ bS0 ++ bS1 ++ bO1 ++ bO2 ++ bO3 ++ bO4 ++
+    bN3 ++ bN4 ++ bN5 ++ bN6 ++ bOb1 ++ bOb2 ++ bOb34 ++ bTags ++ bRules)
   -- `R_AXIOM (10)`:
-  reqObN r10 o1K o1C o1S o1E (← SP.const 8#64) o1S hyps z
   let (axSeq0, axSeq1, axSeq2, axSeq3) ← hash8 r10 n1Sem.1 n1Sem.2.1 n1Sem.2.2.1 n1Sem.2.2.2 conclSem.1 conclSem.2.1 conclSem.2.2.1 conclSem.2.2.2
   let dHL ← SP.const domHolLeaf
   let (al0, al1, al2, al3) ← hash8 r10 dHL aux axSeq0 axSeq1 axSeq2 axSeq3 z z
@@ -3571,10 +3519,10 @@ def zhBuildTreeSrc : SemSrc := SP.region 3 "hol_build_tree" 1 do
   let memoDepth ← SP.and (← SP.shr depthsWord 16) m8
   let stepDepth ← SP.and (← SP.shr depthsWord 24) m8
   let envDepth ← SP.and (← SP.shr depthsWord 32) m8
-  let nA ← SP.and countsWord m16
-  let nM ← SP.and (← SP.shr countsWord 16) m16
-  let nS ← SP.and (← SP.shr countsWord 32) m16
-  let nE ← SP.shr countsWord 48
+  let nA ← holCountA countsWord
+  let nM ← holCountM countsWord
+  let nS ← holCountS countsWord
+  let nE ← holCountE depthsWord
   let k0 ← SP.isZero kind
   let k1 ← SP.eq kind one
   let k2 ← SP.eq kind (← SP.const 2#64)
@@ -3657,10 +3605,10 @@ def zhRootSrc : SemSrc := SP.region 0 "hol_root" 2 do
   let memoDepth ← SP.and (← SP.shr depthsWord 16) m8
   let stepDepth ← SP.and (← SP.shr depthsWord 24) m8
   let envDepth ← SP.and (← SP.shr depthsWord 32) m8
-  let nA ← SP.and countsWord m16
-  let nM ← SP.and (← SP.shr countsWord 16) m16
-  let nS ← SP.and (← SP.shr countsWord 32) m16
-  let nEnvAll ← SP.shr countsWord 48
+  let nA ← holCountA countsWord
+  let nM ← holCountM countsWord
+  let nS ← holCountS countsWord
+  let nEnvAll ← holCountE depthsWord
   requireMask (← SP.and (← SP.and (← SP.neZero nA) (← SP.neZero nS)) (← leMask (← SP.const 2#64) nEnvAll))
   -- Enforce `depth < 30` and `cnt <= (1 << depth)` across all tables (`C-01`):
   requireMask (← leMask thAxiomCount (← pow2Lt30 thDepth))
@@ -3820,6 +3768,10 @@ def emitZoleanSemBooks (outDir : String) : IO Unit := do
     s!"{fname} {String.join (dg.map PanZk.Zkvm.SemVmBookDigest.hexByte)}\n"
   IO.FS.writeFile s!"{outDir}/zolean_book_digests.txt" (String.join lines)
   IO.println s!"BOOKDIGESTS {outDir}/zolean_book_digests.txt ({allZoleanBookArtifacts.length} books)"
+
+-- `Meta.whnf` does not run these programs within memory, and the kernel does in a second: facts about them are for `decide +kernel`
+-- and `sop_bvcgen (kernel)`.
+attribute [irreducible] zhNodeSrc zhMemoSrc zhStepSrc
 
 end Books
 

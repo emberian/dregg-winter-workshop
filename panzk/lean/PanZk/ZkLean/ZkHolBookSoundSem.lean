@@ -1173,7 +1173,7 @@ theorem packNodeWords_decodeHolNode {w0 w1 : BitVec 64}
 /-- Extract the HOL arena `ar : List Node` from `nodeCertArr` (`0 .. nA - 1`). -/
 def extractHolArena (mem : Heap) (bundlePtr : BitVec 64) : List Node :=
   let nodeCertArr := (mem (bundlePtr + 2#64)).1
-  let nA := ((mem (bundlePtr + 13#64)).2 &&& 0xFFFF#64).toNat
+  let nA := ((mem (bundlePtr + 13#64)).2 &&& 0xFFFFF#64).toNat
   (List.range nA).map fun i =>
     let recPtr := (mem (nodeCertArr + BitVec.ofNat 64 i)).2
     decodeHolNode (mem recPtr).1 (mem recPtr).2
@@ -1185,11 +1185,11 @@ def extractHolSemAt (mem : Heap) (bundlePtr : BitVec 64) (i : Nat) : Hash256 :=
   readHash4 mem (recPtr + 2#64)
 
 theorem extractHolArena_length (mem : Heap) (bundlePtr : BitVec 64) :
-    (extractHolArena mem bundlePtr).length = ((mem (bundlePtr + 13#64)).2 &&& 0xFFFF#64).toNat := by
+    (extractHolArena mem bundlePtr).length = ((mem (bundlePtr + 13#64)).2 &&& 0xFFFFF#64).toNat := by
   simp [extractHolArena]
 
 theorem extractHolArena_getElem? {mem : Heap} {bundlePtr : BitVec 64} {idx : BitVec 64}
-    (hLt : idx.toNat < ((mem (bundlePtr + 13#64)).2 &&& 0xFFFF#64).toNat) :
+    (hLt : idx.toNat < ((mem (bundlePtr + 13#64)).2 &&& 0xFFFFF#64).toNat) :
     (extractHolArena mem bundlePtr)[idx.toNat]? =
       some (let recPtr := (mem ((mem (bundlePtr + 2#64)).1 + idx)).2
             decodeHolNode (mem recPtr).1 (mem recPtr).2) := by
@@ -1198,7 +1198,7 @@ theorem extractHolArena_getElem? {mem : Heap} {bundlePtr : BitVec 64} {idx : Bit
   simp [bv64_ofNat_toNat]
 
 theorem viewAt_extractHolArena {mem : Heap} {bundlePtr : BitVec 64} {idx : BitVec 64}
-    (hLt : idx.toNat < ((mem (bundlePtr + 13#64)).2 &&& 0xFFFF#64).toNat) :
+    (hLt : idx.toNat < ((mem (bundlePtr + 13#64)).2 &&& 0xFFFFF#64).toNat) :
     let recPtr := (mem ((mem (bundlePtr + 2#64)).1 + idx)).2
     viewAt (extractHolArena mem bundlePtr) idx.toNat =
       (decodeHolNode (mem recPtr).1 (mem recPtr).2).view ∧
@@ -1386,7 +1386,7 @@ def decodeRawEnvEntry (key64 val : BitVec 64) : RawEnvEntry :=
 
 def extractRawEnvEntries (mem : Heap) (bundlePtr : BitVec 64) : List RawEnvEntry :=
   let envCertArr := (mem (bundlePtr + 3#64)).2
-  let nEnvAll := ((mem (bundlePtr + 13#64)).2 >>> 48).toNat
+  let nEnvAll := ((mem (bundlePtr + 13#64)).1 >>> 40).toNat
   (List.range (nEnvAll - 2)).map fun k =>
     let recPtr := (mem (envCertArr + BitVec.ofNat 64 (k + 1))).2
     decodeRawEnvEntry (mem recPtr).1 (mem recPtr).2
@@ -1421,7 +1421,7 @@ def decodeHolMRow (mw0 mw1 mw2 m2_m3 : BitVec 64) : MRow :=
   , m3   := (m2_m3 >>> 32).toNat }
 
 def extractHolMemo (mem : Heap) (bundlePtr : BitVec 64) : List MRow :=
-  let nM := (((mem (bundlePtr + 13#64)).2 >>> 16) &&& 0xFFFF#64).toNat
+  let nM := (((mem (bundlePtr + 13#64)).2 >>> 20) &&& 0xFFFFFF#64).toNat
   let memoArr := (mem (mem (bundlePtr + 14#64)).1).2
   (List.range nM).map fun j =>
     let itemPtr := (mem (memoArr + BitVec.ofNat 64 j)).2
@@ -1476,7 +1476,7 @@ def decodeHolStep (mem : Heap) (bundlePtr : BitVec 64) (k : Nat)
   , o4    := (o3_o4 >>> 32).toNat }
 
 def extractHolDag (mem : Heap) (bundlePtr : BitVec 64) (tbExt : Tables) : Dag :=
-  let nS := (((mem (bundlePtr + 13#64)).2 >>> 32) &&& 0xFFFF#64).toNat
+  let nS := ((mem (bundlePtr + 13#64)).2 >>> 44).toNat
   let stepArr := (mem ((mem (bundlePtr + 14#64)).1 + 1#64)).1
   { w     := extractHolWitness mem bundlePtr tbExt
   , axs   := (holAxiomStepIndices mem bundlePtr nS).map (holAxiomPairAt mem bundlePtr)

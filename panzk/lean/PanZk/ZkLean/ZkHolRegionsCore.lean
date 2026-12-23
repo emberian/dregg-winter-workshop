@@ -574,7 +574,7 @@ theorem zhEqPartsSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
   sop_prune_lets_lit
   dsimp only [zkHolContracts]
   let nodeCertArr := (mem (bundlePtr + 2#64)).1
-  let nA := ((mem (bundlePtr + 13#64)).2 &&& 0xFFFF#64).toNat
+  let nA := ((mem (bundlePtr + 13#64)).2 &&& 0xFFFFF#64).toNat
   let rC  := (mem (nodeCertArr + cIdx)).2
   let c1  := (mem rC).1 >>> 32
   let r   := (mem rC).2 &&& 0xFFFFFFFF#64
@@ -652,11 +652,11 @@ theorem zhEnvEntrySrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
   have hNotLo : ((mem itemPtr).1 &&& 0xFFFFFFFF#64) ≠ 0#64 := by
     intro hz; rw [hz] at hPos; simp at hPos
   have hNotHi : (((mem itemPtr).1 &&& 0xFFFFFFFF#64) + 1#64) ≠
-      ((mem (bundlePtr + 13#64)).2 >>> 48) := by
+      ((mem (bundlePtr + 13#64)).1 >>> 40) := by
     intro heq
-    have hNEnv : ((mem (bundlePtr + 13#64)).2 >>> 48).toNat < 65536 := by
+    have hNEnv : ((mem (bundlePtr + 13#64)).1 >>> 40).toNat < 2 ^ 24 := by
       rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
-      have := (mem (bundlePtr + 13#64)).2.isLt; omega
+      have := (mem (bundlePtr + 13#64)).1.isLt; omega
     have hAdd : (((mem itemPtr).1 &&& 0xFFFFFFFF#64) + 1#64).toNat =
         ((mem itemPtr).1 &&& 0xFFFFFFFF#64).toNat + 1 := by
       rw [BitVec.toNat_add, show (1#64 : BitVec 64).toNat = 1 by decide]
@@ -664,7 +664,7 @@ theorem zhEnvEntrySrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
     have := congrArg BitVec.toNat heq
     omega
   have hN11 : v11 ≠ 0#64 := hNotLo
-  have hN37 : v37 ≠ v34 := hNotHi
+  have hN37 : v38 ≠ v35 := hNotHi
   sop_fire
   let key64 := (mem itemPtr).2
   let vw   := (mem (itemPtr ^^^ 1#64)).1
@@ -686,12 +686,12 @@ theorem zhEnvEntrySrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
     sop_prune_lets_lit
     have hReal : (~~~isZeroMask64 ((mem itemPtr).1 &&& 0xFFFFFFFF#64) &&&
         ~~~isZeroMask64 ((((mem itemPtr).1 &&& 0xFFFFFFFF#64) + 1#64) ^^^
-          ((mem (bundlePtr + 13#64)).2 >>> 48))).getLsbD 0 = true := by
+          ((mem (bundlePtr + 13#64)).1 >>> 40))).getLsbD 0 = true := by
       simp [isZeroMask64, BitVec.getLsbD_and, maskOf_getLsbD_zero, maskOf_getElem_zero, BitVec.xor_eq_zero_iff, hNotLo, hNotHi]
     simp only [hReal, BitVec.reduceToNat, ↓reduceIte] at *
     let key64 := (mem itemPtr).2
     let vw := (mem (itemPtr ^^^ 1#64)).1
-    have hValLtNA : vw.toNat < ((mem (bundlePtr + 13#64)).2 &&& 0xFFFF#64).toNat := by
+    have hValLtNA : vw.toNat < ((mem (bundlePtr + 13#64)).2 &&& 0xFFFFF#64).toNat := by
       rwa [extractHolArena_length] at hValLt
     have hViewVal := (viewAt_extractHolArena hValLtNA).1
     have hIsTy : (viewAt (extractHolArena mem bundlePtr) vw.toNat).isTy = true := by
@@ -709,11 +709,11 @@ theorem zhEnvEntrySrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
     sop_prune_lets_lit
     have hReal : (~~~isZeroMask64 ((mem itemPtr).1 &&& 0xFFFFFFFF#64) &&&
         ~~~isZeroMask64 ((((mem itemPtr).1 &&& 0xFFFFFFFF#64) + 1#64) ^^^
-          ((mem (bundlePtr + 13#64)).2 >>> 48))).getLsbD 0 = true := by
+          ((mem (bundlePtr + 13#64)).1 >>> 40))).getLsbD 0 = true := by
       simp [isZeroMask64, BitVec.getLsbD_and, maskOf_getLsbD_zero, maskOf_getElem_zero, BitVec.xor_eq_zero_iff, hNotLo, hNotHi]
     have hFv : (~~~isZeroMask64 ((mem itemPtr).1 &&& 0xFFFFFFFF#64) &&&
         ~~~isZeroMask64 ((((mem itemPtr).1 &&& 0xFFFFFFFF#64) + 1#64) ^^^
-          ((mem (bundlePtr + 13#64)).2 >>> 48)) &&&
+          ((mem (bundlePtr + 13#64)).1 >>> 40)) &&&
         neZeroMask64 ((mem itemPtr).2 >>> 32 >>> 31)).getLsbD 0 = true := by
       rw [BitVec.getLsbD_and, hReal]
       simp only [neZeroMask64, maskOf_getLsbD_zero, Bool.true_and]
@@ -722,10 +722,10 @@ theorem zhEnvEntrySrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
     simp only [hReal, BitVec.reduceToNat, ↓reduceIte] at *
     let key64 := (mem itemPtr).2
     let vw := (mem (itemPtr ^^^ 1#64)).1
-    have hValLtNA : vw.toNat < ((mem (bundlePtr + 13#64)).2 &&& 0xFFFF#64).toNat := by
+    have hValLtNA : vw.toNat < ((mem (bundlePtr + 13#64)).2 &&& 0xFFFFF#64).toNat := by
       rwa [extractHolArena_length] at hValLt
-    have hKeyLtNA : (key64 &&& 0xFFFFFFFF#64).toNat < ((mem (bundlePtr + 13#64)).2 &&& 0xFFFF#64).toNat := by
-      simpa [hNotLo, hNotHi, hHi31Ne] using ‹(key64 &&& 0xFFFFFFFF#64).toNat < ((mem (bundlePtr + 13#64)).2 &&& 0xFFFF#64).toNat›
+    have hKeyLtNA : (key64 &&& 0xFFFFFFFF#64).toNat < ((mem (bundlePtr + 13#64)).2 &&& 0xFFFFF#64).toNat := by
+      simpa [hNotLo, hNotHi, hHi31Ne] using ‹(key64 &&& 0xFFFFFFFF#64).toNat < ((mem (bundlePtr + 13#64)).2 &&& 0xFFFFF#64).toNat›
     have hKeyLtAr : (key64 &&& 0xFFFFFFFF#64).toNat < (extractHolArena mem bundlePtr).length := by
       rwa [extractHolArena_length]
     obtain ⟨hViewVal, hRngVal⟩ := viewAt_extractHolArena hValLtNA
@@ -789,35 +789,37 @@ theorem zhBuildTreeSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
     · exact Or.inr (Or.inr (Or.inr h))
   simp only [zkHolContracts, show zhBuildTreeSrc.regionId = 3 from rfl]
   have hDepthLt30 : ((a0 >>> 8) &&& 0xFF#64).toNat < 30 := ‹_ < 30›
-  -- The full depth and count words are mux chains over the kind (`v51`, `v54`); `v77` is
-  -- `pow2Shift5Val v51`.
-  have hfd51 : v51.toNat < 30 := ‹v51.toNat < _›
-  have hdLe51 : v10.toNat ≤ v51.toNat := of_decide_eq_true ‹decide (v10.toNat ≤ v51.toNat) = true›
-  have hcnt54 : v54.toNat ≤ 2 ^ v51.toNat := by
-    have h := of_decide_eq_true ‹decide (v54.toNat ≤ v77.toNat) = true›
-    rwa [show v77.toNat = 2 ^ v51.toNat from pow2Shift5Val_toNat hfd51] at h
+  -- The full depth and count words are mux chains over the kind (`v52`, `v55`); `v78` is
+  -- `pow2Shift5Val v52`.
+  have hfd : v52.toNat < 30 := ‹v52.toNat < _›
+  have hdLe : v10.toNat ≤ v52.toNat := of_decide_eq_true ‹decide (v10.toNat ≤ v52.toNat) = true›
+  have hcnt : v55.toNat ≤ 2 ^ v52.toNat := by
+    have h := of_decide_eq_true ‹decide (v55.toNat ≤ v78.toNat) = true›
+    rwa [show v78.toNat = 2 ^ v52.toNat from pow2Shift5Val_toNat hfd] at h
   rcases hkValid with hk | hk | hk | hk
   all_goals
     have hkNat : (a0 &&& 0xFF#64).toNat = _ := congrArg BitVec.toNat hk
     simp (config := { decide := true }) only [hkNat, BitVec.reduceToNat, ↓reduceIte]
     refine ⟨by decide, hDepthLt30, ?_, ?_, ?_, ?_⟩
     · simpa +zetaDelta [muxVal64, isZeroMask64, maskOf_getLsbD_zero, maskOf_getElem_zero, hk,
-        shiftOp_srl, UInt8.reduceToNat] using hfd51
+        shiftOp_srl, UInt8.reduceToNat] using hfd
     · simpa +zetaDelta [muxVal64, isZeroMask64, maskOf_getLsbD_zero, maskOf_getElem_zero, hk,
-        shiftOp_srl, UInt8.reduceToNat] using hdLe51
+        shiftOp_srl, UInt8.reduceToNat] using hdLe
     · simpa +zetaDelta [muxVal64, isZeroMask64, maskOf_getLsbD_zero, maskOf_getElem_zero, hk,
-        shiftOp_srl, UInt8.reduceToNat] using hcnt54
+        shiftOp_srl, UInt8.reduceToNat] using hcnt
     intro i hBaseLe hIMin
     have hILtCnt : i < _ := Nat.lt_of_lt_of_le hIMin (Nat.min_le_left _ _)
     have hILtSpan : i < ((a0 >>> 16) &&& 0xFFFFFFFF#64).toNat + 2 ^ ((a0 >>> 8) &&& 0xFF#64).toNat :=
       Nat.lt_of_lt_of_le hIMin (Nat.min_le_right _ _)
-    have hCnt16 : i < 65536 := by
+    have hCnt24 : i < 2 ^ 24 := by
       have h := hILtCnt
       first
-        | (rw [BitVec.toNat_and, show (0xFFFF#64 : BitVec 64).toNat = 2 ^ 16 - 1 by decide,
+        | (rw [BitVec.toNat_and, show (0xFFFFF#64 : BitVec 64).toNat = 2 ^ 20 - 1 by decide,
+               Nat.and_two_pow_sub_one_eq_mod] at h; omega)
+        | (rw [BitVec.toNat_and, show (0xFFFFFF#64 : BitVec 64).toNat = 2 ^ 24 - 1 by decide,
                Nat.and_two_pow_sub_one_eq_mod] at h; omega)
         | (rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow] at h;
-           have := (mem (bundlePtr + 13#64)).2.isLt; omega)
+           have := (mem (bundlePtr + 13#64)).2.isLt; have := (mem (bundlePtr + 13#64)).1.isLt; omega)
     by_cases hd0 : ((a0 >>> 8) &&& 0xFF#64) = 0#64
     · -- Leaf case (`depth = 0`):
       have hdZero : ((a0 >>> 8) &&& 0xFF#64).toNat = 0 := by rw [hd0]; rfl
@@ -830,7 +832,7 @@ theorem zhBuildTreeSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
       -- Unlock active leaf checks for this `kind`:
       have hD10 : v10 = 0#64 := hd0
       have hK8 : v8 = _ := hk
-      have hIn54 : v12.toNat < v54.toNat := by
+      have hIn54 : v12.toNat < v55.toNat := by
         simpa +zetaDelta [muxVal64, isZeroMask64, maskOf_getLsbD_zero, maskOf_getElem_zero, hk,
           shiftOp_srl, UInt8.reduceToNat] using hInB
       sop_fire
@@ -906,7 +908,7 @@ theorem zhBuildTreeSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
       have hHalfNat : (pow2Shift5Val (((a0 >>> 8) &&& 0xFF#64) - 1#64)).toNat =
           2 ^ (((a0 >>> 8) &&& 0xFF#64).toNat - 1) := by
         rw [pow2Shift5Val_toNat hd1Lt30, hd1Eq, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
-      have hBaseLt16 : ((a0 >>> 16) &&& 0xFFFFFFFF#64).toNat < 65536 := by omega
+      have hBaseLt24 : ((a0 >>> 16) &&& 0xFFFFFFFF#64).toNat < 2 ^ 24 := by omega
       have hPow29 : 2 ^ (((a0 >>> 8) &&& 0xFF#64).toNat - 1) ≤ 2 ^ 28 :=
         Nat.pow_le_pow_right (by decide) (by omega)
       have hPowSplit : 2 ^ ((a0 >>> 8) &&& 0xFF#64).toNat =
@@ -924,7 +926,7 @@ theorem zhBuildTreeSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
         change zkHolContracts H QRun 3 mem
           (((a0 &&& 0xFF#64) ||| ((((a0 >>> 8) &&& 0xFF#64) - 1#64) <<< 8)) |||
             (((a0 >>> 16) &&& 0xFFFFFFFF#64) <<< 16))
-          bundlePtr [] v113 at hLCall
+          bundlePtr [] v114 at hLCall
         simp only [zkHolContracts] at hLCall
         have hLArgEq :
             (((a0 &&& 0xFF#64) ||| ((((a0 >>> 8) &&& 0xFF#64) - 1#64) <<< 8)) |||
@@ -954,10 +956,10 @@ theorem zhBuildTreeSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
             pow2Shift5Val (((a0 >>> 8) &&& 0xFF#64) - 1#64)).toNat = rBaseNat := by
           rw [BitVec.toNat_add, hHalfNat]
           exact Nat.mod_eq_of_lt (by omega)
-        have hCallRTrue : (decide (v10 ≠ 0#64) && decide (v108.toNat < v54.toNat)) = true := by
+        have hCallRTrue : (decide (v10 ≠ 0#64) && decide (v109.toNat < v55.toNat)) = true := by
           simp only [Bool.and_eq_true, decide_eq_true_eq]
           refine ⟨hd0, ?_⟩
-          rw [show v108.toNat = rBaseNat from hrBaseEq]
+          rw [show v109.toNat = rBaseNat from hrBaseEq]
           simpa +zetaDelta [muxVal64, isZeroMask64, maskOf_getLsbD_zero, maskOf_getElem_zero, hk,
             shiftOp_srl, UInt8.reduceToNat] using hrBaseLtCnt
         have hRCall := (‹(_ && _) = true → ContractCallOk (zkHolContracts H QRun) mem _› hCallRTrue) rfl
@@ -965,7 +967,7 @@ theorem zhBuildTreeSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
         change zkHolContracts H QRun 3 mem
           (((a0 &&& 0xFF#64) ||| ((((a0 >>> 8) &&& 0xFF#64) - 1#64) <<< 8)) |||
             ((((a0 >>> 16) &&& 0xFFFFFFFF#64) + pow2Shift5Val (((a0 >>> 8) &&& 0xFF#64) - 1#64)) <<< 16))
-          bundlePtr [] v116 at hRCall
+          bundlePtr [] v117 at hRCall
         simp only [zkHolContracts] at hRCall
         have hrBv : ((a0 >>> 16) &&& 0xFFFFFFFF#64) + pow2Shift5Val (((a0 >>> 8) &&& 0xFF#64) - 1#64) =
             BitVec.ofNat 64 rBaseNat := by
@@ -1040,10 +1042,10 @@ theorem zhRootSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
   let memoDepthBv := (depthsWord >>> 16) &&& 0xFF#64
   let stepDepthBv := (depthsWord >>> 24) &&& 0xFF#64
   let envDepthBv  := (depthsWord >>> 32) &&& 0xFF#64
-  let nABv        := countsWord &&& 0xFFFF#64
-  let nMBv        := (countsWord >>> 16) &&& 0xFFFF#64
-  let nSBv        := (countsWord >>> 32) &&& 0xFFFF#64
-  let nEnvAllBv   := countsWord >>> 48
+  let nABv        := countsWord &&& 0xFFFFF#64
+  let nMBv        := (countsWord >>> 20) &&& 0xFFFFFF#64
+  let nSBv        := countsWord >>> 44
+  let nEnvAllBv   := depthsWord >>> 40
   have hCountsOk : nABv ≠ 0#64 ∧ nSBv ≠ 0#64 ∧ 2 ≤ nEnvAllBv.toNat := by
     have h := ‹((decide (_ ≠ 0#64) && decide (_ ≠ 0#64)) && decide (2 ≤ _)) = true›
     simp +zetaDelta only [Bool.and_eq_true, decide_eq_true_eq] at h
@@ -1066,9 +1068,9 @@ theorem zhRootSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
   have hBNode := ‹ContractCallOk (zkHolContracts H QRun) mem ⟨3#64, ShiftOp.eval (.sll 8) _, bundlePtr, _, _, _, 0#64, []⟩› rfl
   have hBStep := ‹ContractCallOk (zkHolContracts H QRun) mem ⟨3#64, 2#64 ||| ShiftOp.eval (.sll 8) _, bundlePtr, _, _, _, 0#64, []⟩› rfl
   have hBEnv  := ‹ContractCallOk (zkHolContracts H QRun) mem ⟨3#64, 3#64 ||| ShiftOp.eval (.sll 8) _, bundlePtr, _, _, _, 0#64, []⟩› rfl
-  change zkHolContracts H QRun 3 mem (nodeDepthBv <<< 8) bundlePtr [] v264 at hBNode
-  change zkHolContracts H QRun 3 mem (2#64 ||| (stepDepthBv <<< 8)) bundlePtr [] v272 at hBStep
-  change zkHolContracts H QRun 3 mem (3#64 ||| (envDepthBv <<< 8)) bundlePtr [] v276 at hBEnv
+  change zkHolContracts H QRun 3 mem (nodeDepthBv <<< 8) bundlePtr [] v265 at hBNode
+  change zkHolContracts H QRun 3 mem (2#64 ||| (stepDepthBv <<< 8)) bundlePtr [] v273 at hBStep
+  change zkHolContracts H QRun 3 mem (3#64 ||| (envDepthBv <<< 8)) bundlePtr [] v277 at hBEnv
   simp only [zkHolContracts] at hBNode hBStep hBEnv
 
   -- Unpack `(kind ||| (d <<< 8))` at `baseIdx = 0`:
@@ -1100,10 +1102,10 @@ theorem zhRootSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
     intro j hj
     have hMNe0 : nMBv ≠ 0#64 := by
       intro hz; rw [hz] at hj; simp at hj
-    have hMDec : decide (((ShiftOp.eval (.srl 16) (mem ((mem ((hdrPtr + 2#64) ^^^ 1#64)).2 + 13#64)).2) &&& 0xFFFF#64) ≠ 0#64) = true :=
+    have hMDec : decide (((ShiftOp.eval (.srl 20) (mem ((mem ((hdrPtr + 2#64) ^^^ 1#64)).2 + 13#64)).2) &&& 0xFFFFFF#64) ≠ 0#64) = true :=
       decide_eq_true hMNe0
     have hBMemo := (‹(decide (_ ≠ 0#64) = true) → ContractCallOk (zkHolContracts H QRun) mem ⟨3#64, 1#64 ||| _, _, _, _, _, 0#64, []⟩› hMDec) rfl
-    change zkHolContracts H QRun 3 mem (1#64 ||| (memoDepthBv <<< 8)) bundlePtr [] v268 at hBMemo
+    change zkHolContracts H QRun 3 mem (1#64 ||| (memoDepthBv <<< 8)) bundlePtr [] v269 at hBMemo
     simp only [zkHolContracts] at hBMemo
     obtain ⟨uk, ud, ub⟩ := unpackRootArg 1 memoDepthBv (by decide) hMemoDLt30
     rw [uk, ud, ub] at hBMemo
@@ -1124,15 +1126,15 @@ theorem zhRootSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
   -- Extract `R_5` (`hol_sort`) and `R_10` (`hol_env_sort`):
   have hSortCall := ‹ContractCallOk (zkHolContracts H QRun) mem ⟨5#64, _, _, _, _, _, 0#64, []⟩› rfl
   have hEnvSortCall := ‹ContractCallOk (zkHolContracts H QRun) mem ⟨10#64, _, _, _, _, _, 0#64, []⟩› rfl
-  change zkHolContracts H QRun 5 mem ((0#64 &&& 0xFFFFFFFF#64) ||| (nABv <<< 32)) v279 [] v284 at hSortCall
-  change zkHolContracts H QRun 10 mem ((0#64 &&& 0xFFFFFFFF#64) ||| (nEnvAllBv <<< 32)) v285 [] v290
+  change zkHolContracts H QRun 5 mem ((0#64 &&& 0xFFFFFFFF#64) ||| (nABv <<< 32)) v280 [] v285 at hSortCall
+  change zkHolContracts H QRun 10 mem ((0#64 &&& 0xFFFFFFFF#64) ||| (nEnvAllBv <<< 32)) v286 [] v291
     at hEnvSortCall
   simp only [zkHolContracts] at hSortCall hEnvSortCall
 
-  have unpackZeroPack32 : ∀ (hiBv : BitVec 64), hiBv.toNat < 65536 →
+  have unpackZeroPack32 : ∀ (hiBv : BitVec 64), hiBv.toNat < 2 ^ 32 →
       (((0#64 &&& 0xFFFFFFFF#64) ||| (hiBv <<< 32)) &&& 0xFFFFFFFF#64).toNat = 0 ∧
       (((0#64 &&& 0xFFFFFFFF#64) ||| (hiBv <<< 32)) >>> 32).toNat = hiBv.toNat := by
-    intro hiBv h16
+    intro hiBv h32
     obtain ⟨u0, u1⟩ := pack32_unpack 0#64 hiBv
     rw [u0, u1]
     have hMask : (hiBv &&& 0xFFFFFFFF#64).toNat = hiBv.toNat := by
@@ -1141,12 +1143,12 @@ theorem zhRootSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
       omega
     exact ⟨rfl, hMask⟩
 
-  have hNA16 : nABv.toNat < 65536 := by
-    rw [BitVec.toNat_and, show (0xFFFF#64 : BitVec 64).toNat = 2 ^ 16 - 1 by decide,
+  have hNA32 : nABv.toNat < 2 ^ 32 := by
+    rw [BitVec.toNat_and, show (0xFFFFF#64 : BitVec 64).toNat = 2 ^ 20 - 1 by decide,
         Nat.and_two_pow_sub_one_eq_mod]; omega
-  have hNEnv16 : nEnvAllBv.toNat < 65536 := by
+  have hNEnv32 : nEnvAllBv.toNat < 2 ^ 32 := by
     rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
-    have := countsWord.isLt; omega
+    have := depthsWord.isLt; omega
 
   have hSortWitness : ∃ sortIdxs : List Nat,
       sortIdxs.length = nABv.toNat ∧
@@ -1154,9 +1156,9 @@ theorem zhRootSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
       StrictlySorted128 (sortIdxs.map fun o =>
         let r := (mem ((mem (bundlePtr + 2#64)).1 + BitVec.ofNat 64 o)).2
         ((mem r).1.toNat, (mem r).2.toNat)) := by
-    obtain ⟨u0, u1⟩ := unpackZeroPack32 nABv hNA16
-    have hSt1 : mem v279 = _ := ‹mem v279 = _›
-    have hSt2 : mem v278 = _ := ‹mem v278 = _›
+    obtain ⟨u0, u1⟩ := unpackZeroPack32 nABv hNA32
+    have hSt1 : mem v280 = _ := ‹mem v280 = _›
+    have hSt2 : mem v279 = _ := ‹mem v279 = _›
     rw [u0, u1, hSt1] at hSortCall
     dsimp only at hSortCall
     rw [hSt2] at hSortCall
@@ -1165,8 +1167,8 @@ theorem zhRootSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
     exact ⟨idxs, hl, hi, hs⟩
 
   have hEnvTableSorted : EnvTableSorted mem bundlePtr := by
-    obtain ⟨u0, u1⟩ := unpackZeroPack32 nEnvAllBv hNEnv16
-    have hESt : mem v285 = _ := ‹mem v285 = _›
+    obtain ⟨u0, u1⟩ := unpackZeroPack32 nEnvAllBv hNEnv32
+    have hESt : mem v286 = _ := ‹mem v286 = _›
     rw [u0, u1, hESt] at hEnvSortCall
     dsimp only at hEnvSortCall
     obtain ⟨hK0, hKLast, _, hAdj⟩ := hEnvSortCall
@@ -1193,11 +1195,11 @@ theorem zhRootSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
   refine ⟨hThDLt30, hNAPos, hNSPos, hCountsOk.2.2, hTargetLt, hTHypsLt, hTConclLt,
     ?_, hNodeCerts, hMemoCerts, hStepCerts, hEnvTableSorted, hSortWitness, ?_, ?_⟩
   · -- 1. `HolTheoryRoot` 48-byte equation:
-    obtain ⟨e0, e1, e2, e3⟩ := ‹v238 = v10 ∧ v239 = v11 ∧ v240 = v12 ∧ v241 = v13›
-    have h250 : v250 = v237 ^^^ v238 := rfl
-    have h258 : v258 = (v252 &&& 0xFFFFFFFFFFFFFF00#64) ||| (v74 &&& 0xFF#64) := rfl
-    have hTr4 := ‹v16 = v251›
-    have hTr5 := ‹v17 = v258›
+    obtain ⟨e0, e1, e2, e3⟩ := ‹v239 = v10 ∧ v240 = v11 ∧ v241 = v12 ∧ v242 = v13›
+    have h250 : v251 = v238 ^^^ v239 := rfl
+    have h258 : v259 = (v253 &&& 0xFFFFFFFFFFFFFF00#64) ||| (v74 &&& 0xFF#64) := rfl
+    have hTr4 := ‹v16 = v252›
+    have hTr5 := ‹v17 = v259›
     rw [h250, tf1, tf2, tf3, th0, tf0] at thi0 thi1
     rw [tf0] at hqTh th0 th1 th2 th3
     rw [h258, thi1] at hTr5
@@ -1211,9 +1213,9 @@ theorem zhRootSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
     unfold extractHolSemAt
     dsimp only
     rw [hTHBv, hTCBv]
-    obtain ⟨f0, f1, f2, f3⟩ := ‹v352 = v22 ∧ v353 = v23 ∧ v354 = v24 ∧ v355 = v25›
-    have hGh4 := ‹v28 = v365›
-    have hGh5 := ‹v29 = v366›
+    obtain ⟨f0, f1, f2, f3⟩ := ‹v353 = v22 ∧ v354 = v23 ∧ v355 = v24 ∧ v356 = v25›
+    have hGh4 := ‹v28 = v366›
+    have hGh5 := ‹v29 = v367›
     rw [cg0, cg1, cg2, cg3] at ghi0 ghi1
     exact ⟨hqG, hash256_of_words (cg0.symm.trans f0) (cg1.symm.trans f1) (cg2.symm.trans f2)
       (cg3.symm.trans f3), hGh4.trans ghi0, hGh5.trans ghi1⟩
@@ -1221,23 +1223,23 @@ theorem zhRootSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
     -- zero hash the region allocated before the (skipped) port fold.
     intro hNP0
     have h58 : v58 = 0#64 := hNP0
-    have h299 : v299 = v293 := by
-      show muxVal64 (neZeroMask64 v58) v298 v293 = v293
+    have h299 : v300 = v294 := by
+      show muxVal64 (neZeroMask64 v58) v299 v294 = v294
       simp [muxVal64, neZeroMask64, maskOf_getLsbD_zero, maskOf_getElem_zero, h58]
-    obtain ⟨hA0, hA1⟩ := ‹mem v293 = (v59, v292) ∧ mem (v293 ^^^ 1#64) = (v292, v21)›
-    obtain ⟨hZ0, hZ1⟩ := ‹mem v292 = (v3, v3) ∧ mem (v292 ^^^ 1#64) = (v3, v3)›
-    have h301 : v301 = v292 := (congrArg (fun p => (mem p).2) h299).trans (congrArg Prod.snd hA0)
-    have h302 : v302 = v292 :=
+    obtain ⟨hA0, hA1⟩ := ‹mem v294 = (v59, v293) ∧ mem (v294 ^^^ 1#64) = (v293, v21)›
+    obtain ⟨hZ0, hZ1⟩ := ‹mem v293 = (v3, v3) ∧ mem (v293 ^^^ 1#64) = (v3, v3)›
+    have h301 : v302 = v293 := (congrArg (fun p => (mem p).2) h299).trans (congrArg Prod.snd hA0)
+    have h302 : v303 = v293 :=
       (congrArg (fun p => (mem (p ^^^ 1#64)).1) h299).trans (congrArg Prod.fst hA1)
-    have h304 : v304 = v3 := (congrArg (fun p => (mem p).1) h301).trans (congrArg Prod.fst hZ0)
-    have h305 : v305 = v3 := (congrArg (fun p => (mem p).2) h301).trans (congrArg Prod.snd hZ0)
-    have h306 : v306 = v3 :=
+    have h304 : v305 = v3 := (congrArg (fun p => (mem p).1) h301).trans (congrArg Prod.fst hZ0)
+    have h305 : v306 = v3 := (congrArg (fun p => (mem p).2) h301).trans (congrArg Prod.snd hZ0)
+    have h306 : v307 = v3 :=
       (congrArg (fun p => (mem (p ^^^ 1#64)).1) h301).trans (congrArg Prod.fst hZ1)
-    have h307 : v307 = v3 :=
+    have h307 : v308 = v3 :=
       (congrArg (fun p => (mem (p ^^^ 1#64)).2) h301).trans (congrArg Prod.snd hZ1)
-    have h308 : v308 = v3 := (congrArg (fun p => (mem p).1) h302).trans (congrArg Prod.fst hZ0)
-    have h309 : v309 = v3 := (congrArg (fun p => (mem p).2) h302).trans (congrArg Prod.snd hZ0)
-    obtain ⟨hR0, hR1⟩ := ‹mem v395 = (v391, v392) ∧ mem (v395 ^^^ 1#64) = (v393, v394)›
+    have h308 : v309 = v3 := (congrArg (fun p => (mem p).1) h302).trans (congrArg Prod.fst hZ0)
+    have h309 : v310 = v3 := (congrArg (fun p => (mem p).2) h302).trans (congrArg Prod.snd hZ0)
+    obtain ⟨hR0, hR1⟩ := ‹mem v396 = (v392, v393) ∧ mem (v396 ^^^ 1#64) = (v394, v395)›
     rw [bph0, bph1, bph2, bph3, bg0, bg1, bg2, bg3] at st0 st1 st2 st3
     rw [bp0, bp1, bp2, bp3, h308, h309] at st0 st1 st2 st3
     rw [p0, p1, p2, p3, h304, h305, h306, h307] at st0 st1 st2 st3

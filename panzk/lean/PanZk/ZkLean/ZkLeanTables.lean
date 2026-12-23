@@ -71,17 +71,6 @@ theorem maskOf_eq_zero_iff (b : Bool) : maskOf b = 0#64 ↔ b = false := by
 theorem maskOf_and_maskOf (a b : Bool) : maskOf a &&& maskOf b = maskOf (a && b) := by
   cases a <;> cases b <;> decide
 
-theorem mask_and_eq_zero (b : Bool) (x : BitVec 64) : maskOf b &&& x = 0#64 ↔ (b = true → x = 0#64) := by
-  cases b
-  · simp [maskOf]
-  · have : maskOf true = BitVec.allOnes 64 := rfl
-    rw [this, BitVec.allOnes_and]; simp
-
-/-- Reads a trap on an OR of gated differences (`R_9`) as one implication per check. -/
-macro "zl_batched" h:ident : tactic => `(tactic|
-  simp only [Classical.not_not, or_eq_zero_iff_and, mask_and_eq_zero, BitVec.xor_eq_zero_iff, decide_eq_true_eq,
-    Bool.or_eq_true, Bool.and_eq_true] at $h:ident)
-
 /-- Reads the guard and mux wires `sop_prune_wires` leaves as propositions about heap words, and
 drops what the guards already decide. -/
 macro "zl_words" : tactic => `(tactic|

@@ -28,7 +28,7 @@ section ZkHolContractsDraft
 /-- `nodeCertArr[0 .. nA - 1]` and `memoCertArr[0 .. nM - 1]` match the `itemPtr` certificates in
 `nodeArr` and `memoArr`, and `stepCertArr[0 .. nS - 1]` matches `stepArr`. -/
 def MemoTablePinned (mem : Heap) (bundlePtr : BitVec 64) : Prop :=
-  let nM := (((mem (bundlePtr + 13#64)).2 >>> 16) &&& 0xFFFF#64).toNat
+  let nM := (((mem (bundlePtr + 13#64)).2 >>> 20) &&& 0xFFFFFF#64).toNat
   let memoArr := (mem (mem (bundlePtr + 14#64)).1).2
   let memoCertArr := (mem (bundlePtr + 2#64)).2
   ∀ j < nM,
@@ -38,7 +38,7 @@ def MemoTablePinned (mem : Heap) (bundlePtr : BitVec 64) : Prop :=
     readHash4 mem tabPtr = (mw0, mw1, mw2 &&& 0xFFFFFFFF#64, 0#64)
 
 def StepTablePinned (mem : Heap) (bundlePtr : BitVec 64) : Prop :=
-  let nS := (((mem (bundlePtr + 13#64)).2 >>> 32) &&& 0xFFFF#64).toNat
+  let nS := ((mem (bundlePtr + 13#64)).2 >>> 44).toNat
   let stepArr := (mem ((mem (bundlePtr + 14#64)).1 + 1#64)).1
   let stepCertArr := (mem (bundlePtr + 3#64)).1
   ∀ k < nS,
@@ -49,7 +49,7 @@ def StepTablePinned (mem : Heap) (bundlePtr : BitVec 64) : Prop :=
 
 def EnvEntryCert (mem : Heap) (bundlePtr : BitVec 64) (idx : Nat) : Prop :=
   let envCertArr := (mem (bundlePtr + 3#64)).2
-  let nEnvAll := ((mem (bundlePtr + 13#64)).2 >>> 48).toNat
+  let nEnvAll := ((mem (bundlePtr + 13#64)).1 >>> 40).toNat
   let nStrs := (mem (bundlePtr + 12#64)).2.toNat
   let ar := extractHolArena mem bundlePtr
   let recPtr := (mem (envCertArr + BitVec.ofNat 64 idx)).2
@@ -70,7 +70,7 @@ def EnvEntryCert (mem : Heap) (bundlePtr : BitVec 64) (idx : Nat) : Prop :=
 
 def EnvTableSorted (mem : Heap) (bundlePtr : BitVec 64) : Prop :=
   let envCertArr := (mem (bundlePtr + 3#64)).2
-  let nEnvAll := ((mem (bundlePtr + 13#64)).2 >>> 48).toNat
+  let nEnvAll := ((mem (bundlePtr + 13#64)).1 >>> 40).toNat
   let envKey := fun i : Nat => (mem (mem (envCertArr + BitVec.ofNat 64 i)).2).1
   2 ≤ nEnvAll ∧
   envKey 0 = 0#64 ∧
@@ -243,7 +243,7 @@ def MemoEntryCert (mem : Heap) (bundlePtr : BitVec 64) (j : Nat) : Prop :=
 
 /-- Trace-scoped step entry certification invariant at index `k` of `stepArr` / `stepCertArr` (`R_7: zhStepSrc`). -/
 def StepEntryCert (H : Sponge64) (QRun : Block64 → Prop) (mem : Heap) (bundlePtr : BitVec 64) (k : Nat) : Prop :=
-  let nS := (((mem (bundlePtr + 13#64)).2 >>> 32) &&& 0xFFFF#64).toNat
+  let nS := ((mem (bundlePtr + 13#64)).2 >>> 44).toNat
   let stepArr := (mem ((mem (bundlePtr + 14#64)).1 + 1#64)).1
   let stepCertArr := (mem (bundlePtr + 3#64)).1
   let itemPtr := (mem (stepArr + BitVec.ofNat 64 k)).2
@@ -395,7 +395,7 @@ theorem decodeRawEnvEntry_encode (isFv : Bool) (envId key32 : Nat) (val : BitVec
   rw [hK, hE, hF]
 
 theorem encodeHolEnvKey64_strict_sentinel_bounds (isFv : Bool) (envId key32 : Nat)
-    (hNotMax : isFv = false ∨ key32 < 65536) :
+    (hNotMax : isFv = false ∨ key32 < 2 ^ 20) :
     0 < (encodeHolEnvKey64 isFv envId key32).toNat ∧
     (encodeHolEnvKey64 isFv envId key32).toNat < 0xFFFFFFFFFFFFFFFF := by
   let q := encodeHolEnvKey64 isFv envId key32
@@ -411,7 +411,7 @@ theorem encodeHolEnvKey64_strict_sentinel_bounds (isFv : Bool) (envId key32 : Na
       exact absurd hb (by simp)
   have hNeMax : q ≠ 0xFFFFFFFFFFFFFFFF#64 := by
     intro hM
-    rcases hNotMax with rfl | hK16
+    rcases hNotMax with rfl | hK20
     · have hb := congrArg (·.getLsbD 63) hM
       dsimp only [q, encodeHolEnvKey64] at hb
       have h0 : (0xFFFFFFFF#64 : BitVec 64).getLsbD 63 = false := by decide
@@ -422,13 +422,13 @@ theorem encodeHolEnvKey64_strict_sentinel_bounds (isFv : Bool) (envId key32 : Na
       simp only [BitVec.getLsbD_or, BitVec.getLsbD_and, BitVec.getLsbD_shiftLeft,
         show (63 < 64) by decide, show ¬ (63 < 32) by decide, h0, h1, h2, h3, h4] at hb
       exact absurd hb (by simp)
-    · have hb := congrArg (·.getLsbD 16) hM
+    · have hb := congrArg (·.getLsbD 20) hM
       dsimp only [q, encodeHolEnvKey64] at hb
-      have hkFalse : (BitVec.ofNat 64 key32).getLsbD 16 = false :=
-        getLsbD_ofNat_false_of_lt (by decide) hK16
-      have h4 : (0xFFFFFFFFFFFFFFFF#64 : BitVec 64).getLsbD 16 = true := by decide
+      have hkFalse : (BitVec.ofNat 64 key32).getLsbD 20 = false :=
+        getLsbD_ofNat_false_of_lt (by decide) hK20
+      have h4 : (0xFFFFFFFFFFFFFFFF#64 : BitVec 64).getLsbD 20 = true := by decide
       simp only [BitVec.getLsbD_or, BitVec.getLsbD_and, BitVec.getLsbD_shiftLeft,
-        show (16 < 64) by decide, show (16 < 32) by decide, hkFalse, h4] at hb
+        show (20 < 64) by decide, show (20 < 32) by decide, hkFalse, h4] at hb
       exact absurd hb (by simp)
   have hqLt : q.toNat < 2 ^ 64 := q.isLt
   have hPos : 0 < q.toNat := by
@@ -617,13 +617,13 @@ theorem envTableSorted_lookTy_hit {mem : Heap} {bundlePtr : BitVec 64} {tbExt : 
     (hSort : EnvTableSorted mem bundlePtr)
     {eid s eIdx : Nat} {vLo : BitVec 64}
     (hEid : eid < 2 ^ 30) (hS : s < 2 ^ 32)
-    (heIdx : eIdx < ((mem (bundlePtr + 13#64)).2 >>> 48).toNat)
+    (heIdx : eIdx < ((mem (bundlePtr + 13#64)).1 >>> 40).toNat)
     (hKeyHit : (mem (mem ((mem (bundlePtr + 3#64)).2 + BitVec.ofNat 64 eIdx)).2).1 =
       encodeHolEnvKey64 false eid s)
     (hValHit : (mem (mem ((mem (bundlePtr + 3#64)).2 + BitVec.ofNat 64 eIdx)).2).2 = vLo) :
     lookTy (extractHolWitness mem bundlePtr tbExt) eid s = some (s, vLo.toNat) := by
   obtain ⟨hGe2, hK0, hKLast, hAdj, hEntries⟩ := hSort
-  let nEnvAll := ((mem (bundlePtr + 13#64)).2 >>> 48).toNat
+  let nEnvAll := ((mem (bundlePtr + 13#64)).1 >>> 40).toNat
   let envCertArr := (mem (bundlePtr + 3#64)).2
   let envKey := fun i : Nat => (mem (mem (envCertArr + BitVec.ofNat 64 i)).2).1
   obtain ⟨hPos, hLtMax⟩ := encodeHolEnvKey64_strict_sentinel_bounds false eid s (Or.inl rfl)
@@ -689,14 +689,14 @@ theorem envTableSorted_lookTy_hit {mem : Heap} {bundlePtr : BitVec 64} {tbExt : 
 theorem envTableSorted_lookTy_miss {mem : Heap} {bundlePtr : BitVec 64} {tbExt : Tables}
     (hSort : EnvTableSorted mem bundlePtr)
     {eid s eIdx : Nat}
-    (heIdx1 : eIdx + 1 < ((mem (bundlePtr + 13#64)).2 >>> 48).toNat)
+    (heIdx1 : eIdx + 1 < ((mem (bundlePtr + 13#64)).1 >>> 40).toNat)
     (hLo : (mem (mem ((mem (bundlePtr + 3#64)).2 + BitVec.ofNat 64 eIdx)).2).1.toNat <
       (encodeHolEnvKey64 false eid s).toNat)
     (hHi : (encodeHolEnvKey64 false eid s).toNat <
       (mem (mem ((mem (bundlePtr + 3#64)).2 + BitVec.ofNat 64 (eIdx + 1))).2).1.toNat) :
     lookTy (extractHolWitness mem bundlePtr tbExt) eid s = none := by
   obtain ⟨_, _, _, hAdj, hEntries⟩ := hSort
-  let nEnvAll := ((mem (bundlePtr + 13#64)).2 >>> 48).toNat
+  let nEnvAll := ((mem (bundlePtr + 13#64)).1 >>> 40).toNat
   let envCertArr := (mem (bundlePtr + 3#64)).2
   let envKey := fun i : Nat => (mem (mem (envCertArr + BitVec.ofNat 64 i)).2).1
   have hNoKey := strictMono_gap_miss (f := fun i => (envKey i).toNat) hAdj heIdx1 hLo hHi
@@ -750,24 +750,24 @@ theorem envTableSorted_lookFv_hit {mem : Heap} {bundlePtr : BitVec 64} {tbExt : 
     (hEid : eid < 2 ^ 30)
     (hSrc : src < (extractHolArena mem bundlePtr).length)
     (hViewSrc : viewAt (extractHolArena mem bundlePtr) src = .fvar vn vty)
-    (heIdx : eIdx < ((mem (bundlePtr + 13#64)).2 >>> 48).toNat)
+    (heIdx : eIdx < ((mem (bundlePtr + 13#64)).1 >>> 40).toNat)
     (hKeyHit : (mem (mem ((mem (bundlePtr + 3#64)).2 + BitVec.ofNat 64 eIdx)).2).1 =
       encodeHolEnvKey64 true eid src)
     (hValHit : (mem (mem ((mem (bundlePtr + 3#64)).2 + BitVec.ofNat 64 eIdx)).2).2 = vLo) :
     lookFv (extractHolWitness mem bundlePtr tbExt) eid vn vty = some (src, vLo.toNat) := by
   obtain ⟨hGe2, hK0, hKLast, hAdj, hEntries⟩ := hSort
-  have hSrc16 : src < 65536 := by
+  have hSrc20 : src < 2 ^ 20 := by
     rw [extractHolArena_length] at hSrc
-    have : (((mem (bundlePtr + 13#64)).2) &&& 0xFFFF#64).toNat < 65536 := by
-      rw [BitVec.toNat_and, show (0xFFFF#64 : BitVec 64).toNat = 2 ^ 16 - 1 by decide,
+    have : (((mem (bundlePtr + 13#64)).2) &&& 0xFFFFF#64).toNat < 2 ^ 20 := by
+      rw [BitVec.toNat_and, show (0xFFFFF#64 : BitVec 64).toNat = 2 ^ 20 - 1 by decide,
           Nat.and_two_pow_sub_one_eq_mod]
       omega
     omega
   have hSrc32 : src < 2 ^ 32 := by omega
-  let nEnvAll := ((mem (bundlePtr + 13#64)).2 >>> 48).toNat
+  let nEnvAll := ((mem (bundlePtr + 13#64)).1 >>> 40).toNat
   let envCertArr := (mem (bundlePtr + 3#64)).2
   let envKey := fun i : Nat => (mem (mem (envCertArr + BitVec.ofNat 64 i)).2).1
-  obtain ⟨hPos, hLtMax⟩ := encodeHolEnvKey64_strict_sentinel_bounds true eid src (Or.inr hSrc16)
+  obtain ⟨hPos, hLtMax⟩ := encodeHolEnvKey64_strict_sentinel_bounds true eid src (Or.inr hSrc20)
   have heNe0 : eIdx ≠ 0 := by
     intro h0; subst h0; change envKey 0 = _ at hKeyHit; rw [show envKey 0 = 0#64 from hK0] at hKeyHit
     rw [← hKeyHit] at hPos; simp at hPos
@@ -832,7 +832,7 @@ theorem envTableSorted_lookFv_miss {mem : Heap} {bundlePtr : BitVec 64} {tbExt :
     (hT : tablesOk (extractHolArena mem bundlePtr) tbExt = true)
     {eid src vn vty eIdx : Nat}
     (hViewSrc : viewAt (extractHolArena mem bundlePtr) src = .fvar vn vty)
-    (heIdx1 : eIdx + 1 < ((mem (bundlePtr + 13#64)).2 >>> 48).toNat)
+    (heIdx1 : eIdx + 1 < ((mem (bundlePtr + 13#64)).1 >>> 40).toNat)
     (hLo : (mem (mem ((mem (bundlePtr + 3#64)).2 + BitVec.ofNat 64 eIdx)).2).1.toNat <
       (encodeHolEnvKey64 true eid src).toNat)
     (hHi : (encodeHolEnvKey64 true eid src).toNat <
@@ -896,11 +896,11 @@ open PanZk.HolMeta
 open PanZk.ZkHol
 
 theorem extractHolMemo_length (mem : Heap) (bundlePtr : BitVec 64) :
-    (extractHolMemo mem bundlePtr).length = (((mem (bundlePtr + 13#64)).2 >>> 16) &&& 0xFFFF#64).toNat := by
+    (extractHolMemo mem bundlePtr).length = (((mem (bundlePtr + 13#64)).2 >>> 20) &&& 0xFFFFFF#64).toNat := by
   simp [extractHolMemo]
 
 theorem extractHolMemo_getElem? {mem : Heap} {bundlePtr : BitVec 64} {p : BitVec 64}
-    (hp : p.toNat < (((mem (bundlePtr + 13#64)).2 >>> 16) &&& 0xFFFF#64).toNat) :
+    (hp : p.toNat < (((mem (bundlePtr + 13#64)).2 >>> 20) &&& 0xFFFFFF#64).toNat) :
     (extractHolMemo mem bundlePtr)[p.toNat]? =
       some (let itemPtr := (mem ((mem (mem (bundlePtr + 14#64)).1).2 + p)).2
             let (_, mw0, mw1, mw2) := readHash4 mem itemPtr
@@ -912,7 +912,7 @@ theorem extractHolMemo_getElem? {mem : Heap} {bundlePtr : BitVec 64} {p : BitVec
 
 theorem memoPinned_row_fields {mem : Heap} {bundlePtr p : BitVec 64} {tbExt : Tables}
     (hPin : MemoTablePinned mem bundlePtr)
-    (hp : p.toNat < (((mem (bundlePtr + 13#64)).2 >>> 16) &&& 0xFFFF#64).toNat) :
+    (hp : p.toNat < (((mem (bundlePtr + 13#64)).2 >>> 20) &&& 0xFFFFFF#64).toNat) :
     let recPtr := (mem ((mem (bundlePtr + 2#64)).2 + p)).2
     let (pmw0, pmw1, pDst, _) := readHash4 mem recPtr
     ∃ q : MRow,
@@ -960,7 +960,7 @@ theorem memoPinned_row_fields {mem : Heap} {bundlePtr p : BitVec 64} {tbExt : Ta
 theorem ptrOk_of_memoPinned {mem : Heap} {bundlePtr : BitVec 64} {tbExt : Tables}
     (hPin : MemoTablePinned mem bundlePtr)
     {j : Nat} {p : BitVec 64} {expK expS expE expC : BitVec 64}
-    (hj : j < (((mem (bundlePtr + 13#64)).2 >>> 16) &&& 0xFFFF#64).toNat)
+    (hj : j < (((mem (bundlePtr + 13#64)).2 >>> 20) &&& 0xFFFFFF#64).toNat)
     (hpj : p.toNat < j)
     (hK : ((readHash4 mem (mem ((mem (bundlePtr + 2#64)).2 + p)).2).1 &&& 0xFFFFFFFF#64) = expK)
     (hC : ((readHash4 mem (mem ((mem (bundlePtr + 2#64)).2 + p)).2).1 >>> 32) = expC)
@@ -982,7 +982,7 @@ theorem ptrOk_of_memoPinned {mem : Heap} {bundlePtr : BitVec 64} {tbExt : Tables
 theorem obN_of_memoPinned {mem : Heap} {bundlePtr : BitVec 64} {tbExt : Tables}
     (hPin : MemoTablePinned mem bundlePtr)
     {p expK expS expE expC : BitVec 64}
-    (hp : p.toNat < (((mem (bundlePtr + 13#64)).2 >>> 16) &&& 0xFFFF#64).toNat)
+    (hp : p.toNat < (((mem (bundlePtr + 13#64)).2 >>> 20) &&& 0xFFFFFF#64).toNat)
     (hK : ((readHash4 mem (mem ((mem (bundlePtr + 2#64)).2 + p)).2).1 &&& 0xFFFFFFFF#64) = expK)
     (hC : ((readHash4 mem (mem ((mem (bundlePtr + 2#64)).2 + p)).2).1 >>> 32) = expC)
     (hS : ((readHash4 mem (mem ((mem (bundlePtr + 2#64)).2 + p)).2).2.1 &&& 0xFFFFFFFF#64) = expS)
@@ -1000,7 +1000,7 @@ theorem obN_of_memoPinned {mem : Heap} {bundlePtr : BitVec 64} {tbExt : Tables}
 theorem obD_of_memoPinned {mem : Heap} {bundlePtr : BitVec 64} {tbExt : Tables}
     (hPin : MemoTablePinned mem bundlePtr)
     {p expK expS expE expC expD : BitVec 64}
-    (hp : p.toNat < (((mem (bundlePtr + 13#64)).2 >>> 16) &&& 0xFFFF#64).toNat)
+    (hp : p.toNat < (((mem (bundlePtr + 13#64)).2 >>> 20) &&& 0xFFFFFF#64).toNat)
     (hK : ((readHash4 mem (mem ((mem (bundlePtr + 2#64)).2 + p)).2).1 &&& 0xFFFFFFFF#64) = expK)
     (hC : ((readHash4 mem (mem ((mem (bundlePtr + 2#64)).2 + p)).2).1 >>> 32) = expC)
     (hS : ((readHash4 mem (mem ((mem (bundlePtr + 2#64)).2 + p)).2).2.1 &&& 0xFFFFFFFF#64) = expS)
@@ -1018,7 +1018,7 @@ theorem obD_of_memoPinned {mem : Heap} {bundlePtr : BitVec 64} {tbExt : Tables}
 
 theorem stepAt_of_stepPinned {mem : Heap} {bundlePtr p : BitVec 64} {tbExt : Tables}
     (hStepPin : StepTablePinned mem bundlePtr)
-    (hp : p.toNat < (((mem (bundlePtr + 13#64)).2 >>> 32) &&& 0xFFFF#64).toNat) :
+    (hp : p.toNat < ((mem (bundlePtr + 13#64)).2 >>> 44).toNat) :
     let recPtr := (mem ((mem (bundlePtr + 3#64)).1 + p)).2
     (stepAt (extractHolDag mem bundlePtr tbExt) p.toNat).hyps = (readHash4 mem recPtr).1.toNat ∧
     (stepAt (extractHolDag mem bundlePtr tbExt) p.toNat).concl = (readHash4 mem recPtr).2.1.toNat := by
@@ -1171,10 +1171,10 @@ def ZkHolRootContract (H : Sponge64) (QRun : Block64 → Prop) (mem : Heap) (hdr
   let (nNames, nStrs) := mem (bundlePtr + 12#64)
   let (depthsWord, countsWord) := mem (bundlePtr + 13#64)
   let thDepth := (depthsWord &&& 0xFF#64).toNat
-  let nA := (countsWord &&& 0xFFFF#64).toNat
-  let nM := ((countsWord >>> 16) &&& 0xFFFF#64).toNat
-  let nS := ((countsWord >>> 32) &&& 0xFFFF#64).toNat
-  let nEnvAll := (countsWord >>> 48).toNat
+  let nA := (countsWord &&& 0xFFFFF#64).toNat
+  let nM := ((countsWord >>> 20) &&& 0xFFFFFF#64).toNat
+  let nS := (countsWord >>> 44).toNat
+  let nEnvAll := (depthsWord >>> 40).toNat
   let stepCertArr := (mem (bundlePtr + 3#64)).1
   let tStepRec := (mem (stepCertArr + targetStepIdx)).2
   let (tHyps, tConcl, _, _) := readHash4 mem tStepRec
@@ -1249,10 +1249,10 @@ def zkHolContracts (H : Sponge64) (QRun : Block64 → Prop) : BookContracts zkHo
         else if kind = 2 then ((depthsWord >>> 24) &&& 0xFF#64).toNat
         else ((depthsWord >>> 32) &&& 0xFF#64).toNat
       let cnt :=
-        if kind = 0 then (countsWord &&& 0xFFFF#64).toNat
-        else if kind = 1 then ((countsWord >>> 16) &&& 0xFFFF#64).toNat
-        else if kind = 2 then ((countsWord >>> 32) &&& 0xFFFF#64).toNat
-        else (countsWord >>> 48).toNat
+        if kind = 0 then (countsWord &&& 0xFFFFF#64).toNat
+        else if kind = 1 then ((countsWord >>> 20) &&& 0xFFFFFF#64).toNat
+        else if kind = 2 then (countsWord >>> 44).toNat
+        else (depthsWord >>> 40).toNat
       kind < 4 ∧ depth < 30 ∧ fullDepth < 30 ∧ depth ≤ fullDepth ∧ cnt ≤ 2 ^ fullDepth ∧
       (∀ i, baseIdx ≤ i → i < min cnt (baseIdx + 2 ^ depth) →
         (kind = 0 → NodeEntryCert H QRun mem bundlePtr i) ∧
@@ -1325,7 +1325,7 @@ def zkHolContracts (H : Sponge64) (QRun : Block64 → Prop) : BookContracts zkHo
 
 /-- Helper decoding `viewAt ar idx` from tag value `0 .. 10` at `recPtr`. -/
 theorem viewAt_of_tag {mem : Heap} {bundlePtr idx : BitVec 64}
-    (hLt : idx.toNat < ((mem (bundlePtr + 13#64)).2 &&& 0xFFFF#64).toNat) :
+    (hLt : idx.toNat < ((mem (bundlePtr + 13#64)).2 &&& 0xFFFFF#64).toNat) :
     let ar := extractHolArena mem bundlePtr
     let r := (mem ((mem (bundlePtr + 2#64)).1 + idx)).2
     let w0 := (mem r).1

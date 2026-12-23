@@ -34,7 +34,7 @@ use dsig_binfield::{BinDigest, BinTarget, BinZkProfile};
 use panzk_zkvm::zkhol::article::{Article, slice};
 use panzk_zkvm::zkhol::{Builder, Dag, Tables, check_dag};
 use panzk_zkvm::zolean::{
-    HOL_TABLE_ROWS_MAX, HolTheory, ZoleanCert, ZoleanError, ZoleanProof, execute_hol_semvm, hol_sequent_hash48,
+    HolTheory, ZoleanCert, ZoleanError, ZoleanProof, execute_hol_semvm, hol_sequent_hash48,
     zkhol_semvm_program,
 };
 
@@ -379,21 +379,15 @@ fn transitive_lex_from_the_core_theories() {
     );
 }
 
-/// `WF_LEX` replays and checks natively, and its memo table is wider than the book's 16-bit
-/// row counts: the widest theorem of these articles that the book takes is below it.
+/// The widest theorem here, with more memo rows than a 16-bit count holds, run by the book without a proof.
 #[test]
-fn wf_lex_checks_natively_and_exceeds_the_book_row_counts() {
+fn wf_lex_runs_in_the_book() {
     let dag = derivation("pair", wf_lex);
     let theory = HolTheory::from_dag(&dag);
+    assert!(dag.w.memo.len() > usize::from(u16::MAX));
     println!(
-        "theorem pairTheory.WF_LEX: {} primitive steps, {} arena rows, {} memo rows, {} axiom slots",
-        dag.steps.len(),
-        dag.w.ar.len(),
-        dag.w.memo.len(),
-        dag.axs.len()
+        "theorem pairTheory.WF_LEX: {} primitive steps, {} arena rows, {} memo rows, {} axiom slots, root {}",
+        dag.steps.len(), dag.w.ar.len(), dag.w.memo.len(), dag.axs.len(), hex(&theory.theory_root)
     );
-    assert!(dag.steps.len() <= HOL_TABLE_ROWS_MAX && dag.w.ar.len() <= HOL_TABLE_ROWS_MAX);
-    assert!(dag.w.memo.len() > HOL_TABLE_ROWS_MAX);
-    let refused = execute_hol_semvm(&dag, &theory, dag.steps.len() - 1);
-    assert!(matches!(refused, Err(ZoleanError::InvalidWitness(reason)) if reason.contains("memo table")));
+    execute_hol_semvm(&dag, &theory, dag.steps.len() - 1).expect("the book accepts the derivation");
 }

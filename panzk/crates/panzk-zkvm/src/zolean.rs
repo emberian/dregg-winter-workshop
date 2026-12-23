@@ -4198,10 +4198,13 @@ pub fn execute_hol_semvm_with_bus(
     Ok((exec, image.goal))
 }
 
-/// The most rows `zkhol_semvm` reads from any one of a DAG's tables (arena, memo, steps, and the
-/// sorted environment entries with their two sentinels): `zhRootSrc` and the regions it calls
-/// take each length from a 16-bit field of the bundle's `countsWord`.
-pub const HOL_TABLE_ROWS_MAX: usize = 0xFFFF;
+/// The most rows `zkhol_semvm` reads from each of a DAG's tables: the fields of the bundle's cell 13 that hold the
+/// lengths (`PanZk.ZkLean.SemVmBook.holCountA` and its neighbours).
+pub const HOL_ARENA_ROWS_MAX: usize = (1 << 20) - 1;
+pub const HOL_MEMO_ROWS_MAX: usize = (1 << 24) - 1;
+pub const HOL_STEP_ROWS_MAX: usize = (1 << 20) - 1;
+/// The sorted environment entries, their two sentinels among them.
+pub const HOL_ENV_ROWS_MAX: usize = (1 << 24) - 1;
 
 /// Immutable input to the HOL book, before any execution. An environment
 /// observation is relative to this image and is not a proof of the theorem.
@@ -4299,16 +4302,15 @@ pub fn hol_input_image(
     }
     all_env_rows.push((u64::MAX, 0));
 
-    // The book reads the four table lengths from 16-bit fields of one word (`countsWord`).
-    for (table, len) in [
-        ("arena", dag.w.ar.len()),
-        ("memo", dag.w.memo.len()),
-        ("step", dag.steps.len()),
-        ("environment", all_env_rows.len()),
+    for (table, len, max) in [
+        ("arena", dag.w.ar.len(), HOL_ARENA_ROWS_MAX),
+        ("memo", dag.w.memo.len(), HOL_MEMO_ROWS_MAX),
+        ("step", dag.steps.len(), HOL_STEP_ROWS_MAX),
+        ("environment", all_env_rows.len(), HOL_ENV_ROWS_MAX),
     ] {
-        if len > HOL_TABLE_ROWS_MAX {
+        if len > max {
             return Err(ZoleanError::InvalidWitness(format!(
-                "HOL {table} table has {len} rows; zkhol_semvm takes at most {HOL_TABLE_ROWS_MAX} per table"
+                "HOL {table} table has {len} rows; zkhol_semvm takes at most {max}"
             )));
         }
     }
@@ -4495,11 +4497,11 @@ pub fn hol_input_image(
         | (tree_depth(dag.w.ar.len()) << 8)
         | (tree_depth(dag.w.memo.len()) << 16)
         | (tree_depth(dag.steps.len()) << 24)
-        | (tree_depth(all_env_rows.len()) << 32);
+        | (tree_depth(all_env_rows.len()) << 32)
+        | ((all_env_rows.len() as u64) << 40);
     let counts_word = (dag.w.ar.len() as u64)
-        | ((dag.w.memo.len() as u64) << 16)
-        | ((dag.steps.len() as u64) << 32)
-        | ((all_env_rows.len() as u64) << 48);
+        | ((dag.w.memo.len() as u64) << 20)
+        | ((dag.steps.len() as u64) << 44);
 
     let port_arr = if bus_ports.is_empty() {
         0u64
