@@ -35,12 +35,12 @@ def Term.val (f : Nat → UInt64) : Term → UInt64
   | .bin op a b => op.val (a.val f) (b.val f)
 
 /-- What the registers hold, as far as it is known, and the words of the block. -/
-structure Sym where
+structure RegSym where
   regs : List (Option Term)
   mem : List Term
 
-def Sym.get (s : Sym) (r : Reg) : Option Term := s.regs[r.toNat]?.join
-def Sym.set (s : Sym) (r : Reg) (t : Term) : Sym := { s with regs := s.regs.set r.toNat (some t) }
+def RegSym.get (s : RegSym) (r : Reg) : Option Term := s.regs[r.toNat]?.join
+def RegSym.set (s : RegSym) (r : Reg) (t : Term) : RegSym := { s with regs := s.regs.set r.toNat (some t) }
 
 /-- The word of the block at offset `o` from a register that holds the block's address. -/
 def place (t : Option Term) (o : Int16) : Option Nat := match t with
@@ -52,7 +52,7 @@ def bopOf : AluOp → Option Bop
   | _ => none
 
 /-- One instruction. The word after the 55 that a round may write is read only. -/
-def symStep (i : Insn) (s : Sym) : Option Sym := match i with
+def symStep (i : Insn) (s : RegSym) : Option RegSym := match i with
   | .alu64Imm op d i => if op = .mov then some (s.set d (.lit (sext32To64 i))) else
       (bopOf op).bind fun b => (s.get d).map fun x => s.set d (.bin b x (.lit (sext32To64 i)))
   | .alu64Reg op d r => if op = .mov then (s.get r).map (s.set d) else
@@ -62,7 +62,7 @@ def symStep (i : Insn) (s : Sym) : Option Sym := match i with
   | .stx .b8 d r o => (place (s.get d) o).bind fun i => if i < 55 then (s.get r).map fun t => { s with mem := s.mem.set i t } else none
   | _ => none
 
-def symRun : List Insn → Sym → Option Sym
+def symRun : List Insn → RegSym → Option RegSym
   | [], s => some s
   | i :: is, s => (symStep i s).bind (symRun is)
 
@@ -70,15 +70,15 @@ def symRun : List Insn → Sym → Option Sym
 def cell (g : GuestMem) (i : Nat) : UInt64 := (wd g (lanes + 8 * i)).getD 0
 
 /-- The registers and the block are as the expressions say. -/
-structure Good (f : Nat → UInt64) (s : Sym) (m : Regs × GuestMem) : Prop where
+structure Good (f : Nat → UInt64) (s : RegSym) (m : Regs × GuestMem) : Prop where
   reg : ∀ r t, s.get r = some t → m.1 r = t.val f
   mem : ∀ i t, s.mem[i]? = some t → cell m.2 i = t.val f
   few : s.mem.length = 56
 
-theorem Good.set {f : Nat → UInt64} {s : Sym} {m : Regs × GuestMem} (G : Good f s m) {d : Reg} {t : Term} {v : UInt64} (h : v = t.val f) :
+theorem Good.set {f : Nat → UInt64} {s : RegSym} {m : Regs × GuestMem} (G : Good f s m) {d : Reg} {t : Term} {v : UInt64} (h : v = t.val f) :
     Good f (s.set d t) (m.1.set d v, m.2) := by
   refine ⟨fun r u e => ?_, G.mem, G.few⟩
-  simp only [Sym.get, Sym.set, List.getElem?_set] at e
+  simp only [RegSym.get, RegSym.set, List.getElem?_set] at e
   show (if r = d then v else m.1 r) = _
   by_cases q : r = d
   · subst q
@@ -91,7 +91,7 @@ theorem Good.set {f : Nat → UInt64} {s : Sym} {m : Regs × GuestMem} (G : Good
   · rw [ite_eq_right (fun x => q (UInt8.toNat_inj.mp x.symm))] at e
     rw [ite_eq_right q]; exact G.reg r u e
 
-theorem place_ok {f : Nat → UInt64} {s : Sym} {m : Regs × GuestMem} (G : Good f s m) {r : Reg} {o : Int16} {i : Nat} (h : place (s.get r) o = some i) :
+theorem place_ok {f : Nat → UInt64} {s : RegSym} {m : Regs × GuestMem} (G : Good f s m) {r : Reg} {o : Int16} {i : Nat} (h : place (s.get r) o = some i) :
     m.1 r + off o = .ofNat (lanes + 8 * i) := by
   unfold place at h
   split at h
@@ -124,7 +124,7 @@ theorem cell_store {g g' : GuestMem} (F : Flat g) {i : Nat} (hi : i < 56) {v : U
     cases List.mem_singleton.1 hw
     simp only [size]; omega
 
-theorem symStep_ok {f : Nat → UInt64} {s s' : Sym} {m m' : Regs × GuestMem} (G : Good f s m) (F : Flat m.2) {i : Insn} (h : symStep i s = some s')
+theorem symStep_ok {f : Nat → UInt64} {s s' : RegSym} {m m' : Regs × GuestMem} (G : Good f s m) (F : Flat m.2) {i : Insn} (h : symStep i s = some s')
     (e : rawStep i m = some m') : Good f s' m' ∧ Keeps [(lanes, 440)] m.2 m'.2 := by
   unfold symStep at h
   split at h
@@ -189,7 +189,7 @@ theorem symStep_ok {f : Nat → UInt64} {s s' : Sym} {m m' : Regs × GuestMem} (
     · cases h
   · cases h
 
-theorem symRun_ok {f : Nat → UInt64} : ∀ {is : List Insn} {s s' : Sym} {m m' : Regs × GuestMem}, Good f s m → Flat m.2 → symRun is s = some s' → rawRun is m = some m' →
+theorem symRun_ok {f : Nat → UInt64} : ∀ {is : List Insn} {s s' : RegSym} {m m' : Regs × GuestMem}, Good f s m → Flat m.2 → symRun is s = some s' → rawRun is m = some m' →
     Good f s' m' ∧ Keeps [(lanes, 440)] m.2 m'.2
   | [], _, _, _, _, G, F, h, e => by cases h; cases e; exact ⟨G, .refl F⟩
   | i :: is, s, s', m, m', G, F, h, e => by
@@ -223,7 +223,7 @@ def roundCode : List Insn := match roundF with
 
 theorem roundF_eq : roundF = .raw roundCode := rfl
 
-def sym0 : Sym := ⟨List.replicate 11 none, (List.range 56).map .slot⟩
+def sym0 : RegSym := ⟨List.replicate 11 none, (List.range 56).map .slot⟩
 
 /-- **The instructions of a round leave the formula in the lanes.** -/
 theorem round_table : (symRun roundCode sym0).map (·.mem.take 25) = some ((List.range 25).map roundTerm) := by decide +kernel
@@ -307,7 +307,7 @@ theorem round_ok (F : Flat g) (h : roundF.eval S fs (n + 1) d g = .ok g') :
   obtain ⟨s, hs, t⟩ := t
   have G0 : Good (cell g) sym0 (fun _ => 0, g) := by
     refine ⟨fun r t e => ?_, fun i t e => ?_, rfl⟩
-    · simp only [Sym.get, sym0, List.getElem?_replicate] at e
+    · simp only [RegSym.get, sym0, List.getElem?_replicate] at e
       split at e <;> cases e
     · simp only [sym0, List.getElem?_map, Option.map_eq_some_iff] at e
       obtain ⟨j, hj, rfl⟩ := e
@@ -322,7 +322,7 @@ theorem round_ok (F : Flat g) (h : roundF.eval S fs (n + 1) d g = .ok g') :
 
 /-! ## The permutation -/
 
-theorem call_ok {k : Nat} {b : Stm} (hf : fs[k]? = some b) (h : (Stm.call k).eval S fs (n + 1) d g = .ok g') : b.eval S fs n (d + 1) g = .ok g' := by
+theorem called_ok {k : Nat} {b : Stm} (hf : fs[k]? = some b) (h : (Stm.call k).eval S fs (n + 1) d g = .ok g') : b.eval S fs n (d + 1) g = .ok g' := by
   change (if d < 63 then (match fs[k]? with | some b => b.eval S fs n (d + 1) g | none => Res.no) else Res.no) = _ at h
   split at h
   · rw [hf] at h; exact h
@@ -336,7 +336,7 @@ theorem turn_ok {k : Nat} {c : UInt64} (hr : fs[k]? = some roundF) (F : Flat g) 
   obtain ⟨m, h1, h2⟩ := Res.bind_ok h
   obtain ⟨v, hv, w, K⟩ := put_word (by omega) F h1
   cases hv
-  have h2 := call_ok hr h2
+  have h2 := called_ok hr h2
   cases n with
   | zero => cases h2
   | succ n =>
@@ -566,7 +566,7 @@ theorem compress_ok {fRound fPermute : Nat} (hr : fs[fRound]? = some roundF) (hp
   cases e4
   obtain ⟨v5, e5, L5, k5⟩ := lane_put (i := 16) (by omega) rfl k4.flat h5
   cases e5
-  obtain ⟨L6, k6⟩ := permute_ok hr k5.flat (call_ok hp h6)
+  obtain ⟨L6, k6⟩ := permute_ok hr k5.flat (called_ok hp h6)
   obtain ⟨D, K7⟩ := give_ok hoo hO ho wO (((K3.trans k4).trans k5).trans k6) h7
   refine ⟨?_, K7.mono fun w hw => (List.Perm.swap _ _ _).mem_iff.1 hw⟩
   have start : ∀ i, i < 25 → lane m5 i =
