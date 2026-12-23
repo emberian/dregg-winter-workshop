@@ -60,6 +60,7 @@ use dregg_id::ed448::{
 use dregg_id::node::{NodeDescriptor, OperatorId, TeeVendorTag};
 use dregg_id::transport::ClientVerifyPolicy;
 
+use crate::net_pool::ClientIdentity;
 use crate::wire::{self, os_random, Channel, Keypair, Reader, Writer};
 
 const HELLO: u8 = 1;
@@ -1039,6 +1040,7 @@ impl ShardRunner {
             m.u64(ids.len() as u64);
             for &id in &ids {
                 let d_mine = sp_mine.droplet(id);
+                // Registers the co-held share's probes for `residual` below; its query is not sent.
                 let _ = sp_held.droplet(id);
                 self.record_words(record::QUERY, node, &d_mine.query.d)?;
                 m.bytes(&d_mine.encode());
@@ -1318,6 +1320,27 @@ impl Drop for Watchdog {
     }
 }
 
+/// A `HELLO` the gate admitted: its session nonce, and its signer when the gate asks for one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdmittedHello {
+    pub nonce: [u8; 32],
+    pub client: Option<Ed448VerifyingKey>,
+}
+
+impl AdmittedHello {
+    /// Who may open the session's `DRGNET01` channel. The `HELLO` and its answer are in the clear,
+    /// so whoever holds the socket could go on with it: the channel must show the signer's key.
+    fn channel_policy(&self) -> ClientVerifyPolicy<'static> {
+        match self.client {
+            Some(vk) => ClientVerifyPolicy::PinnedClient {
+                operator_id: OperatorId::derive(&vk, &[0u8; 32]),
+                ed448_pk: Some(vk),
+            },
+            None => ClientVerifyPolicy::ServerAuthOnly,
+        }
+    }
+}
+
 /// Admission in front of [`Attestor::offer`]: every `HELLO` costs the shard a fresh TEE quote, so
 /// it is admitted only after (optionally) authenticating the client and always within a token
 /// bucket. Refused greetings get no offer and no handshake.
@@ -1377,13 +1400,12 @@ impl HelloGate {
         true
     }
 
-    /// Check one `HELLO` frame at shard `shard` and return its session nonce if the shard should
-    /// answer it.
-    pub fn admit(&mut self, hello: &[u8], shard: usize) -> Result<[u8; 32], NetError> {
+    /// Check one `HELLO` frame at shard `shard` and return it if the shard should answer it.
+    pub fn admit(&mut self, hello: &[u8], shard: usize) -> Result<AdmittedHello, NetError> {
         self.admit_at(hello, shard, unix_now())
     }
 
-    fn admit_at(&mut self, hello: &[u8], shard: usize, now: i64) -> Result<[u8; 32], NetError> {
+    fn admit_at(&mut self, hello: &[u8], shard: usize, now: i64) -> Result<AdmittedHello, NetError> {
         if hello.len() != HELLO_OPEN_LEN && hello.len() != HELLO_SIGNED_LEN {
             return proto("malformed HELLO");
         }
@@ -1427,13 +1449,13 @@ impl HelloGate {
             }
             self.seen.insert(nonce);
             self.seen_by_time.insert((timestamp, nonce));
-            return Ok(nonce);
+            return Ok(AdmittedHello { nonce, client: Some(vk) });
         }
         // Open admission: the nonce is not bound to anyone, so there is nothing to replay-check.
         if !self.take_token() {
             return proto("TEE offer rate limit exceeded");
         }
-        Ok(nonce)
+        Ok(AdmittedHello { nonce, client: None })
     }
 }
 
@@ -1444,8 +1466,8 @@ impl Default for HelloGate {
     }
 }
 
-/// An admitted client `HELLO` (socket and session nonce) or a well-formed `PEER` greeting.
-type QueuedHello = (TcpStream, [u8; 32]);
+/// An admitted client `HELLO` with its socket or a well-formed `PEER` greeting.
+type QueuedHello = (TcpStream, AdmittedHello);
 type QueuedPeer = (TcpStream, usize, [u8; 32]);
 
 /// The shard's public listener, read off the session loop. An acceptor thread hands every
@@ -1569,8 +1591,8 @@ fn read_one_greeting(mut stream: TcpStream, shard: usize, gate: &Mutex<HelloGate
     let frame = read_greeting(&mut stream, HELLO_SIGNED_LEN.max(PEER_GREETING_LEN), deadline).ok()?;
     match frame.first() {
         Some(&HELLO) => {
-            let nonce = gate.lock().ok()?.admit(&frame, shard).ok()?;
-            Some(Greeted::Hello((stream, nonce)))
+            let hello = gate.lock().ok()?.admit(&frame, shard).ok()?;
+            Some(Greeted::Hello((stream, hello)))
         }
         Some(&PEER) if frame.len() == PEER_GREETING_LEN => {
             let mut p = expect_tag(&frame, PEER).ok()?;
@@ -1656,11 +1678,12 @@ impl<A: Attestor> Shard<A> {
     /// `transcript` receives every share this shard holds or is sent.
     pub fn serve_session(&mut self, transcript: Option<File>) -> Result<(), NetError> {
         let me = vendor_index(self.attestor.vendor());
-        let (mut stream, nonce) = self
+        let (mut stream, hello) = self
             .front()?
             .hellos
             .recv()
             .map_err(|_| NetError::Protocol("greeting front stopped".into()))?;
+        let nonce = hello.nonce;
         wire::configure(&stream)?;
         // Quote, offer and `DRGNET01` handshake finish by one deadline, then the `SETUP` frame
         // by another; neither is a per-read timeout a dribbling client could stretch.
@@ -1672,8 +1695,8 @@ impl<A: Attestor> Shard<A> {
             .attestor
             .policy(nonce)
             .verify_offer(&offer)
-            .map(|e| e.measurement_sha384)
-            .unwrap_or([0u8; 48]);
+            .map_err(debug_err)?
+            .measurement_sha384;
         let descriptor = keys.sign_enclave_descriptor(
             tee_vendor_tag(self.attestor.vendor()),
             self_measurement,
@@ -1685,7 +1708,7 @@ impl<A: Attestor> Shard<A> {
         let mut client = keys.accept_enclave_channel(
             stream,
             &descriptor,
-            ClientVerifyPolicy::ServerAuthOnly,
+            hello.channel_policy(),
             None,
         )?;
         drop(handshake_deadline);
@@ -2090,7 +2113,7 @@ pub fn run_session(
     run_session_inner(shards, policy, prog, leaves, outputs, cfg, pool, None)
 }
 
-/// [`run_session`] with every `HELLO` signed by `client_key`, as shards behind
+/// [`run_session`] with every `HELLO` and every shard channel authenticated by `client_key`, as shards behind
 /// [`HelloGate::authenticated`] require.
 #[allow(clippy::too_many_arguments)]
 pub fn run_session_authenticated(
@@ -2159,10 +2182,12 @@ fn run_session_inner(
         }
     }
 
+    // A signed `HELLO` is answered only to its signer: the channel shows the same key.
+    let identity = client_key.map(|k| ClientIdentity::operator(k.clone()));
     let mut links = Vec::new();
     for (i, s) in streams.into_iter().enumerate() {
         let mut ch =
-            wire::connect_enclave_channel(s, OperatorId(envelopes[i].shard_pubkey), &nonce, None)?;
+            wire::connect_enclave_channel(s, OperatorId(envelopes[i].shard_pubkey), &nonce, identity.as_ref().map(|c| c.client_auth()))?;
         let mut m = Writer::tagged(SETUP);
         m.u8(i as u8);
         shards.iter().for_each(|a| m.bytes(a.to_string().as_bytes()));
@@ -2362,10 +2387,10 @@ mod tests {
         forged[1] ^= 1; // nonce no longer matches the signature
         assert!(gate.admit(&forged, 0).is_err(), "signature over another nonce admitted");
         // None of the refusals spent a token.
-        assert_eq!(gate.admit(&hello(&n1, Some(&client)), 0).unwrap(), n1);
+        assert_eq!(gate.admit(&hello(&n1, Some(&client)), 0).unwrap().nonce, n1);
         assert!(gate.admit(&hello(&n1, Some(&client)), 0).is_err(), "replayed HELLO admitted");
         let n2 = [2u8; 32];
-        assert_eq!(gate.admit(&hello(&n2, Some(&client)), 0).unwrap(), n2);
+        assert_eq!(gate.admit(&hello(&n2, Some(&client)), 0).unwrap().nonce, n2);
         // Burst of 2 spent and no refill within the hour: the third fresh HELLO gets no offer.
         let n3 = [3u8; 32];
         match gate.admit(&hello(&n3, Some(&client)), 0) {
@@ -2397,7 +2422,7 @@ mod tests {
 
         // Captured at shard 0, replayed to shard 1: refused before any signature work.
         let (mut shard0, mut shard1) = (gate(), gate());
-        assert_eq!(shard0.admit_at(&to_shard0, 0, t0).unwrap(), n);
+        assert_eq!(shard0.admit_at(&to_shard0, 0, t0).unwrap().nonce, n);
         match shard1.admit_at(&to_shard0, 1, t0) {
             Err(NetError::Protocol(m)) => assert_eq!(m, "HELLO is addressed to another shard"),
             other => panic!("cross-shard replay admitted: {other:?}"),
@@ -2443,6 +2468,43 @@ mod tests {
         let fresh = hello_frame(&[9u8; 32], 0, t0 + HELLO_FRESHNESS_S + 1, Some(&client)).unwrap();
         shard0.admit_at(&fresh, 0, t0 + HELLO_FRESHNESS_S + 1).unwrap();
         assert_eq!(shard0.seen.len(), 1, "expired nonces were evicted");
+    }
+
+    /// Whoever takes over the socket after an admitted signed `HELLO` cannot open the session's
+    /// channel: not without a client key, not with another one. The signer can.
+    #[test]
+    fn a_session_channel_opens_only_for_the_signer_of_its_hello() {
+        use dregg_id::ed448::SECRET_KEY_LEN;
+        let client = Ed448SigningKey::from_seed([0x51u8; SECRET_KEY_LEN]);
+        let stranger = Ed448SigningKey::from_seed([0x52u8; SECRET_KEY_LEN]);
+        let pki = tee_verify_core::synthetic::vendor_pki(Vendor::AmdSevSnp, "hello-channel");
+        let anchors = TrustAnchors { amd_ark: vec![pki.root.clone()], ..Default::default() };
+        let allowed = PkiAttestor::default_test_measurements();
+        let att = PkiAttestor::new(Vendor::AmdSevSnp, pki, sha384(TEST_BINS[0]), anchors, allowed).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let me = vendor_index(Vendor::AmdSevSnp) as u8;
+        let mut shard = Shard::new(listener, att)
+            .with_hello_gate(HelloGate::authenticated([client.verifying_key()], 8, Duration::ZERO));
+        // The three sessions end one way or another: refused at the handshake, or at the empty `SETUP`.
+        let server = std::thread::spawn(move || [(); 3].map(|()| shard.serve_session(None).unwrap_err().to_string()));
+        let open = |key: Option<&Ed448SigningKey>| -> bool {
+            let nonce = os_random();
+            let mut s = wire::connect(addr).unwrap();
+            wire::write_frame(&mut s, &hello_frame(&nonce, me, unix_now(), Some(&client)).unwrap()).unwrap();
+            let offer = get_offer(&mut expect_tag(&wire::read_frame(&mut s).unwrap(), OFFER).unwrap()).unwrap();
+            let id = key.map(|k| ClientIdentity::operator(k.clone()));
+            let auth = id.as_ref().map(|c| c.client_auth());
+            match wire::connect_enclave_channel(s, OperatorId(offer.shard_pubkey), &nonce, auth) {
+                // The shard answers an authenticated client's bad `SETUP` with `FAILED`.
+                Ok(mut ch) => ch.send(&[SETUP]).is_ok() && ch.recv().is_ok_and(|m| m.first() == Some(&FAILED)),
+                Err(_) => false,
+            }
+        };
+        assert!(!open(None), "a channel without a client key opened");
+        assert!(!open(Some(&stranger)), "a channel under another client's key opened");
+        assert!(open(Some(&client)), "the signer's channel was refused");
+        server.join().unwrap();
     }
 
     struct CountingAttestor(Arc<AtomicU64>);
