@@ -13,15 +13,9 @@ fn main() {
         std::process::exit(2);
     };
     let start = Instant::now();
-    let mut last = start;
-    let mut part = |name: &str| {
-        let now = Instant::now();
-        println!("{:8.3} s  {name}", (now - last).as_secs_f64());
-        last = now;
-    };
     let run = Run::new(plan.k, [3, 5, 7], [11 << 40, 13, 17 << 60], [19, 23 << 32, 29]);
-    part("the run and its table");
-    let proof = prove_timed(&plan, &run, &mut part);
+    println!("{:8.3} s  the run and its table", start.elapsed().as_secs_f64());
+    let proof = prove_timed(&plan, &run, &mut |part, seconds| println!("{seconds:8.3} s  {part}"));
     println!("{:8.3} s  in all, {} threads; {} B of proof for 2^{} values", start.elapsed().as_secs_f64(), rayon::current_num_threads(), proof.len(), plan.k);
     if let Some(out) = args.get(2) {
         std::fs::write(out, &proof).unwrap();
