@@ -1,4 +1,5 @@
 import Dsig.Category.OpenPiop
+import Dsig.Tactics.StdAxioms
 
 /-!
 # `Dsig.Category.BlindedPortZk` — True Two-Prover Blinded Cospan Port Composition
@@ -551,20 +552,6 @@ theorem blindedPort_salt_uniform_indistinguishable
     rw [hView x₂ y₂ z₂ ω]
   exact ⟨hEq₁.trans hEq₂.symm, hEq₁⟩
 
-/-- **Independent-Pad Budget Safety vs. Shared-Pad Depletion (`independent_pads_preserve_zk_budget`)**:
-    In `ZkSlab` two-prover composition, Prover A and Prover B MUST use independent hiding slabs
-    (disjoint coin/pad spaces `CoinA × CoinB`) linked solely via the 50-byte pre-challenge
-    `TurboShake12` anchor `C_port`. Each prover consumes `q * w0 ≤ padCap` blinding dimensions on
-    its own fresh pad, whereas sharing a single `ZkBaseFold` coset pad of capacity `padCap` across
-    both provers requires `2 * q * w0` dimensions and depletes the pad whenever
-    `padCap < 2 * q * w0`. -/
-theorem independent_pads_preserve_zk_budget :
-    (∀ padCap q w0 : Nat, q * w0 ≤ padCap → q * w0 ≤ padCap ∧ q * w0 ≤ padCap) ∧
-    (∃ padCap q w0 : Nat, q * w0 ≤ padCap ∧ padCap < 2 * (q * w0)) := by
-  refine ⟨fun _ _ _ h => ⟨h, h⟩, 1024, 300, 2, by decide, by decide⟩
-
-/-! ### 3.1 Random-Oracle Query-Collision Bound for `TurboShake12` Salted Anchors -/
-
 private theorem nodup_subset_length_le {α : Type} [DecidableEq α] :
     ∀ {xs ys : List α}, xs.Nodup → (∀ x ∈ xs, x ∈ ys) → xs.length ≤ ys.length
   | [], _, _, _ => Nat.zero_le _
@@ -592,6 +579,86 @@ private theorem map_nodup_of_injective {α β : Type} {f : α → β}
     intro hmem
     rcases List.mem_map.mp hmem with ⟨b, hb, hfb⟩
     exact haNotIn (hInj b a hfb ▸ hb)
+
+/-- What a prover shows of the coordinates `m` when coordinate `i` is masked by the pad word
+`pad (slot i)`. -/
+def padView {ι : Type} {cap w : Nat} (slot : ι → Fin cap) (pad : Fin cap → BitVec w)
+    (m : ι → BitVec w) : ι → BitVec w :=
+  fun i => m i ^^^ pad (slot i)
+
+/-- The pad under which `m'` shows what `m` shows under `pad`, when coordinate `i` uses word `i`. -/
+private def padShift {d cap w : Nat} (m m' : Fin d → BitVec w) (pad : Fin cap → BitVec w) :
+    Fin cap → BitVec w :=
+  fun k => if h : k.val < d then pad k ^^^ (m ⟨k.val, h⟩ ^^^ m' ⟨k.val, h⟩) else pad k
+
+private theorem padShift_padShift {d cap w : Nat} (m m' : Fin d → BitVec w)
+    (pad : Fin cap → BitVec w) : padShift m m' (padShift m m' pad) = pad := by
+  funext k
+  by_cases h : k.val < d
+  · simp [padShift, h, BitVec.xor_assoc]
+  · simp [padShift, h]
+
+private theorem padView_padShift {d cap w : Nat} (hd : d ≤ cap) (m m' : Fin d → BitVec w)
+    (pad : Fin cap → BitVec w) :
+    padView (Fin.castLE hd) (padShift m m' pad) m' = padView (Fin.castLE hd) pad m := by
+  funext i
+  simp only [padView, padShift, Fin.val_castLE, i.isLt, ↓reduceDIte]
+  rw [BitVec.xor_comm (m i) (m' i), ← BitVec.xor_assoc, ← BitVec.xor_assoc,
+    BitVec.xor_comm (m' i) (pad _), BitVec.xor_assoc (pad _), BitVec.xor_self, BitVec.xor_zero,
+    BitVec.xor_comm]
+
+/-- **Two provers with a pad each, against two provers on one pad.** Prover A masks `d₁`
+coordinates and Prover B masks `d₂`, one `w`-bit pad word to a coordinate.
+
+1. With a pad each, of `cap₁ ≥ d₁` and `cap₂ ≥ d₂` words, the pair of views does not depend on
+   what is masked: for any two pairs of messages an involution of the pair of pads carries the
+   views of the one onto the views of the other, so over uniform pads the views are equally
+   distributed. Each budget is counted against its own pad only.
+2. On one pad of `cap < d₁ + d₂` words, however the coordinates are assigned to pad words, two
+   coordinates share a word, and the XOR of what is shown for them is the XOR of the two messages,
+   whatever the pad is. This includes pads that hold each prover alone (`d₁, d₂ ≤ cap`). -/
+theorem independent_pads_preserve_zk_budget :
+    (∀ (w cap₁ cap₂ d₁ d₂ : Nat) (h₁ : d₁ ≤ cap₁) (h₂ : d₂ ≤ cap₂)
+        (m₁ m₁' : Fin d₁ → BitVec w) (m₂ m₂' : Fin d₂ → BitVec w),
+      ∃ g : (Fin cap₁ → BitVec w) × (Fin cap₂ → BitVec w) →
+            (Fin cap₁ → BitVec w) × (Fin cap₂ → BitVec w),
+        (∀ p, g (g p) = p) ∧
+        ∀ p, (padView (Fin.castLE h₁) (g p).1 m₁', padView (Fin.castLE h₂) (g p).2 m₂') =
+             (padView (Fin.castLE h₁) p.1 m₁, padView (Fin.castLE h₂) p.2 m₂)) ∧
+    (∀ (w cap d₁ d₂ : Nat), cap < d₁ + d₂ → ∀ slot : Fin d₁ ⊕ Fin d₂ → Fin cap,
+      ∃ i j, i ≠ j ∧ ∀ (pad : Fin cap → BitVec w) (m : Fin d₁ ⊕ Fin d₂ → BitVec w),
+        padView slot pad m i ^^^ padView slot pad m j = m i ^^^ m j) := by
+  refine ⟨?_, ?_⟩
+  · intro w cap₁ cap₂ d₁ d₂ h₁ h₂ m₁ m₁' m₂ m₂'
+    refine ⟨fun p => (padShift m₁ m₁' p.1, padShift m₂ m₂' p.2), fun p => ?_, fun p => ?_⟩
+    · simp only [padShift_padShift]
+    · simp only [padView_padShift]
+  · intro w cap d₁ d₂ hCap slot
+    have hShare : ∃ i j, i ≠ j ∧ slot i = slot j := by
+      apply Classical.byContradiction
+      intro hNone
+      have hInj : ∀ a b, slot a = slot b → a = b := fun a b hab =>
+        Classical.byContradiction fun hne => hNone ⟨a, b, hne, hab⟩
+      have hNd : ((List.finRange d₁).map Sum.inl ++ (List.finRange d₂).map Sum.inr :
+          List (Fin d₁ ⊕ Fin d₂)).Nodup := by
+        refine List.nodup_append.mpr
+          ⟨map_nodup_of_injective (fun _ _ h => Sum.inl.inj h) (List.nodup_finRange d₁),
+           map_nodup_of_injective (fun _ _ h => Sum.inr.inj h) (List.nodup_finRange d₂), ?_⟩
+        intro a ha b hb hab
+        obtain ⟨x, _, rfl⟩ := List.mem_map.mp ha
+        obtain ⟨y, _, rfl⟩ := List.mem_map.mp hb
+        cases hab
+      have hLe := nodup_subset_length_le (map_nodup_of_injective hInj hNd)
+        (fun x _ => List.mem_finRange x)
+      simp only [List.length_map, List.length_append, List.length_finRange] at hLe
+      omega
+    obtain ⟨i, j, hne, hij⟩ := hShare
+    refine ⟨i, j, hne, fun pad m => ?_⟩
+    simp only [padView, hij]
+    rw [BitVec.xor_comm (m j), BitVec.xor_assoc, ← BitVec.xor_assoc (pad _), BitVec.xor_self,
+      BitVec.zero_xor]
+
+/-! ### 3.1 Random-Oracle Query-Collision Bound for `TurboShake12` Salted Anchors -/
 
 private theorem nodup_filter {α : Type} (p : α → Bool) :
     ∀ {xs : List α}, xs.Nodup → (xs.filter p).Nodup
@@ -791,5 +858,7 @@ theorem falsifier_postChallenge_anchor_allows_splicing :
   · decide
   · decide
   · decide
+
+#assert_std_axioms independent_pads_preserve_zk_budget
 
 end Dsig.Category

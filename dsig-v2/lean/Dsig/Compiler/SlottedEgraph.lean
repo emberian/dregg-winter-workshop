@@ -1,6 +1,7 @@
 import Dsig.Compiler.Rvsdg
 import Dsig.Emit.Pass
 import Dsig.Emit.Dcbor
+import Dsig.Tactics.StdAxioms
 
 /-! # `Dsig.Compiler.SlottedEgraph` — Translation-Validated Slotted E-Graphs, First Futamura Region Specialization & `Pass.validated`
 
@@ -1928,14 +1929,13 @@ theorem falsifier_theta_input_slot_permutation :
   · simp only [evalNode, evalThetaSteps, evalRegion, evalNodes, evalSimpleOp, evalPortRef]
     decide
 
-/-! ## 6. 3-Point Binding-Time Lattice (`PubPolicy ⊏ PrivFrozen ⊏ DynHole`) & Zero-Leakage `hoistPrivFrozen`
+/-! ## 6. 3-Point Binding-Time Lattice (`PubPolicy ⊏ PrivFrozen ⊏ DynHole`) & `hoistPrivFrozen`
 
-Separates public-policy 1st-Futamura specialization from private frozen owner state so that
-publishing a residual capability membrane (`vk_policy`) leaks zero bits of `s_priv` across all
-six topology channels (constant/annihilation folding, slotted symmetry permutations, dead `γ`-arm
-pruning, static `lutQuery` elimination, conditional EqSat guards, and `θ`-loop unrolling), while
-still hoisting maximal pure `PubPolicy ⊔ PrivFrozen` sub-DAGs into an offline precomputation
-region `R_pre(s_priv) -> u_cache`! -/
+Separates public-policy 1st-Futamura specialization from private frozen owner state. The residual
+capability membrane (`vk_policy`) is compiled without `s_priv`, so its shape cannot depend on it
+through constant folding, symmetry permutations, dead `γ`-arm pruning, static `lutQuery`
+elimination, EqSat guards or `θ`-loop unrolling. Maximal pure `PubPolicy ⊔ PrivFrozen` sub-DAGs are
+still hoisted into an offline precomputation region `R_pre(s_priv) -> u_cache`. -/
 
 /-- 3-point Binding-Time Lattice: `pubPolicy ⊏ privFrozen ⊏ dynHole`.
 * `pubPolicy`: public static policy parameters (eligible for 1st-Futamura specialization & EqSat);
@@ -2338,29 +2338,16 @@ def hoistPrivFrozenWithBts {R : Type} (nPriv : Nat) (inBts : List BindingTime)
 def hoistPrivFrozen {R : Type} (nPriv : Nat) (reg : RvsdgRegion R) : HoistSplit R :=
   hoistPrivFrozenWithBts nPriv (List.replicate nPriv .privFrozen) reg
 
-/-- **Two-Stage Zero-Leakage Policy Membrane Compiler (`compilePolicyMembrane`)**:
+/-- **Two-Stage Policy Membrane Compiler (`compilePolicyMembrane`)**:
     1. Specializes `reg` strictly on `p_pub` (`PubPolicy`) + validated slotted EqSat (`opt`);
     2. Applies purely static `hoistPrivFrozen` using public `inBts` (`nPub` `PubPolicy`, `nPriv`
        `PrivFrozen`, remaining `DynHole`).
-    Never inspects `s_priv`, yielding bit-for-bit identical `(rPre, rMem)` across all owner secrets! -/
+    `s_priv` is not an argument, so one `(rPre, rMem)` serves every owner; what it computes for two
+    of them is `compilePolicyMembrane_two_priv`. -/
 def compilePolicyMembrane {R : Type} [CommRingOps R] [DecidableEq R]
     (env : RvsdgEnv R) (reg : RvsdgRegion R) (nPriv : Nat) (p_pub : List R)
     (opt : RvsdgRegion R → RvsdgRegion R × EqSatCert R) : HoistSplit R :=
   hoistPrivFrozen nPriv (specializePubPolicyOnly env reg p_pub opt)
-
-/-- **Zero Meta-Leakage Theorem (`vk_policy_independent_of_priv`)**:
-    For ANY verifying-key / circuit serializer `vkOf : RvsdgRegion R → α`, public policy inputs
-    `p_pub`, public BTA annotation `nPriv`, slotted EqSat pass `opt`, and ANY two private owner
-    states `s_priv₁ s_priv₂ : List R`, the residual capability membrane (`rMem`) and its verifying
-    key `vkOf` are **identically equal** (`rfl`), closing all 6 topology leakage channels! -/
-theorem vk_policy_independent_of_priv {R α : Type} [CommRingOps R] [DecidableEq R]
-    (vkOf : RvsdgRegion R → α) (env : RvsdgEnv R) (reg : RvsdgRegion R)
-    (nPriv : Nat) (p_pub : List R) (opt : RvsdgRegion R → RvsdgRegion R × EqSatCert R)
-    (_s_priv₁ _s_priv₂ : List R) :
-    let vk₁ := vkOf (compilePolicyMembrane env reg nPriv p_pub opt).rMem
-    let vk₂ := vkOf (compilePolicyMembrane env reg nPriv p_pub opt).rMem
-    vk₁ = vk₂ :=
-  rfl
 
 /-! ### Proof of `hoistPrivFrozen_eval_eq` & `compilePolicyMembrane_eval_eq` -/
 
@@ -3110,6 +3097,68 @@ theorem compilePolicyMembrane_eval_eq {R : Type} [LawfulCommRing R] [DecidableEq
   exact (hoistPrivFrozen_eval_eq env nPriv _ s_priv y_dyn hPrivLen st).trans
     (specializePubPolicyOnly_eval_eq env reg p_pub s_priv y_dyn opt st)
 
+private theorem evalRegion_output_length {R : Type} [CommRingOps R] [DecidableEq R]
+    (env : RvsdgEnv R) (reg : RvsdgRegion R) (inputs : List R) (st : LinStore R) :
+    (evalRegion env reg inputs st).1.length = reg.outputs.length := by
+  cases reg
+  simp [evalRegion, RvsdgRegion.outputs]
+
+/-- The cache that `rPre` computes from any private input has `cacheWidth` words. -/
+theorem compilePolicyMembrane_cache_length {R : Type} [CommRingOps R] [DecidableEq R]
+    (env : RvsdgEnv R) (reg : RvsdgRegion R) (nPriv : Nat) (p_pub s_priv : List R)
+    (opt : RvsdgRegion R → RvsdgRegion R × EqSatCert R) :
+    let split := compilePolicyMembrane env reg nPriv p_pub opt
+    (evalRegion env split.rPre s_priv []).1.length = split.cacheWidth := by
+  dsimp only
+  rw [evalRegion_output_length]
+  unfold compilePolicyMembrane hoistPrivFrozen hoistPrivFrozenWithBts
+  split
+  simp [RvsdgRegion.outputs]
+
+/-- **One compiled membrane runs the policy for every private input.** `compilePolicyMembrane` has
+no private input among its arguments, so `split` (and any verifying key computed from `split.rMem`)
+is fixed before one is chosen. For any two private inputs of the declared length, on the same
+dynamic inputs and store:
+
+* `split.rMem` takes the same number of input words, `nPriv + cacheWidth + y_dyn.length`;
+* with the cache `split.rPre` computes from that private input, it returns what the source region
+  returns on it;
+* so its two results are equal exactly when the source region's are: the membrane separates two
+  private inputs only where the policy itself does.
+
+This is about the compiled region and its results. That a proof of a run hides the private words is
+the proof system's theorem, not this one. -/
+theorem compilePolicyMembrane_two_priv {R : Type} [LawfulCommRing R] [DecidableEq R]
+    (env : RvsdgEnv R) (reg : RvsdgRegion R) (nPriv : Nat)
+    (p_pub s_priv₁ s_priv₂ y_dyn : List R)
+    (h₁ : s_priv₁.length = nPriv) (h₂ : s_priv₂.length = nPriv)
+    (opt : RvsdgRegion R → RvsdgRegion R × EqSatCert R) (st : LinStore R) :
+    let split := compilePolicyMembrane env reg nPriv p_pub opt
+    let memIn := fun s_priv => s_priv ++ (evalRegion env split.rPre s_priv []).1 ++ y_dyn
+    ((memIn s_priv₁).length = nPriv + split.cacheWidth + y_dyn.length ∧
+      (memIn s_priv₂).length = nPriv + split.cacheWidth + y_dyn.length) ∧
+    (evalRegion env split.rMem (memIn s_priv₁) st =
+        evalRegion env reg (p_pub ++ s_priv₁ ++ y_dyn) st ∧
+      evalRegion env split.rMem (memIn s_priv₂) st =
+        evalRegion env reg (p_pub ++ s_priv₂ ++ y_dyn) st) ∧
+    (evalRegion env split.rMem (memIn s_priv₁) st = evalRegion env split.rMem (memIn s_priv₂) st ↔
+      evalRegion env reg (p_pub ++ s_priv₁ ++ y_dyn) st =
+        evalRegion env reg (p_pub ++ s_priv₂ ++ y_dyn) st) := by
+  intro split memIn
+  have hLen : ∀ s : List R, s.length = nPriv →
+      (memIn s).length = nPriv + split.cacheWidth + y_dyn.length := by
+    intro s hs
+    have hc : (evalRegion env split.rPre s []).1.length = split.cacheWidth :=
+      compilePolicyMembrane_cache_length env reg nPriv p_pub s opt
+    simp only [memIn, List.length_append, hs, hc]
+  have e₁ : evalRegion env split.rMem (memIn s_priv₁) st =
+      evalRegion env reg (p_pub ++ s_priv₁ ++ y_dyn) st :=
+    compilePolicyMembrane_eval_eq env reg nPriv p_pub s_priv₁ y_dyn h₁ opt st
+  have e₂ : evalRegion env split.rMem (memIn s_priv₂) st =
+      evalRegion env reg (p_pub ++ s_priv₂ ++ y_dyn) st :=
+    compilePolicyMembrane_eval_eq env reg nPriv p_pub s_priv₂ y_dyn h₂ opt st
+  exact ⟨⟨hLen _ h₁, hLen _ h₂⟩, ⟨e₁, e₂⟩, by rw [e₁, e₂]⟩
+
 /-- **Linear `StatePort` Preservation (`hoistPrivFrozen_preserves_linearity`)**:
     Because every hoisted node is strictly pure (`stateOut = none` and stateless subregions),
     removing hoisted nodes from `rMem` preserves `checkRegionLinearity` identically! -/
@@ -3316,5 +3365,7 @@ theorem falsifier_naive_specialize_leaks_priv :
       RvsdgRegion.nodes, hNe30, hNe70]
   · exact compilePolicyMembrane_eval_eq { valToIndex := Fp61.val } _ 1
       [Fp61.ofNat 3] [Fp61.ofNat 5] [Fp61.ofNat 2] rfl (fun r => (r, ⟨[]⟩)) []
+
+#assert_std_axioms compilePolicyMembrane_cache_length compilePolicyMembrane_two_priv
 
 end Dsig.Compiler
