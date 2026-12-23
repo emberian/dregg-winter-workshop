@@ -75,19 +75,28 @@ this room it is 494 values for 11 parts and 672 for 32 hosts. Sending the combin
 43 values in place of 1,166. The batch's reduction is already proved for any list of weights (`PointerLinkOneSound.batchRed_sound`); the new
 message is that statement at the weight `Σ_c γ_c L_c`. `open` and `claims` have more parts: 41,376 and 48,720 bytes.
 
-**2. Sum-checks in sequence that could share their rounds: about 33 KB (*estimate*).** The regions' row check is one sum-check for all eleven regions
-(36 rounds). What follows is not: each region reduces its three values to its segment by a sum-check of its own (139 rounds), each lookup runs
-one row check a host (86, 70, 25, 5 and 23 rounds, at seven to four values a round) and one batch a part (97 rounds for the seven parts of the widest),
-and the claim batch then runs once more over all 93 claims. Checks of one degree over disjoint segments can run as one, a shorter one entering at
-the round where as many variables are left as it has. At the longest host's 15 rounds a lookup, that is some 1,370 values fewer.
-`PointerLinkProof::shared_host_cost` prices the hosts' part of this on a proof it is given; on a four-shard RAM proof it found 53 KB of 74
-(`portal-recursion.md`).
+**2. Sum-checks in sequence that could share their rounds: 33,048 bytes.** The regions' row check is one sum-check for all eleven regions (36
+rounds). What follows is not: each region reduces its three values to its segment by a sum-check of its own (149 rounds, the longest 15), each
+lookup runs one row check a host (86, 70, 25, 5 and 23 rounds, at seven to four values a round) and one batch a part (97 rounds for the seven
+parts of the widest, the longest 15), and the claim batch then runs once more over all 93 claims. Checks of one degree over disjoint segments can
+run as one, a shorter one entering at the round where as many variables are left as it has. `PointerLinkProof::shared_host_cost` prices that for
+a lookup's hosts on the proof it is given: 22,680 bytes of rows here. The parts' batches are 3,936 more and the regions' reductions 6,432, counted
+the same way. It is a model of the size: the shared checks need mixing coins of their own, a verifier and a soundness argument
+(`portal-recursion.md` has the same model on a RAM proof, 53 KB of 74).
 
 **3. Words L1 already has: 6.3 KB.** The header's 538 words are in the key, and the check compares them one by one (`semvm::machine`, `turn`); the
 statement and the root, 36 words, are all the proof adds. The claim batch absorbs the 93 claims' values a second time (280 words), each of which
 the transcript took a few messages earlier.
 
-Together with the opening these are about 80 KB of the 242: a `large` settlement would upload 46 pieces where it uploads 68 (*estimate*).
+| Room | Proof | 1: one value a column | 2: shared rounds | 3: words L1 has | Left | Pieces, from and to |
+|---|---|---|---|---|---|---|
+| `small` | 195,120 | 26,952 | 20,400 | 5,960 | 141,808 | 55, 40 |
+| `large` | 242,424 | 26,952 | 33,048 | 6,256 | 176,168 | 68, 49 |
+| `huge` | 306,584 | 26,952 | 41,064 | 6,264 | 232,304 | 86, 65 |
+| `open` | 277,752 | 41,376 | 46,512 | 7,760 | 182,104 | 78, 51 |
+| `claims` | 307,296 | 48,720 | 51,216 | 8,592 | 198,768 | 86, 56 |
+
+A quarter to a third of every proof. With the opening's 14 KB as well, a `large` settlement would upload 45 pieces where it uploads 68.
 
 Looked for and not found: an opening sent twice (there is one table and one opening), paths that share nodes sent whole (they are merged), a
 query set a tree (one set walks every tree, and it is a count a tree that would be cheaper, above), digests wider than the target needs. `huge`,
