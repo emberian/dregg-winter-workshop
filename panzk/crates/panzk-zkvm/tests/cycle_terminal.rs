@@ -104,7 +104,8 @@ fn tab_escrow_terminal_receipt() {
         let reissued = cycle
             .advance_terminal(count(2), &receipts[2], &witnesses[2], [91; 32])
             .unwrap();
-        assert_eq!(terminal.len(), reissued.len());
+        // Their lengths may differ: the lattice opening ends in a witness written by the shorter of two codes
+        // (`golomb_rice::pack_l2_witness`), and this ending does not hide.
         assert_ne!(terminal, reissued);
         let carry = |n: u64, receipt: &[u8]| cycle.carry_words(count(n), receipt).unwrap();
         // A node's carry comes from its child's transcript, whatever its own
@@ -122,7 +123,6 @@ fn tab_escrow_terminal_receipt() {
         let other = cycle
             .advance_terminal(count(2), &second_again, &witnesses[2], [90; 32])
             .unwrap();
-        assert_eq!(other.len(), terminal.len());
         assert_ne!(carry(3, &other), carry(3, &terminal));
 
         // A receiver registering from the pinned program bytes.

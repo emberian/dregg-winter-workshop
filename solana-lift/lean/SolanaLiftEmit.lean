@@ -1,10 +1,10 @@
-import SolanaLift.LatticeStep
+import SolanaLift.LatticeStepSlab
 import SolanaLift.CheckedRows
 import SolanaLift.CheckedElim
 import SolanaLift.PartialConservation
 
 /-! Write the bytes of `SolanaLift.Transfer.transferStep`,
-`SolanaLift.Transfer.latticeStep` and `SolanaLift.Checked.checkedStep`, and `checkedStep` after
+`SolanaLift.Transfer.latticeStep` (in the slab form, `latticeSlab`) and `SolanaLift.Checked.checkedStep`, and `checkedStep` after
 linear witness elimination (`SolanaLift.Checked.checkedElim`: its circuit and word map). From
 solana-lift/lean:
 `lake exe solana-lift-emit ../artifacts`. -/
@@ -14,7 +14,8 @@ open SolanaLift.Transfer PanZk.Zkvm.WordCompile
 def main (args : List String) : IO Unit := do
   let [dir] := args | throw (IO.userError "usage: solana-lift-emit <artifact directory>")
   IO.FS.writeBinFile s!"{dir}/spl_token_transfer.wprg" (encodeWordCircuitWprg transferStep)
-  IO.FS.writeBinFile s!"{dir}/spl_token_transfer_lattice.wprg" (encodeWordCircuitWprg latticeStep)
+  let some lattice := latticeSlab | throw (IO.userError "latticeStep has a row with no slab form")
+  IO.FS.writeBinFile s!"{dir}/spl_token_transfer_lattice.slbc" (Dsig.Compiler.SlabCircuit.encodeSlabCircuitSlbc lattice)
   IO.FS.writeBinFile s!"{dir}/spl_token_transfer_checked.wprg"
     (encodeWordCircuitWprg SolanaLift.Checked.checkedStep)
   IO.FS.writeBinFile s!"{dir}/solana_partial_token_conservation.wprg"

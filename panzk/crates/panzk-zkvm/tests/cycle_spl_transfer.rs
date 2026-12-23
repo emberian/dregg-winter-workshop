@@ -26,8 +26,8 @@ use panzk_zkvm::word_ivc::cycle::StepProgram;
 use std::time::Instant;
 
 const WPRG: &[u8] = include_bytes!("../../../../solana-lift/artifacts/spl_token_transfer.wprg");
-const LATTICE_WPRG: &[u8] =
-    include_bytes!("../../../../solana-lift/artifacts/spl_token_transfer_lattice.wprg");
+const LATTICE_SLBC: &[u8] =
+    include_bytes!("../../../../solana-lift/artifacts/spl_token_transfer_lattice.slbc");
 const CHAIN: &[u8] = include_bytes!("../../../../solana-lift/artifacts/spl_token_transfer.chain");
 const STATE: usize = 62;
 const PUBLIC: usize = 6;
@@ -231,14 +231,14 @@ fn lattice(image: &[u8]) -> Vec<u16> {
 }
 
 /// The Transfer step with the lattice hash of its account changes inside
-/// it (`SolanaLift.Transfer.latticeStep`, `lattice_relation`): state is the
+/// it (`SolanaLift.Transfer.latticeStep`, `lattice_relation`; its bytes, `latticeSlab_relation`): state is the
 /// two images and a 1024-coordinate accumulator in 256 words, coordinate
 /// `4 r + k` in bits `16 k ..` of word `r` (Lean `LatticePack.coordOf`). The solved accumulator is
 /// checked against the blake3 crate; then two transfers are proved and a
 /// fresh receiver decides them.
 #[test]
 fn spl_transfer_lattice_cycle() {
-    let step = StepProgram::from_lean_wprg(LATTICE_WPRG).unwrap();
+    let step = StepProgram::from_lean_slbc(LATTICE_SLBC, STATE + ACC_WORDS).unwrap();
     let p = step.program();
     let c = p.capacity();
     eprintln!("lattice transfer program {c:?}");
@@ -287,7 +287,7 @@ fn spl_transfer_lattice_cycle() {
         receipts.push(receipt);
     }
     drop(cycle);
-    let receiver = Cycle::register(StepProgram::from_lean_wprg(LATTICE_WPRG).unwrap().program().clone(), start_state)
+    let receiver = Cycle::register(StepProgram::from_lean_slbc(LATTICE_SLBC, STATE + ACC_WORDS).unwrap().program().clone(), start_state)
         .unwrap();
     let t = Instant::now();
     let accepted = receiver.verify(count(2), &receipts[2]).unwrap();

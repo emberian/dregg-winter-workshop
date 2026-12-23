@@ -1,6 +1,6 @@
 //! Step programs of the recursive cycle with their native witness compiler.
 //!
-//! A cycle registers a [`Program`]: the rows of a Lean-emitted `WPRG` and the
+//! A cycle registers a [`Program`]: the rows of a Lean-emitted `WPRG` or `SLBC` and the
 //! ports that carry state and published words. Issuing a step needs every
 //! word of the program. [`StepProgram`] solves them from the state and the
 //! step's inputs using the same rows, so no second description of a program
@@ -10,6 +10,7 @@ use crate::simd_jit::CompiledWordWitness;
 use dsig_sheetpan::StepError;
 use dsig_sheetpan::transition::HashPort;
 use dsig_sheetpan::transition::prefix::{Ports, Program};
+use dsig_slab::slab_circuit::LoadedSlabCircuit;
 use dsig_slab::word_ops::WordCircuitBundle;
 
 /// `PanZk.Zkvm.CyclePayment.paymentStep`: state `[payer, recipient, fees]`,
@@ -46,6 +47,23 @@ impl StepProgram {
         };
         let given: Vec<usize> = (0..bundle.input_words).collect();
         Self::new(bundle, ports, &[], &given)
+    }
+
+    /// A step in the slab form, whose rows may read masked shifts, which a `WPRG` has no bytes for. Its public words are the
+    /// `state` words before, the published words and the `state` words after (Lean `WordSlab.portWords`), and the words
+    /// before and the published ones are given to the witness compiler.
+    pub fn from_lean_slbc(bytes: &[u8], state: usize) -> Result<Self, WordIvcError> {
+        let circuit = LoadedSlabCircuit::from_slbc_bytes(bytes).map_err(|_| StepError::Codec)?;
+        let io = circuit.pub_io_words();
+        if !circuit.is_word_and_only() || io.len() < 2 * state {
+            return Err(StepError::BadStatement("expected AND rows and the words of two states").into());
+        }
+        let (given, state_out) = io.split_at(io.len() - state);
+        let (state_in, public) = given.split_at(state);
+        let ports = Ports { state_in: state_in.to_vec(), state_out: state_out.to_vec(), public: public.to_vec(), fixed: vec![] };
+        let system = circuit.word_system().clone();
+        let evaluator = CompiledWordWitness::compile(&system, given).map_err(WordIvcError::Witness)?;
+        Ok(Self { program: Program::new(system, ports, &[])?, evaluator, given: given.to_vec(), fixed: vec![], hashes: vec![] })
     }
 
     /// Register explicit ports and hash ports. `given` lists the words a
