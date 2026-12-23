@@ -10,9 +10,9 @@ list of such programs becomes a list of rows of the last proof's table (`Dsig.La
 words, and a memory on which every row holds makes every program accept the streams it holds (`Circuit.check_sound`).
 
 **The memory.** Row 0 is the value zero. Rows 16 to 31 are public: `1`, `Z`, `Z^2`, then the statement, word `j` in block `j % 3` of row
-`19 + j / 3`. The programs' rows start at 32; after them come the rows that tie the statement's words to stream 0, and after those the
-streams' own rows, 27 words each, whose words no row states: they are what the streams are. Three words of a stream in one row are a value as
-they stand, so an `input` needs a row only where its words are in two.
+`19 + j / 3`. The programs' rows start at 32; after them come the rows that tie the statement's words to stream 0. The words of the streams
+are in block 26, which no row's equation has: one word a row from row 0 on, stream after stream. No row states them: they are what the
+streams are. An `input` is a row that copies three of them into a value.
 
 **The check.** A register is a sum of a constant word, values at addresses and products of two of them (`Expr`). A row that neither copies nor
 compares says that such a sum is zero. For each operation the circuit names rows (`Hint`), and the check is that their sums and the
@@ -283,7 +283,7 @@ structure Circuit where
   rows : Array Gate
   /-- The table has `2^k` rows. -/
   k : Nat
-  /-- The first row of each stream's words, 27 a row. -/
+  /-- The row of each stream's first word, one word a row. -/
   firsts : List Nat
   /-- The constants the operations use, and the address of each one's value. -/
   consts : List (bin192.E × Nat)
@@ -310,7 +310,7 @@ def nch : Nat := (C.k + 5 + 1) / 2
 def gate (r : Nat) : Gate := C.rows.getD r default
 
 /-- The address of word `off` of stream `s`. -/
-def wordAddr (s off : Nat) : Nat := 32 * (C.firsts.getD s 0 + off / 27) + off % 27
+def wordAddr (s off : Nat) : Nat := 32 * (C.firsts.getD s 0 + off) + 26
 
 /-- The address of statement word `j`, in the public rows. -/
 def stmtAddr (j : Nat) : Nat := 32 * (19 + j / 3) + j % 3
@@ -396,13 +396,12 @@ def settle (regs : Array (Option Expr)) (h : Hint) (e : Option Expr) : Option (A
 /-- The rows account for an operation: the registers after it. -/
 def step (regs : Array (Option Expr)) (h : Hint) : VOp bin192 → Option (Array (Option Expr))
   | .input s off =>
-    if off % 27 ≤ 24 then C.settle regs h (some (.atom (C.wordAddr s off)))
-    else match h.rows with
-      | [r] =>
-        if C.rows[r]? = some (rowCopy 0 (C.wordAddr s off) (C.wordAddr s (off + 1)) (C.wordAddr s (off + 2))) then
-          some (regs.push (some (.atom (32 * r))))
-        else none
-      | _ => if h.live then none else some (regs.push none)
+    match h.rows with
+    | [r] =>
+      if C.rows[r]? = some (rowCopy 0 (C.wordAddr s off) (C.wordAddr s (off + 1)) (C.wordAddr s (off + 2))) then
+        some (regs.push (some (.atom (32 * r))))
+      else none
+    | _ => if h.live then none else some (regs.push none)
   | .const c => C.settle regs h (C.factor c)
   | .lin c ts =>
     C.settle regs h (if h.live then (C.summand c).bind (C.sumTerms regs ts) else none)
@@ -431,7 +430,7 @@ def programs : List (List (VOp bin192)) → List (List Hint) → Bool
   | _ :: _, [] => false
   | p :: ps, h :: hs => C.runs #[] p h && programs ps hs
 
-/-- The rows say what the programs check, and what the statement's words are. -/
+/-- The rows say what the programs check, and what the statement's words are; and the table and its public rows hold them. -/
 def check (progs : List (List (VOp bin192))) : Bool :=
   C.rows[0]? == some rowZero && C.consts.all C.constOk && C.programs progs C.hints &&
     (List.range C.stmt.length).all (fun j =>
@@ -439,7 +438,7 @@ def check (progs : List (List (VOp bin192))) : Bool :=
     (List.range C.wiring.length).all (fun j =>
       let p := C.wiring.getD j (0, 0)
       C.rows[C.wiringRow + j]? == some (rowCompare 0 (C.wordAddr 0 (C.header + p.1)) (C.wordAddr 0 p.2))) &&
-    C.rows.all (Gate.ok C.k C.nch)
+    C.rows.all (Gate.ok C.k C.nch) && decide (C.rows.size ≤ 2 ^ C.k) && decide (C.stmt.length ≤ 39)
 
 /-! ## What the check says -/
 
@@ -453,6 +452,16 @@ theorem gate_ok (g : Gate) (k nch : Nat) (h : g = default) : g.ok k nch = true :
   rw [this]
   exact ⟨⟨h1, by decide⟩, h2⟩
 
+/-- The table holds the rows. -/
+theorem check_size (progs : List (List (VOp bin192))) (h : C.check progs = true) : C.rows.size ≤ 2 ^ C.k := by
+  simp only [check, Bool.and_eq_true, decide_eq_true_eq] at h
+  exact h.1.2
+
+/-- The public rows hold the statement. -/
+theorem check_stmt (progs : List (List (VOp bin192))) (h : C.check progs = true) : C.stmt.length ≤ 39 := by
+  simp only [check, Bool.and_eq_true, decide_eq_true_eq] at h
+  exact h.2
+
 theorem check_ok (progs : List (List (VOp bin192))) (h : C.check progs = true) :
     ∀ r, r < 2 ^ C.k → (C.gate r).ok C.k C.nch = true := by
   intro r _
@@ -460,7 +469,7 @@ theorem check_ok (progs : List (List (VOp bin192))) (h : C.check progs = true) :
   unfold gate
   by_cases hr : r < C.rows.size
   · rw [Array.getD_eq_getD_getElem?, Array.getElem?_eq_getElem hr]
-    exact (Array.all_eq_true.mp h.2) r hr
+    exact (Array.all_eq_true.mp h.1.1.2) r hr
   · rw [Array.getD_eq_getD_getElem?, Array.getElem?_eq_none (by omega)]
     exact gate_ok _ _ _ rfl
 
@@ -650,28 +659,20 @@ theorem step_val (H : C.Holds W) {regs regs' : Array (Option Expr)} {st : VSt bi
     show Inv W regs' (st.regs ++ [extAt (F := bin192) (C.streams W) s off])
     simp only [step] at hs
     split at hs
-    · rename_i ho
-      refine settle_val H I h _ _ hs fun e he => ?_
-      cases he
-      rw [Expr.val_atom, extAt_streams]
-      have h1 : C.wordAddr s (off + 1) = C.wordAddr s off + 1 := by unfold wordAddr; omega
-      have h2 : C.wordAddr s (off + 2) = C.wordAddr s off + 2 := by unfold wordAddr; omega
-      rw [h1, h2]; rfl
+    · rename_i r _
+      split at hs
+      · rename_i hr
+        cases hs
+        refine I.push _ _ fun e he => ?_
+        cases he
+        rw [Expr.val_atom, extAt_streams, rowCopy_val H r _ _ _ _ hr]
+        congr 1
+        exact GF2_64.ext (Nat.zero_xor _)
+      · cases hs
     · split at hs
-      · rename_i r _
-        split at hs
-        · rename_i hr
-          cases hs
-          refine I.push _ _ fun e he => ?_
-          cases he
-          rw [Expr.val_atom, extAt_streams, rowCopy_val H r _ _ _ _ hr]
-          congr 1
-          exact GF2_64.ext (Nat.zero_xor _)
-        · cases hs
-      · split at hs
-        · cases hs
-        · cases hs
-          exact I.push _ _ fun e he => by cases he
+      · cases hs
+      · cases hs
+        exact I.push _ _ fun e he => by cases he
   | const c => exact ⟨settle_val H I h _ _ hs fun e he => factor_val H c e he, id⟩
   | lin c ts =>
     refine ⟨settle_val H I h _ _ hs fun e he => ?_, id⟩
@@ -810,7 +811,7 @@ theorem check_sound (progs : List (List (VOp bin192))) (C : Circuit) (h : C.chec
     have := hrows r hr
     rwa [Array.getD_eq_getD_getElem?, hg] at this
   simp only [check, Bool.and_eq_true, beq_iff_eq, List.all_eq_true, List.mem_range] at h
-  obtain ⟨⟨⟨⟨⟨hz, hc⟩, hp⟩, hs⟩, hw⟩, _⟩ := h
+  obtain ⟨⟨⟨⟨⟨⟨⟨hz, hc⟩, hp⟩, hs⟩, hw⟩, _⟩, _⟩, _⟩ := h
   have h0 : mv W 0 = 0 := by
     have h2 : mv W 0 = mv W (32 * 16) * mv W (32 * 16) + (wordE 1 + (mv W (32 * 16) + mv W (32 * 16))) := row 0 _ hz
     rw [show mv W (32 * 16) = 1 from h1, wordE_one] at h2
@@ -836,7 +837,7 @@ order they first occur, and the values that a check depends on get rows. A sum u
 that is only added to other things, where the rows of those sums have room for it: a row holds one product and two more terms beside its
 constant, so a sum of `u` values and `p` products takes `max p (u - 1)` rows. Pairs of values that several long sums share are summed once.
 
-Rows are written with a stream's word at an address from `streamBase` on, and the streams get their rows when the others are counted. -/
+Rows are written with a stream's word at an address from `streamBase` on, and the words get their rows when each stream's are counted. -/
 
 deriving instance Hashable for Gate
 
@@ -1125,12 +1126,12 @@ def Rows.sum (b : Rows) (sv : Bool) (c : Nat) (atoms : List Nat) (prods : List (
 
 def streamBase : Nat := 2 ^ 48
 
-/-- Word `off` of stream `s`, before the streams have rows. -/
-def streamAddr (s off : Nat) : Nat := streamBase * (s + 1) + 32 * (off / 27) + off % 27
+/-- Word `off` of stream `s`, before the streams' words are counted. -/
+def streamAddr (s off : Nat) : Nat := streamBase * (s + 1) + off
 
-/-- The address, with the streams' rows from `firsts` on. -/
+/-- The address, with each stream's words in the rows from its own of `firsts` on. -/
 def placed (firsts : List Nat) (a : Nat) : Nat :=
-  if a < streamBase then a else 32 * firsts.getD (a / streamBase - 1) 0 + a % streamBase
+  if a < streamBase then a else 32 * (firsts.getD (a / streamBase - 1) 0 + a % streamBase) + 26
 
 /-- The words of each stream that are read, by the programs and by the statement's rows: one past the last. -/
 def streamWords (progs : List (List (VOp bin192))) (absorbed : List Nat) : Array Nat :=
@@ -1209,11 +1210,9 @@ def compile (progs : List (List (VOp bin192))) (header words : Nat) (wiring : Li
       | _ => none
     if t < n && live[i]! && input.isSome then
       let (s, off) := input.getD (0, 0)
-      if off % 27 ≤ 24 then addr := addr.set! (i + 1) (streamAddr s off)
-      else
-        let (r, b') := b.add (rowCopy 0 (streamAddr s off) (streamAddr s (off + 1)) (streamAddr s (off + 2))); b := b'
-        addr := addr.set! (i + 1) (32 * r)
-        hints := hints.set! i { rows := [r] }
+      let (r, b') := b.add (rowCopy 0 (streamAddr s off) (streamAddr s (off + 1)) (streamAddr s (off + 2))); b := b'
+      addr := addr.set! (i + 1) (32 * r)
+      hints := hints.set! i { rows := [r] }
     else if t ≥ n || hasRows i then
       let e := roots[root]!
       let as := atoms[root]!
@@ -1272,20 +1271,20 @@ def compile (progs : List (List (VOp bin192))) (header words : Nat) (wiring : Li
   for (i, w) in wiring do rows := rows.push (rowCompare 0 (streamAddr 0 (header + i)) (streamAddr 0 w))
   let count := streamWords progs (stmt ++ wiring.map (·.2))
   let mut firsts : List Nat := []
-  let mut next := rows.size
+  let mut next := 0
   for c in count do
     firsts := firsts ++ [next]
-    next := next + (c + 26) / 27
+    next := next + c
   let at_ := placed firsts
   let gates := rows.map fun g => { g with a0 := at_ g.a0, a1 := at_ g.a1, a2 := at_ g.a2, a3 := at_ g.a3 }
-  return ({ rows := gates, k := Nat.log2 (next - 1) + 1, firsts, consts, hints := out.reverse, stmt, stmtRow, header, wiring, wiringRow },
-    count)
+  let k := Nat.log2 (max gates.size next - 1) + 1
+  return ({ rows := gates, k, firsts, consts, hints := out.reverse, stmt, stmtRow, header, wiring, wiringRow }, count)
 
-/-- Every row reads rows before it, public rows or streams' rows: a prover fills the table in one pass. -/
+/-- Every row reads values of rows before it, public rows or streams' words: a prover fills the table in one pass. -/
 def Circuit.inOrder (C : Circuit) : Bool :=
   (List.range C.rows.size).all fun r =>
     let g := C.gate r
-    r == 0 || [g.a0, g.a1, g.a2, g.a3].all fun a => let q := a / 32; q < r || (16 ≤ q && q < 32) || C.rows.size ≤ q
+    r == 0 || [g.a0, g.a1, g.a2, g.a3].all fun a => let q := a / 32; a % 32 == 26 || q < r || (16 ≤ q && q < 32)
 
 /-! ## The file -/
 
@@ -1300,7 +1299,7 @@ def emit (dir : String) : IO Unit := do
   unless C.check progs do throw (IO.userError "the rows do not say what the programs check")
   unless C.inOrder do throw (IO.userError "a row reads a later one")
   let mut b := ByteArray.emptyWithCapacity (25 * C.rows.size + 1024)
-  b := "LPROWS01".toUTF8.toList.foldl (fun b c => b.push c) b
+  b := "LPROWS02".toUTF8.toList.foldl (fun b c => b.push c) b
   b := u32 (u32 (u32 b C.k) C.nch) C.rows.size
   for g in C.rows do
     b := u32 (u32 (u32 (u32 (u64 b g.kappa) g.a0) g.a1) g.a2) g.a3
@@ -1309,10 +1308,9 @@ def emit (dir : String) : IO Unit := do
   b := C.stmt.foldl u32 (u32 b C.stmt.length)
   IO.FS.writeBinFile s!"{dir}/lastproof.rows" b
   let kind := fun (p : Gate → Bool) => (C.rows.toList.filter p).length
-  let streams := (count.toList.map fun c => (c + 26) / 27).sum
   let product := fun (g : Gate) => g.a0 != 0 && g.a1 != 0
   let plain := fun (g : Gate) => !g.cp && !g.cm
-  IO.println (s!"{C.rows.size + streams} rows, k = {C.k}: {C.rows.size} listed and {streams} of streams' words {count.toList}; " ++
+  IO.println (s!"{C.rows.size} rows, k = {C.k}, streams of {count.toList} words; " ++
     s!"{kind (·.cp)} copy, {kind (·.cm)} compare, {kind fun g => plain g && g.sv && product g} products with a value, " ++
     s!"{kind fun g => plain g && g.sv && !product g} sums with a value, {kind fun g => plain g && !g.sv && product g} products and " ++
     s!"{kind fun g => plain g && !g.sv && !product g && g != default} sums that are zero")
@@ -1322,6 +1320,6 @@ def main (args : List String) : IO Unit :=
   | [dir] => emit dir
   | _ => throw (IO.userError "usage: ssq-lastproof-emit <dir>")
 
-#assert_std_axioms Circuit.check_ok Circuit.check_sound compile main
+#assert_std_axioms Circuit.check_ok Circuit.check_size Circuit.check_stmt Circuit.check_sound compile main
 
 end PanZk.Zkvm.LastProofSteps
