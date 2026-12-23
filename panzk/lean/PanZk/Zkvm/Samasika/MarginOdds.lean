@@ -579,6 +579,27 @@ theorem failures_among_seeds {W : List κ} {Ω : List α} (πs : List (κ → α
     _ ≤ num * Ω.length * W.length := Nat.mul_le_mul_right _ h
     _ = num * W.length * Ω.length := Nat.mul_right_comm _ _ _
 
+/-- **Independent seeds.** A world of `g` draws, one for each seed and each independent of the others: the draw of
+seed `c` is uniform. With `failures_among_seeds`, a party that picks the seed after seeing all `g` draws gains at most
+the factor `g`. -/
+theorem uniform_seqs (Ω : List α) {g c : Nat} (d : α) (hc : c < g) :
+    Uniform (seqs Ω g) Ω fun w => w.getD c d := by
+  intro b
+  obtain ⟨r, rfl⟩ : ∃ r, g = c + (1 + r) := ⟨g - c - 1, by omega⟩
+  have key : ∀ w : List α, w.getD c d = ((w.drop c).take 1).headD d := fun w => by
+    simp [List.getD_eq_getElem?_getD, List.headD_eq_head?_getD, List.head?_take, List.head?_drop]
+  have e : sumOver (seqs Ω (c + (1 + r))) (fun w => if b (w.getD c d) = true then 1 else 0) =
+      sumOver (seqs Ω (c + (1 + r))) fun w =>
+        (fun xs => if b (xs.headD d) = true then 1 else 0) ((w.drop c).take 1) :=
+    sumOver_congr fun w _ => by rw [key]
+  have one : sumOver (seqs Ω 1) (fun xs => if b (xs.headD d) = true then 1 else 0) =
+      sumOver Ω fun x => if b x = true then 1 else 0 := by
+    rw [sumOver_seqs_succ]; simp [seqs]
+  rw [countP_eq_sumOver, countP_eq_sumOver, e,
+    sumOver_seqs_window Ω c 1 r fun xs => if b (xs.headD d) = true then 1 else 0, one, length_seqs]
+  simp only [Nat.pow_add, Nat.pow_one]
+  ac_rfl
+
 end Seeds
 
 /-- **The critical window is drawn with seeds fixed before the fork**, when a window and a sub-window fit between the
@@ -615,6 +636,7 @@ theorem critical_window_epochs {p : Params} {fork t : Nat}
     · exact Or.inr ⟨by omega, by simpa using hr⟩
 
 #assert_std_axioms honest_window_fails_le off_window_fails_le race_fails_le short_margin_fails_le short_margins_fail_le
-  persistence_but_rarely long_margins_fail_le long_range_rule_but_rarely failures_among_seeds critical_window_epochs
+  persistence_but_rarely long_margins_fail_le long_range_rule_but_rarely failures_among_seeds uniform_seqs
+  critical_window_epochs
 
 end PanZk.Zkvm.Samasika
