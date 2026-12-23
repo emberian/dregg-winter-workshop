@@ -22,6 +22,7 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(not(target_arch = "wasm32"))]
 pub mod blind_stream;
 pub mod coded;
 pub mod conveyor;

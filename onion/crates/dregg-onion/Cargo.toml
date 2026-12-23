@@ -26,5 +26,8 @@ dsig-mldsa = { workspace = true }
 rand = { workspace = true }
 rand_core = { workspace = true }
 sha2 = { workspace = true }
-tokio = { workspace = true, features = ["net", "io-util", "rt", "sync", "time"] }
 zeroize = { workspace = true }
+
+# `blind_stream` runs over sockets, which a browser's WebAssembly has none of.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { workspace = true, features = ["net", "io-util", "rt", "sync", "time"] }
