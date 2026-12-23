@@ -45,36 +45,6 @@ section Sound
 
 variable {E : Type} [LawfulIntegralDomain E] [DecidableEq E]
 
-/-- `Σ_j γ^j v_j`. -/
-def combine (γ : E) (v : List E) : E := UniPoly.evalCoeffs v γ
-
-/-- **One claim from many.** Values that differ from the truth somewhere combine to the same at fewer than `v.length` points. -/
-theorem combination_points (S : List E) (hS : S.Nodup) (v w : List E) (hlen : v.length = w.length) (hne : v ≠ w) :
-    (S.filter fun γ => decide (combine γ v = combine γ w)).length ≤ v.length - 1 := by
-  have hpos : 0 < v.length := by
-    rcases v with _ | ⟨a, v⟩
-    · exact absurd (List.length_eq_zero_iff.mp hlen.symm).symm hne
-    · simp
-  let R : UniPoly E := ⟨UniPoly.subCoeffs v w⟩
-  have hR : R.coeffs.length ≤ v.length - 1 + 1 := by
-    refine Nat.le_trans (UniPoly.subCoeffs_length_le _ _) ?_
-    omega
-  have hf : (S.filter fun γ => decide (combine γ v = combine γ w)) = S.filter fun γ => decide (R.eval γ = zero) := by
-    apply List.filter_congr
-    intro γ _
-    show decide (UniPoly.evalCoeffs v γ = UniPoly.evalCoeffs w γ) = decide (UniPoly.evalCoeffs (UniPoly.subCoeffs v w) γ = zero)
-    rw [UniPoly.evalCoeffs_sub]
-    exact decide_eq_decide.mpr ⟨fun h => by rw [h, sub_self], fun h => LawfulCommRing.eq_of_sub_eq_zero h⟩
-  rw [hf]
-  apply Nat.le_of_not_lt
-  intro hgt
-  have hco := getD_eq_of_subCoeffs_zero _ _ (all_zero_of_roots_gt_deg _ R S hS hR hgt)
-  apply hne
-  apply List.ext_getElem hlen
-  intro i h1 h2
-  have h := hco i
-  rwa [List.getD_eq_getElem?_getD, List.getD_eq_getElem?_getD, List.getElem?_eq_getElem h1, List.getElem?_eq_getElem h2] at h
-
 /-- The coins, in the order they are drawn, but for the opening's own. -/
 structure Coins (E : Type) where
   zeta : List E
