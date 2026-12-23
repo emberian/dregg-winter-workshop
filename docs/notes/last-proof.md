@@ -142,8 +142,13 @@ program Lean writes for this circuit's commitment accepts it in LiteSVM.
 
 Of the 66.7 s: the first code and its tree 33.5 s, the cells' check 11.8 s, the second code and its tree 11.6 s, the three other sum-checks 2.1 s. Of
 the units: the rows read in the five rounds 1,027,340, the weights of the rounds and the last comparison 343,927, the weights of the claim 113,949, the
-four sum-checks 192,678, the folds 79,984, the public rows and the table that is sent 47,178. The check is more than one transaction's: cut after the
-second round's rows it is about 877,000 and 930,000 units, with 24,848 bytes of state between. That cut is not built. No time was taken on a quiet
+four sum-checks 192,678, the folds 79,984, the public rows and the table that is sent 47,178. The check is more than one transaction's, so the program runs it in two calls (`Verifier.twoCalls`; a plan says after which round's rows it is
+cut). The first call ends after the second round's rows and saves, in an account of the program's own, the heap, the first account's address and a
+SHA-256 of the statement and the whole proof; the second finds that digest unchanged, puts the heap back and finishes, once. **982,824 and 1,017,487
+units**, each under a transaction's 1,400,000, about 97,700 of each for the digest of 195 KB; 16,024 bytes of state. A second call that succeeds says
+that one run of the whole check on the statement and proof now in the first account succeeded; that the two calls are one run is argued in the
+program's comment and tested (a changed byte anywhere in the proof or statement between the calls, a second call without the first or twice, another
+proof's state: each refused), not proved. No time was taken on a quiet
 machine with many threads.
 
 **This is the runs and the claim batch of the binary check, not the whole of it.** The table does not yet say that the streams are the binary proof's
@@ -240,7 +245,7 @@ program Lean writes for that plan.
 | `2^-2`, `2^-4` | 8.2 s | 2.1 GB | 1,905,765 | 190,975 B | 54 |
 
 One transaction holds the first two. The last two need the check split over two transactions, with its state kept in an account between them, which the
-program does not do yet. On the 22 loaded threads the plan in the tree took a quarter of the one core's time; what a quiet machine of sixteen cores gives
+run's program did not do and the table's now does. On the 22 loaded threads the plan in the tree took a quarter of the one core's time; what a quiet machine of sixteen cores gives
 was not measured.
 
 ## What is left for the real one
@@ -252,8 +257,9 @@ was not measured.
    or drawn word is one block of such a row, which is why the memory is by word.
 2. **The binary proof's opening as steps.** The folds, the last polynomial and the ring switch's weight are not among the emitted steps: for proofs
    over `GF(2^192)` Lean has them only as the Rust of `semvm/machine.rs`. They have to be written in Lean as the runs are.
-3. **The check in two transactions**, and the settlement by it: the L1 program takes a check's statement from this program's verdict where it takes it
-   from its own machine today.
+3. **Settlement by it.** The L1 program would take a check's statement from this program's verdict where it takes it from its own machine today,
+   beside today's check until 1 and 2 are done. The state account keeps a digest of the statement, not its 39 words, and nothing closes it yet: a
+   settlement in a later transaction needs the words there, and the rent back.
 4. **Fewer rows.** The table is the emitted steps. Each loop the on-chain machine has and the Lean emitter lacks (tables of `eq` by doubling, the
    rounds' interpolation, the links' runs) is rows to save, with its theorem; at the machine's count the steps of a room might fit `2^16` rows (*estimate*). A
    fixed cell that switches a row's own equation off would let a stream's row hold 27 words and save the copies.

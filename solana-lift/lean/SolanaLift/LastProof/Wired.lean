@@ -292,12 +292,27 @@ def circuitName (p : Plan) (cap : ByteArray) : List UInt64 :=
   let d := Svm.Crypto.Sha256.hash (p.describe.toUTF8 ++ cap)
   (List.range 4).map fun i => (List.range 8).foldr (fun j w => w <<< 8 ||| (d.get! (8 * i + j)).toUInt64) 0
 
-/-- The functions of the verifier of the circuit whose fixed words are committed to by `cap`, its read-only data, and the heap it uses.
-`marks`: the program logs the units left after each part. -/
-def verifier (p : Plan) (cap : ByteArray) (marks : Bool := false) : List Code × ByteArray × Nat :=
-  let ((qs, ends), b) := (mainG p (circuitName p cap) rootTable.size).run { marks }
-  ([.seq (.all b.code.toList) [movi r0 0], productF false, addF, subF, dotBaseF, dotExtF fMulAdd, canonF, tableF true fMul fSub, tableF false fMul fSub,
+/-- The verifier of a circuit. -/
+structure Made where
+  functions : List Code
+  /-- Its read-only data. -/
+  data : ByteArray
+  /-- The bytes of heap it uses. -/
+  heap : Nat
+  /-- The bytes of the state account's data, where the check is in two calls. -/
+  state : Option Nat
+
+/-- The verifier of the circuit whose fixed words are committed to by `cap`: `mainG` in one call, or where the plan has a cut in two
+(`twoCalls`). `marks`: the program logs the units left after each part, and in two calls as each begins and where the first has saved its work. -/
+def verifier (p : Plan) (cap : ByteArray) (marks : Bool := false) : Made :=
+  let name := circuitName p cap
+  let ((qs, ends), b) := (mainG p name rootTable.size).run { marks }
+  let used := b.cut.map fun c => c.2 - heap
+  let main : Code := match b.cut with
+    | none => .all b.code.toList
+    | some (at_, next) => twoCalls name (next - heap) (.all (b.code.toList.take at_)) (.all (b.code.toList.drop at_)) marks
+  ⟨[.seq main [movi r0 0], productF false, addF, subF, dotBaseF, dotExtF fMulAdd, canonF, tableF true fMul fSub, tableF false fMul fSub,
     hornerBaseF, eqPowersF fMul (.ofNat ends), takeF, nextF, challengeF, pathF, roundF 3, roundF 2, wordF, rootPowerF, productF true, roundF 6, mergeF] ++
-    qs ++ [roundF (p.nch + 1)], rootTable ++ cap, b.next - heap)
+    qs ++ [roundF (p.nch + 1)], rootTable ++ cap, b.next - heap, used.map stateBytes⟩
 
 end SolanaLift.LastProof

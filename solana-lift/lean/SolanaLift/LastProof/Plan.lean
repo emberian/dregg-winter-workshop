@@ -57,6 +57,9 @@ structure Plan where
   grind : Nat
   /-- The tree of the circuit's words. -/
   fixed : Fixed
+  /-- The round after whose rows the check is cut in two calls of the program (`Verifier.twoCalls`), or none for a check in one call. It is
+  no part of `describe`: the proof is the same however it is checked. -/
+  cut : Option Nat
   deriving Repr, Inhabited
 
 namespace Plan
@@ -87,7 +90,8 @@ def nch (p : Plan) : Nat := (p.k + 6) / 2
 def ok (p : Plan) : Bool :=
   p.rounds.length > 0 && p.bound p.rounds.length + p.fin == p.n && p.grind ≤ 32 && 5 < p.k && p.nch ≤ 12 &&
   (p.rounds.all fun r => 1 ≤ r.k && r.cap + r.m ≤ r.D && r.cap < r.D && r.D ≤ 27 && 1 ≤ r.t && r.t < 255) &&
-  (p.rounds[0]!).k == 6 && p.fixed.cap + p.fixed.m ≤ (p.rounds[0]!).D && p.fixed.cap < (p.rounds[0]!).D
+  (p.rounds[0]!).k == 6 && p.fixed.cap + p.fixed.m ≤ (p.rounds[0]!).D && p.fixed.cap < (p.rounds[0]!).D &&
+  p.cut.all (· < p.rounds.length)
 
 /-- Bytes that round `i` of the opening adds to the proof before the siblings read together: a row comes with the number of its draw. -/
 def roundBytes (p : Plan) (i : Nat) : Nat :=
@@ -139,16 +143,18 @@ def Plan.roundOk (p : Plan) (i : Nat) : Bool :=
 
 def Plan.sound (p : Plan) : Bool := p.ok && (List.range p.rounds.length).all p.roundOk
 
-/-- The plans, of circuits of `2^6`, `2^7`, `2^8` and `2^17` rows. The first table of `plan17` is encoded at rate `2^-4` and the second at
+/-- The plans, of circuits of `2^6`, `2^7`, `2^8`, `2^9` and `2^17` rows. The first table of `plan17` is encoded at rate `2^-4` and the second at
 `2^-6`: the prover's time is the size of those two codes. The last table has six variables: sending its 64 coefficients is cheaper to check
-than one more round of rows. -/
-def plan6 : Plan := ⟨6, [⟨6, 17, 37, 6, 5⟩, ⟨3, 18, 22, 5, 5⟩, ⟨2, 17, 20, 5, 5⟩], 6, 20, ⟨6, 5⟩⟩
-def plan7 : Plan := ⟨7, [⟨6, 18, 37, 6, 5⟩, ⟨3, 19, 22, 5, 5⟩, ⟨3, 17, 20, 5, 5⟩], 6, 20, ⟨6, 5⟩⟩
-def plan8 : Plan := ⟨8, [⟨6, 19, 37, 6, 5⟩, ⟨4, 19, 22, 5, 5⟩, ⟨3, 17, 20, 5, 5⟩], 6, 20, ⟨6, 5⟩⟩
+than one more round of rows. Its check is more than one transaction may take and is cut where its halves are nearest
+each other; `plan9` is cut to test that. -/
+def plan6 : Plan := ⟨6, [⟨6, 17, 37, 6, 5⟩, ⟨3, 18, 22, 5, 5⟩, ⟨2, 17, 20, 5, 5⟩], 6, 20, ⟨6, 5⟩, none⟩
+def plan7 : Plan := ⟨7, [⟨6, 18, 37, 6, 5⟩, ⟨3, 19, 22, 5, 5⟩, ⟨3, 17, 20, 5, 5⟩], 6, 20, ⟨6, 5⟩, none⟩
+def plan8 : Plan := ⟨8, [⟨6, 19, 37, 6, 5⟩, ⟨4, 19, 22, 5, 5⟩, ⟨3, 17, 20, 5, 5⟩], 6, 20, ⟨6, 5⟩, none⟩
+def plan9 : Plan := ⟨9, [⟨6, 20, 37, 6, 5⟩, ⟨4, 20, 22, 5, 5⟩, ⟨4, 17, 20, 5, 5⟩], 6, 20, ⟨6, 5⟩, some 1⟩
 def plan17 : Plan :=
-  ⟨17, [⟨6, 26, 55, 6, 5⟩, ⟨4, 24, 37, 5, 5⟩, ⟨4, 22, 28, 5, 5⟩, ⟨4, 20, 22, 5, 5⟩, ⟨4, 18, 19, 5, 5⟩], 6, 20, ⟨8, 4⟩⟩
+  ⟨17, [⟨6, 26, 55, 6, 5⟩, ⟨4, 24, 37, 5, 5⟩, ⟨4, 22, 28, 5, 5⟩, ⟨4, 20, 22, 5, 5⟩, ⟨4, 18, 19, 5, 5⟩], 6, 20, ⟨8, 4⟩, some 1⟩
 
-def plans : List Plan := [plan6, plan7, plan8, plan17]
+def plans : List Plan := [plan6, plan7, plan8, plan9, plan17]
 
 /-- Every round of every plan errs with probability at most `2^-128`. -/
 theorem plans_sound : plans.all Plan.sound = true := by decide +kernel

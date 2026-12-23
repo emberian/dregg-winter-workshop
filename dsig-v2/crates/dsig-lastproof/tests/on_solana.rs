@@ -3,13 +3,14 @@
 //!
 //! A program is of one circuit, by the commitment in its read-only data. Those of the sample circuits are in `artifacts`
 //! (`scripts/emit-all solift/last-proof`), or where `LAST_PROOF` says: for `2^k` rows `wired-<k>.plan`, `wired-<k>.so`, and `marked-<k>.so`,
-//! which logs the units left after each part of the check.
+//! which logs the units left after each part of the check. The plan of `2^9` rows is checked in two calls, the others in one.
 
 use dsig_lastproof::circuit::{Circuit, Gate, Streams, WORDS, sample};
 use dsig_lastproof::prover::Plan;
 use dsig_lastproof::wired::{Key, prove, prove_in, statement_bytes};
 use litesvm::LiteSVM;
 use litesvm::types::TransactionResult;
+use sha2::{Digest, Sha256};
 use solana_compute_budget::compute_budget::ComputeBudget;
 use solana_account::Account;
 use solana_address::Address;
@@ -20,6 +21,8 @@ use solana_transaction::Transaction;
 
 const PROGRAM: Address = Address::new_from_array([0xA5; 32]);
 const PROOF: Address = Address::new_from_array([0x22; 32]);
+/// Where the first of two calls leaves its work for the second.
+const STATE: Address = Address::new_from_array([0x33; 32]);
 
 /// What a transaction may take.
 const LIMIT: u64 = 1_400_000;
@@ -30,10 +33,13 @@ struct Chain {
 }
 
 impl Chain {
+    /// The meter is let run past a transaction's limit, so that a check which needs more says how much; `circuit_of` holds it to the limit.
     fn new(so: &[u8]) -> Chain {
-        // The meter is let run past a transaction's limit, so that a check which needs more says how much; `circuit_of` holds it to the limit.
+        Chain::with_limit(so, 10 * LIMIT)
+    }
+    fn with_limit(so: &[u8], limit: u64) -> Chain {
         let mut budget = ComputeBudget::new_with_defaults(false);
-        budget.compute_unit_limit = 10 * LIMIT;
+        budget.compute_unit_limit = limit;
         let mut svm = LiteSVM::new().with_mainnet_features().with_builtins().with_compute_budget(budget);
         let payer = Keypair::new();
         svm.airdrop(&payer.pubkey(), 1_000_000_000).unwrap();
@@ -44,26 +50,82 @@ impl Chain {
     /// where nothing is). Any other end is a panic.
     fn check(&mut self, statement: &[u8], proof: &[u8]) -> Result<u64, u64> {
         self.end(statement, proof).map_err(|log| {
-            assert!(log.contains("reading 8 bytes at address 0xdead00000000"), "{log}");
+            assert!(log.contains(REFUSED), "{log}");
             log.split(" consumed ").nth(1).and_then(|l| l.split(' ').next()).unwrap().parse().unwrap()
         })
     }
     /// How many parts of the check a marked program ended before it stopped, and the units left at each.
     fn marks(&mut self, statement: &[u8], proof: &[u8]) -> Vec<u64> {
-        let log = self.send(statement, proof).map_or_else(|e| e.meta.logs, |r| r.logs);
-        log.iter().filter_map(|l| l.strip_prefix("Program consumption: ")?.split(' ').next()?.parse().ok()).collect()
+        marks(&self.send(statement, proof).map_or_else(|e| e.meta.logs, |r| r.logs))
     }
     /// The units the check took, or the log of the transaction that failed.
     fn end(&mut self, statement: &[u8], proof: &[u8]) -> Result<u64, String> {
         self.send(statement, proof).map(|r| r.compute_units_consumed).map_err(|e| e.meta.logs.join("\n"))
     }
     fn send(&mut self, statement: &[u8], proof: &[u8]) -> TransactionResult {
-        let data = [&[0u8; 64][..], statement, proof].concat();
-        self.svm.set_account(PROOF, Account { lamports: 1 << 40, data, owner: PROGRAM, executable: false, rent_epoch: u64::MAX }).unwrap();
-        let ix = Instruction { program_id: PROGRAM, accounts: vec![AccountMeta::new_readonly(PROOF, false)], data: vec![] };
+        self.put(PROOF, PROGRAM, [&[0u8; 64][..], statement, proof].concat());
+        self.run(&[Instruction { program_id: PROGRAM, accounts: vec![AccountMeta::new_readonly(PROOF, false)], data: vec![] }], &[])
+    }
+    fn put(&mut self, at: Address, owner: Address, data: Vec<u8>) {
+        self.svm.set_account(at, Account { lamports: 1 << 40, data, owner, executable: false, rent_epoch: u64::MAX }).unwrap();
+    }
+    fn run(&mut self, instructions: &[Instruction], signers: &[&Keypair]) -> TransactionResult {
         self.svm.expire_blockhash();
-        let tx = Transaction::new_signed_with_payer(&[ix], Some(&self.payer.pubkey()), &[&self.payer], self.svm.latest_blockhash());
+        let signers = [&[&self.payer], signers].concat();
+        let tx = Transaction::new_signed_with_payer(instructions, Some(&self.payer.pubkey()), &signers, self.svm.latest_blockhash());
         self.svm.send_transaction(tx)
+    }
+}
+
+/// What the log of a program says that found something wrong.
+const REFUSED: &str = "reading 8 bytes at address 0xdead00000000";
+
+/// The units left at each mark of a marked program's log.
+fn marks(log: &[String]) -> Vec<u64> {
+    log.iter().filter_map(|l| l.strip_prefix("Program consumption: ")?.split(' ').next()?.parse().ok()).collect()
+}
+
+/// A program that checks in two calls (`SolanaLift.LastProof.twoCalls`), and what is in its two accounts.
+struct Two {
+    chain: Chain,
+    /// The bytes of its state account.
+    size: usize,
+}
+
+/// The two calls.
+const FIRST: &[u8] = &[0];
+const SECOND: &[u8] = &[1];
+
+impl Two {
+    /// `plan` is the text of the plan's file, which says the size of the state account; none if the plan has no cut.
+    fn new(so: &[u8], plan: &str, limit: u64) -> Option<Two> {
+        let size = plan.lines().nth(2)?.split(' ').nth(3)?.parse().ok()?;
+        let mut two = Two { chain: Chain::with_limit(so, limit), size };
+        two.set(vec![0; size]);
+        Some(two)
+    }
+    fn set(&mut self, state: Vec<u8>) {
+        self.chain.put(STATE, PROGRAM, state);
+    }
+    fn state(&self) -> Vec<u8> {
+        self.chain.svm.get_account(&STATE).unwrap().data
+    }
+    fn hold(&mut self, statement: &[u8], proof: &[u8]) {
+        self.chain.put(PROOF, PROGRAM, [&[0u8; 64][..], statement, proof].concat());
+    }
+    fn instruction(state: Address, half: &[u8]) -> Instruction {
+        Instruction { program_id: PROGRAM, accounts: vec![AccountMeta::new_readonly(PROOF, false), AccountMeta::new(state, false)], data: half.to_vec() }
+    }
+    fn call(&mut self, half: &[u8]) -> TransactionResult {
+        self.chain.run(&[Two::instruction(STATE, half)], &[])
+    }
+    /// The program itself refuses the call, by a check of its own.
+    fn refuses(&mut self, instruction: Instruction, what: &str) {
+        let log = self.chain.run(&[instruction], &[]).expect_err(what).meta.logs.join("\n");
+        assert!(log.contains(REFUSED), "{what}: {log}");
+    }
+    fn refuses_second(&mut self, what: &str) {
+        self.refuses(Two::instruction(STATE, SECOND), what);
     }
 }
 
@@ -307,16 +369,208 @@ fn a_circuit_of_256() {
     circuit_of(8, 256);
 }
 
-/// The check of a proof made elsewhere: `LAST_PROOF_OF` is a directory with `lastproof.statement`, `lastproof.proof`, `last-proof.so`, and
-/// `marked.so`. Says the units of each part, and does not hold them to a transaction's limit.
+/// The circuit of `2^9` rows, its proof, and its program in two calls.
+fn cut_circuit() -> (Key, Vec<u8>, Vec<u8>, Two) {
+    let Sample { key, streams, .. } = Sample::new(9, 400);
+    let (table, statement) = key.circuit.fill(&streams).unwrap();
+    let proof = prove(&key, &table, &statement);
+    let file = |name: &str| std::fs::read(artifacts().join(name)).unwrap();
+    let two = Two::new(&file("wired-9.so"), std::str::from_utf8(&file("wired-9.plan")).unwrap(), LIMIT).expect("a plan with a cut");
+    (key, statement_bytes(&statement), proof, two)
+}
+
+/// Some places in each part of a proof, the commitments and rows of each round among them.
+fn places(plan: &Plan, proof: &[u8]) -> Vec<usize> {
+    let mut ends = vec![0];
+    plan.parts().iter().for_each(|p| ends.push(ends.last().unwrap() + p));
+    (0..plan.rounds.len()).for_each(|i| ends.extend([plan.rows_at(i), plan.rows_at(i) + plan.rounds[i].t]));
+    ends.extend([plan.bytes, proof.len()]);
+    ends.windows(2).flat_map(|e| (0..6).map(move |i| e[0] + (e[1] - e[0]) * i / 6)).chain([proof.len() - 1]).collect()
+}
+
+/// The two halves in order, in transactions of the usual limit, the state account made in the first; and each half where it is not its turn.
+#[test]
+fn a_check_in_two_calls() {
+    let (_, statement, proof, mut two) = cut_circuit();
+    two.hold(&statement, &proof);
+    // An account made for the program in the transaction of the first half: nobody else can have used it before.
+    let state = Keypair::new();
+    let mut data = vec![0u8; 4];
+    data.extend(two.chain.svm.minimum_balance_for_rent_exemption(two.size).to_le_bytes());
+    data.extend((two.size as u64).to_le_bytes());
+    data.extend(PROGRAM.to_bytes());
+    let payer = two.chain.payer.pubkey();
+    let make = Instruction { program_id: Address::default(), accounts: vec![AccountMeta::new(payer, true), AccountMeta::new(state.pubkey(), true)], data };
+    let (first, second) = (Two::instruction(state.pubkey(), FIRST), Two::instruction(state.pubkey(), SECOND));
+    let word = |two: &Two| two.chain.svm.get_account(&state.pubkey()).unwrap().data[..8].to_vec();
+    let one = two.chain.run(&[make, first.clone()], &[&state]).expect("the first half").compute_units_consumed;
+    assert_eq!(word(&two), 1u64.to_le_bytes());
+    two.refuses(first.clone(), "the first half twice");
+    let other = two.chain.run(&[second.clone()], &[]).expect("the second half").compute_units_consumed;
+    assert_eq!(word(&two), 2u64.to_le_bytes());
+    println!("{one} and {other} units, {} B of state", two.size);
+    two.refuses(second, "the second half twice");
+    two.refuses(first, "the first half of a check that is done");
+    two.refuses_second("the second half without the first");
+}
+
+/// Between the halves the first account is another's to write: a second half on anything but what the first half read is refused.
+#[test]
+fn a_statement_or_proof_changed_between_the_calls() {
+    let (key, statement, proof, mut two) = cut_circuit();
+    two.hold(&statement, &proof);
+    two.call(FIRST).expect("the first half");
+    let saved = two.state();
+    for at in 0..statement.len() / 8 {
+        let mut s = statement.clone();
+        s[8 * at + at % 8] ^= 1 << (at % 7);
+        two.hold(&s, &proof);
+        two.refuses_second(&format!("the statement's word {at}"));
+    }
+    let places = places(&key.plan, &proof);
+    for at in &places {
+        let mut p = proof.clone();
+        p[*at] ^= 1;
+        two.hold(&statement, &p);
+        two.refuses_second(&format!("proof byte {at}"));
+    }
+    two.hold(&statement, &proof[..proof.len() - 32]);
+    two.refuses_second("the last sibling missing");
+    two.hold(&statement, &[&proof[..], &[0; 32]].concat());
+    two.refuses_second("32 bytes after the last sibling");
+
+    // With the digest of the changed bytes put in its place: the second half reads again, of what the first has read, the commitment to
+    // the table after the cut's round and nothing else.
+    let cut = 1;
+    let end = key.plan.rows_at(cut) + key.plan.rounds[cut].t * (1 + key.plan.row(cut).0 + key.plan.row(cut).1);
+    let after = key.plan.rows_at(cut) - 8 - 24 - (32 << key.plan.rounds[cut + 1].cap);
+    let commitment = after..after + (32 << key.plan.rounds[cut + 1].cap);
+    // The siblings the two rounds before the cut read together, whose number is in the saved heap.
+    let pool = u64::from_le_bytes(saved[104 + 96..][..8].try_into().unwrap()) as usize - (0x400000060 + 64 + statement.len());
+    assert!((key.plan.bytes..proof.len()).contains(&pool));
+    let mut kept = [0; 2];
+    // A node of the commitment may have no row under it, so its bytes are changed together, below.
+    for at in places.iter().copied().filter(|at| !commitment.contains(at)) {
+        let mut p = proof.clone();
+        p[at] ^= 1;
+        two.hold(&statement, &p);
+        let mut state = saved.clone();
+        state[72..104].copy_from_slice(&Sha256::new().chain_update(&statement).chain_update(&p).finalize());
+        two.set(state);
+        let read = (end..key.plan.bytes).contains(&at) || at >= pool;
+        assert_eq!(two.call(SECOND).is_err(), read, "proof byte {at}");
+        kept[read as usize] += 1;
+    }
+    assert!(kept.iter().all(|n| *n > 10), "{kept:?}");
+    let mut p = proof.clone();
+    commitment.for_each(|at| p[at] ^= 1);
+    two.hold(&statement, &p);
+    let mut state = saved.clone();
+    state[72..104].copy_from_slice(&Sha256::new().chain_update(&statement).chain_update(&p).finalize());
+    two.set(state);
+    two.refuses_second("another commitment");
+
+    two.hold(&statement, &proof);
+    two.set(saved);
+    two.call(SECOND).expect("the second half, after all that");
+}
+
+/// A proof with a changed bit from the start stops one half or the other.
+#[test]
+fn a_changed_proof_in_two_calls() {
+    let (key, statement, proof, mut two) = cut_circuit();
+    let mut stopped = [0; 2];
+    for at in places(&key.plan, &proof) {
+        let mut p = proof.clone();
+        p[at] ^= 1;
+        two.hold(&statement, &p);
+        two.set(vec![0; two.size]);
+        let half = two.call(FIRST).is_ok() as usize;
+        stopped[half] += 1;
+        assert!(half == 0 || two.call(SECOND).is_err(), "proof byte {at}");
+    }
+    println!("{} stopped by the first half, {} by the second", stopped[0], stopped[1]);
+    assert!(stopped.iter().all(|n| *n > 10));
+}
+
+/// State accounts that are not what this proof's first half left, and instructions of another form.
+#[test]
+fn a_state_that_is_not_the_first_halfs() {
+    let (key, statement, proof, mut two) = cut_circuit();
+    // Another statement's proof, of the same circuit.
+    let (_, mut streams) = sample(9, 400);
+    streams.iter_mut().for_each(|s| s.iter_mut().for_each(|w| *w = w.rotate_left(7) ^ 0x9e37));
+    let (table, words) = key.circuit.fill(&streams).expect("a run on other streams");
+    let (other, its) = (prove(&key, &table, &words), statement_bytes(&words));
+    assert_ne!(its, statement);
+    two.hold(&its, &other);
+    two.call(FIRST).expect("the other proof's first half");
+    let others = two.state();
+    two.hold(&statement, &proof);
+    two.refuses_second("the state of another proof's first half");
+
+    two.set(vec![0; two.size]);
+    two.call(FIRST).expect("the first half");
+    let saved = two.state();
+    assert_ne!(saved, others);
+    for at in 0..104 {
+        let mut s = saved.clone();
+        s[at] ^= 1;
+        two.set(s);
+        two.refuses_second(&format!("byte {at} of what the state is of"));
+    }
+    // The same bytes at another address.
+    let elsewhere = Address::new_from_array([0x23; 32]);
+    two.chain.put(elsewhere, PROGRAM, [&[0u8; 64][..], &statement, &proof].concat());
+    two.set(saved.clone());
+    let (its, writes) = (AccountMeta::new_readonly(PROOF, false), AccountMeta::new(STATE, false));
+    let with = |accounts: Vec<AccountMeta>, data: &[u8]| Instruction { program_id: PROGRAM, accounts, data: data.to_vec() };
+    two.refuses(with(vec![AccountMeta::new_readonly(elsewhere, false), writes.clone()], SECOND), "the proof in another account");
+
+    let zeros = vec![0; two.size];
+    for (half, state) in [(FIRST, &zeros), (SECOND, &saved)] {
+        two.chain.put(STATE, Address::new_from_array([0x44; 32]), state.clone());
+        two.refuses(Two::instruction(STATE, half), "a state account of another program");
+        two.set([&state[..], &[0; 8]].concat());
+        two.refuses(Two::instruction(STATE, half), "a state account too long");
+        two.set(state[..state.len() - 8].to_vec());
+        two.refuses(Two::instruction(STATE, half), "a state account too short");
+        two.set(state.clone());
+        two.refuses(with(vec![its.clone(), AccountMeta::new_readonly(STATE, false)], half), "a state account that may not be written");
+        two.refuses(with(vec![its.clone()], half), "no state account");
+        two.refuses(with(vec![its.clone(), its.clone()], half), "the proof's account twice");
+        two.refuses(with(vec![its.clone(), writes.clone(), its.clone()], half), "three accounts");
+        two.refuses(Two::instruction(STATE, &[half, &[0]].concat()), "two bytes of data");
+        two.refuses(Two::instruction(STATE, &[]), "no data");
+        two.refuses(Two::instruction(STATE, &[2]), "a half that is neither");
+    }
+    two.set(saved);
+    two.call(SECOND).expect("the second half, after all that");
+}
+
+/// The check of a proof made elsewhere: `LAST_PROOF_OF` is a directory with `lastproof.statement`, `lastproof.proof`, `last-proof.plan` (the
+/// plan's file), `last-proof.so`, and `marked.so`. Says the units of each part. Two calls are held to a transaction's limit each; one is not.
 #[test]
 #[ignore = "reads LAST_PROOF_OF"]
 fn a_proof_made_elsewhere() {
     let dir = std::path::PathBuf::from(std::env::var_os("LAST_PROOF_OF").expect("LAST_PROOF_OF"));
     let file = |name: &str| std::fs::read(dir.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
     let (statement, proof) = (file("lastproof.statement"), file("lastproof.proof"));
-    let units = Chain::new(&file("last-proof.so")).check(&statement, &proof).expect("a good proof");
-    println!("{units} units, {} B of proof, {} transactions of 3,600 B", proof.len(), proof.len().div_ceil(3_600));
-    let left = Chain::new(&file("marked.so")).marks(&statement, &proof);
-    println!("units spent between marks: {:?}", left.windows(2).map(|w| w[0] - w[1]).collect::<Vec<_>>());
+    let plan = String::from_utf8(file("last-proof.plan")).unwrap();
+    println!("{} B of proof, {} transactions of 3,600 B", proof.len(), proof.len().div_ceil(3_600));
+    let between = |left: &[u64]| left.windows(2).map(|w| w[0] - w[1]).collect::<Vec<_>>();
+    if let Some(mut two) = Two::new(&file("last-proof.so"), &plan, LIMIT) {
+        two.hold(&statement, &proof);
+        let units = [FIRST, SECOND].map(|half| two.call(half).expect("a good proof").compute_units_consumed);
+        println!("{units:?} units, {} B of state", two.size);
+        let mut marked = Two::new(&file("marked.so"), &plan, LIMIT).unwrap();
+        marked.hold(&statement, &proof);
+        for half in [FIRST, SECOND] {
+            let left = marks(&marked.call(half).expect("a good proof").logs);
+            println!("units before the first mark {}, between marks {:?}", LIMIT - left[0], between(&left));
+        }
+    } else {
+        let units = Chain::new(&file("last-proof.so")).check(&statement, &proof).expect("a good proof");
+        println!("{units} units; between marks {:?}", between(&Chain::new(&file("marked.so")).marks(&statement, &proof)));
+    }
 }

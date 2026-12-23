@@ -7,8 +7,9 @@ import SolanaLift.LastProof.Field
 The transcript, the trees, the rounds of a sum-check, the cells' check and the opening, as sBPF. `SolanaLift.LastProof.Wired` puts the
 whole check together from them.
 
-The one account of the instruction holds, from byte `64` of its data, the statement and after it the proof, laid out as `Plan` says. The
-program returns when the proof is good and ends with a fault otherwise. It keeps its work in the heap and writes nothing to the account.
+The instruction's first account holds, from byte `64` of its data, the statement and after it the proof, laid out as `Plan` says. The
+program returns when the proof is good and ends with a fault otherwise. It keeps its work in the heap and writes nothing to that account.
+Where a plan has a cut, the check is made in two calls with a second account between them (`twoCalls`); otherwise in one, of one account.
 
 **The transcript** is one digest `s`. It starts as the name of the plan and the circuit. Taking in bytes makes it `sha256(s ‖ bytes)`, and a challenge drawn with
 nothing taken in between makes it `sha256(s)`. The trees are of SHA-256 too: Solana charges it as it charges Keccak, and a prover's
@@ -170,6 +171,8 @@ structure Build where
   next : Nat := heap + 128
   /-- Log the units left at each `mark`, which a program for measuring does. -/
   marks : Bool := false
+  /-- Where the check is cut: the pieces of code before the cut, and the heap in use there. -/
+  cut : Option (Nat × Nat) := none
 
 abbrev Gen := StateM Build
 
@@ -177,6 +180,9 @@ def put (c : Code) : Gen Unit := modify fun b => { b with code := b.code.push c 
 
 /-- The end of a part of the check: `sol_log_compute_units_` in a program for measuring, nothing in any other. -/
 def mark : Gen Unit := do if (← get).marks then put (.ops [.callSyscall 0x52ba5096])
+
+/-- The check is cut here, if the program is one of two calls. -/
+def cutHere : Gen Unit := modify fun b => { b with cut := some (b.code.size, b.next) }
 
 /-- Room for `n` elements of `E`. -/
 def room (n : Nat) : Gen Nat := modifyGet fun b => (b.next, { b with next := b.next + 24 * n })
@@ -241,7 +247,9 @@ def eqPowersExt (one z xb count : Nat) : Gen Nat := do
     mulTo y y y'
   return d
 
-def accountData : Nat := 0x400000060
+/-- The program's input: the number of accounts, then the first account, whose data starts `96` bytes in. -/
+def input : Nat := 0x400000000
+def accountData : Nat := input + 96
 def statementAt : Nat := accountData + 64
 
 /-- What `fQueries + i` finds and leaves in the heap. -/
@@ -469,6 +477,7 @@ def openingG (p : Plan) (pr cap0 capAt claim : Nat) : Gen Opened := do
       addTo claim claim acc
       batches := batches ++ [⟨g, ood, points, rd.t, p.bound (i + 1)⟩]
       cap := next
+    if p.cut = some i then cutHere
   -- The table that was sent, bound at the last point.
   let finals := pr + p.roundAt p.rounds.length
   let start := p.bound p.rounds.length
@@ -525,5 +534,86 @@ def closingG (p : Plan) (s : Begun) (o : Opened) (xb weight claim : Nat) : Gen N
   -- The last sibling read is the end of the account's data, whose length is the word before it.
   put (.seq [const r1 (.ofNat pool), ld64 r0 r1 0, const r1 (.ofNat accountData), ld64 r2 r1 (-8), add r2 r1] (require ⟨.eq, r0, .reg r2⟩))
   return cubes + 192 * threes
+
+/-! ## The check in two calls
+
+The input of an instruction, as the runtime lays it out: the number of accounts, 8 bytes; each account; the length of the instruction's data,
+8 bytes; the data; the program's address. An account is a byte `255` (another value says it is an earlier account again), a byte each for
+signer, writable and executable, 4 bytes, its address at `8`, its owner at `40`, its lamports at `72`, the length of its data at `80`, the data at
+`88`, 10,240 bytes of room, up to 7 bytes to a multiple of 8, and 8 bytes more. -/
+
+/-- Where the saved heap starts in the state account's data. -/
+def savedAt : Nat := 104
+/-- The state account's data, for a heap of `used` bytes at the cut. -/
+def stateBytes (used : Nat) : Nat := savedAt + used
+
+/-- `sol_memcpy_`: the `r3` bytes at `r2`, to `r1`. -/
+def callCopy : Code := .ops [.callSyscall 0x717cc4a3]
+
+/-- Where the first call's work goes on in the second: the check `first` and then `second`, which keep nothing but the first `used` bytes of
+the heap from the one to the other.
+
+**The instruction** has two accounts, the statement and proof and the state account, and one byte of data: `0` for the first half of the
+check, `1` for the second. The state account is the program's own, writable, another account than the first, and has `stateBytes used`
+bytes of data:
+
+| at | bytes | |
+|---|---|---|
+| 0 | 8 | `0` as the account is made, `1` when the first half has run, `2` when the second has too |
+| 8 | 32 | `name`, the digest of the plan and the circuit |
+| 40 | 32 | the first account's address |
+| 72 | 32 | SHA-256 of the first account's data from byte `64` on: the statement and the whole proof |
+| 104 | `used` | the heap at the cut |
+
+**The first half** takes a state account whose first word is `0` and fills it. **The second half** takes one whose first word is `1`, whose name
+is this program's, whose address is the first account's, and whose digest is that of what the first account holds now. It puts the heap
+back, finishes the check, and sets the word to `2`, so it succeeds once for each first half.
+
+**What a second half that succeeds says**: one run of the whole check, on the statement and the proof the first account holds now, succeeded,
+or two byte strings with one SHA-256 are known. A program's account gets data that is not zero from that program only: the runtime
+gives an account to a program with its data zero. So a state account whose word is `1` was filled by a first half that returned, on a
+statement and proof of that digest. The heap is zero as a call starts, `first` writes nothing past `used`, and everything `first` and
+`second` read is the heap, the program and the first account, which lies at the same address in both calls. So `second` does what it would
+have done after `first` in one call.
+
+**The bytes the digest is needed for.** `second` reads again only one thing that `first` has read: the commitment to the table after the
+round of the cut, which `first` gave to the transcript and `second` climbs its first rows to. The statement and the sum-checks' values are in
+the heap by then, as points, claims and the public rows' value; the rows read before the cut are there as their places. With that
+commitment alone kept, a second half would say that some proof is good. The digest says that this one is, and of which statement. -/
+def twoCalls (name : List UInt64) (used : Nat) (first second : Code) (marked : Bool) : Code :=
+  let four (f : Nat → Code) : Code := .all ((List.range 4).map f)
+  let state8 : Nat := (stateBytes used + 7) / 8 * 8
+  let half : Int16 := -8
+  let stateData : Int16 := -16
+  let digest : Int16 := -48
+  let mark : Code := .ops (if marked then [.callSyscall 0x52ba5096] else [])
+  -- the word at `r9 + at_ + 8 i` against `r0`
+  let is (at_ i : Nat) : Code := .seq [ld64 r1 r9 (i16 (at_ + 8 * i))] (require ⟨.eq, r0, .reg r1⟩)
+  -- `r9` the second account, then its data; `r8` the instruction's data's length; `r7` which half
+  .seq (.all
+    [ .ops [const r1 (.ofNat input), ld64 r0 r1 0], require ⟨.eq, r0, .imm 2⟩,
+      .ops [ld64 r9 r1 88, addi r9 7, andi r9 (-8), add r9 r1, addi r9 (96 + 10240 + 8), ld8 r0 r9 0], require ⟨.eq, r0, .imm 255⟩,
+      .ops [ld8 r0 r9 2], require ⟨.eq, r0, .imm 1⟩,
+      .ops [ld64 r0 r9 80], require ⟨.eq, r0, .imm (Int32.ofNat (stateBytes used))⟩,
+      .ops [addi r9 88, mov r8 r9, addi r8 (Int32.ofNat (state8 + 10240 + 8)), ld64 r0 r8 0], require ⟨.eq, r0, .imm 1⟩,
+      .ops [ld8 r7 r8 8], require ⟨.lt, r7, .imm 2⟩,
+      four fun i => .seq [ld64 r0 r9 (i16 (8 * i) - 48), ld64 r1 r8 (i16 (9 + 8 * i))] (require ⟨.eq, r0, .reg r1⟩),
+      .ops [st64 fp half r7, st64 fp stateData r9, const r0 (.ofNat statementAt), st64 fp (-64) r0, const r1 (.ofNat input), ld64 r0 r1 88,
+        addi r0 (-64), st64 fp (-56) r0, mov r1 fp, addi r1 (-64), movi r2 1, mov r3 fp, addi r3 (-48)], callHash ]) <|
+  .seq (.unless ⟨.ne, r7, .imm 0⟩ <| .all
+    [ .ops [ld64 r0 r9 0], require ⟨.eq, r0, .imm 0⟩, mark, first,
+      .ops [ld64 r9 fp stateData, movi r0 1, st64 r9 0 r0, const r1 (.ofNat input)],
+      .ops (name.zipIdx.flatMap fun (v, i) => [const r0 v, st64 r9 (i16 (8 + 8 * i)) r0]),
+      four fun i => .ops [ld64 r0 r1 (i16 (16 + 8 * i)), st64 r9 (i16 (40 + 8 * i)) r0, ld64 r0 fp (digest + i16 (8 * i)), st64 r9 (i16 (72 + 8 * i)) r0],
+      .ops [mov r1 r9, addi r1 (Int32.ofNat savedAt), const r2 (.ofNat heap), movi r3 (Int32.ofNat used)], callCopy, mark ]) <|
+  .seq [ld64 r7 fp half] <|
+  .unless ⟨.eq, r7, .imm 0⟩ <| .all
+    [ .ops [ld64 r9 fp stateData, ld64 r0 r9 0], require ⟨.eq, r0, .imm 1⟩,
+      .all (name.zipIdx.map fun (v, i) => .seq [const r0 v] (is 8 i)),
+      .ops [const r2 (.ofNat input)],
+      four fun i => .seq [ld64 r0 r2 (i16 (16 + 8 * i))] (is 40 i),
+      four fun i => .seq [ld64 r0 fp (digest + i16 (8 * i))] (is 72 i),
+      .ops [const r1 (.ofNat heap), mov r2 r9, addi r2 (Int32.ofNat savedAt), movi r3 (Int32.ofNat used)], callCopy, mark, second,
+      .ops [ld64 r9 fp stateData, movi r0 2, st64 r9 0 r0] ]
 
 end SolanaLift.LastProof
