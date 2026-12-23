@@ -1,0 +1,736 @@
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+import PanZk.ZkLean.AgileVerifier
+import PanZk.ZkLean.VaultFloorValues
+
+/-!
+# PanZk.ZkLean.AgileVerifierChain — what admission refuses, what a run of a cell keeps, and the machine
+
+About the statements of `PanZk.ZkLean.AgileVerifier`, none of this exported:
+
+* `alu64_lawful`: the 64-bit unit of the machine (`alu64`: wrapping sum, difference and product, the high
+  word of a product, comparison, the bitwise operations, shifts, a rotation and the carry-less product) is
+  `Lawful`. So a statement proved for every lawful unit is about this one.
+* What has no proof, whatever the kernel is shown: the verifier that accepts nothing (`dead_verifier_refuted`),
+  the one that does not check the assets' equations (`minting_verifier_refuted`), the one whose signature is
+  not over the step (`leaky_auth_refuted`), and an external verifier the identity does not permit
+  (`unpermitted_label_refuted`).
+* `sound_located`: against a round-by-round sound verifier, an accepted transcript gives the property or
+  names the round whose challenge was one of the few bad ones (`bad_few`). `lucky_count` counts: of the
+  `R ^ n` ways to answer `n` queries, each with at most `b` bad answers whatever was answered before, at most
+  `n * b * R ^ (n - 1)` have a bad answer. That is the bound for a prover that restarts as it likes: its
+  queries are the `n`.
+* `genealogy_chain_sound`: a cell's verifier, key and layout may be replaced any number of times, each
+  replacement admitted for the one identity and carried by a checked change of layout. Whatever the chain of
+  replacements, a state opens the root it ends with, reached from the first state by steps within the floor
+  of the identity's ports and by changes of layout that read the same at every port, or a second preimage
+  or a bad challenge is named at the step that used it. What is assumed is the labels of the verifiers in
+  the chain (`LobCost`), and nothing when they have none.
+-/
+
+namespace PanZk.ZkLean.AgileVerifier
+
+set_option autoImplicit false
+set_option maxRecDepth 8192
+
+open PanZk.ZkLean.VkRefinement (add mul)
+open PanZk.ZkLean.VaultFloor (Bits num add_eq mul_eq)
+
+/-! ## Reading the encoded connectives -/
+
+theorem absurd_iff : Absurd ↔ False := ⟨fun h => Nat.succ_ne_zero 0 (Eq.symm h), False.elim⟩
+
+theorem either_iff {a b : Prop} : Either a b ↔ a ∨ b := ⟨fun h => h _ Or.inl Or.inr, fun h _ f g => h.elim f g⟩
+
+theorem lt_iff {a b : Nat} : Lt a b ↔ a < b := by
+  constructor
+  · rintro ⟨d, h⟩
+    rw [add_eq] at h
+    simp only [Nat.succ_eq_add_one] at h
+    omega
+  · intro h
+    refine ⟨b - a - 1, ?_⟩
+    rw [add_eq]
+    simp only [Nat.succ_eq_add_one]
+    omega
+
+theorem le_iff {a b : Nat} : Le a b ↔ a ≤ b := by
+  constructor
+  · rintro ⟨d, h⟩
+    rw [add_eq] at h
+    omega
+  · intro h
+    refine ⟨b - a, ?_⟩
+    rw [add_eq]
+    omega
+
+/-! ## The 64-bit unit -/
+
+/-- The carry-less product of two words, 127 bits. -/
+def clmul (a b : Nat) : Nat := (List.range 64).foldl (fun acc i => if b.testBit i then acc ^^^ (a <<< i) else acc) 0
+
+def op64 (o : Nat) (a b : BitVec 64) : BitVec 64 :=
+  match o with
+  | 0 => a + b
+  | 1 => a - b
+  | 2 => a * b
+  | 3 => BitVec.ofNat 64 (a.toNat * b.toNat / 2 ^ 64)
+  | 4 => if a.toNat < b.toNat then 1#64 else 0#64
+  | 5 => a ^^^ b
+  | 6 => a &&& b
+  | 7 => a ||| b
+  | 8 => a <<< (b.toNat % 64)
+  | 9 => a >>> (b.toNat % 64)
+  | 10 => BitVec.ofNat 64 (clmul a.toNat b.toNat)
+  | 11 => BitVec.ofNat 64 (clmul a.toNat b.toNat / 2 ^ 64)
+  | 12 => a.rotateLeft (b.toNat % 64)
+  | _ => 0#64
+
+/-- **The 64-bit unit of the machine**: operation `o` on the low words of two cells. -/
+def alu64 (o a b : Nat) : Nat := (op64 o (BitVec.ofNat 64 a) (BitVec.ofNat 64 b)).toNat
+
+theorem pow2_eq (n : Nat) : Nat.rec (motive := fun _ => Nat) (Nat.succ Nat.zero) (fun _ r => add r r) n = 2 ^ n := by
+  induction n with
+  | zero => rfl
+  | succ n ih =>
+    show add _ _ = _
+    rw [ih, add_eq, Nat.pow_succ]
+    omega
+
+theorem num_b0 (r : Bits) : num (.b0 r) = num r + num r := by
+  show add _ _ = _
+  rw [add_eq]
+  rfl
+
+theorem num_b1 (r : Bits) : num (.b1 r) = num r + num r + 1 := by
+  show Nat.succ (add _ _) = _
+  rw [add_eq]
+  rfl
+
+theorem two64_eq : two64 = 2 ^ 64 := by
+  have z : num .nil = 0 := rfl
+  unfold two64
+  generalize hk : num (.b0 (.b0 (.b0 (.b0 (.b0 (.b0 (.b1 .nil))))))) = k
+  have h : k = 64 := by
+    rw [← hk]
+    simp only [num_b0, num_b1, z]
+  subst h
+  exact pow2_eq 64
+
+theorem alu64_lt (o a b : Nat) : alu64 o a b < 2 ^ 64 := (op64 o _ _).isLt
+
+/-- **The machine's unit is lawful.** -/
+theorem alu64_lawful : Lawful alu64 := by
+  refine ⟨fun o a b => ?_, fun a b ha hb => ?_, fun a b ha hb hle => ?_, fun a b ha hb => ?_, fun a b ha hb => ?_⟩
+  · rw [lt_iff, two64_eq]
+    exact alu64_lt o a b
+  · rw [lt_iff, two64_eq] at ha hb
+    have e : alu64 Nat.zero a b = (a + b) % 2 ^ 64 := by
+      show (BitVec.ofNat 64 a + BitVec.ofNat 64 b).toNat = _
+      rw [BitVec.toNat_add, BitVec.toNat_ofNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt ha, Nat.mod_eq_of_lt hb]
+    refine ⟨(a + b) / 2 ^ 64, ?_⟩
+    rw [add_eq, mul_eq, add_eq, two64_eq, e]
+    omega
+  · rw [lt_iff, two64_eq] at ha hb
+    rw [le_iff] at hle
+    have e : alu64 (Nat.succ Nat.zero) a b = a - b := by
+      show (BitVec.ofNat 64 a - BitVec.ofNat 64 b).toNat = _
+      rw [BitVec.toNat_sub, BitVec.toNat_ofNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt ha, Nat.mod_eq_of_lt hb]
+      omega
+    rw [add_eq, e]
+    omega
+  · rw [lt_iff, two64_eq] at ha hb
+    have lo : alu64 (Nat.succ (Nat.succ Nat.zero)) a b = a * b % 2 ^ 64 := by
+      show (BitVec.ofNat 64 a * BitVec.ofNat 64 b).toNat = _
+      rw [BitVec.toNat_mul, BitVec.toNat_ofNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt ha, Nat.mod_eq_of_lt hb]
+    have hi : alu64 (Nat.succ (Nat.succ (Nat.succ Nat.zero))) a b = a * b / 2 ^ 64 := by
+      show (BitVec.ofNat 64 ((BitVec.ofNat 64 a).toNat * (BitVec.ofNat 64 b).toNat / 2 ^ 64)).toNat = _
+      rw [BitVec.toNat_ofNat, BitVec.toNat_ofNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt ha, Nat.mod_eq_of_lt hb]
+      exact Nat.mod_eq_of_lt (Nat.div_lt_of_lt_mul (Nat.mul_lt_mul'' ha hb))
+    rw [add_eq, mul_eq, mul_eq, two64_eq, lo, hi]
+    generalize a * b = t
+    omega
+  · rw [lt_iff, two64_eq] at ha hb
+    have e : alu64 (Nat.succ (Nat.succ (Nat.succ (Nat.succ Nat.zero)))) a b = if a < b then 1 else 0 := by
+      show (if (BitVec.ofNat 64 a).toNat < (BitVec.ofNat 64 b).toNat then 1#64 else 0#64).toNat = _
+      rw [BitVec.toNat_ofNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt ha, Nat.mod_eq_of_lt hb]
+      split <;> rfl
+    rw [either_iff, lt_iff, le_iff, e]
+    by_cases h : a < b
+    · exact .inl ⟨by simp [h], h⟩
+    · exact .inr ⟨by simp [h], by omega⟩
+
+/-! ## Identities and implementations, as records -/
+
+/-- A reading of the symbols. -/
+structure Interp where
+  H : Nat → Nat → Nat
+  alu : Nat → Nat → Nat → Nat
+  sg : Nat → Nat → Nat → Nat → Nat
+  ex : Nat → (Nat → Nat → Nat) → Nat
+
+/-- What a cell is, whatever verifies it. -/
+structure Identity where
+  ports : Ports
+  exit : Nat
+  permitted : Nats
+
+/-- What verifies it now. -/
+structure Impl where
+  code : Code
+  vk : Tms
+  rounds : Nat
+  bound : Bits
+  com : Tm
+  view : Tms
+  inv : Fm
+  labels : Lbls
+
+/-- The verifier of a change of layout. -/
+structure Mig where
+  code : Code
+  vk : Tms
+  rounds : Nat
+  bound : Bits
+
+def Admits (id : Identity) (im : Impl) : Prop :=
+  AdmitsVerifier id.ports id.exit id.permitted im.code im.vk im.rounds im.bound im.com im.view im.inv im.labels
+
+def Carries (mg : Mig) (a b : Impl) : Prop :=
+  Migrates mg.code mg.vk mg.rounds mg.bound a.com a.view a.inv b.com b.view b.inv
+
+/-! ## What admission refuses -/
+
+/-- A hash with no two blocks alike, and never zero. -/
+def hashInj (a b : Nat) : Nat := VaultFloorModel.pr a b + 1
+
+theorem hashInj_inj {a b a' b' : Nat} (h : hashInj a b = hashInj a' b') : a = a' ∧ b = b' := by
+  have e : VaultFloorModel.pr a b = VaultFloorModel.pr a' b' := Nat.succ.inj h
+  have := congrArg VaultFloorModel.unpr e
+  rw [VaultFloorModel.unpr_pr, VaultFloorModel.unpr_pr] at this
+  exact ⟨congrArg Prod.fst this, congrArg Prod.snd this⟩
+
+/-- Under a hash with no two blocks alike nothing has a second preimage. -/
+theorem no_clash {H : Nat → Nat → Nat} (alu : Nat → Nat → Nat → Nat) (sg : Nat → Nat → Nat → Nat → Nat)
+    (ex : Nat → (Nat → Nat → Nat) → Nat) (hinj : ∀ a b a' b', H a b = H a' b' → a = a' ∧ b = b') (com : Tm)
+    (s : Nat → Nat) : ¬ Clash H alu sg ex com s := by
+  induction com with
+  | lit b => exact fun h => absurd_iff.1 h
+  | reg r => exact fun h => absurd_iff.1 h
+  | rd t i iht ihi => exact fun h => h False iht ihi
+  | hash a b iha ihb =>
+    exact fun h => h False iha fun h' => h' False ihb fun ⟨_, _, e, n⟩ =>
+      absurd_iff.1 (n (hinj _ _ _ _ e).1 (hinj _ _ _ _ e).2)
+  | add a b iha ihb => exact fun h => h False iha ihb
+  | mul a b iha ihb => exact fun h => h False iha ihb
+  | op o a b iha ihb => exact fun h => h False iha ihb
+  | sig k m r t ihk ihm ihr iht => exact fun h => h False ihk fun h' => h' False ihm fun h'' => h'' False ihr iht
+  | ext k => exact fun h => absurd_iff.1 h
+
+/-- Under a signature check that takes everything, every key's holder has signed. -/
+theorem authd_all (H : Nat → Nat → Nat) (alu : Nat → Nat → Nat → Nat) (ex : Nat → (Nat → Nat → Nat) → Nat) (p : Ports)
+    (exit : Nat) (view : Tms) (d : Nat) (s : Nat → Nat) : Authd H alu (fun _ _ _ _ => 1) ex p exit view d s := by
+  intro i
+  generalize kindAt p i = k
+  rcases k with _ | _ | _ | _ | k
+  · trivial
+  · trivial
+  · cases exit
+    · exact ⟨0, 0, rfl⟩
+    · trivial
+  · cases exit
+    · exact ⟨0, 0, rfl⟩
+    · trivial
+  · trivial
+
+local notation "Z" => Nat.zero
+local notation "one" => Nat.succ Nat.zero
+local notation "three" => Nat.succ (Nat.succ (Nat.succ Nat.zero))
+local notation "n0" => Bits.nil
+local notation "n1" => Bits.b1 Bits.nil
+local notation "n2" => Bits.b0 (Bits.b1 Bits.nil)
+local notation "n3" => Bits.b1 (Bits.b1 Bits.nil)
+local notation "n4" => Bits.b0 (Bits.b0 (Bits.b1 Bits.nil))
+local notation "n5" => Bits.b1 (Bits.b0 (Bits.b1 Bits.nil))
+local notation "n6" => Bits.b0 (Bits.b1 (Bits.b1 Bits.nil))
+local notation "n7" => Bits.b1 (Bits.b1 (Bits.b1 Bits.nil))
+local notation "L(" b ")" => Tm.lit b
+local notation "T(" t ", " i ")" => Tm.rd (Tm.lit t) (Tm.lit i)
+
+/-- Two assets and a guard key. -/
+def walletPorts : Ports := Ports.cons one n0 (Ports.cons one n0 (Ports.cons three n0 Ports.nil))
+
+def chainCom : Tm := Tm.hash T(n0, n0) (Tm.hash T(n0, n1) (Tm.hash T(n0, n2) L(n0)))
+def chainView : Tms := Tms.cons T(n0, n0) (Tms.cons T(n0, n1) (Tms.cons T(n0, n2) Tms.nil))
+
+def stepDigest : Tm :=
+  Tm.hash T(n1, n0) (Tm.hash T(n1, n1) (Tm.hash T(n2, n0) (Tm.hash T(n3, n0) (Tm.hash T(n2, n1) (Tm.hash T(n3, n1)
+    (Tm.hash T(n2, n2) (Tm.hash T(n3, n2) L(n0))))))))
+
+def opensChain : Fm :=
+  Fm.and (Fm.eq (Tm.hash T(n5, n0) (Tm.hash T(n5, n1) (Tm.hash T(n5, n2) L(n0)))) T(n1, n0))
+    (Fm.eq (Tm.hash T(n5, n3) (Tm.hash T(n5, n4) (Tm.hash T(n5, n5) L(n0)))) T(n1, n1))
+
+def assetsFm : Fm :=
+  Fm.and (Fm.eq (Tm.add T(n5, n0) T(n2, n0)) (Tm.add T(n5, n3) T(n3, n0)))
+    (Fm.eq (Tm.add T(n5, n1) T(n2, n1)) (Tm.add T(n5, n4) T(n3, n1)))
+
+/-- The guard's condition, the signature over the message `d`. -/
+def guardOver (d : Tm) : Fm :=
+  Fm.or (Fm.and (Fm.eq T(n3, n0) L(n0)) (Fm.and (Fm.eq T(n3, n1) L(n0)) (Fm.eq T(n5, n5) T(n5, n2))))
+    (Fm.eq (Tm.sig T(n5, n2) d T(n5, n6) T(n5, n7)) L(n1))
+
+/-- **The verifier that accepts nothing is not admitted**, for any identity, key, bound, commitment and view:
+no step out of the state of zeros has a proof. -/
+theorem dead_verifier_refuted (ports : Ports) (exit : Nat) (permitted : Nats) (vk : Tms) (bound : Bits) (com : Tm)
+    (view : Tms) :
+    ¬ AdmitsVerifier ports exit permitted (Code.assert (Fm.eq L(n1) L(n0))) vk Z bound com view Fm.tt Lbls.nil := by
+  rintro ⟨_, h⟩
+  obtain ⟨_, fe⟩ := h hashInj alu64 (fun _ _ _ _ => 1) (fun _ _ => 0) alu64_lawful trivial
+  obtain ⟨inn, out, post, _, w⟩ := fe zeros trivial
+  obtain ⟨m, hm⟩ := w (authd_all _ _ _ _ _ _ _ _)
+  have : (1 : Nat) = 0 := hm
+  omega
+
+/-- **The verifier that does not check the assets' equations is not admitted**: it accepts a step in which
+an asset appears from nothing. -/
+theorem minting_verifier_refuted :
+    ¬ AdmitsVerifier walletPorts Z Nats.nil (Code.assert (Fm.and opensChain (guardOver stepDigest))) Tms.nil Z n0
+      chainCom chainView Fm.tt Lbls.nil := by
+  rintro ⟨_, h⟩
+  obtain ⟨cage, _⟩ := h hashInj alu64 (fun _ _ _ _ => 0) (fun _ _ => 0) alu64_lawful trivial
+  have := cage zeros (hashInj 5 (hashInj 0 (hashInj 0 0))) zeros zeros trivial
+    (push 0 (push 0 (push 0 (push 5 zeros)))) ⟨⟨rfl, rfl⟩, fun _ f _ => f ⟨rfl, rfl, rfl⟩⟩
+  rcases either_iff.1 this with ⟨s', hpost, hfloor, _⟩ | c
+  · have f0 : (0 : Nat) = s' 0 := hfloor 0
+    have f5 : (5 : Nat) = s' 0 := (hashInj_inj hpost).1
+    omega
+  · exact no_clash _ _ _ (fun _ _ _ _ => hashInj_inj) _ _ c
+
+/-- A signature check that takes any signature of the message zero and nothing else. -/
+def sgZero (_ d _ _ : Nat) : Nat := if d = 0 then 1 else 0
+
+theorem sgZero_ne {k d r t : Nat} (h : d ≠ 0) : sgZero k d r t ≠ 1 := by simp [sgZero, h]
+
+/-- **The verifier whose signature is not over the step is not admitted**: a signature seen once lets every
+asset out in a step its holder never signed. -/
+theorem leaky_auth_refuted :
+    ¬ AdmitsVerifier walletPorts Z Nats.nil (Code.assert (Fm.and opensChain (Fm.and assetsFm (guardOver L(n0))))) Tms.nil Z
+      n0 chainCom chainView Fm.tt Lbls.nil := by
+  rintro ⟨_, h⟩
+  obtain ⟨cage, _⟩ := h hashInj alu64 sgZero (fun _ _ => 0) alu64_lawful trivial
+  have := cage (push 5 zeros) (hashInj 0 (hashInj 0 (hashInj 0 0))) zeros (push 5 zeros) trivial
+    (push 5 zeros) ⟨⟨rfl, rfl⟩, ⟨rfl, rfl⟩, fun _ _ g => g rfl⟩
+  rcases either_iff.1 this with ⟨s', _, hfloor, _⟩ | c
+  · rcases either_iff.1 (hfloor 2) with ⟨no, _⟩ | ⟨r, t, hs⟩
+    · have : (5 : Nat) = 0 := no 0 rfl
+      omega
+    · exact sgZero_ne (Nat.succ_ne_zero _) hs
+  · exact no_clash _ _ _ (fun _ _ _ _ => hashInj_inj) _ _ c
+
+/-- **A label the identity does not permit refuses the statement**, whatever the label is of. -/
+theorem unpermitted_label_refuted (ports : Ports) (exit : Nat) (code : Code) (vk : Tms) (rounds : Nat) (bound : Bits)
+    (com : Tm) (view : Tms) (inv : Fm) (k : Nat) (spec : Code) (rest : Lbls) :
+    ¬ AdmitsVerifier ports exit Nats.nil code vk rounds bound com view inv (Lbls.cons k spec rest) :=
+  fun h => absurd_iff.1 (h.1 k fun _ f _ => f rfl)
+
+/-! ## Round by round, located -/
+
+/-- The tapes after `n` rounds of the messages `msgs 0, msgs 1, …` and the challenges `chals 0, chals 1, …`. -/
+def played : Nat → (Nat → Nat → Nat) → (Nat → Nat) → (Nat → Nat → Nat) → (Nat → Nat) → (Nat → Nat → Nat) × (Nat → Nat)
+  | 0, ms, cs, _, _ => (ms, cs)
+  | n + 1, ms, cs, msgs, chals =>
+    played n (pushT (msgs 0) ms) (push (chals 0) cs) (fun k => msgs (k + 1)) (fun k => chals (k + 1))
+
+section Located
+
+variable (acc : (Nat → Nat → Nat) → (Nat → Nat) → Prop) (b : Nat) (P : Prop)
+
+/-- Some round's challenge was one after which soundness is lost. -/
+def Lucky : Nat → (Nat → Nat → Nat) → (Nat → Nat) → (Nat → Nat → Nat) → (Nat → Nat) → Prop
+  | 0, _, _, _, _ => False
+  | n + 1, ms, cs, msgs, chals =>
+    ¬ Sound acc b P n (pushT (msgs 0) ms) (push (chals 0) cs) ∨
+      Lucky n (pushT (msgs 0) ms) (push (chals 0) cs) (fun k => msgs (k + 1)) (fun k => chals (k + 1))
+
+/-- **An accepted transcript gives the property or names its bad challenge.** -/
+theorem sound_located : ∀ (n : Nat) (ms : Nat → Nat → Nat) (cs : Nat → Nat) (msgs : Nat → Nat → Nat) (chals : Nat → Nat),
+    Sound acc b P n ms cs →
+    acc (pushT (msgs n) (played n ms cs msgs chals).1) (played n ms cs msgs chals).2 →
+    P ∨ Lucky acc b P n ms cs msgs chals
+  | 0, _, _, msgs, _, h, ha => Or.inl (h (msgs 0) ha)
+  | n + 1, ms, cs, msgs, chals, _, ha => by
+    by_cases hs : Sound acc b P n (pushT (msgs 0) ms) (push (chals 0) cs)
+    · rcases sound_located n _ _ (fun k => msgs (k + 1)) (fun k => chals (k + 1)) hs ha with p | l
+      · exact Or.inl p
+      · exact Or.inr (Or.inr l)
+    · exact Or.inr (Or.inl hs)
+
+theorem getD_mem : ∀ (l : List Nat) (i : Nat), i < l.length → l.getD i 0 ∈ l
+  | [], _, h => absurd h (Nat.not_lt_zero _)
+  | _ :: _, 0, _ => by simp
+  | _ :: t, i + 1, h => by
+    rw [List.getD_cons_succ]
+    exact List.mem_cons_of_mem _ (getD_mem t i (Nat.lt_of_succ_lt_succ h))
+
+theorem nodup_getD : ∀ (l : List Nat), l.Nodup → ∀ i j, i < j → j < l.length → l.getD i 0 ≠ l.getD j 0
+  | [], _, _, _, _, h => absurd h (Nat.not_lt_zero _)
+  | a :: t, hn, i, j, hij, hj => by
+    obtain ⟨hna, hnt⟩ := List.nodup_cons.1 hn
+    cases j with
+    | zero => exact absurd hij (Nat.not_lt_zero _)
+    | succ j =>
+      cases i with
+      | zero =>
+        rw [List.getD_cons_zero, List.getD_cons_succ]
+        intro e
+        exact hna (e ▸ getD_mem t j (Nat.lt_of_succ_lt_succ hj))
+      | succ i =>
+        rw [List.getD_cons_succ, List.getD_cons_succ]
+        exact nodup_getD t hnt i j (Nat.lt_of_succ_lt_succ hij) (Nat.lt_of_succ_lt_succ hj)
+
+/-- **Few challenges are bad.** After any message of a round of a sound state, the different challenges that
+lose soundness are at most `b`. -/
+theorem bad_few (n : Nat) (ms : Nat → Nat → Nat) (cs : Nat → Nat) (h : Sound acc b P (n + 1) ms cs) (m : Nat → Nat)
+    (l : List Nat) (hn : l.Nodup) (hbad : ∀ c ∈ l, ¬ Sound acc b P n (pushT m ms) (push c cs)) : l.length ≤ b := by
+  refine Nat.le_of_not_lt fun hlt => ?_
+  have hd : Distinct (fun i => l.getD i 0) b := by
+    intro i d r hadd heq
+    rw [add_eq, add_eq] at hadd
+    rw [add_eq] at heq
+    simp only [Nat.succ_eq_add_one] at hadd heq
+    exact absurd heq (nodup_getD l hn i (i + (d + 1)) (by omega) (by omega))
+  obtain ⟨i, r, hir, hs⟩ := h m (fun i => l.getD i 0) hd
+  rw [add_eq] at hir
+  exact hbad _ (getD_mem l i (by omega)) hs
+
+end Located
+
+/-! ## Counting the bad answers -/
+
+/-- All ways to answer `n` queries from `R` answers. -/
+def answers (R : Nat) : Nat → List (List Nat)
+  | 0 => [[]]
+  | n + 1 => (List.range R).flatMap fun c => (answers R n).map (c :: ·)
+
+/-- Some answer of the sequence is bad, given the answers before it. -/
+def anyBad (bad : List Nat → Nat → Bool) : List Nat → List Nat → Bool
+  | _, [] => false
+  | pre, c :: v => bad pre c || anyBad bad (pre ++ [c]) v
+
+theorem answers_length (R : Nat) : ∀ n, (answers R n).length = R ^ n
+  | 0 => rfl
+  | n + 1 => by
+    have : ∀ l : List Nat, (l.flatMap fun c => (answers R n).map (c :: ·)).length = l.length * R ^ n := by
+      intro l
+      induction l with
+      | nil => simp
+      | cons a t ih => rw [List.flatMap_cons, List.length_append, ih, List.length_map, answers_length R n,
+          List.length_cons, Nat.succ_mul]; omega
+    rw [answers, this, List.length_range, Nat.pow_succ, Nat.mul_comm]
+
+theorem ite_pos' {c : Prop} [Decidable c] {x y : Nat} (h : c) : (if c then x else y) = x := by simp [h]
+
+theorem ite_neg' {c : Prop} [Decidable c] {x y : Nat} (h : ¬ c) : (if c then x else y) = y := by simp [h]
+
+/-- A sum over a list is at most the bound of its bad members and the bound of all. -/
+theorem sum_split (g : Nat → Nat) (p : Nat → Bool) (A B : Nat) (hg : ∀ c, g c ≤ if p c then A else B) :
+    ∀ l : List Nat, (l.map g).sum ≤ (l.filter p).length * A + l.length * B
+  | [] => by simp
+  | a :: t => by
+    have ih := sum_split g p A B hg t
+    have ha := hg a
+    rw [List.map_cons, List.sum_cons, List.length_cons, Nat.succ_mul]
+    by_cases hp : p a = true
+    · rw [List.filter_cons_of_pos hp, List.length_cons, Nat.succ_mul]
+      rw [ite_pos' hp] at ha
+      omega
+    · rw [List.filter_cons_of_neg hp]
+      rw [ite_neg' hp] at ha
+      omega
+
+theorem length_flatMap_sum {α : Type} (f : Nat → List α) : ∀ l : List Nat, (l.flatMap f).length = (l.map fun c => (f c).length).sum
+  | [] => rfl
+  | a :: t => by rw [List.flatMap_cons, List.length_append, List.map_cons, List.sum_cons, length_flatMap_sum f t]
+
+theorem filter_flatMap' {α : Type} (p : α → Bool) (f : Nat → List α) :
+    ∀ l : List Nat, (l.flatMap f).filter p = l.flatMap fun c => (f c).filter p
+  | [] => rfl
+  | a :: t => by rw [List.flatMap_cons, List.filter_append, List.flatMap_cons, filter_flatMap' p f t]
+
+theorem filter_map_cons (q : List Nat → Bool) (c : Nat) :
+    ∀ l : List (List Nat), ((l.map (c :: ·)).filter q).length = (l.filter fun v => q (c :: v)).length
+  | [] => rfl
+  | v :: t => by
+    have ih := filter_map_cons q c t
+    rw [List.map_cons]
+    by_cases h : q (c :: v) = true
+    · rw [List.filter_cons_of_pos h, List.filter_cons_of_pos (p := fun v => q (c :: v)) h, List.length_cons,
+        List.length_cons, ih]
+    · rw [List.filter_cons_of_neg h, List.filter_cons_of_neg (p := fun v => q (c :: v)) h, ih]
+
+theorem filter_length_le {α : Type} (p : α → Bool) : ∀ l : List α, (l.filter p).length ≤ l.length
+  | [] => Nat.le_refl _
+  | a :: t => by
+    have ih := filter_length_le p t
+    by_cases h : p a = true
+    · rw [List.filter_cons_of_pos h, List.length_cons, List.length_cons]; omega
+    · rw [List.filter_cons_of_neg h, List.length_cons]; omega
+
+/-- **Of the `R ^ n` ways to answer `n` queries, at most `n * b * R ^ (n - 1)` have a bad answer**, when each
+query has at most `b` bad answers whatever was answered before. The queries may be a prover's restarts: this
+is the bound under state restoration, `n * b / R` of all the oracles. -/
+theorem lucky_count (R b : Nat) : ∀ (n : Nat) (bad : List Nat → Nat → Bool) (pre : List Nat),
+    (∀ pre, ((List.range R).filter (bad pre)).length ≤ b) →
+    ((answers R n).filter (anyBad bad pre)).length ≤ n * b * R ^ (n - 1)
+  | 0, _, _, _ => by simp [answers, anyBad]
+  | n + 1, bad, pre, hb => by
+    have each : ∀ c, (((answers R n).map (c :: ·)).filter (anyBad bad pre)).length ≤
+        if bad pre c then R ^ n else n * b * R ^ (n - 1) := by
+      intro c
+      rw [filter_map_cons]
+      by_cases hc : bad pre c = true
+      · rw [ite_pos' hc]
+        exact Nat.le_trans (filter_length_le _ _) (Nat.le_of_eq (answers_length R n))
+      · rw [ite_neg' hc]
+        have e : (fun v => anyBad bad pre (c :: v)) = anyBad bad (pre ++ [c]) := by
+          funext v
+          show (bad pre c || anyBad bad (pre ++ [c]) v) = _
+          rw [Bool.eq_false_iff.2 hc, Bool.false_or]
+        rw [e]
+        exact lucky_count R b n bad (pre ++ [c]) hb
+    have total := sum_split (fun c => (((answers R n).map (c :: ·)).filter (anyBad bad pre)).length) (bad pre) (R ^ n)
+      (n * b * R ^ (n - 1)) each (List.range R)
+    rw [answers, filter_flatMap', length_flatMap_sum]
+    refine Nat.le_trans total ?_
+    rw [List.length_range, Nat.add_sub_cancel]
+    have h1 : ((List.range R).filter (bad pre)).length * R ^ n ≤ b * R ^ n := Nat.mul_le_mul_right _ (hb pre)
+    have h2 : R * (n * b * R ^ (n - 1)) ≤ n * b * R ^ n := by
+      cases n with
+      | zero => simp
+      | succ k =>
+        rw [Nat.add_sub_cancel, Nat.pow_succ]
+        rw [show R * ((k + 1) * b * R ^ k) = (k + 1) * b * (R ^ k * R) from by
+          rw [Nat.mul_comm R, Nat.mul_assoc]]
+        exact Nat.le_refl _
+    rw [Nat.succ_mul, Nat.add_mul]
+    omega
+
+/-! ## A cell through any number of replacements -/
+
+/-- What happens to a cell. -/
+inductive Event where
+  /-- A step: the new root, what came in and went out, and the transcript the verifier accepted. -/
+  | step (post : Nat) (inn out : Nat → Nat) (msgs : Nat → Nat → Nat) (chals : Nat → Nat)
+  /-- A replacement of the verifier: the new one, the verifier of the change of layout, the new root and
+  the transcript that verifier accepted. -/
+  | upgrade (new : Impl) (mg : Mig) (post : Nat) (msgs : Nat → Nat → Nat) (chals : Nat → Nat)
+
+/-- A cell as a chain holds it. -/
+structure Cell where
+  impl : Impl
+  root : Nat
+
+section Chain
+
+variable (I : Interp)
+
+/-- The key of a verifier, as its tape. -/
+noncomputable def vkOf (vk : Tms) : Nat → Nat := look I.H I.alu I.sg I.ex vk zeros
+
+def accOf (code : Code) (vk : Tms) (hd inn out : Nat → Nat) : (Nat → Nat → Nat) → (Nat → Nat) → Prop :=
+  fun ms cs => Acc I.H I.alu I.sg I.ex code (vkOf I vk) hd inn out ms cs
+
+/-- The verifier accepted this transcript of its `rounds` rounds. -/
+def Took (code : Code) (vk : Tms) (rounds : Nat) (hd inn out : Nat → Nat) (msgs : Nat → Nat → Nat) (chals : Nat → Nat) :
+    Prop :=
+  accOf I code vk hd inn out (pushT (msgs rounds) (played rounds noMsgs zeros msgs chals).1)
+    (played rounds noMsgs zeros msgs chals).2
+
+/-- **The chain's rule.** A step is taken when the verifier in force accepts a transcript from the root held
+to the new one. A replacement is taken when the new implementation is admitted for the identity, the change
+of layout to it is one that carries, and its verifier accepts a transcript from the root held to the new
+one. Nobody's key is asked. -/
+inductive Run (id : Identity) (start : Cell) : List Event → Cell → Prop where
+  | nil : Run id start [] start
+  | step {es : List Event} {c : Cell} {post : Nat} {inn out : Nat → Nat} {msgs : Nat → Nat → Nat} {chals : Nat → Nat} :
+      Run id start es c → Took I c.impl.code c.impl.vk c.impl.rounds (pair c.root post) inn out msgs chals →
+      Run id start (es ++ [.step post inn out msgs chals]) ⟨c.impl, post⟩
+  | upgrade {es : List Event} {c : Cell} {new : Impl} {mg : Mig} {post : Nat} {msgs : Nat → Nat → Nat} {chals : Nat → Nat} :
+      Run id start es c → Admits id new → Carries mg c.impl new →
+      Took I mg.code mg.vk mg.rounds (pair c.root post) zeros zeros msgs chals →
+      Run id start (es ++ [.upgrade new mg post msgs chals]) ⟨new, post⟩
+
+/-- **What the identity says of a history**, with no verifier, key or root in it: each step is within the
+floor of the ports, read through the layout of the moment, and each replacement reads the same at every
+port. -/
+inductive Tracks (id : Identity) (g : Impl) (s₀ : Nat → Nat) : List Event → Impl → (Nat → Nat) → Prop where
+  | nil : Tracks id g s₀ [] g s₀
+  | step {es : List Event} {im : Impl} {s s' : Nat → Nat} {post : Nat} {inn out : Nat → Nat} {msgs : Nat → Nat → Nat}
+      {chals : Nat → Nat} : Tracks id g s₀ es im s →
+      Floor I.H I.alu I.sg I.ex id.ports im.view
+        (dig I.H id.ports (root I.H I.alu I.sg I.ex im.com s) post inn out) s s' inn out →
+      Tracks id g s₀ (es ++ [.step post inn out msgs chals]) im s'
+  | upgrade {es : List Event} {im new : Impl} {mg : Mig} {s s' : Nat → Nat} {post : Nat} {msgs : Nat → Nat → Nat}
+      {chals : Nat → Nat} : Tracks id g s₀ es im s →
+      (∀ i, look I.H I.alu I.sg I.ex im.view s i = look I.H I.alu I.sg I.ex new.view s' i) →
+      Tracks id g s₀ (es ++ [.upgrade new mg post msgs chals]) new s'
+
+/-- What a step's verifier is sound for. -/
+def stepGoal (id : Identity) (im : Impl) (s : Nat → Nat) (post : Nat) (inn out : Nat → Nat) : Prop :=
+  Either (Kept I.H I.alu I.sg I.ex id.ports im.com im.view im.inv s post inn out) (Clash I.H I.alu I.sg I.ex im.com s)
+
+/-- What the verifier of a change of layout is sound for. -/
+def moveGoal (im new : Impl) (s : Nat → Nat) (post : Nat) : Prop :=
+  Either (Carried I.H I.alu I.sg I.ex im.view new.com new.view new.inv s post) (Clash I.H I.alu I.sg I.ex im.com s)
+
+/-- **What excuses a run**, named where it happened: a second preimage of a block that the commitment of a
+state on the history hashed, or a challenge of an accepted transcript that was one of the few bad ones. -/
+inductive Excused (id : Identity) (g : Impl) (s₀ : Nat → Nat) : List Event → Prop where
+  | clash {es : List Event} {im : Impl} {s : Nat → Nat} : Tracks I id g s₀ es im s →
+      Clash I.H I.alu I.sg I.ex im.com s → Excused id g s₀ es
+  | luckyStep {es : List Event} {im : Impl} {s : Nat → Nat} {post : Nat} {inn out : Nat → Nat} {msgs : Nat → Nat → Nat}
+      {chals : Nat → Nat} : Tracks I id g s₀ es im s →
+      Lucky (accOf I im.code im.vk (pair (root I.H I.alu I.sg I.ex im.com s) post) inn out) (num im.bound)
+        (stepGoal I id im s post inn out) im.rounds noMsgs zeros msgs chals →
+      Excused id g s₀ (es ++ [.step post inn out msgs chals])
+  | luckyUpgrade {es : List Event} {im new : Impl} {mg : Mig} {s : Nat → Nat} {post : Nat} {msgs : Nat → Nat → Nat}
+      {chals : Nat → Nat} : Tracks I id g s₀ es im s →
+      Lucky (accOf I mg.code mg.vk (pair (root I.H I.alu I.sg I.ex im.com s) post) zeros zeros) (num mg.bound)
+        (moveGoal I im new s post) mg.rounds noMsgs zeros msgs chals →
+      Excused id g s₀ (es ++ [.upgrade new mg post msgs chals])
+  | later {es : List Event} (e : Event) : Excused id g s₀ es → Excused id g s₀ (es ++ [e])
+
+/-- **What a run assumes**: the labels of its first verifier and of every verifier it takes. With no label
+anywhere this is `True` twice. -/
+def LobCost (g : Impl) (es : List Event) : Prop :=
+  Holds I.H I.alu I.sg I.ex (vkOf I g.vk) g.labels ∧
+    ∀ new mg post msgs chals, Event.upgrade new mg post msgs chals ∈ es →
+      Holds I.H I.alu I.sg I.ex (vkOf I new.vk) new.labels
+
+variable {I}
+
+/-- The verifier in force is admitted, and its labels are among those assumed. -/
+theorem run_admits {id : Identity} {g : Impl} {r₀ : Nat} (hg : Admits id g) {es : List Event} {c : Cell}
+    (run : Run I id ⟨g, r₀⟩ es c) (cost : LobCost I g es) :
+    Admits id c.impl ∧ Holds I.H I.alu I.sg I.ex (vkOf I c.impl.vk) c.impl.labels := by
+  induction run with
+  | nil => exact ⟨hg, cost.1⟩
+  | step _ _ ih => exact ih ⟨cost.1, fun n m p ms cs h => cost.2 n m p ms cs (List.mem_append_left _ h)⟩
+  | upgrade _ ha _ _ _ => exact ⟨ha, cost.2 _ _ _ _ _ (List.mem_append_right _ (List.mem_singleton.2 rfl))⟩
+
+/-- **Every chain of replacements keeps the identity.** From a first verifier admitted for the identity and a
+first state with its invariant: after any run, the verifier in force is admitted for the same identity, and
+a state with its invariant opens the root held and is reached from the first state by the history the
+identity allows; or the run is excused, at a named place. What is assumed is the labels (`LobCost`). -/
+theorem genealogy_chain_sound (hl : Lawful I.alu) {id : Identity} {g : Impl} {s₀ : Nat → Nat} (hg : Admits id g)
+    (h₀ : holds I.H I.alu I.sg I.ex g.inv s₀) {es : List Event} {c : Cell}
+    (run : Run I id ⟨g, root I.H I.alu I.sg I.ex g.com s₀⟩ es c) (cost : LobCost I g es) :
+    Admits id c.impl ∧
+      ((∃ s, c.root = root I.H I.alu I.sg I.ex c.impl.com s ∧ holds I.H I.alu I.sg I.ex c.impl.inv s ∧
+          Tracks I id g s₀ es c.impl s) ∨
+        Excused I id g s₀ es) := by
+  refine ⟨(run_admits hg run cost).1, ?_⟩
+  induction run with
+  | nil => exact Or.inl ⟨s₀, rfl, h₀, .nil⟩
+  | @step es c post inn out msgs chals run' took ih =>
+    have cost' : LobCost I g es := ⟨cost.1, fun n m p ms cs h => cost.2 n m p ms cs (List.mem_append_left _ h)⟩
+    obtain ⟨⟨_, adm⟩, lbl⟩ := run_admits hg run' cost'
+    rcases ih cost' with ⟨s, hr, hi, tr⟩ | ex
+    · obtain ⟨cage, _⟩ := adm I.H I.alu I.sg I.ex hl lbl
+      have snd := cage s post inn out hi
+      rw [hr] at took
+      rcases sound_located _ _ _ _ _ _ msgs chals snd took with p | l
+      · rcases either_iff.1 p with ⟨s', hp, hf, hi'⟩ | cl
+        · exact Or.inl ⟨s', hp, hi', .step tr hf⟩
+        · exact Or.inr (.later _ (.clash tr cl))
+      · exact Or.inr (.luckyStep tr l)
+    · exact Or.inr (.later _ ex)
+  | @upgrade es c new mg post msgs chals run' ha hc took ih =>
+    have cost' : LobCost I g es := ⟨cost.1, fun n m p ms cs h => cost.2 n m p ms cs (List.mem_append_left _ h)⟩
+    rcases ih cost' with ⟨s, hr, hi, tr⟩ | ex
+    · have snd := (hc I.H I.alu I.sg I.ex hl s hi).1 post
+      rw [hr] at took
+      rcases sound_located _ _ _ _ _ _ msgs chals snd took with p | l
+      · rcases either_iff.1 p with ⟨s', hp, hsame, hi'⟩ | cl
+        · exact Or.inl ⟨s', hp, hi', .upgrade tr hsame⟩
+        · exact Or.inr (.later _ (.clash tr cl))
+      · exact Or.inr (.luckyUpgrade tr l)
+    · exact Or.inr (.later _ ex)
+
+/-! ### The way out, as the chain takes it -/
+
+/-- A prover that wins has a transcript for every sequence of challenges. -/
+theorem wins_played (acc : (Nat → Nat → Nat) → (Nat → Nat) → Prop) :
+    ∀ (n : Nat) (ms : Nat → Nat → Nat) (cs : Nat → Nat) (chals : Nat → Nat), Wins acc n ms cs →
+      ∃ msgs : Nat → Nat → Nat, acc (pushT (msgs n) (played n ms cs msgs chals).1) (played n ms cs msgs chals).2
+  | 0, _, _, _, ⟨m, h⟩ => ⟨fun _ => m, h⟩
+  | n + 1, ms, cs, chals, ⟨m, h⟩ => by
+    obtain ⟨msgs, hm⟩ := wins_played acc n (pushT m ms) (push (chals 0) cs) (fun k => chals (k + 1)) (h (chals 0))
+    exact ⟨fun k => Nat.rec m (fun j _ => msgs j) k, hm⟩
+
+/-- **Nobody can keep a cell's holders in.** Whatever verifier is in force, from the state its root opens to
+there is a step in which everything leaves that the chain takes, whatever the challenges, once the holders
+it asks have signed it. -/
+theorem way_out (hl : Lawful I.alu) {id : Identity} {im : Impl} (adm : Admits id im)
+    (lbl : Holds I.H I.alu I.sg I.ex (vkOf I im.vk) im.labels) (s : Nat → Nat) (hi : holds I.H I.alu I.sg I.ex im.inv s) :
+    ∃ (inn out : Nat → Nat) (post : Nat), Leaves I.H I.alu I.sg I.ex id.ports id.exit im.view s inn out ∧
+      (Authd I.H I.alu I.sg I.ex id.ports id.exit im.view
+          (dig I.H id.ports (root I.H I.alu I.sg I.ex im.com s) post inn out) s →
+        ∀ chals : Nat → Nat, ∃ msgs : Nat → Nat → Nat,
+          Took I im.code im.vk im.rounds (pair (root I.H I.alu I.sg I.ex im.com s) post) inn out msgs chals) := by
+  obtain ⟨_, fe⟩ := adm.2 I.H I.alu I.sg I.ex hl lbl
+  obtain ⟨inn, out, post, lv, w⟩ := fe s hi
+  exact ⟨inn, out, post, lv, fun au chals => wins_played _ _ _ _ chals (w au)⟩
+
+/-! ### What an asset port holds through all of it -/
+
+/-- What came in at port `i` over a history, and what went out. -/
+def inflow (i : Nat) : List Event → Nat
+  | [] => 0
+  | .step _ inn _ _ _ :: es => inn i + inflow i es
+  | .upgrade _ _ _ _ _ :: es => inflow i es
+
+def outflow (i : Nat) : List Event → Nat
+  | [] => 0
+  | .step _ _ out _ _ :: es => out i + outflow i es
+  | .upgrade _ _ _ _ _ :: es => outflow i es
+
+theorem inflow_append (i : Nat) : ∀ es es' : List Event, inflow i (es ++ es') = inflow i es + inflow i es'
+  | [], _ => by simp [inflow]
+  | .step _ _ _ _ _ :: es, es' => by simp [inflow, inflow_append i es es', Nat.add_assoc]
+  | .upgrade _ _ _ _ _ :: es, es' => by simp [inflow, inflow_append i es es']
+
+theorem outflow_append (i : Nat) : ∀ es es' : List Event, outflow i (es ++ es') = outflow i es + outflow i es'
+  | [], _ => by simp [outflow]
+  | .step _ _ _ _ _ :: es, es' => by simp [outflow, outflow_append i es es', Nat.add_assoc]
+  | .upgrade _ _ _ _ _ :: es, es' => by simp [outflow, outflow_append i es es']
+
+/-- **An asset is conserved whatever verifies the cell and however its state is written**: over any history
+the identity allows, what an asset port held at first and everything that came in is what it holds now and
+everything that went out. -/
+theorem asset_conserved {id : Identity} {g : Impl} {s₀ : Nat → Nat} {es : List Event} {im : Impl} {s : Nat → Nat}
+    (tr : Tracks I id g s₀ es im s) (i : Nat) (hk : kindAt id.ports i = 1) :
+    look I.H I.alu I.sg I.ex g.view s₀ i + inflow i es = look I.H I.alu I.sg I.ex im.view s i + outflow i es := by
+  induction tr with
+  | nil => rfl
+  | @step es im s s' post inn out msgs chals _ hf ih =>
+    have e : add (look I.H I.alu I.sg I.ex im.view s i) (inn i) = add (look I.H I.alu I.sg I.ex im.view s' i) (out i) := by
+      have := hf i
+      rw [hk] at this
+      exact this
+    rw [add_eq, add_eq] at e
+    rw [inflow_append, outflow_append]
+    simp only [inflow, outflow, Nat.add_zero]
+    omega
+  | @upgrade es im new mg s s' post msgs chals _ hsame ih =>
+    rw [inflow_append, outflow_append, ← hsame i]
+    simp only [inflow, outflow, Nat.add_zero]
+    exact ih
+
+end Chain
+
+#assert_std_axioms alu64_lawful no_clash dead_verifier_refuted minting_verifier_refuted leaky_auth_refuted
+  unpermitted_label_refuted sound_located bad_few lucky_count run_admits genealogy_chain_sound wins_played way_out
+  asset_conserved
+
+end PanZk.ZkLean.AgileVerifier

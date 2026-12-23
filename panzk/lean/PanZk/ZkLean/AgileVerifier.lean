@@ -1033,6 +1033,14 @@ theorem migrate_b_a : Migrates toChainCode Tms.nil Z n0 comB viewB Fm.tt comA vi
       (Exists.intro (H (s one) (H (s two) (H (s Z) Z)))
         (Exists.intro (push (s one) (push (s two) (push (s Z) zeros))) (And.intro rfl rfl)))
 
+/-- **A verifier is replaced without a change of layout by the check that the root stays.** -/
+theorem migrate_same (com : Tm) (view : Tms) (inv : Fm) :
+    Migrates (Code.assert (Fm.eq T(n1, n0) T(n1, n1))) Tms.nil Z n0 com view inv com view inv :=
+  fun H alu sg ex _ s hi =>
+    And.intro
+      (fun _ _ h => inl (Exists.intro s (And.intro (eqS h) (And.intro (fun _ => rfl) hi))))
+      (Exists.intro (root H alu sg ex com s) (Exists.intro zeros rfl))
+
 /-! ### The verifier nobody satisfies -/
 
 /-- It is caged: the statement without the way out holds of it. -/
@@ -1045,6 +1053,6 @@ end Proofs
 
 #assert_std_axioms Proofs.direct_admitted Proofs.tree_admitted Proofs.fold_refines Proofs.admits_of_refines
   Proofs.fold_admitted Proofs.attested_admits Proofs.attested_admitted Proofs.migrate_a_b Proofs.migrate_b_a
-  Proofs.dead_caged
+  Proofs.migrate_same Proofs.dead_caged
 
 end PanZk.ZkLean.AgileVerifier
