@@ -470,7 +470,6 @@ ssq-crossing	path:dsig-v2/crates/crossing-counter-sbf	test:on_solana	-	tokens:: 
 ssq-crossing	dsig-solana-wire	lib	std	crossing::	light	-	-
 fission-venues	panzk-zkvm	lib	-	solana_squared::fission_clmm:: solana_squared::fission_lob::	light	-	-
 fission-venues	panzk-zkvm	test:solana_squared_venues	-	shielded_notes_trade a_quote_is_of	light	-	-
-core-vault	path:dsig-v2/crates/dsig-lastproof	test:core_vault	-	a_vaults_life	light	-	--nocapture
 last-proof	path:dsig-v2/crates/dsig-lastproof	test:on_solana	-	a_circuit_ tables_that rows_that rows_not_opened a_check_in a_statement_or a_changed_proof a_state_that a_state_account	light	-	--nocapture
 last-proof-rows	path:dsig-v2/crates/dsig-lastproof	test:hashing_rows	-	the_rows_are a_changed_cell	light	-	--nocapture
 last-proof-rows	path:dsig-v2/crates/dsig-lastproof	test:hashing_check	-	the_form_is the_rounds_ the_reads_weight	heavy	-	--nocapture

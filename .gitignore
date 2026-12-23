@@ -190,7 +190,6 @@ dreggference/web/public/*.wasm
 /dsig-v2/crates/dsig-lastproof/artifacts/hashed-marked-10.so
 /dsig-v2/crates/dsig-lastproof/artifacts/lanes-10.so
 /dsig-v2/crates/dsig-lastproof/artifacts/lanes-marked-10.so
-/dsig-v2/crates/dsig-lastproof/artifacts/core-vault.so
 /solana-lift/artifacts/solana_partial_token_conservation.wprg
 /solana-lift/artifacts/spl_token_transfer.chain
 /solana-lift/artifacts/spl_token_transfer_checked.chain

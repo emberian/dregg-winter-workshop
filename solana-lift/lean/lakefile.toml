@@ -107,12 +107,6 @@ root = "SolanaCpiJoin"
 name = "solana-lift-last-proof"
 root = "SolanaLiftLastProof"
 
-# The core vault (SolanaLift.Vault.Core): deposits, settlement on a checked last proof, exits and the end of a
-# vault, as sBPF written and proved in Lean: `solana-lift-vault OUT.so`.
-[[lean_exe]]
-name = "solana-lift-vault"
-root = "SolanaLiftVault"
-
 # The program of SolanaLift.Asm.Tower (products of GF(2^192) as sBPF written in Lean, proved in
 # SolanaLift.Asm.Machine), with its tables, written once the tables pass SolanaLift.Asm.Tower.tablesCheck
 # and the bytes read back as the program: `solana-lift-tower OUT.so`.
