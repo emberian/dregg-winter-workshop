@@ -1,7 +1,7 @@
 //! Post-quantum stateful capability and risk envelopes.
 //!
 //! An agent carries a private state `(epoch, spend_total, ewma_fast_q16, ewma_slow_q16, cap_mask,
-//! slash_secret_base, salt)`. The provider never sees it: it sees a salted `Poseidon2` commitment
+//! slash_secret_base, salt)`. The provider never sees it: it sees a salted `TurboSHAKE256` commitment
 //! per state, kept as a leaf of an append-only Merkle accumulator whose roots a stateful
 //! hash-based notary ([`crate::xmss`]) signs.
 //!
@@ -13,46 +13,49 @@
 //! inside the commitment and is not part of the signed message.
 //!
 //! **Turn.** For a tool call the provider names a risk score and a cost. The agent answers with
-//! a [`TurnProof`]: an honest-verifier zero-knowledge proof ([`dsig_piop::prove_zk`]) of the
-//! Lean-emitted `guardrail_turn_ext5` descriptor, stating that some leaf under a public root opens to a
+//! a [`TurnProof`]: a hiding proof ([`prove_slab_circuit`]) of the Lean circuit
+//! `Dsig.Emit.GuardrailSlab.turnCircuit`, stating that some leaf under a public root opens to a
 //! state whose successor (a) has both risk averages
 //! `ewma' = ((2^16 - alpha) * ewma + alpha * score) >> 16` below their thresholds, (b) has
 //! `spend_total + cost <= spend_cap`, (c) holds the requested capability bit, (d) has an epoch
 //! below [`EPOCH_BOUND`], and (e) commits to the public `next_commitment` under a fresh salt. The provider learns the epoch nullifier, the
 //! successor commitment, one tier bit, and a slash tag; no leaf index and no state field.
 //!
-//! **Rollback.** A state's nullifier `Poseidon2(dom, epoch, base)` is fixed, so using one state
-//! for two different calls shows the same nullifier twice. Each use also publishes
-//! `tag = base + slope * x` with `slope = Poseidon2(dom', epoch, base)` and `x` the call
-//! challenge: two uses are two points on one line and [`extract_slash_secret`] returns `base`,
-//! which opens the deposit registered under `Poseidon2(dom'', base)`. One use is one point on a
-//! line with a pseudorandom slope. A slash refuses every state of that secret from then on: a
-//! state at epoch `e` has `e + 1` leaves of history, so the nullifiers of the epochs below the
-//! accumulator's length cover every state of the secret that exists, and none can be added.
+//! **Rollback.** A state's nullifier `H(tag, epoch, base)` is fixed, so using one state for two
+//! different calls shows the same nullifier twice. Each use also publishes `tag = base + slope * x`
+//! in `GF(2^192)` with `slope = H(tag', epoch, base)` and `x` the call challenge: two uses are two
+//! points on one line and [`extract_slash_secret`] returns `base`, which opens the deposit registered
+//! under `H(tag'', base)`. One use is one point on a line with a pseudorandom slope. A slash refuses
+//! every state of that secret from then on: a state at epoch `e` has `e + 1` leaves of history, so the
+//! nullifiers of the epochs below the accumulator's length cover every state of the secret that exists,
+//! and none can be added.
 //!
-//! **What is and is not proved here.** The proof system is the HVZK PIOP of `dsig-piop` over
-//! `dsig-whir`; its soundness and zero-knowledge are that crate's. Unlinkability is within the
-//! set of leaves under the root the agent proves against, and against a provider that follows the
-//! protocol. The provider scores each call it answers, so it sees that call; it cannot tie calls
-//! to each other or to an account.
+//! **What is proved.** `turn_opens` (Lean): a satisfying trace's state is committed in a leaf of the
+//! accumulator with the public root, the specification's `step` succeeds on it, and the public words
+//! are its view (`Dsig.Policy.StatefulGuardrail`), or two of the node inputs it names collide;
+//! `turn_state_was_admitted` adds that the state is one the provider admitted. The proof system's
+//! soundness and hiding are `dsig-slab`'s. Unlinkability is within the set of leaves under the root the
+//! agent proves against, and against a provider that follows the protocol. The provider scores each
+//! call it answers, so it sees that call; it cannot tie calls to each other or to an account.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
+use dsig_binfield::{BinExt192, BinTranscript, BinZkProfile, Destination, GF2_64};
 use dsig_field::keccak::keccak256;
-use dsig_field::poseidon2::{compress as poseidon2_compress, permute_fp as poseidon2_permute, trace_sbox_columns};
 use dsig_field::rng::XofRng;
-use dsig_field::{Ext5, Fp, Transcript};
-use dsig_piop::{PiopDescriptor, PublicInputs, Witness, WitnessError, ZkPiopProof, ZkVerifyError, prove_zk, verify_zk_closed};
+use dsig_slab::slab_circuit::{
+    LoadedSlabCircuit, SlabCircuitError, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit,
+};
+use dsig_slab::turboshake_block::{self as block, SLOT_WORDS};
 
 use crate::sphincs::SecretKey;
 use crate::xmss::{self, XMSS_LEAVES, XmssKey, XmssPublicKey, XmssSignature};
 
-pub const TURN_CBOR: &[u8] = include_bytes!("../descriptors/guardrail_turn_ext5.dsig.cbor");
-const TURN_PIN: &str = "e895dbc3dbabb90d3c02dc020034398a8e74d7ad345d3d9775c11e49d7a30ae1";
-
-pub const GENESIS_CBOR: &[u8] = include_bytes!("../descriptors/guardrail_genesis.dsig.cbor");
-const GENESIS_PIN: &str = "de54307ccd9286b3cf6736ac1a2941ccb2f76eb256509ee32e5a9773c5082adf";
+/// `Dsig.Emit.GuardrailSlab.turnCircuit`.
+pub const TURN_SLBC: &[u8] = include_bytes!("../descriptors/guardrail_turn.slbc");
+/// `Dsig.Emit.GuardrailSlab.genesisCircuit`.
+pub const GENESIS_SLBC: &[u8] = include_bytes!("../descriptors/guardrail_genesis.slbc");
 
 /// Depth of the commitment accumulator.
 pub const TREE_DEPTH: usize = 20;
@@ -65,82 +68,62 @@ pub const SPEND_BOUND: u64 = 1 << 40;
 /// Epochs are below this bound; a state at `EPOCH_BOUND - 1` has no successor.
 pub const EPOCH_BOUND: u64 = 1 << 40;
 
-const DOM_STATE: u64 = 1;
-const DOM_NULLIFIER: u64 = 2;
-const DOM_SLOPE: u64 = 3;
-const DOM_NODE: u64 = 4;
-const DOM_DEPOSIT_KEY: u64 = 5;
+// The hash tags of `Dsig.Policy.StatefulGuardrail`.
+const STATE_TAG: &[u8] = b"GRDLST2";
+const NULLIFIER_TAG: &[u8] = b"GRDLNU2";
+const SLOPE_TAG: &[u8] = b"GRDLSL2";
+const DEPOSIT_TAG: &[u8] = b"GRDLDK2";
+const NODE_TAG: &[u8] = b"GRDLND2";
 
-const EWMA_BITS: usize = 16;
-const SPEND_BITS: usize = 40;
-const EPOCH_BITS: usize = 40;
-const TURN_IO_ROWS: usize = 4;
-const TURN_PERM_ROWS: usize = 32;
+/// 32 bytes as little-endian words: a commitment, nullifier, Merkle node or deposit key.
+pub type Digest4 = [u64; 4];
+/// The slashable secret a deposit is registered under: an element of `GF(2^192)`.
+pub type SlashSecret = [u64; 3];
+/// The blinding of a state commitment.
+pub type Salt = [u64; 4];
 
-/// Four field limbs: a commitment, nullifier, Merkle node or deposit key.
-pub type Digest4 = [Fp; 4];
-/// The slashable secret a deposit is registered under.
-pub type SlashSecret = [Fp; 4];
-
-fn parse_pin(hex: &str) -> [u8; 32] {
-    core::array::from_fn(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).expect("hex pin"))
+fn element(words: SlashSecret) -> BinExt192 {
+    BinExt192(words.map(GF2_64))
 }
 
-/// The pinned turn descriptor.
-pub fn turn_descriptor() -> &'static PiopDescriptor {
-    static D: OnceLock<PiopDescriptor> = OnceLock::new();
-    D.get_or_init(|| PiopDescriptor::from_canonical_dcbor(TURN_CBOR, &parse_pin(TURN_PIN)).expect("pinned turn descriptor"))
+fn load(slbc: &[u8]) -> LoadedSlabCircuit {
+    LoadedSlabCircuit::from_slbc_bytes(slbc).expect("the emitted circuit")
 }
 
-/// The pinned genesis descriptor.
-pub fn genesis_descriptor() -> &'static PiopDescriptor {
-    static D: OnceLock<PiopDescriptor> = OnceLock::new();
-    D.get_or_init(|| {
-        PiopDescriptor::from_canonical_dcbor(GENESIS_CBOR, &parse_pin(GENESIS_PIN)).expect("pinned genesis descriptor")
-    })
+/// The turn circuit.
+pub fn turn_circuit() -> &'static LoadedSlabCircuit {
+    static C: OnceLock<LoadedSlabCircuit> = OnceLock::new();
+    C.get_or_init(|| load(TURN_SLBC))
 }
 
-/// `Poseidon2` of twelve rate elements over a zero capacity, truncated to four limbs.
-pub fn hash12(input: [Fp; 12]) -> Digest4 {
-    poseidon2_compress(&input)
+/// The genesis circuit.
+pub fn genesis_circuit() -> &'static LoadedSlabCircuit {
+    static C: OnceLock<LoadedSlabCircuit> = OnceLock::new();
+    C.get_or_init(|| load(GENESIS_SLBC))
 }
 
-fn node_input(left: &Digest4, right: &Digest4) -> [Fp; 12] {
-    let mut input = [Fp::ZERO; 12];
-    input[0] = Fp::new(DOM_NODE);
-    input[1..5].copy_from_slice(left);
-    input[5..9].copy_from_slice(right);
-    input
+/// Uniform words from `rng`.
+fn words<const N: usize>(rng: &mut XofRng) -> [u64; N] {
+    core::array::from_fn(|_| rng.next_u64())
 }
 
 /// Parent of two accumulator nodes.
 pub fn merkle_node(left: &Digest4, right: &Digest4) -> Digest4 {
-    hash12(node_input(left, right))
+    block::hash(NODE_TAG, &[*left, *right].concat())
 }
 
-fn keyed_input(dom: u64, epoch: u64, base: &SlashSecret) -> [Fp; 12] {
-    let mut input = [Fp::ZERO; 12];
-    input[0] = Fp::new(dom);
-    input[1] = Fp::new(epoch);
-    input[2..6].copy_from_slice(base);
-    input
+fn keyed_input(epoch: u64, base: &SlashSecret) -> [u64; 4] {
+    [epoch, base[0], base[1], base[2]]
 }
 
-fn deposit_key_input(base: &SlashSecret) -> [Fp; 12] {
-    let mut input = [Fp::ZERO; 12];
-    input[0] = Fp::new(DOM_DEPOSIT_KEY);
-    input[1..5].copy_from_slice(base);
-    input
-}
-
-/// The public key a deposit is registered under: `Poseidon2(dom, base)`.
+/// The public key a deposit is registered under.
 pub fn deposit_key(base: &SlashSecret) -> Digest4 {
-    hash12(deposit_key_input(base))
+    block::hash(DEPOSIT_TAG, base)
 }
 
 /// The nullifier a state with this secret shows at `epoch`.
 pub fn nullifier_at(base: &SlashSecret, epoch: u64) -> Digest4 {
-    hash12(keyed_input(DOM_NULLIFIER, epoch, base))
+    block::hash(NULLIFIER_TAG, &keyed_input(epoch, base))
 }
 
 /// The provider's guardrail parameters.
@@ -211,7 +194,7 @@ pub struct AgentState {
     pub ewma_slow_q16: u32,
     pub cap_mask: u32,
     pub slash_secret_base: SlashSecret,
-    pub salt: [Fp; 2],
+    pub salt: Salt,
 }
 
 /// `((2^16 - alpha) * ewma + alpha * score) >> 16` and the discarded low 16 bits.
@@ -229,27 +212,20 @@ impl AgentState {
             ewma_fast_q16: 0,
             ewma_slow_q16: 0,
             cap_mask,
-            slash_secret_base: core::array::from_fn(|_| rng.fp()),
-            salt: core::array::from_fn(|_| rng.fp()),
+            slash_secret_base: words(rng),
+            salt: words(rng),
         }
     }
 
-    fn commitment_input(&self) -> [Fp; 12] {
-        let mut input = [Fp::ZERO; 12];
-        input[0] = Fp::new(DOM_STATE);
-        input[1] = Fp::new(self.epoch);
-        input[2] = Fp::new(self.spend_total);
-        input[3] = Fp::new(u64::from(self.ewma_fast_q16));
-        input[4] = Fp::new(u64::from(self.ewma_slow_q16));
-        input[5] = Fp::new(u64::from(self.cap_mask));
-        input[6..10].copy_from_slice(&self.slash_secret_base);
-        input[10..12].copy_from_slice(&self.salt);
-        input
+    fn commitment_input(&self) -> [u64; 12] {
+        let ([a, b, c], [s0, s1, s2, s3]) = (self.slash_secret_base, self.salt);
+        let (fast, slow) = (u64::from(self.ewma_fast_q16), u64::from(self.ewma_slow_q16));
+        [self.epoch, self.spend_total, fast, slow, u64::from(self.cap_mask), a, b, c, s0, s1, s2, s3]
     }
 
     /// The salted commitment the accumulator stores.
     pub fn commitment(&self) -> Digest4 {
-        hash12(self.commitment_input())
+        block::hash(STATE_TAG, &self.commitment_input())
     }
 
     /// The nullifier this state shows when it is used.
@@ -257,17 +233,14 @@ impl AgentState {
         nullifier_at(&self.slash_secret_base, self.epoch)
     }
 
-    fn slope(&self) -> Ext5 {
-        let mut state = [Fp::ZERO; 16];
-        state[..12].copy_from_slice(&keyed_input(DOM_SLOPE, self.epoch, &self.slash_secret_base));
-        poseidon2_permute(&mut state);
-        Ext5(core::array::from_fn(|i| state[i]))
+    fn slope(&self) -> BinExt192 {
+        let [a, b, c, _] = block::hash(SLOPE_TAG, &keyed_input(self.epoch, &self.slash_secret_base));
+        element([a, b, c])
     }
 
-    /// One point on the slash line over the full extension field.
-    pub fn slash_tag(&self, x: Ext5) -> Ext5 {
-        let [a, b, c, d] = self.slash_secret_base;
-        Ext5([a, b, c, d, Fp::ZERO]) + self.slope() * x
+    /// The point at `x` of this state's slash line.
+    pub fn slash_tag(&self, x: BinExt192) -> BinExt192 {
+        element(self.slash_secret_base) + self.slope() * x
     }
 
     pub fn deposit_key(&self) -> Digest4 {
@@ -275,7 +248,7 @@ impl AgentState {
     }
 
     /// The successor state under `policy` and `terms`, re-blinded with `salt`.
-    pub fn step(&self, policy: &Policy, terms: &CallTerms, salt: [Fp; 2]) -> Result<Self, StepError> {
+    pub fn step(&self, policy: &Policy, terms: &CallTerms, salt: Salt) -> Result<Self, StepError> {
         if !policy.is_well_formed() {
             return Err(StepError::Policy);
         }
@@ -319,13 +292,11 @@ pub fn tier_of(policy: &Policy, ewma_fast_q16: u32) -> u8 {
 
 /// The secret behind two slash tags of one state: the intercept of the line through
 /// `(x1, tag1)` and `(x2, tag2)`. `None` when the challenges coincide.
-pub fn extract_slash_secret(x1: Ext5, tag1: &Ext5, x2: Ext5, tag2: &Ext5) -> Option<SlashSecret> {
+pub fn extract_slash_secret(x1: BinExt192, tag1: &BinExt192, x2: BinExt192, tag2: &BinExt192) -> Option<SlashSecret> {
     if x1 == x2 {
         return None;
     }
-    let inv = (x2 - x1).inverse();
-    let [a, b, c, d, pad] = ((*tag1 * x2 - *tag2 * x1) * inv).0;
-    (pad == Fp::ZERO).then_some([a, b, c, d])
+    Some(((*tag1 * x2 - *tag2 * x1) * (x2 - x1).inverse()).0.map(|w| w.0))
 }
 
 /// Authentication path of an accumulator leaf.
@@ -360,7 +331,7 @@ impl Default for Accumulator {
 
 impl Accumulator {
     pub fn new() -> Self {
-        let mut empty = [[Fp::ZERO; 4]; TREE_DEPTH + 1];
+        let mut empty = [[0; 4]; TREE_DEPTH + 1];
         for z in 0..TREE_DEPTH {
             empty[z + 1] = merkle_node(&empty[z], &empty[z]);
         }
@@ -421,10 +392,10 @@ pub struct SignedRoot {
 }
 
 fn root_message(root: &Digest4, leaves: u64) -> [u8; 32] {
-    let mut data = Vec::with_capacity(32 + 4 * Fp::BYTES + 8);
-    data.extend_from_slice(b"dsig-agg/guardrail/root/v1");
+    let mut data = Vec::with_capacity(72);
+    data.extend_from_slice(b"dsig-agg/guardrail/root/v2");
     for limb in root {
-        data.extend_from_slice(&limb.to_bytes());
+        data.extend_from_slice(&limb.to_le_bytes());
     }
     data.extend_from_slice(&leaves.to_le_bytes());
     keccak256(&data)
@@ -494,7 +465,7 @@ pub struct TurnPublic {
     pub root: Digest4,
     pub nullifier: Digest4,
     pub next_commitment: Digest4,
-    pub slash_tag: Ext5,
+    pub slash_tag: BinExt192,
     pub tier: u8,
     pub terms: CallTerms,
 }
@@ -503,7 +474,7 @@ pub struct TurnPublic {
 #[derive(Clone, Debug)]
 pub struct TurnProof {
     pub public: TurnPublic,
-    pub proof: ZkPiopProof,
+    pub proof: SlabCircuitProof,
 }
 
 /// A registration: the first commitment, the deposit key and the granted capabilities.
@@ -512,7 +483,7 @@ pub struct GenesisProof {
     pub commitment: Digest4,
     pub deposit_key: Digest4,
     pub cap_mask: u32,
-    pub proof: ZkPiopProof,
+    pub proof: SlabCircuitProof,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -522,14 +493,15 @@ pub enum ProveError {
     NotInTree,
     /// The state is not a genesis state.
     NotGenesis,
-    Witness(WitnessError),
+    /// The circuit refuses the assignment.
+    Circuit(SlabCircuitError),
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum VerifyError {
     Policy,
     PublicRange,
-    Proof(ZkVerifyError),
+    Proof(SlabCircuitError),
 }
 
 /// The nonzero challenge of a call: binds the caller's context bytes and every public value of
@@ -540,179 +512,147 @@ pub fn call_challenge(
     nullifier: &Digest4,
     next_commitment: &Digest4,
     terms: &CallTerms,
-) -> Ext5 {
-    let mut t = Transcript::new(b"dsig-agg/guardrail/call/v2");
-    t.absorb(b"context", context);
-    t.absorb_fp(b"root", root);
-    t.absorb_fp(b"nullifier", nullifier);
-    t.absorb_fp(b"next", next_commitment);
-    t.absorb(b"score", &terms.score_q16.to_le_bytes());
-    t.absorb(b"cost", &terms.cost.to_le_bytes());
-    t.absorb(b"tool", &[terms.tool]);
+) -> BinExt192 {
+    let mut t = BinTranscript::new(b"dsig-agg/guardrail/call/v3");
+    t.absorb_header(b"context", context);
+    t.absorb_words(b"root", root);
+    t.absorb_words(b"nullifier", nullifier);
+    t.absorb_words(b"next", next_commitment);
+    t.absorb_words(b"terms", &[u64::from(terms.score_q16), terms.cost, u64::from(terms.tool)]);
     loop {
-        let x = t.challenge_ext();
-        if x != Ext5::ZERO {
+        let x = t.challenge_field::<BinExt192>();
+        if x != BinExt192::ZERO {
             return x;
         }
     }
 }
 
-fn proof_transcript(label: &'static [u8], context: &[u8]) -> Transcript {
-    let mut t = Transcript::new(label);
-    t.absorb(b"context", context);
-    t
+const TURN_CONTEXT: &[u8] = b"dsig-agg/guardrail/turn/v3";
+const GENESIS_CONTEXT: &[u8] = b"dsig-agg/guardrail/genesis/v2";
+
+fn turn_context(context: &[u8]) -> Vec<u8> {
+    [TURN_CONTEXT, context].concat()
 }
 
-fn indexed(prefix: &str, i: usize) -> String {
-    let mut s = String::with_capacity(prefix.len() + 4);
-    s.push_str(prefix);
-    s.push('_');
-    s.push_str(&i.to_string());
-    s
+/// The 28 public words of a turn, in the order of `Dsig.Emit.GuardrailSlab.turnPubWords`.
+fn turn_public_words(policy: &Policy, public: &TurnPublic, x: BinExt192) -> Vec<u64> {
+    let mut w = [public.nullifier, public.next_commitment, public.root].concat();
+    w.extend(public.slash_tag.0.iter().chain(&x.0).map(|c| c.0));
+    w.extend([u64::from(public.terms.score_q16), public.terms.cost]);
+    w.extend([policy.alpha_fast, policy.alpha_slow, policy.tau_fast, policy.tau_slow, policy.tier_cut].map(u64::from));
+    w.extend([policy.spend_cap, u64::from(public.tier), 1 << public.terms.tool]);
+    w
 }
 
-use dsig_field::poseidon2::sbox_columns;
+/// A circuit's words in the order Lean's builder sets them aside.
+struct Trace(Vec<u64>);
 
-/// One row of the permutation table.
-#[derive(Clone, Copy, Default)]
-struct PermRow {
-    input: [Fp; 12],
-    cur: Digest4,
-    sib: Digest4,
-    dir: bool,
-}
-
-/// Assign the permutation table: rate inputs, S-box outputs, and (with `merkle`) the path columns.
-fn set_perm_table(w: &mut Witness, rows: &[PermRow], merkle: bool) -> Result<(), WitnessError> {
-    let names = sbox_columns();
-    let inputs: Vec<[Fp; 12]> = rows.iter().map(|r| r.input).collect();
-    for (name, col) in names.iter().zip(trace_sbox_columns(&inputs)) {
-        w.set("perm", name, col)?;
+impl Trace {
+    /// The public words, then `slots` hash slots.
+    fn new(public: &[u64], slots: usize) -> Self {
+        let mut w = public.to_vec();
+        w.resize(public.len() + slots * SLOT_WORDS, 0);
+        Self(w)
     }
-    for i in 0..12 {
-        w.set("perm", &indexed("in", i), rows.iter().map(|r| r.input[i]).collect())?;
+
+    fn put(&mut self, words: &[u64]) {
+        self.0.extend_from_slice(words);
     }
-    if merkle {
-        for j in 0..4 {
-            w.set("perm", &indexed("cur", j), rows.iter().map(|r| r.cur[j]).collect())?;
-            w.set("perm", &indexed("sib", j), rows.iter().map(|r| r.sib[j]).collect())?;
+
+    /// Hash `tag || msg` in slot `i` of the bank after `public` words.
+    fn hash(&mut self, public: usize, i: usize, tag: &[u8], msg: &[u64]) -> Digest4 {
+        let at = public + i * SLOT_WORDS;
+        block::fill(&mut self.0[at..at + SLOT_WORDS], tag, msg)
+    }
+
+    /// The carries of `a + b + 1`: the word of a comparison (`SlabDsl.carryRow`).
+    fn carries(&mut self, a: u64, b: u64) {
+        let into = a ^ b ^ a.wrapping_add(b).wrapping_add(1);
+        self.put(&[(a & b) | ((a ^ b) & into)]);
+    }
+
+    /// `a < b` is no carry of `a + !b + 1`.
+    fn less(&mut self, a: u64, b: u64) {
+        self.carries(a, !b);
+    }
+
+    /// The words of `Dsig.Emit.GuardrailSlab.ewmaW`, its result as claimed.
+    fn ewma(&mut self, alpha: u32, ewma: u32, score: u32, claimed: u32) {
+        let [alpha, ewma, score] = [alpha, ewma, score].map(u64::from);
+        let (m1, m2, u) = (alpha.wrapping_mul(ewma), alpha.wrapping_mul(score), ewma << 16);
+        let v = u.wrapping_add(m2);
+        self.put(&[m1, m2, u, v, v.wrapping_sub(m1), u64::from(claimed)]);
+    }
+
+    /// Horner's accumulators of `a b` in `GF(2^64)`, high bit first (`SlabGf64.mulW`).
+    fn mul(&mut self, a: u64, b: u64) {
+        let mut acc = 0u64;
+        for n in (0..64).rev() {
+            acc = acc << 1 ^ (acc >> 63).wrapping_neg() & 0x1b ^ (a >> n & 1).wrapping_neg() & b;
+            self.put(&[acc]);
         }
-        w.set("perm", "dir", rows.iter().map(|r| Fp::from(r.dir)).collect())?;
-    }
-    Ok(())
-}
-
-/// A column assignment for a two-row table whose rows are equal.
-struct Row<'w, 'd> {
-    table: &'static str,
-    witness: &'w mut Witness<'d>,
-}
-
-impl Row<'_, '_> {
-    fn put(&mut self, column: &str, value: Fp) -> Result<(), WitnessError> {
-        self.witness.set(self.table, column, vec![value; 2])
-    }
-
-    fn limbs(&mut self, prefix: &str, values: &[Fp]) -> Result<(), WitnessError> {
-        values.iter().enumerate().try_for_each(|(i, &v)| self.put(&indexed(prefix, i), v))
-    }
-
-    /// The low `n` bits of `value`, little-endian.
-    fn bits(&mut self, prefix: &str, value: u64, n: usize) -> Result<(), WitnessError> {
-        (0..n).try_for_each(|i| self.put(&indexed(prefix, i), Fp::new(value >> i & 1)))
     }
 }
 
-fn set_turn_public<'d>(
-    policy: &Policy,
-    public: &TurnPublic,
-    x: Ext5,
-    mut put: impl FnMut(&str, Fp) -> Result<(), WitnessError> + 'd,
-) -> Result<(), WitnessError> {
-    for j in 0..4 {
-        put(&indexed("nul", j), public.nullifier[j])?;
-        put(&indexed("cnew", j), public.next_commitment[j])?;
-        put(&indexed("root", j), public.root[j])?;
-    }
-    for j in 0..5 {
-        put(&indexed("tag", j), public.slash_tag.0[j])?;
-        put(&indexed("x", j), x.0[j])?;
-    }
-    put("score", Fp::new(u64::from(public.terms.score_q16)))?;
-    put("cost", Fp::new(public.terms.cost))?;
-    put("alpha_f", Fp::new(u64::from(policy.alpha_fast)))?;
-    put("alpha_s", Fp::new(u64::from(policy.alpha_slow)))?;
-    put("tau_f", Fp::new(u64::from(policy.tau_fast)))?;
-    put("tau_s", Fp::new(u64::from(policy.tau_slow)))?;
-    put("tier_cut", Fp::new(u64::from(policy.tier_cut)))?;
-    put("tier", Fp::new(u64::from(public.tier)))?;
-    put("spend_cap", Fp::new(policy.spend_cap))?;
-    for k in 0..CAP_BITS {
-        put(&indexed("tool", k), Fp::from(k == usize::from(public.terms.tool)))?;
-    }
-    Ok(())
-}
+const TURN_PUBLIC: usize = 28;
+const TURN_SLOTS: usize = 4 + TREE_DEPTH;
 
-/// Assign every column of the turn descriptor from a state, its claimed successor, a path and
-/// the public values. Nothing is checked here: an inconsistent claim gives an assignment the
-/// descriptor rejects.
+/// The turn circuit's public words and trace, from a state, its claimed successor, a path and the
+/// public values. Nothing is checked here: an inconsistent claim gives a trace the circuit refuses.
 pub fn turn_witness(
     policy: &Policy,
     state: &AgentState,
     next: &AgentState,
     path: &MerklePath,
     public: &TurnPublic,
-    x: Ext5,
-) -> Result<Witness<'static>, WitnessError> {
-    let mut witness = Witness::new(turn_descriptor());
-    set_turn_public(policy, public, x, |c, v| witness.set("turn", c, vec![v; 2]))?;
-    let commitment = state.commitment();
-    let mut row = Row { table: "turn", witness: &mut witness };
-    row.put("epoch", Fp::new(state.epoch))?;
-    row.put("spend", Fp::new(state.spend_total))?;
-    row.put("ef", Fp::new(u64::from(state.ewma_fast_q16)))?;
-    row.put("es", Fp::new(u64::from(state.ewma_slow_q16)))?;
-    row.put("cap", Fp::new(u64::from(state.cap_mask)))?;
-    row.limbs("base", &state.slash_secret_base)?;
-    row.limbs("salt", &state.salt)?;
-    row.limbs("nsalt", &next.salt)?;
-    row.put("ef_n", Fp::new(u64::from(next.ewma_fast_q16)))?;
-    row.put("es_n", Fp::new(u64::from(next.ewma_slow_q16)))?;
-    row.limbs("cold", &commitment)?;
-    row.limbs("slope", &state.slope().0)?;
-
+    x: BinExt192,
+) -> (Vec<u64>, Vec<u64>) {
+    let io = turn_public_words(policy, public, x);
+    let mut t = Trace::new(&io, TURN_SLOTS);
+    let input = state.commitment_input();
+    t.put(&input);
+    t.put(&next.salt);
+    t.put(&[1, next.epoch, next.spend_total]);
+    t.carries(policy.spend_cap, !next.spend_total);
     let terms = &public.terms;
-    let (_, fast_rem) = ewma_step(policy.alpha_fast, state.ewma_fast_q16, terms.score_q16);
-    let (_, slow_rem) = ewma_step(policy.alpha_slow, state.ewma_slow_q16, terms.score_q16);
-    let (fast, slow) = (u64::from(next.ewma_fast_q16), u64::from(next.ewma_slow_q16));
-    row.bits("efb", fast, EWMA_BITS)?;
-    row.bits("rfb", fast_rem, EWMA_BITS)?;
-    row.bits("gfb", u64::from(policy.tau_fast).wrapping_sub(1 + fast), EWMA_BITS)?;
-    row.bits("esb", slow, EWMA_BITS)?;
-    row.bits("rsb", slow_rem, EWMA_BITS)?;
-    row.bits("gsb", u64::from(policy.tau_slow).wrapping_sub(1 + slow), EWMA_BITS)?;
-    row.bits("spb", next.spend_total, SPEND_BITS)?;
-    row.bits("slb", policy.spend_cap.wrapping_sub(next.spend_total), SPEND_BITS)?;
-    row.bits("cpb", u64::from(state.cap_mask), CAP_BITS)?;
-    let cut = u64::from(policy.tier_cut);
-    let tier_gap = if public.tier == 1 { fast.wrapping_sub(cut) } else { cut.wrapping_sub(1 + fast) };
-    row.bits("trb", tier_gap, EWMA_BITS)?;
-    row.bits("epb", next.epoch, EPOCH_BITS)?;
+    t.ewma(policy.alpha_fast, state.ewma_fast_q16, terms.score_q16, next.ewma_fast_q16);
+    t.less(u64::from(next.ewma_fast_q16), u64::from(policy.tau_fast));
+    t.ewma(policy.alpha_slow, state.ewma_slow_q16, terms.score_q16, next.ewma_slow_q16);
+    t.less(u64::from(next.ewma_slow_q16), u64::from(policy.tau_slow));
+    t.less(u64::from(next.ewma_fast_q16), u64::from(policy.tier_cut));
 
-    let mut rows = [PermRow::default(); TURN_PERM_ROWS];
-    rows[0].input = state.commitment_input();
-    rows[1].input = keyed_input(DOM_NULLIFIER, state.epoch, &state.slash_secret_base);
-    rows[2].input = keyed_input(DOM_SLOPE, state.epoch, &state.slash_secret_base);
-    rows[3].input = next.commitment_input();
+    let commitment = t.hash(TURN_PUBLIC, 0, STATE_TAG, &input);
+    let keyed = keyed_input(state.epoch, &state.slash_secret_base);
+    t.hash(TURN_PUBLIC, 1, NULLIFIER_TAG, &keyed);
+    let slope = t.hash(TURN_PUBLIC, 2, SLOPE_TAG, &keyed);
+    // The successor carries the state's own capabilities and secret, whatever `next` claims.
+    let carried = AgentState { cap_mask: state.cap_mask, slash_secret_base: state.slash_secret_base, ..next.clone() };
+    t.hash(TURN_PUBLIC, 3, STATE_TAG, &carried.commitment_input());
+    for (i, j) in [(0, 0), (1, 2), (2, 1), (0, 1), (1, 0), (2, 2), (0, 2), (1, 1), (2, 0)] {
+        t.mul(slope[i], x.0[j].0);
+    }
     let mut cur = commitment;
     for (z, sib) in path.siblings.iter().enumerate() {
-        let dir = path.index >> z & 1 == 1;
-        let (left, right) = if dir { (sib, &cur) } else { (&cur, sib) };
-        rows[TURN_IO_ROWS + z] = PermRow { input: node_input(left, right), cur, sib: *sib, dir };
-        cur = merkle_node(left, right);
+        let right = path.index >> z & 1 == 1;
+        let (l, r) = if right { (sib, &cur) } else { (&cur, sib) };
+        t.put(&[u64::from(right).wrapping_neg()]);
+        t.put(&[*sib, *l, *r].concat());
+        let children = [*l, *r].concat();
+        cur = t.hash(TURN_PUBLIC, 4 + z, NODE_TAG, &children);
     }
-    set_perm_table(&mut witness, &rows, true)?;
-    Ok(witness)
+    (io, t.0)
+}
+
+/// A hiding proof of a trace the circuit accepts.
+fn prove(circuit: &LoadedSlabCircuit, io: &[u64], witness: &[u64], context: &[u8], rng: &mut XofRng) -> Result<SlabCircuitProof, ProveError> {
+    circuit
+        .check_witness(io, witness)
+        .and_then(|()| prove_slab_circuit(circuit, io, witness, context, BinZkProfile::Everyday80, Destination::Offchain, rng))
+        .map_err(ProveError::Circuit)
+}
+
+fn verify(circuit: &LoadedSlabCircuit, io: &[u64], context: &[u8], proof: &SlabCircuitProof) -> Result<(), VerifyError> {
+    verify_slab_circuit(circuit, io, context, BinZkProfile::Everyday80, Destination::Offchain, proof).map_err(VerifyError::Proof)
 }
 
 /// Prove one turn of `state`, whose commitment `path` places under `root`, for the call
@@ -728,7 +668,7 @@ pub fn prove_turn(
     terms: &CallTerms,
     rng: &mut XofRng,
 ) -> Result<(TurnProof, AgentState), ProveError> {
-    let next = state.step(policy, terms, [rng.fp(), rng.fp()]).map_err(ProveError::Step)?;
+    let next = state.step(policy, terms, words(rng)).map_err(ProveError::Step)?;
     if path.index >> TREE_DEPTH != 0 || path.root(&state.commitment()) != *root {
         return Err(ProveError::NotInTree);
     }
@@ -743,9 +683,8 @@ pub fn prove_turn(
         tier: tier_of(policy, next.ewma_fast_q16),
         terms: *terms,
     };
-    let witness = turn_witness(policy, state, &next, path, &public, x).map_err(ProveError::Witness)?;
-    let mut t = proof_transcript(b"dsig-agg/guardrail/turn/v2", context);
-    let (proof, _) = prove_zk(&witness, rng, &mut t).map_err(ProveError::Witness)?;
+    let (io, witness) = turn_witness(policy, state, &next, path, &public, x);
+    let proof = prove(turn_circuit(), &io, &witness, &turn_context(context), rng)?;
     Ok((TurnProof { public, proof }, next))
 }
 
@@ -760,38 +699,27 @@ pub fn verify_turn(policy: &Policy, turn: &TurnProof, context: &[u8]) -> Result<
         return Err(VerifyError::PublicRange);
     }
     let x = call_challenge(context, &public.root, &public.nullifier, &public.next_commitment, &public.terms);
-    let mut inputs = PublicInputs::new(turn_descriptor());
-    set_turn_public(policy, public, x, |c, v| inputs.set("turn", c, vec![v; 2]))
-        .expect("the turn descriptor has every public column");
-    let mut t = proof_transcript(b"dsig-agg/guardrail/turn/v2", context);
-    verify_zk_closed(&inputs, &turn.proof, &mut t).map_err(VerifyError::Proof)
+    verify(turn_circuit(), &turn_public_words(policy, public, x), &turn_context(context), &turn.proof)
 }
 
-fn set_genesis_public(
-    commitment: &Digest4,
-    key: &Digest4,
-    cap_mask: u32,
-    mut put: impl FnMut(&str, Fp) -> Result<(), WitnessError>,
-) -> Result<(), WitnessError> {
-    for j in 0..4 {
-        put(&indexed("c0", j), commitment[j])?;
-        put(&indexed("pk", j), key[j])?;
-    }
-    put("cap", Fp::new(u64::from(cap_mask)))
+fn genesis_public_words(commitment: &Digest4, key: &Digest4, cap_mask: u32) -> Vec<u64> {
+    let mut w = [*commitment, *key].concat();
+    w.push(u64::from(cap_mask));
+    w
 }
 
-/// Assign every column of the genesis descriptor from `state`. Nothing is checked here.
-pub fn genesis_witness(state: &AgentState) -> Result<Witness<'static>, WitnessError> {
-    let mut witness = Witness::new(genesis_descriptor());
-    set_genesis_public(&state.commitment(), &state.deposit_key(), state.cap_mask, |c, v| witness.set("gen", c, vec![v; 2]))?;
-    let mut row = Row { table: "gen", witness: &mut witness };
-    row.limbs("base", &state.slash_secret_base)?;
-    row.limbs("salt", &state.salt)?;
-    let mut rows = [PermRow::default(); 2];
-    rows[0].input = state.commitment_input();
-    rows[1].input = deposit_key_input(&state.slash_secret_base);
-    set_perm_table(&mut witness, &rows, false)?;
-    Ok(witness)
+const GENESIS_PUBLIC: usize = 9;
+
+/// The genesis circuit's public words and trace from `state`. Nothing is checked here.
+pub fn genesis_witness(state: &AgentState) -> (Vec<u64>, Vec<u64>) {
+    let io = genesis_public_words(&state.commitment(), &state.deposit_key(), state.cap_mask);
+    let mut t = Trace::new(&io, 2);
+    t.put(&state.slash_secret_base);
+    t.put(&state.salt);
+    t.put(&[0]);
+    t.hash(GENESIS_PUBLIC, 0, STATE_TAG, &state.commitment_input());
+    t.hash(GENESIS_PUBLIC, 1, DEPOSIT_TAG, &state.slash_secret_base);
+    (io, t.0)
 }
 
 /// Prove that `state` is a genesis state: zero counters, its capability mask public, and its
@@ -802,20 +730,14 @@ pub fn prove_genesis(state: &AgentState, rng: &mut XofRng) -> Result<GenesisProo
     }
     let commitment = state.commitment();
     let key = state.deposit_key();
-    let witness = genesis_witness(state).map_err(ProveError::Witness)?;
-    let mut t = proof_transcript(b"dsig-agg/guardrail/genesis/v1", b"");
-    let (proof, _) = prove_zk(&witness, rng, &mut t).map_err(ProveError::Witness)?;
+    let (io, witness) = genesis_witness(state);
+    let proof = prove(genesis_circuit(), &io, &witness, GENESIS_CONTEXT, rng)?;
     Ok(GenesisProof { commitment, deposit_key: key, cap_mask: state.cap_mask, proof })
 }
 
 pub fn verify_genesis(genesis: &GenesisProof) -> Result<(), VerifyError> {
-    let mut inputs = PublicInputs::new(genesis_descriptor());
-    set_genesis_public(&genesis.commitment, &genesis.deposit_key, genesis.cap_mask, |c, v| {
-        inputs.set("gen", c, vec![v; 2])
-    })
-    .expect("the genesis descriptor has every public column");
-    let mut t = proof_transcript(b"dsig-agg/guardrail/genesis/v1", b"");
-    verify_zk_closed(&inputs, &genesis.proof, &mut t).map_err(VerifyError::Proof)
+    let io = genesis_public_words(&genesis.commitment, &genesis.deposit_key, genesis.cap_mask);
+    verify(genesis_circuit(), &io, GENESIS_CONTEXT, &genesis.proof)
 }
 
 /// A registered deposit.
@@ -863,8 +785,8 @@ pub struct Receipt {
 }
 
 struct Spend {
-    x: Ext5,
-    tag: Ext5,
+    x: BinExt192,
+    tag: BinExt192,
 }
 
 /// The provider: policy, accumulator, notary, nullifier set and deposits.
@@ -1040,7 +962,6 @@ mod tests {
         next: AgentState,
         path: MerklePath,
         public: TurnPublic,
-        rng: XofRng,
     }
 
     const CONTEXT: &[u8] = b"cheat";
@@ -1052,36 +973,35 @@ mod tests {
         (state.epoch, state.spend_total, state.ewma_fast_q16, state.ewma_slow_q16) = (7, 300, 30_000, 12_000);
         let mut acc = Accumulator::new();
         for i in 0..5u64 {
-            let leaf = if i == 2 { state.commitment() } else { [Fp::new(i + 1); 4] };
+            let leaf = if i == 2 { state.commitment() } else { [i + 1; 4] };
             acc.append(leaf).unwrap();
         }
         let path = acc.path(2).unwrap();
         let terms = CallTerms { score_q16: 40_000, cost: 150, tool: 2 };
-        let next = state.step(&policy, &terms, [rng.fp(), rng.fp()]).unwrap();
+        let next = state.step(&policy, &terms, words(&mut rng)).unwrap();
         let public = TurnPublic {
             root: acc.root(),
             nullifier: state.nullifier(),
             next_commitment: next.commitment(),
-            slash_tag: Ext5::ZERO,
+            slash_tag: BinExt192::ZERO,
             tier: tier_of(&policy, next.ewma_fast_q16),
             terms,
         };
-        Fixture { policy, state, next, path, public, rng }
+        Fixture { policy, state, next, path, public }
     }
 
-    /// Prove the fixture's claim as a prover that skips every honest check, with the public
-    /// values a verifier would recompute, and report whether the verifier accepts.
+    /// Whether Lean's compiled check of the circuit accepts the fixture's claim, with the public words
+    /// a verifier would recompute, from a prover that skips every honest check.
     fn accepted(mut f: Fixture) -> bool {
         f.public.next_commitment = f.next.commitment();
         let p = &f.public;
         let x = call_challenge(CONTEXT, &p.root, &p.nullifier, &p.next_commitment, &p.terms);
-        if f.public.slash_tag == Ext5::ZERO {
+        if f.public.slash_tag == BinExt192::ZERO {
             f.public.slash_tag = f.state.slash_tag(x);
         }
-        let witness = turn_witness(&f.policy, &f.state, &f.next, &f.path, &f.public, x).unwrap();
-        let mut t = proof_transcript(b"dsig-agg/guardrail/turn/v2", CONTEXT);
-        let (proof, _) = prove_zk(&witness, &mut f.rng, &mut t).unwrap();
-        verify_turn(&f.policy, &TurnProof { public: f.public, proof }, CONTEXT).is_ok()
+        let (io, witness) = turn_witness(&f.policy, &f.state, &f.next, &f.path, &f.public, x);
+        assert_eq!(io, turn_public_words(&f.policy, &f.public, x));
+        turn_circuit().check_witness(&io, &witness).is_ok()
     }
 
     #[test]
@@ -1177,7 +1097,7 @@ mod tests {
     #[test]
     fn a_swapped_secret_in_the_successor_is_rejected() {
         let mut f = fixture();
-        f.next.slash_secret_base[0] += Fp::ONE;
+        f.next.slash_secret_base[0] ^= 1;
         assert!(!accepted(f));
     }
 
@@ -1185,7 +1105,7 @@ mod tests {
     fn a_state_outside_the_accumulator_is_rejected() {
         // The state's own path, but a root it does not lead to.
         let mut f = fixture();
-        f.public.root[0] += Fp::ONE;
+        f.public.root[0] ^= 1;
         assert!(!accepted(f));
         // A state that was never appended, with a real leaf's path.
         let mut f = fixture();
@@ -1207,8 +1127,8 @@ mod tests {
         // A tag on a line through a different intercept.
         let mut f = fixture();
         let mut other = f.state.clone();
-        other.slash_secret_base[1] += Fp::ONE;
-        f.public.slash_tag = other.slash_tag(Ext5::from_u64(3));
+        other.slash_secret_base[1] ^= 1;
+        f.public.slash_tag = other.slash_tag(element([3, 0, 0]));
         assert!(!accepted(f));
     }
 
@@ -1222,7 +1142,7 @@ mod tests {
     #[test]
     fn accumulator_paths_open_to_the_root() {
         let mut acc = Accumulator::new();
-        let leaves: Vec<Digest4> = (1..=5u64).map(|i| [Fp::new(i), Fp::new(i * i), Fp::ONE, Fp::ZERO]).collect();
+        let leaves: Vec<Digest4> = (1..=5u64).map(|i| [i, i * i, 1, 0]).collect();
         for leaf in &leaves {
             acc.append(*leaf).unwrap();
         }
@@ -1238,14 +1158,13 @@ mod tests {
     fn two_tags_give_the_secret_and_one_does_not_determine_it() {
         let mut rng = XofRng::from_seed([7; 32]);
         let state = AgentState::genesis(1, &mut rng);
-        let x1 = rng.ext5();
-        let mut x2 = x1;
-        x2.0[4] += Fp::ONE;
+        let x1 = element(words(&mut rng));
+        let x2 = x1 + element([0, 0, 1]);
         let (t1, t2) = (state.slash_tag(x1), state.slash_tag(x2));
         assert_eq!(extract_slash_secret(x1, &t1, x2, &t2), Some(state.slash_secret_base));
         assert_eq!(extract_slash_secret(x1, &t1, x1, &t1), None);
         // One point lies on a line through every candidate intercept.
-        let other = Ext5([rng.fp(), rng.fp(), rng.fp(), rng.fp(), Fp::ZERO]);
+        let other = element(words(&mut rng));
         let slope = (t1 - other) * x1.inverse();
         assert_eq!(other + slope * x1, t1);
     }
@@ -1254,15 +1173,15 @@ mod tests {
     fn slash_work_scales_with_agent_epochs_not_global_accumulator() {
         let mut rng = XofRng::from_seed([88; 32]);
         let mut provider = Provider::new(test_policy(), &[9; 32]);
-        let secret = [rng.fp(), rng.fp(), rng.fp(), rng.fp()];
+        let secret = words(&mut rng);
         let key = deposit_key(&secret);
         provider.deposits.insert(key, Deposit { amount: 100, slashed: false });
         // Simulate 4,096 bystander leaves in the global accumulator while this agent only spent epoch 0.
         for i in 0..4096u64 {
-            provider.accumulator.append([Fp::new(i + 1), Fp::ONE, Fp::ZERO, Fp::ZERO]).unwrap();
+            provider.accumulator.append([i + 1, 1, 0, 0]).unwrap();
         }
         let nul0 = nullifier_at(&secret, 0);
-        provider.spent.insert(nul0, Spend { x: Ext5::ONE, tag: Ext5::ONE });
+        provider.spent.insert(nul0, Spend { x: BinExt192::ONE, tag: BinExt192::ONE });
 
         let ev = provider.slash(nul0, secret);
         assert_eq!(ev.slashed, Some(100));

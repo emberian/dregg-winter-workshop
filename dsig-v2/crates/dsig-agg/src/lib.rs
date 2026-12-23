@@ -18,9 +18,9 @@
 //!   shares) and its folding into one wired tick proof.
 //! * [`wiring`]: the sponge data flow between committed `Keccak-f[1600]` permutations (chains,
 //!   multi-block absorbs, digest copies, expected roots) as one sumcheck claim on the boundary table.
-//! * [`guardrail_envelope`]: stateful capability and risk envelopes: `Poseidon2` state
+//! * [`guardrail_envelope`]: stateful capability and risk envelopes: `TurboSHAKE256` state
 //!   commitments under an XMSS-notarized accumulator, zero-knowledge per-turn transition proofs
-//!   of the Lean-emitted `guardrail_turn` descriptor, and rollback slashing.
+//!   of the Lean circuit `Dsig.Emit.GuardrailSlab.turnCircuit`, and rollback slashing.
 
 #![deny(warnings)]
 

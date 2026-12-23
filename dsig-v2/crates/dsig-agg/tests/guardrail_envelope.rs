@@ -8,9 +8,8 @@ use dsig_agg::guardrail_envelope::{
     StepError, TurnProof, TurnPublic, VerifyError, call_challenge, deposit_key, extract_slash_secret, nullifier_at,
     prove_genesis, prove_turn, tier_of, verify_genesis, verify_turn,
 };
-use dsig_field::Fp;
 use dsig_field::rng::XofRng;
-use dsig_piop::ZkPiopProof;
+use dsig_slab::slab_circuit::SlabCircuitProof;
 
 const GRANTED: u32 = 0b1011;
 const DEPOSIT: u64 = 1_000;
@@ -124,24 +123,24 @@ fn a_single_use_leaves_the_deposit_and_the_secret_alone() {
     provider.accept_turn(&proof, b"only", &call).unwrap();
     assert!(!provider.deposit(&state.deposit_key()).unwrap().slashed);
     let public = &proof.public;
-    for limb in 0..4 {
-        assert_ne!(public.slash_tag.0[limb], state.slash_secret_base[limb]);
-        assert!(!public.nullifier.contains(&state.slash_secret_base[limb]));
+    for (tag, secret) in public.slash_tag.0.iter().zip(&state.slash_secret_base) {
+        assert_ne!(tag.0, *secret);
+        assert!(!public.nullifier.contains(secret));
     }
 }
 
-/// The hash outputs and tag limbs a turn publishes.
-fn view_elements(public: &TurnPublic) -> Vec<Fp> {
-    [public.nullifier.as_slice(), &public.next_commitment, &public.slash_tag.0].concat()
+/// The hash outputs and tag words a turn publishes.
+fn view_elements(public: &TurnPublic) -> Vec<u64> {
+    [public.nullifier.as_slice(), &public.next_commitment, &public.slash_tag.0.map(|w| w.0)].concat()
 }
 
-/// Every field element an agent keeps private in a state.
-fn private_elements(state: &AgentState) -> Vec<Fp> {
+/// Every word an agent keeps private in a state.
+fn private_elements(state: &AgentState) -> Vec<u64> {
     let mut out = vec![
-        Fp::new(state.spend_total),
-        Fp::new(u64::from(state.ewma_fast_q16)),
-        Fp::new(u64::from(state.ewma_slow_q16)),
-        Fp::new(u64::from(state.cap_mask)),
+        state.spend_total,
+        u64::from(state.ewma_fast_q16),
+        u64::from(state.ewma_slow_q16),
+        u64::from(state.cap_mask),
     ];
     out.extend_from_slice(&state.slash_secret_base);
     out.extend_from_slice(&state.salt);
@@ -154,7 +153,7 @@ fn views_under_one_root_share_no_element_and_repeat_no_private_value() {
     let policy = policy();
     let call = terms(12_000, 30, 0);
     let a0 = AgentState::genesis(GRANTED, &mut rng);
-    let a1 = a0.step(&policy, &call, [rng.fp(), rng.fp()]).unwrap();
+    let a1 = a0.step(&policy, &call, core::array::from_fn(|_| rng.next_u64())).unwrap();
     let b0 = AgentState::genesis(GRANTED, &mut rng);
     let mut acc = Accumulator::new();
     for state in [&a0, &a1, &b0] {
@@ -169,8 +168,8 @@ fn views_under_one_root_share_no_element_and_repeat_no_private_value() {
     let turns = [prove(&a0, 0, &mut rng), prove(&a1, 1, &mut rng), prove(&b0, 2, &mut rng)];
 
     // Same root, same terms, same context: the three views have no element in common.
-    let views: Vec<Vec<Fp>> = turns.iter().map(|(t, _)| view_elements(&t.public)).collect();
-    let all: Vec<Fp> = views.concat();
+    let views: Vec<Vec<u64>> = turns.iter().map(|(t, _)| view_elements(&t.public)).collect();
+    let all: Vec<u64> = views.concat();
     for (i, x) in all.iter().enumerate() {
         assert!(!all[i + 1..].contains(x), "a view element occurs twice");
     }
@@ -224,7 +223,7 @@ fn forged_signed_roots_and_issuer_tokens_are_refused() {
     assert!(!forged(&|s| s.signature.leaf ^= 1));
     assert!(!forged(&|s| s.signature.leaf = 256));
     assert!(!forged(&|s| s.leaves += 1));
-    assert!(!forged(&|s| s.root[0] += Fp::ONE));
+    assert!(!forged(&|s| s.root[0] ^= 1));
     assert!(!signed.verify(&registered(8).0.notary_key()));
 
     // A token under an unchanged root reuses the signature.
@@ -262,7 +261,7 @@ fn forged_signed_roots_and_issuer_tokens_are_refused() {
     // Another leaf's path, a bent sibling, a forged signature.
     let other_path = provider.path(receipt.leaf).unwrap();
     assert!(!bent(&provider.issue_token(leaf).unwrap(), &|t| t.path = other_path.clone()).verify(&key, &commitment));
-    assert!(!bent(&token, &|t| t.path.siblings[5][2] += Fp::ONE).verify(&key, &commitment));
+    assert!(!bent(&token, &|t| t.path.siblings[5][2] ^= 1).verify(&key, &commitment));
     assert!(!bent(&token, &|t| t.signed.signature.wots[3][3] ^= 4).verify(&key, &commitment));
     assert!(!bent(&token, &|t| t.signed.leaves += 1).verify(&key, &commitment));
 }
@@ -281,9 +280,9 @@ fn corrupted_proof_encodings_are_rejected() {
     let (proof, _) = turn(&provider, &state, leaf, b"ctx", &call, &mut rng);
     let policy = *provider.policy();
     let bytes = proof.proof.to_bytes();
-    let check = |bytes: &[u8]| match ZkPiopProof::from_bytes(bytes) {
-        Ok(decoded) => verify_turn(&policy, &TurnProof { public: proof.public.clone(), proof: decoded }, b"ctx").is_ok(),
-        Err(_) => false,
+    let check = |bytes: &[u8]| match SlabCircuitProof::from_bytes(bytes) {
+        Some(decoded) => verify_turn(&policy, &TurnProof { public: proof.public.clone(), proof: decoded }, b"ctx").is_ok(),
+        None => false,
     };
     assert!(check(&bytes));
     for offset in sweep(bytes.len(), 40) {
@@ -294,17 +293,17 @@ fn corrupted_proof_encodings_are_rejected() {
         }
     }
     for cut in [0, 1, bytes.len() / 2, bytes.len() - 1] {
-        assert!(ZkPiopProof::from_bytes(&bytes[..cut]).is_err());
+        assert!(SlabCircuitProof::from_bytes(&bytes[..cut]).is_none());
     }
     for extra in [vec![0], vec![0; 8], bytes[..64].to_vec()] {
-        assert!(ZkPiopProof::from_bytes(&[bytes.clone(), extra].concat()).is_err());
+        assert!(SlabCircuitProof::from_bytes(&[bytes.clone(), extra].concat()).is_none());
     }
 
     let genesis = prove_genesis(&AgentState::genesis(GRANTED, &mut rng), &mut rng).unwrap();
     let bytes = genesis.proof.to_bytes();
-    let check = |bytes: &[u8]| match ZkPiopProof::from_bytes(bytes) {
-        Ok(proof) => verify_genesis(&GenesisProof { proof, ..genesis.clone() }).is_ok(),
-        Err(_) => false,
+    let check = |bytes: &[u8]| match SlabCircuitProof::from_bytes(bytes) {
+        Some(proof) => verify_genesis(&GenesisProof { proof, ..genesis.clone() }).is_ok(),
+        None => false,
     };
     assert!(check(&bytes));
     for offset in sweep(bytes.len(), 12) {
@@ -312,7 +311,7 @@ fn corrupted_proof_encodings_are_rejected() {
         bent[offset] ^= 0x10;
         assert!(!check(&bent), "flip at byte {offset} of {} accepted", bytes.len());
     }
-    assert!(ZkPiopProof::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+    assert!(SlabCircuitProof::from_bytes(&bytes[..bytes.len() - 1]).is_none());
 }
 
 #[test]
@@ -433,7 +432,7 @@ fn the_prover_refuses_turns_the_policy_forbids() {
     assert_eq!(got, Err(ProveError::Step(StepError::SlowThreshold)));
 
     let mut stray = path.clone();
-    stray.siblings[3][0] += Fp::ONE;
+    stray.siblings[3][0] ^= 1;
     let got = prove_turn(provider.policy(), &state, &stray, &root, b"x", &terms(1_000, 1, 0), &mut rng).map(|_| ());
     assert_eq!(got, Err(ProveError::NotInTree));
 }
@@ -454,10 +453,10 @@ fn tampered_turns_are_rejected() {
     };
 
     assert!(rejected(&proof, b"other ctx", &policy));
-    assert!(rejected(&mutated(&|t| t.public.next_commitment[0] += Fp::ONE), b"ctx", &policy));
-    assert!(rejected(&mutated(&|t| t.public.nullifier[2] += Fp::ONE), b"ctx", &policy));
-    assert!(rejected(&mutated(&|t| t.public.root[1] += Fp::ONE), b"ctx", &policy));
-    assert!(rejected(&mutated(&|t| t.public.slash_tag.0[4] += Fp::ONE), b"ctx", &policy));
+    assert!(rejected(&mutated(&|t| t.public.next_commitment[0] ^= 1), b"ctx", &policy));
+    assert!(rejected(&mutated(&|t| t.public.nullifier[2] ^= 1), b"ctx", &policy));
+    assert!(rejected(&mutated(&|t| t.public.root[1] ^= 1), b"ctx", &policy));
+    assert!(rejected(&mutated(&|t| t.public.slash_tag.0[2].0 ^= 1), b"ctx", &policy));
     assert!(rejected(&mutated(&|t| t.public.tier ^= 1), b"ctx", &policy));
     assert!(rejected(&mutated(&|t| t.public.terms.score_q16 -= 1), b"ctx", &policy));
     assert!(rejected(&mutated(&|t| t.public.terms.cost -= 1), b"ctx", &policy));
@@ -507,10 +506,10 @@ fn registration_checks_the_grant_the_proof_and_the_deposit_key() {
     wider.cap_mask = GRANTED | 4;
     assert!(matches!(provider.register(&wider, GRANTED | 4, DEPOSIT), Err(Reject::Verify(VerifyError::Proof(_)))));
     let mut other_key = genesis.clone();
-    other_key.deposit_key[0] += Fp::ONE;
+    other_key.deposit_key[0] ^= 1;
     assert!(matches!(verify_genesis(&other_key), Err(VerifyError::Proof(_))));
     let mut other_commitment = genesis.clone();
-    other_commitment.commitment[3] += Fp::ONE;
+    other_commitment.commitment[3] ^= 1;
     assert!(matches!(verify_genesis(&other_commitment), Err(VerifyError::Proof(_))));
 
     provider.register(&genesis, GRANTED, DEPOSIT).unwrap();

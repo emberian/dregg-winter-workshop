@@ -240,9 +240,8 @@ dreggference/web/public/*.wasm
 /consensus/research/epoch/quorum/fixture.json
 
 # emit-all (dsig): written by scripts/emit-all, listed in scripts/artifacts.tsv
-/dsig-v2/crates/dsig-agg/descriptors/guardrail_genesis.dsig.cbor
-/dsig-v2/crates/dsig-agg/descriptors/guardrail_turn_ext5.dsig.cbor
-/dsig-v2/crates/dsig-agg/descriptors/guardrail_turn.dsig.cbor
+/dsig-v2/crates/dsig-agg/descriptors/guardrail_genesis.slbc
+/dsig-v2/crates/dsig-agg/descriptors/guardrail_turn.slbc
 /dsig-v2/crates/dsig-agg/descriptors/qrom_anon_quorum_t1.slbc
 /dsig-v2/crates/dsig-agg/descriptors/qrom_anon_quorum_t16.slbc
 /dsig-v2/crates/dsig-agg/descriptors/qrom_anon_quorum_t2.slbc

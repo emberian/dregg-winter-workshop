@@ -230,8 +230,6 @@ fn joint_openings_hide_every_original_cell_in_pinned_descriptors() {
     let descriptors: &[(&[u8], &str, &str)] = &[
         (include_bytes!("../../dsig-certs/descriptors/buchi_progress.dsig.cbor"),
          "d66a3810ca1a1d6aba7538dbe721b4c4e975c7543a1ca0d5929fb7363eff2d8b", "start"),
-        (include_bytes!("../../dsig-agg/descriptors/guardrail_turn.dsig.cbor"),
-         "2944558460a846d7b442315884a6f4a48f8ffd52fc865756f608ed316e0e8d26", "turn"),
     ];
     let mut check = |n| {
         let points: Vec<_> = (0..3).map(|_| (0..blinded_column_vars(n)).map(|_| rng.ext5()).collect()).collect();

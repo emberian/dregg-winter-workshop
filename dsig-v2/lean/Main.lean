@@ -3,7 +3,7 @@ import Dsig.Emit.WotsMerkleWiring
 import Dsig.Emit.Kat
 import Dsig.DarkCoord.ClearingR1csEmit
 import Dsig.DarkCoord.CircuitsEmit
-import Dsig.Emit.GuardrailDescriptor
+import Dsig.Emit.GuardrailSlab
 import Dsig.CallTree.CallTree
 import Dsig.Emit.CertDescriptors
 import Dsig.Emit.NfaSpec
@@ -52,8 +52,7 @@ Writes every Lean-emitted artifact under `WORKSPACE_ROOT/crates` (default: the r
   `Dsig.DarkCoord.CircuitsEmit.darkCircuits`, and `dsig-dark-coord/tests/kat/dark_circuits.kat.txt`;
 * `dsig-calltree/descriptors/<name>.dsig.cbor` for each of `Dsig.CallTree.callTreeDescriptors`;
 * `dsig-calltree/tests/kat/calltree_kat.txt`;
-* `dsig-agg/descriptors/<name>.dsig.cbor` for each of
-  `Dsig.Emit.Guardrail.guardrailEmittedDescriptors`;
+* `dsig-agg/descriptors/guardrail_*.slbc` (`Dsig.Emit.GuardrailSlab.slbcArtifacts`);
 * `dsig-agg/tests/descriptors/<name>.dsig.cbor` for each of `wotsMerkleWiringMutants` (the
   wiring verifier's falsifiers);
 * `dsig-certs/descriptors/<name>.dsig.cbor` for each of `Dsig.Emit.Certs.certEmittedDescriptors`
@@ -163,10 +162,6 @@ private def allArtifacts (root : System.FilePath) :
   files := files ++ [(ct / "tests" / "kat" / "calltree_kat.txt",
     (Kat.renderLines Dsig.CallTree.callTreeKatLines).toUTF8)]
   let agg := root / "crates" / "dsig-agg"
-  for (name, desc) in Dsig.Emit.Guardrail.guardrailEmittedDescriptors do
-    let (bytes, pin) ← descriptorArtifact name desc
-    files := files ++ [(agg / "descriptors" / s!"{name}.dsig.cbor", bytes)]
-    report := report ++ [s!"{name}\tcbor_bytes={bytes.size}\tcbor_pin={pin}"]
   for (name, desc) in wotsMerkleWiringMutants do
     let (bytes, pin) ← descriptorArtifact name desc
     files := files ++ [(agg / "tests" / "descriptors" / s!"{name}.dsig.cbor", bytes)]
@@ -185,6 +180,7 @@ private def allArtifacts (root : System.FilePath) :
        (root / "crates" / "dsig-sheetpan" / "tests" / "descriptors",
          Dsig.Spine.SheetpanObligationDemo.slbcTestArtifacts),
        (agg / "descriptors", Dsig.Crypto.QromSigAggSlab.slbcArtifacts),
+       (agg / "descriptors", Dsig.Emit.GuardrailSlab.slbcArtifacts),
        (slab / "tests" / "descriptors", Dsig.Compiler.SlabCircuit.slbcKatArtifacts),
        (slab / "tests" / "descriptors",
          [("wfs_dual_rank_demo.slbc", Dsig.Compiler.SlabCircuit.encodeSlabCircuitSlbc
