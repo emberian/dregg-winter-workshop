@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Solana² Cipherclerk",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Signs for Solana test networks and SolanaSquared with Ed25519 and ML-DSA-65, and only what it can read to you.",
   "action": {
     "default_title": "Solana² Cipherclerk",
@@ -10,6 +10,10 @@
   "permissions": [
     "storage",
     "alarms"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*"
   ],
   "content_scripts": [
     {
@@ -37,7 +41,7 @@
     }
   ],
   "content_security_policy": {
-    "extension_pages": "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    "extension_pages": "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self' https: http://127.0.0.1:* http://localhost:*; img-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
   },
   "minimum_chrome_version": "120",
   "background": {

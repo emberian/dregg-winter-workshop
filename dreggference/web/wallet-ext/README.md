@@ -13,6 +13,19 @@ approves, `prover.wasm` is loaded, proves the spend with the engine's own prover
 as a receiver does, and is dropped with its memory. The page gets the proof and the offer's terms. No key, salt or
 amount of the spent note is in them; a site that the user lets see the wallet's notes sees which one becomes spent.
 
+## With a node
+
+The toolbar's page takes the URL of a node that serves wallets (`/network`, `/state`, `/swap`, …). It shows what it would pin before it pins it. Then
+it works the network from its own windows: test notes, shielded swaps and exits, an account in the open with deposits, orders and
+withdrawals, claims on Solana, and where an account that crosses is. Each of these is read and approved as a site's request is.
+
+A node is not believed. The module checks the last header by the pinned committee and a sample of its data, opens accounts under that
+header, and takes a batch's exits only under the header's root. The list of notes is the node's word: a note it makes up cannot be spent,
+and one it keeps back is missing.
+
+To hide from the node who asks, and from relays what is asked, run `solana-squared onion-gateway --route route.toml` and give the wallet the gateway's
+address. The wallet's calls to Solana's RPC do not go that way.
+
 ## Build and check
 
 From `dreggference/web`, after `npm ci`. The module needs the Rust target `wasm32-unknown-unknown`, the Lean toolchain of
@@ -25,6 +38,11 @@ From `dreggference/web`, after `npm ci`. The module needs the Rust target `wasm3
     node --test wallet-ext/tests/                                # who may answer a question, permissions, rates, the vault
     NODE_PATH=~/tools/playwright/node_modules node wallet-ext/playwright-check.mjs
     cargo test -p panzk-zkvm --test solana_squared_wallet_ext    # the engine's code on what the wallet signed
+
+`live-check.mjs` starts a network of processes with `solana-squared localnet` and works the wallet against it in Chromium, through two relays
+when it is given `--relay`. Its head says what to build first.
+
+    NODE_PATH=~/tools/playwright/node_modules node wallet-ext/live-check.mjs --bin target/debug/solana-squared --relay target/debug/dreggference-node
 
 The desk's Solana² page (`src/pages/solana2.ts`) uses the wallet, the extension's or its own, against a ledger on this machine:
 
@@ -41,19 +59,27 @@ from `pqtr-sched`.
 | `wallet-wasm/src/intent.rs`, `solana.rs` | Requests, what each does, and its digest |
 | `wallet-wasm/src/engine.rs` | The files of `panzk-zkvm` the wallet includes: committees, the model gate, guarded accounts |
 | `wallet-wasm/src/light.rs` | A batch header from the pinned committee, with a sample of its data |
+| `wallet-wasm/src/node.rs` | Accounts and exits under a certified header, and the wallet's own L1 transactions |
 | `wallet-wasm/src/guardian.rs`, `notes.rs`, `disclose.rs` | Recovery, payments to this wallet, what a reader is shown |
 | `wallet-wasm/src/spend.rs`, `prover-wasm` | Swaps and exits of shielded notes: what is shown, and the proof |
 | `src/prover.ts` | Loads the prover, one instance a proof |
 | `src/gate.ts` | Who may answer the wallet's questions, permissions, rates |
 | `src/wallet.ts` | The wallet, in the extension and in a page |
+| `src/ledger.ts`, `node.ts` | What the wallet does with the pinned network, and HTTP to the node and to Solana |
 | `src/vault.ts` | The seed at rest: PBKDF2-SHA256 at 600,000 rounds, AES-256-GCM, and a passkey's PRF if asked for |
 
 ## What it does not do
 
 * The wallet knows no deployment until the user pins one. Until then it refuses bridge instructions and SolanaSquared requests.
 * A Solana transaction with an instruction it does not read is refused, whatever the user would say. It reads the System program's
-  transfer, the token programs' transfers and approvals, token account creation, memos, compute budgets, and the pinned vault's deposit
-  and claim. It reads messages of version 0 and legacy ones.
+  transfer, the token programs' transfers, approvals and authorities, token account creation, memos, compute budgets, the pinned vault's
+  deposit, claim and posted message, and accounts of the pinned programs that cross. As in `wallet-authority`, an allowance without a limit,
+  an account named twice and a lookup table refuse the transaction. It reads messages of version 0 and legacy ones.
+* It signs no other instruction of a program, so an app's own calls on the ledger need another wallet. It does not land accounts
+  that come home: `solana-squared claim` does, for anybody.
+* The address of the wallet has room for one account on the ledger: a public one, for orders, or a Solana account, for messages. Whoever is
+  first makes the account at an address. The wallet pays nothing into one that is not under its key.
+* The proof is made on the CPU. `../webgpu-prover` would save about a quarter of the time, and a GPU's driver would see the note that is spent.
 * A spend takes one note. The wallet does not join two notes to make an amount.
 * The ledger chooses the proof's parameters, and the approval names them.
 * In the extension the prover holds the background's one thread until the proof is made, about a second, and the approval window stays in

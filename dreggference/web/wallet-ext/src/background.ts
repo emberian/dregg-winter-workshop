@@ -3,6 +3,7 @@
 // the wallet is locked.
 import { Core } from "./core.ts";
 import { Decisions, type FromWindow, METHODS, Rate, type Sender, type Windows, isOwnPage } from "./gate.ts";
+import { Ledger } from "./ledger.ts";
 import { fetched, prover } from "./prover.ts";
 import { LOCK_MINUTES, type PageRequest, type Store, Wallet } from "./wallet.ts";
 import { CHANNEL, type Reply, encode } from "./wire.ts";
@@ -30,6 +31,7 @@ const store: Store = {
 const LOCK = "lock";
 const wallet = (async () => new Wallet(await Core.load(await fetched(chrome.runtime.getURL("wallet.wasm"))), store,
   (kind, details, attempt, work) => decisions.ask(kind, details, attempt, work), prover(() => fetched(chrome.runtime.getURL("prover.wasm"))), () => { void chrome.alarms.create(LOCK, { delayInMinutes: LOCK_MINUTES }); }))();
+const ledger = wallet.then(w => new Ledger(w));
 async function lock() { (await wallet).lock(); decisions.dismiss(); await chrome.alarms.clear(LOCK); }
 chrome.alarms.onAlarm.addListener(a => { if (a.name === LOCK) void lock(); });
 
@@ -38,7 +40,10 @@ chrome.tabs.onRemoved.addListener(tab => pages.forget(tab));
 
 /** What the toolbar's page may do. */
 async function own(m: Record<string, unknown>): Promise<unknown> {
-  const w = await wallet;
+  const w = await wallet, l = await ledger, amount = (k: string) => {
+    if (typeof m[k] !== "string" || !/^[0-9]{1,19}$/.test(m[k])) throw new Error("Not an amount.");
+    return BigInt(m[k]);
+  };
   switch (m.do) {
     case "state": return { exists: await w.exists(), account: w.account ?? null, permissions: await w.permissions(), network: await w.network() ?? null, passkey: await w.passkey() ?? null, methods: METHODS };
     case "create": {
@@ -48,6 +53,18 @@ async function own(m: Record<string, unknown>): Promise<unknown> {
     case "unlock": return w.unlock(String(m.passphrase), m.prf as string | undefined);
     case "lock": return lock();
     case "network": return w.setNetwork(m.network);
+    case "connect": return l.connect(String(m.url));
+    case "overview": return l.overview();
+    case "quote": return l.quote(m.sell === true, amount("amount"));
+    case "faucet": return l.faucet();
+    case "swap": return l.swap(m.sell === true, amount("amount"), amount("least"));
+    case "exit": return l.exit(String(m.address), amount("amount"));
+    case "open": return l.open();
+    case "deposit": return l.deposit(amount("amount"));
+    case "order": return l.order(m.sell === true, amount("amount"), amount("least"));
+    case "withdraw": return l.withdraw(amount("amount"));
+    case "claim": return l.claim(String(m.id));
+    case "crossing": return l.crossing(String(m.address));
     case "recovery": return w.core.call({ recovery: m.recovery });
     case "forget": {
       await w.forget(String(m.site));

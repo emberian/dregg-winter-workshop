@@ -131,7 +131,7 @@ impl Signs {
 
 record! {
     /// The deployment the user pinned. A page has no say in it.
-    #[derive(Clone, Copy, Debug, Default)]
+    #[derive(Clone, Debug, Default)]
     pub struct Pins {
         /// The program of the L1 vault, and the vault.
         pub bridge: Option<H32>,
@@ -139,6 +139,20 @@ record! {
         /// The digest of the instance's configuration, and its name in a step ledger.
         pub chain: Option<H50>,
         pub instance: Option<H32>,
+        /// Of a step ledger that runs Solana programs: the digest its messages begin their lifetime with, and the programs' addresses.
+        pub solana: Option<H50>,
+        pub programs: Option<Vec<H32>>,
+    }
+}
+
+impl Pins {
+    /// What a Solana message for the instance is known by: a ledger whose receivers run its actions has one name for all.
+    pub fn messages(&self) -> Option<Digest> {
+        self.solana.or(self.chain).map(|c| c.0)
+    }
+
+    pub fn runs(&self, program: &[u8; 32]) -> bool {
+        self.programs.iter().flatten().any(|p| p.0 == *program)
     }
 }
 
@@ -424,7 +438,7 @@ impl Legal<'_> {
     fn transaction(&self, pins: &Pins, me: &[u8; 32]) -> Result<(Vec<Effect>, Vec<([u8; 32], u64)>, Digest), String> {
         let of_message = |m: &Bytes| -> Result<_, String> {
             let msg = Message::parse(&m.0).ok_or("the transaction's message is not one")?;
-            if !msg.is_of(&pinned(pins.chain, "instance")?.0) {
+            if !msg.is_of(&pins.messages().ok_or("no instance is pinned in the wallet's settings")?) {
                 return Err("the message is not of the pinned instance".into());
             }
             Ok((msg.effects(pins, me)?, msg.exits()))
@@ -477,7 +491,7 @@ impl Legal<'_> {
 }
 
 impl KeyDesc {
-    fn digest(&self) -> Digest {
+    pub fn digest(&self) -> Digest {
         match self {
             KeyDesc::Signer { key } => digest50(b"solana-squared.vk.signer/v1", &[&key.0]),
             KeyDesc::Devices { need, devices } => keyset(*need, devices).digest(),

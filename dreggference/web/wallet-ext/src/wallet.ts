@@ -5,7 +5,8 @@ import type { Account, Core, Review } from "./core.ts";
 import { type Attempt, type Kind, type Method, type Permissions, allowed, readPermissions } from "./gate.ts";
 import type { Prove } from "./prover.ts";
 import { type Sealed, open, seal, seedOf } from "./vault.ts";
-import { hex, unhex } from "./wire.ts";
+import { baseUrl } from "./node.ts";
+import { encode, hex, unhex } from "./wire.ts";
 
 /** Test networks only: the wallet signs for no other chain. */
 export const CHAINS = ["solana:devnet", "solana:localnet"] as const;
@@ -15,23 +16,26 @@ export type Store = { get(key: string): Promise<unknown>; set(key: string, value
 /** Ask the user. After a yes the question stays in sight until `work` ends. */
 export type Ask = <T>(kind: Kind, details: unknown, attempt?: Attempt, work?: Promise<unknown>) => Promise<T | undefined>;
 
-/** The deployment the user pinned. The wallet connects to neither URL: a connected page is told them. */
+/** The deployment the user pinned. The wallet asks these two and nobody else (`ledger.ts`), and tells a connected page of them. */
 export type Network = {
+  /** `rpc` is Solana's, `sequencer` a node that serves wallets. */
   name: string; rpc: string; sequencer: string;
   /** The L1 vault's program and its address, the digest of the instance's configuration, its name in a step ledger, and the committee's first entry. */
   bridge: string; vault: string; chain: string; instance: string; anchor: string;
+  /** Where the ledger runs Solana programs: what its messages are known by, and the programs, each fixed for good at its address on L1. */
+  solana: string | null; programs: string[];
 };
-const SHAPE: Record<Exclude<keyof Network, "name" | "rpc" | "sequencer">, number> = { bridge: 32, vault: 32, chain: 50, instance: 32, anchor: 156 };
+const SHAPE: Record<Exclude<keyof Network, "name" | "rpc" | "sequencer" | "solana" | "programs">, number> = { bridge: 32, vault: 32, chain: 50, instance: 32, anchor: 156 };
 
 export function readNetwork(v: unknown): Network {
   const n = v as Record<string, unknown> | null;
   if (!n || typeof n !== "object" || typeof n.name !== "string" || !n.name.trim() || n.name.length > 64) throw new Error("A network has a name.");
-  for (const k of ["rpc", "sequencer"] as const) {
-    const u = typeof n[k] === "string" && URL.canParse(n[k]) ? new URL(n[k]) : undefined;
-    if (!u || u.username || !(u.protocol === "https:" || (u.protocol === "http:" && ["localhost", "127.0.0.1"].includes(u.hostname)))) throw new Error("The " + k + " is not an https URL.");
-  }
-  for (const [k, bytes] of Object.entries(SHAPE)) if (typeof n[k] !== "string" || !/^[0-9a-f]+$/.test(n[k]) || n[k].length !== 2 * bytes) throw new Error(k + " is not " + bytes + " bytes in hex.");
-  return Object.fromEntries(["name", "rpc", "sequencer", ...Object.keys(SHAPE)].map(k => [k, n[k]])) as Network;
+  const of = (x: unknown, bytes: number) => typeof x === "string" && x.length === 2 * bytes && /^[0-9a-f]+$/.test(x);
+  for (const [k, bytes] of Object.entries(SHAPE)) if (!of(n[k], bytes)) throw new Error(k + " is not " + bytes + " bytes in hex.");
+  const solana = n.solana ?? null, programs = n.programs ?? [];
+  if (solana !== null && !of(solana, 50)) throw new Error("solana is not 50 bytes in hex.");
+  if (!Array.isArray(programs) || programs.length > 64 || !programs.every(p => of(p, 32)) || (programs.length > 0 && solana === null)) throw new Error("programs is not a list of addresses in hex.");
+  return { name: n.name, rpc: baseUrl(n.rpc, "rpc"), sequencer: baseUrl(n.sequencer, "sequencer"), ...Object.fromEntries(Object.keys(SHAPE).map(k => [k, n[k]])), solana, programs } as Network;
 }
 
 /** What a page asks. `account` is the address it was given. */
@@ -63,6 +67,7 @@ type Found = { commitment: string; leafIndex: string; asset: string; amount: str
 
 const METHOD_OF: Record<string, Method> = { message: "signMessage", transaction: "signTransaction", shieldedSwap: "spendNotes", shieldedExit: "spendNotes" };
 const random = () => crypto.getRandomValues(new Uint8Array(32));
+const OWN = "This wallet";
 const DECLINED = "The request was declined.";
 
 export class Wallet {
@@ -128,14 +133,18 @@ export class Wallet {
     });
   }
 
-  async network(): Promise<Network | undefined> { return await this.store.get("network") as Network | undefined; }
+  async network(): Promise<Network | undefined> {
+    const n = await this.store.get("network");
+    return n === undefined ? undefined : readNetwork(n);
+  }
 
   /** Pin another deployment, when the user has seen what changes. Every site's permissions end with the old one. */
   async setNetwork(v: unknown): Promise<boolean> {
     const next = readNetwork(v), now = await this.network();
     const anchor = this.core.call<{ instance: string }>({ anchor: { anchor: next.anchor } });
     if (anchor.instance !== next.vault) throw new Error("The committee's entry is of another vault.");
-    const diff = Object.keys(next).map(k => ({ field: k, from: now?.[k as keyof Network] ?? null, to: next[k as keyof Network] })).filter(d => d.from !== d.to);
+    const said = (n: Network | undefined, k: keyof Network) => { const v = n?.[k]; return v === undefined ? null : Array.isArray(v) ? v.join("\n") || "none" : v ?? "none"; };
+    const diff = (Object.keys(next) as (keyof Network)[]).map(k => ({ field: k, from: said(now, k), to: said(next, k)! })).filter(d => d.from !== d.to && !(d.from === null && d.to === "none"));
     if (!diff.length) return true;
     if (await this.ask<boolean>("network", { diff, anchor }) !== true) return false;
     await this.#write(async () => { await this.store.set("permissions", {}); await this.store.set("network", next); });
@@ -191,7 +200,7 @@ export class Wallet {
       case "notes":
         await this.#allow(origin, "viewNotes");
         await this.#unlocked(origin);
-        return this.core.call({ holdings: { of: r.of, pins: await this.#pins() } });
+        return this.core.call({ holdings: { of: r.of, pins: await this.pins() } });
       case "requestDisclosure": return this.#disclose(origin, r.about);
       case "sign": return this.#sign(origin, r);
       default: throw new Error("Not a request this wallet knows.");
@@ -205,7 +214,17 @@ export class Wallet {
     await this.#allow(origin, METHOD_OF[Object.keys(request)[0] ?? ""] ?? "signPqLeg");
     const { address } = await this.#unlocked(origin);
     if (r.account !== address) throw new Error("Unknown account.");
-    const pins = await this.#pins(), name = (await this.network())?.name ?? null;
+    return this.#approved(origin, request);
+  }
+
+  /** What the wallet's own page asks for. It is read, shown and approved as a site's request is; the site is the wallet. */
+  async approve(request: Record<string, unknown>): Promise<Record<string, unknown>> {
+    await this.#unlocked(OWN);
+    return this.#approved(OWN, JSON.parse(JSON.stringify(encode(request))) as Record<string, unknown>);
+  }
+
+  async #approved(origin: string, request: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const pins = await this.pins(), name = (await this.network())?.name ?? null;
     const review = this.core.call<Review>({ review: { request, pins } });
     // A proof authorizes a spend of a note, made here and now, while the user looks on.
     const proves = METHOD_OF[Object.keys(request)[0] ?? ""] === "spendNotes";
@@ -220,9 +239,9 @@ export class Wallet {
     } finally { done(); }
   }
 
-  async #pins(): Promise<Record<string, string>> {
+  async pins(): Promise<Record<string, unknown>> {
     const n = await this.network();
-    return n ? { bridge: n.bridge, vault: n.vault, chain: n.chain, instance: n.instance } : {};
+    return n ? { bridge: n.bridge, vault: n.vault, chain: n.chain, instance: n.instance, solana: n.solana, programs: n.programs } : { programs: [] };
   }
 
   async #disclose(origin: string, about: DisclosureRequest): Promise<unknown> {

@@ -9,7 +9,8 @@ use dsig_field::keccak::digest50_framed as digest50;
 #[allow(dead_code)]
 pub mod operator;
 #[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/qwen_gate.rs"]
-#[allow(dead_code)]
+// The wallet has no screen to know, so what comes after one is never reached.
+#[allow(dead_code, unreachable_code, unused_variables)]
 pub mod qwen_gate;
 
 #[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/guarded_wallet.rs"]

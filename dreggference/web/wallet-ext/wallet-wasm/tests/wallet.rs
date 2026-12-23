@@ -116,6 +116,83 @@ fn transfer(me: &Value, n: u64) -> (Vec<u8>, Vec<u8>) {
     message(me, [0; 32], &[&[2, 0, 0, 0][..], &n.to_le_bytes()].concat(), &[0, 1])
 }
 
+/// A message for the pinned instance's ledger or for L1, by its lifetime. `extra` are its accounts after the wallet's.
+fn built(me: &Value, lifetime: [u8; 32], extra: &[[u8; 32]], instructions: &[(u8, &[u8], Vec<u8>)]) -> Vec<u8> {
+    let len = |n: usize| if n < 128 { vec![n as u8] } else { vec![(n & 127) as u8 | 128, (n >> 7) as u8] };
+    let ix = instructions.iter().flat_map(|(p, a, d)| [&[*p][..], &len(a.len()), a, &len(d.len()), d].concat());
+    let mut m = [&[1, 0, 1][..], &len(1 + extra.len()), &un(&me["publicKey"]), extra.as_flattened(), &lifetime].concat();
+    m.extend(len(instructions.len()));
+    m.extend(ix);
+    m
+}
+
+fn un(v: &Value) -> Vec<u8> {
+    let s = v.as_str().unwrap();
+    (0..s.len() / 2).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap()).collect()
+}
+
+fn unsigned(m: &[u8]) -> Value {
+    json!({ "transaction": { "transaction": hex(&[&[1][..], &[0; 64], m].concat()) } })
+}
+
+/// A message is the ledger's by the digest of the programs it runs, and an account crosses only by a program that was pinned.
+#[test]
+fn messages_and_crossings_of_the_pinned_network_alone() {
+    let me = me();
+    let mut pins = pins();
+    pins["solana"] = json!(hex(&[12; 50]));
+    pins["programs"] = json!([hex(&[0xc0; 32])]);
+    let look = |m: &[u8], pins: &Value| ask1("review", json!({ "request": unsigned(m), "pins": pins })).unwrap();
+    let below = |of: u8| { let mut l = [of; 32]; l[24..].copy_from_slice(&3u64.to_le_bytes()); l };
+    let (bridge, vault, inner) = ([97; 32], [8; 32], *b"SolanaSquared bridge program v1.");
+    let pay = [&[2, 0, 0, 0][..], &7u64.to_le_bytes()].concat();
+    let sends = |l| built(&me, l, &[[5; 32], [0; 32]], &[(2, &[0, 1], pay.clone())]);
+    assert!(text_of(&look(&sends(below(12)), &pins)).contains("the pinned SolanaSquared instance"));
+    assert!(text_of(&look(&sends(below(11)), &pins)).contains("Solana L1"), "the ledger's own name is not what its messages have");
+
+    // Through L1's queue: what the message does is said, and one of another network is refused.
+    let post = |m: &[u8]| {
+        let data = [&[80][..], &20_000u64.to_le_bytes(), &un(&me["publicKey"]), m].concat();
+        built(&me, [9; 32], &[vault, [6; 32], [0; 32], bridge], &[(4, &[0, 1, 2, 3, 0], data)])
+    };
+    let text = text_of(&look(&post(&sends(below(12))), &pins));
+    assert!(text.contains("Posts a message to SolanaSquared: with 0.00002 SOL") && text.contains("Transfer: 0.000000007 SOL") && text.matches("Network fee").count() == 1, "{text}");
+    assert!(look(&post(&sends(below(13))), &pins)["refused"].as_str().unwrap().contains("not of the pinned network"));
+
+    // Down, by the pinned program; by another; to another vault.
+    let leave = |program: [u8; 32], to: [u8; 32]| {
+        let data = [&b"SSQcross"[..], &[0, 255]].concat();
+        built(&me, [9; 32], &[[0xc1; 32], [1; 32], [2; 32], to, [3; 32], [4; 32], [0; 32], bridge, program], &[(9, &[1, 2, 0, 3, 4, 5, 6, 7, 8, 0], data)])
+    };
+    assert!(text_of(&look(&leave([0xc0; 32], vault), &pins)).contains("Sends an account to SolanaSquared"));
+    assert!(look(&leave([0xc2; 32], vault), &pins)["refused"].as_str().unwrap().contains("does not read"));
+    assert!(look(&leave([0xc0; 32], [7; 32]), &pins)["refused"].as_str().unwrap().contains("somewhere else"));
+    // Home: given up below, and sent on by the bridge there.
+    let data = [&b"SSQcross"[..], &[0, 255]].concat();
+    let home = built(&me, below(12), &[[0xc1; 32], [1; 32], [0; 32], inner, [0xc0; 32]], &[
+        (5, &[1, 2, 0, 3, 4, 3, 3, 3, 4, 0], data), (4, &[1], [&[4][..], &9u64.to_le_bytes(), &[1; 32]].concat()),
+    ]);
+    let text = text_of(&look(&home, &pins));
+    assert!(text.contains("Gives an account up to go home") && text.contains("Sends an account home"), "{text}");
+}
+
+/// As `wallet-authority` decodes them: no allowance without a limit, no account twice, no lookup tables, and no accounts nobody named.
+#[test]
+fn token_instructions_have_one_meaning() {
+    let me = me();
+    let token = [6, 221, 246, 225, 215, 101, 161, 147, 217, 203, 225, 70, 206, 235, 121, 172, 28, 180, 133, 237, 95, 91, 55, 145, 58, 140, 245, 133, 126, 255, 0, 169];
+    let of = |accounts: &[u8], data: Vec<u8>| review(&unsigned(&built(&me, [9; 32], &[[5; 32], [6; 32], token], &[(3, accounts, data)])));
+    let approve = |n: u64| [&[4][..], &n.to_le_bytes()].concat();
+    assert!(text_of(&of(&[1, 2, 0], approve(5))).contains("may take up to 5"));
+    assert!(of(&[1, 2, 0], approve(u64::MAX))["refused"].as_str().unwrap().contains("without a limit"));
+    assert!(of(&[1, 2, 0, 1], approve(5))["refused"].as_str().unwrap().contains("has 4 accounts"));
+    assert!(text_of(&of(&[1, 0], [&[6, 2, 1][..], &[7; 32]].concat())).contains("Gives an authority away: over all it holds"));
+    let twice = built(&me, [9; 32], &[[5; 32], [5; 32], [0; 32]], &[(3, &[0, 1], [&[2, 0, 0, 0][..], &7u64.to_le_bytes()].concat())]);
+    assert!(review(&unsigned(&twice))["refused"].is_string());
+    let text = text_of(&of(&[1, 2, 0], approve(5)));
+    assert!(text.contains("Network fee: up to 0.000005 SOL"), "{text}");
+}
+
 fn message(me: &Value, program: [u8; 32], data: &[u8], accounts: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let payer: Vec<u8> = (0..32).map(|i| u8::from_str_radix(&me["publicKey"].as_str().unwrap()[2 * i..2 * i + 2], 16).unwrap()).collect();
     let len = |n: usize| if n < 128 { vec![n as u8] } else { vec![(n & 127) as u8 | 128, (n >> 7) as u8] };
@@ -268,6 +345,19 @@ fn certificate(keys: &[SigningKey], m: &[u8], who: &[usize]) -> Certificate {
     Certificate { members: keys.iter().map(|k| k.verifying_key().to_bytes()).collect(), signatures: who.iter().map(|&i| (i as u32, keys[i].sign(m).to_bytes())).collect() }
 }
 
+/// `p` with its header's sample and certificate made again by `keys`.
+fn resampled(p: &Package, keys: &[SigningKey]) -> Package {
+    let words: Vec<GF2_64> = (0..1u64 << p.word_vars).map(|i| GF2_64(i.wrapping_mul(0x9e37_79b9_7f4a_7c15))).collect();
+    let (_, state) = commit_zoda(&p.plan, &words).unwrap();
+    let mut t = BinTranscript::new(b"solana-squared/availability/v1");
+    t.absorb_header(b"header", &p.header.to_bytes());
+    t.absorb_header(b"published", &p.published);
+    let col: Vec<_> = (0..p.plan.col_vars).map(|_| t.challenge_ext()).collect();
+    let row: Vec<_> = (0..p.plan.row_vars).map(|_| t.challenge_ext()).collect();
+    let (sample, _) = open_zoda_mle(&state, &row, &col, &mut t).unwrap();
+    Package { cert: certificate(keys, &cert_message(&p.header.digest(&H)), &[1, 2, 3]), sample, ..p.clone() }
+}
+
 /// A header of `2^word_vars` words of data, two hand-offs from the anchor, as a sequencer shows it.
 fn package(word_vars: u8) -> (Handoff, Package) {
     let sets = [committee(10), committee(20), committee(30)];
@@ -291,6 +381,95 @@ fn package(word_vars: u8) -> (Handoff, Package) {
     let (sample, _) = open_zoda_mle(&state, &row, &col, &mut t).unwrap();
     let cert = certificate(&sets[2], &cert_message(&header.digest(&H)), &[1, 2, 3]);
     (anchor, Package { walk, header, cert, word_vars, published, plan, sample })
+}
+
+/// An account opens under the header that the committee signed, at its own address and with its own bytes.
+#[test]
+fn an_account_is_taken_under_a_certified_header() {
+    use dsig_solana_wire::crossing::marked;
+    use dsig_solana_wire::ledger_run::{Dg, ZERO, bytes, chain_from};
+    use solana2_wallet::engine::step::wide;
+    let me = me();
+    let mine: Vec<u8> = un(&me["publicKey"]);
+    let signer = un(&ask(json!("signerKey")).unwrap());
+    let key = |a: &[u8]| -> Dg { short(&[a, &[0; 18]].concat()) };
+    let (owner, data) = ([0xc0; 32], vec![1, 2, 3]);
+    let under = |vk: Dg| [key(&mine), vk, [5, 9, 0, 0], ZERO, [1, 0, 0, 0], [2, 1_000, 7, 50]];
+    let sol = [key(&[0xc1; 32]), marked(4, &owner, &data), [1, 5_000, 0, 0], ZERO, ZERO, ZERO];
+    // A state of one record, with siblings of zero.
+    let shown = |rec: [Dg; 6]| {
+        let v = (0..32).fold(chain_from(ZERO, &rec), |v, l| if rec[0][0] >> l & 1 == 1 { dsig_solana_wire::ledger_run::compress(&ZERO, &v) } else { dsig_solana_wire::ledger_run::compress(&v, &ZERO) });
+        let a = chain_from(ZERO, &[v, ZERO, [0, 3, 0, 0]]);
+        let state = wide(&chain_from(ZERO, &[a, ZERO, [8, 6, 0, 0]]));
+        let words: Vec<u8> = [&[ZERO, ZERO, [8, 0, 6, 0]][..], &rec, &[ZERO; 32]].concat().iter().flat_map(bytes).collect();
+        let (anchor, mut p) = package(8);
+        p.header.post_state = state;
+        (anchor, p, [&[2][..], &words].concat())
+    };
+    let ask_ = |(anchor, p, opening): &(Handoff, Package, Vec<u8>), address: &[u8], held: Value| {
+        let sets = committee(30);
+        // The sample is bound to the header: it is made again for the state.
+        let p = resampled(p, &sets);
+        call(json!({ "verifyAccount": { "anchor": hex(&anchor.to_bytes()), "account": { "address": hex(address), "opening": hex(opening), "held": held } } }).to_string().as_bytes(), &p.to_bytes())
+            .map(|v| serde_json::from_str::<Value>(&v.to_string()).unwrap())
+    };
+    let good = shown(under(short(&signer)));
+    let a = ask_(&good, &mine, Value::Null).unwrap();
+    assert_eq!((&a["lamports"], &a["tokens"], &a["nonce"], &a["mine"]), (&json!("1000"), &json!("50"), &json!("9"), &json!(true)));
+    assert_eq!(ask_(&shown(under([3; 4])), &mine, Value::Null).unwrap()["mine"], false, "whoever was first there has another key");
+    assert!(ask_(&good, &[9; 32], Value::Null).unwrap_err().contains("another account"));
+    let mut richer = good.clone();
+    richer.2[1 + 96 + 5 * 32 + 9] ^= 1;
+    assert!(ask_(&richer, &mine, Value::Null).unwrap_err().contains("does not open"));
+    let purse = shown([key(&mine), dsig_solana_wire::ledger_run::EMPTY_DATA, [1, 700, 0, 0], ZERO, ZERO, ZERO]);
+    let a = ask_(&purse, &mine, Value::Null).unwrap();
+    assert_eq!((&a["lamports"], &a["plain"], &a["mine"]), (&json!("700"), &json!(true), &json!(false)));
+    let held = |b: &[u8], n: &str| json!({ "owner": hex(&owner), "data": hex(b), "number": n });
+    let s = shown(sol);
+    assert_eq!(ask_(&s, &[0xc1; 32], held(&data, "4")).unwrap()["held"]["data"], "010203");
+    for bad in [held(&[1, 2, 4], "4"), held(&data, "5"), Value::Null] {
+        assert!(ask_(&s, &[0xc1; 32], bad).is_err());
+    }
+}
+
+/// What a batch pays is the header's, and a claim is read by the wallet as any page's transaction is.
+#[test]
+fn own_l1_transactions_are_read_like_anybodys() {
+    use dsig_solana_wire::bridge_vault::{B_CLAIMED, B_PAYER, BATCH_LEN, VAULT_LEN, exit_leaf, exit_node};
+    use dsig_solana_wire::ledger_run::Crossing;
+    let me = me();
+    let to = [0x42; 32];
+    let exits = json!([{ "to": hex(&[7; 32]), "lamports": "5", "kind": "0", "data": hex(&[0; 32]) }, { "to": hex(&to), "lamports": "30000000", "kind": "0", "data": hex(&[0; 32]) }]);
+    let leaf = |i: u32, a: [u8; 32], n| exit_leaf(&H, &[8; 32], 41, i, &Crossing::value(short(&[&a[..], &[0; 18]].concat()), n));
+    let mut level = vec![[0u8; 32]; 256];
+    (level[0], level[1]) = (leaf(0, [7; 32], 5), leaf(1, to, 30_000_000));
+    while level.len() > 1 {
+        level = level.chunks(2).map(|c| exit_node(&H, &c[0], &c[1])).collect();
+    }
+    let header = Header { exits_root: level[0], ..package(8).1.header };
+    let of = json!({ "header": hex(&header.to_bytes()), "exits": exits });
+    let mut record = vec![0u8; BATCH_LEN];
+    record[B_PAYER..B_PAYER + 32].fill(0x55);
+    let ask_ = |v: Value, blob: &[u8]| call(v.to_string().as_bytes(), blob).map(|v| serde_json::from_str::<Value>(&v.to_string()).unwrap());
+    let paying = |of: &Value, record: &[u8]| ask_(json!({ "exits": { "pins": pins(), "of": of, "to": hex(&to) } }), record);
+    assert_eq!(paying(&of, &record).unwrap(), json!([{ "index": 1, "claimed": false }]));
+    assert_eq!(paying(&of, &[]).unwrap()[0]["claimed"], true, "a record that is closed has nothing left");
+    let mut more = of.clone();
+    more["exits"][1]["lamports"] = json!("30000001");
+    assert!(paying(&more, &record).unwrap_err().contains("not the ones"));
+    let claim = |record: &[u8]| ask_(json!({ "claim": { "pins": pins(), "claim": { "of": of, "index": 1, "blockhash": hex(&[9; 32]) } } }), record);
+    let tx = claim(&record).unwrap();
+    let r = review(&json!({ "transaction": { "transaction": tx } }));
+    assert!(text_of(&r).contains("Claim an exit: 0.03 SOL to") && text_of(&r).contains("exit 1 of batch 41"), "{r}");
+    record[B_CLAIMED] = 2;
+    assert!(claim(&record).unwrap_err().contains("claimed already"));
+
+    let mut vault = vec![0u8; VAULT_LEN];
+    vault[..8].copy_from_slice(b"SSQVAULT");
+    let deposit = json!({ "deposit": { "pins": pins(), "deposit": { "to": me["publicKey"], "lamports": "2000000000", "blockhash": hex(&[9; 32]) } } });
+    let r = review(&json!({ "transaction": { "transaction": ask_(deposit.clone(), &vault).unwrap() } }));
+    assert!(text_of(&r).contains("Deposit into SolanaSquared: 2 SOL"), "{r}");
+    assert!(ask_(deposit, &vault[1..]).is_err());
 }
 
 #[test]

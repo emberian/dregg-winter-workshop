@@ -22,6 +22,7 @@ pub mod guardian;
 pub mod intent;
 pub mod keys;
 pub mod light;
+pub mod node;
 pub mod notes;
 pub mod solana;
 pub mod spend;
@@ -34,6 +35,7 @@ use json::{Hex, Json, Value};
 use keys::Keys;
 
 // `qwen_gate` finds its claims under this name.
+extern crate self as dreggference_moe_verify;
 extern crate self as dreggference_qwen_verify;
 
 /// The claims of `dreggference_qwen_verify`, without its receipts. A wallet knows no model's [`claim::Screen`], so it runs no move of a
@@ -58,6 +60,28 @@ pub mod claim {
         }
 
         pub fn token(&self, _: &Withdrawal, _: &[u8]) -> Result<u32, String> {
+            match *self {}
+        }
+    }
+}
+
+/// The screen of `dreggference_moe_verify`, of which a wallet has none either.
+pub mod screen {
+    use crate::claim::{Ruling, Withdrawal, Word};
+
+    #[derive(Clone, Copy, Debug)]
+    pub enum MoeScreen {}
+
+    impl MoeScreen {
+        pub fn model_commitment(&self) -> Word {
+            match *self {}
+        }
+
+        pub fn policy_commitment(&self) -> Word {
+            match *self {}
+        }
+
+        pub fn rule(&self, _: &[Withdrawal], _: &[u8]) -> Result<Vec<Ruling>, String> {
             match *self {}
         }
     }
@@ -103,6 +127,24 @@ choice! {
         Authorize { request: Box<intent::Request>, pins: intent::Pins, shown: Hex<50>, random: Hex<32> },
         /// Check a batch header, its committee and a sample of its data. The blob is a [`light::Package`].
         VerifyLight { anchor: Hex<{ light::ANCHOR_BYTES }> },
+        /// Check an account that a node shows. The blob is the [`light::Package`] of the batch it is of.
+        VerifyAccount { anchor: Hex<{ light::ANCHOR_BYTES }>, account: node::Account },
+        /// Where the pinned vault, the record of batch `seq` and the shell of `account` are on L1.
+        Places { pins: intent::Pins, seq: Option<json::Num>, account: Option<Hex<32>> },
+        /// What the pinned vault's account on L1 says. The blob is its data.
+        Vault,
+        /// What the shell of `account` says. The blob is its data.
+        Shell { pins: intent::Pins, account: Hex<32> },
+        /// The numbers of the exits of a batch that pay `to`, each checked against the header, with those L1 has as claimed. The blob is the
+        /// batch's record, empty where there is none.
+        Exits { pins: intent::Pins, of: node::Exits, to: Hex<32> },
+        /// An unsigned L1 transaction, for [`Call::Review`]. The blob is the vault's data, or the batch's record.
+        Deposit { pins: intent::Pins, deposit: node::Deposit },
+        Claim { pins: intent::Pins, claim: node::Claim },
+        /// An unsigned message for the ledger that takes lamports of the wallet's Solana account there to L1.
+        Home { pins: intent::Pins, lamports: json::Num, nonce: json::Num },
+        /// What an account of the ledger is under that this wallet's Ed25519 key signs for.
+        SignerKey,
         /// What an anchor says, for the user to compare.
         Anchor { anchor: Hex<{ light::ANCHOR_BYTES }> },
         /// Whether guardians' releases satisfy a recovery formula.
@@ -139,6 +181,18 @@ pub fn call(request: &[u8], blob: &[u8]) -> Result<Value, String> {
         Call::Authorize { request, pins, shown, random } => with_keys(|k| k.authorize(&request, &pins, &shown.0, &random.0)),
         Call::VerifyLight { anchor } => out(light::verify(&anchor.0, blob)?),
         Call::Anchor { anchor } => out(light::anchor(&anchor.0)?),
+        Call::VerifyAccount { anchor, account } => {
+            let me = KEYS.with_borrow(|k| k.as_ref().map(Keys::account));
+            out(account.verify(&anchor.0, blob, me.as_ref())?)
+        }
+        Call::Places { pins, seq, account } => out(node::places(&pins, seq, account)?),
+        Call::Vault => out(node::vault(blob)?),
+        Call::Shell { pins, account } => out(node::shell(&account.0, blob, &pins)?),
+        Call::Exits { pins, of, to } => out(of.paying(&pins, &to.0)?.into_iter().map(|index| node::Mine { index, claimed: node::claimed(blob, index) }).collect::<Vec<_>>()),
+        Call::Deposit { pins, deposit } => with_keys(|k| out(deposit.transaction(&pins, &k.account().public_key.0, blob)?)),
+        Call::Claim { pins, claim } => with_keys(|k| out(claim.transaction(&pins, &k.account().public_key.0, blob)?)),
+        Call::Home { pins, lamports, nonce } => with_keys(|k| out(node::home(&pins, &k.account().public_key.0, lamports, nonce)?)),
+        Call::SignerKey => with_keys(|k| out(Hex(intent::KeyDesc::Signer { key: k.account().public_key }.digest()))),
         Call::Recovery(r) => out(r.check()?),
         Call::Address { nonce } => with_keys(|k| out(k.notes().address(nonce.0))),
         Call::Scan { records, scope } => with_keys(|k| out(k.notes().scan(&records, &scope.0))),

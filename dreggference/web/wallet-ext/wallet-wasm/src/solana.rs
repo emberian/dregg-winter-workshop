@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Solana messages, legacy and version 0, read into effects. An instruction that is not read whole refuses its transaction.
 
-use dsig_solana_wire::bridge_vault::{CLAIM, CLAIM_DATA, CLAIM_KIND, DEPOSIT};
+use dsig_solana_wire::bridge_vault::{CLAIM, CLAIM_DATA, CLAIM_KIND, DEPOSIT, POST, message_signers};
 use dsig_solana_wire::claim_run::BRIDGE;
 use dsig_solana_wire::ledger_run::{BACK, VALUE};
 
@@ -56,12 +56,20 @@ const fn unbase58(s: &str) -> Address {
     out
 }
 
-const SYSTEM: Address = [0; 32];
-const BUDGET: Address = unbase58("ComputeBudget111111111111111111111111111111");
+pub const SYSTEM: Address = [0; 32];
+pub const BUDGET: Address = unbase58("ComputeBudget111111111111111111111111111111");
 const TOKEN: Address = unbase58("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
 const TOKEN_2022: Address = unbase58("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
 const ASSOCIATED: Address = unbase58("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
 const MEMO: Address = unbase58("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
+
+/// How an instruction begins by which a program sends its account to the other side of a bridge, or fetches it: `solana_crossing::{TAG, LEAVE, FETCH}`.
+/// The bump of the program's signing address follows.
+const LEAVE: &[u8] = b"SSQcross\0";
+const FETCH: &[u8] = b"SSQcross\x01";
+const FEE: &str = "Network fee";
+/// What a transaction pays for each signature.
+const SIGNATURE_FEE: u64 = 5_000;
 
 struct Instruction {
     program: usize,
@@ -77,6 +85,8 @@ pub struct Message {
     lifetime: Address,
     instructions: Vec<Instruction>,
     legacy: bool,
+    /// It has accounts from lookup tables.
+    tables: bool,
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -132,8 +142,10 @@ impl Message {
                 Some(Instruction { program, accounts, data: r.take(n)?.to_vec() })
             })
             .collect::<Option<_>>()?;
+        let mut tables = false;
         if !legacy {
             for _ in 0..r.len()? {
+                tables = true;
                 r.address()?;
                 for _ in 0..2 {
                     let n = r.len()?;
@@ -141,7 +153,8 @@ impl Message {
                 }
             }
         }
-        r.0.is_empty().then_some(Message { signers, keys, lifetime, instructions, legacy })
+        let twice = keys.iter().enumerate().any(|(i, k)| keys[..i].contains(k));
+        (r.0.is_empty() && !twice).then_some(Message { signers, keys, lifetime, instructions, legacy, tables })
     }
 
     pub fn signer(&self, key: &Address) -> Option<usize> {
@@ -149,7 +162,7 @@ impl Message {
     }
 
     fn key(&self, i: usize) -> Result<&Address, String> {
-        self.keys.get(i).ok_or_else(|| "an account comes from a lookup table, which the wallet cannot see".into())
+        self.keys.get(i).ok_or_else(|| "an instruction names an account that the message does not have".into())
     }
 
     /// Whether it is of the SolanaSquared instance with the configuration `chain`.
@@ -168,7 +181,10 @@ impl Message {
 
     /// Every instruction, in words. `Err` for one the wallet does not read.
     pub fn effects(&self, pins: &Pins, me: &Address) -> Result<Vec<Effect>, String> {
-        let inside = pins.chain.is_some_and(|c| self.is_of(&c.0));
+        let inside = pins.messages().is_some_and(|c| self.is_of(&c));
+        if self.tables {
+            return Err("accounts come from a lookup table, which the wallet cannot see".into());
+        }
         let named = |k: &Address| if k == me { format!("{} (you)", base58(k)) } else { base58(k) };
         let mut out = vec![if inside {
             info("Runs in", "the pinned SolanaSquared instance")
@@ -180,9 +196,12 @@ impl Message {
         for (n, ix) in self.instructions.iter().enumerate() {
             let program = self.key(ix.program)?;
             let at = |i: usize| ix.accounts.get(i).ok_or("an instruction names too few accounts".to_string()).and_then(|k| self.key(*k));
+            // An instruction with more accounts than its program needs may mean more than its data says.
+            let exactly = |k: usize| if ix.accounts.len() == k { Ok(()) } else { Err(format!("instruction {} has {} accounts where it needs {k}", n + 1, ix.accounts.len())) };
             let unread = || format!("instruction {} calls {} with {} bytes that the wallet does not read", n + 1, base58(program), ix.data.len());
             match (*program, &ix.data[..]) {
                 (SYSTEM, [2, 0, 0, 0, amount @ ..]) if amount.len() == 8 => {
+                    exactly(2)?;
                     out.push(pays(at(0)? == me, "Transfer", format!("{} from {} to {}", sol(le(amount)), named(at(0)?), named(at(1)?))));
                 }
                 (BUDGET, [2, x @ ..]) if x.len() == 4 => limit = u32::from_le_bytes(x.try_into().expect("4 bytes")) as u64,
@@ -190,6 +209,15 @@ impl Message {
                 (BUDGET, [4, x @ ..]) if x.len() == 4 => {}
                 (TOKEN | TOKEN_2022, d) => {
                     let amount = |d: &[u8]| le(d);
+                    exactly(match d.first() {
+                        Some(3 | 4 | 9) => 3,
+                        Some(12 | 13) => 4,
+                        Some(5 | 6) => 2,
+                        _ => ix.accounts.len(),
+                    })?;
+                    if matches!(d, [4 | 13, x @ ..] if x.starts_with(&[0xff; 8])) {
+                        return Err("an allowance without a limit".into());
+                    }
                     match d {
                         [3, x @ ..] if x.len() == 8 => out.push(pays(at(2)? == me, "Token transfer", format!(
                             "{} base units from token account {} to token account {}. The transaction does not say of which mint", amount(x), named(at(0)?), named(at(1)?)))),
@@ -199,6 +227,9 @@ impl Message {
                             "{} may take up to {} base units from token account {}, at any later time", named(at(1)?), amount(x), named(at(0)?)))),
                         [13, x @ .., decimals] if x.len() == 8 => out.push(danger("Lets another spend", format!(
                             "{} may take up to {} of mint {} from token account {}, at any later time", named(at(2)?), units(amount(x), *decimals), named(at(1)?), named(at(0)?)))),
+                        [6, kind, to @ ..] if matches!(to.len(), 1 | 33) && to[0] == u8::from(to.len() == 33) => out.push(danger("Gives an authority away", format!(
+                            "{} of {}: {}", ["to mint", "to freeze", "over all it holds", "to close it"].get(*kind as usize).ok_or_else(unread)?, named(at(0)?),
+                            if to.len() == 1 { "to nobody, for good".into() } else { format!("to {}", named(to[1..].try_into().expect("32 bytes"))) }))),
                         [5] => out.push(info("Ends an approval", format!("on token account {}", named(at(0)?)))),
                         [9] => out.push(warn("Closes a token account", format!("{}. Its lamports go to {}", named(at(0)?), named(at(1)?)))),
                         [17] => out.push(info("Counts wrapped SOL", format!("of token account {}", named(at(0)?)))),
@@ -213,6 +244,24 @@ impl Message {
                     "{} from {} into the instance at {}, for its account {}", sol(le(d)), named(at(0)?), named(at(1)?), account(&d[8..], me)))),
                 (BRIDGE, [1, d @ ..]) if inside && d.len() == 40 => out.push(pays(at(0)? == me, "Exit", format!(
                     "{} from {} to the address above {}", sol(le(d)), named(at(0)?), named(d[8..].try_into().expect("32 bytes"))))),
+                (BRIDGE, [4, d @ ..]) if inside && d.len() == 40 => out.push(info("Sends an account home", format!(
+                    "{} leaves for Solana with its {}, as the program of the account has it when this runs", named(at(0)?), sol(le(d))))),
+                // Only of a program that the user pinned with the network: any other could mean something else by the same bytes.
+                (p, [d @ .., _]) if d == LEAVE && pins.runs(&p) => {
+                    if (if inside { BRIDGE } else { pins.vault.ok_or_else(unread)?.0 }) != *at(4)?
+                        || (if inside { BRIDGE } else { pins.bridge.ok_or_else(unread)?.0 }) != *at(8)?
+                    {
+                        return Err("an account that crosses to somewhere else than the pinned network".into());
+                    }
+                    out.push(warn(if inside { "Gives an account up to go home" } else { "Sends an account to SolanaSquared" }, format!(
+                        "{} of program {}. Until it is back it cannot be used {}", named(at(0)?), named(&p), if inside { "here" } else { "on Solana" })));
+                    if !inside {
+                        out.push(pays(at(2)? == me, "Lends rent", format!("{} pays for what is kept of the account on Solana, and has that back when it is home", named(at(2)?))));
+                    }
+                }
+                (p, [d @ .., _]) if d == FETCH && !inside && pins.runs(&p) => {
+                    out.push(info("Fetches an account that came home", format!("{} of program {}", named(at(0)?), named(&p))));
+                }
                 (p, d) if !inside && pins.bridge.is_some_and(|b| b.0 == p) => {
                     let vault = |i: usize| match pins.vault {
                         Some(v) if at(i)? == &v.0 => Ok(()),
@@ -226,6 +275,20 @@ impl Message {
                                 "{} from {} through the pinned vault, for account {}", sol(le(d)), named(at(0)?), account(&d[8..58], me))));
                             out.push(info("If the vault is wound out first", format!("the deposit goes back to {}", named(back.try_into().expect("32 bytes")))));
                         }
+                        // Whoever signs this signs the message.
+                        [POST, d @ ..] if d.len() > 40 => {
+                            vault(1)?;
+                            let (back, message) = (d[8..40].try_into().expect("32 bytes"), &d[40..]);
+                            let m = Message::parse(message).ok_or_else(unread)?;
+                            if !pins.messages().is_some_and(|c| m.is_of(&c)) {
+                                return Err("the message it carries is not of the pinned network".into());
+                            }
+                            exactly(4 + message_signers(message).ok_or_else(unread)?.len())?;
+                            out.push(pays(at(0)? == me, "Posts a message to SolanaSquared", format!("with {} from {}. What follows until the fee is what the message does there", sol(le(d)), named(at(0)?))));
+                            out.push(info("If it is not run", format!("the lamports go back to {}", named(back))));
+                            // Its fee is what was posted with it.
+                            out.extend(m.effects(pins, me)?.into_iter().filter(|e| e.label != FEE));
+                        }
                         [CLAIM, d @ ..] if d.len() == CLAIM_DATA && matches!(le(&d[CLAIM_KIND..]), VALUE | BACK) => {
                             vault(0)?;
                             let place = u32::from_le_bytes(d[8..12].try_into().expect("4 bytes"));
@@ -238,9 +301,11 @@ impl Message {
                 _ => return Err(unread()),
             }
         }
-        if price != 0 {
-            let fee = (price as u128 * limit as u128).div_ceil(1_000_000).min(u64::MAX as u128) as u64;
-            out.push(warn("Priority fee", format!("up to {}", sol(fee))));
+        if !inside {
+            let priority = (price as u128 * limit as u128).div_ceil(1_000_000).min(u64::MAX as u128) as u64;
+            let fee = sol(priority.saturating_add(SIGNATURE_FEE * self.signers as u64));
+            let text = format!("up to {fee}{}", if priority == 0 { String::new() } else { format!(", {} of it for priority", sol(priority)) });
+            out.push(if self.keys[0] == *me { warn(FEE, text) } else { info(FEE, text) });
         }
         Ok(out)
     }

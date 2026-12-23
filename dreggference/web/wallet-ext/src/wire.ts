@@ -16,3 +16,18 @@ export function encode(v: unknown): unknown {
   if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).filter(([, x]) => x !== undefined).map(([k, x]) => [k, encode(x)]));
   return v;
 }
+
+const DIGITS = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+/** The 32 bytes of a Solana address or blockhash, in hex. */
+export function address32(text: string): string {
+  let n = 0n;
+  for (const c of text.trim()) {
+    const d = DIGITS.indexOf(c);
+    if (d < 0) throw new Error("Not a Solana address.");
+    n = n * 58n + BigInt(d);
+  }
+  const h = n.toString(16).padStart(64, "0"), zeros = text.trim().match(/^1*/)![0].length;
+  // One spelling: as many ones at its head as it has bytes of zero.
+  if (h.length !== 64 || (h.match(/^(?:00)*/)![0].length / 2) !== zeros) throw new Error("Not a Solana address.");
+  return h;
+}

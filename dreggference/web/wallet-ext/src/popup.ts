@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// The toolbar's page: set up, unlock, accounts, sites, the pinned network and guardian recovery.
+// The toolbar's page: set up, unlock, what the wallet holds on the pinned network and what it can do there, sites, the network and
+// guardian recovery. A browser closes this page when a question's window opens. The work goes on in the background, and the list of
+// what was done says how it ended.
 import type { Account } from "./core.ts";
 import type { Permissions } from "./gate.ts";
-import { button, draw, el, setup } from "./ui.ts";
+import type { Crossing, Entry, Overview } from "./ledger.ts";
+import { button, draw, el, field, setup } from "./ui.ts";
 import type { Sealed } from "./vault.ts";
 import type { Network, Recovered } from "./wallet.ts";
 import { CHANNEL, type Reply } from "./wire.ts";
@@ -10,7 +13,7 @@ import { CHANNEL, type Reply } from "./wire.ts";
 type State = { exists: boolean; account: Account | null; permissions: Permissions; network: Network | null; passkey: Sealed["passkey"] | null };
 const root = document.querySelector("main")!;
 async function send(m: Record<string, unknown>): Promise<unknown> {
-  const reply = await chrome.runtime.sendMessage({ channel: CHANNEL, to: "wallet", ...m }) as Reply;
+  const reply = await chrome.runtime.sendMessage({ ...m, channel: CHANNEL, to: "wallet" }) as Reply;
   if ("error" in reply) throw new Error(reply.error);
   return reply.ok;
 }
@@ -26,17 +29,127 @@ function paste(title: string, explain: string, label: string, name: string, star
   })));
 }
 
+// --- Amounts ---
+
+/** `text` in units of 10^-places. */
+function units(text: string, places: number): string {
+  const m = text.trim().match(/^(\d{1,9})(?:\.(\d+))?$/);
+  if (!m || (m[2]?.length ?? 0) > places) throw new Error("Enter an amount, with at most " + places + " decimals.");
+  const n = BigInt(m[1]!) * 10n ** BigInt(places) + BigInt((m[2] ?? "").padEnd(places, "0") || "0");
+  if (n === 0n) throw new Error("Enter an amount above zero.");
+  return String(n);
+}
+const sol = (n: string) => {
+  const s = n.padStart(10, "0"), part = s.slice(-9).replace(/0+$/, "");
+  return BigInt(s.slice(0, -9)).toLocaleString("en-US") + (part && "." + part) + " SOL";
+};
+/** The wallet knows an asset of a ledger by its number, and no more. */
+const of = (asset: string, n: string) => asset === "0" ? sol(n) : BigInt(n).toLocaleString("en-US") + " units of asset " + asset;
+
+// --- The network ---
+
+/** A form whose one button does something in the background. */
+function act(title: string, fields: [HTMLElement, HTMLInputElement][], label: string, ask: () => Promise<Record<string, unknown>>, after: () => Promise<void>): HTMLElement {
+  const out = el("p", "outcome");
+  out.setAttribute("role", "status");
+  const b = button(label, "", async () => {
+    b.disabled = true; out.textContent = "Working. The wallet asks you in a window of its own.";
+    try { out.textContent = (await send(await ask()) as Entry).detail; await after(); } catch (e) { out.textContent = said(e); await after().catch(() => {}); }
+    finally { b.disabled = false; }
+  });
+  return el("section", "act", el("h3", "", title), ...fields.map(f => f[0]), el("div", "row", b), out);
+}
+const row = (name: string, value: string, cls = "") => [el("dt", cls, name), el("dd", cls, value)];
+const text = (label: string, name: string, value = "") => { const f = field(label, "text", name); f[1].value = value; return f; };
+function side(name: string): [HTMLElement, () => boolean] {
+  const s = document.createElement("select");
+  s.name = name;
+  s.append(new Option("SOL for the pool's asset", "buy"), new Option("the pool's asset for SOL", "sell"));
+  return [el("label", "field", "Give", s), () => s.value === "sell"];
+}
+
+function ledger(account: Account, solanaToo: boolean): { panel: HTMLElement; refresh: () => Promise<void> } {
+  const facts = el("dl", "facts"), notes = el("ul", "notes"), exits = el("div", "exits"), list = el("ul", "activity"), problem = el("p", "danger");
+  let last: Overview | undefined;
+  const refresh = async () => {
+    let o: Overview;
+    try { o = last = await send({ do: "overview" }) as Overview; problem.textContent = ""; } catch (e) {
+      problem.textContent = said(e);
+      // The browser stopped the background, and the keys went with it.
+      if (!(await send({ do: "state" }) as State).account) await overview();
+      return;
+    }
+    const { batch, account: a, solana, pool } = o;
+    facts.replaceChildren(
+      ...batch === null ? row("Last batch", "none yet") : "error" in batch ? row("Refused", batch.error, "danger")
+        : row("Last batch", `${batch.seq}, checked here: ${batch.signers} of the committee signed it, and ${batch.bytes.toLocaleString("en-US")} bytes show that its data was published`),
+      ...a === null ? row("Public account", "none at your address") : "error" in a ? row("Public account", a.error, "danger")
+        : a.plain ? row("Your account there", sol(a.lamports) + ", as a Solana account that messages use, as batch " + a.seq + " has it")
+        : a.held ? row("Your account there", sol(a.lamports) + ", in the hands of a program, as batch " + a.seq + " has it")
+        : !a.mine ? row("Public account", "The account at your address is under somebody else's key. Pay nothing into it.", "danger")
+        : row("Public account", sol(a.lamports) + (a.tokens === "0" ? "" : " and " + of(a.asset, a.tokens)) + ", as batch " + a.seq + " has it"),
+      ..."error" in solana ? row("Solana", solana.error, "danger") : row("On Solana", sol(solana.balance) + "; the vault has settled " + solana.settled + " batches"),
+      ...pool ? row("Pool", sol(pool.lamports) + " and " + of(o.asset ?? "?", pool.tokens)) : []);
+    const live = o.notes.filter(n => !n.spent);
+    notes.replaceChildren(...live.length ? live.map(n => el("li", "", el("strong", "", of(n.asset, n.amount)), el("code", "", " note " + n.leafIndex))) : [el("li", "quiet", "No shielded notes of yours.")]);
+    exits.replaceChildren(...o.exits.map(x => el("div", "exit", el("span", "", `${sol(x.lamports)}, batch ${x.seq}: ` + (x.claimed ? "claimed on Solana" : x.settled ? "settled on Solana" : "certified, not settled yet")),
+      ...x.settled && !x.claimed ? [button("Claim", "", async () => { try { await send({ do: "claim", id: x.id }); } catch (e) { problem.textContent = said(e); } await refresh(); })] : [])));
+    list.replaceChildren(...o.activity.slice(0, 8).map(e => el("li", e.status, el("strong", "", e.title), el("span", "quiet", (e.status === "working" ? " under way" : e.status === "failed" ? " not done" : " done") + (e.seq === undefined ? "" : ", batch " + e.seq)), el("p", "", e.detail))));
+    const none = a === null, plain = !!a && "held" in a && (a.plain || a.held !== null);
+    for (const [e, on] of [[opening, none], [deposit, !none || solanaToo], [order, !none && !plain], [withdraw, !none]] as const) e.hidden = !on;
+    for (const e of [faucet, swap, order]) if (!pool) e.hidden = true;
+  };
+  /** The least that is taken: 1 % under what the pool pays now. */
+  const least = async (sell: boolean, amount: string) => String(BigInt(await send({ do: "quote", sell, amount }) as string) * 99n / 100n);
+  const [way, sells] = side("way"), [way2, sells2] = side("orderWay");
+  const give = text("Amount: SOL, or units of the asset", "amount"), giveOpen = text("Amount: SOL, or units of the asset", "orderAmount"), out = text("SOL", "exitAmount"), to = text("To the Solana address", "exitTo", account.address);
+  const put = text("SOL", "depositAmount"), take = text("SOL", "withdrawAmount");
+  const amount = (i: HTMLInputElement, sell: boolean) => units(i.value, sell ? 0 : 9);
+  const trade = (what: "swap" | "order", i: HTMLInputElement, sell: () => boolean) => async () => { const n = amount(i, sell()); return { do: what, sell: sell(), amount: n, least: await least(sell(), n) }; };
+  const faucet = act("Test notes", [], "Get test notes", async () => ({ do: "faucet" }), refresh);
+  const swap = act("Swap a shielded note", [[way, give[1]], give], "Swap", trade("swap", give[1], sells), refresh);
+  const exit = act("Take a shielded note out", [out, to], "Exit to Solana", async () => ({ do: "exit", address: to[1].value, amount: units(out[1].value, 9) }), refresh);
+  const opening = act("Open a public account", [], "Open the account", async () => ({ do: "open" }), refresh);
+  const deposit = act("Bring SOL from Solana", [put, ...solanaToo ? [[el("p", "quiet", "With no public account open, this makes a Solana account at your address there, for messages to the network's programs. The address has room for one of the two."), put[1]] as [HTMLElement, HTMLInputElement]] : []], "Deposit", async () => ({ do: "deposit", amount: units(put[1].value, 9) }), refresh);
+  const order = act("Order in the open", [[way2, giveOpen[1]], giveOpen], "Order", trade("order", giveOpen[1], sells2), refresh);
+  const withdraw = act("Take SOL back to Solana", [take], "Withdraw", async () => ({ do: "withdraw", amount: units(take[1].value, 9) }), refresh);
+
+  const where = text("Address of an account", "crossing"), found = el("dl", "crossing");
+  const crossing = el("section", "act", el("h3", "", "Where is an account?"), el("p", "quiet", "A Solana account can live on Solana or on the ledger, on one at a time."), where[0], el("div", "row", button("Look", "", async () => {
+    found.replaceChildren();
+    try {
+      const c = await send({ do: "crossing", address: where[1].value }) as Crossing;
+      found.replaceChildren(...row("Now", c.where), ...c.solana ? row("Solana has", `${sol(c.solana.lamports)} and ${c.solana.bytes} bytes there, of program ${c.solana.owner.slice(0, 16)}…`) : [],
+        ...c.shell ? row("Its shell on Solana", `${c.shell.phase}, departure ${c.shell.number}, of program ${c.shell.owner.slice(0, 16)}…`) : [],
+        ...c.ledger ? row("The ledger has", `${sol(c.ledger.lamports)}${c.ledger.held ? ` and ${c.ledger.held.data.length / 2} bytes, departure ${c.ledger.held.number}: ${c.ledger.held.data.slice(0, 160)}` : ""}, checked under batch ${c.ledger.seq}`) : []);
+    } catch (e) { found.replaceChildren(...row("Not found out", said(e), "danger")); }
+  })), found);
+  const timer = setInterval(() => { if (!root.contains(facts)) clearInterval(timer); else if (last && document.visibilityState === "visible") void refresh(); }, 4000);
+  return { refresh, panel: el("div", "ledger", facts, problem, el("h2", "", "Shielded notes"), notes, exits, el("details", "", el("summary", "", "Shielded: receive, swap, exit"), faucet, swap, exit),
+    el("details", "", el("summary", "", "In the open: deposit, order, withdraw"), opening, deposit, order, withdraw), el("details", "", el("summary", "", "Accounts that cross"), crossing), el("h2", "", "What was done"), list) };
+}
+
+function connect(network: Network | null, done: () => Promise<void>): HTMLElement {
+  const url = text("Address of a node, or of your onion gateway", "node", network?.sequencer ?? ""), out = el("p", "outcome");
+  return el("section", "act", url[0], el("div", "row", button("Connect", network ? "" : "primary", async () => {
+    out.textContent = "";
+    try { out.textContent = await send({ do: "connect", url: url[1].value }) ? "Connected." : "Not changed."; await done(); } catch (e) { out.textContent = said(e); }
+  })), out);
+}
+
 async function overview(): Promise<void> {
   const s = await send({ do: "state" }) as State;
   if (!s.exists) return setup(root, async v => { await send({ do: "create", ...v }); await overview(); });
   if (!s.account) return draw(root, "unlock", { passkey: s.passkey }, { attempt: x => send({ do: "unlock", ...x as object }), decide: async a => { if (a) await overview(); else window.close(); } });
-  const sites = Object.entries(s.permissions);
+  const sites = Object.entries(s.permissions), l = s.network ? ledger(s.account, s.network.solana !== null) : undefined;
   root.replaceChildren(el("h1", "", "Solana² Cipherclerk"), el("p", "quiet", "Solana Devnet and local networks. The keys leave memory after ten minutes, or when the browser stops the wallet."),
+    el("h2", "", s.network ? s.network.name : "No network"), ...l ? [l.panel] : [el("p", "", "Connect to a node of a SolanaSquared network. You are shown what is pinned before it is."), connect(null, overview)],
     el("h2", "", "Solana address"), el("code", "address", s.account.address), el("h2", "", "ML-DSA-65 device"), el("code", "device", s.account.pqDevice),
     el("h2", "", sites.length ? "Sites" : "No sites"),
     ...sites.map(([origin, methods]) => el("div", "permission", el("span", "site", origin), el("span", "quiet", Object.keys(methods).join(", ")),
       button("Forget", "", async () => { await send({ do: "forget", site: origin }); await overview(); }))),
-    paste("Network", "The deployment whose bridge and committee this wallet trusts, as JSON: name, rpc, sequencer, bridge, vault, chain, instance, anchor. You are shown what changes before it does.",
+    ...s.network ? [el("details", "", el("summary", "", "Another node"), connect(s.network, overview))] : [],
+    paste("Network", "The deployment whose bridge and committee this wallet trusts, as JSON: name, rpc, sequencer, bridge, vault, chain, instance, anchor, solana, programs. You are shown what changes before it does.",
       "Review the change", "network", JSON.stringify(s.network ?? {}, null, 1), async v => (await send({ do: "network", network: v })) ? "Pinned." : "Not changed."),
     paste("Guardian recovery", "A request to replace a guarded account's devices, with its guardians' releases, as JSON: policy, before, poster, slot, releases. A release is a 64-byte seed that opens its guardian's leaf for this request alone.",
       "Check the releases", "recovery", "", async v => {
@@ -44,6 +157,7 @@ async function overview(): Promise<void> {
         const why = r.refused.flatMap((x, i) => x === null ? [] : [` Release ${i + 1} does not count: ${x}.`]).join("");
         return (r.why === null ? `Anyone may finish this recovery. ${r.devices.need} of ${r.devices.keys.length} new devices then spend: ${r.devices.keys.map(k => k === s.account!.pqDevice ? "this wallet" : k.slice(0, 16)).join(", ")}.` : `The recovery at lane ${r.lane} cannot finish: ${r.why}.`) + why;
       }),
-    el("div", "row", button("Lock", "primary", async () => { await send({ do: "lock" }); await overview(); })));
+    el("div", "row", button("Open in a tab", "", () => chrome.tabs.create({ url: chrome.runtime.getURL("popup.html") })), button("Lock", "primary", async () => { await send({ do: "lock" }); await overview(); })));
+  await l?.refresh();
 }
 overview().catch(e => root.replaceChildren(el("p", "danger", said(e))));

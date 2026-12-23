@@ -62,7 +62,7 @@ const PASS = "correct horse battery", said = [];
 const ask = (page, what, x) => page.evaluate(([w, x]) => window.ask(w, x), [what, x]);
 
 const vault = light.anchor.slice(16, 80);
-const network = { name: "Test instance", rpc: "http://127.0.0.1:8899/", sequencer: "http://127.0.0.1:9000/", bridge: fill(32, 97), vault, chain: fill(50, 11), instance: fill(32, 10), anchor: light.anchor };
+const network = { name: "Test instance", rpc: "http://127.0.0.1:8899", sequencer: "http://127.0.0.1:9000", bridge: fill(32, 97), vault, chain: fill(50, 11), instance: fill(32, 10), anchor: light.anchor };
 /** One instruction, from a wallet that pays for it: `accounts` index [payer, 7…, vault, program]. */
 function transaction(payer, program, data, accounts) {
   const n = data.length / 2, len = n < 128 ? [n] : [n & 127 | 128, n >> 7];
@@ -117,6 +117,9 @@ try {
   }
   const press = name => async w => { said.push(await w.locator("main").innerText()); await w.getByRole("button", { name, exact: true }).click(); };
   step("browser");
+  // A page of the wallet is in sight from the start: with none, a busy machine may never run the extension's worker.
+  const toolbar = await context.newPage();
+  await toolbar.goto(base + "popup.html");
   const page = await context.newPage();
   await page.goto(site + "/");
   await page.waitForFunction(() => window.found().length === 1);
@@ -124,8 +127,7 @@ try {
 
   // --- The vault ---
   step('The vault');
-  const toolbar = await context.newPage();
-  await toolbar.goto(base + "popup.html");
+  await toolbar.bringToFront();
   const backup = (await setup(toolbar)).replaceAll("-", "");
   await toolbar.getByRole("button", { name: "Create vault" }).click();
   await toolbar.locator(".address").waitFor();
@@ -147,7 +149,7 @@ try {
   assert.match(said.at(-1), /3 of 4 sign, in epoch 0/);
   await answering(() => setNetwork({ ...network, sequencer: "https://evil.example/" }), press("Keep the old one"));
   await toolbar.getByText("Not changed.").waitFor();
-  assert(said.at(-1).includes("http://127.0.0.1:9000/") && said.at(-1).includes("https://evil.example/") && !said.at(-1).includes("8899"), "old and new, of what changes");
+  assert(said.at(-1).includes("http://127.0.0.1:9000") && said.at(-1).includes("https://evil.example") && !said.at(-1).includes("8899"), "old and new, of what changes");
   await setNetwork({ ...network, vault: fill(32, 1) });
   await toolbar.getByText("of another vault").waitFor();
 
