@@ -234,7 +234,8 @@ mod tests {
         assert!(Gf2m::new(8).is_none() && Gf2m::new(12).is_none());
     }
 
-    /// Lean `SlotEncryption.challenge_kat` and `tooth_agreement_meets_28`: a name is `shift + 256` for the sign +.
+    /// Lean `SlotEncryption.challenge_kat` and `tooth_agreement_meets_28`, whose second identity is the twin here:
+    /// a name is `shift + 256` for the sign +.
     #[test]
     fn challenges_are_the_lean_ones() {
         let name = |n: usize, i: usize| {
@@ -242,6 +243,13 @@ mod tests {
             shift + if sign == 1 { 256 } else { 0 }
         };
         assert_eq!((name(512, 77), name(1024, 777), name(2048, 1777)), (368, 342, 67));
+        // Bytes 0, 1, …, 31: an identity that another order of bytes or of bits in a byte reads differently.
+        let rising = |n: usize, i: usize| {
+            let id: [u8; 32] = std::array::from_fn(|at| at as u8);
+            let (shift, sign) = ChallengeCode::for_committee(n).unwrap().challenge(&id, i);
+            shift + if sign == 1 { 256 } else { 0 }
+        };
+        assert_eq!((rising(512, 77), rising(1024, 777), rising(2048, 1777)), (503, 98, 371));
         let code = ChallengeCode::for_committee(512).unwrap();
         let roots: Vec<u16> = (0..28).map(|j| 5 * j + 3).collect();
         let mut twin = code.twin(&[0x5a; 32], &roots).unwrap();

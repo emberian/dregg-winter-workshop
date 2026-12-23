@@ -78,7 +78,7 @@ pub enum Invalid {
 
 /// Bytes of one release in a key set: member (2 bytes) and the 4-bit-packed key.
 pub fn release_len(c: &Committee) -> usize {
-    2 + c.setup.k * super::ring::D * 4 / 8
+    c.setup.release_entry_len()
 }
 
 impl KeyPart {
@@ -213,28 +213,27 @@ pub struct Settled {
 
 /// Settle every order's key-set reservation (`reserved` each) for a checked
 /// key part whose key set cost `cost`, which is no more than `reserved`.
+/// Lean `SlotEncryption.settle`: the i-th void entry pays `cost / v`, and one
+/// more while `i < cost % v`.
 pub fn settle(part: &KeyPart, reserved: u64, cost: u64) -> BTreeMap<u32, Settled> {
-    let voided: Vec<u32> = part
-        .entries
-        .iter()
-        .filter(|e| matches!(e, Entry::Void { .. }))
-        .map(Entry::ticket)
-        .collect();
-    let (each, rest) = match voided.len() as u64 {
+    let void = |e: &Entry| matches!(e, Entry::Void { .. });
+    let (each, rest) = match part.entries.iter().filter(|e| void(e)).count() as u64 {
         0 => (0, 0),
         v => (cost / v, cost % v),
     };
+    let mut before = 0;
     part.entries
         .iter()
         .map(|e| {
-            let t = e.ticket();
-            let charged = match voided.iter().position(|&v| v == t) {
-                Some(i) => each + u64::from((i as u64) < rest),
-                None => 0,
+            let charged = match void(e) {
+                true => {
+                    before += 1;
+                    (each + u64::from(before <= rest)).min(reserved)
+                }
+                false => 0,
             };
-            let charged = charged.min(reserved);
             (
-                t,
+                e.ticket(),
                 Settled {
                     charged,
                     refunded: reserved - charged,

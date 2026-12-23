@@ -14,8 +14,10 @@
 //! an order where this is 2.6 kB.
 //!
 //! **What an order pays** ([`settle_slot_keyset_fees`]). Beside its fee it reserves the price of one key set
-//! ([`SlotBlindCommittee::reservation`]). An order that opens gets all of it back. The orders that do not open pay
-//! for the batch's one key set between them, however many they are.
+//! ([`SlotBlindCommittee::reservation`]). An order opens when a tape makes its ciphertext again, and then it gets all
+//! of the reservation back; the orders that do not open pay for the batch's one key set between them, however many
+//! they are. An order that opens to bytes sealed for another ticket or payer is no order ([`SlotBatchOpening`]): it
+//! needed no key set, and its reservation comes back like any opened order's.
 
 use std::collections::BTreeMap;
 

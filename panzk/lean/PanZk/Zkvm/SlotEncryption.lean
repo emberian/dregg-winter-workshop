@@ -391,20 +391,26 @@ theorem agreement_11 {d d' n : Nat} (hd : d < 2 ^ 256) (hd' : d' < 2 ^ 256) (hne
 
 end Words
 
-/-- The Rust's values (`slot_encrypt::index`, test `challenges_are_the_lean_ones`): the identity of 32 bytes `0x5a`,
-members 77, 777 and 1777. -/
+/-- The Rust's values (`slot_encrypt::index`, test `challenges_are_the_lean_ones`) at members 77, 777 and 1777: for
+the identity of 32 bytes `0x5a`, and for the bytes 0, 1, …, 31, which another order of bytes or of bits reads
+differently. -/
 theorem challenge_kat :
     challenge 9 0x11 29 0x5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a 77 = 368 ∧
       challenge 10 0x9 26 0x5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a 777 = 342 ∧
-      challenge 11 0x5 24 0x5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a 1777 = 67 := by
+      challenge 11 0x5 24 0x5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a 1777 = 67 ∧
+      challenge 9 0x11 29 0x1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100 77 = 503 ∧
+      challenge 10 0x9 26 0x1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100 777 = 98 ∧
+      challenge 11 0x5 24 0x1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100 1777 = 371 := by
   decide +kernel
 
-/-- **The bound of 28 is met**: the identity of 32 bytes `0x5a` and the one whose message differs from its by
+/-- **The bound of 28 is met**: the identity of 32 bytes `0x5a` and another, whose message differs from its by
 `∏ (X - (5j + 3))`, `j < 28`, have one challenge at each of those 28 members. -/
 #tooth tooth_agreement_meets_28 :
-    cnt 28 (fun j => decide (
-      challenge 9 0x11 29 0x5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a (5 * j + 3) =
-        challenge 9 0x11 29 0x4fbe63b980261a5052dc78e8dc761149855abd6273e019a67ac45b0a267f67cc (5 * j + 3))) = 28 := by
+    (0x5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a : Nat) ≠
+        0x4fbe63b980261a5052dc78e8dc761149855abd6273e019a67ac45b0a267f67cc ∧
+      cnt 28 (fun j => decide (
+        challenge 9 0x11 29 0x5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a (5 * j + 3) =
+          challenge 9 0x11 29 0x4fbe63b980261a5052dc78e8dc761149855abd6273e019a67ac45b0a267f67cc (5 * j + 3))) = 28 := by
   decide +kernel
 
 /-! ### What the members release -/
@@ -426,10 +432,12 @@ theorem honest_release_is_locked (hV : Follows n q corrupt V) (hR : ReleaseRule 
   obtain ⟨r', v', hv', rfl⟩ := hR i d hi h
   rw [one_lock_per_seq hV hC hq hf hv hv']
 
-/-- **Another identity stays sealed.** A key released for `d` is a key of `twin` at member `i` exactly when the two
-challenges there are one. Whatever members `S` have such a key, when the members that are not corrupt follow the
-release rule and the challenges of `twin` and of the locked batch's identity agree at no more than `maxAgree`
-members, they are fewer than `t`. -/
+/-- **Another identity stays sealed.** Let `S` be members that hold a key of `twin`, and take it (`hS`) that such a
+member is corrupt or released its key for an identity whose challenge there is `twin`'s: a key is the pair combined
+by the challenge, and the Rust's check of a release takes it under another identity at the members where the two
+challenges are one and at no other (`slot_encrypt` test `twin_block_equivocation_stays_sealed`). When the members
+that are not corrupt follow the release rule, and the challenges of `twin` and of the locked batch's identity agree
+at no more than `maxAgree` members, `S` has fewer than `t`. -/
 theorem twin_block_stays_sealed (hV : Follows n q corrupt V) (hR : ReleaseRule n q corrupt V idOf rel)
     (hC : cnt n corrupt ≤ f) (hq : n + f + 1 ≤ 2 * q) (hf : f < q) (chal : Nat → Nat → Nat) {maxAgree r v twin : Nat}
     (hv : Locked n q V r v) (hagree : cnt n (fun i => decide (chal twin i = chal (idOf v) i)) ≤ maxAgree)
@@ -787,13 +795,13 @@ theorem map_eq_self {α : Type} (g : α → α) : ∀ l : List α, (∀ x ∈ l,
     rw [h x List.mem_cons_self, map_eq_self g l fun y hy => h y (List.mem_cons_of_mem x hy)]
 
 /-- **An order that opens pays nothing of the key set, and the void orders pay all of it.** Where the key set costs
-no more than a reservation: an entry that is not void is charged nothing and gets its reservation back, every
-entry's charge and refund are its reservation, and where an entry is void the charges come to the cost, whatever
-the number of void entries. -/
+no more than a reservation: an entry that is not void is charged nothing and gets its reservation back, no entry
+is charged more than the key set costs and its charge and refund are its reservation, and where an entry is void
+the charges come to the cost, whatever the number of void entries. -/
 theorem void_settle_honest_free_and_spoilers_cover_exact_cost (es : List (Entry T)) {reserved cost : Nat}
     (hc : cost ≤ reserved) :
     (∀ p ∈ es.zip (settle es reserved cost), p.1.isVoid = false → p.2.charged = 0 ∧ p.2.refunded = reserved) ∧
-      (∀ s ∈ settle es reserved cost, s.charged + s.refunded = reserved) ∧
+      (∀ s ∈ settle es reserved cost, s.charged ≤ cost ∧ s.charged + s.refunded = reserved) ∧
       (0 < voids es → ((settle es reserved cost).map Settled.charged).sum = cost) := by
   refine ⟨?_, ?_, ?_⟩
   · intro p hp hv
@@ -805,9 +813,10 @@ theorem void_settle_honest_free_and_spoilers_cover_exact_cost (es : List (Entry 
     rw [h0]
     constructor <;> omega
   · intro s hs
-    obtain ⟨c, _, rfl⟩ := List.mem_map.mp hs
-    show min c reserved + (reserved - min c reserved) = reserved
-    omega
+    obtain ⟨c, hc', rfl⟩ := List.mem_map.mp hs
+    have hcc := Nat.le_trans (charges_le _ _ es 0 c hc') (charge_le_cost cost (voids es))
+    show min c reserved ≤ cost ∧ min c reserved + (reserved - min c reserved) = reserved
+    constructor <;> omega
   · intro hV
     have hle : ∀ c ∈ charges (cost / voids es) (cost % voids es) 0 es, min c reserved = c := fun c hc' =>
       Nat.min_eq_left (Nat.le_trans (Nat.le_trans (charges_le _ _ es 0 c hc') (charge_le_cost cost (voids es))) hc)

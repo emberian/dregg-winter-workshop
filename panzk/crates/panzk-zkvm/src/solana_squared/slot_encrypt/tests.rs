@@ -66,6 +66,13 @@ fn release_mutations() {
         rs[5].bytes[0] = (orig & !15) | v;
         assert_eq!(c.combine(&id, &rs).err(), Some(Error::InvalidRelease(5)));
     }
+    // A release has one length, which is what a key set is reserved for.
+    assert_eq!(rs[4].bytes.len() + 2, s.release_entry_len());
+    assert_eq!(release_len(&c), s.release_entry_len());
+    rs[4].bytes.push(0);
+    assert_eq!(c.check(&id, &rs[4]), Err(Error::InvalidRelease(4)));
+    rs[4].bytes.pop();
+    c.check(&id, &rs[4]).unwrap();
     rs[5].bytes.pop();
     assert_eq!(c.check(&id, &rs[5]), Err(Error::InvalidRelease(5)));
     rs[5].member = usize::MAX;
@@ -1089,6 +1096,13 @@ fn sixty_four_junk_ciphertexts_cost_one_keyset_paid_by_spoilers() {
         settle(&lean, 100, 100).values().map(|s| (s.charged, s.refunded)).collect::<Vec<_>>(),
         [(0, 100), (34, 66), (0, 100), (33, 67), (33, 67)]
     );
+    // Charges go by an entry's place among the void ones, whatever the tickets say.
+    let twice = KeyPart {
+        entries: vec![Entry::Void { ticket: 9 }, Entry::Void { ticket: 5 }],
+        keys: Some(vec![]),
+    };
+    assert_eq!(settle(&twice, 10, 11)[&9], Settled { charged: 6, refunded: 4 });
+    assert_eq!(settle(&twice, 10, 11)[&5], Settled { charged: 5, refunded: 5 });
 }
 
 /// A batch without orders carries nothing and uses no pair, and a witness of the other kind is refused either way.
@@ -1132,6 +1146,16 @@ fn empty_slot_consumes_zero_batches_and_carries_zero_bytes() {
     assert_eq!(opening.orders, [(0, Some(b"first".to_vec()))]);
     assert_eq!(opening.fees[&0].charged, 0);
     assert_eq!(verifier.consumed_batches(), 1);
+    // The same ciphertext under another payer opens, to no order: no key set, and the reservation back.
+    let relabelled = SlotSealedOrder { payer: [8; 32], ..order.clone() };
+    let again = com.open(&lane, &ANCHOR, 0, std::slice::from_ref(&relabelled), &releases).unwrap();
+    let DirectoryFreeWitness::Active { part, .. } = &again else {
+        panic!("a batch with orders")
+    };
+    assert_eq!(part.keys, None);
+    let opening = com.verifier().unwrap().verify(&s, &lane, &ANCHOR, std::slice::from_ref(&relabelled), &PRICES, &again).unwrap();
+    assert_eq!(opening.orders, [(0, None)]);
+    assert_eq!(opening.fees[&0], Settled { charged: 0, refunded: order.reserved });
     // The epoch had one pair.
     assert_eq!(
         verifier.verify(&s, &lane, &ANCHOR, std::slice::from_ref(&order), &PRICES, &active).err(),
