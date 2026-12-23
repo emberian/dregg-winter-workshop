@@ -185,6 +185,21 @@ switched-off rows: three calls of **814,355, 875,975 and 586,930 units**, 18,888
 4.0 GHz with the machine's others at load 45, 719 G instructions with the circuit's own tree (14.5 s) in them, 22.8 GB. The first call ends after the first round's rows
 and the last begins before the weights of the claim, so a check more has 585,000 units for its rounds and 813,000 for the weights of its values.
 
+With the hashing's check the same circuit took the prover 26.2 GB, since the check held the table with one variable bound, in the field, 6.4 GB of it. Its
+rounds two to five now make the rows they read from the digits (`dsig_lastproof::hashed::packed`; Lean: `Dsig.LastProof.BoundRows`), and the table of
+elements is built with five variables bound. The proof is the same bytes. One run each, back to back, on isolated cores at 4.0 GHz of a busy machine, at `a22ed5b46`:
+
+| | One core before | after | Three cores before | after |
+|---|---|---|---|---|
+| The hashing's check | 47.1 s | 41.0 s | 19.5 s | 14.4 s |
+| of it, binding the table | 6.7 s | 0.3 s | 4.6 s | 0.1 s |
+| The whole proof | 117.2 s | 115.3 s | 43.5 s | 35.1 s |
+| Instructions, the circuit's tree with them | 1,035 G | 1,023 G | 1,036 G | 1,024 G |
+| Peak memory | 26.2 GB | 22.1 GB, some of it swapped out | 26.2 GB | 22.9 GB |
+
+The peak is again what it was without the check, so it is elsewhere in the prover. The message of `e3836b577` says 19.3 GB: that run was swapping, and the figure
+leaves out what was swapped. Parts the change does not touch differ by seconds between the runs, so the check's own time says more than the whole's.
+
 **These measurements are of tables that are not yet a real batch's whole check.** The emitter now writes the whole (the runs, the claim batch, the
 opening, the transcript's calls and the trees': 226,037 rows on a shape of `large` at the opening below, `2^18`), and the program checks the hashing
 rows; a real batch has not been proved and settled through it: see the end of this note.
