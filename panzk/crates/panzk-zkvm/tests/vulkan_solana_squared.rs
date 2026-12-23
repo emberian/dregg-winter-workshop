@@ -16,6 +16,7 @@ use std::time::Instant;
 
 use dsig_binfield::BinZkProfile;
 use dsig_slab::gpu::{GpuScopeStats, GpuService, try_with_gpu};
+use dsig_solana_wire::ledger_run::Crossing;
 use panzk_zkvm::solana_squared::step::l1::{L1Proof, Opening1, ROOMS, Room};
 use panzk_zkvm::solana_squared::step::{Auth, Batch, Keys, Ledger, Moves, Root, StepLeg, Transaction, account, tx_of, verify_batch_zk};
 
@@ -118,7 +119,7 @@ fn a_hiding_batch_made_on_the_gpu_is_taken() {
     let (from, b) = filled(&ROOMS[0].1);
     let ((z, _), stats) = try_with_gpu(&gpu.client(), || b.prove(BinZkProfile::Everyday80, [6; 32]).unwrap()).expect("a GPU scope");
     on_the_device(&stats);
-    let check = |pre: &Root, deposit: u64| verify_batch_zk(&INST, pre, &[(WHO[0], deposit)], &[], BinZkProfile::Everyday80, &z);
+    let check = |pre: &Root, deposit: u64| verify_batch_zk(&INST, pre, &[Crossing::value(WHO[0], deposit)], &[], BinZkProfile::Everyday80, &z);
     check(&from, 1_000_000).expect("the receiver takes the GPU's batch");
     assert!(check(&from, 1_000_001).is_err(), "another deposit is refused");
     assert!(check(&[from[0] ^ 1, from[1], from[2], from[3]], 1_000_000).is_err(), "another ledger is refused");
