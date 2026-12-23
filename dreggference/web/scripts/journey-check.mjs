@@ -94,7 +94,7 @@ async function withdraws(u, amount, address) {
   await u.shot("on-the-way");
   step(`${u.who}'s withdrawal is in batch ${left.seq}; Solana has settled ${(await status()).vault.seq}`);
   await until("Solana to pay " + u.who, async () => { await u.page.mouse.click(5, 5); return (await balance(to).catch(() => before)) > before; }, PATIENCE, LOOKS);
-  did.push([u.who + "'s withdrawal", (await u.did("Paid out on Solana")).signature]);
+  await until(u.who + "'s page to say so", () => u.page.getByText("Arrived on Solana").count(), Math.min(PATIENCE, 90_000));
   step(u.who + " was paid out on Solana, unasked");
   return to;
 }

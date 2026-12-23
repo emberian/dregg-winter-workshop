@@ -82,20 +82,40 @@ type Info = { lamports: number; owner: string; data: [string, "base64"] } | null
 const un64 = (s: string) => Uint8Array.from(atob(s), c => c.charCodeAt(0));
 const in64 = (b: Uint8Array) => { let s = ""; for (const x of b) s += String.fromCharCode(x); return btoa(s); };
 
-/** A public RPC takes so many calls of one address and refuses the next: then the call is made again, later each time. */
+/** A server that takes no more calls for now is asked again, later each time. */
 const PAUSES = [500, 1_000, 2_000, 4_000, 8_000];
+/** Until when a public RPC that had no room is left alone, where there is another way. */
+const crowded = new Map<string, number>();
 
-/** Solana's JSON-RPC. */
+/** Solana's JSON-RPC, of the server that a network names. Devnet's public one is at times too busy for everybody. Then the calls go by the network's own node, if
+ *  that one makes them (`solana-squared faucet`), and what it answers is its operator's word. */
 export class Solana {
   readonly url: string;
-  constructor(url: string) { this.url = baseUrl(url, "Solana RPC"); }
+  readonly #other: string | undefined;
+  constructor(url: string, node?: string) { this.url = baseUrl(url, "Solana RPC"); this.#other = node === undefined ? undefined : baseUrl(node, "node's address") + "/solana"; }
+  async #at<T>(url: string, body: string): Promise<{ result: T } | "busy"> {
+    const v = await asked(url, "Solana", body, LOOK), e = v.error as { code?: unknown; message?: unknown } | string | undefined;
+    if (e === undefined || e === null) return { result: v.result as T };
+    // A node that makes no calls for wallets says so in a word.
+    if (typeof e === "string" || e.code === 429 || /rate limit|too many requests|HTTP 429/i.test(String(e.message))) return "busy";
+    throw new Error("Solana: " + String(e.message));
+  }
   /** Any call, made again while the server takes no more of them. */
   async ask<T>(method: string, ...params: unknown[]): Promise<T> {
+    const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method, params });
     for (let tries = 0; ; tries++) {
-      const v = await asked(this.url, "Solana", JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }), LOOK), e = v.error as { code?: unknown; message?: unknown } | undefined;
-      if (!e) return v.result as T;
-      if (e.code !== 429 && !/rate limit|too many requests/i.test(String(e.message))) throw new Error("Solana: " + String(e.message));
-      if (tries === PAUSES.length) throw new Unanswered("Solana's public server is taking no more requests from you for now. Try again in a minute.");
+      const other = this.#other, skip = other !== undefined && (crowded.get(this.url) ?? 0) > Date.now();
+      if (!skip) {
+        const a = await this.#at<T>(this.url, body).catch(e => { if (e instanceof Unanswered && other) return "busy" as const; throw e; });
+        if (a !== "busy") return a.result;
+        crowded.set(this.url, Date.now() + 60_000);
+      }
+      if (other) {
+        const a = await this.#at<T>(other, body).catch(e => { if (e instanceof Unanswered) return "busy" as const; throw e; });
+        if (a !== "busy") return a.result;
+        crowded.delete(this.url);
+      }
+      if (tries === PAUSES.length) throw new Unanswered("Solana Devnet is too busy to answer. Try again in a minute.");
       // Not all at the same moment, where several waited.
       await new Promise(r => setTimeout(r, PAUSES[tries]! * (1 + Math.random() / 2)));
     }

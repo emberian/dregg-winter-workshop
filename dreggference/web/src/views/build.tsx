@@ -72,7 +72,7 @@ export function Build(p: { chain: Chain; session: Session }) {
       <p class="fine">All of it on one machine, with a Solana of its own. Your copy of this site then reads it at 127.0.0.1.</p>
       <Code text={LOCAL} what="the commands" />
       <h3>A prover</h3>
-      <p class="fine">It asks a network's operator for batches and proves them, on the processor, or on a graphics card if you build it with <code>--features vulkan</code> and add <code>--gpu</code>. A batch takes about a second on a desktop graphics card. The network's operator has to register your prover's key first, and this network accepts no outside provers yet.</p>
+      <p class="fine">It asks a network's operator for batches and proves them, on the processor, or on a graphics card if you build it with <code>--features vulkan</code> and add <code>--gpu</code>. A batch takes one to two seconds on a desktop graphics card. The network's operator has to register your prover's key first, and this network accepts no outside provers yet.</p>
       <Code text={PROVE} what="the command" />
       <h3>Staking and block production</h3>
       <p class="fine">With several producers, each stakes, and a lottery weighted by stake picks who makes the next block. This network has a single operator, so there is nothing to stake here. This makes the keys of a network with five producers:</p>

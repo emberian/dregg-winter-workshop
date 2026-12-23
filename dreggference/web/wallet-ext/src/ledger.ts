@@ -89,7 +89,7 @@ export class Ledger {
   async #sides(): Promise<{ n: Network; node: Node; solana: Solana }> {
     const n = await this.wallet.network();
     if (!n) throw new Error("No network is pinned.");
-    return { n, node: new Node(n.sequencer), solana: new Solana(n.rpc) };
+    return { n, node: new Node(n.sequencer), solana: new Solana(n.rpc, n.sequencer) };
   }
   /** `me` is the wallet's Solana address. Its public account is under `under`, at `here`, which is made of that key: nobody makes another account there. */
   async #pinned(): Promise<{ n: Network; node: Node; solana: Solana; me: string; address: string; under: string; here: string }> {
@@ -149,7 +149,10 @@ export class Ledger {
     const activity = await this.activity();
     const exits = await Promise.all(activity.filter(a => a.exit && a.seq).map(async (a): Promise<Exit> => {
       const settled = !("error" in l1) && BigInt(l1.settled) > BigInt(a.seq!);
-      return { id: a.id, seq: a.seq!, to: a.exit!.to, lamports: a.exit!.lamports, settled, claimed: a.exit!.claimed || (settled && (await failing(this.#claim(a)) as { claimed?: boolean }).claimed === true) };
+      const claimed = a.exit!.claimed || (settled && (await failing(this.#claim(a)) as { claimed?: boolean }).claimed === true);
+      // Somebody else had it paid, as the network's faucet does.
+      if (claimed && !a.exit!.claimed) { a.exit = { ...a.exit!, claimed }; await this.#note(a.id, { exit: a.exit }); }
+      return { id: a.id, seq: a.seq!, to: a.exit!.to, lamports: a.exit!.lamports, settled, claimed };
     }));
     const links = (await Promise.all(activity.filter(a => a.link && a.status !== "working").map(async (a): Promise<Payment[]> => {
       const { seed, lamports, taken } = a.link!, now = taken ? "0" : await failing(this.payment(seed));

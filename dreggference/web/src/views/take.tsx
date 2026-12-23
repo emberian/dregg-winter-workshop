@@ -48,7 +48,7 @@ export function Ask(p: { chain: Chain; session: Session; at: string }) {
     try { address32(address); await checker(); return { ok: (await chain.node().account(address32(address))) !== null }; } catch (e) { return { error: said(e) }; }
   });
   const go = doing(async () => {
-    const n = toPayIn(lamports() ?? units(typed(), 9), await now(), await rentAt(chain.network()!.rpc));
+    const n = toPayIn(lamports() ?? units(typed(), 9), await now(), await rentAt(chain.network()!));
     setPaid({ n, signature: await session.payIn(asked()!.address, n) }); void refetch();
   });
   return <div class="narrow">

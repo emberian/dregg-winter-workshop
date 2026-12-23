@@ -5,6 +5,14 @@
 //! the ledger under a key, once, and only so much in a day: one transaction on L1 gives lamports to the address there, for fees, and deposits the rest for the
 //! account here. A deposit to an address with no account would make one that nobody can spend from, where the ledger runs no programs.
 //!
+//! **Solana for wallets.** `POST /solana` makes one of the calls of Solana's RPC that a wallet needs ([`CALLS`]) with the provider's key, which stays here. Wallets
+//! ask the public RPC first and come here when it has no room for them. It costs the provider's account, so a day has [`CALLS_A_DAY`] of them, beside what the front
+//! lets one address have. A wallet that asks here has the operator's word for what Solana says; its transactions are signed, and nobody can change one.
+//!
+//! **Withdrawals arrive.** L1 pays an exit when somebody asks it to, for the fee of a transaction. So that whoever withdraws may close the page, this process asks for
+//! every lamport that a settled batch pays ([`Faucet::pays_out`]). An exit costs its owner as much in the ledger as this costs here. If the process stops, anybody can
+//! still ask, the wallet among them.
+//!
 //! What it paid is in a file, a line each, that is read at the start: so a restart pays nobody twice.
 
 use std::collections::{HashMap, VecDeque};
@@ -27,6 +35,32 @@ use crate::net::{Reply, refuse, reply};
 /// Kept for the fees of the faucet itself.
 const FLOOR: u64 = 10_000_000;
 const DAY: u64 = 86_400;
+/// Settled batches that it looks back at when it starts, and how often it asks for what a batch pays before it leaves it to others.
+const LOOKS_BACK: u64 = 64;
+const ASKS: u32 = 5;
+/// What a wallet and the pages ask Solana, and nothing that lists or searches.
+const CALLS: [&str; 9] = [
+    "getAccountInfo", "getBalance", "getLatestBlockhash", "getMinimumBalanceForRentExemption", "getSignatureStatuses", "getSignaturesForAddress", "getTransaction",
+    "sendTransaction", "simulateTransaction",
+];
+const CALLS_A_DAY: u32 = 100_000;
+/// The largest request: a transaction of 4,096 bytes in base 64, with its call.
+pub(crate) const CALL_BYTES: usize = 8 << 10;
+
+/// A call of Solana's RPC by a wallet: its method and its parameters, if it is one of [`CALLS`].
+fn wallet_call(body: &[u8]) -> Result<(String, Value), &'static str> {
+    #[derive(Deserialize)]
+    struct Call {
+        method: String,
+        #[serde(default)]
+        params: Vec<Value>,
+    }
+    let c: Call = serde_json::from_slice(body).map_err(|_| "a body that is no call")?;
+    if !CALLS.contains(&c.method.as_str()) || c.params.len() > 2 {
+        return Err("not a call that this network makes for wallets");
+    }
+    Ok((c.method, c.params.into()))
+}
 
 pub struct FaucetOptions {
     pub network: PathBuf,
@@ -105,6 +139,8 @@ struct Faucet {
     paid: Mutex<Paid>,
     /// One payment at a time.
     pays: Mutex<()>,
+    /// The day, and the calls made for wallets in it.
+    calls: Mutex<(u64, u32)>,
 }
 
 fn now() -> u64 {
@@ -151,6 +187,50 @@ impl Faucet {
         Ok(json!({ "signature": signature, "lamports": self.o.here.to_string(), "above": self.o.above.to_string() }))
     }
 
+    /// Have L1 pay what each batch pays, as soon as that has settled, for as long as the process runs.
+    fn pays_out(&self) {
+        let (mut next, mut tried) = (None, 0);
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let status = ureq::get(&format!("{}/status", self.node)).timeout(Duration::from_secs(10)).call().ok().and_then(|r| r.into_json::<Value>().ok());
+            let Some(settled) = status.and_then(|v| v["ok"]["vault"]["seq"].as_u64()) else { continue };
+            let at = *next.get_or_insert(settled.saturating_sub(LOOKS_BACK));
+            if at >= settled {
+                continue;
+            }
+            match crate::ops::pay_out(&self.l1, &self.node, at, true) {
+                Err(e) if tried + 1 < ASKS => {
+                    tried += 1;
+                    eprintln!("batch {at} is not all paid out yet: {e}");
+                    std::thread::sleep(Duration::from_secs(u64::from(2 * tried)));
+                    continue;
+                }
+                Err(e) => eprintln!("batch {at} is left to whoever it pays: {e}"),
+                Ok(()) => {}
+            }
+            (next, tried) = (Some(at + 1), 0);
+        }
+    }
+
+    /// Make a wallet's call, and answer as Solana does.
+    fn call(&self, method: &str, params: Value) -> Value {
+        {
+            let mut c = self.calls.lock().unwrap_or_else(|e| e.into_inner());
+            let day = now() / DAY;
+            if c.0 != day {
+                *c = (day, 0);
+            }
+            if c.1 >= CALLS_A_DAY {
+                return json!({ "error": { "code": 429, "message": "this network has asked Solana all it may today" } });
+            }
+            c.1 += 1;
+        }
+        match self.l1.rpc.call(method, params) {
+            Ok(v) => json!({ "jsonrpc": "2.0", "id": 1, "result": v }),
+            Err(e) => json!({ "jsonrpc": "2.0", "id": 1, "error": { "code": -32000, "message": e } }),
+        }
+    }
+
     async fn serve(self: Arc<Self>, req: Request<Incoming>) -> Reply {
         #[derive(Deserialize)]
         struct Asked {
@@ -175,6 +255,18 @@ impl Faucet {
                     Err(e) => refuse(StatusCode::BAD_REQUEST, &e),
                 }
             }
+            (Method::POST, "/solana") => {
+                let Ok(Ok(body)) = tokio::time::timeout(Duration::from_secs(10), Limited::new(req.into_body(), CALL_BYTES).collect()).await else {
+                    return refuse(StatusCode::BAD_REQUEST, "a body that is no request");
+                };
+                match wallet_call(&body.to_bytes()) {
+                    Ok((method, params)) => match tokio::task::spawn_blocking(move || self.call(&method, params)).await {
+                        Ok(v) => reply(StatusCode::OK, v.to_string().into_bytes(), true),
+                        Err(e) => refuse(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+                    },
+                    Err(why) => refuse(StatusCode::BAD_REQUEST, why),
+                }
+            }
             _ => refuse(StatusCode::NOT_FOUND, "no such thing here"),
         }
     }
@@ -189,7 +281,9 @@ pub async fn run(o: FaucetOptions) -> Result<(), String> {
     let l1 = tokio::task::spawn_blocking(move || SolanaRpcL1Client::from_manifest(&network, Some(&key), None)).await.map_err(|e| e.to_string())??;
     let listener = tokio::net::TcpListener::bind(&o.bind_addr).await.map_err(|e| format!("{}: {e}", o.bind_addr))?;
     eprintln!("{} pays at http://{}/faucet", solana_address::Address::new_from_array(me), o.bind_addr);
-    let f = Arc::new(Faucet { l1, node, me, o, paid: Mutex::new(paid), pays: Mutex::new(()) });
+    let f = Arc::new(Faucet { l1, node, me, o, paid: Mutex::new(paid), pays: Mutex::new(()), calls: Mutex::default() });
+    let pays = f.clone();
+    std::thread::Builder::new().name("pays-out".into()).spawn(move || pays.pays_out()).map_err(|e| e.to_string())?;
     crate::front::listen(listener, 64, move |_, req| f.clone().serve(req)).await;
     Ok(())
 }
@@ -197,6 +291,16 @@ pub async fn run(o: FaucetOptions) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wallet_has_its_calls_and_no_others() {
+        let (method, params) = wallet_call(br#"{"jsonrpc":"2.0","id":1,"method":"getBalance","params":["a",{"commitment":"confirmed"}]}"#).unwrap();
+        assert_eq!((method.as_str(), params.as_array().unwrap().len()), ("getBalance", 2));
+        assert!(wallet_call(br#"{"method":"getLatestBlockhash"}"#).is_ok());
+        for b in [r#"{"method":"getProgramAccounts","params":["a"]}"#, r#"{"method":"requestAirdrop","params":["a",1]}"#, r#"[{"method":"getBalance"}]"#, r#"{"method":"getBalance","params":[1,2,3]}"#, "x"] {
+            assert!(wallet_call(b.as_bytes()).is_err(), "{b}");
+        }
+    }
 
     #[test]
     fn nobody_is_paid_twice_and_a_day_has_its_end() {

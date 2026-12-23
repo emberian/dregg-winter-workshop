@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // The few parts that every view is made of.
 import { type Accessor, For, type JSX, Show, createSignal } from "solid-js";
+import { encode } from "uqr";
 import { said, short } from "./format";
 
 export const good = <T,>(x: T | { error: string } | undefined): T | undefined => x !== null && typeof x === "object" && "error" in x ? undefined : x as T | undefined;
@@ -57,4 +58,11 @@ export const Outcome = (p: { of: Doing }) => {
 export function Go(p: { of: Doing; name: string; busy?: string | undefined; quiet?: boolean; disabled?: boolean }) {
   return <div class="go"><button type="button" classList={{ primary: !p.quiet }} disabled={p.disabled || p.of.state().is === "busy"} aria-busy={p.of.state().is === "busy"} onClick={() => void p.of.start()}>{p.of.state().is === "busy" ? p.busy ?? "Working…" : p.name}</button>
     <Outcome of={p.of} /></div>;
+}
+
+/** `text` for the camera of a phone, dark on light whatever the page's colours are. */
+export function Code2D(p: { text: string; what: string }) {
+  const made = () => encode(p.text, { ecc: "M", border: 3 });
+  const dark = () => made().data.flatMap((row, y) => row.flatMap((on, x) => on ? [`M${x} ${y}h1v1h-1z`] : [])).join("");
+  return <svg class="qr" role="img" aria-label={p.what} viewBox={`0 0 ${made().size} ${made().size}`} shape-rendering="crispEdges"><rect width="100%" height="100%" fill="#fff" /><path d={dark()} fill="#000" /></svg>;
 }

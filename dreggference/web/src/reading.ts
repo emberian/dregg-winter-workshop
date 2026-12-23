@@ -24,7 +24,7 @@ export async function path(chain: Chain, address: string): Promise<Uint8Array> {
 }
 
 export async function ask(chain: Chain, address: string): Promise<Said> {
-  const n = chain.network()!, solana = new Solana(n.rpc), data = await path(chain, address), vault = base58(n.vault);
+  const n = chain.network()!, solana = new Solana(n.rpc, n.sequencer), data = await path(chain, address), vault = base58(n.vault);
   // Somebody has to be named as the payer who could pay. Whoever last settled a batch can.
   const [last] = await solana.ask<{ signature: string }[]>("getSignaturesForAddress", vault, { limit: 1 });
   if (!last) throw new Error("The vault has no transactions yet.");

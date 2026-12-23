@@ -62,6 +62,8 @@ pub struct Limits {
     /// Actions of one address in ten minutes, and of all in a minute.
     pub actions: u32,
     pub all_actions: u32,
+    /// Calls of Solana's RPC of one address in ten seconds.
+    pub solana: u32,
     /// Faucet payments one address is let ask for in a day.
     pub faucet: u32,
     /// Open sockets for events of one address, and of all.
@@ -71,7 +73,7 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { looks: 200, actions: 20, all_actions: 60, faucet: 3, sockets: 4, all_sockets: 500 }
+        Limits { looks: 200, actions: 20, all_actions: 60, solana: 40, faucet: 3, sockets: 4, all_sockets: 500 }
     }
 }
 
@@ -142,12 +144,14 @@ impl Bucket {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum What {
     Look,
+    Solana,
     Act,
     Faucet,
 }
 
 const SPAN: fn(What) -> Duration = |w| match w {
     What::Look => Duration::from_secs(10),
+    What::Solana => Duration::from_secs(10),
     What::Act => Duration::from_secs(600),
     What::Faucet => Duration::from_secs(86_400),
 };
@@ -169,6 +173,7 @@ impl Known {
         }
         let (most, no) = match what {
             What::Look => (l.looks, "you ask too often: wait some seconds"),
+            What::Solana => (l.solana, "you ask Solana too often: wait some seconds"),
             What::Act => (l.actions, "too many actions from your address: wait some minutes"),
             What::Faucet => (l.faucet, "too many requests to the faucet from your address: come back tomorrow"),
         };
@@ -176,7 +181,7 @@ impl Known {
             return Err(no);
         }
         let all = self.all.get_or_insert(Bucket { left: f64::from(l.all_actions), at: now });
-        if what == What::Look || all.take(l.all_actions, Duration::from_secs(60), now) { Ok(()) } else { Err("the network is busy: try again in a minute") }
+        if matches!(what, What::Look | What::Solana) || all.take(l.all_actions, Duration::from_secs(60), now) { Ok(()) } else { Err("the network is busy: try again in a minute") }
     }
 }
 
@@ -285,7 +290,7 @@ impl Front {
     }
 
     fn base(&self, path: &str) -> Option<&str> {
-        if path == "/faucet" { self.faucet.as_deref().or(Some(&self.node)) } else { Some(&self.node) }
+        if matches!(path, "/faucet" | "/solana") { self.faucet.as_deref().or(Some(&self.node)) } else { Some(&self.node) }
     }
 
     async fn ask(&self, method: Method, path: &str, body: Bytes, wait: Duration) -> (StatusCode, Bytes) {
@@ -376,7 +381,7 @@ impl Front {
                 Ok(()) => self.look(path).await,
                 Err(r) => r,
             },
-            Method::POST if matches!(path, "/submit" | "/swap" | "/renew" | "/exit" | "/faucet" | "/quote") => {
+            Method::POST if matches!(path, "/submit" | "/swap" | "/renew" | "/exit" | "/faucet" | "/quote" | "/solana") => {
                 let body = match tokio::time::timeout(PATIENCE, Limited::new(req.into_body(), MOST).collect()).await {
                     Ok(Ok(b)) => b.to_bytes(),
                     Ok(Err(_)) => return refuse(StatusCode::PAYLOAD_TOO_LARGE, "a body that broke off, or is too large"),
@@ -384,17 +389,18 @@ impl Front {
                 };
                 let what = match path {
                     "/quote" => What::Look,
+                    "/solana" => What::Solana,
                     "/faucet" => What::Faucet,
                     _ => What::Act,
                 };
                 // What is not taken here uses up nobody's share.
-                if let Err(why) = if what == What::Look { Ok(()) } else { acts(path, &body) } {
+                if let Err(why) = if matches!(what, What::Look | What::Solana) { Ok(()) } else { acts(path, &body) } {
                     return refuse(StatusCode::BAD_REQUEST, why);
                 }
                 if let Err(r) = self.admit(who, what) {
                     return r;
                 }
-                let (status, b) = self.ask(Method::POST, path, body, if what == What::Look { LOOK } else { ACT }).await;
+                let (status, b) = self.ask(Method::POST, path, body, if matches!(what, What::Look | What::Solana) { LOOK } else { ACT }).await;
                 passed(status, b)
             }
             _ => refuse(StatusCode::NOT_FOUND, "no such thing here"),

@@ -7,7 +7,7 @@ import { Solana } from "../../wallet-ext/src/node";
 import { type Chain, asked } from "../chain";
 import { about, ago, base58, decimal, plainly, said, short, sol, some, units } from "../format";
 import type { Session } from "../session";
-import { Copy, CopyButton, Facts, Field, Go, Panel, bad, doing, good } from "../ui";
+import { Code2D, Copy, CopyButton, Facts, Field, Go, Panel, bad, doing, good } from "../ui";
 import { Seen, askFor, linkTo } from "./links";
 import { Connected, FEE, PickWallet, payable, rentAt, solanaBalance, solanaRent, toPayIn } from "./outside";
 
@@ -102,15 +102,15 @@ function Send(p: { session: Session }) {
     setMade(p.session.view()?.links.find(l => !before.has(l.id))?.seed);
     setAmount("");
   });
-  return <Panel title="Send by link" note="You get a link to send. Whoever opens it first gets the SOL, and needs no account beforehand. You can take it back until then.">
+  return <Panel title="Send by link" note="You get a link and a QR code. Whoever opens it first gets the SOL, and needs no account beforehand. You can take it back until then.">
     <Show when={made()} fallback={<form class="form" onInput={go.clear} onSubmit={e => { e.preventDefault(); void go.start(); }}><Amount value={amount()} set={setAmount} most={spendable(p.session)} /><Go of={go} name="Make the link" busy="Making it, a few seconds…" /></form>}>
       {seed => <div class="form"><Share seed={seed()} /><p class="fine">The link is the money. Send it privately, to one person. It stays in the list below.</p><p class="fine"><button type="button" class="text" onClick={() => setMade(undefined)}>Make another</button></p></div>}</Show>
   </Panel>;
 }
 function Share(p: { seed: string }) {
   const link = () => linkTo(p.seed);
-  return <div class="actions"><CopyButton text={link()} name="Copy the link" primary />
-    <Show when={typeof navigator.share === "function"}><button type="button" onClick={() => void navigator.share({ url: link() }).catch(() => {})}>Share…</button></Show></div>;
+  return <><Code2D text={link()} what="The link as a QR code" /><div class="actions"><CopyButton text={link()} name="Copy the link" primary />
+    <Show when={typeof navigator.share === "function"}><button type="button" onClick={() => void navigator.share({ url: link() }).catch(() => {})}>Share…</button></Show></div></>;
 }
 
 interface Offer { lamports: string; above: string; left_today: number }
@@ -120,9 +120,9 @@ function Add(p: { chain: Chain; session: Session }) {
   const [offer, { refetch: askAgain }] = createResource(() => chain.url(), () => asked<Offer>(chain.node(), "/faucet").catch(e => ({ error: said(e) })));
   const had = () => session.view()?.activity.some(e => e.title.startsWith("Test SOL") && e.status === "done");
   const rent = solanaRent(chain), most = (n: bigint | undefined) => { const r = rent(); return n === undefined || !r ? undefined : payable(n, r); };
-  const rpc = () => chain.network()!.rpc, need = async (text: string, has: Promise<bigint>) => toPayIn(units(text, 9), await has, await rentAt(rpc()));
+  const need = async (text: string, has: Promise<bigint>) => toPayIn(units(text, 9), await has, await rentAt(chain.network()!));
   const from = doing(async () => { const n = await need(amount(), now()); await session.act(x => x.deposit(n, solana.outside())); setAmount(""); void refetch(); return "Added."; });
-  const move = doing(async () => { const n = await need(here(), new Solana(rpc()).balance(session.me()!.address)); await session.act(x => x.deposit(n)); setHere(""); return "Added."; });
+  const move = doing(async () => { const n = await need(here(), new Solana(chain.network()!.rpc, chain.network()!.sequencer).balance(session.me()!.address)); await session.act(x => x.deposit(n)); setHere(""); return "Added."; });
   const free = doing(async () => { await session.act(x => x.faucet()); return "Added."; });
   return <Panel title="Add SOL">
     <h3>From a Solana wallet</h3>
@@ -153,7 +153,7 @@ function Withdraw(p: { chain: Chain; session: Session }) {
     if (least !== undefined && n < least) throw new Error(`Withdraw ${sol(least)} or more. Solana does not open an address with less.`);
     await session.act(x => x.withdraw(n, to()));
     setAmount("");
-    return "On its way. In progress shows how far it is.";
+    return "On its way. It arrives by itself, so you can close this page.";
   });
   return <Panel title="Withdraw to Solana" note={<>Solana pays it once it has checked the proof of its batch, {about(chain.settles(Number(chain.state()?.batches ?? 0)).seconds)} from now.</>}>
     <form class="form" onInput={go.clear} onSubmit={e => { e.preventDefault(); void go.start(); }}>
@@ -168,9 +168,9 @@ function Withdraw(p: { chain: Chain; session: Session }) {
 function Request(p: { session: Session }) {
   const [amount, setAmount] = createSignal(""), [key] = createResource(() => p.session.me()?.address, () => p.session.accountKey());
   const link = () => { const n = units(amount(), 9); return key() && (amount() === "" || n) ? askFor(key()!, n ? decimal(n, 9).replaceAll(",", "") : undefined) : undefined; };
-  return <Panel title="Request SOL" note="Anybody with a Solana wallet can pay you from this link, straight into your account here. They need no account of their own.">
+  return <Panel title="Request SOL" note="Send the link or show the code. Anybody with a Solana wallet can pay it, straight into your account here, and needs no account of their own.">
     <div class="form"><Field name="Amount, if you want to set one" unit="SOL" value={amount()} set={setAmount} numeric />
-      <Show when={link()} fallback={<p class="outcome" data-is="failed">{key() ? "Enter an amount of SOL, or none." : ""}</p>}>{l => <div class="actions"><CopyButton text={l()} name="Copy the link" primary /></div>}</Show></div>
+      <Show when={link()} fallback={<p class="outcome" data-is="failed">{key() ? "Enter an amount of SOL, or none." : ""}</p>}>{l => <><Code2D text={l()} what="The request as a QR code" /><div class="actions"><CopyButton text={l()} name="Copy the link" primary /></div></>}</Show></div>
   </Panel>;
 }
 
@@ -182,8 +182,8 @@ function Waiting(p: { chain: Chain; session: Session }) {
       const at = () => p.chain.settles(Number(x.seq)), claim = doing(async () => { await p.session.act(l => l.claim(x.id, p.session.solana.outside())); });
       return <li><strong>{sol(x.lamports)}</strong><div><span>To {short(base58(x.to), 4, 4)} on Solana</span>
         <Show when={x.settled || at().done} fallback={<small>Step 1 of 2: Solana is checking the proof of <a href={"#/ledger/" + x.seq}>batch {x.seq}</a>, {about(at().seconds)} left</small>}>
-          <small>Step 2 of 2: the proof is checked, and Solana can pay it out</small></Show></div>
-        <Show when={x.settled}><Go of={claim} name="Pay it out" busy="Waiting for Solana…" quiet /></Show></li>;
+          <small>Step 2 of 2: the proof is checked, and the payout is on its way</small></Show></div>
+        <Show when={x.settled && p.session.overdue(x.id)}><Go of={claim} name="Pay it out" busy="Waiting for Solana…" quiet /></Show></li>;
     }}</For>
     <For each={links()}>{x => {
       const back = doing(async () => { await p.session.act(l => l.take(x.seed)); });
@@ -197,6 +197,7 @@ function Activity(p: { chain: Chain; session: Session }) {
   const [all, setAll] = createSignal(false), list = () => p.session.view()?.activity ?? [];
   const state = (e: Entry) => {
     if (e.status !== "done") return e.status === "working" ? "In progress" : "Did not go through";
+    if (e.exit?.claimed) return "Arrived on Solana";
     if (e.seq === undefined || e.title.startsWith("Paid out")) return "Done";
     const at = p.chain.settles(Number(e.seq));
     return at.done ? "Settled on Solana" : `Done here. Solana settles it in ${about(at.seconds)}`;

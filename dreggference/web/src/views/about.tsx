@@ -36,7 +36,7 @@ export function About(p: { chain: Chain }) {
         <li><strong>You sign a payment.</strong> Your account signs with a hash-based one-time key. The sequencer puts the payment into the next batch, usually within 5 seconds.</li>
         <li><strong>The batch is proved.</strong> The prover runs the whole batch and outputs one proof of under 300 KB. It shows that every payment was signed by its account, that deposits were taken in order, that no SOL was created or lost, and that the old state root leads to the new one.</li>
         <li><strong>Solana verifies the proof.</strong> The vault program checks it in about 150 transactions and 65 million compute units, for 0.0008 SOL in fees. A batch with one payment costs the same as a full one of 48 actions.</li>
-        <li><strong>The vault moves to the new state root.</strong> That takes 4 to 6 seconds from the first of those transactions. Withdrawals in the batch can then be paid out.</li>
+        <li><strong>The vault moves to the new state root.</strong> That takes 4 to 6 seconds from the first of those transactions. It then pays out the withdrawals in the batch, usually within a few seconds more.</li>
       </ol>
       <Here />
     </Show>
@@ -85,7 +85,7 @@ export function About(p: { chain: Chain }) {
       <li><strong>It chooses what goes into a batch.</strong> It runs the only sequencer. It can delay a payment, leave it out, or stop.</li>
       <li><strong>It can replace the vault program.</strong> It holds the upgrade key, and could use it to take the SOL in the vault.</li>
       <li><strong>It holds all {committee() ? committee()!.committeeSize : 4} committee keys.</strong> {committee() ? committee()!.quorum : 3} of them sign that a batch's data was published. Without that data nobody else can take over.</li>
-      <li><strong>It serves this site,</strong> with the wallet in it.</li>
+      <li><strong>It serves this site,</strong> with the wallet in it. When Solana's public Devnet server is too busy, the wallet also reads Solana through the operator.</li>
       <li><strong>The security level is a test one.</strong> <Show when={proves()}>The proofs target 80 bits. </Show>There has been no outside audit.</li>
     </ul>
 

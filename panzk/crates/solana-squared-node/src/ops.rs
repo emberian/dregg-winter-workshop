@@ -10,7 +10,7 @@ use std::time::Duration;
 use clap::Subcommand;
 use dsig_solana_wire::bridge_vault::Header;
 use dsig_solana_wire::crossing::SHELL_SEED;
-use dsig_solana_wire::ledger_run::{ACCOUNT, CALL};
+use dsig_solana_wire::ledger_run::{ACCOUNT, BACK, CALL, VALUE};
 use ed25519_dalek::Signer as _;
 use panzk_zkvm::solana_squared::blind_seq::Committee;
 use panzk_zkvm::solana_squared::step::claims::key_of;
@@ -497,7 +497,13 @@ fn account(m: &NetworkManifest, address: &[u8; 32]) -> Result<Value, String> {
 /// L1 checks all of it against the batch it settled, so a light client that lies about it has the claims refused.
 fn claim(by: &Payer, seq: u64) -> Result<(), String> {
     let (m, l1) = by.open()?;
-    let b = ask(&format!("{}/light/batch/{seq}", base(&m.light_client_url)), None, LOOK)?;
+    pay_out(&l1, base(&m.light_client_url), seq, false)
+}
+
+/// Have L1 pay what batch `seq` pays, as the node at `node` shows it. With `lamports_only` accounts and calls stay where they are: landing an account costs who does
+/// it the account's rent.
+pub(crate) fn pay_out(l1: &SolanaRpcL1Client, node: &str, seq: u64, lamports_only: bool) -> Result<(), String> {
+    let b = ask(&format!("{node}/light/batch/{seq}"), None, LOOK)?;
     let bytes = |name: &str| hex::decode(b[name].as_str().unwrap_or("")).map_err(|e| format!("{name}: {e}"));
     let header = Header::from_bytes(&bytes("header_hex")?.try_into().map_err(|_| "not a header")?);
     let data = bytes("data_hex")?;
@@ -507,7 +513,10 @@ fn claim(by: &Payer, seq: u64) -> Result<(), String> {
         println!("batch {seq} pays nobody");
         return Ok(());
     }
-    let left = l1.unclaimed(seq, exits.len())?;
+    let mut left = l1.unclaimed(seq, exits.len())?;
+    if lamports_only {
+        left.retain(|i| matches!(exits[*i].kind, VALUE | BACK));
+    }
     println!("batch {seq} pays {} and {} of them are still to be claimed", exits.len(), left.len());
     each(left, |index| {
         let e = &exits[index];

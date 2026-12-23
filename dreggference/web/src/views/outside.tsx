@@ -29,10 +29,10 @@ export function PickWallet(p: { session: Session; name?: (w: string) => string; 
 
 /** What the connected Solana wallet has on Devnet, read again with every batch. */
 export function solanaBalance(chain: Chain, session: Session) {
-  const [balance, { refetch }] = createResource(() => { const o = session.solana.outside(), n = chain.network(); return o && n ? { at: o.address, rpc: n.rpc, seen: chain.status()?.vault?.inbox } : undefined; },
-    ({ at, rpc }) => new Solana(rpc).balance(at).catch(() => undefined));
+  const [balance, { refetch }] = createResource(() => { const o = session.solana.outside(), n = chain.network(); return o && n ? { at: o.address, rpc: n.rpc, node: n.sequencer, seen: chain.status()?.vault?.inbox } : undefined; },
+    ({ at, rpc, node }) => new Solana(rpc, node).balance(at).catch(() => undefined));
   /** As it is now: what is decided by it is not decided by what the page happens to have read. */
-  const now = () => new Solana(chain.network()!.rpc).balance(session.solana.outside()!.address);
+  const now = () => new Solana(chain.network()!.rpc, chain.network()!.sequencer).balance(session.solana.outside()!.address);
   return { balance: () => balance.latest, now, refetch };
 }
 
@@ -41,12 +41,12 @@ export const FEE = 5_000n;
 const RECORD = 226;
 let rents: { rpc: string; are: Promise<{ least: bigint; record: bigint }> } | undefined;
 /** What Solana asks for, which it is asked once: the least that an address holds, and what a deposit's payer lends its record. */
-export function rentAt(rpc: string): Promise<{ least: bigint; record: bigint }> {
-  if (rents?.rpc !== rpc) { const s = new Solana(rpc), are = Promise.all([s.rent(0), s.rent(RECORD)]).then(([least, record]) => ({ least, record })); rents = { rpc, are }; are.catch(() => { rents = undefined; }); }
+export function rentAt({ rpc, sequencer }: { rpc: string; sequencer: string }): Promise<{ least: bigint; record: bigint }> {
+  if (rents?.rpc !== rpc) { const s = new Solana(rpc, sequencer), are = Promise.all([s.rent(0), s.rent(RECORD)]).then(([least, record]) => ({ least, record })); rents = { rpc, are }; are.catch(() => { rents = undefined; }); }
   return rents!.are;
 }
 export function solanaRent(chain: Chain) {
-  const [rent] = createResource(() => chain.network()?.rpc, rentAt);
+  const [rent] = createResource(chain.network, rentAt);
   return () => rent.error ? undefined : rent.latest;
 }
 export type Rent = Awaited<ReturnType<typeof rentAt>>;

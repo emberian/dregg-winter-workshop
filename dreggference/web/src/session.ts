@@ -69,7 +69,9 @@ export function createSession(chain: Chain) {
   const [view, setView] = createSignal<Overview>(), [trouble, setTrouble] = createSignal<string>();
   const [showing, setShowing] = createSignal(false), [opening, setOpening] = createSignal(true);
   const solana = solanaWallets();
-  let keeper: Keeper | undefined, paying = false;
+  let keeper: Keeper | undefined, paying = false, looks: ReturnType<typeof setTimeout> | undefined;
+  /** Since when each exit could be paid out. */
+  const waits = new Map<string, number>();
   let wallet: SolanaSquaredWallet | undefined, ledger: Ledger | undefined, touched = Date.now(), reading: Promise<void> | undefined, seen = "";
   for (const e of ["pointerdown", "keydown"]) addEventListener(e, () => { touched = Date.now(); }, { passive: true });
 
@@ -133,11 +135,14 @@ export function createSession(chain: Chain) {
     })().finally(() => { reading = undefined; });
   }
 
-  /** Have Solana pay what is due. Only the wallet of this page does it unasked, for the user said yes when they sent it, and it costs this wallet the fee alone.
-   *  Where notes are shielded it never does: whoever asks for the payment of a note is seen on Solana beside it. */
+  /** Have Solana pay what is due, where nobody else has. A network's faucet pays out what settles (`Faucet::pays_out`); when that has not for a while, the wallet
+   *  of this page does, unasked, for the user said yes when they sent it, and it costs this wallet the fee alone. Where notes are shielded it never does: whoever
+   *  asks for the payment of a note is seen on Solana beside it. */
   async function collect(): Promise<void> {
     const due = view()?.exits.find(x => x.settled && !x.claimed), there = view()?.solana;
-    if (paying || !chain.network()?.oneTime || !due || !keeper || !ledger || !there || "error" in there || BigInt(there.balance) < 10_000n) return;
+    if (paying || !chain.network()?.oneTime || !due || !keeper || !ledger || !there || "error" in there) return;
+    if (waits.get(due.id) === undefined) waits.set(due.id, Date.now());
+    if (Date.now() - waits.get(due.id)! < 12_000 || BigInt(there.balance) < 10_000n) { clearTimeout(looks); looks = setTimeout(() => void refresh(), 3_000); return; }
     paying = true;
     try { await ledger.claim(due.id); setView(await ledger.overview()); } catch { /* It has a button too, which says why not. */ } finally { paying = false; }
   }
@@ -181,6 +186,8 @@ export function createSession(chain: Chain) {
 
   return {
     asset, crossing, payment, payIn, me, view, trouble, elsewhere, showing, opening, connect, resume, start, solana, refresh, moved, act, ledger: mine,
+    /** Whether an exit that Solana can pay has waited longer than the network takes to pay it out. */
+    overdue: (id: string) => { view(); return Date.now() - (waits.get(id) ?? Infinity) > 10_000; },
     /** The address of the wallet's account here, in hex. */
     accountKey: () => mine().here(),
     /** Whether the wallet is the extension, which has a window of its own. */
