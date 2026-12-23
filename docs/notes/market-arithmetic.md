@@ -84,10 +84,10 @@ From the workshop root, with Python dependencies as in [standing positions](stan
 
     cd docs/notes
     d=$(mktemp -d)
-    lean +v4.37.0-rc2 -j2 -o "$d/PositionCross.olean" PositionCross.lean
-    LEAN_PATH="$d" lean +v4.37.0-rc2 -j2 FillBoundary.lean
-    lean +v4.37.0-rc2 -j2 PrefixNet.lean
-    lean +v4.37.0-rc2 -j2 HostileScore.lean
+    lean +v4.37.1 -j2 -o "$d/PositionCross.olean" PositionCross.lean
+    LEAN_PATH="$d" lean +v4.37.1 -j2 FillBoundary.lean
+    lean +v4.37.1 -j2 PrefixNet.lean
+    lean +v4.37.1 -j2 HostileScore.lean
     cd epoch-mpc
     python3 -B grouped_bench.py
     python3 -B deferred.py

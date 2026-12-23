@@ -10,7 +10,7 @@ defaultTargets = ["DsigProximity", "DsigProximityArkLib"]
 # CompPoly (an ArkLib dependency) and cslib-frontier both declare
 # `Polynomial.Bivariate.weightedDegree`. Hence two libraries; both import the one copy of our
 # definitions (`JohnsonList`, `Remaining`), whose only cslib-frontier import is its Johnson bound.
-# `../lean` (Lean v4.37.0-rc2, Mathlib-free) cannot be required here: one Lake workspace has one
+# `../lean` (Lean v4.37.1, Mathlib-free) cannot be required here: one Lake workspace has one
 # toolchain. `notes/proximity-lean.md` says how the two meet.
 
 [leanOptions]

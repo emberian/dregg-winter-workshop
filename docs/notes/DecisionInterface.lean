@@ -5,10 +5,10 @@ import OpenMarket
 From the repository root:
 
     d=$(mktemp -d)
-    (cd hfhss/lean && lean +v4.37.0-rc2 -j2 -R Hfhss -o "$d/BonsaiContinuation.olean" Hfhss/BonsaiContinuation.lean)
+    (cd hfhss/lean && lean +v4.37.1 -j2 -R Hfhss -o "$d/BonsaiContinuation.olean" Hfhss/BonsaiContinuation.lean)
     cd docs/notes
-    lean +v4.37.0-rc2 -j2 -o "$d/OpenMarket.olean" OpenMarket.lean
-    LEAN_PATH="$d" lean +v4.37.0-rc2 -j2 DecisionInterface.lean
+    lean +v4.37.1 -j2 -o "$d/OpenMarket.olean" OpenMarket.lean
+    LEAN_PATH="$d" lean +v4.37.1 -j2 DecisionInterface.lean
 
 Two applications of the same criterion for forgetting a wire. A label
 is the only retained state. These are semantic results about which answers

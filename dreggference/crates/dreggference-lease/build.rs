@@ -3,7 +3,7 @@
 use sha2::{Digest, Sha256};
 use std::{env, fs, path::PathBuf, process::Command};
 
-const LEAN: &str = "+leanprover/lean4:v4.37.0-rc2";
+const LEAN: &str = "+leanprover/lean4:v4.37.1";
 
 fn checked(command: &mut Command) {
     assert!(

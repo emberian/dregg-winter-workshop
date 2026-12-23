@@ -1,5 +1,5 @@
 /-!
-Run lean +v4.37.0-rc2 -j2 docs/notes/PrefixNet.lean.
+Run lean +v4.37.1 -j2 docs/notes/PrefixNet.lean.
 
 Each position owns an exclusive stack of authorized atomic payments.
 Plan i is how many initial actions to execute. Resources include starting

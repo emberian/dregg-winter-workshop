@@ -3,8 +3,8 @@ import DarkLadder
 /-!
 From docs/notes run
     d=$(mktemp -d)
-    lean +v4.37.0-rc2 -j2 -o "$d/DarkLadder.olean" DarkLadder.lean
-    LEAN_PATH="$d" lean +v4.37.0-rc2 -j2 ClippedSignal.lean
+    lean +v4.37.1 -j2 -o "$d/DarkLadder.olean" DarkLadder.lean
+    LEAN_PATH="$d" lean +v4.37.1 -j2 ClippedSignal.lean
 
 Bounded integer state with saturation. Every transition uses the preceding
 output as its input. Requests and capacity must be fixed independently.

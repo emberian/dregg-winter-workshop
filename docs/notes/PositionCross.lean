@@ -1,5 +1,5 @@
 /-!
-Run lean +v4.37.0-rc2 -j2 docs/notes/PositionCross.lean
+Run lean +v4.37.1 -j2 docs/notes/PositionCross.lean
 
 A call auction over one frozen, funded population. Each ticket identifies
 one unit. A bid holds its limit in Y, an ask holds one X. LP edges are

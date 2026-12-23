@@ -1,5 +1,5 @@
 /-!
-Run lean +v4.37.0-rc2 -j2 docs/notes/GlobalMinimum.lean
+Run lean +v4.37.1 -j2 docs/notes/GlobalMinimum.lean
 
 The defect is the least upper bound on excess squared distance over all
 comparison inputs, when the bound exists. The integer proof needs only

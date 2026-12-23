@@ -3,7 +3,7 @@ import Std
 /-!
 # Two-query obstruction to pruning with one static center per row
 
-Use Lean 4.37.0-rc2. The scalar inequalities below hold in any linearly
+Use Lean 4.37.1. The scalar inequalities below hold in any linearly
 ordered field. Euclidean norm identities and Cauchy bounds are hypotheses.
 No numerical row or floating-point bound is certified here.
 -/

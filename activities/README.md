@@ -10,7 +10,7 @@ selection and legacy reconstruction.
 
 ## Check or inspect
 
-Use Lean 4.37.0-rc2 via elan and Rust. The compiler gate checks the
+Use Lean 4.37.1 via elan and Rust. The compiler gate checks the
 same functions and tests as the lease crate against the standard library.
 From the project root on a private build host run
 

@@ -20,6 +20,9 @@ cp "$src/program.rs" "$out/"
 (
   export CARGO_MANIFEST_DIR="$(cd "$src/.." && pwd)"
   export DWW_ACTIVITY_CHECK_DIR="$out"
+  # This project first: its Main is not the only one on the path.
+  LEAN_PATH=$PWD/.lake/build/lib/lean:$(lake env printenv LEAN_PATH)
+  export LEAN_PATH
   cd "$out"
   rustc --edition=2021 --test -Dwarnings program.rs -o check-rust
   ./check-rust --nocapture

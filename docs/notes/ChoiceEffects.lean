@@ -1,5 +1,5 @@
 /-!
-Run lean +v4.37.0-rc2 -j2 docs/notes/ChoiceEffects.lean.
+Run lean +v4.37.1 -j2 docs/notes/ChoiceEffects.lean.
 
 Can a lottery move before a participant's decision? A policy chooses a bit
 from its view V, which can include the decision site and the entire history.

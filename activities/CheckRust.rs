@@ -182,11 +182,15 @@ fn kernel(audit: Audit) {
         (None, None) => panic!("use cargo test or activities/build.sh"),
     };
     fs::create_dir_all(&out).unwrap();
+    let modules = match prepared {
+        Some(_) => std::env::var_os("LEAN_PATH").expect("activities/build.sh sets LEAN_PATH"),
+        None => out.clone().into_os_string(),
+    };
     let lean = |cwd: &Path| {
         let mut cmd = Command::new("lean");
         cmd.current_dir(cwd)
-            .env("LEAN_PATH", &out)
-            .args(["+leanprover/lean4:v4.37.0-rc2", "-j2"]);
+            .env("LEAN_PATH", &modules)
+            .args(["+leanprover/lean4:v4.37.1", "-j2"]);
         cmd
     };
     if prepared.is_none() {

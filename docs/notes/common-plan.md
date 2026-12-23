@@ -46,5 +46,5 @@ From the workshop root, with Lean's standard library alone, run
 
     d=$(mktemp -d)
     cd docs/notes
-    lean +v4.37.0-rc2 -j2 -o "$d/PrefixNet.olean" PrefixNet.lean
-    LEAN_PATH="$d" lean +v4.37.0-rc2 -j2 CommonPlan.lean
+    lean +v4.37.1 -j2 -o "$d/PrefixNet.olean" PrefixNet.lean
+    LEAN_PATH="$d" lean +v4.37.1 -j2 CommonPlan.lean

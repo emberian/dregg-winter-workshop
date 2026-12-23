@@ -5,13 +5,13 @@ import HostileScore
 Run from the repository root
 
     d=$(mktemp -d)
-    (cd hfhss/lean && lean +v4.37.0-rc2 -j2 -R Hfhss -o "$d/BonsaiContinuation.olean" Hfhss/BonsaiContinuation.lean)
+    (cd hfhss/lean && lean +v4.37.1 -j2 -R Hfhss -o "$d/BonsaiContinuation.olean" Hfhss/BonsaiContinuation.lean)
     cd docs/notes
     export LEAN_PATH="$d"
     for m in OpenMarket DecisionInterface HostileScore; do
-      lean +v4.37.0-rc2 -j2 -o "$d/$m.olean" "$m.lean"
+      lean +v4.37.1 -j2 -o "$d/$m.olean" "$m.lean"
     done
-    lean +v4.37.0-rc2 -j2 DecisionRefinement.lean
+    lean +v4.37.1 -j2 DecisionRefinement.lean
 
 Maximize integer score, then minimize global rank. Use distinct ranks on
 feasible plans for a unique decision. The bounds may come from one shared

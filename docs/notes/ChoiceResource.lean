@@ -1,5 +1,5 @@
 /-!
-Run lean +v4.37.0-rc2 -j2 docs/notes/ChoiceResource.lean.
+Run lean +v4.37.1 -j2 docs/notes/ChoiceResource.lean.
 
 Suppose advance pins a,b extend iff a XOR b = f(x,y), as in SwitchChoice.
 Alice sees x, Bob sees y. Fix any input-independent classical tapes first.

@@ -4,8 +4,8 @@ import GlobalMinimum
 From docs/notes run
 
     d=$(mktemp -d)
-    lean +v4.37.0-rc2 -j2 -o "$d/GlobalMinimum.olean" GlobalMinimum.lean
-    LEAN_PATH="$d" lean +v4.37.0-rc2 -j2 ProximalBudget.lean
+    lean +v4.37.1 -j2 -o "$d/GlobalMinimum.olean" GlobalMinimum.lean
+    LEAN_PATH="$d" lean +v4.37.1 -j2 ProximalBudget.lean
 
 Integer Fenchel–Young certificates for the squared-distance objective in
 GlobalMinimum. We only need weak duality on the two effective domains and

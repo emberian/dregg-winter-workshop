@@ -50,8 +50,8 @@ The construction fits substitutes and diversity. The squared-minor law gives cov
 ## Reproduce
 
     cd docs/notes
-    lean +v4.37.0-rc2 -j2 SwitchChoice.lean
-    lean +v4.37.0-rc2 -j2 ChoiceResource.lean
-    lean +v4.37.0-rc2 -j2 ChoiceEffects.lean
+    lean +v4.37.1 -j2 SwitchChoice.lean
+    lean +v4.37.1 -j2 ChoiceResource.lean
+    lean +v4.37.1 -j2 ChoiceEffects.lean
     python3 -B epoch-mpc/choice_resource.py
     python3 -B epoch-mpc/tree_law.py

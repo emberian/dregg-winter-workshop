@@ -1,5 +1,5 @@
 /-!
-Run `lean +v4.37.0-rc2 -j2 docs/notes/MarketAllocation.lean`.
+Run `lean +v4.37.1 -j2 docs/notes/MarketAllocation.lean`.
 
 Accounting model of provider_market.rs (check_budget), provider_market/pricing.rs
 (Budget::estimate_wire), and the two one-slot queues in examples/shared_service.rs.

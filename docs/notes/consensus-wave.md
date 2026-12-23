@@ -222,7 +222,7 @@ publish a payout. The destination publisher in this test remains trusted.
 ## Run the checks
 
 Use a private Linux checkout with the workshop's pinned Rust toolchain,
-Lean 4.37.0-rc2 and populated offline Cargo caches. The script prints a
+Lean 4.37.1 and populated offline Cargo caches. The script prints a
 fresh output directory, limits each build to two threads and uses
 swarm-build where available. The modes accept combinations such as
 

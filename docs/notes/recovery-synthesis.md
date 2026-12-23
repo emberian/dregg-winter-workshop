@@ -11,7 +11,7 @@ knows which stage is complete.
 
 ## Reproduce the decision
 
-Use a private Linux checkout with Lean 4.37.0-rc2. From the workshop root
+Use a private Linux checkout with Lean 4.37.1. From the workshop root
 on hbox, run
 
 ```sh

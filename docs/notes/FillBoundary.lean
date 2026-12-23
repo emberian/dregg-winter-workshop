@@ -2,8 +2,8 @@ import PositionCross
 
 /-!
 From docs/notes, with an empty temporary directory D:
-    lean +v4.37.0-rc2 -j2 -o "$D/PositionCross.olean" PositionCross.lean
-    LEAN_PATH="$D" lean +v4.37.0-rc2 -j2 FillBoundary.lean
+    lean +v4.37.1 -j2 -o "$D/PositionCross.olean" PositionCross.lean
+    LEAN_PATH="$D" lean +v4.37.1 -j2 FillBoundary.lean
 
 A single order statistic suffices for all ticket decisions. The boundary
 is the first X ticket, or infinity when there is no X. Given its key

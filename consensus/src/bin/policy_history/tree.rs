@@ -82,7 +82,7 @@ fn evaluate(input: &[String]) -> Result<Vec<String>> {
         let mut command = Command::new("lean");
         command
             .current_dir(dir)
-            .args(["+leanprover/lean4:v4.37.0-rc2", "-j2"])
+            .args(["+leanprover/lean4:v4.37.1", "-j2"])
             .env("LEAN_PATH", scratch.path())
             .env("LEAN_NUM_THREADS", "2")
             .env("DWW_RETENTION_CASES", &cases);

@@ -4,8 +4,8 @@ import BonsaiContinuation
 Run from the repository root.
 
     d=$(mktemp -d)
-    (cd hfhss/lean && lean +v4.37.0-rc2 -j2 -R Hfhss -o "$d/BonsaiContinuation.olean" Hfhss/BonsaiContinuation.lean)
-    LEAN_PATH="$d" lean +v4.37.0-rc2 -j2 docs/notes/JointObservation.lean
+    (cd hfhss/lean && lean +v4.37.1 -j2 -R Hfhss -o "$d/BonsaiContinuation.olean" Hfhss/BonsaiContinuation.lean)
+    LEAN_PATH="$d" lean +v4.37.1 -j2 docs/notes/JointObservation.lean
 
 A participant can choose a later evidence request after seeing an inference
 reply, or a second market operation after seeing the first receipt. Which

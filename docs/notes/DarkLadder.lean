@@ -1,5 +1,5 @@
 /-!
-Run lean +v4.37.0-rc2 -j2 docs/notes/DarkLadder.lean
+Run lean +v4.37.1 -j2 docs/notes/DarkLadder.lean
 
 Ideal, fee-free, reversible one-lot marginal prices. Input is a validated
 merge in stable order. Its first k edges hold quote, the rest hold base.

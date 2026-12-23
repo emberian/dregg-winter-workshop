@@ -23,7 +23,7 @@ The new statements connect the arithmetic to a receiver-selected stream.
 
 ## Exercise the receiver
 
-From a private workshop checkout with Lean 4.37.0-rc2 installed,
+From a private workshop checkout with Lean 4.37.1 installed,
 run the local controls from the workspace root.
 
 ```sh

@@ -83,6 +83,6 @@ One other distinction concerns renewing evidence. Adding an accepted archival pr
 Run at the workshop root with the Lean toolchain and Python with SciPy.
 
     d=$(mktemp -d)
-    (cd activities && lean +v4.37.0-rc2 -j2 -o "$d/Core.olean" Core.lean)
-    LEAN_PATH="$d" lean +v4.37.0-rc2 -j2 docs/notes/BranchRights.lean
+    (cd activities && lean +v4.37.1 -j2 -o "$d/Core.olean" Core.lean)
+    LEAN_PATH="$d" lean +v4.37.1 -j2 docs/notes/BranchRights.lean
     OPENBLAS_NUM_THREADS=1 python3 -B docs/notes/epoch-mpc/branch_rights.py

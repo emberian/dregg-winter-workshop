@@ -534,7 +534,7 @@ Read at minidregg `3cfc12070` (`Selvage/`, 166 files; no build) [R]:
   decider is the multiplicative folding LDT, vacuous in characteristic 2
   (`foldingData_charTwo_False`, `CharTwoWall.lean:71`). No QROM. No Rust.
 * **Toolchain**: Lean v4.35.0 with Mathlib; our `dsig-v2/lean` and `panzk/lean` are Mathlib-free
-  v4.37.0-rc2. The only home is `dsig-v2/lean-real` (Mathlib, v4.37.0-rc2).
+  v4.37.1. The only home is `dsig-v2/lean-real` (Mathlib, v4.37.1).
 * **Worth porting now, whatever the route**: `DsigReal/ReedSolomon.lean:215` assumes
   `BCIKS20_Thm4_1` as a `Prop`; minidregg proves essentially that statement. Its hypothesis
   `d < (1 - 2 delta) n` gives `d + 2e < n`, ours allows `2e + k <= n`: the boundary case must be

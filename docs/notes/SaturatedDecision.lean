@@ -1,5 +1,5 @@
 /-!
-Run `lean +v4.37.0-rc2 -j2 docs/notes/SaturatedDecision.lean`.
+Run `lean +v4.37.1 -j2 docs/notes/SaturatedDecision.lean`.
 
 Normalize costs by subtracting the unedited minimum. When each feasible
 plan's regret is a sum of nonnegative local slacks, we can saturate each

@@ -11,7 +11,7 @@ Every history yielding the same observation must share a safe action.
 Distinguishing every pair of different histories would be wasteful. Pairwise
 action intersections alone can also be insufficient for a larger group.
 
-Run from the workshop root with Lean 4.37.0-rc2:
+Run from the workshop root with Lean 4.37.1:
     lean -j2 consensus/compiler/Disclosure.lean
 -/
 

@@ -3,7 +3,7 @@ import DecisionInterface
 /-!
 After building DecisionInterface.lean per its instructions (add
 -o "$d/DecisionInterface.olean"), use
-LEAN_PATH="$d" lean +v4.37.0-rc2 -j2 BoundedMenu.lean
+LEAN_PATH="$d" lean +v4.37.1 -j2 BoundedMenu.lean
 
 A single-coordinate boost menu already handles simultaneous adjustments
 to every alternative, provided the largest difference is no greater than

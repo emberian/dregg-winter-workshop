@@ -1,5 +1,5 @@
 /-!
-Run lean +v4.37.0-rc2 -j2 docs/notes/IndependentCover.lean.
+Run lean +v4.37.1 -j2 docs/notes/IndependentCover.lean.
 
 Two venues may pay independently once a branch is fixed. Their local
 action sets must form a safe rectangle. A reserve beyond the owner's

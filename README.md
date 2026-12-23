@@ -90,7 +90,7 @@ Sibling repositories this one builds against: [`emberian/trjitt`](https://github
 
 ## Building
 
-Toolchains: Rust 1.99.1 ([`rust-toolchain.toml`](rust-toolchain.toml)) and Lean `v4.37.0-rc2` through `elan`. Some crates compile Lean to C in their build scripts, so both are needed.
+Toolchains: Rust 1.99.1 ([`rust-toolchain.toml`](rust-toolchain.toml)) and Lean `v4.37.1` through `elan`. Some crates compile Lean to C in their build scripts, so both are needed.
 
 Compiled shaders are not in Git either: the build scripts of `dsig-vulkan` and `dark-pouw` compile their GLSL with pinned compiler releases, glslang 14.3.0 and 16.6.0 (each crate's `shaders/GLSLANG_VERSION`) and, for `dark-pouw`, the glslc of shaderc v2026.4 (`shaders/GLSLC_VERSION`). They look in the environment variables `GLSLANG` and `GLSLC` (lists in `PATH` syntax), then on `PATH`, and stop with the release they need when it is not there: another release writes different SPIR-V.
 

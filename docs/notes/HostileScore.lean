@@ -1,5 +1,5 @@
 /-!
-Run `lean +v4.37.0-rc2 -j2 docs/notes/HostileScore.lean`.
+Run `lean +v4.37.1 -j2 docs/notes/HostileScore.lean`.
 
 All plans choose Boolean subsets of the same finite list of edges. Use
 one entry per edge. Feasibility may couple arbitrary edges but is fixed

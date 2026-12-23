@@ -90,7 +90,7 @@ The separate [PanZK two-ticket probe](epoch-mpc/panzk_probe.rs) produced a 124,2
 
 Use the Python dependencies in [standing positions](standing-positions.md) and the workshop toolchains. The last command needs about 20 GiB available memory. [Raw scale and dispatch results](epoch-mpc/open-measurements.json) are included.
 
-    lean +v4.37.0-rc2 -j2 docs/notes/OpenMarket.lean
+    lean +v4.37.1 -j2 docs/notes/OpenMarket.lean
     python3 -B docs/notes/epoch-mpc/composition_check.py
     python3 -B docs/notes/epoch-mpc/hidden_elimination.py
     python3 -B docs/notes/epoch-mpc/ingress_check.py

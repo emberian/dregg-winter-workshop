@@ -11,7 +11,7 @@ path = "../lean"
 [[require]]
 name = "mathlib"
 git = "https://github.com/leanprover-community/mathlib4"
-rev = "v4.37.0-rc2"
+rev = "v4.37.1"
 
 # Jaune, the EVM implementation dreggference lifts: DsigReal proves that its secp256k1 key
 # recovery agrees with Dsig's (`DsigReal.Secp256k1Recover`).

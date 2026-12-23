@@ -1,5 +1,5 @@
 /-!
-Run `lean +v4.37.0-rc2 -j2 docs/notes/OpenMarket.lean`.
+Run `lean +v4.37.1 -j2 docs/notes/OpenMarket.lean`.
 
 A port names a junction AND an asset. Positive flow supplies that asset.
 Assign the same name to all incident legs and zero elsewhere. An offer

@@ -13,7 +13,7 @@ experiment was a separate run.
 ## Ask before acting
 
 Build the native programs on a private Linux checkout with Lean
-4.37.0-rc2. From the workshop root on hbox, run
+4.37.1. From the workshop root on hbox, run
 
 ```sh
 (cd consensus && SWARM_MEM_MAX=4G swarm-build lake build)

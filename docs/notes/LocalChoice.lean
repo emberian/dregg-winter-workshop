@@ -1,5 +1,5 @@
 /-!
-Run `lean +v4.37.0-rc2 -j2 docs/notes/LocalChoice.lean`.
+Run `lean +v4.37.1 -j2 docs/notes/LocalChoice.lean`.
 
 An owner can authorize any ONE of several complete routes. Each route
 already includes all legs needed for balance. A conflict can represent

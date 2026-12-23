@@ -1,5 +1,5 @@
 /-!
-Run lean +v4.37.0-rc2 -j2 docs/notes/EpochInclusion.lean
+Run lean +v4.37.1 -j2 docs/notes/EpochInclusion.lean
 
 One epoch at one pinned predecessor. As in FinalityCut.Relay, use the old
 authority table, authenticated signers and a fixed fault budget over the

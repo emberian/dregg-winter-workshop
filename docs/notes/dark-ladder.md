@@ -51,7 +51,7 @@ For a queue of signed market orders that consent to partial fills, each request 
 * [funded_run](DarkLadder.lean#L251) preserves exact X and Y backing over any finite interleaving of authorized model steps from a backed initial vault. A trade debits the cursor change in X and credits the potential difference in Y. An exit pays both components and removes the owner's lots. This assumes atomic payment of each agreed trade.
 * [Adjacent exits commute](DarkLadder.lean#L277) for distinct owners in the fixed-order model. A trade and an exit need not commute. In the example the next lot costs 3 before B leaves and 4 after B leaves. A venue that can reorder these actions can move the execution price despite proving each transition correctly.
 
-The model starts with a merged list and exact arithmetic. It does not verify the merge implementation, funding, private histogram, encryption, randomized ties, ledger ordering or exit liveness. Run `lean +v4.37.0-rc2 -j2 docs/notes/DarkLadder.lean`.
+The model starts with a merged list and exact arithmetic. It does not verify the merge implementation, funding, private histogram, encryption, randomized ties, ledger ordering or exit liveness. Run `lean +v4.37.1 -j2 docs/notes/DarkLadder.lean`.
 
 ## The price can reveal the inventory
 

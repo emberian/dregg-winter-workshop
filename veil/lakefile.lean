@@ -4,7 +4,12 @@ open Lake DSL
 package «commonsmind-veil» where
   preferReleaseBuild := true
 
-require veil from git "https://github.com/verse-lab/veil.git" @ "v4.35.0"
+-- Veil has no v4.37 tag yet: this is the head of its branch bump-v4.37.0-rc1.
+require veil from git "https://github.com/verse-lab/veil.git" @ "b14c7a61bb6fc2a39d8d5aef19337f3f751a1729"
+
+-- The cvc5 bindings' own v4.37.0 release, whose archive carries the compiled FFI object; Veil's
+-- fork of the bindings has no release, and building it on Linux needs the libc++ headers.
+require cvc5 from git "https://github.com/abdoo8080/lean-cvc5.git" @ "25ee3a853ba38bfdcac65c146331fe8320a380ab"
 
 @[default_target]
 lean_lib «CommonsMind» where

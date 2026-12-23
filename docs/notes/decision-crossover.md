@@ -82,8 +82,8 @@ Finally, [JointObservation.lean](JointObservation.lean) proves that for finite s
 From the repository root, run the following. No private capture is committed.
 
     d=$(mktemp -d)
-    (cd hfhss/lean && lean +v4.37.0-rc2 -j2 -R Hfhss -o "$d/BonsaiContinuation.olean" Hfhss/BonsaiContinuation.lean)
-    (cd docs/notes && export LEAN_PATH="$d" && for m in OpenMarket HostileScore DecisionInterface DecisionRefinement FusedDecision JointObservation SaturatedDecision; do lean +v4.37.0-rc2 -j2 -o "$d/$m.olean" "$m.lean" || exit 1; done)
+    (cd hfhss/lean && lean +v4.37.1 -j2 -R Hfhss -o "$d/BonsaiContinuation.olean" Hfhss/BonsaiContinuation.lean)
+    (cd docs/notes && export LEAN_PATH="$d" && for m in OpenMarket HostileScore DecisionInterface DecisionRefinement FusedDecision JointObservation SaturatedDecision; do lean +v4.37.1 -j2 -o "$d/$m.olean" "$m.lean" || exit 1; done)
     python3 -B docs/notes/epoch-mpc/shared_cut.py
     python3 -B docs/notes/epoch-mpc/refine_plan.py
     python3 -B docs/notes/epoch-mpc/cycle_probe.py

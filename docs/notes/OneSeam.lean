@@ -4,8 +4,8 @@ import BonsaiEvidence
 From the repository root:
 
     d=$(mktemp -d)
-    (cd hfhss/lean && lean +v4.37.0-rc2 -j2 -R Hfhss -o "$d/BonsaiEvidence.olean" Hfhss/BonsaiEvidence.lean)
-    LEAN_PATH="$d" lean +v4.37.0-rc2 -j2 docs/notes/OneSeam.lean
+    (cd hfhss/lean && lean +v4.37.1 -j2 -R Hfhss -o "$d/BonsaiEvidence.olean" Hfhss/BonsaiEvidence.lean)
+    LEAN_PATH="$d" lean +v4.37.1 -j2 docs/notes/OneSeam.lean
 
 An exact single-state substitution model. k counts steps left. The
 accumulator is correct and stays unchanged at the substitution. After

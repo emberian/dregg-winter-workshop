@@ -66,7 +66,7 @@ The [global minimum construction](global-minimum.md) asks what the cheapest diff
 From the repository root with the workshop Lean toolchain and NumPy:
 
     d=$(mktemp -d)
-    (cd hfhss/lean && for m in BonsaiEvidence BonsaiContinuation; do lean +v4.37.0-rc2 -j2 -R Hfhss -o "$d/$m.olean" "Hfhss/$m.lean" || exit 1; done)
-    (cd docs/notes && export LEAN_PATH="$d" && for m in OneSeam OpenMarket DecisionInterface BoundedMenu DarkLadder ClippedSignal DecisionTube; do lean +v4.37.0-rc2 -j2 -o "$d/$m.olean" "$m.lean" || exit 1; done)
+    (cd hfhss/lean && for m in BonsaiEvidence BonsaiContinuation; do lean +v4.37.1 -j2 -R Hfhss -o "$d/$m.olean" "Hfhss/$m.lean" || exit 1; done)
+    (cd docs/notes && export LEAN_PATH="$d" && for m in OneSeam OpenMarket DecisionInterface BoundedMenu DarkLadder ClippedSignal DecisionTube; do lean +v4.37.1 -j2 -o "$d/$m.olean" "$m.lean" || exit 1; done)
     python3 -B scripts/epoch27/one_seam.py
     python3 -B docs/notes/epoch-mpc/market_tube.py

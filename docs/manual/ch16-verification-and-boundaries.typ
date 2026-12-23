@@ -159,7 +159,7 @@ A compiler can faithfully implement a verifier that accepts the wrong statement.
     }
     // gate region (v4.37 family)
     rect((0.1, 0.1), (11.0, 5.4), radius: 0.18, fill: rgb("#fafcfe"), stroke: (paint: blue, thickness: 0.6pt, dash: "dashed"))
-    content((0.3, 5.15), anchor: "west", text(size: 6.8pt, fill: blue)[Lean `v4.37.0-rc2`])
+    content((0.3, 5.15), anchor: "west", text(size: 6.8pt, fill: blue)[Lean `v4.37.1`])
     box-at((5.55, 2.7), 2.7, 0.95, [`dsig-v2/lean`], [shared foundation], rgb("#eaf0f6"), 0.9pt + blue)
     let sat = (
       ((2.0, 4.4), [`panzk/lean`], [kernel, `sem_vm`, `.zolean`]),

@@ -120,7 +120,7 @@ For a softmax readout with logits z, negative entropy Ω on the simplex gives Ω
 
 [GlobalMinimum.lean](GlobalMinimum.lean) proves integer local exactness, existence and uniqueness at zero, composition for positive integer gains, boundary telescoping, comparator overlap and the rounding identity. The real convex analysis, decision tests, KL argument and rounded trajectory error bound above are paper derivations. The two scripts are synthetic arithmetic controls. No trained quality, protocol performance, privacy or malicious soundness is inferred. Model, input, feedback, wiring, ranges, parity, comparisons and all claimed charges would need binding. An untrusted terminal scalar alone establishes nothing.
 
-    lean +v4.37.0-rc2 -j2 docs/notes/GlobalMinimum.lean
+    lean +v4.37.1 -j2 docs/notes/GlobalMinimum.lean
     python3 -B scripts/epoch27/sort_energy.py
     python3 -B scripts/epoch27/kl_flow.py
 

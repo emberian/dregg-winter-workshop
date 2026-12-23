@@ -1,5 +1,5 @@
 /-!
-Run lean +v4.37.0-rc2 -j2 docs/notes/SwitchChoice.lean.
+Run lean +v4.37.1 -j2 docs/notes/SwitchChoice.lean.
 
 Two pin decisions are made separately before the remaining connections
 are scheduled. Every job needs one common slot at its two endpoints.

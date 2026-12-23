@@ -1,5 +1,5 @@
 /-!
-Run lean +v4.37.0-rc2 -j2 docs/notes/SlotPrivacy.lean.
+Run lean +v4.37.1 -j2 docs/notes/SlotPrivacy.lean.
 
 Two old jobs AX and BY use disjoint endpoints. Each edge needs one slot
 at both endpoints. Before execution, one private request arrives, either

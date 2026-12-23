@@ -7,7 +7,7 @@ export CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 DSIG_THREADS=2
 export SWARM_MEM_MAX=${SWARM_MEM_MAX:-10G} CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}
 runner=()
 if command -v swarm-build >/dev/null; then runner=(swarm-build); fi
-"${runner[@]}" lean +leanprover/lean4:v4.37.0-rc2 -j2 docs/notes/MarketAllocation.lean
+"${runner[@]}" lean +leanprover/lean4:v4.37.1 -j2 docs/notes/MarketAllocation.lean
 exe=$("${runner[@]}" cargo test --offline --locked -j2 -p dreggference-node --lib \
     --no-run --message-format=json-render-diagnostics |
     jq -ers '[.[] | select(.reason == "compiler-artifact" and

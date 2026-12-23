@@ -55,7 +55,7 @@ checks, reopened exported evidence, and matched report hashes in Chromium.
 The native receiver, the browser and the fill adapter all call the compiled
 Lean decision in [Scalar](../../dreggference/lean/Dreggference/Finality/Scalar.lean).
 The [build](../../dreggference/crates/dreggference-eth-decision/build.rs) typechecks it
-and links the unboxed export into native, wasm32 and SBF builds. This requires the pinned Lean 4.37.0-rc2
+and links the unboxed export into native, wasm32 and SBF builds. This requires the pinned Lean 4.37.1
 toolchain, leanc and host linker. The Linux artifact has no runtime
 dependency on Lean. Rust parses proposals, computes the cryptographic
 observations and supplies the five individual check results. Lean handles

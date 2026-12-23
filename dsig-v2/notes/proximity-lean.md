@@ -117,7 +117,7 @@ query argument behind clauses (a) and (c) uses the mutual form, so (2) stays ope
 
 `dsig-v2/lean-proximity` (Lean `v4.36.0`, Mathlib `fc4f59e5`, cslib-frontier `3edaa3eb`; manifest
 pinned). It does not require `../lean`: one Lake workspace has one toolchain, and the main tree is on
-`v4.37.0-rc2`. The definitions it needs from `Dsig.ConcreteSecurity.BinPcsAffine` (`johnsonList`,
+`v4.37.1`. The definitions it needs from `Dsig.ConcreteSecurity.BinPcsAffine` (`johnsonList`,
 `ceilDiv`, `listBound?`, `levelBound` and its helpers, `level`) are copied with their bodies
 unchanged and named as such.
 
@@ -153,7 +153,7 @@ routes:
   instance (or a `RingEquiv` from `BinExt320` to a Mathlib field), (b) `UniPoly.evalCoeffs` equals
   `Polynomial.eval` of the coefficient list, and (c) the restatement of `CWYZ26_AffineBaseFoldSound`'s
   first clause and of the level MCA in Mathlib terms; then the Mathlib theorems discharge the main
-  tree's hypothesis without the main tree changing. Blocker: `lean-real` is on `v4.37.0-rc2` and
+  tree's hypothesis without the main tree changing. Blocker: `lean-real` is on `v4.37.1` and
   cslib-frontier on `v4.36.0`; it needs cslib-frontier's next release tag, or the 35 cslib-frontier and
   cslib modules this package uses vendored into `lean-real` (Apache-2.0) and ported.
 * **An interface both sides instantiate.** Restate Theorem 4.10 in the main tree over its own
@@ -418,7 +418,7 @@ Build on bb2 (load average 1 to 4), through `swarm-build`:
    relative, and it is unique decoding.
 5. **The bridge into the main tree: blocked on ember's decision.**
    * Mathlib on one side and Dsig's own `Field` on the other, as before (section 4).
-   * `lean-real` is on v4.37.0-rc2, and ArkLib and cslib-frontier on v4.36.0. Vendoring the modules
+   * `lean-real` is on v4.37.1, and ArkLib and cslib-frontier on v4.36.0. Vendoring the modules
      into `lean-real` now means more of them if ArkLib is used (its closure is far larger than
      cslib-frontier's 35 modules). Waiting for v4.37 releases is the other way.
    * The choice is ember's and not yet made.

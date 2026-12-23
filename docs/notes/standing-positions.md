@@ -56,10 +56,10 @@ An independent recovery model tested 21,600 redemption orders on each branch acr
 
 ## Reproduce
 
-From the repository root with Lean 4.37.0-rc2 and Python with NumPy and HPKE support in cryptography (tested with 50.0.2), run
+From the repository root with Lean 4.37.1 and Python with NumPy and HPKE support in cryptography (tested with 50.0.2), run
 
-    lean +v4.37.0-rc2 -j2 docs/notes/PositionCross.lean
-    lean +v4.37.0-rc2 -j2 docs/notes/EpochInclusion.lean
+    lean +v4.37.1 -j2 docs/notes/PositionCross.lean
+    lean +v4.37.1 -j2 docs/notes/EpochInclusion.lean
     python3 -B docs/notes/epoch-mpc/bench.py
     python3 -B docs/notes/epoch-mpc/check_positions.py
     python3 -B docs/notes/epoch-mpc/fork.py

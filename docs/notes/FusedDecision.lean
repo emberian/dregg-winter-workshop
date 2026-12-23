@@ -2,7 +2,7 @@ import DecisionInterface
 
 /-!
 Build DecisionInterface.lean with -o "$d/DecisionInterface.olean" as in
-DecisionRefinement.lean. Then run LEAN_PATH="$d" lean +v4.37.0-rc2 -j2 FusedDecision.lean.
+DecisionRefinement.lean. Then run LEAN_PATH="$d" lean +v4.37.1 -j2 FusedDecision.lean.
 
 One integer lane of bundle_proof.rs with the public two-row HEAD. Assume
 correctly opened feature, bid and masked output bits, including agreement
