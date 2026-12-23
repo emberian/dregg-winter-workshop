@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The L1 bridge vault of a SolanaSquared instance: deposits, batches settled on the committee's
-//! certificate, and on this program's own run of them or its check of their proof where the vault names a
+//! The L1 bridge vault of a SolanaSquared instance: deposits, batches settled on the certificate of its committee or its
+//! stakers, and on this program's own run of them or its check of their proof where the vault names a
 //! step ledger, exits, and the end of a vault whose committee is gone. Layouts and signed bytes are [`crate::bridge_vault`]'s.
 use dsig_solana_accounts::{BAD, STATE, create_pda_funded, credit, rd_u32, rd_u64, wipe_close_and_refund};
 pub(super) use crate::bridge_vault::CLAIM_DATA;
 use crate::{
     bridge_vault::*,
+    finality::{self, certified_at},
     claim_run::{Reader, Refused},
     keccak::{Digest, SolKeccak256 as H},
     ledger_run::{self, CALL, Counters, Crossing, Dg, RUN_LEN, RUN_SEED, Run, VALUE, ZERO, carried},
@@ -132,7 +133,8 @@ fn open(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let (body, rest) = rest.split_at(HANDOFF_BODY);
     let c = Handoff::from_body(*vault.address().as_array(), body.try_into().expect("a committee"));
     let (lease, unbond, least, wind) = (rd_u64(rest, 0), rd_u64(rest, 8), rd_u64(rest, 16), rd_u64(rest, 24));
-    if !c.numbers_sound() || c.committee_size as usize > MAX_MEMBERS || c.epoch != 0 || lease == 0 || least == 0 {
+    // A vault without a committee is its stakers'.
+    if !(c.numbers_sound() || body == [0; HANDOFF_BODY]) || c.committee_size as usize > MAX_MEMBERS || c.epoch != 0 || lease == 0 || least == 0 {
         return Err(BAD);
     }
     let window = rd_u64(rest, 64);
@@ -191,6 +193,7 @@ fn open(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     wr_u64(&mut v, V_GENESIS, genesis);
     wr_u64(&mut v, V_SLOT_LEN, len);
     begin(&mut v);
+    finality::begin(&mut v, &H);
     v[V_EXECUTION..V_WINDOW].copy_from_slice(&rest[32..64]);
     v[V_KEYS..VAULT_LEN].copy_from_slice(queue);
     Ok(())
@@ -419,7 +422,8 @@ fn proved(v: &[u8; VAULT_LEN], h: &Header, check: &AccountView, entries: bool) -
     Ok(digest(&w[c::PAYER..c::KEY].try_into().expect("a key")))
 }
 
-/// Data: header, the signatures' instruction, the roster. Accounts: prover (signer), vault, batch
+/// Data: header; then the signatures' instruction and the roster, or in a vault of the stakers what the block's producer signed of it, with which the batch is what they
+/// certified ([`finality::certified`]). Accounts: prover (signer), vault, batch
 /// record, the record of the last entry taken (any account when the batch takes none), that of the first entry left behind (any account when none is),
 /// instructions sysvar, system program; and the run of the batch, or the check of its proof, when the vault names a step ledger.
 /// Whoever has these settles the batch: nobody has a turn that another waits for.
@@ -452,8 +456,15 @@ fn settle(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
         }
         proved(&v, &h, check, true)?
     } else {
-        let (&index, roster) = rest.split_first().ok_or(BAD)?;
-        certified(&c, roster, sysvar, index, &cert_message(&digest))?;
+        if of_stakers(&v) {
+            let block = rest.try_into().map_err(|_| BAD)?;
+            if certified_at(&vault.try_borrow()?, seq) != Some(finality::certified(&H, block, &digest)) {
+                return Err(DENIED);
+            }
+        } else {
+            let (&index, roster) = rest.split_first().ok_or(BAD)?;
+            certified(&c, roster, sysvar, index, &cert_message(&digest))?;
+        }
         match (v[V_EXECUTION..V_WINDOW] == [0; 32], run) {
             (true, []) => *prover.address().as_array(),
             (false, [run]) => executed(id, &v, &h, run)?,

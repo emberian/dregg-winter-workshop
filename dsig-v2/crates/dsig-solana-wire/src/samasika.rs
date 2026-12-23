@@ -10,8 +10,11 @@
 //! * **The table** is the Merkle tree of the active stakes, under the compression the ledger's book has too ([`crate::ledger_run::compress`]): the
 //!   leaf of a place is `compress(vrf key, [stake, 0, 0, 0])`, an empty place is zero. The vault has the root and the total now, and as
 //!   they were when each of the last [`SNAPSHOTS`] epochs began. Epoch `e` is drawn with the stakes at the beginning of epoch `e - 1`.
+//! * **A stake stands behind a staker**, itself unless it names another, whose signature on a certificate counts for all that is behind it
+//!   ([`crate::finality`]). What that is, and was when each of the last epochs began, is in that staker's own account. All of it together is never more than the
+//!   table's total (Lean `Certify.weights_within_total`).
 //! * **A staker loses its bond on its own signatures alone**: two blocks for one slot, two promises that cannot both be kept, a promise that L1 has seen
-//!   broken, a strip that is not the header's. To be away costs nothing (Lean `offline_or_ddosed_staker_never_slashed`): the next winner of a slot goes on.
+//!   broken, two statements of one number, a strip that is not the header's. To be away costs nothing (Lean `offline_or_ddosed_staker_never_slashed`): the next winner of a slot goes on.
 
 use crate::bridge_vault::{HISTORY, V_PLACES, V_STAKED, V_TABLE, V_VACANT, VAULT_LEN, settled_digest};
 use crate::ledger_run::{Dg, ZERO, compress};
@@ -128,13 +131,17 @@ pub fn slot_at(genesis: u64, len: u64, now: u64) -> Option<u64> {
     now.checked_sub(genesis)?.checked_div(len)
 }
 
+/// L1 takes certificates by the table of epoch `e` until epoch `e + CERTIFIES` begins. An epoch is drawn with the table of the one before, and a block of the last slot of
+/// an epoch still leaves the whole of the next one for the certificate after it.
+pub const CERTIFIES: u64 = 3;
+
 /// The most of L1's slots one of the ledger's may have.
 pub const MAX_SLOT_LEN: u64 = 1 << 10;
 
-/// The slot of L1 up to which a stake that leaves the table at `now` stays at risk: the window, from when no epoch is drawn with it any more
-/// (Lean `slashable_while_drawn`).
+/// The slot of L1 up to which a stake that leaves the table at `now` stays at risk: the window, from when no epoch is drawn with it any more and L1 takes no
+/// certificate by it (Lean `slashable_while_drawn`, `slashable_while_certifying`).
 pub fn released_after(genesis: u64, len: u64, window: u64, now: u64) -> u64 {
-    let drawn = slot_at(genesis, len, now).map_or(now, |s| genesis.saturating_add((epoch_of(s) + 2).saturating_mul(EPOCH_SLOTS).saturating_mul(len)));
+    let drawn = slot_at(genesis, len, now).map_or(now, |s| genesis.saturating_add((epoch_of(s) + CERTIFIES).saturating_mul(EPOCH_SLOTS).saturating_mul(len)));
     drawn.max(now).saturating_add(window)
 }
 
@@ -148,7 +155,10 @@ pub const V_EPOCHS: usize = V_DENSITY + 4;
 pub const V_SNAPSHOTS: usize = V_EPOCHS + 8;
 pub const SNAPSHOTS: u64 = 4;
 const SNAPSHOT: usize = 32 + 8;
-pub const VAULT_END: usize = V_SNAPSHOTS + SNAPSHOTS as usize * SNAPSHOT;
+/// The last certified statement without its tag and instance, and the epoch whose table certifies the next ([`crate::finality`]).
+pub const V_FINAL: usize = V_SNAPSHOTS + SNAPSHOTS as usize * SNAPSHOT;
+pub const V_FINAL_EPOCH: usize = V_FINAL + 8 + 32 + 8 + 32;
+pub const VAULT_END: usize = V_FINAL_EPOCH + 8;
 
 fn word(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(b[at..at + 8].try_into().expect("8 bytes"))
@@ -322,9 +332,19 @@ pub struct Staker {
     pub place: u32,
     /// Its signatures stay good evidence for good, so it stakes no more with this key and they cost one bond.
     pub convicted: bool,
+    /// The slot of L1 this account was made in. One that is made again after the staker left is another, with nothing behind it.
+    pub since: u64,
+    /// The staker its bonded stake stands behind, and that one's `since`.
+    pub to: Key,
+    pub to_since: u64,
+    /// The bonded stake that stands behind this one, with its own if it is there.
+    pub behind: u64,
+    /// How many epochs have begun of which this account has the weight, and the weights of the last [`SNAPSHOTS`], as the vault has its tables.
+    pub begun: u64,
+    pub weights: [u64; SNAPSHOTS as usize],
 }
 
-pub const STAKER_LEN: usize = 8 + 3 * 32 + 3 * 8 + 4 + 1;
+pub const STAKER_LEN: usize = 8 + 3 * 32 + 3 * 8 + 4 + 1 + 8 + 32 + 3 * 8 + 8 * SNAPSHOTS as usize;
 
 impl Staker {
     pub fn to_bytes(&self) -> [u8; STAKER_LEN] {
@@ -338,6 +358,12 @@ impl Staker {
         put(&mut b, 120, &self.release.to_le_bytes());
         put(&mut b, 128, &self.place.to_le_bytes());
         b[132] = self.convicted.into();
+        put(&mut b, 133, &self.since.to_le_bytes());
+        put(&mut b, 141, &self.to);
+        put(&mut b, 173, &self.to_since.to_le_bytes());
+        put(&mut b, 181, &self.behind.to_le_bytes());
+        put(&mut b, 189, &self.begun.to_le_bytes());
+        put(&mut b, 197, &crate::ledger_run::bytes(&self.weights));
         b
     }
 
@@ -353,7 +379,55 @@ impl Staker {
             release: word(b, 120),
             place: half(b, 128),
             convicted: b[132] == 1,
+            since: word(b, 133),
+            to: key(141),
+            to_since: word(b, 173),
+            behind: word(b, 181),
+            begun: word(b, 189),
+            weights: dg(b, 197),
         })
+    }
+
+    /// A new account, at the slot `now` of L1 and `at` of the ledger: it had no weight when the epochs before began.
+    pub fn new(key: Key, place: u32, now: u64, at: Option<u64>) -> Self {
+        Staker { key, place, since: now, to: key, to_since: now, begun: at.map_or(0, |s| epoch_of(s) + 1), ..Staker::default() }
+    }
+
+    /// What its signature counts for: the stake behind it, while it has a stake of its own to lose.
+    pub fn weight(&self) -> u64 {
+        if self.convicted || self.bonded == 0 { 0 } else { self.behind }
+    }
+
+    /// Take its weight down for the epochs that began since it last changed, as [`begin_epochs`] does the table: before it changes again.
+    pub fn begin_epochs(&mut self, now: Option<u64>) {
+        let Some(now) = now else { return };
+        let next = epoch_of(now) + 1;
+        for e in self.begun.max(next.saturating_sub(SNAPSHOTS))..next {
+            self.weights[(e % SNAPSHOTS) as usize] = self.weight();
+        }
+        self.begun = self.begun.max(next);
+    }
+
+    /// Its weight when epoch `epoch` began, for one that has. Of one that was convicted since, nothing.
+    pub fn weight_at(&self, epoch: u64) -> Option<u64> {
+        if self.convicted {
+            Some(0)
+        } else if epoch >= self.begun {
+            Some(self.weight())
+        } else {
+            (self.begun - epoch <= SNAPSHOTS).then(|| self.weights[(epoch % SNAPSHOTS) as usize])
+        }
+    }
+
+    /// Whether the stake of `s` is counted behind this one. It is not when this one left since, came back or was convicted: until it is moved it counts for nobody.
+    pub fn holds(&self, s: &Staker) -> bool {
+        !self.convicted && (self.key, self.since) == (s.to, s.to_since)
+    }
+
+    /// Change what stands behind it by one stake, from `was` to `is`.
+    pub fn stand(&mut self, was: u64, is: u64) -> Option<()> {
+        self.behind = self.behind.checked_sub(was)?.checked_add(is)?;
+        Some(())
     }
 
     /// All of it that a conviction takes.
@@ -366,8 +440,9 @@ impl Staker {
     }
 }
 
-/// `STAKER_BOND`'s data after the opcode: `$DREGG` to add, and the key its wins are drawn with from the next snapshot on.
-pub const BOND_DATA: usize = 8 + 32;
+/// `STAKER_BOND`'s data after the opcode: `$DREGG` to add, the key its wins are drawn with from the next snapshot on, and the staker its stake stands behind from
+/// then on.
+pub const BOND_DATA: usize = 8 + 32 + 32;
 
 // --- What a staker signs ---
 
@@ -515,20 +590,22 @@ mod tests {
     /// The density of a chain by its slots alone: the least window, of ten whole sub-windows from 64 on, that was over before the last block's sub-window.
     fn by_history(slots: &[u64]) -> u32 {
         let last = slots.last().unwrap() / SUB_WINDOW_SLOTS;
-        (MEASURED_FROM..=last)
-            .map(|e| slots.iter().filter(|s| (e - WINDOW..e).contains(&(*s / SUB_WINDOW_SLOTS))).count() as u32)
-            .fold(FULL_DENSITY, u32::min)
+        let mut counts = vec![0u32; last as usize + 1];
+        slots.iter().for_each(|s| counts[(s / SUB_WINDOW_SLOTS) as usize] += 1);
+        (MEASURED_FROM..=last).map(|e| counts[(e - WINDOW) as usize..e as usize].iter().sum()).fold(FULL_DENSITY, u32::min)
     }
 
     /// A span is one block after another, and leaves the density that the whole chain has.
     #[test]
     fn a_span_is_its_blocks() {
+        const S: u64 = SUB_WINDOW_SLOTS;
         let mut d = Draw(7);
         let (mut spans, mut long, mut hidden) = (0, 0, 0);
-        for _ in 0..60 {
+        for _ in 0..120 {
             let (mut slots, mut tip, mut least) = (vec![0], Tip::GENESIS, FULL_DENSITY);
             for _ in 0..40 {
-                let most = [2, 9, 70, 700, 3_000][d.below(5) as usize];
+                // From blocks in a row to eleven sub-windows between two.
+                let most = [2, S / 7, S, 11 * S, 47 * S][d.below(5) as usize];
                 let (mut next, before) = (tip, slots.len());
                 for _ in 0..=d.below(60) {
                     let slot = next.slot + 1 + d.below(most);
@@ -550,7 +627,7 @@ mod tests {
                     }
                 }
                 // One block goes on over any gap.
-                let slot = tip.slot + 1 + d.below(20_000);
+                let slot = tip.slot + 1 + d.below(300 * S);
                 let one = tip.block(slot).unwrap();
                 slots.push(slot);
                 least = tip.span(least, &one).unwrap();
@@ -564,8 +641,9 @@ mod tests {
     /// What no chain of blocks leads to.
     #[test]
     fn a_span_of_no_blocks() {
-        let tip = Tip::GENESIS.block(3).unwrap().block(70).unwrap();
-        let next = tip.block(75).unwrap().block(130).unwrap();
+        const S: u64 = SUB_WINDOW_SLOTS;
+        let tip = Tip::GENESIS.block(3).unwrap().block(S + 6).unwrap();
+        let next = tip.block(S + 11).unwrap().block(2 * S + 2).unwrap();
         assert_eq!((tip.counts[..2].to_vec(), next.counts[..3].to_vec()), (vec![1, 2], vec![1, 2, 2]));
         assert!(tip.span(9, &next).is_some());
         let with = |f: &dyn Fn(&mut Tip)| {
@@ -663,14 +741,101 @@ mod tests {
         }
     }
 
+    /// Stakers that stake, take out, move, leave, come back and are convicted at random: at the beginning of every epoch their weights are within the
+    /// table's total, and each is what stood behind that staker then (Lean `Certify.weights_within_total`, `weight_at_start`).
+    #[test]
+    fn weights_of_epochs() {
+        const N: usize = 9;
+        let mut d = Draw(21);
+        let (mut behind_another, mut lost, mut again) = (0, 0, 0);
+        for _ in 0..30 {
+            let mut v = vec![0; VAULT_SPACE];
+            begin(&mut v);
+            let mut all: [Option<Staker>; N] = [None; N];
+            let mut dead = [false; N];
+            // The weights and the total at the beginning of each epoch, by the definition.
+            let mut starts: Vec<([u64; N], u64)> = vec![];
+            let by_definition = |all: &[Option<Staker>; N]| -> ([u64; N], u64) {
+                let w = core::array::from_fn(|j| match &all[j] {
+                    Some(h) if !h.convicted && h.bonded > 0 => all.iter().flatten().filter(|s| (s.to, s.to_since) == (h.key, h.since)).map(|s| s.bonded).sum(),
+                    _ => 0,
+                });
+                (w, all.iter().flatten().map(|s| s.bonded).sum())
+            };
+            let mut now = 0;
+            for _ in 0..400 {
+                now += 1 + if d.below(4) == 0 { d.below(EPOCH_SLOTS * 3 / 2) } else { d.below(1000) };
+                while starts.len() as u64 <= epoch_of(now) {
+                    starts.push(by_definition(&all));
+                }
+                let i = d.below(N as u64) as usize;
+                if dead[i] {
+                    continue;
+                }
+                let was = all[i].map_or(0, |s| s.bonded);
+                let mut me = all[i].unwrap_or_else(|| Staker::new([i as u8; 32], i as u32, now, Some(now)));
+                again += u32::from(all[i].is_none() && now > EPOCH_SLOTS);
+                let what = d.below(40);
+                if what % 3 == 0 && was == 0 && all[i].is_some() {
+                    // It has nothing in the table, and goes.
+                    all[i] = None;
+                    continue;
+                }
+                let to = if d.below(2) == 0 { i } else { d.below(N as u64) as usize };
+                let is = if what < 12 { 0 } else { 10 + d.below(90) };
+                me.begin_epochs(Some(now));
+                begin_epochs(&mut v, Some(now));
+                all[i] = Some(me);
+                // Out of where it stood, and into where it says, as the program does it.
+                let old = me.to[0] as usize;
+                match &mut all[old] {
+                    Some(h) if h.holds(&me) => {
+                        h.begin_epochs(Some(now));
+                        h.stand(was, 0).unwrap();
+                    }
+                    _ => lost += u32::from(was > 0),
+                }
+                let s = all[i].as_mut().unwrap();
+                s.bonded = is;
+                if what == 1 {
+                    (s.convicted, dead[i], s.behind) = (true, true, 0);
+                } else {
+                    let named = all[to].filter(|h| !h.convicted).map_or(i, |_| to);
+                    let since = all[named].unwrap().since;
+                    let h = all[named].as_mut().unwrap();
+                    h.begin_epochs(Some(now));
+                    h.stand(0, is).unwrap();
+                    let s = all[i].as_mut().unwrap();
+                    (s.to, s.to_since) = ([named as u8; 32], since);
+                    behind_another += u32::from(named != i && is > 0);
+                }
+                set_table(&mut v, &ZERO, was, is).unwrap();
+                let (w, total) = by_definition(&all);
+                assert_eq!((core::array::from_fn(|j| all[j].map_or(0, |s| s.weight())), table(&v).total), (w, total));
+                let begun = starts.len() as u64;
+                for e in begun.saturating_sub(CERTIFIES)..begun {
+                    let (w, total) = starts[e as usize];
+                    assert_eq!(table_at(&v, e).unwrap().total, total);
+                    let got = all.map(|s| s.map_or(0, |s| s.weight_at(e).unwrap()));
+                    for (j, (got, w)) in got.iter().zip(w).enumerate() {
+                        assert!(*got == w || (*got == 0 && all[j].is_none_or(|s| s.convicted || s.since > e * EPOCH_SLOTS)), "{j} at {e}");
+                    }
+                    assert!(got.iter().sum::<u64>() <= total);
+                }
+            }
+        }
+        assert!(behind_another > 500 && lost > 50 && again > 50, "{behind_another} {lost} {again}");
+    }
+
     /// Before the genesis nothing is drawn; after it a stake is drawn with until the end of the next epoch.
     #[test]
     fn at_risk_while_drawn() {
         assert_eq!((slot_at(100, 2, 99), slot_at(100, 2, 100), slot_at(100, 2, 105)), (None, Some(0), Some(2)));
         assert_eq!(released_after(100, 2, 50, 99), 149);
-        let end = |epoch: u64| 100 + 2 * EPOCH_SLOTS * (epoch + 1);
-        assert_eq!(released_after(100, 2, 50, 100), end(1) + 50);
-        assert_eq!(released_after(100, 2, 50, end(3)), end(5) + 50);
+        let start = |epoch: u64| 100 + 2 * EPOCH_SLOTS * epoch;
+        assert_eq!(released_after(100, 2, 50, 100), start(3) + 50);
+        assert_eq!(released_after(100, 2, 50, start(4)), start(7) + 50);
+        assert_eq!(released_after(100, 2, 50, start(4) - 1), start(6) + 50);
         for epoch in 0..9 {
             // It left the table at the last moment of epoch `e`, whose own table still had it: so has that which `e + 1` is drawn with, and none later.
             assert_eq!(drawn_with(epoch + 1), epoch);
@@ -680,7 +845,10 @@ mod tests {
 
     #[test]
     fn statements_and_stakers() {
-        let s = Staker { key: [1; 32], vrf: [2; 4], payout: [3; 32], bonded: 4, unbonding: 5, release: 6, place: 7, convicted: true };
+        let s = Staker {
+            key: [1; 32], vrf: [2; 4], payout: [3; 32], bonded: 4, unbonding: 5, release: 6, place: 7, convicted: true,
+            since: 8, to: [9; 32], to_since: 10, behind: 11, begun: 12, weights: [13, 14, 15, 16],
+        };
         assert_eq!(Staker::from_bytes(&s.to_bytes()), Some(s));
         let b = Block { instance: [1; 32], slot: 2, digest: [3; 32] };
         let p = Preconf { instance: [1; 32], slot: 2, seq: 9, digest: [3; 32] };

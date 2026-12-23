@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 
 use dsig_solana_wire::bridge_vault::{Handoff, burn_and_bounty, members_root};
 use dsig_solana_wire::keccak::HostKeccak256;
+use dsig_solana_wire::finality::Final;
 use dsig_solana_wire::samasika::{Block, Preconf};
 
 use super::evidence::Address;
@@ -60,6 +61,8 @@ pub enum Fault<S> {
     TwoBlocks([(Block, [u8; 64]); 2]),
     /// Two promises that cannot both be kept.
     Equivocation([(Preconf, [u8; 64]); 2]),
+    /// Two statements of one number that a block is certified.
+    TwoFinals([(Final, [u8; 64]); 2]),
     /// One promise, where another batch settled.
     BrokenPreconf((Preconf, [u8; 64])),
     /// A strip of published data the staker served, and its signature on it.
@@ -72,6 +75,7 @@ pub fn judge<S>(staker: &Address, instance: &[u8; 32], settled: impl Fn(u64) -> 
     match f {
         Fault::TwoBlocks(said) => said[0].0.conflicts(&said[1].0) && said.iter().all(|(b, s)| b.instance == *instance && signed_by(staker, &b.to_bytes(), s)),
         Fault::Equivocation(said) => said[0].0.conflicts(&said[1].0) && said.iter().all(|(p, s)| p.instance == *instance && signed_by(staker, &p.to_bytes(), s)),
+        Fault::TwoFinals(said) => said[0].0.conflicts(&said[1].0) && said.iter().all(|(f, s)| f.instance == *instance && signed_by(staker, &f.to_bytes(), s)),
         Fault::BrokenPreconf((p, s)) => p.instance == *instance && settled(p.seq).is_some_and(|d| d != p.digest) && signed_by(staker, &p.to_bytes(), s),
         Fault::ZodaStrip { strip: x, signature } => {
             let (bytes, opens) = strip(x);

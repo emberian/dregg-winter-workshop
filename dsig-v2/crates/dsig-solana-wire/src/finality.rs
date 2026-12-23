@@ -13,15 +13,29 @@
 //! * **Equal seats** ([`seats`]) are for what must give its holders equal shares, a threshold key or a round's ticket keys: a stake's share of `of`
 //!   seats, rounded down (Lean `seat_quorum_is_stake_quorum`, `stake_reaches_seats`, `third_of_stake_third_of_seats`).
 
+//!
+//! **On L1** ([`crate::bridge_vault::CERTIFY`]). A vault of the stakers has the last certified statement. It takes the next with its signers' accounts, each of
+//! which says what stood behind its staker when the table's epoch began. Statement `n + 1` is of the batch with the number `n`, and that batch settles only as it was certified.
+//!
+//! * **What is certified** is a block and what it did ([`certified`]). A block's own digest is of orders that are still sealed, and says nothing of
+//!   the state after it; L1 knows a batch by its header. So a statement has both.
+//! * **A table certifies while its stake is at risk** ([`takes_until`]): up to the epoch [`CERTIFIES`] after it. A stake that left right after the table was
+//!   taken down is paid back no sooner than the vault's window after that, so whoever signs a statement that L1 takes, and another of that number, has
+//!   its bond there for the whole window (Lean `slashable_while_certifying`).
+//! * **When that time is over** no signature moves the chain of statements. Anybody then has the next one certified by the stakes that these days' slots are drawn
+//!   with ([`anew`]). The statement stays what it was, so nobody who signed it has to sign another of its number.
+
+use crate::bridge_vault::{HISTORY, V_LAST_BATCH, V_SEQ, V_STATE, settled_at};
 use crate::keccak::Keccak256Oracle;
-use crate::samasika::{drawn_with, epoch_of};
+use crate::samasika::{CERTIFIES, V_FINAL, V_FINAL_EPOCH, drawn_with, epoch_of};
 
 type Key = [u8; 32];
 
 pub const FINAL_TAG: &[u8; 8] = b"SSQFINL1";
+pub const CERTIFIED_TAG: &[u8; 8] = b"SSQCBTC1";
 pub const FINAL_BYTES: usize = 8 + 32 + 8 + 32 + 8 + 32;
 
-/// The statement that the block of `slot` with the digest `digest` (what its producer signed of it, [`crate::samasika::Block`]) is certified, as the
+/// The statement that the block of `slot` with the digest `digest` ([`certified`]) is certified, as the
 /// `number`-th block after the genesis block, and after the statement whose name is `before`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Final {
@@ -81,10 +95,90 @@ impl Final {
     }
 }
 
+/// What a statement has as its digest: of `block`, what the block's producer signed of it ([`crate::samasika::Block`]), and of `batch`, the digest of the
+/// header with which its batch settles on L1. The block's own names the batch while its orders are sealed. L1 knows a batch by its header, so a certificate of the block
+/// alone would leave the state after it open. A staker makes that header itself, when it holds the lock and has opened the batch, and then signs.
+pub fn certified(h: &impl Keccak256Oracle, block: &Key, batch: &Key) -> Key {
+    let mut b = [0; 72];
+    b[..8].copy_from_slice(CERTIFIED_TAG);
+    b[8..40].copy_from_slice(block);
+    b[40..].copy_from_slice(batch);
+    h.keccak256(&b)
+}
+
+/// The digest of the genesis statement: of the state that the vault begins with.
+pub fn genesis_digest(h: &impl Keccak256Oracle, state: &[u8; 50]) -> Key {
+    h.keccak256(state)
+}
+
 /// The epoch at whose beginning the stakes were as the statement after `before` is certified with them: those the lottery draws with at the
 /// slot of the block that `before` certified (Lean `Net.table`).
 pub fn certified_with(before: &Final) -> u64 {
     drawn_with(epoch_of(before.slot))
+}
+
+// --- What a vault has of it ---
+
+/// Batches that may be certified ahead of the last settled one. The vault keeps as many settled digests at least.
+pub const AHEAD: u64 = HISTORY as u64 / 2;
+
+fn word(b: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(b[at..at + 8].try_into().expect("8 bytes"))
+}
+
+/// The last certified statement of the vault at the address `instance`.
+pub fn last(vault: &[u8], instance: Key) -> Final {
+    let key = |at: usize| vault[at..at + 32].try_into().expect("32 bytes");
+    Final { instance, number: word(vault, V_FINAL), before: key(V_FINAL + 8), slot: word(vault, V_FINAL + 40), digest: key(V_FINAL + 48) }
+}
+
+/// The epoch whose table certifies the next statement: [`certified_with`] the last, or what [`anew`] made it.
+pub fn table_epoch(vault: &[u8]) -> u64 {
+    word(vault, V_FINAL_EPOCH)
+}
+
+/// The epoch at whose beginning L1 stops to take certificates by the table of `epoch`.
+pub const fn takes_until(epoch: u64) -> u64 {
+    epoch.saturating_add(CERTIFIES)
+}
+
+fn keep(vault: &mut [u8], f: &Final, epoch: u64) {
+    vault[V_FINAL..V_FINAL_EPOCH].copy_from_slice(&f.to_bytes()[40..]);
+    vault[V_FINAL_EPOCH..V_FINAL_EPOCH + 8].copy_from_slice(&epoch.to_le_bytes());
+}
+
+/// Begin with the genesis block, in a new vault that has its state.
+pub fn begin(vault: &mut [u8], h: &impl Keccak256Oracle) {
+    let state = vault[V_STATE..V_LAST_BATCH].try_into().expect("a state");
+    keep(vault, &Final::genesis([0; 32], genesis_digest(h, state)), 0);
+}
+
+/// Whether the vault may take `next` at the slot `now` of the ledger, if a quorum of the table of [`table_epoch`] signed it.
+pub fn takes(vault: &[u8], h: &impl Keccak256Oracle, instance: Key, now: u64, next: &Final) -> bool {
+    last(vault, instance).followed_by(h, next)
+        && next.slot <= now
+        && next.number <= word(vault, V_SEQ).saturating_add(AHEAD)
+        && epoch_of(now) < takes_until(table_epoch(vault))
+}
+
+/// Keep `next`, which a quorum signed, and its digest for the batch it is of.
+pub fn take(vault: &mut [u8], next: &Final) {
+    let at = settled_at(next.number - 1);
+    vault[at..at + 32].copy_from_slice(&next.digest);
+    keep(vault, next, certified_with(next));
+}
+
+/// Have the next statement certified by the table that the slot `now` is drawn with, if the time of the one it had is over.
+pub fn anew(vault: &mut [u8], now: u64) -> Option<()> {
+    (epoch_of(now) >= takes_until(table_epoch(vault))).then_some(())?;
+    vault[V_FINAL_EPOCH..V_FINAL_EPOCH + 8].copy_from_slice(&drawn_with(epoch_of(now)).to_le_bytes());
+    Some(())
+}
+
+/// The digest certified for the batch `seq`, which has not settled.
+pub fn certified_at(vault: &[u8], seq: u64) -> Option<Key> {
+    let at = settled_at(seq);
+    (word(vault, V_SEQ)..word(vault, V_FINAL)).contains(&seq).then(|| vault[at..at + 32].try_into().expect("32 bytes"))
 }
 
 /// **More than two thirds of the stake** (Lean `Table.Quorum`).
@@ -142,6 +236,13 @@ mod tests {
         bytes[0] ^= 1;
         assert!(Final::from_bytes(&bytes).is_none() && Final::from_bytes(&b.to_bytes()[1..]).is_none());
         assert!(crate::samasika::Block::from_bytes(&b.to_bytes()[..crate::samasika::BLOCK_BYTES]).is_none(), "no other statement's bytes");
+    }
+
+    #[test]
+    fn a_digest_is_of_the_block_and_the_batch() {
+        let d = certified(&H, &[1; 32], &[2; 32]);
+        assert!(d != certified(&H, &[2; 32], &[1; 32]) && d != certified(&H, &[1; 32], &[3; 32]) && d != certified(&H, &[3; 32], &[2; 32]));
+        assert_ne!(genesis_digest(&H, &[1; 50]), genesis_digest(&H, &[2; 50]));
     }
 
     /// Lean `Convicted`: one number, two statements.
@@ -218,6 +319,75 @@ mod tests {
         assert_eq!(t.signed, 12);
         assert!(t.add(&[2; 32], 1).is_none() && t.add(&[1; 32], 1).is_none() && t.add(&[3; 32], u64::MAX).is_none());
         assert!(t.add(&[3; 32], 0).is_some());
+    }
+
+    /// A vault takes statements one after another, as far ahead as it has places, and settled digests stay beside them.
+    #[test]
+    fn a_vault_keeps_the_chain() {
+        extern crate std;
+        use crate::bridge_vault::{VAULT_SPACE, settled_digest};
+        let mut v = std::vec![0; VAULT_SPACE];
+        v[V_STATE..V_LAST_BATCH].fill(7);
+        begin(&mut v, &H);
+        let me = [1; 32];
+        let mut f = last(&v, me);
+        assert_eq!((f, table_epoch(&v)), (Final::genesis(me, genesis_digest(&H, &[7; 50])), 0));
+        let batch = |seq: u64| [seq as u8 ^ 0x40; 32];
+        let (mut seq, mut slot) = (0u64, 0);
+        let settle = |v: &mut [u8], seq: &mut u64| {
+            assert_eq!(certified_at(v, *seq), Some(certified(&H, &[*seq as u8; 32], &batch(*seq))));
+            v[settled_at(*seq)..settled_at(*seq) + 32].copy_from_slice(&batch(*seq));
+            *seq += 1;
+            v[V_SEQ..V_SEQ + 8].copy_from_slice(&seq.to_le_bytes());
+        };
+        for round in 0..600u64 {
+            // As far ahead as it may be, then one by one.
+            loop {
+                slot += 3;
+                let next = f.then(&H, slot, certified(&H, &[f.number as u8; 32], &batch(f.number))).unwrap();
+                assert!(!takes(&v, &H, me, slot - 1, &next), "a slot to come");
+                assert!(!takes(&v, &H, me, slot, &Final { before: [3; 32], ..next }) && !takes(&v, &H, [2; 32], slot, &next));
+                if !takes(&v, &H, me, slot, &next) {
+                    assert_eq!(f.number, seq + AHEAD);
+                    break;
+                }
+                take(&mut v, &next);
+                f = next;
+                assert_eq!((last(&v, me), table_epoch(&v)), (next, certified_with(&next)));
+            }
+            settle(&mut v, &mut seq);
+            for s in 0..seq + AHEAD {
+                assert_eq!(certified_at(&v, s).is_some(), (seq..f.number).contains(&s), "{s} {round}");
+                let kept = settled_digest(&v, s);
+                assert!(kept.is_none_or(|d| d == batch(s) && s < seq));
+                assert!(kept.is_some() || s >= seq || seq - s > AHEAD);
+            }
+        }
+        while seq < f.number {
+            settle(&mut v, &mut seq);
+        }
+        assert!(certified_at(&v, seq).is_none() && settled_digest(&v, seq - HISTORY as u64) == Some(batch(seq - HISTORY as u64)));
+    }
+
+    /// A table certifies up to the third epoch after it; then the time is over for signatures, and the table is of these days.
+    #[test]
+    fn a_table_has_its_time() {
+        extern crate std;
+        let mut v = std::vec![0; crate::bridge_vault::VAULT_SPACE];
+        begin(&mut v, &H);
+        let g = last(&v, [1; 32]);
+        let (e, late) = (EPOCH_SLOTS, 7 * EPOCH_SLOTS + 5);
+        let a = g.then(&H, 3 * e - 1, [3; 32]).unwrap();
+        assert!(takes(&v, &H, [1; 32], 3 * e - 1, &a) && !takes(&v, &H, [1; 32], 3 * e, &a));
+        assert!(anew(&mut v, 3 * e - 1).is_none());
+        take(&mut v, &a);
+        // A block of the last slot of epoch 2, by the table of 1: the whole of epoch 3 is left for the next.
+        let b = a.then(&H, 3 * e, [4; 32]).unwrap();
+        assert_eq!(table_epoch(&v), 1);
+        assert!(takes(&v, &H, [1; 32], 4 * e - 1, &b) && !takes(&v, &H, [1; 32], 4 * e, &b));
+        anew(&mut v, late).unwrap();
+        assert_eq!((table_epoch(&v), last(&v, [1; 32])), (6, a), "the statement before is the same");
+        assert!(takes(&v, &H, [1; 32], late, &b) && anew(&mut v, late).is_none());
     }
 
     /// The table is that of the block certified before, not of the block being certified: two statements after one are measured alike.

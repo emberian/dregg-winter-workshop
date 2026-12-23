@@ -206,10 +206,10 @@ impl Devnet {
         let data = [&[l1::OPEN][..], &[7; 32], DREGG.as_ref(), genesis, &roster.body(), &numbers, &execution, &WINDOW.to_le_bytes(), &l1::Mempool::default().to_bytes(), &[0; 8], &1u64.to_le_bytes()].concat();
         let accounts = vec![AccountMeta::new(l.payer.pubkey(), true), rw(vault), ro(BOND_ACCOUNT), ro(Pubkey::default())];
         l.send(&[ix(accounts, data)], false, 400_000)?;
-        let data = [&[l1::STAKER_BOND][..], &BOND.to_le_bytes(), &[0x5E; 32]].concat();
+        let data = [&[l1::STAKER_BOND][..], &BOND.to_le_bytes(), &[0x5E; 32], l.operator.pubkey().as_ref()].concat();
         let op = AccountMeta::new(l.operator.pubkey(), true);
         let token = ro(Pubkey::new_from_array(TOKEN));
-        let mut accounts = vec![op, rw(vault), rw(l.staker()), rw(OPERATOR_TOKENS), ro(OPERATOR_TOKENS), rw(BOND_ACCOUNT), token, ro(Pubkey::default())];
+        let mut accounts = vec![op, rw(vault), rw(l.staker()), rw(l.staker()), rw(l.staker()), rw(OPERATOR_TOKENS), ro(OPERATOR_TOKENS), rw(BOND_ACCOUNT), token, ro(Pubkey::default())];
         accounts.extend(l.pages(0));
         l.send(&[ix(accounts, data)], true, 400_000)?;
         Ok(l)
@@ -366,7 +366,7 @@ impl Devnet {
         };
         let by = self.operator.pubkey().to_bytes();
         let evidence = ed25519_ix(&said.into_iter().map(|(m, s)| (by, s, m)).collect::<Vec<_>>());
-        let mut accounts = vec![rw(self.vault), rw(self.staker()), rw(BOND_ACCOUNT), rw(DREGG), rw(FINDER_TOKENS), ro(Pubkey::new_from_array(TOKEN)), ro(SYSVAR_INSTRUCTIONS)];
+        let mut accounts = vec![rw(self.vault), rw(self.staker()), rw(self.staker()), rw(BOND_ACCOUNT), rw(DREGG), rw(FINDER_TOKENS), ro(Pubkey::new_from_array(TOKEN)), ro(SYSVAR_INSTRUCTIONS)];
         accounts.extend(self.pages(0));
         self.send(&[evidence, ix(accounts, vec![l1::STAKER_SLASH, 0])], false, 400_000)
     }

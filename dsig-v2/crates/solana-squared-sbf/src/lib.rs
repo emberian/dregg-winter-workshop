@@ -7,8 +7,9 @@
 pinocchio::nostd_panic_handler!();
 #[cfg(target_os = "solana")]
 pinocchio::no_allocator!();
+// As many accounts as a transaction names: a certificate has one for each signer.
 #[cfg(target_os = "solana")]
-pinocchio::program_entrypoint!(program::process, 24);
+pinocchio::program_entrypoint!(program::process, 64);
 
 pub use dsig_solana_wire::*;
 

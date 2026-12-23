@@ -998,10 +998,18 @@ structure Preconf where
   digest : Nat
   deriving DecidableEq, Repr
 
+/-- That a block is certified as the `number`-th (`Samasika.Finality.Statement`): `name` is of the block and of all that were certified before it. -/
+structure FinalBlock where
+  instanceId : Nat
+  number : Nat
+  name : Nat
+  deriving DecidableEq, Repr
+
 /-- A statement under a staker's key. -/
 inductive Signed where
   | block (b : SlotBlock)
   | preconf (p : Preconf)
+  | final (f : FinalBlock)
   /-- A served ZODA strip: header, strip index, strip data. -/
   | strip (header strip data : Nat)
   deriving DecidableEq, Repr
@@ -1010,6 +1018,7 @@ inductive Signed where
 inductive Fault where
   | twoBlocks (b₁ b₂ : SlotBlock)
   | equivocation (p₁ p₂ : Preconf)
+  | twoFinals (f₁ f₂ : FinalBlock)
   /-- One promise, of a batch other than the one that settled. -/
   | brokenPreconf (p : Preconf)
   | zodaStrip (header strip data : Nat)
@@ -1029,6 +1038,9 @@ def judge (verify : Signed → Bool) (stripOk : Nat → Nat → Nat → Bool) (c
   | .equivocation p₁ p₂ =>
       verify (.preconf p₁) && verify (.preconf p₂) && decide (p₁.instanceId = p₂.instanceId) &&
         decide (p₁.slot = p₂.slot ∨ p₁.seq = p₂.seq) && !decide (p₁.digest = p₂.digest)
+  | .twoFinals f₁ f₂ =>
+      verify (.final f₁) && verify (.final f₂) && decide (f₁.instanceId = f₂.instanceId) &&
+        decide (f₁.number = f₂.number) && !decide (f₁.name = f₂.name)
   | .brokenPreconf p =>
       verify (.preconf p) &&
         (match c.settledDigest p.instanceId p.seq with
@@ -1036,7 +1048,7 @@ def judge (verify : Signed → Bool) (stripOk : Nat → Nat → Nat → Bool) (c
          | some d => !decide (d = p.digest))
   | .zodaStrip h j x => verify (.strip h j x) && !stripOk h j x
 
-/-- An honest staker: one block for a slot, one digest for a slot and for an `(instanceId, seq)`, of the batch that settles there if one
+/-- An honest staker: one block for a slot, one certified block for a number, one digest for a slot and for an `(instanceId, seq)`, of the batch that settles there if one
 does (`BlindSequencing.promise_of_the_lock_is_kept` is how it can know), and only strips that open. Nothing is asked of it when it says
 nothing. `log` is what its key signed. -/
 structure HonestStaker (log : List Signed) (stripOk : Nat → Nat → Nat → Bool) (c : ChainView) :
@@ -1045,6 +1057,8 @@ structure HonestStaker (log : List Signed) (stripOk : Nat → Nat → Nat → Bo
     b₁.instanceId = b₂.instanceId → b₁.slot = b₂.slot → b₁.digest = b₂.digest
   preconf_once : ∀ p₁ p₂, Signed.preconf p₁ ∈ log → Signed.preconf p₂ ∈ log →
     p₁.instanceId = p₂.instanceId → p₁.slot = p₂.slot ∨ p₁.seq = p₂.seq → p₁.digest = p₂.digest
+  final_once : ∀ f₁ f₂, Signed.final f₁ ∈ log → Signed.final f₂ ∈ log →
+    f₁.instanceId = f₂.instanceId → f₁.number = f₂.number → f₁.name = f₂.name
   preconf_kept : ∀ p d, Signed.preconf p ∈ log → c.settledDigest p.instanceId p.seq = some d → d = p.digest
   strips_ok : ∀ h j x, Signed.strip h j x ∈ log → stripOk h j x = true
 
@@ -1071,6 +1085,15 @@ theorem honest_staker_convicted_only_by_forgery (log : List Signed) (verify : Si
     by_cases h₁ : Signed.preconf p₁ ∈ log
     · by_cases h₂ : Signed.preconf p₂ ∈ log
       · exact absurd (hh.preconf_once p₁ p₂ h₁ h₂ hi hs) hd
+      · exact ⟨_, hv₂, h₂⟩
+    · exact ⟨_, hv₁, h₁⟩
+  | twoFinals f₁ f₂ =>
+    simp only [judge, Bool.and_eq_true, decide_eq_true_eq, Bool.not_eq_true',
+      decide_eq_false_iff_not] at hj
+    obtain ⟨⟨⟨⟨hv₁, hv₂⟩, hi⟩, hs⟩, hd⟩ := hj
+    by_cases h₁ : Signed.final f₁ ∈ log
+    · by_cases h₂ : Signed.final f₂ ∈ log
+      · exact absurd (hh.final_once f₁ f₂ h₁ h₂ hi hs) hd
       · exact ⟨_, hv₂, h₂⟩
     · exact ⟨_, hv₁, h₁⟩
   | brokenPreconf p =>

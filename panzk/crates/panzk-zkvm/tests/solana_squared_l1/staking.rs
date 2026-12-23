@@ -3,12 +3,15 @@
 //! nobody else's, and whoever has a batch settles it.
 use super::*;
 use panzk_zkvm::solana_squared::samasika::{SSQ, STAKE_DEPTH, StakeTable, VrfPublicKey};
+use dsig_solana_wire::finality::{self, Final};
 use samasika::{EMPTY, EPOCH_SLOTS, FULL_DENSITY, LEVELS, SUB_WINDOW_SLOTS, Table, table, table_at};
 
 const HAS: u64 = 10_000;
 const SUPPLY: u64 = 1_000_000;
-/// The slots an epoch is drawn with a stake that left the table in the first one, and then those that it stays at risk.
-const OUT: u64 = 2 * EPOCH_SLOTS + UNBOND_WINDOW;
+/// The slots an epoch is drawn with a stake that left the table in the first one, or a block certified by it, and then those that it stays at risk.
+const OUT: u64 = samasika::CERTIFIES * EPOCH_SLOTS + UNBOND_WINDOW;
+/// Slots before the ledger of a vault of the stakers begins.
+const BEFORE: u64 = 100;
 
 /// People with `HAS` each, who have not staked, beside the operator, who has.
 struct People {
@@ -35,7 +38,17 @@ fn purse(k: &SigningKey) -> Pubkey {
 
 impl People {
     fn new(n: u8) -> Self {
-        let (w, node, mut l) = plain();
+        Self::on(n, plain())
+    }
+
+    /// Beside a vault without a committee, whose ledger has not begun.
+    fn certifying(n: u8) -> Self {
+        let (w, node, l) = plain();
+        let genesis = l.svm.get_account(&l.vault).unwrap().data[l1::V_STATE..l1::V_LAST_BATCH].try_into().unwrap();
+        Self::on(n, (w, node, L1::open_by(&genesis, [0; 32], &l1::Mempool::default(), BEFORE)))
+    }
+
+    fn on(n: u8, (w, node, mut l): (World, Node, L1)) -> Self {
         let who: Vec<SigningKey> = (0..n).map(|i| user(150 + i)).collect();
         let mint = SvmAccount { lamports: 10_000_000, data: mint_bytes(SUPPLY), owner: Pubkey::new_from_array(TOKEN), executable: false, rent_epoch: u64::MAX };
         l.svm.set_account(DREGG, mint).unwrap();
@@ -84,6 +97,55 @@ impl People {
         assert_eq!(t, Table { root: proved.root(), total: proved.total() });
         assert_eq!(self.l.dregg(token_account(BOND_ACCOUNT)), held);
         t
+    }
+
+    /// `i` stakes `amount` more, all of its stake behind `j`.
+    fn back(&mut self, i: usize, amount: u64, j: usize) -> TransactionResult {
+        let (k, from, to) = (pair(&self.who[i]), purse(&self.who[i]), at(&self.who[j]));
+        self.l.stake_behind(&k, from, amount, &to)
+    }
+
+    fn last(&self) -> Final {
+        finality::last(&self.vault(), self.l.vault.to_bytes())
+    }
+
+    /// The certificate instruction of `f` for signatures by `keys`, each with the account of the staker beside it.
+    fn certificate(&self, f: &Final, keys: &[(&SigningKey, Pubkey)]) -> [L1Instruction; 2] {
+        let m = f.to_bytes();
+        let signed: Vec<_> = keys.iter().map(|(k, _)| (addr(k), k.sign(&m).to_bytes(), m.to_vec())).collect();
+        let mut accounts = vec![rw(self.l.vault), ro(SYSVAR_INSTRUCTIONS)];
+        accounts.extend(keys.iter().map(|(_, a)| ro(*a)));
+        [ed25519_ix(&signed), self.l.ix(accounts, [&[l1::CERTIFY, 0][..], &m].concat())]
+    }
+
+    /// `f` with the signatures of `who`, in the order of their keys.
+    fn certify(&mut self, f: &Final, who: &[usize]) -> TransactionResult {
+        let mut keys: Vec<_> = who.iter().map(|i| self.who[*i].clone()).collect();
+        keys.sort_by_key(addr);
+        let keys: Vec<_> = keys.iter().map(|k| (k, self.l.staker(&at(k)))).collect();
+        let ixs = self.certificate(f, &keys);
+        self.l.send(&ixs, false)
+    }
+
+    /// The next statement is certified by the stakes of these days.
+    fn anew(&mut self) -> TransactionResult {
+        let ix = self.l.ix(vec![rw(self.l.vault)], vec![l1::CERTIFY]);
+        self.l.send(&[ix], false)
+    }
+
+    /// The next batch, in the slot that has begun, what its producer signed of it, and the statement that both are certified.
+    fn proposed(&mut self) -> (Node, Header, [u8; 32], Final) {
+        let mut n = self.n.clone();
+        let (s, _) = tick(&self.w, &mut n, &self.l);
+        let block = [s.header.seq as u8 + 1; 32];
+        let f = self.last().then(&H, s.header.tip.slot, finality::certified(&H, &block, &s.header.digest(&H))).unwrap();
+        (n, s.header, block, f)
+    }
+
+    /// Settle `h` in a vault of the stakers.
+    fn settle(&mut self, h: &Header, block: &[u8; 32]) -> TransactionResult {
+        let ix = self.l.settle_ix(h, block, false, &[]);
+        self.l.send(&[ix], false)
     }
 
     /// The next batch, whose last block is in the slot that has begun, settled by the payer, who has staked nothing.
@@ -145,13 +207,13 @@ fn nobody_waits_for_a_staker() {
     let thief = pair(&p.who[3]);
     let accounts = {
         let me = at(&p.who[2]);
-        let mut a = vec![AccountMeta::new(thief.pubkey(), true), rw(p.l.vault), rw(p.l.staker(&me)), rw(purse(&p.who[3])), ro(purse(&p.who[3])), rw(token_account(BOND_ACCOUNT)), ro(Pubkey::new_from_array(TOKEN)), ro(Pubkey::default())];
+        let mut a = vec![AccountMeta::new(thief.pubkey(), true), rw(p.l.vault), rw(p.l.staker(&me)), rw(p.l.staker(&me)), rw(p.l.staker(&me)), rw(purse(&p.who[3])), ro(purse(&p.who[3])), rw(token_account(BOND_ACCOUNT)), ro(Pubkey::new_from_array(TOKEN)), ro(Pubkey::default())];
         a.extend(p.l.pages(p.l.place_of(&me)));
         a
     };
-    let ix = p.l.ix(accounts, [&[l1::STAKER_BOND][..], &[0; 40]].concat());
+    let ix = p.l.ix(accounts, [&[l1::STAKER_BOND][..], &[0; 40], &addr(&p.who[2])].concat());
     assert!(denied(p.l.send_by(&thief, &[ix])));
-    p.l.warp(3 * EPOCH_SLOTS);
+    p.l.warp(OUT + EPOCH_SLOTS);
     p.release(2).unwrap();
     assert_eq!(p.l.dregg(purse(&p.who[2])), HAS);
     p.sound();
@@ -373,4 +435,203 @@ fn anybody_settles_a_span() {
     let tip = on(&p.l, &[slot + 1, slot + 23 * S]);
     let (_, cert, h) = batch(&mut p, tip);
     assert!(bad_state(p.l.settle_now(&h, &cert, false, &[])));
+}
+
+/// The bytes of a transaction of these instructions with one signature.
+fn size(l: &L1, ixs: &[L1Instruction]) -> usize {
+    let config = v1::TransactionConfig::empty().with_compute_unit_limit(400_000).with_loaded_accounts_data_size_limit(64 << 20);
+    let m = v1::Message::try_compile_with_config(&l.payer.pubkey(), ixs, l.svm.latest_blockhash(), config).unwrap();
+    VersionedMessage::V1(m).serialize().len() + 64
+}
+
+/// The stakers certify a batch and it settles, by whoever has it; no other does. Of 9,000 staked, 0 has 3,000 behind it, a third of that another's, 1 has 3,000 and 3 has 2,000
+/// (Lean `Finality.Table.Quorum`, `Certify.takes_is_certified`, `Certify.settles_as_certified`).
+#[test]
+fn stakers_certify_what_settles() {
+    let mut p = People::certifying(4);
+    p.stake(0, 2_000).unwrap();
+    p.stake(1, 3_000).unwrap();
+    println!("a stake behind another: {} units", p.back(2, 1_000, 0).unwrap().compute_units_consumed);
+    p.stake(3, 2_000).unwrap();
+    let early = p.last().then(&H, 1, [1; 32]).unwrap();
+    assert!(bad_state(p.certify(&early, &[0, 1, 3])), "before the ledger begins");
+    p.l.warp(BEFORE + 5);
+    assert_eq!((p.sound().total, p.of(0).unwrap().weight(), p.of(2).unwrap().weight()), (9_000, 3_000, 0));
+
+    let (n, h, block, f) = p.proposed();
+    let slot = f.slot;
+    assert!(denied(p.settle(&h, &block)), "nobody certified it");
+    // Two thirds is no quorum, and what is short of it is not made up by one that signs twice, one whose stake is behind another, or somebody without any.
+    assert!(denied(p.certify(&f, &[0, 1])) && denied(p.certify(&f, &[0, 1, 2])) && denied(p.certify(&f, &[0, 1, 1])) && denied(p.certify(&f, &[])));
+    let k = p.who.clone();
+    let own = |p: &People, i: usize| p.l.staker(&at(&k[i]));
+    let refused = |p: &mut People, f: &Final, keys: &[(&SigningKey, Pubkey)]| {
+        let ixs = p.certificate(f, keys);
+        error_of(p.l.send(&ixs, false))
+    };
+    let mut all = [0, 1, 3].map(|i| (&k[i], own(&p, i)));
+    all.sort_by_key(|x| addr(x.0));
+    let [a, b, c] = all;
+    assert!(refused(&mut p, &f, &[b, a, c]).contains("MissingRequiredSignature"), "out of order");
+    assert!(refused(&mut p, &f, &[a, (b.0, c.1), c]).contains("MissingRequiredSignature"), "another's account");
+    let stranger = user(240);
+    let nobody = p.l.staker(&at(&stranger));
+    assert!(refused(&mut p, &f, &[a, b, c, (&stranger, nobody)]).contains("InvalidAccountData"));
+    // Signatures of another statement.
+    let [sigs, _] = p.certificate(&Final { digest: [9; 32], ..f }, &all);
+    let [_, ix] = p.certificate(&f, &all);
+    assert!(denied(p.l.send(&[sigs, ix], false)));
+    // What does not follow the last statement, or is of a slot to come.
+    for (what, g) in [
+        ("another history", Final { before: [8; 32], ..f }),
+        ("a number left out", Final { number: 2, ..f }),
+        ("the genesis again", p.last()),
+        ("a slot to come", Final { slot: slot + 10, ..f }),
+        ("another vault", Final { instance: [8; 32], ..f }),
+    ] {
+        assert!(bad_state(p.certify(&g, &[0, 1, 3])), "{what}");
+    }
+
+    let ixs = p.certificate(&f, &all);
+    println!("a certificate of 3: {} bytes, {} units", size(&p.l, &ixs), p.l.send(&ixs, false).unwrap().compute_units_consumed);
+    assert_eq!((p.last(), finality::certified_at(&p.vault(), 0)), (f, Some(f.digest)));
+    assert!(bad_state(p.certify(&f, &[0, 1, 3])), "once");
+    // Another batch of the number, with everything about it sound: not by itself, nor by a committee's word.
+    p.l.warp(1);
+    let (_, other, _, g) = p.proposed();
+    assert_ne!(other.digest(&H), h.digest(&H));
+    assert!(denied(p.settle(&other, &block)) && denied(p.settle(&h, &[7; 32])));
+    let cert = p.l.certificate(&other, &[0, 1, 2]);
+    assert!(error_of(p.l.settle_now(&other, &cert, false, &[])).contains("InvalidInstructionData"));
+    assert!(bad_state(p.certify(&Final { number: 1, before: f.before, ..g }, &[0, 1, 3])), "a second statement of the number");
+    // Certification goes ahead of settlement.
+    let ahead = f.then(&H, slot + 1, [5; 32]).unwrap();
+    p.certify(&ahead, &[0, 1, 3]).unwrap();
+    let ix = p.l.settle_ix(&h, &block, false, &[]);
+    println!("a batch the stakers certified: {} bytes, {} units", size(&p.l, std::slice::from_ref(&ix)), p.l.send(&[ix], false).unwrap().compute_units_consumed);
+    p.n = n;
+    assert_eq!((p.l.vault_u64(l1::V_SEQ), p.l.vault_32(l1::V_LAST_BATCH)), (1, h.digest(&H)));
+    assert_eq!(l1::settled_digest(&p.vault(), 0), Some(h.digest(&H)));
+    // The next number was certified for another batch.
+    p.l.warp(1);
+    let (_, h, block, _) = p.proposed();
+    assert!(denied(p.settle(&h, &block)));
+
+    // No committee takes the vault, and a vault with one has no certificates.
+    let next = Handoff { epoch: 1, ..p.l.roster };
+    assert!(p.l.hand_off(&next, &next.to_bytes(), &[0, 1, 2]).is_err());
+    let mut q = People::new(1);
+    q.stake(0, 9_000).unwrap();
+    q.l.warp(5);
+    let f = q.last().then(&H, 3, [1; 32]).unwrap();
+    assert!(denied(q.certify(&f, &[0])) && denied(q.anew()));
+}
+
+/// The table is the one that the block certified before is drawn with: a stake counts from there, and until it could have been paid back
+/// (Lean `Certify.weight_at_start`, `slashable_while_certifying`).
+#[test]
+fn a_certificate_is_by_the_table_before() {
+    let mut p = People::certifying(3);
+    p.stake(0, 4_000).unwrap();
+    p.back(2, 1_000, 0).unwrap();
+    p.l.warp(BEFORE + 1);
+    // Much more than all the others, after the epoch began; and 2 goes over to it.
+    p.stake(1, 10_000).unwrap();
+    p.back(2, 0, 1).unwrap();
+    assert_eq!((p.of(0).unwrap().weight(), p.of(1).unwrap().weight(), p.sound().total), (4_000, 11_000, 16_000));
+    let one = p.last().then(&H, 1, [1; 32]).unwrap();
+    assert!(denied(p.certify(&one, &[1])));
+    p.certify(&one, &[0]).unwrap();
+    // The table of epoch 0 certifies as long as the last certified block is of epoch 0 or 1, and until epoch 3 begins.
+    p.l.warp(3 * EPOCH_SLOTS - 2);
+    let begins = p.l.vault_u64(l1::V_GENESIS) + 3 * EPOCH_SLOTS;
+    p.l.warp(begins - 1 - p.l.now());
+    let two = one.then(&H, 2 * EPOCH_SLOTS + 7, [2; 32]).unwrap();
+    assert!(denied(p.certify(&two, &[1])) && bad_state(p.anew()));
+    // Whoever was in it and left at once is at risk for the whole window after that.
+    assert_eq!(samasika::released_after(begins - 3 * EPOCH_SLOTS, 1, UNBOND_WINDOW, begins - 3 * EPOCH_SLOTS), begins + UNBOND_WINDOW);
+    p.l.warp(1);
+    assert!(bad_state(p.certify(&two, &[0])), "its time is over");
+    println!("the table anew: {} units", p.anew().unwrap().compute_units_consumed);
+    assert_eq!((p.last(), finality::table_epoch(&p.vault())), (one, 2));
+    assert!(bad_state(p.anew()) && denied(p.certify(&two, &[0])));
+    p.certify(&two, &[1]).unwrap();
+    assert_eq!(finality::table_epoch(&p.vault()), 1);
+    let three = two.then(&H, 3 * EPOCH_SLOTS, [3; 32]).unwrap();
+    p.certify(&three, &[1]).unwrap();
+}
+
+/// Two statements of one number take the bond of who signed them and nobody else's; and who stands behind a staker that is convicted, or has left, waits for nothing
+/// (Lean `slash_takes_its_own`, `Certify.nobody_is_held`).
+#[test]
+fn two_statements_of_a_number() {
+    let mut p = People::certifying(4);
+    for i in [0, 1, 3] {
+        p.stake(i, 2_000).unwrap();
+    }
+    p.back(2, 4_000, 0).unwrap();
+    p.l.warp(BEFORE + 3);
+    let k = p.who.clone();
+    let g = p.last();
+    let sign = |i: usize, f: Final| (f.to_bytes().to_vec(), k[i].sign(&f.to_bytes()).to_bytes());
+    let (f, other) = (g.then(&H, 1, [1; 32]).unwrap(), g.then(&H, 2, [2; 32]).unwrap());
+    let next = f.then(&H, 2, [3; 32]).unwrap();
+    let who = at(&k[0]);
+    // What a staker on the rules signs: one statement a number, however often.
+    for said in [vec![sign(0, f), sign(0, f)], vec![sign(0, f), sign(0, next)]] {
+        assert!(bad_state(p.l.convict(&who, &said, &k[0], &[])));
+    }
+    assert!(denied(p.l.convict(&who, &[sign(0, f), sign(0, Final { instance: [9; 32], ..other })], &k[0], &[])));
+    assert!(denied(p.l.convict(&who, &[sign(1, f), sign(1, other)], &k[1], &[])));
+
+    let others: Vec<_> = (1..4).map(|i| p.of(i)).collect();
+    println!("two statements of a number: {} units", p.l.convict(&who, &[sign(0, f), sign(0, other)], &k[0], &[]).unwrap().compute_units_consumed);
+    assert_eq!((p.l.dregg(DREGG), p.l.dregg(token_account(FINDER_TOKENS))), (SUPPLY - 1_800, 200));
+    assert_eq!((1..4).map(|i| p.of(i)).collect::<Vec<_>>(), others);
+    assert!(p.of(0).unwrap().convicted && p.of(0).unwrap().weight_at(0) == Some(0));
+    // It had 6,000 of 11,000 behind it. They count for nothing now.
+    assert!(denied(p.certify(&f, &[0, 1, 3])));
+
+    // 2 stood behind it: it adds, takes out and moves, and may not name the convicted one again.
+    assert!(denied(p.back(2, 100, 0)));
+    p.unstake(2, 1_000).unwrap();
+    p.back(2, 500, 1).unwrap();
+    assert_eq!((p.of(1).unwrap().weight(), p.of(2).unwrap().bonded, p.sound().total), (5_500, 3_500, BOND + 2_000 + 3_500 + 2_000));
+    // 1 leaves for good while 2 stands behind it. Its weight goes with its stake, its account with the release.
+    p.unstake(1, 2_000).unwrap();
+    assert_eq!((p.of(1).unwrap().behind, p.of(1).unwrap().weight()), (3_500, 0));
+    p.l.warp(OUT + EPOCH_SLOTS);
+    p.release(1).unwrap();
+    assert!(p.of(1).is_none());
+    p.unstake(2, 500).unwrap();
+    // It comes back under its key, and has behind it what it brings.
+    p.stake(1, 1_500).unwrap();
+    assert_eq!((p.of(1).unwrap().weight(), p.of(1).unwrap().weight_at(1)), (1_500, Some(0)));
+    p.unstake(2, 500).unwrap();
+    assert_eq!(p.of(1).unwrap().weight(), 1_500);
+    p.back(2, 0, 3).unwrap();
+    assert_eq!(p.of(3).unwrap().weight(), 2_000 + 2_500);
+    p.l.warp(OUT + EPOCH_SLOTS);
+    p.release(2).unwrap();
+    p.unstake(2, 2_500).unwrap();
+    assert_eq!((p.of(3).unwrap().weight(), p.sound().total), (2_000, BOND + 1_500 + 2_000));
+}
+
+/// As many signers as a transaction of 4,096 bytes takes.
+#[test]
+fn a_certificate_of_many() {
+    const N: usize = 32;
+    let mut p = People::certifying(N as u8);
+    for i in 0..N {
+        p.stake(i, 1_000 + i as u64).unwrap();
+    }
+    p.l.warp(BEFORE + 3);
+    let f = p.last().then(&H, 1, [1; 32]).unwrap();
+    let k = p.who.clone();
+    let mut keys: Vec<_> = k.iter().map(|k| (k, p.l.staker(&at(k)))).collect();
+    keys.sort_by_key(|x| addr(x.0));
+    let most = (1..=N).take_while(|n| size(&p.l, &p.certificate(&f, &keys[..*n])) <= 4_096).last().unwrap();
+    println!("signers in one transaction: {most}");
+    let ixs = p.certificate(&f, &keys[..most]);
+    println!("a certificate of {most}: {} bytes, {} units", size(&p.l, &ixs), p.l.send(&ixs, false).unwrap().compute_units_consumed);
 }

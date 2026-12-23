@@ -405,6 +405,7 @@ import PanZk.Zkvm.Samasika.MarginNumbers
 import PanZk.Zkvm.Samasika.Parameters
 import PanZk.Zkvm.Samasika.Checkpoint
 import PanZk.Zkvm.Samasika.Slashing
+import PanZk.Zkvm.Samasika.Certify
 import PanZk.Zkvm.Samasika.Theorem2
 import PanZk.Zkvm.Samasika.Rules
 import PanZk.Zkvm.SolanaSquaredPayWord

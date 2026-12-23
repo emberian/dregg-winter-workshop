@@ -16,6 +16,8 @@
 //! * An exit is claimed with a path under the batch's exit root ([`exit_leaf`]). One addressed to [`SETTLER`] is for the work of
 //!   settling: it is paid to whoever carried the run or the check beside which the batch settled, every call of which that key signed,
 //!   and not to who signed the settlement (Lean `settler_is_who_carried`, `paying_the_signer_robs`).
+//! * A vault opened without a committee ([`of_stakers`]) is its stakers': it settles what they certified ([`CERTIFY`]) and nothing else, whatever run or
+//!   proof there is of another batch.
 //! * Whoever has a batch's certificate, or its proof, settles it: no staker has a turn on L1 that another could wait for. A batch names the
 //!   chain's tip after its blocks, in a later slot than the vault's and in none that L1's clock has not come to ([`crate::samasika::Tip`]).
 //!
@@ -40,7 +42,7 @@
 
 use crate::keccak::{Digest, Keccak256Oracle};
 use crate::ledger_run::{Crossing, Dg, bytes};
-use crate::samasika::{TIP_BYTES, Tip};
+use crate::samasika::{TIP_BYTES, Tip, V_FINAL};
 use dsig_field::keccak::digest50_framed;
 
 pub const OPEN: u8 = 32;
@@ -54,6 +56,9 @@ pub const STAKER_BOND: u8 = 37;
 pub const STAKER_UNBOND: u8 = 38;
 pub const STAKER_RELEASE: u8 = 39;
 pub const STAKER_SLASH: u8 = 40;
+/// Take the stakers' certificate of the next block; or, with no data, have the next one certified by the stakes of these days, when those of the last block's are too old
+/// ([`crate::finality`]).
+pub const CERTIFY: u8 = 41;
 /// Begin a run at the vault's state, add items to it, and give its rent back.
 pub const RUN_OPEN: u8 = 42;
 pub const RUN_ITEMS: u8 = 43;
@@ -194,7 +199,8 @@ pub const V_ENTRIES: usize = V_HOLDERS_T + 1;
 /// The part of the vault that every instruction reads whole.
 pub const VAULT_LEN: usize = V_ENTRIES + 1;
 /// The digests of the last [`HISTORY`] settled batches follow, batch `seq` at [`settled_at`]: what a promise is judged by ([`crate::samasika::Preconf::broken`]).
-/// A batch's own record is no such evidence: it is there only when the batch pays an exit, and the last claim closes it.
+/// A batch's own record is no such evidence: it is there only when the batch pays an exit, and the last claim closes it. In a vault of the stakers the digest certified
+/// for a batch is at its place until the batch settles ([`crate::finality::certified_at`]).
 pub const HISTORY: usize = 256;
 /// The size of the vault's account. After the digests is its ledger's consensus ([`crate::samasika::V_TIP`]).
 pub const VAULT_SPACE: usize = crate::samasika::VAULT_END;
@@ -206,7 +212,9 @@ pub fn settled_at(seq: u64) -> usize {
 /// The digest of the batch that a vault settled at `seq`, of the last [`HISTORY`] (Lean `History.at_settled`).
 pub fn settled_digest(vault: &[u8], seq: u64) -> Option<Digest> {
     let next = u64::from_le_bytes(vault.get(V_SEQ..V_SEQ + 8)?.try_into().ok()?);
-    if seq >= next || next - seq > HISTORY as u64 {
+    // Certified batches have taken places ahead of the settled ones.
+    let first = u64::from_le_bytes(vault.get(V_FINAL..V_FINAL + 8)?.try_into().ok()?).max(next).saturating_sub(HISTORY as u64);
+    if !(first..next).contains(&seq) {
         return None;
     }
     vault.get(settled_at(seq)..settled_at(seq) + 32)?.try_into().ok()
@@ -251,7 +259,7 @@ pub const MAX_EXITS: usize = 1 << EXIT_DEPTH;
 /// The certificate counts members in one word.
 pub const MAX_MEMBERS: usize = 64;
 
-/// `OPEN` data after the opcode: namespace, mint, genesis state, committee body, lease slots,
+/// `OPEN` data after the opcode: namespace, mint, genesis state, committee body (zero: the stakers certify), lease slots,
 /// unbonding window, least bond, slots to the wind-out ([`V_WIND_SLOTS`]), the step ledger's name, slots an entry may wait, the [`Mempool`], and the slot
 /// of L1 in which the ledger's slot 0 begins (zero: this one) with the slots of L1 one of the ledger's has.
 pub const OPEN_DATA: usize = 32 + 32 + 50 + HANDOFF_BODY + 32 + 32 + 8 + MEMPOOL + 16;
@@ -298,6 +306,11 @@ fn get<const N: usize>(b: &[u8], at: &mut usize) -> [u8; N] {
     let v = b[*at..*at + N].try_into().expect("N bytes");
     *at += N;
     v
+}
+
+/// Whether the vault has no committee: its stakers certify its batches.
+pub fn of_stakers(vault: &[u8]) -> bool {
+    vault[V_COMMITTEE..V_STATE] == [0; HANDOFF_BODY]
 }
 
 // --- The committee ---

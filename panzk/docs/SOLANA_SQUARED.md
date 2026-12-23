@@ -302,18 +302,30 @@ table of `2^25` bits that `small` needs for four (`docs/notes/proof-size.md`).
 | Role | Holds | Does | Can do wrong, and what then |
 |---|---|---|---|
 | **User** | A Solana key, or any verifier key: hashes (`step::Keys`), Ed25519, a circuit, a quorum of ML-DSA-65 devices, a treasury's, a gate's | Deposits on L1 (`DEPOSIT`), signs or proves legs, claims exits (`CLAIM`) | Nothing about its own state mints anything: the kernel balances every action |
-| **Sequencer** (a staker) | A `$DREGG` stake of its own on L1 (`STAKER_BOND`, `STAKER_UNBOND`, `STAKER_RELEASE`), beside any number of others | Orders actions, proves the batch, publishes its data | What it signed, and nothing else: two blocks for one slot, two promises for one slot or number, one promise where L1 settled another batch, or a strip that is not the header's. Its whole stake goes, 90% burnt and 10% to the finder, and no other's. To be away costs it nothing. It can leave a user out of a batch |
+| **Sequencer** (a staker) | A `$DREGG` stake of its own on L1 (`STAKER_BOND`, `STAKER_UNBOND`, `STAKER_RELEASE`), beside any number of others | Orders actions, proves the batch, publishes its data | What it signed, and nothing else: two blocks for one slot, two promises for one slot or number, two certified blocks for one number, one promise where L1 settled another batch, or a strip that is not the header's. Its whole stake goes, 90% burnt and 10% to the finder, and no other's. To be away costs it nothing. It can leave a user out of a batch |
 | **Settler** (anybody) | The batch with its certificate, or its proof | `SETTLE` | L1 refuses what the certificate or the proof is not of, and a tip that no blocks lead to |
 | **Committee** `(t, N)` | A roster on L1 (`Handoff`); quorum by the two-thirds rule | Checks batch, claims and data; signs the header; signs the next roster (`HANDOFF`), and none while a batch it locked is not settled: the next roster would not know the lock, and could break the operator's promise of it | A dishonest quorum can settle a false batch in a vault of the first kind (section 6) and can withhold data in any |
-| **Watchtower** (anybody) | Signed promises it has seen | `STAKER_SLASH`; `WIND_OUT` when the committee is dead | Evidence that convicts nobody is refused by L1 |
+| **Watchtower** (anybody) | Signed promises and statements it has seen | `STAKER_SLASH`; `WIND_OUT` when the committee is dead | Evidence that convicts nobody is refused by L1 |
 | **Light client** | One roster it trusts | Follows hand-offs, checks a certificate, samples 144 bytes' worth of data, opens one account | It takes the batch's execution from the committee |
 | **Child instance** | An account of its parent, whose commitment is the child's state | Settles its batch in a leg: one proof, or its actions run again | It takes no more than its port, whatever it proves |
 
 **Stakes.** Each staker has an account of its own at `[SSQSTAKE, vault, staker]` (`samasika::Staker`): the key its wins of a slot are drawn with, the token account it is paid
-back to, what is in the table and what is on its way out. No instruction reads another staker's, so none can hold up another: anybody stakes the least or more at any time, and
+back to, what is in the table and what is on its way out. An instruction reads no other staker's but that of whom the stake stands behind, and goes on if that one has left or was
+convicted. So none can hold up another: anybody stakes the least or more at any time, and
 whoever asks has a staker paid back whose window is over (`STAKER_RELEASE`), to the account the staker named. The table is the Merkle tree of the active stakes, twenty levels
 deep, under the compression that the ledger's circuits have; its leaf is `H(vrf key, [stake, 0, 0, 0])`. L1 keeps the root and the total as they were when each of the last four epochs
-began, and epoch `e` is drawn with those of `e - 1`. So a stake that leaves the table is at risk until the end of the next epoch and then for the vault's window.
+began, and epoch `e` is drawn with those of `e - 1`. A stake that leaves the table is at risk until the second epoch after is over
+and then for the vault's window.
+
+**Certificates.** A vault opened with a committee of zeros is its stakers' (`finality.rs`). A stake stands behind a staker, itself unless it names another in `STAKER_BOND`, and that
+staker's account says what stood behind it when each of the last four epochs began. `CERTIFY` takes a statement that the next block is certified, signed by stakers behind whom stood more
+than two thirds of all the stake, by the table that the block certified before it was drawn with. A statement names the one before it. It is of the block as its producer signed it and of the
+batch's header on L1, since the block alone says nothing of the state after its sealed orders. Then `SETTLE` takes that batch with no more signatures, and no other batch of the
+number, whatever run or proof there is of it. Certificates may be 128 batches ahead of settlement. One transaction takes 24 signers (3,960 bytes, 82,842 units).
+
+L1 takes certificates by the table of epoch `e` until epoch `e + 3` begins, so whoever signed two statements of one number has what it had in the table at risk for the whole window after. If
+nothing was certified for that long, anybody has the next statement measured by the table of these days (`CERTIFY` without data). The statement stays the same, so nobody signs a number
+twice. A conviction takes the signer's own stake, not what stands behind it.
 
 **The numbers of the slot lottery** (Lean `Samasika/Parameters.lean`, with the argument). A slot in forty has a winner when all stake draws; a sub-window is `2^14` slots, a window ten of them, an epoch 63,
 and the seed is gathered in the first 42. They are made for a block that reaches every producer within four slots, its proof made and checked: then the inequalities that Theorem 2 of Ouroboros Samasika
@@ -360,7 +372,7 @@ the fees the kernel collects cannot be drawn to fund it.
 
 | | Names no step ledger | Names a step ledger (`V_EXECUTION`) |
 |---|---|---|
-| L1 settles on | a quorum of the committee | the quorum, and L1's own run of the batch or check of its proof |
+| L1 settles on | a quorum of the committee, or the stakers' certificate | the quorum, and L1's own run of the batch or check of its proof |
 | A dishonest quorum | can settle a false state | cannot; it can still withhold data or stop |
 | A batch with claims | settles: each member checks them | settles when L1 has established the same claims itself (`CLAIMS_*`, `claim_run`): legs and consents of Ed25519 keys, legs of programs' keys, transactions of Solana programs, and, where the instance names a checker of floors, treasuries' updates and upgrades |
 | A closed batch | | settles by its proof: it has no claims, and no `CLAIMS_*` call is made. Its vault names the key of the room `closed` |
@@ -522,6 +534,9 @@ gives a vault that names its step ledger neither pool nor notes, and a committee
 | `FractalSolanaSquared.honest_staker_convicted_only_by_forgery`, `capacity_law_on_burn` | The judge convicts an honest staker only by a forgery; value at risk against the bond | `operator.rs`, `staking.rs` |
 | `Samasika/Slashing.offline_or_ddosed_staker_never_slashed`, `others_do_not_matter`, `released_by_anyone`, `slash_takes_its_own`, `covered` | In every run of the vault: a staker that is away has all it put in; no staker waits for another; a conviction takes one staker's stake; the vault has what it owes to all | `staking.rs`, `solana_squared_e2e` `staking::` |
 | `Samasika/Slashing.slashable_while_drawn`, `Tables.table_at_start` | A stake is at risk while an epoch is drawn with it and for the window after; the vault has the table of each of the last epochs | `samasika::released_after`, `table_at` |
+| `Samasika/Certify.weights_within_total`, `weight_at_start`, `takes_is_certified` | What stands behind all stakers together is within the table's total, at the beginning of every epoch; signatures that L1 counts to two thirds are a quorum as `Finality` has it | `samasika::Staker`, `finality::quorum` |
+| `Samasika/Certify.slashable_while_certifying`, `stake_of_a_table_stays`, `evidence_takes_it` | Whoever signed a statement that L1 could take has all it had in the table at risk for the window after, and two statements of a number take it | `finality::takes_until`, `STAKER_SLASH` |
+| `Samasika/Certify.settles_as_certified`, `one_statement_a_number_is_no_fault` | Each batch that settled is the one certified for its number; a staker that signs one statement a number is convicted by nobody | `finality::certified_at`, `operator::judge` |
 | `Samasika/Checkpoint.span_exact`, `one_block_settles`, `span_goes_on` | The least window density that L1 works out is the whole chain's; a batch of one block settles after any gap; what settles is longer and later | `samasika::Tip::span` |
 | `SolanaSquaredBook/ClosedSound.closed_settles_on_l1`, `SolanaLift/SolanaSquaredClosed.closed_write_is_execution`, `paid_is_execution` | A proof without claims settles whoever signed: each Solana account written is written by a transfer that ran, whose message the queue carried for this instance, and what it wrote is what the runtime leaves, the Token program's bytecode included. No function that stands for L1's own execution (`Native`) is in the statement | `step/closed.rs` |
 | `SolanaSquaredBook/L1Claims.corrupt_committee_cannot_settle_unverified_claim`, `WindOut.windout_solvent`, `no_permanent_lock_under_dead_committee` | In a vault that names a step ledger: no quorum settles a claim L1 has not established; a frozen vault has the lamports of everybody, and each move that pays them out needs neither the committee nor the operator | `claim_run.rs`, `wind_out.rs`, `bridge.rs` |

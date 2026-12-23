@@ -714,21 +714,25 @@ impl<R: L1Rpc> VaultClient<R> {
         Ok(all)
     }
 
-    /// Stake `amount` more of the client's `$DREGG` under its key, for wins drawn with `vrf`. Another staker may take the place a new one asked for: then it asks again.
-    pub fn stake(&self, amount: u64, vrf: &[u64; 4]) -> Result<u64, String> {
+    /// Stake `amount` more of the client's `$DREGG` under its key, for wins drawn with `vrf`, all of its stake behind `to`: whose certificates it counts for. Another staker may take the place a new one asked for: then it asks again.
+    pub fn stake_behind(&self, amount: u64, vrf: &[u64; 4], to: &Address) -> Result<u64, String> {
         let key = self.operator()?;
         let me = key.pubkey().to_bytes();
-        let data = [&[vault::STAKER_BOND][..], &amount.to_le_bytes(), &ledger_run::bytes(vrf)].concat();
+        let data = [&[vault::STAKER_BOND][..], &amount.to_le_bytes(), &ledger_run::bytes(vrf), to].concat();
         let place = || -> Result<u32, String> {
             match self.staker(&me)? {
                 Some(s) => Ok(s.place),
                 None => samasika::next_place(&self.vault_data()?).ok_or_else(|| "the table of stakes is full".into()),
             }
         };
+        let left = self.staker(&me)?.map_or(me, |s| s.to);
         let mut at = place()?;
         loop {
             let tokens = self.operator_tokens;
-            let mut accounts = vec![signer(key), rw(self.vault()), rw(self.staker_address(&me)), rw(tokens), ro(tokens), rw(self.bond_account), ro(TOKEN), ro(SYSTEM)];
+            let holders = [&left, to].map(|k| rw(self.staker_address(k)));
+            let mut accounts = vec![signer(key), rw(self.vault()), rw(self.staker_address(&me))];
+            accounts.extend(holders);
+            accounts.extend([rw(tokens), ro(tokens), rw(self.bond_account), ro(TOKEN), ro(SYSTEM)]);
             accounts.extend(self.pages(at));
             match self.send(&[self.ix(accounts, data.clone())], &[key], CALL_UNITS) {
                 Ok(units) => return Ok(units),
@@ -741,6 +745,11 @@ impl<R: L1Rpc> VaultClient<R> {
                 }
             }
         }
+    }
+
+    /// The same, behind itself.
+    pub fn stake(&self, amount: u64, vrf: &[u64; 4]) -> Result<u64, String> {
+        self.stake_behind(amount, vrf, &self.operator()?.pubkey().to_bytes())
     }
 
     /// Give lamports to whoever is at `to`: `here` for the account of the ledger at that address, and `above` to the address itself. The transaction's signature.
@@ -773,7 +782,7 @@ impl<R: L1Rpc> VaultClient<R> {
         let key = self.operator()?;
         let me = key.pubkey().to_bytes();
         let s = self.staker(&me)?.ok_or("no stake")?;
-        let mut accounts = vec![signer(key), rw(self.vault()), rw(self.staker_address(&me))];
+        let mut accounts = vec![signer(key), rw(self.vault()), rw(self.staker_address(&me)), rw(self.staker_address(&s.to))];
         accounts.extend(self.pages(s.place));
         self.send(&[self.ix(accounts, [&[vault::STAKER_UNBOND][..], &amount.to_le_bytes()].concat())], &[key], CALL_UNITS)
     }
@@ -1072,7 +1081,7 @@ impl<R: L1Rpc> VaultClient<R> {
     fn slash(&self, staker: &Address, evidence: &Evidence) -> Result<u64, String> {
         let s = self.staker(staker)?.ok_or("no stake to take")?;
         let signed: Vec<_> = evidence.signed().into_iter().map(|(m, sig)| (*staker, sig, m)).collect();
-        let mut accounts = vec![rw(self.vault()), rw(self.staker_address(staker)), rw(self.bond_account), rw(self.mint), rw(self.finder_tokens), ro(TOKEN), ro(SYSVAR_INSTRUCTIONS)];
+        let mut accounts = vec![rw(self.vault()), rw(self.staker_address(staker)), rw(self.staker_address(&s.to)), rw(self.bond_account), rw(self.mint), rw(self.finder_tokens), ro(TOKEN), ro(SYSVAR_INSTRUCTIONS)];
         accounts.extend(self.pages(s.place));
         self.send(&[ed25519_ix(&signed)?, self.ix(accounts, vec![vault::STAKER_SLASH, 0])], &[self.payer()?], CALL_UNITS)
     }

@@ -8,14 +8,15 @@ import PanZk.Zkvm.Samasika.Types
 The vault keeps an entry for each staker: what it has in the table of stakes, what is on its way out, and from when that may be paid. `Vault.apply` is the rule of each
 instruction (`solana-squared-sbf`, `staking.rs` and `SETTLE`), `Run` any sequence of them at any times, sent by anybody.
 
-* `offline_or_ddosed_staker_never_slashed`: a staker that signs one block a slot, promises that are kept, and strips that open has at the end of every run all it put in, in the
+* `offline_or_ddosed_staker_never_slashed`: a staker that signs one block a slot, one certified block a number, promises that are kept, and strips that open has at the end of every run all it put in, in the
   vault or paid back. The run may have any gaps, settle others' batches or none, and carry any evidence. It is not asked to be there.
 * `others_do_not_matter`, `anyone_may_stake`, `released_by_anyone`: what one staker does or leaves undone takes nothing from another and keeps none from staking,
   and what waited out its window is paid back by whoever asks. `tooth_one_seat_is_squatted` is the vault with one seat for an operator.
 * `slash_takes_its_own`, `a_conviction_is_once`: a conviction takes the convicted staker's stake, nine tenths burned, and no other's; and its key stakes no more.
 * `covered`: the tokens the vault holds are enough for every staker's stake at once.
 * `slashable_while_drawn`, `table_at_start`: an epoch is drawn with the table at the beginning of the one before, which the vault has; and what leaves the
-  table stays at risk until the window after the last epoch that is drawn with it.
+  table stays at risk until the window after the last epoch that is drawn with it, and one epoch more, in which L1 still takes certificates by that table
+  (`Certify.slashable_while_certifying`).
 * `a_shown_strip_is_false`: L1 finds a strip false by another leaf under the same root.
 -/
 
@@ -75,7 +76,7 @@ def Rules.epochAt (R : Rules) (now : Nat) : Nat := (now - R.genesis) / R.epoch
 
 /-- The last slot at risk of a stake that leaves the table at `now` (`released_after`). -/
 def Rules.releasedAfter (R : Rules) (now : Nat) : Nat :=
-  max now (if R.genesis ≤ now then R.genesis + (R.epochAt now + 2) * R.epoch else now) + R.window
+  max now (if R.genesis ≤ now then R.genesis + (R.epochAt now + 3) * R.epoch else now) + R.window
 
 /-- An instruction. `bond` and `unbond` are signed by the staker `k`; the others are sent by anybody. -/
 inductive Op where
@@ -234,7 +235,7 @@ theorem step_keeps {op : Op} (h : v.apply R E now op = some w) {k : Nat} (innoce
 theorem added_cons (k : Nat) (op : Op) (ops : List Op) : added k (op :: ops) = added k [op] + added k ops := by
   cases op <;> simp [added]
 
-/-- **A staker that is offline, or kept from the network, loses nothing.** `log` is all that the key of `k` ever signed: a block a slot, promises that the vault never
+/-- **A staker that is offline, or kept from the network, loses nothing.** `log` is all that the key of `k` ever signed: a block a slot, a certified block a number, promises that the vault never
 contradicts (`BlindSequencing.promise_of_the_lock_is_kept`), strips that open. Then after any run, with any gaps in it, of anybody's instructions, with whatever evidence they
 show, `k` has all that it had and all that it added, at risk or paid back, and is not convicted. Nothing is assumed of what `k` does, or when, or that it does anything. -/
 theorem offline_or_ddosed_staker_never_slashed {t u : Nat} {ops : List Op} {v v' : Vault} (r : Run R E t v ops u v') {k : Nat} {log : List Signed}
@@ -245,7 +246,7 @@ theorem offline_or_ddosed_staker_never_slashed {t u : Nat} {ops : List Op} {v v'
   | wait _ _ ih => exact ih honest
   | @act t v op w ops u v' h r ih =>
     have before : HonestStaker log E.stripOk v.view :=
-      ⟨honest.block_once, honest.preconf_once, fun p d hp hd => honest.preconf_kept p d hp (r.settled_stays (Samasika.settled_stays h hd)), honest.strips_ok⟩
+      ⟨honest.block_once, honest.preconf_once, honest.final_once, fun p d hp hd => honest.preconf_kept p d hp (r.settled_stays (Samasika.settled_stays h hd)), honest.strips_ok⟩
     have innocent : ∀ F, judge (E.verify k) E.stripOk v.view F = false := fun F => by
       by_cases hj : judge (E.verify k) E.stripOk v.view F = true
       · obtain ⟨m, hm, out⟩ := honest_staker_convicted_only_by_forgery log _ _ _ before F hj
@@ -373,7 +374,7 @@ theorem slashable_while_drawn (R : Rules) {now e t : Nat} (had : R.genesis + dra
     t + R.window ≤ R.releasedAfter now := by
   have begun : R.genesis ≤ now := Nat.le_trans (Nat.le_add_right _ _) had
   have le : drawnWith e ≤ R.epochAt now := (Nat.le_div_iff_mul_le R.epoch_pos).mpr (by omega)
-  have : e + 1 ≤ R.epochAt now + 2 := by unfold drawnWith at le; omega
+  have : e + 1 ≤ R.epochAt now + 3 := by unfold drawnWith at le; omega
   have := Nat.mul_le_mul_right R.epoch this
   simp only [Rules.releasedAfter, ite_eq_left begun]
   omega

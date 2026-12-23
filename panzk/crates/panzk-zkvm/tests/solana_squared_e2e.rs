@@ -369,14 +369,21 @@ solana_program_runtime::declare_process_instruction!(Ed25519Precompile, 1, |invo
 /// The precompile's instruction for signatures on messages.
 fn ed25519_ix(signed: &[(Address, [u8; 64], Vec<u8>)]) -> L1Instruction {
     let mut data = vec![signed.len() as u8, 0];
-    let mut at = 2 + 14 * signed.len();
-    for (_, _, m) in signed {
-        for v in [at, 0xffff, at + 64, 0xffff, at + 96, m.len(), 0xffff] {
+    // A message that several signed is there once.
+    let (mut body, mut said) = (vec![], BTreeMap::new());
+    let from = 2 + 14 * signed.len();
+    for (k, s, m) in signed {
+        let at = from + body.len();
+        body.extend([&s[..], k].concat());
+        let there = *said.entry(m).or_insert_with(|| {
+            body.extend(m);
+            at + 96
+        });
+        for v in [at, 0xffff, at + 64, 0xffff, there, m.len(), 0xffff] {
             data.extend((v as u16).to_le_bytes());
         }
-        at += 96 + m.len();
     }
-    signed.iter().for_each(|(k, s, m)| data.extend([&s[..], k, m].concat()));
+    data.extend(body);
     L1Instruction { program_id: ED25519, accounts: vec![], data }
 }
 
@@ -453,6 +460,11 @@ impl L1 {
 
     /// The same, with what the vault asks of its queue. A vault of entries alone has no operator.
     fn open_queue(genesis: &Digest, execution: [u8; 32], queue: &l1::Mempool) -> Self {
+        Self::open_by(genesis, execution, queue, 0)
+    }
+
+    /// The same; with `later`, a vault of its stakers, without a committee, whose ledger begins that many slots later.
+    fn open_by(genesis: &Digest, execution: [u8; 32], queue: &l1::Mempool, later: u64) -> Self {
         let mut svm = LiteSVM::new();
         let so = std::env::var_os("SOLANA_SQUARED_SBF_SO")
             .map_or_else(|| root().join("dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so"), Into::into);
@@ -475,7 +487,8 @@ impl L1 {
         let mut l = L1 { svm, payer, operator, vault, committee, roster, checks: BTreeMap::new() };
         let wind = if execution == [0; 32] { 0 } else { WIND_SLOTS };
         let numbers = [LEASE_SLOTS, UNBOND_WINDOW, BOND, wind].map(u64::to_le_bytes).concat();
-        let data = [&[l1::OPEN][..], &[7; 32], DREGG.as_ref(), genesis, &roster.body(), &numbers, &execution, &WINDOW.to_le_bytes(), &queue.to_bytes(), &[0; 8], &1u64.to_le_bytes()].concat();
+        let (body, begins) = if later == 0 { (roster.body(), 0) } else { ([0; l1::HANDOFF_BODY], l.now() + later) };
+        let data = [&[l1::OPEN][..], &[7; 32], DREGG.as_ref(), genesis, &body, &numbers, &execution, &WINDOW.to_le_bytes(), &queue.to_bytes(), &begins.to_le_bytes(), &1u64.to_le_bytes()].concat();
         let accounts = vec![AccountMeta::new(l.payer.pubkey(), true), rw(vault), ro(token_account(BOND_ACCOUNT)), ro(Pubkey::default())];
         l.send(&[l.ix(accounts, data)], false).unwrap();
         if queue.entries {
@@ -560,19 +573,29 @@ impl L1 {
         self.svm.send_transaction(VersionedTransaction::try_new(VersionedMessage::V1(m), &[by]).unwrap())
     }
 
-    /// `who` stakes `amount` more of the tokens in `from`, where they go back to.
+    /// The account of the staker that the stake of `who` stands behind.
+    fn holder(&self, who: &Pubkey) -> Pubkey {
+        self.staker(&self.staked(who).map_or(*who, |s| Pubkey::new_from_array(s.to)))
+    }
+
+    /// `who` stakes `amount` more of the tokens in `from`, where they go back to, behind itself.
     fn stake(&mut self, who: &Keypair, from: Pubkey, amount: u64) -> TransactionResult {
-        let data = [&[l1::STAKER_BOND][..], &amount.to_le_bytes(), &bytes(&vrf_of(&who.pubkey()))].concat();
+        self.stake_behind(who, from, amount, &who.pubkey())
+    }
+
+    /// The same, all of its stake behind `to`.
+    fn stake_behind(&mut self, who: &Keypair, from: Pubkey, amount: u64, to: &Pubkey) -> TransactionResult {
+        let data = [&[l1::STAKER_BOND][..], &amount.to_le_bytes(), &bytes(&vrf_of(&who.pubkey())), to.as_ref()].concat();
         let (me, token) = (who.pubkey(), ro(Pubkey::new_from_array(TOKEN)));
         let mut accounts =
-            vec![AccountMeta::new(me, true), rw(self.vault), rw(self.staker(&me)), rw(from), ro(from), rw(token_account(BOND_ACCOUNT)), token, ro(Pubkey::default())];
+            vec![AccountMeta::new(me, true), rw(self.vault), rw(self.staker(&me)), rw(self.holder(&me)), rw(self.staker(to)), rw(from), ro(from), rw(token_account(BOND_ACCOUNT)), token, ro(Pubkey::default())];
         accounts.extend(self.pages(self.place_of(&me)));
         self.send_by(who, &[self.ix(accounts, data)])
     }
 
     fn unstake(&mut self, who: &Keypair, amount: u64) -> TransactionResult {
         let me = who.pubkey();
-        let mut accounts = vec![AccountMeta::new(me, true), rw(self.vault), rw(self.staker(&me))];
+        let mut accounts = vec![AccountMeta::new(me, true), rw(self.vault), rw(self.staker(&me)), rw(self.holder(&me))];
         accounts.extend(self.pages(self.place_of(&me)));
         self.send_by(who, &[self.ix(accounts, [&[l1::STAKER_UNBOND][..], &amount.to_le_bytes()].concat())])
     }
@@ -589,7 +612,7 @@ impl L1 {
         let evidence = ed25519_ix(&signed.iter().map(|(m, s)| (addr(by), *s, m.clone())).collect::<Vec<_>>());
         let token = |n| rw(token_account(n));
         let mut accounts =
-            vec![rw(self.vault), rw(self.staker(who)), token(BOND_ACCOUNT), rw(DREGG), token(FINDER_TOKENS), ro(Pubkey::new_from_array(TOKEN)), ro(SYSVAR_INSTRUCTIONS)];
+            vec![rw(self.vault), rw(self.staker(who)), rw(self.holder(who)), token(BOND_ACCOUNT), rw(DREGG), token(FINDER_TOKENS), ro(Pubkey::new_from_array(TOKEN)), ro(SYSVAR_INSTRUCTIONS)];
         accounts.extend(self.pages(self.place_of(who)));
         self.send(&[evidence, self.ix(accounts, [&[l1::STAKER_SLASH, 0][..], shown.as_flattened()].concat())], false)
     }
@@ -669,15 +692,21 @@ impl L1 {
     }
 
     fn settle_now(&mut self, h: &Header, cert: &Certificate, operator: bool, run: &[Pubkey]) -> TransactionResult {
+        let sigs = Self::signed(cert, &cert_message(&h.digest(&H)));
+        let ix = self.settle_ix(h, &[&[0], cert.members.as_flattened()].concat(), operator, run);
+        self.send(&[sigs, ix], operator)
+    }
+
+    /// The instruction that settles `h` by what `shown` says.
+    fn settle_ix(&self, h: &Header, shown: &[u8], operator: bool, run: &[Pubkey]) -> L1Instruction {
         let by = if operator { self.operator.pubkey() } else { self.payer.pubkey() };
-        let data = [&[l1::SETTLE][..], &h.to_bytes(), &[0], cert.members.as_flattened()].concat();
+        let data = [&[l1::SETTLE][..], &h.to_bytes(), shown].concat();
         let last = if h.inbox == 0 { Pubkey::default() } else { self.record(l1::DEPOSIT_SEED, h.inbox - 1) };
         let batch = self.record(l1::BATCH_SEED, h.seq);
         let mut accounts =
             vec![AccountMeta::new(by, true), rw(self.vault), rw(batch), ro(last), ro(self.record(l1::DEPOSIT_SEED, h.inbox)), ro(SYSVAR_INSTRUCTIONS), ro(Pubkey::default())];
         accounts.extend(run.iter().map(|k| ro(*k)));
-        let sigs = Self::signed(cert, &cert_message(&h.digest(&H)));
-        self.send(&[sigs, self.ix(accounts, data)], operator)
+        self.ix(accounts, data)
     }
 
     fn claim(&mut self, h: &Header, exits: &[Exit], i: usize, amount: u64) -> TransactionResult {
