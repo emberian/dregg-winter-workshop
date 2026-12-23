@@ -625,6 +625,10 @@ noncomputable def threeUniverses : KernelModel.SetModel.{4} 3 where
     obtain ⟨S, rfl, rfl | h⟩ := el_U.1 hA
     · exact absurd hx (el_fa x)
     · exact h
+  prop_fa := fun A hA hn => by
+    obtain ⟨S, rfl, rfl | h⟩ := el_U.1 hA
+    · rfl
+    · exact absurd (h ▸ (el_tr pt).2 rfl) (hn pt)
   U_ne_tr := fun n e => by
     have h : El pt (U n) := e ▸ (el_tr _).2 rfl
     obtain ⟨_, h, _⟩ := el_U.1 h
@@ -645,6 +649,12 @@ noncomputable def threeUniverses : KernelModel.SetModel.{4} 3 where
   nat_ne_tr := fun e => by
     have h : El (nm 0) tr := e ▸ (el_nat _).2 ⟨0, rfl⟩
     exact tag_ne (by decide) ((el_tr _).1 h)
+  pi_ne_nat := fun f A B hf e => by
+    obtain ⟨n, h⟩ := (el_nat f).1 (e ▸ hf)
+    by_cases k : f = pt
+    · exact tag_ne (by decide) (h.symm.trans k)
+    · obtain ⟨G, h'⟩ := fn_of hf k
+      exact tag_ne (by decide) (h.symm.trans h')
   el_nat := el_nat
   num_inj := fun _ _ h => enc_inj (pr_inj h).2
 

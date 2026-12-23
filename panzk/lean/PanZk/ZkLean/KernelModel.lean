@@ -51,6 +51,8 @@ structure SetModel (N : Nat) where
   fa_U : El fa (U 0)
   /-- A proposition with an element is the true one. -/
   prop_tr : ∀ A x, El A (U 0) → El x A → A = tr
+  /-- One without is the false one. -/
+  prop_fa : ∀ A, El A (U 0) → (∀ x, ¬ El x A) → A = fa
   U_ne_tr : ∀ n, U n ≠ tr
   pi_ne_U : ∀ f A B n, El f (pi A B) → pi A B ≠ U n
   U_mem : ∀ n, n < N → El (U n) (U (n + 1))
@@ -68,6 +70,7 @@ structure SetModel (N : Nat) where
     A = A' ∧ ∀ x, El x A → B x = B' x
   nat_U : El nat (U 1)
   nat_ne_tr : nat ≠ tr
+  pi_ne_nat : ∀ f A B, El f (pi A B) → pi A B ≠ nat
   el_nat : ∀ x, El x nat ↔ ∃ n, x = num n
   num_inj : ∀ m n, num m = num n → m = n
 
@@ -76,10 +79,21 @@ variable {N : Nat} (M : SetModel.{w} N)
 /-- A value and the type it is taken at. -/
 abbrev Pt := M.V × M.V
 
+/-- What the names of an environment stand for: the value and the type of each constant at each list of level values; and of each structure
+with projections the set `dom s` of its elements, the field `fld s i` of an element and the type `fty s i` of that field. A field whose type
+depends on parameters or on other fields has no such type; one that is a proof needs none (`den_esc`). -/
+structure Vals where
+  const : Nat → List Nat → Pt M
+  dom : Nat → M.V := fun _ => M.fa
+  fld : Nat → Nat → M.V → M.V := fun _ _ x => x
+  fty : Nat → Nat → M.V := fun _ _ => M.fa
+
+instance : CoeFun (Vals M) fun _ => Nat → List Nat → Pt M := ⟨Vals.const⟩
+
 /-! ## Denotation -/
 
 section Den
-variable (C : Nat → List Nat → Pt M) (ℓ : Nat → Nat) (ρ : Nat → Pt M)
+variable (C : Vals M) (ℓ : Nat → Nat) (ρ : Nat → Pt M)
 
 /-- A denotation at a type: the one proof at the true proposition, or what `S` says. -/
 inductive Esc (S : M.V → M.V → Prop) (v T : M.V) : Prop where
@@ -124,8 +138,8 @@ def sem : Expr → (List (Pt M) → M.V → M.V → Prop) × (List (Pt M) → M.
   | .lit (.natVal n) =>
     let d := fun _ => Esc M fun v T => v = M.num n ∧ T = M.nat
     (d, fun σ P => ∃ n, d σ P (M.U n))
-  | .proj _ _ _ =>
-    let d := fun _ => Esc M fun _ _ => False
+  | .proj s i e =>
+    let d := fun σ => Esc M fun v T => ∃ x, (sem e).1 σ x (C.dom s) ∧ M.El x (C.dom s) ∧ v = C.fld s i x ∧ T = C.fty s i ∧ M.El v T
     (d, fun σ P => ∃ n, d σ P (M.U n))
 
 abbrev Den (e : Expr) (σ : List (Pt M)) (v T : M.V) : Prop := (sem M C ℓ ρ e).1 σ v T
@@ -134,7 +148,7 @@ abbrev Ty (e : Expr) (σ : List (Pt M)) (P : M.V) : Prop := (sem M C ℓ ρ e).2
 end Den
 
 section Lemmas
-variable {M} {C : Nat → List Nat → Pt M} {ℓ : Nat → Nat} {ρ : Nat → Pt M}
+variable {M} {C : Vals M} {ℓ : Nat → Nat} {ρ : Nat → Pt M}
 
 /-- At the true proposition every term denotes its proof. -/
 theorem den_esc (e : Expr) (σ : List (Pt M)) : Den M C ℓ ρ e σ M.pt M.tr := by
@@ -197,7 +211,7 @@ theorem den_el {e : Expr} : ∀ {σ : List (Pt M)} {v T : M.V}, Den M C ℓ ρ e
     clear h
     rintro ⟨rfl, rfl⟩
     exact Or.inl ((M.el_nat _).2 ⟨_, rfl⟩)
-  | proj s i e _ => exact esc fun h => h.elim
+  | proj s i e _ => exact esc fun ⟨_, _, _, _, _, h⟩ => Or.inl h
 
 theorem den_pt {e : Expr} {σ : List (Pt M)} {v T : M.V} (h : Den M C ℓ ρ e σ v T) (hT : T = M.tr) : v = M.pt := by
   rcases den_el h with h | ⟨n, h⟩
@@ -371,10 +385,14 @@ theorem compat (e : Expr) : (∀ {σ : List (Pt M)} {v T v' T' : M.V}, Den M C �
       obtain ⟨rfl, rfl⟩ := b
       exact .same _ _
     exact ⟨k, fun {σ _ _} h h' => gen (σ := σ) k h h'⟩
-  | proj s i e _ =>
+  | proj s i e ih =>
     have k : ∀ {σ : List (Pt M)} {v T v' T' : M.V}, Den M C ℓ ρ (.proj s i e) σ v T →
         Den M C ℓ ρ (.proj s i e) σ v' T' →
-        Compat v T v' T' := fun h h' => esc (den_pt h) (den_pt h') h h' fun a _ => a.elim
+        Compat v T v' T' := fun h h' => esc (den_pt h) (den_pt h') h h' fun a b => by
+      obtain ⟨x, h1, _, rfl, rfl, _⟩ := a
+      obtain ⟨x', h1', _, rfl, rfl, _⟩ := b
+      obtain rfl := (ih.1 h1 h1').eq rfl
+      exact .same _ _
     exact ⟨k, fun {σ _ _} h h' => gen (σ := σ) k h h'⟩
 
 /-- **The value of a term at a type is unique.** -/
@@ -466,7 +484,7 @@ theorem sc_mkApps {I : Nat → Prop} {k : Nat} : ∀ {as : List Expr} {f : Expr}
 /-! ## Denotation and substitution -/
 
 section Subst
-variable {M} {C : Nat → List Nat → Pt M} {ℓ : Nat → Nat} {ρ : Nat → Pt M}
+variable {M} {C : Vals M} {ℓ : Nat → Nat} {ρ : Nat → Pt M}
 
 /-- A denotation goes through a map of the environments of its variables, given one of its parts. -/
 theorem Esc.imp {S S' : M.V → M.V → Prop} {v T : M.V} (h : S v T → S' v T) : Esc M S v T → Esc M S' v T
@@ -474,7 +492,7 @@ theorem Esc.imp {S S' : M.V → M.V → Prop} {v T : M.V} (h : S v T → S' v T)
   | .of a => .of (h a)
 
 /-- A relation between the denotations of `e` and of `e'` that follows from one between those at a type. -/
-abbrev Tr (C : Nat → List Nat → Pt M) (ℓ : Nat → Nat) (ρ ρ' : Nat → Pt M) (σ σ' : List (Pt M)) (e e' : Expr) : Prop :=
+abbrev Tr (C : Vals M) (ℓ : Nat → Nat) (ρ ρ' : Nat → Pt M) (σ σ' : List (Pt M)) (e e' : Expr) : Prop :=
   (∀ v T, Den M C ℓ ρ e σ v T → Den M C ℓ ρ' e' σ' v T) ∧ ∀ P, Ty M C ℓ ρ e σ P → Ty M C ℓ ρ' e' σ' P
 
 variable {ρ' : Nat → Pt M} {σ σ' : List (Pt M)}
@@ -509,6 +527,12 @@ theorem Tr.letE {A A' a a' b b' : Expr} (hA : Tr C ℓ ρ ρ' σ σ' A A') (ha :
       exact ⟨Av, av, hA.2 _ h1, ha.1 _ _ h2, h3, (hb _).1 _ _ h4⟩
   exact ⟨k, fun P ⟨n, h⟩ => ⟨n, k _ _ h⟩⟩
 
+theorem Tr.proj {e e' : Expr} (s i : Nat) (he : Tr C ℓ ρ ρ' σ σ' e e') : Tr C ℓ ρ ρ' σ σ' (.proj s i e) (.proj s i e') := by
+  have k : ∀ v T, Den M C ℓ ρ (.proj s i e) σ v T → Den M C ℓ ρ' (.proj s i e') σ' v T := fun v T => Esc.imp fun h => by
+    obtain ⟨x, h1, h2⟩ := h
+    exact ⟨x, he.1 _ _ h1, h2⟩
+  exact ⟨k, fun P ⟨n, h⟩ => ⟨n, k _ _ h⟩⟩
+
 /-- A leaf whose denotation does not read the variables. -/
 theorem Tr.of_den {e e' : Expr} (hn : ∀ A B, e ≠ .forallE A B)
     (k : ∀ v T, Den M C ℓ ρ e σ v T → Den M C ℓ ρ' e' σ' v T) : Tr C ℓ ρ ρ' σ σ' e e' := by
@@ -525,8 +549,8 @@ theorem Tr.of_den {e e' : Expr} (hn : ∀ A B, e ≠ .forallE A B)
 theorem tr_congr {I : Nat → Prop} (h : ∀ x, I x → ρ x = ρ' x) : ∀ {e : Expr} {k : Nat} (σ : List (Pt M)), Sc I k e →
     Tr C ℓ ρ ρ' σ σ e e
   | .fvar x, _, σ, hx => .of_den (by simp) fun v T => Esc.imp fun a => by rwa [← h x hx]
-  | .bvar _, _, _, _ | .sort _, _, _, _ | .const _ _, _, _, _ | .lit (.natVal _), _, _, _ | .proj _ _ _, _, _, _ =>
-    ⟨fun _ _ h => h, fun _ h => h⟩
+  | .bvar _, _, _, _ | .sort _, _, _, _ | .const _ _, _, _, _ | .lit (.natVal _), _, _, _ => ⟨fun _ _ h => h, fun _ h => h⟩
+  | .proj s i e, _, σ, h' => .proj s i (tr_congr (e := e) h σ h')
   | .app _ _, _, σ, s => .app (tr_congr h σ s.1) (tr_congr h σ s.2)
   | .lam _ _, _, σ, s => .lam (tr_congr h σ s.1) fun p => tr_congr h (p :: σ) s.2
   | .forallE _ _, _, σ, s => .forallE (tr_congr h σ s.1) fun p => tr_congr h (p :: σ) s.2
@@ -535,6 +559,7 @@ theorem tr_congr {I : Nat → Prop} (h : ∀ x, I x → ρ x = ρ' x) : ∀ {e :
 /-- Weakening. -/
 theorem tr_lift (τ σ₂ : List (Pt M)) : ∀ (e : Expr) (σ₁ : List (Pt M)),
     Tr C ℓ ρ ρ (σ₁ ++ σ₂) (σ₁ ++ (τ ++ σ₂)) e (Expr.liftLoose σ₁.length τ.length e)
+  | .proj s i e, σ₁ => .proj s i (tr_lift τ σ₂ e σ₁)
   | .bvar i, σ₁ => by
     refine .of_den (by simp) fun v T => ?_
     simp only [Expr.liftLoose]
@@ -548,7 +573,7 @@ theorem tr_lift (τ σ₂ : List (Pt M)) : ∀ (e : Expr) (σ₁ : List (Pt M)),
       rw [List.getElem?_append_right (by omega)] at a
       rw [List.getElem?_append_right (by omega), List.getElem?_append_right (by omega)]
       rwa [show i + τ.length - σ₁.length - τ.length = i - σ₁.length by omega]
-  | .fvar _, _ | .sort _, _ | .const _ _, _ | .lit (.natVal _), _ | .proj _ _ _, _ =>
+  | .fvar _, _ | .sort _, _ | .const _ _, _ | .lit (.natVal _), _ =>
     ⟨fun _ _ h => h, fun _ h => h⟩
   | .app f a, σ₁ => .app (tr_lift τ σ₂ f σ₁) (tr_lift τ σ₂ a σ₁)
   | .lam A b, σ₁ => .lam (tr_lift τ σ₂ A σ₁) fun p => tr_lift τ σ₂ b (p :: σ₁)
@@ -559,6 +584,7 @@ theorem tr_lift (τ σ₂ : List (Pt M)) : ∀ (e : Expr) (σ₁ : List (Pt M)),
 theorem tr_inst {a : Expr} {av A : M.V} (σ₂ : List (Pt M)) (ha : Den M C ℓ ρ a σ₂ av A) :
     ∀ (e : Expr) (σ₁ : List (Pt M)),
       Tr C ℓ ρ ρ (σ₁ ++ (av, A) :: σ₂) (σ₁ ++ σ₂) e (Expr.instAt σ₁.length a e)
+  | .proj s i e, σ₁ => .proj s i (tr_inst σ₂ ha e σ₁)
   | .bvar i, σ₁ => by
     have k : ∀ v T, Den M C ℓ ρ (.bvar i) (σ₁ ++ (av, A) :: σ₂) v T →
         Den M C ℓ ρ (Expr.instAt σ₁.length a (.bvar i)) (σ₁ ++ σ₂) v T := fun v T h => by
@@ -585,7 +611,7 @@ theorem tr_inst {a : Expr} {av A : M.V} (σ₂ : List (Pt M)) (ha : Den M C ℓ 
           rw [show i - σ₁.length = (i - 1 - σ₁.length) + 1 by omega, List.getElem?_cons_succ] at h
           exact h
     exact ⟨k, fun P ⟨n, h⟩ => den_ty (k _ _ h)⟩
-  | .fvar _, _ | .sort _, _ | .const _ _, _ | .lit (.natVal _), _ | .proj _ _ _, _ =>
+  | .fvar _, _ | .sort _, _ | .const _ _, _ | .lit (.natVal _), _ =>
     ⟨fun _ _ h => h, fun _ h => h⟩
   | .app f b, σ₁ => .app (tr_inst σ₂ ha f σ₁) (tr_inst σ₂ ha b σ₁)
   | .lam B b, σ₁ => .lam (tr_inst σ₂ ha B σ₁) fun p => tr_inst σ₂ ha b (p :: σ₁)
@@ -598,6 +624,7 @@ def upd (ρ : Nat → Pt M) (x : Nat) (p : Pt M) : Nat → Pt M := fun y => if y
 /-- Abstraction: a free variable can be bound. -/
 theorem tr_abs {I : Nat → Prop} (x : Nat) (p : Pt M) : ∀ (e : Expr) (σ : List (Pt M)), Sc I σ.length e →
     Tr C ℓ (upd ρ x p) ρ σ (σ ++ [p]) e (Expr.abstractAt x σ.length e)
+  | .proj s i e, σ, h => .proj s i (tr_abs (I := I) x p e σ h)
   | .bvar i, σ, h => .of_den (by simp) fun v T => Esc.imp fun a => by
     have h : i < σ.length := h
     rwa [List.getElem?_append_left h]
@@ -613,7 +640,7 @@ theorem tr_abs {I : Nat → Prop} (x : Nat) (p : Pt M) : ∀ (e : Expr) (σ : Li
     · rename_i hy
       refine Esc.imp fun a => ?_
       simpa only [upd, hy, ite_false] using a
-  | .sort _, _, _ | .const _ _, _, _ | .lit (.natVal _), _, _ | .proj _ _ _, _, _ =>
+  | .sort _, _, _ | .const _ _, _, _ | .lit (.natVal _), _, _ =>
     ⟨fun _ _ h => h, fun _ h => h⟩
   | .app f a, σ, h => .app (tr_abs x p f σ h.1) (tr_abs x p a σ h.2)
   | .lam A b, σ, h => .lam (tr_abs x p A σ h.1) fun q => tr_abs x p b (q :: σ) h.2
@@ -648,7 +675,8 @@ theorem eval_instParams (ℓ : Nat → Nat) (ps : List Nat) (us : List Level) : 
 /-- Substituting levels in a term is reading its parameters at their values. -/
 theorem sem_instLevels (ps : List Nat) (us : List Level) : ∀ e : Expr,
     sem M C ℓ ρ (e.instLevels ps us) = sem M C (ext ps (us.map (Level.eval ℓ)) ℓ) ρ e
-  | .bvar _ | .fvar _ | .lit (.natVal _) | .proj _ _ _ => rfl
+  | .bvar _ | .fvar _ | .lit (.natVal _) => rfl
+  | .proj s i e => by simp only [Expr.instLevels, sem, sem_instLevels ps us e]
   | .sort u => by simp only [Expr.instLevels, sem, eval_instParams]
   | .const c vs => by
     have : (vs.map (Level.instParams ps us)).map (Level.eval ℓ) =

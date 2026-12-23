@@ -321,13 +321,13 @@ section Typed
 variable {ℓ : Nat → Nat} {ρ : Nat → Pt M}
 
 /-- A product whose fibres are true is the true proposition. -/
-theorem ty_true {A B : Expr} {σ : List (Pt M)} {Av : M.V} (hA : Ty M (val M) ℓ ρ A σ Av)
-    (hB : ∀ x, M.El x Av → Ty M (val M) ℓ ρ B ((x, Av) :: σ) M.tr) : Ty M (val M) ℓ ρ (.forallE A B) σ M.tr := by
+theorem ty_true {C : Vals M} {A B : Expr} {σ : List (Pt M)} {Av : M.V} (hA : Ty M C ℓ ρ A σ Av)
+    (hB : ∀ x, M.El x Av → Ty M C ℓ ρ B ((x, Av) :: σ) M.tr) : Ty M C ℓ ρ (.forallE A B) σ M.tr := by
   have := ty_pi hA hB
   rwa [(M.pi_tr _ _).2 fun _ _ => rfl] at this
 
-theorem ty_eq {e : Expr} {σ : List (Pt M)} {P Q : M.V} (n : Nat) (h : P = Q) (d : Den M (val M) ℓ ρ e σ P (M.U n)) :
-    Ty M (val M) ℓ ρ e σ Q := h ▸ den_ty d
+theorem ty_eq {C : Vals M} {e : Expr} {σ : List (Pt M)} {P Q : M.V} (n : Nat) (h : P = Q) (d : Den M C ℓ ρ e σ P (M.U n)) :
+    Ty M C ℓ ρ e σ Q := h ▸ den_ty d
 
 theorem ty_exIntro : Ty M (val M) ℓ ρ (.forallE (.sort (.param 0)) (.forallE (.forallE (.bvar 0) propS) (.forallE (.bvar 1)
     (.forallE (.bvar 1 ⬝ .bvar 0) (.const 30 [.param 0] ⬝ .bvar 3 ⬝ .bvar 2))))) [] M.tr := by
@@ -467,7 +467,11 @@ noncomputable def fixtureModel (M : SetModel.{w} N) : EnvModel M E where
       match cargs, hc with
       | [_, _], _ => exact eq_rule l1 l0 α a m h b _ y S d
     · simp [falseRecInfo] at hk
-  noProj := no_projections
+  proj := fun s us ps e i F _ _ _ _ h => by rw [no_projections] at h; cases h
+  projStruct := by
+    rintro s info k i cus cargs f ℓ ρ v T _ _ (⟨rfl, rfl⟩ | ⟨x, _, hx, _⟩)
+    · exact den_esc _ _
+    · exact absurd hx (M.el_fa x)
   lits := by
     intro nat z sc h
     rw [E_entries.2] at h

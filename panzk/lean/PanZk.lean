@@ -274,6 +274,16 @@ import PanZk.ZkLean.LeanProver
 import PanZk.ZkLean.UpgradeFloor
 import PanZk.ZkLean.VkRefinement
 import PanZk.ZkLean.VaultFloor
+import PanZk.ZkLean.KernelReps
+import PanZk.ZkLean.VaultFloorEnv
+import PanZk.ZkLean.VaultFloorValues
+import PanZk.ZkLean.VaultFloorRecs
+import PanZk.ZkLean.VaultFloorLists
+import PanZk.ZkLean.VaultFloorCases
+import PanZk.ZkLean.VaultFloorLogic
+import PanZk.ZkLean.VaultFloorDefs
+import PanZk.ZkLean.VaultFloorModel
+import PanZk.ZkLean.VaultFloorConsistency
 import PanZk.ZkLean.SemVmBook
 import PanZk.Authmesh.CapFoldSlabEmit
 import PanZk.Authmesh.Decision

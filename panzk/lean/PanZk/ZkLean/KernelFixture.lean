@@ -88,7 +88,7 @@ theorem find_entries {c : Nat} {ci : ConstInfo} (h : E.find? c = some ci) : ci �
 /-! ## Building denotations -/
 
 section Build
-variable {M : SetModel.{w} N} {C : Nat → List Nat → Pt M} {ℓ : Nat → Nat} {ρ : Nat → Pt M} {σ : List (Pt M)}
+variable {M : SetModel.{w} N} {C : Vals M} {ℓ : Nat → Nat} {ρ : Nat → Pt M} {σ : List (Pt M)}
 
 theorem ty_pi {A B : Expr} {Av : M.V} {Bv : M.V → M.V} (hA : Ty M C ℓ ρ A σ Av)
     (hB : ∀ x, M.El x Av → Ty M C ℓ ρ B ((x, Av) :: σ) (Bv x)) : Ty M C ℓ ρ (.forallE A B) σ (M.pi Av Bv) :=
@@ -122,7 +122,7 @@ theorem den_redex {f a : Expr} {A av : M.V} {F B : M.V → M.V} (hf : Den M C �
 /-! ## Reading spines back -/
 
 /-- `f` denotes only at the true proposition, or as `F x : T x` for some `x` with `R x`. -/
-def Reads (C : Nat → List Nat → Pt M) (ℓ : Nat → Nat) (ρ : Nat → Pt M) (σ : List (Pt M)) (f : Expr) {X : Type w}
+def Reads (C : Vals M) (ℓ : Nat → Nat) (ρ : Nat → Pt M) (σ : List (Pt M)) (f : Expr) {X : Type w}
     (R : X → Prop) (F T : X → M.V) : Prop :=
   ∀ y S, Den M C ℓ ρ f σ y S → S = M.tr ∨ ∃ x, R x ∧ y = F x ∧ S = T x
 
@@ -182,7 +182,7 @@ noncomputable abbrev stepT (m : M.V) : M.V := M.pi M.nat fun n => M.pi (M.app m 
 noncomputable abbrev eqMotT (u α a : M.V) : M.V := M.pi α fun b => M.pi (eqv M a b) fun _ => u
 
 /-- Value and type of each constant of `E`. The constants whose type is a true proposition are proofs. -/
-noncomputable def val (c : Nat) (ns : List Nat) : Pt M :=
+noncomputable def constVal (c : Nat) (ns : List Nat) : Pt M :=
   match c with
   | 1 => (M.nat, M.U 1)
   | 2 => (M.num 0, M.nat)
@@ -203,6 +203,9 @@ noncomputable def val (c : Nat) (ns : List Nat) : Pt M :=
   | 40 => (M.tr, M.U 0)
   | 50 => (M.lam (M.U 1) fun X => M.pi X fun _ => M.fa, M.pi (M.U 1) fun _ => M.U 0)
   | _ => (M.pt, M.tr)
+
+/-- No structure of `E` has projections. -/
+noncomputable def val : Vals M := { const := constVal M }
 
 variable {M}
 

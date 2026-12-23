@@ -27,7 +27,8 @@ and not a theorem of this file, and `consistent_of_tower` keeps what is missing 
 closed expression is then a type of `Prop`, `False` included. In `Teeth.E` the untyped relation joins `0` and `1`
 (`raw_zero_one`), which no derivation below three universes does (`zero_ne_one`).
 
-Not covered: other inductive types, in particular those of `VkRefinement` and `VaultFloor`, and structures with projections.
+`E` has no structure with projections. The environment of `VaultFloor`, which has, is in `PanZk.ZkLean.VaultFloorConsistency`; other inductive
+types, in particular the programs of `VkRefinement`, are not covered.
 -/
 
 namespace PanZk.ZkLean.KernelConsistency

@@ -30,7 +30,7 @@ variable {N : Nat}
 
 /-- Values for the constants of `env`: `C c ns` is the value and the type of `c` at the level values `ns`. -/
 structure EnvModel (M : SetModel.{w} N) (env : Env) where
-  C : Nat → List Nat → Pt M
+  C : Vals M
   closed : ∀ c ci, env.find? c = some ci → Sc (fun _ => False) 0 ci.type
   typed : ∀ c ci ns ℓ ρ, env.find? c = some ci → ns.length = ci.lparams.length →
     Ty M C (ext ci.lparams ns ℓ) ρ ci.type [] (C c ns).2 ∧ M.El (C c ns).1 (C c ns).2
@@ -46,8 +46,12 @@ structure EnvModel (M : SetModel.{w} N) (env : Env) where
     Den M C ℓ ρ (Expr.mkApps (.const r us) (pre ++ [Expr.mkApps (.const k cus) cargs])) [] v T →
     Den M C ℓ ρ (Expr.mkApps (rule.rhs.instLevels lps us)
       (pre.take (ri.nparams + ri.nmotives + ri.nminors) ++ cargs.drop ri.nparams)) [] v T
-  /-- Structures with projections are not modelled: the environments here have none. -/
-  noProj : ∀ s us params e i, projType env s us params e i = none
+  /-- What a projection's type says of it, of every term with the value of `e`. -/
+  proj : ∀ s us params e i F ℓ ρ x S, projType env s us params e i = some F → Ty M C ℓ ρ (Expr.mkApps (.const s us) params) [] S →
+    Den M C ℓ ρ e [] x S → M.El x S → ∃ v T, Ty M C ℓ ρ F [] T ∧ M.El v T ∧ ∀ e', Den M C ℓ ρ e' [] x S → Den M C ℓ ρ (.proj s i e') [] v T
+  /-- A projection of a constructor is its argument. -/
+  projStruct : ∀ s info k i cus (cargs : List Expr) f ℓ ρ v T, env.structInfo? s = some (info, k) → cargs[info.nparams + i]? = some f →
+    Den M C ℓ ρ (.proj s i (Expr.mkApps (.const k cus) cargs)) [] v T → Den M C ℓ ρ f [] v T
   lits : ∀ nat z sc, env.natIds = some (nat, z, sc) → C nat [] = (M.nat, M.U 1) ∧ C z [] = (M.num 0, M.nat) ∧
     ∃ s, C sc [] = (s, M.pi M.nat fun _ => M.nat) ∧ M.El s (M.pi M.nat fun _ => M.nat) ∧
       ∀ n, M.app s (M.num n) = M.num (n + 1)
@@ -67,7 +71,7 @@ def CtxOk : LCtx → Prop
   | d :: Γ => CtxOk Γ ∧ LCtx.fresh Γ d.id = true ∧ LDecl.Sc (ids Γ) d
 
 section Sat
-variable {M : SetModel.{w} N} (C : Nat → List Nat → Pt M) (ℓ : Nat → Nat) (ρ : Nat → Pt M)
+variable {M : SetModel.{w} N} (C : Vals M) (ℓ : Nat → Nat) (ρ : Nat → Pt M)
 
 /-- `ρ` gives the variable of `d` an element of its type, and that of a `let` the value of its body. -/
 def DeclSat : LDecl → Prop
@@ -103,7 +107,7 @@ theorem CtxOk.sc {Γ : LCtx} (h : CtxOk Γ) : ∀ d ∈ Γ, LDecl.Sc (ids Γ) d 
     · exact up _ (ih h.1 e he)
 
 section Extend
-variable {M : SetModel.{w} N} {C : Nat → List Nat → Pt M} {ℓ : Nat → Nat} {ρ : Nat → Pt M} {Γ : LCtx} {x : Nat}
+variable {M : SetModel.{w} N} {C : Vals M} {ℓ : Nat → Nat} {ρ : Nat → Pt M} {Γ : LCtx} {x : Nat}
 
 theorem tr_upd (hx : Γ.fresh x = true) (p : Pt M) {e : Expr} (he : Sc (ids Γ) 0 e) :
     Tr C ℓ ρ (upd ρ x p) [] [] e e :=
@@ -147,7 +151,7 @@ end Extend
 /-! ## Soundness -/
 
 section Sound
-variable {M : SetModel.{w} N} (C : Nat → List Nat → Pt M)
+variable {M : SetModel.{w} N} (C : Vals M)
 
 /-- `a` and `b` denote one element of what `A` denotes. -/
 def Holds (ℓ : Nat → Nat) (ρ : Nat → Pt M) (a b A : Expr) : Prop :=
@@ -193,6 +197,50 @@ theorem map_eval {us vs : List Level} (ℓ : Nat → Nat) (h : Level.equivList u
     | cons v vs =>
       simp only [Level.equivList, Bool.and_eq_true] at h
       simp [(Level.equiv_iff u v).1 h.1 ℓ, ih h.2]
+
+/-! ### The type of a projection is closed over what it is made of -/
+
+theorem sc_instPis {I : Nat → Prop} : ∀ {ps : List Expr} {t t' : Expr}, instPis ps t = some t' → Sc I 0 t → (∀ p ∈ ps, Sc I 0 p) → Sc I 0 t'
+  | [], _, _, h, ht, _ => by simp only [instPis, Option.some.injEq] at h; exact h ▸ ht
+  | p :: ps, .forallE _ b, _, h, ht, hp => by
+    simp only [instPis] at h
+    exact sc_instPis h (Sc.inst (hp p (by simp)) ht.2) fun q hq => hp q (by simp [hq])
+  | _ :: _, .bvar _, _, h, _, _ | _ :: _, .fvar _, _, h, _, _ | _ :: _, .sort _, _, h, _, _ | _ :: _, .const _ _, _, h, _, _
+  | _ :: _, .app _ _, _, h, _, _ | _ :: _, .lam _ _, _, h, _, _ | _ :: _, .letE _ _ _, _, h, _, _ | _ :: _, .lit _, _, h, _, _
+  | _ :: _, .proj _ _ _, _, h, _, _ => by simp [instPis] at h
+
+theorem sc_projWalk {I : Nat → Prop} {s : Nat} {e : Expr} {p : Bool} {fs : List Bool} (he : Sc I 0 e) : ∀ {i j : Nat} {t F : Expr},
+    projWalk s e p fs i j t = some F → Sc I 0 t → Sc I 0 F := by
+  intro i
+  induction i with
+  | zero =>
+    intro j t F h ht
+    cases t <;> simp only [projWalk, reduceCtorEq] at h
+    split at h
+    · contradiction
+    · simp only [Option.some.injEq] at h; exact h ▸ ht.1
+  | succ i ih =>
+    intro j t F h ht
+    cases t <;> simp only [projWalk, reduceCtorEq] at h
+    split at h
+    · contradiction
+    · exact ih h (Sc.inst (v := .proj s j e) he ht.2)
+
+theorem sc_projType {I : Nat → Prop} {env : Env} {s i : Nat} {us : List Level} {ps : List Expr} {e F : Expr}
+    (closed : ∀ c ci, env.find? c = some ci → Sc (fun _ => False) 0 ci.type) (h : projType env s us ps e i = some F) (he : Sc I 0 e)
+    (hp : ∀ p ∈ ps, Sc I 0 p) : Sc I 0 F := by
+  unfold projType at h
+  split at h
+  · split at h
+    · rename_i ci hk
+      split at h
+      · split at h
+        · rename_i t ht
+          exact sc_projWalk he h (sc_instPis ht ((sc_instLevels _ _).2 (sc_false (closed _ _ hk))) hp)
+        · contradiction
+      · contradiction
+    · contradiction
+  · contradiction
 
 end Sound
 
@@ -312,7 +360,13 @@ theorem eqIn_sound {M : SetModel.{w} N} {env : Env} (E : EnvModel M env) {S : Le
     refine fun _ => ⟨⟨trivial, trivial, trivial⟩, fun ρ _ => ?_⟩
     have c := (E.lits _ _ _ h).1
     exact ⟨M.nat, M.num _, ⟨1, .of ⟨c, M.nat_U⟩⟩, .of ⟨rfl, rfl⟩, .of ⟨rfl, rfl⟩, (M.el_nat _).2 ⟨_, rfl⟩⟩
-  | proj _ h _ => simp [E.noProj] at h
+  | @proj Γ s i e e' us params F _ hF ih =>
+    intro ok
+    obtain ⟨⟨s1, s2, s3⟩, h⟩ := ih ok
+    refine ⟨⟨s1, s2, sc_projType E.closed hF s1 (sc_mkApps.1 s3).2⟩, fun ρ sat => ?_⟩
+    obtain ⟨S, x, h1, h2, h3, h4⟩ := h ρ sat
+    obtain ⟨v, T, g1, g2, g3⟩ := E.proj s us params e i F ℓ ρ x S hF h1 h2 h4
+    exact ⟨T, v, g1, g3 e h2, g3 e' h3, g2⟩
   | beta _ _ i1 i2 =>
     intro ok
     obtain ⟨⟨s1, _, s3⟩, h⟩ := i1 ok
@@ -389,10 +443,7 @@ theorem eqIn_sound {M : SetModel.{w} N} {env : Env} (E : EnvModel M env) {S : Le
     obtain ⟨⟨s1, _, s3⟩, h⟩ := ih ok
     refine ⟨⟨s1, (sc_mkApps.1 s1).2 f (List.mem_of_getElem? hf), s3⟩, fun ρ sat => ?_⟩
     obtain ⟨T, w, h1, h2, _, h4⟩ := h ρ sat
-    refine ⟨T, w, h1, h2, ?_, h4⟩
-    cases h2 with
-    | esc e e' => subst e e'; exact den_esc _ _
-    | of h2 => exact h2.elim
+    exact ⟨T, w, h1, h2, E.projStruct s info k i cus cargs f ℓ ρ w T hs hf h2, h4⟩
   | @natLitSucc Γ n nat z sc A hn _ ih =>
     intro ok
     obtain ⟨⟨s1, _, s3⟩, h⟩ := ih ok

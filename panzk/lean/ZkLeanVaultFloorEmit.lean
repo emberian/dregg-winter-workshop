@@ -1,5 +1,5 @@
 import PanZk.ZkLean.LeanExport
-import PanZk.ZkLean.VaultFloor
+import PanZk.ZkLean.VaultFloorEnv
 
 /-! `zklean-vaultfloor-emit [--check] OUTDIR`: export the treasury floor's statements
 (`PanZk.ZkLean.VaultFloor`) through ZkLean. For each statement its witness tables (`ZLWIT` v1) and public
@@ -12,6 +12,10 @@ words (`ZLPUB` v1), for each interface its public prefix (`ZLFACE` v1) and the i
 * `zklean_vaultfloor_dead_weak.*`: `WeakVaultAdmits` of the circuit nobody satisfies, for the floor of 20 units,
   over the interface without liveness;
 * `zklean_vaultfloor{,_weak}.{zlface,zlnames}`.
+
+The interface of `VaultAdmits` is the environment `VaultFloorEnv.env`, about which `PanZk.ZkLean.VaultFloorConsistency` proves that a
+derivation of the statement makes it true, and each goal over it is `VaultFloorEnv.goalE` of the claim: both are compared before anything
+is written.
 
 A unit is 1,000 lamports. Every constant of the two namespaces `Proofs` is private. Before anything is written
 each statement is checked with `statementOk`, all statements over one interface must share its prefix and its
@@ -40,7 +44,7 @@ def payments : Nat := 4
 def fuel : Nat := 6000
 
 def iface (former : Name) : List Name :=
-  [``Eq, ``rfl, ``congrArg, ``And, ``Or, ``Exists, ``True, ``Nat, ``Option] ++ [former]
+  [``Eq, ``rfl, ``congrArg, ``And, ``Exists, ``True, ``Nat] ++ [former]
 
 /-- Every definition and theorem of the two namespaces `Proofs`. -/
 def privNames (lenv : Environment) : List Name :=
@@ -61,6 +65,35 @@ def idOf (x : Exported) (n : Name) : IO Nat :=
   match x.order.find? (·.1 == n) with
   | some (_, i) => pure i
   | none => throw (IO.userError s!"{n} is not declared")
+
+/-- A numeral of the claim. -/
+partial def natOf : Lean.Expr → Option Nat
+  | .const ``Nat.zero _ => some 0
+  | .app (.const ``Nat.succ _) n => (natOf n).map (· + 1)
+  | _ => none
+
+open PanZk.ZkLean.VkRefinement (Wire Gate Gates CircuitDesc) in
+/-- The claim that a closed constructor term is. -/
+partial def claimOf (e : Lean.Expr) : Option PanZk.ZkLean.VaultFloor.Claim :=
+  let wire := fun (e : Lean.Expr) => match e.getAppFn, e.getAppArgs with
+    | .const ``Wire.inp _, #[] => some Wire.inp
+    | .const ``Wire.out _, #[] => some Wire.out
+    | .const ``Wire.wit _, #[n] => (natOf n).map Wire.wit
+    | .const ``Wire.lit _, #[n] => (natOf n).map Wire.lit
+    | _, _ => none
+  let gate := fun (e : Lean.Expr) => match e.getAppFn, e.getAppArgs with
+    | .const ``Gate.mul _, #[a, b, c] => return Gate.mul (← wire a) (← wire b) (← wire c)
+    | .const ``Gate.add _, #[a, b, c] => return Gate.add (← wire a) (← wire b) (← wire c)
+    | _, _ => none
+  let rec gates := fun (e : Lean.Expr) => match e.getAppFn, e.getAppArgs with
+    | .const ``Gates.nil _, #[] => some Gates.nil
+    | .const ``Gates.cons _, #[g, gs] => return Gates.cons (← gate g) (← gates gs)
+    | _, _ => none
+  match e.getAppArgs with
+  | #[f, vk] => match f.getAppArgs, vk.getAppArgs with
+    | #[u, c], #[rows, gs] => return .mk (.mk (← natOf u) (← natOf c)) (.mk (← natOf rows) (← gates gs))
+    | _, _ => none
+  | _ => none
 
 def put (check : Bool) (path : String) (bytes : ByteArray) : IO Unit := do
   if check then
@@ -125,6 +158,9 @@ def run (args : List String) : IO UInt32 := do
       [("fixed", strong, fixed), ("split", strong, split), ("over", strong, over), ("dead_weak", weak, dead)] do
     unless only.all (· == stem) do continue
     let x ← ok s!"export {stem}" (exportTerm lenv (iface former) priv goal pf fuel)
+    if former == strong then
+      unless x.env == PanZk.ZkLean.VaultFloorEnv.env do throw (IO.userError s!"{stem}: the interface is not VaultFloorEnv.env")
+      unless (claimOf goal.appArg!).map PanZk.ZkLean.VaultFloorEnv.goalE == some x.goal do throw (IO.userError s!"{stem}: the goal is not VaultFloorEnv.goalE of its claim")
     let f ← ok stem (proveFlat x.env fuel x.goal x.proof x.pubSpecs)
     unless statementOk f.shape x.env f.pubWords do throw (IO.userError s!"{stem}: statementOk refuses")
     IO.println s!"{stem}: {x.order.size} declared constants, {x.slots.length} private; rows L {f.L.size} E {f.E.size} F {f.F.size} (live facts {f.liveFacts}); pubIo {f.pubIo.size} words"
