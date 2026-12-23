@@ -296,10 +296,26 @@ impl MonotonicSeal for InMemoryMonotonicSeal {
 ///  policy_version(8) || snapshot_digest(32) || mac(32)`.
 /// Opening or reading replays the entire log, verifying every keyed BLAKE3 MAC and strict
 /// monotonic progression per vault, failing closed on corruption, truncation, or regression.
+/// Advancing appends one record to the state last verified, and replays the log first only when the
+/// file is not the length this holder of the lock left it.
 pub struct AppendOnlyFileSeal {
     path: PathBuf,
     mac_key: SecretBytes,
-    file: Mutex<File>,
+    log: Mutex<SealLog>,
+}
+
+/// The open log and what its first `len` bytes say.
+struct SealLog {
+    file: File,
+    latest: BTreeMap<[u8; 32], StateSeal>,
+    len: u64,
+}
+
+impl SealLog {
+    fn replay(&mut self, mac_key: &SecretBytes) -> Result<(), SolanaVaultError> {
+        (self.latest, self.len) = replay_seal_file(&mut self.file, mac_key)?;
+        Ok(())
+    }
 }
 
 impl fmt::Debug for AppendOnlyFileSeal {
@@ -313,9 +329,9 @@ impl fmt::Debug for AppendOnlyFileSeal {
 
 impl Drop for AppendOnlyFileSeal {
     fn drop(&mut self) {
-        let file = self.file.get_mut().unwrap_or_else(|e| e.into_inner());
+        let log = self.log.get_mut().unwrap_or_else(|e| e.into_inner());
         while let Err(rustix::io::Errno::INTR) =
-            rustix::fs::flock(&*file, rustix::fs::FlockOperation::Unlock)
+            rustix::fs::flock(&log.file, rustix::fs::FlockOperation::Unlock)
         {}
     }
 }
@@ -367,13 +383,13 @@ impl AppendOnlyFileSeal {
 
         // Replay and verify the entire log on open so any corruption/truncation/regression
         // fails closed immediately.
-        let _ = replay_seal_file(&mut file, &mac_key)?;
+        let (latest, len) = replay_seal_file(&mut file, &mac_key)?;
         sync_parent(&path).map_err(|e| SolanaVaultError::MonotonicSealFailed(e.to_string()))?;
 
         Ok(Self {
             path,
             mac_key,
-            file: Mutex::new(file),
+            log: Mutex::new(SealLog { file, latest, len }),
         })
     }
 
@@ -384,26 +400,28 @@ impl AppendOnlyFileSeal {
 
 impl MonotonicSeal for AppendOnlyFileSeal {
     fn read_seal(&self, vault_id: &[u8; 32]) -> Result<Option<StateSeal>, SolanaVaultError> {
-        let mut file = self.file.lock().unwrap_or_else(|e| e.into_inner());
-        let latest = replay_seal_file(&mut file, &self.mac_key)?;
-        Ok(latest.get(vault_id).copied())
+        let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
+        log.replay(&self.mac_key)?;
+        Ok(log.latest.get(vault_id).copied())
     }
 
     fn advance_seal(&self, vault_id: &[u8; 32], seal: StateSeal) -> Result<(), SolanaVaultError> {
-        let mut file = self.file.lock().unwrap_or_else(|e| e.into_inner());
-        let latest = replay_seal_file(&mut file, &self.mac_key)?;
-        if let Some(prev) = latest.get(vault_id) {
+        let io = |e: std::io::Error| SolanaVaultError::MonotonicSealFailed(e.to_string());
+        let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
+        if log.file.metadata().map_err(io)?.len() != log.len {
+            log.replay(&self.mac_key)?;
+        }
+        if let Some(prev) = log.latest.get(vault_id) {
             if !validate_seal_transition(prev, &seal)? {
                 return Ok(());
             }
         }
         let record = encode_seal_record(vault_id, &seal, &self.mac_key);
-        file.write_all(&record)
-            .map_err(|e| SolanaVaultError::MonotonicSealFailed(e.to_string()))?;
-        file.sync_data()
-            .map_err(|e| SolanaVaultError::MonotonicSealFailed(e.to_string()))?;
-        sync_parent(&self.path)
-            .map_err(|e| SolanaVaultError::MonotonicSealFailed(e.to_string()))?;
+        log.file.write_all(&record).map_err(io)?;
+        log.file.sync_data().map_err(io)?;
+        sync_parent(&self.path).map_err(io)?;
+        log.latest.insert(*vault_id, seal);
+        log.len += SEAL_RECORD_LEN as u64;
         Ok(())
     }
 }
@@ -432,7 +450,7 @@ fn encode_seal_record(
 fn replay_seal_file(
     file: &mut File,
     mac_key: &SecretBytes,
-) -> Result<BTreeMap<[u8; 32], StateSeal>, SolanaVaultError> {
+) -> Result<(BTreeMap<[u8; 32], StateSeal>, u64), SolanaVaultError> {
     let mut key_arr = [0u8; 32];
     key_arr.copy_from_slice(mac_key.expose());
     let res = replay_seal_file_with_key(file, &key_arr);
@@ -443,7 +461,7 @@ fn replay_seal_file(
 fn replay_seal_file_with_key(
     file: &mut File,
     mac_key: &[u8; 32],
-) -> Result<BTreeMap<[u8; 32], StateSeal>, SolanaVaultError> {
+) -> Result<(BTreeMap<[u8; 32], StateSeal>, u64), SolanaVaultError> {
     file.seek(SeekFrom::Start(0))
         .map_err(|e| SolanaVaultError::MonotonicSealFailed(e.to_string()))?;
     let mut buf = Vec::new();
@@ -493,7 +511,46 @@ fn replay_seal_file_with_key(
         }
         latest.insert(vault_id, seal);
     }
-    Ok(latest)
+    Ok((latest, buf.len() as u64))
+}
+
+#[cfg(test)]
+mod seal_log_tests {
+    use super::*;
+
+    fn seal(generation: u64) -> StateSeal {
+        StateSeal {
+            generation,
+            last_nonce: generation,
+            last_slot: generation,
+            policy_version: 1,
+            snapshot_digest: [generation as u8; 32],
+        }
+    }
+
+    /// Records appended without a replay read back, also after reopening, and a log that changed
+    /// length under its holder is replayed before the next record.
+    #[test]
+    fn advances_append_to_the_verified_log_and_notice_a_changed_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.seal");
+        let vault = [7u8; 32];
+        let log = AppendOnlyFileSeal::open(&path, &[1; 32]).unwrap();
+        for g in 1..=5 {
+            log.advance_seal(&vault, seal(g)).unwrap();
+        }
+        log.advance_seal(&vault, seal(5)).unwrap();
+        assert!(log.advance_seal(&vault, seal(4)).is_err());
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 5 * SEAL_RECORD_LEN as u64);
+        assert_eq!(log.read_seal(&vault).unwrap(), Some(seal(5)));
+        drop(log);
+
+        let log = AppendOnlyFileSeal::open(&path, &[1; 32]).unwrap();
+        assert_eq!(log.read_seal(&vault).unwrap(), Some(seal(5)));
+        let mut other = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        other.write_all(&[0u8; SEAL_RECORD_LEN]).unwrap();
+        assert!(log.advance_seal(&vault, seal(6)).is_err());
+    }
 }
 
 fn sidecar_seal_path(state_path: &Path) -> PathBuf {

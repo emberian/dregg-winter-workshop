@@ -72,8 +72,9 @@ pub use dregg_belt::{BELT_LATCH_IDLE_BYTES, BELT_LATCH_LATCHED_BYTES};
 pub const MAX_PASSKEYS: usize = 256;
 /// Most anonymous Merkle pools one broker pins.
 pub const MAX_ANON_POOLS: usize = 64;
-/// Most recent roots stored per pinned anonymous pool.
-pub const MAX_ANON_POOL_ROOTS: usize = 128;
+/// Most roots stored per pinned anonymous pool: both root rings of a full `DRGPOOL2` account.
+pub const MAX_ANON_POOL_ROOTS: usize =
+    keygate_solana_policy::passkey::DRGPOOL2_MAX_VALID_ROOTS;
 const KEY_ROOT_CONTEXT: &str = "keygate 2026-12 channel signer root v1";
 const MAX_CHANNEL_FILE_BYTES: u64 = 64 << 10;
 /// Most channels one broker holds.
@@ -670,7 +671,7 @@ fn validate_anon_pool_policy(policy: &AnonPoolPolicy) -> Result<(), ChannelVault
         return Err(bad("expected_depth out of range"));
     }
     if policy.valid_pool_roots.is_empty() || policy.valid_pool_roots.len() > MAX_ANON_POOL_ROOTS {
-        return Err(bad("valid_pool_roots must contain 1..=128 roots"));
+        return Err(bad("valid_pool_roots must contain 1..=288 roots"));
     }
     if policy.origin.is_empty() || policy.origin.len() > 256 {
         return Err(bad("origin must be 1..=256 bytes"));
@@ -1590,7 +1591,7 @@ impl ChannelVault {
     ) -> Result<(), ChannelVaultError> {
         if valid_pool_roots.is_empty() || valid_pool_roots.len() > MAX_ANON_POOL_ROOTS {
             return Err(ChannelVaultError::InvalidAnonPoolPolicy(
-                "valid_pool_roots must contain 1..=128 roots",
+                "valid_pool_roots must contain 1..=288 roots",
             ));
         }
         let _admin = self.admin.lock().unwrap_or_else(|p| p.into_inner());
@@ -2316,6 +2317,50 @@ impl ChannelVault {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    /// The roots a full `DRGPOOL2` account mirrors fit in a pin, in an update and in the state file.
+    #[test]
+    fn a_pool_with_both_root_rings_full_is_pinned_updated_and_reopened() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let master = MasterKey::from_bytes([0x42; 32]);
+        let uid = crate::harden::effective_uid();
+        let open = || ChannelVault::open(&state, &master, uid, &BTreeMap::new(), None, Vec::new(), Vec::new()).unwrap();
+        let roots = |tag: u8| -> Vec<[u8; 32]> {
+            (0..MAX_ANON_POOL_ROOTS as u16)
+                .map(|i| {
+                    let mut root = [tag; 32];
+                    root[..2].copy_from_slice(&i.to_le_bytes());
+                    root
+                })
+                .collect()
+        };
+        let audit = AuditLog::open(&state.join("audit.log")).unwrap();
+        let policy = AnonPoolPolicy {
+            pool_id: [7; 32],
+            valid_pool_roots: roots(1),
+            expected_depth: 20,
+            rp_id_hash: [9; 32],
+            origin: "https://wallet.example".into(),
+            ceilings: PasskeyCeilings {
+                deposit_cap: 1,
+                max_fee_per_prompt: 1,
+                max_window_secs: 1,
+                window_fee_cap: 1,
+            },
+        };
+        let vault = open();
+        vault.pin_anon_pool(policy.clone(), &audit, None).unwrap();
+        vault.update_anon_pool_roots([7; 32], roots(2), &audit, None).unwrap();
+        let mut over = roots(3);
+        over.push([4; 32]);
+        assert!(vault.update_anon_pool_roots([7; 32], over, &audit, None).is_err());
+        drop(vault);
+        let reread = open();
+        assert_eq!(reread.anon_pool_map()[&[7; 32]].valid_pool_roots, roots(2));
+    }
 
     #[test]
     fn pool_nullifier_log_hash_chain_scales_recovers_torn_tail_and_blocks_truncation_deletion() {
