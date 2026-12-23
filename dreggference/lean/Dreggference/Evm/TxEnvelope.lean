@@ -853,7 +853,7 @@ naming `d`: the top level runs `⟨0, dcontext, dentry⟩` and settles it with `
 Who discharges the hypotheses: as in `run_eq`; `hdel` is a read of `t`'s code. -/
 theorem topRuns_del {block : BlockContext} {state : State} {bout : BlockOutput}
     {tx : Jaune.Transaction} {index : Nat} {a : Transaction.Admitted} {t d : Address}
-    (hsg : block.rules.stateGas = none) (hto : tx.type.to? = some t) (hauth : tx.authorizationList = [])
+    (hsg : block.rules.stateGas = none) (hauth : tx.authorizationList = [])
     (hdel : block.rules.delegatedCodeAddress (state.getCode t) = some d)
     (hadm : Transaction.admit block state bout tx index = .ok a) :
     TopRuns (prepared block state a tx t) (dframe block state a tx t d)

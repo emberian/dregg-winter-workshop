@@ -76,7 +76,7 @@ theorem kernels_valid (hl : ctx.calldata.length < 2 ^ 256) : ∀ n, Valid (slabF
       refine ⟨hi, ?_⟩
       unfold kernels at h
       split at h <;> first | cases h | (injection h with h; subst h)
-      · exact ⟨fExtMul, (kernel_at (by decide)).trans rfl, fun μ _ => by rw [mul_eq slotWord]; exact snd (mulS slotWord) (fun hμ => mul_wp _ _ _ _ hμ)⟩
+      · exact ⟨fExtMul, (kernel_at (by decide)).trans rfl, fun μ _ => by rw [mul_eq slotWord]; exact snd (mulS slotWord) (fun _ => mul_wp _ _ _ _)⟩
       · exact ⟨fMleU64, (kernel_at (by decide)).trans rfl, fun μ p => by rw [mle_eq]; exact snd (mleS) (fun _ => mle_wp p)⟩
       · exact ⟨fEqFill, (kernel_at (by decide)).trans rfl, fun μ p => by rw [eqFill_eq]; exact snd (eqFillS) (fun _ => eqFill_wp rfl p)⟩
       · exact ⟨fEqEval, (kernel_at (by decide)).trans rfl, fun μ p => by rw [eqEval_eq]; exact snd (eqEvalS) (fun _ => eqEval_wp rfl p)⟩

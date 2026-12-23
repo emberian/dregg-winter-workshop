@@ -110,7 +110,7 @@ theorem dense_not_dummy {p r j : Nat} (hp : p < 22) (hr : r < roundsOf p) (hj : 
   obtain ⟨k, hk, e⟩ := List.mem_map.1 h
   have hk := List.mem_range.1 hk
   have := lane_inj (p := 22 + k / 600) (r := k % 24) (j := k / 24 % 25) (by omega)
-    (by rw [roundsOf_dummy _ (by omega)]; omega) (by omega) (by omega) hr hj e
+    (by rw [roundsOf_dummy _]; omega) (by omega) (by omega) hr hj e
   omega
 
 theorem exitCells_placed (k : Nat → BitVec 64) : Placed exitCells (rowAt k) regularGate where
@@ -151,11 +151,11 @@ theorem exitCells_placed (k : Nat → BitVec 64) : Placed exitCells (rowAt k) re
           rw [← he]
           have hq : y.1 - 22 < 2 := by omega
           have hr' : y.2 < 24 := by
-            have := roundsOf_dummy (y.1 - 22) hq
+            have := roundsOf_dummy (y.1 - 22)
             rw [show 22 + (y.1 - 22) = y.1 by omega] at this
             omega
           refine List.mem_map.2 ⟨y.2 + 24 * (j + 25 * (y.1 - 22)), List.mem_range.2 (by omega), ?_⟩
-          rw [dummyGate_split _ _ _ hq hj hr', show 22 + (y.1 - 22) = y.1 by omega]
+          rw [dummyGate_split _ _ _ hj hr', show 22 + (y.1 - 22) = y.1 by omega]
       · obtain ⟨r, -, rfl⟩ := List.mem_map.1 hm
         have := h.1
         simp only at he

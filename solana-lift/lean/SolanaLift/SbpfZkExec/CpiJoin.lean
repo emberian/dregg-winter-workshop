@@ -74,7 +74,7 @@ theorem invoking_refines {env : ExecEnv} {free : Nat} {elf : ByteArray} {rc : Ru
     rw [e]
     rfl
   have height : c'.stackHeight = t.stackHeight := hheight
-  refine bpfExecute_of_tape _ env rc r.serialized r.input r.regions r.small r.noVas cu r.cu_lt r.heap r.heapMax
+  refine bpfExecute_of_tape _ env rc r.serialized r.input r.regions r.small r.noVas cu r.heap r.heapMax
     r.between r.cfgRel prog r.budget hj hmem hpc (caller_sysRel (c := c') r.between.ok hgaps hframe hsc')
     (height ▸ caller_baseRel (c := c') hcr hal r.noVas env.features _ host) (tape := tape.map fun x => (x.1, x.2.answer)) ?_ hL hjoin
     (by simpa [List.map_map, Function.comp_def] using run)

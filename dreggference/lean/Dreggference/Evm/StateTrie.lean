@@ -378,7 +378,7 @@ theorem nibs_append {a b : List Nat} : Nibs (a ++ b) ↔ Nibs a ∧ Nibs b := by
 theorem nibs_cons {a : Nat} {b : List Nat} : Nibs (a :: b) ↔ a < 16 ∧ Nibs b := by
   simp [Nibs]
 
-theorem shaped_branch2 {m a b : Nat} {x y : Node} (ha : a < 16) (hb : b < 16)
+theorem shaped_branch2 {m a b : Nat} {x y : Node}
     (hx : Shaped m x) (hy : Shaped m y) : Shaped (m + 1) (branch2 a x b y) := by
   refine .branch (by simp [emptyKids_length]) ?_
   intro z hz
@@ -450,7 +450,7 @@ theorem put_get {n : Nat} {t : Node} (ht : Shaped n t) :
           · simp only [List.length_append, List.length_cons] at hp hk hlen
             refine shaped_wrap (by omega) hpn.1 ?_
             rw [show n - c.length = p'.length + 1 by omega]
-            exact shaped_branch2 hpn.2.1 hkn.2.1 (.leaf rfl hpn.2.2) (.leaf (by omega) hkn.2.2)
+            exact shaped_branch2 (.leaf rfl hpn.2.2) (.leaf (by omega) hkn.2.2)
           · intro q hq
             rw [get_wrap_branch2 c _ _ hab hpn.2.1 hkn.2.1, get_leaf]
             cases hc : c.isPrefixOf q with
@@ -511,7 +511,7 @@ theorem put_get {n : Nat} {t : Node} (ht : Shaped n t) :
         · simp [Node.put, hs]
         · refine shaped_wrap (by omega) hpn.1 ?_
           rw [show n - c.length = (n - c.length - 1) + 1 by omega]
-          refine shaped_branch2 hpn.2.1 hkn.2.1 (shaped_wrap (by omega) hpn.2.2 ?_)
+          refine shaped_branch2 (shaped_wrap (by omega) hpn.2.2 ?_)
             (.leaf (by omega) hkn.2.2)
           rw [show n - c.length - 1 - p'.length = n - (c.length + (p'.length + 1)) by omega]
           exact hch

@@ -257,7 +257,7 @@ theorem projForm_eval (two : ∀ x : R, add x x = zero) (inp : Nat → R) :
         show e.2.2 < 1024
         omega),
       show (P3OrdinaryTape.inp (projAt + key.2)).eval (tableVal exitp inp) = inp (projAt + key.2) from
-        tableVal_input exitp_ok inp (show projAt + key.2 < 63 by unfold projAt; omega),
+        tableVal_input inp (show projAt + key.2 < 63 by unfold projAt; omega),
       List.map_map, ← total_map_mul_right]
     apply total_map_congr
     intro e he

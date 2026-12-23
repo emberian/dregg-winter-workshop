@@ -477,7 +477,7 @@ def mergeVal (x : U256) (D : Bytes) (lo hi : Nat) : U256 :=
 
 theorem word_add {w : Nat → BitVec 64} {v r : List SlabLin} {P R : Nat} {m : Nat}
     (hv : Holds w v (Nat.toU256 (P * 256 ^ m))) (hr : Holds w r (Nat.toU256 R))
-    (hR : R < 256 ^ m) (hlt : P * 256 ^ m + R < 2 ^ 256) :
+    (hlt : P * 256 ^ m + R < 2 ^ 256) :
     SlabSound w (addW v r) (fun s => Holds w s (Nat.toU256 (P * 256 ^ m + R))) := by
   refine (addW_sound w v r (by rw [hv.1, hr.1])).weaken fun s ⟨hl, hs⟩ => ⟨by rw [hl, hv.1], ?_⟩
   have hP : P * 256 ^ m < 2 ^ 256 := by omega
@@ -558,7 +558,7 @@ theorem mergeW_sound (w : Nat → BitVec 64) {old win : List SlabLin} {x : U256}
       exact SlabSound.pure w _ (by simpa using hwin)
     · apply (pieceW_sound w hx hi (32 - hi) 0 (by omega)).step; intro p1 hp1
       rw [Nat.pow_zero, Nat.mul_one, hX1d] at hp1
-      exact word_add hwin hp1 hX1 (by omega)
+      exact word_add hwin hp1 (by omega)
   apply hq.step; intro q hq'
   unfold mergeLo
   split
@@ -569,7 +569,7 @@ theorem mergeW_sound (w : Nat → BitVec 64) {old win : List SlabLin} {x : U256}
     exact SlabSound.pure w _ (by simpa using hq')
   · apply (pieceW_sound w hx 0 lo (32 - lo) (by omega)).step; intro p0 hp0
     rw [hX0d] at hp0
-    exact word_add hp0 hq' hR htot
+    exact word_add hp0 hq' htot
 
 /-! ## The word at an aligned address of a written memory -/
 

@@ -80,7 +80,7 @@ theorem take_drop_eq_sliceD {α : Type} (xs : List α) {a : Nat} (h : a ≤ xs.l
       List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (show a + i < xs.length by omega),
       Option.getD_some]
 
-theorem sliceD_drop_take {α : Type} (xs : List α) (s : Nat) {n a : Nat} (h : a ≤ n) (l : Nat) (d : α) :
+theorem sliceD_drop_take {α : Type} (xs : List α) (s : Nat) {n a : Nat} (l : Nat) (d : α) :
     ((Jaune.List.sliceD xs s n d).drop a).take l = Jaune.List.sliceD xs (s + a) (min l (n - a)) d := by
   rw [sliceD_eq_map, sliceD_eq_map]
   apply List.ext_getElem
@@ -208,7 +208,7 @@ theorem Data.mkMem_bytes (env : Env) (h : Mem) (c : Expr) (o l : Nat) (ws : Data
   · rfl
 
 /-- The bytes `[a, a + l)` of a list given by its byte function. -/
-theorem map_range_drop_take {α : Type} (f : Nat → α) {n a : Nat} (h : a ≤ n) (l : Nat) :
+theorem map_range_drop_take {α : Type} (f : Nat → α) {n a : Nat} (l : Nat) :
     (((List.range n).map f).drop a).take l = (List.range (min l (n - a))).map (fun k => f (a + k)) := by
   apply List.ext_getElem
   · simp
@@ -288,7 +288,7 @@ theorem Data.slice_bytes (env : Env) : (d : Data) → (a l : Nat) →
       · simp only [h, ↓reduceIte]; rw [Data.slice_bytes env ws]
       · simp only [h, ↓reduceIte]
         rw [Data.mkPart_bytes, Data.slice_bytes env ws, List.drop_zero,
-          sliceD_drop_take _ _ (by omega)]
+          sliceD_drop_take _ _]
   | .cd c o n ws, a, l => by
     by_cases hl : l = 0
     · subst hl; simp [Data.slice, Data.bytes]
@@ -300,7 +300,7 @@ theorem Data.slice_bytes (env : Env) : (d : Data) → (a l : Nat) →
       by_cases h : n ≤ a
       · simp only [h, ↓reduceIte]; rw [Data.slice_bytes env ws]
       · simp only [h, ↓reduceIte]
-        rw [Data.mkCd_bytes, Data.slice_bytes env ws, List.drop_zero, sliceD_drop_take _ _ (by omega),
+        rw [Data.mkCd_bytes, Data.slice_bytes env ws, List.drop_zero, sliceD_drop_take _ _,
           Nat.add_assoc]
   | .lit bs ws, a, l => by
     by_cases hl : l = 0
@@ -325,7 +325,7 @@ theorem Data.slice_bytes (env : Env) : (d : Data) → (a l : Nat) →
       by_cases h : n ≤ a
       · simp only [h, ↓reduceIte]; rw [Data.slice_bytes env ws]
       · simp only [h, ↓reduceIte]
-        rw [Data.mkRd_bytes, Data.slice_bytes env ws, List.drop_zero, sliceD_drop_take _ _ (by omega)]
+        rw [Data.mkRd_bytes, Data.slice_bytes env ws, List.drop_zero, sliceD_drop_take _ _]
   | .zeros n ws, a, l => by
     by_cases hl : l = 0
     · subst hl; simp [Data.slice, Data.bytes]
@@ -351,7 +351,7 @@ theorem Data.slice_bytes (env : Env) : (d : Data) → (a l : Nat) →
       by_cases ha : n ≤ a
       · simp only [ha, ↓reduceIte]; rw [Data.slice_bytes env ws]
       · simp only [ha, ↓reduceIte]
-        rw [Data.mkMem_bytes, Data.slice_bytes env ws, List.drop_zero, map_range_drop_take _ (by omega)]
+        rw [Data.mkMem_bytes, Data.slice_bytes env ws, List.drop_zero, map_range_drop_take _]
         congr 1
         apply List.map_congr_left
         intro k _

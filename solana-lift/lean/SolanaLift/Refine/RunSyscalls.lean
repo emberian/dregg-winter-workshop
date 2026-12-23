@@ -186,8 +186,7 @@ theorem bpfExecute_of_path (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : Byt
       out.mem.input.data.size = B'.size ∧
       ∀ i, i < B'.size → out.mem.input.data.get! i = B'.get! i)
     (back : Svm.deserializeParameters (Svm.SerializeCfg.ofFeatures env.features) t instr false
-      sr.preLens B' = (.ok (), t'))
-    (hvas : (Svm.SerializeCfg.ofFeatures env.features).vasAdjust = false) :
+      sr.preLens B' = (.ok (), t')) :
     Svm.bpfExecute invoke env t instr cu ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false =
       ⟨t', cu - Svm.heapCost env.heapSize - N, .ok ()⟩ := by
   refine (bpfExecute_of_runWith invoke env rc (keyRel_memLog (c := .ofProgram rc.prog) rc.progRel.cfgRel rfl env.features invoke)

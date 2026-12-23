@@ -439,16 +439,16 @@ def pair1 (v : Nat) : Nat := (v &&& m64) ||| ((v <<< 64) % 2 ^ 256 &&& (m64 <<< 
 def pair2 (v : Nat) : Nat := ((v >>> 64) &&& m64) ||| (v &&& (m64 <<< 128))
 def pair3 (v : Nat) : Nat := (v >>> 128) ||| ((v &&& m64) <<< 128) % 2 ^ 256
 
+theorem m64_bit (p : Nat) : m64.testBit p = decide (p < 64) := Nat.testBit_two_pow_sub_one ..
+
 section
 variable {a b c : Nat} (ha : a < 2 ^ 64) (hb : b < 2 ^ 64) (hc : c < 2 ^ 64)
 include ha hb hc
 
-theorem m64_bit (p : Nat) : m64.testBit p = decide (p < 64) := Nat.testBit_two_pow_sub_one ..
-
 theorem pair1_three : pair1 (three a b c) = two a b := by
   apply Nat.eq_of_testBit_eq; intro p
   rw [testBit_two (Nat.lt_trans ha (by decide))]
-  simp only [pair1, Nat.testBit_or, Nat.testBit_and, Nat.testBit_mod_two_pow, Nat.testBit_shiftLeft, m64_bit ha hb hc, testBit_three ha hb]
+  simp only [pair1, Nat.testBit_or, Nat.testBit_and, Nat.testBit_mod_two_pow, Nat.testBit_shiftLeft, m64_bit, testBit_three ha hb]
   by_cases h1 : p < 64
   · simp [h1, show p < 128 by omega, show ¬ 128 ≤ p by omega]
   · by_cases h2 : p < 128
@@ -461,7 +461,7 @@ theorem pair1_three : pair1 (three a b c) = two a b := by
 theorem pair2_three : pair2 (three a b c) = two b c := by
   apply Nat.eq_of_testBit_eq; intro p
   rw [testBit_two (Nat.lt_trans hb (by decide))]
-  simp only [pair2, Nat.testBit_or, Nat.testBit_and, Nat.testBit_shiftRight, Nat.testBit_shiftLeft, m64_bit ha hb hc, testBit_three ha hb]
+  simp only [pair2, Nat.testBit_or, Nat.testBit_and, Nat.testBit_shiftRight, Nat.testBit_shiftLeft, m64_bit, testBit_three ha hb]
   by_cases h1 : p < 64
   · simp [h1, show p < 128 by omega, show ¬ 128 ≤ p by omega, show ¬ 64 + p < 64 by omega, show 64 + p < 128 by omega]
   · by_cases h2 : p < 128
@@ -473,7 +473,7 @@ theorem pair2_three : pair2 (three a b c) = two b c := by
 theorem pair3_three : pair3 (three a b c) = two c a := by
   apply Nat.eq_of_testBit_eq; intro p
   rw [testBit_two (Nat.lt_trans hc (by decide))]
-  simp only [pair3, Nat.testBit_or, Nat.testBit_and, Nat.testBit_mod_two_pow, Nat.testBit_shiftRight, Nat.testBit_shiftLeft, m64_bit ha hb hc, testBit_three ha hb]
+  simp only [pair3, Nat.testBit_or, Nat.testBit_and, Nat.testBit_mod_two_pow, Nat.testBit_shiftRight, Nat.testBit_shiftLeft, m64_bit, testBit_three ha hb]
   by_cases h2 : p < 128
   · simp [h2, show ¬ 128 ≤ p by omega, show ¬ 128 + p < 64 by omega, show ¬ 128 + p < 128 by omega]
   · by_cases h3 : p < 192

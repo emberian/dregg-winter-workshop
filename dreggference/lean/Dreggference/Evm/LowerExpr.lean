@@ -1297,7 +1297,7 @@ theorem sliceD_replicate0 (l a t : Nat) (h : a + t ≤ l) :
     simp only [List.length_map, List.length_range] at h1
     simp [List.getD_eq_getElem?_getD, List.getElem?_replicate, show a + i < l by omega]
 
-theorem num_lt (X : Bytes) (sh : Nat) (h : X.length + sh ≤ 32) :
+theorem num_lt (X : Bytes) (sh : Nat) :
     Bytes.toNat X * 256 ^ sh < 256 ^ (X.length + sh) := by
   rw [Nat.pow_add]
   exact Nat.mul_lt_mul_of_pos_right (Bytes.toNat_lt X) (Nat.pow_pos (by decide))
@@ -1680,7 +1680,6 @@ theorem compileWin_sound (w : Nat → BitVec 64) (env : Env) (L : Loads) (hL : L
         exact hr
       · next ha =>
         have hX := num_lt (Jaune.List.sliceD bs a (min n (bs.length - a)) 0) (n - min n (bs.length - a) + sh)
-          (by rw [length_sliceD]; omega)
         rw [length_sliceD] at hX
         refine (winRest_sound w env L hL m hm xs _ (n - min n (bs.length - a)) sh
           (Jaune.List.sliceD bs a (min n (bs.length - a)) 0) ⟨rfl, linsVal_litLins w _⟩
@@ -1748,11 +1747,11 @@ theorem winRest_sound (w : Nat → BitVec 64) (env : Env) (L : Loads) (hL : Load
     rw [sliceD_eq_map, List.range_zero, List.map_nil, List.append_nil]
     simpa using hv
   · apply (compileWin_sound w env L hL m hm xs 0 r sh (by omega)).step; intro rs ⟨hrs, hmr, hkr⟩
-    have hR := num_lt (Jaune.List.sliceD (xs.bytes env) 0 r 0) sh (by rw [length_sliceD]; omega)
+    have hR := num_lt (Jaune.List.sliceD (xs.bytes env) 0 r 0) sh
     rw [length_sliceD] at hR
     have hT := mul_add_lt (Bytes.toNat_lt X) hR
     rw [← Nat.pow_add, show X.length + (r + sh) = X.length + r + sh by omega] at hT
-    apply (word_add hv hrs hR (Nat.lt_of_lt_of_le hT (pow_le_256 hX))).step
+    apply (word_add hv hrs (Nat.lt_of_lt_of_le hT (pow_le_256 hX))).step
     intro s hs
     refine SlabSound.pure w _ ⟨?_, hmr, hkr⟩
     rw [toNat_app, length_sliceD, Nat.add_mul, Nat.mul_assoc, ← Nat.pow_add]
@@ -1942,13 +1941,12 @@ theorem memChunkW_sound (w : Nat → BitVec 64) (env : Env) (L : Loads) (hL : Lo
     rw [hv1] at hw1
     apply (pieceW_sound w hw1 0 (t - min t (32 - c % 32)) sh (by omega)).step; intro p1 hp1
     have hR := num_lt (Jaune.List.sliceD (memWord env h ((bo.elim 0 fun p => (p.1.eval env).toNat) +
-      32 * (c / 32) + 32)).toBytes 0 (t - min t (32 - c % 32)) 0) sh (by rw [length_sliceD]; omega)
+      32 * (c / 32) + 32)).toBytes 0 (t - min t (32 - c % 32)) 0) sh
     rw [length_sliceD] at hR
     have hT := num_lt (memBytes env h ((bo.elim 0 fun p => (p.1.eval env).toNat) + c) t) sh
-      (by rw [length_memBytes]; omega)
     rw [length_memBytes] at hT
     rw [hsplit, toNat_app, length_sliceD, Nat.add_mul, Nat.mul_assoc, ← Nat.pow_add] at hT
-    apply (word_add hp0 hp1 hR (Nat.lt_of_lt_of_le hT (pow_le_256 (by omega)))).step; intro r hr
+    apply (word_add hp0 hp1 (Nat.lt_of_lt_of_le hT (pow_le_256 (by omega)))).step; intro r hr
     refine SlabSound.pure w _ ⟨?_, hmw1, hkw0.trans hkw1⟩
     rw [hsplit, toNat_app, length_sliceD, Nat.add_mul, Nat.mul_assoc, ← Nat.pow_add]
     exact hr

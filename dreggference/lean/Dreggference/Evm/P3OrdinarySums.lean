@@ -414,7 +414,7 @@ theorem fixedForm_eval : fixedForm.eval (tableVal s03 inp) = fixedVal inp := by
     by_cases h : i < 44
     · rw [ite_eq_left h, pubNodes, List.map_map, List.getD_eq_getElem?_getD, List.getElem?_map,
         List.getElem?_range h]
-      exact (tableVal_input s03_ok inp (show i + 48 < 92 by omega)).trans (congrArg inp (Nat.add_comm i 48))
+      exact (tableVal_input inp (show i + 48 < 92 by omega)).trans (congrArg inp (Nat.add_comm i 48))
     · rw [ite_eq_right h, pubNodes, List.map_map, List.getD_eq_getElem?_getD, List.getElem?_map,
         List.getElem?_eq_none (by rw [List.length_range]; omega)]
       rfl

@@ -368,6 +368,7 @@ section Tables
 variable {S : Shape} (hS : S.Ok) (inp : Nat → R)
 include hS
 
+omit hS in
 theorem tableVal_input {n : Nat} (hn : n < S.inputCount) : tableVal S inp 0 n = inp n := by
   rw [tableVal, ite_eq_left rfl, ite_eq_left hn]
 
@@ -501,7 +502,7 @@ theorem mono_eval {i w : Nat} (hi : i < 2 ^ S.rowBits) (hw : w < 2 ^ S.wordBits)
 
 theorem eval_inp {n : Nat} (hn : n ∈ S.uNodes ++ S.vNodes ++ [S.gammaNode]) :
     (P3OrdinaryTape.inp n).eval (tableVal S inp) = inp n :=
-  tableVal_input hS inp (hS.nodes n hn)
+  tableVal_input inp (hS.nodes n hn)
 
 theorem uLo_eval : (uLo S).map (Form.eval (tableVal S inp)) = uLoV S inp := by
   rw [uLo, uLoV, List.map_map]

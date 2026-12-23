@@ -32,7 +32,7 @@ variable {R : Type} [LawfulCommRing R]
 def corrC (U V : List R) (s : Nat) : R :=
   sumTo (fun z => mul (tab U ((z + s) % 2 ^ U.length)) (tab V z)) (2 ^ U.length)
 
-theorem mod_two_mul (a n : Nat) (hn : 0 < n) : (2 * a) % (2 * n) = 2 * (a % n) :=
+theorem mod_two_mul (a n : Nat) : (2 * a) % (2 * n) = 2 * (a % n) :=
   Nat.mul_mod_mul_left 2 a n
 
 theorem mod_two_mul_one (a n : Nat) (hn : 0 < n) : (2 * a + 1) % (2 * n) = 2 * (a % n) + 1 := by
@@ -61,7 +61,7 @@ theorem corr_even (x y : R) (U V : List R) (j : Nat) :
   rw [List.length_cons, Nat.pow_succ, Nat.mul_comm _ 2, sumTo_double]
   have e0 : ∀ z, mul (tab (x :: U) ((2 * z + 2 * j) % (2 * 2 ^ U.length))) (tab (y :: V) (2 * z)) =
       mul (mul (add one x) (add one y)) (mul (tab U ((z + j) % 2 ^ U.length)) (tab V z)) := fun z => by
-    rw [show 2 * z + 2 * j = 2 * (z + j) by omega, mod_two_mul _ _ hn, tab_even, tab_even]
+    rw [show 2 * z + 2 * j = 2 * (z + j) by omega, mod_two_mul _ _, tab_even, tab_even]
     ac_rfl
   have e1 : ∀ z, mul (tab (x :: U) ((2 * z + 1 + 2 * j) % (2 * 2 ^ U.length))) (tab (y :: V) (2 * z + 1)) =
       mul (mul x y) (mul (tab U ((z + j) % 2 ^ U.length)) (tab V z)) := fun z => by
@@ -88,7 +88,7 @@ theorem corr_odd (x y : R) (U V : List R) (j : Nat) :
     ac_rfl
   have e1 : ∀ z, mul (tab (x :: U) ((2 * z + 1 + (2 * j + 1)) % (2 * 2 ^ U.length))) (tab (y :: V) (2 * z + 1)) =
       mul (mul y (add one x)) (mul (tab U ((z + (j + 1)) % 2 ^ U.length)) (tab V z)) := fun z => by
-    rw [show 2 * z + 1 + (2 * j + 1) = 2 * (z + (j + 1)) by omega, mod_two_mul _ _ hn, tab_even, tab_odd]
+    rw [show 2 * z + 1 + (2 * j + 1) = 2 * (z + (j + 1)) by omega, mod_two_mul _ _, tab_even, tab_odd]
     ac_rfl
   rw [sumTo_congr _ fun z _ => e0 z, sumTo_congr _ fun z _ => e1 z, sumTo_mul_left, sumTo_mul_left]
 

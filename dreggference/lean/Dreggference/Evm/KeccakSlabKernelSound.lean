@@ -90,7 +90,7 @@ theorem slot_raw {cd : Bytes} {dst : Nat} (h : ∀ F, prun cd (slotProductCode (
     ∀ F : Nat → UInt8, ∃ G, prun cd (slotProductCode (32 * dst)) (F, []) = some (G, []) ∧ view G = put (view F) dst (slotWord (view F (R 3)) (view F (R 4))) :=
   fun F => ⟨_, h F, view_put _ _ (Mul.slotWord_lt _ _)⟩
 
-theorem mul_wp (data : Bytes) (Γ : Nat → Option Spec) (rank : Nat) (μ : Mem) (hμ : ∀ i, μ i < 2 ^ 256) : (mulS slotWord).wp data Γ rank (mulSpec.post μ) μ := by
+theorem mul_wp (data : Bytes) (Γ : Nat → Option Spec) (rank : Nat) (μ : Mem) : (mulS slotWord).wp data Γ rank (mulSpec.post μ) μ := by
   have r5 := slot_raw (slot_run5 data)
   have r6 := slot_raw (slot_run6 data)
   have r7 := slot_raw (slot_run7 data)

@@ -135,7 +135,7 @@ theorem kr_lv (i : Nat) (hi : i < 4) : kernelRegs u v g (47 + i) = tab ((v.drop 
   rw [if_neg (by omega), if_neg (by omega), if_neg (by omega), if_neg (by omega), if_neg (by omega),
     if_neg (by omega), if_pos (by omega), show 47 + i - 47 = i by omega]
 
-theorem kr_corr (hu : u.length = 20) (hv : v.length = 20) (i : Nat) (hi : i < 64) :
+theorem kr_corr (hu : u.length = 20) (i : Nat) (hi : i < 64) :
     kernelRegs u v g (51 + i) = P3RoundShifts.corrC (u.take 6) (v.take 6) i := by
   unfold kernelRegs
   rw [if_neg (by omega), if_neg (by omega), if_neg (by omega), if_neg (by omega), if_neg (by omega),
@@ -362,7 +362,7 @@ theorem evaluate_spec (hu : u.length = 20) (hv : v.length = 20) {M : Nat → UIn
       exact one_keep (ul7 (25 + i) (by omega)) k8 (by omega) (w8 _ (.inr (by omega)))
     · rw [kr_lv u v g i hi, show 0x1720 + 32 * i = 0x1400 + 32 * (25 + i) by omega]
       exact one_keep (vl7 (25 + i) (by omega)) k8 (by omega) (w8 _ (.inr (by omega)))
-    · rw [kr_corr u v g hu hv i hi]
+    · rw [kr_corr u v g hu i hi]
       exact one_keep (cr7 i hi) k8 (by omega) (w8 _ (.inr (by omega)))
     · exact one_keep (sv7 i hi) k8 (by omega) (w8 _ (.inr (by omega)))
 

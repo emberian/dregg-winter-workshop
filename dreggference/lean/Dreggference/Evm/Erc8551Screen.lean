@@ -162,7 +162,7 @@ theorem step_holds {e : Exp} {d : Nat} (h : e.ev ctx σ = d) (ok : (stepAt ctx �
   exact ⟨⟨rfl, by decide, sa 4 a.1⟩, ⟨rfl, by decide, sa 5 a.2.1⟩, ⟨rfl, by decide, sa 6 a.2.2⟩, ⟨rfl, w.1 0, sa 7 b.1⟩, ⟨rfl, w.1 1, sa 8 b.2.1⟩,
     ⟨rfl, w.1 2, sa 9 b.2.2⟩, ⟨rfl, w.2, byte_ev rfl ok.x.verdict⟩, trivial⟩
 
-theorem one_byte {n : Nat} (h : n < 256) : (abi [n * 2 ^ 248 % 2 ^ 256]).take 1 = [UInt8.ofNat n] := by
+theorem one_byte (n : Nat) : (abi [n * 2 ^ 248 % 2 ^ 256]).take 1 = [UInt8.ofNat n] := by
   have t : Bytes.toNat ([UInt8.ofNat n] ++ List.replicate 31 0) = n * 2 ^ 248 % 2 ^ 256 := by
     rw [Dreggference.Evm.P3OrdinaryRun.toNat_append, show Bytes.toNat (List.replicate 31 0) = 0 by decide]
     simp only [Bytes.toNat, Bytes.toNat.go, UInt8.toNat_ofNat', List.length_replicate]; omega
@@ -171,7 +171,7 @@ theorem one_byte {n : Nat} (h : n < 256) : (abi [n * 2 ^ 248 % 2 ^ 256]).take 1 
   rw [word_toNat (by simp)]; rfl
 
 theorem verdictE_ev {e : Exp} (h : e.ev ctx σ < 256) : (verdictE e).ev ctx σ = keccakNat [UInt8.ofNat (e.ev ctx σ)] := by
-  rw [verdictE, ev_hash]; simp only [Args.ofList, Args.ev]; rw [ev_shl _ _ (by omega), one_byte h]
+  rw [verdictE, ev_hash]; simp only [Args.ofList, Args.ev]; rw [ev_shl _ _ (by omega), one_byte]
 
 theorem inputE_ev (b : Fin 48) (o : Nat) : (inputE b o).ev ctx σ = (openAt ctx σ b o).input := by
   rw [inputE, ev_hash]; simp only [Args.ofList, Args.ev]; rw [abi_take (by simp)]; rfl

@@ -72,7 +72,7 @@ theorem bpfExecute_of_tape (invoke : Invoker) (env : ExecEnv) {elf : ByteArray}
     (input : sr.inputRegions t instr = #[wholeInput sr.buffer])
     (regions : sr.regions = #[wholeRegion sr.buffer.size]) (small : sr.buffer.size < 2 ^ 32)
     (hvas : env.features.active .virtual_address_space_adjustments = false)
-    (cu : Nat) (hcu : cu < 2 ^ 63) (heap : 32768 ≤ env.heapSize) (heapMax : env.heapSize ≤ Svm.heapMax)
+    (cu : Nat) (heap : 32768 ≤ env.heapSize) (heapMax : env.heapSize ≤ Svm.heapMax)
     {cfg : SbpfWordSem.Cfg} {code : SbpfWordSem.Word → SbpfWordSem.Word} {base : SbpfWordSem.Sys}
     {tsys : Sbpf.SyscallHandler}
     (hb : Between cfg rc.prog.cfg (rc.loaded.toProgram env.features).memCfg)

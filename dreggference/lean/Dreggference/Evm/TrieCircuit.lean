@@ -624,7 +624,7 @@ structure ValOk (bs : List UInt8) (L : Nat) : Prop where
   lead : bs.getD (32 - L) 0 ≠ 0
   big : L = 1 → 128 ≤ (bs.getD 31 0).toNat
 
-theorem rlpBytes_long {b : Raw} (h1 : 1 ≤ b.length) (hl : b.length < 56)
+theorem rlpBytes_long {b : Raw} (hl : b.length < 56)
     (hb : b.length = 1 → 128 ≤ (b.headD 0).toNat) : rlpBytes b = UInt8.ofNat (128 + b.length) :: b := by
   unfold rlpBytes rlpHeader
   rw [ite_eq_right (fun h => by have := hb h.1; omega), ite_eq_left hl]
@@ -638,9 +638,9 @@ theorem valItem (x : Jaune.U256) (L : Nat) (hL1 : 1 ≤ L) (hL : L ≤ 32) (h : 
   have hhead : (x.toBytes.drop (32 - L)).headD 0 = x.toBytes.getD (32 - L) 0 := by
     rw [List.headD_eq_head?_getD, List.head?_drop, ← List.getD_eq_getElem?_getD]
   have hin : rlpBytes (x.toBytes.drop (32 - L)) = UInt8.ofNat (128 + L) :: x.toBytes.drop (32 - L) := by
-    rw [rlpBytes_long (by omega) (by omega) (fun _ => by
+    rw [rlpBytes_long (by omega) (fun _ => by
       rw [hhead]; have := h.big (by omega); rwa [show 32 - L = 31 by omega]), hlen]
-  rw [hin, rlpBytes_long (by simp [hlen]) (by simp [hlen]; omega) (fun h1 => by simp [hlen] at h1; omega)]
+  rw [hin, rlpBytes_long (by simp [hlen]; omega) (fun h1 => by simp [hlen] at h1; omega)]
   simp only [List.length_cons, hlen, List.cons_append, List.nil_append]
   congr 2 <;> omega
 
@@ -865,7 +865,7 @@ theorem get_build (w : Nat → BitVec 64) (sb : Nat) (k : List Nat) (n : Node) :
       kidNode, ite_true]
     exact get_build w sb k n ls (d + 1) fun l hl => h l (List.mem_cons_of_mem _ hl)
 
-theorem set_kids (w : Nat → BitVec 64) (sb d i : Nat) (ks : List Bool) (b b' : Node) (hi : i < 16) :
+theorem set_kids (w : Nat → BitVec 64) (sb d i : Nat) (ks : List Bool) (b b' : Node) :
     ((List.range 16).map (kidNode w sb d i ks b)).set i b' = (List.range 16).map (kidNode w sb d i ks b') := by
   apply List.ext_getElem (by simp)
   intro j h1 h2
@@ -890,7 +890,7 @@ theorem put_build (w : Nat → BitVec 64) (sb : Nat) (k : List Nat) (v : Raw) (n
     rw [putKids_eq _ _ _ _ (by simpa using hi), kidNode_getD w sb d i ks _ i hi]
     simp only [kidNode, ite_true]
     rw [put_build w sb k v n n' hn ls (d + 1) fun l hl => h l (List.mem_cons_of_mem _ hl)]
-    simp [set_kids w sb d i ks _ _ hi]
+    simp [set_kids w sb d i ks _ _]
 
 theorem wf_build (w : Nat → BitVec 64) (sb : Nat) (n : Node) (hn : Wf true n) :
     ∀ (ls : List Level) (d : Nat), (∀ l ∈ ls, l.ok = true) → Wf true (build w sb d ls n)

@@ -175,7 +175,7 @@ theorem balance_delegate (st : State) (x tgt b : Address) :
 
 /-- **A delegation write on the view**: the authority's words become `delW`, its storage and every
 other key stay, when the nonce does not wrap and the code write leaves the account nonempty. -/
-theorem view_delegate (hc : ¬ Collision) {st : State} {x tgt : Address} {W : AcctW}
+theorem view_delegate {st : State} {x tgt : Address} {W : AcctW}
     (hW : view st (.acct x) = .acct W) (hn : W.nonce + 1 < 2 ^ 64)
     (hne : tgt ≠ 0 ∨ W.nonce ≠ 0 ∨ W.balance ≠ 0) :
     view ((st.setCode x (desig tgt)).incrementNonce x) = setV (view st) (.acct x) (.acct (delW W tgt)) := by
@@ -396,7 +396,7 @@ theorem authLoop {cid : UInt64} (hc : ¬ Collision) {auths : List Authorization}
       · have hemp : (input.checkpoint.world.state.get a).isEmpty := (acctW_empty_iff hc).mpr (hW.trans hWe)
         rw [hWe]
         exact view_delegate_nil (StateInv.NoEmpty.storage_of_empty hI hemp)
-      · refine view_delegate hc hva hn ?_
+      · refine view_delegate hva hn ?_
         rw [hWn] at hne ⊢
         rcases hne with h | h | h | h
         · exact .inl h
@@ -588,7 +588,7 @@ it with `atop`, with the authorization refund `authR`. -/
 theorem topRuns_auth {block : BlockContext} {st : State} {bout : BlockOutput}
     {tx : Jaune.Transaction} {index : Nat} {a : Transaction.Admitted} {t : Address} {dl : Option Address}
     {ws : List AuthW} {g : Key → Val} (hc : ¬ Collision) (hI : NoEmpty st)
-    (hsg : block.rules.stateGas = none) (hto : tx.type.to? = some t)
+    (hsg : block.rules.stateGas = none)
     (hsk : Auths block.chainId tx.authorizationList ws)
     (hen : tx.authorizationList ≠ [] → block.rules.delegationEnabled = true)
     (hv : Acc.steps (view (charged block st a tx)) (authAcc ws) = some g)

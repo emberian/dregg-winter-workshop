@@ -162,7 +162,7 @@ theorem offsetOf_some {r : MemRegion} {vaddr len : UInt64} {off : Nat}
 
 /-- An access trjitt places at offset `off` of a window at `R * 2^32 + k` is at offset
     `k + off` of `Svm` region `R`. -/
-theorem split_addr {vaddr : UInt64} {R k off len size : Nat} (hR : R < 2^32)
+theorem split_addr {vaddr : UInt64} {R k off len size : Nat}
     (hv : vaddr.toNat = R * 2^32 + k + off) (hlen : 0 < len) (hfit : k + off + len ≤ size)
     (hsmall : size ≤ 2^32) :
     (vaddr >>> 32).toNat = R ∧ (vaddr &&& 0xffffffff).toNat = k + off := by
@@ -189,7 +189,7 @@ theorem window_addr {r : MemRegion} {base : UInt64} {k : Nat} {b : ByteArray} (h
     rw [this]
     omega
   have hv : vaddr.toNat = R * 2^32 + k + off := by omega
-  obtain ⟨h1, h2⟩ := split_addr (len := len.toNat) (size := b.size) (by omega) hv hlen (by omega) hsmall
+  obtain ⟨h1, h2⟩ := split_addr (len := len.toNat) (size := b.size) hv hlen (by omega) hsmall
   exact ⟨h1, h2, by omega⟩
 
 theorem memSz_bytes (w : MemWidth) : (memSz w).bytes = w.bytes.toNat := by cases w <;> rfl
@@ -321,7 +321,7 @@ theorem translate_inputAt {i : Nat} (hi : i < s.input.size) {vaddr len : UInt64}
   have hsm := hr.small
   have hrv := inputAt_vaddr hm hi
   obtain ⟨hreg, hoffs⟩ := split_addr (vaddr := vaddr) (R := 4) (k := s.input[i].vaddrOffset)
-    (off := off) (len := len.toNat) (size := 2 ^ 32) (by decide) (by omega) hlen (by omega)
+    (off := off) (len := len.toNat) (size := 2 ^ 32) (by omega) hlen (by omega)
     (Nat.le_refl _)
   have hidx := inputIdx_of hm hi (o := s.input[i].vaddrOffset + off) (by omega) (by omega)
   refine ⟨?_, hfit⟩
@@ -426,7 +426,7 @@ theorem stack_load_gapped (hg : cfg.stackGaps = true)
   have hrv : j.stack.vaddr.toNat = 2 * 2^32 := by rw [hw.vaddr]; rfl
   have hpos := memSz_pos w
   obtain ⟨hreg, hoff⟩ := split_addr (vaddr := vaddr) (R := 2) (k := 0) (off := vaddr.toNat - j.stack.vaddr.toNat)
-    (len := w.bytes.toNat) (size := 2^32) (by decide) (by omega) hpos (by omega) (Nat.le_refl _)
+    (len := w.bytes.toNat) (size := 2^32) (by omega) hpos (by omega) (Nat.le_refl _)
   have := translate_stack_gapped cfg s false (n := (memSz w).bytes) hg hreg (by rw [hoff]; simp)
     hev (by rw [memSz_bytes]; omega)
   refine ⟨_, this, ?_⟩
@@ -633,7 +633,7 @@ theorem MemRel.setInput {cfg : Svm.MemCfg} {j : GuestMem} {s : Svm.Memory} (hm :
   · rw [setInputAt_vaddr]; exact hm.inputVaddr
 
 theorem window_store {r : MemRegion} {base : UInt64} {b : ByteArray} (hw : Window r base 0 b)
-    {off n : Nat} (hfit : off + n ≤ r.data.size) (val : UInt64) :
+    {off n : Nat} (val : UInt64) :
     Window { r with data := Svm.storeLE64 r.data off val n } base 0 (Svm.storeLE64 b off val n) := by
   have hf := hw.fits
   refine ⟨hw.vaddr, ?_, ?_, ?_⟩
@@ -659,7 +659,7 @@ theorem stack_store_at (hl : s.translate cfg vaddr (memSz w).bytes true = some �
   ⟨_, hl, { hm with
     stack := by
       rw [writeBytesLE_eq]
-      exact window_store hm.stack (off := off) (n := (memSz w).bytes) (by rw [memSz_bytes]; omega) val
+      exact window_store hm.stack (off := off) (n := (memSz w).bytes) val
     stackSmall := by simp [Svm.Memory.store, Svm.Memory.setBytes, Svm.Memory.bytes, Svm.storeLE64]; exact hm.stackSmall }⟩
 
 theorem heap_store (h : j.heap.offsetOf vaddr w.bytes = some off) :
@@ -671,7 +671,7 @@ theorem heap_store (h : j.heap.offsetOf vaddr w.bytes = some off) :
   rw [Nat.zero_add] at hoff
   refine ⟨_, translate_heap cfg s true hreg hoff (by rw [memSz_bytes]; omega), { hm with heap := ?_ }⟩
   rw [writeBytesLE_eq]
-  exact window_store hm.heap (off := off) (n := (memSz w).bytes) (by rw [memSz_bytes]; omega) val
+  exact window_store hm.heap (off := off) (n := (memSz w).bytes) val
 
 theorem inputAt_store {i : Nat} (hi : i < s.input.size)
     (h : (inputAt j i).offsetOf vaddr w.bytes = some off) (hwr : (inputAt j i).writable = true) :
@@ -734,7 +734,7 @@ theorem stack_store_gapped (hg : cfg.stackGaps = true)
   have hpos := memSz_pos w
   obtain ⟨hreg, hoff⟩ := split_addr (vaddr := vaddr) (R := 2) (k := 0)
     (off := vaddr.toNat - j.stack.vaddr.toNat) (len := w.bytes.toNat) (size := 2^32)
-    (by decide) (by omega) hpos (by omega) (Nat.le_refl _)
+    (by omega) hpos (by omega) (Nat.le_refl _)
   have := translate_stack_gapped cfg s true (n := (memSz w).bytes) hg hreg (by rw [hoff]; simp)
     hev (by rw [memSz_bytes]; omega)
   rw [← hphys] at this

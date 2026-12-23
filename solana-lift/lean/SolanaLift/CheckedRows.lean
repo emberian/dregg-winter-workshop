@@ -246,8 +246,7 @@ theorem MintImage.congr {w v : Nat → Word} {o p : Nat} (same : ∀ j, j < 21 �
 /-- A token account change whose balance word moved and whose other words
     were carried is well formed and keeps its address. -/
 theorem change_wf {s t : List Word} {o : Nat} (img : Image (at! s) o)
-    (fr : ∀ j, j < 31 → j ≠ 9 → at! t (o + j) = at! s (o + j))
-    (moved : at! t (o + 9) ≠ at! s (o + 9)) :
+    (fr : ∀ j, j < 31 → j ≠ 9 → at! t (o + j) = at! s (o + j)) :
     (change s t o).WF ∧ imageKey (at! t) o = imageKey (at! s) o := by
   have carry : Image (at! t) o := {
     live := by rw [show at! t o = at! s o by simpa using fr 0 (by decide) (by decide)]; exact img.live
@@ -327,8 +326,8 @@ theorem checked_relation_effect {s x t : List Word} (rel : Relation checkedStep 
     change (w 83).toNat < 18446744073709551616 at lt
     change (w 61).toNat < 18446744073709551616 at lw
     omega
-  obtain ⟨srcWf, srcKey⟩ := change_wf srcImg srcFrame srcMoved
-  obtain ⟨dstWf, dstKey⟩ := change_wf dstImg dstFrame dstMoved
+  obtain ⟨srcWf, srcKey⟩ := change_wf srcImg srcFrame
+  obtain ⟨dstWf, dstKey⟩ := change_wf dstImg dstFrame
   have same : ∀ {a n : Nat}, a + n ≤ 21 → wordsBytes T (mintW + a) n = wordsBytes S (mintW + a) n :=
     fun {a n} h => wordsBytes_congr fun i hi => by
       rw [show mintW + a + i = mintW + (a + i) by omega]

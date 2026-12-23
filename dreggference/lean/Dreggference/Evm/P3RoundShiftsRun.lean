@@ -49,7 +49,7 @@ theorem evenV_corr (x y : F) (U V : List F) (j : Nat) :
   rw [corr_even two_F, evenV, LawfulCommRing.right_distrib, LawfulCommRing.one_mul,
     LawfulCommRing.mul_comm (add x y)]
 
-theorem oddV_corr (x y : F) (U V : List F) (hU : U.length = V.length) (j : Nat) :
+theorem oddV_corr (x y : F) (U V : List F) (j : Nat) :
     oddV (corrC U V j) (corrC U V ((j + 1) % 2 ^ U.length)) x y = corrC (x :: U) (y :: V) (2 * j + 1) := by
   rw [corr_odd, corrC_mod, oddV]
   generalize corrC U V j = a
@@ -616,7 +616,7 @@ theorem shifts_spec (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = 
         rw [show dstOf scratch corr k + 32 * (2 * a) = dstOf scratch corr k + 64 * a by omega, this, evenV_corr]
       · have := (hev a (by omega)).2
         rw [show dstOf scratch corr k + 32 * (2 * a + 1) = dstOf scratch corr k + 64 * a + 32 by omega, this,
-          ← hlen, oddV_corr _ _ _ _ hlenV]
+          ← hlen, oddV_corr _ _ _ _]
     · rw [hkept q h1 h2 (by
         unfold dstOf
         rcases hpar with h | h

@@ -123,7 +123,7 @@ theorem Ctx.same {L : Lay} {N M W O T : Nat} {eI eW : Nat → F} {μ ν : Mem} (
   exact ⟨h.rg.same s (by omega), h.tI.same s fun i hi => by simp only [rowD]; omega, h.tW.same s fun i hi => by simp only [rowD]; omega⟩
 
 theorem side_wp {L : Lay} {N M W O T i σ : Nat} {eI eW : Nat → F} {ts : List Ent} {ξ : Mem} {Q : Mem → Prop} (hrank : fnReject < rank) (lay : L.Ok N W) (cx : Ctx L N M W O T eI eW ξ)
-    (hσ : σ < 3) (hi : i < 2 ^ 32) (hO : O < 2 ^ 64) (hT : T < 2 ^ 63) (hM : M < 2 ^ 32) (len : ts.length ≤ offAt data O (3 * i + σ)) (h53 : ξ 181 = i) (h54 : ξ 182 = 3 * i + σ) (h51 : ξ 707 = σ)
+    (hσ : σ < 3) (hi : i < 2 ^ 32) (hO : O < 2 ^ 64) (hT : T < 2 ^ 63) (len : ts.length ≤ offAt data O (3 * i + σ)) (h53 : ξ 181 = i) (h54 : ξ 182 = 3 * i + σ) (h51 : ξ 707 = σ)
     (h11 : ξ 667 = offAt data O (3 * i + σ)) (rs : RowSums L eW i ts ξ)
     (h : ∀ ν, offAt data O (3 * i + σ) ≤ offAt data O (3 * i + σ + 1) → offAt data O (3 * i + σ + 1) ≤ M → (∀ e ∈ sideEnts data O T i σ, e.Ok W) →
       RowSums L eW i (ts ++ sideEnts data O T i σ) ν → ν 182 = 3 * i + σ + 1 → ν 707 = σ + 1 → ν 667 = offAt data O (3 * i + σ + 1) → Same (sideD L) ξ ν → Q ν) :
@@ -363,7 +363,7 @@ theorem row_wp {L : Lay} {N M W O T i : Nat} {eI eW : Nat → F} {μ ν : Mem} (
       have hj' := hj; simp only [rowD] at hj'
       rw [h9 j (by simp only [sideD]; omega)]; exact k1 j (by omega) (by omega) (by omega)
     have snoc : E (σ + 1) = E σ ++ sideEnts data O T i σ := by simp only [E, List.range_succ, List.flatMap_append, List.flatMap_cons, List.flatMap_nil, List.append_nil]
-    refine side_wp hrank lay cξ hσ (by omega) hO hT hM h6 ((h9 181 (by simp only [sideD]; omega)).trans ((k1 181 (by decide) (by decide) (by decide)).trans rd.row)) h3 h2 h4 h5
+    refine side_wp hrank lay cξ hσ (by omega) hO hT h6 ((h9 181 (by simp only [sideD]; omega)).trans ((k1 181 (by decide) (by decide) (by decide)).trans rd.row)) h3 h2 h4 h5
       fun ζ z1 z2 z3 z4 z5 z6 z7 z8 => ⟨by omega, z6, z5, z7, by rw [snoc]; exact z4, ?_, fun j a b => ?_, fun e he => ?_, ?_⟩
     · rw [snoc, List.length_append]; simp only [sideEnts, List.length_map, List.length_range']; rw [← Nat.add_assoc]; omega
     · by_cases q : j = 3 * i + σ

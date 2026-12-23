@@ -160,6 +160,7 @@ theorem vsum_hom (f : Nat → List R) : ∀ n, (vsum f n).map h = vsum (fun i =>
     show (vadd (vsum f n) (f n)).map h = vadd (vsum _ n) _
     rw [vadd_hom hh, vsum_hom f n]
 
+omit hh in
 theorem ite_nil_hom (t : Bool) (x : List R) :
     (if t then x else []).map h = if t then x.map h else [] := by
   cases t <;> rfl
@@ -170,7 +171,7 @@ theorem vecBitSum_hom (V : Nat → GF2_64) (σ : Nat) (C : Nat → Nat → List 
   rw [vsum_hom hh]
   exact congrArg (fun f => vsum f 256) (funext fun g => by
     rw [vsum_hom hh]
-    simp only [ite_nil_hom hh])
+    simp only [ite_nil_hom])
 
 theorem vecBitSumDiff_hom (V : Nat → GF2_64) (C : Nat → Nat → List R) :
     (vecBitSumDiff V C).map h = vecBitSumDiff V fun g b => (C g b).map h := by
@@ -181,7 +182,7 @@ theorem vecBitSumDiff_hom (V : Nat → GF2_64) (C : Nat → Nat → List R) :
   split
   · rfl
   · rw [vadd_hom hh, vsum_hom hh, vsum_hom hh]
-    simp only [ite_nil_hom hh]
+    simp only [ite_nil_hom]
 
 /-- **`fastLane` commutes with a map that carries the ring operations.** -/
 theorem fastLane_hom (w : Nat → R) (as : List (Nat → R)) (v : List R) (coefT : Nat → Nat → List R)

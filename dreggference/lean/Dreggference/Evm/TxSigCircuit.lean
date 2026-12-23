@@ -142,7 +142,7 @@ theorem big64 (x : UInt64) : Osaka.big x.toBytes = x.toNat := by
   simp [UInt64.toNat_shiftRight]
   omega
 
-theorem u8_add (a n : Nat) (ha : a < 256) : (UInt8.ofNat a) + n.toUInt8 = UInt8.ofNat (a + n) := by
+theorem u8_add (a n : Nat) : (UInt8.ofNat a) + n.toUInt8 = UInt8.ofNat (a + n) := by
   apply UInt8.toNat_inj.1
   simp [UInt8.toNat_add, Nat.toUInt8]
 
@@ -169,10 +169,10 @@ theorem rlp_item_bytes (bs : Raw) : Rlp.Item.toBytes (.bytes bs) = rlpBytes bs :
     by_cases h : (b :: c :: bs).length < 56
     · rw [if_pos h, if_pos h]
       simp only [List.singleton_append, List.cons.injEq, and_true]
-      exact u8_add 128 _ (by decide)
+      exact u8_add 128 _
     · rw [if_neg h, if_neg h, ← Nat.toBytesPack_eq_toBytesPackStructural, toBytesPack_pos _ (by simp)]
       simp only [List.cons_append, List.cons.injEq, and_true]
-      exact u8_add 183 _ (by decide)
+      exact u8_add 183 _
 
 theorem toBytesJoin_eq : ∀ rs : List Rlp.Item, Rlp.Items.toBytesJoin rs = (rs.map Rlp.Item.toBytes).flatten
   | [] => by rw [Rlp.Items.toBytesJoin]; rfl
@@ -183,11 +183,11 @@ theorem rlp_items (rs : List Rlp.Item) : Rlp.Items.toBytes rs = rlpList (rs.map 
   unfold rlpHeader
   by_cases h : ((rs.map Rlp.Item.toBytes).flatten).length < 56
   · simp only [h, ite_true, List.singleton_append, List.cons.injEq, and_true]
-    exact u8_add 192 _ (by decide)
+    exact u8_add 192 _
   · have hp : Nat.toBytesPack ((rs.map Rlp.Item.toBytes).flatten).length =
         beBytes ((rs.map Rlp.Item.toBytes).flatten).length := toBytesPack_pos _ (by omega)
     simp only [h, ite_false, hp, List.cons_append, List.cons.injEq, and_true]
-    exact u8_add 247 _ (by decide)
+    exact u8_add 247 _
 
 theorem rlp_list (rs : List Rlp.Item) : Rlp.Item.toBytes (.list rs) = rlpList (rs.map Rlp.Item.toBytes) := by
   rw [Rlp.Item.toBytes, rlp_items]

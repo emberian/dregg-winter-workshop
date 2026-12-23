@@ -38,7 +38,7 @@ theorem toNat_rep0 : ∀ k : Nat, Bytes.toNat (List.replicate k 0) = 0
   | 0 => rfl
   | k + 1 => by rw [List.replicate_succ, Bytes.toNat_cons, toNat_rep0 k]; simp
 
-theorem toNat_take_drop (bs : Bytes) (l : Nat) (h : l ≤ bs.length) :
+theorem toNat_take_drop (bs : Bytes) (l : Nat) :
     Bytes.toNat (bs.take l) = Bytes.toNat bs / 256 ^ (bs.length - l) ∧
       Bytes.toNat (bs.drop l) = Bytes.toNat bs % 256 ^ (bs.length - l) := by
   have e := toNat_app (bs.take l) (bs.drop l)
@@ -74,10 +74,10 @@ theorem toNat_sliceD (xs : Bytes) (s l : Nat) :
   have hlen : (xs ++ List.replicate (s + l) 0).length = xs.length + s + l := by simp; omega
   have hys : Bytes.toNat (xs ++ List.replicate (s + l) 0) = Bytes.toNat xs * 256 ^ (s + l) := by
     rw [toNat_app, toNat_rep0, List.length_replicate, Nat.add_zero]
-  have hd := (toNat_take_drop (xs ++ List.replicate (s + l) 0) s (by rw [hlen]; omega)).2
+  have hd := (toNat_take_drop (xs ++ List.replicate (s + l) 0) s).2
   have hdl : ((xs ++ List.replicate (s + l) 0).drop s).length = xs.length + l := by
     rw [List.length_drop, hlen]; omega
-  have ht := (toNat_take_drop ((xs ++ List.replicate (s + l) 0).drop s) l (by rw [hdl]; omega)).1
+  have ht := (toNat_take_drop ((xs ++ List.replicate (s + l) 0).drop s) l).1
   rw [ht, hd, hys, hdl, hlen, show xs.length + s + l - s = xs.length + l by omega,
     show xs.length + l - l = xs.length by omega, Nat.pow_add 256 s l, ← Nat.mul_assoc,
     Nat.pow_add 256 xs.length l, Nat.mul_mod_mul_right]
@@ -333,7 +333,7 @@ def modMaxW (p : List SlabLin) : SlabM (List SlabLin) := do
   simp [modMaxW, selectW]
 
 theorem mod_max_step {L H s c u : Nat} (hH : H ≤ 2 ^ 256 - 2) (hL : L < 2 ^ 256)
-    (hs : s + 2 ^ 256 * c = L + H) (hc : c ≤ 1) (hsl : s < 2 ^ 256) (hu : u = s + c) :
+    (hs : s + 2 ^ 256 * c = L + H) (hsl : s < 2 ^ 256) (hu : u = s + c) :
     u < 2 ^ 256 ∧ (L + 2 ^ 256 * H) % (2 ^ 256 - 1) = if u = 2 ^ 256 - 1 then 0 else u := by
   have hM : (2 : Nat) ^ 256 = (2 ^ 256 - 1) + 1 := by omega
   have e1 : L + 2 ^ 256 * H = (L + H) + (2 ^ 256 - 1) * H := by
@@ -375,7 +375,7 @@ theorem modMaxW_sound (w : Nat → BitVec 64) {p : List SlabLin} (hl : p.length 
   have hc2 := bit0_le w u.2
   have hu2 : bit0 w u.2 = 0 := by omega
   rw [hu2, Nat.mul_zero, Nat.add_zero] at huv
-  obtain ⟨_, hmod⟩ := mod_max_step hHle hLt hsv hc1 hS huv
+  obtain ⟨_, hmod⟩ := mod_max_step hHle hLt hsv hS huv
   refine (selectW_sound w f (litLins 0) u.1 0 (Nat.toU256 (linsVal w u.1)) hfc
     ⟨rfl, linsVal_litLins w 0⟩ ⟨hu4, (toNat_lit_small hU).symm⟩).weaken fun r hr => ⟨hr.1, ?_⟩
   rw [hr.2, hsplit, hmod]

@@ -671,7 +671,7 @@ theorem leafPathW_sound (w : Nat → BitVec 64) (kw : WVec 4) (D : Nat) (hD : D 
     rw [hDe, hp_even]
     have hlen : (UInt8.ofNat 32 :: (wordBytes w kw.indices).drop (D / 2)).length = 33 - D / 2 := by
       rw [List.length_cons, List.length_drop, hKB]; omega
-    rw [rlpBytes_long (by rw [hlen]; omega) (by rw [hlen]; omega) (fun h => by rw [hlen] at h; omega), hlen]
+    rw [rlpBytes_long (by rw [hlen]; omega) (fun h => by rw [hlen] at h; omega), hlen]
     simp only [List.flatMap_cons, Seg.eval, he]
     rfl
   · next hod =>
@@ -697,7 +697,7 @@ theorem leafPathW_sound (w : Nat → BitVec 64) (kw : WVec 4) (D : Nat) (hD : D 
       have hlen : (UInt8.ofNat (48 + nibOf (wordBytes w kw.indices) D) ::
           (wordBytes w kw.indices).drop (D / 2 + 1)).length = 32 - D / 2 := by
         rw [List.length_cons, List.length_drop, hKB]; omega
-      rw [rlpBytes_long (by rw [hlen]; omega) (by rw [hlen]; omega) (fun h => by rw [hlen] at h; omega), hlen]
+      rw [rlpBytes_long (by rw [hlen]; omega) (fun h => by rw [hlen] at h; omega), hlen]
       simp only [List.flatMap_cons, Seg.eval, he, hb1, List.drop_zero]
       have : (le8 (hw.val w)).take 1 = [UInt8.ofNat (48 + nibOf (wordBytes w kw.indices) D)] := by
         show [byteOf (hw.val w) 0] = _

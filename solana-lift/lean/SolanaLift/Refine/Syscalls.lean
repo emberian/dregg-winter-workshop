@@ -353,7 +353,7 @@ theorem translate_stack_slice {cfgT : AgaveConfig} (hgap : cfgT.enableStackFrame
           simp only [beq_iff_eq] at hev
           generalize hD : vaddr.toNat - 8589934592 = D at hph hev ⊢
           have hd : 0 + D + len.toNat ≤ 2 ^ 32 := by omega
-          obtain ⟨hreg, hoff⟩ := split_addr (vaddr := vaddr) (R := 2) (k := 0) (size := 2 ^ 32) (by decide)
+          obtain ⟨hreg, hoff⟩ := split_addr (vaddr := vaddr) (R := 2) (k := 0) (size := 2 ^ 32)
             (by omega) hlen hd (Nat.le_refl _)
           exact ⟨translate_stack_gapped cfg s wr hgs hreg (by simpa using hoff) (by omega) (by omega),
             by omega⟩

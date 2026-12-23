@@ -67,17 +67,17 @@ def dummyBit (i : Nat) : Prop := i / 64 ∈ dummyGates
 
 instance (i : Nat) : Decidable (dummyBit i) := inferInstanceAs (Decidable (i / 64 ∈ dummyGates))
 
-theorem roundsOf_dummy (p' : Nat) (h : p' < 2) : roundsOf (22 + p') = 24 := by
+theorem roundsOf_dummy (p' : Nat) : roundsOf (22 + p') = 24 := by
   unfold roundsOf short
   rw [if_neg (by simp <;> omega)]
 
-theorem rcAt_dummy (p' r : Nat) (h : p' < 2) : rcAt (22 + p') r = rcAt 22 r := by
+theorem rcAt_dummy (p' r : Nat) : rcAt (22 + p') r = rcAt 22 r := by
   have e : short (22 + p') = false := by unfold short; simp <;> omega
   unfold rcAt
   rw [e]
   rfl
 
-theorem dummyGate_split (p' j r : Nat) (hp : p' < 2) (hj : j < 25) (hr : r < 24) :
+theorem dummyGate_split (p' j r : Nat) (hj : j < 25) (hr : r < 24) :
     dummyGate (r + 24 * (j + 25 * p')) = lane (22 + p') r j := by
   unfold dummyGate
   have e1 : (r + 24 * (j + 25 * p')) / 600 = p' := by omega
@@ -88,7 +88,7 @@ theorem dummyGate_split (p' j r : Nat) (hp : p' < 2) (hj : j < 25) (hr : r < 24)
 theorem dummyGate_inj {k k' : Nat} (hk : k < 1200) (hk' : k' < 1200) (h : dummyGate k = dummyGate k') :
     k = k' := by
   have hr : ∀ k, k < 1200 → k % 24 < roundsOf (22 + k / 600) := fun k hk => by
-    rw [roundsOf_dummy _ (by omega)]; omega
+    rw [roundsOf_dummy _]; omega
   obtain ⟨e1, e2, e3⟩ := lane_inj (by omega) (hr k hk) (by omega) (by omega) (hr k' hk') (by omega) h
   omega
 
@@ -109,7 +109,7 @@ theorem dummyGates_nodup : dummyGates.Nodup :=
 
 theorem dummyGate_lt {k : Nat} (hk : k < 1200) : dummyGate k < 16384 := by
   have := lane_lt (p := 22 + k / 600) (r := k % 24) (j := k / 24 % 25) (by omega)
-    (by rw [roundsOf_dummy _ (by omega)]; omega) (by omega)
+    (by rw [roundsOf_dummy _]; omega) (by omega)
   exact Nat.lt_trans this (by decide)
 
 /-- The dummy round gates are round gates of the graph. -/
@@ -120,7 +120,7 @@ theorem rowAt_dummy (k : Nat → BitVec 64) (p' r j : Nat) (hp : p' < 2) (hr : r
     refine List.mem_flatMap.2 ⟨22 + p', ?_, List.mem_map.2 ⟨r, ?_, rfl⟩⟩
     · simp only [List.mem_append, List.mem_cons, List.mem_range, List.not_mem_nil]
       omega
-    · rw [roundsOf_dummy _ hp]; exact List.mem_range.2 hr
+    · rw [roundsOf_dummy _]; exact List.mem_range.2 hr
   have hg : (lane (22 + p') r j, roundRow (22 + p') r j) ∈ gates k :=
     List.mem_append_left _ (List.mem_flatMap.2 ⟨_, hx, List.mem_map.2 ⟨j, List.mem_range.2 hj, rfl⟩⟩)
   exact (rowAt_mem hg).1
@@ -287,7 +287,7 @@ theorem rotation_spec {op : SlabShiftOp} {s : Nat} (h : rotation op = some s) :
 
 /-- A rotated term's weights, summed over the gate bits. -/
 theorem mle_termW_rot (two : ∀ x : R, add x x = zero) (u v S : List R) (hu : u.length = 20)
-    (hv : v.length = 20) (x : Nat × SlabShiftOp) {s : Nat} (h : rotation x.2 = some s) :
+    (x : Nat × SlabShiftOp) {s : Nat} (h : rotation x.2 = some s) :
     mle (fun b => termW (v.take 6) S x b) (u.take 6) = mul (rotV u v s) (tab S x.1) := by
   obtain ⟨hs, hm⟩ := rotation_spec h
   have h6 : (u.take 6).length = 6 := by simp [hu]
@@ -389,7 +389,7 @@ theorem terms_read (two : ∀ x : R, add x x = zero) (u v : List R) (hu : u.leng
     congr 1
     unfold readOf at ht
     rcases hq : place x.1 with _ | q <;> rcases hs : rotation x.2 with _ | s <;> simp [hq, hs] at ht
-    rw [mle_termW_rot two u v _ hu hv x hs, tab_place v hv hq]
+    rw [mle_termW_rot two u v _ hu x hs, tab_place v hv hq]
     cases t with
     | mk tx tp ty tl tr =>
     by_cases e : q.round = r + 3
@@ -604,8 +604,8 @@ theorem regular_spec {p' j : Nat} (hp : p' < 2) (hj : j < 25) :
 
 /-! ## Bounds of decoded places and reads -/
 
-theorem readOf_ok {r : Nat} {x : Nat × SlabShiftOp} {t : Read} (h : readOf r x = some t)
-    (hx : x.1 < 16384) : t.x < 4 ∧ t.y < 8 ∧ t.rot < 64 := by
+theorem readOf_ok {r : Nat} {x : Nat × SlabShiftOp} {t : Read} (h : readOf r x = some t) :
+    t.x < 4 ∧ t.y < 8 ∧ t.rot < 64 := by
   unfold readOf at h
   rcases hq : place x.1 with _ | q <;> rcases hs : rotation x.2 with _ | s <;> simp [hq, hs] at h
   obtain ⟨-, h2, -, h4, -⟩ := place_spec hq
@@ -627,25 +627,25 @@ theorem readOf_ok {r : Nat} {x : Nat × SlabShiftOp} {t : Read} (h : readOf r x 
     · simp [e, e'] at h
 
 theorem reads_ok {r : Nat} : ∀ (ts : List (Nat × SlabShiftOp)) (rs : List Read),
-    ts.mapM (readOf r) = some rs → (∀ x ∈ ts, x.1 < 16384) →
+    ts.mapM (readOf r) = some rs →
       ∀ t ∈ rs, t.x < 4 ∧ t.y < 8 ∧ t.rot < 64
-  | [], rs, h, _ => by
+  | [], rs, h => by
     simp only [List.mapM_nil, pure, Option.some.injEq] at h
     subst h
     intro t ht
     cases ht
-  | x :: ts, rs, h, hb => by
+  | x :: ts, rs, h => by
     rcases ht : readOf r x with _ | t <;> rcases hrest : ts.mapM (readOf r) with _ | rest <;>
       simp [List.mapM_cons, ht, hrest] at h
     subst h
     intro t' ht'
     rcases List.mem_cons.1 ht' with rfl | ht'
-    · exact readOf_ok ht (hb x List.mem_cons_self)
-    · exact reads_ok ts rest hrest (fun y hy => hb y (List.mem_cons_of_mem _ hy)) t' ht'
+    · exact readOf_ok ht
+    · exact reads_ok ts rest hrest t' ht'
 
 /-- A decoded lane's place and reads are inside the kernel's tables. -/
 theorem decode_ok {p r j : Nat} {g0 : Place} {ss : List (Lit × List Read)}
-    (h : decode p r j = some (g0, ss)) (hl : lane p r j < 16384) (hf : RowFits (roundRow p r j)) :
+    (h : decode p r j = some (g0, ss)) :
     (g0.x < 4 ∧ g0.y < 8) ∧ ∀ s ∈ ss, ∀ t ∈ s.2, t.x < 4 ∧ t.y < 8 ∧ t.rot < 64 := by
   obtain ⟨gp, hp, -, rfl, hm⟩ := decode_spec h
   obtain ⟨-, h2, -, h4, -⟩ := place_spec hp
@@ -654,9 +654,9 @@ theorem decode_ok {p r j : Nat} {g0 : Place} {ss : List (Lit × List Read)}
   intro s hs
   simp only [List.mem_cons, List.not_mem_nil, or_false] at hs
   rcases hs with rfl | rfl | rfl
-  · exact reads_ok _ _ (side_spec h0).2 hf.1
-  · exact reads_ok _ _ (side_spec h1).2 hf.2.1
-  · exact reads_ok _ _ (side_spec h2).2 hf.2.2
+  · exact reads_ok _ _ (side_spec h0).2
+  · exact reads_ok _ _ (side_spec h1).2
+  · exact reads_ok _ _ (side_spec h2).2
 
 /-! ## The kernel's forms, by name -/
 
@@ -808,7 +808,7 @@ theorem lit_rounds (p' : Nat) (hp : p' < 2) (l : Lit) :
     rw [total_range]
     refine sumTo_congr _ fun r _ => ?_
     show mul _ (bitsOn (rcAt (22 + p') r) _) = _
-    rw [rcAt_dummy p' r hp]
+    rw [rcAt_dummy p' r]
 
 theorem word_rounds (t : Read) :
     sumTo (fun r => mul (roundW u (r + 3)) (wordR u v t r)) 24 = wordK u v t := by
@@ -842,7 +842,7 @@ theorem dummy_sum (two : ∀ x : R, add x x = zero) (u : List R) (hu : u.length 
     sumTo_mul_split]
   refine sumTo_congr _ fun p' hp => sumTo_congr _ fun j hj => sumTo_congr _ fun r hr => ?_
   show mul (tab _ (dummyGate (r + 24 * (j + 25 * p')))) (mle (F (dummyGate (r + 24 * (j + 25 * p')))) _) = _
-  rw [dummyGate_split p' j r hp hj hr]
+  rw [dummyGate_split p' j r hj hr]
 
 theorem dummyPorts_eq : dummyPorts = (List.range 2).map (22 + ·) := rfl
 
@@ -858,8 +858,8 @@ theorem naiveParts_sum (F : Place × List (Lit × List Read) → R) :
 
 theorem dummy_lane_ok {p' j : Nat} (hp : p' < 2) (hj : j < 25) :
     lane (22 + p') 0 j < 16384 ∧ RowFits (roundRow (22 + p') 0 j) :=
-  ⟨Nat.lt_trans (lane_lt (by omega) (by rw [roundsOf_dummy p' hp]; decide) hj) (by decide),
-    roundRow_fits (by omega) (by rw [roundsOf_dummy p' hp]; decide) hj⟩
+  ⟨Nat.lt_trans (lane_lt (by omega) (by rw [roundsOf_dummy p']; decide) hj) (by decide),
+    roundRow_fits (by omega) (by rw [roundsOf_dummy p']; decide) hj⟩
 
 /-- **The dummy rounds' constant**, lane by lane, summed over the rounds. -/
 theorem dummyConst_lanes (two : ∀ x : R, add x x = zero)
@@ -950,8 +950,7 @@ theorem kernelNaive_dummy (two : ∀ x : R, add x x = zero)
   · rw [naive_offset, eval_sum, List.map_map, naiveParts_sum, dummyConst_lanes two pub u g hu]
     refine sumTo_congr _ fun p' hp => sumTo_congr _ fun j hj => ?_
     obtain ⟨⟨g0, ss⟩, hx⟩ := regular_spec hp hj
-    obtain ⟨hl, hf⟩ := dummy_lane_ok hp hj
-    obtain ⟨⟨gx, gy⟩, -⟩ := decode_ok (hx 0 (by decide)) hl hf
+    obtain ⟨⟨gx, gy⟩, -⟩ := decode_ok (hx 0 (by decide))
     rw [hx 0 (by decide)]
     show add ((constF (g0, ss)).eval _) zero = add _ zero
     refine congrArg (add · zero) ?_
@@ -963,8 +962,7 @@ theorem kernelNaive_dummy (two : ∀ x : R, add x x = zero)
   · rw [naive_linear, eval_sum, List.map_map, naiveParts_sum, dummyMatrix_lanes two pub u v g hu hv]
     refine sumTo_congr _ fun p' hp => sumTo_congr _ fun j hj => ?_
     obtain ⟨⟨g0, ss⟩, hx⟩ := regular_spec hp hj
-    obtain ⟨hl, hf⟩ := dummy_lane_ok hp hj
-    obtain ⟨⟨gx, gy⟩, hr⟩ := decode_ok (hx 0 (by decide)) hl hf
+    obtain ⟨⟨gx, gy⟩, hr⟩ := decode_ok (hx 0 (by decide))
     rw [hx 0 (by decide)]
     show add ((matF (g0, ss)).eval _) zero = add _ zero
     refine congrArg (add · zero) ?_
@@ -1001,7 +999,7 @@ theorem dummyBit_round {i : Nat} (h : dummyBit i) : ¬ exitBit i := by
   have hk := List.mem_range.1 hk
   have hl : dummyGate k < ordinaryAt :=
     lane_lt (p := 22 + k / 600) (r := k % 24) (j := k / 24 % 25) (by omega)
-      (by rw [roundsOf_dummy _ (by omega)]; omega) (by omega)
+      (by rw [roundsOf_dummy _]; omega) (by omega)
   unfold exitBit
   rw [e] at hl
   omega

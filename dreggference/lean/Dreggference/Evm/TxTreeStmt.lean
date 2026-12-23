@@ -413,7 +413,7 @@ def rootCore {block : BlockContext} {tx : Jaune.Transaction} (snd t : Address)
       | some dD =>
         obtain ⟨d, D⟩ := dD
         exact getCode_of_view hc (hvD d D rfl) hcode
-    have htop := topRuns_auth hc hI.1 hsg hto hsk hen hA hdelA (pc := pc)
+    have htop := topRuns_auth hc hI.1 hsg hsk hen hA hdelA (pc := pc)
       (by rw [hpc, Option.map_eq_none_iff]) hadm
     have htf := atop_facts block st a tx t ws (dl.map Prod.fst)
     -- the frame's entry

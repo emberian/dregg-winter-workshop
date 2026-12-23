@@ -135,7 +135,7 @@ theorem fieldSegs_eval (w : Nat → BitVec 64) (vw : List Nat) (x : Jaune.U256)
     simp only [Cls.ok, Bool.and_eq_true, decide_eq_true_eq] at hc
     rw [beBytes_toBytes x L hc.1 hc.2 h.zero h.lead]
     have hlen : (x.toBytes.drop (32 - L)).length = L := by simp [hl]; omega
-    rw [rlpBytes_long (by omega) (by omega) (fun h1 => by
+    rw [rlpBytes_long (by omega) (fun h1 => by
       rw [headD_drop]; have := h.big (by omega); rwa [show 32 - L = 31 by omega]), hlen]
     simp only [fieldSegs, List.flatMap_cons, List.flatMap_nil, Seg.eval, List.append_nil, hx]
     rw [List.take_of_length_le (by omega)]
