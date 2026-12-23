@@ -177,18 +177,18 @@ def descAt (D : ByteArray) (dOff i : Nat) : Svm.Sys.SliceDesc :=
 namespace Sys
 open Svm Svm.Sys
 
-/-- **A descriptor array.** At most 10,000 descriptors (within the runtime's count limit `mc`, if
+/-- **A descriptor array.** At most 20,000 descriptors (within the runtime's count limit `mc`, if
 any) trjitt reads from the stack, the heap or the read-only image at a host offset that is a
 multiple of 8 decode, on the runtime's side, to the words trjitt reads. -/
 theorem Ret.readSliceDescs_frame {c : SyscallCfg} {p : Svm.Program} (hcr : CfgRel c.vm p)
     {j : GuestMem} {st : SysState} (hm : MemRel p.memCfg j st.vm.mem) (hcfg : st.memCfg = p.memCfg)
-    {v n : UInt64} (hn : n ≤ 10000) {D : ByteArray} {dOff : Nat}
+    {v n : UInt64} (hn : n ≤ 20000) {D : ByteArray} {dOff : Nat}
     (hres : resolveReadSlice c.vm j v (n * 16) = some (D, dOff))
     (hal : n ≠ 0 → ∃ off, fixedHostOffset c.vm j v (n * 16) = some off ∧ off % 8 = 0)
     (mc : Option (Nat × SyscallErr)) (hmc : ∀ lim e, mc = some (lim, e) → n.toNat ≤ lim) :
     Ret (readSliceDescs v.toNat n.toNat mc) st
       ((Array.range n.toNat).map (descAt D dOff)) st := by
-  have hn' : n.toNat ≤ 10000 := UInt64.le_iff_toNat_le.mp hn
+  have hn' : n.toNat ≤ 20000 := UInt64.le_iff_toNat_le.mp hn
   have h16 : (n * 16).toNat = n.toNat * 16 := by
     rw [UInt64.toNat_mul]; show n.toNat * 16 % 2 ^ 64 = _; omega
   have hsat : satMul n.toNat SliceDesc.size = n.toNat * 16 := by
