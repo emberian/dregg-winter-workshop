@@ -848,6 +848,7 @@ dependencies = [
  "dsig-binfield",
  "dsig-field",
  "dsig-lattice-pcs",
+ "dsig-projection",
  "dsig-whir",
  "hfhss-benches",
  "serde",
@@ -2469,6 +2470,15 @@ version = "0.1.0"
 dependencies = [
  "dsig-field",
  "dsig-lattice-pcs",
+ "dsig-whir",
+]
+
+[[package]]
+name = "dsig-projection"
+version = "0.1.0"
+dependencies = [
+ "dsig-binfield",
+ "dsig-field",
  "dsig-whir",
 ]
 

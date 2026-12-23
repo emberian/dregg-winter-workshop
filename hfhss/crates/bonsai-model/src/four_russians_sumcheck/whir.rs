@@ -30,9 +30,10 @@
 //!    of linear information about `X * W^T`).
 
 use dsig_field::rng::XofRng;
-use dsig_field::transcript::Transcript as DsigTranscript;
 use dsig_whir::merkle::Digest as WhirDigest;
 use dsig_whir::{Commitment, ProverState, WhirParams, WhirProof};
+
+use dsig_projection::{chained_whir_transcript, prove_inner_sumcheck, whir_params, TableLayout, MAX_PREFILL_TOKENS};
 
 use super::{
     bind_x_rows, commit_fp_matrix, decode_4_trits, eq_evals, eval_deg2_at, eval_w_mle_four_russians,
@@ -41,124 +42,11 @@ use super::{
     PTQ1_0_BLOCK_ELEMS,
 };
 
-/// Smallest table WHIR has a shipped schedule for in both modes.
-pub const MIN_WHIR_TABLE_VARS: usize = 8;
-/// Largest shipped WHIR schedule (`2^30` cells).
-pub const MAX_WHIR_TABLE_VARS: usize = 30;
-/// Largest token count of one projection.
-pub const MAX_PREFILL_TOKENS: usize = 1 << 16;
-
 const CHECKPOINT_DOMAIN: &[u8] = b"dww/4r-whir-checkpoint/v1";
 const OPEN_WEIGHT_DOMAIN: &[u8] = b"dww/4r-open-weights/v1";
 const BATCH_DOMAIN: &[u8] = b"dww/4r-batched-prefill/v1";
 const WHIR_WEIGHTS_TR: &[u8] = b"dww/4r-whir-weights/v1";
 const WHIR_ACTS_TR: &[u8] = b"dww/4r-whir-activations/v1";
-
-// =================================================================================================
-// Table layout: power-of-two slots aligned to their own size
-// =================================================================================================
-
-/// One `rows x cols` matrix in a [`TableLayout`]: cell `(r, c)` is table index
-/// `offset + r * 2^col_vars + c`, and `offset` is a multiple of `2^(row_vars + col_vars)`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TableSlot {
-    pub rows: usize,
-    pub cols: usize,
-    pub row_vars: usize,
-    pub col_vars: usize,
-    pub offset: usize,
-}
-
-impl TableSlot {
-    pub fn vars(&self) -> usize {
-        self.row_vars + self.col_vars
-    }
-}
-
-/// Several matrices in one multilinear table of `2^num_vars` cells. Slots are placed largest
-/// first, so each lands on a multiple of its own size and a claim on matrix `i` at `(r_row, r_col)`
-/// is a claim on the table at [`TableLayout::point`] (the slot's high variables fixed to the bits
-/// of `offset >> vars`). Cells outside every slot are zero.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TableLayout {
-    pub num_vars: usize,
-    pub slots: Vec<TableSlot>,
-}
-
-impl TableLayout {
-    /// The layout of `shapes` (`(rows, cols)` each), in the given order.
-    pub fn plan(shapes: &[(usize, usize)]) -> Result<Self, SumcheckVerifyError> {
-        if shapes.is_empty() || shapes.iter().any(|&(r, c)| r == 0 || c == 0) {
-            return Err(SumcheckVerifyError::InvalidShape("table layout needs non-empty matrices".into()));
-        }
-        let mut slots: Vec<TableSlot> = shapes
-            .iter()
-            .map(|&(rows, cols)| TableSlot { rows, cols, row_vars: log2_ceil(rows), col_vars: log2_ceil(cols), offset: 0 })
-            .collect();
-        if slots.iter().any(|s| s.vars() > MAX_WHIR_TABLE_VARS) {
-            return Err(SumcheckVerifyError::InvalidShape("matrix exceeds the largest WHIR table".into()));
-        }
-        let mut order: Vec<usize> = (0..slots.len()).collect();
-        order.sort_by_key(|&i| std::cmp::Reverse(slots[i].vars()));
-        let mut next = 0usize;
-        for i in order {
-            slots[i].offset = next;
-            next += 1usize << slots[i].vars();
-        }
-        let num_vars = log2_ceil(next).max(MIN_WHIR_TABLE_VARS);
-        if num_vars > MAX_WHIR_TABLE_VARS {
-            return Err(SumcheckVerifyError::InvalidShape(format!(
-                "joint table needs 2^{num_vars} cells (> 2^{MAX_WHIR_TABLE_VARS})"
-            )));
-        }
-        Ok(Self { num_vars, slots })
-    }
-
-    /// The table point of matrix `slot` at row point `r_row` and column point `r_col`.
-    pub fn point(&self, slot: usize, r_row: &[B61Ext5], r_col: &[B61Ext5]) -> Vec<B61Ext5> {
-        let s = &self.slots[slot];
-        assert!(r_row.len() == s.row_vars && r_col.len() == s.col_vars, "slot point arity");
-        let mut pt = Vec::with_capacity(self.num_vars);
-        pt.extend_from_slice(r_col);
-        pt.extend_from_slice(r_row);
-        let hi = s.offset >> s.vars();
-        pt.extend((0..self.num_vars - s.vars()).map(|b| B61Ext5::from_u64(((hi >> b) & 1) as u64)));
-        pt
-    }
-
-    /// Canonical bytes: `num_vars`, slot count, then `(rows, cols, offset)` per slot.
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(16 + 24 * self.slots.len());
-        out.extend_from_slice(&(self.num_vars as u64).to_le_bytes());
-        out.extend_from_slice(&(self.slots.len() as u64).to_le_bytes());
-        for s in &self.slots {
-            out.extend_from_slice(&(s.rows as u64).to_le_bytes());
-            out.extend_from_slice(&(s.cols as u64).to_le_bytes());
-            out.extend_from_slice(&(s.offset as u64).to_le_bytes());
-        }
-        out
-    }
-
-    fn zero_table(&self) -> Vec<Fp> {
-        vec![Fp::ZERO; 1usize << self.num_vars]
-    }
-
-    /// Copy a row-major `rows x cols` matrix into its slot.
-    fn fill_dense(&self, table: &mut [Fp], slot: usize, data: &[Fp]) {
-        let s = &self.slots[slot];
-        debug_assert_eq!(data.len(), s.rows * s.cols);
-        let stride = 1usize << s.col_vars;
-        for (r, row) in data.chunks_exact(s.cols).enumerate() {
-            let at = s.offset + r * stride;
-            table[at..at + s.cols].copy_from_slice(row);
-        }
-    }
-}
-
-pub(super) fn whir_params(num_vars: usize, zk: bool) -> Result<WhirParams, SumcheckVerifyError> {
-    WhirParams::new(num_vars, zk)
-        .map_err(|e| SumcheckVerifyError::InvalidShape(format!("no shipped WHIR schedule for 2^{num_vars} (zk={zk}): {e:?}")))
-}
 
 // =================================================================================================
 // Joint weight checkpoint
@@ -563,51 +451,10 @@ fn absorb_whir_commitment(tr: &mut FourRussiansTranscript, layout: &TableLayout,
     tr.absorb_bytes(b"act_commitment", &c.to_bytes());
 }
 
-/// A WHIR transcript chained to the current state of the outer transcript.
-pub(super) fn chained_whir_transcript(tr: &FourRussiansTranscript, domain: &[u8]) -> DsigTranscript {
-    let mut t = DsigTranscript::new(domain);
-    t.absorb(b"4r-state", &tr.digest());
-    t
-}
-
 struct ProjectionChallenges {
     r_t: Vec<B61Ext5>,
     r_n: Vec<B61Ext5>,
     r_k: Vec<B61Ext5>,
-}
-
-/// One inner-dimension sumcheck over `f(k) = X~(r_t, k)`, `g(k) = W~(r_n, k)` (both `2^log_k`).
-pub(super) fn prove_inner_sumcheck(
-    tr: &mut FourRussiansTranscript,
-    mut f: Vec<B61Ext5>,
-    mut g: Vec<B61Ext5>,
-    log_k: usize,
-) -> (Vec<(B61Ext5, B61Ext5, B61Ext5)>, Vec<B61Ext5>, B61Ext5, B61Ext5) {
-    let mut round_polys = Vec::with_capacity(log_k);
-    let mut r_k = Vec::with_capacity(log_k);
-    let mut len = f.len();
-    for _ in 0..log_k {
-        let half = len / 2;
-        let (mut q0, mut q1, mut q2) = (B61Ext5::ZERO, B61Ext5::ZERO, B61Ext5::ZERO);
-        for b in 0..half {
-            let (f0, f1, g0, g1) = (f[2 * b], f[2 * b + 1], g[2 * b], g[2 * b + 1]);
-            q0 = q0 + f0 * g0;
-            q1 = q1 + f1 * g1;
-            q2 = q2 + (f1 + f1 - f0) * (g1 + g1 - g0);
-        }
-        tr.absorb_ext5(b"q0", q0);
-        tr.absorb_ext5(b"q1", q1);
-        tr.absorb_ext5(b"q2", q2);
-        let r = tr.challenge_ext5(b"r_k");
-        round_polys.push((q0, q1, q2));
-        r_k.push(r);
-        for b in 0..half {
-            f[b] = f[2 * b] + (f[2 * b + 1] - f[2 * b]) * r;
-            g[b] = g[2 * b] + (g[2 * b + 1] - g[2 * b]) * r;
-        }
-        len = half;
-    }
-    (round_polys, r_k, f[0], g[0])
 }
 
 /// Prove a prefill block over `checkpoint` (see the module docs). With

@@ -40,10 +40,11 @@ mod registered;
 pub mod segmented;
 pub mod whir;
 
+pub use dsig_projection::{TableLayout, TableSlot};
 pub use whir::{
     prove_batched_prefill_four_russians_whir, verify_batched_prefill_four_russians_open_weight,
     verify_batched_prefill_four_russians_whir, ActivationBinding, ActivationOpening, BatchedPrefillProof,
-    BatchedProjectionProof, PrefillProjection, TableLayout, TableSlot, WeightAuth, WhirCheckpointPublic,
+    BatchedProjectionProof, PrefillProjection, WeightAuth, WhirCheckpointPublic,
     WhirModelCheckpoint,
 };
 
@@ -61,7 +62,12 @@ use dsig_lattice_pcs::prover::OuterLab71Proof;
 use dsig_lattice_pcs::ring71::SecurityTier as OuterLab71SecurityTier;
 use dsig_lattice_pcs::ternary_bonsai::{CompactTernaryState, PackedTernaryTile};
 use dsig_lattice_pcs::verifier::verify_open;
-use hfhss_benches::{add_p61, reduce_p61_u128, sub_p61};
+use dsig_projection::{absorb_le_words, bind_x_rows, eval_deg2_at, eval_x_mle, eval_y_mle, log2_ceil, reduce_p61_lt_8p};
+pub use dsig_projection::{
+    commit_fp_matrix, eq_evals, fp_from_i128, fp_from_i64, fp_to_centered_i64, SumcheckVerifyError,
+    Transcript as FourRussiansTranscript, ACTIVATION_COMMIT_DOMAIN,
+};
+use hfhss_benches::{add_p61, sub_p61};
 pub use hfhss_benches::{B61Ext5, Fp, P61};
 
 use crate::hadamard::BonsaiPacked;
@@ -118,45 +124,6 @@ const HOISTED_LUT_STRIP_BATCH: usize = 1792; // 256 * 7 strips (~5.8 MiB)
 /// Maximum strips added into `u64` accumulators before a `P61` fold:
 /// `acc_prev < P61` + `7 * (P61 - 1)` `< 8 * P61 < 2^64` (strictly overflow-free!).
 const LAZY_STRIPS_PER_REDUCE: usize = 7;
-const MASK61: u64 = (1u64 << 61) - 1;
-
-// =================================================================================================
-// Typed Verification Errors
-// =================================================================================================
-
-/// Structured error returned by Four-Russians sumcheck, stapled window, and VRF inverse-CDF verifiers.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SumcheckVerifyError {
-    InvalidShape(String),
-    WeightCommitmentMismatch,
-    ActivationCommitmentMismatch,
-    OutputCommitmentMismatch,
-    InitialClaimMismatch,
-    RoundSumMismatch { round: usize },
-    FinalEvaluationMismatch,
-    WeightOpeningMismatch,
-    ActivationOpeningMismatch,
-    VrfServerCommitMismatch,
-    VrfUniformMismatch,
-    VrfCdfBoundViolation { c_lo: u64, c_hi: u64, u_t: u64 },
-    VrfMerkleRootMismatch,
-    VrfZeroProbabilityToken,
-    VrfTotalMassMismatch,
-    VrfPathLengthMismatch,
-    VrfPaddingMassNonZero,
-    VrfOverflow,
-    /// The proof omits its `PTQ1_0` group-scale table and the verifier holds no table for that
-    /// `scale_commit`.
-    ScaleTableUnavailable,
-}
-
-impl std::fmt::Display for SumcheckVerifyError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{self:?}")
-    }
-}
-
-impl std::error::Error for SumcheckVerifyError {}
 
 // =================================================================================================
 // Global Cached `Standard128` `OuterLab71` Parameters (Setup Once per `tile_vars`)
@@ -256,13 +223,6 @@ pub fn compute_outerlab_weight_root(
 // =================================================================================================
 
 #[inline(always)]
-fn reduce_p61_lt_8p(x: u64) -> u64 {
-    let q = x >> 61;
-    let r = (x & MASK61) + (q << 54) - q;
-    if r >= P61 { r - P61 } else { r }
-}
-
-#[inline(always)]
 fn ext5_add_limbs(a: [u64; 5], b: [u64; 5]) -> [u64; 5] {
     [
         add_p61(a[0], b[0]),
@@ -282,110 +242,6 @@ fn ext5_sub_limbs(a: [u64; 5], b: [u64; 5]) -> [u64; 5] {
         sub_p61(a[3], b[3]),
         sub_p61(a[4], b[4]),
     ]
-}
-
-#[inline(always)]
-fn ext5_to_bytes(e: B61Ext5) -> [u8; 40] {
-    let limbs = e.to_raw_u64s();
-    let mut out = [0u8; 40];
-    for i in 0..5 {
-        out[8 * i..8 * i + 8].copy_from_slice(&limbs[i].to_le_bytes());
-    }
-    out
-}
-
-/// Convert a signed `i64` activation or dot-product scalar into canonical `Fp` (`Fp61`).
-#[inline(always)]
-pub fn fp_from_i64(v: i64) -> Fp {
-    Fp::from_i64(v)
-}
-
-/// Convert an arbitrary `i128` into canonical `Fp` (`Fp61`).
-#[inline(always)]
-pub fn fp_from_i128(v: i128) -> Fp {
-    let r = reduce_p61_u128(v.unsigned_abs());
-    let c = if v < 0 && r != 0 { P61 - r } else { r };
-    Fp::from_canonical(c).expect("reduced mod P61")
-}
-
-/// Convert a canonical `Fp` element back into centered signed `i64` in `[-(P61-1)/2, +(P61-1)/2]`.
-#[inline(always)]
-pub fn fp_to_centered_i64(v: Fp) -> i64 {
-    let raw = v.value();
-    if raw > P61 / 2 {
-        -((P61 - raw) as i64)
-    } else {
-        raw as i64
-    }
-}
-
-// =================================================================================================
-// Domain-Separated TurboSHAKE256 Fiat-Shamir Transcript
-// =================================================================================================
-
-/// Running `TurboSHAKE256` Fiat-Shamir sponge transcript for Four-Russians sumchecks and stapled proofs.
-#[derive(Clone, Debug)]
-pub struct FourRussiansTranscript {
-    state: [u8; 32],
-    counter: u64,
-}
-
-impl FourRussiansTranscript {
-    pub fn new(domain: &[u8]) -> Self {
-        let mut state = [0u8; 32];
-        let mut buf = Vec::with_capacity(24 + domain.len());
-        buf.extend_from_slice(b"dww/4r-sumcheck/v2");
-        buf.extend_from_slice(&(domain.len() as u32).to_le_bytes());
-        buf.extend_from_slice(domain);
-        turboshake256(&buf, 0x1F, &mut state);
-        Self { state, counter: 0 }
-    }
-
-    pub fn absorb_bytes(&mut self, tag: &[u8], data: &[u8]) {
-        let mut buf = Vec::with_capacity(44 + tag.len() + data.len());
-        buf.extend_from_slice(&self.state);
-        buf.extend_from_slice(&(tag.len() as u32).to_le_bytes());
-        buf.extend_from_slice(tag);
-        buf.extend_from_slice(&(data.len() as u64).to_le_bytes());
-        buf.extend_from_slice(data);
-        turboshake256(&buf, 0x1F, &mut self.state);
-    }
-
-    pub fn absorb_u64(&mut self, tag: &[u8], v: u64) {
-        self.absorb_bytes(tag, &v.to_le_bytes());
-    }
-
-    pub fn absorb_ext5(&mut self, tag: &[u8], e: B61Ext5) {
-        self.absorb_bytes(tag, &ext5_to_bytes(e));
-    }
-
-    /// Squeeze one canonical `B61Ext5` challenge via rejection-free 128-bit reduction (`bias < 2^-67`).
-    pub fn challenge_ext5(&mut self, label: &[u8]) -> B61Ext5 {
-        let ctr = self.counter;
-        self.counter += 1;
-        let mut inp = Vec::with_capacity(48 + label.len());
-        inp.extend_from_slice(&self.state);
-        inp.extend_from_slice(&(label.len() as u32).to_le_bytes());
-        inp.extend_from_slice(label);
-        inp.extend_from_slice(&ctr.to_le_bytes());
-        let mut raw = [0u8; 80];
-        turboshake256(&inp, 0x1F, &mut raw);
-        let mut limbs = [0u64; 5];
-        for i in 0..5 {
-            let w = u128::from_le_bytes(raw[16 * i..16 * i + 16].try_into().unwrap());
-            limbs[i] = reduce_p61_u128(w);
-        }
-        self.absorb_bytes(b"chal", &raw);
-        B61Ext5::from_raw_u64s(limbs).expect("canonical P61 limbs")
-    }
-
-    pub fn challenge_vec(&mut self, label: &[u8], n: usize) -> Vec<B61Ext5> {
-        (0..n).map(|_| self.challenge_ext5(label)).collect()
-    }
-
-    pub fn digest(&self) -> [u8; 32] {
-        self.state
-    }
 }
 
 // =================================================================================================
@@ -1016,23 +872,6 @@ impl PackedFourRussiansTernary {
 // Multilinear Equality Table `eq(r, x)` & Hoisted-LUT Four-Russians `W~(r_2, k)` Kernel
 // =================================================================================================
 
-/// Expand the multilinear equality table `eq(r, i) = prod_b ((1 - r_b)(1 - i_b) + r_b * i_b)`
-/// for `i = 0 .. (1 << r.len())` (LSB-first indexing: bit `b` of `i` matches `r[b]`).
-pub fn eq_evals(r: &[B61Ext5]) -> Vec<B61Ext5> {
-    assert!(r.len() < usize::BITS as usize, "equality table too large");
-    let mut table = vec![B61Ext5::ZERO; 1usize << r.len()];
-    table[0] = B61Ext5::ONE;
-    for (bit, &ri) in r.iter().enumerate() {
-        let (lo, hi) = table.split_at_mut(1usize << bit);
-        for (v, next) in lo.iter_mut().zip(hi) {
-            // v * (1 - ri) = v - v * ri. Reuse the high branch product.
-            *next = *v * ri;
-            *v = *v - *next;
-        }
-    }
-    table
-}
-
 /// Evaluate the `81`-entry Four-Russians lookup table for 4 `B61Ext5` row weights `(e0, e1, e2, e3)`
 /// using **80 `Ext5` additions/subtractions and ZERO multiplications**.
 #[inline]
@@ -1338,28 +1177,6 @@ pub fn eval_w_mle_point(w: &PackedFourRussiansTernary, r2: &[B61Ext5], r3: &[B61
 // Thaler MatMul Sumcheck + `Standard128` `OuterLab71` Weight PCS Opening (`F1.1a`)
 // =================================================================================================
 
-// Keep the canonical little-endian representation independent of host
-// layout. Eight rate blocks amortize absorption without staging a full matrix.
-fn absorb_le_words<T>(hash: &mut TurboShake256, values: &[T], encode: impl Fn(&T) -> [u8; 8]) {
-    let mut buf = [0u8; 8 * dsig_field::keccak::RATE];
-    for chunk in values.chunks(buf.len() / 8) {
-        let bytes = &mut buf[..chunk.len() * 8];
-        for (dst, value) in bytes.chunks_exact_mut(8).zip(chunk) {
-            dst.copy_from_slice(&encode(value));
-        }
-        hash.absorb(bytes);
-    }
-}
-
-/// Commit to an `Fp61` matrix/vector slice (`rows x cols`) using `TurboSHAKE256`.
-pub fn commit_fp_matrix(tag: &[u8], rows: usize, cols: usize, data: &[Fp]) -> [u8; 32] {
-    assert_eq!(data.len(), rows * cols);
-    let mut hash = TurboShake256::new(0x1F);
-    hash.absorb(tag).absorb_u64(rows as u64).absorb_u64(cols as u64);
-    absorb_le_words(&mut hash, data, |x| x.value().to_le_bytes());
-    hash.digest32()
-}
-
 /// Degree-3 `(r, g)` scale-product sumcheck reducing `W~(r_2, r_3) = sum_{r, g} eq(r_2, r)
 /// eq(r_{3,hi}, g) * M[r, g] * T(r, g, r_{3,lo})` to a pure norm-1 ternary evaluation `eval_t`
 /// opened under `Standard128` `OuterLab71` `ColumnKind::Ternary` and a scale evaluation `eval_m`
@@ -1439,17 +1256,6 @@ impl FourRussiansMatMulProof {
 }
 
 #[inline]
-fn eval_deg2_at(q0: B61Ext5, q1: B61Ext5, q2: B61Ext5, r: B61Ext5) -> B61Ext5 {
-    let one = B61Ext5::ONE;
-    let two = B61Ext5::from_u64(2);
-    let inv2 = Fp::INV_2;
-    let l0 = ((r - one) * (r - two)).mul_base(inv2);
-    let l1 = B61Ext5::ZERO - (r * (r - two));
-    let l2 = (r * (r - one)).mul_base(inv2);
-    q0 * l0 + q1 * l1 + q2 * l2
-}
-
-#[inline]
 fn eval_deg3_at(p: [B61Ext5; 4], r: B61Ext5) -> B61Ext5 {
     let one = B61Ext5::ONE;
     let two = B61Ext5::from_u64(2);
@@ -1462,59 +1268,6 @@ fn eval_deg3_at(p: [B61Ext5; 4], r: B61Ext5) -> B61Ext5 {
     let l2 = B61Ext5::ZERO - (r * r1 * r3).mul_base(Fp::INV_2);
     let l3 = (r * r1 * r2).mul_base(INV_6_FP);
     p[0] * l0 + p[1] * l1 + p[2] * l2 + p[3] * l3
-}
-
-/// Compute `log2(n.next_power_of_two())` (returns `0` for `n <= 1`).
-#[inline]
-fn log2_ceil(n: usize) -> usize {
-    if n <= 1 {
-        0
-    } else {
-        n.next_power_of_two().trailing_zeros() as usize
-    }
-}
-
-fn bind_x_rows(x: &[Fp], t_tok: usize, cols: usize, r1: &[B61Ext5]) -> Vec<B61Ext5> {
-    let k_pad = cols.next_power_of_two();
-    let mut f = vec![B61Ext5::ZERO; k_pad];
-    if t_tok == 1 {
-        for k in 0..cols {
-            f[k] = B61Ext5::from_base(x[k]);
-        }
-        return f;
-    }
-    let eq1 = eq_evals(r1);
-    for t in 0..t_tok {
-        let et = eq1[t];
-        let row = &x[t * cols..(t + 1) * cols];
-        for k in 0..cols {
-            f[k] = f[k] + et.mul_base(row[k]);
-        }
-    }
-    f
-}
-
-fn eval_y_mle(y: &[Fp], t_tok: usize, rows: usize, r1: &[B61Ext5], r2: &[B61Ext5]) -> B61Ext5 {
-    let eq1 = if t_tok <= 1 { vec![B61Ext5::ONE] } else { eq_evals(r1) };
-    let eq2 = eq_evals(r2);
-    let mut total = B61Ext5::ZERO;
-    for t in 0..t_tok {
-        let row = &y[t * rows..(t + 1) * rows];
-        let mut inner = B61Ext5::ZERO;
-        for j in 0..rows {
-            inner = inner + eq2[j].mul_base(row[j]);
-        }
-        total = total + eq1[t] * inner;
-    }
-    total
-}
-
-fn eval_x_mle(x: &[Fp], t_tok: usize, cols: usize, r1: &[B61Ext5], r3: &[B61Ext5]) -> B61Ext5 {
-    let eq3 = eq_evals(r3);
-    let fx = bind_x_rows(x, t_tok, cols, r1);
-    fx.iter()
-        .zip(eq3.iter())
-        .fold(B61Ext5::ZERO, |acc, (&fk, &ek)| acc + fk * ek)
 }
 
 fn eval_scale_mle(
@@ -1956,7 +1709,6 @@ fn verify_weight_pcs_opening(
 
 /// Canonical activation commitment domain shared by `x_commit` and `y_commit` so direct
 /// inter-layer chaining holds iff `prev.y_commit == next.x_commit`.
-pub const ACTIVATION_COMMIT_DOMAIN: &[u8] = b"dww/4r-act/v1";
 
 /// Prove `Y = W * X` over `Fp61` using hoisted-LUT Method-of-Four-Russians `W~(r_2, k)`,
 /// `log2(K)` inner Thaler sumcheck rounds over `B61Ext5`, and a real `Standard128` `OuterLab71`

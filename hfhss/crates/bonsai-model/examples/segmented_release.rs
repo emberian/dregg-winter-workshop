@@ -21,10 +21,15 @@ use std::time::Instant;
 
 use bonsai_model::four_russians_sumcheck::segmented::*;
 use bonsai_model::four_russians_sumcheck::{fp_from_i64, fp_to_centered_i64, Fp, FourRussiansTranscript, PackedFourRussiansTernary, SumcheckVerifyError};
+use dsig_projection::WeightFormat;
 use dsig_binfield::zoda::{sample_zoda_das, verify_zoda_sample, ZodaSecurityTarget};
 use dsig_binfield::BinTranscript;
 
 const LOG_CELLS: usize = 22;
+
+fn block_bytes(rows: usize, cols: usize) -> usize {
+    Ptq1_0::block_bytes(rows, cols)
+}
 
 fn status_kb(key: &str) -> u64 {
     std::fs::read_to_string("/proc/self/status").ok()
@@ -105,6 +110,8 @@ impl Gguf {
 }
 
 impl BlockSource for Gguf {
+    type Format = Ptq1_0;
+
     fn read_rows(&self, m: &MatrixShape, start: usize, rows: usize) -> Result<Cow<'_, [u8]>, SumcheckVerifyError> {
         let mut b = vec![0; block_bytes(rows, m.cols)];
         self.file.read_exact_at(&mut b, self.at[&m.id] + block_bytes(start, m.cols) as u64)
@@ -117,6 +124,8 @@ impl BlockSource for Gguf {
 struct Generated;
 
 impl BlockSource for Generated {
+    type Format = Ptq1_0;
+
     fn read_rows(&self, m: &MatrixShape, start: usize, rows: usize) -> Result<Cow<'_, [u8]>, SumcheckVerifyError> {
         let mut b = vec![0; block_bytes(rows, m.cols)];
         for (r, row) in b.chunks_exact_mut(block_bytes(1, m.cols)).enumerate() {
@@ -130,7 +139,7 @@ impl BlockSource for Generated {
     }
 }
 
-fn product(src: &impl BlockSource, m: &MatrixShape, x: &[Fp]) -> Vec<Fp> {
+fn product(src: &impl BlockSource<Format = Ptq1_0>, m: &MatrixShape, x: &[Fp]) -> Vec<Fp> {
     let t = x.len() / m.cols;
     let xi: Vec<i64> = x.iter().map(|&v| fp_to_centered_i64(v)).collect();
     let mut y = vec![Fp::ZERO; t * m.rows];
@@ -144,7 +153,7 @@ fn product(src: &impl BlockSource, m: &MatrixShape, x: &[Fp]) -> Vec<Fp> {
     y
 }
 
-fn run_segments(src: &impl BlockSource, shapes: &[(String, MatrixShape)], t_tok: usize, auth: TileAuth) {
+fn run_segments(src: &impl BlockSource<Format = Ptq1_0>, shapes: &[(String, MatrixShape)], t_tok: usize, auth: TileAuth) {
     let mats: Vec<MatrixShape> = shapes.iter().map(|s| s.1).collect();
     let raw: usize = mats.iter().map(|m| block_bytes(m.rows, m.cols)).sum();
     let t = Instant::now();
@@ -239,7 +248,7 @@ fn moe(kind: &str, t_tok: usize) {
 use folded::{FoldedCheckpoint, FoldedProof, Routed};
 
 fn run_group(
-    src: &impl BlockSource,
+    src: &impl BlockSource<Format = Ptq1_0>,
     matrices: &[MatrixShape],
     prove: impl FnOnce(&mut FourRussiansTranscript, FoldedCheckpoint) -> FoldedProof,
     verify: impl Fn(

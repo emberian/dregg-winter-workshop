@@ -7,6 +7,7 @@ members = [
     "dsig-v2/crates/dsig-piop",
     "dsig-v2/crates/dsig-keccak-gkr",
     "dsig-v2/crates/dsig-whir",
+    "dsig-v2/crates/dsig-projection",
     "dsig-v2/crates/dsig-agg",
     "dsig-v2/crates/dsig-dark-coord",
     "dsig-v2/crates/dsig-hypergraph",
@@ -130,6 +131,7 @@ dsig-mldsa = { path = "dsig-v2/crates/dsig-mldsa" }
 dsig-binfield = { path = "dsig-v2/crates/dsig-binfield" }
 dsig-piop = { path = "dsig-v2/crates/dsig-piop" }
 dsig-keccak-gkr = { path = "dsig-v2/crates/dsig-keccak-gkr" }
+dsig-projection = { path = "dsig-v2/crates/dsig-projection" }
 dsig-whir = { path = "dsig-v2/crates/dsig-whir" }
 dsig-agg = { path = "dsig-v2/crates/dsig-agg" }
 dsig-dark-coord = { path = "dsig-v2/crates/dsig-dark-coord" }

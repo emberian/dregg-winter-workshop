@@ -12,6 +12,7 @@ dark-nonlin = { path = "../dark-nonlin" }
 dsig-binfield = { workspace = true }
 dsig-field = { workspace = true, features = ["std"] }
 dsig-lattice-pcs = { workspace = true }
+dsig-projection = { workspace = true }
 dsig-whir = { workspace = true }
 hfhss-benches = { path = "../../benches" }
 serde = { workspace = true }
