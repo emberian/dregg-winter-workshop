@@ -306,6 +306,7 @@ theorem getD_push (op : AOp) :
   simp only [B.push] at this
   rw [this, ← B.vals_length hl]; simp
 
+omit hl in
 theorem getD_push_lt (op : AOp) {j : Nat} (h : j < (b.vals inp).length) :
     (B.vals inp { b with ops := b.ops.push op }).getD j 0 = (b.vals inp).getD j 0 := by
   have := B.push_vals inp b op
@@ -316,10 +317,12 @@ theorem push_get (op : AOp) :
     ((b.push op).1.vals inp).getD (b.push op).2 0 = evalOp (b.vals inp) op := by
   rw [B.push_vals, B.push_idx hl]; simp
 
+omit hl in
 theorem push_get_lt (op : AOp) {j : Nat} (h : j < (b.vals inp).length) :
     ((b.push op).1.vals inp).getD j 0 = (b.vals inp).getD j 0 := by
   rw [B.push_vals]; exact getD_append_lt h
 
+omit hl in
 theorem push_len (op : AOp) : ((b.push op).1.vals inp).length = (b.vals inp).length + 1 := by
   rw [B.push_vals]; simp
 
@@ -388,7 +391,7 @@ theorem share_res (op : AOp) :
     obtain ⟨l, v⟩ := B.holds_get hl (B.find_holds hr)
     exact ⟨B.Ext.refl _, l, v⟩
   · refine ⟨(B.push_ext _ _).trans (B.note_ext _ _), ?_, ?_⟩
-    · rw [B.note_vals, push_len hl, B.push_idx hl]; omega
+    · rw [B.note_vals, push_len, B.push_idx hl]; omega
     · rw [B.note_vals, push_get hl]
 
 theorem asReg_res {x : Sym} {b' : B} {i : Nat} (h : b.asReg x = some (b', i)) (hx : x.Ok (b.vals inp)) :
@@ -399,7 +402,7 @@ theorem asReg_res {x : Sym} {b' : B} {i : Nat} (h : b.asReg x = some (b', i)) (h
     rw [show b' = (b.push (.lin c [])).1 from (congrArg Prod.fst h').symm,
       show i = (b.push (.lin c [])).2 from (congrArg Prod.snd h').symm]
     refine ⟨B.push_ext _ _, ?_, ?_⟩
-    · rw [push_len hl, B.push_idx hl]; omega
+    · rw [push_len, B.push_idx hl]; omega
     · rw [push_get hl]; simp [evalOp, linVal, Sym.val]
   · rename_i r nz
     have h' := Option.some.inj h
@@ -493,7 +496,7 @@ theorem or_res {x y : Sym} {p : B × Sym} (h : b.or x y = some p) (hx : x.Ok (b.
       simp [evalOp, linVal, Sh.eval]
     · refine Res.trans (B.push_ext _ _) (Res.emit (by rw [B.push_nin]; exact hl) _ _ _ ?_ (mask_or hx.2 hy.2))
       simp only [B.push, evalOp, linVal, List.foldl, Sh.eval, zxor]
-      rw [getD_push hl, getD_push_lt hl _ hy.1]
+      rw [getD_push hl, getD_push_lt _ hy.1]
       simp only [evalOp, Sym.val]
       exact or_eq_andx _ _
 
@@ -520,7 +523,7 @@ theorem and_res {x y : Sym} {p : B × Sym} (h : b.and x y = some p) (hx : x.Ok (
       exact Res.self trivial (by simp only [Sym.val]; rw [and_zero_of_masks hx.2 hy.2 hmn])
     · refine Res.trans (B.push_ext _ _) (Res.emit (by rw [B.push_nin]; exact hl) _ _ _ ?_ (mask_and hx.2 hy.2))
       simp only [B.push, evalOp]
-      rw [getD_push hl, getD_push_lt hl _ hx.1, getD_push_lt hl _ hy.1]
+      rw [getD_push hl, getD_push_lt _ hx.1, getD_push_lt _ hy.1]
       simp [evalOp, linVal, Sym.val]
 
 theorem shl_res {x : Sym} {k : Nat} {p : B × Sym} (h : b.shl k x = some p) (hx : x.Ok (b.vals inp)) :
@@ -737,8 +740,8 @@ theorem push_spec {inp : List Word} {b : B} (hl : inp.length = b.nin) (op : AOp)
     b.Ext (b.push op).1 ∧ inp.length = (b.push op).1.nin ∧ (b.push op).2 < ((b.push op).1.vals inp).length ∧
     ((b.push op).1.vals inp).getD (b.push op).2 0 = evalOp (b.vals inp) op ∧
     ∀ j < (b.vals inp).length, ((b.push op).1.vals inp).getD j 0 = (b.vals inp).getD j 0 := by
-  refine ⟨B.push_ext _ _, hl, ?_, push_get hl op, fun j hj => push_get_lt hl op hj⟩
-  rw [push_len hl, B.push_idx hl]; omega
+  refine ⟨B.push_ext _ _, hl, ?_, push_get hl op, fun j hj => push_get_lt op hj⟩
+  rw [push_len, B.push_idx hl]; omega
 
 theorem chk_res {inp : List Word} {b : B} (hl : inp.length = b.nin) (k : Chk) (hr : k.r < (b.vals inp).length) :
     b.Ext (b.chk k).1 ∧ inp.length = (b.chk k).1.nin ∧ (b.chk k).2 < ((b.chk k).1.vals inp).length ∧
@@ -779,7 +782,7 @@ theorem chk_res {inp : List Word} {b : B} (hl : inp.length = b.nin) (k : Chk) (h
     simp only [evalOp, ltWord_eq]
     rw [e4, e5 _ d3, d4]
     simp [evalOp, linVal]
-  · rw [f5 j (by rw [push_len d2]; have := hlt j hj; omega), e5 j (hlt j hj), d5 j hj]
+  · rw [f5 j (by rw [push_len]; have := hlt j hj; omega), e5 j (hlt j hj), d5 j hj]
 
 theorem chks_res {inp : List Word} : ∀ (ks : List Chk) (b : B), inp.length = b.nin →
     (∀ k ∈ ks, k.r < (b.vals inp).length) →
@@ -908,8 +911,8 @@ theorem bits_res {b : B} (hl : inp.length = b.nin) {r : Nat} (hr : r < (b.vals i
     obtain ⟨a1, a2, a3, a4, a5⟩ := hP1 ▸ push_spec hl (.lin 0 [(r, .shr p)])
     generalize hP2 : P1.1.push (.andc P1.2 1) = P2
     obtain ⟨c1, c2, c3, c4, c5⟩ := hP2 ▸ push_spec a2 (.andc P1.2 1)
-    have l1 : (P1.1.vals inp).length = (b.vals inp).length + 1 := by rw [← hP1]; exact push_len hl _
-    have l2 : (P2.1.vals inp).length = (P1.1.vals inp).length + 1 := by rw [← hP2]; exact push_len a2 _
+    have l1 : (P1.1.vals inp).length = (b.vals inp).length + 1 := by rw [← hP1]; exact push_len _
+    have l2 : (P2.1.vals inp).length = (P1.1.vals inp).length + 1 := by rw [← hP2]; exact push_len _
     have vq : (P2.1.vals inp).getD P2.2 0 = ((b.vals inp).getD r 0 >>> p) &&& 1 := by
       rw [c4]; simp only [evalOp]; rw [a4]; simp [evalOp, linVal, Sh.eval]
     have vr : (P2.1.vals inp).getD r 0 = (b.vals inp).getD r 0 := by rw [c5 r (by omega), a5 r hr]

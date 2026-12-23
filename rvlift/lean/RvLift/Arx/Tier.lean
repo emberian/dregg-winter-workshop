@@ -1,6 +1,7 @@
 import RvLift.Arx.PlanSound
 import RvLift.Arx.PortArg
 import Dsig.Compiler.SlabCallArx
+import Dsig.Compiler.ArxEncode
 
 /-!
 # The RISC-V plan's key and what its receiver establishes
@@ -53,14 +54,17 @@ def arxTmpl (t : Prog 64 × Nat) : Tmpl :=
       ⟨arxCo 64 p, [Family.one (List.range nl ++ (List.range t.2).map (nl + nout + ·)) ((List.range nout).map (nl + ·))]⟩]⟩,
    nl⟩
 
-/-- The template library of lifted programs: every program with at most its input count of port
-reads has its template. -/
-def arxLib : Prog 64 × Nat → Option Tmpl := fun t => if t.2 ≤ t.1.inputs then some (arxTmpl t) else none
+/-- The template library of lifted programs: every program that the `ARXP` format holds, with at most
+its input count of port reads, has its template. -/
+def arxLib : Prog 64 × Nat → Option Tmpl := fun t =>
+  if t.2 ≤ t.1.inputs ∧ t.1.fits = true then some (arxTmpl t) else none
 
 /-- The node gives the name `arx` with a program's ARXP bytes the relation of `arxCo 64 p`: every
-instance it accepts under those parameters is in the program's relation. -/
+instance it accepts under those parameters is in the program's relation. Of a program that fits the
+format, since the bytes of one that does not are another program's (`encode_not_injective`).
+`rvNode_arxRel` is a node that does. -/
 def ArxRel (R : Rels) : Prop :=
-  ∀ (p : Prog 64) i o, R (arxCo 64 p).tag (arxCo 64 p).params i o → (arxCo 64 p).Rel i o
+  ∀ (p : Prog 64), p.Fits → ∀ i o, R (arxCo 64 p).tag (arxCo 64 p).params i o → (arxCo 64 p).Rel i o
 
 theorem arxTmpl_flat (t : Prog 64 × Nat) : flatKey (arxTmpl t).key = true := rfl
 
@@ -79,7 +83,7 @@ programs' relations (`ArxRel`) and the template's statement holds of the inputs 
 hypothesis of `inst_sound` for the instance. Who discharges `hR`: the node, whose `ArxCo` prover
 for the name `arx` decodes the parameters to the program and enforces `prog.eval`; `h` is
 `rvKey_sat` of a witness of the proof's key. -/
-theorem arxTmpl_rel {R : Rels} (hR : ArxRel R) {t : Prog 64 × Nat} (ht : t.2 ≤ t.1.inputs) {ins : List Word}
+theorem arxTmpl_rel {R : Rels} (hR : ArxRel R) {t : Prog 64 × Nat} (hf : t.1.Fits) (ht : t.2 ≤ t.1.inputs) {ins : List Word}
     {outs : Nat → Word} (h : (arxTmpl t).rel R ins outs) : progRel t ins outs := by
   obtain ⟨p, np⟩ := t
   simp only at ht
@@ -125,14 +129,14 @@ theorem arxTmpl_rel {R : Rels} (hR : ArxRel R) {t : Prog 64 × Nat} (ht : t.2 �
       rw [hw _ (by omega), List.getElem_append_right (by simp [hin])]
       simp [hin]
   rw [hi, ho] at hc
-  have hrel := hR p _ _ hc
+  have hrel := hR p hf _ _ hc
   simp only [arxCo, BitVec.setWidth_eq, List.map_id'] at hrel
   exact ⟨p.advice _, hrel ▸ honest_rel p _ (by simp [hin]; omega)⟩
 
-/-- The node accepts every instance in a program's relation under that program's name and ARXP
-bytes: the converse of `ArxRel`, what the prover needs. -/
+/-- The node accepts every instance in the relation of a program that fits the format, under that
+program's name and ARXP bytes: the converse of `ArxRel`, what the prover needs. -/
 def ArxComplete (R : Rels) : Prop :=
-  ∀ (p : Prog 64) i o, (arxCo 64 p).Rel i o → R (arxCo 64 p).tag (arxCo 64 p).params i o
+  ∀ (p : Prog 64), p.Fits → ∀ i o, (arxCo 64 p).Rel i o → R (arxCo 64 p).tag (arxCo 64 p).params i o
 
 /-- **The prover's side of a lifted program's template.** If the node accepts the programs'
 relations (`ArxComplete`), then for every program with `np` port reads, linked inputs `ins` of its
@@ -140,7 +144,7 @@ linked input count, and outputs `outs` whose first `p.outputs.length` words are 
 outputs on `ins` followed by the port reads (`outs` after the outputs), the template's statement
 holds: the witness is the inputs, then the outputs and port reads. With `SlabPlan.planKey_complete`
 this gives a witness of a plan's key from its instances' runs. -/
-theorem arxTmpl_rel_of {R : Rels} (hR : ArxComplete R) {p : Prog 64} {np : Nat} (hnp : np ≤ p.inputs)
+theorem arxTmpl_rel_of {R : Rels} (hR : ArxComplete R) {p : Prog 64} (hf : p.Fits) {np : Nat} (hnp : np ≤ p.inputs)
     {ins : List Word} {outs : Nat → Word} (hlen : ins.length = p.inputs - np)
     (h : (List.range p.outputs.length).map outs = p.eval (ins ++ (List.range np).map fun j => outs (p.outputs.length + j))) :
     (arxTmpl (p, np)).rel R ins outs := by
@@ -204,9 +208,38 @@ theorem arxTmpl_rel_of {R : Rels} (hR : ArxComplete R) {p : Prog 64} {np : Nat} 
     subst hr0
     simp only [Dsig.Compiler.SlabKey.CallBlock.form, Family.one_inWords, Family.one_outWords]
     rw [hi, ho]
-    apply hR
+    apply hR p hf
     simp only [arxCo, BitVec.setWidth_eq, List.map_id']
     exact h
+
+/-! ## A node -/
+
+/-- The relations of a node with a prover for each of a guest's two names: under `arx` it reads the
+parameters as a program that fits the format and runs it; under `rvmem` it accepts what the memory
+coprocessor accepts for the images with those parameters. -/
+def rvNode (F : Dsig.BinField.ChallengeField) (node : Nat → F.E) : Rels := fun tag params i o =>
+  if tag = "arx" then ∃ p : Prog 64, p.Fits ∧ (arxCo 64 p).params = params ∧ (arxCo 64 p).Rel i o
+  else ∀ e, memParams e = params → ∃ (L : PortLayout) (host : Nat → Word),
+    L.ok e = true ∧ i = L.ws.map host ∧ PortAccepted F node e L host
+
+section Node
+variable (F : Dsig.BinField.ChallengeField) (node : Nat → F.E)
+
+/-- The bytes name one program (`encode_inj`), so what the node ran is the program asked for. -/
+theorem rvNode_arxRel : ArxRel (rvNode F node) := fun p hp i o h => by
+  rw [rvNode, show (arxCo 64 p).tag = "arx" from rfl, ite_eq_left rfl] at h
+  obtain ⟨q, hq, e, hrel⟩ := h
+  exact encode_inj (by decide) hq hp e ▸ hrel
+
+theorem rvNode_arxComplete : ArxComplete (rvNode F node) := fun p hp i o h => by
+  rw [rvNode, show (arxCo 64 p).tag = "arx" from rfl, ite_eq_left rfl]
+  exact ⟨p, hp, rfl, h⟩
+
+theorem rvNode_memAccepted (e : Elf) : MemAccepted F node (rvNode F node) e := fun i o h => by
+  rw [rvNode, ite_eq_right (by decide)] at h
+  exact h e rfl
+
+end Node
 
 /-! ## The segment tier over the library of lifted programs -/
 
@@ -218,7 +251,7 @@ theorem progRel_of_arx {R : Rels} (hR : ArxRel R) :
   split at htm
   · rename_i ht
     cases htm
-    exact arxTmpl_rel hR ht h
+    exact arxTmpl_rel hR ((Prog.fits_iff _).1 ht.2) ht.1 h
   · cases htm
 
 /-- **The segment tier with its templates.** `liftTier` (a region is a segment, its instances
@@ -387,7 +420,7 @@ theorem whole_received {e : Elf} (he : e.imageOk = true) {pub : List (BitVec 8)}
     Bad ∨ ∃ N, (run N (e.initState [])).2.status = .halted 0 ∧ (run N (e.initState [])).2.output = pub :=
   tier_received he (memRel_of_accepted hn hM) (segTier he pub hR) sound hw hval hcheck hx hex
 
-#assert_std_axioms arxTmpl_readsIn arxTmpl_rel arxTmpl_rel_of progRel_of_arx segTier accWords_eval rvKey_planKey rvKey_pub portValid_nil
+#assert_std_axioms arxTmpl_readsIn arxTmpl_rel arxTmpl_rel_of rvNode_arxRel rvNode_arxComplete rvNode_memAccepted progRel_of_arx segTier accWords_eval rvKey_planKey rvKey_pub portValid_nil
   rvKey_sat tier_received whole_received
 
 end RvLift.Arx

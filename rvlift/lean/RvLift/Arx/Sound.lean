@@ -102,13 +102,13 @@ theorem prodPair_res {i j : Nat} (hi : i < (b.vals inp).length) (hj : j < (b.val
     exact ⟨B.Ext.refl _, l2, v1, v2⟩
   · have hl1 : inp.length = (b.push (.mul i j)).1.nin := hl
     have hidx : (b.push (.mul i j)).2 + 1 = ((b.push (.mul i j)).1.push (.mulhi i j)).2 := by
-      rw [B.push_idx hl1, B.push_idx hl, push_len hl]
+      rw [B.push_idx hl1, B.push_idx hl, push_len]
     refine ⟨((B.push_ext _ _).trans (B.push_ext _ _)).trans (B.note_ext _ _), ?_, ?_, ?_⟩
-    · rw [B.note_vals, push_len hl1, push_len hl, B.push_idx hl]; omega
-    · rw [B.note_vals, push_get_lt hl1 _ (by rw [push_len hl, B.push_idx hl]; omega), push_get hl]; rfl
+    · rw [B.note_vals, push_len, push_len, B.push_idx hl]; omega
+    · rw [B.note_vals, push_get_lt _ (by rw [push_len, B.push_idx hl]; omega), push_get hl]; rfl
     · rw [B.note_vals, hidx, push_get hl1]
       simp only [evalOp]
-      rw [push_get_lt hl _ hi, push_get_lt hl _ hj]
+      rw [push_get_lt _ hi, push_get_lt _ hj]
 
 theorem asShared_res {x : Sym} {b' : B} {i : Nat} (h : b.asShared x = some (b', i)) (hx : x.Ok (b.vals inp)) :
     b.Ext b' ∧ i < (b'.vals inp).length ∧ (b'.vals inp).getD i 0 = x.val s0 (b.vals inp) := by
@@ -264,7 +264,7 @@ theorem splat_is {j k : Nat} (hk : k < 64) :
   have hl1 : inp.length = (b.push (.lin 0 [(j, .shl (63 - k))])).1.nin := hl
   refine ⟨(B.push_ext _ _).trans (B.push_ext _ _), ⟨?_, mask_ones _⟩, ?_⟩
   · show (B.push _ _).2 < _
-    rw [B.push_idx hl1]; unfold B.splat; rw [push_len hl1]; omega
+    rw [B.push_idx hl1]; unfold B.splat; rw [push_len (b := (b.push _).1)]; omega
   · show ((B.push _ _).1.vals inp).getD (B.push _ _).2 0 = _
     rw [push_get hl1]; simp only [evalOp]; rw [push_get hl]
     simp only [evalOp, linVal, List.foldl, Sh.eval, zxor]

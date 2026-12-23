@@ -348,6 +348,7 @@ import Dsig.Compiler.SlabKeccak
 import Dsig.Compiler.SlabAxioms
 import Dsig.Compiler.SlabDsl
 import Dsig.Compiler.Arx
+import Dsig.Compiler.ArxEncode
 import Dsig.Compiler.ArxSkip
 import Dsig.Compiler.ArxSkipSound
 import Dsig.Compiler.ArxReloc

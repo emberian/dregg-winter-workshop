@@ -261,6 +261,13 @@ theorem Guest.key_halts {R : Rels} (hR : ArxRel R) (hM : ∀ e, MemRel R e) (hE 
     · cases hraw
   · cases hraw
 
+/-- **A guest's key at the node of `rvNode`**: a witness of the key proves the run, with nothing assumed
+of the node's relations. -/
+theorem Guest.key_halts_node {F : Dsig.BinField.ChallengeField} {node : Nat → F.E} (hn : Nodes F node) (g : Guest) {K : Key}
+    (h : g.key = some K) {io : List Word} (hp : K.proves (rvNode F node) io) : g.Halts :=
+  g.key_halts (rvNode_arxRel F node) (fun e => memRel_of_accepted hn (rvNode_memAccepted F node e))
+    (rvNode_arxComplete F node ⟨0, [], []⟩ (by decide) [] [] rfl) h hp
+
 /-- **The RISC-V guest's recomputed key** (`SlabKey.Canon`): its code is the ELF, the public output
 and the plan; its statement is that the guest halts with code `0` having written that output. -/
 def rvCanon {R : Rels} (hR : ArxRel R) {F : Dsig.BinField.ChallengeField} {node : Nat → F.E} (hn : Nodes F node)
@@ -316,6 +323,6 @@ def witnessDefs (K : Key) (yss : List (List (Inst (Prog 64 × Nat)))) : List Dsi
       next := next.modify b (· + 1)
   return ds.toList
 
-#assert_std_axioms squash_refines bySeg_get Guest.key_halts rvCanon registered_received
+#assert_std_axioms squash_refines bySeg_get Guest.key_halts Guest.key_halts_node rvCanon registered_received
 
 end RvLift.Arx
