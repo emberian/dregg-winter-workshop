@@ -1,4 +1,25 @@
-session Consensus_Release_Base in base = Game_Based_Crypto +
+(* The libraries every session of this tree uses, from the Isabelle distribution and the AFP, in one heap.
+   Every session below has it (or a session built on it) as parent, so a theory of this tree is checked
+   against a heap that already holds HOL-Analysis, HOL-Probability, CryptHOL and the rest; see
+   README-building.md. Its two theories import exactly the library theories that some theory of the tree
+   (export/ included) imports. *)
+
+session Consensus_Release_Libs in libs = "HOL-Probability" +
+  options [timeout = 3600]
+  sessions
+    "HOL-Library"
+    "HOL-Computational_Algebra"
+    "HOL-Number_Theory"
+    "HOL-Eisbach"
+    Monad_Normalisation
+    CryptHOL
+    Polynomial_Interpolation
+    Pratt_Certificate
+  theories
+    Libs
+    Libs_Lexorder
+
+session Consensus_Release_Base in base = Consensus_Release_Libs +
   sessions
     Threshold_MLKEM_Release
     Polynomial_Interpolation
@@ -76,7 +97,7 @@ session Consensus_Release_A = Consensus_Release_Base +
     Round_Joint_Release
     Round_Joint_Release_Instance
 
-session Threshold_MLKEM_Release in threshold_mlkem = Game_Based_Crypto +
+session Threshold_MLKEM_Release in threshold_mlkem = Consensus_Release_Libs +
   options [timeout = 900]
   theories
     Sqrt_Bits
@@ -138,7 +159,7 @@ session C1_Release in c1 = Consensus_Release_Base +
     C1_NTRU_Hop
     C1_Secrecy
 
-session Lattice_Assumptions in lattice = Game_Based_Crypto +
+session Lattice_Assumptions in lattice = Consensus_Release_Libs +
   options [timeout = 900]
   theories
     Lattice_Assumptions
@@ -301,7 +322,7 @@ session TSKE_E2E in tske_e2e = TSKE_Compose +
     TSKE_E2E_Numbers
     TSKE_E2E_Dealers
 
-session Game_Tools in tools = Game_Based_Crypto +
+session Game_Tools in tools = Consensus_Release_Libs +
   options [timeout = 300]
   sessions
     "HOL-Eisbach"

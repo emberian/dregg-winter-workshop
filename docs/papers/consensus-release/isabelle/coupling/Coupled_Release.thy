@@ -386,12 +386,11 @@ text \<open>
   The KEM is abstract (locale \<open>gf3329_release\<close>): \<open>keygen\<close> is the ideal key distribution,
   decapsulation takes the public ek and a secret vector over GF(3329), and an ideal
   functionality deals Shamir shares of that vector. The bound is in terms of the IND-CCA
-  advantage against that same KEM. The implementation (pqtr-mpc, release.rs) does not share a
-  uniform z: it derives z = SHAKE256(tag, ek, ByteEncode12(s)). The theorems cover that KEM as
-  well (decapsulation computes z from ek and the vector), with its own IND-CCA advantage on the
-  right-hand side. The step from there to the KEM with a uniform z and seeded key generation
-  (the hash a random oracle, the bits a seed expansion) is in theory \<open>Coupled_ROM\<close>, which
-  restates the rule (a) theorems and the rule (b) theorem with that right-hand side.
+  advantage against that same KEM. In the implementation (pqtr-mpc, release.rs) the shared
+  vector is \<open>(\<hat>s, t)\<close>, where \<open>t\<close> is 34 elements of GF(3329) fixing the implicit-rejection
+  value \<open>z = (\<Sum>i<34. t_i * 3329^i) mod 2^256\<close> without a hash (theory \<open>Coupled_Shared_Z\<close>
+  reduces that KEM to uniform \<open>z\<close>); an alternative random-oracle derivation of \<open>z\<close> from
+  \<open>(ek, \<hat>s)\<close> is treated in theory \<open>Coupled_ROM\<close>.
 
   Corruption is adaptive in the game. For a real key generation in place of the ideal
   functionality, the MPC must be adaptively secure with erasures; the protocol in the code is

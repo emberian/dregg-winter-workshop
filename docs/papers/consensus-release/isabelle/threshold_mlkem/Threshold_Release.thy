@@ -45,9 +45,10 @@ section \<open>The KEM and its single-key IND-CCA game\<close>
 
 text \<open>
   A KEM whose decapsulation takes the public encapsulation key and a secret part separately:
-  \<open>decaps ek dk c\<close>. Only \<open>dk\<close> is secret (and, below, shared). For ML-KEM the secret part is
-  the vector \<open>\<hat>s\<close>; ek and H(ek) are public, and the implicit-rejection value z is a function of
-  (ek, \<open>\<hat>s\<close>) in the deployed system, so it is not a separate secret either. No assumption is
+  \<open>decaps ek dk c\<close>. Only \<open>dk\<close> is secret (and, below, shared). For ML-KEM \<open>ek\<close> and \<open>H(ek)\<close>
+  are public, while the shared secret part is \<open>(\<hat>s, t)\<close> in the implementation (with 34 field
+  elements \<open>t\<close> fixing the implicit-rejection value \<open>z\<close> modulo \<open>2^256\<close>, theory \<open>Shared_Z\<close>; or \<open>\<hat>s\<close>
+  alone if \<open>z\<close> is hashed from \<open>(ek, \<hat>s)\<close>). No assumption is
   made about the KEM here: IND-CCA appears only as the right-hand side of the bounds.
 \<close>
 
