@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 
 use clap::ValueEnum;
 use dsig_binfield::BinZkProfile;
-use dsig_field::keccak::digest50_framed;
 use dsig_solana_wire::crossing::strict_elf;
 use dsig_solana_wire::bridge_vault::{HANDOFF_BODY, HANDOFF_BYTES, HANDOFF_TAG, Handoff};
 use ed25519_dalek::SigningKey;
@@ -291,24 +290,24 @@ impl NetworkManifest {
             .collect()
     }
 
-    /// Exact `Network` JSON expected by `Solana² Cipherclerk` (`dreggference/web/wallet-ext/src/wallet.ts` `readNetwork`).
-    pub fn cipherclerk_network_json(&self, rpc_override: Option<&str>, seq_override: Option<&str>) -> Result<serde_json::Value, String> {
+    /// What a wallet pins (`dreggference/web/wallet-ext/src/wallet.ts` `readNetwork`): `rpc` is L1's, and `sequencer` the node that serves wallets.
+    pub fn cipherclerk_network_json(&self) -> Result<serde_json::Value, String> {
         let bridge = self.program_id()?;
         let vault = self.vault_address()?;
         let step_chain = self.step_chain()?;
         let instance: [u8; 32] = wide(&step_chain.instance())[..32].try_into().expect("32 bytes");
         let handoff = self.handoff()?;
-        let _ = digest50_framed; // keep framing domain import clean
         Ok(serde_json::json!({
             "name": self.name,
-            "rpc": rpc_override.unwrap_or(&self.light_client_url),
-            "sequencer": seq_override.unwrap_or(&self.sequencer_url),
+            "rpc": self.l1_rpc_url,
+            "sequencer": self.light_client_url,
             "bridge": hex::encode(bridge),
             "vault": hex::encode(vault),
             "chain": hex::encode(step_chain.digest()),
             "instance": hex::encode(instance),
             // What a Solana message for this ledger names in place of a blockhash begins with it; null when the ledger runs none.
             "solana": self.solana_chain()?.map(|c| hex::encode(c.digest())),
+            "programs": self.programs.iter().map(|p| p.address_hex.trim().to_ascii_lowercase()).collect::<Vec<_>>(),
             "anchor": hex::encode(handoff.to_bytes()),
         }))
     }

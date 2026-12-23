@@ -544,7 +544,7 @@ impl NodeCore {
         let answer = match req {
             RpcRequest::Health => Ok(json!({ "status": "ready", "role": self.role.as_str() })),
             RpcRequest::Status => Ok(self.status()),
-            RpcRequest::GetNetwork => c.manifest.cipherclerk_network_json(None, None),
+            RpcRequest::GetNetwork => c.manifest.cipherclerk_network_json(),
             RpcRequest::GetDeskState => Ok(c.desk_state()),
             RpcRequest::QuoteAmm { sell, amount } => c.quote(sell, amount),
             RpcRequest::GetAccountLightProof { account_key } => c.account_proof(&account_key),

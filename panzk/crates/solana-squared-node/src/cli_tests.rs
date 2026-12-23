@@ -26,7 +26,7 @@ fn keygen_makes_a_committee_its_nodes_can_be() {
     let ledger = m.genesis_ledger().unwrap();
     assert!([POOL, NOTES].iter().all(|k| ledger.get(&key_of(k)).is_some()));
     assert_eq!(m.vault_address().unwrap(), vault_address(&m.program_id().unwrap(), &m.authority_pubkey().unwrap(), &m.namespace().unwrap()));
-    m.cipherclerk_network_json(None, None).unwrap();
+    m.cipherclerk_network_json().unwrap();
 
     // Every node's files are there, and each secret is its owner's alone.
     let configs: Vec<&PathBuf> = [&made.sequencer, &made.watchtower, &made.light_client].into_iter().chain(&made.committee).chain(&made.provers).collect();

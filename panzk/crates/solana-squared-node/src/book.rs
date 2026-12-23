@@ -77,6 +77,9 @@ pub fn address_of(k: &Root) -> [u8; 32] {
 
 // --- What does not change ---
 
+/// What the faucet pays at once, of what the genesis gives it: 5 SOL, and 1,000 of a token of six decimals.
+const FAUCET_PAYS: [u64; 2] = [5_000_000_000, 1_000_000_000];
+
 /// The accounts and keys of the public pool and the shielded account.
 #[derive(Clone, Debug)]
 pub struct PoolEnv {
@@ -110,7 +113,7 @@ impl PoolEnv {
             notes: key_of(&notes_address),
             notes_address,
             faucet: decode_hex_exact("faucet_pubkey_hex", &g.faucet_pubkey_hex)?,
-            pays: [g.faucet_lamports, g.faucet_tokens],
+            pays: [FAUCET_PAYS[0].min(g.faucet_lamports), FAUCET_PAYS[1].min(g.faucet_tokens)],
         }))
     }
 }
