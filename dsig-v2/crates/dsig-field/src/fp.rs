@@ -440,8 +440,8 @@ pub(crate) fn pair_products_c02_fp(a: &[Fp], b: &[Fp]) -> [Fp; 2] {
     total
 }
 
-/// Maximum cached NTT stage `log_len` (`2^28` domain = `2^27` twiddles max; stages above this
-/// fall back to on-the-fly computation).
+/// Largest NTT stage `log_len` with a twiddle table (a `2^28` domain, `2^27` twiddles).
+/// [`ntt_twiddles`] panics above it.
 #[cfg(feature = "std")]
 const MAX_CACHED_NTT_LOG_LEN: usize = 28;
 

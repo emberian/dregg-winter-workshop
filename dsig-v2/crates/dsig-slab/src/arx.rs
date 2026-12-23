@@ -4,7 +4,7 @@
 //! # The program and the relation
 //!
 //! An [`ArxProgram`] is the bytes Lean emits for a `Dsig.Compiler.Arx.Prog w`
-//! (`/dsig-v2/lean/Dsig/Compiler/Arx.lean`, `encode`): a straight-line program over `w`-bit
+//! (`dsig-v2/lean/Dsig/Compiler/Arx.lean`, `encode`): a straight-line program over `w`-bit
 //! registers (`w` 32 or 64) of additions modulo `2^w` (`add`, `addc`), subtractions (`sub`),
 //! unsigned comparisons as a word `0` or `1` (`ltu`), affine maps (`lin`: a constant XOR rotated
 //! and shifted registers; `andc`: a register AND a constant; `sar`: an arithmetic shift right),
@@ -315,6 +315,9 @@ impl ArxProgram {
         let inputs = cur.u32()?;
         let n_ops = cur.u32()?;
         let n_out = cur.u32()?;
+        if inputs.checked_add(n_ops).is_none() {
+            return Err(ArxError::Malformed("register count"));
+        }
         let m = mask(width);
         let mut ops = Vec::with_capacity(n_ops.min(1 << 20));
         for n in 0..n_ops {
@@ -447,6 +450,10 @@ impl ArxProgram {
             })
             .collect();
         let mut p = Self { width, inputs, ops, outputs, advice_of, advice, sub: (0, None), bytes: bytes.to_vec() };
+        // `rel_sound` has nothing to say of a slot with no words, and it has no sub-slots.
+        if p.slot_words() == 0 {
+            return Err(ArxError::Malformed("no committed words"));
+        }
         p.sub = p.split();
         Ok(p)
     }
@@ -611,28 +618,20 @@ impl ArxProgram {
     pub fn slot(&self, inputs: &[u64]) -> Vec<u64> {
         let regs = self.eval(inputs);
         let m = mask(self.width);
-        let carries = |x: u64, y: u64| -> u64 {
-            let s = x.wrapping_add(y) & m;
-            // Carry into bit b is bit b of s ^ x ^ y; carry out of bit b is carry into b + 1, and
-            // the carry out of the top bit is the overflow.
-            let into = (s ^ x ^ y) & m;
-            let over = if self.width == 64 { (s < x) as u64 } else { ((x + y) >> 32) & 1 };
-            (into >> 1) | (over << (self.width - 1))
-        };
-        // The carries of `x + y + 1` (a difference or comparison with `y = !r_j`).
-        let carries1 = |x: u64, y: u64| -> u64 {
-            let full = x as u128 + y as u128 + 1;
-            let s = (full as u64) & m;
-            let into = (s ^ x ^ y) & m;
-            let over = ((full >> self.width) & 1) as u64;
-            (into >> 1) | (over << (self.width - 1))
+        // The carries of `x + y + one` on `w`-bit words; `one` is set for a difference or comparison,
+        // with `y = !r_j`. The carry into bit b is bit b of `sum ^ x ^ y`, and the carry out of bit b
+        // is the carry into b + 1, so bits `1..=w` of that are the word.
+        let carries = |x: u64, y: u64, one: bool| -> u64 {
+            let (x, y) = ((x & m) as u128, (y & m) as u128);
+            let sum = x + y + one as u128;
+            ((sum ^ x ^ y) >> 1) as u64
         };
         let mut out = inputs.to_vec();
         for (n, op) in self.ops.iter().enumerate() {
             match op {
-                ArxOp::Add(i, j) => out.push(carries(regs[*i], regs[*j])),
-                ArxOp::AddC(i, c) => out.push(carries(regs[*i], *c)),
-                ArxOp::Sub(i, j) | ArxOp::Ltu(i, j) => out.push(carries1(regs[*i], !regs[*j] & m)),
+                ArxOp::Add(i, j) => out.push(carries(regs[*i], regs[*j], false)),
+                ArxOp::AddC(i, c) => out.push(carries(regs[*i], *c, false)),
+                ArxOp::Sub(i, j) | ArxOp::Ltu(i, j) => out.push(carries(regs[*i], !regs[*j], true)),
                 ArxOp::Lin(..) | ArxOp::AndC(..) | ArxOp::Sar(..) => {}
                 ArxOp::AndX(i, j, _) => out.push(regs[*i] & regs[*j]),
                 // The register itself.

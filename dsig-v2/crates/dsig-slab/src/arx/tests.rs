@@ -177,6 +177,39 @@ fn program_bytes_round_trip_and_reject_bad_shapes() {
     assert_eq!(ArxProgram::from_bytes(&e.finish(&[1])), Err(ArxError::Malformed("shift amount")));
 }
 
+/// A program that commits no word has no slot to split: the empty one, and one whose only op is a
+/// constant nothing outputs.
+#[test]
+fn a_program_without_committed_words_is_refused() {
+    for width in [32, 64] {
+        let empty = Enc::new(width, 0).finish(&[]);
+        assert_eq!(ArxProgram::from_bytes(&empty), Err(ArxError::Malformed("no committed words")));
+        let mut e = Enc::new(width, 0);
+        e.lin(7, &[]);
+        assert_eq!(ArxProgram::from_bytes(&e.finish(&[])), Err(ArxError::Malformed("no committed words")));
+        let mut e = Enc::new(width, 0);
+        e.lin(7, &[]);
+        assert_eq!(ArxProgram::from_bytes(&e.finish(&[0])).unwrap().slot_words(), 1);
+    }
+}
+
+/// The carries of a 32-bit addition are those of the low words, whatever lies above them.
+#[test]
+fn carries_read_the_low_words() {
+    let mut e = Enc::new(32, 2);
+    e.add(0, 1);
+    let p = ArxProgram::from_bytes(&e.finish(&[2])).unwrap();
+    for (x, y) in [(1u64, 2u64), (0xffff_ffff, 1), (0x8000_0000, 0x8000_0000), (0xffff_ffff, 0xffff_ffff)] {
+        let want = (0..32).fold(0u64, |c, b| {
+            let low = (1u64 << (b + 1)) - 1;
+            c | ((x & low) + (y & low)) >> (b + 1) << b
+        });
+        for (hx, hy) in [(0, 0), (1u64 << 32, 0), (0, 3 << 32), (u64::MAX << 32, u64::MAX << 32)] {
+            assert_eq!(p.slot(&[x | hx, y | hy])[2], want, "{x:#x} + {y:#x}");
+        }
+    }
+}
+
 /// The new ops compute what RISC-V's SUB, SLTU, ANDI and SRAI do on `w`-bit words, on edge
 /// inputs and random ones.
 #[test]

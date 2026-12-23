@@ -91,12 +91,12 @@ fn scan_batched(seed: &[u64; 4], start: u64, count: u64, mask: u64) -> Option<u6
 /// at every thread count.
 ///
 /// Workers claim fixed-size nonce chunks in increasing order and stop once the next unclaimed
-/// chunk starts at or above the best hit. A claimed chunk is scanned to its first hit, so every
+/// chunk starts at or above the best hit, or when all `2^64` nonces are claimed; a search that
+/// finds none panics. A claimed chunk is scanned to its first hit, so every
 /// chunk below the final answer is scanned in full.
 #[cfg(feature = "std")]
 pub fn grind_pow(seed: &[u64; 4], bits: u32) -> u64 {
     use core::sync::atomic::{AtomicU64, Ordering};
-    const CHUNK: u64 = 1 << 14;
     if low_mask(bits) == 0 {
         return 0;
     }
@@ -110,8 +110,7 @@ pub fn grind_pow(seed: &[u64; 4], bits: u32) -> u64 {
     let best = AtomicU64::new(u64::MAX);
     let next_chunk = AtomicU64::new(0);
     crate::par::for_each_worker(threads, |_| {
-        loop {
-            let start = next_chunk.fetch_add(CHUNK, Ordering::Relaxed);
+        while let Some(start) = claim_chunk(&next_chunk) {
             if start >= best.load(Ordering::Acquire) {
                 return;
             }
@@ -121,7 +120,20 @@ pub fn grind_pow(seed: &[u64; 4], bits: u32) -> u64 {
             }
         }
     });
-    best.into_inner()
+    let best = best.into_inner();
+    assert!(best != u64::MAX || pow_ok(seed, best, bits), "nonce space exhausted");
+    best
+}
+
+/// Nonces a worker of [`grind_pow`] claims at a time.
+#[cfg(feature = "std")]
+const CHUNK: u64 = 1 << 14;
+
+/// The first nonce of the next unclaimed chunk, `next` counting chunks; `None` past the last of the
+/// `2^64 / CHUNK`. The count stays far from its own wrap: a worker that sees `None` claims no more.
+#[cfg(feature = "std")]
+fn claim_chunk(next: &core::sync::atomic::AtomicU64) -> Option<u64> {
+    next.fetch_add(1, core::sync::atomic::Ordering::Relaxed).checked_mul(CHUNK)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -433,6 +445,17 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Chunks are claimed in order up to the last nonce and not again from zero.
+    #[cfg(feature = "std")]
+    #[test]
+    fn chunks_end_at_the_top_of_the_nonces() {
+        let next = core::sync::atomic::AtomicU64::new(0);
+        assert_eq!([claim_chunk(&next), claim_chunk(&next)], [Some(0), Some(CHUNK)]);
+        let next = core::sync::atomic::AtomicU64::new(u64::MAX / CHUNK);
+        assert_eq!(claim_chunk(&next), Some(u64::MAX - (CHUNK - 1)));
+        assert_eq!([claim_chunk(&next), claim_chunk(&next)], [None, None]);
     }
 
     #[cfg(feature = "std")]

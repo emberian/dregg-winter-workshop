@@ -115,12 +115,13 @@ fn pool() -> std::sync::MutexGuard<'static, Pool> {
 fn retain_limit() -> usize {
     static SET: OnceLock<Option<usize>> = OnceLock::new();
     let set = *SET.get_or_init(|| std::env::var("DSIG_ARENA_RETAIN_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()));
-    set.unwrap_or(if crate::huge_alloc::installed() { 8192 } else { 1024 }) << 20
+    set.unwrap_or(if crate::huge_alloc::installed() { 8192 } else { 1024 }).saturating_mul(1 << 20)
 }
 
-/// The block size a buffer of `bytes` takes: from [`HUGE`] on, whole huge pages.
+/// The block size a buffer of `bytes` takes: from [`HUGE`] on, whole huge pages. Panics when that is
+/// more than a `usize`, which no [`Layout`]'s size reaches (it is at most `isize::MAX`).
 pub(crate) fn capacity(bytes: usize) -> usize {
-    if bytes < HUGE { bytes.max(1) } else { bytes.next_multiple_of(HUGE) }
+    if bytes < HUGE { bytes.max(1) } else { bytes.checked_next_multiple_of(HUGE).expect("arena buffer size") }
 }
 
 fn layout(cap: usize) -> Layout {
@@ -165,8 +166,9 @@ fn unmap_pages(at: usize, len: usize) {
     unsafe { libc::munmap(at as *mut libc::c_void, len) };
 }
 
-/// A block of `cap` bytes ([`capacity`], at least [`HUGE`]) and whether it is a fresh mapping, all
-/// zero: cut from the pool, or a new one. `None` when the system gives none.
+/// A block of `cap` bytes ([`capacity`], at least [`HUGE`]) and whether it is fresh: `true` for a new
+/// mapping, all zero; `false` for one cut from the pool, whose pages hold what their last user left.
+/// `None` when the system gives none.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn take_block(cap: usize) -> Option<(NonNull<u8>, bool)> {
     let block = pool().cut(cap);
@@ -259,6 +261,9 @@ pub fn live_bytes() -> [u64; 2] {
 /// Zero `words` and, on Linux, give the whole huge pages they cover back to the system, though their
 /// buffer lives on: a table read for the last time piece by piece leaves memory piece by piece. A later
 /// write to such a page maps it again.
+///
+/// `words` lie in private anonymous memory, as every allocator's and the pool's blocks do. In a mapped
+/// file the pages given back would read as the file again, not as zeros.
 pub fn zero_and_release(words: &mut [u64]) {
     #[cfg(target_os = "linux")]
     {
@@ -266,8 +271,8 @@ pub fn zero_and_release(words: &mut [u64]) {
         let from = base.next_multiple_of(HUGE).min(base + 8 * words.len());
         let to = ((base + 8 * words.len()) / HUGE * HUGE).max(from);
         let (head, tail) = ((from - base) / 8, (to - base) / 8);
-        // SAFETY: whole pages inside `words`, which are private anonymous memory (every allocator's large
-        // blocks on Linux) and borrowed mutably; after the advice they read as zeros.
+        // SAFETY: whole pages inside `words`, borrowed mutably. After the advice they read as zeros in
+        // private anonymous memory, and as some `u64`s in any other mapping.
         if to > from && unsafe { libc::madvise(from as *mut libc::c_void, to - from, libc::MADV_DONTNEED) } == 0 {
             words[..head].fill(0);
             words[tail..].fill(0);
@@ -541,6 +546,13 @@ mod tests {
             assert!(v[from..to].iter().all(|&w| w == 7) && next[n - 1] == 1);
         }
         assert!(retained_bytes() <= retain_limit());
+    }
+
+    #[test]
+    fn capacities_are_whole_huge_pages_or_a_panic() {
+        assert_eq!([0, 1, HUGE - 1, HUGE, HUGE + 1].map(capacity), [1, 1, HUGE - 1, HUGE, 2 * HUGE]);
+        assert_eq!(capacity(usize::MAX - HUGE + 1), usize::MAX - HUGE + 1);
+        assert!(std::panic::catch_unwind(|| capacity(usize::MAX - HUGE + 2)).is_err());
     }
 
     #[test]

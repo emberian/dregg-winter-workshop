@@ -287,7 +287,7 @@ impl Duplex {
     /// The duplex [`Self::export`] wrote: any duplex, aligned or not, handed over whole. `None`
     /// when the pending length or the squeeze position is out of range.
     pub fn import(words: &[u64; 44]) -> Option<Self> {
-        let (len, pos) = (words[41] as usize, words[43] as usize);
+        let (len, pos) = (usize::try_from(words[41]).ok()?, usize::try_from(words[43]).ok()?);
         if len > DUPLEX_BLOCK || pos > DUPLEX_RATE || words[42] > 1 {
             return None;
         }
@@ -400,15 +400,18 @@ impl Duplex {
         const CHUNK: u64 = 1 << 12;
         let best = AtomicU64::new(u64::MAX);
         let search_worker = |j: usize| {
-            let mut c = j as u64;
             let mut states = [[0u64; 25]; 8];
-            let w = crate::keccak::simd::width().max(1);
-            while c * CHUNK < best.load(Ordering::Relaxed) {
-                let start = c * CHUNK;
-                let end = start + CHUNK;
-                let mut n = start;
-                while n < end {
-                    let batch = w.min((end - n) as usize);
+            let w = crate::keccak::simd::width().clamp(1, states.len());
+            // Chunk `c`, of `2^64 / CHUNK`: a worker stops at the last one or past the best hit.
+            let chunks = (j as u64..=u64::MAX / CHUNK).step_by(workers);
+            for start in chunks.map(|c| c * CHUNK) {
+                if start >= best.load(Ordering::Relaxed) {
+                    return;
+                }
+                let mut off = 0;
+                while off < CHUNK {
+                    let batch = w.min((CHUNK - off) as usize);
+                    let n = start + off;
                     for (i, st) in states[..batch].iter_mut().enumerate() {
                         *st = base;
                         st[k] ^= n + i as u64;
@@ -418,9 +421,8 @@ impl Duplex {
                         best.fetch_min(n + i as u64, Ordering::Relaxed);
                         return;
                     }
-                    n += batch as u64;
+                    off += batch as u64;
                 }
-                c += workers as u64;
             }
         };
         if workers == 1 {
@@ -435,7 +437,9 @@ impl Duplex {
                 }
             });
         }
-        best.into_inner()
+        let best = best.into_inner();
+        assert!(best != u64::MAX || self.clone().check_pow(best, bits), "nonce space exhausted");
+        best
     }
 }
 
@@ -465,6 +469,12 @@ mod tests {
         let mut bad = d.export();
         bad[41] = 17;
         assert!(Duplex::import(&bad).is_none());
+        // Out of range in the word, though zero in its low 32 bits.
+        for at in [41, 43] {
+            let mut bad = d.export();
+            bad[at] = 1 << 32;
+            assert!(Duplex::import(&bad).is_none());
+        }
     }
 
     #[cfg(feature = "std")]

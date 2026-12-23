@@ -3,7 +3,8 @@
 //! `lean/Dsig/Crypto/EcfftSchedules.lean` (the multi-round batch schedules), so the Rust parameters
 //! are the inputs of the Lean `[BCIKS20]` / `[CDHZ25]` soundness theorems.
 
-use dsig_sidecar::{BatchRate, CircleBaseFoldParams, CircleP256Profile, Destination};
+use dsig_sidecar::circle::CirclePoint;
+use dsig_sidecar::{BatchRate, CircleBaseFoldParams, CircleP256Profile, Destination, Fp256};
 
 const LEAN_SRC: &str = include_str!("../../../lean/Dsig/Crypto/CircleP256.lean");
 const LEAN_ECFFT_SRC: &str = include_str!("../../../lean/Dsig/Crypto/EcfftSchedules.lean");
@@ -90,12 +91,16 @@ fn deployed_params_match_lean_guard_msgs_verbatim() {
         assert_eq!(*got, want.as_str(), "deployed Rust params drifted from Lean theorem inputs!");
     }
 
-    // Also verify the pinned generator `G96` hex constants match Lean verbatim!
-    assert!(
-        LEAN_SRC.contains("0x95a4c77a6cb231faff17ead5d7dbfa995d0d4f3d3d7fb3102c4e7d2b82147967")
-            && LEAN_SRC.contains("0x75c399ab681727ca2af292a969309f17405257619768a252dcfbc518f81be13c"),
-        "G96 generator mismatch between Rust and Lean"
-    );
+}
+
+/// `CirclePoint::G96` is Lean's `g96`, whose order `CircleP256.lean` proves.
+#[test]
+fn g96_is_the_lean_generator() {
+    let def = LEAN_SRC.split_once("def g96 : CirclePt :=").expect("Lean's `g96`").1;
+    let coordinates = def.split_once('⟨').and_then(|(_, d)| d.split_once('⟩')).expect("an anonymous constructor").0;
+    let lean: Vec<&str> = coordinates.split(',').map(str::trim).collect();
+    let hex = |x: Fp256| x.to_be_bytes().iter().fold(String::from("0x"), |s, b| s + &format!("{b:02x}"));
+    assert_eq!(lean, [hex(CirclePoint::G96.x), hex(CirclePoint::G96.y)]);
 }
 
 /// The batch constructor against the Lean batch schedules at both destinations: rate, fibers,

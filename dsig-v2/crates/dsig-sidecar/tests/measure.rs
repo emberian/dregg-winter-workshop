@@ -1,4 +1,4 @@
-//! Measurements and searches of the sidecar prover, run by the integrator on hbox
+//! Measurements and searches of the sidecar prover
 //! (`--ignored --nocapture --test-threads=1`).
 //!
 //! * `measure_circle_p256`: standalone and passkey-linked P-256 ECDSA proof sizes and latencies at

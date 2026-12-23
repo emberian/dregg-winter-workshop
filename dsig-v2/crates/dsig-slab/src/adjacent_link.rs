@@ -84,9 +84,9 @@ use std::collections::HashMap;
 
 use dsig_binfield::{BinExt, BinTranscript, ChallengeField};
 use dsig_field::par;
-use dsig_field::poly::{eq_at_index, eq_eval, eq_table};
+use dsig_field::poly::{eq_at_index, eq_eval, eq_table, fold};
 use dsig_field::rng::XofRng;
-use dsig_field::sumcheck::prove_multivariate_with;
+use dsig_field::sumcheck::{bind, multivariate_message, prove_multivariate_with};
 
 use crate::hidden::{self, Algebra, Coprocessor, HiddenShape, Plain, PublicHeader, Tx, Val};
 use crate::layout::{Layout, SegId};
@@ -414,10 +414,9 @@ impl LaneW {
     }
 }
 
-/// Where the prover reads a lane-batch value of lane `u`: the ports' rows of a shift-check table
-/// at `pi` (`en`, `P`), a table over the lanes (`A`), or bit 0 of a word (a chain host's `a`).
+/// Where the prover reads a lane-batch value of lane `u`: a table over the lanes (`en` and `P` with
+/// their port variables bound to `pi`, or `A`), or bit 0 of a word (a chain host's `a`).
 enum LaneSrc<'a, E> {
-    Ports(&'a [E], usize),
     Lanes(&'a [E]),
     Bit(usize),
 }
@@ -1033,29 +1032,46 @@ impl<E: ChallengeField> AdjacentLinkCo<E> {
         let mus: Vec<E> = g.hosts.iter().map(|&k| coins.mu[k]).collect();
         let chain_terms: Vec<(usize, usize, E)> =
             chains.iter().enumerate().map(|(c, &j)| (j, e0 + c, coins.mu_chain[g.hosts[j]].expect("a chain host's weight"))).collect();
-        // The ports' `en` and `P` over the rows, kept for the lane batch.
-        let port_tabs: Vec<Vec<E>> = (0..nh).flat_map(|j| [tabs[1 + 3 * j].clone(), tabs[2 + 3 * j].clone()]).collect();
+        let summand = |v: &[E]| {
+            let mut s = E::ZERO;
+            for (j, &mu) in mus.iter().enumerate() {
+                s ^= mu * v[1 + 3 * j] * (v[2 + 3 * j] ^ v[3 + 3 * j]);
+            }
+            s *= v[0];
+            if has_chain {
+                let mut c = E::ZERO;
+                for &(j, e, mc) in &chain_terms {
+                    c ^= mc * v[e] * (v[tu + 1] ^ v[1 + 3 * j]);
+                }
+                s ^= c * v[tu];
+            }
+            s
+        };
+        // The port variables are the lowest, so after `pv` rounds the ports' `en` and `P` are tables
+        // over the lanes at `pi`: the lane batch reads them there, and they are moved out, not copied.
+        let ports_at = || (0..nh).flat_map(|j| [1 + 3 * j, 2 + 3 * j]);
+        let mut port_lanes: Vec<Vec<E>> = Vec::new();
         let mut shift_rounds = Vec::with_capacity(g.row_vars());
-        let (point, fin) = prove_multivariate_with(
-            tabs,
-            3,
-            |v: &[E]| {
-                let mut s = E::ZERO;
-                for (j, &mu) in mus.iter().enumerate() {
-                    s ^= mu * v[1 + 3 * j] * (v[2 + 3 * j] ^ v[3 + 3 * j]);
+        let mut point = Vec::with_capacity(g.row_vars());
+        {
+            let mut send = tx.rounds(LABEL_SHIFT, &mut shift_rounds);
+            for round in 0..g.row_vars() {
+                let r = send(&multivariate_message(&tabs, 3, &summand));
+                if round == pv {
+                    port_lanes = ports_at().map(|i| core::mem::take(&mut tabs[i])).collect();
                 }
-                s *= v[0];
-                if has_chain {
-                    let mut c = E::ZERO;
-                    for &(j, e, mc) in &chain_terms {
-                        c ^= mc * v[e] * (v[tu + 1] ^ v[1 + 3 * j]);
-                    }
-                    s ^= c * v[tu];
+                bind(&mut tabs, r);
+                if round == pv {
+                    ports_at().zip(&port_lanes).for_each(|(i, t)| tabs[i] = fold(t, r));
                 }
-                s
-            },
-            tx.rounds(LABEL_SHIFT, &mut shift_rounds),
-        );
+                point.push(r);
+            }
+        }
+        if g.lane_vars == 0 {
+            port_lanes = ports_at().map(|i| tabs[i].clone()).collect();
+        }
+        let fin: Vec<E> = tabs.iter().map(|t| t[0]).collect();
+        drop(tabs);
         let (pi, rho) = point.split_at(pv);
         let mut shift_at = Vec::with_capacity(4 * nh);
         for (j, h) in hosts.iter().enumerate() {
@@ -1069,15 +1085,14 @@ impl<E: ChallengeField> AdjacentLinkCo<E> {
         phase.lap("adjacent: shift sum-check");
 
         // 2. The lane batch: per lane weight `W_t`, `T_t(u) = sum_{i of t} beta^i L_i(lane u)`. Each
-        // gather's value on lane `u` is read off the tables the shift check was built from: `en`
-        // and `P` of the ports at `pi`, the record `A(u)` (`ys`), a chain host's active bit.
+        // gather's value on lane `u` is read off the shift check's tables: `en` and `P` at `pi`
+        // (`port_lanes`), the record `A(u)` (`ys`), a chain host's active bit.
         let claims = self.lane_claims(g, coins, pi);
         let pows = Self::powers(tx.draw_challenge(), claims.len());
-        let eq_pi = eq_table(pi);
         let mut srcs: Vec<LaneSrc<'_, E>> = Vec::with_capacity(claims.len());
         for (j, h) in hosts.iter().enumerate() {
-            srcs.push(LaneSrc::Ports(&port_tabs[2 * j], h.ports.len()));
-            srcs.push(LaneSrc::Ports(&port_tabs[2 * j + 1], h.ports.len()));
+            srcs.push(LaneSrc::Lanes(&port_lanes[2 * j]));
+            srcs.push(LaneSrc::Lanes(&port_lanes[2 * j + 1]));
             if h.local_n().is_some() {
                 srcs.push(LaneSrc::Lanes(&ys[j]));
             }
@@ -1100,7 +1115,6 @@ impl<E: ChallengeField> AdjacentLinkCo<E> {
             lane_tabs.push(par::map_range(lanes, LANE_RUN, |u| {
                 mine.iter().fold(E::ZERO, |acc, (b, src)| {
                     let v = match src {
-                        LaneSrc::Ports(t, np) => (0..*np).fold(E::ZERO, |a, p| a ^ (eq_pi[p] * t[(u << pv) | p])),
                         LaneSrc::Lanes(y) => y[u],
                         LaneSrc::Bit(wd) => bit(lane(u)[*wd] & 1 == 1),
                     };
@@ -1469,8 +1483,8 @@ mod tests {
         let stride2 = AdjacentHost { seg: SegId(0), lane_vars: 4, stride_vars: 9, target: StaticTarget::Shift(2), source: RecordSource::Host, record: vec![0, 1, 2], ports: vec![port.clone()], chain: true };
         assert_eq!(AdjacentLinkCo::new(&layout, vec![stride2]).unwrap_err(), AdjacentLinkError::Segment);
 
-        // H-03: In characteristic 2, `1 + sum_p sel_p == 0` accepts 3 active ports (`1 + 1 + 1 = 1`),
-        // so `chain: true` with `ports.len() > 2` MUST be rejected with `AdjacentLinkError::Port`!
+        // In characteristic 2, `1 + sum_p sel_p == 0` accepts three active ports (`1 + 1 + 1 = 1`),
+        // so a chain host with more than two ports is an `AdjacentLinkError::Port`.
         let p2 = LinkPort { en_word: 4, addr_word: None, val_words: vec![4, 5, 6] };
         let p3 = LinkPort { en_word: 7, addr_word: None, val_words: vec![7, 5, 6] };
         let chain2 = AdjacentHost {

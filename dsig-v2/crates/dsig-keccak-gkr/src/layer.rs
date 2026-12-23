@@ -865,7 +865,6 @@ pub(crate) fn prove_layer_with<E: GkrField, C: GkrChannel<E>>(
         let s = draw_generator_with(ch);
         let (mu, kappa) = place_weights(s, shape.pack());
         let mut value = poly_eval(&product, s);
-        let basis = PowerBasis::new(s).expect("a drawn s generates the field");
 
         // 4a. The skip rounds, from the summand on `{0, 1, inf}^skip`.
         let mut sums = vec![E::ZERO; grid.size];
@@ -875,7 +874,10 @@ pub(crate) fn prove_layer_with<E: GkrField, C: GkrChannel<E>>(
         if skip > 0 {
             let mixed = time(Phase::Mixed, || match &device_grid {
                 Some(r) => grid.mixed.iter().map(|&t| poly_eval(&r[t], s)).collect(),
-                None => mixed_sums(trace, layer - 1, shape, claim, &basis, &grid),
+                None => {
+                    let basis = PowerBasis::new(s).expect("a drawn s generates the field");
+                    mixed_sums(trace, layer - 1, shape, claim, &basis, &grid)
+                }
             });
             for (&tpt, v) in grid.mixed.iter().zip(mixed) {
                 sums[tpt] = v;
@@ -1487,6 +1489,15 @@ mod tests {
             eprintln!("needs AVX-512 VBMI and GFNI");
             return;
         }
+        // What `tail::k192`'s kernels enable; the tests above say nothing of these.
+        if !(std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512vl")
+            && std::arch::is_x86_feature_detected!("avx512dq")
+            && std::arch::is_x86_feature_detected!("vpclmulqdq"))
+        {
+            eprintln!("needs AVX-512 VL and DQ and VPCLMULQDQ");
+            return;
+        }
         let log: usize = std::env::var("GKR_TIME_LOG").ok().and_then(|v| v.parse().ok()).unwrap_or(16);
         let count = 1usize << log;
         let mut rng = SplitMix64::new(1);
@@ -1573,7 +1584,7 @@ mod tests {
                 for q in 0..n / 4 {
                     let quad = [row_of(&src, 4 * q), row_of(&src, 4 * q + 1), row_of(&src, 4 * q + 2), row_of(&src, 4 * q + 3)];
                     if narrow {
-                        // SAFETY: `available` above (AVX-512 with VPCLMULQDQ on every GFNI-512 CPU we run).
+                        // SAFETY: AVX-512 F, VL and DQ and VPCLMULQDQ were detected above.
                         std::hint::black_box(unsafe { crate::tail::k192::quad_sums(&wrow, &wrow, quad) });
                     } else {
                         std::hint::black_box(crate::tail::quad_sums(&tw, quad));

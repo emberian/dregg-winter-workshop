@@ -218,8 +218,7 @@ fn measure_keccak_permutations() {
 /// its own words), transparently at `Everyday80` and `Common128`: commit, the coprocessor, opening
 /// and verification. With `DSIG_SLAB_TRACE=1` the coprocessor's phases print to stderr
 /// (`intmul trees`, `trees from the root`, `base trees built`, `frobenius step`, `base trees`,
-/// `bits and gathers`), the decomposition the Binary Jolt BitZ comparison reads
-/// (`~/.dww-xbus/bjmul/STATE.md`).
+/// `bits and gathers`).
 #[test]
 #[ignore = "measurement: run on a quiet machine with --ignored --nocapture"]
 fn measure_intmul_word_rows() {

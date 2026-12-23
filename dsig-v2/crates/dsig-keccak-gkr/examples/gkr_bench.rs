@@ -9,8 +9,7 @@
 //! `gkr_bench padded [e80|classical|qrom] <count> [reps]` proves `count` permutations and the same
 //! batch padded by zero states, interleaved, and checks the two proofs are the same bytes.
 //!
-//! The test binary (`cargo test --example gkr_bench`, as the integrator builds it) takes the same
-//! words in `GKR_BENCH`.
+//! The test binary (`cargo test --example gkr_bench`) takes the same words in `GKR_BENCH`.
 //!
 //! Prints, per size, the minimum over `reps` runs of the prover and verifier times, permutations
 //! per second, and the proof bytes.
@@ -124,16 +123,17 @@ fn padded(target: BinTarget, count: usize, reps: usize) {
     for _ in 0..reps {
         let t = Instant::now();
         let (_, a) = prove_committed(Variant::Keccak24, &inputs, target, dest, &mut BinTranscript::new(b"gkr-bench")).expect("prove");
-        live_s = live_s.min(t.elapsed().as_secs_f64());
+        let live = t.elapsed().as_secs_f64();
         let t = Instant::now();
         let (_, b) = prove_committed(Variant::Keccak24, &full, target, dest, &mut BinTranscript::new(b"gkr-bench")).expect("prove");
-        full_s = full_s.min(t.elapsed().as_secs_f64());
+        let whole = t.elapsed().as_secs_f64();
+        (live_s, full_s) = (live_s.min(live), full_s.min(whole));
         let (a, b) = (a.to_bytes(), b.to_bytes());
         assert_eq!(a, b, "the proof of {count} is the padded batch's");
-        println!("rep: live {:9.2} ms, padded {:9.2} ms, proof {} B, bytes identical", live_s * 1e3, full_s * 1e3, a.len());
+        println!("rep: live {:9.2} ms, padded {:9.2} ms, proof {} B, bytes identical", live * 1e3, whole * 1e3, a.len());
     }
     println!(
-        "{count} of {total}: live prover {:9.2} ms ({:7.2} us/perm), padded prover {:9.2} ms, proofs identical",
+        "{count} of {total}, min of {reps}: live prover {:9.2} ms ({:7.2} us/perm), padded prover {:9.2} ms, proofs identical",
         live_s * 1e3,
         live_s * 1e6 / count as f64,
         full_s * 1e3

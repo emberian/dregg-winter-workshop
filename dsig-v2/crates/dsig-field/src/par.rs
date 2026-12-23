@@ -54,8 +54,8 @@ mod imp {
     const MASK_WORDS: usize = MAX_THREADS / 64;
     const DEFAULT_SPIN_US: u64 = 200;
     /// Tasks per thread of a split dispatch (at most; the caller's grain may allow fewer). On
-    /// hbox's i9-12900 a 16-thread pool is 8 performance and 8 efficiency cores, and an even split
-    /// of a pass into 16 tasks ran at the efficiency cores' speed.
+    /// a hybrid CPU with 8 performance and 8 efficiency cores, an even split of a pass into 16 tasks
+    /// ran at the efficiency cores' speed.
     const TASKS_PER_THREAD: usize = 4;
 
     /// Tasks for `units` units of work of which a task takes at least `min_units`.
