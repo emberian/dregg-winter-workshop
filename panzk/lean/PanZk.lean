@@ -280,6 +280,7 @@ import PanZk.ZkLean.EnvGrounded
 import PanZk.ZkLean.ParetoRatchetFloor
 import PanZk.ZkLean.ParetoBountyAccount
 import PanZk.ZkLean.KernelReps
+import PanZk.ZkLean.KernelData
 import PanZk.ZkLean.VaultFloorEnv
 import PanZk.ZkLean.VaultFloorValues
 import PanZk.ZkLean.VaultFloorRecs
