@@ -140,6 +140,11 @@ theorem bounce_region (hs : IsComp H Q sponge) :
   bfrag readD_bwp (by wlt) with k h4
   bstep p1 h5
   bstep n h7
+  bstep two h20
+  bstep call h21
+  bstep account h22
+  bstep more h23
+  bstep u h24
   bstep p2 h6
   refine SemBWP.step (backM_bwp hs (cw_lt (by omega)) (by dlt) (by wlt) (by wlt) (by wlt) (by wlt) (by wlt) h0 h1) ?_
   intro ⟨inbox, deposits, exits, acts⟩ _ _ _ ⟨_, ⟨_, _, _, _⟩, ⟨h32, h33, h34, h35⟩, back, what, hd, ⟨h36, h37⟩, h38, h39⟩
@@ -147,11 +152,71 @@ theorem bounce_region (hs : IsComp H Q sponge) :
   bstep q h40
   bjump next_ next
   rw [h0] at h3
-  rw [h1] at h36 h37
-  refine next.next' (.bounce (cw.cx V) (k.v V) back what (V n.1.id) h3 h33 h32 hd) ?_ ?_ ⟨trivial, h37, h39⟩
+  have kinds : V n.2.id = kCall ∨ V n.2.id = kAccount := by
+    rw [h23, h22, h21, h20, h1, maskOf_or_maskOf, maskOf_getLsbD_zero] at h24
+    show _ = 1#64 ∨ _ = 2#64
+    simpa using h24
+  refine next.next' (.bounce (cw.cx V) (k.v V) back what (V n.1.id) (V n.2.id) kinds h3 h33 h32 hd) ?_ ?_ ⟨trivial, h37, h39⟩
   · simp only [CW.cx, h34]
   · simp only [CW.ac, h35, h36, h38]; rfl
 
-#assert_std_axioms credit_region call_region refund_region bounce_region
+set_option maxHeartbeats 1000000 in
+theorem arrive_region (hs : IsComp H Q sponge) :
+    RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) arriveSrc := by
+  refine item_region _ _ (by decide) fun mem V es => ?_
+  unfold arriveProg
+  (try dsimp only)
+  bstep p hp
+  bstep zero h0
+  bstep one h1
+  bstep two h2
+  bstep u h3
+  bfrag readD_bwp (by wlt) with k h4
+  bstep p1 h5
+  bstep n h6
+  bstep p2 h7
+  bstep was h8
+  bstep there h9
+  bstep l h10
+  bstep ea h11
+  bstep eb h12
+  bstep ec h13
+  bstep ed h14
+  bstep b h15
+  refine SemBWP.step (amountM_bwp (by wlt)) ?_
+  intro _ _ _ _ ⟨_, h16⟩
+  bstep p3 h17
+  bfrag readD_bwp (by wlt) with back h18
+  bstep p4 h19
+  bfrag readD_bwp (by wlt) with what h20
+  bfrag hashD_bwp hs (by dlt) (by dlt) with data h21
+  bfrag chainM_bwp hs _ (by dlt) (by dall) with r₀ h22
+  bfrag muxD_bwp (by wlt) (by dlt) (by dlt) with old h23
+  bfrag chainM_bwp hs _ (by dlt) (by dall) with new h24
+  bfrag putM_bwp (by wlt) (by dlt) (by dlt) (by dlt) (by dlt) with acc h25
+  bstep vault h26
+  refine SemBWP.step (amountM_bwp (by wlt)) ?_
+  intro _ _ _ _ ⟨_, h27⟩
+  refine SemBWP.step (queueM_bwp hs (cw_lt (by omega)) (by dlt) (by dlt) (by wlt) (by wlt) (by wlt) (by wlt) h0 h1) ?_
+  intro ⟨inbox, deposits, acts⟩ _ _ _ ⟨_, ⟨_, _, _⟩, ⟨h32, h33, h34, h35⟩, h36, h37⟩
+  dsimp only at *
+  bstep q h38
+  bjump next_ next
+  rw [h0] at h3
+  have h16 := h16 rfl
+  have h27 := h27 rfl
+  rw [h15] at h16
+  rw [h26] at h27
+  rw [h2, h21.1] at h36 h37
+  simp only [List.map_cons, List.map_nil, dw0 h0, dwv, h0, h1, h11, h12, h13, h14, h15] at h22 h23 h24
+  rw [h9, maskOf_getLsbD_zero] at h10 h23
+  rw [h22.1] at h23
+  rw [h23, h24.1] at h25
+  refine next.next' (.arrive (cw.cx V) (k.v V) (acc.v V) (back.v V) (what.v V) (V l.id) (V n.1.id) ((V was.1.id).getLsbD 0) h3 h33 h32
+    (fun t => by rw [h10, t, h0]; rfl) h16 h27 h22.2 h24.2 h25 h21.2) ?_ ?_ ⟨trivial, h37, trivial⟩
+  · simp only [CW.cx, h34, h26]
+  · simp only [CW.ac, h35, h36]; rfl
+
+#assert_std_axioms credit_region call_region refund_region bounce_region arrive_region
 
 end PanZk.Zkvm.SolanaSquared.Book

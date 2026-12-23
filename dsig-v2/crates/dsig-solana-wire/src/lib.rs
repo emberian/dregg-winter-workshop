@@ -11,6 +11,7 @@ extern crate alloc;
 
 pub mod bridge_vault;
 pub mod claim_run;
+pub mod crossing;
 pub mod field;
 pub mod keccak;
 pub mod ledger_run;

@@ -682,15 +682,49 @@ impl Batch {
     /// Take in the next entry made above, a call, and give it back: its message is not run. Any call may be, so none holds up the queue; that one was
     /// which could run is for the committee to refuse.
     pub fn bounce(&mut self, to: Root, lamports: u64, back: Root, salt: Root) -> Result<(), StepError> {
+        self.turn_back(to, lamports, back, salt, wire::CALL)
+    }
+
+    /// Take in the next entry made above, an account that came down ([`dsig_solana_wire::crossing`]): put it at its address `to`, where nothing
+    /// is or lamports alone, with the digest `what` of its owner and data (Lean `account_arrives`). Where something else is, [`StepError::Place`], and
+    /// [`Self::send_back`] is what is left.
+    pub fn arrive(&mut self, to: Root, lamports: u64, back: Root, what: Root) -> Result<(), StepError> {
+        let amount = StepError::Shape("an amount");
+        let was = match self.ledger.get(&to) {
+            Some(Account::Svm { lamports, token: None, data }) if *data == wide(&EMPTY_DATA) => Some(*lamports),
+            None if self.ledger.acc.node(0, place(&to)) == ZERO => None,
+            _ => return Err(StepError::Place),
+        };
+        let total = was.unwrap_or(0).checked_add(lamports).filter(|n| *n < LIMIT).ok_or(amount.clone())?;
+        self.ledger.vault = self.ledger.vault.checked_add(lamports).filter(|v| *v < LIMIT).ok_or(amount)?;
+        let (sibs, _) = self.ledger.put(to, Account::Svm { lamports: total, token: None, data: wide(&what) })?;
+        self.tag(18);
+        self.tape.extend(to);
+        self.tape.push(lamports);
+        self.far(sibs);
+        self.tape.extend([was.is_some() as u64, was.unwrap_or(0)]);
+        self.tape.extend([back, what].concat());
+        self.ledger.inbox += 1;
+        self.deposits.push(Crossing { to, n: lamports, kind: wire::ACCOUNT, data: carried(&back, &what) });
+        self.acts += 1;
+        Ok(())
+    }
+
+    /// Take in the next entry made above, an account that came down, and give it back.
+    pub fn send_back(&mut self, to: Root, lamports: u64, back: Root, what: Root) -> Result<(), StepError> {
+        self.turn_back(to, lamports, back, what, wire::ACCOUNT)
+    }
+
+    fn turn_back(&mut self, to: Root, lamports: u64, back: Root, what: Root, kind: u64) -> Result<(), StepError> {
         if lamports >= LIMIT || self.exits.len() >= dsig_solana_wire::bridge_vault::MAX_EXITS {
             return Err(StepError::Shape("an amount, or more exits than a settlement records"));
         }
         self.tag(17);
-        self.tape.extend([to, back, salt].concat());
-        self.tape.extend([lamports, 0, 0, 0]);
+        self.tape.extend([to, back, what].concat());
+        self.tape.extend([lamports, kind, 0, 0]);
         self.exits.push(Crossing::given_back(back, lamports, self.ledger.inbox));
         self.ledger.inbox += 1;
-        self.deposits.push(Crossing { to, n: lamports, kind: wire::CALL, data: carried(&back, &salt) });
+        self.deposits.push(Crossing { to, n: lamports, kind, data: carried(&back, &what) });
         self.acts += 1;
         Ok(())
     }
@@ -947,7 +981,11 @@ impl Batch {
                     40
                 }
                 l1::BOUNCE => {
-                    out.push(item(l1::BOUNCE, &[&words[..4], &words[12..13], &words[4..12]]));
+                    out.push(item(l1::BOUNCE, &[&words[..4], &words[12..14], &words[4..12]]));
+                    16
+                }
+                l1::ARRIVE => {
+                    out.push(item(l1::ARRIVE, &[&words[..5], &words[6..16], far(words[5], DEPTH)]));
                     16
                 }
                 l1::CREATE if words[18] == 0 => {

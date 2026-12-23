@@ -655,7 +655,7 @@ impl Proposer<'_> {
         if !named.is_empty() {
             let before = named.iter().filter_map(|k| self.node.images.get(k).cloned()).collect();
             let calls: Vec<(Key, Vec<Delta>)> = e.legs.iter().map(|g| (g.key, g.deltas.clone())).collect();
-            let (p, w) = SolanaProof::prove(self.chain(), message.clone(), signatures, &named, before, &calls, seed).map_err(BatchError::Message)?;
+            let (p, w) = SolanaProof::prove(self.chain(), message.clone(), signatures, &named, before, &Default::default(), &calls, seed).map_err(BatchError::Message)?;
             e.fee = w.fee;
             for i in &w.after {
                 e.writes.push((solana_key(&i.pubkey), self.chain().account_of(i).map_err(BatchError::Message)?));

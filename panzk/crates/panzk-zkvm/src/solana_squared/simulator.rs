@@ -184,7 +184,7 @@ fn run_of<'a>(chain: &'a Chain, units: &'a mut u64) -> impl FnMut(usize, &Txn, &
 impl Rerunning<'_> {
     fn solana(&self, st: &SvmStatement, p: &Rerun) -> bool {
         let Rerun::Solana { message, signatures, before } = p else { return false };
-        rerun(self.chain, st, message, Some(signatures), before, &|a| self.chain.account_of(a), &mut run_of(self.chain, &mut 0))
+        rerun(self.chain, st, message, Some(signatures), (before, &Default::default()), &|a, _| self.chain.account_of(a), &mut run_of(self.chain, &mut 0))
             .and_then(|w| check_conservation_steps(&w.ports))
             .is_ok()
     }
@@ -334,7 +334,7 @@ impl Node {
             let images: Vec<_> = named.iter().map(|k| self.images.get(k).cloned().unwrap_or(empty(*k))).collect();
             let calls = e.legs.iter().map(|g| (*g.key.first_chunk().expect("32 bytes"), g.deltas.iter().map(|d| i128::from(d.delta)).sum())).collect();
             let mut units = 0;
-            let w = super::evidence::walk(chain, &m, &images, &calls, &mut run_of(chain, &mut units)).map_err(No::Message)?;
+            let w = super::evidence::walk(chain, &m, &images, &Default::default(), &calls, &mut run_of(chain, &mut units)).map_err(No::Message)?;
             check_conservation_steps(&w.ports).map_err(No::Message)?;
             spent = economics::trace_bits(w.ports.len() as u64, units);
             if spent > bits {

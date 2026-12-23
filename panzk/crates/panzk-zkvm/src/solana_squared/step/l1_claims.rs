@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 
 use dsig_solana_wire::bridge_vault::{CLAIMS_CONSENT, CLAIMS_FLOOR, CLAIMS_LEG};
 use dsig_solana_wire::claim_run::{self as l1, HEAD, IMAGE_HEAD, MAX_IMAGES, MESSAGE, Prog, RECORD, Tx};
+use dsig_solana_wire::crossing;
 use dsig_solana_wire::semvm::machine;
 use dsig_solana_wire::vault_floor::{Circuit, Terms};
 
@@ -20,6 +21,7 @@ use super::super::evidence::{Address, Chain, Proof, SolanaProof, StepChain, VkDe
 use super::super::{Digest, solana_key};
 use super::claims::{Claim, EvItem, consent_digest, leg_usage_of};
 use super::{Root, StepError, step_book, wide};
+use crate::sbpf_zk_exec::cpi::derive_address;
 use crate::sem_vm::SemVmStatement;
 use crate::vk_refine::{CanonProg, CircuitDesc, VkError, Witness};
 
@@ -108,9 +110,12 @@ fn transaction(chain: &Chain, claim: (&Root, u64, &[EvItem]), p: &SolanaProof) -
         match i {
             EvItem::Write { key, .. } => {
                 let was = p.before.iter().find(|a| solana_key(&a.pubkey) == wide(key));
-                let (len, cap) = was.map_or((0, 0), |a| (a.data.len(), a.data.len().next_multiple_of(8)));
+                let mark = was.and_then(|a| p.marks.get(&a.pubkey)).map_or(0, |m| m + 1);
+                // One that came down may be given to the bridge, which writes before its data.
+                let room = if mark == 0 { 0 } else { crossing::SEALED };
+                let (len, cap) = was.map_or((0, 0), |a| (a.data.len(), (a.data.len() + room).next_multiple_of(8)));
                 let head = [was.is_some() as u64, was.map_or(0, |a| a.lamports)].map(u64::to_le_bytes).concat();
-                accounts.extend([&head[..], &was.map_or([0; 32], |a| a.owner), &(len as u64).to_le_bytes(), &(cap as u64).to_le_bytes()].concat());
+                accounts.extend([&head[..], &was.map_or([0; 32], |a| a.owner), &(len as u64).to_le_bytes(), &(cap as u64).to_le_bytes(), &mark.to_le_bytes()].concat());
                 accounts.extend(was.map_or(&[][..], |a| &a.data));
                 accounts.resize(accounts.len() + cap - len, 0);
             }
@@ -263,7 +268,7 @@ pub fn rehearse(world: &World, of: &StepChain, s: &Script, checks: &BTreeMap<(Di
                 .and_then(|()| l1::begin(h, m, begin, (!ordered).then_some(by)))
                 .and_then(|()| {
                     loop {
-                        let mut tx = Tx::of(h, m);
+                        let mut tx = Tx::of(h, m, |seed, bump, program| derive_address(&[seed.to_vec(), vec![bump]], program));
                         let p = tx.wants();
                         if tx.go(p.map(|i| &progs[i]), 1_300_000)? {
                             return Ok(());
@@ -431,12 +436,12 @@ mod tests {
         };
         let tx = message_tx(&chain, &m, &[]).unwrap();
         let claim = |items, fee| Claim::Evidence { tx, slot: 4, fee, items };
-        let expected = walk(&chain, &m, &before, &BTreeMap::new(), &mut run).ok().map(|w| digest(&of, &[claim(steps(&w.after), w.fee)]).unwrap());
+        let expected = walk(&chain, &m, &before, &BTreeMap::new(), &BTreeMap::new(), &mut run).ok().map(|w| digest(&of, &[claim(steps(&w.after), w.fee)]).unwrap());
         // What L1 is given says nothing of the accounts after.
         let mut accounts = Vec::new();
         for a in &before {
             let (n, cap) = (a.data.len() as u64, a.data.len().next_multiple_of(8));
-            accounts.extend([&1u64.to_le_bytes()[..], &a.lamports.to_le_bytes(), &a.owner, &n.to_le_bytes(), &(cap as u64).to_le_bytes(), &a.data].concat());
+            accounts.extend([&1u64.to_le_bytes()[..], &a.lamports.to_le_bytes(), &a.owner, &n.to_le_bytes(), &(cap as u64).to_le_bytes(), &0u64.to_le_bytes(), &a.data].concat());
             accounts.resize(accounts.len() + cap - a.data.len(), 0);
         }
         let begin = [&(m.len() as u16).to_le_bytes()[..], &(accounts.len() as u32).to_le_bytes(), &4u64.to_le_bytes()].concat();
@@ -493,11 +498,13 @@ mod tests {
         ] {
             assert_eq!(with(&body), (None, None), "{what}");
         }
-        // Shorter, and with its owner changed once its data is zero.
+        // Shorter; and with its owner changed once its data is zero, to the System program, but to no other: a program here has the accounts that came
+        // down to it.
         let (book, here) = with(&[op(0x7a, 1, 0, 88, 8)]);
         assert!(book.is_some() && book == here);
-        let zero: Vec<u64> = (0..9).map(|i| op(0x7a, 1, 0, DATA + 8 * i, 0)).chain([op(0x7a, 1, 0, 48, 1)]).collect();
-        let (book, here) = with(&zero);
+        let zero: Vec<u64> = (0..9).map(|i| op(0x7a, 1, 0, DATA + 8 * i, 0)).collect();
+        let (book, here) = with(&[&zero[..], &(0..4).map(|i| op(0x7a, 1, 0, 48 + 8 * i, 0)).collect::<Vec<_>>()].concat());
         assert!(book.is_some() && book == here);
+        assert_eq!(with(&[&zero[..], &[op(0x7a, 1, 0, 48, 1)]].concat()), (None, None));
     }
 }

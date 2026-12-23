@@ -145,7 +145,7 @@ theorem credited_same {l m : Ledger} (h : SameLedger l m) (d : Deposit) : credit
     exact List.all_eq_true.1 f (k, b) (mem_of_get_at gb)
   have f : free cfg d.to l = free cfg d.to m :=
     Bool.eq_iff_iff.2 ⟨sub ⟨fun k => (h.get k).symm, fun i => (h.place i).symm⟩, sub h⟩
-  unfold credited
+  unfold credited arrived
   rw [h.get, f]
 
 def SameO : Option Ledger → Option Ledger → Prop

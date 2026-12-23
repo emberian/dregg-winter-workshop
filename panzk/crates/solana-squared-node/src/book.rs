@@ -11,7 +11,7 @@
 //! refuses leaves the state as it was, and so does an opened order that holds no transaction (Lean `garbage_changes_nothing`): its fee is
 //! paid.
 
-use dsig_solana_wire::ledger_run::{CALL, Crossing, VALUE, carried};
+use dsig_solana_wire::ledger_run::{ACCOUNT, CALL, Crossing, VALUE, carried};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -841,8 +841,13 @@ impl Draft {
         batch.tick();
         for d in &deposits {
             let (to, back) = (narrow(&d.to).ok_or("a deposit to no key")?, key_of(&d.back));
-            // This network's ledger runs no Solana program, so a message goes back to whoever sent it.
-            if d.kind == CALL { batch.bounce(to, d.amount, back, d.what) } else { batch.deposit_back(to, d.amount, back) }.map_err(why)?;
+            // This network's ledger runs no Solana program, so a message goes back to whoever sent it, and an account to its program.
+            match d.kind {
+                CALL => batch.bounce(to, d.amount, back, d.what),
+                ACCOUNT => batch.send_back(to, d.amount, back, d.what),
+                _ => batch.deposit_back(to, d.amount, back),
+            }
+            .map_err(why)?;
         }
         let w = Work { batch, proofs: vec![], notes_at: BTreeMap::new(), state: state.clone() };
         Ok(Draft { w, deposits, swaps: vec![], trades: vec![], held: BTreeSet::new(), items: vec![], results: vec![] })

@@ -1563,7 +1563,7 @@ impl Claiming {
         }
         let before = message_accounts(&m).unwrap().iter().filter_map(|k| self.images.get(k).cloned()).collect();
         let signature = by.sign(&m).to_bytes();
-        let (t, p, after) = claims::solana_transaction(&self.chain, m, vec![signature], before, legs, [4; 32]).unwrap();
+        let (t, p, after) = claims::solana_transaction(&self.chain, m, vec![signature], before, &Default::default(), legs, [4; 32]).unwrap();
         self.b.transaction(&t).unwrap();
         self.proofs.push(p);
         self.images.extend(after.into_iter().map(|a| (a.pubkey, a)));
@@ -2871,6 +2871,8 @@ fn the_prices_of_a_check_cover_what_l1_counts() {
 
 #[path = "solana_squared_l1/calls.rs"]
 mod calls;
+#[path = "solana_squared_l1/crossing.rs"]
+mod crossing;
 #[path = "solana_squared_l1/span.rs"]
 mod span;
 #[path = "solana_squared_l1/treasury.rs"]
@@ -2960,16 +2962,20 @@ impl L1 {
                     }
                 }
                 spent.add(self.send(&signed(self, l1::CLAIMS_BEGIN, begin, by), false))?;
+                let mut was = Vec::new();
                 loop {
                     let mut d = self.svm.get_account(&claims).unwrap().data;
+                    // What is left when the bytecode is done is one piece, which may be more than a small call pays for.
+                    let go = if d == was { CRANK_LIMIT } else { GO };
+                    was.clone_from(&d);
                     let h = claimed::split(&mut d).unwrap().0;
                     if h.phase == claimed::IDLE {
                         break;
                     }
                     let mut accounts = vec![payer.clone(), rw(claims)];
                     accounts.extend(sealed.iter().map(|k| ro(*k)));
-                    let data = [&[l1::CLAIMS_GO][..], &GO.to_le_bytes()].concat();
-                    spent.add(self.send_in(&[self.ix(accounts, data)], false, GO))?;
+                    let data = [&[l1::CLAIMS_GO][..], &go.to_le_bytes()].concat();
+                    spent.add(self.send_in(&[self.ix(accounts, data)], false, go))?;
                 }
             }
         }
@@ -3037,7 +3043,7 @@ fn claiming(vault: &Address, stolen: bool) -> Claimed {
         let m = message(&c.chain, 0, &alice, &run);
         let before = message_accounts(&m).unwrap().iter().filter_map(|k| c.images.get(k).cloned()).collect();
         let signature = u.alice.sign(&m).to_bytes();
-        let (mut t, p, _) = claims::solana_transaction(&c.chain, m, vec![signature], before, vec![], [4; 32]).unwrap();
+        let (mut t, p, _) = claims::solana_transaction(&c.chain, m, vec![signature], before, &Default::default(), vec![], [4; 32]).unwrap();
         for (k, a) in &mut t.writes {
             if let Account::Svm { token: Some((_, n)), .. } = a {
                 *n = if *k == root_of(&ata(&u.bob)) { 1_000 } else { 0 };

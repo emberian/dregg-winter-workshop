@@ -19,7 +19,8 @@ lamports; that a new account takes no other's place; that the vault holds what l
 a new one where the place is free, and `refund` gives them back where another account has the place. An entry may be a **call**: a Solana
 message whose signers signed it above. `call` takes one: its lamports go to the account that pays for the message, and the next thing
 to end is that message's transaction, whose evidence says `posted` where another's has signatures. `bounce` gives one back instead. A batch
-that takes a call in has done one or the other.
+that takes a call in has done one or the other. Or it may be an **account** of a Solana program, with its data: `arrive` puts it at its address, or
+`bounce` gives it back.
 
 **What it leaves as claims**: a claim is a digest of a statement somebody else must check (`Meaning`, in `Sound`):
 accepted evidence for writes, the present key's consent to a change of key, that a key refines a floor, and a leg whose proof
@@ -96,6 +97,8 @@ structure Crossing where
 def kValue : Word := 0#64
 /-- A call. Down: a message its signers above sent, which runs as the entry is taken, or goes back. Up: an instruction for a program above. -/
 def kCall : Word := 1#64
+/-- An account of a Solana program, with the digest of its owner and data. -/
+def kAccount : Word := 2#64
 /-- Up only: the entry of the queue numbered in `data`, back to whom it named. -/
 def kBack : Word := 3#64
 
@@ -271,10 +274,19 @@ inductive Step : Nat → Cx → Left → Cx → Prop where
       Step 16 c { deposits := [⟨k, n, kCall, carried H back s⟩], acts := 1 }
         { c with acc := acc', inbox := c.inbox + 1#64, vault := c.vault + n, tx, nm := chain H [H s pay], ev := chain H [tx, posted], pay
                  fn := 0#64, fa := 0#64, fv := 0#64, op := 1#64, wr := 2#64 }
-  /-- A call that is not run goes back, and nothing else happens. -/
-  | bounce (c : Cx) (k back s : Dg) (n : Word) (idle : c.op = 0#64) (room : c.inbox + 1#64 ≠ 0#64) (amount : n.toNat < lim) (hd : Q back s) :
-      Step 17 c { deposits := [⟨k, n, kCall, carried H back s⟩], exits := [givenBack back n c.inbox], acts := 1 }
+  /-- A call that is not run goes back, and an account that is not let in, and nothing else happens. -/
+  | bounce (c : Cx) (k back s : Dg) (n kind : Word) (more : kind = kCall ∨ kind = kAccount) (idle : c.op = 0#64) (room : c.inbox + 1#64 ≠ 0#64) (amount : n.toNat < lim) (hd : Q back s) :
+      Step 17 c { deposits := [⟨k, n, kind, carried H back s⟩], exits := [givenBack back n c.inbox], acts := 1 }
         { c with inbox := c.inbox + 1#64 }
+  /-- An account of a Solana program comes down to its address, where nothing is or lamports alone. The data the ledger has of it is the
+  entry's. -/
+  | arrive (c : Cx) (k acc' back what : Dg) (l n : Word) (there : Bool) (idle : c.op = 0#64) (room : c.inbox + 1#64 ≠ 0#64) (amount : n.toNat < lim)
+      (fresh : there = false → l = 0#64) (total : (l + n).toNat < lim) (held : (c.vault + n).toNat < lim)
+      (old : ChainIn H Q Dg.zero (solRec k emptyData ⟨1#64, l, 0#64, 0#64⟩)) (new : ChainIn H Q Dg.zero (solRec k what ⟨1#64, l + n, 0#64, 0#64⟩))
+      (put : Put H Q (slotOf k) (if there then chain H (solRec k emptyData ⟨1#64, l, 0#64, 0#64⟩) else Dg.zero)
+        (chain H (solRec k what ⟨1#64, l + n, 0#64, 0#64⟩)) c.acc acc') (hd : Q back what) :
+      Step 18 c { deposits := [⟨k, n, kAccount, carried H back what⟩], acts := 1 }
+        { c with acc := acc', inbox := c.inbox + 1#64, vault := c.vault + n }
   | create (c : Cx) (k vk fl cm acc' r : Dg) (floored : Bool) (idle : c.op = 0#64) (some_ : vk ≠ Dg.zero)
       (plain : floored = false → fl = Dg.zero) (known : Put H Q (slotOf vk) vk vk c.reg r)
       (new : ChainIn H Q Dg.zero [k, vk, ⟨if floored then tagFloor else tagPlain, 0#64, 0#64, 0#64⟩, fl, cm, Dg.zero])
@@ -1085,7 +1097,7 @@ def refundProg : SemM (W .u64) := do
   let q ← addKW p 20#64
   jumpM q { c with inbox, deposits, exits, acts }
 
-/-- `17`: whom a call was for; who has it back; the message's salt; `(amount, _)`. -/
+/-- `17`: whom a call or an account was for; who has it back; what it carried; `(amount, kind)`. -/
 def bounceProg : SemM (W .u64) := do
   let p ← arg0W
   let c := cw
@@ -1094,11 +1106,53 @@ def bounceProg : SemM (W .u64) := do
   requireEqW c.op zero
   let k ← readD p
   let p₁ ← addKW p 6#64
-  let (n, _) ← consReadW p₁.toConsPtr
+  let (n, kind) ← consReadW p₁.toConsPtr
+  let two ← constW 2#64
+  let call ← kind === one
+  let account ← kind === two
+  let more ← call ||w account
+  requireW more
   let p₂ ← addKW p 2#64
-  let (inbox, deposits, exits, acts) ← backM c p₂ k n one zero one
+  let (inbox, deposits, exits, acts) ← backM c p₂ k n kind zero one
   let q ← addKW p 8#64
   jumpM q { c with inbox, deposits, exits, acts }
+
+/-- `18`: the address; `(amount, siblings)`; `(whether an account is there, its lamports)`; who has the entry back; the account's digest. -/
+def arriveProg : SemM (W .u64) := do
+  let p ← arg0W
+  let c := cw
+  let zero ← constW 0#64
+  let one ← constW 1#64
+  let two ← constW 2#64
+  let z : DW := ⟨zero, zero, zero, zero⟩
+  requireEqW c.op zero
+  let k ← readD p
+  let p₁ ← addKW p 2#64
+  let (n, sib) ← consReadW p₁.toConsPtr
+  let p₂ ← addKW p 3#64
+  let (was, l₀) ← consReadW p₂.toConsPtr
+  let there ← bit0W was
+  let l ← muxW there l₀ zero
+  let ea ← constW emptyData.a
+  let eb ← constW emptyData.b
+  let ec ← constW emptyData.c
+  let ed ← constW emptyData.d
+  let b ← l +w n
+  amountM b
+  let p₃ ← addKW p 4#64
+  let back ← readD p₃
+  let p₄ ← addKW p 6#64
+  let what ← readD p₄
+  let data ← hashD back what
+  let r₀ ← chainM z [k, ⟨ea, eb, ec, ed⟩, ⟨one, l, zero, zero⟩, z, z, z]
+  let old ← muxD there r₀ z
+  let new ← chainM z [k, what, ⟨one, b, zero, zero⟩, z, z, z]
+  let acc ← putM sib k old new c.acc
+  let vault ← c.vault +w n
+  amountM vault
+  let (inbox, deposits, acts) ← queueM c k data n two zero one
+  let q ← addKW p 8#64
+  jumpM q { c with acc, inbox, vault, deposits, acts }
 
 /-- `14`: the address; its key; its floor; its commitment; `(siblings of the place, of the key in the registry)`,
 `(whether it has a floor, _)`. -/
@@ -1202,14 +1256,15 @@ def createSrc : SemSrc := SemM.regionC 14 "ssq_create" 1 ncarry createProg
 def registerSrc : SemSrc := SemM.regionC 15 "ssq_register" 1 ncarry registerProg
 def callSrc : SemSrc := SemM.regionC 16 "ssq_call" 1 ncarry callProg
 def bounceSrc : SemSrc := SemM.regionC 17 "ssq_bounce" 1 ncarry bounceProg
+def arriveSrc : SemSrc := SemM.regionC 18 "ssq_arrive" 1 ncarry arriveProg
 
 /-- **The SolanaSquared step book.** -/
 def solanaSquaredStepBook : SemBook where
-  name := "solana_squared_step_v3"
+  name := "solana_squared_step_v4"
   hashKind := .turboShake12
   rootMode := .arenaHashPtr
   srcs := [entrySrc, climbSrc, sigSrc, haltSrc, tickSrc, depositSrc, beginSrc, writeSrc, legSrc, exitSrc, finishSrc, upgradeSrc,
-    creditSrc, refundSrc, createSrc, registerSrc, callSrc, bounceSrc]
+    creditSrc, refundSrc, createSrc, registerSrc, callSrc, bounceSrc, arriveSrc]
 
 /-- Four public argument words, the instance; thirteen public outputs, `Ac.words`. -/
 def stepAbi : StateAbi := ⟨4, 13⟩

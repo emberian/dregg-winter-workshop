@@ -73,7 +73,7 @@ use std::collections::BTreeMap;
 
 use crate::bushel_host::{Digest50, digest50};
 use dsig_solana_wire::claim_run::dg;
-use dsig_solana_wire::ledger_run::{CALL, Crossing, VALUE, carried};
+use dsig_solana_wire::ledger_run::{ACCOUNT, CALL, Crossing, VALUE, carried};
 use tree::Trie;
 
 pub type Digest = Digest50;
@@ -358,11 +358,11 @@ pub struct Deposit {
     pub asset: Asset,
     pub amount: u64,
     pub to: Key,
-    /// What comes along ([`Crossing`]): [`VALUE`], or a call.
+    /// What comes along ([`Crossing`]): [`VALUE`], a call, or an account.
     pub kind: u64,
     /// Whose address above has the lamports back if it does not stay.
     pub back: [u8; 32],
-    /// The salt of a call's message; zero with lamports alone.
+    /// The salt of a call's message, or the marked digest of an account ([`dsig_solana_wire::crossing::marked`]); zero with lamports alone.
     pub what: step::Root,
 }
 
@@ -377,7 +377,11 @@ impl Deposit {
         use dsig_solana_wire::bridge_vault as l1;
         let u = |at: usize| u64::from_le_bytes(r[at..at + 8].try_into().expect("8 bytes"));
         let (kind, back) = (u(l1::D_KIND), r[l1::D_BACK..l1::D_PAYER].try_into().expect("32 bytes"));
-        let what = if kind == CALL { l1::message_salt(&r[l1::DEPOSIT_LEN..]) } else { step::ZERO };
+        let what = match kind {
+            CALL => l1::message_salt(&r[l1::DEPOSIT_LEN..]),
+            ACCOUNT => dg(&r[l1::DEPOSIT_LEN..]),
+            _ => step::ZERO,
+        };
         Deposit { asset: NATIVE, amount: u(l1::D_AMOUNT), to: r[l1::D_TO..l1::D_CHAIN].try_into().expect("50 bytes"), kind, back, what }
     }
 
@@ -754,13 +758,13 @@ impl State {
                 insert(&mut s.done, &tx)?;
             }
             Action::Refund(d) => {
-                if self.next_deposit(cfg) != Some(d) || (d.kind != CALL && credited(cfg, &self.accounts, d)?.is_some()) {
+                if self.next_deposit(cfg) != Some(d) || (d.kind == VALUE && credited(cfg, &self.accounts, d)?.is_some()) {
                     return Err(Refused::Deposit);
                 }
                 s.inbox += 1;
             }
             Action::Deposit => {
-                // Only a step ledger's batches run a message as they take it in.
+                // Only a step ledger's batches run a message as they take it in, or let an account in.
                 let d = self.next_deposit(cfg).filter(|d| d.kind == VALUE).ok_or(Refused::Deposit)?;
                 let v = credited(cfg, &self.accounts, d)?.ok_or(Refused::Deposit)?;
                 s.accounts.put(d.to, v)?;

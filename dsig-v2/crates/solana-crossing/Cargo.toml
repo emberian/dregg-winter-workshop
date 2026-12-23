@@ -1,0 +1,9 @@
+[package]
+name = "solana-crossing"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+description = "What a Solana program links to let its accounts live on a SolanaSquared instance and come back."
+
+[dependencies]
+pinocchio = { version = "0.12", default-features = false, features = ["account-resize", "cpi"] }

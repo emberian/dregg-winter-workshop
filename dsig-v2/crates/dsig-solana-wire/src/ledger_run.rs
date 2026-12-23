@@ -9,7 +9,7 @@
 //!
 //! A deposit is never in the way: it goes to a key's account ([`DEPOSIT`]), to a Solana account or a new one
 //! ([`CREDIT`]), or, where another address has its place, back to whom it names as an exit ([`REFUND`]). An entry that is a call may go back too
-//! ([`BOUNCE`]); running its message is a claim.
+//! ([`BOUNCE`]); running its message is a claim. One that is an account is put at its address with its data ([`ARRIVE`]), or goes back the same way.
 //!
 //! What the book would leave as a claim is refused: writes to Solana accounts, a change of key, an account
 //! with a floor, and a leg without a signature. A finished run therefore needs nobody's word, a quorum's included.
@@ -46,6 +46,7 @@ pub const REFUND: u8 = 13;
 pub const CREATE: u8 = 14;
 pub const REGISTER: u8 = 15;
 pub const BOUNCE: u8 = 17;
+pub const ARRIVE: u8 = 18;
 /// Pairs of the signature under way: how many, then `(preimage, other hash)` each.
 pub const PAIRS: u8 = 32;
 /// The siblings of its one-time key.
@@ -389,6 +390,7 @@ impl Run {
             CREATE => self.create(b),
             REGISTER => self.register(b),
             BOUNCE => self.bounce(h, b),
+            ARRIVE => self.arrive(h, b),
             BEGIN => self.begin(b),
             LEG => self.leg(b),
             PAIRS => self.pairs(b),
@@ -452,15 +454,37 @@ impl Run {
         self.pay_out(h, &Crossing::given_back(back, n, index))
     }
 
-    /// Whom a call was for, the amount, who has it back, the salt of its message.
+    /// Whom a call or an account was for, the amount, which of the two; who has it back, what it carried.
     #[inline(never)]
     fn bounce(&mut self, h: &impl Keccak256Oracle, b: &mut Reader<'_>) -> Result<(), Refused> {
         self.between()?;
-        let (k, n) = (b.dg()?, b.word()?);
+        let (k, n, kind) = (b.dg()?, b.word()?, b.word()?);
         if n >= LIMIT {
             return Err(Refused::Amount);
         }
-        self.give_back(h, k, n, CALL, b)
+        if !matches!(kind, CALL | ACCOUNT) {
+            return Err(Refused::Kind);
+        }
+        self.give_back(h, k, n, kind, b)
+    }
+
+    /// The address of an account that comes down, the amount, whether lamports alone are there, how many; who has it back, the digest of its
+    /// owner and data; the siblings (Lean `Step.arrive`).
+    #[inline(never)]
+    fn arrive(&mut self, h: &impl Keccak256Oracle, b: &mut Reader<'_>) -> Result<(), Refused> {
+        self.between()?;
+        let (k, n, there, l) = (b.dg()?, b.word()?, b.word()? & 1 == 1, b.word()?);
+        let l = if there { l } else { 0 };
+        let total = l.wrapping_add(n);
+        if n >= LIMIT || total >= LIMIT {
+            return Err(Refused::Amount);
+        }
+        let (back, what) = (b.dg()?, b.dg()?);
+        let old = if there { chain_from(ZERO, &[k, EMPTY_DATA, [1, l, 0, 0], ZERO, ZERO, ZERO]) } else { ZERO };
+        let new = chain_from(ZERO, &[k, what, [1, total, 0, 0], ZERO, ZERO, ZERO]);
+        put(b, DEPTH, place(&k), old, new, &mut self.c.acc)?;
+        self.hold(n)?;
+        self.queue(h, &Crossing { to: k, n, kind: ACCOUNT, data: carried(&back, &what) })
     }
 
     /// The key, data and block of a Solana account; the amount; whether it is there; the siblings; the entry's data. Where nothing is, an

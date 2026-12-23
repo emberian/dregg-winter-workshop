@@ -18,7 +18,7 @@
 
 use dsig_solana_wire::ledger_run::Crossing;
 use super::super::evidence::{
-    Chain, Exit, Form, Proof, SolanaProof, StepChain, Stripped, Verifier, World, exits_of, ledger_accounts, message_accounts, step_account,
+    Chain, Exit, Form, Marks, Proof, SolanaProof, StepChain, Stripped, Verifier, World, exits_of, ledger_accounts, message_accounts, step_account_of,
     step_consent, tx_digest,
 };
 use super::super::pq_wallet::{Aggregate, SigClaim};
@@ -156,15 +156,16 @@ pub fn message_tx(chain: &Chain, message: &[u8], called: &[Root]) -> Result<Root
 }
 
 /// Make the transaction of `message` and the proof of its evidence. `before` are the Solana accounts it names that are there; the
-/// legs are of the accounts of keys it names. The accounts after are returned too.
+/// legs are of the accounts of keys it names. `marks` are the numbers of the accounts that came down. The accounts after are returned too.
 pub fn solana_transaction(
-    chain: &Chain, message: Vec<u8>, signatures: Vec<[u8; 64]>, before: Vec<AccountInfoSnapshot>, legs: Vec<StepLeg>, seed: [u8; 32],
+    chain: &Chain, message: Vec<u8>, signatures: Vec<[u8; 64]>, before: Vec<AccountInfoSnapshot>, marks: &Marks, legs: Vec<StepLeg>, seed: [u8; 32],
 ) -> Result<(Transaction, Proof, Vec<AccountInfoSnapshot>), String> {
     let calls: Vec<(Key, Vec<Delta>)> = legs.iter().map(|g| (wide(&g.key), deltas_of(&g.moves))).collect();
     let (_, named) = read_message(chain, &message, &calls.iter().map(|c| c.0).collect::<Vec<_>>())?;
     let (salt, exits) = (message_salt(&message), exit_roots(&exits_of(&message)?));
-    let (proof, w) = SolanaProof::prove(chain, message, signatures, &named, before, &calls, seed)?;
-    let writes = w.after.iter().map(|a| Ok((short(&solana_key(&a.pubkey)), step_account(a)?))).collect::<Result<_, String>>()?;
+    let marks: Marks = marks.iter().filter(|m| before.iter().any(|b| b.pubkey == *m.0)).map(|m| (*m.0, *m.1)).collect();
+    let (proof, w) = SolanaProof::prove(chain, message, signatures, &named, before, &marks, &calls, seed)?;
+    let writes = w.after.iter().map(|a| Ok((short(&solana_key(&a.pubkey)), step_account_of(a, &w.marks)?))).collect::<Result<_, String>>()?;
     Ok((Transaction { salt, writes, legs, exits, fee: w.fee }, Proof::Solana(Box::new(proof)), w.after))
 }
 
@@ -193,7 +194,7 @@ fn check_evidence(chain: &Chain, tx: &Root, slot: u64, fee: u64, items: &[EvItem
         return Err("the exits are not the message's".into());
     }
     let exits = exits.iter().map(|e| (NATIVE, e.n)).collect();
-    p.verify_as(chain, &SvmStatement { tx: tx_digest(&p.message), slot, before, after, calls, exits, fee }, &step_account, items.first() == Some(&EvItem::Posted))
+    p.verify_as(chain, &SvmStatement { tx: tx_digest(&p.message), slot, before, after, calls, exits, fee }, &|a, marks| step_account_of(a, marks), items.first() == Some(&EvItem::Posted))
 }
 
 fn check(v: &Verifier<'_>, solana: Option<&Chain>, claim: &Claim, p: &Proof) -> Result<(), String> {

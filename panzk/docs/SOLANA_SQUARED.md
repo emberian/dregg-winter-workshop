@@ -142,6 +142,7 @@ One shape goes both ways (`ledger_run::Crossing`, Lean `Crossing`): lamports, fo
 |---|---|---|
 | Lamports (kind 0) | `DEPOSIT` | `CLAIM` pays the address it names |
 | A call (kind 1) | `POST`: a Solana message. Whoever signs the instruction signs the message, as the same address below; a program signs by invoking `POST` | `INVOKE`: the instruction the exit names, signed for the account that asked by the address `[SSQCALLR, vault, account]` |
+| An account (kind 2) | A program sends its own account away, with its data (`crossing::TAKE`, `SEAL`) | `LAND`: the account is at its address again, as it now is |
 | Given back (kind 3) | | `CLAIM` pays whom the entry named, by the entry's number |
 
 * **A message runs as it is taken in.** The batch that takes a call either runs its message as the next transaction, with evidence that says it was ordered
@@ -158,12 +159,30 @@ One shape goes both ways (`ledger_run::Crossing`, Lean `Crossing`): lamports, fo
 * **Between a promise and a settlement** a program on Solana may assume nothing: the vault has no root for it to read against yet. What the operator's promise is worth is
   its bond.
 
+### An account that lives on either side
+
+A Solana program's account can go down, be run on there by the program that is deployed on Solana, byte for byte, and come home. It is in one place
+at a time, under a number that it wears while it is away (`AccountHomes.lean`: `one_place`, `moving_changes_nothing`, `a_run_is_a_run`, `can_come_home`).
+A program links `solana-crossing` and writes one `if let` in its entrypoint, with its own rule of who may send an account away. The crate's
+documentation says what the program and the account have to be.
+
+* **While it is away** its address on Solana is the bridge's, so the runtime lets nobody write to it or make another account there. Its bytes are kept beside it.
+* **On the instance** it arrives where nothing is or lamports alone, or goes back as it left (`Step.arrive`, `account_never_waits`). A program there gives it up with
+  the same instruction it uses on Solana.
+* **What Solana takes it on**: the batch's proof, and its own run of the program on the account (section 6). For a vault of the first kind, the committee's certificate.
+* **When the committee is gone** `crossing::ESCAPE` lands it out of the last settled state, and `crossing::RECLAIM` one that no batch took in. Both are anybody's.
+* **Why no program makes an account below yet.** That an address is empty is something a program reads, and it can be true on one layer only. `AccountBirths.lean` has the rule
+  that lets a program make accounts on any layer without knowing which: the empty address is sent down first, as an account is.
+
+`crossing-counter-sbf` is the smallest program that does this. Its tests take it down and home on Solana's half alone, `solana_squared_crossing` on the
+instance's, and `solana_squared_e2e` `crossing::` all the way: leaving, 29,785 units; landing, 18,179; being fetched, 6,954; the program run again by Solana, 477,313.
+
 An instance below this ledger has the same boundary with nothing left waiting (`below_is_a_port`): the parent's transaction that makes the entries settles
 the batch that takes them. The bridge's instruction there takes lamports (0) or a message (3), and a message may itself carry one for an instance further down.
 
 `solana-squared-caller-sbf` is a small program that does all three, and `solana_squared_e2e` `calls::` runs it.
 
-**Not there yet.** The network of section 7 runs no Solana programs, so it gives every message back. No room of L1's proof check (section 6) has a place
+**Not there yet.** The network of section 7 runs no Solana programs, so it gives every message back, and every account. No room of L1's proof check (section 6) has a place
 for a call or for an entry given back. So a vault that names a step ledger settles one given back by its own run of the batch, and none that ran; a vault of the first kind settles either. An instance cannot call a program of its parent; it pays
 accounts. A program of the ledger cannot make a call above by invoking the bridge: the message names it. L1 does not check that a message given back could not run.
 

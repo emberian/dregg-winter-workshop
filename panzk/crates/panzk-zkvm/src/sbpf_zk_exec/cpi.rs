@@ -941,6 +941,8 @@ pub struct RunProof {
 pub enum CalleeProof {
     /// The System program's Transfer, which is a rule of the runtime.
     System,
+    /// The bridge, which is the instance's.
+    Bridge,
     /// A Transfer of the deployed SPL Token bytecode, by its circuit.
     Token(Box<super::token_leaf::TokenTransferProof>),
     /// A run of the callee's bytecode.
@@ -985,11 +987,38 @@ fn system_transfer(txn: &Txn, instr: &Instr, units: u64) -> Res<Outcome> {
     Ok((out, 150))
 }
 
+/// The bridge of an instance takes an account from the program that owns it, to leave for where `to` says
+/// ([`dsig_solana_wire::crossing`]): `[TAKE, bump]` on the account, the program's signing address, payer, shell and `to`. The bridge is the
+/// instance's own, so nothing is asked of the program afterwards: the account is the bridge's, and its data is `to`, the program and what it had.
+fn bridge_take(txn: &Txn, instr: &Instr, units: u64) -> Res<Outcome> {
+    use dsig_solana_wire::crossing::{MAX_DATA, SIGNER_SEED, TAKE, TAKE_UNITS, sealed_data};
+    let &[TAKE, bump] = &instr.data[..] else { return Err(CpiError::Callee("not a call of the bridge")) };
+    let ((key, a), (signer, _), (to, _)) = (txn.at(instr, 0)?, txn.at(instr, 1)?, txn.at(instr, 4)?);
+    // The one that signs for the account's owner is that program: its address of this seed.
+    let own = derive_address(&[SIGNER_SEED.to_vec(), vec![bump]], &a.owner);
+    if !key.writable || a.executable || !signer.signer || own != Some(txn.keys[signer.index]) || a.data.len() > MAX_DATA {
+        return Err(CpiError::Callee("the bridge does not take the account"));
+    }
+    if units < TAKE_UNITS {
+        return Err(CpiError::OutOfUnits);
+    }
+    let mut out = txn.clone();
+    let data = sealed_data(&txn.keys[to.index], &a.owner, &a.data);
+    out.resize += data.len() as i64 - a.data.len() as i64;
+    (out.accounts[key.index].owner, out.accounts[key.index].data) = (BRIDGE_PROGRAM, data);
+    Ok((out, TAKE_UNITS))
+}
+
+pub const BRIDGE_PROGRAM: Key = dsig_solana_wire::claim_run::BRIDGE;
+
 /// What a callee does, without a proof: `instr` is on top of `txn`'s stack.
 pub fn execute(programs: &Programs, txn: &Txn, instr: &Instr, units: u64) -> Result<Outcome, SbpfZkError> {
     let key = txn.keys[instr.program];
     if key == SYSTEM_PROGRAM {
         return system_transfer(txn, instr, units).map_err(SbpfZkError::Cpi);
+    }
+    if key == BRIDGE_PROGRAM {
+        return bridge_take(txn, instr, units).map_err(SbpfZkError::Cpi);
     }
     if key == programs.token {
         return super::token_leaf::execute(txn, instr, units).map_err(SbpfZkError::Cpi);
@@ -1019,6 +1048,8 @@ pub fn prove_run(
         seed[0] ^= proofs.len() as u8 + 1;
         let (proof, out) = if key == SYSTEM_PROGRAM {
             (CalleeProof::System, system_transfer(txn, instr, units)?)
+        } else if key == BRIDGE_PROGRAM {
+            (CalleeProof::Bridge, bridge_take(txn, instr, units)?)
         } else if key == programs.token {
             let (p, out) = super::token_leaf::prove(txn, instr, units, profile, seed)?;
             (CalleeProof::Token(Box::new(p)), out)
@@ -1081,6 +1112,8 @@ fn verify_callee(
 ) -> Res<Outcome> {
     match by {
         CalleeProof::System => system_transfer(txn, instr, units),
+        CalleeProof::Bridge if txn.keys[instr.program] == BRIDGE_PROGRAM => bridge_take(txn, instr, units),
+        CalleeProof::Bridge => Err(CpiError::Callee("not the bridge")),
         CalleeProof::Token(p) => {
             if txn.keys[instr.program] != programs.token {
                 return Err(CpiError::Callee("not the token program"));

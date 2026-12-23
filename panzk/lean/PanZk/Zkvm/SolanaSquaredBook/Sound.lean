@@ -140,13 +140,24 @@ theorem run_refines [Nonempty P] (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {in
       have ei : t.inbox = s.inbox + 1 := by rw [h'.inbox, succ_word room, ← h.inbox]
       refine .after ap rfl rfl (go t (H s₀ pay) [.posted] [] _ _ (open_refines (o := [.posted]) h' hn he (by decide) (.inr rfl) fun _ =>
         ⟨s₀, pay, _, rfl, hs, by omega, by rw [ei]; exact first, rfl⟩) (by rw [ei]; exact nd))
-    | bounce _ k back s₀ n idle room amount hd =>
+    | arrive _ k acc' back what l n there idle room amount fresh total held_ old new put hd =>
       obtain ⟨go, _⟩ := ih rfl hy
       refine ⟨fun s _ h nd => ?_, fun _ _ _ _ _ _ h _ => absurd idle h.busy⟩
       obtain ⟨⟨d, first, is⟩, nd⟩ := NextDeposits.tail nd
-      rw [is.call nb hd] at first
-      obtain ⟨t, ap, h'⟩ := back_rel (be := be) h room first (.inr rfl)
+      rw [is.account nb hd] at first
+      obtain ⟨t, ap, h'⟩ := arrive_refines (be := be) nb bc h room amount fresh total held_ old new put first
       exact .after ap rfl rfl (go t idle h' (by rw [h'.inbox, succ_word room, ← h.inbox]; exact nd))
+    | bounce _ k back s₀ n kind more idle room amount hd =>
+      obtain ⟨go, _⟩ := ih rfl hy
+      refine ⟨fun s _ h nd => ?_, fun _ _ _ _ _ _ h _ => absurd idle h.busy⟩
+      obtain ⟨⟨d, first, is⟩, next⟩ := NextDeposits.tail nd
+      rcases more with rfl | rfl
+      · rw [is.call nb hd] at first
+        obtain ⟨t, ap, h'⟩ := back_rel (be := be) h room first (.inr (.inl rfl))
+        exact .after ap rfl rfl (go t idle h' (by rw [h'.inbox, succ_word room, ← h.inbox]; exact next))
+      · rw [is.account nb hd] at first
+        obtain ⟨t, ap, h'⟩ := back_rel (be := be) h room first (.inr (.inr rfl))
+        exact .after ap rfl rfl (go t idle h' (by rw [h'.inbox, succ_word room, ← h.inbox]; exact next))
     | create _ k vk fl cm acc' r' floored idle some_ plain known new put hf =>
       obtain ⟨go, _⟩ := ih rfl hy
       refine ⟨fun s _ h nd => ?_, fun _ _ _ _ _ _ h _ => absurd idle h.busy⟩
@@ -209,7 +220,7 @@ theorem solanaSquaredStepBook_regions {sponge : SpongeRel} (hs : IsComp H Q spon
     ∀ src ∈ solanaSquaredStepBook.srcs, RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) src := by
   intro src m
   simp only [solanaSquaredStepBook, List.mem_cons, List.not_mem_nil, or_false] at m
-  rcases m with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  rcases m with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
   · exact entry_region hs
   · exact climb_region hs
   · exact sig_region hs
@@ -228,6 +239,7 @@ theorem solanaSquaredStepBook_regions {sponge : SpongeRel} (hs : IsComp H Q spon
   · exact register_region
   · exact call_region hs
   · exact bounce_region hs
+  · exact arrive_region hs
 
 /-- The blocks a run's return names, as the public outputs. -/
 theorem entry_step {mem : Heap} {pre inst : Dg} {ret : Word} (h : Entry H Q mem pre inst ret) :

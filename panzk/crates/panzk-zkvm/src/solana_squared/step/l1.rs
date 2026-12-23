@@ -58,6 +58,9 @@ pub struct Room {
     pub deposits: usize,
     pub credits: usize,
     pub refunds: usize,
+    /// Accounts that come down, and calls or accounts given back.
+    pub arrivals: usize,
+    pub bounces: usize,
     pub registers: usize,
     /// No more than one when nothing is registered.
     pub creates: usize,
@@ -73,7 +76,7 @@ pub struct Room {
     pub upgrades: usize,
 }
 
-const NONE: Room = Room { ticks: 0, deposits: 0, credits: 0, refunds: 0, registers: 0, creates: 0, transactions: 0, legs: 0, exits: 0, writes: 0, mints: 0, floors: 0, upgrades: 0 };
+const NONE: Room = Room { ticks: 0, deposits: 0, credits: 0, refunds: 0, arrivals: 0, bounces: 0, registers: 0, creates: 0, transactions: 0, legs: 0, exits: 0, writes: 0, mints: 0, floors: 0, upgrades: 0 };
 
 /// The rooms with programs beside the crate, the smallest first. `large` is the largest whose tables are no longer than `2^13` lanes,
 /// and `huge` the largest at `2^15`: a hundred transactions of 127 signed legs between them.
@@ -87,9 +90,9 @@ pub const ROOMS: [(&str, Room); 6] = [
     ("small", Room { ticks: 1, deposits: 1, transactions: 2, legs: 3, exits: 1, ..NONE }),
     ("large", Room { ticks: 4, deposits: 4, transactions: 20, legs: 31, exits: 16, ..NONE }),
     ("huge", Room { ticks: 4, deposits: 4, transactions: 100, legs: 127, exits: 64, ..NONE }),
-    ("open", Room { ticks: 4, deposits: 4, credits: 4, refunds: 4, registers: 2, creates: 2, transactions: 20, legs: 31, exits: 16, ..NONE }),
+    ("open", Room { ticks: 4, deposits: 4, credits: 4, refunds: 4, arrivals: 4, bounces: 4, registers: 2, creates: 2, transactions: 20, legs: 31, exits: 16, ..NONE }),
     ("claims", Room {
-        ticks: 4, deposits: 4, credits: 4, refunds: 4, registers: 4, creates: 4, transactions: 8, legs: 15, exits: 8, writes: 16, mints: 2,
+        ticks: 4, deposits: 4, credits: 4, refunds: 4, arrivals: 4, bounces: 4, registers: 4, creates: 4, transactions: 8, legs: 15, exits: 8, writes: 16, mints: 2,
         floors: 2, upgrades: 2,
     }),
     ("span", Room { ticks: 16, deposits: 16, transactions: 1_000, legs: 1_023, exits: 128, ..NONE }),
@@ -132,6 +135,8 @@ impl Room {
         // To an address nobody has, and to one whose place account 1 has.
         (0..self.credits).try_for_each(|_| b.deposit([u32::MAX as u64, 0, 0, 0], 1))?;
         (0..self.refunds).try_for_each(|_| b.deposit([1, 1, 0, 0], 1))?;
+        (0..self.arrivals as u64).try_for_each(|i| b.arrive([1 << 24 | i, 0, 0, 0], 1, ZERO, [5; 4]))?;
+        (0..self.bounces).try_for_each(|_| b.send_back([1 << 24, 0, 0, 0], 1, ZERO, [5; 4]))?;
         (0..self.registers as u64).try_for_each(|i| b.register([1 << 20 | i, 1, 0, 0]))?;
         (0..self.creates as u64).try_for_each(|i| {
             b.create([1 << 21 | i, 0, 0, 0], [1 << 20, 1, 0, 0], (i < self.floors as u64).then_some([9; 4]), ZERO)

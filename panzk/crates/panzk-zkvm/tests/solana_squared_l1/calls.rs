@@ -112,7 +112,7 @@ fn a_program_sends_a_message_and_is_called_back() {
 
     // Below: the desk's account pays for its message, which nobody signed there.
     let before = vec![wallet(d.desk.to_bytes(), 1_000_000)];
-    let (t, proof, after) = claims::solana_transaction(&d.chain, m.clone(), vec![], before, vec![], [4; 32]).unwrap();
+    let (t, proof, after) = claims::solana_transaction(&d.chain, m.clone(), vec![], before, &Default::default(), vec![], [4; 32]).unwrap();
     let mut b = Batch::new(d.of.instance(), &d.genesis);
     b.call(entry.to, entry.n, root_of(&d.desk.to_bytes()), &t).unwrap();
     let z = b.clone().prove(E80, [5; 32]).unwrap().0;

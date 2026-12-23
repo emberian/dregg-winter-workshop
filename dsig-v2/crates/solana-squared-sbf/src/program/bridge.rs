@@ -42,7 +42,7 @@ fn digest_at(b: &[u8], at: usize) -> Digest {
 }
 
 /// The vault's bytes, unless it is frozen.
-fn live(id: &Address, vault: &AccountView) -> Result<[u8; VAULT_LEN], ProgramError> {
+pub(super) fn live(id: &Address, vault: &AccountView) -> Result<[u8; VAULT_LEN], ProgramError> {
     vault_of(id, vault).and_then(|v| if v[V_FROZEN] == 0 { Ok(v) } else { Err(STATE) })
 }
 
@@ -266,7 +266,7 @@ pub(super) fn enqueue(id: &Address, payer: &AccountView, vault: &mut AccountView
 }
 
 /// The record of a deposit of this vault: its bytes, if its address says that it is.
-fn deposit_of(id: &Address, vault: &AccountView, record: &AccountView) -> Result<[u8; DEPOSIT_LEN], ProgramError> {
+pub(super) fn deposit_of(id: &Address, vault: &AccountView, record: &AccountView) -> Result<[u8; DEPOSIT_LEN], ProgramError> {
     if !record.owned_by(id) {
         return Err(STATE);
     }
@@ -494,7 +494,8 @@ fn claim(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
         return Err(BAD);
     }
     let may = match (rd_u64(data, 20), &*by) {
-        (VALUE | ledger_run::BACK, []) => true,
+        // A departure given back is landed, not paid ([`crate::crossing::LAND`]).
+        (VALUE | ledger_run::BACK, []) => !recipient.owned_by(id) || !recipient.try_borrow()?.starts_with(crate::crossing::SHELL_SEED),
         (CALL, [by]) => by.is_signer() && by.address() == &Address::find_program_address(&[INVOKER_SEED, vault.address().as_ref()], id).0,
         _ => false,
     };
@@ -825,12 +826,12 @@ fn wind_out(id: &Address, a: &mut [AccountView]) -> ProgramResult {
     Ok(())
 }
 
-fn frozen(id: &Address, vault: &AccountView) -> Result<[u8; VAULT_LEN], ProgramError> {
+pub(super) fn frozen(id: &Address, vault: &AccountView) -> Result<[u8; VAULT_LEN], ProgramError> {
     vault_of(id, vault).and_then(|v| if v[V_FROZEN] == 1 { Ok(v) } else { Err(STATE) })
 }
 
 /// Pay `amount` more of the `most` lamports the vault has for what the counter at `at` counts.
-fn pay(vault: &mut AccountView, to: &mut AccountView, v: &[u8; VAULT_LEN], at: usize, amount: u64, most: u64) -> ProgramResult {
+pub(super) fn pay(vault: &mut AccountView, to: &mut AccountView, v: &[u8; VAULT_LEN], at: usize, amount: u64, most: u64) -> ProgramResult {
     let paid = rd_u64(v, at).checked_add(amount).ok_or(OVERFLOW)?;
     if paid > most {
         return Err(ProgramError::InsufficientFunds);
@@ -851,7 +852,7 @@ fn reclaim(id: &Address, a: &mut [AccountView]) -> ProgramResult {
         return Err(STATE);
     }
     let amount = rd_u64(&r, D_AMOUNT);
-    if to.address() == vault.address() {
+    if to.address() == vault.address() || rd_u64(&r, D_KIND) == ledger_run::ACCOUNT {
         return Err(BAD);
     }
     let most = rd_u64(&v, V_DEPOSITED).checked_sub(rd_u64(&v, V_TAKEN)).ok_or(OVERFLOW)?;
@@ -873,6 +874,27 @@ fn escape_consent(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramRe
     let seeds: [&[u8]; 4] = [RUN_SEED, vault, payer.address().as_ref(), &data[..8]];
     create_pda_funded(id, payer, run, &seeds, RUN_LEN, RUN_LEN)?;
     save(run, &Run::consent(*payer.address().as_array(), *vault, m, words(&data[40..])))
+}
+
+/// Mark the place of an account of the last settled state left, in the record of the places around it: for the first time, unless it is `again`.
+pub(super) fn leave_place(id: &Address, payer: &AccountView, vault: &AccountView, paid: &mut AccountView, place: u32, again: bool) -> ProgramResult {
+    let chunk = (place >> ESCAPE_BITS).to_le_bytes();
+    let seeds: [&[u8]; 3] = [ESCAPE_SEED, vault.address().as_ref(), &chunk];
+    if paid.owned_by(id) {
+        if paid.address() != &Address::find_program_address(&seeds, id).0 {
+            return Err(STATE);
+        }
+    } else {
+        create_pda_funded(id, payer, paid, &seeds, ESCAPE_LEN, ESCAPE_LEN)?;
+        paid.try_borrow_mut()?[..8].copy_from_slice(ESCAPE_SEED);
+    }
+    let mut b = paid.try_borrow_mut()?;
+    let i = (place & ((1 << ESCAPE_BITS) - 1)) as usize;
+    if (b[8 + i / 8] >> (i % 8) & 1 == 1) != again {
+        return Err(STATE);
+    }
+    b[8 + i / 8] |= 1 << (i % 8);
+    Ok(())
 }
 
 /// Pay out of an account of the last settled state: all its lamports, once, or what one update of a treasury releases. Data:
@@ -908,6 +930,8 @@ fn escape(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
         _ => None,
     };
     let (may, lamports) = match (e.by, &*shown, r.0) {
+        // An account that is away has its address in the bridge's hands: it is landed with its data ([`crate::crossing::ESCAPE`]).
+        (wind_out::SELF, [], []) if to.owned_by(id) => return Err(DENIED),
         (wind_out::SELF, [], []) => (&home == crate::claim_run::bytes(&e.key), e.lamports),
         (wind_out::ONE_TIME, [run], []) => {
             let m = wind_out::consent(&at, &e.key, &home);
@@ -927,25 +951,8 @@ fn escape(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     if !may {
         return Err(DENIED);
     }
-    let chunk = (e.place >> ESCAPE_BITS).to_le_bytes();
-    let seeds: [&[u8]; 3] = [ESCAPE_SEED, &at, &chunk];
-    if paid.owned_by(id) {
-        if paid.address() != &Address::find_program_address(&seeds, id).0 {
-            return Err(STATE);
-        }
-    } else {
-        create_pda_funded(id, payer, paid, &seeds, ESCAPE_LEN, ESCAPE_LEN)?;
-        paid.try_borrow_mut()?[..8].copy_from_slice(ESCAPE_SEED);
-    }
-    {
-        // The place is marked with the first payment. Only a treasury's record lets it be paid again.
-        let mut b = paid.try_borrow_mut()?;
-        let i = (e.place & ((1 << ESCAPE_BITS) - 1)) as usize;
-        if (b[8 + i / 8] >> (i % 8) & 1 == 1) != before.is_some() {
-            return Err(STATE);
-        }
-        b[8 + i / 8] |= 1 << (i % 8);
-    }
+    // Only a treasury's record lets its place be paid again.
+    leave_place(id, payer, vault, paid, e.place, before.is_some())?;
     if let (wind_out::TREASURY, [_, record]) = (e.by, shown) {
         if before.is_none() {
             create_pda_funded(id, payer, record, &of_treasury, TREASURY_LEN, TREASURY_LEN)?;

@@ -108,7 +108,12 @@ impl L1DepositWire {
             to: crate::config::decode_hex_exact::<50>("deposit.to_hex", &self.to_hex)?,
             kind: self.kind,
             back: self.back_pubkey,
-            what: if self.message_hex.is_empty() { [0; 4] } else { vault::message_salt(&hex::decode(&self.message_hex).map_err(|e| format!("a message: {e}"))?) },
+            what: match self.kind {
+                ledger_run::CALL => vault::message_salt(&hex::decode(&self.message_hex).map_err(|e| format!("a message: {e}"))?),
+                // Of an account: its digest.
+                ledger_run::ACCOUNT => dsig_solana_wire::claim_run::dg(&crate::config::decode_hex_exact::<32>("an account's digest", &self.message_hex)?),
+                _ => [0; 4],
+            },
         })
     }
 }

@@ -1131,3 +1131,4 @@ docs/papers/consensus-release/**/*.tar.gz
 /dsig-v2/crates/dsig-sidecar/circuits/*.wit
 /dsig-v2/crates/dsig-sidecar/circuits/*.qcir
 /dsig-v2/crates/dsig-sidecar/circuits/*.qrun
+/dsig-v2/crates/crossing-counter-sbf/artifacts/crossing_counter.so
