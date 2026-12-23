@@ -255,10 +255,17 @@ was not measured.
 ## What is left for the real one
 
 1. **The hashing of the binary proof in the same table.** The binary proof's transcript and trees should use the permutation at 12 rounds; today's
-   wire for L1 uses Keccak-256, 24 rounds, for both. A round over digits read modulo two: 320 cells for the sum of the two neighbouring columns with two
-   digits of carry each, 1,600 for the new state and 1,600 for its carries, 4,160 cells in all (*count, not built*). That is 25 rows a permutation, 75,000
-   rows for 3,000. The rows' check then runs over cells for those rows, and its last claims are the table at places moved by a lane's rotation. An absorbed
-   or drawn word is one block of such a row, which is why the memory is by word.
+   wire for L1 uses Keccak-256, 24 rounds, for both. The rows and their equations are in Lean (`Dsig.LastProof.KeccakTable`, `KeccakSponge`). A state
+   is 25 words of a row and a round is three rows: the theta offsets with two digits of carry, the carries of chi, and the state after with its constant
+   in the fixed word 27; 4,160 cells of the 5,184 the prover has in three rows. A first call of the transcript is 37 rows and each later one 38, its words in
+   the row before its first state; a call's first state is the state before with the padded words xored in, as `S + 2 P B = P + B` with no carry cell.
+   A row's kind is in fixed cells of word 31, and one function of the cell, `hashDefect`, a sum of products of at most four cells, is its equation.
+   `hashed_of_defects`: a table of digits that satisfies it at every cell has, in each call's last row, `Duplex.call` of the state before on the words the
+   table holds; `chain_of_hashed`, `draw_of_hashed`: calls one after another are the transcript's, and the word it draws is the table's at that place;
+   `fillPerm_perm`: the rows of a permutation can be filled for every state. That is 114,000 rows for 3,000 permutations (*count*). Not built: the
+   sum-check over cells that sums `hashDefect` (only its first count, `hash_point`), whose last claims are the table at places moved by a lane's rotation;
+   the fixed cell that switches a row's own product off, without which a hashing row cannot be among the rows `accepted_wired` speaks of; the prover and
+   the program for both; and the steps reading their absorbed and drawn words at these rows' addresses.
 2. **The binary proof's opening as steps.** The folds, the last polynomial and the ring switch's weight are not among the emitted steps: for proofs
    over `GF(2^192)` Lean has them only as the Rust of `semvm/machine.rs`. They have to be written in Lean as the runs are.
 3. **Settlement by it.** The L1 program would take a check's statement from this program's state account (owner, name, the word "checked", the
