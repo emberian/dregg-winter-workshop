@@ -3,22 +3,21 @@ import Dsig.Emit.KeccakStateBits
 import Dsig.Tactics.StdAxioms
 
 /-!
-# `Dsig.LastProof.KeccakRow` — a round of `Keccak-p[1600]` as identities over the integers, on digits read modulo two
+# `Dsig.LastProof.KeccakRow` — a round of `Keccak-p[1600]` on bits, in the pieces the last proof's table holds
 
-The binary proofs before the last one hash with `Keccak-p[1600, 12]`. The last proof's table holds small digits, read modulo two
-(`Dsig.LastProof.K192Row` does a product of the binary field that way). A round is two families of identities over the integers. With `A` the
-1,600 digits of the state before, `D` the 320 digits of the theta offsets, `O` those of the state after, and carries `hD`, `h`:
+The binary proofs before the last one hash with `Keccak-p[1600, 12]`. The last proof's table holds, for each round, the parities of the
+five columns of the round's input, the theta offsets, and the state after theta; the next round's input is chi of that state, which
+is a polynomial of three of its cells and is not stored. On bits, with `f` the round's input (`Dsig.Emit.MlDsa`):
 
-    Σ of the ten digits of columns x - 1 and x + 1 (the second one bit back) = D[x][z] + 2 hD[x][z]                 (theta)
-    B_i + B_(i+2) + B_(i+1) B_(i+2) + rc = O[n] + 2 h[n],   B = A + D at the place rho and pi bring to lane i          (chi)
+    parB f x z     the parity of column x                    the five bits of the column sum to it modulo two   (`odd_colSum`)
+    dB f x z       the offset                                parB of column x - 1, xor parB of column x + 1 one place back
+    thB f l z      the state after theta                     f xor dB
+    roundB f rc    the round's output                        chi of three bits of thB, the constant in lane 0   (`roundB_chi`)
 
-`B` is not a cell: it is a sum of two. Read modulo two the first says `D` is the offset and the second that `O` is the round's output, since
-`b_i xor (not b_(i+1) and b_(i+2))` is `b_i + b_(i+2) + b_(i+1) b_(i+2)` modulo two.
-
-* `round_of_identities`: the two families give `roundB` (`Dsig.Emit.MlDsa`) on the digits read modulo two.
-* `perm_of_identities`: twelve rounds with the constants `rc12` give `keccakP12Bits`.
-* `thetaSum_le`, `chiSum_le`: on bits the sums are at most `10` and `9`, so an honest carry of the first is at most `5` and of the second at
-  most `4`, one digit below five.
+* `odd_colSum`, `colSum_le`: the five bits of a column sum to at most five, and to the column's parity modulo two.
+* `roundB_chi`: bit `z` of lane `l` of a round's output is `chiB` of the bits `eB` of lanes `l`, `chi1 l`, `chi2 l`, xor the
+  constant's bit in lane 0.
+* `stAfter`, `stAfter_twelve`: twelve rounds with the constants `rc12` are `keccakP12Bits`.
 -/
 
 namespace Dsig.LastProof
@@ -30,27 +29,6 @@ open Dsig.Emit.MlDsa (kn piSrc rhoSrc parB dB thB eB roundB)
 
 /-- A digit read modulo two. -/
 def odd (d : Nat) : Bool := d % 2 == 1
-
-/-- The ten digits whose parity is the theta offset of column `x` at bit `z`: columns `x - 1`, and `x + 1` one bit back. -/
-def thetaSum (A : Nat → Nat) (x z : Nat) : Nat :=
-  ((List.range 5).map fun y => A (kn ((x + 4) % 5 + 5 * y) z) + A (kn ((x + 1) % 5 + 5 * y) ((z + 63) % 64))).sum
-
-/-- Bit `z` of lane `l` after theta, as the sum of two digits. -/
-def thD (A D : Nat → Nat) (l z : Nat) : Nat := A (kn l z) + D (64 * (l % 5) + z)
-
-/-- Bit `z` of lane `i` after theta, rho and pi, as the sum of two digits. -/
-def eD (A D : Nat → Nat) (i z : Nat) : Nat := thD A D (piSrc i) (rhoSrc (piSrc i) z)
-
-/-- The left side of (chi) for the output's bit `n`. -/
-def chiSum (A D : Nat → Nat) (rc : UInt64) (n : Nat) : Nat :=
-  eD A D (n / 64) (n % 64) + eD A D ((n / 64 + 2) % 5 + 5 * (n / 64 / 5)) (n % 64) +
-    eD A D ((n / 64 + 1) % 5 + 5 * (n / 64 / 5)) (n % 64) * eD A D ((n / 64 + 2) % 5 + 5 * (n / 64 / 5)) (n % 64) +
-    (if n / 64 = 0 then (rc.toNat.testBit (n % 64)).toNat else 0)
-
-/-- The identities of one round. -/
-structure RoundIds (A D hD O h : Nat → Nat) (rc : UInt64) : Prop where
-  theta : ∀ x z, x < 5 → z < 64 → thetaSum A x z = D (64 * x + z) + 2 * hD (64 * x + z)
-  chi : ∀ n, n < 1600 → chiSum A D rc n = O n + 2 * h n
 
 theorem odd_add (a b : Nat) : odd (a + b) = (odd a ^^ odd b) := by
   unfold odd
@@ -68,94 +46,64 @@ theorem odd_add_two_mul (a k : Nat) : odd (a + 2 * k) = odd a := by
 
 theorem odd_toNat (b : Bool) : odd b.toNat = b := by cases b <;> rfl
 
-/-- The sum of (theta) written out. -/
-theorem thetaSum_eq (A : Nat → Nat) (x z : Nat) : thetaSum A x z =
-    (A (kn ((x + 4) % 5) z) + A (kn ((x + 1) % 5) ((z + 63) % 64))) +
-    ((A (kn ((x + 4) % 5 + 5) z) + A (kn ((x + 1) % 5 + 5) ((z + 63) % 64))) +
-    ((A (kn ((x + 4) % 5 + 10) z) + A (kn ((x + 1) % 5 + 10) ((z + 63) % 64))) +
-    ((A (kn ((x + 4) % 5 + 15) z) + A (kn ((x + 1) % 5 + 15) ((z + 63) % 64))) +
-    (A (kn ((x + 4) % 5 + 20) z) + A (kn ((x + 1) % 5 + 20) ((z + 63) % 64)))))) := rfl
+/-! ## A column -/
 
-theorem xor_pairs (a b c d e a' b' c' d' e' : Bool) :
-    ((a ^^ a') ^^ ((b ^^ b') ^^ ((c ^^ c') ^^ ((d ^^ d') ^^ (e ^^ e'))))) =
-      ((a ^^ b ^^ c ^^ d ^^ e) ^^ (a' ^^ b' ^^ c' ^^ d' ^^ e')) := by
-  simp only [Bool.xor_comm, Bool.xor_left_comm]
+/-- The five bits of column `x` at place `z`, summed. -/
+def colSum (f : Nat → Bool) (x z : Nat) : Nat := ((List.range 5).map fun y => (f (kn (x + 5 * y) z)).toNat).sum
 
-/-- The parity of the ten digits is the theta offset. -/
-theorem odd_thetaSum (A : Nat → Nat) (x z : Nat) : odd (thetaSum A x z) = dB (fun m => odd (A m)) x z := by
-  rw [thetaSum_eq]
-  simp only [odd_add, dB, parB]
-  exact xor_pairs _ _ _ _ _ _ _ _ _ _
+theorem colSum_eq (f : Nat → Bool) (x z : Nat) : colSum f x z =
+    (f (kn x z)).toNat + ((f (kn (x + 5) z)).toNat + ((f (kn (x + 10) z)).toNat + ((f (kn (x + 15) z)).toNat +
+      ((f (kn (x + 20) z)).toNat + 0)))) := rfl
 
-theorem odd_thD {A D hD O h : Nat → Nat} {rc : UInt64} (hid : RoundIds A D hD O h rc) (l z : Nat) (hz : z < 64) :
-    odd (thD A D l z) = thB (fun m => odd (A m)) l z := by
-  have ht := congrArg odd (hid.theta (l % 5) z (Nat.mod_lt _ (by decide)) hz)
-  rw [odd_thetaSum, odd_add_two_mul] at ht
-  unfold thD thB
-  rw [odd_add, ht]
+theorem colSum_le (f : Nat → Bool) (x z : Nat) : colSum f x z ≤ 5 := by
+  rw [colSum_eq]
+  have h0 := Bool.toNat_le (f (kn x z))
+  have h1 := Bool.toNat_le (f (kn (x + 5) z))
+  have h2 := Bool.toNat_le (f (kn (x + 10) z))
+  have h3 := Bool.toNat_le (f (kn (x + 15) z))
+  have h4 := Bool.toNat_le (f (kn (x + 20) z))
+  omega
 
-theorem odd_eD {A D hD O h : Nat → Nat} {rc : UInt64} (hid : RoundIds A D hD O h rc) (i z : Nat) :
-    odd (eD A D i z) = eB (fun m => odd (A m)) i z :=
-  odd_thD hid _ _ (Nat.mod_lt _ (by decide))
+/-- The five bits of a column sum to its parity modulo two. -/
+theorem odd_colSum (f : Nat → Bool) (x z : Nat) : odd (colSum f x z) = parB f x z := by
+  rw [colSum_eq]
+  unfold parB
+  generalize f (kn x z) = a
+  generalize f (kn (x + 5) z) = b
+  generalize f (kn (x + 10) z) = c
+  generalize f (kn (x + 15) z) = d
+  generalize f (kn (x + 20) z) = e
+  cases a <;> cases b <;> cases c <;> cases d <;> cases e <;> rfl
 
-/-- `chi` in the ring of two elements. -/
-theorem chi_bool (a b c : Bool) : (a ^^ c ^^ (b && c)) = (a ^^ (!b && c)) := by
-  cases a <;> cases b <;> cases c <;> rfl
+/-! ## Chi -/
 
-theorem eD_le {A D : Nat → Nat} (hA : ∀ m, A m ≤ 1) (hD : ∀ m, D m ≤ 1) (i z : Nat) : eD A D i z ≤ 2 :=
-  Nat.add_le_add (hA _) (hD _)
+/-- The lane one column on in the plane of lane `l`. -/
+def chi1 (l : Nat) : Nat := (l + 1) % 5 + 5 * (l / 5)
 
-/-- **A round.** Where the identities hold, the digits after, read modulo two, are the round of the digits before. -/
-theorem round_of_identities (A D hD O h : Nat → Nat) (rc : UInt64) (hid : RoundIds A D hD O h rc) :
-    ∀ n, n < 1600 → odd (O n) = roundB (fun m => odd (A m)) rc n := by
-  intro n hn
-  have hc := congrArg odd (hid.chi n hn)
-  rw [odd_add_two_mul] at hc
-  rw [← hc]
-  unfold chiSum roundB
-  simp only [odd_add, odd_mul, odd_eD hid, chi_bool]
-  by_cases h0 : n / 64 = 0
-  · simp only [h0, ite_true, odd_toNat]
-  · simp only [h0, ite_false]
-    exact Bool.xor_false _
+/-- The lane two columns on in the plane of lane `l`. -/
+def chi2 (l : Nat) : Nat := (l + 2) % 5 + 5 * (l / 5)
 
-/-- **Twelve rounds.** States `S 0 .. S 12`, each round with its offsets and carries and the constant `rc12[j]`: the last state is
-`Keccak-p[1600, 12]` of the first. -/
-theorem perm_of_identities (S D hD h : Nat → Nat → Nat)
-    (hid : ∀ j, j < 12 → RoundIds (S j) (D j) (hD j) (S (j + 1)) (h j) (rc12.getD j 0)) :
-    ∀ n, n < 1600 → odd (S 12 n) = keccakP12Bits (fun m => odd (S 0 m)) n := by
-  have key : ∀ k, k ≤ 12 → ∀ n, n < 1600 →
-      odd (S k n) = (rc12.take k).foldl (fun acc rc => roundB acc rc) (fun m => odd (S 0 m)) n := by
-    intro k
-    induction k with
-    | zero => intro _ n _; rfl
-    | succ k ih =>
-      intro hk n hn
-      have hlen : k < rc12.length := by
-        have : rc12.length = 12 := rfl
-        omega
-      rw [round_of_identities _ _ _ _ _ _ (hid k (by omega)) n hn, List.take_succ_eq_append_getElem hlen,
-        List.foldl_append, show rc12.getD k 0 = rc12[k] by simp [List.getD, hlen]]
-      exact roundB_congr (ih (by omega)) _ n hn
-  exact key 12 (Nat.le_refl _)
+/-- Chi of a bit with the two after it in its plane. -/
+def chiB (b0 b1 b2 : Bool) : Bool := b0 ^^ (!b1 && b2)
 
-/-- On bits the ten digits of (theta) sum to at most ten. -/
-theorem thetaSum_le (A : Nat → Nat) (hA : ∀ m, A m ≤ 1) (x z : Nat) : thetaSum A x z ≤ 10 := by
-  rw [thetaSum_eq]
-  exact Nat.add_le_add (Nat.add_le_add (hA _) (hA _)) (Nat.add_le_add (Nat.add_le_add (hA _) (hA _))
-    (Nat.add_le_add (Nat.add_le_add (hA _) (hA _)) (Nat.add_le_add (Nat.add_le_add (hA _) (hA _))
-      (Nat.add_le_add (hA _) (hA _)))))
+/-- **A round's output**: chi of three bits of the state after theta, rho and pi, and the constant's bit in lane 0. -/
+theorem roundB_chi (f : Nat → Bool) (rc : UInt64) (l z : Nat) (hz : z < 64) :
+    roundB f rc (64 * l + z) = (chiB (eB f l z) (eB f (chi1 l) z) (eB f (chi2 l) z) ^^ (decide (l = 0) && rc.toNat.testBit z)) := by
+  unfold roundB chiB chi1 chi2
+  simp only [show (64 * l + z) / 64 = l by omega, show (64 * l + z) % 64 = z by omega]
+  by_cases h0 : l = 0
+  · simp only [h0, ite_true, decide_true, Bool.true_and]
+  · simp only [h0, ite_false, decide_false, Bool.false_and, Bool.xor_false]
 
-/-- On bits the left side of (chi) is at most nine: its carry is one digit below five. -/
-theorem chiSum_le (A D : Nat → Nat) (hA : ∀ m, A m ≤ 1) (hD : ∀ m, D m ≤ 1) (rc : UInt64) (n : Nat) : chiSum A D rc n ≤ 9 := by
-  unfold chiSum
-  have hr : (if n / 64 = 0 then (rc.toNat.testBit (n % 64)).toNat else 0) ≤ 1 := by
-    split
-    · exact Bool.toNat_le _
-    · exact Nat.zero_le _
-  exact Nat.add_le_add (Nat.add_le_add (Nat.add_le_add (eD_le hA hD _ _) (eD_le hA hD _ _))
-    (Nat.mul_le_mul (eD_le hA hD _ _) (eD_le hA hD _ _))) hr
+/-! ## Twelve rounds -/
 
-#assert_std_axioms round_of_identities perm_of_identities thetaSum_le chiSum_le
+/-- The state after `j` rounds of `Keccak-p[1600, 12]`, on bits. -/
+def stAfter (f : Nat → Bool) : Nat → Nat → Bool
+  | 0 => f
+  | j + 1 => roundB (stAfter f j) (rc12.getD j 0)
+
+theorem stAfter_twelve (f : Nat → Bool) : stAfter f 12 = keccakP12Bits f := rfl
+
+#assert_std_axioms odd_colSum colSum_le roundB_chi stAfter_twelve
 
 end Dsig.LastProof
