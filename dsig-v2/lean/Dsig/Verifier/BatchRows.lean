@@ -47,7 +47,7 @@ Two limits, measured on 2026-12-19 with `leaf-rows wordrows` (rows at forms of a
   receipt's. The binding resources
   are the `EvalVm` banks (`Mul2` and `Fma2` spill full) and the `P_PROG` words in `canopy` that hash
   every bank lane's static query addresses. No chain of two copies or more fits:
-  `test:transition_capacity` fails at its key build by this limit.
+  `test:transition_capacity` holds that one copy registers and every longer chain is refused.
 * The rows are per word system: one emitted artifact for each registered system, and a system with
   none has no key. A receiver that read the statement words as data would remove both limits: its
   rows would not grow with the statement.

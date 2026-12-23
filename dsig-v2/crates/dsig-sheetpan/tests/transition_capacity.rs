@@ -1,7 +1,12 @@
-//! Compare the same 2,048 nonlinear updates packed in 16, 8, 4, 2 and 1 lanes.
+//! How wide a lane the recursive step takes: the same 2,048 nonlinear updates packed in 16 lanes of
+//! one permutation, or in fewer lanes of a chain of them. The step checks its parent's word rows by the rows
+//! of one recorded receiver, about 1,300 more for each permutation in a lane (`Dsig.Verifier.BatchRows`), and
+//! has room for those of one ([`WIDEST`]). A receiver that reads the statement's words as data has as many rows
+//! for any chain; with it `WIDEST` is 16.
 #[path = "support/permutation.rs"]
 mod permutation;
 
+use dsig_sheetpan::StepError;
 use dsig_sheetpan::transition::{State, Transition, TransitionPorts};
 use dsig_slab::word_ops::{WordSystem, WordSystemComposer};
 
@@ -21,7 +26,7 @@ fn chain(copies: usize) -> WordSystem {
     composer.finish().unwrap()
 }
 
-fn register(copies: usize, lanes: usize) -> Result<Transition, dsig_sheetpan::StepError> {
+fn register(copies: usize, lanes: usize) -> Result<Transition, StepError> {
     let ports = TransitionPorts {
         input: [0, 1, 2, 3],
         output: core::array::from_fn(|i| 128 * copies + i),
@@ -30,11 +35,23 @@ fn register(copies: usize, lanes: usize) -> Result<Transition, dsig_sheetpan::St
     Transition::new(chain(copies), ports)
 }
 
+/// The longest chain in one lane that registers.
+const WIDEST: usize = 1;
+/// The lanes that hold 16 permutations in chains of `WIDEST`.
+const LANES: usize = 16 / WIDEST;
+
+/// Chains up to `WIDEST` register, a longer lane for fewer of them, and longer chains are refused: no rows
+/// are emitted for their receiver.
 #[test]
 fn registered_width_trades_lanes_for_rows() {
     let mut keys = std::collections::HashSet::new();
     for copies in [1, 2, 4, 8, 16] {
         let lanes = 16 / copies;
+        if copies > WIDEST {
+            let refusal = StepError::BadStatement("no emitted batch rows for this word system");
+            assert_eq!(register(copies, lanes).err(), Some(refusal), "a chain of {copies}");
+            continue;
+        }
         let app = register(copies, lanes).unwrap();
         assert!(keys.insert(app.key_digest()));
         let geometry = app.capacity();
@@ -47,44 +64,35 @@ fn registered_width_trades_lanes_for_rows() {
     assert!(register(17, 1).is_err());
 }
 
-/// Two recursive blocks of one 4,096-word lane holding 16 chained permutations.
+/// Two recursive blocks of 16 permutations in lanes of the widest chain that registers.
 /// `cargo test --locked -j4 -p dsig-sheetpan --test transition_capacity -- maximum_width_recurses --nocapture`
-/// with `DSIG_THREADS=4 RAYON_NUM_THREADS=4`: 14 to 20 s wall, 1.72 GiB peak RSS
-/// (this Mac, 2026-12-17; a block proves in 7 to 12 s, verifies in 20 to 31 ms, 526 KB).
 #[test]
 fn maximum_width_recurses() {
     use std::time::Instant;
-    let app = register(16, 1).unwrap();
-    let small = register(1, 16).unwrap();
+    let app = register(WIDEST, LANES).unwrap();
     let mut state = INITIAL;
     let mut prior = None;
     for block in 0..2 {
-        let mut words = vec![0; app.lane_words()];
-        for i in 0..16 {
-            let trace = permutation::witness(state);
-            words[128 * i..128 * i + 132].copy_from_slice(&trace[..132]);
-            state = trace[128..132].try_into().unwrap();
+        let mut lanes = vec![vec![0; app.lane_words()]; LANES];
+        for words in &mut lanes {
+            for i in 0..WIDEST {
+                let trace = permutation::witness(state);
+                words[128 * i..128 * i + 132].copy_from_slice(&trace[..132]);
+                state = trace[128..132].try_into().unwrap();
+            }
         }
         let start = Instant::now();
-        let receipt = app
-            .append_wide(INITIAL, prior.as_ref(), &[words], [42 + block as u8; 32])
-            .unwrap();
+        let receipt = app.append_wide(INITIAL, prior.as_ref(), &lanes, [42 + block as u8; 32]).unwrap();
         eprintln!("block {block} prove {:?}", start.elapsed());
-        let start = Instant::now();
-        let checked = app.verify(&receipt, INITIAL, block + 1, state).unwrap();
-        eprintln!(
-            "block {block} {} B verify {:?}",
-            receipt.len(),
-            start.elapsed()
-        );
+        let (count, start) = ((block + 1) * LANES as u64, Instant::now());
+        let checked = app.verify(&receipt, INITIAL, count, state).unwrap();
+        eprintln!("block {block} {} B verify {:?}", receipt.len(), start.elapsed());
         assert_eq!(checked.state(), state);
-        assert_eq!(checked.steps(), block + 1);
-        // Same state endpoints, same physical block count, distinct registered relations.
-        assert!(
-            small
-                .verify(&receipt, INITIAL, 16 * (block + 1), state)
-                .is_err()
-        );
+        assert_eq!(checked.steps(), count);
+        // The same end states and permutations in lanes of one are another registered relation.
+        if WIDEST > 1 {
+            assert!(register(1, 16).unwrap().verify(&receipt, INITIAL, 16 * (block + 1), state).is_err());
+        }
         prior = Some(checked);
     }
 }
