@@ -3,7 +3,7 @@
 *23 December 2026. Sizes and times are quoted from the measurements named beside them; what is marked estimate was not run.*
 
 The slot lottery alone settles a block in hours ([Parameters](../../panzk/lean/PanZk/Zkvm/Samasika/Parameters.lean): 32,652 slots to 2^-40 with two
-thirds of the stake honest). With two thirds of the stake awake and on the rules, the stakers can sign instead, and a block is final when more
+thirds of the stake honest). With more than two thirds of the stake awake and on the rules, the stakers can sign instead, and a block is final when more
 than two thirds of the epoch's stake has signed it. This note says what they sign, when, what it costs in each of the forms the workshop has, and
 which form is taken.
 
@@ -17,17 +17,21 @@ which form is taken.
 * **A staker signs one statement a number**, for a block that has the last certified one, and only once it holds the lock of that block: the two
   votes with a lock that the committee has today, weighted by stake (`one_lock`). Signing what one merely voted for convicts a staker that
   followed every rule of the votes (`tooth_signing_a_vote_convicts`): the lock may go to another block in a later round. This is the decision
-  rule of *When May a Committee Sign?*.
+  rule of *When May a Committee Sign?*. The statement's history is the blocks locked before, each in its turn, and not what the staker has seen
+  certified, so stakers on the rules sign the same statement (`stakers_sign_one_statement`). A block that is locked is kept as a certified one is:
+  no other block can take its number (`locked_takes_the_number`).
 * **Two chains of certificates that part** have two statements after one statement, so one table certified both, and stakers with more than a
   third of its total signed two statements of one number (`conflict_convicts`). Nothing is assumed about how many are on the rules, and a staker on
   the rules is never among them. L1 takes their bonds as it does for two blocks in one slot.
-* **A reader** takes its chain among those that have its last certified block. A block certified once is then on every chain it takes
-  (`certified_stays`), while at most a third of each table is off the rules.
+* **A reader** keeps the longest chain of certificates it has checked, never a shorter one, and takes its chain among those that have the last
+  block of it. A block certified once is then on every chain it takes (`certified_stays`), while at most a third of each table is off the rules.
 * **Without a quorum** no statement is certified and nothing else changes: after the last certificate the chain is a tree of chains as from the
   genesis block, and common prefix, growth and quality hold in it (`CertRun.tree`). The producers who were on another fork when the certificate came
   are counted as if their slots had been won off the rules.
 
 Safety rests on the one signature a number, not on the votes. The votes are what lets honest stakers put that one signature on the same block.
+They cannot be traded for a signature a round: a staker that signs block X of a number in one round and block Y of it in the next, as a rule
+without locks would let it, helps both to a quorum and is convicted of nothing.
 
 ## How long a table certifies
 
@@ -46,7 +50,12 @@ signed. Stake behind nobody on the table is in the total and signs nothing, so i
 Where signers must have equal weight (the shares of a threshold key, a round's ticket keys), a stake `w` gets `w * S / total` of `S` seats, rounded
 down. More than two thirds of the seats is then more than two thirds of the stake, exactly (`seat_quorum_is_stake_quorum`). The rounding costs
 liveness only: stake surely holds `T` seats when its share of the seats is `T` and one more for each of its holders (`stake_reaches_seats`). With
-`S = 1,000` and 32 holders, two thirds and 3.3% of the stake. A third of the stake holds at most a third of the seats.
+`S = 1,000` and 32 holders, 667 seats are a quorum and 69.9% of the stake surely holds them. A third of the stake holds at most a third of the
+seats.
+
+**Stake behind a holder shares its conviction.** The stakers whom `conflict_convicts` names are holders, and most of their weight is other
+stakers'. If only a holder's own bond were taken, signing twice would cost little. So what stood behind a holder in the table it signed with is
+taken with it. This is the first rule here by which one staker's signature costs another, and whoever stands behind a holder chooses that.
 
 ## The forms a certificate can have
 
@@ -92,17 +101,18 @@ A packet carries about 3,600 bytes of proof (4,096-byte transactions); a transac
 | Threshold signature, as `pqtr-sign` checks it | about 2M | 3 to carry it, 2 to compute | estimate: ML-DSA-44's 351,244 scaled to a 6 by 6 module; 41 SHAKE256 blocks in software at 13,200; the challenge's norm cap, three products of 256 by 256 |
 | The same with its hash by the Keccak call and the cap left to signers | about 0.4M | 3 | estimate; whether a verifier may leave the cap out is not established |
 | ML-DSA-44, a prepared key | 351,244 a signature: 23.5M for 67, 469M for 1,334 | one a signature; two more a key, once | measured, `solana-mldsa.md` |
-| WOTS+C `w = 16`, hashed by the Keccak call | about 85,000 a signature: 5.7M for 67, 113M for 1,334 | 27 for 67; 530 for 1,334 | estimate: 365 calls at 124 units and their loop |
+| WOTS+C `w = 16`, hashed by the Keccak call | about 85,000 a signature: 5.7M for 67, 113M for 1,334 | 27 for 67; 532 for 1,334 | estimate: 365 calls at 124 units and their loop |
 | QUASI, 85 shares | about 0.7M | 9 | estimate: 3,272 calls; its hash is Keccak-256 already |
-| Any proof of signatures | 55 to 77M today; 3 to 5M with the last proof | 61 to 84; 55 and more | `last-proof.md` |
+| Any proof of signatures | 55 to 77M today; 3 to 5M with the last proof | 61 to 84; 55 and more | `last-proof.md`, its rows for a batch's proof: the bytes set the count |
 | Any form, checked inside the proof that settles the batch | nothing more on L1 | none | the span's book checks it |
 | Ed25519 by the staker's key, as blocks and promises are signed today | the block's cost, not the program's | one for about 30 signers | the precompile |
 
 ## The choice
 
 **The certificate names its signers.** A threshold signature is the only form that is short at every size, and it is the one form that cannot
-convict: two of them for conflicting blocks show that more than a third of the seats signed twice and not which. At the paper's threshold of
-`f + 1` seats, the seats off the rules can sign anything alone once they are more than a third, and leave no trace. It also has costs the others
+convict. With a threshold above two thirds of the seats, two of them for conflicting blocks show that more than a third of the seats signed
+twice, and not which. At the paper's threshold of `f + 1` seats they show nothing: two disjoint sets of seats can each sign, and the seats off
+the rules can sign anything alone once they are more than a third. It also has costs the others
 lack: a dealt pool for every certificate, megabytes to each seat holder, and a key ceremony that does not exist over a network. So it is not what
 finality rests on.
 
@@ -129,8 +139,9 @@ statements' own key of the paragraph above.
 
 One key opens every order of a round, so a producer can leave an order out of its batch and read it once the batch locks. Should a certifier
 refuse a batch that omits an order it has seen? Not by what it alone has seen: an order sent to some members and not to others would then split
-the honest votes and fail the round, at the sender's will. The rule that works is on what is public: each member signs, with its vote, the digests
-of the sealed orders it holds for the next round, and a batch is voted for only if it has every order that members with more than a third of the
-stake listed. One of those is on the rules, so the order was there to include, and every member reads the same lists. This belongs to the first of
-the two votes, not to the statement. An order that no such third listed in time can still be left out and read. A ticket's own key closes that,
-and reserved orders have one. It is not built.
+the honest votes and fail the round, at the sender's will. A rule of this kind has to be on a public list that comes with the orders
+themselves, or members that list what they do not serve stall every round. The ledger has such a list: the vault's queue on Solana
+(`sealed_queue.rs`, Lean `SolanaSquaredBook/Mempool`), whose sealed entries every member reads in one order and a batch takes as they stand. An
+order that must not be skipped goes there. An order sent to a producer directly has no such promise, and for it a ticket's own key, which
+reserved orders have, keeps a skipped order shut. So the certifiers' rule needs no new clause; what is missing is a ticket key for orders that
+are sent without a reservation.
