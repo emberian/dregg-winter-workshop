@@ -386,6 +386,8 @@ import PanZk.ZkLean.SpineCert
 import PanZk.Zkvm.GuestRefinement
 import PanZk.Zkvm.KeyWeightCFits
 import PanZk.Zkvm.Samasika.Types
+import PanZk.Zkvm.SamasikaBook
+import PanZk.Zkvm.SamasikaBook.Vectors
 import PanZk.Zkvm.Samasika.VrfThreshold
 import PanZk.Zkvm.Samasika.WindowDensity
 import PanZk.Zkvm.Samasika.ForkChoice

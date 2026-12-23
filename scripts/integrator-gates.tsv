@@ -467,3 +467,4 @@ ssq-lean-vault	path:dsig-v2/crates/crossing-counter-sbf	test:lean_vault	-	orders
 ssq-crossing	path:dsig-v2/crates/crossing-counter-sbf	test:on_solana	-	tokens:: a_program_that_looks down_and_home a_dead_instance an_address	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so	--nocapture
 ssq-crossing	dsig-solana-wire	lib	std	crossing::	light	-	-
 ssq-mempool	panzk-zkvm	test:solana_squared_e2e	-	mempool::	light	-	--nocapture
+samasika-book	panzk-zkvm	lib	-	solana_squared::samasika::	light	-	--nocapture

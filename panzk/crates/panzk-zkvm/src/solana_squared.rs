@@ -27,6 +27,8 @@
 //!   (`BlindSequencing.lean`);
 //! * [`slot_encrypt`]: orders sealed to the whole committee under one short lattice ciphertext, opened by the keys
 //!   its members release for the batch they lock, and what an order that does not open pays (`SlotEncryption.lean`);
+//! * [`samasika`]: who may make a slot's block, by a draw that stays private until the block is out, and which chain to follow
+//!   (`Samasika/*.lean`, `SamasikaBook.lean`);
 //! * [`economics`]: what an action pays, and how much a bonded sequencer may promise (`SequencerEconomics.lean`);
 //! * `simulator` (tests): an instance over several epochs with people in it who cheat;
 //! * [`vault`]: treasuries that count what they release, under circuits admitted for a floor;
@@ -61,6 +63,7 @@ pub mod payword;
 pub mod pq_wallet;
 pub mod qwen_gate;
 pub mod routed_nullifiers;
+pub mod samasika;
 pub mod sealed_queue;
 pub mod self_upgrade;
 #[cfg(any(test, feature = "deterministic-testing"))]

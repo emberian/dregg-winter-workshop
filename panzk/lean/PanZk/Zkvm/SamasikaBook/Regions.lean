@@ -1,0 +1,232 @@
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+import PanZk.Zkvm.SamasikaBook.Program
+
+/-! # The book's regions meet their contracts -/
+
+namespace PanZk.Zkvm.Samasika.Book
+
+open PanZk.Zkvm.SemVmRegionsEmit
+open PanZk.Zkvm.SemVmRefine
+open PanZk.Zkvm.SemDsl
+open PanZk.Zkvm.SemBookWP
+open PanZk.Zkvm.SemVmState
+open PanZk.Zkvm.SolanaSquared.Book
+
+set_option autoImplicit false
+
+variable {H : Comp} {Q : Asked} {sponge : SpongeRel}
+
+structure HW.Lt (h : HW) (n : Nat) : Prop where
+  clock : h.clock.Lt n
+  window : h.window.Lt n
+  seed : h.seed.Lt n
+  nextSeed : h.nextSeed.Lt n
+  stakes : h.stakes.Lt n
+  nextStakes : h.nextStakes.Lt n
+  lock : h.lock.Lt n
+  nextLock : h.nextLock.Lt n
+  vrf : h.vrf.Lt n
+  ledger : h.ledger.Lt n
+
+theorem HW.blocks_v (V : Nat → Word) (h : HW) : h.blocks.map (DW.v V) = (h.v V).blocks := rfl
+
+theorem HW.Lt.blocks {h : HW} {n : Nat} (l : h.Lt n) : ∀ x ∈ h.blocks, x.Lt n := by
+  intro x m
+  simp only [HW.blocks, List.mem_cons, List.not_mem_nil, or_false] at m
+  rcases m with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  · exact l.clock
+  · exact l.window
+  · exact l.seed
+  · exact l.nextSeed
+  · exact l.stakes
+  · exact l.nextStakes
+  · exact l.lock
+  · exact l.nextLock
+  · exact l.vrf
+  · exact l.ledger
+
+section
+variable {mem : Heap} {CallOk : SRec → Prop} {V : Nat → Word} {g : W .mask} {n : Nat} {es : ESt}
+
+theorem cellM_bwp {c : Nat} : SemBWP mem sponge CallOk V g true n es (cellM c) (fun o n' _ => n ≤ n' ∧ o.Lt n' ∧ True) := by
+  unfold cellM
+  bstep p h1
+  refine (readD_bwp (by wlt)).weaken ?_
+  intro o _ _ _ ⟨_, ho, _⟩
+  exact ⟨by omega, ho, trivial⟩
+
+theorem headM_bwp : SemBWP mem sponge CallOk V g true n es headM (fun o n' _ => n ≤ n' ∧ o.Lt n' ∧ True) := by
+  unfold headM
+  bfrag cellM_bwp with a h
+  bfrag cellM_bwp with b h
+  bfrag cellM_bwp with c h
+  bfrag cellM_bwp with d h
+  bfrag cellM_bwp with e h
+  bfrag cellM_bwp with f h
+  bfrag cellM_bwp with i h
+  bfrag cellM_bwp with j h
+  bfrag cellM_bwp with k h
+  bfrag cellM_bwp with l h
+  exact .pure fun _ _ _ => ⟨by omega, ⟨by dlt, by dlt, by dlt, by dlt, by dlt, by dlt, by dlt, by dlt, by dlt, by dlt⟩, trivial⟩
+
+/-- **The draw**: what comes back is a winning output of a key of the table. -/
+theorem drawM_bwp (hs : IsComp H Q sponge) {seed stakes : DW} {slot zero one : W .u64} (h₁ : seed.Lt n) (h₂ : stakes.Lt n) (h₃ : slot.id < n)
+    (hz : zero.id < n) (ho : one.id < n) (z : V zero.id = 0#64) (o : V one.id = 1#64) :
+    SemBWP mem sponge (ContractCallOk (samasikaContracts H Q) mem) V g true n es (drawM seed stakes slot zero one) (fun out n' _ => n ≤ n' ∧
+      out.Lt n' ∧ Won H Q (seed.v V) (stakes.v V) (V slot.id) (out.v V)) := by
+  unfold drawM
+  refine SemBWP.step cellM_bwp ?_
+  intro sk _ _ _ ⟨_, hsk, _⟩
+  refine SemBWP.step cellM_bwp ?_
+  intro a _ _ _ ⟨_, ha, _⟩
+  have ⟨_, _, _, _⟩ := ha
+  refine SemBWP.step cellM_bwp ?_
+  intro table _ _ _ ⟨_, ht, _⟩
+  have ⟨_, _, _, _⟩ := ht
+  bstep ssq c1
+  bstep pkw c2
+  bstep ev c3
+  bfrag hashD_bwp hs (by dlt) (by dlt) with pk e1
+  refine SemBWP.step (hashD_bwp hs (by dlt) (by dlt)) ?_
+  intro leaf _ _ _ ⟨_, hl, e2⟩
+  have ⟨_, _, _, _⟩ := hl
+  have e2 := e2 rfl
+  bstep sibs c4
+  bstep levels c5
+  refine (bwp_callW (by wlt) (by wlt) (by wlt) ?_).step ?_
+  · intro x hx
+    simp only [DW.wires, List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil, or_false] at hx
+    rcases hx with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> omega
+  intro u _ _ _ ⟨_, _, e3, _⟩
+  have e3 := e3 rfl rfl
+  bfrag hashD_bwp hs (by dlt) (by dlt) with held e4
+  refine SemBWP.step (sameD_bwp (by dlt) (by dlt)) ?_
+  intro _ _ _ _ ⟨_, e5⟩
+  have e5 := e5 rfl
+  bfrag hashD_bwp hs (by dlt) (by dlt) with x e6
+  refine SemBWP.step (hashD_bwp hs (by dlt) (by dlt)) ?_
+  intro out _ _ _ ⟨_, hout, e7⟩
+  have ⟨_, _, _, _⟩ := hout
+  have e7 := e7 rfl
+  refine SemBWP.step (winM_bwp (by wlt) (by wlt) (by wlt) (by wlt) (by wlt) (by wlt) z o) ?_
+  intro _ _ _ _ ⟨_, e8⟩
+  refine .pure fun _ _ _ => ⟨by omega, by dlt, ?_⟩
+  dsimp only at e3
+  rw [o, c5] at e3
+  change Climb H Q stakeDepth (V a.d.id).toNat (leaf.v V) (table.v V) at e3
+  simp only [dwv, z, c1, c2, c3] at e1 e2 e4 e6
+  rw [e1.1] at e2
+  rw [e2.1] at e3
+  rw [e6.1] at e7
+  refine ⟨vrfPk H (sk.v V), (V a.d.id).toNat, V a.a.id, V a.b.id, ⟨⟨sk.v V, e1.2, rfl, e6.2, e7.2, e7.1⟩,
+    ⟨table.v V, e2.2, e3, e4.2, e4.1.symm.trans e5⟩, ?_⟩⟩
+  exact decide_eq_true e8
+
+end
+
+set_option maxHeartbeats 1000000 in
+set_option maxRecDepth 4000 in
+theorem block_region (hs : IsComp H Q sponge) : RegionSatisfiesContract samasikaBook sponge (samasikaContracts H Q) blockSrc := by
+  apply regionSatisfiesContract_of_bwp
+  intro mem a0 a1 cs hcs V es₁ _ _ hvc
+  have hp : DW.v V (dwAt 2) = dgAt cs 0 := Dg.ext (hvc 0 (by decide)) (hvc 1 (by decide)) (hvc 2 (by decide)) (hvc 3 (by decide))
+  clear hvc hcs
+  show SemBWP mem sponge _ V _ true _ es₁ blockProg (fun r _ _ =>
+    OneBlock H Q (dgAt cs 0) (recAt mem (mem (V r.id)).1) ((List.range 13).map (spineWord mem (mem (V r.id)).2)))
+  rw [← hp]
+  unfold blockProg
+  dsimp only [W.fromConsPtr, W.fromHashPtr]
+  bstep zero k0
+  bstep one k1
+  refine SemBWP.step headM_bwp ?_
+  intro h _ _ _ ⟨_, hh, _⟩
+  have ⟨_, _, _, _, _, _, _, _, _, _⟩ := hh
+  have hc := hh.clock
+  have ⟨_, _, _, _⟩ := hc
+  have hled := hh.ledger
+  have ⟨_, _, _, _⟩ := hled
+  refine SemBWP.step cellM_bwp ?_
+  intro ledger _ _ _ ⟨_, hl', _⟩
+  have ⟨_, _, _, _⟩ := hl'
+  refine SemBWP.step cellM_bwp ?_
+  intro taken _ _ _ ⟨_, htk, _⟩
+  refine SemBWP.step cellM_bwp ?_
+  intro t _ _ _ ⟨_, ht, _⟩
+  have ⟨_, _, _, _⟩ := ht
+  bfrag chainM_bwp hs _ (by dlt) (fun x m => (hh.blocks x m).mono (by omega)) with r₀ e1
+  refine SemBWP.step (sameD_bwp (by dlt) (by dlt)) ?_
+  intro _ _ _ _ ⟨_, e2⟩
+  have e2 := e2 rfl
+  refine SemBWP.step (clockM_bwp (by dlt) (by dlt) (by wlt) (by wlt) (by wlt) (by wlt) (by wlt) k0 k1) ?_
+  intro cw' _ _ _ ⟨_, ⟨_, _⟩, ⟨e17, e18⟩, tick⟩
+  bstep same e3
+  bfrag muxD_bwp (by wlt) (by dlt) (by dlt) with seed e4
+  bfrag muxD_bwp (by wlt) (by dlt) (by dlt) with stakes e5
+  bfrag muxD_bwp (by wlt) (by dlt) (by dlt) with nextStakes e6
+  bfrag muxD_bwp (by wlt) (by dlt) (by dlt) with lock e7
+  bfrag drawM_bwp hs (by dlt) (by dlt) (by wlt) (by wlt) (by wlt) k0 k1 with vrf won
+  bstep cut e8
+  refine (SemBWP.of_semWP (wp_ltW (by wlt) (by wlt))).step ?_
+  intro early _ _ _ ⟨_, _, _, e9⟩
+  bfrag hashD_bwp hs (by dlt) (by dlt) with mixed e10
+  bfrag muxD_bwp (by wlt) (by dlt) (by dlt) with nextSeed e11
+  bfrag muxD_bwp (by wlt) (by dlt) (by dlt) with nextLock e12
+  bfrag chainM_bwp hs _ (by dlt) (HW.Lt.blocks ⟨by dlt, by dlt, by dlt, by dlt, by dlt, by dlt, by dlt, by dlt, by dlt, by dlt⟩) with r₁ e13
+  bfrag allocD_bwp (by dlt) with root e14
+  bstep o₀ e15
+  refine SemBWP.step (muxD_bwp (by wlt) (by dlt) (by dlt)) ?_
+  intro o _ _ _ ⟨_, ho, e16⟩
+  have ⟨_, _, _, _⟩ := ho
+  bstep s12 q12
+  bstep s11 q11
+  bstep s10 q10
+  bstep s9 q9
+  bstep s8 q8
+  bstep s7 q7
+  bstep s6 q6
+  bstep s5 q5
+  bstep s4 q4
+  bstep s3 q3
+  bstep s2 q2
+  bstep s1 q1
+  bstep s0 q0
+  bstep ret qr
+  refine .pure fun _ _ _ => ?_
+  rw [HW.blocks_v, dw0 k0] at e1 e13
+  rw [e3, maskOf_getLsbD_zero] at e4 e5 e6 e7 e15 e16
+  rw [e9, maskOf_getLsbD_zero, e8] at e11 e12
+  refine ⟨h.v V, HW.v V ⟨cw'.1, cw'.2, seed, nextSeed, stakes, nextStakes, lock, nextLock, vrf, ledger⟩, V t.a.id, taken.v V,
+    ⟨e1.2, e1.1.symm.trans e2⟩, ⟨e13.2, ?_⟩, tick.later, ?_, won, ?_⟩
+  · rw [qr]; exact (e14.trans e13.1).symm
+  · have ts := tick.stepDensity (h := h.v V) (h' := HW.v V ⟨cw'.1, cw'.2, seed, nextSeed, stakes, nextStakes, lock, nextLock, vrf, ledger⟩)
+    have ep : (V t.b.id).toNat = ssqParams.epochOf (V t.a.id).toNat := by rw [← e17]; exact tick.epoch
+    have pl : (V t.c.id).toNat = (V t.a.id).toNat % ssqParams.slotsPerEpoch := by rw [← e18]; exact tick.place
+    have cross : (ssqParams.epochOf (V t.a.id).toNat ≠ (h.v V).summary.epoch) ↔ ¬ V t.b.id = V h.clock.c.id := by
+      rw [← ep, ← BitVec.toNat_inj]; exact Iff.rfl
+    have range : ssqParams.inSeedRange (V t.a.id).toNat = decide ((V t.c.id).toNat < 8192) := by
+      unfold Params.inSeedRange; rw [← pl]; rfl
+    unfold step
+    simp only [ts, range, cross]
+    unfold Head.summary HW.v
+    dsimp only
+    rw [e4, e5, e6, e7, e11, e12, e10.1]
+    by_cases c : V t.b.id = V h.clock.c.id <;> by_cases k : (V t.c.id).toNat < 8192 <;> simp [c, k]
+  · rw [qr]
+    simp only [List.range, List.range.loop, List.map_cons, List.map_nil, spineWord, spinePtr, q0, q1, q2, q3, q4, q5, q6, q7, q8, q9, q10, q11, q12]
+    unfold takenOf
+    rw [show (HW.v V ⟨cw'.1, cw'.2, seed, nextSeed, stakes, nextStakes, lock, nextLock, vrf, ledger⟩).clock.c = V t.b.id from e17,
+      show (h.v V).clock.c = V h.clock.c.id from rfl]
+    rw [dw0 k0] at e16
+    have e₁ : V o.a.id = (o.v V).a := rfl
+    have e₂ : V o.b.id = (o.v V).b := rfl
+    have e₃ : V o.c.id = (o.v V).c := rfl
+    have e₄ : V o.d.id = (o.v V).d := rfl
+    rw [e₁, e₂, e₃, e₄, e15, e16, k0]
+    by_cases c : V t.b.id = V h.clock.c.id
+    · simp only [c, decide_true, ite_true]; rfl
+    · simp only [c, decide_false, Bool.false_eq_true, ite_false]; rfl
+
+#assert_std_axioms block_region
+#assert_std_axioms drawM_bwp
+
+end PanZk.Zkvm.Samasika.Book
