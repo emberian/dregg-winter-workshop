@@ -402,13 +402,40 @@ def vFnTransferAssetOut : EvmFn := {
     This is a local proof limit. A 128 KiB transaction pool policy also counts ABI and envelope bytes.
     `PikkuFoldVerifier` envelopes (`12,072..17,070 B`) and the
     `WhirKeccakVerifier` openings (`37..81 KB` at `2^16..2^20` variables) pass through the
-    `DreggFiVault` spend and flash paths. Nothing in memory above `0x1000` is live across the call,
+    `DreggFiVault` spend and flash paths, `DreggPortal`, and the fault court and upfront settlement of
+    `DreggFiSpineBridge`. Nothing in memory above `0x1000` is live across the call,
     so the outbound buffer `0x1000 .. 0x1084 + len` may grow that far. -/
 def vaultMaxProofBytes : Nat := 0x20000
 
 /-- Return-buffer address for `_verifyProofCall` (`0x0f00`), strictly disjoint from the
     `0x0600..0x0bff` scratch arena AND the outbound proof-call buffer at `0x1000`. -/
 def vaultProofRetBuf : Nat := 0x0f00
+
+/-- Write `verifyReceipt(var 32, var 33, proof)` at `0x1000`, for the proof whose length `var 37` is
+    the calldata word at `var 34`, its byte count to `var 38`, and clear the return word.
+    `ProofCall.verifyReceiptInput_run` states the bytes. -/
+def verifyReceiptInput : EvmStmt :=
+  seqList [
+    mstore (pushNat 0x1000) (pushWord (abiSelectorLeftWord "verifyReceipt(bytes32,bytes32,bytes)")),
+    mstore (pushNat 0x1004) (getVar 32),
+    mstore (pushNat 0x1024) (getVar 33),
+    mstore (pushNat 0x1044) (pushNat 96),
+    mstore (pushNat 0x1064) (getVar 37),
+    mstore (eAdd (pushNat 0x1084) (getVar 37)) (pushNat 0),
+    calldataCopy (pushNat 0x1084) (eAdd (getVar 34) (pushNat 32)) (getVar 37),
+    setVar 38 (eAdd (pushNat 132) (eMul (pushNat 32) (eDiv (eAdd (getVar 37) (pushNat 31)) (pushNat 32)))),
+    mstore (pushNat vaultProofRetBuf) (pushNat 0)
+  ]
+
+/-- Make that call to the verifier stored at `slot`: `var 47 = 1` iff it returned `true`. -/
+def verifyReceiptCall (slot : Nat) : EvmStmt :=
+  seqList [
+    verifyReceiptInput,
+    setVar 39 (eStaticCall eGas (eSload (pushNat slot)) (pushNat 0x1000) (getVar 38) (pushNat vaultProofRetBuf) (pushNat 32)),
+    setVar 47
+      (eAnd (getVar 39)
+        (eAnd (eGe eReturndataSize (pushNat 32)) (eEq (eMload (pushNat vaultProofRetBuf)) (pushNat 1))))
+  ]
 
 /-- `fn[3] = _verifyProofCall`: `var 32 = vkDigest, var 33 = statementsRoot, var 34 = proofCdLenOff`
     -> `var 47 = 1` iff `proofVerifier.verifyReceipt(vk, stmts, proof)` returned `true`. -/
@@ -421,19 +448,7 @@ def vFnVerifyProofCall : EvmFn := {
       (eAnd (eLe (getVar 37) (pushNat vaultMaxProofBytes))
         (eLe (eAdd (eAdd (getVar 34) (pushNat 32)) (getVar 37)) eCalldataSize))
       "InvalidProof()",
-    mstore (pushNat 0x1000) (pushWord (abiSelectorLeftWord "verifyReceipt(bytes32,bytes32,bytes)")),
-    mstore (pushNat 0x1004) (getVar 32),
-    mstore (pushNat 0x1024) (getVar 33),
-    mstore (pushNat 0x1044) (pushNat 96),
-    mstore (pushNat 0x1064) (getVar 37),
-    mstore (eAdd (pushNat 0x1084) (getVar 37)) (pushNat 0),
-    calldataCopy (pushNat 0x1084) (eAdd (getVar 34) (pushNat 32)) (getVar 37),
-    setVar 38 (eAdd (pushNat 132) (eMul (pushNat 32) (eDiv (eAdd (getVar 37) (pushNat 31)) (pushNat 32)))),
-    mstore (pushNat vaultProofRetBuf) (pushNat 0),
-    setVar 39 (eStaticCall eGas (eSload (pushNat vSlotProofVerifier)) (pushNat 0x1000) (getVar 38) (pushNat vaultProofRetBuf) (pushNat 32)),
-    setVar 47
-      (eAnd (getVar 39)
-        (eAnd (eGe eReturndataSize (pushNat 32)) (eEq (eMload (pushNat vaultProofRetBuf)) (pushNat 1))))
+    verifyReceiptCall vSlotProofVerifier
   ]
 }
 

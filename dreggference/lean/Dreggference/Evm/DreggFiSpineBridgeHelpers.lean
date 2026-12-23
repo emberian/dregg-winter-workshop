@@ -173,6 +173,7 @@ def bFnIdxMerkle   : Nat := 0
 def bFnIdxSendEth  : Nat := 1
 def bFnIdxLaneLeaf : Nat := 2
 def bFnIdxTipRoot  : Nat := 3
+def bFnIdxVerifyProof : Nat := 4
 
 /-- Binary Merkle node hash selected by `mode` (`0` spine/outbox/lane, `1` NFT, `2` admitted-VK). -/
 def eNodeByMode (mode l r : EvmStmt) : EvmStmt :=
@@ -252,6 +253,24 @@ def bFnTipRoot : EvmFn := {
       .ascii "DRGSPT04/EVM/TIP/v1",
       .u64 (tipF 0), .b32 (tipF 1), .b32 (tipF 3), .b32 (tipF 4), .b32 (tipF 5), .b32 (tipF 6),
       .b32 (tipF 7), .b32 (tipF 8), .u128 (tipF 9), .u64 (tipF 10), .u32 (tipF 11)])
+  ]
+}
+
+/-- `fn[4] = _verifyProof`: `var 32 = vkDigest, var 33 = statementsRoot, var 34 =` calldata offset of
+    the proof's length word, `var 35 =` end of the calldata region that holds it → `var 47 = 1` iff the
+    proof lies in the region, has at most `vaultMaxProofBytes` bytes, and
+    `proofVerifier.verifyReceipt(vkDigest, statementsRoot, proof)` returned `true`. -/
+def bFnVerifyProof : EvmFn := {
+  name := "_verifyProof"
+  body := seqList [
+    setVar 47 (pushNat 0),
+    whenDo (eLe (eAdd (getVar 34) (pushNat 32)) (getVar 35)) (seqList [
+      setVar 37 (eCalldataLoad (getVar 34)),
+      whenDo
+        (eAnd (eLe (getVar 37) (pushNat vaultMaxProofBytes))
+          (eLe (eAdd (eAdd (getVar 34) (pushNat 32)) (getVar 37)) (getVar 35)))
+        (verifyReceiptCall bSlotProofVerifier)
+    ])
   ]
 }
 

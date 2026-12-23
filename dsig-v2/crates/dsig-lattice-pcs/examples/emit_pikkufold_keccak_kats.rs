@@ -240,4 +240,42 @@ fn main() {
             &kat.proof_envelope,
         );
     }
+
+    // 5. A fault-3 answer of the bridge's court: the receipt of the only lane of the tip in
+    // `PikkuFoldVerifierTest.test_FaultCourtAcceptsRealPikkuFoldLaneReceipt`.
+    {
+        let spine_id = keccak_parts(&[b"dreggfi.layerless.spine.v1"]);
+        let genesis_tip = keccak_parts(&[b"spine.genesis.tip.v1"]);
+        let spine_scope = keccak_parts(&[b"DRGPOOL5/SPINE/SCOPE/v1", &spine_id, &genesis_tip]);
+        let params = PikkuFoldParams::standard128_lrp_keccak(4);
+        let crs_seed = [0x5Bu8; 32];
+        let vk = pikkufold_keccak_vk_digest(&crs_seed, &params);
+        let zero32 = [0u8; 32];
+        let lane_leaf = keccak_parts(&[
+            b"DRGSPT05/EVM/LANE/v1",
+            &vk,
+            &keccak_parts(&[b"pq.lane.nullifier"]),
+            &genesis_tip,
+            &keccak_parts(&[b"pq.lane.nft.prev"]),
+            &keccak_parts(&[b"pq.lane.nft.post"]),
+            &keccak_parts(&[b"spine.genesis.agent.v1"]),
+            &keccak_parts(&[b"agent.2"]),
+            &keccak_parts(&[b"pq.lane.outbox"]),
+            &0u64.to_be_bytes(),
+            &keccak_parts(&[b"pq.lane.outbox"]),
+            &zero32,
+            &0u128.to_be_bytes(),
+            &0u128.to_be_bytes(),
+        ]);
+        let stmt = keccak_parts(&[b"DRGSPT05/EVM/LSTMT/v1", &spine_scope, &lane_leaf]);
+        let crs = Radix8AjtaiCrs::setup(Radix8Modulus::Q49, params.kappa as usize, 1 << 4, crs_seed);
+        let mut rng = SplitMix64::new(0x504B_464B_0005);
+        let w: Vec<i8> = (0..(1 << 4) * DEG256)
+            .map(|_| ((rng.next_u64() % 3) as i8) - 1)
+            .collect();
+        let cm = commit_packed(&crs, &w);
+        let kat = build_evm_pikkufold_keccak_kat(params, crs_seed, stmt, &w, &cm).unwrap();
+        assert_eq!(kat.vk_digest, vk);
+        write_kat(&out_dir, "s128_bridge_lane", &kat.vk_digest, &kat.statements_root, &kat.proof_envelope);
+    }
 }

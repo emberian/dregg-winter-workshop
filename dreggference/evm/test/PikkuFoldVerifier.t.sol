@@ -177,6 +177,24 @@ contract PikkuFoldVerifierTest is DreggFiLeanFixture {
         assertFalse(pkf.verifyReceipt(vk, stmt, nonCanonCm));
     }
 
+    /// A bridge whose proof verifier is `verifier` and whose only admitted key is `vk`.
+    function _pqBridge(address verifier, bytes32 vk, string memory label) internal returns (IDreggFiSpineBridge b) {
+        bytes32 admitted = DreggFiTypes.admittedVkNode(DreggFiTypes.admittedVkLeaf(vk), bytes32(0));
+        b = IDreggFiSpineBridge(_etchLean("DreggFiSpineBridge", keccak256(bytes(label))));
+        b.initialize(
+            SPINE_ID,
+            GENESIS_TIP,
+            genesisOutboxRoot,
+            genesisNftRoot,
+            GENESIS_AGENT,
+            admitted,
+            verifier,
+            CHALLENGE_WINDOW,
+            MIN_ASSERTER_BOND,
+            CHALLENGER_BOND
+        );
+    }
+
     // ---------------------------------------------------------------------------------------
     // 4. End-to-End Trustless Upfront `DreggFiSpineBridge` Settlement (0 Challenge Window!)
     //    + Nomad confirmAt[0x00..00] regression + Pessimistic Per-Domain Balance Caps
@@ -185,21 +203,7 @@ contract PikkuFoldVerifierTest is DreggFiLeanFixture {
     function test_UpfrontPikkuFoldBridgeSettlement_ZeroWindow_NomadAndDomainCaps() public {
         (bytes32 pkfkVk, bytes32 expectedStmt, bytes memory realProof) = _loadKat("s128_bridge_tip_dom1");
 
-        // Deploy a trustless DreggFiSpineBridge pointing directly at Lean-emitted PikkuFoldVerifier.bin!
-        bytes32 pkfAdmittedRoot = DreggFiTypes.admittedVkNode(DreggFiTypes.admittedVkLeaf(pkfkVk), bytes32(0));
-        IDreggFiSpineBridge pqBridge = IDreggFiSpineBridge(_etchLean("DreggFiSpineBridge", keccak256("pq.upfront")));
-        pqBridge.initialize(
-            SPINE_ID,
-            GENESIS_TIP,
-            genesisOutboxRoot,
-            genesisNftRoot,
-            GENESIS_AGENT,
-            pkfAdmittedRoot,
-            address(pkf),
-            CHALLENGE_WINDOW,
-            MIN_ASSERTER_BOND,
-            CHALLENGER_BOND
-        );
+        IDreggFiSpineBridge pqBridge = _pqBridge(address(pkf), pkfkVk, "pq.upfront");
 
         // Build the exact height-1 tip & claims matching `s128_bridge_tip_dom1`
         bytes32 scope = pqBridge.spineScope();
@@ -333,6 +337,90 @@ contract PikkuFoldVerifierTest is DreggFiLeanFixture {
         assertTrue(pqBridge.verifyCrossChainFillProof(fillClaim, 1, _two(payLeaf, emptyPair)));
     }
 
+    /// A height-1 tip with one lane, no payout and no outbox append.
+    function _quietTip(bytes32 lanes) internal pure returns (DreggFiTypes.SpineTipFields memory tip) {
+        tip = DreggFiTypes.SpineTipFields({
+            height: 1,
+            prevTipRoot: GENESIS_TIP,
+            tipRoot: bytes32(0),
+            outboxRoot: keccak256("pq.lane.outbox"),
+            nftRoot: keccak256("pq.lane.nft.post"),
+            receiptsCommitment: keccak256("pq.lane.receipts"),
+            laneVkCommitment: lanes,
+            prevAgentStateRoot: GENESIS_AGENT,
+            agentStateRoot: AGENT2,
+            payoutsTotal: 0,
+            outboxCount: 0,
+            batchCount: 1
+        });
+        tip.tipRoot = DreggFiTypes.spineTipRoot(tip);
+    }
+
+    function _flip(bytes memory proof, uint256 at) internal pure returns (bytes memory bad) {
+        bad = abi.encodePacked(proof);
+        bad[at] = bytes1(uint8(bad[at]) ^ 1);
+    }
+
+    /// Fault 3 answered with a real `PikkuFoldVerifier` envelope (`s128_bridge_lane`, 12,366 B).
+    function test_FaultCourtAcceptsRealPikkuFoldLaneReceipt() public {
+        (bytes32 vk, bytes32 stmt, bytes memory proof) = _loadKat("s128_bridge_lane");
+        IDreggFiSpineBridge pqBridge = _pqBridge(address(pkf), vk, "pq.court");
+        DreggFiTypes.LaneRecord memory lane = DreggFiTypes.LaneRecord({
+            vkDigest: vk,
+            nullifier: keccak256("pq.lane.nullifier"),
+            prevFold: GENESIS_TIP,
+            prevNftState: keccak256("pq.lane.nft.prev"),
+            postNftState: keccak256("pq.lane.nft.post"),
+            prevAgentState: GENESIS_AGENT,
+            postAgentState: AGENT2,
+            prevOutboxRoot: keccak256("pq.lane.outbox"),
+            prevOutboxCount: 0,
+            postOutboxRoot: keccak256("pq.lane.outbox"),
+            payoutCommit: bytes32(0),
+            payoutAmount: 0,
+            prevPaidTotal: 0
+        });
+        bytes32 leaf = DreggFiTypes.laneLeafHash(lane);
+        assertEq(DreggFiTypes.laneStatementsRoot(pqBridge.spineScope(), leaf), stmt);
+        DreggFiTypes.SpineTipFields memory tip = _quietTip(leaf);
+        uint8 kind = DreggFiTypes.FAULT_OBJECT_LANE;
+        vm.prank(ASSERTER);
+        pqBridge.assertSpineTip{value: MIN_ASSERTER_BOND}(tip);
+        vm.prank(CHALLENGER);
+        pqBridge.challengeSpineTip{value: CHALLENGER_BOND}(tip, kind, 0);
+
+        bytes32[] memory none = new bytes32[](0);
+        bytes memory bad = abi.encode(lane, none, uint8(0), _one(bytes32(0)), _flip(proof, 6662));
+        vm.expectRevert(IDreggFiSpineBridge.InvalidFaultEvidence.selector);
+        pqBridge.answerChallengeWithProof(tip, kind, 0, bad);
+
+        pqBridge.answerChallengeWithProof(tip, kind, 0, abi.encode(lane, none, uint8(0), _one(bytes32(0)), proof));
+        assertTrue(pqBridge.faultAnswered(DreggFiTypes.challengeKey(1, tip.tipRoot, kind, 0)));
+        assertEq(pqBridge.pendingOpenChallenges(), 0);
+    }
+
+    /// Upfront settlement on a real `WhirKeccakVerifier` opening (`n16_johnson128_zk`, 57,260 B). The fixture
+    /// `n16_johnson128_zk_bridge.*` is bound to this tip's statements root; when the root changes, rewrite it with
+    /// `evm_whir_fixtures --only n16_johnson128_zk --sroot <root> --tag _bridge`.
+    function test_UpfrontWhirSettlement() public {
+        bytes memory proof = vm.readFileBinary("test/fixtures/whir/n16_johnson128_zk_bridge.proof.bin");
+        (bytes32 vk, bytes32 root,) = abi.decode(
+            vm.readFileBinary("test/fixtures/whir/n16_johnson128_zk_bridge.meta.bin"), (bytes32, bytes32, uint256[])
+        );
+        IDreggFiSpineBridge pqBridge = _pqBridge(_etchLean("WhirKeccakVerifier", bytes32(0)), vk, "pq.whir");
+        DreggFiTypes.SpineTipFields memory tip = _quietTip(keccak256("pq.lanes"));
+        assertEq(DreggFiTypes.spineTipValidityStatementsRoot(pqBridge.spineScope(), tip, 1), root);
+
+        vm.expectRevert(IDreggFiSpineBridge.InvalidValidityProof.selector);
+        pqBridge.settleSpineTipVerified(tip, 1, vk, 0, _one(bytes32(0)), _flip(proof, proof.length / 2));
+        vm.expectRevert(IDreggFiSpineBridge.InvalidValidityProof.selector);
+        pqBridge.settleSpineTipVerified(tip, 2, vk, 0, _one(bytes32(0)), proof);
+
+        pqBridge.settleSpineTipVerified(tip, 1, vk, 0, _one(bytes32(0)), proof);
+        assertEq(pqBridge.finalizedHeight(), 1);
+        assertEq(pqBridge.finalizedTipRoot(), tip.tipRoot);
+    }
+
     // ---------------------------------------------------------------------------------------
     // 5. W5_08 #12 & #13: Real CREATE Deployment Parity + Vault `spendPrivate` > 6,144 B Cap!
     // ---------------------------------------------------------------------------------------
@@ -352,7 +440,7 @@ contract PikkuFoldVerifierTest is DreggFiLeanFixture {
 
         // W5_08 #12: Wire `DreggFiVault` directly to `PikkuFoldVerifier` and submit a > 12 KiB
         // envelope (previously blocked by the old 6,144 B cap!): proof reaches `PikkuFoldVerifier`
-        // (verified via `0x8000` cap + non-overlapping `0x0f00` return buffer).
+        // (through the vault's 131,072 B limit and non-overlapping `0x0f00` return buffer).
         (bytes32 pkfkVk, bytes32 katStmt, bytes memory pkfkProof) = _loadKat("s128_lrp_v4");
         assertTrue(pkfkProof.length >= 12_072);
         assertTrue(IPikkuFoldVerifier(deployed).verifyReceipt(pkfkVk, katStmt, pkfkProof));

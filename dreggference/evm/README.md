@@ -303,7 +303,7 @@ pair of tables sampled together.
 ## Replaying the checks
 
 Contract bytecode and binary proofs are local build outputs. From the
-repository root, generate the contracts, the four PikkuFold cases and
+repository root, generate the contracts, the five PikkuFold cases and
 the seven JSP2 inputs before running the corresponding Foundry suites.
 
 ```sh
@@ -314,6 +314,14 @@ JSP2_FIXTURES="$PWD/dreggference/evm/test/fixtures" DSIG_THREADS=2 cargo test --
 
 For the separate WHIR suite, see
 [the generator](../../dsig-v2/crates/dsig-whir/examples/evm_whir_fixtures.rs).
+The PikkuFold suite also settles a bridge tip on one WHIR opening, which is bound
+to that tip's statements root:
+
+```sh
+cargo run --locked --profile test -j2 -p dsig-whir --example evm_whir_fixtures -- --only n16_johnson128_zk --sroot ROOT --tag _bridge
+```
+
+with `ROOT` = `0xd4ace5621a7fc675b3766a0c8d38f1a603093b1fc7c070be6ccb8b1058125ea5`.
 With those fixtures available locally, run
 
 ```sh

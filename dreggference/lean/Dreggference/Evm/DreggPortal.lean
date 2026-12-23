@@ -89,19 +89,7 @@ def pFnVerifyProof : EvmFn := {
       (eAnd (eLe (getVar 37) (pushNat vaultMaxProofBytes))
         (eLe (eAdd (eAdd (getVar 34) (pushNat 32)) (getVar 37)) eCalldataSize))
       "InvalidProof()",
-    mstore (pushNat 0x1000) (pushWord (abiSelectorLeftWord "verifyReceipt(bytes32,bytes32,bytes)")),
-    mstore (pushNat 0x1004) (getVar 32),
-    mstore (pushNat 0x1024) (getVar 33),
-    mstore (pushNat 0x1044) (pushNat 96),
-    mstore (pushNat 0x1064) (getVar 37),
-    mstore (eAdd (pushNat 0x1084) (getVar 37)) (pushNat 0),
-    calldataCopy (pushNat 0x1084) (eAdd (getVar 34) (pushNat 32)) (getVar 37),
-    setVar 38 (eAdd (pushNat 132) (eMul (pushNat 32) (eDiv (eAdd (getVar 37) (pushNat 31)) (pushNat 32)))),
-    mstore (pushNat vaultProofRetBuf) (pushNat 0),
-    setVar 39 (eStaticCall eGas (eSload (pushNat pSlotProofVerifier)) (pushNat 0x1000) (getVar 38) (pushNat vaultProofRetBuf) (pushNat 32)),
-    setVar 47
-      (eAnd (getVar 39)
-        (eAnd (eGe eReturndataSize (pushNat 32)) (eEq (eMload (pushNat vaultProofRetBuf)) (pushNat 1))))
+    verifyReceiptCall pSlotProofVerifier
   ]
 }
 

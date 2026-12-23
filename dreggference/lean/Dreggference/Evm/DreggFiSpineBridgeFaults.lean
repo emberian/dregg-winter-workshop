@@ -118,26 +118,14 @@ def bFault3ObjectLane : EvmStmt :=
         bMerkleInto 26 (eAdmittedVkLeaf (cW 0)) (cW 14) (cW 15) 2 (bSl bSlotAdmittedVkRoot),
         -- zkProof bytes at evidence-relative offset `cW 16`
         setVar 27 (cW 16),
-        setVar 26 (eAll [getVar 26, eLe (getVar 27) (getVar 21),
-                         eLe (eAdd (getVar 27) (pushNat 32)) (getVar 21)]),
+        setVar 26 (eAnd (getVar 26) (eLe (getVar 27) (getVar 21))),
         whenDo (getVar 26) (seqList [
-          setVar 28 (eCalldataLoad (eAdd (getVar 20) (getVar 27))),
-          setVar 26 (eAnd (eLe (getVar 28) (pushNat 0x1800))
-            (eLe (eAdd (eAdd (getVar 27) (pushNat 32)) (getVar 28)) (getVar 21)))
-        ]),
-        whenDo (getVar 26) (seqList [
-          setVar 29 (eLaneStatementsRoot (bSl bSlotSpineScope) (getVar 22)),
-          mstore (pushNat 0x1000) (pushWord (abiSelectorLeftWord "verifyReceipt(bytes32,bytes32,bytes)")),
-          mstore (pushNat 0x1004) (cW 0),
-          mstore (pushNat 0x1024) (getVar 29),
-          mstore (pushNat 0x1044) (pushNat 96),
-          mstore (pushNat 0x1064) (getVar 28),
-          mstore (eAdd (pushNat 0x1084) (getVar 28)) (pushNat 0),
-          calldataCopy (pushNat 0x1084) (eAdd (eAdd (getVar 20) (getVar 27)) (pushNat 32)) (getVar 28),
-          setVar 30 (eAdd (pushNat 132) (eMul (pushNat 32) (eDiv (eAdd (getVar 28) (pushNat 31)) (pushNat 32)))),
-          mstore (pushNat 0x3000) (pushNat 0),
-          setVar 31 (eStaticCall eGas (bSl bSlotProofVerifier) (pushNat 0x1000) (getVar 30) (pushNat 0x3000) (pushNat 32)),
-          setVar 26 (eAll [getVar 31, eGe eReturndataSize (pushNat 32), eEq (eMload (pushNat 0x3000)) (pushNat 1)])
+          setVar 32 (cW 0),
+          setVar 33 (eLaneStatementsRoot (bSl bSlotSpineScope) (getVar 22)),
+          setVar 34 (eAdd (getVar 20) (getVar 27)),
+          setVar 35 (eAdd (getVar 20) (getVar 21)),
+          .callFn bFnIdxVerifyProof,
+          setVar 26 (getVar 47)
         ])
       ]),
     setVar 24 (eAnd (getVar 25) (getVar 26))

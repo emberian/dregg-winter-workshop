@@ -333,28 +333,17 @@ def bridgeSettleSpineTipVerified : EvmStmt :=
     setVar 9 (pushNat 1),
     bMerkleInto 9 (eAdmittedVkLeaf (getVar 3)) (getVar 4) (getVar 5) 2 (bSl bSlotAdmittedVkRoot),
     require (getVar 9) "InvalidValidityProof()",
-    -- 4. Decode `validityProof` bytes and verify upfront via `STATICCALL` to `proofVerifier`
+    -- 4. Verify `validityProof` (at most `vaultMaxProofBytes`) upfront via `STATICCALL` to `proofVerifier`
     setVar 6 (eCalldataLoad (pushNat 516)),              -- validityProof rel offset (from byte 4)
-    require (eAll [eGe (getVar 6) (pushNat 544), eLe (getVar 6) (pushNat 0x100000),
-                   eLe (eAdd (pushNat 36) (getVar 6)) eCalldataSize]) "InvalidValidityProof()",
-    setVar 10 (eCalldataLoad (eAdd (pushNat 4) (getVar 6))),   -- proofLen
-    setVar 11 (eAdd (pushNat 36) (getVar 6)),                  -- proofDataOff
-    require (eAnd (eLe (getVar 10) (pushNat 0x8000))
-      (eLe (eAdd (getVar 11) (getVar 10)) eCalldataSize)) "InvalidValidityProof()",
+    require (eAnd (eGe (getVar 6) (pushNat 544)) (eLe (getVar 6) (pushNat 0x100000))) "InvalidValidityProof()",
     setVar 7 (eTipValidityStatementsRoot (bSl bSlotSpineScope) (getVar 2)),
     require (eNz (getVar 7)) "ZeroSentinel()",
-    mstore (pushNat 0x1000) (pushWord (abiSelectorLeftWord "verifyReceipt(bytes32,bytes32,bytes)")),
-    mstore (pushNat 0x1004) (getVar 3),
-    mstore (pushNat 0x1024) (getVar 7),
-    mstore (pushNat 0x1044) (pushNat 96),
-    mstore (pushNat 0x1064) (getVar 10),
-    mstore (eAdd (pushNat 0x1084) (getVar 10)) (pushNat 0),
-    calldataCopy (pushNat 0x1084) (getVar 11) (getVar 10),
-    setVar 12 (eAdd (pushNat 132) (eMul (pushNat 32) (eDiv (eAdd (getVar 10) (pushNat 31)) (pushNat 32)))),
-    mstore (pushNat 0x0c00) (pushNat 0),
-    setVar 13 (eStaticCall eGas (bSl bSlotProofVerifier) (pushNat 0x1000) (getVar 12) (pushNat 0x0c00) (pushNat 32)),
-    require (eAll [getVar 13, eGe eReturndataSize (pushNat 32), eEq (eMload (pushNat 0x0c00)) (pushNat 1)])
-      "InvalidValidityProof()",
+    setVar 32 (getVar 3),
+    setVar 33 (getVar 7),
+    setVar 34 (eAdd (pushNat 4) (getVar 6)),
+    setVar 35 eCalldataSize,
+    .callFn bFnIdxVerifyProof,
+    require (getVar 47) "InvalidValidityProof()",
     -- 5. Debit domain balance sheet & immediately finalize (`0` challenge window!)
     whenDo (eNz (tipF 9)) (seqList [
       setVar 8 (eMapSlot2 (getVar 2) (pushNat 0) bMapDomainNetDeposited),
@@ -516,7 +505,7 @@ def bridgeViewRoutes : List (String × EvmStmt) := [
 
 /-- Single-source structured EVM program for `DreggFiSpineBridge` (empty calldata = ETH donation). -/
 def dreggFiSpineBridgeProg : EvmProg := {
-  fns := #[bFnMerkle, bFnSendEth, bFnLaneLeaf, bFnTipRoot]
+  fns := #[bFnMerkle, bFnSendEth, bFnLaneLeaf, bFnTipRoot, bFnVerifyProof]
   main := selectorDispatch ([
     ("settleSpineTipVerified((uint64,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,uint128,uint64,uint32),uint64,bytes32,uint8,bytes32[],bytes)",
       bridgeSettleSpineTipVerified),

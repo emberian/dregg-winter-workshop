@@ -20,6 +20,7 @@ import Dreggference.Moe.PublicRows
 import Dreggference.Moe.Memory
 import Dreggference.Moe.Private
 import Dreggference.Evm.VaultRefine
+import Dreggference.Evm.ProofCall
 import Dreggference.Evm.PikkuFoldMulKat
 import Dreggference.Evm.GuardKat
 import Dreggference.Evm.Jsp2Statement
@@ -83,6 +84,8 @@ theorem inputs) covering the deployed zero-alloc SBF programs:
   structured `Elab` metaprogramming with disjoint scratch allocation, and `evm_frame`/`evm_vcgen`
   contract security proofs for `KeccakReceiptVerifier`, `DreggFiVault` (EIP-1153 `TSTORE`),
   `DreggFiSpineBridge` (chained 4-fault court), and `PikkuFoldVerifier`.
+- `Dreggference.Evm.ProofCall`: the `verifyReceipt` call that the vault, the portal and the bridge make is the ABI encoding of
+  the key, the root and the proof, for every proof of at most 131,072 bytes, and meets no register or return word.
 - `Dreggference.Evm.KeccakSlabConstraints`: the constraint functions of the EVM `KeccakSlabVerifier`, called from its own
   function table, evaluate the word system that the key's bytes describe (`WordRowsSpec`), or revert.
 - `Dreggference.Evm.Erc8551Envelope`: a payment by the compiled ERC-8551 gate rests on an envelope that carries the pinned
