@@ -286,6 +286,39 @@ fn a_proof_is_of_its_batch_and_its_target() {
     }
 }
 
+/// How many transactions a table of each size holds: the largest room of one tick, one deposit, one exit and `t` transactions with three
+/// signed legs to two of them (the proportions of `small`) whose table is no more than `2^k` bits, for each `k` from 24 to `SSQ_L1_BITS`
+/// (27 without it). A room's table is laid out and no proof is made. An action is a tick, a deposit or a transaction.
+#[test]
+#[ignore = "a survey; prints"]
+fn what_a_table_holds() {
+    let table = |t: usize| {
+        let room = Room { ticks: 1, deposits: 1, transactions: t, legs: t + t / 2, exits: 1, ..NONE };
+        let exec = room.full().unwrap().run().unwrap();
+        let layout = step_book().assemble_with_room(&exec, &SemTileCounts::of(&exec)).unwrap().layout;
+        (layout.committed_vars(), layout.committed_data_bits())
+    };
+    let most: usize = std::env::var("SSQ_L1_BITS").ok().and_then(|b| b.parse().ok()).unwrap_or(27);
+    // One account signs a leg of every transaction, and has a one-time key for each.
+    let keys = (1 << super::super::KEY_DEPTH) - 1;
+    let mut from = 1;
+    for k in 24..=most {
+        if table(from).0 > k {
+            println!("TABLE 2^{k}: no transaction");
+            continue;
+        }
+        // The largest `t` in `from..=keys` whose table is no larger.
+        let (mut fits, mut over) = (from, keys + 1);
+        while over - fits > 1 {
+            let t = fits + (over - fits) / 2;
+            if table(t).0 <= k { fits = t } else { over = t }
+        }
+        let (vars, bits) = table(fits);
+        println!("TABLE 2^{k}: {fits} transactions with {} signed legs, {} actions; its segments are {bits} bits of 2^{vars}{}", fits + fits / 2, fits + 2, if fits == keys { ", and the account has no more keys" } else { "" });
+        from = fits;
+    }
+}
+
 /// What a proof for L1 is made of, a room at a time: the words of its transcript by part and by message, of its trees, and the bits of
 /// its table by segment, with the regions' lanes. `SSQ_L1_ROOM` names one room (without it, every room but the largest) and `SSQ_L1_RATE`
 /// a rate other than the room's.
