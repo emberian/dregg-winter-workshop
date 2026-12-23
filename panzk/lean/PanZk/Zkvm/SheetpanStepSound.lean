@@ -76,14 +76,18 @@ def LogConsistentWithXof {S D : Type} (Xof : List Nat → D)
   (∀ q₁ q₂ d₁ d₂, (q₁, d₁) ∈ log → (q₂, d₂) ∈ log →
     q₁.label = q₂.label → q₁.data = q₂.data → q₁.wit = q₂.wit)
 
+/-- The framed inputs a log queried. -/
+def loggedInputs {S D : Type} (log : List (FramedXofQuery S D × D)) : List (List Nat × List Nat) :=
+  log.map fun e => (e.1.label, e.1.data)
+
 /-- **Constructive `FramedXofCollision` extractor**: any RO-log collision `(a, r), (b, r) ∈ log`
-with `a ≠ b` produces an explicit `FramedXofCollision Xof` witness. -/
+with `a ≠ b` is a `FramedXofCollision` among the log's inputs. -/
 theorem framedXof_collision_of_log_collision {S D : Type}
     (Xof : List Nat → D) (log : List (FramedXofQuery S D × D))
     (hcons : LogConsistentWithXof Xof log)
     {a b : FramedXofQuery S D} {r : D}
     (hne : a ≠ b) (ha : (a, r) ∈ log) (hb : (b, r) ∈ log) :
-    Nonempty (FramedXofCollision Xof) := by
+    Nonempty (FramedXofCollision Xof (loggedInputs log)) := by
   have hra : r = Xof (encodeFramed a.label a.data) := hcons.1 a r ha
   have hrb : r = Xof (encodeFramed b.label b.data) := hcons.1 b r hb
   have hpairNe : (a.label, a.data) ≠ (b.label, b.data) := by
@@ -95,7 +99,7 @@ theorem framedXof_collision_of_log_collision {S D : Type}
     simp only at hl hd hw
     subst hl; subst hd; subst hw
     exact hne rfl
-  exact ⟨⟨a.label, a.data, b.label, b.data, hpairNe, hra.symm.trans hrb⟩⟩
+  exact ⟨⟨a.label, a.data, b.label, b.data, List.mem_map.mpr ⟨_, ha, rfl⟩, List.mem_map.mpr ⟨_, hb, rfl⟩, hpairNe, hra.symm.trans hrb⟩⟩
 
 /-! ## 2. The deployed `dsig-sheetpan` step opening (`Dsig.Spine.sheetpanRow`: `bit_vars = 28, Q = 116, pow_bits = 20`) -/
 

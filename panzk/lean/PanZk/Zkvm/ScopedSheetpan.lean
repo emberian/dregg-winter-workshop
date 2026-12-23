@@ -88,7 +88,7 @@ theorem local_step (link : Contract pcs log coin vk g step) :
 
 /-- **Straight-line knowledge soundness in one log.** An accepted tip at height `h` gives a chain
 of `step` transitions from `g` to `cur` read off the log by `extractIvcChain`, or a framed-XOF
-collision, or a `Bad` step at some height `≤ h`.
+collision between two of the log's queries, or a `Bad` step at some height `≤ h`.
 
 Hypotheses: `consistent` (`LogConsistentWithXof`) holds for the log of any prover that queries
 the oracle `Xof`; `link` (`Contract`) is the caller's, for receipts from `receipt_contract`;
@@ -99,7 +99,7 @@ theorem knowledge_sound (Xof : List Nat → D)
     {cur : S} {h : Nat} {root : D} (ok : Accepts pcs coin vk g cur h root) :
     (∃ ss, (extractIvcChain log decodeSheetpan step vk g h cur root).1 = .chain ss ∧
       ValidChain step g cur h ss) ∨
-    Nonempty (FramedXofCollision Xof) ∨
+    Nonempty (FramedXofCollision Xof (loggedInputs log)) ∨
     ∃ k c r, k ≤ h ∧ Bad pcs log coin vk g k c r := by
   rcases straightline_ivc_knowledge_sound log decodeSheetpan step
       (Accepts pcs coin) (Bad pcs log coin vk g) vk g (local_step link) h cur root ok with

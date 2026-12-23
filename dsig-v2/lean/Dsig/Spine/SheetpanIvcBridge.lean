@@ -105,25 +105,28 @@ theorem encodeFramed_inj {l₁ d₁ l₂ d₂ : List Nat}
   simp only [List.cons.injEq] at htail
   exact ⟨hl, htail.2⟩
 
-/-- Explicit constructive collision witness for a framed XOF oracle `Xof`. -/
-structure FramedXofCollision {D : Type} (Xof : List Nat → D) where
+/-- Two distinct framed queries among `qs`, a list of `(label, data)`, with one digest. Some two
+queries always collide, by counting; `qs` are the queries that were made. -/
+structure FramedXofCollision {D : Type} (Xof : List Nat → D) (qs : List (List Nat × List Nat)) where
   label₁ : List Nat
   data₁ : List Nat
   label₂ : List Nat
   data₂ : List Nat
+  mem₁ : (label₁, data₁) ∈ qs
+  mem₂ : (label₂, data₂) ∈ qs
   hne : (label₁, data₁) ≠ (label₂, data₂)
   heq : Xof (encodeFramed label₁ data₁) = Xof (encodeFramed label₂ data₂)
 
 /-- **Constructive Framed-XOF Binding (`framed_xof_binding_or_collision`)**:
-equal sponge outputs on framed inputs either have identical `(label, data)` OR constructively
-produce a `FramedXofCollision` witness (no `Function.Injective Xof` assumed). -/
+equal sponge outputs on two framed inputs mean identical `(label, data)`, or the two inputs are a
+`FramedXofCollision` (no `Function.Injective Xof` assumed). -/
 theorem framed_xof_binding_or_collision {D : Type} (Xof : List Nat → D)
     (l₁ d₁ l₂ d₂ : List Nat)
     (h : Xof (encodeFramed l₁ d₁) = Xof (encodeFramed l₂ d₂)) :
-    (l₁ = l₂ ∧ d₁ = d₂) ∨ Nonempty (FramedXofCollision Xof) := by
+    (l₁ = l₂ ∧ d₁ = d₂) ∨ Nonempty (FramedXofCollision Xof [(l₁, d₁), (l₂, d₂)]) := by
   by_cases hpair : (l₁, d₁) = (l₂, d₂)
   · exact Or.inl ⟨(Prod.mk.inj hpair).1, (Prod.mk.inj hpair).2⟩
-  · exact Or.inr ⟨⟨l₁, d₁, l₂, d₂, hpair, h⟩⟩
+  · exact Or.inr ⟨⟨l₁, d₁, l₂, d₂, by simp, by simp, hpair, h⟩⟩
 
 /-- **Negative control (`unframed_concat_allows_boundary_ambiguity`)**:
 without length-prefixed framing, distinct `(label, data)` pairs collide before even entering the sponge,
