@@ -1,7 +1,61 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Literal enumeration independent of the factored SBF formulas.
 //! Both kernels operate on caller-supplied challenges, with no custody.
-use super::*;
+use dreggference_sdk::pool_tab::build_zk_tx_v1;
 use dsig_solana_wire::field::{fill_eq_table_f, Ext5 as F, SlabExt};
+use litesvm::LiteSVM;
+use solana_address::Address;
+use solana_instruction::Instruction;
+use solana_keypair::Keypair;
+use solana_signer::Signer;
+
+#[derive(Default, Debug)]
+struct Price {
+    packets: usize,
+    bytes: usize,
+    max_bytes: usize,
+    cu: u64,
+    peak: u64,
+}
+fn send(vm: &mut LiteSVM, payer: &Keypair, ixs: &[Instruction], cost: &mut Price) -> u64 {
+    vm.expire_blockhash();
+    let tx = build_zk_tx_v1(
+        ixs,
+        &payer.pubkey(),
+        &[payer],
+        vm.latest_blockhash(),
+        Some(1_400_000),
+    )
+    .unwrap();
+    let bytes = tx.message.serialize().len() + tx.signatures.len() * 64;
+    assert!(bytes <= 4096);
+    let meta = vm
+        .send_transaction(tx)
+        .unwrap_or_else(|e| panic!("packet {} {:?} {:?}", cost.packets, e.err, e.meta.logs));
+    let cu = meta.compute_units_consumed;
+    cost.packets += 1;
+    cost.bytes += bytes;
+    cost.max_bytes = cost.max_bytes.max(bytes);
+    cost.cu += cu;
+    cost.peak = cost.peak.max(cu);
+    cu
+}
+fn reject(vm: &mut LiteSVM, payer: &Keypair, ix: Instruction) {
+    vm.expire_blockhash();
+    let tx = build_zk_tx_v1(
+        &[ix],
+        &payer.pubkey(),
+        &[payer],
+        vm.latest_blockhash(),
+        Some(1_400_000),
+    )
+    .unwrap();
+    let e = vm.send_transaction(tx).expect_err("unexpected success");
+    assert!(
+        e.meta.compute_units_consumed < 1_400_000,
+        "budget exhaustion"
+    );
+}
 
 fn address(aligned: bool, p: usize, state: usize, j: usize) -> Option<usize> {
     let base = 128 * if p < 43 { p } else { p - 32 };

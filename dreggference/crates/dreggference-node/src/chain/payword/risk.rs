@@ -4,7 +4,7 @@
 //! This assumes trusted local storage, a non-rollback filesystem and one
 //! configured book per payer. No claim of cross-device synchronization.
 use super::*;
-use dreggference_sdk::pool_tab::row::market::{Attempt, RiskAccount};
+use dreggference_sdk::pool_tab::risk::{Attempt, RiskAccount};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufReader, BufWriter};
 

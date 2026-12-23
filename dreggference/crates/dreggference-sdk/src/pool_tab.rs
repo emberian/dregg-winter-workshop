@@ -805,4 +805,5 @@ pub fn ix_zk_close_vk(verifier: &Address, writer: &Address, vk: &Address) -> Ins
 pub mod row;
 
 pub mod payword;
+pub mod risk;
 pub mod compact;

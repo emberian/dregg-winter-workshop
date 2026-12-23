@@ -1,13 +1,14 @@
-//! Loopback-only signed settlement capture on a freshly launched Agave.
+//! Loopback-only signed settlement capture on a freshly launched Agave. The
+//! orders are of a SolanaSquared vault that the genesis has open and empty.
 //! NDJSON messages connect to an independent origin controller. --fixture
 //! replaces that controller with unfunded terms for validator-only checks.
 use base64::{engine::general_purpose::STANDARD, Engine};
 use checkpoint_relay::{bank, delta::pda};
 use dreggference_wire::interchain::CrossChainCoReceiptTerms as Terms;
 use dsig_solana_wire::{
+    bridge_vault::{DEPOSIT_SEED, VAULT_LEN, VAULT_SEED},
     keccak::{HostKeccak256 as H, Keccak256Oracle},
-    row_order::{self as order, Order, Outcome},
-    row_vault as vault,
+    vault_order::{self as order, Order, Outcome},
 };
 use ed25519_dalek::SigningKey;
 use serde_json::{json, Value};
@@ -48,6 +49,10 @@ fn hash(s: &[u8]) -> Key {
 fn buffer_key() -> Key {
     hash(b"local upgrade buffer")
 }
+/// The vault in the validator's genesis: open, with no deposit yet.
+fn vault_key() -> Result<Key> {
+    Ok(pda(bank::program(), &[VAULT_SEED, &[0; 64]])?)
+}
 fn require(ok: bool, msg: &'static str) -> Result<()> {
     if !ok {
         return Err(msg.into());
@@ -79,34 +84,29 @@ fn exchange(data: Value) -> Result<Value> {
 struct Invoice {
     payer: Key,
     genesis: Key,
+    vault: Key,
     scope: Key,
     pin: Key,
-    leaf: Key,
-    wire: Vec<u8>,
+    wire: [u8; order::INVOICE],
 }
 impl Invoice {
-    fn new(payer: Key, genesis: Key, pool: Key) -> Self {
-        let scope = vault::scope(&H, &bank::program(), &genesis, &pool);
-        let owner = hash(b"owner");
-        let salt: [u8; 24] = hash(b"salt")[..24].try_into().unwrap();
-        let leaf = vault::deposit_leaf(&H, AMOUNT, &owner, &salt);
-        let wire = [
-            b"DRGINV02\x01".as_slice(),
-            &scope,
-            &AMOUNT.to_le_bytes(),
-            &owner,
-            &salt,
-            &leaf,
-            &hash(b"capsule"),
-        ]
-        .concat();
+    fn new(payer: Key, genesis: Key, vault: Key) -> Self {
+        let scope = order::scope(&H, &bank::program(), &genesis, &vault);
+        let mut to = [0; 50];
+        to[..32].copy_from_slice(&hash(b"account"));
+        let invoice = order::Invoice {
+            scope,
+            amount: AMOUNT,
+            to,
+            back: hash(b"holder"),
+        };
         Self {
             payer,
             genesis,
+            vault,
             scope,
-            pin: H.keccak256(&wire),
-            leaf,
-            wire,
+            pin: invoice.pin(&H),
+            wire: invoice.encode(),
         }
     }
 
@@ -134,7 +134,7 @@ impl Invoice {
                     min_buy_amount: AMOUNT.into(),
                     receive_precommit: self.pin,
                     owner_root: hash(b"test maker"),
-                    target_proceeds_cm: self.leaf,
+                    target_proceeds_cm: self.pin,
                     expiry_timestamp: expiry,
                     drglink_bus_commit48: bus,
                     nonce: hash(name.as_bytes()),
@@ -145,7 +145,7 @@ impl Invoice {
         } else {
             let reply = exchange(
                 json!({"op":"prepare","name":name,"scope":hex::encode(self.scope),
-                "pin":hex::encode(self.pin),"leaf":hex::encode(self.leaf),"amount":AMOUNT,
+                "pin":hex::encode(self.pin),"amount":AMOUNT,
                 "expiry":expiry,"program":hex::encode(program),"genesis":hex::encode(self.genesis),
                 "payer":hex::encode(self.payer)}),
             )?;
@@ -157,7 +157,7 @@ impl Invoice {
             "wrong payment terms",
         )?;
         order
-            .deposit(&H, &self.genesis, 1, &self.wire)
+            .deposit(&H, &self.wire)
             .ok_or("wrong invoice")?;
         let marker = pda(program, &[order::MAGIC, &order.intent_id])?;
         let pin = H.keccak256_slices(&[&program, &self.genesis, &marker]);
@@ -170,14 +170,13 @@ impl Invoice {
         }
         let mut data = vec![if fill { order::FILL } else { order::EXPIRE }];
         data.extend(self.genesis);
-        data.push(1);
         data.extend(terms);
         if fill {
             data.extend(&self.wire);
             data.extend(payee);
         }
         accounts.extend([SYSTEM, marker]);
-        let policy = json!({"terms":hex::encode(terms),"pin":hex::encode(pin),"tier":1,
+        let policy = json!({"terms":hex::encode(terms),"pin":hex::encode(pin),"vault":hex::encode(self.vault),
             "genesis":hex::encode(self.genesis),"payer":hex::encode(self.payer),
             "payee":hex::encode(payee)});
         Ok((policy, marker, Call(program, accounts, data)))
@@ -223,14 +222,14 @@ fn exercise(
     let genesis = dec(rpc("getGenesisHash", json!([]))?
         .as_str()
         .ok_or("genesis")?)?;
-    let pool = pda(program, &[vault::POOL, &genesis, &[1]])?;
-    let record = pda(program, &[vault::RECORD, &pool, &[0; 8]])?;
-    let invoice = Invoice::new(payer, genesis, pool);
+    let vault = vault_key()?;
+    let record = pda(program, &[DEPOSIT_SEED, &vault, &[0; 8]])?;
+    let invoice = Invoice::new(payer, genesis, vault);
     let ranks = rpc("getVatActiveSetRankMap", json!([0]))?;
     write_json(&dir.join("ranks.json"), &ranks["value"])?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let (mut fill, marker, call) =
-        invoice.request("fill", now + 600, fixture, vec![payer, pool, record])?;
+        invoice.request("fill", now + 600, fixture, vec![payer, vault, record])?;
     let programs = [SYSTEM, program];
     submit(
         sk,
@@ -241,12 +240,12 @@ fn exercise(
     )?;
     let rollback = submit(
         sk,
-        &[pool, record, marker],
+        &[vault, record, marker],
         &programs,
         &[&call, &transfer(payer, marker, u64::MAX)],
         true,
     )?;
-    let paid = submit(sk, &[pool, record, marker], &programs, &[&call], false)?;
+    let paid = submit(sk, &[vault, record, marker], &programs, &[&call], false)?;
     sleep(Duration::from_millis(1300));
     let credit = |markers: &[Key], bind_code: bool| -> Result<u64> {
         let mut accounts = markers.to_vec();
@@ -263,9 +262,15 @@ fn exercise(
         )
     };
     let touched = credit(&[marker], code)?;
-    let (mut expire, m1, first) = invoice.request("expire", now - 60, fixture, vec![payer])?;
-    let (mut second, m2, next) = invoice.request("second", now - 60, fixture, vec![payer])?;
-    let mut slot = submit(sk, &[m1, m2], &programs, &[&first, &next], false)?;
+    let (mut expire, m1, first) = invoice.request("expire", now - 60, fixture, vec![payer, vault])?;
+    let (mut second, m2, next) = invoice.request("second", now - 60, fixture, vec![payer, vault])?;
+    let mut slot = submit(
+        sk,
+        &[m1, m2],
+        &[SYSTEM, program, vault],
+        &[&first, &next],
+        false,
+    )?;
     if code {
         slot = credit(&[m1, m2], true)?;
         expire["reobserved"] = json!(true);

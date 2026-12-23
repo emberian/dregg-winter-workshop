@@ -1,10 +1,15 @@
-//! The same authorization path is used before funding the local Osaka
-//! wrapper and before accepting a signed JSP2 fill.
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The payer's book from approval to the order's end, reopened by a new
+//! process at each step.
 use super::routes;
 use dreggference_sdk::{
     capability_directory::ApprovedRoute,
+    dreggfi_router::ChainDomain,
     named_recipient::ApprovedInvoice,
-    payment_intent::{AuthorizedPayment, Error, PaymentBook, PaymentLimits},
+    payment_intent::{
+        AuthorizedPayment, BankRead, Error, EscrowRead, PaymentBook, PaymentLimits, ReverseAction,
+    },
+    vault_order::{Outcome, OrderVault, EXPIRED, FILLED},
 };
 use dreggference_wire::interchain::{CrossChainCoReceiptTerms as Terms, EscrowLifecycle};
 use panzk_zkvm::{
@@ -69,7 +74,7 @@ pub fn approve(
     terms: &Terms,
     now: u64,
 ) -> AuthorizedPayment {
-    let id = invoice.commitment();
+    let id = invoice.id();
     let book = dir.open();
     assert!(book.lookup(id).unwrap().is_none());
     let try_order = |t: Terms| book.authorize(invoice, route, limits, &t, now);
@@ -141,10 +146,15 @@ pub fn approve(
     assert_eq!(payment.recipient_pin(), invoice.pin());
     assert_eq!(payment.fee(), route.fee());
     assert_eq!(payment.terminal(), None);
-    assert!(book.can_fund(&payment, &[], now).is_err());
-    assert!(!book
-        .can_fund(&payment, &[0; 320], terms.expiry_timestamp)
-        .unwrap());
+    let empty = read_word(limits, terms, 0);
+    assert!(book.can_fund(&payment, empty, now).unwrap());
+    assert!(!book.can_fund(&payment, empty, terms.expiry_timestamp).unwrap());
+    let mut other = empty;
+    other.intent[0] ^= 1;
+    assert!(matches!(
+        book.can_fund(&payment, other, now),
+        Err(Error::WrongOrigin)
+    ));
     cold_read(dir, &payment);
     let reopened = dir.open();
     assert_eq!(
@@ -182,7 +192,7 @@ fn cold_read(dir: &Wallet, payment: &AuthorizedPayment) {
         .env("DRG_TEST_PAYMENT_BOOK", &dir.root)
         .env(
             "DRG_TEST_PAYMENT_ID",
-            Address::new_from_array(payment.terms().target_proceeds_cm).to_string(),
+            Address::new_from_array(payment.invoice()).to_string(),
         )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -231,235 +241,205 @@ fn reopen_authorized_payment() {
     );
 }
 
-pub fn check_funded(dir: &Wallet, payment: &AuthorizedPayment, funded: &[u8], pin: [u8; 32]) {
-    let book = dir.open();
-    let t = payment.terms();
-    assert_eq!(
-        book.lookup(t.target_proceeds_cm).unwrap().as_ref(),
-        Some(payment)
-    );
-    let mut changed_pin = pin;
-    changed_pin[31] ^= 1;
-    for bad in [changed_pin, [0; 32]] {
-        assert!(matches!(
-            book.observe_escrow(t.target_proceeds_cm, funded, 0, bad),
-            Err(Error::WrongEscrow)
-        ));
+/// The escrow's word for the order, as its node returns it.
+pub fn read_word(limits: &PaymentLimits, terms: &Terms, n: u8) -> EscrowRead {
+    let mut word = [0; 32];
+    word[31] = n;
+    EscrowRead {
+        origin: limits.origin,
+        intent: terms.intent_id(),
+        word,
     }
-    for i in [12, 32, 95, 127, 128, 160, 192, 224, 271, 272, 318, 319] {
-        let mut changed = funded.to_vec();
-        changed[i] ^= 1;
-        assert!(matches!(
-            book.observe_escrow(t.target_proceeds_cm, &changed, 0, pin),
-            Err(Error::WrongEscrow)
-        ));
-    }
-    let view = book
-        .observe_escrow(t.target_proceeds_cm, funded, 0, pin)
-        .unwrap();
-    assert_eq!(view.escrows[&t.intent_id()], (*t, EscrowLifecycle::Open));
-    let reopened = dir.open();
-    let now = t.expiry_timestamp - 1;
-    assert!(!reopened.can_fund(payment, funded, now).unwrap());
-    assert!(!reopened.can_fund(payment, &[0; 320], now).unwrap());
-    cold_read(dir, payment);
 }
 
-pub fn check_refund_request(
-    dir: &Wallet,
-    payment: &AuthorizedPayment,
-    requested: &[u8],
-    deadline: u64,
-    pin: [u8; 32],
-) {
-    let book = dir.open();
+/// A funded payment to its end. Every step is of a wallet opened anew.
+fn follow(dir: &Wallet, vault: OrderVault, limits: &PaymentLimits, payment: &AuthorizedPayment, filled: bool) {
     let t = payment.terms();
-    let id = t.target_proceeds_cm;
-    assert!(book.observe_escrow(id, requested, 0, pin).is_err());
-    let view = book.observe_escrow(id, requested, deadline, pin).unwrap();
-    assert_eq!(
-        view.escrows[&t.intent_id()].1,
-        EscrowLifecycle::RefundRequested {
-            requested_at: deadline - view.finality_grace_period,
-            challenge_deadline: deadline,
-        }
-    );
-    let registry = MembraneRegistry::new();
-    let mut lair = observer::observer(10);
-    let watch = lair
-        .watch_escrow(
-            &view,
-            t.intent_id(),
-            &registry,
-            [9; 50],
-            vec![],
-            10,
-            30,
-            [1; 4],
-        )
-        .unwrap();
-    assert!(lair
-        .poll_escrow(watch, &view, &registry, 11, [2; 4])
-        .unwrap()
-        .is_none());
-    cold_read(dir, payment);
-}
-
-pub fn check_uncollected(
-    dir: &Wallet,
-    payment: &AuthorizedPayment,
-    uncollected: &[u8],
-    pin: [u8; 32],
-) {
-    let book = dir.open();
-    let id = payment.terms().target_proceeds_cm;
+    let id = payment.invoice();
+    let expiry = t.expiry_timestamp;
+    let word = |n| read_word(limits, t, n);
+    let at = |timestamp, record| BankRead { timestamp, record };
+    let resume = |e, b| dir.open().resume_reverse(id, vault, e, b);
+    let outcome = Outcome {
+        intent_id: t.intent_id(),
+        kind: if filled { FILLED } else { EXPIRED },
+        timestamp: expiry + u64::from(!filled),
+        payer: [3; 32],
+        payee: if filled { [4; 20] } else { [0; 20] },
+    };
+    // Nothing funded yet, words that no order has, another escrow, another vault.
+    assert!(matches!(resume(word(0), at(1, None)), Err(Error::WrongEscrow)));
+    assert!(matches!(resume(word(3), at(1, None)), Err(Error::WrongEscrow)));
+    let mut other = *limits;
+    let ChainDomain::Evm { vault_address, .. } = &mut other.origin else { unreachable!() };
+    vault_address[0] ^= 1;
+    assert!(matches!(resume(read_word(&other, t, 1), at(1, None)), Err(Error::WrongOrigin)));
+    let elsewhere = OrderVault { genesis: [8; 32], ..vault };
     assert!(matches!(
-        book.observe_escrow(id, uncollected, 0, pin),
-        Err(Error::AwaitingCollection)
+        dir.open().resume_reverse(id, elsewhere, word(1), at(1, None)),
+        Err(Error::WrongInvoice)
     ));
+
+    let (same, action) = resume(word(1), at(expiry, None)).unwrap();
+    assert_eq!(&same, payment);
+    let invoice = *dir.open().restore_invoice(vault, payment).unwrap().invoice();
+    assert_eq!(action, ReverseAction::AwaitFill { invoice });
+    // A later stale zero read must not have it funded again.
+    assert!(!dir.open().can_fund(payment, word(0), expiry - 1).unwrap());
+    assert_eq!(resume(word(1), at(expiry + 1, None)).unwrap().1, ReverseAction::Expire);
+
+    // Records that this order cannot have.
+    for bad in [
+        Outcome { intent_id: [1; 32], ..outcome },
+        Outcome { kind: 3, ..outcome },
+        Outcome { payer: [0; 32], ..outcome },
+        Outcome { timestamp: expiry + u64::from(filled), ..outcome },
+        Outcome { payee: if filled { [0; 20] } else { [4; 20] }, ..outcome },
+    ] {
+        for n in [1, 2] {
+            assert!(matches!(resume(word(n), at(expiry, Some(bad))), Err(Error::WrongRecord)));
+        }
+    }
+    // The record is there and the escrow has not heard of it.
+    let ReverseAction::Settle { escrow, calldata } = resume(word(1), at(expiry + 9, Some(outcome))).unwrap().1 else {
+        panic!("a record settles")
+    };
+    let ChainDomain::Evm { vault_address, .. } = limits.origin else { unreachable!() };
+    assert_eq!(escrow, vault_address);
+    assert_eq!(calldata[18..394], t.encode());
+    assert_eq!(calldata[413..445], vault.program.to_bytes());
+    assert_eq!(calldata[445..477], vault.genesis);
+    assert_eq!(calldata[477..509], vault.outcome(t).to_bytes());
+    assert_eq!(calldata[509..], outcome.encode());
+    // The escrow closed, by a record this read did not have; and by the one it had.
+    assert_eq!(resume(word(2), at(expiry + 9, None)).unwrap().1, ReverseAction::ReadRecord);
     cold_read(dir, payment);
+    let (ended, action) = resume(word(2), at(expiry + 9, Some(outcome))).unwrap();
+    let (want, status) = if filled {
+        (ReverseAction::Paid, EscrowLifecycle::SettledToSolver)
+    } else {
+        (ReverseAction::Refunded, EscrowLifecycle::RefundedToMaker)
+    };
+    assert_eq!((action, ended.terminal()), (want, Some(status)));
+    cold_read(dir, &ended);
+    watch(dir, limits, &ended, &outcome, filled);
+    // It stays so: with no record read, against an older word, against the other ending.
+    assert_eq!(resume(word(2), at(1, None)).unwrap().0, ended);
+    for n in [0, 1] {
+        assert!(matches!(resume(word(n), at(1, None)), Err(Error::Conflict)));
+    }
+    let turned = Outcome {
+        kind: if filled { EXPIRED } else { FILLED },
+        timestamp: expiry + u64::from(filled),
+        payee: if filled { [0; 20] } else { [4; 20] },
+        ..outcome
+    };
+    assert!(matches!(resume(word(2), at(1, Some(turned))), Err(Error::Conflict)));
+    assert!(!dir.open().can_fund(&ended, word(0), expiry - 1).unwrap());
 }
 
-pub fn observe(
-    dir: &Wallet,
-    payment: &AuthorizedPayment,
-    decided: &[u8],
-    final_pin: [u8; 32],
-    paid: bool,
-) {
-    let book = dir.open();
+/// A Lair that watches the escrow hears of its end once.
+fn watch(dir: &Wallet, limits: &PaymentLimits, payment: &AuthorizedPayment, outcome: &Outcome, filled: bool) {
     let t = payment.terms();
-    let id = t.target_proceeds_cm;
     let registry = MembraneRegistry::new();
     let mut lair = observer::observer(10);
-    let result = book.observe_escrow(id, decided, 0, final_pin).unwrap();
-    // Replay the watch from its pending state without feeding a stale
-    // open escrow into the wallet that already recorded the result.
+    let result = dir
+        .open()
+        .observe_escrow(payment.invoice(), read_word(limits, t, 2), Some(outcome))
+        .unwrap();
     let mut open = result.clone();
-    open.escrows
-        .insert(t.intent_id(), (*t, EscrowLifecycle::Open));
+    open.escrows.insert(t.intent_id(), (*t, EscrowLifecycle::Open));
     let watch = lair
-        .watch_escrow(
-            &open,
-            t.intent_id(),
-            &registry,
-            [9; 50],
-            vec![],
-            10,
-            30,
-            [1; 4],
-        )
+        .watch_escrow(&open, t.intent_id(), &registry, [9; 50], vec![], 10, 30, [1; 4])
         .unwrap();
-    assert!(lair
-        .poll_escrow(watch, &open, &registry, 11, [2; 4])
-        .unwrap()
-        .is_none());
-    let value = lair
-        .poll_escrow(watch, &result, &registry, 12, [3; 4])
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        value.scalar_value,
-        if paid {
-            SETTLED_TO_SOLVER
-        } else {
-            REFUNDED_TO_MAKER
-        }
-    );
+    assert!(lair.poll_escrow(watch, &open, &registry, 11, [2; 4]).unwrap().is_none());
+    let value = lair.poll_escrow(watch, &result, &registry, 12, [3; 4]).unwrap().unwrap();
+    assert_eq!(value.scalar_value, if filled { SETTLED_TO_SOLVER } else { REFUNDED_TO_MAKER });
     assert_eq!(value.resolved_port.schema, SCHEMA_ESCROW_OUTCOME_V1);
-    assert!(lair
-        .poll_escrow(watch, &result, &registry, 13, [4; 4])
-        .is_err());
-    let reopened = dir.open();
-    let recovered = reopened.lookup(id).unwrap().unwrap();
-    assert_eq!(
-        recovered.terminal(),
-        Some(if paid {
-            EscrowLifecycle::SettledToSolver
-        } else {
-            EscrowLifecycle::RefundedToMaker
-        })
-    );
-    cold_read(dir, &recovered);
-    assert!(reopened.observe_escrow(id, decided, 0, final_pin).is_ok());
-    let mut funded = decided.to_vec();
-    funded[319] = 1;
-    assert!(matches!(
-        reopened.observe_escrow(id, &funded, 0, [1; 32]),
-        Err(Error::Conflict)
-    ));
-    let mut other = decided.to_vec();
-    other[319] ^= 1;
-    assert!(matches!(
-        reopened.observe_escrow(id, &other, 0, final_pin),
-        Err(Error::Conflict)
-    ));
+    assert!(lair.poll_escrow(watch, &result, &registry, 13, [4; 4]).is_err());
 }
 
-/// Run without Chrome or an SBF image. Two distinct delegated solvers race
-/// for a single named invoice from independently opened wallet instances.
-#[test]
-fn one_approval_under_competing_solvers() {
-    use dreggference_sdk::{
-        dreggfi_router::ChainDomain,
-        pool_tab::row::{RowVault, Schedule},
-    };
-    use std::{fs, sync::Barrier, thread};
+/// An order for `invoice` under `limits`, which any solver may fill.
+pub fn terms(vault: OrderVault, invoice: &ApprovedInvoice, limits: &PaymentLimits) -> Terms {
+    let mut owner_root = [0; 32];
+    owner_root[12..].copy_from_slice(&limits.maker);
+    Terms {
+        origin_chain_scope: limits.origin.pool_scope(),
+        target_chain_scope: vault.scope(),
+        origin_nullifier: [1; 32],
+        sell_asset: limits.asset,
+        sell_amount: limits.principal + u128::from(limits.max_fee),
+        buy_asset: invoice.asset(),
+        min_buy_amount: invoice.amount().into(),
+        receive_precommit: invoice.invoice_pin(),
+        owner_root,
+        target_proceeds_cm: invoice.invoice_pin(),
+        expiry_timestamp: 100,
+        drglink_bus_commit48: [10; 48],
+        nonce: [11; 32],
+    }
+}
 
-    let vault = RowVault {
-        verifier: Address::new_unique(),
-        genesis: [4; 32],
-        schedule: Schedule::Everyday80,
-    };
-    let invoice = super::named_fixture::example(vault, 41);
-    let id = invoice.commitment();
-    let limits = PaymentLimits {
+pub fn limits() -> PaymentLimits {
+    PaymentLimits {
         origin: ChainDomain::Evm {
             chain_id: 31337,
             vault_address: [5; 20],
             pool_id: [6; 32],
         },
         maker: [7; 20],
-        wrapper: [8; 20],
         spine: [9; 32],
-        grace: 10,
         asset: [0; 32],
         principal: 42,
         max_fee: 1,
         valid_from: 1,
         valid_until: 200,
-    };
-    let mut owner_root = [0; 32];
-    owner_root[12..].copy_from_slice(&limits.maker);
-    let offer = Terms {
-        origin_chain_scope: limits.origin.pool_scope(),
-        target_chain_scope: vault.scope(),
-        origin_nullifier: [1; 32],
-        sell_asset: limits.asset,
-        sell_amount: 43,
-        buy_asset: invoice.asset(),
-        min_buy_amount: invoice.amount().into(),
-        receive_precommit: invoice.invoice_pin(),
-        owner_root,
-        target_proceeds_cm: id,
-        expiry_timestamp: 100,
-        drglink_bus_commit48: [10; 48],
-        nonce: [11; 32],
-    };
+    }
+}
+
+fn wallet() -> Wallet {
+    let path = std::env::temp_dir().join(format!(
+        "dww-approval-{}-{}",
+        std::process::id(),
+        Address::new_from_array(dreggference_sdk::dreggfi_router::draw_os_bytes().unwrap())
+    ));
+    fs::create_dir(&path).unwrap();
+    Wallet::new(path, dreggference_sdk::dreggfi_router::draw_os_bytes().unwrap())
+}
+
+#[test]
+fn an_order_is_paid_or_refunded_by_its_record() {
+    let vault = super::vault();
+    let invoice = super::named_fixture::example(vault, 41);
+    let limits = limits();
+    let terms = terms(vault, &invoice, &limits);
+    for filled in [true, false] {
+        let dir = wallet();
+        routes::with_route(&terms, 1, 4, [21; 20], |route| {
+            let payment = approve(&dir, &invoice, route, &limits, &terms, 4);
+            follow(&dir, vault, &limits, &payment, filled);
+        });
+        fs::remove_dir_all(&dir.root).unwrap();
+    }
+}
+
+/// Two distinct delegated solvers race
+/// for a single named invoice from independently opened wallet instances.
+#[test]
+fn one_approval_under_competing_solvers() {
+    use std::{sync::Barrier, thread};
+
+    let vault = super::vault();
+    let invoice = super::named_fixture::example(vault, 41);
+    let id = invoice.id();
+    let limits = limits();
+    let offer = terms(vault, &invoice, &limits);
     let other = Terms {
         nonce: [12; 32],
         ..offer
     };
-    let path = std::env::temp_dir().join(format!(
-        "dww-approval-{}-{}",
-        std::process::id(),
-        Address::new_unique()
-    ));
-    fs::create_dir(&path).unwrap();
-    let storage = Wallet::new(
-        path.clone(),
-        dreggference_sdk::dreggfi_router::draw_os_bytes().unwrap(),
-    );
+    let storage = wallet();
+    let path = storage.root.clone();
     routes::with_route(&offer, 1, 4, [21; 20], |first| {
         routes::with_backup_route(&other, 1, 4, [22; 20], |second| {
             let wait = Barrier::new(2);
@@ -479,17 +459,19 @@ fn one_approval_under_competing_solvers() {
             };
             cold_read(&storage, &winner);
             let wallet = storage.open();
-            assert!(wallet.can_fund(&winner, &[0; 320], 4).unwrap());
+            assert!(wallet
+                .can_fund(&winner, read_word(&limits, winner.terms(), 0), 4)
+                .unwrap());
             assert_eq!(
                 wallet
                     .restore_invoice(vault, &winner)
                     .unwrap()
-                    .row_invoice(),
-                invoice.row_invoice()
+                    .invoice(),
+                invoice.invoice()
             );
             assert!(wallet
                 .restore_invoice(
-                    RowVault {
+                    OrderVault {
                         genesis: [8; 32],
                         ..vault
                     },

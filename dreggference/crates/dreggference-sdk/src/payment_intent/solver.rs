@@ -4,19 +4,16 @@
 //! may endorse and fill exactly the same funded order on its own account.
 //! The public program continues to accept open fills.
 //!
-//! The solver must authenticate both ledgers, including the pinned adapter
-//! deployment, checkpoint authority and origin finality. Re-read both on
-//! retry. Racing another fill or append can still cost a signature fee.
+//! The solver must authenticate both ledgers, including the escrow's code,
+//! the gate it asks about Solana's records, and origin finality. Re-read both
+//! on retry. Racing another fill or deposit can still cost a signature fee.
 
 use super::{
-    adapter_pin, escrow_status, ApprovedRoute, ChainDomain, Error, EscrowLifecycle,
-    ReverseObservation, RowVault,
+    escrow_address, ApprovedRoute, ChainDomain, Error, EscrowRead, EscrowWord, OrderVault, Outcome,
+    INVOICE,
 };
 use crate::pool_tab::build_zk_tx_v1;
-use dsig_solana_wire::{
-    row_order::Outcome,
-    row_vault::{CAPSULE_LEN, POOL_LEN},
-};
+use dsig_solana_wire::bridge_vault::DEPOSIT_LEN;
 use solana_address::Address;
 use solana_instruction::Instruction;
 use solana_message::Hash;
@@ -27,8 +24,8 @@ use solana_transaction::versioned::VersionedTransaction;
 /// The SOL limit covers deposit, new account rent and transaction fee.
 #[derive(Clone, Copy)]
 pub struct SolverPolicy {
+    /// The chain, and the escrow on it as the vault address.
     pub origin: ChainDomain,
-    pub wrapper: [u8; 20],
     pub payout: [u8; 20],
     pub principal_wei: u128,
     pub fee_wei: u64,
@@ -36,14 +33,14 @@ pub struct SolverPolicy {
     pub max_debit_lamports: u64,
 }
 
-/// Confirm the outcome account is absent and read the append index,
-/// balance and single-signature fee from the same bank. Index zero means
-/// a new pool, whose rent is charged to the first solver.
+/// Confirm the order has no record and read the number of the vault's next
+/// deposit ([`OrderVault::next_deposit`]), the balance and the fee of one
+/// signature from the same bank.
 #[derive(Clone, Copy)]
 pub struct Liquidity {
     pub payer: Address,
     pub balance: u64,
-    pub first: u64,
+    pub deposit: u64,
     pub outcome_exists: bool,
     pub timestamp: u64,
     pub fee: u64,
@@ -54,24 +51,13 @@ pub struct AdmittedFill {
     debit: u64,
 }
 
-/// Total debit for a successful single-signature order. Quote against
-/// the cold pool before funding. Admission recomputes from the live bank.
-pub fn fill_debit(
-    gross: u64,
-    first: u64,
-    fee: u64,
-    rent: impl Fn(usize) -> u64,
-) -> Result<u64, Error> {
-    [
-        gross,
-        rent(Outcome::LEN),
-        rent(CAPSULE_LEN),
-        if first == 0 { rent(POOL_LEN) } else { 0 },
-        fee,
-    ]
-    .into_iter()
-    .try_fold(0u64, u64::checked_add)
-    .ok_or(Error::OverBudget)
+/// Total debit for a successful single-signature order. The rent of the
+/// deposit's record comes back when a batch has taken the deposit in.
+pub fn fill_debit(gross: u64, fee: u64, rent: impl Fn(usize) -> u64) -> Result<u64, Error> {
+    [gross, rent(Outcome::LEN), rent(DEPOSIT_LEN), fee]
+        .into_iter()
+        .try_fold(0u64, u64::checked_add)
+        .ok_or(Error::OverBudget)
 }
 
 impl SolverPolicy {
@@ -81,18 +67,15 @@ impl SolverPolicy {
     pub fn admit(
         &self,
         route: &ApprovedRoute<'_>,
-        vault: RowVault,
-        invoice: &[u8],
-        funding: ReverseObservation<'_>,
+        vault: OrderVault,
+        invoice: &[u8; INVOICE],
+        funding: EscrowRead,
         bank: Liquidity,
         rent: impl Fn(usize) -> u64,
     ) -> Result<AdmittedFill, Error> {
         let t = route.terms();
-        if !matches!(self.origin, ChainDomain::Evm { .. })
+        if escrow_address(&self.origin).is_none()
             || self.origin != funding.origin
-            || self.wrapper != funding.adapter
-            || self.origin.pool_scope() != t.origin_chain_scope
-            || self.wrapper == [0; 20]
             || t.owner_root[..12] != [0; 12]
         {
             return Err(Error::WrongOrigin);
@@ -107,26 +90,19 @@ impl SolverPolicy {
         {
             return Err(Error::OverBudget);
         }
-        if funding.timestamp > t.expiry_timestamp || bank.timestamp > t.expiry_timestamp {
+        if bank.timestamp > t.expiry_timestamp {
             return Err(Error::OutsideWindow);
         }
-        // Only Open is admissible, so a nonzero refund deadline is
-        // rejected outright and the challenge grace period is immaterial.
-        if funding.intent != t.intent_id()
-            || funding.deadline != 0
-            || funding.pin == [0; 32]
-            || funding.pin != adapter_pin(vault, t)
-            || escrow_status(t, self.wrapper, 0, funding.escrow, 0)? != EscrowLifecycle::Open
-        {
+        if funding.of(t)? != EscrowWord::Funded {
             return Err(Error::WrongEscrow);
         }
-        if bank.outcome_exists || bank.first >= 1 << 32 {
+        if bank.outcome_exists {
             return Err(Error::Conflict);
         }
         let instruction = vault
-            .fill_order(bank.payer, bank.first, t, invoice, self.payout)
+            .fill_order(bank.payer, bank.deposit, t, invoice, self.payout)
             .ok_or(Error::WrongInvoice)?;
-        let debit = fill_debit(self.deposit_lamports, bank.first, bank.fee, rent)?;
+        let debit = fill_debit(self.deposit_lamports, bank.fee, rent)?;
         if debit > self.max_debit_lamports || debit > bank.balance {
             return Err(Error::OverBudget);
         }

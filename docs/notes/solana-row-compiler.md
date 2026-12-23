@@ -1,7 +1,7 @@
 # Cutting Solana verification work without changing the proof
 
 15 December 2026. All signed figures are local LiteSVM executions. The
-[accepted native transfer](solana-rows.md) and [Token-2022 controls](solana-workloads.md)
+accepted native transfer and [Token-2022 controls](solana-workloads.md)
 use the existing descriptors. The 43-port test below is arithmetic only.
 
 ## Same 77,072-byte Chrome proof
@@ -92,7 +92,7 @@ high-bit equality. No padding permutation is charged to the address map.
 
 Run `scripts/check-solana-uniform`. The [meter](../../dsig-v2/crates/dsig-solana-sbf/bench/uniform/src/lib.rs)
 has no accounts or spend instructions. It receives supplied field
-coordinates and compares to the [literal dense sum](../../dreggference/crates/dreggference-sdk/tests/support/uniform_meter.rs).
+coordinates and compares to the [literal dense sum](../../dreggference/crates/dreggference-sdk/tests/uniform_meter.rs).
 Both layouts passed six vectors, including boundary ports 42 and 43.
 Changing each expected output caused rejection. The meter prices one
 boundary calculation. Subtracting its cost directly from today's

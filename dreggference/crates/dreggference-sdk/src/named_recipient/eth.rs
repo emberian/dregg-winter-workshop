@@ -158,11 +158,11 @@ impl ApprovedEthOrder {
         bytes: &[u8],
         approved_pin: Hash,
     ) -> Result<Self, InvoiceError> {
-        let result = Self::decode(lane, ORDER_MAGIC, bytes, approved_pin, |raw| {
-            Terms::decode(&raw[220..]).unwrap().receive_precommit
-        })?;
+        let result = Self::decode(lane, ORDER_MAGIC, bytes, approved_pin)?;
         let (_, order, terms) = result.order();
-        if result.raw != order_bytes(&lane, &order, &terms) {
+        if result.raw != order_bytes(&lane, &order, &terms)
+            || terms.receive_precommit != result.descriptor.owner_root
+        {
             return Err(InvoiceError::InvalidSnapshot);
         }
         Ok(result)

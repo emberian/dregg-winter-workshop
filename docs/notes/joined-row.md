@@ -273,7 +273,7 @@ remaining preparation and actual settlement still need a joined receipt.
 
 ## What transfers to Solana
 
-Run `cargo test -p dreggference-sdk --test row_packets -- --nocapture`.
+Run `cargo test -p dreggference-sdk --test stage_packets -- --nocapture`.
 The SDK signs v1 packets with synthetic payloads of the exact seed 25 lengths.
 Move the short final chunk to the front by changing chunk lengths while preserving
 byte order. This fits init and five growth instructions beside the first write,

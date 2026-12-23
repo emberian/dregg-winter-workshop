@@ -197,11 +197,11 @@ fn project(
         "requested network or slot",
     )?;
     check(fixed::<32>(&anchor["program"])? == program(), "program")?;
-    let tier = u8::try_from(request["tier"].as_u64().ok_or("tier")?).map_err(|_| "tier")?;
+    let genesis = fixed(&anchor["genesis"])?;
     let record = opened.record(
-        fixed(&anchor["genesis"])?,
+        genesis,
         program(),
-        tier,
+        delta::vault_of(program(), genesis, request)?,
         &fixed::<376>(&request["terms"])?,
         fixed(&request["pin"])?,
     )?;

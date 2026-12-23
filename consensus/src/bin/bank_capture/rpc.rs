@@ -49,25 +49,30 @@ pub(super) fn launch(dir: &Path, payer: Key, upgrade: bool) -> Result<Validator>
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
+    let mut preload = |name: &str, key: Key, owner: Key, data: &[u8]| -> Result<()> {
+        let path = dir.join(name);
+        write_json(
+            &path,
+            &json!({"pubkey":enc(key),"account":{
+                "data":[STANDARD.encode(data),"base64"],"executable":false,
+                "lamports":10_000_000_000u64,"owner":enc(owner),"rentEpoch":0,"space":data.len()
+            }}),
+        )?;
+        cmd.arg("--account").arg(enc(key)).arg(path);
+        Ok(())
+    };
+    let mut vault = vec![0; VAULT_LEN];
+    vault[..8].copy_from_slice(VAULT_SEED);
+    preload("vault.json", vault_key()?, bank::program(), &vault)?;
     if upgrade {
         let mut data = vec![1, 0, 0, 0, 1];
         data.extend(payer);
         data.extend(fs::read("replacement.so")?);
-        let buffer = dir.join("buffer.json");
-        write_json(
-            &buffer,
-            &json!({"pubkey":enc(buffer_key()),"account":{
-                "data":[STANDARD.encode(&data),"base64"],"executable":false,
-                "lamports":10_000_000_000u64,"owner":enc(bank::loader()),"rentEpoch":0,"space":data.len()
-            }}),
-        )?;
+        preload("buffer.json", buffer_key(), bank::loader(), &data)?;
         cmd.arg("--upgradeable-program")
             .arg(enc(bank::program()))
             .arg("program.so")
-            .arg(enc(payer))
-            .arg("--account")
-            .arg(enc(buffer_key()))
-            .arg(buffer);
+            .arg(enc(payer));
     } else {
         cmd.arg("--bpf-program")
             .arg(enc(bank::program()))

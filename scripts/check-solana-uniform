@@ -7,4 +7,4 @@ sbf="$PWD/dsig-v2/crates/dsig-solana-sbf"
 out="$sbf/target/uniform-meter"
 (cd "$sbf/bench/uniform" && CARGO_TARGET_DIR="$sbf/target" cargo-build-sbf --arch v3 -j2 --sbf-out-dir "$out")
 export UNIFORM_METER_SO="$out/uniform_meter.so"
-cargo test --locked -j2 -p dreggference-sdk --test row_stage -- uniform_meter --include-ignored --test-threads=1 --nocapture
+cargo test --locked -j2 -p dreggference-sdk --test uniform_meter -- --include-ignored --test-threads=1 --nocapture

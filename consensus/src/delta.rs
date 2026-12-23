@@ -5,8 +5,7 @@
 use curve25519_dalek::edwards::CompressedEdwardsY;
 use dsig_solana_wire::{
     keccak::{HostKeccak256 as H, Keccak256Oracle},
-    row_order::{Order, Outcome, MAGIC},
-    row_vault::{scope, POOL},
+    vault_order::{scope, Order, Outcome, MAGIC},
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -300,22 +299,18 @@ impl Opened {
         self.change(key)?.new.as_ref()
     }
 
-    /// Project an independently funded route into ReverseOrigin.relay's record.
-    /// Use the deployed program's order and outcome codecs for the deadline,
-    /// intent, payment direction and payee checks.
+    /// The record of an independently funded order of `vault`, as the
+    /// escrow's `settle` takes it. Use the deployed program's order and outcome
+    /// codecs for the deadline, intent, payment direction and payee checks.
     pub fn record(
         &self,
         genesis: Key,
         program: Key,
-        tier: u8,
+        vault: Key,
         terms: &[u8],
         pin: Key,
     ) -> Check<[u8; 197]> {
-        if !matches!(tier, 1 | 2) {
-            return Err("policy".into());
-        }
-        let pool = pda(program, &[POOL, &genesis, &[tier]])?;
-        let domain = scope(&H, &program, &genesis, &pool);
+        let domain = scope(&H, &program, &genesis, &vault);
         let order = Order::parse(&H, terms, &domain).ok_or("terms scope or order")?;
         let address = pda(program, &[MAGIC, &order.intent_id])?;
         let mut out = [0; 197];
@@ -332,6 +327,18 @@ impl Opened {
         Outcome::decode(&order, &marker.data).ok_or("outcome")?;
         out[96..].copy_from_slice(&marker.data);
         Ok(out)
+    }
+}
+
+/// The vault that a captured request names. The Run10 captures and those before it are of the program before SolanaSquared's, which kept
+/// one pool for each tier of its proofs, at an address derived from the tier.
+pub fn vault_of(program: Key, genesis: Key, request: &Value) -> Check<Key> {
+    if let Some(vault) = request.get("vault") {
+        return fixed(vault);
+    }
+    match request["tier"].as_u64() {
+        Some(tier @ (1 | 2)) => pda(program, &[b"JSP2SOL1", &genesis, &[tier as u8]]),
+        _ => Err("vault or tier".into()),
     }
 }
 
@@ -435,10 +442,14 @@ mod tests {
                 "rollback" => (&pins["anchor"], &pins["policy"]["fill"]),
                 _ => (&pins["anchor"], &pins["policy"][name]),
             };
-            let outcome = opened.record(
+            let (genesis, program) = (
                 fixed(&a["genesis"]).unwrap(),
                 fixed(&a["program"]).unwrap(),
-                p["tier"].as_u64().unwrap() as u8,
+            );
+            let outcome = opened.record(
+                genesis,
+                program,
+                vault_of(program, genesis, p).unwrap(),
                 &hex::decode(p["terms"].as_str().unwrap()).unwrap(),
                 fixed(&p["pin"]).unwrap(),
             );
@@ -480,11 +491,15 @@ mod tests {
         let [p] = pins["routes"].as_array().unwrap().as_slice() else {
             panic!("one funded route expected")
         };
+        let (genesis, program) = (
+            fixed(&p["genesis"]).unwrap(),
+            fixed(&p["program"]).unwrap(),
+        );
         let record = bank
             .record(
-                fixed(&p["genesis"]).unwrap(),
-                fixed(&p["program"]).unwrap(),
-                u8::try_from(p["tier"].as_u64().unwrap()).unwrap(),
+                genesis,
+                program,
+                vault_of(program, genesis, p).unwrap(),
                 &hex::decode(p["terms"].as_str().unwrap()).unwrap(),
                 fixed(&p["pin"]).unwrap(),
             )
@@ -624,7 +639,10 @@ mod tests {
             None,
         )
         .unwrap();
-        let record = opened.record(genesis, program, 1, &terms, pin).unwrap();
+        let vault = vault_of(program, genesis, p).unwrap();
+        let record = opened
+            .record(genesis, program, vault, &terms, pin)
+            .unwrap();
         let i = opened
             .rows
             .iter()
@@ -644,7 +662,84 @@ mod tests {
             if kind == 2 {
                 data[81..].fill(0)
             }
-            assert_eq!(opened.record(genesis, program, 1, &terms, pin).is_ok(), ok);
+            assert_eq!(
+                opened.record(genesis, program, vault, &terms, pin).is_ok(),
+                ok
+            );
         }
+    }
+
+    /// The record of an order that names a SolanaSquared vault, among the changes of an opened bank.
+    #[test]
+    fn a_vaults_order_has_its_record() {
+        use dsig_solana_wire::vault_order::{Invoice, FILLED, TERMS};
+        let (program, genesis, vault) = ([1; 32], [2; 32], [3; 32]);
+        let domain = scope(&H, &program, &genesis, &vault);
+        let invoice = Invoice {
+            scope: domain,
+            amount: 5_000_000,
+            to: [9; 50],
+            back: [8; 32],
+        };
+        let mut terms = [5; TERMS];
+        terms[32..64].copy_from_slice(&domain);
+        terms[96..128].fill(0);
+        terms[144..176].fill(0);
+        terms[176..192].copy_from_slice(&u128::from(invoice.amount).to_be_bytes());
+        terms[192..224].copy_from_slice(&invoice.pin(&H));
+        terms[256..288].copy_from_slice(&invoice.pin(&H));
+        terms[288..296].copy_from_slice(&1_000u64.to_be_bytes());
+        let order = Order::parse(&H, &terms, &domain).unwrap();
+        let marker = pda(program, &[MAGIC, &order.intent_id]).unwrap();
+        let outcome = Outcome {
+            intent_id: order.intent_id,
+            kind: FILLED,
+            timestamp: 1_000,
+            payer: [6; 32],
+            payee: [7; 20],
+        };
+        let opened = |owner: Key| Opened {
+            rows: vec![Change {
+                key: marker,
+                old: None,
+                new: Some(Image {
+                    lamports: 1,
+                    data: outcome.encode().to_vec(),
+                    executable: false,
+                    owner,
+                }),
+            }],
+            now: 1_000,
+        };
+        let pin = H.keccak256_slices(&[&program, &genesis, &marker]);
+        let got = opened(program)
+            .record(genesis, program, vault, &terms, pin)
+            .unwrap();
+        assert_eq!(
+            got[..],
+            [&program[..], &genesis, &marker, &outcome.encode()].concat()
+        );
+        let refused = |bank: Opened, genesis, vault, pin| {
+            bank.record(genesis, program, vault, &terms, pin)
+                .unwrap_err()
+        };
+        let scope_error = "terms scope or order";
+        assert_eq!(refused(opened(program), genesis, [4; 32], pin), scope_error);
+        assert_eq!(refused(opened(program), [4; 32], vault, pin), scope_error);
+        assert_eq!(refused(opened(program), genesis, vault, [0; 32]), "escrow pin");
+        assert_eq!(
+            refused(opened([4; 32]), genesis, vault, pin),
+            "absent, wrong owner or executable"
+        );
+        // A request names its vault; an old one the tier of its pool.
+        let named = json!({"vault": hex::encode(vault), "tier": 1});
+        assert_eq!(vault_of(program, genesis, &named).unwrap(), vault);
+        let pool = |tier: u8| pda(program, &[b"JSP2SOL1", &genesis, &[tier]]).unwrap();
+        for tier in [1, 2] {
+            let old = vault_of(program, genesis, &json!({"tier": tier}));
+            assert_eq!(old.unwrap(), pool(tier));
+        }
+        assert!(vault_of(program, genesis, &json!({"tier": 3})).is_err());
+        assert!(vault_of(program, genesis, &json!({})).is_err());
     }
 }

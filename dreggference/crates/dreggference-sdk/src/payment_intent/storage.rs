@@ -4,7 +4,7 @@
 //! working copy. A crash or a stale working snapshot can only omit a record.
 //! Repair omissions on demand. Never infer absence from the working copy.
 
-use super::{sha256, ApprovedInvoice, AuthorizedPayment, Error, Word};
+use super::{sha256, ApprovedInvoice, AuthorizedPayment, Error, Outcome, Word};
 use crate::dreggfi_router::draw_os_bytes;
 use dsig_realcrypto::sha256::hmac_sha256;
 use panzk_passkey::prf_custody::{
@@ -41,7 +41,7 @@ impl Slot {
         match self {
             Self::Approval => AuthorizedPayment::LEN + ApprovedInvoice::MAX_SNAPSHOT_LEN,
             Self::Funded => 32,
-            Self::Result => 384,
+            Self::Result => Outcome::LEN + 32,
         }
     }
 }

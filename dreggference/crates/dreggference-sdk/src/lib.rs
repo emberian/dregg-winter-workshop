@@ -38,6 +38,7 @@ pub mod scan_slash;
 pub mod hop_slash;
 pub mod spine_vault;
 pub mod uniform_memo;
+pub mod vault_order;
 pub use pool_tab::ix_open_anon_pool_tab;
 
 use dreggference_wire::anon_pool::{

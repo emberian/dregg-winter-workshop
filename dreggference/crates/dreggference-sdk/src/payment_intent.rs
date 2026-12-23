@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! A named ETH → SOL payment. Reserve the *invoice*, before signing, even
+//! A named ETH → SOL payment. Reserve the *bill*, before signing, even
 //! though the two contracts deduplicate by the hash of the entire order.
 //! Changing seller, quote, origin or nonce cannot buy another attempt.
 //!
@@ -8,18 +8,21 @@
 //! the guard on lookup. Use private local storage with reliable exclusive
 //! file locks, atomic rename and directory sync. Rolling back both copies,
 //! replacing the guard or paying from another book defeats deduplication.
-//! Keep entries after refund or expiry. Ask for a fresh invoice to pay again.
+//! Keep entries after refund or expiry. Ask for a fresh bill to pay again.
 
+mod escrow;
 mod reverse;
 pub mod solver;
 mod storage;
+pub use escrow::*;
 pub use reverse::*;
 pub use storage::PaymentBook;
 use storage::{Records, Slot};
 
 use crate::{
     capability_directory::ApprovedRoute, dreggfi_router::ChainDomain,
-    named_recipient::ApprovedInvoice, pool_tab::row::RowVault,
+    named_recipient::ApprovedInvoice,
+    vault_order::{OrderVault, Outcome, FILLED, INVOICE},
 };
 use dreggference_wire::{
     interchain::{
@@ -27,7 +30,10 @@ use dreggference_wire::{
     },
     receipt::sha256,
 };
-use dsig_solana_wire::keccak::{HostKeccak256, Keccak256Oracle};
+use dsig_solana_wire::{
+    keccak::HostKeccak256,
+    vault_order::Order,
+};
 use std::io;
 use zeroize::Zeroizing;
 
@@ -38,11 +44,11 @@ type Word = [u8; 32];
 /// Times are Unix seconds. The wallet window is half-open [from, until).
 #[derive(Clone, Copy)]
 pub struct PaymentLimits {
+    /// The chain, and the escrow on it as the vault address.
     pub origin: ChainDomain,
     pub maker: [u8; 20],
-    pub wrapper: [u8; 20],
+    /// The scope under which a Lair watches this payment.
     pub spine: Word,
-    pub grace: u64,
     pub asset: Word,
     pub principal: u128,
     pub max_fee: u64,
@@ -63,10 +69,11 @@ pub enum Error {
     Unknown,
     Corrupt,
     WrongEscrow,
+    /// A record of another order, or of this one that it cannot have.
+    WrongRecord,
     Funded,
-    /// The adapter holds the finalized refund. Anyone can call collect
-    /// with these terms. Read both contracts again before resolving.
-    AwaitingCollection,
+    /// The escrow has closed. Whom it paid is in the order's Solana record.
+    AwaitingRecord,
     Terminal(EscrowLifecycle),
     Storage(io::Error),
 }
@@ -83,13 +90,11 @@ impl From<io::Error> for Error {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthorizedPayment {
     terms: Terms,
+    invoice: Word,
     recipient: Word,
     route: Word,
-    adapter_pin: Word,
     payout: [u8; 20],
-    wrapper: [u8; 20],
     spine: Word,
-    grace: u64,
     fee: u64,
     max_fee: u64,
     valid_from: u64,
@@ -116,6 +121,10 @@ impl AuthorizedPayment {
     pub fn terms(&self) -> &Terms {
         &self.terms
     }
+    /// The bill this pays, under which the book keeps it.
+    pub fn invoice(&self) -> Word {
+        self.invoice
+    }
     /// Destination to propose to the chosen solver. Open settlement
     /// credits the actual winning fill, which may name a different solver.
     pub fn payout(&self) -> [u8; 20] {
@@ -132,22 +141,20 @@ impl AuthorizedPayment {
         self.fee
     }
 
-    const LEN: usize = 8 + Terms::LEN + 32 * 4 + 20 * 2 + 8 * 5 + 32;
+    const LEN: usize = 8 + Terms::LEN + 32 * 4 + 20 + 8 * 4 + 32;
 
     fn encode(&self) -> Vec<u8> {
         // Terms already bind the maker, invoice pin, principal + fee,
         // chain scopes and assets. The recipient pin covers the separate
         // variable-length private snapshot appended to this header.
         let mut b = [
-            b"DRGPAY02".as_slice(),
+            b"DRGPAY03".as_slice(),
             &self.terms.encode(),
+            &self.invoice,
             &self.recipient,
             &self.route,
-            &self.adapter_pin,
             &self.payout,
-            &self.wrapper,
             &self.spine,
-            &self.grace.to_be_bytes(),
             &self.fee.to_be_bytes(),
             &self.max_fee.to_be_bytes(),
             &self.valid_from.to_be_bytes(),
@@ -168,23 +175,21 @@ impl AuthorizedPayment {
             return None;
         }
         let (mut data, checksum) = b.split_at(Self::LEN - 32);
-        if sha256(&[data]) != checksum || take::<8>(&mut data)? != *b"DRGPAY02" {
+        if sha256(&[data]) != checksum || take::<8>(&mut data)? != *b"DRGPAY03" {
             return None;
         }
         let terms = Terms::decode(&take::<{ Terms::LEN }>(&mut data)?)?;
         terms.validate().ok()?;
-        if terms.target_proceeds_cm != invoice {
+        if take::<32>(&mut data)? != invoice {
             return None;
         }
         Some(Self {
             terms,
+            invoice,
             recipient: take(&mut data)?,
             route: take(&mut data)?,
-            adapter_pin: take(&mut data)?,
             payout: take(&mut data)?,
-            wrapper: take(&mut data)?,
             spine: take(&mut data)?,
-            grace: u64::from_be_bytes(take(&mut data)?),
             fee: u64::from_be_bytes(take(&mut data)?),
             max_fee: u64::from_be_bytes(take(&mut data)?),
             valid_from: u64::from_be_bytes(take(&mut data)?),
@@ -193,60 +198,19 @@ impl AuthorizedPayment {
         })
     }
 
-    fn status(&self, escrow: &[u8], deadline: u64) -> Result<EscrowLifecycle, Error> {
-        escrow_status(&self.terms, self.wrapper, self.grace, escrow, deadline)
-    }
-}
-
-fn adapter_pin(vault: RowVault, t: &Terms) -> Word {
-    HostKeccak256.keccak256_slices(&[
-        vault.verifier.as_ref(),
-        &vault.genesis,
-        vault.outcome(t).as_ref(),
-    ])
-}
-
-// Exact ABI of Lean DreggFiVault.crossChainEscrows(intentId).
-fn escrow_status(
-    t: &Terms,
-    wrapper: [u8; 20],
-    grace: u64,
-    escrow: &[u8],
-    deadline: u64,
-) -> Result<EscrowLifecycle, Error> {
-    let mut expected = [0; 320];
-    expected[12..32].copy_from_slice(&wrapper);
-    expected[32..64].copy_from_slice(&t.sell_asset);
-    expected[80..96].copy_from_slice(&t.sell_amount.to_be_bytes());
-    expected[120..128].copy_from_slice(&t.expiry_timestamp.to_be_bytes());
-    expected[128..160].copy_from_slice(&t.target_chain_scope);
-    expected[160..192].copy_from_slice(&t.fill_key());
-    expected[192..224].copy_from_slice(&t.owner_root);
-    expected[224..272].copy_from_slice(&t.drglink_bus_commit48);
-    if escrow.len() != expected.len() || escrow[..319] != expected[..319] {
-        return Err(Error::WrongEscrow);
-    }
-    match (escrow[319], deadline) {
-        (1, 0) => Ok(EscrowLifecycle::Open),
-        (2, 0) => Ok(EscrowLifecycle::SettledToSolver),
-        (3, 0) => Ok(EscrowLifecycle::RefundedToMaker),
-        (4, challenge_deadline) => {
-            let requested_at = challenge_deadline
-                .checked_sub(grace)
-                .ok_or(Error::WrongEscrow)?;
-            let earliest = t
-                .expiry_timestamp
-                .checked_add(grace)
-                .ok_or(Error::WrongEscrow)?;
-            if requested_at <= earliest {
-                return Err(Error::WrongEscrow);
-            }
-            Ok(EscrowLifecycle::RefundRequested {
-                requested_at,
-                challenge_deadline,
+    /// How the order ended, by its record.
+    fn ended(&self, record: &Outcome) -> Result<EscrowLifecycle, Error> {
+        let bytes = self.terms.encode();
+        Order::parse(&HostKeccak256, &bytes, &self.terms.target_chain_scope)
+            .filter(|order| order.accepts(record))
+            .map(|_| {
+                if record.kind == FILLED {
+                    EscrowLifecycle::SettledToSolver
+                } else {
+                    EscrowLifecycle::RefundedToMaker
+                }
             })
-        }
-        _ => Err(Error::WrongEscrow),
+            .ok_or(Error::WrongRecord)
     }
 }
 
@@ -261,10 +225,11 @@ impl PaymentBook {
     ) -> Result<AuthorizedPayment, Error> {
         let t = terms;
         t.validate().map_err(|_| Error::InvalidTerms)?;
+        // A Lair watches an escrow by its bus port.
         if t.drglink_bus_commit48 == [0; 48] {
             return Err(Error::InvalidTerms);
         }
-        if t.target_proceeds_cm != invoice.commitment()
+        if t.target_proceeds_cm != invoice.invoice_pin()
             || t.receive_precommit != invoice.invoice_pin()
             || t.target_chain_scope != invoice.domain().pool_scope()
             || t.min_buy_amount != u128::from(invoice.amount())
@@ -272,11 +237,10 @@ impl PaymentBook {
         {
             return Err(Error::WrongInvoice);
         }
-        if !matches!(limits.origin, ChainDomain::Evm { .. })
+        if escrow_address(&limits.origin).is_none()
             || t.origin_chain_scope != limits.origin.pool_scope()
             || limits.asset != [0; 32]
             || t.sell_asset != limits.asset
-            || limits.wrapper == [0; 20]
             || limits.spine == [0; 32]
             || t.owner_root[..12] != [0; 12]
             || t.owner_root[12..] != limits.maker
@@ -301,26 +265,24 @@ impl PaymentBook {
         if !route.matches(t) {
             return Err(Error::WrongRoute);
         }
-        let adapter_pin = adapter_pin(invoice.vault(), t);
-        if adapter_pin == [0; 32] {
-            return Err(Error::WrongInvoice);
+        // The escrow would keep what the vault's program cannot read.
+        if !invoice.vault().takes(t) {
+            return Err(Error::InvalidTerms);
         }
+        let id = invoice.id();
         let choice = AuthorizedPayment {
-            adapter_pin,
             terms: *t,
+            invoice: id,
             recipient: invoice.pin(),
             route: route.pin(),
             payout: route.payout(),
-            wrapper: limits.wrapper,
             spine: limits.spine,
-            grace: limits.grace,
             fee: route.fee(),
             max_fee: limits.max_fee,
             valid_from: limits.valid_from,
             valid_until: limits.valid_until,
             terminal: None,
         };
-        let id = invoice.commitment();
         // Publish the approval and its recovery material atomically.
         let mut record = Zeroizing::new(choice.encode());
         record.extend_from_slice(&Zeroizing::new(invoice.snapshot()));
@@ -339,39 +301,41 @@ impl PaymentBook {
         Ok(saved)
     }
 
-    /// Immediately after authorize, check the authenticated origin's
-    /// crossChainEscrows(intentId) before signing. A missing response is
-    /// never an empty escrow. After an uncertain submission, the only
-    /// possible retry uses the same order ID against the same deployment.
+    /// Immediately after authorize, read the escrow's word for this order
+    /// at the authenticated origin before signing [`fund_call`]. A missing
+    /// response is never an unknown order. After an uncertain submission, the
+    /// only possible retry uses the same order ID against the same deployment.
     /// Gas can still be lost racing an in-flight submission.
     pub fn can_fund(
         &self,
         payment: &AuthorizedPayment,
-        escrow: &[u8],
+        read: EscrowRead,
         now: u64,
     ) -> Result<bool, Error> {
-        if escrow.len() != 320 {
-            return Err(Error::WrongEscrow);
-        }
-        let id = payment.terms.target_proceeds_cm;
-        let (current, funded) = self.records()?.lookup(id)?.ok_or(Error::Unknown)?;
+        let word = read.of(&payment.terms)?;
+        let (current, funded) = self
+            .records()?
+            .lookup(payment.invoice)?
+            .ok_or(Error::Unknown)?;
         if current.terminal.is_some() || funded {
             return Ok(false);
         }
         if &current != payment {
             return Err(Error::Conflict);
         }
-        Ok(escrow == [0; 320] && now >= payment.valid_from && now < payment.terms.expiry_timestamp)
+        Ok(word == EscrowWord::Unknown
+            && now >= payment.valid_from
+            && now < payment.terms.expiry_timestamp)
     }
 
     /// Reopen only the approved destination of this order. This recovers
     /// neither a live solver endorsement nor authority for another payment.
     pub fn restore_invoice(
         &self,
-        vault: RowVault,
+        vault: OrderVault,
         payment: &AuthorizedPayment,
     ) -> Result<ApprovedInvoice, Error> {
-        let id = payment.terms.target_proceeds_cm;
+        let id = payment.invoice;
         let record = self
             .records()?
             .get(id, Slot::Approval)?
@@ -381,7 +345,7 @@ impl PaymentBook {
             .ok_or(Error::Conflict)?;
         let invoice = ApprovedInvoice::restore(vault, snapshot, payment.recipient_pin())
             .map_err(|_| Error::Corrupt)?;
-        if invoice.commitment() != id || invoice.invoice_pin() != payment.terms.receive_precommit {
+        if invoice.id() != id || invoice.invoice_pin() != payment.terms.receive_precommit {
             return Err(Error::WrongInvoice);
         }
         Ok(invoice)
@@ -413,15 +377,15 @@ impl Records<'_> {
             return Err(Error::Corrupt);
         }
         if let Some(b) = decision {
-            let (evidence, checksum) = b.split_at_checked(352).ok_or(Error::Corrupt)?;
-            let (escrow, pin) = evidence.split_at(320);
-            if pin != [0; 32] || sha256(&[bytes, evidence]) != checksum {
+            let (record, checksum) = b.split_at_checked(Outcome::LEN).ok_or(Error::Corrupt)?;
+            if sha256(&[bytes, record]) != checksum {
                 return Err(Error::Corrupt);
             }
-            let status = payment.status(escrow, 0).map_err(|_| Error::Corrupt)?;
-            if status == EscrowLifecycle::Open {
-                return Err(Error::Corrupt);
-            }
+            let terms = payment.terms.encode();
+            let status = Order::parse(&HostKeccak256, &terms, &payment.terms.target_chain_scope)
+                .and_then(|order| Outcome::decode(&order, record))
+                .ok_or(Error::Corrupt)
+                .and_then(|record| payment.ended(&record))?;
             payment.terminal = Some(status);
         }
         if funded
@@ -435,47 +399,44 @@ impl Records<'_> {
 }
 
 impl PaymentBook {
-    /// Feed a Lair's watch_escrow / poll_escrow from a current authenticated
-    /// origin read. The caller authenticates the chain, code and finality.
-    /// Read crossChainEscrows, refundDeadlines and the adapter pin for
-    /// this intent at the same block. The adapter is the vault's maker.
-    /// Status 3 with the original pin still set means the wallet must
-    /// await collect. Only a cleared pin proves forwarding to the maker.
+    /// Feed a Lair's watch_escrow / poll_escrow from authenticated reads of
+    /// both chains ([`EscrowRead`], [`BankRead`]). The escrow pays by the
+    /// order's Solana record, so a closed one is resolved by reading that. A
+    /// record alone resolves nothing: the escrow has still to be told of it.
     /// A terminal result prevents regressions and grants no payout authority.
     pub fn observe_escrow(
         &self,
         invoice: Word,
-        escrow: &[u8],
-        refund_deadline: u64,
-        pin: Word,
+        escrow: EscrowRead,
+        record: Option<&Outcome>,
     ) -> Result<InterchainSettlementVerifier, Error> {
         let records = self.records()?;
         let (payment, _) = records.lookup(invoice)?.ok_or(Error::Unknown)?;
-        let status = payment.status(escrow, refund_deadline)?;
-        if payment
-            .terminal
-            .is_some_and(|old| status != old || pin != [0; 32])
-        {
-            return Err(Error::Conflict);
-        }
-        let terminal = matches!(
-            status,
-            EscrowLifecycle::SettledToSolver | EscrowLifecycle::RefundedToMaker
-        );
-        if terminal && pin == [0; 32] {
-            let checksum = sha256(&[&payment.encode(), escrow, &pin]);
-            records.put(invoice, Slot::Result, &[escrow, &pin, &checksum].concat())?;
+        let word = escrow.of(&payment.terms)?;
+        let ended = record.map(|r| payment.ended(r)).transpose()?;
+        let status = if let Some(old) = payment.terminal {
+            if word != EscrowWord::Settled || ended.is_some_and(|new| new != old) {
+                return Err(Error::Conflict);
+            }
+            old
         } else {
-            if pin != payment.adapter_pin || status == EscrowLifecycle::SettledToSolver {
+            if word == EscrowWord::Unknown {
                 return Err(Error::WrongEscrow);
             }
             // A later stale zero read must not trigger another submission.
             records.put(invoice, Slot::Funded, &payment.terms.intent_id())?;
-            if status == EscrowLifecycle::RefundedToMaker {
-                return Err(Error::AwaitingCollection);
+            if word == EscrowWord::Funded {
+                EscrowLifecycle::Open
+            } else {
+                let (record, status) = record.zip(ended).ok_or(Error::AwaitingRecord)?;
+                let record = record.encode();
+                let checksum = sha256(&[&payment.encode(), &record]);
+                records.put(invoice, Slot::Result, &[&record[..], &checksum].concat())?;
+                status
             }
-        }
-        let mut view = InterchainSettlementVerifier::new(payment.spine, payment.grace);
+        };
+        // No clock of the origin's own refunds, so there is no grace period.
+        let mut view = InterchainSettlementVerifier::new(payment.spine, 0);
         view.escrows
             .insert(payment.terms.intent_id(), (payment.terms, status));
         Ok(view)

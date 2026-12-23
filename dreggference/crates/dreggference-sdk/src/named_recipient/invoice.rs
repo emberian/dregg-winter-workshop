@@ -1,43 +1,43 @@
-//! Private, recipient-issued invoices for Solana rows and EVM notes. The browser keeps its usual
-//! Keccak pin and capsule. An independent ML-DSA-44 invoice key signs that
-//! pin in the context of one scoped directory entry. A single entry can
-//! serve many payments without publishing an invoice identifier per sale.
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Private, recipient-issued bills: a deposit in a SolanaSquared vault, or an
+//! EVM note. An independent ML-DSA-44 billing key signs one in the context of
+//! one scoped directory entry. A single entry can serve many payments without
+//! publishing an identifier per sale.
 //!
-//! The invoice key is the Authmesh principal the scoped entry's name resolves
+//! The billing key is the Authmesh principal the scoped entry's name resolves
 //! to: the record's owner_cap_commit is its principal pin, so the payer pins
 //! one value for the name, the billing key and its grants, and the same
 //! principal controls updates of the entry. Authenticate the directory
 //! checkpoint, era, contact and pin at enrollment. Scoped registration by
 //! itself accepts a supplied owner root.
-//! Keep the signature, alias and approval snapshot private. A reverse
-//! order's public deposit publishes DRGINV02, including owner and salt.
+//! Keep the signature, alias, bill number and approval snapshot private. An
+//! order's fill publishes the invoice: lamports, the recipient's account in
+//! the vault's ledger, and who has them back if the vault is frozen first.
 //! Forward funding publishes the order, including the EVM note owner.
-//! An ordinary shielded send publishes its commitment and capsule.
 use super::*;
 use crate::{
     dreggfi_router::ChainDomain,
     oblivious_naming::{petname_confusable_skeleton, principal_pin, pinned_principal},
-    pool_tab::row::RowVault,
+    vault_order::{Invoice, OrderVault, INVOICE},
 };
 use dregg_authmesh::PrincipalId;
 use dreggference_wire::{mldsa44::mldsa44_verify, pq_receipt::PqAttestation, receipt::sha256};
-use dsig_solana_wire::{
-    keccak::{HostKeccak256, Keccak256Oracle},
-    row_stage::profile,
-    row_vault::deposit_leaf,
-};
+use dsig_solana_wire::keccak::{HostKeccak256, Keccak256Oracle};
 
-use panzk_passkey::prf_custody::{seal_note_discovery, FaceIdPrfCustody, NoteDiscoveryEnvelope};
+use panzk_passkey::prf_custody::{
+    compute_owner_root, seal_note_discovery, FaceIdPrfCustody, NoteDiscoveryEnvelope,
+};
 use dsig_mldsa::{ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic, MlDsaLevel, MlDsaSigningKey};
 use zeroize::Zeroizing;
 
 type Hash = [u8; 32];
-const MAGIC: &[u8; 8] = b"DRGNAM01";
-const WIRE: usize = 169;
+const MAGIC: &[u8; 8] = b"DRGNAM03";
+/// The invoice that the order names and its fill publishes, then the bill's number, which stays between payer and recipient.
+const WIRE: usize = INVOICE + 32;
 const MAX_ALIAS: usize = 256;
 const HEADER: usize = 8 + 1568 + 32 * 6 + 50 + 8 * 3;
 /// ML-DSA-44 context, separate from receipts, orders and spending authority.
-pub const INVOICE_CONTEXT: &[u8] = b"dreggference/named-row-invoice/v1";
+pub const INVOICE_CONTEXT: &[u8] = b"dreggference/named-vault-invoice/v1";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InvoiceError {
@@ -57,7 +57,7 @@ impl std::fmt::Display for InvoiceError {
 impl std::error::Error for InvoiceError {}
 
 /// Recipient-side input to an external ML-DSA-44 signer. The name key
-/// must be for a pairwise scoped-secret contact. Never send the salt.
+/// must be for a pairwise scoped-secret contact. Never send its salt.
 #[derive(Clone, Copy)]
 pub struct InvoiceBinding {
     pub directory_scope: Hash,
@@ -69,7 +69,6 @@ pub struct InvoiceBinding {
 
 impl InvoiceBinding {
     /// Sign this digest under INVOICE_CONTEXT after local issuance.
-    /// The wire includes profile, scope, amount, owner, salt, leaf and capsule.
     pub fn message(&self, invoice: &[u8; WIRE]) -> Hash {
         self.digest(INVOICE_CONTEXT, invoice)
     }
@@ -84,6 +83,50 @@ impl InvoiceBinding {
             &self.lease_era.to_le_bytes(),
             &HostKeccak256.keccak256(invoice),
         ])
+    }
+}
+
+/// What a recipient asks to be paid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bill {
+    pub amount: u64,
+    /// The recipient's account in the vault's ledger.
+    pub to: [u8; 50],
+    /// The recipient's Solana address, which has the lamports back from a
+    /// vault frozen before a batch took them in.
+    pub back: Hash,
+    /// A fresh number for every payment asked for, and the same one when a
+    /// bill is sent again: the payer pays a bill once ([`Reviewed::id`]).
+    pub number: Hash,
+}
+
+impl Bill {
+    fn encode(&self, vault: &OrderVault) -> [u8; WIRE] {
+        let mut raw = [0; WIRE];
+        raw[..INVOICE].copy_from_slice(
+            &Invoice {
+                scope: vault.scope(),
+                amount: self.amount,
+                to: self.to,
+                back: self.back,
+            }
+            .encode(),
+        );
+        raw[INVOICE..].copy_from_slice(&self.number);
+        raw
+    }
+
+    fn decode(raw: &[u8; WIRE]) -> Option<(Hash, Self)> {
+        let i = Invoice::decode(raw.first_chunk()?)?;
+        Some((
+            i.scope,
+            Self {
+                amount: i.amount,
+                to: i.to,
+                back: i.back,
+                number: *raw.last_chunk()?,
+            },
+        ))
     }
 }
 
@@ -118,27 +161,23 @@ impl InvoiceIssuer {
         &self.pk
     }
 
-    /// Confirm an invoice issued locally by the recipient wallet. The
-    /// billing signer checks the owner and opening. Only the issuing wallet
-    /// can confirm recoverability of the capsule under its viewing key.
+    /// Bill for a deposit of `vault`. Only the recipient can say whose account
+    /// `to` is, and that `back` is an address of its own.
     pub fn attest(
         &self,
         binding: InvoiceBinding,
         recipient: &WalletPublicDescriptor,
-        vault: RowVault,
-        amount: u64,
-        invoice: &[u8],
+        vault: OrderVault,
+        bill: &Bill,
     ) -> Result<IncomingInvoice, InvoiceError> {
-        let raw = invoice
-            .try_into()
-            .map_err(|_| InvoiceError::InvalidInvoice)?;
         if recipient.verify().is_err() || recipient.dir_id != binding.dir_id {
             return Err(InvoiceError::Contact(ContactError::WrongKey));
         }
-        validate(raw, &vault, &recipient.owner_root, amount)?;
+        let raw = bill.encode(&vault);
+        validate(&raw, &vault, bill.amount)?;
         Ok(IncomingInvoice {
-            invoice: *raw,
-            attestation: self.sign(binding, INVOICE_CONTEXT, raw),
+            invoice: raw,
+            attestation: self.sign(binding, INVOICE_CONTEXT, &raw),
         })
     }
 
@@ -200,13 +239,13 @@ impl<const N: usize> SignedInvoice<N> {
 pub struct InvoiceRequest<'a> {
     pub contact: ContactPin<'a>,
     pub issuer: Hash,
-    pub vault: RowVault,
+    pub vault: OrderVault,
     pub amount: u64,
 }
 
 /// Local review only. No spend, route or delegation is authorized here.
-pub type InvoiceReview = Reviewed<RowVault, WIRE>;
-pub type ApprovedInvoice = Approved<RowVault, WIRE>;
+pub type InvoiceReview = Reviewed<OrderVault, WIRE>;
+pub type ApprovedInvoice = Approved<OrderVault, WIRE>;
 
 pub struct Reviewed<V, const N: usize> {
     magic: &'static [u8; 8],
@@ -256,7 +295,7 @@ impl UnifiedAddressResolver {
             request.vault,
             MAGIC,
             INVOICE_CONTEXT,
-            |raw, owner| validate(raw, &request.vault, owner, request.amount),
+            |raw, _| validate(raw, &request.vault, request.amount),
         )
     }
 
@@ -326,29 +365,18 @@ impl UnifiedAddressResolver {
     }
 }
 
-fn validate(
-    r: &[u8; WIRE],
-    vault: &RowVault,
-    owner: &Hash,
-    amount: u64,
-) -> Result<(), InvoiceError> {
-    if &r[..8] != b"DRGINV02"
-        || r[8] != profile(vault.schedule)
-        || r[9..41] != vault.scope()
-        || amount == 0
-        || r[41..49] != amount.to_le_bytes()
-        || r[49..81] != *owner
-        || r[105..137]
-            != deposit_leaf(
-                &HostKeccak256,
-                amount,
-                owner,
-                r[81..105].try_into().unwrap(),
-            )
-    {
-        return Err(InvoiceError::InvalidInvoice);
-    }
-    Ok(())
+fn validate(raw: &[u8; WIRE], vault: &OrderVault, amount: u64) -> Result<(), InvoiceError> {
+    Bill::decode(raw)
+        .filter(|(scope, b)| {
+            *scope == vault.scope()
+                && b.amount == amount
+                && amount != 0
+                && b.to[..32] != [0; 32]
+                && b.back != [0; 32]
+                && b.number != [0; 32]
+        })
+        .map(drop)
+        .ok_or(InvoiceError::InvalidInvoice)
 }
 
 impl<V, const N: usize> Reviewed<V, N> {
@@ -367,35 +395,38 @@ impl<V, const N: usize> Reviewed<V, N> {
 }
 
 impl InvoiceReview {
-    pub(crate) fn vault(&self) -> RowVault {
-        self.vault
-    }
     pub fn domain(&self) -> ChainDomain {
         ChainDomain::Solana {
             cluster_genesis: self.vault.genesis,
-            program_id: self.vault.verifier.to_bytes(),
-            pool_id: self.vault.address().to_bytes(),
+            program_id: self.vault.program.to_bytes(),
+            pool_id: self.vault.vault.to_bytes(),
         }
     }
-    pub fn scope(&self) -> Hash {
-        self.vault.scope()
+    pub fn vault(&self) -> OrderVault {
+        self.vault
     }
-    /// JSP2 native SOL.
+    /// Native SOL.
     pub fn asset(&self) -> Hash {
         [0; 32]
     }
+    pub fn bill(&self) -> Bill {
+        Bill::decode(&self.raw).expect("checked at review").1
+    }
     pub fn amount(&self) -> u64 {
-        u64::from_le_bytes(self.raw[41..49].try_into().unwrap())
+        self.bill().amount
     }
-    pub fn commitment(&self) -> Hash {
-        self.raw[105..137].try_into().unwrap()
+    /// What a solver needs to fill the order.
+    pub fn invoice(&self) -> &[u8; INVOICE] {
+        self.raw.first_chunk().unwrap()
     }
-    pub fn capsule(&self) -> Hash {
-        self.raw[137..].try_into().unwrap()
-    }
-    /// Browser's DRGINV02 pin including the recovery capsule.
+    /// What the order's terms name the invoice by.
     pub fn invoice_pin(&self) -> Hash {
-        HostKeccak256.keccak256(&self.raw)
+        HostKeccak256.keccak256(self.invoice())
+    }
+    /// The bill: the payment book pays it once. Two bills of one amount to one
+    /// account have one invoice, and differ in their numbers. Never on chain.
+    pub fn id(&self) -> Hash {
+        sha256(&[b"DRG/BILL/v1", &self.raw])
     }
 }
 
@@ -446,27 +477,18 @@ impl<V, const N: usize> Reviewed<V, N> {
 }
 
 impl ApprovedInvoice {
-    pub fn row_invoice(&self) -> &[u8; WIRE] {
-        &self.raw
-    }
     /// Resume an existing intent from its approved destination, even after
     /// alias rotation or directory downtime. Never accept a pin supplied
     /// alongside untrusted bytes. This does not renew a lease or approve a
     /// new payment. Check the action's deadline and progress separately.
     pub fn restore(
-        vault: RowVault,
+        vault: OrderVault,
         bytes: &[u8],
         approved_pin: Hash,
     ) -> Result<Self, InvoiceError> {
-        let result = Self::decode(vault, MAGIC, bytes, approved_pin, |raw| {
-            raw[49..81].try_into().unwrap()
-        })?;
-        validate(
-            &result.raw,
-            &vault,
-            &result.descriptor.owner_root,
-            result.amount(),
-        )?;
+        let result = Self::decode(vault, MAGIC, bytes, approved_pin)?;
+        let (_, bill) = Bill::decode(&result.raw).ok_or(InvoiceError::InvalidSnapshot)?;
+        validate(&result.raw, &vault, bill.amount)?;
         Ok(result)
     }
 }
@@ -485,7 +507,6 @@ impl<V, const N: usize> Approved<V, N> {
         magic: &'static [u8; 8],
         bytes: &[u8],
         approved_pin: Hash,
-        owner: impl FnOnce(&[u8; N]) -> Hash,
     ) -> Result<Self, InvoiceError> {
         use InvoiceError::InvalidSnapshot;
         if !(HEADER + N + 1..=Self::MAX_SNAPSHOT_LEN).contains(&bytes.len())
@@ -501,11 +522,14 @@ impl<V, const N: usize> Approved<V, N> {
         }
         let mut buf = &bytes[magic.len()..];
         let raw: [u8; N] = take(&mut buf)?;
+        let ek_1024 = take(&mut buf)?;
+        let pk_prf = take(&mut buf)?;
+        let guardian_policy_root = take(&mut buf)?;
         let descriptor = WalletPublicDescriptor {
-            owner_root: owner(&raw),
-            ek_1024: take(&mut buf)?,
-            pk_prf: take(&mut buf)?,
-            guardian_policy_root: take(&mut buf)?,
+            owner_root: compute_owner_root(&pk_prf, &guardian_policy_root),
+            ek_1024,
+            pk_prf,
+            guardian_policy_root,
             dir_id: take(&mut buf)?,
         };
         descriptor.verify().map_err(|_| InvalidSnapshot)?;

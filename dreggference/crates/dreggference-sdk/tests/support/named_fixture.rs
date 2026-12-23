@@ -1,18 +1,17 @@
-//! Local enrollment and recipient billing agent for both order directions. The real
-//! browser path passes only a public descriptor and its private invoice.
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Local enrollment and recipient billing agent for both order directions.
 use dark_pouw::{
     stream_reinspire::{BsgsPrestagedMasks, BsgsSubringConfig},
     xof::SeedSource,
 };
 use dregg_onion::hornet::{AffineSurbMode, ClientCircuit, RelayNode, SURB_E2E_TAG_LEN};
 use dreggference_sdk::dreggfi_router::{draw_os_bytes, WalletPublicDescriptor};
-use dreggference_sdk::pool_tab::row::Schedule;
 use panzk_passkey::prf_custody::FaceIdPrfCustody;
 use solana_address::Address;
 use std::io::{BufRead, Write};
 use zeroize::Zeroizing;
 
-use dreggference_sdk::{named_recipient::*, oblivious_naming::*, pool_tab::row::RowVault};
+use dreggference_sdk::{named_recipient::*, oblivious_naming::*, vault_order::{OrderVault, INVOICE}};
 use dreggference_wire::pq_receipt::PqAttestation;
 use panzk_passkey_wasm::pool5::Pool5WalletDescriptor;
 
@@ -42,7 +41,7 @@ pub struct Directory<R = InvoiceRequest<'static>> {
 }
 
 impl Directory {
-    pub fn new(vault: RowVault, raw: &[u8], amount: u64, issuer: [u8; 32], salt: [u8; 32]) -> Self {
+    pub fn new(vault: OrderVault, raw: &[u8], amount: u64, issuer: [u8; 32], salt: [u8; 32]) -> Self {
         Self::enroll(&descriptor(raw), issuer, salt, |contact| InvoiceRequest {
             contact,
             issuer,
@@ -189,24 +188,26 @@ fn billing() {
         std::io::stdin().read_line(&mut s).unwrap();
         s
     };
-    let vault = RowVault {
-        verifier: Address::new_from_array(decode(&line()).try_into().unwrap()),
+    let vault = OrderVault {
+        program: key(&line()),
         genesis: decode(&line()).try_into().unwrap(),
-        schedule: Schedule::Everyday80,
+        vault: key(&line()),
     };
     let amount: u64 = line().trim().parse().unwrap();
     let address = decode(&line());
     let payer = descriptor(&address[..1728]);
-    let issued = decode(&line());
-    let (invoice, wallet) = issued.split_at(169);
-    let recipient = descriptor(wallet);
+    let recipient = descriptor(&decode(&line()));
     let bind = binding(address[1728..].try_into().unwrap(), recipient.dir_id);
-    assert!(issuer
-        .attest(bind, &recipient, vault, amount - 1, invoice)
-        .is_err());
-    let signed = issuer
-        .attest(bind, &recipient, vault, amount, invoice)
-        .unwrap();
+    let ask = bill(amount);
+    for bad in [
+        Bill { amount: 0, ..ask },
+        Bill { to: [0; 50], ..ask },
+        Bill { back: [0; 32], ..ask },
+        Bill { number: [0; 32], ..ask },
+    ] {
+        assert!(issuer.attest(bind, &recipient, vault, &bad).is_err());
+    }
+    let signed = issuer.attest(bind, &recipient, vault, &ask).unwrap();
     let sealed = signed.seal(&payer).unwrap();
     println!("@sealed {}", hex(&sealed));
 }
@@ -245,7 +246,7 @@ impl Payer {
 
     pub fn approve(
         self,
-        vault: RowVault,
+        vault: OrderVault,
         descriptor_raw: &[u8],
         amount: u64,
         issuer: [u8; 32],
@@ -258,7 +259,7 @@ impl Payer {
         assert_eq!(reviewed.binding().name_key, d.binding.name_key);
         assert_eq!(reviewed.amount(), amount);
         assert_eq!(reviewed.domain().pool_scope(), vault.scope());
-        assert_eq!(reviewed.commitment(), delivery.invoice[105..137]);
+        assert_eq!(reviewed.bill(), bill(amount));
         let approved_pin = reviewed.pin();
         let approved = reviewed.approve(approved_pin, 20).unwrap();
         let saved = approved.snapshot();
@@ -279,38 +280,38 @@ impl Payer {
         );
         let cold = FaceIdPrfCustody::from_prf_secret(*self.prf).unwrap();
         let reopened = IncomingInvoice::open(&cold, sealed).unwrap();
-        assert_eq!(resumed.row_invoice(), &reopened.invoice);
+        assert_eq!(resumed.invoice()[..], reopened.invoice[..INVOICE]);
         resumed
     }
 }
 
-/// Synthetic DRGINV02 for unit tests concerned with intake only. The
-/// browser issues and recovers the actual capsule in the reverse runner.
-#[allow(dead_code)]
-pub fn inputs(vault: RowVault, amount: u64) -> (Vec<u8>, Vec<u8>) {
-    use dsig_solana_wire::{keccak::HostKeccak256, row_stage::profile, row_vault::deposit_leaf};
-    let recipient = panzk_passkey_wasm::pool5::WasmPool5Vault::open([7; 32], None)
-        .unwrap()
-        .descriptor();
-    let mut invoice = b"DRGINV02".to_vec();
-    invoice.push(profile(vault.schedule));
-    invoice.extend_from_slice(&vault.scope());
-    invoice.extend_from_slice(&amount.to_le_bytes());
-    invoice.extend_from_slice(&recipient.owner_root);
-    invoice.extend_from_slice(&[10; 24]);
-    invoice.extend_from_slice(&deposit_leaf(
-        &HostKeccak256,
+fn key(text: &str) -> Address {
+    Address::new_from_array(decode(text).try_into().unwrap())
+}
+
+/// The recipient's account in the vault's ledger, and its own address on L1.
+pub fn bill(amount: u64) -> Bill {
+    let mut to = [0; 50];
+    to[..32].fill(9);
+    Bill {
         amount,
-        &recipient.owner_root,
-        &[10; 24],
-    ));
-    invoice.extend_from_slice(&[11; 32]);
-    (recipient.encode(), invoice)
+        to,
+        back: [10; 32],
+        number: [11; 32],
+    }
+}
+
+/// The recipient's public descriptor.
+pub fn recipient() -> Vec<u8> {
+    panzk_passkey_wasm::pool5::WasmPool5Vault::open([7; 32], None)
+        .unwrap()
+        .descriptor()
+        .encode()
 }
 
 #[allow(dead_code)]
-pub fn example(vault: RowVault, amount: u64) -> ApprovedInvoice {
-    let (descriptor, invoice) = inputs(vault, amount);
+pub fn example(vault: OrderVault, amount: u64) -> ApprovedInvoice {
+    let descriptor = recipient();
     use std::process::{Command, Stdio};
     let filter = format!("{}::billing", module_path!().split_once("::").unwrap().1);
     let mut child = Command::new(std::env::current_exe().unwrap())
@@ -331,12 +332,12 @@ pub fn example(vault: RowVault, amount: u64) -> ApprovedInvoice {
     let mut stdin = child.stdin.take().unwrap();
     writeln!(
         stdin,
-        "{}\n{}\n{}\n{}\n{}{}",
-        hex(vault.verifier.as_ref()),
+        "{}\n{}\n{}\n{}\n{}\n{}",
+        hex(vault.program.as_ref()),
         hex(&vault.genesis),
+        hex(vault.vault.as_ref()),
         amount,
         hex(&payer.descriptor()),
-        hex(&invoice),
         hex(&descriptor)
     )
     .unwrap();

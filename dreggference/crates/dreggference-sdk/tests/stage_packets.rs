@@ -110,8 +110,8 @@ fn compact_prelude_grows_the_full_stage_before_freezing_only_the_prefix() {
 }
 
 #[test]
-fn row_stage_packets() {
-    // Rust depth-16 fixture seed 25, then its EVM-only expansion.
+fn packets_of_three_proof_sizes() {
+    // Bytes of a proof, and the packets that carry it.
     for (size, count) in [(94_376, 25), (87_008, 23), (87_008 + 2_240 + 16_448, 28)] {
         for crank in [false, true] {
             assert_eq!(

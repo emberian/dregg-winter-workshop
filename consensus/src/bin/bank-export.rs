@@ -253,7 +253,7 @@ fn main() -> Result<()> {
                 });
                 for field in [
                     "genesis",
-                    "tier",
+                    "vault",
                     "pin",
                     "terms",
                     "payer",

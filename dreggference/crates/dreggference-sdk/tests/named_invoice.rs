@@ -1,14 +1,15 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! One enrollment, repeatable payment requests, immutable approved destinations.
 #[path = "support/named_fixture.rs"]
 mod named_fixture;
 use dreggference_sdk::named_recipient::{InvoiceBinding, InvoiceIssuer, INVOICE_CONTEXT};
 use dreggference_sdk::{
-    named_recipient::{ApprovedInvoice, ContactError, InvoiceError::*},
+    named_recipient::{ApprovedInvoice, Bill, ContactError, InvoiceError::*},
     oblivious_naming::{NamingScopeMode, PetnameBook},
-    pool_tab::row::{RowVault, Schedule},
+    vault_order::{OrderVault, INVOICE},
 };
 use dreggference_wire::pq_receipt::PqAttestation;
-use named_fixture::{inputs, Directory};
+use named_fixture::{bill, recipient, Directory};
 
 // Deliberately bypass the honest issuer checks for malformed signed inputs.
 fn sign(binding: InvoiceBinding, invoice: &[u8]) -> PqAttestation {
@@ -26,12 +27,29 @@ fn sign(binding: InvoiceBinding, invoice: &[u8]) -> PqAttestation {
 
 use solana_address::Address;
 
-fn vault() -> RowVault {
-    RowVault {
-        verifier: Address::new_unique(),
+fn vault() -> OrderVault {
+    OrderVault {
+        program: Address::new_unique(),
         genesis: [8; 32],
-        schedule: Schedule::Everyday80,
+        vault: Address::new_unique(),
     }
+}
+
+/// The recipient's descriptor, and what its billing agent signs.
+fn inputs(vault: OrderVault, bill: Bill) -> (Vec<u8>, Vec<u8>) {
+    let descriptor = recipient();
+    let owner = named_fixture::descriptor(&descriptor);
+    let binding = InvoiceBinding {
+        directory_scope: [1; 32],
+        name_key: [2; 50],
+        dir_id: owner.dir_id,
+        record_seq: 0,
+        lease_era: 1,
+    };
+    let signed = InvoiceIssuer::from_seed(&[83; 32])
+        .attest(binding, &owner, vault, &bill)
+        .unwrap();
+    (descriptor, signed.invoice.to_vec())
 }
 
 #[test]
@@ -42,7 +60,7 @@ fn signed_invoice_survives_alias_replacement() {
     let pin = pay.pin();
     assert_eq!(pay.amount(), 100);
     assert_ne!(pay.invoice_pin(), pin);
-    for offset in [0, 8, 8 + 137, 200, saved.len() - 1] {
+    for offset in [0, 8, 8 + INVOICE, 200, saved.len() - 1] {
         let mut bad = saved.clone();
         bad[offset] ^= 1;
         assert!(matches!(
@@ -63,10 +81,35 @@ fn signed_invoice_survives_alias_replacement() {
     assert_eq!(ApprovedInvoice::restore(v, &saved, pin).unwrap().pin(), pin);
 }
 
+/// Two bills for the same lamports to the same account are one invoice on
+/// chain and two payments in the book.
+#[test]
+fn a_second_bill_of_the_same_amount_is_another_payment() {
+    let v = vault();
+    let issuer = InvoiceIssuer::from_seed(&[83; 32]).authority();
+    let mut d = Directory::new(v, &recipient(), 100, issuer, [62; 32]);
+    let mut review = |number: u8| {
+        let raw = inputs(
+            v,
+            Bill {
+                number: [number; 32],
+                ..bill(100)
+            },
+        )
+        .1;
+        d.review(&raw, &sign(d.binding, &raw)).unwrap()
+    };
+    let (january, february) = (review(1), review(2));
+    assert_eq!(january.invoice(), february.invoice());
+    assert_eq!(january.invoice_pin(), february.invoice_pin());
+    assert_ne!(january.id(), february.id());
+    assert_eq!(january.id(), review(1).id());
+}
+
 #[test]
 fn signed_delivery_is_bound_to_contact_lease_and_chain() {
     let v = vault();
-    let (descriptor, invoice) = inputs(v, 100);
+    let (descriptor, invoice) = inputs(v, bill(100));
     let mut d = Directory::new(
         v,
         &descriptor,
@@ -108,11 +151,16 @@ fn signed_delivery_is_bound_to_contact_lease_and_chain() {
         Some(BadSignature)
     );
     let mut altered = invoice.clone();
-    altered[137] ^= 1;
+    altered[INVOICE] ^= 1;
     assert_eq!(d.review(&altered, &signed).err(), Some(BadSignature));
-    for i in [8, 41, 49, 81, 105] {
+    // Another vault, another amount, no account, nobody to have it back, no number.
+    for (from, to) in [(8, 9), (40, 41), (48, 80), (98, 130), (130, 162)] {
         let mut bad = invoice.clone();
-        bad[i] ^= 1;
+        if to - from == 1 {
+            bad[from] ^= 1;
+        } else {
+            bad[from..to].fill(0);
+        }
         assert_eq!(
             d.review(&bad, &sign(d.binding, &bad)).err(),
             Some(InvalidInvoice)
@@ -126,7 +174,7 @@ fn signed_delivery_is_bound_to_contact_lease_and_chain() {
         Some(Contact(ContactError::Expired))
     );
     assert_ne!(d.book.snapshot().unwrap().1, head);
-    // Even an issuer-authorized replacement capsule requires fresh consent.
+    // Even an issuer's own replacement of the bill requires fresh consent.
     let replacement = d.review(&altered, &sign(d.binding, &altered)).unwrap();
     assert_eq!(replacement.approve(pin, 20).err(), Some(ApprovalMismatch));
 }
@@ -134,7 +182,7 @@ fn signed_delivery_is_bound_to_contact_lease_and_chain() {
 #[test]
 fn missing_or_stale_directory_never_supplies_a_destination() {
     let v = vault();
-    let (descriptor, invoice) = inputs(v, 100);
+    let (descriptor, invoice) = inputs(v, bill(100));
     let mut d = Directory::new(
         v,
         &descriptor,
@@ -195,7 +243,7 @@ fn signed_eth_order() {
     use named_fixture::{descriptor, Payer};
     let payer = Payer::new();
     let address = payer.descriptor();
-    let recipient = descriptor(&inputs(vault(), 100).0);
+    let recipient = descriptor(&recipient());
     let issuer = InvoiceIssuer::from_seed(&[55; 32]);
     let mut dir = Directory::enroll(
         &recipient,
