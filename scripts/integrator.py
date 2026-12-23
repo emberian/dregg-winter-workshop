@@ -54,6 +54,7 @@ HEAVY_BINS = ROOT / "heavy-bins"
 FLOOR_GB = 30                                        # no step starts with less free on /
 LIGHT_JOBS, LIGHT_MEM, LIGHT_S = 4, "8G", 300
 HEAVY_MEM, HEAVY_S = "48G", 3 * 3600
+WIDE_S = 3600                                        # gates of a feature set are built this often
 ARTIFACT_WAIT_S = 15 * 60                            # a batch waits this long for the newest artifacts
 GATES = "scripts/integrator-gates.tsv"
 
@@ -87,7 +88,7 @@ LOCK = threading.RLock()
 BINS = threading.Lock()      # held while the target or the gate tree may change
 S = {"gates": {}, "arts": {}, "artlog": [], "artseq": 0, "sbf": {}, "good": {}, "lean": {}, "emit": {},
      "emitted": None, "batches": [], "cargo_checked": None, "head": None,
-     "seen": [], "locks": {}}
+     "seen": [], "locks": {}, "wide": 0}
 KIDS = set()                 # process groups of running steps
 NOW = {}                     # thread -> what it is doing
 
@@ -817,6 +818,11 @@ def run_gate(src, g, exes, mem, limit, lg, who, threads):
     return {"status": st, "secs": s, "peak": pk, "log": str(lg), "note": note.strip()}
 
 
+def never(g, c, bid):
+    return {"line": g["line"], "lane": g["lane"], "status": "never-run", "commit": None, "since": c, "sincebatch": bid, "exe": None,
+            "seq": 0, "secs": 0, "peak": 0, "note": "", "log": ""}
+
+
 def record(g, res, commit, batch, exesha, seq):
     with LOCK:
         old = S["gates"].get(g["id"], {})
@@ -850,6 +856,9 @@ def batch_loop():
                     pick = e["commit"]       # the newest commit whose artifacts are its own
             if last in S["seen"] and pick in S["seen"] and S["seen"].index(pick) < S["seen"].index(last):
                 pick = last                  # never back to an older commit
+            if (LOOP / "pin").exists():      # one batch on a named commit
+                pick = (LOOP / "pin").read_text().strip()
+                (LOOP / "pin").unlink()
             if pick == last and not reqs:
                 doing("batch", "idle")
                 time.sleep(20)
@@ -898,6 +907,15 @@ def batch(c):
                 del S["gates"][k]
         for g, why in bad:
             record(g, {"status": "bad-row", "note": why, "log": "", "secs": 0, "peak": 0}, c, bid, None, 0)
+        # A feature set rebuilds its crate and what it depends on, so those gates take part once in WIDE_S
+        # (and when one is asked for); between two of these they keep their result.
+        wide = bool(S["batches"]) and time.time() - S["wide"] > WIDE_S
+        with LOCK:
+            for g in good:
+                if not g.get("request"):
+                    S["gates"].setdefault(g["id"], never(g, c, bid))
+        if not wide:
+            good = [g for g in good if not g["features"] or g.get("request")]
         swaps, ws = {}, Workspace.of(src, "Cargo.toml", c)
         for rnd in range(3):
             exe, err, libs, compiled = build(src, c, good, d)
@@ -911,6 +929,8 @@ def batch(c):
                 if i in compiled and n not in libs and not any(under(p, [ws.dir(i)]) for p, _ in swaps):
                     S["good"][n] = c
         t["build"] = time.time() - t0 - sum(t.values())
+        if wide:
+            S["wide"] = time.time()
         # What has to run: gates whose executable changed, or whose data did (files in the crate's
         # directories that are not Rust or Lean, artifacts, SBF programs), or that never ran.
         run, seq, shas = [], S["artseq"], {}
@@ -946,8 +966,7 @@ def batch(c):
                                   -S["gates"].get(g["id"], {}).get("secs", 60)))
         with LOCK:
             for g in slow:
-                S["gates"].setdefault(g["id"], {"line": g["line"], "lane": g["lane"], "status": "never-run", "commit": None,
-                                                "since": c, "sincebatch": bid, "exe": None, "seq": 0, "secs": 0, "peak": 0, "note": "", "log": ""})
+                S["gates"].setdefault(g["id"], never(g, c, bid))
                 S["gates"][g["id"]]["queued"] = {k: g[k] for k in ("exes", "sha", "dir", "name", "env", "filters", "args", "lane", "line", "id")} | {"commit": c, "batch": bid, "seq": seq}
         save()
     finally:
@@ -961,8 +980,7 @@ def batch(c):
         res = run_gate(src, g, g["exes"], LIGHT_MEM, LIGHT_S, d / f"gate-{i:03d}-{g['name']}.log", "batch", 4)
         if res["status"] in ("oom", "timeout") or res["secs"] > 240:
             with LOCK:
-                old = S["gates"].setdefault(g["id"], {"line": g["line"], "lane": g["lane"], "status": "never-run", "commit": None, "since": c,
-                                                      "sincebatch": bid, "exe": None, "seq": 0, "secs": 0, "peak": 0, "note": "", "log": ""})
+                old = S["gates"].setdefault(g["id"], never(g, c, bid))
                 old["slow"] = True
         if res["status"] in ("oom", "timeout") and not g.get("request"):
             with LOCK:
@@ -981,7 +999,7 @@ def batch(c):
     t["tests"] = time.time() - t0 - sum(t.values())
     with LOCK:
         S["batches"] = (S["batches"] + [{"id": bid, "commit": c, "arts": arts, "at": time.time(), "secs": round(time.time() - t0),
-                                         "stages": {k: round(v) for k, v in t.items()}, "ran": len(light), "slow": len(slow),
+                                         "stages": {k: round(v) for k, v in t.items()}, "ran": len(light), "slow": len(slow), "wide": wide,
                                          "red": sum(1 for g in light if S["gates"].get(g["id"], {}).get("status") not in ("green", None)),
                                          "swaps": [[p, g_, n] for (p, g_), n in swaps.items()], "dir": str(d)}])[-300:]
     log(f"batch {bid} {c[:9]}: {round(time.time() - t0)}s {t} light {len(light)} slow {len(slow)} swaps {len(swaps)}")
@@ -1050,7 +1068,7 @@ def write_verdict():
         o.append(f"Written {time.strftime('%m-%d %H:%M:%S %Z')}. origin/main is {str(S['head'])[:9]}; hbox load {os.getloadavg()[0]:.0f}, {free_gb()} GB free on /.")
         if b:
             o.append(f"Last batch {b['id']}: commit {b['commit'][:9]}, artifacts of {str(b['arts'])[:9]}, {b['secs']}s ("
-                     + ", ".join(f"{k} {v}s" for k, v in b["stages"].items()) + f"), {b['ran']} light gates run, {b['slow']} queued for the slow loop.")
+                     + ", ".join(f"{k} {v}s" for k, v in b["stages"].items()) + f"), {b['ran']} light gates run, {b['slow']} queued for the slow loop{', feature sets included' if b.get('wide') else ''}.")
             for p, at, n in b["swaps"]:
                 o.append(f"  substituted: {p} from {at[:9]}, because {n} did not compile")
         o.append("Now: " + "; ".join(f"{k} (since {v[0]}): {v[1]}" for k, v in sorted(NOW.items())))
