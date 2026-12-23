@@ -41,7 +41,7 @@ proximity bounds.
 |---|---|---|---|---|---|
 | Today's: binary, `GF(2^192)` | 55 to 77M | 61 to 84 | 194 to 300 KB | 0.4 to 2 s | ROM |
 | Today's, with products and their number cut (*estimate*) | 20 to 30M | the same: bytes set it | the same | the same | ROM |
-| **Prime field, one layer, saying "the binary check accepts"** (*estimate*) | 3 to 5M | 42 to 52 | 150 to 180 KB | 10 s and more | ROM |
+| **Prime field, one layer, saying "the binary check accepts"** (*estimate*) | 3 to 5M | 42 to 52 | 150 to 180 KB | minutes untuned, seconds to be shown | ROM |
 | The same, two layers, the inner one hashed with Poseidon2 (*estimate*) | 1 to 1.5M | 22 to 25 | 75 to 85 KB | more | ROM, and Poseidon2 as a hash |
 | Lattice opening (OuterLab71; Akita's figures) | over 100M | 20 and more to carry it, 80 and more to compute | 59 to 76 KB | seconds | Module-SIS |
 | Lattice fold a batch (PikkuFold) with a decider now and then | 2 to 3.4M a fold, and the batch's sum-checks | 3 to 5 for the fold | 11 to 17 KB for the fold | small | Module-SIS; the decider is not built |
@@ -96,9 +96,13 @@ proved Johnson regime with 20 bits of grinding (`Plan.plans_sound`), the convent
 
 | Values | Units | Proof | Upload | The products alone on L1, at 1,241 |
 |---|---|---|---|---|
-| 64 | 666,318 | 66,960 B | 19 tx | 0.08M |
-| 256 | 790,433 | 78,480 B | 22 tx | 0.32M |
-| 1,024 | 977,364 | 99,888 B | 28 tx | 1.27M |
+| 64 | 644,548 | 66,960 B | 19 tx | 0.08M |
+| 256 | 754,983 | 78,480 B | 22 tx | 0.32M |
+| 1,024 | 939,099 | 99,888 B | 28 tx | 1.27M |
+| 32,768 | 1,360,640 | 147,632 B | 42 tx | 40.7M |
+
+The last row is as many products as the check of a batch has. Its table is `2^27` cells; proving it took 258 s and 28 GB on 16 cores, with a prover
+that is not tuned.
 
 * **Lean, proved** (`Dsig/LastProof`): the product identity; the table of bits; both sum-checks against any prover; `accepted_run`: when the checks pass and
   the opening is true of the committed table, the bits are a run between the public ends, or the coins fell in one of six cases whose shares are bounded and
@@ -107,7 +111,7 @@ proved Johnson regime with 20 bits of grinding (`Plan.plans_sound`), the convent
 * **Rust** (`dsig-v2/crates/dsig-lastproof`): the prover, and the runs above, each with a changed bit in 9 places of the statement and 151 of the proof, all refused.
 
 Not proved: WHIR's soundness over a prime field, which `accepted_run` takes as its opening; that `X^6 - 31` is irreducible; that the public factors the program
-evaluates in closed form are the extensions the theorem names; that the program computes `Accepts` (the assembler's semantics has no system calls yet). The prover is not tuned.
+evaluates in closed form are the extensions the theorem names; that the program computes `Accepts` (the assembler's semantics has no system calls yet).
 
 ## What is left for the real one
 

@@ -39,8 +39,9 @@ def fRound3 := 15
 def fRound2 := 16
 def fWord := 17
 def fRootPower := 18
+def fMulAdd := 19
 /-- The queries of round `i` are function `fQueries + i`. -/
-def fQueries := 19
+def fQueries := 20
 
 def heap : Nat := 0x300000000
 /-- The transcript's digest, and eight bytes more that a read of the last field may touch. -/
@@ -181,7 +182,7 @@ def same (a b : Nat) : Gen Unit := put <| .seq [const r1 (.ofNat a), const r2 (.
 /-- The transcript takes in the bytes at `a`. -/
 def take (a len : Nat) : Gen Unit := put (.seq [const r1 (.ofNat a), const r2 (.ofNat len)] (.call fTake))
 /-- Every word of the elements at `a` is below `p`. -/
-def canonical (a count : Nat) : Gen Unit := put (.seq [const r2 (.ofNat a), const r3 (.ofNat (6 * count))] (.call fCanon))
+def canonical (a count : Nat) : Gen Unit := put (.seq [const r2 (.ofNat a), const r3 (.ofNat count)] (.call fCanon))
 /-- The challenge the digest gives as it is. -/
 def challengeTo (d : Nat) : Gen Unit := put (.seq [const r1 (.ofNat d)] (.call fChallenge))
 /-- A challenge after another. -/
@@ -243,7 +244,7 @@ def queriesF (p : Plan) (i cap rows final : Nat) (w : Places) : Code :=
       .seq [mov r1 r8, mov r2 r6, addi r2 (Int32.ofNat len), movi r3 (Int32.ofNat (r.D - r.cap)), const r4 (.ofNat cap)] (.call fPath),
       .ops [mov r1 r7, muli r1 24, const r0 (.ofNat w.values), add r1 r0, mov r2 r6, const r3 (.ofNat w.table)],
       if i = 0 then .seq [movi r4 (Int32.ofNat (2 ^ r.k / 4))] (.call fDotBase)
-      else .seq [st64 fp (-8) r1, mov r2 r6, movi r3 (Int32.ofNat (6 * 2 ^ r.k))] <| .seq (.call fCanon)
+      else .seq [st64 fp (-8) r1, mov r2 r6, movi r3 (Int32.ofNat (2 ^ r.k))] <| .seq (.call fCanon)
         (.seq [ld64 r1 fp (-8), mov r2 r6, const r3 (.ofNat w.table), movi r4 (Int32.ofNat (2 ^ r.k))] (.call fDotExt)),
       .seq [mov r1 r8, movi r2 (Int32.ofNat r.D)] (.call fRootPower),
       .ops [mov r1 r7, lsh r1 3, const r2 (.ofNat w.points), add r1 r2, st64 r1 0 r0],
@@ -531,7 +532,7 @@ def nameWords (p : Plan) : List UInt64 :=
 /-- The functions of the verifier of `p`, and the heap it uses. -/
 def verifier (p : Plan) : List Code × Nat :=
   let ((fs, ends), b) := (mainG p (nameWords p)).run {}
-  ([.seq (.all b.code.toList) [movi r0 0], mulF, addF, subF, dotBaseF, dotExtF fMul fAdd, canonF, tableF true fMul fSub, tableF false fMul fSub,
-    hornerBaseF, eqPowersF fMul (.ofNat ends), takeF, nextF, challengeF, pathF, round3F, round2F, wordF, rootPowerF] ++ fs, b.next - heap)
+  ([.seq (.all b.code.toList) [movi r0 0], productF false, addF, subF, dotBaseF, dotExtF fMulAdd, canonF, tableF true fMul fSub, tableF false fMul fSub,
+    hornerBaseF, eqPowersF fMul (.ofNat ends), takeF, nextF, challengeF, pathF, round3F, round2F, wordF, rootPowerF, productF true] ++ fs, b.next - heap)
 
 end SolanaLift.LastProof

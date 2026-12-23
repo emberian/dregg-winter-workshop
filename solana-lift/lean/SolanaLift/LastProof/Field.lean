@@ -50,14 +50,15 @@ def addProducts (fresh : Bool) (ps : List (Nat × Nat)) : List Insn := Id.run do
     held := held + 1
   return out
 
-/-- `r1 := r2 · r3`. The result may lie over the first factor, not over the second. -/
-def mulF : Code := .ops <|
+/-- `r1 := r2 · r3`, or `r1 := r1 + r2 · r3`. The result may lie over the first factor, not over the second. -/
+def productF (plus : Bool) : Code := .ops <|
   (List.range 6).map (fun i => ld32 (factor i) r2 (i16 (4 * i))) ++
   (List.range 6).flatMap fun k =>
     let high := (List.range 6).filterMap fun i => if k + 6 - i < 6 then some (i, k + 6 - i) else none
     let low := (List.range (k + 1)).map fun i => (i, k - i)
     (if high.isEmpty then [] else addProducts true high ++ [modp r9, muli r9 31]) ++
-    addProducts high.isEmpty low ++ [modp r9, st32 r1 (i16 (4 * k)) r9]
+    addProducts high.isEmpty low ++ (if plus then [ld32 r2 r1 (i16 (4 * k)), add r9 r2] else []) ++
+    [modp r9, st32 r1 (i16 (4 * k)) r9]
 
 /-- `r1 := r2 + r3`. -/
 def addF : Code := .ops <| (List.range 6).flatMap fun i =>
@@ -87,17 +88,16 @@ def dotBaseF : Code :=
   .ops <| (List.range 6).flatMap fun l => [ld64 r0 fp (acc l), st32 r1 (i16 (4 * l)) r0]
 
 /-- `r1 := Σ row[i] · table[i]` for `r4` elements at `r2` and at `r3`. -/
-def dotExtF (mulFn addFn : Nat) : Code :=
+def dotExtF (mulAddFn : Nat) : Code :=
   .seq (.ops ([mov r6 r2, mov r7 r3, mov r8 r4, mov r9 r1, movi r0 0] ++ (List.range 3).map fun i => st64 r1 (i16 (8 * i)) r0)) <|
   .loop
-    (.seq [mov r1 fp, addi r1 (-24), mov r2 r6, mov r3 r7] <| .seq (.call mulFn) <|
-     .seq [mov r1 r9, mov r2 r9, mov r3 fp, addi r3 (-24)] <| .seq (.call addFn)
-       [addi r6 24, addi r7 24, addi r8 (-1)])
+    (.seq [mov r1 r9, mov r2 r6, mov r3 r7] <| .seq (.call mulAddFn) [addi r6 24, addi r7 24, addi r8 (-1)])
     ⟨.ne, r8, .imm 0⟩
 
-/-- Every one of the `r3` words at `r2` is below `p`. -/
+/-- Every word of the `r3` elements at `r2` is below `p`. -/
 def canonF : Code :=
-  .loop (.seq [ld32 r0 r2 0] <| .seq (require ⟨.lt, r0, .imm P⟩) [addi r2 4, addi r3 (-1)]) ⟨.ne, r3, .imm 0⟩
+  .loop (.seq (.all <| (List.range 6).map fun i => .seq [ld32 r0 r2 (i16 (4 * i))] (require ⟨.lt, r0, .imm P⟩)) [addi r2 24, addi r3 (-1)])
+    ⟨.ne, r3, .imm 0⟩
 
 /-- At `r1` the `2^r3` products of the coordinates at `r2`: with `eq`, `Π (x_i ? r_i : 1 - r_i)`; without, `Π (x_i ? r_i : 1)`. -/
 def tableF (eq : Bool) (mulFn subFn : Nat) : Code :=
