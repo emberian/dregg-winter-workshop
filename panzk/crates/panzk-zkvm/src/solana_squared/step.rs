@@ -27,6 +27,7 @@
 //! * [`l1`] makes a proof L1 checks, at a cost that hardly grows with the batch, and [`l1_claims`] what L1 establishes the batch's
 //!   claims from, a treasury's floor among them by a certificate it checks itself ([`l1_floor`]). A short batch is cheaper run there
 //!   ([`dsig_solana_wire::ledger_run`]): [`Batch::l1_items`] is the tape in the form it reads.
+//! * [`closed`] checks a batch's claims in its own run, so that its proof leaves none.
 //! * [`span`] settles many batches there by one such proof.
 //! * [`last_wire`] makes the proof that a last proof, checked on L1 in place of it, is of.
 //!
@@ -35,6 +36,7 @@
 //! The digests here are 32 bytes; as the engine's 50-byte digests they end in 18 zeros ([`wide`]).
 
 pub mod claims;
+pub mod closed;
 pub mod fold;
 mod keys;
 pub mod l1;

@@ -135,6 +135,15 @@ signs, so the header cannot commit to something else. Who holds the data has eve
 **A span** (`step::span`) is consecutive batches settled on L1 by one proof. Their tapes one after another are one tape, and its run is from the
 first batch's root to the last's, with one digest each for all their claims, deposits and exits. L1 sees one batch, under one header.
 
+**A closed batch** (`step::closed`, Lean `SolanaSquaredBook/Closed`) leaves no claims: `outs[1..5]` is zero, and L1 settles it by its proof alone. The program
+`closedStepBook` has the step book's regions, and three more: an entry that runs the step and then walks the claims, and a region for each kind of claim that it checks itself.
+Both are messages of an entry of the queue, whose signer signed them on L1: one System transfer, or one `Transfer` of the SPL Token program by the account's owner. The second is
+a run of deployed bytecode: the region checks what the program's certificate asks of the accounts, and `paid_is_execution` says that `Svm.executeInstrN` of the ELF then leaves
+what the batch wrote. A batch with any other claim is settled as before. It is one run and no recursion: a proof that verifies the proof of the step and those of its claims
+would be of a program of 31 MB for two of them (`step::fold`), which no key on L1 has room for; this one has 229 kB, and the step book 166.
+Measured in LiteSVM, two transfers of tokens by mainnet's program and two of lamports, at Common128: proved in 2.5 s, checked with 64.0M units in 69 transactions, told and settled
+with 0.13M in three, and none about a claim.
+
 ## 4. What crosses between Solana and the ledger
 
 One shape goes both ways (`ledger_run::Crossing`, Lean `Crossing`): lamports, for whom, a kind, and the digest of what comes along.
@@ -354,6 +363,7 @@ the fees the kernel collects cannot be drawn to fund it.
 | L1 settles on | a quorum of the committee | the quorum, and L1's own run of the batch or check of its proof |
 | A dishonest quorum | can settle a false state | cannot; it can still withhold data or stop |
 | A batch with claims | settles: each member checks them | settles when L1 has established the same claims itself (`CLAIMS_*`, `claim_run`): legs and consents of Ed25519 keys, legs of programs' keys, transactions of Solana programs, and, where the instance names a checker of floors, treasuries' updates and upgrades |
+| A closed batch | | settles by its proof: it has no claims, and no `CLAIMS_*` call is made. Its vault names the key of the room `closed` |
 | Claims L1 cannot establish | | a post-quantum wallet's leg, a gate's: such a batch does not settle |
 | A dead committee | the same as on the right, if whoever opened the vault named a time for it (`V_WIND_SLOTS`), whose word it then is that the state is a step ledger's: the state is the last one that the committee signed for. If not, the vault stops | anybody winds it out after the lease and `V_WIND_SLOTS` more (`WIND_OUT`): `RECLAIM` returns deposits, `ESCAPE` pays accounts: whole, but a treasury by updates its floor allows. An account under a key of the row above has no way out, and had none before |
 | In `demo` | the first half | the second half, a batch with no claims |
@@ -513,6 +523,7 @@ gives a vault that names its step ledger neither pool nor notes, and a committee
 | `Samasika/Slashing.offline_or_ddosed_staker_never_slashed`, `others_do_not_matter`, `released_by_anyone`, `slash_takes_its_own`, `covered` | In every run of the vault: a staker that is away has all it put in; no staker waits for another; a conviction takes one staker's stake; the vault has what it owes to all | `staking.rs`, `solana_squared_e2e` `staking::` |
 | `Samasika/Slashing.slashable_while_drawn`, `Tables.table_at_start` | A stake is at risk while an epoch is drawn with it and for the window after; the vault has the table of each of the last epochs | `samasika::released_after`, `table_at` |
 | `Samasika/Checkpoint.span_exact`, `one_block_settles`, `span_goes_on` | The least window density that L1 works out is the whole chain's; a batch of one block settles after any gap; what settles is longer and later | `samasika::Tip::span` |
+| `SolanaSquaredBook/ClosedSound.closed_settles_on_l1`, `SolanaLift/SolanaSquaredClosed.closed_write_is_execution`, `paid_is_execution` | A proof without claims settles whoever signed: each Solana account written is written by a transfer that ran, whose message the queue carried for this instance, and what it wrote is what the runtime leaves, the Token program's bytecode included. No function that stands for L1's own execution (`Native`) is in the statement | `step/closed.rs` |
 | `SolanaSquaredBook/L1Claims.corrupt_committee_cannot_settle_unverified_claim`, `WindOut.windout_solvent`, `no_permanent_lock_under_dead_committee` | In a vault that names a step ledger: no quorum settles a claim L1 has not established; a frozen vault has the lamports of everybody, and each move that pays them out needs neither the committee nor the operator | `claim_run.rs`, `wind_out.rs`, `bridge.rs` |
 | `WindOut.who_could_move_it_can_leave`, `unread_key_never_moves`, `frozen_treasury_keeps_its_floor`, `treasury_has_a_next_update` | Whoever could take lamports out of an account by a leg on L1 can take as many out of the frozen vault; an account under a key nobody can show anything of moved in neither; a treasury is paid by updates no larger than its floor lets one be, and has a next one from every count | `wind_out.rs`, `bridge.rs` |
 | `WindOut.every_vk_account_can_escape_frozen_vault`, `proved_exit_keeps_the_floor`, `only_lamports_are_owed` | An account under any key goes on out of a frozen vault by proofs under that key, leg after leg, and each is one its floor allows. The vault holds lamports alone, so what else an account's port has is of the ledger's own mints | `wind_out.rs` `Escape::leaves`, for keys that are a `SemVm` book's (`claim_run::book_vk`). A wallet, a pool or a child ledger whose key is of another kind has no such book yet |

@@ -101,22 +101,22 @@ pub fn bind_and_draw_r0<E: ChallengeField>(
 }
 
 /// Bind the direct-bit checkpointed protocol's tag and statement before drawing the initial point.
-pub fn bind_and_draw_compact_r0(
+pub fn bind_and_draw_compact_r0<E: ChallengeField>(
     variant: Variant,
     num_instances: usize,
     boundary_statement: &[u8],
     transcript: &mut BinTranscript,
-) -> Result<Vec<BinExt>, GkrError> {
+) -> Result<Vec<E>, GkrError> {
     bind_direct(variant, num_instances, boundary_statement, transcript, Mode::Compact)
 }
 
 /// Bind the six-round checkpointed protocol and draw both high selector variables.
-pub fn bind_and_draw_quarter_r0(
+pub fn bind_and_draw_quarter_r0<E: ChallengeField>(
     variant: Variant,
     num_instances: usize,
     boundary_statement: &[u8],
     transcript: &mut BinTranscript,
-) -> Result<Vec<BinExt>, GkrError> {
+) -> Result<Vec<E>, GkrError> {
     bind_direct(variant, num_instances, boundary_statement, transcript, Mode::Quarter)
 }
 
@@ -841,7 +841,7 @@ mod compact_tests {
             }
 
             let mut pt = BinTranscript::new(b"quarter");
-            let r0 = bind_and_draw_quarter_r0(variant, n, b"mixed", &mut pt).unwrap();
+            let r0 = bind_and_draw_quarter_r0::<dsig_binfield::BinExt>(variant, n, b"mixed", &mut pt).unwrap();
             let (claims, proof) = prove_quarter_with_r0(&inputs, &r0, &mut pt);
             assert!(proof.has_valid_shape());
             assert_eq!(proof.rounds(), 6);
@@ -854,7 +854,7 @@ mod compact_tests {
             let decoded = GkrProof::from_bytes(&bytes).unwrap();
             assert_eq!(decoded, proof);
             let mut vt = BinTranscript::new(b"quarter");
-            let r0 = bind_and_draw_quarter_r0(variant, n, b"mixed", &mut vt).unwrap();
+            let r0 = bind_and_draw_quarter_r0::<dsig_binfield::BinExt>(variant, n, b"mixed", &mut vt).unwrap();
             let verified = verify_quarter_with_r0(variant, n, &r0, &decoded, &mut PlainVerifierAlgebra, &mut vt).unwrap();
             assert_eq!(claims, verified);
             assert_eq!(pt.challenge_ext(), vt.challenge_ext());
@@ -885,7 +885,7 @@ mod compact_tests {
                 }
             }
             let mut pt = BinTranscript::new(b"compact");
-            let r0 = bind_and_draw_compact_r0(variant, n, b"paired", &mut pt).unwrap();
+            let r0 = bind_and_draw_compact_r0::<dsig_binfield::BinExt>(variant, n, b"paired", &mut pt).unwrap();
             let (claims, proof) = prove_paired_compact_with_r0(&inputs, &r0, &mut pt);
             assert!(proof.has_valid_shape());
             assert_eq!(proof.element_count(), compact_gkr_element_count(variant, log));
@@ -898,7 +898,7 @@ mod compact_tests {
             let decoded = GkrProof::from_bytes(&bytes).unwrap();
             assert_eq!(decoded, proof);
             let mut vt = BinTranscript::new(b"compact");
-            let r0 = bind_and_draw_compact_r0(variant, n, b"paired", &mut vt).unwrap();
+            let r0 = bind_and_draw_compact_r0::<dsig_binfield::BinExt>(variant, n, b"paired", &mut vt).unwrap();
             let verified = verify_compact_with_r0(variant, n, &r0, &decoded, &mut PlainVerifierAlgebra, &mut vt).unwrap();
             assert_eq!(claims, verified);
             assert_eq!(pt.challenge_ext(), vt.challenge_ext());

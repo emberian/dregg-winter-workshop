@@ -2830,6 +2830,8 @@ fn the_prices_of_a_check_cover_what_l1_counts() {
 
 #[path = "solana_squared_l1/calls.rs"]
 mod calls;
+#[path = "solana_squared_l1/closed.rs"]
+mod closed;
 #[path = "solana_squared_l1/crossing.rs"]
 mod crossing;
 #[path = "solana_squared_l1/elf.rs"]

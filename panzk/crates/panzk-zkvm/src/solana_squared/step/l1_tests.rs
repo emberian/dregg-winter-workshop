@@ -96,6 +96,17 @@ fn programs(room: &str) -> Programs {
     Programs::read(room_at(room).parent().unwrap(), room).unwrap()
 }
 
+/// The key with no grinding: what the program checks of the drawn word is that its low bits are zero.
+fn without_grinding(mut key: Vec<u64>) -> Vec<u64> {
+    let ops = key[machine::k::OPS] as usize;
+    let unit = |key: &[u64], i: usize| (key[ops + i / 4] >> (16 * (i % 4))) as u16;
+    let grind = (0..key[machine::k::OPS + 1] as usize - 2)
+        .find(|i| unit(&key, *i) == machine::op::GRIND as u16 && unit(&key, i + 2) == 20 && unit(&key, i + 1) as u64 + 1 == key[machine::k::QUERY_DRAWS])
+        .unwrap();
+    key[ops + (grind + 2) / 4] &= !(0xffff << (16 * ((grind + 2) % 4)));
+    key
+}
+
 /// The shapes the emitter reads are the rooms'.
 #[test]
 fn the_shapes_are_the_rooms() {
@@ -149,14 +160,7 @@ fn a_changed_word_is_refused_where_it_is_read() {
     let room = ROOMS[0];
     let (p, _) = batch(1).prove_l1(Opening1::COMMON, &room.1.counts().unwrap(), [9; 32]).unwrap();
     let programs = programs(room.0);
-    let (mut key, book) = (p.key(&programs).unwrap(), &programs.book);
-    // No grinding: what the program checks of the drawn word is that its low bits are zero.
-    let ops = key[machine::k::OPS] as usize;
-    let unit = |key: &[u64], i: usize| (key[ops + i / 4] >> (16 * (i % 4))) as u16;
-    let grind = (0..key[machine::k::OPS + 1] as usize - 2)
-        .find(|i| unit(&key, *i) == machine::op::GRIND as u16 && unit(&key, i + 2) == 20 && unit(&key, i + 1) as u64 + 1 == key[machine::k::QUERY_DRAWS])
-        .unwrap();
-    key[ops + (grind + 2) / 4] &= !(0xffff << (16 * ((grind + 2) % 4)));
+    let (key, book) = (without_grinding(p.key(&programs).unwrap()), &programs.book);
     let words = p.words().unwrap();
     check(&key, book, &words, u64::MAX).unwrap();
     let (absorbed, n) = (key[machine::k::ABSORBED] as usize, words.len());
@@ -374,4 +378,41 @@ fn what_a_proof_is_made_of() {
             println!("  REGION r{k} {}: {} lanes of {} words, {} rows, {} terms", r.name, tiles.activations[k], r.system.word_count, r.system.num_rows(), r.system.terms.len());
         }
     }
+}
+
+/// A closed batch passes the machine under its room's key, and its proof names no claim.
+#[test]
+fn a_closed_batch_is_checked_a_piece_at_a_time() {
+    use super::super::closed::{CLOSED, Closed, FEE, Opening, Order, ROOM, Transfer, order};
+    let names = Opening { id: [3; 50], chain: [4; 50] };
+    let (programs, counts, opening) = (programs(ROOM), CLOSED.counts().unwrap(), Opening1::of_room(ROOM));
+    let mut b = Batch::new(names.instance(), &Ledger::genesis(vec![], &[]).unwrap());
+    b.deposit([77, 0, 0, 0], 1_000_000).unwrap();
+    let orders: Vec<Order> = (0..3)
+        .map(|i| {
+            let t = Transfer { src: [77, 0, 0, 0], dst: [88, 0, 0, 0], life: names.life(i), lamports: 1_000 + i };
+            order(&mut b, &t, FEE).unwrap();
+            Order { message: t.message(), accounts: vec![] }
+        })
+        .collect();
+    let t = std::time::Instant::now();
+    let (p, _) = Closed::new(b, names, &orders).unwrap().prove_l1(opening, &counts, [5; 32]).unwrap();
+    let proved = t.elapsed();
+    assert_eq!(p.statement.outs[1..5], [0; 4]);
+    let (key, words) = (p.key(&programs).unwrap(), p.words().unwrap());
+    let spent = check_in(&key, &programs.book, &words, 1_300_000, None).unwrap();
+    println!("{ROOM}: proved in {proved:?}, {} bytes ({} absorbed), key {} bytes, book {} bytes; {spent:?}", 8 * words.len(), 8 * key[machine::k::ABSORBED], 8 * key.len(), 8 * programs.book.len());
+    // Changed, it is refused where it is read, by a key that asks for no grinding: what the statement says of claims, roots, and the instance; every stretch
+    // of what the prover sends, the permutations' among them; and the leaves and nodes of the trees.
+    let key = without_grinding(key);
+    let refused = |i: usize| {
+        let mut w = words.clone();
+        w[i] ^= 1 << (i % 64);
+        check_in(&key, &programs.book, &w, u64::MAX, None).expect_err("a changed word");
+    };
+    check_in(&key, &programs.book, &words, u64::MAX, None).unwrap();
+    let (statement, header, absorbed) = (key[machine::k::STATEMENT] as usize, key[machine::k::HEADER] as usize, key[machine::k::ABSORBED] as usize);
+    [4, 11, 15, 19, 20, 21, 22, 23, 24, 31].into_iter().for_each(|i| refused(statement + i));
+    // The last word absorbed is the grinding's.
+    (header..absorbed - 1).step_by(1_009).chain((absorbed..words.len()).step_by(2_003)).for_each(refused);
 }

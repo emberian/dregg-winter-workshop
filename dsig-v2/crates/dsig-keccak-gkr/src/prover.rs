@@ -178,11 +178,11 @@ pub fn prove_with_r0<E: GkrField, C: GkrChannel<E>>(
 /// different tables. Bind their layout before r0 and discharge both, using
 /// identical committed words wherever both halves form a full permutation.
 #[must_use = "all four boundary claims must be discharged"]
-pub fn prove_paired_with_r0<C: GkrChannel>(
+pub fn prove_paired_with_r0<E: GkrField, C: GkrChannel<E>>(
     stacked: &[State],
-    r0: &[BinExt],
+    r0: &[E],
     ch: &mut C,
-) -> (Vec<BoundaryClaim>, GkrProof) {
+) -> (Vec<BoundaryClaim<E, E>>, GkrProof<E>) {
     let trace = time(Phase::Trace, || Trace::paired(stacked));
     let (_, _, claims, proof) = prove_boundaries(Variant::Keccak24Checkpointed, &trace, None, r0, ch, Mode::Packed);
     report("prove_paired", stacked.len());
@@ -192,11 +192,11 @@ pub fn prove_paired_with_r0<C: GkrChannel>(
 /// As [`prove_paired_with_r0`], using one bit per pack. Bind the compact tag
 /// with [`crate::bind_and_draw_compact_r0`] and verify via [`crate::verify_compact_with_r0`].
 #[must_use = "all four boundary claims must be discharged"]
-pub fn prove_paired_compact_with_r0<C: GkrChannel>(
+pub fn prove_paired_compact_with_r0<E: GkrField, C: GkrChannel<E>>(
     stacked: &[State],
-    r0: &[BinExt],
+    r0: &[E],
     ch: &mut C,
-) -> (Vec<BoundaryClaim>, GkrProof) {
+) -> (Vec<BoundaryClaim<E, E>>, GkrProof<E>) {
     let trace = time(Phase::Trace, || Trace::paired(stacked));
     let (_, _, claims, proof) = prove_boundaries(Variant::Keccak24Checkpointed, &trace, None, r0, ch, Mode::Compact);
     report("prove_paired", stacked.len());
@@ -210,11 +210,11 @@ pub fn prove_paired_compact_with_r0<C: GkrChannel>(
 /// Draw the initial point with [`crate::bind_and_draw_quarter_r0`] and verify
 /// with [`crate::verify_quarter_with_r0`], passing the size of one segment.
 #[must_use = "all eight boundary claims must be discharged"]
-pub fn prove_quarter_with_r0<C: GkrChannel>(
+pub fn prove_quarter_with_r0<E: GkrField, C: GkrChannel<E>>(
     stacked: &[State],
-    r0: &[BinExt],
+    r0: &[E],
     ch: &mut C,
-) -> (Vec<BoundaryClaim>, GkrProof) {
+) -> (Vec<BoundaryClaim<E, E>>, GkrProof<E>) {
     let trace = time(Phase::Trace, || Trace::segmented(stacked, 4));
     let (_, _, claims, proof) = prove_boundaries(Variant::Keccak24Checkpointed, &trace, None, r0, ch, Mode::Quarter);
     report("prove_quarter", stacked.len());

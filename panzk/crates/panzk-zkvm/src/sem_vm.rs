@@ -5299,7 +5299,7 @@ impl SemVmProgram {
             None => None,
         };
         let perm = match self.perm_co(layout, shape)? {
-            Some(co) if !skip_check("perm") => Some(sp.run_320("perm", &co, rng, t)?),
+            Some(co) if !skip_check("perm") => Some(sp.run_co("perm", &co.over::<E>(), rng, t)?),
             _ => None,
         };
         let mut companions = Vec::new();
@@ -5355,7 +5355,7 @@ impl SemVmProgram {
         let hash_link = self.build_link(LinkKind::Hash, layout, &entry, shape)?.map(PointerLinkCo::over::<E>);
         let exec_cos: Vec<PointerLinkCo<E>> = self.exec_links(layout, &entry, shape)?.into_iter().map(PointerLinkCo::over::<E>).collect();
         let adjacent_co = self.adjacent_co(layout, shape)?.map(AdjacentLinkCo::over::<E>);
-        let perm_co = self.perm_co(layout, shape)?.filter(|_| !skip_check("perm"));
+        let perm_co = self.perm_co(layout, shape)?.filter(|_| !skip_check("perm")).map(KeccakInPlaceCo::over::<E>);
         let companions = self.companions(&shape.region_lane_vars);
         let aligned_co = self.aligned_co(layout, shape)?.filter(|_| !skip_check("aligned"));
         let wiring_co = self.build_plain_wiring(layout, &entry, stmt, shape)?;
@@ -5410,7 +5410,7 @@ impl SemVmProgram {
             crate::transparent_child::run_shape("adjacent_link", || co.transparent_shape(layout));
         }
         if let (Some(co), Some(p)) = (&perm_co, &inner.perm) {
-            sv.run_320("perm", co, p, t)?;
+            sv.run_co("perm", co, p, t)?;
             crate::transparent_child::run_shape("perm", || co.transparent_shape(layout));
         }
         for (c, p) in companions.iter().zip(&inner.companions) {
@@ -7703,7 +7703,7 @@ pub struct SemTransparentInner<E: ChallengeField = BinExt> {
     /// The shift check of every adjacent call port ([`AdjacentLinkCo`]).
     pub adjacent: Option<AdjacentLinkProof<E>>,
     /// Every permutation port, on the regions' own words ([`KeccakInPlaceCo`]).
-    pub perm: Option<KeccakInPlaceProof>,
+    pub perm: Option<KeccakInPlaceProof<E>>,
     /// The companion tables of the aligned sponge ports, in region and port order.
     pub companions: Vec<SpongeProof<E>>,
     /// Every aligned port against its companion ([`AlignedLinkCo`]).
@@ -7808,7 +7808,7 @@ impl<E: ChallengeField> SemTransparentInner<E> {
             write_blob(out, &l.to_bytes());
         }
         write_opt_blob(out, self.adjacent.as_ref().map(AdjacentLinkProof::to_bytes));
-        write_opt_blob(out, self.perm.as_ref().map(KeccakInPlaceProof::to_bytes));
+        write_opt_blob(out, self.perm.as_ref().map(KeccakInPlaceProof::<E>::to_bytes));
         out.extend_from_slice(&u32::try_from(self.companions.len()).expect("companions fit u32").to_le_bytes());
         for c in &self.companions {
             write_blob(out, &c.to_bytes());
@@ -7872,7 +7872,7 @@ impl<E: ChallengeField> SemTransparentInner<E> {
         let adjacent = decode_opt(ab, AdjacentLinkProof::<E>::decode)?;
         let (pb, rem) = read_opt_blob(rest)?;
         rest = rem;
-        let perm = decode_opt(pb, KeccakInPlaceProof::from_bytes)?;
+        let perm = decode_opt(pb, KeccakInPlaceProof::<E>::decode)?;
         let n = count(&mut rest)?;
         let mut companions = Vec::with_capacity(n.min(64));
         for _ in 0..n {

@@ -958,8 +958,8 @@ impl ApprovedHidingPayload for crate::twist::mem_port::MemPortProof {
     }
 }
 
-impl payload_seal::Sealed for crate::keccak_in_place::KeccakInPlaceProof {}
-impl ApprovedHidingPayload for crate::keccak_in_place::KeccakInPlaceProof {
+impl<E: ChallengeField> payload_seal::Sealed for crate::keccak_in_place::KeccakInPlaceProof<E> {}
+impl<E: ChallengeField> ApprovedHidingPayload for crate::keccak_in_place::KeccakInPlaceProof<E> {
     fn payload_field_count(&self) -> Option<usize> {
         let boundaries = self.gkr.boundary_count();
         if !self.gkr.has_valid_shape() {

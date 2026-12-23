@@ -405,6 +405,9 @@ ssq18-l1-proof	panzk-zkvm	test:solana_squared_e2e	-	l1_checks l1_refuses	light	-
 ssq26-l1-claims	panzk-zkvm	lib	-	solana_squared::step::l1_claims::	light	-	--nocapture
 ssq26-l1-claims	dsig-solana-wire	lib	std	wind_out::	light	-	-
 ssq26-l1-claims	panzk-zkvm	test:solana_squared_e2e	-	l1_settles_claims l1_finds_out a_dead_committee a_frozen_vault proved::	heavy	-	--nocapture
+ssq-closed	dsig-slab	lib	-	keccak_in_place::	light	-	-
+ssq-closed	panzk-zkvm	lib	-	solana_squared::step::closed:: a_closed_batch	light	-	--nocapture
+ssq-closed	panzk-zkvm	test:solana_squared_e2e	-	closed::	light	-	--nocapture
 order-fill	dsig-solana-wire	lib	std	vault_order::	light	-	-
 order-fill	panzk-zkvm	test:solana_squared_e2e	-	an_order_is_filled_once_or_expires	light	-	--nocapture
 order-fill	dreggference-sdk	test:vault_order	-	an_order_is one_approval a_solver a_vaults the_program	light	-	-

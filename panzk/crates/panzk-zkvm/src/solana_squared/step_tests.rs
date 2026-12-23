@@ -185,6 +185,8 @@ fn the_program_is_leans() {
     let hex: String = step_book().book_digest().iter().map(|b| format!("{b:02x}")).collect();
     let lines = include_str!("../../artifacts/sem_vm/state_book_digests.txt");
     assert!(lines.lines().any(|l| l == format!("solana_squared_step.semstate {hex}")));
+    let hex: String = super::closed::closed_book().book_digest().iter().map(|b| format!("{b:02x}")).collect();
+    assert!(lines.lines().any(|l| l == format!("solana_squared_closed_step.semstate {hex}")));
 }
 
 #[test]
