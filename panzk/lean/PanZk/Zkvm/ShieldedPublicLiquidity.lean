@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Pool.NoteLedger
-import PanZk.Pool.SwapClearSlabEmit
-import PanZk.Zkvm.ProofFission
+import PanZk.Pool.SwapClearBest
+import PanZk.Zkvm.ProofFission.Clmm
 import PanZk.Zkvm.SemVmHiddenHvzk
 import Dsig.Tactics.KernelDecide
 
@@ -10,23 +10,27 @@ import Dsig.Tactics.KernelDecide
 
 An account of a SolanaSquared ledger holds `DRGPOOL5` notes: its balances are the kernel's, its commitment is of the notes. A
 *swap* is one leg of it. Each owner proves with its own key that a note of the account becomes an intent note and change
-(`pool5SpendCircuit`). One more proof (`clearCircuit`) pays every intent note by a payout note at one rate. What the two directions
-do not settle between them is one order to the public constant-product pool (`ProofFission.fill`), in the same transaction, so
-that the shielded owners and anybody else trade with one pool.
+(`pool5SpendCircuit`), for swaps up to a last slot. One more proof (`clearCircuit`) pays the intent notes by payout notes at one rate. What
+the two directions do not settle between them is one order to a public pool, in the same transaction, so that the shielded owners and
+anybody else trade with one pool. The leg also names the intents that the rate did not reach, by their commitments: nothing of theirs is spent.
 
 * `swap_is_an_act`: the proofs of a swap are a leg of the notes' ledger (`NoteLedger.Act`) that adds up, or something they hashed
   is broken. The notes it makes are the ones whose commitments the leg names.
-* `every_owner_is_paid`: whoever finds its intent note in a swap whose clearing holds has the payout note beside it, for the amount
-  the rate gives and at least its limit. The rate is the ratio of the two amounts the account moved (`rateOf`), so whoever clears has no
-  other price to give.
+* `every_owner_is_paid`: whoever finds its intent note among the spent ones of a swap has the payout note beside it, for the amount that the
+  rate gives for what was taken, at a rate that meets its limit; `whoever_is_passed_over`: whoever finds it among the others would have been
+  paid no more than its limit and `near` units.
+* `Shown.priced`: those who give what the pool was given are paid as the account was, to one part in `10,000`, and those who give the other asset
+  at least that price less `spread` parts. So whoever clears has no price of its own to give. What the batch is worth is in `SwapClearBest`.
 * `shielded_public_amm_zero_inflation`: in a transaction the kernel accepts, of each asset: what the spent notes had is what the new
   ones have, what the pool gained with its fees, what the transaction's other accounts gained, the proposer's fee and the rest.
+  `shielded_public_venue_zero_inflation` says it of any `ProofFission.Venue`, `shielded_public_clmm_zero_inflation` of a concentrated-liquidity pool.
 * `notes_always_covered`: over any legs, the account's balances cover its unspent notes.
 * `swap_views_simulated`: the messages of all of a swap's proofs are simulated from the circuits' shapes. The public words
-  (`SwapPub.words`) are the net amounts, the bounds of the rests, roots, nullifiers and commitments. That a commitment or a nullifier
+  (`SwapPub.words`) are the net amounts, the rate, the bounds of the rests, roots, nullifiers and commitments. That a commitment or a nullifier
   says nothing of its note is not proved here: it is the hash's, whose block has a salt of 192 bits.
 
-Whoever clears a batch learns the offers. It cannot take from them.
+Whoever clears a batch learns the offers. It cannot take from them. What an owner does when its intent is not filled is in
+`ShieldedIntentReclaim`.
 -/
 
 namespace PanZk.Zkvm.ShieldedPublicLiquidity
@@ -35,15 +39,13 @@ open PanZk.Bushel (DeltaVec AssetDelta)
 open PanZk.Pool.NoteLedger
 open PanZk.Pool.Pool5Spend (pool5SpendCircuit pool5SpendCircuit_sat_implies_valid ValidInput5 ValidOutput5 note5Tag pk5Tag own5Tag pkPrf5)
 open PanZk.Pool.PoolSpend (emptyLeaf hash32Lo)
-open PanZk.Pool.SwapClear (Intent Pair Rate Border Slot Filled SlotOk ClearOk Each gave got publics clearCircuit clearCircuit_sound termsTag
-  limit_satisfied_for_every_intent)
+open PanZk.Pool.SwapClear (Intent Pair Rate Border Slot Lot LotOk BackOk ClearOk Each gave got publics clearCircuit clearCircuit_sound termsTag
+  filled_or_out_of_reach none4)
 open PanZk.Zkvm.SolanaSquared (Asset Key Leg Config Backend L2State Exec native net ofDeltas net_append balanced_net apply clear_some exec_clears flow amounts)
 
 set_option autoImplicit false
 
 /-! ## A swap as its receiver sees it -/
-
-def none4 : List Word := List.replicate 4 0#64
 
 /-- An asset's id inside a note. -/
 def noteAsset (a : Asset) : List Word := [a, 0#64, 0#64, 0#64]
@@ -61,6 +63,8 @@ structure SpendPub where
   intent : List Word
   keep₀ : List Word
   keep₁ : List Word
+  /-- The last slot of a swap that may take it. -/
+  untilSlot : Nat
 
 structure SpendPub.Shaped (x : SpendPub) : Prop where
   anchor : x.anchor.length = 4
@@ -74,38 +78,82 @@ structure SpendPub.Shaped (x : SpendPub) : Prop where
 def SpendPub.words (scope binding : List Word) (x : SpendPub) : List Word :=
   x.anchor ++ scope ++ x.nf₀ ++ x.nf₁ ++ x.intent ++ x.keep₀ ++ x.keep₁ ++ none4 ++ [0#64] ++ binding
 
-/-- A swap: its spends, their payout notes, the lamports and tokens the account moves, and of the account's key the bounds of the rests and
-the least it trades with the pool: the price of a few units is all rounding (`Example.tooth_price_of_a_dust_order`). -/
+/-- A swap: its spends and their payout notes, the intents it passed over, the note of what is left of its first intent, the lamports and tokens
+the account moves, and the rate. Of the account's key are the bounds of the rests, how far the rate may be from the limit of what is not filled,
+how far from the account's own trade, and the least it trades with the pool: the price of a few units is all rounding
+(`Example.tooth_price_of_a_dust_order`). -/
 structure SwapPub where
   spends : List SpendPub
   payouts : List (List Word)
+  passed : List (List Word)
+  back : List Word
   lam : Int
   tok : Int
+  rate : Rate
   slack : Word × Word
+  near : Word
+  spread : Nat
   floor : Nat
 
 def border (n : Int) (slack : Word) : Border := ⟨BitVec.ofNat 64 n.toNat, BitVec.ofNat 64 (-n).toNat, slack⟩
 
-/-- The rate is the two amounts the account moves. -/
-def rateOf (lam tok : Int) : Rate := ⟨BitVec.ofNat 64 lam.natAbs, BitVec.ofNat 64 tok.natAbs⟩
+/-- `y` for `x` is no less than `gotten` for `gave`, but for `off` parts of `10,000`. -/
+def AsGood (off gave gotten x y : Nat) : Prop := gotten * x * (ProofFission.parts - off) ≤ y * gave * ProofFission.parts
+
+/-- Both directions are paid at the account's own trade: who gives what the pool was given, to one part, and the others to `spread` parts. -/
+def SwapPub.Priced (s : SwapPub) : Prop :=
+  s.lam < 0 ∧ 0 < s.tok ∧ AsGood 1 s.lam.natAbs s.tok.natAbs s.rate.a.toNat s.rate.b.toNat ∧
+      AsGood s.spread s.tok.natAbs s.lam.natAbs s.rate.d.toNat s.rate.c.toNat ∨
+    s.tok < 0 ∧ 0 < s.lam ∧ AsGood 1 s.tok.natAbs s.lam.natAbs s.rate.d.toNat s.rate.c.toNat ∧
+      AsGood s.spread s.lam.natAbs s.tok.natAbs s.rate.a.toNat s.rate.b.toNat
 
 def SwapPub.slots (s : SwapPub) (n : Nat) : List Slot :=
-  (s.spends.zip s.payouts).map (fun x => (x.1.intent, x.2)) ++ List.replicate (n - s.spends.length) (none4, none4)
+  (s.spends.zip s.payouts).map (fun x => (x.1.intent, x.2)) ++ (s.passed.map (·, none4) ++ List.replicate (n - s.spends.length - s.passed.length) (none4, none4))
 
 /-- The clearing's public words. -/
 def SwapPub.words (s : SwapPub) (token : Asset) (n : Nat) : List Word :=
-  publics (pairOf token) (rateOf s.lam s.tok) (border s.lam s.slack.1) (border s.tok s.slack.2) (s.slots n)
+  publics (pairOf token) s.rate s.near (border s.lam s.slack.1) (border s.tok s.slack.2) s.back (s.slots n)
 
-/-- **What a receiver checked**: a proof of each spend and one of the clearing, each of a satisfying trace. `d` is the tree's depth, `n` the
-clearing's slots. -/
-structure Shown (d n : Nat) (token : Asset) (scope binding : List Word) (s : SwapPub) : Prop where
-  sized : s.payouts.length = s.spends.length ∧ s.spends.length ≤ n
-  shaped : (∀ x ∈ s.spends, x.Shaped) ∧ ∀ y ∈ s.payouts, y.length = 4
-  lengths : scope.length = 4 ∧ binding.length = 4
+/-- **What a receiver checked** at `slot`: a proof of each spend and one of the clearing, each of a satisfying trace. `d` is the tree's depth, `n`
+the clearing's slots, and `bind` what a spend is bound to for its last slot. -/
+structure Shown (d n : Nat) (token : Asset) (scope : List Word) (bind : Nat → List Word) (slot : Nat) (s : SwapPub) : Prop where
+  sized : s.payouts.length = s.spends.length ∧ s.spends.length + s.passed.length ≤ n ∧ s.spends ≠ []
+  shaped : (∀ x ∈ s.spends, x.Shaped) ∧ (∀ y ∈ s.payouts, y.length = 4) ∧ (∀ y ∈ s.passed, y.length = 4) ∧ s.back.length = 4
+  /-- The tree takes no note of the empty leaf's commitment. -/
+  notes : ∀ y ∈ s.payouts, y ≠ none4
+  lengths : scope.length = 4 ∧ ∀ u, (bind u).length = 4
+  inTime : ∀ x ∈ s.spends, slot ≤ x.untilSlot
   amounts : s.lam.natAbs < 2 ^ 63 ∧ s.tok.natAbs < 2 ^ 63
   floor : s.floor ≤ s.lam.natAbs ∧ s.floor ≤ s.tok.natAbs
-  spend : ∀ x ∈ s.spends, ∃ w, (pool5SpendCircuit d).Sat (x.words scope binding) w
+  priced : s.Priced
+  /-- What lies between the two rates is the account's. -/
+  one : s.rate.b.toNat * s.rate.c.toNat ≤ s.rate.a.toNat * s.rate.d.toNat
+  spend : ∀ x ∈ s.spends, ∃ w, (pool5SpendCircuit d).Sat (x.words scope (bind x.untilSlot)) w
   clear : ∃ w, (clearCircuit n).Sat (s.words token n) w
+
+theorem SwapPub.slots_shapes {d n : Nat} {token : Asset} {scope : List Word} {bind : Nat → List Word} {slot : Nat} {s : SwapPub}
+    (h : Shown d n token scope bind slot s) : PanZk.Pool.SwapClear.Shapes n (pairOf token) s.back (s.slots n) where
+  a := rfl
+  b := rfl
+  back := h.shaped.2.2.2
+  slots := by
+    have := h.sized
+    simp only [SwapPub.slots, List.length_append, List.length_map, List.length_zip, List.length_replicate]; omega
+  each x hx := by
+    rcases List.mem_append.1 hx with hx | hx
+    · obtain ⟨y, hy, rfl⟩ := List.mem_map.1 hx
+      exact ⟨(h.shaped.1 _ (List.of_mem_zip hy).1).intent, h.shaped.2.1 _ (List.of_mem_zip hy).2⟩
+    · rcases List.mem_append.1 hx with hx | hx
+      · obtain ⟨y, hy, rfl⟩ := List.mem_map.1 hx; exact ⟨h.shaped.2.2.1 _ hy, rfl⟩
+      · rw [List.eq_of_mem_replicate hx]; exact ⟨rfl, rfl⟩
+
+/-- The clearing's trace, opened. -/
+theorem Shown.opens {d n : Nat} {token : Asset} {scope : List Word} {bind : Nat → List Word} {slot : Nat} {s : SwapPub}
+    (h : Shown d n token scope bind slot s) :
+    ∃ fs, ClearOk (pairOf token) s.rate s.near.toNat (border s.lam s.slack.1) (border s.tok s.slack.2) s.back (s.slots n) fs := by
+  obtain ⟨w, sat⟩ := h.clear
+  have sh := SwapPub.slots_shapes h
+  exact clearCircuit_sound sh.a sh.b sh.back sh.slots sh.each sat
 
 /-! ## A spend, opened -/
 
@@ -136,12 +184,12 @@ theorem spend_opens (hd : 2 * d < 64) {binding : List Word} {x : SpendPub} (hx :
     ⟨⟨ha, y₀.howner, y₀.happ, y₀.hsalt⟩, ⟨ha, y₁.howner, y₁.happ, y₁.hsalt⟩, ⟨ha, y₂.howner, y₂.happ, y₂.hsalt⟩⟩, ⟨rfl, rfl, rfl, rfl⟩, ?_⟩
   simpa using bal
 
-theorem spends_open (hd : 2 * d < 64) {binding : List Word} (hs : scope.length = 4) (hb : binding.length = 4) : ∀ {l : List SpendPub},
-    (∀ x ∈ l, x.Shaped) → (∀ x ∈ l, ∃ w, (pool5SpendCircuit d).Sat (x.words scope binding) w) → ∃ os : List (SpendOpen d scope), Each SpendOpen.Of l os
+theorem spends_open (hd : 2 * d < 64) {bind : Nat → List Word} (hs : scope.length = 4) (hb : ∀ u, (bind u).length = 4) : ∀ {l : List SpendPub},
+    (∀ x ∈ l, x.Shaped) → (∀ x ∈ l, ∃ w, (pool5SpendCircuit d).Sat (x.words scope (bind x.untilSlot)) w) → ∃ os : List (SpendOpen d scope), Each SpendOpen.Of l os
   | [], _, _ => ⟨[], .nil⟩
   | x :: l, hl, sat => by
     obtain ⟨w, h⟩ := sat x List.mem_cons_self
-    obtain ⟨o, ho⟩ := spend_opens hd (hl x List.mem_cons_self) hs hb h
+    obtain ⟨o, ho⟩ := spend_opens hd (hl x List.mem_cons_self) hs (hb _) h
     obtain ⟨os, h⟩ := spends_open hd hs hb (fun y m => hl y (List.mem_cons_of_mem _ m)) fun y m => sat y (List.mem_cons_of_mem _ m)
     exact ⟨o :: os, .cons ho h⟩
 
@@ -156,71 +204,90 @@ structure SpendOpen.Hashed (Q : Asked) (o : SpendOpen d scope) : Prop where
 /-! ## Intents as notes -/
 
 def asNote (p : Pair) (i : Intent) : Note := ⟨p.pick i.gives, i.amount, i.owner, termsTag i.owner i.least i.saltOut (p.pick (!i.gives)), i.saltIn⟩
-def payNote (p : Pair) (x : Filled) : Note := ⟨p.pick (!x.1.gives), x.2, x.1.owner, none4, x.1.saltOut⟩
+def payNote (p : Pair) (i : Intent) (paid : Word) : Note := ⟨p.pick (!i.gives), paid, i.owner, none4, i.saltOut⟩
+def leftNote (p : Pair) (i : Intent) (take : Word) : Note := ⟨p.pick i.gives, i.amount - take, i.owner, none4, i.saltIn⟩
 
 theorem asNote_cm (p : Pair) (i : Intent) : (asNote p i).cm = i.note p := rfl
-theorem payNote_cm (p : Pair) (x : Filled) : (payNote p x).cm = x.1.payout p x.2 := rfl
+theorem payNote_cm (p : Pair) (i : Intent) (paid : Word) : (payNote p i paid).cm = i.payout p paid := rfl
+theorem leftNote_cm (p : Pair) (i : Intent) (take : Word) : (leftNote p i take).cm = i.back p (i.amount - take) := rfl
 
-/-- What the clearing's trace hashed of its notes. -/
-def ClearHashed (Q : Asked) (p : Pair) (fs : List (Option Filled)) : Prop :=
-  ∀ x, some x ∈ fs → Q note5Tag (asNote p x.1).block ∧ Q note5Tag (payNote p x).block
+/-- What the clearing's trace hashed of its notes: a slot's intent, its payout, and of the first slot what is left. -/
+structure ClearHashed (Q : Asked) (p : Pair) (fs : List Lot) : Prop where
+  filled : ∀ i take paid, Lot.filled i take paid ∈ fs → Q note5Tag (asNote p i).block ∧ Q note5Tag (payNote p i paid).block
+  passed : ∀ i, Lot.passed i ∈ fs → Q note5Tag (asNote p i).block
+  left : ∀ i take paid, fs.head? = some (.filled i take paid) → Q note5Tag (leftNote p i take).block
 
 theorem asNote_shaped {p : Pair} (ha : p.a.length = 4) (hb : p.b.length = 4) {i : Intent} (h : i.Shaped) : (asNote p i).Shaped :=
   ⟨PanZk.Pool.SwapClear.Pair.pick_length ha hb _, h.1, rfl, h.2.1⟩
-theorem payNote_shaped {p : Pair} (ha : p.a.length = 4) (hb : p.b.length = 4) {x : Filled} (h : x.1.Shaped) : (payNote p x).Shaped :=
+theorem payNote_shaped {p : Pair} (ha : p.a.length = 4) (hb : p.b.length = 4) {i : Intent} (h : i.Shaped) (paid : Word) : (payNote p i paid).Shaped :=
   ⟨PanZk.Pool.SwapClear.Pair.pick_length ha hb _, h.1, rfl, h.2.2⟩
+theorem leftNote_shaped {p : Pair} (ha : p.a.length = 4) (hb : p.b.length = 4) {i : Intent} (h : i.Shaped) (take : Word) : (leftNote p i take).Shaped :=
+  ⟨PanZk.Pool.SwapClear.Pair.pick_length ha hb _, h.1, rfl, h.2.1⟩
 
-/-- Every slot of a spend is filled, by the intent the spend made. -/
-theorem slots_match {Q : Asked} {p : Pair} {r : Rate} (ha : p.a.length = 4) (hb : p.b.length = 4) : ∀ {xs : List SpendPub} {os : List (SpendOpen d scope)}
-    {ys : List (List Word)} {fs : List (Option Filled)} {n : Nat}, Each SpendOpen.Of xs os → ys.length = xs.length →
-    Each (SlotOk p r) ((xs.zip ys).map (fun x => (x.1.intent, x.2)) ++ List.replicate n (none4, none4)) fs → (∀ o ∈ os, o.Hashed Q) →
-    ClearHashed Q p fs →
-    (∃ ps : List Filled, fs = ps.map some ++ List.replicate n none ∧ os.map (·.intent) = ps.map (asNote p ·.1) ∧ ys = ps.map fun x => (payNote p x).cm) ∧
-      (∀ x, some x ∈ fs → x.1.Shaped) ∨ Collide Q
-  | [], _, [], fs, n, .nil, _, h, _, hq => by
-    simp only [List.zip_nil_left, List.map_nil, List.nil_append] at h
-    -- The slots past the spends are empty.
-    have : ∀ (n : Nat) {fs : List (Option Filled)}, Each (SlotOk p r) (List.replicate n (none4, none4)) fs → ClearHashed Q p fs →
-        fs = List.replicate n none ∨ Collide Q := by
-      intro n
-      induction n with
-      | zero => intro fs h _; cases h; exact .inl rfl
-      | succ n ih =>
-        intro fs h hq
-        rw [List.replicate_succ] at h
-        cases h with
-        | cons h t =>
-          rename_i f m
-          rcases ih t (fun x hx => hq x (List.mem_cons_of_mem _ hx)) with e | c
-          rotate_left
-          · exact .inr c
-          cases f with
-          | none => exact .inl (by rw [e, List.replicate_succ])
-          | some x => exact .inr (.inr ⟨_, _, (hq x List.mem_cons_self).1, (Prod.mk.inj h.2.1).1.symm⟩)
-    rcases this n h hq with rfl | c
-    · refine .inl ⟨⟨[], rfl, rfl, rfl⟩, fun x hx => ?_⟩
-      have := List.eq_of_mem_replicate hx; cases this
-    · exact .inr c
-  | x :: xs, o :: os, y :: ys, f :: fs, n, .cons ho hos, len, .cons h t, ho', hq => by
-    have rest := slots_match ha hb (n := n) hos (Nat.succ.inj len) t (fun o m => ho' o (List.mem_cons_of_mem _ m))
-      (fun x hx => hq x (List.mem_cons_of_mem _ hx))
-    rcases rest with ⟨⟨ps, e₁, e₂, e₃⟩, sh⟩ | c
+/-- An intent that was filled, what was taken of it and what it was paid. -/
+structure Deal where
+  intent : Intent
+  take : Word
+  paid : Word
+
+def Deal.lot (x : Deal) : Lot := .filled x.intent x.take x.paid
+
+/-- Slots without a payout fill nothing: they give nothing and are paid nothing. -/
+theorem unpaid_slots {Q : Asked} {p : Pair} {r : Rate} {near : Nat} : ∀ {ss : List Slot} {fs : List Lot}, Each (LotOk p r near) ss fs →
+    (∀ s ∈ ss, s.2 = none4) → (∀ i take paid, Lot.filled i take paid ∈ fs → Q note5Tag (payNote p i paid).block) →
+    (∀ b, gave b fs = 0 ∧ got b fs = 0) ∨ Collide Q
+  | _, _, .nil, _, _ => .inl fun _ => ⟨rfl, rfl⟩
+  | s :: _, f :: fs, .cons h t, hs, hq => by
+    rcases unpaid_slots t (fun x m => hs x (List.mem_cons_of_mem _ m)) (fun i k n m => hq i k n (List.mem_cons_of_mem _ m)) with e | c
     rotate_left
     · exact .inr c
-    have qo := (ho' o List.mem_cons_self).intent
     cases f with
-    | none => exact .inr (.inr ⟨_, _, qo, ho.cms.1.trans (Prod.mk.inj h).1⟩)
-    | some f =>
+    | empty => exact .inl e
+    | passed i => exact .inl e
+    | filled i take paid =>
+      refine .inr (.inr ⟨_, _, hq i take paid List.mem_cons_self, ?_⟩)
+      have : s.2 = i.payout p paid := by have := h.2.1; rw [this]
+      exact this.symm.trans (hs s List.mem_cons_self)
+
+/-- The lots of a list of slots in two parts are in two parts. -/
+theorem Each.split {A B : Type} {P : A → B → Prop} : ∀ {l l' : List A} {m : List B}, Each P (l ++ l') m → ∃ m₁ m₂, m = m₁ ++ m₂ ∧ Each P l m₁ ∧ Each P l' m₂
+  | [], _, m, h => ⟨[], m, rfl, .nil, h⟩
+  | _ :: _, _, _ :: _, .cons h t => by
+    obtain ⟨m₁, m₂, rfl, h₁, h₂⟩ := Each.split t
+    exact ⟨_ :: m₁, m₂, rfl, .cons h h₁, h₂⟩
+
+/-- Every spend's intent was filled: by the intent the spend made. -/
+theorem spends_match {Q : Asked} {p : Pair} {r : Rate} {near : Nat} (ha : p.a.length = 4) (hb : p.b.length = 4) : ∀ {xs : List SpendPub}
+    {os : List (SpendOpen d scope)} {ys : List (List Word)} {fs : List Lot}, Each SpendOpen.Of xs os → ys.length = xs.length →
+    Each (LotOk p r near) ((xs.zip ys).map (fun x => (x.1.intent, x.2))) fs → (∀ y ∈ ys, y ≠ none4) → (∀ o ∈ os, o.Hashed Q) →
+    (∀ i take paid, Lot.filled i take paid ∈ fs → Q note5Tag (asNote p i).block) →
+    (∃ ps : List Deal, fs = ps.map Deal.lot ∧ os.map (·.intent) = ps.map (asNote p ·.intent) ∧ ys = ps.map (fun x => (payNote p x.intent x.paid).cm) ∧
+      ∀ x ∈ ps, x.intent.Shaped) ∨ Collide Q
+  | [], _, [], fs, .nil, _, h, _, _, _ => by
+    simp only [List.zip_nil_left, List.map_nil] at h
+    cases h; exact .inl ⟨[], rfl, rfl, rfl, fun _ h => absurd h List.not_mem_nil⟩
+  | x :: xs, o :: os, y :: ys, f :: fs, .cons ho hos, len, .cons h t, hy, ho', hq => by
+    have rest := spends_match ha hb hos (Nat.succ.inj len) t (fun y m => hy y (List.mem_cons_of_mem _ m)) (fun o m => ho' o (List.mem_cons_of_mem _ m))
+      (fun i k n m => hq i k n (List.mem_cons_of_mem _ m))
+    rcases rest with ⟨ps, e₁, e₂, e₃, sh⟩ | c
+    rotate_left
+    · exact .inr c
+    have ny := hy y List.mem_cons_self
+    cases f with
+    | empty => exact absurd (Prod.mk.inj h).2 ny
+    | passed i => exact absurd (Prod.mk.inj h.2.1).2 ny
+    | filled i take paid =>
       obtain ⟨hi, e, _⟩ := h
       obtain ⟨ei, ey⟩ := Prod.mk.inj e
-      rcases Note.cm_inj ho.shaped.1 (asNote_shaped ha hb hi) qo (hq f List.mem_cons_self).1 (ho.cms.1.trans ei) with same | c
+      rcases Note.cm_inj ho.shaped.1 (asNote_shaped ha hb hi) (ho' o List.mem_cons_self).intent (hq i take paid List.mem_cons_self) (ho.cms.1.trans ei)
+        with same | c
       rotate_left
       · exact .inr c
-      refine .inl ⟨⟨f :: ps, by rw [e₁]; rfl, ?_, ?_⟩, fun z hz => ?_⟩
+      refine .inl ⟨⟨i, take, paid⟩ :: ps, by rw [e₁]; rfl, ?_, ?_, fun z hz => ?_⟩
       · rw [List.map_cons, List.map_cons, same, e₂]
       · rw [List.map_cons, ← e₃]; exact congrArg (· :: ys) ey
-      · rcases List.mem_cons.1 hz with hz | hz
-        · cases hz; exact hi
+      · rcases List.mem_cons.1 hz with rfl | hz
+        · exact hi
         · exact sh z hz
 
 /-! ## The sums -/
@@ -228,23 +295,39 @@ theorem slots_match {Q : Asked} {p : Pair} {r : Rate} (ha : p.a.length = 4) (hb 
 theorem pick_eq {p : Pair} (ne : p.a ≠ p.b) (b c : Bool) : p.pick b = p.pick c ↔ b = c := by
   cases b <;> cases c <;> simp [Pair.pick, ne, Ne.symm ne]
 
-theorem gave_total {p : Pair} (ne : p.a ≠ p.b) (b : Bool) (n : Nat) : ∀ ps : List Filled,
-    gave b (ps.map some ++ List.replicate n none) = total (p.pick b) (ps.map (asNote p ·.1))
-  | [] => by induction n with
-    | zero => rfl
-    | succ n ih => simpa [List.replicate_succ, gave, total] using ih
-  | (i, paid) :: ps => by
-    simp only [List.map_cons, List.cons_append, gave, total, asNote, pick_eq ne]
-    rw [gave_total ne b n ps]; rfl
+theorem gave_append (b : Bool) : ∀ l m : List Lot, gave b (l ++ m) = gave b l + gave b m
+  | [], m => by simp [gave]
+  | f :: l, m => by cases f <;> simp only [List.cons_append, gave, gave_append b l m] <;> omega
+theorem got_append (b : Bool) : ∀ l m : List Lot, got b (l ++ m) = got b l + got b m
+  | [], m => by simp [got]
+  | f :: l, m => by cases f <;> simp only [List.cons_append, got, got_append b l m] <;> omega
 
-theorem got_total {p : Pair} (ne : p.a ≠ p.b) (b : Bool) (n : Nat) : ∀ ps : List Filled,
-    got b (ps.map some ++ List.replicate n none) = total (p.pick b) (ps.map (payNote p))
-  | [] => by induction n with
-    | zero => rfl
-    | succ n ih => simpa [List.replicate_succ, got, total] using ih
-  | (i, paid) :: ps => by
-    simp only [List.map_cons, List.cons_append, got, total, payNote, pick_eq ne]
-    rw [got_total ne b n ps]
+theorem total_cons (a : List Word) (n : Note) (l : List Note) : total a (n :: l) = (if n.asset = a then n.amount.toNat else 0) + total a l := rfl
+theorem gave_deal (b : Bool) (x : Deal) (l : List Lot) : gave b (x.lot :: l) = (if x.intent.gives = b then x.take.toNat else 0) + gave b l := rfl
+
+theorem gave_total {p : Pair} (ne : p.a ≠ p.b) (b : Bool) : ∀ ps : List Deal, (∀ x ∈ ps, x.take = x.intent.amount) →
+    gave b (ps.map Deal.lot) = total (p.pick b) (ps.map (asNote p ·.intent))
+  | [], _ => rfl
+  | x :: ps, h => by
+    rw [List.map_cons, List.map_cons, gave_deal, total_cons, h x List.mem_cons_self, gave_total ne b ps fun x m => h x (List.mem_cons_of_mem _ m)]
+    simp only [asNote, pick_eq ne]
+
+/-- What the first intent gives is what was taken of it and what is left. -/
+theorem gave_total_first {p : Pair} (ne : p.a ≠ p.b) (b : Bool) {i : Intent} {take paid : Word} (le : take.toNat ≤ i.amount.toNat) (ps : List Deal)
+    (h : ∀ x ∈ ps, x.take = x.intent.amount) : gave b ((⟨i, take, paid⟩ :: ps).map Deal.lot) + total (p.pick b) [leftNote p i take] =
+      total (p.pick b) ((⟨i, take, paid⟩ :: ps).map (asNote p ·.intent)) := by
+  have s : (i.amount - take).toNat = i.amount.toNat - take.toNat := BitVec.toNat_sub_of_le (BitVec.le_def.2 le)
+  rw [List.map_cons, List.map_cons, gave_deal, total_cons, total_cons, gave_total ne b ps h]
+  simp only [asNote, leftNote, pick_eq ne, s, total]
+  split <;> omega
+
+theorem got_total {p : Pair} (ne : p.a ≠ p.b) (b : Bool) : ∀ ps : List Deal,
+    got b (ps.map Deal.lot) = total (p.pick b) (ps.map fun x => payNote p x.intent x.paid)
+  | [] => rfl
+  | ⟨i, take, paid⟩ :: ps => by
+    have ih := got_total ne b ps
+    simp only [List.map_cons, Deal.lot, got, total, payNote, pick_eq ne] at ih ⊢
+    rw [ih]
     congr 1
     cases i.gives <;> cases b <;> simp
 
@@ -286,8 +369,8 @@ theorem border_even {n : Int} {slack : Word} (h : n.natAbs < 2 ^ 63) {x y : Nat}
   rw [Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)] at e
   omega
 
-/-- The notes a swap makes, as its leg names them: the payouts, then each spend's change. -/
-def SwapPub.made (s : SwapPub) : List (List Word) := s.payouts ++ s.spends.flatMap fun x => [x.keep₀, x.keep₁]
+/-- The notes a swap makes, as its leg names them: the payouts, what is left of the first intent, then each spend's change. -/
+def SwapPub.made (s : SwapPub) : List (List Word) := s.payouts ++ s.back :: s.spends.flatMap fun x => [x.keep₀, x.keep₁]
 
 theorem keeps_cm : ∀ {xs : List SpendPub} {os : List (SpendOpen d scope)}, Each SpendOpen.Of xs os →
     (os.flatMap fun o => [o.keep₀, o.keep₁]).map Note.cm = xs.flatMap fun x => [x.keep₀, x.keep₁]
@@ -306,61 +389,80 @@ structure IsSwap (p : Pair) (s : SwapPub) (os : List (SpendOpen d scope)) (t : A
 
 /-- **The proofs of a swap are a leg that adds up.** The traces have openings of every spend and intents of every slot; and for whatever
 blocks `Q` cover what they hashed, the leg they make conserves every asset, or `Q` has a collision. -/
-theorem swap_is_an_act (hd : 2 * d < 64) {n : Nat} {token : Asset} (ne : token ≠ native) {binding : List Word} {s : SwapPub}
-    (h : Shown d n token scope binding s) : ∃ (os : List (SpendOpen d scope)) (fs : List (Option Filled)),
+theorem swap_is_an_act (hd : 2 * d < 64) {n : Nat} {token : Asset} (ne : token ≠ native) {bind : Nat → List Word} {slot : Nat} {s : SwapPub}
+    (h : Shown d n token scope bind slot s) : ∃ (os : List (SpendOpen d scope)) (fs : List Lot),
       Each SpendOpen.Of s.spends os ∧
-      ClearOk (pairOf token) (rateOf s.lam s.tok) (border s.lam s.slack.1) (border s.tok s.slack.2) (s.slots n) fs ∧
+      ClearOk (pairOf token) s.rate s.near.toNat (border s.lam s.slack.1) (border s.tok s.slack.2) s.back (s.slots n) fs ∧
       ∀ Q : Asked, (∀ o ∈ os, o.Hashed Q) → ClearHashed Q (pairOf token) fs →
         (∃ t : Act d scope, IsSwap (pairOf token) s os t ∧ t.Hashed Q) ∨ Collide Q := by
   obtain ⟨os, ho⟩ := spends_open hd h.lengths.1 h.lengths.2 h.shaped.1 h.spend
-  obtain ⟨w, sat⟩ := h.clear
+  obtain ⟨fs, ok⟩ := h.opens
   have pa : (pairOf token).a.length = 4 := rfl
   have pb : (pairOf token).b.length = 4 := rfl
   have np := pairOf_ne ne
-  obtain ⟨fs, ok⟩ := clearCircuit_sound pa pb (slots := s.slots n) (by
-      simp only [SwapPub.slots, List.length_append, List.length_map, List.length_zip, List.length_replicate]
-      have := h.sized; omega)
-    (fun x hx => by
-      rcases List.mem_append.1 hx with hx | hx
-      · obtain ⟨y, hy, rfl⟩ := List.mem_map.1 hx
-        exact ⟨(h.shaped.1 _ (List.of_mem_zip hy).1).intent, h.shaped.2 _ (List.of_mem_zip hy).2⟩
-      · rw [List.eq_of_mem_replicate hx]; exact ⟨rfl, rfl⟩) sat
   refine ⟨os, fs, ho, ok, fun Q hq hc => ?_⟩
-  rcases slots_match pa pb ho h.sized.1 ok.each hq hc with ⟨⟨ps, e₁, e₂, e₃⟩, sh⟩ | c
+  obtain ⟨fs₁, fs₂, e, h₁, h₂⟩ := Each.split ok.each
+  subst e
+  rcases unpaid_slots (Q := Q) h₂ (fun x hx => by
+      rcases List.mem_append.1 hx with hx | hx
+      · obtain ⟨y, _, rfl⟩ := List.mem_map.1 hx; rfl
+      · rw [List.eq_of_mem_replicate hx]) (fun i k m hm => (hc.filled i k m (List.mem_append_right _ hm)).2) with nothing | c
   rotate_left
   · exact .inr c
-  have ea := ok.evenA
-  have eb := ok.evenB
-  rw [e₁, gave_total np, got_total np] at ea eb
-  obtain ⟨ra, la, ea⟩ := border_even h.amounts.1 ea
-  obtain ⟨rb, lb, eb⟩ := border_even h.amounts.2 eb
+  rcases spends_match (Q := Q) pa pb ho h.sized.1 h₁ h.notes hq (fun i k m hm => (hc.filled i k m (List.mem_append_left _ hm)).1) with ⟨ps, rfl, e₂, e₃, sh⟩ | c
+  rotate_left
+  · exact .inr c
+  -- There is a first spend, so a first intent, and what is left of it.
+  cases ps with
+  | nil =>
+    have := h.sized
+    rw [e₃] at this
+    exact absurd (List.eq_nil_of_length_eq_zero this.1.symm) this.2.2
+  | cons x ps =>
+  obtain ⟨i, take, paid⟩ := x
+  have whole : ∀ x ∈ ps, x.take = x.intent.amount := fun x m => ok.whole x.lot (List.mem_append_left _ (List.mem_map_of_mem m))
+  obtain ⟨left, parts, eb⟩ : ∃ left : Word, take.toNat + left.toNat = i.amount.toNat ∧ s.back = i.back (pairOf token) left := ok.back _ rfl
+  have le : take.toNat ≤ i.amount.toNat := by omega
+  obtain rfl : left = i.amount - take := BitVec.eq_of_toNat_eq (by rw [BitVec.toNat_sub_of_le (BitVec.le_def.2 le)]; omega)
+  have eb : s.back = (leftNote (pairOf token) i take).cm := eb
+  have ea' := ok.evenA
+  have eb' := ok.evenB
+  rw [gave_append, got_append, (nothing _).1, (nothing _).2, got_total np] at ea' eb'
+  have ga := gave_total_first np false (paid := paid) le ps whole
+  have gb := gave_total_first np true (paid := paid) le ps whole
+  obtain ⟨ra, la, ea⟩ := border_even h.amounts.1 ea'
+  obtain ⟨rb, lb, eb₁⟩ := border_even h.amounts.2 eb'
+  clear ea' eb'
   let t : Act d scope :=
     { ins := os.flatMap fun o => [o.in₀, o.in₁]
-      outs := ps.map (payNote (pairOf token)) ++ os.flatMap fun o => [o.keep₀, o.keep₁]
+      outs := (⟨i, take, paid⟩ :: ps : List Deal).map (fun x => payNote (pairOf token) x.intent x.paid) ++ leftNote (pairOf token) i take :: os.flatMap fun o => [o.keep₀, o.keep₁]
       moved := movedOf (pairOf token) s.lam s.tok
       rest := restOf (pairOf token) ra rb }
   refine .inl ⟨t, ⟨rfl, ?_, rfl, fun a => ?_, ?_, ?_, fun a na nb => ?_⟩, fun x hx => ?_, fun m hm => ?_⟩
   · show (_ ++ _ : List Note).map Note.cm = _
-    rw [List.map_append, keeps_cm ho, List.map_map, SwapPub.made, e₃]; rfl
+    rw [List.map_append, SwapPub.made, e₃, eb, ← keeps_cm ho, List.map_map]; rfl
   · show (taken a _ : Int) + movedOf _ _ _ a = total a (_ ++ _) + (restOf _ ra rb a : Int)
-    rw [total_intents a ho, total_append, e₂]
+    have cons : ∀ (m : Note) (l : List Note), total a (m :: l) = total a [m] + total a l := fun m l => by simp only [total]; omega
+    rw [total_intents a ho, total_append, cons, e₂]
     unfold movedOf restOf
     by_cases ha : a = (pairOf token).a
     · subst ha
       simp only [ite_true]
       have : (pairOf token).pick false = (pairOf token).a := rfl
-      rw [this] at ea; omega
+      rw [this] at ea ga; omega
     · by_cases hb : a = (pairOf token).b
       · subst hb
         simp only [ha, ite_false, ite_true]
         have : (pairOf token).pick true = (pairOf token).b := rfl
-        rw [this] at eb; omega
+        rw [this] at eb₁ gb; omega
       · simp only [ha, hb, ite_false]
-        have z₁ := total_other ha hb (ps.map (asNote (pairOf token) ·.1)) fun m hm => by
+        have z₁ := total_other ha hb ((⟨i, take, paid⟩ :: ps : List Deal).map (asNote (pairOf token) ·.intent)) fun m hm => by
           obtain ⟨x, _, rfl⟩ := List.mem_map.1 hm; exact ⟨_, rfl⟩
-        have z₂ := total_other ha hb (ps.map (payNote (pairOf token))) fun m hm => by
+        have z₂ := total_other ha hb ((⟨i, take, paid⟩ :: ps : List Deal).map fun x => payNote (pairOf token) x.intent x.paid) fun m hm => by
           obtain ⟨x, _, rfl⟩ := List.mem_map.1 hm; exact ⟨_, rfl⟩
-        rw [z₁, z₂]; omega
+        have z₃ := total_other ha hb [leftNote (pairOf token) i take] fun m hm => by
+          rw [List.mem_singleton.1 hm]; exact ⟨_, rfl⟩
+        rw [z₁, z₂, z₃]; omega
   · exact Nat.le_trans (Nat.le_of_eq (restOf_a (p := pairOf token) (x := ra) (y := rb))) la
   · exact Nat.le_trans (Nat.le_of_eq (restOf_b np (x := ra) (y := rb))) lb
   · exact restOf_other na nb
@@ -371,9 +473,10 @@ theorem swap_is_an_act (hd : 2 * d < 64) {n : Nat} {token : Asset} (ne : token �
     · exact (hq o mo).in₁
   · rcases List.mem_append.1 hm with hm | hm
     · obtain ⟨x, mx, rfl⟩ := List.mem_map.1 hm
-      have mf : some x ∈ fs := by rw [e₁]; exact List.mem_append_left _ (List.mem_map_of_mem mx)
-      exact ⟨payNote_shaped pa pb (sh x mf), (hc x mf).2⟩
-    · obtain ⟨o, mo, hm⟩ := List.mem_flatMap.1 hm
+      exact ⟨payNote_shaped pa pb (sh x mx) _, (hc.filled x.intent x.take x.paid (List.mem_append_left _ (List.mem_map_of_mem (f := Deal.lot) mx))).2⟩
+    · rcases List.mem_cons.1 hm with rfl | hm
+      · exact ⟨leftNote_shaped pa pb (sh _ List.mem_cons_self) _, hc.left i take paid rfl⟩
+      obtain ⟨o, mo, hm⟩ := List.mem_flatMap.1 hm
       have shaped : ∀ {xs : List SpendPub} {os : List (SpendOpen d scope)}, Each SpendOpen.Of xs os → ∀ o ∈ os, o.keep₀.Shaped ∧ o.keep₁.Shaped := by
         intro xs os h
         induction h with
@@ -391,28 +494,47 @@ theorem swap_is_an_act (hd : 2 * d < 64) {n : Nat} {token : Asset} (ne : token �
 
 /-! ## What each owner has -/
 
-/-- **An owner whose intent note is in a swap is paid**: by the note beside it, of its owner and salt, of the amount the net order's own
-price gives, no less than its limit. Otherwise its commitment is the empty one, or blocks of its intent and of the trace's collide. -/
-theorem every_owner_is_paid {d n : Nat} {token : Asset} (ne : token ≠ native) {binding : List Word} {s : SwapPub}
-    (h : Shown d n token scope binding s) {i : Intent} (hi : i.Shaped) {x : SpendPub} {y : List Word} (mem : (x, y) ∈ s.spends.zip s.payouts)
+/-- **An owner whose intent is spent is paid**: by the note beside it, of its owner and salt, at the rate, for what was taken of it. For all of it
+the rate pays at least its limit; and all of it was taken, or the rate is within `near` units of the limit and the rest is its owner's in
+the note `back`. Otherwise its commitment is the empty one, or blocks of its intent and of the trace's collide. -/
+theorem every_owner_is_paid {d n : Nat} {token : Asset} (ne : token ≠ native) {bind : Nat → List Word} {slot : Nat} {s : SwapPub}
+    (h : Shown d n token scope bind slot s) {i : Intent} (hi : i.Shaped) {x : SpendPub} {y : List Word} (mem : (x, y) ∈ s.spends.zip s.payouts)
     (mine : x.intent = i.note (pairOf token)) :
-    (∃ paid : Word, y = i.payout (pairOf token) paid ∧ paid.toNat = (rateOf s.lam s.tok).pays i.gives i.amount.toNat ∧ i.least.toNat ≤ paid.toNat) ∨
+    (∃ take paid : Word, y = i.payout (pairOf token) paid ∧ paid.toNat = s.rate.pays i.gives take.toNat ∧
+        i.least.toNat ≤ s.rate.pays i.gives i.amount.toNat ∧ (take = i.amount ∨ take.toNat ≤ i.amount.toNat ∧
+          s.rate.pays i.gives i.amount.toNat ≤ i.least.toNat + s.near.toNat ∧ s.back = i.back (pairOf token) (i.amount - take))) ∨
       i.note (pairOf token) = none4 ∨
       ∃ j : Intent, PanZk.Pool.PoolSpend.TraceCollision (i.queries (pairOf token) ++ j.queries (pairOf token)) := by
-  obtain ⟨w, sat⟩ := h.clear
-  obtain ⟨fs, ok⟩ := clearCircuit_sound (p := pairOf token) rfl rfl (slots := s.slots n) (by
-      simp only [SwapPub.slots, List.length_append, List.length_map, List.length_zip, List.length_replicate]
-      have := h.sized; omega)
-    (fun x hx => by
-      rcases List.mem_append.1 hx with hx | hx
-      · obtain ⟨y, hy, rfl⟩ := List.mem_map.1 hx
-        exact ⟨(h.shaped.1 _ (List.of_mem_zip hy).1).intent, h.shaped.2 _ (List.of_mem_zip hy).2⟩
-      · rw [List.eq_of_mem_replicate hx]; exact ⟨rfl, rfl⟩) sat
+  obtain ⟨fs, ok⟩ := h.opens
   have slot : (i.note (pairOf token), y) ∈ s.slots n := List.mem_append_left _ (List.mem_map.2 ⟨(x, y), mem, by rw [mine]⟩)
-  rcases limit_satisfied_for_every_intent rfl rfl (pairOf_ne ne) ok hi slot with p | z | ⟨j, _, c⟩
-  · exact .inl p
-  · exact .inr (.inl z)
-  · exact .inr (.inr ⟨j, c⟩)
+  rcases filled_or_out_of_reach rfl rfl (pairOf_ne ne) ok hi slot with ⟨take, paid, mf, e, hp, le, hl, w⟩ | ⟨z, _⟩ | c
+  · refine .inl ⟨take, paid, e, hp, hl, ?_⟩
+    by_cases all : take = i.amount
+    · exact .inl all
+    · -- Only the first is filled in part.
+      cases fs with
+      | nil => cases mf
+      | cons f fs =>
+        rcases List.mem_cons.1 mf with rfl | mf
+        · obtain ⟨left, parts, eb⟩ := ok.back _ rfl
+          obtain rfl : left = i.amount - take := BitVec.eq_of_toNat_eq (by rw [BitVec.toNat_sub_of_le (BitVec.le_def.2 le)]; omega)
+          exact .inr ⟨le, w.resolve_left all, eb⟩
+        · exact absurd (ok.whole _ mf) all
+  · exact absurd z (h.notes y (List.of_mem_zip mem).2)
+  · exact .inr c
+
+/-- **An owner whose intent is passed over would not have been paid more than its limit and `near` units.** What it asked is not told: the swap
+names the intent's commitment alone. -/
+theorem whoever_is_passed_over {d n : Nat} {token : Asset} (ne : token ≠ native) {bind : Nat → List Word} {slot : Nat} {s : SwapPub}
+    (h : Shown d n token scope bind slot s) {i : Intent} (hi : i.Shaped) (mem : i.note (pairOf token) ∈ s.passed) :
+    s.rate.pays i.gives i.amount.toNat ≤ i.least.toNat + s.near.toNat ∨ (∃ paid, i.payout (pairOf token) paid = none4) ∨ i.note (pairOf token) = none4 ∨
+      ∃ j : Intent, PanZk.Pool.PoolSpend.TraceCollision (i.queries (pairOf token) ++ j.queries (pairOf token)) := by
+  obtain ⟨fs, ok⟩ := h.opens
+  have slot : (i.note (pairOf token), none4) ∈ s.slots n := List.mem_append_right _ (List.mem_append_left _ (List.mem_map.2 ⟨_, mem, rfl⟩))
+  rcases filled_or_out_of_reach rfl rfl (pairOf_ne ne) ok hi slot with ⟨_, paid, _, e, _⟩ | ⟨_, le⟩ | c
+  · exact .inr (.inl ⟨paid, e.symm⟩)
+  · exact .inl le
+  · exact .inr (.inr c)
 
 /-! ## The kernel's transaction -/
 
@@ -467,6 +589,37 @@ theorem shielded_public_amm_zero_inflation {P : Type} {cfg : Config} {be : Backe
     · simp only [hn, ht, ite_true, ite_false] at b e ⊢; omega
     · simp only [hn, ht, ite_false] at b e ⊢; omega
 
+/-- **The same of any venue**: an account that answers orders, such as a concentrated-liquidity pool. The one order `o` of the shielded account and
+those of others in the same transaction took it from `x` to `y`. -/
+theorem shielded_public_venue_zero_inflation {V O R : Type} (E : ProofFission.Venue V O R) {P : Type} {cfg : Config} {be : Backend P} {st st' : L2State}
+    {tx : SolanaSquared.Digest} {ev : SolanaSquared.Evidence P} {fee : Nat} {S A : Key} {c c' : SolanaSquared.Digest} {q q' : P} {others : List (Leg P)}
+    {token : Asset} (ne : token ≠ native) {x : V} (hx : E.Ok x) (orders : List O) {s : SwapPub} (bound : s.lam.natAbs < 2 ^ 63 ∧ s.tok.natAbs < 2 ^ 63)
+    (accepted : apply cfg be st (.exec ⟨tx, [], ev,
+      ⟨S, c, legOf token s.lam s.tok, q⟩ :: ⟨A, c', ProofFission.movesTo token (E.held x) (E.held (E.runs x orders).1), q'⟩ :: others, [], fee⟩) = some st')
+    {os : List (SpendOpen d scope)} {t : Act d scope} (swap : IsSwap (pairOf token) s os t) (a : Asset) :
+    let y := E.held (E.runs x orders).1
+    (taken (noteAsset a) t.ins : Int) = total (noteAsset a) t.outs +
+      (if native = a then ((y.lamports : Int) - (E.held x).lamports) + ((y.fees : Int) - (E.held x).fees) + fee else 0) +
+      (if token = a then ((y.tokens : Int) - (E.held x).tokens) + ((y.withheld : Int) - (E.held x).withheld) else 0) +
+      net (others.flatMap fun g => ofDeltas g.deltas) a + t.rest (noteAsset a) :=
+  shielded_public_amm_zero_inflation ne (E.held_ok hx) (E.held_ok (E.runs_ok orders hx)) bound accepted swap a
+
+/-- **Of a concentrated-liquidity pool**, whichever ticks the net order passed. -/
+theorem shielded_public_clmm_zero_inflation {terms : ProofFission.Terms} (ht : terms.Ok) {P : Type} {cfg : Config} {be : Backend P} {st st' : L2State}
+    {tx : SolanaSquared.Digest} {ev : SolanaSquared.Evidence P} {fee : Nat} {S A : Key} {c c' : SolanaSquared.Digest} {q q' : P} {others : List (Leg P)}
+    {token : Asset} (ne : token ≠ native) {x : ProofFission.Clmm.ClmmPool} (hx : (ProofFission.Clmm.clmm terms ht).Ok x)
+    (orders : List ProofFission.Clmm.ClmmOrder) {s : SwapPub} (bound : s.lam.natAbs < 2 ^ 63 ∧ s.tok.natAbs < 2 ^ 63)
+    (accepted : apply cfg be st (.exec ⟨tx, [], ev,
+      ⟨S, c, legOf token s.lam s.tok, q⟩ ::
+        ⟨A, c', ProofFission.movesTo token x.reserves ((ProofFission.Clmm.clmm terms ht).runs x orders).1.reserves, q'⟩ :: others, [], fee⟩) = some st')
+    {os : List (SpendOpen d scope)} {t : Act d scope} (swap : IsSwap (pairOf token) s os t) (a : Asset) :
+    let y := ((ProofFission.Clmm.clmm terms ht).runs x orders).1.reserves
+    (taken (noteAsset a) t.ins : Int) = total (noteAsset a) t.outs +
+      (if native = a then ((y.lamports : Int) - x.reserves.lamports) + ((y.fees : Int) - x.reserves.fees) + fee else 0) +
+      (if token = a then ((y.tokens : Int) - x.reserves.tokens) + ((y.withheld : Int) - x.reserves.withheld) else 0) +
+      net (others.flatMap fun g => ofDeltas g.deltas) a + t.rest (noteAsset a) :=
+  shielded_public_venue_zero_inflation (ProofFission.Clmm.clmm terms ht) ne hx orders bound accepted swap a
+
 /-- **The notes are covered, whoever proves what**: `NoteLedger.live_covered`, from an account without notes. After any legs that were
 shown, the account's balance of an asset is what its unspent notes are worth and what rounding left; so all of them can be spent. -/
 theorem notes_always_covered {Q : Asked} {ts : List (Act d scope)} {L : Notes} {port : List Word → Int}
@@ -481,9 +634,9 @@ theorem notes_always_covered {Q : Asked} {ts : List (Act d scope)} {L : Notes} {
 /-! ## What an observer sees -/
 
 /-- What a swap shows beside its proofs' messages. Two swaps with the same show are not told apart by it: it has no amount, direction,
-limit or owner of any intent. -/
-def seen (s : SwapPub) (token : Asset) (n : Nat) (scope binding : List Word) : List (List Word) :=
-  s.words token n :: s.spends.map (·.words scope binding)
+limit or owner of any intent, filled or not; which were filled it has. -/
+def seen (s : SwapPub) (token : Asset) (n : Nat) (scope : List Word) (bind : Nat → List Word) : List (List Word) :=
+  s.words token n :: s.spends.map fun x => x.words scope (bind x.untilSlot)
 
 section Views
 open Dsig.Piop Dsig.Piop.Twist Dsig.Crypto.HiddenRun PanZk.Zkvm.HiddenHvzk CommRingOps LawfulCommRing
@@ -522,6 +675,10 @@ def terms : ProofFission.Terms := ⟨⟨30, ProofFission.lim⟩, ⟨0, 0⟩⟩
 def pool : ProofFission.Pool := ⟨40000000, 90000000, 0, 0⟩
 def pays (sell : Bool) (amount : Nat) : Nat := (ProofFission.fill terms pool ⟨sell, amount, 1⟩).2
 
+/-- The ratio of two amounts the account moves. -/
+def rateOf (lam tok : Int) : Rate :=
+  ⟨BitVec.ofNat 64 lam.natAbs, BitVec.ofNat 64 tok.natAbs, BitVec.ofNat 64 lam.natAbs, BitVec.ofNat 64 tok.natAbs⟩
+
 /-- **What crosses inside does not go through the pool.** One owner gives 1,000,000 lamports and another 1,000,000 tokens. The net order is
 548,127 lamports, for which the pool pays 1,213,012 tokens. At that price the first has 2,213,012 tokens and the second 451,872 lamports; from the
 pool alone they would have had 2,188,696 and 438,241. One lamport is left. -/
@@ -540,7 +697,8 @@ only their limits, and the floor of what the account may trade with the pool, sp
 
 end Example
 
-#assert_std_axioms spend_opens slots_match swap_is_an_act every_owner_is_paid shielded_public_amm_zero_inflation notes_always_covered
+#assert_std_axioms spend_opens swap_is_an_act every_owner_is_paid whoever_is_passed_over shielded_public_amm_zero_inflation
+  shielded_public_venue_zero_inflation shielded_public_clmm_zero_inflation notes_always_covered
   swap_views_simulated Example.tooth_unbacked_note_mint
   Example.crossed_owners_do_better Example.tooth_price_of_a_dust_order
 

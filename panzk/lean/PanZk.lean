@@ -310,6 +310,7 @@ import PanZk.ZkTls.HkdfSha256Emit
 import PanZk.ZkTls.ByteClassEmit
 import PanZk.Pool.CoReceiptFillSlabEmit
 import PanZk.Pool.SwapClearSlabEmit
+import PanZk.Pool.SwapClearBest
 import PanZk.Pool.NoteLedger
 import PanZk.Pool.Pool5ConsolidateSlabEmit
 import PanZk.Authmesh.UniformBlindVcSlabEmit
@@ -344,6 +345,7 @@ import PanZk.Zkvm.FixedPointSemVmSpec
 import PanZk.Zkvm.FixedPointSemVmVerifier
 import PanZk.Zkvm.FractalSolanaSquared
 import PanZk.Zkvm.ShieldedPublicLiquidity
+import PanZk.Zkvm.ShieldedIntentReclaim
 import PanZk.Zkvm.PrivateRunCircuit
 import PanZk.Zkvm.PrivateL3Svm
 import PanZk.Zkvm.BlindSequencing

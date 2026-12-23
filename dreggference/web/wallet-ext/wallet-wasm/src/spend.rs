@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Spends of shielded notes: an offer to swap one against a ledger's public pool, and an exit to an address on L1.
+//! Spends of shielded notes: an offer to swap one against a ledger's public pool, the renewal that takes such an offer back, and an exit to an
+//! address on L1.
 //!
 //! **The page does not say which note.** It gives the account as everybody sees it: all commitments, all nullifiers, all payments. The
 //! wallet finds its own notes among them, takes the least that is enough, and makes the tree and the root itself.
@@ -17,7 +18,7 @@ use dsig_binfield::BinZkProfile;
 use dsig_field::keccak::digest50_framed as digest50;
 
 use crate::engine::shielded_note::{
-    CIRCUITS, Job, Offer, Owned, PROFILES, ShieldedKey, Spending, exit_binding, exit_notes, intent_notes, note_asset, pay_to, scope, swap_binding,
+    CIRCUITS, Job, Offer, Owned, PROFILES, ShieldedKey, Spending, exit_binding, exit_notes, intent_notes, note_asset, pay_to, renew_binding, renew_notes, scope, swap_binding,
 };
 use crate::engine::step::short;
 use crate::engine::{Digest, solana_key};
@@ -77,6 +78,17 @@ record! {
         until: Num,
         /// A payment address of somebody else. Without one the wallet is paid.
         to: Option<Bytes>,
+        /// The nullifiers of notes that other offers of this wallet are of: they are taken last.
+        avoid: Option<Vec<Hex<32>>>,
+    }
+}
+
+record! {
+    /// Take back an offer that was not filled: its note becomes a new one of this wallet, and the offer is good for nothing.
+    #[derive(Clone, Debug)]
+    pub struct Renew {
+        of: Shielded,
+        nullifier: Hex<32>,
     }
 }
 
@@ -120,7 +132,7 @@ record! {
     pub struct Public {
         offer: Option<Terms>,
         until: Option<Num>,
-        /// The payout's record. Its amount and commitment are the least it may be: the rate decides (`Record::paid`).
+        /// The payout's record. Its amount and commitment are the least it may be: the rate decides (`Record::sealed`).
         payout: Option<Record>,
         change: Option<Record>,
         nullifier: Hex<32>,
@@ -175,14 +187,14 @@ impl Shielded {
     }
 
     fn mine(&self, keys: &NoteKeys, scope: &[u8; 32]) -> Vec<Mine> {
-        let own = |r: &Record| {
-            let owned = keys.own(r)?;
+        let own = |owned: Owned| {
             // Where the tree has it, whatever the record says.
-            let at = self.leaves.iter().position(|l| *l == r.commitment)?;
-            let nullifier = keys.nullifier(&r.commitment.0, at as u64, scope);
+            let cm = owned.note.commitment();
+            let at = self.leaves.iter().position(|l| l.0 == cm)?;
+            let nullifier = keys.nullifier(&cm, at as u64, scope);
             Some(Mine { owned, at: at as u32, nullifier, spent: self.spent.iter().any(|s| s.0 == nullifier) })
         };
-        self.records.iter().filter_map(own).collect()
+        self.records.iter().flat_map(|r| keys.own_all(r, self.asset.0)).filter_map(own).collect()
     }
 
     pub fn holdings(&self, pins: &Pins, keys: &NoteKeys) -> Result<Vec<Holding>, String> {
@@ -194,9 +206,9 @@ impl Shielded {
     }
 
     /// The least note of this wallet that has `amount` of `asset`.
-    fn pick(&self, keys: &NoteKeys, scope: &[u8; 32], asset: u64, amount: u64) -> Result<Mine, String> {
+    fn pick(&self, keys: &NoteKeys, scope: &[u8; 32], asset: u64, amount: u64, avoid: &[Hex<32>]) -> Result<Mine, String> {
         let enough = |m: &Mine| !m.spent && m.owned.note.asset_id == note_asset(asset) && m.owned.note.amount >= amount;
-        let least = self.mine(keys, scope).into_iter().filter(enough).min_by_key(|m| (m.owned.note.amount, m.at));
+        let least = self.mine(keys, scope).into_iter().filter(enough).min_by_key(|m| (avoid.iter().any(|n| n.0 == m.nullifier), m.owned.note.amount, m.at));
         least.ok_or_else(|| format!("no unspent note of this wallet has {}", of_asset(asset, amount)))
     }
 
@@ -254,15 +266,12 @@ impl Swap {
         }
         let at = self.of.scope(pins)?;
         let binding = swap_binding(&at, &self.of.key(), self.until.0);
-        let mine = self.of.pick(keys, &at, give, self.amount.0)?;
+        let mine = self.of.pick(keys, &at, give, self.amount.0, self.avoid.as_deref().unwrap_or(&[]))?;
         let terms = [&[self.sell as u8][..], &self.amount.0.to_le_bytes(), &self.least.0.to_le_bytes(), self.to.as_ref().map_or(&[], |t| &t.0)].concat();
         let fresh = Fresh { keys, of: [&mine.nullifier, &binding, &terms] };
         let payee = self.to.as_ref().map_or_else(|| Ok(fresh.address(b"payout")), |t| address(&t.0))?;
         let (payout, record) = pay_to(&payee, want, self.least.0, &fresh.bytes(b"payout")).map_err(|_| "the payee has no payment address")?;
-        let offer = Offer {
-            sell: self.sell, amount: self.amount.0, least: self.least.0, owner: payout.owner_root,
-            salt_in: fresh.bytes(b"intent")[..24].try_into().expect("24 bytes"), salt_out: payout.salt,
-        };
+        let offer = Offer::to(&payout, self.sell, self.amount.0, self.least.0);
         let (change, change_record) = fresh.change(give, mine.owned.note.amount - self.amount.0)?;
         let made = intent_notes(self.of.asset.0, &mine.owned, &offer, change).ok_or("more than the note has")?;
         let tree = self.of.tree().ok_or("the account's notes are no tree")?;
@@ -275,9 +284,9 @@ impl Swap {
                 Some(t) => danger("Paid to somebody else", format!("the payment address {}, of owner {}", hex(&digest50(b"solana2-wallet/address/v1", &[&t.0])[..16]), hex(&payout.owner_root))),
             },
             spends(give, &mine, self.amount.0),
-            info("Good until", format!("slot {}", self.until.0)),
+            info("If the price does not reach the limit", format!("the note stays yours and the offer waits, until slot {}. It may be filled in part, and then the rest comes back", self.until.0)),
             info("Fee", "none for the offer. The rate it is paid at has the pool's fee and the batch's in it; the limit holds after both"),
-            warn("Who learns the terms", "this site and whoever clears the batch. The ledger learns neither the terms nor which note paid"),
+            warn("Who learns the terms", "this site and the nodes that make and check the batch. The ledger shows neither the terms nor which note paid, and that an offer waits without saying whose"),
         ];
         effects.extend(self.of.about(&me.public_key.0));
         let public = Public {
@@ -290,12 +299,37 @@ impl Swap {
     }
 }
 
+impl Renew {
+    pub fn plan(&self, pins: &Pins, me: &Account, keys: &NoteKeys) -> Result<Plan, String> {
+        let at = self.of.scope(pins)?;
+        let binding = renew_binding(&at);
+        let mine = self.of.mine(keys, &at).into_iter().find(|m| m.nullifier == self.nullifier.0 && !m.spent);
+        let mine = mine.ok_or("no unspent note of this wallet has that nullifier: the offer was filled, or taken back before")?;
+        let asset = [0, self.of.asset.0].into_iter().find(|a| note_asset(*a) == mine.owned.note.asset_id).ok_or("a note of another asset")?;
+        let fresh = Fresh { keys, of: [&mine.nullifier, &binding, &[]] };
+        let has = mine.owned.note.amount;
+        let (keep, kept) = fresh.change(asset, has)?;
+        let rest = (keep.0, fresh.bytes(b"rest")[..24].try_into().expect("24 bytes"));
+        let made = renew_notes(&mine.owned, has, keep, rest).ok_or("more than the note has")?;
+        let tree = self.of.tree().ok_or("the account's notes are no tree")?;
+        let spending = Spending::new(at, binding, &mine.owned, mine.at, &tree, made, 0).ok_or("the note is not in the tree")?;
+        let mut effects = vec![
+            effect(Level::Receive, "Takes back", format!("{}, to a new address of this wallet", of_asset(asset, has))),
+            info("The offer", "no batch can fill it after this"),
+            info("Fee", "none"),
+        ];
+        effects.extend(self.of.about(&me.public_key.0));
+        let public = Public { offer: None, until: None, payout: None, change: kept, nullifier: Hex(mine.nullifier), root: Hex(spending.root) };
+        Ok(Plan { title: "Take back an offer", effects, public, profile: self.of.profile.of(), spending })
+    }
+}
+
 impl Exit {
     pub fn plan(&self, pins: &Pins, me: &Account, keys: &NoteKeys) -> Result<Plan, String> {
         let out = self.lamports.0.checked_add(self.fee.0).filter(|n| self.lamports.0 != 0 && *n < LIMIT).ok_or("an exit of nothing, or of more than a ledger holds")?;
         let at = self.of.scope(pins)?;
         let binding = exit_binding(&at, &short(&self.to.0), self.lamports.0, self.fee.0);
-        let mine = self.of.pick(keys, &at, 0, out)?;
+        let mine = self.of.pick(keys, &at, 0, out, &[])?;
         let (change, change_record) = Fresh { keys, of: [&mine.nullifier, &binding, &[]] }.change(0, mine.owned.note.amount - out)?;
         let made = exit_notes(&mine.owned, out, change).ok_or("more than the note has")?;
         let tree = self.of.tree().ok_or("the account's notes are no tree")?;

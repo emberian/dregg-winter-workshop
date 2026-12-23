@@ -96,7 +96,7 @@ fn settle() -> Settled {
     let mut w = World::default();
     w.add_step(of);
     let inst = of.instance();
-    let keys = [CLMM, BOOK].map(|v| ShieldedKey { asset: USD, pool: solana_key(&v), slack: [1 << 12; 2], floor: 1_000, epoch_slots: 2 });
+    let keys = [CLMM, BOOK].map(|v| ShieldedKey { asset: USD, pool: solana_key(&v), slack: [1 << 12; 2], floor: 100_000, epoch_slots: 2 });
     let mut notes: Vec<Shielded> = keys.iter().zip(&NOTES).map(|(k, a)| Shielded::new(*k, inst, key_of(a), 0)).collect();
     let account = |vk: Root, commitment: Root, tokens: u64| {
         let port = vec![(NATIVE, 0), (USD, tokens as i128)];
@@ -268,7 +268,7 @@ fn shielded_notes_trade_with_a_concentrated_pool_and_an_order_book() {
 
     // Both net orders are less than what was offered: a part met inside.
     for c in &s.clearings {
-        assert!(!c.ask.sell && c.ask.amount < GIVEN[0] + GIVEN[1] && c.payouts.len() == 3);
+        assert!(!c.ask.sell && c.ask.amount < GIVEN[0] + GIVEN[1] && c.fills.len() == 3 && c.passed.is_empty());
     }
     // Each venue's account has what its commitment says, and moved once a transaction.
     for (a, holds, nonce) in [(CLMM, s.pool.holds(), 1), (BOOK, s.book.holds(), 2)] {

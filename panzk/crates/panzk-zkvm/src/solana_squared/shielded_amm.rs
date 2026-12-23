@@ -10,16 +10,25 @@
 //! * [`Op::Swap`] trades many owners' notes with one public venue of the ledger, at once: a constant-product pool ([`super::fission`]),
 //!   a concentrated-liquidity pool ([`super::fission_clmm`]) or an order book ([`super::fission_lob`]), whichever account the key names;
 //! * [`Op::Bought`] makes the notes that a private child's orders bought ([`super::private_l3`]);
-//! * [`Op::Exit`] spends a note to an address above.
+//! * [`Op::Exit`] spends a note to an address above;
+//! * [`Op::Renew`] spends a note into new ones of this account, and nothing moves: a payment inside it, or an owner that takes back an
+//!   intent before its last slot.
 //!
 //! **A swap.** An owner proves with its own spend key that it makes one of its notes an *intent note* ([`intend`]): the terms are in
 //! the note's tag, so whoever clears it can pay nobody else and no less ([`Offer`]). The proof is a `Pool5Spend` proof bound to
-//! this account, the pool and a last slot. Whoever clears a batch learns the offers, and no key. It nets them ([`clear`]): what goes one way
-//! is paid with what comes the other way, and the rest is one order to the public pool. One proof shows that every intent note
-//! has its payout note at one rate, which is the ratio of the two amounts the account moves.
+//! this account, the pool and a last slot. Whoever clears a batch learns the offers, and no key. It finds the price at which they and the pool
+//! come out even ([`clear`]): what goes one way is paid with what comes the other way, and the rest is one order to the public pool, at
+//! whose price everybody trades. Two sides that nearly meet trade between what the pool asks and what it pays, beside an order of the least
+//! size. One proof shows that every intent that is spent has its payout note at one rate, and that every intent the leg names and does not
+//! spend ([`Swap::passed`]) would not be paid more than its limit and [`NEAR`] units. The first may be filled in part, and then the rest is its
+//! owner's again. So a batch leaves out nobody that it names and the price serves (Lean `PanZk.Pool.SwapClearBest`).
 //!
-//! **What an observer sees** of a swap is the order the account gave the pool and what it was paid, the fee, how many owners
-//! there were, their nullifiers and the new notes' commitments. No amount, direction, limit or owner of any of them is in a
+//! **An intent that is not filled costs nothing.** It is a proof about a note that stays where it is. Its owner spends the note as if there had
+//! been no intent, at any time ([`Shielded::renew`], [`Shielded::exit`]), and whichever leg comes first has the nullifier (Lean
+//! `PanZk.Zkvm.ShieldedIntentReclaim`). After its last slot no swap takes it.
+//!
+//! **What an observer sees** of a swap is the order the account gave the pool and what it was paid, the rate, the fee, how many intents were
+//! filled and how many not, the nullifiers of the first and the commitments. No amount, direction, limit or owner of any of them is in a
 //! leg. An owner that is alone in a batch trades the batch's amount: what is hidden is who among the owners traded what.
 //!
 //! **Nullifiers** are horizon-routed ([`super::routed_nullifiers`], Lean `PanZk.Pool.RoutedNullifiers` and its `Step`): time is
@@ -46,9 +55,9 @@ use super::fission::{self, Ask, Book, Order, Pool, PoolKey};
 use super::fission_clmm::{self, ClmmKey, ClmmPool};
 use super::fission_lob::{self, LobKey, Orderbook};
 use super::routed_nullifiers::{Block, Refusal, RoutedArchive, RoutedParams, RoutedVerifier, SpendTx, closing, cover};
-use super::shielded_note::{LADDER_DEPTH, LADDER_LEVELS, TERMS_TAG, exit_binding, exit_notes, intent_notes, swap_binding};
+use super::shielded_note::{LADDER_DEPTH, LADDER_LEVELS, NEAR, SPREAD, TERMS_TAG, exit_binding, exit_notes, intent_notes, renew_binding, renew_notes, swap_binding};
 pub use super::shielded_note::{
-    Hash, NoteRecord, Offer, Owned, ShieldedKey, Spending, bytes, note_asset, owner_of, pay_to, receive, scope, words,
+    Hash, NoteRecord, Offer, Owned, Rate, ShieldedKey, Spending, bytes, note_asset, owner_of, pay_to, receive, scope, words,
 };
 pub use super::shielded_spend::{Spend, spend_circuit};
 use super::step::{LIMIT, Ledger, Root, short, tx_of, wide};
@@ -56,8 +65,8 @@ use super::tape::Tape;
 use super::{Asset, Delta, Digest, Key, LegStatement, NATIVE};
 use crate::bushel_host::digest50;
 
-/// The intents one proof clears.
-pub const SLOTS: usize = 8;
+/// The intents one proof clears: those it fills and those it passes over.
+pub const SLOTS: usize = 16;
 /// The nullifiers' ladder ([`super::shielded_note::LADDER_LEVELS`], [`super::shielded_note::LADDER_DEPTH`]).
 pub const LADDER: RoutedParams = RoutedParams { levels: LADDER_LEVELS, depth: LADDER_DEPTH };
 /// Roots a note may be spent under: the last ones.
@@ -70,17 +79,17 @@ fn salt_words(s: &[u8; 24]) -> [u64; 3] {
 
 // --- Circuits ---
 
-/// Lean `SwapClear.clearKey 8`: `clearCircuit 8` without the words that are linear in others.
+/// Lean `SwapClear.clearKey 16`: `clearCircuit 16` without the words that are linear in others.
 fn clear_circuit() -> &'static LoadedSlabCircuit {
     static C: OnceLock<LoadedSlabCircuit> = OnceLock::new();
     C.get_or_init(|| {
-        LoadedSlabCircuit::from_slbc_bytes(include_bytes!("../../artifacts/private_defi/swap_clear_8.slbc")).expect("the clearing circuit loads")
+        LoadedSlabCircuit::from_slbc_bytes(include_bytes!("../../artifacts/private_defi/swap_clear_16.slbc")).expect("the clearing circuit loads")
     })
 }
 
-/// The trace of [`clear_circuit`] that a trace of Lean `clearCircuit 8` gives (`clearKey_complete`): its words, read at the kept ones.
+/// The trace of [`clear_circuit`] that a trace of Lean `clearCircuit 16` gives (`clearKey_complete`): its words, read at the kept ones.
 fn kept_words(flat: &[u64]) -> Vec<u64> {
-    let kept = include_bytes!("../../artifacts/private_defi/swap_clear_8.kept").as_chunks::<4>().0;
+    let kept = include_bytes!("../../artifacts/private_defi/swap_clear_16.kept").as_chunks::<4>().0;
     kept.iter().map(|k| flat[u32::from_le_bytes(*k) as usize]).collect()
 }
 
@@ -215,6 +224,14 @@ impl View {
     }
 }
 
+/// One offer that is filled: its place among the offers, how much of it is taken, and what that is paid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fill {
+    pub at: usize,
+    pub take: u64,
+    pub paid: u64,
+}
+
 /// What a batch of offers comes to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Clearing {
@@ -223,10 +240,22 @@ pub struct Clearing {
     /// What the pool pays for it.
     pub paid: u64,
     pub fee: u64,
-    /// What each offer is paid.
-    pub payouts: Vec<u64>,
+    pub rate: Rate,
+    /// Who is paid. All of each is taken, but for the first.
+    pub fills: Vec<Fill>,
+    /// Who the rate does not reach.
+    pub passed: Vec<usize>,
+    /// What is left of the first.
+    pub left: u64,
     /// The lamports and tokens rounding leaves.
     pub rest: [u64; 2],
+}
+
+impl Clearing {
+    /// What offer `at` is paid. `None` when it is passed over.
+    pub fn paid_to(&self, at: usize) -> Option<u64> {
+        self.fills.iter().find(|f| f.at == at).map(|f| f.paid)
+    }
 }
 
 /// What a shielded account moves when its order `ask` was paid `paid`.
@@ -237,6 +266,22 @@ fn moves(key: &ShieldedKey, ask: &Ask, paid: u64, fee: u64) -> Option<[i64; 2]> 
     let m = Order { pool: key.pool, asset: key.asset, ask: *ask, fee, until: 0 }.moves(paid)?;
     // Lamports and tokens go opposite ways, or there is no rate.
     (m.iter().all(|n| n.unsigned_abs() >= key.floor.max(1)) && (m[0] > 0) != (m[1] > 0)).then_some(m)
+}
+
+const PARTS: u128 = 10_000;
+/// Words of a rate are below this.
+const RATE_LIMIT: u64 = 1 << 50;
+
+/// Whether an account that moves `m` may pay its owners `rate` (Lean `SwapPub.Priced`, `Shown.one`): who gives what the pool is given is paid as the
+/// account is, to a part of 10,000, the others at least that less [`SPREAD`], and the two rates together are no better than one price.
+fn priced(m: [i64; 2], rate: &Rate) -> bool {
+    if (m[0] > 0) == (m[1] > 0) || m.contains(&0) || rate.iter().any(|w| *w == 0 || *w >= RATE_LIMIT) || m.iter().any(|n| n.unsigned_abs() >= LIMIT) {
+        return false;
+    }
+    let ([l, t], [a, b, c, d]) = (m.map(|n| u128::from(n.unsigned_abs())), rate.map(u128::from));
+    let as_good = |off: u128, gave: u128, gotten: u128, x: u128, y: u128| gotten * x * (PARTS - off) <= y * gave * PARTS;
+    let (lamports, tokens) = if m[0] < 0 { (1, SPREAD.into()) } else { (SPREAD.into(), 1) };
+    as_good(lamports, l, t, a, b) && as_good(tokens, t, l, d, c) && b * c <= a * d
 }
 
 /// The public venue a shielded account trades with, as it is before the order.
@@ -278,71 +323,242 @@ impl PublicVenue<'_> {
 }
 
 /// [`clear_on`] a constant-product pool.
-pub fn clear(key: &ShieldedKey, amm: &PoolKey, pool: &Pool, offers: &[Offer], fee: u64) -> Result<Clearing, Vec<usize>> {
+pub fn clear(key: &ShieldedKey, amm: &PoolKey, pool: &Pool, offers: &[Offer], fee: u64) -> Option<Clearing> {
     clear_on(key, PublicVenue::Pool(amm, pool), offers, fee)
 }
 
 /// [`clear_on`] a concentrated-liquidity pool.
-pub fn clear_clmm(key: &ShieldedKey, amm: &ClmmKey, pool: &ClmmPool, offers: &[Offer], fee: u64) -> Result<Clearing, Vec<usize>> {
+pub fn clear_clmm(key: &ShieldedKey, amm: &ClmmKey, pool: &ClmmPool, offers: &[Offer], fee: u64) -> Option<Clearing> {
     clear_on(key, PublicVenue::Clmm(amm, pool), offers, fee)
 }
 
 /// [`clear_on`] an order book.
-pub fn clear_lob(key: &ShieldedKey, lob: &LobKey, book: &Orderbook, offers: &[Offer], fee: u64) -> Result<Clearing, Vec<usize>> {
+pub fn clear_lob(key: &ShieldedKey, lob: &LobKey, book: &Orderbook, offers: &[Offer], fee: u64) -> Option<Clearing> {
     clear_on(key, PublicVenue::Orderbook(lob, book), offers, fee)
 }
 
-/// Net `offers` against `venue`: every offer is paid at the venue's price for the net order, `fee` included. `Err` has the offers whose
-/// limit that price does not meet; none when there is no net order at all, or the venue is not deep enough for it.
-pub fn clear_on(key: &ShieldedKey, venue: PublicVenue<'_>, offers: &[Offer], fee: u64) -> Result<Clearing, Vec<usize>> {
-    let total = |sell| offers.iter().filter(|o| o.sell == sell).map(|o| o.amount as i128).sum::<i128>();
-    let given = [total(false), total(true)];
-    // The rests at a net order of `amount`, and what it is paid.
-    let at = |sell: bool, amount: u64| -> Option<(u64, [i64; 2], [i128; 2])> {
-        let ask = Ask { sell, amount, least: 1 };
-        let paid = venue.paid(ask)?;
-        let m = moves(key, &ask, paid, fee)?;
-        let mut rest = [given[0] + m[0] as i128, given[1] + m[1] as i128];
-        for o in offers {
-            rest[!o.sell as usize] -= o.paid(m)? as i128;
-        }
-        Some((paid, m, rest))
-    };
-    for sell in [false, true] {
-        // The side that is short at a small order is the one the pool pays: it has enough from some order on.
-        let short_of = !sell as usize;
-        let enough = |n: u64| at(sell, n).is_some_and(|r| r.2[short_of] >= 0);
-        // Under the floor the account does not trade.
-        let (mut lo, mut hi) = (0, venue.deepest(sell, given[sell as usize].min(LIMIT as i128 - 1) as u64));
-        if hi == 0 || !enough(hi) {
-            continue;
-        }
-        while hi - lo > 1 {
-            let mid = lo + (hi - lo) / 2;
-            if enough(mid) { hi = mid } else { lo = mid }
-        }
-        let Some((paid, m, rest)) = at(sell, hi) else { continue };
-        if rest.iter().zip(key.slack).any(|(r, s)| *r < 0 || *r > s as i128) {
-            continue;
-        }
-        let payouts: Vec<u64> = offers.iter().filter_map(|o| o.paid(m)).collect();
-        let low: Vec<usize> = (0..offers.len()).filter(|&i| payouts[i] < offers[i].least).collect();
-        if !low.is_empty() {
-            return Err(low);
-        }
-        return Ok(Clearing { ask: Ask { sell, amount: hi, least: paid }, paid, fee, payouts, rest: rest.map(|r| r as u64) });
-    }
-    Err(Vec::new())
+/// An order of the account's to its venue, and what the account moves by it.
+#[derive(Clone, Copy)]
+struct Trade {
+    ask: Ask,
+    paid: u64,
+    m: [i64; 2],
 }
 
-/// The public words of a clearing (Lean `publics`): what the account moves, and the notes.
-fn clear_words(key: &ShieldedKey, m: [i64; 2], slots: &[(Hash, Hash)]) -> Vec<u64> {
+impl Trade {
+    /// What the account gives and what it gets.
+    fn sides(&self) -> [u128; 2] {
+        let [l, t] = self.m.map(|n| u128::from(n.unsigned_abs()));
+        if self.ask.sell { [t, l] } else { [l, t] }
+    }
+
+    /// The rate at which who gives what the pool is given is paid `b` for `a`, and who gives the other asset `back` for `b`.
+    fn rate(&self, a: u64, b: u64, back: u64) -> Rate {
+        if self.ask.sell { [b, back, b, a] } else { [a, b, back, b] }
+    }
+}
+
+/// The offers, and what is asked of a clearing of them.
+struct Batch<'a> {
+    offers: &'a [Offer],
+    slack: [u64; 2],
+}
+
+/// Who is filled, how much is left of the first, and the rests.
+type Filled = (Vec<Fill>, u64, [u64; 2]);
+
+impl Batch<'_> {
+    /// What the account has over, of both assets, when it moves `m` and takes `takes` of the offers.
+    fn rests(&self, m: [i64; 2], rate: &Rate, takes: &[u64]) -> Option<[i128; 2]> {
+        let mut r = m.map(i128::from);
+        for (o, take) in self.offers.iter().zip(takes) {
+            r[o.sell as usize] += i128::from(*take);
+            r[!o.sell as usize] -= i128::from(o.pays(rate, *take)?);
+        }
+        Some(r)
+    }
+
+    /// All of every offer whose limit `rate` meets.
+    fn met(&self, rate: &Rate) -> Option<Vec<u64>> {
+        self.offers.iter().map(|o| Some(if o.pays(rate, o.amount)? >= o.least { o.amount } else { 0 })).collect()
+    }
+
+    /// The rate `a` for `b`, with what lies between the two directions as small as pays for the account's own trade, and `more` units
+    /// of what the pool pays. `None` when nobody is there to pay for it.
+    fn rate(&self, t: &Trade, a: u64, b: u64, more: u64) -> Option<Rate> {
+        let [gave, got] = t.sides();
+        let short = i128::try_from(gave * u128::from(b)).ok()? - i128::try_from(got * u128::from(a)).ok()? + i128::from(more) * i128::from(a);
+        let (mut back, mut met) = (a, self.met(&t.rate(a, b, a))?);
+        while short > 0 {
+            let others: i128 = self.offers.iter().zip(&met).filter(|(o, _)| o.sell != t.ask.sell).map(|(_, n)| i128::from(*n)).sum();
+            if others == 0 {
+                return None;
+            }
+            back = a.checked_sub(u64::try_from((short + others - 1) / others).ok()?).filter(|b| *b != 0)?;
+            // Who is paid less may leave, and then the others pay for more.
+            let now = self.met(&t.rate(a, b, back))?;
+            if now == met {
+                break;
+            }
+            met = now;
+        }
+        Some(t.rate(a, b, back))
+    }
+
+    /// Fill at `rate` whom it serves. Where that does not come out even, offers at their limit are passed over from the last on, and one of
+    /// them is filled in part.
+    fn fill(&self, t: &Trade, rate: &Rate) -> Option<Filled> {
+        let (x, mut takes, mut part) = (t.ask.sell as usize, self.met(rate)?, None);
+        let even = |r: &[i128; 2]| r.iter().zip(self.slack).all(|(r, s)| (0..=i128::from(s)).contains(r));
+        for (i, o) in self.offers.iter().enumerate().rev() {
+            let r = self.rests(t.m, rate, &takes)?;
+            let worth = o.pays(rate, o.amount)?;
+            if even(&r) {
+                break;
+            }
+            if takes[i] == 0 || worth > o.least.saturating_add(NEAR) {
+                continue;
+            }
+            // Of what the pool is given there is too much, and this one gives less; or too little, and this one is paid less of it.
+            let keep = if o.sell == t.ask.sell && r[x] > 0 {
+                i128::from(o.amount) - r[x]
+            } else if o.sell != t.ask.sell && r[x] < 0 {
+                let paid = i128::from(worth) + r[x];
+                let [n, d] = if o.sell { [rate[2], rate[3]] } else { [rate[1], rate[0]] };
+                if paid <= 0 { 0 } else { (((paid + 1) * i128::from(d) - 1) / i128::from(n)).min(i128::from(o.amount)) }
+            } else {
+                continue;
+            };
+            takes[i] = u64::try_from(keep.max(0)).ok()?;
+            if takes[i] != 0 && o.pays(rate, takes[i])? == 0 {
+                takes[i] = 0;
+            }
+            if takes[i] != 0 {
+                part = Some(i);
+                break;
+            }
+        }
+        let r = self.rests(t.m, rate, &takes)?;
+        if !even(&r) || !priced(t.m, rate) {
+            return None;
+        }
+        let order = part.into_iter().chain((0..takes.len()).filter(|i| Some(*i) != part && takes[*i] != 0));
+        let fills: Vec<Fill> = order.map(|at| Some(Fill { at, take: takes[at], paid: self.offers[at].pays(rate, takes[at])? })).collect::<Option<_>>()?;
+        let left = self.offers[fills.first()?.at].amount - fills[0].take;
+        Some((fills, left, r.map(|n| n as u64)))
+    }
+
+    /// The price beside the account's trade `t` at which the offers come out even with it.
+    fn at(&self, t: &Trade) -> Option<(Rate, Filled)> {
+        let [gave, got] = t.sides();
+        let up = (RATE_LIMIT / 2) as u128 / gave.max(got).max(1);
+        // The account's own price, a rounded up: who gives what it gave is not paid more than it has.
+        let (own, b) = if up != 0 { (gave * up, got * up) } else {
+            let down = gave.max(got) / (RATE_LIMIT / 2) as u128 + 1;
+            (gave.div_ceil(down), got / down)
+        };
+        let (own, b) = (u64::try_from(own).ok()?, u64::try_from(b).ok().filter(|b| *b != 0)?);
+        let (lo, hi) = (own - (u128::from(own) * u128::from(SPREAD) / PARTS) as u64, own + own / PARTS as u64);
+        // As the price rises less of what the pool is given comes in, and more of it is owed. Where nobody on the other side is left to pay for the
+        // batch, nothing is owed.
+        let over = |a: u64| match self.rate(t, a, b, 0) {
+            Some(r) => self.rests(t.m, &r, &self.met(&r)?).map(|r| r[t.ask.sell as usize]),
+            None => {
+                let met = self.met(&t.rate(a, b, a))?;
+                Some(self.offers.iter().zip(met).filter(|(o, _)| o.sell == t.ask.sell).map(|(_, n)| i128::from(n)).sum::<i128>() - gave as i128)
+            }
+        };
+        let at = last(lo, hi, |a| over(a).is_some_and(|n| n >= 0));
+        let near = [at, at.map(|a| (a + 1).min(hi)), Some(own), Some(lo)];
+        near.into_iter().flatten().find_map(|a| {
+            [0, 1, 2, 4, 8, 16].into_iter().find_map(|more| {
+                let rate = self.rate(t, a, b, more)?;
+                Some((rate, self.fill(t, &rate)?))
+            })
+        })
+    }
+}
+
+/// The last of `lo..=hi` at which `yes`, which holds from `lo` up to some place. `None` when it does not hold at `lo`.
+fn last(lo: u64, hi: u64, yes: impl Fn(u64) -> bool) -> Option<u64> {
+    if lo > hi || !yes(lo) {
+        return None;
+    }
+    let (mut lo, mut hi) = (lo, hi);
+    while lo < hi {
+        let mid = hi - (hi - lo) / 2;
+        if yes(mid) { lo = mid } else { hi = mid - 1 }
+    }
+    Some(lo)
+}
+
+/// Clear `offers` against `venue`: the price at which what the served give, what they are paid and one order to the venue come out even, `fee`
+/// included. `None` when no price does: nobody's limit is met, there are none, or more than [`SLOTS`], or the venue is not deep enough.
+///
+/// The larger the order, the worse its price: fewer who give what it gives are served, and those on the other side are owed more. So
+/// it is the largest order that what comes in still covers. Where even the least order is too large, both ways, the sides meet inside the
+/// venue's own spread.
+pub fn clear_on(key: &ShieldedKey, venue: PublicVenue<'_>, offers: &[Offer], fee: u64) -> Option<Clearing> {
+    if offers.is_empty() || offers.len() > SLOTS || offers.iter().any(|o| o.amount == 0 || o.amount >= LIMIT) {
+        return None;
+    }
+    let of = Batch { offers, slack: key.slack };
+    let trade = |sell: bool, amount: u64| -> Option<Trade> {
+        let ask = Ask { sell, amount, least: 1 };
+        let paid = venue.paid(ask)?;
+        Some(Trade { ask, paid, m: moves(key, &ask, paid, fee)? })
+    };
+    let done = |t: Trade, (rate, (fills, left, rest)): (Rate, Filled)| {
+        let passed = (0..offers.len()).filter(|i| fills.iter().all(|f| f.at != *i)).collect();
+        Clearing { ask: Ask { least: t.paid, ..t.ask }, paid: t.paid, fee, rate, fills, passed, left, rest }
+    };
+    // What the account has over of what it gives, at its own price and with all that this price serves.
+    let over = |t: &Trade| -> Option<i128> {
+        let [gave, got] = t.sides();
+        let shift = 128 - gave.max(got).leading_zeros();
+        let down = shift.saturating_sub(49);
+        let (a, b) = (gave.div_ceil(1 << down) as u64, (got >> down) as u64);
+        let rate = t.rate(a, b, a);
+        Some(of.rests(t.m, &rate, &of.met(&rate)?)?[t.ask.sell as usize])
+    };
+    let mut least = Vec::new();
+    for sell in [false, true] {
+        let most = venue.deepest(sell, LIMIT - 1);
+        // The least order the key allows: past it every order is allowed.
+        let Some(first) = last(0, most, |n| trade(sell, n).is_none()).map_or(Some(0), |n| (n < most).then_some(n + 1)) else { continue };
+        let Some(start) = trade(sell, first) else { continue };
+        let covered = |n: u64| trade(sell, n).and_then(|t| over(&t)).is_some_and(|r| r >= 0);
+        // The batch's fee weighs less on a larger order, until the pool's price does. From the best of the doublings of the least order down, the
+        // first that is covered; past that one, prices only get worse.
+        let doublings: Vec<Trade> = (0..62u32).map_while(|k| first.max(1).checked_mul(1u64 << k).filter(|n| *n <= most)).filter_map(|n| trade(sell, n)).collect();
+        let worse = |a: &Trade, b: &Trade| a.sides()[1] * b.sides()[0] < b.sides()[1] * a.sides()[0];
+        let best = (1..doublings.len()).fold(0, |i, j| if worse(&doublings[i], &doublings[j]) { j } else { i });
+        if let Some(i) = (0..=best).rev().find(|i| doublings.get(*i).is_some_and(|t| covered(t.ask.amount))) {
+            let to = if i == best { most } else { doublings[i + 1].ask.amount };
+            let n = last(doublings[i].ask.amount, to, covered);
+            for n in [n, n.and_then(|n| n.checked_add(1)), n.and_then(|n| n.checked_sub(1))].into_iter().flatten().filter(|n| (first..=most).contains(n)) {
+                if let Some(t) = trade(sell, n) {
+                    if let Some(c) = of.at(&t) {
+                        return Some(done(t, c));
+                    }
+                }
+            }
+        }
+        least.push(start);
+    }
+    least.into_iter().find_map(|t| Some(done(t, of.at(&t)?)))
+}
+
+/// The public words of a clearing (Lean `publics`): what the account moves, the rate, and the notes.
+fn clear_words(key: &ShieldedKey, m: [i64; 2], rate: &Rate, back: &Hash, slots: &[(Hash, Hash)]) -> Vec<u64> {
     let [a, b] = m;
     let side = |d: i64, slack: u64| [d.max(0) as u64, d.min(0).unsigned_abs(), slack];
     let mut p = [words(&note_asset(NATIVE)), words(&note_asset(key.asset))].concat();
-    p.extend([a.unsigned_abs(), b.unsigned_abs()]);
+    p.extend(rate);
     p.extend(side(a, key.slack[0]));
     p.extend(side(b, key.slack[1]));
+    p.push(NEAR);
+    p.extend(words(back));
     for i in 0..SLOTS {
         let (x, y) = slots.get(i).copied().unwrap_or(([0; 32], [0; 32]));
         p.extend([words(&x), words(&y)].concat());
@@ -350,33 +566,55 @@ fn clear_words(key: &ShieldedKey, m: [i64; 2], slots: &[(Hash, Hash)]) -> Vec<u6
     p
 }
 
-/// The witness of a clearing: the words Lean `clearM` allocates, but for those [`kept_words`] leaves out.
-fn clear_witness(key: &ShieldedKey, m: [i64; 2], offers: &[Offer], public: &[u64]) -> Option<Vec<u64>> {
+/// The witness of a clearing: the words Lean `clearM` allocates, but for those [`kept_words`] leaves out. `slots` has the offers in the order of
+/// the slots, each with what is taken of it, `0` when it is passed over.
+fn clear_witness(key: &ShieldedKey, m: [i64; 2], rate: &Rate, slots: &[(Offer, u64)], public: &[u64]) -> Option<Vec<u64>> {
+    let mask = |b: bool| if b { u64::MAX } else { 0 };
     let mut t = Tape(public.to_vec());
     let (a, b) = (words(&note_asset(NATIVE)), words(&note_asset(key.asset)));
-    let [ra, rb] = m.map(i64::unsigned_abs);
+    let [ra, rb, rc, rd] = *rate;
     let (zero, none) = (t.word(0), t.words([0; 4]));
     t.nonzero(ra);
-    t.nonzero(rb);
+    t.nonzero(rd);
     // Gave lamports, gave tokens, got lamports, got tokens.
     let mut sums = [zero; 4];
     for i in 0..SLOTS {
-        let o = offers.get(i);
-        t.word(if o.is_some() { u64::MAX } else { 0 });
-        let o = o.copied().unwrap_or(Offer { sell: false, amount: 0, least: 0, owner: [0; 32], salt_in: [0; 24], salt_out: [0; 24] });
-        t.word(if o.sell { u64::MAX } else { 0 });
-        t.words([o.amount, o.least]);
+        let (o, take) = slots.get(i).copied().unwrap_or((Offer { sell: false, amount: 0, least: 0, owner: [0; 32], salt_in: [0; 24], salt_out: [0; 24] }, 0));
+        let (live, fill) = (i < slots.len(), take != 0);
+        // `asksM`.
+        t.words([mask(live), mask(o.sell), mask(fill), o.amount, o.least]);
         let owner = t.words(words(&o.owner));
         let (salt_in, salt_out) = (t.words(salt_words(&o.salt_in)), t.words(salt_words(&o.salt_out)));
-        let [num] = t.select(o.sell, [ra], [rb]);
-        let [den] = t.select(o.sell, [rb], [ra]);
-        let paid = t.divide(o.amount, num, den)?;
-        t.at_most(o.least, paid);
+        let [num] = t.select(o.sell, [rc], [rb]);
+        let [den] = t.select(o.sell, [rd], [ra]);
+        let worth = t.divide(o.amount, num, den)?;
+        t.at_most(o.least, worth);
+        let most = t.add(o.least, NEAR)?;
+        // `headM`, or the rest of `slotM`.
+        let paid = if i == 0 {
+            // Nothing is left of what is not filled.
+            let left = if fill { o.amount - take } else { 0 };
+            let taken = o.amount - left;
+            t.words([taken, left, mask(left != 0 || live != fill), mask(live != fill)]);
+            t.at_most(worth, most);
+            let paid = t.divide(taken, num, den)?;
+            let give = t.select(o.sell, b, a);
+            t.sponge(NOTE_TAG, &[&give[..], &[left], &owner, &none, &salt_in].concat());
+            paid
+        } else {
+            t.word(mask(live != fill));
+            t.at_most(worth, most);
+            worth
+        };
+        // `lotM`.
+        let taken = if i == 0 && fill { take } else { o.amount };
         let (give, want) = (t.select(o.sell, b, a), t.select(o.sell, a, b));
         let tag = t.sponge(TERMS_TAG, &[&owner[..], &[o.least], &salt_out, &want].concat());
         t.sponge(NOTE_TAG, &[&give[..], &[o.amount], &owner, &tag, &salt_in].concat());
         t.sponge(NOTE_TAG, &[&want[..], &[paid], &owner, &none, &salt_out].concat());
-        let moved = [t.select(o.sell, [0], [o.amount]), t.select(o.sell, [o.amount], [0]), t.select(o.sell, [paid], [0]), t.select(o.sell, [0], [paid])];
+        let [gives] = t.select(fill, [taken], [0]);
+        let [gets] = t.select(fill, [paid], [0]);
+        let moved = [t.select(o.sell, [0], [gives]), t.select(o.sell, [gives], [0]), t.select(o.sell, [gets], [0]), t.select(o.sell, [0], [gets])];
         for (s, [n]) in sums.iter_mut().zip(moved) {
             *s = t.add(*s, n)?;
         }
@@ -449,14 +687,27 @@ pub fn shield_salt(notes: &[DrgPool5Note], nonce: u64) -> Root {
 
 #[derive(Clone, Debug)]
 pub struct Swap {
-    pub until: u64,
     pub ask: Ask,
     pub paid: u64,
     pub fee: u64,
+    pub rate: Rate,
+    /// The spends of the intents that are filled, and the last slot of each.
     pub intents: Vec<Spend>,
+    pub until: Vec<u64>,
     /// The payout note of each intent.
     pub payouts: Vec<Hash>,
+    /// The note of what is left of the first.
+    pub back: Hash,
+    /// The intent notes of the offers that the rate does not reach. Nothing of theirs is spent.
+    pub passed: Vec<Hash>,
     pub proof: SlabCircuitProof,
+}
+
+impl Swap {
+    fn made(&self) -> Vec<Hash> {
+        let change = self.intents.iter().flat_map(|x| [x.made[1], x.made[2]]);
+        self.payouts.iter().copied().chain([self.back]).chain(change).collect()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -468,6 +719,8 @@ pub enum Op {
     Bought(Vec<(Buy, u64)>),
     /// Lamports to an address above, and a fee.
     Exit { spend: Box<Spend>, to: Root, lamports: u64, fee: u64, salt: Root },
+    /// A note into others of this account. Nothing moves.
+    Renew { spend: Box<Spend>, salt: Root },
 }
 
 /// A leg of a shielded account.
@@ -517,29 +770,39 @@ impl Op {
             }
             Op::Swap(s) => {
                 let n = s.intents.len();
-                if n == 0 || n > SLOTS || s.payouts.len() != n {
-                    return Err("a swap of too many intents, or without a payout for each".into());
+                if n == 0 || n + s.passed.len() > SLOTS || s.payouts.len() != n || s.until.len() != n {
+                    return Err("a swap of too many intents, or without a payout and a last slot for each".into());
                 }
-                if st.slot > s.until {
+                if s.until.iter().any(|u| st.slot > *u) {
                     return Err("intents past their last slot".into());
                 }
                 let m = moves(key, &s.ask, s.paid, s.fee).ok_or("a swap that moves nothing")?;
-                let binding = swap_binding(scope, &key.digest(), s.until);
+                if !priced(m, &s.rate) {
+                    return Err("a rate that is not the account's own trade's".into());
+                }
+                if s.passed.contains(&[0; 32]) {
+                    return Err("no intent, passed over".into());
+                }
                 if s.intents.iter().any(|x| !view.anchors.contains(&x.anchor)) {
                     return Err("a spend under a root the account does not keep".into());
                 }
-                let slots: Vec<_> = s.intents.iter().map(|x| x.made[0]).zip(s.payouts.iter().copied()).collect();
-                let public = clear_words(key, m, &slots);
+                let filled = s.intents.iter().map(|x| x.made[0]).zip(s.payouts.iter().copied());
+                let slots: Vec<_> = filled.chain(s.passed.iter().map(|x| (*x, [0; 32]))).collect();
+                let public = clear_words(key, m, &s.rate, &s.back, &slots);
                 // The proofs are apart from each other.
                 std::thread::scope(|sc| {
-                    let spends: Vec<_> = s.intents.iter().map(|x| sc.spawn(|| x.check(scope, 0, &binding, profile))).collect();
+                    let digest = key.digest();
+                    let spends: Vec<_> = s.intents.iter().zip(&s.until).map(|(x, until)| {
+                        let binding = swap_binding(scope, &digest, *until);
+                        sc.spawn(move || x.check(scope, 0, &binding, profile))
+                    }).collect();
                     verify_slab_circuit(clear_circuit(), &public, &st.digest(), profile, Destination::Offchain, &s.proof)
                         .map_err(|e| format!("the clearing: {e:?}"))?;
                     spends.into_iter().try_for_each(|h| h.join().map_err(|_| "a spend's verifier".to_string())?)
                 })?;
                 let nfs: Vec<Hash> = s.intents.iter().flat_map(|x| x.nullifiers).collect();
                 view.spend(&nfs, routed)?;
-                view.add(s.payouts.iter().copied().chain(s.intents.iter().flat_map(|x| [x.made[1], x.made[2]])))?;
+                view.add(s.made())?;
                 book.order(st.tx, key.pool, key.asset, &s.ask, s.paid);
                 m
             }
@@ -574,6 +837,18 @@ impl Op {
                 view.spend(&spend.nullifiers, routed)?;
                 view.add(spend.made)?;
                 [-(out as i64), 0]
+            }
+            Op::Renew { spend, salt } => {
+                if !(Opening { exits: vec![], keys: vec![short(&st.key)] }).opens(&st.tx, salt) {
+                    return Err("the transaction does something else".into());
+                }
+                if !view.anchors.contains(&spend.anchor) {
+                    return Err("a spend under a root the account does not keep".into());
+                }
+                spend.check(scope, 0, &renew_binding(scope), profile)?;
+                view.spend(&spend.nullifiers, routed)?;
+                view.add(spend.made)?;
+                [0, 0]
             }
         };
         view.close();
@@ -711,7 +986,12 @@ impl Shielded {
     /// The owner's part of a swap: `owned` becomes an intent note of `offer` and change, spendable in this account's swaps until the
     /// slot `until`. Made by the owner, who keeps its key.
     pub fn intend(&self, owned: &Owned, offer: Offer, change_salt: [u8; 24], until: u64, profile: BinZkProfile, seed: [u8; 32]) -> Result<Intent, String> {
-        let made = intent_notes(self.key.asset, owned, &offer, (owned.note.owner_root, change_salt)).ok_or("more than the note has, or another asset")?;
+        self.intend_to(owned, offer, (owned.note.owner_root, change_salt), until, profile, seed)
+    }
+
+    /// [`Self::intend`] with the change at another address: its owner and salt.
+    pub fn intend_to(&self, owned: &Owned, offer: Offer, change: (Hash, [u8; 24]), until: u64, profile: BinZkProfile, seed: [u8; 32]) -> Result<Intent, String> {
+        let made = intent_notes(self.key.asset, owned, &offer, change).ok_or("more than the note has, or another asset")?;
         let spend = self.spend(owned, made, 0, swap_binding(&self.scope(), &self.key.digest(), until), profile, seed)?;
         Ok(Intent { offer, until, spend })
     }
@@ -755,12 +1035,9 @@ impl Shielded {
         next.advance(slot)?;
         let (nfs, cms): (Vec<Hash>, Vec<Hash>) = match op {
             Op::Shield { notes, .. } => (vec![], notes.iter().map(DrgPool5Note::commitment).collect()),
-            Op::Swap(s) => (
-                s.intents.iter().flat_map(|x| x.nullifiers).collect(),
-                s.payouts.iter().copied().chain(s.intents.iter().flat_map(|x| [x.made[1], x.made[2]])).collect(),
-            ),
+            Op::Swap(s) => (s.intents.iter().flat_map(|x| x.nullifiers).collect(), s.made()),
             Op::Bought(buys) => (vec![], buys.iter().map(|(b, paid)| b.note(*paid).commitment()).collect()),
-            Op::Exit { spend, .. } => (spend.nullifiers.to_vec(), spend.made.to_vec()),
+            Op::Exit { spend, .. } | Op::Renew { spend, .. } => (spend.nullifiers.to_vec(), spend.made.to_vec()),
         };
         next.view.spend(&nfs, routed)?;
         for r in routed {
@@ -795,18 +1072,33 @@ impl Shielded {
 
     /// The account after a swap of `intents` cleared as `c` at `slot`, before anything is proved: the leg's commitment.
     pub fn swapped(&self, intents: &[Intent], c: &Clearing, slot: u64) -> Result<(Root, [i64; 2]), String> {
-        let nfs: Vec<Hash> = intents.iter().flat_map(|x| x.spend.nullifiers).collect();
+        let nfs = Self::spent_by(intents, c);
         let (routed, _) = self.history(&nfs, slot)?;
         let mut next = self.clone();
         next.advance(slot)?;
         next.view.spend(&nfs, &routed)?;
-        next.view.add(self.payouts(intents, c).into_iter().chain(intents.iter().flat_map(|x| [x.spend.made[1], x.spend.made[2]])))?;
+        next.view.add(self.made_by(intents, c))?;
         next.view.close();
         Ok((next.view.commitment(), moves(&self.key, &c.ask, c.paid, c.fee).ok_or("a swap that moves nothing")?))
     }
 
+    /// The nullifiers of a swap of `intents` cleared as `c`: of those that are filled.
+    pub fn spent_by(intents: &[Intent], c: &Clearing) -> Vec<Hash> {
+        c.fills.iter().flat_map(|f| intents[f.at].spend.nullifiers).collect()
+    }
+
+    /// The notes it makes, in the tree's order: the payouts in the order of `c.fills`, what is left of the first, and each one's change.
+    pub fn made_by(&self, intents: &[Intent], c: &Clearing) -> Vec<Hash> {
+        let change = c.fills.iter().flat_map(|f| [intents[f.at].spend.made[1], intents[f.at].spend.made[2]]);
+        self.payouts(intents, c).into_iter().chain([self.back(intents, c)]).chain(change).collect()
+    }
+
     fn payouts(&self, intents: &[Intent], c: &Clearing) -> Vec<Hash> {
-        intents.iter().zip(&c.payouts).map(|(x, p)| x.offer.payout(self.key.asset, *p).commitment()).collect()
+        c.fills.iter().map(|f| intents[f.at].offer.payout(self.key.asset, f.paid).commitment()).collect()
+    }
+
+    fn back(&self, intents: &[Intent], c: &Clearing) -> Hash {
+        intents[c.fills[0].at].offer.back(self.key.asset, c.left).commitment()
     }
 
     /// What a leg of this account states in the transaction `tx` of the ledger as `l` is.
@@ -826,21 +1118,39 @@ impl Shielded {
     /// Prove a swap of `intents` cleared as `c`, for the leg `st`.
     pub fn swap(&self, st: &LegStatement, intents: Vec<Intent>, c: &Clearing, profile: BinZkProfile, seed: [u8; 32]) -> Result<Made, String> {
         let m = moves(&self.key, &c.ask, c.paid, c.fee).ok_or("a swap that moves nothing")?;
-        let until = intents.first().ok_or("no intents")?.until;
-        if intents.len() > SLOTS || intents.iter().any(|i| i.until != until) {
-            return Err("too many intents, or of different last slots".into());
+        if c.fills.is_empty() || intents.len() > SLOTS || c.fills.len() + c.passed.len() != intents.len() || c.fills.iter().any(|f| f.at >= intents.len()) {
+            return Err("a clearing of other intents".into());
         }
-        let payouts = self.payouts(&intents, c);
-        let slots: Vec<_> = intents.iter().map(|x| x.spend.made[0]).zip(payouts.iter().copied()).collect();
-        let public = clear_words(&self.key, m, &slots);
-        let offers: Vec<Offer> = intents.iter().map(|x| x.offer).collect();
-        let w = clear_witness(&self.key, m, &offers, &public).ok_or("offers this clearing does not pay")?;
-        let mut rng = XofRng::bound(seed, b"solana-squared/swap-clear/v1", &[&st.digest()], &[&w]);
+        let (payouts, back, nfs) = (self.payouts(&intents, c), self.back(&intents, c), Self::spent_by(&intents, c));
+        let passed: Vec<Hash> = c.passed.iter().map(|i| intents[*i].spend.made[0]).collect();
+        let filled = c.fills.iter().map(|f| intents[f.at].spend.made[0]).zip(payouts.iter().copied());
+        let slots: Vec<_> = filled.chain(passed.iter().map(|x| (*x, [0; 32]))).collect();
+        let public = clear_words(&self.key, m, &c.rate, &back, &slots);
+        let offers: Vec<(Offer, u64)> = c.fills.iter().map(|f| (f.at, f.take)).chain(c.passed.iter().map(|i| (*i, 0))).map(|(i, n)| (intents[i].offer, n)).collect();
+        let w = clear_witness(&self.key, m, &c.rate, &offers, &public).ok_or("offers this clearing does not pay")?;
+        let mut rng = XofRng::bound(seed, b"solana-squared/swap-clear/v2", &[&st.digest()], &[&w]);
         let proof = prove_slab_circuit(clear_circuit(), &public, &w, &st.digest(), profile, Destination::Offchain, &mut rng)
             .map_err(|e| format!("the clearing: {e:?}"))?;
-        let nfs: Vec<Hash> = intents.iter().flat_map(|x| x.spend.nullifiers).collect();
-        let spends = intents.into_iter().map(|x| x.spend).collect();
-        self.made(Op::Swap(Box::new(Swap { until, ask: c.ask, paid: c.paid, fee: c.fee, intents: spends, payouts, proof })), &nfs, m, st.slot)
+        let (spends, until) = c.fills.iter().map(|f| (intents[f.at].spend.clone(), intents[f.at].until)).unzip();
+        let swap = Swap { ask: c.ask, paid: c.paid, fee: c.fee, rate: c.rate, intents: spends, until, payouts, back, passed, proof };
+        self.made(Op::Swap(Box::new(swap)), &nfs, m, st.slot)
+    }
+
+    /// Spend `owned` into a note of `amount` under `keep` and one of the rest under `rest`, both in this account, in a transaction of its own
+    /// with the salt `salt`, at `slot`. Its owner asks nobody: an intent of the same note is good for nothing after it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn renew(
+        &self, owned: &Owned, amount: u64, keep: (Hash, [u8; 24]), rest: (Hash, [u8; 24]), salt: Root, slot: u64, profile: BinZkProfile, seed: [u8; 32],
+    ) -> Result<Made, String> {
+        let made = renew_notes(owned, amount, keep, rest).ok_or("more than the note has")?;
+        let spend = self.spend(owned, made, 0, renew_binding(&self.scope()), profile, seed)?;
+        self.renewed(spend, salt, slot)
+    }
+
+    /// The renewal that the owner proved as `spend`, elsewhere, at `slot`.
+    pub fn renewed(&self, spend: Spend, salt: Root, slot: u64) -> Result<Made, String> {
+        let nfs = spend.nullifiers;
+        self.made(Op::Renew { spend: Box::new(spend), salt }, &nfs, [0, 0], slot)
     }
 
     /// Spend `owned` to the address `to` above, in the transaction of this account alone with the salt `salt`, at `slot`.
@@ -885,7 +1195,7 @@ pub fn proof_bytes(op: &Op) -> BTreeMap<&'static str, usize> {
             m.insert("spends", s.intents.iter().map(|x| x.proof.byte_len()).sum());
             m.insert("clearing", s.proof.byte_len());
         }
-        Op::Exit { spend, .. } => {
+        Op::Exit { spend, .. } | Op::Renew { spend, .. } => {
             m.insert("spends", spend.proof.byte_len());
         }
         Op::Shield { .. } | Op::Bought(_) => {}

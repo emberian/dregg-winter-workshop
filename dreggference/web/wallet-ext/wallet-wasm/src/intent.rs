@@ -390,6 +390,7 @@ choice! {
         Order(Order),
         ShieldedSwap(Box<spend::Swap>),
         ShieldedExit(Box<spend::Exit>),
+        ShieldedRenew(Box<spend::Renew>),
         Update(Box<Update>),
         /// Where an account's lamports go if its vault is wound out.
         Escape { key: H32, to: H32 },
@@ -812,6 +813,7 @@ fn read(r: &Request, pins: &Pins, me: &Account, notes: &NoteKeys) -> Result<Read
         Request::Order(o) => read_order(o, pins, me),
         Request::ShieldedSwap(s) => s.plan(pins, me, notes).map(of_plan),
         Request::ShieldedExit(x) => x.plan(pins, me, notes).map(of_plan),
+        Request::ShieldedRenew(x) => x.plan(pins, me, notes).map(of_plan),
         Request::Update(u) => {
             let (title, effects) = u.read(pins, me)?;
             Ok(Read { title: title.into(), effects, signs: Signs::Update(u.clone()) })

@@ -17,6 +17,8 @@ type Shown = { seq: string; lamports: string; asset: string; tokens: string; non
 const FEE = 5_000n;
 /** Slots of the ledger, one a batch, that an offer is good for. */
 const GOOD_FOR = 20n;
+/** Slots a private offer waits for its price. */
+const WAITS = 1_500n;
 /** The state an account is made with that a key alone signs for. It says nothing. */
 const PLAIN = "01" + "00".repeat(31), PLAIN_STATE = PLAIN + "00".repeat(18);
 
@@ -32,7 +34,11 @@ export type Entry = {
   exit?: { to: string; lamports: string; index: number; claimed: boolean };
   /** Lamports in an account that this seed opens, for whoever has it. */
   link?: { seed: string; lamports: string; taken: boolean };
+  /** An offer of a shielded note, by the intent's commitment and the note's nullifier. */
+  offer?: { intent: string; nullifier: string; sell: boolean; amount: string; least: string; until: string };
 };
+/** An offer that no batch has filled yet. Its note is not spent. `over`: no batch fills it any more. */
+export type Waiting = { id: string; sell: boolean; amount: string; least: string; until: string; over: boolean };
 export type Payment = { id: string; seed: string; lamports: string; taken: boolean };
 export type Exit = { id: string; seq: string; to: string; lamports: string; settled: boolean; claimed: boolean };
 type Or<T> = T | { error: string };
@@ -43,7 +49,7 @@ export type Overview = {
   /** The wallet's account in the ledger: `null` when the node says there is none. */
   account: Or<Shown | null>;
   solana: Or<{ balance: string; settled: string }>;
-  exits: Exit[]; links: Payment[]; activity: Entry[];
+  exits: Exit[]; links: Payment[]; waiting: Waiting[]; activity: Entry[];
 };
 export type Crossing = { where: string; solana: { owner: string; lamports: string; bytes: number } | null; shell: { phase: string; owner: string; number: string } | null; ledger: Shown | null };
 
@@ -150,7 +156,16 @@ export class Ledger {
       if (now === "0" && !taken) await this.#note(a.id, { link: { seed, lamports, taken: true } });
       return [{ id: a.id, seed, lamports, taken: now === "0" }];
     }))).flat();
-    return { network: { name: n.name, node: node.url }, batch, notes, asset: s.of?.asset ?? null, pool: s.pool, account, solana: l1, exits, links, activity };
+    return { network: { name: n.name, node: node.url }, batch, notes, asset: s.of?.asset ?? null, pool: s.pool, account, solana: l1, exits, links, waiting: this.#waiting(s, activity), activity };
+  }
+
+  /** The offers of this wallet whose notes nothing has spent. */
+  #waiting(s: NodeState, activity: Entry[]): Waiting[] {
+    const spent = new Set(s.of?.spent ?? []), there = new Set(s.window.map(w => w.intent));
+    return activity.filter(a => a.offer && a.status === "done" && !spent.has(a.offer.nullifier))
+      .map(({ id, offer: o }) => ({ id, sell: o!.sell, amount: o!.amount, least: o!.least, until: o!.until, over: !there.has(o!.intent) }))
+      // One that is over, or was taken back by hand, is only a note again.
+      .filter(w => !w.over || BigInt(w.until) + WAITS > BigInt(s.slot));
   }
 
   /** Where the Solana account at `text` is, as each side says it. */
@@ -253,17 +268,36 @@ export class Ledger {
 
   /** `to` is a payment address of somebody else, who is paid instead of this wallet. */
   swap(sell: boolean, amount: bigint, least: bigint, to?: string): Promise<Entry> {
-    return this.#do("Shielded swap", async () => {
-      const { node, n } = await this.#pinned(), { of, slot } = await this.#shielded(node, n), until = BigInt(slot) + GOOD_FOR;
-      const p = await this.wallet.approve({ shieldedSwap: { of, sell, amount, least, until, to } });
-      const done = await node.desk<{ paid: string; commitment: string }>("/swap", { offer: p.offer, until, spend: p.spend, payout: p.payout, change: p.change });
+    return this.#do("Private swap", async () => {
+      const { node, n } = await this.#pinned(), s0 = await this.#shielded(node, n), { of } = s0, until = BigInt(s0.slot) + WAITS;
+      const avoid = (await this.activity()).flatMap(a => a.offer ? [a.offer.nullifier] : []);
+      const p = await this.wallet.approve({ shieldedSwap: { of, sell, amount, least, until, to, avoid } });
+      const offer = { intent: String(p.spend).slice(192, 256), nullifier: String(p.nullifier), sell, amount: String(amount), least: String(least), until: String(until) };
+      const done = await node.desk<{ paid: string; left: string; commitment: string } | { waits: true }>("/swap", { offer: p.offer, until, spend: p.spend, payout: p.payout, change: p.change });
       const s = await this.#shielded(node, n), seq = this.#checked(n, s)!.seq, proved = `Proved on this device in ${String(p.spend).length / 2} bytes`;
-      if (to !== undefined) return { seq, detail: `${proved}. The holder of the other address is paid ${done.paid} ${sell ? "lamports" : "units of asset " + of.asset}, as the node says.` };
+      const [gives, wants] = sell ? ["units of asset " + of.asset, "lamports"] : ["lamports", "units of asset " + of.asset];
+      if ("waits" in done) return { offer, detail: `${proved}. The price has not reached your limit, so nothing is spent. The offer waits for it.` };
+      const rest = BigInt(done.left) ? ` The price reached your limit part of the way: ${done.left} ${gives} came back.` : "";
+      if (to !== undefined) return { seq, detail: `${proved}. The holder of the other address is paid ${done.paid} ${wants}, as the node says.${rest}` };
       const held = await this.wallet.holdings(s.of), got = held.find(h => h.commitment === done.commitment);
       // A page that the user showed no notes has only the node's word.
-      if (!held.length) return { seq, detail: `${proved}. The node says it paid ${done.paid} ${sell ? "lamports" : "units of asset " + of.asset} as a new note.` };
-      if (!got || BigInt(got.amount) < least) throw new Error("The node says the swap was made, and shows no note of it that pays the limit.");
-      return { seq, detail: `${proved}, and paid ${got.amount} ${got.asset === "0" ? "lamports" : "units of asset " + got.asset} as a new note.` };
+      if (!held.length) return { seq, detail: `${proved}. The node says it paid ${done.paid} ${wants} as a new note.${rest}` };
+      // What was taken of the offer is paid at least the limit for that part, to a unit.
+      const taken = amount - BigInt(done.left);
+      if (!got || (BigInt(got.amount) + 1n) * amount < least * taken) throw new Error("The node says the swap was made, and shows no note of it that pays the limit.");
+      return { seq, detail: `${proved}, and paid ${got.amount} ${wants} as a new note.${rest}` };
+    });
+  }
+
+  /** Take the note of an offer that was not filled back, whatever the node does with the offer. */
+  renew(id: string): Promise<Entry> {
+    return this.#do("Offer taken back", async () => {
+      const { node, n } = await this.#pinned(), { of } = await this.#shielded(node, n), offer = (await this.activity()).find(a => a.id === id)?.offer;
+      if (!offer) throw new Error("There is no such offer.");
+      const p = await this.wallet.approve({ shieldedRenew: { of, nullifier: offer.nullifier } });
+      await node.desk("/renew", { spend: p.spend, kept: p.change });
+      const s = await this.#shielded(node, n);
+      return { seq: this.#checked(n, s)!.seq, detail: `Your note of ${offer.amount} ${offer.sell ? "units of asset " + of.asset : "lamports"} or more is a new note, and no batch can fill the offer.` };
     });
   }
 

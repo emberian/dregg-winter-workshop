@@ -31,7 +31,7 @@ fn job(profile: BinZkProfile) -> Job {
 
 #[test]
 fn the_wallet_knows_the_circuits() {
-    let clearing = include_bytes!("../../../../../panzk/crates/panzk-zkvm/artifacts/private_defi/swap_clear_8.slbc");
+    let clearing = include_bytes!("../../../../../panzk/crates/panzk-zkvm/artifacts/private_defi/swap_clear_16.slbc");
     let clearing = LoadedSlabCircuit::from_slbc_bytes(clearing).unwrap();
     assert_eq!(CIRCUITS, [*spend_circuit().digest50(), *clearing.digest50()]);
 }

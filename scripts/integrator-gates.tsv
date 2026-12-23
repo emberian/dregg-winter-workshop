@@ -422,7 +422,8 @@ zolean-typed	panzk-zkvm	lib	-	zolean_export:: rule_regions_take_their_own_tier m
 ssq17-pq-wallet	panzk-zkvm	test:solana_squared_pq_wallet	-	a_wallet	light	-	--nocapture
 vinf7-withdrawal-gate	panzk-zkvm	test:solana_squared_erc8551_gate	-	a_clean a_drain a_gate	light	-	--nocapture
 vinf9-qwen-gate	panzk-zkvm	test:solana_squared_qwen24l_gate	-	a_	light	-	--nocapture
-ssq32-private-defi	panzk-zkvm	test:solana_squared_private_defi	-	many_owners a_batch_pays a_private	light	-	--nocapture
+ssq32-private-defi	panzk-zkvm	test:solana_squared_private_defi	-	many_owners a_batch_fills a_clearing_leaves a_private	light	-	--nocapture
+private-batch-swaps	solana-squared-node	lib	-	private_offers_cross a_member_makes	light	-	--nocapture
 gpu3-width	dsig-vulkan	test:field_width_differential	-	at_192 at_320 at_both_fields	light	DSIG_VULKAN_REQUIRE_GPU=1	--test-threads=1
 gpu3-width	dsig-vulkan	test:differential	-	dense_session_on_streams wiring_blocks weighted_zerocheck live_row_weight zerocheck_bit_sums device_rounds_have_the_host_transcript	light	DSIG_VULKAN_REQUIRE_GPU=1	--test-threads=1
 gpu3-width	dsig-slab	lib	vulkan	whole_proof::gpu::a_whole_proof_at_192_made_on_the_gpu_has_the_cpu_bytes	light	DSIG_VULKAN_REQUIRE_GPU=1	--ignored --nocapture --test-threads=1

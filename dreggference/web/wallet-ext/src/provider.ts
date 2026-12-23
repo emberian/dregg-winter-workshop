@@ -42,7 +42,7 @@ export type ZodaLightFeature = { readonly [VerifyZodaLight]: {
 export type DiscloseFeature = { readonly [Disclose]: { readonly version: "1.0.0"; readonly disclose: (about: DisclosureRequest) => Promise<{ statement: unknown; publicKey: string; signature: string }> } };
 export type ReceiveFeature = { readonly [Receive]: { readonly version: "1.0.0"; readonly address: (nonce: bigint) => Promise<{ address: Uint8Array; ownerRoot: Uint8Array }> } };
 /** A payment as a ledger publishes it. */
-export type NoteRecord = { commitment: string; leafIndex: string; ciphertext: string; body: string; paid: string | null };
+export type NoteRecord = { commitment: string; leafIndex: string; ciphertext: string; body: string; sealed: string | null };
 /** A spend of a note of the wallet, proved on this device (`wallet-wasm/src/spend.rs` `Public`). */
 export type ProvedSpend = {
   /** The root, two nullifiers, three commitments and the proof (`shielded_spend::Spend::from_bytes`). */
@@ -56,7 +56,9 @@ export type ShieldedFeature = { readonly [Shielded]: {
   /** The wallet's own notes among an account's payments. */
   readonly notes: (of: ShieldedAccount) => Promise<readonly Holding[]>;
   /** Offer `amount` for at least `least` until the slot `until`. The wallet picks the note, asks the user, and proves the spend. */
-  readonly swap: (input: { account: WalletAccount; of: ShieldedAccount; sell: boolean; amount: bigint; least: bigint; until: bigint; to?: Uint8Array }) => Promise<ProvedSpend>;
+  readonly swap: (input: { account: WalletAccount; of: ShieldedAccount; sell: boolean; amount: bigint; least: bigint; until: bigint; to?: Uint8Array; avoid?: readonly string[] }) => Promise<ProvedSpend>;
+  /** Take back an offer that was not filled: the note with this nullifier becomes a new one, and the offer is good for nothing. */
+  readonly renew: (input: { account: WalletAccount; of: ShieldedAccount; nullifier: string }) => Promise<ProvedSpend>;
   /** Take `lamports` out to the address `to` on L1. */
   readonly exit: (input: { account: WalletAccount; of: ShieldedAccount; to: Uint8Array; lamports: bigint; fee: bigint }) => Promise<ProvedSpend>;
 } };
@@ -150,6 +152,7 @@ export function createWallet(transport: Transport): SolanaSquaredWallet {
       [Shielded]: { version: "1.0.0" as const,
         notes: async of => await transport.request({ method: "notes", of }) as Holding[],
         swap: ({ account, ...swap }) => spent(account, { shieldedSwap: swap }),
+        renew: ({ account, ...renew }) => spent(account, { shieldedRenew: renew }),
         exit: ({ account, ...exit }) => spent(account, { shieldedExit: exit }) },
     } satisfies SolanaSquaredWallet["features"]),
   });

@@ -26,7 +26,7 @@ use panzk_zkvm::solana_squared::batch::Place;
 use panzk_zkvm::solana_squared::evidence::{Exit as Leaves, Proof, StepChain, VkDesc, World};
 use panzk_zkvm::solana_squared::fission::{self, Pool, PoolKey, Rate, Terms as PoolTerms};
 use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Hash, Intent, NoteRecord, Offer, Opening, Shielded, ShieldedKey, Spend};
-use panzk_zkvm::solana_squared::shielded_note::{exit_binding, swap_binding};
+use panzk_zkvm::solana_squared::shielded_note::{exit_binding, seal_paid, swap_binding, told_paid};
 use panzk_zkvm::solana_squared::step::claims::{ClaimBundle, key_of, vk_of};
 use panzk_zkvm::solana_squared::step::{Auth, Batch, LIMIT, Ledger, Moves, Root, StepLeg, Transaction, settle::Settled, tx_of, wide};
 use panzk_zkvm::solana_squared::{Account, Deposit, NATIVE, VkAccount, solana_key};
@@ -63,7 +63,7 @@ record! {
         leaf_index: Num,
         ciphertext: Bytes,
         body: Hex<40>,
-        paid: Option<Num>,
+        sealed: Option<Hex<16>>,
     }
 }
 
@@ -172,7 +172,7 @@ impl Desk {
         };
         let faucet = SigningKey::from_bytes(&seed()?);
         let payer = faucet.verifying_key().to_bytes();
-        let key = ShieldedKey { asset: USD, pool: solana_key(&POOL), slack: [1 << 12; 2], floor: 1_000, epoch_slots: EPOCH_SLOTS };
+        let key = ShieldedKey { asset: USD, pool: solana_key(&POOL), slack: [1 << 12; 2], floor: 200_000, epoch_slots: EPOCH_SLOTS };
         let notes = Shielded::new(key, of.instance(), key_of(&NOTES), 0);
         let account = |desc: &VkDesc, commitment: Root, tokens: u64| {
             let port = vec![(NATIVE, 0), (USD, tokens as i128)];
@@ -261,7 +261,7 @@ impl Desk {
         let pool = object([("lamports", Num(s.pool.lamports).write()), ("tokens", Num(s.pool.tokens).write())]);
         object([
             ("batches", Num(s.count).write()), ("slot", Num(s.ledger.slot).write()), ("commitment", Hex(s.ledger.commitment()).write()),
-            ("light", Bytes(s.light.clone()).write()), ("of", account), ("pool", pool),
+            ("light", Bytes(s.light.clone()).write()), ("of", account), ("pool", pool), ("window", Value::List(vec![])), ("cleared", Value::Null),
         ])
     }
 
@@ -283,7 +283,7 @@ impl Desk {
             let (note, record) = amm::pay_to(&to, asset, n, &seed()?)?;
             let NoteRecord { kem, body, cm } = record;
             notes.push(note);
-            records.push(Record { commitment: Hex(cm), leaf_index: Num(0), ciphertext: Bytes(kem.to_vec()), body: Hex(body), paid: None });
+            records.push(Record { commitment: Hex(cm), leaf_index: Num(0), ciphertext: Bytes(kem.to_vec()), body: Hex(body), sealed: None });
         }
         let (mut b, nonce, payer) = (self.batch(), self.now.count, self.faucet.verifying_key().to_bytes());
         let (salt, keys) = (amm::shield_salt(&notes, nonce), vec![key_of(&payer), key_of(&NOTES)]);
@@ -302,11 +302,9 @@ impl Desk {
         Ok(object([("lamports", Num(PAYS[0]).write()), ("tokens", Num(PAYS[1]).write())]))
     }
 
+    /// This ledger clears an offer when it gets it. One whose limit the price does not reach is refused, and its note is as it was.
     fn clear(&self, offer: Offer) -> Result<amm::Clearing, String> {
-        amm::clear(&self.key, &pool_key(), &self.now.pool, &[offer], FEE).map_err(|low| match low.is_empty() {
-            true => "the pool does not serve this amount".into(),
-            false => "the pool's price does not meet the limit".into(),
-        })
+        amm::clear(&self.key, &pool_key(), &self.now.pool, &[offer], FEE).ok_or_else(|| "the pool's price does not meet the limit".into())
     }
 
     fn quote(&self, r: QuoteRequest) -> Result<Value, String> {
@@ -314,7 +312,10 @@ impl Desk {
             return Err("an amount".into());
         }
         let c = self.clear(Offer { sell: r.sell, amount: r.amount.0, least: 1, owner: [0; 32], salt_in: [0; 24], salt_out: [0; 24] })?;
-        Ok(object([("pays", Num(c.payouts[0]).write())]))
+        if c.left != 0 {
+            return Err("the pool does not serve this amount".into());
+        }
+        Ok(object([("pays", Num(c.fills[0].paid).write())]))
     }
 
     /// A spend's own check, before anything is made of it.
@@ -350,13 +351,19 @@ impl Desk {
         let (pool, leg) = fission::prove(&pool_key(), &self.now.pool, &[c.ask], PROFILE, seed()?).map_err(why)?;
         let legs = vec![claimed(keys[0], com, moved), claimed(keys[1], pool.after.commitment(), pool.gained)];
         b.transaction(&Transaction { salt, legs, fee: FEE, ..Transaction::default() }).map_err(why)?;
-        let payout = offer.payout(USD, c.payouts[0]).commitment();
+        let (payout, paid, left) = (offer.payout(USD, c.fills[0].paid).commitment(), c.fills[0].paid, c.left);
         let mut next = State { notes: m.after, pool: pool.after, ..self.now.clone() };
         next.spent.extend(nfs);
-        let paid = Record { commitment: Hex(payout), paid: Some(Num(c.payouts[0])), ..r.payout };
-        Self::publish(&mut next, [payout, made[1], made[2]], [paid].into_iter().chain(r.change).collect());
+        let sealed = Hex(seal_paid(&offer.salt_out, told_paid(paid, left)));
+        let record = Record { commitment: Hex(payout), sealed: Some(sealed), ..r.payout };
+        Self::publish(&mut next, [payout, offer.back(USD, left).commitment(), made[1], made[2]], [record].into_iter().chain(r.change).collect());
         self.settle(b, next, vec![Proof::Shielded(Box::new(m.leg)), Proof::FissionedPool(Box::new(leg))], Vec::new(), Vec::new())?;
-        Ok(object([("paid", Num(c.payouts[0]).write()), ("commitment", Hex(payout).write()), ("checkMicros", Num(checked.as_micros() as u64).write())]))
+        Ok(object([
+            ("paid", Num(paid).write()),
+            ("left", Num(left).write()),
+            ("commitment", Hex(payout).write()),
+            ("checkMicros", Num(checked.as_micros() as u64).write()),
+        ]))
     }
 
     fn exit(&mut self, r: ExitRequest) -> Result<Value, String> {

@@ -49,8 +49,8 @@ pub struct ShieldedKey {
     pub pool: Key,
     /// What rounding may leave of lamports and of the asset in one swap. It stays in the account's port and is nobody's.
     pub slack: [u64; 2],
-    /// The least lamports and the least tokens a swap moves: the price of a few units is all rounding (Lean
-    /// `tooth_price_of_a_dust_order`).
+    /// The least lamports and the least tokens a swap trades with the pool: the price of a few units is all rounding (Lean
+    /// `tooth_price_of_a_dust_order`), and what the batch's proposer takes weighs on it.
     pub floor: u64,
     /// Slots of a nullifier epoch (`super::routed_nullifiers`).
     pub epoch_slots: u64,
@@ -61,6 +61,12 @@ pub struct ShieldedKey {
 pub const LADDER_LEVELS: u32 = 8;
 pub const LADDER_DEPTH: usize = 16;
 
+/// How far, in units of what it asked for, the rate may be past the limit of an intent of which something is not filled (Lean `near`).
+pub const NEAR: u64 = 1 << 12;
+/// In parts of 10,000, how much less than the account's own price those are paid at most who give what the pool gives (Lean `Priced`): the
+/// two directions meet between what the pool asks and what it pays.
+pub const SPREAD: u64 = 300;
+
 /// The digests of the circuits of a spend and of a clearing, for who holds neither circuit. The tests of `prover-wasm` hold them against
 /// the circuits.
 pub const CIRCUITS: [Digest; 2] = [
@@ -70,20 +76,20 @@ pub const CIRCUITS: [Digest; 2] = [
         0x7e, 0x13, 0xda, 0xf6, 0x29, 0x78, 0xff, 0x8c, 0x03, 0x51, 0x81, 0x9c, 0xf0, 0x28, 0xcb, 0x43,
     ],
     [
-        0xd4, 0xf7, 0x9f, 0xba, 0x87, 0x81, 0x7a, 0x1f, 0x8c, 0xc7, 0x3f, 0x75, 0xbb, 0x93, 0x59, 0x9c, 0xc5,
-        0xd1, 0x60, 0xd4, 0x01, 0x79, 0x04, 0xfb, 0x3d, 0x48, 0xcc, 0x72, 0x35, 0x49, 0x80, 0xfe, 0x84, 0xba,
-        0xa8, 0x51, 0x06, 0xc5, 0xb5, 0x7a, 0x65, 0x05, 0xc9, 0xee, 0xcc, 0xa8, 0x4b, 0xaa, 0xc2, 0x7b,
+        0xcc, 0x2c, 0x92, 0x33, 0xac, 0x01, 0x4a, 0xc2, 0xa6, 0x24, 0x16, 0x61, 0x70, 0x9f, 0x54, 0x63, 0x89,
+        0x77, 0x91, 0xbf, 0x0e, 0xd2, 0xc1, 0x71, 0x2f, 0x67, 0x11, 0xac, 0xc5, 0x83, 0x9a, 0x9c, 0x2d, 0xae,
+        0xf3, 0xce, 0x82, 0x35, 0xb6, 0x37, 0xe1, 0xc5, 0x26, 0x49, 0x19, 0x81, 0x39, 0xd2, 0xab, 0x3b,
     ],
 ];
 
 impl ShieldedKey {
     /// The key's digest, for the digests of the spend circuit and the clearing circuit.
     pub fn digest_of(&self, circuits: [&Digest; 2]) -> Digest {
-        let w: Vec<u8> = [self.asset, self.slack[0], self.slack[1], self.floor, self.epoch_slots, LADDER_LEVELS as u64, LADDER_DEPTH as u64]
+        let w: Vec<u8> = [self.asset, self.slack[0], self.slack[1], self.floor, self.epoch_slots, LADDER_LEVELS as u64, LADDER_DEPTH as u64, NEAR, SPREAD]
             .iter()
             .flat_map(|w| w.to_le_bytes())
             .collect();
-        digest50(b"solana-squared.vk.shielded/v2", &[circuits[0], circuits[1], &self.pool, &w])
+        digest50(b"solana-squared.vk.shielded/v3", &[circuits[0], circuits[1], &self.pool, &w])
     }
 
     /// The nullifier epoch of a slot.
@@ -100,6 +106,11 @@ pub fn scope(inst: &Root, address: &Root) -> Hash {
 /// What a swap's intents are bound to: the account, its key and the last slot they are good in.
 pub fn swap_binding(scope: &Hash, key: &Digest, until: u64) -> Hash {
     hash32(b"solana-squared.intent/v1", &[scope, key, &until.to_le_bytes()])
+}
+
+/// What a renewal is bound to: the account.
+pub fn renew_binding(scope: &Hash) -> Hash {
+    hash32(b"solana-squared.shielded-renew/v1", &[scope])
 }
 
 pub fn exit_binding(scope: &Hash, to: &Root, lamports: u64, fee: u64) -> Hash {
@@ -122,7 +133,11 @@ pub fn owner_of(key: &Hash, guard: &Hash) -> Hash {
     pool5_owner_root(&pool5_pk_prf(key), guard)
 }
 
-/// What an owner asks: `amount` of one asset for at least `least` of the other. Whoever clears a batch is told it; a receiver is not.
+/// What a batch pays: who gives `[0]` lamports is paid `[1]` tokens, and who gives `[3]` tokens is paid `[2]` lamports (Lean `SwapClear.Rate`).
+pub type Rate = [u64; 4];
+
+/// What an owner asks: `amount` of one asset for at least `least` of the other, or a part of it for the same part. Whoever clears a batch is
+/// told it; a receiver is not.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Offer {
     /// Gives tokens for lamports; otherwise lamports for tokens.
@@ -152,17 +167,44 @@ impl Offer {
         DrgPool5Note { asset_id: give, amount: self.amount, owner_root: self.owner, app_tag, salt: self.salt_in }
     }
 
-    /// The note `paid` is paid by (Lean `Intent.payout`). Its owner knows it from the rate, which is public.
+    /// The note `paid` is paid by (Lean `Intent.payout`).
     pub fn payout(&self, asset: Asset, paid: u64) -> DrgPool5Note {
         DrgPool5Note::standard(self.assets(asset)[1], paid, self.owner, self.salt_out)
     }
 
-    /// What it is paid when the account moves `moved` (Lean `Rate.pays`).
-    pub fn paid(&self, moved: [i64; 2]) -> Option<u64> {
-        let [a, b] = moved.map(|n| n.unsigned_abs() as u128);
-        let (n, d) = if self.sell { (a, b) } else { (b, a) };
-        u64::try_from((self.amount as u128 * n).checked_div(d)?).ok()
+    /// The note of what is left of the offer when it is filled in part (Lean `Intent.back`).
+    pub fn back(&self, asset: Asset, left: u64) -> DrgPool5Note {
+        DrgPool5Note::standard(self.assets(asset)[0], left, self.owner, self.salt_in)
     }
+
+    /// What `take` of it is paid (Lean `Rate.pays`).
+    pub fn pays(&self, rate: &Rate, take: u64) -> Option<u64> {
+        let [a, b, c, d] = rate.map(u128::from);
+        let (n, d) = if self.sell { (c, d) } else { (b, a) };
+        u64::try_from((u128::from(take) * n).checked_div(d)?).ok()
+    }
+
+    /// An offer whose payout note is `payout`. What it is paid and what is left are told in its record by the salts, so the salt of the note
+    /// that comes back is made of the payout's: whoever finds the payout finds both ([`NoteRecord::open_swap`]).
+    pub fn to(payout: &DrgPool5Note, sell: bool, amount: u64, least: u64) -> Offer {
+        Offer { sell, amount, least, owner: payout.owner_root, salt_in: back_salt(&payout.salt), salt_out: payout.salt }
+    }
+}
+
+/// The salt of what comes back of an offer whose payout has the salt `out`.
+pub fn back_salt(out: &[u8; 24]) -> [u8; 24] {
+    hash32(b"solana-squared.back-salt/v1", &[out])[..24].try_into().expect("24 bytes")
+}
+
+/// What an offer was paid and what is left of it, for its owner alone: under a key made of the payout's salt, which is in no public word.
+/// Sealing is opening.
+pub fn seal_paid(salt_out: &[u8; 24], told: [u8; 16]) -> [u8; 16] {
+    let pad = hash32(b"solana-squared.paid/v1", &[salt_out]);
+    std::array::from_fn(|i| told[i] ^ pad[i])
+}
+
+pub fn told_paid(paid: u64, left: u64) -> [u8; 16] {
+    std::array::from_fn(|i| if i < 8 { paid.to_le_bytes()[i] } else { left.to_le_bytes()[i - 8] })
 }
 
 // --- Paying a note to an address ---
@@ -199,23 +241,41 @@ pub fn pay_to(addr: &Address, asset: Asset, amount: u64, m: &[u8; 32]) -> Result
 impl NoteRecord {
     /// The note, when it is paid to an address of `wallet`: `sk` is the key whose `pool5_pk_prf` the wallet was made with, and the
     /// guardian root is the address's (Lean `accepted_payment_owner_branch`).
-    ///
-    /// The record of a swap's payout is made before anybody knows what is paid. When the payout is made its commitment is `cm` and its
-    /// amount `paid`, which follows from the public rate ([`Offer::paid`]).
-    pub fn open(&self, wallet: &Wallet, sk: &Hash, paid: Option<u64>) -> Option<Owned> {
+    pub fn open(&self, wallet: &Wallet, sk: &Hash) -> Option<Owned> {
+        let o = self.read(wallet, sk)?;
+        (o.note.commitment() == self.cm).then_some(o)
+    }
+
+    /// The payout of a swap, and what came back of its offer, if anything did. `assets` are the account's two. The record is made before anybody knows
+    /// what is paid: when the payout is made `cm` is its commitment, and `sealed` tells its owner the amounts ([`seal_paid`]).
+    pub fn open_swap(&self, wallet: &Wallet, sk: &Hash, sealed: &[u8; 16], assets: [Asset; 2]) -> Option<(Owned, Option<Owned>)> {
+        let mut o = self.read(wallet, sk)?;
+        let told = seal_paid(&o.note.salt, *sealed);
+        let [paid, left] = [0, 8].map(|i| u64::from_le_bytes(told[i..i + 8].try_into().expect("8 bytes")));
+        o.note.amount = paid;
+        if o.note.commitment() != self.cm {
+            return None;
+        }
+        let gave = assets.into_iter().map(note_asset).find(|a| *a != o.note.asset_id)?;
+        let back = Owned { note: DrgPool5Note::standard(gave, left, o.note.owner_root, back_salt(&o.note.salt)), ..o };
+        Some((o, (left != 0).then_some(back)))
+    }
+
+    /// What the record says, before anything is checked.
+    fn read(&self, wallet: &Wallet, sk: &Hash) -> Option<Owned> {
         let (d, k) = wallet.decapsulate(&self.kem)?;
         let (salt, pad) = record_keys(&k);
         let body: [u8; 40] = std::array::from_fn(|i| self.body[i] ^ pad[i]);
         let guard = wallet.guardian_root(&d);
-        let amount = paid.unwrap_or(u64::from_le_bytes(body[32..].try_into().expect("8 bytes")));
+        let amount = u64::from_le_bytes(body[32..].try_into().expect("8 bytes"));
         let note = DrgPool5Note::standard(body[..32].try_into().expect("32 bytes"), amount, owner_of(sk, &guard), salt);
-        (note.commitment() == self.cm).then_some(Owned { note, key: *sk, guard })
+        Some(Owned { note, key: *sk, guard })
     }
 }
 
 /// The notes of `records` paid to addresses of `wallet`, each with its position and what spends it.
 pub fn receive(wallet: &Wallet, sk: &Hash, records: &[NoteRecord]) -> Vec<(usize, Owned)> {
-    records.iter().enumerate().filter_map(|(i, r)| Some((i, r.open(wallet, sk, None)?))).collect()
+    records.iter().enumerate().filter_map(|(i, r)| Some((i, r.open(wallet, sk)?))).collect()
 }
 
 // --- A spend, before it is proved ---
@@ -267,6 +327,16 @@ pub fn exit_notes(owned: &Owned, out: u64, (owner, salt): (Hash, [u8; 24])) -> O
         s[0] ^= i as u8;
         DrgPool5Note::standard(note_asset(NATIVE), if i == 0 { left } else { 0 }, owner, s)
     }))
+}
+
+/// The notes a renewal makes of all of a note: one of `amount` and the rest, under `keep` and `rest` (each an owner and a salt), and an empty one.
+/// `None` when the note has less.
+pub fn renew_notes(owned: &Owned, amount: u64, keep: (Hash, [u8; 24]), rest: (Hash, [u8; 24])) -> Option<[DrgPool5Note; 3]> {
+    let left = owned.note.amount.checked_sub(amount)?;
+    let mut none = rest.1;
+    none[0] ^= 1;
+    let note = |n, (owner, salt)| DrgPool5Note::standard(owned.note.asset_id, n, owner, salt);
+    Some([note(amount, keep), note(left, rest), note(0, (rest.0, none))])
 }
 
 /// A spend for a prover elsewhere on the owner's device, as the wallet hands it to `prover.wasm`. It has the owner's key.

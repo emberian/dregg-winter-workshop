@@ -520,8 +520,9 @@ Answers are `{"ok": …}` or `{"error": "…"}`. What changes the ledger goes on
 
 | Request | Answer |
 |---|---|
-| `GET /network`, `GET /state` | What a wallet pins; the shielded account, the pool, and the last header with its certificate and a sample |
-| `POST /quote`, `/faucet`, `/swap`, `/exit` | As `solana-squared-desk` answers them; the last three once the batch is certified |
+| `GET /network`, `GET /state` | What a wallet pins; the shielded account, the pool, the private offers that wait (`window`), the last clearing (`cleared`), and the last header with its certificate and a sample |
+| `POST /quote`, `/faucet`, `/swap`, `/exit` | As `solana-squared-desk` answers them; the last three once the batch is certified. An offer whose limit the price does not reach is answered `{waits, until}` and tried again when the price moves, until its last slot |
+| `POST /renew` | A shielded note into a new one of its owner. It takes back an offer of the note that waits |
 | `POST /submit` | Any action. The operator's receipt, with its promise when the bond covers it |
 | `GET /ticket-keys?seq=&round=&ticket=` | The members' keys for a ticket, which the wallet checks against their registered roots |
 | `GET /slot-keys` | The members' keys of slot encryption for the next batch, each with its path to the root in the manifest |

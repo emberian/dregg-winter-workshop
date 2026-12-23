@@ -4,24 +4,32 @@ import Dsig.Compiler.SlabLinElim
 import Dsig.Tooth
 
 /-!
-# Clearing a batch of shielded swap intents at one rate
+# Clearing a batch of shielded swap intents at one price
 
-`clearCircuit n` takes up to `n` *intent notes* and makes a *payout note* for each. Both are `DRGPOOL5` notes
+`clearCircuit n` takes up to `n` *intent notes* and makes a *payout note* for each it fills. Both are `DRGPOOL5` notes
 (`note5Commit`), so a `Pool5Spend` proof makes the first and spends the second.
 
 **An intent note** holds what its owner gives, and its `appTag` is the digest of the terms (`termsTag`): who is paid, in
 which asset, the least it takes and the salt of the payout. `Pool5Spend` takes notes with an `appTag` of zero alone, so
 an intent note is good for nothing but this circuit; and whoever clears it can change none of its terms.
 
-**What the circuit says** (`ClearOk`): every intent is paid `⌊amount * rate⌋` in the other asset, at one rate for all of one
-direction and its inverse for the other, and that is at least what its owner takes; and in each asset, what the intents
-gave and what came in is what they were paid, what went out, and a rest below a public bound. Public are the notes'
-commitments, the rate, and the four sums that crossed the pool's border. Amounts, directions, owners and limits are not.
+**What the circuit says** (`ClearOk`), at one rate for all of one direction and one for all of the other. The two are inverse but where
+somebody has to pay for the batch itself: then what lies between them does:
+
+* an intent that is filled is paid `⌊take * rate⌋` in the other asset, and all it gives would be paid at least what its owner takes;
+* an intent that is passed over would be paid no more than what its owner takes and `near` units. So nobody is passed over whom
+  the rate serves, and the circuit names those it passed over by their commitments, as it names those it filled;
+* one intent, the first, may be filled in part, where the rate is within `near` units of its limit. The rest goes back to its owner
+  as a note, `back`. There is always such a note, of nothing when nothing is left, so nobody sees whether there was a rest;
+* in each asset, what the filled intents gave and what came in is what they were paid, what went out, and a rest below a public bound.
+
+Public are the notes' commitments, the rate, `near` and the four sums that crossed the pool's border. Amounts, directions, owners and
+limits are not. `SwapClearBest` has what follows of the batch as a whole: no other fills of it are worth more.
 
 * `clearCircuit_sound`: a satisfying trace has intents with `ClearOk`.
 * `clearKey`: the circuit that is proved, without the words that are linear in others; `clearKey_clears` is the same for it.
-* `tooth_underpaid_note`, `tooth_limit_violated`, `tooth_unbacked_payout`: no trace pays less than the rate, less than the limit, or
-  more than came in.
+* `tooth_underpaid_note`, `tooth_limit_violated`, `tooth_passed_over`, `tooth_unbacked_payout`: no trace pays less than the rate, less
+  than the limit, passes over an intent that the rate serves, or pays more than came in.
 -/
 
 namespace PanZk.Pool.SwapClear
@@ -79,37 +87,61 @@ def Intent.note (p : Pair) (i : Intent) : List Word :=
 def Intent.payout (p : Pair) (i : Intent) (paid : Word) : List Word :=
   note5Commit (p.pick (!i.gives)) paid i.owner (List.replicate 4 0#64) i.saltOut
 
-/-- `b` units of `B` are worth `a` units of `A`. -/
+/-- Who gives `a` units of `A` is paid `b` units of `B`, and who gives `d` of `B` is paid `c` of `A`. -/
 structure Rate where
   a : Word
   b : Word
+  c : Word
+  d : Word
 
 /-- What `amount` of one asset comes to in the other: rounded down. -/
 def Rate.pays (r : Rate) (gives : Bool) (amount : Nat) : Nat :=
-  if gives then amount * r.a.toNat / r.b.toNat else amount * r.b.toNat / r.a.toNat
+  if gives then amount * r.c.toNat / r.d.toNat else amount * r.b.toNat / r.a.toNat
+
+/-- The commitment of the note of what is left of an intent: its owner's, of the asset it gives. -/
+def Intent.back (p : Pair) (i : Intent) (left : Word) : List Word :=
+  note5Commit (p.pick i.gives) left i.owner (List.replicate 4 0#64) i.saltIn
 
 /-- The commitments of a slot: its intent note and its payout note. -/
 abbrev Slot := List Word × List Word
 
-/-- An intent and what it was paid. -/
-abbrev Filled := Intent × Word
+/-- What stands for no note. -/
+abbrev none4 : List Word := List.replicate 4 0#64
 
-/-- What the circuit says of one slot. An empty slot has no notes. -/
-def SlotOk (p : Pair) (r : Rate) (s : Slot) : Option Filled → Prop
-  | none => s = (List.replicate 4 0#64, List.replicate 4 0#64)
-  | some (i, paid) => i.Shaped ∧ s = (i.note p, i.payout p paid) ∧ paid.toNat = r.pays i.gives i.amount.toNat ∧ i.least.toNat ≤ paid.toNat
+/-- What became of a slot: nothing was in it, its intent was passed over, or `take` of it was paid `paid`. -/
+inductive Lot where
+  | empty
+  | passed (i : Intent)
+  | filled (i : Intent) (take paid : Word)
 
-/-- The intents gave this much of an asset. -/
-def gave (b : Bool) : List (Option Filled) → Nat
+/-- What the circuit says of one slot. An empty slot has no notes, and an intent that was passed over no payout. -/
+def LotOk (p : Pair) (r : Rate) (near : Nat) (s : Slot) : Lot → Prop
+  | .empty => s = (none4, none4)
+  | .passed i => i.Shaped ∧ s = (i.note p, none4) ∧ r.pays i.gives i.amount.toNat ≤ i.least.toNat + near
+  | .filled i take paid => i.Shaped ∧ s = (i.note p, i.payout p paid) ∧ paid.toNat = r.pays i.gives take.toNat ∧ take.toNat ≤ i.amount.toNat ∧
+      i.least.toNat ≤ r.pays i.gives i.amount.toNat ∧ (take = i.amount ∨ r.pays i.gives i.amount.toNat ≤ i.least.toNat + near)
+
+/-- Nothing of its intent is left if it was filled. -/
+def Lot.Whole : Lot → Prop
+  | .filled i take _ => take = i.amount
+  | _ => True
+
+/-- `back` is the note of what is left of the intent of a slot, or a note of nothing. -/
+def BackOk (p : Pair) (back : List Word) : Lot → Prop
+  | .filled i take _ => ∃ left : Word, take.toNat + left.toNat = i.amount.toNat ∧ back = i.back p left
+  | _ => ∃ i : Intent, i.Shaped ∧ back = i.back p 0#64
+
+/-- The filled intents gave this much of an asset. -/
+def gave (b : Bool) : List Lot → Nat
   | [] => 0
-  | none :: l => gave b l
-  | some (i, _) :: l => (if i.gives = b then i.amount.toNat else 0) + gave b l
+  | .filled i take _ :: l => (if i.gives = b then take.toNat else 0) + gave b l
+  | _ :: l => gave b l
 
-/-- The intents were paid this much of an asset. -/
-def got (b : Bool) : List (Option Filled) → Nat
+/-- The filled intents were paid this much of an asset. -/
+def got (b : Bool) : List Lot → Nat
   | [] => 0
-  | none :: l => got b l
-  | some (i, paid) :: l => (if i.gives = b then 0 else paid.toNat) + got b l
+  | .filled i _ paid :: l => (if i.gives = b then 0 else paid.toNat) + got b l
+  | _ :: l => got b l
 
 /-- What crossed the border of the notes in one asset, and the bound of the rest. -/
 structure Border where
@@ -126,12 +158,14 @@ inductive Each {A B : Type} (P : A → B → Prop) : List A → List B → Prop 
   | nil : Each P [] []
   | cons {a : A} {b : B} {l : List A} {m : List B} (h : P a b) (t : Each P l m) : Each P (a :: l) (b :: m)
 
-/-- **What an accepted clearing says.** -/
-structure ClearOk (p : Pair) (r : Rate) (da db : Border) (slots : List Slot) (fs : List (Option Filled)) : Prop where
-  each : Each (SlotOk p r) slots fs
+/-- **What an accepted clearing says.** Only the intent of the first slot may be filled in part. -/
+structure ClearOk (p : Pair) (r : Rate) (near : Nat) (da db : Border) (back : List Word) (slots : List Slot) (fs : List Lot) : Prop where
+  each : Each (LotOk p r near) slots fs
+  whole : ∀ f ∈ fs.tail, f.Whole
+  back : ∀ f ∈ fs.head?, BackOk p back f
   evenA : da.even (gave false fs) (got false fs)
   evenB : db.even (gave true fs) (got true fs)
-  rate : r.a ≠ 0#64 ∧ r.b ≠ 0#64
+  rate : r.a ≠ 0#64 ∧ r.d ≠ 0#64
 
 /-! ## Division -/
 
@@ -225,32 +259,40 @@ structure PubWires where
   assetB : WVec 4
   rateA : WWord
   rateB : WWord
+  rateC : WWord
+  rateD : WWord
   intoA : WWord
   outA : WWord
   slackA : WWord
   intoB : WWord
   outB : WWord
   slackB : WWord
+  near : WWord
+  back : WVec 4
 
 def PubWires.words (p : PubWires) (w : Nat → Word) : List Word :=
-  p.assetA.vals w ++ p.assetB.vals w ++ [p.rateA.val w, p.rateB.val w, p.intoA.val w, p.outA.val w, p.slackA.val w, p.intoB.val w,
-    p.outB.val w, p.slackB.val w]
+  p.assetA.vals w ++ p.assetB.vals w ++ [p.rateA.val w, p.rateB.val w, p.rateC.val w, p.rateD.val w, p.intoA.val w, p.outA.val w, p.slackA.val w, p.intoB.val w,
+    p.outB.val w, p.slackB.val w, p.near.val w] ++ p.back.vals w
 
 def PubWires.pair (p : PubWires) (w : Nat → Word) : Pair := ⟨p.assetA.vals w, p.assetB.vals w⟩
-def PubWires.rate (p : PubWires) (w : Nat → Word) : Rate := ⟨p.rateA.val w, p.rateB.val w⟩
+def PubWires.rate (p : PubWires) (w : Nat → Word) : Rate := ⟨p.rateA.val w, p.rateB.val w, p.rateC.val w, p.rateD.val w⟩
 
 def allocPub : SlabM PubWires := do
   let assetA ← allocPubVec 4
   let assetB ← allocPubVec 4
   let rateA ← allocPubWord
   let rateB ← allocPubWord
+  let rateC ← allocPubWord
+  let rateD ← allocPubWord
   let intoA ← allocPubWord
   let outA ← allocPubWord
   let slackA ← allocPubWord
   let intoB ← allocPubWord
   let outB ← allocPubWord
   let slackB ← allocPubWord
-  return { assetA, assetB, rateA, rateB, intoA, outA, slackA, intoB, outB, slackB }
+  let near ← allocPubWord
+  let back ← allocPubVec 4
+  return { assetA, assetB, rateA, rateB, rateC, rateD, intoA, outA, slackA, intoB, outB, slackB, near, back }
 
 abbrev SlotWires := WVec 4 × WVec 4
 
@@ -273,10 +315,27 @@ structure Sums where
   gotA : WWord
   gotB : WWord
 
-/-- One slot. `zero` is a zero word and `none4` four of them. -/
-def slotM (p : PubWires) (zero : WWord) (none4 : WVec 4) (s : SlotWires) (t : Sums) : SlabM Sums := do
+/-- A slot's intent, and what all of it comes to at the rate. `fill`: it is filled. -/
+structure Asks where
+  live : WWord
+  side : WWord
+  fill : WWord
+  amount : WWord
+  least : WWord
+  /-- Its limit and what the rate may be off it when some of it is not filled. -/
+  most : WWord
+  owner : WVec 4
+  saltIn : WVec 3
+  saltOut : WVec 3
+  num : WWord
+  den : WWord
+  worth : WWord
+
+/-- An intent, its price, and that it is not filled below its limit. -/
+def asksM (p : PubWires) : SlabM Asks := do
   let live ← allocPrivWord
   let side ← allocPrivWord
+  let fill ← allocPrivWord
   let amount ← allocPrivWord
   let least ← allocPrivWord
   let owner ← allocPrivVec 4
@@ -284,37 +343,80 @@ def slotM (p : PubWires) (zero : WWord) (none4 : WVec 4) (s : SlotWires) (t : Su
   let saltOut ← allocPrivVec 3
   assertBoolW live
   assertBoolW side
+  assertBoolW fill
   assertZeroWhenMaskZeroW live amount
+  assertZeroWhenMaskZeroW live fill
   -- The price: what one unit given comes to.
-  let num ← selectMaskW side p.rateA p.rateB
-  let den ← selectMaskW side p.rateB p.rateA
-  let paid ← divideW amount num den
-  assertGatedLeW live least paid
-  -- The two notes.
-  let give ← selectMaskVec side p.assetB p.assetA
-  let want ← selectMaskVec side p.assetA p.assetB
-  let tag ← turboShake1BlockW termsTagBytes (owner ++w WVec.ofSingle least ++w saltOut ++w want) poolDomain
-  let cmIn ← turboShake1BlockW note5Tag (give ++w WVec.ofSingle amount ++w owner ++w tag ++w saltIn) poolDomain
-  let cmOut ← turboShake1BlockW note5Tag (want ++w WVec.ofSingle paid ++w owner ++w none4 ++w saltOut) poolDomain
-  assertGatedEqVec live s.1 cmIn
-  assertGatedEqVec live s.2 cmOut
-  assertZeroWhenMaskZeroVec live s.1
-  assertZeroWhenMaskZeroVec live s.2
+  let num ← selectMaskW side p.rateC p.rateB
+  let den ← selectMaskW side p.rateD p.rateA
+  let worth ← divideW amount num den
+  assertGatedLeW fill least worth
+  let most ← addNoOverflowW least p.near
+  return { live, side, fill, amount, least, most, owner, saltIn, saltOut, num, den, worth }
+
+/-- The notes of a slot of which `take` is paid `paid` when it is filled, and the sums with it. `zero` is a zero word and `none4` four of them. -/
+def lotM (p : PubWires) (zero : WWord) (none4 : WVec 4) (s : SlotWires) (t : Sums) (a : Asks) (take paid : WWord) : SlabM Sums := do
+  let give ← selectMaskVec a.side p.assetB p.assetA
+  let want ← selectMaskVec a.side p.assetA p.assetB
+  let tag ← turboShake1BlockW termsTagBytes (a.owner ++w WVec.ofSingle a.least ++w a.saltOut ++w want) poolDomain
+  let cmIn ← turboShake1BlockW note5Tag (give ++w WVec.ofSingle a.amount ++w a.owner ++w tag ++w a.saltIn) poolDomain
+  let cmOut ← turboShake1BlockW note5Tag (want ++w WVec.ofSingle paid ++w a.owner ++w none4 ++w a.saltOut) poolDomain
+  assertGatedEqVec a.live s.1 cmIn
+  assertGatedEqVec a.fill s.2 cmOut
+  assertZeroWhenMaskZeroVec a.live s.1
+  assertZeroWhenMaskZeroVec a.fill s.2
   -- The sums.
-  let ga ← selectMaskW side zero amount
-  let gb ← selectMaskW side amount zero
-  let ta ← selectMaskW side paid zero
-  let tb ← selectMaskW side zero paid
+  let gives ← selectMaskW a.fill take zero
+  let gets ← selectMaskW a.fill paid zero
+  let ga ← selectMaskW a.side zero gives
+  let gb ← selectMaskW a.side gives zero
+  let ta ← selectMaskW a.side gets zero
+  let tb ← selectMaskW a.side zero gets
   let gaveA ← addNoOverflowW t.gaveA ga
   let gaveB ← addNoOverflowW t.gaveB gb
   let gotA ← addNoOverflowW t.gotA ta
   let gotB ← addNoOverflowW t.gotB tb
   return { gaveA, gaveB, gotA, gotB }
 
+/-- One slot: its intent is filled whole, or passed over at a rate that is not past its limit. -/
+def slotM (p : PubWires) (zero : WWord) (none4 : WVec 4) (s : SlotWires) (t : Sums) : SlabM Sums := do
+  let a ← asksM p
+  let passed ← allocPrivWord
+  emitRow (SlabAndRow.eqLin passed.lin (a.live.lin.xor a.fill.lin))
+  assertGatedLeW passed a.worth a.most
+  lotM p zero none4 s t a a.amount a.worth
+
+/-- The first slot: `left` of its intent goes back to its owner. -/
+def headM (p : PubWires) (zero : WWord) (none4 : WVec 4) (s : SlotWires) (t : Sums) : SlabM Sums := do
+  let a ← asksM p
+  let take ← allocPrivWord
+  let left ← allocPrivWord
+  let part ← allocPrivWord
+  let passed ← allocPrivWord
+  assertAddNoOverflowW take left a.amount
+  assertBoolW part
+  emitRow (SlabAndRow.eqLin passed.lin (a.live.lin.xor a.fill.lin))
+  -- Nothing is left of what is not filled; and where something is not filled the rate is at the limit.
+  assertZeroWhenMaskZeroW a.fill left
+  assertZeroWhenMaskZeroW part left
+  assertZeroWhenMaskZeroW part passed
+  assertGatedLeW part a.worth a.most
+  let paid ← divideW take a.num a.den
+  let give ← selectMaskVec a.side p.assetB p.assetA
+  let cmBack ← turboShake1BlockW note5Tag (give ++w WVec.ofSingle left ++w a.owner ++w none4 ++w a.saltIn) poolDomain
+  assertEqVec p.back cmBack
+  lotM p zero none4 s t a take paid
+
 def slotsM (p : PubWires) (zero : WWord) (none4 : WVec 4) : List SlotWires → Sums → SlabM Sums
   | [], t => pure t
   | s :: l, t => do
     let t' ← slotM p zero none4 s t
+    slotsM p zero none4 l t'
+
+def allM (p : PubWires) (zero : WWord) (none4 : WVec 4) : List SlotWires → Sums → SlabM Sums
+  | [], t => pure t
+  | s :: l, t => do
+    let t' ← headM p zero none4 s t
     slotsM p zero none4 l t'
 
 /-- `gave + into = got + out + rest`, `rest ≤ slack`. -/
@@ -331,8 +433,8 @@ def bodyM (p : PubWires) (slots : List SlotWires) : SlabM Unit := do
   let none4 ← allocPrivVec 4
   assertZeroVec none4
   assertNonZeroW p.rateA
-  assertNonZeroW p.rateB
-  let t ← slotsM p zero none4 slots ⟨zero, zero, zero, zero⟩
+  assertNonZeroW p.rateD
+  let t ← allM p zero none4 slots ⟨zero, zero, zero, zero⟩
   evenM t.gaveA p.intoA t.gotA p.outA p.slackA
   evenM t.gaveB p.intoB t.gotB p.outB p.slackB
 
@@ -347,17 +449,34 @@ def clearCircuit (n : Nat) : SlabCircuit := SlabM.build (clearM n)
 
 /-! ## Soundness -/
 
+@[simp] theorem asksM_pub (p : PubWires) (st : SlabSt) : ((asksM p).run st).2.pubIoRev = st.pubIoRev := by
+  simp [asksM]
+
+@[simp] theorem lotM_pub (p : PubWires) (zero : WWord) (none4 : WVec 4) (s : SlotWires) (t : Sums) (a : Asks) (take paid : WWord) (st : SlabSt) :
+    ((lotM p zero none4 s t a take paid).run st).2.pubIoRev = st.pubIoRev := by
+  simp [lotM]
+
 theorem slotM_pub (p : PubWires) (zero : WWord) (none4 : WVec 4) (s : SlotWires) (t : Sums) (st : SlabSt) :
     ((slotM p zero none4 s t).run st).2.pubIoRev = st.pubIoRev := by
   simp [slotM]
+
+theorem headM_pub (p : PubWires) (zero : WWord) (none4 : WVec 4) (s : SlotWires) (t : Sums) (st : SlabSt) :
+    ((headM p zero none4 s t).run st).2.pubIoRev = st.pubIoRev := by
+  simp [headM]
 
 theorem slotsM_pub (p : PubWires) (zero : WWord) (none4 : WVec 4) : ∀ (l : List SlotWires) (t : Sums) (st : SlabSt),
     ((slotsM p zero none4 l t).run st).2.pubIoRev = st.pubIoRev
   | [], _, _ => rfl
   | s :: l, t, st => by simp only [slotsM, SlabM.run_bind, slotsM_pub p zero none4 l, slotM_pub]
 
+theorem allM_pub (p : PubWires) (zero : WWord) (none4 : WVec 4) (l : List SlotWires) (t : Sums) (st : SlabSt) :
+    ((allM p zero none4 l t).run st).2.pubIoRev = st.pubIoRev := by
+  cases l with
+  | nil => rfl
+  | cons s l => simp only [allM, SlabM.run_bind, slotsM_pub, headM_pub]
+
 theorem bodyM_pub (p : PubWires) (slots : List SlotWires) (st : SlabSt) : ((bodyM p slots).run st).2.pubIoRev = st.pubIoRev := by
-  simp [bodyM, evenM, slotsM_pub]
+  simp [bodyM, evenM, allM_pub]
 
 theorem allocPub_sound (w : Nat → Word) : SlabSoundPub w allocPub (fun p => p.words w) (fun _ => True) where
   pub_map s := by simp [allocPub, allocPubVec, allocPubWord, PubWires.words, WWord.val, List.append_assoc]
@@ -382,14 +501,34 @@ structure Sums.Are (t : Sums) (w : Nat → Word) (a b c d : Nat) : Prop where
   gotA : (t.gotA.val w).toNat = c
   gotB : (t.gotB.val w).toNat = d
 
-theorem slotM_sound (w : Nat → Word) (p : PubWires) (zero : WWord) (none4 : WVec 4) (s : SlotWires) (t : Sums)
-    (hz : zero.val w = 0#64) (hn : none4.vals w = List.replicate 4 0#64) {a b c d : Nat} (ht : t.Are w a b c d) :
-    SlabSound w (slotM p zero none4 s t) (fun t' => ∃ f : Option Filled,
-      SlotOk (p.pair w) (p.rate w) (s.1.vals w, s.2.vals w) f ∧
-      t'.Are w (a + gave false [f]) (b + gave true [f]) (c + got false [f]) (d + got true [f])) := by
-  unfold slotM
+/-- An intent of a slot, as its words have it. -/
+def Asks.intent (a : Asks) (w : Nat → Word) (g : Bool) : Intent :=
+  ⟨g, a.amount.val w, a.owner.vals w, a.least.val w, a.saltIn.vals w, a.saltOut.vals w⟩
+
+theorem Asks.intent_shaped (a : Asks) (w : Nat → Word) (g : Bool) : (a.intent w g).Shaped :=
+  ⟨a.owner.vals_length w, a.saltIn.vals_length w, a.saltOut.vals_length w⟩
+
+/-- What `asksM` leaves: which side the intent is of (`g`), and its price. -/
+structure Asks.Ok (a : Asks) (w : Nat → Word) (p : PubWires) (g : Bool) : Prop where
+  side : a.side.val w = if g then BitVec.allOnes 64 else 0#64
+  fill : a.fill.val w = 0#64 ∨ a.fill.val w = BitVec.allOnes 64
+  live : a.live.val w = 0#64 ∨ a.live.val w = BitVec.allOnes 64
+  nothing : a.live.val w = 0#64 → a.fill.val w = 0#64
+  num : (a.num.val w) = if g then p.rateC.val w else p.rateB.val w
+  den : (a.den.val w) = if g then p.rateD.val w else p.rateA.val w
+  worth : (a.worth.val w).toNat = (p.rate w).pays g (a.amount.val w).toNat
+  least : a.fill.val w = BitVec.allOnes 64 → (a.least.val w).toNat ≤ (a.worth.val w).toNat
+  most : (a.most.val w).toNat = (a.least.val w).toNat + (p.near.val w).toNat
+
+theorem pays_of {w : Nat → Word} {p : PubWires} {g : Bool} {num den : Word} {q n : Nat} (hn : num = if g then p.rateC.val w else p.rateB.val w)
+    (hd : den = if g then p.rateD.val w else p.rateA.val w) (h : q = n * num.toNat / den.toNat) : q = (p.rate w).pays g n := by
+  subst hn hd h; cases g <;> rfl
+
+theorem asksM_sound (w : Nat → Word) (p : PubWires) : SlabSound w (asksM p) (fun a => ∃ g, a.Ok w p g) := by
+  unfold asksM
   apply (allocPrivWord_sound w).step; intro live _
   apply (allocPrivWord_sound w).step; intro side _
+  apply (allocPrivWord_sound w).step; intro fill _
   apply (allocPrivWord_sound w).step; intro amount _
   apply (allocPrivWord_sound w).step; intro least _
   apply (allocPrivVec_sound w 4).step; intro owner _
@@ -397,24 +536,53 @@ theorem slotM_sound (w : Nat → Word) (p : PubWires) (zero : WWord) (none4 : WV
   apply (allocPrivVec_sound w 3).step; intro saltOut _
   apply (assertBoolW_sound w live).step; intro _ hl
   apply (assertBoolW_sound w side).step; intro _ hs
-  apply (assertZeroWhenMaskZeroW_sound w live amount).step; intro _ ha
-  apply (selectMaskW_sound w side p.rateA p.rateB).step; intro num ⟨_, n₁, n₀⟩
-  apply (selectMaskW_sound w side p.rateB p.rateA).step; intro den ⟨_, d₁, d₀⟩
-  apply (divideW_sound w amount num den).step; intro paid ⟨hp, pos⟩
-  apply (assertGatedLeW_sound w live least paid).step; intro _ hle
-  apply (selectMaskVec_sound w side p.assetB p.assetA).step; intro give ⟨g₁, g₀⟩
-  apply (selectMaskVec_sound w side p.assetA p.assetB).step; intro want ⟨w₁, w₀⟩
+  apply (assertBoolW_sound w fill).step; intro _ hf
+  apply (assertZeroWhenMaskZeroW_sound w live amount).step; intro _ _
+  apply (assertZeroWhenMaskZeroW_sound w live fill).step; intro _ hlf
+  apply (selectMaskW_sound w side p.rateC p.rateB).step; intro num ⟨_, n₁, n₀⟩
+  apply (selectMaskW_sound w side p.rateD p.rateA).step; intro den ⟨_, d₁, d₀⟩
+  apply (divideW_sound w amount num den).step; intro worth ⟨hp, _⟩
+  apply (assertGatedLeW_sound w fill least worth).step; intro _ hle
+  apply (addNoOverflowW_sound w least p.near).step; intro most hm
+  apply SlabSound.pure
+  rcases hs with h | h
+  · have hn : num.val w = if false then p.rateC.val w else p.rateB.val w := n₀ h
+    have hd : den.val w = if false then p.rateD.val w else p.rateA.val w := d₀ h
+    exact ⟨false, h, hf, hl, hlf, hn, hd, pays_of hn hd hp, hle, hm.symm⟩
+  · have hn : num.val w = if true then p.rateC.val w else p.rateB.val w := n₁ h
+    have hd : den.val w = if true then p.rateD.val w else p.rateA.val w := d₁ h
+    exact ⟨true, h, hf, hl, hlf, hn, hd, pays_of hn hd hp, hle, hm.symm⟩
+
+/-- What a slot is, by its two masks. -/
+def Asks.lot (a : Asks) (w : Nat → Word) (g : Bool) (take paid : Word) : Lot :=
+  if a.fill.val w = 0#64 then if a.live.val w = 0#64 then .empty else .passed (a.intent w g) else .filled (a.intent w g) take paid
+
+/-- **A slot's notes and sums**: `take` of its intent is paid `paid`. The three last conditions are its caller's. -/
+theorem lotM_sound (w : Nat → Word) (p : PubWires) (zero : WWord) (none4 : WVec 4) (s : SlotWires) (t : Sums)
+    (hz : zero.val w = 0#64) (hn : none4.vals w = List.replicate 4 0#64) {x y c d : Nat} (ht : t.Are w x y c d) {a : Asks} {g : Bool}
+    (ok : a.Ok w p g) {take paid : WWord} (hp : (paid.val w).toNat = (p.rate w).pays g (take.val w).toNat)
+    (hk : (take.val w).toNat ≤ (a.amount.val w).toNat)
+    (open_ : a.fill.val w = 0#64 ∧ a.live.val w ≠ 0#64 ∨ take.val w ≠ a.amount.val w → (a.worth.val w).toNat ≤ (a.most.val w).toNat) :
+    SlabSound w (lotM p zero none4 s t a take paid) (fun t' =>
+      LotOk (p.pair w) (p.rate w) (p.near.val w).toNat (s.1.vals w, s.2.vals w) (a.lot w g (take.val w) (paid.val w)) ∧
+      t'.Are w (x + gave false [a.lot w g (take.val w) (paid.val w)]) (y + gave true [a.lot w g (take.val w) (paid.val w)])
+        (c + got false [a.lot w g (take.val w) (paid.val w)]) (d + got true [a.lot w g (take.val w) (paid.val w)])) := by
+  unfold lotM
+  apply (selectMaskVec_sound w a.side p.assetB p.assetA).step; intro give ⟨g₁, g₀⟩
+  apply (selectMaskVec_sound w a.side p.assetA p.assetB).step; intro want ⟨w₁, w₀⟩
   apply (turboShake1BlockW_sound w termsTagBytes _ poolDomain).step; intro tag htag
   apply (turboShake1BlockW_sound w note5Tag _ poolDomain).step; intro cmIn hin
   apply (turboShake1BlockW_sound w note5Tag _ poolDomain).step; intro cmOut hout
-  apply (assertGatedEqVec_sound w live s.1 cmIn).step; intro _ ein
-  apply (assertGatedEqVec_sound w live s.2 cmOut).step; intro _ eout
-  apply (assertZeroWhenMaskZeroVec_sound w live s.1).step; intro _ zin
-  apply (assertZeroWhenMaskZeroVec_sound w live s.2).step; intro _ zout
-  apply (selectMaskW_sound w side zero amount).step; intro ga ⟨_, ga₁, ga₀⟩
-  apply (selectMaskW_sound w side amount zero).step; intro gb ⟨_, gb₁, gb₀⟩
-  apply (selectMaskW_sound w side paid zero).step; intro ta ⟨_, ta₁, ta₀⟩
-  apply (selectMaskW_sound w side zero paid).step; intro tb ⟨_, tb₁, tb₀⟩
+  apply (assertGatedEqVec_sound w a.live s.1 cmIn).step; intro _ ein
+  apply (assertGatedEqVec_sound w a.fill s.2 cmOut).step; intro _ eout
+  apply (assertZeroWhenMaskZeroVec_sound w a.live s.1).step; intro _ zin
+  apply (assertZeroWhenMaskZeroVec_sound w a.fill s.2).step; intro _ zout
+  apply (selectMaskW_sound w a.fill take zero).step; intro gives ⟨_, gs₁, gs₀⟩
+  apply (selectMaskW_sound w a.fill paid zero).step; intro gets ⟨_, gt₁, gt₀⟩
+  apply (selectMaskW_sound w a.side zero gives).step; intro ga ⟨_, ga₁, ga₀⟩
+  apply (selectMaskW_sound w a.side gives zero).step; intro gb ⟨_, gb₁, gb₀⟩
+  apply (selectMaskW_sound w a.side gets zero).step; intro ta ⟨_, ta₁, ta₀⟩
+  apply (selectMaskW_sound w a.side zero gets).step; intro tb ⟨_, tb₁, tb₀⟩
   apply (addNoOverflowW_sound w t.gaveA ga).step; intro x₁ s₁
   apply (addNoOverflowW_sound w t.gaveB gb).step; intro x₂ s₂
   apply (addNoOverflowW_sound w t.gotA ta).step; intro x₃ s₃
@@ -424,52 +592,181 @@ theorem slotM_sound (w : Nat → Word) (p : PubWires) (zero : WWord) (none4 : WV
   simp only [WVec.vals_append, WVec.vals_ofSingle, turboShake1Block32_eq_hash32Lo] at htag hin hout
   rw [hn] at hout
   have z : (0#64).toNat = 0 := rfl
-  rcases hl with l₀ | l₁
-  · -- An empty slot gives nothing and is paid nothing.
-    have a0 := ha l₀
-    have p0 : (paid.val w).toNat = 0 := by rw [hp, a0, z, Nat.zero_mul, Nat.zero_div]
-    refine ⟨none, by simp only [SlotOk, zin l₀, zout l₀], ?_⟩
-    rcases hs with h | h
-    · rw [ga₀ h, a0, z] at s₁; rw [gb₀ h, hz, z] at s₂; rw [ta₀ h, hz, z] at s₃; rw [tb₀ h, p0] at s₄
-      constructor <;> simp only [gave, got] <;> omega
-    · rw [ga₁ h, hz, z] at s₁; rw [gb₁ h, a0, z] at s₂; rw [ta₁ h, p0] at s₃; rw [tb₁ h, hz, z] at s₄
-      constructor <;> simp only [gave, got] <;> omega
-  · rcases hs with h | h
-    · refine ⟨some (⟨false, amount.val w, owner.vals w, least.val w, saltIn.vals w, saltOut.vals w⟩, paid.val w),
-        ⟨⟨owner.vals_length w, saltIn.vals_length w, saltOut.vals_length w⟩, ?_, ?_, hle l₁⟩, ?_⟩
-      · simp only [Intent.note, Intent.payout, Pair.pick, PubWires.pair, termsTag, note5Commit, note5Words, Bool.not_false, ite_true,
+  have one : BitVec.allOnes 64 ≠ 0#64 := by decide
+  -- The note, whatever becomes of it.
+  have note : a.live.val w = BitVec.allOnes 64 → s.1.vals w = (a.intent w g).note (p.pair w) := fun l => by
+    rw [ein l, hin, htag]
+    have side := ok.side
+    cases g with
+    | false => rw [g₀ side, w₀ side]; simp only [Intent.note, Pair.pick, PubWires.pair, Asks.intent, termsTag, note5Commit, note5Words, List.append_assoc,
+        Bool.not_false, ite_true, Bool.false_eq_true, ite_false]
+    | true => rw [g₁ side, w₁ side]; simp only [Intent.note, Pair.pick, PubWires.pair, Asks.intent, termsTag, note5Commit, note5Words, List.append_assoc,
+        Bool.not_true, ite_true, Bool.false_eq_true, ite_false]
+  rcases ok.fill with f₀ | f₁
+  · -- Nothing is given and nothing paid.
+    have sums : x₁.val w = t.gaveA.val w ∧ x₂.val w = t.gaveB.val w ∧ x₃.val w = t.gotA.val w ∧ x₄.val w = t.gotB.val w := by
+      have e₁ := (gs₀ f₀).trans hz
+      have e₂ := (gt₀ f₀).trans hz
+      have side := ok.side
+      cases g with
+      | false =>
+        rw [ga₀ side, e₁, z] at s₁; rw [gb₀ side, hz, z] at s₂; rw [ta₀ side, hz, z] at s₃; rw [tb₀ side, e₂, z] at s₄
+        exact ⟨BitVec.eq_of_toNat_eq (by omega), BitVec.eq_of_toNat_eq (by omega), BitVec.eq_of_toNat_eq (by omega), BitVec.eq_of_toNat_eq (by omega)⟩
+      | true =>
+        rw [ga₁ side, hz, z] at s₁; rw [gb₁ side, e₁, z] at s₂; rw [ta₁ side, e₂, z] at s₃; rw [tb₁ side, hz, z] at s₄
+        exact ⟨BitVec.eq_of_toNat_eq (by omega), BitVec.eq_of_toNat_eq (by omega), BitVec.eq_of_toNat_eq (by omega), BitVec.eq_of_toNat_eq (by omega)⟩
+    obtain ⟨u₁, u₂, u₃, u₄⟩ := sums
+    rcases ok.live with l₀ | l₁
+    · have e : a.lot w g (take.val w) (paid.val w) = .empty := by rw [Asks.lot, ite_eq_left f₀, ite_eq_left l₀]
+      rw [e]
+      exact ⟨by simp only [LotOk, zin l₀, zout f₀], ⟨by rw [u₁, q₁]; rfl, by rw [u₂, q₂]; rfl, by rw [u₃, q₃]; rfl, by rw [u₄, q₄]; rfl⟩⟩
+    · have l := fun h => one (l₁.symm.trans h)
+      have e : a.lot w g (take.val w) (paid.val w) = .passed (a.intent w g) := by rw [Asks.lot, ite_eq_left f₀, ite_eq_right l]
+      rw [e]
+      refine ⟨⟨a.intent_shaped w g, by rw [note l₁, zout f₀], ?_⟩, ⟨by rw [u₁, q₁]; rfl, by rw [u₂, q₂]; rfl, by rw [u₃, q₃]; rfl, by rw [u₄, q₄]; rfl⟩⟩
+      have := open_ (.inl ⟨f₀, l⟩)
+      rw [ok.worth, ok.most] at this; exact this
+  · have f := fun h => one (f₁.symm.trans h)
+    have l₁ : a.live.val w = BitVec.allOnes 64 := ok.live.resolve_left fun h => f (ok.nothing h)
+    have e : a.lot w g (take.val w) (paid.val w) = .filled (a.intent w g) (take.val w) (paid.val w) := by rw [Asks.lot, ite_eq_right f]
+    have e₁ := gs₁ f₁
+    have e₂ := gt₁ f₁
+    rw [e]
+    refine ⟨⟨a.intent_shaped w g, Prod.ext (note l₁) ?_, hp, hk, by have := ok.least f₁; rwa [ok.worth] at this, ?_⟩, ?_⟩
+    · show s.2.vals w = _
+      rw [eout f₁, hout]
+      have side := ok.side
+      cases g with
+      | false => rw [w₀ side]; simp only [Intent.payout, Pair.pick, PubWires.pair, Asks.intent, note5Commit, note5Words, List.append_assoc, Bool.not_false,
+          ite_true]
+      | true => rw [w₁ side]; simp only [Intent.payout, Pair.pick, PubWires.pair, Asks.intent, note5Commit, note5Words, List.append_assoc, Bool.not_true,
           Bool.false_eq_true, ite_false]
-        rw [ein l₁, eout l₁, hin, hout, htag, g₀ h, w₀ h]; simp only [List.append_assoc]
-      · simp only [Rate.pays, PubWires.rate, Bool.false_eq_true, ite_false]; rw [hp, n₀ h, d₀ h]
-      · rw [ga₀ h] at s₁; rw [gb₀ h, hz, z] at s₂; rw [ta₀ h, hz, z] at s₃; rw [tb₀ h] at s₄
-        constructor <;> simp only [gave, got, Bool.false_eq_true, ite_true, ite_false] <;> omega
-    · refine ⟨some (⟨true, amount.val w, owner.vals w, least.val w, saltIn.vals w, saltOut.vals w⟩, paid.val w),
-        ⟨⟨owner.vals_length w, saltIn.vals_length w, saltOut.vals_length w⟩, ?_, ?_, hle l₁⟩, ?_⟩
-      · simp only [Intent.note, Intent.payout, Pair.pick, PubWires.pair, termsTag, note5Commit, note5Words, Bool.not_true, ite_true,
-          Bool.false_eq_true, ite_false]
-        rw [ein l₁, eout l₁, hin, hout, htag, g₁ h, w₁ h]; simp only [List.append_assoc]
-      · simp only [Rate.pays, PubWires.rate, ite_true]; rw [hp, n₁ h, d₁ h]
-      · rw [ga₁ h, hz, z] at s₁; rw [gb₁ h] at s₂; rw [ta₁ h] at s₃; rw [tb₁ h, hz, z] at s₄
-        constructor <;> simp only [gave, got, Bool.true_eq_false, ite_true, ite_false] <;> omega
+    · by_cases h : take.val w = a.amount.val w
+      · exact .inl h
+      · have := open_ (.inr h)
+        rw [ok.worth, ok.most] at this; exact .inr this
+    · have side := ok.side
+      cases g with
+      | false =>
+        rw [ga₀ side, e₁] at s₁; rw [gb₀ side, hz, z] at s₂; rw [ta₀ side, hz, z] at s₃; rw [tb₀ side, e₂] at s₄
+        constructor <;> simp only [gave, got, Asks.intent, Bool.false_eq_true, ite_true, ite_false] <;> omega
+      | true =>
+        rw [ga₁ side, hz, z] at s₁; rw [gb₁ side, e₁] at s₂; rw [ta₁ side, e₂] at s₃; rw [tb₁ side, hz, z] at s₄
+        constructor <;> simp only [gave, got, Asks.intent, Bool.true_eq_false, ite_true, ite_false] <;> omega
 
-theorem gave_cons (b : Bool) (f : Option Filled) (l : List (Option Filled)) : gave b (f :: l) = gave b [f] + gave b l := by
+/-- The masks' difference is the mask of what was passed over. -/
+theorem passed_mask {live fill v : Word} (h : v = live ^^^ fill) : fill = 0#64 → live = BitVec.allOnes 64 → v = BitVec.allOnes 64 := fun f l => by
+  subst h f l; decide
+
+theorem slotM_sound (w : Nat → Word) (p : PubWires) (zero : WWord) (none4 : WVec 4) (s : SlotWires) (t : Sums)
+    (hz : zero.val w = 0#64) (hn : none4.vals w = List.replicate 4 0#64) {a b c d : Nat} (ht : t.Are w a b c d) :
+    SlabSound w (slotM p zero none4 s t) (fun t' => ∃ f : Lot,
+      (LotOk (p.pair w) (p.rate w) (p.near.val w).toNat (s.1.vals w, s.2.vals w) f ∧ f.Whole) ∧
+      t'.Are w (a + gave false [f]) (b + gave true [f]) (c + got false [f]) (d + got true [f])) := by
+  unfold slotM
+  apply (asksM_sound w p).step; intro k ⟨g, ok⟩
+  apply (allocPrivWord_sound w).step; intro passed _
+  apply (emitRow_sound w _).step; intro _ row
+  apply (assertGatedLeW_sound w passed k.worth k.most).step; intro _ hle
+  rw [eqLin_sat_iff] at row
+  simp only [eval_xor, WWord.eval_lin] at row
+  refine (lotM_sound w p zero none4 s t hz hn ht ok ok.worth (Nat.le_refl _) fun h => ?_).weaken fun t' h => ⟨_, ⟨h.1, ?_⟩, h.2⟩
+  · rcases h with ⟨f, l⟩ | h
+    · exact hle (passed_mask row f (ok.live.resolve_left l))
+    · exact absurd rfl h
+  · unfold Asks.lot
+    by_cases f : k.fill.val w = 0#64
+    · by_cases l : k.live.val w = 0#64
+      · rw [ite_eq_left f, ite_eq_left l]; trivial
+      · rw [ite_eq_left f, ite_eq_right l]; trivial
+    · rw [ite_eq_right f]; rfl
+
+theorem headM_sound (w : Nat → Word) (p : PubWires) (zero : WWord) (none4 : WVec 4) (s : SlotWires) (t : Sums)
+    (hz : zero.val w = 0#64) (hn : none4.vals w = List.replicate 4 0#64) {a b c d : Nat} (ht : t.Are w a b c d) :
+    SlabSound w (headM p zero none4 s t) (fun t' => ∃ f : Lot,
+      (LotOk (p.pair w) (p.rate w) (p.near.val w).toNat (s.1.vals w, s.2.vals w) f ∧ BackOk (p.pair w) (p.back.vals w) f) ∧
+      t'.Are w (a + gave false [f]) (b + gave true [f]) (c + got false [f]) (d + got true [f])) := by
+  unfold headM
+  apply (asksM_sound w p).step; intro k ⟨g, ok⟩
+  apply (allocPrivWord_sound w).step; intro take _
+  apply (allocPrivWord_sound w).step; intro left _
+  apply (allocPrivWord_sound w).step; intro part _
+  apply (allocPrivWord_sound w).step; intro passed _
+  apply (assertAddNoOverflowW_sound w take left k.amount).step; intro _ parts
+  apply (assertBoolW_sound w part).step; intro _ hpart
+  apply (emitRow_sound w _).step; intro _ row
+  apply (assertZeroWhenMaskZeroW_sound w k.fill left).step; intro _ l₁
+  apply (assertZeroWhenMaskZeroW_sound w part left).step; intro _ l₂
+  apply (assertZeroWhenMaskZeroW_sound w part passed).step; intro _ l₃
+  apply (assertGatedLeW_sound w part k.worth k.most).step; intro _ hle
+  apply (divideW_sound w take k.num k.den).step; intro paid ⟨hp, _⟩
+  apply (selectMaskVec_sound w k.side p.assetB p.assetA).step; intro give ⟨g₁, g₀⟩
+  apply (turboShake1BlockW_sound w note5Tag _ poolDomain).step; intro cmBack hback
+  apply (assertEqVec_sound w p.back cmBack).step; intro _ eback
+  rw [eqLin_sat_iff] at row
+  simp only [eval_xor, WWord.eval_lin] at row
+  have z : (0#64).toNat = 0 := rfl
+  simp only [WVec.vals_append, WVec.vals_ofSingle, turboShake1Block32_eq_hash32Lo] at hback
+  rw [hn] at hback
+  have back : p.back.vals w = (k.intent w g).back (p.pair w) (left.val w) := by
+    rw [eback, hback]
+    have side := ok.side
+    cases g with
+    | false => rw [g₀ side]; simp only [Intent.back, Pair.pick, PubWires.pair, Asks.intent, note5Commit, note5Words, List.append_assoc, Bool.false_eq_true,
+        ite_false]
+    | true => rw [g₁ side]; simp only [Intent.back, Pair.pick, PubWires.pair, Asks.intent, note5Commit, note5Words, List.append_assoc, ite_true]
+  refine (lotM_sound w p zero none4 s t hz hn ht ok (pays_of ok.num ok.den hp) (by omega) fun h => ?_).weaken fun t' h => ⟨_, ⟨h.1, ?_⟩, h.2⟩
+  · refine hle (hpart.resolve_left fun p₀ => ?_)
+    rcases h with ⟨f, l⟩ | h
+    · exact absurd ((passed_mask row f (ok.live.resolve_left l)).symm.trans (l₃ p₀)) (by decide)
+    · rw [l₂ p₀, z] at parts; exact h (BitVec.eq_of_toNat_eq (by omega))
+  · unfold Asks.lot
+    split
+    · rename_i f
+      rw [l₁ f] at back
+      split <;> exact ⟨_, k.intent_shaped w g, back⟩
+    · exact ⟨left.val w, parts, back⟩
+
+theorem gave_cons (b : Bool) (f : Lot) (l : List Lot) : gave b (f :: l) = gave b [f] + gave b l := by
   cases f <;> simp [gave]
-theorem got_cons (b : Bool) (f : Option Filled) (l : List (Option Filled)) : got b (f :: l) = got b [f] + got b l := by
+theorem got_cons (b : Bool) (f : Lot) (l : List Lot) : got b (f :: l) = got b [f] + got b l := by
   cases f <;> simp [got]
 
 theorem slotsM_sound (w : Nat → Word) (p : PubWires) (zero : WWord) (none4 : WVec 4)
     (hz : zero.val w = 0#64) (hn : none4.vals w = List.replicate 4 0#64) : ∀ (l : List SlotWires) (t : Sums) {a b c d : Nat},
-    t.Are w a b c d → SlabSound w (slotsM p zero none4 l t) (fun t' => ∃ fs : List (Option Filled),
-      Each (SlotOk (p.pair w) (p.rate w)) (slotVals w l) fs ∧
+    t.Are w a b c d → SlabSound w (slotsM p zero none4 l t) (fun t' => ∃ fs : List Lot,
+      (Each (LotOk (p.pair w) (p.rate w) (p.near.val w).toNat) (slotVals w l) fs ∧ ∀ f ∈ fs, f.Whole) ∧
       t'.Are w (a + gave false fs) (b + gave true fs) (c + got false fs) (d + got true fs))
-  | [], t, a, b, c, d, ht => SlabSound.pure w t ⟨[], .nil, by simpa [gave, got] using ht⟩
+  | [], t, a, b, c, d, ht => SlabSound.pure w t ⟨[], ⟨.nil, fun _ h => absurd h List.not_mem_nil⟩, by simpa [gave, got] using ht⟩
   | s :: l, t, a, b, c, d, ht => by
     unfold slotsM
     apply (slotM_sound w p zero none4 s t hz hn ht).step
-    intro t' ⟨f, ok, ht'⟩
+    intro t' ⟨f, ⟨ok, wh⟩, ht'⟩
     refine (slotsM_sound w p zero none4 hz hn l t' ht').weaken ?_
-    rintro t'' ⟨fs, all, h⟩
-    refine ⟨f :: fs, .cons ok all, ?_⟩
+    rintro t'' ⟨fs, ⟨all, whs⟩, h⟩
+    refine ⟨f :: fs, ⟨.cons ok all, List.forall_mem_cons.2 ⟨wh, whs⟩⟩, ?_⟩
+    obtain ⟨h₁, h₂, h₃, h₄⟩ := h
+    constructor
+    · rw [h₁, gave_cons false f fs, Nat.add_assoc]
+    · rw [h₂, gave_cons true f fs, Nat.add_assoc]
+    · rw [h₃, got_cons false f fs, Nat.add_assoc]
+    · rw [h₄, got_cons true f fs, Nat.add_assoc]
+
+theorem allM_sound (w : Nat → Word) (p : PubWires) (zero : WWord) (none4 : WVec 4)
+    (hz : zero.val w = 0#64) (hn : none4.vals w = List.replicate 4 0#64) (l : List SlotWires) (t : Sums) {a b c d : Nat} (ht : t.Are w a b c d) :
+    SlabSound w (allM p zero none4 l t) (fun t' => ∃ fs : List Lot,
+      (Each (LotOk (p.pair w) (p.rate w) (p.near.val w).toNat) (slotVals w l) fs ∧ (∀ f ∈ fs.tail, f.Whole) ∧
+        ∀ f ∈ fs.head?, BackOk (p.pair w) (p.back.vals w) f) ∧
+      t'.Are w (a + gave false fs) (b + gave true fs) (c + got false fs) (d + got true fs)) := by
+  cases l with
+  | nil => exact SlabSound.pure w t ⟨[], ⟨.nil, fun _ h => absurd h List.not_mem_nil, fun _ h => by cases h⟩, by simpa [gave, got] using ht⟩
+  | cons s l =>
+    unfold allM
+    apply (headM_sound w p zero none4 s t hz hn ht).step
+    intro t' ⟨f, ⟨ok, bk⟩, ht'⟩
+    refine (slotsM_sound w p zero none4 hz hn l t' ht').weaken ?_
+    rintro t'' ⟨fs, ⟨all, whs⟩, h⟩
+    refine ⟨f :: fs, ⟨.cons ok all, whs, fun g h => by cases h; exact bk⟩, ?_⟩
     obtain ⟨h₁, h₂, h₃, h₄⟩ := h
     constructor
     · rw [h₁, gave_cons false f fs, Nat.add_assoc]
@@ -490,27 +787,27 @@ theorem evenM_sound (w : Nat → Word) (gave into got out slack : WWord) :
   rw [hl, hr, h]
 
 theorem bodyM_sound (w : Nat → Word) (p : PubWires) (slots : List SlotWires) :
-    SlabSound w (bodyM p slots) (fun _ => ∃ fs, ClearOk (p.pair w) (p.rate w)
-      ⟨p.intoA.val w, p.outA.val w, p.slackA.val w⟩ ⟨p.intoB.val w, p.outB.val w, p.slackB.val w⟩ (slotVals w slots) fs) := by
+    SlabSound w (bodyM p slots) (fun _ => ∃ fs, ClearOk (p.pair w) (p.rate w) (p.near.val w).toNat
+      ⟨p.intoA.val w, p.outA.val w, p.slackA.val w⟩ ⟨p.intoB.val w, p.outB.val w, p.slackB.val w⟩ (p.back.vals w) (slotVals w slots) fs) := by
   unfold bodyM
   apply (allocPrivWord_sound w).step; intro zero _
   apply (assertEqConstW_sound w zero 0#64).step; intro _ hz
   apply (allocPrivVec_sound w 4).step; intro none4 _
   apply (assertZeroVec_sound w none4).step; intro _ hn
   apply (assertNonZeroW_sound w p.rateA).step; intro _ ra
-  apply (assertNonZeroW_sound w p.rateB).step; intro _ rb
+  apply (assertNonZeroW_sound w p.rateD).step; intro _ rb
   have h0 : (zero.val w).toNat = 0 := by rw [hz]; rfl
-  apply (slotsM_sound w p zero none4 hz hn slots ⟨zero, zero, zero, zero⟩ (a := 0) (b := 0) (c := 0) (d := 0) ⟨h0, h0, h0, h0⟩).step
-  intro t ⟨fs, all, ht⟩
+  apply (allM_sound w p zero none4 hz hn slots ⟨zero, zero, zero, zero⟩ (a := 0) (b := 0) (c := 0) (d := 0) ⟨h0, h0, h0, h0⟩).step
+  intro t ⟨fs, ⟨all, wh, bk⟩, ht⟩
   simp only [Nat.zero_add] at ht
   apply (evenM_sound w t.gaveA p.intoA t.gotA p.outA p.slackA).step; intro _ ea
-  refine (evenM_sound w t.gaveB p.intoB t.gotB p.outB p.slackB).weaken fun _ eb => ⟨fs, all, ?_, ?_, ra, rb⟩
+  refine (evenM_sound w t.gaveB p.intoB t.gotB p.outB p.slackB).weaken fun _ eb => ⟨fs, all, wh, bk, ?_, ?_, ra, rb⟩
   · rw [ht.gaveA, ht.gotA] at ea; exact ea
   · rw [ht.gaveB, ht.gotB] at eb; exact eb
 
 theorem clearM_sound (w : Nat → Word) (n : Nat) :
-    SlabSoundPub w (clearM n) (fun x => x.1.words w ++ slotWords w x.2) (fun x => ∃ fs, ClearOk (x.1.pair w) (x.1.rate w)
-      ⟨x.1.intoA.val w, x.1.outA.val w, x.1.slackA.val w⟩ ⟨x.1.intoB.val w, x.1.outB.val w, x.1.slackB.val w⟩ (slotVals w x.2) fs) := by
+    SlabSoundPub w (clearM n) (fun x => x.1.words w ++ slotWords w x.2) (fun x => ∃ fs, ClearOk (x.1.pair w) (x.1.rate w) (x.1.near.val w).toNat
+      ⟨x.1.intoA.val w, x.1.outA.val w, x.1.slackA.val w⟩ ⟨x.1.intoB.val w, x.1.outB.val w, x.1.slackB.val w⟩ (x.1.back.vals w) (slotVals w x.2) fs) := by
   unfold clearM
   refine (allocPub_sound w).step_pub (pub₂ := fun _ x => slotWords w x.2) ?_ ?_ ?_
   · intro p s
@@ -525,8 +822,8 @@ theorem clearM_sound (w : Nat → Word) (n : Nat) :
     exact SlabSound.pure w _ h
 
 /-- The public words, in order. -/
-def publics (p : Pair) (r : Rate) (da db : Border) (slots : List Slot) : List Word :=
-  p.a ++ p.b ++ [r.a, r.b, da.into, da.out, da.slack, db.into, db.out, db.slack] ++ slots.flatMap fun s => s.1 ++ s.2
+def publics (p : Pair) (r : Rate) (near : Word) (da db : Border) (back : List Word) (slots : List Slot) : List Word :=
+  p.a ++ p.b ++ [r.a, r.b, r.c, r.d, da.into, da.out, da.slack, db.into, db.out, db.slack, near] ++ back ++ slots.flatMap fun s => s.1 ++ s.2
 
 theorem slots_inj : ∀ {l m : List Slot}, l.length = m.length → (∀ s ∈ l, s.1.length = 4 ∧ s.2.length = 4) →
     (∀ s ∈ m, s.1.length = 4 ∧ s.2.length = 4) → (l.flatMap fun s => s.1 ++ s.2) = (m.flatMap fun s => s.1 ++ s.2) → l = m
@@ -542,9 +839,9 @@ theorem slots_inj : ∀ {l m : List Slot}, l.length = m.length → (∀ s ∈ l,
 
 /-- **A satisfying trace is a clearing.** For the public words of a pair, a rate, two borders and `n` slots, the trace has
 intents, and what each was paid, with `ClearOk`. No hash is assumed anything of. -/
-theorem clearCircuit_sound {n : Nat} {p : Pair} {r : Rate} {da db : Border} {slots : List Slot} (ha : p.a.length = 4)
-    (hb : p.b.length = 4) (hn : slots.length = n) (hs : ∀ s ∈ slots, s.1.length = 4 ∧ s.2.length = 4) {w : Nat → Word}
-    (sat : (clearCircuit n).Sat (publics p r da db slots) w) : ∃ fs, ClearOk p r da db slots fs := by
+theorem clearCircuit_sound {n : Nat} {p : Pair} {r : Rate} {near : Word} {da db : Border} {back : List Word} {slots : List Slot} (ha : p.a.length = 4)
+    (hb : p.b.length = 4) (hk : back.length = 4) (hn : slots.length = n) (hs : ∀ s ∈ slots, s.1.length = 4 ∧ s.2.length = 4) {w : Nat → Word}
+    (sat : (clearCircuit n).Sat (publics p r near da db back slots) w) : ∃ fs, ClearOk p r near.toNat da db back slots fs := by
   obtain ⟨hio, fs, ok⟩ := SlabM.run_sound (clearM_sound w n) sat
   generalize hx : ((clearM n).run SlabSt.empty).1 = x at hio ok
   have len : x.2.length = n := by
@@ -554,14 +851,15 @@ theorem clearCircuit_sound {n : Nat} {p : Pair} {r : Rate} {da db : Border} {slo
   obtain ⟨e₂, hio⟩ := List.append_inj hio (by simp [hb])
   obtain ⟨e₃, hio⟩ := List.append_inj hio rfl
   simp only [List.cons.injEq, and_true] at e₃
-  obtain ⟨q₁, q₂, q₃, q₄, q₅, q₆, q₇, q₈⟩ := e₃
+  obtain ⟨q₁, q₂, q₀, q₀', q₃, q₄, q₅, q₆, q₇, q₈, q₉⟩ := e₃
+  obtain ⟨e₅, hio⟩ := List.append_inj hio (by simp [hk])
   have e₄ : slots = slotVals w x.2 := by
     refine slots_inj (by simp [slotVals, hn, len]) hs ?_ (hio.trans ?_)
     · intro s m; obtain ⟨v, _, rfl⟩ := List.mem_map.1 m; exact ⟨v.1.vals_length w, v.2.vals_length w⟩
     · simp [slotWords, slotVals, List.flatMap_map]
-  obtain ⟨a, b⟩ := p; obtain ⟨ra, rb⟩ := r; obtain ⟨ai, ao, as⟩ := da; obtain ⟨bi, bo, bs⟩ := db
-  simp only at e₁ e₂ q₁ q₂ q₃ q₄ q₅ q₆ q₇ q₈
-  subst e₁ e₂ q₁ q₂ q₃ q₄ q₅ q₆ q₇ q₈ e₄
+  obtain ⟨a, b⟩ := p; obtain ⟨ra, rb, rc, rd⟩ := r; obtain ⟨ai, ao, as⟩ := da; obtain ⟨bi, bo, bs⟩ := db
+  simp only at e₁ e₂ q₁ q₂ q₀ q₀' q₃ q₄ q₅ q₆ q₇ q₈
+  subst e₁ e₂ q₁ q₂ q₀ q₀' q₃ q₄ q₅ q₆ q₇ q₈ q₉ e₅ e₄
   exact ⟨fs, ok⟩
 
 /-! ## What an owner is assured of -/
@@ -615,88 +913,129 @@ theorem Each.mem {A B : Type} {P : A → B → Prop} {a : A} : ∀ {l : List A} 
     · exact ⟨_, List.mem_cons_self, h⟩
     · obtain ⟨b, hb, h'⟩ := t.mem hm; exact ⟨b, List.mem_cons_of_mem _ hb, h'⟩
 
-/-- **Every owner's limit is met.** An intent note in an accepted clearing is paid by the note beside it: of its owner, in the asset
-it asked for, of the amount the rate gives and no less than its least. Otherwise the commitment is zero, or blocks hashed for it
-and for an intent of the trace collide. -/
-theorem limit_satisfied_for_every_intent {p : Pair} {r : Rate} {da db : Border} {slots : List Slot} {fs : List (Option Filled)}
-    (ha : p.a.length = 4) (hb : p.b.length = 4) (ne : p.a ≠ p.b) (ok : ClearOk p r da db slots fs) {i : Intent} (hi : i.Shaped)
+/-- **What an owner is assured of.** Beside its intent note in an accepted clearing is either the payout note of what was taken of it: of its
+owner, in the asset it asked for, at the rate, which pays at least its limit for all it gives. Or there is no payout, and the rate would
+not have paid it more than its limit and `near` units. Otherwise the commitment is zero, or blocks hashed for it and for an intent of the
+trace collide. -/
+theorem filled_or_out_of_reach {p : Pair} {r : Rate} {near : Nat} {da db : Border} {back : List Word} {slots : List Slot} {fs : List Lot}
+    (ha : p.a.length = 4) (hb : p.b.length = 4) (ne : p.a ≠ p.b) (ok : ClearOk p r near da db back slots fs) {i : Intent} (hi : i.Shaped)
     {out : List Word} (mem : (i.note p, out) ∈ slots) :
-    (∃ paid : Word, out = i.payout p paid ∧ paid.toNat = r.pays i.gives i.amount.toNat ∧ i.least.toNat ≤ paid.toNat) ∨
-      i.note p = List.replicate 4 0#64 ∨ ∃ j ∈ fs.filterMap (·.map (·.1)), TraceCollision (i.queries p ++ j.queries p) := by
+    (∃ take paid : Word, Lot.filled i take paid ∈ fs ∧ out = i.payout p paid ∧ paid.toNat = r.pays i.gives take.toNat ∧ take.toNat ≤ i.amount.toNat ∧
+      i.least.toNat ≤ r.pays i.gives i.amount.toNat ∧ (take = i.amount ∨ r.pays i.gives i.amount.toNat ≤ i.least.toNat + near)) ∨
+      (out = none4 ∧ r.pays i.gives i.amount.toNat ≤ i.least.toNat + near) ∨
+      i.note p = none4 ∨ ∃ j : Intent, TraceCollision (i.queries p ++ j.queries p) := by
   obtain ⟨f, hf, h⟩ := ok.each.mem mem
   cases f with
-  | none => exact .inr (.inl (Prod.mk.inj h).1)
-  | some f =>
-    obtain ⟨j, paid⟩ := f
-    obtain ⟨hj, e, h₁, h₂⟩ := h
+  | empty => exact .inr (.inr (.inl (Prod.mk.inj h).1))
+  | passed j =>
+    obtain ⟨hj, e, h⟩ := h
     obtain ⟨e₁, e₂⟩ := Prod.mk.inj e
     rcases note_inj ha hb ne hi hj e₁ with rfl | c
-    · exact .inl ⟨paid, e₂, h₁, h₂⟩
-    · exact .inr (.inr ⟨j, List.mem_filterMap.2 ⟨_, hf, rfl⟩, c⟩)
+    · exact .inr (.inl ⟨e₂, h⟩)
+    · exact .inr (.inr (.inr ⟨j, c⟩))
+  | filled j take paid =>
+    obtain ⟨hj, e, h⟩ := h
+    obtain ⟨e₁, e₂⟩ := Prod.mk.inj e
+    rcases note_inj ha hb ne hi hj e₁ with rfl | c
+    · exact .inl ⟨take, paid, hf, e₂, h⟩
+    · exact .inr (.inr (.inr ⟨j, c⟩))
 
 /-- **No more is paid out of an asset than there was of it.** -/
-theorem ClearOk.backed {p : Pair} {r : Rate} {da db : Border} {slots : List Slot} {fs : List (Option Filled)}
-    (ok : ClearOk p r da db slots fs) :
+theorem ClearOk.backed {p : Pair} {r : Rate} {near : Nat} {da db : Border} {back : List Word} {slots : List Slot} {fs : List Lot}
+    (ok : ClearOk p r near da db back slots fs) :
     got false fs + da.out.toNat ≤ gave false fs + da.into.toNat ∧ got true fs + db.out.toNat ≤ gave true fs + db.into.toNat := by
   obtain ⟨_, _, h⟩ := ok.evenA
   obtain ⟨_, _, h'⟩ := ok.evenB
   omega
 
-/-- An intent whose least is above what the rate gives. -/
-#tooth tooth_limit_violated : ∀ {n : Nat} {p : Pair} {r : Rate} {da db : Border} {slots : List Slot} (_ : p.a.length = 4)
-    (_ : p.b.length = 4) (_ : p.a ≠ p.b) (_ : slots.length = n) (_ : ∀ s ∈ slots, s.1.length = 4 ∧ s.2.length = 4) {i : Intent}
-    (_ : i.Shaped) {out : List Word} (_ : (i.note p, out) ∈ slots) (_ : r.pays i.gives i.amount.toNat < i.least.toNat)
-    {w : Nat → Word}, (clearCircuit n).Sat (publics p r da db slots) w →
-    i.note p = List.replicate 4 0#64 ∨ ∃ j : Intent, TraceCollision (i.queries p ++ j.queries p) := by
-  intro n p r da db slots ha hb ne hn hs i hi out mem low w sat
-  obtain ⟨fs, ok⟩ := clearCircuit_sound ha hb hn hs sat
-  rcases limit_satisfied_for_every_intent ha hb ne ok hi mem with ⟨paid, _, h₁, h₂⟩ | z | ⟨j, _, c⟩
+/-- Public words of the right lengths. -/
+structure Shapes (n : Nat) (p : Pair) (back : List Word) (slots : List Slot) : Prop where
+  a : p.a.length = 4
+  b : p.b.length = 4
+  back : back.length = 4
+  each : ∀ s ∈ slots, s.1.length = 4 ∧ s.2.length = 4
+  slots : slots.length = n
+
+/-- An intent that is paid though its least is above what the rate gives. -/
+#tooth tooth_limit_violated : ∀ {n : Nat} {p : Pair} {r : Rate} {near : Word} {da db : Border} {back : List Word} {slots : List Slot}
+    (_ : Shapes n p back slots) (_ : p.a ≠ p.b) {i : Intent} (_ : i.Shaped) {out : List Word} (_ : (i.note p, out) ∈ slots) (_ : out ≠ none4)
+    (_ : r.pays i.gives i.amount.toNat < i.least.toNat) {w : Nat → Word}, (clearCircuit n).Sat (publics p r near da db back slots) w →
+    i.note p = none4 ∨ ∃ j : Intent, TraceCollision (i.queries p ++ j.queries p) := by
+  intro n p r near da db back slots sh ne i hi out mem paid low w sat
+  obtain ⟨fs, ok⟩ := clearCircuit_sound sh.a sh.b sh.back sh.slots sh.each sat
+  rcases filled_or_out_of_reach sh.a sh.b ne ok hi mem with ⟨_, _, _, _, _, _, h, _⟩ | ⟨z, _⟩ | h
+  · omega
+  · exact absurd z paid
+  · exact h
+
+/-- **An intent that is passed over though the rate serves it**, by more than `near` units: what a clearer would have to show to keep a trader
+out of a batch it named. -/
+#tooth tooth_passed_over : ∀ {n : Nat} {p : Pair} {r : Rate} {near : Word} {da db : Border} {back : List Word} {slots : List Slot}
+    (_ : Shapes n p back slots) (_ : p.a ≠ p.b) {i : Intent} (_ : i.Shaped) (_ : (i.note p, none4) ∈ slots)
+    (_ : i.least.toNat + near.toNat < r.pays i.gives i.amount.toNat) {w : Nat → Word}, (clearCircuit n).Sat (publics p r near da db back slots) w →
+    i.note p = none4 ∨ (∃ paid, i.payout p paid = none4) ∨ ∃ j : Intent, TraceCollision (i.queries p ++ j.queries p) := by
+  intro n p r near da db back slots sh ne i hi mem more w sat
+  obtain ⟨fs, ok⟩ := clearCircuit_sound sh.a sh.b sh.back sh.slots sh.each sat
+  rcases filled_or_out_of_reach sh.a sh.b ne ok hi mem with ⟨_, paid, _, e, _⟩ | ⟨_, h⟩ | z | c
+  · exact .inr (.inl ⟨paid, e.symm⟩)
   · omega
   · exact .inl z
-  · exact .inr ⟨j, c⟩
+  · exact .inr (.inr c)
 
-/-- A payout note of another amount than the rate gives, one lamport less included. -/
-#tooth tooth_underpaid_note : ∀ {n : Nat} {p : Pair} {r : Rate} {da db : Border} {slots : List Slot} (_ : p.a.length = 4)
-    (_ : p.b.length = 4) (_ : p.a ≠ p.b) (_ : slots.length = n) (_ : ∀ s ∈ slots, s.1.length = 4 ∧ s.2.length = 4) {i : Intent}
-    (_ : i.Shaped) {bad : Word} (_ : (i.note p, i.payout p bad) ∈ slots) (_ : bad.toNat ≠ r.pays i.gives i.amount.toNat)
-    {w : Nat → Word}, (clearCircuit n).Sat (publics p r da db slots) w →
-    i.note p = List.replicate 4 0#64 ∨ (∃ j : Intent, TraceCollision (i.queries p ++ j.queries p)) ∨
+theorem Each.mem_tail {A B : Type} {P : A → B → Prop} {a b : A} {l : List A} {m : List B} (h : Each P (a :: l) m) (hb : b ∈ l) :
+    ∃ c ∈ m.tail, P b c := by
+  cases h with
+  | cons _ t => exact t.mem hb
+
+/-- Past the first slot, a payout note of another amount than the rate gives for the whole intent, one unit less included. -/
+#tooth tooth_underpaid_note : ∀ {n : Nat} {p : Pair} {r : Rate} {near : Word} {da db : Border} {back : List Word} {s : Slot} {slots : List Slot}
+    (_ : Shapes n p back (s :: slots)) (_ : p.a ≠ p.b) {i : Intent} (_ : i.Shaped) {bad : Word} (_ : (i.note p, i.payout p bad) ∈ slots)
+    (_ : bad.toNat ≠ r.pays i.gives i.amount.toNat) {w : Nat → Word}, (clearCircuit n).Sat (publics p r near da db back (s :: slots)) w →
+    i.note p = none4 ∨ i.payout p bad = none4 ∨ (∃ j : Intent, TraceCollision (i.queries p ++ j.queries p)) ∨
       ∃ paid : Word, TraceCollision [(note5Tag, note5Words (p.pick (!i.gives)) bad i.owner (List.replicate 4 0#64) i.saltOut),
         (note5Tag, note5Words (p.pick (!i.gives)) paid i.owner (List.replicate 4 0#64) i.saltOut)] := by
-  intro n p r da db slots ha hb ne hn hs i hi bad mem low w sat
-  obtain ⟨fs, ok⟩ := clearCircuit_sound ha hb hn hs sat
-  rcases limit_satisfied_for_every_intent ha hb ne ok hi mem with ⟨paid, e, h₁, _⟩ | z | ⟨j, _, c⟩
-  · refine .inr (.inr ⟨paid, pool5_distinct_note_openings_collision _ _ _ _ _ _ _ _ _ _ (Pair.pick_length ha hb _) hi.1 rfl hi.2.2
-      (Pair.pick_length ha hb _) hi.1 rfl hi.2.2 e fun h => low ?_⟩)
-    rw [← h₁, (Prod.mk.inj (Prod.mk.inj h).2).1]
-  · exact .inl z
-  · exact .inr (.inl ⟨j, c⟩)
+  intro n p r near da db back s slots sh ne i hi bad mem low w sat
+  obtain ⟨fs, ok⟩ := clearCircuit_sound sh.a sh.b sh.back sh.slots sh.each sat
+  obtain ⟨f, hf, h⟩ := ok.each.mem_tail mem
+  have wh := ok.whole f hf
+  cases f with
+  | empty => exact .inl (Prod.mk.inj h).1
+  | passed j => exact .inr (.inl (Prod.mk.inj h.2.1).2)
+  | filled j take paid =>
+    obtain ⟨hj, e, h₁, _⟩ := h
+    obtain ⟨e₁, e₂⟩ := Prod.mk.inj e
+    rcases note_inj sh.a sh.b ne hi hj e₁ with rfl | c
+    · refine .inr (.inr (.inr ⟨paid, pool5_distinct_note_openings_collision _ _ _ _ _ _ _ _ _ _ (Pair.pick_length sh.a sh.b _) hi.1 rfl hi.2.2
+        (Pair.pick_length sh.a sh.b _) hi.1 rfl hi.2.2 e₂ fun h => low ?_⟩))
+      have wh : take = i.amount := wh
+      rw [← wh, ← h₁, (Prod.mk.inj (Prod.mk.inj h).2).1]
+    · exact .inr (.inr (.inl ⟨j, c⟩))
 
 /-- Slots without notes gave nothing, or zero is the commitment of an intent. -/
-theorem gave_none {p : Pair} {r : Rate} (b : Bool) : ∀ {slots : List Slot} {fs : List (Option Filled)}, Each (SlotOk p r) slots fs →
-    (∀ s ∈ slots, s.1 = List.replicate 4 0#64) → gave b fs = 0 ∨ ∃ i : Intent, i.Shaped ∧ i.note p = List.replicate 4 0#64
+theorem gave_none {p : Pair} {r : Rate} {near : Nat} (b : Bool) : ∀ {slots : List Slot} {fs : List Lot}, Each (LotOk p r near) slots fs →
+    (∀ s ∈ slots, s.1 = none4) → gave b fs = 0 ∨ ∃ i : Intent, i.Shaped ∧ i.note p = none4
   | _, _, .nil, _ => .inl rfl
-  | _ :: _, none :: fs, .cons _ t, hs =>
+  | _ :: _, .empty :: fs, .cons _ t, hs =>
     (gave_none (fs := fs) b t fun x hx => hs x (List.mem_cons_of_mem _ hx) : gave b fs = 0 ∨ _)
-  | s :: _, some (i, _) :: _, .cons h _, hs =>
+  | _ :: _, .passed _ :: fs, .cons _ t, hs =>
+    (gave_none (fs := fs) b t fun x hx => hs x (List.mem_cons_of_mem _ hx) : gave b fs = 0 ∨ _)
+  | s :: _, .filled i _ _ :: _, .cons h _, hs =>
     .inr ⟨i, h.1, (Prod.mk.inj (h.2.1.symm.trans (Prod.ext rfl rfl : s = (s.1, s.2)))).1.trans (hs s List.mem_cons_self)⟩
 
 /-- Notes of nothing: where no slot has an intent, more leaves than came in. -/
-#tooth tooth_unbacked_payout : ∀ {n : Nat} {p : Pair} {r : Rate} {da db : Border} {slots : List Slot} (_ : p.a.length = 4)
-    (_ : p.b.length = 4) (_ : slots.length = n) (_ : ∀ s ∈ slots, s.1 = List.replicate 4 0#64 ∧ s.2.length = 4)
-    (_ : db.into.toNat < db.out.toNat) {w : Nat → Word}, (clearCircuit n).Sat (publics p r da db slots) w →
-    ∃ i : Intent, i.Shaped ∧ i.note p = List.replicate 4 0#64 := by
-  intro n p r da db slots ha hb hn hs more w sat
-  obtain ⟨fs, ok⟩ := clearCircuit_sound ha hb hn (fun s m => ⟨by rw [(hs s m).1]; rfl, (hs s m).2⟩) sat
-  rcases gave_none true ok.each fun s m => (hs s m).1 with z | h
+#tooth tooth_unbacked_payout : ∀ {n : Nat} {p : Pair} {r : Rate} {near : Word} {da db : Border} {back : List Word} {slots : List Slot}
+    (_ : Shapes n p back slots) (_ : ∀ s ∈ slots, s.1 = none4) (_ : db.into.toNat < db.out.toNat) {w : Nat → Word},
+    (clearCircuit n).Sat (publics p r near da db back slots) w → ∃ i : Intent, i.Shaped ∧ i.note p = none4 := by
+  intro n p r near da db back slots sh hs more w sat
+  obtain ⟨fs, ok⟩ := clearCircuit_sound sh.a sh.b sh.back sh.slots sh.each sat
+  rcases gave_none true ok.each hs with z | h
   · have := ok.backed.2; omega
   · exact h
 
 /-! ## The key
 
-`clearCircuit 8` has 8,231 words and 8,225 rows, a little over `2 ^ 13` of each, and a prover pays for the next power of two.
-Over 250 of its words are linear in others: constants of the sponge's blocks, digests that are copies, ends of the sums.
-`clearKey` is the circuit without them (7,962 words, 7,956 rows). -/
+A prover pays for the next power of two of the words and rows, and some words of `clearCircuit` are linear in others: constants of
+the sponge's blocks, digests that are copies, ends of the sums. `clearKey` is the circuit without them. -/
 
 /-- The circuit that is proved, and for each of its words the word of `clearCircuit n` it is. -/
 def clearKey (n : Nat) : Option (SlabCircuit × Array Nat) :=
@@ -731,16 +1070,15 @@ theorem clearKey_complete {n : Nat} {key : SlabCircuit} {kept : Array Nat} (h : 
   (Dsig.Compiler.SlabLinElim.elimCompact_complete (clearKey_spec h) pubIo w ⟨sat, by simp⟩).1
 
 /-- **An accepted key's trace is a clearing**: `clearCircuit_sound` for the circuit that is proved. -/
-theorem clearKey_clears {n : Nat} {key : SlabCircuit} {kept : Array Nat} (h : clearKey n = some (key, kept)) {p : Pair} {r : Rate}
-    {da db : Border} {slots : List Slot} (ha : p.a.length = 4) (hb : p.b.length = 4) (hn : slots.length = n)
-    (hs : ∀ s ∈ slots, s.1.length = 4 ∧ s.2.length = 4) {w : Nat → Word} (sat : key.Sat (publics p r da db slots) w) :
-    ∃ fs, ClearOk p r da db slots fs :=
+theorem clearKey_clears {n : Nat} {key : SlabCircuit} {kept : Array Nat} (h : clearKey n = some (key, kept)) {p : Pair} {r : Rate} {near : Word}
+    {da db : Border} {back : List Word} {slots : List Slot} (sh : Shapes n p back slots) {w : Nat → Word}
+    (sat : key.Sat (publics p r near da db back slots) w) : ∃ fs, ClearOk p r near.toNat da db back slots fs :=
   let ⟨_, v⟩ := clearKey_sound h sat
-  clearCircuit_sound ha hb hn hs v
+  clearCircuit_sound sh.a sh.b sh.back sh.slots sh.each v
 
 end PanZk.Pool.SwapClear
 
 #assert_std_axioms PanZk.Pool.SwapClear.divideW_sound PanZk.Pool.SwapClear.clearCircuit_sound PanZk.Pool.SwapClear.note_inj
   PanZk.Pool.SwapClear.clearKey_clears PanZk.Pool.SwapClear.clearKey_complete
-  PanZk.Pool.SwapClear.limit_satisfied_for_every_intent PanZk.Pool.SwapClear.ClearOk.backed PanZk.Pool.SwapClear.tooth_limit_violated
-  PanZk.Pool.SwapClear.tooth_underpaid_note PanZk.Pool.SwapClear.tooth_unbacked_payout
+  PanZk.Pool.SwapClear.filled_or_out_of_reach PanZk.Pool.SwapClear.ClearOk.backed PanZk.Pool.SwapClear.tooth_limit_violated
+  PanZk.Pool.SwapClear.tooth_passed_over PanZk.Pool.SwapClear.tooth_underpaid_note PanZk.Pool.SwapClear.tooth_unbacked_payout

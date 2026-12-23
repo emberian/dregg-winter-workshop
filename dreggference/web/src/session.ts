@@ -25,6 +25,7 @@ async function approved(wallet: SolanaSquaredWallet, request: Record<string, unk
   if (!account) throw new Error("The wallet is locked.");
   const [kind, body] = Object.entries(request)[0] as [string, never];
   const answer = kind === "shieldedSwap" ? await f["solanasquared:shielded"].swap({ account, ...body as object } as never)
+    : kind === "shieldedRenew" ? await f["solanasquared:shielded"].renew({ account, ...body as object } as never)
     : kind === "shieldedExit" ? await f["solanasquared:shielded"].exit({ account, ...body as object, to: unhex((body as { to: string }).to) } as never)
     : kind === "update" ? await f["solanasquared:oneTime"].sign({ account, update: body as Record<string, unknown> })
     : kind === "transaction" ? (await f["solana:signTransaction"].signTransaction({ account, transaction: unhex((body as { transaction: string }).transaction) }))[0]

@@ -74,7 +74,7 @@ type Use = { account: string; nonce: string; digest: string };
 /** Messages one key may sign. A second is for an update whose batch went without it: it shows secrets, and leaves 128 bits. A third would not. */
 const A_KEY = 2;
 
-const METHOD_OF: Record<string, Method> = { message: "signMessage", transaction: "signTransaction", shieldedSwap: "spendNotes", shieldedExit: "spendNotes" };
+const METHOD_OF: Record<string, Method> = { message: "signMessage", transaction: "signTransaction", shieldedSwap: "spendNotes", shieldedExit: "spendNotes", shieldedRenew: "spendNotes" };
 const random = () => crypto.getRandomValues(new Uint8Array(32));
 const OWN = "This wallet";
 const DECLINED = "The request was declined.";

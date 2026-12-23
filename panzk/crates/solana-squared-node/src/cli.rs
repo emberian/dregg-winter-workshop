@@ -777,7 +777,7 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
         faucet_lamports: FAUCET_LAMPORTS,
         faucet_tokens: FAUCET_TOKENS,
         shielded_slack: [1 << 12; 2],
-        shielded_floor: 1_000,
+        shielded_floor: 200_000,
         epoch_slots: 16,
     };
     let mut manifest = NetworkManifest {

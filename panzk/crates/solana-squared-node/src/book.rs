@@ -40,7 +40,7 @@ use panzk_zkvm::solana_squared::operator::signed_by;
 use panzk_zkvm::solana_squared::private_l3::{self, Pays, PrivateLeg};
 use panzk_zkvm::solana_squared::self_upgrade;
 use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Buy, Clearing, Hash, Intent, Offer, Opening, Shielded, ShieldedKey, Spend};
-use panzk_zkvm::solana_squared::shielded_note::{exit_binding, swap_binding};
+use panzk_zkvm::solana_squared::shielded_note::{exit_binding, renew_binding, seal_paid, swap_binding, told_paid};
 use panzk_zkvm::solana_squared::step::claims::{Claim, key_of, solana_run, stripped, vk_of};
 use panzk_zkvm::solana_squared::step::l1_claims;
 use panzk_zkvm::solana_squared::step::settle::header_of;
@@ -64,6 +64,7 @@ pub const CLAIMLESS: &str = "L1 runs this vault's batches itself, and nobody wou
 /// The salts of the transactions the proposer makes itself.
 const NET_SALT: u64 = u64::from_le_bytes(*b"ssq-net\0");
 const EXIT_SALT: u64 = u64::from_le_bytes(*b"ssq-exit");
+const RENEW_SALT: u64 = u64::from_le_bytes(*b"ssq-renw");
 
 fn why<E: std::fmt::Debug>(e: E) -> String {
     format!("{e:?}")
@@ -362,6 +363,33 @@ pub struct DeskState {
     pub admitted: BTreeSet<Admission>,
     /// The accounts that came down and are here, by address.
     pub svm: BTreeMap<[u8; 32], Held>,
+    /// The intents that no batch has filled so far, by their notes' commitments. What they ask is with whoever makes and checks batches, and not here: a
+    /// state goes to everybody.
+    pub window: Vec<Resting>,
+    /// What came of the last clearing.
+    pub cleared: Option<Cleared>,
+}
+
+/// An intent that waits, and the last slot of a swap that may fill it. Its owner's note is not spent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Resting {
+    pub intent: Hash,
+    pub until: u64,
+}
+
+/// A clearing as everybody sees it: the one order to the pool, the rate, how many were filled, and which intents were not. The leg's proof says of
+/// each of `passed` that the rate was not past its limit. Nothing says so of `left_out`, which waited and which the batch did not name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cleared {
+    pub seq: u64,
+    pub sell: bool,
+    pub amount: u64,
+    pub paid: u64,
+    pub fee: u64,
+    pub rate: [u64; 4],
+    pub filled: usize,
+    pub passed: Vec<Hash>,
+    pub left_out: Vec<Hash>,
 }
 
 impl DeskState {
@@ -374,7 +402,7 @@ impl DeskState {
             ),
             _ => (None, None),
         };
-        let s = DeskState { seq: 0, inbox_chain: [0; 32], tip: Tip::GENESIS, ledger, pool, notes, leaves: vec![], spent: vec![], records: vec![], admitted: BTreeSet::new(), svm: BTreeMap::new() };
+        let s = DeskState { seq: 0, inbox_chain: [0; 32], tip: Tip::GENESIS, ledger, pool, notes, leaves: vec![], spent: vec![], records: vec![], admitted: BTreeSet::new(), svm: BTreeMap::new(), window: vec![], cleared: None };
         s.holds(env)?;
         Ok(s)
     }
@@ -446,6 +474,7 @@ impl DeskState {
             w.fixed(k);
             h.write(&mut w);
         }
+        w.bytes(&serde_json::to_vec(&(&self.window, &self.cleared)).expect("a window is JSON"));
         w.finish()
     }
 
@@ -466,10 +495,11 @@ impl DeskState {
             let records = serde_json::from_slice(r.slice(MOST)?).ok()?;
             let admitted = (0..r.u32()?).map(|_| Some((r.fixed()?, r.fixed()?))).collect::<Option<_>>()?;
             let svm = (0..r.u32()?).map(|_| Some((r.fixed()?, Held::read(&mut r)?))).collect::<Option<_>>()?;
-            r.is_empty().then_some((seq, inbox_chain, tip, ledger, pool, notes, records, admitted, svm))
+            let trades: (Vec<Resting>, Option<Cleared>) = serde_json::from_slice(r.slice(MOST)?).ok()?;
+            r.is_empty().then_some((seq, inbox_chain, tip, ledger, pool, notes, records, admitted, svm, trades))
         };
-        let (seq, inbox_chain, tip, ledger, pool, parts, records, admitted, svm) = read().ok_or("not a state")?;
-        let mut s = DeskState { seq, inbox_chain, tip, ledger, pool, notes: None, leaves: vec![], spent: vec![], records, admitted, svm };
+        let (seq, inbox_chain, tip, ledger, pool, parts, records, admitted, svm, (window, cleared)) = read().ok_or("not a state")?;
+        let mut s = DeskState { seq, inbox_chain, tip, ledger, pool, notes: None, leaves: vec![], spent: vec![], records, admitted, svm, window, cleared };
         if let (Some((epoch, anchors, leaves, spent)), Some(p)) = (parts, &env.pool) {
             s.notes = Some(Shielded::restore(p.shielded, env.inst, p.notes, 0, &leaves, anchors, &spent, epoch)?);
             (s.leaves, s.spent) = (leaves, spent);
@@ -649,6 +679,8 @@ pub struct Draft {
     w: Work,
     deposits: Vec<Deposit>,
     swaps: Vec<Swap>,
+    /// The intents that were offered to this batch, those it refused as well.
+    named: BTreeSet<Hash>,
     trades: Vec<Trade>,
     /// Accounts whose nonce something that runs later has signed: nothing else may move them.
     held: BTreeSet<Root>,
@@ -812,6 +844,20 @@ impl Work {
             }
             MempoolAction::TransferOrExit { .. } => self.transfer(action).map(|()| Value::Null),
             MempoolAction::ShieldedFaucet { payment_address_hex } => self.faucet(env, payment_address_hex, seed.ok_or("a faucet's randomness")?),
+            MempoolAction::ShieldedRenew { spend_wire_hex, kept, change } => {
+                let p = env.pool.as_ref().ok_or("no shielded account")?;
+                let spend = Spend::from_bytes(&unhex("a spend", spend_wire_hex)?).ok_or("not a spend")?;
+                let notes = self.state.notes.clone().ok_or("no shielded account")?;
+                fresh(&self.state, &notes, &spend, 0, &renew_binding(&notes.scope()), env.profile())?;
+                let salt = [vk_account(self.batch.ledger(), &p.notes)?.nonce, RENEW_SALT, 0, 0];
+                let (made, nfs) = (spend.made, spend.nullifiers);
+                let m = notes.renewed(spend, salt, self.slot())?;
+                let legs = vec![leg(p.notes, m.after.commitment(), 0, (p.shielded.asset, 0), Auth::Claimed)];
+                self.notes_made(Some(m.after), 0, made, [kept, change].into_iter().flatten().cloned().collect());
+                self.spent(&p.shielded, nfs);
+                self.run(&Transaction { salt, legs, ..Transaction::default() }, vec![Proof::Shielded(Box::new(m.leg))])?;
+                Ok(json!({ "commitment": hex::encode(made[0]) }))
+            }
             MempoolAction::ShieldedExit { to_hex, lamports, fee, spend_wire_hex, change } => {
                 let p = env.pool.as_ref().ok_or("no shielded account")?;
                 let (to, spend) = (decode_hex_exact::<32>("to_hex", to_hex)?, Spend::from_bytes(&unhex("a spend", spend_wire_hex)?).ok_or("not a spend")?);
@@ -957,7 +1003,7 @@ impl Work {
                 leaf_index: 0,
                 ciphertext_hex: hex::encode(&r.kem[..]),
                 body_hex: hex::encode(r.body),
-                paid: None,
+                sealed_hex: None,
             });
             notes.push(note);
         }
@@ -1085,7 +1131,7 @@ impl Draft {
         }
         env.has_room(&w.batch)?;
         let deposits = entries.iter().map(|e| e.of.clone()).collect();
-        Ok(Draft { w, deposits, swaps: vec![], trades: vec![], held: BTreeSet::new(), items: vec![], results: vec![] })
+        Ok(Draft { w, deposits, swaps: vec![], named: BTreeSet::new(), trades: vec![], held: BTreeSet::new(), items: vec![], results: vec![] })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1146,8 +1192,16 @@ impl Draft {
         }
         match &item.action {
             MempoolAction::ShieldedSwap { .. } => {
-                let s = self.swap(env, &item.action)?;
-                self.swaps.push(s);
+                match self.swap(env, &item.action) {
+                    Ok(s) => self.swaps.push(s),
+                    // One that waited and is good no more leaves the window by this batch.
+                    Err(e) if self.waited(&item.action) => {
+                        self.results.push(Err(e));
+                        self.items.push(item);
+                        return Ok(());
+                    }
+                    Err(e) => return Err(e),
+                }
             }
             MempoolAction::FissionOrder { .. } => {
                 let t = self.trade(env, &item.action)?;
@@ -1161,6 +1215,18 @@ impl Draft {
                     return Err("the pool already trades in this batch: send it for the next".into());
                 }
                 let seed = item.seed_hex.as_deref().map(|s| decode_hex_exact("a seed", s)).transpose()?;
+                // An owner that spends its note otherwise takes back the intent of it.
+                if let MempoolAction::ShieldedExit { spend_wire_hex: x, .. } | MempoolAction::ShieldedRenew { spend_wire_hex: x, .. } = a {
+                    let nfs = Spend::from_bytes(&unhex("a spend", x)?).ok_or("not a spend")?.nullifiers;
+                    if let Some(at) = self.swaps.iter().position(|s| s.intent.spend.nullifiers.iter().any(|n| nfs.contains(n))) {
+                        let (w, told) = tried(env, &self.w, |env, w| w.act(env, a, seed), true)?;
+                        self.drop_swap(at, "its owner took the note back");
+                        self.w = w;
+                        self.results.push(Ok(told));
+                        self.items.push(item);
+                        return Ok(());
+                    }
+                }
                 let (w, told) = tried(env, &self.w, |env, w| w.act(env, a, seed), !matches!(a, MempoolAction::ShieldedFaucet { .. }))?;
                 self.w = w;
                 self.results.push(Ok(told));
@@ -1173,20 +1239,55 @@ impl Draft {
         Ok(())
     }
 
-    fn clear(&self, p: &PoolEnv, more: Option<Offer>) -> Result<Clearing, String> {
-        let offers: Vec<Offer> = self.swaps.iter().map(|s| s.intent.offer).chain(more).collect();
-        let pool = self.w.state.pool.as_ref().ok_or("no pool")?;
-        amm::clear(&p.shielded, &p.amm, pool, &offers, CLEARING_FEE).map_err(|low| match low.is_empty() {
-            true => "the pool does not serve this amount".into(),
-            false => "the pool's price does not meet the limit".into(),
-        })
+    /// The price at which the intents so far come out even with the pool. `None` when nobody's limit is met.
+    fn clear(&self, p: &PoolEnv) -> Option<Clearing> {
+        let offers: Vec<Offer> = self.swaps.iter().map(|s| s.intent.offer).collect();
+        amm::clear(&p.shielded, &p.amm, self.w.state.pool.as_ref()?, &offers, CLEARING_FEE)
     }
 
-    fn swap(&self, env: &Env, a: &MempoolAction) -> Result<Swap, String> {
+    /// Whether `a` is an intent of the window.
+    fn waited(&self, a: &MempoolAction) -> bool {
+        let MempoolAction::ShieldedSwap { spend_wire_hex, .. } = a else { return false };
+        let spend = unhex("a spend", spend_wire_hex).ok().and_then(|b| Spend::from_bytes(&b));
+        spend.is_some_and(|x| self.w.state.window.iter().any(|r| r.intent == x.made[0]))
+    }
+
+    /// Whether the intents so far would be filled now, any of them.
+    pub fn clears(&self, env: &Env) -> bool {
+        env.pool.as_ref().is_some_and(|p| self.clear(p).is_some())
+    }
+
+    /// Take the swap at `at` out of the batch and tell who waits for it `why`. Its note is not spent.
+    fn drop_swap(&mut self, at: usize, why: &str) {
+        let s = self.swaps.remove(at);
+        self.results[s.item] = Err(why.into());
+    }
+
+    /// Room for one more intent. Where there is none, the one whose limit is furthest from the pool's price goes: so nobody keeps others out by
+    /// offers that nobody will take.
+    fn make_room(&mut self, offer: &Offer) -> Result<(), String> {
+        if self.swaps.len() < amm::SLOTS {
+            return Ok(());
+        }
+        let pool = self.w.state.pool.as_ref().ok_or("no pool")?;
+        let far = |o: &Offer| {
+            let (gives, wants) = if o.sell { (pool.tokens, pool.lamports) } else { (pool.lamports, pool.tokens) };
+            // What it asks for all it gives, in parts of `2 ^ 32` of what the pool's price is.
+            (u128::from(o.least) * u128::from(gives) / u128::from(wants.max(1))).saturating_mul(1 << 32) / u128::from(o.amount.max(1))
+        };
+        let (at, most) = self.swaps.iter().enumerate().map(|(i, s)| (i, far(&s.intent.offer))).max_by_key(|x| x.1).ok_or("no intents")?;
+        if far(offer) >= most {
+            return Err("the window is full of intents nearer the price: your note is not spent".into());
+        }
+        self.drop_swap(at, "the window is full of intents nearer the price: your note is not spent");
+        Ok(())
+    }
+
+    fn swap(&mut self, env: &Env, a: &MempoolAction) -> Result<Swap, String> {
         let MempoolAction::ShieldedSwap { sell, amount, least, owner_hex, salt_in_hex, salt_out_hex, until, spend_wire_hex, payout, change } = a else {
             return Err("not a swap".into());
         };
-        let (p, notes) = env.pool.as_ref().zip(self.w.state.notes.as_ref()).ok_or("no shielded account")?;
+        let (p, notes) = env.pool.as_ref().zip(self.w.state.notes.clone()).ok_or("no shielded account")?;
         let offer = Offer {
             sell: *sell,
             amount: *amount,
@@ -1196,20 +1297,23 @@ impl Draft {
             salt_out: decode_hex_exact("salt_out_hex", salt_out_hex)?,
         };
         let spend = Spend::from_bytes(&unhex("a spend", spend_wire_hex)?).ok_or("not a spend")?;
-        if offer.amount >= LIMIT || offer.note(p.shielded.asset).commitment() != spend.made[0] {
+        // Whatever comes of it, the batch has named it.
+        self.named.insert(spend.made[0]);
+        if offer.amount >= LIMIT || offer.least >= LIMIT || offer.note(p.shielded.asset).commitment() != spend.made[0] {
             return Err("the spend makes another offer's note".into());
         }
         if self.w.slot() > *until {
             return Err("an offer past its last slot".into());
         }
-        if self.swaps.len() >= amm::SLOTS || self.swaps.first().is_some_and(|s| s.intent.until != *until) {
-            return Err("this batch clears offers of another last slot, or is full: send it for the next".into());
+        fresh(&self.w.state, &notes, &spend, 0, &swap_binding(&notes.scope(), &p.shielded.digest(), *until), env.profile())?;
+        // The same note again is its owner's change of mind, when it is good for longer. An older one that somebody sends again is not.
+        if let Some(at) = self.swaps.iter().position(|s| s.intent.spend.nullifiers.iter().any(|n| spend.nullifiers.contains(n))) {
+            if self.swaps[at].intent.until >= *until {
+                return Err("another intent of this note is in the batch: one that replaces it is good for longer".into());
+            }
+            self.drop_swap(at, "a later intent of the same note took its place");
         }
-        if self.swaps.iter().any(|s| s.intent.spend.nullifiers.iter().any(|n| spend.nullifiers.contains(n))) {
-            return Err("a note spent before".into());
-        }
-        fresh(&self.w.state, notes, &spend, 0, &swap_binding(&notes.scope(), &p.shielded.digest(), *until), env.profile())?;
-        self.clear(p, Some(offer))?;
+        self.make_room(&offer)?;
         Ok(Swap { item: self.items.len(), intent: Intent { offer, until: *until, spend }, payout: payout.clone(), change: change.clone() })
     }
 
@@ -1243,12 +1347,37 @@ impl Draft {
     /// Everybody's trades with the public pool, as one transaction in which the pool's account moves once: the shielded account with
     /// one order for the net of its owners' swaps, and each public order with its owner's leg.
     fn net(&mut self, env: &Env, prove: bool) -> Result<(), String> {
+        // Those that waited and are not in this batch stay in the window, if the batch does not trade.
+        let slot = self.w.slot();
+        self.w.state.window.retain(|r| r.until >= slot && !self.named.contains(&r.intent));
         if self.swaps.is_empty() && self.trades.is_empty() {
             return Ok(());
         }
         let (p, pool) = env.pool.as_ref().zip(self.w.state.pool).ok_or("no pool")?;
         let asset = p.shielded.asset;
-        let cleared = if self.swaps.is_empty() { None } else { Some(self.clear(p, None)?) };
+        // What came after an intent may have spent its note, or enough roots may have gone by.
+        let notes = self.w.state.notes.as_ref().ok_or("no shielded account")?;
+        let good = |s: &Swap| notes.anchors().contains(&s.intent.spend.anchor) && s.intent.spend.nullifiers.iter().all(|n| self.w.state.spent.iter().all(|x| x.0 != *n));
+        let bad: Vec<usize> = (0..self.swaps.len()).rev().filter(|i| !good(&self.swaps[*i])).collect();
+        bad.into_iter().for_each(|i| self.drop_swap(i, "the account no longer keeps the root of this intent: your note is not spent"));
+        let cleared = self.clear(p);
+        // The intents that wait and this batch does not name: a clearing without them says so.
+        let left_out = if cleared.is_some() { std::mem::take(&mut self.w.state.window).into_iter().map(|r| r.intent).collect() } else { vec![] };
+        for (i, s) in self.swaps.iter().enumerate() {
+            if cleared.as_ref().is_none_or(|c| c.paid_to(i).is_none()) {
+                self.w.state.window.push(Resting { intent: s.intent.spend.made[0], until: s.intent.until });
+                self.results[s.item] = Ok(json!({ "waits": true, "until": dec(s.intent.until) }));
+            }
+        }
+        if cleared.is_none() && self.trades.is_empty() {
+            return Ok(());
+        }
+        if let Some(c) = &cleared {
+            let passed = c.passed.iter().map(|i| self.swaps[*i].intent.spend.made[0]).collect();
+            self.w.state.cleared = Some(Cleared {
+                seq: self.w.state.seq, sell: c.ask.sell, amount: c.ask.amount, paid: c.paid, fee: c.fee, rate: c.rate, filled: c.fills.len(), passed, left_out,
+            });
+        }
         let asks: Vec<Ask> = cleared.iter().map(|c| c.ask).chain(self.trades.iter().map(|t| t.order.ask)).collect();
         let w = &mut self.w;
         let seed = |what: &[u8]| env.seed(what, &[&w.state.ledger.commitment(), &w.state.seq.to_le_bytes()]);
@@ -1269,14 +1398,15 @@ impl Draft {
             let (com, moved) = notes.swapped(&intents, c, w.slot())?;
             fee = c.fee;
             legs.push(leg(p.notes, com, moved[0], (asset, moved[1]), Auth::Claimed));
-            let payouts: Vec<Hash> = intents.iter().zip(&c.payouts).map(|(x, n)| x.offer.payout(asset, *n).commitment()).collect();
-            let made = payouts.iter().copied().chain(intents.iter().flat_map(|x| [x.spend.made[1], x.spend.made[2]])).collect::<Vec<_>>();
-            let nfs: Vec<Hash> = intents.iter().flat_map(|x| x.spend.nullifiers).collect();
+            let (made, nfs) = (notes.made_by(&intents, c), Shielded::spent_by(&intents, c));
             let mut records = Vec::new();
-            for ((s, cm), n) in self.swaps.iter().zip(&payouts).zip(&c.payouts) {
-                records.push(ShieldedRecordWire { commitment_hex: hex::encode(cm), paid: Some(*n), ..s.payout.clone() });
+            for (k, (f, cm)) in c.fills.iter().zip(&made).enumerate() {
+                let (s, left) = (&self.swaps[f.at], if k == 0 { c.left } else { 0 });
+                // Everybody reads the record. What was paid, and what came back, is for its owner.
+                let sealed = seal_paid(&s.intent.offer.salt_out, told_paid(f.paid, left));
+                records.push(ShieldedRecordWire { commitment_hex: hex::encode(cm), sealed_hex: Some(hex::encode(sealed)), ..s.payout.clone() });
                 records.extend(s.change.clone());
-                self.results[s.item] = Ok(json!({ "paid": dec(*n), "commitment": hex::encode(cm) }));
+                self.results[s.item] = Ok(json!({ "paid": dec(f.paid), "left": dec(left), "commitment": hex::encode(cm) }));
             }
             let after = if prove {
                 let st = notes.statement(w.batch.ledger(), &tx, &com, moved).ok_or("the shielded account")?;
@@ -1762,6 +1892,179 @@ mod tests {
         assert!(DeskState::from_bytes(&t.member, &other.to_bytes()).is_err());
     }
 
+    /// Somebody with shielded notes.
+    struct Trader {
+        sk: [u8; 32],
+        wallet: Wallet,
+        nonce: u8,
+    }
+
+    impl Trader {
+        fn new(i: u8) -> Self {
+            let sk = [0x20 + i; 32];
+            Trader { sk, wallet: Wallet::from_seed(&[0x60 + i; 32], &pool5_pk_prf(&sk)), nonce: 0 }
+        }
+
+        fn payee(&mut self) -> dsig_realcrypto::mlkem_diversified::Address {
+            self.nonce += 1;
+            self.wallet.address(&self.wallet.index(&[self.nonce; 8]))
+        }
+
+        /// Its unspent notes of `asset`.
+        fn notes(&self, t: &Two, asset: u64) -> Vec<amm::Owned> {
+            let (usd, notes) = (t.member.pool.as_ref().unwrap().shielded.asset, t.state.notes.as_ref().unwrap());
+            let mine = t.state.records.iter().flat_map(|r| {
+                let of = NoteRecord {
+                    kem: Box::new(decode_hex_exact("", &r.ciphertext_hex).unwrap()),
+                    body: decode_hex_exact("", &r.body_hex).unwrap(),
+                    cm: decode_hex_exact("", &r.commitment_hex).unwrap(),
+                };
+                match &r.sealed_hex {
+                    None => of.open(&self.wallet, &self.sk).into_iter().collect(),
+                    Some(s) => of.open_swap(&self.wallet, &self.sk, &decode_hex_exact("", s).unwrap(), [NATIVE, usd]).map_or(vec![], |(a, b)| [Some(a), b].into_iter().flatten().collect()),
+                }
+            });
+            mine.filter(|o: &amm::Owned| o.note.asset_id == amm::note_asset(asset) && t.state.spent.iter().all(|s| Some(s.0) != notes.nullifier(o))).collect()
+        }
+
+        /// Offer `amount` of its first note of what it gives, for at least `least`, until `until`: the action, and the intent.
+        fn offer(&mut self, t: &Two, sell: bool, amount: u64, least: u64, until: u64) -> (MempoolAction, Intent) {
+            let usd = t.member.pool.as_ref().unwrap().shielded.asset;
+            let (gives, wants) = if sell { (usd, NATIVE) } else { (NATIVE, usd) };
+            let owned = self.notes(t, gives)[0];
+            let (to, back, m) = (self.payee(), self.payee(), self.nonce);
+            let (blank, payout) = amm::pay_to(&to, wants, 0, &[m; 32]).unwrap();
+            let (change, kept) = amm::pay_to(&back, gives, owned.note.amount - amount, &[m ^ 0x80; 32]).unwrap();
+            let offer = Offer::to(&blank, sell, amount, least);
+            let made = panzk_zkvm::solana_squared::shielded_note::intent_notes(usd, &owned, &offer, (change.owner_root, change.salt)).unwrap();
+            let notes = t.state.notes.as_ref().unwrap();
+            let x = notes.intend_to(&owned, offer, (change.owner_root, change.salt), until, t.member.profile(), [m; 32]).unwrap();
+            assert_eq!(x.spend.made[1], made[1].commitment());
+            let action = MempoolAction::ShieldedSwap {
+                sell,
+                amount,
+                least,
+                owner_hex: hex::encode(offer.owner),
+                salt_in_hex: hex::encode(offer.salt_in),
+                salt_out_hex: hex::encode(offer.salt_out),
+                until,
+                spend_wire_hex: hex::encode(x.spend.to_bytes()),
+                payout: wired(&payout),
+                change: Some(wired(&kept)),
+            };
+            (action, x)
+        }
+
+        /// Take the note of `x` back: all of it becomes a new note.
+        fn renew(&mut self, t: &Two, owned: &amm::Owned) -> MempoolAction {
+            let (to, m) = (self.payee(), self.nonce);
+            let usd = t.member.pool.as_ref().unwrap().shielded.asset;
+            let asset = if owned.note.asset_id == amm::note_asset(NATIVE) { NATIVE } else { usd };
+            let (note, kept) = amm::pay_to(&to, asset, owned.note.amount, &[m; 32]).unwrap();
+            let notes = t.state.notes.as_ref().unwrap();
+            let made = notes.renew(owned, owned.note.amount, (note.owner_root, note.salt), (note.owner_root, [m; 24]), [0; 4], t.state.tip.slot + 1, t.member.profile(), [m; 32]);
+            let amm::Op::Renew { spend, .. } = made.unwrap().leg.op else { panic!("a renewal") };
+            MempoolAction::ShieldedRenew { spend_wire_hex: hex::encode(spend.to_bytes()), kept: Some(wired(&kept)), change: None }
+        }
+    }
+
+    fn wired(r: &NoteRecord) -> ShieldedRecordWire {
+        ShieldedRecordWire { commitment_hex: hex::encode(r.cm), leaf_index: 0, ciphertext_hex: hex::encode(&r.kem[..]), body_hex: hex::encode(r.body), sealed_hex: None }
+    }
+
+    /// Five who give SOL and three who give the token trade at one price, mostly with each other, and what is over is one order to the public pool.
+    /// A ninth asks for more than the price: it waits, no batch fills it after its last slot, and its note is its own all along.
+    #[test]
+    fn private_offers_cross_and_only_the_rest_meets_the_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+        let m = &made.manifest;
+        let env = |n: u8| Env::new(m, [n; 32], None, &dir.path().join(n.to_string())).unwrap();
+        let (mut sequencer, member) = (env(1), env(2));
+        sequencer.faucet = Some(load_ed25519_signing_key(made.keys_dir.join("faucet.key")).unwrap());
+        let state = DeskState::genesis(&member, m).unwrap();
+        let mut t = Two { sequencer, member, state };
+        let pool = t.member.pool.clone().unwrap();
+        let usd = pool.shielded.asset;
+        t.batch(&[(pool.faucet, 1 << 44), (address_of(&pool.pool), m.genesis_pool.as_ref().unwrap().pool_lamports)], vec![], &[]);
+        let mut who: Vec<Trader> = (0..9).map(Trader::new).collect();
+        let pays = who.iter_mut().map(|w| MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(w.payee().0) }).collect();
+        assert!(t.batch(&[], pays, &[]).results.iter().all(Result::is_ok));
+
+        // What a price of 9 tokens for 40 lamports makes of an amount, less 2 %.
+        let fair = |sell: bool, n: u64| if sell { n / 9 * 40 } else { n / 40 * 9 };
+        let gives: [(bool, u64); 8] =
+            [(false, SOL), (false, 1_500_000_000), (false, 500_000_000), (false, 1_200_000_000), (false, 800_000_000), (true, 300_000_000), (true, 400_000_000), (true, 200_000_000)];
+        let until = t.state.tip.slot + 2;
+        let mut offers: Vec<(MempoolAction, Intent)> = gives.iter().zip(&mut who).map(|(&(sell, n), w)| w.offer(&t, sell, n, fair(sell, n) / 100 * 98, until)).collect();
+        // This one wants a fifth more than the pool's price.
+        offers.push(who[8].offer(&t, false, SOL, fair(false, SOL) / 5 * 6, until));
+        let (waits, high) = (offers[8].0.clone(), offers[8].1.spend.made[0]);
+        let had = who[8].notes(&t, NATIVE);
+        let before = t.state.pool.unwrap();
+        let clock = std::time::Instant::now();
+        let a = t.batch(&[], offers.iter().map(|o| o.0.clone()).collect(), &[]);
+        println!("nine private offers made into a batch, proved, and made again by a member: {:?}", clock.elapsed());
+        assert!(a.results.iter().all(Result::is_ok), "{:?}", a.results);
+        assert_eq!(a.results[8].as_ref().unwrap()["waits"], json!(true));
+        let c = t.state.cleared.clone().unwrap();
+        assert_eq!((c.filled, &c.passed, &c.left_out, c.sell), (8, &vec![high], &vec![], false));
+        assert_eq!(t.state.window, [Resting { intent: high, until }]);
+        // 5 SOL and the worth of 4 SOL were offered. The pool sees the fifth that is over.
+        assert!((900_000_000..1_100_000_000).contains(&c.amount), "{c:?}");
+        let after = t.state.pool.unwrap();
+        assert_eq!((after.lamports + after.fees - before.lamports - before.fees, before.tokens - after.tokens), (c.amount, c.paid));
+        println!("the pool traded {} lamports of the {} that were offered, for {}; {} filled at {:?}", c.amount, 5 * SOL, c.paid, c.filled, c.rate);
+        // Everybody has a note of what the one price gives. Together they have more than if each had traded with the pool in turn.
+        let asks: Vec<Ask> = gives.iter().map(|&(sell, n)| Ask { sell, amount: n, least: 1 }).collect();
+        let in_turn = fission::replay(&pool.amm, &before, &asks).unwrap().1;
+        let (mut here, mut there) = (0, 0);
+        let worth = |sell: bool, n: u64| if sell { u128::from(n) } else { u128::from(n) * 40 / 9 };
+        for (((w, (sell, n)), r), turn) in who.iter().zip(gives).zip(&a.results).zip(in_turn) {
+            let paid: u64 = r.as_ref().unwrap()["paid"].as_str().unwrap().parse().unwrap();
+            let [x, y] = if sell { [c.rate[2], c.rate[3]] } else { [c.rate[1], c.rate[0]] };
+            assert_eq!(u128::from(paid), u128::from(n) * u128::from(x) / u128::from(y));
+            assert!(w.notes(&t, if sell { NATIVE } else { usd }).iter().any(|o| o.note.amount == paid), "its owner finds the payout");
+            (here, there) = (here + worth(sell, paid), there + worth(sell, turn));
+        }
+        println!("all eight are paid the worth of {here} lamports; one after another, by the pool alone, {there}");
+        assert!(here > there);
+        // Nothing is made: the account has what all the unspent notes are worth, and what rounding left.
+        let holds = |t: &Two, asset| net(&t.state.ledger.get(&pool.notes).unwrap().as_vk().unwrap().port, asset);
+        for asset in [NATIVE, usd] {
+            let live: i128 = who.iter().flat_map(|w| w.notes(&t, asset)).map(|o| i128::from(o.note.amount)).sum();
+            assert!((0..=4096).contains(&(holds(&t, asset) - live)), "{asset}: {live}");
+        }
+        assert_eq!(who[8].notes(&t, NATIVE).iter().map(|o| o.note).collect::<Vec<_>>(), had.iter().map(|o| o.note).collect::<Vec<_>>(), "its note is as it was");
+
+        // It is offered again and waits; past its last slot it is out of the window, and the same note is good for another offer at once.
+        let again = t.batch(&[], vec![waits.clone()], &[]);
+        assert!(again.results[0].as_ref().unwrap()["waits"] == json!(true) && t.state.window.len() == 1);
+        let late = t.batch(&[], vec![waits.clone()], &[]);
+        assert!(late.results[0].as_ref().unwrap_err().contains("past its last slot") && t.state.window.is_empty());
+        let until = t.state.tip.slot + 9;
+        let (reached, x) = who[8].offer(&t, false, SOL, fair(false, SOL) / 100 * 98, until);
+        assert_eq!(x.spend.nullifiers[0], offers[8].1.spend.nullifiers[0]);
+
+        // An owner takes a waiting offer back, whatever the batch would do with it. After that the offer is good for nothing.
+        let (far, y) = who[0].offer(&t, false, SOL / 2, fair(false, SOL), until);
+        let a = t.batch(&[], vec![reached, far.clone()], &[]);
+        assert_eq!(a.results.iter().map(|r| r.as_ref().unwrap()["waits"] == json!(true)).collect::<Vec<_>>(), [false, true]);
+        let note = *who[0].notes(&t, NATIVE).iter().find(|o| t.state.notes.as_ref().unwrap().nullifier(o) == Some(y.spend.nullifiers[0])).unwrap();
+        let back = who[0].renew(&t, &note);
+        let a = t.batch(&[], vec![far.clone(), back, far.clone()], &[]);
+        assert_eq!(a.results.iter().map(Result::is_ok).collect::<Vec<_>>(), [false, true, false]);
+        assert!(a.results[0].as_ref().unwrap_err().contains("took the note back") && a.results[2].as_ref().unwrap_err().contains("spent before"));
+        assert!(t.state.window.is_empty() && who[0].notes(&t, NATIVE).iter().any(|o| o.note.amount == note.note.amount && o.note != note.note));
+
+        // A batch that clears without an offer that waits says so.
+        let (far, y) = who[1].offer(&t, false, SOL / 2, fair(false, SOL), until);
+        t.batch(&[], vec![far], &[]);
+        let (near, _) = who[2].offer(&t, false, SOL / 2, 1, until);
+        t.batch(&[], vec![near], &[]);
+        assert_eq!(t.state.cleared.as_ref().unwrap().left_out, [y.spend.made[0]]);
+    }
+
     #[test]
     fn a_member_makes_the_sequencers_header_without_its_proofs() {
         let dir = tempfile::tempdir().unwrap();
@@ -1807,7 +2110,7 @@ mod tests {
         let (slot, notes) = (t.state.ledger.slot + 1, t.state.notes.clone().unwrap());
         let offer = Offer { sell: false, amount: SOL, least: 1, owner: address.owner_root(), salt_in: [1; 24], salt_out: [2; 24] };
         let x = notes.intend(&owned[0].1, offer, [3; 24], slot + 5, t.member.profile(), [4; 32]).unwrap();
-        let record = |cm: &Hash| ShieldedRecordWire { commitment_hex: hex::encode(cm), leaf_index: 0, ciphertext_hex: String::new(), body_hex: String::new(), paid: None };
+        let record = |cm: &Hash| ShieldedRecordWire { commitment_hex: hex::encode(cm), leaf_index: 0, ciphertext_hex: String::new(), body_hex: String::new(), sealed_hex: None };
         let swap = |x: &Intent| MempoolAction::ShieldedSwap {
             sell: x.offer.sell,
             amount: x.offer.amount,
@@ -1849,7 +2152,9 @@ mod tests {
         assert_eq!(net(&v.port, NATIVE), i128::from(98 * SOL - 500 - fee));
         assert!(net(&v.port, usd) > 0 && t.state.pool.unwrap() != first.after.pool.unwrap());
         let told: u64 = a.results[0].as_ref().unwrap()["paid"].as_str().unwrap().parse().unwrap();
-        assert!(t.state.records.iter().any(|r| r.paid == Some(told)) && told > 0);
+        // The record says what was paid to the note's owner alone.
+        let sealed: [u8; 16] = decode_hex_exact("", t.state.records.iter().find_map(|r| r.sealed_hex.as_deref()).unwrap()).unwrap();
+        assert!(told > 0 && seal_paid(&offer.salt_out, told_paid(told, 0)) == sealed);
         // The notes are the ledger's.
         assert_eq!(t.commitment(&pool.notes), wide(&t.state.notes.as_ref().unwrap().commitment()));
 

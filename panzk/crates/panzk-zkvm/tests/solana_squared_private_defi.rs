@@ -86,7 +86,7 @@ fn settle() -> Settled {
     let mut w = World::default();
     w.add_step(of);
     let inst = of.instance();
-    let key = ShieldedKey { asset: USD, pool: solana_key(&POOL), slack: [1 << 12; 2], floor: 1_000, epoch_slots: EPOCH };
+    let key = ShieldedKey { asset: USD, pool: solana_key(&POOL), slack: [1 << 12; 2], floor: 100_000, epoch_slots: EPOCH };
     let mut notes = Shielded::new(key, inst, key_of(&NOTES), 0);
     let account = |vk: Root, commitment: Root, tokens: u64| {
         let port = vec![(NATIVE, 0), (USD, tokens as i128)];
@@ -200,7 +200,7 @@ fn settle() -> Settled {
 
     // 3. A seller spends what it was paid, to an address above.
     let i = 6;
-    let paid = Owned { note: offers[i].payout(USD, clearing.payouts[i]), key: sks[i], guard: wallets[i].guardian_root(&payee(i)) };
+    let paid = Owned { note: offers[i].payout(USD, clearing.paid_to(i).unwrap()), key: sks[i], guard: wallets[i].guardian_root(&payee(i)) };
     let (to, n, salt) = (key_of(&ABOVE), 100_000, [3, 0, 0, 0]);
     let m = notes.exit(&paid, to, n, FEE, salt, [99; 24], b.ledger().slot, E80, [11; 32]).unwrap();
     let t = Transaction { salt, legs: vec![claimed(key_of(&NOTES), m.after.commitment(), m.moved)], exits: vec![Crossing::value(to, n)], fee: FEE, writes: vec![] };
@@ -287,7 +287,9 @@ fn many_owners_swap_shielded_notes_with_a_public_pool_by_one_order() {
     let asks: Vec<Ask> = s.offers.iter().map(|o| Ask { sell: o.sell, amount: o.amount, least: 1 }).collect();
     let (open, in_turn) = fission::replay(&pool_key(), &START, &asks).unwrap();
     let (netted, _) = fission::replay(&pool_key(), &START, &[s.clearing.ask]).unwrap();
-    for ((o, paid), in_turn) in s.offers.iter().zip(&s.clearing.payouts).zip(in_turn) {
+    assert!(s.clearing.passed.is_empty() && s.clearing.left == 0);
+    let paid: Vec<u64> = (0..8).map(|i| s.clearing.paid_to(i).unwrap()).collect();
+    for ((o, paid), in_turn) in s.offers.iter().zip(&paid).zip(in_turn) {
         println!("{:>9} {} paid {paid:>9}; in the open, in turn {in_turn:>9}", o.amount, if o.sell { "tokens  " } else { "lamports" });
         assert!(*paid >= o.least);
     }
@@ -296,21 +298,27 @@ fn many_owners_swap_shielded_notes_with_a_public_pool_by_one_order() {
     // The port has the notes and what rounding left.
     let v = s.after.get(&key_of(&NOTES)).unwrap().as_vk().unwrap();
     assert_eq!(v.commitment, step::wide(&s.notes.commitment()));
-    let (paid_l, paid_t) = s.offers.iter().zip(&s.clearing.payouts).fold((0, 0), |(l, t), (o, p)| if o.sell { (l + p, t) } else { (l, t + p) });
+    let (paid_l, paid_t) = s.offers.iter().zip(&paid).fold((0, 0), |(l, t), (o, p)| if o.sell { (l + p, t) } else { (l, t + p) });
     let live = [1_000_000 + paid_l - 100_000 - FEE - 400_000 - FEE, paid_t];
     assert_eq!(v.port, vec![(NATIVE, (live[0] + s.clearing.rest[0]) as i128), (USD, (live[1] + s.clearing.rest[1]) as i128)]);
 
     // Other payouts, pool prices, fees or terms than the proofs have.
     s.refused("the clearing", |x| x.payouts.swap(0, 1));
-    s.refused("the clearing", |x| x.payouts[2] = s.offers[2].payout(USD, s.clearing.payouts[2] - 1).commitment());
-    s.refused("the clearing", |x| x.payouts[2] = s.offers[2].payout(USD, s.clearing.payouts[2] + 1).commitment());
+    s.refused("the clearing", |x| x.payouts[2] = s.offers[2].payout(USD, paid[2] - 1).commitment());
+    s.refused("the clearing", |x| x.payouts[2] = s.offers[2].payout(USD, paid[2] + 1).commitment());
     s.refused("the clearing", |x| x.paid -= 1);
     s.refused("the clearing", |x| x.fee += 1);
-    s.refused("a spend", |x| x.until += 1);
+    s.refused("a spend", |x| x.until[3] += 1);
+    // Another rate that the account's trade allows, and one it does not.
+    s.refused("the clearing", |x| x.rate[1] -= 1);
+    s.refused("not the account's own trade's", |x| x.rate[1] = x.rate[1] / 100 * 99);
+    // The note that comes back, and an intent that nobody proved to be out of reach.
+    s.refused("the clearing", |x| x.back[0] ^= 1);
+    s.refused("the clearing", |x| x.passed.push(x.intents[3].made[0]));
     s.refused("a spend", |x| x.intents[3].nullifiers[0][0] ^= 1);
     s.refused("a spend", |x| x.intents[3].made[1][0] ^= 1);
     s.refused("a root the account does not keep", |x| x.intents[3].anchor[0] ^= 1);
-    s.refused("a payout for each", |x| x.payouts.truncate(7));
+    s.refused("a payout and a last slot for each", |x| x.payouts.truncate(7));
     // One note in two intents, and a net order the pool's proof does not have.
     s.refused("the clearing", |x| x.intents[4] = x.intents[3].clone());
     s.refused("the orders of a pool's proof", |x| x.ask.least -= 1);
@@ -327,23 +335,109 @@ fn many_owners_swap_shielded_notes_with_a_public_pool_by_one_order() {
     s.refused_leg(s.late, "not the shielded account's state", |p| p.before.anchors[0][0] ^= 1);
 }
 
-/// The limits an owner sets decide whether it takes part.
+/// The limits an owner sets decide whether it takes part, and the batch goes on without those it does not reach.
 #[test]
-fn a_batch_pays_every_limit_or_names_who_it_cannot_pay() {
-    let key = ShieldedKey { asset: USD, pool: solana_key(&POOL), slack: [1 << 20; 2], floor: 1_000, epoch_slots: EPOCH };
+fn a_batch_fills_whom_its_price_reaches() {
+    let key = ShieldedKey { asset: USD, pool: solana_key(&POOL), slack: [1 << 12; 2], floor: 100_000, epoch_slots: EPOCH };
     let offer = |sell, amount, least| Offer { sell, amount, least, owner: [1; 32], salt_in: [2; 24], salt_out: [3; 24] };
     let clear = |l: &[Offer]| amm::clear(&key, &pool_key(), &START, l, FEE);
-    // 90 tokens for 40 lamports, less the fee.
-    assert_eq!(clear(&[offer(false, 1_000_000, 1), offer(false, 1_000_000, 5_000_000)]), Err(vec![1]));
-    let c = clear(&[offer(false, 1_000_000, 2_000_000), offer(true, 1_000_000, 1)]).unwrap();
+    // The wallet has no circuit: it names the account's key by the digests it was built with.
+    assert_eq!(key.digest(), key.digest_of(panzk_zkvm::solana_squared::shielded_note::CIRCUITS.each_ref()));
+    // 90 tokens for 40 lamports, less the fee. The second asks for more than twice that.
+    let c = clear(&[offer(false, 1_000_000, 1), offer(false, 1_000_000, 5_000_000)]).unwrap();
+    assert_eq!((c.passed.clone(), c.fills.len(), c.left), (vec![1], 1, 0), "{c:?}");
     // Most of the tokens the buyer gets are the seller's.
-    assert!(!c.ask.sell && c.ask.amount < 600_000 && c.payouts[0] > 1_000_000 + c.paid / 2, "{c:?}");
+    let c = clear(&[offer(false, 1_000_000, 2_000_000), offer(true, 1_000_000, 1)]).unwrap();
+    assert!(!c.ask.sell && c.ask.amount < 600_000 && c.paid_to(0).unwrap() > 1_000_000 + c.paid / 2, "{c:?}");
     let c = clear(&[offer(false, 100_000, 1), offer(true, 3_000_000, 1)]).unwrap();
     assert!(c.ask.sell && c.ask.amount < 3_000_000, "{c:?}");
-    // Two sides that nearly meet leave an order too small to have a price.
-    assert_eq!(clear(&[offer(false, 1_000_000, 1), offer(true, 2_250_000, 1)]), Err(vec![]));
-    // An empty batch, and one the pool cannot serve.
-    assert_eq!(clear(&[]), Err(vec![]));
+    // Two sides that nearly meet trade with each other, inside the pool's spread, beside the least order: each is paid better than by the pool.
+    let deep = Pool { lamports: 400_000_000_000, tokens: 90_000_000_000, fees: 0, withheld: 0 };
+    let alone = |sell, amount| fission::replay(&pool_key(), &deep, &[Ask { sell, amount, least: 1 }]).unwrap().1[0];
+    let meet = [offer(false, 1_000_000_000, 1), offer(true, 225_000_000, 1)];
+    let c = amm::clear(&ShieldedKey { floor: 200_000, ..key }, &pool_key(), &deep, &meet, FEE).unwrap();
+    assert!(c.passed.is_empty() && c.left == 0 && c.ask.amount <= 1_000_000, "{c:?}");
+    assert!(c.paid_to(0).unwrap() > alone(false, 1_000_000_000) && c.paid_to(1).unwrap() > alone(true, 225_000_000), "{c:?}");
+    // One that is large enough to move the price to its own limit is filled up to there.
+    let c = clear(&[offer(false, 10_000_000, 20_000_000)]).unwrap();
+    assert!(c.left > 0 && c.fills[0].take + c.left == 10_000_000, "{c:?}");
+    assert!(c.fills[0].paid >= 2 * c.fills[0].take && c.fills[0].paid < 2 * c.fills[0].take + 1_000, "{c:?}");
+    // Nobody the price reaches, nobody at all, and more than the pool can serve.
+    assert_eq!(clear(&[offer(false, 1_000_000, 5_000_000)]), None);
+    assert_eq!(clear(&[]), None);
+    assert_eq!(clear(&[offer(false, 100, 1)]), None);
+}
+
+/// Whatever is offered, a clearing is what the circuit asks (Lean `ClearOk`) and what follows of it: at the rate it says who is filled and who
+/// is not, no two that are left would trade, and nothing is made. And there nearly always is one when somebody's limit is met.
+#[test]
+fn a_clearing_leaves_no_trade_undone() {
+    let near = u128::from(panzk_zkvm::solana_squared::shielded_note::NEAR);
+    let (mut seed, mut cleared, mut partly, mut inside, mut none) = (7u64, 0, 0, 0, 0);
+    let mut next = |below: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % below
+    };
+    let key = ShieldedKey { asset: USD, pool: solana_key(&POOL), slack: [1 << 12; 2], floor: 200_000, epoch_slots: EPOCH };
+    let pool = Pool { lamports: 400_000_000_000, tokens: 90_000_000_000, fees: 0, withheld: 0 };
+    for round in 0..300 {
+        let n = 1 + next(16);
+        let offers: Vec<Offer> = (0..n)
+            .map(|_| {
+                let sell = next(2) == 1;
+                let lamports = 10_000_000 + next(if round % 3 == 0 { 40_000_000_000 } else { 2_000_000_000 });
+                // Limits from 4 % worse than the pool's price to 4 % better.
+                let limit = 960 + next(if round % 2 == 0 { 40 } else { 80 });
+                let tokens = lamports / 40 * 9;
+                let (amount, fair) = if sell { (tokens, lamports) } else { (lamports, tokens) };
+                Offer { sell, amount, least: fair / 1_000 * limit, owner: [1; 32], salt_in: [2; 24], salt_out: [3; 24] }
+            })
+            .collect();
+        let Some(c) = amm::clear(&key, &pool_key(), &pool, &offers, FEE) else {
+            // Nobody asks less than the pool pays for a small order, or the two would meet.
+            let price = |sell, amount: u64| fission::replay(&pool_key(), &pool, &[Ask { sell, amount, least: 1 }]).unwrap().1[0];
+            let small = |o: &Offer| u128::from(price(o.sell, 10_000_000)) * u128::from(o.amount) / 10_000_000 > u128::from(o.least) * 1_002 / 1_000 + near;
+            none += offers.iter().any(|o| small(o)) as u32;
+            continue;
+        };
+        cleared += 1;
+        partly += (c.left != 0) as u32;
+        inside += (c.rate[0] * 1 != c.rate[2] || c.rate[1] != c.rate[3]) as u32;
+        let worth = |o: &Offer, n: u64| u128::from(o.pays(&c.rate, n).unwrap());
+        let mut rest = [0i128; 2];
+        let mut left: Vec<&Offer> = c.passed.iter().map(|i| &offers[*i]).collect();
+        for (k, f) in c.fills.iter().enumerate() {
+            let o = &offers[f.at];
+            assert_eq!(u128::from(f.paid), worth(o, f.take));
+            assert!(worth(o, o.amount) >= u128::from(o.least), "a limit");
+            assert!(k == 0 || f.take == o.amount, "all of it, past the first");
+            rest[o.sell as usize] += i128::from(f.take);
+            rest[!o.sell as usize] -= i128::from(f.paid);
+            if f.take < o.amount {
+                assert_eq!(c.left, o.amount - f.take);
+                left.push(o);
+            }
+        }
+        for o in &left {
+            assert!(worth(o, o.amount) <= u128::from(o.least) + near, "passed over: {o:?} {c:?}");
+        }
+        for (a, b) in left.iter().flat_map(|a| left.iter().map(move |b| (a, b))).filter(|(a, b)| !a.sell && b.sell) {
+            let [p, q, r, s] = c.rate.map(u128::from);
+            // To a part in 2^30: the products are of six words.
+            let ratio = (a.amount as f64 * b.amount as f64) / ((u128::from(a.least) + near + 1) as f64 * (u128::from(b.least) + near + 1) as f64);
+            assert!(ratio < (p * s) as f64 / (q * r) as f64 * (1.0 + 1e-9), "two that would trade: {a:?} {b:?}");
+        }
+        let (into, out) = if c.ask.sell { (1, 0) } else { (0, 1) };
+        rest[into] -= i128::from(c.ask.amount);
+        rest[out] += i128::from(c.paid);
+        rest[0] -= i128::from(FEE);
+        assert_eq!(rest, c.rest.map(i128::from));
+        assert!(rest.iter().all(|r| (0..=4096).contains(r)));
+    }
+    println!("{cleared} batches cleared, {partly} with one in part, {inside} inside the spread; {none} that should have");
+    assert!(cleared > 200 && partly > 20 && none <= 3, "{cleared} {partly} {none}");
 }
 
 // --- A private child ledger ---
@@ -427,7 +521,7 @@ fn nested() -> Nested {
     let l3 = Ledger::genesis(genesis, &[]).unwrap();
 
     // The parent: the pool, the shielded notes, the child, and somebody who pays into the child.
-    let key = ShieldedKey { asset: USD, pool: solana_key(&POOL), slack: [1 << 12; 2], floor: 1_000, epoch_slots: EPOCH };
+    let key = ShieldedKey { asset: USD, pool: solana_key(&POOL), slack: [1 << 12; 2], floor: 100_000, epoch_slots: EPOCH };
     let mut notes = Shielded::new(key, inst, key_of(&NOTES), 0);
     let account = |vk: Root, commitment: Root, tokens: u64| {
         let port = vec![(NATIVE, 0), (USD, tokens as i128)];

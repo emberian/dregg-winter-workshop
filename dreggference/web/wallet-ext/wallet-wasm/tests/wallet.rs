@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use solana2_wallet::engine::operator::{Certificate, Step};
 use solana2_wallet::json::hex;
 use solana2_wallet::light::{Package, verify};
-use solana2_wallet::engine::shielded_note::{CIRCUITS, Job, Offer, note_asset, scope, swap_binding};
+use solana2_wallet::engine::shielded_note::{CIRCUITS, Job, Offer, back_salt, note_asset, renew_binding, scope, seal_paid, swap_binding, told_paid};
 use solana2_wallet::engine::step::short;
 use solana2_wallet::{call, lock, open, take_job};
 
@@ -619,20 +619,54 @@ fn a_shielded_swap_is_shown_and_then_left_for_the_prover() {
         assert!(!told.contains(&hex(secret)));
     }
 
-    // When the batch pays 450, the wallet finds the payout and the change by scanning, and the note that was spent is spent.
+    // When a batch takes 2 SOL of it for 450, the wallet finds the payout, what came back, and the change by scanning, and the note that was spent is
+    // spent. Nobody else reads the amounts.
+    assert_eq!(offer.salt_in, back_salt(&offer.salt_out));
     let mut after = of.clone();
-    let paid = offer.payout(7, 450).commitment();
+    let (paid, back) = (offer.payout(7, 450).commitment(), offer.back(7, 500_000_000).commitment());
     let mut payout = s["payout"].clone();
     payout["commitment"] = json!(hex(&paid));
-    payout["paid"] = json!("450");
-    for (list, more) in [("leaves", vec![json!(hex(&paid)), s["change"]["commitment"].clone()]), ("records", vec![payout, s["change"].clone()]), ("spent", vec![s["nullifier"].clone()])] {
+    payout["sealed"] = json!(hex(&seal_paid(&offer.salt_out, told_paid(450, 500_000_000))));
+    let leaves = vec![json!(hex(&paid)), json!(hex(&back)), s["change"]["commitment"].clone()];
+    for (list, more) in [("leaves", leaves), ("records", vec![payout, s["change"].clone()]), ("spent", vec![s["nullifier"].clone()])] {
         after[list].as_array_mut().unwrap().extend(more);
     }
     let held = ask1("holdings", json!({ "of": after, "pins": pins() })).unwrap();
     let held: Vec<_> = held.as_array().unwrap().iter().map(|h| (h["amount"].as_str().unwrap(), h["spent"].as_bool().unwrap())).collect();
-    assert_eq!(held, [("5000000000", false), ("3000000000", true), ("900", false), ("2000000000", false), ("450", false), ("500000000", false)]);
+    assert_eq!(
+        held,
+        [("5000000000", false), ("3000000000", true), ("900", false), ("2000000000", false), ("450", false), ("500000000", false), ("500000000", false)]
+    );
     // The next one takes another note.
     assert!(text_of(&review(&swap(&after))).contains("a note of 5 SOL"));
+}
+
+/// An offer that waits is taken back by its note's nullifier, and the next offer takes another note.
+#[test]
+fn an_offer_is_taken_back_by_its_owner_alone() {
+    me();
+    let of = shielded();
+    let offered = sign(&swap(&of), &review(&swap(&of))["shown"]).unwrap();
+    drop(take_job());
+    let mut next = swap(&of);
+    next["shieldedSwap"]["avoid"] = json!([offered["nullifier"]]);
+    assert!(text_of(&review(&next)).contains("a note of 5 SOL"));
+    let renew = json!({ "shieldedRenew": { "of": of, "nullifier": offered["nullifier"] } });
+    let r = review(&renew);
+    assert_eq!(r["refused"], Value::Null, "{r}");
+    assert!(text_of(&r).contains("Takes back: 3 SOL") && text_of(&r).contains("no batch can fill it"));
+    let s = sign(&renew, &r["shown"]).unwrap();
+    let job = Job::from_bytes(&take_job().expect("a job")).unwrap();
+    let x = &job.spending;
+    assert_eq!((x.binding, x.out, x.owned.note.amount), (renew_binding(&x.scope), 0, 3_000_000_000));
+    assert_eq!(x.made.map(|n| n.amount), [3_000_000_000, 0, 0]);
+    assert_eq!(s["change"]["commitment"], json!(hex(&x.made[0].commitment())));
+    // Once the note is spent there is nothing to take back, and nobody else has it.
+    let mut spent = renew.clone();
+    spent["shieldedRenew"]["of"]["spent"] = json!([offered["nullifier"]]);
+    assert!(review(&spent)["refused"].as_str().unwrap().contains("filled, or taken back before"));
+    open(&mut [8; 32]);
+    assert!(review(&renew)["refused"].as_str().unwrap().contains("no unspent note"));
 }
 
 #[test]

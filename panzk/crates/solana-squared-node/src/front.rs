@@ -109,7 +109,7 @@ fn acts(path: &str, body: &[u8]) -> Result<(), &'static str> {
         kind: String,
     }
     match path {
-        "/faucet" | "/swap" | "/exit" => Ok(()),
+        "/faucet" | "/swap" | "/renew" | "/exit" => Ok(()),
         "/submit" => match serde_json::from_slice::<Kind>(body) {
             Ok(k) if KINDS.contains(&k.kind.as_str()) => Ok(()),
             _ => Err("not an action that this network takes from outside"),
@@ -376,7 +376,7 @@ impl Front {
                 Ok(()) => self.look(path).await,
                 Err(r) => r,
             },
-            Method::POST if matches!(path, "/submit" | "/swap" | "/exit" | "/faucet" | "/quote") => {
+            Method::POST if matches!(path, "/submit" | "/swap" | "/renew" | "/exit" | "/faucet" | "/quote") => {
                 let body = match tokio::time::timeout(PATIENCE, Limited::new(req.into_body(), MOST).collect()).await {
                     Ok(Ok(b)) => b.to_bytes(),
                     Ok(Err(_)) => return refuse(StatusCode::PAYLOAD_TOO_LARGE, "a body that broke off, or is too large"),

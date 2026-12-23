@@ -259,7 +259,7 @@ try {
   assert.equal((await ask("/state")).batches, batches, "no batch was made of a proof with a changed byte");
   sent = undefined;
   await act("Swap a shielded note", "Swap", /Proved on this device/, ["Swap a shielded note", "Approve"]);
-  assert.match(await wallet.locator(".activity").innerText(), /Shielded swap not done/);
+  assert.match(await wallet.locator(".activity").innerText(), /Private swap not done/);
   step("a changed state, a changed account and a changed proof are refused, and the wallet goes on");
   await shot("end");
   // The browser itself writes down each refusal of the node.

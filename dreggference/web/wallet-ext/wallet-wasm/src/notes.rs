@@ -24,8 +24,8 @@ record! {
         pub leaf_index: Num,
         pub ciphertext: Bytes,
         pub body: Hex<40>,
-        /// Of a swap's payout, what the public rate paid it.
-        pub paid: Option<Num>,
+        /// Of a swap's payout, what it was paid and what came back of the offer, sealed to its owner.
+        pub sealed: Option<Hex<16>>,
     }
 }
 
@@ -63,7 +63,7 @@ record! {
 
 impl From<NoteRecord> for Record {
     fn from(r: NoteRecord) -> Self {
-        Record { commitment: Hex(r.cm), leaf_index: Num(0), ciphertext: Bytes(r.kem.to_vec()), body: Hex(r.body), paid: None }
+        Record { commitment: Hex(r.cm), leaf_index: Num(0), ciphertext: Bytes(r.kem.to_vec()), body: Hex(r.body), sealed: None }
     }
 }
 
@@ -93,8 +93,23 @@ impl NoteKeys {
 
     /// The note of `r` with what spends it, when it is this wallet's.
     pub fn own(&self, r: &Record) -> Option<Owned> {
+        Self::read(r)?.open(&self.view, &self.spend)
+    }
+
+    /// The notes of `r` that are this wallet's, in an account of lamports and `asset`: of a swap's payout also what came back of the offer.
+    pub fn own_all(&self, r: &Record, asset: u64) -> Vec<Owned> {
+        match &r.sealed {
+            None => self.own(r).into_iter().collect(),
+            Some(s) => {
+                let both = Self::read(r).and_then(|x| x.open_swap(&self.view, &self.spend, &s.0, [0, asset]));
+                both.into_iter().flat_map(|(paid, back)| [Some(paid), back]).flatten().collect()
+            }
+        }
+    }
+
+    fn read(r: &Record) -> Option<NoteRecord> {
         let kem = <&[u8; CT_BYTES]>::try_from(&r.ciphertext.0[..]).ok()?;
-        NoteRecord { kem: Box::new(*kem), body: r.body.0, cm: r.commitment.0 }.open(&self.view, &self.spend, r.paid.map(|n| n.0))
+        Some(NoteRecord { kem: Box::new(*kem), body: r.body.0, cm: r.commitment.0 })
     }
 
     pub fn nullifier(&self, commitment: &[u8; 32], at: u64, scope: &[u8; 32]) -> [u8; 32] {

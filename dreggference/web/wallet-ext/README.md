@@ -16,7 +16,7 @@ amount of the spent note is in them; a site that the user lets see the wallet's 
 ## With a node
 
 The toolbar's page takes the URL of a node that serves wallets (`/network`, `/state`, `/swap`, …). It shows what it would pin before it pins it. Then
-it works the network from its own windows: test notes, shielded swaps and exits, an account in the open with deposits, orders and
+it works the network from its own windows: test notes, shielded swaps (an offer that the price does not reach waits, and is taken back by `/renew`) and exits, an account in the open with deposits, orders and
 withdrawals, claims on Solana, and where an account that crosses is. Each of these is read and approved as a site's request is.
 
 A node is not believed. The module checks the last header by the pinned committee and a sample of its data, opens accounts under that

@@ -153,6 +153,27 @@ try {
     assert(BigInt(after.pool.lamports) > BigInt(before.pool.lamports) && after.of.spent.length > before.of.spent.length, "the node's pool traded, and a nullifier is spent");
     step(`${u.who}: a private swap, proved in the browser and certified in ${((Date.now() - t) / 1000).toFixed(1)} s`);
   }
+  /** Offer `give` SOL for more than the pool pays: it waits, its note stays, and its owner takes it back. */
+  async function waits(u, give, want) {
+    await u.choose("Private swap");
+    await u.page.getByLabel("Give").fill(give);
+    await u.page.getByLabel("Or take at least (optional)").fill(want);
+    const before = await ask("/state");
+    await u.press("Swap");
+    await shows(u, "Swap a shielded note", "Approve", /If the price does not reach the limit/);
+    await u.said("Swap", /nothing is spent\. The offer waits for it/);
+    const there = await ask("/state");
+    assert(there.window.length === before.window.length + 1 && there.of.spent.length === before.of.spent.length, "the offer is in the window, and no nullifier is spent");
+    const offers = u.panel("Waiting offers");
+    await offers.getByText(`${give} SOL for at least`).waitFor();
+    await u.shot("waiting-offer");
+    await offers.getByRole("button", { name: "Take back" }).click();
+    await shows(u, "Take back an offer", "Approve", /no batch can fill it after this/);
+    await until("the offer to go", async () => await offers.count() === 0);
+    assert.equal((await ask("/state")).window.length, before.window.length);
+    await u.page.getByLabel("Or take at least (optional)").fill("");
+    step(`${u.who}: an offer above the price waited, and was taken back`);
+  }
   async function receives(u) {
     await u.choose("Receive");
     await u.press("Get test notes");
@@ -169,6 +190,8 @@ try {
   async function works() {
     await receives(ana); await swaps(ana, "2", undefined, true);
     assert(!(await ana.notes("3 SOL")).includes("5 SOL"), "the note that was given is spent, and its change is here");
+    await ana.panel("Last private batch").getByText("Traded with the pool").waitFor();
+    await waits(ana, "1", "900");
     await rpc("requestAirdrop", me, 10_000_000_000);
     const other = "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu";
     await rpc("requestAirdrop", other, 1_000_000_000);

@@ -12,7 +12,7 @@
 //!
 //! **Provers outside.** `GET /v1/prover/lease` and `POST /v1/prover/submit`, signed by a key that the sequencer's `prover_keys` has ([`crate::prove`]).
 //!
-//! **Wallets.** `/network`, `/state`, `/next`, `/quote`, `/faucet`, `/swap` and `/exit` take and give the JSON of the Solana² Cipherclerk and the
+//! **Wallets.** `/network`, `/state`, `/next`, `/quote`, `/faucet`, `/swap`, `/renew` and `/exit` take and give the JSON of the Solana² Cipherclerk and the
 //! web desk: bytes in hex, 64-bit numbers in decimal strings, `{"ok": …}` or `{"error": "…"}`. A light client passes what
 //! changes the ledger on to the sequencer and answers the rest itself.
 //!
@@ -424,12 +424,12 @@ struct WalletRecord {
     ciphertext: String,
     body: String,
     #[serde(default)]
-    paid: Option<Num>,
+    sealed: Option<String>,
 }
 
 impl From<WalletRecord> for ShieldedRecordWire {
     fn from(r: WalletRecord) -> Self {
-        ShieldedRecordWire { commitment_hex: r.commitment, leaf_index: r.leaf_index.0, ciphertext_hex: r.ciphertext, body_hex: r.body, paid: r.paid.map(|n| n.0) }
+        ShieldedRecordWire { commitment_hex: r.commitment, leaf_index: r.leaf_index.0, ciphertext_hex: r.ciphertext, body_hex: r.body, sealed_hex: r.sealed }
     }
 }
 
@@ -462,6 +462,16 @@ struct ExitRequest {
     lamports: Num,
     fee: Num,
     spend: String,
+    #[serde(default)]
+    change: Option<WalletRecord>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RenewRequest {
+    spend: String,
+    #[serde(default)]
+    kept: Option<WalletRecord>,
     #[serde(default)]
     change: Option<WalletRecord>,
 }
@@ -516,6 +526,10 @@ fn swap_action(r: SwapRequest) -> MempoolAction {
         payout: r.payout.into(),
         change: r.change.map(Into::into),
     }
+}
+
+fn renew_action(r: RenewRequest) -> MempoolAction {
+    MempoolAction::ShieldedRenew { spend_wire_hex: r.spend, kept: r.kept.map(Into::into), change: r.change.map(Into::into) }
 }
 
 fn exit_action(r: ExitRequest) -> MempoolAction {
@@ -873,6 +887,7 @@ impl Server {
             "/faucet" => self.act(path, body, |b| parse::<FaucetRequest>(b).map(|r| MempoolAction::ShieldedFaucet { payment_address_hex: r.address })).await,
             "/swap" => self.act(path, body, |b| parse(b).map(swap_action)).await,
             "/exit" => self.act(path, body, |b| parse(b).map(exit_action)).await,
+            "/renew" => self.act(path, body, |b| parse(b).map(renew_action)).await,
             "/light/routed-nullifier" => match parse::<NullifierRequest>(&body) {
                 Ok(r) => self.asked(RpcRequest::GetRoutedNullifierWitness { nk_hex: r.nk_hex, born: r.born.0, horizon: r.horizon.0 }).await,
                 Err(e) => bad(e),

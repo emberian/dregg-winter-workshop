@@ -681,8 +681,7 @@ impl Common {
                 .records
                 .iter()
                 .map(|r| {
-                    let paid = r.paid.map_or(Value::Null, dec);
-                    json!({ "commitment": r.commitment_hex, "leafIndex": dec(r.leaf_index), "ciphertext": r.ciphertext_hex, "body": r.body_hex, "paid": paid })
+                    json!({ "commitment": r.commitment_hex, "leafIndex": dec(r.leaf_index), "ciphertext": r.ciphertext_hex, "body": r.body_hex, "sealed": r.sealed_hex })
                 })
                 .collect();
             json!({
@@ -691,7 +690,15 @@ impl Common {
                 "leaves": hashes(&mut s.leaves.iter()), "spent": hashes(&mut s.spent.iter().map(|x| &x.0)), "records": records,
             })
         });
+        let window: Vec<Value> = s.window.iter().map(|r| json!({ "intent": hex::encode(r.intent), "until": dec(r.until) })).collect();
+        let cleared = s.cleared.as_ref().map(|c| {
+            json!({
+                "seq": dec(c.seq), "sell": c.sell, "amount": dec(c.amount), "paid": dec(c.paid), "fee": dec(c.fee), "rate": c.rate.map(dec), "filled": c.filled,
+                "passed": hashes(&mut c.passed.iter()), "leftOut": hashes(&mut c.left_out.iter()),
+            })
+        });
         json!({
+            "window": window, "cleared": cleared,
             "batches": dec(s.seq), "slot": dec(s.ledger.slot), "commitment": hex::encode(s.ledger.commitment()),
             "light": self.view().map_or(String::new(), |v| hex::encode(v.package())), "of": of,
             "pool": s.pool.map(|p| json!({ "lamports": dec(p.lamports), "tokens": dec(p.tokens) })),
@@ -704,8 +711,8 @@ impl Common {
             return Err("an amount".into());
         }
         let offer = Offer { sell, amount, least: 1, owner: [0; 32], salt_in: [0; 24], salt_out: [0; 24] };
-        let c = amm::clear(&p.shielded, &p.amm, &pool, &[offer], CLEARING_FEE).map_err(|_| "the pool does not serve this amount")?;
-        Ok(json!({ "pays": c.payouts[0].to_string() }))
+        let c = amm::clear(&p.shielded, &p.amm, &pool, &[offer], CLEARING_FEE).filter(|c| c.left == 0).ok_or("the pool does not serve this amount")?;
+        Ok(json!({ "pays": c.fills[0].paid.to_string() }))
     }
 
     /// An account with what shows it, which has passed the light client's own check here.

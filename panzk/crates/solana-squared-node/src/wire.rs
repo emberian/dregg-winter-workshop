@@ -26,7 +26,7 @@ use panzk_zkvm::solana_squared::operator;
 use panzk_zkvm::solana_squared::private_l3::{HiddenCall, HiddenRun, Pays, PrivateLeg};
 use panzk_zkvm::solana_squared::routed_nullifiers::{RoutedVerifier, spend_from_bytes, spend_to_bytes};
 use panzk_zkvm::solana_squared::shielded_amm::{
-    Buy, Frontier, Hash, Op as ShieldedOp, Opening as TxOpening, Routed, ShieldedKey, ShieldedLeg, Spend, Swap as ShieldedSwap, View as ShieldedView,
+    Buy, Frontier, Hash, Op as ShieldedOp, Opening as TxOpening, Routed, SLOTS, ShieldedKey, ShieldedLeg, Spend, Swap as ShieldedSwap, View as ShieldedView,
 };
 use panzk_zkvm::solana_squared::step::stuck::StuckProof;
 use panzk_zkvm::solana_squared::step::claims::{Claim, ClaimBundle, EvItem};
@@ -1042,20 +1042,21 @@ pub fn write_claim_proof(w: &mut BinWriter, p: &Proof, prior_shielded_leaves: &[
                 }
                 ShieldedOp::Swap(sw) => {
                     w.u8(1);
-                    w.u64(sw.until);
                     w.bool(sw.ask.sell);
                     w.u64(sw.ask.amount);
                     w.u64(sw.ask.least);
                     w.u64(sw.paid);
                     w.u64(sw.fee);
+                    sw.rate.iter().for_each(|x| w.u64(*x));
                     w.u32(sw.intents.len() as u32);
-                    for sp in &sw.intents {
+                    for ((sp, until), po) in sw.intents.iter().zip(&sw.until).zip(&sw.payouts) {
                         w.bytes(&sp.to_bytes());
-                    }
-                    w.u32(sw.payouts.len() as u32);
-                    for po in &sw.payouts {
+                        w.u64(*until);
                         w.fixed(po);
                     }
+                    w.fixed(&sw.back);
+                    w.u32(sw.passed.len() as u32);
+                    sw.passed.iter().for_each(|x| w.fixed(x));
                     w.bytes(&sw.proof.to_bytes());
                 }
                 ShieldedOp::Bought(buys) => {
@@ -1072,6 +1073,11 @@ pub fn write_claim_proof(w: &mut BinWriter, p: &Proof, prior_shielded_leaves: &[
                     w.root(to);
                     w.u64(*lamports);
                     w.u64(*fee);
+                    w.root(salt);
+                }
+                ShieldedOp::Renew { spend, salt } => {
+                    w.u8(4);
+                    w.bytes(&spend.to_bytes());
                     w.root(salt);
                 }
             }
@@ -1232,7 +1238,6 @@ pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
                     }
                 }
                 1 => {
-                    let until = r.u64()?;
                     let ask = Ask {
                         sell: r.bool()?,
                         amount: r.u64()?,
@@ -1240,24 +1245,30 @@ pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
                     };
                     let paid = r.u64()?;
                     let fee = r.u64()?;
+                    let rate = [r.u64()?, r.u64()?, r.u64()?, r.u64()?];
                     let ni = r.u32()? as usize;
-                    if ni > 32 {
+                    if ni > SLOTS {
                         return None;
                     }
-                    let intents = (0..ni).map(|_| Spend::from_bytes(r.slice(8 << 20)?)).collect::<Option<Vec<_>>>()?;
-                    let np = r.u32()? as usize;
-                    if np != ni {
-                        return None;
+                    let (mut intents, mut until, mut payouts) = (vec![], vec![], vec![]);
+                    for _ in 0..ni {
+                        intents.push(Spend::from_bytes(r.slice(8 << 20)?)?);
+                        until.push(r.u64()?);
+                        payouts.push(r.fixed::<32>()?);
                     }
-                    let payouts = (0..np).map(|_| r.fixed::<32>()).collect::<Option<Vec<_>>>()?;
+                    let back = r.fixed::<32>()?;
+                    let passed = (0..r.u32().filter(|n| *n as usize <= SLOTS)?).map(|_| r.fixed::<32>()).collect::<Option<Vec<_>>>()?;
                     let proof = SlabCircuitProof::from_bytes(r.slice(16 << 20)?)?;
                     ShieldedOp::Swap(Box::new(ShieldedSwap {
-                        until,
                         ask,
                         paid,
                         fee,
+                        rate,
                         intents,
+                        until,
                         payouts,
+                        back,
+                        passed,
                         proof,
                     }))
                 }
@@ -1276,6 +1287,7 @@ pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
                     fee: r.u64()?,
                     salt: r.root()?,
                 },
+                4 => ShieldedOp::Renew { spend: Box::new(Spend::from_bytes(r.slice(8 << 20)?)?), salt: r.root()? },
                 _ => return None,
             };
             Proof::Shielded(Box::new(ShieldedLeg { key, before, op, routed }))
@@ -1444,7 +1456,10 @@ pub struct ShieldedRecordWire {
     pub leaf_index: u64,
     pub ciphertext_hex: String,
     pub body_hex: String,
-    pub paid: Option<u64>,
+    /// Of a swap's payout: what it was paid and what came back of the offer, for its owner to open
+    /// ([`panzk_zkvm::solana_squared::shielded_note::seal_paid`]).
+    #[serde(default)]
+    pub sealed_hex: Option<String>,
 }
 
 /// Mempool submission accepted by the Sequencer / Desk over HTTP/JSON-RPC or WebSocket.
@@ -1504,7 +1519,7 @@ pub enum MempoolAction {
     ShieldedFaucet {
         payment_address_hex: String,
     },
-    /// Submit a `ShieldedAmm` (`DRGPOOL5` + `swap_clear_8`) spend intent (`Cipherclerk` `/swap`).
+    /// Submit a `ShieldedAmm` (`DRGPOOL5` + `swap_clear_16`) spend intent (`Cipherclerk` `/swap`).
     ShieldedSwap {
         sell: bool,
         amount: u64,
@@ -1523,6 +1538,12 @@ pub enum MempoolAction {
         lamports: u64,
         fee: u64,
         spend_wire_hex: String,
+        change: Option<ShieldedRecordWire>,
+    },
+    /// Spend a shielded note into others of the account: `kept` and `change` are their records. It takes back an intent of the note.
+    ShieldedRenew {
+        spend_wire_hex: String,
+        kept: Option<ShieldedRecordWire>,
         change: Option<ShieldedRecordWire>,
     },
     /// Settle a `PrivateL3` confidential sBPF v3 child ledger batch into its parent account.

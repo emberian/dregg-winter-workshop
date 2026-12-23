@@ -647,20 +647,23 @@ impl Notes {
         }
         let mine = state["of"]["records"].as_array().unwrap().iter().filter_map(|r| {
             let fields: std::collections::BTreeSet<&str> = r.as_object().unwrap().keys().map(String::as_str).collect();
-            assert_eq!(fields.into_iter().collect::<Vec<_>>(), ["body", "ciphertext", "commitment", "leafIndex", "paid"], "the wallet reads no other fields");
+            assert_eq!(fields.into_iter().collect::<Vec<_>>(), ["body", "ciphertext", "commitment", "leafIndex", "sealed"], "the wallet reads no other fields");
             let of = NoteRecord {
                 kem: Box::new(unhex(&r["ciphertext"]).try_into().unwrap()),
                 body: unhex(&r["body"]).try_into().unwrap(),
                 cm: unhex(&r["commitment"]).try_into().unwrap(),
             };
-            Some((num(&r["leafIndex"]) as u32, of.open(&self.wallet, &self.sk, r["paid"].as_str().map(|p| p.parse().unwrap()))?))
+            Some((num(&r["leafIndex"]) as u32, match r["sealed"].as_str() {
+                None => of.open(&self.wallet, &self.sk)?,
+                Some(s) => of.open_swap(&self.wallet, &self.sk, &hex::decode(s).unwrap().try_into().unwrap(), [NATIVE, num(&state["of"]["asset"])])?.0,
+            }))
         });
         (mine.collect(), tree)
     }
 }
 
 fn record(r: &NoteRecord) -> Value {
-    json!({ "commitment": hex::encode(r.cm), "leafIndex": "0", "ciphertext": hex::encode(&r.kem[..]), "body": hex::encode(r.body), "paid": null })
+    json!({ "commitment": hex::encode(r.cm), "leafIndex": "0", "ciphertext": hex::encode(&r.kem[..]), "body": hex::encode(r.body), "sealed": null })
 }
 
 fn trades_in_the_open_and_shielded(n: &Net, alice: &SigningKey) {
@@ -734,7 +737,9 @@ fn trades_in_the_open_and_shielded(n: &Net, alice: &SigningKey) {
     };
     println!("  refused: a swap with another limit than was proved: {}", n.post("/swap", &request(offer.least - 1)).unwrap_err());
     let done = n.post("/swap", &request(offer.least)).unwrap();
-    assert_eq!(num(&done["paid"]), pays);
+    assert_eq!((num(&done["paid"]), num(&done["left"])), (pays, 0));
+    let c = &state()["cleared"];
+    assert_eq!((c["filled"].as_u64(), num(&c["amount"]), c["passed"].as_array().map(Vec::len)), (Some(1), give - 5_000, Some(0)));
     println!("  refused: the same note again: {}", n.post("/swap", &request(offer.least)).unwrap_err());
     let (mine, _) = w.find(&state());
     let bought = mine.iter().find(|m| hex::encode(m.1.note.commitment()) == text(&done["commitment"])).expect("the payout is found by scanning");

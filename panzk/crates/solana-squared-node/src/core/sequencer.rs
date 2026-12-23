@@ -26,7 +26,7 @@ use serde_json::to_value;
 
 use super::producers::{Draws, Making, Wins, made_by, patience};
 use super::{
-    BlindBatch, BlindCert, Block, BroadcastTarget, Certificate, Common, DeskState, Effects, KEPT, L1Action, NodeEffect, PeerId, ProverJob, ProverOutput, ReplayState,
+    BlindBatch, BlindCert, Block, BroadcastTarget, Certificate, Common, DeskState, Effects, Hash, KEPT, L1Action, NodeEffect, PeerId, ProverJob, ProverOutput, ReplayState,
     RoleConfig, RpcResponse, SlotProof, Strip, Value, View, Wal, WalRecord, WireMsg, WsEvent, alert, cert_message, decode_hex_exact, digest_of, digest50_framed, json, keep,
     lane_of_hex, send, signed_by, strip_message, to_all, unhex, why,
 };
@@ -58,6 +58,21 @@ const CHECKPOINTS: u32 = 16;
 /// that batch for as long again.
 pub(super) fn lease_ms(c: &Common) -> u64 {
     (20 * c.round_ms).max(30_000)
+}
+
+/// Whether an action is answered with the desk's JSON when its batch is certified.
+fn desks(a: &MempoolAction) -> bool {
+    matches!(
+        a,
+        MempoolAction::ShieldedFaucet { .. } | MempoolAction::ShieldedSwap { .. } | MempoolAction::ShieldedExit { .. } | MempoolAction::ShieldedRenew { .. }
+    )
+}
+
+/// The note of a swap's intent, as its spend names it.
+fn intent_of(a: &MempoolAction) -> Option<Hash> {
+    let MempoolAction::ShieldedSwap { spend_wire_hex, .. } = a else { return None };
+    // The root, two nullifiers, and the first note it makes (`Spend::to_bytes`).
+    decode_hex_exact("an intent", spend_wire_hex.get(192..256)?).ok()
 }
 
 /// Whoever waits for a batch.
@@ -241,6 +256,9 @@ pub(super) struct Sequencer {
     draft: Option<Draft>,
     since: Option<u64>,
     waiting: Vec<Waiting>,
+    /// The intents of the head's window that this node has, in its order, and the pool's reserves at which none of them is filled.
+    window: Vec<MempoolAction>,
+    tried: Option<[u64; 2]>,
     reservations: Vec<Reservation>,
     blind: BTreeMap<u32, SealedOrder>,
     queue: VecDeque<(Option<u64>, MempoolAction)>,
@@ -400,6 +418,8 @@ impl Sequencer {
             draft: None,
             since: None,
             waiting: vec![],
+            window: vec![],
+            tried: None,
             reservations: vec![],
             blind: BTreeMap::new(),
             queue: VecDeque::new(),
@@ -539,6 +559,17 @@ impl Sequencer {
             match Draft::new(&mut c.env, &self.head, &entries) {
                 Ok(d) => {
                     self.draft = Some(d);
+                    let pool = self.head.pool.map(|p| [p.lamports, p.tokens]);
+                    if self.window.is_empty() || self.tried == pool {
+                        return Ok(());
+                    }
+                    // The price is another than when these intents were offered last. A batch is made for them alone if it reaches one.
+                    self.put_window(c)?;
+                    if !self.draft.as_ref().is_some_and(|d| d.clears(&c.env)) {
+                        self.waiting.retain(|w| w.req_id.is_some());
+                        self.draft = Some(Draft::new(&mut c.env, &self.head, &entries)?);
+                        self.tried = pool;
+                    }
                     return Ok(());
                 }
                 // Fewer refunds fit a batch than it takes deposits.
@@ -546,6 +577,21 @@ impl Sequencer {
                 Err(_) => drop(entries.pop()),
             }
         }
+    }
+
+    /// Offer the intents that wait to the draft. It is done before anything that trades: a clearing that does not name them says so.
+    fn put_window(&mut self, c: &mut Common) -> Result<(), String> {
+        let draft = self.draft.as_mut().ok_or("no draft")?;
+        for action in &self.window {
+            let of = intent_of(action);
+            if self.waiting.iter().any(|w| intent_of(&w.action) == of) {
+                continue;
+            }
+            let item = draft.items().len();
+            draft.offer(&mut c.env, PublicItem { action: action.clone(), seed_hex: None })?;
+            self.waiting.push(Waiting { req_id: None, action: action.clone(), item: Some(item), at_risk: 0, promised: false, desk: true });
+        }
+        Ok(())
     }
 
     fn reserve(&mut self, c: &Common, payer: &str, signature: &str) -> Result<Value, String> {
@@ -617,7 +663,10 @@ impl Sequencer {
     }
 
     fn act(&mut self, c: &mut Common, req_id: Option<u64>, action: MempoolAction) -> Result<(), String> {
-        let desk = matches!(action, MempoolAction::ShieldedFaucet { .. } | MempoolAction::ShieldedSwap { .. } | MempoolAction::ShieldedExit { .. });
+        let desk = desks(&action);
+        if matches!(action, MempoolAction::ShieldedSwap { .. } | MempoolAction::FissionOrder { .. }) {
+            self.put_window(c)?;
+        }
         let draft = self.draft.as_mut().ok_or("no draft")?;
         let item = draft.items().len();
         let seed_hex = match &action {
@@ -996,7 +1045,7 @@ impl Sequencer {
             };
             if lost {
                 out.extend(tell(w.req_id, Err("the round this was sealed to is over, and nobody can open it: seal it for the next".into())));
-            } else {
+            } else if w.req_id.is_some() || intent_of(&w.action).is_none_or(|i| self.window.iter().all(|a| intent_of(a) != Some(i))) {
                 again.push((w.req_id, w.action));
             }
         }
@@ -1116,7 +1165,7 @@ impl Sequencer {
         let mut all = self.unmade(&mut out);
         all.extend(std::mem::take(&mut self.queue));
         for (req_id, action) in all {
-            let desk = matches!(action, MempoolAction::ShieldedFaucet { .. } | MempoolAction::ShieldedSwap { .. } | MempoolAction::ShieldedExit { .. });
+            let desk = desks(&action);
             let w = |item| Waiting { req_id, action: action.clone(), item, at_risk: 0, promised: false, desk };
             match (taken.get(&of(&action)), order_of(&action)) {
                 (Some(i), _) => waiting.push(w(Some(*i))),
@@ -1336,6 +1385,10 @@ impl Sequencer {
         let r = if mine { self.recorded[&seq].clone() } else { RecordedPreconf { preconf: p, signature, value_at_risk: 0, promised: false } };
         let f = self.flight.take().expect("a flight");
         let (_, others) = f.p.locked()?;
+        // What waits after this batch, of what waited before and what came in it.
+        let before = std::mem::take(&mut self.window).into_iter();
+        let all: Vec<MempoolAction> = before.chain(PublicPart::from_bytes(&f.p.public)?.items.into_iter().map(|i| i.action)).filter(|x| intent_of(x).is_some()).collect();
+        self.window = a.after.window.iter().filter_map(|r| all.iter().find(|x| intent_of(x) == Some(r.intent)).cloned()).collect();
         let block = f.p.block.clone();
         let block_hex = f.p.block_hex();
         let lock = f.p.lock.expect("a lock");
