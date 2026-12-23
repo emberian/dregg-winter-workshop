@@ -26,7 +26,7 @@ the line names the theorem that says what ours does.
 | "for `R/3` slots after a fork the distributions are unskewed" | `Parameters.fork_draws_alike` | The same. |
 | registration of a VRF key and a key-evolving signature key | a VRF key beside the stake in L1's table; `ForwardSecure` | The key schedule is another file's. |
 | `f` | `1/40` | The paper's testnet had `1/2`, outside its own theorem (`Parameters.half_never`). |
-| Theorem 2 | `Run.theorem2`, with the odds of its counts in `MarginOdds` | See `Theorem2`. |
+| Theorem 2 | `Run.theorem2`; for `betterChain` at `ssqParams`, `Run.theorem2_ssq`; the odds of its counts in `MarginOdds` | See `Theorem2`. |
 -/
 
 namespace PanZk.Zkvm.Samasika
