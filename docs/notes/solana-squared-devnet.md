@@ -6,7 +6,7 @@ A network whose vault takes no batch without a proof that L1 checks. What it is 
 | | |
 |---|---|
 | Vault program | `Aoii4d3uEpiii7ghKw9ZRb7gvDn2KgdTWicFczRFH2T4`, upgradeable by `B1HbyyXjJoh2xmh3VjBAnUBwHtn1kUwNkU9Ma5S9tsmY` |
-| Vault | `5Ya1rLbFJXmAXgTDY5Hkoad1K6MdeZH9ueUECsGwFhav` |
+| Vault | `EE1jKQUZ4ff7MtUJmnoxZTc5uj36ibQPM1iqA2kaoD5L` |
 | What a batch needs | A quorum of 3 of 4 members, and a proof in the room `open` under the sealed key `7DhbpTbsFKMg4HF6z1osDA2r5hHMnWkwZku3fsSL5BCB` |
 | Lease, unbonding | 216,000 slots each, about a day |
 | May be frozen | By anybody, for good, 6,480,000 slots after the lease, about a month without a batch |
@@ -36,7 +36,8 @@ solana -ud -k <deployer.json> program deploy --program-id <program.json> --upgra
 
 # 2. The network's keys and its manifest. Back up <dir>/keys: nothing makes them again.
 solana-squared keygen --out-dir <dir> --l1-rpc-url https://api.devnet.solana.com --program-id <program> \
-  --execution l1-proof --no-pool --provers 1 --lease-slots 216000 --unbond-slots 216000 --wind-slots 6480000 --max-seqs 512
+  --execution l1-proof --no-pool --provers 1 --lease-slots 216000 --unbond-slots 216000 --wind-slots 6480000 --max-seqs 16384 --ticket-bits 0 \
+  --public-url https://<host>/node
 
 # 3. The token, the sealed key, the vault and the bond. It looks before each step, so after an error run it again.
 solana-squared bootstrap --dir <dir> --funder-key <deployer.json>
@@ -98,7 +99,8 @@ while the program stays what it is. The page says all of this.
 * **Upgrade the program**: step 1 again with the same program key. A vault's sealed key stays good while the check's layout does. If a change moves the
   vault's own layout, make a new vault.
 * **Money**: `payer.key` settles. It lends L1 the account of the check, and has it back with each batch. `bootstrap` tops it up.
-* **An idle network** makes an empty batch every half lease, so that no lease lapses: two a day. The committee has keys for 512 batches.
+* **An idle network** settles an empty batch when L1 has waited for half of the time after which anybody may freeze the vault: about every two weeks. The committee has
+  keys for 16,384 batches, made in 12 seconds. With one ticket a round nobody can seal an order ahead, and the front lets none through.
 * **One RPC for all of it**: each node looks at L1 every two seconds, eight nodes at four calls a second. While a batch settles there are two to three more.
 
 ## What it costs
@@ -115,9 +117,8 @@ Measured on Devnet on 2026-12-23, at 2,575 lamports a byte of rent.
 A batch takes that long because its transactions go one after another, each when the one before is confirmed. An action has its receipt, and its batch
 the committee's certificate, in two to five seconds.
 
-The first run: two accounts opened, 20,000,000 lamports paid in, 5,000,000 paid on, 3,000,000 taken out and paid on L1. Five batches in 680 seconds,
-621 transactions of the payer, none of which failed. Then the vault had 17,000,000 lamports more than before. The transactions are in the manifest
-(`first_batches`).
+The first run, on 2026-12-23 against an earlier vault (`5Ya1rLbFJXmAXgTDY5Hkoad1K6MdeZH9ueUECsGwFhav`, which the program no longer reads): two accounts opened, 20,000,000 lamports paid in, 5,000,000 paid on, 3,000,000 taken out and paid on L1. Five batches in 680 seconds,
+621 transactions of the payer, none of which failed. Then the vault had 17,000,000 lamports more than before. Its transactions: `2f5d76a93`, `devnet.json`.
 
 ## What a real cluster showed that LiteSVM did not
 

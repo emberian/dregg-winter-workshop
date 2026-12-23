@@ -3,18 +3,18 @@
   "network": "devnet",
   "status": "solana-squared",
   "solana_squared": {
-    "name": "Solana² devnet",
+    "name": "Solana² Devnet",
     "rpc": "https://api.devnet.solana.com",
     "genesis": "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG",
     "program_id": "Aoii4d3uEpiii7ghKw9ZRb7gvDn2KgdTWicFczRFH2T4",
-    "vault": "5Ya1rLbFJXmAXgTDY5Hkoad1K6MdeZH9ueUECsGwFhav",
-    "token_mint": "6iW5etACeUdFpQZDUqMFKw9DHZn2MphmcBPvhz4t6V9m",
-    "operator": "62nQGh6RF7oc3PNMaBcPBqaieXLAyssVFVhqdgEL7ToK",
+    "vault": "EE1jKQUZ4ff7MtUJmnoxZTc5uj36ibQPM1iqA2kaoD5L",
+    "token_mint": "93qquxGMH4a5AAxwsQhotMti4bU2QtEUzThfoohnF3eb",
+    "operator": "6fT2Vx82Zo5mHHJnP5rciVe2fdfJ4SYdJrfcpTbP1hHP",
     "committee": [
-      "PruFn4juAQjfwyGGehT9fQmVkfFLe2fqvYUbR2wTZtH",
-      "8k96iTQ7NHMB7EPJ6299msYzKKUxeFCzKK5ZtgnkP9at",
-      "3BvHk2MxN7r5wJofpPg1V9sNefamhLihrfh3G2mHwmwR",
-      "GEE8Yoiz9kfpYn6giXXccVecoCPAfMxKP9MCGgPihob6"
+      "CiWCYvhLX7dQ7jmge7eQHozzXZ1baHsCUfWgaidZGquD",
+      "EM9ocxCS4C7yCMwy1HuuyT8bLB7vqUUf28uvA6EMoqom",
+      "AtbQSf41GZbAjQnrG8LaF3EkkFm99y1KtK6BARupiZaR",
+      "otEdxfTuExSqiH53tXhmRfRwCordK5xtUp5ZTrpYfzK"
     ],
     "execution": {
       "mode": "l1-zk-proof",
@@ -27,21 +27,10 @@
     "lease_slots": 216000,
     "unbond_slots": 216000,
     "wind_slots": 6480000,
-    "chain": "4fcdd974ad318050c6b3a790e2c88b376fc42c0b6431c9504ea2228c4b58b1da02c90c85064b06e9316fb98b531374a43e91",
-    "instance": "89907e47e8b6c8a9833cbcc2324e2859f175c6b12c4dd8cdb22c873939c7601e",
-    "anchor": "53535148414e4431438515248e34e0e144d5315ce1cd48d3ac23cab973b66e887e2a8aade0c0143f0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001ac51818313b4a5d570612d1c534299e93088f105686a381118f55502b475e64040000000100000003000000",
-    "first_batches": {
-      "settled": [
-        "2maFb1LzC7Xaq5zyjZrEpzxHMXdHxnTssmiNKqRQyEyYxr5r2YQN47KdDjsnkcNTtmv47DncdXfbgBJZpo3qxFAo",
-        "4LRUewjQM5LWMPKvHzfd3LVyTJpjeTFfAYo5cRdkmRuNJ4PXHbCcVnko8Z2XdiAuZ1viz8Kdcijg4VGk2WqCXkXA",
-        "5FbfouHuTunvVecCjfish5whycgkYcB3N927jbpJZ2vA63LY8Eer5JMWus4qw5fpAGz64g4sA7phYn4YDPG6xHY1",
-        "bAFzvrmuXzKFp4gqAp3m38LzqzhQp18x347Jj6sUGV2DkqKjoaGKhVYx3CpHpit9a2bFk3t6XCgrBmviKHZjw9K",
-        "49mAQF3A9EGjAmQAgnDHov6z2y2N1D8SpT73wKQfLZzTFVtHdS5QTYEGxZtyAGNGn1rpwbXWarvkQLt89akLgPaL"
-      ],
-      "opened": "2p5ZMqWJFGRuARK8eigxcnUvhfFuKNhuoAUL15b2F94knx8GuGr5i6qwP1nmHwpvvXeD8acNo8AwVzoV98xDoz9W",
-      "bonded": "675RUqVjr1nkSFYMRJzmZPJjo7aX5TfCjEBKKd7eAZAoudysYEJ17XVP8rrXQpehYoWzotuA74gKVerd94NtxMCF",
-      "deposit": "3iSSQaqiQpKa7koT8isj5XwvgZApNZNCr3dA7P3zogS1jpRxX6Su8dyWg9pAD7kvSApc7zzKKtk3faCntdNvXAmt",
-      "exit_paid": "Mty9zV8yJ75FdcW6mvPMHWq9HTXvFGqmzjCqcbzy3rfhu27GwLqk7RkHGwBtDnkBGVjA8YdWn9TUVVSzKzvfZS5"
-    }
+    "chain": "6ec384490ff1bba3a92a5ad72fe187f2ecb3c033a0731c8746d689c474347578f516d5937a252a3f4a65fc32e7896efbbc17",
+    "instance": "9aa76dfcc717735b4577647205bef369b032dc670d90ad2dfb080e84de47cab5",
+    "anchor": "53535148414e4431c47d4e375a1ef99042e54034f805e4d002e1971d6bdfb99afbabe6640baba18b00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000013fc0a9f69e8e36a0905fbf614d19f67ad5152ac44f37c34175f253d20e15809040000000100000003000000",
+    "node": "https://solsqrd.dregg.pro/node",
+    "max_batches": 16384
   }
 }
