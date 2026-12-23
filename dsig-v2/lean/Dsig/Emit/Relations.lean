@@ -1,25 +1,23 @@
 import Dsig.Emit.Generators
 import Dsig.Automata.DcborTreeAut
-import Dsig.Policy.PolicyCompilerPass
+import Dsig.Ir.UnifiedSatAndDcbor
+import Dsig.Ir.LogUpBridge
+import Dsig.Emit.Pass
 import Dsig.Tactics.FieldAlg
 
-/-! # `Dsig.Emit.Relations` — Master `.dsig.cbor` Registry & Kernel-Checked Generator Soundness Theorems
+/-! # The emitted descriptors and what their generators prove
 
-Unifies all 7 emitted `.dsig.cbor` descriptors (`dfa_routing`, `kripke_box`, `kripke_mu`,
-`detvpa_json`, `umem_rw`, `treeaut_bool`, `keccak_calls`) on the single `0x21`-pinned
-`CanonicalDescriptor` spine and proves kernel-checked `Sat → Spec` soundness theorems
-and real descriptor-mutation refutations (`theorem`)
-across every parametric constraint generator (`FinDfa`, `Kripke` `□/◇`, `μ` rank descent,
-`DetVpa` call-epoch stack, `UMem` read-write consistency, `HedgeTreeAut`, `Keccak`,
-`DcborTreeAut`, and `Policy` Datalog).
--/
+`allEmittedDescriptors` lists the seven `.dsig.cbor` files (`dfa_routing`, `kripke_box`,
+`kripke_mu`, `detvpa_json`, `umem_rw`, `treeaut_bool`, `keccak_calls`). For each parametric generator
+(`FinDfa`, Kripke `□/◇` and `μ`, `DetVpa`, `UMem`, `HedgeTreeAut`, Keccak calls, `DcborTreeAut`)
+`Sat` of the generated descriptor implies the relation it is for, and a descriptor with one
+constraint removed is shown to accept an assignment outside that relation. -/
 namespace Dsig.Emit
 
 open Dsig.Piop
 open Dsig.Ir
 open Dsig.Automata
 open Dsig.Kripke
-open Dsig.Policy
 
 set_option autoImplicit false
 
@@ -3313,7 +3311,7 @@ theorem falsifier_keccak_missing_bool_allows_nonbit :
     descriptorSat d pub nonBitWit = false := by
   decide
 
-/-! ## 9. `DcborTreeAut` & `Policy` Datalog Parametric Generator Bridges + Mutation Refutations -/
+/-! ## 9. `DcborTreeAut` Parametric Generator Bridge + Mutation Refutations -/
 
 /-- **Parametric `DcborTreeAut` Soundness Bridge (`compileCborTreeAutDescriptor_sat_sound`)**:
     Connects `Dsig.Automata.compileCborTreeAutDescriptor` directly into `Dsig.Emit`. -/
@@ -3363,49 +3361,5 @@ theorem falsifier_cbor_treeaut_unbound_wires_forges :
   have hAcc := compileCborTreeAutDescriptor_sat_sound sampleCborPacketAut sampleCborPacketAut_bounded
     3 4 (by decide) forgedCborPacket (by decide) anyWit hSat
   exact absurd hAcc (by decide)
-
-/-- **Parametric `Policy` Datalog Soundness Bridge (`compilePolicyDescriptor_sat_sound`)**:
-    Whenever `Sat (compilePolicyDescriptor ps logRows) (datalogBasePub ps (edbToBaseFacts edb ps)) w`
-    holds (`ps.length ≤ 1 <<< logRows`), the runtime policy evaluator satisfies `evalPolicyProg edb ps = true`! -/
-theorem compilePolicyDescriptor_sat_sound (ps : List Policy) (logRows : Nat)
-    (hFit : ps.length ≤ 1 <<< logRows) (edb : PolicyEnv) (w : TableAssignment)
-    (hSat : Sat (compilePolicyDescriptor ps logRows) (datalogBasePub ps (edbToBaseFacts edb ps)) w) :
-    evalPolicyProg edb ps = true :=
-  (policyCompilerPass ps logRows hFit).sound edb w hSat
-
-/-- Mutant `Policy` Datalog descriptor omitting `"stratum2_no_viol"` (accepts violated clauses!). -/
-def mutantNoViolGatePolicyDescriptor (ps : List Policy) (logRows : Nat) : CanonicalDescriptor :=
-  let base := compilePolicyDescriptor ps logRows
-  { base with polyGates := base.polyGates.filter (fun g => g.name != "stratum2_no_viol") }
-
-theorem falsifier_policy_missing_no_viol_accepts_violation :
-    let ps : List Policy := [.forbidRuleZero "sudo", .requireBudgetLe "gas" 100]
-    let edbBad : PolicyEnv := {
-      present := fun _ => true, matched := fun _ => true,
-      ruleZeroFired := fun s => s == "sudo", spend := fun _ => 80
-    }
-    let pubBad := datalogBasePub ps (edbToBaseFacts edbBad ps)
-    let badWit : TableAssignment := fun tbl col r =>
-      if tbl == "policy_clause" then
-        if col == "permit" then Fp61.ofNat 1
-        else if col == "viol" && r == 0 then Fp61.ofNat 1
-        else Fp61.ofNat 0
-      else Fp61.ofNat 0
-    evalPolicyProg edbBad ps = false ∧
-    descriptorSat (mutantNoViolGatePolicyDescriptor ps 1) pubBad badWit = true ∧
-    (∀ anyWit : TableAssignment,
-      descriptorSat (compilePolicyDescriptor ps 1) pubBad anyWit = false) := by
-  refine ⟨by decide, by decide, fun anyWit => ?_⟩
-  let ps : List Policy := [.forbidRuleZero "sudo", .requireBudgetLe "gas" 100]
-  let edbBad : PolicyEnv := {
-    present := fun _ => true, matched := fun _ => true,
-    ruleZeroFired := fun s => s == "sudo", spend := fun _ => 80
-  }
-  cases hS : descriptorSat (compilePolicyDescriptor ps 1) (datalogBasePub ps (edbToBaseFacts edbBad ps)) anyWit
-  · rfl
-  · exfalso
-    have hOk := compilePolicyDescriptor_sat_sound ps 1 (by decide) edbBad anyWit ((checkSatBool_iff_sat _ _ _).mp hS)
-    have hRej : evalPolicyProg edbBad ps = false := by decide
-    rw [hRej] at hOk; cases hOk
 
 end Dsig.Emit

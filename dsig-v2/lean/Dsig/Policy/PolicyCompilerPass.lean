@@ -3,25 +3,21 @@ import Dsig.Datalog.SccStratification
 import Dsig.Ir.UnifiedSatAndDcbor
 import Dsig.Ir.LogUpBridge
 import Dsig.Emit.Pass
+import Dsig.Tactics.StdAxioms
 
-/-! # `Dsig.Policy.PolicyCompilerPass` — Static `Policy.Surface` $\xrightarrow{\text{Pass}}$ `SccStratification` Datalog $\xrightarrow{\text{Pass}}$ `Sat` Pipeline
+/-! # Policy lines to stratified Datalog to a descriptor
 
-Connects `SurfaceRoundtrip.lean` end-to-end to checked stratified Datalog and `CanonicalDescriptor` `Sat`
-with **strict static/runtime separation**:
-1. Multi-line `parsePolicyLines` / `printPolicyLines` round-trip (`parsePolicyLines_printPolicyLines_roundtrip`)
-   and runtime extensional database denotation `evalPolicyProg`.
-2. **Stage 1 (`policyToSccDatalogPass`)**:
-   - `compilePolicyProg (ps : List Policy) : List (Rule PolicyAtom)` compiles `ps` **statically**
-     (zero `edb` dependency!) into 3-stratum IDB rules, universally passing `checkSccStratification`.
-   - `edbToBaseFacts (edb : PolicyEnv) (ps : List Policy)` supplies Stratum-0 EDB unit facts at
-     evaluation/witness time, proved equivalent to `evalPolicyProg` via `SccStratification.evalStrat_perfect`.
-3. **Stage 2 (`sccDatalogToSatPass`)**:
-   - `compilePolicyDescriptor (ps : List Policy) (logRows : Nat) : CanonicalDescriptor` compiles `ps`
-     **statically** (zero `edb` dependency!) into preprocessed polarity masks and degree-2 violation/absence
-     polynomial gates, while `datalogBasePub` supplies only the Stratum-0 EDB column `"edb_bit"`.
-4. **End-to-End Composition (`policyCompilerPass := Pass.comp ...` + `parsePolicyText_sat_iff`)**:
-   proves soundness and completeness from raw ASCII policy lines to `CanonicalDescriptor` `Sat`!
--/
+A policy is a list of `Surface` commands (`Dsig.Policy.SurfaceRoundtrip`). It compiles without its
+facts, twice:
+
+* `compilePolicyProg ps` is a Datalog program of three strata: the observations, one violation per
+  command, and `permitAll` when there is no violation. `policyToSccDatalogPass` proves that its
+  perfect model over `edbToBaseFacts edb ps` holds `permitAll` exactly when `evalPolicyProg edb ps`.
+* `compilePolicyDescriptor ps logRows` is one table with a row per command: the value the command
+  requires of its observation is preprocessed, the observation is public, and one gate equates them.
+  Nothing is committed, so `Sat` does not depend on the witness.
+
+`compilePolicyText_sat_iff` states the composition from the text of the policy. -/
 namespace Dsig.Policy
 
 open Dsig.Piop
@@ -31,7 +27,7 @@ open Dsig.Datalog.SccStratification
 
 set_option autoImplicit false
 
-/-! ## 1. Multi-Line Policy Surface Round-Trip & Declarative Denotation -/
+/-! ## Policy lines and their meaning -/
 
 def parsePolicyLines : List String → Except String (List Policy)
   | [] => .ok []
@@ -56,7 +52,7 @@ theorem parsePolicyLines_printPolicyLines_roundtrip :
         parsePolicyLines_printPolicyLines_roundtrip ps (fun q hq => hwf q (List.mem_cons_of_mem p hq))]
     rfl
 
-/-- Runtime extensional database against which `Policy` commands are evaluated. -/
+/-- The observations a policy is evaluated on. -/
 structure PolicyEnv where
   present : String → Bool
   matched : String → Bool
@@ -72,12 +68,10 @@ def evalSinglePolicy (edb : PolicyEnv) : Policy → Bool
 def evalPolicyProg (edb : PolicyEnv) (ps : List Policy) : Bool :=
   ps.all (evalSinglePolicy edb)
 
-/-! ## 2. Stage 1: Static `compilePolicyProg` + Runtime `edbToBaseFacts` $\xrightarrow{\text{Pass}}$ `SccStratification` -/
+/-! ## The Datalog program -/
 
-/-- Ground atoms across 3 checked strata:
-    - Stratum 0 (`pred = 0`): EDB base observations (`edbPresent`, `edbMatched`, `edbRuleZero`, `edbWithinBudget`),
-    - Stratum 1 (`pred = 1`): per-clause violation atoms `violation idx`,
-    - Stratum 2 (`pred = 2`): top-level `permitAll` derived iff NO `violation idx` holds! -/
+/-- Ground atoms: observations (stratum 0), the violation of command `clauseIdx` (stratum 1), and
+`permitAll` (stratum 2). -/
 inductive PolicyAtom where
   | edbPresent (name : String)
   | edbMatched (name : String)
@@ -94,31 +88,31 @@ def policyAtomPred : PolicyAtom → PredId 3
 
 def policyStratum (p : PredId 3) : Nat := p.val
 
-/-- EDB Stratum-0 atom queried by clause `p`. -/
+/-- The observation command `p` reads. -/
 def clauseQueryAtom : Policy → PolicyAtom
   | .forbidAbsent name => .edbPresent name
   | .requireMatch name => .edbMatched name
   | .forbidRuleZero name => .edbRuleZero name
   | .requireBudgetLe name bound => .edbWithinBudget name bound
 
-/-- Whether clause `p` requires `clauseQueryAtom p` to be ABSENT (`true` for `forbidRuleZero`) or PRESENT (`false`). -/
+/-- Whether `p` is violated by its observation holding (`forbidRuleZero`) rather than failing. -/
 def isPositiveViolation : Policy → Bool
   | .forbidRuleZero _ => true
   | _ => false
 
-/-- Static compilation of a single clause `(idx, p)` into a Stratum-1 rule (ZERO `edb` dependency!). -/
+/-- The rule deriving the violation of command `idx`. -/
 def compileClauseRule (idx : Nat) (p : Policy) : Rule PolicyAtom :=
   if isPositiveViolation p then
     ⟨.violation idx, [clauseQueryAtom p], []⟩
   else
     ⟨.violation idx, [], [clauseQueryAtom p]⟩
 
-/-- Static compilation of `ps : List Policy` into 3-stratum IDB Datalog rules (ZERO `edb` dependency!). -/
+/-- The Datalog program of a policy. -/
 def compilePolicyProg (ps : List Policy) : List (Rule PolicyAtom) :=
   ((List.range ps.length).filterMap fun idx => (ps[idx]?).map (compileClauseRule idx)) ++
   [⟨.permitAll, [], (List.range ps.length).map PolicyAtom.violation⟩]
 
-/-- Runtime EDB extraction supplying Stratum-0 unit facts `⟨atom, [], []⟩` at witness/evaluation time. -/
+/-- The unit fact of `p`'s observation, when it holds. -/
 def clauseBaseFact (edb : PolicyEnv) (p : Policy) : List (Rule PolicyAtom) :=
   let holds :=
     match p with
@@ -131,7 +125,7 @@ def clauseBaseFact (edb : PolicyEnv) (p : Policy) : List (Rule PolicyAtom) :=
 def edbToBaseFacts (edb : PolicyEnv) (ps : List Policy) : List (Rule PolicyAtom) :=
   ps.flatMap (clauseBaseFact edb)
 
-/-- Predicate characterizing valid Stratum-0 EDB unit-fact lists. -/
+/-- Every rule is a unit fact about an observation. -/
 def IsStratumZeroFacts (facts : List (Rule PolicyAtom)) : Prop :=
   ∀ r ∈ facts, r.pos = [] ∧ r.neg = [] ∧ policyStratum (policyAtomPred r.head) = 0
 
@@ -139,8 +133,6 @@ private theorem clauseQueryAtom_stratum (p : Policy) :
     policyStratum (policyAtomPred (clauseQueryAtom p)) = 0 := by
   cases p <;> rfl
 
-/-- Every rule emitted by `clauseBaseFact edb p` is the unit fact for `clauseQueryAtom p`, and it is
-    emitted only when the queried EDB observation holds. -/
 private theorem mem_clauseBaseFact {edb : PolicyEnv} {p : Policy} {r : Rule PolicyAtom}
     (h : r ∈ clauseBaseFact edb p) :
     r = ⟨clauseQueryAtom p, [], []⟩ ∧
@@ -162,8 +154,7 @@ private theorem ruleOk_compileClauseRule (idx : Nat) (p : Policy) :
     ruleOk policyAtomPred policyStratum (compileClauseRule idx p) = true := by
   cases p <;> rfl
 
-/-- **Static IDB Stratification Soundness (`compilePolicyProg_stratified`)**:
-    `compilePolicyProg ps` passes `checkSccStratification` for every `ps : List Policy`! -/
+/-- Every compiled policy is stratified. -/
 theorem compilePolicyProg_stratified (ps : List Policy) :
     checkSccStratification policyAtomPred policyStratum (compilePolicyProg ps) = true := by
   rw [checkSccStratification, List.all_eq_true]
@@ -178,7 +169,7 @@ theorem compilePolicyProg_stratified (ps : List Policy) :
     rcases List.mem_map.mp hb with ⟨_, _, rfl⟩
     rfl
 
-/-- Combining ANY valid Stratum-0 EDB facts with `compilePolicyProg ps` passes `checkSccStratification`! -/
+/-- A compiled policy stays stratified over any observations. -/
 theorem fullPolicyProg_stratified {facts : List (Rule PolicyAtom)}
     (hFacts : IsStratumZeroFacts facts) (ps : List Policy) :
     checkSccStratification policyAtomPred policyStratum (facts ++ compilePolicyProg ps) = true := by
@@ -197,8 +188,7 @@ private theorem clauseQueryAtom_inj {p₁ p₂ : Policy}
     (h : clauseQueryAtom p₁ = clauseQueryAtom p₂) : p₁ = p₂ := by
   cases p₁ <;> cases p₂ <;> simp [clauseQueryAtom] at h <;> simp [h]
 
-/-- Exact characterization of ANY stable model `M` of `facts ++ compilePolicyProg ps`
-    under `IsStratumZeroFacts facts`! -/
+/-- What a stable model of a compiled policy over given observations holds, stratum by stratum. -/
 theorem stable_fullPolicyProg_iff {facts : List (Rule PolicyAtom)}
     (hFacts : IsStratumZeroFacts facts) (ps : List Policy)
     {M : DB PolicyAtom} (hStab : Stable (facts ++ compilePolicyProg ps) M) :
@@ -325,9 +315,7 @@ private theorem edbQuery_in_edbToBaseFacts (edb : PolicyEnv) {ps : List Policy} 
     unfold clauseBaseFact
     cases p <;> simp [isPositiveViolation, evalSinglePolicy] at hEv ⊢ <;> simp [hEv]
 
-/-- **Stratified Datalog Equivalence (`evalStrat_fullPolicy_eq_evalPolicyProg`)**:
-    Evaluating `edbToBaseFacts edb ps ++ compilePolicyProg ps` via `SccStratification.evalStrat`
-    computes the exact truth value of `evalPolicyProg edb ps`! -/
+/-- Stratified evaluation of a compiled policy over the facts of `edb` decides the policy. -/
 theorem evalStrat_fullPolicy_eq_evalPolicyProg (edb : PolicyEnv) (ps : List Policy) :
     evalStrat policyAtomPred policyStratum (edbToBaseFacts edb ps ++ compilePolicyProg ps) 2 .permitAll =
       evalPolicyProg edb ps := by
@@ -358,13 +346,13 @@ theorem evalStrat_fullPolicy_eq_evalPolicyProg (edb : PolicyEnv) (ps : List Poli
     rw [hViolAt idx hIdx, hAll ps[idx] (List.getElem_mem hIdx)]
     rfl
 
-/-- Source `PolicyEnv` evaluation language for a fixed static policy `ps`. -/
+/-- The observations policy `ps` permits. -/
 def policyEvalLang (ps : List Policy) : Lang where
   Stmt := PolicyEnv
   Wit := Unit
   Rel := fun edb _ => evalPolicyProg edb ps = true
 
-/-- Intermediate checked-stratification Datalog language parameterized by static `compilePolicyProg ps`. -/
+/-- Observations with a stable model of the compiled policy that holds `permitAll`. -/
 def checkedPolicyDatalogLang (ps : List Policy) : Lang where
   Stmt := { facts : List (Rule PolicyAtom) // IsStratumZeroFacts facts }
   Wit := DB PolicyAtom
@@ -372,12 +360,10 @@ def checkedPolicyDatalogLang (ps : List Policy) : Lang where
     let prog := bf.1 ++ compilePolicyProg ps
     checkSccStratification policyAtomPred policyStratum prog = true ∧
     Stable prog M ∧
-    M .permitAll = true ∧
-    ∀ idx < ps.length, M (.violation idx) = false
+    M .permitAll = true
 
-/-- **Stage 1 Verified `Pass` (`policyToSccDatalogPass`)**:
-    Statically compiles `ps` via `compilePolicyProg ps`, maps `edb` to Stratum-0 `edbToBaseFacts`,
-    and uses `evalStrat_perfect` (`evalStrat_stable` + `stable_unique`) for completeness & soundness! -/
+/-- A policy to its Datalog program; the model is the one stratified evaluation computes, and
+stable models of a stratified program are unique. -/
 def policyToSccDatalogPass (ps : List Policy) :
     Pass (policyEvalLang ps) (checkedPolicyDatalogLang ps) where
   fwd edb := ⟨edbToBaseFacts edb ps, edbToBaseFacts_isStratumZero edb ps⟩
@@ -390,359 +376,236 @@ def policyToSccDatalogPass (ps : List Policy) :
     have hStab := evalStrat_stable policyAtomPred policyStratum prog hStr 2 (anyPolicyRule_stratum_le_two prog)
     have hPerm : evalStrat policyAtomPred policyStratum prog 2 .permitAll = true :=
       (evalStrat_fullPolicy_eq_evalPolicyProg edb ps).trans hOk
-    obtain ⟨_, _, hPermIff⟩ := stable_fullPolicyProg_iff (edbToBaseFacts_isStratumZero edb ps) ps hStab
-    exact ⟨hStr, hStab, hPerm, hPermIff.mp hPerm⟩
+    exact ⟨hStr, hStab, hPerm⟩
   sound edb M hRel := by
-    obtain ⟨hStr, hStabM, hPermM, _⟩ := hRel
+    obtain ⟨hStr, hStabM, hPermM⟩ := hRel
     let prog := edbToBaseFacts edb ps ++ compilePolicyProg ps
     have hUniq := (evalStrat_perfect policyAtomPred policyStratum prog hStr 2
       (anyPolicyRule_stratum_le_two prog)).2 M hStabM .permitAll
     show evalPolicyProg edb ps = true
     rw [← evalStrat_fullPolicy_eq_evalPolicyProg edb ps, ← hUniq]
     exact hPermM
-/-! ## 3. Stage 2: Static `compilePolicyDescriptor` & `sccDatalogToSatPass` -/
 
-/-- **Static `CanonicalDescriptor` Compilation (`compilePolicyDescriptor`)**:
-    Depends **ONLY on `ps : List Policy` and `logRows : Nat`** (zero `edb` dependency!).
-    Bakes polarity masks `req_true` / `req_false` as preprocessed columns and enforces Stratum-1
-    violation definitions plus Stratum-2 polarity-exact absence (`viol = 0`, `permit = 1`). -/
+/-! ## The descriptor -/
+
+/-- One row per command: `used` marks the rows that hold a command, `want` is the value it requires
+of its observation, and the gate makes `edb_bit` that value. -/
 def compilePolicyDescriptor (ps : List Policy) (logRows : Nat) : CanonicalDescriptor :=
-  let N := 1 <<< logRows
-  let reqTrueVals := (List.range N).map fun r =>
-    match ps[r]? with
-    | some p => if isPositiveViolation p then 0 else 1
-    | none => 0
-  let reqFalseVals := (List.range N).map fun r =>
-    match ps[r]? with
-    | some p => if isPositiveViolation p then 1 else 0
-    | none => 0
-  let isRootVals := 1 :: (List.range (N - 1)).map (fun _ => 0)
+  let rows (f : Policy → Nat) := (List.range (1 <<< logRows)).map fun r => (ps[r]?.map f).getD 0
   { tables := [
       { name := "policy_clause"
         logRows := logRows
         columns := [
-          .preprocessedValues "req_true" reqTrueVals,
-          .preprocessedValues "req_false" reqFalseVals,
-          .preprocessedValues "is_root" isRootVals,
-          .pubCol "edb_bit",
-          .committed "viol",
-          .committed "permit"
+          .preprocessedValues "used" (rows fun _ => 1),
+          .preprocessedValues "want" (rows fun p => if isPositiveViolation p then 0 else 1),
+          .pubCol "edb_bit"
         ] }
     ]
     polyGates := [
-      mkBoolGate "edb_bool" "policy_clause" "edb_bit",
-      mkBoolGate "viol_bool" "policy_clause" "viol",
-      mkBoolGate "permit_bool" "policy_clause" "permit",
-      { name := "stratum1_viol_def"
+      { name := "observation_as_required"
         table := "policy_clause"
-        expr := .sub (.col "viol")
-          (.add [
-            .mul [.col "req_true", .sub (.const 1) (.col "edb_bit")],
-            .mul [.col "req_false", .col "edb_bit"]
-          ]) },
-      { name := "stratum2_no_viol"
-        table := "policy_clause"
-        expr := .col "viol" },
-      { name := "stratum2_root_permit"
-        table := "policy_clause"
-        expr := .mul [.col "is_root", .sub (.const 1) (.col "permit")] }
+        expr := .mul [.col "used", .sub (.col "want") (.col "edb_bit")] }
     ]
     logupPulls := []
     linmemBuses := []
     beforeBounds := []
     keccakCalls := [] }
 
-/-- Runtime public assignment mapping Stratum-0 EDB facts `facts` onto `"edb_bit"`. -/
+/-- The public column `edb_bit` the verifier computes from the observations. -/
 def datalogBasePub (ps : List Policy) (facts : List (Rule PolicyAtom)) : TableAssignment :=
   fun tbl col r =>
     if tbl == "policy_clause" && col == "edb_bit" then
       match ps[r]? with
-      | some p =>
-        Fp61.ofNat (if facts.any (fun rl => rl.head == clauseQueryAtom p) then 1 else 0)
+      | some p => Fp61.ofNat (if facts.any (fun rl => rl.head == clauseQueryAtom p) then 1 else 0)
       | none => Fp61.ofNat 0
     else Fp61.ofNat 0
 
-def honestPolicySatWitness : TableAssignment :=
-  fun tbl col _ =>
-    if tbl == "policy_clause" && col == "permit" then Fp61.ofNat 1 else Fp61.ofNat 0
-
-/-- Row environment of the single `"policy_clause"` table of `compilePolicyDescriptor ps logRows`. -/
+/-- The row environment of the table `policy_clause`. -/
 private def policyRowEnv (ps : List Policy) (logRows : Nat) (pub w : TableAssignment) (r : Nat) :
     String → Fp61 :=
   evalEmitColAt (d := compilePolicyDescriptor ps logRows) pub w
     ((compilePolicyDescriptor ps logRows).tables[0]'(Nat.zero_lt_succ 0)) r
 
-/-- Every gate on `"policy_clause"` is checked row by row over `policyRowEnv`. -/
-private theorem policy_gate_sat_iff (ps : List Policy) (logRows : Nat) (pub w : TableAssignment)
-    (name : String) (e : EmitExpr) :
-    polyGateSat (compilePolicyDescriptor ps logRows) pub w ⟨name, "policy_clause", e⟩ = true ↔
-      ∀ r, r < 1 <<< logRows → evalEmitExpr (policyRowEnv ps logRows pub w r) e = Fp61.ofNat 0 := by
-  have h : polyGateSat (compilePolicyDescriptor ps logRows) pub w ⟨name, "policy_clause", e⟩ =
-      (List.range (1 <<< logRows)).all fun r =>
-        evalEmitExpr (policyRowEnv ps logRows pub w r) e == Fp61.ofNat 0 := rfl
-  rw [h, List.all_eq_true]
-  exact ⟨fun H r hr => eq_of_beq (H r (List.mem_range.mpr hr)),
-    fun H r hr => beq_iff_eq.mpr (H r (List.mem_range.mp hr))⟩
-
 private theorem getD_map_range (f : Nat → Nat) {N r : Nat} (h : r < N) :
     (((List.range N).map f)[r]?).getD 0 = f r := by
   rw [List.getElem?_map, List.getElem?_range h]; rfl
 
-private theorem policyRowEnv_wit (ps : List Policy) (logRows : Nat) (pub w : TableAssignment) (r : Nat) :
-    policyRowEnv ps logRows pub w r "edb_bit" = pub "policy_clause" "edb_bit" r ∧
-    policyRowEnv ps logRows pub w r "viol" = w "policy_clause" "viol" r ∧
-    policyRowEnv ps logRows pub w r "permit" = w "policy_clause" "permit" r :=
-  ⟨rfl, rfl, rfl⟩
-
-private theorem policyRowEnv_req_lt (ps : List Policy) (logRows : Nat) (pub w : TableAssignment)
-    {r : Nat} (hr : r < 1 <<< logRows) (hlt : r < ps.length) :
-    policyRowEnv ps logRows pub w r "req_true" =
-        Fp61.ofNat (if isPositiveViolation ps[r] then 0 else 1) ∧
-    policyRowEnv ps logRows pub w r "req_false" =
-        Fp61.ofNat (if isPositiveViolation ps[r] then 1 else 0) := by
-  have hT : policyRowEnv ps logRows pub w r "req_true" =
-      Fp61.ofNat ((((List.range (1 <<< logRows)).map fun i =>
-        match ps[i]? with
-        | some p => if isPositiveViolation p then 0 else 1
-        | none => 0)[r]?).getD 0) := rfl
-  have hF : policyRowEnv ps logRows pub w r "req_false" =
-      Fp61.ofNat ((((List.range (1 <<< logRows)).map fun i =>
-        match ps[i]? with
-        | some p => if isPositiveViolation p then 1 else 0
-        | none => 0)[r]?).getD 0) := rfl
-  rw [hT, hF, getD_map_range _ hr, getD_map_range _ hr, List.getElem?_eq_getElem hlt]
-  exact ⟨rfl, rfl⟩
-
-private theorem policyRowEnv_req_ge (ps : List Policy) (logRows : Nat) (pub w : TableAssignment)
-    {r : Nat} (hr : r < 1 <<< logRows) (hge : ps.length ≤ r) :
-    policyRowEnv ps logRows pub w r "req_true" = Fp61.ofNat 0 ∧
-    policyRowEnv ps logRows pub w r "req_false" = Fp61.ofNat 0 := by
-  have hT : policyRowEnv ps logRows pub w r "req_true" =
-      Fp61.ofNat ((((List.range (1 <<< logRows)).map fun i =>
-        match ps[i]? with
-        | some p => if isPositiveViolation p then 0 else 1
-        | none => 0)[r]?).getD 0) := rfl
-  have hF : policyRowEnv ps logRows pub w r "req_false" =
-      Fp61.ofNat ((((List.range (1 <<< logRows)).map fun i =>
-        match ps[i]? with
-        | some p => if isPositiveViolation p then 1 else 0
-        | none => 0)[r]?).getD 0) := rfl
-  rw [hT, hF, getD_map_range _ hr, getD_map_range _ hr, List.getElem?_eq_none hge]
-  exact ⟨rfl, rfl⟩
-
-private theorem datalogBasePub_edb_lt (ps : List Policy) (facts : List (Rule PolicyAtom))
-    {r : Nat} (hlt : r < ps.length) :
-    datalogBasePub ps facts "policy_clause" "edb_bit" r =
-      Fp61.ofNat (if facts.any (fun rl => rl.head == clauseQueryAtom ps[r]) then 1 else 0) := by
-  have h : datalogBasePub ps facts "policy_clause" "edb_bit" r =
-      match ps[r]? with
+private theorem policyRowEnv_vals (ps : List Policy) (logRows : Nat) (facts : List (Rule PolicyAtom))
+    (w : TableAssignment) {r : Nat} (hr : r < 1 <<< logRows) :
+    let env := policyRowEnv ps logRows (datalogBasePub ps facts) w r
+    env "used" = Fp61.ofNat ((ps[r]?.map fun _ => 1).getD 0) ∧
+    env "want" = Fp61.ofNat ((ps[r]?.map fun p => if isPositiveViolation p then 0 else 1).getD 0) ∧
+    env "edb_bit" = match ps[r]? with
       | some p => Fp61.ofNat (if facts.any (fun rl => rl.head == clauseQueryAtom p) then 1 else 0)
-      | none => Fp61.ofNat 0 := rfl
-  rw [h, List.getElem?_eq_getElem hlt]
+      | none => Fp61.ofNat 0 :=
+  ⟨congrArg Fp61.ofNat (getD_map_range (fun r => (ps[r]?.map fun _ => 1).getD 0) hr),
+    congrArg Fp61.ofNat (getD_map_range
+      (fun r => (ps[r]?.map fun p => if isPositiveViolation p then 0 else 1).getD 0) hr), rfl⟩
 
-private theorem datalogBasePub_edb_ge (ps : List Policy) (facts : List (Rule PolicyAtom))
-    {r : Nat} (hge : ps.length ≤ r) :
-    datalogBasePub ps facts "policy_clause" "edb_bit" r = Fp61.ofNat 0 := by
-  have h : datalogBasePub ps facts "policy_clause" "edb_bit" r =
-      match ps[r]? with
-      | some p => Fp61.ofNat (if facts.any (fun rl => rl.head == clauseQueryAtom p) then 1 else 0)
-      | none => Fp61.ofNat 0 := rfl
-  rw [h, List.getElem?_eq_none hge]
-
-/-- Booleanity gate `c * (1 - c)` vanishes on bit values. -/
-private theorem bool_gate_arith (b : Bool) :
-    CommRingOps.mul (Fp61.ofNat (if b then 1 else 0))
-      (CommRingOps.mul (CommRingOps.sub (Fp61.ofNat 1) (Fp61.ofNat (if b then 1 else 0)))
-        CommRingOps.one) = Fp61.ofNat 0 := by
-  cases b <;> decide
-
-/-- With `viol = 0`, the Stratum-1 definition gate holds exactly when the clause is not violated:
-    `pos` is the clause polarity (`isPositiveViolation`) and `q` the queried EDB bit. -/
-private theorem viol_def_arith (pos q : Bool) :
-    CommRingOps.sub (Fp61.ofNat 0)
-        (CommRingOps.add
-          (CommRingOps.mul (Fp61.ofNat (if pos then 0 else 1))
-            (CommRingOps.mul (CommRingOps.sub (Fp61.ofNat 1) (Fp61.ofNat (if q then 1 else 0)))
-              CommRingOps.one))
-          (CommRingOps.add
-            (CommRingOps.mul (Fp61.ofNat (if pos then 1 else 0))
-              (CommRingOps.mul (Fp61.ofNat (if q then 1 else 0)) CommRingOps.one))
-            CommRingOps.zero)) = Fp61.ofNat 0 ↔
-      (if pos then q else !q) = false := by
+/-- The gate on a row that holds a command: the observation `q` is the one required. -/
+private theorem gate_used (pos q : Bool) :
+    CommRingOps.mul (Fp61.ofNat 1) (CommRingOps.mul
+      (CommRingOps.sub (Fp61.ofNat (if pos then 0 else 1)) (Fp61.ofNat (if q then 1 else 0)))
+      CommRingOps.one) = Fp61.ofNat 0 ↔ (if pos then q else !q) = false := by
   cases pos <;> cases q <;> decide
 
-/-- The EDB bit read off the Stratum-0 facts agrees with any stable model. -/
+/-- **The descriptor holds exactly when every command's observation is the one it requires**, for
+every witness. -/
+theorem compilePolicyDescriptor_sat (ps : List Policy) (logRows : Nat) (hFit : ps.length ≤ 1 <<< logRows)
+    (facts : List (Rule PolicyAtom)) (w : TableAssignment) :
+    Sat (compilePolicyDescriptor ps logRows) (datalogBasePub ps facts) w ↔
+      ∀ p ∈ ps, (if isPositiveViolation p then facts.any (fun rl => rl.head == clauseQueryAtom p)
+        else !facts.any (fun rl => rl.head == clauseQueryAtom p)) = false := by
+  have hGate : ∀ r, r < 1 <<< logRows →
+      (evalEmitExpr (policyRowEnv ps logRows (datalogBasePub ps facts) w r)
+          (.mul [.col "used", .sub (.col "want") (.col "edb_bit")]) = Fp61.ofNat 0 ↔
+        ∀ p, ps[r]? = some p →
+          (if isPositiveViolation p then facts.any (fun rl => rl.head == clauseQueryAtom p)
+            else !facts.any (fun rl => rl.head == clauseQueryAtom p)) = false) := by
+    intro r hr
+    obtain ⟨hU, hW, hE⟩ := policyRowEnv_vals ps logRows facts w hr
+    simp only [evalEmitExpr, evalEmitMul, hU, hW, hE]
+    cases hp : ps[r]? with
+    | none => simp only [Option.map_none, Option.getD_none, reduceCtorEq, false_implies, implies_true,
+        iff_true]; decide
+    | some p =>
+      simp only [Option.map_some, Option.getD_some, Option.some.injEq, forall_eq']
+      exact gate_used _ _
+  have hSat : Sat (compilePolicyDescriptor ps logRows) (datalogBasePub ps facts) w ↔
+      ∀ r, r < 1 <<< logRows →
+        evalEmitExpr (policyRowEnv ps logRows (datalogBasePub ps facts) w r)
+          (.mul [.col "used", .sub (.col "want") (.col "edb_bit")]) = Fp61.ofNat 0 := by
+    have h : polyGateSat (compilePolicyDescriptor ps logRows) (datalogBasePub ps facts) w
+        ⟨"observation_as_required", "policy_clause", .mul [.col "used", .sub (.col "want") (.col "edb_bit")]⟩ =
+        (List.range (1 <<< logRows)).all fun r =>
+          evalEmitExpr (policyRowEnv ps logRows (datalogBasePub ps facts) w r)
+            (.mul [.col "used", .sub (.col "want") (.col "edb_bit")]) == Fp61.ofNat 0 := rfl
+    constructor
+    · intro hS r hr
+      have := hS.1 _ List.mem_cons_self
+      rw [h, List.all_eq_true] at this
+      exact eq_of_beq (this r (List.mem_range.mpr hr))
+    · intro hR
+      refine ⟨fun g hg => ?_, fun _ h => (List.not_mem_nil h).elim, fun _ h => (List.not_mem_nil h).elim,
+        fun _ h => (List.not_mem_nil h).elim⟩
+      rw [List.mem_singleton.mp hg, h, List.all_eq_true]
+      exact fun r hr => beq_iff_eq.mpr (hR r (List.mem_range.mp hr))
+  rw [hSat]
+  constructor
+  · intro hR p hp
+    obtain ⟨r, hr, rfl⟩ := List.mem_iff_getElem.mp hp
+    exact (hGate r (Nat.lt_of_lt_of_le hr hFit)).mp (hR r (Nat.lt_of_lt_of_le hr hFit)) _
+      (List.getElem?_eq_getElem hr)
+  · intro hP r hr
+    exact (hGate r hr).mpr fun p hp => hP p (List.mem_of_getElem? hp)
+
+/-- A model's stratum 0 is the observations. -/
 private theorem facts_any_eq_model {facts : List (Rule PolicyAtom)} {M : DB PolicyAtom}
     (hStr0 : ∀ a, policyStratum (policyAtomPred a) = 0 → (M a = true ↔ ∃ r ∈ facts, r.head = a))
     (p : Policy) :
     facts.any (fun rl => rl.head == clauseQueryAtom p) = M (clauseQueryAtom p) := by
   apply Bool.eq_iff_iff.mpr
   rw [List.any_eq_true, hStr0 (clauseQueryAtom p) (clauseQueryAtom_stratum p)]
-  constructor
-  · rintro ⟨rl, hrl, hEq⟩; exact ⟨rl, hrl, eq_of_beq hEq⟩
-  · rintro ⟨rl, hrl, hEq⟩; exact ⟨rl, hrl, beq_iff_eq.mpr hEq⟩
+  simp only [beq_iff_eq]
 
-/-- **Stage 2 Verified `Pass` (`sccDatalogToSatPass`)**:
-    Lowers checked 3-stratum Datalog models into `CanonicalDescriptor` `Sat` on `compilePolicyDescriptor ps logRows`. -/
+/-- A stable model holds `permitAll` exactly when the descriptor holds over the same observations. -/
+private theorem permitAll_iff_sat {ps : List Policy} {logRows : Nat} (hFit : ps.length ≤ 1 <<< logRows)
+    {facts : List (Rule PolicyAtom)} (hFacts : IsStratumZeroFacts facts) {M : DB PolicyAtom}
+    (hStab : Stable (facts ++ compilePolicyProg ps) M) (w : TableAssignment) :
+    M .permitAll = true ↔ Sat (compilePolicyDescriptor ps logRows) (datalogBasePub ps facts) w := by
+  obtain ⟨hStr0, hViol, hPerm⟩ := stable_fullPolicyProg_iff hFacts ps hStab
+  rw [hPerm, compilePolicyDescriptor_sat ps logRows hFit]
+  simp only [facts_any_eq_model hStr0]
+  constructor
+  · intro h p hp
+    obtain ⟨idx, hIdx, rfl⟩ := List.mem_iff_getElem.mp hp
+    rw [← hViol idx hIdx]; exact h idx hIdx
+  · intro h idx hIdx
+    rw [hViol idx hIdx]; exact h _ (List.getElem_mem hIdx)
+
+/-- The Datalog program to the descriptor. -/
 def sccDatalogToSatPass (ps : List Policy) (logRows : Nat) (hFit : ps.length ≤ 1 <<< logRows) :
     Pass (checkedPolicyDatalogLang ps) descriptorSatLang where
   fwd bf := (compilePolicyDescriptor ps logRows, datalogBasePub ps bf.1)
-  wit _ _ := honestPolicySatWitness
+  wit _ _ := fun _ _ _ => Fp61.ofNat 0
   back bf _ := evalStrat policyAtomPred policyStratum (bf.1 ++ compilePolicyProg ps) 2
   grade := {}
-  complete bf M hRel := by
-    obtain ⟨_, hStab, _, hNoViol⟩ := hRel
-    obtain ⟨hStr0, hViol, _⟩ := stable_fullPolicyProg_iff bf.2 ps hStab
-    refine ⟨?_, fun _ h => (List.not_mem_nil h).elim, fun _ h => (List.not_mem_nil h).elim,
-      fun _ h => (List.not_mem_nil h).elim⟩
-    intro g hg
-    simp only [compilePolicyDescriptor, List.mem_cons, List.not_mem_nil, or_false] at hg
-    have hVZ : ∀ r, policyRowEnv ps logRows (datalogBasePub ps bf.1) honestPolicySatWitness r "viol" =
-        Fp61.ofNat 0 := fun _ => rfl
-    have hP1 : ∀ r, policyRowEnv ps logRows (datalogBasePub ps bf.1) honestPolicySatWitness r "permit" =
-        Fp61.ofNat 1 := fun _ => rfl
-    have hEdbLt : ∀ r (hlt : r < ps.length),
-        policyRowEnv ps logRows (datalogBasePub ps bf.1) honestPolicySatWitness r "edb_bit" =
-          Fp61.ofNat (if M (clauseQueryAtom ps[r]) then 1 else 0) := by
-      intro r hlt
-      rw [(policyRowEnv_wit ps logRows _ _ r).1, datalogBasePub_edb_lt ps bf.1 hlt,
-        facts_any_eq_model hStr0 ps[r]]
-    have hEdbGe : ∀ r, ps.length ≤ r →
-        policyRowEnv ps logRows (datalogBasePub ps bf.1) honestPolicySatWitness r "edb_bit" =
-          Fp61.ofNat 0 := by
-      intro r hge
-      rw [(policyRowEnv_wit ps logRows _ _ r).1, datalogBasePub_edb_ge ps bf.1 hge]
-    rcases hg with rfl | rfl | rfl | rfl | rfl | rfl
-    · -- `edb_bool`
-      refine (policy_gate_sat_iff ps logRows _ _ "edb_bool" _).mpr fun r _ => ?_
-      simp only [evalEmitExpr, evalEmitMul]
-      by_cases hlt : r < ps.length
-      · rw [hEdbLt r hlt]; exact bool_gate_arith _
-      · rw [hEdbGe r (Nat.le_of_not_lt hlt)]; exact bool_gate_arith false
-    · -- `viol_bool`
-      refine (policy_gate_sat_iff ps logRows _ _ "viol_bool" _).mpr fun r _ => ?_
-      simp only [evalEmitExpr, evalEmitMul]
-      rw [hVZ r]; exact bool_gate_arith false
-    · -- `permit_bool`
-      refine (policy_gate_sat_iff ps logRows _ _ "permit_bool" _).mpr fun r _ => ?_
-      simp only [evalEmitExpr, evalEmitMul]
-      rw [hP1 r]; exact bool_gate_arith true
-    · -- `stratum1_viol_def`
-      refine (policy_gate_sat_iff ps logRows _ _ "stratum1_viol_def" _).mpr fun r hr => ?_
-      simp only [evalEmitExpr, evalEmitAdd, evalEmitMul]
-      by_cases hlt : r < ps.length
-      · obtain ⟨hRT, hRF⟩ := policyRowEnv_req_lt ps logRows (datalogBasePub ps bf.1)
-          honestPolicySatWitness hr hlt
-        rw [hVZ r, hRT, hRF, hEdbLt r hlt]
-        refine (viol_def_arith _ _).mpr ?_
-        rw [← hViol r hlt]; exact hNoViol r hlt
-      · obtain ⟨hRT, hRF⟩ := policyRowEnv_req_ge ps logRows (datalogBasePub ps bf.1)
-          honestPolicySatWitness hr (Nat.le_of_not_lt hlt)
-        rw [hVZ r, hRT, hRF, hEdbGe r (Nat.le_of_not_lt hlt)]
-        decide
-    · -- `stratum2_no_viol`
-      refine (policy_gate_sat_iff ps logRows _ _ "stratum2_no_viol" _).mpr fun r _ => ?_
-      simp only [evalEmitExpr]
-      exact hVZ r
-    · -- `stratum2_root_permit`
-      refine (policy_gate_sat_iff ps logRows _ _ "stratum2_root_permit" _).mpr fun r _ => ?_
-      simp only [evalEmitExpr, evalEmitMul]
-      rw [hP1 r]
-      have hZ : CommRingOps.mul (CommRingOps.sub (Fp61.ofNat 1) (Fp61.ofNat 1)) CommRingOps.one =
-          (CommRingOps.zero : Fp61) := by decide
-      rw [hZ]
-      exact LawfulCommRing.mul_zero _
+  complete bf _ hRel := (permitAll_iff_sat hFit bf.2 hRel.2.1 _).mp hRel.2.2
   sound bf w' hSat := by
-    let prog := bf.1 ++ compilePolicyProg ps
-    let M := evalStrat policyAtomPred policyStratum prog 2
     have hStr := fullPolicyProg_stratified bf.2 ps
-    have hStab : Stable prog M :=
-      evalStrat_stable policyAtomPred policyStratum prog hStr 2 (anyPolicyRule_stratum_le_two prog)
-    obtain ⟨hStr0, hViol, hPermIff⟩ := stable_fullPolicyProg_iff bf.2 ps hStab
-    have hgDef := (policy_gate_sat_iff ps logRows (datalogBasePub ps bf.1) w' "stratum1_viol_def" _).mp
-      (hSat.1 _ (.tail _ (.tail _ (.tail _ (.head _)))))
-    have hgZero := (policy_gate_sat_iff ps logRows (datalogBasePub ps bf.1) w' "stratum2_no_viol" _).mp
-      (hSat.1 _ (.tail _ (.tail _ (.tail _ (.tail _ (.head _))))))
-    have hNoViol : ∀ idx < ps.length, M (.violation idx) = false := by
-      intro idx hIdx
-      have hIdxLt : idx < 1 <<< logRows := Nat.lt_of_lt_of_le hIdx hFit
-      have hrDef := hgDef idx hIdxLt
-      have hrZero := hgZero idx hIdxLt
-      simp only [evalEmitExpr] at hrZero
-      simp only [evalEmitExpr, evalEmitAdd, evalEmitMul] at hrDef
-      obtain ⟨hRT, hRF⟩ := policyRowEnv_req_lt ps logRows (datalogBasePub ps bf.1) w' hIdxLt hIdx
-      have hEdb : policyRowEnv ps logRows (datalogBasePub ps bf.1) w' idx "edb_bit" =
-          Fp61.ofNat (if M (clauseQueryAtom ps[idx]) then 1 else 0) :=
-        (policyRowEnv_wit ps logRows (datalogBasePub ps bf.1) w' idx).1.trans
-          ((datalogBasePub_edb_lt ps bf.1 hIdx).trans
-            (congrArg (fun b : Bool => Fp61.ofNat (if b then 1 else 0))
-              (facts_any_eq_model hStr0 ps[idx])))
-      rw [hrZero, hRT, hRF, hEdb] at hrDef
-      rw [hViol idx hIdx]
-      exact (viol_def_arith _ _).mp hrDef
-    exact ⟨hStr, hStab, hPermIff.mpr hNoViol, hNoViol⟩
+    have hStab := evalStrat_stable policyAtomPred policyStratum (bf.1 ++ compilePolicyProg ps) hStr 2
+      (anyPolicyRule_stratum_le_two _)
+    exact ⟨hStr, hStab, (permitAll_iff_sat hFit bf.2 hStab w').mpr hSat⟩
 
-/-! ## 4. End-to-End `Pass.comp` Pipeline (`policyCompilerPass` & `parsePolicyText_sat_iff`) + `theorem` -/
+/-! ## The composition -/
 
-/-- **Composed 2-Stage Policy Compiler (`policyCompilerPass := Pass.comp ...`)**:
-    `Policy` $\xrightarrow{\text{policyToSccDatalogPass}}$ `SccStratification` Datalog
-    $\xrightarrow{\text{sccDatalogToSatPass}}$ `CanonicalDescriptor` `Sat`! -/
 def policyCompilerPass (ps : List Policy) (logRows : Nat) (hFit : ps.length ≤ 1 <<< logRows) :
     Pass (policyEvalLang ps) descriptorSatLang :=
   Pass.comp (policyToSccDatalogPass ps) (sccDatalogToSatPass ps logRows hFit)
 
-/-- **End-to-End Raw Policy Text Soundness & Completeness (`parsePolicyText_sat_iff`)**:
-    For any raw ASCII policy lines `lines : List String` parsing to `ps` (`ps.length ≤ 1 <<< logRows`),
-    the statically compiled `CanonicalDescriptor` `(policyCompilerPass ps logRows hFit).fwd edb` is
-    satisfiable (`∃ w, Sat ... w`) **if and only if** `evalPolicyProg edb ps = true`! -/
-theorem parsePolicyText_sat_iff (lines : List String) (ps : List Policy)
-    (hParse : parsePolicyLines lines = .ok ps)
-    (logRows : Nat) (hFit : ps.length ≤ 1 <<< logRows) (edb : PolicyEnv) :
-    parsePolicyLines lines = .ok ps ∧
-    ((policyCompilerPass ps logRows hFit).fwd edb).1 = compilePolicyDescriptor ps logRows ∧
-    ((∃ w : TableAssignment,
-        Sat ((policyCompilerPass ps logRows hFit).fwd edb).1
-            ((policyCompilerPass ps logRows hFit).fwd edb).2 w) ↔
-      evalPolicyProg edb ps = true) := by
-  let pass := policyCompilerPass ps logRows hFit
-  refine ⟨hParse, rfl, ?_⟩
-  constructor
-  · rintro ⟨w, hSat⟩
-    exact pass.sound edb w hSat
-  · intro hOk
-    exact ⟨pass.wit edb (), pass.complete edb () hOk⟩
+/-- **A policy's descriptor holds exactly on the observations the policy permits**, whatever the
+witness. -/
+theorem compilePolicyDescriptor_sat_iff (ps : List Policy) (logRows : Nat)
+    (hFit : ps.length ≤ 1 <<< logRows) (edb : PolicyEnv) (w : TableAssignment) :
+    Sat (compilePolicyDescriptor ps logRows) (datalogBasePub ps (edbToBaseFacts edb ps)) w ↔
+      evalPolicyProg edb ps = true := by
+  refine ⟨(policyCompilerPass ps logRows hFit).sound edb w, fun h => ?_⟩
+  have h0 := (policyCompilerPass ps logRows hFit).complete edb () h
+  exact (compilePolicyDescriptor_sat ps logRows hFit _ w).mpr
+    ((compilePolicyDescriptor_sat ps logRows hFit _ _).mp h0)
 
-/-- `theorem` (`falsifier_rule_zero_policy_violation_rejected`):
-    Compile `"forbidRuleZero sudo"` + `"requireBudgetLe 100 gas"` statically from ASCII text:
-    1. `compilePolicyDescriptor` validates (`validateDescriptor = true`) and `compilePolicyProg` passes
-       `checkSccStratification = true`,
-    2. Under a compliant `edbOk`, `checkSatBool` accepts the compiled witness,
-    3. Under `edbBad` where `ruleZeroFired "sudo" = true`, **NO witness `w` satisfies `Sat`**! -/
-theorem falsifier_rule_zero_policy_violation_rejected :
-    let rawLines := ["forbidRuleZero sudo", "requireBudgetLe 100 gas"]
-    let ps : List Policy := [.forbidRuleZero "sudo", .requireBudgetLe "gas" 100]
-    let edbOk : PolicyEnv := {
-      present := fun _ => true, matched := fun _ => true,
-      ruleZeroFired := fun _ => false, spend := fun _ => 80
-    }
-    let edbBad : PolicyEnv := { edbOk with ruleZeroFired := fun s => s == "sudo" }
-    parsePolicyLines rawLines = .ok ps ∧
-    (validateDescriptor (compilePolicyDescriptor ps 1)).isOk = true ∧
-    checkSccStratification policyAtomPred policyStratum (compilePolicyProg ps) = true ∧
-    checkSatBool (compilePolicyDescriptor ps 1)
-      (datalogBasePub ps (edbToBaseFacts edbOk ps)) honestPolicySatWitness = true ∧
-    (∀ anyWit : TableAssignment,
-      ¬ Sat (compilePolicyDescriptor ps 1) (datalogBasePub ps (edbToBaseFacts edbBad ps)) anyWit) := by
-  refine ⟨rfl, by decide, by decide, by decide, fun anyWit hSat => ?_⟩
-  let ps : List Policy := [.forbidRuleZero "sudo", .requireBudgetLe "gas" 100]
-  let edbBad : PolicyEnv := {
-    present := fun _ => true, matched := fun _ => true,
-    ruleZeroFired := fun s => s == "sudo", spend := fun _ => 80
-  }
-  have hOk := (policyCompilerPass ps 1 (by decide)).sound edbBad anyWit hSat
-  change evalPolicyProg edbBad ps = true at hOk
-  have hFalse : evalPolicyProg edbBad ps = false := by decide
-  rw [hFalse] at hOk
-  cases hOk
+/-- The descriptor of a policy text, or why there is none. -/
+def compilePolicyText (lines : List String) (logRows : Nat) :
+    Except String (List Policy × CanonicalDescriptor) := do
+  let ps ← parsePolicyLines lines
+  if ps.length ≤ 1 <<< logRows then pure (ps, compilePolicyDescriptor ps logRows)
+  else throw s!"{ps.length} policy lines do not fit {1 <<< logRows} rows"
+
+/-- **From text**: when a policy text compiles, its descriptor holds exactly on the observations
+that the parsed policy permits. -/
+theorem compilePolicyText_sat_iff {lines : List String} {logRows : Nat} {ps : List Policy}
+    {d : CanonicalDescriptor} (h : compilePolicyText lines logRows = .ok (ps, d)) :
+    parsePolicyLines lines = .ok ps ∧ ∀ (edb : PolicyEnv) (w : TableAssignment),
+      Sat d (datalogBasePub ps (edbToBaseFacts edb ps)) w ↔ evalPolicyProg edb ps = true := by
+  unfold compilePolicyText at h
+  cases hp : parsePolicyLines lines with
+  | error e => rw [hp] at h; cases h
+  | ok qs =>
+    rw [hp] at h
+    simp only [bind, Except.bind, pure, Except.pure] at h
+    split at h
+    · rename_i hFit
+      cases h
+      exact ⟨rfl, compilePolicyDescriptor_sat_iff ps logRows hFit⟩
+    · cases h
+
+/-- Every well-formed policy that fits compiles from its printed text. -/
+theorem compilePolicyText_print {ps : List Policy} {logRows : Nat} (hwf : ∀ p ∈ ps, p.wf = true)
+    (hFit : ps.length ≤ 1 <<< logRows) :
+    compilePolicyText (printPolicyLines ps) logRows = .ok (ps, compilePolicyDescriptor ps logRows) := by
+  unfold compilePolicyText
+  rw [parsePolicyLines_printPolicyLines_roundtrip ps hwf]
+  simp only [bind, Except.bind, ite_eq_left hFit]
+  rfl
+
+/-! ## An example -/
+
+private def exampleLines : List String := ["forbidRuleZero sudo", "requireBudgetLe 100 gas"]
+
+private def exampleEnv (sudo : Bool) (gas : Nat) : PolicyEnv :=
+  { present := fun _ => true, matched := fun _ => true,
+    ruleZeroFired := fun s => sudo && s == "sudo", spend := fun _ => gas }
+
+private def exampleHolds (env : PolicyEnv) : Option Bool :=
+  (compilePolicyText exampleLines 1).toOption.map fun (ps, d) =>
+    (validateDescriptor d).isOk &&
+      checkSatBool d (datalogBasePub ps (edbToBaseFacts env ps)) fun _ _ _ => Fp61.ofNat 0
+
+#guard exampleHolds (exampleEnv false 80) == some true
+#guard exampleHolds (exampleEnv true 80) == some false
+#guard exampleHolds (exampleEnv false 101) == some false
+#guard (compilePolicyText exampleLines 0).toOption.isNone
 
 end Dsig.Policy
+
+#assert_std_axioms Dsig.Policy.compilePolicyText_sat_iff Dsig.Policy.compilePolicyText_print
