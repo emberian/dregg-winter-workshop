@@ -94,6 +94,23 @@ def AState.srcOf (e : Elf) (A : AState) : Src → Option AVal
 def AState.links (e : Elf) (A : AState) (srcs : List Src) : Option (List AVal) :=
   if srcs.all (fun x => (A.srcOf e x).isSome) then some (srcs.map fun x => (A.srcOf e x).getD (.const 0)) else none
 
+/-- `AState.links` with each source computed once. -/
+def AState.linksF (e : Elf) (A : AState) (srcs : List Src) : Option (List AVal) := srcs.mapM (A.srcOf e)
+
+@[csimp] theorem AState.links_eq_F : @AState.links = @AState.linksF := by
+  funext e A srcs
+  simp only [AState.links, AState.linksF]
+  induction srcs with
+  | nil => rfl
+  | cons x xs ih =>
+    rw [List.mapM_cons, ← ih]
+    cases hx : A.srcOf e x with
+    | none => simp [hx]
+    | some y =>
+      by_cases h : xs.all (fun x => (A.srcOf e x).isSome) = true
+      · simp [hx, h]
+      · simp [hx, h]
+
 /-! ## A segment of the plan -/
 
 /-- `reps` instances in a row of the region of `n` instructions from `pc` along `dirs`, with input

@@ -8,7 +8,8 @@ of the program headers and `e_entry` alone. `parse` reads an ELF32 or ELF64 file
 rejects it unless it is little-endian, `EM_RISCV`, `ET_EXEC`, its `PT_LOAD` segments lie
 inside the file with `p_filesz ≤ p_memsz`, none is both writable and executable, no two
 overlap, and the entry point is 4-byte aligned inside an executable segment. Section
-headers are not read.
+headers are not read. `parse_imageOk`: the segments of a parsed file fit the address space
+and do not overlap (`imageOk`), which is what the lifter's theorems ask of an image.
 
 `Elf.initState` is the specification's initial state: every `PT_LOAD` segment's file
 bytes at `p_vaddr`, then zeros up to `p_memsz`, over an all-zero memory; pc = `e_entry`;
@@ -34,6 +35,12 @@ structure Segment where
 def Segment.image (seg : Segment) : List UInt8 :=
   seg.data.toList ++ List.replicate (seg.memsz.toNat - seg.data.size) 0
 
+/-- A segment's bytes fit the address space and its file bytes fit its memory size. -/
+def Segment.fits (s : Segment) : Bool := s.data.size ≤ s.memsz.toNat && s.vaddr.toNat + s.memsz.toNat ≤ 2 ^ 64
+
+def Segment.apart (s t : Segment) : Bool :=
+  s.vaddr.toNat + s.memsz.toNat ≤ t.vaddr.toNat || t.vaddr.toNat + t.memsz.toNat ≤ s.vaddr.toNat
+
 structure Elf where
   is64 : Bool
   entry : UInt64
@@ -51,7 +58,11 @@ def PT_LOAD : UInt64 := 1
 def PF_X : UInt32 := 1
 def PF_W : UInt32 := 2
 
-def parse (b : ByteArray) : Except String Elf := do
+/-- The segments fit and no two overlap. -/
+def imageOk (e : Elf) : Bool := e.segments.all Segment.fits && e.segments.Pairwise (fun s t => s.apart t)
+
+/-- The file's program headers and entry point, each header checked by itself. -/
+def parseHeaders (b : ByteArray) : Except String Elf := do
   if b.size < 52 then throw "too short for an ELF header"
   unless b[0]! == 0x7f && b[1]! == 0x45 && b[2]! == 0x4c && b[3]! == 0x46 do throw "not an ELF file"
   let is64 ← match b[4]! with
@@ -77,19 +88,31 @@ def parse (b : ByteArray) : Except String Elf := do
       if is64 then (le b (p + 4) 4, le b (p + 8) 8, le b (p + 16) 8, le b (p + 32) 8, le b (p + 40) 8)
       else (le b (p + 24) 4, le b (p + 4) 4, le b (p + 8) 4, le b (p + 16) 4, le b (p + 20) 4)
     if off.toNat + filesz.toNat > b.size then throw s!"segment {i} outside the file"
-    if filesz > memsz then throw s!"segment {i}: p_filesz > p_memsz"
     let flags := flags.toUInt32
     if flags &&& PF_W != 0 && flags &&& PF_X != 0 then throw s!"segment {i} is writable and executable"
     if vaddr.toNat + memsz.toNat > (if is64 then 2 ^ 64 else 2 ^ 32) then
       throw s!"segment {i} outside the address space"
-    for s in segs do
-      if vaddr.toNat < s.vaddr.toNat + s.memsz.toNat && s.vaddr.toNat < vaddr.toNat + memsz.toNat then
-        throw s!"segment {i} overlaps another"
     segs := segs.push ⟨vaddr, b.extract off.toNat (off.toNat + filesz.toNat), memsz, flags⟩
   unless entry &&& 3 == 0 do throw "entry point not 4-byte aligned"
   unless segs.any (fun s => s.flags &&& PF_X != 0 && s.vaddr ≤ entry && entry.toNat < s.vaddr.toNat + s.memsz.toNat) do
     throw "entry point outside the executable segments"
   return ⟨is64, entry, segs.toList⟩
+
+/-- A RISC-V executable whose segments fit and do not overlap. -/
+def parse (b : ByteArray) : Except String Elf :=
+  (parseHeaders b).bind fun e =>
+    if e.imageOk then .ok e else .error "two segments overlap, or one has p_filesz > p_memsz"
+
+theorem parse_imageOk {b : ByteArray} {e : Elf} (h : parse b = .ok e) : e.imageOk = true := by
+  unfold parse at h
+  cases hp : parseHeaders b with
+  | error _ => rw [hp] at h; cases h
+  | ok e' =>
+    rw [hp] at h
+    simp only [Except.bind] at h
+    split at h
+    · rename_i hk; cases h; exact hk
+    · cases h
 
 /-- The specification's initial memory: the segments' images over zeros. -/
 def initMem (e : Elf) : Mem :=

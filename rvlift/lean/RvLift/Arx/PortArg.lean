@@ -76,6 +76,16 @@ theorem posTriples_mem {n : Nat} : ∀ {ws : List Nat}, (∀ a ∈ ws, a < n) �
     · exact ⟨h _ (by simp), h _ (by simp), h _ (by simp)⟩
     · exact posTriples_mem (fun y hy => h y (by simp [hy])) x hx
 
+/-- Positions whose count is a multiple of three are all read: none is left over. -/
+theorem posTriples_length : ∀ {ws : List Nat}, ws.length % 3 = 0 → ws.length = 3 * (posTriples ws).length
+  | [], _ => rfl
+  | [_], h => by simp at h
+  | [_, _], h => by simp at h
+  | _ :: _ :: _ :: t, h => by
+    have := posTriples_length (ws := t) (by simp only [List.length_cons] at h; omega)
+    simp only [posTriples, List.length_cons]
+    omega
+
 /-! ## A page table as digit tables -/
 
 /-- The tables of the digits: a digit of the cell's number, from bit `s` on, gives those bits of the
@@ -136,11 +146,12 @@ variable (L : PortLayout)
 /-- Twist's digits: the cell's number, then the page's. -/
 def digits : List Nat := L.lows ++ [L.map.high]
 
-/-- The receiver's check: the page table's, the digits' widths (their indicators fit one word), and
-the accesses' count and positions. -/
+/-- The receiver's check: the page table's, the digits' widths (their indicators fit one word), the
+accesses' count and positions, and that every word of the call is in an access (`posTriples_length`). -/
 def ok (e : Elf) : Bool :=
   L.map.ok e && L.lows.sum == L.map.low && L.digits.all (0 < ·) && decide ((L.digits.map fun w => 2 ^ w - 1).sum ≤ 64) &&
-    decide (0 < (posTriples L.ws).length) && decide ((posTriples L.ws).length ≤ 2 ^ L.τ) && L.ws.all (· < 2 ^ L.k)
+    decide (0 < (posTriples L.ws).length) && decide ((posTriples L.ws).length ≤ 2 ^ L.τ) && L.ws.all (· < 2 ^ L.k) &&
+    L.ws.length % 3 == 0
 
 /-- The host words of cycle `j`: access `j`, and past the last one a read of what it wrote. -/
 def cycle (j : Nat) : Nat × Nat × Nat :=
@@ -221,7 +232,7 @@ theorem portValid_of_accepted {F : ChallengeField} {node : Nat → F.E} (hn : No
     PortValid e (triples (L.ws.map host)) := by
   obtain ⟨dig, P, hcount⟩ := hacc
   simp only [PortLayout.ok, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, List.all_eq_true] at hok
-  obtain ⟨⟨⟨⟨⟨⟨hm, hlow⟩, hpos⟩, hused⟩, hN0⟩, hN⟩, hws⟩ := hok
+  obtain ⟨⟨⟨⟨⟨⟨⟨hm, hlow⟩, hpos⟩, hused⟩, hN0⟩, hN⟩, hws⟩, -⟩ := hok
   have hcyc := L.cycle_lt hN0 hws
   have hlen : L.digits.length ≤ 64 := Nat.le_trans (length_le_sum _ hpos) hused
   have hsum : L.digits.sum = L.map.bits := by simp [PortLayout.digits, PageMap.bits, hlow]
@@ -290,10 +301,16 @@ def framebufferLayout (k τ : Nat) (ws : List Nat) : PortLayout := ⟨framebuffe
 /-- **The guest `framebuffer` has a checked layout**, for any host positions of its 24,513 accesses. -/
 theorem framebuffer_layout (e : Elf) (h : e.segments.map segHead =
     [(0x200000, 0x1c8, 4), (0x200800, 0x2fc, 5), (0x200b00, 0x19, 4), (0x201000, 0x8000, 6)]) {k : Nat} {ws : List Nat}
-    (hn : (posTriples ws).length = 24513) (hw : ∀ a ∈ ws, a < 2 ^ k) : (framebufferLayout k 15 ws).ok e = true := by
+    (hlen : ws.length = 3 * 24513) (hw : ∀ a ∈ ws, a < 2 ^ k) : (framebufferLayout k 15 ws).ok e = true := by
   have hall : ws.all (· < 2 ^ k) = true := List.all_eq_true.2 fun a ha => decide_eq_true (hw a ha)
+  have hn : (posTriples ws).length = 24513 := by
+    have := posTriples_length (ws := ws) (by omega)
+    omega
   unfold PortLayout.ok
-  rw [show (framebufferLayout k 15 ws).ws.all (· < 2 ^ (framebufferLayout k 15 ws).k) = true from hall, Bool.and_true]
+  rw [show (framebufferLayout k 15 ws).ws.all (· < 2 ^ (framebufferLayout k 15 ws).k) = true from hall, Bool.and_true,
+    show ((framebufferLayout k 15 ws).ws.length % 3 == 0) = true from by
+      show (ws.length % 3 == 0) = true
+      rw [hlen]; rfl, Bool.and_true]
   simp only [framebufferLayout, framebuffer_ok e h, hn, Bool.true_and, PortLayout.digits]
   rfl
 

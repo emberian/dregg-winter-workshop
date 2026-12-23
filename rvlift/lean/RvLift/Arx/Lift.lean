@@ -174,7 +174,8 @@ structure Quo where
 /-- The ops written so far after `nin` inputs; the next op's register is `nin + ops.size`.
 `memo` names, for some ops, a register written earlier with that op: a hint, which `B.find`
 checks against `ops` before using it, so nothing is assumed of it. `quos` lists the quotients the
-program takes as free input words, for the prover, who has to supply them; no theorem reads it. -/
+program takes as free input words, for the prover, who has to supply them; `St.divWrite` takes the
+next of the instance's free words by their count. -/
 structure B where
   nin : Nat
   ops : Array AOp
@@ -1054,14 +1055,15 @@ def anfBlock (k : Nat) (T : List Word → Word) : List AOp := Id.run do
     else
       ops := ops.push (.andx (mono[S - 2 ^ top]!) top zr)
       mono := mono.push (k + ops.size - 1)
+  let vals : Array Word := (Array.range (2 ^ k)).map fun U => T (subsetBits k U)
   let coef (S : Nat) : Word :=
-    ((List.range (2 ^ k)).filter fun U => U &&& S == U).foldl (fun acc U => acc ^^^ T (subsetBits k U)) 0
-  let mut terms : List (Nat × Dsig.Compiler.Arx.Sh) := []
+    (List.range (2 ^ k)).foldl (fun acc U => if U &&& S == U then acc ^^^ vals[U]! else acc) 0
+  let mut terms : Array (Nat × Dsig.Compiler.Arx.Sh) := #[]
   for S in List.range' 1 (2 ^ k - 1) do
     let c := coef S
     for t in List.range 64 do
-      if c.getLsbD t then terms := terms ++ [(mono[S]!, .shl t)]
-  ops := ops.push (.lin (coef 0) terms)
+      if c.getLsbD t then terms := terms.push (mono[S]!, .shl t)
+  ops := ops.push (.lin (coef 0) terms.toList)
   return ops.toList
 
 /-- Bit `p` of register `r`, for each `p`: a shift and a mask, no advice. -/

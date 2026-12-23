@@ -4,7 +4,7 @@ import RvLift.Arx.PlanFile
 `rv-recv PROGRAM.elf PLANDIR OUTDIR [--profile]`: the receiver of a whole-guest proof, up to the proof check.
 It reads the ELF and the plan's hints `PLANDIR/plan.txt` (the ELF's SHA-256, the public output, the
 segments: `RvLift.Arx.PlanFile.parsePlan`) and nothing else of the prover's: no instance, no program.
-It checks the ELF's hash and its image (`Elf.imageOk`), computes the expansion from the ELF's entry
+It checks the ELF's hash and class (its image is checked by `Elf.parse`: `Elf.parse_imageOk`), computes the expansion from the ELF's entry
 state (`RvLift.Arx.PlanFile.expandBy`, which is `Tier.expand` of the segment tier by
 `expandBy_expand`: hypothesis `hx` of `RvLift.Arx.whole_received`), checks that the final abstract
 state is the exit call with code `0` and the whole public output (`AState.exits`: hypothesis `hex`),
@@ -83,7 +83,7 @@ def recv (elfPath planDir outDir : String) (prof : Bool) : IO UInt32 := do
     | .error e => IO.eprintln e; return 2
   let sha := Sha256.hex (Sha256.hash bytes)
   unless sha == h.elf do IO.eprintln s!"the plan is for the ELF {h.elf}, this ELF is {sha}"; return 1
-  unless elf.imageOk do IO.eprintln "the ELF's segments overlap or do not fit"; return 1
+  unless elf.is64 do IO.eprintln s!"{elfPath}: an ELF32 file; this machine is RV64IM"; return 1
   let t1 ← IO.monoMsNow
   let some (Af, yss) := expandBy elf h.pub (AState.init elf) 0 h.segs
     | IO.eprintln s!"the plan does not expand: {diagnose elf h.pub h.segs}"; return 1

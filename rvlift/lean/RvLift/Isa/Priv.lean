@@ -9,8 +9,9 @@ instruction (`execLen`, unchanged), a CSR instruction, `mret`, or a trap.
 
 What a cell becomes is data. `PTerm` is a term over the cells at the step's start; a `Writes` is a list of
 (cell, term). `PrivTable` holds the ones the architecture fixes: the interrupt lines, the entry of a trap,
-`mret`, and each CSR's read and its (legalized) write. This module fixes the table's form and holds no values: a table
-is an argument of `MState.step`. The one derived from the official Sail model is `RvLift.SailBridge.machineTable`
+`mret`, and each CSR's read and its (legalized) write. A table is an argument of `MState.step`; what this module fixes
+itself is the encoding of `mret` and of the CSR forms, the CLINT's two addresses (`clintCell`), and which bits of
+`mip` a write reaches. The one derived from the official Sail model is `RvLift.SailBridge.machineTable`
 (`rvlift/sail-bridge`), and `mstep_is_sail` there says that `MState.step machineTable` is Sail's step.
 -/
 

@@ -13,7 +13,7 @@ executed as the base instructions they stand for (`RvLift.Isa.decode16`).
   output bytes committed so far, and whether the machine runs, halted with an exit
   code, or stopped at a fault (abnormal termination, `RvLift.Isa.Fault`).
 
-The ECALL interface is in `RvLift.Isa.Exec`.
+The ECALL interface is `ecallExec`, in `RvLift.Isa.Sem`.
 -/
 
 namespace RvLift.Isa
@@ -65,7 +65,7 @@ inductive Fault where
   /-- Neither the 16-bit parcel nor the 32-bit word at the pc is an instruction; `w` is that word. -/
   | illegal (pc : Word) (w : BitVec 32)
   | ebreak (pc : Word)
-  /-- An ECALL outside the interface of `RvLift.Isa.Exec` (the call number `a7` or a
+  /-- An ECALL outside the interface of `RvLift.Isa.Sem` (the call number `a7` or a
   file descriptor it does not define). -/
   | ecall (pc a7 a0 : Word)
   deriving DecidableEq, Repr

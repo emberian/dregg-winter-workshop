@@ -216,11 +216,12 @@ theorem arxTmpl_rel_of {R : Rels} (hR : ArxComplete R) {p : Prog 64} (hf : p.Fit
 
 /-- The relations of a node with a prover for each of a guest's two names: under `arx` it reads the
 parameters as a program that fits the format and runs it; under `rvmem` it accepts what the memory
-coprocessor accepts for the images with those parameters. -/
+coprocessor accepts for the images with those parameters; it accepts nothing under another name. -/
 def rvNode (F : Dsig.BinField.ChallengeField) (node : Nat → F.E) : Rels := fun tag params i o =>
   if tag = "arx" then ∃ p : Prog 64, p.Fits ∧ (arxCo 64 p).params = params ∧ (arxCo 64 p).Rel i o
-  else ∀ e, memParams e = params → ∃ (L : PortLayout) (host : Nat → Word),
+  else if tag = "rvmem" then ∀ e, memParams e = params → ∃ (L : PortLayout) (host : Nat → Word),
     L.ok e = true ∧ i = L.ws.map host ∧ PortAccepted F node e L host
+  else False
 
 section Node
 variable (F : Dsig.BinField.ChallengeField) (node : Nat → F.E)
@@ -236,7 +237,7 @@ theorem rvNode_arxComplete : ArxComplete (rvNode F node) := fun p hp i o h => by
   exact ⟨p, hp, rfl, h⟩
 
 theorem rvNode_memAccepted (e : Elf) : MemAccepted F node (rvNode F node) e := fun i o h => by
-  rw [rvNode, ite_eq_right (by decide)] at h
+  rw [rvNode, ite_eq_right (by decide), ite_eq_left rfl] at h
   exact h e rfl
 
 end Node

@@ -6,8 +6,8 @@ import RvLift.Isa.Decode
 `decode16 h` is the base instruction a 16-bit parcel stands for (the Zca forms of RV64: the C
 extension without its floating-point loads and stores), or `none` for an illegal parcel. A
 compressed form has no meaning of its own: Sail's `execute` of one is `ExecuteAs` its base form,
-and the hart steps over 2 bytes. `SailBridge.Decode16` proves `decode16` equal to Sail's decoder
-followed by that expansion, for every parcel.
+and the hart steps over 2 bytes. `decode16_sail` (`SailBridge.DecodeSail16`) proves `decode16` equal to
+Sail's decoder followed by that expansion, with Zca enabled.
 
 Quadrant 3 (`h[1:0] = 3`) is the first half of a 32-bit instruction, not a compressed form. The
 hints of the manual decode as Sail decodes them: `c.nop` with an immediate, `c.lui`, `c.li`,

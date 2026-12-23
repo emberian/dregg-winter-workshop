@@ -34,6 +34,7 @@ partial def parseOpts : List String → Opts → Except String Opts
     | some k => parseOpts rest { o with fuel := k }
     | none => .error s!"--fuel {n}"
   | a :: rest, o =>
+    if a.startsWith "--" then .error s!"unknown option {a}" else
     if o.elf.isNone then parseOpts rest { o with elf := some a }
     else if o.input.isNone then parseOpts rest { o with input := some a }
     else .error s!"unexpected argument {a}"

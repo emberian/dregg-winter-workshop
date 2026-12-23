@@ -6,9 +6,8 @@ import RvLift.Isa.Decode
 `decode_encode`: for every instruction whose B or J offset is even (the only offsets
 those formats can express), `decode (encode i) = some i`. With `encode` written field
 by field after the manual's format tables (`encR`, `encI`, `encS`, `encB`, `encU`,
-`encJ`), this is the statement that `decode` reads each format's fields where the manual
-puts them and maps each opcode/funct3/funct7 combination to the instruction the manual
-names.
+`encJ`), `decode` reads back each field `encode` wrote. That `decode` is the architecture's
+decoder is proved against Sail's in `rvlift/sail-bridge`.
 -/
 
 namespace RvLift.Isa

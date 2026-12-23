@@ -7,9 +7,8 @@ import RvLift.Arx.Lift
 `Elf.imageByte` is a byte of the loaded image (each segment's file bytes, zero-filled to its
 memory size, zero outside the segments), `Elf.codeWord` the 32-bit word at an address of it, and
 `Elf.romByte` a byte of a segment that is not writable (text and read-only data), `none`
-elsewhere. `Elf.cfgOf` is the lifter's configuration for a region of that program; a region's
-receiver computes the same configuration from the ELF. `initMem_eq`: when the segments fit the
-address space and do not overlap (`Elf.imageOk`, which `Elf.parse` checks), the specification's
+elsewhere. `initMem_eq`: when the segments fit the address space and do not overlap
+(`Elf.imageOk`, which holds of every parsed file: `Elf.parse_imageOk`), the specification's
 initial memory is the image.
 -/
 
@@ -32,10 +31,6 @@ def Elf.romByte (e : Elf) (a : Word) : Option (BitVec 8) :=
 
 /-- The 32-bit word at `a` of the loaded image. -/
 def Elf.codeWord (e : Elf) (a : Word) : BitVec 32 := Mem.read32 e.imageByte a
-
-/-- The lifter's configuration for a region of `e` with inputs `srcs` and known registers. -/
-def Elf.cfgOf (e : Elf) (srcs : List Src) (known : List (Reg × Word)) : Cfg :=
-  { code := e.codeWord, rom := e.romByte, srcs, known }
 
 end RvLift
 
@@ -96,15 +91,6 @@ end RvLift
 
 namespace RvLift
 open RvLift.Isa RvLift.Isa.Mem
-
-/-- A segment's bytes fit the address space and its file bytes fit its memory size. -/
-def Segment.fits (s : Segment) : Bool := s.data.size ≤ s.memsz.toNat && s.vaddr.toNat + s.memsz.toNat ≤ 2 ^ 64
-
-def Segment.apart (s t : Segment) : Bool :=
-  s.vaddr.toNat + s.memsz.toNat ≤ t.vaddr.toNat || t.vaddr.toNat + t.memsz.toNat ≤ s.vaddr.toNat
-
-/-- The segments fit and do not overlap (`Elf.parse` checks this). -/
-def Elf.imageOk (e : Elf) : Bool := e.segments.all Segment.fits && e.segments.Pairwise (fun s t => s.apart t)
 
 theorem seg_write (seg : Segment) (h : seg.fits = true) (m : Mem) (x : Word) :
     m.writeBytes seg.vaddr.toBitVec (seg.image.map UInt8.toBitVec) x =

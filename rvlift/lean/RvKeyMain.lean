@@ -21,6 +21,7 @@ def derive (elfPath planDir outDir : String) : IO UInt32 := do
     | .error e => IO.eprintln e; return 2
   let sha := Sha256.hex (Sha256.hash bytes)
   unless sha == h.elf do IO.eprintln s!"the plan is for the ELF {h.elf}, this ELF is {sha}"; return 1
+  unless elf.is64 do IO.eprintln s!"{elfPath}: an ELF32 file; this machine is RV64IM"; return 1
   let g : Guest := ⟨elf, h.pub, h.segs⟩
   let some (_, yss, K₀) := g.rawKey
     | IO.eprintln "the guest has no key: the plan does not expand (rv-recv says where) or does not end at the exit call"; return 1
