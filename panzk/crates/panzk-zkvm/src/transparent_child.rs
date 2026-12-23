@@ -20,7 +20,7 @@
 //!   executes a book on it.
 //! * [`q22_leaf_child`] and [`TransparentChild::fixture_files`] are the fixture the Lean emitter
 //!   reads (`artifacts/sem_vm/transparent_q22/`, written by the
-//!   `transparent_child_fixture` example and compared by the `transparent_child` integration tests).
+//!   `record_shapes` example and compared by the `transparent_child` integration tests).
 //!
 //! The run positions and claims are collected by a thread-local log that the verifier's
 //! coprocessor runs append to only while a recording is active.
@@ -596,6 +596,7 @@ impl<E: SemField> TransparentChild<'_, E> {
             writeln!(shape, "{family} {run} {}", words.join(" ")).unwrap();
         }
         writeln!(shape, "trace_shape {:?}", self.proof.trace_shape).unwrap();
+        writeln!(shape, "statement_words {}", 15 + self.statement.args.len() + self.statement.outs.len()).unwrap();
 
         Ok(vec![("header.txt", header), ("cursors.txt", cursors), ("calls.txt", calls), ("shape.txt", shape)])
     }

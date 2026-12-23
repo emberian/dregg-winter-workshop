@@ -71,8 +71,6 @@ pub fn shape_files_of<E: SemField>(c: &TransparentChild<'_, E>) -> Result<Vec<(&
     runs += &line("end closing".into(), &trace.closing_parameters());
     let mut files = c.fixture_files(&trace)?;
     files.push(("runs.txt", runs));
-    let words = 15 + c.statement.args.len() + c.statement.outs.len();
-    files.iter_mut().filter(|f| f.0 == "shape.txt").for_each(|f| f.1 += &format!("statement_words {words}\n"));
     Ok(files)
 }
 
@@ -178,25 +176,19 @@ impl FoldBook {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::solana_squared::step::{Auth, Keys, Moves, StepLeg, Transaction, ZERO, account, tx_of};
+/// The form whose fold is emitted beside this crate (`scripts/emit-all panzk/solana-squared-fold`).
+pub mod form {
+    use super::super::{Auth, Keys, Moves, StepLeg, Transaction, ZERO, account, tx_of};
+    use super::{Batch, Child, Crossing, Flows, Ledger, Root, StepError};
 
-    const INST: Root = [11, 22, 33, 44];
-    const E80: BinZkProfile = BinZkProfile::Everyday80;
-    const A: Root = [1, 0, 0, 0];
-    const B: Root = [2, 0, 0, 0];
-    const L1: Root = [900, 0, 0, 0];
-
-    fn dir() -> std::path::PathBuf {
-        std::env::var_os("SSQ_FOLD_DIR")
-            .map_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/artifacts/sem_vm/solana_squared_fold").into(), Into::into)
-    }
+    pub const INST: Root = [11, 22, 33, 44];
+    pub const A: Root = [1, 0, 0, 0];
+    pub const B: Root = [2, 0, 0, 0];
+    pub const L1: Root = [900, 0, 0, 0];
 
     /// A batch of the form folded here: a deposit to `a`, a transfer of `n` from `a` to `b` with a fee of 5, and
     /// an exit of `n - 50` from `b`.
-    fn batch(from: &Ledger, keys: &[Keys; 2], inst: Root, n: u64) -> (Batch, Flows) {
+    pub fn batch(from: &Ledger, keys: &[Keys; 2], inst: Root, n: u64) -> (Batch, Flows) {
         let mut b = Batch::new(inst, from);
         b.deposit(A, 1_000 + n).unwrap();
         let mut transact = |salt: u64, legs: &[(usize, i64)], exits: Vec<Crossing>, fee| {
@@ -219,32 +211,39 @@ mod tests {
         (b, Flows { deposits: vec![Crossing { data: dsig_solana_wire::ledger_run::carried(&A, &[0; 4]), ..Crossing::value(A, 1_000 + n) }], exits: vec![Crossing::value(L1, n - 50)] })
     }
 
-    fn setup() -> ([Keys; 2], Ledger) {
+    /// The keys of `a` and `b`, and a ledger that holds nothing but their accounts.
+    pub fn setup() -> ([Keys; 2], Ledger) {
         let keys = [1, 2].map(|n| Keys::new([n; 32]));
         let accounts = vec![(A, account(&keys[0].vk(), &ZERO)), (B, account(&keys[1].vk(), &ZERO))];
         (keys, Ledger::genesis(accounts, &[]).unwrap())
     }
 
-    /// The shape committed beside the emitter's output is this form's. With `SSQ_FOLD_WRITE` set, write it.
+    /// One batch of the form, proved: what [`super::shape_files`] is taken from.
+    pub fn child() -> Result<Child, StepError> {
+        let (keys, from) = setup();
+        Ok(batch(&from, &keys, INST, 300).0.prove_child([1; 32])?.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::form::{INST, L1, batch, setup};
+    use super::*;
+
+    const E80: BinZkProfile = BinZkProfile::Everyday80;
+
+    fn dir() -> std::path::PathBuf {
+        std::env::var_os("SSQ_FOLD_DIR")
+            .map_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/artifacts/sem_vm/solana_squared_fold").into(), Into::into)
+    }
+
+    /// The shape the emitted book was written for is this form's.
     #[test]
     fn the_shape_is_this_forms() {
-        let (keys, from) = setup();
-        let (b, _) = batch(&from, &keys, INST, 300);
-        let (child, _) = b.prove_child([1; 32]).unwrap();
-        for (name, text) in shape_files(&child).unwrap() {
+        for (name, text) in shape_files(&form::child().unwrap()).unwrap() {
             let path = dir().join(name);
-            if std::env::var_os("SSQ_FOLD_WRITE").is_some() {
-                std::fs::create_dir_all(dir()).unwrap();
-                std::fs::write(&path, &text).unwrap();
-            }
-            let committed = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-            assert!(committed == text, "{name}: run with SSQ_FOLD_WRITE=1 and emit the book again");
-        }
-        // The emitted book's name, once it is there.
-        let book = std::fs::read(dir().join("solana_squared_fold.semstate"));
-        if let (Ok(book), Some(_)) = (book, std::env::var_os("SSQ_FOLD_WRITE")) {
-            let hex: String = SemVmProgram::from_lean_state_book_bytes(&book).unwrap().book_digest().iter().map(|b| format!("{b:02x}")).collect();
-            std::fs::write(dir().join("digest.txt"), hex + "\n").unwrap();
+            let emitted = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            assert!(emitted == text, "{name}: scripts/emit-all panzk/solana-squared-fold");
         }
     }
 

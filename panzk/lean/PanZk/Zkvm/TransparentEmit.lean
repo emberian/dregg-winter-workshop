@@ -13,7 +13,7 @@ import PanZk.Zkvm.TransparentOpening
 /-! # Emitting the transparent child verifier's book
 
 `emit dir` (the executable `panzk-transparent-emit`) reads the receiver's description of one child shape from `dir`
-(written by `panzk-zkvm`'s example `transparent_child_fixture`). A child's coprocessor runs and its claim batch are
+(written by `panzk-zkvm`'s example `record_shapes`). A child's coprocessor runs and its claim batch are
 written for any challenge field (`buildSteps F`); the book, whose regions compute in SemVM's `GF(2^320)`, and the
 opening are of a child over `bin320` (`build_`):
 

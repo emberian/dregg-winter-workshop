@@ -127,9 +127,10 @@ fn the_streams_are_what_a_verifier_hashes() {
     }
 }
 
-/// The files the emitter reads are the rooms' (`<room>-last` beside the room's own). With `SSQ_L1_WRITE` set, write them.
+/// The files the emitter reads are the rooms' (`<room>-last` beside the room's own),
+/// which `record_shapes <dir> last` writes.
 #[test]
-#[ignore = "the directories are not recorded yet"]
+#[ignore = "no job of scripts/artifacts.tsv writes the directories"]
 fn the_shapes_are_the_rooms() {
     for name in ["small", "large"] {
         shape_is(&format!("{name}-last"), room(name).last_wire_files(LastOpening::ROOM).unwrap());

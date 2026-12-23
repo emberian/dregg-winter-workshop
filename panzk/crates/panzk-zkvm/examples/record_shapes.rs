@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! `record_shapes ARTIFACTS [q22|static-reads|fold|l1|last]..`: what Lean's emitters of verifiers read of the proofs those verify.
+//!
+//! A verifier inside a book, or on L1, is emitted for proofs of one shape: where each run's words are in the transcript, the
+//! sponge's calls, the opening's numbers. This proves one statement of each shape with fixed seeds, records the native verifier,
+//! and writes `header.txt`, `cursors.txt`, `calls.txt`, `shape.txt` and `runs.txt` under `ARTIFACTS/sem_vm/` (the crate's
+//! `artifacts` directory, or a staged one):
+//!
+//! * `q22`: `transparent_q22`, leaf 0 of the registered q22 RAM fixture;
+//! * `static-reads`: `transparent_static_reads`, a child whose adjacent link has a group of several hosts;
+//! * `fold`: `solana_squared_fold`, a batch of the folded form;
+//! * `l1`: `solana_squared_l1/<room>`, every room L1 checks proofs in. The room `floor` is recorded from the certificate in
+//!   `ARTIFACTS/zklean_vaultfloor*`.
+//!
+//! These four are the default, and the job `panzk/recorded-shapes` of `scripts/artifacts.tsv`: a change of the proof format or of a
+//! book is followed by the shapes and the programs without anybody recording them. `last` writes the rooms on the last proof's
+//! wire (`solana_squared_l1/<room>-last`), which no job emits.
+
+use std::fmt::Debug;
+use std::path::Path;
+use std::time::Instant;
+
+use panzk_zkvm::solana_squared::self_upgrade::interface;
+use panzk_zkvm::solana_squared::step::{closed, fold, l1, l1_floor, last_wire::LastOpening};
+use panzk_zkvm::transparent_child::{TransparentChild, q22_leaf_child, static_reads_child};
+use panzk_zkvm::zklean::ZkLeanTables;
+use panzk_zkvm::zolean::ZoleanWitness;
+
+type Files = Vec<(&'static str, String)>;
+
+/// Any error of the crate, as it prints itself.
+struct Failed(String);
+
+impl<E: Debug> From<E> for Failed {
+    fn from(e: E) -> Self {
+        Failed(format!("{e:?}"))
+    }
+}
+
+fn child(c: &TransparentChild<'_>) -> Result<Files, Failed> {
+    let trace = c.record()?;
+    if !trace.replay() {
+        return Err(Failed("the recorded streams are not one duplex run".into()));
+    }
+    Ok(fold::shape_files_of(c)?)
+}
+
+fn floor(artifacts: &Path) -> Result<Files, Failed> {
+    let face = interface(artifacts)?;
+    let tables = ZkLeanTables::parse(&std::fs::read_to_string(artifacts.join("zklean_vaultfloor_fixed.zlwit"))?)?;
+    let wit = ZoleanWitness::from_zlwit_in_env(&tables, face.env(), &Default::default())?;
+    Ok(l1_floor::shape_files(face.env(), &wit)?)
+}
+
+fn run() -> Result<(), Failed> {
+    let mut args = std::env::args().skip(1);
+    let artifacts = std::path::PathBuf::from(args.next().ok_or("the artifacts directory")?);
+    let mut families: Vec<String> = args.collect();
+    if families.is_empty() {
+        families = ["q22", "static-reads", "fold", "l1"].map(String::from).into();
+    }
+    let write = |dir: &str, made: &mut dyn FnMut() -> Result<Files, Failed>| -> Result<(), Failed> {
+        let now = Instant::now();
+        let files = made().map_err(|e| Failed(format!("{dir}: {}", e.0)))?;
+        let at = artifacts.join("sem_vm").join(dir);
+        std::fs::create_dir_all(&at)?;
+        for (name, text) in &files {
+            std::fs::write(at.join(name), text)?;
+        }
+        println!("{dir}: {} files in {:.1?}", files.len(), now.elapsed());
+        Ok(())
+    };
+    for family in &families {
+        match family.as_str() {
+            "q22" => write("transparent_q22", &mut || child(&q22_leaf_child()?))?,
+            "static-reads" => write("transparent_static_reads", &mut || child(&static_reads_child()?))?,
+            "fold" => write("solana_squared_fold", &mut || Ok(fold::shape_files(&fold::form::child()?)?))?,
+            "l1" => {
+                for (name, room) in l1::ROOMS {
+                    write(&format!("solana_squared_l1/{name}"), &mut || Ok(room.shape_files()?))?;
+                }
+                write(&format!("solana_squared_l1/{}", closed::ROOM), &mut || Ok(closed::CLOSED.shape_files()?))?;
+                write(&format!("solana_squared_l1/{}", l1_floor::ROOM), &mut || floor(&artifacts))?;
+            }
+            "last" => {
+                for (name, room) in l1::ROOMS.into_iter().filter(|r| ["small", "large"].contains(&r.0)) {
+                    write(&format!("solana_squared_l1/{name}-last"), &mut || Ok(room.last_wire_files(LastOpening::ROOM)?))?;
+                }
+            }
+            other => return Err(Failed(format!("no family {other}"))),
+        }
+    }
+    Ok(())
+}
+
+fn main() {
+    if let Err(Failed(e)) = run() {
+        eprintln!("record_shapes: {e}");
+        std::process::exit(1);
+    }
+}

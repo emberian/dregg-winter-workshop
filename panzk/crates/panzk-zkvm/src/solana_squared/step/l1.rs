@@ -413,18 +413,13 @@ fn room_at(name: &str) -> std::path::PathBuf {
     base.join(name)
 }
 
-/// The files the emitter reads of the room `name` are `files`. With `SSQ_L1_WRITE` set, write them.
+/// The files the emitter read of the room `name` are `files`.
 #[cfg(test)]
 pub(super) fn shape_is(name: &str, files: Vec<(&'static str, String)>) {
-    let at = room_at(name);
     for (file, text) in files {
-        let path = at.join(file);
-        if std::env::var_os("SSQ_L1_WRITE").is_some() {
-            std::fs::create_dir_all(&at).unwrap();
-            std::fs::write(&path, &text).unwrap();
-        }
-        let committed = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        assert!(committed == text, "{}: run with SSQ_L1_WRITE=1 and emit the programs again", path.display());
+        let path = room_at(name).join(file);
+        let emitted = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        assert!(emitted == text, "{}: scripts/emit-all panzk/solana-squared-l1", path.display());
     }
 }
 

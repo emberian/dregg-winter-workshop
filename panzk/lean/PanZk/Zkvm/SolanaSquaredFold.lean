@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.TransparentEmit
+import PanZk.Zkvm.SemVmBookDigest
 import PanZk.Zkvm.FpPcsLink
 import PanZk.Zkvm.SolanaSquaredBook.Program
 
@@ -197,8 +198,8 @@ def shape (F : Dsig.BinField.ChallengeField) (dir : String) : IO (Shape F) := do
   let at_ : Places := ⟨header, free.map fun (i, k) => (i, run.cur.apos + 2 + W.valuePlace k)⟩
   return { verifier := B, places := at_, bitsAt := close.epos, words }
 
-/-- `ssq-fold-emit <dir>`: from the shape of a batch's transparent proof in `dir`, the fold's state book and the plans of
-a child's opening. -/
+/-- `ssq-fold-emit <dir>`: from the shape of a batch's transparent proof in `dir`, the fold's state book, the digest that
+names it in a statement (`digest.txt`) and the plans of a child's opening. -/
 def emit (dir : String) : IO Unit := do
   let { verifier := P, places := at_, bitsAt, words } ← shape Dsig.BinField.bin320 dir
   unless words == stWords do throw (IO.userError s!"a statement of {words} words is not the step book's")
@@ -209,6 +210,7 @@ def emit (dir : String) : IO Unit := do
   unless regs.all fun r => decide (SemVmLinks.RegionWF book r) do
     throw (IO.userError "the widths of the fold's ports do not agree")
   IO.FS.writeBinFile s!"{dir}/solana_squared_fold.semstate" (encodeStateBook book foldAbi)
+  IO.FS.writeFile s!"{dir}/digest.txt" (String.join ((SemVmBookDigest.bookDigest book).map SemVmBookDigest.hexByte) ++ "\n")
   B.writePlans dir
   IO.println s!"fold: {book.srcs.length} regions, {at_.wiring.length} statement words of each child, bits from exports word {bitsAt}"
 

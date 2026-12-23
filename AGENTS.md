@@ -20,7 +20,7 @@ The table is a map by directory, from those headers. It is not a status report.
 
 | Where | What is there |
 |---|---|
-| `panzk/lean/PanZk/Zkvm` (199 files) | The semantic VM: region compiler (`SemVmRegionsEmit`), typed DSL with a VC generator (`SemDsl`), what a compiled region means (`SemVmRefine`), a whole-book relational verification engine (`SemBookWP`), links and calls as lookups, state books; the recursion (`Cycle*`, `KeyWeight*`); the child verifier as a VM program (forty `Transparent*` modules); RV64IM with guarded page tables on the VM, with a static lifter (`Rv64ImGptMmap`, `Rv64ImGptSpec`); an e-graph certificate checker as a book (`EqSatAndCfgBooks`); the Pancake to VM weld (`PancakeSemVmWeld`); `ProgramBundle`, `Events`, `DagPcdAndMegacircuit`, `GigacircuitSparseRam`, `StraightlineIvcReduction`, `VoleQs`, `WordCompile`, `Word256*` |
+| `panzk/lean/PanZk/Zkvm` (199 files) | The semantic VM: region compiler (`SemVmRegionsEmit`), typed DSL with a VC generator (`SemDsl`), what a compiled region means (`SemVmRefine`), a whole-book relational verification engine (`SemBookWP`), links and calls as lookups, state books; the recursion (`Cycle*`, `KeyWeight*`); the child verifier as a VM program (forty `Transparent*` modules); RV64IM with guarded page tables on the VM, with a static lifter (`Rv64ImGptMmap`, `Rv64ImGptSpec`); an e-graph certificate checker as a book (`EqSatAndCfgBooks`); the Pancake to VM weld (`PancakeSemVmWeld`); `ProgramBundle`, `Events`, `DagPcdAndMegacircuit`, `GigacircuitSparseRam`, `StraightlineIvcReduction`, `VoleQs`, `WordCompile`, `Word256*`; the ledger SolanaSquared (`SolanaSquared*`) and agents on it that nobody has the key of (`SovereignAgent`, `SovereignReflex`) |
 | `panzk/lean/PanZk/ZkLean` (46) | Lean 4's kernel as declarative judgments `HasType` / `DefEq`, checked from certificates without search (`ConvCert`); inductive blocks; a VM book whose regions refine those judgments; a proof compiler that shrinks kernel proofs; reflective-tactic regions (LRAT, Farkas, PAC, congruence closure); `LeanExport` (a theorem from a real `Environment`, private constants kept inside the proof term); `UpgradeFloor` (an upgrade admitted by a proof that new code refines a public floor and stays live) |
 | `panzk/lean/PanZk/HolMeta`, `OpenTheory`, `ZkHol` | HOL's logic, models and soundness in Lean; an OpenTheory article checker; linking of articles as theories (`Link`, `SemLink`); the Lean Pancake semantics tied to the HOL4 article; a HOL proof-DAG checker as a VM book; HOL embedded in the Lean calculus (`HolToLeanBridge`) |
 | `panzk/lean/PanZk/Pancake`, `Compile` | panLang and crepLang in Lean with the upstream compile proof ported; the verified compiler to regions and descriptors (`ProcToRegion`, `ToRegion`, `Subword`, `TwistRam`, `CallInline`, `AngelicCert`, `FoldKnown`) |
@@ -38,7 +38,7 @@ The table is a map by directory, from those headers. It is not a status report.
 | `dreggference/lean/Dreggference` (rest) | Ethereum light-client finality, the row service, courts and disputes, vault and interchain conservation, naming |
 | `solana-lift/lean`, `rvlift/lean`, `rvlift/sail-bridge` | The sBPF lifter and its refinement to `Svm`; the RISC-V lifter, plans and the Sail bridge |
 | `hfhss/lean` (237) | Homomorphic secret sharing and threshold computation: soundness, erasure, concrete security |
-| `consensus`, `activities`, `aikwua/lean`, `dragons-breath/lean`, `veil`, `docs/Coordination` | Recovery and dispatch compilers; finite activities; telemetry attestation; coded inference; the operatorless agent model (`CommonsMind`); coordination and clearing |
+| `consensus`, `activities`, `aikwua/lean`, `dragons-breath/lean`, `veil`, `docs/Coordination` | Recovery and dispatch compilers; finite activities; telemetry attestation; coded inference; Veil's model checker on the workshop's own step functions (`veil/ClosedWorld`); coordination and clearing |
 | `docs/foundations/survey` | A survey (2026-12-10/11) of obend, breadstuffs, minidregg and this tree against one frame: `FRAME.md`, `SYNTHESIS.md` and a report per repository |
 
 The custody library `qsag` (threshold hash signatures, WHIR aggregation, constant-time and machine-code
@@ -154,6 +154,11 @@ to copy this checkout's as they are on disk (`scripts/hbox_gate.sh` does that).
 * When you change an emitter, commit the emitter and any pin of the artifact's hash; the
   artifact is ignored and `git commit -- <artifact>` refuses it. Run `scripts/emit-all <job>`
   so your builds read the new bytes; the integrator emits its own from `origin/main`.
+* What a Lean emitter reads of a proof (the transcript shapes of the L1 rooms, the fold and the transparent
+  children) is emitted too: the job `panzk/recorded-shapes` proves one statement of each shape in Rust and
+  writes it, and the emitters come after it. A change of the proof format or of a book needs no recording.
+* `scripts/check-artifacts [<rev>]` (two seconds, reads the commit alone) says whether every generated file
+  a commit reads is declared, ignored and written by something. Run it on a commit before you push it.
 * A new artifact gets a line in `scripts/artifacts.tsv` and an exact entry in the emit-all
   blocks of `.gitignore` (`xbus lock <you> file:<path>` for both).
 * Captured data no program here can regenerate (chain captures, browser-made proofs, recorded

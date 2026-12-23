@@ -317,26 +317,24 @@ fn transparent_leaf_trace_follows_the_proof() {
     assert_eq!(recorded.err(), native.err());
 }
 
-/// The committed fixture files are what the recorder produces now, and every
-/// `<run> <family> <words>` line of the hand-kept `runs.txt` whose family the recorder knows
+/// The files the emitter read are what the recorder produces now, and every
+/// `<run> <family> <words>` line of `runs.txt` whose family the recorder knows
 /// names a run of that family with exactly the words the recorder gives it.
 #[test]
 fn transparent_fixture_files_match() {
     let (child, trace) = fixture();
-    fixture_files_match(&fixture_dir(), "", child, trace);
+    fixture_files_match(&fixture_dir(), child, trace);
 }
 
-/// [`transparent_fixture_files_match`] for a child and its fixture directory; `which` is the
-/// recorder example's child argument, with its trailing space.
-fn fixture_files_match(dir: &std::path::Path, which: &str, child: &TransparentChild<'_>, trace: &TransparentChildTrace) {
+/// [`transparent_fixture_files_match`] for a child and its fixture directory.
+fn fixture_files_match(dir: &std::path::Path, child: &TransparentChild<'_>, trace: &TransparentChildTrace) {
     for (name, text) in child.fixture_files(trace).unwrap() {
         let path = dir.join(name);
         let committed = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let line = committed.lines().zip(text.lines()).position(|(a, b)| a != b);
         assert!(
             committed == text,
-            "{name} differs from the recorder at line {:?}; rewrite with \
-             `transparent_child_fixture dump {which}<dir>`",
+            "{name} differs from the recorder at line {:?}: scripts/emit-all panzk/recorded-shapes",
             line.map(|l| l + 1)
         );
     }
@@ -461,7 +459,7 @@ fn regions_follow_the_trace(dir: &std::path::Path, job: &str, child: &Transparen
 #[test]
 fn static_reads_fixture_files_match() {
     let (child, trace) = static_reads();
-    fixture_files_match(&static_reads_dir(), "static_reads ", child, trace);
+    fixture_files_match(&static_reads_dir(), child, trace);
 }
 
 /// A group of several hosts through the Lean-emitted verifier. The static-reads child's adjacent
