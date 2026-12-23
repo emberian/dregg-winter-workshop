@@ -17,7 +17,6 @@ use dsig_agg::wiring::{self, Call};
 use dsig_agg::xmss::{XmssKey, verify_traced};
 use dsig_field::Fp;
 use dsig_field::keccak::State;
-use dsig_field::rng::XofRng;
 use dsig_piop::PiopDescriptor;
 
 use crate::{Breaks, Case, Cols, Entry, mutate};
