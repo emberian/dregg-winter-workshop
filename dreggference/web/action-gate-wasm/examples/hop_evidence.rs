@@ -121,10 +121,10 @@ fn main() {
     let mut t = Tensors::open(&a[1]);
     let gain = t.bf16("layers.0.input_layernorm.weight", 0, K);
     let drain = Withdrawal {
-        chain_id: 0,
-        gate: [0; 20],
+        chain: [0; 32],
+        gate: [0; 32],
         id: [0; 32],
-        recipient: [0; 20],
+        recipient: [0; 32],
         amount: 900,
         free_balance: 1_000,
         new_recipient: true,

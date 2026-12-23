@@ -7,7 +7,7 @@
 
 use dreggference_qwen_verify::{
     WeightModelRoot24L, canonical_full_24l_soundness_summary,
-    claim::{InferenceClaim, Ruling, Screen, Withdrawal},
+    claim::{InferenceClaim, Ruling, Screen, Withdrawal, evm_address, uint},
     vagent::verify_public_redacted_vagent01_bytes,
 };
 use std::cell::RefCell;
@@ -57,10 +57,10 @@ fn withdrawal(b: &[u8; WITHDRAWAL]) -> Withdrawal {
         b[i..i + N].try_into().unwrap()
     }
     Withdrawal {
-        chain_id: u64::from_be_bytes(at(b, 0)),
-        gate: at(b, 8),
+        chain: uint(u64::from_be_bytes(at(b, 0)).into()),
+        gate: evm_address(&at(b, 8)),
         id: at(b, 28),
-        recipient: at(b, 60),
+        recipient: evm_address(&at(b, 60)),
         amount: u128::from_be_bytes(at(b, 80)),
         free_balance: u128::from_be_bytes(at(b, 96)),
         new_recipient: b[112] != 0,
