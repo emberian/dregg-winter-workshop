@@ -979,6 +979,7 @@ section
 variable {K : Kit} {T : TCtx} (hK : K.Ok T)
 include hK
 
+omit hK in
 /-- `fun (h : P) => p`. -/
 theorem lam_inh {b : Nat} {Γ : LCtx} {P Q : Expr} (hQc : Clean b Q) (hP : HasType T Γ P propE)
     (h : ∀ x, b ≤ x → Γ.fresh x = true → ∃ p, HasType T (.cdecl x P :: Γ) p Q) :
@@ -1093,13 +1094,13 @@ theorem deriv_to_lean (C : VClass K T) {axs : List (List Term × Term)}
     -- a hypothesis named by the new variable
     have var : ∀ (s : Term) (x : Nat), Inh K T V (.cdecl x (trTm K V [] 0 s) :: Γ') s := fun s x Γ₂ h₂ =>
       ⟨_, HasType.fvar (h₂ x _ (find_push Γ' x _))⟩
-    obtain ⟨p, hp⟩ := lam_inh hK (P := trTm K V [] 0 t) cu ht fun x hx hf => by
+    obtain ⟨p, hp⟩ := lam_inh (P := trTm K V [] 0 t) cu ht fun x hx hf => by
       have hE := Ext.push hf (trTm K V [] 0 t)
       refine ih₂ V b _ (C.mono hM (Nat.le_refl b) hE) (fun h hm => ?_) _ (Ext.rfl' _)
       by_cases he : h = t
       · subst he; exact var h x
       · exact (hh h (List.mem_append_right _ (List.mem_filter.mpr ⟨hm, by simpa using he⟩))).mono (hΓ.trans hE)
-    obtain ⟨q, hq⟩ := lam_inh hK (P := trTm K V [] 0 u) ct hu fun x hx hf => by
+    obtain ⟨q, hq⟩ := lam_inh (P := trTm K V [] 0 u) ct hu fun x hx hf => by
       have hE := Ext.push hf (trTm K V [] 0 u)
       refine ih₁ V b _ (C.mono hM (Nat.le_refl b) hE) (fun h hm => ?_) _ (Ext.rfl' _)
       by_cases he : h = u
@@ -1161,7 +1162,7 @@ theorem trSeq_inh {V : Val} {b : Nat} {c : Term} : (hs : List Term) → (∀ h �
     {Γ : LCtx} → V.Ok T b Γ → (∀ Γ', Ext Γ Γ' → SeqInh K T V Γ' hs c) → ∃ p, HasType T Γ p (trSeq K V hs c)
   | [], _, Γ, _, h => h Γ (Ext.rfl' Γ) (by simp) Γ (Ext.rfl' Γ)
   | a :: hs, hb, Γ, hV, h =>
-    lam_inh hK (trSeq_clean hK hV c hs) (bool_hasType hK hV (hb a List.mem_cons_self)) fun x _ hf =>
+    lam_inh (trSeq_clean hK hV c hs) (bool_hasType hK hV (hb a List.mem_cons_self)) fun x _ hf =>
       have hE := Ext.push hf (trTm K V [] 0 a)
       trSeq_inh hs (fun y hy => hb y (List.mem_cons_of_mem _ hy)) (hV.mono (Nat.le_refl b) hE)
         fun Γ' hΓ hh => h Γ' (hE.trans hΓ) fun y hy => by

@@ -258,7 +258,7 @@ theorem copy_ram (hb : IsRegion b sysCopySrc) (hf : Fits cfg) (hfin : IsEnd cfg 
 
 /-- **The copy loop from bytes it does not write.** -/
 theorem copy_from (hb : IsRegion b sysCopySrc) (hf : Fits cfg) (hfin : IsEnd cfg fin) {save units mode aux cp r0 ret : Word}
-    (hram : mode.getLsbD 1 = false) (rd : Bytes) (gap : Word)
+    (rd : Bytes) (gap : Word)
     (hrd : ∀ m, srcBytes mem (mode.getLsbD 1) (mode.getLsbD 2) aux gap m = rd) :
     ∀ (N : Nat) {dst src len1 op : Word} {m : Bytes}, len1.toNat ≤ N → len1.toNat + 1 < 2 ^ 64 →
     dst - src = gap → dst.toNat + (len1.toNat + 1) ≤ 2 ^ 64 →

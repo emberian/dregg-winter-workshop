@@ -125,7 +125,7 @@ theorem sparseCallBook_trace_sound [LawfulIntegralDomain R] [DecidableEq R] (S :
     st.Proves ∨ Clash (spongeH rounds dom) T.spongeRel (sparseBlocks st (spongeH rounds dom)) ∨
       ∃ c ∈ T.checks (R := R) sparseCallBook, c.Small S := by
   rcases trace_runs sparseCallBook sparseCallBook_linksWF sparseCallBook_costs S hS T hSat rounds dom hTab hComp hPerm hPlain hMode hEntry
-    hCopy hEn hRegion hStatus hFuel with ⟨hrec, hroot, hH⟩ | hsmall
+    hCopy hEn hRegion hStatus with ⟨hrec, hroot, hH⟩ | hsmall
   · exact (sparseCallBook_run_sound hH st sized hFuel hrec (hroot.trans hRoot)).imp id .inl
   · exact .inr (.inr hsmall)
 

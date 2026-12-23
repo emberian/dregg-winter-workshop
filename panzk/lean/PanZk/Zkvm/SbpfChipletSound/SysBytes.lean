@@ -109,7 +109,7 @@ theorem word_byte (a : Word) {k : Nat} (hk : k < 8) : (alignW a + BitVec.ofNat 6
   alignW_byte a hk
 
 /-- The mapped bytes of a touched word. -/
-theorem key_byte {cfg : Cfg} (hf : Fits cfg) {key : Word} (h : KeyOk cfg key) {k : Nat} (hk : k < keyLen cfg key) :
+theorem key_byte {cfg : Cfg} {key : Word} (h : KeyOk cfg key) {k : Nat} (hk : k < keyLen cfg key) :
     ramOk cfg (alignW key + BitVec.ofNat 64 k) 1 = true := by
   have h8 := keyLen_le h
   have hk8 : k < 8 := by omega
@@ -222,7 +222,7 @@ theorem oneRead {a last v : Word} {m : Bytes} (hf : Fits cfg) (hfin : IsEnd cfg 
     rw [alignW_toNat, alignW_toNat] at this
     omega
   · have hlen := key_upto he hfin h3 hk hl
-    exact ⟨by rw [← he]; exact k2 k hlen, by rw [← he]; exact key_byte hf k1 hlen⟩
+    exact ⟨by rw [← he]; exact k2 k hlen, by rw [← he]; exact key_byte k1 hlen⟩
 
 theorem alignW_idem8 (a : Word) : alignW (alignW a + 8#64) = alignW a + 8#64 := by
   rw [alignW_next, SbpfWordSem.alignW, SbpfWordSem.alignW, BitVec.and_assoc, BitVec.and_self]
@@ -352,7 +352,7 @@ theorem store_step {cd cs t1 key old y : Word} {m rd : Bytes} (hf : Fits cfg) (h
         rw [← he]; exact hold
   · intro j hj
     have hkl := key_upto he hfin ht (k := cd.toNat % 8 + j) (by omega) (by omega)
-    have := key_byte hf k1 hkl
+    have := key_byte k1 hkl
     rw [he] at this
     rwa [addr_split cd (by omega), ite_eq_left (by omega)]
 

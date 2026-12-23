@@ -31,6 +31,7 @@ theorem length_ad : (extract sh mem).authData.length = 37 := by
   simp only [extract, List.length_take, length_wordsBytes, Shape.cellsUsed] at hmem ⊢
   omega
 
+omit hmem in
 theorem getD_ad (t : Nat) (ht : t < 37) :
     (extract sh mem).authData.getD t 0 = UInt8.ofNat (byteN (mem.getD (t / 8) 0) (t % 8)) := by
   simp only [extract]
@@ -41,6 +42,7 @@ theorem length_cdj : (extract sh mem).clientDataJSON.length = sh.cdjLen := by
     Shape.cellsUsed, Shape.cdjCells] at hmem ⊢
   omega
 
+omit hmem in
 theorem getD_cdj (t : Nat) (ht : t < sh.cdjLen) :
     (extract sh mem).clientDataJSON.getD t 0 = UInt8.ofNat (byteN (mem.getD (5 + t / 8) 0) (t % 8)) := by
   simp only [extract, cdjBytes, cdjW]
@@ -55,6 +57,7 @@ theorem length_blind : (extract sh mem).blind.length = 32 := by
   simp only [extract, List.length_take, List.length_drop, length_wordsBytes, length_keyW sh mem hmem]
   omega
 
+omit hmem in
 theorem cose_blind : (extract sh mem).credentialPublicKey ++ (extract sh mem).blind =
     (wordsBytes (keyW sh mem)).take 109 := by
   simp only [extract]

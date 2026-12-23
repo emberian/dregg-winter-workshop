@@ -642,7 +642,7 @@ theorem colVal_bits (τb ρ : List R) (hτ : τb.length = 6) (f : Nat → Nat �
 
 /-- **The true value of a host claim** (a gather) is the ports' columns at `ρ`, weighted by `eq(π, p)`. -/
 theorem gather_truth (k : Nat) (hk : k < L.K) (hv : L.RowValid) (π ρ low : List R) (hρ : ρ.length = (L.host k).m)
-    (hlow : low.length = 6) (col : Nat) (hcol : col < 1 + L.C) :
+    (hlow : low.length = 6) (col : Nat) :
     sumTo (fun x => mul (gatherW (L.host k) π low col x) (hostTab L.nv (L.host k).ah ρ (One.bits W) x)) (2 ^ (L.host k).st)
       = sumTo (fun p => mul (eqTab π p)
           (mle (fun u => compress low (W (hostWord L.nv (L.host k).ah ((L.host k).word p col) u))) ρ)) (L.host k).P := by
@@ -689,7 +689,7 @@ theorem host_truths (z r : List R) (hz : z.length = (tabLink (R := R) L W).N0) (
   have hτb : ((shape L).τb z).length = 6 := (tabLink L W).len_τb hz
   simp only [groupOf, List.map_cons, List.map_map]
   congr 1
-  · rw [gather_truth L W k hk hv _ _ _ hρ (by simp [bitsPt]) 0 (by omega)]
+  · rw [gather_truth L W k hk hv _ _ _ hρ (by simp [bitsPt]) 0]
     conv => rhs; rw [hsplit]
     unfold PLink.enR
     show _ = mle (portRows (L.host k).pv (L.host k).P _) _
@@ -706,7 +706,7 @@ theorem host_truths (z r : List R) (hz : z.length = (tabLink (R := R) L W).N0) (
     rw [List.mem_range] at hc
     show sumTo (fun x => mul (gatherW (L.host k) (pt.take (L.host k).pv) ((shape L).τb z) (1 + c) x)
       (hostTab L.nv (L.host k).ah (pt.drop (L.host k).pv) (One.bits W) x)) (2 ^ (L.host k).st) = _
-    rw [gather_truth L W k hk hv _ _ _ hρ hτb (1 + c) (by omega)]
+    rw [gather_truth L W k hk hv _ _ _ hρ hτb (1 + c)]
     conv => rhs; rw [hsplit]
     unfold PLink.coR
     have hm := mle_portRows (R := R) (L.host k).P

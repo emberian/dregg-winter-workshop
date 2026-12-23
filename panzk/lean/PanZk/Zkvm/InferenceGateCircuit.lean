@@ -423,7 +423,7 @@ theorem settle_sound (S : Setup) {st : LegStatement} {paid : Nat} (shape : Shape
   have st0 : b.unlockAt = 0#64 ∧ b.released = 0#64 := by rw [← hbc]; exact ⟨rfl, rfl⟩
   have bN : b.amount = c.amount.val w ∧ b.balance = c.balance.val w ∧ b.queuedAt = c.queuedAt.val w ∧ b.deadline = c.deadline.val w := by
     rw [← hbc]; exact ⟨rfl, rfl, rfl, rfl⟩
-  have inv : InferenceGate.Inv (view S b) := view_inv S (by rw [st1]; decide) (by rw [st1]; decide) (by rw [bN.2.2.1]; omega)
+  have inv : InferenceGate.Inv (view S b) := view_inv S (by rw [st1]; decide) (by rw [bN.2.2.1]; omega)
     (fun _ => by rw [st0.1, st0.2]; exact ⟨rfl, rfl⟩) (fun h => by rw [st1] at h; rcases h with h | h <;> cases h)
   have pend : ((view S b).action 1).status = 1 := by show b.status.toNat = 1; rw [st1]; rfl
   have late : st.slot ≤ ((view S b).action 1).deadline := by
@@ -580,7 +580,7 @@ theorem fallback_sound (S : Setup) {st : LegStatement} {paid : Nat} (shape : Sha
   have st1 : b.status = 1#64 := by rw [← hbc]; rfl
   have st0 : b.unlockAt = 0#64 ∧ b.released = 0#64 := by rw [← hbc]; exact ⟨rfl, rfl⟩
   have bQ : b.queuedAt.toNat < 2 ^ 62 := by rw [← hbc]; exact bq
-  have inv : InferenceGate.Inv (view S b) := view_inv S (by rw [st1]; decide) (by rw [st1]; decide) (by omega)
+  have inv : InferenceGate.Inv (view S b) := view_inv S (by rw [st1]; decide) (by omega)
     (fun _ => by rw [st0.1, st0.2]; exact ⟨rfl, rfl⟩) (fun h => by rw [st1] at h; rcases h with h | h <;> cases h)
   have pend : ((view S b).action 1).status = 1 := by show b.status.toNat = 1; rw [st1]; rfl
   have step : InferenceGate.Step S.timing st.slot 0 (view S b) (view S (fallenCell S st.slot b)) 0 := by
@@ -628,7 +628,7 @@ theorem release_sound (S : Setup) {st : LegStatement} {paid : Nat} (shape : Shap
   generalize hac : c.cell w (unlock.val w) (status.val w) 1#64 = a at ha
   have bS : b.status = status.val w ∧ b.unlockAt = unlock.val w ∧ b.released = 0#64 ∧ b.amount = c.amount.val w ∧ b.queuedAt = c.queuedAt.val w := by
     rw [← hbc]; exact ⟨rfl, rfl, rfl, rfl, rfl⟩
-  have inv : InferenceGate.Inv (view S b) := view_inv S (by rw [bS.1]; omega) (by rw [bS.1]; omega) (by rw [bS.2.2.2.2]; omega)
+  have inv : InferenceGate.Inv (view S b) := view_inv S (by rw [bS.1]; omega) (by rw [bS.2.2.2.2]; omega)
     (fun h => by rw [bS.1] at h; omega) (fun _ _ => by rw [bS.2.1]; exact unN)
   have hac' : a.action = { b.action with released := 1 } := by rw [← hac, ← hbc]; rfl
   have paidA : paid = b.amount.toNat := by

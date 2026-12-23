@@ -522,7 +522,7 @@ set_option maxHeartbeats 8000000 in
 of `8` below `320`, its term counter `b0 = ip0 mod 5` and the Frobenius tables at its codeword cell
 `p0`: `WLane`. -/
 theorem tri_wProg (E : Env) (rid : Nat) (fd : FdShape) (la : AdvLay) (ip0 b0 p0 : BitVec 64)
-    (hip : ip0.toNat % 8 = 0) (hip2 : ip0.toNat < 320) (hb0 : b0.toNat = ip0.toNat % 5)
+    (hip : ip0.toNat % 8 = 0) (hb0 : b0.toNat = ip0.toNat % 5)
     (hfrob : FrobAt E.heap p0 la (extW (heapStream E.heap 0#64) fd.alpha)) :
     Tri E (fun n _ => 14 + 5 * fd.wv ≤ n ∧ E.w 0 = ip0 ∧ E.w (2 + (5 * fd.wv + 10)) = b0 ∧
       E.w (2 + (5 * fd.wv + 11)) = p0) (wProg rid fd la {}) (fun _ _ _ => WLane E rid fd la) := by
@@ -994,7 +994,7 @@ theorem w_chain (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) (spo
   obtain ⟨_, _, _, ⟨hlane, hin⟩, -⟩ := htri (fun n _ => (14 + 5 * fd.wv ≤ n ∧ E.w 0 = r.arg0 ∧
       E.w (2 + (5 * fd.wv + 10)) = r.carry.getD (5 * fd.wv + 10) 0#64 ∧ E.w (2 + (5 * fd.wv + 11)) = p0) ∧ Hin)
     (fun _ _ _ => WLane E rid fd la ∧ Hin)
-    (tri_frame E (tri_wProg E rid fd la r.arg0 (r.carry.getD (5 * fd.wv + 10) 0#64) p0 h8 h320 hb
+    (tri_frame E (tri_wProg E rid fd la r.arg0 (r.carry.getD (5 * fd.wv + 10) 0#64) p0 h8 hb
       (by rw [hE1]; exact hfrob)) (fun _ _ => Hin) fun _ _ _ _ _ _ h => h)
     fun hin => ⟨⟨by omega, hin 0 (by omega), hcin hin _ (by omega), by rw [hcin hin _ (by omega)]; exact hp⟩, hin⟩
   have hc := hcin hin

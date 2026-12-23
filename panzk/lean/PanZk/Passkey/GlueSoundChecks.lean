@@ -189,7 +189,7 @@ theorem toNat_byteW (a : Word) (j : Nat) : (byteW a j).toNat = byteN a j := by
 
 theorem byteN_lt' (a : Word) (j : Nat) : byteN a j < 2 ^ 8 := byteN_lt a j
 
-theorem flagBit_eq (a : Word) (j : Nat) (hj : j < 8) :
+theorem flagBit_eq (a : Word) (j : Nat) :
     flagBit a j = if (byteN a 0).testBit j then 1 else 0 := by
   apply BitVec.eq_of_toNat_eq
   have h0 : byteN a 0 = a.toNat % 2 ^ 8 := by simp [byteN]

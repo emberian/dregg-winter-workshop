@@ -165,7 +165,7 @@ def byteL (as xs : List SlabLin) : SlabM (List SlabLin) := byteVarW as xs
 theorem byteL_sound (w : Nat → BitVec 64) (a x : U256) (as xs : List SlabLin)
     (ha : Holds w as a) (hx : Holds w xs x) :
     SlabSound w (byteL as xs) (fun r => Holds w r (List.getD x.toBytes a.toNat 0).toU256) := by
-  apply (byteVarW_sound w as xs hx.1).weaken
+  apply (byteVarW_sound w as xs).weaken
   intro r ⟨hl, hv⟩
   refine ⟨hl, ?_⟩
   rw [hv, ha.2, hx.2, U256.toNat_toU256_getD_toBytes]
@@ -230,7 +230,7 @@ def signextendK (n : Nat) (xs : List SlabLin) : SlabM (List SlabLin) :=
 theorem signextendK_sound (w : Nat → BitVec 64) (n : Nat) (x : U256) (xs : List SlabLin)
     (hx : Holds w xs x) :
     SlabSound w (signextendK n xs) (fun r => Holds w r (U256.signextend (Nat.toU256 n) x)) := by
-  apply (sextLitW_sound w _ xs (by rw [hx.1]; try decide)).weaken
+  apply (sextLitW_sound w _ xs).weaken
   intro r ⟨hl, hv⟩
   refine ⟨by rw [hl, hx.1], ?_⟩
   rw [hv, hx.1, hx.2, U256.toNat_signextend]

@@ -59,7 +59,7 @@ theorem trace_runs (b : SemBook) (hWF : LinksWF b) (hcosts : ∀ src ∈ b.srcs,
     (hPerm : ∀ t ∈ T.tabs, ∀ p ∈ (compile t.1).alignedPorts, isPerm p → ∀ w ∈ t.2, PermReal rounds (p.vals.map w))
     (hPlain : T.stateAbi = none) (hMode : T.rootMode = .arenaHashPtr) (hEntry : (entryCircuit T.rootMode T.obl).Sat T.entry) (hCopy : T.RootCopy entryRecord)
     (hEn : T.entry entryWEn = BitVec.allOnes 64) (hRegion : T.entry entryWRegion = 0#64)
-    (hStatus : T.entry entryWStatus = 0#64) (hFuel : (T.entry entryWFuelIn).toNat < 2 ^ 31) :
+    (hStatus : T.entry entryWStatus = 0#64) :
     (BookSem b (heapOf T.arena) T.spongeRel
         ⟨0#64, T.entry entryWArg0, T.entry entryWArg1, T.entry entryWFuelIn, T.entry entryWRet0, T.entry entryWFuelOut, 0#64, []⟩ ∧
       rec4 (heapOf T.arena) (T.entry entryWRet0) = (T.entry (entryWSettledRoot 0), T.entry (entryWSettledRoot 1),
@@ -121,7 +121,7 @@ theorem callBook_trace_sound (S : List R) (hS : S.Nodup) (T : Trace)
     st.Proves ∨ Broken (spongeH rounds dom) T.spongeRel (st.blocks (spongeH rounds dom)) ∨
       ∃ c ∈ T.checks (R := R) callBook, c.Small S := by
   rcases trace_runs callBook callBook_linksWF callBook_costs S hS T hSat rounds dom hTab hComp hPerm hPlain hMode hEntry hCopy hEn
-    hRegion hStatus hFuel with ⟨hrec, hroot, hH⟩ | hsmall
+    hRegion hStatus with ⟨hrec, hroot, hH⟩ | hsmall
   · exact (callBook_run_sound hH st sized hFuel hrec (hroot.trans hRoot)).imp id .inl
   · exact .inr (.inr hsmall)
 

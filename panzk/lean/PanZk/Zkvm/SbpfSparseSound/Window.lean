@@ -73,6 +73,7 @@ theorem load_window {mem : Bytes} {w : MemWidth} {a v : Word} (h : load (withRo 
     · rename_i h2; rw [ite_eq_left (hin _ _ h2)]; exact h
     · cases h
 
+omit hin in
 /-- A slice in writable memory has the same place in the host under both. -/
 theorem hostAligned_window {sc : SysCfg} {a : Word} {n k : Nat} (hw : ramOk cfg a n = true) :
     hostAligned (withRo cfg va len) sc a n k = hostAligned cfg sc a n k := by
@@ -123,7 +124,7 @@ theorem served_window {sc : SysCfg} {h : BitVec 32} {s t : St} (hs : servedSys (
         split at h4
         · assumption
         · cases h4
-      rw [hostAligned_window hin hw] at hs
+      rw [hostAligned_window hw] at hs
       refine Option.bind_eq_some_iff.2 ⟨s1, h1, Option.bind_eq_some_iff.2 ⟨a, readSlice_window hin h2,
         Option.bind_eq_some_iff.2 ⟨b, readSlice_window hin h3, Option.bind_eq_some_iff.2 ⟨m, h4, hs⟩⟩⟩⟩
   · cases hs

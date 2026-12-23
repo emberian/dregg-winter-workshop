@@ -79,7 +79,7 @@ theorem next_target (t aT S n HL base lo hi : Nat) (hHL : 0 < HL) :
   generalize hX : S * n = X
   by_cases hb : aT + X ≤ t
   · simp only [hb, decide_true, ↓reduceIte, not_true_eq_false, false_and, Nat.add_zero]
-    rw [ChainMath.asert_pos _ _ _ _ _ hHL]
+    rw [ChainMath.asert_pos]
     congr 1
     omega
   · simp only [hb, decide_false, ↓reduceIte, not_false_eq_true, true_and]

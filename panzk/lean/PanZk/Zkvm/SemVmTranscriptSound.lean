@@ -1201,7 +1201,7 @@ variable (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64
 
 /-- **The values of a lane of the query list.** -/
 theorem qLane_values (ar : TxArena) (nq o i K : Nat) (hi : i < nq) (hK : K < 2 ^ 64)
-    (hqW : ar.qW + nq < 2 ^ 64) (hpC : ar.pCell + nq < 2 ^ 64) (hsC : ar.sCell + nq + 1 < 2 ^ 64)
+    (hqW : ar.qW + nq < 2 ^ 64) (hsC : ar.sCell + nq + 1 < 2 ^ 64)
     (h0 : w 0 = BitVec.ofNat 64 i) (h1 : w 1 = BitVec.ofNat 64 K) (h : OpsSat heap sponge lg w 2 (qOps ar nq o)) :
     QFacts heap ar nq K i ∧ w 3 = BitVec.ofNat 64 (o + 2) ∧ w 30 = BitVec.ofNat 64 (i + 1) ∧ w 55 = maskOf (decide (i + 1 < nq)) := by
   simp only [qOps, OpsSat, OpSat, outs_const, outs_add, outs_shift, outs_consRead, outs_mux, outs_xor, outs_isZero,
@@ -1321,7 +1321,7 @@ theorem qLane_sound (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) 
   have hw0 : e1.v 0 = BitVec.ofNat 64 i := by rw [Rold 0 (by rw [hl0]; decide), ← harg0]; rfl
   have hw1 : e1.v 1 = BitVec.ofNat 64 K := by rw [Rold 1 (by rw [hl0]; decide), ← harg1]; rfl
   have vals_of := fun (hs : e1.status = 0#64) (hl : ∀ q ∈ e1.log, ReplyOk heap sponge q) =>
-    qLane_values heap sponge e1.log e1.v ar nq o i K hi hK hqW hpC hsC hw0 hw1
+    qLane_values heap sponge e1.log e1.v ar nq o i K hi hK hqW hsC hw0 hw1
       (by have h := (Rcond hs hl).2.2; rw [hl0] at h; exact h)
   cases hen : e1.runs (e1.v 55)
   · rw [hen, callOp_false] at hst0 hcalls hlog

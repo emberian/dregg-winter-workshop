@@ -220,7 +220,7 @@ theorem copy_bytes (hbc : IsRegion b sysCopySrc) (hf : Fits cfg) {fin : Word} (h
   rw [hn] at hmap
   have hw := canWrite_of hf hmap
   have hfit := (ramOk_lt hf (by omega) (mapped_range hf (by omega) hmap)).2
-  obtain ⟨x0, x1, x2, op', h1, h2⟩ := copy_from hbc hf hfin hram rd (dst - src) hrd len1.toNat (Nat.le_refl _)
+  obtain ⟨x0, x1, x2, op', h1, h2⟩ := copy_from hbc hf hfin rd (dst - src) hrd len1.toNat (Nat.le_refl _)
     (by omega) rfl (by omega) h hr
   rw [hn, ← writeBytes_readBytes] at h1
   exact ⟨hw, x0, x1, x2, op', h1, h2⟩

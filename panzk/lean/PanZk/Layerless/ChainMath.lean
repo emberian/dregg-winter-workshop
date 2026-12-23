@@ -123,7 +123,7 @@ private theorem min_shift (x s hi : Nat) :
     omega
 
 /-- **ASERT of a drift that is not negative**, from `m = δ · 2^16 / halflife`. -/
-theorem asert_pos (d HL base lo hi : Nat) (hHL : 0 < HL) :
+theorem asert_pos (d HL base lo hi : Nat) :
     tgtN true (d * 65536 / HL) base lo hi = asertScale base (d : Int) HL lo hi := by
   unfold asertScale tgtN fracOf
   generalize hm : d * 65536 / HL = m

@@ -225,7 +225,7 @@ theorem commit_view (S : Setup) (c : Cell) : (cellGate S).commit (view S c) = c.
   show (cellOf (view S c)).digest = _; rw [cellOf_view]
 
 /-- The states a gate's circuits step between keep the machine's invariant. -/
-theorem view_inv (S : Setup) {c : Cell} (h1 : c.status.toNat ≠ 0) (h4 : c.status.toNat ≤ 4) (hq : c.queuedAt.toNat < 2 ^ 63)
+theorem view_inv (S : Setup) {c : Cell} (h4 : c.status.toNat ≤ 4) (hq : c.queuedAt.toNat < 2 ^ 63)
     (hp : c.status.toNat = 1 → c.unlockAt.toNat = 0 ∧ c.released.toNat = 0)
     (hl : c.status.toNat = 2 ∨ c.status.toNat = 3 → c.released.toNat = 0 → c.unlockAt.toNat ≠ 0) : InferenceGate.Inv (view S c) where
   sum := by simp [view, InferenceGate.owedTo]

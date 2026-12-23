@@ -1349,7 +1349,7 @@ theorem byteLitW_sound (w : Nat → BitVec 64) (i : Nat) (xs : List SlabLin) (hn
 /-- `V` with bit `t` copied into every bit above it (`t < L`). -/
 def sextNat (L t V : Nat) : Nat := V % 2 ^ (t + 1) ||| (if V.testBit t then 2 ^ L - 2 ^ (t + 1) else 0)
 
-theorem testBit_sextNat {L t V : Nat} (ht : t < L) (hV : V < 2 ^ L) (i : Nat) :
+theorem testBit_sextNat {L t V : Nat} (ht : t < L) (i : Nat) :
     (sextNat L t V).testBit i = (decide (i < L) && if i ≤ t then V.testBit i else V.testBit t) := by
   unfold sextNat
   rw [Nat.testBit_or, Nat.testBit_mod_two_pow]
@@ -1365,7 +1365,7 @@ theorem testBit_sextNat {L t V : Nat} (ht : t < L) (hV : V < 2 ^ L) (i : Nat) :
 
 theorem sextNat_lt {L t V : Nat} (ht : t < L) (hV : V < 2 ^ L) : sextNat L t V < 2 ^ L := by
   apply Nat.lt_pow_two_of_testBit; intro i hi
-  rw [testBit_sextNat ht hV]; simp [show ¬ i < L by omega]
+  rw [testBit_sextNat ht]; simp [show ¬ i < L by omega]
 
 /-- Output limb `j` of the sign extension from bit `64 q + r`: the low limbs as they are, limb
 `q` from word `y` shifted (`y` holds limb `q` shifted left by `63 - r`), the high limbs the sign
@@ -1419,7 +1419,7 @@ def sextLitW (b : Nat) (xs : List SlabLin) : SlabM (List SlabLin) :=
   · rfl
   · simp
 
-theorem sextLitW_sound (w : Nat → BitVec 64) (b : Nat) (xs : List SlabLin) (hn : 0 < xs.length) :
+theorem sextLitW_sound (w : Nat → BitVec 64) (b : Nat) (xs : List SlabLin) :
     SlabSound w (sextLitW b xs) (fun r => r.length = xs.length ∧ linsVal w r =
       if 8 * b + 8 < 64 * xs.length then sextNat (64 * xs.length) (8 * b + 7) (linsVal w xs)
       else linsVal w xs) := by
@@ -1443,7 +1443,7 @@ theorem sextLitW_sound (w : Nat → BitVec 64) (b : Nat) (xs : List SlabLin) (hn
     refine ⟨by simp, ?_⟩
     apply linsVal_range_map w _ _ _ (sextNat_lt ht hV)
     intro j c hj hc
-    rw [testBit_sextNat ht hV, decide_eq_true (show 64 * j + c < 64 * xs.length by omega),
+    rw [testBit_sextNat ht, decide_eq_true (show 64 * j + c < 64 * xs.length by omega),
       Bool.true_and]
     unfold sextLimb
     have htop : (y.eval w).getLsbD 63 = (linsVal w xs).testBit (8 * b + 7) := by
@@ -1529,7 +1529,7 @@ theorem ite_mask_eq (b : Bool) : ((if b then BitVec.allOnes 64 else 0#64) = BitV
 theorem shiftNat_shl_sar {L V S : Nat} (hS : S < L) (hV : V < 2 ^ L) :
     shiftNat .sar L (shiftNat .shl L V S) S = sextNat L (L - 1 - S) V := by
   apply Nat.eq_of_testBit_eq; intro i
-  rw [testBit_shiftNat _ (shiftNat_lt _ hV S), testBit_sextNat (by omega) hV]
+  rw [testBit_shiftNat _ (shiftNat_lt _ hV S), testBit_sextNat (by omega)]
   by_cases hi : i < L
   · simp only [hi, decide_true, Bool.true_and, shiftBit]
     split
@@ -1544,7 +1544,7 @@ theorem shiftNat_shl_sar {L V S : Nat} (hS : S < L) (hV : V < 2 ^ L) :
 
 theorem sextNat_top {L V : Nat} (hL : 0 < L) (hV : V < 2 ^ L) : sextNat L (L - 1) V = V := by
   apply Nat.eq_of_testBit_eq; intro i
-  rw [testBit_sextNat (by omega) hV]
+  rw [testBit_sextNat (by omega)]
   by_cases hi : i < L
   · simp [hi, show i ≤ L - 1 by omega]
   · simp [hi, testBit_ge_of_lt hV (show L ≤ i by omega)]
@@ -1656,7 +1656,7 @@ theorem linsVal_low (w : Nat → BitVec 64) (l : SlabLin) :
     2 ^ 64 * ((SlabLin.zero.eval w).toNat + 2 ^ 64 * 0))) = _
   rw [eval_zero]; simp
 
-theorem byteVarW_sound (w : Nat → BitVec 64) (is xs : List SlabLin) (hn : xs.length = 4) :
+theorem byteVarW_sound (w : Nat → BitVec 64) (is xs : List SlabLin) :
     SlabSound w (byteVarW is xs) (fun r => r.length = 4 ∧ linsVal w r =
       if linsVal w is < 32 then (linsVal w xs >>> (248 - 8 * linsVal w is)) % 256 else 0) := by
   unfold byteVarW

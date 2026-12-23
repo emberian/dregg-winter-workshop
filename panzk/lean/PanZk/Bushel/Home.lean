@@ -632,7 +632,7 @@ def placeJ (kL kR K : Nat) (hl hr cs : List W) : List W :=
     else if 2 + K ≤ p ∧ p < 2 + K + kR then cs.getD (kL + (p - (2 + K))) 0
     else hr.getD (p - (1 + K)) 0
 
-theorem layJ_cells (hL : kL ≤ K) (hR : kR ≤ K) (κ : W) (b b' : W) (hl hr f f' : List W)
+theorem layJ_cells (hL : kL ≤ K) (κ : W) (b b' : W) (hl hr f f' : List W)
     (hhl : hl.length = 1 + K) (hhr : hr.length = 1 + K)
     (ag : Agree (layJ kL kR K) f f') (off : Off (layJ kL kR K) (opEnv [κ] (hl ++ hr)) f') :
     cellsOf ⟨1, 2 * (1 + K), b'⟩ f' = placeJ kL kR K hl hr (cellsOf ⟨1, kL + kR, b⟩ f) := by
@@ -952,7 +952,7 @@ theorem joinArm_branch (e : Entry H) (j : Join e.cl) (ja : JArm) (pre post : Lis
       | none => exact rel.elim
       | some cs' =>
         obtain ⟨f, f', ag, off, c1, c2⟩ := rel
-        have cl2 := layJ_cells kl kl (BitVec.ofNat 64 ja.tag) 8192#64 8192#64 l.val r.val f f' l.property r.property ag off
+        have cl2 := layJ_cells kl (BitVec.ofNat 64 ja.tag) 8192#64 8192#64 l.val r.val f f' l.property r.property ag off
         have kk : cellsOf ⟨1, 2 * e.cl.k, 8192#64⟩ f = cellsOf ⟨1, e.cl.k + e.cl.k, 8192#64⟩ f := by
           show (List.range (2 * e.cl.k)).map _ = (List.range (e.cl.k + e.cl.k)).map _
           rw [show 2 * e.cl.k = e.cl.k + e.cl.k by omega]

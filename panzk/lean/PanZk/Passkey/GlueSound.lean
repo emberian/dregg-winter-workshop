@@ -55,7 +55,7 @@ theorem and_two_pow_ne (b j : Nat) (hb : b < 256) (hj : j < 8) :
 theorem hasFlag_ad (sh : Shape) (mem : List Word) (hmem : mem.length = sh.cellsUsed) (f : UInt8)
     (j : Nat) (hf : f = UInt8.ofNat (2 ^ j)) (hj : j < 8) :
     hasFlag (extract sh mem).authData f = (byteN (mem.getD 4 0) 0).testBit j := by
-  rw [hasFlag, flags, getD_ad sh mem hmem 32 (by omega), hf]
+  rw [hasFlag, flags, getD_ad sh mem 32 (by omega), hf]
   exact and_two_pow_ne _ j (byteN_lt _ _) hj
 
 theorem signCount_ad (sh : Shape) (mem : List Word) (hmem : mem.length = sh.cellsUsed) :
@@ -66,7 +66,7 @@ theorem signCount_ad (sh : Shape) (mem : List Word) (hmem : mem.length = sh.cell
     apply ext_getD _ _ 0 (by simp [length_ad sh mem hmem])
     intro t ht
     simp only [List.length_take, List.length_drop, length_ad sh mem hmem] at ht
-    rw [getD_take_lt _ _ _ _ (by omega), getD_drop, getD_ad sh mem hmem _ (by omega)]
+    rw [getD_take_lt _ _ _ _ (by omega), getD_drop, getD_ad sh mem _ (by omega)]
     obtain rfl | rfl | rfl | rfl : t = 0 ∨ t = 1 ∨ t = 2 ∨ t = 3 := by omega
     all_goals rfl
   rw [signCount, hl, toNat_countW]
@@ -97,7 +97,7 @@ theorem msg_eq (sh : Shape) (mem : List Word) (hmem : mem.length = sh.cellsUsed)
   rw [getD_take_lt _ _ _ _ (by omega), getD_wordsBytes, signedMessage]
   by_cases h32 : t < 32
   · rw [getD_append_lt _ _ _ _ (by omega), getD_take_lt _ _ _ _ (by omega),
-      getD_append_lt _ _ _ _ (by rw [length_ad sh mem hmem]; omega), getD_ad sh mem hmem t (by omega)]
+      getD_append_lt _ _ _ _ (by rw [length_ad sh mem hmem]; omega), getD_ad sh mem t (by omega)]
   · rw [getD_append_ge _ _ _ _ (by omega), hm4]
     obtain ⟨i, hi, hw⟩ : ∃ i, i < 5 ∧ t / 8 = 4 + i := ⟨t / 8 - 4, by omega, by omega⟩
     have hj := Nat.mod_lt t (show 8 > 0 by omega)
@@ -112,7 +112,7 @@ theorem msg_eq (sh : Shape) (mem : List Word) (hmem : mem.length = sh.cellsUsed)
     · rw [byteN_msgVal0 _ _ _ _ _ _ hj]
       split
       · rw [getD_append_lt _ _ _ _ (by rw [length_ad sh mem hmem]; omega),
-          getD_ad sh mem hmem t (by omega), hw]
+          getD_ad sh mem t (by omega), hw]
       · rw [byteN_hashW _ _ _ _ (by omega), hR (by omega)]; congr 1; omega
     · rw [msgVal, byteN_msgMid _ _ _ hj]
       split
@@ -146,14 +146,14 @@ theorem xor_one_eq_zero {a : Word} (h : a ^^^ 1 = 0) : a = 1 := BitVec.xor_eq_ze
 
 theorem testBit_of_flagBit_one (a : Word) (j : Nat) (hj : j < 8) (h : flagBit a j = 1) :
     (byteN a 0).testBit j = true := by
-  rw [flagBit_eq a j hj] at h
+  rw [flagBit_eq a j] at h
   cases hb : (byteN a 0).testBit j
   · rw [hb] at h; exact absurd h (by decide)
   · rfl
 
 theorem testBit_of_flagBit_zero (a : Word) (j : Nat) (hj : j < 8) (h : flagBit a j = 0) :
     (byteN a 0).testBit j = false := by
-  rw [flagBit_eq a j hj] at h
+  rw [flagBit_eq a j] at h
   cases hb : (byteN a 0).testBit j
   · rfl
   · rw [hb] at h; exact absurd h (by decide)
@@ -237,7 +237,7 @@ theorem glue_sound (sh : Shape) (st : Statement) (base : Word) (mem : List Word)
   have hcl' := length_cdj sh mem hmem
   have hlast : (cdjBytes sh mem).getLast? ≠ some 0 := by
     rw [← hcdj, List.getLast?_eq_getElem?, hcl', getElem?_eq_getD _ _ 0 (by omega),
-      getD_cdj sh mem hmem _ (by omega), ← hLast]
+      getD_cdj sh mem _ (by omega), ← hLast]
     intro h
     simp only [Option.some.injEq] at h
     have hb : byteW (V s' sh.vLast) ((sh.cdjLen - 1) % 8) ≠ 0 := by
@@ -254,7 +254,7 @@ theorem glue_sound (sh : Shape) (st : Statement) (base : Word) (mem : List Word)
     · apply ext_getD _ _ 0 (by rw [List.length_take, hcl', hpre]; omega)
       intro t ht
       rw [List.length_take, hcl'] at ht
-      rw [getD_take_lt _ _ _ _ (by omega), getD_cdj sh mem hmem _ (by omega)]
+      rw [getD_take_lt _ _ _ _ (by omega), getD_cdj sh mem _ (by omega)]
       have hi : t / 8 < sh.pw := by simp only [Shape.pw]; omega
       rw [← hCp (t / 8) hi]
       have fPi := fP (t / 8) hi
@@ -262,7 +262,7 @@ theorem glue_sound (sh : Shape) (st : Statement) (base : Word) (mem : List Word)
       rw [masked_bytes _ _ _ (Nat.min_le_left _ _) fPi (t % 8) (by omega), vIn _ (by simp only [Shape.vP]; omega),
         inputVars_exp sh st base resp _ hi, byteN_wordsN _ _ _ _ hi (by omega),
         show 8 * (t / 8) + t % 8 = t by omega, UInt8.ofNat_toNat]
-    · rw [getElem?_eq_getD _ _ 0 (by omega), getD_cdj sh mem hmem _ hlt,
+    · rw [getElem?_eq_getD _ _ 0 (by omega), getD_cdj sh mem _ hlt,
         ← hCp (sh.prefixLen / 8) (by simp only [Shape.pw]; omega), ← toNat_byteW]
       have : byteW (V s' (sh.vCp (sh.prefixLen / 8))) (sh.prefixLen % 8) = 0x7D ∨
           byteW (V s' (sh.vCp (sh.prefixLen / 8))) (sh.prefixLen % 8) = 0x2C := by
@@ -301,12 +301,12 @@ theorem glue_sound (sh : Shape) (st : Statement) (base : Word) (mem : List Word)
     rw [hasFlag_ad sh mem hmem flagUV 2 rfl (by omega)]
     have hu : V s' Shape.vUV = if st.requireUV then 1 else 0 := by
       rw [vIn _ (by simp only [Shape.vUV]; omega), inputVars_uv]
-    rw [hu, flagBit_eq _ 2 (by omega)] at fUV
+    rw [hu, flagBit_eq _ 2] at fUV
     revert fUV
     cases st.requireUV <;> cases (byteN (mem.getD 4 0) 0).testBit 2 <;> decide
   have hBS : (!hasFlag (extract sh mem).authData flagBS || hasFlag (extract sh mem).authData flagBE) = true := by
     rw [hasFlag_ad sh mem hmem flagBS 4 rfl (by omega), hasFlag_ad sh mem hmem flagBE 3 rfl (by omega)]
-    rw [flagBit_eq _ 4 (by omega), flagBit_eq _ 3 (by omega)] at fBS
+    rw [flagBit_eq _ 4, flagBit_eq _ 3] at fBS
     revert fBS
     cases (byteN (mem.getD 4 0) 0).testBit 4 <;> cases (byteN (mem.getD 4 0) 0).testBit 3 <;> decide
   have hshape : authDataShapeOk (extract sh mem).authData = true := by
@@ -318,7 +318,7 @@ theorem glue_sound (sh : Shape) (st : Statement) (base : Word) (mem : List Word)
     apply ext_getD _ _ 0 (by rw [rpIdHash, List.length_take, length_ad sh mem hmem, length_sha256]; rfl)
     intro t ht
     rw [rpIdHash, List.length_take, length_ad sh mem hmem] at ht
-    rw [rpIdHash, getD_take_lt _ _ _ _ (by omega), getD_ad sh mem hmem t (by omega),
+    rw [rpIdHash, getD_take_lt _ _ _ _ (by omega), getD_ad sh mem t (by omega),
       ← hA (t / 8) (by omega), fR (t / 8) (by omega), vIn _ (by simp only [Shape.vR]; omega),
       inputVars_rp sh st base resp _ (by omega), byteN_wordsN _ _ _ _ (by omega) (by omega),
       show 8 * (t / 8) + t % 8 = t by omega, UInt8.ofNat_toNat]
@@ -331,7 +331,7 @@ theorem glue_sound (sh : Shape) (st : Statement) (base : Word) (mem : List Word)
       rw [← hKH i hi, fK i hi, vIn _ (by simp only [Shape.vKC]; omega), inputVars_kc sh st base resp _ hi]
     have := congrArg wordsBytes hw
     rw [khW, wordsBytes_bytesWords_32 _ (length_sha256 _), wordsBytes_wordsN_32 _ Vector.length_toList,
-      ← cose_blind sh mem hmem] at this
+      ← cose_blind sh mem] at this
     exact this
   -- assemble
   have hlen : decide (37 ≤ (extract sh mem).authData.length) = true := by
