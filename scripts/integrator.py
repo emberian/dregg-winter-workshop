@@ -86,7 +86,8 @@ FEATURE_CHECKS = [
 # State: one JSON file, one lock
 # ---------------------------------------------------------------------------------------------
 LOCK = threading.RLock()
-BINS = threading.Lock()      # held while the target or the gate tree may change
+BINS = threading.Lock()      # held while the target or the batch tree may change
+STORE = threading.Lock()     # held while the stored artifacts are written or read
 S = {"gates": {}, "arts": {}, "artlog": [], "artseq": 0, "sbf": {}, "good": {}, "lean": {}, "emit": {},
      "emitted": None, "batches": [], "cargo_checked": None, "head": None,
      "seen": [], "locks": {}, "wide": 0}
@@ -381,6 +382,14 @@ def art_jobs(src):
     return jobs
 
 
+def lake_exes(job):
+    """The (project, executable) pairs a job runs, those its command builds itself included."""
+    if job["kind"] == "lean":
+        return [(job["dir"], job["target"])]
+    cmd = f"{job['target']} {job['args']}"
+    return [(os.path.normpath(Path(job["dir"]) / (m[1] or ".")), m[2]) for m in re.finditer(r"(?:cd (\S+) && )?lake build -q ([\w/-]+)", cmd)]
+
+
 def outputs_sig(src, job):
     sig = []
     for o in job["outputs"].split():
@@ -417,7 +426,7 @@ def job_key(src, job, commit, keys, trees):
     """What decides a job's outputs: its row, its emitters' bytes, its inputs, its predecessors."""
     cmd = f"{job['target']} {job['args']}"
     parts = [job["row"]]
-    exes = [src / job["dir"] / ".lake/build/bin" / job["target"]] if job["kind"] == "lean" else []
+    exes = [src / d / ".lake/build/bin" / n for d, n in lake_exes(job) if "/" not in n]
     exes += [src / job["dir"] / b for b in re.findall(r"(\.lake/\S*?bin/[\w-]+)", cmd)]
     for e in dict.fromkeys(exes):
         parts.append(file_sha(e) if e.is_file() else "absent")
@@ -455,10 +464,8 @@ def emit(commit, long=False):
     diff = changed(prev, commit)
     exes = {}
     for j in jobs:
-        cmd = f"{j['target']} {j['args']}"
-        names = [j["target"]] if j["kind"] == "lean" else re.findall(r"lake build -q ([\w/-]+)", cmd)
-        for n in names:
-            exes.setdefault(j["dir"], dict())[n] = 1
+        for proj, n in lake_exes(j):       # built here, so that no two jobs run Lake in one project at once
+            exes.setdefault(proj, dict())[n] = 1
     env = BUILD_ENV | {"CARGO_TARGET_DIR": str(ROOT / "target-head"), "LEAN_NUM_THREADS": "8"}
     broken, secs = set(), 0
     for proj, names in exes.items():
@@ -476,7 +483,7 @@ def emit(commit, long=False):
     for j in jobs:
         n = j["name"]
         k = keys[n] = job_key(src, j, commit, keys, trees)
-        if j["kind"] == "lean" and (j["dir"], j["target"]) in broken:
+        if j["kind"] == "lean" and lake_exes(j)[0] in broken:
             continue
         old = S["arts"].get(n, {})
         if old.get("key") != k or old.get("sig") != outputs_sig(src, j):
@@ -498,7 +505,7 @@ def emit(commit, long=False):
             failed["emit-all"] = str(d / "emit.log")
     for proj, n in broken:
         for j in jobs:
-            if j["dir"] == proj and j["target"] == n:
+            if (proj, n) in lake_exes(j):
                 failed[j["name"]] = str(d / f"build-{proj.replace('/', '_')}.log")
     with LOCK:
         for j in jobs:
@@ -510,7 +517,7 @@ def emit(commit, long=False):
     lst = d / "outputs"
     d.mkdir(parents=True, exist_ok=True)
     lst.write_text("".join(sorted({o + "\n" for j in jobs for o in j["outputs"].split() if (src / o).exists()})))
-    with BINS:
+    with STORE:
         r = subprocess.run(["rsync", "-rlci", "--no-times", f"--files-from={lst}", f"{src}/", f"{ARTS}/"],
                            capture_output=True, text=True)
         (LOOP / "outputs").write_text(lst.read_text())
@@ -882,14 +889,14 @@ def batch(c):
     try:
         doing("batch", f"checking out {c[:9]}")
         checkout(src, c)
-        if (LOOP / "outputs").exists():
+        with STORE:
             r = subprocess.run(["rsync", "-rlci", "--no-times", f"--files-from={LOOP / 'outputs'}", f"{ARTS}/", f"{src}/"], capture_output=True, text=True)
-            new = [l.split(" ", 1)[1] for l in r.stdout.splitlines() if l.startswith(">f")]
-            if new:
-                with LOCK:
-                    S["artseq"] += 1
-                    S["artlog"] = (S["artlog"] + [[S["artseq"], p] for p in new])[-20000:]
-        arts = S["emitted"]["commit"] if S["emitted"] else None
+            arts = S["emitted"]["commit"] if S["emitted"] else None
+        new = [l.split(" ", 1)[1] for l in r.stdout.splitlines() if l.startswith(">f")]
+        if new:
+            with LOCK:
+                S["artseq"] += 1
+                S["artlog"] = (S["artlog"] + [[S["artseq"], p] for p in new])[-20000:]
         t["checkout"] = time.time() - t0
         sbf_build(src, c, d)
         t["sbf"] = time.time() - t0 - sum(t.values())
