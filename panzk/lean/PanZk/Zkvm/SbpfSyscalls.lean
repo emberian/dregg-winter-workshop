@@ -390,9 +390,10 @@ def calleeW (k : Kinds) (o : Operands) (r1 r4 height : W .u64) : SemM (W .u64 ×
   let callee ← muxW copy (← regionW rSysCopy) (← muxW work (← regionW rSysCmp) (← regionW rSysRet))
   return (callee, dst, len, r0)
 
-/-- Whether a number is an invocation, `sol_invoke_signed_c` or `sol_invoke_signed_rust`: a recorded call. -/
-def invokeW (h : W .u64) : SemM (W .mask) := do
-  (← isW h 0xa22b9c85#64) ||w (← isW h 0xd7449092#64)
+/-- Whether a number is a recorded call: an invocation, `sol_invoke_signed_c` or `sol_invoke_signed_rust`, or a question
+about a sysvar, `sol_get_rent_sysvar` or `sol_get_sysvar`. -/
+def recordedW (h : W .u64) : SemM (W .mask) := do
+  (← (← isW h 0xa22b9c85#64) ||w (← isW h 0xd7449092#64)) ||w (← (← isW h 0xbf7188f6#64) ||w (← isW h 0x13c1b505#64))
 
 /-- What a recorded call hands on in place of a served syscall: the first region of its record, the units of
 the call instruction alone, and its number where the others have `r0`. -/
@@ -414,7 +415,7 @@ def sysProg : SemM (W .u64) := do
   let (units, badQ, badUnits) ← chargeW k.mem tape st.step (r 3) budget
   let o ← operandsW k roVaddr roLen (r 1) (r 2) (r 3) (r 4)
   let served ← ((← (k.mem ||w k.log)) ||w k.height)
-  let invoke ← invokeW st.imm
+  let invoke ← recordedW st.imm
   let unserved ← ~w (← (served ||w invoke))
   let overrun ← (badUnits &&w served)
   requireZerosW ([⟨unserved.id⟩, ⟨badQ.id⟩, ⟨overrun.id⟩] ++ o.bad)

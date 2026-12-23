@@ -13,6 +13,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 pinocchio = { version = "0.12", default-features = false, features = ["account-resize", "cpi"] }
+pinocchio-system = { version = "0.7.1", default-features = false }
 solana-crossing = { path = "../solana-crossing" }
 
 [dev-dependencies]

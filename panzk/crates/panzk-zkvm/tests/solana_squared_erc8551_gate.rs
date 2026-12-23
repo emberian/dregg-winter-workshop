@@ -38,7 +38,7 @@ fn setup(cell: &Cell) -> (World, Node) {
         id: solana_key(&[0x11; 32]),
         assets: BTreeMap::new(),
         bridged: Default::default(),
-        programs: Programs { deployed: Vec::new(), token: TOKEN, reserved: Reserved::runtime() },
+        programs: Programs { deployed: Vec::new(), token: TOKEN, reserved: Reserved::runtime(), rent: panzk_zkvm::sbpf_zk_exec::cpi::RENT },
         profile: E80,
     });
     let carrier = AccountInfoSnapshot { pubkey: addr(&user(1)), lamports: 0, owner: SYSTEM, executable: false, data: Vec::new() };

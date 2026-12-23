@@ -331,10 +331,10 @@ structure Ctx (mem : Heap) (cfg : Cfg) (sc : SysCfg) (ro m₀ : Bytes) (tapeEnd 
 def Goes (b : SemBook) (mem : Heap) (sponge : SpongeRel) (K : Nat) (cfg : Cfg) (sc : SysCfg) (ro m₀ : Bytes) (tapeEnd : Word) (loc : Loc)
     (code : Word → Word) (x : In) (s : SbpfWordSem.St) (tape : List CallRecord) (ret : Word) (i : Insn) : Prop :=
   ∃ (s' : SbpfWordSem.St) (x' : In),
-    SbpfWordSem.exec cfg ro (tapeSys cfg ro isInvocation (servedSys cfg sc ro) tape.head?) i s = some (.cont s') ∧
+    SbpfWordSem.exec cfg ro (tapeSys cfg ro isRecorded (servedSys cfg sc ro) tape.head?) i s = some (.cont s') ∧
     StAt mem cfg loc x' s' ∧ SysEnv mem cfg sc ro x'.cfg ∧ (mem (x'.cfg + 2#64)).2 = (mem (x.cfg + 2#64)).2 ∧
     RamAt mem cfg m₀ (mem (x'.cfg + 2#64)).2 x'.opPtr s'.mem ∧
-    TapeAt mem tapeEnd x'.cfg (if atRecorded cfg code isInvocation s then tape.tail else tape) ∧
+    TapeAt mem tapeEnd x'.cfg (if atRecorded cfg code isRecorded s then tape.tail else tape) ∧
     RunsAt b mem sponge K x' ret ∧
     s.cu.toNat < s'.cu.toNat ∧ (s'.cu = s.cu + 1#64 ∨ s'.cu.toNat ≤ cfg.budget.toNat)
 
@@ -345,14 +345,14 @@ omit [ExecBook b] in
 /-- An instruction that is not a syscall, on the same configuration. -/
 theorem goes_plain (c : Ctx mem cfg sc ro m₀ tapeEnd loc x s tape) {i : Insn} {s' : SbpfWordSem.St} {x' : In}
     (hdec : decode cfg.ver cfg.numSlots s.pc (code s.pc) (code (s.pc + 1#64)) = some i) (hi : ∀ h, i ≠ .callSyscall h)
-    (hex : SbpfWordSem.exec cfg ro (tapeSys cfg ro isInvocation (servedSys cfg sc ro) tape.head?) i s = some (.cont s'))
+    (hex : SbpfWordSem.exec cfg ro (tapeSys cfg ro isRecorded (servedSys cfg sc ro) tape.head?) i s = some (.cont s'))
     (hst : StAt mem cfg loc x' s') (hcfg : x'.cfg = x.cfg) (hram : RamAt mem cfg m₀ (mem (x.cfg + 2#64)).2 x'.opPtr s'.mem)
     (hrun : RunsAt b mem sponge K x' ret) :
     Goes b mem sponge K cfg sc ro m₀ tapeEnd loc code x s tape ret i := by
   have hc : s'.cu = s.cu + 1#64 := exec_cu hi hex
   refine ⟨s', x', hex, hst, by rw [hcfg]; exact c.env, by rw [hcfg], by rw [hcfg]; exact hram, ?_, hrun,
     by rw [hc]; exact cu_succ c.cu, .inl hc⟩
-  have : atRecorded cfg code isInvocation s = false := by
+  have : atRecorded cfg code isRecorded s = false := by
     unfold atRecorded
     rw [hdec]
     cases i with
@@ -623,7 +623,7 @@ theorem step_jcc {is32 isImm : Bool} {cond : JmpCond} (c : Ctx mem cfg sc ro m�
 def Ends (mem : Heap) (cfg : Cfg) (sc : SysCfg) (ro : Bytes) (x : In) (s : SbpfWordSem.St) (tape : List CallRecord) (ret : Word)
     (i : Insn) : Prop :=
   ∃ s' : SbpfWordSem.St,
-    SbpfWordSem.exec cfg ro (tapeSys cfg ro isInvocation (servedSys cfg sc ro) tape.head?) i s = some (.exit s') ∧
+    SbpfWordSem.exec cfg ro (tapeSys cfg ro isRecorded (servedSys cfg sc ro) tape.head?) i s = some (.exit s') ∧
     s'.mem = s.mem ∧ s'.cu = s.cu + 1#64 ∧ rec4 mem ret = (s'.regs 0, s'.cu, x.opPtr, x.cfg)
 
 theorem step_call (c : Ctx mem cfg sc ro m₀ tapeEnd loc x s tape) (h0 : (mem 0#64).2.toNat < 2 ^ 32)
@@ -636,7 +636,7 @@ theorem step_call (c : Ctx mem cfg sc ro m₀ tapeEnd loc x s tape) (h0 : (mem 0
     intro k e
     subst e
     exact hi.2.2
-  have hc := call_exec ro (tapeSys cfg ro isInvocation (servedSys cfg sc ro) tape.head?) x
+  have hc := call_exec ro (tapeSys cfg ro isRecorded (servedSys cfg sc ro) tape.head?) x
     (ExecBook.rule (b := b) mem sponge x) htarget c.next fuel rs h0 c.st c.cu hi h6 h2
     (fun q hq => (h3 q hq).1.1)
   dsimp only at hc
@@ -756,9 +756,9 @@ theorem step_sys (c : Ctx mem cfg sc ro m₀ tapeEnd loc x s tape) (small : ∀ 
     (R.2 _ (.tail _ (.tail _ (.head _)))) (R.2 _ (.tail _ (.tail _ (.tail _ (.head _))))) c.env c.st c.cu c.ram himm hsucc hnx c.tape small h
   obtain ⟨u1, u2⟩ := served_cu c.cu e
   refine ⟨s', x', e, hst, henv, hbase, hram, ?_, hrun, u1, .inr u2⟩
-  have hat : atRecorded cfg code isInvocation s = isInvocation hash := by unfold atRecorded; rw [hdec]
+  have hat : atRecorded cfg code isRecorded s = isRecorded hash := by unfold atRecorded; rw [hdec]
   rw [hat]
-  cases hi : isInvocation hash with
+  cases hi : isRecorded hash with
   | false => rw [hi] at ht; rw [ite_eq_right (by decide), ht]; exact htp
   | true =>
     rw [hi, ite_eq_left rfl] at ht
@@ -901,7 +901,7 @@ theorem step_rodata (c : Ctx mem cfg sc ro m₀ tapeEnd loc x s tape) {i : Insn}
   cases i <;> simp only [memKind, Option.some.injEq, Prod.mk.injEq, reduceCtorEq, and_false] at hk
   obtain ⟨rfl, _⟩ := hk
   obtain ⟨_, hnx, ho, k1, k2, k3, k4⟩ := hi
-  obtain ⟨s', x', e, hst, hm, hcfg, hop, _, hs⟩ := rodata_exec (tapeSys cfg ro isInvocation (servedSys cfg sc ro) tape.head?) x fuel rs
+  obtain ⟨s', x', e, hst, hm, hcfg, hop, _, hs⟩ := rodata_exec (tapeSys cfg ro isRecorded (servedSys cfg sc ro) tape.head?) x fuel rs
     c.st c.next c.cu c.env.ro ⟨g4, k1, k3, ho, k2, k4, hnx⟩ h2 (fun q hq => (h3 q hq).1.1)
   rw [h1] at hs
   refine goes_plain c hdec nofun e (stAt_next hst hcfg) rfl ?_ (steps_to h3 hs)
@@ -1173,7 +1173,7 @@ theorem step_split (c : Ctx mem cfg sc ro m₀ tapeEnd loc x s tape) {i : Insn} 
     intro p u v v' z z' ⟨_, q, e1, e2, _⟩ ⟨_, q', e1', e2', _⟩
     rw [e1.trans e1'.symm, e2'] at e2
     exact (Prod.mk.inj e2).2.symm
-  obtain ⟨t, x', e, hst', _, _, ham, hcfg, hop, _, hs⟩ := split_exec ro (tapeSys cfg ro isInvocation (servedSys cfg sc ro) tape.head?) x
+  obtain ⟨t, x', e, hst', _, _, ham, hcfg, hop, _, hs⟩ := split_exec ro (tapeSys cfg ro isRecorded (servedSys cfg sc ro) tape.head?) x
     fuel rs hst c.next c.cu hk hi hf.stack hf.gapped hf.heap c.env.input
     (fun old after ac => by
       rw [hA] at ac ⊢
@@ -1264,7 +1264,7 @@ theorem step_mem (c : Ctx mem cfg sc ro m₀ tapeEnd loc x s tape) {i : Insn} {w
     Goes b mem sponge K cfg sc ro m₀ tapeEnd loc code x s tape ret i := by
   obtain ⟨fuel, rs, h1, h2, h3⟩ := lane_of (ExecBook.mem (b := b)) h
   have hr : RamAt mem cfg m₀ (memRecBase mem x) x.opPtr s.mem := c.ram
-  have hm := mem_exec ro (tapeSys cfg ro isInvocation (servedSys cfg sc ro) tape.head?) x fuel rs c.st c.next c.cu hk hi
+  have hm := mem_exec ro (tapeSys cfg ro isRecorded (servedSys cfg sc ro) tape.head?) x fuel rs c.st c.next c.cu hk hi
     (fun _ _ ac => (ram_word c.env.fits hr ac).1) h2 (fun q hq => (h3 q hq).1.1)
   dsimp only at hm
   rw [h1] at hm
@@ -1299,14 +1299,14 @@ theorem book_step (he : SysEnv mem cfg sc ro x.cfg) (h0 : (mem 0#64).2.toNat < 2
     (ht : TapeAt mem tapeEnd x.cfg tape) (small : ∀ r ∈ tape, r.Small) (h : RunsAt b mem sponge (K + 1) x ret) :
     ∃ i, decode cfg.ver cfg.numSlots s.pc (code s.pc) (code (s.pc + 1#64)) = some i ∧
       ((∃ (s' : SbpfWordSem.St) (x' : In),
-          SbpfWordSem.exec cfg ro (tapeSys cfg ro isInvocation (servedSys cfg sc ro) tape.head?) i s = some (.cont s') ∧
+          SbpfWordSem.exec cfg ro (tapeSys cfg ro isRecorded (servedSys cfg sc ro) tape.head?) i s = some (.cont s') ∧
           StAt mem cfg loc x' s' ∧ SysEnv mem cfg sc ro x'.cfg ∧ (mem (x'.cfg + 2#64)).2 = (mem (x.cfg + 2#64)).2 ∧
           RamAt mem cfg m₀ (mem (x'.cfg + 2#64)).2 x'.opPtr s'.mem ∧
-          TapeAt mem tapeEnd x'.cfg (if atRecorded cfg code isInvocation s then tape.tail else tape) ∧
+          TapeAt mem tapeEnd x'.cfg (if atRecorded cfg code isRecorded s then tape.tail else tape) ∧
           RunsAt b mem sponge K x' ret ∧
           s.cu.toNat < s'.cu.toNat ∧ (s'.cu = s.cu + 1#64 ∨ s'.cu.toNat ≤ cfg.budget.toNat)) ∨
        (∃ s' : SbpfWordSem.St,
-          SbpfWordSem.exec cfg ro (tapeSys cfg ro isInvocation (servedSys cfg sc ro) tape.head?) i s = some (.exit s') ∧
+          SbpfWordSem.exec cfg ro (tapeSys cfg ro isRecorded (servedSys cfg sc ro) tape.head?) i s = some (.exit s') ∧
           s'.mem = s.mem ∧ s'.cu = s.cu + 1#64 ∧ rec4 mem ret = (s'.regs 0, s'.cu, x.opPtr, x.cfg))) := by
   obtain ⟨hx, hrun⟩ := h
   have hne : x.d >>> 1 &&& 31#64 ≠ 31#64 := fun e => no_region (e ▸ hrun)

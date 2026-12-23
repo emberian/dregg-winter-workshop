@@ -13,15 +13,14 @@ use std::collections::BTreeMap;
 
 use dsig_solana_wire::bridge_vault::{CLAIMS_CONSENT, CLAIMS_FLOOR, CLAIMS_LEG};
 use dsig_solana_wire::claim_run::{self as l1, HEAD, IMAGE_HEAD, MAX_IMAGES, MESSAGE, Prog, RECORD, Tx};
-use dsig_solana_wire::crossing;
 use dsig_solana_wire::semvm::machine;
 use dsig_solana_wire::vault_floor::{Circuit, Terms};
 
-use super::super::evidence::{Address, Chain, Proof, SolanaProof, StepChain, VkDesc, World, message_accounts};
+use super::super::evidence::{Address, Chain, Proof, SolanaProof, StepChain, VkDesc, World, message_accounts, sizes};
 use super::super::{Digest, solana_key};
 use super::claims::{Claim, EvItem, consent_digest, leg_usage_of};
 use super::{Root, StepError, step_book, wide};
-use crate::sbpf_zk_exec::cpi::derive_address;
+use crate::sbpf_zk_exec::cpi::{derive_address, on_curve};
 use crate::sem_vm::SemVmStatement;
 use crate::vk_refine::{CanonProg, CircuitDesc, VkError, Witness};
 
@@ -80,6 +79,7 @@ pub fn opening(world: &World, of: &StepChain, s: &Script) -> Result<Vec<u8>, Str
             }
             d.extend(c.programs.token);
             d.push(c.profile.id());
+            d.extend(c.programs.rent);
         }
     }
     match &of.floors {
@@ -106,14 +106,25 @@ fn transaction(chain: &Chain, claim: (&Root, u64, &[EvItem]), p: &SolanaProof) -
     let (_, slot, items) = claim;
     let mut accounts = Vec::new();
     let mut calls = Vec::new();
+    // An account may grow, by its program or on its way to the bridge.
+    let keys = message_accounts(&p.message)?;
+    let at = |key: &Root| keys.iter().find(|k| solana_key(k) == wide(key)).copied().ok_or("an account the message does not name");
+    let (mut written, mut legs) = (Vec::new(), BTreeMap::new());
+    for i in items {
+        match i {
+            EvItem::Write { key, .. } => written.push(at(key)?),
+            EvItem::Call { key, moves, .. } => drop(legs.insert(at(key)?, moves.lamports as i128)),
+            EvItem::Exit(_) | EvItem::Posted => {}
+        }
+    }
+    let sizes = sizes(chain, &p.message, &written, &p.before, &p.aside, &legs)?;
+    let size = |k: &Address| sizes.get(k).map_or(0, |n| n.next_multiple_of(8));
     for i in items {
         match i {
             EvItem::Write { key, .. } => {
                 let was = p.before.iter().find(|a| solana_key(&a.pubkey) == wide(key));
                 let mark = was.and_then(|a| p.aside.marks.get(&a.pubkey)).map_or(0, |m| m + 1);
-                // One that came down may be given to the bridge, which writes before its data.
-                let room = if mark == 0 { 0 } else { crossing::SEALED };
-                let (len, cap) = was.map_or((0, 0), |a| (a.data.len(), (a.data.len() + room).next_multiple_of(8)));
+                let (len, cap) = (was.map_or(0, |a| a.data.len()), size(&at(key)?));
                 let head = [was.is_some() as u64, was.map_or(0, |a| a.lamports)].map(u64::to_le_bytes).concat();
                 accounts.extend([&head[..], &was.map_or([0; 32], |a| a.owner), &(len as u64).to_le_bytes(), &(cap as u64).to_le_bytes(), &mark.to_le_bytes()].concat());
                 accounts.extend(was.map_or(&[][..], |a| &a.data));
@@ -128,9 +139,7 @@ fn transaction(chain: &Chain, claim: (&Root, u64, &[EvItem]), p: &SolanaProof) -
             EvItem::Exit(_) | EvItem::Posted => {}
         }
     }
-    // The longest input of an instruction, its accounts at their present size.
-    let keys = message_accounts(&p.message)?;
-    let size = |k: &Address| p.before.iter().find(|a| a.pubkey == *k).map_or(0, |a| a.data.len().next_multiple_of(8));
+    // The longest input of an instruction, its accounts at their longest.
     let ran = chain.programs.deployed.iter().any(|d| keys.contains(&d.0));
     let input = if ran { 1_400 + keys.iter().map(|k| 96 + 10_240 + size(k)).sum::<usize>() } else { 0 };
     let begin = [&(p.message.len() as u16).to_le_bytes()[..], &(accounts.len() as u32).to_le_bytes(), &slot.to_le_bytes(), &calls].concat();
@@ -268,7 +277,7 @@ pub fn rehearse(world: &World, of: &StepChain, s: &Script, checks: &BTreeMap<(Di
                 .and_then(|()| l1::begin(h, m, begin, (!ordered).then_some(by)))
                 .and_then(|()| {
                     loop {
-                        let mut tx = Tx::of(h, m, |seed, bump, program| derive_address(&[seed.to_vec(), vec![bump]], program));
+                        let mut tx = Tx::of(h, m, |seeds, program| derive_address(&seeds.iter().map(|s| s.to_vec()).collect::<Vec<_>>(), program), on_curve);
                         let p = tx.wants();
                         if tx.go(p.map(|i| &progs[i]), 1_300_000)? {
                             return Ok(());
@@ -335,10 +344,10 @@ mod tests {
     use dsig_field::rng::XofRng;
     use ed25519_dalek::{Signer as _, SigningKey};
 
-    use super::super::super::evidence::{INSTRUCTION_UNITS, Instruction, message, step_account, walk};
+    use super::super::super::evidence::{BRIDGE_PROGRAM, INSTRUCTION_UNITS, Instruction, Marks, message, step_account_of, walk};
     use super::super::claims::message_tx;
     use super::*;
-    use crate::sbpf_zk_exec::cpi::{Program, Programs, Reserved, execute};
+    use crate::sbpf_zk_exec::cpi::{Program, Programs, Reserved, SYSTEM_PROGRAM, execute};
     use crate::sbpf_zk_exec::{SbpfVersion, sbpf_raw as op, syscall_number as number};
     use crate::solana_slot::account_proof::AccountInfoSnapshot;
 
@@ -415,40 +424,58 @@ mod tests {
     /// The claim of the message that runs `p` once on `data`, by the executor of the execution book, and what L1 makes of it. Either
     /// is `None` where the run fails.
     fn both(p: Program, data: Vec<u8>) -> (Option<Root>, Option<Root>) {
+        let cell = AccountInfoSnapshot { pubkey: CELL, lamports: 1_000_000, owner: RUNNER, executable: false, data };
+        both_on(p, vec![cell], &Marks::new(), &[Instruction { program: RUNNER, accounts: vec![(CELL, false, true)], data: vec![1, 2, 3] }])
+    }
+
+    fn both_on(p: Program, cells: Vec<AccountInfoSnapshot>, marks: &Marks, ixs: &[Instruction]) -> (Option<Root>, Option<Root>) {
+        let (book, here, _) = after_both(p, cells, marks, ixs);
+        (book, here)
+    }
+
+    /// The same of the accounts `cells`, some of which came down under `marks`, and the instructions `ixs`; and the accounts as the walk leaves them.
+    fn after_both(p: Program, cells: Vec<AccountInfoSnapshot>, marks: &Marks, ixs: &[Instruction]) -> (Option<Root>, Option<Root>, Vec<AccountInfoSnapshot>) {
         let payer = SigningKey::from_bytes(&[7; 32]);
         let id = solana_key(&[9; 32]);
-        let programs = Programs { deployed: vec![(RUNNER, p)], token: [1; 32], reserved: Reserved::runtime() };
+        let programs = Programs { deployed: vec![(RUNNER, p)], token: [1; 32], reserved: Reserved::runtime(), rent: crate::sbpf_zk_exec::cpi::RENT };
         let chain = Chain { id, assets: BTreeMap::new(), bridged: Default::default(), programs, profile: BinZkProfile::Everyday80 };
         let mut world = World::default();
         let of = StepChain { id, profile: BinZkProfile::Everyday80, solana: Some(world.add(chain.clone())), floors: None };
         let pk = payer.verifying_key().to_bytes();
-        let image = |pubkey, owner, data| AccountInfoSnapshot { pubkey, lamports: 1_000_000, owner, executable: false, data };
-        let before = vec![image(pk, [0; 32], vec![]), image(CELL, RUNNER, data)];
-        let m = message(&chain, 0, &pk, &[Instruction { program: RUNNER, accounts: vec![(CELL, false, true)], data: vec![1, 2, 3] }]);
+        let purse = AccountInfoSnapshot { pubkey: pk, lamports: 1_000_000, owner: [0; 32], executable: false, data: vec![] };
+        let m = message(&chain, 0, &pk, ixs);
+        // In the message's order, and those that are not there with nothing.
+        let place = |k: &Address| message_accounts(&m).unwrap().iter().position(|x| x == k);
+        let mut before: Vec<_> = std::iter::once(purse).chain(cells).filter(|a| place(&a.pubkey).is_some()).collect();
+        before.sort_by_key(|a| place(&a.pubkey));
+        let there = |a: &AccountInfoSnapshot| a.lamports != 0 || marks.contains_key(&a.pubkey);
         let mut run = |_: usize, t: &_, i: &_| execute(&chain.programs, t, i, INSTRUCTION_UNITS).map(|o| o.0).map_err(|e| format!("{e:?}"));
-        let steps = |after: &[AccountInfoSnapshot]| -> Vec<EvItem> {
+        let steps = |after: &[AccountInfoSnapshot], left: &Marks| -> Vec<EvItem> {
             let item = |(b, a): (&AccountInfoSnapshot, &AccountInfoSnapshot)| EvItem::Write {
                 key: super::super::short(&solana_key(&b.pubkey)),
-                old: Some(step_account(b).unwrap()),
-                new: step_account(a).unwrap(),
+                old: there(b).then(|| step_account_of(b, marks).unwrap()),
+                new: step_account_of(a, left).unwrap(),
             };
             before.iter().zip(after).map(item).collect()
         };
         let tx = message_tx(&chain, &m, &[]).unwrap();
         let claim = |items, fee| Claim::Evidence { tx, slot: 4, fee, items };
-        let expected = walk(&chain, &m, &before, &Default::default(), &BTreeMap::new(), &mut run).ok().map(|w| digest(&of, &[claim(steps(&w.after), w.fee)]).unwrap());
+        let expected = walk(&chain, &m, &before, &marks.clone().into(), &BTreeMap::new(), &mut run).ok();
+        let left = expected.as_ref().map_or(vec![], |w| w.after.clone());
+        let expected = expected.map(|w| digest(&of, &[claim(steps(&w.after, &w.marks), w.fee)]).unwrap());
         // What L1 is given says nothing of the accounts after.
         let mut accounts = Vec::new();
         for a in &before {
-            let (n, cap) = (a.data.len() as u64, a.data.len().next_multiple_of(8));
-            accounts.extend([&1u64.to_le_bytes()[..], &a.lamports.to_le_bytes(), &a.owner, &n.to_le_bytes(), &(cap as u64).to_le_bytes(), &0u64.to_le_bytes(), &a.data].concat());
+            let room = 512;
+            let (n, cap, mark) = (a.data.len() as u64, (a.data.len() + room).next_multiple_of(8), marks.get(&a.pubkey).map_or(0, |m| m + 1));
+            accounts.extend([&(there(a) as u64).to_le_bytes()[..], &a.lamports.to_le_bytes(), &a.owner, &n.to_le_bytes(), &(cap as u64).to_le_bytes(), &mark.to_le_bytes(), &a.data].concat());
             accounts.resize(accounts.len() + cap - a.data.len(), 0);
         }
         let begin = [&(m.len() as u16).to_le_bytes()[..], &(accounts.len() as u32).to_le_bytes(), &4u64.to_le_bytes()].concat();
-        let space = (HEAD + MESSAGE + l1::STACK + l1::HEAP + accounts.len() + 24_000).next_multiple_of(8);
+        let space = (HEAD + MESSAGE + l1::STACK + l1::HEAP + accounts.len() + 48_000).next_multiple_of(8);
         let signed = vec![(pk, payer.sign(&m).to_bytes(), m.clone())];
         let s = Script { shows: vec![Show::Transaction { message: m, accounts, begin, signed, ordered: false }], stack: l1::STACK, heap: l1::HEAP, space };
-        (expected, rehearse(&world, &of, &s, &BTreeMap::new()).ok())
+        (expected, rehearse(&world, &of, &s, &BTreeMap::new()).ok(), left)
     }
 
     /// L1's interpreter and the execution book's executor end random programs alike, in the three versions a cluster runs: the same
@@ -506,5 +533,285 @@ mod tests {
         let (book, here) = with(&[&zero[..], &(0..4).map(|i| op(0x7a, 1, 0, 48 + 8 * i, 0)).collect::<Vec<_>>()].concat());
         assert!(book.is_some() && book == here);
         assert_eq!(with(&[&zero[..], &[op(0x7a, 1, 0, 48, 1)]].concat()), (None, None));
+    }
+
+    /// The counter's program, `crossing-counter-sbf`, as the instances have it.
+    fn counters() -> Program {
+        let elf = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../dsig-v2/crates/crossing-counter-sbf/artifacts/crossing_counter.so"));
+        let (code, ro, entry) = dsig_solana_wire::crossing::strict_elf(elf).unwrap();
+        Program::new(SbpfVersion::V3, code.chunks(8).map(|w| u64::from_le_bytes(w.try_into().unwrap())).collect(), entry as usize, ro.to_vec())
+    }
+
+    /// An account is made where the address came down, by a program and by the System program in a message, and nowhere else: L1 refuses what the walk refuses, and finds
+    /// the same claim where it does not.
+    #[test]
+    fn l1_makes_accounts_where_the_walk_does() {
+        let pk = SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes();
+        let (k, bump) = (0..=255u8).rev().find_map(|b| Some((derive_address(&[b"counter".to_vec(), pk.to_vec(), vec![b]], &RUNNER)?, b))).unwrap();
+        let at = |lamports, owner, data: Vec<u8>| AccountInfoSnapshot { pubkey: k, lamports, owner, executable: false, data };
+        let (marked, none) = (Marks::from([(k, 3)]), Marks::new());
+        let system = (SYSTEM_PROGRAM, false, false);
+        let make = |how: u8, bump: u8| Instruction { program: RUNNER, accounts: vec![(k, false, true), (pk, true, true), system], data: vec![how, bump] };
+        let call = |data: &[u8]| Instruction { program: RUNNER, accounts: vec![(k, false, true), (pk, true, true)], data: data.to_vec() };
+        let there = [&pk[..], &4u64.to_le_bytes()].concat();
+        let to = (BRIDGE_PROGRAM, false, false);
+        let empty = Instruction { program: RUNNER, accounts: vec![(k, false, true), (pk, true, true), system, to, system, system, to, (pk, true, true)], data: [&b"SSQcross\x02"[..], &[bump]].concat() };
+        let cases = [
+            ("made at once", at(1, [0; 32], vec![]), true, vec![make(0, bump)], true),
+            ("made in steps", at(1, [0; 32], vec![]), true, vec![make(1, bump), call(&[5])], true),
+            ("one that has lamports enough", at(900_000, [0; 32], vec![]), true, vec![make(1, bump)], true),
+            ("one that was closed, by CreateAccount", at(0, [0; 32], vec![]), true, vec![make(1, bump)], true),
+            ("not the program's address", at(1, [0; 32], vec![]), true, vec![make(0, bump.wrapping_sub(1))], false),
+            ("an address that did not come down", at(0, [0; 32], vec![]), false, vec![make(0, bump)], false),
+            ("the same by CreateAccount", at(0, [0; 32], vec![]), false, vec![make(1, bump)], false),
+            ("the same with a lamport", at(1, [0; 32], vec![]), false, vec![make(1, bump)], false),
+            ("one that is there", at(900_000, RUNNER, there.clone()), true, vec![make(0, bump)], false),
+            ("closed", at(900_000, RUNNER, there.clone()), true, vec![call(&[])], true),
+            ("closed and made again", at(900_000, RUNNER, there.clone()), true, vec![call(&[]), make(0, bump), call(&[9])], true),
+            ("nothing leaves", at(1, [0; 32], vec![]), true, vec![empty.clone()], true),
+            ("nothing leaves, with a lamport of the payer", at(0, [0; 32], vec![]), true, vec![empty.clone()], true),
+            ("nothing leaves that did not come down", at(1, [0; 32], vec![]), false, vec![empty.clone()], false),
+            ("a counter does not leave as nothing", at(900_000, RUNNER, there), true, vec![empty], false),
+        ];
+        for (what, cell, down, ixs, may) in cases {
+            let (book, here) = both_on(counters(), vec![cell], if down { &marked } else { &none }, &ixs);
+            assert_eq!(book.is_some(), may, "{what}");
+            assert_eq!(book, here, "{what}");
+        }
+
+        // In a message, for the address of a key.
+        let me = Marks::from([(pk, 3)]);
+        let ix = |program, accounts, data: Vec<u8>| Instruction { program, accounts, data };
+        let mine = || vec![(pk, true, true)];
+        let allocate = |n: u64| ix(SYSTEM_PROGRAM, mine(), [&[8, 0, 0, 0][..], &n.to_le_bytes()].concat());
+        let assign = |to: Address| ix(SYSTEM_PROGRAM, mine(), [&[1, 0, 0, 0][..], &to].concat());
+        let create = |tag: u8, lamports: u64, space: u64, accounts| ix(SYSTEM_PROGRAM, accounts, [&[tag, 0, 0, 0][..], &lamports.to_le_bytes(), &space.to_le_bytes(), &RUNNER].concat());
+        let take = ix(BRIDGE_PROGRAM, vec![(pk, true, true), (pk, true, true), system, system, to], vec![dsig_solana_wire::crossing::TAKE]);
+        let cases = [
+            ("allocated and given", true, vec![allocate(40), assign(RUNNER)], true),
+            ("given", true, vec![assign(RUNNER)], true),
+            ("given twice", true, vec![assign(RUNNER), assign(CELL)], false),
+            ("more than there is room for on Solana", true, vec![allocate((10 << 20) + 1)], false),
+            ("not come down", false, vec![allocate(40)], false),
+            ("given, not come down", false, vec![assign(RUNNER)], false),
+            ("given to a token program", true, vec![assign(l1::TOKEN)], false),
+            ("given to the bridge", true, vec![assign(BRIDGE_PROGRAM)], false),
+            ("made something at once", true, vec![create(13, 0, 40, mine())], true),
+            ("made something where lamports are, by CreateAccount", true, vec![create(0, 0, 40, vec![(pk, true, true), (pk, true, true)])], false),
+            ("nothing leaves", true, vec![take.clone()], true),
+            ("nothing leaves that did not come down", false, vec![take.clone()], false),
+            ("what is there does not leave as nothing", true, vec![allocate(8), take], false),
+        ];
+        for (what, down, ixs, may) in cases {
+            let (book, here) = both_on(counters(), vec![], if down { &me } else { &none }, &ixs);
+            assert_eq!(book.is_some(), may, "{what}");
+            assert_eq!(book, here, "{what}");
+        }
+    }
+
+    /// The two questions about the rent, wherever the program has the answer written, and those that an instance does not answer.
+    #[test]
+    fn l1_tells_the_rent_the_book_does() {
+        let sysvar = |id: &Address, from: u64, n: u64| {
+            // The id is written on the stack, and the answer goes to the account.
+            let mut c: Vec<u64> = Vec::new();
+            for (i, w) in id.chunks(8).enumerate() {
+                let w = u64::from_le_bytes(w.try_into().unwrap());
+                c.extend([op(0x18, 2, 0, 0, w as u32 as i32), op(0, 0, 0, 0, (w >> 32) as i32), op(0x7b, 10, 2, -32 + 8 * i as i16, 0)]);
+            }
+            c.extend([op(0xbf, 2, 1, 0, 0), op(0x07, 2, 0, 0, DATA as i32 + 3), op(0xbf, 1, 10, 0, 0), op(0x07, 1, 0, 0, -32)]);
+            c.extend([op(0xb7, 3, 0, 0, from as i32), op(0xb7, 4, 0, 0, n as i32), op(0x85, 0, 0, 0, number::GET_SYSVAR as i32), op(0x95, 0, 0, 0, 0)]);
+            c
+        };
+        let rent = |at: i32| vec![op(0x07, 1, 0, 0, DATA as i32 + at), op(0x85, 0, 0, 0, number::GET_RENT_SYSVAR as i32), op(0x95, 0, 0, 0, 0)];
+        let (id, clock) = (crate::sbpf_zk_exec::SYSVAR_RENT_ID, crate::sbpf_zk_exec::SYSVAR_CLOCK_ID);
+        for (what, code, may) in [
+            ("all of it", rent(8), true),
+            ("where nothing may be written so", rent(9), false),
+            ("a part", sysvar(&id, 0, 8), true),
+            ("another part", sysvar(&id, 5, 12), true),
+            ("more than there is", sysvar(&id, 5, 13), false),
+            ("nothing", sysvar(&id, 0, 0), false),
+            ("the clock", sysvar(&clock, 0, 8), false),
+            ("the clock, by its own", vec![op(0x07, 1, 0, 0, DATA as i32), op(0x85, 0, 0, 0, number::GET_CLOCK_SYSVAR as i32), op(0x95, 0, 0, 0, 0)], false),
+        ] {
+            let (book, here) = both(Program::new(SbpfVersion::V0, code, 0, vec![]), vec![5; 72]);
+            assert_eq!(book.is_some(), may, "{what}");
+            assert_eq!(book, here, "{what}");
+        }
+    }
+
+    /// Memory as a program lays it out from `HEAP` on, for one that copies it there.
+    struct Laid(Vec<u8>);
+
+    const HEAP_AT: u64 = 3 << 32;
+
+    impl Laid {
+        fn put(&mut self, b: &[u8]) -> u64 {
+            let at = HEAP_AT + self.0.len() as u64;
+            self.0.extend(b);
+            self.0.resize(self.0.len().next_multiple_of(8), 0);
+            at
+        }
+        fn words(&mut self, w: &[u64]) -> u64 {
+            self.put(&w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>())
+        }
+    }
+
+    /// The System program is invoked by C's call and by Rust's, each with its own layout of the same invocation. `signs`: with the seeds of the address.
+    #[test]
+    fn l1_invokes_by_both_calls() {
+        use crate::sbpf_zk_exec::cpi::{INVOKE_SIGNED_C, INVOKE_SIGNED_RUST};
+        let pk = SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes();
+        let (k, bump) = (0..=255u8).rev().find_map(|b| Some((derive_address(&[pk.to_vec(), vec![b]], &RUNNER)?, b))).unwrap();
+        // Where the two accounts are in the input: after the count, and after the first, which has no data.
+        let input = 4u64 << 32;
+        let at = [input + 8, input + 8 + 96 + 10_240];
+        // `tag`: which of the System program's two ways to make an account; the older one names who pays first. `more`: lamports that the program says are in the account while it
+        // invokes, and takes away after.
+        let program = |c: bool, signs: bool, lamports: u64, tag: u8, more: i32| {
+            let mut m = Laid(vec![]);
+            let ix = [&[tag, 0, 0, 0][..], &lamports.to_le_bytes(), &40u64.to_le_bytes(), &RUNNER].concat();
+            let data = m.put(&ix);
+            let system = m.put(&SYSTEM_PROGRAM);
+            let instr = if c {
+                let metas = if tag == 0 { [at[1] + 8, 0x101, at[0] + 8, 0x101] } else { [at[0] + 8, 0x101, at[1] + 8, 0x101] };
+                let metas = m.words(&metas);
+                m.words(&[system, metas, 2, data, ix.len() as u64])
+            } else {
+                let (one, two) = if tag == 0 { (&pk, &k) } else { (&k, &pk) };
+                let metas = m.put(&[&one[..], &[1, 1], two, &[1, 1]].concat());
+                let head = [metas, 2, 2, data, ix.len() as u64, ix.len() as u64].map(u64::to_le_bytes).concat();
+                m.put(&[&head[..], &SYSTEM_PROGRAM].concat())
+            };
+            let infos: Vec<u64> = at
+                .iter()
+                .flat_map(|a| {
+                    if c {
+                        vec![a + 8, a + 72, 0, a + 88, a + 40, u64::MAX, 0x101]
+                    } else {
+                        let (lamports, data) = (m.words(&[1, 1, 0, a + 72]), m.words(&[1, 1, 0, a + 88, 0]));
+                        vec![a + 8, lamports, data, a + 40, u64::MAX, 0x101]
+                    }
+                })
+                .collect();
+            let infos = m.words(&infos);
+            let (one, two) = (m.put(&pk), m.put(&[bump]));
+            let list = m.words(&[one, 32, two, 1]);
+            let seeds = m.words(&[list, 2]);
+            let wide = |r: u8, w: u64| [op(0x18, r, 0, 0, w as u32 as i32), op(0, 0, 0, 0, (w >> 32) as i32)];
+            let mut code = [wide(1, HEAP_AT), wide(2, 1 << 32), wide(3, m.0.len() as u64)].concat();
+            code.push(op(0x85, 0, 0, 0, number::MEMCPY as i32));
+            let adds = |n: i32| [&wide(6, at[0])[..], &[op(0x79, 7, 6, 72, 0), op(0x07, 7, 0, 0, n), op(0x7b, 6, 7, 72, 0)]].concat();
+            code.extend(adds(more));
+            code.extend([wide(1, instr), wide(2, infos), wide(3, 2), wide(4, seeds), wide(5, signs as u64)].concat());
+            code.push(op(0x85, 0, 0, 0, if c { INVOKE_SIGNED_C } else { INVOKE_SIGNED_RUST } as i32));
+            // It finds the account as it was made: 40 bytes, its own.
+            code.extend(adds(-more));
+            code.extend([op(0x79, 1, 6, 80, 0), op(0x15, 1, 0, 1, 40), op(0x95, 0, 0, 0, 0), op(0x72, 6, 0, 88, 9), op(0xb7, 0, 0, 0, 0), op(0x95, 0, 0, 0, 0)]);
+            Program::new(SbpfVersion::V0, code, 0, m.0)
+        };
+        let marked = Marks::from([(k, 3)]);
+        let cell = |lamports| AccountInfoSnapshot { pubkey: k, lamports, owner: SYSTEM_PROGRAM, executable: false, data: vec![] };
+        let ix = Instruction { program: RUNNER, accounts: vec![(k, false, true), (pk, true, true), (SYSTEM_PROGRAM, false, false)], data: vec![] };
+        for c in [true, false] {
+            for (what, held, signs, lamports, tag, more, may) in [
+                ("made and paid for", 1, true, 500_000, 13, 0, true),
+                ("made with what it has", 500_000, true, 0, 13, 0, true),
+                ("made with less than its rent", 1, true, 0, 13, 0, false),
+                ("without its signature", 1, false, 500_000, 13, 0, false),
+                ("with more than the payer has", 1, true, 1_000_000, 13, 0, false),
+                ("by CreateAccount", 0, true, 500_000, 0, 0, true),
+                ("by CreateAccount, where a lamport is", 1, true, 500_000, 0, 0, false),
+                ("with lamports from nowhere until it returns", 1, true, 500_000, 13, 5, false),
+            ] {
+                let (book, here) = both_on(program(c, signs, lamports, tag, more), vec![cell(held)], &marked, std::slice::from_ref(&ix));
+                assert_eq!(book.is_some(), may, "{what}, {c}");
+                assert_eq!(book, here, "{what}, {c}");
+            }
+        }
+    }
+
+    /// An account that its program leaves without lamports is an empty address when the transaction ends, whatever is still in it; and one that came down still has its number.
+    #[test]
+    fn an_account_without_lamports_ends_with_the_transaction() {
+        let pk = SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes();
+        // All lamports of the first account go to the second, which is after its 72 bytes of data.
+        let second = (DATA as i32 - 8) + 8 + 72 + 10_240 + 8;
+        let drains = |left: i32| vec![
+            op(0x79, 2, 1, 80, 0), op(0x7a, 1, 0, 80, left), op(0x07, 2, 0, 0, -left), op(0x07, 1, 0, 0, second), op(0x79, 3, 1, 72, 0), op(0x0f, 3, 2, 0, 0), op(0x7b, 1, 3, 72, 0),
+            op(0xb7, 0, 0, 0, 0), op(0x95, 0, 0, 0, 0),
+        ];
+        let cell = |lamports| AccountInfoSnapshot { pubkey: CELL, lamports, owner: RUNNER, executable: false, data: vec![5; 72] };
+        let ix = Instruction { program: RUNNER, accounts: vec![(CELL, false, true), (pk, true, true)], data: vec![] };
+        // One that came down is not left with less than its rent, 515,000, unless it had no more.
+        for (held, left, may) in [(600_000, 515_000, true), (600_000, 514_999, false), (1_000, 1_000, true), (1_000, 999, false)] {
+            let (book, here, _) = after_both(Program::new(SbpfVersion::V0, drains(left), 0, vec![]), vec![cell(held)], &Marks::from([(CELL, 3)]), std::slice::from_ref(&ix));
+            assert_eq!((book.is_some(), book == here), (may, true), "{held} to {left}");
+        }
+        for marks in [Marks::new(), Marks::from([(CELL, 3)])] {
+            let (book, here, left) = after_both(Program::new(SbpfVersion::V0, drains(0), 0, vec![]), vec![cell(1_000)], &marks, std::slice::from_ref(&ix));
+            assert!(book.is_some() && book == here);
+            let gone = left.iter().find(|a| a.pubkey == CELL).unwrap();
+            assert_eq!((gone.lamports, gone.owner, gone.data.len()), (0, SYSTEM_PROGRAM, 0));
+        }
+    }
+
+    /// No program is told that nothing is at an address which may have an account above: a derived one that did not come down. A wallet's is as it is here.
+    #[test]
+    fn a_program_is_not_told_that_nothing_is_above() {
+        let pk = SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes();
+        let wallet = SigningKey::from_bytes(&[8; 32]).verifying_key().to_bytes();
+        let stop = (0..=255u8).rev().find_map(|b| derive_address(&[b"stop".to_vec(), vec![b]], &RUNNER)).unwrap();
+        let of = |pubkey, lamports, owner, data: Vec<u8>| AccountInfoSnapshot { pubkey, lamports, owner, executable: false, data };
+        let counter = of(CELL, 900_000, RUNNER, [&pk[..], &4u64.to_le_bytes()].concat());
+        let nothing = |k, lamports| of(k, lamports, SYSTEM_PROGRAM, vec![]);
+        // Count unless there is an account at `k`; and pay it.
+        let unless = |k| Instruction { program: RUNNER, accounts: vec![(CELL, false, true), (pk, true, true), (k, false, false)], data: vec![2, 5] };
+        let tip = |k| Instruction { program: RUNNER, accounts: vec![(CELL, false, true), (pk, true, true), (k, false, true), (SYSTEM_PROGRAM, false, false)], data: vec![3, 9] };
+        for (what, third, down, ix, may) in [
+            ("a derived address that was not sent", nothing(stop, 0), false, unless(stop), false),
+            ("the same with a lamport", nothing(stop, 1), false, unless(stop), false),
+            ("the same, sent", nothing(stop, 1), true, unless(stop), true),
+            ("one that was sent and has an account", of(stop, 900_000, RUNNER, vec![1; 40]), true, unless(stop), false),
+            ("a wallet", nothing(wallet, 0), false, unless(wallet), true),
+            ("a payment to a wallet that has nothing here", nothing(wallet, 0), false, tip(wallet), true),
+            ("a payment to a derived address that was not sent", nothing(stop, 5), false, tip(stop), false),
+            ("a payment to one that was", nothing(stop, 1), true, tip(stop), true),
+        ] {
+            let marks: Marks = [(CELL, 3)].into_iter().chain(down.then_some((stop, 4))).collect();
+            let (book, here) = both_on(counters(), vec![counter.clone(), third], &marks, &[ix]);
+            assert_eq!(book.is_some(), may, "{what}");
+            assert_eq!(book, here, "{what}");
+        }
+
+        // The signing address of the crossing, in the instruction that names it and nowhere else. The program here succeeds only if it is told that the bridge has it.
+        let mine = |skip: usize| (0..=255u8).rev().filter_map(|b| Some((derive_address(&[b"crossing".to_vec(), vec![b]], &RUNNER)?, b))).nth(skip).unwrap();
+        let ((signs, bump), (other, _)) = (mine(0), mine(1));
+        let second = 8 + 96 + 72 + 10_240;
+        let bridge = u32::from_le_bytes(BRIDGE_PROGRAM[..4].try_into().unwrap()) as i32;
+        let code = vec![
+            op(0x07, 1, 0, 0, second), op(0xb7, 0, 0, 0, 1), op(0x79, 2, 1, 72, 0), op(0x55, 2, 0, 3, 0),
+            op(0x61, 2, 1, 40, 0), op(0x55, 2, 0, 1, bridge), op(0xb7, 0, 0, 0, 0), op(0x95, 0, 0, 0, 0),
+        ];
+        let hook = |b: u8| [&b"SSQcross\0"[..], &[b]].concat();
+        let cell = of(CELL, 900_000, RUNNER, vec![5; 72]);
+        let (first, me) = ((CELL, false, true), (pk, true, true));
+        for (what, k, accounts, data, may) in [
+            ("as the hook has it", signs, vec![first, (signs, false, false), me], hook(bump), true),
+            ("with another bump", signs, vec![first, (signs, false, false), me], hook(bump.wrapping_sub(1)), false),
+            ("another address", other, vec![first, (other, false, false), me], hook(bump), false),
+            ("to write", signs, vec![first, (signs, false, true), me], hook(bump), false),
+            ("elsewhere", signs, vec![first, me, (signs, false, false)], hook(bump), false),
+            ("in another instruction", signs, vec![first, (signs, false, false), me], vec![1], false),
+        ] {
+            let ix = Instruction { program: RUNNER, accounts, data };
+            // One that succeeds whatever it is told, where the address is not where the other looks.
+            let code = if what == "elsewhere" { vec![op(0xb7, 0, 0, 0, 0), op(0x95, 0, 0, 0, 0)] } else { code.clone() };
+            let (book, here, left) = after_both(Program::new(SbpfVersion::V0, code, 0, vec![]), vec![cell.clone(), nothing(k, 7)], &Marks::from([(CELL, 3)]), &[ix]);
+            assert_eq!(book.is_some(), may, "{what}");
+            assert_eq!(book, here, "{what}");
+            assert!(!may || left.contains(&nothing(k, 7)), "it is as it was");
+        }
     }
 }

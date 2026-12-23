@@ -20,10 +20,12 @@ use std::sync::{Arc, OnceLock};
 use curve25519_dalek::edwards::CompressedEdwardsY;
 use sha2::{Digest, Sha256};
 
+use super::syscall_number::{GET_RENT_SYSVAR, GET_SYSVAR};
 use super::{
-    SBPF_MM_HEAP_START, SBPF_MM_INPUT_START, SBPF_MM_STACK_START, SbpfLayout, SbpfShardInput, SbpfZkError,
+    SYSVAR_RENT_ID, SBPF_MM_HEAP_START, SBPF_MM_INPUT_START, SBPF_MM_STACK_START, SbpfLayout, SbpfShardInput, SbpfZkError,
 };
 use crate::ts12;
+use dsig_solana_wire::crossing::{SYSTEM_UNITS, System, may_own};
 
 /// `sol_invoke_signed_c`.
 pub const INVOKE_SIGNED_C: u32 = 0xa22b_9c85;
@@ -34,6 +36,7 @@ pub const INVOKE_SIGNED_RUST: u32 = 0xd744_9092;
 pub const DOM_SBPF_CALLS: u64 = 0x5342_5046_4341_4C4C;
 
 pub type Key = [u8; 32];
+pub use dsig_solana_wire::claim_run::{RENT, Rent};
 type Chunk = (u64, Vec<u8>);
 
 /// The caller at a syscall whose record the run does not have.
@@ -167,6 +170,9 @@ pub struct Txn {
     pub trace: usize,
     /// Net growth of account data so far.
     pub resize: i64,
+    /// On an instance, for each account whether its address came down from the layer above, so that an account may be made or given to a program there (Lean
+    /// `AccountHomes.Homed`). `None` on Solana, where every address begins.
+    pub came: Option<Vec<bool>>,
 }
 
 const MAX_STACK: usize = 5;
@@ -224,6 +230,18 @@ impl Txn {
     fn at(&self, instr: &Instr, i: usize) -> Res<(InstrAccount, &Account)> {
         let ia = *instr.accounts.get(i).ok_or(CpiError::MissingAccount)?;
         Ok((ia, self.accounts.get(ia.index).ok_or(CpiError::MissingAccount)?))
+    }
+
+    /// Whether an account may be made at the address, or the address may leave.
+    fn here(&self, a: InstrAccount) -> bool {
+        self.came.as_ref().is_none_or(|c| c[a.index])
+    }
+
+    /// Whether account `i` is an address that lives above for all that is known here: nothing but lamports is at it, it did not come down, and it is derived, so that a program may have made its
+    /// account there. No program is told that nothing is there (Lean `AccountHomes.Step.run`, `there`). An address of the curve is a wallet's.
+    fn lives_above(&self, i: usize) -> bool {
+        let a = &self.accounts[i];
+        self.came.as_ref().is_some_and(|c| !c[i]) && a.owner == SYSTEM_PROGRAM && a.data.is_empty() && !on_curve(&self.keys[i])
     }
 
     fn owned(&self, instr: &Instr, a: &Account) -> bool {
@@ -552,7 +570,12 @@ pub fn derive_address(seeds: &[Vec<u8>], program: &Key) -> Option<Key> {
     h.update(program);
     h.update(b"ProgramDerivedAddress");
     let k: Key = h.finalize().into();
-    (seeds.len() <= 16 && CompressedEdwardsY(k).decompress().is_none()).then_some(k)
+    (seeds.len() <= 16 && !on_curve(&k)).then_some(k)
+}
+
+/// Whether an address is a point of the curve of Ed25519, as a wallet's is and no derived one.
+pub fn on_curve(k: &Key) -> bool {
+    CompressedEdwardsY(*k).decompress().is_some()
 }
 
 struct RawInstr {
@@ -789,6 +812,28 @@ pub fn join(caller: &Caller<'_>, r: &SbpfCallRecord, callee: &mut Callee<'_>) ->
     Ok(txn)
 }
 
+/// `sol_get_rent_sysvar` and `sol_get_sysvar`, which a record answers too (Lean `SbpfSysvarRecord.asksSysvar`).
+pub fn asks_sysvar(number: u32) -> bool {
+    matches!(number, GET_RENT_SYSVAR | GET_SYSVAR)
+}
+
+/// Whether the record is what the runtime does when it is asked for the rent, which is `rent` (Lean `SbpfSysvarRecord.AnswersRent`). There is no such record of a
+/// question about another sysvar, or for more than the rent has.
+fn answers_rent(r: &SbpfCallRecord, rent: &Rent) -> bool {
+    let [a, b, from, n, _] = r.args;
+    let (units, reads, writes) = if r.number == GET_RENT_SYSVAR {
+        if a % 8 != 0 {
+            return false;
+        }
+        (124, vec![], (a, [&rent[..], &[0; 7]].concat()))
+    } else {
+        let part = from.checked_add(n).filter(|_| n != 0).and_then(|end| rent.get(from as usize..usize::try_from(end).ok()?));
+        let Some(part) = part else { return false };
+        (100 + super::syscalls::mem_op_cost(n), vec![(a, SYSVAR_RENT_ID.to_vec())], (b, part.to_vec()))
+    };
+    (r.units, r.r0) == (units, 0) && r.reads == reads && r.writes == [writes]
+}
+
 fn is_c(number: u32) -> Res<bool> {
     match number {
         INVOKE_SIGNED_C => Ok(true),
@@ -840,8 +885,12 @@ impl Program {
         self.image.get_or_init(|| Arc::new(super::SparseProgramImage::new(self.version, &self.code, self.entry, &self.rodata)))
     }
 
-    /// The run of `instr`, which is on top of `txn`'s stack, with `units` and no call records yet.
-    pub fn start(&self, txn: &Txn, instr: &Instr, units: u64) -> Res<(SbpfShardInput, Serialized)> {
+    /// The run of `instr`, which is on top of `txn`'s stack, with `units` and no call records yet. A program that asks is told the `rent`;
+    /// where there is none, its run fails.
+    pub fn start(&self, txn: &Txn, instr: &Instr, units: u64, rent: Option<&Rent>) -> Res<(SbpfShardInput, Serialized)> {
+        if instr.accounts.iter().any(|a| txn.lives_above(a.index)) {
+            return Err(CpiError::AccountRule("an address that lives above"));
+        }
         let sr = serialize(txn, instr)?;
         let mut regs = [0u64; 10];
         regs[0] = SBPF_MM_INPUT_START;
@@ -851,6 +900,7 @@ impl Program {
         let sys = super::SbpfSysCfg {
             stack_height: txn.stack.len() as u64,
             program_id: txn.keys[instr.program],
+            sysvars: rent.iter().map(|r| (SYSVAR_RENT_ID, r.to_vec())).collect(),
             ..Default::default()
         };
         let input = SbpfShardInput {
@@ -884,10 +934,10 @@ fn input_words(buffer: &[u8]) -> BTreeMap<u64, u64> {
 /// Run a program, making the record of each invocation with `callees`, in order. Returns the run's input with
 /// its records, and the accounts as the program leaves them (the instruction still on the stack).
 pub fn run_program(
-    program: &Program, txn: &Txn, instr: &Instr, units: u64, reserved: &Reserved, callee: &mut Callee<'_>,
+    program: &Program, txn: &Txn, instr: &Instr, units: u64, (reserved, rent): (&Reserved, Option<&Rent>), callee: &mut Callee<'_>,
 ) -> Result<(SbpfShardInput, Txn, u64), SbpfZkError> {
     let refused = |e: CpiError| SbpfZkError::Cpi(e);
-    let (mut input, sr) = program.start(txn, instr, units).map_err(refused)?;
+    let (mut input, sr) = program.start(txn, instr, units, rent).map_err(refused)?;
     let mut now = txn.clone();
     loop {
         match super::trace_run(&input) {
@@ -899,6 +949,9 @@ pub fn run_program(
             }
             Err(e) => return Err(e),
             Ok(t) => {
+                if super::recorded_calls(&t).iter().any(|r| asks_sysvar(r.number) && !rent.is_some_and(|rent| answers_rent(r, rent))) {
+                    return Err(refused(CpiError::Callee("a sysvar that an instance does not have")));
+                }
                 if t.exit_code != 0 {
                     return Err(refused(CpiError::Callee("the program returned an error")));
                 }
@@ -939,7 +992,7 @@ pub struct RunProof {
 /// What answers for a callee (Lean `SolanaLift.Cpi.Discharged`).
 #[derive(Clone, Debug)]
 pub enum CalleeProof {
-    /// The System program's Transfer, which is a rule of the runtime.
+    /// The System program, which is a rule of the runtime ([`system`]).
     System,
     /// The bridge, which is the instance's.
     Bridge,
@@ -947,6 +1000,8 @@ pub enum CalleeProof {
     Token(Box<super::token_leaf::TokenTransferProof>),
     /// A run of the callee's bytecode.
     Run(Box<RunProof>),
+    /// No callee: a question about the rent, whose answer is in [`Programs`].
+    Rent,
 }
 
 /// The programs a verifier knows, by address.
@@ -955,6 +1010,8 @@ pub struct Programs {
     pub deployed: Vec<(Key, Program)>,
     pub token: Key,
     pub reserved: Reserved,
+    /// What a program that asks for the rent is told, in bincode.
+    pub rent: Rent,
 }
 
 impl Programs {
@@ -963,40 +1020,77 @@ impl Programs {
     }
 }
 
-/// The System program's Transfer (`Svm.System.execute`) of a data-free account it owns.
-fn system_transfer(txn: &Txn, instr: &Instr, units: u64) -> Res<Outcome> {
-    let no = CpiError::Callee("not a System transfer");
-    if txn.keys[instr.program] != SYSTEM_PROGRAM || instr.data.len() < 12 || instr.data[..4] != [2, 0, 0, 0] {
-        return Err(no);
+/// What an instruction of the System program does (`Svm.System.execute`): a transfer from a data-free account it owns, and an account made at an address that is
+/// empty, signs, and is of this layer. An address with lamports is refused by the one `CreateAccount` and taken by the other.
+fn system(txn: &Txn, instr: &Instr, units: u64) -> Res<Outcome> {
+    let ix = System::read(&instr.data).filter(|_| txn.keys[instr.program] == SYSTEM_PROGRAM);
+    let ix = ix.ok_or(CpiError::Callee("not an instruction of the System program that an instance has"))?;
+    let mut out = txn.clone();
+    let transfer = |out: &mut Txn, from: usize, to: usize, n: u64| -> Res<()> {
+        let ((f, a), (t, b)) = (out.at(instr, from)?, out.at(instr, to)?);
+        if !f.signer || !f.writable || !t.writable || !a.data.is_empty() || a.owner != SYSTEM_PROGRAM || f.index == t.index {
+            return Err(CpiError::Callee("not a System transfer"));
+        }
+        let left = a.lamports.checked_sub(n).ok_or(CpiError::Callee("insufficient lamports"))?;
+        let more = b.lamports.checked_add(n).ok_or(CpiError::Callee("lamports overflow"))?;
+        (out.accounts[f.index].lamports, out.accounts[t.index].lamports) = (left, more);
+        Ok(())
+    };
+    let allocate = |out: &mut Txn, i: usize, space: u64| -> Res<()> {
+        let (r, a) = out.at(instr, i)?;
+        if !r.signer || !a.data.is_empty() || a.owner != SYSTEM_PROGRAM || !out.here(r) {
+            return Err(CpiError::Callee("not an address where an account may be made"));
+        }
+        out.may_resize(instr, i, usize::try_from(space).unwrap_or(usize::MAX))?;
+        out.put_data(instr, i, vec![0; space as usize])
+    };
+    let assign = |out: &mut Txn, i: usize, owner: &Key| -> Res<()> {
+        let (r, a) = out.at(instr, i)?;
+        if a.owner == *owner {
+            return Ok(());
+        }
+        // What only the bridge has, it takes itself.
+        if !r.signer || !out.here(r) || out.came.is_some() && (*owner == BRIDGE_PROGRAM || !may_own(owner)) {
+            return Err(CpiError::Callee("not an account to give to that program"));
+        }
+        out.put_owner(instr, i, *owner)
+    };
+    match ix {
+        System::Create { lamports, space, owner, funded } => {
+            let (to, from) = if funded { (0, 1) } else { (1, 0) };
+            if !funded && out.at(instr, to)?.1.lamports != 0 {
+                return Err(CpiError::Callee("an address in use"));
+            }
+            allocate(&mut out, to, space)?;
+            assign(&mut out, to, owner)?;
+            if !funded || lamports != 0 {
+                transfer(&mut out, from, to, lamports)?;
+            }
+        }
+        System::Assign(owner) => assign(&mut out, 0, owner)?,
+        System::Transfer(n) => transfer(&mut out, 0, 1, n)?,
+        System::Allocate(space) => allocate(&mut out, 0, space)?,
     }
-    let amount = u64_at(&instr.data, 4);
-    let ((from, a), (to, b)) = (txn.at(instr, 0)?, txn.at(instr, 1)?);
-    if !from.signer || !from.writable || !to.writable || !a.data.is_empty() || a.owner != SYSTEM_PROGRAM
-        || from.index == to.index
-    {
-        return Err(no);
-    }
-    let left = a.lamports.checked_sub(amount).ok_or(CpiError::Callee("insufficient lamports"))?;
-    let more = b.lamports.checked_add(amount).ok_or(CpiError::Callee("lamports overflow"))?;
-    if units < 150 {
+    if units < SYSTEM_UNITS {
         return Err(CpiError::OutOfUnits);
     }
-    let mut out = txn.clone();
-    out.accounts[from.index].lamports = left;
-    out.accounts[to.index].lamports = more;
-    Ok((out, 150))
+    Ok((out, SYSTEM_UNITS))
 }
 
 /// The bridge of an instance takes an account from the program that owns it, to leave for where `to` says
 /// ([`dsig_solana_wire::crossing`]): `[TAKE, bump]` on the account, the program's signing address, payer, shell and `to`. The bridge is the
 /// instance's own, so nothing is asked of the program afterwards: the account is the bridge's, and its data is `to`, the program and what it had.
+/// An address where nothing is leaves by `[TAKE]`, and signs in the place of the program. Only what came down leaves.
 fn bridge_take(txn: &Txn, instr: &Instr, units: u64) -> Res<Outcome> {
     use dsig_solana_wire::crossing::{MAX_DATA, SIGNER_SEED, TAKE, TAKE_UNITS, sealed_data};
-    let &[TAKE, bump] = &instr.data[..] else { return Err(CpiError::Callee("not a call of the bridge")) };
     let ((key, a), (signer, _), (to, _)) = (txn.at(instr, 0)?, txn.at(instr, 1)?, txn.at(instr, 4)?);
-    // The one that signs for the account's owner is that program: its address of this seed.
-    let own = derive_address(&[SIGNER_SEED.to_vec(), vec![bump]], &a.owner);
-    if !key.writable || a.executable || !signer.signer || own != Some(txn.keys[signer.index]) || a.data.len() > MAX_DATA {
+    let own = match instr.data[..] {
+        [TAKE] => a.owner == SYSTEM_PROGRAM && a.data.is_empty() && signer.index == key.index,
+        // The one that signs for the account's owner is that program: its address of this seed.
+        [TAKE, bump] => derive_address(&[SIGNER_SEED.to_vec(), vec![bump]], &a.owner) == Some(txn.keys[signer.index]),
+        _ => return Err(CpiError::Callee("not a call of the bridge")),
+    };
+    if !key.writable || a.executable || !signer.signer || !own || !txn.here(key) || a.data.len() > MAX_DATA {
         return Err(CpiError::Callee("the bridge does not take the account"));
     }
     if units < TAKE_UNITS {
@@ -1011,21 +1105,23 @@ fn bridge_take(txn: &Txn, instr: &Instr, units: u64) -> Res<Outcome> {
 
 pub const BRIDGE_PROGRAM: Key = dsig_solana_wire::claim_run::BRIDGE;
 
+/// What an instruction of the System program or the bridge does, which are rules here and not bytecode: `instr` is on top of `txn`'s stack.
+pub fn rule(txn: &Txn, instr: &Instr, units: u64) -> Result<Outcome, CpiError> {
+    if txn.keys[instr.program] == BRIDGE_PROGRAM { bridge_take(txn, instr, units) } else { system(txn, instr, units) }
+}
+
 /// What a callee does, without a proof: `instr` is on top of `txn`'s stack.
 pub fn execute(programs: &Programs, txn: &Txn, instr: &Instr, units: u64) -> Result<Outcome, SbpfZkError> {
     let key = txn.keys[instr.program];
-    if key == SYSTEM_PROGRAM {
-        return system_transfer(txn, instr, units).map_err(SbpfZkError::Cpi);
-    }
-    if key == BRIDGE_PROGRAM {
-        return bridge_take(txn, instr, units).map_err(SbpfZkError::Cpi);
+    if key == SYSTEM_PROGRAM || key == BRIDGE_PROGRAM {
+        return rule(txn, instr, units).map_err(SbpfZkError::Cpi);
     }
     if key == programs.token {
         return super::token_leaf::execute(txn, instr, units).map_err(SbpfZkError::Cpi);
     }
     let program = programs.get(&key).map_err(SbpfZkError::Cpi)?;
     let mut callee = |t: &Txn, i: &Instr, u: u64| execute(programs, t, i, u).map_err(callee_error);
-    let (_, after, used) = run_program(program, txn, instr, units, &programs.reserved, &mut callee)?;
+    let (_, after, used) = run_program(program, txn, instr, units, (&programs.reserved, Some(&programs.rent)), &mut callee)?;
     Ok((after, used))
 }
 
@@ -1047,7 +1143,7 @@ pub fn prove_run(
         let mut seed = entropy;
         seed[0] ^= proofs.len() as u8 + 1;
         let (proof, out) = if key == SYSTEM_PROGRAM {
-            (CalleeProof::System, system_transfer(txn, instr, units)?)
+            (CalleeProof::System, system(txn, instr, units)?)
         } else if key == BRIDGE_PROGRAM {
             (CalleeProof::Bridge, bridge_take(txn, instr, units)?)
         } else if key == programs.token {
@@ -1060,10 +1156,15 @@ pub fn prove_run(
         proofs.push(proof);
         Ok(out)
     };
-    let (input, after, used) = run_program(program, txn, instr, units, &programs.reserved, &mut callee)?;
+    let (input, after, used) = run_program(program, txn, instr, units, (&programs.reserved, Some(&programs.rent)), &mut callee)?;
     let (proof, trace) = super::prove_sparse_run(&input, program.sparse_image(), profile, entropy)?;
     let slots = trace.slots.iter().map(|s| (s.addr, s.pre_val, s.post_val)).collect();
-    Ok((RunProof { proof, slots, calls: input.sys.calls.into_iter().zip(proofs).collect() }, (after, used)))
+    // The callees' proofs go with the invocations, in order.
+    let mut proofs = proofs.into_iter();
+    let calls = super::recorded_calls(&trace).into_iter();
+    let calls = calls.map(|r| Ok((r.clone(), if asks_sysvar(r.number) { CalleeProof::Rent } else { proofs.next().ok_or(SbpfZkError::InvalidBytecode("an invocation without its callee"))? })));
+    let calls = calls.collect::<Result<_, SbpfZkError>>()?;
+    Ok((RunProof { proof, slots, calls }, (after, used)))
 }
 
 /// Check a run of `instr` (on top of `txn`'s stack) with everything it invokes, and return what it did.
@@ -1071,7 +1172,7 @@ pub fn verify_run(
     programs: &Programs, txn: &Txn, instr: &Instr, units: u64, profile: dsig_binfield::BinZkProfile, run: &RunProof,
 ) -> Res<Outcome> {
     let program = programs.get(&txn.keys[instr.program])?;
-    let (input, sr) = program.start(txn, instr, units)?;
+    let (input, sr) = program.start(txn, instr, units, Some(&programs.rent))?;
     let io = &run.proof.public_io;
     // The statement: this program, from the runtime's entry state, with these records.
     let tape: Vec<SbpfCallRecord> = run.calls.iter().map(|c| c.0.clone()).collect();
@@ -1098,6 +1199,12 @@ pub fn verify_run(
     // The invocations, in order.
     let mut now = txn.clone();
     for (r, by) in &run.calls {
+        if asks_sysvar(r.number) {
+            if !matches!(by, CalleeProof::Rent) || !answers_rent(r, &programs.rent) {
+                return Err(CpiError::Record("not what rent is"));
+            }
+            continue;
+        }
         let left = units.checked_sub(r.spent).ok_or(CpiError::OutOfUnits)?;
         let caller = Caller { txn: &now, instr, input: &sr, reserved: &programs.reserved, units: left };
         now = join(&caller, r, &mut |t, i, u| verify_callee(programs, t, i, u, profile, by))?;
@@ -1111,7 +1218,8 @@ fn verify_callee(
     programs: &Programs, txn: &Txn, instr: &Instr, units: u64, profile: dsig_binfield::BinZkProfile, by: &CalleeProof,
 ) -> Res<Outcome> {
     match by {
-        CalleeProof::System => system_transfer(txn, instr, units),
+        CalleeProof::System => system(txn, instr, units),
+        CalleeProof::Rent => Err(CpiError::Callee("an invocation answered as a question")),
         CalleeProof::Bridge if txn.keys[instr.program] == BRIDGE_PROGRAM => bridge_take(txn, instr, units),
         CalleeProof::Bridge => Err(CpiError::Callee("not the bridge")),
         CalleeProof::Token(p) => {

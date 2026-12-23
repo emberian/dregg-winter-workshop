@@ -32,6 +32,8 @@ struct Net {
     alice: Keypair,
     payer: Keypair,
     vault: Address,
+    /// The counter the calls are about.
+    counter: Address,
     /// What the payer paid for signatures so far.
     fees: u64,
 }
@@ -61,7 +63,7 @@ impl Net {
             svm.airdrop(&k.pubkey(), 10_000_000_000).unwrap();
         }
         let vault = at(&[v::VAULT_SEED, payer.pubkey().as_ref(), &[0; 32]], &PROGRAM);
-        let mut net = Net { svm, alice, payer, vault, fees: 0 };
+        let mut net = Net { svm, alice, payer, vault, counter: COUNTER, fees: 0 };
         let mut b = vec![0; v::VAULT_LEN];
         b[..8].copy_from_slice(v::VAULT_SEED);
         b[v::V_AUTHORITY..v::V_NAMESPACE].copy_from_slice(net.payer.pubkey().as_ref());
@@ -99,11 +101,11 @@ impl Net {
     }
 
     fn count(&mut self, n: u8) -> Result<u64, String> {
-        self.send(COUNTERS, vec![rw(COUNTER), AccountMeta::new_readonly(self.alice.pubkey(), true)], vec![n])
+        self.send(COUNTERS, vec![rw(self.counter), AccountMeta::new_readonly(self.alice.pubkey(), true)], vec![n])
     }
 
     fn shell(&self) -> Address {
-        at(&[SHELL_SEED, COUNTER.as_ref()], &PROGRAM)
+        at(&[SHELL_SEED, self.counter.as_ref()], &PROGRAM)
     }
 
     fn bump(&self) -> u8 {
@@ -128,7 +130,7 @@ impl Net {
         let record = at(&[v::DEPOSIT_SEED, self.vault.as_ref(), &index.to_le_bytes()], &PROGRAM);
         let mover = at(&[MOVER_SEED, self.vault.as_ref(), COUNTERS.as_ref()], &PROGRAM);
         let accounts = vec![
-            rw(COUNTER), ro(self.signing()), AccountMeta::new(self.payer.pubkey(), true), rw(self.shell()), rw(self.vault), ro(mover), rw(record),
+            rw(self.counter), ro(self.signing()), AccountMeta::new(self.payer.pubkey(), true), rw(self.shell()), rw(self.vault), ro(mover), rw(record),
             ro(SYSTEM), ro(PROGRAM), AccountMeta::new_readonly(self.alice.pubkey(), true),
         ];
         self.send(COUNTERS, accounts, [&b"SSQcross"[..], &[0, self.bump()]].concat())
@@ -136,7 +138,7 @@ impl Net {
 
     fn fetch(&mut self) -> Result<u64, String> {
         let payer = self.payer.pubkey();
-        let accounts = vec![rw(COUNTER), ro(self.signing()), rw(self.shell()), rw(payer), rw(payer), ro(PROGRAM)];
+        let accounts = vec![rw(self.counter), ro(self.signing()), rw(self.shell()), rw(payer), rw(payer), ro(PROGRAM)];
         self.send(COUNTERS, accounts, [&b"SSQcross"[..], &[1, self.bump()]].concat())
     }
 
@@ -157,10 +159,17 @@ impl Net {
         (batch, claim)
     }
 
+    /// Land the counter by the exit `x`, as its program's; or, without `rest`, as it left.
     fn land(&mut self, x: &Crossing, rest: &[u8]) -> Result<u64, String> {
+        let owner = if rest.is_empty() { &[][..] } else { COUNTERS.as_ref() };
+        self.land_as(x, &[owner, rest].concat(), &[])
+    }
+
+    fn land_as(&mut self, x: &Crossing, rest: &[u8], more: &[Address]) -> Result<u64, String> {
         let (batch, claim) = self.settled(x);
         let payer = self.payer.pubkey();
-        let accounts = vec![AccountMeta::new(payer, true), rw(self.vault), rw(batch), rw(payer), rw(COUNTER), rw(self.shell()), ro(SYSTEM), ro(SYSTEM)];
+        let mut accounts = vec![AccountMeta::new(payer, true), rw(self.vault), rw(batch), rw(payer), rw(self.counter), rw(self.shell()), ro(SYSTEM), ro(SYSTEM)];
+        accounts.extend(more.iter().map(|k| ro(*k)));
         self.send(PROGRAM, accounts, [&[LAND][..], &claim, rest].concat())
     }
 
@@ -170,7 +179,7 @@ impl Net {
     }
 
     fn away(&self) -> bool {
-        self.get(&COUNTER).owner == PROGRAM
+        self.get(&self.counter).owner == PROGRAM
     }
 }
 
@@ -338,7 +347,7 @@ fn state_of(inbox: u64, records: &[[[u64; 4]; 6]]) -> ([u8; 50], Vec<Vec<u8>>) {
 
 fn escaping(found: &[u8], given: Option<[u8; 32]>, data: &[u8]) -> Vec<u8> {
     let given = given.map_or(vec![0], |to| [&[1][..], &to].concat());
-    [&[ESCAPE, 0][..], found, &given, &[0], data].concat()
+    [&[ESCAPE, 0][..], found, &given, COUNTERS.as_ref(), &[0], data].concat()
 }
 
 impl Net {
@@ -357,9 +366,9 @@ impl Net {
             data = [&[ESCAPE, 1][..], &5u32.to_le_bytes(), &(held.len() as u32 - 5).to_le_bytes()].concat();
             self.put(from, SYSTEM, 100_000_000, held);
         }
-        let place = dg(COUNTER.as_ref())[0] as u32;
+        let place = dg(self.counter.as_ref())[0] as u32;
         let places = at(&[v::ESCAPE_SEED, self.vault.as_ref(), &(place >> v::ESCAPE_BITS).to_le_bytes()], &PROGRAM);
-        let mut accounts = vec![AccountMeta::new(self.payer.pubkey(), true), rw(self.vault), rw(places), rw(COUNTER), rw(self.shell()), ro(SYSTEM), ro(from)];
+        let mut accounts = vec![AccountMeta::new(self.payer.pubkey(), true), rw(self.vault), rw(places), rw(self.counter), rw(self.shell()), ro(SYSTEM), ro(from)];
         accounts.extend(ports.iter().map(|p| rw(*p)));
         self.send(PROGRAM, accounts, data)
     }
@@ -384,7 +393,7 @@ fn a_dead_instance_gives_back_what_went_on_below_it() {
         let (s0, o0) = state_of(1, &[sol(away(&one, &three), 7), instance(&one, &s1, ports[0])]);
         net.settled_at(&s0, 2 * LAMPORTS);
         net.vault_put(v::V_FROZEN, &[1]);
-        let step = |child: &[u8; 32], left: &[u8], instance: &[u8], inbox: u64, there: &[u8]| [&child[..], bytes(&marked(0, own, left)), instance, &inbox.to_le_bytes(), there].concat();
+        let step = |child: &[u8; 32], left: &[u8], instance: &[u8], inbox: u64, there: &[u8]| [&child[..], own, bytes(&marked(0, own, left)), instance, &inbox.to_le_bytes(), there].concat();
         let found = [&[2][..], &o0[0], &step(&one, &three, &o0[1], 6, &o1[0]), &step(&two, &five, &o1[1], 8, &o2[0])].concat();
         let first = name_below(&dg(net.vault.as_ref()), &one);
         let names = [first, name_below(&dg(&first), &two)];
@@ -419,4 +428,206 @@ fn a_program_somebody_can_change_does_not_send_its_accounts() {
     a.data[12] = 1;
     net.svm.set_account(code, a).unwrap();
     refused(net.mover(), STATE);
+}
+
+// --- Accounts made on either side ---
+
+/// `[SSQcross, EMPTY]`.
+const EMPTY: [u8; 9] = *b"SSQcross\x02";
+
+impl Net {
+    /// Alice's counter at the address its program derives for her, which holds nothing yet.
+    fn born() -> (Self, u8) {
+        let mut net = Net::new();
+        let (k, bump) = Address::find_program_address(&[b"counter", net.alice.pubkey().as_ref()], &COUNTERS);
+        net.counter = k;
+        (net, bump)
+    }
+
+    fn make(&mut self, how: u8, bump: u8) -> Result<u64, String> {
+        self.send(COUNTERS, vec![rw(self.counter), AccountMeta::new(self.alice.pubkey(), true), ro(SYSTEM)], vec![how, bump])
+    }
+
+    fn close(&mut self) -> Result<u64, String> {
+        self.send(COUNTERS, vec![rw(self.counter), AccountMeta::new(self.alice.pubkey(), true)], vec![])
+    }
+
+    fn queued(&self) -> Address {
+        let index = word(&self.get(&self.vault).data, v::V_DEPOSITS);
+        at(&[v::DEPOSIT_SEED, self.vault.as_ref(), &index.to_le_bytes()], &PROGRAM)
+    }
+
+    /// The program sends the address where nothing is.
+    fn send_empty(&mut self, by: AccountMeta, bump: u8) -> Result<u64, String> {
+        let accounts = vec![rw(self.counter), AccountMeta::new(self.payer.pubkey(), true), rw(self.shell()), rw(self.vault), rw(self.queued()), ro(SYSTEM), ro(PROGRAM), by];
+        self.send(COUNTERS, accounts, [&EMPTY[..], &[bump]].concat())
+    }
+
+    fn signs(&self) -> AccountMeta {
+        AccountMeta::new_readonly(self.alice.pubkey(), true)
+    }
+
+    fn record(&self) -> Address {
+        at(&[MOVER_SEED, self.vault.as_ref(), COUNTERS.as_ref()], &PROGRAM)
+    }
+
+    /// An exit of the address as an account of `owner`.
+    fn exit_as(&self, mark: u64, owner: &Address, data: &[u8], n: u64) -> Crossing {
+        Crossing { to: dg(self.counter.as_ref()), n, kind: ACCOUNT, data: marked(mark, owner.as_array(), data) }
+    }
+
+    /// An empty address that landed is free again. Anybody sends this.
+    fn free(&mut self) -> Result<u64, String> {
+        let payer = self.payer.pubkey();
+        self.send(PROGRAM, vec![rw(self.counter), ro(SYSTEM), rw(self.shell()), rw(payer), rw(payer)], vec![BACK])
+    }
+}
+
+/// Rent is on an instance what it is here.
+#[test]
+fn an_instances_rent_is_solanas() {
+    let net = Net::new();
+    let rent = net.get(&Address::new_from_array(dsig_solana_wire::claim_run::RENT_ID));
+    assert_eq!(rent.data, dsig_solana_wire::claim_run::RENT);
+}
+
+#[test]
+fn an_address_goes_down_empty_and_comes_home_with_what_was_made_there() {
+    let (mut net, bump) = Net::born();
+    let before = net.get(&net.vault).lamports;
+    // The address is for whoever may make a counter there: not for another, and not with another bump.
+    refused(net.send_empty(ro(net.alice.pubkey()), bump), DENIED);
+    assert!(net.send_empty(net.signs(), bump.wrapping_sub(1)).is_err());
+    let sent = net.send_empty(net.signs(), bump).unwrap();
+    let (k, vault, shell) = (net.get(&net.counter), net.get(&net.vault), net.get(&net.shell()));
+    assert_eq!((k.owner, k.data.len(), vault.lamports), (PROGRAM, 0, before + 1));
+    assert_eq!((shell.data.len(), shell.data[S_PHASE], word(&shell.data, S_MARK)), (S_DATA, AWAY, 0));
+    let nothing = marked(0, SYSTEM.as_array(), &[]);
+    let data = *bytes(&carried(&dg(net.shell().as_ref()), &nothing));
+    assert_eq!(vault.data[v::V_CHAIN..v::V_DEPOSITED], v::deposit_link(&H, &[0; 32], 0, 1, &wide(&dg(net.counter.as_ref())), ACCOUNT, &data));
+    // While it is away nobody makes a counter there, in either way, and it does not leave twice.
+    for how in [0, 1] {
+        assert!(net.make(how, bump).is_err());
+    }
+    assert!(net.send_empty(net.signs(), bump).is_err());
+
+    // Below the counter was made there, with 1,000,000 lamports, and counted to 7.
+    let (seven, record) = (net.at_count(7), net.record());
+    let x = net.exit_as(0, &COUNTERS, &seven, 1_000_000);
+    let rest = [COUNTERS.as_ref(), &[0], &seven].concat();
+    refused(net.land_as(&x, &rest, &[record]), STATE); // Its accounts do not cross to this vault.
+    net.mover().unwrap();
+    refused(net.land_as(&x, &rest, &[]), STATE);
+    refused(net.land_as(&x, &[SYSTEM.as_ref(), &[0], &seven].concat(), &[record]), DENIED); // Nor is it another's.
+    let landed = net.land_as(&x, &rest, &[record]).unwrap();
+    let fetched = net.fetch().unwrap();
+    assert_eq!((net.get(&net.counter).owner, net.get(&net.counter).data), (COUNTERS, seven));
+    net.count(1).unwrap();
+    assert_eq!(net.get(&net.counter).data, net.at_count(8));
+    assert_eq!(net.get(&net.shell()).lamports, 0);
+    println!("units: an empty address leaves {sent}, lands as a counter {landed}, is fetched {fetched}");
+}
+
+#[test]
+fn an_address_that_is_empty_again_is_free_on_solana() {
+    for born_here in [true, false] {
+        let (mut net, bump) = Net::born();
+        net.mover().unwrap();
+        // It left as a counter, which its program closed below; or empty, and nothing was made there.
+        if born_here {
+            let made = net.make(0, bump).unwrap();
+            net.count(5).unwrap();
+            println!("units: a counter is made on Solana {made}");
+            net.leave().unwrap();
+        } else {
+            net.send_empty(net.signs(), bump).unwrap();
+        }
+        let x = net.exit_as(0, &SYSTEM, &[], 1);
+        let landed = net.land_as(&x, &[SYSTEM.as_ref(), &[0]].concat(), &[]).unwrap();
+        assert!(net.fetch().is_err() && net.make(1, bump).is_err(), "it is the bridge's");
+        let freed = net.free().unwrap();
+        assert_eq!((net.get(&net.counter).owner, net.get(&net.counter).data.len(), net.get(&net.shell()).lamports), (SYSTEM, 0, 0));
+        // The program makes a counter there again, in the way for an address with lamports, and it counts from nothing.
+        let made = net.make(1, bump).unwrap();
+        net.count(1).unwrap();
+        assert_eq!((net.get(&net.counter).owner, net.get(&net.counter).data), (COUNTERS, net.at_count(1)));
+        println!("units: an empty address lands {landed}, is free {freed}; a counter is made there {made}");
+        net.close().unwrap();
+        assert_eq!(net.get(&net.counter).lamports, 0);
+        net.make(1, bump).unwrap();
+    }
+}
+
+/// The holder of a key sends its address by the bridge's own instruction.
+#[test]
+fn a_holder_sends_the_address_of_a_key() {
+    let mut net = Net::new();
+    net.counter = net.alice.pubkey();
+    let accounts = |net: &Net, signs: bool| {
+        let k = AccountMeta::new(net.counter, signs);
+        vec![k.clone(), k, AccountMeta::new(net.payer.pubkey(), true), rw(net.shell()), rw(net.vault), rw(net.queued()), ro(SYSTEM)]
+    };
+    refused(net.send(PROGRAM, accounts(&net, false), vec![TAKE]), DENIED);
+    let held = net.get(&net.counter).lamports;
+    let before = net.get(&net.vault).lamports;
+    net.send(PROGRAM, accounts(&net, true), vec![TAKE]).unwrap();
+    assert_eq!((net.get(&net.counter).owner, net.get(&net.vault).lamports), (PROGRAM, before + held));
+    // An account with something in it is not empty, whoever signs.
+    let mut net = Net::new();
+    net.counter = net.alice.pubkey();
+    let owned = Account { owner: COUNTERS, data: vec![0; 40], ..net.get(&net.counter) };
+    net.svm.set_account(net.counter, owned).unwrap();
+    refused(net.send(PROGRAM, accounts(&net, true), vec![TAKE]), DENIED);
+}
+
+/// An address that a dead instance has comes back: as it left, or as the counter that was made there.
+#[test]
+fn a_dead_instance_gives_an_address_back() {
+    let (mut net, bump) = Net::born();
+    let record = net.queued();
+    net.send_empty(net.signs(), bump).unwrap();
+    net.vault_put(v::V_FROZEN, &[1]);
+    let payer = net.payer.pubkey();
+    net.send(PROGRAM, vec![rw(net.vault), rw(record), rw(payer), rw(net.counter), rw(net.shell())], vec![RECLAIM]).unwrap();
+    net.free().unwrap();
+    net.make(0, bump).unwrap();
+
+    let (mut net, bump) = Net::born();
+    net.send_empty(net.signs(), bump).unwrap();
+    let twelve = net.at_count(12);
+    let (state, opening) = state_of(1, &[[dg(net.counter.as_ref()), marked(0, COUNTERS.as_array(), &twelve), [1, LAMPORTS, 0, 0], ZERO, ZERO, ZERO]]);
+    net.settled_at(&state, LAMPORTS);
+    net.mover().unwrap();
+    net.vault_put(v::V_FROZEN, &[1]);
+    let data = escaping(&[&[0][..], &opening[0]].concat(), None, &twelve);
+    refused(net.escape(data.clone(), &[]), STATE);
+    let units = net.escape(data, &[net.record()]).unwrap();
+    println!("units: a counter that was made there, out of a dead instance {units}");
+    net.fetch().unwrap();
+    assert_eq!((net.get(&net.counter).lamports, net.get(&net.counter).data), (LAMPORTS, twelve));
+}
+
+/// The program's own rule about an address where nothing is, which an instance keeps by not telling it that of an address that may be above.
+#[test]
+fn a_counter_counts_unless_an_account_is_there() {
+    let mut net = Net::new();
+    let stop = Address::new_from_array([0x57; 32]);
+    let ask = |net: &mut Net| net.send(COUNTERS, vec![rw(COUNTER), net.signs(), ro(stop)], vec![2, 4]);
+    ask(&mut net).unwrap();
+    assert_eq!(net.get(&COUNTER).data, net.at_count(7));
+    net.put(stop, COUNTERS, LAMPORTS, vec![0; 40]);
+    refused(ask(&mut net), "AccountAlreadyInitialized");
+}
+
+/// What leaves with less than its rent would not be exempt from it when it is home.
+#[test]
+fn an_account_leaves_with_its_rent() {
+    let mut net = Net::new();
+    net.mover().unwrap();
+    let short = net.svm.minimum_balance_for_rent_exemption(40) - 1;
+    let was = net.get(&COUNTER);
+    net.put(COUNTER, COUNTERS, short, was.data.clone());
+    refused(net.leave(), "InsufficientFunds");
+    net.put(COUNTER, COUNTERS, short + 1, was.data);
+    net.leave().unwrap();
 }

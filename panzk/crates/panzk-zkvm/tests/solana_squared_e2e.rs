@@ -246,7 +246,7 @@ fn world(vault: &Address, programs: Vec<(Address, Program)>) -> (World, Digest, 
         id,
         assets: BTreeMap::from([(USD_MINT, USD), (BRIDGED_MINT, BRIDGED_USD)]),
         bridged: [BRIDGED_USD].into(),
-        programs: Programs { deployed, token: TOKEN, reserved: Reserved::runtime() },
+        programs: Programs { deployed, token: TOKEN, reserved: Reserved::runtime(), rent: panzk_zkvm::sbpf_zk_exec::cpi::RENT },
         profile: E80,
     };
     let parent = w.add(chain(solana_key(vault), programs));
@@ -1596,7 +1596,7 @@ fn a_child_settles_with_what_it_claims() {
     let (mut w, parent, _) = world(&[0x11; 32], Vec::new());
     w.registry = registry();
     let programs = vec![(TOKEN, load_elf(&root().join("solana-lift/programs/spl_token.so")))];
-    let programs = Programs { deployed: programs, token: TOKEN, reserved: Reserved::runtime() };
+    let programs = Programs { deployed: programs, token: TOKEN, reserved: Reserved::runtime(), rent: panzk_zkvm::sbpf_zk_exec::cpi::RENT };
     let chain = Chain { id: solana_key(&CHILD), assets: BTreeMap::new(), bridged: Default::default(), programs, profile: E80 };
     let of = StepChain { id: solana_key(&CHILD), profile: E80, solana: Some(w.add(chain.clone())), floors: None };
     let devices: Vec<Device> = (0..3).map(|i| Device::new(0x30 + i)).collect();
@@ -3016,7 +3016,7 @@ fn claiming(vault: &Address, stolen: bool) -> Claimed {
     let mut w = World { registry: registry(), ..World::default() };
     let id = solana_key(vault);
     let programs = vec![(TOKEN, load_elf(&root().join("solana-lift/programs/spl_token.so")))];
-    let programs = Programs { deployed: programs, token: TOKEN, reserved: Reserved::runtime() };
+    let programs = Programs { deployed: programs, token: TOKEN, reserved: Reserved::runtime(), rent: panzk_zkvm::sbpf_zk_exec::cpi::RENT };
     let chain = Chain { id, assets: BTreeMap::new(), bridged: Default::default(), programs, profile: E80 };
     let of = StepChain { id, profile: E80, solana: Some(w.add(chain.clone())), floors: None };
     let images = [

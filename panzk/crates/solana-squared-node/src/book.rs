@@ -696,7 +696,7 @@ impl Work {
             }
             ACCOUNT => {
                 let h = e.held(index).ok_or("another account than the entry's")?;
-                let came = if env.runs(&h.owner) { self.batch.arrive(to, d.amount, back, d.what) } else { Err(StepError::Place) };
+                let came = if env.runs(&h.owner) || h.owner == SYSTEM_PROGRAM_ID { self.batch.arrive(to, d.amount, back, d.what) } else { Err(StepError::Place) };
                 match came {
                     Ok(()) => drop(self.state.svm.insert(address_of(&to), h)),
                     Err(StepError::Place) => self.batch.send_back(to, d.amount, back, d.what).map_err(why)?,

@@ -119,11 +119,11 @@ theorem record_charged {cfg : Cfg} {ro : Bytes} {r : CallRecord} {s s' : SbpfWor
 
 /-- The syscalls of one step. -/
 theorem tape_charged {cfg : Cfg} {sc : SysCfg} {ro : Bytes} {o : Option CallRecord} {h : BitVec 32} {s s' : SbpfWordSem.St}
-    (hs : tapeSys cfg ro isInvocation (servedSys cfg sc ro) o h s = some s') :
-    Charged (fun c => tapeSys c ro isInvocation (servedSys c sc ro) o h) cfg s s' := by
-  cases hi : isInvocation h with
+    (hs : tapeSys cfg ro isRecorded (servedSys cfg sc ro) o h s = some s') :
+    Charged (fun c => tapeSys c ro isRecorded (servedSys c sc ro) o h) cfg s s' := by
+  cases hi : isRecorded h with
   | false =>
-    have e : ∀ c : Cfg, tapeSys c ro isInvocation (servedSys c sc ro) o h = servedSys c sc ro h := fun c => by
+    have e : ∀ c : Cfg, tapeSys c ro isRecorded (servedSys c sc ro) o h = servedSys c sc ro h := fun c => by
       funext t; unfold tapeSys; rw [hi]; rfl
     rw [e] at hs
     simp only [e]
@@ -132,7 +132,7 @@ theorem tape_charged {cfg : Cfg} {sc : SysCfg} {ro : Bytes} {o : Option CallReco
     cases o with
     | none => unfold tapeSys at hs; rw [hi] at hs; exact absurd hs (by simp)
     | some r =>
-      have e : ∀ c : Cfg, tapeSys c ro isInvocation (servedSys c sc ro) (some r) h =
+      have e : ∀ c : Cfg, tapeSys c ro isRecorded (servedSys c sc ro) (some r) h =
           fun t => if r.hash = h then recordSys c ro r t else none := fun c => by
         funext t; unfold tapeSys; rw [hi]; rfl
       rw [e] at hs
@@ -144,9 +144,9 @@ theorem tape_charged {cfg : Cfg} {sc : SysCfg} {ro : Bytes} {o : Option CallReco
 /-- **A syscall consumes units, and ends within the budget.** -/
 theorem served_cu {cfg : Cfg} {sc : SysCfg} {ro : Bytes} {o : Option CallRecord} {h : BitVec 32} {s s' : SbpfWordSem.St}
     (hcu : s.cu.toNat + 1 < 2 ^ 32)
-    (hs : SbpfWordSem.exec cfg ro (tapeSys cfg ro isInvocation (servedSys cfg sc ro) o) (.callSyscall h) s = some (.cont s')) :
+    (hs : SbpfWordSem.exec cfg ro (tapeSys cfg ro isRecorded (servedSys cfg sc ro) o) (.callSyscall h) s = some (.cont s')) :
     s.cu.toNat < s'.cu.toNat ∧ s'.cu.toNat ≤ cfg.budget.toNat := by
-  obtain ⟨t, h1, h2⟩ := Option.map_eq_some_iff.1 (show (tapeSys cfg ro isInvocation (servedSys cfg sc ro) o h
+  obtain ⟨t, h1, h2⟩ := Option.map_eq_some_iff.1 (show (tapeSys cfg ro isRecorded (servedSys cfg sc ro) o h
     { s with cu := s.cu + 1#64, pc := s.pc + 1#64 }).map SbpfWordSem.Out.cont = _ from hs)
   obtain rfl : t = s' := by injection h2
   obtain ⟨g1, g2, _⟩ := tape_charged h1
@@ -198,10 +198,10 @@ theorem exec_budget (cfg : Cfg) (b : Word) (ro : Bytes) (sys sys' : Sys) {i : In
 /-- One step: units grow, and any budget that covers its end gives the same step. -/
 theorem step_budget {cfg : Cfg} {sc : SysCfg} {ro : Bytes} {code : Word → Word} {o : Option CallRecord}
     {s : SbpfWordSem.St} {out : Out}
-    (h : SbpfWordSem.step cfg code ro (tapeSys cfg ro isInvocation (servedSys cfg sc ro) o) s = some out) :
+    (h : SbpfWordSem.step cfg code ro (tapeSys cfg ro isRecorded (servedSys cfg sc ro) o) s = some out) :
     s.cu.toNat < (outSt out).cu.toNat ∧ ∀ b : Word, (outSt out).cu.toNat ≤ b.toNat →
       SbpfWordSem.step (withBudget cfg b) code ro
-        (tapeSys (withBudget cfg b) ro isInvocation (servedSys (withBudget cfg b) sc ro) o) s = some out := by
+        (tapeSys (withBudget cfg b) ro isRecorded (servedSys (withBudget cfg b) sc ro) o) s = some out := by
   unfold SbpfWordSem.step at h
   split at h
   case isFalse => cases h
@@ -213,15 +213,15 @@ theorem step_budget {cfg : Cfg} {sc : SysCfg} {ro : Bytes} {code : Word → Word
     rw [BitVec.toNat_add, Nat.mod_eq_of_lt (by simp only [BitVec.toNat_ofNat]; omega)]; rfl
   have key : s.cu.toNat < (outSt out).cu.toNat ∧ ∀ b : Word, (outSt out).cu.toNat ≤ b.toNat →
       SbpfWordSem.exec (withBudget cfg b) ro
-        (tapeSys (withBudget cfg b) ro isInvocation (servedSys (withBudget cfg b) sc ro) o) i s = some out := by
+        (tapeSys (withBudget cfg b) ro isRecorded (servedSys (withBudget cfg b) sc ro) o) i s = some out := by
     by_cases hi : ∃ k, i = .callSyscall k
     · obtain ⟨k, rfl⟩ := hi
-      obtain ⟨t, h2, rfl⟩ := Option.map_eq_some_iff.1 (show (tapeSys cfg ro isInvocation (servedSys cfg sc ro) o k
+      obtain ⟨t, h2, rfl⟩ := Option.map_eq_some_iff.1 (show (tapeSys cfg ro isRecorded (servedSys cfg sc ro) o k
         { s with cu := s.cu + 1#64, pc := s.pc + 1#64 }).map SbpfWordSem.Out.cont = _ from hx)
       obtain ⟨g1, _, g3⟩ := tape_charged h2
       dsimp only at g1 g3
       refine ⟨by show _ < t.cu.toNat; omega, fun b hb => ?_⟩
-      show (tapeSys (withBudget cfg b) ro isInvocation (servedSys (withBudget cfg b) sc ro) o k
+      show (tapeSys (withBudget cfg b) ro isRecorded (servedSys (withBudget cfg b) sc ro) o k
         { s with cu := s.cu + 1#64, pc := s.pc + 1#64 }).map SbpfWordSem.Out.cont = _
       rw [g3 b hb]; rfl
     · have hi : ∀ k, i ≠ .callSyscall k := fun k e => hi ⟨k, e⟩
@@ -240,12 +240,12 @@ theorem step_budget {cfg : Cfg} {sc : SysCfg} {ro : Bytes} {code : Word → Word
 /-- **The budget only has to cover the units used.** -/
 theorem runRec_budget {cfg : Cfg} {sc : SysCfg} {ro : Bytes} {code : Word → Word} {b : Word} :
     ∀ {fuel : Nat} {s s' : SbpfWordSem.St} {tape : List CallRecord},
-      runRec cfg code ro isInvocation (servedSys cfg sc ro) fuel s tape = some s' → s'.cu.toNat ≤ b.toNat →
-      runRec { cfg with budget := b } code ro isInvocation (servedSys { cfg with budget := b } sc ro) fuel s tape = some s' := by
+      runRec cfg code ro isRecorded (servedSys cfg sc ro) fuel s tape = some s' → s'.cu.toNat ≤ b.toNat →
+      runRec { cfg with budget := b } code ro isRecorded (servedSys { cfg with budget := b } sc ro) fuel s tape = some s' := by
   -- The units along the way are at most those at the end.
   have key : ∀ (fuel : Nat) (s s' : SbpfWordSem.St) (tape : List CallRecord),
-      runRec cfg code ro isInvocation (servedSys cfg sc ro) fuel s tape = some s' → s'.cu.toNat ≤ b.toNat →
-      s.cu.toNat < s'.cu.toNat ∧ runRec (withBudget cfg b) code ro isInvocation (servedSys (withBudget cfg b) sc ro) fuel s tape =
+      runRec cfg code ro isRecorded (servedSys cfg sc ro) fuel s tape = some s' → s'.cu.toNat ≤ b.toNat →
+      s.cu.toNat < s'.cu.toNat ∧ runRec (withBudget cfg b) code ro isRecorded (servedSys (withBudget cfg b) sc ro) fuel s tape =
         some s' := by
     intro fuel
     induction fuel with
@@ -253,7 +253,7 @@ theorem runRec_budget {cfg : Cfg} {sc : SysCfg} {ro : Bytes} {code : Word → Wo
     | succ n ih =>
       intro s s' tape h hb
       unfold runRec at h ⊢
-      cases hst : SbpfWordSem.step cfg code ro (tapeSys cfg ro isInvocation (servedSys cfg sc ro) tape.head?) s with
+      cases hst : SbpfWordSem.step cfg code ro (tapeSys cfg ro isRecorded (servedSys cfg sc ro) tape.head?) s with
       | none => rw [hst] at h; cases h
       | some out =>
         rw [hst] at h

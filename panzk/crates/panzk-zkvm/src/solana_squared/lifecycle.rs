@@ -216,7 +216,7 @@ fn by_committee(so: &[u8], root: &Path, out: &mut Out<'_>) -> Result<(), String>
     out.title("an instance, its wallet and its child, settled by the committee");
     // What every receiver knows.
     let mut w = World::default();
-    let programs = Programs { deployed: Vec::new(), token: SPL_TOKEN_PROGRAM_ID, reserved: Reserved::runtime() };
+    let programs = Programs { deployed: Vec::new(), token: SPL_TOKEN_PROGRAM_ID, reserved: Reserved::runtime(), rent: crate::sbpf_zk_exec::cpi::RENT };
     let id = solana_key(&Devnet::vault_address());
     let chain = w.add(Chain { id, assets: Default::default(), bridged: Default::default(), programs, profile: PROFILE });
     let of = StepChain { id: solana_key(&child), profile: PROFILE, solana: None, floors: None };

@@ -559,7 +559,7 @@ fn a_kernel_ledger_pays_by_its_message() {
         id: solana_key(&ledger_name()),
         assets: BTreeMap::new(),
         bridged: Default::default(),
-        programs: Programs { deployed: Vec::new(), token: TOKEN, reserved: Reserved::runtime() },
+        programs: Programs { deployed: Vec::new(), token: TOKEN, reserved: Reserved::runtime(), rent: panzk_zkvm::sbpf_zk_exec::cpi::RENT },
         profile: E80,
     });
     let empty = AccountInfoSnapshot { pubkey: carrier, lamports: 0, owner: SYSTEM, executable: false, data: Vec::new() };

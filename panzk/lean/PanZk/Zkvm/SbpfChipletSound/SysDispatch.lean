@@ -173,8 +173,9 @@ def SysLane (b : SemBook) (mem : Heap) (sponge : SpongeRel) (K : Nat) (x : In) (
         if isHeightN h then (mem sysCfgCell).1 else if isCmpN h && some_ then r 4 else 0#64,
         recBase, fin] ret
 
-/-- An invocation, by number: a recorded call. -/
-def isInvokeN (h : BitVec 64) : Bool := decide (h = 0xa22b9c85#64) || decide (h = 0xd7449092#64)
+/-- An invocation or a question about a sysvar, by number: a recorded call. -/
+def isRecordedN (h : BitVec 64) : Bool :=
+  (decide (h = 0xa22b9c85#64) || decide (h = 0xd7449092#64)) || (decide (h = 0xbf7188f6#64) || decide (h = 0x13c1b505#64))
 
 /-- What a lane of the dispatcher that starts a recorded call has saved, and what it calls. -/
 def InvokeLane (b : SemBook) (mem : Heap) (sponge : SpongeRel) (K : Nat) (x : In) (ret : BitVec 64) : Prop :=
@@ -184,9 +185,9 @@ def InvokeLane (b : SemBook) (mem : Heap) (sponge : SpongeRel) (K : Nat) (x : In
     RunsTo b mem sponge K (BitVec.ofNat 64 rRec) save (x.units + tick)
       [x0, x1, x2, x3, x4, x.opPtr, x.cfg, x.imm, (mem (x.cfg + 2#64)).2, (mem (sbpfCfgCell + 2#64)).2 + 0x400000000#64] ret
 
-theorem invoke_not_served {h : BitVec 64} (hi : isInvokeN h = true) : (isMemN h || isLogN h || isHeightN h) = false := by
-  simp only [isInvokeN, Bool.or_eq_true, decide_eq_true_eq] at hi
-  rcases hi with e | e <;> subst e <;> decide
+theorem recorded_not_served {h : BitVec 64} (hi : isRecordedN h = true) : (isMemN h || isLogN h || isHeightN h) = false := by
+  simp only [isRecordedN, Bool.or_eq_true, decide_eq_true_eq] at hi
+  rcases hi with (e | e) | (e | e) <;> subst e <;> decide
 
 section
 variable {V : Nat → BitVec 64} {g : W .mask} {gVal : Bool} {n : Nat} {es : ESt}
@@ -719,16 +720,24 @@ theorem wp_calleeW {V : Nat → BitVec 64} {g : W .mask} {gVal : Bool} {n : Nat}
   exact SemWP.pure fun _ _ _ => ⟨by omega, by dsimp only; omega, by dsimp only; omega, by dsimp only; omega, by dsimp only; omega,
     v19, v4, v6, v14⟩
 
-theorem wp_invokeW {V : Nat → BitVec 64} {g : W .mask} {gVal : Bool} {n : Nat} {es : ESt} {h : W .u64} (hh : h.id < n) :
-    SemWP V g gVal n es (invokeW h) (fun m n' _ => n < n' ∧ m.id < n' ∧ V m.id = maskOf (isInvokeN (V h.id))) := by
-  unfold invokeW
+theorem wp_recordedW {V : Nat → BitVec 64} {g : W .mask} {gVal : Bool} {n : Nat} {es : ESt} {h : W .u64} (hh : h.id < n) :
+    SemWP V g gVal n es (recordedW h) (fun m n' _ => n < n' ∧ m.id < n' ∧ V m.id = maskOf (isRecordedN (V h.id))) := by
+  unfold recordedW
   refine (wp_is hh).step ?_
   intro a n1 e1 _ ⟨a1, b1, v1⟩
   refine (wp_is (h := h) (by omega)).step ?_
   intro c n2 e2 _ ⟨a2, b2, v2⟩
-  refine (wp_orW (by omega) b2).weaken ?_
-  intro m n3 e3 _ ⟨a3, b3, _, v3⟩
-  exact ⟨by omega, b3, by rw [v3, v1, v2, SysM.orM]; rfl⟩
+  refine (wp_orW (by omega) b2).step ?_
+  intro ac n3 e3 _ ⟨a3, b3, _, v3⟩
+  refine (wp_is (h := h) (by omega)).step ?_
+  intro d n4 e4 _ ⟨a4, b4, v4⟩
+  refine (wp_is (h := h) (by omega)).step ?_
+  intro e n5 e5 _ ⟨a5, b5, v5⟩
+  refine (wp_orW (by omega) b5).step ?_
+  intro de n6 e6 _ ⟨a6, b6, _, v6⟩
+  refine (wp_orW (by omega) b6).weaken ?_
+  intro m n7 e7 _ ⟨a7, b7, _, v7⟩
+  exact ⟨by omega, b7, by rw [v7, v3, v6, v1, v2, v4, v5, SysM.orM, SysM.orM, SysM.orM]; rfl⟩
 
 theorem wp_routeRecW {V : Nat → BitVec 64} {g : W .mask} {gVal : Bool} {n : Nat} {es : ESt} {inv : W .mask}
     {step number callee units r0 : W .u64} {i : Bool} (h1 : inv.id < n) (h2 : step.id < n) (h3 : number.id < n)
@@ -756,7 +765,7 @@ theorem wp_routeRecW {V : Nat → BitVec 64} {g : W .mask} {gVal : Bool} {n : Na
 
 theorem sys_wp {b : SemBook} {mem : Heap} {sponge : SpongeRel} {K : Nat} {V : Nat → BitVec 64} {es : ESt} {x : In} (h : Holds V x) :
     SemBWP mem sponge (Enters b mem sponge K) V ⟨18⟩ true 19 es sysProg (fun w _ _ =>
-      if isInvokeN x.imm then InvokeLane b mem sponge K x (V w.id) else SysLane b mem sponge K x (V w.id)) := by
+      if isRecordedN x.imm then InvokeLane b mem sponge K x (V w.id) else SysLane b mem sponge K x (V w.id)) := by
   unfold sysProg
   rw [stateW_eq, sem_pure_bind]
   have hdid : V st₀.d.id = x.d := h.d
@@ -858,7 +867,7 @@ theorem sys_wp {b : SemBook} {mem : Heap} {sponge : SpongeRel} {K : Nat} {V : Na
   refine (SemBWP.of_semWP (wp_orW (by omega) (by omega))).step ?_
   intro zz2 n18 e18 _ ⟨a18, b18, _, v18⟩
   rw [v17, hk.height, SysM.orM] at v18
-  refine (SemBWP.of_semWP (wp_invokeW (h := st₀.imm) (by omega))).step ?_
+  refine (SemBWP.of_semWP (wp_recordedW (h := st₀.imm) (by omega))).step ?_
   intro inv m1 _ _ ⟨i1, j1, vinv⟩
   rw [himm] at vinv
   refine (SemBWP.of_semWP (wp_orW (a := zz2) (b := inv) (by omega) (by omega))).step ?_
@@ -917,7 +926,7 @@ theorem sys_wp {b : SemBook} {mem : Heap} {sponge : SpongeRel} {K : Nat} {V : Na
   intro w _ _ _ ⟨_, _, hrun, _⟩
   have hrun := RunsTo.of_call (hrun rfl)
   simp only [List.map_cons, List.map_nil] at hrun
-  by_cases hi : isInvokeN x.imm = true
+  by_cases hi : isRecordedN x.imm = true
   · rw [ite_eq_left hi] at v25 w25 x25 ⊢
     rw [v25, w25, x25, hopp, hcfg, w3, v12] at hrun
     exact ⟨V save.id, _, _, _, _, _, sv1, sv2, sv3, hrun⟩
@@ -939,8 +948,8 @@ theorem sys_wp {b : SemBook} {mem : Heap} {sponge : SpongeRel} {K : Nat} {V : Na
 /-- **`R_15`.** -/
 theorem sys_lane {b : SemBook} {mem : Heap} {sponge : SpongeRel} {K : Nat} (hb : IsRegion b sysSrc) {x : In} {ret : BitVec 64}
     (h : RunsTo b mem sponge (K + 1) (BitVec.ofNat 64 rSys) x.cell x.units x.carry ret) :
-    if isInvokeN x.imm then InvokeLane b mem sponge K x ret else SysLane b mem sponge K x ret :=
-  RunsTo.lane1 (Q := fun ret => if isInvokeN x.imm then InvokeLane b mem sponge K x ret else SysLane b mem sponge K x ret) hb h fun _ _ _ h0 h1 hc => sys_wp (holds_of_carry h0 h1 hc)
+    if isRecordedN x.imm then InvokeLane b mem sponge K x ret else SysLane b mem sponge K x ret :=
+  RunsTo.lane1 (Q := fun ret => if isRecordedN x.imm then InvokeLane b mem sponge K x ret else SysLane b mem sponge K x ret) hb h fun _ _ _ h0 h1 hc => sys_wp (holds_of_carry h0 h1 hc)
 
 end PanZk.Zkvm.SbpfChipletSound
 

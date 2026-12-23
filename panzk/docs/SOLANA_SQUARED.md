@@ -176,11 +176,32 @@ documentation says what the program and the account have to be.
   check among a batch's claims.
 * **When the committee is gone** `crossing::ESCAPE` lands it out of the last settled state, following it through up to two instances further down, out of
   none of which more is paid than the ledger above it holds for it; and `crossing::RECLAIM` one that no batch took in. Both are anybody's.
-* **Why no program makes an account below yet.** That an address is empty is something a program reads, and it can be true on one layer only. `AccountBirths.lean` has the rule
-  that lets a program make accounts on any layer without knowing which: the empty address is sent down first, as an account is.
+* **As what it became.** An account comes home with the owner it has then. Where that is another program than the one it left with, that program's accounts have to cross to this
+  vault too: the record that says so goes with `LAND`.
+
+### A program makes accounts on either side
+
+That an address is empty is something a program reads, and it can be true on one layer only (`AccountBirths.lean`: `one_ledger`, `one_home`; `tooth_empty_in_two_places` is what
+happens otherwise). So an empty address is sent down as an account is, and a program makes its account there with the bytes that make it on Solana.
+
+* **Who sends it** is whoever may make an account there, for the bridge asks for the signature of the address: a program signs for an address it derives, through `solana_crossing::empty` with
+  its own rule of who may ask, and a holder for a key, by one `crossing::TAKE`. The address needs one lamport, which the payer gives if it has none.
+* **Below**, the System program creates, allocates and assigns, invoked or in a message, on Solana's conditions, and with one more: the address came down. At another address it
+  refuses, as it refuses on Solana at one that is away. `CreateAccount` refuses an address that has lamports, so programs do there what they do on Solana then: transfer, allocate and assign, or
+  `CreateAccountAllowPrefund`. An account may also be given by one program to another where it came down, but not to a token program, whose tokens the ledger's record of it would not show.
+* **Rent** is a constant of the instance (`cpi::Programs::rent`, in the digest that names it). A program asks for it as on Solana. The execution book computes no
+  sysvar: the answer is a call record, checked beside the proof (`SbpfSysvarRecord.lean`: `runRec_answers`).
+* **Exempt when it is home.** No transaction leaves an account that came down with less than the instance's rent asks for, unless it has as many bytes as before and no fewer lamports
+  (`crossing::kept`). It left Solana exempt (`SEAL`), and `crossing::MOVER` records a program only while Solana's rent is no higher than the instance's. So a returning account is exempt as long as Solana does not
+  raise its rent, which it has only lowered. An instance below this one has to be opened with no less rent than this one, which nothing checks.
+* **Closed below**, an account is an empty address again when the transaction ends. The program may make another there, or send the address home, where one `BACK`, which is anybody's, frees it.
+* **Absence.** A program below is given no derived address where nothing is unless it was sent down, because an account may be above; the instruction is refused.
+* **Signing.** A program that signs with a derived address of its own sends that address down once, too. The one exception is its signing address for the crossing, which in the hook's own
+  instruction reads as an account of the bridge, so that nothing is said of what is at it.
 
 `crossing-counter-sbf` is the smallest program that does this. Its tests take it down and home on Solana's half alone, `solana_squared_crossing` on the
-instance's, and `solana_squared_e2e` `crossing::` all the way: leaving, 29,785 units; landing, 18,179; being fetched, 6,954; the program run again by Solana, 477,313.
+instance's, and `solana_squared_e2e` `crossing::` all the way: leaving, 29,972 units; landing, 18,358; being fetched, 7,025; the program run again by Solana,
+486,719. For an address that goes down empty and comes home as the counter made there: 25,832, 22,605, 7,083 and 527,327. Freeing an address that comes home empty is 903.
 
 An instance below this ledger has the same boundary with nothing left waiting (`below_is_a_port`): the parent's transaction that makes the entries settles
 the batch that takes them. The bridge's instruction there takes lamports (0) or a message (3), and a message may itself carry one for an instance further down.

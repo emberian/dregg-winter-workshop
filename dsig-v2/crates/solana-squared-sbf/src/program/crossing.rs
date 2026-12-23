@@ -14,9 +14,9 @@ use crate::ledger_run::{ACCOUNT, BACK as GIVEN_BACK};
 use crate::semvm::settle;
 use pinocchio::{
     Resize,
-    sysvars::{Sysvar, rent::Rent},
+    sysvars::{Sysvar, get_sysvar, rent::Rent},
 };
-use pinocchio_system::instructions::Transfer;
+use pinocchio_system::instructions::{Assign, Transfer};
 
 const DENIED: ProgramError = ProgramError::MissingRequiredSignature;
 const SHORT: ProgramError = ProgramError::InsufficientFunds;
@@ -35,6 +35,11 @@ fn signs(signer: &AccountView, owner: &Address, bump: u8) -> ProgramResult {
 
 fn is_at(record: &AccountView, seeds: &[&[u8]], id: &Address) -> bool {
     record.address() == &Address::find_program_address(seeds, id).0
+}
+
+/// Whether the accounts of `owner` cross to `vault`, as the record `mover` says.
+fn crosses(id: &Address, mover: &AccountView, vault: &AccountView, owner: &Address) -> bool {
+    mover.owned_by(id) && is_at(mover, &[MOVER_SEED, vault.address().as_ref(), owner.as_ref()], id)
 }
 
 /// What a shell says, but for the data.
@@ -79,18 +84,25 @@ fn debit(from: &mut AccountView, amount: u64) -> ProgramResult {
 }
 
 /// Data: the bump of the program's signing address. Accounts: the account, that address (signer), payer (signer), shell, vault, the record that the
-/// program's accounts cross to it, system program.
+/// program's accounts cross to it, system program. Or, of an address where nothing is, no data, the address itself for the one that signs, and
+/// in place of the program's record that of the deposit: nobody else has to give anything up, so it is sealed too ([`seal`]).
 #[inline(never)]
 fn take(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
-    let [key, signer, payer, shell, vault, mover, system] = a else { return Err(BAD) };
-    let &[bump] = data else { return Err(BAD) };
+    let [key, signer, payer, shell, vault, record, system] = a else { return Err(BAD) };
     let owner = key.owner();
-    signs(signer, &owner, bump)?;
+    let empty = match data {
+        [] => key.is_signer() && signer.address() == key.address() && owner == pinocchio_system::ID && key.data_len() == 0,
+        &[bump] => signs(signer, &owner, bump).map(|()| false)?,
+        _ => return Err(BAD),
+    };
+    if data.is_empty() && !empty {
+        return Err(DENIED);
+    }
     live(id, vault)?;
-    if system.address() != &pinocchio_system::ID || key.executable() || !key.is_writable() || key.data_len() > MAX_DATA {
+    if system.address() != &pinocchio_system::ID || key.executable() || !key.is_writable() || key.data_len() > MAX_DATA || key.lamports() == 0 {
         return Err(BAD);
     }
-    if !mover.owned_by(id) || !is_at(mover, &[MOVER_SEED, vault.address().as_ref(), owner.as_ref()], id) {
+    if !empty && !crosses(id, record, vault, &owner) {
         return Err(STATE);
     }
     let len = S_DATA + key.data_len();
@@ -104,6 +116,11 @@ fn take(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     s[S_PAYER..S_LANDER].copy_from_slice(payer.address().as_ref());
     s[S_PHASE] = TAKEN;
     s[S_DATA..].copy_from_slice(&key.try_borrow()?);
+    drop(s);
+    if empty {
+        Assign { account: key, owner: id }.invoke()?;
+        return sealed_in(id, key, payer, shell, vault, record);
+    }
     Ok(())
 }
 
@@ -112,11 +129,25 @@ fn take(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
 #[inline(never)]
 fn seal(id: &Address, a: &mut [AccountView]) -> ProgramResult {
     let [key, payer, shell, vault, record, system] = a else { return Err(BAD) };
+    if system.address() != &pinocchio_system::ID {
+        return Err(STATE);
+    }
+    sealed_in(id, key, payer, shell, vault, record)
+}
+
+/// The account at `key` goes into the vault's queue.
+#[inline(never)]
+fn sealed_in(id: &Address, key: &mut AccountView, payer: &AccountView, shell: &mut AccountView, vault: &mut AccountView, record: &mut AccountView) -> ProgramResult {
     let s = shell_of(id, shell, key)?;
-    if s.phase != TAKEN || &s.vault != vault.address().as_array() || !key.owned_by(id) || key.data_len() != 0 || system.address() != &pinocchio_system::ID {
+    if s.phase != TAKEN || &s.vault != vault.address().as_array() || !key.owned_by(id) || key.data_len() != 0 {
         return Err(STATE);
     }
     let amount = key.lamports();
+    // What it needs here when it is home again.
+    let len = shell.data_len() - S_DATA;
+    if s.owner != pinocchio_system::ID && amount < Rent::get()?.try_minimum_balance(len)? {
+        return Err(SHORT);
+    }
     let mark = rd_u64(&live(id, vault)?, V_DEPOSITS);
     let x = marked(mark, s.owner.as_array(), &shell.try_borrow()?[S_DATA..]);
     let mut to = [0; 50];
@@ -134,10 +165,10 @@ fn seal(id: &Address, a: &mut [AccountView]) -> ProgramResult {
     Ok(())
 }
 
-/// The account at `key` is home with `amount` lamports, which the caller took out of the vault, and with `data` if that is not what it left with.
+/// The account at `key` is home with `amount` lamports, which the caller took out of the vault, and with the owner and the data of `now` if it is not what it left as.
 /// `lander` pays for a shell that grows.
-fn landed(key: &mut AccountView, lander: &AccountView, shell: &mut AccountView, amount: u64, data: Option<&[u8]>) -> ProgramResult {
-    if let Some(data) = data {
+fn landed(key: &mut AccountView, lander: &AccountView, shell: &mut AccountView, amount: u64, now: Option<(&Address, &[u8])>) -> ProgramResult {
+    if let Some((owner, data)) = now {
         let len = S_DATA + data.len();
         let growth = Rent::get()?.try_minimum_balance(len)?.saturating_sub(shell.lamports());
         if growth != 0 {
@@ -145,6 +176,7 @@ fn landed(key: &mut AccountView, lander: &AccountView, shell: &mut AccountView, 
         }
         shell.resize(len)?;
         let mut s = shell.try_borrow_mut()?;
+        s[S_OWNER..S_PAYER].copy_from_slice(owner.as_ref());
         s[S_DATA..].copy_from_slice(data);
         s[S_LANDER..S_GROWTH].copy_from_slice(lander.address().as_ref());
         put_u64(&mut s, S_GROWTH, growth);
@@ -167,11 +199,19 @@ fn brought<'a>(r: &mut Reader<'a>, from: &'a [u8]) -> Result<&'a [u8], ProgramEr
     if r.0.is_empty() && b.len() <= MAX_DATA { Ok(b) } else { Err(BAD) }
 }
 
-/// Data: what `CLAIM` reads, then, unless the exit gives the departure back, the account's bytes ([`brought`]). Accounts: lander (signer), vault, batch
-/// record, who paid for it, the account, shell, system program, and the account that has the bytes (any, when the data has them).
+/// Whose an account comes home as, the first bytes of `r`: its program's when it left; nobody's; or that of another program, which made it below or was given it there. That one's
+/// accounts have to cross to the vault too, or it would find on Solana an account of its own that it never wrote: `mover` is the record of that.
+fn owner_of(id: &Address, r: &mut Reader<'_>, s: &Shell, vault: &AccountView, mover: Option<&AccountView>) -> Result<Address, ProgramError> {
+    let owner = Address::new_from_array(r.take(32).map_err(|_| BAD)?.try_into().expect("32 bytes"));
+    if owner == s.owner || owner == pinocchio_system::ID || mover.is_some_and(|m| crosses(id, m, vault, &owner)) { Ok(owner) } else { Err(STATE) }
+}
+
+/// Data: what `CLAIM` reads, then, unless the exit gives the departure back, the account's owner and its bytes ([`owner_of`], [`brought`]). Accounts: lander (signer),
+/// vault, batch record, who paid for it, the account, shell, system program, the account that has the bytes (any, when the data has them), and the record that
+/// the accounts of a new owner cross, if it has one.
 #[inline(never)]
 fn land(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
-    let [lander, vault, batch, payer, key, shell, _system, from] = a else { return Err(BAD) };
+    let [lander, vault, batch, payer, key, shell, _system, from, mover @ ..] = a else { return Err(BAD) };
     if data.len() < CLAIM_DATA || !lander.is_signer() {
         return Err(BAD);
     }
@@ -185,29 +225,36 @@ fn land(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     // Either the account as it is now, of this shell's number, or this shell's departure given back, whose bytes it has.
     let (to, content) = match kind {
         ACCOUNT => {
-            let content = brought(&mut Reader(rest), &from)?;
-            if what != marked(s.mark, s.owner.as_array(), content) {
+            let mut r = Reader(rest);
+            let owner = owner_of(id, &mut r, &s, vault, mover.first())?;
+            let content = brought(&mut r, &from)?;
+            if what != marked(s.mark, owner.as_array(), content) {
                 return Err(DENIED);
             }
-            (*key.address().as_array(), Some(content))
+            (*key.address().as_array(), Some((owner, content)))
         }
         GIVEN_BACK if rest.is_empty() && what == [s.mark, 0, 0, 0] => (*shell.address().as_array(), None),
         _ => return Err(DENIED),
     };
     let (amount, left) = take_exit(id, vault, batch, payer, exit, |_, is| is(&to))?;
     debit(vault, amount)?;
-    landed(key, lander, shell, amount, content)?;
+    landed(key, lander, shell, amount, content.as_ref().map(|(owner, data)| (owner, *data)))?;
     if left == 0 { wipe_close_and_refund(batch, payer) } else { Ok(()) }
 }
 
 /// Give the account to its program, whose first call this is, and at its second close the shell. Data: the bump of the program's signing
-/// address. Accounts: the account, that address (signer), shell, who paid for the shell, who paid for its growth.
+/// address. Accounts: the account, that address (signer), shell, who paid for the shell, who paid for its growth. An empty address goes back to the
+/// System program and its shell is closed by one call, which is anybody's: no data, and any account in the place of the one that signs.
 #[inline(never)]
 fn back(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let [key, signer, shell, payer, lander] = a else { return Err(BAD) };
-    let &[bump] = data else { return Err(BAD) };
     let s = shell_of(id, shell, key)?;
-    signs(signer, &s.owner, bump)?;
+    let nobodys = s.owner == pinocchio_system::ID;
+    match data {
+        [] if nobodys => {}
+        &[bump] => signs(signer, &s.owner, bump)?,
+        _ => return Err(BAD),
+    }
     if payer.address().as_array() != &s.payer || (s.growth != 0 && lander.address().as_array() != &s.lander) {
         return Err(STATE);
     }
@@ -218,26 +265,35 @@ fn back(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
             let spare = key.lamports().saturating_sub(need).min(Rent::get()?.try_minimum_balance(0)?);
             debit(key, spare)?;
             credit(payer, spare)?;
+            if nobodys {
+                // Room it was given below and no program: zeros.
+                key.resize(shell.data_len() - S_DATA)?;
+                key.assign(&s.owner);
+                return closed(shell, payer, lander, s.growth);
+            }
             key.assign(&s.owner);
             shell.try_borrow_mut()?[S_PHASE] = FETCHED;
             Ok(())
         }
-        FETCHED => {
-            if s.growth != 0 {
-                debit(shell, s.growth)?;
-                credit(lander, s.growth)?;
-            }
-            wipe_close_and_refund(shell, payer)
-        }
+        FETCHED => closed(shell, payer, lander, s.growth),
         _ => Err(STATE),
     }
 }
 
+/// The shell goes, and what was paid for it back to who paid.
+fn closed(shell: &mut AccountView, payer: &mut AccountView, lander: &mut AccountView, growth: u64) -> ProgramResult {
+    if growth != 0 {
+        debit(shell, growth)?;
+        credit(lander, growth)?;
+    }
+    wipe_close_and_refund(shell, payer)
+}
+
 /// Land an account out of the last settled state of a frozen vault, whatever instance below its own it had gone on into: they died with it. Data,
 /// itself in the instruction or in an account ([`brought`]), since a transaction has no room for three openings: [`find`]'s; whether its program there
-/// had given it to the bridge (1, and to go where) or not (0); then the account's bytes ([`brought`]).
+/// had given it to the bridge (1, and to go where) or not (0); then whose it is ([`owner_of`]) and its bytes ([`brought`]).
 /// Accounts: lander (signer), vault, the record of the places paid, the account, shell, system program, the account that has what is not in the instruction, and for each
-/// instance below the record of what was paid out of it.
+/// instance below the record of what was paid out of it; then the record that the accounts of a new owner cross, if it has one.
 #[inline(never)]
 fn escape(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let [lander, vault, paid, key, shell, system, from, ports @ ..] = a else { return Err(BAD) };
@@ -252,22 +308,23 @@ fn escape(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let refused = |e: claim_run::Refused| ProgramError::Custom(e as u32);
     let from = from.try_borrow()?;
     let mut r = Reader(brought(&mut Reader(data), &from)?);
-    let own = s.owner.as_array();
-    let f = find(vault.address().as_array(), &v[V_STATE..V_LAST_BATCH], rd_u64(&v, V_INBOX), key.address().as_array(), own, s.mark, &mut r).map_err(refused)?;
+    let f = find(vault.address().as_array(), &v[V_STATE..V_LAST_BATCH], rd_u64(&v, V_INBOX), key.address().as_array(), s.mark, &mut r).map_err(refused)?;
     let to: Option<&[u8; 32]> = match r.u8().map_err(refused)? {
         0 => None,
         1 => Some(r.take(32).map_err(refused)?.try_into().expect("32 bytes")),
         _ => return Err(BAD),
     };
+    if ports.len() < f.depth {
+        return Err(BAD);
+    }
+    let (ports, mover) = ports.split_at_mut(f.depth);
+    let owner = owner_of(id, &mut r, &s, vault, mover.first())?;
     let content = brought(&mut r, &from)?;
-    if !f.is(s.mark, own, to, content) {
+    if !f.is(s.mark, owner.as_array(), to, content) {
         return Err(DENIED);
     }
     leave_place(id, lander, vault, paid, f.place, false)?;
     // No more comes out of an instance below than the ledger it is settled on holds for it.
-    if ports.len() != f.depth {
-        return Err(BAD);
-    }
     for (record, (name, port, amount)) in ports.iter_mut().zip(&f.below) {
         let seeds: [&[u8]; 3] = [PORT_SEED, vault.address().as_ref(), bytes(name)];
         if !record.owned_by(id) {
@@ -282,7 +339,7 @@ fn escape(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     }
     let most = rd_u64(&v, V_TAKEN).checked_sub(rd_u64(&v, V_EXITED)).ok_or(SHORT)?;
     pay(vault, key, &v, V_ESCAPED, f.lamports, most)?;
-    landed(key, lander, shell, 0, Some(content))
+    landed(key, lander, shell, 0, Some((&owner, content)))
 }
 
 /// Land an account whose departure no batch of a frozen vault took in, as it left. Accounts: vault, the record of the deposit, who paid for it, the
@@ -306,7 +363,7 @@ fn reclaim(id: &Address, a: &mut [AccountView]) -> ProgramResult {
 }
 
 /// Record that the accounts of a program cross to a vault: nobody can change the program, and the vault's ledger has it, with the code it has here.
-/// The ledger's name says so where the vault has one; where a vault trusts its committee for what its ledger is, whoever opened it says so.
+/// Rent is no higher here than there. The ledger's name says so where the vault has one; where a vault trusts its committee for what its ledger is, whoever opened it says so.
 /// Data: the digests of the keys the vault names. Accounts: payer (signer), vault, claims opened for it, the sealed program, the program, its code, the
 /// record, system program.
 #[inline(never)]
@@ -337,6 +394,12 @@ fn mover(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
         let h = claim_run::head(&c).ok_or(STATE)?;
         let named = settle::name(&crate::keccak::SolKeccak256, &h.inst, data);
         if h.magic != claim_run::MAGIC || h.vault != dg(vault.address().as_ref()) || named[..] != v[V_EXECUTION..V_WINDOW] {
+            return Err(STATE);
+        }
+        // An account that has enough by the ledger's rent has enough here ([`kept`]).
+        let mut rent = [0; 17];
+        get_sysvar(&mut rent, &Address::new_from_array(claim_run::RENT_ID), 0)?;
+        if !h.covers(&rent) {
             return Err(STATE);
         }
         let s = sealed.try_borrow()?;

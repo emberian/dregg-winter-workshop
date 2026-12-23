@@ -475,7 +475,7 @@ fn accounts_leave_and_land() {
     ];
     let h = next(&l, l.vault_address, [5; 50], &exits);
     l.execute_action(&settle(&h, n.certify(&h, &[0, 1, 2]), true)).unwrap();
-    let land = |index: usize, data: &[u8]| l.execute_action(&L1Action::LandAccount { header: h, exits: exits.clone(), index, data: data.to_vec() });
+    let land = |index: usize, data: &[u8]| l.execute_action(&L1Action::LandAccount { header: h, exits: exits.clone(), index, owner: counters.to_bytes(), data: data.to_vec() });
     assert!(land(0, &counted(8)).is_err(), "other bytes than it went home with");
     for (i, k) in keys.iter().enumerate() {
         let units = land(i, &became[i]).unwrap();

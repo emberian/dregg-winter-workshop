@@ -44,25 +44,25 @@ theorem book_run {b : SemBook} [ExecBook b] {mem : Heap} {sponge : SpongeRel} {c
       (∀ r ∈ tape, r.Small) → (tapeCells tape).length < 2 ^ 64 → s.cu.toNat + K < 2 ^ 32 → K ≤ 2 ^ 31 →
       RunsAt b mem sponge K x ret →
       ∃ (fuel : Nat) (s' : SbpfWordSem.St),
-        runRec cfg code ro isInvocation (servedSys cfg sc ro) fuel s tape = some s' ∧ s.cu.toNat < s'.cu.toNat ∧
+        runRec cfg code ro isRecorded (servedSys cfg sc ro) fuel s tape = some s' ∧ s.cu.toNat < s'.cu.toNat ∧
         s'.regs 0 = (rec4 mem ret).1 ∧ s'.cu = (rec4 mem ret).2.1 ∧ RamAt mem cfg m₀ recBase (rec4 mem ret).2.2.1 s'.mem
   | 0, _, _, _, _, _, _, _, _, _, _, _, _, h => by
     obtain ⟨_, _, _, _, h, _⟩ := h; exact absurd h (Nat.not_lt_zero _)
   | K + 1, x, s, tape, henv, hs, hrb, hr, ht, small, hlen, hK, hK', h => by
     obtain ⟨i, hdec, hstep⟩ := book_step henv h0 hslots hs (by omega) (by rw [hrb]; exact hr) ht small h
     have fetch : ∀ s1 : SbpfWordSem.St, s.cu.toNat < s1.cu.toNat → s1.cu.toNat ≤ cfg.budget.toNat →
-        SbpfWordSem.step cfg code ro (tapeSys cfg ro isInvocation (servedSys cfg sc ro) tape.head?) s =
-          SbpfWordSem.exec cfg ro (tapeSys cfg ro isInvocation (servedSys cfg sc ro) tape.head?) i s := by
+        SbpfWordSem.step cfg code ro (tapeSys cfg ro isRecorded (servedSys cfg sc ro) tape.head?) s =
+          SbpfWordSem.exec cfg ro (tapeSys cfg ro isRecorded (servedSys cfg sc ro) tape.head?) i s := by
       intro s1 h1 h2
       have : s.cu < cfg.budget ∧ s.pc < cfg.numSlots := ⟨BitVec.lt_def.2 (by omega), hs.pc⟩
       unfold SbpfWordSem.step
       rw [ite_eq_left this, hdec, Option.bind_some]
     rcases hstep with ⟨s', x', hex, hs', henv', hrb', hr', ht', hrun, hlt, hcu⟩ | ⟨s', hex, hmem, hcu, hret⟩
-    · have htail : ∀ r ∈ (if atRecorded cfg code isInvocation s then tape.tail else tape), r.Small := by
+    · have htail : ∀ r ∈ (if atRecorded cfg code isRecorded s then tape.tail else tape), r.Small := by
         intro r hr; split at hr
         · exact small r (List.mem_of_mem_tail hr)
         · exact small r hr
-      have htl : (tapeCells (if atRecorded cfg code isInvocation s then tape.tail else tape)).length < 2 ^ 64 := by
+      have htl : (tapeCells (if atRecorded cfg code isRecorded s then tape.tail else tape)).length < 2 ^ 64 := by
         split
         · cases tape with
           | nil => exact hlen

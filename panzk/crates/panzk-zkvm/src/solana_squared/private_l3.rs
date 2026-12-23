@@ -106,7 +106,7 @@ impl App {
         let le = |w: &[u64]| w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
         let account = cpi::Account { lamports: 0, data: le(data), owner, executable: false };
         let program = cpi::Account { lamports: 0, data: vec![], owner: [0; 32], executable: true };
-        let mut txn = Txn { keys: vec![bytes(key), owner], accounts: vec![account, program], stack: vec![], trace: 0, resize: 0 };
+        let mut txn = Txn { keys: vec![bytes(key), owner], accounts: vec![account, program], stack: vec![], trace: 0, resize: 0, came: None };
         let instr = Instr { program: 1, accounts: vec![InstrAccount { index: 0, writable: true, signer: false }], data: le(&[&caller[..], args].concat()) };
         txn.push(&instr).map_err(|e| format!("{e:?}"))?;
         Ok((txn, instr))
@@ -117,7 +117,7 @@ impl App {
         let (txn, instr) = self.instruction(&key, &caller, &args, before)?;
         let reserved = cpi::Reserved::runtime();
         let mut none = |_: &Txn, _: &Instr, _: u64| Err(cpi::CpiError::Callee("a private program invokes nobody"));
-        let (_, now, _) = cpi::run_program(&self.program, &txn, &instr, UNITS, &reserved, &mut none).map_err(|e| format!("{e:?}"))?;
+        let (_, now, _) = cpi::run_program(&self.program, &txn, &instr, UNITS, (&reserved, None), &mut none).map_err(|e| format!("{e:?}"))?;
         let data = &now.accounts[0].data;
         if data.len() != 8 * DATA {
             return Err("a program that changes the size of its account".into());
@@ -436,7 +436,7 @@ fn prove_call(called: &Called, claim: &Claim, inst: &Root, chain: &Digest, acc: 
     let c = &called.call;
     let Claim::Leg { nonce, slot, .. } = claim else { return Err("a claim that is not a leg's".into()) };
     let (txn, instr) = c.app.instruction(&c.key, &c.caller, &c.args, &c.before)?;
-    let (input, _) = c.app.program.start(&txn, &instr, UNITS).map_err(|e| format!("{e:?}"))?;
+    let (input, _) = c.app.program.start(&txn, &instr, UNITS, None).map_err(|e| format!("{e:?}"))?;
     let (proof, trace, _) = prove_sbpf_shard_zk(&input, profile, seed).map_err(|e| format!("{e:?}"))?;
     let io = &proof.public_io;
     debug_assert_eq!(io.init_regs_digest, compute_sbpf_init_regs_digest(&input.initial_regs, &input.layout, 1));

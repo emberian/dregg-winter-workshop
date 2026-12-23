@@ -77,7 +77,7 @@ fn setup() -> Setup {
         id: solana_key(&[0x11; 32]),
         assets: BTreeMap::new(),
         bridged: Default::default(),
-        programs: Programs { deployed: Vec::new(), token: TOKEN, reserved: Reserved::runtime() },
+        programs: Programs { deployed: Vec::new(), token: TOKEN, reserved: Reserved::runtime(), rent: panzk_zkvm::sbpf_zk_exec::cpi::RENT },
         profile: BinZkProfile::Everyday80,
     });
     let keyset = Keyset { need: 2, devices: devices.iter().map(|d| world.devices.add(&d.pk).unwrap()).collect() };

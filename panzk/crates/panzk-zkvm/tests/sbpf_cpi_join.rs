@@ -78,6 +78,7 @@ fn world() -> (Txn, Instr) {
         stack: vec![],
         trace: 0,
         resize: 0,
+        came: None,
     };
     txn.push(&instr).expect("a top-level instruction");
     (txn, instr)
@@ -185,7 +186,7 @@ fn counter() -> Program {
 }
 
 fn programs(caller: Program) -> Programs {
-    Programs { deployed: vec![(CALLER, caller), (COUNTER, counter())], token: TOKEN, reserved: Reserved::runtime() }
+    Programs { deployed: vec![(CALLER, caller), (COUNTER, counter())], token: TOKEN, reserved: Reserved::runtime(), rent: panzk_zkvm::sbpf_zk_exec::cpi::RENT }
 }
 
 fn transfer(amount: u64) -> Vec<u8> {
@@ -233,7 +234,7 @@ fn records(asks: &[Ask<'_>]) -> Result<Vec<SbpfCallRecord>, SbpfZkError> {
     let (txn, instr) = world();
     let p = programs(invoking(&txn, &instr, asks));
     let mut callee = |t: &Txn, i: &Instr, u: u64| native(&p, t, i, u);
-    run_program(&p.deployed[0].1, &txn, &instr, UNITS, &p.reserved, &mut callee).map(|r| r.0.sys.calls)
+    run_program(&p.deployed[0].1, &txn, &instr, UNITS, (&p.reserved, Some(&p.rent)), &mut callee).map(|r| r.0.sys.calls)
 }
 
 fn native(p: &Programs, t: &Txn, i: &Instr, u: u64) -> Result<Outcome, CpiError> {
@@ -386,7 +387,7 @@ fn records_join() {
     let p = programs(invoking(&txn, &instr, &three_asks()));
     let mut callee = |t: &Txn, i: &Instr, u: u64| native(&p, t, i, u);
     let (input, after, used) =
-        run_program(&p.deployed[0].1, &txn, &instr, UNITS, &p.reserved, &mut callee).expect("runs");
+        run_program(&p.deployed[0].1, &txn, &instr, UNITS, (&p.reserved, Some(&p.rent)), &mut callee).expect("runs");
     check_effects(&after);
     let calls = &input.sys.calls;
     assert_eq!(calls.len(), 3);

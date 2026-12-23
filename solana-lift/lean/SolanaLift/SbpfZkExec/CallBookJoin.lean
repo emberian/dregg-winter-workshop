@@ -2,6 +2,7 @@
 import SolanaLift.SbpfZkExec.CpiJoin
 import PanZk.Zkvm.SbpfChipletSound.WholeBook
 import PanZk.Zkvm.SbpfSparseSound.WholeBook
+import PanZk.Zkvm.SbpfSysvarRecord
 
 /-!
 # A proved statement of the execution book is the runtime's execution
@@ -9,7 +10,8 @@ import PanZk.Zkvm.SbpfSparseSound.WholeBook
 `PanZk.Zkvm.SbpfChipletSound.Stmt.Proves` is what an accepted proof of the execution book gives about its
 statement: a run of the word machine, its invocations answered by the statement's call records. `StatesRun`
 says the statement is that of an instruction of the runtime: the program's code and layout, the serialized
-input, the entry registers, the joined records of its invocations. `proved_invoking_refines`: then
+input, the entry registers, the joined records of its invocations, and that it asked for no sysvar (what a record of such a question is worth is
+`PanZk.Zkvm.SbpfSysvarRecord`). `proved_invoking_refines`: then
 `Svm.bpfExecute` of the instruction has the outcome the statement's result and touched words give.
 `callBook_invoking_refines`: the same from an execution of the book with the statement's settled root.
 `sparseCallBook_invoking_refines`: and from one of the book over the opened part of the program.
@@ -17,6 +19,7 @@ input, the entry registers, the joined records of its invocations. `proved_invok
 
 namespace SolanaLift.SbpfZkExec
 open PanZk.Zkvm PanZk.Zkvm.SbpfChipletSound Trjitt Svm SolanaLift.Cpi
+open PanZk.Zkvm.SbpfSysvarRecord (isInvocation asksSysvar withSysvars runRec_asks)
 open SolanaLift.Refine (RuntimeCertificate wholeInput wholeRegion)
 
 set_option autoImplicit false
@@ -84,6 +87,19 @@ theorem served_caller {cfg : SbpfWordSem.Cfg} {sc : SbpfWordSem.SysCfg} {ro : Sb
   unfold callerBase
   rw [ite_eq_left hk, e]
 
+/-- A run that asks for no sysvar is one with records of its invocations. -/
+theorem runRec_invokes {cfg : SbpfWordSem.Cfg} {code : Word → Word} {sc : SbpfWordSem.SysCfg} {ro : SbpfWordSem.Bytes} {fuel : Nat} {s s' : SbpfWordSem.St}
+    {tape : List SbpfWordSem.CallRecord} (only : ∀ r ∈ tape, isInvocation r.hash = true)
+    (h : SbpfWordSem.runRec cfg code ro isRecorded (servedSys cfg sc ro) fuel s tape = some s') :
+    SbpfWordSem.runRec cfg code ro isInvoke (callerBase cfg sc ro) fuel s tape = some s' := by
+  have h := runRec_asks (ask := fun _ _ => none) fuel s s' tape (fun r m => .inl (only r m)) h
+  rw [List.filter_eq_self.2 only, isInvocation_eq] at h
+  refine runRec_mono (fun k t t' e => ?_) _ _ _ _ h
+  unfold withSysvars at e
+  split at e
+  · cases e
+  · exact served_caller e
+
 /-! ## The weld -/
 
 /-- `st`, under the compute budget `budget`, is the statement of an instruction's run: the runtime's side as
@@ -124,6 +140,8 @@ structure StatesRun (env : ExecEnv) (free : Nat) {elf : ByteArray} (rc : Runtime
     joins L (rc.loaded.toProgram env.features).memCfg budget.toNat (entryCtx env t instr sr)
       (tape.map fun x => (x.1, x.2.answer)) = some last
   records : st.tape = tape.map (·.1)
+  /-- All of them invocations. -/
+  invokes : ∀ r ∈ st.tape, isInvocation r.hash = true
   /-- What answers for each callee. -/
   callees : ∀ x ∈ tape, Discharged env free x.2
 
@@ -153,8 +171,7 @@ theorem StatesRun.invoking (r : StatesRun env free rc t instr cu sr st budget ta
   obtain ⟨sc, c, j, L, hsc, hvm, hal, hheight, hhost, hj, hmem, hpc, hro, hst, hbefore, hL, hjoin⟩ := r.entry
   obtain ⟨fuel, s', hrun, h0, h1, h2, h3⟩ := pf.2 budget sc (guestRo j.mem) (guestBytes st.gaps j.mem) (initSt st.gaps j)
     r.covers (by rw [← hsc.stackHeight, hheight, r.height]) (by rw [← hsc.inputHostBase]; exact hhost) hro hbefore hst
-  rw [isInvocation_eq] at hrun
-  have hrun := runRec_mono (fun _ _ _ => served_caller) _ _ _ _ hrun
+  have hrun := runRec_invokes r.invokes hrun
   rw [r.records] at hrun
   refine ⟨s', ?_, h0, h1, h2, ?_⟩
   · exact { serialized := r.serialized, input := r.input, regions := r.regions, small := r.small, noVas := r.noVas,

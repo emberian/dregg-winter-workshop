@@ -153,7 +153,7 @@ pub fn syscall_ram_ops(
             ops.copy(w.vaddr, None, &w.bytes);
         }
         // A recorded call: `sbpf_rec_bytes`, one word a lane, the chunks read and then those written.
-        super::cpi::INVOKE_SIGNED_C | super::cpi::INVOKE_SIGNED_RUST => {
+        super::cpi::INVOKE_SIGNED_C | super::cpi::INVOKE_SIGNED_RUST | number::GET_RENT_SYSVAR | number::GET_SYSVAR => {
             for x in call.accesses.iter().filter(|x| !x.write && is_ram(x.vaddr)) {
                 ops.read(x.vaddr, x.bytes.len() as u64);
             }

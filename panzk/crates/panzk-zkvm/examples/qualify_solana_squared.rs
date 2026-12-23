@@ -298,7 +298,7 @@ fn runs() {
             id: solana_key(&[0x11; 32]),
             assets: BTreeMap::from([(MINT, 7)]),
             bridged: Default::default(),
-            programs: Programs { deployed, token: TOKEN, reserved: Reserved::runtime() },
+            programs: Programs { deployed, token: TOKEN, reserved: Reserved::runtime(), rent: panzk_zkvm::sbpf_zk_exec::cpi::RENT },
             profile: BinZkProfile::Everyday80,
         });
         let mut node = Node::new(&world, id, vec![plain(a, 0), plain(m, 0), mint.clone(), token(&a), token(&m)]).unwrap();
@@ -418,7 +418,7 @@ fn proofs(times: usize) {
         let at = accounts.len();
         let (keys, accounts) = accounts.into_iter().map(|a| (a.0, a.1)).chain([(program, code_account())]).unzip();
         let instr = Instr { program: at, accounts: metas, data };
-        let mut txn = Txn { keys, accounts, stack: vec![], trace: 0, resize: 0 };
+        let mut txn = Txn { keys, accounts, stack: vec![], trace: 0, resize: 0, came: None };
         txn.push(&instr).unwrap();
         (txn, instr)
     };
@@ -448,7 +448,7 @@ fn proofs(times: usize) {
             Some(p) => (vec![(router_id, p)], TOKEN),
             None => (vec![(TOKEN, spl.clone())], [0; 32]),
         };
-        let programs = Programs { deployed, token: by_circuit, reserved: Reserved::runtime() };
+        let programs = Programs { deployed, token: by_circuit, reserved: Reserved::runtime(), rent: panzk_zkvm::sbpf_zk_exec::cpi::RENT };
         let prove = || cpi::prove_run(&programs, &txn, &instr, UNITS, PROFILE, [7; 32]).unwrap().0;
         let (first, run) = once(prove);
         let (made, _) = least(times, prove);
@@ -464,7 +464,7 @@ fn proofs(times: usize) {
         );
         println!("\t{shape:?}");
         // The run's lanes, by region.
-        let entry = programs.deployed[0].1.start(&txn, &instr, UNITS).unwrap().0;
+        let entry = programs.deployed[0].1.start(&txn, &instr, UNITS, Some(&programs.rent)).unwrap().0;
         let input = SbpfShardInput { sys: SbpfSysCfg { calls: run.calls.iter().map(|c| c.0.clone()).collect(), ..entry.sys.clone() }, ..entry };
         let (_, io, exec) = execute_sparse_run(&input, programs.deployed[0].1.sparse_image()).unwrap();
         assert_eq!(io, run.proof.public_io);

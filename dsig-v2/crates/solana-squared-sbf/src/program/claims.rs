@@ -99,9 +99,9 @@ fn go(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
         [] => None,
         _ => return Err(STATE),
     };
-    let mut tx = Tx::of(h, m, |seed, bump, program| {
-        Address::create_program_address(&[seed, &[bump]], &Address::new_from_array(*program)).ok().map(|a| *a.as_array())
-    });
+    let mut tx = Tx::of(h, m, |seeds, program| {
+        Address::create_program_address(seeds, &Address::new_from_array(*program)).ok().map(|a| *a.as_array())
+    }, |k| Address::new_from_array(*k).is_on_curve());
     let prog = match &v {
         Some(v) if tx.knows(&digest_words(v[VK_DIGEST..VK_PHASE].try_into().expect("a digest"))) => Some(Prog::read(key(v)?).ok_or(STATE)?),
         Some(_) => return Err(STATE),

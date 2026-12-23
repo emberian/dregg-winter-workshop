@@ -7,7 +7,7 @@ import PanZk.Zkvm.SbpfChipletSound.SysBook
 
 `callBook` has the families, the syscall regions and the regions of a recorded call. `syscall_exec`: a run of it
 that does not trap and enters `sbpf_sys` at a `callSyscall`, with the cells of a tape of records at the
-configuration's next cell, goes on at the next slot in the state the word machine gives, where an invocation
+configuration's next cell, goes on at the next slot in the state the word machine gives, where an invocation or a question about a sysvar
 is answered by the tape's next record (`tapeSys`) and every other number by the machine itself (`servedSys`).
 -/
 
@@ -23,19 +23,22 @@ open PanZk.Zkvm.SbpfWordSem
 
 set_option autoImplicit false
 
-/-- The numbers a record answers. -/
-def isInvocation (h : BitVec 32) : Bool := decide (h = 0xa22b9c85#32) || decide (h = 0xd7449092#32)
+/-- The numbers a record answers: the two invocations, and the two questions about a sysvar (`PanZk.Zkvm.SbpfSysvarRecord`). -/
+def isRecorded (h : BitVec 32) : Bool :=
+  (decide (h = 0xa22b9c85#32) || decide (h = 0xd7449092#32)) || (decide (h = 0xbf7188f6#32) || decide (h = 0x13c1b505#32))
 
-theorem isInvokeN_iff (h : BitVec 32) : isInvokeN (h.setWidth 64) = isInvocation h := by
+theorem isRecordedN_iff (h : BitVec 32) : isRecordedN (h.setWidth 64) = isRecorded h := by
   have key : ∀ lit : BitVec 32, (h.setWidth 64 = lit.setWidth 64) ↔ h = lit := fun lit =>
     ⟨fun e => by have := congrArg (fun v : Word => v.setWidth 32) e; simpa using this, fun e => by rw [e]⟩
-  unfold isInvokeN isInvocation
+  unfold isRecordedN isRecorded
   rw [show (0xa22b9c85#64 : Word) = (0xa22b9c85#32).setWidth 64 from rfl,
-    show (0xd7449092#64 : Word) = (0xd7449092#32).setWidth 64 from rfl, decide_eq_decide.2 (key _), decide_eq_decide.2 (key _)]
+    show (0xd7449092#64 : Word) = (0xd7449092#32).setWidth 64 from rfl, show (0xbf7188f6#64 : Word) = (0xbf7188f6#32).setWidth 64 from rfl,
+    show (0x13c1b505#64 : Word) = (0x13c1b505#32).setWidth 64 from rfl, decide_eq_decide.2 (key _), decide_eq_decide.2 (key _),
+    decide_eq_decide.2 (key _), decide_eq_decide.2 (key _)]
 
 variable {b : SemBook} {mem : Heap} {sponge : SpongeRel} {K : Nat} {cfg : Cfg} {m₀ : Bytes} {tapeEnd : Word} {sc : SysCfg} {ro : Bytes}
 
-/-- **A syscall of the book is the word machine's**, with a tape for its invocations. -/
+/-- **A syscall of the book is the word machine's**, with a tape for its recorded calls. -/
 theorem syscall_exec (hb15 : IsRegion b sysSrc) (hb16 : IsRegion b sysCopySrc) (hb17 : IsRegion b sysCmpSrc)
     (hb18 : IsRegion b sysRetSrc) (hb19 : IsRegion b recSrc) (hb20 : IsRegion b recChunkSrc)
     (hb21 : IsRegion b recBytesSrc) (hb22 : IsRegion b recEndSrc) {x : In} {s : SbpfWordSem.St} {loc : Loc} {ret : Word}
@@ -45,26 +48,26 @@ theorem syscall_exec (hb15 : IsRegion b sysSrc) (hb16 : IsRegion b sysCopySrc) (
     (ht : TapeAt mem tapeEnd x.cfg tape) (small : ∀ r ∈ tape, r.Small)
     (h : RunsTo b mem sponge (K + 1) (BitVec.ofNat 64 rSys) x.cell x.units x.carry ret) :
     ∃ (s' : SbpfWordSem.St) (x' : In) (rest : List CallRecord),
-      SbpfWordSem.exec cfg ro (tapeSys cfg ro isInvocation (servedSys cfg sc ro) tape.head?) (.callSyscall hash) s =
+      SbpfWordSem.exec cfg ro (tapeSys cfg ro isRecorded (servedSys cfg sc ro) tape.head?) (.callSyscall hash) s =
         some (.cont s') ∧
-      tape = (if isInvocation hash then tape.take 1 else []) ++ rest ∧ (isInvocation hash = true → tape ≠ []) ∧
+      tape = (if isRecorded hash then tape.take 1 else []) ++ rest ∧ (isRecorded hash = true → tape ≠ []) ∧
       StAt mem cfg loc x' s' ∧ SysEnv mem cfg sc ro x'.cfg ∧
       ((x.units >>> 32).toNat + 1 < 2 ^ 32 → x'.units >>> 32 = x.units >>> 32 + 1#64) ∧
       (mem (x'.cfg + 2#64)).2 = (mem (x.cfg + 2#64)).2 ∧
       RamAt mem cfg m₀ (mem (x'.cfg + 2#64)).2 x'.opPtr s'.mem ∧ TapeAt mem tapeEnd x'.cfg rest ∧ RunsAt b mem sponge K x' ret := by
-  cases hi : isInvocation hash
+  cases hi : isRecorded hash
   · -- A syscall the machine computes.
     obtain ⟨s', x', g1, g2, g3, g4, g5, g6⟩ := sys_exec hb15 hb16 hb17 hb18 he hs hr himm
-      (by rw [isInvokeN_iff]; exact hi) hd hpc h
+      (by rw [isRecordedN_iff]; exact hi) hd hpc h
     refine ⟨s', x', tape, ?_, by simp, fun h => absurd h (by decide), g2, by rw [g3]; exact he, g4, by rw [g3], by rw [g3]; exact g5,
       by unfold TapeAt; rw [g3]; exact ht, g6⟩
     rw [← g1]
-    show (tapeSys cfg ro isInvocation (servedSys cfg sc ro) tape.head? hash _).map _ = _
+    show (tapeSys cfg ro isRecorded (servedSys cfg sc ro) tape.head? hash _).map _ = _
     unfold tapeSys
     rw [hi]
     rfl
   · have hl := sys_lane hb15 h
-    rw [himm, isInvokeN_iff, hi] at hl
+    rw [himm, isRecordedN_iff, hi] at hl
     obtain ⟨save, y0, y1, y2, y3, y4, sv1, sv2, sv3, hrun⟩ := hl
     rw [himm] at hrun
     have hfin : IsEnd cfg ((mem (sbpfCfgCell + 2#64)).2 + 0x400000000#64) := by
@@ -73,7 +76,7 @@ theorem syscall_exec (hb15 : IsRegion b sysSrc) (hb16 : IsRegion b sysCopySrc) (
       have := he.fits.input
       simp only [BitVec.toNat_ofNat]; omega
     obtain ⟨r, rest, s', x', e, _, g1, g2, g3, g4, g5, g6, g7, g8⟩ := rec_exec hb18 hb19 hb20 hb21 hb22
-      (base := servedSys cfg sc ro) (recorded := isInvocation) he hfin hs hcu hr ⟨sv1, sv2, sv3⟩ hd hpc
+      (base := servedSys cfg sc ro) (recorded := isRecorded) he hfin hs hcu hr ⟨sv1, sv2, sv3⟩ hd hpc
       (by intro e; rw [e] at hi; exact absurd hi (by decide)) hi ht small hrun
     refine ⟨s', x', rest, g1, by rw [e]; rfl, fun _ => by rw [e]; exact List.cons_ne_nil _ _, g2, g3, g5, by rw [g4], by rw [g4]; exact g6, g7, g8⟩
 

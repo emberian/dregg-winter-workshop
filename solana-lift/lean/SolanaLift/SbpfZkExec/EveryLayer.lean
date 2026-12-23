@@ -11,7 +11,8 @@ the programs a transaction loaded. `elsewhere env …` is `env` with all of thos
 
 `same_on_every_layer`: if one run is a proved statement of the book, and the program invoked nothing, then the runtime's outcome on the
 other layer is equal: the accounts, the units, the result. The program cannot have asked for the clock, because the book serves no syscall
-that gives it (`servedSys`), so a program that needs one has no proved run, and cannot be run on an instance at all. Where a program
+that gives it (`servedSys`) and no record answers for one (`PanZk.Zkvm.SbpfSysvarRecord.AnswersRent`), so a program that needs it has no proved run, and cannot be run on an
+instance at all. The rent it may ask for: then its run is the same where the rent is the same, by `runRec_answers`, which is about the word machine. Where a program
 invokes another, the outcome is that of the callees, each of which is again such a run.
 -/
 
@@ -82,7 +83,7 @@ theorem same_on_every_layer {env : ExecEnv} {free : Nat} {elf : ByteArray} {rc :
   have rc' : StatesRun env' free (rc : RuntimeCertificate env'.features elf) t instr cu sr st budget [] (entryCtx env' t instr sr) :=
     { serialized := r.serialized, input := r.input, regions := r.regions, small := r.small, noVas := r.noVas, cu_lt := r.cu_lt
       heap := r.heap, heapMax := r.heapMax, units := r.units, covers := r.covers, between := r.between, cfgRel := r.cfgRel
-      prog := r.prog, height := r.height, records := r.records
+      prog := r.prog, height := r.height, records := r.records, invokes := r.invokes
       entry := ⟨sc, c, j, L, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, rfl⟩
       callees := fun _ h => (nomatch h) }
   have here : last = entryCtx env t instr sr := (Option.some.inj h13).symm

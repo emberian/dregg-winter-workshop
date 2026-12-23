@@ -14,11 +14,18 @@
 //! 3. [`SEAL`]: the bridge has the account, takes its lamports into the vault and puts the crossing in the vault's queue as a deposit of
 //!    kind [`crate::ledger_run::ACCOUNT`] whose data is the account's digest.
 //!
+//! **An address where nothing is** goes down too, so that a program can make its account there (Lean `one_ledger`): the content that crosses is the
+//! System program's empty account. That is one instruction, [`TAKE`] without a bump, signed by the address itself: a program signs for an address it
+//! derives, a holder for a key. It needs one lamport, as every entry of the queue does. Below, the System program makes an account there for whoever
+//! has the address's signature, as on Solana, and nowhere else but at an address that came down.
+//!
 //! **Coming home.** [`LAND`] is anybody's call, with an exit of a settled batch that is the account's digest and the bytes it is of; or, for an account that
 //! found its place below taken, with the exit that gives back the deposit of its number, whose bytes the shell has. The shell has the bytes then and the
 //! account its lamports. Then the program takes the account back with [`BACK`], signed as before, and
 //! copies the bytes out of the shell; a second [`BACK`] closes the shell. The runtime lets a program give away only an account that is empty,
 //! so this step too is the owner's.
+//! An account comes home as what it became, with the owner it has then. One that its program closed is an empty address, and one [`BACK`], which is anybody's, gives
+//! that to the System program. An account that left as nothing, or as another program's, is given only to a program whose accounts cross.
 //!
 //! **The end.** When the vault is frozen, [`ESCAPE`] lands an account out of the last settled state, by its path there, and [`RECLAIM`] one whose
 //! departure no batch took in. Both are anybody's.
@@ -26,7 +33,7 @@
 //! **Which programs.** Those the vault's ledger runs, whose code on Solana is the code the ledger has and can never change ([`MOVER`]). A
 //! program that was another below, or became another above, would find in its accounts what it never wrote.
 
-use crate::claim_run::{BRIDGE, Key, Reader, Refused, bytes, dg};
+use crate::claim_run::{BRIDGE, Key, Reader, Refused, TOKEN, TOKEN_2022, bytes, dg};
 use crate::ledger_run::{Dg, LIMIT, ZERO, chain_from, wide};
 use crate::wind_out;
 use dsig_field::keccak::Sponge;
@@ -94,6 +101,79 @@ pub const TAKE_UNITS: u64 = 1_500;
 pub const BELOW: Key = *b"SolanaSquared account gone below";
 pub const AWAY_LEN: usize = 96;
 
+/// Whether an account of an instance may be given to `owner`. What [`BELOW`] has is a shell, and a token account's tokens would not be in the ledger's
+/// record of an account that came down.
+pub fn may_own(owner: &Key) -> bool {
+    ![BELOW, TOKEN, TOKEN_2022].contains(owner)
+}
+
+/// Whether an account of `owner` with `lamports` is gone when a transaction ends, as on Solana: with none, the address is empty then, whatever data was there. What is
+/// in the bridge's hands stays; and so does a token account that a ledger has without lamports, which Solana never would, for its tokens would go with it.
+pub fn ends(lamports: u64, owner: &Key) -> bool {
+    lamports == 0 && *owner != BRIDGE && may_own(owner)
+}
+
+/// The bump, if an instruction with this data asks a program to send its account away through the hook (`solana_crossing::cross`): `SSQcross`, 0, and that bump.
+/// Its second account is the program's signing address.
+pub fn signing(data: &[u8]) -> Option<u8> {
+    match data.strip_prefix(b"SSQcross")? {
+        &[0, bump] => Some(bump),
+        _ => None,
+    }
+}
+
+/// Lamports a byte by the rent whose first two words are these, for the two thresholds that there have been, 1.0 and 2.0. An account needs that for each byte and 128 more.
+pub fn per_byte(rent: [u64; 2]) -> Option<u64> {
+    match rent[1] {
+        0x3FF0_0000_0000_0000 => Some(rent[0]),
+        0x4000_0000_0000_0000 => rent[0].checked_mul(2),
+        _ => None,
+    }
+}
+
+/// Whose an account is and how many bytes it has, whether it is in the bridge's hands or not; `None` of an address where nothing is, and of a shell.
+pub fn content(owner: &Key, data: &[u8]) -> Option<u64> {
+    let (owner, len) = if *owner == BRIDGE && data.len() >= SEALED { (&data[32..SEALED], data.len() - SEALED) } else { (&owner[..], data.len()) };
+    (*owner != BELOW && (*owner != [0; 32] || len != 0)).then_some(len as u64)
+}
+
+/// Whether a transaction may leave an account that came down with `lamports`: enough by the instance's rent, `per_byte`, or no fewer than it had, `was`, with as many bytes. On Solana the
+/// runtime asks for that too. So what comes home is exempt from rent there: it was when it left ([`SEAL`]), or has what the instance's rent asks for, and Solana's was no higher
+/// when its program's accounts began to cross ([`MOVER`]) and has only been lowered since.
+pub fn kept(per_byte: u64, owner: &Key, data: &[u8], lamports: u64, was: (Option<u64>, u64)) -> bool {
+    let Some(len) = content(owner, data) else { return true };
+    ends(lamports, owner) || lamports as u128 >= (128 + len as u128) * per_byte as u128 || (was.0 == Some(len) && lamports >= was.1)
+}
+
+/// An instruction of the System program that an instance has (Lean `Svm.System.Instruction`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum System<'a> {
+    /// Its accounts are who pays and the address, which has to be without lamports. The other kind, `funded`, takes one that has some: it names the address first, and who
+    /// pays only when `lamports` is not zero.
+    Create { lamports: u64, space: u64, owner: &'a Key, funded: bool },
+    Assign(&'a Key),
+    Transfer(u64),
+    Allocate(u64),
+}
+
+/// What the System program charges.
+pub const SYSTEM_UNITS: u64 = 150;
+
+impl<'a> System<'a> {
+    /// Bytes after an instruction are not read, as on Solana.
+    pub fn read(data: &'a [u8]) -> Option<Self> {
+        let word = |at: usize| data.get(at..at + 8).map(|b| u64::from_le_bytes(b.try_into().expect("8 bytes")));
+        let key = |at: usize| -> Option<&'a Key> { data.get(at..at + 32)?.try_into().ok() };
+        Some(match data.get(..4)? {
+            [n @ (0 | 13), 0, 0, 0] => System::Create { lamports: word(4)?, space: word(12)?, owner: key(20)?, funded: *n == 13 },
+            [1, 0, 0, 0] => System::Assign(key(4)?),
+            [2, 0, 0, 0] => System::Transfer(word(4)?),
+            [8, 0, 0, 0] => System::Allocate(word(4)?),
+            _ => return None,
+        })
+    }
+}
+
 /// Instances below the vault's own that an account is followed into in one transaction, which has units for five openings; and what was paid out of one of them since the freeze, at
 /// `[PORT_SEED, vault, its name]` ([`Found`]).
 pub const MAX_BELOW: usize = 2;
@@ -113,10 +193,10 @@ pub struct Found {
     pub depth: usize,
 }
 
-/// Find the account `key` of the program `own` that came down under `mark`, in the state `state` of the vault `vault`. Data: how many instances
-/// further down it is; [`wind_out::account`]'s of its record; then for each of those instances its address and the digest the account left with,
+/// Find the account `key` that came down under `mark`, in the state `state` of the vault `vault`. Data: how many instances
+/// further down it is; [`wind_out::account`]'s of its record; then for each of those instances its address, whose the account was when it left and the digest it left with,
 /// `account`'s of the instance's record in the same state, how many entries it had taken in, and `account`'s of the record in its own state.
-pub fn find(vault: &Key, state: &[u8], inbox: u64, key: &Key, own: &Key, mark: u64, r: &mut Reader<'_>) -> Result<Found, Refused> {
+pub fn find(vault: &Key, state: &[u8], inbox: u64, key: &Key, mark: u64, r: &mut Reader<'_>) -> Result<Found, Refused> {
     let depth = r.u8()? as usize;
     if depth > MAX_BELOW {
         return Err(Refused::Account);
@@ -131,9 +211,9 @@ pub fn find(vault: &Key, state: &[u8], inbox: u64, key: &Key, own: &Key, mark: u
     let (mut at, mut inbox, mut name) = ([0; 50], inbox, dg(vault));
     at.copy_from_slice(state);
     for i in 0..depth {
-        let gone = r.take(64)?;
+        let gone = r.take(AWAY_LEN)?;
         let child: &Key = gone[..32].try_into().expect("32 bytes");
-        if x != parts(mark, &BELOW, &[child, own, &gone[32..]]) {
+        if x != parts(mark, &BELOW, &[gone]) {
             return Err(Refused::Account);
         }
         let [c, _, m, _, commitment, port] = wind_out::account(&at, inbox, r)?;

@@ -1,11 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! A counter. Its account is 40 bytes: who may count, and the count. It lives on Solana or on an instance, and this code does not ask
-//! where it runs.
+//! A counter. Its account is 40 bytes: who may count, and the count. It lives on Solana or on an instance, and is made and closed on either: this code does not
+//! ask where it runs.
 #![cfg_attr(target_os = "solana", no_std)]
 
 #[cfg(target_os = "solana")]
 mod program {
-    use pinocchio::{AccountView, Address, ProgramResult, error::ProgramError};
+    use pinocchio::{
+        AccountView, Address, ProgramResult,
+        cpi::{Seed, Signer},
+        error::ProgramError,
+        sysvars::{Sysvar, rent::Rent},
+    };
+    use pinocchio_system::instructions::{Allocate, Assign, CreateAccount, CreateAccountAllowPrefund, Transfer};
 
     pinocchio::nostd_panic_handler!();
     pinocchio::no_allocator!();
@@ -19,15 +25,77 @@ mod program {
         by.is_signer() && counter.try_borrow().is_ok_and(|c| c.len() == LEN && &c[..32] == by.address().as_ref())
     }
 
-    /// Instructions: the crossing's; and one byte, the number to add, or 0 for a new counter. Accounts: counter, holder (signer).
+    /// The counter of a holder is at `[SEED, holder]`.
+    const SEED: &[u8] = b"counter";
+
+    /// Make the holder's counter at its address, whose bump is `bump`, as programs do: in one instruction, or, `apart`, by the older ones.
+    fn make(id: &Address, counter: &mut AccountView, holder: &AccountView, apart: bool, bump: u8) -> ProgramResult {
+        let bump = [bump];
+        let seeds = [Seed::from(SEED), Seed::from(holder.address().as_ref()), Seed::from(&bump)];
+        let by = [Signer::from(&seeds)];
+        if !apart {
+            CreateAccountAllowPrefund::with_minimum_balance(holder, counter, LEN as u64, id, None)?.invoke_signed(&by)?;
+        } else {
+            let rent = Rent::get()?.try_minimum_balance(LEN)?;
+            if counter.lamports() == 0 {
+                CreateAccount { from: holder, to: counter, lamports: rent, space: LEN as u64, owner: id }.invoke_signed(&by)?;
+            } else {
+                Transfer { from: holder, to: counter, lamports: rent.saturating_sub(counter.lamports()) }.invoke()?;
+                Allocate { account: counter, space: LEN as u64 }.invoke_signed(&by)?;
+                Assign { account: counter, owner: id }.invoke_signed(&by)?;
+            }
+        }
+        counter.try_borrow_mut()?[..32].copy_from_slice(holder.address().as_ref());
+        Ok(())
+    }
+
+    /// Pay `lamports` of the holder's to whom the third account names.
+    fn tip(holder: &AccountView, to: &AccountView, lamports: u8) -> ProgramResult {
+        Transfer { from: holder, to, lamports: lamports as u64 }.invoke()
+    }
+
+    /// Instructions: the crossing's; one byte, the number to add, or 0 for a new counter in an account that has the room; two, how to [`make`] one and its bump; none,
+    /// to close it; 2 and a number, to add it only if there is no account at the third address; and 3 and a number, to [`tip`] as much. Accounts: counter, holder (signer), and to make one the
+    /// System program, or that third one and the System program.
     fn process(id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
+        if let Some(address) = solana_crossing::empty(accounts, data, &BRIDGE) {
+            // Whoever can make a counter there may send its address.
+            let address = address?;
+            let (&[bump], [holder, ..]) = (address.data, address.rest()) else { return Err(ProgramError::InvalidInstructionData) };
+            if !holder.is_signer() {
+                return Err(ProgramError::MissingRequiredSignature);
+            }
+            let holder = *holder.address().as_array();
+            return address.send(&[SEED, &holder, &[bump]]);
+        }
         if let Some(done) = solana_crossing::cross(id, accounts, data, &BRIDGE, |counter, rest| rest.first().is_some_and(|by| is_holder(counter, by))) {
             return done;
         }
-        let ([counter, holder], &[add]) = (accounts, data) else { return Err(ProgramError::InvalidInstructionData) };
+        let [counter, holder, rest @ ..] = accounts else { return Err(ProgramError::NotEnoughAccountKeys) };
+        if let &[how @ 0..=1, bump] = data {
+            return make(id, counter, holder, how == 1, bump);
+        }
         if !counter.owned_by(id) {
             return Err(ProgramError::IllegalOwner);
         }
+        if data.is_empty() {
+            if !is_holder(counter, holder) {
+                return Err(ProgramError::MissingRequiredSignature);
+            }
+            holder.set_lamports(holder.lamports().checked_add(counter.lamports()).ok_or(ProgramError::ArithmeticOverflow)?);
+            return counter.close();
+        }
+        let add = match (data, &*rest) {
+            (&[2, add], [stop, ..]) => {
+                if !stop.owned_by(&pinocchio_system::ID) || stop.data_len() != 0 {
+                    return Err(ProgramError::AccountAlreadyInitialized);
+                }
+                add
+            }
+            (&[3, lamports], [to, ..]) => return if is_holder(counter, holder) { tip(holder, to, lamports) } else { Err(ProgramError::MissingRequiredSignature) },
+            (&[add], _) => add,
+            _ => return Err(ProgramError::InvalidInstructionData),
+        };
         if add == 0 {
             let mut c = counter.try_borrow_mut()?;
             if !holder.is_signer() || c.len() != LEN || c.iter().any(|b| *b != 0) {

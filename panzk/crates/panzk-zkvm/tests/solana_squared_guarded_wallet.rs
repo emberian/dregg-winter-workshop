@@ -103,7 +103,7 @@ fn guardians_replace_lost_devices_in_a_batch() {
         id: solana_key(&[0x11; 32]),
         assets: Default::default(),
         bridged: Default::default(),
-        programs: Programs { deployed: Vec::new(), token: TOKEN, reserved: Reserved::runtime() },
+        programs: Programs { deployed: Vec::new(), token: TOKEN, reserved: Reserved::runtime(), rent: panzk_zkvm::sbpf_zk_exec::cpi::RENT },
         profile: BinZkProfile::Everyday80,
     });
     let guardians: Vec<Guardian> = [3, 5, 9].map(Guardian::new).into();

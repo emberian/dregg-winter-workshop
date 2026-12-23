@@ -23,13 +23,15 @@
 //!   instruction, instruction by instruction. The rules are those of `sbpf_zk_exec` and of the runtime's
 //!   (de)serialization, which the off-chain prover has.
 //!
-//! What is not known here is refused: another key's leg, a program that invokes another than the ledger's bridge ([`give`]), a syscall the
+//! A program may invoke the System program and the ledger's bridge, which are rules here as they are off chain, and ask what rent is.
+//!
+//! What is not known here is refused: another key's leg, a program that invokes another, a syscall the
 //! execution book does not have. Then the batch does not settle; it is never settled on somebody's word.
 
 use dsig_field::keccak::{Sponge, digest50_framed};
 
 use crate::bridge_vault::{Call as Asked, call_digest};
-use crate::crossing;
+use crate::crossing::{self, System};
 use crate::ledger_run::{ACCOUNT, CALL, Crossing, Dg, LIMIT, ZERO, chain_from, compress, owe, wide};
 use crate::semvm::machine;
 use crate::vault_floor::{self, CHECKER, Checker, Circuit, Terms};
@@ -64,12 +66,20 @@ const MAX_DATA: usize = 10 << 20;
 const MAX_TRACE: u64 = 64;
 
 const SYSTEM: Key = [0; 32];
+/// `SysvarRent111111111111111111111111111111111`, and what an instance's programs find there unless its configuration says otherwise: what Solana has had
+/// since it lowered rent to 2,575 lamports a byte, in bincode: that, the threshold 1.0, and 50 percent burnt. Where Solana's is another, the bridge takes no
+/// program of the ledger for one whose accounts cross ([`crate::crossing::MOVER`]).
+pub const RENT_ID: Key = [
+    6, 167, 213, 23, 25, 44, 92, 81, 33, 140, 201, 76, 61, 74, 241, 127, 88, 218, 238, 8, 155, 161, 253, 68, 227, 219, 217, 138, 0, 0, 0, 0,
+];
+pub type Rent = [u8; 17];
+pub const RENT: Rent = [0x0F, 0x0A, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xF0, 0x3F, 50];
 pub const BRIDGE: Key = *b"SolanaSquared bridge program v1.";
-const TOKEN: Key = [
+pub const TOKEN: Key = [
     6, 221, 246, 225, 215, 101, 161, 147, 217, 203, 225, 70, 206, 235, 121, 172, 28, 180, 133, 237, 95, 91, 55, 145, 58, 140,
     245, 133, 126, 255, 0, 169,
 ];
-const TOKEN_2022: Key = [
+pub const TOKEN_2022: Key = [
     6, 221, 246, 225, 238, 117, 143, 222, 24, 66, 93, 188, 228, 108, 205, 218, 182, 26, 252, 77, 131, 185, 13, 39, 254, 189,
     249, 40, 216, 161, 139, 252,
 ];
@@ -172,6 +182,10 @@ struct Image {
     mark: u64,
     /// How many bytes it had when the running instruction began.
     laid: u64,
+    /// What it had when the transaction began ([`crossing::content`]): one more than its bytes, or zero for none; and its lamports.
+    was: [u64; 2],
+    /// Whether the running program is told only that the bridge has it ([`Tx::enter`]), and its lamports meanwhile.
+    aside: [u64; 2],
     /// The digest of its record before, zero where nothing was; and after.
     old: Dg,
     new: Dg,
@@ -196,6 +210,8 @@ pub struct Head {
     terms: Terms,
     /// Whether the ledger runs Solana transactions, and its programs.
     solana: u64,
+    /// The rent its programs are told, and zeros after it.
+    rent: [u64; 3],
     programs: u64,
     program: [Dg; MAX_PROGRAMS],
     sealed: [Dg; MAX_PROGRAMS],
@@ -461,7 +477,7 @@ fn bytes50(w: &[u64; 7]) -> D50 {
 
 /// Begin the claims of the ledger of `vault`: whose they are is computed from its configuration, and a vault compares it with the
 /// instance in its proof. Data: stack and heap to keep (`u32` each), the step book's digest, and for a ledger that runs Solana
-/// transactions a 1, its assets, its bridged assets (each with a `u32` length), the token program and the profile's id, as
+/// transactions a 1, its assets, its bridged assets (each with a `u32` length), the token program, the profile's id and the rent, as
 /// `evidence::Chain::digest` has them; its programs are the `records` that `record_at` gives, in order ([`Record::hashed`]). Otherwise
 /// a 0. Then for a ledger with treasuries a 1 and its [`Checker`], or a 0.
 pub fn open(h: &mut Head, m: &[u8], payer: &Key, vault: &Key, data: &[u8], records: usize, record_at: impl Fn(usize) -> Option<(Dg, Dg, D50)>) -> Res {
@@ -479,7 +495,7 @@ pub fn open(h: &mut Head, m: &[u8], payer: &Key, vault: &Key, data: &[u8], recor
     let book = r.take(BOOK)?;
     let mut id = wide(&dg(vault));
     if r.u8()? == 1 {
-        let (assets, bridged, token, profile) = (r.long()?, r.long()?, r.take(32)?, r.take(1)?);
+        let (assets, bridged, token, profile, rent) = (r.long()?, r.long()?, r.take(32)?, r.take(1)?, r.take(17)?);
         if records > MAX_PROGRAMS {
             return Err(Refused::Chain);
         }
@@ -489,8 +505,9 @@ pub fn open(h: &mut Head, m: &[u8], payer: &Key, vault: &Key, data: &[u8], recor
             (h.program[i], h.sealed[i], d) = record_at(i).ok_or(Refused::Chain)?;
             programs[50 * i..50 * i + 50].copy_from_slice(&d);
         }
-        let chain = digest50_framed(b"solana-squared.chain/v1", &[&id, assets, bridged, &programs[..50 * records], token, profile]);
+        let chain = digest50_framed(b"solana-squared.chain/v1", &[&id, assets, bridged, &programs[..50 * records], token, profile, rent]);
         (h.chain, h.solana, h.programs) = (words50(&chain), 1, records as u64);
+        h.rent = [u64_at(rent, 0), u64_at(rent, 8), rent[16] as u64];
         id = digest50_framed(b"solana-squared.step-solana/v1", &[&id, &chain]);
     } else if records != 0 {
         return Err(Refused::Chain);
@@ -525,6 +542,12 @@ impl Head {
     /// Whether the ledger runs the program at `key`, sealed under `digest`.
     pub fn runs(&self, key: &Dg, digest: &Dg) -> bool {
         (0..self.programs as usize).any(|i| self.program[i] == *key && self.sealed[i] == *digest)
+    }
+
+    /// Whether an account that has what its programs' rent asks for has what `rent` does.
+    pub fn covers(&self, rent: &Rent) -> bool {
+        let here = crossing::per_byte([self.rent[0], self.rent[1]]);
+        crossing::per_byte([u64_at(rent, 0), u64_at(rent, 8)]).is_some_and(|n| here.is_some_and(|here| n <= here))
     }
 
     /// Whether the numeral `n` is made ([`numeral`]).
@@ -862,7 +885,8 @@ fn instruction(b: &[u8], at: usize) -> Res<(Ix<'_>, usize)> {
 }
 
 /// Lamports an instruction of the System program or the bridge moves: from its first account, to its second or, as an exit, above.
-/// The exit is as [`Crossing`] has it, but for the data of a call or an account, which [`exit_at`] finds.
+/// The exit is as [`Crossing`] has it, but for the data of a call or an account, which [`exit_at`] finds. Those that make an account or take an empty address are
+/// [`rule`]'s.
 fn moved(program: &Key, ix: &Ix<'_>) -> Res<Option<(u64, Option<Dg>)>> {
     Ok(match ix.data {
         [2, 0, 0, 0, n @ ..] if *program == SYSTEM && n.len() == 8 => Some((u64_at(n, 0), None)),
@@ -873,13 +897,27 @@ fn moved(program: &Key, ix: &Ix<'_>) -> Res<Option<(u64, Option<Dg>)>> {
         }
         // An account that its program gave to the bridge: its lamports and digest.
         [4, n @ ..] if *program == BRIDGE && n.len() == 40 => Some((u64_at(n, 0), Some(dg(&n[8..])))),
+        [crossing::TAKE] if *program == BRIDGE => None,
         _ if *program == BRIDGE => return Err(Refused::Message),
         _ => None,
     })
 }
 
-/// The address of a program for one seed and a bump, if it is one: Solana's `create_program_address`.
-pub type Derive = fn(&[u8], u8, &Key) -> Option<Key>;
+/// The address of a program for some seeds, if it is one: Solana's `create_program_address`.
+pub type Derive = fn(&[&[u8]], &Key) -> Option<Key>;
+/// Whether an address is a point of the curve of Ed25519, as a wallet's is and no derived one: Solana's `sol_curve_validate_point`.
+pub type OnCurve = fn(&Key) -> bool;
+
+/// An account of an instruction of the System program or the bridge: its place in the message, and what the instruction may do with it.
+#[derive(Clone, Copy)]
+struct Role {
+    index: usize,
+    writable: bool,
+    signer: bool,
+}
+
+/// How many of them there may be.
+const MAX_ROLES: usize = 16;
 
 /// An account of claims with a transaction under way.
 pub struct Tx<'a> {
@@ -887,6 +925,7 @@ pub struct Tx<'a> {
     m: &'a mut [u8],
     left: u64,
     derive: Derive,
+    on_curve: OnCurve,
 }
 
 /// Write into the memory of claims with nothing under way: a message, and at [`data_at`] the accounts as they were.
@@ -990,7 +1029,8 @@ pub fn begin(h: &mut Head, m: &mut [u8], data: &[u8], signed: Option<impl Fn(&Ke
         {
             return Err(Refused::Account);
         }
-        h.image[images] = Image { index: i as u64, lamports, owner, at: at as u64, len, cap, there, mark, laid: 0, old: ZERO, new: ZERO };
+        h.image[images] = Image { index: i as u64, lamports, owner, at: at as u64, len, cap, there, mark, laid: 0, was: [0, lamports], aside: [0; 2], old: ZERO, new: ZERO };
+        h.image[images].was[0] = crossing::content(bytes(&owner), &m[at..at + len as usize]).map_or(0, |n| n + 1);
         at += cap as usize;
         images += 1;
     }
@@ -1044,8 +1084,8 @@ fn leaf(m: &[u8], key: &Dg, i: &Image) -> Res<Dg> {
 }
 
 impl<'a> Tx<'a> {
-    pub fn of(h: &'a mut Head, m: &'a mut [u8], derive: Derive) -> Self {
-        Tx { h, m, left: 0, derive }
+    pub fn of(h: &'a mut Head, m: &'a mut [u8], derive: Derive, on_curve: OnCurve) -> Self {
+        Tx { h, m, left: 0, derive, on_curve }
     }
 
     /// The program the next instruction runs, or the one that is running, as its place among the ledger's: whoever goes on gives it.
@@ -1157,6 +1197,13 @@ impl<'a> Tx<'a> {
             if self.h.call[..self.h.calls as usize].iter().any(|c| c.flow != c.lamports) {
                 return Err(Refused::Amount);
             }
+            for j in 0..self.h.images as usize {
+                self.kept(&self.h.image[j])?;
+                let i = &mut self.h.image[j];
+                if crossing::ends(i.lamports, bytes(&i.owner)) {
+                    (i.owner, i.len) = (ZERO, 0);
+                }
+            }
             (self.h.phase, self.h.at) = (AFTER, 0);
             return Ok(true);
         }
@@ -1199,6 +1246,8 @@ impl<'a> Tx<'a> {
                     i.lamports = i.lamports.checked_add(amount).ok_or(Refused::Amount)?;
                 }
             }
+        } else if *program == SYSTEM || *program == BRIDGE {
+            self.rule()?;
         } else if *program == COMPUTE_BUDGET {
             // Read with the fee.
         } else {
@@ -1215,6 +1264,31 @@ impl<'a> Tx<'a> {
         Ok(true)
     }
 
+    /// An account that came down has what it needs to be home again ([`crossing::kept`]).
+    fn kept(&self, i: &Image) -> Res {
+        let data = &self.m[i.at as usize..(i.at + i.len) as usize];
+        let rent = crossing::per_byte([self.h.rent[0], self.h.rent[1]]).ok_or(Refused::Chain)?;
+        if i.mark == 0 || crossing::kept(rent, bytes(&i.owner), data, i.lamports, (i.was[0].checked_sub(1), i.was[1])) { Ok(()) } else { Err(Refused::Amount) }
+    }
+
+    /// The next instruction, one of the System program or the bridge that [`rule`] has.
+    fn rule(&mut self) -> Res {
+        // SAFETY: the message is the first of the memory, and what the rule changes is after it.
+        let b = unsafe { core::slice::from_raw_parts(self.m.as_ptr(), self.h.message as usize) };
+        let msg = Message::read(b)?;
+        let (ix, _) = instruction(b, self.h.next as usize)?;
+        let mut roles = [Role { index: 0, writable: false, signer: false }; MAX_ROLES];
+        let roles = roles.get_mut(..ix.accounts.len()).ok_or(Refused::Message)?;
+        for (r, &a) in roles.iter_mut().zip(ix.accounts) {
+            *r = Role { index: a as usize, writable: msg.writable(a as usize), signer: (a as usize) < msg.signers };
+        }
+        self.h.trace += 1;
+        if self.h.trace > MAX_TRACE {
+            return Err(Refused::Message);
+        }
+        rule(self.h, self.m.as_mut_ptr(), msg.keys, msg.key(ix.program)?, roles, ix.data, self.derive).map(|_| ())
+    }
+
     /// The account at place `index`, which its program gave to the bridge to go home, leaves with its lamports, as `x` says it is
     /// ([`crossing::sealed_data`]). Anybody may say so: nothing can change it any more. Its place is free after.
     fn release(&mut self, index: usize, amount: u64, x: Dg) -> Res {
@@ -1225,6 +1299,7 @@ impl<'a> Tx<'a> {
         if i.mark == 0 || *bytes(&i.owner) != BRIDGE || *to != BRIDGE || crossing::marked(i.mark - 1, owner, data) != x || i.lamports != amount {
             return Err(Refused::Rule);
         }
+        self.kept(&i)?;
         let i = self.image(index).ok_or(Refused::Account)?;
         (i.lamports, i.owner, i.len, i.mark) = (0, ZERO, 0, 0);
         Ok(())
@@ -1276,6 +1351,10 @@ impl<'a> Tx<'a> {
     // --- Bytecode ---
 
     /// Lay out the input of the next instruction as the loader does (`cpi::serialize`), and start.
+    ///
+    /// A program is not told that nothing is at a derived address unless the address came down (Lean `AccountHomes.Step.run`, `there`): the account may be above. So such an
+    /// instruction is refused. One such address the crossing's own instruction has to name, the running program's signing address: the program is told that the bridge has it, which
+    /// says nothing of what is there.
     fn enter(&mut self, p: &Prog) -> Res<bool> {
         self.h.trace += 1;
         if self.h.trace > MAX_TRACE {
@@ -1310,10 +1389,18 @@ impl<'a> Tx<'a> {
             let i = a as usize;
             let key = msg.key(i)?;
             let flags = |executable: bool| [0xFF, u8::from(i < msg.signers), u8::from(msg.writable(i)), u8::from(executable), 0, 0, 0, 0];
-            let image = self.h.image[..self.h.images as usize].iter_mut().find(|x| x.index == i as u64).map(|x| {
+            let mut image = self.h.image[..self.h.images as usize].iter_mut().find(|x| x.index == i as u64);
+            if let Some(x) = &mut image {
                 x.laid = x.len;
-                &*x
-            });
+                if x.mark == 0 && x.owner == ZERO && x.len == 0 && !(self.on_curve)(key) {
+                    let signs = |bump| (self.derive)(&[crossing::SIGNER_SEED, &[bump]], bytes(&p.key)) == Some(*key);
+                    if n != 1 || msg.writable(i) || !crossing::signing(ix.data).is_some_and(signs) {
+                        return Err(Refused::Rule);
+                    }
+                    (x.aside, x.lamports, x.owner) = ([1, x.lamports], 0, dg(&BRIDGE));
+                }
+            }
+            let image = image.map(|x| &*x);
             let (executable, owner, lamports, held) = match image {
                 Some(x) => (false, *bytes(&x.owner), x.lamports, data(x)),
                 // A program, as the off-chain walk has it.
@@ -1387,33 +1474,14 @@ impl<'a> Tx<'a> {
                 at = from + GROWTH + 8;
                 continue;
             };
-            let was = i.len as usize;
             at = from + (i.laid as usize).next_multiple_of(8) + GROWTH + 8;
-            let (owned, may) = (i.owner == program, msg.writable(a as usize));
-            if lamports != i.lamports && (!may || (!owned && lamports < i.lamports)) {
+            if len > MAX_DATA || len > i.laid as usize + GROWTH {
                 return Err(Refused::Rule);
             }
-            i.lamports = lamports;
-            if len > MAX_DATA || len > was + GROWTH {
-                return Err(Refused::Rule);
-            }
-            let new = &back[from..from + len];
-            let old = &mut rest[i.at as usize - MESSAGE..];
-            if may && owned {
-                if len as u64 > i.cap {
-                    return Err(Refused::Memory);
-                }
-                old[..len].copy_from_slice(new);
-                i.len = len as u64;
-            } else if len != was || old[..was] != *new {
-                return Err(Refused::Rule);
-            }
-            if owner != i.owner {
-                // Here a program has the accounts that came down to it and no others (Lean `AccountHomes.Comes`), so none is given to one.
-                if !may || !owned || new.iter().any(|b| *b != 0) || (owner != ZERO && *bytes(&owner) != BRIDGE) {
-                    return Err(Refused::Rule);
-                }
-                i.owner = owner;
+            let held = &mut rest[i.at as usize - MESSAGE..][..i.cap as usize];
+            put(i, held, &program, msg.writable(a as usize), lamports, &back[from..from + len], owner)?;
+            if i.aside[0] == 1 {
+                (i.lamports, i.owner, i.aside) = (i.aside[1], ZERO, [0; 2]);
             }
         }
         if [sum as u64, (sum >> 64) as u64] != self.h.start {
@@ -1517,7 +1585,10 @@ impl<'a> Tx<'a> {
                             break;
                         }
                         left -= price;
-                        r[0] = if imm == sys::INVOKE_SIGNED_C { give(h, base, &mem, &r, &mut spent, self.derive)? } else { syscall(&mem, imm, &r, &mut spent)? };
+                        r[0] = match imm {
+                            sys::INVOKE_SIGNED_C | sys::INVOKE_SIGNED_RUST => invoke(h, base, &mem, imm, &r, &mut spent, self.derive)?,
+                            _ => syscall(&mem, imm, &r, &mut spent, &h.rent)?,
+                        };
                         pc += 1;
                     }
                     _ => {
@@ -1781,11 +1852,121 @@ impl Memory<'_> {
     }
 }
 
-/// The running program gives an account of its own to the bridge ([`crossing::TAKE`]), the one invocation there is here: `sol_invoke_signed_c` of the
-/// bridge of the ledger. What the runtime would refuse is refused, and so is a call before which the program changed anything but the data
-/// of that account: `sbpf_zk_exec::cpi` takes more of them, and none that this takes does it take otherwise.
+/// The running program, `program`, leaves an account so, whose data is in `held`: with what the runtime lets it change (`cpi::Txn`). It may write an account that the
+/// message does, `may`; lamports out of its own alone, and its own data and owner. An account is given to a program only at an address that came down (Lean
+/// `AccountHomes.Homed`).
+fn put(i: &mut Image, held: &mut [u8], program: &Dg, may: bool, lamports: u64, new: &[u8], owner: Dg) -> Res {
+    let owned = i.owner == *program;
+    if lamports != i.lamports && (!may || (!owned && lamports < i.lamports)) {
+        return Err(Refused::Rule);
+    }
+    i.lamports = lamports;
+    if may && owned {
+        held.get_mut(..new.len()).ok_or(Refused::Memory)?.copy_from_slice(new);
+        i.len = new.len() as u64;
+    } else if held[..i.len as usize] != *new {
+        return Err(Refused::Rule);
+    }
+    if owner != i.owner {
+        let to = bytes(&owner);
+        if !may || !owned || new.iter().any(|b| *b != 0) || !(*to == SYSTEM || *to == BRIDGE || (i.mark != 0 && crossing::may_own(to))) {
+            return Err(Refused::Rule);
+        }
+        i.owner = owner;
+    }
+    Ok(())
+}
+
+/// Carry out an instruction of the System program or the bridge, whose accounts are `roles`: `cpi::system` and `cpi::bridge_take`. The accounts' data are in the memory
+/// at `base`. What it charges.
+fn rule(h: &mut Head, base: *mut u8, keys: &[Key], program: &Key, roles: &[Role], data: &[u8], derive: Derive) -> Res<u64> {
+    let images = &mut h.image[..h.images as usize];
+    // The rule's first accounts, and where their images are.
+    let mut named = [Err(Refused::Rule); 2];
+    for (n, r) in named.iter_mut().zip(roles) {
+        *n = images.iter().position(|i| i.index == r.index as u64).map(|i| (*r, i)).ok_or(Refused::Account);
+    }
+    let [first, second] = named;
+    // SAFETY: the accounts' data are in the memory where their images say, each in its own place.
+    let held = |i: &Image| unsafe { core::slice::from_raw_parts_mut(base.add(i.at as usize), i.cap as usize) };
+    if *program == BRIDGE {
+        let ((r, at), by) = (first?, *roles.get(1).ok_or(Refused::Rule)?);
+        let to = keys[roles.get(4).ok_or(Refused::Rule)?.index];
+        let i = &mut images[at];
+        let len = i.len as usize;
+        // Whoever has the address of an empty one signs with it, and a program for its account with its own.
+        let own = match data {
+            [crossing::TAKE] => i.owner == ZERO && len == 0 && by.index == r.index,
+            &[crossing::TAKE, bump] => derive(&[crossing::SIGNER_SEED, &[bump]], bytes(&i.owner)) == Some(keys[by.index]),
+            _ => return Err(Refused::Syscall),
+        };
+        if !own || !by.signer || !r.writable || i.mark == 0 || len > crossing::MAX_DATA {
+            return Err(Refused::Rule);
+        }
+        let long = len + crossing::SEALED;
+        let held = held(i).get_mut(..long).ok_or(Refused::Memory)?;
+        held.copy_within(..len, crossing::SEALED);
+        held[..32].copy_from_slice(&to);
+        held[32..64].copy_from_slice(bytes(&i.owner));
+        (i.owner, i.len) = (dg(&BRIDGE), long as u64);
+        return Ok(crossing::TAKE_UNITS);
+    }
+    // An address that is made something signs, is empty and came down.
+    let allocate = |(r, at): (Role, usize), images: &mut [Image], space: u64| {
+        let i = &mut images[at];
+        if !r.signer || !r.writable || i.owner != ZERO || i.len != 0 || i.mark == 0 || space > MAX_DATA as u64 {
+            return Err(Refused::Rule);
+        }
+        held(i).get_mut(..space as usize).ok_or(Refused::Memory)?.fill(0);
+        i.len = space;
+        Ok(())
+    };
+    let assign = |(r, at): (Role, usize), images: &mut [Image], owner: &Key| {
+        let i = &mut images[at];
+        if *bytes(&i.owner) == *owner {
+            return Ok(());
+        }
+        if !r.signer || !r.writable || i.owner != ZERO || i.mark == 0 || *owner == BRIDGE || !crossing::may_own(owner) {
+            return Err(Refused::Rule);
+        }
+        i.owner = dg(owner);
+        Ok(())
+    };
+    let transfer = |(r, from): (Role, usize), (t, to): (Role, usize), images: &mut [Image], n: u64| {
+        let i = &mut images[from];
+        if !r.signer || !r.writable || !t.writable || from == to || i.owner != ZERO || i.len != 0 {
+            return Err(Refused::Rule);
+        }
+        i.lamports = i.lamports.checked_sub(n).ok_or(Refused::Amount)?;
+        images[to].lamports = images[to].lamports.checked_add(n).ok_or(Refused::Amount)?;
+        Ok(())
+    };
+    match System::read(data).ok_or(Refused::Syscall)? {
+        System::Create { lamports, space, owner, funded } => {
+            let (to, from) = if funded { (first?, if lamports == 0 { None } else { Some(second?) }) } else { (second?, Some(first?)) };
+            if !funded && images[to.1].lamports != 0 {
+                return Err(Refused::Rule);
+            }
+            allocate(to, images, space)?;
+            assign(to, images, owner)?;
+            if let Some(from) = from {
+                transfer(from, to, images, lamports)?;
+            }
+        }
+        System::Assign(owner) => assign(first?, images, owner)?,
+        System::Transfer(n) => transfer(first?, second?, images, n)?,
+        System::Allocate(space) => allocate(first?, images, space)?,
+    }
+    Ok(crossing::SYSTEM_UNITS)
+}
+
+/// Signers a program may add in one invocation here.
+const MAX_SIGNERS: usize = 4;
+
+/// The running program invokes the System program or the ledger's bridge ([`rule`]), by either of the runtime's two calls (`cpi::invoke`): what it changed so far is the
+/// accounts', the instruction is carried out on them, and the program finds in its input what they are then.
 #[inline(never)]
-fn give(h: &mut Head, base: *mut u8, m: &Memory<'_>, r: &[u64; 11], spent: &mut u64, derive: Derive) -> Res<u64> {
+fn invoke(h: &mut Head, base: *mut u8, m: &Memory<'_>, number: u32, r: &[u64; 11], spent: &mut u64, derive: Derive) -> Res<u64> {
     // SAFETY: the message is the first of the memory, and no region of the run is over it.
     let b = unsafe { core::slice::from_raw_parts(base, h.message as usize) };
     let msg = Message::read(b)?;
@@ -1795,88 +1976,130 @@ fn give(h: &mut Head, base: *mut u8, m: &Memory<'_>, r: &[u64; 11], spent: &mut 
     let key = |at: u64| m.slice(at, 32).map(|k| <&Key>::try_from(k).expect("32 bytes"));
     let place_of = |k: &Key| ix.accounts.iter().find(|a| msg.keys[**a as usize] == *k).map(|a| *a as usize).ok_or(Refused::Rule);
     let [instr, infos, n_infos, seeds, n_seeds] = [r[1], r[2], r[3], r[4], r[5]];
-    if [instr, infos, seeds].iter().any(|p| p % 8 != 0) || n_infos > 64 || n_seeds != 1 {
+    // What C and what Rust lay out: an instruction, its accounts, and what the program says of its own.
+    let c = number == sys::INVOKE_SIGNED_C;
+    let (to, metas, n_metas, data, n_data) = match c {
+        true => (*key(word(instr)?)?, word(instr + 8)?, word(instr + 16)?, word(instr + 24)?, word(instr + 32)?),
+        false => (*key(instr + 48)?, word(instr)?, word(instr + 16)?, word(instr + 24)?, word(instr + 40)?),
+    };
+    let info_size = if c { 56 } else { 48 };
+    if [instr, infos, seeds, if c { metas } else { 0 }].iter().any(|p| p % 8 != 0)
+        || n_infos > 64
+        || n_seeds > MAX_SIGNERS as u64
+        || n_metas > MAX_ROLES as u64
+        || n_data > GROWTH as u64
+        || infos.saturating_add(n_infos * info_size) >= 4 << 32
+        || (to != SYSTEM && to != BRIDGE)
+    {
         return Err(Refused::Syscall);
     }
-    // The instruction: the bridge, its accounts, and the data.
-    let (metas, n_metas) = (word(instr + 8)?, word(instr + 16)?);
-    let data = m.slice(word(instr + 24)?, word(instr + 32)?.min(3))?;
-    let &[crossing::TAKE, bump] = data else { return Err(Refused::Syscall) };
-    if *key(word(instr)?)? != BRIDGE || metas % 8 != 0 || !(5..=8).contains(&n_metas) {
-        return Err(Refused::Syscall);
+    place_of(&to)?;
+    let mut signs = [SYSTEM; MAX_SIGNERS];
+    for (s, by) in (0..n_seeds).zip(&mut signs) {
+        let (list, n) = (word(seeds + 16 * s)?, word(seeds + 16 * s + 8)?);
+        if n > 16 || list % 8 != 0 {
+            return Err(Refused::Syscall);
+        }
+        let mut parts = [&[][..]; 16];
+        for (i, part) in (0..n).zip(&mut parts) {
+            let (at, len) = (word(list + 16 * i)?, word(list + 16 * i + 8)?);
+            if len > 32 {
+                return Err(Refused::Syscall);
+            }
+            *part = m.slice(at, len)?;
+        }
+        *by = derive(&parts[..n as usize], program).ok_or(Refused::Rule)?;
     }
-    place_of(&BRIDGE)?;
-    // Signed by the program's own address of the one seed.
-    let (list, two) = (word(seeds)?, word(seeds + 8)?);
-    if two != 2 || list % 8 != 0 || m.slice(word(list)?, word(list + 8)?.min(33))? != crossing::SIGNER_SEED || m.slice(word(list + 16)?, word(list + 24)?.min(33))? != [bump] {
-        return Err(Refused::Syscall);
-    }
-    let own = derive(crossing::SIGNER_SEED, bump, program).ok_or(Refused::Rule)?;
-    let mut cost = 946 + crossing::TAKE_UNITS + n_infos * 80 / 250;
-    let mut taken = None;
-    for j in 0..n_metas {
-        let meta = metas + 16 * j;
-        let k = key(word(meta)?)?;
-        let (writable, signer) = match m.slice(meta + 8, 2)? {
-            &[w @ 0..=1, s @ 0..=1] => (w == 1, s == 1),
-            _ => return Err(Refused::Syscall),
-        };
+    let signs = &signs[..n_seeds as usize];
+    // Its accounts, with no more than the program's own rights. An account named twice has the rights of both.
+    let mut roles = [Role { index: 0, writable: false, signer: false }; MAX_ROLES];
+    for (j, role) in (0..n_metas).zip(&mut roles) {
+        let (k, flags) = if c { (key(word(metas + 16 * j)?)?, metas + 16 * j + 8) } else { (key(metas + 34 * j)?, metas + 34 * j + 32) };
+        let &[a @ 0..=1, b @ 0..=1] = m.slice(flags, 2)? else { return Err(Refused::Syscall) };
+        let (writable, signer) = if c { (a == 1, b == 1) } else { (b == 1, a == 1) };
         let index = place_of(k)?;
-        if (writable && !msg.writable(index)) || (signer && index >= msg.signers && *k != own) || (j == 0 && !writable) || (j == 1 && (!signer || *k != own)) {
+        if (writable && !msg.writable(index)) || (signer && index >= msg.signers && !signs.contains(k)) {
             return Err(Refused::Rule);
         }
-        // What the program has in its input of an account that is no program's code.
-        let Some(at) = h.image[..h.images as usize].iter().position(|i| i.index == index as u64) else { continue };
-        let i = h.image[at];
+        *role = Role { index, writable, signer };
+    }
+    let roles = &mut roles[..n_metas as usize];
+    for j in 0..roles.len() {
+        let of = roles[j].index;
+        let any = |f: fn(&Role) -> bool, roles: &[Role]| roles.iter().any(|r| r.index == of && f(r));
+        (roles[j].writable, roles[j].signer) = (any(|r| r.writable, roles), any(|r| r.signer, roles));
+    }
+    let mut cost = 946 + n_data / 250 + n_metas * 34 / 250 + n_infos * 80 / 250;
+    // What the program changed of them, as it finds them in its input: where each is there, where the length it believes in is, and that length.
+    let mut seen = [(0u64, 0u64, 0u64); MAX_ROLES];
+    let place = |h: &Head, index: usize| h.image[..h.images as usize].iter().position(|i| i.index == index as u64);
+    let own = dg(program);
+    for j in 0..roles.len() {
+        let index = roles[j].index;
+        // One that is a program's code has nothing to change.
+        let Some(at) = place(h, index).filter(|_| roles[..j].iter().all(|r| r.index != index)) else { continue };
         let input = input_of(h, &ix, index)?;
-        let info = (0..n_infos).map(|e| infos + 56 * e).find(|e| word(*e).and_then(key).is_ok_and(|x| x == k)).ok_or(Refused::Rule)?;
-        if [word(info)?, word(info + 8)?, word(info + 24)?, word(info + 32)?] != [input + 8, input + 72, input + 88, input + 40] {
-            return Err(Refused::Rule);
-        }
-        let len = word(info + 16)?;
-        cost += len.min(MAX_DATA as u64) / 250;
-        if (dg(m.slice(input + 40, 32)?), word(input + 72)?) != (i.owner, i.lamports) || len > i.laid + GROWTH as u64 {
-            return Err(Refused::Rule);
-        }
-        if j == 0 {
-            if *bytes(&i.owner) != *program || len as usize > crossing::MAX_DATA {
-                return Err(Refused::Rule);
-            }
-            taken = Some((at, input, info, len as usize));
+        let k = &msg.keys[index];
+        let info = (0..n_infos).map(|e| infos + info_size * e).find(|e| word(*e).and_then(key).is_ok_and(|x| x == k)).ok_or(Refused::Rule)?;
+        let (lamports, data, owner, len_at) = if c {
+            (word(info + 8)?, word(info + 24)?, word(info + 32)?, info + 16)
         } else {
-            // SAFETY: the accounts' data are in the memory where their images say.
-            let held = unsafe { core::slice::from_raw_parts(base.add(i.at as usize), i.len as usize) };
-            if len != i.len || m.slice(input + 88, len)? != held {
+            let (a, d) = (word(info + 8)?.wrapping_add(24), word(info + 16)?.wrapping_add(24));
+            if a % 8 != 0 || d % 8 != 0 || a >= 4 << 32 || d >= 4 << 32 {
                 return Err(Refused::Rule);
             }
+            (word(a)?, word(d)?, word(info + 24)?, d + 8)
+        };
+        if [word(info)?, lamports, data, owner] != [input + 8, input + 72, input + 88, input + 40] {
+            return Err(Refused::Rule);
+        }
+        let len = word(len_at)?;
+        m.ram(len_at, 8)?;
+        let i = &mut h.image[at];
+        if len > i.laid + GROWTH as u64 {
+            return Err(Refused::Rule);
+        }
+        cost += len / 250;
+        // SAFETY: the account's data are in the memory where its image says, apart from the input.
+        let held = unsafe { core::slice::from_raw_parts_mut(base.add(i.at as usize), i.cap as usize) };
+        put(i, held, &own, msg.writable(index), word(input + 72)?, m.slice(input + 88, len)?, dg(m.slice(input + 40, 32)?))?;
+        seen[j] = (input, len_at, len);
+    }
+    // All that the running instruction has adds up to what it had.
+    let mut sum = 0u128;
+    for (n, a) in ix.accounts.iter().enumerate() {
+        if !ix.accounts[..n].contains(a) {
+            sum += place(h, *a as usize).map_or(1, |i| h.image[i].lamports as u128);
         }
     }
-    *spent = spent.checked_add(cost).filter(|s| *s <= UNITS).ok_or(Refused::Fault)?;
+    if [sum as u64, (sum >> 64) as u64] != h.start {
+        return Err(Refused::Amount);
+    }
     h.trace += 1;
     if h.trace > MAX_TRACE {
         return Err(Refused::Message);
     }
-    // The account is the bridge's, with where it goes, whose it was and its data; and the program finds it so.
-    let (at, input, info, len) = taken.ok_or(Refused::Rule)?;
-    let to = *key(word(metas + 16 * 4)?)?;
-    let i = &mut h.image[at];
-    let long = len + crossing::SEALED;
-    if long as u64 > i.cap || long as u64 > i.laid + GROWTH as u64 {
-        return Err(Refused::Memory);
-    }
-    // SAFETY: the image has room for `long` bytes, the input too, and the two are apart.
-    unsafe {
-        let (image, seen) = (base.add(i.at as usize), m.ram(input + 88, long as u64)?);
-        core::ptr::copy_nonoverlapping(seen, image.add(crossing::SEALED), len);
-        core::ptr::copy_nonoverlapping(to.as_ptr(), image, 32);
-        core::ptr::copy_nonoverlapping(program.as_ptr(), image.add(32), 32);
-        core::ptr::copy_nonoverlapping(image, seen, long);
-        core::ptr::copy_nonoverlapping(BRIDGE.as_ptr(), m.ram(input + 40, 32)?, 32);
-        for len_at in [input + 80, info + 16] {
-            m.ram(len_at, 8)?.cast::<u64>().write_unaligned(long as u64);
+    cost += rule(h, base, msg.keys, &to, roles, m.slice(data, n_data)?, derive)?;
+    *spent = spent.checked_add(cost).filter(|s| *s <= UNITS).ok_or(Refused::Fault)?;
+    // The program finds what became of those that could change.
+    for (r, (input, len_at, len)) in roles.iter().zip(seen).filter(|(r, s)| r.writable && s.0 != 0) {
+        let i = &h.image[place(h, r.index).ok_or(Refused::Rule)?];
+        if i.len > i.laid + GROWTH as u64 {
+            return Err(Refused::Rule);
+        }
+        // SAFETY: the input has room for that many bytes of the account, and the image is apart from it.
+        unsafe {
+            m.ram(input + 72, 8)?.cast::<u64>().write_unaligned(i.lamports);
+            core::ptr::copy_nonoverlapping(bytes(&i.owner).as_ptr(), m.ram(input + 40, 32)?, 32);
+            if len > i.len {
+                core::ptr::write_bytes(m.ram(input + 88 + i.len, len - i.len)?, 0, (len - i.len) as usize);
+            }
+            for at in [input + 80, len_at] {
+                m.ram(at, 8)?.cast::<u64>().write_unaligned(i.len);
+            }
+            core::ptr::copy_nonoverlapping(base.add(i.at as usize), m.ram(input + 88, i.len)?, i.len as usize);
         }
     }
-    (i.owner, i.len) = (dg(&BRIDGE), long as u64);
     Ok(0)
 }
 
@@ -1907,6 +2130,9 @@ mod sys {
     pub const MEMCMP: u32 = 0x5fdc_de31;
     pub const STACK_HEIGHT: u32 = 0x8553_2d94;
     pub const INVOKE_SIGNED_C: u32 = 0xa22b_9c85;
+    pub const INVOKE_SIGNED_RUST: u32 = 0xd744_9092;
+    pub const GET_RENT: u32 = 0xbf71_88f6;
+    pub const GET_SYSVAR: u32 = 0x13c1_b505;
 }
 
 /// What a syscall costs here.
@@ -1917,12 +2143,12 @@ fn syscall_price(number: u32, r: &[u64; 11]) -> u64 {
         + match number {
             sys::LOG => 20 * n(r[2]),
             sys::MEMCMP => 10 * n(r[3]),
-            sys::INVOKE_SIGNED_C => 60_000,
+            sys::INVOKE_SIGNED_C | sys::INVOKE_SIGNED_RUST => 60_000,
             _ => n(r[3]) / 100,
         }
 }
 
-fn syscall(m: &Memory<'_>, number: u32, r: &[u64; 11], spent: &mut u64) -> Res<u64> {
+fn syscall(m: &Memory<'_>, number: u32, r: &[u64; 11], spent: &mut u64, rent: &[u64; 3]) -> Res<u64> {
     let mut units = |n: u64| {
         *spent = spent.checked_add(n).filter(|s| *s <= UNITS).ok_or(Refused::Fault)?;
         Ok(())
@@ -1966,6 +2192,24 @@ fn syscall(m: &Memory<'_>, number: u32, r: &[u64; 11], spent: &mut u64) -> Res<u
             }
             // SAFETY: mapped for 4 bytes.
             unsafe { m.ram(r[4], 4)?.cast::<i32>().write_unaligned(d) };
+        }
+        // The one sysvar there is (Lean `SbpfSysvarRecord.AnswersRent`): all of it with zeros after, or a part.
+        sys::GET_RENT => {
+            units(124)?;
+            if a % 8 != 0 {
+                return Err(Refused::Fault);
+            }
+            // SAFETY: mapped for 24 bytes.
+            unsafe { m.ram(a, 24)?.cast::<[u64; 3]>().write_unaligned(*rent) };
+        }
+        sys::GET_SYSVAR => {
+            let (from, n) = (n, r[4]);
+            units(100 + bulk(n))?;
+            if *m.slice(a, 32)? != RENT_ID || n == 0 || from.checked_add(n).is_none_or(|end| end > 17) {
+                return Err(Refused::Syscall);
+            }
+            // SAFETY: words are bytes, `n` of them are in the rent from there on, and the target is mapped for as many.
+            unsafe { core::ptr::copy_nonoverlapping(rent.as_ptr().cast::<u8>().add(from as usize), m.ram(b, n)?, n as usize) };
         }
         _ => return Err(Refused::Syscall),
     }

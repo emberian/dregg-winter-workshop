@@ -458,5 +458,5 @@ ssq-node	solana-squared-node	test:chaos_netsim	-	lock_across crash_and_wal prove
 last-proof	path:dsig-v2/crates/dsig-lastproof	test:on_solana	-	a_circuit_of tables_that rows_that rows_not_opened	light	-	--nocapture
 fission-venues	panzk-zkvm	lib	-	solana_squared::fission_clmm:: solana_squared::fission_lob::	light	-	-
 fission-venues	panzk-zkvm	test:solana_squared_venues	-	shielded_notes_trade a_quote_is_of	light	-	-
-ssq-crossing	panzk-zkvm	test:solana_squared_crossing	-	the_deployed it_gives	light	-	--nocapture
+ssq-crossing	panzk-zkvm	test:solana_squared_crossing	-	the_deployed it_gives a_program_makes an_account a_holder_makes the_rent	light	-	--nocapture
 ssq-crossing	dsig-solana-wire	lib	std	crossing::	light	-	-

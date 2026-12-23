@@ -319,7 +319,7 @@ structure Stmt.Sane (st : Stmt) : Prop where
 
 /-- **What a proof of the statement gives.** For every budget that covers the units used, every read-only
 memory with the statement's bytes and every memory that has the touched words' values before the run, the
-word machine runs the program, its invocations answered by the call records in order, to a clean `exit` with
+word machine runs the program, its recorded calls answered by the call records in order, to a clean `exit` with
 the statement's result and units; its memory then has the touched words' values after the run and is
 unchanged everywhere else. -/
 def Stmt.Proves (st : Stmt) : Prop :=
@@ -327,7 +327,7 @@ def Stmt.Proves (st : Stmt) : Prop :=
     sc.stackHeight = st.height → sc.inputHostBase % 4 = 0 → st.RoIs ro →
     (∀ t ∈ st.dict, HasWord st.inputLen m t.addr t.before) → st.Starts m s →
     ∃ (fuel : Nat) (s' : SbpfWordSem.St),
-      runRec (st.cfg budget) st.codeWord ro isInvocation (servedSys (st.cfg budget) sc ro) fuel s st.tape = some s' ∧
+      runRec (st.cfg budget) st.codeWord ro isRecorded (servedSys (st.cfg budget) sc ro) fuel s st.tape = some s' ∧
       s'.regs 0 = st.exitCode ∧ s'.cu = st.cuUsed ∧
       (∀ t ∈ st.dict, HasWord st.inputLen s'.mem t.addr t.after) ∧
       ∀ a, (∀ t ∈ st.dict, t.addr ≠ alignW a) → s'.mem a = m a

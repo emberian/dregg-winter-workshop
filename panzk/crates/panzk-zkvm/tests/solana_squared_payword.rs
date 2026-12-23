@@ -61,7 +61,7 @@ fn one_action_settles_a_hundred_thousand_payments() {
         id: solana_key(&[0x11; 32]),
         assets: Default::default(),
         bridged: Default::default(),
-        programs: Programs { deployed: Vec::new(), token: TOKEN, reserved: Reserved::runtime() },
+        programs: Programs { deployed: Vec::new(), token: TOKEN, reserved: Reserved::runtime(), rent: panzk_zkvm::sbpf_zk_exec::cpi::RENT },
         profile: BinZkProfile::Everyday80,
     });
     let empty = |k: Address| AccountInfoSnapshot { pubkey: k, lamports: 0, owner: SYSTEM, executable: false, data: Vec::new() };

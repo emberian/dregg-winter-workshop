@@ -32,7 +32,7 @@ impl Desk {
     fn new() -> Self {
         let mut world = World::default();
         let id = solana_key(&L1::vault_address().to_bytes());
-        let chain = Chain { id, assets: BTreeMap::new(), bridged: Default::default(), programs: Programs { deployed: vec![], token: TOKEN, reserved: Reserved::runtime() }, profile: E80 };
+        let chain = Chain { id, assets: BTreeMap::new(), bridged: Default::default(), programs: Programs { deployed: vec![], token: TOKEN, reserved: Reserved::runtime(), rent: panzk_zkvm::sbpf_zk_exec::cpi::RENT }, profile: E80 };
         let of = StepChain { id, profile: E80, solana: Some(world.add(chain.clone())), floors: None };
         let genesis = StepLedger::genesis(vec![], &[]).unwrap();
         let mut l = L1::open(&genesis.commitment());

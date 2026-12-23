@@ -1275,7 +1275,7 @@ fn a_counter_crosses_and_comes_home() {
     let (exits, accounts) = (flows_of(&s.data).unwrap().1, accounts_of(&s.data).unwrap());
     let [(key, is)] = &accounts[..] else { panic!("one account: {accounts:?}") };
     assert_eq!((key, &is.data, exits.len()), (&at, &counted(10), 1));
-    let landed = n.l1.execute_action(&L1Action::LandAccount { header: s.header, exits, index: 0, data: is.data.clone() }).unwrap();
+    let landed = n.l1.execute_action(&L1Action::LandAccount { header: s.header, exits, index: 0, owner: is.owner, data: is.data.clone() }).unwrap();
     let payer = Pubkey::new_from_array(n.key("payer.key").verifying_key().to_bytes());
     let accounts = vec![writes(k), reads(signs), writes(shell), writes(holder.pubkey()), writes(payer), reads(to)];
     let fetched = n.on_l1(&[L1Instruction { program_id: COUNTERS, accounts, data: [&b"SSQcross"[..], &[1, bump]].concat() }], &[&holder]).unwrap();

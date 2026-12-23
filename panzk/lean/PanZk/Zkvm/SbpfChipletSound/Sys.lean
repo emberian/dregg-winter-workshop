@@ -516,7 +516,7 @@ theorem set_nil {s : SbpfWordSem.St} {cost : Word} (hn : s.regs 3 = 0#64)
 theorem sys_exec (hb15 : IsRegion b sysSrc) (hb16 : IsRegion b sysCopySrc) (hb17 : IsRegion b sysCmpSrc)
     (hb18 : IsRegion b sysRetSrc) {x : In} {s : SbpfWordSem.St} {loc : Loc} {ret : Word} {hash : BitVec 32}
     (he : SysEnv mem cfg sc ro x.cfg) (hs : StAt mem cfg loc x s) (hr : RamAt mem cfg m₀ (mem (x.cfg + 2#64)).2 x.opPtr s.mem)
-    (himm : x.imm = hash.setWidth 64) (hinv : isInvokeN (hash.setWidth 64) = false) (hd : loc.At (x.d >>> 32) (s.pc + 1#64))
+    (himm : x.imm = hash.setWidth 64) (hinv : isRecordedN (hash.setWidth 64) = false) (hd : loc.At (x.d >>> 32) (s.pc + 1#64))
     (hpc : s.pc + 1#64 < cfg.numSlots)
     (h : RunsTo b mem sponge (K + 1) (BitVec.ofNat 64 rSys) x.cell x.units x.carry ret) :
     ∃ (s' : SbpfWordSem.St) (x' : In),
@@ -525,7 +525,7 @@ theorem sys_exec (hb15 : IsRegion b sysSrc) (hb16 : IsRegion b sysCopySrc) (hb17
       ((x.units >>> 32).toNat + 1 < 2 ^ 32 → x'.units >>> 32 = x.units >>> 32 + 1#64) ∧
       RamAt mem cfg m₀ (mem (x.cfg + 2#64)).2 x'.opPtr s'.mem ∧ RunsAt b mem sponge K x' ret := by
   have hl := sys_lane hb15 h
-  rw [ite_eq_right (show ¬ isInvokeN x.imm = true by rw [himm, hinv]; decide)] at hl
+  rw [ite_eq_right (show ¬ isRecordedN x.imm = true by rw [himm, hinv]; decide)] at hl
   unfold SysLane at hl
   dsimp only at hl
   obtain ⟨q, save, hq, hserv, hbud, hov, hplB, hplA, hout, sv1, sv2, sv3, hrun⟩ := hl

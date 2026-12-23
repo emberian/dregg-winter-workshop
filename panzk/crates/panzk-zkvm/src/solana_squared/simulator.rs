@@ -175,7 +175,7 @@ fn run_of<'a>(chain: &'a Chain, units: &'a mut u64) -> impl FnMut(usize, &Txn, &
         let programs = &chain.programs;
         let program = &programs.deployed.iter().find(|p| p.0 == txn.keys[instr.program]).ok_or("no such program")?.1;
         let mut callee = |t: &Txn, i: &Instr, u: u64| cpi::execute(programs, t, i, u).map_err(|_| cpi::CpiError::Callee("its run fails"));
-        let (_, after, used) = cpi::run_program(program, txn, instr, INSTRUCTION_UNITS, &programs.reserved, &mut callee).map_err(|e| format!("{e:?}"))?;
+        let (_, after, used) = cpi::run_program(program, txn, instr, INSTRUCTION_UNITS, (&programs.reserved, Some(&programs.rent)), &mut callee).map_err(|e| format!("{e:?}"))?;
         *units += used;
         Ok(after)
     }
@@ -653,7 +653,7 @@ impl<'a> Sim<'a> {
             id,
             assets: BTreeMap::from([(USD_MINT, USD)]),
             bridged: Default::default(),
-            programs: Programs { deployed, token: TOKEN, reserved: Reserved::runtime() },
+            programs: Programs { deployed, token: TOKEN, reserved: Reserved::runtime(), rent: crate::sbpf_zk_exec::cpi::RENT },
             profile: dsig_binfield::BinZkProfile::Everyday80,
         };
         let parent = world.add(chain(solana_key(&instance), deployed));

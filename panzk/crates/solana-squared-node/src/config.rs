@@ -14,7 +14,7 @@ use ed25519_dalek::SigningKey;
 use panzk_zkvm::solana_squared::blind_seq::Registration;
 use panzk_zkvm::solana_squared::economics::{Prices, Risk};
 use panzk_zkvm::sbpf_zk_exec::SbpfVersion;
-use panzk_zkvm::sbpf_zk_exec::cpi::{Program, Programs, Reserved};
+use panzk_zkvm::sbpf_zk_exec::cpi::{Program, Programs, RENT, Reserved};
 use panzk_zkvm::solana_slot::partial_zk::SPL_TOKEN_PROGRAM_ID;
 use panzk_zkvm::solana_squared::evidence::{Chain, StepChain};
 use panzk_zkvm::solana_squared::solana_key;
@@ -261,7 +261,7 @@ impl NetworkManifest {
             let code = code.as_chunks::<8>().0.iter().map(|w| u64::from_le_bytes(*w)).collect();
             deployed.push((address, Program::new(SbpfVersion::V3, code, entry as usize, data.to_vec())));
         }
-        let programs = Programs { deployed, token: SPL_TOKEN_PROGRAM_ID, reserved: Reserved::runtime() };
+        let programs = Programs { deployed, token: SPL_TOKEN_PROGRAM_ID, reserved: Reserved::runtime(), rent: RENT };
         Ok(Some(Chain { id: solana_key(&self.vault_address()?), assets: Default::default(), bridged: Default::default(), programs, profile: self.bin_profile() }))
     }
 
