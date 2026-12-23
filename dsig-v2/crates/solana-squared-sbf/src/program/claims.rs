@@ -152,6 +152,16 @@ pub(super) fn process(id: &Address, a: &mut [AccountView], op: u8, data: &[u8]) 
             let c = check.try_borrow()?;
             claim_run::admitted(opened(payer, owned, &mut d)?.0, data, super::semvm::words(&c)?).map_err(refused)
         }
+        // Data: what `claim_run::proven_leg` reads. Accounts: payer (signer), claims, the check of the leg's proof, whoever's it is.
+        (CLAIMS_PROVED, [payer, claims, check]) => {
+            if !check.owned_by(id) {
+                return Err(STATE);
+            }
+            let owned = claims.owned_by(id);
+            let mut d = claims.try_borrow_mut()?;
+            let c = check.try_borrow()?;
+            claim_run::proven_leg(opened(payer, owned, &mut d)?.0, data, super::semvm::words(&c)?).map_err(refused)
+        }
         // Data: the index of the signatures' instruction, then what the call of `claim_run` reads. Accounts: payer (signer), claims,
         // instructions sysvar.
         (CLAIMS_LEG | CLAIMS_CONSENT | CLAIMS_BEGIN, [payer, claims, sysvar]) if !data.is_empty() => {

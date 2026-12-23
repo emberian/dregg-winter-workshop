@@ -15,10 +15,14 @@
 //! circuit after another pays what the count gains ([`TREASURY`]), so that no update releases more than the floor lets it, the last
 //! ones as the first (Lean `frozen_treasury_keeps_its_floor`).
 //!
-//! An account under a key that [`crate::claim_run`] does not read has no way out, and had none before (Lean `unread_key_never_moves`): do
+//! **An account under a book's key** ([`crate::claim_run::book_vk`]) goes on by proofs, one leg after another ([`PROVED`], Lean `Moves.leave`,
+//! `every_vk_account_can_escape_frozen_vault`): each pays what it releases, and leaves the account where its proof says. Such a leg names this vault for its instance, so it is
+//! none of the live ledger. The ledger's clock goes on with Solana's.
+//!
+//! An account under a key that is of none of these kinds has no way out, and L1 established no leg of it before (Lean `unread_key_never_moves`): do
 //! not deposit to one in a vault that L1 checks.
 
-use crate::claim_run::{Key, Reader, Refused, canon, canon_digest, cell, dg, program_vk, signer_vk, vault_vk};
+use crate::claim_run::{Key, Reader, Refused, canon, canon_digest, cell, dg, program_vk, proves, signer_vk, vault_vk};
 use crate::ledger_run::{DEPTH, Dg, LIMIT, ZERO, chain_from, compress, wide};
 use crate::vault_floor::{Circuit, satisfied};
 
@@ -28,7 +32,7 @@ pub const DATA: usize = 1 + 96 + 6 * 32 + 32 * DEPTH;
 /// An account of the state, and how its lamports are asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Escape {
-    /// How the recipient is known: [`SELF`], [`ONE_TIME`], [`SIGNER`], [`OWNER`], [`RUNS`] or [`TREASURY`].
+    /// How the recipient is known: [`SELF`], [`ONE_TIME`], [`SIGNER`], [`OWNER`], [`RUNS`], [`TREASURY`] or [`PROVED`].
     pub by: u8,
     pub key: Dg,
     /// The verifier key of an account of a key.
@@ -38,6 +42,9 @@ pub struct Escape {
     pub lamports: u64,
     /// Its place in the tree.
     pub place: u32,
+    pub nonce: u64,
+    /// The settled ledger's slot.
+    pub slot: u64,
 }
 
 /// A Solana account's own address.
@@ -52,6 +59,35 @@ pub const OWNER: u8 = 3;
 pub const RUNS: u8 = 4;
 /// The owner of a treasury, for one update of it.
 pub const TREASURY: u8 = 5;
+/// A proof under the book's key the account is under, for one leg of it.
+pub const PROVED: u8 = 6;
+
+/// Slots from the one a proof is for until it is shown, at most (Lean `proofAge`): about an hour.
+pub const PROOF_AGE: u64 = 9_000;
+
+/// How far proofs have moved an account since the freeze: what it was paid, how many legs, and its commitment (Lean `out`, `legs`, `stand`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Went {
+    pub paid: u64,
+    pub legs: u64,
+    pub commitment: Dg,
+}
+/// Bytes of one.
+pub const WENT: usize = 48;
+
+impl Went {
+    pub fn read(b: &[u8; WENT]) -> Self {
+        let [paid, legs, a, b, c, d] = core::array::from_fn(|i| u64::from_le_bytes(b[8 * i..8 * i + 8].try_into().expect("8 bytes")));
+        Went { paid, legs, commitment: [a, b, c, d] }
+    }
+
+    pub fn bytes(&self) -> [u8; WENT] {
+        let [a, b, c, d] = self.commitment;
+        let mut out = [0; WENT];
+        out.chunks_exact_mut(8).zip([self.paid, self.legs, a, b, c, d]).for_each(|(o, w)| o.copy_from_slice(&w.to_le_bytes()));
+        out
+    }
+}
 
 /// Whose signature sends lamports out of an account, of what, and how many.
 #[derive(Debug, PartialEq, Eq)]
@@ -92,6 +128,11 @@ fn climb(place: u64, mut v: Dg, r: &mut Reader<'_>) -> Result<Dg, Refused> {
 /// The six blocks of an account of the state `state` of a vault that took in `inbox` entries (Lean `Opens`, `read_true`). Data: the roots of the
 /// done transactions and of the registry, the ledger's vault, fees, slot and bond pool, the record, the siblings of its place from the leaf up.
 pub fn account(state: &[u8], inbox: u64, r: &mut Reader<'_>) -> Result<[Dg; 6], Refused> {
+    account_at(state, inbox, r).map(|(rec, _)| rec)
+}
+
+/// The same, and the ledger's slot.
+fn account_at(state: &[u8], inbox: u64, r: &mut Reader<'_>) -> Result<([Dg; 6], u64), Refused> {
     let (done, reg) = (r.dg()?, r.dg()?);
     let (vault, fees, slot, bond) = (r.u64()?, r.u64()?, r.u64()?, r.u64()?);
     let blocks = r.take(6 * 32)?;
@@ -101,7 +142,7 @@ pub fn account(state: &[u8], inbox: u64, r: &mut Reader<'_>) -> Result<[Dg; 6], 
     if wide(&chain_from(ZERO, &[a, reg, [vault, slot, bond, 0]]))[..] != *state {
         return Err(Refused::Account);
     }
-    Ok(rec)
+    Ok((rec, slot))
 }
 
 /// The salt of the message of a transaction the ledger has done (Lean `DoneUnder`, `ran_true`). Data: the roots of the accounts and of the registry, the
@@ -127,17 +168,17 @@ impl Escape {
     /// Open the state `state` of a vault that took in `inbox` deposits. Data: the kind, then [`account`]'s.
     pub fn read(state: &[u8], inbox: u64, r: &mut Reader<'_>) -> Result<Self, Refused> {
         let by = r.u8()?;
-        let [key, x, m, _, commitment, pt] = account(state, inbox, r)?;
+        let ([key, x, m, _, commitment, pt], slot) = account_at(state, inbox, r)?;
         let place = key[0] as u32;
         let (lamports, vk) = match (m[0], by) {
             (1..=3, SELF) => (m[1], ZERO),
-            (5 | 6, ONE_TIME | SIGNER | TREASURY) | (5, OWNER) | (6, RUNS) => (if pt[0] == 0 { 0 } else { pt[1] }, x),
+            (5 | 6, ONE_TIME | SIGNER | TREASURY | PROVED) | (5, OWNER) | (6, RUNS) => (if pt[0] == 0 { 0 } else { pt[1] }, x),
             _ => return Err(Refused::Rule),
         };
         if lamports == 0 || lamports >= LIMIT {
             return Err(Refused::Amount);
         }
-        Ok(Escape { by, key, vk, commitment, lamports, place })
+        Ok(Escape { by, key, vk, commitment, lamports, place, nonce: m[1], slot })
     }
 
     /// What an Ed25519 key signs to have `to` paid out of the account, of which `paid` left before (Lean `Takes`). Data: nothing for a
@@ -185,6 +226,36 @@ impl Escape {
         }
         Ok(Asked { holder, message: wide(&consent(vault, &self.key, to)), lamports: self.lamports })
     }
+
+    /// One leg of the account by a proof, in slot `now` of a vault that settled last in slot `settled`: the lamports `to` is paid, and where the account is then (Lean
+    /// `Moves.leave`). `went` is where it was, if it moved since the freeze. Data: its commitment after, the lamports it releases, the slot the proof is for. `check` are the
+    /// words of a finished check. A leg may release nothing and only change the state.
+    pub fn leaves(&self, vault: &Key, to: &Key, went: Option<Went>, settled: u64, now: u64, data: &[u8], check: &[u64]) -> Result<(u64, Went), Refused> {
+        let mut r = Reader(data);
+        let (after, lamports, at) = (r.dg()?, r.u64()?, r.u64()?);
+        if self.by != PROVED || !r.0.is_empty() {
+            return Err(Refused::Shape);
+        }
+        if at < settled || at > now || now - at > PROOF_AGE {
+            return Err(Refused::State);
+        }
+        let went = went.unwrap_or(Went { paid: 0, legs: 0, commitment: self.commitment });
+        let paid = went.paid.checked_add(lamports).filter(|n| *n <= self.lamports).ok_or(Refused::Amount)?;
+        let slot = self.slot.checked_add(at - settled).ok_or(Refused::Amount)?;
+        let nonce = self.nonce.wrapping_add(went.legs);
+        if !proves(check, &self.vk, &exit_leg(vault, &self.key, &self.vk, to, &went.commitment, &after, lamports, nonce, slot)) {
+            return Err(Refused::Signature);
+        }
+        Ok((lamports, Went { paid, legs: went.legs + 1, commitment: after }))
+    }
+}
+
+/// What a proof is of that takes the account at `key`, under `vk`, from the commitment `before` to `after`, out of the frozen `vault`, and has `to` paid `lamports` (Lean
+/// `exitLeg`). It is a leg's statement ([`crate::claim_run::leg`]) whose transaction says who is paid, and whose instance is the vault.
+#[allow(clippy::too_many_arguments)]
+pub fn exit_leg(vault: &Key, key: &Dg, vk: &Dg, to: &Key, before: &Dg, after: &Dg, lamports: u64, nonce: u64, slot: u64) -> Dg {
+    let tx = chain_from(ZERO, &[dg(vault), *key, dg(to), [12, 0, 0, 0]]);
+    chain_from(ZERO, &[tx, *key, *after, [lamports.wrapping_neg(), 0, 0, 0], *before, *vk, dg(vault), [1, nonce, slot, 0]])
 }
 
 /// What the holder of the account at `key` signs to have its lamports at `to` when `vault` is frozen: its four words with a one-time
@@ -229,9 +300,9 @@ mod tests {
         };
         for tag in 1..=3 {
             assert_eq!(read(SELF, sol(tag)), Ok((50, 9)));
-            assert!([ONE_TIME, SIGNER, OWNER, RUNS, TREASURY].iter().all(|by| read(*by, sol(tag)) == Err(Refused::Rule)));
+            assert!([ONE_TIME, SIGNER, OWNER, RUNS, TREASURY, PROVED].iter().all(|by| read(*by, sol(tag)) == Err(Refused::Rule)));
         }
-        for by in [ONE_TIME, SIGNER, OWNER, RUNS, TREASURY] {
+        for by in [ONE_TIME, SIGNER, OWNER, RUNS, TREASURY, PROVED] {
             assert_eq!(read(by, key(5, ZERO)), Err(if by == RUNS { Refused::Rule } else { Refused::Amount }));
             assert_eq!(read(by, key(5, [2, 60, 7, 8])), if by == RUNS { Err(Refused::Rule) } else { Ok((60, 9)) });
             assert_eq!(read(by, key(6, [1, 60, 0, 0])), if by == OWNER { Err(Refused::Rule) } else { Ok((60, 9)) });
@@ -248,7 +319,7 @@ mod tests {
     const TO: Key = [9; 32];
 
     fn account(by: u8, vk: Dg, state: u64) -> Escape {
-        Escape { by, key: [9, 1, 1, 1], vk, commitment: cell(state), lamports: 60, place: 9 }
+        Escape { by, key: [9, 1, 1, 1], vk, commitment: cell(state), lamports: 60, place: 9, nonce: 7, slot: 100 }
     }
 
     /// Lean `treasury`: an update of three lamports, `3 * 1 = w0`, `inp + w0 = out`, from the count that was settled and what was paid since.
@@ -305,5 +376,62 @@ mod tests {
         assert_eq!(e.asks(&VAULT, &TO, 0, &data(8)).err(), Some(Refused::Program));
         assert_eq!(stuck.asks(&VAULT, &TO, 0, &data(4)).err(), Some(Refused::Program));
         assert_eq!(e.asks(&VAULT, &TO, 60, &d).err(), Some(Refused::Amount));
+    }
+
+    /// The words of a check that is `phase`, under the key `key`, of a book whose state before the run is `statement`.
+    fn check(key: &Key, phase: u64, statement: &Dg) -> Vec<u64> {
+        use crate::semvm::machine::{CHECK_MAGIC, STATEMENT_WORDS, c};
+        let mut w = vec![0; c::LEN + STATEMENT_WORDS];
+        w[c::MAGIC] = CHECK_MAGIC;
+        w[c::KEY..c::PHASE].copy_from_slice(&dg(key));
+        w[c::PHASE] = phase;
+        w[c::LEN + 4..c::LEN + 8].copy_from_slice(statement);
+        w
+    }
+
+    /// Lean `Moves.leave`: a leg that only changes the state, one that pays, and what is left. Each part of the statement is in the way of another's proof.
+    #[test]
+    fn a_book_goes_on_by_its_proofs() {
+        use crate::claim_run::book_vk;
+        use crate::semvm::machine::{DONE, PROGRAM};
+        let book = [6; 32];
+        let e = account(PROVED, book_vk(&book), 10);
+        let (settled, now) = (1_000, 5_000);
+        let data = |after: &Dg, n: u64, at: u64| [&crate::ledger_run::bytes(after)[..], &n.to_le_bytes(), &at.to_le_bytes()].concat();
+        let leg = |before: &Dg, after: &Dg, n: u64, nonce: u64, slot: u64| exit_leg(&VAULT, &e.key, &e.vk, &TO, before, after, n, nonce, slot);
+        let (a, b, d) = ([1, 2, 3, 4], [5, 6, 7, 8], [9; 4]);
+
+        // The proof is for slot 4,000 of Solana, 3,000 past the last settlement: the ledger's is then 3,100.
+        let first = check(&book, DONE, &leg(&e.commitment, &a, 0, 7, 3_100));
+        let one = e.leaves(&VAULT, &TO, None, settled, now, &data(&a, 0, 4_000), &first).unwrap();
+        assert_eq!(one, (0, Went { paid: 0, legs: 1, commitment: a }));
+        let second = check(&book, DONE, &leg(&a, &b, 45, 8, 3_100));
+        let two = e.leaves(&VAULT, &TO, Some(one.1), settled, now, &data(&b, 45, 4_000), &second).unwrap();
+        assert_eq!(two, (45, Went { paid: 45, legs: 2, commitment: b }));
+        assert_eq!(Went::read(&two.1.bytes()), two.1);
+        let third = |n| check(&book, DONE, &leg(&b, &d, n, 9, 3_100));
+        assert_eq!(e.leaves(&VAULT, &TO, Some(two.1), settled, now, &data(&d, 15, 4_000), &third(15)).unwrap().1.paid, 60);
+        assert_eq!(e.leaves(&VAULT, &TO, Some(two.1), settled, now, &data(&d, 16, 4_000), &third(16)), Err(Refused::Amount));
+
+        let no = |vault: &Key, to: &Key, went, data: &[u8], check: &[u64]| e.leaves(vault, to, went, settled, now, data, check).unwrap_err();
+        let paid = data(&b, 45, 4_000);
+        // Shown again, to another, out of another vault, for another amount, state or slot.
+        assert_eq!(no(&VAULT, &TO, Some(one.1), &data(&a, 0, 4_000), &first), Refused::Signature);
+        assert_eq!(no(&VAULT, &TO, Some(two.1), &paid, &second), Refused::Amount);
+        assert_eq!(no(&VAULT, &PK, Some(one.1), &paid, &second), Refused::Signature);
+        assert_eq!(no(&TO, &TO, Some(one.1), &paid, &second), Refused::Signature);
+        assert_eq!(no(&VAULT, &TO, Some(one.1), &data(&b, 46, 4_000), &second), Refused::Signature);
+        assert_eq!(no(&VAULT, &TO, Some(one.1), &data(&d, 45, 4_000), &second), Refused::Signature);
+        assert_eq!(no(&VAULT, &TO, Some(one.1), &data(&b, 45, 4_001), &second), Refused::Signature);
+        // A check that is not finished, and one of another book.
+        assert_eq!(no(&VAULT, &TO, Some(one.1), &paid, &check(&book, PROGRAM, &leg(&a, &b, 45, 8, 3_100))), Refused::Signature);
+        assert_eq!(no(&VAULT, &TO, Some(one.1), &paid, &check(&[5; 32], DONE, &leg(&a, &b, 45, 8, 3_100))), Refused::Signature);
+        assert_eq!(no(&VAULT, &TO, Some(one.1), &paid, &second[..20]), Refused::Signature);
+        // A slot before the last settlement, one to come, and one long past.
+        for at in [settled - 1, now + 1] {
+            assert_eq!(no(&VAULT, &TO, Some(one.1), &data(&b, 45, at), &second), Refused::State);
+        }
+        assert_eq!(e.leaves(&VAULT, &TO, Some(one.1), settled, 4_001 + PROOF_AGE, &paid, &second), Err(Refused::State));
+        assert!(e.leaves(&VAULT, &TO, Some(one.1), settled, 4_000 + PROOF_AGE, &paid, &second).is_ok());
     }
 }

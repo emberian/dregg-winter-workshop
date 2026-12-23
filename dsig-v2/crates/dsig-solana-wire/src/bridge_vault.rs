@@ -88,6 +88,8 @@ pub const CLAIMS_NUMERAL: u8 = 65;
 /// ([`crate::claim_run::stuck`]).
 pub const CLAIMS_STUCK: u8 = 86;
 pub const CLAIMS_OPENED: u8 = 87;
+/// A leg under a book's key, by a finished check of a proof of it ([`crate::claim_run::proven_leg`]).
+pub const CLAIMS_PROVED: u8 = 89;
 
 /// The end of a vault whose committee is gone.
 pub const WIND_OUT: u8 = 60;
@@ -123,6 +125,9 @@ pub const ESCAPE_LEN: usize = 8 + (1 << ESCAPE_BITS) / 8;
 /// The lamports paid out of a treasury since the freeze, at `[TREASURY_SEED, vault, place]`.
 pub const TREASURY_SEED: &[u8; 8] = b"SSQTRSRY";
 pub const TREASURY_LEN: usize = 16;
+/// How far proofs moved an account since the freeze ([`crate::wind_out::Went`]), at `[WENT_SEED, vault, place]`.
+pub const WENT_SEED: &[u8; 8] = b"SSQWENT1";
+pub const WENT_LEN: usize = 8 + crate::wind_out::WENT;
 
 // The vault account. Integers are little-endian.
 pub const V_AUTHORITY: usize = 8;

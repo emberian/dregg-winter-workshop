@@ -18,6 +18,8 @@
 //!   lamports it moves out are what the count gained;
 //! * **that a treasury's circuit is admitted for its floor**: a check of a `.zolean` certificate this program finished, under the key
 //!   the instance names, of the statement about that floor and that circuit ([`admitted`]). No signer's word is taken for one;
+//! * **a leg under a book's key**: a check of a proof this program finished, under that key, of the leg's statement ([`proven_leg`]). So any rule that a `SemVm` book
+//!   can state, a wallet's of another signature or a pool's, is a key here;
 //! * **a Solana transaction**: its signatures, and its message carried out here ([`Tx`]): the fee, lamports
 //!   moved by the System program and the ledger's bridge, and the deployed bytecode of every other
 //!   instruction, instruction by instruction. The rules are those of `sbpf_zk_exec` and of the runtime's
@@ -598,6 +600,20 @@ pub(crate) fn signer_vk(pk: &Key) -> Dg {
     short(&digest50_framed(b"solana-squared.vk.signer/v1", &[pk]))
 }
 
+/// The key of the accounts that proofs of a `SemVm` book move, by the digest of the book's sealed key. The state before a run is the digest of what it proves.
+pub fn book_vk(key: &Key) -> Dg {
+    short(&digest50_framed(b"solana-squared.vk.book/v1", &[key]))
+}
+
+/// Whether `check` are the words of a finished check of a proof, under the key that `vk` is of, of `statement` (Lean `Native.proves`). Whoever chose the account's
+/// key chose the book, so what it takes for a proof is theirs to say.
+pub fn proves(check: &[u64], vk: &Dg, statement: &Dg) -> bool {
+    use machine::{CHECK_MAGIC, DONE, STATEMENT_WORDS, c};
+    let Some(st) = check.get(c::LEN..c::LEN + STATEMENT_WORDS) else { return false };
+    let key: Dg = check[c::KEY..c::PHASE].try_into().expect("a digest");
+    check[c::MAGIC] == CHECK_MAGIC && check[c::PHASE] == DONE && st[4..8] == statement[..] && book_vk(bytes(&key)) == *vk
+}
+
 /// The commitment of a program account in state `v`.
 pub(crate) fn cell(v: u64) -> Dg {
     short(&digest50_framed(b"solana-squared.cell/v1", &[&v.to_le_bytes()]))
@@ -649,6 +665,26 @@ pub fn leg(h: &mut Head, data: &[u8], signed: impl Fn(&Key, &[u8]) -> bool) -> R
     };
     let blocks = [tx, key, com, moves, before, vk, h.inst, [1, nonce, slot, 0]];
     if !signed(pk, &wide(&chain(&blocks))) {
+        return Err(Refused::Signature);
+    }
+    h.foreign += 1;
+    h.holds(&blocks);
+    Ok(())
+}
+
+/// A leg under a book's key, by a finished check of a proof of it (Lean `Call.provenLeg`). Data: the transaction, the account, its commitment after, lamports, asset and
+/// amount moved in, the commitment before, the key, the nonce, the slot.
+pub fn proven_leg(h: &mut Head, data: &[u8], check: &[u64]) -> Res {
+    h.idle()?;
+    let mut r = Reader(data);
+    let (tx, key, com) = (r.dg()?, r.dg()?, r.dg()?);
+    let moves = [r.u64()?, r.u64()?, r.u64()?, 0];
+    let (before, vk) = (r.dg()?, r.dg()?);
+    let blocks = [tx, key, com, moves, before, vk, h.inst, [1, r.u64()?, r.u64()?, 0]];
+    if !r.0.is_empty() {
+        return Err(Refused::Shape);
+    }
+    if !proves(check, &vk, &chain(&blocks)) {
         return Err(Refused::Signature);
     }
     h.foreign += 1;

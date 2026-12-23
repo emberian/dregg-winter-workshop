@@ -10,7 +10,7 @@ use crate::{
     keccak::{Digest, SolKeccak256 as H},
     ledger_run::{self, CALL, Counters, Crossing, Dg, RUN_LEN, RUN_SEED, Run, VALUE, ZERO, carried},
     sealed::SEALED,
-    wind_out::{self, Escape},
+    wind_out::{self, Escape, WENT, Went},
 };
 use pinocchio::{
     AccountView, Address, ProgramResult,
@@ -929,10 +929,46 @@ pub(super) fn leave_place(id: &Address, payer: &AccountView, vault: &AccountView
     Ok(())
 }
 
+/// One leg of a book's account by a finished check of its proof (Lean `Moves.leave`): it pays what the leg releases, and the next one goes on from there. Data:
+/// [`Escape::leaves`]'s. `shown`: the check, whoever's it is, and the record of how far the account went.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn leave(
+    id: &Address, payer: &AccountView, vault: &mut AccountView, paid: &mut AccountView, to: &mut AccountView, shown: &mut [AccountView], v: &[u8; VAULT_LEN],
+    e: &Escape, data: &[u8],
+) -> ProgramResult {
+    let [check, record] = shown else { return Err(BAD) };
+    if !check.owned_by(id) || record.address() == to.address() || check.address() == to.address() {
+        return Err(BAD);
+    }
+    let (at, home, place) = (*vault.address().as_array(), *to.address().as_array(), e.place.to_le_bytes());
+    let seeds: [&[u8]; 3] = [WENT_SEED, &at, &place];
+    let before = if record.owned_by(id) {
+        if record.address() != &Address::find_program_address(&seeds, id).0 {
+            return Err(STATE);
+        }
+        Some(Went::read(record.try_borrow()?[8..8 + WENT].try_into().expect("a record")))
+    } else {
+        None
+    };
+    let (lamports, after) = {
+        let c = check.try_borrow()?;
+        e.leaves(&at, &home, before, rd_u64(v, V_SETTLED), Clock::get()?.slot, data, super::semvm::words(&c)?).map_err(|e| ProgramError::Custom(e as u32))?
+    };
+    leave_place(id, payer, vault, paid, e.place, before.is_some())?;
+    if before.is_none() {
+        create_pda_funded(id, payer, record, &seeds, WENT_LEN, WENT_LEN)?;
+        record.try_borrow_mut()?[..8].copy_from_slice(WENT_SEED);
+    }
+    record.try_borrow_mut()?[8..].copy_from_slice(&after.bytes());
+    let most = rd_u64(v, V_TAKEN).checked_sub(rd_u64(v, V_EXITED)).ok_or(OVERFLOW)?;
+    pay(vault, to, v, V_ESCAPED, lamports, most)
+}
+
 /// Pay out of an account of the last settled state: all its lamports, once, or what one update of a treasury releases. Data:
 /// [`Escape::read`]'s; for an Ed25519 key the index of the signature's instruction, then what [`Escape::asks`] reads. Accounts: payer
 /// (signer), vault, the record of the places paid, the recipient, system program; and the run that read a one-time signature, or the
-/// instructions sysvar, and for a treasury the record of what it was paid.
+/// instructions sysvar, and for a treasury the record of what it was paid; or for a book's account what [`leave`] reads.
 #[inline(never)]
 fn escape(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let [payer, vault, paid, to, system, shown @ ..] = a else { return Err(BAD) };
@@ -943,6 +979,9 @@ fn escape(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let refused = |e: Refused| ProgramError::Custom(e as u32);
     let mut r = Reader(data);
     let e = Escape::read(&v[V_STATE..V_LAST_BATCH], rd_u64(&v, V_INBOX), &mut r).map_err(refused)?;
+    if e.by == wind_out::PROVED {
+        return leave(id, payer, vault, paid, to, shown, &v, &e, r.0);
+    }
     let (at, home) = (*vault.address().as_array(), *to.address().as_array());
     let place = e.place.to_le_bytes();
     let of_treasury: [&[u8]; 3] = [TREASURY_SEED, &at, &place];
