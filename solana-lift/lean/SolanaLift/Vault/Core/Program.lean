@@ -209,11 +209,12 @@ def payRecord : List Act :=
   [four fun k => putR k (e7 k), toSettler, putR 4 (e7 4), putR 5 (n 1), putH 64 (plus (h 64) (n 64)), .set 7 (.imm .add (.reg 7) 80)]
 def payOne : Act := .all (payDigest ++ payRecord)
 
-def settleChecks : List Act :=
+def settleShape : List Act :=
   [ same (w 0) (n 4), .need .le (x 3) (n exitsMost), same (x 0) (plus (n 24) (.bin .add (.imm .lsh (x 3) 6) (.imm .lsh (x 3) 4))),
     -- the program's address, after the exits
-    .set 7 (plus (plus (.reg 6) (n 8)) (x 0)),
-    four fun k => same (w (owner V + k)) (.at_ 7 (.ofNat (8 * k))), four fun k => same (w (owner R + k)) (.at_ 7 (.ofNat (8 * k))) ]
+    .set 7 (plus (plus (.reg 6) (n 8)) (x 0)) ]
+def settleOwners : List Act := [ four fun k => same (w (owner V + k)) (e7 k), four fun k => same (w (owner R + k)) (e7 k) ]
+def settleChecks : List Act := settleShape ++ settleOwners
 def settleAccounts : List Act :=
   [ same (w (dataLen V)) (n (8 * vaultWords)), same (w (v 0)) (n tagVault), same (w (v 1)) (n 0), isClock A1,
     same (w (dataLen R)) (n (8 * recordWords)), same (w (dat R)) (n 0),

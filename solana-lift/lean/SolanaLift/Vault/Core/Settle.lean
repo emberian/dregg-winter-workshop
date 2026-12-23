@@ -102,7 +102,7 @@ theorem settle_first {p q : Pic} {k : Nat} (h6 : p.r6 = ia k) (hk : k < 2 ^ 27)
   simp only [on_append] at h
   obtain ⟨r, h1, s, h2, h⟩ := h
   have r1 : r.inp = p.inp ∧ r.size = p.size ∧ r.r6 = p.r6 ∧ r.r9 = p.r9 ∧ (p.inp (k + 3)).toNat ≤ 64 := by
-    unfold settleChecks at h1
+    unfold settleChecks settleShape settleOwners at h1
     places at h1
     parts [] at h1
     try simp only [and_assoc] at h1
