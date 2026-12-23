@@ -655,8 +655,8 @@ fn room_programs(name: &str) -> Result<Programs, String> {
     Programs::read::<BinExt192>(&base, name)
 }
 
-fn l1_opening(profile: BinZkProfile) -> Opening1 {
-    if profile == BinZkProfile::Everyday80 { Opening1::EVERYDAY } else { Opening1::COMMON }
+fn l1_opening(profile: BinZkProfile, room: &str) -> Opening1 {
+    if profile == BinZkProfile::Everyday80 { Opening1::EVERYDAY } else { Opening1::of_room(room) }
 }
 
 /// The note commitments that a shielded leg's encoding carries before it, for whoever encodes the leg again.
@@ -703,7 +703,7 @@ pub fn execute_prover_job(job: &ProverJob, profile: BinZkProfile, prover_id: u32
         ProverJob::L1TransparentSpan { job_id, first_seq, last_seq, room_name, tape_wire_hex, .. } => {
             let tape = wire::decode_proving_tape(&unhex("a tape", tape_wire_hex)?).ok_or("not a tape")?;
             let (counts, programs) = (room(crate::l1::room_name(room_name))?, room_programs(crate::l1::room_name(room_name))?);
-            let p = on_device(gpu, || tape.prove_l1_in::<BinExt192>(l1_opening(profile), &counts, seed))?.map_err(why)?;
+            let p = on_device(gpu, || tape.prove_l1_in::<BinExt192>(l1_opening(profile, crate::l1::room_name(room_name)), &counts, seed))?.map_err(why)?;
             Ok(ProverOutput::L1TransparentSpan {
                 job_id: *job_id,
                 prover_id,
@@ -719,7 +719,7 @@ pub fn execute_prover_job(job: &ProverJob, profile: BinZkProfile, prover_id: u32
         }
         ProverJob::PermissionlessDaFallback { job_id, seq, room_name, inst, pre_root, published_da_hex, deposits, exits, .. } => {
             let (counts, programs, data) = (room(crate::l1::room_name(room_name))?, room_programs(crate::l1::room_name(room_name))?, unhex("published data", published_da_hex)?);
-            let made = on_device(gpu, || prove_published_da_l1_in::<BinExt192>(inst, pre_root, &data, l1_opening(profile), &counts, seed))?;
+            let made = on_device(gpu, || prove_published_da_l1_in::<BinExt192>(inst, pre_root, &data, l1_opening(profile, crate::l1::room_name(room_name)), &counts, seed))?;
             let p = made.map_err(why)?;
             Ok(ProverOutput::L1TransparentSpan {
                 job_id: *job_id,

@@ -85,6 +85,9 @@ pub const ESCAPE: u8 = 62;
 /// Begin to read the one-time signature of the holder of an account on where its lamports go.
 pub const ESCAPE_CONSENT: u8 = 63;
 
+/// Close the record of a deposit that a batch took in, for whoever paid for it.
+pub const DEPOSIT_CLOSE: u8 = 66;
+
 /// A state or account digest of the engine.
 pub type Digest50 = [u8; 50];
 
@@ -162,16 +165,21 @@ pub const D_CHAIN: usize = D_TO + 50;
 pub const D_SUM: usize = D_CHAIN + 32;
 /// Who gets it back from a frozen vault: whom the depositor named, or the address it was for.
 pub const D_BACK: usize = D_SUM + 8;
-pub const DEPOSIT_LEN: usize = D_BACK + 32;
+/// Who paid for the record, and gets that back: nothing reads a record once a batch took the deposit in.
+pub const D_PAYER: usize = D_BACK + 32;
+pub const DEPOSIT_LEN: usize = D_PAYER + 32;
 
-// A settled batch, at `[BATCH_SEED, vault, seq]`.
+// A settled batch that pays exits, at `[BATCH_SEED, vault, seq]`. The claim that leaves nothing to claim closes it.
 pub const B_DIGEST: usize = 8;
 pub const B_EXITS: usize = B_DIGEST + 32;
-pub const B_ZODA: usize = B_EXITS + 32;
 /// Whom an exit to [`SETTLER`] is paid to: who opened the run or the check the batch settled by, or who settled it on a quorum alone.
-pub const B_SETTLER: usize = B_ZODA + 144;
+pub const B_SETTLER: usize = B_EXITS + 32;
+/// Who paid for the record, and gets that back.
+pub const B_PAYER: usize = B_SETTLER + 32;
+/// Lamports of its exits that are not claimed.
+pub const B_LEFT: usize = B_PAYER + 32;
 /// One bit an exit claimed.
-pub const B_CLAIMED: usize = B_SETTLER + 32;
+pub const B_CLAIMED: usize = B_LEFT + 8;
 pub const BATCH_LEN: usize = B_CLAIMED + MAX_EXITS / 8;
 
 pub const EXIT_DEPTH: usize = 8;
@@ -366,7 +374,7 @@ pub const SETTLER: [u8; 32] = *b"SSQ exit to whoever settled this";
 
 /// Whom an exit addressed to `name` is paid to, by its batch's record (Lean `Desk.payee`).
 pub fn paid_to(batch: &[u8; BATCH_LEN], name: &[u8; 32]) -> [u8; 32] {
-    if *name == SETTLER { batch[B_SETTLER..B_CLAIMED].try_into().expect("32 bytes") } else { *name }
+    if *name == SETTLER { batch[B_SETTLER..B_PAYER].try_into().expect("32 bytes") } else { *name }
 }
 
 pub fn exit_node(h: &impl Keccak256Oracle, l: &Digest, r: &Digest) -> Digest {

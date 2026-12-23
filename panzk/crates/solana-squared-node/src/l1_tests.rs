@@ -145,12 +145,15 @@ fn a_committee_vault_over_http() {
     assert_eq!(s.last_batch, h.digest(&HostKeccak256));
 
     let claim = |index| L1Action::ClaimExit { header: h, exits: exits.to_vec(), index };
-    for i in 0..2 {
-        l.execute_action(&claim(i)).unwrap();
-    }
+    l.execute_action(&claim(0)).unwrap();
+    refused(l.execute_action(&claim(0)), STATE);
+    l.execute_action(&claim(1)).unwrap();
     assert_eq!(l.balance(&exits[0].recipient).unwrap(), l.rpc.rent_exempt_minimum(0).unwrap());
     assert_eq!(l.balance(&exits[1].recipient).unwrap(), 2_000_000);
-    refused(l.execute_action(&claim(1)), STATE);
+    refused(l.execute_action(&claim(1)), "all it pays is claimed");
+    // The settlement closed the records of the deposits it took in, and the last claim the batch's.
+    let records = [(vault::DEPOSIT_SEED, 0), (vault::DEPOSIT_SEED, 1), (vault::BATCH_SEED, 0)].map(|(seed, i)| l.record(seed, i));
+    assert!(l.rpc.accounts(&records).unwrap().iter().all(|r| r.as_ref().is_none_or(|r| r.lamports == 0)));
 
     // A frozen vault is a step ledger's; this one never winds out.
     l.warp_slots_rpc(1 << 40).unwrap();
@@ -307,7 +310,7 @@ fn everybody_leaves(n: &Net, l: &(impl L1Adapter + Give), warp: &dyn Fn(u64) -> 
 
     refused(l.execute_action(&L1Action::ReclaimDeposit { index: 1, recipient: B }), STATE);
     l.execute_action(&reclaim).unwrap();
-    assert!(l.balance(&[0xD0; 32]).unwrap() > 3_000_000, "with its record's rent");
+    assert_eq!(l.balance(&[0xD0; 32]).unwrap(), 3_000_000);
     let s = l.observe_vault().unwrap();
     assert_eq!((s.reclaimed, s.pending_deposits.len()), (3_000_000, 0));
     l.execute_action(&L1Action::ClaimExit { header: *h, exits: exits.to_vec(), index: 0 }).unwrap();

@@ -330,7 +330,8 @@ impl Devnet {
         let record = self.record(l1::BATCH_SEED, h.seq);
         let batch = self.svm.get_account(&record).ok_or("the batch is not settled")?;
         let to = l1::paid_to(batch.data.as_slice().try_into().map_err(|_| "a batch's record")?, &exits[i].recipient);
-        let accounts = vec![rw(self.vault), rw(record), rw(Pubkey::new_from_array(to))];
+        let paid = Pubkey::new_from_array(batch.data[l1::B_PAYER..l1::B_LEFT].try_into().expect("32 bytes"));
+        let accounts = vec![rw(self.vault), rw(record), rw(Pubkey::new_from_array(to)), rw(paid)];
         self.send(&[ix(accounts, data)], false, 400_000)
     }
 

@@ -238,15 +238,30 @@ def pieceWeight (acc : Co) (axes : List Nat) (p : Piece) (z : List Co) : VM F (C
 /-- Per piece of the tiling, `eq(r_≥vars, offset >> vars)`: the part of
 `Term::weight_at(r)` that the piece's place in the committed table fixes. It
 does not depend on the claim. -/
-def pieceSelectors (segs : List TSeg) (r : List V) : VM F (List (List V)) :=
+def pieceSelectorsSteps (segs : List TSeg) (r : List V) : VM F (List (List V)) :=
   segs.mapM fun s => s.pieces.mapM fun p => do prod (← eqIndexFactors (r.drop p.vars) p.sel)
+
+/-- A cover as the parameters have it (`shape`). -/
+def Cover.flat : Cover → List Nat
+  | .block free offset => [0, free, offset]
+  | .repeat live => [1, live]
+
+/-- The tiling as the parameters have it (`shape`). -/
+def flatTiling (segs : List TSeg) : List Nat :=
+  segs.length :: segs.flatMap fun s =>
+    [s.vars, s.sel, s.parts.length] ++ s.parts.flatMap (fun axes => axes.length :: axes) ++
+      s.pieces.length :: s.pieces.flatMap fun p => [p.part, p.vars, p.sel] ++ p.covers.flatMap Cover.flat
+
+/-- `pieceSelectorsSteps`, one structured operation. -/
+def pieceSelectors (segs : List TSeg) (r : List V) : VM F (List (List V)) :=
+  marked .selectors (flatTiling segs) r List.flatten (pieceSelectorsSteps segs r)
 
 /-- `Σ` over `Layout::terms(z)` (`terms_of`) of `Term::weight_at(r)`: per
 segment `eq(z_≥vars, offset >> vars)`, per piece its coefficient, and the
 term `Term::eq(c, point)` at `r`, which is `c · Π_i eq(point_i, r_i)` with
 the point's last coordinates the bits of the piece's place. With no axis cut
 the one term `Term::eq(1, z)`. -/
-def tilingWeight (tiling : Option (List TSeg)) (sels : List (List V)) (z : List Co) (r : List V) : VM F Co := do
+def tilingWeightSteps (tiling : Option (List TSeg)) (sels : List (List V)) (z : List Co) (r : List V) : VM F Co := do
   let some segs := tiling
     | (z.zip r).foldlM (fun acc (c, ri) => do acc.mul (← c.eqV ri)) (.bit true)
   -- The six bit-in-word factors `eq(z_j, r_j)`, shared by every term of the claim.
@@ -267,6 +282,13 @@ def tilingWeight (tiling : Option (List TSeg)) (sels : List (List V)) (z : List 
         w ← w.mul (← c.eqV ri)
       total ← total.add (← w.mul (.val psel))
   return total
+
+/-- `tilingWeightSteps`, one structured operation: of each coordinate of `z` whether it is the constant zero or one, or `2`, the
+next value given. -/
+def tilingWeight (tiling : Option (List TSeg)) (sels : List (List V)) (z : List Co) (r : List V) : VM F Co :=
+  let value : Co → Option V | .bit _ => none | .val v => some v
+  marked .tiling (z.map fun | .bit b => b.toNat | .val _ => 2) (z.filterMap value ++ r ++ sels.flatten) (fun c => (value c).toList)
+    (tilingWeightSteps tiling sels z r)
 
 /-! ## The step -/
 

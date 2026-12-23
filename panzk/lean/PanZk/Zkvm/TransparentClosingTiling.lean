@@ -419,10 +419,10 @@ theorem Sels.mono {segs : List TSeg} {ρ : List F.E} {sels : List (List V)} {s s
   h.imp fun _ _ hr => hr.imp fun _ _ hv => hv.mono hE
 
 /-- **`pieceSelectors`** holds every piece's `selVal`. -/
-theorem pieceSelectors_spec {s : St F} (h : Inv S s) (segs : List TSeg) {pt : List V} {ρ : List F.E}
+theorem pieceSelectorsSteps_spec {s : St F} (h : Inv S s) (segs : List TSeg) {pt : List V} {ρ : List F.E}
     (hp : HoldsL S s pt ρ) :
-    Spec S s (pieceSelectors segs pt) True (fun sels s' => Sels S segs ρ sels s' ∧ Same s s') := by
-  unfold pieceSelectors
+    Spec S s (pieceSelectorsSteps segs pt) True (fun sels s' => Sels S segs ρ sels s' ∧ Same s s') := by
+  unfold pieceSelectorsSteps
   refine mapM_all _ (fun row seg s => All₂ (fun v (p : Piece) => Holds S s v (selVal ρ p)) row seg.pieces)
     (fun s => HoldsL S s pt ρ) (fun _ _ _ _ _ hE hr => hr.imp fun _ _ hv => hv.mono hE)
     (fun _ _ _ hE hp => HoldsL.mono hE hp) ?_ segs s h hp
@@ -433,6 +433,11 @@ theorem pieceSelectors_spec {s : St F} (h : Inv S s) (segs : List TSeg) {pt : Li
   refine (selector_spec h2 (All₂.dropN p.vars hp2) p.sel).conseq Iff.rfl ?_
   rintro v s3 _ ⟨hv, hc, he⟩
   exact ⟨hv, hc, he⟩
+
+theorem pieceSelectors_spec {s : St F} (h : Inv S s) (segs : List TSeg) {pt : List V} {ρ : List F.E}
+    (hp : HoldsL S s pt ρ) :
+    Spec S s (pieceSelectors segs pt) True (fun sels s' => Sels S segs ρ sels s' ∧ Same s s') :=
+  marked_spec _ _ _ _ (pieceSelectorsSteps_spec h segs hp) fun _ _ _ h => h
 
 /-- `eq(x, r) = Π_t (1 + x_t + r_t)`, to the shorter point's length. -/
 def eqP : List F.E → List F.E → F.E
@@ -735,13 +740,13 @@ end Values
 
 /-- **`tilingWeight`** stands for `twVal`: from a claim point standing for `zv`,
 the batch point's registers holding `ρ` and the selectors' registers. -/
-theorem tilingWeight_spec {s : St F} (h : Inv S s) (tiling : Option (List TSeg)) {sels : List (List V)}
+theorem tilingWeightSteps_spec {s : St F} (h : Inv S s) (tiling : Option (List TSeg)) {sels : List (List V)}
     {z : List Co} {zv : List F.E} {r : List V} {ρ : List F.E} (hz : All₂ (CoHolds S s) z zv)
     (hr : HoldsL S s r ρ) (hsel : Sels S (tiling.getD []) ρ sels s) :
-    CoSpec S s (tilingWeight tiling sels z r) (twVal zv ρ tiling) := by
+    CoSpec S s (tilingWeightSteps tiling sels z r) (twVal zv ρ tiling) := by
   cases tiling with
   | none =>
-    unfold tilingWeight
+    unfold tilingWeightSteps
     dsimp only
     refine (eqP_foldlM _ ?_ z zv r ρ (Co.bit true) 1 s h hz hr rfl).conseq Iff.rfl ?_
     · intro c ri w x ρ0 a s1 h1 hc hri hw
@@ -749,7 +754,7 @@ theorem tilingWeight_spec {s : St F} (h : Inv S s) (tiling : Option (List TSeg))
     · rintro q s1 _ ⟨hq, hc1, he1⟩
       exact ⟨by rw [show (1 : F.E) * eqP zv ρ = eqP zv ρ by grind] at hq; exact hq, hc1, he1⟩
   | some segs =>
-    unfold tilingWeight
+    unfold tilingWeightSteps
     dsimp only
     have hsel' : Sels S segs ρ sels s := hsel
     refine Spec.bindT (sum_loop (fun s' => All₂ (CoHolds S s') z zv ∧ HoldsL S s' r ρ)
@@ -854,6 +859,12 @@ theorem tilingWeight_spec {s : St F} (h : Inv S s) (tiling : Option (List TSeg))
               exact jp l s5 hE5.inv hE5 ⟨hc5.trans hc4, he5.trans he4⟩ hl
         rintro q s3 hE3 ⟨hq1, hq2, hc3, he3⟩
         exact Spec.pure hE3.inv _ ⟨q.1, q.2, rfl, hq1, by unfold segV; exact hq2, hc3.trans hc2, he3.trans he2⟩
+
+theorem tilingWeight_spec {s : St F} (h : Inv S s) (tiling : Option (List TSeg)) {sels : List (List V)}
+    {z : List Co} {zv : List F.E} {r : List V} {ρ : List F.E} (hz : All₂ (CoHolds S s) z zv)
+    (hr : HoldsL S s r ρ) (hsel : Sels S (tiling.getD []) ρ sels s) :
+    CoSpec S s (tilingWeight tiling sels z r) (twVal zv ρ tiling) :=
+  marked_spec _ _ _ _ (tilingWeightSteps_spec h tiling hz hr hsel) fun _ _ _ h => h
 
 /-! ## The layout the parameters spell, and its weight -/
 

@@ -197,13 +197,38 @@ fn deposit(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
         r[D_AMOUNT..D_CHAIN].copy_from_slice(data);
         r[D_CHAIN..D_SUM].copy_from_slice(&chain);
         wr_u64(&mut r, D_SUM, sum);
-        r[D_BACK..].copy_from_slice(if back.is_empty() { &to[..32] } else { back });
+        r[D_BACK..D_PAYER].copy_from_slice(if back.is_empty() { &to[..32] } else { back });
+        r[D_PAYER..].copy_from_slice(payer.address().as_ref());
     }
     let mut v = vault.try_borrow_mut()?;
     wr_u64(&mut v, V_DEPOSITS, index + 1);
     v[V_CHAIN..V_DEPOSITED].copy_from_slice(&chain);
     wr_u64(&mut v, V_DEPOSITED, sum);
     Ok(())
+}
+
+/// The record of a deposit of this vault: its bytes, if its address says that it is.
+fn deposit_of(id: &Address, vault: &AccountView, record: &AccountView) -> Result<[u8; DEPOSIT_LEN], ProgramError> {
+    if !record.owned_by(id) {
+        return Err(STATE);
+    }
+    let r: [u8; DEPOSIT_LEN] = record.try_borrow()?[..].try_into().map_err(|_| STATE)?;
+    let own = Address::find_program_address(&[DEPOSIT_SEED, vault.address().as_ref(), &r[D_INDEX..D_AMOUNT]], id).0;
+    if &r[..8] != DEPOSIT_SEED || record.address() != &own { Err(STATE) } else { Ok(r) }
+}
+
+/// Close the record of a deposit that a batch took in. The vault has its chain and its sum, a batch that settles reads only records
+/// at or past the inbox, those are the ones a frozen vault pays back, and no deposit has its number again. Accounts: vault, record,
+/// who paid for it.
+#[inline(never)]
+fn deposit_close(id: &Address, a: &mut [AccountView]) -> ProgramResult {
+    let [vault, record, payer] = a else { return Err(BAD) };
+    let v = vault_of(id, vault)?;
+    let r = deposit_of(id, vault, record)?;
+    if rd_u64(&r, D_INDEX) >= rd_u64(&v, V_INBOX) || payer.address().as_ref() != &r[D_PAYER..] {
+        return Err(STATE);
+    }
+    wipe_close_and_refund(record, payer)
 }
 
 // --- Running a batch ---
@@ -367,15 +392,17 @@ fn settle(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     if exited > sum {
         return Err(ProgramError::InsufficientFunds);
     }
-    let at = seq.to_le_bytes();
-    create_pda_funded(id, prover, batch, &[BATCH_SEED, vault.address().as_ref(), &at], BATCH_LEN, BATCH_LEN)?;
-    {
+    // A batch without exits leaves nothing to claim.
+    if h.exits_total != 0 {
+        let at = seq.to_le_bytes();
+        create_pda_funded(id, prover, batch, &[BATCH_SEED, vault.address().as_ref(), &at], BATCH_LEN, BATCH_LEN)?;
         let mut b = batch.try_borrow_mut()?;
         b[..8].copy_from_slice(BATCH_SEED);
         b[B_DIGEST..B_EXITS].copy_from_slice(&digest);
-        b[B_EXITS..B_ZODA].copy_from_slice(&h.exits_root);
-        b[B_ZODA..B_SETTLER].copy_from_slice(&h.zoda);
-        b[B_SETTLER..B_CLAIMED].copy_from_slice(&settler);
+        b[B_EXITS..B_SETTLER].copy_from_slice(&h.exits_root);
+        b[B_SETTLER..B_PAYER].copy_from_slice(&settler);
+        b[B_PAYER..B_LEFT].copy_from_slice(prover.address().as_ref());
+        wr_u64(&mut b, B_LEFT, h.exits_total);
     }
     let mut v = vault.try_borrow_mut()?;
     v[V_STATE..V_LAST_BATCH].copy_from_slice(&h.post_state);
@@ -393,10 +420,10 @@ fn settle(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
 }
 
 /// Data: batch, exit index, amount, path. Accounts: vault, batch record, whom the exit is paid to: the one it is addressed to, or
-/// the batch's settler for an exit to [`SETTLER`].
+/// the batch's settler for an exit to [`SETTLER`]; and who paid for the record, which goes back to them with the last lamport claimed.
 #[inline(never)]
 fn claim(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
-    let [vault, batch, recipient] = a else { return Err(BAD) };
+    let [vault, batch, recipient, payer] = a else { return Err(BAD) };
     if data.len() != 20 + 32 * EXIT_DEPTH || recipient.address() == vault.address() || recipient.address() == batch.address() {
         return Err(BAD);
     }
@@ -409,27 +436,31 @@ fn claim(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let mut path = [[0; 32]; EXIT_DEPTH];
     path.as_flattened_mut().copy_from_slice(&data[20..]);
     let claimed = rd_u64(&v, V_CLAIMED).checked_add(amount).ok_or(OVERFLOW)?;
-    {
+    let left = {
         let mut b = batch.try_borrow_mut()?;
         let b: &mut [u8; BATCH_LEN] = (&mut *b).try_into().map_err(|_| STATE)?;
         let (byte, bit) = (B_CLAIMED + index as usize / 8, 1 << (index % 8));
         let to = recipient.address().as_array();
         let is = |name: &[u8; 32]| {
             let leaf = exit_leaf(&H, vault.address().as_array(), seq, index, name, amount);
-            paid_to(b, name) == *to && exit_root_of_path(&H, leaf, index, &path)[..] == b[B_EXITS..B_ZODA]
+            paid_to(b, name) == *to && exit_root_of_path(&H, leaf, index, &path)[..] == b[B_EXITS..B_SETTLER]
         };
-        if !(is(to) || is(&SETTLER)) || b[byte] & bit != 0 {
+        if !(is(to) || is(&SETTLER)) || b[byte] & bit != 0 || payer.address().as_ref() != &b[B_PAYER..B_LEFT] {
             return Err(STATE);
         }
         b[byte] |= bit;
-    }
+        let left = rd_u64(b, B_LEFT).checked_sub(amount).ok_or(ProgramError::InsufficientFunds)?;
+        wr_u64(b, B_LEFT, left);
+        left
+    };
     // Exits come out of what batches were let pay, never out of deposits no batch took yet.
     if claimed > rd_u64(&v, V_EXITED) {
         return Err(ProgramError::InsufficientFunds);
     }
     wr_u64(&mut vault.try_borrow_mut()?, V_CLAIMED, claimed);
     vault.set_lamports(vault.lamports().checked_sub(amount).ok_or(ProgramError::InsufficientFunds)?);
-    credit(recipient, amount)
+    credit(recipient, amount)?;
+    if left == 0 { wipe_close_and_refund(batch, payer) } else { Ok(()) }
 }
 
 /// Data: the next committee's body, the signatures' instruction, the present roster. Accounts:
@@ -634,33 +665,23 @@ fn pay(vault: &mut AccountView, to: &mut AccountView, v: &[u8; VAULT_LEN], at: u
     credit(to, amount)
 }
 
-/// Give a deposit no batch took back, with its record's rent; the record goes, and a frozen vault makes no other. Accounts: vault, the
-/// record, whom the record names.
+/// Give a deposit no batch took back; the record goes, and a frozen vault makes no other. Accounts: vault, the record, whom the record
+/// names, who paid for the record.
 #[inline(never)]
 fn reclaim(id: &Address, a: &mut [AccountView]) -> ProgramResult {
-    let [vault, record, to] = a else { return Err(BAD) };
+    let [vault, record, to, payer] = a else { return Err(BAD) };
     let v = frozen(id, vault)?;
-    let amount = {
-        if !record.owned_by(id) {
-            return Err(STATE);
-        }
-        let r = record.try_borrow()?;
-        if r.len() != DEPOSIT_LEN || &r[..8] != DEPOSIT_SEED {
-            return Err(STATE);
-        }
-        // The record is this vault's: its address says so.
-        let own = Address::find_program_address(&[DEPOSIT_SEED, vault.address().as_ref(), &r[D_INDEX..D_AMOUNT]], id).0;
-        if record.address() != &own || rd_u64(&r, D_INDEX) < rd_u64(&v, V_INBOX) || to.address().as_ref() != &r[D_BACK..] {
-            return Err(STATE);
-        }
-        rd_u64(&r, D_AMOUNT)
-    };
+    let r = deposit_of(id, vault, record)?;
+    if rd_u64(&r, D_INDEX) < rd_u64(&v, V_INBOX) || to.address().as_ref() != &r[D_BACK..D_PAYER] || payer.address().as_ref() != &r[D_PAYER..] {
+        return Err(STATE);
+    }
+    let amount = rd_u64(&r, D_AMOUNT);
     if to.address() == vault.address() {
         return Err(BAD);
     }
     let most = rd_u64(&v, V_DEPOSITED).checked_sub(rd_u64(&v, V_TAKEN)).ok_or(OVERFLOW)?;
     pay(vault, to, &v, V_RECLAIMED, amount, most)?;
-    wipe_close_and_refund(record, to)
+    wipe_close_and_refund(record, payer)
 }
 
 /// Begin to read a one-time signature ([`wind_out::consent`]). Data: salt; the account's key in the ledger, its verifier key, and where
@@ -778,6 +799,7 @@ pub(super) fn process(id: &Address, a: &mut [AccountView], op: u8, data: &[u8]) 
         RUN_CLOSE if data.is_empty() => run_close(id, a),
         WIND_OUT if data.is_empty() => wind_out(id, a),
         RECLAIM if data.is_empty() => reclaim(id, a),
+        DEPOSIT_CLOSE if data.is_empty() => deposit_close(id, a),
         ESCAPE => escape(id, a, data),
         ESCAPE_CONSENT => escape_consent(id, a, data),
         _ => Err(BAD),

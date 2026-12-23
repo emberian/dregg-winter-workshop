@@ -187,7 +187,7 @@ def pad (xs : List V) (n : Nat) : VM F (List V) := do
 the `eq` table of `high` when that is cheaper (`BilinearGather::eval`). -/
 def wordEqs (high : List V) (used : List Nat) : VM F (List (Nat × V)) :=
   if used.length * high.length ≤ 2 ^ high.length then
-    used.mapM fun w => do return (w, ← prod (← eqIndexFactors high w))
+    TransparentLinks.wordProducts high used
   else do
     let table ← eqTable high
     pure (used.map fun w => (w, table.getD w 0))

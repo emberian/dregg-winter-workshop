@@ -69,6 +69,11 @@ structure Part where
   columns : List Nat
   deriving Repr, Inhabited
 
+/-- The word of the segment above its entry block that the column at bit `base` is in: its word in the slot, then the bits above the
+entries. -/
+def Part.word (p : Part) (base : Nat) : Nat :=
+  base % 2 ^ p.slotVars / 64 + base / 2 ^ (p.slotVars + p.entryVars) * 2 ^ (p.slotVars - 6)
+
 /-- `pointer_link::LinkPort`: word indices of a host lane. -/
 structure Port where
   enWord : Nat
@@ -231,7 +236,15 @@ def prod : List V → VM F V
   | x :: xs => xs.foldlM mul x
 
 /-- `Σ_i x_i y_i`. -/
-def dot (xs ys : List V) : VM F V := do sum (← (xs.zip ys).mapM fun (x, y) => mul x y)
+def dot (xs ys : List V) : VM F V :=
+  marked .dot [] (((xs.zip ys).map (·.1)) ++ (xs.zip ys).map (·.2)) (fun v => [v]) do sum (← (xs.zip ys).mapM fun (x, y) => mul x y)
+
+/-- `Σ_i β^i x_i`, by Horner's rule from the last value. -/
+def horner (xs : List V) (beta : V) : VM F V :=
+  marked .horner [] (xs ++ [beta]) (fun v => [v]) do
+    match xs.reverse with
+    | [] => const 0
+    | v :: vs => vs.foldlM (fun acc v => do add (← mul acc beta) v) v
 
 /-- The factors `1 + x_i + y_i` of `dsig_field::poly::eq_eval` in characteristic two. -/
 def eqFactors (xs ys : List V) : VM F (List V) := (xs.zip ys).mapM fun (x, y) => lin 1 [(x, 1), (y, 1)]
@@ -254,6 +267,14 @@ def eqTableSteps : List V → VM F (List V)
 
 /-- `eqTableSteps`, one structured operation. -/
 def eqTable (pt : List V) : VM F (List V) := marked .table [] pt id (eqTableSteps pt)
+
+/-- Each word `w` of `used` with `eq(hi, w)`, one structured operation. -/
+def wordProducts (hi : List V) (used : List Nat) : VM F (List (Nat × V)) :=
+  marked .index used hi (·.map (·.2)) (used.mapM fun w => do return (w, ← prod (← eqIndexFactors hi w)))
+
+/-- `Π low · eq(hi, w)` for each word `w` of `words`, one structured operation. -/
+def columnWeights (low hi : List V) (words : List Nat) : VM F (List V) :=
+  marked .columns (low.length :: words) (low ++ hi) id (words.mapM fun w => do prod (low ++ (← eqIndexFactors hi w)))
 
 /-- `pointer_link::bits_point`: the bits of `value` as field constants. -/
 def bitsPoint (value vars : Nat) : VM F (List V) :=
@@ -282,24 +303,11 @@ def SegClaims.freeVars (g : SegClaims F) : Nat := g.seg.vars - g.shared.length
 /-- `SegClaims::point`: the segment point of a point over the free variables. -/
 def SegClaims.point (g : SegClaims F) (free : List V) : List V := free.take g.lo ++ g.shared ++ free.drop g.lo
 
-/-- `SegClaims::target`: `Σ_i β^i v_i`, by Horner's rule from the last value. -/
-def SegClaims.target (g : SegClaims F) (beta : V) : VM F V := do
-  match g.values.reverse with
-  | [] => const 0
-  | v :: vs => vs.foldlM (fun acc v => do add (← mul acc beta) v) v
+/-- `SegClaims::target`: `Σ_i β^i v_i`. -/
+def SegClaims.target (g : SegClaims F) (beta : V) : VM F V := horner g.values beta
 
 /-- `SegClaims::weight_eval`: `Σ_i β^i L_i~(x)`. -/
-def SegClaims.weightEval (g : SegClaims F) (beta : V) (x : List V) : VM F V := do
-  match ← g.weights x with
-  | [] => const 0
-  | l0 :: rest =>
-    let mut pow := beta
-    let mut terms := [l0]
-    for (l, i) in rest.zipIdx do
-      terms := terms ++ [← mul pow l]
-      if i + 1 < rest.length then
-        pow ← mul pow beta
-    sum terms
+def SegClaims.weightEval (g : SegClaims F) (beta : V) (x : List V) : VM F V := do horner (← g.weights x) beta
 
 /-- `PointerLinkCo::verify_batch_in`: the batching challenge, the degree-2
 sum-check over the free variables, the segment's value at its end and the
@@ -365,9 +373,7 @@ def targetClaims (L : Link) (c : Coins) (r tVals : List V) : List (SegClaims F) 
     { seg := p.seg, lo := p.slotVars, shared := r.take p.entryVars, values := (tVals.drop (k * nc)).take nc,
       weights := fun x => do
         let low ← eqFactors c.tauB (x.take 6)
-        p.columns.mapM fun base => do
-          let word := base % 2 ^ p.slotVars / 64 + base / 2 ^ (p.slotVars + p.entryVars) * 2 ^ (p.slotVars - 6)
-          prod (low ++ (← eqIndexFactors (x.drop 6) word)) }
+        columnWeights low (x.drop 6) (p.columns.map p.word) }
 
 /-- `pointer_link::mirror_pi` of each chunk's part of `r`:
 `π_w(x) = Π_h x_h (1 + x_h)`. -/
@@ -418,7 +424,7 @@ def rowClaims (L : Link) (c : Coins) (h : Host) (r point vals : List V) : VM F (
         -- One `eq` product per word the ports name, or the table of `x_≥6` when that is cheaper.
         let wordEq : List (Nat × V) ←
           if used.length * high.length ≤ 2 ^ high.length then
-            used.mapM fun w => do return (w, ← prod (← eqIndexFactors high w))
+            wordProducts high used
           else do
             let table ← eqTable high
             pure (used.map fun w => (w, table.getD w 0))

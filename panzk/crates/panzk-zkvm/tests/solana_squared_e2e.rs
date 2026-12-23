@@ -614,8 +614,20 @@ impl L1 {
         let at = Place { instance: h.instance, epoch: h.epoch, seq: h.seq, inbox_chain: [0; 32] };
         let path = exit_tree(&at, exits).1[i];
         let data = [&[l1::CLAIM][..], &h.seq.to_le_bytes(), &(i as u32).to_le_bytes(), &amount.to_le_bytes(), path.as_flattened()].concat();
-        let accounts = vec![rw(self.vault), rw(self.record(l1::BATCH_SEED, h.seq)), rw(Pubkey::new_from_array(to))];
+        let record = self.record(l1::BATCH_SEED, h.seq);
+        let accounts = vec![rw(self.vault), rw(record), rw(Pubkey::new_from_array(to)), rw(self.paid_for(record, l1::B_PAYER))];
         self.send(&[self.ix(accounts, data)], false)
+    }
+
+    /// Who paid for a record, as it says from byte `at` on; nobody for one that is gone.
+    fn paid_for(&self, record: Pubkey, at: usize) -> Pubkey {
+        self.svm.get_account(&record).and_then(|r| r.data.get(at..at + 32)?.try_into().ok()).map(Pubkey::new_from_array).unwrap_or_default()
+    }
+
+    /// Close the record of deposit `i`, for `to`.
+    fn close_deposit(&mut self, i: u64, to: Pubkey) -> TransactionResult {
+        let accounts = vec![ro(self.vault), rw(self.record(l1::DEPOSIT_SEED, i)), rw(to)];
+        self.send(&[self.ix(accounts, vec![l1::DEPOSIT_CLOSE])], false)
     }
 
     /// Hand off to `next` on signatures over `m`, the entry's signed bytes when the hand-off is good.
@@ -839,8 +851,19 @@ fn deposit_batch_settle_withdraw() {
     let h = settled.header;
     assert!(denied(l.settle(&h, &l.certificate(&h, &[0, 1]), true)));
     let cert = l.certificate(&h, &[0, 2, 3]);
+    // The record of the deposit is what the settlement reads: it stays until then.
+    let (record, paid) = (l.record(l1::DEPOSIT_SEED, 0), l.payer.pubkey());
+    assert!(bad_state(l.close_deposit(0, paid)));
     let done = l.settle(&h, &cert, true).unwrap();
     println!("settled on L1: {} units", done.compute_units_consumed);
+    // Then it is closed, for who paid for it and nobody else, and once.
+    let (stranger, rent) = (l.operator.pubkey(), l.svm.minimum_balance_for_rent_exemption(l1::DEPOSIT_LEN));
+    assert!(bad_state(l.close_deposit(0, stranger)));
+    let was = l.svm.get_balance(&paid).unwrap();
+    let fee = l.close_deposit(0, paid).unwrap().fee;
+    assert_eq!(l.svm.get_balance(&paid).unwrap(), was + rent - fee);
+    assert!(l.svm.get_account(&record).is_none_or(|a| a.lamports == 0));
+    assert!(bad_state(l.close_deposit(0, paid)));
     assert_eq!((l.vault_u64(l1::V_TAKEN), l.vault_u64(l1::V_EXITED)), (10_000_000, 700_000));
     // Settled once.
     assert!(bad_state(l.settle(&h, &cert, true)));
@@ -850,7 +873,12 @@ fn deposit_batch_settle_withdraw() {
     let at = Pubkey::new_from_array(recipient);
     drop(l.svm.airdrop(&at, 1_000_000).unwrap());
     assert!(bad_state(l.claim(&h, &got.exits, 0, 700_001)), "another amount");
+    // The operator settled the batch and paid for its record; the last claim gives that back.
+    let (operator, rent) = (l.operator.pubkey(), l.svm.minimum_balance_for_rent_exemption(l1::BATCH_LEN));
+    let was = l.svm.get_balance(&operator).unwrap();
     println!("claimed on L1: {} units", l.claim(&h, &got.exits, 0, 700_000).unwrap().compute_units_consumed);
+    assert_eq!(l.svm.get_balance(&operator).unwrap(), was + rent);
+    assert!(l.svm.get_account(&l.record(l1::BATCH_SEED, h.seq)).is_none_or(|a| a.lamports == 0));
     assert_eq!(l.svm.get_balance(&at), Some(1_700_000));
     assert_eq!(l.svm.get_balance(&l.vault).unwrap(), held - 700_000);
     assert!(bad_state(l.claim(&h, &got.exits, 0, 700_000)), "claimed twice");
@@ -1259,6 +1287,8 @@ fn nothing_is_done_twice() {
     let (s, _) = Settled::new(&w, &w.chains[&chain], &l.place(), p.finish()).unwrap();
     l.settle(&s.header, &l.certificate(&s.header, &[0, 1, 2]), true).unwrap();
     assert!(l.queue().is_empty());
+    // It pays nobody, so there is no record of it.
+    assert!(l.svm.get_account(&l.record(l1::BATCH_SEED, 0)).is_none());
     // A committee that takes the old deposit again has a header L1's queue does not know.
     let mut twice = n.clone();
     let mut p = twice.propose(&w, queue);
@@ -2326,9 +2356,15 @@ fn pays_who_carried(l: &mut L1, h: &Header, exits: &[Exit], n: u64, worker: Pubk
     let after = l.svm.get_balance(&worker).unwrap();
     assert!(after > held[0], "{after} after {}", held[0]);
     assert!(bad_state(l.claim_to(h, exits, 0, n, worker.to_bytes())), "claimed twice");
+    // The record stays while an exit is left, and goes with the last.
+    let record = l.record(l1::BATCH_SEED, h.seq);
+    assert!(l.svm.get_account(&record).is_some_and(|a| a.data.len() == l1::BATCH_LEN));
     l.claim_to(h, exits, 1, n, worker.to_bytes()).unwrap();
+    assert!(l.svm.get_account(&record).is_none_or(|a| a.lamports == 0));
     assert_eq!(l.svm.get_balance(&l.vault).unwrap(), vault - 2 * n);
-    assert_eq!([signer, name].map(|k| l.svm.get_balance(&k).unwrap()), [held[1], held[2]]);
+    // The signer settled it, and has the record's rent back and nothing else.
+    let rent = l.svm.minimum_balance_for_rent_exemption(l1::BATCH_LEN);
+    assert_eq!([signer, name].map(|k| l.svm.get_balance(&k).unwrap()), [held[1] + rent, held[2]]);
 }
 
 /// The operator signs the settlement of a batch that somebody else ran. What the batch pays its settler goes to who ran it.
@@ -2581,9 +2617,9 @@ fn refuses_a_changed_proof_and_a_false_header<E: SemField>(opening: Opening1) {
     assert_eq!(error_of(l.settle_with(&next, &l.certificate(&next, &all), true, &[check])), DENIED);
 }
 
-/// A key of `limbs` words a value whose program is `ops`, on one turn of the transcript that takes `absorbed` words and draws
+/// A key of `limbs` words a value whose program is `ops`, after the lists `lists`, on one turn of the transcript that takes `absorbed` words and draws
 /// `draws`, and a second that waits for one word more: the program ends waiting for it.
-fn priced_key(limbs: usize, ops: &[u16], absorbed: usize, draws: usize, scalars: &[u64]) -> Vec<u64> {
+fn priced_key(limbs: usize, lists: &[u16], ops: &[u16], absorbed: usize, draws: usize, scalars: &[u64]) -> Vec<u64> {
     use dsig_solana_wire::semvm::key;
     let mut k = vec![0u64; key_word::LEN];
     (k[key_word::MAGIC], k[key_word::LIMBS], k[key_word::ABSORBED], k[key_word::DRAWS], k[key_word::REGS]) = (machine::KEY_MAGIC, limbs as u64, absorbed as u64 + 1, draws as u64, 3_000);
@@ -2591,7 +2627,7 @@ fn priced_key(limbs: usize, ops: &[u16], absorbed: usize, draws: usize, scalars:
         k[at] = k.len() as u64;
         k.extend(words);
     };
-    let ops: Vec<u16> = ops.iter().copied().chain([machine::op::WORD as u16, absorbed as u16, 0, 0, 0, 0, machine::op::END as u16]).collect();
+    let ops: Vec<u16> = lists.iter().chain(ops).copied().chain([machine::op::WORD as u16, absorbed as u16, 0, 0, 0, 0, machine::op::END as u16]).collect();
     table(key_word::OPS, ops.chunks(4).map(|c| c.iter().rev().fold(0, |w, u| w << 16 | *u as u64)).collect());
     table(key_word::TURNS, key::packed(&[[absorbed as u64, draws as u64], [1, 0]]));
     table(key_word::SCALARS, scalars.iter().map(|x| key::scalar(*x)).collect());
@@ -2599,11 +2635,14 @@ fn priced_key(limbs: usize, ops: &[u16], absorbed: usize, draws: usize, scalars:
     table(key_word::FROB_X, x);
     table(key_word::FROB_Y, y);
     (k[key_word::OPS + 1], k[key_word::TURNS + 1], k[key_word::SCALARS + 1]) = (ops.len() as u64, 2, scalars.len() as u64);
+    k[key_word::START] = lists.len() as u64;
+    // One constant of the field.
+    k[key_word::CONSTS] = k[key_word::SCALARS];
     k
 }
 
 /// The machine counts what it spends by its own prices, and a transaction's limit is the validator's count. For each kind of work,
-/// in both fields: no call takes more units than the machine was given for it, and what the prices leave unused is said.
+/// in both fields: the program computes there what the machine computes here, no call takes more units than the machine was given for it, and what the prices leave unused is said.
 #[test]
 fn the_prices_of_a_check_cover_what_l1_counts() {
     use machine::op;
@@ -2617,6 +2656,19 @@ fn the_prices_of_a_check_cover_what_l1_counts() {
     let ends = [0, constants.len() as u64, (constants.len() + terms.len()) as u64];
     let units = [constants, terms].concat();
     let book: Vec<u64> = [machine::BOOK_MAGIC, 2].into_iter().chain(ends).chain(units.chunks(4).map(|c| c.iter().rev().fold(0, |w, u| w << 16 | *u as u64))).collect();
+    // After a unit that is none of theirs: 300 indices of 9 coordinates; 200 blocks of 22 coordinates; and a claim's tiling of three covers
+    // of 8 variables by eleven of 13.
+    let mut lists: Vec<u16> = [0].into_iter().chain((0..300u16).map(|i| i.wrapping_mul(211) % 512)).collect();
+    let blocks = lists.len() as u16;
+    lists.extend((0..200u16).flat_map(|i| [6 + i % 17, i.wrapping_mul(181) & ((1 << 6) - 1)]));
+    let tiling = lists.len() as u16;
+    lists.extend([8, 3, 13, 11, 7, 0, 3, 16, 1, 68]);
+    lists.extend([12u16, 11, 10, 9, 8, 4, 3, 2, 1, 0].into_iter().scan(0u16, |at, free| {
+        let is = [free, *at >> free];
+        *at += 1 << free;
+        Some(is)
+    }).flatten().chain([1 << 8, 7967]));
+    lists.extend((0..33u16).map(|i| i * 5));
     for limbs in [3usize, 5] {
         let d = limbs as u16;
         // Registers 0..12 are drawn values; a value read is the next of the absorbed.
@@ -2625,13 +2677,33 @@ fn the_prices_of_a_check_cover_what_l1_counts() {
         let (n, most) = (22u16, 28u16);
         // The table of ten of them, then a region's places.
         let (table, places) = ([op::TABLE as u16 | 10 << 8, 100, 1 << 10, 0], [op::PLACES as u16, 1_200, 500, 100, 10, 11]);
-        let work: [(&str, Vec<u16>, usize); 13] = [
+        let work: [(&str, Vec<u16>, usize); 19] = [
             ("two tables of ten variables", [table, table].concat(), 0),
             ("a table and the weights of 1,500 places", [&table[..], &places].concat(), 0),
             ("96 rounds of degree 2", (0..8).flat_map(|i| [op::ROUNDS as u16 | 2 << 8, 100, 12, 0, i * 24 * d, 0, 0]).collect(), 192 * limbs),
             ("48 rounds of degree 6", (0..4).flat_map(|i| [op::ROUNDS as u16 | 6 << 8, 100, 12, 0, i * 72 * d, 0, 0]).collect(), 288 * limbs),
             ("96 rounds of two messages", (0..8).flat_map(|i| [op::QUADS as u16, 100, 12, 0, i * 24 * d, 0]).collect(), 192 * limbs),
             ("the rows of a region", [&table[..], &places, &[op::CONSTANTS as u16, 50, 0, 1_200, 100, op::ROWS as u16, 51, 1, 1_200, 100, 0]].concat(), 0),
+            ("4 sums of 400 values by powers", [&table[..], &[op::HORNER as u16, 50, 400, 100, 1].repeat(4)].concat(), 0),
+            ("400 values scaled, 4 times", [&table[..], &[op::SCALE as u16, 1_200, 400, 100, 1].repeat(4)].concat(), 0),
+            ("4 times 400 products of two rows", [&table[..], &[op::INNER as u16, 50, 400, 100, 600].repeat(4)].concat(), 0),
+            (
+                "products of runs, gathered and by themselves",
+                (0..100)
+                    .flat_map(|i| {
+                        let runs = [op::PROD as u16 | 3 << 8, 50, 5 << 13, 6, 6 << 13, 0xC000, i % 8, 9];
+                        let gather = [op::GATHER as u16 | 4 << 8, 51, 0, machine::NONE, 5, 6, 7, 8];
+                        [&runs[..], &gather, &[op::DOT as u16 | 2 << 8, 1, 52, 1, 2, 3, 4, 5]].concat()
+                    })
+                    .collect(),
+                0,
+            ),
+            ("300 indices from two tables", [&table[..], &[op::INDEX as u16 | 4 << 8, 1_200, 300, 1, 100, 200].repeat(4)].concat(), 0),
+            (
+                "a layout's selectors and the weights of eight claims",
+                [&table[..], &[op::SELECTORS as u16 | 22 << 8, 1_200, 200, blocks, 100], &[op::TILING as u16 | 27 << 8, 50, tiling, 200, 300, 1_200].repeat(8)].concat(),
+                0,
+            ),
             ("1,500 products", (0..1500).flat_map(|i| [op::MUL as u16, 8 + i % 8, i % 8, (i + 3) % 8]).collect(), 0),
             ("1,500 products added", (0..1500).flat_map(|i| [op::MUL_ADD as u16, 8 + i % 8, i % 8, (i + 1) % 8, (i + 3) % 8]).collect(), 0),
             (
@@ -2652,7 +2724,7 @@ fn the_prices_of_a_check_cover_what_l1_counts() {
         ];
         let scalars: Vec<u64> = (1..24u64).map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15)).collect();
         for (what, ops, absorbed) in work {
-            let mut key = priced_key(limbs, &[drawn.clone(), ops].concat(), absorbed, 12 * limbs, &scalars);
+            let mut key = priced_key(limbs, &lists, &[drawn.clone(), ops].concat(), absorbed, 12 * limbs, &scalars);
             key[key_word::BOOK..key_word::BOOK + 4].copy_from_slice(&dsig_solana_wire::semvm::key::digest(&book));
             let proof: Vec<u64> = (0..absorbed as u64 + 1).map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x5555).collect();
             // By the machine's prices.
@@ -2660,6 +2732,7 @@ fn the_prices_of_a_check_cover_what_l1_counts() {
             let mut account = vec![0; states + proof.len()];
             (account[machine::c::MAGIC], account[machine::c::PHASE], account[machine::c::PROOF]) = (machine::CHECK_MAGIC, machine::PROGRAM, proof.len() as u64);
             account[states..].copy_from_slice(&proof);
+            account[machine::c::ABSORBED] = key[key_word::ABSORBED];
             let mut priced = Vec::new();
             loop {
                 let (done, left) = machine::spend(&H, &key, &book, &mut account, CRANK as u64, absorbed as u64).unwrap();
@@ -2676,6 +2749,10 @@ fn the_prices_of_a_check_cover_what_l1_counts() {
             l.put(check, &proof[..absorbed.max(1)]);
             let counted: Vec<u64> = priced.iter().map(|_| l.crank(&sealed, check, None, absorbed).unwrap().compute_units_consumed).collect();
             assert!(counted.iter().all(|c| *c <= CRANK_LIMIT as u64), "{what}: {counted:?}");
+            // The program leaves what the machine leaves here: every register, and where it is.
+            let there = l.svm.get_account(&check).unwrap().data;
+            let of = 8 * machine::c::AT..8 * states;
+            assert!(there[of.clone()] == machine::bytes(&account)[of], "{limbs} words, {what}: the program computes another value");
             assert!(counted.iter().zip(&priced).all(|(c, p)| c <= p), "{limbs} words, {what}: counted {counted:?}, priced {priced:?}");
             let (c, p) = (counted.iter().sum::<u64>(), priced.iter().sum::<u64>());
             println!("{limbs} words, {what}: {c} units counted, {p} priced ({}%), in {} calls", 100 * c / p, priced.len());
@@ -3037,7 +3114,8 @@ impl L1 {
     }
 
     fn reclaim(&mut self, i: u64, to: Address) -> TransactionResult {
-        let accounts = vec![rw(self.vault), rw(self.record(l1::DEPOSIT_SEED, i)), rw(Pubkey::new_from_array(to))];
+        let record = self.record(l1::DEPOSIT_SEED, i);
+        let accounts = vec![rw(self.vault), rw(record), rw(Pubkey::new_from_array(to)), rw(self.paid_for(record, l1::D_PAYER))];
         self.send(&[self.ix(accounts, vec![l1::RECLAIM])], false)
     }
 
@@ -3151,11 +3229,10 @@ fn a_dead_committee_locks_nothing() {
     // The deposits no batch took, each once, to whom its record names; the ones a batch took are the ledger's.
     assert!(bad_state(l.reclaim(3, carol)));
     assert!(bad_state(l.reclaim(5, bob)));
-    let kept = l.svm.minimum_balance_for_rent_exemption(l1::DEPOSIT_LEN);
     for (i, to, n) in [(5, maker, 3_000_000), (4, carol, 2_000_000), (6, bob, 1_500_000)] {
         let was = l.svm.get_balance(&Pubkey::new_from_array(to)).unwrap_or(0);
         l.reclaim(i, to).unwrap();
-        assert_eq!(l.svm.get_balance(&Pubkey::new_from_array(to)), Some(was + n + kept));
+        assert_eq!(l.svm.get_balance(&Pubkey::new_from_array(to)), Some(was + n));
         assert!(bad_state(l.reclaim(i, to)));
     }
     // The settled exit, once.

@@ -75,8 +75,10 @@ pub enum Node {
     Prod(Vec<Id>),
     /// A structured operation. Its values are [`Node::Out`]s.
     Loop(Box<Loop>),
-    /// The value `.1` of the structured operation `.0`.
+    /// The value `.1` of the structured operation `.0`. Those past a body's last are what it checks to be zero.
     Out(Id, u32),
+    /// In a body, a value it is given.
+    Arg(u32),
 }
 
 /// A structured operation of a program (Lean `TransparentVm.Mark`), which the machine runs as a loop.
@@ -102,6 +104,24 @@ pub enum Kind {
     /// values by word, then those by shift.
     Constants { entry: u16, places: u32 },
     Rows { entry: u16, places: u32, words: u32 },
+    /// A computation that occurs more than once, by its number: it leaves `outs` values.
+    Body { body: u32, outs: u32 },
+    /// `eq(x, i)` for the `n` indices `i` that the key's lists have from `list` on, from the tables of the low `low` coordinates and
+    /// of the others: `lows` values of the first, then those of the second.
+    Index { list: u16, n: u32, low: u32, lows: u32 },
+    /// `eq` at the point of the place of each of `n` pieces of a tiling, in the order of their places, which the lists have from `list`
+    /// on. After them come as many values as the deepest is deep, and one, which nothing reads.
+    Selectors { list: u16, n: u32, depth: u32 },
+    /// The weight of a claim on a segment of `vars` variables, whose tiling the lists have from `list` on: its point there, then the
+    /// table's point, `point` coordinates, then the selectors. After it the machine keeps what it knows of the `covers` of the axes and
+    /// of the first one's variables, which nothing reads.
+    Tiling { list: u16, vars: u32, point: u32, covers: u32 },
+    /// The sum of the values but the last, each by a power of the last, from the zeroth on.
+    Horner,
+    /// The products of the first half of the values, each with one of the second, added up.
+    Dot,
+    /// The first value times each of the others.
+    Scale,
 }
 
 pub struct Graph {
@@ -422,7 +442,7 @@ pub fn factor(g: &Graph, roots: &[Id]) -> (Graph, Vec<Id>) {
     })
 }
 
-/// Products as a tree of products of two, the pairs in most products made once.
+/// Products of what is left once the pairs in most products are made once.
 pub fn pair(g: &Graph, roots: &[Id]) -> (Graph, Vec<Id>) {
     // The factors of every product, over the values and the pairs made so far.
     let order = g.order(roots);
@@ -492,19 +512,12 @@ pub fn pair(g: &Graph, roots: &[Id]) -> (Graph, Vec<Id>) {
             made.insert(y, i);
             i
         }
-        let mut acc = None;
-        for y in f {
-            let y = name(*y, base, &pairs, &mut made, g, to);
-            acc = Some(match acc {
-                None => y,
-                Some(a) => g.mul(a, y),
-            });
-        }
-        acc.expect("a factor")
+        let f: Vec<Id> = f.iter().map(|y| name(*y, base, &pairs, &mut made, g, to)).collect();
+        g.prod(f)
     })
 }
 
-/// The passes above until they gain nothing.
+/// The passes above, each as often as it has been found to gain.
 pub fn shrink(mut g: Graph, mut roots: Vec<Id>) -> (Graph, Vec<Id>) {
     for f in [flatten, interpolate, flatten, factor, flatten, factor, flatten, pair] {
         (g, roots) = f(&g, &roots);

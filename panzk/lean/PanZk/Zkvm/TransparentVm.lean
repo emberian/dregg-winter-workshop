@@ -114,6 +114,18 @@ inductive Kind where
   | index
   /-- A computation that occurs more than once: its steps, read from its own first words, are the same each time. -/
   | body
+  /-- `eq` of the place of each piece of a layout's tiling at a point of the table (`TransparentClosing.pieceSelectors`). -/
+  | selectors
+  /-- The weight of a claim's point at a point of the table, through the tiling (`TransparentClosing.tilingWeight`). -/
+  | tiling
+  /-- `Σ_i β^i x_i`, the values and then `β`. -/
+  | horner
+  /-- `Σ_i x_i y_i`, the `x` and then the `y`. -/
+  | dot
+  /-- For each index `i` of `params` past the first the product of the first `params[0]` values and `eq(x, i)` at the others. -/
+  | columns
+  /-- The first value times each of the others. -/
+  | scale
   deriving Repr, DecidableEq
 
 /-- Run `m` and note that its steps are one structured operation. -/

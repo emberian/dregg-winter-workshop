@@ -16,6 +16,7 @@ use alloc::{boxed::Box, collections::{BTreeMap, BTreeSet}, format, string::{Stri
 
 use super::graph::{E, Graph, Id, Kind, Loop, Node, ONE, ZERO, add, gf64_inv, gf64_mul, mul, shrink};
 use super::machine::{self, BOOK_MAGIC, CONST, KEY_MAGIC, MAX_STAGES, NONE, STATEMENT_WORDS, c, from_tower, k, op, state_words, to_tower, varies};
+use core::cell::RefCell;
 use crate::keccak::{HostKeccak256, Keccak256Oracle};
 
 /// What a verifier does to its transcript, a word at a time.
@@ -60,7 +61,7 @@ type Made<T> = Result<T, String>;
 
 // --- Lean's programs ---
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Op {
     Input(u8, u32),
     Const(E),
@@ -70,8 +71,18 @@ enum Op {
     Word(u32, u64),
 }
 
+/// A computation that occurs more than once, apart from where: its operations read the transcript from its own first words on, in the
+/// order the words are drawn, and name first the values it is given, then its own. What it leaves, and its structured operations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Body {
+    args: usize,
+    ops: Vec<Op>,
+    outs: Vec<u32>,
+    spans: Vec<Span>,
+}
+
 /// A structured operation of a run: its steps `first..last`, its parameters, and the values it reads and leaves.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Span {
     kind: u8,
     first: usize,
@@ -89,9 +100,17 @@ mod kind {
     pub const PLACES: u8 = 3;
     pub const CONSTANTS: u8 = 4;
     pub const ROWS: u8 = 5;
+    pub const INDEX: u8 = 6;
+    pub const BODY: u8 = 7;
+    pub const SELECTORS: u8 = 8;
+    pub const TILING: u8 = 9;
+    pub const HORNER: u8 = 10;
+    pub const DOT: u8 = 11;
+    pub const COLUMNS: u8 = 12;
+    pub const SCALE: u8 = 13;
 }
 
-/// A run: its first absorbed word, one past its last, its operations, and those that are structured, none inside another, in order.
+/// A run: its first absorbed word, one past its last, its operations, and those that are structured, an outer one before those inside.
 struct Step {
     first: u32,
     last: u32,
@@ -172,6 +191,7 @@ fn steps(r: &mut Reader<'_>, limbs: usize) -> Made<Vec<Step>> {
                 spans.push(Span { kind, first, last, params, args, outs });
             }
         }
+        spans.sort_by_key(|s: &Span| (s.first, core::cmp::Reverse(s.last)));
         steps.push(Step { first, last, ops, spans });
     }
     Ok(steps)
@@ -245,66 +265,285 @@ struct Checks {
     words: Vec<(u32, u64)>,
 }
 
+/// What the structured operations of the programs are made of: the book's entries, the bodies, and which body each is that starts at a
+/// step of a run.
+struct Parts<'a> {
+    entries: Vec<&'a [u16]>,
+    bodies: Vec<Body>,
+    calls: BTreeMap<(usize, usize), usize>,
+    /// The lists of a room that its loops run over, in units; of each list, where it starts.
+    lists: RefCell<(Vec<u16>, BTreeMap<Vec<u16>, u16>)>,
+    /// The layout each list of selectors is of.
+    layouts: RefCell<BTreeMap<u16, Vec<Segment>>>,
+}
+
+/// A segment of a layout's tiling as the machine runs over it: its variables, the index of its block, and its list.
+#[derive(Clone, Debug)]
+struct Segment {
+    vars: u32,
+    sel: u64,
+    list: Option<u16>,
+    /// Covers of both axes, and variables of the first.
+    covers: u32,
+}
+
+/// How many values `ops` make.
+fn made(ops: &[Op]) -> usize {
+    ops.iter().filter(|o| !matches!(o, Op::Zero(_) | Op::Word(..))).count()
+}
+
+/// The first words of the transcript that `ops` read, absorbed and drawn.
+fn first_words(ops: &[Op], drawn: &BTreeMap<u32, u32>) -> (Option<u32>, Option<u32>) {
+    let first = |s: u8| ops.iter().filter_map(|o| if let Op::Input(t, at) = o { (*t == s).then(|| if s == 1 { drawn.get(at).copied() } else { Some(*at) })? } else { None }).min();
+    (first(0), first(1))
+}
+
+impl Body {
+    /// The computation of `span` in `step`, if it reads nothing but the transcript and what it is given.
+    fn of(step: &Step, span: &Span, drawn: &BTreeMap<u32, u32>) -> Option<Self> {
+        let (ops, before) = (&step.ops[span.first..span.last], made(&step.ops[..span.first]) as u32);
+        let (a, d) = first_words(ops, drawn);
+        let (a, d, args) = (a.unwrap_or(0), d.unwrap_or(0), span.args.len() as u32);
+        let given: BTreeMap<u32, u32> = span.args.iter().enumerate().rev().map(|(i, x)| (*x, i as u32)).collect();
+        let name = |x: &u32| if *x >= before { Some(x - before + args) } else { given.get(x).copied() };
+        let names = |l: &[u32]| l.iter().map(name).collect::<Option<Vec<_>>>();
+        let ops = ops
+            .iter()
+            .map(|o| {
+                Some(match o {
+                    Op::Input(0, at) => Op::Input(0, at - a),
+                    Op::Input(1, at) => Op::Input(1, drawn.get(at)? - d),
+                    Op::Input(..) | Op::Word(..) => return None,
+                    Op::Const(c) => Op::Const(*c),
+                    Op::Lin(c, t) => Op::Lin(*c, t.iter().map(|(x, k)| Some((name(x)?, *k))).collect::<Option<_>>()?),
+                    Op::Mul(x, y) => Op::Mul(name(x)?, name(y)?),
+                    Op::Zero(x) => Op::Zero(name(x)?),
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let inner = step.spans.iter().filter(|s| s.kind != kind::BODY && s.first >= span.first && s.last <= span.last);
+        let spans = inner
+            .map(|s| Some(Span { first: s.first - span.first, last: s.last - span.first, args: names(&s.args)?, outs: names(&s.outs)?, ..s.clone() }))
+            .collect::<Option<_>>()?;
+        Some(Body { args: args as usize, ops, outs: names(&span.outs)?, spans })
+    }
+}
+
+impl<'a> Parts<'a> {
+    /// Those of `p`: a body is a computation that occurs twice.
+    fn of(p: &Programs, entries: Vec<&'a [u16]>, drawn: &BTreeMap<u32, u32>) -> Self {
+        let mut all: Vec<(Body, Vec<(usize, usize)>)> = Vec::new();
+        for (i, s) in p.steps.iter().enumerate() {
+            for span in s.spans.iter().filter(|s| s.kind == kind::BODY) {
+                let Some(b) = Body::of(s, span, drawn) else { continue };
+                match all.iter_mut().find(|x| x.0 == b) {
+                    Some(x) => x.1.push((i, span.first)),
+                    None => all.push((b, vec![(i, span.first)])),
+                }
+            }
+        }
+        all.retain(|b| b.1.len() > 1);
+        let calls = all.iter().enumerate().flat_map(|(n, b)| b.1.iter().map(move |at| (*at, n))).collect();
+        Parts { entries, bodies: all.into_iter().map(|b| b.0).collect(), calls, lists: RefCell::default(), layouts: RefCell::default() }
+    }
+
+    /// Where the lists have `list`. The first unit of the code is none of theirs.
+    fn list(&self, list: Vec<u16>) -> Made<u16> {
+        let (all, at) = &mut *self.lists.borrow_mut();
+        if let Some(i) = at.get(&list) {
+            return Ok(*i);
+        }
+        let i = u16::try_from(1 + all.len()).map_err(|_| "lists too long")?;
+        all.extend(&list);
+        at.insert(list, i);
+        Ok(i)
+    }
+
+    /// The selectors of a tiling's pieces (Lean `TransparentClosing.flatTiling`) at a point of `vars` coordinates: their list, how many,
+    /// the depth of the deepest, and which of them each piece's is.
+    fn selectors(&self, tiling: &[u64], vars: u32) -> Made<(u16, u32, Vec<u32>)> {
+        struct Piece {
+            part: usize,
+            vars: u32,
+            sel: u64,
+            /// By axis: the free variables and the offset; or no free ones, and from where on it is one entry.
+            covers: Vec<(bool, u32, u64)>,
+        }
+        let mut at = tiling.iter().copied();
+        let mut next = || at.next().ok_or("a tiling that ends early".to_string());
+        let mut segments = Vec::new();
+        for _ in 0..next()? {
+            let (vars, sel) = (next()? as u32, next()?);
+            let parts = (0..next()?).map(|_| (0..next()?).map(|_| next().map(|x| x as u32)).collect::<Made<Vec<_>>>()).collect::<Made<Vec<_>>>()?;
+            let mut pieces = Vec::new();
+            for _ in 0..next()? {
+                let (part, vars, sel) = (next()? as usize, next()? as u32, next()?);
+                let axes = parts.get(part).ok_or("a piece of no part")?.len();
+                let covers = (0..axes).map(|_| Ok(if next()? == 0 { (true, next()? as u32, next()?) } else { (false, 0, next()?) })).collect::<Made<Vec<_>>>()?;
+                pieces.push(Piece { part, vars, sel, covers });
+            }
+            segments.push((vars, sel, parts, pieces));
+        }
+        // By place: one that starts as the one before does shares its products.
+        let all: Vec<&Piece> = segments.iter().flat_map(|s| &s.3).collect();
+        let mut order: Vec<usize> = (0..all.len()).collect();
+        order.sort_by_key(|i| (all[*i].sel << all[*i].vars, all[*i].vars));
+        let mut list = Vec::new();
+        for i in &order {
+            let p = all[*i];
+            if p.vars > vars || vars - p.vars > 27 || p.sel >> (vars - p.vars) != 0 {
+                return Err("a piece past what a key places".into());
+            }
+            list.extend([(vars - p.vars) as u16 | ((p.sel >> 16) as u16) << 5, p.sel as u16]);
+        }
+        let mut place = vec![0u32; all.len()];
+        order.iter().enumerate().for_each(|(k, i)| place[*i] = k as u32);
+        let depth = all.iter().map(|p| vars - p.vars).max().unwrap_or(0);
+        let mut first = 0;
+        let mut of = Vec::new();
+        for (vars, sel, parts, pieces) in &segments {
+            let here = &place[first..first + pieces.len()];
+            first += pieces.len();
+            // A grid: each cover of the first axis with each of the second, if there is one.
+            let grid = || {
+                let axes = parts.first().filter(|a| parts.len() == 1 && (1..=2).contains(&a.len()) && pieces.iter().all(|p| p.part == 0))?;
+                let mut covers: [Vec<(bool, u32, u64)>; 2] = [Vec::new(), Vec::new()];
+                for p in pieces {
+                    p.covers.iter().zip(&mut covers).for_each(|(c, all)| if !all.contains(c) { all.push(*c) });
+                }
+                if axes.len() == 1 {
+                    covers[1].push((true, 0, 0));
+                }
+                let whole = |i: usize| (covers[0][i / covers[1].len()], covers[1][i % covers[1].len()]);
+                let is = pieces.len() == covers[0].len() * covers[1].len() && pieces.iter().enumerate().all(|(i, p)| p.covers[0] == whole(i).0 && p.covers.get(1).is_none_or(|c| *c == whole(i).1));
+                // Each axis from its first entry on, without a gap: what a cover of one entry repeats is all that the others leave.
+                let runs = covers.iter().zip([axes[0], *axes.get(1).unwrap_or(&0)]).all(|(c, a)| {
+                    a <= 16 && c.iter().enumerate().try_fold(0, |at, (i, (block, free, offset))| (at == *offset && (*block || i + 1 == c.len())).then_some(at + (1u64 << free))).is_some()
+                });
+                if !is || !runs {
+                    return None;
+                }
+                let mut l = vec![axes[0] as u16, covers[0].len() as u16, *axes.get(1).unwrap_or(&0) as u16, covers[1].len() as u16];
+                for (block, free, offset) in covers.iter().flatten() {
+                    l.extend([*free as u16 | u16::from(!block) << 8, (offset >> free) as u16]);
+                }
+                l.extend(here.iter().map(|x| *x as u16));
+                Some(l)
+            };
+            let grid = grid();
+            let covers = grid.as_ref().map_or(0, |l| (l[0] + l[1] + l[3]) as u32);
+            of.push(Segment { vars: *vars, sel: *sel, list: grid.map(|l| self.list(l)).transpose()?, covers });
+        }
+        let list = self.list(list)?;
+        self.layouts.borrow_mut().insert(list, of);
+        Ok((list, depth, place))
+    }
+}
+
 /// The programs as one graph. A value a run exports to the claim batch is that value, and a bit of the statement is that bit, so the
 /// checks that say so are none.
 ///
-/// With the entries of a book, the structured operations are [`Loop`]s; without, everything is the steps it is made of.
-fn assemble(p: &Programs, limbs: usize, drawn: &BTreeMap<u32, u32>, book: Option<&[&[u16]]>) -> Made<(Checks, BTreeMap<u32, Id>)> {
+/// With `parts`, the structured operations are [`Loop`]s; without, everything is the steps it is made of.
+fn assemble(p: &Programs, limbs: usize, drawn: &BTreeMap<u32, u32>, parts: Option<&Parts<'_>>) -> Made<(Checks, BTreeMap<u32, Id>)> {
     let mut out = Checks { g: Graph::new(limbs), zero: Vec::new(), words: Vec::new() };
     let mut exports: BTreeMap<u32, Id> = BTreeMap::new();
-    for Step { ops, spans, .. } in &p.steps {
-        let mut v: Vec<Id> = Vec::new();
-        let mut spans = spans.iter().filter(|_| book.is_some()).peekable();
-        let mut past = 0;
-        for (i, o) in ops.iter().enumerate() {
-            if i < past {
-                continue;
-            }
-            let g = &mut out.g;
-            if let (Some(span), Some(book)) = (spans.next_if(|s| s.first == i), book) {
-                if let Some(l) = structured(g, span, ops, &v, drawn, book)? {
-                    let made = ops[span.first..span.last].iter().filter(|o| !matches!(o, Op::Zero(_) | Op::Word(..))).count();
-                    let before = v.len();
-                    // A value inside that nothing outside is told of is none.
-                    v.resize(before + made, Id::MAX);
-                    for (j, x) in span.outs.iter().enumerate().filter(|x| *x.1 as usize >= before) {
-                        v[*x as usize] = g.put(Node::Out(l, j as u32));
-                    }
-                    past = span.last;
-                    continue;
-                }
-            }
-            let x = match o {
-                Op::Input(0, at) => g.put(Node::Absorbed(*at)),
-                Op::Input(1, at) => g.put(Node::Drawn(*drawn.get(at).ok_or("a program reads a word nobody draws")?)),
-                Op::Input(2, at) => match p.bit(*at) {
-                    Some((w, b)) => g.put(Node::Bit(w, b)),
-                    None => match exports.get(at) {
-                        Some(x) => *x,
-                        None => g.put(Node::Given(*at)),
-                    },
-                },
-                Op::Input(..) => return Err("a program reads a fourth stream".into()),
-                Op::Const(c) => g.constant(*c),
-                Op::Lin(c, t) => g.sum(*c, t.iter().map(|(i, k)| (v[*i as usize], *k)).collect::<Vec<_>>()),
-                Op::Mul(a, b) => g.mul(v[*a as usize], v[*b as usize]),
-                Op::Zero(a) => {
-                    out.zero(v[*a as usize], &mut exports)?;
-                    continue;
-                }
-                Op::Word(at, w) => {
-                    out.words.push((*at, *w));
-                    continue;
-                }
-            };
-            v.push(x);
-        }
+    for (i, s) in p.steps.iter().enumerate() {
+        out.lay(&s.ops, &s.spans, Vec::new(), Some((p, drawn, &mut exports)), parts, i)?;
     }
     let used = out.g.order(&out.zero);
     if used.iter().any(|x| matches!(out.g.get(*x), Node::Given(_))) {
         return Err("a program reads a value nothing exports".into());
     }
     Ok((out, exports))
+}
+
+/// What a run has beside its own values: the programs, the drawn word at each of the duplex's offsets, and the values exported so far.
+type Around<'a> = (&'a Programs, &'a BTreeMap<u32, u32>, &'a mut BTreeMap<u32, Id>);
+
+impl Checks {
+    /// Lay `ops` over the graph, after the values `v`: of the run `step`, or without `around` of a body. The values.
+    fn lay(&mut self, ops: &[Op], spans: &[Span], mut v: Vec<Id>, mut around: Option<Around<'_>>, parts: Option<&Parts<'_>>, step: usize) -> Made<Vec<Id>> {
+        let mut past = 0;
+        let mut spans = spans.iter().filter(|_| parts.is_some()).peekable();
+        for (i, o) in ops.iter().enumerate() {
+            if i < past {
+                continue;
+            }
+            while let (Some(span), Some(parts)) = (spans.next_if(|s| s.first <= i), parts) {
+                if span.first < i {
+                    continue;
+                }
+                let steps = &ops[span.first..span.last];
+                let at = match &around {
+                    Some((_, drawn, _)) => first_words(steps, drawn),
+                    None => {
+                        let first = |s: u8| steps.iter().filter_map(|o| if let Op::Input(t, at) = o { (*t == s).then_some(*at) } else { None }).min();
+                        (first(0), first(1))
+                    }
+                };
+                let g = &mut self.g;
+                let l = if span.kind == kind::BODY {
+                    let Some(body) = parts.calls.get(&(step, span.first)).filter(|_| around.is_some()) else { continue };
+                    let args = span.args.iter().map(|x| v[*x as usize]).collect();
+                    let kind = Kind::Body { body: *body as u32, outs: span.outs.len() as u32 };
+                    Some(g.put(Node::Loop(Box::new(Loop { kind, args, at: (at.0.unwrap_or(0), at.1.unwrap_or(0)) }))))
+                } else {
+                    structured(g, span, &v, at, parts)?
+                };
+                let Some(l) = l else { continue };
+                // The selectors are in the order of their places.
+                let place = match g.get(l) {
+                    Node::Loop(x) if span.kind == kind::SELECTORS => parts.selectors(&span.params, x.args.len() as u32)?.2,
+                    _ => (0..span.outs.len() as u32).collect(),
+                };
+                let before = v.len();
+                // A value inside that nothing outside is told of is none.
+                v.resize(before + made(steps), Id::MAX);
+                for (j, x) in span.outs.iter().enumerate().filter(|x| *x.1 as usize >= before) {
+                    v[*x as usize] = g.put(Node::Out(l, place[j]));
+                }
+                for j in 0..steps.iter().filter(|o| matches!(o, Op::Zero(_))).count() {
+                    self.zero.push(g.put(Node::Out(l, (span.outs.len() + j) as u32)));
+                }
+                past = span.last;
+                break;
+            }
+            if i < past {
+                continue;
+            }
+            let g = &mut self.g;
+            let x = match (o, &mut around) {
+                (Op::Input(0, at), _) => g.put(Node::Absorbed(*at)),
+                (Op::Input(1, at), None) => g.put(Node::Drawn(*at)),
+                (Op::Input(1, at), Some((_, drawn, _))) => g.put(Node::Drawn(*drawn.get(at).ok_or("a program reads a word nobody draws")?)),
+                (Op::Input(2, at), Some((p, _, exports))) => match p.bit(*at) {
+                    Some((w, b)) => g.put(Node::Bit(w, b)),
+                    None => match exports.get(at) {
+                        Some(x) => *x,
+                        None => g.put(Node::Given(*at)),
+                    },
+                },
+                (Op::Input(..), _) => return Err("a program reads a fourth stream".into()),
+                (Op::Const(c), _) => g.constant(*c),
+                (Op::Lin(c, t), _) => g.sum(*c, t.iter().map(|(i, k)| (v[*i as usize], *k)).collect::<Vec<_>>()),
+                (Op::Mul(a, b), _) => g.mul(v[*a as usize], v[*b as usize]),
+                (Op::Zero(a), Some((_, _, exports))) => {
+                    self.zero(v[*a as usize], exports)?;
+                    continue;
+                }
+                (Op::Zero(a), None) => {
+                    self.zero.push(v[*a as usize]);
+                    continue;
+                }
+                (Op::Word(at, w), _) => {
+                    self.words.push((*at, *w));
+                    continue;
+                }
+            };
+            v.push(x);
+        }
+        Ok(v)
+    }
 }
 
 /// The entries of a region's rows in a book: its constants, each with its places; and its terms, by word and then by shift.
@@ -373,22 +612,43 @@ fn entries(book: &[u64]) -> Made<Vec<&[u16]>> {
     Ok(at.windows(2).map(|w| &units[w[0] as usize..w[1] as usize]).collect())
 }
 
+/// `eq` at the point `x` of each index of `list`, as two tables and a product each, where that is fewer products than each by itself.
+fn products(g: &mut Graph, list: &[u64], x: &[Id], parts: &Parts<'_>) -> Made<Option<Id>> {
+    let (vars, n) = (x.len() as u32, list.len() as u32);
+    let low = vars / 2;
+    if !(4..=16).contains(&vars) || n + (1 << low) + (1 << (vars - low)) >= n * (vars - 1) {
+        return Ok(None);
+    }
+    let most = |f: &dyn Fn(u64) -> u64| list.iter().map(|x| f(*x)).max().unwrap_or(0) as u32 + 1;
+    let (lows, highs) = (most(&|x| x & ((1 << low) - 1)), most(&|x| x >> low));
+    let mut args = Vec::new();
+    for (half, len) in [(&x[..low as usize], lows), (&x[low as usize..], highs)] {
+        let t = g.put(Node::Loop(Box::new(Loop { kind: Kind::Table, args: half.to_vec(), at: (0, 0) })));
+        args.extend((0..len).map(|i| g.put(Node::Out(t, i))));
+    }
+    let list = parts.list(list.iter().map(|x| *x as u16).collect())?;
+    Ok(Some(g.put(Node::Loop(Box::new(Loop { kind: Kind::Index { list, n, low, lows }, args, at: (0, 0) })))))
+}
+
 /// The structured operation of `span`, a value of the graph, if the machine runs its kind.
-fn structured(g: &mut Graph, span: &Span, ops: &[Op], v: &[Id], drawn: &BTreeMap<u32, u32>, book: &[&[u16]]) -> Made<Option<Id>> {
+fn structured(g: &mut Graph, span: &Span, v: &[Id], words: (Option<u32>, Option<u32>), parts: &Parts<'_>) -> Made<Option<Id>> {
     let mut args: Vec<Id> = span.args.iter().map(|x| v[*x as usize]).collect();
-    let first = |s: u8| ops[span.first..span.last].iter().find_map(|o| if let Op::Input(t, at) = o { (*t == s).then_some(*at) } else { None });
+    // Sums over the statement's bits have instructions of their own.
+    if args.iter().any(|x| matches!(g.get(*x), Node::Bit(..))) {
+        return Ok(None);
+    }
     let mut at = (0, 0);
     let param = |i: usize| span.params.get(i).map(|x| *x as u32).ok_or("a structured operation without its parameters".to_string());
     let kind = match span.kind {
         kind::TABLE if (2..=12).contains(&args.len()) => Kind::Table,
         kind::ROUNDS | kind::QUADS => {
-            at = (first(0).ok_or("rounds without messages")?, *first(1).and_then(|d| drawn.get(&d)).ok_or("rounds without challenges")?);
+            at = (words.0.ok_or("rounds without messages")?, words.1.ok_or("rounds without challenges")?);
             if span.kind == kind::QUADS { Kind::Quads { vars: param(0)? } } else { Kind::Rounds { degree: param(0)?, vars: param(1)? } }
         }
         kind::PLACES => Kind::Places,
         kind::CONSTANTS | kind::ROWS => {
             let Some(e) = entry(span)? else { return Ok(None) };
-            let entry = book.iter().position(|b| *b == e).ok_or("rows that are not in the book")? as u16;
+            let entry = parts.entries.iter().position(|b| *b == e).ok_or("rows that are not in the book")? as u16;
             // The places are the values of one operation, the first side's among them.
             let places = param(0)?;
             let Some(Node::Out(l, _)) = args.get(places as usize / 3).map(|x| g.get(*x).clone()) else { return Err("places nothing made".into()) };
@@ -407,6 +667,47 @@ fn structured(g: &mut Graph, span: &Span, ops: &[Op], v: &[Id], drawn: &BTreeMap
             } else {
                 Kind::Constants { entry, places }
             }
+        }
+        kind::INDEX => return products(g, &span.params, &args, parts),
+        kind::COLUMNS => {
+            let (low, high) = args.split_at(param(0)? as usize);
+            let Some(table) = products(g, &span.params[1..], high, parts)? else { return Ok(None) };
+            let low = g.prod(low.to_vec());
+            args = [low].into_iter().chain((0..span.outs.len() as u32).map(|i| g.put(Node::Out(table, i)))).collect();
+            Kind::Scale
+        }
+        kind::SCALE if args.len() > 3 => Kind::Scale,
+        kind::HORNER if args.len() > 3 => Kind::Horner,
+        kind::DOT if args.len() > 5 => Kind::Dot,
+        kind::SELECTORS if !span.outs.is_empty() => {
+            let (list, depth, place) = parts.selectors(&span.params, args.len() as u32)?;
+            Kind::Selectors { list, n: place.len() as u32, depth }
+        }
+        kind::TILING if span.outs.len() == 1 => {
+            // The point of the claim, its constants among what is given; then the table's point and the selectors.
+            let given = span.params.iter().filter(|x| **x == 2).count();
+            let mut values = args[..given].iter();
+            let z: Vec<Id> = span.params.iter().map(|x| if *x == 2 { *values.next().expect("counted") } else { g.constant([*x, 0, 0, 0, 0]) }).collect();
+            let rest = &args[given..];
+            let Some((i, Node::Out(l, _))) = rest.iter().enumerate().find_map(|(i, x)| match g.get(*x) {
+                Node::Out(l, _) if matches!(g.get(*l), Node::Loop(l) if matches!(l.kind, Kind::Selectors { .. })) => Some((i, g.get(*x).clone())),
+                _ => None,
+            }) else {
+                return Ok(None);
+            };
+            let Node::Loop(s) = g.get(l).clone() else { return Ok(None) };
+            let Kind::Selectors { list, n, .. } = s.kind else { return Ok(None) };
+            // The segments whose block the constants do not rule out.
+            let layouts = parts.layouts.borrow();
+            let on = |s: &&Segment| span.params[s.vars as usize..].iter().enumerate().all(|(i, x)| *x == 2 || *x == s.sel >> i & 1);
+            let segments: Vec<&Segment> = layouts[&list].iter().filter(on).collect();
+            let [Segment { vars, list: Some(tiling), covers, .. }] = segments[..] else { return Ok(None) };
+            if span.params[*vars as usize..].contains(&2) {
+                return Ok(None);
+            }
+            args = z[..*vars as usize].iter().chain(&rest[..i]).copied().collect();
+            args.extend((0..n).map(|j| g.put(Node::Out(l, j))));
+            Kind::Tiling { list: *tiling, vars: *vars, point: i as u32, covers: *covers }
         }
         _ => return Ok(None),
     };
@@ -597,6 +898,24 @@ enum Unit {
     At(Operand),
     /// The first of so many registers in a row.
     Block(u32, u32),
+    /// Where a body's code starts.
+    Body(u32),
+    /// The first of up to eight registers in a row, below `2^13`, and in the three bits above it how many less one.
+    Run(u32, u32),
+}
+
+/// What all the code of a key shares: its constants, and those of the base field.
+#[derive(Default)]
+struct Shared {
+    consts: BTreeMap<E, u16>,
+    scalars: Vec<u64>,
+    scalar_at: BTreeMap<u64, u16>,
+    /// Where the constants of each degree's rounds start among those of the base field.
+    newton: BTreeMap<u32, u16>,
+    /// Of each body, in the order it makes them, which of its checks each is; and its code.
+    bodies: Vec<(Vec<usize>, Vec<u16>)>,
+    /// Registers that bodies use.
+    frame: u32,
 }
 
 struct Writer<'a> {
@@ -605,8 +924,10 @@ struct Writer<'a> {
     at: BTreeMap<Id, u32>,
     regs: u32,
     code: Vec<Ins>,
-    consts: BTreeMap<E, u16>,
-    scalars: BTreeMap<u64, u16>,
+    shared: &'a mut Shared,
+    /// Which of the values checked each check of a structured operation is, by the operation and its value; and those checked so far.
+    inside: BTreeMap<(Id, u32), usize>,
+    order: Vec<usize>,
     alpha: Id,
     lanes: u32,
     z: Vec<Id>,
@@ -618,17 +939,111 @@ struct Writer<'a> {
     blocks: Vec<u32>,
     /// The values of the transcript the program reads by themselves, absorbed and drawn, each with the turn it is there after.
     words: [BTreeMap<u32, usize>; 2],
-    /// Where the constants of each degree's rounds are among those of the base field.
-    newton: BTreeMap<u32, u32>,
-    /// How many those are.
-    tables: u16,
 }
 
 /// Terms and products an operation has at most, so that it fits a transaction many times over.
 const TERMS: usize = 200;
 const PRODUCTS: usize = 60;
 
-impl Writer<'_> {
+/// The turn after which so many words are taken and so many drawn.
+type Turn<'a> = &'a dyn Fn((u32, u32)) -> usize;
+
+impl<'a> Writer<'a> {
+    /// A writer of the code of `g` that makes `roots`, whose words of the transcript are counted from `at`.
+    fn new(g: &'a Graph, roots: &[Id], shared: &'a mut Shared, turn: Turn<'_>, at: (u32, u32)) -> Self {
+        let (mut used, mut words, mut inside) = (BTreeMap::new(), [BTreeMap::new(), BTreeMap::new()], BTreeMap::new());
+        let d = g.limbs as u32;
+        for x in g.order(roots) {
+            match g.get(x) {
+                Node::Out(l, i) => {
+                    let n = used.entry(*l).or_insert(1);
+                    *n = (i + 1).max(*n);
+                }
+                Node::Absorbed(i) => {
+                    words[0].insert(*i, turn((at.0 + i + d, 0)));
+                }
+                Node::Drawn(i) => {
+                    words[1].insert(*i, turn((0, at.1 + i + d)));
+                }
+                _ => {}
+            }
+        }
+        for (i, x) in roots.iter().enumerate() {
+            if let Node::Out(l, j) = g.get(*x) {
+                inside.insert((*l, *j), i);
+            }
+        }
+        Writer {
+            uses: g.uses(roots),
+            g,
+            at: BTreeMap::new(),
+            regs: 0,
+            code: Vec::new(),
+            shared,
+            inside,
+            order: Vec::new(),
+            alpha: 0,
+            lanes: 0,
+            z: Vec::new(),
+            r: Vec::new(),
+            loops: BTreeMap::new(),
+            used,
+            blocks: Vec::new(),
+            words,
+        }
+    }
+
+    /// The last words of the transcript that each value reads, absorbed and drawn. The values the opening's own operations read are
+    /// `rest`, and come first; then theirs are known.
+    fn last_reads(&self, rest: &[Id], roots: &[Id]) -> Vec<(u32, u32)> {
+        let (g, d) = (self.g, self.g.limbs as u32);
+        let later = |a: (u32, u32), b: (u32, u32)| (a.0.max(b.0), a.1.max(b.1));
+        let mut reads = vec![(0u32, 0u32); g.nodes.len()];
+        for pass in [rest, roots] {
+            for x in g.order(pass) {
+                let of = |ids: &[Id]| ids.iter().fold((0, 0), |m, y| later(m, reads[*y as usize]));
+                reads[x as usize] = match g.get(x) {
+                    Node::Const(_) | Node::Arg(_) => (0, 0),
+                    Node::Absorbed(at) => (at + d, 0),
+                    Node::Drawn(at) => (0, at + d),
+                    Node::Bit(at, _) => (at + 1, 0),
+                    Node::Given(i) if *i == u32::MAX - RING => later((self.lanes + 64 * d, 0), reads[self.alpha as usize]),
+                    Node::Given(i) if *i == u32::MAX - FROB => later(reads[self.alpha as usize], later(of(&self.z), of(&self.r))),
+                    Node::Given(_) => (0, 0),
+                    Node::Sum(_, t) => t.iter().fold((0, 0), |m, y| later(m, reads[y.0 as usize])),
+                    Node::Prod(f) => of(f),
+                    Node::Out(l, _) => reads[*l as usize],
+                    Node::Loop(l) => {
+                        let (messages, vars) = match l.kind {
+                            Kind::Rounds { degree, vars } => (degree, vars),
+                            Kind::Quads { vars } => (2, vars),
+                            _ => (0, 0),
+                        };
+                        // A body waits for its words itself: it is begun when those before them are there.
+                        later(of(&l.args), (l.at.0 + d * messages * vars, l.at.1 + d * vars))
+                    }
+                };
+            }
+        }
+        reads
+    }
+
+    /// Check that `z`, the `i`-th of the values checked, is zero.
+    fn check(&mut self, z: Id, i: usize) -> Made<()> {
+        match self.g.get(z) {
+            Node::Const(ZERO) => return Err("a check that is none".into()),
+            // One that a structured operation makes.
+            Node::Out(l, _) if matches!(self.g.get(*l), Node::Loop(o) if matches!(o.kind, Kind::Body { .. })) => return self.run(*l).map(|_| ()),
+            Node::Sum(..) | Node::Prod(_) if !self.at.contains_key(&z) && !matches!(self.g.get(z), Node::Prod(f) if f.len() > 2) => self.sum(z, None)?,
+            _ => {
+                let v = self.value(z)?;
+                self.code.push(Ins::Sum { dst: None, terms: vec![v], products: Vec::new(), scaled: Vec::new() });
+            }
+        }
+        self.order.push(i);
+        Ok(())
+    }
+
     fn reg(&mut self) -> u32 {
         self.block(1)
     }
@@ -651,8 +1066,19 @@ impl Writer<'_> {
             }
         }
         let dst = self.block(n);
-        self.code.push(Ins::Loop(op::COPY, 0, dst, n, [Unit::Is(n)].into_iter().chain(at.into_iter().map(Unit::At)).collect()));
+        let runs = at.chunk_by(|a, b| self.next(a, b)).count();
+        self.code.push(if runs < at.len() / 2 && runs < 256 {
+            Ins::Loop(op::LAY, runs as u32, dst, n, self.runs(&at))
+        } else {
+            Ins::Loop(op::COPY, 0, dst, n, [Unit::Is(n)].into_iter().chain(at.into_iter().map(Unit::At)).collect())
+        });
         Ok(Unit::Block(dst, n))
+    }
+
+    /// Values as runs of registers in a row: where each starts, and how many.
+    fn runs(&self, list: &[Operand]) -> Vec<Unit> {
+        let of = |run: &[Operand]| [if let Operand::Reg(r) = run[0] { Unit::Block(r, run.len() as u32) } else { Unit::At(run[0]) }, Unit::Is(run.len() as u32)];
+        list.chunk_by(|a, b| self.next(a, b)).flat_map(of).collect()
     }
 
     /// The registers of the structured operation `x`.
@@ -661,15 +1087,32 @@ impl Writer<'_> {
             return Ok(*r);
         }
         let Node::Loop(l) = self.g.get(x).clone() else { return Err("a value of nothing".into()) };
-        let (at, used) = ([Unit::Is(l.at.0), Unit::Is(l.at.1)], self.used[&x]);
+        let (at, used) = ([Unit::Is(l.at.0), Unit::Is(l.at.1)], self.used.get(&x).copied().unwrap_or(1));
         let n = l.args.len() as u32;
         let (o, small, len, units) = match l.kind {
+            Kind::Body { body, outs } => return self.call(x, &l, body, outs),
             Kind::Table => (op::TABLE, n, used, vec![Unit::Is(used), self.row(&l.args)?]),
-            Kind::Rounds { degree, vars } => (op::ROUNDS, degree, vars + 1, [&[Unit::Is(vars), Unit::At(self.value(l.args[0])?)][..], &at, &[Unit::Is(self.newton[&degree])]].concat()),
+            Kind::Rounds { degree, vars } => (op::ROUNDS, degree, vars + 1, [&[Unit::Is(vars), Unit::At(self.value(l.args[0])?)][..], &at, &[Unit::Is(self.newton(degree) as u32)]].concat()),
             Kind::Quads { vars } => (op::QUADS, 0, vars + 1, [&[Unit::Is(vars), Unit::At(self.value(l.args[0])?)][..], &at].concat()),
             Kind::Places => {
                 let sides = [Unit::At(self.value(l.args[0])?), Unit::At(self.value(l.args[1])?)];
                 (op::PLACES, 0, 3 * (n - 2), [&[Unit::Is(n - 2), self.row(&l.args[2..])?][..], &sides].concat())
+            }
+            Kind::Horner => {
+                let (beta, values) = l.args.split_last().ok_or("a sum of nothing")?;
+                (op::HORNER, 0, 1, vec![Unit::Is(n - 1), self.row(values)?, Unit::At(self.value(*beta)?)])
+            }
+            Kind::Scale => (op::SCALE, 0, n - 1, vec![Unit::Is(n - 1), self.row(&l.args[1..])?, Unit::At(self.value(l.args[0])?)]),
+            Kind::Dot => return self.dot(x, &l.args),
+            Kind::Index { list, n, low, lows } => {
+                let (a, b) = l.args.split_at(lows as usize);
+                (op::INDEX, low, n, vec![Unit::Is(n), Unit::Is(list as u32), self.row(a)?, self.row(b)?])
+            }
+            Kind::Selectors { list, n: pieces, depth } => (op::SELECTORS, n, pieces + depth + 1, vec![Unit::Is(pieces), Unit::Is(list as u32), self.row(&l.args)?]),
+            Kind::Tiling { list, vars, point, covers } => {
+                let (z, r) = l.args.split_at(vars as usize);
+                let (r, s) = r.split_at(point as usize);
+                (op::TILING, vars, 2 + covers, vec![Unit::Is(list as u32), self.row(z)?, self.row(r)?, self.row(s)?])
             }
             Kind::Constants { entry, places } => {
                 let (p, b) = l.args.split_at(places as usize);
@@ -685,6 +1128,96 @@ impl Writer<'_> {
         self.code.push(Ins::Loop(o, small, dst, len, units));
         self.loops.insert(x, dst);
         Ok(dst)
+    }
+
+    /// Run the body `body`, of `outs` values, on the values `args`. It takes them in the first registers there are and leaves its own
+    /// after them, where the next call would; so they are moved.
+    fn call(&mut self, x: Id, l: &Loop, body: u32, outs: u32) -> Made<u32> {
+        let args = l.args.iter().map(|x| self.value(*x)).collect::<Made<Vec<_>>>()?;
+        let n = args.len() as u32;
+        let mut units = vec![Unit::Body(body), Unit::Is(l.at.0), Unit::Is(l.at.1)];
+        let runs = self.runs(&args);
+        let small = u8::try_from(runs.len() / 2).map_err(|_| "a body given values from too many places")? as u32;
+        units.extend(runs);
+        self.code.push(Ins::Loop(op::CALL, small, 0, 0, units));
+        for j in self.shared.bodies[body as usize].0.clone() {
+            self.order.push(*self.inside.get(&(x, outs + j as u32)).ok_or("a check of a body that is none")?);
+        }
+        let dst = self.block(outs);
+        self.code.push(Ins::Loop(op::MOVE, 0, dst, outs, vec![Unit::Is(outs), Unit::Is(n)]));
+        self.loops.insert(x, dst);
+        Ok(dst)
+    }
+
+    /// The sum of the products of the first half of `args`, each with one of the second.
+    fn dot(&mut self, x: Id, args: &[Id]) -> Made<u32> {
+        let at = args.iter().map(|x| self.value(*x)).collect::<Made<Vec<_>>>()?;
+        let (a, b) = at.split_at(at.len() / 2);
+        let n = a.len() as u32;
+        let row = |l: &[Operand]| if let (Operand::Reg(r), true) = (l[0], l.windows(2).all(|p| self.next(&p[0], &p[1]))) { Some(Unit::Block(r, n)) } else { None };
+        let ins = match (row(a), row(b)) {
+            (Some(a), Some(b)) => (op::INNER, 0, vec![Unit::Is(n), a, b]),
+            (Some(r), None) if n < 256 => (op::GATHER, n, [r, Unit::Is(NONE as u32)].into_iter().chain(b.iter().map(|x| Unit::At(*x))).collect()),
+            (None, Some(r)) if n < 256 => (op::GATHER, n, [r, Unit::Is(NONE as u32)].into_iter().chain(a.iter().map(|x| Unit::At(*x))).collect()),
+            _ => (op::DOT, 0, Vec::new()),
+        };
+        let dst = self.reg();
+        if ins.0 == op::DOT {
+            let mut sums = Vec::new();
+            for some in a.iter().zip(b).collect::<Vec<_>>().chunks(PRODUCTS) {
+                let r = self.reg();
+                let products = some.iter().map(|(a, b)| (vec![**a], vec![**b])).collect();
+                self.code.push(Ins::Sum { dst: Some(r), terms: core::mem::take(&mut sums), products, scaled: Vec::new() });
+                sums.push(Operand::Reg(r));
+            }
+            self.code.push(Ins::Sum { dst: Some(dst), terms: sums, products: Vec::new(), scaled: Vec::new() });
+        } else {
+            self.code.push(Ins::Loop(ins.0, ins.1, dst, 1, ins.2));
+        }
+        self.loops.insert(x, dst);
+        Ok(dst)
+    }
+
+    /// `x` as `1 + a + b`.
+    fn factor(&mut self, x: Id) -> Made<[Operand; 2]> {
+        let (zero, one) = (self.constant(ZERO), self.constant(ONE));
+        Ok(match self.short(x) {
+            Some((ONE, t)) if t.len() < 3 => {
+                let a = self.value(t[0])?;
+                [a, if t.len() == 2 { self.value(t[1])? } else { zero }]
+            }
+            _ => [self.value(x)?, one],
+        })
+    }
+
+    /// Whether `b` is the register after `a`, in one row.
+    fn next(&self, a: &Operand, b: &Operand) -> bool {
+        matches!((a, b), (Operand::Reg(a), Operand::Reg(b)) if a + 1 == *b && self.blocks[*a as usize] == self.blocks[*b as usize])
+    }
+
+    /// The product of `f` in the register `dst`: factors whose registers follow one another, or that follow one another with one
+    /// constant, are one run.
+    fn product(&mut self, f: &[Id], dst: u32) -> Made<()> {
+        let mut pairs = f.iter().map(|x| self.factor(*x)).collect::<Made<Vec<_>>>()?;
+        let place = |x: &Operand| if let Operand::Reg(r) = x { (0, self.blocks[*r as usize], *r) } else { (1, 0, 0) };
+        pairs.iter_mut().filter(|p| place(&p[0]) > place(&p[1])).for_each(|p| p.swap(0, 1));
+        pairs.sort_by_key(|[a, b]| {
+            let (a, (kind, block, b)) = (place(a), place(b));
+            (kind, a.1, block, b.wrapping_sub(a.2) * u32::from(kind == 0), a.2)
+        });
+        // By constant, where there is one.
+        pairs.sort_by_key(|[_, b]| if let Operand::Const(c) = b { 1 + *c as u32 } else { 0 });
+        let mut units = Vec::new();
+        let mut runs = 0;
+        for run in pairs.chunk_by(|x, y| self.next(&x[0], &y[0]) && (self.next(&x[1], &y[1]) || matches!((x[1], y[1]), (Operand::Const(a), Operand::Const(b)) if a == b))) {
+            for run in run.chunks(8) {
+                let Operand::Reg(first) = run[0][0] else { return Err("a product of constants".into()) };
+                units.extend([Unit::Run(first, run.len() as u32), if let Operand::Reg(r) = run[0][1] { Unit::Block(r, run.len() as u32) } else { Unit::At(run[0][1]) }]);
+                runs += 1;
+            }
+        }
+        self.code.push(Ins::Loop(op::PROD, runs, dst, 1, units));
+        Ok(())
     }
 
     /// Read the value at word `at` of a stream, and those after it that the program reads too and the same turn brings.
@@ -704,8 +1237,26 @@ impl Writer<'_> {
     }
 
     fn constant(&mut self, c: E) -> Operand {
-        let n = self.consts.len() as u16;
-        Operand::Const(*self.consts.entry(c).or_insert(n))
+        let n = self.shared.consts.len() as u16;
+        Operand::Const(*self.shared.consts.entry(c).or_insert(n))
+    }
+
+    /// A constant of the base field.
+    fn scalar(&mut self, x: u64) -> u16 {
+        let all = &mut self.shared.scalars;
+        *self.shared.scalar_at.entry(x).or_insert_with(|| {
+            all.push(x);
+            all.len() as u16 - 1
+        })
+    }
+
+    /// The first of the constants of rounds of degree `d`.
+    fn newton(&mut self, d: u32) -> u16 {
+        let all = &mut self.shared.scalars;
+        *self.shared.newton.entry(d).or_insert_with(|| {
+            all.extend(differences(d));
+            (all.len() - differences(d).len()) as u16
+        })
     }
 
     /// A sum short enough to add up where it is needed.
@@ -748,6 +1299,12 @@ impl Writer<'_> {
             Node::Drawn(at) => self.read(1, at),
             Node::Out(l, i) => self.run(l)? + i,
             Node::Loop(_) => return Err("an operation as a value".into()),
+            Node::Arg(i) => i,
+            Node::Prod(f) if f.len() > 2 => {
+                let r = self.reg();
+                self.product(&f, r)?;
+                r
+            }
             Node::Given(i) if i == u32::MAX - RING => {
                 let a = self.value(self.alpha)?;
                 let r = self.reg();
@@ -765,6 +1322,12 @@ impl Writer<'_> {
             }
             Node::Given(_) => return Err("a value nothing makes".into()),
             Node::Bit(..) => return Err("a bit as a value".into()),
+            // Of two sums, or a square of one.
+            Node::Prod(f) if f.iter().any(|x| self.short(*x).is_some()) => {
+                let r = self.reg();
+                self.product(&f, r)?;
+                r
+            }
             Node::Sum(..) | Node::Prod(_) => {
                 let r = self.reg();
                 self.sum(x, Some(r))?;
@@ -819,8 +1382,7 @@ impl Writer<'_> {
                 }
             } else if k[1..] == [0; 4] {
                 let v = self.value(y)?;
-                let n = self.scalars.len() as u16;
-                scaled.push((self.tables + *self.scalars.entry(k[0]).or_insert(n), v));
+                scaled.push((self.scalar(k[0]), v));
             } else {
                 let (l, r) = (self.operands(y)?, self.constant(k));
                 products.push((l, vec![r]));
@@ -829,7 +1391,11 @@ impl Writer<'_> {
         for (w, list) in bits {
             for list in list.chunks(TERMS) {
                 let r = self.reg();
-                self.code.push(Ins::Select(r, w, list.to_vec()));
+                let row = list.iter().enumerate().all(|(i, x)| x.0 as usize == i) && list.windows(2).all(|x| self.next(&x[0].1, &x[1].1));
+                self.code.push(match list[0].1 {
+                    Operand::Reg(first) if row => Ins::Loop(op::BITS, list.len() as u32, r, 1, vec![Unit::Is(w), Unit::Block(first, list.len() as u32)]),
+                    _ => Ins::Select(r, w, list.to_vec()),
+                });
                 terms.push(Operand::Reg(r));
             }
         }
@@ -843,6 +1409,23 @@ impl Writer<'_> {
             let s: Vec<_> = scaled.drain(..n).collect();
             self.code.push(Ins::Sum { dst: Some(r), terms: some, products: p, scaled: s });
             terms.push(Operand::Reg(r));
+        }
+        // Products of registers in a row, each with another.
+        let single = scaled.is_empty() && terms.len() < 2 && products.len() > 2 && products.len() < 256 && products.iter().all(|(a, b)| (a.len(), b.len()) == (1, 1));
+        for side in 0..2 {
+            let mut list: Vec<(Operand, Operand)> = if single { products.iter().map(|(a, b)| if side == 0 { (a[0], b[0]) } else { (b[0], a[0]) }).collect() } else { break };
+            list.sort_by_key(|p| if let Operand::Reg(r) = p.0 { r } else { 0 });
+            if let (Operand::Reg(first), true) = (list[0].0, list.windows(2).all(|p| self.next(&p[0].0, &p[1].0))) {
+                let n = list.len() as u32;
+                let r = dst.unwrap_or_else(|| self.reg());
+                let base = if let Some(t) = terms.first() { Unit::At(*t) } else { Unit::Is(NONE as u32) };
+                let units = [Unit::Block(first, n), base].into_iter().chain(list.iter().map(|p| Unit::At(p.1))).collect();
+                self.code.push(Ins::Loop(op::GATHER, n, r, 1, units));
+                if dst.is_none() {
+                    self.code.push(Ins::Sum { dst, terms: vec![Operand::Reg(r)], products: Vec::new(), scaled: Vec::new() });
+                }
+                return Ok(());
+            }
         }
         self.code.push(Ins::Sum { dst, terms, products, scaled });
         Ok(())
@@ -861,9 +1444,9 @@ impl Ins {
             Ins::Loop(.., u) => u
                 .iter()
                 .flat_map(|u| match *u {
-                    Unit::Is(_) => Vec::new(),
+                    Unit::Is(_) | Unit::Body(_) => Vec::new(),
                     Unit::At(x) => vec![x],
-                    Unit::Block(r, n) => (r..r + n).map(Operand::Reg).collect(),
+                    Unit::Block(r, n) | Unit::Run(r, n) => (r..r + n).map(Operand::Reg).collect(),
                 })
                 .collect(),
             _ => Vec::new(),
@@ -881,8 +1464,9 @@ impl Ins {
     }
 }
 
-/// The units of the program, and how many registers it takes: each is free again once nothing reads it.
-fn encode(code: &[Ins]) -> Made<(Vec<u16>, usize)> {
+/// The units of the code, and how many registers there are with it: each is free again once nothing reads it. The first `given` are
+/// what they are called, and those before `first` are never free. `starts` says where bodies start.
+fn encode(code: &[Ins], given: u32, first: u32, starts: &[u16], end: u8) -> Made<(Vec<u16>, usize)> {
     let mut last: BTreeMap<u32, usize> = BTreeMap::new();
     for (i, x) in code.iter().enumerate() {
         x.reads().into_iter().for_each(|r| {
@@ -892,7 +1476,7 @@ fn encode(code: &[Ins]) -> Made<(Vec<u16>, usize)> {
         });
     }
     let mut free: BTreeSet<u16> = BTreeSet::new();
-    let (mut names, mut n): (BTreeMap<u32, u16>, u16) = (BTreeMap::new(), 0);
+    let (mut names, mut n): (BTreeMap<u32, u16>, u16) = ((0..given).map(|i| (i, i as u16)).collect(), first as u16);
     let mut out = Vec::new();
     let short = |x: u32| u16::try_from(x).map_err(|_| "a place past 65535".to_string());
     for (i, x) in code.iter().enumerate() {
@@ -902,7 +1486,7 @@ fn encode(code: &[Ins]) -> Made<(Vec<u16>, usize)> {
         };
         let reads: Vec<u16> = x.reads().iter().map(|r| read(&names, r)).collect();
         // An operation reads everything before it writes, but for the one that takes many calls.
-        let ends: Vec<u32> = x.reads().into_iter().filter_map(|r| if let Operand::Reg(r) = r { (last[&r] == i).then_some(r) } else { None }).collect();
+        let ends: Vec<u32> = x.reads().into_iter().filter_map(|r| if let Operand::Reg(r) = r { (r >= given && last[&r] == i).then_some(r) } else { None }).collect();
         let give = |names: &mut BTreeMap<u32, u16>, free: &mut BTreeSet<u16>| ends.iter().for_each(|r| free.extend(names.remove(r)));
         // The units of a structured operation, by the names before it.
         let units: Vec<u16> = match x {
@@ -912,6 +1496,9 @@ fn encode(code: &[Ins]) -> Made<(Vec<u16>, usize)> {
                     Unit::Is(x) => short(*x),
                     Unit::At(x) => Ok(read(&names, x)),
                     Unit::Block(r, _) => Ok(names[r]),
+                    Unit::Body(b) => Ok(starts[*b as usize]),
+                    Unit::Run(r, _) if names[r] >= 1 << 13 => Err("a register past 8191".into()),
+                    Unit::Run(r, n) => Ok(names[r] | (*n as u16 - 1) << 13),
                 })
                 .collect::<Made<_>>()?,
             _ => Vec::new(),
@@ -921,7 +1508,9 @@ fn encode(code: &[Ins]) -> Made<(Vec<u16>, usize)> {
         }
         let mut unread = Vec::new();
         let dst = match x.dst() {
-            None => NONE,
+            None | Some((_, 0)) => NONE,
+            // What a body leaves is where it is looked for.
+            Some((d, _)) if d < given => d as u16,
             Some((d, len)) => {
                 // The first registers in a row that are free, or new ones.
                 let mut run: Option<(u16, u32)> = None;
@@ -970,6 +1559,10 @@ fn encode(code: &[Ins]) -> Made<(Vec<u16>, usize)> {
                 out.extend([o as u16, dst]);
                 next(&mut out, terms.len() + 2 * products.len());
             }
+            Ins::Sum { terms, products, scaled, .. } if scaled.is_empty() && products.len() > 1 && products.iter().all(|(a, b)| (a.len(), b.len()) == (1, 1)) => {
+                out.extend([op::DOT as u16 | (products.len() as u16) << 8, terms.len() as u16, dst]);
+                next(&mut out, terms.len() + 2 * products.len());
+            }
             Ins::Sum { terms, products, scaled, .. } => {
                 out.extend([op::SUM as u16 | (terms.len() as u16) << 8, products.len() as u16 | (scaled.len() as u16) << 8, dst]);
                 next(&mut out, terms.len());
@@ -1003,7 +1596,7 @@ fn encode(code: &[Ins]) -> Made<(Vec<u16>, usize)> {
             Ins::Grind(at, bits) => out.extend([op::GRIND as u16, short(*at)?, *bits as u16]),
         }
     }
-    out.push(op::END as u16);
+    out.push(end as u16);
     Ok((out, n as usize))
 }
 
@@ -1137,8 +1730,8 @@ pub fn make(form: &Form<'_>) -> Made<Vec<u64>> {
     // The drawn words the opening starts at: past the align before it.
     let start = form.events.iter().position(|e| *e == Event::Align).ok_or("the opening does not start aligned")?;
     let before = |k: Event| form.events[..start].iter().filter(|e| **e == k).count() as u32;
-    let entries = entries(form.book)?;
-    let (mut checks, exports) = assemble(&programs, d, &drawn, Some(&entries))?;
+    let parts = Parts::of(&programs, entries(form.book)?, &drawn);
+    let (mut checks, exports) = assemble(&programs, d, &drawn, Some(&parts))?;
     if programs.steps.iter().map(|s| s.last).max() != Some(before(Event::Absorb)) {
         return Err("the programs end before the opening".into());
     }
@@ -1157,31 +1750,9 @@ pub fn make(form: &Form<'_>) -> Made<Vec<u64>> {
     }
     // Smaller, the values the two operations of their own read among the roots.
     let roots: Vec<Id> = checks.zero.iter().copied().chain([places.alpha]).chain(places.z.iter().copied()).chain(places.r.iter().copied()).collect();
-    let (g, roots) = shrink(core::mem::replace(&mut checks.g, Graph::new(d)), roots);
+    let (g, roots) = shrink(Graph { nodes: checks.g.nodes.clone(), ..Graph::new(d) }, roots);
     let (zero, rest) = roots.split_at(checks.zero.len());
     let n = places.z.len();
-    let order = g.order(&roots);
-    let (mut used, mut newton, mut tables) = (BTreeMap::new(), BTreeMap::new(), Vec::new());
-    for x in &order {
-        match g.get(*x) {
-            Node::Loop(_) => {
-                used.entry(*x).or_insert(1);
-            }
-            Node::Out(l, i) => {
-                let n = used.entry(*l).or_insert(1);
-                *n = (i + 1).max(*n);
-            }
-            _ => {}
-        }
-        if let Node::Loop(l) = g.get(*x) {
-            if let Kind::Rounds { degree, .. } = l.kind {
-                newton.entry(degree).or_insert_with(|| {
-                    tables.extend(differences(degree));
-                    (tables.len() - differences(degree).len()) as u32
-                });
-            }
-        }
-    }
     // Each check where the transcript first has every word it reads: after the turn that takes or draws the last of them. A check
     // is written in that order, so the program runs beside the transcript, and the transcript beside the words as they are written.
     let ends: Vec<(u32, u32)> = turns
@@ -1192,64 +1763,17 @@ pub fn make(form: &Form<'_>) -> Made<Vec<u64>> {
         })
         .collect();
     let turn = |(taken, drawn): (u32, u32)| ends.iter().position(|e| e.0 >= taken && e.1 >= drawn).unwrap_or(ends.len());
-    let d32 = d as u32;
-    let mut words = [BTreeMap::new(), BTreeMap::new()];
-    for x in &order {
-        match g.get(*x) {
-            Node::Absorbed(at) => words[0].insert(*at, turn((at + d32, 0))),
-            Node::Drawn(at) => words[1].insert(*at, turn((0, at + d32))),
-            _ => None,
-        };
+    let mut shared = Shared::default();
+    // The bodies first: those that call them have to know what they check, and in what order.
+    for (i, b) in parts.bodies.iter().enumerate() {
+        let at = checks.g.nodes.iter().find_map(|x| if let Node::Loop(l) = x { matches!(l.kind, Kind::Body { body, .. } if body as usize == i).then_some(l.at) } else { None });
+        let made = body(b, d, &parts, &mut shared, &turn, at.unwrap_or_default())?;
+        shared.bodies.push(made);
     }
-    let mut w = Writer {
-        loops: BTreeMap::new(),
-        used,
-        blocks: Vec::new(),
-        words,
-        newton,
-        tables: tables.len() as u16,
-        uses: g.uses(&roots),
-        g: &g,
-        at: BTreeMap::new(),
-        regs: 0,
-        code: Vec::new(),
-        consts: BTreeMap::new(),
-        scalars: BTreeMap::new(),
-        alpha: rest[0],
-        lanes: places.lanes,
-        z: rest[1..1 + n].to_vec(),
-        r: rest[1 + n..].to_vec(),
-    };
-
-    let later = |a: (u32, u32), b: (u32, u32)| (a.0.max(b.0), a.1.max(b.1));
-    let mut reads = vec![(0u32, 0u32); g.nodes.len()];
-    // The values the opening's own operations read come first; then theirs are known.
-    for pass in [rest, zero] {
-        for x in g.order(pass) {
-            let of = |ids: &[Id]| ids.iter().fold((0, 0), |m, y| later(m, reads[*y as usize]));
-            let last = match g.get(x) {
-                Node::Const(_) => (0, 0),
-                Node::Absorbed(at) => (at + d32, 0),
-                Node::Drawn(at) => (0, at + d32),
-                Node::Bit(at, _) => (at + 1, 0),
-                Node::Given(i) if *i == u32::MAX - RING => later((places.lanes + 64 * d32, 0), reads[w.alpha as usize]),
-                Node::Given(i) if *i == u32::MAX - FROB => later(reads[w.alpha as usize], later(of(&w.z), of(&w.r))),
-                Node::Given(_) => (0, 0),
-                Node::Sum(_, t) => t.iter().fold((0, 0), |m, y| later(m, reads[y.0 as usize])),
-                Node::Prod(f) => of(f),
-                Node::Out(l, _) => reads[*l as usize],
-                Node::Loop(l) => {
-                    let (messages, vars) = match l.kind {
-                        Kind::Rounds { degree, vars } => (degree, vars),
-                        Kind::Quads { vars } => (2, vars),
-                        _ => (0, 0),
-                    };
-                    later(of(&l.args), (l.at.0 + d32 * messages * vars, l.at.1 + d32 * vars))
-                }
-            };
-            reads[x as usize] = last;
-        }
-    }
+    let first = shared.frame;
+    let mut w = Writer::new(&g, &roots, &mut shared, &turn, (0, 0));
+    (w.alpha, w.lanes, w.z, w.r) = (rest[0], places.lanes, rest[1..1 + n].to_vec(), rest[1 + n..].to_vec());
+    let reads = w.last_reads(rest, zero);
     let same: Vec<_> = programs.statement.iter().map(|s| (s[0], s[1])).collect();
     let mut items: Vec<(usize, Item)> = Vec::new();
     items.extend(checks.words.iter().map(|(at, x)| (turn((at + 1, 0)), Item::Word(*at, *x))));
@@ -1263,20 +1787,22 @@ pub fn make(form: &Form<'_>) -> Made<Vec<u64>> {
             Item::Same(a, b) => w.code.push(Ins::Same(a, b)),
             Item::Grind(at, bits) => w.code.push(Ins::Grind(at, bits)),
             Item::Zero(i) => {
-                let z = zero[i];
-                match g.get(z) {
-                    Node::Const(ZERO) => return Err("a check that is none".into()),
-                    Node::Sum(..) | Node::Prod(_) if !w.at.contains_key(&z) => w.sum(z, None)?,
-                    _ => {
-                        let v = w.value(z)?;
-                        w.code.push(Ins::Sum { dst: None, terms: vec![v], products: Vec::new(), scaled: Vec::new() });
-                    }
-                }
+                w.check(zero[i], i)?;
             }
         }
     }
-    let (code, regs) = encode(&w.code)?;
-    if w.consts.len() >= (u16::MAX - CONST) as usize {
+    let (code, order) = (core::mem::take(&mut w.code), core::mem::take(&mut w.order));
+    drop(w);
+    // A unit that is never run, then the lists, then the bodies, then the program.
+    let (mut units, mut starts) = ([&[op::END as u16][..], &parts.lists.borrow().0].concat(), Vec::new());
+    for (_, b) in &shared.bodies {
+        starts.push(u16::try_from(units.len()).map_err(|_| "bodies too long")?);
+        units.extend(b);
+    }
+    let start = units.len();
+    let (code, regs) = encode(&code, 0, first, &starts, op::END)?;
+    let code = [units, code].concat();
+    if shared.consts.len() >= (u16::MAX - CONST) as usize {
         return Err("too many constants".into());
     }
 
@@ -1291,6 +1817,7 @@ pub fn make(form: &Form<'_>) -> Made<Vec<u64>> {
     key[k::STATEMENT_LEN] = len as u64;
     key[k::ROOT] = form.root as u64;
     key[k::REGS] = regs as u64;
+    key[k::START] = start as u64;
     key[k::DRAWS] = draws as u64;
     key[k::DOMAIN] = (o.word_vars + o.log_inv_rate) as u64;
     key[k::STAGES] = o.folds.len() as u64;
@@ -1320,13 +1847,11 @@ pub fn make(form: &Form<'_>) -> Made<Vec<u64>> {
     let turns = packed(&turns);
     key[k::TURNS + 1] = turns.len() as u64;
     table(&mut key, k::TURNS, turns);
-    let mut consts = vec![ZERO; w.consts.len()];
-    w.consts.iter().for_each(|(e, i)| consts[*i as usize] = tower(e));
+    let mut consts = vec![ZERO; shared.consts.len()];
+    shared.consts.iter().for_each(|(e, i)| consts[*i as usize] = tower(e));
     key[k::CONSTS + 1] = consts.len() as u64;
     table(&mut key, k::CONSTS, consts.iter().flat_map(|c| c[..d].to_vec()).collect());
-    let mut scalars = vec![0; w.scalars.len()];
-    w.scalars.iter().for_each(|(x, i)| scalars[*i as usize] = scalar(*x));
-    let scalars: Vec<u64> = tables.iter().map(|x| scalar(*x)).chain(scalars).collect();
+    let scalars: Vec<u64> = shared.scalars.iter().map(|x| scalar(*x)).collect();
     key[k::SCALARS + 1] = scalars.len() as u64;
     table(&mut key, k::SCALARS, scalars);
     key[k::OPS + 1] = code.len() as u64;
@@ -1345,7 +1870,6 @@ pub fn make(form: &Form<'_>) -> Made<Vec<u64>> {
             Item::Zero(_) => None,
         })
         .collect();
-    let order: Vec<usize> = items.iter().filter_map(|(_, i)| if let Item::Zero(i) = i { Some(*i) } else { None }).collect();
     compare(&key, form.book, &programs, &drawn, (&raw.g, &raw.zero), lean, &words, &order)?;
     Ok(key)
 }
@@ -1442,7 +1966,7 @@ fn compare(key: &[u64], book: &[u64], p: &Programs, drawn: &BTreeMap<u32, u32>, 
                 Node::Bit(w, b) => [absorbed[*w as usize] >> b & 1, 0, 0, 0, 0],
                 Node::Given(g) if *g == u32::MAX - RING => made[0].map(from_tower),
                 Node::Given(g) if *g == u32::MAX - FROB => made[1].map(from_tower),
-                Node::Given(_) | Node::Loop(_) | Node::Out(..) => ZERO,
+                Node::Given(_) | Node::Loop(_) | Node::Out(..) | Node::Arg(_) => ZERO,
                 Node::Sum(c, t) => t.iter().fold(*c, |s, (y, k)| add(&s, &if *k == ONE { v[*y as usize] } else { mul(d, &v[*y as usize], k) })),
                 Node::Prod(f) => f.iter().fold(ONE, |p, y| mul(d, &p, &v[*y as usize])),
             };
@@ -1452,6 +1976,35 @@ fn compare(key: &[u64], book: &[u64], p: &Programs, drawn: &BTreeMap<u32, u32>, 
         }
     }
     Ok(())
+}
+
+/// The code of a body: in the order it makes them, which of its checks each is, and the units. It has what it is given in the first
+/// registers and leaves its values in those after. The words it reads are counted from its own first, which is at `at` when it is
+/// first run.
+fn body(b: &Body, limbs: usize, parts: &Parts<'_>, shared: &mut Shared, turn: Turn<'_>, at: (u32, u32)) -> Made<(Vec<usize>, Vec<u16>)> {
+    let mut c = Checks { g: Graph::new(limbs), zero: Vec::new(), words: Vec::new() };
+    let args = (0..b.args as u32).map(|i| c.g.put(Node::Arg(i))).collect();
+    let v = c.lay(&b.ops, &b.spans, args, None, Some(parts), 0)?;
+    let roots: Vec<Id> = c.zero.iter().copied().chain(b.outs.iter().map(|x| v[*x as usize])).collect();
+    let (g, roots) = shrink(c.g, roots);
+    let (zero, outs) = roots.split_at(c.zero.len());
+    let given = (b.args + outs.len()) as u32;
+    let mut w = Writer::new(&g, &roots, shared, turn, at);
+    w.block(b.args as u32);
+    let left = w.block(outs.len() as u32);
+    let reads = w.last_reads(&[], &roots);
+    let mut items: Vec<(usize, usize)> = zero.iter().enumerate().map(|(i, z)| (turn((at.0 + reads[*z as usize].0, at.1 + reads[*z as usize].1)), i)).collect();
+    items.sort();
+    for (_, i) in items {
+        w.check(zero[i], i)?;
+    }
+    let values = outs.iter().map(|x| w.value(*x).map(Unit::At)).collect::<Made<Vec<_>>>()?;
+    let n = values.len() as u32;
+    w.code.push(Ins::Loop(op::COPY, 0, left, n, [Unit::Is(n)].into_iter().chain(values).collect()));
+    let (code, order) = (core::mem::take(&mut w.code), core::mem::take(&mut w.order));
+    let (units, regs) = encode(&code, given, given, &[], op::RET)?;
+    shared.frame = shared.frame.max(regs as u32);
+    Ok((order, units))
 }
 
 /// What a key's program is made of: operations, the values it reads, products of two values, squares, products by a value of the
@@ -1471,17 +2024,50 @@ pub struct Profile {
     pub constants: usize,
 }
 
-/// The profile of the key `key`.
+/// The profile of the program of the key `key`, without the bodies it calls.
 pub fn profile(key: &[u64]) -> Made<Profile> {
     let n = key[k::OPS + 1] as usize;
     let unit = |i: usize| (key[key[k::OPS] as usize + i / 4] >> (16 * (i % 4))) as u16;
     let mut p = Profile { registers: key[k::REGS] as usize, constants: key[k::CONSTS + 1] as usize, ..Profile::default() };
-    let mut pc = 0;
+    let mut pc = key[k::START] as usize;
     while pc < n {
         let (o, m) = (unit(pc) as u8, (unit(pc) >> 8) as usize);
         p.operations += 1;
         pc += match o {
             op::END => break,
+            op::RET => 1,
+            op::CALL => {
+                p.loops += 1;
+                5 + 2 * m
+            }
+            op::MOVE => 4,
+            op::LAY => 2 + 2 * m,
+            op::HORNER | op::SCALE | op::INNER => {
+                p.loops += 1;
+                5
+            }
+            op::INDEX | op::SELECTORS | op::TILING => {
+                p.loops += 1;
+                if o == op::SELECTORS { 5 } else { 6 }
+            }
+            op::PROD => {
+                p.products += (0..m).map(|i| 1 + (unit(pc + 2 + 2 * i) >> 13) as usize).sum::<usize>() - 1;
+                2 + 2 * m
+            }
+            op::BITS => {
+                p.selected += m;
+                4
+            }
+            op::GATHER => {
+                p.products += m;
+                p.sums += 1;
+                4 + m
+            }
+            op::DOT => {
+                p.products += m;
+                p.sums += 1;
+                3 + unit(pc + 1) as usize + 2 * m
+            }
             op::ABSORBED | op::DRAWN => {
                 p.read += m;
                 3

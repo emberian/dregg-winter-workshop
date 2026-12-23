@@ -292,6 +292,20 @@ def layer (sh : GkrShape) (claimV : V) (muIn point : List V) (row : Row) :
   let next ← add t0 (← mul beta (← add t1 (← mul beta t2)))
   return (next, mu, rhoY, rhoX, beta)
 
+/-- The registers a row's weights are read from. -/
+def Row.values : Row → List V
+  | .top j => j
+  | .folded jLow w => jLow ++ w
+
+/-- A layer and the row weights it leaves for the next (`laneWeights`), one structured operation: every layer after the first has
+the same steps, on its own words. Returns the claim, the place weights, the pack point, and the next row's bit point and lanes. -/
+def layerBody (sh : GkrShape) (claimV : V) (muIn point : List V) (row : Row) :
+    VM F (V × List V × List V × List V × List V) :=
+  marked .body [] (claimV :: muIn ++ point.take sh.yVars ++ row.values)
+    (fun (next, mu, rhoY, jLow, w) => next :: mu ++ rhoY ++ jLow ++ w) do
+      let (next, mu, rhoY, rhoX, beta) ← layer sh claimV muIn point row
+      return (next, mu, rhoY, rhoX.take 6, ← laneWeights rhoX beta)
+
 /-- `dsig_keccak_gkr::verify_with_r0` in `Mode::Packed` for `2^log` instances of a variant
 without midpoints, from the drawn point `r0` (`11 + log` values): the `Output` claim's value
 (at `r0`), and the `Input` claim's point and value. -/
@@ -306,8 +320,8 @@ def gkr (v : Variant) (log : Nat) (r0 : List V) : VM F (V × List V × V) := do
     let l := v.rounds - i
     -- `mix_iota` with one round constant: `κ_μ` times the row's weight of the constant.
     let shift ← mul (← sum mu) (← row.shift (rc (v.rcIndex l)))
-    let (next, mu', rhoY, rhoX, beta) ← layer sh (← add claim shift) mu point row
-    row := .folded (rhoX.take 6) (← laneWeights rhoX beta)
+    let (next, mu', rhoY, jLow, w) ← layerBody sh (← add claim shift) mu point row
+    row := .folded jLow w
     mu := mu'
     point := rhoY
     claim := next
@@ -339,7 +353,7 @@ def wordEqs (hi : List V) (words : List Nat) : VM F (List V) := do
   let used := words.eraseDups
   let wordEq : List (Nat × V) ←
     if used.length * hi.length ≤ 2 ^ (hi.length + 1) then
-      used.mapM fun w => do return (w, ← prod (← eqIndexFactors hi w))
+      TransparentLinks.wordProducts hi used
     else do
       let table ← eqTable hi
       pure (used.map fun w => (w, table.getD w 0))
@@ -347,7 +361,8 @@ def wordEqs (hi : List V) (words : List Nat) : VM F (List V) := do
 
 /-- `low · eq(hi, w)` for each word `w`: the weight of a point `(low bits, w)`. -/
 def wordWeights (low : V) (hi : List V) (words : List Nat) : VM F (List V) := do
-  (← wordEqs hi words).mapM (mul low)
+  let eqs ← wordEqs hi words
+  marked .scale [] (low :: eqs) id (eqs.mapM (mul low))
 
 /-- The claim on segment `s` at the segment point `pt` with value `value`, as the exports
 stream holds it: `Layout::lift`'s table point (`pt`, then the bits of `s.sel` as the

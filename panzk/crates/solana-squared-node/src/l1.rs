@@ -243,6 +243,8 @@ const CONSENT_PAIRS: usize = 8;
 /// Compute units a run's item takes for each hash it makes, rounded up, and what a transaction of items may use.
 const HASH_UNITS: usize = 6_000;
 const ITEM_UNITS: usize = 1_250_000;
+/// Records of deposits closed by one transaction.
+const CLOSED_AT_ONCE: usize = 16;
 /// Accounts asked for in one `getMultipleAccounts`.
 const MOST_ACCOUNTS: usize = 100;
 
@@ -565,7 +567,27 @@ impl<R: L1Rpc> VaultClient<R> {
         let batch = self.record(vault::BATCH_SEED, h.seq);
         let mut accounts = vec![signer(by), rw(self.vault()), rw(batch), ro(last), ro(SYSVAR_INSTRUCTIONS), ro(SYSTEM)];
         accounts.extend(shown.map(ro));
-        self.send(&[signatures, self.ix(accounts, data)], &[by], CALL_UNITS)
+        let units = self.send(&[signatures, self.ix(accounts, data)], &[by], CALL_UNITS)?;
+        // The batch is settled whether the records of its deposits go or not.
+        Ok(units + self.close_deposits(u64_at(&v, vault::V_INBOX)?..h.inbox).unwrap_or(0))
+    }
+
+    /// Close the records of deposits that batches took in: their rent goes back to who paid it. One that is gone already is passed over.
+    fn close_deposits(&self, taken: std::ops::Range<u64>) -> Result<u64, String> {
+        let (taken, mut units): (Vec<u64>, u64) = (taken.collect(), 0);
+        for some in taken.chunks(CLOSED_AT_ONCE) {
+            let records: Vec<Pubkey> = some.iter().map(|i| self.record(vault::DEPOSIT_SEED, *i)).collect();
+            let mut closing = Vec::new();
+            for (record, held) in records.iter().zip(self.rpc.accounts(&records)?) {
+                let Some(held) = held.filter(|r| r.owner == self.program_id && r.data.len() == vault::DEPOSIT_LEN) else { continue };
+                let payer = Pubkey::new_from_array(bytes_at(&held.data, vault::D_PAYER)?);
+                closing.push(self.ix(vec![ro(self.vault()), rw(*record), rw(payer)], vec![vault::DEPOSIT_CLOSE]));
+            }
+            if !closing.is_empty() {
+                units += self.send(&closing, &[self.payer()?], HEAVY_UNITS)?;
+            }
+        }
+        Ok(units)
     }
 
     /// The account of the sealed key, or rows of circuits, `vk_words`, written and frozen unless it is there. A key half written by a client that stopped is
@@ -835,10 +857,10 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
                 let data = [&[vault::CLAIM][..], &header.seq.to_le_bytes(), &place.to_le_bytes(), &exit.amount.to_le_bytes(), path.as_flattened()].concat();
                 // One addressed to the batch's settler is paid to the key that the batch's record has.
                 let record = self.record(vault::BATCH_SEED, header.seq);
-                let batch = self.rpc.data_prefix(&record, vault::BATCH_LEN)?.ok_or("the batch is not settled")?;
+                let batch = self.rpc.data_prefix(&record, vault::BATCH_LEN)?.ok_or("the batch is not settled, or all it pays is claimed")?;
                 let to = vault::paid_to(batch.as_slice().try_into().map_err(|_| "not a batch's record")?, &exit.recipient);
-                let recipient = Pubkey::new_from_array(to);
-                let accounts = vec![rw(self.vault()), rw(record), rw(recipient)];
+                let (recipient, paid) = (Pubkey::new_from_array(to), Pubkey::new_from_array(bytes_at(&batch, vault::B_PAYER)?));
+                let accounts = vec![rw(self.vault()), rw(record), rw(recipient), rw(paid)];
                 // An account that would be left with less than its rent is refused: the payer makes up what is missing.
                 let (rent, has) = (self.rpc.rent_exempt_minimum(0)?, self.balance(&to)?);
                 let missing = rent.saturating_sub(has.saturating_add(exit.amount));
@@ -857,7 +879,10 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
             L1Action::SlashLease => self.send(&[self.ix(self.slash_accounts(), vec![vault::SLASH_LEASE])], &[self.payer()?], CALL_UNITS),
             L1Action::WindOut => self.send(&[self.ix(vec![rw(self.vault())], vec![vault::WIND_OUT])], &[self.payer()?], CALL_UNITS),
             L1Action::ReclaimDeposit { index, recipient } => {
-                let accounts = vec![rw(self.vault()), rw(self.record(vault::DEPOSIT_SEED, *index)), rw(Pubkey::new_from_array(*recipient))];
+                let record = self.record(vault::DEPOSIT_SEED, *index);
+                let held = self.rpc.data_prefix(&record, vault::DEPOSIT_LEN)?.ok_or("the deposit has no record")?;
+                let paid = Pubkey::new_from_array(bytes_at(&held, vault::D_PAYER)?);
+                let accounts = vec![rw(self.vault()), rw(record), rw(Pubkey::new_from_array(*recipient)), rw(paid)];
                 self.send(&[self.ix(accounts, vec![vault::RECLAIM])], &[self.payer()?], CALL_UNITS)
             }
             L1Action::EscapeAccount { place, recipient, escape_data, ed25519_consent, onetime_consent_run } => {

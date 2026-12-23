@@ -122,7 +122,7 @@ theorem sum_spec {s : St bin320} (h : Inv S s) {xs : List V} {ys : List BinExt32
 
 theorem ldot_spec {s : St bin320} (h : Inv S s) {ps xs : List V} {as bs : List BinExt320} (hp : HoldsL S s ps as)
     (hx : HoldsL S s xs bs) : Spec S s (TransparentLinks.dot ps xs) True (Val S s (wsum as bs)) :=
-  dot_spec h hp hx
+  marked_spec _ _ _ _ (dot_spec h hp hx) fun _ _ _ h => h
 
 theorem lmul_spec {s : St bin320} (h : Inv S s) {a b : V} {x y : BinExt320} (ha : Holds S s a x) (hb : Holds S s b y) :
     Spec S s (TransparentVm.mul a b) True (Val S s (x * y)) := mul_spec h ha hb
@@ -298,17 +298,22 @@ theorem horner_loop : ∀ {s : St bin320} (xs : List V) (xv : List BinExt320) (a
     rintro r s2 _ ⟨hr, hc2, he2⟩
     exact ⟨hr, hc2.trans hc, he2.trans he⟩
 
-/-- **`SegClaims.target`** holds Horner's rule over the values. -/
-theorem target_spec {s : St bin320} (h : Inv S s) (g : SegClaims bin320) {vs : List BinExt320} (hv : HoldsL S s g.values vs)
+/-- **`horner`** holds Horner's rule over the values. -/
+theorem horner_spec {s : St bin320} (h : Inv S s) {xs : List V} {vs : List BinExt320} (hv : HoldsL S s xs vs)
     {beta : V} {β : BinExt320} (hb : Holds S s beta β) :
-    Spec S s (g.target beta) True (Val S s (hornerV β vs)) := by
+    Spec S s (horner xs beta) True (Val S s (hornerV β vs)) := by
+  refine marked_spec _ _ _ _ ?_ fun _ _ _ h => h
   have hR := All₂.reverse' hv
-  unfold SegClaims.target hornerV
-  generalize g.values.reverse = rl at hR ⊢
+  unfold hornerV
+  generalize xs.reverse = rl at hR ⊢
   generalize vs.reverse = rv at hR ⊢
   cases hR with
   | nil => exact const_spec h 0
   | cons h1 hrest => exact horner_loop _ _ _ _ beta β h hrest h1 hb
+
+theorem target_spec {s : St bin320} (h : Inv S s) (g : SegClaims bin320) {vs : List BinExt320} (hv : HoldsL S s g.values vs)
+    {beta : V} {β : BinExt320} (hb : Holds S s beta β) :
+    Spec S s (g.target beta) True (Val S s (hornerV β vs)) := horner_spec h hv hb
 
 theorem rlc_snoc2 (β a x : BinExt320) : ∀ (p : List BinExt320),
     Dsig.Spine.rlc β (p ++ [a * β + x]) = Dsig.Spine.rlc β (p ++ [x, a])
@@ -339,80 +344,15 @@ theorem hornerV_eq (β : BinExt320) (l : List BinExt320) : hornerV β l = Dsig.S
     have : l = (v :: vs).reverse := by rw [← hl, List.reverse_reverse]
     rw [this, List.reverse_cons]
 
-/-- The powers `β^i` against the values, as `weightEval` collects them. -/
-def powTerms (β : BinExt320) (ys : List BinExt320) (i : Nat) : List BinExt320 :=
-  (List.zipWith (· * ·) ((List.range (ys.length)).map (gpow β)) ys).take (i + 1)
-
-theorem powTerms_succ (β : BinExt320) (y0 : BinExt320) (ys : List BinExt320) (i : Nat) (hi : i < ys.length) :
-    powTerms β (y0 :: ys) (i + 1) = powTerms β (y0 :: ys) i ++ [gpow β (i + 1) * ys[i]] := by
-  unfold powTerms
-  rw [List.take_add_one]
-  congr 1
-  rw [List.getElem?_zipWith]
-  simp [hi]
-
 /-- **`SegClaims.weightEval`** holds `Σ_i β^i L_i` over the weights' values. -/
 theorem weightEval_spec {s : St bin320} (g : SegClaims bin320) {beta : V} {β : BinExt320} (hb : Holds S s beta β)
     {x : List V} {lv : List BinExt320}
     (hw : Spec S s (g.weights x) True (fun ls s' => HoldsL S s' ls lv ∧ Same s s')) :
     Spec S s (g.weightEval beta x) True (Val S s (Dsig.Spine.rlc β lv)) := by
-  unfold SegClaims.weightEval
   refine Spec.bindT hw ?_
   rintro ls s1 hE ⟨hls, hc, he⟩
-  cases hls with
-  | nil =>
-    refine (const_spec hE.inv 0).conseq Iff.rfl fun _ _ _ hq => ⟨hq.1, hq.2.1.trans hc, hq.2.2.trans he⟩
-  | cons h0 hrest =>
-    rename_i l0 y0 rest ys
-    have hlen : rest.length = ys.length := All₂.length hrest
-    dsimp only
-    refine Spec.bindT ((Spec.forIn _ rest.zipIdx (fun i (g : V × List V) s' =>
-        HoldsL S s' g.2 (powTerms β (y0 :: ys) i) ∧ (i < rest.length → Holds S s' g.1 (gpow β (i + 1))) ∧
-        HoldsL S s' rest ys ∧ Holds S s' beta β ∧ Same s s')
-      (fun _ => True) ?_ (beta, [l0]) s1 hE.inv ⟨?_, fun _ => ?_, hrest, hb.mono hE, hc, he⟩).conseq
-      (by simp) fun _ _ _ hq => hq) ?_
-    · rintro i hi ⟨pw, terms⟩ s2 h2 ⟨ht, hp, hR, hb2, hc2, he2⟩
-      rw [List.length_zipIdx] at hi
-      have hgi : rest.zipIdx[i]'(by rw [List.length_zipIdx]; exact hi) = (rest[i], i) := by
-        simp [List.getElem_zipIdx]
-      rw [hgi]
-      dsimp only
-      have hri : Holds S s2 rest[i] ys[i] := by
-        have := All₂.getD hR 0 0 i hi
-        rwa [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hi, Option.getD_some,
-          List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by omega), Option.getD_some] at this
-      refine Spec.bindT (mul_spec h2 (hp hi) hri) ?_
-      rintro m s3 hE3 ⟨hm, hc3, he3⟩
-      have ht3 : HoldsL S s3 (terms ++ [m]) (powTerms β (y0 :: ys) (i + 1)) := by
-        rw [powTerms_succ β y0 ys i (by omega)]
-        exact HoldsL.snoc (HoldsL.mono hE3 ht) hm
-      split
-      · rename_i hlt
-        refine Spec.bindT (mul_spec hE3.inv ((hp hi).mono hE3) (hb2.mono hE3)) ?_
-        rintro p s4 hE4 ⟨hpv, hc4, he4⟩
-        refine Spec.pure hE4.inv _ ⟨_, rfl, HoldsL.mono hE4 ht3, fun _ => hpv, HoldsL.mono hE4 (HoldsL.mono hE3 hR),
-          (hb2.mono hE3).mono hE4, ?_, ?_⟩
-        · rw [hc4, hc3]; exact hc2
-        · rw [he4, he3]; exact he2
-      · rename_i hge
-        refine Spec.pure hE3.inv _ ⟨_, rfl, ht3, fun h' => absurd h' hge, HoldsL.mono hE3 hR, hb2.mono hE3, ?_, ?_⟩
-        · rw [hc3]; exact hc2
-        · rw [he3]; exact he2
-    · show HoldsL S s1 [l0] ((List.zipWith (· * ·) ((List.range (ys.length + 1)).map (gpow β)) (y0 :: ys)).take 1)
-      rw [List.range_succ_eq_map, List.map_cons, List.zipWith_cons_cons, List.take_succ_cons, List.take_zero]
-      exact .cons (by rw [show gpow β 0 * y0 = y0 by show 1 * y0 = y0; grind]; exact h0) .nil
-    · rw [show gpow β (0 + 1) = β by show 1 * β = β; grind]; exact hb.mono hE
-    · rintro ⟨pw, terms⟩ s2 hE2 ⟨ht, -, -, -, hc2, he2⟩
-      rw [List.length_zipIdx, hlen] at ht
-      refine (sum_spec hE2.inv ht).conseq Iff.rfl ?_
-      rintro v s3 _ ⟨hv, hc3, he3⟩
-      refine ⟨?_, hc3.trans hc2, he3.trans he2⟩
-      have e : sumL (powTerms β (y0 :: ys) ys.length) = Dsig.Spine.rlc β (y0 :: ys) := by
-        rw [← wsum_gpow]
-        unfold powTerms
-        rw [List.take_of_length_le (by simp)]
-        rfl
-      rw [e] at hv; exact hv
+  rw [← hornerV_eq]
+  exact (horner_spec hE.inv hls (hb.mono hE)).conseq Iff.rfl fun _ _ _ hq => ⟨hq.1, hq.2.1.trans hc, hq.2.2.trans he⟩
 
 #assert_std_axioms eqFactors_spec eqIdx_spec target_spec hornerV_eq weightEval_spec
 
@@ -706,9 +646,7 @@ theorem entryEval_spec {s : St bin320} (h : Inv S s) (L : Link) (p : Part) (hp :
 /-- The weights of the target part's claims (`targetClaims`, one per column). -/
 def tWeights (c : Coins) (p : Part) (x : List V) : VM bin320 (List V) := do
   let low ← eqFactors c.tauB (x.take 6)
-  p.columns.mapM fun base => do
-    let word := base % 2 ^ p.slotVars / 64 + base / 2 ^ (p.slotVars + p.entryVars) * 2 ^ (p.slotVars - 6)
-    prod (low ++ (← eqIndexFactors (x.drop 6) word))
+  columnWeights low (x.drop 6) (p.columns.map p.word)
 
 theorem targetClaims_one (L : Link) (p : Part) (hp : L.parts = [p]) (c : Coins) (r tVals : List V) :
     targetClaims L c r tVals =
@@ -725,7 +663,7 @@ def hWeights (nc : Nat) (c : Coins) (words : List (List Nat)) (eqPi : List V) (x
   let used := words.flatten.eraseDups
   let wordEq : List (Nat × V) ←
     if used.length * high.length ≤ 2 ^ high.length then
-      used.mapM fun w => do return (w, ← prod (← eqIndexFactors high w))
+      wordProducts high used
     else do
       let table ← eqTable high
       pure (used.map fun w => (w, table.getD w 0))
@@ -866,13 +804,14 @@ theorem tWeights_spec {s : St bin320} (h : Inv S s) (c : Coins) (p : Part) {τv 
   unfold tWeights
   refine Spec.bindT (eqFactors_spec _ _ _ _ h htau (All₂.takeN 6 hx)) ?_
   rintro low s1 hE1 ⟨hlow, hc1, he1⟩
-  refine (mapM_all _ (fun g (b : Nat) s' => Holds S s' g
+  unfold columnWeights
+  rw [List.mapM_map]
+  refine (marked_spec _ _ _ _ (mapM_all _ (fun g (b : Nat) s' => Holds S s' g
       (prodL (List.zipWith (fun a b => 1 + a + b) τv (xv.take 6) ++ facs (tWord p b) (xv.drop 6) 0)))
     (fun s' => HoldsL S s' low (List.zipWith (fun a b => 1 + a + b) τv (xv.take 6)) ∧ HoldsL S s' x xv)
     (fun _ _ _ _ _ hE hg => Holds.mono hE hg) (fun _ _ _ hE hp => ⟨HoldsL.mono hE hp.1, HoldsL.mono hE hp.2⟩) ?_
-    p.columns s1 hE1.inv ⟨hlow, HoldsL.mono hE1 hx⟩).conseq Iff.rfl ?_
+    p.columns s1 hE1.inv ⟨hlow, HoldsL.mono hE1 hx⟩) fun _ _ _ h => h).conseq Iff.rfl ?_
   · rintro base s2 h2 ⟨hl2, hx2⟩
-    dsimp only
     refine Spec.bindT (eqIdx_spec h2 (All₂.dropN 6 hx2) _) ?_
     rintro fs s3 hE3 ⟨hfs, hc3, he3⟩
     refine (prod_spec hE3.inv (All₂.append (HoldsL.mono hE3 hl2) hfs)).conseq Iff.rfl ?_
@@ -989,9 +928,9 @@ theorem hWeights_spec {s : St bin320} (h : Inv S s) (nc : Nat) (c : Coins) (word
   unfold hWeights
   dsimp only
   split
-  · refine Spec.bindT (mapM_mem _ (fun (g : Nat × V) (w : Nat) s' => g.1 = w ∧ Holds S s' g.2 (prodL (facs w (xv.drop 6) 0)))
+  · refine Spec.bindT (marked_spec _ _ _ _ (mapM_mem _ (fun (g : Nat × V) (w : Nat) s' => g.1 = w ∧ Holds S s' g.2 (prodL (facs w (xv.drop 6) 0)))
       (fun s' => HoldsL S s' x xv) (fun _ _ _ _ _ hE hg => ⟨hg.1, hg.2.mono hE⟩) (fun _ _ _ hE hp => HoldsL.mono hE hp)
-      _ ?_ s h hx) ?_
+      _ ?_ s h hx) fun _ _ _ h => h) ?_
     · intro w _ s1 h1 hx1
       refine Spec.bindT (eqIdx_spec h1 (All₂.dropN 6 hx1) w) ?_
       rintro fs s2 hE2 ⟨hfs, hc2, he2⟩

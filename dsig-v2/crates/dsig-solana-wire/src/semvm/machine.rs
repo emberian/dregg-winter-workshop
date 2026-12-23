@@ -70,7 +70,9 @@ pub mod k {
     pub const STATEMENT_LEN: usize = 43;
     /// The digest of the account that has the circuits' rows.
     pub const BOOK: usize = 44;
-    pub const LEN: usize = 48;
+    /// The unit the program starts at. Before it are the bodies it calls.
+    pub const START: usize = 48;
+    pub const LEN: usize = 49;
 }
 pub const MAX_STAGES: usize = 8;
 /// Words of step `t` of a code of `2^domain` positions, and where they are among those of all steps.
@@ -140,6 +142,44 @@ pub mod op {
     pub const ROWS: u8 = 18;
     /// `dst n`, then `n` operands: those, in a row.
     pub const COPY: u8 = 19;
+
+    /// `(op, n) _ pc absorbed drawn`, then `n` times `x count`: take the `count` values from `x` on, all of them in a row, into the
+    /// first registers, and go on at `pc`, whose places in the transcript are counted from `absorbed` and `drawn`, until `RET`.
+    pub const CALL: u8 = 20;
+    pub const RET: u8 = 21;
+    /// `dst n x`: the `n` registers from `x` on.
+    pub const MOVE: u8 = 22;
+    /// `(op, n) dst`, then `n` times `a b`: the product of all `1 + x + y`, `x` the registers in a row from `a` on, one more than its
+    /// high three bits say, and `y` those from `b` on, or each time the constant `b`.
+    pub const PROD: u8 = 23;
+    /// `(op, products) terms dst`, terms, then each product's two operands: a `SUM` of single ones.
+    pub const DOT: u8 = 24;
+    /// `(op, n) dst at x`: the sum of those of the `n` registers from `x` on whose bit of the absorbed word at `at` is set.
+    pub const BITS: u8 = 25;
+    /// `(op, n) dst x t`, then `n` operands: `t`, or nothing for `NONE`, and the products of the registers from `x` on, each with its operand.
+    pub const GATHER: u8 = 26;
+    /// `(op, n) dst`, then `n` times `x count`: the `count` registers from `x` on, or the constant `x`, all of them in a row.
+    pub const LAY: u8 = 27;
+
+    // Loops over a list, whose first unit is `list`.
+    /// `(op, low) dst n list a b`: `a[i mod 2^low] b[i / 2^low]` for the `n` units `i` of the list.
+    pub const INDEX: u8 = 28;
+    /// `(op, vars) dst n list r`: `eq` at the point `r` of the blocks of the list: `(depth, high) low`, the index `high low` of a block
+    /// that the highest `depth` coordinates, five bits of the first unit, choose. After them it keeps `eq` of each of the last block's first coordinates.
+    pub const SELECTORS: u8 = 29;
+    /// `(op, vars) dst list z r s`: the weight at the point `r` of the tiling of a claim at `z`. The list: `a m b n`, the variables of
+    /// two axes, after six of a word, and how many covers of each; `m` and then `n` covers `(free, last) index`; then by cover of the
+    /// first axis and of the second which of `s` is the selector of the piece. After the weight it keeps the coefficient of each cover
+    /// and `eq` of the first coordinates of the first axis.
+    pub const TILING: u8 = 30;
+
+    // More loops over registers in a row.
+    /// `dst n x beta`: the sum of the `n` values from `x` on, each by a power of `beta`, from the zeroth on.
+    pub const HORNER: u8 = 31;
+    /// `dst n x k`: `k` times each of the `n` values from `x` on.
+    pub const SCALE: u8 = 32;
+    /// `dst n x y`: the products of the `n` values from `x` on, each with one from `y` on, added up.
+    pub const INNER: u8 = 33;
 }
 
 // The words of a check.
@@ -178,6 +218,8 @@ const DRAWN: usize = 3;
 const TIMES: usize = 4;
 const PC: usize = 5;
 const PIECE: usize = 6;
+/// In a body: the unit after its call, and in 16 bits each the words its places are counted from, absorbed and drawn.
+const CALLED: usize = 7;
 
 const FACTOR_VARS: usize = 40;
 
@@ -567,7 +609,7 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
     }
 
     /// Words of the proof or drawn, as a field value.
-    #[inline(always)]
+    #[inline(never)]
     fn value(&self, at: usize) -> F {
         F::of(|i| to_tower(look(self.c, at + i)))
     }
@@ -703,23 +745,24 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
         let key = self.key;
         let ops = units(&key[key[k::OPS] as usize..], key[k::OPS + 1] as usize);
         let (all, l) = (key[k::ABSORBED] as usize, F::LIMBS);
-        let mut pc = self.at(PC);
+        let mut pc = if self.at(PC) == 0 { key[k::START] as usize } else { self.at(PC) };
+        let (mut absorbed, mut drawn) = self.bases();
         loop {
             let o = ops.get(pc..).ok_or(Refused::Key)?;
             let head = look(o, 0);
             let n = (head >> 8) as usize;
-            let (taken, drawn) = match head as u8 {
+            let (taken, draws) = match head as u8 {
                 op::END => (all, 0),
-                op::ABSORBED => (look(o, 2) as usize + l * n, 0),
-                op::DRAWN => (0, look(o, 2) as usize + l * n),
-                op::SELECT => (look(o, 2) as usize + 1, 0),
+                op::ABSORBED => (absorbed + look(o, 2) as usize + l * n, 0),
+                op::DRAWN => (0, drawn + look(o, 2) as usize + l * n),
+                op::SELECT | op::BITS => (look(o, 2) as usize + 1, 0),
                 op::WORD => (look(o, 1) as usize + 1, 0),
                 op::SAME => (look(o, 1).max(look(o, 2)) as usize + 1, 0),
                 op::RING => (look(o, 3) as usize + 64 * l, 0),
                 op::GRIND => (0, look(o, 1) as usize + 1),
                 _ => (0, 0),
             };
-            if !self.reach(taken, drawn)? {
+            if !self.reach(taken, draws)? {
                 break;
             }
             if head as u8 == op::END && self.at(TURN) != key[k::TURNS + 1] as usize {
@@ -734,13 +777,13 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
                     return Ok(());
                 }
                 op::ABSORBED => {
-                    if !self.read(self.proof + look(o, 2) as usize, look(o, 1), n)? {
+                    if !self.read(self.proof + absorbed + look(o, 2) as usize, look(o, 1), n)? {
                         break;
                     }
                     3
                 }
                 op::DRAWN => {
-                    if !self.read(self.draws + look(o, 2) as usize, look(o, 1), n)? {
+                    if !self.read(self.draws + drawn + look(o, 2) as usize, look(o, 1), n)? {
                         break;
                     }
                     3
@@ -749,7 +792,7 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
                     if !self.take(F::MUL) {
                         break;
                     }
-                    let v = self.operand(look(o, 2)) * self.operand(look(o, 3));
+                    let v = times(&self.operand(look(o, 2)), &self.operand(look(o, 3)));
                     self.put(look(o, 1), &v)?;
                     4
                 }
@@ -757,7 +800,7 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
                     if !self.take(F::MUL) {
                         break;
                     }
-                    let v = self.operand(look(o, 2)) ^ self.operand(look(o, 3)) * self.operand(look(o, 4));
+                    let v = self.operand(look(o, 2)) ^ times(&self.operand(look(o, 3)), &self.operand(look(o, 4)));
                     self.put(look(o, 1), &v)?;
                     5
                 }
@@ -832,6 +875,127 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
                     }
                     3 + 2 * n
                 }
+                op::CALL => {
+                    let Some(next) = self.call(o, n, pc)? else { break };
+                    pc = next;
+                    (absorbed, drawn) = self.bases();
+                    continue;
+                }
+                op::RET => {
+                    pc = self.at(CALLED) & 0xffff_ffff;
+                    self.set(CALLED, 0);
+                    (absorbed, drawn) = (0, 0);
+                    if pc == 0 {
+                        return Err(Refused::Key);
+                    }
+                    continue;
+                }
+                op::PROD => {
+                    let count: usize = (0..n).map(|i| 1 + (look(o, 2 + 2 * i) >> 13) as usize).sum();
+                    if !self.take(price::OP + (F::MUL + 2 * F::TERM) * count as u64) {
+                        break;
+                    }
+                    let (mut v, mut first) = (F::ONE, true);
+                    for i in 0..n {
+                        let (a, b) = (look(o, 2 + 2 * i), look(o, 3 + 2 * i));
+                        for j in 0..=a >> 13 {
+                            let f = self.operand((a & 0x1fff) + j) ^ self.operand(if b < CONST { b + j } else { b }) ^ F::ONE;
+                            v = if first { f } else { times(&v, &f) };
+                            first = false;
+                        }
+                    }
+                    self.put(look(o, 1), &v)?;
+                    2 + 2 * n
+                }
+                op::LAY => {
+                    let count: usize = (0..n).map(|i| look(o, 3 + 2 * i) as usize).sum();
+                    if !self.take(price::OP + price::READ * n as u64 + F::ADD * count as u64) {
+                        break;
+                    }
+                    self.lay(&o[2..], n, look(o, 1), count)?;
+                    2 + 2 * n
+                }
+                op::INDEX | op::SELECTORS | op::TILING => {
+                    let done = match head as u8 {
+                        op::INDEX => self.index(ops, o, n)?,
+                        op::SELECTORS => self.selectors(ops, o, n)?,
+                        _ => self.tiling(ops, o, n)?,
+                    };
+                    if !done {
+                        break;
+                    }
+                    if head as u8 == op::SELECTORS { 5 } else { 6 }
+                }
+                op::HORNER | op::SCALE | op::INNER => {
+                    let done = match head as u8 {
+                        op::HORNER => self.horner(o)?,
+                        op::SCALE => self.scale(o)?,
+                        _ => self.inner(o)?,
+                    };
+                    if !done {
+                        break;
+                    }
+                    5
+                }
+                op::BITS => {
+                    if !self.take(price::OP + F::TERM * n as u64) {
+                        break;
+                    }
+                    let (mut w, mut at) = (self.word(look(o, 2) as usize), self.row(look(o, 3), n)?);
+                    if n < 64 {
+                        w &= (1 << n) - 1;
+                    }
+                    let mut s = F::ZERO;
+                    while w != 0 {
+                        if w & 1 == 1 {
+                            s ^= self.load(at);
+                        }
+                        (w, at) = (w >> 1, at + l);
+                    }
+                    self.put(look(o, 1), &s)?;
+                    4
+                }
+                op::GATHER => {
+                    if !self.take(price::OP + F::TERM + F::PRODUCT * n as u64) {
+                        break;
+                    }
+                    let at = self.row(look(o, 2), n)?;
+                    let mut acc = [0u64; 9];
+                    for i in 0..n {
+                        product(&mut acc, &self.load(at + l * i), &self.operand(look(o, 4 + i)));
+                    }
+                    let t = look(o, 3);
+                    let v = if t == NONE { F::combine(acc) } else { self.operand(t) ^ F::combine(acc) };
+                    self.put(look(o, 1), &v)?;
+                    4 + n
+                }
+                op::DOT => {
+                    let terms = look(o, 1) as usize;
+                    if !self.take(price::OP + F::TERM * terms as u64 + F::PRODUCT * n as u64) {
+                        break;
+                    }
+                    let mut v = F::ZERO;
+                    for i in 0..terms {
+                        v ^= self.operand(look(o, 3 + i));
+                    }
+                    let mut acc = [0u64; 9];
+                    for i in 0..n {
+                        let at = 3 + terms + 2 * i;
+                        product(&mut acc, &self.operand(look(o, at)), &self.operand(look(o, at + 1)));
+                    }
+                    v ^= F::combine(acc);
+                    self.put(look(o, 2), &v)?;
+                    3 + terms + 2 * n
+                }
+                op::MOVE => {
+                    let n = look(o, 2) as usize;
+                    if !self.take(price::OP + F::ADD * n as u64) {
+                        break;
+                    }
+                    let (to, from) = (self.row(look(o, 1), n)?, self.row(look(o, 3), n)?);
+                    self.c.copy_within(from..from + l * n, to);
+                    4
+                }
                 op::TABLE..=op::COPY => {
                     let done = match head as u8 {
                         op::TABLE => self.table(o, n)?,
@@ -872,6 +1036,47 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
             pc += len;
         }
         self.set(PC, pc);
+        Ok(())
+    }
+
+    /// The words that the places of the code that runs are counted from.
+    #[inline(always)]
+    fn bases(&self) -> (usize, usize) {
+        let w = self.c[c::AT + CALLED];
+        ((w >> 32) as u16 as usize, (w >> 48) as usize)
+    }
+
+    /// [`op::CALL`]: where to go on, if it fits.
+    #[inline(never)]
+    fn call(&mut self, o: &[u16], n: usize, pc: usize) -> Step<Option<usize>> {
+        // A body calls none.
+        if self.at(CALLED) != 0 {
+            return Err(Refused::Key);
+        }
+        let count: usize = (0..n).map(|i| look(o, 6 + 2 * i) as usize).sum();
+        if !self.take(price::OP + price::READ * n as u64 + F::ADD * count as u64) {
+            return Ok(None);
+        }
+        self.lay(&o[5..], n, 0, count)?;
+        self.c[c::AT + CALLED] = (pc + 5 + 2 * n) as u64 | (look(o, 3) as u64) << 32 | (look(o, 4) as u64) << 48;
+        Ok(Some(look(o, 2) as usize))
+    }
+
+    /// `n` runs of registers, or constants, `count` values in all, into the registers from `dst` on.
+    #[inline(never)]
+    fn lay(&mut self, runs: &[u16], n: usize, dst: u16, count: usize) -> Step {
+        let (mut to, l) = (self.row(dst, count)?, F::LIMBS);
+        for i in 0..n {
+            let (x, count) = (look(runs, 2 * i), look(runs, 2 * i + 1) as usize);
+            if x < CONST {
+                let from = self.row(x, count)?;
+                self.c.copy_within(from..from + l * count, to);
+            } else {
+                let v = self.operand(x);
+                self.store(to, &v);
+            }
+            to += l * count;
+        }
         Ok(())
     }
 
@@ -977,7 +1182,8 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
     #[inline(never)]
     fn rounds(&mut self, o: &[u16], d: usize) -> Step<bool> {
         let (l, n) = (F::LIMBS, look(o, 2) as usize);
-        let (absorbed, drawn, w) = (look(o, 4) as usize, look(o, 5) as usize, look(o, 6) as usize);
+        let (base, w) = (self.bases(), look(o, 6) as usize);
+        let (absorbed, drawn) = (base.0 + look(o, 4) as usize, base.1 + look(o, 5) as usize);
         let t = self.row(look(o, 1), n + 1)?;
         if d == 0 || d > 16 {
             return Err(Refused::Key);
@@ -1005,14 +1211,14 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
             let mut k = w;
             for (j, c) in c.iter_mut().enumerate().take(d + 1).skip(2) {
                 for y in &y[1..=j] {
-                    *c ^= y.mul_gf64(self.scalar(k));
+                    *c ^= self.scaled(y, k);
                     k += 1;
                 }
             }
             let r = self.drawn(drawn + i * l);
             let mut v = c[d];
             for j in (0..d).rev() {
-                v = c[j] ^ (r ^ F::from_gf64(GF2_64(to_tower(j as u64)))) * v;
+                v = c[j] ^ times(&(r ^ F::from_gf64(GF2_64(to_tower(j as u64)))), &v);
             }
             self.store(t + l * i, &r);
             self.store(t + l * n, &v);
@@ -1026,7 +1232,8 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
     #[inline(never)]
     fn quads(&mut self, o: &[u16]) -> Step<bool> {
         let (l, n) = (F::LIMBS, look(o, 2) as usize);
-        let (absorbed, drawn) = (look(o, 4) as usize, look(o, 5) as usize);
+        let base = self.bases();
+        let (absorbed, drawn) = (base.0 + look(o, 4) as usize, base.1 + look(o, 5) as usize);
         let t = self.row(look(o, 1), n + 1)?;
         let mut i = self.at(PIECE);
         if i == 0 {
@@ -1039,7 +1246,7 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
             }
             let at = self.proof + absorbed + 2 * i * l;
             let (c0, c2, r) = (self.value(at), self.value(at + l), self.drawn(drawn + i * l));
-            let v = c0 ^ r * (self.load(t + l * n) ^ c2 ^ r * c2);
+            let v = c0 ^ times(&r, &(self.load(t + l * n) ^ c2 ^ times(&r, &c2)));
             self.store(t + l * i, &r);
             self.store(t + l * n, &v);
             i += 1;
@@ -1094,7 +1301,7 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
                 }
                 (c, at) = (c >> 1, at + F::LIMBS);
             }
-            let v = self.load(dst) ^ s * self.sum_at(places, &e[5..5 + n]);
+            let v = self.load(dst) ^ times(&s, &self.sum_at(places, &e[5..5 + n]));
             self.store(dst, &v);
             i += 5 + n;
         }
@@ -1126,12 +1333,236 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
                 product(&mut acc, &s, &self.load(shifts + l * shift));
                 at += 1 + k;
             }
-            let v = self.load(dst) ^ F::combine(acc) * self.load(words + l * word);
+            let v = self.load(dst) ^ times(&F::combine(acc), &self.load(words + l * word));
             self.store(dst, &v);
             i += at;
         }
         self.set(PIECE, if i >= end { 0 } else { i - start });
         Ok(i >= end)
+    }
+
+    /// [`op::INDEX`]. `PIECE`: values made.
+    #[inline(never)]
+    fn index(&mut self, ops: &[u16], o: &[u16], low: usize) -> Step<bool> {
+        let (l, n) = (F::LIMBS, look(o, 2) as usize);
+        let t = self.row(look(o, 1), n)?;
+        let (a, b) = (self.row(look(o, 4), 0)?, self.row(look(o, 5), 0)?);
+        let mut i = self.at(PIECE);
+        while i < n && self.take(F::MUL) {
+            let x = look(ops, look(o, 3) as usize + i) as usize;
+            let v = times(&self.load(a + l * (x & ((1 << low) - 1))), &self.load(b + l * (x >> low)));
+            self.store(t + l * i, &v);
+            i += 1;
+        }
+        self.set(PIECE, if i == n { 0 } else { i });
+        Ok(i == n)
+    }
+
+    /// `eq` of a coordinate, the value at `at`, and a bit.
+    #[inline(always)]
+    fn eq_bit(&self, at: usize, bit: bool) -> F {
+        let x = self.load(at);
+        if bit { x } else { x ^ F::ONE }
+    }
+
+    /// [`op::SELECTORS`]. `PIECE`: values made.
+    #[inline(never)]
+    fn selectors(&mut self, ops: &[u16], o: &[u16], vars: usize) -> Step<bool> {
+        let (l, n) = (F::LIMBS, look(o, 2) as usize);
+        let list = look(o, 3) as usize;
+        let (t, r) = (self.row(look(o, 1), n + 1)?, self.row(look(o, 4), vars)?);
+        let block = |i: usize| {
+            let (a, b) = (look(ops, list + 2 * i), look(ops, list + 2 * i + 1));
+            ((a & 0x1f) as usize, ((a >> 5) as u32) << 16 | b as u32)
+        };
+        let path = t + l * n;
+        let mut i = self.at(PIECE);
+        while i < n {
+            let (depth, sel) = block(i);
+            if depth > vars {
+                return Err(Refused::Key);
+            }
+            self.row(look(o, 1), n + 1 + depth)?;
+            // The coordinates from the highest on that chose the block before alike.
+            let same = if i == 0 {
+                0
+            } else {
+                let (d, s) = block(i - 1);
+                let m = d.min(depth);
+                let differ = (s >> (d - m)) ^ (sel >> (depth - m));
+                m - (32 - differ.leading_zeros() as usize).min(m)
+            };
+            if !self.take(price::OP + F::MUL * (depth - same) as u64) {
+                break;
+            }
+            let mut v = if same == 0 { F::ONE } else { self.load(path + l * same) };
+            for j in same..depth {
+                let f = self.eq_bit(r + l * (vars - 1 - j), sel >> (depth - 1 - j) & 1 == 1);
+                v = if j == 0 { f } else { times(&v, &f) };
+                self.store(path + l * (j + 1), &v);
+            }
+            self.store(t + l * i, &v);
+            i += 1;
+        }
+        self.set(PIECE, if i == n { 0 } else { i });
+        Ok(i == n)
+    }
+
+    /// The coefficients of an axis's `n` covers, from `list` on, at its coordinates, the `a` from word `z` on: `eq` of the bits that
+    /// place a block, and of a cover that is the last one what the others leave. They go to the words from `to` on.
+    #[inline(never)]
+    fn covers(&mut self, ops: &[u16], list: usize, n: usize, z: usize, a: usize, to: usize) {
+        // `eq` of the coordinates from the highest on, along the last block's place.
+        let mut path = [F::ONE; 17];
+        let (mut sum, mut before) = (F::ONE, (0usize, 0u32));
+        for i in 0..n {
+            let (head, index) = (look(ops, list + 2 * i), look(ops, list + 2 * i + 1) as u32);
+            if head >> 8 == 1 {
+                self.store(to + F::LIMBS * i, &sum);
+                continue;
+            }
+            let depth = a - (head as usize).min(a);
+            let m = before.0.min(depth);
+            let differ = (before.1 >> (before.0 - m)) ^ (index >> (depth - m));
+            for j in m - (32 - differ.leading_zeros() as usize).min(m)..depth {
+                let f = self.eq_bit(z + F::LIMBS * (a - 1 - j), index >> (depth - 1 - j) & 1 == 1);
+                path[j + 1] = if j == 0 { f } else { times(&path[j], &f) };
+            }
+            self.store(to + F::LIMBS * i, &path[depth]);
+            sum ^= path[depth];
+            before = (depth, index);
+        }
+    }
+
+    /// `eq` of the first `k` coordinates of an axis, from word `z` on, and as many of the point from word `r` on, for `k` up to `n`.
+    #[inline(never)]
+    fn prefixes(&self, z: usize, r: usize, n: usize, out: &mut [F; 17]) {
+        out[0] = F::ONE;
+        for k in 0..n {
+            let f = self.load(z + F::LIMBS * k) ^ self.load(r + F::LIMBS * k) ^ F::ONE;
+            out[k + 1] = if k == 0 { f } else { times(&out[k], &f) };
+        }
+    }
+
+    /// [`op::TILING`]. `PIECE`: one more than the covers of the first axis done.
+    #[inline(never)]
+    fn tiling(&mut self, ops: &[u16], o: &[u16], vars: usize) -> Step<bool> {
+        let l = F::LIMBS;
+        let list = look(o, 2) as usize;
+        let [a, m, b, n] = core::array::from_fn(|i| look(ops, list + i) as usize);
+        if a > 16 || b > 16 || vars != 6 + a + b {
+            return Err(Refused::Key);
+        }
+        let dst = self.row(look(o, 1), 2 + m + n + a)?;
+        let (z, r, s) = (self.row(look(o, 3), vars)?, self.row(look(o, 4), 0)?, self.row(look(o, 5), 0)?);
+        let (first, second) = (list + 4, list + 4 + 2 * m);
+        let places = second + 2 * n;
+        let (ca, cb, pa) = (dst + l, dst + l * (1 + m), dst + l * (1 + m + n));
+        let mut p = [F::ONE; 17];
+        let mut i = self.at(PIECE);
+        if i == 0 {
+            // At most two products a cover and one a coordinate.
+            if !self.take(price::OP + (F::MUL + F::TERM) * (2 * (m + n) + 2 * a + b) as u64) {
+                return Ok(false);
+            }
+            self.covers(ops, first, m, z + 6 * l, a, ca);
+            self.covers(ops, second, n, z + (6 + a) * l, b, cb);
+            self.prefixes(z + 6 * l, r + 6 * l, a, &mut p);
+            for (k, p) in p.iter().enumerate().take(a + 1) {
+                self.store(pa + l * k, p);
+            }
+            self.store(dst, &F::ZERO);
+            i = 1;
+        }
+        let free = |i: usize| (look(ops, i) & 0xff) as usize;
+        while i <= m {
+            let f = free(first + 2 * (i - 1)).min(a);
+            let most = (0..n).map(|j| free(second + 2 * j)).max().unwrap_or(0).min(b);
+            if !self.take(price::OP + F::MUL * (most + n + 2) as u64 + F::PRODUCT * n as u64) {
+                break;
+            }
+            self.prefixes(z + (6 + a) * l, r + (6 + f) * l, most, &mut p);
+            let mut acc = [0u64; 9];
+            for j in 0..n {
+                let c = times(&self.load(cb + l * j), &p[free(second + 2 * j).min(b)]);
+                let sel = self.load(s + l * look(ops, places + n * (i - 1) + j) as usize);
+                product(&mut acc, &c, &sel);
+            }
+            let u = times(&self.load(ca + l * (i - 1)), &self.load(pa + l * f));
+            let v = self.load(dst) ^ times(&F::combine(acc), &u);
+            self.store(dst, &v);
+            i += 1;
+        }
+        if i <= m || !self.take(F::MUL * 7) {
+            self.set(PIECE, i);
+            return Ok(false);
+        }
+        self.prefixes(z, r, 6, &mut p);
+        let v = times(&self.load(dst), &p[6]);
+        self.store(dst, &v);
+        self.set(PIECE, 0);
+        Ok(true)
+    }
+
+    /// [`op::HORNER`]. `PIECE`: values taken in, from the last on.
+    #[inline(never)]
+    fn horner(&mut self, o: &[u16]) -> Step<bool> {
+        let (l, n) = (F::LIMBS, look(o, 2) as usize);
+        let (dst, x) = (self.row(look(o, 1), 1)?, self.row(look(o, 3), n)?);
+        let mut i = self.at(PIECE);
+        if !self.take(price::OP + F::ADD) {
+            return Ok(false);
+        }
+        let beta = self.operand(look(o, 4)).pre_mul();
+        let mut v = if i == 0 { F::ZERO } else { self.load(dst) };
+        while i < n && self.take(F::PRE) {
+            let at = self.load(x + l * (n - 1 - i));
+            v = if i == 0 { at } else { F::pre_mul_apply(&beta, v) ^ at };
+            i += 1;
+        }
+        self.store(dst, &v);
+        self.set(PIECE, if i == n { 0 } else { i });
+        Ok(i == n)
+    }
+
+    /// [`op::SCALE`]. `PIECE`: values made.
+    #[inline(never)]
+    fn scale(&mut self, o: &[u16]) -> Step<bool> {
+        let (l, n) = (F::LIMBS, look(o, 2) as usize);
+        let (t, x) = (self.row(look(o, 1), n)?, self.row(look(o, 3), n)?);
+        let mut i = self.at(PIECE);
+        if !self.take(price::OP) {
+            return Ok(false);
+        }
+        let k = self.operand(look(o, 4)).pre_mul();
+        while i < n && self.take(F::PRE) {
+            let v = F::pre_mul_apply(&k, self.load(x + l * i));
+            self.store(t + l * i, &v);
+            i += 1;
+        }
+        self.set(PIECE, if i == n { 0 } else { i });
+        Ok(i == n)
+    }
+
+    /// [`op::INNER`]. `PIECE`: products added.
+    #[inline(never)]
+    fn inner(&mut self, o: &[u16]) -> Step<bool> {
+        let (l, n) = (F::LIMBS, look(o, 2) as usize);
+        let (dst, x, y) = (self.row(look(o, 1), 1)?, self.row(look(o, 3), n)?, self.row(look(o, 4), n)?);
+        let mut i = self.at(PIECE);
+        if !self.take(price::OP + F::ADD) {
+            return Ok(false);
+        }
+        let mut acc = [0u64; 9];
+        let from = i;
+        while i < n && self.take(F::PRODUCT) {
+            product(&mut acc, &self.load(x + l * i), &self.load(y + l * i));
+            i += 1;
+        }
+        let v = F::combine(acc) ^ if from == 0 { F::ZERO } else { self.load(dst) };
+        self.store(dst, &v);
+        self.set(PIECE, if i == n { 0 } else { i });
+        Ok(i == n)
     }
 
     /// [`op::COPY`], in one piece.
@@ -1177,7 +1608,7 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
         }
         for _ in 0..scaled {
             let x = self.total(&o[at + 1..at + 2]);
-            v ^= x.mul_gf64(self.scalar(o[at] as usize));
+            v ^= self.scaled(&x, o[at] as usize);
             at += 2;
         }
         self.put(o[2], &v)?;
@@ -1187,6 +1618,12 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
     #[inline(always)]
     fn scalar(&self, i: usize) -> GF2_64 {
         GF2_64(look(self.key, self.key[k::SCALARS] as usize + i))
+    }
+
+    /// `x` times the `i`-th constant of the base field.
+    #[inline(never)]
+    fn scaled(&self, x: &F, i: usize) -> F {
+        x.mul_gf64(self.scalar(i))
     }
 
     /// `ring_sigma`: `sum_(k < 64 LIMBS) c_k alpha^k`, the bits of `c_k` those at `k` of the 64 values.
@@ -1245,13 +1682,13 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
             let mut p = F::ONE;
             for a in 0..64 {
                 self.store(s + l * a, &p);
-                p = p * factor(a);
+                p = times(&p, &factor(a));
             }
             let mut q = F::ONE;
             for a in (0..64).rev() {
-                let v = (self.load(s + l * a) * q).mul_pre_gf64(&PreMulGf64::new(GF2_64(look(key, ks + a))));
+                let v = times(&self.load(s + l * a), &q).mul_pre_gf64(&PreMulGf64::new(GF2_64(look(key, ks + a))));
                 self.store(s + l * a, &v);
-                q = q * factor(a);
+                q = times(&q, &factor(a));
             }
             // alpha^(64 v) Y^d.
             let mut beta = alpha;
@@ -1274,7 +1711,7 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
                     }
                     x = x.times_y();
                 }
-                q = q * beta;
+                q = times(&q, &beta);
             }
             self.store(acc, &F::ZERO);
             for j in 0..n {
@@ -1297,11 +1734,11 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
                 for _ in 0..j {
                     z = z.frob64();
                 }
-                p = p * (z ^ self.load(rs + l * v));
+                p = times(&p, &(z ^ self.load(rs + l * v)));
             }
             inner ^= p;
         }
-        let sum = self.load(acc) ^ self.load(s + l * a) * inner;
+        let sum = self.load(acc) ^ times(&self.load(s + l * a), &inner);
         self.store(acc, &sum);
         if a == 63 {
             #[cfg(feature = "std")]
@@ -1523,7 +1960,7 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
             } else {
                 for u in 0..half {
                     let (lo, hi) = (v[2 * u], v[2 * u + 1]);
-                    v[u] = lo ^ f[u] * (lo ^ hi);
+                    v[u] = lo ^ times(&f[u], &(lo ^ hi));
                 }
             }
         }
@@ -1661,8 +2098,14 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
     }
 }
 
+/// The product. One copy of it serves the program: written out at each place it is needed, the products are most of the program's bytes.
+#[inline(never)]
+fn times<F: Fe>(a: &F, b: &F) -> F {
+    *a * *b
+}
+
 /// Add the product, before its evaluations are put together.
-#[inline(always)]
+#[inline(never)]
 fn product<F: Fe>(acc: &mut [u64; 9], a: &F, b: &F) {
     let (a, b) = (a.forms(), b.forms());
     let mut i = 0;

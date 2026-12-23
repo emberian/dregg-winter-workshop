@@ -32,6 +32,14 @@ impl Opening1 {
     /// Common128 at rate `2^-4`.
     pub const COMMON: Self = Self { target: BinTarget::Common128, shape: ChainOpening::EVEN };
 
+    /// Common128 at the rate a room is proved at for L1. Bytes of proof are what L1 charges for, in transactions: a code of lower rate has
+    /// fewer queries, 38 at `2^-6` where 58 are at `2^-4`, and its prover a codeword four times as long. The rooms of one batch are
+    /// proved in seconds either way; the larger ones, and the certificates', stay at `2^-4`.
+    pub fn of_room(name: &str) -> Self {
+        let log_inv_rate = if matches!(name, "small" | "large" | "open") { 6 } else { Self::COMMON.shape.log_inv_rate };
+        Self { shape: ChainOpening { log_inv_rate, ..Self::COMMON.shape }, ..Self::COMMON }
+    }
+
     pub fn policy(&self) -> SemBinPcsPolicy {
         SemBinPcsPolicy::keccak_shaped(self.target, self.shape)
     }
