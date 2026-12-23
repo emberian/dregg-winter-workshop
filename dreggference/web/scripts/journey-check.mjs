@@ -202,7 +202,8 @@ try {
     const [is] = (await rpc("getSignatureStatuses", [s], { searchTransactionHistory: true })).value;
     assert(is && !is.err, what + ": " + s); console.log("  " + what.padEnd(28) + s);
   }
-  assert.deepEqual(errors, [], "no error in any console");
+  // A front lets one address have four sockets, and all these people are at one. A page without one asks every second and a half instead.
+  assert.deepEqual(errors.filter(e => !/WebSocket.*response code: 429/.test(e)), [], "no error in any console");
   step("done");
 } catch (e) {
   // What they saw.
