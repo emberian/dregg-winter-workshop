@@ -55,6 +55,7 @@ pub mod operator;
 pub mod payword;
 pub mod pq_wallet;
 pub mod qwen_gate;
+pub mod routed_nullifiers;
 pub mod self_upgrade;
 pub mod simulator;
 pub mod private_l3;

@@ -1,0 +1,775 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Horizon-routed nullifiers on a power-of-two epoch ladder (Lean `PanZk.Pool.RoutedNullifiers`).
+//!
+//! A note has one nullifier per ladder block: block `(l, j)`, `l <= L`, covers the epochs
+//! `[j 2^l, (j + 1) 2^l)`, and the note's value there is [`routed_nullifier`]`(nk, l, j)`. A spend
+//! mined in epoch `e` is routed into the block `(l, e >> l)` of every level. A block's values form a
+//! sorted-gap tree ([`SortedGapTree`]); when the block's last epoch ends the validator keeps only its
+//! root.
+//!
+//! A spend built at horizon `h` shows that its note was unspent in `[born, h)` by one interval
+//! opening `lo < nf < hi` per block of [`cover`]`(L, born, h)` against the closed roots, at most
+//! `2 m` openings for an age below `2^m` (Lean `cover_length_le`). The epochs `[h, c]`, `c <= h + 1`,
+//! are checked against the level-0 value sets of the two active epochs, which the validator holds
+//! ([`RoutedVerifier`]). The open block of every level `0..=L` is held as a root and a next free slot,
+//! advanced by insertion witnesses ([`verify_insert`], the Rust form of Lean
+//! `SortedGapNft.verifyBatchInsert`) that whoever keeps the full trees ([`RoutedArchive`]) supplies.
+//! A closed block is a value in a [`Trie`] keyed by the block, so a part of the state that answers
+//! for the blocks one leg touches is enough to check it ([`RoutedVerifier::prune`]).
+//!
+//! The validator is Lean `PanZk.Pool.RoutedNullifiers.Step.VState`: [`RoutedVerifier::accept`] is
+//! `acceptsB`, [`RoutedVerifier::commit`] is `recordSpend` behind `levelOk`, and
+//! [`RoutedVerifier::end_epoch`] is `stepAdvance`. `inv_insert` and `inv_advance` show that these keep
+//! the state the honest one for the history of accepted spends, and `honestView_trace_sound` that
+//! along any sequence of them no note is spent twice without a hash collision.
+//!
+//! What the spend's history proof attests (its openings, and that its published values are the
+//! note's routed nullifiers) is checked here in the clear from the note key ([`SpendTx`]).
+
+use std::collections::HashMap;
+
+use dsig_field::keccak::{cmp_digest50, turboshake256};
+use dsig_sheetpan::sorted_gap_nft::{
+    BatchInsertWitness, Digest50, GapLeaf, SortedGapTree, merkle_root_from_path,
+};
+
+use super::tree::{Trie, value_hash};
+use crate::bushel_host::digest50;
+
+use core::cmp::Ordering;
+
+/// Ladder block `(level, run)`: the epochs `[run 2^level, (run + 1) 2^level)` (Lean `Block`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Block {
+    pub level: u32,
+    pub run: u64,
+}
+
+impl Block {
+    pub fn start(&self) -> u64 {
+        self.run << self.level
+    }
+    pub fn stop(&self) -> u64 {
+        (self.run + 1) << self.level
+    }
+    pub fn contains(&self, e: u64) -> bool {
+        e >> self.level == self.run
+    }
+
+    /// The block's key in the map of closed roots.
+    pub fn key(&self) -> [u8; 50] {
+        let mut k = [0u8; 50];
+        k[..8].copy_from_slice(b"DRG-RNB1");
+        k[8..12].copy_from_slice(&self.level.to_le_bytes());
+        k[12..20].copy_from_slice(&self.run.to_le_bytes());
+        k
+    }
+}
+
+/// The blocks that ending the epochs `from..to` closes, in order (Lean `closing` of each).
+pub fn closing(levels: u32, from: u64, to: u64) -> Vec<Block> {
+    (from..to)
+        .flat_map(|c| (0..=levels).filter(move |l| (c + 1) % (1u64 << l) == 0).map(move |l| Block { level: l, run: c >> l }))
+        .collect()
+}
+
+/// Lean `down`: tile `[q 2^i, q 2^i + r)`, `r < 2^i`, with levels `i - 1, ..., 0`.
+fn down(mut i: u32, mut q: u64, mut r: u64, out: &mut Vec<Block>) {
+    while i > 0 {
+        i -= 1;
+        if 1u64 << i <= r {
+            out.push(Block { level: i, run: 2 * q });
+            q = 2 * q + 1;
+            r -= 1u64 << i;
+        } else {
+            q *= 2;
+        }
+    }
+}
+
+/// Lean `cover L born h`: the blocks whose openings show a note born at `born` unspent in
+/// `[born, h)`, left to right.
+pub fn cover(levels: u32, born: u64, h: u64) -> Vec<Block> {
+    assert!(born <= h, "cover of an empty or reversed interval");
+    let mut out = Vec::new();
+    let (mut n, mut l, mut q) = (levels, 0u32, born);
+    loop {
+        let start = q << l;
+        if n == 0 {
+            let m = (h - start) >> l;
+            for t in 0..m {
+                out.push(Block { level: l, run: q + t });
+            }
+            down(l, q + m, h - ((q + m) << l), &mut out);
+            return out;
+        }
+        if h < start + (1u64 << l) {
+            down(l, q, h - start, &mut out);
+            return out;
+        }
+        if q % 2 == 1 {
+            out.push(Block { level: l, run: q });
+            q = (q + 1) / 2;
+        } else {
+            q /= 2;
+        }
+        l += 1;
+        n -= 1;
+    }
+}
+
+/// The note's nullifier in block `(level, run)`:
+/// `TurboSHAKE256("DRG-RNF/v1" || nk || level || run, 0x1F)` as a 50-byte key, its top byte moved
+/// into `1..=254` so the value lies strictly inside `(KEY_MIN, KEY_MAX)`.
+pub fn routed_nullifier(nk: &[u8; 32], level: u32, run: u64) -> Digest50 {
+    let mut msg = Vec::with_capacity(10 + 32 + 12);
+    msg.extend_from_slice(b"DRG-RNF/v1");
+    msg.extend_from_slice(nk);
+    msg.extend_from_slice(&level.to_le_bytes());
+    msg.extend_from_slice(&run.to_le_bytes());
+    let mut out = [0u8; 50];
+    turboshake256(&msg, 0x1F, &mut out);
+    out[49] = 1 + out[49] % 254;
+    out
+}
+
+/// One interval opening (Lean `Opening`): a gap leaf, its slot and its bottom-up sibling path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Opening {
+    pub idx: u64,
+    pub leaf: GapLeaf,
+    pub siblings: Vec<Digest50>,
+}
+
+impl Opening {
+    /// Bytes of the opening as a witness: slot, leaf and path.
+    pub fn witness_bytes(&self) -> usize {
+        8 + 100 + 50 * self.siblings.len()
+    }
+
+    /// Lean `Opening.check`.
+    pub fn check(&self, depth: usize, root: &Digest50, x: &Digest50) -> bool {
+        self.idx < (1u64 << depth)
+            && self.siblings.len() == depth
+            && cmp_digest50(&self.leaf.lo, x) == Ordering::Less
+            && cmp_digest50(x, &self.leaf.hi) == Ordering::Less
+            && merkle_root_from_path(self.leaf.hash(), self.idx, &self.siblings) == *root
+    }
+}
+
+fn open_in(tree: &SortedGapTree, x: &Digest50) -> Option<Opening> {
+    let (idx, leaf) = tree.find_containing_gap(x)?;
+    Some(Opening { idx, leaf, siblings: tree.merkle_path(idx) })
+}
+
+/// Lean `SortedGapNft.verifyBatchInsert` over a [`BatchInsertWitness`]: from `(root, next)` the
+/// witness inserts exactly `nfs` (strictly ascending) by run-grouped splits and tail appends.
+/// Returns the new `(root, next)`.
+pub fn verify_insert(
+    depth: usize,
+    root: &Digest50,
+    next: u64,
+    nfs: &[Digest50],
+    w: &BatchInsertWitness,
+) -> Option<(Digest50, u64)> {
+    if w.runs.is_empty() || w.pre_root != *root || w.pre_next_free_idx != next {
+        return None;
+    }
+    let flat: Vec<Digest50> = w.runs.iter().flat_map(|r| r.nullifiers.iter().copied()).collect();
+    if flat != nfs {
+        return None;
+    }
+    let mut updates = w.updates.iter();
+    let (mut cur_root, mut cur_next) = (*root, next);
+    let mut prev_hi = [0u8; 50];
+    for run in &w.runs {
+        let pre = run.pre_leaf;
+        let nfs = &run.nullifiers;
+        if nfs.is_empty() || run.slot >= next || cmp_digest50(&prev_hi, &pre.lo) == Ordering::Greater {
+            return None;
+        }
+        // lo < nf_0 < ... < nf_{m-1} < hi
+        let mut lo = pre.lo;
+        for nf in nfs {
+            if cmp_digest50(&lo, nf) != Ordering::Less {
+                return None;
+            }
+            lo = *nf;
+        }
+        if cmp_digest50(&lo, &pre.hi) != Ordering::Less {
+            return None;
+        }
+        let head = updates.next()?;
+        let new_head = GapLeaf { lo: pre.lo, hi: nfs[0] };
+        if head.idx != run.slot
+            || head.old_leaf != pre
+            || head.new_leaf != new_head
+            || head.siblings.len() != depth
+            || merkle_root_from_path(pre.hash(), run.slot, &head.siblings) != cur_root
+        {
+            return None;
+        }
+        cur_root = merkle_root_from_path(new_head.hash(), run.slot, &head.siblings);
+        for k in 0..nfs.len() {
+            let app = updates.next()?;
+            let hi = if k + 1 < nfs.len() { nfs[k + 1] } else { pre.hi };
+            let leaf = GapLeaf { lo: nfs[k], hi };
+            if app.idx != cur_next
+                || cur_next >= 1u64 << depth
+                || app.old_leaf != GapLeaf::EMPTY
+                || app.new_leaf != leaf
+                || app.siblings.len() != depth
+                || merkle_root_from_path(GapLeaf::EMPTY.hash(), cur_next, &app.siblings) != cur_root
+            {
+                return None;
+            }
+            cur_root = merkle_root_from_path(leaf.hash(), cur_next, &app.siblings);
+            cur_next += 1;
+        }
+        prev_hi = pre.hi;
+    }
+    if updates.next().is_some() || cur_root != w.post_root || cur_next != w.post_next_free_idx {
+        return None;
+    }
+    Some((cur_root, cur_next))
+}
+
+/// Ladder parameters: the top level `L` (runs of up to `2^L` epochs; a spend publishes `L + 1`
+/// values) and the depth of every block's tree.
+#[derive(Clone, Copy, Debug)]
+pub struct RoutedParams {
+    pub levels: u32,
+    pub depth: usize,
+}
+
+/// A spend. `nk` is the note's; `born` is at most the epoch the note was born in (Lean `bornOk`:
+/// the note commitment fixes it, or an account names one lower bound for all its notes);
+/// `openings` and `roots` one per block of `cover(L, born, horizon)`, each opening against that
+/// block's closed root. The history proof attests [`RoutedVerifier::accept`]'s checks of them and
+/// that `published(e)` are the note's routed values. They are checked here in the clear.
+#[derive(Clone, Debug)]
+pub struct SpendTx {
+    pub nk: [u8; 32],
+    pub born: u64,
+    pub horizon: u64,
+    pub openings: Vec<Opening>,
+    pub roots: Vec<Digest50>,
+}
+
+impl SpendTx {
+    /// The values a spend mined in epoch `e` routes, levels `0..=L`.
+    pub fn published(&self, p: &RoutedParams, e: u64) -> Vec<Digest50> {
+        (0..=p.levels).map(|l| routed_nullifier(&self.nk, l, e >> l)).collect()
+    }
+
+    /// Bytes of the history witness (the openings and their roots).
+    pub fn witness_bytes(&self) -> usize {
+        self.openings.iter().map(Opening::witness_bytes).sum::<usize>() + 50 * self.roots.len()
+    }
+}
+
+/// Why a spend was refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    Horizon,
+    ActiveWindow(u64),
+    OpeningCount,
+    MissingRoot(Block),
+    Opening(Block),
+    Insert(u32),
+    /// A closed root this part of the state does not reach.
+    Unreached(Block),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OpenRun {
+    run: u64,
+    root: Digest50,
+    next: u64,
+}
+
+/// What a validator holds (Lean `VState`): the sorted level-0 values of the active epochs `cur - 1`
+/// and `cur`, the root and next free slot of the open block of each level `0..=L`, and the roots
+/// of closed blocks in a [`Trie`].
+#[derive(Clone, Debug)]
+pub struct RoutedVerifier {
+    params: RoutedParams,
+    /// The first epoch: no block closed before it.
+    start: u64,
+    cur: u64,
+    prev: Vec<Digest50>,
+    current: Vec<Digest50>,
+    open: Vec<OpenRun>,
+    closed: Trie,
+    genesis_root: Digest50,
+}
+
+/// Sizes of a validator's state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VerifierFootprint {
+    /// Values of the two active level-0 sets.
+    pub active_values: usize,
+    /// Closed block roots (Lean `closedCount`).
+    pub closed_roots: usize,
+    /// Open blocks of levels `0..=L` (a root and a slot counter each).
+    pub open_runs: usize,
+}
+
+impl VerifierFootprint {
+    /// Bytes: 50 per active value, 50 + 32 per closed root (the root and its value in the map),
+    /// 66 per open block (its run, root and slot counter).
+    pub fn bytes(&self) -> usize {
+        self.active_values * 50 + self.closed_roots * 82 + self.open_runs * 66
+    }
+}
+
+fn contains(set: &[Digest50], x: &Digest50) -> bool {
+    set.binary_search_by(|y| cmp_digest50(y, x)).is_ok()
+}
+
+impl RoutedVerifier {
+    pub fn new(params: RoutedParams) -> Self {
+        Self::starting(params, 0)
+    }
+
+    /// A validator whose first epoch is `epoch` (Lean `genesisState` there).
+    pub fn starting(params: RoutedParams, epoch: u64) -> Self {
+        let genesis_root = SortedGapTree::new(params.depth).expect("tree depth").root();
+        let open = (0..=params.levels).map(|l| OpenRun { run: epoch >> l, root: genesis_root, next: 1 }).collect();
+        Self { params, start: epoch, cur: epoch, prev: Vec::new(), current: Vec::new(), open, closed: Trie::default(), genesis_root }
+    }
+
+    pub fn params(&self) -> RoutedParams {
+        self.params
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.cur
+    }
+
+    /// The value the map holds for a closed block's root.
+    pub fn closed_value(&self, b: &Block) -> Option<Option<[u8; 32]>> {
+        self.closed.get(&b.key())
+    }
+
+    pub fn footprint(&self) -> VerifierFootprint {
+        let closed: u64 = (0..=self.params.levels).map(|l| (self.cur >> l) - (self.start >> l)).sum();
+        VerifierFootprint {
+            active_values: self.prev.len() + self.current.len(),
+            closed_roots: closed as usize,
+            open_runs: self.open.len(),
+        }
+    }
+
+    /// One digest of the whole state; a pruned part has the same.
+    pub fn commitment(&self) -> Digest50 {
+        let head: Vec<u8> = [self.params.levels as u64, self.params.depth as u64, self.start, self.cur]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let open: Vec<u8> = self
+            .open
+            .iter()
+            .flat_map(|o| [&o.run.to_le_bytes()[..], &o.root, &o.next.to_le_bytes()].concat())
+            .collect();
+        let count = |v: &Vec<Digest50>| (v.len() as u64).to_le_bytes();
+        digest50(
+            b"solana-squared.routed-nullifiers/v1",
+            &[&head, &count(&self.prev), self.prev.as_flattened(), &count(&self.current), self.current.as_flattened(), &open, &self.closed.root()],
+        )
+    }
+
+    /// The part of the state that answers for `blocks`: their closed roots, or where a rollover will
+    /// put them.
+    pub fn prune<'a>(&self, blocks: impl IntoIterator<Item = &'a Block>) -> Self {
+        let keys: Vec<[u8; 50]> = blocks.into_iter().map(Block::key).collect();
+        Self { closed: self.closed.prune(keys.iter()), ..self.clone() }
+    }
+
+    /// Lean `acceptsB`: horizon, active window, and one opening per block of the cover against the
+    /// root the map holds for it.
+    pub fn accept(&self, tx: &SpendTx) -> Result<(), Refusal> {
+        let (c, h) = (self.cur, tx.horizon);
+        if !(tx.born <= h && h <= c && c <= h + 1) {
+            return Err(Refusal::Horizon);
+        }
+        for a in h..=c {
+            let set = if a == c { &self.current } else { &self.prev };
+            if contains(set, &routed_nullifier(&tx.nk, 0, a)) {
+                return Err(Refusal::ActiveWindow(a));
+            }
+        }
+        let blocks = cover(self.params.levels, tx.born, h);
+        if blocks.len() != tx.openings.len() || blocks.len() != tx.roots.len() {
+            return Err(Refusal::OpeningCount);
+        }
+        for ((b, o), root) in blocks.iter().zip(&tx.openings).zip(&tx.roots) {
+            match self.closed.get(&b.key()) {
+                None => return Err(Refusal::Unreached(*b)),
+                Some(Some(v)) if v == value_hash(root) => {}
+                Some(_) => return Err(Refusal::MissingRoot(*b)),
+            }
+            if !o.check(self.params.depth, root, &routed_nullifier(&tx.nk, b.level, b.run)) {
+                return Err(Refusal::Opening(*b));
+            }
+        }
+        Ok(())
+    }
+
+    /// Record an accepted spend mined now (Lean `recordSpend` behind `levelOk`): every level's open
+    /// block takes the spend's value through the archive's witness (`inserts[l]` for level `l`), and
+    /// the current set its level-0 value.
+    pub fn commit(&mut self, tx: &SpendTx, inserts: &[BatchInsertWitness]) -> Result<(), Refusal> {
+        let vals = tx.published(&self.params, self.cur);
+        if inserts.len() != self.open.len() {
+            return Err(Refusal::Insert(0));
+        }
+        let mut next_open = self.open.clone();
+        for (l, (run, w)) in next_open.iter_mut().zip(inserts).enumerate() {
+            let (root, next) = verify_insert(self.params.depth, &run.root, run.next, &vals[l..l + 1], w)
+                .ok_or(Refusal::Insert(l as u32))?;
+            run.root = root;
+            run.next = next;
+        }
+        let at = self.current.binary_search_by(|y| cmp_digest50(y, &vals[0])).err().ok_or(Refusal::ActiveWindow(self.cur))?;
+        self.current.insert(at, vals[0]);
+        self.open = next_open;
+        Ok(())
+    }
+
+    /// End the current epoch (Lean `stepAdvance`): close every open block whose last epoch it was
+    /// into the map, start fresh ones, and make the current set the previous one.
+    pub fn end_epoch(&mut self) -> Result<(), Refusal> {
+        let c = self.cur;
+        let mut closed = self.closed.clone();
+        let mut open = self.open.clone();
+        for (l, run) in open.iter_mut().enumerate() {
+            if (c + 1) % (1u64 << l) == 0 {
+                let b = Block { level: l as u32, run: run.run };
+                debug_assert_eq!(b.run, c >> l);
+                closed.put(&b.key(), value_hash(&run.root)).ok_or(Refusal::Unreached(b))?;
+                *run = OpenRun { run: (c + 1) >> l, root: self.genesis_root, next: 1 };
+            }
+        }
+        self.closed = closed;
+        self.open = open;
+        self.prev = core::mem::take(&mut self.current);
+        self.cur = c + 1;
+        Ok(())
+    }
+
+    /// End every epoch before `epoch`.
+    pub fn advance_to(&mut self, epoch: u64) -> Result<(), Refusal> {
+        while self.cur < epoch {
+            self.end_epoch()?;
+        }
+        Ok(())
+    }
+}
+
+/// Whoever keeps every block's full tree (a block producer or a sync service): it answers openings
+/// and writes the insertion witnesses of the open runs.
+#[derive(Clone, Debug)]
+pub struct RoutedArchive {
+    params: RoutedParams,
+    cur: u64,
+    trees: HashMap<Block, SortedGapTree>,
+}
+
+impl RoutedArchive {
+    pub fn new(params: RoutedParams) -> Self {
+        Self::starting(params, 0)
+    }
+
+    pub fn starting(params: RoutedParams, epoch: u64) -> Self {
+        Self { params, cur: epoch, trees: HashMap::new() }
+    }
+
+    fn tree(&mut self, b: Block) -> &mut SortedGapTree {
+        let depth = self.params.depth;
+        self.trees.entry(b).or_insert_with(|| SortedGapTree::new(depth).expect("tree depth"))
+    }
+
+    /// Insert a spend mined now into its open blocks; the witnesses of levels `0..=L`. Nothing changes
+    /// when a block already holds the spend's value or is full (`Insert` names the first such level).
+    pub fn insert(&mut self, tx: &SpendTx) -> Result<Vec<BatchInsertWitness>, Refusal> {
+        let vals = tx.published(&self.params, self.cur);
+        let (c, cap) = (self.cur, 1usize << self.params.depth);
+        let blocks: Vec<Block> = (0..vals.len()).map(|l| Block { level: l as u32, run: c >> l }).collect();
+        for (l, (b, v)) in blocks.iter().zip(&vals).enumerate() {
+            let t = self.tree(*b);
+            if t.contains_nullifier(v) || t.live_leaves().len() >= cap {
+                return Err(Refusal::Insert(l as u32));
+            }
+        }
+        Ok(blocks
+            .iter()
+            .zip(&vals)
+            .map(|(b, v)| self.tree(*b).apply_batch(core::slice::from_ref(v)).expect("a fresh value in a block with room"))
+            .collect())
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.cur
+    }
+
+    pub fn end_epoch(&mut self) {
+        self.cur += 1;
+    }
+
+    pub fn advance_to(&mut self, epoch: u64) {
+        self.cur = self.cur.max(epoch);
+    }
+
+    /// The spend of note `(nk, born)` at horizon `h`: one opening per block of the cover, or `None`
+    /// if a block already holds the note's value (it was spent) or is not closed.
+    pub fn spend(&mut self, nk: &[u8; 32], born: u64, h: u64) -> Option<SpendTx> {
+        let (mut openings, mut roots) = (Vec::new(), Vec::new());
+        for b in cover(self.params.levels, born, h) {
+            if b.stop() > self.cur {
+                return None;
+            }
+            let x = routed_nullifier(nk, b.level, b.run);
+            let tree = self.tree(b);
+            openings.push(open_in(tree, &x)?);
+            roots.push(tree.root());
+        }
+        Some(SpendTx { nk: *nk, born, horizon: h, openings, roots })
+    }
+
+    /// Bytes of the full trees (100 per live leaf).
+    pub fn leaf_bytes(&self) -> usize {
+        self.trees.values().map(|t| t.live_leaves().len() * 100).sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tile_ok(levels: u32, born: u64, h: u64) {
+        let bs = cover(levels, born, h);
+        let mut at = born;
+        for b in &bs {
+            assert_eq!(b.start(), at, "chain broken in cover({levels}, {born}, {h})");
+            assert!(b.level <= levels);
+            at = b.stop();
+        }
+        assert_eq!(at, h);
+        let age = h - born;
+        if age > 0 && levels >= 64 - age.leading_zeros() {
+            let m = 64 - age.leading_zeros(); // age < 2^m
+            assert!(bs.len() as u32 <= 2 * m, "cover({levels}, {born}, {h}) has {} blocks", bs.len());
+        }
+    }
+
+    #[test]
+    fn covers_tile_and_stay_logarithmic() {
+        for levels in [0u32, 1, 3, 7, 12] {
+            for born in 0u64..80 {
+                for h in born..born + 140 {
+                    tile_ok(levels, born, h);
+                }
+            }
+        }
+        // a 50-year-old note on a 20-level ladder
+        tile_ok(20, 12_345, 12_345 + 5_200);
+        assert!(cover(20, 12_345, 12_345 + 5_200).len() <= 2 * 13);
+    }
+
+    fn nk(i: u64) -> [u8; 32] {
+        let mut k = [0u8; 32];
+        k[..8].copy_from_slice(&i.to_le_bytes());
+        k[31] = 0xA5;
+        k
+    }
+
+    struct Ledger {
+        v: RoutedVerifier,
+        a: RoutedArchive,
+    }
+
+    impl Ledger {
+        fn new(levels: u32, depth: usize) -> Self {
+            let p = RoutedParams { levels, depth };
+            Self { v: RoutedVerifier::new(p), a: RoutedArchive::new(p) }
+        }
+        fn try_spend(&mut self, tx: &SpendTx) -> Result<(), Refusal> {
+            self.v.accept(tx)?;
+            let ws = self.a.insert(tx)?;
+            self.v.commit(tx, &ws)
+        }
+        fn end_epoch(&mut self) {
+            self.v.end_epoch().unwrap();
+            self.a.end_epoch();
+        }
+    }
+
+    /// 64 epochs on a 6-level ladder: 24 notes are born each epoch, and 16 older notes of spread
+    /// ages are spent. Every spend is accepted with at most `2 m` openings for its age `< 2^m`;
+    /// every second spend of a spent note is refused, in the active window and in the closed past;
+    /// the validator's state stays at two active trees, `L` open runs and the closed roots.
+    #[test]
+    fn sixty_four_epochs_active_state_and_witness_length() {
+        let mut lg = Ledger::new(6, 12);
+        let mut born_at: Vec<(u64, u64)> = Vec::new(); // (note id, born)
+        let mut spent: Vec<(u64, u64)> = Vec::new(); // (note id, born)
+        let mut spent_at: Vec<(u64, u64, u64)> = Vec::new(); // (note id, born, epoch spent)
+        let mut next_id = 0u64;
+        let mut max_fp = VerifierFootprint::default();
+        let mut by_age: Vec<(u64, usize, usize)> = Vec::new(); // (age, openings, bytes)
+        for c in 0u64..64 {
+            assert_eq!(lg.v.epoch(), c);
+            for _ in 0..24 {
+                born_at.push((next_id, c));
+                next_id += 1;
+            }
+            // spend 16 notes born before `c`, spread over ages
+            let older: Vec<(u64, u64)> = born_at.iter().copied().filter(|&(_, b)| b < c).collect();
+            for s in 0..16usize.min(older.len()) {
+                let pick = older[(s * 7919 + c as usize * 104_729) % older.len()];
+                if spent.contains(&pick) {
+                    continue;
+                }
+                let (id, born) = pick;
+                let h = if s % 3 == 0 && c > born { c - 1 } else { c };
+                let tx = lg.a.spend(&nk(id), born, h).expect("history of an unspent note");
+                assert_eq!(lg.try_spend(&tx), Ok(()), "spend of note {id} born {born} at {c}");
+                let age = h - born;
+                if age > 0 {
+                    let m = 64 - age.leading_zeros();
+                    assert!(tx.openings.len() as u32 <= 2 * m);
+                }
+                by_age.push((age, tx.openings.len(), tx.witness_bytes()));
+                // the same note again in the same epoch: the active window refuses it
+                let again = lg.a.spend(&nk(id), born, c);
+                if let Some(again) = again {
+                    assert!(matches!(lg.v.accept(&again), Err(Refusal::ActiveWindow(_))));
+                }
+                spent.push(pick);
+                spent_at.push((id, born, c));
+            }
+            // a note spent two or more epochs ago: the archive has no opening for it, and the
+            // openings of another key are refused at the block that holds the earlier spend
+            if let Some(&(id, born, _)) = spent_at.iter().find(|&&(_, _, e)| e + 2 <= c) {
+                assert!(lg.a.spend(&nk(id), born, c).is_none());
+                let mut forged = lg.a.spend(&nk(id ^ (1 << 40)), born, c).expect("a fresh key");
+                forged.nk = nk(id);
+                assert!(matches!(lg.v.accept(&forged), Err(Refusal::Opening(_)) | Err(Refusal::ActiveWindow(_))));
+            }
+            let fp = lg.v.footprint();
+            assert_eq!(fp.open_runs, 7);
+            if fp.bytes() > max_fp.bytes() {
+                max_fp = fp;
+            }
+            lg.end_epoch();
+        }
+        let fp = lg.v.footprint();
+        // 64 level-0 roots, 32 + 16 + 8 + 4 + 2 + 1 higher ones
+        assert_eq!(fp.closed_roots, 64 + 63);
+        by_age.sort();
+        let worst = by_age.iter().max_by_key(|r| r.1).unwrap();
+        eprintln!(
+            "routed nullifiers, 64 epochs, L = 6, depth 12: validator state at most {} B \
+             ({} active values, {} closed roots, {} open runs); at the end {} B; archive {} B of leaves; \
+             {} spends; openings per spend: age 1 -> {}, oldest (age {}) -> {}; most {} openings = {} B",
+            max_fp.bytes(),
+            max_fp.active_values,
+            max_fp.closed_roots,
+            max_fp.open_runs,
+            fp.bytes(),
+            lg.a.leaf_bytes(),
+            by_age.len(),
+            by_age.iter().find(|r| r.0 == 1).map_or(0, |r| r.1),
+            by_age.last().unwrap().0,
+            by_age.last().unwrap().1,
+            worst.1,
+            worst.2,
+        );
+    }
+
+    #[test]
+    fn a_stale_or_missing_root_and_a_tampered_insert_are_refused() {
+        let mut lg = Ledger::new(3, 8);
+        for _ in 0..5 {
+            lg.end_epoch();
+        }
+        // note born at 1, spent at 5 (cover of [1, 5): (0,1), (1,1), (0,4)? any shape)
+        let tx = lg.a.spend(&nk(1), 1, 5).unwrap();
+        // a horizon ahead of the ledger names an unclosed block
+        let mut ahead = tx.clone();
+        ahead.horizon = 6;
+        assert_eq!(lg.v.accept(&ahead), Err(Refusal::Horizon));
+        // dropping an opening
+        let mut short = tx.clone();
+        short.openings.pop();
+        assert_eq!(lg.v.accept(&short), Err(Refusal::OpeningCount));
+        // an opening whose leaf is changed
+        let mut bad = tx.clone();
+        bad.openings[0].leaf.hi = bad.openings[0].leaf.lo;
+        assert!(matches!(lg.v.accept(&bad), Err(Refusal::Opening(_))));
+        // a root other than the one the map holds for its block
+        let mut wrong = tx.clone();
+        wrong.roots[0][0] ^= 1;
+        assert!(matches!(lg.v.accept(&wrong), Err(Refusal::MissingRoot(_))));
+        // a tampered insertion witness for level 1
+        lg.v.accept(&tx).unwrap();
+        let mut ws = lg.a.insert(&tx).unwrap();
+        ws[1].post_root[0] ^= 1;
+        assert_eq!(lg.v.commit(&tx, &ws), Err(Refusal::Insert(1)));
+    }
+
+    /// A part of the state that answers for a spend's cover and the next rollover's blocks checks the
+    /// spend and the rollover, and ends with the commitment of the whole state.
+    #[test]
+    fn a_pruned_part_checks_a_spend_and_a_rollover() {
+        let mut lg = Ledger::new(4, 8);
+        for c in 0..23u64 {
+            if c % 3 == 1 {
+                let tx = lg.a.spend(&nk(c), 0, c).unwrap();
+                lg.try_spend(&tx).unwrap();
+            }
+            lg.end_epoch();
+        }
+        let tx = lg.a.spend(&nk(100), 0, 23).unwrap();
+        let mut blocks = cover(4, 0, 23);
+        blocks.extend(closing(4, 23, 24));
+        let mut part = lg.v.prune(&blocks);
+        assert_eq!(part.commitment(), lg.v.commitment());
+        part.accept(&tx).unwrap();
+        let ws = lg.a.insert(&tx).unwrap();
+        part.commit(&tx, &ws).unwrap();
+        lg.v.commit(&tx, &ws).unwrap();
+        part.end_epoch().unwrap();
+        lg.end_epoch();
+        assert_eq!(part.commitment(), lg.v.commitment());
+        // a part that does not reach a cover block cannot say
+        let bare = lg.v.prune(&[]);
+        let tx = lg.a.spend(&nk(101), 0, 24).unwrap();
+        assert!(matches!(bare.accept(&tx), Err(Refusal::Unreached(_))));
+    }
+
+    #[test]
+    fn a_double_spend_meets_in_the_closed_past() {
+        // spent at 3, again at 20 with horizon 20: the cover of [born, 20) holds the block of 3
+        let mut lg = Ledger::new(5, 10);
+        let born = 2;
+        for c in 0..21u64 {
+            if c == 3 {
+                let tx = lg.a.spend(&nk(9), born, 3).unwrap();
+                lg.try_spend(&tx).unwrap();
+            }
+            if c == 20 {
+                assert!(lg.a.spend(&nk(9), born, 20).is_none());
+                // Reuse openings of a fresh key: they open the wrong values
+                let mut tx = lg.a.spend(&nk(10), born, 20).unwrap();
+                tx.nk = nk(9);
+                let meet = cover(5, born, 20).into_iter().find(|b| b.contains(3)).unwrap();
+                let refused = lg.v.accept(&tx);
+                assert!(matches!(refused, Err(Refusal::Opening(_))), "{refused:?}");
+                eprintln!("double spend of epoch 3 met at block {meet:?}");
+            }
+            lg.end_epoch();
+        }
+    }
+}
