@@ -15,7 +15,7 @@ Three modules of `panzk/crates/panzk-zkvm/src/solana_squared/`, their Lean, and 
 L1 does. It holds the state root, takes batches in one order, and a second history cannot settle. Three roles stand in front of it.
 
 * **The sequencer** is one seated operator with a `$DREGG` bond. It orders, and it promises outcomes before L1 has them. Two different
-  promises for one sequence number, a lapsed lease or a bad strip of published data burn nine tenths of the bond. It cannot make an
+  promises for one sequence number, one promise that L1 settled otherwise, a lapsed lease or a bad strip of published data burn nine tenths of the bond. It cannot make an
   invalid state: that is the proof's and the committee's to say.
 * **The committee** (`n` members, `f` corrupt, quorum `q` with `n + f + 1 ≤ 2q`) certifies batches, keeps the published data and hands off to
   its successor. With `blind_seq` it also holds the keys of the orders. It votes twice on a batch, by Tendermint's rule, so one sequence

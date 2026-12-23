@@ -481,7 +481,7 @@ impl NodeCore {
                 let id = cfg.prover_id.unwrap_or(0);
                 (PeerId::Prover(id), Role::Prover(Box::new(Worker::new(id))))
             }
-            RoleKind::Watchtower => (PeerId::Watchtower(0), Role::Watchtower(Box::default())),
+            RoleKind::Watchtower => (PeerId::Watchtower(0), Role::Watchtower(Box::new(Tower::open(replay)))),
             RoleKind::LightClient => (PeerId::LightClient(0), Role::LightClient(Box::default())),
         };
         Ok(NodeCore { role: cfg.role, peer_id, wal, common, of })
@@ -525,7 +525,7 @@ impl NodeCore {
                 Role::Sequencer(s) => s.on_msg(c, wal, from, msg),
                 Role::Committee(s) => s.on_msg(c, wal, from, msg),
                 Role::Prover(w) => w.on_msg(c, from, msg),
-                Role::Watchtower(t) => t.on_msg(c, msg),
+                Role::Watchtower(t) => t.on_msg(c, wal, msg),
                 Role::LightClient(f) => f.on_msg(c, msg),
             },
             NodeIn::ClientRpc { req_id, req } => {
@@ -559,7 +559,7 @@ impl NodeCore {
             },
             RpcRequest::ReportPreconf { instance_hex, seq, digest_hex, signature_hex } => match &mut self.of {
                 Role::Watchtower(t) => {
-                    let mut out = t.on_msg(c, WireMsg::PreconfGossip { instance_hex, seq, digest_hex, signature_hex });
+                    let mut out = t.on_msg(c, &mut self.wal, WireMsg::PreconfGossip { instance_hex, seq, digest_hex, signature_hex });
                     let resp = match &out {
                         Ok(_) => RpcResponse::Ok(json!({ "taken": true })),
                         Err(e) => RpcResponse::Err(e.clone()),

@@ -52,6 +52,8 @@ pub struct L1VaultSnapshot {
     pub state: Vec<u8>, // 50-byte Digest
     pub last_batch: [u8; 32],
     pub seq: u64,
+    /// The digests of the last settled batches that the vault keeps, up to that of `seq - 1`.
+    pub settled: Vec<[u8; 32]>,
     pub deposits_total_count: u64,
     pub inbox: u64,
     pub inbox_chain: [u8; 32],
@@ -126,6 +128,16 @@ impl L1DepositWire {
 }
 
 impl L1VaultSnapshot {
+    /// The numbers of the batches in `settled`.
+    pub fn kept(&self) -> std::ops::Range<u64> {
+        self.seq.saturating_sub(self.settled.len() as u64)..self.seq
+    }
+
+    /// Whether L1 settled another batch than `p` promises, and still has its digest.
+    pub fn breaks(&self, p: &Preconf) -> bool {
+        self.kept().contains(&p.seq) && self.settled[(p.seq - self.kept().start) as usize] != p.digest
+    }
+
     pub fn state_digest(&self) -> Result<Digest, String> {
         self.state.as_slice().try_into().map_err(|_| "vault state is not 50 bytes".into())
     }
@@ -195,6 +207,10 @@ pub enum L1Action {
     /// Slash an equivocating operator on two conflicting signed `Preconf` promises (`SLASH_EQUIVOCATION`).
     SlashEquivocation {
         evidence: [(Preconf, [u8; 64]); 2],
+    },
+    /// Slash an operator on one signed `Preconf` promise, where L1 settled another batch (`SLASH_EQUIVOCATION`).
+    SlashBrokenPreconf {
+        evidence: (Preconf, [u8; 64]),
     },
     /// Slash an operator whose lease on the next batch lapsed (`SLASH_LEASE`).
     SlashLease,
@@ -599,7 +615,7 @@ impl<R: L1Rpc> VaultClient<R> {
     /// The vault's bytes, of an account that is a vault.
     fn of_vault(&self, a: Option<L1Account>) -> Result<Vec<u8>, String> {
         let a = a.ok_or_else(|| format!("no vault at {} on this L1", self.vault()))?;
-        if a.owner != self.program_id || a.data.len() != vault::VAULT_LEN || a.data[..8] != vault::VAULT_SEED[..] {
+        if a.owner != self.program_id || a.data.len() != vault::VAULT_SPACE || a.data[..8] != vault::VAULT_SEED[..] {
             return Err(format!("the account at {} is not a vault of {}", self.vault(), self.program()));
         }
         Ok(a.data)
@@ -819,6 +835,15 @@ impl<R: L1Rpc> VaultClient<R> {
         self.send(&[self.ix(vec![signer(payer), rw(run)], data)], &[payer], HEAVY_UNITS)
     }
 
+    fn slash_promises(&self, said: &[(Preconf, [u8; 64])]) -> Result<u64, String> {
+        let payer = self.payer()?;
+        let operator: Address = bytes_at(&self.vault_data()?, vault::V_OPERATOR)?;
+        let signed: Vec<_> = said.iter().map(|(p, s)| (operator, *s, p.to_bytes().to_vec())).collect();
+        let mut accounts = self.slash_accounts();
+        accounts.extend([ro(SYSVAR_INSTRUCTIONS), signer(payer), rw(self.conviction(&operator)), ro(SYSTEM)]);
+        self.send(&[ed25519_ix(&signed)?, self.ix(accounts, vec![vault::SLASH_EQUIVOCATION, 0])], &[payer], CALL_UNITS)
+    }
+
     fn slash_accounts(&self) -> Vec<AccountMeta> {
         vec![rw(self.vault()), rw(self.bond_account), rw(self.mint), rw(self.finder_tokens), ro(TOKEN)]
     }
@@ -852,6 +877,7 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
         let v = self.of_vault(vault_account)?;
         let slot = u64_at(&clock.ok_or("no clock on this L1")?.data, 0)?;
         let word = |at| u64_at(&v, at);
+        let seq = word(vault::V_SEQ)?;
         let (bonded, unbonding) = (word(vault::V_BONDED)?, word(vault::V_UNBONDING)?);
         let held = u64_at(&bond.ok_or("no bond account on this L1")?.data, 64)?;
         if held < bonded.saturating_add(unbonding) {
@@ -904,13 +930,14 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
         Ok(L1VaultSnapshot {
             slot,
             vault_lamports,
-            rent_exempt_minimum: self.rpc.rent_exempt_minimum(vault::VAULT_LEN)?,
+            rent_exempt_minimum: self.rpc.rent_exempt_minimum(vault::VAULT_SPACE)?,
             seated: v[vault::V_SEATED] == 1,
             operator: bytes_at(&v, vault::V_OPERATOR)?,
             roster: BridgeHandoffWire::from_handoff(&Handoff::from_body(self.vault_address, &bytes_at(&v, vault::V_COMMITTEE)?)),
             state: v[vault::V_STATE..vault::V_LAST_BATCH].to_vec(),
             last_batch: bytes_at(&v, vault::V_LAST_BATCH)?,
-            seq: word(vault::V_SEQ)?,
+            seq,
+            settled: (seq.saturating_sub(vault::HISTORY as u64)..seq).filter_map(|s| vault::settled_digest(&v, s)).collect(),
             deposits_total_count: total,
             inbox,
             inbox_chain: bytes_at(&v, vault::V_INBOX_CHAIN)?,
@@ -986,14 +1013,8 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
             L1Action::LandAccount { header, exits, index, owner, data } => self.land(header, exits, *index, owner, data),
             L1Action::LandEscaped { account, escape_data, owner, data } => self.land_escaped(account, escape_data, owner, data),
             L1Action::FetchToken { account } => self.fetch_token(account),
-            L1Action::SlashEquivocation { evidence } => {
-                let payer = self.payer()?;
-                let operator: Address = bytes_at(&self.vault_data()?, vault::V_OPERATOR)?;
-                let signed = evidence.map(|(p, s)| (operator, s, p.to_bytes().to_vec()));
-                let mut accounts = self.slash_accounts();
-                accounts.extend([ro(SYSVAR_INSTRUCTIONS), signer(payer), rw(self.conviction(&operator)), ro(SYSTEM)]);
-                self.send(&[ed25519_ix(&signed)?, self.ix(accounts, vec![vault::SLASH_EQUIVOCATION, 0])], &[payer], CALL_UNITS)
-            }
+            L1Action::SlashEquivocation { evidence } => self.slash_promises(evidence),
+            L1Action::SlashBrokenPreconf { evidence } => self.slash_promises(std::slice::from_ref(evidence)),
             L1Action::SlashLease => self.send(&[self.ix(self.slash_accounts(), vec![vault::SLASH_LEASE])], &[self.payer()?], CALL_UNITS),
             L1Action::WindOut => self.send(&[self.ix(vec![rw(self.vault())], vec![vault::WIND_OUT])], &[self.payer()?], CALL_UNITS),
             L1Action::ReclaimDeposit { index, recipient } => {

@@ -56,6 +56,8 @@ pub fn follow(anchor: &Handoff, steps: &[Step]) -> Option<Handoff> {
 #[derive(Clone, Debug)]
 pub enum Fault<S> {
     Equivocation([(Preconf, [u8; 64]); 2]),
+    /// One promise, where another batch settled.
+    BrokenPreconf((Preconf, [u8; 64])),
     LeaseExpiry { seq: u64 },
     /// A strip of published data the operator served, and its signature on it.
     ZodaStrip { strip: S, signature: [u8; 64] },
@@ -66,13 +68,18 @@ pub enum Fault<S> {
 pub struct Lease {
     pub deadline: Option<u64>,
     pub settled_at: Option<u64>,
+    /// The digest of the batch settled there (`bridge_vault::settled_digest`).
+    pub digest: Option<[u8; 32]>,
 }
 
-/// Lean `judge`. `strip` gives the bytes the operator signs of a strip and whether it opens under its
+/// Lean `judge`, of the operator of `instance`. `strip` gives the bytes the operator signs of a strip and whether it opens under its
 /// header.
-pub fn judge<S>(operator: &Address, now: u64, lease: impl Fn(u64) -> Lease, strip: impl Fn(&S) -> (Vec<u8>, bool), f: &Fault<S>) -> bool {
+pub fn judge<S>(operator: &Address, instance: &[u8; 32], now: u64, lease: impl Fn(u64) -> Lease, strip: impl Fn(&S) -> (Vec<u8>, bool), f: &Fault<S>) -> bool {
     match f {
-        Fault::Equivocation(said) => said[0].0.conflicts(&said[1].0) && said.iter().all(|(p, s)| signed_by(operator, &p.to_bytes(), s)),
+        Fault::Equivocation(said) => said[0].0.conflicts(&said[1].0) && said.iter().all(|(p, s)| p.instance == *instance && signed_by(operator, &p.to_bytes(), s)),
+        Fault::BrokenPreconf((p, s)) => {
+            p.instance == *instance && lease(p.seq).digest.is_some_and(|d| d != p.digest) && signed_by(operator, &p.to_bytes(), s)
+        }
         Fault::LeaseExpiry { seq } => {
             let l = lease(*seq);
             lapsed(l.deadline, l.settled_at, now)

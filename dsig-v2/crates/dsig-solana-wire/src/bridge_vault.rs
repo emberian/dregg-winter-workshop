@@ -17,8 +17,8 @@
 //!   settling: it is paid to whoever carried the run or the check beside which the batch settled, every call of which that key signed,
 //!   and not to who signed the settlement (Lean `settler_is_who_carried`, `paying_the_signer_robs`).
 //! * The operator holds a lease on the next batch ([`may_prove`]). Two pre-confirmations of one
-//!   sequence number, or a lapsed lease, take the whole bond: nine tenths burned, a tenth to whoever
-//!   showed it ([`burn_and_bounty`]).
+//!   sequence number, one whose number settled another batch, or a lapsed lease, take the whole bond: nine
+//!   tenths burned, a tenth to whoever showed it ([`burn_and_bounty`]).
 //!
 //! * A vault may name a step ledger ([`V_EXECUTION`]): the instance as its accounts' signatures name it.
 //!   A batch then settles only with the quorum and a run of its items by this program
@@ -51,6 +51,7 @@ pub const HANDOFF: u8 = 36;
 pub const BOND: u8 = 37;
 pub const UNBOND: u8 = 38;
 pub const RELEASE: u8 = 39;
+/// Slash an operator on its signed promises: two that conflict ([`Preconf::conflicts`]), or one that was broken ([`Preconf::broken`]).
 pub const SLASH_EQUIVOCATION: u8 = 40;
 pub const SLASH_LEASE: u8 = 41;
 /// Begin a run at the vault's state, add items to it, and give its rent back.
@@ -115,8 +116,8 @@ pub type Digest50 = [u8; 50];
 pub const VAULT_SEED: &[u8; 8] = b"SSQVAULT";
 pub const DEPOSIT_SEED: &[u8; 8] = b"SSQDEPST";
 pub const BATCH_SEED: &[u8; 8] = b"SSQBATCH";
-/// An operator convicted of equivocation, at `[CONVICTED_SEED, vault, operator]`. It takes no seat again,
-/// so its two promises, which stay valid for good, cost one bond.
+/// An operator convicted by its promises, at `[CONVICTED_SEED, vault, operator]`. It takes no seat again,
+/// so its promises, which stay signed for good, cost one bond.
 pub const CONVICTED_SEED: &[u8; 8] = b"SSQCONVD";
 /// The places of the ledger whose accounts have left a frozen vault, 2,048 to a record, at `[ESCAPE_SEED, vault, place >> 11]`.
 pub const ESCAPE_SEED: &[u8; 8] = b"SSQESCAP";
@@ -192,7 +193,26 @@ pub const V_HOLDERS_T: usize = V_HOLDERS_N + 1;
 /// 1 for a vault whose batches are entries of the queue alone (Lean `Mempool`): it settles on a proof that says so, by whoever brings it, and has no use for the
 /// committee, the seat or the published data. Its state is a function of what Solana holds.
 pub const V_ENTRIES: usize = V_HOLDERS_T + 1;
+/// The part of the vault that every instruction reads whole.
 pub const VAULT_LEN: usize = V_ENTRIES + 1;
+/// The digests of the last [`HISTORY`] settled batches follow, batch `seq` at [`settled_at`]: what a promise is judged by ([`Preconf::broken`]).
+/// A batch's own record is no such evidence: it is there only when the batch pays an exit, and the last claim closes it.
+pub const HISTORY: usize = 256;
+/// The size of the vault's account.
+pub const VAULT_SPACE: usize = VAULT_LEN + 32 * HISTORY;
+
+pub fn settled_at(seq: u64) -> usize {
+    VAULT_LEN + 32 * (seq % HISTORY as u64) as usize
+}
+
+/// The digest of the batch that a vault settled at `seq`, of the last [`HISTORY`] (Lean `History.at_settled`).
+pub fn settled_digest(vault: &[u8], seq: u64) -> Option<Digest> {
+    let next = u64::from_le_bytes(vault.get(V_SEQ..V_SEQ + 8)?.try_into().ok()?);
+    if seq >= next || next - seq > HISTORY as u64 {
+        return None;
+    }
+    vault.get(settled_at(seq)..settled_at(seq) + 32)?.try_into().ok()
+}
 
 // A deposit's record, at `[DEPOSIT_SEED, vault, index]`.
 pub const D_INDEX: usize = 8;
@@ -238,7 +258,7 @@ pub const MAX_MEMBERS: usize = 64;
 pub const OPEN_DATA: usize = 32 + 32 + 50 + HANDOFF_BODY + 32 + 32 + 8 + MEMPOOL;
 pub const MEMPOOL: usize = 8 + 32 + 1 + 1 + 1;
 
-/// What of a vault is about its queue: the vault's bytes from [`V_KEYS`] on.
+/// What of a vault is about its queue: the vault's bytes from [`V_KEYS`] to [`VAULT_LEN`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Mempool {
     pub keys: u64,
@@ -578,6 +598,11 @@ impl Preconf {
     pub fn conflicts(&self, other: &Preconf) -> bool {
         self.instance == other.instance && self.seq == other.seq && self.digest != other.digest
     }
+
+    /// Whether the vault it names, whose account is `vault`, settled another batch at its number (Lean `judge`, `.brokenPreconf`).
+    pub fn broken(&self, vault: &[u8]) -> bool {
+        settled_digest(vault, self.seq).is_some_and(|d| d != self.digest)
+    }
 }
 
 /// Lean `lapsed`: the deadline passed with no settlement by then.
@@ -655,6 +680,19 @@ mod tests {
         assert_eq!(Preconf::from_bytes(&p.to_bytes()), Some(p));
         assert!(p.conflicts(&Preconf { digest: [3; 32], ..p }));
         assert!(!p.conflicts(&p) && !p.conflicts(&Preconf { seq: 10, digest: [3; 32], ..p }));
+        // A vault that settled 300 batches, each with the digest of its number.
+        let digest = |seq: u64| H.keccak256(&seq.to_le_bytes());
+        let mut v = [0; VAULT_SPACE];
+        for seq in 0..300 {
+            assert!(settled_digest(&v, seq).is_none());
+            v[settled_at(seq)..settled_at(seq) + 32].copy_from_slice(&digest(seq));
+            v[V_SEQ..V_SEQ + 8].copy_from_slice(&(seq + 1).to_le_bytes());
+        }
+        for seq in [0, 43, 44, 45, 255, 256, 299, 300, u64::MAX] {
+            let kept = Preconf { seq, digest: digest(seq), ..p };
+            assert!(!kept.broken(&v));
+            assert_eq!(Preconf { digest: [2; 32], ..kept }.broken(&v), (44..300).contains(&seq), "{seq}");
+        }
         for s in [0, 9, 10, 99, 100, u64::MAX] {
             let (burn, bounty) = burn_and_bounty(s);
             assert!(burn + bounty == s && 9 * s as u128 <= 10 * burn as u128);

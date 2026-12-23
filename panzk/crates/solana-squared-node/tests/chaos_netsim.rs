@@ -10,7 +10,7 @@
 #![cfg(feature = "litesvm-backend")]
 
 use dsig_solana_wire::ledger_run::Crossing;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -32,7 +32,7 @@ use pqtr_sched::{PublishedTicketKey, TicketRelease};
 use serde_json::Value;
 use solana_squared_node::book::{blind_fee, blind_fee_message, blind_payload, transfer_bits};
 use solana_squared_node::cli::{GeneratedCluster, KeygenOptions, bootstrap_l1, generate_cluster_configs};
-use solana_squared_node::config::{NetworkManifest, RiskToml, RoleConfig, load_secret_32, load_solana_keypair};
+use solana_squared_node::config::{NetworkManifest, RiskToml, RoleConfig, load_ed25519_signing_key, load_secret_32, load_solana_keypair};
 use solana_squared_node::core::{BroadcastTarget, NodeCore, NodeEffect, NodeIn, execute_prover_job};
 use solana_squared_node::l1::{InMemoryLiteSvmL1, L1Action, L1Adapter, L1VaultSnapshot};
 use solana_squared_node::wal::Wal;
@@ -303,6 +303,8 @@ struct Sim {
     crashed: Vec<(PeerId, Moment, u64)>,
     /// The sequencer goes down when it is about to settle.
     dies_settling: bool,
+    /// What becomes of the watchtower's next slashes: each is lost, and `true` takes the watchtower down too.
+    lost: VecDeque<bool>,
     corrupt: BTreeMap<u32, Member>,
     audit: Audit,
     replies: BTreeMap<u64, Result<Value, String>>,
@@ -316,6 +318,7 @@ fn name(a: &L1Action) -> &'static str {
         L1Action::SettleBatch { as_operator: true, .. } => "settle",
         L1Action::SettleBatch { .. } => "rescue",
         L1Action::SlashEquivocation { .. } => "slash equivocation",
+        L1Action::SlashBrokenPreconf { .. } => "slash broken promise",
         L1Action::SlashLease => "slash lease",
         L1Action::WindOut => "wind out",
         _ => "other",
@@ -350,6 +353,7 @@ impl Sim {
             crashes: vec![],
             crashed: vec![],
             dies_settling: false,
+            lost: VecDeque::new(),
             corrupt: (n - corrupt..n).map(|i| (i, c.member(i))).collect(),
             audit: Audit::default(),
             replies: BTreeMap::new(),
@@ -477,6 +481,13 @@ impl Sim {
                     } else {
                         let when = self.now + 100 + self.rng.below(200);
                         self.at(when, Event::Proved { by: p, output });
+                    }
+                }
+                NodeEffect::SubmitL1(a) if matches!(p, PeerId::Watchtower(_)) && name(&a).starts_with("slash") && !self.lost.is_empty() => {
+                    self.acts.push((p, name(&a), Err("lost".into())));
+                    if self.lost.pop_front() == Some(true) {
+                        self.down(p, true);
+                        return;
                     }
                 }
                 NodeEffect::SubmitL1(a) => {
@@ -1021,6 +1032,78 @@ fn prover_backlog_var_backpressure_and_lease_expiry_backup_prover_takeover() {
     assert_eq!(s.wallet_check(), seq);
     s.audit.honest_are_clean(&s.com, 0, c.manifest.ticket_bits);
     println!("{} of {} requests promised; {} batches; slashed and settled in {} ms", promised.iter().filter(|p| **p).count(), promised.len(), v.seq, s.now);
+}
+
+// --- One promise, broken ---
+
+/// The operator promises Alice a batch, once and to nobody else, and settles another at its number. She shows a watchtower what she has. Its
+/// first slash is lost on the way to L1 and so is its second, with which it goes down. More batches settle. Back up, with nothing but its
+/// log, it shows L1 the promise again, and the bond is gone. The promises that the operator kept cost it nothing.
+#[test]
+fn one_broken_promise_costs_the_bond_though_the_watchtower_forgets_and_l1_moves_on() {
+    let c = cluster((4, 1), |_| ());
+    let mut s = Sim::new(&c, 7, 0, None);
+    let tower = PeerId::Watchtower(0);
+    let operator = load_ed25519_signing_key(c.key("operator.key")).unwrap();
+    let vault = c.manifest.vault_address().unwrap();
+    let promise = |seq, digest| {
+        let p = Preconf { instance: vault, seq, digest };
+        (p, operator.sign(&p.to_bytes()).to_bytes())
+    };
+    let next = |s: &mut Sim, n: usize| {
+        let (seq, u) = (s.vault().seq, user(n));
+        s.until("a draft", 30_000, |s| s.open() == Some(seq));
+        let a = s.pay(&u, recipient(0x40 + n as u8), SOL, 0);
+        s.submit(a);
+        s.until("a batch on L1", 60_000, |s| s.vault().seq > seq);
+    };
+    let promises = |s: &Sim| s.nodes[&tower].as_ref().map(|t| t.status()["promises"].as_u64().unwrap());
+    let slashes = |s: &Sim| s.acts.iter().filter(|a| a.1.starts_with("slash")).map(|a| (a.0, a.1, a.2.is_ok())).collect::<Vec<_>>();
+
+    // Batch 0 is as it was promised.
+    s.until("a first look at L1", 5_000, |s| s.open() == Some(0));
+    next(&mut s, 0);
+    assert_eq!(s.audit.promises.iter().map(|p| (p.seq, p.digest)).collect::<Vec<_>>(), [(0, s.vault().last_batch)]);
+    s.until("the watchtower told", 5_000, |s| promises(s) == Some(1));
+
+    // Batch 1 is not. What the operator says of it reaches nobody but Alice.
+    s.cuts.push(Box::new(|_, to, m| matches!(to, PeerId::Watchtower(_)) && matches!(m, WireMsg::PreconfGossip { .. })));
+    let (p, signature) = promise(1, [0xA1; 32]);
+    let told = s.ask(tower, RpcRequest::ReportPreconf {
+        instance_hex: hex::encode(p.instance),
+        seq: p.seq,
+        digest_hex: hex::encode(p.digest),
+        signature_hex: hex::encode(signature),
+    });
+    assert!(s.replies[&told].is_ok() && slashes(&s).is_empty(), "nothing is broken yet");
+    let before = s.vault();
+    s.lost = VecDeque::from([false, true]);
+    next(&mut s, 1);
+    s.until("the first slash", 5_000, |s| slashes(s).len() == 1);
+    s.until("the second, a quarter of a lease later", 120_000, |s| slashes(s).len() == 2);
+    assert!(s.nodes[&tower].is_none() && s.vault().bonded == before.bonded);
+    next(&mut s, 2);
+    next(&mut s, 3);
+    let v = s.vault();
+    assert!(v.seq >= 4 && v.last_batch != v.settled[1], "the vault's last batch is another");
+
+    // Of what was settled, no promise convicts, one ahead of L1 neither.
+    let kept = (0..v.seq).map(|q| (q, v.settled[q as usize])).chain([(v.seq, [0xA1; 32])]);
+    for (seq, digest) in kept {
+        let e = s.finder.execute_action(&L1Action::SlashBrokenPreconf { evidence: promise(seq, digest) }).unwrap_err();
+        assert!(e.contains("InvalidAccountData"), "{e}");
+    }
+    assert_eq!(s.vault().bonded, before.bonded);
+
+    s.up(tower);
+    s.until("the bond taken", 5_000, |s| s.vault().bonded == 0);
+    let (burnt, bounty) = (before.bonded - before.bonded / 10, before.bonded / 10);
+    let v = s.vault();
+    assert_eq!((v.dregg_supply, v.finder_dregg, v.seated), (before.dregg_supply - burnt, before.finder_dregg + bounty, false));
+    s.run(20_000);
+    assert_eq!(slashes(&s), [false, false, true].map(|ok| (tower, "slash broken promise", ok)), "once, when it lands");
+    assert!(s.alerts.iter().filter(|a| a.1 == "broken_preconf").count() == 2, "once, and once more after the restart: {:?}", s.alerts);
+    s.audit.honest_are_clean(&s.com, 0, c.manifest.ticket_bits);
 }
 
 // --- What a member that was away does not know ---

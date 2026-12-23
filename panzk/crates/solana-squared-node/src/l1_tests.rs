@@ -128,8 +128,8 @@ fn a_committee_vault_over_http() {
     assert_eq!(seen, [(0, 5_000_000, solana_key(&A), A), (1, 3_000_000, solana_key(&B), [7; 32])]);
     assert_eq!(s.vault_lamports, s.rent_exempt_minimum + 8_000_000);
 
-    // Two exits: one to an account that is not there, of less than an account's rent.
-    let exits = [Exit::pay([0xE0; 32], 100), Exit::pay([0xE1; 32], 2_000_000)];
+    // Three exits: one to an account that is not there, of less than an account's rent, and one for whoever settles the batch.
+    let exits = [Exit::pay([0xE0; 32], 100), Exit::pay([0xE1; 32], 2_000_000), Exit::pay(vault::SETTLER, 1_000_000)];
     let h = next(&l, vault, [9; 50], &exits);
     refused(l.execute_action(&settle(&h, n.certify(&h, &[0, 1]), true)), "a quorum of 3");
     refused(l.execute_action(&settle(&h, n.certify(&h, &[0, 1, 2]), false)), "the operator's to settle");
@@ -147,6 +147,9 @@ fn a_committee_vault_over_http() {
     let claim = |index| L1Action::ClaimExit { header: h, exits: exits.to_vec(), index };
     l.execute_action(&claim(0)).unwrap();
     refused(l.execute_action(&claim(0)), STATE);
+    let had = l.balance(&s.operator).unwrap();
+    l.execute_action(&claim(2)).unwrap();
+    assert_eq!(l.balance(&s.operator).unwrap(), had + 1_000_000, "the operator settled it");
     l.execute_action(&claim(1)).unwrap();
     assert_eq!(l.balance(&exits[0].recipient).unwrap(), l.rpc.rent_exempt_minimum(0).unwrap());
     assert_eq!(l.balance(&exits[1].recipient).unwrap(), 2_000_000);
@@ -168,6 +171,12 @@ fn a_committee_vault_over_http() {
     l.execute_action(&L1Action::HandoffCommittee { next: heir, cert: n.sign(&heir.to_bytes(), &[1, 2, 3]) }).unwrap();
     assert_eq!(l.observe_vault().unwrap().roster.to_handoff().unwrap(), heir);
 
+    // A promise that was kept is no fault, nor is one of a batch still to come.
+    let key = load_ed25519_signing_key(n.keys.join("operator.key")).unwrap();
+    for (seq, digest) in [(0, h.digest(&HostKeccak256)), (1, [1; 32])] {
+        let p = Preconf { instance: vault, seq, digest };
+        refused(l.execute_action(&L1Action::SlashBrokenPreconf { evidence: (p, key.sign(&p.to_bytes()).to_bytes()) }), STATE);
+    }
     // The same promise twice is no fault; two are, once.
     refused(l.execute_action(&L1Action::SlashEquivocation { evidence: [n.promise(1), n.promise(1)] }), STATE);
     let slash = L1Action::SlashEquivocation { evidence: [n.promise(1), n.promise(2)] };

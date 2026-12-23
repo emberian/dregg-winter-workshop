@@ -95,6 +95,7 @@ pub struct Outcome {
     pub leaks_convicted: u64,
     pub double_votes_convicted: u64,
     pub equivocations: u64,
+    pub broken_promises: u64,
     pub lapses: u64,
     pub bad_strips: u64,
     /// Evidence made up against honest operators, all thrown out.
@@ -419,7 +420,8 @@ struct L1 {
     seq: u64,
     state: Digest,
     deadline: BTreeMap<u64, u64>,
-    settled: BTreeMap<u64, u64>,
+    /// The slot each batch settled in, and its digest.
+    settled: BTreeMap<u64, (u64, [u8; 32])>,
     owed: u64,
     claimed: BTreeSet<(u64, u32)>,
     roster: Handoff,
@@ -436,7 +438,8 @@ impl L1 {
     }
 
     fn lease(&self, seq: u64) -> Lease {
-        Lease { deadline: self.deadline.get(&seq).copied(), settled_at: self.settled.get(&seq).copied() }
+        let settled = self.settled.get(&seq);
+        Lease { deadline: self.deadline.get(&seq).copied(), settled_at: settled.map(|s| s.0), digest: settled.map(|s| s.1) }
     }
 
     /// What the program checks of `SETTLE`.
@@ -458,7 +461,7 @@ impl L1 {
             return Err("no quorum");
         }
         (self.inbox, self.inbox_chain, self.state, self.closing) = (h.inbox, chain, h.post_state, h.digest(&H));
-        self.settled.insert(h.seq, self.slot);
+        self.settled.insert(h.seq, (self.slot, h.digest(&H)));
         self.owed += h.exits_total;
         self.seq += 1;
         self.deadline.insert(self.seq, self.slot + LEASE);
@@ -529,6 +532,8 @@ enum Conduct {
     Honest,
     Equivocates,
     Stalls,
+    /// It promises one batch, once, and settles another.
+    BreaksAPromise,
     ServesABadStrip,
 }
 
@@ -1173,7 +1178,7 @@ impl<'a> Sim<'a> {
     }
 
     fn judged(&self, operator: &Address, f: &Fault<Strip>) -> bool {
-        judge(operator, self.l1.slot, |s| self.l1.lease(s), strip_of, f)
+        judge(operator, &self.l1.roster.instance, self.l1.slot, |s| self.l1.lease(s), strip_of, f)
     }
 
     /// Settle the batch, by its operator or in its place.
@@ -1184,6 +1189,7 @@ impl<'a> Sim<'a> {
             0 => Conduct::Equivocates,
             1 => Conduct::Stalls,
             2 => Conduct::ServesABadStrip,
+            3 => Conduct::BreaksAPromise,
             _ => Conduct::Honest,
         };
         let say = |k: &SigningKey, digest| {
@@ -1222,6 +1228,16 @@ impl<'a> Sim<'a> {
                 ensure!(self.judged(&me, &f), "a lapse goes free");
                 self.out.lapses += 1;
                 self.l1.settle(&h, &cert, &me, &addr(&backup)).map_err(text("anyone's settlement"))?;
+                self.convict()?;
+            }
+            Conduct::BreaksAPromise => {
+                // It said one thing, once, and settles another: what it said is evidence from then on, and what it settled is none.
+                let f = Fault::BrokenPreconf(say(&self.seat.key, [0xBB; 32]));
+                ensure!(!self.judged(&me, &f), "convicted before anything settled");
+                self.l1.settle(&h, &cert, &me, &me).map_err(text("settlement"))?;
+                ensure!(self.judged(&me, &f), "a broken promise goes free");
+                ensure!(!self.judged(&me, &Fault::BrokenPreconf(truth)), "a kept promise convicted");
+                self.out.broken_promises += 1;
                 self.convict()?;
             }
             Conduct::ServesABadStrip => {
@@ -1279,6 +1295,9 @@ impl<'a> Sim<'a> {
             Fault::Equivocation([*truth, *truth]),
             Fault::Equivocation([*truth, forged]),
             Fault::Equivocation([*truth, earlier]),
+            Fault::BrokenPreconf(*truth),
+            Fault::BrokenPreconf(earlier),
+            Fault::BrokenPreconf(forged),
             Fault::LeaseExpiry { seq: truth.0.seq },
             Fault::LeaseExpiry { seq: truth.0.seq + 1 },
             Fault::ZodaStrip { strip: bad, signature },

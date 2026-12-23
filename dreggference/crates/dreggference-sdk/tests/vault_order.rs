@@ -14,7 +14,7 @@ use dreggference_sdk::{
 };
 use dreggference_wire::interchain::CrossChainCoReceiptTerms as Terms;
 use dsig_solana_wire::{
-    bridge_vault::{DEPOSIT_LEN, D_BACK, D_PAYER, VAULT_LEN, VAULT_SEED, V_DEPOSITED, V_DEPOSITS, V_FROZEN},
+    bridge_vault::{DEPOSIT_LEN, D_BACK, D_PAYER, VAULT_SEED, VAULT_SPACE, V_DEPOSITED, V_DEPOSITS, V_FROZEN},
     keccak::HostKeccak256,
 };
 use litesvm::LiteSVM;
@@ -146,7 +146,7 @@ fn a_solver_signs_only_the_fill_it_agreed_to_fund() {
 #[test]
 fn a_vaults_next_deposit_is_of_its_own_account() {
     let v = vault();
-    let mut data = vec![0; VAULT_LEN];
+    let mut data = vec![0; VAULT_SPACE];
     data[..8].copy_from_slice(VAULT_SEED);
     data[V_DEPOSITS] = 3;
     assert_eq!(v.next_deposit(v.program, &data), Some(3));
@@ -166,10 +166,10 @@ fn the_program_takes_what_the_solver_signs() {
     let mut vm = LiteSVM::new();
     vm.add_program_from_file(v.program, so).unwrap();
     // An open vault with three deposits in its ledger.
-    let mut data = vec![0; VAULT_LEN];
+    let mut data = vec![0; VAULT_SPACE];
     data[..8].copy_from_slice(VAULT_SEED);
     data[V_DEPOSITS] = 3;
-    let lamports = vm.minimum_balance_for_rent_exemption(VAULT_LEN);
+    let lamports = vm.minimum_balance_for_rent_exemption(VAULT_SPACE);
     vm.set_account(v.vault, Account { lamports, data, owner: v.program, ..Default::default() }).unwrap();
     let (solver, anybody) = (Keypair::new(), Keypair::new());
     for k in [&solver, &anybody] {

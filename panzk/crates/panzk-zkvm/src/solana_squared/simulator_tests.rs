@@ -24,6 +24,7 @@ fn seeds(part: u64) {
         add(&mut all.over_their_bits, o.over_their_bits);
         add(&mut all.rounds_failed, o.rounds_failed);
         add(&mut all.equivocations, o.equivocations);
+        add(&mut all.broken_promises, o.broken_promises);
         add(&mut all.lapses, o.lapses);
         add(&mut all.bad_strips, o.bad_strips);
         add(&mut all.refunds, o.refunds);
@@ -34,7 +35,7 @@ fn seeds(part: u64) {
     }
     println!("part {part}: {all:?}");
     // The script does all of it, or the checks above check nothing.
-    let some = [all.filled, all.garbage, all.refused_by_kernel, all.over_their_bits, all.rounds_failed, all.equivocations, all.lapses, all.bad_strips, all.refunds];
+    let some = [all.filled, all.garbage, all.refused_by_kernel, all.over_their_bits, all.rounds_failed, all.equivocations, all.broken_promises, all.lapses, all.bad_strips, all.refunds];
     assert!(some.iter().all(|&n| n > 0) && all.child_overdrafts_refused > 0 && all.unpromised > 0 && all.peeks > 0, "{all:?}");
 }
 

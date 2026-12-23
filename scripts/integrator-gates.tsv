@@ -459,7 +459,7 @@ ssq33-routed-spends	panzk-zkvm	lib	-	solana_squared::routed_nullifiers solana_sq
 ssq-node	solana-squared-node	lib	-	l1::tests deploy::tests cli::tests	light	-	--nocapture
 ssq-node	solana-squared-node	test:multi_node_e2e	-	nine_processes a_dead_committee a_counter_crosses	heavy	-	--nocapture --test-threads=1
 ssq-node	solana-squared-node	lib	-	book::tests core::sequencer::tests core::committee::tests wal::tests	light	-	--nocapture
-ssq-node	solana-squared-node	test:chaos_netsim	-	lock_across crash_and_wal prover_backlog a_member_that_missed	light	-	--nocapture
+ssq-node	solana-squared-node	test:chaos_netsim	-	lock_across crash_and_wal prover_backlog a_member_that_missed one_broken_promise	light	-	--nocapture
 last-proof	path:dsig-v2/crates/dsig-lastproof	test:on_solana	-	a_circuit_of tables_that rows_that rows_not_opened a_check_in a_statement_or a_changed_proof a_state_that a_state_account	light	-	--nocapture
 fission-venues	panzk-zkvm	lib	-	solana_squared::fission_clmm:: solana_squared::fission_lob::	light	-	-
 fission-venues	panzk-zkvm	test:solana_squared_venues	-	shielded_notes_trade a_quote_is_of	light	-	-

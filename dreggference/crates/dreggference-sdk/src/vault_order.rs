@@ -5,7 +5,7 @@
 //! other chain that the order's escrow is funded and final ([`crate::payment_intent::solver`]).
 use dreggference_wire::interchain::CrossChainCoReceiptTerms as Terms;
 use dsig_solana_wire::{
-    bridge_vault::{DEPOSIT_SEED, VAULT_LEN, VAULT_SEED, V_DEPOSITS, V_FROZEN},
+    bridge_vault::{DEPOSIT_SEED, VAULT_SEED, VAULT_SPACE, V_DEPOSITS, V_FROZEN},
     keccak::HostKeccak256,
     vault_order::{scope, Order, EXPIRE, FILL, MAGIC},
 };
@@ -56,7 +56,7 @@ impl OrderVault {
     /// vault, which takes no deposit.
     pub fn next_deposit(&self, owner: Address, data: &[u8]) -> Option<u64> {
         (owner == self.program
-            && data.len() == VAULT_LEN
+            && data.len() == VAULT_SPACE
             && data.starts_with(VAULT_SEED)
             && data[V_FROZEN] == 0)
             .then(|| u64::from_le_bytes(data[V_DEPOSITS..V_DEPOSITS + 8].try_into().unwrap()))

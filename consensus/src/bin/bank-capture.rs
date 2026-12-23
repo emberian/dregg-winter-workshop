@@ -6,7 +6,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use checkpoint_relay::{bank, delta::pda};
 use dreggference_wire::interchain::CrossChainCoReceiptTerms as Terms;
 use dsig_solana_wire::{
-    bridge_vault::{DEPOSIT_SEED, VAULT_LEN, VAULT_SEED},
+    bridge_vault::{DEPOSIT_SEED, VAULT_SEED, VAULT_SPACE},
     keccak::{HostKeccak256 as H, Keccak256Oracle},
     vault_order::{self as order, Order, Outcome},
 };

@@ -53,8 +53,8 @@ pub(super) fn vault_of(id: &Address, vault: &AccountView) -> Result<[u8; VAULT_L
         return Err(STATE);
     }
     let b = vault.try_borrow()?;
-    match <&[u8; VAULT_LEN]>::try_from(&b[..]) {
-        Ok(v) if &v[..8] == VAULT_SEED => Ok(*v),
+    match b.first_chunk::<VAULT_LEN>() {
+        Some(v) if b.len() == VAULT_SPACE && &v[..8] == VAULT_SEED => Ok(*v),
         _ => Err(STATE),
     }
 }
@@ -162,7 +162,7 @@ fn open(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     }
     let seeds: [&[u8]; 3] = [VAULT_SEED, authority.address().as_ref(), namespace];
     let bump = Address::find_program_address(&seeds, id).1;
-    create_pda_funded(id, authority, vault, &seeds, VAULT_LEN, VAULT_LEN)?;
+    create_pda_funded(id, authority, vault, &seeds, VAULT_SPACE, VAULT_SPACE)?;
     let mut v = vault.try_borrow_mut()?;
     v[..8].copy_from_slice(VAULT_SEED);
     v[V_AUTHORITY..V_NAMESPACE].copy_from_slice(authority.address().as_ref());
@@ -179,7 +179,7 @@ fn open(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     wr_u64(&mut v, V_WIND_SLOTS, wind);
     wr_u64(&mut v, V_SETTLED, Clock::get()?.slot);
     v[V_EXECUTION..V_WINDOW].copy_from_slice(&rest[32..64]);
-    v[V_KEYS..].copy_from_slice(queue);
+    v[V_KEYS..VAULT_LEN].copy_from_slice(queue);
     Ok(())
 }
 
@@ -497,6 +497,7 @@ fn settle(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let mut v = vault.try_borrow_mut()?;
     v[V_STATE..V_LAST_BATCH].copy_from_slice(&h.post_state);
     v[V_LAST_BATCH..V_SEQ].copy_from_slice(&digest);
+    v[settled_at(seq)..settled_at(seq) + 32].copy_from_slice(&digest);
     wr_u64(&mut v, V_SEQ, seq.checked_add(1).ok_or(OVERFLOW)?);
     wr_u64(&mut v, V_INBOX, h.inbox);
     v[V_INBOX_CHAIN..V_TAKEN].copy_from_slice(&h.inbox_chain);
@@ -781,7 +782,7 @@ fn release(id: &Address, a: &mut [AccountView]) -> ProgramResult {
 }
 
 /// Convict the operator on one transaction's evidence (Lean `judge`), burn nine tenths of its bond
-/// and pay the rest to `bounty`. Equivocation data: the instruction with the two signed promises;
+/// and pay the rest to `bounty`. For its promises, data: the instruction with one that was broken or two that conflict, signed;
 /// accounts: vault, bond account, mint, bounty, token program, instructions sysvar, payer (signer), the
 /// record of the conviction, system program. A lapsed lease needs no data and the first five.
 #[inline(never)]
@@ -814,6 +815,7 @@ fn slash(id: &Address, a: &mut [AccountView], op: u8, data: &[u8]) -> ProgramRes
             })?;
             match said {
                 [Some(p), Some(q)] if p.conflicts(&q) => {}
+                [Some(p), None] if p.broken(&vault.try_borrow()?) => {}
                 _ => return Err(STATE),
             }
             if system.address() != &pinocchio_system::ID {

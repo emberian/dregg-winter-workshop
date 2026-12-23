@@ -1081,7 +1081,7 @@ fn published_data_is_bound_and_sampled() {
         Fault::ZodaStrip { strip: x, signature }
     };
     let opens = |x: &Availability| (x.published.to_vec(), x.sample_ok(&h));
-    let judged = |x| judge(&addr(&operator), 0, |_| Lease::default(), opens, &fault(x));
+    let judged = |x| judge(&addr(&operator), &h.instance, 0, |_| Lease::default(), opens, &fault(x));
     let mut bad = a.clone();
     bad.sample.x_rows.pop();
     assert!(judged(bad) && !judged(a.clone()));
@@ -1169,7 +1169,7 @@ fn equivocation_burns_the_bond() {
         let p = Preconf { instance, seq, digest: [digest; 32] };
         (p, by.sign(&p.to_bytes()).to_bytes())
     };
-    let judged = |said: [(Preconf, [u8; 64]); 2]| judge::<()>(&me, 0, |_| Lease::default(), |_| (vec![], true), &Fault::Equivocation(said));
+    let judged = |said: [(Preconf, [u8; 64]); 2]| judge::<()>(&me, &instance, 0, |_| Lease::default(), |_| (vec![], true), &Fault::Equivocation(said));
     let show = |l: &mut L1, said: [(Preconf, [u8; 64]); 2], by: &SigningKey| {
         let ix = ed25519_ix(&said.map(|(p, s)| (addr(by), s, p.to_bytes().to_vec())));
         l.slash(l1::SLASH_EQUIVOCATION, Some(ix))
@@ -1221,6 +1221,57 @@ fn equivocation_burns_the_bond() {
     l.bond().unwrap();
 }
 
+/// One promise is enough where L1 settled another batch at its number, and stays enough when batches settle on top. The batches pay
+/// nothing out, so L1 has no records of them (Lean `broken_promise_is_convicted`, `tooth_one_digest_is_soon_overwritten`).
+#[test]
+fn a_broken_promise_burns_the_bond() {
+    let (w, mut n, mut l) = plain();
+    let operator = SigningKey::from_bytes(&[42; 32]);
+    let (instance, me) = (l.vault.to_bytes(), addr(&operator));
+    let promise = |by: &SigningKey, instance, seq, digest| {
+        let p = Preconf { instance, seq, digest };
+        (p, by.sign(&p.to_bytes()).to_bytes())
+    };
+    let show = |l: &mut L1, said: (Preconf, [u8; 64]), by: &SigningKey| {
+        let ix = ed25519_ix(&[(addr(by), said.1, said.0.to_bytes().to_vec())]);
+        l.slash(l1::SLASH_EQUIVOCATION, Some(ix))
+    };
+    let judged = |l: &L1, said| {
+        let vault = l.svm.get_account(&l.vault).unwrap().data;
+        let lease = |seq| Lease { digest: l1::settled_digest(&vault, seq), ..Lease::default() };
+        judge::<()>(&me, &instance, 0, lease, |_| (vec![], true), &Fault::BrokenPreconf(said))
+    };
+    let broken = promise(&operator, instance, 0, [7; 32]);
+    assert!(!judged(&l, broken) && bad_state(show(&mut l, broken, &operator)), "nothing settled there yet");
+    let mut settled = Vec::new();
+    for _ in 0..3 {
+        let (s, cert) = tick(&w, &mut n, &l);
+        l.settle(&s.header, &cert, true).unwrap();
+        settled.push(s.header.digest(&H));
+    }
+    for (seq, digest) in (0..).zip(&settled) {
+        let kept = promise(&operator, instance, seq, *digest);
+        assert!(!judged(&l, kept) && bad_state(show(&mut l, kept, &operator)), "the promise of {seq} was kept");
+    }
+    // A number L1 has not come to, another vault's, and another's promise.
+    for ahead in [3, u64::MAX] {
+        let p = promise(&operator, instance, ahead, [7; 32]);
+        assert!(!judged(&l, p) && bad_state(show(&mut l, p, &operator)));
+    }
+    let elsewhere = promise(&operator, [9; 32], 0, [7; 32]);
+    assert!(!judged(&l, elsewhere) && denied(show(&mut l, elsewhere, &operator)));
+    let framed = promise(&user(9), instance, 0, [7; 32]);
+    assert!(!judged(&l, framed) && denied(show(&mut l, framed, &user(9))));
+    assert_eq!((l.vault_u64(l1::V_BONDED), l.dregg(DREGG)), (BOND, 5_000));
+
+    assert!(judged(&l, broken));
+    let done = show(&mut l, broken, &operator).unwrap();
+    println!("slashed for one broken promise: {} units", done.compute_units_consumed);
+    assert_eq!((l.dregg(DREGG), l.dregg(token_account(FINDER_TOKENS)), l.dregg(token_account(BOND_ACCOUNT))), (4_100, 100, 0));
+    assert!(bad_state(show(&mut l, broken, &operator)), "there is no bond left");
+    assert!(denied(l.bond()), "it takes no seat again");
+}
+
 /// 9. Lean `lease_lapse_opens_proving`: before the deadline only the operator settles; after it anyone
 /// does, and the lapse costs the bond.
 #[test]
@@ -1240,8 +1291,8 @@ fn a_lapsed_lease_opens_proving() {
     l.warp(LEASE_SLOTS + 1);
     let now = deadline + 1;
     let judged = |settled_at| {
-        let lease = |_| Lease { deadline: Some(deadline), settled_at };
-        judge::<()>(&[0; 32], now, lease, |_| (vec![], true), &Fault::LeaseExpiry { seq: 1 })
+        let lease = |_| Lease { deadline: Some(deadline), settled_at, digest: None };
+        judge::<()>(&[0; 32], &[0; 32], now, lease, |_| (vec![], true), &Fault::LeaseExpiry { seq: 1 })
     };
     assert!(judged(None) && judged(Some(now)) && !judged(Some(deadline)));
     l.settle(&s.header, &cert, false).unwrap();

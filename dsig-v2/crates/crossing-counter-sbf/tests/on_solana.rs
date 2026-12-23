@@ -67,7 +67,7 @@ impl Net {
         }
         let (vault, bump) = Address::find_program_address(&[v::VAULT_SEED, payer.pubkey().as_ref(), &[0; 32]], &PROGRAM);
         let mut net = Net { svm, alice, payer, vault, counter: COUNTER, fees: 0 };
-        let mut b = vec![0; v::VAULT_LEN];
+        let mut b = vec![0; v::VAULT_SPACE];
         b[..8].copy_from_slice(v::VAULT_SEED);
         b[v::V_AUTHORITY..v::V_NAMESPACE].copy_from_slice(net.payer.pubkey().as_ref());
         b[v::V_BUMP] = bump;

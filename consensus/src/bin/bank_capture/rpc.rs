@@ -61,7 +61,7 @@ pub(super) fn launch(dir: &Path, payer: Key, upgrade: bool) -> Result<Validator>
         cmd.arg("--account").arg(enc(key)).arg(path);
         Ok(())
     };
-    let mut vault = vec![0; VAULT_LEN];
+    let mut vault = vec![0; VAULT_SPACE];
     vault[..8].copy_from_slice(VAULT_SEED);
     preload("vault.json", vault_key()?, bank::program(), &vault)?;
     if upgrade {

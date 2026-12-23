@@ -13,7 +13,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use dsig_solana_wire::bridge_vault::{HEADER_BYTES, Preconf};
+use dsig_solana_wire::bridge_vault::{HEADER_BYTES, PRECONF_BYTES, Preconf};
 use panzk_zkvm::solana_squared::Digest;
 use panzk_zkvm::solana_squared::blind_seq::{Phase, StandSnapshot};
 
@@ -87,6 +87,11 @@ pub enum WalRecord {
         inbox: u64,
         inbox_chain: [u8; 32],
         ledger_snapshot: Vec<u8>,
+    },
+    /// A promise of the operator that a watchtower was shown: the first of its number, or one that conflicts with it.
+    WatchtowerPreconf {
+        preconf: Preconf,
+        signature: [u8; 64],
     },
 }
 
@@ -239,6 +244,11 @@ impl WalRecord {
                 out.extend_from_slice(inbox_chain);
                 put_bytes(&mut out, ledger_snapshot);
             }
+            WalRecord::WatchtowerPreconf { preconf, signature } => {
+                out.push(8);
+                out.extend_from_slice(&preconf.to_bytes());
+                out.extend_from_slice(signature);
+            }
         }
         out
     }
@@ -309,6 +319,7 @@ impl WalRecord {
                 let ledger_snapshot = take_vec(&mut b)?;
                 WalRecord::LedgerCheckpoint { seq, inbox, inbox_chain, ledger_snapshot }
             }
+            8 => WalRecord::WatchtowerPreconf { preconf: Preconf::from_bytes(&take::<PRECONF_BYTES>(&mut b)?)?, signature: take::<64>(&mut b)? },
             _ => return None,
         };
         b.is_empty().then_some(rec)
@@ -355,6 +366,8 @@ pub struct ReplayState {
     pub committee_releases: BTreeMap<u64, (u8, Digest, Option<Vec<u8>>)>,
     pub committee_header_sigs: BTreeMap<u64, ([u8; HEADER_BYTES], [u8; 64])>,
     pub latest_checkpoint: Option<(u64, u64, [u8; 32], Vec<u8>)>,
+    /// What a watchtower was shown, in that order.
+    pub watchtower_preconfs: Vec<(Preconf, [u8; 64])>,
 }
 
 impl ReplayState {
@@ -407,6 +420,7 @@ impl ReplayState {
             WalRecord::LedgerCheckpoint { seq, inbox, inbox_chain, ledger_snapshot } => {
                 self.latest_checkpoint = Some((*seq, *inbox, *inbox_chain, ledger_snapshot.clone()));
             }
+            WalRecord::WatchtowerPreconf { preconf, signature } => self.watchtower_preconfs.push((*preconf, *signature)),
         }
     }
 }
@@ -649,6 +663,7 @@ mod tests {
                 post_state: [0x99; 50],
                 released_var: 500_000,
             },
+            WalRecord::WatchtowerPreconf { preconf: Preconf { instance: [0x11; 32], seq: 7, digest: [0x55; 32] }, signature: [0x66; 64] },
         ]
     }
 
@@ -669,6 +684,7 @@ mod tests {
 
         let replay = ReplayState::from_records(&loaded);
         assert_eq!(replay.active_promised_var, 0);
+        assert_eq!(replay.watchtower_preconfs, [(Preconf { instance: [0x11; 32], seq: 7, digest: [0x55; 32] }, [0x66; 64])]);
         assert!(replay.committee_stands[&0].released);
         assert_eq!(replay.committee_stands[&0].locked, Some((0, [0xAB; 50])));
 

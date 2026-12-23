@@ -113,6 +113,8 @@ fn token_bytes(mint: &Pubkey, owner: &Pubkey, amount: u64) -> Vec<u8> {
 pub enum Slash {
     /// Two promises under one sequence number, with the operator's signatures.
     Equivocation([(Preconf, [u8; 64]); 2]),
+    /// One promise, where L1 settled another batch.
+    BrokenPreconf((Preconf, [u8; 64])),
     /// It let its lease lapse.
     Lease,
 }
@@ -334,17 +336,20 @@ impl Devnet {
 
     /// Take the operator's bond: 90% burnt, 10% to the finder.
     pub fn slash(&mut self, why: &Slash) -> Result<u64, String> {
-        let mut accounts = vec![rw(self.vault), rw(BOND_ACCOUNT), rw(DREGG), rw(FINDER_TOKENS), ro(Pubkey::new_from_array(TOKEN))];
+        let accounts = vec![rw(self.vault), rw(BOND_ACCOUNT), rw(DREGG), rw(FINDER_TOKENS), ro(Pubkey::new_from_array(TOKEN))];
         match why {
             Slash::Lease => self.send(&[ix(accounts, vec![l1::SLASH_LEASE])], false, 400_000),
-            Slash::Equivocation(said) => {
-                let by = self.operator.pubkey().to_bytes();
-                let evidence = ed25519_ix(&said.map(|(p, s)| (by, s, p.to_bytes().to_vec())));
-                let payer = AccountMeta::new(self.payer.pubkey(), true);
-                accounts.extend([ro(SYSVAR_INSTRUCTIONS), payer, rw(self.conviction()), ro(Pubkey::default())]);
-                self.send(&[evidence, ix(accounts, vec![l1::SLASH_EQUIVOCATION, 0])], false, 400_000)
-            }
+            Slash::Equivocation(said) => self.slash_promises(accounts, said),
+            Slash::BrokenPreconf(said) => self.slash_promises(accounts, std::slice::from_ref(said)),
         }
+    }
+
+    fn slash_promises(&mut self, mut accounts: Vec<AccountMeta>, said: &[(Preconf, [u8; 64])]) -> Result<u64, String> {
+        let by = self.operator.pubkey().to_bytes();
+        let evidence = ed25519_ix(&said.iter().map(|(p, s)| (by, *s, p.to_bytes().to_vec())).collect::<Vec<_>>());
+        let payer = AccountMeta::new(self.payer.pubkey(), true);
+        accounts.extend([ro(SYSVAR_INSTRUCTIONS), payer, rw(self.conviction()), ro(Pubkey::default())]);
+        self.send(&[evidence, ix(accounts, vec![l1::SLASH_EQUIVOCATION, 0])], false, 400_000)
     }
 
     // --- A batch's proof on L1 ---

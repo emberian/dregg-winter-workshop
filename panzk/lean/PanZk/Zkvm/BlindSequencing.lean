@@ -15,6 +15,8 @@ batch's tickets.
    prevoted, and after precommitting prevotes another batch only on a later quorum of prevotes for it (Tendermint's
    rule). Then all rounds of one sequence number lock at most one batch, with `f` corrupt members and
    `n + f + 1 ≤ 2q`.
+   So a promise of the locked batch's header is kept whatever anybody does (`promise_of_the_lock_is_kept`), and an operator
+   that promises only those is never convicted of a broken one (`honest_operator_breaks_no_promise`).
 2. **The release** (`opened_was_locked`, `no_cross_round_share_leak`, `excluded_order_stays_sealed`). A member hands
    out its share of a ticket's key once it holds the lock of a batch with that ticket, and its keys differ by
    round and by ticket. So an order the locked batch left out has at most `f < t` shares of its key handed out, and
@@ -95,6 +97,43 @@ theorem one_lock_per_seq (hV : Follows n q corrupt V) (hC : cnt n corrupt ≤ f)
   rcases Nat.le_total r r' with h | h
   · exact polka_after_lock hV hC hq hf hv r' w h (lock_has_polka hV hC hf hw)
   · exact (polka_after_lock hV hC hq hf hw r v h (lock_has_polka hV hC hf hv)).symm
+
+/-- **What members sign of a header**: it is the one that a locked batch makes (`make`: the batch opens to one list of actions,
+`opening_is_everyones`, and the state before it is settled). -/
+def SignsLocked (n q : Nat) (corrupt : Nat → Bool) (V : Votes) (make : Nat → Nat) (S : Nat → Nat → Bool) : Prop :=
+  ∀ i d, corrupt i = false → S i d = true → ∃ r v, Locked n q V r v ∧ d = make v
+
+/-- **A promise of the locked batch's header is kept**: no other header of the number has a quorum's signatures, so L1 settles none. -/
+theorem promise_of_the_lock_is_kept {make : Nat → Nat} {S : Nat → Nat → Bool} (hV : Follows n q corrupt V)
+    (hS : SignsLocked n q corrupt V make S) (hC : cnt n corrupt ≤ f) (hq : n + f + 1 ≤ 2 * q) (hf : f < q) {r v d : Nat}
+    (hv : Locked n q V r v) (hd : q ≤ cnt n (fun i => S i d)) : d = make v := by
+  have h := cnt_split n (fun i => S i d) corrupt
+  obtain ⟨i, _, hi⟩ := exists_of_cnt_pos n (fun i => S i d && !corrupt i) (by omega)
+  simp only [Bool.and_eq_true, Bool.not_eq_true'] at hi
+  obtain ⟨r', w, hw, e⟩ := hS i d hi.2 hi.1
+  rw [e, one_lock_per_seq hV hC hq hf hv hw]
+
+open PanZk.Zkvm.FractalSolanaSquared (Signed Preconf ChainView judge)
+
+/-- **An honest operator breaks no promise.** It promises the header of a batch it holds the lock of, and L1 settles what a
+quorum signed; then its promises convict it only by a forgery, whatever the sequencer's rivals, the provers and `f` members do.
+
+The votes and the signatures of one number are one committee's. A hand-off in between would leave the number to members
+that did not see the lock, so the outgoing ones sign none while a locked batch is not settled. -/
+theorem honest_operator_breaks_no_promise {make : Nat → Nat → Nat → Nat} {S : Nat → Nat → Nat → Nat → Bool} {W : Nat → Nat → Votes}
+    (hC : cnt n corrupt ≤ f) (hq : n + f + 1 ≤ 2 * q) (hf : f < q) (hV : ∀ inst seq, Follows n q corrupt (W inst seq))
+    (hS : ∀ inst seq, SignsLocked n q corrupt (W inst seq) (make inst seq) (S inst seq)) (c : ChainView)
+    (l1 : ∀ inst seq d, c.settledDigest inst seq = some d → q ≤ cnt n (fun i => S inst seq i d)) (log : List Signed)
+    (honest : ∀ p, Signed.preconf p ∈ log → ∃ r v, Locked n q (W p.instanceId p.seq) r v ∧ p.digest = make p.instanceId p.seq v)
+    (verify : Signed → Bool) (stripOk : Nat → Nat → Nat → Bool) (p : Preconf)
+    (h : judge verify stripOk c (.brokenPreconf p) = true) : verify (.preconf p) = true ∧ Signed.preconf p ∉ log := by
+  simp only [judge, Bool.and_eq_true] at h
+  refine ⟨h.1, fun m => ?_⟩
+  obtain ⟨r, v, hv, e⟩ := honest p m
+  have h2 := h.2
+  split at h2
+  · cases h2
+  · next d hd => simp [e, promise_of_the_lock_is_kept (hV _ _) (hS _ _) hC hq hf hv (l1 _ _ d hd)] at h2
 
 end Lock
 
@@ -435,7 +474,8 @@ theorem lane_injective {s s' r r' : Nat} (hr : r < 256) (hr' : r' < 256) (h : la
 /-- Rounds past the low byte would share a key with the next sequence number. -/
 #tooth tooth_a_wide_round_is_another_seqs_lane : lane 1 256 = lane 2 0 := by decide
 
-#assert_std_axioms polka_unique lock_has_polka polka_after_lock one_lock_per_seq opened_was_locked unheld_shares
+#assert_std_axioms polka_unique lock_has_polka polka_after_lock one_lock_per_seq promise_of_the_lock_is_kept
+  honest_operator_breaks_no_promise opened_was_locked unheld_shares
   no_cross_round_share_leak excluded_order_stays_sealed locked_batch_opens opening_is_everyones
   settled_orders_are_actions blind_batch_is_a_kernel_batch garbage_changes_nothing blind_batch_conserves
   charge_actions opened_batch_is_a_kernel_batch unpaid_order_changes_nothing opened_batch_of_paid lane_injective tooth_key_without_round_opens_a_failed_proposal tooth_key_without_ticket_opens_an_excluded_order

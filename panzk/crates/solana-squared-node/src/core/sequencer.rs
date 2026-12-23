@@ -569,7 +569,9 @@ impl Sequencer {
     fn launch(&mut self, c: &Common, p: Proposal, waiting: Vec<Waiting>) -> Result<Effects, String> {
         let lane = c.com.lane(p.blind.lane.seq, p.round);
         let first = p.lock.as_ref().map_or_else(|| p.msg(&lane), |l| Self::release_msg(&p.blind, l))?;
-        let mut out = vec![to_all(BroadcastTarget::AllCommittee, first)];
+        // A member that was away needs the lock before, or it cannot check this batch.
+        let before = self.last.as_ref().filter(|_| p.lock.is_none()).map(|(b, l)| Self::release_msg(b, l)).transpose()?;
+        let mut out: Effects = before.into_iter().chain([first]).map(|m| to_all(BroadcastTarget::AllCommittee, m)).collect();
         for o in &p.blind.orders {
             out.extend(self.fetch(c, p.blind.lane.seq, p.blind.lane.round, o.ticket));
         }

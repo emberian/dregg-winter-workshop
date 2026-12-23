@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use dsig_binfield::BinZkProfile;
 use dsig_solana_wire::bridge_vault::Preconf;
+use dsig_solana_wire::keccak::HostKeccak256;
 use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::solana_squared::devnet::{BOND, Devnet, Dregg, LEASE_SLOTS, Slash};
 use panzk_zkvm::solana_squared::self_upgrade::{self, Candidates, Operator, hex};
@@ -22,7 +23,7 @@ const USAGE: &str = "usage: solana_squared <demo | self-upgrade | slash-demo> [-
   demo          an instance's life: deposit, transfers, a post-quantum wallet, a child under a language
                 model's gate, settlement by committee and by proof on L1, exits, a light client
   self-upgrade  a treasury replaces its own verifier key by a .zolean proof; the upgrades that must fail do
-  slash-demo    the court on L1 takes an operator's bond for equivocation and for a lapsed lease
+  slash-demo    the court on L1 takes an operator's bond for two promises, a broken one and a lapsed lease
 
   --gpu         prove on the Vulkan device (a build with --features vulkan); a device that fails ends the run
   --root DIR    the workshop's checkout (default: WORKSHOP_ROOT, or where this was built)
@@ -151,6 +152,17 @@ fn slash(so: &[u8]) -> Result<(), String> {
     let units = l.settle(&s.header, &cert, false, None)?;
     println!("  past the deadline anybody does ({units} units)");
     let units = l.slash(&Slash::Lease)?;
+    show(&format!("slashed ({units} units)"), l.dregg());
+    taken(before, l.dregg())?;
+
+    println!("broken promise: the operator promises one batch, once, and settles another");
+    let mut l = Devnet::open(so, &op.ledger.commitment(), [0; 32])?;
+    let before = l.dregg();
+    l.settle(&s.header, &cert, true, None)?;
+    let kept = Preconf { instance, seq: s.header.seq, digest: s.header.digest(&HostKeccak256) };
+    let why = l.slash(&Slash::BrokenPreconf((kept, key.sign(&kept.to_bytes()).to_bytes()))).err().ok_or("a kept promise was slashed")?;
+    println!("  the promise of what it settled convicts nobody: {why}");
+    let units = l.slash(&Slash::BrokenPreconf(promise(&key, s.header.seq, 2)))?;
     show(&format!("slashed ({units} units)"), l.dregg());
     taken(before, l.dregg())
 }
