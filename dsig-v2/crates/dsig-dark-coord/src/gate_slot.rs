@@ -40,7 +40,7 @@ use crate::pq_adaptor_sig::{
 use crate::sec_gated_release::{
     DEFAULT_MAX_TEMPORAL_VDF_STEPS, GateCondition, GatePredicateVerifierFn, GatePredicateWitness,
     GateReleaseError, SeatView, absorb_authmesh_claim, check_presented, claim_nullifier_hasher,
-    compute_siv_tag, xor_keystream,
+    PAYLOAD_SIV,
 };
 
 const TURBOSHAKE_DOMAIN: u8 = 0x1F;
@@ -179,9 +179,57 @@ struct SeatState {
     discharges: ConsumedDischarges,
 }
 
+impl SeatState {
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.extend((self.assigned.len() as u64).to_le_bytes());
+        for (tag, gate) in &self.assigned {
+            out.extend(tag.encode());
+            out.extend(gate);
+        }
+        out.extend((self.claims.len() as u64).to_le_bytes());
+        out.extend(self.claims.iter().flatten());
+        out.extend((self.discharges.iter().len() as u64).to_le_bytes());
+        for (issuer, nonce) in self.discharges.iter() {
+            out.extend(issuer.to_le_bytes());
+            out.extend(nonce.to_le_bytes());
+        }
+    }
+
+    /// The state [`Self::encode`] wrote, taken off the front of `bytes`. A repeated entry is refused.
+    fn decode(bytes: &mut &[u8]) -> Option<Self> {
+        fn word(bytes: &mut &[u8]) -> Option<u64> {
+            Some(u64::from_le_bytes(*bytes.split_off(..8)?.as_array()?))
+        }
+        let mut state = Self::default();
+        for _ in 0..word(bytes)? {
+            let tag = Tag::decode(bytes.split_off(..Tag::LEN)?).ok()?;
+            let gate = *bytes.split_off(..32)?.as_array()?;
+            if state.assigned.insert(tag, gate).is_some() {
+                return None;
+            }
+        }
+        for _ in 0..word(bytes)? {
+            if !state.claims.insert(*bytes.split_off(..32)?.as_array()?) {
+                return None;
+            }
+        }
+        let consumed = word(bytes)?;
+        let mut keys = BTreeSet::new();
+        for _ in 0..consumed {
+            if !keys.insert((word(bytes)?, word(bytes)?)) {
+                return None;
+            }
+        }
+        state.discharges = keys.into_iter().collect();
+        Some(state)
+    }
+}
+
 /// One seat of the committee: its slot secrets, its signing key and what it has assigned and
-/// released. The assignments and claims live in memory; a host that restarts a seat must restore
-/// them before it serves the same epoch again.
+/// released. The assignments and claims live in memory. The host writes [`GateSeat::state_bytes`] to
+/// durable storage before an assignment or a release leaves it, and restarts the seat with
+/// [`GateSeat::restore`]: a seat restarted without them, or with older ones, would assign a slot twice
+/// or answer a claim again.
 pub struct GateSeat {
     /// The seat's leaf in a claimant's one-time key tree of `n_seats` leaves.
     index: usize,
@@ -208,6 +256,50 @@ impl GateSeat {
         }
         let epoch = master.commit(member, tags).map_err(|_| GateReleaseError::InvalidParameters)?;
         Ok(Self { index, n_seats, master, epoch, auth_pk, auth_sk, state: Mutex::default() })
+    }
+
+    /// [`Self::new`] with what the seat had assigned and released, from [`Self::state_bytes`]. State
+    /// of another seat, epoch or committee is refused.
+    pub fn restore(
+        index: usize,
+        n_seats: usize,
+        master: Master,
+        tags: &[Tag],
+        keys: (PqPublicKey, PqSecretKey),
+        state: &[u8],
+    ) -> Result<Self, GateReleaseError> {
+        let mut seat = Self::new(index, n_seats, master, tags, keys)?;
+        let mut rest = state
+            .strip_prefix(&seat.state_header())
+            .ok_or(GateReleaseError::InvalidParameters)?;
+        let restored = SeatState::decode(&mut rest).ok_or(GateReleaseError::InvalidParameters)?;
+        if !rest.is_empty() || restored.assigned.keys().any(|tag| seat.publish(*tag).is_err()) {
+            return Err(GateReleaseError::InvalidParameters);
+        }
+        seat.state = Mutex::new(restored);
+        Ok(seat)
+    }
+
+    /// What the seat has assigned and released, for [`Self::restore`]. It holds no secret.
+    pub fn state_bytes(&self) -> Result<Vec<u8>, GateReleaseError> {
+        let state = self.state.lock().map_err(|_| GateReleaseError::InvalidParameters)?;
+        let mut out = self.state_header().to_vec();
+        state.encode(&mut out);
+        Ok(out)
+    }
+
+    fn state_header(&self) -> [u8; 32] {
+        let c = self.epoch.commitment();
+        let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
+        h.absorb(b"DRG/GATE-SLOT/SEAT-STATE/v1");
+        h.absorb_u64(self.n_seats as u64);
+        h.absorb_u32(c.member);
+        h.absorb_u64(c.chain_id);
+        h.absorb_u64(c.epoch);
+        h.absorb_u32(c.count);
+        h.absorb(c.root.as_ref());
+        h.absorb(&GatePredicateWitness::vk_anchor_digest(&self.auth_pk));
+        h.digest32()
     }
 
     pub const fn index(&self) -> usize {
@@ -380,8 +472,8 @@ impl SealedRelease {
         zeroize_bytes(&mut coins);
         let (kem_ct, mut key) = sent.map_err(|_| GateReleaseError::InvalidParameters)?;
         let header = Self::header(seat, &gate_id, tag, to.eph_root, to.ek, &kem_ct);
-        let siv = compute_siv_tag(&key, &header, release);
-        let body = xor_keystream(&key, &header, &siv, release);
+        let siv = PAYLOAD_SIV.tag(&key, &header, release);
+        let body = PAYLOAD_SIV.xor(&key, &header, &siv, release);
         zeroize_bytes(&mut key);
         let signature = pq_sign_with_rng(auth_sk, &Self::signed_digest(&header, &body, &siv), rng)
             .map_err(|_| GateReleaseError::InvalidParameters)?;
@@ -446,8 +538,8 @@ impl SealedRelease {
         let abort = GateReleaseError::IdentifiableAbort { culprit };
         let header = self.own_header();
         let mut key = dk.decapsulate(&self.kem_ct).map_err(|_| abort.clone())?;
-        let mut encoded = xor_keystream(&key, &header, &self.siv, &self.body);
-        let siv = compute_siv_tag(&key, &header, &encoded);
+        let mut encoded = PAYLOAD_SIV.xor(&key, &header, &self.siv, &self.body);
+        let siv = PAYLOAD_SIV.tag(&key, &header, &encoded);
         zeroize_bytes(&mut key);
         let release = if siv == self.siv { Release::decode(&encoded).ok() } else { None };
         zeroize_bytes(&mut encoded);
@@ -711,6 +803,43 @@ mod tests {
         for bad in [forge(&release.encode().unwrap()), forge(b"not a release")] {
             assert_eq!(bad.open(&gate, &dks[0]), Err(GateReleaseError::IdentifiableAbort { culprit: 0 }));
             assert_eq!(judge_release(&gate, &bad, &seeds[0], &paths[0]), Ok(true));
+        }
+    }
+
+    #[test]
+    fn a_restarted_seat_keeps_its_assignments_claims_and_discharges() {
+        let mut rng = XofRng::from_seed([0x35; 32]);
+        let keys = PqSecretKey::keygen_with_rng(PqAdaptorParams::new(SecurityTier::Everyday80), &mut rng).unwrap();
+        let tags = [slot(0), slot(1)];
+        let master = |b: u8| Master::from_secret([b; 32].into());
+        let start = |state: Option<&[u8]>, b: u8, n: usize| match state {
+            None => GateSeat::new(0, n, master(b), &tags, keys.clone()),
+            Some(bytes) => GateSeat::restore(0, n, master(b), &tags, keys.clone(), bytes),
+        };
+        let (eph_root, _, dks, paths) = build_test_eph_tree(0x63, 3);
+        let to = EphemeralKey { eph_root: &eph_root, ek: dks[0].encapsulation_key(), path: &paths[0] };
+        let (condition, witness) = email_gate("a@dregg.net", eph_root, &mut rng);
+        let (other, _) = email_gate("b@dregg.net", eph_root, &mut rng);
+
+        let seat = start(None, 7, 3).unwrap();
+        seat.assign(slot(0), &condition, &mut rng).unwrap();
+        seat.release(&SeatPolicy::default(), &condition, &witness, slot(0), to, &mut rng).unwrap();
+        seat.state.lock().unwrap().discharges = [(4, 9), (5, 1)].into_iter().collect();
+        let bytes = seat.state_bytes().unwrap();
+
+        let back = start(Some(&bytes), 7, 3).unwrap();
+        assert_eq!(back.record().commitment, seat.record().commitment);
+        assert_eq!(back.state_bytes().unwrap(), bytes);
+        assert_eq!(back.consumed().unwrap(), seat.consumed().unwrap());
+        assert_eq!(back.assign(slot(0), &other, &mut rng), Err(GateReleaseError::SlotNotAssigned { seat: 0 }));
+        assert_eq!(
+            back.release(&SeatPolicy::default(), &condition, &witness, slot(0), to, &mut rng),
+            Err(GateReleaseError::ReplayOrDuplicateQuery)
+        );
+        // The state of another epoch key or committee size, cut short, or with bytes after it.
+        let longer = [&bytes[..], &[0]].concat();
+        for (state, b, n) in [(&bytes[..], 8, 3), (&bytes, 7, 4), (&bytes[..bytes.len() - 1], 7, 3), (&longer, 7, 3)] {
+            assert_eq!(start(Some(state), b, n).err(), Some(GateReleaseError::InvalidParameters));
         }
     }
 

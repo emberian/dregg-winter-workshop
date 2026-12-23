@@ -132,9 +132,7 @@ impl RlweProfile {
     }
 }
 
-// ===============================================================================================
 // Section 1: GF(2^5) = F_2[Y] / (Y^5 + Y^2 + 1) & Galois Ring GR(2^128, 5)
-// ===============================================================================================
 
 /// Multiplicative inverse table in `GF(2^5) = F_2[Y] / (Y^5 + Y^2 + 1)` (`0` maps to `0`).
 const GF32_INV: [u8; 32] = [
@@ -487,9 +485,7 @@ impl Mul for Gr128_5 {
     }
 }
 
-// ===============================================================================================
 // Section 2: (t, N) Shamir Secret Sharing & 2-Adic Berlekamp-Welch Decoder over GR(2^128, 5)
-// ===============================================================================================
 
 /// Single Shamir share over `GR(2^128, 5)` evaluated at `eval_point = alpha_{id}`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -816,7 +812,7 @@ pub fn shamir_reconstruct_berlekamp_welch(
             }
         }
 
-        // Zero residuals across all active points => exact unique reconstruction!
+        // Zero residuals across all active points => exact unique reconstruction.
         if min_val == 128 {
             let lam0 = lagrange_coeffs_at_zero(&base_pts)?;
             let mut secret = Gr128_5::ZERO;
@@ -857,9 +853,7 @@ pub fn shamir_reconstruct_berlekamp_welch(
     }
 }
 
-// ===============================================================================================
 // Section 3: Extension Galois Ring GR(2^128, 130) for the Combined QuickSilver Check
-// ===============================================================================================
 
 /// `Y^3`: constant coefficient of the extension modulus `Z^26 + Z^20 + Z + Y^3`.
 const EXT_MOD_CONST: Gr128_5 = Gr128_5([0, 0, 0, 1, 0]);
@@ -1043,9 +1037,7 @@ impl ExtChiStream {
     }
 }
 
-// ===============================================================================================
 // Section 4: Exact Negacyclic Ring R = Z_{2^128}[X] / (X^n + 1) via 5-Prime NTT (n <= 8192)
-// ===============================================================================================
 
 /// Five 59-bit primes `p_r = 2^59 - k * 16384 + 1` (so `2 * 8192 | p_r - 1`) with product
 /// `M ~ 2^295 > 2 * 8192 * 2^256`, enough for exact CRT of any negacyclic `u128 x u128` product.
@@ -1553,9 +1545,7 @@ pub const fn projection_window_bits(t: u128) -> u32 {
 }
 
 
-// ===============================================================================================
 // Section 5: Parameters, Threshold Keys and Committed Share Verification Keys
-// ===============================================================================================
 
 /// Configuration parameters for a threshold `RLWE mod 2^128` dark batch flow pool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1711,12 +1701,34 @@ pub struct Rlwe128PublicKey {
 }
 
 /// Custodian `j`'s `(t, N)` Shamir share of the RLWE secret key `s(X)` over `GR(2^128, 5)`.
-#[derive(Clone, Debug)]
+/// `Debug` leaves the share out, and dropping it wipes it.
+#[derive(Clone)]
 pub struct CustodianKeyShare {
     pub custodian_id: usize,
     pub eval_point: Gr128_5,
     /// `secret_share[m] = P^{(m)}(alpha_j) in GR(2^128, 5)` for coefficient `m in 0..n`.
     pub secret_share: Vec<Gr128_5>,
+}
+
+impl std::fmt::Debug for CustodianKeyShare {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CustodianKeyShare")
+            .field("custodian_id", &self.custodian_id)
+            .field("secret_share", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for CustodianKeyShare {
+    fn drop(&mut self) {
+        wipe(&mut self.secret_share, Gr128_5::ZERO);
+    }
+}
+
+/// Overwrite secrets with `zero`.
+fn wipe<T: Copy>(secrets: &mut [T], zero: T) {
+    secrets.fill(zero);
+    std::hint::black_box(secrets);
 }
 
 impl CustodianKeyShare {
@@ -1813,7 +1825,9 @@ pub fn keygen_threshold(
     params.validate()?;
     let n = params.ring_degree();
     let a = Rlwe128Poly::random(n, rng);
-    let s_poly = Rlwe128Poly::from_i64_slice(&sample_cbd2(n, rng))?;
+    let mut s_small = sample_cbd2(n, rng);
+    let mut s_poly = Rlwe128Poly::from_i64_slice(&s_small)?;
+    wipe(&mut s_small, 0);
     let e_pk = Rlwe128Poly::from_i64_slice(&sample_cbd2(n, rng))?;
 
     let a_ntt = NttPoly5::from_poly(&a);
@@ -1840,6 +1854,8 @@ pub fn keygen_threshold(
             custodian_polys[j].push(poly_eval_gr128(&coeff_poly, pts[j]));
         }
     }
+    wipe(&mut s_poly.0, 0);
+    wipe(&mut coeff_poly, Gr128_5::ZERO);
     let shares: Vec<CustodianKeyShare> = custodian_polys
         .into_iter()
         .enumerate()
@@ -1860,12 +1876,13 @@ pub fn keygen_threshold(
     for share in &shares {
         let mut rows = Vec::with_capacity(5 * VK_ROWS_PER_LIMB);
         for d in 0..5 {
-            let limb = share.limb_poly(d);
+            let mut limb = share.limb_poly(d);
             for a_b in &vk_a_ntt {
                 let mut row = limb.mul_with_ntt(a_b);
                 row.add_assign(&Rlwe128Poly::from_i64_slice(&sample_cbd2(n, rng))?);
                 rows.push(row);
             }
+            wipe(&mut limb.0, 0);
         }
         share_vks.push(ShareVerificationKey {
             custodian_id: share.custodian_id,
@@ -1895,9 +1912,7 @@ pub fn keygen_threshold(
     ))
 }
 
-// ===============================================================================================
 // Section 6: Monotone Step Curves, Order Bindings and Ciphertexts
-// ===============================================================================================
 
 /// Limit order specification submitted by a trader (encrypted client-side in 1 step).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2117,9 +2132,7 @@ fn rlwe_encrypt_raw(
 }
 
 
-// ===============================================================================================
 // Section 7: GR(2^128, 5) VOLE-in-the-Head with a Combined GR(2^128, 130) QuickSilver Check
-// ===============================================================================================
 
 /// 32-leaf GGM seed tree commitment & 5-sibling opening for one `GR(2^128, 5)` VOLE instance.
 #[derive(Clone, Debug)]
@@ -2621,9 +2634,7 @@ fn pow2_coeffs(width: u32) -> Vec<u128> {
     (0..width).map(|b| 1u128 << b).collect()
 }
 
-// ===============================================================================================
 // Section 8: Order Well-Formedness Proof
-// ===============================================================================================
 
 /// Wire layout of the order witness.
 #[derive(Clone, Copy, Debug)]
@@ -3017,9 +3028,7 @@ pub fn verify_order_well_formedness(
 }
 
 
-// ===============================================================================================
 // Section 9: Admitted Batches and Verifiable, Batch-Bound Threshold Partial Decryption
-// ===============================================================================================
 
 /// One admitted order's public footprint in a batch transcript.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3678,9 +3687,7 @@ pub fn combine_verified_partial_decryptions(
 }
 
 
-// ===============================================================================================
 // Section 10: Hybrid Limit-Curve + Constant-Product AMM Clearing & Sqrt-Free `@farkas_cert`
-// ===============================================================================================
 
 /// Discrete strictly increasing price grid `P_k = prices[k] / scale`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3770,6 +3777,21 @@ impl AmmPool {
         } else {
             false
         }
+    }
+
+    /// The best feasible trade in which the batch receives exactly `delta1` of Asset 1.
+    fn trade_for(&self, delta1: i128) -> Option<(i128, i128)> {
+        let delta2 = match delta1 {
+            0 => 0,
+            1.. => {
+                if delta1 >= self.r1 as i128 {
+                    return None;
+                }
+                -(self.min_in2_for_out1(delta1 as u128)? as i128)
+            }
+            _ => self.out2_for_in1(delta1.unsigned_abs()) as i128,
+        };
+        self.is_trade_feasible(delta1, delta2).then_some((delta1, delta2))
     }
 
     /// Canonical Fenchel-conjugate branch of this pool at dual prices `(nu1, nu2)`.
@@ -4274,34 +4296,52 @@ pub struct BatchClearingResult {
     pub farkas_cert: IntegerFarkasCert,
 }
 
+/// An order's trade in units of Asset 1, `credited <= charged <= credited + 1`. A buyer receives
+/// `credited` and pays for `charged`; a seller delivers `charged` and is paid for `credited`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OrderFill {
+    pub credited: u64,
+    pub charged: u64,
+}
+
 impl BatchClearingResult {
-    /// Deterministic individual fill: equal pro-rata share of the certificate's fill of the
-    /// order's own limit bucket. Buckets in the money are filled completely by complementary
-    /// slackness (so every in-the-money order fills 100%, including at a between-tick price),
-    /// out-of-the-money buckets are filled zero, and only the bucket at `nu1` is rationed.
-    pub fn order_fill(&self, side: OrderSide) -> u64 {
-        let pro_rata = |amount: u64, fill: u64, bucket: u64| -> u64 {
+    /// What the order trades, computed from the order and the public result: its pro-rata share of
+    /// the certificate's fill of its own limit bucket, rounded against the order on both legs.
+    /// Buckets in the money are filled completely by complementary slackness (so every in-the-money
+    /// order fills 100%, including at a between-tick price), out-of-the-money buckets are filled
+    /// zero, and only the bucket at `nu1` is rationed.
+    ///
+    /// The other orders of the bucket are private, so the units that rounding leaves over cannot be
+    /// dealt out among them. Summed over all orders, sellers deliver at least the certified amount and
+    /// are paid for at most it, and buyers receive at most the certified amount and pay for at least
+    /// it: the venue is never short of either asset, by less than a unit an order.
+    pub fn order_fill(&self, side: OrderSide) -> OrderFill {
+        let pro_rata = |amount: u64, fill: u64, bucket: u64| -> OrderFill {
             if bucket == 0 {
-                0
-            } else {
-                ((amount as u128 * fill as u128) / bucket as u128).min(amount as u128) as u64
+                return OrderFill::default();
+            }
+            let share = amount as u128 * fill as u128;
+            let bounded = |x: u128| x.min(amount as u128) as u64;
+            OrderFill {
+                credited: bounded(share / bucket as u128),
+                charged: bounded(share.div_ceil(bucket as u128)),
             }
         };
         let curves = &self.aggregate_curves;
         let cert = &self.farkas_cert;
         match side {
-            OrderSide::Empty => 0,
+            OrderSide::Empty => OrderFill::default(),
             OrderSide::Buy { max_tick, amount } => {
                 let t = usize::from(max_tick);
                 if t >= cert.buy_fills.len() {
-                    return 0;
+                    return OrderFill::default();
                 }
                 pro_rata(amount, cert.buy_fills[t], curves.buy_bucket(t))
             }
             OrderSide::Sell { min_tick, amount } => {
                 let t = usize::from(min_tick);
                 if t >= cert.sell_fills.len() {
-                    return 0;
+                    return OrderFill::default();
                 }
                 pro_rata(amount, cert.sell_fills[t], curves.sell_bucket(t))
             }
@@ -4385,7 +4425,7 @@ pub fn clear_hybrid_batch(
         let clamped_diff = target_diff.clamp(-marg_sell_cap, marg_buy_cap);
         let amm_adj = clamped_diff - target_diff;
         if amm_adj != 0 {
-            adjust_pool_trades_exact(pools, &mut pool_trades, amm_adj)?;
+            adjust_pool_trades_exact(pools, &mut pool_trades, amm_adj, nu1_star, nu2)?;
         }
         let (xb, xs) = if clamped_diff >= 0 {
             let t = (marg_buy_cap - clamped_diff).min(marg_sell_cap);
@@ -4403,7 +4443,7 @@ pub fn clear_hybrid_batch(
         let amm_supply: i128 = pool_trades.iter().map(|&(d1, _)| d1).sum();
         let amm_adj = (buy_strict_sum - sell_strict_sum) - amm_supply;
         if amm_adj != 0 {
-            adjust_pool_trades_exact(pools, &mut pool_trades, amm_adj)?;
+            adjust_pool_trades_exact(pools, &mut pool_trades, amm_adj, nu1_star, nu2)?;
         }
         let below = grid
             .prices
@@ -4437,42 +4477,43 @@ pub fn clear_hybrid_batch(
     })
 }
 
-/// Adjust integer AMM pool trades by `remaining` units of Asset 1 while preserving exact
-/// integer constant-product feasibility on every pool.
+/// Add `remaining` units of Asset 1 to the pools' trades, each pool staying on its constant-product
+/// curve. The clearing price is the least one with no excess demand, so the pools' optimal trades at
+/// the price one unit lower bracket the units to add: every pool moves toward that trade and no
+/// further. What a price at the end of the grid leaves over goes to one pool that can take it, and
+/// the certificate's gap bound decides whether that is close enough.
 fn adjust_pool_trades_exact(
     pools: &[AmmPool],
     trades: &mut [(i128, i128)],
     mut remaining: i128,
+    nu1: u128,
+    nu2: u128,
 ) -> Result<(), Error> {
+    if nu1 > 1 {
+        for (pool, trade) in pools.iter().zip(trades.iter_mut()) {
+            let room = pool.optimal_trade_at(nu1 - 1, nu2).0 - trade.0;
+            let step = if remaining < 0 { room.clamp(remaining, 0) } else { room.clamp(0, remaining) };
+            if step != 0
+                && let Some(moved) = pool.trade_for(trade.0 + step)
+            {
+                *trade = moved;
+                remaining -= step;
+            }
+        }
+    }
     for (pool, trade) in pools.iter().zip(trades.iter_mut()) {
         if remaining == 0 {
             break;
         }
-        let target_d1 = trade.0 + remaining;
-        if target_d1 == 0 {
-            *trade = (0, 0);
+        if let Some(moved) = pool.trade_for(trade.0 + remaining) {
+            *trade = moved;
             remaining = 0;
-        } else if target_d1 < 0 {
-            let l2_out = pool.out2_for_in1(target_d1.unsigned_abs());
-            if pool.is_trade_feasible(target_d1, l2_out as i128) {
-                *trade = (target_d1, l2_out as i128);
-                remaining = 0;
-            }
-        } else if (target_d1 as u128) < (pool.r1 as u128) {
-            if let Some(d2_in) = pool.min_in2_for_out1(target_d1 as u128) {
-                if pool.is_trade_feasible(target_d1, -(d2_in as i128)) {
-                    *trade = (target_d1, -(d2_in as i128));
-                    remaining = 0;
-                }
-            }
         }
     }
     if remaining == 0 { Ok(()) } else { Err(Error::Certificate) }
 }
 
-// ===============================================================================================
 // Section 11: End-to-End `Rlwe128FlowPool` (Admit -> Seal -> Verified Decrypt -> Clear -> Cert)
-// ===============================================================================================
 
 /// Stateful 1-step dark batch flow pool for one venue.
 ///
@@ -4592,9 +4633,7 @@ impl Rlwe128FlowPool {
 }
 
 
-// ===============================================================================================
 // Section 12: Unit & Adversarial Tests
-// ===============================================================================================
 
 #[cfg(test)]
 mod tests {
@@ -4701,7 +4740,8 @@ mod tests {
     fn assert_in_the_money_orders_fill(result: &BatchClearingResult, grid: &PriceGrid, orders: &[OrderSide]) {
         let nu1 = result.clearing_nu1;
         for &side in orders {
-            let f = result.order_fill(side);
+            let OrderFill { credited: f, charged } = result.order_fill(side);
+            assert!(charged == f || charged == f + 1);
             match side {
                 OrderSide::Buy { max_tick, amount } => {
                     let p = grid.prices[usize::from(max_tick)] as u128;
@@ -4807,7 +4847,7 @@ mod tests {
         assert_eq!(shamir_reconstruct_u128(&bad_13, 9), Err(Error::Deviation));
 
         // 2-adic Berlekamp-Welch corrects up to (13 - 9)/2 = 2 arbitrary Byzantine shares,
-        // INCLUDING stealth zero-divisor corruptions (+2^64 and +2^127) and mixed unit errors!
+        // INCLUDING stealth zero-divisor corruptions (+2^64 and +2^127) and mixed unit errors.
         let mut stealth_2 = shares_9_13.clone();
         stealth_2[2].value = stealth_2[2].value + Gr128_5([1u128 << 64, 0, 1u128 << 90, 0, 0]);
         stealth_2[10].value = stealth_2[10].value + Gr128_5([0, 0, 0, 1u128 << 127, 0]);
@@ -4961,15 +5001,15 @@ mod tests {
             let buy_sum: u64 = trader_orders
                 .iter()
                 .filter(|s| matches!(s, OrderSide::Buy { max_tick, .. } if usize::from(*max_tick) == k))
-                .map(|&s| result.order_fill(s))
+                .map(|&s| result.order_fill(s).credited)
                 .sum();
             assert!(buy_sum <= cert.buy_fills[k]);
             let sell_sum: u64 = trader_orders
                 .iter()
                 .filter(|s| matches!(s, OrderSide::Sell { min_tick, .. } if usize::from(*min_tick) == k))
-                .map(|&s| result.order_fill(s))
+                .map(|&s| result.order_fill(s).charged)
                 .sum();
-            assert!(sell_sum <= cert.sell_fills[k]);
+            assert!(sell_sum >= cert.sell_fills[k]);
         }
 
         // Between-tick clearing for the same 64 traders: limits re-spread so the book does not
@@ -5006,7 +5046,7 @@ mod tests {
                 OrderSide::Buy { amount, .. } | OrderSide::Sell { amount, .. } => amount,
                 OrderSide::Empty => 0,
             };
-            assert_eq!(spread.order_fill(side), amount, "between-tick order not fully filled");
+            assert_eq!(spread.order_fill(side), OrderFill { credited: amount, charged: amount }, "between-tick order not fully filled");
         }
         // A buyer at the first tick above the price (k* + 1) is strictly in the money: 100% fill.
         let mut with_marginal = spread_orders.clone();
@@ -5017,8 +5057,57 @@ mod tests {
         with_marginal.push(edge_buyer);
         let edge = clear_hybrid_batch(&grid, &curves_of(&with_marginal, MAX_TICKS), &deep_amm).unwrap();
         assert_eq!(edge.clearing_point, ClearingPoint::BetweenTicks { below });
-        assert_eq!(edge.order_fill(edge_buyer), 100);
+        assert_eq!(edge.order_fill(edge_buyer), OrderFill { credited: 100, charged: 100 });
         assert_in_the_money_orders_fill(&edge, &grid, &with_marginal);
+    }
+
+    #[test]
+    fn a_key_share_does_not_print_its_secret() {
+        let share = CustodianKeyShare {
+            custodian_id: 3,
+            eval_point: Gr128_5::teichmuller_points()[2],
+            secret_share: vec![Gr128_5([987_654_321; 5])],
+        };
+        assert!(!format!("{share:?}").contains("987654321"));
+    }
+
+    #[test]
+    fn rationed_orders_never_leave_the_venue_short() {
+        let grid = PriceGrid::linear(3, 10, 10, 1).unwrap();
+        let sum = |r: &BatchClearingResult, orders: &[OrderSide]| {
+            orders.iter().map(|&o| r.order_fill(o)).fold((0, 0), |(c, d), f| (c + f.credited, d + f.charged))
+        };
+        let buys = |amount| vec![OrderSide::Buy { max_tick: 1, amount }; 3];
+        let sells = |amount| vec![OrderSide::Sell { min_tick: 1, amount }; 3];
+        for (buys, sells, volume) in [
+            // Five units among three sellers of four, then among three buyers of four.
+            (vec![OrderSide::Buy { max_tick: 1, amount: 5 }], sells(4), 5),
+            (buys(4), vec![OrderSide::Sell { min_tick: 1, amount: 5 }], 5),
+        ] {
+            let orders = [buys.clone(), sells.clone()].concat();
+            let r = clear_hybrid_batch(&grid, &curves_of(&orders, 3), &[]).unwrap();
+            assert_eq!(r.cleared_volume, volume);
+            let ((received, paid_for), (paid, delivered)) = (sum(&r, &buys), sum(&r, &sells));
+            assert!(delivered >= received, "short of Asset 1: {delivered} < {received}");
+            assert!(paid_for >= paid, "short of Asset 2: {paid_for} < {paid}");
+        }
+    }
+
+    #[test]
+    fn a_shallow_pool_first_in_the_list_does_not_stop_clearing() {
+        let grid = PriceGrid::linear(MAX_TICKS, 10_000, 10_000, 100).unwrap();
+        let shallow = AmmPool { r1: 1_000, r2: 2_200, fee_num: 997, fee_den: 1000 };
+        let deep = AmmPool { r1: 100_000_000, r2: 220_000_000, fee_num: 997, fee_den: 1000 };
+        let orders = [
+            OrderSide::Buy { max_tick: 240, amount: 1_234_567 },
+            OrderSide::Sell { min_tick: 3, amount: 7_890 },
+        ];
+        let curves = curves_of(&orders, MAX_TICKS);
+        for pools in [[shallow, deep], [deep, shallow]] {
+            let r = clear_hybrid_batch(&grid, &curves, &pools).unwrap();
+            assert!(matches!(r.clearing_point, ClearingPoint::BetweenTicks { .. }));
+            verify_farkas_cert(&grid, &curves, &pools, &r.farkas_cert).unwrap();
+        }
     }
 
     #[test]

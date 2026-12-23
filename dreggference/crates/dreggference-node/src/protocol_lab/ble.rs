@@ -352,7 +352,7 @@ fn run_demo(tier: Tier, message: &str, corrupt: bool, artifacts: bool) -> Result
             "enc_beta": p.enc_beta,
             "leaf_beta": p.leaf_beta,
             "quantum_core_svp_bits": p.quantum_core_svp_bits(),
-            "smudge_bound": p.smudge_bound,
+            "carrier_noise": p.carrier_noise,
         },
         "context_ms": context_ms,
         "context_cached": context_cached,

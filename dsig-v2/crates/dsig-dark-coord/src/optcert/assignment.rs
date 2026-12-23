@@ -30,6 +30,7 @@
 use super::lp::{CertError, GapBound, Lp, LpCertificate, Q, Row, Sense, Verified, q};
 use dsig_field::rng::XofRng;
 use num_bigint::BigInt;
+use num_traits::{One, Zero};
 
 /// Potentials, reduced costs and cost sums.
 pub type Pot = i128;
@@ -38,7 +39,6 @@ pub type Pot = i128;
 pub fn qp(v: Pot) -> Q {
     Q::from_integer(BigInt::from(v))
 }
-use num_traits::{One, Zero};
 
 /// An n×n assignment instance with integer costs, row-major.
 #[derive(Clone, Debug, PartialEq, Eq)]

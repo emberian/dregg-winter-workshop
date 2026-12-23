@@ -1112,7 +1112,7 @@ mod tests {
         );
         verify_clearing_proof(&loaded, epoch, 12, 15, &proof).expect("public verifier accepts");
 
-        // 3. Statement & public-wire binding falsifiers: wrong tick, wrong volume, wrong epoch, or bit-flip fails!
+        // 3. Statement & public-wire binding falsifiers: wrong tick, wrong volume, wrong epoch, or bit-flip fails.
         assert!(verify_clearing_proof(&loaded, epoch, 13, 15, &proof).is_err());
         assert!(verify_clearing_proof(&loaded, epoch, 12, 14, &proof).is_err());
         assert!(verify_clearing_proof(&loaded, [2026, 12], 12, 15, &proof).is_err());
@@ -1124,7 +1124,7 @@ mod tests {
         assert!(verify_clearing_proof(&loaded, epoch, 12, 15, &with_nonces).is_err(), "WHIR nonces this verifier never checks");
 
         // 4. R1CS soundness falsifiers via `complete_mpc` / `prove_clearing_mpc`:
-        //    (a) Leaving mutually crossable marginal orders unfilled (`vol = 13 < min(17, 15)`) is rejected!
+        //    (a) Leaving mutually crossable marginal orders unfilled (`vol = 13 < min(17, 15)`) is rejected.
         let mut underfilled = plain_orders;
         underfilled[1].fill = 6;
         underfilled[5].fill = 7;
@@ -1133,7 +1133,7 @@ mod tests {
             prove_clearing_mpc(&loaded, epoch, 12, 13, &bad_shared_1, &mut rng).err(),
             Some(Error::Certificate)
         );
-        //    (b) Filling an out-of-the-money buy (`tick = 5 < 12`) is rejected!
+        //    (b) Filling an out-of-the-money buy (`tick = 5 < 12`) is rejected.
         let mut oom_filled = plain_orders;
         oom_filled[1].fill = 7;
         oom_filled[2].fill = 1;

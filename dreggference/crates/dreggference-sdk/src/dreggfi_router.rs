@@ -5260,6 +5260,9 @@ pub struct IntersectingNetworkSettlementReport {
     /// Any tiny sub-bucket dust (`< min_bucket_unit`) retained safely inside source shielded vaults.
     pub remaining_shielded_dust_by_intent: Vec<u64>,
     pub max_cycle_len_cleared: usize,
+    /// False when the cycle search stopped at its step bound: a cycle may then have been routed as
+    /// separate crawls.
+    pub cycles_searched_whole: bool,
     pub max_ptlc_crawl_hops: usize,
     pub max_ptlc_witness_norm_inf: u64,
     pub wrapped_iou_tokens_minted: u64,
@@ -5364,6 +5367,7 @@ impl IntersectingNetworkCycleAndPtlcRouter {
         shielded_pools: &mut BTreeMap<String, ChainShieldedPool>,
         exchange_pools: &mut [IntersectingExchangePool],
         intents: &[ShieldedNetworkIntent],
+        now_ts_sec: u64,
         base_expiry_ts_sec: u64,
         rng: &mut XofRng,
     ) -> Result<IntersectingNetworkSettlementReport, DreggFiRouterError> {
@@ -5377,6 +5381,7 @@ impl IntersectingNetworkCycleAndPtlcRouter {
             shielded_pools,
             exchange_pools,
             intents,
+            now_ts_sec,
             base_expiry_ts_sec,
             rng,
         );
@@ -5395,6 +5400,7 @@ impl IntersectingNetworkCycleAndPtlcRouter {
         shielded_pools: &mut BTreeMap<String, ChainShieldedPool>,
         exchange_pools: &mut [IntersectingExchangePool],
         intents: &[ShieldedNetworkIntent],
+        now_ts_sec: u64,
         base_expiry_ts_sec: u64,
         rng: &mut XofRng,
     ) -> Result<IntersectingNetworkSettlementReport, DreggFiRouterError> {
@@ -5564,6 +5570,7 @@ impl IntersectingNetworkCycleAndPtlcRouter {
                 &self.ptlc_crs,
                 &ring,
                 &leg_sks,
+                now_ts_sec,
                 base_expiry_ts_sec,
                 self.timelock_delta_sec,
                 self.min_grief_bond_bps,
@@ -5713,7 +5720,7 @@ impl IntersectingNetworkCycleAndPtlcRouter {
                 rng,
             )
             .map_err(|e| DreggFiRouterError::DarkCoord(format!("{e:?}")))?;
-            let ptlc_report = execute_ptlc_path_backward(&self.ptlc_crs, &mut session)
+            let ptlc_report = execute_ptlc_path_backward(&self.ptlc_crs, &mut session, now_ts_sec)
                 .map_err(|e| DreggFiRouterError::DarkCoord(format!("{e:?}")))?;
             max_witness_norm = max_witness_norm.max(ptlc_report.max_witness_norm_inf);
             max_crawl_hops_used = max_crawl_hops_used.max(h);
@@ -5760,6 +5767,7 @@ impl IntersectingNetworkCycleAndPtlcRouter {
             settled_ptlc_crawls,
             remaining_shielded_dust_by_intent: remaining_shielded_dust,
             max_cycle_len_cleared: cycle_plan.max_cycle_len_cleared,
+            cycles_searched_whole: cycle_plan.searched_whole,
             max_ptlc_crawl_hops: max_crawl_hops_used,
             max_ptlc_witness_norm_inf: max_witness_norm,
             wrapped_iou_tokens_minted: 0,

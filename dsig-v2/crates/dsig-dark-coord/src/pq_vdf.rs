@@ -542,7 +542,7 @@ pub fn prove_streaming_succinct_slab_os(
 
         let mut received = 0usize;
 
-        // Strictly sequential wall-clock evaluation thread streaming completed chunks immediately!
+        // Strictly sequential wall-clock evaluation thread streaming completed chunks immediately.
         let mut cur = bytes32_to_words(&x);
         for (chunk_idx, &seed_j) in chunk_seeds.iter().enumerate() {
             let start_bytes = words_to_bytes32(&cur);
@@ -662,9 +662,7 @@ pub fn verify_succinct_slab_with_limit(
     Ok(())
 }
 
-// ===============================================================================================
 // Internal Checkpoint Merkle Tree & Hiding ZkSlab Chunk Circuit Builders
-// ===============================================================================================
 
 fn hash_checkpoint_leaf(
     domain_tag: &[u8; 32],
@@ -902,7 +900,7 @@ mod tests {
         let domain = b"dregg/beacon/epoch-2027";
         let domain_tag = derive_vdf_domain_tag(domain);
 
-        // Single step must match canonical RFC 9861 `TurboShake256::new(0x1F)` byte-for-byte!
+        // Single step must match canonical RFC 9861 `TurboShake256::new(0x1F)` byte-for-byte.
         let step_fast = turbo_shake12_step(&x, &domain_tag);
         let mut sponge = TurboShake256::new(TURBOSHAKE_PAD_BYTE);
         sponge.absorb(&x);
@@ -977,7 +975,7 @@ mod tests {
             Err(PqVdfError::BoundaryOrContinuityMismatch)
         );
 
-        // 2. Tampered intermediate checkpoint rejected (even if tree_root is recomputed by attacker!).
+        // 2. Tampered intermediate checkpoint rejected (even if tree_root is recomputed by attacker.).
         let mut tampered_mid = proof.clone();
         tampered_mid.checkpoints[2][7] ^= 0x80;
         assert_eq!(
@@ -1011,7 +1009,7 @@ mod tests {
 
         verify_succinct_slab(&succinct, domain).expect("succinct ZkSlab+BinPcs Qrom128 verify");
 
-        // Tamper 1: Corrupt a BinPcs opening coefficient on chunk 2 -> pinpoints `chunk_idx: 2`!
+        // Tamper 1: Corrupt a BinPcs opening coefficient on chunk 2 -> pinpoints `chunk_idx: 2`.
         let mut bad_pcs = succinct.clone();
         bad_pcs.chunk_proofs[2].opening.pcs.final_coeffs[0] ^= BinExt::ONE;
         assert_eq!(
@@ -1019,7 +1017,7 @@ mod tests {
             Err(PqVdfError::SuccinctSlabProofInvalid { chunk_idx: 2 })
         );
 
-        // Tamper 2: Recompute tree root over a forged intermediate checkpoint without valid Slab proof!
+        // Tamper 2: Recompute tree root over a forged intermediate checkpoint without valid Slab proof.
         let mut forged_ckpt = succinct.clone();
         forged_ckpt.checkpoints[1][0] ^= 0x01;
         forged_ckpt.chunk_proofs[0].end = forged_ckpt.checkpoints[1];

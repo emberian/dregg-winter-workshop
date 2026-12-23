@@ -46,7 +46,7 @@ fn main() {
                 let v = r.certificate.check(&ls, &GapBound::Absolute(Zero::zero())).expect("solve returns only checked certificates");
                 format!(
                     "\"{name}_pivots\":{},\"{name}_float_ms\":{f:.2},\"{name}_exact_ms\":{x:.2},\"{name}_bits\":{},\"{name}_lift\":{},\"{name}_opt\":{:.4}",
-                    p.unwrap_or(usize::MAX),
+                    p.map_or("null".to_string(), |n| n.to_string()),
                     r.cert_bits,
                     r.lifting_steps,
                     to_f64(&v.primal)

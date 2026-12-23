@@ -260,6 +260,7 @@ fn five_network_conservation_ring_and_four_pool_multihop_ptlc_crawl_zero_wrapped
             &mut shielded_pools,
             &mut exchange_pools,
             &intents,
+            49_000,
             50_000,
             &mut rng,
         )
@@ -269,6 +270,7 @@ fn five_network_conservation_ring_and_four_pool_multihop_ptlc_crawl_zero_wrapped
     // automatically discovered in the same batch!) & Stage 2 (4-pool PTLC fallback crawl):
     assert!(report.settled_rings.len() >= 2);
     assert_eq!(report.max_cycle_len_cleared, 5);
+    assert!(report.cycles_searched_whole);
     assert!(report.settled_rings.iter().any(|r| r.clear.cycle_len == 5));
     assert!(report.settled_rings.iter().any(|r| r.clear.cycle_len == 2));
     for ring in &report.settled_rings {
@@ -308,6 +310,7 @@ fn five_network_conservation_ring_and_four_pool_multihop_ptlc_crawl_zero_wrapped
             &mut shielded_pools,
             &mut exchange_pools,
             &intents,
+            49_000,
             50_000,
             &mut rng,
         )
@@ -508,7 +511,7 @@ fn adversarial_ownership_forgery_respend_and_transactional_rollback_plus_k4_stan
         .map(|(i, n)| forged_pools.get(*n).unwrap().vault_balance(&assets[i]))
         .collect();
     let err_payer = router
-        .settle_cycles_and_multihop_ptlc_with_rng(&mut forged_pools, &mut [], &intents, 50_000, &mut rng)
+        .settle_cycles_and_multihop_ptlc_with_rng(&mut forged_pools, &mut [], &intents, 49_000, 50_000, &mut rng)
         .unwrap_err();
     assert!(
         matches!(err_payer, DreggFiRouterError::TamperDetected(_)),
@@ -547,7 +550,7 @@ fn adversarial_ownership_forgery_respend_and_transactional_rollback_plus_k4_stan
         .collect();
     let full_nfs_before: Vec<usize> = nets.iter().map(|n| full_pools.get(*n).unwrap().spent_nullifier_count()).collect();
     let err_full = router
-        .settle_cycles_and_multihop_ptlc_with_rng(&mut full_pools, &mut [], &intents, 50_000, &mut rng)
+        .settle_cycles_and_multihop_ptlc_with_rng(&mut full_pools, &mut [], &intents, 49_000, 50_000, &mut rng)
         .unwrap_err();
     assert!(
         matches!(err_full, DreggFiRouterError::Pool5(Pool5Error::PoolFull)),
@@ -560,10 +563,23 @@ fn adversarial_ownership_forgery_respend_and_transactional_rollback_plus_k4_stan
         assert_eq!(p.spent_nullifier_count(), full_nfs_before[i], "pool {n} nullifiers must roll back on PoolFull");
     }
 
+    // The ring's last hop expires at 50_120: from then on nothing settles and no pool changes.
+    let mut late_pools = pools.clone();
+    let err_late = router
+        .settle_cycles_and_multihop_ptlc_with_rng(&mut late_pools, &mut [], &intents, 50_120, 50_000, &mut rng)
+        .unwrap_err();
+    assert!(
+        matches!(&err_late, DreggFiRouterError::DarkCoord(e) if e.contains("TimelockViolation")),
+        "an expired ring must be refused; got {err_late:?}"
+    );
+    for (n, root) in nets.iter().zip(&before_roots) {
+        assert_eq!(late_pools.get(*n).unwrap().current_root(), *root);
+    }
+
     // Honest Standard128 K = 4 ring succeeds, burns all 4 source nullifiers, and rejects source respend!
     let snap_b = MultichainNativeNetworkSnapshot::capture(&pools, &[]);
     let rep = router
-        .settle_cycles_and_multihop_ptlc_with_rng(&mut pools, &mut [], &intents, 50_000, &mut rng)
+        .settle_cycles_and_multihop_ptlc_with_rng(&mut pools, &mut [], &intents, 49_000, 50_000, &mut rng)
         .expect("Standard128 K = 4 ring must settle");
     assert!(!rep.settled_rings.is_empty());
     assert_eq!(rep.max_cycle_len_cleared, 4);
@@ -574,7 +590,7 @@ fn adversarial_ownership_forgery_respend_and_transactional_rollback_plus_k4_stan
     audit_native_network_conservation(&snap_b, &snap_a).unwrap();
     // Respending the exact same funded intents MUST fail (source nullifiers burned, C-06)!
     let respend_err = router
-        .settle_cycles_and_multihop_ptlc_with_rng(&mut pools, &mut [], &intents, 50_000, &mut rng)
+        .settle_cycles_and_multihop_ptlc_with_rng(&mut pools, &mut [], &intents, 49_000, 50_000, &mut rng)
         .unwrap_err();
     assert!(
         matches!(respend_err, DreggFiRouterError::Pool5(Pool5Error::NullifierAlreadySpent)),

@@ -1,10 +1,7 @@
-//! Succinct (`< 500 KiB` at 128-bit QROM security) collaborative 3-custodian and 1-provider
-//! zero-knowledge proof engine over `F_p` (`Spartan` 2-stage Libra-masked sumcheck + combined-leaf
-//! collaborative `dsig-whir`).
-//!
-//! Replaces the `0.713 GB .. 11.38 GB` ZKBoo gate-tape dump with a succinct proof while preserving
-//! 1-of-3 passive custodian share confidentiality over `Role<L>` (`UnixRing`) and public
-//! proof verification.
+//! Proofs over the dark-coordination R1CS tape: Spartan's two sum-checks with Libra masks and a WHIR
+//! opening whose leaves combine the provers' commitments. One prover holds the witness, or three
+//! custodians hold replicated shares of it (`Role<L>`) and abort if one of them deviates; the verifier
+//! is the same.
 
 use crate::active::Checked;
 use crate::circuit::{Replicated, Shares};
@@ -582,7 +579,7 @@ struct ExtraR0 {
     salts: Vec<[u8; 32]>,
 }
 
-/// Succinct public proof (`< 500 KiB` across `N = 64..1024` at 128-bit QROM security).
+/// A public proof. `tape_loader`'s clearing test bounds its size by 500 KiB.
 #[derive(Clone)]
 pub struct Proof {
     parties: u8,

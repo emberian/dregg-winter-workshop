@@ -86,8 +86,8 @@ pub enum WorkpoolError {
     OperatorDiversityViolation,
     /// OS CSPRNG (`/dev/urandom`) read failed.
     Entropy,
-    /// Decrypted collaborative receipt or proof payload failed authentication/verification.
-    ProofVerificationFailed,
+    /// The evidence does not show that the worker sold a payload without a valid proof in it.
+    SlashEvidenceRejected,
 }
 
 impl From<AdaptorError> for WorkpoolError {
@@ -236,8 +236,10 @@ pub enum EpochPhase {
 /// Reason recorded when slashing a deviating worker's lease bond.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SlashReason {
-    /// Lease default or invalid proof commitment attestation.
-    LeaseEquivocation { job_id: [u8; 32], shard_idx: u32 },
+    /// The offer the worker signed does not open under the witness of its own statement `Y`.
+    SealedPayloadDoesNotOpen { job_id: [u8; 32], shard_idx: u32 },
+    /// The payload the worker sold is not a proof of the statement it signed.
+    InvalidProofSold { job_id: [u8; 32], shard_idx: u32 },
 }
 
 /// Immutable slash record retained on [`WorkLeaseBook`].
@@ -564,27 +566,52 @@ impl WorkLeaseBook {
         &self.slash_log
     }
 
-    /// Slash a deviating worker's lease bond and exclude them from future assignments.
-    pub fn slash_worker(
+    /// Take up to `penalty` of a worker's bond, and exclude it from later assignments, for an offer
+    /// that holds no valid proof. A buyer pays before it can see the payload, so this is its recourse.
+    ///
+    /// The evidence is the worker's own: the offer it signed, and the short witness of the offer's `Y`,
+    /// which the buyer extracts from the claimed payment. `proof_holds(bound_stmt, payload)` runs the
+    /// job's proof verifier. An offer that opens to a valid proof, a witness of another statement, or an
+    /// offer the worker did not sign is [`WorkpoolError::SlashEvidenceRejected`].
+    pub fn slash_for_bad_offer(
         &mut self,
-        worker_id: WorkerId,
+        offer: &SealedProofOffer,
+        witness_y: &ShortWitness,
         penalty: u64,
-        reason: SlashReason,
-    ) -> Result<u64, WorkpoolError> {
+        proof_holds: impl FnOnce(&[u8; 32], &[u8]) -> bool,
+    ) -> Result<SlashEvent, WorkpoolError> {
         let entry = self
             .workers
-            .get_mut(&worker_id)
+            .get_mut(&offer.worker_id)
             .ok_or(WorkpoolError::WorkerNotRegistered)?;
+        if entry.slashed {
+            return Err(WorkpoolError::WorkerSlashed);
+        }
+        let (stated, witness_y) = ShortWitness::from_rings(self.adaptor_params, witness_y.y.clone())
+            .map_err(|_| WorkpoolError::SlashEvidenceRejected)?;
+        if offer.lease.epoch_id != self.epoch_id
+            || !verify(&entry.pk, &offer.offer_digest(), &offer.worker_attestation)
+            || compute_envelope_digest(&offer.envelope) != offer.envelope_digest
+            || stated.params_digest != offer.statement_y.params_digest
+            || stated.y_target != offer.statement_y.y_target
+        {
+            return Err(WorkpoolError::SlashEvidenceRejected);
+        }
+        let (job_id, shard_idx) = (offer.lease.job_id, offer.lease.shard_idx);
+        let reason = match open_drglink_witness_payload(&stated, &offer.envelope, &witness_y) {
+            Err(_) => SlashReason::SealedPayloadDoesNotOpen { job_id, shard_idx },
+            Ok((payload, _)) if !proof_holds(&offer.bound_stmt, &payload) => {
+                SlashReason::InvalidProofSold { job_id, shard_idx }
+            }
+            Ok(_) => return Err(WorkpoolError::SlashEvidenceRejected),
+        };
         let slashed_amount = entry.bond.min(penalty);
         entry.bond -= slashed_amount;
         entry.slashed = true;
-        self.slash_log.push(SlashEvent {
-            worker_id,
-            slashed_amount,
-            remaining_bond: entry.bond,
-            reason,
-        });
-        Ok(slashed_amount)
+        let event =
+            SlashEvent { worker_id: offer.worker_id, slashed_amount, remaining_bond: entry.bond, reason };
+        self.slash_log.push(event);
+        Ok(event)
     }
 
     fn sealed_pair(&self) -> Result<([u8; 32], [u8; 32]), WorkpoolError> {
@@ -1131,6 +1158,50 @@ mod tests {
     }
 
     #[test]
+    fn a_worker_is_slashed_only_on_its_own_bad_offer() {
+        let params = PqAdaptorParams::new(SecurityTier::Everyday80);
+        let mut rng = XofRng::from_seed([0x13; 32]);
+        let mut book = WorkLeaseBook::new(7, params).unwrap();
+        let workers: Vec<_> = (0..2u8).map(|i| spawn_worker(&mut book, op_tag(i), 1_000, 1, &mut rng)).collect();
+        book.seal_epoch([0x44; 32]).unwrap();
+        let lease = book.assign_shard([0x55; 32], 3, 4, 100, 10, 10).unwrap();
+        let (_, _, sk) = workers.iter().find(|w| w.0 == lease.primary_worker).unwrap();
+        let mut seal = |payload: &[u8]| {
+            AtomicProofExchange::worker_seal_proof_offer_with_rng(
+                &book, &lease, sk, 101, [0x66; 32], *b"ZOLCERT1", payload, 5, &mut rng,
+            )
+            .unwrap()
+        };
+        let (good, good_y) = seal(b"proof");
+        let (bad, bad_y) = seal(b"noise");
+        // The worker signs an envelope that does not open under its statement's witness.
+        let mut closed = bad.clone();
+        closed.envelope.ciphertext_with_salt[35] ^= 1;
+        closed.envelope_digest = compute_envelope_digest(&closed.envelope);
+        let unsigned = closed.clone();
+        closed.worker_attestation = sign(sk, &closed.offer_digest()).unwrap();
+
+        let holds = |stmt: &[u8; 32], payload: &[u8]| *stmt == good.bound_stmt && payload == b"proof";
+        for (offer, witness) in [(&good, &good_y), (&bad, &good_y), (&unsigned, &bad_y)] {
+            assert_eq!(
+                book.clone().slash_for_bad_offer(offer, witness, 400, holds),
+                Err(WorkpoolError::SlashEvidenceRejected)
+            );
+        }
+        let (job_id, shard_idx) = (lease.job_id, lease.shard_idx);
+        assert_eq!(
+            book.clone().slash_for_bad_offer(&closed, &bad_y, 400, holds).unwrap().reason,
+            SlashReason::SealedPayloadDoesNotOpen { job_id, shard_idx }
+        );
+        let event = book.slash_for_bad_offer(&bad, &bad_y, 400, holds).unwrap();
+        assert_eq!(event.reason, SlashReason::InvalidProofSold { job_id, shard_idx });
+        assert_eq!((event.slashed_amount, event.remaining_bond), (400, 600));
+        assert_eq!(book.slash_log(), [event]);
+        assert_eq!(book.active_worker_count(), 1);
+        assert_eq!(book.slash_for_bad_offer(&bad, &bad_y, 400, holds), Err(WorkpoolError::WorkerSlashed));
+    }
+
+    #[test]
     fn leases_are_exclusive_pass_to_the_backup_and_close_registration() {
         let params = PqAdaptorParams::new(SecurityTier::Everyday80);
         let mut rng = XofRng::from_seed([0x11; 32]);
@@ -1169,7 +1240,7 @@ mod tests {
             Err(WorkpoolError::EpochNotSealed)
         );
 
-        // Seal epoch with post-cutoff beacon seed; post-seed pubkey grinding MUST reject!
+        // Seal epoch with post-cutoff beacon seed; post-seed pubkey grinding MUST reject.
         let epoch_seed = [0x42; 32];
         let _roster_root = book.seal_epoch(epoch_seed).expect("seal epoch");
         let (grinder_pk, grinder_sk) = PqSecretKey::keygen_with_rng(params, &mut rng).unwrap();
@@ -1196,7 +1267,7 @@ mod tests {
         for (s_idx, lease) in leases.iter().enumerate() {
             assert_eq!(lease.shard_idx, s_idx as u32);
             assert_ne!(lease.primary_worker, lease.backup_worker);
-            // Distinct operators preferred for hedged fault isolation!
+            // Distinct operators preferred for hedged fault isolation.
             assert_ne!(
                 book.worker(&lease.primary_worker).unwrap().operator_id,
                 book.worker(&lease.backup_worker).unwrap().operator_id
@@ -1207,7 +1278,7 @@ mod tests {
                 lease.authorized_role_at(lease.primary_worker, 999),
                 Err(WorkpoolError::LeaseNotActiveAtTime)
             );
-            // Exclusive primary window [1000, 1030): exactly 1 active honest worker (zero stampede!).
+            // Exclusive primary window [1000, 1030): exactly 1 active honest worker (zero stampede.).
             for t in [1_000u64, 1_015, 1_029] {
                 assert_eq!(lease.active_honest_workers_at(t), vec![lease.primary_worker]);
                 assert_eq!(
@@ -1219,7 +1290,7 @@ mod tests {
                     Err(WorkpoolError::BackupLeasePremature)
                 );
             }
-            // At t_0 + ttl_primary = 1030: hedged backup promoted automatically!
+            // At t_0 + ttl_primary = 1030: hedged backup promoted automatically.
             assert_eq!(lease.active_honest_workers_at(1_030), vec![lease.backup_worker]);
             assert_eq!(
                 lease.authorized_role_at(lease.backup_worker, 1_030),
@@ -1229,14 +1300,14 @@ mod tests {
                 lease.authorized_role_at(lease.backup_worker, 1_069),
                 Ok(LeaseRole::HedgedBackup)
             );
-            // At expiry 1070: rejected!
+            // At expiry 1070: rejected.
             assert_eq!(
                 lease.authorized_role_at(lease.backup_worker, 1_070),
                 Err(WorkpoolError::LeaseExpired)
             );
         }
 
-        // Non-frontrunnable public settlement binding: searcher key produces a different public IO digest!
+        // Non-frontrunnable public settlement binding: searcher key produces a different public IO digest.
         let job_stmt = [0x55; 32];
         let primary_pk = &book.worker(&leases[0].primary_worker).unwrap().pk;
         let backup_pk = &book.worker(&leases[0].backup_worker).unwrap().pk;
@@ -1247,7 +1318,7 @@ mod tests {
 
     #[test]
     fn a_sale_pays_the_worker_and_opens_the_proof_or_neither() {
-        // Production OS `/dev/urandom` CSPRNG path at `SecurityTier::Standard128`!
+        // Production OS `/dev/urandom` CSPRNG path at `SecurityTier::Standard128`.
         let params = PqAdaptorParams::default();
         let mut book = WorkLeaseBook::new(12, params).expect("new book");
         let (buyer_pk, buyer_sk) = PqSecretKey::keygen_default().expect("buyer OS keygen");
@@ -1306,12 +1377,12 @@ mod tests {
         };
         assert!(!verify(&buyer_pk, &locked.payment_msg, &premature));
 
-        // Worker adapts with `witness_y` (`0` aborts!) -> valid payment signature.
+        // Worker adapts with `witness_y` (`0` aborts.) -> valid payment signature.
         let claimed = AtomicProofExchange::worker_adapt_to_claim_payment(&offer, &locked, &witness_y)
             .expect("worker adapt");
         assert!(verify(&buyer_pk, &claimed.payment_msg, &claimed.sig));
 
-        // Buyer atomically extracts `y` and opens the `DRGLINK/BUS/v1` `.zolean` certificate!
+        // Buyer atomically extracts `y` and opens the `DRGLINK/BUS/v1` `.zolean` certificate.
         let opened = AtomicProofExchange::buyer_extract_and_open_proof(&offer, &locked, &claimed)
             .expect("buyer extract & open");
         assert_eq!(opened.payload, zolean_cert);
@@ -1387,7 +1458,7 @@ mod tests {
             ),
             Err(WorkpoolError::RecipientBindingMismatch)
         );
-        // (f) Worker adapting with a different valid-norm witness -> SignatureInvalid!
+        // (f) Worker adapting with a different valid-norm witness -> SignatureInvalid.
         let (_other_y_stmt, other_wit) = ShortWitness::sample_random(params).unwrap();
         assert_eq!(
             AtomicProofExchange::worker_adapt_to_claim_payment(&offer, &locked, &other_wit),
@@ -1395,14 +1466,14 @@ mod tests {
         );
 
         // 3. Malicious Buyer Faults:
-        // (a) Untightened / inflated pre-signature boundary -> Worker refuses BEFORE revealing `y`!
+        // (a) Untightened / inflated pre-signature boundary -> Worker refuses BEFORE revealing `y`.
         let mut bad_locked = locked.clone();
         bad_locked.presig.z_tilde[0].0[0] = fp_from_signed(params.gamma_pre() + 1);
         assert_eq!(
             AtomicProofExchange::worker_adapt_to_claim_payment(&offer, &bad_locked, &witness_y),
             Err(WorkpoolError::Adaptor(AdaptorError::PreSignatureInvalid))
         );
-        // (b) Payment message mismatch -> SettlementMismatch!
+        // (b) Payment message mismatch -> SettlementMismatch.
         let mut bad_msg_locked = locked.clone();
         bad_msg_locked.payment_msg[0] ^= 1;
         assert_eq!(

@@ -220,6 +220,8 @@ pub enum CceMediatorError {
     Simplex(SimplexError),
     LpCert(CertError),
     FarkasRejected,
+    /// The dual certificate, scaled to integers, does not fit `i128`.
+    FarkasOutOfRange,
     WeightsOverflowU64,
     NotAllCommitted,
     InvalidCommitment { player: usize },
@@ -382,10 +384,12 @@ pub fn synthesize_cce_cert<G: PayoffGame>(
         .check(&lp_exact, &GapBound::Absolute(q(0)))
         .map_err(CceMediatorError::LpCert)?;
     let cutoff = verified_lp.dual - q_frac(1, 1000);
-    let farkas_lock = lp_cert_exact
-        .farkas_rows(&lp_exact, &cutoff)
-        .filter(|(rows, mults)| check_farkas_unsat(rows, mults))
-        .map(|(rows, multipliers)| FarkasDualLock { level: cutoff, rows, multipliers });
+    let (rows, multipliers) =
+        lp_cert_exact.farkas_rows(&lp_exact, &cutoff).ok_or(CceMediatorError::FarkasOutOfRange)?;
+    if !check_farkas_unsat(&rows, &multipliers) {
+        return Err(CceMediatorError::FarkasRejected);
+    }
+    let farkas_lock = Some(FarkasDualLock { level: cutoff, rows, multipliers });
 
     let (weights, log_scale) = if dyadic_kmax > 0 {
         if let Some((k, ws)) = (0..=dyadic_kmax.min(62)).find_map(|k| {
@@ -850,6 +854,21 @@ mod tests {
     }
 
     #[test]
+    fn a_certificate_too_large_for_the_farkas_lock_is_an_error() {
+        // Nearly zero-sum, so the equilibrium is mixed: the exact duals' common denominator is then a
+        // determinant of 24-bit payoffs, past i128.
+        let mut rng = XofRng::from_seed([1; 32]);
+        let mut table = || (0..64).map(|_| (rng.next_u64() >> 40) as i64).collect::<Vec<_>>();
+        let (row, noise) = (table(), table());
+        let column = row.iter().zip(&noise).map(|(r, n)| n / 2 - r).collect();
+        let g = FiniteGame::new(vec![8, 8], vec![row, column]).unwrap();
+        assert_eq!(
+            synthesize_cce_cert(&g, &g.all_profiles(), &q(0), 10, 10_000).err(),
+            Some(CceMediatorError::FarkasOutOfRange)
+        );
+    }
+
+    #[test]
     fn dark_cce_role_rejects_mismatched_commits() {
         reject_inconsistent_inputs(false);
     }
@@ -968,7 +987,7 @@ mod tests {
 
         // Zero-leakage check: for EVERY custodian `p` and EVERY candidate profile `s'` in the support,
         // there exist third pad shares `pad_i.0[(p+2)%3]` that yield the EXACT same opened ciphertexts
-        // `cts` while keeping custodian `p`'s two observed shares `(own, next)` completely unchanged!
+        // `cts` while keeping custodian `p`'s two observed shares `(own, next)` completely unchanged.
         for party in 0..3 {
             let hidden = (party + 2) % 3;
             for (alt_prof, &wt) in cert.support.iter().zip(&cert.weights) {
@@ -1015,7 +1034,7 @@ mod tests {
         assert!(honest_opens >= 4);
 
         // 1. Active 1-bit tamper in an oblivious CDF / selection AND gate:
-        //    Checked MUST abort with `Error::Deviation` BEFORE the final ciphertext reveal!
+        //    Checked MUST abort with `Error::Deviation` BEFORE the final ciphertext reveal.
         let gate_dev = Some(Deviation::And { index: 3, party: 1, delta: 1 });
         let (checked_res, checked_opens) = run(gate_dev, Skip::None);
         assert_eq!(checked_res, Err(Error::Deviation));
@@ -1028,7 +1047,7 @@ mod tests {
         assert!(unchecked_res.is_ok());
 
         // 2. Active tamper in the final ciphertext opening (`Deviation::Open` from party 1 to party 0):
-        //    Caught by `compare_views` (`Error::Deviation`), whereas dropping `Skip::Views` delivers a forged action!
+        //    Caught by `compare_views` (`Error::Deviation`), whereas dropping `Skip::Views` delivers a forged action.
         let open_dev = Some(Deviation::Open { index: honest_opens - 1, party: 1, delta: 1 });
         assert_eq!(run(open_dev, Skip::None).0, Err(Error::Deviation));
         let (unviewed_cts, _) = run(open_dev, Skip::Views);

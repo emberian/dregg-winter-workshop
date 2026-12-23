@@ -291,6 +291,11 @@ impl ConsumedDischarges {
         self.keys.contains(&key)
     }
 
+    /// The consumed keys in ascending order, for a consumer to write down and collect again.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (PrincipalId, u64)> + '_ {
+        self.keys.iter().copied()
+    }
+
     /// `AuthmeshPolicyGate.stepTransition`: when `gate` admits `ctx` on `target` and none of the
     /// discharges the call uses was consumed, consume them and say yes. Otherwise nothing
     /// changes. A second admission of the same context is refused when it carried a discharge
@@ -302,6 +307,12 @@ impl ConsumedDischarges {
         }
         self.keys.extend(used);
         true
+    }
+}
+
+impl FromIterator<(PrincipalId, u64)> for ConsumedDischarges {
+    fn from_iter<I: IntoIterator<Item = (PrincipalId, u64)>>(keys: I) -> Self {
+        Self { keys: keys.into_iter().collect() }
     }
 }
 

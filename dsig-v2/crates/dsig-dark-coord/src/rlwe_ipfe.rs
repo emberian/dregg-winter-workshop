@@ -1080,7 +1080,7 @@ mod tests {
         let x = vec![42, -17, 63, -64, 11, 0, -5, 29];
         let ct = encrypt(&mpk, &x).expect("encrypt");
 
-        // Protect coordinate 0 (`e_0`) from ever being reconstructed via linear combinations!
+        // Protect coordinate 0 (`e_0`) from ever being reconstructed via linear combinations.
         let mut e0 = vec![0i64; 8];
         e0[0] = 1;
         let scope = IpfePolicyScope::new(b"guarded-tenant", 3).with_forbidden_direction(e0.clone());
@@ -1092,7 +1092,7 @@ mod tests {
         );
 
         // Two-step linear-combination attack: query `w_a = e_0 + e_1` (allowed: rank 1, `e_0` not
-        // yet in span), then try `w_b = e_1` (which would put `e_0 = w_a - w_b` in span!).
+        // yet in span), then try `w_b = e_1` (which would put `e_0 = w_a - w_b` in span.).
         let mut w_a = vec![0i64; 8];
         w_a[0] = 1;
         w_a[1] = 1;
@@ -1106,7 +1106,7 @@ mod tests {
             Err(IpfeError::ProtectedSubspaceLeakage)
         );
 
-        // Re-issuing a linearly dependent vector `2 * w_a` inside `span(W)` does NOT consume rank!
+        // Re-issuing a linearly dependent vector `2 * w_a` inside `span(W)` does NOT consume rank.
         let w_dep: Vec<i64> = w_a.iter().map(|v| 2 * v).collect();
         let sk_dep = derive_functional_key(&msk, &w_dep, &scope).expect("dependent query");
         assert_eq!(eval_inner_product(&ct, &sk_dep).expect("eval"), 2 * (42 - 17));
@@ -1120,7 +1120,7 @@ mod tests {
         derive_functional_key(&msk, &w_c, &scope).expect("rank 2");
         derive_functional_key(&msk, &w_d, &scope).expect("rank 3");
 
-        // 4th independent direction MUST fail with SubspaceRankExceeded!
+        // 4th independent direction MUST fail with SubspaceRankExceeded.
         let mut w_e = vec![0i64; 8];
         w_e[4] = 1;
         assert_eq!(

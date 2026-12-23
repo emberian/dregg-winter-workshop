@@ -1,5 +1,5 @@
-//! 100% Post-Quantum, Dealer-Free `(t, N)` Condition & Theorem-Gated Release (`SecGatedRelease`)
-//! over Fixed-Degree Module-LWE (`Ring71 = Z_{p61}[X] / Phi_71(X)`).
+//! Release of a decryption key by a `(t, N)` committee once a condition holds (`SecGatedRelease`), from
+//! Module-LWE over `Ring71 = Z_{p61}[X] / Phi_71(X)`, with no dealer.
 //!
 //! A released condition key is public and opens every payload under its condition for everyone. To
 //! release an escrow to one claimant use [`crate::gate_slot`].
@@ -97,6 +97,7 @@ use crate::pq_adaptor_sig::{
     PqAdaptorParams, PqPublicKey, PqSecretKey, PqSignature, sign_with_rng as pq_sign_with_rng,
     verify as pq_verify,
 };
+use crate::siv::Siv;
 use crate::pq_vdf::{PqVdfCheckpointProof, verify_parallel_with_limit};
 
 /// Custom deterministic verifier hook consulted by honest seats before releasing partial shares.
@@ -122,7 +123,8 @@ pub const QUARTER_MODULUS: u64 = P / 4;
 /// (`||a * b||_inf <= 2 * ||a||_1 * ||b||_inf <= 140 * ||a||_inf * ||b||_inf`).
 const RING71_INF_EXPANSION: u128 = (2 * DEG71) as u128;
 
-/// Concrete Module-LWE security and `< 2^-128`-collision-resistant selector profile.
+/// Module-LWE security and the selector of a condition: a set of columns. There are about `2^135` sets,
+/// so two conditions with one set, where a release for either opens both, take about `2^67` hashes to find.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SecGatedProfile {
     /// Rank `k = 43` over `Ring71` (`3010` integer secret dimensions, `beta = 500`, `132.5b`
@@ -156,7 +158,7 @@ impl SecGatedProfile {
     }
 
     /// Number of columns `m_s = 256` in each seat's Module-LWE secret and abort key
-    /// (`binom(256, 32) > 2^135.4 > 2^128` distinct condition supports).
+    /// (`binom(256, 32) > 2^135.4` supports; a collision takes about `2^67` hashes).
     pub const fn selector_columns(self) -> usize {
         256
     }
@@ -1355,7 +1357,7 @@ impl SecGatedParams {
         Self::setup(profile, policy, seed)
     }
 
-    /// Deterministically map a 32-byte `gate_id` to a `< 2^-128`-collision-resistant sorted
+    /// Deterministically map a 32-byte `gate_id` to a sorted
     /// `w_phi`-element subset of `0..m_s` (`binom(256, 32) > 2^135.4`) via unbiased domain-separated
     /// Fisher–Yates sampling.
     pub fn cover_free_support(&self, gate_id: &[u8; 32]) -> Vec<usize> {
@@ -1835,8 +1837,8 @@ fn encrypt_offline_with_rng(
     zeroize_rings(&mut encoded_key);
 
     let header_digest = hash_ciphertext_header(&gate_id, &u_matrix, &v_carriers);
-    let siv_tag = compute_siv_tag(&sym_key, &header_digest, payload);
-    let encrypted_payload = xor_keystream(&sym_key, &header_digest, &siv_tag, payload);
+    let siv_tag = PAYLOAD_SIV.tag(&sym_key, &header_digest, payload);
+    let encrypted_payload = PAYLOAD_SIV.xor(&sym_key, &header_digest, &siv_tag, payload);
     zeroize_bytes(&mut sym_key);
 
     GatedCiphertext {
@@ -2054,8 +2056,8 @@ pub fn decrypt_with_condition_key(
 
     let mut sym_key = decode_key_256(&noisy_carriers);
     let header_digest = hash_ciphertext_header(&ct.gate_id, &ct.u_matrix, &ct.v_carriers);
-    let mut plaintext = xor_keystream(&sym_key, &header_digest, &ct.siv_tag, &ct.encrypted_payload);
-    let expected_tag = compute_siv_tag(&sym_key, &header_digest, &plaintext);
+    let mut plaintext = PAYLOAD_SIV.xor(&sym_key, &header_digest, &ct.siv_tag, &ct.encrypted_payload);
+    let expected_tag = PAYLOAD_SIV.tag(&sym_key, &header_digest, &plaintext);
     zeroize_bytes(&mut sym_key);
     // Constant-time tag comparison.
     let mut diff = 0u8;
@@ -2082,9 +2084,7 @@ pub fn decrypt_batch_with_condition_key(
         .collect()
 }
 
-// ===============================================================================================
 // Dealer-Free DKG Core
-// ===============================================================================================
 
 /// What the dealer-free DKG reads from the parameters: secrets are `k x cols` (`cols = m_s`).
 struct DkgFrame<'a> {
@@ -2706,9 +2706,7 @@ fn check_active_seats(sharing: &SecSharingMatrix, active_seats: &[usize]) -> Res
     Ok(())
 }
 
-// ===============================================================================================
 // Internal Algebraic, Sampling & Integer Lattice Helpers
-// ===============================================================================================
 
 /// Centered distinct non-zero evaluation points `{1, -1, 2, -2, 3, -3, ...}` reducing Vandermonde
 /// share powers `|x_j|^{t-1}` by up to `2^{t-1}`.
@@ -3474,34 +3472,9 @@ fn hash_ciphertext_header(
     h.digest32()
 }
 
-pub(crate) fn xor_keystream(
-    sym_key: &[u8; 32],
-    header_digest: &[u8; 32],
-    siv_tag: &[u8; 32],
-    data: &[u8],
-) -> Vec<u8> {
-    let mut xof = TurboShake256::new(TURBOSHAKE_DOMAIN);
-    xof.absorb(b"DRG/SEC-GATE/SIV-STREAM/v2");
-    xof.absorb(sym_key);
-    xof.absorb(header_digest);
-    xof.absorb(siv_tag);
-    let mut out = vec![0u8; data.len()];
-    xof.squeeze(&mut out);
-    for (o, &b) in out.iter_mut().zip(data.iter()) {
-        *o ^= b;
-    }
-    out
-}
-
-pub(crate) fn compute_siv_tag(sym_key: &[u8; 32], header_digest: &[u8; 32], plaintext: &[u8]) -> [u8; 32] {
-    let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
-    h.absorb(b"DRG/SEC-GATE/SIV-TAG/v1");
-    h.absorb(sym_key);
-    h.absorb(header_digest);
-    h.absorb_u64(plaintext.len() as u64);
-    h.absorb(plaintext);
-    h.digest32()
-}
+/// The payload encryption of this module and of [`crate::gate_slot`].
+pub(crate) const PAYLOAD_SIV: Siv =
+    Siv { tag: b"DRG/SEC-GATE/SIV-TAG/v1", stream: b"DRG/SEC-GATE/SIV-STREAM/v2" };
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -3607,7 +3580,7 @@ pub(crate) mod tests {
         .expect("Standard128 (2, 3) params");
         let (mpk, shares) = run_dealer_free_dkg_os(&params).expect("Standard128 DKG");
 
-        // Gate on an unbiasable sequential TurboSHAKE12 VDF epoch!
+        // Gate on an unbiasable sequential TurboSHAKE12 VDF epoch.
         let beacon_scope = [0x33u8; 32];
         let epoch = 64u64;
         let cond = GateCondition::TemporalEpoch {
@@ -3615,7 +3588,7 @@ pub(crate) mod tests {
             epoch,
         };
 
-        // `M = 12` independent senders seal distinct payloads offline BEFORE the VDF finishes!
+        // `M = 12` independent senders seal distinct payloads offline BEFORE the VDF finishes.
         let payloads: Vec<Vec<u8>> = (0..12usize)
             .map(|m| format!("offline sealed scientific pre-registration #{m}").into_bytes())
             .collect();
@@ -3634,12 +3607,12 @@ pub(crate) mod tests {
         .expect("vdf proof");
         let witness = GatePredicateWitness::TemporalVdfProof { vdf_proof };
 
-        // Quorum executes ONE `O(1)` 1-round release (2 partial shares total, independent of M=12!).
+        // Quorum executes ONE `O(1)` 1-round release (2 partial shares total, independent of M=12.).
         let p0 = extract_partial_gated_os(&params, &shares[0], &cond, &witness).unwrap();
         let p2 = extract_partial_gated_os(&params, &shares[2], &cond, &witness).unwrap();
         let sk_id = aggregate_condition_key(&params, &mpk, &cond, &[p2, p0]).unwrap();
 
-        // Single `sk_id` unlocks all `M = 12` ciphertexts locally!
+        // Single `sk_id` unlocks all `M = 12` ciphertexts locally.
         let unlocked = decrypt_batch_with_condition_key(&params, &sk_id, &ciphertexts).unwrap();
         assert_eq!(unlocked, payloads);
     }
@@ -3664,7 +3637,7 @@ pub(crate) mod tests {
             required_notary_anchor: [0x99; 32],
         };
 
-        // empty `[]` and bogus `[0x00]` transcripts MUST be rejected!
+        // empty `[]` and bogus `[0x00]` transcripts MUST be rejected.
         let bogus_zero_witness = GatePredicateWitness::TheoremCertificate {
             proof_transcript: vec![0x00],
             kernel_attestation: None,
@@ -3708,7 +3681,7 @@ pub(crate) mod tests {
         let sk_a = aggregate_condition_key(&params, &mpk, &cond_a, &partials_a).unwrap();
 
         // Direct decryption with `sk_A` fails, and even forging the `gate_id` tag onto `sk_A`'s
-        // lattice vector fails key-committing AEAD recovery on `ct_B`!
+        // lattice vector fails key-committing AEAD recovery on `ct_B`.
         assert_eq!(
             decrypt_with_condition_key(&params, &sk_a, &ct_b),
             Err(GateReleaseError::DecryptionFailed)
@@ -3839,7 +3812,7 @@ pub(crate) mod tests {
             [0x42u8; 32],
         )
         .expect("expander ramp setup");
-        // no unauthorized coalition of size `<= privacy_threshold` can certify reconstruction!
+        // no unauthorized coalition of size `<= privacy_threshold` can certify reconstruction.
         assert_eq!(
             params.sharing.reconstruction_weights(&[0, 1, 2]),
             Err(GateReleaseError::InsufficientOrInvalidQuorum)

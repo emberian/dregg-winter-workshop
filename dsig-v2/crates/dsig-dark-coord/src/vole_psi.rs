@@ -3,7 +3,7 @@
 //!
 //! * **Base OT** ([`AesopMlKemBaseOt`]): 1-of-2 and 1-of-4 OT from FIPS 203 ML-KEM and the key-space
 //!   operation of [`dsig_realcrypto::mlkem::offset_encapsulation_key`], after `AESOP` (ePrint
-//!   2026/3223, Fig. 6). Its ideal cipher is a 6-round Feistel network over TurboSHAKE256.
+//!   2026/3223, Fig. 6), with the paper's ideal cipher, Rijndael with 256-bit blocks and keys.
 //! * **Subfield VOLE** ([`run_silent_subfield_vole`]): `w = v + u Delta` with `u` over `GF(2^64)` and
 //!   `Delta` over `BinExt`: SoftSpoken COTs, one punctured tree a noise block, and an
 //!   expand-convolute code ([`LPN_BLOCKS`] for the noise weight).
@@ -27,13 +27,12 @@ use dsig_field::rng::XofRng;
 use dsig_realcrypto::mlkem::{self, SHARED_SECRET_BYTES};
 use dsig_realcrypto::{mlkem768, mlkem1024};
 
-use crate::Error;
+use crate::{Error, rijndael256};
 
 const DOMAIN_CUCKOO: u8 = 0x2B;
 const DOMAIN_OT_KEY: u8 = 0x21;
 const DOMAIN_OT_OFFSET: u8 = 0x22;
 const DOMAIN_OT_PAD: u8 = 0x23;
-const DOMAIN_FEISTEL: u8 = 0x24;
 const DOMAIN_GGM: u8 = 0x25;
 const DOMAIN_VOLE_CHK: u8 = 0x26;
 const DOMAIN_OKVS_ROW: u8 = 0x27;
@@ -108,48 +107,6 @@ fn hash48(domain: u8, parts: &[&[u8]]) -> [u8; 48] {
 
 fn xor32(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
     core::array::from_fn(|i| a[i] ^ b[i])
-}
-
-/// 6-round balanced Luby–Rackoff Feistel PRP over `{0, 1}^256` (`TurboSHAKE256` round function),
-/// providing an exact invertible ideal-cipher instantiation for `AESOP` Fig. 6 straight-line OT.
-fn feistel_round_f(key: &[u8; 32], round: u8, half: &[u8; 16]) -> [u8; 16] {
-    let mut input = [0u8; 49];
-    input[..32].copy_from_slice(key);
-    input[32] = round;
-    input[33..49].copy_from_slice(half);
-    let mut out = [0u8; 16];
-    turboshake256(&input, DOMAIN_FEISTEL, &mut out);
-    out
-}
-
-fn feistel256_enc(key: &[u8; 32], block: &[u8; 32]) -> [u8; 32] {
-    let mut l: [u8; 16] = block[..16].try_into().expect("16");
-    let mut r: [u8; 16] = block[16..32].try_into().expect("16");
-    for round in 0..6u8 {
-        let f = feistel_round_f(key, round, &r);
-        let next_r: [u8; 16] = core::array::from_fn(|i| l[i] ^ f[i]);
-        l = r;
-        r = next_r;
-    }
-    let mut out = [0u8; 32];
-    out[..16].copy_from_slice(&l);
-    out[16..32].copy_from_slice(&r);
-    out
-}
-
-fn feistel256_dec(key: &[u8; 32], block: &[u8; 32]) -> [u8; 32] {
-    let mut l: [u8; 16] = block[..16].try_into().expect("16");
-    let mut r: [u8; 16] = block[16..32].try_into().expect("16");
-    for round in (0..6u8).rev() {
-        let f = feistel_round_f(key, round, &l);
-        let prev_l: [u8; 16] = core::array::from_fn(|i| r[i] ^ f[i]);
-        r = l;
-        l = prev_l;
-    }
-    let mut out = [0u8; 32];
-    out[..16].copy_from_slice(&l);
-    out[16..32].copy_from_slice(&r);
-    out
 }
 
 /// Convert a 128-bit `[u64; 2]` into a `BinExt` element `d0 + d1 * Y` (`|S| = 2^128`).
@@ -263,7 +220,7 @@ fn kem_encapsulate(
     }
 }
 
-fn ot_feistel_key(sid: &[u8; 32], idx: usize, branch: u8, r_i: &[u8]) -> [u8; 32] {
+fn ot_cipher_key(sid: &[u8; 32], idx: usize, branch: u8, r_i: &[u8]) -> [u8; 32] {
     hash32(
         DOMAIN_OT_KEY,
         &[b"AESOP/OT/EKEY/v1", sid, &(idx as u64).to_le_bytes(), &[branch], r_i],
@@ -358,8 +315,8 @@ impl AesopMlKemBaseOt {
             let c_hat = fill_bytes32(rng);
             let off_seed = ot_offset_seed(&sid, i, choice, rho, &c_hat);
             let r_ek = kem_offset_ek(level, ek, &off_seed, true)?;
-            let ekey = ot_feistel_key(&sid, i, choice, &r_ek);
-            let z = feistel256_enc(&ekey, &c_hat);
+            let ekey = ot_cipher_key(&sid, i, choice, &r_ek);
+            let z = rijndael256::encrypt(&ekey, &c_hat);
             keys.push(dk);
             slots.push(BaseOtReceiverSlot { r_ek, z });
         }
@@ -408,8 +365,8 @@ impl AesopMlKemBaseOt {
             let rho = &slot.r_ek[slot.r_ek.len() - 32..];
             let mut branch_cts = Vec::with_capacity(arity);
             for (a, payload) in branch_msgs.iter().enumerate() {
-                let ekey = ot_feistel_key(&sid, i, a as u8, &slot.r_ek);
-                let c_hat = feistel256_dec(&ekey, &slot.z);
+                let ekey = ot_cipher_key(&sid, i, a as u8, &slot.r_ek);
+                let c_hat = rijndael256::decrypt(&ekey, &slot.z);
                 let off_seed = ot_offset_seed(&sid, i, a as u8, rho, &c_hat);
                 let ek_a = kem_offset_ek(msg.level, &slot.r_ek, &off_seed, false)?;
                 let (ct, ss) = kem_encapsulate(msg.level, &ek_a, rng)?;
@@ -555,7 +512,7 @@ fn run_active_softspoken_cot(
         ]);
     }
 
-    // 3. Execute 1-RTT FIPS 203 ML-KEM 64 x (1-of-4) Base-OT!
+    // 3. Execute 1-RTT FIPS 203 ML-KEM 64 x (1-of-4) Base-OT.
     let (ot_state, ot_r1) =
         AesopMlKemBaseOt::receiver_round1_with_rng(sid, level, 4, &choices, sender_rng)?;
     let ot_r2 = AesopMlKemBaseOt::sender_round2_with_rng(sid, &ot_r1, &ot_messages, receiver_rng)?;
@@ -864,7 +821,7 @@ pub fn run_silent_subfield_vole(
             .fold(BinExt::ZERO, |acc, &x| acc + x);
 
         // Receiver picks secret index `alpha_r in 0..block_len` and receives the `depth` sibling
-        // level-XOR seeds via Beaver-derandomized 1-of-2 OTs backed by the verified COTs!
+        // level-XOR seeds via Beaver-derandomized 1-of-2 OTs backed by the verified COTs.
         let alpha_r = (receiver_rng.next_u64() as usize) % block_len;
         let mut recv_level_xors = Vec::with_capacity(depth);
         for lvl in 0..depth {
@@ -901,7 +858,7 @@ pub fn run_silent_subfield_vole(
             let c0: [u8; 16] = core::array::from_fn(|k| xor_even[k] ^ pad0[k]);
             let c1: [u8; 16] = core::array::from_fn(|k| xor_odd[k] ^ pad1[k]);
 
-            // Receiver unmasks ONLY `want_parity` using `cot_w`!
+            // Receiver unmasks ONLY `want_parity` using `cot_w`.
             let rpad = hash32(
                 DOMAIN_OT_PAD,
                 &[
@@ -947,7 +904,7 @@ pub fn run_silent_subfield_vole(
             known = next;
         }
 
-        // Sender sends 1 correction `corr_sp = sum_leaves ^ v_e`; Receiver fills punctured leaf!
+        // Sender sends 1 correction `corr_sp = sum_leaves ^ v_e`; Receiver fills punctured leaf.
         let corr_sp = sum_leaves + v_e;
         let base = blk * block_len;
         let mut sum_known = BinExt::ZERO;
@@ -1071,7 +1028,7 @@ pub struct RbOkvs;
 
 impl RbOkvs {
     /// Encode `pairs = &[(key, [v0, v1])]` into a table of `params.table_len` `[GF2_64; 2]` entries,
-    /// sampling all free variables uniformly from `rng` (doubly oblivious!).
+    /// sampling all free variables uniformly from `rng` (doubly oblivious.).
     pub fn encode_gf64x2(
         params: RbOkvsParams,
         seed: &[u8; 32],
@@ -1249,7 +1206,7 @@ pub struct VolePsiSenderInit {
 }
 
 /// Receiver Round-2 message: **commits** masked OKVS table `D = P ^ u` via `com_p` and contributes
-/// Receiver's coin-toss share `w_2` *before* Sender reveals `s_H`!
+/// Receiver's coin-toss share `w_2` *before* Sender reveals `s_H`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VolePsiReceiverCommit {
     pub okvs_seed: [u8; 32],
@@ -1724,7 +1681,7 @@ impl AuthBoolEngine {
         // half-gate consistency check (`s0 ^ s1 = (a & b ^ r) * (Delta0 ^ Delta1)`).
         let phi0 = (if b.p0.bit { self.delta0 } else { BinExt::ZERO }) + b.p0.key + b.p0.mac;
         let phi1 = (if b.p1.bit { self.delta1 } else { BinExt::ZERO }) + b.p1.key + b.p1.mac;
-        // Note: `phi0 ^ phi1 = (b0 ^ b1) * (Delta0 ^ Delta1) = b * D`!
+        // Note: `phi0 ^ phi1 = (b0 ^ b1) * (Delta0 ^ Delta1) = b * D`.
         let h_pad = |tag: u8, k: &BinExt| -> BinExt {
             let h = hash48(DOMAIN_VOLE_CHK, &[b"AESOP/LAAND/v1", &[tag], &binext_to_bytes(k)]);
             BinExt(core::array::from_fn(|i| {
@@ -2205,7 +2162,7 @@ mod tests {
             .map(|i| format!("item-{i:03}").into_bytes())
             .collect();
 
-        // 1. Exact symmetric mutual discovery via OS CSPRNG default path!
+        // 1. Exact symmetric mutual discovery via OS CSPRNG default path.
         let (s_isect, r_isect) =
             VolePsi::run_mutual_discovery(MlKemLevel::MlKem768, &sender_items, &receiver_items)
                 .unwrap();
@@ -2227,7 +2184,7 @@ mod tests {
         let (r_state, r_commit) =
             VolePsi::receiver_commit_okvs(&init, vole_r, &receiver_items, &mut r_rng).unwrap();
 
-        // (a) Tampered OKVS table `D` after commitment -> rejected before `s_H` is revealed!
+        // (a) Tampered OKVS table `D` after commitment -> rejected before `s_H` is revealed.
         let mut tampered_okvs = r_commit.clone();
         tampered_okvs.d_table[0][0] += GF2_64(1);
         assert_eq!(
@@ -2243,7 +2200,7 @@ mod tests {
             Err(Error::Deviation)
         );
 
-        // (c) Honest eval succeeds, and Sender equivocating on `s_H` after seeing `P` is rejected!
+        // (c) Honest eval succeeds, and Sender equivocating on `s_H` after seeing `P` is rejected.
         let honest_eval =
             VolePsi::sender_reveal_and_eval(&mut s_state, &r_commit, &sender_items, &mut s_rng)
                 .unwrap();

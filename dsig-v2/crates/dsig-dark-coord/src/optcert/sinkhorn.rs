@@ -73,6 +73,8 @@ pub const MAX_POTENTIAL: i128 = 1 << 80;
 pub enum SinkhornError {
     /// A cost outside `[−MAX_COST, MAX_COST]`.
     CostOutOfRange { index: usize, cost: i64 },
+    /// More than [`MAX_N`] rows: a fixed-point row sum would not fit 64 bits.
+    TooManyRows { n: usize },
     /// `β` rounds to a multiplier `Λ` outside `[1, MAX_BIG]` (or is not finite and positive).
     BetaOutOfRange { beta: f64 },
     /// A fixed-point potential reached `MAX_POTENTIAL`, or an `f64` potential is not finite or
@@ -99,6 +101,10 @@ impl Schedule {
     }
 }
 
+/// Rows the engines take: row sums of `W`-bit terms fit `u64`, and a perturbation of `2^-FRAC / n²`
+/// is not zero.
+pub const MAX_N: usize = (1 << (64 - W)) - 1;
+
 /// `max |c_ij|`, after checking every cost lies in the engines' domain.
 pub fn cost_domain(a: &Assignment) -> Result<i64, SinkhornError> {
     match a.c.iter().position(|c| c.unsigned_abs() > MAX_COST as u64) {
@@ -113,10 +119,12 @@ pub fn cost_domain(a: &Assignment) -> Result<i64, SinkhornError> {
 pub fn scaled_costs(a: &Assignment, perturb: Option<u64>) -> Result<Vec<i64>, SinkhornError> {
     cost_domain(a)?;
     let n = a.n;
+    if n > MAX_N {
+        return Err(SinkhornError::TooManyRows { n });
+    }
     let mut c: Vec<i64> = a.c.iter().map(|&v| v << FRAC).collect();
     if let Some(seed) = perturb {
         let delta = (1i64 << FRAC) / (n * n).max(1) as i64;
-        assert!(delta >= 1, "perturbation needs n² ≤ 2^FRAC");
         let p = Assignment::generate(n, assignment::Family::Uniform { c_max: n as i64 - 1 }, seed ^ 0x7065_7274_7572_62);
         for (ci, pi) in c.iter_mut().zip(&p.c) {
             *ci += delta * pi;
@@ -255,8 +263,8 @@ pub struct LogFixed {
 
 impl LogFixed {
     /// `costs_fx` from [`scaled_costs`].
-    pub fn new(n: usize, costs_fx: &[i64]) -> Self {
-        assert!(n < 1 << (64 - W), "row sums must fit in 64 bits");
+    fn new(n: usize, costs_fx: &[i64]) -> Self {
+        assert!(n <= MAX_N, "costs come from scaled_costs, which bounds n");
         Self { n, c: costs_fx.to_vec(), ct: transpose(n, costs_fx), f: vec![0; n], g: vec![0; n], w: vec![0; n], tables: Tables::new() }
     }
 
@@ -470,6 +478,12 @@ mod tests {
 
     fn params(arith: Arith, iters: usize, perturb: Option<u64>) -> Params {
         Params { arith, iters, growth: 1.03, kappa: 4.0, perturb, guided: perturb.is_some() }
+    }
+
+    #[test]
+    fn an_instance_past_the_row_bound_is_an_error() {
+        let a = Assignment { n: MAX_N + 1, c: Vec::new() };
+        assert_eq!(scaled_costs(&a, None), Err(SinkhornError::TooManyRows { n: MAX_N + 1 }));
     }
 
     #[test]

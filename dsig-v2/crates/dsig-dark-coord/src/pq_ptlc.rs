@@ -1,9 +1,7 @@
-//! Unbounded-Hop (`H = infinity`) Constant-Norm Post-Quantum `Ring71` PTLCs & General
-//! `K`-Network Directed Conservation-Cycle Netting.
+//! Payment paths of any length over `Ring71` adaptor signatures, and netting of swap intents that form a
+//! cycle of networks.
 //!
-//! # Cryptographic Architecture
-//!
-//! 1. **Unbounded-Hop Constant-Norm Witness Decoupling (`ShortWitness::sample_for_key32_from_seed`):**
+//! 1. **A fresh witness a hop (`ShortWitness::sample_for_key32_from_seed`):**
 //!    - Naive additive lattice PTLCs (`y_k = y_{k+1} + r_k`) accumulate norm linearly in `H`, forcing
 //!      an arbitrary `H <= H_max` cap.
 //!    - Naive 2-valued sign-flip PTLCs (`y_k in {-B, +B}^m`) collapse modulo `p61` upon multiplying
@@ -170,9 +168,7 @@ impl Drop for PtlcOnionHopPayload {
     }
 }
 
-// =================================================================================================
 // 1. Symmetric Non-Execution Griefing Bond Escrow (`PtlcEscrowTerms`)
-// =================================================================================================
 
 /// A network's slot clock. A path's expiries are UTC seconds, one scale for every network on it; a
 /// hop's escrow program is given the slot this converts its expiry to.
@@ -207,7 +203,7 @@ pub struct PtlcHopContext {
     pub network_scope: String,
     /// Zero-based hop index along the path or ring.
     pub hop_idx: u32,
-    /// Absolute expiry deadline in UTC seconds (or normalized monotonic epoch).
+    /// Absolute expiry deadline in UTC seconds.
     pub expiry_ts_sec: u64,
 }
 
@@ -362,7 +358,7 @@ impl PtlcEscrowTerms {
     }
 
     /// Canonical payout breakdown on non-execution timeout (principal + fee refunded to upstream;
-    /// upstream's `sender_grief_bond` slashed to downstream LP to eliminate the free option!).
+    /// upstream's `sender_grief_bond` slashed to downstream LP to eliminate the free option.).
     pub fn timeout_grief_payouts(&self, now_ts_sec: u64) -> Result<PtlcEscrowPayouts, PtlcError> {
         self.validate()?;
         if now_ts_sec < self.expiry_ts_sec {
@@ -437,9 +433,7 @@ pub enum PtlcHopEscrowState {
     },
 }
 
-// =================================================================================================
 // 2. Zero-Hash `Ring71` + `FastBool` Hop-Consistency Proof (`PtlcHopLinkProof`)
-// =================================================================================================
 
 /// Segment rejection-sampling box metadata (`mask_max`, `cx_max`, `accept_max = mask_max - cx_max`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -536,7 +530,7 @@ impl PtlcHopLinkParams {
         let make_box = |start: usize, rings: usize, cx_max: i64| -> PtlcBoxSpec {
             let coeffs = (rings * DEG71) as i64;
             // `mask_max = 8 * coeffs * cx_max` yields per-segment accept prob ~ exp(-1/8) = 88.2%,
-            // so 5 segments accept simultaneously with prob > 53% (average < 2 trials!).
+            // so 5 segments accept simultaneously with prob > 53% (average < 2 trials.).
             let mask_max = 8i64.saturating_mul(coeffs).saturating_mul(cx_max);
             PtlcBoxSpec {
                 start,
@@ -915,7 +909,7 @@ impl TernaryProjMatrix {
         }
     }
 
-    /// Packed popcount projection `y = Pi * b` for binary `b` (`0` multiplications!).
+    /// Packed popcount projection `y = Pi * b` for binary `b` (`0` multiplications.).
     fn project_bits(&self, bits: &[u8]) -> Vec<i64> {
         let mut packed = vec![0u64; self.words_per_row];
         for (idx, &b) in bits.iter().enumerate() {
@@ -1152,7 +1146,7 @@ fn build_hop_link_linear_forms(
                 }
             }
         }
-        //    - `E_star[g][0] - S(E[g]) == 0` and `E_star[g][1..70] == 0` (forces constant ring!).
+        //    - `E_star[g][0] - S(E[g]) == 0` and `E_star[g][1..70] == 0` (forces constant ring.).
         for g in 0..p.r_e {
             let gam0 = draw_fp(&mut ch_rng);
             w_es[g * DEG71] += gam0;
@@ -1171,7 +1165,7 @@ fn build_hop_link_linear_forms(
             *slot += bin_lin_w;
         }
 
-        // Pack all scalar weights into `n_x` `Ring71Coeff::coeff_dual` elements!
+        // Pack all scalar weights into `n_x` `Ring71Coeff::coeff_dual` elements.
         let mut phi_l = Vec::with_capacity(p.n_x);
         for chunk in w_b.chunks_exact(DEG71) {
             phi_l.push(Ring71Coeff::coeff_dual(chunk.try_into().unwrap()));
@@ -1427,7 +1421,7 @@ pub fn prove_hop_link_with_context_and_rng(
         x_prefix[p.r_b + p.r_e + g] = Ring71Coeff::constant(es_val);
     }
 
-    // Cache `A_com_prefix * x_prefix` once across Round-1 projection retries!
+    // Cache `A_com_prefix * x_prefix` once across Round-1 projection retries.
     let x_prefix_ntt: Vec<Ring71Ntt> = par::map_range(prefix_rings, 64, |i| x_prefix[i].to_ntt());
     let t_prefix: Vec<Ring71Coeff> = par::map_range(p.kappa, 2, |r| {
         let row = &crs.a_com_ntt[r * p.n_x..r * p.n_x + prefix_rings];
@@ -1437,7 +1431,7 @@ pub fn prove_hop_link_with_context_and_rng(
     let base_tr = init_hop_link_transcript(crs, y_k_stmt, y_next_stmt, onion, ctx);
 
     // Round 1-2: Commit `(x_prefix || D_proj)` + MLWE blinder `e_b`, sample `Pi`, and rejection-sample
-    // `z_proj = Pi * b + y_proj in [-T_proj, T_proj]^256` (exact uniform box -> 0 leakage!).
+    // `z_proj = Pi * b + y_proj in [-T_proj, T_proj]^256` (exact uniform box -> 0 leakage.).
     let proj_digit_rings = PTLC_PROJ_RINGS * PTLC_PROJ_LIMBS;
     let (mut tr, x_full, x_full_ntt, e_b, e_b_ntt, t_commit, g_masks, tau, proj, z_proj) = {
         let mut accepted = None;
@@ -1635,7 +1629,7 @@ pub fn verify_hop_link_with_context(
     {
         return Err(PtlcError::ProofVerificationFailed("parameter digest mismatch"));
     }
-    // verify both public statement targets have exact rank `k` before transcript/form construction!
+    // verify both public statement targets have exact rank `k` before transcript/form construction.
     if y_k_stmt.y_target.len() != k_rank || y_next_stmt.y_target.len() != k_rank {
         return Err(PtlcError::ProofVerificationFailed(
             "statement y_target length does not match module rank",
@@ -1647,7 +1641,7 @@ pub fn verify_hop_link_with_context(
     {
         return Err(PtlcError::ProofVerificationFailed("malformed proof vector length"));
     }
-    // use `unsigned_abs()` so `i64::MIN` never panics or wraps past the FastBool box gate!
+    // use `unsigned_abs()` so `i64::MIN` never panics or wraps past the FastBool box gate.
     if proof
         .z_proj
         .iter()
@@ -1743,7 +1737,7 @@ pub fn verify_hop_link_with_context(
     Ok(())
 }
 
-/// Interactive HVZK transcript simulator (zero witness knowledge!): given public `(Y_k, Y_{k+1},
+/// Interactive HVZK transcript simulator (zero witness knowledge.): given public `(Y_k, Y_{k+1},
 /// delta_k, rho_k)` and externally programmed verifier challenges, outputs a simulated
 /// [`PtlcHopLinkProof`] satisfying EVERY algebraic, norm, and trace check of [`verify_hop_link`]
 /// (matching the real prover's distribution with `0` statistical distance in the MLWE hybrid).
@@ -1854,7 +1848,7 @@ fn simulate_hop_link_hvzk(
         z_e,
     };
 
-    // Directly self-check every verifier equation under the simulated challenge `c_chal`!
+    // Directly self-check every verifier equation under the simulated challenge `c_chal`.
     if !check_boxes(&proof.z_x, &proof.z_e, p) {
         return Err(PtlcError::ProofVerificationFailed("simulated box check failed"));
     }
@@ -1873,9 +1867,7 @@ fn simulate_hop_link_hvzk(
     Ok((proof, c_chal))
 }
 
-// =================================================================================================
 // 3. Unbounded-`H` Multi-Hop `Ring71` PTLC Path Setup & Atomic Backward Execution
-// =================================================================================================
 
 /// Configuration for one hop `k` in an unbounded-`H` `Ring71` PTLC path.
 #[derive(Clone, Debug)]
@@ -1902,9 +1894,9 @@ pub struct PtlcHopLock {
     pub onion_to_next: Option<PtlcOnionHopPayload>,
     /// Verified zero-hash pre-forward hop-consistency proof linking `Y_k` and `Y_{k+1}` (`k < H - 1`).
     pub hop_link_proof: Option<PtlcHopLinkProof>,
-    /// Certified LWE BKZ blocksize at this hop (constant across all `H`!).
+    /// Certified LWE BKZ blocksize at this hop (constant across all `H`.).
     pub hop_lwe_beta: usize,
-    /// Observed infinity norm of `y_k` (`<= 2^17` at every hop regardless of `H`!).
+    /// Observed infinity norm of `y_k` (`<= 2^17` at every hop regardless of `H`.).
     pub witness_norm_inf: u64,
     pub state: PtlcHopEscrowState,
 }
@@ -1951,7 +1943,7 @@ pub struct PtlcPathSettlementReport {
 ///   norm `||y_k||_inf <= 2^17` (`0` growth with `H`),
 /// - Proves and verifies [`PtlcHopLinkProof`] at EVERY intersection Vat `B_k` (`k = 0..H-2`) BEFORE
 ///   locking outbound pre-signatures, and enforces strict timelock monotonicity & symmetric griefing
-///   bonds across all `H` hops!
+///   bonds across all `H` hops.
 pub fn setup_unbounded_ptlc_path_with_rng(
     crs: &PtlcHopLinkCrs,
     payer_sks: &[&PqSecretKey],
@@ -1994,7 +1986,7 @@ pub fn setup_unbounded_ptlc_path_with_rng(
         keys[k] = xor_key32(&keys[k + 1], &deltas[k]);
     }
 
-    // 2. Embed every hop witness via `sample_for_key32_from_seed` (`0` norm growth with `H`!).
+    // 2. Embed every hop witness via `sample_for_key32_from_seed` (`0` norm growth with `H`.).
     let mut statements = Vec::with_capacity(h);
     let mut witnesses = Vec::with_capacity(h);
     let mut max_norm = 0u64;
@@ -2017,7 +2009,7 @@ pub fn setup_unbounded_ptlc_path_with_rng(
     }
 
     // 3. Forward lock cascade: each Vat `B_k` verifies inbound `verify_presignature` +
-    //    context-bound `verify_hop_link_with_context` BEFORE signing its outbound pre-signature!
+    //    context-bound `verify_hop_link_with_context` BEFORE signing its outbound pre-signature.
     let mut session_id = [0u8; 32];
     rng.fill(&mut session_id);
     let mut hops = Vec::with_capacity(h);
@@ -2046,7 +2038,7 @@ pub fn setup_unbounded_ptlc_path_with_rng(
                 &witnesses[k + 1],
                 rng,
             )?;
-            // Mandatory pre-forward Vat check before locking hop `k + 1`!
+            // Mandatory pre-forward Vat check before locking hop `k + 1`.
             verify_hop_link_with_context(
                 crs,
                 &statements[k],
@@ -2104,10 +2096,14 @@ pub fn setup_unbounded_ptlc_path_with_rng(
 /// - Every intersection Vat `B_k` (`k = H - 2` down to `0`) extracts `y_{k+1}` from on-chain
 ///   `sig_{k+1}`, recovers `s_{k+1}`, computes `s_k = s_{k+1} ^ delta_k`, deterministically
 ///   reconstructs `y_k = sample_for_key32_from_seed(params, &s_k, &rho_k)`, and adapts hop `k`
-///   with `0` aborts!
+///   with `0` aborts.
+///
+/// Refused at `now_ts_sec` when any hop has reached its expiry, from which on it can be timed out
+/// ([`settle_ptlc_hop_timeout`]).
 pub fn execute_ptlc_path_backward(
     crs: &PtlcHopLinkCrs,
     session: &mut PtlcPathSession,
+    now_ts_sec: u64,
 ) -> Result<PtlcPathSettlementReport, PtlcError> {
     let h = session.hops.len();
     if h == 0 {
@@ -2117,7 +2113,7 @@ pub fn execute_ptlc_path_backward(
     let last_idx = h - 1;
 
     // Transactional Phase 1: Preflight EVERY hop as `Locked`, validate escrow terms,
-    // timelock monotonicity, pre-signatures, and intermediate onion/proof presence BEFORE any mutation!
+    // timelock monotonicity, pre-signatures, and intermediate onion/proof presence BEFORE any mutation.
     for k in 0..h {
         let hop = &session.hops[k];
         if !matches!(hop.state, PtlcHopEscrowState::Locked) {
@@ -2126,6 +2122,9 @@ pub fn execute_ptlc_path_backward(
             ));
         }
         hop.escrow.validate()?;
+        if now_ts_sec >= hop.escrow.expiry_ts_sec {
+            return Err(PtlcError::TimelockViolation("a PTLC hop has expired"));
+        }
         if k > 0 {
             session.hops[k - 1]
                 .escrow
@@ -2160,7 +2159,7 @@ pub fn execute_ptlc_path_backward(
     }
 
     // Transactional Phase 2: Compute and verify ALL `H` backward adaptations, extractions,
-    // and payouts into a staging buffer without mutating ANY `session.hops[k].state`!
+    // and payouts into a staging buffer without mutating ANY `session.hops[k].state`.
     struct PendingHopCommit {
         hop_index: usize,
         adapted_sig: PqSignature,
@@ -2245,7 +2244,7 @@ pub fn execute_ptlc_path_backward(
         });
     }
 
-    // Transactional Phase 3: Commit infallibly ONLY AFTER every hop succeeded!
+    // Transactional Phase 3: Commit infallibly ONLY AFTER every hop succeeded.
     staged_rev.reverse();
     let mut records = Vec::with_capacity(h);
     for commit in staged_rev {
@@ -2300,9 +2299,7 @@ pub fn settle_ptlc_hop_timeout(
     Ok(payouts)
 }
 
-// =================================================================================================
 // 4. General `K`-Network Directed Conservation-Cycle Netter (`K >= 2`, `0` Wrapped IOU Tokens)
-// =================================================================================================
 
 /// Directed cross-network swap intent in an intersecting-network conservation graph.
 ///
@@ -2363,7 +2360,7 @@ pub struct CycleNettingPlan {
 pub const MAX_CYCLE_SEARCH_NODES: usize = 200_000;
 
 /// Exact integer feasibility test for a directed cycle of edges `[e_0, ..., e_{K-1}]`:
-/// `prod_{j=0}^{K-1} min_buy(e_j) <= prod_{j=0}^{K-1} sell_amount(e_j)` (zero floating point!).
+/// `prod_{j=0}^{K-1} min_buy(e_j) <= prod_{j=0}^{K-1} sell_amount(e_j)` (zero floating point.).
 fn cycle_rate_product_feasible(edges: &[ConservationIntentEdge], cycle: &[usize]) -> bool {
     let mut num = BigUint::from(1u64);
     let mut den = BigUint::from(1u64);
@@ -2394,7 +2391,7 @@ fn compute_exact_cycle_flows(
     }
     // Rational lower-bound propagation from `f_0 = 1`:
     // `r_0 = 1/1`, `r_{j+1} = r_j * (min_buy_j / sell_j) = num_j / den_j`.
-    // Scale by `D = prod_{j=0}^{K-1} sell_j` so every `w_j = r_j * D` is an exact positive integer!
+    // Scale by `D = prod_{j=0}^{K-1} sell_j` so every `w_j = r_j * D` is an exact positive integer.
     let mut w: Vec<BigUint> = Vec::with_capacity(k);
     let mut total_den = BigUint::from(1u64);
     for &idx in cycle {
@@ -2483,7 +2480,7 @@ fn compute_exact_cycle_flows(
 ///
 /// Vertices are `(network_name, native_asset)` pairs, ensuring every cycle transfers strictly
 /// native assets on each network with **`0` wrapped IOU tokens** and **`0` net supply delta** on
-/// every network!
+/// every network.
 pub fn detect_and_clear_conservation_cycles(
     intents: &[ConservationIntentEdge],
     max_cycle_len: usize,
@@ -2647,7 +2644,7 @@ pub fn detect_and_clear_conservation_cycles(
             });
         }
 
-        // Conservation invariant: every `(network, native_asset)` net delta MUST be identically 0!
+        // Conservation invariant: every `(network, native_asset)` net delta MUST be identically 0.
         if net_deltas.values().any(|&d| d != 0) {
             return Err(PtlcError::ConservationViolation(
                 "conservation cycle net native supply delta is non-zero",
@@ -2742,11 +2739,12 @@ pub fn validate_conservation_cycle_clear(cycle: &ConservationCycleClear) -> Resu
 /// Atomically settle a detected `K`-network [`ConservationCycleClear`] across all `K` networks
 /// using an unbounded-`H` constant-norm `Ring71` PTLC ring (`0` wrapped IOU tokens, `0` aborts,
 /// full context-bound [`PtlcHopLinkProof`] verification, length-prefixed non-replayable leg
-/// messages, and full cycle conservation revalidation!).
+/// messages, and full cycle conservation revalidation.).
 pub fn settle_conservation_cycle_with_ptlc_ring(
     crs: &PtlcHopLinkCrs,
     cycle: &ConservationCycleClear,
     leg_payer_sks: &[&PqSecretKey],
+    now_ts_sec: u64,
     base_expiry_ts_sec: u64,
     delta_sec: u64,
     min_grief_bond_bps: u16,
@@ -2758,7 +2756,7 @@ pub fn settle_conservation_cycle_with_ptlc_ring(
             "conservation cycle PTLC settlement requires K >= 2 legs and matching payer keys",
         ));
     }
-    // revalidate all cycle linkage, uniqueness, and zero-delta conservation invariants!
+    // revalidate all cycle linkage, uniqueness, and zero-delta conservation invariants.
     let cycle_digest = validate_conservation_cycle_clear(cycle)?;
     let mut ring_nonce = [0u8; 32];
     rng.fill(&mut ring_nonce);
@@ -2771,7 +2769,7 @@ pub fn settle_conservation_cycle_with_ptlc_ring(
             .checked_add(((k - idx) as u64).saturating_mul(delta_sec))
             .ok_or(PtlcError::TimelockViolation("ring timelock overflow"))?;
 
-        // globally unique escrow ID + canonical length-prefixed message binding all terms!
+        // globally unique escrow ID + canonical length-prefixed message binding all terms.
         let escrow_id = {
             let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
             h.absorb(b"DRG/PTLC-CYCLE-ESCROW/v2");
@@ -2816,7 +2814,7 @@ pub fn settle_conservation_cycle_with_ptlc_ring(
     }
 
     let mut session = setup_unbounded_ptlc_path_with_rng(crs, leg_payer_sks, &descriptors, rng)?;
-    execute_ptlc_path_backward(crs, &mut session)
+    execute_ptlc_path_backward(crs, &mut session, now_ts_sec)
 }
 
 #[cfg(test)]
@@ -2865,7 +2863,7 @@ mod tests {
         let mut session = setup_unbounded_ptlc_path_with_rng(&crs, &sk_refs, &descs, &mut rng)
             .expect("unbounded PTLC path setup");
 
-        // Constant norm across ALL H hops (`0` norm growth with `H`!).
+        // Constant norm across ALL H hops (`0` norm growth with `H`.).
         assert!(session.max_witness_norm_inf <= PTLC_WITNESS_BOUND as u64);
         assert_eq!(session.hops.len(), hop_count);
         for hop in &session.hops {
@@ -2873,7 +2871,7 @@ mod tests {
             assert!(hop.hop_lwe_beta >= min_expected_beta);
         }
 
-        let report = execute_ptlc_path_backward(&crs, &mut session).expect("atomic backward settle");
+        let report = execute_ptlc_path_backward(&crs, &mut session, 10_000).expect("atomic backward settle");
         assert_eq!(report.hop_count, hop_count);
         assert!(report.zero_aborts);
         assert!(report.all_signatures_verified);
@@ -2887,7 +2885,7 @@ mod tests {
 
     #[test]
     fn unbounded_h_constant_norm_ptlc_live_h3_h16_h64() {
-        // Test Standard128 live at H = 3 and H = 16, and H = 64 proving exact 0 norm growth with H!
+        // Test Standard128 live at H = 3 and H = 16, and H = 64 proving exact 0 norm growth with H.
         run_ptlc_path_live(SecurityTier::Standard128, 3, 0x31);
         run_ptlc_path_live(SecurityTier::Everyday80, 16, 0x42);
         run_ptlc_path_live(SecurityTier::Everyday80, 64, 0x64);
@@ -2898,7 +2896,7 @@ mod tests {
         // Verify Standard128 `H = 64` constant witness norm, BKZ beta in 548..=770, and full
         // backward extraction without aborts (fast: exercises all 64 hops' `sample_for_key32_from_seed`,
         // `presign`, `preverify`, `adapt`, `verify`, `extract_witness`, plus `PtlcHopLinkProof` on
-        // sampled boundary/mid hops and full 16-hop proof chain!).
+        // sampled boundary/mid hops and full 16-hop proof chain.).
         let params = PqAdaptorParams::new(SecurityTier::Standard128);
         let crs = PtlcHopLinkCrs::setup(params).expect("Standard128 CRS");
         assert!(
@@ -2907,7 +2905,7 @@ mod tests {
             crs.params.adaptor_lwe_beta
         );
         // Verify Broken Sketch B (`sigma = 0.5` binary-LWE collapse) fails `assert_lwe_security_tier`
-        // at BOTH `Standard128` (`k = 23` -> `beta ~ 231 < 302`) and compact `k = 8` (`beta ~ 20`)!
+        // at BOTH `Standard128` (`k = 23` -> `beta ~ 231 < 302`) and compact `k = 8` (`beta ~ 20`).
         let broken_k23_beta = estimate_lwe_usvp_bkz_blocksize(
             params.left_cols() * DEG71,
             params.module_rank() * DEG71,
@@ -2942,7 +2940,7 @@ mod tests {
             "Broken Sketch B binary-LWE at k=8 must collapse to beta <= 25 (~20), got {broken_k8_beta}"
         );
 
-        // Live full-proof Standard128 runs at H = 16 and H = 64 (`0` norm growth with H!):
+        // Live full-proof Standard128 runs at H = 16 and H = 64 (`0` norm growth with H.):
         run_ptlc_path_live(SecurityTier::Standard128, 16, 0x71);
         run_ptlc_path_live(SecurityTier::Standard128, 64, 0x88);
         eprintln!(
@@ -2982,38 +2980,38 @@ mod tests {
             .expect("honest prove");
         verify_hop_link(&crs, &yk_stmt, &ynext_stmt, &onion, &proof).expect("honest verify");
 
-        // 2. Interactive HVZK simulator succeeds with ZERO witness knowledge!
+        // 2. Interactive HVZK simulator succeeds with ZERO witness knowledge.
         let (sim_proof, _) =
             simulate_hop_link_hvzk(&crs, &yk_stmt, &ynext_stmt, &onion, &mut rng).expect("hvzk sim");
         assert_eq!(sim_proof.z_proj.len(), PTLC_PROJ_ROWS);
 
         // 3. Adversarial falsifiers MUST ALL BE REJECTED:
-        // (a) Wrong `delta_k` (flipped 1 bit) -> verifier rejects!
+        // (a) Wrong `delta_k` (flipped 1 bit) -> verifier rejects.
         let mut bad_onion_delta = onion.clone();
         bad_onion_delta.delta_k[0] ^= 1;
         assert!(verify_hop_link(&crs, &yk_stmt, &ynext_stmt, &bad_onion_delta, &proof).is_err());
 
-        // (b) Wrong `rho_k` -> verifier rejects!
+        // (b) Wrong `rho_k` -> verifier rejects.
         let mut bad_onion_rho = onion.clone();
         bad_onion_rho.rho_k[0] ^= 1;
         assert!(verify_hop_link(&crs, &yk_stmt, &ynext_stmt, &bad_onion_rho, &proof).is_err());
 
-        // (c) Tampered `Y_k` -> verifier rejects!
+        // (c) Tampered `Y_k` -> verifier rejects.
         let mut bad_yk = yk_stmt.clone();
         bad_yk.y_target[0] = bad_yk.y_target[0].add(&Ring71Coeff::one());
         assert!(verify_hop_link(&crs, &bad_yk, &ynext_stmt, &onion, &proof).is_err());
 
-        // (d) Tampered `z_proj` -> verifier rejects!
+        // (d) Tampered `z_proj` -> verifier rejects.
         let mut bad_zproj = proof.clone();
         bad_zproj.z_proj[0] += 1;
         assert!(verify_hop_link(&crs, &yk_stmt, &ynext_stmt, &onion, &bad_zproj).is_err());
 
-        // (e) Zero sign coordinate (`y_{k+1}[0] = 0`) rejected at encoding!
+        // (e) Zero sign coordinate (`y_{k+1}[0] = 0`) rejected at encoding.
         let mut zero_sign_wit = ynext_wit.clone();
         zero_sign_wit.y[0].0[0] = Fp::ZERO;
         assert!(encode_witness_signed_bits(&crs.params, &zero_sign_wit).is_err());
 
-        // (f) Tampered `u_garb` -> quadratic check rejects!
+        // (f) Tampered `u_garb` -> quadratic check rejects.
         let mut bad_u = proof.clone();
         bad_u.u_garb = bad_u.u_garb.add(&Ring71Coeff::one());
         assert!(verify_hop_link(&crs, &yk_stmt, &ynext_stmt, &onion, &bad_u).is_err());
@@ -3102,7 +3100,7 @@ mod tests {
                 src_asset: drg,
                 dst_asset: sol,
                 sell_amount: 30_000,
-                min_buy_amount: 16_000, // <= 0.5333 SOL/DRG -> prod = 0.48*1.9167*1.9333*0.5333 = 0.948 < 1!
+                min_buy_amount: 16_000, // <= 0.5333 SOL/DRG -> prod = 0.48*1.9167*1.9333*0.5333 = 0.948 < 1.
             },
             // Acyclic intent that must stay in residual for multi-hop PTLC fallback crawl:
             ConservationIntentEdge {
@@ -3126,7 +3124,7 @@ mod tests {
         // Acyclic intent #5 untouched:
         assert_eq!(plan.residual_sell_by_intent[4], 2_500);
 
-        // Settle the 4-network cycle atomically with a 4-hop `Ring71` PTLC ring!
+        // Settle the 4-network cycle atomically with a 4-hop `Ring71` PTLC ring.
         let params = PqAdaptorParams::new(SecurityTier::Everyday80);
         let crs = PtlcHopLinkCrs::setup(params).expect("CRS");
         let mut rng = XofRng::from_seed([0xCC; 32]);
@@ -3138,6 +3136,7 @@ mod tests {
             &crs,
             c,
             &sk_refs,
+            19_000,
             20_000,
             120,
             50,
@@ -3149,7 +3148,7 @@ mod tests {
     }
 
     #[test]
-    fn ptlc_closes_c01_terminal_replay_atomicity_h06_h08_h09_h10_m02_m03_x03() {
+    fn settlement_is_atomic_final_and_refuses_expired_replayed_and_forged_input() {
         let params = PqAdaptorParams::new(SecurityTier::Everyday80);
         let crs = PtlcHopLinkCrs::setup(params).expect("CRS");
         let mut rng = XofRng::from_seed([0xD1; 32]);
@@ -3179,10 +3178,10 @@ mod tests {
             setup_unbounded_ptlc_path_with_rng(&crs, &sk_refs, &descs, rng).unwrap()
         };
 
-        // `timeout -> execute` MUST be rejected and leave timed-out hop terminal!
+        // `timeout -> execute` MUST be rejected and leave timed-out hop terminal.
         let mut sess_timeout = build_3hop(&mut rng);
         let _to = settle_ptlc_hop_timeout(&mut sess_timeout.hops[1], 10_250).unwrap();
-        assert!(execute_ptlc_path_backward(&crs, &mut sess_timeout).is_err());
+        assert!(execute_ptlc_path_backward(&crs, &mut sess_timeout, 10_000).is_err());
         assert!(matches!(sess_timeout.hops[0].state, PtlcHopEscrowState::Locked));
         assert!(matches!(
             sess_timeout.hops[1].state,
@@ -3190,21 +3189,30 @@ mod tests {
         ));
         assert!(matches!(sess_timeout.hops[2].state, PtlcHopEscrowState::Locked));
 
-        // `execute -> execute` double-settlement MUST be rejected!
-        let mut sess_double = build_3hop(&mut rng);
-        let _rep = execute_ptlc_path_backward(&crs, &mut sess_double).unwrap();
-        assert!(execute_ptlc_path_backward(&crs, &mut sess_double).is_err());
+        // The last hop expires first, at 10_100. From then on the path can time out and not settle.
+        let mut sess_late = build_3hop(&mut rng);
+        assert_eq!(
+            execute_ptlc_path_backward(&crs, &mut sess_late, 10_100),
+            Err(PtlcError::TimelockViolation("a PTLC hop has expired"))
+        );
+        assert!(sess_late.hops.iter().all(|h| matches!(h.state, PtlcHopEscrowState::Locked)));
+        execute_ptlc_path_backward(&crs, &mut sess_late, 10_099).unwrap();
 
-        // intermediate onion corruption MUST fail atomically with ZERO hops mutated!
+        // `execute -> execute` double-settlement MUST be rejected.
+        let mut sess_double = build_3hop(&mut rng);
+        let _rep = execute_ptlc_path_backward(&crs, &mut sess_double, 10_000).unwrap();
+        assert!(execute_ptlc_path_backward(&crs, &mut sess_double, 10_000).is_err());
+
+        // intermediate onion corruption MUST fail atomically with ZERO hops mutated.
         let mut sess_corrupt = build_3hop(&mut rng);
         sess_corrupt.hops[1].onion_to_next = None;
-        assert!(execute_ptlc_path_backward(&crs, &mut sess_corrupt).is_err());
+        assert!(execute_ptlc_path_backward(&crs, &mut sess_corrupt, 10_000).is_err());
         assert!(sess_corrupt
             .hops
             .iter()
             .all(|h| matches!(h.state, PtlcHopEscrowState::Locked)));
 
-        // `i64::MIN` in `z_proj` MUST return `Err`, never panic or bypass!
+        // `i64::MIN` in `z_proj` MUST return `Err`, never panic or bypass.
         let mut sess_ok = build_3hop(&mut rng);
         let mut min_proof = sess_ok.hops[0].hop_link_proof.clone().unwrap();
         min_proof.z_proj[0] = i64::MIN;
@@ -3219,7 +3227,7 @@ mod tests {
         assert!(res.is_err(), "i64::MIN in z_proj must be rejected cleanly");
 
         // cross-network replay of a valid hop-link proof with a different
-        // `network_scope` or `hop_idx` MUST fail verification!
+        // `network_scope` or `hop_idx` MUST fail verification.
         let mut cross_net_ctx = sess_ok.hops[0].hop_context.clone();
         cross_net_ctx.network_scope = "other-chain".to_string();
         assert!(verify_hop_link_with_context(
@@ -3232,7 +3240,7 @@ mod tests {
         )
         .is_err());
 
-        // empty / truncated `y_target` MUST return `Err` without panicking!
+        // empty / truncated `y_target` MUST return `Err` without panicking.
         let mut empty_stmt = sess_ok.hops[0].statement_y.clone();
         empty_stmt.y_target.clear();
         assert!(verify_hop_link_with_context(
@@ -3245,7 +3253,7 @@ mod tests {
         )
         .is_err());
 
-        // overflowing `u128::MAX` payout conservation returns `Err` cleanly!
+        // overflowing `u128::MAX` payout conservation returns `Err` cleanly.
         let bad_payout = PtlcEscrowPayouts {
             upstream_receives: u128::MAX,
             downstream_receives: 2,
@@ -3266,7 +3274,7 @@ mod tests {
         (inbound.expiry_ts_sec, outbound.expiry_ts_sec) = (earlier, later);
         assert!(inbound.check_monotonic_against_outbound(&outbound).is_err());
 
-        // forged non-conserving cycle clear MUST be rejected!
+        // forged non-conserving cycle clear MUST be rejected.
         let forged_cycle = ConservationCycleClear {
             cycle_len: 2,
             legs: vec![
@@ -3279,7 +3287,7 @@ mod tests {
                     src_asset: [1; 32],
                     dst_asset: [2; 32],
                     sell_cleared: 1_000,
-                    buy_received: 9_999, // mismatch with next.sell_cleared!
+                    buy_received: 9_999, // mismatch with next.sell_cleared.
                 },
                 ClearedCycleLeg {
                     edge_index: 1,
@@ -3301,12 +3309,13 @@ mod tests {
             &crs,
             &forged_cycle,
             &[&sk0, &sk1],
+            19_000,
             20_000,
             100,
             50,
             &mut rng,
         )
         .is_err());
-        let _ = execute_ptlc_path_backward(&crs, &mut sess_ok).unwrap();
+        let _ = execute_ptlc_path_backward(&crs, &mut sess_ok, 10_000).unwrap();
     }
 }

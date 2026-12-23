@@ -1,9 +1,7 @@
-//! Committee-Free 2-Party Post-Quantum Lattice Adaptor Signatures (`PqAdaptorSig`) over
-//! `Ring71 = Z_{p61}[X] / Phi_71(X)` for Atomic Witness / Proof-for-Payment ("Knowledge Markets").
+//! Two-party adaptor signatures from Module-SIS/LWE over `Ring71 = Z_{p61}[X] / Phi_71(X)`: a payment
+//! whose signature, once published, gives the payer a short witness.
 //!
-//! # Cryptographic Architecture
-//!
-//! 1. **Zero Committee, Zero Trusted Escrow, Zero Elliptic Curves (`Ring71` Module-SIS/LWE):**
+//! 1. **Keys and statements:**
 //!    - Public random-oracle matrix `A_full = [A_left | I_k] in R_q^{k x m}` (`m = 2 * k + 4`,
 //!      `R_q = Z_{p61}[X] / Phi_71(X)`, `deg = 70`, `q = p61 = 2^61 - 2^54 + 1`), sized via
 //!      [`sis_rank_ring71_for_tier`] at both [`SecurityTier::Everyday80`] (`k = 17`, `m = 38`) and
@@ -15,7 +13,7 @@
 //!      first `4` `Ring71` columns masked by `2 * k` Module-LWE blinding rings, linked to `.zolean`
 //!      certificates or patch payloads via 48-byte `DRGLINK/BUS/v1` commitments).
 //!
-//! 2. **Abort-Leakage-Free Tightened Rejection Sampling (`[-(gamma_1 - beta - B_y), gamma_1 - beta - B_y]`):**
+//! 2. **Rejection sampling into the tightened box (`[-(gamma_1 - beta - B_y), gamma_1 - beta - B_y]`):**
 //!    - Naive lattice adaptor drafts that reject pre-signatures onto `[-(gamma_1 - beta), gamma_1 - beta]`
 //!      without subtracting `B_y` leak `sign(y)` at the boundary because `z = z_tilde + y` can
 //!      exceed `gamma_1 - beta` (`Dsig.Crypto.RlweIpfeAndPqAdaptor.tooth_untightened_adaptor_box_leaks_witness_sign`).
@@ -26,8 +24,8 @@
 //!    - Consequently:
 //!      * [`preverify`] verifies `||z_tilde||_inf <= gamma_1 - beta - B_y` and
 //!        `H(pk, msg, A_full * z_tilde - c * pk + Y) == c_tilde` before locking payment;
-//!      * [`adapt`] computes `z = z_tilde + y` with **100% deterministic success (`0` aborts)**
-//!        satisfying `||z||_inf <= gamma_1 - beta`;
+//!      * [`adapt`] computes `z = z_tilde + y` which always
+//!        satisfies `||z||_inf <= gamma_1 - beta`;
 //!      * [`verify`] checks standard public signatures `(c_tilde, z)` via `w = A_full * z - c * pk`
 //!        with **zero knowledge of `Y`** (scriptless / format-identical to [`sign`]);
 //!      * [`extract_witness`] recovers `y = z - z_tilde` atomically from `(presig, sig, Y)`,
@@ -44,6 +42,7 @@ use dsig_lattice_pcs::ring71::{
     fp_from_signed, sample_chal71_for_tier, sis_rank_ring71_for_tier,
 };
 
+use crate::siv::Siv;
 use crate::lwe_estimator::{
     assert_lwe_security_tier, uniform_lwe_sigma, zeroize_bytes, zeroize_rings,
 };
@@ -777,7 +776,7 @@ pub fn presign_with_rng(
         let z_tilde = add_vec_chal_prod(&r, &c_ntt, &s_ntt);
 
         // STRICT tightened box: `||z_tilde||_inf <= gamma_1 - beta - B_y` guarantees both zero
-        // secret leakage and 100% deterministic `||z_tilde + y||_inf <= gamma_1 - beta` on adapt!
+        // secret leakage and 100% deterministic `||z_tilde + y||_inf <= gamma_1 - beta` on adapt.
         if vec_norm_inf(&z_tilde) <= gamma_pre {
             return Ok(PqPreSignature {
                 params_digest: sk.pk.params_digest,
@@ -933,7 +932,7 @@ pub fn adapt(
 }
 
 /// Standard public signature verifier (`||z||_inf <= gamma_1 - beta` and
-/// `H(pk, msg, A_full * z - c * pk) == c_tilde` — zero knowledge of `statement_y` required!).
+/// `H(pk, msg, A_full * z - c * pk) == c_tilde` — zero knowledge of `statement_y` required.).
 pub fn verify(pk: &PqPublicKey, msg: &[u8], sig: &PqSignature) -> bool {
     if pk.params.validate().is_err() {
         return false;
@@ -1084,8 +1083,8 @@ pub fn seal_drglink_witness_payload_with_rng(
     plain_with_salt.extend_from_slice(&bus_salt);
     plain_with_salt.extend_from_slice(payload);
 
-    let siv_tag = compute_siv_tag(&secret_key32, &aad, &plain_with_salt);
-    let ciphertext_with_salt = xor_siv_stream(&secret_key32, &aad, &siv_tag, &plain_with_salt);
+    let siv_tag = PAYLOAD_SIV.tag(&secret_key32, &aad, &plain_with_salt);
+    let ciphertext_with_salt = PAYLOAD_SIV.xor(&secret_key32, &aad, &siv_tag, &plain_with_salt);
     zeroize_bytes(&mut secret_key32);
     zeroize_bytes(&mut bus_salt);
     zeroize_bytes(&mut plain_with_salt);
@@ -1115,13 +1114,13 @@ pub fn open_drglink_witness_payload(
     }
     let mut secret_key32 = extracted_witness.recover_secret_key32()?;
     let aad = hash_envelope_aad(statement_y, &envelope.bus_schema, &envelope.bus_commit48);
-    let mut plain_with_salt = xor_siv_stream(
+    let mut plain_with_salt = PAYLOAD_SIV.xor(
         &secret_key32,
         &aad,
         &envelope.siv_tag,
         &envelope.ciphertext_with_salt,
     );
-    let expected_siv = compute_siv_tag(&secret_key32, &aad, &plain_with_salt);
+    let expected_siv = PAYLOAD_SIV.tag(&secret_key32, &aad, &plain_with_salt);
     zeroize_bytes(&mut secret_key32);
     let mut siv_diff = 0u8;
     for (a, b) in expected_siv.iter().zip(envelope.siv_tag.iter()) {
@@ -1274,29 +1273,8 @@ fn hash_envelope_aad(
     h.digest32()
 }
 
-fn compute_siv_tag(key: &[u8; 32], aad: &[u8; 32], plaintext: &[u8]) -> [u8; 32] {
-    let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
-    h.absorb(b"DRG/PQ-ADAPTOR/SIV-TAG/v1");
-    h.absorb(key);
-    h.absorb(aad);
-    h.absorb_u64(plaintext.len() as u64);
-    h.absorb(plaintext);
-    h.digest32()
-}
-
-fn xor_siv_stream(key: &[u8; 32], aad: &[u8; 32], siv_tag: &[u8; 32], data: &[u8]) -> Vec<u8> {
-    let mut xof = TurboShake256::new(TURBOSHAKE_DOMAIN);
-    xof.absorb(b"DRG/PQ-ADAPTOR/SIV-STREAM/v1");
-    xof.absorb(key);
-    xof.absorb(aad);
-    xof.absorb(siv_tag);
-    let mut out = vec![0u8; data.len()];
-    xof.squeeze(&mut out);
-    for (o, &b) in out.iter_mut().zip(data.iter()) {
-        *o ^= b;
-    }
-    out
-}
+const PAYLOAD_SIV: Siv =
+    Siv { tag: b"DRG/PQ-ADAPTOR/SIV-TAG/v1", stream: b"DRG/PQ-ADAPTOR/SIV-STREAM/v1" };
 
 #[cfg(test)]
 mod tests {
@@ -1337,7 +1315,7 @@ mod tests {
         assert!(preverify(&buyer_pk, payment_tx, &statement_y, &presig));
         assert!(!preverify(&buyer_pk, b"wrong-tx", &statement_y, &presig));
 
-        // Pre-signature is NOT yet a valid on-chain signature (`verify` rejects `z_tilde`!).
+        // Pre-signature is NOT yet a valid on-chain signature (`verify` rejects `z_tilde`.).
         let premature_sig = PqSignature {
             params_digest: presig.params_digest,
             c_tilde: presig.c_tilde,
@@ -1352,7 +1330,7 @@ mod tests {
         assert!(verify(&buyer_pk, payment_tx, &onchain_sig));
 
         // 4. Buyer extracts `y = z - z_tilde` directly from on-chain `onchain_sig` + `presig` and
-        //    opens the `DRGLINK/BUS/v1`-verified `.zolean` certificate!
+        //    opens the `DRGLINK/BUS/v1`-verified `.zolean` certificate.
         let extracted_y =
             extract_witness(&presig, &onchain_sig, &statement_y).expect("atomic witness extract");
         assert_eq!(extracted_y.y, seller_witness_y.y);
@@ -1376,14 +1354,14 @@ mod tests {
         assert!(!preverify(&pk, msg, &other_stmt, &presig));
 
         // Boundary tamper: inflating a `z_tilde` coordinate into `(gamma_pre, gamma_sig]` MUST be
-        // rejected by `preverify` and `verify_presignature` (preventing untightened boundary sign leakage!).
+        // rejected by `preverify` and `verify_presignature` (preventing untightened boundary sign leakage.).
         let mut untightened_presig = presig.clone();
         untightened_presig.z_tilde[0].0[0] = fp_from_signed(params.gamma_pre() + 1);
         assert!(!preverify(&pk, msg, &stmt_y, &untightened_presig));
         assert!(verify_presignature(&pk, msg, &stmt_y, &untightened_presig).is_err());
 
         // forged `z_tilde = 0` pre-signature CANNOT construct `VerifiedPreSignature`,
-        // preventing witness disclosure without a valid payment pre-signature!
+        // preventing witness disclosure without a valid payment pre-signature.
         let forged_zero_presig = PqPreSignature {
             params_digest: presig.params_digest,
             gamma_pre: presig.gamma_pre,
@@ -1400,11 +1378,11 @@ mod tests {
         assert_eq!(adapt(&verified_presig, &bad_wit), Err(AdaptorError::WitnessNormExceeded));
 
         // Adapting with a valid-norm witness for the WRONG statement `other_stmt` now fails
-        // INSIDE `adapt` (before returning or disclosing any adapted signature)!
+        // INSIDE `adapt` (before returning or disclosing any adapted signature).
         assert_eq!(adapt(&verified_presig, &other_wit), Err(AdaptorError::SignatureInvalid));
 
         // overflowing `eta_sk = 1 << 61` decoded from untrusted wire bytes MUST
-        // return `Err(InvalidParameters)` without panicking or wrapping `beta_sk` to 0!
+        // return `Err(InvalidParameters)` without panicking or wrapping `beta_sk` to 0.
         let mut bad_pk_bytes = pk.to_bytes();
         bad_pk_bytes[33..41].copy_from_slice(&(1i64 << 61).to_le_bytes());
         assert_eq!(PqPublicKey::from_bytes(&bad_pk_bytes), Err(AdaptorError::InvalidParameters));

@@ -241,6 +241,14 @@ fn publishable(mut jobs: Jobs, roots: [Digest; 3]) -> Receipt {
     answers.pop().unwrap()
 }
 
+/// The run's directory, removed when the run ends, by a panic too.
+struct Scratch(std::path::PathBuf);
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 pub fn run() {
     if let Some(index) = env::var_os("DSIG_PREFIX_ROLE") {
         return role(
@@ -249,9 +257,9 @@ pub fn run() {
         );
     }
     let mut rng = XofRng::from_os().unwrap();
-    let base = std::path::PathBuf::from(format!("/tmp/dww-prefix-{:016x}", rng.next_u64()));
-    fs::DirBuilder::new().mode(0o700).create(&base).unwrap();
-    let home = base.join("ledger");
+    let base = Scratch(std::path::PathBuf::from(format!("/tmp/dww-prefix-{:016x}", rng.next_u64())));
+    fs::DirBuilder::new().mode(0o700).create(&base.0).unwrap();
+    let home = base.0.join("ledger");
     let domain = array::from_fn(|_| rng.next_u64() as u8);
     let [(ak, a), (bk, b), (ck, c)] = array::from_fn(|_| PqSecretKey::keygen_default().unwrap());
     let keys = [ak, bk, ck];
@@ -271,7 +279,7 @@ pub fn run() {
         quote.cover, quote.separate
     );
     let start = Instant::now();
-    let mut jobs = start_roles(&base.join("roles"), &offer);
+    let mut jobs = start_roles(&base.0.join("roles"), &offer);
 
     // In the low three lanes require a gift, a declined swap and a swap.
     // The remaining 61 lanes use fresh independent choices. The harness
@@ -384,5 +392,4 @@ pub fn run() {
         .sum::<u64>();
     eprintln!("Origin + five journal records {disk} B.");
     drop(final_session);
-    fs::remove_dir_all(&base).unwrap();
 }

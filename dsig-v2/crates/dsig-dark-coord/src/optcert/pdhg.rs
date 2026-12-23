@@ -750,7 +750,7 @@ mod tests {
     #[test]
     fn polish_keeps_a_point_it_would_make_worse() {
         use crate::optcert::lp::{Lp, Row};
-        // Grok's counterexample: x + y = 1, x <= 1/4, from (0.2, 0.2) one pass lands on
+        // x + y = 1, x <= 1/4, from (0.2, 0.2) one pass lands on
         // (0.5, 0.5), which breaks the inequality; that pass must be refused
         let lp = Lp {
             c: vec![q(0), q(0)],

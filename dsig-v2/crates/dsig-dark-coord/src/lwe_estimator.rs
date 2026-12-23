@@ -154,7 +154,7 @@ mod tests {
         );
         assert!(assert_lwe_security_tier(768, 768, 3329, cbd_lwe_sigma(2), SecurityTier::Standard128).is_ok());
 
-        // Over-stretched `q = p61` with `n = 560, m = 560, eta = 2` MUST collapse below BKZ-30!
+        // Over-stretched `q = p61` with `n = 560, m = 560, eta = 2` MUST collapse below BKZ-30.
         let beta_broken = estimate_lwe_usvp_bkz_blocksize(560, 560, P as u128, uniform_lwe_sigma(2));
         assert!(
             beta_broken < 30,
