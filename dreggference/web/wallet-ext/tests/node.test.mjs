@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { U64, actionJson, baseUrl, words } from "../src/node.ts";
+import { backupOf } from "../src/vault.ts";
 import { Wallet, readNetwork } from "../src/wallet.ts";
 import { address32 } from "../src/wire.ts";
 
@@ -40,7 +41,7 @@ test("a one-time key signs one update, and a second only where no batch took the
     if (r.authorize) { const u = r.authorize.request.update; seen.push(u.slot); return { auth: ["00"], uses: [{ account: "a", nonce: u.nonce, digest: signs + u.slot + u.salt }] }; }
   } };
   const wallet = new Wallet(core, { get: async k => structuredClone(kept.get(k)), set: async (k, v) => { kept.set(k, structuredClone(v)); } }, async kind => kind === "intent" ? "s" : true, async () => new Uint8Array());
-  await wallet.create(Array.from({ length: 32 }, () => "01").join(""), "correct horse battery").catch(() => {});
+  await wallet.create(await backupOf(new Uint8Array(32).fill(1)), "correct horse battery");
   const fetched = globalThis.fetch;
   globalThis.fetch = async () => new Response(JSON.stringify({ ok: { seq: "1", slot } }));
   try {
