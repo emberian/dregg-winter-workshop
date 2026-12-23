@@ -205,6 +205,52 @@ theorem pk_length (sk : List Word) : (pkPrf5 sk).length = 4 := rfl
 
 theorem member_of {a r cm : List Word} {i : Nat} (e : a = r) (m : QuadMemberAt d a cm i) : QuadMemberAt d r cm i := e ▸ m
 
+/-- A shaped note whose commitment a path shows at `i` under a kept root is the note made at `i`; or two hashed blocks collide, or that
+path's calls and the tree's do. -/
+theorem Good.opened_at {Q : Asked} {L : Notes} (g : Good Q d scope L) {a : List Word} {n : Note} {i : Nat} (known : a ∈ L.anchors)
+    (sn : n.Shaped) (qn : Q note5Tag n.block) (path : QuadMemberAt d a n.cm i) :
+    L.made[i]? = some n ∨ Collide Q ∨ ∃ k, a = pool5Root d (leavesOf (L.made.take k)) ∧ PathsCollide d (leavesOf (L.made.take k)) n.cm i := by
+  obtain ⟨k, root⟩ := g.roots _ known
+  have slot : SlotResolved d (leavesOf (L.made.take k)) n.cm i := slotResolved_of_member d _ (leaves_length _) rfl (member_of root path)
+  rcases slot with ⟨_, c⟩ | e | at_
+  · exact .inr (.inr ⟨k, root, c⟩)
+  · exact .inr (.inl (.inr ⟨_, _, qn, e⟩))
+  · -- The slot has the commitment, so its note is this one.
+    simp only [leavesOf, Option.map_eq_some_iff] at at_
+    obtain ⟨m, hm, cm⟩ := at_
+    have hm : L.made[i]? = some m := by
+      rw [List.getElem?_take] at hm; split at hm
+      · exact hm
+      · cases hm
+    obtain ⟨sm, qm⟩ := g.shaped m (List.mem_of_getElem? hm)
+    rcases Note.cm_inj sm sn qm qn cm with rfl | c
+    · exact .inl hm
+    · exact .inr (.inl c)
+
+/-- A spend of a real note with a new nullifier names a note that was made and is not spent; or something is broken. -/
+theorem input_unspent {Q : Asked} {L : Notes} (g : Good Q d scope L) (x : Input d scope) (hx : x.Hashed Q) (known : x.anchor ∈ L.anchors)
+    (fresh : x.nf ∉ L.spent) (real : x.opened.isDummy = false) :
+    (L.made[x.opened.leafIdx.toNat]? = some x.note ∧ x.opened.leafIdx.toNat ∉ L.used) ∨ Break Q d L.made x := by
+  rcases g.opened_at known x.shaped hx.note (x.opened.hrealMember real) with hn | c | c
+  · refine (Classical.em (x.opened.leafIdx.toNat ∈ L.used)).elim (fun old => ?_) fun h => .inl ⟨hn, h⟩
+    -- Spent before: by a key of the same owner, so by the same key, under the same nullifier.
+    obtain ⟨m, hm, sk, gd, l₁, _, q₁, q₂, own, nf⟩ := g.used _ old
+    obtain rfl := Option.some.inj (hn.symm.trans hm)
+    have own : ownerRoot5 (pkPrf5 x.opened.skSpend) x.opened.guardRoot = ownerRoot5 (pkPrf5 sk) gd := own
+    rcases Collide.or hx.own q₂ own with e | c
+    rotate_left
+    · exact .inr (.inl c)
+    obtain ⟨e, _⟩ := List.append_inj e ((pk_length _).trans (pk_length _).symm)
+    rcases Collide.or hx.pk q₁ e with e | c
+    rotate_left
+    · exact .inr (.inl c)
+    subst e
+    rw [BitVec.ofNat_toNat, BitVec.setWidth_eq] at nf
+    have same : x.nf = note5Nullifier x.opened.skSpend x.note.cm x.opened.leafIdx scope := x.opened.hnf
+    exact absurd (same ▸ nf) fresh
+  · exact .inr (.inl c)
+  · exact .inr (.inr c)
+
 /-- **A spend with a new nullifier takes a note that was there and unspent**, of the trace's asset and value; or something is broken. -/
 theorem consume_ok {Q : Asked} {L : Notes} (g : Good Q d scope L) (x : Input d scope) (hx : x.Hashed Q) (known : x.anchor ∈ L.anchors)
     (fresh : x.nf ∉ L.spent) :
@@ -220,51 +266,21 @@ theorem consume_ok {Q : Asked} {L : Notes} (g : Good Q d scope L) (x : Input d s
       obtain ⟨n, h, s⟩ := g.used i hi; exact ⟨n, h, keep s⟩
     · simp only [Notes.live, Notes.spend, real, ite_true, v]; simp
   | false =>
-    obtain ⟨k, root⟩ := g.roots _ known
     have v : x.value = x.opened.amt := by have := x.opened.heff; rwa [real] at this
     have asset : x.note.asset = x.asset := x.opened.hrealAsset real
-    have slot : SlotResolved d (leavesOf (L.made.take k)) x.note.cm x.opened.leafIdx.toNat :=
-      slotResolved_of_member d _ (leaves_length _) rfl (member_of root (x.opened.hrealMember real))
-    rcases slot with ⟨_, c⟩ | e | at_
-    · exact .inr (.inr ⟨k, root, c⟩)
-    · exact .inr (.inl (.inr ⟨_, _, hx.note, e⟩))
-    · -- The slot has the trace's commitment, so its note is the trace's.
-      simp only [leavesOf, Option.map_eq_some_iff] at at_
-      obtain ⟨n, hn, cm⟩ := at_
-      have hn : L.made[x.opened.leafIdx.toNat]? = some n := by
-        rw [List.getElem?_take] at hn; split at hn
-        · exact hn
-        · cases hn
-      obtain ⟨sn, qn⟩ := g.shaped n (List.mem_of_getElem? hn)
-      rcases Note.cm_inj sn x.shaped qn hx.note cm with rfl | c
-      rotate_left
-      · exact .inr (.inl c)
-      by_cases old : x.opened.leafIdx.toNat ∈ L.used
-      · -- Spent before: by a key of the same owner, so by the same key, under the same nullifier.
-        obtain ⟨m, hm, sk, gd, l₁, _, q₁, q₂, own, nf⟩ := g.used _ old
-        obtain rfl := Option.some.inj (hn.symm.trans hm)
-        have own : ownerRoot5 (pkPrf5 x.opened.skSpend) x.opened.guardRoot = ownerRoot5 (pkPrf5 sk) gd := own
-        rcases Collide.or hx.own q₂ own with e | c
-        rotate_left
-        · exact .inr (.inl c)
-        obtain ⟨e, _⟩ := List.append_inj e ((pk_length _).trans (pk_length _).symm)
-        rcases Collide.or hx.pk q₁ e with e | c
-        rotate_left
-        · exact .inr (.inl c)
-        subst e
-        rw [BitVec.ofNat_toNat, BitVec.setWidth_eq] at nf
-        have same : x.nf = note5Nullifier x.opened.skSpend x.note.cm x.opened.leafIdx scope := x.opened.hnf
-        exact absurd (same ▸ nf) fresh
-      · refine .inl ⟨⟨g.shaped, g.roots, fun i hi => ?_⟩, fun a => ?_⟩
-        · simp only [Notes.spend, real, Bool.false_eq_true, ite_false, List.mem_cons] at hi
-          rcases hi with rfl | hi
-          · refine ⟨_, hn, x.opened.skSpend, x.opened.guardRoot, x.opened.hsk, x.opened.hguard, hx.pk, hx.own, rfl, ?_⟩
-            rw [BitVec.ofNat_toNat, BitVec.setWidth_eq]
-            exact List.mem_cons.2 (.inl x.opened.hnf.symm)
-          · obtain ⟨n, h, s⟩ := g.used i hi; exact ⟨n, h, keep s⟩
-        · have := liveFrom_spend L.used a old L.made 0 (Nat.zero_le _) (n := x.note) (by simpa using hn)
-          simp only [Notes.live, Notes.spend, real, Bool.false_eq_true, ite_false, v, ← asset]
-          exact this
+    rcases input_unspent g x hx known fresh real with ⟨hn, old⟩ | b
+    rotate_left
+    · exact .inr b
+    refine .inl ⟨⟨g.shaped, g.roots, fun i hi => ?_⟩, fun a => ?_⟩
+    · simp only [Notes.spend, real, Bool.false_eq_true, ite_false, List.mem_cons] at hi
+      rcases hi with rfl | hi
+      · refine ⟨_, hn, x.opened.skSpend, x.opened.guardRoot, x.opened.hsk, x.opened.hguard, hx.pk, hx.own, rfl, ?_⟩
+        rw [BitVec.ofNat_toNat, BitVec.setWidth_eq]
+        exact List.mem_cons.2 (.inl x.opened.hnf.symm)
+      · obtain ⟨n, h, s⟩ := g.used i hi; exact ⟨n, h, keep s⟩
+    · have := liveFrom_spend L.used a old L.made 0 (Nat.zero_le _) (n := x.note) (by simpa using hn)
+      simp only [Notes.live, Notes.spend, real, Bool.false_eq_true, ite_false, v, ← asset]
+      exact this
 
 /-- What inputs have of an asset. -/
 def taken (a : List Word) : List (Input d scope) → Nat
@@ -314,24 +330,29 @@ def Notes.act (L : Notes) (t : Act d scope) : Option Notes :=
   (L.spendAll t.ins).map fun M =>
     { M with made := M.made ++ t.outs, anchors := pool5Root d (leavesOf (M.made ++ t.outs)) :: M.anchors }
 
+/-- Notes are added, and the new root is kept. -/
+theorem Good.grow {Q : Asked} {L : Notes} (g : Good Q d scope L) {l : List Note} (h : ∀ n ∈ l, n.Shaped ∧ Q note5Tag n.block) :
+    Good Q d scope { L with made := L.made ++ l, anchors := pool5Root d (leavesOf (L.made ++ l)) :: L.anchors } := by
+  refine ⟨fun n hn => ?_, fun a ha => ?_, fun i hi => ?_⟩
+  · rcases List.mem_append.1 hn with hn | hn
+    · exact g.shaped n hn
+    · exact h n hn
+  · rcases List.mem_cons.1 ha with rfl | ha
+    · exact ⟨(L.made ++ l).length, by rw [List.take_length]⟩
+    · obtain ⟨k, rfl⟩ := g.roots a ha
+      refine ⟨min k L.made.length, ?_⟩
+      rw [List.take_append_of_le_length (Nat.min_le_right _ _), ← List.take_take, List.take_length]
+  · obtain ⟨n, hn, s⟩ := g.used i hi
+    exact ⟨n, by rw [List.getElem?_append_left (List.getElem?_eq_some_iff.1 hn).1]; exact hn, s⟩
+
 theorem act_ok {Q : Asked} {L L' : Notes} {t : Act d scope} (g : Good Q d scope L) (hq : t.Hashed Q) (h : L.act t = some L') :
     (Good Q d scope L' ∧ ∀ a, L'.live a + taken a t.ins = L.live a + total a t.outs) ∨ ∃ x ∈ t.ins, Break Q d L.made x := by
   simp only [Notes.act, Option.map_eq_some_iff] at h
   obtain ⟨M, hM, rfl⟩ := h
-  refine (spendAll_ok t.ins g hq.ins hM).imp (fun ⟨gM, _, v⟩ => ⟨⟨fun n hn => ?_, fun a ha => ?_, fun i hi => ?_⟩, fun a => ?_⟩) id
-  · rcases List.mem_append.1 hn with hn | hn
-    · exact gM.shaped n hn
-    · exact hq.outs n hn
-  · rcases List.mem_cons.1 ha with rfl | ha
-    · exact ⟨(M.made ++ t.outs).length, by rw [List.take_length]⟩
-    · obtain ⟨k, rfl⟩ := gM.roots a ha
-      refine ⟨min k M.made.length, ?_⟩
-      rw [List.take_append_of_le_length (Nat.min_le_right _ _), ← List.take_take, List.take_length]
-  · obtain ⟨n, hn, s⟩ := gM.used i hi
-    exact ⟨n, by rw [List.getElem?_append_left (List.getElem?_eq_some_iff.1 hn).1]; exact hn, s⟩
-  · have := v a
-    have := liveFrom_append M.used a M.made t.outs 0 gM.used_lt
-    simp only [Notes.live] at *; omega
+  refine (spendAll_ok t.ins g hq.ins hM).imp (fun ⟨gM, _, v⟩ => ⟨gM.grow hq.outs, fun a => ?_⟩) id
+  have := v a
+  have := liveFrom_append M.used a M.made t.outs 0 gM.used_lt
+  simp only [Notes.live] at *; omega
 
 /-- Legs, one after another: the ledger, and what the account holds of each asset. -/
 def Notes.acts : Notes → (List Word → Int) → List (Act d scope) → Option (Notes × (List Word → Int))
@@ -394,6 +415,6 @@ forgotten in between it is accepted. -/
         Option.isSome_some]
   · cases hA
 
-#assert_std_axioms Note.cm_inj consume_ok spendAll_ok act_ok live_covered tooth_double_spend
+#assert_std_axioms Note.cm_inj Good.opened_at input_unspent Good.grow consume_ok spendAll_ok act_ok live_covered tooth_double_spend
 
 end PanZk.Pool.NoteLedger
