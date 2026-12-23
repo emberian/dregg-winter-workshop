@@ -1153,7 +1153,7 @@ mod tests {
     };
     use crate::defeasible_intent::{
         bit_of, policy_program, prove_defeasible_policy, wf_bits, PolicyFactInput,
-        PolicyWindowInput, ATOM_KYC_TIER2, ATOM_MERKLE_ANCHOR_OK, ATOM_QUOTE_FRESH,
+        PolicyTerms, PolicyWindowInput, ATOM_KYC_TIER2, ATOM_MERKLE_ANCHOR_OK, ATOM_QUOTE_FRESH,
         DEFEASIBLE_POLICY_SEMBOOK, SCHEMA_DEFEASIBLE_POLICY_V1,
     };
     use crate::residual_membrane::{
@@ -1266,6 +1266,7 @@ mod tests {
             required_commit48: Some(def_cert.bus_commit48()),
             kind: SemBusPredicateKind::DefeasiblePolicy {
                 required_supported_mask: bit_of(ATOM_KYC_TIER2),
+                terms: PolicyTerms::of(fact_in, win_in),
             },
         };
         let dis_def = SemBusPredicateDischarge {
@@ -1755,6 +1756,7 @@ mod tests {
             required_commit48: Some(def_cert.bus_commit48()),
             kind: SemBusPredicateKind::DefeasiblePolicy {
                 required_supported_mask: bit_of(ATOM_KYC_TIER2),
+                terms: PolicyTerms::of(fact_in, win_in),
             },
         };
         let dis = SemBusPredicateDischarge {

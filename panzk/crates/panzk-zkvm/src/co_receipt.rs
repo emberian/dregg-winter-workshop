@@ -62,7 +62,7 @@ use crate::bushel_host::{
 };
 use crate::dark_batch::{DarkBatchError, DarkFbaSettlement, DarkSettled, edge_flows, verify_dark_fba_settlement};
 use crate::defeasible_intent::{
-    ATOM_FILL_AUTHORIZED, DefeasiblePolicyCert, PolicyWindowInput, WfStatus, policy_program,
+    ATOM_FILL_AUTHORIZED, DefeasiblePolicyCert, PolicyTerms, PolicyWindowInput, WfStatus, policy_program,
     status_bits, verify_defeasible_policy, wf_bits,
 };
 use crate::layerless_spine::{
@@ -415,9 +415,10 @@ pub enum SemBusPredicateKind {
         required_pre_root: Option<[u64; 4]>,
         bind_amount_to_arg0: bool,
     },
-    /// Lean-emitted `DefeasibleReasonsAndIntention` 3-valued coalgebraic policy (`defeasible_policy.sembook`).
+    /// The policy book of `DefeasibleReasonsAndIntention` (`defeasible_policy.sembook`), on inputs of the maker's terms.
     DefeasiblePolicy {
         required_supported_mask: u64,
+        terms: PolicyTerms,
     },
     /// Closed `.zolean` theorem (`ZkLean` or `ZkHol`, zero `sorryAx`) exporting a `DRGLINK/BUS/v1` port.
     ZoleanTheorem {
@@ -459,7 +460,7 @@ impl SemBusPredicatePin {
 
     pub fn to_wire_bytes(&self) -> Vec<u8> {
         let mut out = WireWriter::new();
-        out.raw(b"SBP1");
+        out.raw(b"SBP2");
         out.u64(self.bus_schema);
         match &self.required_commit48 {
             Some(c) => {
@@ -483,9 +484,10 @@ impl SemBusPredicatePin {
                 }
                 out.flag(*bind_amount_to_arg0);
             }
-            SemBusPredicateKind::DefeasiblePolicy { required_supported_mask } => {
+            SemBusPredicateKind::DefeasiblePolicy { required_supported_mask, terms } => {
                 out.u8(1);
                 out.u64(*required_supported_mask);
+                out.raw(&terms.to_bytes());
             }
             SemBusPredicateKind::ZoleanTheorem { domain, env_root, goal_expr_hash } => {
                 out.u8(2);
@@ -530,7 +532,7 @@ impl SemBusPredicatePin {
 
     pub fn from_wire_bytes(bytes: &[u8]) -> Result<Self, WireError> {
         let mut r = WireReader::new(bytes)?;
-        if r.take(4)? != b"SBP1" {
+        if r.take(4)? != b"SBP2" {
             return Err(WireError::Invalid("SemBusPredicatePin magic"));
         }
         let bus_schema = r.u64()?;
@@ -551,7 +553,7 @@ impl SemBusPredicatePin {
                 let bind_amount_to_arg0 = r.flag()?;
                 SemBusPredicateKind::SemDslBook { vk, required_pre_root, bind_amount_to_arg0 }
             }
-            1 => SemBusPredicateKind::DefeasiblePolicy { required_supported_mask: r.u64()? },
+            1 => SemBusPredicateKind::DefeasiblePolicy { required_supported_mask: r.u64()?, terms: PolicyTerms::from_bytes(r.arr()?) },
             2 => {
                 let domain = match r.u8()? {
                     0 => ZoleanDomain::ZkLean,
@@ -797,7 +799,7 @@ impl SemBusPredicateDischarge {
                 Ok(())
             }
             (
-                SemBusPredicateKind::DefeasiblePolicy { required_supported_mask },
+                SemBusPredicateKind::DefeasiblePolicy { required_supported_mask, terms },
                 SemBusDischargePayload::DefeasiblePolicy(cert),
             ) => {
                 if cert.profile != profile || cert.bus_schema != pin.bus_schema {
@@ -813,7 +815,10 @@ impl SemBusPredicateDischarge {
                 verify_defeasible_policy(cert).map_err(|e| {
                     CoReceiptError::SemBusPredicateRejected(format!("DefeasiblePolicy rejected: {e:?}"))
                 })?;
-                // Bind certified fill amount directly to the co-receipt's `traded_amount` (`M-8`)!
+                if !terms.admit(cert.statement.arg0, cert.statement.arg1) {
+                    return Err(CoReceiptError::SemBusPredicateRejected("DefeasiblePolicy inputs are not of the maker's terms".into()));
+                }
+                // The certified fill is the co-receipt's `traded_amount` (`M-8`).
                 let win = PolicyWindowInput::unpack_raw(cert.statement.arg1);
                 if u64::from(win.fill_amount) != traded_amount {
                     return Err(CoReceiptError::SemBusPredicateRejected(format!(

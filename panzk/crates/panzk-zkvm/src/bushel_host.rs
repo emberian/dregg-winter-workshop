@@ -86,6 +86,7 @@ use crate::bundle::{
     prove_word_bundle_zk, prove_word_bundle_zk_with_context, verify_word_bundle_zk,
     verify_word_bundle_zk_with_context,
 };
+use crate::defeasible_intent::{PolicyTerms, PolicyWindowInput, SCHEMA_DEFEASIBLE_POLICY_V1};
 use crate::residual_membrane::{
     MembraneFillProof, MembraneFillStatement, ResidualCircuitVk, SemDslMembraneVk,
     verify_membrane_fill, verify_semdsl_membrane_fill,
@@ -1778,8 +1779,8 @@ pub struct BushelHost<A: CallAuthenticator, F: FloorChecker> {
     /// strictly keyed by `CellId = (BushelId, InstanceId)` so freezing/migrating one cell NEVER
     /// freezes sibling cells or the class.
     anchors: BTreeMap<CellId, AnchorSlot>,
-    /// Verified `SVB6` `SemDsl` issuer transfer-hook books indexed by `vk_digest` (`MetaState.transfer_hook`).
-    issuer_hooks: BTreeMap<Digest50, SemDslMembraneVk>,
+    /// Verified `SVB6` `SemDsl` issuer transfer-hook books, with the issuer's terms, by the digest [`BushelHost::register_issuer_hook`] returns.
+    issuer_hooks: BTreeMap<Digest50, (SemDslMembraneVk, Option<PolicyTerms>)>,
     /// The ordering domain this host is the anchor of.
     home: OrderingDomain,
     /// The capabilities each object holds in its slots.
@@ -2436,16 +2437,20 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         (0, vacant_commit(b, i))
     }
 
-    /// Register a verified `SVB6` `SemDsl` issuer transfer-hook book (`MetaState.transfer_hook`),
-    /// returning its canonical `50 B` verifying-key digest.
-    pub fn register_issuer_hook(&mut self, vk: SemDslMembraneVk) -> Digest50 {
-        let digest = vk.vk_digest;
-        self.issuer_hooks.insert(digest, vk);
-        digest
+    /// Register the book of an issuer's transfer hook, and return the digest that the issuer's class pins (`MetaState.transfer_hook`).
+    ///
+    /// Of the policy book the trader proves whichever inputs it likes, so the issuer's digest is of its terms too, and a policy without any is no hook.
+    pub fn register_issuer_hook(&mut self, vk: SemDslMembraneVk, terms: Option<PolicyTerms>) -> Result<Digest50, HostError> {
+        if terms.is_some() != (vk.bus_schema == SCHEMA_DEFEASIBLE_POLICY_V1) {
+            return Err(HostError::PeerDisagrees { what: "an issuer's terms are the policy book's, and it has some" });
+        }
+        let digest = terms.map_or(vk.vk_digest, |t| digest50(b"bushel.issuer_hook.terms.v1", &[&vk.vk_digest, &t.to_bytes()]));
+        self.issuer_hooks.insert(digest, (vk, terms));
+        Ok(digest)
     }
 
-    /// Look up a registered `SVB6` issuer transfer-hook book by its `50 B` digest.
-    pub fn issuer_hook(&self, digest: &Digest50) -> Option<&SemDslMembraneVk> {
+    /// The book of a registered hook, and the issuer's terms.
+    pub fn issuer_hook(&self, digest: &Digest50) -> Option<&(SemDslMembraneVk, Option<PolicyTerms>)> {
         self.issuer_hooks.get(digest)
     }
 
@@ -3403,14 +3408,14 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             let Some(hook_digest) = self.classes.get(&d.asset).and_then(|c| c.0.transfer_hook) else {
                 continue;
             };
-            let Some(vk) = self.issuer_hooks.get(&hook_digest) else {
+            let Some((vk, terms)) = self.issuer_hooks.get(&hook_digest) else {
                 return Err(HostError::PeerDisagrees {
                     what: "issuer transfer hook book not registered on host",
                 });
             };
             let matched_dedicated = discharges.iter().find(|h| {
                 h.asset == d.asset
-                    && h.stmt.vk_digest == hook_digest
+                    && h.stmt.vk_digest == vk.vk_digest
                     && h.stmt.bus_commit48 == h.commit48
                     && &h.action_digest == expected_action_digest
                     && h.traded_amount == expected_traded_amount
@@ -3421,10 +3426,12 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                         what: "issuer transfer hook discharge already consumed (replay)",
                     });
                 }
-                if h.stmt.bus_schema == crate::defeasible_intent::SCHEMA_DEFEASIBLE_POLICY_V1 {
-                    let win = crate::defeasible_intent::PolicyWindowInput::unpack_raw(
-                        h.stmt.sem_statement.arg1,
-                    );
+                if let Some(terms) = terms {
+                    let (a0, a1) = (h.stmt.sem_statement.arg0, h.stmt.sem_statement.arg1);
+                    if !terms.admit(a0, a1) {
+                        return Err(HostError::PeerDisagrees { what: "issuer transfer hook inputs are not of the issuer's terms" });
+                    }
+                    let win = PolicyWindowInput::unpack_raw(a1);
                     if u64::from(win.fill_amount) != expected_traded_amount {
                         return Err(HostError::PeerDisagrees {
                             what: "issuer transfer hook fill_amount does not match traded_amount",
@@ -9358,7 +9365,7 @@ mod tests {
         use crate::co_receipt::IssuerHookDischarge;
         use crate::defeasible_intent::{
             ATOM_KYC_TIER2, ATOM_MERKLE_ANCHOR_OK, ATOM_QUOTE_FRESH, DEFEASIBLE_POLICY_SEMBOOK,
-            PolicyFactInput, PolicyWindowInput, SCHEMA_DEFEASIBLE_POLICY_V1, bit_of,
+            PolicyFactInput, bit_of,
         };
         use crate::residual_membrane::{
             SemDslMembraneVk, capture_semdsl_membrane, prove_semdsl_membrane_fill,
@@ -9381,7 +9388,19 @@ mod tests {
             SCHEMA_DEFEASIBLE_POLICY_V1,
         )
         .expect("decode Lean-emitted SVB6 hook book");
-        let hook_digest = host.register_issuer_hook(hook_vk);
+        let facts = PolicyFactInput {
+            base_facts: (bit_of(ATOM_KYC_TIER2) | bit_of(ATOM_QUOTE_FRESH) | bit_of(ATOM_MERKLE_ANCHOR_OK)) as u8,
+            observed_slippage_bps: 20,
+            max_slippage_bps: 50,
+            now_slot_low: 100,
+        };
+        let window = PolicyWindowInput { expiry_slot_low: 200, fill_amount: 100, max_fill_amount: 500 };
+        assert!(host.register_issuer_hook(hook_vk.clone(), None).is_err());
+        let hook_digest = host.register_issuer_hook(hook_vk.clone(), Some(PolicyTerms::of(facts, window))).unwrap();
+        // Another asset's issuer has the same book, and a smaller largest fill.
+        let strict = PolicyTerms { max_fill_amount: 100, ..PolicyTerms::of(facts, window) };
+        let strict_digest = host.register_issuer_hook(hook_vk, Some(strict)).unwrap();
+        assert_ne!(hook_digest, strict_digest);
 
         // Register asset class `HOOKED_ASSET` pinning `transfer_hook = Some(hook_digest)`.
         const HOOKED_ASSET: BushelId = 77;
@@ -9444,23 +9463,10 @@ mod tests {
             salt,
         )
         .expect("capture SVB6 issuer hook membrane");
-        let a0 = PolicyFactInput {
-            base_facts: (bit_of(ATOM_KYC_TIER2) | bit_of(ATOM_QUOTE_FRESH) | bit_of(ATOM_MERKLE_ANCHOR_OK)) as u8,
-            observed_slippage_bps: 20,
-            max_slippage_bps: 50,
-            now_slot_low: 100,
-        }
-        .pack();
-        let a1 = PolicyWindowInput {
-            expiry_slot_low: 200,
-            fill_amount: 100,
-            max_fill_amount: 500,
-        }
-        .pack();
         let (stmt, proof) = prove_semdsl_membrane_fill(
             &captured,
-            a0,
-            a1,
+            facts.pack(),
+            window.pack(),
             BinZkProfile::Everyday80,
             [0x42u8; 32],
         )
@@ -9527,6 +9533,14 @@ mod tests {
                 BinZkProfile::Everyday80,
             )
             .is_err());
+
+        // The proof is good, and its trader took a larger fill than this asset's issuer allows.
+        host.classes.get_mut(&HOOKED_ASSET).unwrap().0.transfer_hook = Some(strict_digest);
+        assert_eq!(
+            host.verify_issuer_hooks_for_deltas(&balanced_hooked, &[discharge.clone()], BinZkProfile::Everyday80),
+            Err(HostError::PeerDisagrees { what: "issuer transfer hook inputs are not of the issuer's terms" })
+        );
+        host.classes.get_mut(&HOOKED_ASSET).unwrap().0.transfer_hook = Some(hook_digest);
 
         host.consumed_issuer_hooks.insert((discharge.asset, discharge.commit48));
         assert_eq!(

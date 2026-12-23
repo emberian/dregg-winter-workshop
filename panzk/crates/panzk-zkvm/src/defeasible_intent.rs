@@ -293,6 +293,53 @@ impl PolicyWindowInput {
     }
 }
 
+/// What whoever pins the policy settles of its public inputs. The program decides whether they authorize a fill; it cannot know whether they are
+/// true, and the one who proves chooses them. So a receiver accepts only inputs that agree with the pin.
+///
+/// The observed slippage, the time and the fill are left to the prover. The receiver compares the fill with the amount that is traded, and has its
+/// own expiry: the times here are the low 16 bits of slots, which come round again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PolicyTerms {
+    /// The base facts, all of them: a halt that is missing here may not be claimed absent by anybody else.
+    pub base_facts: u8,
+    pub max_slippage_bps: u16,
+    pub expiry_slot_low: u16,
+    pub max_fill_amount: u16,
+}
+
+impl PolicyTerms {
+    /// The terms that the inputs `(facts, window)` of a policy are of.
+    pub const fn of(facts: PolicyFactInput, window: PolicyWindowInput) -> Self {
+        Self {
+            base_facts: facts.base_facts,
+            max_slippage_bps: facts.max_slippage_bps,
+            expiry_slot_low: window.expiry_slot_low,
+            max_fill_amount: window.max_fill_amount,
+        }
+    }
+
+    pub const fn to_bytes(self) -> [u8; 7] {
+        let ([a, b], [c, d], [e, f]) = (self.max_slippage_bps.to_le_bytes(), self.expiry_slot_low.to_le_bytes(), self.max_fill_amount.to_le_bytes());
+        [self.base_facts, a, b, c, d, e, f]
+    }
+
+    pub const fn from_bytes([base_facts, a, b, c, d, e, f]: [u8; 7]) -> Self {
+        Self {
+            base_facts,
+            max_slippage_bps: u16::from_le_bytes([a, b]),
+            expiry_slot_low: u16::from_le_bytes([c, d]),
+            max_fill_amount: u16::from_le_bytes([e, f]),
+        }
+    }
+
+    /// Whether the public inputs of a certificate are of these terms.
+    pub fn admit(&self, a0: u64, a1: u64) -> bool {
+        PolicyFactInput::pad_ok(a0)
+            && PolicyWindowInput::pad_ok(a1)
+            && *self == Self::of(PolicyFactInput::unpack_raw(a0), PolicyWindowInput::unpack_raw(a1))
+    }
+}
+
 /// Compute ground fact bitmask from packed `(a0, a1)` matching Lean `policyFactsMask`.
 pub const fn policy_facts_mask(a0: u64, a1: u64) -> u64 {
     let f = PolicyFactInput::unpack_raw(a0);
@@ -1491,6 +1538,38 @@ mod tests {
             .expect("renewed policy must prove cleanly");
         DefeasibleBusPortLink::verify_with_cert(&cert, fact.pack(), win.pack(), salt)
             .expect("renewed DRGLINK/BUS/v1 certificate must link cleanly");
+    }
+
+    /// Each input here authorizes the fill by the policy, and only those that keep the maker's terms are for this pin.
+    #[test]
+    fn a_prover_does_not_choose_the_makers_terms() {
+        let facts = PolicyFactInput {
+            base_facts: (bit_of(ATOM_KYC_TIER2) | bit_of(ATOM_QUOTE_FRESH) | bit_of(ATOM_MERKLE_ANCHOR_OK)) as u8,
+            observed_slippage_bps: 15,
+            max_slippage_bps: 40,
+            now_slot_low: 100,
+        };
+        let window = PolicyWindowInput { expiry_slot_low: 200, fill_amount: 10, max_fill_amount: 50 };
+        let authorized = |f: PolicyFactInput, w: PolicyWindowInput| admits_atom(&policy_program(f.pack(), w.pack()), ATOM_FILL_AUTHORIZED);
+        let terms = PolicyTerms::of(facts, window);
+        assert_eq!(PolicyTerms::from_bytes(terms.to_bytes()), terms);
+        for (f, w) in [
+            (facts, window),
+            (PolicyFactInput { observed_slippage_bps: 40, now_slot_low: 200, ..facts }, PolicyWindowInput { fill_amount: 50, ..window }),
+        ] {
+            assert!(authorized(f, w) && terms.admit(f.pack(), w.pack()));
+        }
+        for (f, w) in [
+            (PolicyFactInput { observed_slippage_bps: 9_000, max_slippage_bps: 9_000, ..facts }, window),
+            (PolicyFactInput { now_slot_low: 300, ..facts }, PolicyWindowInput { expiry_slot_low: 300, ..window }),
+            (facts, PolicyWindowInput { fill_amount: 60, max_fill_amount: 60, ..window }),
+        ] {
+            assert!(authorized(f, w) && !terms.admit(f.pack(), w.pack()));
+        }
+        // The maker said that there is a halt. The same inputs without it are authorized, and are not the maker's.
+        let halted = PolicyFactInput { base_facts: facts.base_facts | bit_of(ATOM_HALT_SIGNAL) as u8, ..facts };
+        assert!(!authorized(halted, window) && !PolicyTerms::of(halted, window).admit(facts.pack(), window.pack()));
+        assert!(!terms.admit(facts.pack() | 1 << 60, window.pack()));
     }
 
     #[test]
