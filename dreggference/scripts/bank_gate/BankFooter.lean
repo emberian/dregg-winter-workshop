@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 /-!
-Conditional binding for BankFooter.sol. Model the 20-byte prefixes hashed
+Conditional binding for BankFooter.sol (retired; in Git at fe6d9a543). Model the 20-byte prefixes hashed
 at *both* levels, including the parent/count commitment. Opaque siblings
 may differ in their remaining bytes. Binding applies only to visible
 preimages in the two compared trees. This is not global injectivity.

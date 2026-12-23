@@ -1,12 +1,15 @@
 # Checking a PanZK bank packet with native Ethereum hashes
 
-[Measurements](solana-bank-keccak.json) · [Run10 and its assumptions](solana-bank-joint.md) · [Packet reader](../../dreggference/scripts/bank_gate/BankPacket.sol) · [Sampling law](../../panzk/research/bank/Sampling.lean)
+[Measurements](solana-bank-keccak.json) · [Run10 and its assumptions](solana-bank-joint.md) · Packet reader (`BankPacket.sol`) · [Sampling law](../../panzk/research/bank/Sampling.lean)
 
 Two fresh public proofs cover the same local Agave banks in opposite orders.
 They answer three requests, one credit and two expiries. Each proof has a
 single signed local Osaka transaction that reads the original packet and
 checks the hash work. Rust checks the complete Slab arithmetic. The Osaka
-reader has no power to release funds.
+reader has no power to release funds. Its Solidity was retired on
+23 December 2026 and is in Git:
+`git show fe6d9a543:dreggference/scripts/bank_gate/BankPacket.sol`, with
+`BankSampling.sol`, `KeccakOpenings.sol` and `TranscriptReplay.sol` beside it.
 
 | Signed packet check | Credit then expiry | Expiry then credit |
 |---|---:|---:|
@@ -92,14 +95,14 @@ are valid. The generated wiring still rejects both.
    It does not interpret the JSON or select a canonical bank history.
 2. It reconstructs all 6,847 absorbed words from the original SIMD, wiring,
    claim-batch and PCS messages, fixed protocol constants and the statement.
-   The fixed [sampling schedule](../../dreggference/scripts/bank_gate/BankSampling.sol)
+   The fixed sampling schedule (`BankSampling.sol`)
    advances over arithmetic challenges, checks 20 low grinding bits and draws
    173 positions. Neither a transcript tape nor a claimed final frame is
    supplied to the contract.
 3. The sidecar contains one big-endian 16-bit position and one 40-byte
    omitted symbol per distinct first-stage query. Both sets of leaf indices
    must match the draws, with the second projected by shifting right three.
-   The [Merkle check](../../dreggference/scripts/bank_gate/KeccakOpenings.sol)
+   The Merkle check (`KeccakOpenings.sol`)
    enforces strict order, exact path consumption and both roots taken from
    the transcript. Lean proves the cardinality and coverage argument and
    bitmap index bounds. The Solidity implementation and its fixed schedule

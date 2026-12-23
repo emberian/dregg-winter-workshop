@@ -3,7 +3,7 @@ import Std
 /-!
 The EVM compressor runs six independent 32-bit states inside one 256-bit
 word. Each lane has eight internal guard bits. These lemmas justify the
-addition spacing and four masked rotate constants in AccountXof.sol.
+addition spacing and four masked rotate constants in AccountXof.sol (retired; in Git at fe6d9a543).
 They do not verify the Solidity compiler, schedule or complete BLAKE3.
 -/
 namespace AccountXof

@@ -2,12 +2,18 @@
 
 **Local result, 15 December 2026.** On private Osaka Anvil, the original
 ReverseOrigin constructor
-received the address of [BankGate](../../dreggference/scripts/bank_gate/BankGate.sol)
+received the address of BankGate
 as its immutable publication authority. Sending a root from the earlier
 signer failed. A courier without a validator or publisher key supplied
 public inputs. The EVM authenticated the bank, derived the winning
 record, released 10¹⁵ test wei to a solver and returned 10¹⁵ to each
 of two separate makers. A refund is counted only after collection.
+
+The gate's nine Solidity contracts were retired on 23 December 2026:
+contracts in this repository are now written and proved in Jaune. Their
+last text is in Git, for example
+`git show fe6d9a543:dreggference/scripts/bank_gate/BankGate.sol`.
+The Lean checks and the recorded replays below remain.
 
 The runner funded fresh
 escrows with exactly the terms of [local Agave 4.5.0 captures](frozen-bank.md).
@@ -26,19 +32,19 @@ Tables below preserve the earlier controls.
 1. The receiver enrolls a positive-stake genesis validator, network, shred
    version, program and approved deployment. The gate derives the
    Everyday80 pool address and checks the target scope. It recognizes one
-   origin contract. [FastCert](../../dreggference/scripts/bank_gate/FastCert.sol)
+   origin contract. FastCert
    forms the notarization message from block, slot and version on the EVM,
    expands it with SHA-256 and verifies the BLS pairing. The accepted
    profile is one validator with all stake and assumed proof of possession,
    a fixed bitmap and slots 1–127 under the fixture's epoch policy.
-2. [BankFooter](../../dreggference/scripts/bank_gate/BankFooter.sol) opens
+2. BankFooter opens
    the certified BlockId to its own frozen bank, timestamp and last tick.
    This assumes valid execution and the tested component layout, including
    one FEC set for the footer and another for the last tick. Internal tree
    hashing uses 20-byte prefixes. An RPC slot is insufficient.
-3. [ImageBook](../../dreggference/scripts/bank_gate/ImageBook.sol) accepts
+3. ImageBook accepts
    public account bytes, computes every 2,048-byte BLAKE3-XOF result via
-   [AccountXof](../../dreggference/scripts/bank_gate/AccountXof.sol) and
+   AccountXof and
    memoizes its digest by account key. There is no curator registration key.
    Verified interior chunks are reusable. Zero lamports denote absence.
    Each nonempty image includes the executable flag, owner and address.

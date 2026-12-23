@@ -2,7 +2,7 @@
 import Std
 
 /-!
-Arithmetic underlying BankGate.mix. Eight packed 32-bit lanes per
+Arithmetic underlying mix in BankGate.sol (retired; in Git at fe6d9a543). Eight packed 32-bit lanes per
 half of each word. Each coordinate is decoded as a little-endian u16.
 The native EVM uses checked + and -; these bounds are needed as well
 as correctness modulo 2^16. No claim of compiler refinement.

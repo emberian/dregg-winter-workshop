@@ -94,8 +94,9 @@ transaction checked the original packet's sampling and Merkle paths at
 13,115,150 gas. Field arithmetic remains in Rust and the experimental
 suite requires an independent security analysis.
 
-The direct [ImageBook](../../dreggference/scripts/bank_gate/ImageBook.sol)
-can also benefit. Its optional [constant generator](../../dreggference/scripts/bank_gate/zero_book.rs)
+The direct ImageBook
+can also benefit. Its optional constant generator (`zero_book.rs`, retired
+with the contracts and in Git at `fe6d9a543`)
 precomputes 21 aligned zero spans in the direct gate's smaller tiling.
 Each entry is keyed by the exact offset, length and SHA-256 of the data.
 A changed byte misses the entry and goes through ordinary EVM evaluation.
