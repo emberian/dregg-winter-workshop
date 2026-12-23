@@ -3,7 +3,7 @@
 //! (`1 <= prefix_len < cdj_len <= 512`).
 //!
 //! Mirrors `PanZk.Passkey.Program` (`Shape.plan`, `Shape.mismatch`) and `PanZk.Passkey.DfaXorAnd`
-//! (`dfaCircuit`) directly from the Lean-pinned `cdj_dfa.dsig.cbor` transition table so any valid
+//! (`dfaCircuitFrom`) directly from the Lean-pinned `cdj_dfa.dsig.cbor` transition table so any valid
 //! WebAuthn origin, challenge length, and `clientDataJSON` length up to 512 bytes works without a
 //! hardcoded length table.
 
@@ -466,7 +466,7 @@ pub fn generate_lowered_glue(cdj_len: usize, prefix_len: usize) -> Result<Circui
 }
 
 // ------------------------------------------------------------------------------------------------
-// Dynamic `cdj_xorand` builder from the Lean-pinned `cdj_dfa.dsig.cbor`
+// The clientDataJSON suffix circuit from the Lean-pinned `cdj_dfa.dsig.cbor`
 // ------------------------------------------------------------------------------------------------
 
 fn xor_lin(forms: &[Lin]) -> Lin {
@@ -564,8 +564,9 @@ fn pruned_minterms(
 /// `cdj[prefix.len()..cdj_len]`, starting from the deterministic public state reached after reading
 /// the public `prefix` (`stmt.prefix()`).
 ///
-/// Exact semantic equivalence to [`build_cdj_xorand`] on every `cdj` beginning with `prefix`,
-/// while eliminating every unreachable state and inactive byte minterm.
+/// On a `cdj` that begins with `prefix` its output is what `PanZk.Passkey.DfaXorAnd.dfaCircuit`'s is:
+/// states no byte reaches and bytes no live state reads have no rows. The Lean soundness theorem is
+/// about that circuit; this one is compared with the automaton in the tests.
 pub fn build_cdj_xorand_after_prefix(desc: &PiopDescriptor, prefix: &[u8], cdj_len: usize) -> Result<Circuit, String> {
     if cdj_len == 0 || cdj_len > MAX_CDJ_LEN {
         return Err(format!("clientDataJSON length {cdj_len} outside 1..={MAX_CDJ_LEN}"));
@@ -1056,135 +1057,6 @@ impl QuadCse {
         self.entries.push((row as u32, swap, *slot));
         *slot = id;
     }
-}
-
-/// Build the `PanZk.Passkey.DfaXorAnd.dfaCircuit` XOR-AND circuit for any `1 <= cdj_len <= 512`
-/// directly from the Lean-pinned `cdj_dfa` descriptor's preprocessed transition table.
-pub fn build_cdj_xorand(desc: &PiopDescriptor, cdj_len: usize) -> Result<Circuit, String> {
-    if cdj_len == 0 || cdj_len > MAX_CDJ_LEN {
-        return Err(format!("clientDataJSON length {cdj_len} outside 1..={MAX_CDJ_LEN}"));
-    }
-    let (_, delta_t) = desc.table("delta").ok_or("no delta table")?;
-    let (_, bnd) = desc.table("bnd").ok_or("no bnd table")?;
-    let pre = |t: &dsig_piop::ir::Table, name: &str| -> Result<Vec<u64>, String> {
-        let (ci, _) = t.column(name).ok_or_else(|| format!("no column {name}"))?;
-        Ok(t.preprocessed_values(ci).ok_or_else(|| format!("{name} not preprocessed"))?.into_iter().map(Fp::value).collect())
-    };
-    let (st_col, sym_col, nxt_col, acc_col) = (pre(delta_t, "st")?, pre(delta_t, "sym")?, pre(delta_t, "nxt")?, pre(delta_t, "acc")?);
-    let init = pre(bnd, "init_st")?[0] as usize;
-    let num_states = st_col.iter().chain(&nxt_col).copied().max().unwrap_or(0) as usize + 1;
-    let mut step = vec![[0usize; 256]; num_states];
-    let mut acc_st = vec![false; num_states];
-    for i in 0..st_col.len() {
-        let (q, a, n, ac) = (st_col[i] as usize, sym_col[i] as usize, nxt_col[i] as usize, acc_col[i] == 1);
-        if a < 256 {
-            step[q][a] = n;
-            if ac {
-                acc_st[n] = true;
-            }
-        }
-    }
-    // Absorbing non-accepting sink state (every byte loops to itself and never accepts).
-    let sink = (0..num_states)
-        .find(|&q| !acc_st[q] && (0..256).all(|a| step[q][a] == q))
-        .ok_or("no absorbing sink state in cdj_dfa")?;
-
-    let sts: Vec<usize> = (0..num_states).filter(|&q| q != sink).collect();
-    let mut st_pos = HashMap::with_capacity(sts.len());
-    for (idx, &q) in sts.iter().enumerate() {
-        st_pos.insert(q, idx);
-    }
-
-    // Group bytes into equivalence classes by their transition column on `sts`.
-    let cols: Vec<Vec<usize>> = (0..256).map(|a| sts.iter().map(|&q| step[q][a]).collect()).collect();
-    let mut reps = Vec::new();
-    let mut members: Vec<Vec<usize>> = Vec::new();
-    let mut class_of = [0usize; 256];
-    for a in 0..256 {
-        if let Some(ci) = reps.iter().position(|&r| cols[r] == cols[a]) {
-            class_of[a] = ci;
-            members[ci].push(a);
-        } else {
-            let ci = reps.len();
-            reps.push(a);
-            members.push(vec![a]);
-            class_of[a] = ci;
-        }
-    }
-    // Precompute transitions `(target_idx -> Vec<(src_idx, Vec<class_idx>)>)`.
-    let mut tbl: Vec<Vec<(usize, Vec<usize>)>> = vec![Vec::new(); sts.len()];
-    for (ti, &t) in sts.iter().enumerate() {
-        for (qi, &q) in sts.iter().enumerate() {
-            let cs: Vec<usize> = reps.iter().enumerate().filter(|&(_, &r)| step[q][r] == t).map(|(ci, _)| ci).collect();
-            if !cs.is_empty() {
-                tbl[ti].push((qi, cs));
-            }
-        }
-    }
-
-    let inputs = 8 * cdj_len;
-    let mut rows: Vec<Row> = Vec::new();
-    let mut next_wire = inputs;
-    let mut emit = |a: Lin, b: Lin, c: Lin| -> Lin {
-        let out = next_wire;
-        next_wire += 1;
-        rows.push(Row { out: out as u32, a, b, c });
-        Lin { c: false, ws: vec![out as u32] }
-    };
-
-    // Initial one-hot state.
-    let mut cur_st: Vec<Lin> = sts.iter().map(|&q| Lin { c: q == init, ws: Vec::new() }).collect();
-
-    for byte_idx in 0..cdj_len {
-        // One-hot decode 8 bits into 256 minterms (LSB first: bit `j` is wire `8 * byte_idx + j`).
-        let mut hs = vec![Lin { c: true, ws: Vec::new() }];
-        for bit_j in (0..8).rev() {
-            let b = Lin { c: false, ws: vec![(8 * byte_idx + bit_j) as u32] };
-            let mut next_hs = Vec::with_capacity(hs.len() * 2);
-            for h in &hs {
-                let p = emit(h.clone(), b.clone(), Lin { c: false, ws: Vec::new() });
-                next_hs.push(lin_add(h, &p));
-                next_hs.push(p);
-            }
-            hs = next_hs;
-        }
-        // Class wires (linear rows: `1 * (XOR of class minterms) + 0`).
-        let cls: Vec<Lin> = members
-            .iter()
-            .map(|ms| {
-                let sum = xor_lin(&ms.iter().map(|&a| hs[a].clone()).collect::<Vec<_>>());
-                emit(Lin { c: true, ws: Vec::new() }, sum, Lin { c: false, ws: Vec::new() })
-            })
-            .collect();
-        // Next one-hot state.
-        let mut next_st = Vec::with_capacity(sts.len());
-        for srcs in &tbl {
-            let mut pairs = Vec::with_capacity(srcs.len());
-            for (qi, cs) in srcs {
-                let c_sum = xor_lin(&cs.iter().map(|&ci| cls[ci].clone()).collect::<Vec<_>>());
-                let p = emit(cur_st[*qi].clone(), c_sum, Lin { c: false, ws: Vec::new() });
-                pairs.push(p);
-            }
-            next_st.push(xor_lin(&pairs));
-        }
-        cur_st = next_st;
-    }
-
-    // Acceptance after `512 - cdj_len` zero-byte padding steps.
-    let pad = MAX_CDJ_LEN - cdj_len;
-    let mut accepting_forms = Vec::new();
-    for (qi, &q0) in sts.iter().enumerate() {
-        let mut q = q0;
-        for _ in 0..pad {
-            q = step[q][0];
-        }
-        if acc_st[q] {
-            accepting_forms.push(cur_st[qi].clone());
-        }
-    }
-    let out_form = xor_lin(&accepting_forms);
-
-    Circuit::from_rows(inputs, rows, vec![out_form]).map_err(|e| format!("{e:?}"))
 }
 
 #[cfg(test)]
