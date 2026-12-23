@@ -15,7 +15,7 @@
 //! The program comes from the manifest Lean writes next to the descriptor
 //! (`lean/scripts/LinearFixtures.lean`, `<name>.lprog`), loaded under its pin.
 
-use crate::datalog::{Atom, Columns, Fact, Term};
+use crate::datalog::{Atom, Columns, Fact, Term, edb_rows};
 use crate::pinned::load_user;
 use dsig_field::keccak::turboshake256;
 use dsig_field::rng::XofRng;
@@ -334,11 +334,12 @@ pub fn assemble(p: &LinearProgram, edb: &[Fact], rows: &[Row], fin_births: &[u64
     let mut q = vec![0u64; io];
     q[..fin_births.len()].copy_from_slice(fin_births);
     push("final", "q".into(), q);
+    let edb_row = edb_rows(edb);
     for k in 0..p.pers_slots {
         let mut m = vec![0u64; ne];
         for t in 0..rows.len() {
             if let Some(f) = slot(t, |r| &r.pers, k) {
-                let j = edb.iter().position(|e| e == &f).ok_or("a persistent premise is not in the EDB")?;
+                let j = *edb_row.get(&f).ok_or("a persistent premise is not in the EDB")?;
                 m[j] += 1;
             }
         }

@@ -317,16 +317,18 @@ pub fn build_witness(p: &Program, edb: &[Fact], goal: &Fact) -> Result<(Columns,
     }
     let max_stratum = p.relations.iter().map(|r| r.stratum).fold(0, usize::max);
     let mut t = 1u64;
+    let mut is_fresh = vec![false; kh];
     for s in 0..=max_stratum {
         for _ in 0..=kh {
             let mut fresh: Vec<(usize, usize)> = Vec::new();
             for (r, d) in g.insts.iter().enumerate() {
                 if d.stratum == s
                     && !m[d.head]
-                    && !fresh.iter().any(|&(k, _)| k == d.head)
+                    && !is_fresh[d.head]
                     && d.pos.iter().all(|&k| m[k])
                     && d.neg.iter().all(|&k| !m[k])
                 {
+                    is_fresh[d.head] = true;
                     fresh.push((d.head, r));
                 }
             }

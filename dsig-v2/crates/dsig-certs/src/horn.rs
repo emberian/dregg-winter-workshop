@@ -19,7 +19,7 @@
 //! The fixtures (`brackets`, `ctl_fixture`, `nu_fixture`, `parity d1/d2`, `ring`) are the circuits `lean/scripts/HornFixtures.lean`
 //! emits, loaded under the pins it wrote.
 
-use crate::datalog::{Columns, DatalogCircuit, DatalogVerifyError, Fact, PROTOCOL, Program, Term, public_columns};
+use crate::datalog::{Columns, DatalogCircuit, DatalogVerifyError, Fact, PROTOCOL, Program, Term, edb_rows, public_columns};
 use crate::pinned::load_user;
 use dsig_field::rng::XofRng;
 use dsig_field::{Fp, Transcript};
@@ -408,12 +408,11 @@ pub fn build_gfp_witness(p: &Program, edb: &[Fact], goal: &Fact) -> Result<(Colu
     if e + order.len() > t_rows {
         return Err(format!("needs {} rows, the circuit has {t_rows}", e + order.len()));
     }
-    let row_of = |f: &Fact| -> usize {
-        match edb.iter().position(|g| g == f) {
-            Some(r) => r,
-            None => e + order.iter().position(|g| g == f).expect("support closure"),
-        }
-    };
+    let mut rows_by_fact = edb_rows(edb);
+    for (i, f) in order.iter().enumerate() {
+        rows_by_fact.entry(f).or_insert(e + i);
+    }
+    let row_of = |f: &Fact| rows_by_fact[f];
     // per row: rule and values, fact, body slots (fact, row)
     let mut rows: Vec<(Option<(usize, Vec<u64>)>, Fact, Vec<(Fact, usize)>)> =
         edb.iter().map(|f| (None, f.clone(), Vec::new())).collect();

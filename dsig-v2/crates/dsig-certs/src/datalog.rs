@@ -17,7 +17,7 @@ use dsig_field::keccak::turboshake256;
 use dsig_field::rng::XofRng;
 use dsig_field::{Fp, Transcript};
 use dsig_piop::{PiopDescriptor, PublicInputs, Witness, ZkPiopProof, ZkVerifyError, prove_zk, verify_zk_closed};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub const PROTOCOL: &[u8] = b"dsig-certs/datalog";
 
@@ -261,7 +261,7 @@ fn match_atom(width: usize, a: &Atom, f: &Fact, mut env: Vec<Option<u64>>) -> Op
 }
 
 /// Known-fact indices of each relation, ascending.
-type ByRel = std::collections::HashMap<u64, Vec<usize>>;
+type ByRel = HashMap<u64, Vec<usize>>;
 
 /// `bindings`: every way to match the body atoms in order against the known facts. Only facts of
 /// the atom's relation can match, so walking `by_rel` visits the same indices, in the same order,
@@ -311,6 +311,15 @@ fn derive_round(p: &Program, known: &mut Vec<Known>, seen: &mut HashSet<Fact>, t
             }
         }
     }
+}
+
+/// The row of each EDB fact: its first position in `edb`.
+pub(crate) fn edb_rows(edb: &[Fact]) -> HashMap<&Fact, usize> {
+    let mut rows = HashMap::with_capacity(edb.len());
+    for (i, f) in edb.iter().enumerate() {
+        rows.entry(f).or_insert(i);
+    }
+    rows
 }
 
 /// One table's public and committed columns, as canonical values.
@@ -365,12 +374,12 @@ pub fn build_witness(p: &Program, edb: &[Fact], goal: &Fact) -> Result<(Columns,
     if e + needed.len() > t_rows {
         return Err(format!("needs {} rows, the circuit has {t_rows}", e + needed.len()));
     }
-    let row_of = |i: usize| -> usize {
-        match known[i].just {
-            None => edb.iter().position(|f| f == &known[i].fact).expect("EDB fact"),
-            Some(_) => e + needed.iter().position(|&n| n == i).expect("needed fact"),
-        }
-    };
+    // Rows of the EDB facts and of the needed facts, by known-fact index.
+    let edb_row = edb_rows(edb);
+    let mut row_of: Vec<usize> = known.iter().map(|k| edb_row.get(&k.fact).copied().unwrap_or(0)).collect();
+    for (r, &i) in needed.iter().enumerate() {
+        row_of[i] = e + r;
+    }
     struct Slot {
         rel: u64,
         args: Vec<u64>,
@@ -390,7 +399,7 @@ pub fn build_witness(p: &Program, edb: &[Fact], goal: &Fact) -> Result<(Columns,
         let (ri, vals, body) = k.just.as_ref().expect("derived");
         let slots = body
             .iter()
-            .map(|&b| Slot { rel: known[b].fact.rel, args: known[b].fact.args.clone(), rank: known[b].rank, row: row_of(b) })
+            .map(|&b| Slot { rel: known[b].fact.rel, args: known[b].fact.args.clone(), rank: known[b].rank, row: row_of[b] })
             .collect();
         rows.push(Row { rule: Some((*ri, vals.clone())), fact: k.fact.clone(), rank: k.rank, slots });
     }
@@ -400,7 +409,7 @@ pub fn build_witness(p: &Program, edb: &[Fact], goal: &Fact) -> Result<(Columns,
     if rows.iter().any(|r| r.rank as usize >= rt) {
         return Err("a rank exceeds the range table".into());
     }
-    let goal_row = row_of(goal_idx);
+    let goal_row = row_of[goal_idx];
     let col = |f: &dyn Fn(usize, &Row) -> u64| -> Vec<u64> { rows.iter().enumerate().map(|(r, row)| f(r, row)).collect() };
     let s = |t: &str, c: String, v: Vec<u64>| (t.to_string(), c, v);
 

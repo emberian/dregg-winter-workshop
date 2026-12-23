@@ -394,21 +394,18 @@ impl Tape {
         for (&id, v) in self.base_ids.iter().zip(base) {
             w[id as usize] = v;
         }
+        // One batched multiplication per depth `1..=max_d`, its steps in tape order.
         let max_d = self.muls.iter().map(|m| m.depth).max().unwrap_or(0);
-        for d in 1..=max_d {
-            let mut idxs = Vec::new();
-            let mut lhs = Vec::new();
-            let mut rhs = Vec::new();
-            for step in &self.muls {
-                if step.depth == d {
-                    idxs.push(step.dst as usize);
-                    lhs.push(step.a.eval_sh(&w));
-                    rhs.push(step.b.eval_sh(&w));
-                }
-            }
+        let mut layers: Vec<Vec<&MulStep>> = vec![Vec::new(); usize::from(max_d) + 1];
+        for step in &self.muls {
+            layers[usize::from(step.depth)].push(step);
+        }
+        for layer in &layers[1..] {
+            let lhs: Vec<_> = layer.iter().map(|step| step.a.eval_sh(&w)).collect();
+            let rhs: Vec<_> = layer.iter().map(|step| step.b.eval_sh(&w)).collect();
             let prods = c.mul_fp_vec(&lhs, &rhs);
-            for (dst, p) in idxs.into_iter().zip(prods) {
-                w[dst] = p;
+            for (step, p) in layer.iter().zip(prods) {
+                w[step.dst as usize] = p;
             }
         }
         c.status()?;
