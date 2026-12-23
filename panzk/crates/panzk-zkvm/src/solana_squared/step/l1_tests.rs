@@ -270,3 +270,78 @@ fn a_proof_is_of_its_batch_and_its_target() {
         }
     }
 }
+
+/// What a proof for L1 is made of, a room at a time: the words of its transcript by part and by message, of its trees, and the bits of
+/// its table by segment, with the regions' lanes.
+#[test]
+#[ignore = "a survey; prints"]
+fn what_a_proof_is_made_of() {
+    // `SSQ_L1_ROOM` names one room; without it, every room but the largest.
+    let only = std::env::var("SSQ_L1_ROOM").ok();
+    for (name, room) in ROOMS.into_iter().filter(|(n, _)| only.as_deref().map_or(*n != "span", |o| o == *n)) {
+        let counts = room.counts().unwrap();
+        let b = room.full().unwrap();
+        let acts = b.acts;
+        let opening = Opening1::of_room(name);
+        let t = std::time::Instant::now();
+        let (p, _) = b.prove_l1(opening, &counts, [1; 32]).unwrap();
+        let proved = t.elapsed();
+        let a = p.account().unwrap();
+        let words = p.words().unwrap().len();
+        let absorbed: usize = a.transcript.iter().flat_map(|s| &s.messages).sum();
+        let opened: usize = a.trees.iter().map(|t| t.base + t.ext + t.siblings).sum();
+        assert_eq!(words, absorbed + opened);
+        println!("ROOM {name}: {acts} actions, proved in {proved:?}; {} bytes = {} absorbed + {} opened; {} queries at rate 2^-{}, folds {:?}, committed 2^{} bits", 8 * words, 8 * absorbed, 8 * opened, a.queries, a.log_inv_rate, a.folds, a.committed_vars);
+        for s in &a.transcript {
+            let mut by: std::collections::BTreeMap<usize, usize> = Default::default();
+            s.messages.iter().for_each(|m| *by.entry(*m).or_default() += 1);
+            let hist: Vec<String> = by.iter().map(|(len, n)| format!("{n}x{len}")).collect();
+            println!("  PART {} {} words in {} messages: {}", s.name, s.messages.iter().sum::<usize>(), s.messages.len(), hist.join(" "));
+        }
+        for (i, t) in a.trees.iter().enumerate() {
+            println!("  TREE {i}: base {} ext {} siblings {} words", t.base, t.ext, t.siblings);
+        }
+        let (logical, committed, live) = a.table.iter().fold((0, 0, 0), |(x, y, z), h| (x + h.logical, y + h.committed, z + h.live));
+        println!("  TABLE 2^{} = {} bits committed; segments: {logical} logical, {committed} in pieces, {live} not padding", a.committed_vars, 1u64 << a.committed_vars);
+        for h in &a.table {
+            println!("  SEG {} logical {} committed {} live {}", h.name, h.logical, h.committed, h.live);
+        }
+        // The lookups, each by what it sends, in values of the field.
+        let inner = &p.proof.inner;
+        let links = [("arena", inner.arena_link.as_ref()), ("hash", inner.hash_link.as_ref())].into_iter().chain(inner.exec_links.iter().map(|l| ("exec", Some(l))));
+        for (kind, l) in links.filter_map(|(k, l)| l.map(|l| (k, l))) {
+            let sum = |r: &[Vec<BinExt192>]| r.iter().map(Vec::len).sum::<usize>();
+            let batches = |b: &mut dyn Iterator<Item = &dsig_slab::pointer_link::ClaimBatchProof<BinExt192>>| b.map(|b| (b.rounds.len(), sum(&b.rounds) + 1)).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+            let target = batches(&mut l.target_batches.iter());
+            println!(
+                "  LINK {kind}: index {} rounds {} values; t_vals {} in {} parts; target batches {} rounds {} values; {} hosts",
+                l.index_rounds.len(),
+                sum(&l.index_rounds),
+                l.t_vals.len(),
+                l.target_batches.len(),
+                target.0,
+                target.1,
+                l.hosts.len()
+            );
+            let of = |f: &dyn Fn(&dsig_slab::pointer_link::HostLinkProof<BinExt192>) -> usize| l.hosts.iter().map(f).sum::<usize>();
+            let (host, ptr) = (batches(&mut l.hosts.iter().map(|h| &h.host_batch)), batches(&mut l.hosts.iter().map(|h| &h.ptr_batch)));
+            println!(
+                "    hosts: row {} rounds {} values; coords {} chunk {} mirror {}; host batches {} rounds {} values; pointer batches {} rounds {} values",
+                of(&|h| h.row_rounds.len()),
+                of(&|h| sum(&h.row_rounds)),
+                of(&|h| h.coords.len()),
+                of(&|h| h.chunk.len()),
+                of(&|h| h.mirror.len()),
+                host.0,
+                host.1,
+                ptr.0,
+                ptr.1
+            );
+        }
+        let tiles = p.proof.trace_shape.tiles.as_ref().unwrap();
+        println!("  COUNTS arena {} words, {} hashes", tiles.arena_words, tiles.hash_ops);
+        for (k, r) in p.program.regions().iter().enumerate().filter(|(k, _)| tiles.activations[*k] > 0) {
+            println!("  REGION r{k} {}: {} lanes of {} words, {} rows, {} terms", r.name, tiles.activations[k], r.system.word_count, r.system.num_rows(), r.system.terms.len());
+        }
+    }
+}

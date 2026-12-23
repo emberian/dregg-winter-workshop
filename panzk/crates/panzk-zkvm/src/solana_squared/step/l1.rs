@@ -268,6 +268,92 @@ impl L1Proof {
     }
 }
 
+/// A stretch of a proof's transcript, and the messages in it: the words the proof gives between two draws, in order.
+#[derive(Clone, Debug)]
+pub struct Stretch {
+    /// `header`, a coprocessor's run, `claim_batch`, `opening`.
+    pub name: String,
+    pub messages: Vec<usize>,
+}
+
+/// What a tree of the opening has in a proof, in words: fibers of the table's words, fibers of folded values, and digests.
+#[derive(Clone, Copy, Debug)]
+pub struct Opened {
+    pub base: usize,
+    pub ext: usize,
+    pub siblings: usize,
+}
+
+/// A segment of the table, in bits: what it has in the logical table and in the committed one, and how much of that is not padding.
+#[derive(Clone, Debug)]
+pub struct Held {
+    pub name: String,
+    pub logical: u64,
+    pub committed: u64,
+    pub live: u64,
+}
+
+/// The size of a proof by what it is made of.
+#[derive(Clone, Debug)]
+pub struct Account1 {
+    /// The transcript, in the order L1 reads it.
+    pub transcript: Vec<Stretch>,
+    /// The trees, the table's first.
+    pub trees: Vec<Opened>,
+    pub queries: usize,
+    pub log_inv_rate: usize,
+    pub folds: Vec<usize>,
+    /// Variables of the committed table.
+    pub committed_vars: usize,
+    pub table: Vec<Held>,
+}
+
+impl L1Proof {
+    /// What the proof's words for L1 are of ([`Self::words`] is as many), and its table by segment.
+    pub fn account(&self) -> Result<Account1, SemVmError> {
+        let ((r, marks), events) = with_chain_tap(|| crate::transparent_child::with_marks(|| self.verify()));
+        r?;
+        let names = ["header".to_string()].into_iter().chain(marks.iter().map(|m| match m.0.as_str() {
+            "end" => "claim_batch".into(),
+            "opening_start" => "opening".into(),
+            name => name.to_string(),
+        }));
+        let ends = marks.iter().map(|m| m.1).chain([events.len()]);
+        let (mut transcript, mut from) = (Vec::new(), 0);
+        for (name, to) in names.zip(ends) {
+            let (mut messages, mut run) = (Vec::new(), 0);
+            for e in &events[from..to] {
+                match e {
+                    ChainEvent::Absorb(_) => run += 1,
+                    ChainEvent::Draw | ChainEvent::Align => messages.extend((run > 0).then(|| core::mem::take(&mut run))),
+                }
+            }
+            messages.extend((run > 0).then_some(run));
+            transcript.push(Stretch { name, messages });
+            from = to;
+        }
+        let trees = self.proof.opening.pcs.openings.iter().map(|o| Opened { base: o.base_fibers.len(), ext: 3 * o.ext_fibers.len(), siblings: 4 * o.siblings.len() }).collect();
+        let (p, _, _) = self.program.keccak_form(&self.statement, &self.policy(), &self.proof)?;
+        let layout = self.program.build_plain_layout(&self.proof.trace_shape)?;
+        let table = (0..layout.segments().len())
+            .map(|s| {
+                let id = dsig_slab::SegId(s);
+                let live = layout.parts(id).iter().map(|axes| {
+                    axes.iter().fold(64u64, |n, a| {
+                        n * match a.pad {
+                            dsig_slab::Pad::Zero => a.live as u64,
+                            dsig_slab::Pad::Repeat => (a.live as u64 + 1).min(1 << a.vars),
+                            dsig_slab::Pad::Only => 1,
+                        }
+                    })
+                });
+                Held { name: layout.segment(id).name.clone(), logical: 1 << layout.segment(id).vars, committed: layout.segment_data_bits(id) as u64, live: live.sum() }
+            })
+            .collect();
+        Ok(Account1 { transcript, trees, queries: p.queries, log_inv_rate: p.log_inv_rate, folds: p.fold_schedule.clone(), committed_vars: layout.committed_vars(), table })
+    }
+}
+
 /// Where the shape and the programs of the room `name` are.
 #[cfg(test)]
 fn room_at(name: &str) -> std::path::PathBuf {

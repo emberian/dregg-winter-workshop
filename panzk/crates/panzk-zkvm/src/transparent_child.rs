@@ -34,6 +34,7 @@ use std::cell::RefCell;
 use std::fmt::Write as _;
 
 use dsig_binfield::{BinExt, BinPcsParams, BinPcsProof, BinTarget, BinTranscript, ChallengeField, GF2_64};
+use dsig_binfield::transcript::swap_chain_tap;
 use dsig_field::duplex::{DUPLEX_BLOCK, DUPLEX_RATE, duplex_tap_cursor, with_duplex_tap};
 use dsig_field::keccak::{DOMAIN_DUPLEX, keccak_p12};
 use dsig_slab::Claim;
@@ -115,6 +116,24 @@ struct RunLog {
     run_shapes: Vec<(usize, String, Vec<u64>)>,
     tiling: Option<Vec<u64>>,
     opening_claims: Vec<WordClaim>,
+    /// Each run, the end of the runs and the start of the opening: the name, and how many events a chain transcript had recorded.
+    marks: Vec<(String, usize)>,
+}
+
+/// How many events this thread's recorder of a chain transcript holds (`0` without one).
+fn chain_events() -> usize {
+    let tap = swap_chain_tap(None);
+    let n = tap.as_ref().map_or(0, Vec::len);
+    swap_chain_tap(tap);
+    n
+}
+
+/// `f`, and where each part of the verifications in it started on a chain transcript recorded around it
+/// ([`dsig_binfield::transcript::with_chain_tap`]): the name of a coprocessor's run, `end` after the last, `opening_start`, each
+/// with the number of events before it.
+pub(crate) fn with_marks<R>(f: impl FnOnce() -> R) -> (R, Vec<(String, usize)>) {
+    let (r, log) = with_run_log(f);
+    (r, log.marks)
 }
 
 thread_local! {
@@ -148,6 +167,7 @@ pub(crate) fn run_starts(name: &str, t: &BinTranscript, claims_before: usize) {
     log(|l| {
         l.runs.push(RunCursor::at(name, t));
         l.claims_before = claims_before;
+        l.marks.push((name.into(), chain_events()));
     });
 }
 
@@ -186,6 +206,7 @@ pub(crate) fn runs_end(t: &BinTranscript, tiling: impl FnOnce() -> Vec<u64>) {
     log(|l| {
         l.end = Some(RunCursor::at("end", t));
         l.tiling = Some(tiling());
+        l.marks.push(("end".into(), chain_events()));
     });
 }
 
@@ -195,6 +216,7 @@ pub(crate) fn opening_starts<E: ChallengeField>(t: &BinTranscript, claims: &[Cla
     log(|l| {
         l.opening_start = Some(RunCursor::at("opening_start", t));
         l.opening_claims = as_words(claims);
+        l.marks.push(("opening_start".into(), chain_events()));
     });
 }
 
