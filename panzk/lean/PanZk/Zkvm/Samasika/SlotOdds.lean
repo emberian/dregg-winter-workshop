@@ -10,6 +10,9 @@ For each of `N` slots every key draws one 64-bit word, the first word of its VRF
 these words, and `draws` lists every draw once: the words are uniform and independent, over keys and over slots.
 `producersOf` are the producers of `ConsensusSound` with those first words; `wins` reads nothing else of an output.
 
+The table is one for all `N` slots: a stretch drawn with one stake table and one division of its keys into honest
+and not. Stake that changes from epoch to epoch, and keys given up to a party that has seen the draw, are not covered.
+
 Nothing else is drawn, and nothing is said of what a producer does with its output. The margins are comparisons between
 counts of slots won, so a bound on the draws that fail one holds whatever blocks are then published or withheld, by a
 party that may know the whole draw in advance. What a party off the rules can still choose is the draw itself, where the
@@ -54,10 +57,12 @@ def draws (kh ko N : Nat) : List Draw := (tables kh N).flatMap fun x => (tables 
 /-- A VRF output with the first word `v`. -/
 def firstWord (v : Nat) : Dg := ⟨BitVec.ofNat 64 v, 0#64, 0#64, 0#64⟩
 
-/-- A producer for each stake; `row t` holds their words at slot `t`, in order. -/
+/-- A producer for each stake; `row t` holds their words at slot `t`, in order. A key with no word there has the
+last word, which wins nothing: a slot that was not drawn is won by nobody (`won_undrawn`). -/
 def keysOf (honest : Bool) : List Nat → (Nat → List Nat) → List Producer
   | [], _ => []
-  | s :: ss, row => ⟨s, honest, fun t => firstWord ((row t).headD 0)⟩ :: keysOf honest ss fun t => (row t).tail
+  | s :: ss, row =>
+    ⟨s, honest, fun t => firstWord ((row t).headD (2 ^ 64 - 1))⟩ :: keysOf honest ss fun t => (row t).tail
 
 /-- The producers of a stake table, with the first words of their VRF outputs as drawn. -/
 def producersOf (hs os : List Nat) (ω : Draw) : List Producer :=
@@ -66,7 +71,7 @@ def producersOf (hs os : List Nat) (ω : Draw) : List Producer :=
 /-- Some key wins with the slot's words `x`. -/
 def anyWins (total : Nat) : List Nat → List Nat → Bool
   | [], _ => false
-  | s :: ss, x => decide (x.headD 0 % 2 ^ 64 < thresholdValue s total) || anyWins total ss x.tail
+  | s :: ss, x => decide (x.headD (2 ^ 64 - 1) % 2 ^ 64 < thresholdValue s total) || anyWins total ss x.tail
 
 theorem wins_firstWord (v s total : Nat) :
     wins (firstWord v) s total = decide (v % 2 ^ 64 < thresholdValue s total) := by
@@ -89,6 +94,28 @@ theorem won_producersOf (hs os : List Nat) (ω : Draw) (total : Nat) (b : Bool) 
       if b then anyWins total hs (ω.honest.getD t []) else anyWins total os (ω.off.getD t []) := by
   simp only [won, producersOf, List.any_append, any_keysOf]
   cases b <;> simp
+
+theorem anyWins_nil (total : Nat) (ss : List Nat) : anyWins total ss [] = false := by
+  induction ss with
+  | nil => rfl
+  | cons s ss ih =>
+    have := threshold_lt s total
+    simp only [anyWins, List.headD_nil, List.tail_nil, ih, Bool.or_false]
+    exact decide_eq_false (by omega)
+
+/-- **A slot at or past the horizon of the draw is won by nobody.** -/
+theorem won_undrawn {kh ko N : Nat} {ω : Draw} (hω : ω ∈ draws kh ko N) (hs os : List Nat) (total : Nat) (b : Bool)
+    {t : Nat} (ht : N ≤ t) : won (producersOf hs os ω) total b t = false := by
+  have hl : ω.honest.length = N ∧ ω.off.length = N := by
+    simp only [draws, List.mem_flatMap, List.mem_map] at hω
+    obtain ⟨x, hx, y, hy, rfl⟩ := hω
+    exact ⟨length_of_mem_seqs hx, length_of_mem_seqs hy⟩
+  have e1 : ω.honest.getD t [] = [] := by
+    rw [List.getD_eq_getElem?_getD, List.getElem?_eq_none (by omega)]; rfl
+  have e2 : ω.off.getD t [] = [] := by
+    rw [List.getD_eq_getElem?_getD, List.getElem?_eq_none (by omega)]; rfl
+  rw [won_producersOf, e1, e2]
+  simp [anyWins_nil]
 
 /-! ## Counting the draws -/
 
@@ -439,6 +466,6 @@ theorem Share.odds {hs os : List Nat} {total num den K : Nat} (sh : Share hs os 
     · rw [e]; exact Nat.le_refl _
     · exact Nat.le_of_lt (thresholdOfUnits_strict e hqa)
 
-#assert_std_axioms won_producersOf misses_slotDraws off_odds honest_odds_lo honest_odds_hi Share.odds
+#assert_std_axioms won_producersOf won_undrawn misses_slotDraws off_odds honest_odds_lo honest_odds_hi Share.odds
 
 end PanZk.Zkvm.Samasika

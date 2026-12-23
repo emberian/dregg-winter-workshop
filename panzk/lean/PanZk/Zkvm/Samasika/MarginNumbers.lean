@@ -221,8 +221,10 @@ stated fraction of a total of at least `2^32 - 1` (`Share`). A delay of `Δ` slo
 has seen every honest block up to `Δ` slots before it. `E = 2^24` throughout; each `Y`, vector and `L` is what
 `findCert` returned.
 
-The comparisons are of whole numbers and are checked by the kernel. The slots are the least for which the bound of
-`short_margins_fail_le` is below the target; a sharper bound would give fewer. -/
+The comparisons are of whole numbers and are checked by the kernel. Each count of slots was found by bisection
+(`finalAfter`) as the least for which its comparison holds; what is stated is that it is enough. A sharper bound would
+give fewer: the two unions of `short_margins_fail_le` cost the factor `1 / (1 - λ)^2`, about a third of the slots at
+2/3 and a delay of 4. -/
 
 /-- The honest keys of a table: at most this many. -/
 abbrev maxKeys : Nat := 2 ^ 20
@@ -414,7 +416,8 @@ theorem floorCert_eleven_twentieths_delay4 : Cert 4 15541686 (2 ^ 24) (oddsPL 11
     309182243580459204440696925 1096119748778 floorVec_eleven_twentieths_delay4 := by decide +kernel
 
 /-- **Honest keys with 11/20 of the stake, a delay of 4, the windows of `ssqParams`.** Each measured window has
-fewer than 2014 slots won off the rules and at least 2014 isolated honest slots, but for `2^-8` a window. -/
+fewer than 2014 slots won off the rules and at least 2014 isolated honest slots, but for `2^-8` a window: a bound that
+says something for fewer than 256 windows. -/
 theorem floor_eleven_twentieths_delay4 {hs os : List Nat} {total : Nat} (sh : Share hs os total 11 20 maxKeys) :
     FloorHolds ssqParams hs os total 4 2014 8 ∧ LongRangeRuleHolds ssqParams hs os total 4 8 :=
   floor_of ssqParams (sh.slotOdds (by decide) (by decide) maxKeys_ok) floorCert_eleven_twentieths_delay4 (by decide) (by decide)
@@ -424,21 +427,57 @@ theorem floor_eleven_twentieths_delay4 {hs os : List Nat} {total : Nat} (sh : Sh
 /-! ### The delay a stake fraction tolerates
 
 A margin needs isolated honest slots to be more frequent than slots won off the rules. At the ends of the odds that
-`Share.odds` gives (one honest key with the fraction, one key off the rules with the rest, come as close as rounding
-allows), the chance `p (1 - p)^(Δ - 1)` of an isolated honest slot is above the chance of a slot won off the rules up
-to the first delay below and under it from the second on. Near that delay the bounds are useless: the slots to
-finality grow without limit. -/
+`Share.odds` gives (one honest key with the fraction and one key off the rules with the rest come as close as rounding
+allows), the chance `p (1 - p)^(Δ - 1)` of an isolated honest slot is above the chance of a slot won off the rules at
+every delay up to a limit and below it at every delay past it. This compares two mean rates; it is not a bound on the
+chance that a margin fails past the limit. Near the limit the bounds are useless: the slots to finality grow without
+end. -/
 
 /-- The chance of an isolated honest slot at delay `Δ`, at the low end of the honest odds, is above the chance of a
 slot won off the rules. -/
 def MeanMargin (num den Δ : Nat) : Prop :=
-  oddsPA num den * oddsDP maxKeys ^ Δ < oddsPL num den maxKeys * (oddsDP maxKeys - oddsPL num den maxKeys) ^ (Δ - 1) * 2 ^ 64
+  oddsPA num den * oddsDP maxKeys ^ Δ <
+    oddsPL num den maxKeys * (oddsDP maxKeys - oddsPL num den maxKeys) ^ (Δ - 1) * 2 ^ 64
 
 instance (num den Δ : Nat) : Decidable (MeanMargin num den Δ) := by unfold MeanMargin; infer_instance
 
-theorem mean_margin_two_thirds : MeanMargin 2 3 41 ∧ ¬ MeanMargin 2 3 42 := by decide +kernel
-theorem mean_margin_three_fifths : MeanMargin 3 5 27 ∧ ¬ MeanMargin 3 5 28 := by decide +kernel
-theorem mean_margin_eleven_twentieths : MeanMargin 11 20 15 ∧ ¬ MeanMargin 11 20 16 := by decide +kernel
+/-- A shorter delay keeps the margin. -/
+theorem MeanMargin.mono {num den Δ Δ' : Nat} (h : MeanMargin num den Δ) (h1 : 1 ≤ Δ') (h2 : Δ' ≤ Δ) :
+    MeanMargin num den Δ' := by
+  unfold MeanMargin at h ⊢
+  obtain ⟨e, rfl⟩ : ∃ e, Δ = Δ' + e := ⟨Δ - Δ', by omega⟩
+  rw [show Δ' + e - 1 = Δ' - 1 + e by omega, Nat.pow_add, Nat.pow_add] at h
+  have hM : (oddsDP maxKeys - oddsPL num den maxKeys) ^ e ≤ oddsDP maxKeys ^ e :=
+    Nat.pow_le_pow_left (Nat.sub_le _ _) e
+  generalize oddsPA num den = PA at *
+  generalize oddsDP maxKeys = DP at *
+  generalize oddsPL num den maxKeys = PL at *
+  generalize (2 : Nat) ^ 64 = W at *
+  generalize (DP - PL) ^ e = Me at *
+  generalize (DP - PL) ^ (Δ' - 1) = M1 at *
+  refine Nat.lt_of_not_le fun hle => Nat.lt_irrefl _ (Nat.lt_of_lt_of_le h ?_)
+  calc PL * (M1 * Me) * W = PL * M1 * W * Me := by ac_rfl
+    _ ≤ PA * DP ^ Δ' * Me := Nat.mul_le_mul_right _ hle
+    _ ≤ PA * DP ^ Δ' * DP ^ e := Nat.mul_le_mul_left _ hM
+    _ = PA * (DP ^ Δ' * DP ^ e) := Nat.mul_assoc _ _ _
+
+/-- At 2/3: a margin in the mean at every delay up to 41 slots, and at none from 42. -/
+theorem mean_margin_two_thirds :
+    (∀ Δ, 1 ≤ Δ → Δ ≤ 41 → MeanMargin 2 3 Δ) ∧ ∀ Δ, 42 ≤ Δ → ¬ MeanMargin 2 3 Δ :=
+  ⟨fun _ h1 h2 => MeanMargin.mono (by decide +kernel) h1 h2,
+    fun _ h1 h => absurd (h.mono (by decide) h1) (by decide +kernel)⟩
+
+/-- At 3/5: up to 27 slots, and at none from 28. -/
+theorem mean_margin_three_fifths :
+    (∀ Δ, 1 ≤ Δ → Δ ≤ 27 → MeanMargin 3 5 Δ) ∧ ∀ Δ, 28 ≤ Δ → ¬ MeanMargin 3 5 Δ :=
+  ⟨fun _ h1 h2 => MeanMargin.mono (by decide +kernel) h1 h2,
+    fun _ h1 h => absurd (h.mono (by decide) h1) (by decide +kernel)⟩
+
+/-- At 11/20: up to 15 slots, and at none from 16. -/
+theorem mean_margin_eleven_twentieths :
+    (∀ Δ, 1 ≤ Δ → Δ ≤ 15 → MeanMargin 11 20 Δ) ∧ ∀ Δ, 16 ≤ Δ → ¬ MeanMargin 11 20 Δ :=
+  ⟨fun _ h1 h2 => MeanMargin.mono (by decide +kernel) h1 h2,
+    fun _ h1 h => absurd (h.mono (by decide) h1) (by decide +kernel)⟩
 
 #assert_std_axioms Share.slotOdds final_of race_of floor_of shares_exist
   cert_two_thirds_delay1 final_two_thirds_delay1 cert_two_thirds_delay4 final_two_thirds_delay4

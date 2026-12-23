@@ -35,10 +35,13 @@ them for the stake fractions and delays of interest and evaluates the bounds.
   `graceSubWindows` at that checkpoint, and the count of windows in the bound then starts there.
 * **Seeds.** A draw is for fixed seeds. The seed of an epoch is frozen at the cutoff of the one before
   (`next_epoch_seed_fixed`); a party off the rules that can still bring about one of `g` seeds chooses among `g`
-  draws, each uniform, and `failures_among_seeds` charges the factor `g` with no assumption on how it chooses. How
+  draws, each uniform, and `failures_among_seeds` charges the factor `g` with no assumption on how it chooses. Every
+  whole draw it can bring about has to be one of the `g`, a key registered after its outputs were seen included. How
   large `g` is, is not bounded here.
-* **The critical window** of a fork is drawn with seeds and stake that were fixed before the fork when it is short
-  enough (`critical_window_epochs`). The slots a fork wins later, with its own seeds and its own ledger, are not drawn
+* **One stake table.** A draw is for one table and one division of its keys (`SlotOdds`): a stretch within an epoch,
+  or over epochs with the same table. Slots at or past the horizon of a draw are won by nobody (`won_undrawn`).
+* **The critical window** of a fork lies in the fork's epoch, or in the next with the fork past the cutoff, when it is
+  short enough (`critical_window_epochs`); there `next_epoch_seed_fixed` gives both chains one seed and stake. The slots a fork wins later, with its own seeds and its own ledger, are not drawn
   here and no margin asks for them.
 * For the long-range rule a key is off the rules if its secret ever reaches the party that forks, however long after
   the slots in question: the stake table is the one of the time, and the honest fraction is of keys never given up.
@@ -298,7 +301,8 @@ theorem race_fails_le (odds : SlotOdds hs os total PL PH DP PA DA) {Δ Y E L m0 
 /-! ## The short-range margin -/
 
 /-- **One fork point, one reader.** Of all draws, those on which `ShortRangeMargin` fails for the fork point `t₀` and
-the reader's slot `now` are at most the fraction of `race_fails_le` with `n = now - t₀` and `m = n + 1 - 2Δ`. -/
+the reader's slot `now` are at most the fraction of `race_fails_le` with `n = now - t₀` and `m = n + 1 - 2Δ`. When
+`n < 2Δ` no slot is counted for the honest side (`m = 0`): the margin fails on every draw and the bound is above one. -/
 theorem short_margin_fails_le (odds : SlotOdds hs os total PL PH DP PA DA) {Δ Y E L m0 : Nat} {v : Nat → Nat}
     (cert : Cert Δ Y E PL PH DP L m0 v) (hΔ : 0 < Δ) (hYE : Y ≤ E) {t₀ now N : Nat} (heard : t₀ + Δ ≤ now)
     (hN : now < N) :
@@ -347,7 +351,7 @@ theorem short_margin_geometric (odds : SlotOdds hs os total PL PH DP PA DA) {Δ 
 
   `c · λ^(k + 1) / (1 - λ)^2`,  `λ = L · R / (DP · E · DA · Y)`,  `c = v 0 / m0 · (DP · E / L)^(2Δ - 1)`,
 
-whatever `b` and the horizon `N` are. -/
+whatever `b` and the horizon `N` are. It says something when `λ < 1`; at `λ = 1` both sides are 0. -/
 theorem short_margins_fail_le (odds : SlotOdds hs os total PL PH DP PA DA) {Δ Y E L m0 : Nat} {v : Nat → Nat}
     (cert : Cert Δ Y E PL PH DP L m0 v) (hΔ : 0 < Δ) (hYE : Y ≤ E) {b k N : Nat} (hk : 2 * Δ ≤ k + 2)
     (hlam : L * (PA * E + (DA - PA) * Y) ≤ DP * E * (DA * Y)) (hpos : 0 < DP * E * (DA * Y)) :
@@ -602,9 +606,9 @@ theorem uniform_seqs (Ω : List α) {g c : Nat} (d : α) (hc : c < g) :
 
 end Seeds
 
-/-- **The critical window is drawn with seeds fixed before the fork**, when a window and a sub-window fit between the
-cutoff and the end of an epoch: each of its slots is in the fork's epoch, or in the next one with the fork past the
-cutoff, where `next_epoch_seed_fixed` gives both chains the same seed and stake. -/
+/-- **Where the critical window lies.** When a window and a sub-window fit between the cutoff and the end of an epoch,
+each slot of a fork's critical window is in the fork's epoch, or in the next one with the fork past the cutoff. (That
+both chains then draw it with one seed and stake is `next_epoch_seed_fixed`, not this.) -/
 theorem critical_window_epochs {p : Params} {fork t : Nat}
     (fit : p.fullDensity + p.subWindowSlots + p.seedCutoff ≤ p.slotsPerEpoch) (h1 : criticalStart p fork ≤ t)
     (h2 : t < criticalStart p fork + p.fullDensity) :
