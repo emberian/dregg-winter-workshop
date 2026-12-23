@@ -193,6 +193,8 @@ import Dsig.Emit.MlDsa65KSound
 import Dsig.Emit.MlDsa65Falsifiers
 import Dsig.Emit.MlDsa.ResidueCoeff
 import Dsig.Emit.MlDsa65ResidueSound
+import Dsig.Emit.MacLink
+import Dsig.Emit.MlDsa65Linked
 import Dsig.Emit.MlDsa65DovetailArith
 import Dsig.Emit.MlDsaByteBridge
 import Dsig.Emit.MlDsa65ResidueBytes

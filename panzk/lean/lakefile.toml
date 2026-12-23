@@ -19,6 +19,11 @@ globs = ["Solana.+"]
 name = "panzk-art"
 root = "ArtCheck"
 
+# The SD-JWT and mDL credential circuits (PanZk.Passkey.StandardVcEmit): `lake exe standard-vc-emit <dir>`.
+[[lean_exe]]
+name = "standard-vc-emit"
+root = "StandardVcEmit"
+
 [[lean_exe]]
 name = "panzk-emit"
 root = "Emit"

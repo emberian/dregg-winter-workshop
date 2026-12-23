@@ -101,6 +101,11 @@ import PanZk.Passkey.Sha256Slab
 import PanZk.Solana.Blake3Arx
 import PanZk.Passkey.Sha256Words
 import PanZk.Passkey.Sha256ArxChain
+import PanZk.Passkey.VcGadgets
+import PanZk.Passkey.VcDecode
+import PanZk.Passkey.StandardVc
+import PanZk.Passkey.StandardVcSound
+import PanZk.Passkey.StandardVcEmit
 import PanZk.Passkey.WebAuthnSlab
 import PanZk.Passkey.WebAuthnSlabWitness
 import PanZk.Zkvm.WordCompile
