@@ -10022,6 +10022,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "wallet-authority"
+version = "0.1.0"
+dependencies = [
+ "dregg-belt",
+ "dsig-field",
+ "dsig-realcrypto",
+ "keygate-solana-policy",
+ "ml-dsa",
+ "panzk-zkvm",
+ "pqtr-core",
+ "pqtr-sched",
+ "rlp",
+ "tempfile",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
 name = "want"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
