@@ -10,8 +10,10 @@
 //!
 //! An update of a treasury is shown to L1 by the circuit's wires: L1 evaluates the gates ([`satisfied`], Lean `CircuitSat`).
 //!
-//! The kernel's numerals are unary. [`Terms`] keeps the digests of the constants and of the numerals, the long ones made over as many calls as
-//! they take, so that the statement itself is written in one: two compressions an application, five applications a gate.
+//! A number is written by its bits (Lean `num`), an application a bit and one more, whatever its size; the index of a private wire is a
+//! numeral of the kernel's. An application is two compressions, and a gate five applications besides its numbers. [`Terms`] keeps the
+//! digests of the constants. A statement of large numbers is more than a call's units, so numbers may be made before it, a call each
+//! ([`Terms::make`]); [`Terms::first`] says which.
 
 use crate::claim_run::{Reader, Refused};
 use crate::ledger_run::{Dg, ZERO, compress};
@@ -45,7 +47,12 @@ pub mod id {
     pub const NIL: usize = 11;
     pub const CONS: usize = 12;
     pub const CIRCUIT: usize = 13;
-    pub const COUNT: usize = 14;
+    /// What a number is of its bits, and the bits: none, a zero and the rest, a one and the rest.
+    pub const NUM: usize = 14;
+    pub const BITS: usize = 15;
+    pub const B0: usize = 16;
+    pub const B1: usize = 17;
+    pub const COUNT: usize = 18;
 }
 
 /// Bytes of a [`Checker`] as an instance's configuration has it.
@@ -81,7 +88,7 @@ impl Checker {
 
     /// What the numbers of a floor mean: the environment and the ids, without the key.
     pub fn interface(&self) -> D50 {
-        digest50_framed(b"solana-squared.vault-floor.interface/v2", &[&self.to_bytes()[32..]])
+        digest50_framed(b"solana-squared.vault-floor.interface/v3", &[&self.to_bytes()[32..]])
     }
 
     /// The digest an account's floor goes by.
@@ -97,6 +104,7 @@ impl Checker {
     /// The digest of `VaultAdmits (Claim.mk (FloorSpec.mk unit count) circuit)` as the kernel hashes terms.
     fn goal(t: &mut Terms, unit: u64, count: u64, circuit: &Circuit) -> Res<Dg> {
         let of = t.constants;
+        let mut seen = Seen::default();
         let two = |f: usize, a: &Dg, b: &Dg| app(&app(&of[f], a), b);
         let mut gates = of[id::NIL];
         for g in circuit.gates().rev() {
@@ -105,15 +113,15 @@ impl Checker {
                 let w = match w {
                     Wire::Inp => of[id::INP],
                     Wire::Out => of[id::OUT],
-                    Wire::Wit(i) => app(&of[id::WIT], &t.numeral(i)?),
-                    Wire::Lit(n) => app(&of[id::LIT], &t.numeral(n)?),
+                    Wire::Wit(i) => app(&of[id::WIT], &t.index(i)?),
+                    Wire::Lit(n) => app(&of[id::LIT], &t.number(n, &mut seen)),
                 };
                 x = app(&x, &w);
             }
             gates = two(id::CONS, &x, &gates);
         }
-        let floor = two(id::FLOOR, &t.numeral(unit)?, &t.numeral(count)?);
-        let circuit = two(id::CIRCUIT, &t.numeral(circuit.rows)?, &gates);
+        let floor = two(id::FLOOR, &t.number(unit, &mut seen), &t.number(count, &mut seen));
+        let circuit = two(id::CIRCUIT, &t.number(circuit.rows, &mut seen), &gates);
         Ok(app(&of[id::HEAD], &two(id::CLAIM, &floor, &circuit)))
     }
 
@@ -140,29 +148,40 @@ fn app(f: &Dg, a: &Dg) -> Dg {
     compress(&[EXPR, APP, p[0], p[1]], &[p[2], p[3], 0, 0])
 }
 
-/// Long numerals kept, and the last of those that are made as they are met.
+/// Numbers kept.
 pub const KEPT: usize = 4;
-const SHORT: usize = 64;
-/// The longest numeral L1 makes.
-pub const LONGEST: u64 = 1 << 16;
+/// The largest index of a private wire in a statement.
+const INDEX: usize = 64;
+/// Applications for which one call has units, with the rest of what it does.
+pub const APPS: u32 = 80;
 
-/// The digests of the constants, of the numerals up to the longest one met of the short, and of some long ones, ascending; and of one
-/// being made.
+/// The digests of the constants, of the wires' indices up to the largest one met, and of some numbers.
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
 pub struct Terms {
     constants: [Dg; id::COUNT],
-    short: [Dg; SHORT + 1],
-    /// How many of the short ones are made, zero's among them.
-    shorts: u64,
+    index: [Dg; INDEX + 1],
+    /// How many of the indices are made, zero's among them.
+    indices: u64,
     kept: [(u64, Dg); KEPT],
+    /// How many numbers were kept. The next takes the place of the oldest.
     count: u64,
-    at: u64,
-    made: Dg,
+}
+
+/// The numbers one statement has written last: a floor's unit is a wire of its circuit too.
+#[derive(Default)]
+struct Seen {
+    last: [(u64, Dg); 4],
+    count: usize,
+}
+
+/// Applications in a number: one a bit, and the number of them.
+pub fn apps(n: u64) -> u32 {
+    65 - n.leading_zeros()
 }
 
 impl Terms {
-    pub const EMPTY: Self = Terms { constants: [ZERO; id::COUNT], short: [ZERO; SHORT + 1], shorts: 0, kept: [(0, ZERO); KEPT], count: 0, at: 0, made: ZERO };
+    pub const EMPTY: Self = Terms { constants: [ZERO; id::COUNT], index: [ZERO; INDEX + 1], indices: 0, kept: [(0, ZERO); KEPT], count: 0 };
 
     /// Begin with the constants of `c`.
     pub fn begin(&mut self, c: &Checker) {
@@ -171,58 +190,66 @@ impl Terms {
         for (d, i) in self.constants.iter_mut().zip(&c.ids) {
             *d = compress(&[EXPR, CONST, *i, 0], &nil);
         }
-        (self.short[0], self.shorts, self.made) = (self.constants[id::ZERO], 1, self.constants[id::ZERO]);
+        (self.index[0], self.indices) = (self.constants[id::ZERO], 1);
     }
 
-    /// The digest of the numeral `n`: a short one, or one kept.
-    fn numeral(&mut self, n: u64) -> Res<Dg> {
-        if n > SHORT as u64 {
-            return self.kept[..self.count as usize].iter().find(|k| k.0 == n).map(|k| k.1).ok_or(Refused::Numeral);
-        }
-        while self.shorts <= n {
-            let i = self.shorts as usize;
-            self.short[i] = app(&self.constants[id::SUCC], &self.short[i - 1]);
-            self.shorts += 1;
-        }
-        Ok(self.short[n as usize])
-    }
-
-    /// Whether the long numeral `n` is kept.
-    pub fn has(&self, n: u64) -> bool {
-        self.kept[..self.count as usize].iter().any(|k| k.0 == n)
-    }
-
-    /// Go on towards the long numeral `n` for `steps`, and keep it once it is made; whether it is. They are made in ascending order.
-    pub fn make(&mut self, n: u64, steps: u64) -> Res<bool> {
-        let i = self.count as usize;
-        if self.has(n) {
-            return Ok(true);
-        }
-        if i == KEPT || n > LONGEST || n <= SHORT as u64 || n < self.at {
+    /// The digest of the index `n`, a numeral.
+    fn index(&mut self, n: u64) -> Res<Dg> {
+        if n > INDEX as u64 {
             return Err(Refused::Numeral);
         }
-        let to = n.min(self.at.saturating_add(steps));
-        let succ = self.constants[id::SUCC];
-        self.made = (self.at..to).fold(self.made, |x, _| app(&succ, &x));
-        self.at = to;
-        if to == n {
-            self.kept[i] = (n, self.made);
-            self.count += 1;
+        while self.indices <= n {
+            let i = self.indices as usize;
+            self.index[i] = app(&self.constants[id::SUCC], &self.index[i - 1]);
+            self.indices += 1;
         }
-        Ok(to == n)
+        Ok(self.index[n as usize])
     }
 
-    /// The numerals of a claim that have to be made first, ascending.
+    /// The digest of the number `n`, by its bits from the highest (Lean `numE`).
+    fn by_bits(&self, n: u64) -> Dg {
+        let of = &self.constants;
+        let bits = (0..64 - n.leading_zeros()).rev().fold(of[id::BITS], |x, i| app(&of[if n >> i & 1 == 1 { id::B1 } else { id::B0 }], &x));
+        app(&of[id::NUM], &bits)
+    }
+
+    fn number(&self, n: u64, seen: &mut Seen) -> Dg {
+        let kept = self.kept.iter().take(self.count as usize);
+        if let Some(k) = kept.chain(seen.last.iter().take(seen.count)).find(|k| k.0 == n) {
+            return k.1;
+        }
+        let d = self.by_bits(n);
+        seen.last[seen.count % seen.last.len()] = (n, d);
+        seen.count += 1;
+        d
+    }
+
+    /// Whether the number `n` is kept.
+    pub fn has(&self, n: u64) -> bool {
+        self.kept.iter().take(self.count as usize).any(|k| k.0 == n)
+    }
+
+    /// Keep the number `n`.
+    pub fn make(&mut self, n: u64) {
+        if !self.has(n) {
+            self.kept[self.count as usize % KEPT] = (n, self.by_bits(n));
+            self.count += 1;
+        }
+    }
+
+    /// The numbers to make before a statement so that the rest of it is at most [`APPS`] applications, the largest first; as many as
+    /// are kept, at most.
     #[cfg(feature = "std")]
-    pub fn long(unit: u64, count: u64, circuit: &Circuit) -> alloc::vec::Vec<u64> {
-        let wires = circuit.gates().flat_map(|g| g.wires).filter_map(|w| match w {
-            Wire::Wit(n) | Wire::Lit(n) => Some(n),
-            _ => None,
-        });
-        let mut all: alloc::vec::Vec<u64> = wires.chain([unit, count, circuit.rows]).filter(|n| *n > SHORT as u64).collect();
-        all.sort_unstable();
-        all.dedup();
-        all
+    pub fn first(unit: u64, count: u64, circuit: &Circuit) -> alloc::vec::Vec<u64> {
+        let of = |f: fn(Wire) -> Option<u64>| circuit.gates().flat_map(|g| g.wires).filter_map(f).collect::<alloc::vec::Vec<u64>>();
+        let mut numbers = of(|w| if let Wire::Lit(n) = w { Some(n) } else { None });
+        let wits = of(|w| if let Wire::Wit(i) = w { Some(i) } else { None });
+        let shape = 7 + 5 * circuit.gates().count() + numbers.len() + wits.len() + wits.iter().max().map_or(0, |i| *i as usize);
+        numbers.extend([unit, count, circuit.rows]);
+        numbers.sort_unstable_by(|a, b| b.cmp(a));
+        numbers.dedup();
+        let mut left = shape as u32 + numbers.iter().map(|n| apps(*n)).sum::<u32>();
+        numbers.into_iter().take(KEPT).take_while(|n| left > APPS && { left -= apps(*n); true }).collect()
     }
 }
 
@@ -320,38 +347,58 @@ mod tests {
         }
     }
 
-    #[test]
-    fn begin_resets_kept_long_numerals_and_progress() {
-        let (c1, c2) = (checker(1), checker(2));
-        // 1 row, 1 add gate: Inp + Lit(10) = Out.
-        let mut code = [0u8; 8 + GATE];
+    /// One row, one gate: `inp + n = out`.
+    fn adds(n: u64) -> alloc::vec::Vec<u8> {
+        let mut code = alloc::vec![0u8; 8 + GATE];
         code[..8].copy_from_slice(&1u64.to_le_bytes());
-        code[8] = 0; // add
-        code[9] = 0; // Inp
         code[18] = 3; // Lit
-        code[19..27].copy_from_slice(&10u64.to_le_bytes());
+        code[19..27].copy_from_slice(&n.to_le_bytes());
         code[27] = 1; // Out
+        code
+    }
+
+    /// Making numbers first changes no digest, whichever are kept and however many came after, and those of another checker are not kept.
+    #[test]
+    fn numbers_made_first_are_the_same_numbers() {
+        let (c1, c2) = (checker(1), checker(2));
+        let code = adds(u64::MAX);
         let circuit = Circuit::read(&code).unwrap();
-
-        let mut reused = Terms::EMPTY;
-        reused.begin(&c1);
-        assert_eq!(reused.make(900, 1_000), Ok(true));
-        assert!(reused.has(900));
-
-        // Re-beginning under another checker must wipe kept numerals, `count`, and `at`.
-        reused.begin(&c2);
-        assert!(!reused.has(900));
-        assert_eq!(reused.make(500, 1_000), Ok(true));
-        assert_eq!(reused.make(1_000, 1_000), Ok(true));
-
         let mut fresh = Terms::EMPTY;
         fresh.begin(&c2);
-        assert_eq!(fresh.make(500, 1_000), Ok(true));
-        assert_eq!(fresh.make(1_000, 1_000), Ok(true));
+        let want = c2.roots(&mut fresh, 1 << 40, 1_000, &circuit).unwrap();
 
-        assert_eq!(
-            c2.roots(&mut reused, 500, 1_000, &circuit).unwrap(),
-            c2.roots(&mut fresh, 500, 1_000, &circuit).unwrap(),
-        );
+        let mut t = Terms::EMPTY;
+        t.begin(&c1);
+        t.make(1 << 40);
+        assert!(t.has(1 << 40) && !t.has(1_000));
+        assert_ne!(c1.roots(&mut t, 1 << 40, 1_000, &circuit).unwrap(), want);
+        t.begin(&c2);
+        assert!(!t.has(1 << 40));
+        for n in [0, 1, u64::MAX, 1 << 40, 7, 1_000, 8, 9] {
+            t.make(n);
+            assert!(t.has(n));
+            assert_eq!(c2.roots(&mut t, 1 << 40, 1_000, &circuit).unwrap(), want, "after {n}");
+        }
+        assert!(!t.has(0) && !t.has(1), "the oldest make place");
+    }
+
+    /// Every bit of a number is in its digest, and its length.
+    #[test]
+    fn numbers_differ() {
+        let mut t = Terms::EMPTY;
+        t.begin(&checker(3));
+        let all: alloc::collections::BTreeSet<Dg> = (0..64).flat_map(|i| [(1 << i) - 1, 1 << i, (1 << i) + 2]).chain([u64::MAX]).map(|n| t.by_bits(n)).collect();
+        let numbers: alloc::collections::BTreeSet<u64> = (0..64).flat_map(|i| [(1 << i) - 1, 1 << i, (1 << i) + 2]).chain([u64::MAX]).collect();
+        assert_eq!(all.len(), numbers.len());
+        assert_eq!([0, 1, 1_000, u64::MAX].map(apps), [1, 2, 11, 65]);
+    }
+
+    /// What is left of a statement after the numbers made first fits a call, and one of small numbers needs none.
+    #[test]
+    fn a_statement_fits_a_call() {
+        let small = adds(10);
+        assert!(Terms::first(1_000, 20, &Circuit::read(&small).unwrap()).is_empty());
+        let large = adds(u64::MAX);
+        assert_eq!(Terms::first(u64::MAX - 1, 1 << 62, &Circuit::read(&large).unwrap()), [u64::MAX, u64::MAX - 1]);
     }
 }

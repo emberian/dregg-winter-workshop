@@ -81,10 +81,10 @@ pub const CLAIMS_BEGIN: u8 = 56;
 pub const CLAIMS_GO: u8 = 57;
 pub const CLAIMS_CLOSE: u8 = 58;
 pub const CLAIMS_PROGRAM: u8 = 59;
-/// A treasury's floor, by a finished check of its circuit's certificate; and the digest of a long numeral of that statement, made
+/// A treasury's floor, by a finished check of its circuit's certificate; and the digest of a large number of that statement, made
 /// first ([`crate::vault_floor`]).
 pub const CLAIMS_ADMITTED: u8 = 64;
-pub const CLAIMS_NUMERAL: u8 = 65;
+pub const CLAIMS_NUMBER: u8 = 65;
 /// That a call which went back does not run: said, or begun to be carried out, and then an account of its message opened
 /// ([`crate::claim_run::stuck`]).
 pub const CLAIMS_STUCK: u8 = 86;

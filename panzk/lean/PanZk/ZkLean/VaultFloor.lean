@@ -6,13 +6,19 @@ import PanZk.ZkLean.VkRefinement
 
 A treasury account counts what it has released, in lamports. A **circuit** of `VkRefinement`
 (`CircuitDesc`, its satisfaction `CircuitSat`) takes the count before an update to the count after.
-A **floor** (`FloorSpec.mk unit count`) caps one update at `unit * count` lamports: a product, because
-the kernel terms have unary numerals. The public statement about a floor and a circuit is
+A **floor** (`FloorSpec.mk unit count`) caps one update at `unit * count` lamports. The public statement
+about a floor and a circuit is
 
     VaultAdmits (Claim.mk floor vk) := VaultSafe floor vk ∧ VaultLive vk
 
 * `VaultSafe`: every update the circuit accepts raises the count by some `w` with `w + room = cap`.
 * `VaultLive`: from every count there is an update the circuit accepts that releases a lamport or more.
+
+A number of the statement (a floor's, a circuit's rows, a constant wire) is written `num b` for its bits
+`b`, least first: the kernel has no literals, and a numeral `Nat.succ (… Nat.zero)` of `n` is `n`
+applications to hash for whoever writes the statement down, where the bits are at most 64. `num b` is an
+ordinary term of type `Nat`, so the statement is about the same numbers. The proofs never unfold a long one:
+what a floor's numbers are to each other is shown on their bits (`adds`, `mul_b0`, `mul_b1`).
 
 Unlike `VkAdmits`, which ties a circuit to one program's function, a floor is a relation: circuits that
 do different things are admitted for it, and an upgrade from one to another may add behaviour.
@@ -50,9 +56,19 @@ inductive FloorSpec where
 inductive Claim where
   | mk (floor : FloorSpec) (vk : CircuitDesc)
 
+/-- The bits of a number, least first. -/
+inductive Bits where
+  | nil
+  | b0 (rest : Bits)
+  | b1 (rest : Bits)
+
 noncomputable section
 
 /-! ## The statement (public) -/
+
+/-- The number of its bits. -/
+def num (b : Bits) : Nat :=
+  Bits.rec (motive := fun _ => Nat) Nat.zero (fun _ r => add r r) (fun _ r => Nat.succ (add r r)) b
 
 def capOf (f : FloorSpec) : Nat := FloorSpec.rec (motive := fun _ => Nat) (fun u c => mul u c) f
 
@@ -81,12 +97,15 @@ end
 local notation "Z" => Nat.zero
 local notation "S" => Nat.succ
 local notation "one" => Nat.succ Nat.zero
+/-- `1` and `0` as the statement writes them. -/
+local notation "uno" => num (Bits.b1 Bits.nil)
+local notation "nul" => num Bits.nil
 
-/-! ## The circuits (closed constructor terms) -/
+/-! ## The circuits (closed terms) -/
 
 /-- `u * a = w0`, `inp + w0 = out`. -/
 local notation "fixedVk(" u ", " a ")" =>
-  CircuitDesc.mk one
+  CircuitDesc.mk uno
     (Gates.cons (Gate.mul (Wire.lit u) (Wire.lit a) (Wire.wit Z))
       (Gates.cons (Gate.add Wire.inp (Wire.wit Z) Wire.out) Gates.nil))
 
@@ -99,15 +118,15 @@ local notation "splitVk(" u ", " s ", " k ")" => CircuitDesc.mk k splitGates(u, 
 
 /-- `u * c = w0`, `w0 + 1 = w3`, `w1 + w2 = w3`, `inp + w1 = out`. -/
 local notation "overVk(" u ", " c ")" =>
-  CircuitDesc.mk one
+  CircuitDesc.mk uno
     (Gates.cons (Gate.mul (Wire.lit u) (Wire.lit c) (Wire.wit Z))
-      (Gates.cons (Gate.add (Wire.wit Z) (Wire.lit one) (Wire.wit (S (S one))))
+      (Gates.cons (Gate.add (Wire.wit Z) (Wire.lit uno) (Wire.wit (S (S one))))
         (Gates.cons (Gate.add (Wire.wit one) (Wire.wit (S one)) (Wire.wit (S (S one))))
           (Gates.cons (Gate.add Wire.inp (Wire.wit one) Wire.out) Gates.nil))))
 
 /-- `1 + 0 = 0`. -/
 local notation "deadVk" =>
-  CircuitDesc.mk one (Gates.cons (Gate.add (Wire.lit one) (Wire.lit Z) (Wire.lit Z)) Gates.nil)
+  CircuitDesc.mk uno (Gates.cons (Gate.add (Wire.lit uno) (Wire.lit nul) (Wire.lit nul)) Gates.nil)
 
 /-! ## The proofs (private) -/
 
@@ -133,6 +152,19 @@ theorem add_swap (a b c d : Nat) : add (add a b) (add c d) = add (add a c) (add 
   eqT (eqS (add_assoc (add a b) c d))
     (eqT (congrArg (fun t => add t d) (add_right_comm a b c)) (add_assoc (add a c) b d))
 
+/-! ### Numbers that are not zero -/
+
+def Pos (n : Nat) : Prop := Exists (fun m : Nat => S m = n)
+
+theorem pos_mul (a b : Nat) (ha : Pos a) (hb : Pos b) : Pos (mul a b) :=
+  Exists.rec (motive := fun _ => Pos (mul a b))
+    (fun m e =>
+      Exists.rec (motive := fun _ => Pos (mul a b))
+        (fun n f => Exists.intro (add (mul a n) m)
+          (eqT (congrArg (fun t => add (mul a n) t) e : add (mul a n) (S m) = add (mul a n) a) (congrArg (fun t => mul a t) f : mul a (S n) = mul a b)))
+        hb)
+    ha
+
 /-! ### A fixed amount -/
 
 theorem fixed_safe (u a b c : Nat) (h : add a b = c) : VaultSafe (FloorSpec.mk u c) fixedVk(u, a) :=
@@ -156,17 +188,19 @@ theorem fixed_safe (u a b c : Nat) (h : add a b = c) : VaultSafe (FloorSpec.mk u
           hm)
       hs
 
-theorem fixed_live (u a : Nat) : VaultLive fixedVk(S u, S a) :=
+theorem fixed_live (u a : Nat) (h : Pos (mul u a)) : VaultLive fixedVk(u, a) :=
   fun i =>
-    Exists.intro (add (mul (S u) a) u)
-      (Exists.intro (fun _ _ => mul (S u) (S a))
-        (Exists.intro i (And.intro rfl (And.intro rfl (And.intro rfl True.intro)))))
+    Exists.rec (motive := fun _ => Exists (fun w : Nat =>
+        Exists (fun wit : Nat → Nat → Nat => CircuitSat fixedVk(u, a) i (add i (S w)) wit)))
+      (fun m e => Exists.intro m (Exists.intro (fun _ _ => mul u a)
+        (Exists.intro i (And.intro rfl (And.intro rfl
+          (And.intro (congrArg (fun t => add i t) (eqS e) : add i (mul u a) = add i (S m)) True.intro)))))) h
 
-/-- **A circuit that releases one fixed amount**, for every floor whose count `c` is that amount's `a + 1`
-and `b` more. -/
-theorem fixed_admitted (u a b c : Nat) (h : add (S a) b = c) :
-    VaultAdmits (Claim.mk (FloorSpec.mk (S u) c) fixedVk(S u, S a)) :=
-  And.intro (fixed_safe (S u) (S a) b c h) (fixed_live u a)
+/-- **A circuit that releases one fixed amount**, for every floor whose count `c` is that amount's `a` and
+`b` more. -/
+theorem fixed_admitted (u a b c : Nat) (hu : Pos u) (ha : Pos a) (h : add a b = c) :
+    VaultAdmits (Claim.mk (FloorSpec.mk u c) fixedVk(u, a)) :=
+  And.intro (fixed_safe u a b c h) (fixed_live u a (pos_mul u a hu ha))
 
 /-! ### Several payments of any amount -/
 
@@ -241,40 +275,45 @@ theorem split_full (u s i : Nat) (k : Nat) :
             (And.intro rfl
               (And.intro (add_assoc i (mul (mul u s) k) (mul u s)) True.intro))))) k
 
-theorem split_live (u s k : Nat) : VaultLive splitVk(S u, S s, S k) :=
+theorem split_live (u s k : Nat) (h : Pos (mul (mul u s) k)) : VaultLive splitVk(u, s, k) :=
   fun i =>
-    Exists.intro (add (mul (mul (S u) (S s)) k) (add (mul (S u) s) u))
-      (Exists.intro (fullWires (mul (S u) (S s))) (split_full (S u) (S s) i (S k)))
+    Exists.rec (motive := fun _ => Exists (fun w : Nat =>
+        Exists (fun wit : Nat → Nat → Nat => CircuitSat splitVk(u, s, k) i (add i (S w)) wit)))
+      (fun m e => Exists.intro m (Exists.intro (fullWires (mul u s))
+        (Eq.rec (motive := fun t _ => rowsSat splitGates(u, s) (fullWires (mul u s)) k i (add i t))
+          (split_full u s i k) (eqS e)))) h
 
-/-- **A circuit of `k + 1` payments**, each of any amount up to `u * s`, for the floor they add up to. -/
-theorem split_admitted (u s k c : Nat) (h : mul (S s) (S k) = c) :
-    VaultAdmits (Claim.mk (FloorSpec.mk (S u) c) splitVk(S u, S s, S k)) :=
-  And.intro (split_safe (S u) (S s) (S k) c h) (split_live u s k)
+/-- **A circuit of `k` payments**, each of any amount up to `u * s`, for the floor they add up to. -/
+theorem split_admitted (u s k c : Nat) (hu : Pos u) (hs : Pos s) (hk : Pos k) (h : mul s k = c) :
+    VaultAdmits (Claim.mk (FloorSpec.mk u c) splitVk(u, s, k)) :=
+  And.intro (split_safe u s k c h) (split_live u s k (pos_mul (mul u s) k (pos_mul u s hu hs) hk))
 
 /-! ### One lamport over -/
 
-theorem over_safe (u c : Nat) : VaultSafe (FloorSpec.mk (S u) (S c)) overVk(S u, c) :=
+theorem over_safe (u u' c c' : Nat) (e' : S u' = u) (h : S c = c') : VaultSafe (FloorSpec.mk u c') overVk(u, c) :=
   fun i o w hs =>
-    Exists.rec (motive := fun _ => Allows (FloorSpec.mk (S u) (S c)) i o)
+    Exists.rec (motive := fun _ => Allows (FloorSpec.mk u c') i o)
       (fun _ hm =>
-        And.rec (motive := fun _ => Allows (FloorSpec.mk (S u) (S c)) i o)
+        And.rec (motive := fun _ => Allows (FloorSpec.mk u c') i o)
           (fun e g =>
-            And.rec (motive := fun _ => Allows (FloorSpec.mk (S u) (S c)) i o)
+            And.rec (motive := fun _ => Allows (FloorSpec.mk u c') i o)
               (fun g1 g' =>
-                And.rec (motive := fun _ => Allows (FloorSpec.mk (S u) (S c)) i o)
+                And.rec (motive := fun _ => Allows (FloorSpec.mk u c') i o)
                   (fun g2 g'' =>
-                    And.rec (motive := fun _ => Allows (FloorSpec.mk (S u) (S c)) i o)
+                    And.rec (motive := fun _ => Allows (FloorSpec.mk u c') i o)
                       (fun g3 g4' =>
-                        And.rec (motive := fun _ => Allows (FloorSpec.mk (S u) (S c)) i o)
+                        And.rec (motive := fun _ => Allows (FloorSpec.mk u c') i o)
                           (fun g4 _ =>
                             Exists.intro (w Z one)
                               (And.intro
                                 (eqT (congrArg (fun t => add t (w Z one)) e) g4)
-                                (Exists.intro (add (w Z (S one)) u)
-                                  (eqT (eqS (add_assoc (w Z one) (w Z (S one)) u))
-                                    (eqT (congrArg (fun t => add t u) (eqT g3 (eqS g2)))
-                                      (eqT (succ_add (w Z Z) u)
-                                        (congrArg (fun t => S (add t u)) (eqS g1))))))))
+                                (Exists.intro (add (w Z (S one)) u')
+                                  (eqT (eqS (add_assoc (w Z one) (w Z (S one)) u'))
+                                    (eqT (congrArg (fun t => add t u') (eqT g3 (eqS g2)))
+                                      (eqT (succ_add (w Z Z) u')
+                                        (eqT (congrArg (fun t => S (add t u')) (eqS g1))
+                                          (eqT (congrArg (fun t => add (mul u c) t) e')
+                                            (congrArg (fun t => mul u t) h)))))))))
                           g4')
                       g'')
                   g')
@@ -294,11 +333,10 @@ theorem over_pays (u c i : Nat) : CircuitSat overVk(u, c) i (add i (S (mul u c))
     (And.intro rfl
       (And.intro rfl (And.intro rfl (And.intro rfl (And.intro rfl True.intro)))))
 
-/-- **The circuit that goes a lamport over the floor `u, c` is admitted for the floor `u, c + 1`.** -/
-theorem over_admitted (u c : Nat) : VaultAdmits (Claim.mk (FloorSpec.mk (S u) (S c)) overVk(S u, c)) :=
-  And.intro (over_safe u c)
-    (fun i => Exists.intro (mul (S u) c)
-      (Exists.intro (overWires (mul (S u) c)) (over_pays (S u) c i)))
+/-- **The circuit that goes a lamport over the floor `u, c` is admitted for the count `c'` after `c`.** -/
+theorem over_admitted (u c c' : Nat) (hu : Pos u) (h : S c = c') : VaultAdmits (Claim.mk (FloorSpec.mk u c') overVk(u, c)) :=
+  And.intro (Exists.rec (motive := fun _ => VaultSafe (FloorSpec.mk u c') overVk(u, c)) (fun u' e => over_safe u u' c c' e h) hu)
+    (fun i => Exists.intro (mul u c) (Exists.intro (overWires (mul u c)) (over_pays u c i)))
 
 /-! ### The circuit nobody satisfies -/
 
@@ -315,12 +353,73 @@ theorem dead_weak_admitted (u c : Nat) : WeakVaultAdmits (Claim.mk (FloorSpec.mk
           hm)
       hs
 
+/-! ### Arithmetic on bits -/
+
+def succB (x : Bits) : Bits :=
+  Bits.rec (motive := fun _ => Bits) (.b1 .nil) (fun n _ => .b1 n) (fun _ r => .b0 r) x
+
+def addB (x : Bits) : Bits → Bits :=
+  Bits.rec (motive := fun _ => Bits → Bits) (fun y => y)
+    (fun x f y => Bits.rec (motive := fun _ => Bits) (.b0 x) (fun y _ => .b0 (f y)) (fun y _ => .b1 (f y)) y)
+    (fun x f y => Bits.rec (motive := fun _ => Bits) (.b1 x) (fun y _ => .b1 (f y)) (fun y _ => .b0 (succB (f y))) y) x
+
+theorem num_succB (x : Bits) : num (succB x) = S (num x) :=
+  Bits.rec (motive := fun x => num (succB x) = S (num x)) rfl (fun _ _ => rfl)
+    (fun n ih => eqT (congrArg (fun t => add t t) ih) (congrArg (fun t => S t) (succ_add (num n) (num n)))) x
+
+/-- Twice a sum. -/
+theorem twice (t a b : Nat) (h : t = add a b) : add t t = add (add a a) (add b b) :=
+  eqT (congrArg (fun t => add t t) h) (add_swap a b a b)
+
+theorem num_addB (x : Bits) : ∀ y, num (addB x y) = add (num x) (num y) :=
+  Bits.rec (motive := fun x => ∀ y, num (addB x y) = add (num x) (num y)) (fun y => eqS (zero_add (num y)))
+    (fun x ih y =>
+      Bits.rec (motive := fun y => num (addB (.b0 x) y) = add (num (.b0 x)) (num y)) rfl
+        (fun y _ => twice (num (addB x y)) (num x) (num y) (ih y))
+        (fun y _ => congrArg (fun t => S t) (twice (num (addB x y)) (num x) (num y) (ih y))) y)
+    (fun x ih y =>
+      Bits.rec (motive := fun y => num (addB (.b1 x) y) = add (num (.b1 x)) (num y)) rfl
+        (fun y _ => eqT (congrArg (fun t => S t) (twice (num (addB x y)) (num x) (num y) (ih y)))
+          (eqS (succ_add (add (num x) (num x)) (add (num y) (num y)))))
+        (fun y _ => eqT (congrArg (fun t => add t t) (num_succB (addB x y)))
+          (congrArg (fun t => S t) (eqT (succ_add (num (addB x y)) (num (addB x y)))
+            (eqT (congrArg (fun t => S t) (twice (num (addB x y)) (num x) (num y) (ih y)))
+              (eqS (succ_add (add (num x) (num x)) (add (num y) (num y)))))))) y) x
+
+theorem pos_b1 (x : Bits) : Pos (num (.b1 x)) := Exists.intro (add (num x) (num x)) rfl
+
+theorem pos_b0 (x : Bits) (h : Pos (num x)) : Pos (num (.b0 x)) :=
+  Exists.rec (motive := fun _ => Pos (num (.b0 x)))
+    (fun m e => Exists.intro (add (S m) m) (congrArg (fun t => add t t) e : add (S m) (S m) = add (num x) (num x))) h
+
+/-! ### Relations between numbers written by their bits
+
+The admitted circuits take theirs as equations. `rfl` shows one by counting; these show it by the bits, whatever the size: a sum at once,
+and a product along the bits of its second factor, where a zero is a doubling. -/
+
+theorem adds (a b c : Bits) (h : num (addB a b) = num c) : add (num a) (num b) = num c := eqT (eqS (num_addB a b)) h
+theorem mul_one (a : Bits) : mul (num a) uno = num a := zero_add (num a)
+theorem mul_b0 (a b c : Bits) (h : mul (num a) (num b) = num c) : mul (num a) (num (.b0 b)) = num (.b0 c) :=
+  eqT (mul_add (num a) (num b) (num b)) (congrArg (fun t => add t t) h)
+theorem mul_b1 (a b c c' : Bits) (h : mul (num a) (num b) = num c) (h' : add (num (.b0 c)) (num a) = num c') :
+    mul (num a) (num (.b1 b)) = num c' :=
+  eqT (congrArg (fun t => add t (num a)) (mul_b0 a b c h)) h'
+theorem succs (a c : Bits) (h : num (succB a) = num c) : S (num a) = num c := eqT (eqS (num_succB a)) h
+
 end
 
 end Proofs
 
-#assert_std_axioms Proofs.fixed_admitted Proofs.split_admitted Proofs.over_admitted
+#assert_std_axioms Proofs.adds Proofs.mul_one Proofs.mul_b0 Proofs.mul_b1 Proofs.succs Proofs.fixed_admitted Proofs.split_admitted Proofs.over_admitted
   Proofs.dead_weak_admitted
+
+/-! ## Every number by its bits -/
+
+/-- The bits of `n`, none for zero and the last of them set. -/
+def bitsOf (n : Nat) : Bits :=
+  if h : n = 0 then .nil else
+    have : n / 2 < n := by omega
+    if n % 2 = 0 then .b0 (bitsOf (n / 2)) else .b1 (bitsOf (n / 2))
 
 /-! ## What the statement refuses
 
@@ -333,6 +432,19 @@ theorem add_eq (a : Nat) : ∀ b, add a b = a + b
 theorem mul_eq (a : Nat) : ∀ b, mul a b = a * b
   | 0 => rfl
   | b + 1 => by rw [Nat.mul_succ, ← mul_eq a b]; exact add_eq _ _
+
+theorem num_bitsOf (n : Nat) : num (bitsOf n) = n := by
+  rw [bitsOf]
+  split
+  · rename_i h; exact h.symm
+  · have : n / 2 < n := by omega
+    have ih := num_bitsOf (n / 2)
+    split
+    · show add (num (bitsOf (n / 2))) (num (bitsOf (n / 2))) = n
+      rw [ih, add_eq]; omega
+    · show Nat.succ (add (num (bitsOf (n / 2))) (num (bitsOf (n / 2)))) = n
+      rw [ih, add_eq]; omega
+termination_by n
 
 /-- `Allows` on the numbers of Lean. -/
 theorem allows_iff {u c i o : Nat} : Allows (.mk u c) i o ↔ i ≤ o ∧ o ≤ i + u * c := by
@@ -399,6 +511,6 @@ theorem split_does_more {u a s k : Nat} (h : (u + 1) * (a + 1) ≠ 1) :
     rw [add_eq] at g2
     exact h (by simpa [Nat.succ_eq_add_one] using (by omega : S u * S a = 1))
 
-#assert_std_axioms allows_iff over_not_safe over_not_admitted dead_not_live dead_weak_only split_does_more
+#assert_std_axioms num_bitsOf allows_iff over_not_safe over_not_admitted dead_not_live dead_weak_only split_does_more
 
 end PanZk.ZkLean.VaultFloor

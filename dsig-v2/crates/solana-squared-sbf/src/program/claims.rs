@@ -136,11 +136,11 @@ pub(super) fn process(id: &Address, a: &mut [AccountView], op: u8, data: &[u8]) 
             let (h, m) = opened(payer, owned, &mut d)?;
             if op == CLAIMS_STUCK { claim_run::stuck::stuck(h, m, data) } else { claim_run::stuck::opened(h, m, data) }.map_err(refused)
         }
-        // Data: the numeral and the compute units to spend. Accounts: payer (signer), claims.
-        (CLAIMS_NUMERAL, [payer, claims]) if data.len() == 12 => {
+        // Data: the number. Accounts: payer (signer), claims.
+        (CLAIMS_NUMBER, [payer, claims]) if data.len() == 8 => {
             let owned = claims.owned_by(id);
             let mut d = claims.try_borrow_mut()?;
-            claim_run::numeral(opened(payer, owned, &mut d)?.0, rd_u64(data, 0), rd_u32(data, 8) as u64).map(|_| ()).map_err(refused)
+            claim_run::number(opened(payer, owned, &mut d)?.0, rd_u64(data, 0)).map_err(refused)
         }
         // Data: what `claim_run::admitted` reads. Accounts: payer (signer), claims, the check of the certificate, whoever's it is.
         (CLAIMS_ADMITTED, [payer, claims, check]) => {

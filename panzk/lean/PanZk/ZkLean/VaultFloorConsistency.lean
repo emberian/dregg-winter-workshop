@@ -21,7 +21,7 @@ open PanZk.ZkLean PanZk.ZkLean.VaultFloorEnv PanZk.ZkLean.VaultFloorModel
 open PanZk.ZkLean.KernelModel hiding entries val
 open PanZk.ZkLean.KernelConsistency (Below)
 open PanZk.ZkLean.VkRefinement (Wire Gate Gates CircuitDesc)
-open PanZk.ZkLean.VaultFloor (FloorSpec Claim VaultAdmits)
+open PanZk.ZkLean.VaultFloor (FloorSpec Claim Bits num bitsOf num_bitsOf VaultAdmits)
 
 set_option autoImplicit false
 
@@ -30,14 +30,23 @@ variable {N : Nat} {M : SetModel.{w} N} {ℓ : Nat → Nat} {ρ : Nat → Pt M} 
 
 /-! ## The terms of a claim denote it -/
 
-theorem v_num : ∀ n, V (val M) ℓ ρ (numE n) σ n
+theorem v_index : ∀ n, V (val M) ℓ ρ (indexE n) σ n
   | 0 => v_zero
-  | n + 1 => v_app (A := Nat) (x := n) v_succ (v_num n)
+  | n + 1 => v_app (A := Nat) (x := n) v_succ (v_index n)
+
+theorem v_bitsE : ∀ b, V (val M) ℓ ρ (bitsE b) σ b
+  | .nil => v_bnil
+  | .b0 b => v_app v_b0 (v_bitsE b)
+  | .b1 b => v_app v_b1 (v_bitsE b)
+
+/-- A number written by its bits denotes it. -/
+theorem v_num (n : Nat) : V (val M) ℓ ρ (numE n) σ n :=
+  h_eq (v_app v_numC (v_bitsE (bitsOf n))) (congrArg Rep.c (num_bitsOf n)) rfl
 
 theorem v_wireE : ∀ x, V (val M) ℓ ρ (wireE x) σ x
   | .inp => v_inp
   | .out => v_out
-  | .wit i => v_app v_wit (v_num i)
+  | .wit i => v_app v_wit (v_index i)
   | .lit n => v_app v_lit (v_num n)
 
 theorem v_gateE : ∀ g, V (val M) ℓ ρ (gateE g) σ g

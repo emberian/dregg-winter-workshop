@@ -25,7 +25,7 @@ program's `bridge`, `claims` and `semvm`, `panzk-zkvm`'s `solana_squared`, and i
 ## What each was
 
 **SSQ-01, SSQ-02.** Nobody could use either on L1. An account given to the program is all zeros, since the runtime lets an account change its owner only
-then, and `open` is the one caller of `Terms::begin`. The code relied on that without saying so. Tests: `begin_resets_kept_long_numerals_and_progress`,
+then, and `open` is the one caller of `Terms::begin`. The code relied on that without saying so. Tests: `numbers_made_first_are_the_same_numbers`,
 `open_wipes_dirty_head_and_record_begin_wipes_done`.
 
 **SSQ-03.** The step book has no limit on exits and a settlement records 256, so an operator could promise a batch that no L1 transaction settles, and lose its
@@ -91,6 +91,6 @@ charges each fee and leaves out the orders that do not pay. `opened_batch_is_a_k
    deposit to it is paid back.
 3. **Published data rests on the quorum.** L1 checks what a batch did and not that its data can be had. Without the data nobody has the siblings an escape
    needs.
-4. **A treasury's numbers are unary in the kernel's statement**, so L1 takes none over 65,536 and a floor's cap is at most 2^32 lamports. The `.zolean` book already
-   has binary literals.
+4. A treasury's numbers were unary in the kernel's statement, so L1 took none over 65,536. Closed on 2026-12-23: they are written by their bits (`VaultFloor.num`), and
+   L1 takes any of 64 bits.
 5. **A settlement records 256 exits**, and each is told to L1 again.

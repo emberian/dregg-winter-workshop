@@ -2928,8 +2928,6 @@ use panzk_zkvm::solana_squared::step::l1_claims::{self, Script, Show};
 
 /// Units a call that carries a transaction on may spend, by its count and by the validator's: so few that it stops inside the bytecode.
 const GO: u32 = 250_000;
-/// The same of a call that makes a numeral.
-const NUMERAL: u32 = 1_300_000;
 
 fn unshown(e: Unshown) -> String {
     format!(", Custom({}))", e as u32)
@@ -2985,12 +2983,10 @@ impl L1 {
                 spent.add(self.send(&[self.ix(vec![payer.clone(), rw(claims)], [&[*op][..], data].concat())], false))?;
             }
             Show::Call { op, data, signed: by } => spent.add(self.send(&signed(self, *op, data, by), false))?,
-            Show::Admitted { floor, circuit, numerals, data } => {
-                for n in numerals {
-                    while !claimed::head(&self.svm.get_account(&claims).unwrap().data).unwrap().has_numeral(*n) {
-                        let data = [&[l1::CLAIMS_NUMERAL][..], &n.to_le_bytes(), &NUMERAL.to_le_bytes()].concat();
-                        spent.add(self.send_in(&[self.ix(vec![payer.clone(), rw(claims)], data)], false, CRANK_LIMIT))?;
-                    }
+            Show::Admitted { floor, circuit, numbers, data } => {
+                for n in numbers {
+                    let data = [&[l1::CLAIMS_NUMBER][..], &n.to_le_bytes()].concat();
+                    spent.add(self.send_in(&[self.ix(vec![payer.clone(), rw(claims)], data)], false, CRANK_LIMIT))?;
                 }
                 let check = *self.checks.get(&(*floor, *circuit)).ok_or("no check of a certificate")?;
                 let accounts = vec![payer.clone(), rw(claims), ro(check)];

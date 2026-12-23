@@ -2,15 +2,16 @@
 import PanZk.ZkLean.VaultFloorRecs
 
 /-!
-# PanZk.ZkLean.VaultFloorLists — the recursors of `Nat` and `Gates`
+# PanZk.ZkLean.VaultFloorLists — the recursors of `Nat`, `Bits` and `Gates`
 
-The two recursive types of the statement; see `PanZk.ZkLean.VaultFloorRecs`.
+The recursive types of the statement; see `PanZk.ZkLean.VaultFloorRecs`.
 -/
 
 namespace PanZk.ZkLean.VaultFloorModel
 
 open PanZk.ZkLean PanZk.ZkLean.KernelModel PanZk.ZkLean.VaultFloorEnv
 open PanZk.ZkLean.VkRefinement (Wire Gate Gates CircuitDesc)
+open PanZk.ZkLean.VaultFloor (Bits)
 open Rep
 
 set_option autoImplicit false
@@ -112,6 +113,138 @@ theorem v_natRec {X : Type} [Rep M X] {R z s : Expr} {a : X} {g : Nat → X → 
     | zero => rfl
     | succ n ih => show M.app (M.app (c g) (c n)) (natR (c a) (c g) n) = _; rw [ih, app_c, app_c]
   · show (fam fun n : Nat => M.app (fn fun _ : Nat => D X) (c n)) = fam fun _ : Nat => D X
+    simp only [app_fn]
+
+/-! ## Bits -/
+
+theorem ty_bits : IsT (val M) ℓ ρ (k iBits) σ Bits := h_const rfl M.nat_U
+theorem v_bnil {us : List Level} : V (val M) ℓ ρ (.const iBitsNil us) σ Bits.nil := v_const rfl
+theorem v_b0 {us : List Level} : V (val M) ℓ ρ (.const iBitsB0 us) σ Bits.b0 := v_const rfl
+theorem v_b1 {us : List Level} : V (val M) ℓ ρ (.const iBitsB1 us) σ Bits.b1 := v_const rfl
+
+theorem el_bitsR {m z f g : M.V} (hz : M.El z (at' m Bits.nil)) (hf : M.El f (bitMinor .b0 m)) (hg : M.El g (bitMinor .b1 m)) :
+    ∀ b, M.El (bitsR z f g b) (at' m b)
+  | .nil => hz
+  | .b0 b => M.app_mem _ _ _ _ (el_app hf b) (el_bitsR hz hf hg b)
+  | .b1 b => M.app_mem _ _ _ _ (el_app hg b) (el_bitsR hz hf hg b)
+
+theorem el_bitsRec (u : Nat) : M.El (bitsRec (M := M) u).1 (bitsRec (M := M) u).2 :=
+  M.lam_mem _ _ _ fun _ _ => M.lam_mem _ _ _ fun _ hz => M.lam_mem _ _ _ fun _ hf => M.lam_mem _ _ _ fun _ hg => el_fn fun b => el_bitsR hz hf hg b
+
+/-- `Π b, m b → m (mk b)`, `m` being variable `i` outside. -/
+abbrev bitMinorE (i iMk : Nat) : Expr := Pi (k iBits) (Pi (v (i + 1) ⬝ v 0) (v (i + 2) ⬝ (k iMk ⬝ v 1)))
+
+theorem t_bitMinor {i iMk u : Nat} {mk : Bits → Bits} {m : M.V} (h : σ[i]? = some (m, Mot M Bits u)) (hm : M.El m (Mot M Bits u))
+    (hk : ∀ σ, V (val M) ℓ ρ (k iMk) σ mk) : Ty M (val M) ℓ ρ (bitMinorE i iMk) σ (bitMinor mk m) :=
+  t_fam (h_ty ty_bits) fun b => ty_pi (t_at (t := b) h hm (v_var rfl)) fun _ _ => t_at (t := mk b) h hm (v_app (A := Bits) (x := b) (hk _) (v_var rfl))
+
+theorem ty_bitsRec : Ty M (val M) ℓ ρ (Pi (Pi (k iBits) (.sort (.param 1))) (Pi (v 0 ⬝ k iBitsNil) (Pi (bitMinorE 1 iBitsB0) (Pi (bitMinorE 2 iBitsB1)
+    (Pi (k iBits) (v 4 ⬝ v 0)))))) σ (bitsRec (M := M) (ℓ 1)).2 :=
+  ty_pi (t_mot _ rfl fun _ => ty_bits) fun _ hm => ty_pi (t_at rfl hm v_bnil) fun _ _ => ty_pi (t_bitMinor rfl hm fun _ => v_b0) fun _ _ =>
+    ty_pi (t_bitMinor rfl hm fun _ => v_b1) fun _ _ => t_fam (h_ty ty_bits) fun _ => t_at rfl hm (v_var rfl)
+
+theorem rd_bitsRec (l : Level) : Reads (val M) ℓ ρ [] (.const iBitsRec [l]) (fun _ : PUnit => True) (fun _ => (bitsRec (M := M) (l.eval ℓ)).1)
+    (fun _ => M.pi (Mot M Bits (l.eval ℓ)) fun m => M.pi (at' m Bits.nil) fun _ => M.pi (bitMinor .b0 m) fun _ => M.pi (bitMinor .b1 m) fun _ =>
+      M.pi (D Bits) fun t => at' m (r t : Bits)) := Reads.const rfl
+
+/-- What a rule's right side is made of: a term `e` over the motive and the minor premises. -/
+theorem h_bitsTel {l : Level} {e : Expr} {F B : M.V → M.V → M.V → M.V → M.V}
+    (h : ∀ m z f g, M.El m (Mot M Bits (l.eval ℓ)) → M.El z (at' m Bits.nil) → M.El f (bitMinor .b0 m) → M.El g (bitMinor .b1 m) →
+      H (val M) (ext [1] [l.eval ℓ] ℓ) ρ e [(g, bitMinor .b1 m), (f, bitMinor .b0 m), (z, at' m Bits.nil), (m, Mot M Bits (l.eval ℓ))] (F m z f g) (B m z f g)) :
+    H (val M) ℓ ρ ((L (Pi (k iBits) (.sort (.param 1))) (L (v 0 ⬝ k iBitsNil) (L (bitMinorE 1 iBitsB0) (L (bitMinorE 2 iBitsB1) e)))).instLevels [1] [l]) []
+      (M.lam (Mot M Bits (l.eval ℓ)) fun m => M.lam (at' m Bits.nil) fun z => M.lam (bitMinor .b0 m) fun f => M.lam (bitMinor .b1 m) fun g => F m z f g)
+      (M.pi (Mot M Bits (l.eval ℓ)) fun m => M.pi (at' m Bits.nil) fun z => M.pi (bitMinor .b0 m) fun f => M.pi (bitMinor .b1 m) fun g => B m z f g) :=
+  h_inst [1] [l] (h_lam (t_mot (T := Bits) _ rfl fun _ => ty_bits) fun m hm => h_lam (t_at (t := Bits.nil) rfl hm v_bnil) fun z hz =>
+    h_lam (t_bitMinor (mk := .b0) rfl hm fun _ => v_b0) fun f hf => h_lam (t_bitMinor (mk := .b1) rfl hm fun _ => v_b1) fun g hg => h m z f g hm hz hf hg)
+
+theorem bitsNil_rule {l : Level} {cus : List Level} {m z f g : Expr} {y S : M.V}
+    (d : Den M (val M) ℓ ρ (.const iBitsRec [l] ⬝ m ⬝ z ⬝ f ⬝ g ⬝ .const iBitsNil cus) [] y S) :
+    Den M (val M) ℓ ρ ((L (Pi (k iBits) (.sort (.param 1))) (L (v 0 ⬝ k iBitsNil) (L (bitMinorE 1 iBitsB0) (L (bitMinorE 2 iBitsB1) (v 2))))).instLevels [1] [l] ⬝ m ⬝ z ⬝ f ⬝ g) [] y S := by
+  rcases (((((rd_bitsRec l).app).app).app).app).app _ _ d with e | ⟨⟨⟨⟨⟨⟨_, mv⟩, zv⟩, fv⟩, gv⟩, tv⟩, ⟨⟨⟨⟨⟨_, dm, em⟩, dz, ez⟩, df, ef⟩, dg, eg⟩, dt, et⟩, rfl, rfl⟩
+  · rw [den_pt d e, e]; exact den_esc _ _
+  dsimp only at *
+  obtain rfl := den_unique dt v_bnil.1
+  have rhs := h_bitsTel (ℓ := ℓ) (ρ := ρ) (l := l) (e := v 2) (F := fun _ z _ _ => z) (B := fun m _ _ _ => at' m Bits.nil) fun _ _ _ _ _ hz _ _ => h_var rfl hz
+  have k := h_red (h_red (h_red (h_red rhs ⟨dm, em⟩) ⟨dz, ez⟩) ⟨df, ef⟩) ⟨dg, eg⟩
+  dsimp only [bitsRec]
+  rw [M.beta _ _ _ em, M.beta _ _ _ ez, M.beta _ _ _ ef, M.beta _ _ _ eg, app_fn, rc]
+  exact k.1
+
+theorem bitsB0_rule {l : Level} {cus : List Level} {m z f g n : Expr} {y S : M.V}
+    (d : Den M (val M) ℓ ρ (.const iBitsRec [l] ⬝ m ⬝ z ⬝ f ⬝ g ⬝ (.const iBitsB0 cus ⬝ n)) [] y S) :
+    Den M (val M) ℓ ρ ((L (Pi (k iBits) (.sort (.param 1))) (L (v 0 ⬝ k iBitsNil) (L (bitMinorE 1 iBitsB0) (L (bitMinorE 2 iBitsB1) (L (k iBits) (v 2 ⬝ v 0 ⬝ (.const iBitsRec [.param 1] ⬝ v 4 ⬝ v 3 ⬝ v 2 ⬝ v 1 ⬝ v 0))))))).instLevels
+      [1] [l] ⬝ m ⬝ z ⬝ f ⬝ g ⬝ n) [] y S := by
+  rcases (((((rd_bitsRec l).app).app).app).app).app _ _ d with e | ⟨⟨⟨⟨⟨⟨_, mv⟩, zv⟩, fv⟩, gv⟩, tv⟩, ⟨⟨⟨⟨⟨_, dm, em⟩, dz, ez⟩, df, ef⟩, dg, eg⟩, dt, et⟩, rfl, rfl⟩
+  · rw [den_pt d e, e]; exact den_esc _ _
+  dsimp only at *
+  have rd : Reads (val M) ℓ ρ [] (.const iBitsB0 cus) (fun _ : PUnit => True) (fun _ => c Bits.b0) (fun _ => M.pi (D Bits) fun _ => D Bits) := Reads.const rfl
+  rcases rd.app _ _ dt with e | ⟨⟨_, nv⟩, ⟨_, dn, en⟩, rfl, _⟩
+  · exact absurd e M.nat_ne_tr
+  dsimp only at *
+  obtain ⟨n', rfl⟩ := of_el (T := Bits) en
+  have rhs := h_bitsTel (ℓ := ℓ) (ρ := ρ) (l := l) (e := (L (k iBits) (v 2 ⬝ v 0 ⬝ (.const iBitsRec [.param 1] ⬝ v 4 ⬝ v 3 ⬝ v 2 ⬝ v 1 ⬝ v 0))))
+    (F := fun _ z f g => fn fun b : Bits => M.app (M.app f (c b)) (bitsR z f g b)) (B := fun m _ _ _ => fam fun b : Bits => at' m (Bits.b0 b))
+    fun m z f g hm hz hf hg => h_fn (h_ty ty_bits) fun b : Bits => by
+      have h1 := h_ap (T := Bits) (B := fun b => M.pi (at' m b) fun _ => at' m (Bits.b0 b)) (h_var (C := val M) (ℓ := ext [1] [l.eval ℓ] ℓ) (ρ := ρ) (i := 2)
+        (σ := [(c b, D Bits), (g, bitMinor .b1 m), (f, bitMinor .b0 m), (z, at' m Bits.nil), (m, Mot M Bits (l.eval ℓ))]) rfl hf) (v_var (i := 0) (t := b) rfl)
+      have h2 := h_red (h_red (h_red (h_red (h_const (c := iBitsRec) (us := [.param 1]) (C := val M) (ℓ := ext [1] [l.eval ℓ] ℓ) (ρ := ρ)
+        (σ := [(c b, D Bits), (g, bitMinor .b1 m), (f, bitMinor .b0 m), (z, at' m Bits.nil), (m, Mot M Bits (l.eval ℓ))]) rfl (el_bitsRec (l.eval ℓ)))
+        (h_var (i := 4) rfl hm)) (h_var (i := 3) rfl hz)) (h_var (i := 2) rfl hf)) (h_var (i := 1) rfl hg)
+      have h3 := h_fap (T := Bits) (B := fun b => at' m b) h2 (v_var (i := 0) (t := b) rfl)
+      exact h_app h1 h3
+  have k := h_red (h_red (h_red (h_red rhs ⟨dm, em⟩) ⟨dz, ez⟩) ⟨df, ef⟩) ⟨dg, eg⟩
+  have k := h_fap (T := Bits) (B := fun b => at' mv (Bits.b0 b)) (t := n') k ⟨dn, en⟩
+  dsimp only [bitsRec]
+  rw [app_c, M.beta _ _ _ em, M.beta _ _ _ ez, M.beta _ _ _ ef, M.beta _ _ _ eg, app_fn, rc]
+  exact k.1
+
+theorem bitsB1_rule {l : Level} {cus : List Level} {m z f g n : Expr} {y S : M.V}
+    (d : Den M (val M) ℓ ρ (.const iBitsRec [l] ⬝ m ⬝ z ⬝ f ⬝ g ⬝ (.const iBitsB1 cus ⬝ n)) [] y S) :
+    Den M (val M) ℓ ρ ((L (Pi (k iBits) (.sort (.param 1))) (L (v 0 ⬝ k iBitsNil) (L (bitMinorE 1 iBitsB0) (L (bitMinorE 2 iBitsB1) (L (k iBits) (v 1 ⬝ v 0 ⬝ (.const iBitsRec [.param 1] ⬝ v 4 ⬝ v 3 ⬝ v 2 ⬝ v 1 ⬝ v 0))))))).instLevels
+      [1] [l] ⬝ m ⬝ z ⬝ f ⬝ g ⬝ n) [] y S := by
+  rcases (((((rd_bitsRec l).app).app).app).app).app _ _ d with e | ⟨⟨⟨⟨⟨⟨_, mv⟩, zv⟩, fv⟩, gv⟩, tv⟩, ⟨⟨⟨⟨⟨_, dm, em⟩, dz, ez⟩, df, ef⟩, dg, eg⟩, dt, et⟩, rfl, rfl⟩
+  · rw [den_pt d e, e]; exact den_esc _ _
+  dsimp only at *
+  have rd : Reads (val M) ℓ ρ [] (.const iBitsB1 cus) (fun _ : PUnit => True) (fun _ => c Bits.b1) (fun _ => M.pi (D Bits) fun _ => D Bits) := Reads.const rfl
+  rcases rd.app _ _ dt with e | ⟨⟨_, nv⟩, ⟨_, dn, en⟩, rfl, _⟩
+  · exact absurd e M.nat_ne_tr
+  dsimp only at *
+  obtain ⟨n', rfl⟩ := of_el (T := Bits) en
+  have rhs := h_bitsTel (ℓ := ℓ) (ρ := ρ) (l := l) (e := (L (k iBits) (v 1 ⬝ v 0 ⬝ (.const iBitsRec [.param 1] ⬝ v 4 ⬝ v 3 ⬝ v 2 ⬝ v 1 ⬝ v 0))))
+    (F := fun _ z f g => fn fun b : Bits => M.app (M.app g (c b)) (bitsR z f g b)) (B := fun m _ _ _ => fam fun b : Bits => at' m (Bits.b1 b))
+    fun m z f g hm hz hf hg => h_fn (h_ty ty_bits) fun b : Bits => by
+      have h1 := h_ap (T := Bits) (B := fun b => M.pi (at' m b) fun _ => at' m (Bits.b1 b)) (h_var (C := val M) (ℓ := ext [1] [l.eval ℓ] ℓ) (ρ := ρ) (i := 1)
+        (σ := [(c b, D Bits), (g, bitMinor .b1 m), (f, bitMinor .b0 m), (z, at' m Bits.nil), (m, Mot M Bits (l.eval ℓ))]) rfl hg) (v_var (i := 0) (t := b) rfl)
+      have h2 := h_red (h_red (h_red (h_red (h_const (c := iBitsRec) (us := [.param 1]) (C := val M) (ℓ := ext [1] [l.eval ℓ] ℓ) (ρ := ρ)
+        (σ := [(c b, D Bits), (g, bitMinor .b1 m), (f, bitMinor .b0 m), (z, at' m Bits.nil), (m, Mot M Bits (l.eval ℓ))]) rfl (el_bitsRec (l.eval ℓ)))
+        (h_var (i := 4) rfl hm)) (h_var (i := 3) rfl hz)) (h_var (i := 2) rfl hf)) (h_var (i := 1) rfl hg)
+      have h3 := h_fap (T := Bits) (B := fun b => at' m b) h2 (v_var (i := 0) (t := b) rfl)
+      exact h_app h1 h3
+  have k := h_red (h_red (h_red (h_red rhs ⟨dm, em⟩) ⟨dz, ez⟩) ⟨df, ef⟩) ⟨dg, eg⟩
+  have k := h_fap (T := Bits) (B := fun b => at' mv (Bits.b1 b)) (t := n') k ⟨dn, en⟩
+  dsimp only [bitsRec]
+  rw [app_c, M.beta _ _ _ em, M.beta _ _ _ ez, M.beta _ _ _ ef, M.beta _ _ _ eg, app_fn, rc]
+  exact k.1
+
+/-- With a motive that is one type. -/
+theorem v_bitsRec {X : Type} [Rep M X] {R z f g : Expr} {a : X} {F G : Bits → X → X} (hR : ∀ p, IsT (val M) ℓ ρ R (p :: σ) X)
+    (hz : V (val M) ℓ ρ z σ a) (hf : V (val M) ℓ ρ f σ F) (hg : V (val M) ℓ ρ g σ G) :
+    V (val M) ℓ ρ (.const iBitsRec [.succ .zero] ⬝ (L (k iBits) R) ⬝ z ⬝ f ⬝ g) σ fun b : Bits => (Bits.rec a F G b : X) := by
+  have e : ∀ mk : Bits → Bits, D (M := M) (Bits → X → X) = bitMinor mk (fn fun _ : Bits => D X) := fun mk => by
+    show fam (fun _ : Bits => M.pi (D X) fun _ => D X) = fam fun b : Bits => M.pi (M.app (fn fun _ : Bits => D X) (c b)) fun _ =>
+      M.app (fn fun _ : Bits => D X) (c (mk b))
+    simp only [app_fn]
+  have h1 := h_red (h_const (c := iBitsRec) (us := [.succ .zero]) (C := val M) (ℓ := ℓ) (ρ := ρ) (σ := σ) rfl (el_bitsRec 1)) (h_mot (T := Bits) (X := X) ty_bits hR)
+  have h2 := h_red h1 (h_eq hz rfl (app_fn (fun _ : Bits => D X) .nil).symm)
+  have h3 := h_red (h_red h2 (h_eq hf rfl (e .b0))) (h_eq hg rfl (e .b1))
+  refine h_eq h3 ?_ ?_
+  · show fn (bitsR (c a) (c F) (c G)) = fn fun b : Bits => c (Bits.rec a F G b : X)
+    refine congrArg _ (funext fun b => ?_)
+    induction b with
+    | nil => rfl
+    | b0 b ih => show M.app (M.app (c F) (c b)) (bitsR (c a) (c F) (c G) b) = _; rw [ih, app_c, app_c]
+    | b1 b ih => show M.app (M.app (c G) (c b)) (bitsR (c a) (c F) (c G) b) = _; rw [ih, app_c, app_c]
+  · show (fam fun b : Bits => M.app (fn fun _ : Bits => D X) (c b)) = fam fun _ : Bits => D X
     simp only [app_fn]
 
 /-! ## Gates -/

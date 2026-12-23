@@ -272,7 +272,8 @@ theorem vault_two_to_sixteen (u : Nat) :
     let pay (s k : Nat) : CircuitDesc := .mk k (.cons (.mul (.lit (u + 1)) (.lit s) (.wit 0))
       (.cons (.add (.wit 1) (.wit 2) (.wit 0)) (.cons (.add .inp (.wit 1) .out) .nil)))
     VaultFloor.VaultAdmits (.mk (.mk (u + 1) 16) (pay 8 2)) ∧ VaultFloor.VaultAdmits (.mk (.mk (u + 1) 16) (pay 1 16)) :=
-  ⟨VaultFloor.Proofs.split_admitted u 7 1 16 rfl, VaultFloor.Proofs.split_admitted u 0 15 16 rfl⟩
+  ⟨VaultFloor.Proofs.split_admitted (u + 1) 8 2 16 ⟨u, rfl⟩ ⟨7, rfl⟩ ⟨1, rfl⟩ rfl,
+    VaultFloor.Proofs.split_admitted (u + 1) 1 16 16 ⟨u, rfl⟩ ⟨0, rfl⟩ ⟨15, rfl⟩ rfl⟩
 
 #assert_std_axioms next_size_upgrade_sound fixed_key nested_cost flat_cost folded_cost run_cost
   goal_floor goal_adequate every_size_admitted pay_upgrades_sound climb_run

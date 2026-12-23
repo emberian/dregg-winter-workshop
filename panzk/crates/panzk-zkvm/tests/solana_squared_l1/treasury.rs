@@ -213,6 +213,7 @@ fn l1_admits_a_treasurys_key_itself() {
     for (show, claim) in first.iter().zip(&made) {
         let s = b.l.show(a, &script, show, &[]).unwrap();
         println!("  {}: {} units in {} transactions, at most {}", format!("{claim:?}").split(' ').next().unwrap(), s.units, s.calls, s.most);
+        assert!(!matches!(show, Show::Admitted { .. }) || s.calls == 1, "a floor of a thousand lamports is shown in one call");
     }
     assert_eq!(b.l.settle_check(check, &[batches], Some(a)).unwrap_err(), no(Unchecked::Claims), "one left out");
     b.denied(&h, check);
@@ -281,7 +282,7 @@ fn l1_admits_a_treasurys_key_itself() {
         }
         let claim = |count: u64| {
             let data = [&addr(&owner)[..], &1_000u64.to_le_bytes(), &count.to_le_bytes(), &bad.circuit.code()].concat();
-            Show::Admitted { floor, circuit: bad.circuit.digest(), numerals: vec![1_000], data }
+            Show::Admitted { floor, circuit: bad.circuit.digest(), numbers: Vec::new(), data }
         };
         // Under the treasury's floor there is no certificate: not its own, nor the good circuit's, nor an unfinished one, nor an account
         // that is no check.

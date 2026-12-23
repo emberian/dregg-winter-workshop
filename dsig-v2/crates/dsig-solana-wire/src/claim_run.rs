@@ -126,7 +126,7 @@ pub enum Refused {
     Syscall,
     /// The runtime does not let the instruction leave an account so.
     Rule,
-    /// A numeral of a floor's statement that is too long, or not made yet.
+    /// A private wire of a circuit whose index is too large for a statement.
     Numeral,
     /// A call said not to run, which nothing here stops.
     Runs,
@@ -160,8 +160,6 @@ pub mod price {
     /// One trial for an address of a program.
     pub const TRIAL: u64 = 2_500;
     pub const INSTRUCTION: u64 = 20_000;
-    /// One more in a numeral: two compressions.
-    pub const NUMERAL: u64 = 13_000;
 }
 
 /// An account with a leg in the transaction.
@@ -569,11 +567,6 @@ impl Head {
         crossing::per_byte([u64_at(rent, 0), u64_at(rent, 8)]).is_some_and(|n| here.is_some_and(|here| n <= here))
     }
 
-    /// Whether the numeral `n` is made ([`numeral`]).
-    pub fn has_numeral(&self, n: u64) -> bool {
-        self.terms.has(n)
-    }
-
     fn idle(&self) -> Res {
         if self.magic == MAGIC && self.phase == IDLE { Ok(()) } else { Err(Refused::State) }
     }
@@ -732,13 +725,14 @@ pub fn floor(h: &mut Head, data: &[u8]) -> Res {
     Ok(())
 }
 
-/// Go on for `budget` units with the digest of the numeral `n`, which a floor's statement has.
-pub fn numeral(h: &mut Head, n: u64, budget: u64) -> Res<bool> {
+/// Make the digest of the number `n` and keep it, for a floor's statement of numbers so large that one call cannot write them all.
+pub fn number(h: &mut Head, n: u64) -> Res {
     h.idle()?;
     if h.floors != 1 {
         return Err(Refused::Floor);
     }
-    h.terms.make(n, budget / price::NUMERAL)
+    h.terms.make(n);
+    Ok(())
 }
 
 /// That a treasury's key refines its floor (Lean `floorOf`, `Seen.admitted`): `check` are the words of a check this program made and

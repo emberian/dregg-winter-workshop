@@ -5,8 +5,8 @@ import PanZk.ZkLean.VaultFloorEnv
 /-!
 # PanZk.ZkLean.VaultFloorValues — what the constants of `VaultAdmits`' environment stand for in a set model
 
-The seven inductive types of the statement (`FloorSpec`, `Wire`,
-`Gate`, `Gates`, `CircuitDesc`, `Claim` and `Nat`) are countable, so each is the set of numbers, by a code that every number is of one term
+The inductive types of the statement (`FloorSpec`, `Wire`, `Gate`,
+`Gates`, `CircuitDesc`, `Claim`, `Bits` and `Nat`) are countable, so each is the set of numbers, by a code that every number is of one term
 (`Rep`). A constructor denotes Lean's, a definition denotes the Lean definition it was exported from, and a recursor computes as Lean's does.
 `FloorSpec`, `CircuitDesc` and `Claim` have projections (`Vals.fld`), and those of `And` are proofs. `PanZk.ZkLean.VaultFloorModel` proves that all this is what the declarations say.
 -/
@@ -15,7 +15,7 @@ namespace PanZk.ZkLean.VaultFloorModel
 
 open PanZk.ZkLean PanZk.ZkLean.KernelModel PanZk.ZkLean.VaultFloorEnv
 open PanZk.ZkLean.VkRefinement (Wire Gate Gates CircuitDesc add mul wireVal gateSat gatesSat rowsSat CircuitSat)
-open PanZk.ZkLean.VaultFloor (FloorSpec Claim capOf Allows VaultSafe VaultLive VaultAdmits)
+open PanZk.ZkLean.VaultFloor (FloorSpec Claim Bits num capOf Allows VaultSafe VaultLive VaultAdmits)
 
 set_option autoImplicit false
 
@@ -115,6 +115,34 @@ theorem gateCode_of (n : Nat) : gateCode (gateOf n) = n := by
   · obtain ⟨x, rfl⟩ : ∃ x, n = 2 * x + 1 := ⟨n / 2, by omega⟩
     rw [gateOf_odd]; simp only [gateAt, gateCode, wireCode_of, pr_unpr]
 
+def bitsCode : Bits → Nat
+  | .nil => 0
+  | .b0 b => 2 * bitsCode b + 1
+  | .b1 b => 2 * bitsCode b + 2
+
+def bitsAt : Nat → Bits
+  | 0 => .nil
+  | n + 1 => if n % 2 = 0 then .b0 (bitsAt (n / 2)) else .b1 (bitsAt (n / 2))
+
+theorem bitsAt_code : ∀ b, bitsAt (bitsCode b) = b
+  | .nil => by rw [bitsCode, bitsAt]
+  | .b0 b => by
+    rw [bitsCode, bitsAt, ite_eq_left (by omega), show 2 * bitsCode b / 2 = bitsCode b by omega, bitsAt_code b]
+  | .b1 b => by
+    rw [bitsCode, show 2 * bitsCode b + 2 = (2 * bitsCode b + 1) + 1 from rfl, bitsAt, ite_eq_right (by omega),
+      show (2 * bitsCode b + 1) / 2 = bitsCode b by omega, bitsAt_code b]
+
+theorem bitsCode_at (n : Nat) : bitsCode (bitsAt n) = n := by
+  match n with
+  | 0 => rw [bitsAt, bitsCode]
+  | n + 1 =>
+    have ih := bitsCode_at (n / 2)
+    rw [bitsAt]
+    split
+    · rw [bitsCode, ih]; omega
+    · rw [bitsCode, ih]; omega
+termination_by n
+
 def gatesCode : Gates → Nat
   | .nil => 0
   | .cons g gs => pr (gateCode g) (gatesCode gs) + 1
@@ -140,6 +168,7 @@ termination_by n
 noncomputable instance : Rep M Wire := .coded wireCode wireOf wireOf_code wireCode_of
 noncomputable instance : Rep M Gate := .coded gateCode gateOf gateOf_code gateCode_of
 noncomputable instance : Rep M Gates := .coded gatesCode gatesOf gatesOf_code gatesCode_of
+noncomputable instance : Rep M Bits := .coded bitsCode bitsAt bitsAt_code bitsCode_at
 
 /-- `T` is the pairs of an `A` and a `B`. -/
 class Pair (A B : outParam Type) (T : Type) where
@@ -199,6 +228,13 @@ noncomputable def natRec (u : Nat) : Pt M :=
   (M.lam (Mot M Nat u) fun m => M.lam (at' m 0) fun z => M.lam (succMinor m) fun s => fn (natR z s),
    M.pi (Mot M Nat u) fun m => M.pi (at' m 0) fun _ => M.pi (succMinor m) fun _ => fam fun t : Nat => at' m t)
 
+noncomputable abbrev bitMinor (mk : Bits → Bits) (m : M.V) : M.V := fam fun b : Bits => M.pi (at' m b) fun _ => at' m (mk b)
+noncomputable def bitsR (z f g : M.V) (t : Bits) : M.V :=
+  Bits.rec z (fun b ih => M.app (M.app f (c b)) ih) (fun b ih => M.app (M.app g (c b)) ih) t
+noncomputable def bitsRec (u : Nat) : Pt M :=
+  (M.lam (Mot M Bits u) fun m => M.lam (at' m Bits.nil) fun z => M.lam (bitMinor .b0 m) fun f => M.lam (bitMinor .b1 m) fun g => fn (bitsR z f g),
+   M.pi (Mot M Bits u) fun m => M.pi (at' m Bits.nil) fun _ => M.pi (bitMinor .b0 m) fun _ => M.pi (bitMinor .b1 m) fun _ => fam fun t : Bits => at' m t)
+
 noncomputable abbrev consMinor (m : M.V) : M.V := fam fun g : Gate => fam fun gs : Gates => M.pi (at' m gs) fun _ => at' m (Gates.cons g gs)
 noncomputable def gatesR (z s : M.V) (t : Gates) : M.V := Gates.rec z (fun g gs ih => M.app (M.app (M.app s (c g)) (c gs)) ih) t
 noncomputable def gatesRec (u : Nat) : Pt M :=
@@ -249,10 +285,15 @@ noncomputable def constVal (i : Nat) (ns : List Nat) : Pt M :=
   | iAndRec => andRec (ns.getD 0 0)
   | iTrue => lean M True
   | iTrueRec => trueRec (ns.getD 0 0)
-  | iNat | iClaim | iFloorSpec | iCircuitDesc | iGates | iGate | iWire => (M.nat, M.U 1)
+  | iNat | iBits | iClaim | iFloorSpec | iCircuitDesc | iGates | iGate | iWire => (M.nat, M.U 1)
   | iNatZero => lean M 0
   | iNatSucc => lean M Nat.succ
   | iNatRec => natRec (ns.getD 0 0)
+  | iBitsNil => lean M Bits.nil
+  | iBitsB0 => lean M Bits.b0
+  | iBitsB1 => lean M Bits.b1
+  | iBitsRec => bitsRec (ns.getD 0 0)
+  | iNum => lean M num
   | iClaimMk => lean M Claim.mk
   | iClaimRec => pairRec Claim (ns.getD 0 0)
   | iFloorSpecMk => lean M FloorSpec.mk

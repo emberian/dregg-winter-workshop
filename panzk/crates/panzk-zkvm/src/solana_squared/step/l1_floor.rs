@@ -69,10 +69,7 @@ mod tests {
     fn terms(face: &FloorInterface, floor: &FloorSpec, circuit: &Circuit) -> Terms {
         let mut t = Terms::EMPTY;
         t.begin(&face.checker(&[0; 32]));
-        for k in Terms::long(floor.unit, floor.count, circuit) {
-            // A few at a time.
-            while !t.make(k, 300).unwrap() {}
-        }
+        Terms::first(floor.unit, floor.count, circuit).into_iter().for_each(|n| t.make(n));
         t
     }
 
@@ -89,14 +86,14 @@ mod tests {
             checker.roots(&mut terms(&face, floor, &c), floor.unit, floor.count, &c).unwrap()
         };
         let mut of = Vec::new();
-        for stem in ["zklean_vaultfloor_fixed", "zklean_vaultfloor_split", "zklean_vaultfloor_over"] {
+        for stem in ["zklean_vaultfloor_fixed", "zklean_vaultfloor_split", "zklean_vaultfloor_over", "zklean_vaultfloor_wide"] {
             let (floor, circuit, wit) = statement(&face, stem);
             let (exec, goal) = wit.execute(face.env()).unwrap();
             assert_eq!(goal, face.goal(&floor, &circuit).unwrap());
             assert_eq!(checker.floor(floor.unit, floor.count), face.floor_digest(&floor));
             let s = &exec.statement;
             assert_eq!(roots(&floor, &circuit), (s.pre_root, s.settled_root), "{stem}");
-            assert!(SemTileCounts::of(&exec).fits(&room()), "{stem}");
+            assert!(SemTileCounts::of(&exec).fits(&room()), "{stem}: {:?} in {:?}", SemTileCounts::of(&exec), room());
             of.push((floor, circuit, s.settled_root));
         }
         for (i, a) in of.iter().enumerate() {
@@ -105,11 +102,10 @@ mod tests {
                 assert_eq!(roots(&a.0, &b.1).1 == b.2, i == j || a.0 == b.0);
             }
         }
-        // A numeral L1 has not made is no numeral.
-        let code = of[0].1.code();
-        let mut few = Terms::EMPTY;
-        few.begin(&checker);
-        assert!(checker.roots(&mut few, 1_000, 20, &Circuit::read(&code).unwrap()).is_err());
+        // The floor of a thousand lamports is written in one call; that of five billion units needs some of its numbers first.
+        let first = |i: usize| Terms::first(of[i].0.unit, of[i].0.count, &Circuit::read(&of[i].1.code()).unwrap()).len();
+        assert_eq!([0, 1, 2].map(first), [0; 3]);
+        assert!((1..=2).contains(&first(3)));
     }
 
     /// The shape the emitter reads is the room's.

@@ -14,7 +14,7 @@ namespace PanZk.ZkLean.VaultFloorModel
 
 open PanZk.ZkLean PanZk.ZkLean.KernelModel PanZk.ZkLean.VaultFloorEnv
 open PanZk.ZkLean.VkRefinement (Wire Gate Gates CircuitDesc add mul wireVal gateSat gatesSat rowsSat CircuitSat)
-open PanZk.ZkLean.VaultFloor (FloorSpec Claim capOf Allows VaultSafe VaultLive VaultAdmits)
+open PanZk.ZkLean.VaultFloor (FloorSpec Claim Bits num capOf Allows VaultSafe VaultLive VaultAdmits)
 open Rep
 
 set_option autoImplicit false
@@ -23,6 +23,7 @@ universe w
 variable {N : Nat} {M : SetModel.{w} N} {ℓ : Nat → Nat} {ρ : Nat → Pt M} {σ : List (Pt M)}
 
 theorem v_add : V (val M) ℓ ρ (k iAdd) σ add := v_const rfl
+theorem v_numC : V (val M) ℓ ρ (k iNum) σ num := v_const rfl
 theorem v_mul : V (val M) ℓ ρ (k iMul) σ mul := v_const rfl
 theorem v_wireVal : V (val M) ℓ ρ (k iWireVal) σ wireVal := v_const rfl
 theorem v_gateSat : V (val M) ℓ ρ (k iGateSat) σ gateSat := v_const rfl
@@ -42,6 +43,13 @@ theorem d_add : V (val M) ℓ ρ addBody σ add :=
   v_lam (h_ty ty_nat) fun a : Nat => v_lam (h_ty ty_nat) fun b : Nat =>
     v_app (v_natRec (X := Nat) (a := a) (g := fun _ r => Nat.succ r) (fun _ => ty_nat) (v_var rfl)
       (v_lam (h_ty ty_nat) fun _ : Nat => v_lam (h_ty ty_nat) fun _ : Nat => v_app v_succ (v_var rfl))) (v_var (t := b) rfl)
+
+theorem d_num : V (val M) ℓ ρ numBody σ num :=
+  v_lam (h_ty ty_bits) fun b : Bits =>
+    v_app (v_bitsRec (X := Nat) (a := 0) (F := fun _ r => add r r) (G := fun _ r => Nat.succ (add r r)) (fun _ => ty_nat) v_zero
+      (v_lam (h_ty ty_bits) fun _ : Bits => v_lam (h_ty ty_nat) fun r : Nat => v_app (v_app v_add (v_var (t := r) rfl)) (v_var (t := r) rfl))
+      (v_lam (h_ty ty_bits) fun _ : Bits => v_lam (h_ty ty_nat) fun r : Nat => v_app v_succ (v_app (v_app v_add (v_var (t := r) rfl)) (v_var (t := r) rfl))))
+      (v_var (t := b) rfl)
 
 theorem d_mul : V (val M) ℓ ρ mulBody σ mul :=
   v_lam (h_ty ty_nat) fun a : Nat => v_lam (h_ty ty_nat) fun b : Nat =>

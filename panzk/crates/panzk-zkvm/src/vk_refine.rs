@@ -206,12 +206,16 @@ const CTORS: [(Ctor, &str, usize); 27] = [
 ];
 
 const NAMESPACE: &str = "PanZk.ZkLean.VkRefinement.";
+const BITS: &str = "PanZk.ZkLean.VaultFloor.";
 
 /// The ZkLean ids of the constructors of a claim, from the `ZLNAMES` text of an interface.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VkNames {
     /// `None`: the interface does not have the constructor.
     ids: [Option<u64>; CTORS.len()],
+    /// How the interface writes a number by its bits (Lean `VaultFloor.num`): the number of them, none, a zero and the rest, a one and the
+    /// rest. `None`: its numbers are the kernel's numerals.
+    bits: Option<[u64; 4]>,
 }
 
 impl VkNames {
@@ -253,7 +257,9 @@ impl VkNames {
             }
             *slot = id.copied();
         }
-        Ok(Self { ids })
+        let bits = ["num", "Bits.nil", "Bits.b0", "Bits.b1"].map(|n| by_name.get(format!("{BITS}{n}").as_str()).copied());
+        let bits = bits.iter().all(Option::is_some).then(|| bits.map(|i| i.expect("all are there")));
+        Ok(Self { ids, bits })
     }
 
     /// The ids of the constructors of a circuit: `Nat`'s two, the wires, the gates, the list of gates, the circuit.
@@ -261,6 +267,11 @@ impl VkNames {
         use Ctor::*;
         let of = [Zero, Succ, Inp, Out, Wit, WireLit, GateMul, GateAdd, Nil, Cons, CircuitMk].map(|c| self.ids[c as usize]);
         of.iter().all(Option::is_some).then(|| of.map(|i| i.expect("all are there")))
+    }
+
+    /// The ids by which it writes a number: the number of its bits, and the bits.
+    pub fn bit_ids(&self) -> Option<[u64; 4]> {
+        self.bits
     }
 
     /// The constructor at the head of `t` and all its arguments.
@@ -286,8 +297,28 @@ impl VkNames {
         }
     }
 
+    /// A number: by its bits, the last of them a one, where the interface has them, and otherwise a numeral.
+    pub fn nat(&self, t: &CodeTerm) -> Result<u64, VkError> {
+        let Some([num, nil, b0, b1]) = self.bits else { return self.index(t) };
+        let is = |t: &CodeTerm, c: u64| matches!(t, CodeTerm::Const(id, us) if *id == c && us.is_empty());
+        let CodeTerm::App(f, bits) = t else { return Err(VkError::Term("a number")) };
+        let (mut t, mut n, mut last, mut at) = (&**bits, 0, true, 0);
+        if !is(f, num) {
+            return Err(VkError::Term("a number"));
+        }
+        while let CodeTerm::App(f, a) = t {
+            last = is(f, b1);
+            if at == 64 || !last && !is(f, b0) {
+                return Err(VkError::Term("the bits of a number"));
+            }
+            n |= (last as u64) << at;
+            (t, at) = (a, at + 1);
+        }
+        if is(t, nil) && last { Ok(n) } else { Err(VkError::Term("the bits of a number")) }
+    }
+
     /// A numeral.
-    pub fn nat(&self, mut t: &CodeTerm) -> Result<u64, VkError> {
+    fn index(&self, mut t: &CodeTerm) -> Result<u64, VkError> {
         let is = |t: &CodeTerm, c: Ctor| matches!(t, CodeTerm::Const(id, us) if Some(*id) == self.ids[c as usize] && us.is_empty());
         let mut n = 0;
         while let CodeTerm::App(f, a) = t {
@@ -351,7 +382,7 @@ impl VkNames {
         Ok(match c {
             Ctor::Inp => Wire::Inp,
             Ctor::Out => Wire::Out,
-            Ctor::Wit => Wire::Wit(self.nat(a[0])?),
+            Ctor::Wit => Wire::Wit(self.index(a[0])?),
             Ctor::WireLit => Wire::Lit(self.nat(a[0])?),
             _ => return Err(VkError::Term("a wire")),
         })
@@ -383,13 +414,20 @@ impl VkNames {
         args.into_iter().fold(CodeTerm::Const(id, vec![]), |f, a| CodeTerm::App(Box::new(f), Box::new(a)))
     }
 
-    /// The code `Claim.mk prog vk`. Numerals are unary, so a constant `n` makes a term `n` deep.
+    /// The code `Claim.mk prog vk`. Where numbers are numerals, a constant `n` makes a term `n` deep.
     pub fn encode_claim(&self, prog: &CanonProg, vk: &CircuitDesc) -> CodeTerm {
         let prog = self.mk(Ctor::ProgMk, [self.encode_cmd(&prog.body), self.encode_exp(&prog.out)]);
         self.mk(Ctor::ClaimMk, [prog, self.encode_circuit(vk)])
     }
 
     pub fn encode_nat(&self, n: u64) -> CodeTerm {
+        let Some([num, nil, b0, b1]) = self.bits else { return self.encode_index(n) };
+        let of = |c: u64, a: CodeTerm| CodeTerm::App(Box::new(CodeTerm::Const(c, vec![])), Box::new(a));
+        let bits = (0..64 - n.leading_zeros()).rev().fold(CodeTerm::Const(nil, vec![]), |t, i| of(if n >> i & 1 == 1 { b1 } else { b0 }, t));
+        of(num, bits)
+    }
+
+    fn encode_index(&self, n: u64) -> CodeTerm {
         (0..n).fold(self.mk(Ctor::Zero, []), |t, _| self.mk(Ctor::Succ, [t]))
     }
 
@@ -424,7 +462,7 @@ impl VkNames {
         let wire = |w: Wire| match w {
             Wire::Inp => self.mk(Ctor::Inp, []),
             Wire::Out => self.mk(Ctor::Out, []),
-            Wire::Wit(i) => self.mk(Ctor::Wit, [self.encode_nat(i)]),
+            Wire::Wit(i) => self.mk(Ctor::Wit, [self.encode_index(i)]),
             Wire::Lit(n) => self.mk(Ctor::WireLit, [self.encode_nat(n)]),
         };
         let gates = vk.gates.iter().rev().fold(self.mk(Ctor::Nil, []), |rest, g| {
@@ -1204,6 +1242,41 @@ mod tests {
         assert!(matches!(VkNames::parse("ZLNAMES 1\n2\nNat.zero 1\n"), Err(VkError::Names("count"))));
         assert!(matches!(VkNames::parse("ZLNAMES 1\n2\nNat.zero 1\nNat.succ 1\n"), Err(VkError::Names("a name or an id twice"))));
         assert!(matches!(VkNames::parse("ZLNAMES 1\n1\nNat.zero 1\n"), Err(VkError::Names("a constructor is missing"))));
+    }
+
+    /// An interface with bits writes a number by them in one way: no other term is read as one.
+    #[test]
+    fn a_number_has_one_term() {
+        let mut text = format!("ZLNAMES 1\n{}\n", CTORS.len() + 4);
+        for (i, (_, name, _)) in CTORS.iter().enumerate() {
+            let ns = if name.starts_with("Nat.") { "" } else { NAMESPACE };
+            text += &format!("{ns}{name} {}\n", 100 + i);
+        }
+        for (i, name) in ["num", "Bits.nil", "Bits.b0", "Bits.b1"].iter().enumerate() {
+            text += &format!("{BITS}{name} {}\n", 1 + i);
+        }
+        let of = VkNames::parse_circuits(&text).unwrap();
+        assert_eq!(of.bit_ids(), Some([1, 2, 3, 4]));
+        for n in [0, 1, 2, 3, 20, 1_000, 65_537, 1 << 63, u64::MAX] {
+            assert_eq!(of.nat(&of.encode_nat(n)), Ok(n));
+            assert!(names().nat(&of.encode_nat(n)).is_err(), "an interface without bits");
+        }
+        let vk = CircuitDesc { rows: 70_000, gates: vec![Gate::Add(Wire::Wit(3), Wire::Lit(u64::MAX), Wire::Out)] };
+        assert_eq!(of.circuit(&of.encode_circuit(&vk)), Ok(vk));
+        let c = |i: u64| CodeTerm::Const(i, vec![]);
+        let app = |f: u64, a: CodeTerm| CodeTerm::App(Box::new(c(f)), Box::new(a));
+        let bits = |l: &[u64]| app(1, l.iter().rev().fold(c(2), |t, b| app(3 + b, t)));
+        assert_eq!(of.nat(&bits(&[0, 1])), Ok(2));
+        assert_eq!(of.nat(&bits(&[1; 64])), Ok(u64::MAX));
+        for (what, t) in [
+            ("the last bit a zero", bits(&[0])),
+            ("the last bit a zero", bits(&[1, 0])),
+            ("65 bits", bits(&[1; 65])),
+            ("a numeral", of.encode_index(1)),
+            ("bits that nothing counts", app(4, c(2))),
+        ] {
+            assert!(of.nat(&t).is_err(), "{what}");
+        }
     }
 
     #[test]

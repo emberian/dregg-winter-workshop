@@ -92,7 +92,7 @@ theorem struct_env {s k : Nat} {info : IndInfo} (h : env.structInfo? s = some (i
       simp only [entries, List.mem_cons, List.not_mem_nil, or_false, ConstInfo.mk.injEq, reduceCtorEq, and_false, false_or,
         ConstKind.induct.injEq] at hm
       rcases hm with ⟨h1, _, _, rfl⟩ | ⟨h1, _, _, rfl⟩ | ⟨h1, _, _, rfl⟩ | ⟨h1, _, _, rfl⟩ | ⟨h1, _, _, rfl⟩ | ⟨h1, _, _, rfl⟩ | ⟨h1, _, _, rfl⟩ |
-        ⟨h1, _, _, rfl⟩ | ⟨h1, _, _, rfl⟩ | ⟨h1, _, _, rfl⟩ | ⟨h1, _, _, rfl⟩ <;>
+        ⟨h1, _, _, rfl⟩ | ⟨h1, _, _, rfl⟩ | ⟨h1, _, _, rfl⟩ | ⟨h1, _, _, rfl⟩ | ⟨h1, _, _, rfl⟩ <;>
         simp at h <;> simp [h1, ← h.1, ← h.2]
     · contradiction
   · contradiction
@@ -112,7 +112,7 @@ theorem rules_env {r : Nat} {us : List Level} {lps : List Nat} {ri : RecInfo} {p
   obtain ⟨ty, hm⟩ := rec_env h
   simp only [entries, List.mem_cons, List.not_mem_nil, or_false, ConstInfo.mk.injEq, reduceCtorEq, and_false, false_or, ConstKind.recursor.injEq] at hm
   rcases hm with ⟨rfl, rfl, _, rfl⟩ | ⟨rfl, rfl, _, rfl⟩ | ⟨rfl, rfl, _, rfl⟩ | ⟨rfl, rfl, _, rfl⟩ | ⟨rfl, rfl, _, rfl⟩ | ⟨rfl, rfl, _, rfl⟩ | ⟨rfl, rfl, _, rfl⟩ |
-    ⟨rfl, rfl, _, rfl⟩ | ⟨rfl, rfl, _, rfl⟩ | ⟨rfl, rfl, _, rfl⟩ | ⟨rfl, rfl, _, rfl⟩ <;>
+    ⟨rfl, rfl, _, rfl⟩ | ⟨rfl, rfl, _, rfl⟩ | ⟨rfl, rfl, _, rfl⟩ | ⟨rfl, rfl, _, rfl⟩ | ⟨rfl, rfl, _, rfl⟩ <;>
     simp only [List.mem_cons, List.not_mem_nil, or_false] at hr
   · subst hr
     match us, hl, pre, hp, cargs, hc with
@@ -142,6 +142,13 @@ theorem rules_env {r : Nat} {us : List Level} {lps : List Nat} {ri : RecInfo} {p
   · subst hr
     match us, hl, pre, hp, cargs, hc with
     | [_], _, [_, _], _, [_, _], _ => exact pair_rule isFloor d
+  · rcases hr with rfl | rfl | rfl
+    · match us, hl, pre, hp, cargs, hc with
+      | [_], _, [_, _, _, _], _, [], _ => exact bitsNil_rule d
+    · match us, hl, pre, hp, cargs, hc with
+      | [_], _, [_, _, _, _], _, [_], _ => exact bitsB0_rule d
+    · match us, hl, pre, hp, cargs, hc with
+      | [_], _, [_, _, _, _], _, [_], _ => exact bitsB1_rule d
   · rcases hr with rfl | rfl
     · match us, hl, pre, hp, cargs, hc with
       | [_], _, [_, _, _], _, [], _ => exact natZero_rule d
@@ -279,7 +286,7 @@ noncomputable def vaultModel (M : SetModel.{w} N) (hN : 0 < N) : EnvModel M env 
     intro c ci ns ℓ ρ h hl
     obtain ⟨hm, rfl⟩ := find_env h
     simp only [entries, List.mem_cons, List.not_mem_nil, or_false] at hm
-    rcases hm with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+    rcases hm with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
     · -- iVaultAdmits
       exact ⟨h_ty (is_fn ty_claim fun _ => is_prop hN), el _⟩
     · -- iVaultLive
@@ -301,8 +308,6 @@ noncomputable def vaultModel (M : SetModel.{w} N) (hN : 0 < N) : EnvModel M env 
     · -- iWireVal
       exact ⟨h_ty (is_fn ty_nat fun _ => is_fn ty_nat fun _ => is_fn ty_nn fun _ => is_fn ty_wire fun _ => ty_nat), el _⟩
     · -- iMul
-      exact ⟨h_ty (is_fn ty_nat fun _ => ty_nn), el _⟩
-    · -- iAdd
       exact ⟨h_ty (is_fn ty_nat fun _ => ty_nn), el _⟩
     · -- iClaim
       exact ⟨t_sort _, M.nat_U⟩
@@ -356,6 +361,21 @@ noncomputable def vaultModel (M : SetModel.{w} N) (hN : 0 < N) : EnvModel M env 
     · -- iFloorSpecRec
       match ns, hl with
       | [_], _ => exact ⟨ty_pairRec isFloor, el_pairRec _⟩
+    · -- iNum
+      exact ⟨h_ty (is_fn ty_bits fun _ => ty_nat), el _⟩
+    · -- iAdd
+      exact ⟨h_ty (is_fn ty_nat fun _ => ty_nn), el _⟩
+    · -- iBits
+      exact ⟨t_sort _, M.nat_U⟩
+    · -- iBitsNil
+      exact ⟨h_ty (ty_bits), el _⟩
+    · -- iBitsB0
+      exact ⟨h_ty (is_fn ty_bits fun _ => ty_bits), el _⟩
+    · -- iBitsB1
+      exact ⟨h_ty (is_fn ty_bits fun _ => ty_bits), el _⟩
+    · -- iBitsRec
+      match ns, hl with
+      | [_], _ => exact ⟨ty_bitsRec, el_bitsRec _⟩
     · -- iNat
       exact ⟨t_sort _, M.nat_U⟩
     · -- iNatZero
@@ -408,7 +428,7 @@ noncomputable def vaultModel (M : SetModel.{w} N) (hN : 0 < N) : EnvModel M env 
     intro c lps b ns ℓ ρ h _
     obtain ⟨_, hm⟩ := defn_env h
     simp only [entries, List.mem_cons, List.not_mem_nil, or_false, ConstInfo.mk.injEq, reduceCtorEq, and_false, false_or, ConstKind.defn.injEq] at hm
-    rcases hm with ⟨rfl, rfl, _, rfl⟩ | ⟨rfl, rfl, _, rfl⟩ | ⟨rfl, rfl, _, rfl⟩ | ⟨rfl, rfl, _, rfl⟩ | ⟨rfl, rfl, _, rfl⟩ | ⟨rfl, rfl, _, rfl⟩ | ⟨rfl, rfl, _, rfl⟩ | ⟨rfl, rfl, _, rfl⟩ | ⟨rfl, rfl, _, rfl⟩ | ⟨rfl, rfl, _, rfl⟩ | ⟨rfl, rfl, _, rfl⟩ | ⟨rfl, rfl, _, rfl⟩ | ⟨rfl, rfl, _, rfl⟩
+    rcases hm with ⟨rfl, rfl, _, rfl⟩ | ⟨rfl, rfl, _, rfl⟩ | ⟨rfl, rfl, _, rfl⟩ | ⟨rfl, rfl, _, rfl⟩ | ⟨rfl, rfl, _, rfl⟩ | ⟨rfl, rfl, _, rfl⟩ | ⟨rfl, rfl, _, rfl⟩ | ⟨rfl, rfl, _, rfl⟩ | ⟨rfl, rfl, _, rfl⟩ | ⟨rfl, rfl, _, rfl⟩ | ⟨rfl, rfl, _, rfl⟩ | ⟨rfl, rfl, _, rfl⟩ | ⟨rfl, rfl, _, rfl⟩ | ⟨rfl, rfl, _, rfl⟩
     · exact (d_vaultAdmits hN).1
     · exact (d_vaultLive).1
     · exact (d_vaultSafe).1
@@ -420,6 +440,7 @@ noncomputable def vaultModel (M : SetModel.{w} N) (hN : 0 < N) : EnvModel M env 
     · exact (d_gateSat hN).1
     · exact (d_wireVal).1
     · exact (d_mul).1
+    · exact (d_num).1
     · exact (d_add).1
     · exact den_esc _ _
   rule_closed := fun _ _ _ _ rule h hk => by

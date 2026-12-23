@@ -92,7 +92,8 @@ impl FloorInterface {
         let names = VkNames::parse_circuits(names).map_err(VkAdmitError::Claim)?;
         let mut ids = [0; id::COUNT];
         ids[..3].copy_from_slice(&[parsed.head, claim_mk, spec_mk]);
-        ids[3..].copy_from_slice(&names.circuit_ids().ok_or(VkAdmitError::Interface("no constructors of circuits"))?);
+        ids[id::NUM..].copy_from_slice(&names.bit_ids().ok_or(VkAdmitError::Interface("no numbers by their bits"))?);
+        ids[3..id::NUM].copy_from_slice(&names.circuit_ids().ok_or(VkAdmitError::Interface("no constructors of circuits"))?);
         let checker = Checker { key: [0; 4], env: digest48_to_words(&env.env_root), ids };
         Ok(FloorInterface { face: parsed, env, names, claim_mk, spec_mk, checker })
     }

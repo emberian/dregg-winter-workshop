@@ -36,9 +36,9 @@ pub enum Show {
     Call { op: u8, data: Vec<u8>, signed: Vec<Signed> },
     /// A transaction: its message and its accounts as they were, and the data of `CLAIMS_BEGIN`.
     Transaction { message: Vec<u8>, accounts: Vec<u8>, begin: Vec<u8>, signed: Vec<Signed>, ordered: bool },
-    /// That the circuit `circuit` is admitted for the floor `floor`: the long numerals to make first, ascending, and the data of
+    /// That the circuit `circuit` is admitted for the floor `floor`: the numbers to make first, if one call has too few units, and the data of
     /// `CLAIMS_ADMITTED`, which is called beside a finished check of a certificate of the statement about the two.
-    Admitted { floor: Digest, circuit: Digest, numerals: Vec<u64>, data: Vec<u8> },
+    Admitted { floor: Digest, circuit: Digest, numbers: Vec<u64>, data: Vec<u8> },
     /// That a call does not run.
     Stuck(StuckProof),
 }
@@ -205,9 +205,9 @@ pub fn script(world: &World, of: &StepChain, claims: &[Claim], proofs: &[Proof],
                 let registry = world.floors.as_ref().ok_or_else(|| no("no registry of floors".into()))?.borrow();
                 let a = registry.key(floor, circuit).ok_or_else(|| no("a circuit not admitted for the floor".into()))?;
                 let code = a.desc.code();
-                let numerals = Terms::long(a.spec.unit, a.spec.count, &Circuit::read(&code).map_err(|e| no(format!("{e:?}")))?);
+                let numbers = Terms::first(a.spec.unit, a.spec.count, &Circuit::read(&code).map_err(|e| no(format!("{e:?}")))?);
                 let data = [&owner[..], &a.spec.unit.to_le_bytes(), &a.spec.count.to_le_bytes(), &code].concat();
-                Show::Admitted { floor: *floor, circuit: *circuit, numerals, data }
+                Show::Admitted { floor: *floor, circuit: *circuit, numbers, data }
             }
             (Claim::Floor { .. }, Proof::Floor { desc, .. }) => {
                 let (_, owner, of) = holder(desc).map_err(no)?;
@@ -273,12 +273,9 @@ pub fn rehearse(world: &World, of: &StepChain, s: &Script, checks: &BTreeMap<(Di
             Show::Call { op: CLAIMS_LEG, data, .. } => l1::leg(h, data, by),
             Show::Call { op: CLAIMS_CONSENT, data, .. } => l1::consent(h, data, by),
             Show::Call { data, .. } => l1::floor(h, data),
-            Show::Admitted { floor, circuit, numerals, data } => numerals
+            Show::Admitted { floor, circuit, numbers, data } => numbers
                 .iter()
-                .try_for_each(|n| {
-                    while !l1::numeral(h, *n, 1_300_000)? {}
-                    Ok(())
-                })
+                .try_for_each(|n| l1::number(h, *n))
                 .and_then(|()| l1::admitted(h, data, checks.get(&(*floor, *circuit)).map_or(&[], |c| c))),
             Show::Stuck(p) => p.run(h, m, l1::data_at(s.stack, s.heap), &progs),
             Show::Transaction { message, accounts, begin, ordered, .. } => l1::write(h, m, 0, message)
