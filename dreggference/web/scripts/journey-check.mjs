@@ -121,10 +121,10 @@ try {
   const before = await balance(me);
   await ana.page.bringToFront(); await ana.page.mouse.click(5, 5);
   await row.getByRole("button", { name: "Claim" }).click({ timeout: 120_000 });
+  await ana.wallet("Allow a site to ask", "Allow");
   // The wallet locked itself meanwhile, if this took ten minutes.
   const unlock = ana.page.locator("dialog[open]").filter({ has: ana.page.locator("input[name=passphrase]") });
   if (await unlock.waitFor({ timeout: 4_000 }).then(() => true, () => false)) { await unlock.locator("input[name=passphrase]").fill(PASS); await ana.press("Unlock", unlock); await unlock.waitFor({ state: "detached" }); }
-  await ana.wallet("Allow a site to ask", "Allow");
   await ana.wallet("Sign a transaction", "Approve");
   await row.locator("[data-done]", { hasText: "claimed" }).waitFor({ timeout: 180_000 });
   const claim = (await ana.activity()).find(e => e.title === "Claim on Solana" && e.status === "done");

@@ -103,6 +103,39 @@ while the program stays what it is. The page says all of this.
   keys for 16,384 batches, made in 12 seconds. With one ticket a round nobody can seal an order ahead, and the front lets none through.
 * **One RPC for all of it**: each node looks at L1 every two seconds, eight nodes at four calls a second. While a batch settles there are two to three more.
 
+## The services
+
+On the machine with the keys, as units of its user, in `~/.config/systemd/user`. A template runs each node; `solana2-faucet` and `solana2-front` are the same but
+for `ExecStart`, and the front has no `EnvironmentFile`, for it needs no provider's key.
+
+```ini
+# solana2@.service
+[Unit]
+Description=Solana² Devnet node %i
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+# SOLANA_SQUARED_L1_RPC_URL, HELIUS_API_KEY_FILE, SSQ_L1_DIR, RAYON_NUM_THREADS
+EnvironmentFile=<dir>/node.env
+ExecStart=<bin>/solana-squared node --config <dir>/%i.toml
+Restart=always
+RestartSec=2
+MemoryMax=8G
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target
+```
+
+    systemctl --user enable --now solana2@{committee-0,committee-1,committee-2,committee-3,sequencer,prover-0,watchtower,light-client} solana2-faucet solana2-front
+
+A new build of the app is a new directory and a restart of the front, which reads it once. `dreggference/web/scripts/journey-check.mjs --site <url>` walks the site as two strangers,
+until an exit is claimed on Solana: about 13 minutes, most of it five batches that settle one after another.
+
 ## What it costs
 
 Measured on Devnet on 2026-12-23, at 2,575 lamports a byte of rent.
