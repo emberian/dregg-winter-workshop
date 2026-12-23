@@ -68,7 +68,7 @@ fn sets() -> Vec<Set> {
 #[test]
 fn rust_signs_as_lean_signs() {
     let sets = sets();
-    assert_eq!(sets.len(), 5);
+    assert_eq!(sets.len(), 6);
     for s in &sets {
         let kp = KeyPair {
             params: s.params,
@@ -99,7 +99,7 @@ fn rust_verifies_as_lean_verifies() {
             }
         }
     }
-    assert_eq!((accepted, refused), (48, 528));
+    assert_eq!((accepted, refused), (60, 660));
 }
 
 /// The certificate lays out each signed vote's verification as the Lean `qaxCalls` does: the
@@ -117,5 +117,5 @@ fn rust_lays_out_calls_as_lean_does() {
             votes += 1;
         }
     }
-    assert_eq!(votes, 48);
+    assert_eq!(votes, 60);
 }

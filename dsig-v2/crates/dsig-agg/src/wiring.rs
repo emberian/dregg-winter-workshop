@@ -1421,9 +1421,9 @@ fn prove_with_pad(
     st.mark("w.bind");
     let tab = Tables::new(&s);
     st.mark("w.tables");
-    let (layout, constant) = analyze_with_pad(rel, calls, instances, pad_byte, Some(ConstWeights::of(&tab, instances)))?;
+    let (layout, _) = analyze_with_pad(rel, calls, instances, pad_byte, None)?;
     st.mark("w.analyze");
-    Ok(prove_layout(&layout, constant, &tab, words, instances, t, &st))
+    Ok(prove_layout(&layout, &tab, words, instances, t, &st))
 }
 
 /// Draw the wiring point for calls that `statement` determines: the transcript has already
@@ -1458,16 +1458,16 @@ pub fn prove_calls(
     st.mark("w.bind");
     let tab = Tables::new(&s);
     st.mark("w.tables");
-    let (layout, constant) = analyze_calls(calls, instances, pad_byte, Some(ConstWeights::of(&tab, instances)))?;
+    let (layout, _) = analyze_calls(calls, instances, pad_byte, None)?;
     st.mark("w.analyze");
-    Ok(prove_layout(&layout, constant, &tab, words, instances, t, &st))
+    Ok(prove_layout(&layout, &tab, words, instances, t, &st))
 }
 
-/// The sumchecks over `hi` and `lo` of the wiring weights of `layout` (constant term
-/// `constant`) against the table `words`.
+/// The sumchecks over `hi` and `lo` of the wiring weights of `layout` against the table `words`.
+/// A table that breaks an equation gets a proof too, which the verifier refuses: its first claim
+/// is the constant term, and that is not this table's sum.
 fn prove_layout(
     layout: &Layout,
-    constant: BinExt,
     tab: &Tables,
     words: &[u64],
     instances: usize,
@@ -1476,14 +1476,6 @@ fn prove_layout(
 ) -> (WiringProof, (Vec<BinExt>, BinExt)) {
     let hp = hi::HiProver::new(layout, tab, words, instances);
     let (hi_rounds, r_hi, family_evals, mut tr) = hp.rounds(t, st);
-    #[cfg(debug_assertions)]
-    {
-        let claim = hi_rounds.iter().zip(&r_hi).fold(constant, |c, (&rp, &r)| round_next(c, rp, r));
-        let xs = eval_x(layout, tab, &eq_table(&r_hi), instances);
-        debug_assert_eq!(dot(&xs, &family_evals), claim, "the hi rounds end at sum_g X_g~ U_g~");
-    }
-    #[cfg(not(debug_assertions))]
-    let _ = constant;
     t.absorb_ext(b"wiring/family-evals", &family_evals);
     let gamma = t.challenge_ext();
 
