@@ -897,6 +897,16 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/zklean_vaultfloor.zlface
 /panzk/crates/panzk-zkvm/artifacts/zklean_vaultfloor.zlnames
 /panzk/crates/panzk-zkvm/artifacts/zklean_vaultfloor_dead_weak.zlpub
+/panzk/crates/panzk-zkvm/artifacts/zklean_bounty_back_weak.zlpub
+/panzk/crates/panzk-zkvm/artifacts/zklean_bounty_back_weak.zlwit
+/panzk/crates/panzk-zkvm/artifacts/zklean_bounty_first.zlpub
+/panzk/crates/panzk-zkvm/artifacts/zklean_bounty_first.zlwit
+/panzk/crates/panzk-zkvm/artifacts/zklean_bounty_genesis.zlpub
+/panzk/crates/panzk-zkvm/artifacts/zklean_bounty_genesis.zlwit
+/panzk/crates/panzk-zkvm/artifacts/zklean_bounty_over.zlpub
+/panzk/crates/panzk-zkvm/artifacts/zklean_bounty_over.zlwit
+/panzk/crates/panzk-zkvm/artifacts/zklean_bounty_second.zlpub
+/panzk/crates/panzk-zkvm/artifacts/zklean_bounty_second.zlwit
 /panzk/crates/panzk-zkvm/artifacts/zklean_ratchet.zlface
 /panzk/crates/panzk-zkvm/artifacts/zklean_ratchet.zlnames
 /panzk/crates/panzk-zkvm/artifacts/zklean_ratchet_regress_weak.zlpub

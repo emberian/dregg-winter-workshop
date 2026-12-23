@@ -1,6 +1,7 @@
 import PanZk.ZkLean.LeanExport
 import PanZk.ZkLean.VaultFloorEnv
 import PanZk.ZkLean.ParetoRatchetFloor
+import PanZk.ZkLean.EnvGrounded
 
 /-! `zklean-vaultfloor-emit [--check] OUTDIR`: export the treasury floor's statements
 (`PanZk.ZkLean.VaultFloor`) through ZkLean. For each statement its witness tables (`ZLWIT` v1) and public
@@ -17,11 +18,15 @@ words (`ZLPUB` v1), for each interface its public prefix (`ZLFACE` v1) and the i
 * `zklean_ratchet_steps.*`: `Ratchets` (`PanZk.ZkLean.ParetoRatchetFloor`) of the circuit that pays 5 units in each of four rows and the one
   that pays 20 units in one;
 * `zklean_ratchet_regress_weak.*`: `WeakRatchets`, the statement without the costs, of the way back;
-* `zklean_ratchet{,_weak}.{zlface,zlnames}`.
+* `zklean_ratchet{,_weak}.{zlface,zlnames}`;
+* `zklean_bounty_*`, for the contract of `PanZk.ZkLean.ParetoBountyAccount` that pays 20 units of a million lamports: `genesis` (`VaultAdmits`),
+  the circuit that does so in four rows is admitted for that floor; `first` and `second` (`Ratchets`), the same in two rows and in one;
+  `back_weak` (`WeakRatchets`), from the one row to the four; `over` (`VaultAdmits`), the circuit that goes one lamport over, for the
+  floor of 21 units.
 
 The interface of `VaultAdmits` is the environment `VaultFloorEnv.env`, about which `PanZk.ZkLean.VaultFloorConsistency` proves that a
 derivation of the statement makes it true, and each goal over it is `VaultFloorEnv.goalE` of the claim: both are compared before anything
-is written.
+is written. Every interface lists its constants so that each is defined by earlier ones (`EnvGrounded.ordered`).
 
 A unit is 1,000 lamports, where nothing else is said. Every constant of the namespaces `Proofs` is private. Before anything is written
 each statement is checked with `statementOk`, all statements over one interface must share its prefix and its
@@ -207,16 +212,29 @@ def run (args : List String) : IO UInt32 := do
     let back ← instanceOf lenv "regress_weak" (ns := ratchet) #[natE 1, natE 1, natE 2, natE 2, rflAt 2]
     refuse lenv ratchets (ratchetsWeak :: privRatchet) "the proof without costs offered for the way back"
       (.app (.const ratchets []) back.1.appArg!) back.2
+  -- A contract's circuit in four rows, two and one.
+  let u := natE 1000000
+  let genesis ← instanceOf lenv "pay_admitted" (ns := ratchet)
+    #[u, natE share, natE payments, natE once, posN 1000000, posN share, posN payments, mulE share payments]
+  let fold := fun (s k t l : Nat) => instanceOf lenv "fold_ratchets" (ns := ratchet)
+    #[u, natE s, natE k, natE t, natE l, natE (k - l - 1), natE (s * k), rflAt k, mulE s k, mulE t l]
+  let first ← fold share payments (2 * share) 2
+  let second ← fold (2 * share) 2 once 1
+  let back ← instanceOf lenv "regress_weak" (ns := ratchet) #[u, natE share, natE payments, natE once, mulE share payments]
+  let (_, _, bountyOver, _) ← four 1000000 once amount share payments
   let mut faces : List (Name × String × String) := []
   for (stem, former, goal, pf) in
       [("vaultfloor_fixed", strong, fixed), ("vaultfloor_split", strong, split), ("vaultfloor_wide", strong, wide), ("vaultfloor_over", strong, over),
-       ("vaultfloor_dead_weak", weak, dead), ("ratchet_steps", ratchets, steps), ("ratchet_regress_weak", ratchetsWeak, regress)] do
+       ("vaultfloor_dead_weak", weak, dead), ("ratchet_steps", ratchets, steps), ("ratchet_regress_weak", ratchetsWeak, regress),
+       ("bounty_genesis", strong, genesis), ("bounty_first", ratchets, first), ("bounty_second", ratchets, second),
+       ("bounty_back_weak", ratchetsWeak, back), ("bounty_over", strong, bountyOver)] do
     unless only.all (· == stem) do continue
-    let private_ := if former == strong || former == weak then priv else privRatchet
+    let private_ := if (former == strong || former == weak) && stem != "bounty_genesis" then priv else privRatchet
     let x ← ok s!"export {stem}" (exportTerm lenv (iface former) private_ goal pf fuel)
     if former == strong then
       unless x.env == PanZk.ZkLean.VaultFloorEnv.env do throw (IO.userError s!"{stem}: the interface is not VaultFloorEnv.env")
       unless (claimOf goal.appArg!).map PanZk.ZkLean.VaultFloorEnv.goalE == some x.goal do throw (IO.userError s!"{stem}: the goal is not VaultFloorEnv.goalE of its claim")
+    unless PanZk.ZkLean.EnvGrounded.ordered x.env.consts do throw (IO.userError s!"{stem}: a constant of the interface comes before one it is defined by")
     let f ← ok stem (proveFlat x.env fuel x.goal x.proof x.pubSpecs)
     unless statementOk f.shape x.env f.pubWords do throw (IO.userError s!"{stem}: statementOk refuses")
     IO.println s!"{stem}: {x.order.size} declared constants, {x.slots.length} private; rows L {f.L.size} E {f.E.size} F {f.F.size} (live facts {f.liveFacts}); pubIo {f.pubIo.size} words"
