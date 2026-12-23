@@ -53,6 +53,7 @@ SBF = ROOT / "sbf"
 HEAVY_BINS = ROOT / "heavy-bins"
 FLOOR_GB = 30                                        # no step starts with less free on /
 LIGHT_JOBS, LIGHT_MEM, LIGHT_S = 4, "8G", 300
+MERGED_S = 1500                                      # the run of one executable for all its gates
 SLOW_S = 90                                          # a light gate that took longer leaves the batches
 HEAVY_MEM, HEAVY_S = "48G", 3 * 3600
 WIDE_S = 3600                                        # gates of a feature set are built this often
@@ -61,8 +62,12 @@ GATES = "scripts/integrator-gates.tsv"
 
 # No sccache: the targets here are kept, and the box's one sccache server shares a single job limit
 # among every lane's compilers (a cold build stood still behind other lanes' for minutes).
-BUILD_ENV = {"CARGO_INCREMENTAL": "0", "RUSTC_WRAPPER": "", "CARGO_TERM_COLOR": "never",
-             "CARGO_PROFILE_DEV_DEBUG": "0", "CARGO_PROFILE_TEST_DEBUG": "0"}
+# Incremental, so that an edit in a large crate rebuilds the parts it touches; without rustc's
+# crate-local thin LTO, whose promoted symbols incremental objects failed to link against on 2026-12-17
+# ("undefined hidden symbol anon.*.llvm").
+BUILD_ENV = {"CARGO_INCREMENTAL": "1", "RUSTC_WRAPPER": "", "CARGO_TERM_COLOR": "never",
+             "CARGO_PROFILE_DEV_DEBUG": "0", "CARGO_PROFILE_TEST_DEBUG": "0",
+             "CARGO_PROFILE_DEV_LTO": "off", "CARGO_PROFILE_TEST_LTO": "off"}
 SBF_IMAGES = [  # variable, manifest directory, file cargo writes, file in sbf/current, extra arguments
     ("DREGG_PROGRAM_SO", "dreggference/crates/dreggference-program", "dreggference_program.so", None, ""),
     ("DSIG_SOLANA_SBF_SO", "dsig-v2/crates/dsig-solana-sbf", "dsig_solana_sbf.so", None, "--arch v3 -- --locked"),
@@ -86,7 +91,6 @@ FEATURE_CHECKS = [
 # State: one JSON file, one lock
 # ---------------------------------------------------------------------------------------------
 LOCK = threading.RLock()
-BINS = threading.Lock()      # held while the target or the batch tree may change
 STORE = threading.Lock()     # held while the stored artifacts are written or read
 S = {"gates": {}, "arts": {}, "artlog": [], "artseq": 0, "sbf": {}, "good": {}, "lean": {}, "emit": {},
      "emitted": None, "batches": [], "cargo_checked": None, "head": None,
@@ -193,14 +197,15 @@ def free_gb():
     return v.f_bavail * v.f_frsize >> 30
 
 
-def step(who, name, cmd, logf, mem, limit, cwd, env=None, slot=None, jobs=8):
-    """Run a bash command under swarm-build (in a reserved build slot when one is named). Returns
-    (rc, seconds, peak MiB, killed at its cap)."""
+def step(who, name, cmd, logf, mem, limit, cwd, env=None, slot=None, jobs=8, weight=None):
+    """Run a bash command under swarm-build (in a reserved build slot when one is named, at
+    another CPU weight than a lane's 50 when one is given). Returns (rc, seconds, peak MiB, killed at its cap)."""
     while free_gb() < FLOOR_GB:
         doing(who, f"waiting: {free_gb()} GB free on /, floor {FLOOR_GB}")
         time.sleep(60)
     logf.parent.mkdir(parents=True, exist_ok=True)
-    inner = ('cg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup); bash -c "$1"; rc=$?; '
+    inner = ('cg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup); '
+             + (f'systemctl --user set-property --runtime "${{cg##*/}}" CPUWeight={weight}; ' if weight else "") + 'bash -c "$1"; rc=$?; '
              'cat "$cg/memory.peak" > "$2.peak" 2>/dev/null; grep "^oom_kill " "$cg/memory.events" > "$2.oom" 2>/dev/null; exit $rc')
     argv = ["swarm-build", "bash", "-c", inner, "_", cmd, str(logf)]
     if slot:
@@ -579,7 +584,7 @@ def lean_verdict(c):
     (d / "rev").write_text(f"integrator {c}\n")
     doing("lean", f"building {len(sel)} steps at {c[:9]}: {' '.join(sel)[:200]}")
     # Each step inside takes its own memory cap; the emitted artifacts are already current.
-    env = dict(os.environ, HBV_ROOT=str(LEAN), HBV_TARGET=str(ROOT / "target-head"), CARGO_BUILD_JOBS="8")
+    env = dict(os.environ, HBV_ROOT=str(LEAN), HBV_TARGET=str(ROOT / "target-head"), CARGO_BUILD_JOBS="4", HBV_LEAN_THREADS="4")
     shutil.copyfile(src / "scripts/hbox_verdict.sh", d / "driver.sh")
     with open(d / "driver.log", "w") as out:
         p = subprocess.Popen([f"{os.environ['HOME']}/.local/bin/swarm-slot", "--lane", "integrator", "--slot", "integ-lean", "--jobs", "8",
@@ -592,12 +597,7 @@ def lean_verdict(c):
             os.killpg(p.pid, signal.SIGTERM)
             p.wait()
         KIDS.discard(p.pid)
-    got = {}
-    for l in (d / "verdict.tsv").read_text().splitlines():
-        n, st, s, pk, lg = l.split("\t")
-        if st == "skipped":
-            continue
-        got[n] = {"status": st, "secs": int(s), "peak": int(pk), "log": str(d / lg), "commit": c}
+    got = steps_of(d, c)
     if "cargo:workspace" in sel:
         for n, cmd in FEATURE_CHECKS:
             doing("lean", f"{n} at {c[:9]}")
@@ -608,6 +608,16 @@ def lean_verdict(c):
             S["cargo_checked"] = {"commit": c, "at": time.time()}
     log(f"lean {c[:9]}: " + " ".join(f"{n}={g['status']}/{g['secs']}s" for n, g in got.items()))
     save()
+
+
+def steps_of(d, c):
+    """The finished steps of a hbox_verdict.sh run in `d` at commit `c`."""
+    got = {}
+    for l in (d / "verdict.tsv").read_text().splitlines():
+        n, st, s, pk, lg = l.split("\t")
+        if st != "skipped":
+            got[n] = {"status": st, "secs": int(s), "peak": int(pk), "log": str(d / lg), "commit": c}
+    return got
 
 
 def check(name, cmd, c, src, lg, who, env):
@@ -697,9 +707,9 @@ def build(src, commit, gates, d):
             sel += ["--features", feat]
         lg = d / f"build-{n}.log"
         doing("batch", f"building {man if man != 'Cargo.toml' else str(len({g['crate'] for g in gs})) + ' crates'}{' with ' + feat if feat else ''} at {commit[:9]}")
-        cmd = "cargo test --locked --no-run --no-fail-fast --message-format=json-render-diagnostics " + " ".join(map(shlex.quote, sel)) + f" > {lg}.json"
+        cmd = "cargo test --locked --no-run --no-fail-fast --timings --message-format=json-render-diagnostics " + " ".join(map(shlex.quote, sel)) + f" > {lg}.json"
         rc, s, pk, _ = step("batch", "build", cmd, lg, "48G", 2 * 3600, src,
-                            BUILD_ENV | {"CARGO_TARGET_DIR": str(GATE / "target")}, "integ-build", 10)
+                            BUILD_ENV | {"CARGO_TARGET_DIR": str(GATE / "target")}, "integ-build", 14, weight=400)
         for l in open(f"{lg}.json", errors="replace"):
             if not l.startswith("{"):
                 continue
@@ -826,6 +836,41 @@ def run_gate(src, g, exes, mem, limit, lg, who, threads):
     return {"status": st, "secs": s, "peak": pk, "log": str(lg), "note": note.strip()}
 
 
+def mergeable(g):
+    return len(g["exes"]) == 1 and not g.get("request") and set(g["args"].split()) <= {"--nocapture"}
+
+
+def run_merged(src, gs, lg, who):
+    """One run of one executable for all the gates `gs` that name tests of it, so that a test two lanes
+    name runs once and setup the tests share is made once. Returns {gate id: result} for each gate all of
+    whose tests came to an end; a gate missing there has to be run by itself."""
+    g0 = gs[0]
+    names = subprocess.run([g0["exes"][0], "--list", "--format", "terse"], cwd=src / g0["dir"], capture_output=True, text=True, timeout=120,
+                           env=dict(os.environ, CARGO_MANIFEST_DIR=str(src / g0["dir"]))).stdout
+    names = [l[:-6] for l in names.splitlines() if l.endswith(": test")]
+    want = {g["id"]: {n for n in names if not g["filters"] or any(f in n for f in g["filters"].split())} for g in gs}
+    filters = [] if any(not g["filters"] for g in gs) else sorted({f for g in gs for f in g["filters"].split()})
+    res = run_gate(src, g0 | {"filters": " ".join(filters), "args": ""}, g0["exes"], "24G", MERGED_S, lg, who, 4)
+    text = lg.read_text(errors="replace")
+    end = {m[1]: m[2] for m in re.finditer(r"^test (\S+)(?: - should panic)? \.\.\. (ok|FAILED|ignored)", text, re.M)}
+    long = set(re.findall(r"^test (\S+) has been running for over 60 seconds", text, re.M))
+    said = {m[1]: m[2] for m in re.finditer(r"^---- (\S+) stdout ----\n(.*?)(?=^---- |^failures:|\Z)", text, re.M | re.S)}
+    out = {}
+    for g in gs:
+        mine = want[g["id"]]
+        if not mine <= end.keys():
+            continue
+        bad = sorted(n for n in mine if end[n] == "FAILED")
+        note = " ".join(bad[:4]) + (f" and {len(bad) - 4} more" if len(bad) > 4 else "")
+        p = next((m for n in bad if (m := re.search(r"panicked at ([^\n]+)\n([^\n]*)", said.get(n, "")))), None)
+        if p:
+            note += f" [{p[1].strip().removeprefix(str(src) + '/')} {p[2].strip()[:160]}]"
+        ran = [n for n in mine if end[n] != "ignored"]
+        out[g["id"]] = {"status": "red" if bad else "green" if ran else "no-test-matched", "secs": res["secs"], "peak": res["peak"],
+                        "log": str(lg), "note": note, "long": bool(mine & long)}
+    return out
+
+
 def never(g, c, bid):
     return {"line": g["line"], "lane": g["lane"], "status": "never-run", "commit": None, "since": c, "sincebatch": bid, "exe": None,
             "seq": 0, "secs": 0, "peak": 0, "note": "", "log": ""}
@@ -889,121 +934,124 @@ def batch(c):
     d = LOOP / "logs" / f"{bid}-{c[:9]}"
     d.mkdir(parents=True, exist_ok=True)
     t = {}
-    BINS.acquire()
-    try:
-        doing("batch", f"checking out {c[:9]}")
-        checkout(src, c)
-        with STORE:
-            r = subprocess.run(["rsync", "-rlci", "--no-times", f"--files-from={LOOP / 'outputs'}", f"{ARTS}/", f"{src}/"], capture_output=True, text=True)
-            arts = S["emitted"]["commit"] if S["emitted"] else None
-        new = [l.split(" ", 1)[1] for l in r.stdout.splitlines() if l.startswith(">f")]
-        if new:
-            with LOCK:
-                S["artseq"] += 1
-                S["artlog"] = (S["artlog"] + [[S["artseq"], p] for p in new])[-20000:]
-        t["checkout"] = time.time() - t0
-        sbf_build(src, c, d)
-        t["sbf"] = time.time() - t0 - sum(t.values())
-        good, bad = [], []
-        for g in gate_rows(src):
-            if g.get("bad"):
-                bad.append((g, g["bad"]))
-                continue
-            try:
-                good.append(resolve(src, c, g))
-            except Exception as x:
-                bad.append((g, str(x).strip("'\"")[:300]))
-        ids = {g["id"] for g in good} | {g["id"] for g, _ in bad}
+    doing("batch", f"checking out {c[:9]}")
+    checkout(src, c)
+    with STORE:
+        r = subprocess.run(["rsync", "-rlci", "--no-times", f"--files-from={LOOP / 'outputs'}", f"{ARTS}/", f"{src}/"], capture_output=True, text=True)
+        arts = S["emitted"]["commit"] if S["emitted"] else None
+    new = [l.split(" ", 1)[1] for l in r.stdout.splitlines() if l.startswith(">f")]
+    if new:
         with LOCK:
-            for k in [k for k in S["gates"] if k not in ids]:
-                del S["gates"][k]
-        for g, why in bad:
-            record(g, {"status": "bad-row", "note": why, "log": "", "secs": 0, "peak": 0}, c, bid, None, 0)
-        # A feature set rebuilds its crate and what it depends on, so those gates take part once in WIDE_S
-        # (and when one is asked for); between two of these they keep their result.
-        wide = bool(S["batches"]) and time.time() - S["wide"] > WIDE_S
-        with LOCK:
-            for g in good:
-                if not g.get("request"):
-                    S["gates"].setdefault(g["id"], never(g, c, bid))
-        if not wide:
-            good = [g for g in good if not g["features"] or g.get("request")]
-        swaps, ws = {}, Workspace.of(src, "Cargo.toml", c)
-        for rnd in range(3):
-            exe, err, libs, compiled = build(src, c, good, d)
-            if rnd < 2 and libs and heal(src, c, libs, ws, d, rnd, swaps):
-                for f in d.glob("build-*"):
-                    f.rename(d / f"round{rnd}-{f.name}")
-                continue
-            break
-        with LOCK:
-            for n, i in ws.member.items():
-                if i in compiled and n not in libs and not any(under(p, [ws.dir(i)]) for p, _ in swaps):
-                    S["good"][n] = c
-        t["build"] = time.time() - t0 - sum(t.values())
-        if wide:
-            S["wide"] = time.time()
-        # What has to run: gates whose executable changed, or whose data did (files in the crate's
-        # directories that are not Rust or Lean, artifacts, SBF programs), or that never ran.
-        run, seq, shas = [], S["artseq"], {}
+            S["artseq"] += 1
+            S["artlog"] = (S["artlog"] + [[S["artseq"], p] for p in new])[-20000:]
+    t["checkout"] = time.time() - t0
+    sbf_build(src, c, d)
+    t["sbf"] = time.time() - t0 - sum(t.values())
+    good, bad = [], []
+    for g in gate_rows(src):
+        if g.get("bad"):
+            bad.append((g, g["bad"]))
+            continue
+        try:
+            good.append(resolve(src, c, g))
+        except Exception as x:
+            bad.append((g, str(x).strip("'\"")[:300]))
+    ids = {g["id"] for g in good} | {g["id"] for g, _ in bad}
+    with LOCK:
+        for k in [k for k in S["gates"] if k not in ids]:
+            del S["gates"][k]
+    for g, why in bad:
+        record(g, {"status": "bad-row", "note": why, "log": "", "secs": 0, "peak": 0}, c, bid, None, 0)
+    # A feature set rebuilds its crate and what it depends on, so those gates take part once in WIDE_S
+    # (and when one is asked for); between two of these they keep their result.
+    wide = bool(S["batches"]) and time.time() - S["wide"] > WIDE_S
+    with LOCK:
         for g in good:
-            ks = [(g["pid"], g["features"]) + tuple(x) for x in g["targets"]]
-            miss = [k for k in ks if k not in exe]
-            if miss:
-                e = err.get(miss[0], {"log": "", "note": "not built"})
-                record(g, {"status": "build-red", "secs": 0, "peak": 0, **e}, c, bid, None, 0)
-                continue
-            g["exes"] = [exe[k] for k in ks]
-            for x in g["exes"]:
-                if x not in shas:
-                    shas[x] = file_sha(x)
-            g["sha"] = sha("".join(shas[x] for x in g["exes"]))
-            old = S["gates"].get(g["id"])
-            stale = not old or old.get("exe") != g["sha"] or g.get("request")
-            if not stale:
-                diff = changed(old["commit"], c)
-                stale = diff is None or any(under(p, g["closure"]) and not re.search(r"\.(rs|lean|md)$|Cargo\.toml$", p) for p in diff)
-            if not stale:
-                art = {p for n, p in S["artlog"] if n > old["seq"]}
-                sb = any(p.startswith("sbf:") for p in art) and any(re.search(r'[A-Z]_SO\b', Path(x).read_text(errors="replace")) for x in g["sources"])
-                stale = sb or any(under(p, g["closure"]) for p in art)
-            if stale:
-                run.append(g)
-            elif not old.get("queued"):
-                with LOCK:
-                    old["commit"], old["seq"] = c, seq
-        slow = [g for g in run if (g["class"] == "heavy" or on_gpu(g["line"]) or S["gates"].get(g["id"], {}).get("slow")) and not g.get("request")]
-        light = [g for g in run if g not in slow]
-        light.sort(key=lambda g: (not g.get("request"), S["gates"].get(g["id"], {}).get("status") == "green",
-                                  -S["gates"].get(g["id"], {}).get("secs", 60)))
-        with LOCK:
-            for g in slow:
+            if not g.get("request"):
                 S["gates"].setdefault(g["id"], never(g, c, bid))
-                S["gates"][g["id"]]["queued"] = {k: g[k] for k in ("exes", "sha", "dir", "name", "env", "filters", "args", "lane", "line", "id")} | {"commit": c, "batch": bid, "seq": seq}
-        save()
-    finally:
-        BINS.release()
+    if not wide:
+        good = [g for g in good if not g["features"] or g.get("request")]
+    swaps, ws = {}, Workspace.of(src, "Cargo.toml", c)
+    for rnd in range(3):
+        exe, err, libs, compiled = build(src, c, good, d)
+        if rnd < 2 and libs and heal(src, c, libs, ws, d, rnd, swaps):
+            for f in d.glob("build-*"):
+                f.rename(d / f"round{rnd}-{f.name}")
+            continue
+        break
+    with LOCK:
+        for n, i in ws.member.items():
+            if i in compiled and n not in libs and not any(under(p, [ws.dir(i)]) for p, _ in swaps):
+                S["good"][n] = c
+    t["build"] = time.time() - t0 - sum(t.values())
+    if wide:
+        S["wide"] = time.time()
+    # What has to run: gates whose executable changed, or whose data did (files in the crate's
+    # directories that are not Rust or Lean, artifacts, SBF programs), or that never ran.
+    run, seq, shas = [], S["artseq"], {}
+    for g in good:
+        ks = [(g["pid"], g["features"]) + tuple(x) for x in g["targets"]]
+        miss = [k for k in ks if k not in exe]
+        if miss:
+            e = err.get(miss[0], {"log": "", "note": "not built"})
+            record(g, {"status": "build-red", "secs": 0, "peak": 0, **e}, c, bid, None, 0)
+            continue
+        g["exes"] = [exe[k] for k in ks]
+        for x in g["exes"]:
+            if x not in shas:
+                shas[x] = file_sha(x)
+        g["sha"] = sha("".join(shas[x] for x in g["exes"]))
+        old = S["gates"].get(g["id"])
+        stale = not old or old.get("exe") != g["sha"] or g.get("request")
+        if not stale:
+            diff = changed(old["commit"], c)
+            stale = diff is None or any(under(p, g["closure"]) and not re.search(r"\.(rs|lean|md)$|Cargo\.toml$", p) for p in diff)
+        if not stale:
+            art = {p for n, p in S["artlog"] if n > old["seq"]}
+            sb = any(p.startswith("sbf:") for p in art) and any(re.search(r'[A-Z]_SO\b', Path(x).read_text(errors="replace")) for x in g["sources"])
+            stale = sb or any(under(p, g["closure"]) for p in art)
+        if stale:
+            run.append(g)
+        elif not old.get("queued"):
+            with LOCK:
+                old["commit"], old["seq"] = c, seq
+    slow = [g for g in run if (g["class"] == "heavy" or on_gpu(g["line"]) or S["gates"].get(g["id"], {}).get("slow")) and not g.get("request")]
+    light = [g for g in run if g not in slow]
+    light.sort(key=lambda g: (not g.get("request"), S["gates"].get(g["id"], {}).get("status") == "green",
+                              -S["gates"].get(g["id"], {}).get("secs", 60)))
+    with LOCK:
+        for g in slow:
+            S["gates"].setdefault(g["id"], never(g, c, bid))
+            S["gates"][g["id"]]["queued"] = queue(g, c, bid, seq)
+    save()
     # The light gates run from the target itself: nothing rebuilds it before this batch ends.
-    left = [len(light)]
     note({"lean spec lock": check("spec lock", "python3 scripts/check_lean_spec_lock.py --check", c, src, d / "spec-lock.log", "batch", {})}, c)
+    together, alone = {}, []
+    for g in light:
+        together.setdefault((g["sha"], g["env"]), []).append(g) if mergeable(g) else alone.append([g])
+    work = [g for g in alone if g[0].get("request")] + sorted(together.values(), key=lambda gs: -len(gs)) + [g for g in alone if not g[0].get("request")]
+    left = [len(light)]
 
-    def one(i_g):
-        i, g = i_g
-        res = run_gate(src, g, g["exes"], LIGHT_MEM, LIGHT_S, d / f"gate-{i:03d}-{g['name']}.log", "batch", 4)
-        if res["status"] in ("oom", "timeout") or res["secs"] > SLOW_S:
+    def one(i_gs):
+        i, gs = i_gs
+        got = {}
+        if len(gs) > 1:
+            got = run_merged(src, gs, d / f"run-{i:03d}-{Path(gs[0]['exes'][0]).name}.log", "batch")
+        for n, g in enumerate(gs):
+            res = got.get(g["id"]) or run_gate(src, g, g["exes"], LIGHT_MEM, LIGHT_S, d / f"gate-{i:03d}-{n}-{g['name']}.log", "batch", 4)
+            long = res.pop("long", False) or res["status"] in ("oom", "timeout") or (g["id"] not in got and res["secs"] > SLOW_S)
             with LOCK:
-                old = S["gates"].setdefault(g["id"], never(g, c, bid))
-                old["slow"] = True
-        if res["status"] in ("oom", "timeout") and not g.get("request"):
-            with LOCK:
-                old["queued"] = {k: g[k] for k in ("exes", "sha", "dir", "name", "env", "filters", "args", "lane", "line", "id")} | {"commit": c, "batch": bid, "seq": seq}
-        else:
-            record(g, res, c, bid, g["sha"], seq)
-        left[0] -= 1
-        doing("batch", f"testing {c[:9]}: {left[0]} of {len(light)} light gates to go")
-    doing("batch", f"testing {c[:9]}: {len(light)} light gates")
+                if long:
+                    S["gates"].setdefault(g["id"], never(g, c, bid))["slow"] = True
+                if res["status"] in ("oom", "timeout") and not g.get("request"):
+                    S["gates"][g["id"]]["queued"] = queue(g, c, bid, seq)
+                else:
+                    record(g, res, c, bid, g["sha"], seq)
+                left[0] -= 1
+            doing("batch", f"testing {c[:9]}: {left[0]} of {len(light)} light gates to go, in {len(work)} runs")
+    doing("batch", f"testing {c[:9]}: {len(light)} light gates in {len(work)} runs")
     with cf.ThreadPoolExecutor(LIGHT_JOBS) as ex:
-        for f in [ex.submit(one, x) for x in enumerate(light)]:
+        for f in [ex.submit(one, x) for x in enumerate(work)]:
             try:
                 f.result()
             except Exception:
@@ -1011,12 +1059,30 @@ def batch(c):
     t["tests"] = time.time() - t0 - sum(t.values())
     with LOCK:
         S["batches"] = (S["batches"] + [{"id": bid, "commit": c, "arts": arts, "at": time.time(), "secs": round(time.time() - t0),
-                                         "stages": {k: round(v) for k, v in t.items()}, "ran": len(light), "slow": len(slow), "wide": wide,
+                                         "stages": {k: round(v) for k, v in t.items()}, "ran": len(light), "runs": len(work), "slow": len(slow), "wide": wide,
                                          "red": sum(1 for g in light if S["gates"].get(g["id"], {}).get("status") not in ("green", None)),
                                          "swaps": [[p, g_, n] for (p, g_), n in swaps.items()], "dir": str(d)}])[-300:]
     log(f"batch {bid} {c[:9]}: {round(time.time() - t0)}s {t} light {len(light)} slow {len(slow)} swaps {len(swaps)}")
     save()
     write_verdict()
+
+
+RUNNING = set()              # directories of HEAVY_BINS in use
+
+
+def queue(g, c, bid, seq):
+    """What the slow loop needs to run a gate later: its description and hard links to its executables,
+    which stay as they are when the next build replaces the names in the target. LOCK is held."""
+    old = S["gates"].get(g["id"], {}).get("queued")
+    own = f"{g['id']}-{g['sha']}"
+    if old and old.get("own") and old["own"] != own and old["own"] not in RUNNING:
+        shutil.rmtree(HEAVY_BINS / old["own"], ignore_errors=True)
+    (HEAVY_BINS / own).mkdir(parents=True, exist_ok=True)
+    for x in g["exes"]:
+        to = HEAVY_BINS / own / Path(x).name
+        if not to.exists():
+            os.link(x, to)
+    return {k: g[k] for k in ("exes", "sha", "dir", "name", "env", "filters", "args", "lane", "line", "id")} | {"commit": c, "batch": bid, "seq": seq, "own": own}
 
 
 def on_gpu(line):
@@ -1025,7 +1091,6 @@ def on_gpu(line):
 
 def slow_loop(who, heavy):
     """Runs queued gates one at a time: those of class heavy, or the others."""
-    HEAVY_BINS.mkdir(exist_ok=True)
     while True:
         try:
             with LOCK:
@@ -1036,30 +1101,23 @@ def slow_loop(who, heavy):
                 time.sleep(20)
                 continue
             gid = min(q)[2]
-            doing(who, f"waiting for the build to copy the next of {len(q)}")
-            with BINS:
-                with LOCK:
-                    j = S["gates"].get(gid, {}).get("queued")
+            with LOCK:
+                j = S["gates"].get(gid, {}).get("queued")
                 if not j:
                     continue
-                own = HEAVY_BINS / gid
-                own.mkdir(exist_ok=True)
-                exes = []
-                try:
-                    if sha("".join(file_sha(x) for x in j["exes"])) != j["sha"]:
-                        raise OSError("another build replaced it")
-                    for x in j["exes"]:
-                        shutil.copy2(x, own / Path(x).name)
-                        exes.append(str(own / Path(x).name))
-                except OSError as x:
-                    with LOCK:
-                        S["gates"][gid].update(queued=False, exe=None, note=f"its executable was gone: {x}")
-                    continue
+                RUNNING.add(j["own"])
+            exes = [str(HEAVY_BINS / j["own"] / Path(x).name) for x in j["exes"]]
+            if not all(map(os.path.exists, exes)) or sha("".join(map(file_sha, exes))) != j["sha"]:
+                with LOCK:
+                    RUNNING.discard(j["own"])
+                    S["gates"][gid].update(queued=False, exe=None, note="its executable was replaced; the next batch queues it again")
+                continue
             doing(who, f"{j['line'].replace(chr(9), ' ')[:140]} ({len(q)} in the queue)")
             lg = LOOP / "logs/slow" / f"{time.strftime('%m%d-%H%M%S')}-{j['name']}-{gid[:6]}.log"
             res = run_gate(GATE / "src", j, exes, HEAVY_MEM if heavy else "24G", HEAVY_S, lg, who, 8 if heavy else 4)
-            shutil.rmtree(own, ignore_errors=True)
+            shutil.rmtree(HEAVY_BINS / j["own"], ignore_errors=True)
             with LOCK:
+                RUNNING.discard(j["own"])
                 now = S["gates"].get(gid)
                 if now is None:
                     continue
@@ -1086,7 +1144,7 @@ def write_verdict():
         o.append(f"Written {time.strftime('%m-%d %H:%M:%S %Z')}. origin/main is {str(S['head'])[:9]}; hbox load {os.getloadavg()[0]:.0f}, {free_gb()} GB free on /.")
         if b:
             o.append(f"Last batch {b['id']}: commit {b['commit'][:9]}, artifacts of {str(b['arts'])[:9]}, {b['secs']}s ("
-                     + ", ".join(f"{k} {v}s" for k, v in b["stages"].items()) + f"), {b['ran']} light gates run, {b['slow']} queued for the slow loop{', feature sets included' if b.get('wide') else ''}.")
+                     + ", ".join(f"{k} {v}s" for k, v in b["stages"].items()) + f"), {b['ran']} light gates in {b.get('runs', b['ran'])} runs, {b['slow']} queued for the slow loop{', feature sets included' if b.get('wide') else ''}.")
             for p, at, n in b["swaps"]:
                 o.append(f"  substituted: {p} from {at[:9]}, because {n} did not compile")
         o.append("Now: " + "; ".join(f"{k} (since {v[0]}): {v[1]}" for k, v in sorted(NOW.items())))
@@ -1130,6 +1188,19 @@ def run():
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)      # one loop
     if (LOOP / "state.json").exists():
         S.update(json.loads((LOOP / "state.json").read_text()))
+    mine = [d for d in sorted((LEAN / "logs").iterdir())[-30:] if (d / "verdict.tsv").exists() and (d / "rev").read_text().startswith("integrator ")]
+    if mine:                                              # a pass the last loop did not live to record
+        d = mine[-1]
+        c = (d / "rev").read_text().split()[1]
+        note({n: g for n, g in steps_of(d, c).items() if S["lean"].get(n, {}).get("log") != g["log"]}, c)
+    HEAVY_BINS.mkdir(exist_ok=True)
+    kept = {g["queued"].get("own") for g in S["gates"].values() if g.get("queued")}
+    for f in HEAVY_BINS.iterdir():
+        if f.name not in kept:
+            shutil.rmtree(f, ignore_errors=True)
+    for g in S["gates"].values():
+        if g.get("queued") and not g["queued"].get("own"):
+            g.update(queued=False, exe=None)
     os.environ["PATH"] = ":".join(f"{os.environ['HOME']}/{p}" for p in (".cargo/bin", ".elan/bin", ".local/bin", ".foundry/bin",
                                   ".local/share/solana/install/active_release/bin")) + ":" + os.environ["PATH"]
 
