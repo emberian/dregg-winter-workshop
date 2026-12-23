@@ -70,6 +70,12 @@ def regPhase : Nat := 40
 def mTR : Nat := 0x2000
 def mTREnd : Nat := 0x3000
 
+/-- `(word_vars, code_word_vars, final_vars, num_trees)` of `BaseFoldParams::evm` (pad 9, fold
+schedule `1, 2, 2, ...` over `num_trees` trees). The constraint contract and the commitment contract
+each take a proof's sizes from it. -/
+def baseFoldShapes : List (Nat × Nat × Nat × Nat) :=
+  [(8, 11, 2, 5), (9, 11, 2, 5), (10, 12, 3, 5), (11, 13, 2, 6), (12, 14, 3, 6), (13, 15, 2, 7), (14, 16, 3, 7)]
+
 /-- Hand-off block between the constraint phases (`KeccakSlabFront`) and the commitment phases
 (`KeccakSlabPcs`): one word each, polynomial basis for field elements. The constraint contract
 passes these `hoWords` words to the commitment contract in calldata, which copies them back to the
@@ -211,6 +217,7 @@ def fTrAbsorbCd : EvmFn := {
 def fTrAbsorbMem : EvmFn := {
   name := "_tr_absorb_mem"
   body := seqList [
+    need (eLe (ld rLen) (pushNat (mTREnd - mTR - 37))) errProofFormat,
     sw mTR (ld rTRS), sw (mTR + 32) trHeaderWord,
     mcopy (pushNat (mTR + 37)) (ld rSrc) (ld rLen),
     sw rTRS (eKeccakMem (pushNat mTR) (eAdd (ld rLen) (pushNat 37))),
@@ -386,9 +393,10 @@ def trInitState (label : String) : Nat :=
 
 /-! ## 6. Kernel test program -/
 
-/-- Replays a transcript script from calldata: word `0x10` = init state, then ops
-`(1, tag, cdOff, n)` absorb `n` wire `Ext3`s, `(2)` challenge; returns the state and the
-challenges. Used by the Foundry known-answer test of the transcript. -/
+/-- The kernels behind one selector each, for known-answer tests: the basis conversions, the `Ext3`
+product, `mleU64`, and `trKat(init, data)`, one fixed transcript run from the state `init`. `trKat`
+absorbs a digest, the number 1, three and then eleven `Ext3`s of `data`, draws two challenges after the
+three and one after the eleven, and returns the five states and three challenges in order. -/
 def kernelTestProg : EvmProg := {
   fns := kernelFns
   main := selectorDispatch [

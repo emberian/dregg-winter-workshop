@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Evm.CompileSound
 import Dreggference.Evm.KeccakSlabKatData
+import Dsig.Tactics.StdAxioms
 
 /-!
 # `Dreggference.Evm.KeccakSlabField` — `Ext3 = GF(2^192)` arithmetic for the EVM slab verifier
@@ -19,7 +20,9 @@ vectors), so `phi : T_6 → P` is a field isomorphism. It fixes `GF(2)`, so it e
 
 The verifier therefore converts each tower element once, where it enters (a proof element read
 from calldata, a challenge squeezed from the transcript), and computes in `P` from then on. The
-transcript and the Merkle hashes only ever see the proof's own bytes, so nothing converts back.
+transcript and the Merkle hashes see the proof's own bytes where the hashed value is read from the
+proof. Where the verifier computed the value itself, `KeccakSlabPcs.fToWire` converts it back
+(`phiInv`).
 
 ## Representation
 
@@ -120,6 +123,9 @@ def alphaPow : Nat → Nat
 /-- `f(alpha)` evaluated in the tower. -/
 def fAtAlpha : Nat :=
   alphaPow 64 ^^^ alphaPow 4 ^^^ alphaPow 3 ^^^ alpha ^^^ 1
+
+/-- `alpha` is a root of `f`. -/
+theorem fAtAlpha_eq_zero : fAtAlpha = 0 := by decide +kernel
 
 def pack3 (c0 c1 c2 : Nat) : Nat := c0 ||| (c1 <<< 64) ||| (c2 <<< 128)
 def limb (w i : Nat) : Nat := (w >>> (64 * i)) &&& m64
@@ -230,11 +236,13 @@ def slotProductGrouped (x y : Nat) : Nat :=
 
 /-! ## 3. Field kernels -/
 
-/-- The two-step `X` fold on both 128-bit lanes of the word on top of the stack. -/
+/-- The low 64 bits of both 128-bit lanes. -/
 def lanesM64 : Nat := m64 ||| (m64 <<< 128)
+/-- The low 4 bits of both 128-bit lanes. -/
 def lanesM4 : Nat := 0xf ||| (0xf <<< 128)
 
-/-- `rT := red2(rT)`: fold each 128-bit lane of `rT` to 64 bits (lane results at bits 0 and 128). -/
+/-- `rT := red128` of each 128-bit lane of `rT` (lane results at bits 0 and 128). Clobbers `rX` and
+`rY`. -/
 def red2Body : EvmStmt := seqList [
   -- hi
   sw rX (eAnd (eShr (ld rT) (pushNat 64)) (pushNat lanesM64)),
@@ -389,10 +397,6 @@ def runProg (prog : EvmProg) (calldata : List UInt8) : Option (List UInt8) :=
 
 def callExtMul (a b : Nat) : Option Nat :=
   (runProg fieldTestProg (sel "extMul(uint256,uint256)" ++ w32 a ++ w32 b)).bind fun o => (outWords o).head?
-def callToPoly3 (w : Nat) : Option Nat :=
-  (runProg fieldTestProg (sel "toPoly3(uint256)" ++ w32 w)).bind fun o => (outWords o).head?
-def callToPoly1 (w : Nat) : Option Nat :=
-  (runProg fieldTestProg (sel "toPoly1(uint256)" ++ w32 w)).bind fun o => (outWords o).head?
 
 def chunk3 (xs : List Nat) : List Nat :=
   (List.range (xs.length / 3)).map fun i => pack3 (xs.getD (3 * i) 0) (xs.getD (3 * i + 1) 0) (xs.getD (3 * i + 2) 0)
@@ -420,6 +424,8 @@ def chunk3 (xs : List Nat) : List Nat :=
   callExtMul (phi3 a) (phi3 b) == some (phi3 c)
 #guard (chunk3 Kat.extA).all fun a => wireExt3 (ext3Word a 7) == a
 -- The conversions build 64 KiB of tables, which the Jaune interpreter runs too slowly for a
--- `#guard`; Foundry replays them on the same known answers (`fieldKatJson`).
+-- `#guard`; `evm/test/KeccakSlabKernels.t.sol` runs them on known answers.
+
+#assert_std_axioms fAtAlpha_eq_zero
 
 end Dreggference.Evm.KeccakSlab

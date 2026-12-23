@@ -316,11 +316,6 @@ def fShiftBil : EvmFn := {
 /-- Proof byte `i` (`0 ≤ i < 32`, absolute). -/
 def pByte (i : Nat) : EvmStmt := eShr (cd (pAt (pushNat i))) (pushNat 248)
 
-/-- `BaseFoldParams::evm(wv)` columns: `(code_word_vars, final_vars, num_trees)` (pad 9, the
-fold schedule `1, 2, 2, ...` over `num_trees` trees). -/
-def evmParams : List (Nat × Nat × Nat × Nat) :=
-  [(8, 11, 2, 5), (9, 11, 2, 5), (10, 12, 3, 5), (11, 13, 2, 6), (12, 14, 3, 6), (13, 15, 2, 7), (14, 16, 3, 7)]
-
 /-- The envelope is of this key and this statement: `keccak256(vkPayload) = vkDigest` and `keccak256(u16_le(1) ||
 keccak256(block)) = statementsRoot`, for the proof's public block of `fTp` bytes. Each is copied above every other
 region, hashed, and then dead. Straight-line, and before any function runs: `KeccakSlabBinding` reads it off the bytes. -/
@@ -411,7 +406,7 @@ def fPrefix (tier queriesEven queriesOdd pow : Nat) : EvmFn := {
     -- BaseFoldParams::evm(wv)
     sw hoTier (pushNat tier), sw hoPow (pushNat pow),
     sw hoLir (pushNat 4), sw hoPad (pushNat 9),
-    seqList (evmParams.map fun (wv, cwv, fin, trees) =>
+    seqList (baseFoldShapes.map fun (wv, cwv, fin, trees) =>
       whenDo (eEq (ld hoWv) (pushNat wv)) (seqList [
         sw hoCwv (pushNat cwv), sw hoQueries (pushNat (if cwv % 2 = 0 then queriesEven else queriesOdd)),
         sw hoFinalVars (pushNat fin), sw hoTrees (pushNat trees)])),

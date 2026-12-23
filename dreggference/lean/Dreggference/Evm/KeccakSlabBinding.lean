@@ -7,7 +7,8 @@ import Dreggference.Evm.Erc8551Pack
 
 A call `verifyReceipt(vkDigest, statementsRoot, envelope)` of the compiled contract that finishes had an envelope whose key
 payload hashes to `vkDigest` and whose proof's public block hashes to `statementsRoot` (`Bound`), whatever the rest of
-the call data is and whatever the later phases do (`accepts_bound`). So a caller that pins a key and a root learns that
+the call data is and whatever the later phases do (`accepts_bound`, and `accepts_bound_U80` and `accepts_bound_J106` at the
+other two tiers). So a caller that pins a key and a root learns that
 the proof it was given is of that circuit on those public words. That the later phases (the sum-checks and the opening)
 then accept only satisfied circuits is the argument's soundness; it is not proved of these bytes here.
 
@@ -380,16 +381,44 @@ theorem main_sound (tier qe qo pow : Nat) (hf : fns[fnReject]? = some fReject) (
   refine hoare_seq (parse_sound hf hr hl G) fun s ⟨H, hp, hs⟩ => ?_
   refine (hoare_seq (bind_sound hf hr hl hp) fun s ⟨b, _, _⟩ => given b _ (fun _ => True) s trivial) s hs
 
+/-- `accepts_bound` at any tier. -/
+theorem accepts_bound_at (tier : Nat) {code : ByteArray} (hcomp : (keccakSlabVerifierAt tier).compile = .ok code)
+    {ctx : CallContext} (hcode : ctx.code = code)
+    {s t : Frame.State} {o : Bytes} (hs : s.machine.stack = []) (hl : ctx.calldata.length < 2 ^ 128)
+    (sel : selector ctx.calldata = (abiSelector32 "verifyReceipt(bytes32,bytes32,bytes)").toNat)
+    (h : Frame.run ⟨0, ctx, s⟩ = .ok (.finished o t)) : Bound ctx.calldata := by
+  obtain ⟨qe, qo, pow, hp⟩ : ∃ qe qo pow, keccakSlabVerifierAt tier = keccakSlabVerifierProg tier qe qo pow := ⟨_, _, _, rfl⟩
+  rw [hp] at hcomp
+  have hf : (keccakSlabVerifierProg tier qe qo pow).fns[fnReject]? = some fReject := by
+    show (kernelFns ++ frontFns tier qe qo pow)[kernelFns.size + 0]? = _
+    rw [Array.getElem?_append_right (Nat.le_add_right _ _), Nat.add_sub_cancel_left]
+    rfl
+  have r := Tactics.hoare_to_jaune_run hcomp hcode fin_obs (P := Line s.world (mb s.machine.memory) []) (Q := fun _ => Bound ctx.calldata) (fun _ q => q)
+    (main_sound _ _ _ _ hf (Array.getElem?_eq_some_iff.mp hf).1 hl sel _) s hs ⟨rfl, rfl, by rw [hs]; rfl⟩
+  rw [h] at r; exact r
+
 /-- **An accepted envelope is of the key and the statement it was accepted for.** For the bytes that the `EvmJohnson128`
 contract compiles to, any call of `verifyReceipt` that finishes had `Bound` call data. -/
 theorem accepts_bound {code : ByteArray} (hcomp : keccakSlabVerifierJ128.compile = .ok code) {ctx : CallContext} (hcode : ctx.code = code)
     {s t : Frame.State} {o : Bytes} (hs : s.machine.stack = []) (hl : ctx.calldata.length < 2 ^ 128)
     (sel : selector ctx.calldata = (abiSelector32 "verifyReceipt(bytes32,bytes32,bytes)").toNat)
-    (h : Frame.run ⟨0, ctx, s⟩ = .ok (.finished o t)) : Bound ctx.calldata := by
-  have r := Tactics.hoare_to_jaune_run hcomp hcode fin_obs (P := Line s.world (mb s.machine.memory) []) (Q := fun _ => Bound ctx.calldata) (fun _ q => q)
-    (main_sound _ _ _ _ rfl (by decide) hl sel _) s hs ⟨rfl, rfl, by rw [hs]; rfl⟩
-  rw [h] at r; exact r
+    (h : Frame.run ⟨0, ctx, s⟩ = .ok (.finished o t)) : Bound ctx.calldata :=
+  accepts_bound_at 4 hcomp hcode hs hl sel h
 
-#assert_std_axioms accepts_bound
+/-- `accepts_bound` for the `EvmUnique80` contract. -/
+theorem accepts_bound_U80 {code : ByteArray} (hcomp : keccakSlabVerifierU80.compile = .ok code) {ctx : CallContext} (hcode : ctx.code = code)
+    {s t : Frame.State} {o : Bytes} (hs : s.machine.stack = []) (hl : ctx.calldata.length < 2 ^ 128)
+    (sel : selector ctx.calldata = (abiSelector32 "verifyReceipt(bytes32,bytes32,bytes)").toNat)
+    (h : Frame.run ⟨0, ctx, s⟩ = .ok (.finished o t)) : Bound ctx.calldata :=
+  accepts_bound_at 3 hcomp hcode hs hl sel h
+
+/-- `accepts_bound` for the `EvmJohnson106` contract. -/
+theorem accepts_bound_J106 {code : ByteArray} (hcomp : keccakSlabVerifierJ106.compile = .ok code) {ctx : CallContext} (hcode : ctx.code = code)
+    {s t : Frame.State} {o : Bytes} (hs : s.machine.stack = []) (hl : ctx.calldata.length < 2 ^ 128)
+    (sel : selector ctx.calldata = (abiSelector32 "verifyReceipt(bytes32,bytes32,bytes)").toNat)
+    (h : Frame.run ⟨0, ctx, s⟩ = .ok (.finished o t)) : Bound ctx.calldata :=
+  accepts_bound_at 5 hcomp hcode hs hl sel h
+
+#assert_std_axioms accepts_bound accepts_bound_U80 accepts_bound_J106
 
 end Dreggference.Evm.KeccakSlab.Binding

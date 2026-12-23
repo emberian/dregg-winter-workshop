@@ -368,15 +368,39 @@ theorem batch_by_proof {s t : Frame.State} {o : Bytes} (r : Runs p ctx s) (hs : 
   rw [h] at g
   obtain ⟨l, -, -, hz⟩ := g; exact hz
 
-/-- **A bare opening proves nothing about a claim.** A verifier that checks a polynomial opening bound to the
-statement, with the opened claims read from the proof, accepts for every digest: here an opening of the
-constant `7` claimed to be `7`, with any `root` absorbed. As the pinned `proofVerifier` it would make the
+/-! ## A bare opening -/
+
+/-- A proof that opens a polynomial: its coefficients, the point and the claimed value there. The first two
+coefficients are where the public words of an input and an output go. -/
+structure BareProof where
+  coeffs : List Nat
+  point : Nat
+  value : Nat
+
+/-- The opening is consistent: the polynomial has the claimed value at the point. -/
+def BareProof.consistent (π : BareProof) : Bool := π.coeffs.foldr (fun c acc => c + π.point * acc) 0 == π.value
+
+/-- The claim `(input, output)` is only handed over; the check is of the opening alone. -/
+def bareAccepts (_claim : Nat × Nat) (π : BareProof) : Bool := π.consistent
+
+/-- The same check, and the polynomial's first coefficients are the claim. -/
+def boundAccepts (claim : Nat × Nat) (π : BareProof) : Bool := π.consistent && π.coeffs.take 2 == [claim.1, claim.2]
+
+/-- **A bare opening proves nothing about a claim.** One proof, with a consistent opening, is accepted for two claims that
+give the same input different outputs. With the claim's words among the opened ones that proof is accepted for the first
+only, and no proof at all is accepted for two different claims. As the pinned `proofVerifier` the bare check would make the
 answer `(true, ValidityProof)` free. -/
 #tooth tooth_bare_opening_proves_nothing :
-    let openingOk : Nat → (Nat × Nat) → Bool := fun _root proof => proof.1 == proof.2
-    ∀ root : Nat, openingOk root (7, 7) = true := by
-  intro _ _; rfl
+    (∃ (π : BareProof) (input out₁ out₂ : Nat), out₁ ≠ out₂ ∧
+      bareAccepts (input, out₁) π = true ∧ bareAccepts (input, out₂) π = true ∧
+      boundAccepts (input, out₁) π = true ∧ boundAccepts (input, out₂) π = false) ∧
+    ∀ (π : BareProof) (c₁ c₂ : Nat × Nat), boundAccepts c₁ π = true → boundAccepts c₂ π = true → c₁ = c₂ := by
+  refine ⟨⟨⟨[7, 1, 3], 2, 21⟩, 7, 1, 2, by decide, by decide, by decide, by decide, by decide⟩, fun π c₁ c₂ h₁ h₂ => ?_⟩
+  simp only [boundAccepts, Bool.and_eq_true, beq_iff_eq] at h₁ h₂
+  have h := h₁.2.symm.trans h₂.2
+  simp only [List.cons.injEq, and_true] at h
+  exact Prod.ext h.1 h.2
 
-#assert_std_axioms verify_established settled_by_proof batch_by_proof
+#assert_std_axioms verify_established settled_by_proof batch_by_proof tooth_bare_opening_proves_nothing
 
 end Dreggference.Evm.Erc8551.Verifier

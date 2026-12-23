@@ -649,7 +649,7 @@ and `mL2` (the second): the inner mask's `a0, d_k, c_k` monomials at `ρ` from s
 from slot `48`, each times `μ` (`zk_outer_mask_monomials_with`; the suffix products start at `μ`).
 Each half folds over `r_fold[0..6]`; with `F_0`, `F_1` the two folds, the weight on entry
 `n_final / 2` is `μ L (F_0 + r_8 (F_0 + F_1)) Π_(t ≥ 9) (1 + r_t)`, `L` the limb weight
-(`total_folds ≥ 9` in every row of `wvParams`, so the half select is always folded). -/
+(`total_folds ≥ 9` in every row of `baseFoldShapes`, so the half select is always folded). -/
 def fWFin : EvmFn := {
   name := "_bf_wfinal"
   body := seqList [
@@ -888,14 +888,9 @@ def fFinal : EvmFn := {
         (eAnd (ld rT0) (pn m192))) errFinalPoly])]
 }
 
-/-- `(word_vars, code_word_vars, final_vars, num_trees)` of `BaseFoldParams::everyday80`
-(pad 9, fold schedule `1, 2, 2, ...`). -/
-def wvParams : List (Nat × Nat × Nat × Nat) :=
-  [(8, 11, 2, 5), (9, 11, 2, 5), (10, 12, 3, 5), (11, 13, 2, 6), (12, 14, 3, 6), (13, 15, 2, 7), (14, 16, 3, 7)]
-
-/-- `wvParams` as one word: bytes `(code_word_vars, final_vars, num_trees)` at `24 (wv - 8)`. -/
+/-- `baseFoldShapes` as one word: bytes `(code_word_vars, final_vars, num_trees)` at `24 (wv - 8)`. -/
 def wvWord : Nat :=
-  wvParams.foldl (fun acc (wv, c, f, n) => acc ||| ((c ||| (f <<< 8) ||| (n <<< 16)) <<< (24 * (wv - 8)))) 0
+  baseFoldShapes.foldl (fun acc (wv, c, f, n) => acc ||| ((c ||| (f <<< 8) ||| (n <<< 16)) <<< (24 * (wv - 8)))) 0
 /-- `tierParams` as one word: bytes `(log_inv_rate, q_even, q_odd, pow_bits)` at `32 tier` (zero for
 the tags `0` and `2`, which are not `Ext3`-layout tiers). -/
 def tierWord : Nat :=
@@ -903,13 +898,13 @@ def tierWord : Nat :=
     acc ||| ((lir ||| (qe <<< 8) ||| (qo <<< 16) ||| (pw <<< 24)) <<< (32 * t))) 0
 
 -- Every field fits its byte, and the words read back as the rows.
-#guard wvParams.all fun (wv, c, f, n) => 8 ≤ wv && wv < 15 && c < 256 && f < 256 && n < 256 &&
+#guard baseFoldShapes.all fun (wv, c, f, n) => 8 ≤ wv && wv < 15 && c < 256 && f < 256 && n < 256 &&
   (wvWord >>> (24 * (wv - 8))) % 2 ^ 24 == c + 256 * f + 65536 * n
 #guard tierParams.all fun (t, lir, qe, qo, pw) => t < 6 && 0 < lir && lir < 256 && qe < 256 &&
   qo < 256 && pw < 256 && (tierWord >>> (32 * t)) % 2 ^ 32 == lir + 2 ^ 8 * qe + 2 ^ 16 * qo + 2 ^ 24 * pw
 #guard (tierWord >>> 0) % 256 == 0 && (tierWord >>> 64) % 256 == 0 && wvWord < 2 ^ 168
 -- The mask block's nine low variables (coefficient, limb, half) are all folded (`fWFin`).
-#guard wvParams.all fun (_, c, f, _) => 9 + f ≤ c
+#guard baseFoldShapes.all fun (_, c, f, _) => 9 + f ≤ c
 
 def dbgAt (n : Nat) : EvmStmt := whenDo (eEq (ld rStop) (pn n)) (.callFn fnDbg)
 
