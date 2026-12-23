@@ -16,7 +16,15 @@ pub mod qwen_gate;
 #[allow(dead_code)]
 pub mod guarded_wallet;
 
+/// Notes, offers and spends of a shielded account.
+#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/shielded_note.rs"]
+#[allow(dead_code)]
+pub mod shielded_note;
+
 pub type Digest = [u8; 50];
+pub type Key = Digest;
+pub type Asset = u64;
+pub const NATIVE: Asset = 0;
 
 /// What of a leg `guarded_wallet`'s receiver looks at.
 pub struct LegStatement {

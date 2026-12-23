@@ -24,64 +24,35 @@
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
-use dreggference_wire::pool_spend::{QuadStep, quad_node_hash};
-use dreggference_wire::pool5::{
-    DrgPool5Note, POOL5_QUAD_DEPTH, POOL5_QUAD_ZERO_HASHES, Pool5InputWitness, Pool5SpendPublic, Pool5SpendWitness, SparsePool5Tree,
-    pool5_nullifier, pool5_owner_root, pool5_pk_prf,
-};
-use dreggference_wire::pool5_banked::{BankedCircuit, bank_map, banked_slbc};
+use dreggference_wire::pool_spend::quad_node_hash;
+use dreggference_wire::pool5::{DrgPool5Note, POOL5_QUAD_DEPTH, POOL5_QUAD_ZERO_HASHES, SparsePool5Tree, pool5_nullifier};
 use dsig_binfield::{BinZkProfile, Destination};
 use dsig_field::rng::XofRng;
 use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit};
 
 use super::fission::{self, Ask, Book, Order, Pool, PoolKey};
+use super::shielded_note::{TERMS_TAG, exit_binding, exit_notes, intent_notes, swap_binding};
+pub use super::shielded_note::{
+    Hash, NoteRecord, Offer, Owned, ShieldedKey, Spending, bytes, note_asset, owner_of, pay_to, receive, scope, words,
+};
+pub use super::shielded_spend::{Spend, spend_circuit};
 use super::step::{LIMIT, Ledger, Root, short, tx_of, wide};
 use super::tape::Tape;
 use super::tree::Trie;
 use super::{Asset, Delta, Digest, Key, LegStatement, NATIVE};
 use crate::bushel_host::digest50;
 
-pub type Hash = [u8; 32];
-
 /// The intents one proof clears.
 pub const SLOTS: usize = 8;
 /// Roots a note may be spent under: the last ones.
 pub const ANCHORS: usize = 32;
-/// `"DRGSWAP/1"` (Lean `termsTagBytes`).
-const TERMS_TAG: &[u8] = b"DRGSWAP/1";
 const NOTE_TAG: &[u8] = b"DRGPN5\x01";
-
-pub fn words(b: &Hash) -> Root {
-    std::array::from_fn(|i| u64::from_le_bytes(b[8 * i..8 * i + 8].try_into().expect("8 bytes")))
-}
-
-pub fn bytes(w: &Root) -> Hash {
-    wide(w)[..32].try_into().expect("32 bytes")
-}
-
-fn hash32(tag: &[u8], parts: &[&[u8]]) -> Hash {
-    digest50(tag, parts)[..32].try_into().expect("32 bytes")
-}
 
 fn salt_words(s: &[u8; 24]) -> [u64; 3] {
     std::array::from_fn(|i| u64::from_le_bytes(s[8 * i..8 * i + 8].try_into().expect("8 bytes")))
 }
 
-/// The id of an asset inside a note.
-pub fn note_asset(a: Asset) -> Hash {
-    bytes(&[a, 0, 0, 0])
-}
-
 // --- Circuits ---
-
-/// Lean `Pool5Spend.pool5SpendCircuit 12`, its Keccak calls in one bank.
-fn spend_circuit() -> &'static LoadedSlabCircuit {
-    static C: OnceLock<LoadedSlabCircuit> = OnceLock::new();
-    C.get_or_init(|| {
-        let slbc = banked_slbc(BankedCircuit::Spend, POOL5_QUAD_DEPTH).expect("the spend circuit is emitted at this depth");
-        LoadedSlabCircuit::from_slbc_bytes(slbc).expect("the spend circuit loads")
-    })
-}
 
 /// Lean `SwapClear.clearCircuit 8`.
 fn clear_circuit() -> &'static LoadedSlabCircuit {
@@ -93,24 +64,9 @@ fn clear_circuit() -> &'static LoadedSlabCircuit {
 
 // --- The key and the commitment ---
 
-/// What a shielded account is under.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ShieldedKey {
-    /// The one asset beside lamports.
-    pub asset: Asset,
-    /// The account of the public pool it trades with.
-    pub pool: Key,
-    /// What rounding may leave of lamports and of the asset in one swap. It stays in the account's port and is nobody's.
-    pub slack: [u64; 2],
-    /// The least lamports and the least tokens a swap moves: the price of a few units is all rounding (Lean
-    /// `tooth_price_of_a_dust_order`).
-    pub floor: u64,
-}
-
 impl ShieldedKey {
     pub fn digest(&self) -> Digest {
-        let w: Vec<u8> = [self.asset, self.slack[0], self.slack[1], self.floor].iter().flat_map(|w| w.to_le_bytes()).collect();
-        digest50(b"solana-squared.vk.shielded/v1", &[spend_circuit().digest50(), clear_circuit().digest50(), &self.pool, &w])
+        self.digest_of([spend_circuit().digest50(), clear_circuit().digest50()])
     }
 }
 
@@ -194,106 +150,6 @@ impl View {
         self.anchors.push(self.notes.root());
         let old = self.anchors.len().saturating_sub(ANCHORS);
         self.anchors.drain(..old);
-    }
-}
-
-// --- Spending a note ---
-
-/// A spend as a receiver sees it: which note, it does not learn.
-#[derive(Clone, Debug)]
-pub struct Spend {
-    pub anchor: Hash,
-    pub nullifiers: [Hash; 2],
-    /// The notes it makes. The first of an intent is the intent note.
-    pub made: [Hash; 3],
-    pub proof: SlabCircuitProof,
-}
-
-/// A note and what spends it.
-#[derive(Clone, Copy, Debug)]
-pub struct Owned {
-    pub note: DrgPool5Note,
-    pub key: Hash,
-    /// The root of the owner's guardian policy.
-    pub guard: Hash,
-}
-
-/// Who owns the notes that `key` spends.
-pub fn owner_of(key: &Hash, guard: &Hash) -> Hash {
-    pool5_owner_root(&pool5_pk_prf(key), guard)
-}
-
-/// The statement of a spend that takes `out` lamports out of the notes.
-fn spend_words(scope: &Hash, s: &Spend, out: u64, binding: &Hash) -> Vec<u64> {
-    let public = Pool5SpendPublic {
-        pool_root: s.anchor,
-        pool_scope: *scope,
-        nf0: s.nullifiers[0],
-        nf1: s.nullifiers[1],
-        cm_out: s.made,
-        pub_asset: [0; 32],
-        pub_out: out,
-        binding: *binding,
-    };
-    public.public_words().to_vec()
-}
-
-fn check_spend(scope: &Hash, s: &Spend, out: u64, binding: &Hash, profile: BinZkProfile) -> Result<(), String> {
-    verify_slab_circuit(spend_circuit(), &spend_words(scope, s, out, binding), binding, profile, Destination::Offchain, &s.proof)
-        .map_err(|e| format!("a spend: {e:?}"))
-}
-
-/// What a swap's intents are bound to.
-fn swap_binding(scope: &Hash, key: &ShieldedKey, until: u64) -> Hash {
-    hash32(b"solana-squared.intent/v1", &[scope, &key.digest(), &until.to_le_bytes()])
-}
-
-fn exit_binding(scope: &Hash, to: &Root, lamports: u64, fee: u64) -> Hash {
-    hash32(b"solana-squared.shielded-exit/v1", &[scope, &bytes(to), &lamports.to_le_bytes(), &fee.to_le_bytes()])
-}
-
-// --- Offers ---
-
-/// What an owner asks: `amount` of one asset for at least `least` of the other. Whoever clears a batch is told it; a receiver is not.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Offer {
-    /// Gives tokens for lamports; otherwise lamports for tokens.
-    pub sell: bool,
-    pub amount: u64,
-    pub least: u64,
-    /// Who the payout note is of.
-    pub owner: Hash,
-    pub salt_in: [u8; 24],
-    pub salt_out: [u8; 24],
-}
-
-impl Offer {
-    fn assets(&self, asset: Asset) -> [Hash; 2] {
-        let mut a = [NATIVE, asset].map(note_asset);
-        if self.sell {
-            a.reverse();
-        }
-        a
-    }
-
-    /// The intent note (Lean `Intent.note`).
-    pub fn note(&self, asset: Asset) -> DrgPool5Note {
-        let [give, want] = self.assets(asset);
-        let terms = [&words(&self.owner)[..], &[self.least], &salt_words(&self.salt_out), &words(&want)].concat();
-        let tag = Tape::default().sponge(TERMS_TAG, &terms);
-        DrgPool5Note { asset_id: give, amount: self.amount, owner_root: self.owner, app_tag: bytes(&tag), salt: self.salt_in }
-    }
-
-    /// The note `paid` is paid by (Lean `Intent.payout`). Its owner knows it from the rate, which is public.
-    pub fn payout(&self, asset: Asset, paid: u64) -> DrgPool5Note {
-        DrgPool5Note::standard(self.assets(asset)[1], paid, self.owner, self.salt_out)
-    }
-
-    /// What it is paid when the account moves `moved` (Lean `Rate.pays`).
-    pub fn paid(&self, moved: [i64; 2]) -> Option<u64> {
-        let [a, b] = moved.map(|n| n.unsigned_abs() as u128);
-        let (n, d) = if self.sell { (a, b) } else { (b, a) };
-        u64::try_from((self.amount as u128 * n).checked_div(d)?).ok()
     }
 }
 
@@ -505,11 +361,6 @@ pub struct ShieldedLeg {
     pub op: Op,
 }
 
-/// What an account's notes are scoped to: the ledger and the account.
-pub fn scope(inst: &Root, address: &Root) -> Hash {
-    hash32(b"solana-squared.shielded-scope/v1", &[&bytes(inst), &bytes(address)])
-}
-
 impl Op {
     /// Carry it out on `view`, with its proofs checked: what the account moves.
     fn apply(&self, key: &ShieldedKey, view: &mut View, scope: &Hash, st: &LegStatement, book: &Book, profile: BinZkProfile) -> Result<[i64; 2], String> {
@@ -538,7 +389,7 @@ impl Op {
                     return Err("intents past their last slot".into());
                 }
                 let m = moves(key, &s.ask, s.paid, s.fee).ok_or("a swap that moves nothing")?;
-                let binding = swap_binding(scope, key, s.until);
+                let binding = swap_binding(scope, &key.digest(), s.until);
                 if s.intents.iter().any(|x| !view.anchors.contains(&x.anchor)) {
                     return Err("a spend under a root the account does not keep".into());
                 }
@@ -546,7 +397,7 @@ impl Op {
                 let public = clear_words(key, m, &slots);
                 // The proofs are apart from each other.
                 std::thread::scope(|sc| {
-                    let spends: Vec<_> = s.intents.iter().map(|x| sc.spawn(|| check_spend(scope, x, 0, &binding, profile))).collect();
+                    let spends: Vec<_> = s.intents.iter().map(|x| sc.spawn(|| x.check(scope, 0, &binding, profile))).collect();
                     verify_slab_circuit(clear_circuit(), &public, &st.digest(), profile, Destination::Offchain, &s.proof)
                         .map_err(|e| format!("the clearing: {e:?}"))?;
                     spends.into_iter().try_for_each(|h| h.join().map_err(|_| "a spend's verifier".to_string())?)
@@ -578,7 +429,7 @@ impl Op {
                 if !view.anchors.contains(&spend.anchor) {
                     return Err("a spend under a root the account does not keep".into());
                 }
-                check_spend(scope, spend, out, &exit_binding(scope, to, *lamports, *fee), profile)?;
+                spend.check(scope, out, &exit_binding(scope, to, *lamports, *fee), profile)?;
                 spend.nullifiers.iter().try_for_each(|nf| view.spend(nf))?;
                 view.add(spend.made)?;
                 [-(out as i64), 0]
@@ -663,49 +514,16 @@ impl Shielded {
     }
 
     /// Prove that `owned`, a note of this account, becomes `made` and `out` lamports.
-    fn spend(&self, owned: &Owned, asset: Asset, made: [DrgPool5Note; 3], out: u64, binding: Hash, profile: BinZkProfile, seed: [u8; 32]) -> Result<Spend, String> {
+    fn spend(&self, owned: &Owned, made: [DrgPool5Note; 3], out: u64, binding: Hash, profile: BinZkProfile, seed: [u8; 32]) -> Result<Spend, String> {
         let at = self.find(&owned.note.commitment()).ok_or("no such note")?;
-        let (path, root) = self.tree.opening(at).ok_or("no such note")?;
-        let mut rng = XofRng::bound(seed, b"solana-squared/shielded-spend/v1", &[&binding], &[&words(&owned.key)]);
-        let mut fresh = || bytes(&std::array::from_fn(|_| rng.next_u64()));
-        // The second input is of nothing.
-        let (key, guard) = (fresh(), fresh());
-        let dummy = DrgPool5Note::standard(note_asset(asset), 0, owner_of(&key, &guard), fresh()[..24].try_into().expect("24 bytes"));
-        let empty = QuadStep { position: 0, siblings: [[0; 32]; 3] };
-        let w = Pool5SpendWitness {
-            depth: POOL5_QUAD_DEPTH,
-            pool_root: root,
-            pool_scope: self.scope(),
-            tx_asset_id: note_asset(asset),
-            in_notes: [
-                Pool5InputWitness { note: owned.note, is_dummy: false, leaf_idx: at.into(), sk_spend: owned.key, guardian_policy_root: owned.guard, path },
-                Pool5InputWitness { note: dummy, is_dummy: true, leaf_idx: 0, sk_spend: key, guardian_policy_root: guard, path: vec![empty; POOL5_QUAD_DEPTH] },
-            ],
-            out_notes: made,
-            pub_out: out,
-            reveal_pub_asset_when_zero: false,
-            binding,
-        };
-        let (st, flat) = w.build_statement_and_trace().map_err(|e| format!("{e:?}"))?;
-        let trace = bank_map(BankedCircuit::Spend, POOL5_QUAD_DEPTH).and_then(|m| m.bank(&flat)).ok_or("the spend's trace")?;
-        let proof = prove_slab_circuit(spend_circuit(), &st.public_words(), &trace, &binding, profile, Destination::Offchain, &mut rng)
-            .map_err(|e| format!("a spend: {e:?}"))?;
-        Ok(Spend { anchor: root, nullifiers: [st.nf0, st.nf1], made: st.cm_out, proof })
+        Spending::new(self.scope(), binding, owned, at, &self.tree, made, out).ok_or("no such note")?.prove(profile, seed)
     }
 
     /// The owner's part of a swap: `owned` becomes an intent note of `offer` and change, spendable in this account's swaps until the
     /// slot `until`. Made by the owner, who keeps its key.
     pub fn intend(&self, owned: &Owned, offer: Offer, change_salt: [u8; 24], until: u64, profile: BinZkProfile, seed: [u8; 32]) -> Result<Intent, String> {
-        let give = if offer.sell { self.key.asset } else { NATIVE };
-        let left = owned.note.amount.checked_sub(offer.amount).ok_or("more than the note has")?;
-        let mut none = change_salt;
-        none[0] ^= 1;
-        let made = [
-            offer.note(self.key.asset),
-            DrgPool5Note::standard(note_asset(give), left, owned.note.owner_root, change_salt),
-            DrgPool5Note::standard(note_asset(give), 0, owned.note.owner_root, none),
-        ];
-        let spend = self.spend(owned, give, made, 0, swap_binding(&self.scope(), &self.key, until), profile, seed)?;
+        let made = intent_notes(self.key.asset, owned, &offer, (owned.note.owner_root, change_salt)).ok_or("more than the note has, or another asset")?;
+        let spend = self.spend(owned, made, 0, swap_binding(&self.scope(), &self.key.digest(), until), profile, seed)?;
         Ok(Intent { offer, until, spend })
     }
 
@@ -804,13 +622,14 @@ impl Shielded {
     #[allow(clippy::too_many_arguments)]
     pub fn exit(&self, owned: &Owned, to: Root, lamports: u64, fee: u64, salt: Root, change_salt: [u8; 24], profile: BinZkProfile, seed: [u8; 32]) -> Result<Made, String> {
         let out = lamports.checked_add(fee).ok_or("an amount")?;
-        let left = owned.note.amount.checked_sub(out).ok_or("more than the note has")?;
-        let made = std::array::from_fn(|i| {
-            let mut s = change_salt;
-            s[0] ^= i as u8;
-            DrgPool5Note::standard(note_asset(NATIVE), if i == 0 { left } else { 0 }, owned.note.owner_root, s)
-        });
-        let spend = self.spend(owned, NATIVE, made, out, exit_binding(&self.scope(), &to, lamports, fee), profile, seed)?;
+        let made = exit_notes(owned, out, (owned.note.owner_root, change_salt)).ok_or("more than the note has, or no lamports")?;
+        let spend = self.spend(owned, made, out, exit_binding(&self.scope(), &to, lamports, fee), profile, seed)?;
+        self.exited(spend, to, lamports, fee, salt)
+    }
+
+    /// The exit that the owner proved as `spend`, elsewhere.
+    pub fn exited(&self, spend: Spend, to: Root, lamports: u64, fee: u64, salt: Root) -> Result<Made, String> {
+        let out = lamports.checked_add(fee).ok_or("an amount")?;
         let nfs = spend.nullifiers;
         self.made(Op::Exit { spend: Box::new(spend), to, lamports, fee, salt }, &nfs, [-(out as i64), 0])
     }

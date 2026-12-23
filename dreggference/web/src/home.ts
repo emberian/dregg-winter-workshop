@@ -112,6 +112,9 @@ export function mountDesk(root: HTMLElement): () => void {
     h("a", { class: "bn-key", "data-kind": "primary", href: walletHref }, "Open wallet"),
     sol ? h("a", { class: "bn-key", "data-kind": "quiet", href: "#faucet" }, "Get test tokens →") : null));
 
+  const solana2 = tile("Solana²", "wallet", "#solana2", "Swap shielded notes against a public pool. Your wallet proves the spend on this device.", "local");
+  solana2.body.append(h("div", { class: "bn-row" }, h("a", { class: "bn-key", "data-kind": "primary", href: "#solana2" }, "Open Solana²")));
+
   const names = tile("Names", "names", "#names", "Claim a name without revealing it to the directory, and look one up without revealing which.", "local");
   const nameInput = h("input", { placeholder: "a name, 3–63 characters", spellcheck: "false", autocomplete: "off", "aria-label": "Name to look up", maxlength: 63 });
   const nameForm = h("form", { class: "bn-row" }, nameInput, h("button", { class: "bn-key", "data-kind": "primary" }, "Look up"));
@@ -160,7 +163,7 @@ export function mountDesk(root: HTMLElement): () => void {
         LOCAL && h("p", { class: "dk-local" }, "Local build: the relay, workers and lab service are on this machine."))),
     h("div", { class: "bn-plates" }, slot.el, leaves.el, head.el),
     h("div", { class: "dk-tiles" },
-      proofs.el, wallet.el,
+      proofs.el, wallet.el, solana2.el,
       sol && h("section", { class: "bn-panel dk-ledger" },
         h("header", {}, h("h2", {}, icon("activity"), solanaName() + " ledger"), feedMark),
         feed,

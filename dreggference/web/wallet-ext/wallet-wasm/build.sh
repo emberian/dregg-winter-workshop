@@ -17,12 +17,12 @@ LINKED="$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/solana2_wallet.wasm"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 # The linker exports every `no_mangle` function of the crates it links. The module's interface is these.
-for e in memory ssq_alloc ssq_free ssq_open ssq_lock ssq_call; do printf '{"name":"%s","export":"%s","root":true}\n' "$e" "$e"; done | paste -sd, - | sed 's/.*/[&]/' > "$WORK/interface.json"
+for e in memory ssq_alloc ssq_free ssq_open ssq_lock ssq_call ssq_job; do printf '{"name":"%s","export":"%s","root":true}\n' "$e" "$e"; done | paste -sd, - | sed 's/.*/[&]/' > "$WORK/interface.json"
 # shellcheck disable=SC2086
 wasm-metadce $FEATURES -f "$WORK/interface.json" "$LINKED" -o "$WORK/wallet.wasm" > /dev/null
 # shellcheck disable=SC2086
 wasm-opt $FEATURES -Oz --zero-filled-memory --memory-packing -Oz "$WORK/wallet.wasm" -o "$OUT/wallet.wasm"
 SIZE="$(wc -c < "$OUT/wallet.wasm" | tr -d ' ')"
-[ "$SIZE" -lt 500000 ] || { echo "wallet.wasm is $SIZE bytes, over 500,000" >&2; exit 1; }
+[ "$SIZE" -lt 550000 ] || { echo "wallet.wasm is $SIZE bytes, over 550,000" >&2; exit 1; }
 ! grep -qa -e "$HOME" "$OUT/wallet.wasm" || { echo "wallet.wasm names $HOME" >&2; exit 1; }
 echo "$OUT/wallet.wasm $SIZE bytes"

@@ -49,11 +49,11 @@ export default defineConfig({
       // Older open tabs still need the public filenames. Load new modules
       // by content hash so a rollout cannot pair new JS with cached WASM.
       const bindings = [];
-      for (const [key, name] of [["inlineVault", "dreggfi_vault.wasm"], ["threadedVault", "dreggfi_vault_mt.wasm"]] as const) {
+      for (const [key, name] of [["inlineVault", "dreggfi_vault.wasm"], ["threadedVault", "dreggfi_vault_mt.wasm"], ["walletModule", "solana2/wallet.wasm"], ["proverModule", "solana2/prover.wasm"]] as const) {
         const path = vaultPublicDir + "/" + name;
         this.addWatchFile(path);
         const source = await this.fs.readFile(path);
-        const ref = this.emitFile({ type: "asset", name, source });
+        const ref = this.emitFile({ type: "asset", name: name.replace("/", "-"), source });
         bindings.push(`export const ${key} = import.meta.ROLLUP_FILE_URL_${ref};`);
       }
       return bindings.join("\n");

@@ -12,5 +12,9 @@ async function send(m: Record<string, unknown>): Promise<unknown> {
 }
 (async () => {
   const { kind, details, token } = await send({ claim: true }) as { kind: Kind; details: unknown; token: string };
-  draw(root, kind, details, { attempt: x => send({ token, attempt: x }), decide: async answer => { await send({ token, answer }); window.close(); } });
+  draw(root, kind, details, { attempt: x => send({ token, attempt: x }), decide: async answer => {
+    await send({ token, answer });
+    // While a proof is made the window stays, and the background closes it.
+    if (answer === null || !(details as { proves?: boolean } | null)?.proves) window.close();
+  } });
 })().catch(e => root.replaceChildren(el("p", "danger", e instanceof Error ? e.message : String(e))));

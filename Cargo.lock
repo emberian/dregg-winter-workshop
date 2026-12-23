@@ -5558,6 +5558,7 @@ dependencies = [
  "solana-program-runtime",
  "solana-signer",
  "solana-transaction",
+ "zeroize",
 ]
 
 [[package]]

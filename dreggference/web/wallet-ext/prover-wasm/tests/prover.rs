@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! A job as the wallet makes it, proved, and checked from its bytes as a receiver has them.
+
+use dreggference_wire::pool5::{DrgPool5Note, POOL5_QUAD_DEPTH, SparsePool5Tree, pool5_pk_prf};
+use dsig_binfield::BinZkProfile;
+use dsig_realcrypto::mlkem_diversified::Wallet;
+use dsig_slab::slab_circuit::LoadedSlabCircuit;
+use solana2_prover::prove;
+use solana2_prover::shielded_note::{CIRCUITS, Job, Offer, Spending, intent_notes, note_asset, pay_to, receive};
+use solana2_prover::shielded_spend::{Spend, spend_circuit};
+
+const ASSET: u64 = 7_777;
+
+fn job(profile: BinZkProfile) -> Job {
+    let key = [7; 32];
+    let wallet = Wallet::from_seed(&[8; 32], &pool5_pk_prf(&key));
+    let address = |n: u8| wallet.address(&wallet.index(&[n; 8]));
+    let (note, record) = pay_to(&address(1), 0, 3_000_000, &[9; 32]).unwrap();
+    let mut tree = SparsePool5Tree::new(POOL5_QUAD_DEPTH).unwrap();
+    for i in 0..5 {
+        tree.insert(DrgPool5Note::standard(note_asset(0), i, [i as u8; 32], [1; 24]).commitment()).unwrap();
+    }
+    let (at, _) = tree.insert(note.commitment()).unwrap();
+    let owned = receive(&wallet, &key, &[record])[0].1;
+    assert_eq!(owned.note, note);
+    let offer = Offer { sell: false, amount: 1_000_000, least: 2_000_000, owner: address(2).owner_root(), salt_in: [3; 24], salt_out: [4; 24] };
+    let made = intent_notes(ASSET, &owned, &offer, (address(3).owner_root(), [5; 24])).unwrap();
+    let spending = Spending::new([1; 32], [2; 32], &owned, at, &tree, made, 0).unwrap();
+    Job { profile, seed: [6; 32], circuit: *spend_circuit().digest50(), spending }
+}
+
+#[test]
+fn the_wallet_knows_the_circuits() {
+    let clearing = include_bytes!("../../../../../panzk/crates/panzk-zkvm/artifacts/private_defi/swap_clear_8.slbc");
+    let clearing = LoadedSlabCircuit::from_slbc_bytes(clearing).unwrap();
+    assert_eq!(CIRCUITS, [*spend_circuit().digest50(), *clearing.digest50()]);
+}
+
+#[test]
+fn a_job_becomes_a_spend_its_receiver_takes() {
+    for profile in [BinZkProfile::Everyday80, BinZkProfile::Standard128] {
+        let j = job(profile);
+        let bytes = j.to_bytes().unwrap();
+        assert!(bytes.len() <= 4096, "{} bytes: written once, in place", bytes.len());
+        let t = std::time::Instant::now();
+        let proved = prove(&bytes).unwrap();
+        println!("{profile:?}: {} B in {:?}", proved.len(), t.elapsed());
+        let s = Spend::from_bytes(&proved).unwrap();
+        assert_eq!(s.nullifiers[0], j.spending.nullifier());
+        assert_eq!(s.made, j.spending.made.map(|n| n.commitment()));
+        s.check(&[1; 32], 0, &[2; 32], profile).unwrap();
+        // Another ledger, amount or binding, and another intent note, are other statements.
+        assert!(s.check(&[0; 32], 0, &[2; 32], profile).is_err());
+        assert!(s.check(&[1; 32], 1, &[2; 32], profile).is_err());
+        assert!(s.check(&[1; 32], 0, &[3; 32], profile).is_err());
+        let mut other = s.clone();
+        other.made[0][0] ^= 1;
+        assert!(other.check(&[1; 32], 0, &[2; 32], profile).is_err());
+    }
+}
+
+#[test]
+fn a_job_that_does_not_add_up_is_not_proved() {
+    let good = job(BinZkProfile::Everyday80);
+    let refused = |j: &Job, why: &str| {
+        let e = prove(&j.to_bytes().unwrap()).unwrap_err();
+        assert!(e.contains(why), "{why}: {e}");
+    };
+    let mut j = good.clone();
+    j.spending.made[1].amount += 1;
+    refused(&j, "ConservationViolation");
+    let mut j = good.clone();
+    j.spending.owned.key[0] ^= 1;
+    refused(&j, "OwnerRootMismatch");
+    let mut j = good.clone();
+    j.spending.path[3].siblings[0][0] ^= 1;
+    refused(&j, "MerklePathMismatch");
+    let mut j = good.clone();
+    j.circuit[0] ^= 1;
+    refused(&j, "another circuit");
+    let b = good.to_bytes().unwrap();
+    assert!(prove(&b[..b.len() - 1]).is_err() && prove(&[&b[..], &[0]].concat()).is_err());
+}

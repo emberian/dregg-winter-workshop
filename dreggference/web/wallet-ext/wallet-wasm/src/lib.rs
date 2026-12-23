@@ -10,7 +10,8 @@
 //! FIPS 204 signatures are checked after signing by `dsig_realcrypto::mldsa65`, the verifier the kernel runs.
 //!
 //! **The interface.** The module imports nothing. A request is JSON, with bytes in hex and 64-bit numbers in decimal strings,
-//! and beside it one blob of bytes; the answer is JSON. The seed comes in by [`ssq_open`], which wipes the buffer it came in.
+//! and beside it one blob of bytes; the answer is JSON. The seed comes in by [`ssq_open`], which wipes the buffer it came in. What a
+//! spend of a shielded note is proved from goes out by [`ssq_job`], once, to the prover on this device (`prover-wasm`).
 
 #[macro_use]
 pub mod json;
@@ -23,10 +24,11 @@ pub mod keys;
 pub mod light;
 pub mod notes;
 pub mod solana;
+pub mod spend;
 
 use std::cell::RefCell;
 
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use json::{Hex, Json, Value};
 use keys::Keys;
@@ -80,6 +82,16 @@ unsafe extern "Rust" fn __getrandom_v03_custom(_: *mut u8, _: usize) -> Result<(
 }
 
 thread_local!(static KEYS: RefCell<Option<Keys>> = const { RefCell::new(None) });
+thread_local!(static JOB: RefCell<Option<Zeroizing<Vec<u8>>>> = const { RefCell::new(None) });
+
+fn leave_job(job: Zeroizing<Vec<u8>>) {
+    JOB.set(Some(job));
+}
+
+/// The job of the spend that was authorized last. It has the spend key: it is for `prover-wasm`, and is given once.
+pub fn take_job() -> Option<Zeroizing<Vec<u8>>> {
+    JOB.take()
+}
 
 choice! {
     enum Call {
@@ -99,6 +111,8 @@ choice! {
         Address { nonce: json::Num },
         /// The payments to this wallet among `records`.
         Scan { records: Vec<notes::Record>, scope: Hex<32> },
+        /// The notes of this wallet in a shielded account.
+        Holdings { of: spend::Shielded, pins: intent::Pins },
         /// A note for the holder of `address`.
         Pay { address: json::Bytes, note: notes::Payment, random: Hex<32> },
         /// What a disclosure tells its reader, and then the disclosure, signed.
@@ -121,13 +135,14 @@ pub fn call(request: &[u8], blob: &[u8]) -> Result<Value, String> {
     let v = Value::parse(request).ok_or("Not JSON as the wallet writes it.")?;
     match Call::read(&v).map_err(|e| format!("Not a request this wallet knows: {e}."))? {
         Call::Account => with_keys(|k| out(k.account())),
-        Call::Review { request, pins } => with_keys(|k| out(intent::review(&request, &pins, &k.account()))),
+        Call::Review { request, pins } => with_keys(|k| out(intent::review(&request, &pins, &k.account(), k.notes()))),
         Call::Authorize { request, pins, shown, random } => with_keys(|k| k.authorize(&request, &pins, &shown.0, &random.0)),
         Call::VerifyLight { anchor } => out(light::verify(&anchor.0, blob)?),
         Call::Anchor { anchor } => out(light::anchor(&anchor.0)?),
         Call::Recovery(r) => out(r.check()?),
         Call::Address { nonce } => with_keys(|k| out(k.notes().address(nonce.0))),
         Call::Scan { records, scope } => with_keys(|k| out(k.notes().scan(&records, &scope.0))),
+        Call::Holdings { of, pins } => with_keys(|k| out(of.holdings(&pins, k.notes())?)),
         Call::Pay { address, note, random } => out(notes::pay(&address.0, &note, &random.0)?),
         Call::DiscloseReview { request } => out(request.review()?),
         Call::Disclose { request, shown, random } => with_keys(|k| out(k.disclose(request, &shown.0, &random.0)?)),
@@ -145,10 +160,13 @@ pub fn open(seed: &mut [u8; 32]) {
 /// Wipe the keys.
 pub fn lock() {
     KEYS.with_borrow_mut(|k| *k = None);
+    JOB.set(None);
 }
 
 #[cfg(target_arch = "wasm32")]
 mod exports {
+    use zeroize::Zeroize;
+
     use super::json::Value;
 
     /// Room for `n` bytes, which the call that takes them gives back.
@@ -162,10 +180,19 @@ mod exports {
         unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(p, n)) }
     }
 
-    /// Give back an answer.
+    /// Give back an answer or a job. It is wiped.
     #[unsafe(no_mangle)]
     extern "C" fn ssq_free(p: *mut u8, n: usize) {
-        drop(take(p, n));
+        take(p, n).zeroize();
+    }
+
+    /// [`super::take_job`], as `address << 32 | length`; zero when there is none.
+    #[unsafe(no_mangle)]
+    extern "C" fn ssq_job() -> u64 {
+        super::take_job().map_or(0, |j| {
+            let n = j.len() as u64;
+            (Box::into_raw(Box::<[u8]>::from(&j[..])).cast::<u8>() as u64) << 32 | n
+        })
     }
 
     /// Take the 32-byte seed at `p`, which is wiped.

@@ -1,6 +1,6 @@
 // Build the extension from source: `node wallet-ext/build.mjs [OUT_DIR]` writes OUT_DIR/chrome and OUT_DIR/firefox, by default
-// under wallet-ext/dist. The WebAssembly module is built by wallet-wasm/build.sh (Rust, the Lean toolchain of dsig-v2/lean, and
-// Binaryen), or taken from `--wasm FILE`.
+// under wallet-ext/dist. The WebAssembly modules are built by build.sh of wallet-wasm and prover-wasm (Rust, the Lean toolchain
+// of dsig-v2/lean, and Binaryen), or taken from `--wasm DIR`.
 import { execFileSync } from "node:child_process";
 import { copyFile, mkdir, rm } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
@@ -12,8 +12,8 @@ const FILES = ["style.css", "popup.html", "confirm-intent.html", "origin-permiss
 export async function buildExtension(out = here + "dist", wasm) {
   await mkdir(out, { recursive: true });
   if (!wasm) {
-    execFileSync(here + "wallet-wasm/build.sh", [out], { stdio: "inherit" });
-    wasm = out + "/wallet.wasm";
+    for (const module of ["wallet", "prover"]) execFileSync(here + module + "-wasm/build.sh", [out], { stdio: "inherit" });
+    wasm = out;
   }
   const dirs = {};
   for (const [name, manifest, target] of [["chrome", "manifest.json", "chrome120"], ["firefox", "manifest-firefox.json", "firefox140"]]) {
@@ -24,7 +24,7 @@ export async function buildExtension(out = here + "dist", wasm) {
       bundle: true, format: "iife", target, sourcemap: false, legalComments: "none", logLevel: "warning" });
     for (const f of FILES) await copyFile(here + f, dir + "/" + f);
     await copyFile(here + manifest, dir + "/manifest.json");
-    await copyFile(wasm, dir + "/wallet.wasm");
+    for (const module of ["wallet", "prover"]) await copyFile(`${wasm}/${module}.wasm`, `${dir}/${module}.wasm`);
   }
   return dirs;
 }

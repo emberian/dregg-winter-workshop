@@ -20,7 +20,7 @@ export type Kind = keyof typeof PAGES;
 /** What a window may try before it answers: a passphrase, or a choice whose reading it wants to show. */
 export type Attempt = (x: unknown) => Promise<unknown>;
 type Waiting = { kind: Kind; details: unknown; attempt?: Attempt | undefined; url: string; token?: string; tab?: number; window?: number;
-  settle(answer: unknown): void; opened: Promise<unknown> };
+  settle(answer: unknown): void; opened: Promise<unknown>; work?: Promise<unknown> | undefined };
 
 export type FromWindow = { request?: unknown; token?: unknown; answer?: unknown; attempt?: unknown };
 
@@ -40,13 +40,17 @@ export class Decisions {
   readonly #waiting = new Map<string, Waiting>();
   constructor(windows: Windows) { this.windows = windows; }
 
-  /** Ask, and wait for the answer. `undefined`: the user closed the window. */
-  async ask<T>(kind: Kind, details: unknown, attempt?: Attempt): Promise<T | undefined> {
+  /**
+   * Ask, and wait for the answer. `undefined`: the user closed the window. After a yes the window stays until `work` ends, and tells the
+   * user of it. (It is for more than that: an extension with no window in sight runs at the system's lowest priority, and on a busy
+   * machine a proof of a second took half a minute.)
+   */
+  async ask<T>(kind: Kind, details: unknown, attempt?: Attempt, work?: Promise<unknown>): Promise<T | undefined> {
     // A second question about the same thing would only bury the first.
     if (this.#waiting.size >= 8) throw new Error("Answer the wallet's open windows first.");
     const id = token(), url = this.windows.url(PAGES[kind]) + "?request=" + id;
     let opened!: (v: unknown) => void;
-    const answer = new Promise<unknown>(settle => this.#waiting.set(id, { kind, details, attempt, url, settle, opened: new Promise(r => { opened = r; }) }));
+    const answer = new Promise<unknown>(settle => this.#waiting.set(id, { kind, details, attempt, work, url, settle, opened: new Promise(r => { opened = r; }) }));
     try {
       const at = await this.windows.open(url), w = this.#waiting.get(id)!;
       w.tab = at.tab; w.window = at.window;
@@ -90,7 +94,8 @@ export class Decisions {
     if (!w) return false;
     this.#waiting.delete(m.request as string);
     w.settle(m.answer);
-    if (w.window !== undefined) this.windows.close(w.window);
+    const close = () => { if (w.window !== undefined) this.windows.close(w.window); };
+    if (w.work && m.answer !== undefined && m.answer !== null) w.work.then(close, close); else close();
     return true;
   }
 
@@ -110,7 +115,7 @@ export const isOwnPage = (sender: Sender, windows: Windows, page: string) =>
   && (sender.origin === undefined || windows.url(page).startsWith(sender.origin + "/"));
 
 /** What a site may be allowed, one by one. There is no name for all of them. */
-export const METHODS = ["connect", "signMessage", "signTransaction", "signPqLeg", "requestDisclosure", "receive"] as const;
+export const METHODS = ["connect", "signMessage", "signTransaction", "signPqLeg", "spendNotes", "viewNotes", "requestDisclosure", "receive"] as const;
 export type Method = (typeof METHODS)[number];
 export const isMethod = (x: unknown): x is Method => (METHODS as readonly unknown[]).includes(x);
 export type Permissions = Record<string, Partial<Record<Method, number>>>;

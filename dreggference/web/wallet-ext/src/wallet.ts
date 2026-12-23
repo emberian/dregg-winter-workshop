@@ -3,15 +3,17 @@
 // the user and nothing else. The seed is on disk only as `vault.ts` seals it, and in memory only inside the module of `core.ts`.
 import type { Account, Core, Review } from "./core.ts";
 import { type Attempt, type Kind, type Method, type Permissions, allowed, readPermissions } from "./gate.ts";
+import type { Prove } from "./prover.ts";
 import { type Sealed, open, seal, seedOf } from "./vault.ts";
-import { unhex } from "./wire.ts";
+import { hex, unhex } from "./wire.ts";
 
 /** Test networks only: the wallet signs for no other chain. */
 export const CHAINS = ["solana:devnet", "solana:localnet"] as const;
 export const LOCK_MINUTES = 10;
 
 export type Store = { get(key: string): Promise<unknown>; set(key: string, value: unknown): Promise<void> };
-export type Ask = <T>(kind: Kind, details: unknown, attempt?: Attempt) => Promise<T | undefined>;
+/** Ask the user. After a yes the question stays in sight until `work` ends. */
+export type Ask = <T>(kind: Kind, details: unknown, attempt?: Attempt, work?: Promise<unknown>) => Promise<T | undefined>;
 
 /** The deployment the user pinned. The wallet connects to neither URL: a connected page is told them. */
 export type Network = {
@@ -40,7 +42,13 @@ export type PageRequest =
   | { method: "verifyZodaLight"; package: string }
   | { method: "verifyRecovery"; recovery: Record<string, unknown> }
   | { method: "receive"; nonce: string }
+  | { method: "notes"; of: ShieldedAccount }
   | { method: "requestDisclosure"; about: DisclosureRequest };
+
+/** A shielded account as everybody sees it (`wallet-wasm/src/spend.rs` `Shielded`): bytes in hex or as `Uint8Array`, numbers as decimal strings or `bigint`. */
+export type ShieldedAccount = Record<string, unknown>;
+/** One of this wallet's notes in it. */
+export type Holding = { commitment: string; leafIndex: string; asset: string; amount: string; spent: boolean };
 
 /** What a recovery comes to: `why` it cannot finish, or `null`. */
 export type Recovered = { lane: string; refused: (string | null)[]; why: string | null; devices: { keys: string[]; need: number; freeze: number }; after: string | null };
@@ -53,7 +61,7 @@ export type DisclosureRequest = { challenge: string; expires: string; scope: str
 export type Choice = { commitment: string; innocence: boolean; opening: boolean };
 type Found = { commitment: string; leafIndex: string; asset: string; amount: string; salt: string; ownerRoot: string };
 
-const METHOD_OF: Record<string, Method> = { message: "signMessage", transaction: "signTransaction" };
+const METHOD_OF: Record<string, Method> = { message: "signMessage", transaction: "signTransaction", shieldedSwap: "spendNotes", shieldedExit: "spendNotes" };
 const random = () => crypto.getRandomValues(new Uint8Array(32));
 const DECLINED = "The request was declined.";
 
@@ -61,12 +69,15 @@ export class Wallet {
   readonly core: Core;
   readonly store: Store;
   readonly ask: Ask;
+  readonly prove: Prove;
   /** Called whenever the keys are used, to put off the lock. */
   readonly used: () => void;
   #account: Account | undefined;
   /** One change of what is stored at a time. */
   #writes: Promise<unknown> = Promise.resolve();
-  constructor(core: Core, store: Store, ask: Ask, used: () => void = () => {}) { this.core = core; this.store = store; this.ask = ask; this.used = used; }
+  constructor(core: Core, store: Store, ask: Ask, prove: Prove, used: () => void = () => {}) {
+    this.core = core; this.store = store; this.ask = ask; this.prove = prove; this.used = used;
+  }
 
   get account(): Account | undefined { return this.#account; }
   async exists(): Promise<boolean> { return await this.store.get("vault") !== undefined; }
@@ -177,6 +188,10 @@ export class Wallet {
         await this.#allow(origin, "receive");
         await this.#unlocked(origin);
         return this.core.call({ address: { nonce: r.nonce } });
+      case "notes":
+        await this.#allow(origin, "viewNotes");
+        await this.#unlocked(origin);
+        return this.core.call({ holdings: { of: r.of, pins: await this.#pins() } });
       case "requestDisclosure": return this.#disclose(origin, r.about);
       case "sign": return this.#sign(origin, r);
       default: throw new Error("Not a request this wallet knows.");
@@ -190,12 +205,24 @@ export class Wallet {
     await this.#allow(origin, METHOD_OF[Object.keys(request)[0] ?? ""] ?? "signPqLeg");
     const { address } = await this.#unlocked(origin);
     if (r.account !== address) throw new Error("Unknown account.");
-    const n = await this.network(), pins = n ? { bridge: n.bridge, vault: n.vault, chain: n.chain, instance: n.instance } : {};
+    const pins = await this.#pins(), name = (await this.network())?.name ?? null;
     const review = this.core.call<Review>({ review: { request, pins } });
-    const shown = await this.ask<string>("intent", { origin, review, network: n?.name ?? null });
-    if (review.refused !== null) throw new Error("Blind signing refused: " + review.refused + ".");
-    if (shown !== review.shown) throw new Error(DECLINED);
-    return this.core.call({ authorize: { request, pins, shown, random: random() } });
+    // A proof authorizes a spend of a note, made here and now, while the user looks on.
+    const proves = METHOD_OF[Object.keys(request)[0] ?? ""] === "spendNotes";
+    let done!: () => void;
+    const work = new Promise<void>(r => { done = r; });
+    try {
+      const shown = await this.ask<string>("intent", { origin, review, network: name, proves }, undefined, proves ? work : undefined);
+      if (review.refused !== null) throw new Error("Blind signing refused: " + review.refused + ".");
+      if (shown !== review.shown) throw new Error(DECLINED);
+      const signed = this.core.call<Record<string, unknown>>({ authorize: { request, pins, shown, random: random() } }), job = this.core.takeJob();
+      return job ? { ...signed, spend: hex(await this.prove(job)) } : signed;
+    } finally { done(); }
+  }
+
+  async #pins(): Promise<Record<string, string>> {
+    const n = await this.network();
+    return n ? { bridge: n.bridge, vault: n.vault, chain: n.chain, instance: n.instance } : {};
   }
 
   async #disclose(origin: string, about: DisclosureRequest): Promise<unknown> {

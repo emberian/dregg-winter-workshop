@@ -9,6 +9,7 @@ type Exports = {
   ssq_open(p: number): void;
   ssq_lock(): void;
   ssq_call(p: number, n: number, blob: number, blobLength: number): bigint;
+  ssq_job(): bigint;
 };
 
 export type Account = { address: string; publicKey: string; pqPublicKey: string; pqDevice: string };
@@ -38,6 +39,15 @@ export class Core {
   }
 
   lock(): void { this.#x.ssq_lock(); }
+
+  /** What the spend that was authorized last is proved from. It has the spend key: it is for the prover alone, which wipes it. */
+  takeJob(): Uint8Array<ArrayBuffer> | undefined {
+    const at = this.#x.ssq_job(), p = Number(at >> 32n), n = Number(at & 0xffffffffn);
+    if (n === 0) return undefined;
+    const job = new Uint8Array(this.#x.memory.buffer, p, n).slice();
+    this.#x.ssq_free(p, n);
+    return job;
+  }
 
   /** One of the module's calls (`wallet-wasm/src/lib.rs` `Call`): its name, or its name and what comes with it. */
   call<T>(request: string | Record<string, unknown>, blob: Uint8Array = new Uint8Array()): T {

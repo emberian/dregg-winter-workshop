@@ -14,6 +14,7 @@ import walletStyle from "./styles.css?url";
 import computeStyle from "./compute.css?url";
 import nativeStyle from "./native-r1.css?url";
 import gateStyle from "./pages/gate.css?url";
+import solana2Style from "./pages/solana2.css?url";
 import ethActivityStyle from "./ethereum-activity.css?url";
 import poolStyle from "./activity.css?url";
 import receiptStyle from "./explorer.css?url";
@@ -58,6 +59,7 @@ const groups = {
   agent: ["Agent", agentStyle],
   compute: ["Inference", computeStyle],
   gate: ["Action gate", gateStyle],
+  solana2: ["Solana²", solana2Style],
   interchain: ["Interchain", interchainStyle],
   proofs: ["Proofs", proofsStyle],
   receipt: ["Check a receipt", noticeStyle],
@@ -78,6 +80,7 @@ const sections: Record<Section, Tab[]> = {
   desk: [], agent: [],
   wallet: [
     { hash: "#wallet", label: solanaName(), hidden: !sol },
+    { hash: "#solana2", label: "Solana²" },
     { hash: "#activity", label: "Solana activity", hidden: !sol },
     { hash: "#activity/ethereum", label: "Ethereum activity", hidden: !eth },
     { hash: "#lab/exchange", label: "Experiments" },
@@ -152,6 +155,7 @@ function place(path: string): Place {
       return id === "native" ? at("compute", "inference", "#buy/native")
         : id === "ethereum" ? at("compute", "inference", "#buy/ethereum", true) : at("compute", "inference", "#buy");
     case "gate": return at("gate", "inference", "#gate");
+    case "solana2": return at("solana2", "wallet", "#solana2");
     case "interchain": return at("interchain", "interchain", "#interchain");
     case "proofs": return at("proofs", "proofs", "#proofs");
     case "verify": return id === "finality" ? at("finality", "interchain", "#verify/finality") : at("receipt", "proofs", "#verify");
@@ -201,7 +205,7 @@ function current() {
   // An address with no hash opens the task its query names, or the Desk.
   const path = hash ? canonical(hash) : canonical(query.get("task") || "desk");
   if (hash && path !== hash) history.replaceState(null, "", "#" + path);
-  if (/^(desk|wallet|receive|send|exit|swap|recover|faucet|names|grants|agent|buy|gate|interchain|proofs|verify|network|activity|explorer|image|ethereum|lab|protocol)(\/|$)/.test(path))
+  if (/^(desk|wallet|receive|send|exit|swap|recover|faucet|names|grants|agent|buy|gate|solana2|interchain|proofs|verify|network|activity|explorer|image|ethereum|lab|protocol)(\/|$)/.test(path))
     return path;
   return "desk";
 }
@@ -341,6 +345,11 @@ async function route() {
       case "gate": {
         const { mountGate } = await import("./pages/gate");
         if (token === generation) release = mountGate(root);
+        break;
+      }
+      case "solana2": {
+        const { mountSolana2 } = await import("./pages/solana2");
+        if (token === generation) release = mountSolana2(root);
         break;
       }
       case "interchain": {

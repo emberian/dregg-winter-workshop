@@ -3,6 +3,7 @@
 // the wallet is locked.
 import { Core } from "./core.ts";
 import { Decisions, type FromWindow, METHODS, Rate, type Sender, type Windows, isOwnPage } from "./gate.ts";
+import { fetched, prover } from "./prover.ts";
 import { LOCK_MINUTES, type PageRequest, type Store, Wallet } from "./wallet.ts";
 import { CHANNEL, type Reply, encode } from "./wire.ts";
 
@@ -27,8 +28,8 @@ const store: Store = {
   async set(key, value) { await guarded; await chrome.storage.local.set({ [key]: value }); },
 };
 const LOCK = "lock";
-const wallet = (async () => new Wallet(await Core.load(await (await fetch(chrome.runtime.getURL("wallet.wasm"))).arrayBuffer()), store,
-  (kind, details, attempt) => decisions.ask(kind, details, attempt), () => { void chrome.alarms.create(LOCK, { delayInMinutes: LOCK_MINUTES }); }))();
+const wallet = (async () => new Wallet(await Core.load(await fetched(chrome.runtime.getURL("wallet.wasm"))), store,
+  (kind, details, attempt, work) => decisions.ask(kind, details, attempt, work), prover(() => fetched(chrome.runtime.getURL("prover.wasm"))), () => { void chrome.alarms.create(LOCK, { delayInMinutes: LOCK_MINUTES }); }))();
 async function lock() { (await wallet).lock(); decisions.dismiss(); await chrome.alarms.clear(LOCK); }
 chrome.alarms.onAlarm.addListener(a => { if (a.name === LOCK) void lock(); });
 

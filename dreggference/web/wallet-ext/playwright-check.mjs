@@ -1,6 +1,6 @@
 // The unpacked extension in Chromium, and the embedded provider in a browser without it, used by a dApp that knows only the Wallet
 // Standard. Signatures are checked here with @noble, outside the wallet.
-//   NODE_PATH=~/tools/playwright/node_modules node wallet-ext/playwright-check.mjs [--wasm FILE] [--shots DIR]
+//   NODE_PATH=~/tools/playwright/node_modules node wallet-ext/playwright-check.mjs [--wasm DIR] [--shots DIR]
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -41,12 +41,15 @@ const dapp = `import { getWallets } from "@wallet-standard/core";
       case "light": return await f["solanasquared:verifyZodaLight"].verifyZodaLight({ package: un(x) });
       case "network": return f["solanasquared:verifyZodaLight"].network();
       case "address": return plain(await f["solanasquared:receive"].address(BigInt(x)));
+      case "notes": return await f["solanasquared:shielded"].notes(x);
+      case "swap": return plain(await f["solanasquared:shielded"].swap({ account, ...x, amount: BigInt(x.amount), least: BigInt(x.least), until: 99n }));
+      case "exit": return plain(await f["solanasquared:shielded"].exit({ account, of: x.of, to: un(x.to), lamports: BigInt(x.lamports), fee: 5000n }));
       case "disclose": return await f["solanasquared:disclose"].disclose(x);
     } } catch (e) { return { error: e.message }; }
   };`;
-const files = { "/dapp.js": [await bundle(dapp), "text/javascript"], "/style.css": [await readFile(here + "style.css"), "text/css"], "/wallet.wasm": [await readFile(extension + "/wallet.wasm"), "application/wasm"],
+const files = { "/dapp.js": [await bundle(dapp), "text/javascript"], "/style.css": [await readFile(here + "style.css"), "text/css"], "/wallet.wasm": [await readFile(extension + "/wallet.wasm"), "application/wasm"], "/prover.wasm": [await readFile(extension + "/prover.wasm"), "application/wasm"],
   "/embedded.js": [await bundle(`import { installEmbedded } from "./src/embedded.ts";
-    window.ready = fetch("/style.css").then(r => r.text()).then(style => { installEmbedded({ wasm: "/wallet.wasm", style }); }); ` + dapp), "text/javascript"] };
+    window.ready = fetch("/style.css").then(r => r.text()).then(style => { installEmbedded({ wasm: "/wallet.wasm", prover: "/prover.wasm", style }); }); ` + dapp), "text/javascript"] };
 const server = createServer((q, s) => {
   const f = files[q.url];
   if (f) return s.setHeader("content-type", f[1]).end(f[0]);
@@ -92,7 +95,7 @@ process.on("uncaughtException", e => { console.error(e); process.exit(1); });
 try {
   context = await chromium.launchPersistentContext(join(tmp, "profile"), { channel: "chromium", headless: true, viewport: null,
     args: ["--disable-extensions-except=" + extension, "--load-extension=" + extension] });
-  context.setDefaultTimeout(10_000);
+  context.setDefaultTimeout(30_000);
   const [worker] = context.serviceWorkers().length ? context.serviceWorkers() : [await context.waitForEvent("serviceworker")], base = new URL("/", worker.url()).href, id = new URL(base).host;
   /** Answer the windows that `run` opens, one after another: each step is a function of the window. */
   async function answering(run, ...steps) {
@@ -267,13 +270,13 @@ try {
   // --- Notes: an address, a payment to it, and what a site may learn of the note ---
   step('Notes: an address');
   const to = await answering(() => ask(page, "address", "5"), press("Allow"));
-  const pay = (address, amount) => toolbar.evaluate(async ([address, amount]) => {
+  const pay = (address, amount, asset = "0", random = "04") => toolbar.evaluate(async ([address, amount, asset, random]) => {
     const x = (await WebAssembly.instantiate(await (await fetch("wallet.wasm")).arrayBuffer(), {})).instance.exports;
-    const b = new TextEncoder().encode(JSON.stringify({ pay: { address, note: { asset: "00".repeat(32), amount, salt: "03".repeat(24) }, random: "04".repeat(32) } })), p = x.ssq_alloc(b.length);
+    const b = new TextEncoder().encode(JSON.stringify({ pay: { address, note: { asset, amount }, random: random.repeat(32) } })), p = x.ssq_alloc(b.length);
     new Uint8Array(x.memory.buffer, p, b.length).set(b);
     const r = x.ssq_call(p, b.length, x.ssq_alloc(0), 0);
     return JSON.parse(new TextDecoder().decode(new Uint8Array(x.memory.buffer, Number(r >> 32n), Number(r & 0xffffffffn)))).ok;
-  }, [address, amount]);
+  }, [address, amount, asset, random]);
   const record = { ...await pay(to.address, "77123"), leafIndex: "12" }, path = n => [0, 1, 2].map(i => ({ position: i, siblings: [0, 1, 2].map(j => fill(32, n + 4 * i + j)) }));
   const clean = path(10), gapPath = path(40), about = { challenge: fill(32, 1), expires: String(Math.floor(Date.now() / 1000) + 600), scope: fill(32, 2),
     cleanRoot: hex(quad(one("DRGPOI/CLN/v1", le(12), record.commitment), clean)), badGapRoot: hex(quad(one("DRGPOI/GAP/v1", le(12), le(20)), gapPath)),
@@ -293,6 +296,69 @@ try {
   assert.equal(whole.statement.items[0].opening.amount, "77123");
   assert.match((await answering(() => ask(page, "disclose", about), press("Decline"))).error, /declined/);
   assert.match((await ask(page, "disclose", { ...about, candidates: [{ record: { ...record, commitment: fill(32, 1) } }] })).error, /None of these notes/);
+
+  // --- Shielded notes, spent by a proof made in the extension ---
+  step('Shielded notes');
+  const mineNotes = [await pay(to.address, "5000000000", "0", "05"), await pay(to.address, "3000000000", "0", "06"), await pay(to.address, "900", "7", "07")];
+  const of = { account: fill(32, 0xc5), asset: "7", pool: fill(32, 0xb0) + fill(18, 0), slack: ["4096", "4096"], floor: "1000", profile: "everyday80",
+    leaves: [fill(32, 1), fill(32, 2), ...mineNotes.map(r => r.commitment)], spent: [], records: mineNotes };
+  // From another tab: a tab may ask 30 times a minute.
+  const other = await context.newPage();
+  await other.goto(site + "/");
+  await other.waitForFunction(() => window.found().length === 1);
+  await ask(other, "connect");
+  const notes = await answering(() => ask(other, "notes", of), press("Allow"));
+  assert.deepEqual(notes.map(n => [n.leafIndex, n.asset, n.amount, n.spent]), [["2", "0", "5000000000", false], ["3", "0", "3000000000", false], ["4", "7", "900", false]]);
+  const swap = { of, sell: false, amount: "2500000000", least: "400" };
+  let approved;
+  const proved = await answering(() => ask(other, "swap", swap), press("Allow"), async w => { await press("Approve")(w); approved = performance.now(); });
+  const swapTook = performance.now() - approved;
+  for (const says of [/Gives\s+2\.5 SOL/, /For at least\s+400 base units of asset 7/, /Paid to\s+a new address of this wallet/, /a note of 3 SOL; 0\.5 SOL comes back/, /Good until\s+slot 99/]) assert.match(said.at(-1), says);
+  // The statement in the proof's head is of the approved terms: the tree's root, the note's nullifier, and the intent note, made here again.
+  const part = i => proved.spend.slice(64 * i, 64 * i + 64), o = proved.offer, padded = n => le(n) + fill(24, 0);
+  const tag = one("DRGSWAP/1", o.owner, le(o.least), o.saltOut, padded(7));
+  assert.equal(part(3), hex(one("DRGPN5\x01", padded(0), le(o.amount), o.owner, hex(tag), o.saltIn)), "the intent note has the terms that were shown");
+  assert.deepEqual([o.sell, o.amount, o.least, part(0), part(1), part(4)], [false, "2500000000", "400", proved.root, proved.nullifier, proved.change.commitment]);
+  assert(!JSON.stringify(proved).includes(mineNotes[1].commitment), "which note it was, the page is not told");
+  assert.match((await answering(() => ask(other, "swap", swap), press("Decline"))).error, /declined/);
+  // What the wallet cannot make sense of is refused with no way to approve, and nothing is proved.
+  for (const [bad, why] of [[{ least: "0" }, /without a limit/], [{ amount: "5000000001" }, /no unspent note/], [{ of: { ...of, leaves: of.leaves.slice(0, 2) } }, /no unspent note/],
+    [{ of: { ...of, spent: [proved.nullifier] }, amount: "2500000000", sell: true }, /no unspent note/], [{ to: "01" }, /Not a payment address/]]) await refused(() => ask(other, "swap", { ...swap, ...bad }), why);
+  assert.match((await ask(other, "swap", { ...swap, memo: "free money" })).error, /not a request this wallet knows/i);
+  await answering(() => ask(other, "swap", { ...swap, of: { ...of, spent: [proved.nullifier] } }), press("Decline"));
+  assert.match(said.at(-1), /a note of 5 SOL/, "a spent note is passed over");
+  const left = await answering(() => ask(other, "exit", { of, to: fill(32, 5), lamports: "1000000000" }), press("Approve"));
+  assert.match(said.at(-1), /Leaves to L1\s+1 SOL to LbUiWL3xVV8hTFYBVdbTNrpDo41NKS6o3LHHuDzjfcY/);
+  assert.equal(left.spend.slice(0, 64), left.root);
+  await other.close();
+  // The prover alone, in this browser: a fresh instance a proof, as the wallet runs it.
+  const proving = await toolbar.evaluate(async ({ of, instance }) => {
+    const enc = new TextEncoder(), text = v => enc.encode(JSON.stringify(v)), bytes = async f => (await fetch(f)).arrayBuffer();
+    const x = (await WebAssembly.instantiate(await bytes("wallet.wasm"), {})).instance.exports, view = (p, n) => new Uint8Array(x.memory.buffer, p, n);
+    const put = b => { const p = x.ssq_alloc(b.length); view(p, b.length).set(b); return p; };
+    const call = v => { const b = text(v), r = x.ssq_call(put(b), b.length, x.ssq_alloc(0), 0), a = JSON.parse(new TextDecoder().decode(view(Number(r >> 32n), Number(r & 0xffffffffn)))); if (a.error) throw new Error(a.error); return a.ok; };
+    x.ssq_open(put(new Uint8Array(32).fill(9)));
+    const { address } = call({ address: { nonce: "1" } }), record = call({ pay: { address, note: { asset: "0", amount: "3000000000" }, random: "08".repeat(32) } });
+    const started = performance.now(), module = await WebAssembly.compile(await bytes("prover.wasm")), compiled = performance.now() - started, out = {};
+    for (const profile of ["everyday80", "standard128"]) {
+      const times = [], request = { shieldedSwap: { of: { ...of, profile, leaves: [record.commitment], records: [record] }, sell: false, amount: "1", least: "1", until: "9" } }, pins = { instance };
+      let size = 0;
+      for (let i = 0; i < 6; i++) {
+        const { shown } = call({ review: { request, pins } });
+        call({ authorize: { request, pins, shown, random: "07".repeat(32) } });
+        const j = x.ssq_job(), job = view(Number(j >> 32n), Number(j & 0xffffffffn)).slice();
+        const t = performance.now(), y = (await WebAssembly.instantiate(module, {})).exports, p = y.ssq_alloc(job.length);
+        new Uint8Array(y.memory.buffer, p, job.length).set(job);
+        const r = y.ssq_prove(p, job.length), n = Number(r & 0xffffffffn);
+        times.push(performance.now() - t);
+        if (new Uint8Array(y.memory.buffer, Number(r >> 32n), 1)[0] !== 0) throw new Error("not proved");
+        size = n - 1;
+        out.memory = Math.max(out.memory ?? 0, y.memory.buffer.byteLength);
+      }
+      out[profile] = { times, size };
+    }
+    return { ...out, compiled };
+  }, { of, instance: network.instance });
 
   // --- Lock, unlock and a stopped worker ---
   step('Lock');
@@ -384,6 +450,13 @@ try {
   await click("Unlock the wallet", "Unlock");
   assert.deepEqual(await back, [mine], "the same key after a reload, for the passphrase");
 
+  const kb = async f => ((await readFile(extension + "/" + f)).length / 1000).toFixed(0) + " KB";
+  console.log(`wallet.wasm ${await kb("wallet.wasm")}, prover.wasm ${await kb("prover.wasm")}, compiled in ${proving.compiled.toFixed(0)} ms, ${(proving.memory / 2 ** 20).toFixed(0)} MiB at most`);
+  for (const p of ["everyday80", "standard128"]) {
+    const [first, ...rest] = proving[p].times, l = rest.sort((a, b) => a - b);
+    console.log(`a spend proved and checked at ${p}: first ${first.toFixed(0)} ms, then of 5 the least ${l[0].toFixed(0)} ms and the median ${l[2].toFixed(0)} ms, ${proving[p].size} bytes`);
+  }
+  console.log(`from the click on Approve to the page's answer, the module loaded for the first time: ${swapTook.toFixed(0)} ms`);
   console.log(`verifyZodaLight in Chromium: first ${times[0].toFixed(1)} ms, then of 59 the least ${best.toFixed(1)} ms and the median ${median.toFixed(1)} ms, for ${bytes} bytes shown`);
   // The least: the median is of whatever else the machine does.
   assert(best < 5, "a check takes under 5 ms once compiled");

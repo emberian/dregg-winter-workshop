@@ -38,10 +38,10 @@ const site = (origin: string) => el("p", "site", origin);
 const MAY: Record<Method, string> = {
   connect: "see your public keys and the pinned network", signMessage: "ask you to sign texts", signTransaction: "ask you to sign Solana transactions",
   signPqLeg: "ask you to approve updates of SolanaSquared accounts", requestDisclosure: "ask you to show something about your shielded notes",
-  receive: "ask for payment addresses of this wallet",
+  receive: "ask for payment addresses of this wallet", spendNotes: "ask you to spend shielded notes", viewNotes: "see which shielded notes are yours, and their amounts",
 };
 
-function intent(root: HTMLElement, d: { origin: string; review: Review; network: string | null }, line: Line) {
+function intent(root: HTMLElement, d: { origin: string; review: Review; network: string | null; proves?: boolean }, line: Line) {
   const { review } = d;
   if (review.refused !== null) {
     root.replaceChildren(el("h1", "refused", "UNKNOWN PAYLOAD — BLIND SIGNING REFUSED"), site(d.origin),
@@ -50,8 +50,11 @@ function intent(root: HTMLElement, d: { origin: string; review: Review; network:
     return;
   }
   root.replaceChildren(el("h1", "", review.title), site(d.origin), el("p", "quiet", d.network === null ? "No SolanaSquared network is pinned." : "Pinned network: " + d.network),
-    effects(review), el("p", "quiet", "Digest of what is signed"), el("code", "digest", review.shown),
-    el("div", "row", button("Decline", "", () => line.decide(null)), button("Approve", "primary", () => line.decide(review.shown))));
+    effects(review), el("p", "quiet", "Digest of what you approve"), el("code", "digest", review.shown),
+    el("div", "row", button("Decline", "", () => line.decide(null)), button("Approve", "primary", () => {
+      if (d.proves) root.replaceChildren(el("h1", "", "Proving on this device"), site(d.origin), el("p", "", "Your keys stay in the wallet. This closes when the proof is made."), document.createElement("progress"));
+      return line.decide(review.shown);
+    })));
 }
 
 function permission(root: HTMLElement, d: { origin: string; method: Method }, line: Line) {

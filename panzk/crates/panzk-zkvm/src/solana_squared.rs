@@ -60,6 +60,8 @@ pub mod self_upgrade;
 pub mod simulator;
 pub mod private_l3;
 pub mod shielded_amm;
+pub mod shielded_note;
+pub mod shielded_spend;
 pub mod step;
 mod tape;
 pub mod tree;

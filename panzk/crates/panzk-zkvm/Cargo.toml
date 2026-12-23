@@ -31,6 +31,12 @@ required-features = ["full"]
 name = "solana_squared"
 required-features = ["devnet"]
 
+# A step ledger with a shielded account and a public pool on this machine, for the Solana² page of the web desk.
+[[bin]]
+name = "solana-squared-desk"
+path = "src/bin/solana_squared_desk.rs"
+required-features = ["full"]
+
 [dependencies]
 dsig-field = { workspace = true, features = ["std"] }
 dsig-binfield = { workspace = true }
@@ -63,6 +69,8 @@ sha2 = { workspace = true, optional = true }
 curve25519-dalek = { version = "4.1", optional = true }
 # The ledger's tree, the committee's and accounts' signatures (`solana_squared`).
 blake3 = { workspace = true, optional = true }
+# Notes' keys and spends' witnesses are wiped (`solana_squared::shielded_note`).
+zeroize = { workspace = true, optional = true }
 ed25519-dalek = { version = "2.2", optional = true }
 # The committee's schedule of ML-KEM-768 keys and its votes (`solana_squared::blind_seq`).
 pqtr-sched = { git = "https://github.com/emberian/pqtr", rev = "756c413fcb9c4c6eb1c6316c92536dfdeed498f9", optional = true }
@@ -135,6 +143,7 @@ full = [
     "dep:sha2",
     "dep:curve25519-dalek",
     "dep:blake3",
+    "dep:zeroize",
     "dep:ed25519-dalek",
     "dep:pqtr-sched",
     "dep:pqtr-core",

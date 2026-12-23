@@ -5,7 +5,7 @@ import type { IdentifierArray, StandardConnectFeature, StandardDisconnectFeature
   Wallet, WalletAccount } from "@wallet-standard/core";
 import type { SolanaSignMessageFeature, SolanaSignTransactionFeature } from "@solana/wallet-standard-features";
 import type { Account } from "./core.ts";
-import { CHAINS, type DisclosureRequest, type PageRequest, type Recovered } from "./wallet.ts";
+import { CHAINS, type DisclosureRequest, type Holding, type PageRequest, type Recovered, type ShieldedAccount } from "./wallet.ts";
 import { unhex } from "./wire.ts";
 
 export const WALLET_NAME = "Solana² Cipherclerk";
@@ -16,9 +16,9 @@ export type Transport = {
 };
 
 export const SignPqLeg = "solanasquared:signPqLeg", VerifyZodaLight = "solanasquared:verifyZodaLight", Disclose = "solanasquared:disclose",
-  Receive = "solanasquared:receive";
+  Receive = "solanasquared:receive", Shielded = "solanasquared:shielded";
 /** One of `wallet-wasm/src/intent.rs` `Request` but for texts and transactions, as `{ leg: { … } }`: every field that the digest is of, with bytes as `Uint8Array` or hex, 64-bit integers as `bigint` or decimal strings. */
-export type Intent = { [K in "leg" | "handover" | "gate" | "guarded" | "order" | "shieldedSwap" | "escape"]?: Record<string, unknown> };
+export type Intent = { [K in "leg" | "handover" | "gate" | "guarded" | "order" | "escape"]?: Record<string, unknown> };
 export type PqSignature = { scheme: "ml-dsa-65" | "ed25519"; signedDigest: Uint8Array; signature: Uint8Array; publicKey: Uint8Array; device?: Uint8Array };
 export type PinnedNetwork = { name: string; rpc: string; sequencer: string; vault: string };
 export type CheckedHeader = { instance: string; epoch: string; seq: string; prevState: string; postState: string; zoda: string; inbox: string;
@@ -41,9 +41,28 @@ export type ZodaLightFeature = { readonly [VerifyZodaLight]: {
 } };
 export type DiscloseFeature = { readonly [Disclose]: { readonly version: "1.0.0"; readonly disclose: (about: DisclosureRequest) => Promise<{ statement: unknown; publicKey: string; signature: string }> } };
 export type ReceiveFeature = { readonly [Receive]: { readonly version: "1.0.0"; readonly address: (nonce: bigint) => Promise<{ address: Uint8Array; ownerRoot: Uint8Array }> } };
+/** A payment as a ledger publishes it. */
+export type NoteRecord = { commitment: string; leafIndex: string; ciphertext: string; body: string; paid: string | null };
+/** A spend of a note of the wallet, proved on this device (`wallet-wasm/src/spend.rs` `Public`). */
+export type ProvedSpend = {
+  /** The root, two nullifiers, three commitments and the proof (`shielded_spend::Spend::from_bytes`). */
+  spend: Uint8Array;
+  /** For whoever clears a swap. */
+  offer: { sell: boolean; amount: string; least: string; owner: string; saltIn: string; saltOut: string } | null;
+  until: string | null; payout: NoteRecord | null; change: NoteRecord | null; nullifier: string; root: string;
+};
+export type ShieldedFeature = { readonly [Shielded]: {
+  readonly version: "1.0.0";
+  /** The wallet's own notes among an account's payments. */
+  readonly notes: (of: ShieldedAccount) => Promise<readonly Holding[]>;
+  /** Offer `amount` for at least `least` until the slot `until`. The wallet picks the note, asks the user, and proves the spend. */
+  readonly swap: (input: { account: WalletAccount; of: ShieldedAccount; sell: boolean; amount: bigint; least: bigint; until: bigint; to?: Uint8Array }) => Promise<ProvedSpend>;
+  /** Take `lamports` out to the address `to` on L1. */
+  readonly exit: (input: { account: WalletAccount; of: ShieldedAccount; to: Uint8Array; lamports: bigint; fee: bigint }) => Promise<ProvedSpend>;
+} };
 export type SolanaSquaredWallet = Wallet & {
   readonly features: StandardConnectFeature & StandardDisconnectFeature & StandardEventsFeature & SolanaSignMessageFeature
-    & SolanaSignTransactionFeature & PqLegFeature & ZodaLightFeature & DiscloseFeature & ReceiveFeature;
+    & SolanaSignTransactionFeature & PqLegFeature & ZodaLightFeature & DiscloseFeature & ReceiveFeature & ShieldedFeature;
 };
 
 const ICON = "data:image/svg+xml;base64," + btoa('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#17231f"/><path d="M8 11h13l3-3H11zM8 17h13l3-3H11zM8 23h13l3-3H11z" fill="#e2b45c"/></svg>') as `data:image/svg+xml;base64,${string}`;
@@ -77,6 +96,10 @@ export function createWallet(transport: Transport): SolanaSquaredWallet {
     }
     return out;
   }
+  const spent = async (account: WalletAccount, request: Record<string, unknown>) => {
+    const r = await transport.request({ method: "sign", account: own(account).address, request }) as Omit<ProvedSpend, "spend"> & { spend: string };
+    return { ...r, spend: unhex(r.spend) };
+  };
   return Object.freeze({
     version: "1.0.0" as const, name: WALLET_NAME, icon: ICON, chains: CHAINS as IdentifierArray,
     get accounts() { return accounts; },
@@ -109,6 +132,10 @@ export function createWallet(transport: Transport): SolanaSquaredWallet {
         const r = await transport.request({ method: "receive", nonce: String(nonce) }) as { address: string; ownerRoot: string };
         return { address: unhex(r.address), ownerRoot: unhex(r.ownerRoot) };
       } },
+      [Shielded]: { version: "1.0.0" as const,
+        notes: async of => await transport.request({ method: "notes", of }) as Holding[],
+        swap: ({ account, ...swap }) => spent(account, { shieldedSwap: swap }),
+        exit: ({ account, ...exit }) => spent(account, { shieldedExit: exit }) },
     } satisfies SolanaSquaredWallet["features"]),
   });
 }

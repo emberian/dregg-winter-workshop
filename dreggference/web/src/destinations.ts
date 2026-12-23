@@ -18,6 +18,7 @@ export const destinations:Destination[]=[
   entry("Grants","grants")("grants","Grant bench","Mint a grant, narrow it, hand it on and present it; refusals name the clause.","authmesh capability delegation attenuate budget expiry bushel"),
   entry("Agent","agent")("agent","Operatorless agent","Send mail to a shared agent and watch it think, pay from its vault and refuse steps outside its rules.","CommonsMind poa treasury wakeup epoch grant"),
   entry("Interchain","interchain")("interchain","Interchain journeys","Follow a payment on one chain becoming an effect on the other, and check the evidence here.","cross-chain Solana Ethereum bridge solver escrow"),
+  wallet("solana2","Solana²","Swap shielded notes against a public pool with a proof your browser makes, and check a batch as a light client.","SolanaSquared cipherclerk shielded swap stealth ZODA light client"),
   verify("proofs","Proof gallery","Every proof artifact: verify it here, or read its recorded measurement.","recursion zkVM WETH9 SPL bank hash lattice JoinSplit"),
   ...labTools.map(t=>page("lab/"+t.path,t.label,t.description,t.group+" "+t.path+(t.path==="exchange"?" private swap bilateral RFQ":""))),
   image("image/inference","Bonsai · Layer selector","Follow a token through 24 layers and 96 projections.","compute neural network"),

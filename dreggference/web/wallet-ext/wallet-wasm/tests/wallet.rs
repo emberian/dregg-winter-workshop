@@ -11,7 +11,9 @@ use serde_json::{Value, json};
 use solana2_wallet::engine::operator::{Certificate, Step};
 use solana2_wallet::json::hex;
 use solana2_wallet::light::{Package, verify};
-use solana2_wallet::{call, lock, open};
+use solana2_wallet::engine::shielded_note::{CIRCUITS, Job, Offer, note_asset, scope, swap_binding};
+use solana2_wallet::engine::step::short;
+use solana2_wallet::{call, lock, open, take_job};
 
 fn ask(v: Value) -> Result<Value, String> {
     call(v.to_string().as_bytes(), &[]).map(|v| serde_json::from_str(&v.to_string()).unwrap())
@@ -304,7 +306,7 @@ fn a_header_is_taken_with_its_committee_and_its_data() {
 fn payments_are_found_by_their_payee_alone() {
     me();
     let a = ask1("address", json!({ "nonce": "5" })).unwrap();
-    let note = json!({ "asset": hex(&[0; 32]), "amount": "77", "salt": hex(&[3; 24]) });
+    let note = json!({ "asset": "0", "amount": "77" });
     let mut record = ask1("pay", json!({ "address": a["address"], "note": note, "random": hex(&[4; 32]) })).unwrap();
     record["leafIndex"] = json!("12");
     let scan = |r: &Value| ask1("scan", json!({ "records": [r], "scope": hex(&[6; 32]) })).unwrap().as_array().unwrap().clone();
@@ -316,6 +318,133 @@ fn payments_are_found_by_their_payee_alone() {
     assert!(scan(&other).is_empty());
     open(&mut [8; 32]);
     assert!(scan(&record).is_empty());
+}
+
+/// A shielded account with notes of this wallet, of 5, 3 and 2 SOL and 900 of asset 7, among others'.
+fn shielded() -> Value {
+    let to = ask1("address", json!({ "nonce": "1" })).unwrap()["address"].clone();
+    let mut records = Vec::new();
+    for (i, (asset, amount)) in [("0", "5000000000"), ("0", "3000000000"), ("7", "900"), ("0", "2000000000")].into_iter().enumerate() {
+        records.push(ask1("pay", json!({ "address": to, "note": { "asset": asset, "amount": amount }, "random": hex(&[40 + i as u8; 32]) })).unwrap());
+    }
+    let mut leaves: Vec<Value> = (0..6).map(|i| json!(hex(&[i + 1; 32]))).collect();
+    leaves.extend(records.iter().map(|r| r["commitment"].clone()));
+    json!({ "account": hex(&[0xc5; 32]), "asset": "7", "pool": hex(&[&[0xb0; 32][..], &[0; 18]].concat()), "slack": ["4096", "4096"], "floor": "1000",
+        "profile": "everyday80", "leaves": leaves, "spent": [], "records": records })
+}
+
+fn swap(of: &Value) -> Value {
+    json!({ "shieldedSwap": { "of": of, "sell": false, "amount": "2500000000", "least": "400", "until": "99" } })
+}
+
+#[test]
+fn a_shielded_swap_is_shown_and_then_left_for_the_prover() {
+    use dreggference_wire::pool_spend::quad_path_root;
+    me();
+    let of = shielded();
+    let held = ask1("holdings", json!({ "of": of, "pins": pins() })).unwrap();
+    assert_eq!(held.as_array().unwrap().iter().map(|h| (h["leafIndex"].as_str().unwrap(), h["asset"].as_str().unwrap())).collect::<Vec<_>>(), [("6", "0"), ("7", "0"), ("8", "7"), ("9", "0")]);
+    let request = swap(&of);
+    let r = review(&request);
+    assert_eq!(r["refused"], Value::Null, "{r}");
+    let text = text_of(&r);
+    for says in ["Gives: 2.5 SOL", "For at least: 400 base units of asset 7", "a new address of this wallet", "a note of 3 SOL; 0.5 SOL comes back", "slot 99", "Everyday80"] {
+        assert!(text.contains(says), "{says}: {text}");
+    }
+    assert!(take_job().is_none(), "a reading leaves nothing to prove");
+    assert!(sign(&request, &json!(hex(&[1; 50]))).unwrap_err().contains("not the one that was shown") && take_job().is_none());
+
+    let s = sign(&request, &r["shown"]).unwrap();
+    let bytes = take_job().expect("a job");
+    assert!(take_job().is_none(), "it is given once");
+    let job = Job::from_bytes(&bytes).unwrap();
+    let x = &job.spending;
+    // What the prover gets is what was read, by the receiver's own names.
+    let at = scope(&short(&[10; 32]), &short(&[0xc5; 32]));
+    let key = solana2_wallet::engine::shielded_note::ShieldedKey { asset: 7, pool: solana2_wallet::engine::solana_key(&[0xb0; 32]), slack: [4096; 2], floor: 1000 };
+    assert_eq!((x.scope, x.binding, x.out, x.at, job.circuit), (at, swap_binding(&at, &key.digest_of(CIRCUITS.each_ref()), 99), 0, 7, CIRCUITS[0]));
+    assert_eq!((x.owned.note.amount, x.owned.note.asset_id), (3_000_000_000, note_asset(0)));
+    assert_eq!(quad_path_root(&x.owned.note.commitment(), &x.path), x.root);
+    let un = |v: &Value| (0..v.as_str().unwrap().len() / 2).map(|i| u8::from_str_radix(&v.as_str().unwrap()[2 * i..2 * i + 2], 16).unwrap()).collect::<Vec<u8>>();
+    let o = &s["offer"];
+    let offer = Offer {
+        sell: false, amount: 2_500_000_000, least: 400, owner: un(&o["owner"]).try_into().unwrap(), salt_in: un(&o["saltIn"]).try_into().unwrap(), salt_out: un(&o["saltOut"]).try_into().unwrap(),
+    };
+    assert_eq!(x.made[0], offer.note(7));
+    assert_eq!((x.made[1].amount, x.made[2].amount), (500_000_000, 0));
+    // No spend key, salt or amount of the note that is spent goes to the page.
+    let told = s.to_string();
+    for secret in [&x.owned.key[..], &x.owned.guard, &x.owned.note.salt, &x.owned.note.owner_root, &x.owned.note.commitment()] {
+        assert!(!told.contains(&hex(secret)));
+    }
+
+    // When the batch pays 450, the wallet finds the payout and the change by scanning, and the note that was spent is spent.
+    let mut after = of.clone();
+    let paid = offer.payout(7, 450).commitment();
+    let mut payout = s["payout"].clone();
+    payout["commitment"] = json!(hex(&paid));
+    payout["paid"] = json!("450");
+    for (list, more) in [("leaves", vec![json!(hex(&paid)), s["change"]["commitment"].clone()]), ("records", vec![payout, s["change"].clone()]), ("spent", vec![s["nullifier"].clone()])] {
+        after[list].as_array_mut().unwrap().extend(more);
+    }
+    let held = ask1("holdings", json!({ "of": after, "pins": pins() })).unwrap();
+    let held: Vec<_> = held.as_array().unwrap().iter().map(|h| (h["amount"].as_str().unwrap(), h["spent"].as_bool().unwrap())).collect();
+    assert_eq!(held, [("5000000000", false), ("3000000000", true), ("900", false), ("2000000000", false), ("450", false), ("500000000", false)]);
+    // The next one takes another note.
+    assert!(text_of(&review(&swap(&after))).contains("a note of 5 SOL"));
+}
+
+#[test]
+fn a_spend_that_does_not_add_up_is_refused_before_it_is_proved() {
+    me();
+    let of = shielded();
+    for (at, v, why) in [
+        ("/shieldedSwap/least", json!("0"), "without a limit"), ("/shieldedSwap/amount", json!("0"), "an offer of nothing"), ("/shieldedSwap/amount", json!("5000000001"), "no unspent note"),
+        ("/shieldedSwap/of/leaves/7", json!(hex(&[9; 32])), "comes back"), ("/shieldedSwap/of/records", json!([]), "no unspent note"), ("/shieldedSwap/of/asset", json!("0"), "lamports for lamports"),
+        ("/shieldedSwap/to", json!("01"), "Not a payment address"),
+    ] {
+        let mut request = swap(&of);
+        if at.ends_with("/to") { request["shieldedSwap"]["to"] = v } else { *request.pointer_mut(at).unwrap() = v }
+        let r = review(&request);
+        // A note that is not in the tree is passed over: the next one is taken.
+        if why == "comes back" {
+            assert!(text_of(&r).contains("a note of 5 SOL"));
+            continue;
+        }
+        assert!(r["refused"].as_str().unwrap().contains(why), "{r}");
+        assert!(sign(&request, &r["shown"]).is_err() && take_job().is_none());
+    }
+    // Any other term is another statement, which what was shown does not approve.
+    let shown = review(&swap(&of))["shown"].clone();
+    let friend = { open(&mut [8; 32]); let a = ask1("address", json!({ "nonce": "1" })).unwrap()["address"].clone(); me(); a };
+    for (k, v) in [("sell", json!(true)), ("amount", json!("2500000001")), ("least", json!("399")), ("until", json!("100")), ("to", friend)] {
+        let mut request = swap(&of);
+        request["shieldedSwap"][k] = v;
+        if k == "sell" { request["shieldedSwap"]["amount"] = json!("900") }
+        let r = review(&request);
+        assert_eq!(r["refused"], Value::Null, "{k}");
+        assert_eq!(text_of(&r).contains("Paid to somebody else"), k == "to");
+        assert!(sign(&request, &shown).unwrap_err().contains("not the one that was shown") && take_job().is_none(), "{k}");
+    }
+    let mut elsewhere = swap(&of);
+    elsewhere["shieldedSwap"]["of"]["account"] = json!(hex(&[0xc6; 32]));
+    assert!(sign(&elsewhere, &shown).is_err());
+}
+
+#[test]
+fn an_exit_says_what_everybody_sees() {
+    me();
+    let request = json!({ "shieldedExit": { "of": shielded(), "to": hex(&[5; 32]), "lamports": "1000000000", "fee": "5000" } });
+    let r = review(&request);
+    let text = text_of(&r);
+    assert!(text.contains("Leaves to L1: 1 SOL to LbUiWL3xVV8hTFYBVdbTNrpDo41NKS6o3LHHuDzjfcY") && text.contains("a note of 2 SOL; 0.999995 SOL comes back"), "{text}");
+    sign(&request, &r["shown"]).unwrap();
+    let job = Job::from_bytes(&take_job().unwrap()).unwrap();
+    assert_eq!((job.spending.out, job.spending.made[0].amount), (1_000_005_000, 999_995_000));
+    // A lock wipes what was left for the prover.
+    sign(&request, &r["shown"]).unwrap();
+    lock();
+    assert!(take_job().is_none());
 }
 
 #[test]

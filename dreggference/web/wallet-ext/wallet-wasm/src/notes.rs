@@ -1,20 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! `DRGPOOL5` notes: payment addresses that nobody can link (`dsig_realcrypto::mlkem_diversified`), the payments to them, and the
-//! nullifiers they are spent under.
-//!
-//! A payment is a record: a note's commitment, a ciphertext to an address of the payee, and [`BODY`] bytes of the note's asset,
-//! amount and salt under a pad of the ciphertext's key. The note's owner is the address's owner root. A record counts only where
-//! its note has the commitment, so a wrong key or changed bytes find nothing.
+//! nullifiers they are spent under. A payment is the engine's `NoteRecord`: a record counts only where its note has the commitment, so
+//! a wrong key or changed bytes find nothing.
 
-use dreggference_wire::pool5::{DrgPool5Note, pool5_nullifier, pool5_pk_prf};
-use dsig_field::keccak::shake256_parts;
-use dsig_realcrypto::mlkem_diversified::{ADDRESS_BYTES, Address, CT_BYTES, Wallet, encapsulate};
+use dreggference_wire::pool5::{pool5_nullifier, pool5_pk_prf};
+use dsig_field::keccak::digest50_framed as digest50;
+use dsig_realcrypto::mlkem_diversified::{ADDRESS_BYTES, Address, CT_BYTES, Wallet};
 use zeroize::Zeroizing;
 
+use crate::engine::shielded_note::{NoteRecord, Owned, pay_to};
 use crate::json::{Bytes, Hex, Num};
-
-/// Asset, amount, salt.
-pub const BODY: usize = 32 + 8 + 24;
 
 pub struct NoteKeys {
     spend: Zeroizing<[u8; 32]>,
@@ -28,17 +23,18 @@ record! {
         pub commitment: Hex<32>,
         pub leaf_index: Num,
         pub ciphertext: Bytes,
-        pub body: Hex<BODY>,
+        pub body: Hex<40>,
+        /// Of a swap's payout, what the public rate paid it.
+        pub paid: Option<Num>,
     }
 }
 
 record! {
-    /// What is paid.
+    /// What is paid: an asset by its id in the ledger, lamports being `0`.
     #[derive(Clone, Debug)]
     pub struct Payment {
-        pub asset: Hex<32>,
+        pub asset: Num,
         pub amount: Num,
-        pub salt: Hex<24>,
     }
 }
 
@@ -65,10 +61,14 @@ record! {
     }
 }
 
-fn masked(key: &[u8; 32], body: &[u8; BODY]) -> [u8; BODY] {
-    let mut pad = [0; BODY];
-    shake256_parts(&[b"solana2-wallet/note-body/v1", key], &mut pad);
-    std::array::from_fn(|i| pad[i] ^ body[i])
+impl From<NoteRecord> for Record {
+    fn from(r: NoteRecord) -> Self {
+        Record { commitment: Hex(r.cm), leaf_index: Num(0), ciphertext: Bytes(r.kem.to_vec()), body: Hex(r.body), paid: None }
+    }
+}
+
+pub fn address(b: &[u8]) -> Result<Address, String> {
+    <[u8; ADDRESS_BYTES]>::try_from(b).map(Address).map_err(|_| "Not a payment address.".into())
 }
 
 impl NoteKeys {
@@ -76,45 +76,50 @@ impl NoteKeys {
         NoteKeys { spend: Zeroizing::new(*spend), view: Wallet::from_seed(view, &pool5_pk_prf(spend)) }
     }
 
+    pub fn at(&self, nonce: u64) -> Address {
+        self.view.address(&self.view.index(&nonce.to_le_bytes()))
+    }
+
     pub fn address(&self, nonce: u64) -> Receiving {
-        let a = self.view.address(&self.view.index(&nonce.to_le_bytes()));
+        let a = self.at(nonce);
         Receiving { owner_root: Hex(a.owner_root()), address: Bytes(a.0.to_vec()) }
     }
 
-    fn open(&self, r: &Record, scope: &[u8; 32]) -> Option<Found> {
-        let (index, key) = self.view.decapsulate(<&[u8; CT_BYTES]>::try_from(&r.ciphertext.0[..]).ok()?)?;
-        let body = masked(&key, &r.body.0);
-        let payment = Payment {
-            asset: Hex(body[..32].try_into().expect("32 bytes")),
-            amount: Num(u64::from_le_bytes(body[32..40].try_into().expect("8 bytes"))),
-            salt: Hex(body[40..].try_into().expect("24 bytes")),
-        };
-        let owner_root = self.view.address(&index).owner_root();
-        if DrgPool5Note::standard(payment.asset.0, payment.amount.0, owner_root, payment.salt.0).commitment() != r.commitment.0 {
-            return None;
-        }
-        Some(Found {
-            commitment: r.commitment,
-            leaf_index: r.leaf_index,
-            owner_root: Hex(owner_root),
-            guardian_root: Hex(self.view.guardian_root(&index)),
-            nullifier: Hex(pool5_nullifier(&self.spend, &r.commitment.0, r.leaf_index.0, scope)),
-            asset: payment.asset,
-            amount: payment.amount,
-            salt: payment.salt,
-        })
+    /// 32 bytes only this wallet can make, for the use `of` in the spend `spend`.
+    pub fn secret(&self, of: &[u8], spend: &[&[u8]]) -> [u8; 32] {
+        let parts = [&[&self.spend[..], of], spend].concat();
+        digest50(b"solana2-wallet/spend-secret/v1", &parts)[..32].try_into().expect("32 bytes")
+    }
+
+    /// The note of `r` with what spends it, when it is this wallet's.
+    pub fn own(&self, r: &Record) -> Option<Owned> {
+        let kem = <&[u8; CT_BYTES]>::try_from(&r.ciphertext.0[..]).ok()?;
+        NoteRecord { kem: Box::new(*kem), body: r.body.0, cm: r.commitment.0 }.open(&self.view, &self.spend, r.paid.map(|n| n.0))
+    }
+
+    pub fn nullifier(&self, commitment: &[u8; 32], at: u64, scope: &[u8; 32]) -> [u8; 32] {
+        pool5_nullifier(&self.spend, commitment, at, scope)
     }
 
     pub fn scan(&self, records: &[Record], scope: &[u8; 32]) -> Vec<Found> {
-        records.iter().filter_map(|r| self.open(r, scope)).collect()
+        let found = |r: &Record| {
+            let Owned { note, guard, .. } = self.own(r)?;
+            Some(Found {
+                commitment: r.commitment,
+                leaf_index: r.leaf_index,
+                owner_root: Hex(note.owner_root),
+                guardian_root: Hex(guard),
+                nullifier: Hex(self.nullifier(&r.commitment.0, r.leaf_index.0, scope)),
+                asset: Hex(note.asset_id),
+                amount: Num(note.amount),
+                salt: Hex(note.salt),
+            })
+        };
+        records.iter().filter_map(found).collect()
     }
 }
 
-/// A record that pays `p` to `address`. The leaf's index is the tree's to give.
-pub fn pay(address: &[u8], p: &Payment, random: &[u8; 32]) -> Result<Record, String> {
-    let address = Address(<[u8; ADDRESS_BYTES]>::try_from(address).map_err(|_| "Not a payment address.")?);
-    let (key, ct) = encapsulate(&address, random).map_err(|_| "Not a payment address.")?;
-    let body: [u8; BODY] = [&p.asset.0[..], &p.amount.0.to_le_bytes(), &p.salt.0].concat().try_into().expect("64 bytes");
-    let note = DrgPool5Note::standard(p.asset.0, p.amount.0, address.owner_root(), p.salt.0);
-    Ok(Record { commitment: Hex(note.commitment()), leaf_index: Num(0), ciphertext: Bytes(ct.to_vec()), body: Hex(masked(&key, &body)) })
+/// A record that pays `p` to `to`. The leaf's index is the tree's to give.
+pub fn pay(to: &[u8], p: &Payment, random: &[u8; 32]) -> Result<Record, String> {
+    pay_to(&address(to)?, p.asset.0, p.amount.0, random).map(|x| x.1.into()).map_err(|_| "Not a payment address.".into())
 }

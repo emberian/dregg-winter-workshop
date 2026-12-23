@@ -54,6 +54,23 @@ test("a window that was not shown its question answers nothing, and one that clo
   assert.equal(await asked, undefined);
 });
 
+test("a window stays in sight after a yes until the work it allowed ends, and not after a no", async () => {
+  const { decisions, opened, closed } = setup();
+  let end;
+  for (const [n, answer] of [[1, "yes"], [2, null]]) {
+    const work = new Promise(r => { end = r; }), asked = decisions.ask("intent", {}, undefined, work);
+    await settle();
+    const request = requestOf(opened[n - 1]), own = windowOf(opened[n - 1], n), { token } = await decisions.claim(request, own);
+    assert(decisions.decide({ request, token, answer }, own));
+    assert.equal(await asked, answer);
+    assert.equal(closed.includes(100 + n), answer === null);
+    assert.equal(decisions.decide({ request, token, answer: "again" }, own), false, "it has nothing more to say");
+    end();
+    await settle();
+    assert(closed.includes(100 + n));
+  }
+});
+
 test("one window's token does not answer another's question", async () => {
   const { decisions, opened } = setup(), first = decisions.ask("intent", 1), second = decisions.ask("intent", 2);
   await settle();

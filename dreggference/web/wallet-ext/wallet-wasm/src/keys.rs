@@ -80,17 +80,18 @@ impl Keys {
         Ok(sig)
     }
 
-    /// Sign what `request` asks, if it reads as it did when the user was shown `shown`.
+    /// Sign what `request` asks, if it reads as it did when the user was shown `shown`. For a spend, leave its job for the prover
+    /// ([`crate::take_job`]) and answer what the page gets beside the proof.
     pub fn authorize(&self, request: &Request, pins: &Pins, shown: &[u8; 50], random: &[u8; 32]) -> Result<Value, String> {
         let account = self.account();
-        let read = review(request, pins, &account);
+        let read = review(request, pins, &account, &self.notes);
         if let Some(why) = read.refused {
             return Err(format!("Blind signing refused: {why}"));
         }
         if read.shown.0 != *shown {
             return Err("The request is not the one that was shown.".into());
         }
-        match signs(request, pins, &account)? {
+        match signs(request, pins, &account, &self.notes)? {
             Signs::Transaction { mut wire, at, message } => {
                 wire[at..at + 64].copy_from_slice(&self.ed.sign(&message).to_bytes());
                 Ok(answer([("signedTransaction", Bytes(wire).write())]))
@@ -109,6 +110,11 @@ impl Keys {
                 ("signedDigest", Bytes(bytes).write()),
                 ("publicKey", account.public_key.write()),
             ])),
+            Signs::Spend(plan) => {
+                let (job, public) = plan.job(self.notes.secret(b"proof", &[random, shown]));
+                crate::leave_job(job.to_bytes().ok_or("The ledger's proofs have parameters this wallet does not know.")?);
+                Ok(public.write())
+            }
         }
     }
 

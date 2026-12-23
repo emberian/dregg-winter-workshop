@@ -74,7 +74,7 @@ object they are about (`sections`, `experiments` and `recorded` in
 
 | Section | Tabs and routes |
 |---|---|
-| Wallet | Solana Devnet (`#wallet`, with `#receive`, `#send`, `#exit`, `#swap`, `#faucet`, `#recover`) · Ethereum Sepolia (`#sepolia`) · Solana activity (`#activity`, `#activity/<signature>`) · Ethereum activity (`#activity/ethereum/<hash>`) · Experiments (`#lab/exchange`, `#lab/vault`, `#lab/requests`, `#lab/bounty`) · Recorded payments (`#protocol/payments`, `#protocol/swap`) · Deployment (`#network`) |
+| Wallet | Solana Devnet (`#wallet`, with `#receive`, `#send`, `#exit`, `#swap`, `#faucet`, `#recover`) · Solana² (`#solana2`) · Ethereum Sepolia (`#sepolia`) · Solana activity (`#activity`, `#activity/<signature>`) · Ethereum activity (`#activity/ethereum/<hash>`) · Experiments (`#lab/exchange`, `#lab/vault`, `#lab/requests`, `#lab/bounty`) · Recorded payments (`#protocol/payments`, `#protocol/swap`) · Deployment (`#network`) |
 | Names | Directory (`#names`) · Sealed messages (`#lab/ble`) |
 | Grants | Grant bench (`#grants`) · Recorded delegation (`#protocol/authority`) · Blind frames (`#lab/lair`) |
 | Agent | The operatorless agent (`#agent`) |
@@ -671,7 +671,13 @@ still serves a site and forwards to the upstreams its description names. Run
 ours can call `installEmbedded()` from `wallet-ext/src/embedded.ts` instead, which gives way to the extension
 when it is there. Both sign for Devnet and local networks only, with Ed25519 and ML-DSA-65, and refuse
 whatever they cannot read to the user. `solanasquared:verifyZodaLight` checks a batch header from the
-committee the user pinned, in the wallet's own WebAssembly.
+committee the user pinned, in the wallet's own WebAssembly. `solanasquared:shielded` spends shielded notes with
+a proof the wallet makes on the device.
+
+`/#solana2` uses it: the page checks a batch, finds the wallet's notes and swaps one against a public pool. It
+talks to `solana-squared-desk` (a binary of `panzk-zkvm`), a ledger on your machine at `http://127.0.0.1:8752`,
+or at `VITE_SOLANA2_LEDGER`. `npm run build:wallet` builds the two modules it loads, and
+`scripts/check-solana2.mjs` runs the page in Chromium with and without the extension.
 
 ## Protocol explorer
 

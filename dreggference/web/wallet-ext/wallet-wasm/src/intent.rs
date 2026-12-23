@@ -6,10 +6,8 @@
 //! field that would be signed and cannot be opened refuses the request, whatever the page says about it.
 
 use dreggference_qwen_verify::claim::Ruling;
-use dreggference_wire::pool5::DrgPool5Note;
-use dsig_field::keccak::{digest50_framed as digest50, turboshake256};
+use dsig_field::keccak::digest50_framed as digest50;
 use dsig_solana_wire::wind_out;
-
 
 use crate::engine::pq_wallet::Keyset;
 use crate::engine::qwen_gate::{Action, Config, Gate, GateKey, Move, Place, Posted, Screens, signer};
@@ -18,7 +16,9 @@ use crate::engine::{Digest, solana_key, tx_digest};
 use crate::guardian;
 use crate::json::{Bytes, Hex, Int, Json, Num, Value, hex};
 use crate::keys::Account;
+use crate::notes::NoteKeys;
 use crate::solana::{Message, account, base58, plain, sol, split};
+use crate::spend::{self, Plan};
 
 type H32 = Hex<32>;
 type H50 = Hex<50>;
@@ -54,7 +54,7 @@ record! {
     }
 }
 
-fn effect(level: Level, label: &str, text: impl Into<String>) -> Effect {
+pub fn effect(level: Level, label: &str, text: impl Into<String>) -> Effect {
     Effect { level, label: label.into(), text: text.into() }
 }
 
@@ -113,6 +113,8 @@ pub enum Signs {
     Transaction { wire: Vec<u8>, at: usize, message: Vec<u8> },
     Message(Vec<u8>),
     Digest { bytes: Vec<u8>, scheme: Scheme },
+    /// A spend of a shielded note: a proof authorizes it, not a signature.
+    Spend(Box<Plan>),
 }
 
 impl Signs {
@@ -120,6 +122,7 @@ impl Signs {
         match self {
             Signs::Transaction { message: b, .. } | Signs::Message(b) => digest50(b"solana2-wallet.shown/v1", &[b]),
             Signs::Digest { bytes, .. } => <Digest>::try_from(&bytes[..]).unwrap_or_else(|_| digest50(b"solana2-wallet.shown/v1", &[bytes])),
+            Signs::Spend(p) => p.shown(),
         }
     }
 }
@@ -139,7 +142,7 @@ record! {
     }
 }
 
-fn pinned<T: Copy>(x: Option<T>, what: &str) -> Result<T, String> {
+pub fn pinned<T: Copy>(x: Option<T>, what: &str) -> Result<T, String> {
     x.ok_or_else(|| format!("no {what} is pinned in the wallet's settings"))
 }
 
@@ -357,21 +360,6 @@ record! {
     }
 }
 
-record! {
-    /// An offer of shielded notes to whoever clears a batch of them.
-    #[derive(Clone, Copy, Debug)]
-    pub struct Offer {
-        asset: Num,
-        sell: bool,
-        amount: Num,
-        least: Num,
-        /// Who the payout note is of.
-        owner: H32,
-        salt_in: Hex<24>,
-        salt_out: Hex<24>,
-    }
-}
-
 choice! {
     #[derive(Clone, Debug)]
     pub enum Request {
@@ -382,7 +370,8 @@ choice! {
         Gate(Box<GateLeg>),
         Guarded(Box<GuardedLeg>),
         Order(Order),
-        ShieldedSwap(Offer),
+        ShieldedSwap(Box<spend::Swap>),
+        ShieldedExit(Box<spend::Exit>),
         /// Where an account's lamports go if its vault is wound out.
         Escape { key: H32, to: H32 },
     }
@@ -397,7 +386,7 @@ struct Read {
 }
 
 /// What an asset's id is called.
-fn of_asset(asset: u64, n: u64) -> String {
+pub fn of_asset(asset: u64, n: u64) -> String {
     if asset == 0 { sol(n) } else { format!("{n} base units of asset {asset}") }
 }
 
@@ -773,38 +762,11 @@ fn read_order(o: &Order, pins: &Pins, me: &Account) -> Result<Read, String> {
     Ok(Read { title: "Swap with a public pool".into(), effects, signs: Signs::Digest { bytes: digest.into(), scheme: Scheme::Ed25519 } })
 }
 
-impl Offer {
-    /// The intent note (`shielded_amm::Offer::note`), whose tag has the terms. Whoever clears it can pay nobody else and no less.
-    pub fn note(&self) -> DrgPool5Note {
-        let id = |a: u64| {
-            let mut x = [0; 32];
-            x[..8].copy_from_slice(&a.to_le_bytes());
-            x
-        };
-        let (give, want) = if self.sell { (id(self.asset.0), id(0)) } else { (id(0), id(self.asset.0)) };
-        let terms = [&b"DRGSWAP/1"[..], &self.owner.0, &self.least.0.to_le_bytes(), &self.salt_out.0, &want].concat();
-        let mut app_tag = [0; 32];
-        turboshake256(&terms, 0x1f, &mut app_tag);
-        DrgPool5Note { asset_id: give, amount: self.amount.0, owner_root: self.owner.0, app_tag, salt: self.salt_in.0 }
-    }
-
-    fn effects(&self) -> Vec<Effect> {
-        let (give, want) = if self.sell { (self.asset.0, 0) } else { (0, self.asset.0) };
-        let mut effects = vec![
-            effect(Level::Pay, "Gives", format!("{}, of a shielded note", of_asset(give, self.amount.0))),
-            effect(Level::Receive, "For at least", format!("{}, as a new shielded note", of_asset(want, self.least.0))),
-            info("Paid to the owner root", hex(&self.owner.0)),
-            info("Intent note", hex(&self.note().commitment())),
-            warn("Who learns the terms", "whoever clears the batch. The ledger does not"),
-        ];
-        if self.least.0 == 0 {
-            effects.push(danger("No limit", "the offer takes any price"));
-        }
-        effects
-    }
+fn of_plan(mut p: Plan) -> Read {
+    Read { title: p.title.into(), effects: std::mem::take(&mut p.effects), signs: Signs::Spend(Box::new(p)) }
 }
 
-fn read(r: &Request, pins: &Pins, me: &Account) -> Result<Read, String> {
+fn read(r: &Request, pins: &Pins, me: &Account, notes: &NoteKeys) -> Result<Read, String> {
     match r {
         Request::Message { message } => {
             if Message::parse(&message.0).is_some() {
@@ -827,8 +789,8 @@ fn read(r: &Request, pins: &Pins, me: &Account) -> Result<Read, String> {
         Request::Gate(g) => read_gate(g, pins, me),
         Request::Guarded(g) => read_guarded(g, pins, me),
         Request::Order(o) => read_order(o, pins, me),
-        // The owner's spend proof is what authorizes an offer, and this module makes none.
-        Request::ShieldedSwap(_) => Err("a shielded swap is authorized by a spend proof, which this wallet does not make yet".into()),
+        Request::ShieldedSwap(s) => s.plan(pins, me, notes).map(of_plan),
+        Request::ShieldedExit(x) => x.plan(pins, me, notes).map(of_plan),
         Request::Escape { key, to } => {
             let vault = pinned(pins.vault, "vault")?;
             let digest = wide(&wind_out::consent(&vault.0, &short(&key.0), &to.0));
@@ -844,12 +806,12 @@ fn read(r: &Request, pins: &Pins, me: &Account) -> Result<Read, String> {
 }
 
 /// What `r` does. A request the wallet cannot read is refused, and has no digest.
-pub fn review(r: &Request, pins: &Pins, me: &Account) -> Review {
-    match read(r, pins, me) {
+pub fn review(r: &Request, pins: &Pins, me: &Account, notes: &NoteKeys) -> Review {
+    match read(r, pins, me, notes) {
         Ok(x) => Review { title: x.title, shown: Hex(x.signs.shown()), effects: x.effects, refused: None },
         Err(why) => Review {
             title: "UNKNOWN PAYLOAD: BLIND SIGNING REFUSED".into(),
-            effects: if let Request::ShieldedSwap(o) = r { o.effects() } else { Vec::new() },
+            effects: Vec::new(),
             shown: Hex([0; 50]),
             refused: Some(why),
         },
@@ -857,7 +819,7 @@ pub fn review(r: &Request, pins: &Pins, me: &Account) -> Review {
 }
 
 /// What approving `r` signs.
-pub fn signs(r: &Request, pins: &Pins, me: &Account) -> Result<Signs, String> {
-    read(r, pins, me).map(|x| x.signs)
+pub fn signs(r: &Request, pins: &Pins, me: &Account, notes: &NoteKeys) -> Result<Signs, String> {
+    read(r, pins, me, notes).map(|x| x.signs)
 }
 

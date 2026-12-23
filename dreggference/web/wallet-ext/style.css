@@ -2,6 +2,7 @@
 main { box-sizing: border-box; width: 420px; max-width: 100%; margin: 0 auto; padding: 18px; font: 14px/1.45 system-ui, sans-serif; color: #e8e6dd; background: #17231f; }
 html:has(> body > main) { background: #17231f; }
 dialog { padding: 0; border: 1px solid #4b5f56; border-radius: 10px; background: #17231f; max-height: 92vh; }
+progress { width: 100%; accent-color: #e2b45c; }
 dialog::backdrop { background: rgb(0 0 0 / .6); }
 main * { box-sizing: border-box; }
 h1 { margin: 0 0 6px; font-size: 18px; color: #e2b45c; }
