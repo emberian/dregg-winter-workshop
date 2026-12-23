@@ -27,6 +27,9 @@ def step (i : Insn) (s : St) : St :=
   | .ldx .b8 d r o => s.set d (get64 s.mem.byte (s.reg r + off o))
   | .ldx .b2 d r o => s.set d (get16 s.mem.byte (s.reg r + off o))
   | .stx .b8 d r o => { s with mem := { s.mem with byte := put64 s.mem.byte (s.reg d + off o) (s.reg r) } }
+  | .ldx .b1 d r o => s.set d (s.mem.byte (s.reg r + off o)).toUInt64
+  | .ldx .b4 d r o => s.set d (get32 s.mem.byte (s.reg r + off o))
+  | .stx .b4 d r o => { s with mem := { s.mem with byte := put32 s.mem.byte (s.reg d + off o) (s.reg r) } }
   | _ => s
 
 /-- What it needs. -/
@@ -38,6 +41,9 @@ def safe (i : Insn) (s : St) : Prop :=
   | .ldx .b8 _ r o => s.mem.reads (s.reg r + off o) 8
   | .ldx .b2 _ r o => s.mem.reads (s.reg r + off o) 2
   | .stx .b8 d _ o => s.mem.writes (s.reg d + off o) 8
+  | .ldx .b1 _ r o => s.mem.reads (s.reg r + off o) 1
+  | .ldx .b4 _ r o => s.mem.reads (s.reg r + off o) 4
+  | .stx .b4 d _ o => s.mem.writes (s.reg d + off o) 4
   | _ => False
 
 theorem Op.ofSafe {i : Insn} {s : St} (h : safe i s) : Op i s (step i s) := by
@@ -61,10 +67,12 @@ theorem Op.ofSafe {i : Insn} {s : St} (h : safe i s) : Op i s (step i s) := by
     cases w with
     | b8 => exact .ld64 _ _ _ _ h
     | b2 => exact .ld16 _ _ _ _ h
-    | _ => exact h.elim
+    | b1 => exact .ld8 _ _ _ _ h
+    | b4 => exact .ld32 _ _ _ _ h
   | stx w d r o =>
     cases w with
     | b8 => exact .st64 _ _ _ _ h
+    | b4 => exact .st32 _ _ _ _ h
     | _ => exact h.elim
   | _ => exact h.elim
 
@@ -113,6 +121,10 @@ theorem ld64_next : step (ld64 d r o) s = s.set d (get64 s.mem.byte (s.reg r + o
 theorem ld16_next : step (ld16 d r o) s = s.set d (get16 s.mem.byte (s.reg r + off o)) := (rfl)
 theorem st64_next : step (st64 d o r) s =
     { s with mem := { s.mem with byte := put64 s.mem.byte (s.reg d + off o) (s.reg r) } } := (rfl)
+theorem ldx1_next : step (.ldx .b1 d r o) s = s.set d (s.mem.byte (s.reg r + off o)).toUInt64 := (rfl)
+theorem ldx4_next : step (.ldx .b4 d r o) s = s.set d (get32 s.mem.byte (s.reg r + off o)) := (rfl)
+theorem stx4_next : step (.stx .b4 d r o) s =
+    { s with mem := { s.mem with byte := put32 s.mem.byte (s.reg d + off o) (s.reg r) } } := (rfl)
 
 theorem mov_safe : safe (mov d r) s = True := eq_true (rfl)
 theorem movi_safe : safe (movi d i) s = True := eq_true (rfl)
@@ -126,6 +138,9 @@ theorem const_safe : safe (const d v) s = True := (rfl)
 theorem ld64_safe : safe (ld64 d r o) s = s.mem.reads (s.reg r + off o) 8 := (rfl)
 theorem ld16_safe : safe (ld16 d r o) s = s.mem.reads (s.reg r + off o) 2 := (rfl)
 theorem st64_safe : safe (st64 d o r) s = s.mem.writes (s.reg d + off o) 8 := (rfl)
+theorem ldx1_safe : safe (.ldx .b1 d r o) s = s.mem.reads (s.reg r + off o) 1 := (rfl)
+theorem ldx4_safe : safe (.ldx .b4 d r o) s = s.mem.reads (s.reg r + off o) 4 := (rfl)
+theorem stx4_safe : safe (.stx .b4 d r o) s = s.mem.writes (s.reg d + off o) 4 := (rfl)
 
 theorem set_byte_reg (b : UInt64 → UInt8) : ({ s with mem := { s.mem with byte := b } } : St).reg = s.reg := (rfl)
 theorem set_byte_byte (b : UInt64 → UInt8) : ({ s with mem := { s.mem with byte := b } } : St).mem.byte = b := (rfl)
@@ -190,8 +205,8 @@ macro "asm" "[" ls:Lean.Parser.Tactic.simpLemma,* "]" loc:(Lean.Parser.Tactic.lo
   `(tactic| simp only [run_nil, run_cons, Safe_nil, Safe_cons, List.cons_append,
     List.nil_append, List.append_nil, List.isEmpty_cons, List.isEmpty_nil, Bool.false_eq_true,
     mov_next, movi_next, add_next, addi_next, xor_next, and_next, lsh_next, rsh_next, const_next, ld64_next, ld16_next,
-    st64_next, mov_safe, movi_safe, add_safe, addi_safe, xor_safe, and_safe, lsh_safe, rsh_safe, const_safe, ld64_safe,
-    ld16_safe, st64_safe, set_byte_reg, set_byte_byte, set_byte_reads, set_byte_writes, set_reads, set_writes,
+    st64_next, ldx1_next, ldx4_next, stx4_next, mov_safe, movi_safe, add_safe, addi_safe, xor_safe, and_safe, lsh_safe, rsh_safe, const_safe, ld64_safe,
+    ld16_safe, st64_safe, ldx1_safe, ldx4_safe, stx4_safe, set_byte_reg, set_byte_byte, set_byte_reads, set_byte_writes, set_reads, set_writes,
     set_byte, set_mem, set_reg, mk_reads, mk_writes, r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, fp, regEq,
     ite_true, ite_false, reduceIte, true_and, and_true, offLit, sextLit,
     Int16.reduceAdd, Int16.reduceMul, Int16.reduceOfNat, Int32.reduceOfNat,

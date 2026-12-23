@@ -248,6 +248,33 @@ theorem Op.run {prog : VerifiedProgram} {fs : List Code} (P : Is prog fs) {i : I
       rfl
     · show memOf g' = _
       rw [m', R.mem]
+  | ld8 d r of _ h =>
+    simp only [Insn.regsOk, Bool.and_eq_true, decide_eq_true_eq] at hr
+    refine ⟨wrote vm d _ 1, Steps.one ?_, ((R.set d _ hr.1).of_eq rfl rfl), rfl, c3, rfl⟩
+    simp only [stepInsn, c0, c1, c2, ite_false, GuestMem.loadWithCfg, P.gaps, Bool.not_false, ite_true]
+    rw [show VmState.getReg { vm with cu := vm.cu - 1 } r = s.reg r from R.reg r hr.2,
+      load_eqW R.flat .b1 (by rw [R.mem]; exact h), R.mem]
+    rfl
+  | ld32 d r of _ h =>
+    simp only [Insn.regsOk, Bool.and_eq_true, decide_eq_true_eq] at hr
+    refine ⟨wrote vm d _ 1, Steps.one ?_, ((R.set d _ hr.1).of_eq rfl rfl), rfl, c3, rfl⟩
+    simp only [stepInsn, c0, c1, c2, ite_false, GuestMem.loadWithCfg, P.gaps, Bool.not_false, ite_true]
+    rw [show VmState.getReg { vm with cu := vm.cu - 1 } r = s.reg r from R.reg r hr.2,
+      load_eqW R.flat .b4 (by rw [R.mem]; exact h), R.mem]
+    rfl
+  | st32 d r of _ h =>
+    simp only [Insn.regsOk, Bool.and_eq_true, decide_eq_true_eq] at hr
+    obtain ⟨g', e, F', m'⟩ := store_eqW R.flat .b4 (.inr rfl) (a := s.reg d + off of) (v := s.reg r)
+      (by rw [R.mem]; exact h)
+    refine ⟨{ vm with cu := vm.cu - 1, mem := g', pc := vm.pc + 1 }, Steps.one ?_, ⟨R.size, R.reg, F', ?_⟩, rfl, c3, rfl⟩
+    · simp only [stepInsn, c0, c1, c2, ite_false, GuestMem.storeWithCfg, P.gaps, Bool.not_false, ite_true]
+      rw [show VmState.getReg { vm with cu := vm.cu - 1 } d = s.reg d from R.reg d hr.1,
+        show VmState.getReg { vm with cu := vm.cu - 1 } r = s.reg r from R.reg r hr.2]
+      simp only [off] at e
+      rw [e]
+      rfl
+    · show memOf g' = _
+      rw [m', R.mem, putW_b4]
 
 theorem Ops.run {prog : VerifiedProgram} {fs : List Code} (P : Is prog fs) {is : List Insn} {s t : St} (o : Ops is s t)
     (sys : SyscallHandler := defaultSyscallHandler) :
@@ -647,6 +674,6 @@ theorem assemble_is {fs : List Code} {ro : ByteArray} {out : Assembled} (h : ass
 
 end
 
-#assert_std_axioms Exec.run Exec.run_free Exec.halts Exec.halts_free get64_put64 get16_limb
+#assert_std_axioms Exec.run Exec.run_free Exec.halts Exec.halts_free get64_put64 get32_put32 get16_limb store_eqW load_eqW
 
 end SolanaLift.Asm

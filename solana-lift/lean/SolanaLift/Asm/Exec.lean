@@ -40,6 +40,13 @@ def get64 (b : UInt64 → UInt8) (a : UInt64) : UInt64 :=
   (b (a + 4)).toUInt64 <<< 32 ||| (b (a + 5)).toUInt64 <<< 40 ||| (b (a + 6)).toUInt64 <<< 48 |||
   (b (a + 7)).toUInt64 <<< 56
 
+def get32 (b : UInt64 → UInt8) (a : UInt64) : UInt64 :=
+  (b a).toUInt64 ||| (b (a + 1)).toUInt64 <<< 8 ||| (b (a + 2)).toUInt64 <<< 16 ||| (b (a + 3)).toUInt64 <<< 24
+
+/-- The bytes with the low half of `v` at `a`. -/
+def put32 (b : UInt64 → UInt8) (a v : UInt64) : UInt64 → UInt8 := fun x =>
+  if x - a < 4 then (v >>> (8 * (x - a))).toUInt8 else b x
+
 /-- The bytes with the word `v` at `a`. -/
 def put64 (b : UInt64 → UInt8) (a v : UInt64) : UInt64 → UInt8 := fun x =>
   if x - a < 8 then (v >>> (8 * (x - a))).toUInt8 else b x
@@ -67,6 +74,14 @@ inductive Op : Insn → St → St → Prop where
   | ld16 (d r o s) : s.mem.reads (s.reg r + off o) 2 → Op (.ldx .b2 d r o) s (s.set d (get16 s.mem.byte (s.reg r + off o)))
   | st64 (d r o s) : s.mem.writes (s.reg d + off o) 8 →
       Op (.stx .b8 d r o) s { s with mem := { s.mem with byte := put64 s.mem.byte (s.reg d + off o) (s.reg r) } }
+  /-- A byte, zero-extended. -/
+  | ld8 (d r o s) : s.mem.reads (s.reg r + off o) 1 →
+      Op (.ldx .b1 d r o) s (s.set d (s.mem.byte (s.reg r + off o)).toUInt64)
+  /-- Four bytes, zero-extended. -/
+  | ld32 (d r o s) : s.mem.reads (s.reg r + off o) 4 → Op (.ldx .b4 d r o) s (s.set d (get32 s.mem.byte (s.reg r + off o)))
+  /-- The low half of a register. -/
+  | st32 (d r o s) : s.mem.writes (s.reg d + off o) 4 →
+      Op (.stx .b4 d r o) s { s with mem := { s.mem with byte := put32 s.mem.byte (s.reg d + off o) (s.reg r) } }
 
 inductive Ops : List Insn → St → St → Prop where
   | nil (s) : Ops [] s s
@@ -247,6 +262,61 @@ theorem get16_congr {b b' : UInt64 → UInt8} {a : UInt64} (h : ∀ i, i < 2 →
 
 theorem put64_apart (b : UInt64 → UInt8) {a v x : UInt64} (h : ¬ x - a < 8) : put64 b a v x = b x := by
   simp [put64, h]
+
+theorem put32_apart (b : UInt64 → UInt8) {a v x : UInt64} (h : ¬ x - a < 4) : put32 b a v x = b x := by
+  simp [put32, h]
+
+theorem get32_congr {b b' : UInt64 → UInt8} {a : UInt64} (h : ∀ i, i < 4 → b (a + i) = b' (a + i)) :
+    get32 b a = get32 b' a := by
+  have h0 := h 0 (by decide)
+  rw [UInt64.add_zero] at h0
+  simp only [get32, h0, h 1 (by decide), h 2 (by decide), h 3 (by decide)]
+
+/-- The low half of a word is its four low bytes put together. -/
+theorem half_of_bytes (v : UInt64) : (v.toUInt8.toUInt64 ||| (v >>> 8).toUInt8.toUInt64 <<< 8 |||
+    (v >>> 16).toUInt8.toUInt64 <<< 16 ||| (v >>> 24).toUInt8.toUInt64 <<< 24) = v &&& 0xffffffff := by
+  have z (x : UInt8) (i : Nat) (hi : i < 64) : x.toUInt64.toBitVec.getLsbD i = x.toBitVec.getLsbD i := by
+    rw [UInt8.toBitVec_toUInt64, BitVec.getLsbD_setWidth]; simp [hi]
+  have b (k i : Nat) (hk : k < 64) : ((v >>> UInt64.ofNat k).toUInt8).toBitVec.getLsbD i = (decide (i < 8) && v.toBitVec.getLsbD (k + i)) := by
+    have e : (UInt64.ofNat k).toBitVec.toNat = k := by
+      show (UInt64.ofNat k).toNat = k
+      rw [UInt64.toNat_ofNat']; omega
+    rw [UInt64.toBitVec_toUInt8, BitVec.getLsbD_setWidth, UInt64.toBitVec_shiftRight, BitVec.ushiftRight_eq',
+      BitVec.getLsbD_ushiftRight, BitVec.toNat_umod, e, show (64 : BitVec 64).toNat = 64 from rfl, Nat.mod_eq_of_lt hk]
+  apply bits64
+  intro i hi
+  have b0 : v.toUInt8.toBitVec.getLsbD i = (decide (i < 8) && v.toBitVec.getLsbD i) := by
+    rw [UInt64.toBitVec_toUInt8, BitVec.getLsbD_setWidth]
+  have m : (0xffffffff : UInt64).toBitVec.getLsbD i = decide (i < 32) := by
+    show (BitVec.ofNat 64 (2 ^ 32 - 1)).getLsbD _ = _
+    rw [BitVec.getLsbD_ofNat, Nat.testBit_two_pow_sub_one]
+    simp [hi]
+  simp only [UInt64.toBitVec_or, UInt64.toBitVec_and, BitVec.getLsbD_or, BitVec.getLsbD_and, m, z _ _ hi, b0]
+  rw [show (8:UInt64) = UInt64.ofNat 8 from rfl, show (16:UInt64) = UInt64.ofNat 16 from rfl,
+    show (24:UInt64) = UInt64.ofNat 24 from rfl]
+  simp only [byte_shift_bit _ _ _ (show 8 < 64 by decide), byte_shift_bit _ _ _ (show 16 < 64 by decide),
+    byte_shift_bit _ _ _ (show 24 < 64 by decide), b _ _ (show 8 < 64 by decide), b _ _ (show 16 < 64 by decide),
+    b _ _ (show 24 < 64 by decide), hi, decide_true, Bool.true_and]
+  have k (n : Nat) : (decide (n ≤ i) && (decide (i - n < 8) && v.toBitVec.getLsbD (n + (i - n)))) =
+      (decide (n ≤ i ∧ i < n + 8) && v.toBitVec.getLsbD i) := by
+    by_cases h : n ≤ i
+    · rw [Nat.add_sub_cancel' h]; simp [h, show (i - n < 8) ↔ (i < n + 8) by omega]
+    · simp [h]
+  simp only [k, ← Bool.and_or_distrib_right]
+  have : (decide (i < 8) || decide (8 ≤ i ∧ i < 8 + 8) || decide (16 ≤ i ∧ i < 16 + 8) ||
+      decide (24 ≤ i ∧ i < 24 + 8)) = decide (i < 32) := by
+    by_cases h1 : i < 8 <;> by_cases h2 : i < 16 <;> by_cases h3 : i < 24 <;> by_cases h4 : i < 32 <;>
+      simp [h1, h2, h3, h4] <;> omega
+  rw [this, Bool.and_comm]
+
+/-- A 4-byte store read back is the low half of what was stored. -/
+theorem get32_put32 (b : UInt64 → UInt8) (a v : UInt64) : get32 (put32 b a v) a = v &&& 0xffffffff := by
+  simp only [get32, put32]
+  have h : ∀ i : UInt64, a + i - a = i := fun i => by rw [UInt64.add_comm, UInt64.add_sub_cancel]
+  simp only [h, UInt64.sub_self]
+  simp only [show (0:UInt64) < 4 from by decide, show (1:UInt64) < 4 from by decide, show (2:UInt64) < 4 from by decide,
+    show (3:UInt64) < 4 from by decide, ite_true, UInt64.mul_zero]
+  exact half_of_bytes v
 
 /-- Bit `i` of byte `j` moved to its place in a word, read at bit `i` of byte `k`. -/
 theorem byte_at (x : UInt8) {j k i : Nat} (hj : j < 8) (hk : k < 8) (hi : i < 8) :

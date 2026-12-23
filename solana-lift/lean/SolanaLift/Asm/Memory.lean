@@ -96,6 +96,15 @@ theorem readU16LE_eq (b : ByteArray) (i : Nat) (f : UInt64 → UInt8) (a : UInt6
   generalize b.get! i = x0; generalize b.get! (i + 1) = x1
   exact halves16 x0 x1
 
+theorem readU32LE_eq (b : ByteArray) (i : Nat) (f : UInt64 → UInt8) (a : UInt64)
+    (h : ∀ k : Nat, k < 4 → f (a + UInt64.ofNat k) = b.get! (i + k)) : (readU32LE b i).toUInt64 = get32 f a := by
+  have h0 := h 0 (by decide); have h1 := h 1 (by decide); have h2 := h 2 (by decide); have h3 := h 3 (by decide)
+  simp only [show UInt64.ofNat 0 = 0 from rfl, show UInt64.ofNat 1 = 1 from rfl, show UInt64.ofNat 2 = 2 from rfl,
+    show UInt64.ofNat 3 = 3 from rfl, UInt64.add_zero, Nat.add_zero] at h0 h1 h2 h3
+  simp only [readU32LE, get32, h0, h1, h2, h3]
+  generalize b.get! i = x0; generalize b.get! (i + 1) = x1; generalize b.get! (i + 2) = x2; generalize b.get! (i + 3) = x3
+  exact halves32 x0 x1 x2 x3
+
 /-- Where the first and the last of a few bytes are in the memory, they all are, in one region, at offset `i`. -/
 theorem region_cases {g : GuestMem} (F : Flat g) {a : UInt64} {n : Nat} (hn : 0 < n) (hn' : n ≤ 8)
     (h : ∀ k : Nat, k < n → (memOf g).rd (a + UInt64.ofNat k)) :
@@ -115,16 +124,29 @@ theorem region_cases {g : GuestMem} (F : Flat g) {a : UInt64} {n : Nat} (hn : 0 
   refine ⟨w, ?_⟩
   omega
 
-theorem load_eq {g : GuestMem} (F : Flat g) {a : UInt64} (w : MemWidth) (hw : w = .b8 ∨ w = .b2)
-    (h : (memOf g).reads a w.bytes) :
-    g.load w a = some (if w = .b8 then get64 (memOf g).byte a else get16 (memOf g).byte a) := by
-  have hb : 0 < w.bytes.toNat ∧ w.bytes.toNat ≤ 8 := by rcases hw with rfl | rfl <;> decide
+/-- The word a load of width `w` reads, zero-extended. -/
+def getW (b : UInt64 → UInt8) (a : UInt64) : MemWidth → UInt64
+  | .b1 => (b a).toUInt64
+  | .b2 => get16 b a
+  | .b4 => get32 b a
+  | .b8 => get64 b a
+
+/-- **Loads of every width** in a flat memory read `memOf`'s bytes. -/
+theorem load_eqW {g : GuestMem} (F : Flat g) {a : UInt64} (w : MemWidth) (h : (memOf g).reads a w.bytes) :
+    g.load w a = some (getW (memOf g).byte a w) := by
+  have hb : 0 < w.bytes.toNat ∧ w.bytes.toNat ≤ 8 := by cases w <;> decide
   obtain ⟨wrap, reg⟩ := region_cases F hb.1 hb.2 (a := a) fun k hk => h (UInt64.ofNat k) (by
     rw [UInt64.lt_iff_toNat_lt, UInt64.toNat_ofNat']; omega)
   have := F.roSize; have := F.stackSize; have := F.heapSize; have := F.inputSize
   have region : ∀ (b : ByteArray) (i : Nat), (∀ k, k < w.bytes.toNat → (memOf g).byte (a + UInt64.ofNat k) = b.get! (i + k)) →
-      (w = .b8 → readU64LE b i = get64 (memOf g).byte a) ∧ (w = .b2 → (readU16LE b i).toUInt64 = get16 (memOf g).byte a) :=
-    fun b i e => ⟨fun h => readU64LE_eq b i _ a (by subst h; exact e), fun h => readU16LE_eq b i _ a (by subst h; exact e)⟩
+      (w = .b1 → (b.get! i).toUInt64 = ((memOf g).byte a).toUInt64) ∧
+      (w = .b2 → (readU16LE b i).toUInt64 = get16 (memOf g).byte a) ∧
+      (w = .b4 → (readU32LE b i).toUInt64 = get32 (memOf g).byte a) ∧
+      (w = .b8 → readU64LE b i = get64 (memOf g).byte a) :=
+    fun b i e => ⟨fun h => by subst h; have := e 0 (by decide); simp only [show UInt64.ofNat 0 = 0 from rfl,
+        UInt64.add_zero, Nat.add_zero] at this; rw [this],
+      fun h => readU16LE_eq b i _ a (by subst h; exact e), fun h => readU32LE_eq b i _ a (by subst h; exact e),
+      fun h => readU64LE_eq b i _ a (by subst h; exact e)⟩
   unfold GuestMem.load
   simp only [offsetOf_eq, F.ro, F.stack, F.heap, F.input, UInt64.reduceToNat]
   rcases reg with r | r | r | r
@@ -132,23 +154,29 @@ theorem load_eq {g : GuestMem} (F : Flat g) {a : UInt64} (w : MemWidth) (hw : w 
       simp only [memOf, wrap k hk]
       ifs; exact congrArg _ (by omega)
     ifs
-    rcases hw with rfl | rfl <;> simp [e.1, e.2]
+    cases w <;> simp [getW, e.1, e.2.1, e.2.2.1, e.2.2.2]
   · have e := region g.input.data (a.toNat - 0x400000000) fun k hk => by
       simp only [memOf, wrap k hk]
       ifs; exact congrArg _ (by omega)
     ifs
-    rcases hw with rfl | rfl <;> simp [e.1, e.2]
+    cases w <;> simp [getW, e.1, e.2.1, e.2.2.1, e.2.2.2]
   · have e := region g.heap.data (a.toNat - 0x300000000) fun k hk => by
       simp only [memOf, wrap k hk]
       ifs; exact congrArg _ (by omega)
     ifs
-    rcases hw with rfl | rfl <;> simp [e.1, e.2]
+    cases w <;> simp [getW, e.1, e.2.1, e.2.2.1, e.2.2.2]
   · have e := region g.rodata.data (a.toNat - 0) fun k hk => by
       simp only [memOf, wrap k hk]
       ifs; exact congrArg _ (by omega)
     ifs
     rw [Nat.sub_zero] at e
-    rcases hw with rfl | rfl <;> simp [e.1, e.2]
+    cases w <;> simp [getW, e.1, e.2.1, e.2.2.1, e.2.2.2]
+
+theorem load_eq {g : GuestMem} (F : Flat g) {a : UInt64} (w : MemWidth) (hw : w = .b8 ∨ w = .b2)
+    (h : (memOf g).reads a w.bytes) :
+    g.load w a = some (if w = .b8 then get64 (memOf g).byte a else get16 (memOf g).byte a) := by
+  rw [load_eqW F w h]
+  rcases hw with rfl | rfl <;> rfl
 
 theorem get!_set! (b : ByteArray) (i j : Nat) (v : UInt8) :
     (b.set! i v).get! j = if i = j ∧ j < b.size then v else b.get! j := by
@@ -178,23 +206,55 @@ theorem get!_write (b : ByteArray) (i j : Nat) (v : UInt64) (h : i + 8 ≤ b.siz
   · rw [ite_eq_right hj]
     repeat rw [ite_eq_right (by omega)]
 
-theorem store_eq {g : GuestMem} (F : Flat g) {a v : UInt64} (h : (memOf g).writes a 8) :
-    ∃ g', g.store .b8 a v = some g' ∧ Flat g' ∧
-      memOf g' = { memOf g with byte := put64 (memOf g).byte a v } := by
-  have hrd : ∀ k : Nat, k < 8 → (memOf g).wr (a + UInt64.ofNat k) := fun k hk => h _ (by
-    rw [UInt64.lt_iff_toNat_lt, UInt64.toNat_ofNat', show (8 : UInt64).toNat = 8 from rfl]; omega)
+/-- The bytes a store of width `w` of `v` at `a` leaves. -/
+def putW (b : UInt64 → UInt8) (a v : UInt64) (w : MemWidth) : UInt64 → UInt8 := fun x =>
+  if x - a < w.bytes then (v >>> (8 * (x - a))).toUInt8 else b x
+
+theorem putW_b8 (b : UInt64 → UInt8) (a v : UInt64) : putW b a v .b8 = put64 b a v := rfl
+theorem putW_b4 (b : UInt64 → UInt8) (a v : UInt64) : putW b a v .b4 = put32 b a v := rfl
+
+theorem get!_writeW {w : MemWidth} (hw : w = .b8 ∨ w = .b4) (b : ByteArray) (i j : Nat) (v : UInt64)
+    (h : i + w.bytes.toNat ≤ b.size) :
+    (writeBytesLE b i w v).get! j =
+      if i ≤ j ∧ j < i + w.bytes.toNat then (v >>> (8 * UInt64.ofNat (j - i))).toUInt8 else b.get! j := by
+  rcases hw with rfl | rfl
+  · exact get!_write b i j v h
+  have sz : ∀ (b : ByteArray) k x, (b.set! k x).size = b.size := fun b k x => by
+    rcases b with ⟨d⟩; simp [ByteArray.set!, ByteArray.size]
+  have h4 : MemWidth.b4.bytes.toNat = 4 := rfl
+  rw [h4] at h ⊢
+  simp only [writeBytesLE, get!_set!, sz]
+  by_cases hj : i ≤ j ∧ j < i + 4
+  · obtain ⟨k, hk, rfl⟩ : ∃ k, k < 4 ∧ j = i + k := ⟨j - i, by omega, by omega⟩
+    rw [ite_eq_left hj, Nat.add_sub_cancel_left]
+    have : i + k < b.size := by omega
+    simp only [this, and_true]
+    rcases (by omega : k = 0 ∨ k = 1 ∨ k = 2 ∨ k = 3) with rfl | rfl | rfl | rfl <;>
+    · simp
+      try bv_decide
+  · rw [ite_eq_right hj]
+    repeat rw [ite_eq_right (by omega)]
+
+/-- **Stores of 8 and 4 bytes** in a flat memory write `memOf`'s bytes. -/
+theorem store_eqW {g : GuestMem} (F : Flat g) {a v : UInt64} (w : MemWidth) (hw : w = .b8 ∨ w = .b4)
+    (h : (memOf g).writes a w.bytes) :
+    ∃ g', g.store w a v = some g' ∧ Flat g' ∧
+      memOf g' = { memOf g with byte := putW (memOf g).byte a v w } := by
+  have hn : 4 ≤ w.bytes.toNat ∧ w.bytes.toNat ≤ 8 := by rcases hw with rfl | rfl <;> decide
+  have hrd : ∀ k : Nat, k < w.bytes.toNat → (memOf g).wr (a + UInt64.ofNat k) := fun k hk => h _ (by
+    rw [UInt64.lt_iff_toNat_lt, UInt64.toNat_ofNat']; have := w.bytes.toNat_lt; omega)
   have := F.roSize; have := F.stackSize; have := F.heapSize; have := F.inputSize
-  have reg : (0x200000000 ≤ a.toNat ∧ a.toNat + 8 ≤ 0x200000000 + g.stack.data.size) ∨
-      (0x400000000 ≤ a.toNat ∧ a.toNat + 8 ≤ 0x400000000 + g.input.data.size) ∨
-      (0x300000000 ≤ a.toNat ∧ a.toNat + 8 ≤ 0x300000000 + g.heap.data.size) := by
-    have h0 := hrd 0 (by decide); have h7 := hrd 7 (by decide)
+  have reg : (0x200000000 ≤ a.toNat ∧ a.toNat + w.bytes.toNat ≤ 0x200000000 + g.stack.data.size) ∨
+      (0x400000000 ≤ a.toNat ∧ a.toNat + w.bytes.toNat ≤ 0x400000000 + g.input.data.size) ∨
+      (0x300000000 ≤ a.toNat ∧ a.toNat + w.bytes.toNat ≤ 0x300000000 + g.heap.data.size) := by
+    have h0 := hrd 0 (by omega); have h7 := hrd (w.bytes.toNat - 1) (by omega)
     have := a.toNat_lt
     simp only [memOf, inStack, inInput, inHeap, UInt64.toNat_add, UInt64.toNat_ofNat'] at h0 h7
     omega
-  have sub : ∀ x : UInt64, x - a < 8 ↔ a.toNat ≤ x.toNat ∧ x.toNat < a.toNat + 8 := by
+  have sub : ∀ x : UInt64, x - a < w.bytes ↔ a.toNat ≤ x.toNat ∧ x.toNat < a.toNat + w.bytes.toNat := by
     intro x
     have := x.toNat_lt; have := a.toNat_lt
-    rw [UInt64.lt_iff_toNat_lt, UInt64.toNat_sub, show (8 : UInt64).toNat = 8 from rfl]
+    rw [UInt64.lt_iff_toNat_lt, UInt64.toNat_sub]
     omega
   have sube : ∀ x : UInt64, a.toNat ≤ x.toNat → x - a = UInt64.ofNat (x.toNat - a.toNat) := by
     intro x hx
@@ -202,7 +262,7 @@ theorem store_eq {g : GuestMem} (F : Flat g) {a v : UInt64} (h : (memOf g).write
     have := x.toNat_lt
     rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.mpr hx), UInt64.toNat_ofNat']; omega
   unfold GuestMem.store
-  simp only [offsetOf_eq, F.stack, F.heap, F.input, UInt64.reduceToNat, show (MemWidth.b8.bytes).toNat = 8 from rfl]
+  simp only [offsetOf_eq, F.stack, F.heap, F.input, UInt64.reduceToNat]
   rcases reg with r | r | r
   · rw [ite_eq_left (by omega)]
     simp only [F.stackW, ite_true]
@@ -210,13 +270,13 @@ theorem store_eq {g : GuestMem} (F : Flat g) {a v : UInt64} (h : (memOf g).write
       F.heapSize, F.inputSize, rfl, F.heapW, F.inputW⟩, ?_⟩
     simp only [memOf, inStack, inInput, inHeap, inRo, writeBytesLE_size, Mem.mk.injEq, and_true]
     funext x
-    simp only [put64, sub]
-    by_cases hx : a.toNat ≤ x.toNat ∧ x.toNat < a.toNat + 8
-    · rw [ite_eq_left hx, ite_eq_left (by omega), get!_write _ _ _ _ (by omega), ite_eq_left (by omega), sube x hx.1]
+    simp only [putW, sub]
+    by_cases hx : a.toNat ≤ x.toNat ∧ x.toNat < a.toNat + w.bytes.toNat
+    · rw [ite_eq_left hx, ite_eq_left (by omega), get!_writeW hw _ _ _ _ (by omega), ite_eq_left (by omega), sube x hx.1]
       exact congrArg (fun n => (v >>> (8 * UInt64.ofNat n)).toUInt8) (by omega)
     · rw [ite_eq_right hx]
       by_cases hs : 0x200000000 ≤ x.toNat ∧ x.toNat < 0x200000000 + g.stack.data.size
-      · rw [ite_eq_left hs, ite_eq_left hs, get!_write _ _ _ _ (by omega), ite_eq_right (by omega)]
+      · rw [ite_eq_left hs, ite_eq_left hs, get!_writeW hw _ _ _ _ (by omega), ite_eq_right (by omega)]
       · rw [ite_eq_right hs, ite_eq_right hs]
   · rw [ite_eq_right (by omega), ite_eq_left (by omega)]
     simp only [F.inputW, ite_true]
@@ -224,13 +284,13 @@ theorem store_eq {g : GuestMem} (F : Flat g) {a v : UInt64} (h : (memOf g).write
       F.heapSize, by simpa only [writeBytesLE_size] using F.inputSize, F.stackW, F.heapW, rfl⟩, ?_⟩
     simp only [memOf, inStack, inInput, inHeap, inRo, writeBytesLE_size, Mem.mk.injEq, and_true]
     funext x
-    simp only [put64, sub]
-    by_cases hx : a.toNat ≤ x.toNat ∧ x.toNat < a.toNat + 8
-    · rw [ite_eq_left hx, ite_eq_right (by omega), ite_eq_left (by omega), get!_write _ _ _ _ (by omega), ite_eq_left (by omega), sube x hx.1]
+    simp only [putW, sub]
+    by_cases hx : a.toNat ≤ x.toNat ∧ x.toNat < a.toNat + w.bytes.toNat
+    · rw [ite_eq_left hx, ite_eq_right (by omega), ite_eq_left (by omega), get!_writeW hw _ _ _ _ (by omega), ite_eq_left (by omega), sube x hx.1]
       exact congrArg (fun n => (v >>> (8 * UInt64.ofNat n)).toUInt8) (by omega)
     · rw [ite_eq_right hx]
       by_cases hs : 0x400000000 ≤ x.toNat ∧ x.toNat < 0x400000000 + g.input.data.size
-      · ifs; rw [get!_write _ _ _ _ (by omega), ite_eq_right (by omega)]
+      · ifs; rw [get!_writeW hw _ _ _ _ (by omega), ite_eq_right (by omega)]
       · rw [ite_eq_right hs, ite_eq_right hs]
   · rw [ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_left (by omega)]
     simp only [F.heapW, ite_true]
@@ -238,14 +298,20 @@ theorem store_eq {g : GuestMem} (F : Flat g) {a v : UInt64} (h : (memOf g).write
       by simpa only [writeBytesLE_size] using F.heapSize, F.inputSize, F.stackW, rfl, F.inputW⟩, ?_⟩
     simp only [memOf, inStack, inInput, inHeap, inRo, writeBytesLE_size, Mem.mk.injEq, and_true]
     funext x
-    simp only [put64, sub]
-    by_cases hx : a.toNat ≤ x.toNat ∧ x.toNat < a.toNat + 8
-    · rw [ite_eq_left hx, ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_left (by omega), get!_write _ _ _ _ (by omega),
+    simp only [putW, sub]
+    by_cases hx : a.toNat ≤ x.toNat ∧ x.toNat < a.toNat + w.bytes.toNat
+    · rw [ite_eq_left hx, ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_left (by omega), get!_writeW hw _ _ _ _ (by omega),
         ite_eq_left (by omega), sube x hx.1]
       exact congrArg (fun n => (v >>> (8 * UInt64.ofNat n)).toUInt8) (by omega)
     · rw [ite_eq_right hx]
       by_cases hs : 0x300000000 ≤ x.toNat ∧ x.toNat < 0x300000000 + g.heap.data.size
-      · ifs; rw [get!_write _ _ _ _ (by omega), ite_eq_right (by omega)]
+      · ifs; rw [get!_writeW hw _ _ _ _ (by omega), ite_eq_right (by omega)]
       · rw [ite_eq_right hs, ite_eq_right hs]
+
+
+theorem store_eq {g : GuestMem} (F : Flat g) {a v : UInt64} (h : (memOf g).writes a 8) :
+    ∃ g', g.store .b8 a v = some g' ∧ Flat g' ∧
+      memOf g' = { memOf g with byte := put64 (memOf g).byte a v } :=
+  store_eqW F .b8 (.inl rfl) h
 
 end SolanaLift.Asm
