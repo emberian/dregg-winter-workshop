@@ -4275,7 +4275,6 @@ dependencies = [
  "dsig-agg",
  "dsig-certs",
  "dsig-field",
- "dsig-piop",
  "hex",
  "http-body-util",
  "hyper",

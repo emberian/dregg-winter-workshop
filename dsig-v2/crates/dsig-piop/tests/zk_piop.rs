@@ -228,8 +228,8 @@ fn joint_openings_hide_every_original_cell_in_pinned_descriptors() {
     use dsig_piop::zk::blinded_column_vars;
     let mut rng = XofRng::from_seed([74; 32]);
     let descriptors: &[(&[u8], &str, &str)] = &[
-        (include_bytes!("../../dsig-certs/descriptors/nfa_absence_akia.dsig.cbor"),
-         "4c96e225acbe0b416d53b2f46426a7731a638a13f300c50ad213febe99441c89", "bnd"),
+        (include_bytes!("../../dsig-certs/descriptors/buchi_progress.dsig.cbor"),
+         "d66a3810ca1a1d6aba7538dbe721b4c4e975c7543a1ca0d5929fb7363eff2d8b", "start"),
         (include_bytes!("../../dsig-agg/descriptors/guardrail_turn.dsig.cbor"),
          "2944558460a846d7b442315884a6f4a48f8ffd52fc865756f608ed316e0e8d26", "turn"),
     ];

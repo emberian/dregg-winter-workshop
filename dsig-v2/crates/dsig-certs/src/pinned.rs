@@ -4,12 +4,13 @@
 
 use dsig_piop::PiopDescriptor;
 
+/// `Dsig.Emit.NfaSlab.nfaKth20Circuit`, an `SLBC` circuit: the proof binds its digest.
+pub const NFA_ABSENCE_KTH20: &[u8] = include_bytes!("../descriptors/nfa_absence_kth20.slbc");
+/// `Dsig.Emit.NfaSlab.nfaAkiaCircuit`.
+pub const NFA_ABSENCE_AKIA: &[u8] = include_bytes!("../descriptors/nfa_absence_akia.slbc");
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pinned {
-    /// `compileNfaAbsenceDescriptor (kthFromEndNfa 20) 6`.
-    NfaAbsenceKth20,
-    /// `compileNfaAbsenceDescriptor akiaNfa 7`.
-    NfaAbsenceAkia,
     /// `compileBuchiProgressDescriptor 4 5 6`.
     BuchiProgress,
     /// `compileTropicalDualDescriptor 4 3 10` (`Dsig.Emit.Certs.lpEmittedDescriptors`).
@@ -29,9 +30,7 @@ pub enum Pinned {
 }
 
 impl Pinned {
-    pub const ALL: [Pinned; 10] = [
-        Pinned::NfaAbsenceKth20,
-        Pinned::NfaAbsenceAkia,
+    pub const ALL: [Pinned; 8] = [
         Pinned::BuchiProgress,
         Pinned::TropicalDualE16V8,
         Pinned::FarkasR8V3,
@@ -44,8 +43,6 @@ impl Pinned {
 
     pub fn name(self) -> &'static str {
         match self {
-            Pinned::NfaAbsenceKth20 => "nfa_absence_kth20",
-            Pinned::NfaAbsenceAkia => "nfa_absence_akia",
             Pinned::BuchiProgress => "buchi_progress",
             Pinned::TropicalDualE16V8 => "tropical_dual_e16_v8",
             Pinned::FarkasR8V3 => "farkas_r8_v3",
@@ -60,14 +57,6 @@ impl Pinned {
     /// `(dCBOR bytes, pin)`.
     pub fn artifact(self) -> (&'static [u8], &'static str) {
         match self {
-            Pinned::NfaAbsenceKth20 => (
-                include_bytes!("../descriptors/nfa_absence_kth20.dsig.cbor"),
-                "f8e45a3c4ebdf50bb98e9cc5dcad1b3fc40e303fc75d5556de65f09da9784d45",
-            ),
-            Pinned::NfaAbsenceAkia => (
-                include_bytes!("../descriptors/nfa_absence_akia.dsig.cbor"),
-                "4c96e225acbe0b416d53b2f46426a7731a638a13f300c50ad213febe99441c89",
-            ),
             Pinned::BuchiProgress => (
                 include_bytes!("../descriptors/buchi_progress.dsig.cbor"),
                 "d66a3810ca1a1d6aba7538dbe721b4c4e975c7543a1ca0d5929fb7363eff2d8b",
@@ -103,13 +92,16 @@ impl Pinned {
         }
     }
 
+    pub fn pin(self) -> [u8; 32] {
+        pin(self.artifact().1)
+    }
+
     pub fn load(self) -> PiopDescriptor {
-        let (bytes, pin_hex) = self.artifact();
-        PiopDescriptor::from_canonical_dcbor(bytes, &pin(pin_hex)).expect("pinned descriptor")
+        PiopDescriptor::from_canonical_dcbor(self.artifact().0, &self.pin()).expect("pinned descriptor")
     }
 }
 
-/// A descriptor whose pin the caller supplies (Law `L0`), e.g. one printed by `dsig-emit nfa`.
+/// A descriptor whose pin the caller supplies (Law `L0`), e.g. one printed by `dsig-emit datalog`.
 pub fn load_user(bytes: &[u8], pin: &[u8; 32]) -> Result<PiopDescriptor, dsig_piop::DescriptorError> {
     PiopDescriptor::from_canonical_dcbor(bytes, pin)
 }

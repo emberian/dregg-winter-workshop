@@ -78,6 +78,7 @@ pub mod skip;
 pub mod slab;
 pub mod slab_circuit;
 pub mod streaming_vole;
+pub mod turboshake_block;
 pub mod twist;
 pub mod window;
 pub mod wiring;

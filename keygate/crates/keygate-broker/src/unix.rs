@@ -701,7 +701,7 @@ where
                 .preauthorize_for_transport(namespace, &row, &token, caller)
                 .map(|(max, has_guardrail)| {
                     let guardrail_overhead = if has_guardrail {
-                        crate::guardrail::MAX_RECEIPT_BYTES.div_ceil(3) * 4
+                        crate::guardrail::RECEIPT_BYTES.div_ceil(3) * 4
                     } else {
                         0
                     };

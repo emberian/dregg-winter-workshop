@@ -1,41 +1,14 @@
-//! `nfa_absence`: the Lean checker mirror, its synthesizer, Poseidon2 KAT parity with Lean,
-//! and the pinned bound-commitment HVZK proofs.
+//! `nfa_absence`: the Lean checker mirror, its synthesizer, and the bound-commitment proofs on the
+//! Lean circuits.
 
 use dsig_certs::nfa_absence::*;
-use dsig_field::Fp;
 use dsig_field::rng::{SplitMix64, XofRng};
-use dsig_piop::ZkVerifyError;
+use dsig_slab::slab_circuit::SlabCircuitError;
 
 fn set(n: usize, qs: &[usize]) -> StateSet {
     let mut s = StateSet::empty(n);
     qs.iter().for_each(|&q| s.insert(q));
     s
-}
-
-#[test]
-fn poseidon2_matches_lean_kat() {
-    // `Dsig.Emit.Guardrail.permuteKatInput -> permuteKatOutput`.
-    let mut s: [Fp; 16] = core::array::from_fn(|i| if i < 12 { Fp::new((i + 1) as u64) } else { Fp::ZERO });
-    poseidon2_permute(&mut s);
-    let expected: [u64; 16] = [
-        906882944078304346,
-        485323831055847716,
-        2135443702795363075,
-        887161628451085632,
-        147763403069783424,
-        1572595161151887575,
-        1795090120410770769,
-        1967539513291735578,
-        701490114437589007,
-        19080384607210215,
-        1584169599758297182,
-        309340818310727727,
-        2029106706190622868,
-        640732276316193565,
-        578290219424427366,
-        282751783851681339,
-    ];
-    assert_eq!(s.map(|x| x.value()), expected);
 }
 
 #[test]
@@ -104,6 +77,34 @@ fn synthesizer_is_complete_and_checker_sound_on_random_nfas() {
 }
 
 #[test]
+fn byte_dfa_decides_the_nfa_language() {
+    let mut rng = SplitMix64::new(29);
+    for _ in 0..200 {
+        let a = random_nfa(&mut rng);
+        let sigma = a.alphabet();
+        let d = a.byte_dfa(|b| b as usize % sigma, 1 << 6).expect("at most 2^6 state sets");
+        let len = (rng.next_u64() % 9) as usize;
+        let bytes: Vec<u8> = (0..len).map(|_| rng.next_u64() as u8).collect();
+        let w: Vec<usize> = bytes.iter().map(|&b| b as usize % sigma).collect();
+        assert_eq!(d.accepts(&bytes), brute_accepts(&a, &w));
+    }
+    assert!(kth_from_end_nfa(20).byte_dfa(|b| b as usize % 2, 1 << 10).is_none());
+}
+
+#[test]
+fn contains_akia_reads_bodies_of_any_length() {
+    let mut body = vec![b'a'; 1 << 16];
+    assert!(!contains_akia(&body));
+    for at in [0, 127, 128, 40_000, body.len() - 8] {
+        body[at..at + 8].copy_from_slice(b"AKIAIOSF");
+        assert!(contains_akia(&body), "key at byte {at}");
+        body[at..at + 8].fill(b'a');
+    }
+    assert!(contains_akia(b"AKAKIAIOSFODNN7EXAMPLE"), "a false start does not hide the key");
+    assert!(!contains_akia(b"AKIAIOS"), "three key characters");
+}
+
+#[test]
 fn kth_from_end_blows_up_under_determinization() {
     let a = kth_from_end_nfa(20);
     assert_eq!(a.num_states(), 22);
@@ -120,11 +121,46 @@ fn word_kth(rng: &mut SplitMix64, len: usize, kth_letter: usize) -> Vec<usize> {
 
 fn salt(seed: [u8; 32]) -> WordSalt {
     let mut rng = XofRng::from_seed(seed);
-    core::array::from_fn(|_| rng.fp())
+    core::array::from_fn(|_| rng.next_u64())
+}
+
+/// Lean's compiled check of the circuit refuses the witness of `tr`, whose commitment is the one
+/// it opens, and so does the prover.
+fn refused(c: &NfaAbsenceCircuit, tr: &Trace, s: &WordSalt, what: &str) {
+    let (w, commitment) = c.witness(tr, s);
+    let got = c.circuit().check_witness(&commitment, &w);
+    assert!(matches!(got, Err(SlabCircuitError::Unsatisfied { .. })), "{what}: {got:?}");
+    assert!(c.prove(tr, s, &mut XofRng::from_seed([1; 32])).is_err(), "{what}");
+}
+
+/// Every way to hide that `leak` is in the language: the honest run, an accepting state dropped at
+/// the end, dropped everywhere, and the run restarted before the last letter.
+fn hiding_a_leak_is_refused(c: &NfaAbsenceCircuit, leak: &[usize], s: &WordSalt) {
+    let a = c.nfa();
+    assert!(a.accepts(leak) && c.trace(leak).is_none());
+    let honest = c.run(leak).expect("a word of the alphabet");
+    refused(c, &honest, s, "the reachable sets of a word in the language");
+    let accepting: Vec<usize> = a.accept().iter().collect();
+    let mut last = honest.clone();
+    let mut all = honest.clone();
+    for &q in &accepting {
+        last.sets[c.capacity()].remove(q);
+        all.sets.iter_mut().for_each(|t| t.remove(q));
+    }
+    refused(c, &last, s, "the accepting state missing from the last set");
+    refused(c, &all, s, "the accepting state missing from every set");
+    let mut restart = honest.clone();
+    let k = leak.len() - 1;
+    restart.sets[k] = a.init().clone();
+    restart.sets[k + 1..].fill(a.step_set(a.init(), leak[k]));
+    refused(c, &restart, s, "the run restarted before the last letter");
+    let mut unstarted = honest;
+    unstarted.sets.fill(StateSet::empty(a.num_states()));
+    refused(c, &unstarted, s, "no state at the start");
 }
 
 #[test]
-fn kth20_zk_proof_accepts_absent_word_and_rejects_forgeries() {
+fn kth20_proves_an_absent_word_and_refuses_forgeries() {
     let c = NfaAbsenceCircuit::kth20();
     assert_eq!(c.capacity(), 64);
     let mut rng = SplitMix64::new(5);
@@ -132,64 +168,24 @@ fn kth20_zk_proof_accepts_absent_word_and_rejects_forgeries() {
     let s = salt([11; 32]);
 
     let absent = word_kth(&mut rng, 50, 1);
-    let tr = c.trace(&absent).expect("absent word has a certificate");
-    let (commit, proof) = c.prove(&tr, &s, &mut zk);
+    let (commit, proof) = c.prove(&c.trace(&absent).expect("absent"), &s, &mut zk).expect("a certificate");
     assert_eq!(commit, c.commit_word(&absent, &s));
-    c.verify(&commit, &proof).expect("honest bound proof verifies");
-
-    // Flipping 1 bit of the public commitment MUST FAIL.
-    let mut bad_commit = commit;
-    bad_commit[0] += Fp::ONE;
-    assert!(c.verify(&bad_commit, &proof).is_err(), "flipped commitment must fail");
+    c.verify(&commit, &proof).expect("verifies");
+    for bit in [0, 63, 64, 255] {
+        let mut other = commit;
+        other[bit / 64] ^= 1 << (bit % 64);
+        assert!(c.verify(&other, &proof).is_err(), "commitment bit {bit} changed");
+    }
 
     let present = word_kth(&mut rng, 50, 0);
-    assert!(c.nfa().accepts(&present));
-    assert!(c.trace(&present).is_none());
-
-    // Forge 1: run the honest trace of `present` but erase the accepting state from the final set.
-    let pad = c.nfa().alphabet();
-    let mut forged = forged_trace(&c, &present, pad);
-    forged.nxt[present.len() - 1].remove(21);
-    for i in present.len()..c.capacity() {
-        forged.cur[i].remove(21);
-        forged.nxt[i].remove(21);
-    }
-    let (fc, fp) = c.prove(&forged, &s, &mut zk);
-    assert!(matches!(c.verify(&fc, &fp), Err(ZkVerifyError::Zerocheck { .. })));
-
-    // Forge 2: break the chaining instead.
-    let mut unlinked = forged_trace(&c, &present, pad);
-    for i in present.len()..c.capacity() {
-        unlinked.cur[i].remove(21);
-        unlinked.nxt[i].remove(21);
-    }
-    let (uc, up) = c.prove(&unlinked, &s, &mut zk);
-    assert!(matches!(c.verify(&uc, &up), Err(ZkVerifyError::ChannelBalance)));
-
-    // Forge 3: substitute the empty word's honest proof against `present`'s commitment!
+    hiding_a_leak_is_refused(&c, &present, &s);
+    // Another word's proof is not one for `present`'s commitment, nor is its witness.
     let present_commit = c.commit_word(&present, &s);
-    let empty_tr = c.trace(&[]).expect("empty word absent");
-    let (_, empty_proof) = c.prove(&empty_tr, &s, &mut zk);
-    assert!(c.verify(&present_commit, &empty_proof).is_err(), "empty-word proof must fail against present commitment");
-    let direct_forged = c.prove_against(&empty_tr, &s, &present_commit, &mut zk);
-    assert!(
-        matches!(c.verify(&present_commit, &direct_forged), Err(ZkVerifyError::Zerocheck { .. })),
-        "proving empty trace against present commitment must fail zerocheck"
-    );
-}
-
-fn forged_trace(c: &NfaAbsenceCircuit, w: &[usize], pad: usize) -> Trace {
-    let a = c.nfa();
-    let sym: Vec<usize> = (0..c.capacity()).map(|i| w.get(i).copied().unwrap_or(pad)).collect();
-    let (mut cur, mut nxt) = (Vec::new(), Vec::new());
-    let mut s = a.init().clone();
-    for &x in &sym {
-        let t = if x == pad { s.clone() } else { a.step_set(&s, x) };
-        cur.push(s);
-        nxt.push(t.clone());
-        s = t;
-    }
-    Trace { sym, cur, nxt }
+    let empty = c.trace(&[]).expect("the empty word is absent");
+    let (_, empty_proof) = c.prove(&empty, &s, &mut zk).expect("a certificate");
+    assert!(c.verify(&present_commit, &empty_proof).is_err());
+    let (w, _) = c.witness(&empty, &s);
+    assert!(c.circuit().check_witness(&present_commit, &w).is_err());
 }
 
 fn classes(doc: &[u8]) -> Vec<usize> {
@@ -197,103 +193,75 @@ fn classes(doc: &[u8]) -> Vec<usize> {
 }
 
 #[test]
-fn regression_akia_secret_scanner_bound_commitment_and_forgeries() {
+fn akia_absence_is_bound_to_the_committed_bytes() {
     let c = NfaAbsenceCircuit::akia();
+    assert_eq!(c.capacity(), 128);
     let mut zk = XofRng::from_seed([9; 32]);
-    let s1 = salt([21; 32]);
-    let s2 = salt([22; 32]);
+    let (s1, s2) = (salt([21; 32]), salt([22; 32]));
 
-    let clean = b"deploy: region=us-east-1 user=AKIB0000 note='AKIA' then space AKI AKIAX";
-    let w = classes(clean);
-    assert!(!c.nfa().accepts(&w));
-    let (commit, proof) = c.prove(&c.trace(&w).expect("clean"), &s1, &mut zk);
+    let w = classes(b"deploy: region=us-east-1 user=AKIB0000 note='AKIA' then space AKI AKIAX");
+    let (commit, proof) = c.prove(&c.trace(&w).expect("clean"), &s1, &mut zk).expect("a certificate");
     assert_eq!(commit, c.commit_word(&w, &s1));
-    c.verify(&commit, &proof).expect("clean document verifies");
+    c.verify(&commit, &proof).expect("verifies");
 
-    // High-level byte API + fresh-salt hiding check + verify latency telemetry.
-    let t_prove = std::time::Instant::now();
-    let (hello_c1, hello_p1) = prove_akia_absent(b"hello world", &s1, &mut zk).expect("clean bytes");
-    let prove_ms = t_prove.elapsed().as_secs_f64() * 1000.0;
-    let (hello_c2, hello_p2) = prove_akia_absent(b"hello world", &s2, &mut zk).expect("clean bytes");
-    assert_eq!(hello_c1, commit_akia_bytes(b"hello world", &s1));
-    assert_ne!(hello_c1, hello_c2, "fresh salt hides identical payloads");
-    let t_ver = std::time::Instant::now();
-    verify_akia_absent(&hello_c1, &hello_p1).expect("hello s1 verifies");
-    let ver_ms = t_ver.elapsed().as_secs_f64() * 1000.0;
-    eprintln!("akia bound prove={prove_ms:.2}ms verify={ver_ms:.2}ms");
-    verify_akia_absent(&hello_c2, &hello_p2).expect("hello s2 verifies");
+    let (hello1, proof1) = prove_akia_absent(b"hello world", &s1, &mut zk).expect("clean bytes");
+    let (hello2, proof2) = prove_akia_absent(b"hello world", &s2, &mut zk).expect("clean bytes");
+    assert_eq!(hello1, commit_akia_bytes(b"hello world", &s1));
+    assert_ne!(hello1, hello2, "a fresh salt hides equal payloads");
+    verify_akia_absent(&hello1, &proof1).expect("verifies");
+    verify_akia_absent(&hello2, &proof2).expect("verifies");
+    assert!(verify_akia_absent(&hello2, &proof1).is_err() && verify_akia_absent(&hello1, &proof2).is_err());
+    let mut flipped = hello1;
+    flipped[3] ^= 1;
+    assert!(verify_akia_absent(&flipped, &proof1).is_err());
 
     let leaked = b"aws_access_key_id = AKIAIOSFODNN7EXAMPLE";
-    let wl = classes(leaked);
-    assert!(c.nfa().accepts(&wl));
-    assert!(c.trace(&wl).is_none());
     assert!(prove_akia_absent(leaked, &s1, &mut zk).is_none());
-
-    // regression: forging w = [] or w = "hello" against commit("AKIAIOSFODNN7EXAMPLE", s1) MUST FAIL!
-    let leak_commit = commit_akia_bytes(leaked, &s1);
-    let (_, empty_proof) = prove_akia_absent(b"", &s1, &mut zk).expect("empty absent");
-    assert!(verify_akia_absent(&leak_commit, &empty_proof).is_err(), "empty proof rejected against leak commitment");
-    assert!(verify_akia_absent(&leak_commit, &hello_p1).is_err(), "hello proof rejected against leak commitment");
-
-    let empty_tr = c.trace(&[]).expect("empty");
-    let forged_against_leak = c.prove_against(&empty_tr, &s1, &leak_commit, &mut zk);
-    assert!(
-        matches!(c.verify(&leak_commit, &forged_against_leak), Err(ZkVerifyError::Zerocheck { .. })),
-        "direct empty-trace witness against leak commitment rejected"
-    );
-
-    // regression: flipping 1 bit of any limb of a valid commitment MUST FAIL!
-    for limb in 0..4 {
-        let mut flipped = hello_c1;
-        flipped[limb] = Fp::new(flipped[limb].value() ^ 1);
-        assert!(verify_akia_absent(&flipped, &hello_p1).is_err(), "1-bit flip on limb {limb} must fail");
-    }
-
-    // Forge 1: drop the sticky accept state everywhere it appears (under-closed rows).
-    let mut f = forged_trace(&c, &wl, c.nfa().alphabet());
-    for i in 0..c.capacity() {
-        f.cur[i].remove(8);
-        f.nxt[i].remove(8);
-    }
-    let (fc, fp) = c.prove(&f, &s1, &mut zk);
-    assert!(matches!(c.verify(&fc, &fp), Err(ZkVerifyError::Zerocheck { .. })));
-
-    // Forge 2: break the chaining instead (row i + 1 restarts from the initial set).
-    let mut g = forged_trace(&c, &wl, c.nfa().alphabet());
-    let k = wl.len() - 1;
-    g.cur[k] = c.nfa().init().clone();
-    g.nxt[k] = c.nfa().step_set(&g.cur[k], wl[k]);
-    for i in k + 1..c.capacity() {
-        g.cur[i] = g.nxt[i - 1].clone();
-        g.nxt[i] = g.cur[i].clone();
-    }
-    assert!(g.nxt[c.capacity() - 1].iter().all(|q| !c.nfa().accept().contains(q)));
-    let (gc, gp) = c.prove(&g, &s1, &mut zk);
-    assert!(matches!(c.verify(&gc, &gp), Err(ZkVerifyError::ChannelBalance)));
-
-    // Forge 3: non-trailing padding (padding row followed by real letter) MUST FAIL `mono_pad`!
-    let mut non_trailing = c.trace(&classes(b"hello")).expect("clean");
-    non_trailing.sym[0] = c.nfa().alphabet(); // pad at row 0 before real letters at rows 1..5
-    let (ntc, ntp) = c.prove(&non_trailing, &s1, &mut zk);
-    assert!(matches!(c.verify(&ntc, &ntp), Err(ZkVerifyError::Zerocheck { .. })));
+    assert!(verify_akia_absent(&commit_akia_bytes(leaked, &s1), &proof1).is_err());
+    hiding_a_leak_is_refused(&c, &classes(leaked), &s1);
+    // Words of the capacity and past it.
+    assert!(prove_akia_absent(&[b'.'; 128], &s1, &mut zk).is_some_and(|(k, p)| verify_akia_absent(&k, &p).is_ok()));
+    assert!(prove_akia_absent(&[b'.'; 129], &s1, &mut zk).is_none());
 }
 
+/// Letter words that are no word's: a gap, two letters at one position, and a state set or a hash
+/// block that is not what the rows define.
 #[test]
-fn regression_letterless_row_rejected() {
+fn letter_words_must_spell_one_word() {
     let c = NfaAbsenceCircuit::akia();
-    let mut zk = XofRng::from_seed([3; 32]);
     let s = salt([31; 32]);
+    // Skipping the `A` that completes `AKIA`, so that the run no longer sees the key.
     let w = classes(b"AKIA1234");
     assert!(c.nfa().accepts(&w));
-    let mut f = forged_trace(&c, &w, c.nfa().alphabet());
-    f.sym[3] = c.nfa().alphabet() + 1;
-    f.nxt[3] = f.cur[3].clone();
-    let a = c.nfa();
-    for i in 4..c.capacity() {
-        f.cur[i] = f.nxt[i - 1].clone();
-        f.nxt[i] = if f.sym[i] == a.alphabet() { f.cur[i].clone() } else { a.step_set(&f.cur[i], f.sym[i]) };
+    let mut gap = c.run(&w).unwrap();
+    gap.sym[3] = c.nfa().alphabet();
+    for i in 3..c.capacity() {
+        let x = gap.sym[i];
+        gap.sets[i + 1] = if x == c.nfa().alphabet() { gap.sets[i].clone() } else { c.nfa().step_set(&gap.sets[i], x) };
     }
-    assert!(f.nxt[c.capacity() - 1].iter().all(|q| !a.accept().contains(q)));
-    let (fc, fp) = c.prove(&f, &s, &mut zk);
-    assert!(matches!(c.verify(&fc, &fp), Err(ZkVerifyError::Zerocheck { .. })));
+    assert!(!gap.sets[c.capacity()].contains(8), "the certificate itself is one");
+    refused(&c, &gap, &s, "a gap before a letter");
+
+    let clean = c.trace(&classes(b"hello")).unwrap();
+    let (good, commitment) = c.witness(&clean, &s);
+    c.circuit().check_witness(&commitment, &good).expect("the honest words");
+    // Position 0 holds letter 4; letter 0's first word is word 4 of the trace.
+    let mut two = good.clone();
+    two[4] |= 1;
+    assert!(c.circuit().check_witness(&commitment, &two).is_err(), "two letters at one position");
+    for at in [0, 3, 14, good.len() - 325, good.len() - 200, good.len() - 26] {
+        let mut bad = good.clone();
+        bad[at] ^= 1 << 5;
+        assert!(c.circuit().check_witness(&commitment, &bad).is_err(), "word {at} changed");
+    }
+}
+
+/// A circuit is loaded for its own automaton only.
+#[test]
+fn a_circuit_of_another_automaton_is_refused() {
+    let akia = dsig_certs::pinned::NFA_ABSENCE_AKIA;
+    let pin = *NfaAbsenceCircuit::akia().circuit().digest50();
+    assert!(NfaAbsenceCircuit::from_user(akia, &pin, akia_nfa()).is_ok());
+    assert!(matches!(NfaAbsenceCircuit::from_user(akia, &pin, kth_from_end_nfa(20)), Err(NfaCircuitError::Shape)));
+    assert!(matches!(NfaAbsenceCircuit::from_user(akia, &[0; 50], akia_nfa()), Err(NfaCircuitError::Pin)));
 }

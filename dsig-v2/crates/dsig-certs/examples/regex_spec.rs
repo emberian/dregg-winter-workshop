@@ -1,6 +1,6 @@
 //! `cargo run -p dsig-certs --example regex_spec -- PATTERN LOG_ROWS > spec.nfa` writes the
 //! `dsig-emit nfa` spec of the search automaton of a byte regex; then
-//! `lean/.lake/build/bin/dsig-emit nfa spec.nfa out.dsig.cbor` compiles it and prints the pin
+//! `lean/.lake/build/bin/dsig-emit nfa spec.nfa out.slbc` compiles it and prints the pin
 //! that `NfaAbsenceCircuit::from_user` takes.
 
 fn main() {

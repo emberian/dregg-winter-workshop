@@ -141,6 +141,7 @@ import Dsig.Emit.GuardrailDescriptor
 import Dsig.Emit.GuardrailTurnSound
 import Dsig.Emit.CertDescriptors
 import Dsig.Emit.CertDescriptorsSound
+import Dsig.Emit.NfaAbsenceSlab
 import Dsig.Emit.NfaSpec
 import Dsig.Emit.DatalogDescriptor
 import Dsig.Emit.DatalogSound

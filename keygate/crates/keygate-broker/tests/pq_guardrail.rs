@@ -1,17 +1,13 @@
-//! `#tooth`: end-to-end post-quantum guardrail admission over both the loopback
-//! HTTP gateway (`x-keygate-guardrail-receipt`) and the Unix socket protocol
-//! (`Client` + `Request::Present`) using the default `PqGuardrailVerifier`
-//! wired into `BrokerOptions::default()` / `keygate serve`.
+//! Guardrail admission over the loopback HTTP gateway (`x-keygate-guardrail-receipt`) and the Unix
+//! socket, with the `PqGuardrailVerifier` that `BrokerOptions::default()` and `keygate serve` use.
 
 use base64::Engine;
 use dsig_agg::xmss::XmssKey;
-use dsig_certs::nfa_absence::{commit_akia_bytes, NfaAbsenceCircuit, WordSalt};
-use dsig_field::rng::XofRng;
 use keygate_broker::client::Client;
 use keygate_broker::guardrail::{
     akia_descriptor_pin, receipt_signing_message, xmss_pk_pin, PqGuardrailReceipt,
 };
-use keygate_broker::{Broker, BrokerOptions, Caller, GuardrailVerifier, Listeners};
+use keygate_broker::{Broker, BrokerOptions, Caller, Listeners};
 use keygate_core::config::Config;
 use keygate_core::token::{Caveat, GuardrailPolicy};
 use keygate_core::proto::{Call, Code, Request, Response};
@@ -21,11 +17,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-
-fn salt(seed: [u8; 32]) -> WordSalt {
-    let mut rng = XofRng::from_seed(seed);
-    core::array::from_fn(|_| rng.fp())
-}
 
 #[tokio::test]
 async fn tooth_pq_guardrail_end_to_end_http_gateway_and_unix_socket() {
@@ -93,7 +84,6 @@ buffered_paths = ["/"]
 "#
     ))
     .unwrap();
-    // Exact default options used by `keygate serve`: PqGuardrailVerifier is active out of the box.
     let broker = Broker::open(&state, cfg, BrokerOptions::default()).unwrap();
     let op = Caller { uid: None };
     broker
@@ -123,25 +113,22 @@ buffered_paths = ["/"]
         .mint(
             "agent",
             None,
-            vec![
-                Caveat::GuardrailPolicy(policy),
-                Caveat::MaxRequestBytes(128),
-            ],
+            vec![Caveat::GuardrailPolicy(policy)],
             op,
         )
         .unwrap();
 
-    let clean_body = br#"{"action":"deploy","env":"staging"}"#;
+    // Longer than the 128 rows of the descriptor the pin names.
+    let clean_body =
+        format!(r#"{{"action":"deploy","env":"staging","notes":"{}"}}"#, "ok ".repeat(3000))
+            .into_bytes();
     let leaked_body = b"aws_access_key_id=AKIAIOSFODNN7EXAMPLE";
-    let s = salt([0x51; 32]);
-    let mut rng = XofRng::from_seed([0x52; 32]);
+    let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
 
-    // Honest receipt for clean_body.
-    let receipt =
-        PqGuardrailReceipt::prove_and_sign_akia(&policy_id, &xmss_key, 0, clean_body, s, &mut rng)
-            .expect("clean body proves");
+    let receipt = PqGuardrailReceipt::sign_akia(&policy_id, &xmss_key, 0, &clean_body)
+        .expect("the body holds no access key");
     let receipt_wire = receipt.to_bytes();
-    let receipt_b64 = base64::engine::general_purpose::STANDARD.encode(&receipt_wire);
+    let receipt_b64 = b64(&receipt_wire);
 
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let url = format!("http://{gw_addr}/v1/service/api/invoke");
@@ -150,13 +137,13 @@ buffered_paths = ["/"]
     let r = client
         .post(&url)
         .bearer_auth(&token)
-        .body(clean_body.as_slice())
+        .body(clean_body.clone())
         .send()
         .await
         .unwrap();
     assert_eq!(r.status(), 403);
 
-    // 2. Leaked AWS key with replayed clean receipt -> 403 Denied.
+    // 2. A body with an access key under the clean body's receipt -> 403 Denied.
     let r = client
         .post(&url)
         .bearer_auth(&token)
@@ -167,54 +154,23 @@ buffered_paths = ["/"]
         .unwrap();
     assert_eq!(r.status(), 403);
 
-    // 3. Leaked AWS key with forged empty-word WHIR proof + valid XMSS sig over leak commitment -> 403 Denied.
-    let leak_commit = commit_akia_bytes(leaked_body, &s);
-    let circuit = NfaAbsenceCircuit::akia();
-    let empty_tr = circuit.trace(&[]).unwrap();
-    let forged_proof = circuit.prove_against(&empty_tr, &s, &leak_commit, &mut rng);
-    let leak_msg = receipt_signing_message(
-        &policy_id,
-        &policy.descriptor_pin,
-        blake3::hash(leaked_body).as_bytes(),
-        &leak_commit,
-    );
-    let forged_wire = PqGuardrailReceipt {
+    // 3. A body with an access key that the policy's own key signed -> 403 Denied.
+    let leak_msg = receipt_signing_message(&policy_id, &policy.descriptor_pin, leaked_body);
+    let signed_leak = PqGuardrailReceipt {
         xmss_pk: xmss_key.public_key(),
         xmss_sig: xmss_key.sign(1, &leak_msg),
-        salt: s,
-        commitment: leak_commit,
-        proof: forged_proof,
-    }
-    .to_bytes();
-    let forged_b64 = base64::engine::general_purpose::STANDARD.encode(&forged_wire);
+    };
     let r = client
         .post(&url)
         .bearer_auth(&token)
-        .header("x-keygate-guardrail-receipt", &forged_b64)
+        .header("x-keygate-guardrail-receipt", b64(&signed_leak.to_bytes()))
         .body(leaked_body.as_slice())
         .send()
         .await
         .unwrap();
     assert_eq!(r.status(), 403);
 
-    // 4. Clean body with tampered WHIR proof -> 403 Denied.
-    let mut bad_proof = receipt_wire.clone();
-    let tail = bad_proof.len() - 1;
-    bad_proof[tail] ^= 0x01;
-    let r = client
-        .post(&url)
-        .bearer_auth(&token)
-        .header(
-            "x-keygate-guardrail-receipt",
-            base64::engine::general_purpose::STANDARD.encode(&bad_proof),
-        )
-        .body(clean_body.as_slice())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), 403);
-
-    // 5. Clean body with tampered XMSS signature -> 403 Denied.
+    // 4. Clean body, edited signature -> 403 Denied.
     let mut bad_sig = receipt.clone();
     bad_sig.xmss_sig.wots[0][0] ^= 0x01;
     let r = client
@@ -222,15 +178,15 @@ buffered_paths = ["/"]
         .bearer_auth(&token)
         .header(
             "x-keygate-guardrail-receipt",
-            base64::engine::general_purpose::STANDARD.encode(bad_sig.to_bytes()),
+            b64(&bad_sig.to_bytes()),
         )
-        .body(clean_body.as_slice())
+        .body(clean_body.clone())
         .send()
         .await
         .unwrap();
     assert_eq!(r.status(), 403);
 
-    // 6. Wrong policy_id in the token -> 403 Denied.
+    // 5. Another policy_id in the token -> 403 Denied.
     let wrong_policy_token = broker
         .mint(
             "agent",
@@ -246,41 +202,29 @@ buffered_paths = ["/"]
         .post(&url)
         .bearer_auth(&wrong_policy_token)
         .header("x-keygate-guardrail-receipt", &receipt_b64)
-        .body(clean_body.as_slice())
+        .body(clean_body.clone())
         .send()
         .await
         .unwrap();
     assert_eq!(r.status(), 403);
 
-    // Zero tickets and zero upstream hits across all 6 refusal cases.
+    // No refusal opened a ticket or reached the upstream.
     assert_eq!(hits.load(Ordering::SeqCst), 0);
     assert_eq!(broker.status().journal.tickets, 0);
 
-    // 7. Clean body + honest PQ receipt over HTTP gateway -> 200 OK, header stripped.
-    let pq_verifier = keygate_broker::PqGuardrailVerifier::new();
-    pq_verifier.warm();
-    let t_verify = std::time::Instant::now();
-    pq_verifier
-        .verify(&policy, clean_body, &receipt_wire)
-        .unwrap();
-    eprintln!(
-        "pq_guardrail e2e verify_ms={:.2} receipt_bytes={}",
-        t_verify.elapsed().as_secs_f64() * 1000.0,
-        receipt_wire.len()
-    );
-
+    // 6. Clean body and its receipt over the HTTP gateway -> 200, the receipt not forwarded.
     let r = client
         .post(&url)
         .bearer_auth(&token)
         .header("x-keygate-guardrail-receipt", &receipt_b64)
-        .body(clean_body.as_slice())
+        .body(clean_body.clone())
         .send()
         .await
         .unwrap();
     assert_eq!(r.status(), 200);
     assert_eq!(
         r.text().await.unwrap(),
-        format!("accepted:{}", String::from_utf8_lossy(clean_body))
+        format!("accepted:{}", String::from_utf8_lossy(&clean_body))
     );
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     {
@@ -289,8 +233,7 @@ buffered_paths = ["/"]
         assert!(!heads[0].contains("x-keygate-guardrail-receipt"));
     }
 
-    // 8. Over the Unix socket (auto-triggers `Request::Present` for the ~199 KiB receipt
-    //    even with `MaxRequestBytes(128)` on the token!): clean passes, leaked fails.
+    // 7. The same over the Unix socket.
     let mut unix_client = Client::connect(&socket_path).await.unwrap();
     let unix_clean = unix_client
         .call(&Request::ServiceForward(Call {
@@ -300,7 +243,7 @@ buffered_paths = ["/"]
             path: "/invoke".into(),
             query: None,
             headers: vec![],
-            body: clean_body.to_vec(),
+            body: clean_body.clone(),
             request_id: Some("unix-clean-1".into()),
             last_event_id: None,
             guardrail_receipt: Some(receipt_wire.clone()),
@@ -312,7 +255,7 @@ buffered_paths = ["/"]
             assert_eq!(status, 200);
             assert_eq!(
                 body,
-                format!("accepted:{}", String::from_utf8_lossy(clean_body)).into_bytes()
+                format!("accepted:{}", String::from_utf8_lossy(&clean_body)).into_bytes()
             );
         }
         Response::Error(e) => panic!("unexpected unix refusal: {e}"),

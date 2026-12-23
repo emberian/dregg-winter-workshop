@@ -5,7 +5,7 @@
 //!
 //! | module | Lean checker | soundness theorem |
 //! |---|---|---|
-//! | [`nfa_absence`] | `Dsig.Automata.checkNfaUpperSubset` | `nfaUpperSubset_implies_absent` |
+//! | [`nfa_absence`] | `Dsig.Automata.checkNfaUpperSubset`, `Dsig.Emit.NfaSlab.nfaAbsenceCircuit` | `nfaUpperSubset_implies_absent`, `nfaAbsence_sound`, `nfaAbsence_opened` |
 //! | [`reg_aut`] | `Dsig.Automata.checkRegAutRun` | `checkRegAutRun_sound` |
 //! | [`lrat_farkas`] | `Dsig.CertCheckers.checkLratUnsat`, `checkFarkasUnsat` | `lratUnsat_implies_unsatisfiable`, `farkasUnsat_implies_infeasible` |
 //! | [`atl_tropical`] | `Dsig.Kripke.checkAtlReachCert`, `checkTropicalDualCert` | `atlReachCert_sound`, `tropicalDualCert_exact_min_cost` |

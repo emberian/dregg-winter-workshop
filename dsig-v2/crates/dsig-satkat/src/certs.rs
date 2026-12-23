@@ -1,7 +1,7 @@
 //! The `dsig-certs` descriptors. Every witness is filled by `dsig-certs`' own builders
 //! (`DatalogCircuit::witness`, `StratCircuit::witness`, `FarkasCircuit::witness`,
-//! `NfaAbsenceCircuit::witness`, `TropicalDualCircuit::witness`) on the honest instances and the
-//! forged certificates of `dsig-certs/tests/{datalog,stratified,lp_circuits,nfa_absence,regex}.rs`.
+//! `TropicalDualCircuit::witness`) on the honest instances and the
+//! forged certificates of `dsig-certs/tests/{datalog,stratified,lp_circuits}.rs`.
 //! A test there that re-verifies one proof against changed public inputs (another goal, another
 //! EDB) becomes a case here whose public columns are the crate's `public_columns` of the changed
 //! instance over the honest committed columns.
@@ -21,12 +21,9 @@ use dsig_certs::horn::{self, CfgCertificate, CtlCertificate, ENode, EgraphCertif
 use dsig_certs::linear::{self, Firing, HeapCertificate, Instr, LinearCircuit, Mach, Row};
 use dsig_certs::lp_bound_circuit::{LpBoundCircuit, LpBoundStatement, LpBoundWitness};
 use dsig_certs::lrat_farkas::Inequality;
-use dsig_certs::nfa_absence::{NfaAbsenceCircuit, Trace, akia_class};
-use dsig_certs::regex::{ByteClasses, compile_search};
 use dsig_certs::stratified::{self, StratCircuit};
 use dsig_certs::tropical_circuit::{TropicalAssignment, TropicalDualCircuit, TropicalStatement};
 use dsig_field::Fp;
-use dsig_field::rng::SplitMix64;
 use dsig_piop::{PiopDescriptor, Witness};
 
 use crate::{Breaks, Case, Cols, Entry, mutate};
@@ -46,10 +43,7 @@ circuit!(rbac: DatalogCircuit = DatalogCircuit::rbac());
 circuit!(guard: StratCircuit = StratCircuit::guard());
 circuit!(tool: StratCircuit = StratCircuit::policy_tool());
 circuit!(farkas: FarkasCircuit = FarkasCircuit::r8_v3());
-circuit!(kth20: NfaAbsenceCircuit = NfaAbsenceCircuit::kth20());
-circuit!(akia: NfaAbsenceCircuit = NfaAbsenceCircuit::akia());
 circuit!(tropical: TropicalDualCircuit = TropicalDualCircuit::e16_v8());
-circuit!(aws: (NfaAbsenceCircuit, ByteClasses) = aws_circuit());
 circuit!(brackets: CfgCertificate = CfgCertificate::brackets());
 circuit!(ctl: CtlCertificate = CtlCertificate::ctl_fixture());
 circuit!(nu: NuCtlCertificate = NuCtlCertificate::nu_fixture());
@@ -103,17 +97,6 @@ fn fixture_pinned(d: &'static PiopDescriptor, pin: &str, pins: &str) -> &'static
     d
 }
 
-const AWS_CBOR: &[u8] = include_bytes!("../../dsig-certs/tests/kat/aws_access_key.dsig.cbor");
-/// The pin `dsig-certs/tests/regex.rs` loads `aws_access_key` under.
-const AWS_PIN: &str = "f5f65a28762bc0af408801eed41d9d23c5810dae5e625698be9e1d13f678585c";
-
-fn aws_circuit() -> (NfaAbsenceCircuit, ByteClasses) {
-    let (nfa, classes) = compile_search("AKIA[A-Z0-9]{16}").expect("regex");
-    assert_eq!(nfa.to_spec(7), include_str!("../../dsig-certs/tests/kat/aws_access_key.nfa"), "checked-in spec is this regex's spec");
-    let pin: [u8; 32] = core::array::from_fn(|i| u8::from_str_radix(&AWS_PIN[2 * i..2 * i + 2], 16).expect("hex pin"));
-    (NfaAbsenceCircuit::from_user(AWS_CBOR, &pin, nfa).expect("pinned aws_access_key"), classes)
-}
-
 fn cbor(p: dsig_certs::pinned::Pinned) -> &'static [u8] {
     p.artifact().0
 }
@@ -128,10 +111,7 @@ pub fn entries() -> Vec<Entry> {
         e("strat_guard", "crates/dsig-certs/descriptors/strat_guard.dsig.cbor", cbor(StratGuard), || guard().descriptor(), guard_cases),
         e("policy_tool", "crates/dsig-certs/descriptors/policy_tool.dsig.cbor", cbor(PolicyTool), || tool().descriptor(), tool_cases),
         e("farkas_r8_v3", "crates/dsig-certs/descriptors/farkas_r8_v3.dsig.cbor", cbor(FarkasR8V3), || farkas().descriptor(), farkas_cases),
-        e("nfa_absence_kth20", "crates/dsig-certs/descriptors/nfa_absence_kth20.dsig.cbor", cbor(NfaAbsenceKth20), || kth20().descriptor(), kth20_cases),
-        e("nfa_absence_akia", "crates/dsig-certs/descriptors/nfa_absence_akia.dsig.cbor", cbor(NfaAbsenceAkia), || akia().descriptor(), akia_cases),
         e("tropical_dual_e16_v8", "crates/dsig-certs/descriptors/tropical_dual_e16_v8.dsig.cbor", cbor(TropicalDualE16V8), || tropical().descriptor(), tropical_cases),
-        e("aws_access_key", "crates/dsig-certs/tests/kat/aws_access_key.dsig.cbor", AWS_CBOR, || aws().0.descriptor(), aws_cases),
         e(
             "horn_cfg_brackets",
             "crates/dsig-certs/tests/kat/horn_cfg_brackets.dsig.cbor",
@@ -392,139 +372,6 @@ fn farkas_cases() -> Vec<Case> {
         case("multiplier_wraparound", Breaks::Constraint("before:y_range"), c.witness(&feasible, &pad8(&[p - 1, p - 1]))),
         // `regression_farkas_nonnegative_bound_rejected`: `yᵀA = 0` but `yᵀb = 2`.
         case("nonnegative_bound", Breaks::Constraint("before:fb_negative"), c.witness(&loose, &pad8(&[1, 1]))),
-    ]
-}
-
-// ---- nfa_absence_kth20, nfa_absence_akia (`tests/nfa_absence.rs`), aws_access_key (`tests/regex.rs`) ----
-
-/// The honest reachable sets of any word, padded, without the absence check.
-fn forged_trace(c: &NfaAbsenceCircuit, w: &[usize]) -> Trace {
-    let a = c.nfa();
-    let pad = a.alphabet();
-    let sym: Vec<usize> = (0..c.capacity()).map(|i| w.get(i).copied().unwrap_or(pad)).collect();
-    let (mut cur, mut nxt) = (Vec::new(), Vec::new());
-    let mut s = a.init().clone();
-    for &x in &sym {
-        let t = if x == pad { s.clone() } else { a.step_set(&s, x) };
-        cur.push(s);
-        nxt.push(t.clone());
-        s = t;
-    }
-    Trace { sym, cur, nxt }
-}
-
-fn word_kth(rng: &mut SplitMix64, len: usize, kth_letter: usize) -> Vec<usize> {
-    let mut w: Vec<usize> = (0..len).map(|_| (rng.next_u64() & 1) as usize).collect();
-    w[len - 21] = kth_letter;
-    w
-}
-
-fn kth20_cases() -> Vec<Case> {
-    let c = kth20();
-    let mut rng = SplitMix64::new(5);
-    let absent = word_kth(&mut rng, 50, 1);
-    let present = word_kth(&mut rng, 50, 0);
-    assert!(c.nfa().accepts(&present));
-    // `kth20_zk_proof_accepts_absent_word_and_rejects_forgeries`: the honest run of `present`
-    // with the accepting state erased from the last real row's next set and the padding rows,
-    let mut forged = forged_trace(c, &present);
-    forged.nxt[present.len() - 1].remove(21);
-    for i in present.len()..c.capacity() {
-        forged.cur[i].remove(21);
-        forged.nxt[i].remove(21);
-    }
-    // and the same erasure on the padding rows alone, so that the chain no longer links.
-    let mut unlinked = forged_trace(c, &present);
-    for i in present.len()..c.capacity() {
-        unlinked.cur[i].remove(21);
-        unlinked.nxt[i].remove(21);
-    }
-    let salt = [Fp::new(1), Fp::new(2), Fp::new(3), Fp::new(4)];
-    let comm_absent = c.commit_word(&absent, &salt);
-    let comm_present = c.commit_word(&present, &salt);
-    vec![
-        Case::honest(Cols::from_witness(&c.witness(&c.trace(&absent).expect("absent word"), &salt, &comm_absent))),
-        case("erased_accept_state", Breaks::Constraint("gate:close_21"), c.witness(&forged, &salt, &comm_present)),
-        case("unlinked_chain", Breaks::Constraint("linmem:nfa_run"), c.witness(&unlinked, &salt, &comm_present)),
-    ]
-}
-
-fn akia_cases() -> Vec<Case> {
-    let c = akia();
-    let a = c.nfa();
-    let classes = |doc: &[u8]| doc.iter().map(|&b| akia_class(b)).collect::<Vec<_>>();
-    let clean = classes(b"deploy: region=us-east-1 user=AKIB0000 note='AKIA' then space AKI AKIAX");
-    let wl = classes(b"aws_access_key_id = AKIAIOSFODNN7EXAMPLE");
-    assert!(a.accepts(&wl));
-    // akia secret scanner proves clean document and rejects leak, forge 1: the sticky
-    // accept state dropped everywhere.
-    let mut dropped = forged_trace(c, &wl);
-    for i in 0..c.capacity() {
-        dropped.cur[i].remove(8);
-        dropped.nxt[i].remove(8);
-    }
-    // Forge 2: the last letter's row restarts from the initial set.
-    let mut restart = forged_trace(c, &wl);
-    let k = wl.len() - 1;
-    restart.cur[k] = a.init().clone();
-    restart.nxt[k] = a.step_set(&restart.cur[k], wl[k]);
-    for i in k + 1..c.capacity() {
-        restart.cur[i] = restart.nxt[i - 1].clone();
-        restart.nxt[i] = restart.cur[i].clone();
-    }
-    // `regression_letterless_row_rejected`: row 3 of `AKIA1234` has no letter selected, skipping the
-    // `A` that completes `AKIA`.
-    let w = classes(b"AKIA1234");
-    let mut letterless = forged_trace(c, &w);
-    letterless.sym[3] = a.alphabet() + 1;
-    letterless.nxt[3] = letterless.cur[3].clone();
-    for i in 4..c.capacity() {
-        letterless.cur[i] = letterless.nxt[i - 1].clone();
-        letterless.nxt[i] = if letterless.sym[i] == a.alphabet() { letterless.cur[i].clone() } else { a.step_set(&letterless.cur[i], letterless.sym[i]) };
-    }
-    let salt = [Fp::new(11), Fp::new(12), Fp::new(13), Fp::new(14)];
-    let comm_clean = c.commit_word(&clean, &salt);
-    let comm_wl = c.commit_word(&wl, &salt);
-    let comm_w = c.commit_word(&w, &salt);
-    vec![
-        Case::honest(Cols::from_witness(&c.witness(&c.trace(&clean).expect("clean"), &salt, &comm_clean))),
-        case("dropped_accept_state", Breaks::Constraint("gate:close_8"), c.witness(&dropped, &salt, &comm_wl)),
-        case("restarted_chain", Breaks::Constraint("linmem:nfa_run"), c.witness(&restart, &salt, &comm_wl)),
-        case("letterless_row", Breaks::Constraint("gate:onehot"), c.witness(&letterless, &salt, &comm_w)),
-    ]
-}
-
-fn aws_cases() -> Vec<Case> {
-    let (c, classes) = aws();
-    let a = c.nfa();
-    let clean = classes.classify(b"[default]\nregion = eu-west-2\nrole = AKIA-not-a-key AKIAEXAMPLE0123456 is 15 chars\n");
-    let w = classes.classify(b"aws_access_key_id = AKIAIOSFODNN7EXAMPLE\n");
-    assert!(a.accepts(&w));
-    let acc = a.accept().iter().next().expect("one accepting state");
-    // `regression_user_regex_leak_cannot_be_hidden`: the accepting state dropped from every next set.
-    let mut hidden = forged_trace(c, &w);
-    let mut s = a.init().clone();
-    for i in 0..c.capacity() {
-        let x = hidden.sym[i];
-        let mut t = if x == a.alphabet() { s.clone() } else { a.step_set(&s, x) };
-        t.remove(acc);
-        hidden.cur[i] = s;
-        hidden.nxt[i] = t.clone();
-        s = t;
-    }
-    // The honest run of the leak with the accepting state erased from the padding rows only.
-    let mut unlinked = forged_trace(c, &w);
-    for i in w.len()..c.capacity() {
-        unlinked.cur[i].remove(acc);
-        unlinked.nxt[i].remove(acc);
-    }
-    let salt = [Fp::new(21), Fp::new(22), Fp::new(23), Fp::new(24)];
-    let comm_clean = c.commit_word(&clean, &salt);
-    let comm_w = c.commit_word(&w, &salt);
-    vec![
-        Case::honest(Cols::from_witness(&c.witness(&c.trace(&clean).expect("no access key"), &salt, &comm_clean))),
-        case("hidden_leak", Breaks::Constraint("gate:close_20"), c.witness(&hidden, &salt, &comm_w)),
-        case("unlinked_chain", Breaks::Constraint("linmem:nfa_run"), c.witness(&unlinked, &salt, &comm_w)),
     ]
 }
 

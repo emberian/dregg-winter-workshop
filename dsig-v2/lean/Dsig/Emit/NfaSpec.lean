@@ -1,8 +1,10 @@
-import Dsig.Emit.CertDescriptors
+import Dsig.Emit.NfaAbsenceSlab
+import Dsig.Emit.TurboShake
 
 /-! # User NFA specs for `dsig-emit nfa`
 
-A plain-text NFA, compiled by the same `compileNfaAbsenceDescriptor` as the built-in instances:
+A plain-text NFA, compiled by the same `nfaAbsenceCircuit` as the built-in instances, for words of at most
+`2^log_rows` letters (`log_rows ≥ 6`, whole words of 64 positions):
 
 ```
 nfa v1
@@ -16,10 +18,10 @@ edge <q> <x> <r>
 ```
 
 Blank lines and lines starting with `#` are ignored; `init`/`accept` may repeat. -/
-namespace Dsig.Emit.Certs
+namespace Dsig.Emit.NfaSlab
 
-open Dsig.Ir
 open Dsig.Automata
+open Dsig.Compiler.SlabCircuit
 
 set_option autoImplicit false
 
@@ -72,6 +74,7 @@ def parseNfaSpec (text : String) : Except String NfaSpec := do
       | _ => throw s!"unrecognised line: {l}"
     for key in ["states", "alphabet", "log_rows"] do
       unless seen.contains key do throw s!"missing {key}"
+    unless 6 ≤ s.logRows ∧ s.logRows ≤ 20 do throw "log_rows must be in 6 .. 20"
     unless 1 ≤ s.states ∧ 1 ≤ s.alphabet do throw "states and alphabet must be positive"
     unless s.init.all (· < s.states) ∧ s.accept.all (· < s.states) do throw "state out of range"
     unless s.edges.all fun (q, x, r) => q < s.states ∧ x < s.alphabet ∧ r < s.states do
@@ -79,10 +82,19 @@ def parseNfaSpec (text : String) : Except String NfaSpec := do
     pure s
   | [] => throw "empty spec"
 
-def NfaSpec.descriptor (s : NfaSpec) : CanonicalDescriptor :=
-  compileNfaAbsenceDescriptor s.toNfa s.logRows
+def NfaSpec.circuit (s : NfaSpec) : SlabCircuit :=
+  nfaAbsenceCircuit s.toNfa (2 ^ (s.logRows - 6))
 
-/-- The built-in `akiaNfa` written as a spec compiles to the same descriptor. -/
+/-- The circuit's `SLBC` bytes and their pin, in hex: the 50-byte digest a loaded circuit has in Rust
+(`LoadedSlabCircuit::digest50`: `TurboSHAKE256` under domain `0x22`). -/
+def NfaSpec.artifact (s : NfaSpec) : ByteArray × String :=
+  let bytes := encodeSlabCircuitSlbc s.circuit
+  let hex (b : UInt8) : String :=
+    let d (n : Nat) : String := String.singleton (Nat.digitChar n)
+    d (b.toNat / 16) ++ d (b.toNat % 16)
+  (bytes, String.join ((Dsig.Emit.turboShake256 bytes 0x22 50).toList.map hex))
+
+/-- The built-in `akiaNfa` written as a spec compiles to the same circuit. -/
 def akiaSpecText : String :=
   "nfa v1\nstates 9\nalphabet 5\nlog_rows 7\ninit 0\naccept 8\n" ++
   String.join (((List.range 9).flatMap fun q => (List.range 5).flatMap fun x =>
@@ -92,7 +104,7 @@ def akiaSpecText : String :=
       then some s!"edge {q} {x} {r}\n" else none))
 
 #guard match parseNfaSpec akiaSpecText with
-  | .ok s => decide (s.descriptor = nfaAkiaDescriptor)
+  | .ok s => decide (s.circuit = nfaAkiaCircuit)
   | .error _ => false
 
-end Dsig.Emit.Certs
+end Dsig.Emit.NfaSlab

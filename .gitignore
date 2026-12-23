@@ -261,8 +261,8 @@ dreggference/web/public/*.wasm
 /dsig-v2/crates/dsig-certs/descriptors/datalog_rbac.dsig.cbor
 /dsig-v2/crates/dsig-certs/descriptors/farkas_r8_v3.dsig.cbor
 /dsig-v2/crates/dsig-certs/descriptors/lp_bound_r16_v3.dsig.cbor
-/dsig-v2/crates/dsig-certs/descriptors/nfa_absence_akia.dsig.cbor
-/dsig-v2/crates/dsig-certs/descriptors/nfa_absence_kth20.dsig.cbor
+/dsig-v2/crates/dsig-certs/descriptors/nfa_absence_akia.slbc
+/dsig-v2/crates/dsig-certs/descriptors/nfa_absence_kth20.slbc
 /dsig-v2/crates/dsig-certs/descriptors/policy_tool.dsig.cbor
 /dsig-v2/crates/dsig-certs/descriptors/ranked_reasons_gl_bushel_grant_active.slbc
 /dsig-v2/crates/dsig-certs/descriptors/ranked_reasons_gl_bushel_grant_revoked.slbc
@@ -334,7 +334,7 @@ dreggference/web/public/*.wasm
 /dsig-v2/crates/dsig-slab/descriptors/blinded_port_seller_leg.slbc
 /dsig-v2/crates/dsig-slab/tests/descriptors/blinded_port_buyer_leg_relaxed.slbc
 /dsig-v2/crates/dsig-slab/tests/descriptors/wfs_dual_rank_demo.slbc
-/dsig-v2/crates/dsig-certs/tests/kat/aws_access_key.dsig.cbor
+/dsig-v2/crates/dsig-certs/tests/kat/aws_access_key.slbc
 /dsig-v2/crates/dsig-certs/tests/kat/horn_cfg_brackets.dl
 /dsig-v2/crates/dsig-certs/tests/kat/horn_cfg_brackets.dlprog
 /dsig-v2/crates/dsig-certs/tests/kat/horn_cfg_brackets.dsig.cbor

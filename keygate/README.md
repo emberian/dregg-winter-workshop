@@ -53,8 +53,8 @@ keygate channel release-tick --tab-id "$ID" --tick 1 --delta-ticks 1 \
   --cum-fee 10 --delta-fee 10 --settled-freivalds-ok                            # agent
 ```
 
-### `< 17 ms` Post-Quantum `AKIA` Guardrails (`keygate-broker::guardrail`)
-`Caveat::GuardrailPolicy` (token caveat body tag 12, canonical `97 B`, discharged by the broker per call) binds `(policy_id, descriptor_pin, verifier_pk)` to any attenuated token (`--guardrail-policy`, `--guardrail-descriptor-pin`, `--guardrail-pk`). `PqGuardrailVerifier` checks `KGR1` receipts (`~198 KiB` decoded, up to `128 B` checked body) pairing a Lean-pinned [`dsig-v2`](https://github.com/emberian/dsig-v2) `NfaAbsenceCircuit::akia()` HVZK WHIR proof with a post-quantum `dsig-agg` XMSS signature in **`16.51 ms` median** (`15.55 ms` end-to-end) inside `Broker::prepare` before ticketing, budget reservation, or upstream network I/O. Missing, oversized (`> 128 B`), or misconfigured receipts fail closed.
+### Post-Quantum `AKIA` Guardrails (`keygate-broker::guardrail`)
+`Caveat::GuardrailPolicy` (token caveat body tag 12, canonical `97 B`, discharged by the broker per call) binds `(policy_id, descriptor_pin, verifier_pk)` to any attenuated token (`--guardrail-policy`, `--guardrail-descriptor-pin`, `--guardrail-pk`). `PqGuardrailVerifier` admits a body when it is outside the language of the pinned `akiaNfa` automaton, which the broker runs on the body itself (any length, one table lookup per byte), and when the request carries a `KGR2` receipt: an XMSS signature by `verifier_pk` over the policy id, the pin and the body's digest (about `1.2 KB`). `Broker::prepare` decides this before ticketing, budget reservation, or upstream network I/O; a missing receipt or an unknown pin is refused. The proof of the same absence about a body its verifier does not see is `dsig_certs::nfa_absence`.
 
 ### Stream Revocation, Response Guard & Worker Sandboxing
 - **Zero-polling stream revocation:** An in-memory `AtomicU64` / `tokio::sync::watch` epoch map severs active SSE and chunked HTTP streams on `revoke`, token expiry, or `SIGTERM` (`< 100 µs` wake, `463 µs` median debug end-to-end, `0` disk reads/s). Key rotation via `set` bumps the version without cutting healthy in-flight streams unless `--cut-existing` is passed.
@@ -67,7 +67,6 @@ keygate channel release-tick --tab-id "$ID" --tick 1 --delta-ticks 1 \
 
 | Operation | Measured Result | Notes |
 | --- | ---: | --- |
-| PQ `AKIA` NFA-absence + XMSS verify (`KGR1`) | **`16.51 ms`** median (`15.55 ms` e2e) | Release build, `~198 KiB` receipt (`<= 128 B` body) |
 | Stream revocation wake | **`< 100 µs`** (`463 µs` debug e2e) | In-memory epoch watch; `0` disk I/O on active streams |
 | Response-guard scan throughput | **`29–42 MiB/s`** per core | Release build; `50 µs–17 ms` automaton build (`<= 64 KiB` cap) |
 | Linux `bwrap` tmpfs `ENOSPC` durability | `799` audit + `405` tickets to full disk | Zero torn records, zero false charges, clean replay |
@@ -78,7 +77,7 @@ keygate channel release-tick --tab-id "$ID" --tick 1 --delta-ticks 1 \
 # 1. Closed-action Solana vault and DRGTAB01 PayWord tab release tests
 cargo test --release -p keygate-solana-policy && cargo test --release -p keygate-broker --test solana_vault --test channel_vault --test passkey_channel
 
-# 2. Post-quantum AKIA NFA-absence + XMSS guardrail admission tests
+# 2. AKIA rule and XMSS approval guardrail admission tests
 cargo test --release -p keygate-broker --test pq_guardrail
 
 # 3. Build the broker CLI and run OS worker sandbox tests (Bubblewrap on Linux, Seatbelt on macOS)
@@ -92,7 +91,7 @@ On Linux, `scripts/multiuid-acceptance.sh ./target/release/keygate` exercises un
 | Path | Role |
 | --- | --- |
 | `crates/keygate-solana-policy/` | Closed dCBOR `DcborTreeAut`, owner-signed spend/velocity/drawdown/allowlist `PolicyEngine`, and `DRGTAB01` (`dregg-tab`) PayWord tab grammar |
-| `crates/keygate-broker/` | Async broker engine, `SolanaVaultSigner`, durable `DRGTAB01` PayWord tab releaser, `PqGuardrailVerifier` (`KGR1`), HTTP/Unix gateways, OS hardening |
+| `crates/keygate-broker/` | Async broker engine, `SolanaVaultSigner`, durable `DRGTAB01` PayWord tab releaser, `PqGuardrailVerifier` (`KGR2`), HTTP/Unix gateways, OS hardening |
 | `crates/keygate-core/` | Secret sealing, `SecretBytes`, Authmesh grant tokens (`token`, released through `dregg-authmesh`), suffix-automaton response guard, ticket journal, `0600` audit log |
 | `crates/keygate/` | `keygate` CLI (`init`, `serve`, `set`, `mint`, `revoke`, `forget`, `channel`) and `keygate-worker` Bubblewrap/Seatbelt supervisor |
 | `SPEC.md`, `HARDENING.md` | Full operational specification, security review records, and benchmark details |
@@ -101,7 +100,7 @@ On Linux, `scripts/multiuid-acceptance.sh ./target/release/keygate` exercises un
 
 - **Off-chain signing & PayWord release boundary:** `keygate-solana-policy` and `SolanaVaultSigner` enforce policy and produce signatures inside the broker process; callers supply authenticated balance/price snapshots and handle Solana RPC submission. On `DRGTAB01` tabs, a compromised agent cannot extract `pay_seed`, but can request PayWord tick preimages up to the configured per-prompt, velocity, and deposit caps (`settled_freivalds_ok` is caller-asserted).
 - **Dedicated OS user:** Run `keygate serve` under its own OS user (`deployment = "separated"`, the default). Any process sharing the broker UID can read the master key; `separated` mode rejects co-UID callers and plain-HTTP upstreams (`deployment = "development"` is for local testing only).
-- **Verbatim-hygiene guardrail scope:** The single-window `AKIA` circuit checks bodies up to `128 B` and matches literal public prefixes (`AKIA`). It catches accidental verbatim leaks without showing plaintext to an auditor, not adversarial re-encoding or splitting; credential non-exfiltration comes from non-possession.
+- **Verbatim-hygiene guardrail scope:** The `AKIA` rule matches literal access keys in the request body. It catches accidental verbatim leaks, not re-encoded or split ones; credential non-exfiltration comes from non-possession.
 - **Response guard, metering & retries:** The suffix automaton is defense in depth (catches `>= 16`-byte literal runs and fixed URL/JSON encodings; shorter fragments or arbitrary encodings pass). Spend metering applies to text-only requests across Anthropic Messages, OpenAI Chat Completions, and OpenAI Responses. Exact retries of `Uncertain` operations require retaining the original token and request ID; see [`SPEC.md`](SPEC.md).
 
 ## Sibling Repositories

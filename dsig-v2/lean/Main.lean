@@ -76,8 +76,9 @@ Writes every Lean-emitted artifact under `WORKSPACE_ROOT/crates` (default: the r
   (`Dsig.Category.BlindedPortSlab`, `Dsig.Compiler.SlabCircuit.slbcKatArtifacts`, and
   `wfs_dual_rank_demo.slbc`, `Dsig.Logic.WfsDualRank.emitWfsDualRankCircuit` of
   `reasonsDemoProgram`), `dsig-certs/descriptors` and `dsig-certs/tests/descriptors`
-  (`Dsig.Coalgebra.SymbolicBisimSlabEmit`, and the `ranked_reasons_{gl,wfs}_*.slbc` of
-  `Dsig.Certs.RankedReasonsSlabEmit.slbcArtifacts`), `dsig-sheetpan/descriptors` and
+  (`Dsig.Coalgebra.SymbolicBisimSlabEmit`, the `ranked_reasons_{gl,wfs}_*.slbc` of
+  `Dsig.Certs.RankedReasonsSlabEmit.slbcArtifacts` and the `nfa_absence_*.slbc` of
+  `Dsig.Emit.NfaSlab.slbcArtifacts`), `dsig-sheetpan/descriptors` and
   `dsig-sheetpan/tests/descriptors` (`Dsig.Spine.SheetpanReceiptSlabEmit`,
   `Dsig.Spine.SheetpanObligationDemo`) and `dsig-agg/descriptors` (`Dsig.Crypto.QromSigAggSlab`);
 * `dsig-hypergraph/descriptors/*.dsig.cbor` and `dsig-hypergraph/tests/kat/*.txt`
@@ -178,6 +179,7 @@ private def allArtifacts (root : System.FilePath) :
        (root / "crates" / "dsig-certs" / "tests" / "descriptors",
          Dsig.Coalgebra.SymbolicBisimSlabEmit.slbcTestArtifacts),
        (root / "crates" / "dsig-certs" / "descriptors", Dsig.Certs.RankedReasonsSlabEmit.slbcArtifacts),
+       (root / "crates" / "dsig-certs" / "descriptors", Dsig.Emit.NfaSlab.slbcArtifacts),
        (root / "crates" / "dsig-sheetpan" / "descriptors",
          Dsig.Spine.SheetpanReceiptSlabEmit.slbcArtifacts),
        (root / "crates" / "dsig-sheetpan" / "tests" / "descriptors",
@@ -240,22 +242,18 @@ private def allArtifacts (root : System.FilePath) :
   report := report ++ hgReport
   pure (files, report)
 
-/-- `dsig-emit nfa SPEC OUT`: compile a user NFA spec (`Dsig.Emit.Certs.parseNfaSpec`) with
-`compileNfaAbsenceDescriptor`, write the descriptor to `OUT`, and print its size and pin. -/
+/-- `dsig-emit nfa SPEC OUT`: compile a user NFA spec (`Dsig.Emit.NfaSlab.parseNfaSpec`) with
+`nfaAbsenceCircuit`, write the circuit's `SLBC` bytes to `OUT`, and print their size and pin. -/
 private def emitNfaSpec (spec out : System.FilePath) : IO UInt32 := do
-  match Dsig.Emit.Certs.parseNfaSpec (← IO.FS.readFile spec) with
+  match Dsig.Emit.NfaSlab.parseNfaSpec (← IO.FS.readFile spec) with
   | .error err =>
     IO.eprintln s!"dsig-emit nfa: {spec}: {err}"
     return 1
   | .ok s =>
-    match descriptorArtifact "nfa_spec" s.descriptor with
-    | .error err =>
-      IO.eprintln s!"dsig-emit nfa: {err}"
-      return 1
-    | .ok (bytes, pin) =>
-      IO.FS.writeBinFile out bytes
-      IO.println s!"{out}\tcbor_bytes={bytes.size}\tcbor_pin={pin}"
-      return 0
+    let (bytes, pin) := s.artifact
+    IO.FS.writeBinFile out bytes
+    IO.println s!"{out}\tslbc_bytes={bytes.size}\tslbc_pin={pin}"
+    return 0
 
 /-- `dsig-emit datalog SPEC OUT`: compile a `.dl` program (`Dsig.Emit.Datalog.parseDatalog`) with
 `compileDatalogDescriptor`, write the descriptor to `OUT` and its manifest to `OUT.dlprog`, and

@@ -28,7 +28,7 @@ circuits, coeffect checks, certificates, Pancake programs and Catena programs gi
 - `dsigc to-optic`        : `hg` -> `[fwd_hg, rev_hg, residuals]`
 - `dsigc training-step`   : `[hg, n_params, eta]` -> `step_hg`
 - `dsigc chain-link`      : `[hg, n_params, eta]` -> `link_hg`
-- `dsigc compile-cert`    : `[kind, spec]` -> `[descriptor_bytes, manifest, pin_hex]`
+- `dsigc compile-cert`    : `[kind, spec]` -> `[descriptor_bytes, manifest, pin_hex]` (`nfa`: an `SLBC` circuit)
 - `dsigc compile-model`   : model spec -> `hg`
 - `dsigc check-coeffects` : `[0, hg, input_grades, budget]` | `[1, region, input_grades, budget]` -> `[grades...]`
 - `dsigc eval-pan`        : `[prog, entry, flat_inputs]` -> `[flat_outputs...]`
@@ -372,10 +372,10 @@ private def cmdCompileCert (req : Cbor) : Except String Cbor := do
   let .array [.text kindBs, .text specBs] := req | throw "compile-cert: expected [kind, spec]"
   let some kind := cborTextToString kindBs | throw "compile-cert: invalid kind UTF-8"
   let some spec := cborTextToString specBs | throw "compile-cert: invalid spec UTF-8"
+  if kind == "nfa" then
+    let (bytes, pin) := (← Dsig.Emit.NfaSlab.parseNfaSpec spec).artifact
+    return .array [.bytes bytes.data.toList, text "", text pin]
   let (desc, manifest) ← match kind with
-    | "nfa" => do
-      let s ← Dsig.Emit.Certs.parseNfaSpec spec
-      pure (s.descriptor, "")
     | "farkas" => do
       let s ← Dsig.Emit.Certs.parseFarkasSpec spec
       pure (s.descriptor, "")
