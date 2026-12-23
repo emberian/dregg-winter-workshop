@@ -105,6 +105,7 @@ mod kind {
     pub const DOT: u8 = 10;
     pub const COLUMNS: u8 = 11;
     pub const SCALE: u8 = 12;
+    pub const HALVE: u8 = 13;
 }
 
 /// A run: its first absorbed word, one past its last, its operations, and those that are structured, an outer one before those inside.
@@ -483,6 +484,15 @@ impl Checks {
                     }
                 };
                 let g = &mut self.g;
+                if let Some(x) = scaled_sum(g, span, &v) {
+                    let before = v.len();
+                    v.resize(before + made(steps), Id::MAX);
+                    if let Some(out) = span.outs.first().filter(|o| **o as usize >= before) {
+                        v[*out as usize] = x;
+                    }
+                    past = span.last;
+                    break;
+                }
                 let l = if span.kind == kind::BODY {
                     let Some(body) = parts.calls.get(&(step, span.first)).filter(|_| around.is_some()) else { continue };
                     let args = span.args.iter().map(|x| v[*x as usize]).collect();
@@ -644,6 +654,25 @@ fn products(g: &mut Graph, list: &[u64], x: &[Id], parts: &Parts<'_>) -> Made<Op
     Ok(Some(g.put(Node::Loop(Box::new(Loop { kind: Kind::Index { list, n, low, lows }, args, at: (0, 0) })))))
 }
 
+/// The sum by powers of one value times each of others is that value times the others' sum by powers: `sum_i beta^i (k x_i) =
+/// k sum_i beta^i x_i`, one product and not one a value. The value of such a `HORNER` over all that a `Scale` leaves.
+fn scaled_sum(g: &mut Graph, span: &Span, v: &[Id]) -> Option<Id> {
+    if span.kind != kind::HORNER {
+        return None;
+    }
+    let args: Vec<Id> = span.args.iter().map(|x| v[*x as usize]).collect();
+    let (values, beta) = args.split_at(args.len().checked_sub(1)?);
+    let Node::Out(l, 0) = g.get(*values.first()?) else { return None };
+    let l = *l;
+    let Node::Loop(s) = g.get(l).clone() else { return None };
+    if s.kind != Kind::Scale || s.args.len() != values.len() + 1 || values.len() < 4 || values.iter().enumerate().any(|(i, x)| *g.get(*x) != Node::Out(l, i as u32)) {
+        return None;
+    }
+    let inner = g.put(Node::Loop(Box::new(Loop { kind: Kind::Horner, args: s.args[1..].iter().chain(beta).copied().collect(), at: (0, 0) })));
+    let sum = g.put(Node::Out(inner, 0));
+    Some(g.mul(s.args[0], sum))
+}
+
 /// The structured operation of `span`, a value of the graph, if the machine runs its kind.
 fn structured(g: &mut Graph, span: &Span, v: &[Id], words: (Option<u32>, Option<u32>), parts: &Parts<'_>) -> Made<Option<Id>> {
     let mut args: Vec<Id> = span.args.iter().map(|x| v[*x as usize]).collect();
@@ -687,6 +716,7 @@ fn structured(g: &mut Graph, span: &Span, v: &[Id], words: (Option<u32>, Option<
             Kind::Scale
         }
         kind::SCALE if args.len() > 3 => Kind::Scale,
+        kind::HALVE if args.len() > 7 && args.len() % 2 == 0 => Kind::Halve,
         kind::HORNER if args.len() > 3 => Kind::Horner,
         kind::DOT if args.len() > 5 => Kind::Dot,
         kind::SELECTORS if !span.outs.is_empty() => {
@@ -1107,6 +1137,7 @@ impl<'a> Writer<'a> {
                 (op::HORNER, 0, 1, vec![Unit::Is(n - 1), self.row(values)?, Unit::At(self.value(*beta)?)])
             }
             Kind::Scale => (op::SCALE, 0, n - 1, vec![Unit::Is(n - 1), self.row(&l.args[1..])?, Unit::At(self.value(l.args[0])?)]),
+            Kind::Halve => (op::HALVE, 0, n / 2, vec![Unit::Is(n / 2), self.row(&l.args)?]),
             Kind::Dot => return self.dot(x, &l.args),
             Kind::Index { list, n, low, lows } => {
                 let (a, b) = l.args.split_at(lows as usize);
@@ -2075,10 +2106,10 @@ pub fn profile(key: &[u64]) -> Made<Profile> {
                 p.read += m;
                 3
             }
-            op::TABLE | op::ROUNDS | op::QUADS | op::CONSTANTS | op::ROWS | op::COPY => {
+            op::TABLE | op::HALVE | op::ROUNDS | op::QUADS | op::CONSTANTS | op::ROWS | op::COPY => {
                 p.loops += 1;
                 match o {
-                    op::TABLE => 4,
+                    op::TABLE | op::HALVE => 4,
                     op::QUADS => 6,
                     op::CONSTANTS | op::ROUNDS => 7,
                     op::ROWS => 8,

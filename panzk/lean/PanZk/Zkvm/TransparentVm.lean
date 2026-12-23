@@ -126,6 +126,8 @@ inductive Kind where
   | columns
   /-- The first value times each of the others. -/
   | scale
+  /-- The first half of the values, each added to one of the second (`TransparentRows.halveTable`). -/
+  | halve
   deriving Repr, DecidableEq
 
 /-- Run `m` and note that its steps are one structured operation. -/

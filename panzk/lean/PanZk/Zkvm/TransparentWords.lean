@@ -220,12 +220,20 @@ def verifyRagged (G : Ragged) : VM F Unit := do
   assertZero (← add fOuter (← mul (← sum terms) eqTauRho))
   let eqRJ ← marked .table [] (rOuter.take bitVarsWord) id (eqTable (rOuter.take bitVarsWord))
   let g2 ← mul gamma gamma
+  -- `eq(r_i, i)` for each row of each region. The regions' row points are prefixes of one point, so one table is made, that of
+  -- the longest, and a shorter point's is its halves' sums (`TransparentRows.halveTable_spec`), by number of row variables.
+  let maxRv := G.regions.foldl (fun m R => max m R.rowVars) 0
+  let minRv := G.regions.foldl (fun m R => min m R.rowVars) maxRv
+  let rTop := (rOuter.drop bitVarsWord).take maxRv
+  let mut rowTables : List (Nat × List V) := [(maxRv, ← marked .table [] rTop id (eqTable rTop))]
+  for k in (List.range maxRv).reverse do
+    if minRv ≤ k then
+      rowTables := (k, ← TransparentRows.halveTable ((rowTables.headD (0, [])).2)) :: rowTables
   for (R, fin) in G.regions.zip fins do
     let (rv, wv) := (R.rowVars, R.wordVars)
-    let rI := (rOuter.drop bitVarsWord).take rv
     let rhoLane := (rOuter.drop (bitVarsWord + rv)).take R.laneVars
-    -- `eq(r_i, i)` for each row: the rows fill `r_i`, so `flat_scale` is one.
-    let eqRI := (← marked .table [] rI id (eqTable rI)).take R.rows.length
+    -- The rows fill `r_i`, so `flat_scale` is one.
+    let eqRI := ((rowTables.lookup rv).getD []).take R.rows.length
     let cSum ← constSum R.rows eqRJ eqRI gamma g2
     let target ← lin 0 [(fin.getD 0 0, 1), (← mul (fin.getD 1 0) gamma, 1), (← mul (fin.getD 2 0) g2, 1), (cSum, 1)]
     let (rho, fInner) ← verifyQuadRounds target (bitVarsWord + wv)

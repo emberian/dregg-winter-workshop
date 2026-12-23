@@ -414,6 +414,73 @@ theorem constants_spec {s : St F} (h : Inv S s) (bit row side : Nat → V) (bv r
 
 #assert_std_axioms weight_spec constants_spec
 
+/-! ## The table of a shorter point
+
+Regions of fewer rows read a shorter prefix of the one row point. The `eq` table of a point less its last coordinate is
+the sums of the pairs of entries that differ in that coordinate, so every region reads the one table of the longest
+point, and no table is made twice. -/
+
+/-- One step of `eq_table`: the table of one more coordinate `r`, the low half `t (1 + r)` as `t + t r`. -/
+def tabStep (T : List F.E) (r : F.E) : List F.E := T.map (fun t => t + t * r) ++ T.map (· * r)
+
+/-- The two halves of a table of one more coordinate add up to the table. -/
+theorem zipWith_tabStep (T : List F.E) (r : F.E) :
+    List.zipWith (· + ·) (T.map fun t => t + t * r) (T.map (· * r)) = T := by
+  induction T with
+  | nil => rfl
+  | cons t T ih =>
+    simp only [List.map_cons, List.zipWith_cons_cons, ih]
+    have e : t + t * r + t * r = t := by
+      have h2 : (1 : F.E) + 1 = 0 := ChallengeField.char2 F
+      grind
+    rw [e]
+
+/-- The sums of the two halves of a table: of the pairs of entries that differ in the last coordinate. -/
+def halveSteps (table : List V) : VM F (List V) :=
+  ((table.take (table.length / 2)).zip (table.drop (table.length / 2))).mapM fun p => add p.1 p.2
+
+/-- `halveSteps`, one structured operation. -/
+def halveTable (table : List V) : VM F (List V) := marked .halve [] table id (halveSteps table)
+
+/-- The sums of the pairs of two lists of registers. -/
+theorem addPairs_spec : ∀ {lo hi : List V} {a b : List F.E} {s : St F}, Inv S s → HoldsAll S s lo a → HoldsAll S s hi b →
+    Spec S s ((lo.zip hi).mapM fun p => add p.1 p.2) True
+      (fun vs s' => HoldsAll S s' vs (List.zipWith (· + ·) a b) ∧ Same s s')
+  | _, _, _, _, s, h, .nil, _ => by
+    rw [List.zip_nil_left, List.mapM_nil]; exact Spec.pure h _ ⟨.nil, rfl, rfl⟩
+  | _, _, _, _, s, h, .cons _ _, .nil => by
+    rw [List.zip_nil_right, List.mapM_nil]; exact Spec.pure h _ ⟨.nil, rfl, rfl⟩
+  | _, _, _, _, s, h, .cons hv hvs, .cons hw hws => by
+    rw [List.zip_cons_cons, List.mapM_cons]
+    refine Spec.bindT (add_spec h hv hw) ?_
+    rintro v s1 h1 ⟨hx, hc1, he1⟩
+    refine Spec.bindT (addPairs_spec h1.inv (hvs.mono h1) (hws.mono h1)) ?_
+    rintro vs s2 h2 ⟨hxs, hc2, he2⟩
+    exact Spec.pure h2.inv _ ⟨.cons (hx.mono h2) hxs, by rw [hc2, hc1], by rw [he2, he1]⟩
+
+/-- What registers hold does not depend on the structured operations noted. -/
+theorem holdsAll_marks {s : St F} {vs : List V} {es : List F.E} (ms : List Mark) (h : HoldsAll S s vs es) :
+    HoldsAll S { s with marks := ms } vs es := by
+  induction h with
+  | nil => exact .nil
+  | cons h1 _ ih => exact .cons h1 ih
+
+/-- **Halving a table of one more coordinate leaves the table**: the registers hold the `eq` table of the point less its last
+coordinate. -/
+theorem halveTable_spec {s : St F} (h : Inv S s) {lo hi : List V} {T : List F.E} (r : F.E) (hlen : lo.length = hi.length)
+    (hl : HoldsAll S s lo (T.map fun t => t + t * r)) (hh : HoldsAll S s hi (T.map (· * r))) :
+    Spec S s (halveTable (lo ++ hi)) True (fun vs s' => HoldsAll S s' vs T ∧ Same s s') := by
+  have e : (lo ++ hi).length / 2 = lo.length := by rw [List.length_append, ← hlen]; omega
+  have key := addPairs_spec h hl hh
+  rw [zipWith_tabStep] at key
+  refine marked_spec .halve [] (lo ++ hi) id ?_ fun vs s' ms hq => ⟨?_, hq.2⟩
+  · unfold halveSteps
+    rw [e, List.take_left, List.drop_left]
+    exact key
+  · exact holdsAll_marks ms hq.1
+
+#assert_std_axioms halveTable_spec
+
 /-! ## As a list of numbers -/
 
 /-- The groups as a list: how many, then of each its key, how many items, and the items. -/

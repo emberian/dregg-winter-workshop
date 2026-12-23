@@ -2759,8 +2759,9 @@ fn the_prices_of_a_check_cover_what_l1_counts() {
     let (n, most) = (22u16, 28u16);
     // The table of ten of them.
     let table = [op::TABLE as u16 | 10 << 8, 100, 1 << 10, 0];
-    let work: [(&str, Vec<u16>, usize); 18] = [
+    let work: [(&str, Vec<u16>, usize); 19] = [
         ("two tables of ten variables", [table, table].concat(), 0),
+        ("a table and its halves' sums, 8 times", [&table[..], &[op::HALVE as u16, 1_200, 512, 100].repeat(8)].concat(), 0),
         ("96 rounds of degree 2", (0..8).flat_map(|i| [op::ROUNDS as u16 | 2 << 8, 100, 12, 0, i * 24 * d, 0, 0]).collect(), 192 * machine::LIMBS),
         ("48 rounds of degree 6", (0..4).flat_map(|i| [op::ROUNDS as u16 | 6 << 8, 100, 12, 0, i * 72 * d, 0, 0]).collect(), 288 * machine::LIMBS),
         ("96 rounds of two messages", (0..8).flat_map(|i| [op::QUADS as u16, 100, 12, 0, i * 24 * d, 0]).collect(), 192 * machine::LIMBS),

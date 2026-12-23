@@ -128,6 +128,8 @@ pub mod op {
     // Loops: each leaves its values in registers from `dst` on, and may take several calls.
     /// `(op, n) dst len x`: `eq(x, i)` for `i < len`, of the `n` coordinates in the registers from `x` on.
     pub const TABLE: u8 = 13;
+    /// `dst n x`: each of the `n` values from `x` on, added to the one `n` after it.
+    pub const HALVE: u8 = 14;
     /// `(op, d) dst n claim absorbed drawn w`: `n` rounds of a sum-check of degree `d`: the challenges, then the claim they leave. The
     /// constants of the degree ([`super::super::key`]) are those of the base field from `w` on.
     pub const ROUNDS: u8 = 15;
@@ -897,6 +899,7 @@ impl<'a, H: Keccak256Oracle> Machine<'a, H> {
                 op::TABLE..=op::COPY => {
                     let done = match head as u8 {
                         op::TABLE => self.table(o, n)?,
+                        op::HALVE => self.halve(o)?,
                         op::ROUNDS => self.rounds(o, n)?,
                         op::QUADS => self.quads(o)?,
                         op::CONSTANTS => self.constants(o)?,
@@ -907,7 +910,7 @@ impl<'a, H: Keccak256Oracle> Machine<'a, H> {
                         break;
                     }
                     match head as u8 {
-                        op::TABLE => 4,
+                        op::TABLE | op::HALVE => 4,
                         op::QUADS => 6,
                         op::CONSTANTS | op::ROUNDS => 7,
                         op::ROWS => 8,
@@ -1047,6 +1050,24 @@ impl<'a, H: Keccak256Oracle> Machine<'a, H> {
         Ok(done)
     }
 
+    /// [`op::HALVE`]. `PIECE`: sums made.
+    #[inline(never)]
+    fn halve(&mut self, o: &[u16]) -> Step<bool> {
+        let (l, n) = (LIMBS, look(o, 2) as usize);
+        let (t, x) = (self.row(look(o, 1), n)?, self.row(look(o, 3), 2 * n)?);
+        let mut i = self.at(PIECE);
+        if !self.take(price::OP) {
+            return Ok(false);
+        }
+        while i < n && self.take(price::ADD) {
+            let v = self.load(x + l * i) ^ self.load(x + l * (n + i));
+            self.store(t + l * i, &v);
+            i += 1;
+        }
+        self.set(PIECE, if i == n { 0 } else { i });
+        Ok(i == n)
+    }
+
     /// [`op::ROUNDS`]: the polynomial of each round in Newton's form at the nodes `0, 1, ..` of the base field, whose first two
     /// coefficients are its value at 0 and the claim. `PIECE`: rounds done.
     #[inline(never)]
@@ -1173,7 +1194,8 @@ impl<'a, H: Keccak256Oracle> Machine<'a, H> {
         while i < end {
             let e = &b[i..];
             let (head, n) = (e[0], e[5] as usize);
-            if !self.take(price::OP + price::PRODUCT + price::MUL + price::TERM * (64 + n) as u64) {
+            let end_side = head >> 11 & 1 == 1;
+            if !self.take(price::OP + price::PRODUCT + price::MUL * u64::from(end_side) + price::TERM * (64 + n) as u64) {
                 break;
             }
             let mut c = e[1..5].iter().rev().fold(0, |w, u| w << 16 | *u as u64);
@@ -1186,7 +1208,7 @@ impl<'a, H: Keccak256Oracle> Machine<'a, H> {
                 (c, at) = (c >> 1, at + LIMBS);
             }
             product(&mut acc, &s, &self.sum_at(rows, &e[6..6 + n]));
-            if head >> 11 & 1 == 1 {
+            if end_side {
                 total ^= self.sided(side ^ ext3_combine(acc), head >> 8 & 3, o, 5);
                 (side, acc) = (Ext3::ZERO, [0; 5]);
             }
@@ -1378,18 +1400,23 @@ impl<'a, H: Keccak256Oracle> Machine<'a, H> {
         while i <= m {
             let f = free(first + 2 * (i - 1)).min(a);
             let most = (0..n).map(|j| free(second + 2 * j)).max().unwrap_or(0).min(b);
-            if !self.take(price::OP + price::MUL * (most + n + 2) as u64 + price::PRODUCT * n as u64) {
+            if !self.take(price::OP + (price::MUL + price::TERM) * (most + n + 3) as u64) {
                 break;
             }
-            self.prefixes(z + (6 + a) * l, r + (6 + f) * l, most, &mut p);
-            let mut acc = [0u64; 5];
+            // `sum_j c_j s_j e(k_j)`, `e(k)` the `eq` of the second axis's first `k` coordinates: each `c_j s_j` among those of its
+            // `k`, and one product a coordinate from the last on, so a cover costs one product and not two.
+            let mut by = [Ext3::ZERO; 17];
             for j in 0..n {
-                let c = times(&self.load(cb + l * j), &p[free(second + 2 * j).min(b)]);
                 let sel = self.load(s + l * look(ops, places + n * (i - 1) + j) as usize);
-                product(&mut acc, &c, &sel);
+                by[free(second + 2 * j).min(b)] ^= times(&self.load(cb + l * j), &sel);
+            }
+            let (zb, rb) = (z + (6 + a) * l, r + (6 + f) * l);
+            let mut sum = by[most];
+            for k in (0..most).rev() {
+                sum = by[k] ^ times(&sum, &(self.load(zb + l * k) ^ self.load(rb + l * k) ^ Ext3::ONE));
             }
             let u = times(&self.load(ca + l * (i - 1)), &self.load(pa + l * f));
-            let v = self.load(dst) ^ times(&ext3_combine(acc), &u);
+            let v = self.load(dst) ^ times(&sum, &u);
             self.store(dst, &v);
             i += 1;
         }

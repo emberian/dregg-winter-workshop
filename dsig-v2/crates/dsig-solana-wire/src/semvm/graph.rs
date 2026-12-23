@@ -117,6 +117,8 @@ pub enum Kind {
     Dot,
     /// The first value times each of the others.
     Scale,
+    /// The first half of the values, each added to one of the second.
+    Halve,
 }
 
 #[derive(Default)]
