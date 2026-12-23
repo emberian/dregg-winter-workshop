@@ -330,7 +330,7 @@ fn imp_antisym_ax_from_the_base_articles() {
         "boolTheory.IMP_ANTISYM_AX",
         "prove_base_assums",
         imp_antisym_ax,
-        "",
+        "17681f59571b68b0ef71b1ff1d0915f07edd6170e4626e6b787e4ed0f676ae4d6e378e2afcb1ad5e04c156286375634c",
     );
     // The converse-free statement `∀t1 t2. (t1 ⇒ t2) ⇒ (t1 ⇔ t2)` is a different goal.
     let theory = HolTheory::from_dag(&derivation("prove_base_assums", imp_antisym_ax));
@@ -349,19 +349,34 @@ fn imp_antisym_ax_from_the_base_articles() {
 #[test]
 #[ignore = "several gigabytes: run it by name"]
 fn optrel_eq_from_the_core_theories() {
-    prove_and_verify("optionTheory.OPTREL_eq", "option", optrel_eq, "");
+    prove_and_verify(
+        "optionTheory.OPTREL_eq",
+        "option",
+        optrel_eq,
+        "c7fb9ab9c8c6770a4060cbde3b84f06cbd397887111090ff986dea49f3cf4f90e86c1dc8c535813b065afd72162d37e5",
+    );
 }
 
 #[test]
 #[ignore = "about ten gigabytes and a minute: run it by name"]
 fn sum_equiv_from_the_core_theories() {
-    prove_and_verify("sumTheory.SUM_EQUIV", "sum", sum_equiv, "");
+    prove_and_verify(
+        "sumTheory.SUM_EQUIV",
+        "sum",
+        sum_equiv,
+        "59437c4904971c9fe4e617e3140cb7f60b7b9042f8507a0b65a418573c2ad7b7f20faaa6de7510aa06ee385fe08e78ec",
+    );
 }
 
 #[test]
 #[ignore = "several gigabytes: run it by name"]
 fn transitive_lex_from_the_core_theories() {
-    prove_and_verify("pairTheory.transitive_LEX", "pair", transitive_lex, "");
+    prove_and_verify(
+        "pairTheory.transitive_LEX",
+        "pair",
+        transitive_lex,
+        "30146bab731b89fb49d6d31d0af358b759c6d6dc55e53ba9d4f144e5e30e19b57cb13942176914a806e151c2824a5dbd",
+    );
 }
 
 /// `WF_LEX` replays and checks natively, and its memo table is wider than the book's 16-bit

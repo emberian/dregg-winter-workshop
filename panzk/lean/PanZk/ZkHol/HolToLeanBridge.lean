@@ -38,7 +38,7 @@ structure HolStatement (H : Sponge64) (mem : Heap) (hdr : BitVec 64) (tb : Table
     (seqHash : Digest48) : Prop where
   tables : HolTablesWf tb
   depth : d < 30
-  commits : HolTheoryTreeCommits H tb tree axs
+  built : buildHolTheoryTree H tb d axs = some tree
   closed : (mem ((readHash4 mem (hdr + 2#64)).2.2.2 + 10#64)).1 = 0#64
   theory :
     let (tr0, tr1, tr2, tr3) := readHash4 mem hdr
@@ -70,7 +70,7 @@ theorem HolStatement.deriv (hS : HolStatement H mem hdr tb tablesDigest tree axs
     dsimp only at hg ⊢
     rw [hg, hS.sequent]
   rcases zkHolRootContract_implies_deriv H (· ∈ trace) mem hdr mode ret hRun tb hS.tables tablesDigest d hS.depth
-    tree axs hS.commits hyps concl hS.closed hS.theory hGoal with h | h | ⟨_, _, _, _, _, _, h, _⟩
+    tree axs (buildHolTheoryTree_commits hS.built) hyps concl hS.closed hS.theory hGoal with h | h | ⟨_, _, _, _, _, _, h, _⟩
   · exact Or.inl h
   · exact Or.inr (Or.inl h)
   · exact Or.inr (Or.inr h)

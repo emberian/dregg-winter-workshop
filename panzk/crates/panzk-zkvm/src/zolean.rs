@@ -4000,7 +4000,8 @@ pub struct HolTheory {
     pub theory_root: BinDigest,
 }
 
-pub fn hol_node_sem_hash(ar: &[HolNode]) -> Vec<[u64; 4]> {
+/// The semantic hash of every arena row. Refuses a row whose child is not an earlier row.
+pub fn hol_node_sem_hash(ar: &[HolNode]) -> Result<Vec<[u64; 4]>, ZoleanError> {
     #[cfg(feature = "lean-native")]
     { native::hol(ar) }
     #[cfg(not(feature = "lean-native"))]
@@ -4008,16 +4009,20 @@ pub fn hol_node_sem_hash(ar: &[HolNode]) -> Vec<[u64; 4]> {
 }
 
 #[cfg(any(test, not(feature = "lean-native")))]
-fn hol_node_sem_hash_rust(ar: &[HolNode]) -> Vec<[u64; 4]> {
+fn hol_node_sem_hash_rust(ar: &[HolNode]) -> Result<Vec<[u64; 4]>, ZoleanError> {
     let mut hashes: Vec<[u64; 4]> = Vec::with_capacity(ar.len());
+    let child = |hashes: &[[u64; 4]], i: u32| {
+        hashes
+            .get(i as usize)
+            .copied()
+            .ok_or_else(|| ZoleanError::InvalidWitness("HOL child out of bounds/order".into()))
+    };
     for n in ar {
         let tag = n.tag as u64;
         let a = n.a as u64;
-        let b = n.b as usize;
-        let c = n.c as usize;
-        let ah = if matches!(n.tag, 7 | 8 | 10) { hashes[a as usize] } else { [0; 4] };
-        let bh = if matches!(n.tag, 2..=8 | 10) { hashes[b] } else { [0; 4] };
-        let ch = if matches!(n.tag, 3 | 7 | 8) { hashes[c] } else { [0; 4] };
+        let ah = if matches!(n.tag, 7 | 8 | 10) { child(&hashes, n.a)? } else { [0; 4] };
+        let bh = if matches!(n.tag, 2..=8 | 10) { child(&hashes, n.b)? } else { [0; 4] };
+        let ch = if matches!(n.tag, 3 | 7 | 8) { child(&hashes, n.c)? } else { [0; 4] };
         let pab = if matches!(n.tag, 7 | 8 | 10) {
             ts12([ah[0], ah[1], ah[2], ah[3], bh[0], bh[1], bh[2], bh[3]])
         } else {
@@ -4042,11 +4047,15 @@ fn hol_node_sem_hash_rust(ar: &[HolNode]) -> Vec<[u64; 4]> {
         };
         hashes.push(ts12([DOM_HOL_SEM, tag, scalar_a, sw[0], sw[1], sw[2], sw[3], 0]));
     }
-    hashes
+    Ok(hashes)
 }
 
+/// The goal hash of the sequent `hyps |- concl` over the caller's own arena.
+///
+/// # Panics
+/// If a row's child is not an earlier row, or `hyps` or `concl` is not a row.
 pub fn hol_sequent_hash48(ar: &[HolNode], hyps: u32, concl: u32) -> BinDigest {
-    sequent_from_hashes(&hol_node_sem_hash(ar), hyps, concl)
+    sequent_from_hashes(&hol_node_sem_hash(ar).expect("arena rows point backwards"), hyps, concl)
 }
 
 fn sequent_from_hashes(sem: &[[u64; 4]], hyps: u32, concl: u32) -> BinDigest {
@@ -4080,13 +4089,17 @@ pub fn hash_hol_tables(tb: &HolTables) -> BinDigest {
 }
 
 impl HolTheory {
+    /// The theory of the caller's own DAG.
+    ///
+    /// # Panics
+    /// If an arena row's child is not an earlier row, or an axiom's handles are not rows.
     pub fn from_dag(dag: &HolDag) -> Self {
-        Self::from_hashes(dag, &hol_node_sem_hash(&dag.w.ar))
+        Self::from_hashes(dag, &hol_node_sem_hash(&dag.w.ar).expect("arena rows point backwards"))
     }
 
-    pub(crate) fn with_goal(dag: &HolDag, hyps: u32, concl: u32) -> (Self, BinDigest) {
-        let sem = hol_node_sem_hash(&dag.w.ar);
-        (Self::from_hashes(dag, &sem), sequent_from_hashes(&sem, hyps, concl))
+    pub(crate) fn with_goal(dag: &HolDag, hyps: u32, concl: u32) -> Result<(Self, BinDigest), ZoleanError> {
+        let sem = hol_node_sem_hash(&dag.w.ar)?;
+        Ok((Self::from_hashes(dag, &sem), sequent_from_hashes(&sem, hyps, concl)))
     }
 
     fn from_hashes(dag: &HolDag, sem: &[[u64; 4]]) -> Self {
@@ -4231,7 +4244,7 @@ pub fn hol_input_image(
     if dag.w.ar.is_empty() || dag.steps.is_empty() || target_step_idx >= dag.steps.len() {
         return Err(ZoleanError::InvalidWitness("invalid HOL DAG sizes".into()));
     }
-    let sem = hol_node_sem_hash(&dag.w.ar);
+    let sem = hol_node_sem_hash(&dag.w.ar)?;
     let node_packed: Vec<[u64; 2]> = dag.w.ar.iter().map(HolNode::pack).collect();
     let memo_packed: Vec<(u64, u64, u64)> = dag
         .w

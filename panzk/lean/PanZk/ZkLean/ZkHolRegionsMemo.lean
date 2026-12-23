@@ -514,7 +514,7 @@ theorem zhMemoSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
         have hE1Nat : (eIdxBv + 1#64).toNat = eIdxBv.toNat + 1 := by
           rw [BitVec.toNat_add, show (1#64 : BitVec 64).toNat = 1 by decide]; exact Nat.mod_eq_of_lt (by omega)
         have hE1Bv : BitVec.ofNat 64 (eIdxBv.toNat + 1) = eIdxBv + 1#64 := by rw [← hE1Nat, bv64_ofNat_toNat]
-        have hMiss := envTableSorted_lookTy_miss (tbExt := tbExt) hEnvSort hEid30 hSA32
+        have hMiss := envTableSorted_lookTy_miss (tbExt := tbExt) hEnvSort
           (eIdx := eIdxBv.toNat) (by rwa [← hE1Nat])
           (by rw [hEIdxBv, ← hQKeyEq]; simpa [hSTBv, hHit, isZeroMask64, neZeroMask64, maskOf_getLsbD_zero] using hLo)
           (by rw [hE1Bv, ← hQKeyEq]; simpa [hSTBv, hHit, isZeroMask64, neZeroMask64, maskOf_getLsbD_zero] using hHi)
@@ -721,7 +721,7 @@ theorem zhMemoSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
         have hE1Nat : (eIdxBv + 1#64).toNat = eIdxBv.toNat + 1 := by
           rw [BitVec.toNat_add, show (1#64 : BitVec 64).toNat = 1 by decide]; exact Nat.mod_eq_of_lt (by omega)
         have hE1Bv : BitVec.ofNat 64 (eIdxBv.toNat + 1) = eIdxBv + 1#64 := by rw [← hE1Nat, bv64_ofNat_toNat]
-        have hMiss := envTableSorted_lookFv_miss (tbExt := tbExt) hEnvSort hTablesOk hEid30 hSrcAr hViewFv
+        have hMiss := envTableSorted_lookFv_miss (tbExt := tbExt) hEnvSort hTablesOk hViewFv
           (eIdx := eIdxBv.toNat) (by rwa [← hE1Nat])
           (by rw [hEIdxBv, ← hQKeyEq]; simpa [hSTBv, hHit, isZeroMask64, neZeroMask64, maskOf_getLsbD_zero] using hLo)
           (by rw [hE1Bv, ← hQKeyEq]; simpa [hSTBv, hHit, isZeroMask64, neZeroMask64, maskOf_getLsbD_zero] using hHi)

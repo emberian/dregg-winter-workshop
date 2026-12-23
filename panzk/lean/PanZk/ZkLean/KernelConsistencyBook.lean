@@ -49,6 +49,15 @@ structure AcceptedRun (H : Sponge64) (goal : Expr) where
   goalHash : HashOf H (· ∈ stmt) goal (readHash4 mem (root.arg0 + 4#64))
   closed : nPort mem (hdrBundle mem root.arg0) = 0#64
 
+/-- An entry for the type of every constant of `E`, constructors marked. `EnvEntry.canon` replaces the zero hashes. -/
+def typingEntries : List EnvEntry :=
+  E.consts.map fun ci => .typing ci.name (if isCtorConst E ci.name then 3#64 else 0#64) ci (.raw ci.lparams.length zeroHash256)
+
+/-- A receiver's check of those entries passes, so the root built from them (`envStatement_built`) states `E`. -/
+theorem typingEntries_say : ∀ en ∈ typingEntries, en.Says E := by
+  have h : typingEntries.all (EnvEntry.check E) = true := by decide +kernel
+  exact fun en hen => EnvEntry.says_of_check (List.all_eq_true.mp h en hen)
+
 /-- The blocks of the run and of its statement contain a hash event. -/
 def AcceptedRun.Event {H : Sponge64} {goal : Expr} (r : AcceptedRun H goal) : Prop :=
   ∃ blocks : List Block64, (∀ x ∈ blocks, TraceQueriedSponge zkLeanSemBook r.mem H x r.root) ∧
@@ -89,6 +98,6 @@ theorem runs_admit (tower : Tower.{w}) {H : Sponge64} (k : Nat) (runs : ∀ s �
     obtain ⟨M⟩ := tower N
     exact goal_floor M g
 
-#assert_std_axioms run_not_false runs_admit
+#assert_std_axioms typingEntries_say run_not_false runs_admit
 
 end PanZk.ZkLean.KernelConsistencyBook

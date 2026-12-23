@@ -52,7 +52,7 @@ impl HolGateStatement {
             .steps
             .get(target as usize)
             .ok_or_else(|| ZoleanError::InvalidWitness("HOL target step out of bounds".into()))?;
-        let (theory, goal_hash) = HolTheory::with_goal(d, step.hyps, step.concl);
+        let (theory, goal_hash) = HolTheory::with_goal(d, step.hyps, step.concl)?;
         Ok(Self { theory, goal_hash })
     }
 

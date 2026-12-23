@@ -382,6 +382,150 @@ theorem citedBody_sound {H : Sponge64} {Q : Block64 → Prop} (hH : SpongeInjOn 
 def EnvTreeCommits (H : Sponge64) {d : Nat} (tree : MerkleTree H d) (entries : List EnvEntry) : Prop :=
   ∀ i < 2 ^ d, tree.getLeaf i = ((entries[i]?).map (EnvEntry.hash H)).getD zeroHash256
 
+/-- The tree of depth `d` over the entries' hashes, zero past them. -/
+def buildEnvTree (H : Sponge64) (d : Nat) (entries : List EnvEntry) : MerkleTree H d :=
+  merkleOfLeaves H d fun i => ((entries[i]?).map (EnvEntry.hash H)).getD zeroHash256
+
+theorem buildEnvTree_commits (H : Sponge64) (d : Nat) (entries : List EnvEntry) :
+    EnvTreeCommits H (buildEnvTree H d entries) entries :=
+  fun i hi => getLeaf_merkleOfLeaves H d _ i hi
+
+/-! ## Entries that carry canonical hashes
+
+A publisher hashes each committed expression over some environment `env₀`, which decides only the constructor bits of the
+summary words (the exporter leaves them clear, as an `env₀` without constructors does). `EnvEntry.canon` puts those
+hashes in an entry, `EnvEntry.blocks` lists the blocks hashed for it, and `EnvEntry.Says` is the entry's claim about
+`env` with no hash in it. -/
+
+/-- The body with the canonical hash of the expression it commits. -/
+def EnvBody.canon (H : Sponge64) (env₀ : Env) (lps : List Nat) (e : Expr) : EnvBody → EnvBody
+  | .inst us _ => .inst us (exprHash H env₀ (e.instLevels lps us))
+  | .raw n _ => .raw n (exprHash H env₀ e)
+
+/-- The blocks hashed in committing the body. -/
+def EnvBody.blocks (H : Sponge64) (env₀ : Env) (lps : List Nat) (e : Expr) : EnvBody → List Block64
+  | .inst us _ => hashPairBlock (lvlListHash H us) (exprHash H env₀ (e.instLevels lps us)) ::
+      (lvlListHashBlocks H us ++ exprHashBlocks H env₀ (e.instLevels lps us))
+  | .raw _ _ => exprHashBlocks H env₀ e
+
+/-- The body has the declaration's arity, and the numbers in what it commits fit in words. -/
+def EnvBody.Fits (lps : List Nat) (e : Expr) (bd : EnvBody) : Prop :=
+  bd.arity = lps.length ∧ bd.arity < 256 ∧
+  match bd with
+  | .inst us _ => (∀ u ∈ us, levelBounded64 u) ∧ exprBounded64 (e.instLevels lps us)
+  | .raw _ _ => exprBounded64 e
+
+theorem EnvBody.canon_ok (H : Sponge64) (env₀ : Env) {lps : List Nat} {e : Expr} {bd : EnvBody} (h : bd.Fits lps e) :
+    (bd.canon H env₀ lps e).Ok H (· ∈ bd.blocks H env₀ lps e) lps e := by
+  cases bd with
+  | inst us h₀ =>
+    obtain ⟨h1, h2, h3, h4⟩ := h
+    exact ⟨h1, h2, ⟨rfl, fun x hx => List.mem_cons_of_mem _ (List.mem_append_left _ hx), h3⟩,
+      hashOf_exprHash H _ env₀ _ h4 fun x hx => List.mem_cons_of_mem _ (List.mem_append_right _ hx),
+      fun _ => List.mem_cons_self⟩
+  | raw n h₀ => exact ⟨h.1, h.2.1, hashOf_exprHash H _ env₀ _ h.2.2 fun _ hx => hx⟩
+
+/-- The entry with canonical hashes. -/
+def EnvEntry.canon (H : Sponge64) (env₀ : Env) : EnvEntry → EnvEntry
+  | .typing c kind ci bd => .typing c kind ci (bd.canon H env₀ ci.lparams ci.type)
+  | .delta c kind lps v bd => .delta c kind lps v (bd.canon H env₀ lps v)
+  | .schema r k w lps ri rule bd => .schema r k w lps ri rule (bd.canon H env₀ lps rule.rhs)
+  | .nat n z s a m => .nat n z s a m
+  | .sub e _ => .sub e (exprHash H env₀ e)
+  | .pad => .pad
+
+/-- The blocks hashed under the entry's canonical leaf. -/
+def EnvEntry.blocks (H : Sponge64) (env₀ : Env) (en : EnvEntry) : List Block64 :=
+  ((en.canon H env₀).block H).toList ++
+  match en with
+  | .typing _ _ ci bd => bd.blocks H env₀ ci.lparams ci.type
+  | .delta _ _ lps v bd => bd.blocks H env₀ lps v
+  | .schema _ k w lps _ rule bd =>
+      let bd' := bd.canon H env₀ lps rule.rhs
+      schemaBlock w k bd'.arity (bd'.commit H) :: bd.blocks H env₀ lps rule.rhs
+  | .sub e _ => exprHashBlocks H env₀ e
+  | .nat .. | .pad => []
+
+/-- What the entry claims of `env`. -/
+def EnvEntry.Says (env : Env) : EnvEntry → Prop
+  | .typing c kind ci bd => c < 2 ^ 64 ∧ env.find? c = some ci ∧ bd.Fits ci.lparams ci.type ∧
+      (kind &&& 0xFF#64 = 3#64 → isCtorConst env c = true)
+  | .delta c _ lps v bd => c < 2 ^ 64 ∧ env.defnVal? c = some (lps, v) ∧ bd.Fits lps v
+  | .schema r k w lps ri rule bd => r < 2 ^ 64 ∧ k < 2 ^ 64 ∧ env.recInfo? r = some (lps, ri) ∧
+      List.find? (fun rr => rr.ctor == k) ri.rules = some rule ∧ bd.Fits lps rule.rhs ∧
+      (w &&& 0xFFFF#64).toNat = ri.nparams + ri.nmotives + ri.nminors + ri.nindices ∧
+      ((w >>> 16) &&& 0xFFFF#64).toNat = ri.nparams + rule.nfields ∧
+      ((w >>> 32) &&& 0xFFFF#64).toNat = ri.nparams + ri.nmotives + ri.nminors ∧
+      (w >>> 48).toNat = ri.nparams
+  | .nat n z s a m => n < 2 ^ 64 ∧ z < 2 ^ 64 ∧ s < 2 ^ 64 ∧ a < 2 ^ 64 ∧ m < 2 ^ 64 ∧ env.natIds = some (n, z, s) ∧
+      NatOpOk env a (· + ·) ∧ NatOpOk env m (· * ·)
+  | .sub e _ => exprBounded64 e ∧ e.bvarRange = 0 ∧ e.hasFVar = false ∧ ∀ l ∈ e.levels, Level.params l = []
+  | .pad => True
+
+/-- An entry that says something true of `env` is a good leaf once it carries canonical hashes. -/
+theorem EnvEntry.canon_ok (H : Sponge64) (env₀ : Env) {env : Env} {en : EnvEntry} (h : en.Says env) :
+    (en.canon H env₀).Ok H (· ∈ en.blocks H env₀) env := by
+  refine ⟨?_, fun x hx => List.mem_append_left _ (by rw [hx]; exact List.mem_singleton_self x)⟩
+  cases en with
+  | typing c kind ci bd =>
+    exact ⟨h.1, h.2.1, (bd.canon_ok H env₀ h.2.2.1).mono fun _ hx => List.mem_append_right _ hx, h.2.2.2⟩
+  | delta c kind lps v bd =>
+    exact ⟨h.1, h.2.1, (bd.canon_ok H env₀ h.2.2).mono fun _ hx => List.mem_append_right _ hx⟩
+  | schema r k w lps ri rule bd =>
+    obtain ⟨a1, a2, a3, a4, a5, a6, a7, a8, a9⟩ := h
+    exact ⟨a1, a2, a3, a4,
+      (bd.canon_ok H env₀ a5).mono fun _ hx => List.mem_append_right _ (List.mem_cons_of_mem _ hx),
+      a6, a7, a8, a9, List.mem_append_right _ List.mem_cons_self⟩
+  | nat => exact h
+  | sub e h₀ => exact ⟨hashOf_exprHash H _ env₀ e h.1 fun _ hx => List.mem_append_right _ hx, h.2⟩
+  | pad => trivial
+
+instance decidableLevelBounded64 : (l : Level) → Decidable (levelBounded64 l)
+  | .zero => .isTrue trivial
+  | .succ u => decidableLevelBounded64 u
+  | .max a b | .imax a b => @instDecidableAnd _ _ (decidableLevelBounded64 a) (decidableLevelBounded64 b)
+  | .param p => Nat.decLt p _
+
+instance decidableExprBounded64 : (e : Expr) → Decidable (exprBounded64 e)
+  | .bvar i | .fvar i => Nat.decLt i _
+  | .sort u => decidableLevelBounded64 u
+  | .const c us => inferInstanceAs (Decidable (c < 2 ^ 64 ∧ ∀ u ∈ us, levelBounded64 u))
+  | .app f a | .lam f a | .forallE f a => @instDecidableAnd _ _ (decidableExprBounded64 f) (decidableExprBounded64 a)
+  | .letE t v b => @instDecidableAnd _ _ (decidableExprBounded64 t)
+      (@instDecidableAnd _ _ (decidableExprBounded64 v) (decidableExprBounded64 b))
+  | .lit (.natVal n) => Nat.decLt n _
+  | .proj s i x => @instDecidableAnd _ _ (Nat.decLt s _) (@instDecidableAnd _ _ (Nat.decLt i _) (decidableExprBounded64 x))
+
+instance (lps : List Nat) (e : Expr) : (bd : EnvBody) → Decidable (bd.Fits lps e)
+  | .inst us h => inferInstanceAs (Decidable ((EnvBody.inst us h).arity = lps.length ∧ (EnvBody.inst us h).arity < 256 ∧
+      (∀ u ∈ us, levelBounded64 u) ∧ exprBounded64 (e.instLevels lps us)))
+  | .raw n h => inferInstanceAs (Decidable ((EnvBody.raw n h).arity = lps.length ∧ (EnvBody.raw n h).arity < 256 ∧
+      exprBounded64 e))
+
+/-- The receiver's check of an entry against its own `env`. It refuses a `Nat` entry: that its two operations compute on
+literals (`NatOpOk`) is a statement about typing derivations, and takes a proof. -/
+def EnvEntry.check (env : Env) : EnvEntry → Bool
+  | .typing c kind ci bd => decide (c < 2 ^ 64 ∧ env.find? c = some ci ∧ bd.Fits ci.lparams ci.type ∧
+      (kind &&& 0xFF#64 = 3#64 → isCtorConst env c = true))
+  | .delta c _ lps v bd => decide (c < 2 ^ 64 ∧ env.defnVal? c = some (lps, v) ∧ bd.Fits lps v)
+  | .schema r k w lps ri rule bd => decide (r < 2 ^ 64 ∧ k < 2 ^ 64 ∧ env.recInfo? r = some (lps, ri) ∧
+      List.find? (fun rr => rr.ctor == k) ri.rules = some rule ∧ bd.Fits lps rule.rhs ∧
+      (w &&& 0xFFFF#64).toNat = ri.nparams + ri.nmotives + ri.nminors + ri.nindices ∧
+      ((w >>> 16) &&& 0xFFFF#64).toNat = ri.nparams + rule.nfields ∧
+      ((w >>> 32) &&& 0xFFFF#64).toNat = ri.nparams + ri.nmotives + ri.nminors ∧
+      (w >>> 48).toNat = ri.nparams)
+  | .nat .. => false
+  | .sub e _ => decide (exprBounded64 e ∧ e.bvarRange = 0 ∧ e.hasFVar = false ∧ ∀ l ∈ e.levels, Level.params l = [])
+  | .pad => true
+
+theorem EnvEntry.says_of_check {env : Env} {en : EnvEntry} (h : en.check env = true) : en.Says env := by
+  cases en with
+  | nat => cases h
+  | pad => trivial
+  | _ =>
+    simp only [EnvEntry.check, decide_eq_true_eq] at h
+    exact h
+
 /-- The contract of `R_2`: the hash at `leaf` climbs to the hash the request names, at the depth in
 the low 16 bits of the request's first word. -/
 def OpenContract (H : Sponge64) (Q : Block64 → Prop) (mem : Heap) (leaf req : BitVec 64) : Prop :=
@@ -447,4 +591,7 @@ end PanZk.ZkLean.SemVmBookSound
 #assert_std_axioms
   PanZk.ZkLean.SemVmBookSound.lvlListEq_step
   PanZk.ZkLean.SemVmBookSound.citedBody_sound
+  PanZk.ZkLean.SemVmBookSound.buildEnvTree_commits
+  PanZk.ZkLean.SemVmBookSound.EnvEntry.canon_ok
+  PanZk.ZkLean.SemVmBookSound.EnvEntry.says_of_check
   PanZk.ZkLean.SemVmBookSound.envLeaf_entry

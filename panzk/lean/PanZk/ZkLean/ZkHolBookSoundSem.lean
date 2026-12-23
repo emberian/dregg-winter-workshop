@@ -571,6 +571,82 @@ def HolTheoryTreeCommits {thDepth : Nat} (H : Sponge64) (tb : Tables)
     | some (hs, c) => holAxiomLeafHash? H tb idx hs c = some (thTree.getLeaf idx)
     | none => thTree.getLeaf idx = zeroHash256
 
+/-- The leaf hashes of `axs`, the first at index `start`. -/
+def holTheoryLeaves? (H : Sponge64) (tb : Tables) : Nat → List (List Term × Term) → Option (List Hash256)
+  | _, [] => some []
+  | start, (hs, c) :: rest => do
+    let h ← holAxiomLeafHash? H tb start hs c
+    let t ← holTheoryLeaves? H tb (start + 1) rest
+    some (h :: t)
+
+theorem holTheoryLeaves?_get {H : Sponge64} {tb : Tables} :
+    ∀ {axs : List (List Term × Term)} {start : Nat} {ls : List Hash256}, holTheoryLeaves? H tb start axs = some ls →
+      ∀ i, match axs[i]? with
+        | some (hs, c) => ∃ h, holAxiomLeafHash? H tb (start + i) hs c = some h ∧ ls[i]? = some h
+        | none => ls[i]? = none
+  | [], _, ls, h, i => by
+    simp only [holTheoryLeaves?, Option.some.injEq] at h
+    subst h; simp
+  | (hs, c) :: rest, start, ls, h, i => by
+    simp only [holTheoryLeaves?, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.some.injEq] at h
+    obtain ⟨h0, e0, t, et, rfl⟩ := h
+    cases i with
+    | zero => exact ⟨h0, e0, rfl⟩
+    | succ i =>
+      have ih := holTheoryLeaves?_get et i
+      simp only [List.getElem?_cons_succ]
+      rw [show start + (i + 1) = start + 1 + i by omega]
+      exact ih
+
+theorem holTheoryLeaves?_isSome {H : Sponge64} {tb : Tables} :
+    ∀ (axs : List (List Term × Term)) (start : Nat),
+      (∀ i hs c, axs[i]? = some (hs, c) → (holAxiomLeafHash? H tb (start + i) hs c).isSome) →
+      (holTheoryLeaves? H tb start axs).isSome
+  | [], _, _ => rfl
+  | (hs, c) :: rest, start, h => by
+    obtain ⟨h0, e0⟩ := Option.isSome_iff_exists.mp (h 0 hs c rfl)
+    obtain ⟨t, et⟩ := Option.isSome_iff_exists.mp (holTheoryLeaves?_isSome rest (start + 1) fun i hs' c' hi => by
+      rw [show start + 1 + i = start + (i + 1) by omega]
+      exact h (i + 1) hs' c' hi)
+    rw [Nat.add_zero] at e0
+    simp [holTheoryLeaves?, e0, et]
+
+/-- The tree of depth `thDepth` over the axioms' leaf hashes, zero past them. There is none when the axioms do not fit
+or one of them uses a name outside `tb`. -/
+def buildHolTheoryTree (H : Sponge64) (tb : Tables) (thDepth : Nat) (theoryAxioms : List (List Term × Term)) :
+    Option (MerkleTree H thDepth) :=
+  if theoryAxioms.length ≤ 2 ^ thDepth then
+    (holTheoryLeaves? H tb 0 theoryAxioms).map fun ls => merkleOfLeaves H thDepth fun i => (ls[i]?).getD zeroHash256
+  else none
+
+/-- **The built tree commits the theory.** -/
+theorem buildHolTheoryTree_commits {H : Sponge64} {tb : Tables} {thDepth : Nat}
+    {theoryAxioms : List (List Term × Term)} {thTree : MerkleTree H thDepth}
+    (h : buildHolTheoryTree H tb thDepth theoryAxioms = some thTree) :
+    HolTheoryTreeCommits H tb thTree theoryAxioms := by
+  unfold buildHolTheoryTree at h
+  split at h
+  · next hlen =>
+    obtain ⟨ls, hls, rfl⟩ := Option.map_eq_some_iff.mp h
+    refine ⟨hlen, fun i hi => ?_⟩
+    have hg := holTheoryLeaves?_get hls i
+    rw [getLeaf_merkleOfLeaves H thDepth _ i hi]
+    split at hg
+    · obtain ⟨x, h1, h2⟩ := hg
+      rw [h2]
+      rw [Nat.zero_add] at h1
+      exact h1
+    · rw [hg]; rfl
+  · cases h
+
+/-- The tree exists when the axioms fit and each has a leaf hash. -/
+theorem buildHolTheoryTree_isSome {H : Sponge64} {tb : Tables} {thDepth : Nat}
+    {theoryAxioms : List (List Term × Term)} (hlen : theoryAxioms.length ≤ 2 ^ thDepth)
+    (hhash : ∀ i hs c, theoryAxioms[i]? = some (hs, c) → (holAxiomLeafHash? H tb i hs c).isSome) :
+    (buildHolTheoryTree H tb thDepth theoryAxioms).isSome := by
+  simp only [buildHolTheoryTree, hlen, ↓reduceIte, Option.isSome_map]
+  exact holTheoryLeaves?_isSome theoryAxioms 0 fun i hs c hi => by rw [Nat.zero_add]; exact hhash i hs c hi
+
 /-- Trace-scoped per-node semantic hash invariant established by `zhNodeSrc` (`R_4`). -/
 def NodeSemHashStep (H : Sponge64) (QRun : Block64 → Prop) (ar : List Node)
     (semAt : Nat → Hash256) (h : Nat) : Prop :=

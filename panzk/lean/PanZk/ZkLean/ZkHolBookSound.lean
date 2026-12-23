@@ -9,7 +9,8 @@ import PanZk.ZkLean.ZkHolRegionsStep
 `zkHolSemBook_regions_sound` puts the contracts of the twelve regions together. The run hashes a finite list of
 blocks (`traceBlocks`), and so does the statement (`holStatementBlocks`). Either two of these blocks collide, or
 the run hashed a theory leaf to zero (the value of an empty Merkle slot), or the header's sequent is derivable from
-the theory's axioms.
+the theory's axioms. `zkHolSemBook_built_theory_sound` is the form a receiver uses, with the theory's tree computed from
+its axioms.
 -/
 
 namespace PanZk.ZkLean.SemVmBookSound
@@ -468,9 +469,63 @@ theorem zkHolSemBook_regions_sound
       tb hTbWf tablesDigest thDepth hthDepth thTree theoryAxioms hTree
       goalHyps goalConcl hClosed hThRoot hGoalHash⟩
 
+/-- `zkHolSemBook_regions_sound` for a theory whose tree the receiver builds (`buildHolTheoryTree`) from the axiom list and
+the name tables. -/
+theorem zkHolSemBook_built_theory_sound
+    (H : Sponge64) (mem : Heap) (rec : SRec)
+    (hsem : BookSem zkHolSemBook mem (SemSponge H) rec)
+    (hentry : rec.region = 0#64)
+    (hcarry : rec.carry = [])
+    (hok : rec.status = 0#64)
+    (tb : Tables) (hTbWf : HolTablesWf tb)
+    (tablesDigest : Digest48)
+    (thDepth : Nat) (hthDepth : thDepth < 30)
+    (thTree : MerkleTree H thDepth)
+    (theoryAxioms : List (List Term × Term))
+    (hBuilt : buildHolTheoryTree H tb thDepth theoryAxioms = some thTree)
+    (goalHyps : List Term) (goalConcl : Term)
+    (hClosed : (mem ((readHash4 mem (rec.arg0 + 2#64)).2.2.2 + 10#64)).1 = 0#64)
+    (hThRoot :
+      let (tr0, tr1, tr2, tr3) := readHash4 mem rec.arg0
+      let (tr4, tr5, _, _) := readHash4 mem (rec.arg0 + 2#64)
+      ({ lo := (tr0, tr1, tr2, tr3), w4 := tr4, w5 := tr5 } : Digest48) =
+        holTheoryRootHash48 H tb tablesDigest thDepth thTree.root)
+    (hGoalHash :
+      let (gh0, gh1, gh2, gh3) := readHash4 mem (rec.arg0 + 4#64)
+      let (gh4, gh5, _, _) := readHash4 mem (rec.arg0 + 6#64)
+      holSequentHash48? H tb goalHyps goalConcl =
+        some { lo := (gh0, gh1, gh2, gh3), w4 := gh4, w5 := gh5 }) :
+    ∃ traceBlocks : List Block64,
+      (∀ b ∈ traceBlocks, TraceQueriedSponge zkHolSemBook mem H b rec) ∧
+      (CollisionAmong H (fun b => b ∈ traceBlocks ∨
+          b ∈ holStatementBlocks H tb tablesDigest thTree theoryAxioms goalHyps goalConcl) ∨
+       HolEmptyLeafPreimageAmong H (· ∈ traceBlocks) ∨
+       (let bundlePtr := (readHash4 mem (rec.arg0 + 2#64)).2.2.2
+        let nNames := (mem (bundlePtr + 12#64)).1
+        let nStrs := (mem (bundlePtr + 12#64)).2
+        let tbExt := extendHolTables tb nNames.toNat nStrs.toNat
+        let D := extractHolDag mem bundlePtr tbExt
+        ∃ tHyps tConcl : Nat,
+          checkDag D = true ∧
+          exports D tHyps tConcl = true ∧
+          decL D.w.ar tb tHyps = goalHyps ∧
+          decTm D.w.ar tb tConcl = goalConcl ∧
+          Deriv theoryAxioms goalHyps goalConcl ∧
+          readHash4 mem rec.ret =
+            holClosedSettledRoot H
+              (holTheoryRootHash48 H tb tablesDigest thDepth thTree.root)
+              thDepth
+              { lo := readHash4 mem (rec.arg0 + 4#64)
+                w4 := (readHash4 mem (rec.arg0 + 6#64)).1
+                w5 := (readHash4 mem (rec.arg0 + 6#64)).2.1 }
+              rec.arg1)) :=
+  zkHolSemBook_regions_sound H mem rec hsem hentry hcarry hok tb hTbWf tablesDigest thDepth hthDepth thTree theoryAxioms
+    (buildHolTheoryTree_commits hBuilt) goalHyps goalConcl hClosed hThRoot hGoalHash
+
 end PanZk.ZkLean.SemVmBookSound
 
 #assert_std_axioms
   PanZk.ZkLean.SemVmBookSound.zkHolRootContract_implies_deriv
   PanZk.ZkLean.SemVmBookSound.zkHolSemBook_all_regions_satisfy
   PanZk.ZkLean.SemVmBookSound.zkHolSemBook_regions_sound
+  PanZk.ZkLean.SemVmBookSound.zkHolSemBook_built_theory_sound

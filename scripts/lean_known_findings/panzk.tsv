@@ -186,13 +186,9 @@ premise never established	PanZk.ZkLean.SemVmBook.SpongeInjOn
 premise never established	PanZk.ZkLean.SemVmBook.StrictlySorted128
 premise never established	PanZk.ZkLean.SemVmBookSound.CiteCommon
 premise never established	PanZk.ZkLean.SemVmBookSound.ENode
-premise never established	PanZk.ZkLean.SemVmBookSound.EnvBody.Ok
-premise never established	PanZk.ZkLean.SemVmBookSound.EnvEntry.Ok
 premise never established	PanZk.ZkLean.SemVmBookSound.EnvLeaf
 premise never established	PanZk.ZkLean.SemVmBookSound.EnvTableSorted
-premise never established	PanZk.ZkLean.SemVmBookSound.EnvTreeCommits
 premise never established	PanZk.ZkLean.SemVmBookSound.FactInv
-premise never established	PanZk.ZkLean.SemVmBookSound.HolTheoryTreeCommits
 premise never established	PanZk.ZkLean.SemVmBookSound.InstCodomain
 premise never established	PanZk.ZkLean.SemVmBookSound.InstPremise
 premise never established	PanZk.ZkLean.SemVmBookSound.IsOp
@@ -446,11 +442,6 @@ proof[unused-hypothesis]	PanZk.Passkey.GlueSound.getD_cdj
 proof[unused-hypothesis]	PanZk.Solana.BankOpen.changeRows_sound_read
 proof[unused-hypothesis]	PanZk.Solana.Blake3.chunkCv_part_binds
 proof[unused-hypothesis]	PanZk.ZkHol.HolToLean.lam_inh
-proof[unused-hypothesis]	PanZk.ZkLean.SemVmBookSound.encodeHolEnvKey64_parts
-proof[unused-hypothesis]	PanZk.ZkLean.SemVmBookSound.encodeHolEnvKey64_strict_sentinel_bounds
-proof[unused-hypothesis]	PanZk.ZkLean.SemVmBookSound.envTableSorted_lookFv_miss
-proof[unused-hypothesis]	PanZk.ZkLean.SemVmBookSound.envTableSorted_lookTy_miss
-proof[unused-hypothesis]	PanZk.ZkLean.SemVmBookSound.getLsbD_two_pow_ne
 proof[unused-hypothesis]	PanZk.Zkvm.HiddenPointer.gather_truth
 proof[unused-hypothesis]	PanZk.Zkvm.InferenceGateCell.view_inv
 proof[unused-hypothesis]	PanZk.Zkvm.SbpfChipletSound.copy_from

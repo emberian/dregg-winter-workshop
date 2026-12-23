@@ -20,6 +20,10 @@ multiplication that compute on literals (`NatOpOk`). `stmt` is the finite list o
 forming the two hashes. Certificates with import ports prove something else (the goal from
 hypotheses) and are outside it.
 
+`zkLeanSemBook_built_env_sound` is the form a receiver uses: `EnvStatement` is replaced by the entries' claims about
+`env` (`EnvEntry.Says`, which mentions no hash) and an equation between the header's root and the one computed from
+the entries (`envStatementRoot`).
+
 `zkLeanSemBook_reflect_sound` is the same for a run entered at `R_15`: the goal is then
 `floor (mk aS aE aN aX)` for the four action codes that the command word selects.
 -/
@@ -64,6 +68,35 @@ theorem EnvStatement.mono {H : Sponge64} {P P' : Block64 → Prop} (hs : ∀ x, 
     {tree : MerkleTree H d} {entries : List EnvEntry} {count : BitVec 64} {er : Hash256}
     (h : EnvStatement H P env tree entries count er) : EnvStatement H P' env tree entries count er :=
   ⟨h.depth, h.commits, fun en he => (h.ok en he).mono hs, fun x hx => hs x (h.treeBlocks x hx), hs _ h.rootBlock, h.root⟩
+
+/-- The tree that a publisher of `entries` commits to. -/
+def envStatementTree (H : Sponge64) (env₀ : Env) (d : Nat) (entries : List EnvEntry) : MerkleTree H d :=
+  buildEnvTree H d (entries.map (EnvEntry.canon H env₀))
+
+/-- The environment root: the first four words of a header for `entries`. -/
+def envStatementRoot (H : Sponge64) (env₀ : Env) (d : Nat) (entries : List EnvEntry) (count : BitVec 64) : Hash256 :=
+  H (envRootBlock d count (envStatementTree H env₀ d entries).root)
+
+/-- Every block hashed from the entries' expressions to the environment root. -/
+def envStatementBlocks (H : Sponge64) (env₀ : Env) (d : Nat) (entries : List EnvEntry) (count : BitVec 64) :
+    List Block64 :=
+  envRootBlock d count (envStatementTree H env₀ d entries).root ::
+    (merkleTreeBlocks (envStatementTree H env₀ d entries) ++ entries.flatMap (EnvEntry.blocks H env₀))
+
+/-- **The root built from entries that are true of `env` states `env`.** -/
+theorem envStatement_built (H : Sponge64) (env₀ : Env) {env : Env} {d : Nat} (hd : d < 30) {entries : List EnvEntry}
+    (hsays : ∀ en ∈ entries, en.Says env) (count : BitVec 64) :
+    EnvStatement H (· ∈ envStatementBlocks H env₀ d entries count) env (envStatementTree H env₀ d entries)
+      (entries.map (EnvEntry.canon H env₀)) count (envStatementRoot H env₀ d entries count) where
+  depth := hd
+  commits := buildEnvTree_commits H d _
+  ok := fun en hen => by
+    obtain ⟨en₀, h₀, rfl⟩ := List.mem_map.mp hen
+    exact (EnvEntry.canon_ok H env₀ (hsays en₀ h₀)).mono fun x hx =>
+      List.mem_cons_of_mem _ (List.mem_append_right _ (List.mem_flatMap.mpr ⟨en₀, h₀, hx⟩))
+  treeBlocks := fun _ hx => List.mem_cons_of_mem _ (List.mem_append_left _ hx)
+  rootBlock := List.mem_cons_self
+  root := rfl
 
 section Assembly
 variable {H : Sponge64} {Q : Block64 → Prop} {env : Env} {entries : List EnvEntry} {mem : Heap}
@@ -228,8 +261,38 @@ theorem zkLeanSemBook_reflect_sound (H : Sponge64) (mem : Heap) (rec : SRec) (hs
   obtain ⟨h1, h2, _⟩ := reflect_sound hInj F.envLeaf F.lvls F.exprs (fun _ _ _ hc => ran_openEntry hc) ⟨goal, hhash⟩ hS
   exact ⟨h2, pf, hhash.inj hInj h1 ▸ ht⟩
 
+/-- **Whole-book soundness for a statement the receiver builds.** The receiver has entries that are true of `env` and a
+goal, computes the environment root and the goal hash from them, and finds both in the header. An accepted closed run then
+gives a closed term of the goal over `env`, or one of the three events among the blocks of the run and of that
+computation. `env₀` and `env₁` decide the constructor bits of the hashed summary words, and nothing is asked of them. -/
+theorem zkLeanSemBook_built_env_sound (H : Sponge64) (mem : Heap) (rec : SRec)
+    (hsem : BookSem zkLeanSemBook mem (SemSponge H) rec) (hentry : rec.region = 0#64) (hok : rec.status = 0#64)
+    (env env₀ env₁ : Env) (d : Nat) (hd : d < 30) (entries : List EnvEntry) (hsays : ∀ en ∈ entries, en.Says env)
+    (count : BitVec 64) (hRoot : readHash4 mem rec.arg0 = envStatementRoot H env₀ d entries count)
+    (goalExpr : Expr) (hBounded : exprBounded64 goalExpr)
+    (hGoal : readHash4 mem (rec.arg0 + 4#64) = exprHash H env₁ goalExpr)
+    (hClosed : nPort mem (hdrBundle mem rec.arg0) = 0#64) :
+    ∃ traceBlocks : List Block64, (∀ x ∈ traceBlocks, TraceQueriedSponge zkLeanSemBook mem H x rec) ∧
+      (HashEvent H (fun x => x ∈ traceBlocks ∨
+          x ∈ envStatementBlocks H env₀ d entries count ++ exprHashBlocks H env₁ goalExpr) ∨
+        ((∃ pf : Expr, HasType ⟨env, []⟩ [] pf goalExpr) ∧
+          readHash4 mem rec.ret = zlSettledRoot H (envStatementRoot H env₀ d entries count) (mem (rec.arg0 + 2#64)).1
+            (mem (rec.arg0 + 2#64)).2 (BitVec.ofNat 64 d) (exprHash H env₁ goalExpr) (mem (rec.arg0 + 6#64)).1
+            (mem (rec.arg0 + 6#64)).2 rec.arg1)) := by
+  have hE := (envStatement_built H env₀ hd hsays count).mono fun x hx =>
+    List.mem_append_left (exprHashBlocks H env₁ goalExpr) hx
+  have hG := hashOf_exprHash H (· ∈ envStatementBlocks H env₀ d entries count ++ exprHashBlocks H env₁ goalExpr) env₁
+    goalExpr hBounded fun x hx => List.mem_append_right _ hx
+  rw [← hRoot] at hE
+  rw [← hGoal] at hG
+  have h := zkLeanSemBook_regions_sound H mem rec hsem hentry hok env _ _ count _ hE goalExpr hG hClosed
+  rw [hGoal] at h
+  exact h
+
 end PanZk.ZkLean.SemVmBookSound
 
 #assert_std_axioms
   PanZk.ZkLean.SemVmBookSound.zkLeanSemBook_regions_sound
   PanZk.ZkLean.SemVmBookSound.zkLeanSemBook_reflect_sound
+  PanZk.ZkLean.SemVmBookSound.envStatement_built
+  PanZk.ZkLean.SemVmBookSound.zkLeanSemBook_built_env_sound

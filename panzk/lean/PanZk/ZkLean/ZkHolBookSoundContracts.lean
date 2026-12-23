@@ -275,13 +275,13 @@ def StepEntryCert (H : Sponge64) (QRun : Block64 → Prop) (mem : Heap) (bundleP
            merkleClimb H leaf rawAux path = readHash4 mem bundlePtr))
 
 /-- Bit `j` of the 64-bit literal `2 ^ k` is clear for `j ≠ k`. -/
-theorem getLsbD_two_pow_ne {k j : Nat} (hk : k < 64) (hj : j ≠ k) :
+theorem getLsbD_two_pow_ne {k j : Nat} (hj : j ≠ k) :
     (BitVec.ofNat 64 (2 ^ k)).getLsbD j = false := by
   rw [BitVec.getLsbD_ofNat, Nat.testBit_two_pow]
   simp [Ne.symm hj]
 
 theorem encodeHolEnvKey64_parts (isFv : Bool) (envId key32 : Nat)
-    (hEnv : envId < 2 ^ 30) (hKey : key32 < 2 ^ 32) :
+    (hKey : key32 < 2 ^ 32) :
     (encodeHolEnvKey64 isFv envId key32 &&& 0xFFFFFFFF#64) = BitVec.ofNat 64 key32 ∧
     (encodeHolEnvKey64 isFv envId key32 >>> 32) =
       ((BitVec.ofNat 64 envId &&& 0x3FFFFFFF#64) |||
@@ -326,7 +326,7 @@ theorem decodeRawEnvEntry_encode (isFv : Bool) (envId key32 : Nat) (val : BitVec
     (hEnv : envId < 2 ^ 30) (hKey : key32 < 2 ^ 32) :
     decodeRawEnvEntry (encodeHolEnvKey64 isFv envId key32) val =
       { isFv := isFv, envId := envId, key32 := key32, val := val.toNat } := by
-  obtain ⟨hLo, hHi⟩ := encodeHolEnvKey64_parts isFv envId key32 hEnv hKey
+  obtain ⟨hLo, hHi⟩ := encodeHolEnvKey64_parts isFv envId key32 hKey
   unfold decodeRawEnvEntry
   dsimp only
   rw [hLo, hHi]
@@ -342,11 +342,11 @@ theorem decodeRawEnvEntry_encode (isFv : Bool) (envId key32 : Nat) (val : BitVec
     simp only [BitVec.getLsbD_and, BitVec.getLsbD_or, getLsbD_mask_pow2 30 i (by decide) hi]
     by_cases h30 : i < 30
     · have hc0 : (0x40000000#64 : BitVec 64).getLsbD i = false :=
-        getLsbD_two_pow_ne (k := 30) (by decide) (by omega)
+        getLsbD_two_pow_ne (k := 30) (by omega)
       have hc1 : (if isFv then 0x80000000#64 else (0#64 : BitVec 64)).getLsbD i = false := by
         cases isFv
         · simp
-        · exact getLsbD_two_pow_ne (k := 31) (by decide) (by omega)
+        · exact getLsbD_two_pow_ne (k := 31) (by omega)
       simp [h30, hc0, hc1]
     · have hpow : 2 ^ 30 ≤ 2 ^ i := Nat.pow_le_pow_right (by decide) (by omega)
       rw [getLsbD_ofNat_false_of_lt hi (Nat.lt_of_lt_of_le hEnv hpow)]
@@ -395,7 +395,6 @@ theorem decodeRawEnvEntry_encode (isFv : Bool) (envId key32 : Nat) (val : BitVec
   rw [hK, hE, hF]
 
 theorem encodeHolEnvKey64_strict_sentinel_bounds (isFv : Bool) (envId key32 : Nat)
-    (hEnv : envId < 2 ^ 30) (hKey : key32 < 2 ^ 32)
     (hNotMax : isFv = false ∨ key32 < 65536) :
     0 < (encodeHolEnvKey64 isFv envId key32).toNat ∧
     (encodeHolEnvKey64 isFv envId key32).toNat < 0xFFFFFFFFFFFFFFFF := by
@@ -501,11 +500,11 @@ theorem decodeRawEnvEntry_key_eq {key64 val : BitVec 64}
     · have hlt30 : i - 32 < 30 := by omega
       have hSubAdd : i - 32 + 32 = i := by omega
       have hc0 : (0x40000000#64 : BitVec 64).getLsbD (i - 32) = false :=
-        getLsbD_two_pow_ne (k := 30) (by decide) (by omega)
+        getLsbD_two_pow_ne (k := 30) (by omega)
       have hc1 : (if key64.getLsbD 63 then 0x80000000#64 else (0#64 : BitVec 64)).getLsbD (i - 32) = false := by
         cases key64.getLsbD 63
         · simp
-        · exact getLsbD_two_pow_ne (k := 31) (by decide) (by omega)
+        · exact getLsbD_two_pow_ne (k := 31) (by omega)
       simp only [hc0, hc1]
       simp [hlt30, hSubAdd]
     · by_cases hi62 : i = 62
@@ -627,7 +626,7 @@ theorem envTableSorted_lookTy_hit {mem : Heap} {bundlePtr : BitVec 64} {tbExt : 
   let nEnvAll := ((mem (bundlePtr + 13#64)).2 >>> 48).toNat
   let envCertArr := (mem (bundlePtr + 3#64)).2
   let envKey := fun i : Nat => (mem (mem (envCertArr + BitVec.ofNat 64 i)).2).1
-  obtain ⟨hPos, hLtMax⟩ := encodeHolEnvKey64_strict_sentinel_bounds false eid s hEid hS (Or.inl rfl)
+  obtain ⟨hPos, hLtMax⟩ := encodeHolEnvKey64_strict_sentinel_bounds false eid s (Or.inl rfl)
   have heNe0 : eIdx ≠ 0 := by
     intro h0; subst h0; change envKey 0 = _ at hKeyHit; rw [show envKey 0 = 0#64 from hK0] at hKeyHit
     rw [← hKeyHit] at hPos; simp at hPos
@@ -690,7 +689,6 @@ theorem envTableSorted_lookTy_hit {mem : Heap} {bundlePtr : BitVec 64} {tbExt : 
 theorem envTableSorted_lookTy_miss {mem : Heap} {bundlePtr : BitVec 64} {tbExt : Tables}
     (hSort : EnvTableSorted mem bundlePtr)
     {eid s eIdx : Nat}
-    (hEid : eid < 2 ^ 30) (hS : s < 2 ^ 32)
     (heIdx1 : eIdx + 1 < ((mem (bundlePtr + 13#64)).2 >>> 48).toNat)
     (hLo : (mem (mem ((mem (bundlePtr + 3#64)).2 + BitVec.ofNat 64 eIdx)).2).1.toNat <
       (encodeHolEnvKey64 false eid s).toNat)
@@ -769,7 +767,7 @@ theorem envTableSorted_lookFv_hit {mem : Heap} {bundlePtr : BitVec 64} {tbExt : 
   let nEnvAll := ((mem (bundlePtr + 13#64)).2 >>> 48).toNat
   let envCertArr := (mem (bundlePtr + 3#64)).2
   let envKey := fun i : Nat => (mem (mem (envCertArr + BitVec.ofNat 64 i)).2).1
-  obtain ⟨hPos, hLtMax⟩ := encodeHolEnvKey64_strict_sentinel_bounds true eid src hEid hSrc32 (Or.inr hSrc16)
+  obtain ⟨hPos, hLtMax⟩ := encodeHolEnvKey64_strict_sentinel_bounds true eid src (Or.inr hSrc16)
   have heNe0 : eIdx ≠ 0 := by
     intro h0; subst h0; change envKey 0 = _ at hKeyHit; rw [show envKey 0 = 0#64 from hK0] at hKeyHit
     rw [← hKeyHit] at hPos; simp at hPos
@@ -833,8 +831,6 @@ theorem envTableSorted_lookFv_miss {mem : Heap} {bundlePtr : BitVec 64} {tbExt :
     (hSort : EnvTableSorted mem bundlePtr)
     (hT : tablesOk (extractHolArena mem bundlePtr) tbExt = true)
     {eid src vn vty eIdx : Nat}
-    (hEid : eid < 2 ^ 30)
-    (hSrc : src < (extractHolArena mem bundlePtr).length)
     (hViewSrc : viewAt (extractHolArena mem bundlePtr) src = .fvar vn vty)
     (heIdx1 : eIdx + 1 < ((mem (bundlePtr + 13#64)).2 >>> 48).toNat)
     (hLo : (mem (mem ((mem (bundlePtr + 3#64)).2 + BitVec.ofNat 64 eIdx)).2).1.toNat <

@@ -64,6 +64,12 @@ impl<'a> Toks<'a> {
     fn usize(&mut self) -> Result<usize, ZkLeanError> {
         Ok(self.num()? as usize)
     }
+    fn end(&mut self) -> Result<(), ZkLeanError> {
+        match self.it.next() {
+            None => Ok(()),
+            Some(w) => Err(ZkLeanError::Parse(format!("trailing words from {w}"))),
+        }
+    }
 }
 
 /// The flat tables of one certificate (`ZLWIT` v1): each entry with the index of the kind it
@@ -95,6 +101,7 @@ impl ZkLeanTables {
                 tables[i].push((k, vals));
             }
         }
+        t.end()?;
         Ok(ZkLeanTables { pub_io, tables })
     }
 }
@@ -107,9 +114,7 @@ pub fn parse_zlpub(s: &str) -> Result<Vec<u64>, ZkLeanError> {
     t.expect("pubio")?;
     let n = t.usize()?;
     let words = (0..n).map(|_| t.num()).collect::<Result<_, _>>()?;
-    if t.it.next().is_some() {
-        return Err(ZkLeanError::Parse("trailing words".into()));
-    }
+    t.end()?;
     Ok(words)
 }
 
@@ -133,5 +138,13 @@ mod tests {
         let fr = parse_zlpub(FLOORREF_PUB).expect("floorref zlpub");
         assert_ne!(up, fr);
         assert!(parse_zlpub(&format!("{UPGRADE_PUB} 99")).is_err());
+    }
+
+    #[test]
+    fn zlwit_with_trailing_words_is_refused() {
+        for extra in ["0", "p 1 2 3 4", "L 0", "ZLWIT 1"] {
+            assert!(matches!(ZkLeanTables::parse(&format!("{DEFAULT_WIT} {extra}")), Err(ZkLeanError::Parse(_))));
+        }
+        assert_eq!(ZkLeanTables::parse(&format!("{DEFAULT_WIT}\n \n")), ZkLeanTables::parse(DEFAULT_WIT));
     }
 }

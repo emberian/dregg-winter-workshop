@@ -113,14 +113,13 @@ pub(super) fn exprs(w: &ZoleanWitness, lvls: &[CertLevel]) -> Result<Vec<CertExp
         .collect())
 }
 
-pub(super) fn hol(ar: &[HolNode]) -> Vec<[u64; 4]> {
+pub(super) fn hol(ar: &[HolNode]) -> Result<Vec<[u64; 4]>, ZoleanError> {
     let input: Vec<_> = ar.iter().map(HolNode::pack).collect();
     let mut output = vec![[0; 4]; ar.len()];
-    assert!(
-        lean_ffi::run(2, &[], input.as_flattened(), output.as_flattened_mut()),
-        "HOL child out of bounds/order"
-    );
-    output
+    if !lean_ffi::run(2, &[], input.as_flattened(), output.as_flattened_mut()) {
+        return Err(ZoleanError::InvalidWitness("HOL child out of bounds/order".into()));
+    }
+    Ok(output)
 }
 
 #[cfg(test)]
@@ -263,12 +262,12 @@ mod tests {
             })
             .collect();
         for ar in [&[][..], &nodes[..], &dag.w.ar[..]] {
-            assert_eq!(hol(ar), hol_node_sem_hash_rust(ar));
+            assert_eq!(hol(ar).unwrap(), hol_node_sem_hash_rust(ar).unwrap());
         }
     }
 
     #[test]
-    fn hol_invalid_handles_panic() {
+    fn hol_invalid_handles_are_refused() {
         for (a, b, c) in [(1, 0, 0), (0, 2, 0), (0, 0, u32::MAX)] {
             let ar = [
                 HolNode {
@@ -286,8 +285,8 @@ mod tests {
                     c,
                 },
             ];
-            assert!(std::panic::catch_unwind(|| hol_node_sem_hash_rust(&ar)).is_err());
-            assert!(std::panic::catch_unwind(|| hol(&ar)).is_err());
+            assert!(matches!(hol_node_sem_hash_rust(&ar), Err(ZoleanError::InvalidWitness(_))));
+            assert!(matches!(hol(&ar), Err(ZoleanError::InvalidWitness(_))));
         }
     }
 
@@ -362,7 +361,7 @@ mod tests {
         );
         let (dag, target) = upgrade_gate_dag(GateStep::New).unwrap();
         let ar = &dag.w.ar;
-        assert_eq!(hol(ar), hol_node_sem_hash_rust(ar));
+        assert_eq!(hol(ar).unwrap(), hol_node_sem_hash_rust(ar).unwrap());
         let st = HolGateStatement::from_dag(&dag, target).unwrap();
         let step = &dag.steps[target as usize];
         assert_eq!(st.goal_hash, hol_sequent_hash48(ar, step.hyps, step.concl));

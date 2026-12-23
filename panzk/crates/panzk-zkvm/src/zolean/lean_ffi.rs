@@ -38,16 +38,8 @@ thread_local! {
     };
 }
 
-/// Run `f` on this thread as a Lean thread: every thread that calls into the statically linked
-/// Lean code (these kernels, `solana_slot`'s receiver) is initialized once, here.
-pub(crate) fn on_lean_thread<R>(f: impl FnOnce() -> R) -> R {
-    THREAD.with(|_| f())
-}
-
-pub(super) fn run(kind: u32, levels: &[u64], input: &[u64], output: &mut [u64]) -> bool {
-    if output.is_empty() {
-        return input.is_empty() && kind <= 2;
-    }
+/// Initialize the runtime and the kernels' modules, once per process.
+fn ensure_init() {
     static INIT: Once = Once::new();
     // SAFETY: serialize initialization of the statically linked Lean modules.
     INIT.call_once(|| {
@@ -57,7 +49,21 @@ pub(super) fn run(kind: u32, levels: &[u64], input: &[u64], output: &mut [u64]) 
             "Lean module initialization failed"
         )
     });
-    THREAD.with(|_| {
+}
+
+/// Run `f` on this thread as a Lean thread: every thread that calls into the statically linked
+/// Lean code (these kernels, `solana_slot`'s receiver) is initialized once, here, after the modules.
+pub(crate) fn on_lean_thread<R>(f: impl FnOnce() -> R) -> R {
+    ensure_init();
+    THREAD.with(|_| f())
+}
+
+pub(super) fn run(kind: u32, levels: &[u64], input: &[u64], output: &mut [u64]) -> bool {
+    ensure_init();
+    if output.is_empty() {
+        return input.is_empty() && kind <= 2;
+    }
+    on_lean_thread(|| {
         // SAFETY: byte sizes describe the borrowed slices exactly. No buffer
         // aliases the output, and the bridge retains no pointers on return.
         let copies = unsafe {

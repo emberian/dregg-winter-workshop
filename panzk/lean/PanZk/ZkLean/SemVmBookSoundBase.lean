@@ -242,6 +242,24 @@ theorem hash256_of_words {u v : Hash256}
 
 /-! ## 2. Trace-Scoped Merkle Tree & Climb Soundness (`merkleClimb_sound_on`) -/
 
+/-- The tree of depth `d` whose leaf `i` is `f i`. -/
+def merkleOfLeaves (H : Sponge64) : (d : Nat) → (Nat → Hash256) → MerkleTree H d
+  | 0, f => .leaf (f 0)
+  | d + 1, f => .branch (merkleOfLeaves H d f) (merkleOfLeaves H d fun i => f (2 ^ d + i))
+
+theorem getLeaf_merkleOfLeaves (H : Sponge64) : ∀ (d : Nat) (f : Nat → Hash256) (i : Nat), i < 2 ^ d →
+    (merkleOfLeaves H d f).getLeaf i = f i
+  | 0, f, i, hi => by
+    have h0 : i = 0 := by simpa using hi
+    rw [h0]; rfl
+  | d + 1, f, i, hi => by
+    simp only [merkleOfLeaves, MerkleTree.getLeaf]
+    split
+    · next h => exact getLeaf_merkleOfLeaves H d f i h
+    · next h =>
+      rw [getLeaf_merkleOfLeaves H d _ (i - 2 ^ d) (by rw [Nat.pow_succ] at hi; omega)]
+      congr 1; omega
+
 /-- All internal pair-compression blocks hashed when forming `tree.root`. -/
 def merkleTreeBlocks {H : Sponge64} : {d : Nat} → MerkleTree H d → List Block64
   | 0, .leaf _ => []
@@ -302,7 +320,7 @@ private theorem list_snoc_of_ne_nil' {α : Type} :
 
 /-- **Trace-Scoped Merkle Opening Soundness (`merkleClimb_sound_on`):**
 Assuming `SpongeInjOn H Q` ONLY on `Q` containing `merkleTreeBlocks tree` and
-`merkleClimbBlocks H leaf idx path` (zero global `SpongeCollisionFree H`), an accepted Merkle
+`merkleClimbBlocks H leaf idx path`, an accepted Merkle
 path authenticates `leaf = tree.getLeaf idx`. -/
 theorem merkleClimb_sound_on {H : Sponge64} {Q : Block64 → Prop} (hH : SpongeInjOn H Q) :
     ∀ {d : Nat} (tree : MerkleTree H d) (leaf : Hash256) (idx : Nat) (path : List Hash256),
@@ -601,8 +619,8 @@ private theorem exprHash_tag_eq_on {H : Sponge64} {Q : Block64 → Prop} (hH : S
   simpa only [exprSummaryWord_tag_mod] using this
 
 /-- **Trace-Scoped `exprHash` Injectivity (`exprHash_inj_on`):**
-Assuming `SpongeInjOn H Q` ONLY on `exprHashBlocks H env e₁` and `exprHashBlocks H env e₂`
-(zero global `SpongeCollisionFree H`), `exprHash H env e₁ = exprHash H env e₂` implies `e₁ = e₂`. -/
+Assuming `SpongeInjOn H Q` ONLY on `exprHashBlocks H env e₁` and `exprHashBlocks H env e₂`,
+`exprHash H env e₁ = exprHash H env e₂` implies `e₁ = e₂`. -/
 theorem exprHash_inj_on {H : Sponge64} {Q : Block64 → Prop} (hH : SpongeInjOn H Q) (env : Env) :
     ∀ {e₁ e₂ : Expr},
       (∀ b ∈ exprHashBlocks H env e₁, Q b) →
