@@ -34,6 +34,8 @@
 //!   its members release for the batch they lock, and what an order that does not open pays (`SlotEncryption.lean`);
 //! * [`samasika`]: who may make a slot's block, by a draw that stays private until the block is out, and which chain to follow
 //!   (`Samasika/*.lean`, `SamasikaBook.lean`);
+//! * [`samasika_keys`]: a producer's key, which forgets the slots behind it, and the file it lives in
+//!   (`Samasika/KeySchedule.lean`, `Samasika/ForwardSecure.lean`);
 //! * [`economics`]: what an action pays, and how much a bonded sequencer may promise (`SequencerEconomics.lean`);
 //! * `simulator` (tests): an instance over several epochs with people in it who cheat;
 //! * [`operator`]: committee certificates and hand-offs, and the operator's faults
@@ -67,6 +69,7 @@ pub mod private_l3;
 pub mod qwen_gate;
 pub mod routed_nullifiers;
 pub mod samasika;
+pub mod samasika_keys;
 pub mod sealed_queue;
 pub mod self_upgrade;
 pub mod shielded_amm;

@@ -7,6 +7,7 @@ import PanZk.Zkvm.ProofFission.OrderbookSound
 import PanZk.Zkvm.SamasikaBook.Sound
 import PanZk.Zkvm.SamasikaBook.SpanSound
 import PanZk.Zkvm.SamasikaBook.Vectors
+import PanZk.Zkvm.Samasika.KeyBlocks
 
 /-! `panzk-semstate-emit OUT_DIR`: the SemVM state books (`SVS1`: a book with its plain and
 oblivious state entries) that `panzk-zkvm` embeds, and `state_book_digests.txt`, one line per
@@ -21,7 +22,8 @@ book: its file name and the digest that names it in a statement.
 * `samasika_block.semstate`: one block of a Samasika chain (`PanZk.Zkvm.Samasika.Book.samasikaStateBook`).
 * `samasika_span.semstate`: a span of blocks of a Samasika chain (`PanZk.Zkvm.Samasika.Book.samasikaSpanStateBook`).
 
-Beside them `samasika_vectors.txt`, known answers of the consensus rules (`PanZk.Zkvm.Samasika.Book.vectors`). -/
+Beside them `samasika_vectors.txt`, known answers of the consensus rules (`PanZk.Zkvm.Samasika.Book.vectors`), and
+`samasika_key_vectors.txt`, known answers of a producer's key schedule (`PanZk.Zkvm.Samasika.Keys.vectors`). -/
 
 open PanZk.Zkvm
 
@@ -47,6 +49,7 @@ def main (args : List String) : IO UInt32 := do
       IO.println s!"SEMSTATE {outDir}/{name} (bytes={bytes.size})"
     IO.FS.writeFile s!"{outDir}/state_book_digests.txt" lines
     IO.FS.writeFile s!"{outDir}/samasika_vectors.txt" (Samasika.Book.vectors ())
+    IO.FS.writeFile s!"{outDir}/samasika_key_vectors.txt" (Samasika.Keys.vectors ())
     return 0
   | _ =>
     IO.eprintln "usage: panzk-semstate-emit OUT_DIR"

@@ -646,6 +646,7 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/samasika_block.semstate
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/samasika_span.semstate
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/samasika_vectors.txt
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/samasika_key_vectors.txt
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/tab_batch.semstate
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/tab_turn.semstate
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/tx_c13_nob.sembook
