@@ -283,4 +283,88 @@ theorem fork_after_cutoff_is_short_range {p : Params} {mix : Dg → Dg → Dg} {
     shortRange p now ⟨replay p mix s (bs ++ cs), h₁⟩ ⟨replay p mix s (bs' ++ cs'), h₂⟩ = true :=
   shortRange_iff.mpr ((anchor_after_cutoff hbs hn hcs).trans (anchor_after_cutoff hbs' hn hcs').symm)
 
+/-! ## Long range -/
+
+/-- The first slot of the critical window: the first sub-window that starts after the fork. -/
+def criticalStart (p : Params) (fork : Nat) : Nat := (p.subWindow fork + 1) * p.subWindowSlots
+
+theorem lt_criticalStart (p : Params) (fork : Nat) : fork < criticalStart p fork := by
+  have := Nat.lt_div_mul_add (a := fork) p.subWindowSlots_pos
+  rwa [criticalStart, Nat.add_mul, Nat.one_mul]
+
+/-- **The critical window bounds a fork for good.** After slot `fork` a chain has blocks only in slots won by producers
+off the rules. Its density at `now` is at most the slots they won in the critical window, however dense it is later. -/
+theorem fork_density_le {p : Params} {mix : Dg → Dg → Dg} {seed stakes hash : Dg} {ps : List Producer}
+    {total fork now : Nat} {fs : List Block} (asc : Ascending 0 fs)
+    (last : (replay p mix (genesis p seed stakes hash) fs).globalSlot ≤ now)
+    (slots : ∀ b, b ∈ fs → fork < b.slot → won ps total false b.slot = true)
+    (measured : p.graceSubWindows ≤ p.subWindow fork + 1) (over : p.subWindow fork + 1 + windowLen ≤ p.subWindow now) :
+    densityAt p (replay p mix (genesis p seed stakes hash) fs) now ≤
+      slotsIn (won ps total false) (criticalStart p fork) (criticalStart p fork + p.fullDensity) := by
+  rw [densityAt_eq_historical p mix seed stakes hash fs asc last]
+  refine Nat.le_trans (historicalMin_le measured over) ?_
+  rw [windowCount_interval]
+  refine blocksIn_le_slotsIn (ascending_pairwise asc) fun t ht h1 _ => ?_
+  have h2 : fork < t := Nat.lt_of_lt_of_le (lt_criticalStart p fork) h1
+  rcases List.mem_cons.mp ht with rfl | ht
+  · omega
+  · obtain ⟨b, hb, rfl⟩ := List.mem_map.mp ht
+    exact slots b hb h2
+
+/-- **The honest chain beats a long-range fork.** The hypothesis is one inequality: producers off the rules won fewer
+slots in the critical window than the honest chain's minimum window density, which its summary shows. Nothing is asked
+of the fork after that window, neither its length nor its density. -/
+theorem honest_chain_beats_long_range_fork {p : Params} {mix : Dg → Dg → Dg} {seed stakes hash : Dg}
+    {ps : List Producer} {total fork now : Nat} {fs : List Block} {honest : Tip} {h : Dg} (asc : Ascending 0 fs)
+    (last : (replay p mix (genesis p seed stakes hash) fs).globalSlot ≤ now)
+    (slots : ∀ b, b ∈ fs → fork < b.slot → won ps total false b.slot = true)
+    (measured : p.graceSubWindows ≤ p.subWindow fork + 1) (over : p.subWindow fork + 1 + windowLen ≤ p.subWindow now)
+    (sparse : slotsIn (won ps total false) (criticalStart p fork) (criticalStart p fork + p.fullDensity) <
+      densityAt p honest.summary now)
+    (long : shortRange p now honest ⟨replay p mix (genesis p seed stakes hash) fs, h⟩ = false) :
+    betterChain p now honest ⟨replay p mix (genesis p seed stakes hash) fs, h⟩ = true :=
+  (better_long long).mpr
+    (.of_density (Nat.lt_of_le_of_lt (fork_density_le asc last slots measured over) sparse))
+
+/-- The margin a long-range comparison needs, on the slots really won: off the rules, fewer than `floor` in the critical
+window; by honest producers, isolated, at least `floor` in every measured window. The floor is over all windows,
+since the honest chain's minimum is (`tooth_a_weak_window_before_the_fork`). -/
+structure LongRangeMargin (p : Params) (ps : List Producer) (total delay fork now floor : Nat) : Prop where
+  measured : p.graceSubWindows ≤ p.subWindow fork + 1
+  over : p.subWindow fork + 1 + windowLen ≤ p.subWindow now
+  critical : slotsIn (won ps total false) (criticalStart p fork) (criticalStart p fork + p.fullDensity) < floor
+  every : ∀ s, p.graceSubWindows ≤ s → s + windowLen ≤ p.subWindow now →
+    floor ≤ slotsIn (isolated delay (won ps total true)) (s * p.subWindowSlots) (s * p.subWindowSlots + p.fullDensity)
+
+/-- Chain quality to density: a chain that holds the block of every isolated honest slot has the floor as its density. -/
+theorem floor_le_density {p : Params} {mix : Dg → Dg → Dg} {seed stakes hash : Dg} {ps : List Producer}
+    {total delay fork now floor : Nat} {hs : List Block} (m : LongRangeMargin p ps total delay fork now floor)
+    (asc : Ascending 0 hs) (last : (replay p mix (genesis p seed stakes hash) hs).globalSlot ≤ now)
+    (kept : ∀ t, t < p.subWindow now * p.subWindowSlots → isolated delay (won ps total true) t = true →
+      t ∈ 0 :: hs.map Block.slot) :
+    floor ≤ densityAt p (replay p mix (genesis p seed stakes hash) hs) now := by
+  rw [densityAt_eq_historical p mix seed stakes hash hs asc last]
+  obtain ⟨s, h1, h2, e⟩ := historicalMin_attained p (ascending_pairwise asc)
+    (Nat.le_trans (Nat.add_le_add_right m.measured _) m.over)
+  rw [e, windowCount_interval]
+  refine Nat.le_trans (m.every s h1 h2) (slotsIn_le_blocksIn fun t _ ht hw => kept t (Nat.lt_of_lt_of_le ht ?_) hw)
+  rw [Params.fullDensity, ← Nat.add_mul]
+  exact Nat.mul_le_mul_right _ h2
+
+/-- The same, from the slots won: with the margin, a chain that holds the isolated honest blocks beats every fork. -/
+theorem margin_beats_long_range_fork {p : Params} {mix : Dg → Dg → Dg} {seed stakes hash : Dg} {ps : List Producer}
+    {total delay fork now floor : Nat} {hs fs : List Block} {h₁ h₂ : Dg}
+    (m : LongRangeMargin p ps total delay fork now floor)
+    (asc : Ascending 0 hs) (last : (replay p mix (genesis p seed stakes hash) hs).globalSlot ≤ now)
+    (kept : ∀ t, t < p.subWindow now * p.subWindowSlots → isolated delay (won ps total true) t = true →
+      t ∈ 0 :: hs.map Block.slot)
+    (asc' : Ascending 0 fs) (last' : (replay p mix (genesis p seed stakes hash) fs).globalSlot ≤ now)
+    (slots : ∀ b, b ∈ fs → fork < b.slot → won ps total false b.slot = true)
+    (long : shortRange p now ⟨replay p mix (genesis p seed stakes hash) hs, h₁⟩
+      ⟨replay p mix (genesis p seed stakes hash) fs, h₂⟩ = false) :
+    betterChain p now ⟨replay p mix (genesis p seed stakes hash) hs, h₁⟩
+      ⟨replay p mix (genesis p seed stakes hash) fs, h₂⟩ = true :=
+  honest_chain_beats_long_range_fork asc' last' slots m.measured m.over
+    (Nat.lt_of_lt_of_le m.critical (floor_le_density m asc last kept)) long
+
 end PanZk.Zkvm.Samasika
