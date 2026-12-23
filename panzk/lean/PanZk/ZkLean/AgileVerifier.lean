@@ -28,7 +28,8 @@ state is committed (`com`), how the state is read as port values (`view`) and wh
 
 `Refines code spec` is the statement about a proof system alone, with no cell in it: `code` is sound and
 complete for what the program `spec` accepts. `Proofs.admits_of_refines` puts it under any cell that admits
-`spec`. `Migrates` is the statement that a rewriting of the state reads the same at every port.
+`spec`. `Migrates` is the statement about a verifier of a change of layout: the new root opens to a state that
+reads the same at every port.
 
 Three implementations of one identity (two assets and a guard key) are admitted with no label:
 `direct` opens a hash chain and checks each port; `tree` opens a tree of another layout; and `fold` is a
@@ -397,14 +398,38 @@ def Refines (code : Code) (vk : Tms) (rounds : Nat) (bound : Bits) (spec : Code)
         (∀ m : Nat → Nat, Acc H alu sg ex spec (look H alu sg ex vk zeros) hd inn out (single m) zeros →
           Wins (fun ms cs => Acc H alu sg ex code (look H alu sg ex vk zeros) hd inn out ms cs) rounds noMsgs zeros)
 
-/-- **The migration statement**: `m` takes a state of the old layout to one of the new that reads the same
-at every port. -/
-def Migrates (view : Tms) (inv : Fm) (view' : Tms) (inv' : Fm) (m : Tms) : Prop :=
+section Carry
+
+variable (H : Nat → Nat → Nat) (alu : Nat → Nat → Nat → Nat) (sg : Nat → Nat → Nat → Nat → Nat)
+  (ex : Nat → (Nat → Nat → Nat) → Nat)
+
+/-- The new root opens, in the new layout, to a state that reads as `s` does at every port. -/
+def Carried (view : Tms) (com' : Tm) (view' : Tms) (inv' : Fm) (s : Nat → Nat) (post : Nat) : Prop :=
+  Exists fun s' : Nat → Nat =>
+    And (post = root H alu sg ex com' s')
+      (And (∀ i, look H alu sg ex view s i = look H alu sg ex view' s' i) (holds H alu sg ex inv' s'))
+
+end Carry
+
+/-- **The migration statement**: `code` checks a change of layout. From a state of the old layout it is sound
+for: the new root opens to a state of the new layout that reads the same at every port, with the new
+invariant; or the old commitment has a second preimage. And every state of the old layout has such a root,
+with a proof. Nothing comes in or goes out. -/
+def Migrates (code : Code) (vk : Tms) (rounds : Nat) (bound : Bits) (com : Tm) (view : Tms) (inv : Fm) (com' : Tm)
+    (view' : Tms) (inv' : Fm) : Prop :=
   ∀ (H : Nat → Nat → Nat) (alu : Nat → Nat → Nat → Nat) (sg : Nat → Nat → Nat → Nat → Nat)
       (ex : Nat → (Nat → Nat → Nat) → Nat),
     Lawful alu → ∀ s : Nat → Nat, holds H alu sg ex inv s →
-      And (∀ i, look H alu sg ex view s i = look H alu sg ex view' (look H alu sg ex m s) i)
-        (holds H alu sg ex inv' (look H alu sg ex m s))
+      And
+        (∀ post : Nat,
+          Sound
+            (fun ms cs => Acc H alu sg ex code (look H alu sg ex vk zeros) (pair (root H alu sg ex com s) post) zeros zeros ms cs)
+            (num bound) (Either (Carried H alu sg ex view com' view' inv' s post) (Clash H alu sg ex com s)) rounds
+            noMsgs zeros)
+        (Exists fun post : Nat =>
+          Wins
+            (fun ms cs => Acc H alu sg ex code (look H alu sg ex vk zeros) (pair (root H alu sg ex com s) post) zeros zeros ms cs)
+            rounds noMsgs zeros)
 
 end
 
@@ -495,8 +520,14 @@ local notation "foldCode" =>
 /-- `dead`: accepts nothing. -/
 local notation "deadCode" => Code.assert (Fm.eq L(n1) L(n0))
 
-/-- The layout of `direct` rewritten as that of `tree`, and back. -/
-local notation "toB" => Tms.cons T(n0, n2) (Tms.cons T(n0, n0) (Tms.cons T(n0, n1) Tms.nil))
+/-- From the layout of `direct` to that of `tree`, and back: the message is the state, and both roots are
+recomputed from it. -/
+local notation "toTreeCode" =>
+  Code.assert (Fm.and (Fm.eq (Tm.hash T(n5, n0) (Tm.hash T(n5, n1) (Tm.hash T(n5, n2) L(n0)))) T(n1, n0))
+    (Fm.eq (Tm.hash (Tm.hash T(n5, n0) T(n5, n1)) T(n5, n2)) T(n1, n1)))
+local notation "toChainCode" =>
+  Code.assert (Fm.and (Fm.eq (Tm.hash (Tm.hash T(n5, n0) T(n5, n1)) T(n5, n2)) T(n1, n0))
+    (Fm.eq (Tm.hash T(n5, n0) (Tm.hash T(n5, n1) (Tm.hash T(n5, n2) L(n0)))) T(n1, n1)))
 
 /-! ## The proofs (private) -/
 
@@ -936,27 +967,71 @@ theorem attested_admitted :
 
 /-! ### Layouts -/
 
-theorem migrate_a_b : Migrates viewA Fm.tt viewB Fm.tt toB :=
-  fun H alu sg ex _ s _ =>
-    And.intro
-      (fun i => Nat.rec (motive := fun i => look H alu sg ex viewA s i = look H alu sg ex viewB (look H alu sg ex toB s) i) rfl
-        (fun i _ => Nat.rec
-          (motive := fun i => look H alu sg ex viewA s (S i) = look H alu sg ex viewB (look H alu sg ex toB s) (S i)) rfl
-          (fun i _ => Nat.rec
-            (motive := fun i => look H alu sg ex viewA s (S (S i)) = look H alu sg ex viewB (look H alu sg ex toB s) (S (S i)))
-            rfl (fun _ _ => rfl) i) i) i)
-      True.intro
+/-- The ports read the same in two states, port by port. -/
+def SameAt (H : Nat → Nat → Nat) (alu : Nat → Nat → Nat → Nat) (sg : Nat → Nat → Nat → Nat → Nat)
+    (ex : Nat → (Nat → Nat → Nat) → Nat) (view view' : Tms) (s s' : Nat → Nat) (i : Nat) : Prop :=
+  look H alu sg ex view s i = look H alu sg ex view' s' i
 
-theorem migrate_b_a : Migrates viewB Fm.tt viewA Fm.tt viewB :=
+/-- **The chain's state moves to the tree's layout.** -/
+theorem migrate_a_b : Migrates toTreeCode Tms.nil Z n0 comA viewA Fm.tt comB viewB Fm.tt :=
   fun H alu sg ex _ s _ =>
     And.intro
-      (fun i => Nat.rec (motive := fun i => look H alu sg ex viewB s i = look H alu sg ex viewA (look H alu sg ex viewB s) i) rfl
-        (fun i _ => Nat.rec
-          (motive := fun i => look H alu sg ex viewB s (S i) = look H alu sg ex viewA (look H alu sg ex viewB s) (S i)) rfl
-          (fun i _ => Nat.rec
-            (motive := fun i => look H alu sg ex viewB s (S (S i)) = look H alu sg ex viewA (look H alu sg ex viewB s) (S (S i)))
-            rfl (fun _ _ => rfl) i) i) i)
-      True.intro
+      (fun post m h =>
+        node H (s Z) (H (s one) (H (s two) Z)) (m Z) (H (m one) (H (m two) Z)) (eqS (andL h))
+          (Either (Carried H alu sg ex viewA comB viewB Fm.tt s post) (Clash H alu sg ex comA s))
+          (fun e0 => node H (s one) (H (s two) Z) (m one) (H (m two) Z) (andR e0)
+            (Either (Carried H alu sg ex viewA comB viewB Fm.tt s post) (Clash H alu sg ex comA s))
+            (fun e1 => node H (s two) Z (m two) Z (andR e1)
+              (Either (Carried H alu sg ex viewA comB viewB Fm.tt s post) (Clash H alu sg ex comA s))
+              (fun e2 => inl (Exists.intro (push (m two) (push (m Z) (push (m one) zeros)))
+                (And.intro (eqS (andR h))
+                  (And.intro
+                    (fun i => Nat.rec
+                      (motive := fun i => SameAt H alu sg ex viewA viewB s (push (m two) (push (m Z) (push (m one) zeros))) i)
+                      (andL e0)
+                      (fun i _ => Nat.rec
+                        (motive := fun i =>
+                          SameAt H alu sg ex viewA viewB s (push (m two) (push (m Z) (push (m one) zeros))) (S i))
+                        (andL e1)
+                        (fun i _ => Nat.rec
+                          (motive := fun i =>
+                            SameAt H alu sg ex viewA viewB s (push (m two) (push (m Z) (push (m one) zeros))) (S (S i)))
+                          (andL e2) (fun _ _ => rfl) i) i) i)
+                    True.intro))))
+              (fun w => inr (inr (inl (inr (inl (inr (inr w))))))))
+            (fun w => inr (inr (inl (inr (inr w))))))
+          (fun w => inr (inr (inr w))))
+      (Exists.intro (H (H (s Z) (s one)) (s two))
+        (Exists.intro (push (s Z) (push (s one) (push (s two) zeros))) (And.intro rfl rfl)))
+
+/-- **And back.** -/
+theorem migrate_b_a : Migrates toChainCode Tms.nil Z n0 comB viewB Fm.tt comA viewA Fm.tt :=
+  fun H alu sg ex _ s _ =>
+    And.intro
+      (fun post m h =>
+        node H (H (s one) (s two)) (s Z) (H (m Z) (m one)) (m two) (eqS (andL h))
+          (Either (Carried H alu sg ex viewB comA viewA Fm.tt s post) (Clash H alu sg ex comB s))
+          (fun e0 => node H (s one) (s two) (m Z) (m one) (andL e0)
+            (Either (Carried H alu sg ex viewB comA viewA Fm.tt s post) (Clash H alu sg ex comB s))
+            (fun e1 => inl (Exists.intro (push (m Z) (push (m one) (push (m two) zeros)))
+              (And.intro (eqS (andR h))
+                (And.intro
+                  (fun i => Nat.rec
+                    (motive := fun i => SameAt H alu sg ex viewB viewA s (push (m Z) (push (m one) (push (m two) zeros))) i)
+                    (andL e1)
+                    (fun i _ => Nat.rec
+                      (motive := fun i =>
+                        SameAt H alu sg ex viewB viewA s (push (m Z) (push (m one) (push (m two) zeros))) (S i))
+                      (andR e1)
+                      (fun i _ => Nat.rec
+                        (motive := fun i =>
+                          SameAt H alu sg ex viewB viewA s (push (m Z) (push (m one) (push (m two) zeros))) (S (S i)))
+                        (andR e0) (fun _ _ => rfl) i) i) i)
+                  True.intro))))
+            (fun w => inr (inl (inr (inr w)))))
+          (fun w => inr (inr (inr w))))
+      (Exists.intro (H (s one) (H (s two) (H (s Z) Z)))
+        (Exists.intro (push (s one) (push (s two) (push (s Z) zeros))) (And.intro rfl rfl)))
 
 /-! ### The verifier nobody satisfies -/
 
