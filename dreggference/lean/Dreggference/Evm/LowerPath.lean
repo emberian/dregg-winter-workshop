@@ -19,9 +19,9 @@ import Dreggference.Evm.SymPath
 * call data record bases, `nc`: for each call data word the path reads at a computed offset
   (`Expr.arg b o` with `b` not a literal, `plan.cds`), the value of `b`;
 * call data record words, `nc`: the call data's 32 bytes from that base plus `o`;
-* entry memory record addresses, `nm`: for each memory word the path reads from a segment's entry
-  memory (`Mem.entry`, `plan.mems`), its address, a multiple of 32 (`PathSpec.nmb`);
-* entry memory record words, `nm`: the entry memory's 32 bytes from that address;
+* memory record addresses, `nm`: for each word the path reads of a segment's entry memory, or of it
+  after some of the path's writes (`plan.mems`), its address, a multiple of 32 (`PathSpec.nmb`);
+* memory record words, `nm`: that memory's 32 bytes from that address;
 * range requests, `nr` (`plan.reqs`): for each `Expr.keccakR h x l`, its offset word, then (`nr`
   words on) its length word, then (`2 nr` on) its answer, Keccak-256 of the memory `h`'s bytes over
   that offset and length. The circuit checks the offset and length words against the expressions
@@ -242,7 +242,7 @@ def mkLoads (pub : List WWord) (ks vs : Nat) : List Expr → List (Expr × List 
   | [] => []
   | k :: rest => (k, chunk pub ks, chunk pub vs) :: mkLoads pub (ks + 1) (vs + 1) rest
 
-/-- Entry memory record entries: snapshot and address form, address chunk, word chunk. -/
+/-- Memory record entries: the memory read and address form, address chunk, word chunk. -/
 def mkMems (pub : List WWord) (ks vs : Nat) :
     List (Mem × Option Expr × Nat) → List ((Mem × Option Expr × Nat) × List SlabLin × List SlabLin)
   | [] => []
@@ -388,7 +388,7 @@ def PathSpec.nc (P : PathSpec) : Nat := P.plan.cds.length
 /-- The first word of the call data record bases. -/
 def PathSpec.ncb (P : PathSpec) : Nat := P.nf + P.fins.length
 def PathSpec.nm (P : PathSpec) : Nat := P.plan.mems.length
-/-- The first word of the entry memory record addresses. -/
+/-- The first word of the memory record addresses. -/
 def PathSpec.nmb (P : PathSpec) : Nat := P.ncb + 2 * P.nc
 def PathSpec.nr (P : PathSpec) : Nat := P.plan.reqs.length
 /-- The first word of the request offsets; the lengths follow at `nrb + nr`, the answers at
@@ -978,5 +978,7 @@ theorem lowerPath_staged (w : Nat → BitVec 64) (P : PathSpec) :
       fun i hyp => lowerPath_body_staged w P pub i.1 i.2 hyp)).weaken ?_
   rintro r ⟨rfl, h⟩
   exact fun env T hyp => h (env, T) hyp
+
+#assert_std_axioms lowerPath_bodyH_sound lowerPath_body_sound lowerPath_sound lowerPath_staged
 
 end Dreggference.Evm.Sym

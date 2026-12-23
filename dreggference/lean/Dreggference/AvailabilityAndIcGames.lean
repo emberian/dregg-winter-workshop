@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import Dsig.Tactics.StdAxioms
 
 /-!
 # Bounded-griefer availability and multi-role incentive compatibility
@@ -45,7 +46,7 @@
   unpaid work independently of those incentives.
 
 The deployed constants (`SLASH_FINDER_BPS`, `DISPUTE_ESCALATION_THRESHOLD`,
-`CHANNEL_CLOSE_GRACE_SLOTS`, `WORKER_ROUND_TIMEOUT_SLOTS`) appear as named definitions and are
+`DISPUTE_ESCALATION_MAX_MULTIPLIER`, `CHANNEL_CLOSE_GRACE_SLOTS`, `WORKER_ROUND_TIMEOUT_SLOTS`) appear as named definitions and are
 also passed as theorem inputs where a statement holds for every value.
 -/
 
@@ -251,7 +252,7 @@ theorem tooth_nonpreemptive_fifo_starvation (bBlk pMin W rHon rAtt : Nat)
 /-! ## A3. `UserVault` + `PayChannel`: a ghosting worker locks one channel's reservation -/
 
 /-- `CHANNEL_CLOSE_GRACE_SLOTS`. -/
-def CHANNEL_CLOSE_GRACE_SLOTS : Nat := 150
+def CHANNEL_CLOSE_GRACE_SLOTS : Nat := 4320
 
 /-- `dregg_tab::vault::UserVault`, balances in base units. -/
 structure Vault where
@@ -351,12 +352,25 @@ def SLASH_FINDER_BPS : Nat := 1000
 def BPS_DENOM : Nat := 10000
 /-- `DISPUTE_ESCALATION_THRESHOLD`. -/
 def DISPUTE_ESCALATION_THRESHOLD : Nat := 4
+/-- `DISPUTE_ESCALATION_MAX_MULTIPLIER`: the most bases an escalated bond is. -/
+def DISPUTE_ESCALATION_MAX_MULTIPLIER : Nat := 16
 /-- `WORKER_ROUND_TIMEOUT_SLOTS`: each of the worker's (at most three) court turns. -/
 def WORKER_ROUND_TIMEOUT_SLOTS : Nat := 4320
 
-/-- `required_challenger_bond_lamports`. -/
+/-- `required_challenger_bond_lamports`, at the bond base `base`. -/
 def requiredBond (base active : Nat) : Nat :=
-  base * (if DISPUTE_ESCALATION_THRESHOLD ≤ active then 1 + active else 1)
+  base * (if DISPUTE_ESCALATION_THRESHOLD ≤ active then
+    min (1 + active) DISPUTE_ESCALATION_MAX_MULTIPLIER else 1)
+
+/-- However many cases are open, among them cases the operator opened against itself, a
+    challenger's bond is at least the base and at most sixteen of it. -/
+theorem requiredBond_bounds (base active : Nat) :
+    base ≤ requiredBond base active ∧
+      requiredBond base active ≤ base * DISPUTE_ESCALATION_MAX_MULTIPLIER := by
+  unfold requiredBond DISPUTE_ESCALATION_MAX_MULTIPLIER
+  split
+  · exact ⟨Nat.le_mul_of_pos_right _ (by omega), Nat.mul_le_mul_left _ (by omega)⟩
+  · omega
 
 /-- The finder share of a slash, paid to the tab's payer (the client). -/
 def finderShare (slash : Nat) : Nat := slash * SLASH_FINDER_BPS / BPS_DENOM
@@ -387,7 +401,8 @@ inductive Challenger where
     (`cheat`) or true, after `who` opens a case. The court decides by the truth
     (`Spec.Dispute58.two_round_court_cheater_always_slashed`, `honest_worker_exonerated`). A slash
     pays the finder share to the tab's payer whoever opened the case, and refunds the bond; an
-    exoneration forfeits the whole escalated bond to the worker. A Sybil is the worker's own. -/
+    exoneration forfeits the whole bond to the worker. The receipt's own client posts the base
+    bond, anyone else the escalated one (`challenger_bond_for`). A Sybil is the worker's own. -/
 def payoff (p : Court) (cheat : Bool) (who : Challenger) : Int × Int × Int :=
   let gain : Int := if cheat then p.cheatGain else 0
   let bond : Int := requiredBond p.baseBond p.active
@@ -397,7 +412,7 @@ def payoff (p : Court) (cheat : Bool) (who : Challenger) : Int × Int × Int :=
   | true, .client => (gain - p.slash, F - p.slashGas, 0)
   | true, .sybil => (gain - p.slash - 2 * p.txFee, F, 0)
   | true, .bully => (gain - p.slash, F, -2 * p.txFee)
-  | false, .client => (bond - 3 * p.txFee, -bond - p.slashGas, 0)
+  | false, .client => (p.baseBond - 3 * p.txFee, -p.baseBond - p.slashGas, 0)
   | false, .sybil => (-2 * p.txFee, 0, 0)
   | false, .bully => (bond - 3 * p.txFee, 0, -bond - 2 * p.txFee)
 
@@ -415,8 +430,8 @@ def cheatOutcome (p : Court) (selfChallenge : Bool) : Challenger :=
     2. a Sybil self-challenge recovers none of the finder share and leaves the coalition strictly
        worse than not cheating, by the slash and its fees; it is strictly worse than letting the
        client challenge;
-    3. a bully against an honest worker loses the whole escalated bond, at least
-       `base · (1 + active)` from `4` open disputes, and the worker ends at least even;
+    3. a bully against an honest worker loses the whole escalated bond, `base · (1 + active)`
+       from `4` open disputes and `16 · base` from `15`, and the worker ends at least even;
     4. backward induction: the worker's best cheat payoff is below honesty's, so the
        subgame-perfect path is an honest receipt that nobody challenges. -/
 theorem twoSided_court_subgame_ic (p : Court)
@@ -430,15 +445,12 @@ theorem twoSided_court_subgame_ic (p : Court)
       (payoff p true .sybil).1 < (payoff p true .client).1 ∧
     -- 3. the bully
     (payoff p false .bully).2.2 < 0 ∧ (payoff p false .bully).1 ≥ 0 ∧
-      (DISPUTE_ESCALATION_THRESHOLD ≤ p.active → p.baseBond * (1 + p.active) ≤ requiredBond p.baseBond p.active) ∧
+      (DISPUTE_ESCALATION_THRESHOLD ≤ p.active → requiredBond p.baseBond p.active =
+        p.baseBond * min (1 + p.active) DISPUTE_ESCALATION_MAX_MULTIPLIER) ∧
     -- 4. backward induction
       (∀ s : Bool, (payoff p true (cheatOutcome p s)).1 < (payoff p false .nobody).1) := by
   have hcc : clientChallenges p = true := by simp [clientChallenges, hF]
-  have hb0 : p.baseBond ≤ requiredBond p.baseBond p.active := by
-    unfold requiredBond
-    split
-    · exact Nat.le_mul_of_pos_right _ (by omega)
-    · omega
+  have hb0 := (requiredBond_bounds p.baseBond p.active).1
   refine ⟨?_, hcc, rfl, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · simp [payoff]; omega
   · simp [payoff]; omega
@@ -769,6 +781,15 @@ theorem sibling_paid_call_example :
       chargeAtSeq 10 1 51 saved = saved := by
   unfold fitsTab
   decide
+
+#assert_std_axioms shadowSlot_sybil_zero_critical_stall tooth_unbonded_primary_slots_sybil_stall
+  preemptive_wfq_bounded_barrier_delay tooth_nonpreemptive_fifo_starvation
+  userVault_ghost_worker_isolates_free_capital tooth_monolithic_tab_escrow_locks_whole_deposit
+  requiredBond_bounds twoSided_court_subgame_ic twoSided_court_deployed_instance
+  tooth_finder_to_challenger_refunds_sybil kPlusOne_uniform_shard_clearing_truthful_dominant
+  tooth_pay_as_bid_induces_shading perStripe_relay_payword_forwarding_ic
+  tooth_prepaid_relay_drops strictPaywordExchange_iff payAfter_supports_relayValue
+  hop_unpaid_exposure paced_prepayment_exposure sibling_completion_and_cancel
 
 end Dreggference.AvailabilityAndIcGames
 

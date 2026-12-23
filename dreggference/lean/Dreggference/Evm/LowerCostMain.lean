@@ -11,8 +11,8 @@ from the frame's first instruction, and again after each instruction where the l
 stretch that reaches the frame's end gives its tree; a stretch that stops at instruction `j` gives
 the tree of the instructions before it (the "prefix", `Stuck.pre` with `STOP` in place of the
 rest). Each tree's path (its guards and outputs, `pathRoots`) is measured by
-`LowerCost.sharedCost`: the AND and multiplication rows `compileE` emits (`tree`) and the rows
-with each shared subterm lowered once (`shared`), the Keccak permutations, the entry storage
+`LowerCost.sharedCost`: the AND and multiplication rows `compileE` emits, each shared subterm
+lowered once (`shared`), the rows a lowering without that memo would emit (`tree`), the Keccak permutations, the entry storage
 reads and the operations not lowered yet, against the gas the stretch's instructions took in
 the recorded run.
 
@@ -32,14 +32,16 @@ structure Row where
   gas : Nat
   sc : SharedCost
 
-/-- The branches along a traced tree's zero sides. The only branch `trace` adds is
-`RETURNDATACOPY`'s exceptional halt past the return data's end (`rdCopy`), whose nonzero side is
-`invalid`; the run that was traced takes the zero side of each. -/
+/-- The branches along a traced tree's zero sides. The only branches `trace` adds are
+`RETURNDATACOPY`'s exceptional halts past the return data's end (`rdCopy`, `rdCopyR`), whose nonzero
+sides are `invalid`; the run that was traced takes the zero side of each. -/
 def zeroSides : Tree → Nat → Nat
-  | .charge _ k, n | .sload _ k, n | .sstore _ _ k, n | .log _ _ k, n | .guard _ _ k, n
-  | .eff _ _ _ k, n | .call _ _ _ _ _ _ k, n => zeroSides k n
+  | .charge _ k, n | .grow _ _ _ k, n | .growR _ _ _ _ _ _ k, n | .sload _ k, n | .sstore _ _ k, n
+  | .log _ _ k, n | .logR _ _ _ _ k, n | .guard _ _ k, n | .eff _ _ _ k, n | .extcopy _ _ _ k, n
+  | .call _ _ _ _ _ _ k, n | .callR _ _ _ _ _ k, n => zeroSides k n
   | .branch _ _ z, n => zeroSides z (n + 1)
-  | _, n => n
+  | .ret .., n | .revert .., n | .retR .., n | .revertR .., n | .stop, n | .selfdestruct .., n
+  | .invalid, n => n
 
 def measureFrame (cfg : Cfg) (tx : Nat) (c : Code) (fr : FrameRec) : IO (Array Row) := do
   let n := fr.runs.size
@@ -91,8 +93,8 @@ def run (dir : System.FilePath) (txs : List Nat) : IO UInt32 := do
   let sm := rows.foldl (fun a x => a + x.sc.shared.muls) 0
   let pm := rows.foldl (fun a x => a + x.sc.perms) 0
   let rd := rows.foldl (fun a x => a + x.sc.reads) 0
-  IO.println s!"total: {rows.size} stretches, gas {g}; compileE (tree) AND {ta} MUL {tm}; \
-    shared AND {sa} MUL {sm}; keccak permutations {pm}; entry reads {rd}; \
+  IO.println s!"total: {rows.size} stretches, gas {g}; without sharing (tree) AND {ta} MUL {tm}; \
+    compileE (shared) AND {sa} MUL {sm}; keccak permutations {pm}; entry reads {rd}; \
     shared rows per gas x1000 {(sa + sm) * 1000 / max g 1}"
   return 0
 

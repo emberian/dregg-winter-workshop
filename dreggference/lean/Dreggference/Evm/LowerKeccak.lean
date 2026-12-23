@@ -278,4 +278,6 @@ def Data.cbytes : Data → List UInt8
   | .part _ _ l ws | .cd _ _ l ws | .rd _ _ l ws | .zeros l ws | .mem _ _ _ l ws => List.replicate l 0 ++ ws.cbytes
   | .lit bs ws => bs ++ ws.cbytes
 
+#assert_std_axioms placeWordW_sound placePieceW_sound digestW_sound
+
 end Dreggference.Evm.Sym

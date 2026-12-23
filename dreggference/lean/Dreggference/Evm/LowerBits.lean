@@ -316,4 +316,7 @@ theorem clzL_sound (w : Nat → BitVec 64) (x : U256) (xs : List SlabLin) (hx : 
     obtain ⟨h0, h1, h2, h3, -⟩ := h
     simp only [List.getD_cons_succ, List.getD_cons_zero, h0, h1, h2, h3, UInt64.toNat_toBitVec]
 
+#assert_std_axioms shlL_sound shrL_sound sarL_sound shlK_sound shrK_sound sarK_sound byteL_sound
+  byteK_sound signextendL_sound signextendK_sound sltL_sound sgtL_sound clzL_sound
+
 end Dreggference.Evm.Sym

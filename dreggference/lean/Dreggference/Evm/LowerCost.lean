@@ -13,9 +13,10 @@ counted rather than circuited here: the storage words read at entry (each a trie
 published key), the storage writes (each a trie update), and the words the path observed from
 other instructions and calls (`Tree.eff`, `Tree.call`: balances, code hashes, gas, call results).
 
-`Tree.gasCharged` is the gas the path's `charge` nodes take: every instruction's static and memory
-gas; the storage instructions' warm/cold and set/reset prices are the meter's (`SymGas`) and are
-not in it. `rowsPerKGas` divides the execution rows (AND plus multiplication) by it.
+`Tree.gasCharged` is the gas the path takes at literal prices: every instruction's static gas, and
+its memory gas where offset and size are literals. The memory gas at a computed offset or size, and
+the storage instructions' warm/cold and set/reset prices, are the meter's (`SymGas`) and are not in
+it. `rowsPerKGas` divides the execution rows (AND plus multiplication) by it.
 
 `pathCostAt t ds` is the census entry point: the cost of the path of `t` along branch directions
 `ds`. Whether every operation on the path is lowered is read off the circuit (`lowered`: it holds
@@ -61,20 +62,24 @@ def Cost.rows (c : Cost) : Nat := c.ands + c.muls
 
 /-! ## The path's own counts -/
 
-/-- Gas taken by the path's `charge` nodes. -/
+/-- Gas the path's nodes take at a literal price: `charge`, and the fixed part `n` of `grow` and
+`growR`. The memory extension of those two, and the part of `growR` by its length word, are words of
+the run and are not in it. -/
 def Tree.gasCharged : Tree → Nat
-  | .charge n k => n + k.gasCharged
-  | .sload _ k | .sstore _ _ k | .log _ _ k | .eff _ _ _ k | .guard _ _ k | .call _ _ _ _ _ _ k
-  | .extcopy _ _ _ k => k.gasCharged
-  | _ => 0
+  | .charge n k | .grow n _ _ k | .growR n _ _ _ _ _ k => n + k.gasCharged
+  | .sload _ k | .sstore _ _ k | .log _ _ k | .logR _ _ _ _ k | .eff _ _ _ k | .guard _ _ k
+  | .call _ _ _ _ _ _ k | .callR _ _ _ _ _ k | .extcopy _ _ _ k => k.gasCharged
+  | .branch .. | .ret .. | .revert .. | .retR .. | .revertR .. | .stop | .selfdestruct ..
+  | .invalid => 0
 
 /-- Observed words of the path's other state reads (`eff` nodes) and calls (the pushed word). -/
 def Tree.observed : Tree → Nat
   | .eff _ _ out k => out.length + k.observed
-  | .call _ _ _ _ _ _ k => 1 + k.observed
-  | .extcopy _ _ _ k => 1 + k.observed
-  | .charge _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .guard _ _ k => k.observed
-  | _ => 0
+  | .call _ _ _ _ _ _ k | .callR _ _ _ _ _ k | .extcopy _ _ _ k => 1 + k.observed
+  | .charge _ k | .grow _ _ _ k | .growR _ _ _ _ _ _ k | .sload _ k | .sstore _ _ k | .log _ _ k
+  | .logR _ _ _ _ k | .guard _ _ k => k.observed
+  | .branch .. | .ret .. | .revert .. | .retR .. | .revertR .. | .stop | .selfdestruct ..
+  | .invalid => 0
 
 /-- The Keccak-f permutations of the Keccak-256 terms, one per 136-byte rate block. -/
 def keccakPerms (ks : List Data) : Nat := (ks.map fun d => PanZk.Keccak.Keccak256Slab.k256Blocks d.size).sum
@@ -132,11 +137,11 @@ structure SharedCost where
   kinds : List (String × Nat) := []
   /-- Operation nodes (distinct). -/
   nodes : Nat := 0
-  /-- Occurrences of operation nodes in the trees (what `compileE` lowers). -/
+  /-- Occurrences of operation nodes in the trees. -/
   occurrences : Nat := 0
-  /-- `compileE`'s rows: each node's cost times its occurrences. -/
+  /-- Rows without a memo: each node's cost times its occurrences. -/
   tree : Cost := {}
-  /-- Each distinct node once. -/
+  /-- `compileE`'s rows: each distinct node once. -/
   shared : Cost := {}
   /-- Distinct Keccak-256 terms and their permutations. -/
   keccaks : Nat := 0
@@ -239,7 +244,7 @@ structure PathCost where
   defs : Nat
   /-- Branch conditions and guards the circuit checks. -/
   conds : Nat
-  /-- Gas of the path's `charge` nodes. -/
+  /-- Gas the path takes at literal prices (`Tree.gasCharged`). -/
   gas : Nat
   /-- Every operation on the path is lowered (`lowered`). -/
   ok : Bool
