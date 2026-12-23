@@ -116,9 +116,13 @@ theorem main_runs {n : Nat} {g g' : GuestMem} (F : Flat g) (h : main.eval S stat
   refine ⟨m0', m1, tag, k.flat, h1, e1, k, ht, ?_⟩
   have places : ∀ (j : Nat) (x : Nat × Stm), handlers[j]? = some x → statements[fHandlers + (0 + j)]? = some x.2 ∧ x.1 < 256 := by
     intro j x hx
-    have hj : j < 10 := (List.getElem?_eq_some_iff.1 hx).1
-    rcases (by omega : j = 0 ∨ j = 1 ∨ j = 2 ∨ j = 3 ∨ j = 4 ∨ j = 5 ∨ j = 6 ∨ j = 7 ∨ j = 8 ∨ j = 9) with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
-      (cases hx; exact ⟨rfl, by decide⟩)
+    refine ⟨?_, ?_⟩
+    · rw [show statements = [main, roundF, permuteF fRound, absorbF fPermute, createF, enqueueF] ++ parts ++ handlers.map (·.2) from rfl,
+        List.getElem?_append_right (by show 11 ≤ fHandlers + (0 + j); simp only [fHandlers]; omega), List.getElem?_map,
+        show fHandlers + (0 + j) - ([main, roundF, permuteF fRound, absorbF fPermute, createF, enqueueF] ++ parts).length = j from by
+          show fHandlers + (0 + j) - 11 = j; simp only [fHandlers]; omega, hx]; rfl
+    · have small : handlers.all (fun x => decide (x.1 < 256)) = true := by decide
+      exact of_decide_eq_true (List.all_eq_true.mp small x (List.mem_of_getElem? hx))
   rcases dispatch (by decide) handlers 0 places (by decide) _ ht h6 with a | a
   · -- None is its: the last check says no.
     exfalso
@@ -163,6 +167,28 @@ theorem vault_runs {out : Assembled} (b : build = .ok out) {h : SyscallHandler} 
   | zero => cases r
   | succ n => exact ⟨n, main_runs F r⟩
 
+/-- A handler is known by its number. -/
+theorem handler_unique {l : List (Nat × Stm)} (nd : (l.map (·.1)).Nodup) (small : ∀ x ∈ l, x.1 < 256) {x y : Nat × Stm} (hx : x ∈ l) (hy : y ∈ l) (e : UInt64.ofNat x.1 = .ofNat y.1) :
+    x = y := by
+  have e : x.1 = y.1 := by
+    have := congrArg UInt64.toNat e
+    have a := small x hx; have b := small y hy
+    rw [lit_toNat (by omega), lit_toNat (by omega)] at this
+    exact this
+  induction l with
+  | nil => cases hx
+  | cons z l ih =>
+    simp only [List.map_cons, List.nodup_cons] at nd
+    have away : ∀ w ∈ l, w.1 ≠ z.1 := fun w hw q => nd.1 (q ▸ List.mem_map_of_mem hw)
+    rcases List.mem_cons.1 hx with ex | hx' <;> rcases List.mem_cons.1 hy with ey | hy'
+    · exact ex.trans ey.symm
+    · exact absurd (e.symm.trans (congrArg Prod.fst ex)) (away _ hy')
+    · exact absurd (e.trans (congrArg Prod.fst ey)) (away _ hx')
+    · exact ih nd.2 (fun w hw => small w (List.mem_cons_of_mem _ hw)) hx' hy'
+
+theorem handler_is {x y : Nat × Stm} (hx : x ∈ handlers) (hy : y ∈ handlers) (e : UInt64.ofNat x.1 = .ofNat y.1) : x = y :=
+  handler_unique (by decide) (fun x hx => of_decide_eq_true (List.all_eq_true.mp (show handlers.all (fun x => decide (x.1 < 256)) = true by decide) x hx)) hx hy e
+
 /-- **The deployed program fills only orders of its own vault, by the deposit they name.** `D`, `V` and `I` are where the walk of the accounts found the instruction's data, the second account
 and the program's address. -/
 theorem vault_fills {K : List UInt8 → Nat → UInt64} (T : Tidy S) (H : Hashes S K) {out : Assembled} (b : build = .ok out) {h : SyscallHandler} (hS : Answers h S) {vm v : VmState}
@@ -176,11 +202,7 @@ theorem vault_fills {K : List UInt8 → Nat → UInt64} (T : Tidy S) (H : Hashes
     refine ⟨m1, F1, fun t D Va I PD PV PI => ?_⟩
     rw [ht] at t
     have t : UInt64.ofNat x.1 = .ofNat OrderFill.opFill := e1.symm.trans (Option.some.inj t)
-    have : x = (OrderFill.opFill, OrderFill.fill) := by
-      simp only [handlers, List.mem_cons, List.not_mem_nil, or_false] at hx
-      rcases hx with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
-      · rfl
-      all_goals exact absurd t (by decide)
+    have : x = (OrderFill.opFill, OrderFill.fill) := handler_is hx (by simp only [handlers, List.mem_cons, true_or, or_true]) t
     subst this
     cases n with
     | zero => cases h3

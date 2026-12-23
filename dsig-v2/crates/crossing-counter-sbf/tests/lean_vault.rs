@@ -17,12 +17,16 @@ use solana_transaction::Transaction;
 
 #[path = "lean_vault/crossing.rs"]
 mod crossing;
+#[path = "lean_vault/life.rs"]
+mod life;
 #[path = "lean_vault/mutants.rs"]
 mod mutants;
 #[path = "lean_vault/orders.rs"]
 mod orders;
 #[path = "lean_vault/sealed.rs"]
 mod sealed;
+#[path = "lean_vault/settle.rs"]
+mod settle;
 
 const PROGRAM: Address = Address::new_from_array([97; 32]);
 const SYSTEM: Address = Address::new_from_array([0; 32]);

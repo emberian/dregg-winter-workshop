@@ -6,7 +6,8 @@
 //! while it has the System program take rent from it, which its library refuses. The Lean one takes it: lamports leave the purse and its data stays as it was read.
 use super::*;
 use dsig_solana_wire::crossing::*;
-use dsig_solana_wire::ledger_run::ZERO;
+use dsig_solana_wire::claim_run::dg;
+use dsig_solana_wire::ledger_run::{Crossing, ZERO};
 use dsig_solana_wire::sealed::{Outcome, RESOLVE, SEAL};
 use dsig_solana_wire::vault_order::{EXPIRE, FILL, MAGIC, Order};
 
@@ -54,7 +55,7 @@ fn mutants(name: &str, make: fn() -> Case, n: usize) {
     keys.dedup();
     // What the transaction may change is laid out afresh for each. The runtime's own accounts stay.
     let own: Vec<(Address, Account)> = keys.iter().filter(|k| ![PROGRAM, SYSTEM, sealed::INSTRUCTIONS].contains(k)).map(|k| (*k, c.b.get(k))).collect();
-    let mut rng = Rng(name.bytes().fold(7, |h, b| h * 31 + b as u64));
+    let mut rng = Rng(name.bytes().fold(7u64, |h, b| h.wrapping_mul(31).wrapping_add(b as u64)));
     let (mut taken, mut refused) = (0, 0);
     for i in 0..n {
         let (mut accounts, mut data, mut at) = (c.accounts.clone(), c.data.clone(), own.clone());
@@ -225,10 +226,159 @@ fn reclaiming() -> Case {
     Case { before: vec![], accounts, data: vec![RECLAIM], signers: vec![], from: None, b }
 }
 
+fn plain(b: Both, accounts: Vec<AccountMeta>, data: Vec<u8>) -> Case {
+    Case { b, before: vec![], accounts, data, signers: vec![], from: None }
+}
+
+fn opening() -> Case {
+    let b = life::unopened();
+    let mut t = life::Terms::new();
+    t.queue = v::Mempool { keys: 5, holders: [3; 32], n: 3, t: 2, entries: false };
+    plain(b, vec![], t.data()).with(life::opening)
+}
+
+impl Case {
+    fn with(mut self, accounts: fn(&Both) -> Vec<AccountMeta>) -> Case {
+        self.accounts = accounts(&self.b);
+        self
+    }
+}
+
+fn depositing() -> Case {
+    plain(life::opened(&life::Terms::new()), vec![], [&[v::DEPOSIT][..], &5_000_000u64.to_le_bytes(), &life::to(&life::who(1)), &[2; 32]].concat()).with(life::depositing)
+}
+
+fn calling() -> Case {
+    let mut b = life::opened(&life::Terms::new());
+    b.put(sealed::alice().pubkey(), SYSTEM, 1_000_000, vec![]);
+    let (accounts, data) = life::calling(&b, &life::message(&b, &[7; 60]));
+    Case { signers: vec![sealed::alice()], ..plain(b, accounts, data) }
+}
+
+fn claiming() -> Case {
+    let mut b = Both::new();
+    let x = Crossing::value(dg(life::who(7).as_ref()), 4_000_000);
+    let (batch, claim) = crossing::settled(&mut b, &x, 5, 4_000_000);
+    let accounts = life::claiming(&b, batch, life::who(7));
+    plain(b, accounts, [&[v::CLAIM][..], &claim].concat())
+}
+
+fn paying_the_settler() -> Case {
+    let mut b = Both::new();
+    let (batch, claim) = crossing::settled(&mut b, &Crossing::value(dg(&v::SETTLER), 4_000_000), 1, 5_000_000);
+    let mut r = b.get(&batch);
+    r.data[v::B_SETTLER..v::B_PAYER].fill(7);
+    b.put(batch, PROGRAM, r.lamports, r.data);
+    let accounts = life::claiming(&b, batch, life::who(7));
+    plain(b, accounts, [&[v::CLAIM][..], &claim].concat())
+}
+
+fn freezing() -> Case {
+    let mut b = life::opened(&life::Terms::new());
+    b.clock(601, 1_000);
+    let accounts = vec![rw(b.vault)];
+    plain(b, accounts, vec![v::WIND_OUT])
+}
+
+/// A vault with two entries, of which a batch took the first.
+fn half_taken() -> Both {
+    let mut b = life::opened(&life::Terms::new());
+    (1..3).for_each(|i| drop(life::deposit(&mut b, 5_000_000, life::who(i), None).unwrap()));
+    b.vault_put(v::V_INBOX, &1u64.to_le_bytes());
+    b.vault_put(v::V_TAKEN, &5_000_000u64.to_le_bytes());
+    b
+}
+
+fn giving_a_deposit_back() -> Case {
+    let mut b = half_taken();
+    b.vault_put(v::V_FROZEN, &[1]);
+    let accounts = vec![rw(b.vault), rw(sealed::entry(&b, 1)), rw(life::who(2)), rw(b.payer.pubkey())];
+    plain(b, accounts, vec![v::RECLAIM])
+}
+
+fn closing_a_record() -> Case {
+    let b = half_taken();
+    let accounts = vec![rw(b.vault), rw(sealed::entry(&b, 0)), rw(b.payer.pubkey())];
+    plain(b, accounts, vec![v::DEPOSIT_CLOSE])
+}
+
+fn leaving() -> Case {
+    let mut b = half_taken();
+    b.vault_put(v::V_FROZEN, &[1]);
+    let (accounts, data) = life::leaving(&mut b, life::who(1), 1, 4_000_000);
+    plain(b, accounts, data)
+}
+
+fn handing_over() -> Case {
+    let b = life::opened(&life::Terms::new());
+    let [p, q, r, _] = life::members();
+    let (signed, accounts, data) = life::handing(&b, &[&p, &q, &r], |_| {});
+    Case { before: vec![signed], ..plain(b, accounts, data) }
+}
+
+fn taking_a_check() -> Case {
+    let mut b = settle::vault(settle::Kind::Entries, &settle::CIRCUIT);
+    let of = settle::paid_in(&mut b);
+    settle::said(&mut b, &of);
+    let accounts = vec![by(b.payer.pubkey()), ro(settle::SAID), rw(settle::CHECK)];
+    plain(b, accounts, vec![dsig_solana_wire::semvm::last_proof::TAKE])
+}
+
+fn told(n: usize) -> (Both, settle::Batch) {
+    let mut c = taking_a_check();
+    settle::take(&mut c.b).unwrap();
+    let mut b = c.b;
+    let of = settle::Batch { pre: [0x5151; 4], post: [0x6161; 4], acts: 2, claims: ZERO, deposits: vec![settle::entry(5_000_000, life::who(1)), settle::entry(3_000_000, life::who(2))],
+        exits: vec![Crossing::value(dg(life::who(1).as_ref()), 1_000_000), Crossing::value(dg(&v::SETTLER), 500_000)] };
+    let a = settle::on_check(&b);
+    for d in [settle::flat(1, &of.deposits), settle::flat(2, &of.exits)].into_iter().take(n) {
+        b.send(&[], a.clone(), d, &[]).unwrap();
+    }
+    (b, of)
+}
+
+fn telling_deposits() -> Case {
+    let (b, of) = told(0);
+    plain(b, vec![], settle::flat(1, &of.deposits)).with(settle::on_check)
+}
+
+fn telling_exits() -> Case {
+    let (b, of) = told(1);
+    plain(b, vec![], settle::flat(2, &of.exits)).with(settle::on_check)
+}
+
+fn making_it_the_vaults() -> Case {
+    plain(told(2).0, vec![], settle::keys(&settle::CIRCUIT)).with(settle::on_check)
+}
+
+fn closing_a_check() -> Case {
+    let (b, _) = told(2);
+    let accounts = vec![by(b.payer.pubkey()), rw(settle::CHECK)];
+    plain(b, accounts, vec![v::CHECK_CLOSE])
+}
+
+fn settling(kind: settle::Kind) -> Case {
+    let (mut b, of) = settle::checked(kind);
+    let h = settle::header(&b, &of);
+    let (before, accounts, data) = settle::settlement(&mut b, &h);
+    Case { before, ..plain(b, accounts, data) }
+}
+fn settling_by_a_committee() -> Case {
+    settling(settle::Kind::Committee)
+}
+fn settling_by_stakers() -> Case {
+    settling(settle::Kind::Stakers)
+}
+fn settling_entries() -> Case {
+    settling(settle::Kind::Entries)
+}
+
 macro_rules! each {
     ($($f:ident $n:expr;)*) => { $(#[test] fn $f() { mutants(stringify!($f), super::$f, $n) })* };
 }
 mod each {
     use super::mutants;
-    each! { filling 700; expiring 700; posting 700; resolving 700; expired 700; taking 700; landing 700; giving_back 700; escaping 250; reclaiming 700; }
+    each! { filling 700; expiring 700; posting 700; resolving 700; expired 700; taking 700; landing 700; giving_back 700; escaping 250; reclaiming 700;
+        opening 700; depositing 700; calling 700; claiming 700; paying_the_settler 700; freezing 700; giving_a_deposit_back 700; closing_a_record 700; leaving 400; handing_over 700;
+        taking_a_check 700; telling_deposits 700; telling_exits 700; making_it_the_vaults 700; closing_a_check 700; settling_by_a_committee 700; settling_by_stakers 700; settling_entries 700; }
 }

@@ -73,19 +73,19 @@ def wSys := own + 120
 def wCount := own + 128
 def wEnd := own + 136
 
-/-- `wHolders` are the `wN` keys of the vault's holders, and `t` of them signed the word at `wWord` in instruction `ixd[1]` of the transaction, whose every signature is of
-one of them and of that word. -/
-def vouched : Stm :=
+/-- `wHolders` are the `wN` keys of a roster of `n`, whose hash under `tag` is in the vault at `root`, and `t` of them signed the `len` bytes at `wWord` in the instruction of the transaction
+whose number is byte `i` of the data: every signature there is of one of them and of those bytes. -/
+def vouchedBy (tag : String) (i : Nat) (n t : E) (root len : Nat) : Stm :=
   let sysd := at_ wSys + lit aData
   let o (k : Nat) : E := w2 (at_ wEntry) (2 * k)
   .all [
-    must 120 (eq (at_ wN) (w1 (at_ wVault) (aData + vHoldersN))),
-    putName 0 "SSQHOLD1", hash (lit (own + 160)) [(lit (nameAt 0), 8), (at_ wHolders, .bin .lsh (at_ wN) 5)],
-    same 121 32 (lit (own + 160)) (at_ wVault) 0 (aData + vHolders),
+    must 120 (eq (at_ wN) n),
+    putName 0 tag, hash (lit (own + 160)) [(lit (nameAt 0), 8), (at_ wHolders, .bin .lsh (at_ wN) 5)],
+    same 121 32 (lit (own + 160)) (at_ wVault) 0 root,
     isKey 122 (at_ wSys) aKey instructionsKey,
     -- The instructions of the transaction: how many, where each is; and of one its accounts, its program and its data.
-    must 123 (lt (w1 ixd 1) (w2 sysd)),
-    put wData (sysd + w2 (sysd + .bin .lsh (w1 ixd 1) 1) 2),
+    must 123 (lt (w1 ixd i) (w2 sysd)),
+    put wData (sysd + w2 (sysd + .bin .lsh (w1 ixd i) 1) 2),
     put wData (at_ wData + 2 + w2 (at_ wData) * 33),
     isKey 124 (at_ wData) 0 ed25519Key,
     put wLen (w2 (at_ wData) 32), put wData (at_ wData + 34),
@@ -96,11 +96,11 @@ def vouched : Stm :=
         -- Signature, key and message are all in this instruction.
         must 127 (eq (o 1) 0xffff), must 127 (eq (o 3) 0xffff), must 127 (eq (o 6) 0xffff),
         must 128 (le (o 2 + 32) (at_ wLen)), must 128 (le (o 4 + o 5) (at_ wLen)),
-        must 129 (eq (o 5) 80), same 129 80 (at_ wData + o 4) (lit wWord),
+        must 129 (eq (o 5) (lit len)), same 129 len (at_ wData + o 4) (lit wWord),
         -- Whose it is: the first key that it is.
         put wK 0, put wFound 0, put wKey (at_ wHolders),
         .unless (eq (at_ wN) 0) <| .loop (
-          let d (i : Nat) : E := .bin .xor (w8 (at_ wData + o 2) (8 * i)) (w8 (at_ wKey) (8 * i))
+          let d (j : Nat) : E := .bin .xor (w8 (at_ wData + o 2) (8 * j)) (w8 (at_ wKey) (8 * j))
           .all [
             .unless (ne (.bin .or (.bin .or (d 0) (d 1)) (.bin .or (d 2) (d 3))) 0) <| .unless (ne (at_ wFound) 0) <| put wFound (.bin .lsh 1 (at_ wK)),
             put wK (at_ wK + 1), put wKey (at_ wKey + 32)]) (lt (at_ wK) (at_ wN)),
@@ -111,7 +111,10 @@ def vouched : Stm :=
     put wK 0,
     .unless (eq (at_ wSeen) 0) <| .loop (
       put wK (at_ wK + .bin .and (at_ wSeen) 1) ++ put wSeen (.bin .rsh (at_ wSeen) 1)) (ne (at_ wSeen) 0),
-    must 131 (le (w1 (at_ wVault) (aData + vHoldersT)) (at_ wK))]
+    must 131 (le t (at_ wK))]
+
+/-- The key holders' word, of 80 bytes. -/
+def vouched : Stm := vouchedBy "SSQHOLD1" 1 (w1 (at_ wVault) (aData + vHoldersN)) (w1 (at_ wVault) (aData + vHoldersT)) (aData + vHolders) 80
 
 /-! ## Turns -/
 

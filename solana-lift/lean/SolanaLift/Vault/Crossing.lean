@@ -210,25 +210,30 @@ def bLeft := 136
 def bClaimed := 144
 def batchLen := bClaimed + 32
 
-/-- One exit of a settled batch, to the 32 bytes at `xTo`, is claimed: its lamports are at `xAmount`, and `xLeft` is what the batch still has to pay. -/
-def takeExit : Stm :=
+/-- The batch whose number the claim has, a record of this program, and a place in it. -/
+def exitPlace : Stm := .all [
+  isVault vault, putName 0 "SSQBATCH", findPda [(lit (nameAt 0), 8), (vault + lit aKey, 32), (ixd + lit cSeq, 8)], isPda 270 (at_ xBatch), owned 271 (at_ xBatch),
+  must 272 (lt (w4 ixd cIndex) 256), must 273 (eq (w8 (at_ xBatch) aLen) (lit batchLen))]
+
+/-- The root of the claim's path from the leaf that is its exit to the 32 bytes at `xTo`: at `xNode`. -/
+def exitRootF : Stm := .all [
+  putName 1 "SSQEXIT2",
+  hash (lit xNode) [(lit (nameAt 1), 8), (vault + lit aKey, 32), (ixd + lit cSeq, 8), (ixd + lit cIndex, 4), (at_ xTo, 32), (ixd + lit cAmount, 8), (ixd + lit cKind, 8), (ixd + lit cWhat, 32)],
+  putName 1 "SSQENOD1",
+  .all <| (List.range 8).map fun l =>
+    let sib : E := ixd + lit (cPath + 32 * l)
+    let odd := Test.mk .ne (.bin .and (.bin .rsh (w4 ixd cIndex) (lit l)) 1) 0
+    .all [
+      slicesOf [(lit (nameAt 1), 8), (lit xNode, 32), (sib, 32)],
+      .unless odd.not <| slicesOf [(lit (nameAt 1), 8), (sib, 32), (lit xNode, 32)],
+      .sys sysKeccak [lit slices, 3, lit xNode]]]
+
+/-- The exit is claimed, for the first time: its lamports are at `xAmount`, and `xLeft` is what the batch still has to pay. -/
+def exitTaken : Stm :=
   let batch := at_ xBatch
   let bit : E := .bin .and (.bin .rsh (w1 (batch + .bin .rsh (w4 ixd cIndex) 3) (sf bClaimed)) (.bin .and (w4 ixd cIndex) 7)) 1
   .all [
-    isVault vault, putName 0 "SSQBATCH", findPda [(lit (nameAt 0), 8), (vault + lit aKey, 32), (ixd + lit cSeq, 8)], isPda 270 batch, owned 271 batch,
-    must 272 (lt (w4 ixd cIndex) 256), must 273 (eq (w8 batch aLen) (lit batchLen)),
-    -- The leaf, and the root of its path.
-    putName 1 "SSQEXIT2",
-    hash (lit xNode) [(lit (nameAt 1), 8), (vault + lit aKey, 32), (ixd + lit cSeq, 8), (ixd + lit cIndex, 4), (at_ xTo, 32), (ixd + lit cAmount, 8), (ixd + lit cKind, 8), (ixd + lit cWhat, 32)],
-    putName 1 "SSQENOD1",
-    .all <| (List.range 8).map fun l =>
-      let sib : E := ixd + lit (cPath + 32 * l)
-      let odd := Test.mk .ne (.bin .and (.bin .rsh (w4 ixd cIndex) (lit l)) 1) 0
-      .all [
-        slicesOf [(lit (nameAt 1), 8), (lit xNode, 32), (sib, 32)],
-        .unless odd.not <| slicesOf [(lit (nameAt 1), 8), (sib, 32), (lit xNode, 32)],
-        .sys sysKeccak [lit slices, 3, lit xNode]],
-    same 274 32 (lit xNode) batch 0 (sf bExits), must 275 (eq bit 0), same 276 32 (at_ xSponsor) batch aKey (sf bPayer),
+    must 275 (eq bit 0), same 276 32 (at_ xSponsor) batch aKey (sf bPayer),
     .st .b1 (batch + .bin .rsh (w4 ixd cIndex) 3) (sf bClaimed)
       (.bin .or (w1 (batch + .bin .rsh (w4 ixd cIndex) 3) (sf bClaimed)) (.bin .lsh 1 (.bin .and (w4 ixd cIndex) 7))),
     put xAmount (w8 ixd cAmount), must 277 (le (at_ xAmount) (w8 batch (sf bLeft))), put xLeft (w8 batch (sf bLeft) - at_ xAmount),
@@ -236,6 +241,10 @@ def takeExit : Stm :=
     -- Exits come out of what batches were let pay, never out of deposits no batch took yet.
     must 278 (le (at_ xAmount) (.lit 0xffffffffffffffff - field vault vClaimed)), must 279 (le (field vault vClaimed + at_ xAmount) (field vault vExited)),
     .st .b8 vault (aData + vClaimed) (field vault vClaimed + at_ xAmount)]
+
+/-- One exit of a settled batch, to the 32 bytes at `xTo`, is claimed. -/
+def takeExit : Stm := .all [exitPlace, .call fExitRoot, same 274 32 (lit xNode) (at_ xBatch) 0 (sf bExits), exitTaken]
+where fExitRoot := 9
 
 /-- Where the accounts of `land` are noted. -/
 def landNotes : List (Nat × Nat) := [(xLander, 0), (xVault, 1), (xBatch, 2), (xSponsor, 3), (xKey, 4), (xShell, 5), (xFrom, 7)]

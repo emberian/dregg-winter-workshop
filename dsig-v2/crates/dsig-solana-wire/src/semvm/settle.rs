@@ -10,7 +10,7 @@
 //! A proof also names what it does not check, by the digest of the claims. L1 takes nobody's word for them: a batch that leaves any
 //! settles only beside an account in which this program established the same claims, in the same order ([`crate::claim_run`]).
 
-use super::machine::{Refused, SETTLED, STATEMENT_WORDS, c, bytes};
+use super::machine::{CHECK_MAGIC, Refused, SETTLED, STATEMENT_WORDS, c, bytes};
 use crate::bridge_vault::{EXIT_DEPTH, deposit_link, exit_leaf};
 use crate::claim_run::{Head, of_the_queue, shows};
 use crate::keccak::{Digest, Keccak256Oracle};
@@ -163,10 +163,26 @@ impl Batch {
     }
 }
 
-/// The batch of a check a vault may settle.
+/// The batch of a check a vault may settle. The program has accounts that are no checks, and in some of them, as in that of a last proof
+/// ([`super::last_proof`]), the bytes are whatever its payer wrote.
 pub fn settled(w: &[u64]) -> Option<&Batch> {
-    (w.get(c::PHASE) == Some(&SETTLED)).then_some(())?;
+    (w.get(c::MAGIC) == Some(&CHECK_MAGIC) && w.get(c::PHASE) == Some(&SETTLED)).then_some(())?;
     let w = w.get(c::LEN..c::LEN + STATEMENT_WORDS + WORDS)?;
     // SAFETY: as in `batch`.
     Some(unsafe { &*w.as_ptr().cast() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_check_is_settled() {
+        let mut w = [0; c::LEN + STATEMENT_WORDS + WORDS];
+        (w[c::MAGIC], w[c::PHASE]) = (CHECK_MAGIC, SETTLED);
+        assert!(settled(&w).is_some());
+        // The account of a last proof's statement and proof, in which its payer wrote the rest.
+        w[c::MAGIC] = u64::from_le_bytes(*crate::semvm::last_proof::PROOF_MAGIC);
+        assert!(crate::semvm::last_proof::P_STATEMENT <= 8 * c::PHASE && settled(&w).is_none());
+    }
 }
