@@ -119,7 +119,7 @@ impl Both {
         let (rust, lean) = (run(&mut self.rust), run(&mut self.lean));
         let said = |r: &litesvm::types::TransactionResult| r.as_ref().map_or_else(|e| format!("{:?}\n{}", e.err, e.meta.logs.join("\n")), |m| format!("{} units", m.compute_units_consumed));
         let given = || accounts.iter().enumerate().filter_map(|(i, a)| accounts[..i].iter().position(|b| b.pubkey == a.pubkey).map(|j| (j, i))).collect::<Vec<_>>();
-        assert_eq!(rust.is_ok(), lean.is_ok(), "given twice: {:?}\nrust: {}\nlean: {}", given(), said(&rust), said(&lean));
+        assert_eq!(rust.is_ok(), lean.is_ok(), "instruction {:?}\ngiven twice: {:?}\nrust: {}\nlean: {}", ixs.last().unwrap().data, given(), said(&rust), said(&lean));
         for k in accounts.iter().map(|a| a.pubkey).chain([self.payer.pubkey(), self.vault]) {
             let [x, y] = [&self.rust, &self.lean].map(|svm| svm.get_account(&k).filter(|a| a.lamports != 0));
             assert!(x == y, "{k}: rust {x:?}\nlean {y:?}");
