@@ -3,37 +3,53 @@ import Dsig.LastProof.KeccakTable
 import Dsig.Emit.Duplex
 
 /-!
-# `Dsig.LastProof.KeccakSponge` — the calls of the word duplex in the rows of the last proof's table
+# `Dsig.LastProof.KeccakSponge` — sponge calls of `Keccak-p[1600, 12]` in the rows of the last proof's table
 
-The binary proofs' transcript is `Dsig.Emit.Duplex`: a call xors at most 16 words into the state's rate, the pad byte `0x30` after them and
-`0x80` into byte 135, and permutes with `Keccak-p[1600, 12]`. `Dsig.LastProof.KeccakTable` has the permutation as 37 rows. Here is the
+The binary proofs hash with `Keccak-p[1600, 12]` at rate 136: the transcript is the word duplex of `Dsig.Emit.Duplex` (a call xors at
+most 16 words into the rate, the pad byte `0x30` after them and `0x80` into byte 135, and permutes), and the trees are `TurboSHAKE256`
+of 17-word blocks with the domain bytes `0x1A` and `0x1B`. `Dsig.LastProof.KeccakTable` has the permutation as 37 rows. Here is the
 rest of a call, and which rows are what.
 
-A row's part in the hashing is fixed for a circuit, as its gate is (`HashRow`), in cells of word 31 that the prover does not choose
-(`FixedHash`): cells 3 to 6 say that the row is a state after a round, a row of offsets, the first state of a call after another, or the
-first state of a first call; cells `8 + l` and `32 + l` say where the call's words end. A call whose first state is row `s`:
+A **call** xors one block of at most 17 words into the rate and permutes. Its block is the last of its message (`fin`) or not: the last
+block has at most 16 words, the call's domain byte in the word after them and bit 63 of word 16 set; a block that is not the last has
+its words and nothing else. A row's part in the hashing is fixed for a circuit, as its gate is (`HashRow`), in cells the prover does not
+choose (`FixedHash`):
+
+    word 31   cells 3, 4, 5, 6    the row is a state after a round, a row of offsets, the first state of a call after another, the first
+                                  state of a first call
+              cell 25             `fin`
+              cells 8 + l         `pd l`: word `l` is the one after the call's last, in a last block        (l < 17)
+              cells 32 + l        `ms l`: word `l` is one of the call's                                     (l < 17)
+    word 27   cells 0 .. 7        the call's domain byte, in its first state's row (the word is `kappa`: a round's constant in a row
+                                  that is a state after a round)
+
+A call whose first state is row `s`:
 
     row `s - 2`    words 0 .. 24   the state before (the last state of the call before)      not in a first call
-    row `s - 1`    words 0 .. 15   the call's words                                           not in a first call
+    row `s - 1`    words 0 .. 16   the call's words                                           not in a first call
     row `s`        words 0 .. 24   the first state; in a first call its first `len` words are the call's
     rows `s + 1 .. s + 36`         the twelve rounds; row `s + 36` is the state after, whose first 17 words are what is drawn
 
 So a first call is 37 rows and every later one 38. One function of the cell, `hashDefect`, is the equation that cell must satisfy: (chi)
 or (theta) by the row's kind, and in a first state
 
-    S + 2 P B = P + B,   B = [l < len] M + [l = len] [u = 4, 5] + [l = 16] [u = 63]        words 0 .. 16 (the rate)
+    S + 2 P B = P + B,   B = ms_l M + [u < 8] pd_l κ_u + [l = 16] [u = 63] fin              words 0 .. 16 (the rate)
     S = P                                                                                   words 17 .. 24 (the capacity)
 
-with `S`, `P`, `M` the cells at place `u` of word `l` of rows `s`, `s - 2`, `s - 1`: over the integers `S + 2 P B = P + B` makes `S` the sum
-of `P` and `B` modulo two with no carry cell. A first call has `(1 - [l < len]) (S - pad) = 0` in the rate and `S = 0` in the capacity.
-Every term is a product of at most four cells.
+with `S`, `P`, `M` the cells at place `u` of word `l` of rows `s`, `s - 2`, `s - 1` and `κ_u` cell `u` of word 27 of row `s`: over the
+integers `S + 2 P B = P + B` makes `S` the sum of `P` and `B` modulo two with no carry cell. A first call has `(1 - ms_l) (S - pad) = 0` in
+the rate and `S = 0` in the capacity. Every term is a product of at most four cells.
 
-* `call_eq_xorRate`, `padBlock_bit`, `wordAt_output`: a call is the permutation of the state with its padded block xored in, bit by bit;
-  word `i < 17` of a call's output is lane `i` of the state.
+* `callBlock_bit`, `wordAt_output`, `call_eq_xorRate`: a call's block bit by bit; word `i < 17` of a state's output is its lane `i`; a
+  call of the duplex is the permutation of the state with its padded block xored in.
 * `hashed_of_defects`: a table of digits with the fixed cells whose every cell satisfies `hashDefect` is `Hashed`: for every call of the
-  schedule, the 25 words of its last row are `Dsig.Emit.Duplex.call` of the state before on the words the table holds.
-* `chain_of_hashed`, `draw_of_hashed`: calls laid one after another are `Duplex.chain` from the zero state, and the word a reachable
-  transcript with those calls draws is the word of the table at its place.
+  schedule, the 25 words of its last row are `keccakP12` of the state before with the call's block (`callBlock`) xored into the rate.
+* `call_of_hashed`, `chain_of_hashed`, `draw_of_hashed`: a last block with the domain byte `0x30` is `Dsig.Emit.Duplex.call`; such calls
+  laid one after another are `Duplex.chain` from the zero state, and the word a reachable transcript with those calls draws is the word
+  of the table at its place.
+* `sponge_of_hashed`, `sponge_words`: calls laid one after another, all of 17 words but the last, are a sponge: the last row's first 17
+  words are the first 136 bytes of `TurboSHAKE256` of the bytes of all the calls' words with the last call's domain byte, and its first
+  `m` words the `8 m`-byte digest.
 * `hash_point`: a cell that fails its equation is hidden by at most `(11 + k) / |S|` of the points of the check that sums `hashDefect`.
 * `xorDefect_honest`, `keepDefect_honest`, `padDefect_honest`: on bits the equations of a first state hold.
 * `rowDefectR`, `rowDefectR_off`, `row_points_on`: a hashing row's own equation of `K192` is switched off by a fixed cell, and the rows that
@@ -50,7 +66,7 @@ open CommRingOps LawfulCommRing
 open Dsig.Emit
 open Dsig.Emit.MlDsa (kn piSrc rhoSrc parB dB thB eB roundB)
 open Dsig.Emit.Duplex (Permutation padBlock wordsBytes wordBytes wordsBytes_length absorbWith absorbWith_padBlock
-  squeezeWith_keccakP12)
+  squeezeWith_keccakP12 spongeWith spongeWith_keccakP12)
 
 /-! ## A call, bit by bit -/
 
@@ -132,39 +148,98 @@ theorem padBlock_getD (sigma : List UInt64) (h : sigma.length ≤ 16) (i : Nat) 
         simp only [h1, h2, h3, a1, a2, a3, ↓reduceIte, List.getElem?_replicate]
         rfl
 
-/-- Bit `z` of word `l` of a call's padded block: the call's word below its length, then the pad byte's two bits in the word after the
-last, and the top bit of word 16. -/
-def padBit (sigma : List UInt64) (l z : Nat) : Bool :=
-  if l < sigma.length then (sigma.getD l 0).toBitVec.getLsbD z
-  else ((decide (l = sigma.length) && (decide (z = 4) || decide (z = 5))) ^^ (decide (l = 16) && decide (z = 63)))
+/-- Byte `pos` of a call's block: the bytes of its words and, when the block is the last of its message, the domain byte after them, zeros,
+and `0x80` at byte 135. -/
+def callBlock (ws : List UInt64) (fin : Bool) (dom : UInt8) (pos : Nat) : UInt8 :=
+  if fin then padBlockByte (wordsBytes ws) dom 0 pos else (wordsBytes ws).getD pos 0
 
-theorem padBlock_bit (sigma : List UInt64) (h : sigma.length ≤ 16) (l z : Nat) (hl : l < 17) (hz : z < 64) :
-    ((padBlock sigma).getD (8 * l + z / 8) 0).toNat.testBit (z % 8) = padBit sigma l z := by
-  rw [padBlock_getD sigma h _ (by omega)]
-  unfold padBit
-  by_cases h1 : l < sigma.length
-  · rw [ite_eq_left (by omega), ite_eq_left h1, wordsBytes_getD sigma l (z / 8) h1 (by omega),
-      wordBytes_bit _ _ _ (by omega) (Nat.mod_lt _ (by decide)), show 8 * (z / 8) + z % 8 = z by omega]
-  · rw [ite_eq_right (by omega), ite_eq_right h1]
-    by_cases h2 : 8 * l + z / 8 = 8 * sigma.length
-    · have hl' : l = sigma.length := by omega
-      have hz8 : z < 8 := by omega
-      rw [ite_eq_left h2, decide_eq_true hl', Bool.true_and, show z % 8 = z by omega,
-        show (decide (l = 16) && decide (z = 63)) = false by simp; omega, Bool.xor_false]
-      have h30 : ∀ t, t < 8 → (0x30 : UInt8).toNat.testBit t = (decide (t = 4) || decide (t = 5)) := by decide
-      exact h30 z hz8
-    · rw [ite_eq_right h2]
-      by_cases h3 : 8 * l + z / 8 = 135
-      · have hl16 : l = 16 := by omega
-        have h80 : ∀ t, t < 8 → (0x80 : UInt8).toNat.testBit t = decide (t = 7) := by decide
-        rw [ite_eq_left h3, h80 _ (Nat.mod_lt _ (by decide)), decide_eq_true hl16, Bool.true_and,
-          show (decide (z = 4) || decide (z = 5)) = false by simp; omega, Bool.and_false, Bool.false_xor]
-        exact decide_eq_decide.mpr (by omega)
-      · rw [ite_eq_right h3]
-        have e1 : (decide (l = sigma.length) && (decide (z = 4) || decide (z = 5))) = false := by simp; omega
-        have e2 : (decide (l = 16) && decide (z = 63)) = false := by simp; omega
-        rw [e1, e2]
-        exact Nat.zero_testBit _
+/-- Bit `z` of word `l` of a call's block: the call's word below its length; in a last block the domain byte in the word after the last,
+and the top bit of word 16. -/
+def blockBit (ws : List UInt64) (fin : Bool) (dom : UInt8) (l z : Nat) : Bool :=
+  if l < ws.length then (ws.getD l 0).toBitVec.getLsbD z
+  else ((fin && decide (l = ws.length) && dom.toNat.testBit z) ^^ (fin && decide (l = 16) && decide (z = 63)))
+
+theorem uint8_testBit_ge (b : UInt8) (z : Nat) (hz : 8 ≤ z) : b.toNat.testBit z = false :=
+  Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le b.toNat_lt (Nat.pow_le_pow_right (by decide) hz))
+
+theorem callBlock_bit (ws : List UInt64) (fin : Bool) (dom : UInt8) (hfin : fin = true → ws.length ≤ 16)
+    (l z : Nat) (hl : l < 17) (hz : z < 64) :
+    ((callBlock ws fin dom (8 * l + z / 8)).toNat.testBit (z % 8)) = blockBit ws fin dom l z := by
+  unfold callBlock blockBit
+  by_cases h1 : l < ws.length
+  · have hb : ((wordsBytes ws).getD (8 * l + z / 8) 0).toNat.testBit (z % 8) = (ws.getD l 0).toBitVec.getLsbD z := by
+      rw [wordsBytes_getD ws l (z / 8) h1 (by omega), wordBytes_bit _ _ _ (by omega) (Nat.mod_lt _ (by decide)),
+        show 8 * (z / 8) + z % 8 = z by omega]
+    rw [ite_eq_left h1]
+    cases fin
+    · exact hb
+    · show (padBlockByte (wordsBytes ws) dom 0 (8 * l + z / 8)).toNat.testBit (z % 8) = _
+      unfold padBlockByte
+      rw [Nat.mul_zero, Nat.zero_add, ite_eq_left (by rw [wordsBytes_length]; omega)]
+      exact hb
+  · rw [ite_eq_right h1]
+    cases fin
+    · show ((wordsBytes ws).getD (8 * l + z / 8) 0).toNat.testBit (z % 8) = _
+      rw [List.getD_eq_getElem?_getD, List.getElem?_eq_none (by rw [wordsBytes_length]; omega)]
+      exact Nat.zero_testBit _
+    · have hlen16 := hfin rfl
+      show (padBlockByte (wordsBytes ws) dom 0 (8 * l + z / 8)).toNat.testBit (z % 8) = _
+      unfold padBlockByte
+      rw [Nat.mul_zero, Nat.zero_add, ite_eq_right (by rw [wordsBytes_length]; omega), wordsBytes_length, UInt8.toNat_xor,
+        Nat.testBit_xor, Bool.true_and, Bool.true_and]
+      have h80 : ∀ t, t < 8 → (0x80 : UInt8).toNat.testBit t = decide (t = 7) := by decide
+      congr 1
+      · by_cases h2 : 8 * l + z / 8 = 8 * ws.length
+        · rw [show (8 * l + z / 8 == 8 * ws.length) = true from beq_iff_eq.mpr h2, ite_eq_left rfl,
+            decide_eq_true (show l = ws.length by omega), Bool.true_and, show z % 8 = z by omega]
+        · rw [show (8 * l + z / 8 == 8 * ws.length) = false from beq_eq_false_iff_ne.mpr h2, ite_eq_right (by decide)]
+          by_cases h3 : l = ws.length
+          · rw [decide_eq_true h3, Bool.true_and, uint8_testBit_ge dom z (by omega)]
+            exact Nat.zero_testBit _
+          · rw [decide_eq_false h3, Bool.false_and]
+            exact Nat.zero_testBit _
+      · by_cases h3 : 8 * l + z / 8 = 135
+        · rw [show (8 * l + z / 8 == 135) = true from beq_iff_eq.mpr h3, ite_eq_left rfl, h80 _ (Nat.mod_lt _ (by decide)),
+            decide_eq_true (show l = 16 by omega), Bool.true_and]
+          exact decide_eq_decide.mpr (by omega)
+        · rw [show (8 * l + z / 8 == 135) = false from beq_eq_false_iff_ne.mpr h3, ite_eq_right (by decide),
+            show (decide (l = 16) && decide (z = 63)) = false by simp; omega]
+          exact Nat.zero_testBit _
+
+/-- A block xored into the rate is read at its 136 bytes. -/
+theorem xorRate_congr (st : KeccakState) {f g : Nat → UInt8} (h : ∀ pos, pos < 136 → f pos = g pos) : xorRate st f = xorRate st g := by
+  apply state_ext
+  intro n hn
+  have hl : n / 64 < 25 := by omega
+  have hz : n % 64 < 64 := Nat.mod_lt _ (by decide)
+  rw [← show 64 * (n / 64) + n % 64 = n by omega]
+  generalize n / 64 = l at hl
+  generalize n % 64 = z at hz
+  rw [stateBit_xorRate _ _ l z hl hz, stateBit_xorRate _ _ l z hl hz]
+  by_cases h17 : l < 17
+  · rw [ite_eq_left h17, ite_eq_left h17, h _ (by omega)]
+  · rw [ite_eq_right h17, ite_eq_right h17]
+
+/-- A last block with the transcript's domain byte is the duplex's padded block. -/
+theorem callBlock_duplex (sigma : List UInt64) (h : sigma.length ≤ 16) (pos : Nat) (hpos : pos < 136) :
+    callBlock sigma true Duplex.domain pos = (padBlock sigma).getD pos 0 := by
+  rw [padBlock_getD sigma h pos hpos]
+  show padBlockByte (wordsBytes sigma) Duplex.domain 0 pos = _
+  unfold padBlockByte
+  rw [Nat.mul_zero, Nat.zero_add, wordsBytes_length]
+  by_cases h1 : pos < 8 * sigma.length
+  · rw [ite_eq_left h1, ite_eq_left h1]
+  · rw [ite_eq_right h1, ite_eq_right h1]
+    by_cases h2 : pos = 8 * sigma.length
+    · rw [ite_eq_left h2, show (pos == 8 * sigma.length) = true from beq_iff_eq.mpr h2, ite_eq_left rfl,
+        show (pos == 135) = false from beq_eq_false_iff_ne.mpr (by omega), ite_eq_right (by decide)]
+      rfl
+    · rw [ite_eq_right h2, show (pos == 8 * sigma.length) = false from beq_eq_false_iff_ne.mpr h2, ite_eq_right (by decide)]
+      by_cases h3 : pos = 135
+      · rw [ite_eq_left h3, show (pos == 135) = true from beq_iff_eq.mpr h3, ite_eq_left rfl]
+        rfl
+      · rw [ite_eq_right h3, show (pos == 135) = false from beq_eq_false_iff_ne.mpr h3, ite_eq_right (by decide)]
+        rfl
 
 /-- Bit `z < 64` of bytes read as a little-endian word: bit `z % 8` of byte `z / 8`. -/
 theorem foldr_bytes_bit : ∀ (l : List UInt8) (z : Nat), z < 64 →
@@ -213,45 +288,59 @@ structure HashRow where
   absorb : Bool
   /-- The first state of a first call: its first `len` words are the call's, the rest of its rate the pad, its capacity zero. -/
   first : Bool
+  /-- The call's block is the last of its message: the domain byte goes into the word after the call's last, and bit 63 into word 16. -/
+  fin : Bool
   /-- Words the call takes. -/
   len : Nat
-  /-- The row's constant word. -/
+  /-- The row's constant word: a round's constant in a state after a round, the call's domain byte in a first state. -/
   kappa : Nat
   deriving DecidableEq, Repr, Inhabited
 
-/-- A row is of one kind at most, and a call takes at most 16 words. -/
+/-- A row is of one kind at most; a call takes at most 17 words, and at most 16 in the last block of its message. -/
 def HashRow.ok (h : HashRow) : Bool :=
-  decide (h.chi.toNat + h.theta.toNat + h.absorb.toNat + h.first.toNat ≤ 1) && decide (h.len ≤ 16)
+  decide (h.chi.toNat + h.theta.toNat + h.absorb.toNat + h.first.toNat ≤ 1) && decide (h.len ≤ 17) && (!h.fin || decide (h.len ≤ 16))
 
-/-- Word `l` is the one after a call's last: the pad byte's. -/
-def HashRow.pd (h : HashRow) (l : Nat) : Bool := (h.absorb || h.first) && decide (l = h.len)
+/-- Word `l` is the one after a call's last, in a last block: the domain byte's. -/
+def HashRow.pd (h : HashRow) (l : Nat) : Bool := (h.absorb || h.first) && h.fin && decide (l = h.len)
 
 /-- Word `l` is one of a call's. -/
 def HashRow.ms (h : HashRow) (l : Nat) : Bool := (h.absorb || h.first) && decide (l < h.len)
 
-theorem HashRow.ok_len {h : HashRow} (hok : h.ok = true) : h.len ≤ 16 := by
-  simp only [HashRow.ok, Bool.and_eq_true, decide_eq_true_eq] at hok
-  exact hok.2
+/-- The domain byte of the call whose first state the row is: the low byte of its constant word. -/
+def HashRow.dom (h : HashRow) : UInt8 := UInt8.ofNat h.kappa
+
+theorem HashRow.dom_bit (h : HashRow) (z : Nat) : h.dom.toNat.testBit z = (decide (z < 8) && h.kappa.testBit z) := by
+  unfold HashRow.dom
+  rw [UInt8.toNat_ofNat', Nat.testBit_mod_two_pow]
+
+theorem HashRow.ok_len {h : HashRow} (hok : h.ok = true) : h.len ≤ 17 ∧ (h.fin = true → h.len ≤ 16) := by
+  simp only [HashRow.ok, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq] at hok
+  refine ⟨hok.1.2, fun hf => ?_⟩
+  rcases hok.2 with h0 | h0
+  · rw [hf] at h0
+    cases h0
+  · exact h0
 
 theorem HashRow.only {h : HashRow} (hok : h.ok = true) :
     (h.chi = true → h.theta = false ∧ h.absorb = false ∧ h.first = false) ∧
     (h.theta = true → h.chi = false ∧ h.absorb = false ∧ h.first = false) ∧
     (h.absorb = true → h.chi = false ∧ h.theta = false ∧ h.first = false) ∧
     (h.first = true → h.chi = false ∧ h.theta = false ∧ h.absorb = false) := by
-  obtain ⟨c, t, a, f, len, kap⟩ := h
+  obtain ⟨c, t, a, f, fin, len, kap⟩ := h
   simp only [HashRow.ok, Bool.and_eq_true, decide_eq_true_eq] at hok
-  have h1 := hok.1
+  have h1 := hok.1.1
   cases c <;> cases t <;> cases a <;> cases f <;> simp at h1 ⊢
 
-/-- The fixed cells of `T` are the schedule `Q`: the kinds in cells 3 to 6 of word 31, the end of a call's words in cells `8 + l` and
-`32 + l`, the constant in word 27. -/
+/-- The fixed cells of `T` are the schedule `Q`: the kinds in cells 3 to 6 of word 31, the last-block flag in cell 25, the end of a
+call's words in cells `8 + l` and `32 + l`, the constant in word 27. -/
 structure FixedHash (T : Nat → E) (Q : Nat → HashRow) (k : Nat) : Prop where
   chi : ∀ r, r < 2 ^ k → T (cellAt r 31 3) = bitE (Q r).chi
   theta : ∀ r, r < 2 ^ k → T (cellAt r 31 4) = bitE (Q r).theta
   absorb : ∀ r, r < 2 ^ k → T (cellAt r 31 5) = bitE (Q r).absorb
   first : ∀ r, r < 2 ^ k → T (cellAt r 31 6) = bitE (Q r).first
+  fin : ∀ r, r < 2 ^ k → T (cellAt r 31 25) = bitE (Q r).fin
   pd : ∀ r l, r < 2 ^ k → l < 17 → T (cellAt r 31 (8 + l)) = bitE ((Q r).pd l)
-  ms : ∀ r l, r < 2 ^ k → l < 16 → T (cellAt r 31 (32 + l)) = bitE ((Q r).ms l)
+  ms : ∀ r l, r < 2 ^ k → l < 17 → T (cellAt r 31 (32 + l)) = bitE ((Q r).ms l)
   kappa : ∀ r u, r < 2 ^ k → u < 64 → T (cellAt r 27 u) = bitE ((Q r).kappa.testBit u)
 
 /-- The constant word of the hashing is the gate's: one wiring serves both. -/
@@ -263,13 +352,13 @@ theorem FixedHash.kappa_of_gates {T : Nat → E} {G : Nat → Gate} {Q : Nat →
 
 /-! ## The equation of a cell -/
 
-/-- The pad at place `u` of word `l` of the call whose first state is row `r`: the byte `0x30` in the word after the call's last, and the
-top bit of word 16. -/
+/-- The pad at place `u` of word `l` of the call whose first state is row `r`: in a last block, the domain byte (cells 0 to 7 of the
+row's word 27) in the word after the call's last, and the top bit of word 16. -/
 def padE (T : Nat → E) (r l u : Nat) : E :=
-  add (if u = 4 ∨ u = 5 then T (cellAt r 31 (8 + l)) else zero) (if l = 16 ∧ u = 63 then one else zero)
+  add (if u < 8 then mul (T (cellAt r 31 (8 + l))) (T (cellAt r 27 u)) else zero) (if l = 16 ∧ u = 63 then T (cellAt r 31 25) else zero)
 
 /-- Whether word `l` is one of the words of the call whose first state is row `r`. -/
-def msE (T : Nat → E) (r l : Nat) : E := if l < 16 then T (cellAt r 31 (32 + l)) else zero
+def msE (T : Nat → E) (r l : Nat) : E := T (cellAt r 31 (32 + l))
 
 /-- Place `u` of word `l` of the padded block of the call whose first state is row `r`, its words in the row above. -/
 def blockE (T : Nat → E) (r l u : Nat) : E := add (mul (msE T r l) (T (cellAt (r - 1) l u))) (padE T r l u)
@@ -363,56 +452,63 @@ theorem HashOk.first (h : HashOk k Q T) {r : Nat} (hr : r < 2 ^ k) (hf : (Q r).f
 
 /-! ## A first state over the integers -/
 
-/-- The pad as a number: `pd` says the word is the one after the call's last. -/
-def padN (pd l u : Nat) : Nat := (if u = 4 ∨ u = 5 then pd else 0) + (if l = 16 ∧ u = 63 then 1 else 0)
+/-- The pad as a number: `pd` says the word is the one after the last of a last block, `d` is the domain byte's bit, `f` the last-block
+flag. -/
+def padN (pd d f l u : Nat) : Nat := (if u < 8 then pd * d else 0) + (if l = 16 ∧ u = 63 then f else 0)
 
-/-- A place of the padded block as a number. -/
-def blockN (ms m pd l u : Nat) : Nat := ms * m + padN pd l u
+/-- A place of a call's block as a number. -/
+def blockN (ms m pd d f l u : Nat) : Nat := ms * m + padN pd d f l u
 
 theorem natToRing_ite (c : Prop) [Decidable c] (a b : Nat) : (natToRing (if c then a else b) : E) = if c then natToRing a else natToRing b := by
   split <;> rfl
 
-theorem padE_nat (r l u pd : Nat) (hpd : T (cellAt r 31 (8 + l)) = natToRing pd) : padE T r l u = natToRing (padN pd l u) := by
+theorem padE_nat (r l u pd d f : Nat) (hpd : T (cellAt r 31 (8 + l)) = natToRing pd) (hd : T (cellAt r 27 u) = natToRing d)
+    (hf : T (cellAt r 31 25) = natToRing f) : padE T r l u = natToRing (padN pd d f l u) := by
   unfold padE padN
-  rw [natToRing_add, natToRing_ite, natToRing_ite, hpd, natToRing_one']
+  rw [natToRing_add, natToRing_ite, natToRing_ite, natToRing_mul, hpd, hd, hf]
   rfl
 
-theorem blockE_nat (r l u ms m pd : Nat) (hms : msE T r l = natToRing ms) (hm : T (cellAt (r - 1) l u) = natToRing m)
-    (hpd : T (cellAt r 31 (8 + l)) = natToRing pd) : blockE T r l u = natToRing (blockN ms m pd l u) := by
+theorem blockE_nat (r l u ms m pd d f : Nat) (hms : msE T r l = natToRing ms) (hm : T (cellAt (r - 1) l u) = natToRing m)
+    (hpd : T (cellAt r 31 (8 + l)) = natToRing pd) (hd : T (cellAt r 27 u) = natToRing d) (hf : T (cellAt r 31 25) = natToRing f) :
+    blockE T r l u = natToRing (blockN ms m pd d f l u) := by
   unfold blockE blockN
-  rw [natToRing_add, natToRing_mul, hms, hm, padE_nat r l u pd hpd]
+  rw [natToRing_add, natToRing_mul, hms, hm, padE_nat r l u pd d f hpd hd hf]
 
-theorem padN_le (pd l u : Nat) (h : pd ≤ 1) : padN pd l u ≤ 2 := by
+theorem padN_le (pd d f l u : Nat) (h1 : pd ≤ 1) (h2 : d ≤ 1) (h3 : f ≤ 1) : padN pd d f l u ≤ 2 := by
   unfold padN
+  have := Nat.mul_le_mul h1 h2
   split <;> split <;> omega
 
-theorem odd_padN (len l z : Nat) :
-    odd (padN (decide (l = len)).toNat l z) =
-      ((decide (l = len) && (decide (z = 4) || decide (z = 5))) ^^ (decide (l = 16) && decide (z = 63))) := by
+/-- The pad's bit, from the table's digits. -/
+theorem odd_padN (len l z : Nat) (fin κ : Bool) :
+    odd (padN (fin && decide (l = len)).toNat κ.toNat fin.toNat l z) =
+      ((fin && decide (l = len) && (decide (z < 8) && κ)) ^^ (fin && decide (l = 16) && decide (z = 63))) := by
   unfold padN
   rw [odd_add]
   congr 1
-  · by_cases h1 : z = 4 ∨ z = 5
-    · rw [ite_eq_left h1, odd_toNat, show (decide (z = 4) || decide (z = 5)) = true by simpa using h1, Bool.and_true]
-    · rw [ite_eq_right h1, show (decide (z = 4) || decide (z = 5)) = false by simpa using h1, Bool.and_false]
+  · by_cases h1 : z < 8
+    · rw [ite_eq_left h1, odd_mul, odd_toNat, odd_toNat, decide_eq_true h1, Bool.true_and]
+    · rw [ite_eq_right h1, decide_eq_false h1, Bool.false_and, Bool.and_false]
       rfl
   · by_cases h2 : l = 16 ∧ z = 63
-    · rw [ite_eq_left h2, decide_eq_true h2.1, decide_eq_true h2.2]
-      rfl
-    · rw [ite_eq_right h2, show (decide (l = 16) && decide (z = 63)) = false by simpa using h2]
+    · rw [ite_eq_left h2, odd_toNat, decide_eq_true h2.1, decide_eq_true h2.2, Bool.and_true, Bool.and_true]
+    · rw [ite_eq_right h2, Bool.and_assoc, show (decide (l = 16) && decide (z = 63)) = false by simpa using h2, Bool.and_false]
       rfl
 
-/-- The padded block's bit, from the table's digits. -/
-theorem odd_blockN (len l z m : Nat) (hlen : len ≤ 16) :
-    odd (blockN (decide (l < len)).toNat m (decide (l = len)).toNat l z) =
+/-- A block's bit, from the table's digits. -/
+theorem odd_blockN (len l z m : Nat) (fin κ : Bool) (hfin : fin = true → len ≤ 16) :
+    odd (blockN (decide (l < len)).toNat m (fin && decide (l = len)).toNat κ.toNat fin.toNat l z) =
       if l < len then odd m
-      else ((decide (l = len) && (decide (z = 4) || decide (z = 5))) ^^ (decide (l = 16) && decide (z = 63))) := by
+      else ((fin && decide (l = len) && (decide (z < 8) && κ)) ^^ (fin && decide (l = 16) && decide (z = 63))) := by
   unfold blockN
   rw [odd_add, odd_mul, odd_toNat, odd_padN]
   by_cases h1 : l < len
-  · rw [ite_eq_left h1, decide_eq_true h1, Bool.true_and, show decide (l = len) = false by simp; omega,
-      show decide (l = 16) = false by simp; omega]
-    simp
+  · rw [ite_eq_left h1, decide_eq_true h1, Bool.true_and, show decide (l = len) = false by simp; omega]
+    cases fin
+    · simp
+    · have := hfin rfl
+      rw [show decide (l = 16) = false by simp; omega]
+      simp
   · rw [ite_eq_right h1, show decide (l < len) = false by simpa using h1, Bool.false_and, Bool.false_xor]
 
 /-- `S + 2 P B = P + B` over the integers: `S` is `P + B` modulo two. -/
@@ -457,12 +553,37 @@ theorem wordDig_row (r l z : Nat) (hl : l < 32) : wordDig T (32 * r + l) z = dig
   unfold wordDig
   rw [wordCell_row r l z hl]
 
-/-- **The first state of a call after another**: the state two rows up with the padded block of the words one row up xored into its
-rate. -/
+/-- The four fixed cells a place of a first state's block reads, as numbers. -/
+theorem HashOk.block_cells (h : HashOk k Q T) {s len : Nat} (hs : s < 2 ^ k) (hk : ((Q s).absorb || (Q s).first) = true)
+    (hlen : (Q s).len = len) (l z : Nat) (hl : l < 17) (hz : z < 64) :
+    msE T s l = natToRing (decide (l < len)).toNat ∧
+    T (cellAt s 31 (8 + l)) = natToRing ((Q s).fin && decide (l = len)).toNat ∧
+    T (cellAt s 27 z) = natToRing ((Q s).kappa.testBit z).toNat ∧
+    T (cellAt s 31 25) = natToRing (Q s).fin.toNat := by
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · unfold msE
+    rw [h.fixed.ms s l hs hl, bitE_nat]
+    unfold HashRow.ms
+    rw [hk, hlen, Bool.true_and]
+  · rw [h.fixed.pd s l hs hl, bitE_nat]
+    unfold HashRow.pd
+    rw [hk, hlen, Bool.true_and]
+  · rw [h.fixed.kappa s z hs hz, bitE_nat]
+  · rw [h.fixed.fin s hs, bitE_nat]
+
+/-- The pad's bit of the table is the block's. -/
+theorem blockBit_pad (ws : List UInt64) (h : HashRow) (l z : Nat) (h1 : ¬ l < ws.length) :
+    ((h.fin && decide (l = ws.length) && (decide (z < 8) && h.kappa.testBit z)) ^^ (h.fin && decide (l = 16) && decide (z = 63))) =
+      blockBit ws h.fin h.dom l z := by
+  unfold blockBit
+  rw [ite_eq_right h1, HashRow.dom_bit]
+
+/-- **The first state of a call after another**: the state two rows up with the block of the words one row up xored into its rate. -/
 theorem absorb_state (p : Nat) (hp : 81 < p) (hinj : ∀ a b : Nat, a < p → b < p → (natToRing a : E) = natToRing b → a = b)
     (h : HashOk k Q T) {s len : Nat} (hs : s < 2 ^ k) (h2 : 2 ≤ s) (ha : (Q s).absorb = true) (hlen : (Q s).len = len) :
-    rowState T s = xorRate (rowState T (s - 2)) fun pos => (padBlock (callWords T (s - 1) len)).getD pos 0 := by
-  have hlen16 : len ≤ 16 := hlen ▸ HashRow.ok_len (h.ok s hs)
+    rowState T s = xorRate (rowState T (s - 2)) (callBlock (callWords T (s - 1) len) (Q s).fin (Q s).dom) := by
+  have hlen16 := (HashRow.ok_len (h.ok s hs)).2
+  rw [hlen] at hlen16
   apply state_ext
   intro n hn
   have hl : n / 64 < 25 := by omega
@@ -473,48 +594,39 @@ theorem absorb_state (p : Nat) (hp : 81 < p) (hinj : ∀ a b : Nat, a < p → b 
   rw [stateBit_rowState s l z hl hz, stateBit_xorRate _ _ l z hl hz, stateBit_rowState (s - 2) l z hl hz]
   have h0 := h.absorb hs ha l z hl hz
   by_cases h17 : l < 17
-  · rw [ite_eq_left h17, padBlock_bit _ (by rw [callWords_length]; exact hlen16) l z h17 hz]
+  · rw [ite_eq_left h17, callBlock_bit _ _ _ (by rw [callWords_length]; exact hlen16) l z h17 hz]
     rw [ite_eq_left h17] at h0
-    have hms : msE T s l = natToRing (decide (l < len)).toNat := by
-      unfold msE
-      by_cases h16 : l < 16
-      · rw [ite_eq_left h16, h.fixed.ms s l hs h16, bitE_nat]
-        unfold HashRow.ms
-        rw [ha, hlen, Bool.true_or, Bool.true_and]
-      · rw [ite_eq_right h16, show decide (l < len) = false by simp; omega]
-        rfl
-    have hpd : T (cellAt s 31 (8 + l)) = natToRing (decide (l = len)).toNat := by
-      rw [h.fixed.pd s l hs h17, bitE_nat]
-      unfold HashRow.pd
-      rw [ha, hlen, Bool.true_or, Bool.true_and]
+    obtain ⟨hms, hpd, hκ, hf⟩ := h.block_cells hs (by rw [ha]; rfl) hlen l z h17 hz
     rw [xorDefect_nat s l z _ _ _ (h.cell hs (by omega) hz) (h.cell (by omega) (by omega) hz)
-      (blockE_nat s l z _ _ _ hms (h.cell (by omega) (by omega) hz) hpd)] at h0
+      (blockE_nat s l z _ _ _ _ _ hms (h.cell (by omega) (by omega) hz) hpd hκ hf)] at h0
     have b1 := wordDig_le T (32 * s + l) z
     have b2 := wordDig_le T (32 * (s - 2) + l) z
     have b3 := wordDig_le T (32 * (s - 1) + l) z
-    have b4 := padN_le (decide (l = len)).toNat l z (Bool.toNat_le _)
-    have b5 : blockN (decide (l < len)).toNat (wordDig T (32 * (s - 1) + l) z) (decide (l = len)).toNat l z ≤ 6 := by
+    have b4 := padN_le ((Q s).fin && decide (l = len)).toNat ((Q s).kappa.testBit z).toNat (Q s).fin.toNat l z (Bool.toNat_le _)
+      (Bool.toNat_le _) (Bool.toNat_le _)
+    have b5 : blockN (decide (l < len)).toNat (wordDig T (32 * (s - 1) + l) z) ((Q s).fin && decide (l = len)).toNat
+        ((Q s).kappa.testBit z).toNat (Q s).fin.toNat l z ≤ 6 := by
       unfold blockN
       have := Bool.toNat_le (decide (l < len))
       have := Nat.mul_le_mul this b3
       omega
     have b6 := Nat.mul_le_mul b2 b5
     have hnat := hinj _ _ (by omega) (by omega) (LawfulCommRing.eq_of_sub_eq_zero h0)
-    rw [odd_of_xor hnat, odd_blockN len l z _ hlen16]
-    unfold padBit
-    rw [callWords_length]
+    rw [odd_of_xor hnat, odd_blockN len l z _ _ _ hlen16]
     by_cases h1 : l < len
-    · rw [ite_eq_left h1, ite_eq_left h1, callWords_bit (s - 1) len l z h1 hz]
-    · rw [ite_eq_right h1, ite_eq_right h1]
+    · unfold blockBit
+      rw [callWords_length, ite_eq_left h1, ite_eq_left h1, callWords_bit (s - 1) len l z h1 hz]
+    · rw [ite_eq_right h1, ← blockBit_pad (callWords T (s - 1) len) (Q s) l z (by rw [callWords_length]; exact h1), callWords_length]
   · rw [ite_eq_right h17]
     rw [ite_eq_right h17] at h0
     rw [wordDig_row s l z (by omega), wordDig_row (s - 2) l z (by omega), LawfulCommRing.eq_of_sub_eq_zero h0]
 
-/-- **The first state of a first call**: the padded block of its own first `len` words, from the zero state. -/
+/-- **The first state of a first call**: the block of its own first `len` words, from the zero state. -/
 theorem first_state (p : Nat) (hp : 81 < p) (hinj : ∀ a b : Nat, a < p → b < p → (natToRing a : E) = natToRing b → a = b)
     (h : HashOk k Q T) {s len : Nat} (hs : s < 2 ^ k) (hf : (Q s).first = true) (hlen : (Q s).len = len) :
-    rowState T s = xorRate {} fun pos => (padBlock (callWords T s len)).getD pos 0 := by
-  have hlen16 : len ≤ 16 := hlen ▸ HashRow.ok_len (h.ok s hs)
+    rowState T s = xorRate {} (callBlock (callWords T s len) (Q s).fin (Q s).dom) := by
+  have hlen16 := (HashRow.ok_len (h.ok s hs)).2
+  rw [hlen] at hlen16
   apply state_ext
   intro n hn
   have hl : n / 64 < 25 := by omega
@@ -525,30 +637,22 @@ theorem first_state (p : Nat) (hp : 81 < p) (hinj : ∀ a b : Nat, a < p → b <
   rw [stateBit_rowState s l z hl hz, stateBit_xorRate _ _ l z hl hz, stateBit_empty]
   have h0 := h.first hs hf l z hl hz
   by_cases h17 : l < 17
-  · rw [ite_eq_left h17, Bool.false_xor, padBlock_bit _ (by rw [callWords_length]; exact hlen16) l z h17 hz]
+  · rw [ite_eq_left h17, Bool.false_xor,
+      callBlock_bit _ _ _ (by rw [callWords_length]; exact hlen16) l z h17 hz]
     rw [ite_eq_left h17] at h0
-    unfold padBit
-    rw [callWords_length]
     by_cases h1 : l < len
-    · rw [ite_eq_left h1, callWords_bit s len l z h1 hz]
-    · rw [ite_eq_right h1]
-      have hms : msE T s l = zero := by
-        unfold msE
-        by_cases h16 : l < 16
-        · rw [ite_eq_left h16, h.fixed.ms s l hs h16]
-          unfold HashRow.ms
-          rw [hlen, show decide (l < len) = false by simpa using h1, Bool.and_false]
-          rfl
-        · rw [ite_eq_right h16]
-      have hpd : T (cellAt s 31 (8 + l)) = natToRing (decide (l = len)).toNat := by
-        rw [h.fixed.pd s l hs h17, bitE_nat]
-        unfold HashRow.pd
-        rw [hf, hlen, Bool.or_true, Bool.true_and]
+    · unfold blockBit
+      rw [callWords_length, ite_eq_left h1, callWords_bit s len l z h1 hz]
+    · obtain ⟨hms, hpd, hκ, hfin⟩ := h.block_cells hs (by rw [hf, Bool.or_true]) hlen l z h17 hz
+      rw [show decide (l < len) = false by simpa using h1] at hms
       unfold padDefect at h0
-      rw [hms, sub_one_zero, one_mul, padE_nat s l z _ hpd, h.cell hs (by omega) hz] at h0
+      rw [hms, show (natToRing false.toNat : E) = zero from rfl, sub_one_zero, one_mul, padE_nat s l z _ _ _ hpd hκ hfin,
+        h.cell hs (by omega) hz] at h0
       have b1 := wordDig_le T (32 * s + l) z
-      have b4 := padN_le (decide (l = len)).toNat l z (Bool.toNat_le _)
-      rw [hinj _ _ (by omega) (by omega) (LawfulCommRing.eq_of_sub_eq_zero h0), odd_padN]
+      have b4 := padN_le ((Q s).fin && decide (l = len)).toNat ((Q s).kappa.testBit z).toNat (Q s).fin.toNat l z (Bool.toNat_le _)
+        (Bool.toNat_le _) (Bool.toNat_le _)
+      rw [hinj _ _ (by omega) (by omega) (LawfulCommRing.eq_of_sub_eq_zero h0), odd_padN,
+        ← blockBit_pad (callWords T s len) (Q s) l z (by rw [callWords_length]; exact h1), callWords_length]
   · rw [ite_eq_right h17]
     rw [ite_eq_right h17] at h0
     rw [wordDig_row s l z (by omega), h0]
@@ -587,30 +691,47 @@ theorem perm_rows (p : Nat) (hp : 81 < p) (hinj : ∀ a b : Nat, a < p → b < p
     have h0 := h.chi (r := s + 3 * j + 3) (by omega) (hc.chi j hj) l z hl hz
     rwa [Nat.add_sub_cancel] at h0
 
-/-- **What the hashing's rows say.** For every call of the schedule, the 25 words of its last row are `Dsig.Emit.Duplex.call` on the words
-the table holds: of the zero state for a first call, and of the state two rows above its first state otherwise. -/
+/-- **What the hashing's rows say.** For every call of the schedule, the 25 words of its last row are `keccakP12` of the state before with
+the call's block xored into its rate: the zero state for a first call, and the state two rows above its first state otherwise. The block
+(`callBlock`) is the bytes of the words the table holds and, in a last block, the call's domain byte, zeros and `0x80` at byte 135. -/
 def Hashed (k : Nat) (Q : Nat → HashRow) (T : Nat → E) : Prop :=
-  (∀ s len, IsCall Q s len true → s + 36 < 2 ^ k → rowState T (s + 36) = Duplex.call {} (callWords T s len)) ∧
+  (∀ s len, IsCall Q s len true → s + 36 < 2 ^ k →
+    rowState T (s + 36) = keccakP12 (xorRate {} (callBlock (callWords T s len) (Q s).fin (Q s).dom))) ∧
   ∀ s len, IsCall Q s len false → s + 36 < 2 ^ k →
-    rowState T (s + 36) = Duplex.call (rowState T (s - 2)) (callWords T (s - 1) len)
+    rowState T (s + 36) = keccakP12 (xorRate (rowState T (s - 2)) (callBlock (callWords T (s - 1) len) (Q s).fin (Q s).dom))
 
 /-- **A table that satisfies the hashing's equations is hashed.** -/
 theorem hashed_of_defects (p : Nat) (hp : 81 < p) (hinj : ∀ a b : Nat, a < p → b < p → (natToRing a : E) = natToRing b → a = b)
     (h : HashOk k Q T) : Hashed k Q T := by
   refine ⟨fun s len hc hs => ?_, fun s len hc hs => ?_⟩
-  · have hl16 : len ≤ 16 := hc.len ▸ HashRow.ok_len (h.ok s (by omega))
-    rw [perm_rows p hp hinj h hc hs, first_state p hp hinj h (by omega) hc.first hc.len,
-      call_eq_xorRate _ _ (by rw [callWords_length]; exact hl16)]
-    rfl
-  · have hl16 : len ≤ 16 := hc.len ▸ HashRow.ok_len (h.ok s (by omega))
-    rw [perm_rows p hp hinj h hc hs, absorb_state p hp hinj h (by omega) (hc.room rfl) hc.absorb hc.len,
-      call_eq_xorRate _ _ (by rw [callWords_length]; exact hl16)]
-    rfl
+  · rw [perm_rows p hp hinj h hc hs, first_state p hp hinj h (by omega) hc.first hc.len]
+  · rw [perm_rows p hp hinj h hc hs, absorb_state p hp hinj h (by omega) (hc.room rfl) hc.absorb hc.len]
 
 /-! ## A transcript -/
 
-/-- The words of call `i` of the transcript whose first call's first state is row `s0`: in that row for the first call, and in the row
-before its first state, row `s0 + 38 i`, for a later one. -/
+/-- A call of the word duplex: a last block of at most 16 words with the transcript's domain byte. -/
+structure IsDuplexCall (Q : Nat → HashRow) (s len : Nat) (fc : Bool) : Prop where
+  call : IsCall Q s len fc
+  fin : (Q s).fin = true
+  dom : (Q s).dom = Duplex.domain
+  len : len ≤ 16
+
+/-- **A call of the transcript.** The last row of a call of the word duplex is `Dsig.Emit.Duplex.call` on the words the table holds: of
+the zero state for a first call, and of the state two rows above its first state otherwise. -/
+theorem call_of_hashed (hH : Hashed k Q T) :
+    (∀ s len, IsDuplexCall Q s len true → s + 36 < 2 ^ k → rowState T (s + 36) = Duplex.call {} (callWords T s len)) ∧
+    ∀ s len, IsDuplexCall Q s len false → s + 36 < 2 ^ k →
+      rowState T (s + 36) = Duplex.call (rowState T (s - 2)) (callWords T (s - 1) len) := by
+  refine ⟨fun s len hc hs => ?_, fun s len hc hs => ?_⟩
+  · rw [hH.1 s len hc.call hs, hc.fin, hc.dom, call_eq_xorRate _ _ (by rw [callWords_length]; exact hc.len),
+      xorRate_congr _ (fun pos hpos => callBlock_duplex _ (by rw [callWords_length]; exact hc.len) pos hpos)]
+    rfl
+  · rw [hH.2 s len hc.call hs, hc.fin, hc.dom, call_eq_xorRate _ _ (by rw [callWords_length]; exact hc.len),
+      xorRate_congr _ (fun pos hpos => callBlock_duplex _ (by rw [callWords_length]; exact hc.len) pos hpos)]
+    rfl
+
+/-- The words of call `i` of the calls laid from row `s0`: in that row for the first call, and in the row before its first state, row
+`s0 + 38 i`, for a later one. -/
 def chainCall (T : Nat → E) (s0 : Nat) (lens : List Nat) (i : Nat) : List UInt64 :=
   callWords T (if i = 0 then s0 else s0 + 38 * i - 1) (lens.getD i 0)
 
@@ -619,7 +740,7 @@ def chainWords (T : Nat → E) (s0 : Nat) (lens : List Nat) (n : Nat) : List (Li
 
 /-- The schedule has the transcript's calls one after another: a first call of 37 rows, then 38 rows a call. -/
 def IsChain (Q : Nat → HashRow) (s0 : Nat) (lens : List Nat) : Prop :=
-  ∀ i, i < lens.length → IsCall Q (s0 + 38 * i) (lens.getD i 0) (decide (i = 0))
+  ∀ i, i < lens.length → IsDuplexCall Q (s0 + 38 * i) (lens.getD i 0) (decide (i = 0))
 
 /-- **A transcript in the table.** After its first `n + 1` calls the state in the last row of call `n` is `Duplex.chain` of the words the
 table holds, from the zero state: the state of `Dsig.Emit.Duplex` after those calls. -/
@@ -629,13 +750,13 @@ theorem chain_of_hashed (hH : Hashed k Q T) (s0 : Nat) (lens : List Nat) (hc : I
   | 0, hn, hfit => by
     have h0 := hc 0 hn
     rw [show s0 + 38 * 0 = s0 from rfl] at h0 hfit ⊢
-    rw [hH.1 s0 _ h0 hfit]
+    rw [(call_of_hashed hH).1 s0 _ h0 hfit]
     rfl
   | n + 1, hn, hfit => by
     have h1 := hc (n + 1) hn
     rw [show decide (n + 1 = 0) = false by simp] at h1
     have ih := chain_of_hashed hH s0 lens hc n (by omega) (by omega)
-    rw [hH.2 _ _ h1 hfit, show s0 + 38 * (n + 1) - 2 = s0 + 38 * n + 36 by omega, ih]
+    rw [(call_of_hashed hH).2 _ _ h1 hfit, show s0 + 38 * (n + 1) - 2 = s0 + 38 * n + 36 by omega, ih]
     show _ = Duplex.chain ((List.range (n + 1 + 1)).map (chainCall T s0 lens)) {}
     rw [List.range_succ (n := n + 1), List.map_append, List.map_cons, List.map_nil, Duplex.chain_append]
     rfl
@@ -656,6 +777,178 @@ theorem draw_of_hashed (hH : Hashed k Q T) (s0 : Nat) (lens : List Nat) (hc : Is
   have hw : (Duplex.draw d).1 = Duplex.wordAt (Duplex.output (Duplex.drawCall d).st) (Duplex.drawCall d).pos := rfl
   rw [hw, hst, wordAt_output _ _ hpos']
   exact getLaneKs_stateOfLanes (fun l => wordU T (32 * (s0 + 38 * n + 36) + l)) _ (by omega)
+
+/-! ## A sponge -/
+
+/-- The schedule has a sponge's calls one after another from row `s0`: a first call of 37 rows, then 38 rows a call, each of 17 words and
+none the last block but the last, which is one of at most 16 words with the domain byte `dom`. -/
+structure IsSponge (Q : Nat → HashRow) (s0 : Nat) (lens : List Nat) (dom : UInt8) : Prop where
+  pos : 0 < lens.length
+  call : ∀ i, i < lens.length → IsCall Q (s0 + 38 * i) (lens.getD i 0) (decide (i = 0))
+  full : ∀ i, i + 1 < lens.length → (Q (s0 + 38 * i)).fin = false ∧ lens.getD i 0 = 17
+  last : (Q (s0 + 38 * (lens.length - 1))).fin = true ∧ lens.getD (lens.length - 1) 0 ≤ 16 ∧
+    (Q (s0 + 38 * (lens.length - 1))).dom = dom
+
+/-- The words of the sponge's calls, in order. -/
+def spongeWords (T : Nat → E) (s0 : Nat) (lens : List Nat) : List UInt64 := ((List.range lens.length).map (chainCall T s0 lens)).flatten
+
+/-- The sponge's message: the bytes of its calls' words, word `i` being bytes `8 i .. 8 i + 7`, little-endian. -/
+def spongeBytes (T : Nat → E) (s0 : Nat) (lens : List Nat) : List UInt8 := wordsBytes (spongeWords T s0 lens)
+
+/-- Lists of one length, laid end to end: the length, and the place of each element. -/
+theorem flatten_range_getD {α : Type} (d : α) (c : Nat) (f : Nat → List α) : ∀ n, (∀ i, i < n → (f i).length = c) →
+    ((List.range n).map f).flatten.length = c * n ∧
+    ∀ (rest : List α) (j l : Nat), j < n → l < c → (((List.range n).map f).flatten ++ rest).getD (c * j + l) d = (f j).getD l d
+  | 0, _ => ⟨rfl, fun _ j _ hj _ => absurd hj (Nat.not_lt_zero _)⟩
+  | n + 1, h => by
+    obtain ⟨ih1, ih2⟩ := flatten_range_getD d c f n (fun i hi => h i (by omega))
+    have e : ((List.range (n + 1)).map f).flatten = ((List.range n).map f).flatten ++ f n := by
+      rw [List.range_succ, List.map_append, List.flatten_append]
+      simp
+    rw [e]
+    refine ⟨by rw [List.length_append, ih1, h n (by omega), Nat.mul_succ], fun rest j l hj hl => ?_⟩
+    rw [List.append_assoc]
+    by_cases hjn : j < n
+    · exact ih2 _ j l hjn hl
+    · have hj' : j = n := by omega
+      subst hj'
+      rw [List.getD_eq_getElem?_getD, List.getElem?_append_right (by rw [ih1]; omega), ih1, Nat.add_sub_cancel_left,
+        List.getElem?_append_left (by rw [h j (by omega)]; exact hl), ← List.getD_eq_getElem?_getD]
+
+theorem chainCall_length (s0 : Nat) (lens : List Nat) (i : Nat) : (chainCall T s0 lens i).length = lens.getD i 0 := callWords_length _ _
+
+/-- The sponge's words: `17 (n - 1)` and the last call's, and word `l` of call `j` at place `17 j + l`. -/
+theorem spongeWords_getD {Q : Nat → HashRow} {s0 : Nat} {lens : List Nat} {dom : UInt8} (hs : IsSponge Q s0 lens dom) :
+    (spongeWords T s0 lens).length = 17 * (lens.length - 1) + lens.getD (lens.length - 1) 0 ∧
+    ∀ j l, j < lens.length → l < lens.getD j 0 →
+      (spongeWords T s0 lens).getD (17 * j + l) 0 = (chainCall T s0 lens j).getD l 0 := by
+  obtain ⟨m, hm⟩ : ∃ m, lens.length = m + 1 := ⟨lens.length - 1, by have := hs.pos; omega⟩
+  obtain ⟨h1, h2⟩ := flatten_range_getD (0 : UInt64) 17 (chainCall T s0 lens) m (fun i hi => by
+    rw [chainCall_length, (hs.full i (by omega)).2])
+  have e : spongeWords T s0 lens = ((List.range m).map (chainCall T s0 lens)).flatten ++ chainCall T s0 lens m := by
+    unfold spongeWords
+    rw [hm, List.range_succ, List.map_append, List.flatten_append]
+    simp
+  rw [e, hm, Nat.add_sub_cancel]
+  refine ⟨by rw [List.length_append, h1, chainCall_length], fun j l hj hl => ?_⟩
+  by_cases hjm : j < m
+  · exact h2 _ j l hjm (by rw [(hs.full j (by omega)).2] at hl; exact hl)
+  · have hj' : j = m := by omega
+    subst hj'
+    rw [List.getD_eq_getElem?_getD, List.getElem?_append_right (by rw [h1]; omega), h1, Nat.add_sub_cancel_left,
+      ← List.getD_eq_getElem?_getD]
+
+/-- A byte of the sponge's message is a byte of its call's words. -/
+theorem spongeBytes_getD {Q : Nat → HashRow} {s0 : Nat} {lens : List Nat} {dom : UInt8} (hs : IsSponge Q s0 lens dom) (j pos : Nat)
+    (hj : j < lens.length) (hpos : pos < 8 * lens.getD j 0) :
+    (spongeBytes T s0 lens).getD (136 * j + pos) 0 = (wordsBytes (chainCall T s0 lens j)).getD pos 0 := by
+  obtain ⟨hlen, hget⟩ := spongeWords_getD (T := T) hs
+  have hlj : lens.getD j 0 ≤ 17 := by
+    by_cases h : j + 1 < lens.length
+    · rw [(hs.full j h).2]
+      omega
+    · have := hs.last.2.1
+      rw [show lens.length - 1 = j by omega] at this
+      omega
+  have hin : 17 * j + pos / 8 < (spongeWords T s0 lens).length := by
+    rw [hlen]
+    by_cases h : j + 1 < lens.length
+    · omega
+    · rw [show lens.length - 1 = j by omega]
+      omega
+  unfold spongeBytes
+  rw [show 136 * j + pos = 8 * (17 * j + pos / 8) + pos % 8 by omega, wordsBytes_getD _ _ _ hin (Nat.mod_lt _ (by decide)),
+    hget j (pos / 8) hj (by omega),
+    show (wordsBytes (chainCall T s0 lens j)).getD pos 0 = (wordsBytes (chainCall T s0 lens j)).getD (8 * (pos / 8) + pos % 8) 0 by
+      rw [show 8 * (pos / 8) + pos % 8 = pos by omega],
+    wordsBytes_getD _ _ _ (by rw [chainCall_length]; omega) (Nat.mod_lt _ (by decide))]
+
+/-- The block of call `j` of a sponge is block `j` of its padded message. -/
+theorem sponge_block {Q : Nat → HashRow} {s0 : Nat} {lens : List Nat} {dom : UInt8} (hs : IsSponge Q s0 lens dom) (j pos : Nat)
+    (hj : j < lens.length) (hpos : pos < 136) :
+    callBlock (chainCall T s0 lens j) (Q (s0 + 38 * j)).fin (Q (s0 + 38 * j)).dom pos = padBlockByte (spongeBytes T s0 lens) dom j pos := by
+  have hlen : (spongeBytes T s0 lens).length = 136 * (lens.length - 1) + 8 * lens.getD (lens.length - 1) 0 := by
+    unfold spongeBytes
+    rw [wordsBytes_length, (spongeWords_getD (T := T) hs).1]
+    omega
+  have hlast := hs.last
+  unfold callBlock padBlockByte
+  by_cases h : j + 1 < lens.length
+  · rw [(hs.full j h).1, ite_eq_right (by decide), ite_eq_left (by rw [hlen]; omega),
+      spongeBytes_getD hs j pos hj (by rw [(hs.full j h).2]; omega)]
+  · have hjl : lens.length - 1 = j := by omega
+    rw [hjl] at hlast hlen
+    rw [hlast.1, hlast.2.2, ite_eq_left rfl, Nat.mul_zero, Nat.zero_add, wordsBytes_length, chainCall_length, hlen]
+    by_cases h1 : pos < 8 * lens.getD j 0
+    · rw [ite_eq_left h1, ite_eq_left (show 136 * j + pos < 136 * j + 8 * lens.getD j 0 by omega), spongeBytes_getD hs j pos hj h1]
+    · rw [ite_eq_right h1, ite_eq_right (show ¬ 136 * j + pos < 136 * j + 8 * lens.getD j 0 by omega)]
+      have e : (136 * j + pos == 136 * j + 8 * lens.getD j 0) = (pos == 8 * lens.getD j 0) := by
+        rw [Bool.eq_iff_iff, beq_iff_eq, beq_iff_eq]
+        omega
+      rw [e]
+
+/-- After call `j` of a sponge the state in its last row is the state after `j + 1` blocks of the padded message. -/
+theorem sponge_blocks (hH : Hashed k Q T) (s0 : Nat) (lens : List Nat) (dom : UInt8) (hs : IsSponge Q s0 lens dom) :
+    ∀ j, j < lens.length → s0 + 38 * j + 36 < 2 ^ k →
+      rowState T (s0 + 38 * j + 36) = blockStates keccakP12 (spongeBytes T s0 lens) dom (j + 1)
+  | 0, hj, hfit => by
+    have h0 := hs.call 0 hj
+    have hb := fun pos hpos => sponge_block (T := T) hs 0 pos hj hpos
+    rw [show s0 + 38 * 0 = s0 from rfl] at h0 hfit hb ⊢
+    rw [hH.1 s0 _ h0 hfit, blockStates_succ, blockStates_zero]
+    exact congrArg keccakP12 (xorRate_congr _ hb)
+  | j + 1, hj, hfit => by
+    have h1 := hs.call (j + 1) hj
+    rw [show decide (j + 1 = 0) = false by simp] at h1
+    have ih := sponge_blocks hH s0 lens dom hs j (by omega) (by omega)
+    have hb := fun pos hpos => sponge_block (T := T) hs (j + 1) pos hj hpos
+    rw [hH.2 _ _ h1 hfit, show s0 + 38 * (j + 1) - 2 = s0 + 38 * j + 36 by omega, ih, blockStates_succ _ _ _ (j + 1)]
+    exact congrArg keccakP12 (xorRate_congr _ hb)
+
+/-- **A sponge in the table**, as a state: the last row of its last call holds the state `TurboSHAKE256` squeezes from. -/
+theorem sponge_state (hH : Hashed k Q T) (s0 : Nat) (lens : List Nat) (dom : UInt8) (hs : IsSponge Q s0 lens dom)
+    (hfit : s0 + 38 * (lens.length - 1) + 36 < 2 ^ k) :
+    rowState T (s0 + 38 * (lens.length - 1) + 36) = blockSponge keccakP12 (spongeBytes T s0 lens) dom := by
+  have hlen : (spongeBytes T s0 lens).length / 136 + 1 = lens.length - 1 + 1 := by
+    unfold spongeBytes
+    rw [wordsBytes_length, (spongeWords_getD (T := T) hs).1]
+    have := hs.last.2.1
+    omega
+  unfold blockSponge
+  rw [hlen]
+  exact sponge_blocks hH s0 lens dom hs _ (by have := hs.pos; omega) hfit
+
+/-- Word `i` of the first `8 m` bytes of a state is its lane `i`. -/
+theorem wordAt_stateBytes (st : KeccakState) (m i : Nat) (hi : i < m) :
+    Duplex.wordAt ((List.range (8 * m)).map (stateByte st)) i = getLaneKs st i := by
+  apply UInt64.eq_of_toBitVec_eq
+  apply BitVec.eq_of_getLsbD_eq
+  intro z hz
+  show (Duplex.wordAt _ i).toNat.testBit z = (getLaneKs st i).toBitVec.getLsbD z
+  unfold Duplex.wordAt
+  rw [foldr_bytes_bit _ z hz, List.getD_eq_getElem?_getD, List.getElem?_take_of_lt (by omega), List.getElem?_drop, List.getElem?_map,
+    List.getElem?_range (by omega)]
+  show (stateByte st (8 * i + z / 8)).toNat.testBit (z % 8) = _
+  rw [stateByte_testBit st _ _ (Nat.mod_lt _ (by decide))]
+  unfold stateBit
+  rw [show (8 * (8 * i + z / 8) + z % 8) / 64 = i by omega, show (8 * (8 * i + z / 8) + z % 8) % 64 = z by omega]
+
+/-- **A sponge in the table.** Calls laid one after another, each of 17 words but the last: the first `m ≤ 17` words of the last call's
+last row are the first `8 m` bytes of `TurboSHAKE256` of the bytes of all the calls' words (`spongeBytes`) with the last call's domain
+byte, word `i` being bytes `8 i .. 8 i + 7`, little-endian. At `m = 17` these are the 136 bytes of the rate; at `m = 6` a 48-byte digest. -/
+theorem sponge_of_hashed (hH : Hashed k Q T) (s0 : Nat) (lens : List Nat) (dom : UInt8) (hs : IsSponge Q s0 lens dom)
+    (hfit : s0 + 38 * (lens.length - 1) + 36 < 2 ^ k) (m i : Nat) (hm : m ≤ 17) (hi : i < m) :
+    wordU T (32 * (s0 + 38 * (lens.length - 1) + 36) + i) =
+      Duplex.wordAt (turboShake256List (spongeBytes T s0 lens) dom (8 * m)) i := by
+  rw [← spongeWith_keccakP12, spongeWith_bytes keccakP12 _ dom (8 * m) (by omega), wordAt_stateBytes _ m i hi,
+    ← sponge_state hH s0 lens dom hs hfit]
+  exact (getLaneKs_stateOfLanes (fun l => wordU T (32 * (s0 + 38 * (lens.length - 1) + 36) + l)) _ (by omega)).symm
+
+/-- The six words of a sponge's 48-byte digest. -/
+theorem sponge_digest (hH : Hashed k Q T) (s0 : Nat) (lens : List Nat) (dom : UInt8) (hs : IsSponge Q s0 lens dom)
+    (hfit : s0 + 38 * (lens.length - 1) + 36 < 2 ^ k) (i : Nat) (hi : i < 6) :
+    wordU T (32 * (s0 + 38 * (lens.length - 1) + 36) + i) = Duplex.wordAt (turboShake256List (spongeBytes T s0 lens) dom 48) i :=
+  sponge_of_hashed hH s0 lens dom hs hfit 6 i (by omega) hi
 
 /-! ## The equations of a first state on bits -/
 
@@ -709,7 +1002,8 @@ theorem row_points_on (p : Nat) (hp : 5400 < p) (hinj : ∀ a b : Nat, a < p →
 
 end Sponge
 
-#assert_std_axioms call_eq_xorRate padBlock_bit wordAt_output hash_point absorb_state first_state perm_rows hashed_of_defects
-  chain_of_hashed draw_of_hashed xorDefect_honest keepDefect_honest padDefect_honest rowDefectR_off row_points_on
+#assert_std_axioms call_eq_xorRate callBlock_bit wordAt_output hash_point absorb_state first_state perm_rows hashed_of_defects call_of_hashed
+  chain_of_hashed draw_of_hashed sponge_state sponge_of_hashed sponge_digest xorDefect_honest keepDefect_honest padDefect_honest
+  rowDefectR_off row_points_on
 
 end Dsig.LastProof
