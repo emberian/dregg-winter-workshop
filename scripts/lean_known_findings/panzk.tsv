@@ -180,7 +180,6 @@ premise never established	PanZk.ZkLean.ReflectiveTacticBooks.TacticProblem.WF
 premise never established	PanZk.ZkLean.ReflectiveTacticBooks.monLaneValid
 premise never established	PanZk.ZkLean.SemVmBook.CollisionAmong
 premise never established	PanZk.ZkLean.SemVmBook.RankedTableOk
-premise never established	PanZk.ZkLean.SemVmBook.SpongeCollisionFree
 premise never established	PanZk.ZkLean.SemVmBook.SpongeInjOn
 premise never established	PanZk.ZkLean.SemVmBook.StrictlySorted128
 premise never established	PanZk.ZkLean.SemVmBookSound.CiteCommon
@@ -333,7 +332,6 @@ premise never established	PanZk.Zkvm.SbpfRam.Linked
 premise never established	PanZk.Zkvm.SbpfSparseSound.EntryCell
 premise never established	PanZk.Zkvm.SbpfSysvarRecord.AnswersRent
 premise never established	PanZk.Zkvm.SbpfWordSem.CollisionIn
-premise never established	PanZk.Zkvm.SbpfZkExec.SbpfCollisionFree
 premise never established	PanZk.Zkvm.ScopedSheetpan.Accepts
 premise never established	PanZk.Zkvm.ScopedSheetpan.Contract
 premise never established	PanZk.Zkvm.ScopedSheetpan.ReceiptLowering
@@ -470,22 +468,6 @@ shape[dead-quantifier]	PanZk.Zkvm.EqSatAndCfgBooks.LcrsNodeLink.padOk_pack
 shape[dead-quantifier]	PanZk.Zkvm.EqSatAndCfgBooks.ProofStepHdr.padOk_pack
 shape[dead-quantifier]	PanZk.Zkvm.KeyWeightCSound.sel4_eq
 shape[dead-quantifier]	PanZk.Zkvm.KeyWeightCSound.sel8_eq
-shape[false-injectivity]	PanZk.Bushel.vk_derived_id_forks
-shape[false-injectivity]	PanZk.ZkLean.ReflectiveTacticBooks.reflective_zolean_bus_bridge_sound
-shape[false-injectivity]	PanZk.ZkLean.SemVmBook.busPortCommit256_inj
-shape[false-injectivity]	PanZk.ZkLean.SemVmBook.exprHash_inj
-shape[false-injectivity]	PanZk.ZkLean.SemVmBook.exprHash_tag_eq
-shape[false-injectivity]	PanZk.ZkLean.SemVmBook.hashPair_inj
-shape[false-injectivity]	PanZk.ZkLean.SemVmBook.lvlHash_inj
-shape[false-injectivity]	PanZk.ZkLean.SemVmBook.lvlListHash_inj
-shape[false-injectivity]	PanZk.ZkLean.SemVmBook.modusPonens_busLink_sound
-shape[false-injectivity]	PanZk.Zkvm.Rv64ImGptMmap.mmapObjDigest48_words_inj
-shape[false-injectivity]	PanZk.Zkvm.Rv64ImGptMmap.mmap_verified_proof_object_bus_sound
-shape[false-injectivity]	PanZk.Zkvm.Rv64ImGptMmap.rv64BusCommit48_inj
-shape[false-injectivity]	PanZk.Zkvm.Rv64ImGptMmap.rv64SettledRoot_inj
-shape[false-injectivity]	PanZk.Zkvm.Rv64ImGptMmap.tooth_mmap_forged_bus_digest_rejected
-shape[false-injectivity]	PanZk.Zkvm.SbpfZkExec.sbpfHashPair_inj
-shape[false-injectivity]	PanZk.Zkvm.SbpfZkExec.sbpfSettledRoot_inj
 shape[restates-premise]	PanZk.Bushel.BushelSpec.confluent_iconfluent
 shape[restates-premise]	PanZk.Layerless.Spine.rank_collapse
 shape[restates-premise]	PanZk.Pancake.Compile.state_rel_locals
@@ -534,7 +516,6 @@ shape[unlocated-collision]	PanZk.WitnessedCall.Run.run_carried
 shape[unlocated-collision]	PanZk.WitnessedCall.Run.run_sealed
 shape[unlocated-collision]	PanZk.WitnessedCall.Run.run_sealed_chain
 shape[unlocated-collision]	PanZk.WitnessedCall.Run.sealed_carried
-shape[unlocated-collision]	PanZk.ZkLean.SemVmBookSound.spongeCollisionFree_or_collision
 shape[unlocated-collision]	Solana.AlpenglowBlock.above_binds
 shape[unlocated-collision]	Solana.AlpenglowBlock.alpenglow_safe
 shape[unlocated-collision]	Solana.AlpenglowBlock.binding

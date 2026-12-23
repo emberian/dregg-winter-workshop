@@ -599,16 +599,23 @@ theorem upgrade_changes_vk (T : FloorTheory) (c : AuthCtx) (ms ms' : MetaState)
   obtain ⟨_, _, _, rfl, _⟩ := metaStep_upgrade_accepted h
   rfl
 
-/-- **An id computed from the code forks on upgrade.** If the id of a bushel were an injective
-function of its `vk`, an accepted upgrade to different code would give the bushel, and every
-asset it issues, a different id. -/
+/-- **An id computed from the code forks on upgrade.** For any derivation `idOf : Digest50 → BushelId`,
+an accepted upgrade to different code either gives the bushel (and every asset it issues) a
+different id (`idOf ms'.vk ≠ idOf ms.vk`), or exhibits a direct collision of `idOf` on the old
+and new code digests (`ms'.vk ≠ ms.vk ∧ idOf ms'.vk = idOf ms.vk`). -/
 theorem vk_derived_id_forks (T : FloorTheory) (idOf : Digest50 → BushelId)
-    (hinj : ∀ a b, idOf a = idOf b → a = b) (c : AuthCtx) (ms ms' : MetaState)
+    (c : AuthCtx) (ms ms' : MetaState)
     (newTable : List MethodEntry) (newLayout : Digest50) (cert : T.Cert) (ds : DeltaVec)
     (h : metaStep T c ms (.upgradeVk newTable newLayout cert) = .accepted (ms', ds))
-    (hne : T.tableDigest newTable ≠ ms.vk) : idOf ms'.vk ≠ idOf ms.vk := by
-  rw [upgrade_changes_vk T c ms ms' newTable newLayout cert ds h]
-  exact fun e => hne (hinj _ _ e)
+    (hne : T.tableDigest newTable ≠ ms.vk) :
+    idOf ms'.vk ≠ idOf ms.vk ∨ (ms'.vk ≠ ms.vk ∧ idOf ms'.vk = idOf ms.vk) := by
+  have hvk : ms'.vk ≠ ms.vk := by
+    rw [upgrade_changes_vk T c ms ms' newTable newLayout cert ds h]
+    exact hne
+  if heq : idOf ms'.vk = idOf ms.vk then
+    exact Or.inr ⟨hvk, heq⟩
+  else
+    exact Or.inl heq
 
 /-! ## The gates -/
 

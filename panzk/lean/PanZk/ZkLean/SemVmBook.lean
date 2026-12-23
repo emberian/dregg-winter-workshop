@@ -66,11 +66,6 @@ abbrev Block64 :=
 /-- Abstract 1-block 64-byte -> 32-byte `TurboShake12` compression function (`SP.hash64`). -/
 abbrev Sponge64 := Block64 → Hash256
 
-/-- Deprecated global injectivity predicate (uninhabited by pigeonhole `512 → 256` bits).
-New theorems MUST use trace-scoped `SpongeInjOn H Q` / `CollisionAmong H Q` below (`REVIEW_06 H-1`). -/
-def SpongeCollisionFree (H : Sponge64) : Prop :=
-  ∀ b₁ b₂ : Block64, H b₁ = H b₂ → b₁ = b₂
-
 /-- `H` is injective on the finite query set `Q` (non-vacuous trace-scoped security assumption). -/
 def SpongeInjOn (H : Sponge64) (Q : Block64 → Prop) : Prop :=
   ∀ b₁ b₂ : Block64, Q b₁ → Q b₂ → H b₁ = H b₂ → b₁ = b₂
@@ -153,16 +148,6 @@ theorem block64_eq {a b : Block64} (h : a = b) :
     a.2.2.2.2.2.2.1 = b.2.2.2.2.2.2.1 ∧ a.2.2.2.2.2.2.2 = b.2.2.2.2.2.2.2 := by
   subst h
   exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
-
-/-- Legacy compatibility shim under the uninhabited `SpongeCollisionFree H` predicate.
-Do NOT cite as security evidence; use `SpongeInjOn.hashPair_inj` instead. -/
-theorem hashPair_inj {H : Sponge64} (hH : SpongeCollisionFree H) {a₁ b₁ a₂ b₂ : Hash256}
-    (heq : hashPair H a₁ b₁ = hashPair H a₂ b₂) : a₁ = a₂ ∧ b₁ = b₂ := by
-  obtain ⟨h0, h1, h2, h3, h4, h5, h6, h7⟩ := block64_eq (hH _ _ heq)
-  rcases a₁ with ⟨a10, a11, a12, a13⟩; rcases b₁ with ⟨b10, b11, b12, b13⟩
-  rcases a₂ with ⟨a20, a21, a22, a23⟩; rcases b₂ with ⟨b20, b21, b22, b23⟩
-  subst h0 h1 h2 h3 h4 h5 h6 h7
-  exact ⟨rfl, rfl⟩
 
 /-! ## 2. Standard Axiom Whitelist (`propext`, `Classical.choice`, `Quot.sound`) & Anti-`sorryAx` -/
 
@@ -320,51 +305,6 @@ private theorem hash256_ext {x y : Hash256}
   simp only at h0 h1 h2 h3
   subst h0 h1 h2 h3; rfl
 
-private theorem lvlHash_inj {H : Sponge64} (hH : SpongeCollisionFree H) :
-    ∀ {l₁ l₂ : Level}, levelBounded64 l₁ → levelBounded64 l₂ → lvlHash H l₁ = lvlHash H l₂ → l₁ = l₂
-  | .zero, .zero, _, _, _ => rfl
-  | .succ u₁, .succ u₂, hb1, hb2, heq => by
-    obtain ⟨_, _, h2, h3, h4, h5, _, _⟩ := block64_eq (hH _ _ heq)
-    exact congrArg Level.succ (lvlHash_inj hH hb1 hb2 (hash256_ext h2 h3 h4 h5))
-  | .max a₁ b₁, .max a₂ b₂, hb1, hb2, heq => by
-    obtain ⟨_, _, h2, h3, h4, h5, _, _⟩ := block64_eq (hH _ _ heq)
-    obtain ⟨ha, hb⟩ := hashPair_inj hH (hash256_ext h2 h3 h4 h5)
-    rw [lvlHash_inj hH hb1.1 hb2.1 ha, lvlHash_inj hH hb1.2 hb2.2 hb]
-  | .imax a₁ b₁, .imax a₂ b₂, hb1, hb2, heq => by
-    obtain ⟨_, _, h2, h3, h4, h5, _, _⟩ := block64_eq (hH _ _ heq)
-    obtain ⟨ha, hb⟩ := hashPair_inj hH (hash256_ext h2 h3 h4 h5)
-    rw [lvlHash_inj hH hb1.1 hb2.1 ha, lvlHash_inj hH hb1.2 hb2.2 hb]
-  | .param p₁, .param p₂, hb1, hb2, heq => by
-    obtain ⟨_, _, h2, _, _, _, _, _⟩ := block64_eq (hH _ _ heq)
-    have hp := congrArg BitVec.toNat h2
-    rw [BitVec.toNat_ofNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hb1, Nat.mod_eq_of_lt hb2] at hp
-    exact congrArg Level.param hp
-  | .zero, .succ _, _, _, heq | .zero, .max _ _, _, _, heq | .zero, .imax _ _, _, _, heq | .zero, .param _, _, _, heq
-  | .succ _, .zero, _, _, heq | .succ _, .max _ _, _, _, heq | .succ _, .imax _ _, _, _, heq | .succ _, .param _, _, _, heq
-  | .max _ _, .zero, _, _, heq | .max _ _, .succ _, _, _, heq | .max _ _, .imax _ _, _, _, heq | .max _ _, .param _, _, _, heq
-  | .imax _ _, .zero, _, _, heq | .imax _ _, .succ _, _, _, heq | .imax _ _, .max _ _, _, _, heq | .imax _ _, .param _, _, _, heq
-  | .param _, .zero, _, _, heq | .param _, .succ _, _, _, heq | .param _, .max _ _, _, _, heq | .param _, .imax _ _, _, _, heq => by
-    dsimp only [lvlHash] at heq
-    obtain ⟨_, h1, _, _, _, _, _, _⟩ := block64_eq (hH _ _ heq)
-    dsimp only at h1
-    exact absurd h1 (by decide)
-
-private theorem lvlListHash_inj {H : Sponge64} (hH : SpongeCollisionFree H) :
-    ∀ {us₁ us₂ : List Level}, (∀ u ∈ us₁, levelBounded64 u) → (∀ u ∈ us₂, levelBounded64 u) →
-      lvlListHash H us₁ = lvlListHash H us₂ → us₁ = us₂
-  | [], [], _, _, _ => rfl
-  | u₁ :: us₁, u₂ :: us₂, hb1, hb2, heq => by
-    obtain ⟨_, _, h2, h3, h4, h5, _, _⟩ := block64_eq (hH _ _ heq)
-    obtain ⟨hu, hus⟩ := hashPair_inj hH (hash256_ext h2 h3 h4 h5)
-    rw [lvlHash_inj hH (hb1 _ List.mem_cons_self) (hb2 _ List.mem_cons_self) hu,
-        lvlListHash_inj hH (fun u h => hb1 u (List.mem_cons_of_mem _ h))
-          (fun u h => hb2 u (List.mem_cons_of_mem _ h)) hus]
-  | [], _ :: _, _, _, heq | _ :: _, [], _, _, heq => by
-    dsimp only [lvlListHash] at heq
-    obtain ⟨_, h1, _, _, _, _, _, _⟩ := block64_eq (hH _ _ heq)
-    dsimp only at h1
-    exact absurd h1 (by decide)
-
 def exprTag : Expr → Nat
   | .bvar _ => 0
   | .fvar _ => 1
@@ -432,98 +372,6 @@ def exprBounded64 : Expr → Prop
   | .lit (.natVal n) => n < 2 ^ 64
   | .proj s idx x => s < 2 ^ 64 ∧ idx < 2 ^ 64 ∧ exprBounded64 x
 
-private theorem exprHash_tag_eq {H : Sponge64} (hH : SpongeCollisionFree H) (env : Env)
-    {e₁ e₂ : Expr} (heq : exprHash H env e₁ = exprHash H env e₂) : exprTag e₁ = exprTag e₂ := by
-  have hw : exprSummaryWord env e₁ = exprSummaryWord env e₂ := by
-    cases e₁ <;> cases e₂ <;> exact (block64_eq (hH _ _ heq)).2.1
-  have := congrArg (fun w : BitVec 64 => w.toNat % 256) hw
-  simpa only [exprSummaryWord_tag_mod] using this
-
-/-- Legacy compatibility shim under the uninhabited `SpongeCollisionFree H` predicate.
-Do NOT cite as security evidence; use `SemVmBookSound.exprHash_inj_on` instead. -/
-theorem exprHash_inj {H : Sponge64} (hH : SpongeCollisionFree H) (env : Env) :
-    ∀ {e₁ e₂ : Expr}, exprBounded64 e₁ → exprBounded64 e₂ → exprHash H env e₁ = exprHash H env e₂ → e₁ = e₂
-  | .bvar i₁, .bvar i₂, hb1, hb2, heq => by
-    have h := (block64_eq (hH _ _ heq)).2.2.1
-    have hn := congrArg BitVec.toNat h
-    rw [BitVec.toNat_ofNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hb1, Nat.mod_eq_of_lt hb2] at hn
-    exact congrArg Expr.bvar hn
-  | .fvar x₁, .fvar x₂, hb1, hb2, heq => by
-    have h := (block64_eq (hH _ _ heq)).2.2.1
-    have hn := congrArg BitVec.toNat h
-    rw [BitVec.toNat_ofNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hb1, Nat.mod_eq_of_lt hb2] at hn
-    exact congrArg Expr.fvar hn
-  | .sort u₁, .sort u₂, hb1, hb2, heq => by
-    obtain ⟨_, _, h2, h3, h4, h5, _, _⟩ := block64_eq (hH _ _ heq)
-    exact congrArg Expr.sort (lvlHash_inj hH hb1 hb2 (hash256_ext h2 h3 h4 h5))
-  | .const c₁ us₁, .const c₂ us₂, hb1, hb2, heq => by
-    obtain ⟨_, _, h2, _, h4, h5, h6, h7⟩ := block64_eq (hH _ _ heq)
-    have hc := congrArg BitVec.toNat h2
-    rw [BitVec.toNat_ofNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hb1.1, Nat.mod_eq_of_lt hb2.1] at hc
-    rw [hc, lvlListHash_inj hH hb1.2 hb2.2 (hash256_ext h4 h5 h6 h7)]
-  | .app f₁ a₁, .app f₂ a₂, hb1, hb2, heq => by
-    obtain ⟨_, _, h2, h3, h4, h5, _, _⟩ := block64_eq (hH _ _ heq)
-    obtain ⟨hf, ha⟩ := hashPair_inj hH (hash256_ext h2 h3 h4 h5)
-    rw [exprHash_inj hH env hb1.1 hb2.1 hf, exprHash_inj hH env hb1.2 hb2.2 ha]
-  | .lam t₁ b₁, .lam t₂ b₂, hb1, hb2, heq => by
-    obtain ⟨_, _, h2, h3, h4, h5, _, _⟩ := block64_eq (hH _ _ heq)
-    obtain ⟨ht, hb⟩ := hashPair_inj hH (hash256_ext h2 h3 h4 h5)
-    rw [exprHash_inj hH env hb1.1 hb2.1 ht, exprHash_inj hH env hb1.2 hb2.2 hb]
-  | .forallE t₁ b₁, .forallE t₂ b₂, hb1, hb2, heq => by
-    obtain ⟨_, _, h2, h3, h4, h5, _, _⟩ := block64_eq (hH _ _ heq)
-    obtain ⟨ht, hb⟩ := hashPair_inj hH (hash256_ext h2 h3 h4 h5)
-    rw [exprHash_inj hH env hb1.1 hb2.1 ht, exprHash_inj hH env hb1.2 hb2.2 hb]
-  | .letE t₁ v₁ b₁, .letE t₂ v₂ b₂, hb1, hb2, heq => by
-    obtain ⟨_, _, h2, h3, h4, h5, _, _⟩ := block64_eq (hH _ _ heq)
-    obtain ⟨htv, hb⟩ := hashPair_inj hH (hash256_ext h2 h3 h4 h5)
-    obtain ⟨ht, hv⟩ := hashPair_inj hH htv
-    rw [exprHash_inj hH env hb1.1 hb2.1 ht, exprHash_inj hH env hb1.2.1 hb2.2.1 hv,
-        exprHash_inj hH env hb1.2.2 hb2.2.2 hb]
-  | .lit (.natVal n₁), .lit (.natVal n₂), hb1, hb2, heq => by
-    have h := (block64_eq (hH _ _ heq)).2.2.1
-    have hn := congrArg BitVec.toNat h
-    rw [BitVec.toNat_ofNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hb1, Nat.mod_eq_of_lt hb2] at hn
-    exact congrArg (fun k => Expr.lit (.natVal k)) hn
-  | .proj s₁ i₁ x₁, .proj s₂ i₂ x₂, hb1, hb2, heq => by
-    obtain ⟨_, _, h2, h3, h4, h5, h6, h7⟩ := block64_eq (hH _ _ heq)
-    have hs := congrArg BitVec.toNat h2
-    rw [BitVec.toNat_ofNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hb1.1, Nat.mod_eq_of_lt hb2.1] at hs
-    have hi := congrArg BitVec.toNat h3
-    rw [BitVec.toNat_ofNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hb1.2.1, Nat.mod_eq_of_lt hb2.2.1] at hi
-    rw [hs, hi, exprHash_inj hH env hb1.2.2 hb2.2.2 (hash256_ext h4 h5 h6 h7)]
-  | .bvar _, .fvar _, _, _, heq | .bvar _, .sort _, _, _, heq | .bvar _, .const _ _, _, _, heq
-  | .bvar _, .app _ _, _, _, heq | .bvar _, .lam _ _, _, _, heq | .bvar _, .forallE _ _, _, _, heq
-  | .bvar _, .letE _ _ _, _, _, heq | .bvar _, .lit _, _, _, heq | .bvar _, .proj _ _ _, _, _, heq
-  | .fvar _, .bvar _, _, _, heq | .fvar _, .sort _, _, _, heq | .fvar _, .const _ _, _, _, heq
-  | .fvar _, .app _ _, _, _, heq | .fvar _, .lam _ _, _, _, heq | .fvar _, .forallE _ _, _, _, heq
-  | .fvar _, .letE _ _ _, _, _, heq | .fvar _, .lit _, _, _, heq | .fvar _, .proj _ _ _, _, _, heq
-  | .sort _, .bvar _, _, _, heq | .sort _, .fvar _, _, _, heq | .sort _, .const _ _, _, _, heq
-  | .sort _, .app _ _, _, _, heq | .sort _, .lam _ _, _, _, heq | .sort _, .forallE _ _, _, _, heq
-  | .sort _, .letE _ _ _, _, _, heq | .sort _, .lit _, _, _, heq | .sort _, .proj _ _ _, _, _, heq
-  | .const _ _, .bvar _, _, _, heq | .const _ _, .fvar _, _, _, heq | .const _ _, .sort _, _, _, heq
-  | .const _ _, .app _ _, _, _, heq | .const _ _, .lam _ _, _, _, heq | .const _ _, .forallE _ _, _, _, heq
-  | .const _ _, .letE _ _ _, _, _, heq | .const _ _, .lit _, _, _, heq | .const _ _, .proj _ _ _, _, _, heq
-  | .app _ _, .bvar _, _, _, heq | .app _ _, .fvar _, _, _, heq | .app _ _, .sort _, _, _, heq
-  | .app _ _, .const _ _, _, _, heq | .app _ _, .lam _ _, _, _, heq | .app _ _, .forallE _ _, _, _, heq
-  | .app _ _, .letE _ _ _, _, _, heq | .app _ _, .lit _, _, _, heq | .app _ _, .proj _ _ _, _, _, heq
-  | .lam _ _, .bvar _, _, _, heq | .lam _ _, .fvar _, _, _, heq | .lam _ _, .sort _, _, _, heq
-  | .lam _ _, .const _ _, _, _, heq | .lam _ _, .app _ _, _, _, heq | .lam _ _, .forallE _ _, _, _, heq
-  | .lam _ _, .letE _ _ _, _, _, heq | .lam _ _, .lit _, _, _, heq | .lam _ _, .proj _ _ _, _, _, heq
-  | .forallE _ _, .bvar _, _, _, heq | .forallE _ _, .fvar _, _, _, heq | .forallE _ _, .sort _, _, _, heq
-  | .forallE _ _, .const _ _, _, _, heq | .forallE _ _, .app _ _, _, _, heq | .forallE _ _, .lam _ _, _, _, heq
-  | .forallE _ _, .letE _ _ _, _, _, heq | .forallE _ _, .lit _, _, _, heq | .forallE _ _, .proj _ _ _, _, _, heq
-  | .letE _ _ _, .bvar _, _, _, heq | .letE _ _ _, .fvar _, _, _, heq | .letE _ _ _, .sort _, _, _, heq
-  | .letE _ _ _, .const _ _, _, _, heq | .letE _ _ _, .app _ _, _, _, heq | .letE _ _ _, .lam _ _, _, _, heq
-  | .letE _ _ _, .forallE _ _, _, _, heq | .letE _ _ _, .lit _, _, _, heq | .letE _ _ _, .proj _ _ _, _, _, heq
-  | .lit _, .bvar _, _, _, heq | .lit _, .fvar _, _, _, heq | .lit _, .sort _, _, _, heq
-  | .lit _, .const _ _, _, _, heq | .lit _, .app _ _, _, _, heq | .lit _, .lam _ _, _, _, heq
-  | .lit _, .forallE _ _, _, _, heq | .lit _, .letE _ _ _, _, _, heq | .lit _, .proj _ _ _, _, _, heq
-  | .proj _ _ _, .bvar _, _, _, heq | .proj _ _ _, .fvar _, _, _, heq | .proj _ _ _, .sort _, _, _, heq
-  | .proj _ _ _, .const _ _, _, _, heq | .proj _ _ _, .app _ _, _, _, heq | .proj _ _ _, .lam _ _, _, _, heq
-  | .proj _ _ _, .forallE _ _, _, _, heq | .proj _ _ _, .letE _ _ _, _, _, heq | .proj _ _ _, .lit _, _, _, heq => by
-    have ht := exprHash_tag_eq hH env heq
-    simp [exprTag] at ht
-
 /-! ## 4. Binary Merkle Trees (`EnvRoot`, `lvlRoot`, `exprRoot`, `cutRoot`, `portRoot`) -/
 
 /-- Binary Merkle tree of depth `d` covering `2^d` leaves (`left` covers `0 .. 2^(d-1)-1`,
@@ -585,8 +433,7 @@ theorem merkleClimb_mask_high (H : Sponge64) :
     exact merkleClimb_mask_high H rest _ (idx / 2) hge_half hlt_half
 
 -- Note: Soundness of `merkleClimb` (`R_1` / `R_2`) is proved non-vacuously under finite-query
--- `SpongeInjOn H Q` in `PanZk.ZkLean.SemVmBookSound.merkleClimb_sound_on` (never global
--- `SpongeCollisionFree H`).
+-- `SpongeInjOn H Q` in `PanZk.ZkLean.SemVmBookSound.merkleClimb_sound_on`.
 
 /-! ## 5. Strict Rank Well-Foundedness (Fable `T1` & `T2`), Salted Bus-Port `ModusPonens`, and `ReflectsCode` -/
 
@@ -654,32 +501,24 @@ def busPortCommit256 (H : Sponge64) (schema : BitVec 64) (witness salt : Hash256
   let sh := H (domDrgLinkA, domDrgLinkB, schema, salt.1, salt.2.1, salt.2.2.1, salt.2.2.2, 4#64)
   hashPair H sh witness
 
-private theorem busPortCommit256_inj {H : Sponge64} (hH : SpongeCollisionFree H)
+/-- The two finite 64-byte sponge blocks needed to authenticate `busPortCommit256` (`sh`, `commit`). -/
+def busPortCommit256Blocks (H : Sponge64) (schema : BitVec 64) (witness salt : Hash256) : List Block64 :=
+  let bSh : Block64 := (domDrgLinkA, domDrgLinkB, schema, salt.1, salt.2.1, salt.2.2.1, salt.2.2.2, 4#64)
+  [bSh, hashPairBlock (H bSh) witness]
+
+/-- Non-vacuous finite-`Q` injectivity of `busPortCommit256`. -/
+theorem busPortCommit256_inj_on {H : Sponge64} {Q : Block64 → Prop} (hH : SpongeInjOn H Q)
     {schema₁ schema₂ : BitVec 64} {w₁ s₁ w₂ s₂ : Hash256}
+    (hQ1 : ∀ b ∈ busPortCommit256Blocks H schema₁ w₁ s₁, Q b)
+    (hQ2 : ∀ b ∈ busPortCommit256Blocks H schema₂ w₂ s₂, Q b)
     (heq : busPortCommit256 H schema₁ w₁ s₁ = busPortCommit256 H schema₂ w₂ s₂) :
     schema₁ = schema₂ ∧ w₁ = w₂ ∧ s₁ = s₂ := by
-  obtain ⟨hsh, hw⟩ := hashPair_inj hH heq
-  obtain ⟨_, _, hsc, hs0, hs1, hs2, hs3, _⟩ := block64_eq (hH _ _ hsh)
+  obtain ⟨hsh, hw⟩ := hH.hashPair_inj
+    (hQ1 _ (by simp [busPortCommit256Blocks]))
+    (hQ2 _ (by simp [busPortCommit256Blocks])) heq
+  have hB := hH _ _ (hQ1 _ (by simp [busPortCommit256Blocks])) (hQ2 _ (by simp [busPortCommit256Blocks])) hsh
+  obtain ⟨_, _, hsc, hs0, hs1, hs2, hs3, _⟩ := block64_eq hB
   exact ⟨hsc, hw, hash256_ext hs0 hs1 hs2 hs3⟩
-
-/-- Legacy compatibility shim under the uninhabited `SpongeCollisionFree H` predicate.
-Do NOT cite as security evidence; use `modusPonens_busLink48_sound_on` below instead. -/
-theorem modusPonens_busLink_sound {H : Sponge64} (hH : SpongeCollisionFree H)
-    (env : Env) (schema : BitVec 64) (P₁ P₂ Q pfImp pfHyp : Expr) (salt₁ salt₂ : Hash256)
-    (hb1 : exprBounded64 P₁) (hb2 : exprBounded64 P₂)
-    (hClosedQ : Q.bvarRange = 0)
-    (hCert1 : HasType ⟨env, []⟩ [] pfImp (.forallE P₁ Q))
-    (hCert2 : HasType ⟨env, []⟩ [] pfHyp P₂)
-    (hLink : busPortCommit256 H schema (exprHash H env P₁) salt₁ =
-             busPortCommit256 H schema (exprHash H env P₂) salt₂) :
-    P₁ = P₂ ∧ HasType ⟨env, []⟩ [] (.app pfImp pfHyp) Q := by
-  obtain ⟨_, hwh, _⟩ := busPortCommit256_inj hH hLink
-  have hP : P₁ = P₂ := exprHash_inj hH env hb1 hb2 hwh
-  subst hP
-  have happ := HasType.app hCert1 hCert2
-  have hinst : Expr.inst1 Q pfHyp = Q := Expr.instAt_of_range_le Q 0 pfHyp (by omega)
-  rw [hinst] at happ
-  exact ⟨rfl, happ⟩
 
 /-- Salted 48-byte (`384`-bit, tagged `6#64`) `DRGLINK/BUS/v1` commitment computed by
 `R_3: bus_port_chain` (`SemVmBook.lean:979-985`, `panzk-zkvm/src/lib.rs:116-152`). -/
@@ -754,7 +593,7 @@ theorem modusPonens_busLink48_sound_on {H : Sponge64} {Q : Block64 → Prop}
     exact ⟨rfl, happ⟩
 
 /-- **Non-Vacuous Code-Reflection Soundness (`reflectsCode_upgradeFloor_sound_on`, `REVIEW_06 H-1`):**
-Trace-scoped `CollisionAmong H Q ∨ ...` replacement with zero `SpongeCollisionFree` hypothesis. -/
+Trace-scoped `CollisionAmong H Q ∨ ...` soundness over a finite query set `Q`. -/
 theorem reflectsCode_upgradeFloor_sound_on {H : Sponge64} {Q : Block64 → Prop}
     (env : Env) (floorHead : Nat) (code goal pf : Expr)
     (hExprInj : SpongeInjOn H Q →

@@ -59,32 +59,36 @@ abbrev SbpfBlock64 :=
 /-- Idealized 64-byte → 32-byte sponge compression oracle. -/
 abbrev SbpfSponge64 := SbpfBlock64 → SbpfHash256
 
+/-- The 64-byte input block hashed by `sbpfHashPair H a b`. -/
+def sbpfHashPairBlock (a b : SbpfHash256) : SbpfBlock64 :=
+  (a.1, a.2.1, a.2.2.1, a.2.2.2, b.1, b.2.1, b.2.2.1, b.2.2.2)
+
 def sbpfHashPair (H : SbpfSponge64) (a b : SbpfHash256) : SbpfHash256 :=
   H (a.1, a.2.1, a.2.2.1, a.2.2.2, b.1, b.2.1, b.2.2.1, b.2.2.2)
 
-def SbpfCollisionFree (H : SbpfSponge64) : Prop :=
-  ∀ x y : SbpfBlock64, H x = H y → x = y
+/-- Two distinct sponge blocks among the finite list `qs` collide under `H`. -/
+def SbpfCollisionIn (H : SbpfSponge64) (qs : List SbpfBlock64) : Prop :=
+  ∃ x ∈ qs, ∃ y ∈ qs, x ≠ y ∧ H x = H y
 
-private theorem sbpfHashPair_inj {H : SbpfSponge64} (hH : SbpfCollisionFree H)
-    {a₁ b₁ a₂ b₂ : SbpfHash256} (h : sbpfHashPair H a₁ b₁ = sbpfHashPair H a₂ b₂) :
-    a₁ = a₂ ∧ b₁ = b₂ := by
-  have hblk := hH _ _ h
-  rcases a₁ with ⟨a10, a11, a12, a13⟩
-  rcases b₁ with ⟨b10, b11, b12, b13⟩
-  rcases a₂ with ⟨a20, a21, a22, a23⟩
-  rcases b₂ with ⟨b20, b21, b22, b23⟩
-  injection hblk with e0 r1
-  injection r1 with e1 r2
-  injection r2 with e2 r3
-  injection r3 with e3 r4
-  injection r4 with e4 r5
-  injection r5 with e5 r6
-  injection r6 with e6 e7
-  subst e0 e1 e2 e3 e4 e5 e6 e7
-  exact ⟨rfl, rfl⟩
+private theorem sbpfHashPair_inj {H : SbpfSponge64} {qs : List SbpfBlock64}
+    {a₁ b₁ a₂ b₂ : SbpfHash256}
+    (h₁ : sbpfHashPairBlock a₁ b₁ ∈ qs) (h₂ : sbpfHashPairBlock a₂ b₂ ∈ qs)
+    (h : sbpfHashPair H a₁ b₁ = sbpfHashPair H a₂ b₂) :
+    (a₁ = a₂ ∧ b₁ = b₂) ∨ SbpfCollisionIn H qs := by
+  if hblk : sbpfHashPairBlock a₁ b₁ = sbpfHashPairBlock a₂ b₂ then
+    rcases a₁ with ⟨a10, a11, a12, a13⟩
+    rcases b₁ with ⟨b10, b11, b12, b13⟩
+    rcases a₂ with ⟨a20, a21, a22, a23⟩
+    rcases b₂ with ⟨b20, b21, b22, b23⟩
+    simp only [sbpfHashPairBlock, Prod.mk.injEq] at hblk
+    obtain ⟨e0, e1, e2, e3, e4, e5, e6, e7⟩ := hblk
+    subst e0 e1 e2 e3 e4 e5 e6 e7
+    exact Or.inl ⟨rfl, rfl⟩
+  else
+    exact Or.inr ⟨sbpfHashPairBlock a₁ b₁, h₁, sbpfHashPairBlock a₂ b₂, h₂, hblk, h⟩
 
 /-- Pure specification of `sbpf_zk_exec`'s 256-bit `settled_root`, binding `(progDig, initRegsDig,
-preDictDig, postDictDig, sbfVer, exitCode, cuUsed, bus48)` injectively under `H`. -/
+preDictDig, postDictDig, sbfVer, exitCode, cuUsed, bus48)` under `H`. -/
 def sbpfSettledRoot (H : SbpfSponge64)
     (progDig initRegsDig preDictDig postDictDig : SbpfHash256)
     (sbfVer exitCode cuUsed : BitVec 64)
@@ -97,42 +101,90 @@ def sbpfSettledRoot (H : SbpfSponge64)
                       metaBusLo.1, metaBusLo.2.1, metaBusLo.2.2.1, metaBusLo.2.2.2)
   sbpfHashPair H (sbpfHashPair H progRegsH ramH) metaBusHi
 
-/-- Collision-resistance injectivity of `sbpfSettledRoot` over all 8 committed public-IO fields. -/
-theorem sbpfSettledRoot_inj {H : SbpfSponge64} (hH : SbpfCollisionFree H)
+/-- The 6 sponge blocks queried by `sbpfSettledRoot`. -/
+def sbpfSettledRootBlocks (H : SbpfSponge64)
+    (progDig initRegsDig preDictDig postDictDig : SbpfHash256)
+    (sbfVer exitCode cuUsed : BitVec 64)
+    (bus48 : SbpfHash384) : List SbpfBlock64 :=
+  let bProgRegs := sbpfHashPairBlock progDig initRegsDig
+  let progRegsH := H bProgRegs
+  let bRam := sbpfHashPairBlock preDictDig postDictDig
+  let ramH := H bRam
+  let bLeft := sbpfHashPairBlock progRegsH ramH
+  let leftH := H bLeft
+  let bMetaLo : SbpfBlock64 :=
+    (domSbpfSettled, sbfVer, exitCode, cuUsed,
+     bus48.1, bus48.2.1, bus48.2.2.1, bus48.2.2.2.1)
+  let metaBusLo := H bMetaLo
+  let bMetaHi : SbpfBlock64 :=
+    (domSbpfSettled ^^^ 1#64, bus48.2.2.2.2.1, bus48.2.2.2.2.2, 0#64,
+     metaBusLo.1, metaBusLo.2.1, metaBusLo.2.2.1, metaBusLo.2.2.2)
+  let metaBusHi := H bMetaHi
+  [bProgRegs, bRam, bLeft, bMetaLo, bMetaHi, sbpfHashPairBlock leftH metaBusHi]
+
+/-- Located collision-resistance injectivity of `sbpfSettledRoot` over all 8 committed public-IO
+fields: either all 8 inputs agree, or two distinct blocks among the 12 sponge blocks queried
+by the two roots collide under `H`. -/
+theorem sbpfSettledRoot_inj {H : SbpfSponge64}
     {p₁ p₂ r₁ r₂ pr₁ pr₂ po₁ po₂ : SbpfHash256}
     {v₁ v₂ e₁ e₂ c₁ c₂ : BitVec 64}
     {b₁ b₂ : SbpfHash384}
     (heq : sbpfSettledRoot H p₁ r₁ pr₁ po₁ v₁ e₁ c₁ b₁ =
            sbpfSettledRoot H p₂ r₂ pr₂ po₂ v₂ e₂ c₂ b₂) :
-    p₁ = p₂ ∧ r₁ = r₂ ∧ pr₁ = pr₂ ∧ po₁ = po₂ ∧
-    v₁ = v₂ ∧ e₁ = e₂ ∧ c₁ = c₂ ∧ b₁ = b₂ := by
+    (p₁ = p₂ ∧ r₁ = r₂ ∧ pr₁ = pr₂ ∧ po₁ = po₂ ∧
+     v₁ = v₂ ∧ e₁ = e₂ ∧ c₁ = c₂ ∧ b₁ = b₂) ∨
+    SbpfCollisionIn H
+      (sbpfSettledRootBlocks H p₁ r₁ pr₁ po₁ v₁ e₁ c₁ b₁ ++
+       sbpfSettledRootBlocks H p₂ r₂ pr₂ po₂ v₂ e₂ c₂ b₂) := by
+  let qs := sbpfSettledRootBlocks H p₁ r₁ pr₁ po₁ v₁ e₁ c₁ b₁ ++
+            sbpfSettledRootBlocks H p₂ r₂ pr₂ po₂ v₂ e₂ c₂ b₂
+  have hmemL : ∀ x ∈ sbpfSettledRootBlocks H p₁ r₁ pr₁ po₁ v₁ e₁ c₁ b₁, x ∈ qs :=
+    fun _ hx => List.mem_append_left _ hx
+  have hmemR : ∀ x ∈ sbpfSettledRootBlocks H p₂ r₂ pr₂ po₂ v₂ e₂ c₂ b₂, x ∈ qs :=
+    fun _ hx => List.mem_append_right _ hx
   unfold sbpfSettledRoot at heq
-  obtain ⟨hleft, hhi⟩ := sbpfHashPair_inj hH heq
-  obtain ⟨hpr, hram⟩ := sbpfHashPair_inj hH hleft
-  obtain ⟨hp, hr⟩ := sbpfHashPair_inj hH hpr
-  obtain ⟨hpre, hpost⟩ := sbpfHashPair_inj hH hram
-  have hblkHi := hH _ _ hhi
-  injection hblkHi with _ r1
-  injection r1 with hb4 r2
-  injection r2 with hb5 r3
-  injection r3 with _ r4
-  injection r4 with m0 r5
-  injection r5 with m1 r6
-  injection r6 with m2 m3
-  have hloEq : H (domSbpfSettled, v₁, e₁, c₁, b₁.1, b₁.2.1, b₁.2.2.1, b₁.2.2.2.1) =
-               H (domSbpfSettled, v₂, e₂, c₂, b₂.1, b₂.2.1, b₂.2.2.1, b₂.2.2.2.1) := by
-    exact Prod.ext m0 (Prod.ext m1 (Prod.ext m2 m3))
-  have hblkLo := hH _ _ hloEq
-  injection hblkLo with _ s1
-  injection s1 with hv s2
-  injection s2 with he s3
-  injection s3 with hc s4
-  injection s4 with hb0 s5
-  injection s5 with hb1 s6
-  injection s6 with hb2 hb3
-  have hbEq : b₁ = b₂ :=
-    Prod.ext hb0 (Prod.ext hb1 (Prod.ext hb2 (Prod.ext hb3 (Prod.ext hb4 hb5))))
-  exact ⟨hp, hr, hpre, hpost, hv, he, hc, hbEq⟩
+  rcases sbpfHashPair_inj (hmemL _ (by simp [sbpfSettledRootBlocks, sbpfHashPair, sbpfHashPairBlock]))
+      (hmemR _ (by simp [sbpfSettledRootBlocks, sbpfHashPair, sbpfHashPairBlock])) heq with ⟨hleft, hhi⟩ | hcol
+  · rcases sbpfHashPair_inj (hmemL _ (by simp [sbpfSettledRootBlocks, sbpfHashPair, sbpfHashPairBlock]))
+        (hmemR _ (by simp [sbpfSettledRootBlocks, sbpfHashPair, sbpfHashPairBlock])) hleft with ⟨hpr, hram⟩ | hcol
+    · rcases sbpfHashPair_inj (hmemL _ (by simp [sbpfSettledRootBlocks, sbpfHashPairBlock]))
+          (hmemR _ (by simp [sbpfSettledRootBlocks, sbpfHashPairBlock])) hpr with ⟨hp, hr⟩ | hcol
+      · rcases sbpfHashPair_inj (hmemL _ (by simp [sbpfSettledRootBlocks, sbpfHashPairBlock]))
+            (hmemR _ (by simp [sbpfSettledRootBlocks, sbpfHashPairBlock])) hram with ⟨hpre, hpost⟩ | hcol
+        · let bHi₁ : SbpfBlock64 :=
+            (domSbpfSettled ^^^ 1#64, b₁.2.2.2.2.1, b₁.2.2.2.2.2, 0#64,
+             (H (domSbpfSettled, v₁, e₁, c₁, b₁.1, b₁.2.1, b₁.2.2.1, b₁.2.2.2.1)).1,
+             (H (domSbpfSettled, v₁, e₁, c₁, b₁.1, b₁.2.1, b₁.2.2.1, b₁.2.2.2.1)).2.1,
+             (H (domSbpfSettled, v₁, e₁, c₁, b₁.1, b₁.2.1, b₁.2.2.1, b₁.2.2.2.1)).2.2.1,
+             (H (domSbpfSettled, v₁, e₁, c₁, b₁.1, b₁.2.1, b₁.2.2.1, b₁.2.2.2.1)).2.2.2)
+          let bHi₂ : SbpfBlock64 :=
+            (domSbpfSettled ^^^ 1#64, b₂.2.2.2.2.1, b₂.2.2.2.2.2, 0#64,
+             (H (domSbpfSettled, v₂, e₂, c₂, b₂.1, b₂.2.1, b₂.2.2.1, b₂.2.2.2.1)).1,
+             (H (domSbpfSettled, v₂, e₂, c₂, b₂.1, b₂.2.1, b₂.2.2.1, b₂.2.2.2.1)).2.1,
+             (H (domSbpfSettled, v₂, e₂, c₂, b₂.1, b₂.2.1, b₂.2.2.1, b₂.2.2.2.1)).2.2.1,
+             (H (domSbpfSettled, v₂, e₂, c₂, b₂.1, b₂.2.1, b₂.2.2.1, b₂.2.2.2.1)).2.2.2)
+          if hblkHi : bHi₁ = bHi₂ then
+            simp only [bHi₁, bHi₂, Prod.mk.injEq] at hblkHi
+            obtain ⟨_, hb4, hb5, _, m0, m1, m2, m3⟩ := hblkHi
+            let bLo₁ : SbpfBlock64 := (domSbpfSettled, v₁, e₁, c₁, b₁.1, b₁.2.1, b₁.2.2.1, b₁.2.2.2.1)
+            let bLo₂ : SbpfBlock64 := (domSbpfSettled, v₂, e₂, c₂, b₂.1, b₂.2.1, b₂.2.2.1, b₂.2.2.2.1)
+            have hloEq : H bLo₁ = H bLo₂ := Prod.ext m0 (Prod.ext m1 (Prod.ext m2 m3))
+            if hblkLo : bLo₁ = bLo₂ then
+              simp only [bLo₁, bLo₂, Prod.mk.injEq] at hblkLo
+              obtain ⟨_, hv, he, hc, hb0, hb1, hb2, hb3⟩ := hblkLo
+              have hbEq : b₁ = b₂ :=
+                Prod.ext hb0 (Prod.ext hb1 (Prod.ext hb2 (Prod.ext hb3 (Prod.ext hb4 hb5))))
+              exact Or.inl ⟨hp, hr, hpre, hpost, hv, he, hc, hbEq⟩
+            else
+              exact Or.inr ⟨bLo₁, hmemL _ (by simp [sbpfSettledRootBlocks, bLo₁]),
+                            bLo₂, hmemR _ (by simp [sbpfSettledRootBlocks, bLo₂]), hblkLo, hloEq⟩
+          else
+            exact Or.inr ⟨bHi₁, hmemL _ (by simp [sbpfSettledRootBlocks, bHi₁]),
+                          bHi₂, hmemR _ (by simp [sbpfSettledRootBlocks, bHi₂]), hblkHi, hhi⟩
+        · exact Or.inr hcol
+      · exact Or.inr hcol
+    · exact Or.inr hcol
+  · exact Or.inr hcol
 
 /-! ## 2. `SemDsl` Hardware Primitives for `sBPF v0..v3` -/
 

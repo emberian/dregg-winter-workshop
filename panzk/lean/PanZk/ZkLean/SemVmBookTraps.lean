@@ -20,16 +20,11 @@ The declarations keep the namespace `PanZk.ZkLean.SemVmBookSound` they were writ
 
 ## Collisions: which statement is worth proving
 
-`TurboShakeCollision H` below says that *some* two distinct blocks have the same hash. `H` maps
-512 bits to 256, so that holds for every `H` by counting; a theorem of the form
-`... -> TurboShakeCollision H \/ P` is therefore true whatever `P` is and says nothing about the
-checker. It is kept only because existing statements mention it.
-
-`CollisionAmong H Q` is the usable notion: two distinct colliding blocks *both in `Q`*. Stated
-with `Q` the explicit, finite set of blocks a run and its public statement hash, it names a
-collision one can compute from an accepting run of a false statement.
-`collisionAmong_or_injOn` is the case split a proof starts from, and `SpongeInjOn.hashPair_inj`
-the form of pair-hash injectivity that split provides.
+`CollisionAmong H Q` (defined in `PanZk.ZkLean.SemVmBook`) is the usable notion: two distinct
+colliding blocks *both in `Q`*. Stated with `Q` the explicit, finite set of blocks a run and its
+public statement hash, it names a collision one can compute from an accepting run of a false
+statement. `collisionAmong_or_injOn` is the case split a proof starts from, and
+`SpongeInjOn.hashPair_inj` the form of pair-hash injectivity that split provides.
 -/
 
 namespace PanZk.ZkLean.SemVmBookSound
@@ -81,29 +76,6 @@ def SemSponge (H : Sponge64) : SpongeRel
   | [i0, i1, i2, i3, i4, i5, i6, i7, o0, o1, o2, o3] =>
       (o0, o1, o2, o3) = H (i0, i1, i2, i3, i4, i5, i6, i7)
   | _ => False
-
-/-- Some two distinct blocks collide under `H` (`¬ SpongeCollisionFree H`). This holds for every
-`H : Sponge64` by counting (512 bits in, 256 out), so it must never be the escape disjunct of a
-soundness statement: use `CollisionAmong` (defined in `PanZk.ZkLean.SemVmBook`). -/
-def TurboShakeCollision (H : Sponge64) : Prop :=
-  ∃ b₁ b₂ : Block64, b₁ ≠ b₂ ∧ H b₁ = H b₂
-
-/-- A collision among `Q` is a collision; the converse is what fails. -/
-theorem CollisionAmong.toCollision {H : Sponge64} {Q : Block64 → Prop}
-    (h : CollisionAmong H Q) : TurboShakeCollision H :=
-  let ⟨b₁, b₂, _, _, hne, heq⟩ := h
-  ⟨b₁, b₂, hne, heq⟩
-
-theorem spongeCollisionFree_or_collision (H : Sponge64) :
-    TurboShakeCollision H ∨ SpongeCollisionFree H := by
-  by_cases h : SpongeCollisionFree H
-  · exact Or.inr h
-  · refine Or.inl ?_
-    unfold SpongeCollisionFree at h
-    have ⟨b₁, hb₁⟩ := Classical.not_forall.mp h
-    have ⟨b₂, hb₂⟩ := Classical.not_forall.mp hb₁
-    have ⟨heq, hne⟩ := Classical.not_imp.mp hb₂
-    exact ⟨b₁, b₂, hne, heq⟩
 
 theorem semSponge_hash8 {H : Sponge64}
     {i0 i1 i2 i3 i4 i5 i6 i7 o0 o1 o2 o3 : BitVec 64}

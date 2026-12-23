@@ -1730,47 +1730,24 @@ theorem tooth_cc_cyclic_rank_traps (heap : BitVec 64 → BitVec 64 × BitVec 64)
 
 /-! ### 4.7 `.zolean` `DRGLINK/BUS/v1` Bridge Theorem (`reflective_zolean_bus_bridge_sound`) & `#assert_std_axioms` -/
 
-/-- **End-to-End Reflective Tactic ↔ `.zolean` `DRGLINK/BUS/v1` Bridge (`reflective_zolean_bus_bridge_sound`):**
-Composes ANY verified reflective tactic execution (`LRAT`, `Farkas`, `PAC/Gröbner`, or `Union-Find CC`)
-with a one-time `.zolean` meta-implication `ReflCert(stmtDigest) → Goal` linked across a salted
-`DRGLINK/BUS/v1` bus port (`PanZk.ZkLean.SemVmBook.modusPonens_busLink_sound`), yielding BOTH:
-1. The domain mathematical theorem `DomainProp` (with zero `native_decide` compiler trust); AND
-2. Closed Lean 4 kernel inhabitation `∃ pfGoal, PanZk.ZkLean.HasType ⟨env, []⟩ [] pfGoal GoalExpr`! -/
-theorem reflective_zolean_bus_bridge_sound
-    {DomainProp : Prop}
-    {heap : BitVec 64 → BitVec 64 × BitVec 64}
-    {sponge : List (BitVec 64) → Prop} {r : SRec}
-    (hReflBook : BookSem reflectiveTacticsSemBook heap sponge r)
-    (hReflSound : BookSem reflectiveTacticsSemBook heap sponge r → DomainProp)
-    {H : PanZk.ZkLean.SemVmBook.Sponge64}
-    (hH : PanZk.ZkLean.SemVmBook.SpongeCollisionFree H)
+/-- Finite list of sponge blocks queried by the two `busPortCommit256` calls and the two
+`exprHash` ASTs in `reflective_zolean_bus_bridge_sound`. -/
+def reflectiveZoleanBusBridgeBlocks (H : PanZk.ZkLean.SemVmBook.Sponge64)
     (env : PanZk.ZkLean.Env) (schema : BitVec 64)
-    (ReflPredImp ReflPredHyp GoalExpr pfMeta pfRefl : PanZk.ZkLean.Expr)
-    (salt₁ salt₂ : PanZk.ZkLean.SemVmBook.Hash256)
-    (hb1 : PanZk.ZkLean.SemVmBook.exprBounded64 ReflPredImp)
-    (hb2 : PanZk.ZkLean.SemVmBook.exprBounded64 ReflPredHyp)
-    (hClosedGoal : GoalExpr.bvarRange = 0)
-    (hMetaCert : PanZk.ZkLean.HasType ⟨env, []⟩ [] pfMeta (.forallE ReflPredImp GoalExpr))
-    (hReflCert : PanZk.ZkLean.HasType ⟨env, []⟩ [] pfRefl ReflPredHyp)
-    (hBusLink :
-      PanZk.ZkLean.SemVmBook.busPortCommit256 H schema (PanZk.ZkLean.SemVmBook.exprHash H env ReflPredImp) salt₁ =
-      PanZk.ZkLean.SemVmBook.busPortCommit256 H schema (PanZk.ZkLean.SemVmBook.exprHash H env ReflPredHyp) salt₂) :
-    DomainProp ∧ ReflPredImp = ReflPredHyp ∧
-      ∃ pfGoal, PanZk.ZkLean.HasType ⟨env, []⟩ [] pfGoal GoalExpr := by
-  have hDom : DomainProp := hReflSound hReflBook
-  obtain ⟨hEq, hGoal⟩ :=
-    PanZk.ZkLean.SemVmBook.modusPonens_busLink_sound hH env schema ReflPredImp ReflPredHyp GoalExpr
-      pfMeta pfRefl salt₁ salt₂ hb1 hb2 hClosedGoal hMetaCert hReflCert hBusLink
-  exact ⟨hDom, hEq, ⟨.app pfMeta pfRefl, hGoal⟩⟩
-
-
+    (ReflPredImp ReflPredHyp : PanZk.ZkLean.Expr)
+    (salt₁ salt₂ : PanZk.ZkLean.SemVmBook.Hash256) : List PanZk.ZkLean.SemVmBook.Block64 :=
+  PanZk.ZkLean.SemVmBook.busPortCommit256Blocks H schema
+    (PanZk.ZkLean.SemVmBook.exprHash H env ReflPredImp) salt₁ ++
+  PanZk.ZkLean.SemVmBook.busPortCommit256Blocks H schema
+    (PanZk.ZkLean.SemVmBook.exprHash H env ReflPredHyp) salt₂ ++
+  PanZk.ZkLean.SemVmBookSound.exprHashBlocks H env ReflPredImp ++
+  PanZk.ZkLean.SemVmBookSound.exprHashBlocks H env ReflPredHyp
 
 /-- **Trace-Scoped Reflective Tactic ↔ `.zolean` `DRGLINK/BUS/v1` Bridge (`reflective_zolean_bus_bridge_sound_on`):**
-Upgrades `reflective_zolean_bus_bridge_sound` to trace-scoped `SpongeInjOn H Q` (eliminating global
-`SpongeCollisionFree H`): assuming `SpongeInjOn H Q` on a finite query set `Q` containing the 3
-`busPortCommit256` blocks and `exprHashBlocks` of `ReflPredImp` and `ReflPredHyp`, the reflective
-tactic proof establishes `DomainProp`, authenticates `ReflPredImp = ReflPredHyp`, and yields a
-closed Lean 4 kernel derivation `∃ pfGoal, PanZk.ZkLean.HasType ⟨env, []⟩ [] pfGoal GoalExpr`. -/
+Assuming `SpongeInjOn H Q` on a finite query set `Q` containing the `busPortCommit256` blocks and
+`exprHashBlocks` of `ReflPredImp` and `ReflPredHyp`, the reflective tactic proof establishes
+`DomainProp`, authenticates `ReflPredImp = ReflPredHyp`, and yields a closed Lean 4 kernel
+derivation `∃ pfGoal, PanZk.ZkLean.HasType ⟨env, []⟩ [] pfGoal GoalExpr`. -/
 theorem reflective_zolean_bus_bridge_sound_on
     {DomainProp : Prop}
     {heap : BitVec 64 → BitVec 64 × BitVec 64}
@@ -1817,6 +1794,54 @@ theorem reflective_zolean_bus_bridge_sound_on
     PanZk.ZkLean.Expr.instAt_of_range_le GoalExpr 0 pfRefl (by omega)
   rw [hInst] at hApp
   exact ⟨hDom, rfl, ⟨.app pfMeta pfRefl, hApp⟩⟩
+
+/-- **End-to-End Reflective Tactic ↔ `.zolean` `DRGLINK/BUS/v1` Bridge (`reflective_zolean_bus_bridge_sound`):**
+Composes ANY verified reflective tactic execution (`LRAT`, `Farkas`, `PAC/Gröbner`, or `Union-Find CC`)
+with a one-time `.zolean` meta-implication `ReflCert(stmtDigest) → Goal` linked across a salted
+`DRGLINK/BUS/v1` bus port, yielding:
+1. The domain mathematical theorem `DomainProp` (with zero `native_decide` compiler trust); AND
+2. Either a located collision among the finite sponge blocks in `reflectiveZoleanBusBridgeBlocks`,
+   or `ReflPredImp = ReflPredHyp` and closed Lean 4 kernel inhabitation
+   `∃ pfGoal, PanZk.ZkLean.HasType ⟨env, []⟩ [] pfGoal GoalExpr`! -/
+theorem reflective_zolean_bus_bridge_sound
+    {DomainProp : Prop}
+    {heap : BitVec 64 → BitVec 64 × BitVec 64}
+    {sponge : List (BitVec 64) → Prop} {r : SRec}
+    (hReflBook : BookSem reflectiveTacticsSemBook heap sponge r)
+    (hReflSound : BookSem reflectiveTacticsSemBook heap sponge r → DomainProp)
+    {H : PanZk.ZkLean.SemVmBook.Sponge64}
+    (env : PanZk.ZkLean.Env) (schema : BitVec 64)
+    (ReflPredImp ReflPredHyp GoalExpr pfMeta pfRefl : PanZk.ZkLean.Expr)
+    (salt₁ salt₂ : PanZk.ZkLean.SemVmBook.Hash256)
+    (hb1 : PanZk.ZkLean.SemVmBook.exprBounded64 ReflPredImp)
+    (hb2 : PanZk.ZkLean.SemVmBook.exprBounded64 ReflPredHyp)
+    (hClosedGoal : GoalExpr.bvarRange = 0)
+    (hMetaCert : PanZk.ZkLean.HasType ⟨env, []⟩ [] pfMeta (.forallE ReflPredImp GoalExpr))
+    (hReflCert : PanZk.ZkLean.HasType ⟨env, []⟩ [] pfRefl ReflPredHyp)
+    (hBusLink :
+      PanZk.ZkLean.SemVmBook.busPortCommit256 H schema (PanZk.ZkLean.SemVmBook.exprHash H env ReflPredImp) salt₁ =
+      PanZk.ZkLean.SemVmBook.busPortCommit256 H schema (PanZk.ZkLean.SemVmBook.exprHash H env ReflPredHyp) salt₂) :
+    DomainProp ∧
+      (PanZk.ZkLean.SemVmBook.CollisionAmong H
+        (· ∈ reflectiveZoleanBusBridgeBlocks H env schema ReflPredImp ReflPredHyp salt₁ salt₂) ∨
+      (ReflPredImp = ReflPredHyp ∧
+        ∃ pfGoal, PanZk.ZkLean.HasType ⟨env, []⟩ [] pfGoal GoalExpr)) := by
+  refine ⟨hReflSound hReflBook, ?_⟩
+  rcases PanZk.ZkLean.SemVmBook.collisionAmong_or_injOn H
+      (· ∈ reflectiveZoleanBusBridgeBlocks H env schema ReflPredImp ReflPredHyp salt₁ salt₂) with hCol | hInj
+  · exact Or.inl hCol
+  · refine Or.inr ?_
+    obtain ⟨_, hEq, hGoal⟩ :=
+      reflective_zolean_bus_bridge_sound_on hReflBook hReflSound hInj env schema
+        ReflPredImp ReflPredHyp GoalExpr pfMeta pfRefl salt₁ salt₂
+        (by simp [reflectiveZoleanBusBridgeBlocks, PanZk.ZkLean.SemVmBook.busPortCommit256Blocks,
+                  PanZk.ZkLean.SemVmBook.hashPairBlock])
+        (by simp [reflectiveZoleanBusBridgeBlocks, PanZk.ZkLean.SemVmBook.busPortCommit256Blocks,
+                  PanZk.ZkLean.SemVmBook.hashPairBlock])
+        (fun b hb => by simp [reflectiveZoleanBusBridgeBlocks, hb])
+        (fun b hb => by simp [reflectiveZoleanBusBridgeBlocks, hb])
+        hb1 hb2 hClosedGoal hMetaCert hReflCert hBusLink
+    exact ⟨hEq, hGoal⟩
 
 #assert_std_axioms PanZk.ZkLean.ReflectiveTacticBooks.pacMerge_sound
 #assert_std_axioms PanZk.ZkLean.ReflectiveTacticBooks.pacMergeDriver_sound

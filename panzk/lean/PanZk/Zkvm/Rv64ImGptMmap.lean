@@ -1,5 +1,6 @@
 import PanZk.Zkvm.Rv64ImGptSpec
 import PanZk.Zkvm.SemBookLookFree
+import PanZk.ZkLean.SemVmBookSoundBase
 
 /-!
 # `PanZk.Zkvm.Rv64ImGptMmap` — `SemDsl` Ragged `RV64IM + GptCNode + Mmap` Regions, Static Lifter & Soundness
@@ -22,6 +23,7 @@ open PanZk.Zkvm.SemDsl
 open PanZk.Zkvm.SemBookWP
 open PanZk.ZkLean
 open PanZk.ZkLean.SemVmBook
+open PanZk.ZkLean.SemVmBookSound (exprHashBlocks exprHash_inj_on)
 
 set_option autoImplicit false
 
@@ -64,15 +66,37 @@ def rv64BusCommit48 (H : Sponge64) (schema : BitVec 64) (payload salt : Hash256)
                 cLo.1, cLo.2.1)
   (cLo.1, cLo.2.1, cLo.2.2.1, cLo.2.2.2, cHi.1, cHi.2.1)
 
-theorem rv64BusCommit48_inj {H : Sponge64} (hH : SpongeCollisionFree H)
+/-- Non-vacuous finite-`Q` injectivity of `rv64BusCommit48`. -/
+theorem rv64BusCommit48_inj_on {H : Sponge64} {Q : Block64 → Prop} (hH : SpongeInjOn H Q)
     {sc₁ sc₂ : BitVec 64} {p₁ s₁ p₂ s₂ : Hash256}
+    (hQ₁ : ∀ b ∈ drglinkBusCommit48Blocks H sc₁ p₁ s₁, Q b)
+    (hQ₂ : ∀ b ∈ drglinkBusCommit48Blocks H sc₂ p₂ s₂, Q b)
     (heq : rv64BusCommit48 H sc₁ p₁ s₁ = rv64BusCommit48 H sc₂ p₂ s₂) :
     sc₁ = sc₂ ∧ p₁ = p₂ ∧ s₁ = s₂ := by
   unfold rv64BusCommit48 at heq
   obtain ⟨c0, c1, c2, c3, _, _⟩ := hash384_proj_rv heq
-  obtain ⟨hsh, hp⟩ := hashPair_inj hH (hash256_ext_rv c0 c1 c2 c3)
-  obtain ⟨_, _, hsc, s0, s1, s2, s3, _⟩ := block64_eq (hH _ _ hsh)
+  obtain ⟨hsh, hp⟩ := hH.hashPair_inj
+    (hQ₁ _ (by simp [drglinkBusCommit48Blocks]))
+    (hQ₂ _ (by simp [drglinkBusCommit48Blocks]))
+    (hash256_ext_rv c0 c1 c2 c3)
+  obtain ⟨_, _, hsc, s0, s1, s2, s3, _⟩ := block64_eq
+    (hH _ _ (hQ₁ _ (by simp [drglinkBusCommit48Blocks]))
+            (hQ₂ _ (by simp [drglinkBusCommit48Blocks])) hsh)
   exact ⟨hsc, hp, hash256_ext_rv s0 s1 s2 s3⟩
+
+/-- Located collision-or-injectivity of `rv64BusCommit48` over its 4 queried sponge blocks. -/
+theorem rv64BusCommit48_inj {H : Sponge64}
+    {sc₁ sc₂ : BitVec 64} {p₁ s₁ p₂ s₂ : Hash256}
+    (heq : rv64BusCommit48 H sc₁ p₁ s₁ = rv64BusCommit48 H sc₂ p₂ s₂) :
+    (sc₁ = sc₂ ∧ p₁ = p₂ ∧ s₁ = s₂) ∨
+    CollisionAmong H
+      (· ∈ drglinkBusCommit48Blocks H sc₁ p₁ s₁ ++ drglinkBusCommit48Blocks H sc₂ p₂ s₂) := by
+  rcases collisionAmong_or_injOn H
+      (· ∈ drglinkBusCommit48Blocks H sc₁ p₁ s₁ ++ drglinkBusCommit48Blocks H sc₂ p₂ s₂) with hCol | hInj
+  · exact Or.inr hCol
+  · exact Or.inl (rv64BusCommit48_inj_on hInj
+      (fun _ hb => List.mem_append_left _ hb)
+      (fun _ hb => List.mem_append_right _ hb) heq)
 
 /-- 48-byte (`384`-bit) `objDigest48` over an 8-word (`64`-byte) zero-copy `MmapVerifiedProofData` frame. -/
 def mmapObjDigest48 (H : Sponge64) (numWords : BitVec 64) (loQuad hiQuad : Hash256) : Hash384 :=
@@ -83,13 +107,25 @@ def mmapObjDigest48 (H : Sponge64) (numWords : BitVec 64) (loQuad hiQuad : Hash2
                 dLo.1, dLo.2.1)
   (dLo.1, dLo.2.1, dLo.2.2.1, dLo.2.2.2, dHi.1, dHi.2.1)
 
-theorem mmapObjDigest48_words_inj {H : Sponge64} (hH : SpongeCollisionFree H)
+/-- Located collision-or-injectivity of `mmapObjDigest48` on its two `dLo` sponge blocks. -/
+theorem mmapObjDigest48_words_inj {H : Sponge64}
     {n₁ n₂ : BitVec 64} {l₁ h₁ l₂ h₂ : Hash256}
     (heq : mmapObjDigest48 H n₁ l₁ h₁ = mmapObjDigest48 H n₂ l₂ h₂) :
-    l₁ = l₂ ∧ h₁ = h₂ := by
+    (l₁ = l₂ ∧ h₁ = h₂) ∨
+    CollisionAmong H (· ∈ [hashPairBlock l₁ h₁, hashPairBlock l₂ h₂]) := by
   unfold mmapObjDigest48 at heq
   obtain ⟨c0, c1, c2, c3, _, _⟩ := hash384_proj_rv heq
-  exact hashPair_inj hH (hash256_ext_rv c0 c1 c2 c3)
+  have hdLo : H (hashPairBlock l₁ h₁) = H (hashPairBlock l₂ h₂) := hash256_ext_rv c0 c1 c2 c3
+  if hblk : hashPairBlock l₁ h₁ = hashPairBlock l₂ h₂ then
+    rcases l₁ with ⟨a0, a1, a2, a3⟩; rcases h₁ with ⟨b0, b1, b2, b3⟩
+    rcases l₂ with ⟨c0', c1', c2', c3'⟩; rcases h₂ with ⟨d0, d1, d2, d3⟩
+    simp only [hashPairBlock, Prod.mk.injEq] at hblk
+    obtain ⟨e0, e1, e2, e3, e4, e5, e6, e7⟩ := hblk
+    subst e0 e1 e2 e3 e4 e5 e6 e7
+    exact Or.inl ⟨rfl, rfl⟩
+  else
+    exact Or.inr ⟨hashPairBlock l₁ h₁, hashPairBlock l₂ h₂,
+      List.mem_cons_self, List.mem_cons_of_mem _ List.mem_cons_self, hblk, hdLo⟩
 
 /-- Reflected `.zolean` 4-word predicate proposition `App^4 (Const constId []) (LitNat w0..w3)`. -/
 def rv64PredExpr (constId : Nat) (w : Hash256) : PanZk.ZkLean.Expr :=
@@ -155,19 +191,53 @@ def rv64SettledRoot (H : Sponge64) (preMem postMem progDig evAcc : Hash256)
   let ioH := hashPair H evProgH (hashPair H mBus pBus)
   hashPair H memH ioH
 
-theorem rv64SettledRoot_inj {H : Sponge64} (hH : SpongeCollisionFree H)
+/-- The 7 sponge input blocks queried by `rv64SettledRoot`. -/
+def rv64SettledRootBlocks (H : Sponge64) (preMem postMem progDig evAcc : Hash256)
+    (finalA0 : BitVec 64) (mmapC48 portalC48 : Hash384) : List Block64 :=
+  let bMem := hashPairBlock preMem postMem
+  let memH := H bMem
+  let bM : Block64 := (domRv64Settled, finalA0,
+    mmapC48.1, mmapC48.2.1, mmapC48.2.2.1, mmapC48.2.2.2.1, mmapC48.2.2.2.2.1, mmapC48.2.2.2.2.2)
+  let mBus := H bM
+  let bP : Block64 := (domRv64Settled ^^^ 1#64, evAcc.1 ^^^ evAcc.2.1,
+    portalC48.1, portalC48.2.1, portalC48.2.2.1, portalC48.2.2.2.1, portalC48.2.2.2.2.1, portalC48.2.2.2.2.2)
+  let pBus := H bP
+  let bBP := hashPairBlock mBus pBus
+  let bpH := H bBP
+  let bEvProg := hashPairBlock progDig evAcc
+  let evProgH := H bEvProg
+  let bIo := hashPairBlock evProgH bpH
+  let ioH := H bIo
+  [bMem, bM, bP, bBP, bEvProg, bIo, hashPairBlock memH ioH]
+
+/-- Non-vacuous finite-`Q` injectivity of `rv64SettledRoot`. -/
+theorem rv64SettledRoot_inj_on {H : Sponge64} {Q : Block64 → Prop} (hH : SpongeInjOn H Q)
     {pre₁ pre₂ post₁ post₂ prog₁ prog₂ ev₁ ev₂ : Hash256} {a₁ a₂ : BitVec 64}
     {m₁ m₂ p₁ p₂ : Hash384}
+    (hQ₁ : ∀ b ∈ rv64SettledRootBlocks H pre₁ post₁ prog₁ ev₁ a₁ m₁ p₁, Q b)
+    (hQ₂ : ∀ b ∈ rv64SettledRootBlocks H pre₂ post₂ prog₂ ev₂ a₂ m₂ p₂, Q b)
     (heq : rv64SettledRoot H pre₁ post₁ prog₁ ev₁ a₁ m₁ p₁ = rv64SettledRoot H pre₂ post₂ prog₂ ev₂ a₂ m₂ p₂) :
     pre₁ = pre₂ ∧ post₁ = post₂ ∧ prog₁ = prog₂ ∧ ev₁ = ev₂ ∧ a₁ = a₂ ∧ m₁ = m₂ ∧ p₁ = p₂ := by
   unfold rv64SettledRoot at heq
-  obtain ⟨hmem, hio⟩ := hashPair_inj hH heq
-  obtain ⟨hpre, hpost⟩ := hashPair_inj hH hmem
-  obtain ⟨hevProg, hbp⟩ := hashPair_inj hH hio
-  obtain ⟨hprog, hev⟩ := hashPair_inj hH hevProg
-  obtain ⟨hm, hp⟩ := hashPair_inj hH hbp
-  obtain ⟨_, ha, m0, m1, m2, m3, m4, m5⟩ := block64_eq (hH _ _ hm)
-  obtain ⟨_, _, p0, p1, p2, p3, p4, p5⟩ := block64_eq (hH _ _ hp)
+  obtain ⟨hmem, hio⟩ := hH.hashPair_inj
+    (hQ₁ _ (by simp [rv64SettledRootBlocks, hashPair, hashPairBlock]))
+    (hQ₂ _ (by simp [rv64SettledRootBlocks, hashPair, hashPairBlock])) heq
+  obtain ⟨hpre, hpost⟩ := hH.hashPair_inj
+    (hQ₁ _ (by simp [rv64SettledRootBlocks, hashPairBlock]))
+    (hQ₂ _ (by simp [rv64SettledRootBlocks, hashPairBlock])) hmem
+  obtain ⟨hevProg, hbp⟩ := hH.hashPair_inj
+    (hQ₁ _ (by simp [rv64SettledRootBlocks, hashPair, hashPairBlock]))
+    (hQ₂ _ (by simp [rv64SettledRootBlocks, hashPair, hashPairBlock])) hio
+  obtain ⟨hprog, hev⟩ := hH.hashPair_inj
+    (hQ₁ _ (by simp [rv64SettledRootBlocks, hashPairBlock]))
+    (hQ₂ _ (by simp [rv64SettledRootBlocks, hashPairBlock])) hevProg
+  obtain ⟨hm, hp⟩ := hH.hashPair_inj
+    (hQ₁ _ (by simp [rv64SettledRootBlocks, hashPairBlock]))
+    (hQ₂ _ (by simp [rv64SettledRootBlocks, hashPairBlock])) hbp
+  obtain ⟨_, ha, m0, m1, m2, m3, m4, m5⟩ := block64_eq
+    (hH _ _ (hQ₁ _ (by simp [rv64SettledRootBlocks])) (hQ₂ _ (by simp [rv64SettledRootBlocks])) hm)
+  obtain ⟨_, _, p0, p1, p2, p3, p4, p5⟩ := block64_eq
+    (hH _ _ (hQ₁ _ (by simp [rv64SettledRootBlocks])) (hQ₂ _ (by simp [rv64SettledRootBlocks])) hp)
   rcases m₁ with ⟨ma0, ma1, ma2, ma3, ma4, ma5⟩
   rcases m₂ with ⟨mb0, mb1, mb2, mb3, mb4, mb5⟩
   rcases p₁ with ⟨pa0, pa1, pa2, pa3, pa4, pa5⟩
@@ -175,6 +245,23 @@ theorem rv64SettledRoot_inj {H : Sponge64} (hH : SpongeCollisionFree H)
   simp only at m0 m1 m2 m3 m4 m5 p0 p1 p2 p3 p4 p5
   subst m0 m1 m2 m3 m4 m5 p0 p1 p2 p3 p4 p5
   exact ⟨hpre, hpost, hprog, hev, ha, rfl, rfl⟩
+
+/-- Located collision-or-injectivity of `rv64SettledRoot` over its 14 queried sponge blocks. -/
+theorem rv64SettledRoot_inj {H : Sponge64}
+    {pre₁ pre₂ post₁ post₂ prog₁ prog₂ ev₁ ev₂ : Hash256} {a₁ a₂ : BitVec 64}
+    {m₁ m₂ p₁ p₂ : Hash384}
+    (heq : rv64SettledRoot H pre₁ post₁ prog₁ ev₁ a₁ m₁ p₁ = rv64SettledRoot H pre₂ post₂ prog₂ ev₂ a₂ m₂ p₂) :
+    (pre₁ = pre₂ ∧ post₁ = post₂ ∧ prog₁ = prog₂ ∧ ev₁ = ev₂ ∧ a₁ = a₂ ∧ m₁ = m₂ ∧ p₁ = p₂) ∨
+    CollisionAmong H
+      (· ∈ rv64SettledRootBlocks H pre₁ post₁ prog₁ ev₁ a₁ m₁ p₁ ++
+           rv64SettledRootBlocks H pre₂ post₂ prog₂ ev₂ a₂ m₂ p₂) := by
+  rcases collisionAmong_or_injOn H
+      (· ∈ rv64SettledRootBlocks H pre₁ post₁ prog₁ ev₁ a₁ m₁ p₁ ++
+           rv64SettledRootBlocks H pre₂ post₂ prog₂ ev₂ a₂ m₂ p₂) with hCol | hInj
+  · exact Or.inr hCol
+  · exact Or.inl (rv64SettledRoot_inj_on hInj
+      (fun _ hb => List.mem_append_left _ hb)
+      (fun _ hb => List.mem_append_right _ hb) heq)
 
 /-! ### `SemDsl` Hardware Primitives & Ragged `RV64IM + GptCNode + Mmap` Regions -/
 
@@ -1445,21 +1532,40 @@ private theorem expr_lit_natVal_eq {a b : Nat}
   injection h with h1
   injection h1
 
+/-- Finite list of sponge blocks queried when committing an 8-word proof object `(loQuad, hiQuad)`
+under `rv64PredExpr constId` and `rv64BusCommit48`. -/
+def mmapObjBusBlocks (H : Sponge64) (zEnv : PanZk.ZkLean.Env) (constId : Nat)
+    (loQuad hiQuad salt : Hash256) : List Block64 :=
+  let d := hashPair H loQuad hiQuad
+  let e := rv64PredExpr constId d
+  hashPairBlock loQuad hiQuad ::
+    (drglinkBusCommit48Blocks H schemaZoleanPropV1 (exprHash H zEnv e) salt ++
+     exprHashBlocks H zEnv e)
+
+/-- Finite list of sponge blocks queried when committing an arbitrary `.zolean` proposition `P`
+under `rv64BusCommit48`. -/
+def mmapZoleanBusBlocks (H : Sponge64) (zEnv : PanZk.ZkLean.Env)
+    (P : PanZk.ZkLean.Expr) (salt : Hash256) : List Block64 :=
+  drglinkBusCommit48Blocks H schemaZoleanPropV1 (exprHash H zEnv P) salt ++
+    exprHashBlocks H zEnv P
+
 /-- **Theorem 3 (`mmap_verified_proof_object_bus_sound`):**
-Under `SpongeCollisionFree env.sponge`, when an `MmapVerifiedProofData` `GptCNode` leaf at `vaddr`
-is bound to the 48-byte `DRGLINK/BUS/v1` commitment `busPortCommit48`:
+When an `MmapVerifiedProofData` `GptCNode` leaf at `vaddr` is bound to the 48-byte
+`DRGLINK/BUS/v1` commitment `busPortCommit48`:
 1. *Exact zero-copy word binding:* any `RV64IM` load (`LD`, `LW`, `LWU`, `LBU`) at `vaddr` reads
    `extractLoadSubword f3 res.byteInWord (proofObjWord8 loQuad hiQuad res.wordIdx.toNat)` directly
    from the unique 8-word proof object `(loQuad, hiQuad)` committed in `busPortCommit48` with
    **zero** `TwistRam` events (`ramEv? = none`);
-2. *Collision-free object uniqueness:* no forged arena words `(lo₂, hi₂) ≠ (loQuad, hiQuad)` can
-   match `busPortCommit48` (under any salt `salt₂` and non-constructor `constId < 2^64`);
+2. *Located collision-free object uniqueness:* any `(lo₂, hi₂, salt₂)` matching `busPortCommit48`
+   either equals `(loQuad, hiQuad, salt)` or exhibits a located collision among the finite sponge
+   blocks in `mmapObjBusBlocks` for the two objects;
 3. *`.zolean` kernel theorem transport:* any `.zolean` certificate `HasType ⟨zEnv, []⟩ [] pfImp (.forallE P₁ Q)`
-   linked across the exact 48-byte `DRGLINK/BUS/v1` `busPortCommit48` port satisfies
+   linked across the exact 48-byte `DRGLINK/BUS/v1` `busPortCommit48` port either exhibits a located
+   collision among `mmapZoleanBusBlocks ++ mmapObjBusBlocks`, or satisfies
    `P₁ = rv64PredExpr constId (hashPair env.sponge loQuad hiQuad)` and derives closed kernel
    inhabitation `HasType ⟨zEnv, []⟩ [] (.app pfImp pfHyp) Q`! -/
 theorem mmap_verified_proof_object_bus_sound
-    (env : Rv64Env) (hH : SpongeCollisionFree env.sponge)
+    (env : Rv64Env)
     (zEnv : PanZk.ZkLean.Env) (constId : Nat)
     (hIdLt : constId < 2 ^ 64) (hNoCtor : isCtorConst zEnv constId = false)
     (gpt : GptRootCNode) (vaddr : BitVec 64) (res : GptResolved)
@@ -1473,20 +1579,26 @@ theorem mmap_verified_proof_object_bus_sound
       busPortCommit48) :
     -- (1) Zero-copy load returns exact word of `(loQuad, hiQuad)`:
     readArenaWord64 env.arena objPtr res.wordIdx = proofObjWord8 loQuad hiQuad res.wordIdx.toNat ∧
-    -- (2) Collision-free proof-object uniqueness across `DRGLINK/BUS/v1`:
+    -- (2) Located collision-or-uniqueness across `DRGLINK/BUS/v1`:
     (∀ lo₂ hi₂ salt₂ : Hash256,
       rv64BusCommit48 env.sponge schemaZoleanPropV1
         (rv64PredExprHashDirect env.sponge (BitVec.ofNat 64 constId) (hashPair env.sponge lo₂ hi₂)) salt₂ =
         busPortCommit48 →
-      lo₂ = loQuad ∧ hi₂ = hiQuad ∧ salt₂ = salt) ∧
+      (lo₂ = loQuad ∧ hi₂ = hiQuad ∧ salt₂ = salt) ∨
+      CollisionAmong env.sponge
+        (· ∈ mmapObjBusBlocks env.sponge zEnv constId lo₂ hi₂ salt₂ ++
+             mmapObjBusBlocks env.sponge zEnv constId loQuad hiQuad salt)) ∧
     -- (3) Linked `.zolean` kernel theorem transport over `busPortCommit48`:
     (∀ (P₁ Q pfImp : PanZk.ZkLean.Expr) (salt₁ : Hash256),
       exprBounded64 P₁ → Q.bvarRange = 0 →
       HasType ⟨zEnv, []⟩ [] pfImp (.forallE P₁ Q) →
       rv64BusCommit48 env.sponge schemaZoleanPropV1 (exprHash env.sponge zEnv P₁) salt₁ = busPortCommit48 →
-      P₁ = rv64PredExpr constId (hashPair env.sponge loQuad hiQuad) ∧
+      CollisionAmong env.sponge
+        (· ∈ mmapZoleanBusBlocks env.sponge zEnv P₁ salt₁ ++
+             mmapObjBusBlocks env.sponge zEnv constId loQuad hiQuad salt) ∨
+      (P₁ = rv64PredExpr constId (hashPair env.sponge loQuad hiQuad) ∧
       (∀ pfHyp, HasType ⟨zEnv, []⟩ [] pfHyp (rv64PredExpr constId (hashPair env.sponge loQuad hiQuad)) →
-        HasType ⟨zEnv, []⟩ [] (.app pfImp pfHyp) Q)) := by
+        HasType ⟨zEnv, []⟩ [] (.app pfImp pfHyp) Q))) := by
   have hCap := gptTranslate_capability_no_ambient_authority gpt vaddr protRead res hTrans
   have hwLt8 : res.wordIdx.toNat < 8 := by
     have hnw := hCap.2.2.2.2.2.1
@@ -1494,49 +1606,72 @@ theorem mmap_verified_proof_object_bus_sound
     simpa [FrameBacking.numWords] using hnw
   refine ⟨readArenaWord64_of_hostsObj8 hHost res.wordIdx hwLt8, ?_, ?_⟩
   · intro lo₂ hi₂ salt₂ hBus₂
-    have heq := hBus₂.trans hBusAuth.symm
-    obtain ⟨_, hEhEq, hSaltEq⟩ := rv64BusCommit48_inj hH heq
-    rw [rv64PredExprHashDirect_eq_exprHash env.sponge zEnv constId hNoCtor,
-        rv64PredExprHashDirect_eq_exprHash env.sponge zEnv constId hNoCtor] at hEhEq
-    have hExprEq := exprHash_inj hH zEnv
-      (rv64PredExpr_bounded64 constId hIdLt _)
-      (rv64PredExpr_bounded64 constId hIdLt _) hEhEq
-    unfold rv64PredExpr at hExprEq
-    have h3 := PanZk.ZkLean.Expr.app.inj hExprEq
-    have h2 := PanZk.ZkLean.Expr.app.inj h3.1
-    have h1 := PanZk.ZkLean.Expr.app.inj h2.1
-    have h0 := PanZk.ZkLean.Expr.app.inj h1.1
-    have w0 : (hashPair env.sponge lo₂ hi₂).1 = (hashPair env.sponge loQuad hiQuad).1 :=
-      BitVec.eq_of_toNat_eq (expr_lit_natVal_eq h0.2)
-    have w1 : (hashPair env.sponge lo₂ hi₂).2.1 = (hashPair env.sponge loQuad hiQuad).2.1 :=
-      BitVec.eq_of_toNat_eq (expr_lit_natVal_eq h1.2)
-    have w2 : (hashPair env.sponge lo₂ hi₂).2.2.1 = (hashPair env.sponge loQuad hiQuad).2.2.1 :=
-      BitVec.eq_of_toNat_eq (expr_lit_natVal_eq h2.2)
-    have w3 : (hashPair env.sponge lo₂ hi₂).2.2.2 = (hashPair env.sponge loQuad hiQuad).2.2.2 :=
-      BitVec.eq_of_toNat_eq (expr_lit_natVal_eq h3.2)
-    obtain ⟨hlo, hhi⟩ := hashPair_inj hH (hash256_ext_rv w0 w1 w2 w3)
-    exact ⟨hlo, hhi, hSaltEq⟩
+    let qs := mmapObjBusBlocks env.sponge zEnv constId lo₂ hi₂ salt₂ ++
+              mmapObjBusBlocks env.sponge zEnv constId loQuad hiQuad salt
+    rcases collisionAmong_or_injOn env.sponge (· ∈ qs) with hCol | hInj
+    · exact Or.inr hCol
+    · refine Or.inl ?_
+      have heq := hBus₂.trans hBusAuth.symm
+      rw [rv64PredExprHashDirect_eq_exprHash env.sponge zEnv constId hNoCtor,
+          rv64PredExprHashDirect_eq_exprHash env.sponge zEnv constId hNoCtor] at heq
+      obtain ⟨_, hEhEq, hSaltEq⟩ := rv64BusCommit48_inj_on hInj
+        (fun b hb => List.mem_append_left _ (by simp [mmapObjBusBlocks, hb]))
+        (fun b hb => List.mem_append_right _ (by simp [mmapObjBusBlocks, hb])) heq
+      have hExprEq := exprHash_inj_on hInj zEnv
+        (fun b hb => List.mem_append_left _ (by simp [mmapObjBusBlocks, hb]))
+        (fun b hb => List.mem_append_right _ (by simp [mmapObjBusBlocks, hb]))
+        (rv64PredExpr_bounded64 constId hIdLt _)
+        (rv64PredExpr_bounded64 constId hIdLt _) hEhEq
+      unfold rv64PredExpr at hExprEq
+      have h3 := PanZk.ZkLean.Expr.app.inj hExprEq
+      have h2 := PanZk.ZkLean.Expr.app.inj h3.1
+      have h1 := PanZk.ZkLean.Expr.app.inj h2.1
+      have h0 := PanZk.ZkLean.Expr.app.inj h1.1
+      have w0 : (hashPair env.sponge lo₂ hi₂).1 = (hashPair env.sponge loQuad hiQuad).1 :=
+        BitVec.eq_of_toNat_eq (expr_lit_natVal_eq h0.2)
+      have w1 : (hashPair env.sponge lo₂ hi₂).2.1 = (hashPair env.sponge loQuad hiQuad).2.1 :=
+        BitVec.eq_of_toNat_eq (expr_lit_natVal_eq h1.2)
+      have w2 : (hashPair env.sponge lo₂ hi₂).2.2.1 = (hashPair env.sponge loQuad hiQuad).2.2.1 :=
+        BitVec.eq_of_toNat_eq (expr_lit_natVal_eq h2.2)
+      have w3 : (hashPair env.sponge lo₂ hi₂).2.2.2 = (hashPair env.sponge loQuad hiQuad).2.2.2 :=
+        BitVec.eq_of_toNat_eq (expr_lit_natVal_eq h3.2)
+      obtain ⟨hlo, hhi⟩ := hInj.hashPair_inj
+        (List.mem_append_left _ (by simp [mmapObjBusBlocks]))
+        (List.mem_append_right _ (by simp [mmapObjBusBlocks]))
+        (hash256_ext_rv w0 w1 w2 w3)
+      exact ⟨hlo, hhi, hSaltEq⟩
   · intro P₁ Q pfImp salt₁ hbP₁ hQr hImp hLink
-    have hEh := rv64PredExprHashDirect_eq_exprHash env.sponge zEnv constId hNoCtor (hashPair env.sponge loQuad hiQuad)
-    have hBusEq : rv64BusCommit48 env.sponge schemaZoleanPropV1 (exprHash env.sponge zEnv P₁) salt₁ =
-        rv64BusCommit48 env.sponge schemaZoleanPropV1
-          (exprHash env.sponge zEnv (rv64PredExpr constId (hashPair env.sponge loQuad hiQuad))) salt := by
-      rw [← hEh, hBusAuth]; exact hLink
-    obtain ⟨_, hExprHashEq, _⟩ := rv64BusCommit48_inj hH hBusEq
-    have hP₁Eq : P₁ = rv64PredExpr constId (hashPair env.sponge loQuad hiQuad) :=
-      exprHash_inj hH zEnv hbP₁ (rv64PredExpr_bounded64 constId hIdLt _) hExprHashEq
-    refine ⟨hP₁Eq, fun pfHyp hHyp => ?_⟩
-    rw [hP₁Eq] at hImp
-    have happ := PanZk.ZkLean.HasType.app hImp hHyp
-    have hinst : PanZk.ZkLean.Expr.inst1 Q pfHyp = Q :=
-      PanZk.ZkLean.Expr.instAt_of_range_le Q 0 pfHyp (by omega)
-    rw [hinst] at happ
-    exact happ
+    let qs := mmapZoleanBusBlocks env.sponge zEnv P₁ salt₁ ++
+              mmapObjBusBlocks env.sponge zEnv constId loQuad hiQuad salt
+    rcases collisionAmong_or_injOn env.sponge (· ∈ qs) with hCol | hInj
+    · exact Or.inl hCol
+    · refine Or.inr ?_
+      have hEh := rv64PredExprHashDirect_eq_exprHash env.sponge zEnv constId hNoCtor (hashPair env.sponge loQuad hiQuad)
+      have hBusEq : rv64BusCommit48 env.sponge schemaZoleanPropV1 (exprHash env.sponge zEnv P₁) salt₁ =
+          rv64BusCommit48 env.sponge schemaZoleanPropV1
+            (exprHash env.sponge zEnv (rv64PredExpr constId (hashPair env.sponge loQuad hiQuad))) salt := by
+        rw [← hEh, hBusAuth]; exact hLink
+      obtain ⟨_, hExprHashEq, _⟩ := rv64BusCommit48_inj_on hInj
+        (fun b hb => List.mem_append_left _ (by simp [mmapZoleanBusBlocks, hb]))
+        (fun b hb => List.mem_append_right _ (by simp [mmapObjBusBlocks, hb])) hBusEq
+      have hP₁Eq : P₁ = rv64PredExpr constId (hashPair env.sponge loQuad hiQuad) :=
+        exprHash_inj_on hInj zEnv
+          (fun b hb => List.mem_append_left _ (by simp [mmapZoleanBusBlocks, hb]))
+          (fun b hb => List.mem_append_right _ (by simp [mmapObjBusBlocks, hb]))
+          hbP₁ (rv64PredExpr_bounded64 constId hIdLt _) hExprHashEq
+      refine ⟨hP₁Eq, fun pfHyp hHyp => ?_⟩
+      rw [hP₁Eq] at hImp
+      have happ := PanZk.ZkLean.HasType.app hImp hHyp
+      have hinst : PanZk.ZkLean.Expr.inst1 Q pfHyp = Q :=
+        PanZk.ZkLean.Expr.instAt_of_range_le Q 0 pfHyp (by omega)
+      rw [hinst] at happ
+      exact happ
 
 /-- **Negative Tooth (`tooth_mmap_forged_bus_digest_rejected`):**
-Mutating any word of an `MmapVerifiedProofData` object `(lo₂, hi₂) ≠ (lo₁, hi₁)` under
-`SpongeCollisionFree H` strictly alters `rv64BusCommit48` and `rv64SettledRoot`! -/
-theorem tooth_mmap_forged_bus_digest_rejected {H : Sponge64} (hH : SpongeCollisionFree H)
+Mutating any word of an `MmapVerifiedProofData` object `(lo₂, hi₂) ≠ (lo₁, hi₁)` strictly alters
+`rv64BusCommit48` and `rv64SettledRoot`, or exhibits a located collision among the finite sponge
+blocks queried by the two bus commitments and settled roots! -/
+theorem tooth_mmap_forged_bus_digest_rejected {H : Sponge64}
     (zEnv : PanZk.ZkLean.Env) (constId : Nat)
     (hIdLt : constId < 2 ^ 64) (hNoCtor : isCtorConst zEnv constId = false)
     (pre post progDig ev : Hash256) (a0 : BitVec 64) (pC48 : Hash384)
@@ -1546,35 +1681,60 @@ theorem tooth_mmap_forged_bus_digest_rejected {H : Sponge64} (hH : SpongeCollisi
       (rv64PredExprHashDirect H (BitVec.ofNat 64 constId) (hashPair H lo₁ hi₁)) s₁
     let c₂ := rv64BusCommit48 H schemaZoleanPropV1
       (rv64PredExprHashDirect H (BitVec.ofNat 64 constId) (hashPair H lo₂ hi₂)) s₂
-    c₁ ≠ c₂ ∧
-    rv64SettledRoot H pre post progDig ev a0 c₁ pC48 ≠ rv64SettledRoot H pre post progDig ev a0 c₂ pC48 := by
+    (c₁ ≠ c₂ ∧
+     rv64SettledRoot H pre post progDig ev a0 c₁ pC48 ≠
+     rv64SettledRoot H pre post progDig ev a0 c₂ pC48) ∨
+    CollisionAmong H
+      (· ∈ mmapObjBusBlocks H zEnv constId lo₁ hi₁ s₁ ++
+           mmapObjBusBlocks H zEnv constId lo₂ hi₂ s₂ ++
+           rv64SettledRootBlocks H pre post progDig ev a0 c₁ pC48 ++
+           rv64SettledRootBlocks H pre post progDig ev a0 c₂ pC48) := by
   dsimp only
-  have hcNe : rv64BusCommit48 H schemaZoleanPropV1
-      (rv64PredExprHashDirect H (BitVec.ofNat 64 constId) (hashPair H lo₁ hi₁)) s₁ ≠
-    rv64BusCommit48 H schemaZoleanPropV1
-      (rv64PredExprHashDirect H (BitVec.ofNat 64 constId) (hashPair H lo₂ hi₂)) s₂ := by
-    intro heq
-    obtain ⟨_, hEh, _⟩ := rv64BusCommit48_inj hH heq
-    rw [rv64PredExprHashDirect_eq_exprHash H zEnv constId hNoCtor,
-        rv64PredExprHashDirect_eq_exprHash H zEnv constId hNoCtor] at hEh
-    have hE := exprHash_inj hH zEnv (rv64PredExpr_bounded64 constId hIdLt _)
-      (rv64PredExpr_bounded64 constId hIdLt _) hEh
-    unfold rv64PredExpr at hE
-    have h3 := PanZk.ZkLean.Expr.app.inj hE
-    have h2 := PanZk.ZkLean.Expr.app.inj h3.1
-    have h1 := PanZk.ZkLean.Expr.app.inj h2.1
-    have h0 := PanZk.ZkLean.Expr.app.inj h1.1
-    have w0 : (hashPair H lo₁ hi₁).1 = (hashPair H lo₂ hi₂).1 :=
-      BitVec.eq_of_toNat_eq (expr_lit_natVal_eq h0.2)
-    have w1 : (hashPair H lo₁ hi₁).2.1 = (hashPair H lo₂ hi₂).2.1 :=
-      BitVec.eq_of_toNat_eq (expr_lit_natVal_eq h1.2)
-    have w2 : (hashPair H lo₁ hi₁).2.2.1 = (hashPair H lo₂ hi₂).2.2.1 :=
-      BitVec.eq_of_toNat_eq (expr_lit_natVal_eq h2.2)
-    have w3 : (hashPair H lo₁ hi₁).2.2.2 = (hashPair H lo₂ hi₂).2.2.2 :=
-      BitVec.eq_of_toNat_eq (expr_lit_natVal_eq h3.2)
-    obtain ⟨hlo, hhi⟩ := hashPair_inj hH (hash256_ext_rv w0 w1 w2 w3)
-    rcases hTamper with hne | hne <;> exact hne (by assumption)
-  refine ⟨hcNe, fun hst => hcNe (rv64SettledRoot_inj hH hst).2.2.2.2.2.1⟩
+  let c₁ := rv64BusCommit48 H schemaZoleanPropV1
+    (rv64PredExprHashDirect H (BitVec.ofNat 64 constId) (hashPair H lo₁ hi₁)) s₁
+  let c₂ := rv64BusCommit48 H schemaZoleanPropV1
+    (rv64PredExprHashDirect H (BitVec.ofNat 64 constId) (hashPair H lo₂ hi₂)) s₂
+  let qs := mmapObjBusBlocks H zEnv constId lo₁ hi₁ s₁ ++
+            mmapObjBusBlocks H zEnv constId lo₂ hi₂ s₂ ++
+            rv64SettledRootBlocks H pre post progDig ev a0 c₁ pC48 ++
+            rv64SettledRootBlocks H pre post progDig ev a0 c₂ pC48
+  rcases collisionAmong_or_injOn H (· ∈ qs) with hCol | hInj
+  · exact Or.inr hCol
+  · refine Or.inl ?_
+    have hcNe : c₁ ≠ c₂ := by
+      intro heq
+      dsimp only [c₁, c₂] at heq
+      rw [rv64PredExprHashDirect_eq_exprHash H zEnv constId hNoCtor,
+          rv64PredExprHashDirect_eq_exprHash H zEnv constId hNoCtor] at heq
+      obtain ⟨_, hEh, _⟩ := rv64BusCommit48_inj_on hInj
+        (fun b hb => by simp [qs, mmapObjBusBlocks, hb])
+        (fun b hb => by simp [qs, mmapObjBusBlocks, hb]) heq
+      have hE := exprHash_inj_on hInj zEnv
+        (fun b hb => by simp [qs, mmapObjBusBlocks, hb])
+        (fun b hb => by simp [qs, mmapObjBusBlocks, hb])
+        (rv64PredExpr_bounded64 constId hIdLt _)
+        (rv64PredExpr_bounded64 constId hIdLt _) hEh
+      unfold rv64PredExpr at hE
+      have h3 := PanZk.ZkLean.Expr.app.inj hE
+      have h2 := PanZk.ZkLean.Expr.app.inj h3.1
+      have h1 := PanZk.ZkLean.Expr.app.inj h2.1
+      have h0 := PanZk.ZkLean.Expr.app.inj h1.1
+      have w0 : (hashPair H lo₁ hi₁).1 = (hashPair H lo₂ hi₂).1 :=
+        BitVec.eq_of_toNat_eq (expr_lit_natVal_eq h0.2)
+      have w1 : (hashPair H lo₁ hi₁).2.1 = (hashPair H lo₂ hi₂).2.1 :=
+        BitVec.eq_of_toNat_eq (expr_lit_natVal_eq h1.2)
+      have w2 : (hashPair H lo₁ hi₁).2.2.1 = (hashPair H lo₂ hi₂).2.2.1 :=
+        BitVec.eq_of_toNat_eq (expr_lit_natVal_eq h2.2)
+      have w3 : (hashPair H lo₁ hi₁).2.2.2 = (hashPair H lo₂ hi₂).2.2.2 :=
+        BitVec.eq_of_toNat_eq (expr_lit_natVal_eq h3.2)
+      obtain ⟨hlo, hhi⟩ := hInj.hashPair_inj
+        (by simp [qs, mmapObjBusBlocks])
+        (by simp [qs, mmapObjBusBlocks])
+        (hash256_ext_rv w0 w1 w2 w3)
+      rcases hTamper with hne | hne <;> exact hne (by assumption)
+    refine ⟨hcNe, fun hst => hcNe (rv64SettledRoot_inj_on hInj
+      (fun b hb => by simp [qs, c₁, hb])
+      (fun b hb => by simp [qs, c₂, hb]) hst).2.2.2.2.2.1⟩
 
 /-! ### Circuit-Level Negative `#tooth` Refuters on `rv64ImGptBook` Regions (`evalSrc`) -/
 
