@@ -8464,6 +8464,7 @@ dependencies = [
  "bs58",
  "bytes",
  "clap",
+ "dregg-onion",
  "dreggference-wire",
  "dsig-binfield",
  "dsig-field",

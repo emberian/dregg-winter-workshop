@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! A wallet asks a running sequencer through two relays, by itself and by the gateway that serves the node's HTTP on its machine.
+//! What the egress relay and the node exchange passes a tap, which stands for that relay: it sees no request, and changes none.
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use dregg_onion::blind_stream::{BlindEgressRelay, BlindIngressRelay, BlindRelayHandle, BlindRelayPolicy};
+use dregg_onion::hornet::WorkerKeypair;
+use serde_json::{Value, json};
+use solana_squared_node::cli::{KeygenOptions, generate_cluster_configs};
+use solana_squared_node::config::{RoleConfig, write_secret_0600};
+use solana_squared_node::net::{Daemon, spawn_daemon_with_shutdown};
+use solana_squared_node::onion::{OnionClient, OnionRequest, OnionRoute, load_key, public_hex, run_gateway};
+
+/// Copies connections to `to`, keeps what goes there, and flips a bit of the last byte while `spoil` is set.
+struct Tap {
+    addr: SocketAddr,
+    sent: Arc<Mutex<Vec<Vec<u8>>>>,
+    spoil: Arc<AtomicBool>,
+}
+
+fn tap(to: SocketAddr) -> Tap {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let t = Tap { addr: listener.local_addr().unwrap(), sent: Arc::default(), spoil: Arc::default() };
+    let (sent, spoil) = (t.sent.clone(), t.spoil.clone());
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let (mut from, sent, spoil) = (conn.unwrap(), sent.clone(), spoil.clone());
+            std::thread::spawn(move || {
+                // The one request: its head has its length.
+                let mut wire = vec![0u8; 8 + 1144 + 4];
+                from.read_exact(&mut wire).unwrap();
+                let at = wire.len();
+                wire.resize(at + u32::from_le_bytes(wire[at - 4..].try_into().unwrap()) as usize, 0);
+                from.read_exact(&mut wire[at..]).unwrap();
+                *wire.last_mut().unwrap() ^= u8::from(spoil.load(Ordering::SeqCst));
+                sent.lock().unwrap().push(wire.clone());
+                let mut node = TcpStream::connect(to).unwrap();
+                node.write_all(&wire).unwrap();
+                let _ = std::io::copy(&mut node, &mut from);
+            });
+        }
+    });
+    t
+}
+
+struct Net {
+    node: Daemon,
+    tap: Tap,
+    route: OnionRoute,
+    _relays: [BlindRelayHandle; 2],
+}
+
+async fn net(dir: &Path) -> Net {
+    let made = generate_cluster_configs(&KeygenOptions { max_seqs: 2, max_rounds: 1, ticket_bits: 1, ..KeygenOptions::new(dir.join("net")) }).unwrap();
+    let key_file = dir.join("onion.key");
+    write_secret_0600(&key_file, &[0x3c; 32]).unwrap();
+    let cfg = RoleConfig {
+        bind_addr: "127.0.0.1:0".into(),
+        onion_bind_addr: Some("127.0.0.1:0".into()),
+        onion_key_file: Some(key_file.clone()),
+        ..RoleConfig::load(&made.sequencer).unwrap()
+    };
+    let node = spawn_daemon_with_shutdown(cfg, made.manifest).await.unwrap();
+    let tap = tap(node.onion_addr.unwrap());
+
+    let bind = || TcpListener::bind("127.0.0.1:0").unwrap();
+    let (ingress_key, egress_key) = (WorkerKeypair::from_seed(&[1; 32]), WorkerKeypair::from_seed(&[2; 32]));
+    let (ingress_hex, egress_hex) = (public_hex(&ingress_key.public), public_hex(&egress_key.public));
+    let egress = BlindEgressRelay::new(egress_key, BlindRelayPolicy::only([tap.addr.to_string()]))
+        .with_ingress(ingress_key.public.clone())
+        .spawn(bind())
+        .unwrap();
+    let ingress = BlindIngressRelay::new(ingress_key, BlindRelayPolicy::only([egress.local_addr().to_string()])).spawn(bind()).unwrap();
+    let route = OnionRoute {
+        ingress_addr: ingress.local_addr().to_string(),
+        ingress_key_hex: ingress_hex,
+        egress_addr: egress.local_addr().to_string(),
+        egress_key_hex: egress_hex,
+        node_addr: tap.addr.to_string(),
+        node_key_hex: public_hex(&load_key(&key_file).unwrap().public),
+    };
+    Net { node, tap, route, _relays: [ingress, egress] }
+}
+
+/// The node's answer over plain HTTP.
+fn http(base: &str, target: &str, body: Option<&Value>) -> (u16, Value) {
+    let r = ureq::request(if body.is_some() { "POST" } else { "GET" }, &format!("{base}{target}")).timeout(Duration::from_secs(60));
+    match body.map_or_else(|| r.clone().call(), |b| r.clone().send_bytes(b.to_string().as_bytes())) {
+        Ok(a) | Err(ureq::Error::Status(_, a)) => (a.status(), serde_json::from_reader(a.into_reader()).unwrap()),
+        Err(e) => panic!("{target}: {e}"),
+    }
+}
+
+fn through(c: &OnionClient, target: &str, body: Option<&Value>) -> Result<(u16, Value), String> {
+    let req = OnionRequest { post: body.is_some(), target: target.into(), body: body.map_or(vec![], |b| b.to_string().into_bytes()) };
+    c.call(&req).map(|(status, b)| (status, serde_json::from_slice(&b).unwrap()))
+}
+
+fn shielded_swap() -> Value {
+    let record = json!({ "commitment": "11".repeat(32), "leafIndex": "0", "ciphertext": "22".repeat(64), "body": "33".repeat(64) });
+    let offer = json!({ "sell": true, "amount": "1000", "least": "1", "owner": "44".repeat(32), "saltIn": "55".repeat(32), "saltOut": "66".repeat(32) });
+    json!({ "offer": offer, "until": "9", "spend": "77".repeat(100), "payout": record })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wallet_asks_a_sequencer_through_two_relays() {
+    let dir = tempfile::tempdir().unwrap();
+    let net = net(dir.path()).await;
+    let direct = format!("http://{}", net.node.addr);
+    let gateway = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local = format!("http://{}", gateway.local_addr().unwrap());
+    let serving = tokio::spawn(run_gateway(gateway, OnionClient::new(net.route.clone()).unwrap()));
+    let (route, sent, spoil) = (net.route.clone(), net.tap.sent.clone(), net.tap.spoil.clone());
+
+    tokio::task::spawn_blocking(move || {
+        let wallet = OnionClient::new(route.clone()).unwrap();
+        // The same answers as of the node itself, for what it shows and for orders its state machine judges.
+        let swap = shielded_swap();
+        let quote = json!({ "sell": true, "amount": "1000000" });
+        let asked: [(&str, Option<&Value>); 6] = [
+            ("/health", None),
+            ("/network", None),
+            ("/ticket-keys?seq=0&round=none", None),
+            ("/quote", Some(&quote)),
+            ("/swap", Some(&swap)),
+            ("/no-such-thing", None),
+        ];
+        for (target, body) in asked {
+            let want = http(&direct, target, body);
+            assert_eq!(through(&wallet, target, body).unwrap(), want, "{target}");
+            assert_eq!(http(&local, target, body), want, "{target} by the gateway");
+        }
+        assert_eq!(http(&direct, "/health", None).0, 200);
+        assert_eq!(http(&direct, "/quote", Some(&quote)).0, 200);
+        let (status, refused) = http(&direct, "/swap", Some(&swap));
+        assert!(status == 400 && !refused["error"].as_str().unwrap().starts_with("the request:"), "the state machine judged it: {refused}");
+        // Peers' messages have a token, and no way in here.
+        assert_eq!(through(&wallet, "/peer", Some(&json!({}))).unwrap().0, 404);
+
+        // The egress relay sees one length for all of these, and none of their words.
+        let seen = std::mem::take(&mut *sent.lock().unwrap());
+        assert_eq!(seen.len(), 13);
+        for wire in &seen {
+            assert_eq!(wire.len(), seen[0].len());
+            for word in [&b"swap"[..], b"quote", b"health", &[b'7'; 16]] {
+                assert!(!wire.windows(word.len()).any(|w| w == word));
+            }
+        }
+        // It cannot change a request, nor have one carried out again: it gets a refusal it cannot read, of the least length.
+        spoil.store(true, Ordering::SeqCst);
+        assert!(through(&wallet, "/health", None).is_err());
+        spoil.store(false, Ordering::SeqCst);
+        let network = &seen[2];
+        let answer_len = |wire: &[u8]| {
+            let mut conn = TcpStream::connect(&route.node_addr).unwrap();
+            conn.write_all(wire).unwrap();
+            let mut b = Vec::new();
+            conn.read_to_end(&mut b).unwrap();
+            b.len()
+        };
+        assert_eq!(answer_len(network), 4 + 4096 + 28);
+
+        // A node with another key does not get the request opened.
+        let stranger = WorkerKeypair::from_seed(&[9; 32]);
+        let other = OnionClient::new(OnionRoute { node_key_hex: public_hex(&stranger.public), ..route.clone() }).unwrap();
+        assert!(through(&other, "/health", None).is_err());
+        assert!(OnionClient::new(OnionRoute { node_key_hex: "00".into(), ..route.clone() }).is_err());
+    })
+    .await
+    .unwrap();
+
+    serving.abort();
+    net.node.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_gateway_listens_on_its_own_machine_only() {
+    let key = public_hex(&WorkerKeypair::from_seed(&[1; 32]).public);
+    let route = OnionRoute {
+        ingress_addr: "a:1".into(),
+        ingress_key_hex: key.clone(),
+        egress_addr: "b:1".into(),
+        egress_key_hex: key.clone(),
+        node_addr: "c:1".into(),
+        node_key_hex: key,
+    };
+    let everywhere = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+    assert!(run_gateway(everywhere, OnionClient::new(route).unwrap()).await.is_err());
+}

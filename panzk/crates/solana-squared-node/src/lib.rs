@@ -15,6 +15,7 @@
 //! * [`l1`]: pluggable L1 backend speaking standard Solana JSON-RPC against `solana-test-validator`, Solana Devnet,
 //!   `emberdancer`, or an embedded multi-client `LiteSVM` HTTP RPC server running real `solana_squared_sbf.so`;
 //! * [`net`]: HTTP/JSON-RPC + WebSocket transport server & peer driver;
+//! * [`onion`]: wallets' requests through two relays, sealed to the node, and the gateway that a wallet's machine runs for them;
 //! * [`deploy`] & [`cli`]: zero-Kubernetes `keygen`, multi-process `localnet up|status|down`, and hardened
 //!   `systemd` + SSH/rsync bare-metal rollout manifests.
 
@@ -25,5 +26,6 @@ pub mod core;
 pub mod deploy;
 pub mod l1;
 pub mod net;
+pub mod onion;
 pub mod wal;
 pub mod wire;

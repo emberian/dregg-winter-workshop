@@ -285,6 +285,27 @@ pub struct WorkerKeypair {
     pub public: WorkerPublicKey,
 }
 
+impl WorkerKeypair {
+    /// The keypair of a 32-byte secret seed.
+    pub fn from_seed(seed: &[u8; 32]) -> Self {
+        let mut okm = Zeroizing::new([0u8; 64 + 112]);
+        blake3::Hasher::new_derive_key("DRGHOR03 hybrid keypair from seed v1").update(seed).finalize_xof().fill(&mut *okm);
+        let mut d = Zeroizing::new([0u8; 32]);
+        let mut z = Zeroizing::new([0u8; 32]);
+        let mut wide = Zeroizing::new([0u8; 112]);
+        d.copy_from_slice(&okm[..32]);
+        z.copy_from_slice(&okm[32..64]);
+        wide.copy_from_slice(&okm[64..]);
+        let kem_dk = Arc::new(MlKem768DecapsKey::keygen_from_seed(&d, &z));
+        let dh_sk = Decaf448Scalar::from_bytes_mod_order_wide(&wide);
+        let public = WorkerPublicKey {
+            mlkem768_ek: *kem_dk.encapsulation_key(),
+            decaf448_pk: Decaf448Point::mul_base(&dh_sk),
+        };
+        Self { kem_dk, dh_sk, public }
+    }
+}
+
 impl Drop for WorkerKeypair {
     fn drop(&mut self) {
         self.dh_sk.zeroize();

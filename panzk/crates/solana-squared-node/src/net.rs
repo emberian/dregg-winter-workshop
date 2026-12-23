@@ -59,7 +59,7 @@ const MAX_CONNECTIONS: usize = 1_024;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const BODY_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a request may wait for the batch it is in.
-const ANSWER_TIMEOUT: Duration = Duration::from_secs(300);
+pub(crate) const ANSWER_TIMEOUT: Duration = Duration::from_secs(300);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Tries of one message to a peer that does not answer the connection.
 const TRIES: u32 = 4;
@@ -486,13 +486,13 @@ fn query_num<T: std::str::FromStr>(q: Option<&str>, name: &str) -> Result<T, Str
 // --- The server ---
 
 /// Until the flag is up, or its other side is gone.
-async fn set(flag: &mut watch::Receiver<bool>) {
+pub(crate) async fn set(flag: &mut watch::Receiver<bool>) {
     let _ = flag.wait_for(|f| *f).await;
 }
 
-type Reply = Response<Full<Bytes>>;
+pub(crate) type Reply = Response<Full<Bytes>>;
 
-struct Server {
+pub(crate) struct Server {
     role: RoleKind,
     token: Option<String>,
     sequencer: String,
@@ -502,7 +502,7 @@ struct Server {
     stop: watch::Receiver<bool>,
 }
 
-fn reply(status: StatusCode, body: Vec<u8>, any_origin: bool) -> Reply {
+pub(crate) fn reply(status: StatusCode, body: Vec<u8>, any_origin: bool) -> Reply {
     let mut r = Response::new(Full::new(Bytes::from(body)));
     *r.status_mut() = status;
     let h = r.headers_mut();
@@ -516,7 +516,7 @@ fn reply(status: StatusCode, body: Vec<u8>, any_origin: bool) -> Reply {
     r
 }
 
-fn refuse(status: StatusCode, why: &str) -> Reply {
+pub(crate) fn refuse(status: StatusCode, why: &str) -> Reply {
     reply(status, json!({ "error": why }).to_string().into_bytes(), true)
 }
 
@@ -717,6 +717,16 @@ impl Server {
         }
     }
 
+    /// The answer to a request that came through relays ([`crate::onion`]).
+    pub(crate) async fn answer_onion(&self, r: crate::onion::OnionRequest) -> Reply {
+        let method = if r.post { Method::POST } else { Method::GET };
+        let (path, q) = r.target.split_once('?').map_or((r.target.as_str(), None), |(p, q)| (p, Some(q)));
+        if path == "/peer" {
+            return refuse(StatusCode::NOT_FOUND, "peers have an address");
+        }
+        self.route(&method, path, q, &HeaderMap::new(), r.body).await
+    }
+
     /// Open a WebSocket that gets every [`WsEvent`] from now on, one JSON text a frame.
     fn upgrade(&self, req: &mut Request<Incoming>) -> Reply {
         let has = |name: header::HeaderName, token: &str| {
@@ -853,6 +863,8 @@ async fn accept_loop(listener: TcpListener, server: Arc<Server>, mut stop: watch
 /// A node that runs in this process.
 pub struct Daemon {
     pub addr: SocketAddr,
+    /// Where requests that come through relays are taken, when the node takes any.
+    pub onion_addr: Option<SocketAddr>,
     stop: watch::Sender<bool>,
     core: mpsc::Sender<CoreCmd>,
     ended: watch::Receiver<bool>,
@@ -890,6 +902,12 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
     let role = cfg.role;
     let listener = TcpListener::bind(&cfg.bind_addr).await.map_err(|e| format!("{}: {e}", cfg.bind_addr))?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    let onion = match (&cfg.onion_bind_addr, &cfg.onion_key_file) {
+        (Some(bind), Some(key)) => Some((TcpListener::bind(bind).await.map_err(|e| format!("{bind}: {e}"))?, crate::onion::load_key(key)?)),
+        (None, None) => None,
+        _ => return Err("onion_bind_addr and onion_key_file go together".into()),
+    };
+    let onion_addr = onion.as_ref().map(|(l, _)| l.local_addr()).transpose().map_err(|e| e.to_string())?;
     let http = reqwest::Client::builder().connect_timeout(CONNECT_TIMEOUT).timeout(ANSWER_TIMEOUT).build().map_err(|e| format!("the HTTP client: {e}"))?;
     let (core_tx, mut core_rx) = mpsc::channel(CORE_QUEUE);
     let (ws, _) = broadcast::channel(4_096);
@@ -990,9 +1008,12 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
         }
     });
 
-    let server = Server { role, token: cfg.auth_token, sequencer: base_url(&manifest.sequencer_url), http, core: core_tx.clone(), ws, stop: stopping.clone() };
-    tasks.spawn(accept_loop(listener, Arc::new(server), stopping));
-    Ok(Daemon { addr, stop, core: core_tx, ended, tasks })
+    let server = Arc::new(Server { role, token: cfg.auth_token, sequencer: base_url(&manifest.sequencer_url), http, core: core_tx.clone(), ws, stop: stopping.clone() });
+    if let Some((listener, key)) = onion {
+        tasks.spawn(crate::onion::serve(listener, key, server.clone(), stopping.clone()));
+    }
+    tasks.spawn(accept_loop(listener, server, stopping));
+    Ok(Daemon { addr, onion_addr, stop, core: core_tx, ended, tasks })
 }
 
 async fn stop_signal() -> Result<(), String> {
@@ -1015,6 +1036,9 @@ pub async fn run_daemon(role_cfg: RoleConfig, manifest: NetworkManifest) -> Resu
     let role = role_cfg.role.as_str();
     let mut node = spawn_daemon_with_shutdown(role_cfg, manifest).await?;
     eprintln!("[{role}] serving http://{}", node.addr);
+    if let Some(at) = node.onion_addr {
+        eprintln!("[{role}] serving relays at {at}");
+    }
     tokio::select! {
         r = stop_signal() => {
             r?;

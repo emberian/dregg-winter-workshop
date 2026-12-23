@@ -407,6 +407,11 @@ pub struct RoleConfig {
     pub certs_dir: Option<PathBuf>,
     #[serde(default)]
     pub sbf_program_path: Option<PathBuf>,
+    /// Where requests that come through relays are taken ([`crate::onion`]), for the key of the seed in `onion_key_file`. Both or neither.
+    #[serde(default)]
+    pub onion_bind_addr: Option<String>,
+    #[serde(default)]
+    pub onion_key_file: Option<PathBuf>,
 }
 
 fn default_span_target() -> usize {

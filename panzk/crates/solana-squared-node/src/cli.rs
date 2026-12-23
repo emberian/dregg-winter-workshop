@@ -83,6 +83,20 @@ pub enum Commands {
         #[arg(long)]
         gpu: bool,
     },
+    /// Print the public key of a node's `onion_key_file`, for the routes of wallets; make the file if there is none.
+    OnionKey {
+        #[arg(long)]
+        key_file: PathBuf,
+    },
+    /// Serve a node's HTTP on this machine and ask the node through two relays, which `dreggference-node blind-relay` runs: the node does not
+    /// learn who asks, nor the relays what.
+    OnionGateway {
+        /// The relays and the node with their keys: [`crate::onion::OnionRoute`] in TOML.
+        #[arg(long)]
+        route: PathBuf,
+        #[arg(long, default_value = "127.0.0.1:18990")]
+        bind_addr: String,
+    },
     /// Run the embedded multi-client `LiteSVM` Solana JSON-RPC server loaded with real `solana_squared_sbf.so`.
     L1Server {
         #[arg(long)]
@@ -216,6 +230,21 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
             role_cfg.gpu |= gpu;
             let manifest = NetworkManifest::load(&role_cfg.network_manifest)?;
             runtime()?.block_on(crate::net::run_daemon(role_cfg, manifest))
+        }
+        Commands::OnionKey { key_file } => {
+            if !key_file.exists() {
+                write_secret_0600(&key_file, &fresh_secret()?)?;
+            }
+            println!("{}", crate::onion::public_hex(&crate::onion::load_key(&key_file)?.public));
+            Ok(())
+        }
+        Commands::OnionGateway { route, bind_addr } => {
+            let client = crate::onion::OnionClient::new(crate::onion::OnionRoute::load(&route)?)?;
+            runtime()?.block_on(async {
+                let listener = tokio::net::TcpListener::bind(&bind_addr).await.map_err(|e| format!("{bind_addr}: {e}"))?;
+                eprintln!("serving http://{bind_addr} through the relays");
+                crate::onion::run_gateway(listener, client).await
+            })
         }
         Commands::L1Server { bind_addr, program, manifest, bootstrap_keys_dir } => {
             l1_server(&bind_addr, &program, manifest.as_deref(), bootstrap_keys_dir.as_deref())

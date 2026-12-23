@@ -25,6 +25,7 @@ dsig-binfield = { workspace = true }
 dsig-field = { workspace = true, features = ["std"] }
 dsig-realcrypto = { workspace = true }
 dsig-slab = { workspace = true }
+dregg-onion = { workspace = true }
 dreggference-wire = { workspace = true, features = ["std"] }
 pqtr-sched = { git = "https://github.com/emberian/pqtr", rev = "756c413fcb9c4c6eb1c6316c92536dfdeed498f9" }
 pqtr-core = { git = "https://github.com/emberian/pqtr", rev = "756c413fcb9c4c6eb1c6316c92536dfdeed498f9" }
