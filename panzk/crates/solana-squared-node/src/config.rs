@@ -152,6 +152,12 @@ pub struct NetworkManifest {
     /// ([`L1ExecutionKind::CommitteeFastPath`]) may have any; in another no message runs.
     #[serde(default)]
     pub programs: Vec<ProgramEntry>,
+    /// The members' keys of slot encryption, whose registrations are in `slot-keys` beside this file. `None`: orders are sealed to reserved tickets.
+    #[serde(default)]
+    pub slot_keys: Option<crate::slots::SlotKeysConfig>,
+    /// Who may make batches, each in the slots it wins. `None`: the operator makes them all.
+    #[serde(default)]
+    pub producers: Option<crate::core::ProducersConfig>,
 }
 
 pub fn decode_hex_exact<const N: usize>(field: &str, s: &str) -> Result<[u8; N], String> {
@@ -226,6 +232,17 @@ impl NetworkManifest {
 
     pub fn finder_pubkey(&self) -> Result<[u8; 32], String> {
         decode_hex_exact("finder_pubkey_hex", &self.finder_pubkey_hex)
+    }
+
+    /// Who holds `$DREGG` to stake from the start, and how much: the operator, or every producer.
+    pub(crate) fn holders(&self) -> Result<Vec<([u8; 32], u64)>, String> {
+        /// Bonds that a holder can put up one after another.
+        const BONDS: u64 = 5;
+        let of = |n: u64| n.checked_mul(BONDS).ok_or_else(|| "a stake that is too large".to_string());
+        match &self.producers {
+            None => Ok(vec![(self.operator_pubkey()?, of(self.min_bond)?)]),
+            Some(p) => p.keys()?.into_iter().zip(&p.list).map(|(k, e)| Ok((k, of(e.stake)?))).collect(),
+        }
     }
 
     pub fn operator_pubkey(&self) -> Result<[u8; 32], String> {
@@ -397,6 +414,9 @@ pub struct RoleConfig {
     /// Path to this role's own Ed25519 secret key (holding ONLY its own role key).
     #[serde(default)]
     pub secret_key_file: Option<PathBuf>,
+    /// A producer's place in the manifest's list (used when `role == Sequencer` in a network of many producers).
+    #[serde(default)]
+    pub producer_index: Option<u32>,
     /// Optional L1 transaction fee-payer keypair file (for Sequencer, Prover, or Watchtower submitting L1 txs).
     #[serde(default)]
     pub payer_key_file: Option<PathBuf>,
@@ -480,6 +500,8 @@ pub struct ClusterNodeSpec {
     pub member_index: Option<u32>,
     #[serde(default)]
     pub prover_id: Option<u32>,
+    #[serde(default)]
+    pub producer_index: Option<u32>,
     #[serde(default)]
     pub gpu: bool,
 }

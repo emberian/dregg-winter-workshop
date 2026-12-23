@@ -202,7 +202,7 @@ pub fn run(ops: Ops) -> Result<(), String> {
             print_json(&json!({
                 "vault": Pubkey::new_from_array(m.vault_address()?).to_string(), "slot": s.slot, "next_batch": s.seq, "state_hex": hex::encode(&s.state),
                 "last_batch_hex": hex::encode(s.last_batch), "frozen": s.frozen, "lamports": s.vault_lamports, "rent": s.rent_exempt_minimum,
-                "operator": s.seated.then(|| Pubkey::new_from_array(s.operator).to_string()), "bonded": s.bonded, "unbonding": s.unbonding, "lease_ends": s.deadline,
+                "operator": Pubkey::new_from_array(s.staker).to_string(), "bonded": s.bonded, "unbonding": s.unbonding, "staked_in_all": s.staked,
                 "last_settled_slot": s.last_settled_slot, "may_be_frozen_after": (s.wind_slots != 0).then(|| s.last_settled_slot.saturating_add(s.lease_slots).saturating_add(s.wind_slots)),
                 "entries": s.deposits_total_count, "entries_taken_in": s.inbox, "entries_waiting": s.pending_deposits.len(), "lamports_waiting": waiting,
                 "escaped": s.escaped, "reclaimed": s.reclaimed,
@@ -355,7 +355,11 @@ fn keys(c: &RoleConfig, m: &NetworkManifest) -> Result<String, String> {
     };
     match c.role {
         RoleKind::Sequencer => {
-            is(m.operator_pubkey()?, "the operator's")?;
+            match (&m.producers, c.producer_index) {
+                (Some(p), Some(i)) => is(*p.keys()?.get(i as usize).ok_or(format!("no producer {i} in this network"))?, &format!("producer {i}'s"))?,
+                (Some(_), None) => return Err("producer_index is missing".into()),
+                (None, _) => is(m.operator_pubkey()?, "the operator's")?,
+            }
             c.payer_key_file.as_ref().ok_or("payer_key_file is missing: a sequencer settles on L1")?;
         }
         RoleKind::Committee => {
@@ -400,8 +404,8 @@ fn on_l1(c: &RoleConfig, m: &NetworkManifest) -> Vec<(Found, String)> {
     }
     if s.frozen {
         out.push((Found::Bad, "the vault is frozen: this network has ended".into()));
-    } else if !s.seated {
-        out.push((Found::Odd, "no operator is seated: batches settle, and nothing is promised".into()));
+    } else if s.bonded == 0 {
+        out.push((Found::Odd, "the operator has no stake: batches settle, and nothing is promised".into()));
     }
     if let Some(p) = &c.payer_key_file {
         match load_solana_keypair(p).map(|k| k.pubkey()).and_then(|k| Ok((k, l1.balance(&k.to_bytes())?))) {

@@ -971,9 +971,9 @@ fn twin_block_equivocation_stays_sealed() {
 fn sixty_four_junk_ciphertexts_cost_one_keyset_paid_by_spoilers() {
     const HONEST: [u32; 4] = [5, 21, 40, 63];
     let (n, t) = (128, 86);
-    let s = quick([0x72; 32], n, RANK);
+    let s = std::sync::Arc::new(quick([0x72; 32], n, RANK));
     let (taken, secrets) = roster(&s);
-    let com = SlotBlindCommittee::from_admitted(&s, t, Mode::Rom48, taken).unwrap();
+    let com = SlotBlindCommittee::from_admitted(s.clone(), t, Mode::Rom48, taken).unwrap();
     assert!(com.seals_twins(42));
     let mut verifier = com.verifier().unwrap();
     assert_eq!(verifier.key_bytes_held(), 32 * n);
@@ -1109,9 +1109,9 @@ fn sixty_four_junk_ciphertexts_cost_one_keyset_paid_by_spoilers() {
 #[test]
 fn empty_slot_consumes_zero_batches_and_carries_zero_bytes() {
     let (n, t) = (16, 11);
-    let s = quick([0x73; 32], n, RANK);
+    let s = std::sync::Arc::new(quick([0x73; 32], n, RANK));
     let (posted, secrets) = registered(&s);
-    let com = SlotBlindCommittee::new(&s, ONE, t, Mode::Rom48, &posted).unwrap();
+    let com = SlotBlindCommittee::new(s.clone(), ONE, t, Mode::Rom48, &posted).unwrap();
     let mut verifier = com.verifier().unwrap();
 
     let empty = com.open(&LANE, &ANCHOR, 0, &[], &[]).unwrap();

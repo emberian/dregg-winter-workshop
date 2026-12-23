@@ -22,8 +22,10 @@ use serde::{Deserialize, Serialize};
 use solana_address::Address as Pubkey;
 
 use crate::config::{
+    load_ed25519_signing_key,
     ClusterManifest, ClusterNodeSpec, GenesisPoolConfig, L1ExecutionKind, MemberManifestEntry, NetworkManifest, ProgramEntry, RoleConfig, RoleKind, write_secret_0600,
 };
+use crate::core::{ProducerEntry, ProducersConfig, vrf_pubkey_hex, vrf_secret};
 use crate::deploy::role_config;
 use crate::l1::{associated_token_address, sealed_key_digest, vault_address};
 
@@ -86,6 +88,13 @@ pub enum Commands {
         /// Begin without a public pool, a shielded account and a faucet. What they hold when a vault is frozen has no holder to take it out.
         #[arg(long)]
         no_pool: bool,
+        /// The members register keys of slot encryption: orders are sealed to a round of the whole committee, with no ticket reserved first. A network
+        /// of many producers has them always.
+        #[arg(long)]
+        slot_orders: bool,
+        /// The stakes of many producers in least bonds, as `50,20,15,10,5`: each makes batches in the slots it wins. Without it the operator makes them all.
+        #[arg(long, value_delimiter = ',')]
+        producers: Vec<u64>,
     },
     /// Run a single composable node role daemon (`sequencer`, `committee`, `prover`, `watchtower`, `light-client`).
     Node {
@@ -279,7 +288,7 @@ pub struct NodeDaemonArgs {
 
 pub fn run_cli(cli: Cli) -> Result<(), String> {
     match cli.command {
-        Commands::Keygen { out_dir, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu, programs, program_id, wind_slots, no_pool, lease_slots, unbond_slots, slot_len, max_seqs, name } => {
+        Commands::Keygen { out_dir, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu, programs, program_id, wind_slots, no_pool, slot_orders, producers, lease_slots, unbond_slots, slot_len, max_seqs, name } => {
             let made = generate_cluster_configs(&KeygenOptions {
                 committee_size,
                 fault_bound,
@@ -293,6 +302,8 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
                 program_id: program_id.map(|k| k.to_bytes()),
                 wind_slots,
                 pool: !no_pool,
+                slot_orders,
+                producers,
                 lease_slots,
                 unbond_slots,
                 slot_len,
@@ -468,6 +479,12 @@ pub struct KeygenOptions {
     pub slot_len: u64,
     /// Whether a committee's network begins with a public pool, a shielded account and a faucet.
     pub pool: bool,
+    /// Whether the members register keys of slot encryption, by which orders are sealed with no ticket reserved. A vault whose batches L1 runs or
+    /// checks takes no sealed order, and a committee where one honest member could open them has none. Many producers need them: nobody could give a
+    /// ticket there.
+    pub slot_orders: bool,
+    /// The stakes of many producers, in least bonds, who then make the batches in the slots they win. Empty: the operator makes them all.
+    pub producers: Vec<u64>,
 }
 
 impl KeygenOptions {
@@ -493,6 +510,8 @@ impl KeygenOptions {
             unbond_slots: UNBOND_SLOTS,
             slot_len: SLOT_LEN,
             pool: true,
+            slot_orders: false,
+            producers: vec![],
         }
     }
 }
@@ -518,7 +537,8 @@ impl Ports {
     pub fn of(&self, role: RoleKind, index: u32) -> u16 {
         self.0
             + match role {
-                RoleKind::Sequencer => 1,
+                RoleKind::Sequencer if index == 0 => 1,
+                RoleKind::Sequencer => 3 + index as u16,
                 RoleKind::LightClient => 2,
                 RoleKind::Watchtower => 3,
                 RoleKind::Committee => 10 + index as u16,
@@ -533,7 +553,10 @@ pub struct GeneratedCluster {
     pub manifest: NetworkManifest,
     pub keys_dir: PathBuf,
     pub network: PathBuf,
+    /// The one sequencer's, or the first producer's, whose key is the operator's.
     pub sequencer: PathBuf,
+    /// Every producer's, where there are many.
+    pub producers: Vec<PathBuf>,
     pub committee: Vec<PathBuf>,
     pub provers: Vec<PathBuf>,
     pub watchtower: PathBuf,
@@ -546,15 +569,16 @@ pub struct GeneratedCluster {
 fn node_name(role: RoleKind, index: u32) -> String {
     match role {
         RoleKind::Committee | RoleKind::Prover => format!("{}-{index}", role.as_str()),
+        RoleKind::Sequencer if index > 0 => format!("producer-{index}"),
         _ => role.as_str().into(),
     }
 }
 
 /// The nodes of a cluster, in the order they are started in.
-fn nodes(committee: u32, provers: u32) -> Vec<(RoleKind, u32)> {
+fn nodes(committee: u32, provers: u32, producers: u32) -> Vec<(RoleKind, u32)> {
     let members = (0..committee).map(|i| (RoleKind::Committee, i));
-    let rest = [(RoleKind::Sequencer, 0), (RoleKind::Watchtower, 0), (RoleKind::LightClient, 0)];
-    members.chain(rest).chain((0..provers).map(|j| (RoleKind::Prover, j))).collect()
+    let rest = [(RoleKind::Watchtower, 0), (RoleKind::LightClient, 0)];
+    members.chain((0..producers.max(1)).map(|i| (RoleKind::Sequencer, i))).chain(rest).chain((0..provers).map(|j| (RoleKind::Prover, j))).collect()
 }
 
 pub(crate) fn fresh_secret() -> Result<[u8; 32], String> {
@@ -593,9 +617,16 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
     if n == 0 || n > MAX_MEMBERS as u32 || f >= n {
         return Err(format!("a committee of {n} with {f} corrupt: it has 1 to {MAX_MEMBERS} members, and not all of them corrupt"));
     }
+    // Where there are many producers nobody has a ticket, and a round is one winner's try.
+    let many = KeygenOptions { ticket_bits: 0, max_rounds: o.max_rounds.max(32), ..o.clone() };
+    let o = if o.producers.is_empty() { o } else { &many };
     let quorum = two_thirds_rule(n, f);
     if quorum > n || quorum.saturating_sub(f) <= f {
         return Err(format!("a committee of {n} cannot bear {f} corrupt members: a quorum of {quorum} has too few honest ones to open an order"));
+    }
+    // Their ports are between the watchtower's and the members'.
+    if o.producers.len() > 7 || o.producers.contains(&0) {
+        return Err("this makes at most seven producers, each with a stake".into());
     }
     let ports = Ports::new(o.base_port, n, o.provers)?;
     fs::create_dir_all(&o.out_dir).map_err(|e| format!("{}: {e}", o.out_dir.display()))?;
@@ -655,7 +686,22 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
     // What every node does with them when it starts.
     Committee::new(roster, &addresses, o.ticket_bits, &registrations).map_err(|e| format!("the committee: {e:?}"))?;
 
+    let secrets: Vec<[u8; 32]> = members.iter().map(|m| m.1).collect();
+    let takes = (o.slot_orders || !o.producers.is_empty()) && n - f >= 2 && o.execution == L1ExecutionKind::CommitteeFastPath;
+    let slot_keys = takes.then(|| crate::slots::keygen(&roster, &secrets, fresh_secret()?, &dir.join("slot-keys"))).transpose()?;
+
     let url = |port: u16| format!("http://127.0.0.1:{port}");
+    let entry = |(i, stake): (u32, &u64)| {
+        let key = if i == 0 { load_ed25519_signing_key(keys_dir.join("operator.key"))? } else { SigningKey::from_bytes(&secret(&format!("producer-{i}.key"))?) };
+        Ok::<_, String>(ProducerEntry {
+            ed25519_pubkey_hex: hex::encode(key.verifying_key().to_bytes()),
+            vrf_pubkey_hex: vrf_pubkey_hex(&vrf_secret(&key)),
+            stake: stake.checked_mul(MIN_BOND).ok_or("a stake that is too large")?,
+            endpoint: url(ports.of(RoleKind::Sequencer, i)),
+        })
+    };
+    let list = (0..).zip(&o.producers).map(entry).collect::<Result<Vec<_>, _>>()?;
+    let producers = (!list.is_empty()).then_some(ProducersConfig { seed_hex: hex::encode(fresh_secret()?), list });
     let pool = GenesisPoolConfig {
         pool_address_hex: hex::encode(POOL),
         notes_address_hex: hex::encode(NOTES),
@@ -682,10 +728,10 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
         finder_tokens_hex: hex::encode(associated_token_address(&finder, &mint)),
         finder_pubkey_hex: hex::encode(finder),
         operator_pubkey_hex: hex::encode(operator),
-        operator_vrf_hex: String::new(),
         lease_slots: o.lease_slots,
         unbond_slots: o.unbond_slots,
         min_bond: MIN_BOND,
+        operator_vrf_hex: producers.as_ref().map(|p| p.list[0].vrf_pubkey_hex.clone()).unwrap_or_default(),
         slot_len: o.slot_len,
         wind_slots: o.wind_slots,
         ticket_bits: o.ticket_bits,
@@ -711,6 +757,8 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
         genesis_pool: None,
         genesis_ledger_hex: String::new(),
         programs: o.programs.clone(),
+        slot_keys,
+        producers,
     };
     let chain = manifest.step_chain()?;
     manifest.chain_digest_hex = hex::encode(chain.digest());
@@ -738,7 +786,7 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
     let me = std::env::var("USER").unwrap_or_else(|_| "solana-squared".into());
     let mut specs = Vec::new();
     let mut configs = BTreeMap::new();
-    for (role, index) in nodes(n, o.provers) {
+    for (role, index) in nodes(n, o.provers, o.producers.len() as u32) {
         let (name, gpu) = (node_name(role, index), o.gpu && role == RoleKind::Prover);
         let bind_addr = format!("127.0.0.1:{}", ports.of(role, index));
         let path = dir.join(format!("{name}.toml"));
@@ -753,6 +801,7 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
             remote_dir: format!("/home/{me}/solana-squared/{name}"),
             member_index: (role == RoleKind::Committee).then_some(index),
             prover_id: (role == RoleKind::Prover).then_some(index),
+            producer_index: (role == RoleKind::Sequencer).then_some(index),
             gpu,
         });
         configs.insert((role, index), path);
@@ -774,6 +823,7 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
         keys_dir,
         network,
         sequencer: of(RoleKind::Sequencer, 0),
+        producers: (0..o.producers.len() as u32).map(|i| of(RoleKind::Sequencer, i)).collect(),
         committee: (0..n).map(|i| of(RoleKind::Committee, i)).collect(),
         provers: (0..o.provers).map(|j| of(RoleKind::Prover, j)).collect(),
         watchtower: of(RoleKind::Watchtower, 0),
@@ -806,6 +856,14 @@ pub fn bootstrap_l1(manifest: &NetworkManifest, program: &[u8], keys_dir: &Path)
             break;
         }
         l1.airdrop(&key(&name)?.pubkey().to_bytes(), NODE_PURSE)?;
+    }
+    if let Some(p) = &manifest.producers {
+        let keys = (1..p.list.len()).map(|i| key(&format!("producer-{i}.key"))).collect::<Result<Vec<_>, _>>()?;
+        keys.iter().try_for_each(|k| l1.airdrop(&k.pubkey().to_bytes(), NODE_PURSE))?;
+        l1.stake_producers(manifest, keys)?;
+        // Nobody is waited for here: slot 0 begins.
+        let v = l1.observe_vault()?;
+        l1.warp_slots(v.genesis.saturating_sub(v.slot))?;
     }
     if let Some(p) = &manifest.genesis_pool {
         for (to, lamports) in [(&p.faucet_pubkey_hex, p.faucet_lamports), (&p.pool_address_hex, p.pool_lamports)] {
@@ -1178,7 +1236,7 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
         ));
     }
     let provers = (0..).take_while(|j| dir.join(format!("prover-{j}.toml")).exists()).count() as u32;
-    for (role, index) in nodes(manifest.members.len() as u32, provers) {
+    for (role, index) in nodes(manifest.members.len() as u32, provers, manifest.producers.as_ref().map_or(1, |p| p.list.len() as u32)) {
         let name = node_name(role, index);
         let path = dir.join(format!("{name}.toml"));
         let config = RoleConfig::load(&path)?;

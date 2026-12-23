@@ -52,7 +52,7 @@ impl Fix {
     fn signed(&self, lane: Lane, ticket: u32, payer: &Ed, ciphertext: Vec<u8>) -> SealedOrder {
         let fee = vec![ticket as u8; 40];
         let fee_signature = payer.sign(&fee).to_bytes();
-        let mut o = SealedOrder { ticket, payer: addr(payer), ciphertext, bits: 5_000, tip: 0, fee, fee_signature, signature: [0; 64] };
+        let mut o = SealedOrder { ticket, payer: addr(payer), ciphertext, bits: 5_000, tip: 0, fee, fee_signature, void: None, signature: [0; 64] };
         o.signature = payer.sign(&o.digest(&lane)).to_bytes();
         o
     }
@@ -63,7 +63,7 @@ impl Fix {
     }
 
     fn batch(&self, lane: Lane, orders: Vec<SealedOrder>) -> (BlindBatch, Availability) {
-        BlindBatch::new(lane, [3; 50], orders, Vec::new(), [4; 50]).unwrap()
+        BlindBatch::new(lane, [3; 50], 0, orders, Vec::new(), [4; 50]).unwrap()
     }
 
     /// The members `who` prevote `b` in `round`, and the certificate if they are a quorum.
@@ -99,7 +99,7 @@ fn a_locked_batch_opens_and_nothing_else_does() {
     orders.push(f.signed(lane, 3, &users[3], bent));
     let left_out = f.order(lane, 4, &users[4], &payload(4).to_bytes());
     let (b, a) = f.batch(lane, orders);
-    b.check(&f.com, &[3; 50], &holders, &a).unwrap();
+    b.check(&f.com, &[3; 50], 0, &holders, &a).unwrap();
     assert!(BlindBatch::sample_ok(&b.root(), &b.zoda, &a));
 
     let polka = f.prevote(&[0, 1, 3], 0, &b, None).unwrap();
@@ -141,10 +141,10 @@ fn a_failed_rounds_shares_do_not_add_up() {
     assert_eq!(f.prevote(&[0, 3], 0, &b0, None).unwrap_err(), BlindError::Certificate("no quorum"));
     // The ciphertext of round 0 is not one of round 1.
     let (stale, a) = f.batch(l1, vec![first.clone()]);
-    assert_eq!(stale.check(&f.com, &[3; 50], &[addr(&u)], &a), Err(BlindError::Order(0, "sealed to another ticket or round")));
+    assert_eq!(stale.check(&f.com, &[3; 50], 0, &[addr(&u)], &a), Err(BlindError::Order(0, "sealed to another ticket or round")));
     let again = f.order(l1, 0, &u, &payload(1).to_bytes());
     let (b1, a) = f.batch(l1, vec![again]);
-    b1.check(&f.com, &[3; 50], &[addr(&u)], &a).unwrap();
+    b1.check(&f.com, &[3; 50], 0, &[addr(&u)], &a).unwrap();
     let leaked = f.members[3].leak(&l0, &[0]).unwrap();
     let polka = f.prevote(&[0, 1, 2], 1, &b1, None).unwrap();
     let lock = f.precommit(&[0, 1, 2], &polka).unwrap();
@@ -189,7 +189,7 @@ fn orders_and_batches_refused() {
     let holders = [addr(&u), addr(&thief)];
     let of = |orders: Vec<SealedOrder>| {
         let (b, a) = f.batch(lane, orders);
-        b.check(&f.com, &[3; 50], &holders, &a)
+        b.check(&f.com, &[3; 50], 0, &holders, &a)
     };
     assert_eq!(of(vec![o.clone()]), Ok(()));
     let no = |why| Err(BlindError::Order(0, why));
@@ -203,15 +203,15 @@ fn orders_and_batches_refused() {
     assert_eq!(of(vec![SealedOrder { fee: vec![9; 40], ..o.clone() }]), no("the payer's signature"));
     assert_eq!(of(vec![o.clone(), o.clone()]), Err(BlindError::Batch("the orders' tickets")));
     let (b, a) = f.batch(lane, vec![o.clone()]);
-    assert_eq!(b.check(&f.com, &[5; 50], &holders, &a), Err(BlindError::Batch("of another instance, epoch or history")));
+    assert_eq!(b.check(&f.com, &[5; 50], 0, &holders, &a), Err(BlindError::Batch("of another instance, epoch or history")));
     // The header is of other ciphertexts than the orders'.
     let (mut lie, _) = f.batch(lane, vec![]);
     lie.orders = b.orders.clone();
-    assert_eq!(lie.check(&f.com, &[3; 50], &holders, &a), Err(BlindError::Batch("the ciphertexts are not the header's")));
+    assert_eq!(lie.check(&f.com, &[3; 50], 0, &holders, &a), Err(BlindError::Batch("the ciphertexts are not the header's")));
     let ask = |k: &Ed, seq| Reservation { payer: addr(k), signature: k.sign(&Reservation::message(&INSTANCE, seq, &addr(k))).to_bytes() };
     for (seq, ok) in [(8, true), (9, false)] {
-        let (b, a) = BlindBatch::new(lane, [3; 50], vec![], vec![ask(&u, seq)], [4; 50]).unwrap();
-        assert_eq!(b.check(&f.com, &[3; 50], &holders, &a).is_ok(), ok);
+        let (b, a) = BlindBatch::new(lane, [3; 50], 0, vec![], vec![ask(&u, seq)], [4; 50]).unwrap();
+        assert_eq!(b.check(&f.com, &[3; 50], 0, &holders, &a).is_ok(), ok);
     }
     // A server's own key in place of a member's.
     let mut keys = f.keys(lane)(0).unwrap();
@@ -326,4 +326,69 @@ fn foreign_epoch_or_instance_cannot_draw_vote_or_poison_stand() {
     let polka0 = f0.prevote(&[0, 1, 2], 0, &b0, None).unwrap();
     let lock0 = f0.precommit(&[0, 1, 2], &polka0).unwrap();
     assert!(f0.members[0].release(&f0.com, &lock0, &b0).is_ok());
+}
+
+/// Orders under slot encryption in a batch, by payers who asked for no ticket: one that opens, one whose ciphertext was spoiled, and one made
+/// from the members' roots and columns alone. The lock's keys open them all alike for whoever checks the key part.
+#[test]
+fn slot_orders_open_or_are_void_in_a_locked_batch() {
+    use super::super::economics::Prices;
+    use super::super::slot_encrypt::blind::{SlotBlindCommittee, SlotOpening, seal_by_columns};
+    use super::super::slot_encrypt::{Mode, tests::{quick, roster}};
+    let mut f = fix(0);
+    let (setup, prices) = (Arc::new(quick([0x74; 32], 4, 5)), Prices { byte: 40, bit: 0, margin: 0 });
+    let (taken, secrets) = roster(&setup);
+    let slots = SlotBlindCommittee::from_admitted(setup.clone(), 3, Mode::Rom48, taken).unwrap();
+    let (lane, prev, users) = (f.com.lane(7, 0), [3; 50], [key(10), key(11), key(12)]);
+    let order = |ciphertext: Vec<u8>, u: &Ed| {
+        let mut o = f.signed(lane, slot_ticket(&lane, &prev, &addr(u)), u, ciphertext);
+        o.void = Some((vec![7; 40], u.sign(&[7; 40]).to_bytes()));
+        o.signature = u.sign(&o.digest(&lane)).to_bytes();
+        o
+    };
+    let sealed = |u: &Ed| slots.seal(&lane, &prev, 0, slot_ticket(&lane, &prev, &addr(u)), &addr(u), &prices, b"sealed").unwrap().ciphertext;
+    let good = order(sealed(&users[0]), &users[0]);
+    assert!(good.ciphertext.len() <= 2_600, "{} bytes", good.ciphertext.len());
+    let mut spoiled = sealed(&users[1]);
+    spoiled[100] ^= 1;
+    let spoiled = order(spoiled, &users[1]);
+    let columns = slots.columns(&lane, &prev, 0).unwrap();
+    let light = |c: &[_]| seal_by_columns(&setup, &slots.roots(), 1, (3, Mode::Rom48), &lane, &prev, 0, c, slot_ticket(&lane, &prev, &addr(&users[2])), &addr(&users[2]), b"by columns");
+    assert!(light(&columns[..3]).is_err(), "a member's column is missing");
+    let light = order(light(&columns).unwrap(), &users[2]);
+    let another = order(sealed(&users[0]), &users[2]);
+
+    f.com.slots = Some(slots.rules());
+    let (b, a) = f.batch(lane, vec![good.clone(), spoiled.clone(), light]);
+    assert_eq!(b.check(&f.com, &prev, 0, &[], &a), Ok(()));
+    assert_eq!((b.tickets(), b.next_pair()), (vec![], 1));
+    let refused = |o: SealedOrder| {
+        let (b, a) = f.batch(lane, vec![o]);
+        b.check(&f.com, &prev, 0, &[], &a)
+    };
+    let no = |why| Err(BlindError::Order(0, why));
+    assert_eq!(refused(SealedOrder { ticket: good.ticket ^ 1, ..good.clone() }), no("another ticket than the payer's"));
+    assert_eq!(refused(SealedOrder { void: Some((vec![8; 40], users[0].sign(&[8; 40]).to_bytes())), ..good.clone() }), no("the payer's signature"));
+    assert_eq!(refused(SealedOrder { void: None, ..good.clone() }), no("no fee for a void"));
+    let (late, a) = BlindBatch::new(lane, prev, 1, vec![good.clone()], vec![], [4; 50]).unwrap();
+    assert_eq!(late.check(&f.com, &prev, 0, &[], &a), Err(BlindError::Batch("of another instance, epoch or history")));
+    assert_eq!(late.check(&f.com, &prev, 1, &[], &a), no("the committee has no pair of keys for it"));
+
+    let id = super::super::slot_encrypt::blind::batch_id(&lane, &prev);
+    let keys: Vec<_> = secrets.into_iter().map(|s| s.release(&id)).collect();
+    assert!(keys.iter().all(|k| slots.release_ok(&lane, &prev, 0, k) && !slots.release_ok(&f.com.lane(7, 1), &prev, 0, k)));
+    let orders: Vec<&SealedOrder> = b.slotted().collect();
+    let want: BTreeMap<u32, SlotOpening> = orders
+        .iter()
+        .map(|o| (o.ticket, if o.payer == spoiled.payer { SlotOpening::Void } else if o.payer == good.payer { SlotOpening::Order(b"sealed".to_vec()) } else { SlotOpening::Order(b"by columns".to_vec()) }))
+        .collect();
+    for some in [&keys[..3], &keys[1..]] {
+        let part = slots.key_part(&lane, &prev, 0, &orders, some).unwrap();
+        assert_eq!(part.keys.as_ref().map(Vec::len), Some(3));
+        assert_eq!(slots.read(&lane, &prev, 0, &orders, &part).unwrap(), want.values().cloned().collect::<Vec<_>>());
+    }
+    assert!(slots.key_part(&lane, &prev, 0, &orders, &keys[..2]).is_err());
+    // A ciphertext sealed for another payer opens, and holds no order of this one. No key set is needed for that.
+    let part = slots.key_part(&lane, &prev, 0, &[&another], &keys).unwrap();
+    assert_eq!((slots.read(&lane, &prev, 0, &[&another], &part).unwrap(), part.keys), (vec![SlotOpening::Another], None));
 }

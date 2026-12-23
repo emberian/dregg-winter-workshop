@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The roles that hold no promise of their own: the prover, the watchtower and the light client.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use dsig_solana_wire::bridge_vault::abandoned;
 use dsig_solana_wire::samasika::Preconf;
@@ -12,7 +12,7 @@ use panzk_zkvm::solana_squared::step::settle::header_of;
 use panzk_zkvm::solana_squared::step::narrow;
 
 use super::{
-    BroadcastTarget, Common, Effects, L1Action, L1VaultSnapshot, NodeEffect, PeerId, ProverJob, ProverOutput, ReplayState, Strip, Value, Wal, WalRecord,
+    Block, signed_block, unhex, BroadcastTarget, Common, Effects, L1Action, L1VaultSnapshot, NodeEffect, PeerId, ProverJob, ProverOutput, ReplayState, Strip, Value, Wal, WalRecord,
     WireMsg, alert, decode_hex_exact, json, keep, send, strip_message, to_all, why,
 };
 use crate::book::flows_of;
@@ -32,6 +32,10 @@ pub(super) struct Worker {
     /// The last result, for a sequencer that did not get it.
     done: Option<(u64, WireMsg)>,
     asked_ms: Option<u64>,
+    /// How often it asked: where there are many producers, it asks one after another.
+    asked: u64,
+    /// Whose job it is on.
+    of: PeerId,
     strips: BTreeMap<u64, Strip>,
     /// The batch it settles itself, and when it last tried.
     rescue: Option<(u64, u64)>,
@@ -47,7 +51,7 @@ fn job_id(j: &ProverJob) -> u64 {
 
 impl Worker {
     pub(super) fn new(id: u32) -> Self {
-        Worker { id, busy: None, done: None, asked_ms: None, strips: BTreeMap::new(), rescue: None, proved: None }
+        Worker { id, busy: None, done: None, asked_ms: None, asked: 0, of: PeerId::Sequencer, strips: BTreeMap::new(), rescue: None, proved: None }
     }
 
     pub(super) fn status(&self) -> Value {
@@ -62,7 +66,8 @@ impl Worker {
         }
         if self.busy.is_none() && self.asked_ms.is_none_or(|t| c.now_ms.saturating_sub(t) >= c.poll_ms) {
             self.asked_ms = Some(c.now_ms);
-            out.push(send(PeerId::Sequencer, WireMsg::PollProverJob { prover_id: self.id }));
+            self.asked += 1;
+            out.push(send(c.maker(self.asked), WireMsg::PollProverJob { prover_id: self.id }));
         }
         Ok(out)
     }
@@ -143,14 +148,14 @@ impl Worker {
         let msg = WireMsg::SubmitProverOutput { output: o };
         self.done = Some((id, msg.clone()));
         self.asked_ms = None;
-        Ok(vec![send(PeerId::Sequencer, msg)])
+        Ok(vec![send(self.of, msg)])
     }
 
     pub(super) fn on_msg(&mut self, c: &mut Common, from: PeerId, msg: WireMsg) -> Result<Effects, String> {
         match msg {
             WireMsg::ProverJobAssigned { job: None } => Ok(vec![]),
             WireMsg::ProverJobAssigned { job: Some(job) } => {
-                if from != PeerId::Sequencer {
+                if !matches!(from, PeerId::Sequencer | PeerId::Producer(_)) {
                     return Err("jobs are the sequencer's to give".into());
                 }
                 let id = job_id(&job) & !OWN_JOB;
@@ -160,7 +165,7 @@ impl Worker {
                 if self.busy.is_some() {
                     return Ok(vec![]);
                 }
-                self.busy = Some((id, c.now_ms));
+                (self.busy, self.of) = (Some((id, c.now_ms)), from);
                 Ok(vec![NodeEffect::RunProverJob(job)])
             }
             WireMsg::PublishDaStrip { .. } | WireMsg::DaSampleReply { data_hex: Some(_), .. } => {
@@ -193,6 +198,8 @@ pub(super) struct Tower {
     /// The slot in which it last showed L1 the operator's promises.
     shown: Option<u64>,
     wound: Option<u64>,
+    /// The producers it has shown L1 for two blocks, with the slot.
+    fined: BTreeSet<([u8; 32], u64)>,
 }
 
 impl Tower {
@@ -225,8 +232,7 @@ impl Tower {
     }
 
     fn promise(&mut self, c: &mut Common, wal: &mut Wal, p: Preconf, sig: [u8; 64]) -> Result<Effects, String> {
-        let operator = c.operator()?;
-        if p.instance != c.env.instance || !signed_by(&operator, &p.to_bytes(), &sig) {
+        if p.instance != c.env.instance || !c.makers()?.iter().any(|k| signed_by(k, &p.to_bytes(), &sig)) {
             return Err("not a promise of this operator".into());
         }
         if p.seq >= c.manifest.max_seqs_per_epoch {
@@ -279,12 +285,32 @@ impl Tower {
         Ok(out)
     }
 
+    /// Two blocks for one slot with one producer's signature take its stake.
+    fn two_blocks(&mut self, c: &Common, blocks: &[String]) -> Result<Effects, String> {
+        let read = |b: &String| Block::from_bytes(&unhex("a block", b)?).ok_or("not a block".to_string());
+        let [a, b]: [Block; 2] = blocks.iter().map(read).collect::<Result<Vec<_>, _>>()?.try_into().map_err(|_| "not two blocks")?;
+        let chain = c.chain.as_ref().ok_or("this network has one sequencer")?;
+        let said = [&a, &b].map(|b| (signed_block(&c.env.instance, &b.header), b.signature));
+        let by = a.producer;
+        if a.producer != b.producer || !chain.is_producer(&by) || said[0].0.slot != said[1].0.slot || said[0].0 == said[1].0 {
+            return Err("no fault of a producer".into());
+        }
+        if !said.iter().all(|(s, sig)| signed_by(&by, &s.to_bytes(), sig)) {
+            return Err("not the producer's signatures".into());
+        }
+        if !self.fined.insert((by, said[0].0.slot)) {
+            return Ok(vec![]);
+        }
+        let detail = format!("producer {} signed two blocks for slot {}", hex::encode(by), said[0].0.slot);
+        Ok(vec![NodeEffect::SubmitL1(L1Action::Slash { staker: by, evidence: Evidence::TwoBlocks(said) }), alert("two_blocks", detail)])
+    }
+
     fn strip(&self, c: &Common, msg: &WireMsg) -> Result<Effects, String> {
         let s = Strip::read(msg)?;
-        let (operator, signature, seq) = (c.operator()?, s.operator_sig, s.header.seq);
+        let (makers, signature, seq) = (c.makers()?, s.operator_sig, s.header.seq);
         let opens = |s: &Strip| (strip_message(&s.header, &s.data, &s.availability).to_vec(), s.availability.binds(&s.header, &s.data));
         let fault = Fault::ZodaStrip { strip: s, signature };
-        if judge(&operator, &c.env.instance, |_| None, opens, &fault) {
+        if makers.iter().any(|k| judge(k, &c.env.instance, |_| None, opens, &fault)) {
             return Ok(vec![alert("zoda_strip", format!("the operator signed data of batch {seq} that does not open under its header"))]);
         }
         Ok(vec![])
@@ -297,6 +323,7 @@ impl Tower {
                 self.promise(c, wal, p, decode_hex_exact("signature_hex", signature_hex)?)
             }
             WireMsg::PublishDaStrip { .. } => self.strip(c, &msg),
+            WireMsg::TwoBlocks { blocks_hex } => self.two_blocks(c, blocks_hex),
             _ => Err("not a message for a watchtower".into()),
         }
     }
@@ -321,7 +348,7 @@ impl Follower {
         let ask = |seq| WireMsg::SampleDa { seq, include_full_data: true };
         if !c.views.contains_key(&settled) {
             self.asked_ms = c.now_ms;
-            return vec![send(PeerId::Sequencer, ask(settled)), to_all(BroadcastTarget::AllCommittee, ask(settled))];
+            return vec![send(c.maker(c.now_ms / c.retry_ms()), ask(settled)), to_all(BroadcastTarget::AllCommittee, ask(settled))];
         }
         let (at, lowest) = self.pass.unwrap_or((settled, None));
         let lacks = |seq: &u64| c.shelf.as_ref().is_some_and(|s| !s.has(*seq));

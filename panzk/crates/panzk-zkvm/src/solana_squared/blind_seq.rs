@@ -21,6 +21,12 @@
 //! sealed to a round that failed, stays sealed (Lean `excluded_order_stays_sealed`, `no_cross_round_share_leak`), and a seed
 //! seen for anything else convicts the member that gave it ([`Committee::convicts_opening`]).
 //!
+//! **Orders without a reservation.** An order may be sealed by [`slot_encrypt`](super::slot_encrypt) instead: 2.6 kB to the
+//! whole committee, for a round over the batch before, with no ticket asked for first. Its ticket is a function of the round and its payer
+//! ([`slot_ticket`]), so a payer has one a round and chooses no place. A batch with such orders uses the members' next pair of
+//! keys ([`BlindBatch::pair`]). The payer signs two fees for one nonce, and the batch takes one of them: the order's own where the order
+//! opens, and that with the price of the batch's key set where nothing does ([`SealedOrder::void`]).
+//!
 //! **The opening.** Whoever has `t` members' releases opens an order to the same bytes or to the same nothing
 //! ([`Committee::open`], Lean `opening_is_everyones`): the opener makes the ciphertext again and compares.
 
@@ -124,6 +130,17 @@ pub struct Committee {
     pub bits: u8,
     schedules: Vec<Commitment>,
     votes: Vec<(VerifyKey, Arc<KeyData>)>,
+    /// What a batch may have of orders under slot encryption. `None`: none.
+    pub slots: Option<SlotRules>,
+}
+
+/// The committee's keys of slot encryption, as far as a batch is checked by them before it is opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlotRules {
+    /// Bytes of a ciphertext beside its plaintext.
+    pub overhead: usize,
+    /// The pairs each member registered for the epoch: so many batches may have such orders.
+    pub pairs: u32,
 }
 
 impl Committee {
@@ -160,7 +177,7 @@ impl Committee {
         if votes.iter().map(|v| &v.1.pk.bytes[..]).collect::<BTreeSet<_>>().len() != n {
             return no("a vote key named twice");
         }
-        Ok(Committee { roster, threshold, bits, schedules: registrations.iter().map(|r| r.schedule).collect(), votes })
+        Ok(Committee { roster, threshold, bits, schedules: registrations.iter().map(|r| r.schedule).collect(), votes, slots: None })
     }
 
     pub fn lane(&self, seq: u64, round: u8) -> Lane {
@@ -263,11 +280,11 @@ impl Committee {
         self.certified(c)
     }
 
-    /// Open a locked batch's orders from its members' releases: each order's transaction, or `None` where it holds none.
+    /// Open a locked batch's orders by ticket from its members' releases: each order's transaction, or `None` where it holds none.
     /// `keys` are the members' keys for the batch's round. Every caller with `t` valid releases gets the same.
     pub fn open(&self, batch: &BlindBatch, keys: &dyn Fn(u32) -> Result<Vec<PublishedTicketKey>, BlindError>, releases: &[TicketRelease]) -> Result<Vec<Option<Payload>>, BlindError> {
         let valid: Vec<&TicketRelease> = releases.iter().filter(|r| self.release_ok(batch, r)).collect();
-        if valid.iter().map(|r| r.member).collect::<BTreeSet<_>>().len() < self.threshold && !batch.orders.is_empty() {
+        if valid.iter().map(|r| r.member).collect::<BTreeSet<_>>().len() < self.threshold && batch.ticketed().next().is_some() {
             return Err(BlindError::Short);
         }
         let one = |o: &SealedOrder| {
@@ -281,7 +298,7 @@ impl Committee {
                 Err(_) => Ok(None),
             }
         };
-        batch.orders.iter().map(one).collect()
+        batch.ticketed().map(one).collect()
     }
 }
 
@@ -326,8 +343,22 @@ pub struct SealedOrder {
     /// The message that pays for the order, and its signature.
     pub fee: Vec<u8>,
     pub fee_signature: [u8; 64],
+    /// Of an order under slot encryption: what it pays in place of `fee` when it does not open, and the signature. Both are for the
+    /// payer's one nonce, so the ledger takes one.
+    pub void: Option<(Vec<u8>, [u8; 64])>,
     /// The payer's signature of [`Self::digest`].
     pub signature: [u8; 64],
+}
+
+/// The tickets of orders under slot encryption begin here: they come after those that were reserved.
+pub const SLOT_TICKETS: u32 = 1 << 31;
+/// Orders under slot encryption in a batch, at most.
+pub const MOST_SLOT_ORDERS: usize = 1_024;
+
+/// The ticket of `payer`'s order under slot encryption in `lane`, over the batch before with root `prev`.
+pub fn slot_ticket(lane: &Lane, prev: &Digest, payer: &Address) -> u32 {
+    let d = digest50(b"solana-squared.slot-ticket/v1", &[&lane.bytes(), prev, payer]);
+    SLOT_TICKETS | u32::from_le_bytes(*d.first_chunk().expect("4 bytes"))
 }
 
 impl SealedOrder {
@@ -336,17 +367,44 @@ impl SealedOrder {
         u64::from_le_bytes(*digest50(b"solana-squared.sealed/v1", &[ciphertext]).first_chunk().expect("8 bytes"))
     }
 
+    /// Whether it is under slot encryption.
+    pub fn slotted(&self) -> bool {
+        self.ticket >= SLOT_TICKETS
+    }
+
     /// What the payer signs, and all of the order that a batch's root has.
     pub fn digest(&self, lane: &Lane) -> Digest {
         let sealed = digest50(b"solana-squared.sealed/v1", &[&self.ciphertext]);
         let fee = digest50(b"solana-squared.tx/v1", &[&self.fee]);
-        digest50(
-            b"solana-squared.order/v1",
-            &[&lane.bytes(), &self.ticket.to_le_bytes(), &self.payer, &sealed, &self.bits.to_le_bytes(), &self.tip.to_le_bytes(), &fee],
-        )
+        let (lane, ticket, bits, tip) = (lane.bytes(), self.ticket.to_le_bytes(), self.bits.to_le_bytes(), self.tip.to_le_bytes());
+        let parts: [&[u8]; 7] = [&lane, &ticket, &self.payer, &sealed, &bits, &tip, &fee];
+        match &self.void {
+            None => digest50(b"solana-squared.order/v1", &parts),
+            Some((void, _)) => digest50(b"solana-squared.slot-order/v1", &[&parts[..], &[&digest50(b"solana-squared.tx/v1", &[void])]].concat()),
+        }
+    }
+
+    /// What anyone checks of an order under slot encryption in `lane` over the batch `prev`. Whether its ciphertext holds anything only the
+    /// members' keys say.
+    fn check_slot(&self, lane: &Lane, prev: &Digest, rules: &SlotRules) -> Result<(), &'static str> {
+        if self.ticket != slot_ticket(lane, prev, &self.payer) {
+            return Err("another ticket than the payer's");
+        }
+        if self.ciphertext.len() < rules.overhead {
+            return Err("a ciphertext cut short");
+        }
+        let (void, by) = self.void.as_ref().ok_or("no fee for a void")?;
+        let signed = |m: &[u8], s: &[u8; 64]| signed_by(&self.payer, m, s);
+        if !signed(&self.fee, &self.fee_signature) || !signed(void, by) || !signed(&self.digest(lane), &self.signature) {
+            return Err("the payer's signature");
+        }
+        Ok(())
     }
 
     fn check(&self, lane: &Lane, bits: u8, holder: Option<&Address>) -> Result<(), &'static str> {
+        if self.void.is_some() {
+            return Err("a fee for a void, which this order cannot be");
+        }
         if holder != Some(&self.payer) {
             return Err("the ticket is another's");
         }
@@ -393,6 +451,8 @@ pub struct BlindBatch {
     pub prev: Digest,
     /// By ascending ticket.
     pub orders: Vec<SealedOrder>,
+    /// Which of the members' pairs its orders under slot encryption are sealed to: as many as batches before it had such orders.
+    pub pair: u32,
     /// Who holds tickets 0, 1, … of the next sequence number.
     pub next: Vec<Reservation>,
     /// A digest of what the batch does in public: deposits, legs, exits.
@@ -403,9 +463,9 @@ pub struct BlindBatch {
 
 impl BlindBatch {
     /// A batch over the orders that a proposer has, and the opening of its ciphertext matrix.
-    pub fn new(lane: Lane, prev: Digest, mut orders: Vec<SealedOrder>, next: Vec<Reservation>, public: Digest) -> Result<(Self, Availability), BlindError> {
+    pub fn new(lane: Lane, prev: Digest, pair: u32, mut orders: Vec<SealedOrder>, next: Vec<Reservation>, public: Digest) -> Result<(Self, Availability), BlindError> {
         orders.sort_by_key(|o| o.ticket);
-        let mut b = BlindBatch { lane, prev, orders, next, public, zoda: [0; 144] };
+        let mut b = BlindBatch { lane, prev, orders, pair, next, public, zoda: [0; 144] };
         let bytes = b.matrix();
         let no = |_| BlindError::Batch("the ciphertexts' commitment");
         let (zoda, state) = publish(&bytes).map_err(no)?;
@@ -419,14 +479,30 @@ impl BlindBatch {
         self.orders.iter().flat_map(|o| [&o.ticket.to_le_bytes()[..], &(o.ciphertext.len() as u32).to_le_bytes(), &o.ciphertext].concat()).collect()
     }
 
+    /// The orders that were sealed to a reserved ticket.
+    pub fn ticketed(&self) -> impl Iterator<Item = &SealedOrder> {
+        self.orders.iter().filter(|o| !o.slotted())
+    }
+
+    /// The orders under slot encryption.
+    pub fn slotted(&self) -> impl Iterator<Item = &SealedOrder> {
+        self.orders.iter().filter(|o| o.slotted())
+    }
+
+    /// The reserved tickets that have an order: those that the members release a seed each for.
     pub fn tickets(&self) -> Vec<u32> {
-        self.orders.iter().map(|o| o.ticket).collect()
+        self.ticketed().map(|o| o.ticket).collect()
+    }
+
+    /// The pair of the batch after this one.
+    pub fn next_pair(&self) -> u32 {
+        self.pair + u32::from(self.slotted().next().is_some())
     }
 
     pub fn root(&self) -> Digest {
         let orders: Vec<u8> = self.orders.iter().flat_map(|o| o.digest(&self.lane)).collect();
         let next: Vec<u8> = self.next.iter().flat_map(|r| r.payer).collect();
-        digest50(b"solana-squared.blind-batch/v1", &[&self.lane.bytes(), &self.prev, &orders, &next, &self.public, &self.zoda])
+        digest50(b"solana-squared.blind-batch/v2", &[&self.lane.bytes(), &self.prev, &self.pair.to_le_bytes(), &orders, &next, &self.public, &self.zoda])
     }
 
     /// What a light client samples: that the ciphertexts of the batch with this root are there.
@@ -434,18 +510,26 @@ impl BlindBatch {
         a.sample_ok_under(root, zoda)
     }
 
-    /// What anyone can check of a batch before it is opened. `holders` are the payers of the batch before's
-    /// [`Self::next`].
-    pub fn check(&self, com: &Committee, prev: &Digest, holders: &[Address], a: &Availability) -> Result<(), BlindError> {
+    /// What anyone can check of a batch before it is opened. `prev`, `pair` and `holders` are the batch before's [`Self::root`],
+    /// [`Self::next_pair`] and the payers of its [`Self::next`].
+    pub fn check(&self, com: &Committee, prev: &Digest, pair: u32, holders: &[Address], a: &Availability) -> Result<(), BlindError> {
         let no = |why| Err(BlindError::Batch(why));
-        if self.lane != com.lane(self.lane.seq, self.lane.round) || self.prev != *prev {
+        if self.lane != com.lane(self.lane.seq, self.lane.round) || self.prev != *prev || self.pair != pair {
             return no("of another instance, epoch or history");
         }
         if !self.orders.is_sorted_by(|a, b| a.ticket < b.ticket) {
             return no("the orders' tickets");
         }
+        if self.slotted().count() > MOST_SLOT_ORDERS {
+            return no("more orders under slot encryption than a batch takes");
+        }
         for (i, o) in self.orders.iter().enumerate() {
-            o.check(&self.lane, com.bits, holders.get(o.ticket as usize)).map_err(|why| BlindError::Order(i, why))?;
+            let checked = match com.slots.filter(|s| self.pair < s.pairs) {
+                _ if !o.slotted() => o.check(&self.lane, com.bits, holders.get(o.ticket as usize)),
+                Some(s) => o.check_slot(&self.lane, prev, &s),
+                None => Err("the committee has no pair of keys for it"),
+            };
+            checked.map_err(|why| BlindError::Order(i, why))?;
         }
         let ask = |r: &Reservation| signed_by(&r.payer, &Reservation::message(&self.lane.instance, self.lane.seq + 1, &r.payer), &r.signature);
         if self.next.len() > 1 << com.bits || !self.next.iter().all(ask) {

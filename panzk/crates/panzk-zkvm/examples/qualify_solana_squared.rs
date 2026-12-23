@@ -154,7 +154,7 @@ fn order(s: &Seats, lane: &Lane, ticket: u32, plain: &[u8]) -> (Duration, Sealed
     let keys: Vec<_> = s.members.iter().map(|m| m.publish(lane, ticket).unwrap()).collect();
     let (t, ciphertext) = least(3, || seal(&s.com.access(lane, ticket, &keys).unwrap(), lane, &payer, plain).unwrap());
     let fee = vec![1; 300];
-    let mut o = SealedOrder { ticket, payer, ciphertext, bits: 0, tip: 0, fee_signature: user.sign(&fee).to_bytes(), fee, signature: [0; 64] };
+    let mut o = SealedOrder { ticket, payer, ciphertext, bits: 0, tip: 0, fee_signature: user.sign(&fee).to_bytes(), fee, void: None, signature: [0; 64] };
     o.signature = user.sign(&o.digest(lane)).to_bytes();
     (t, o)
 }
@@ -184,9 +184,9 @@ fn blind() {
         row(format!("n={n}: its ciphertext, bytes"), made[0].1.ciphertext.len());
         let holders = vec![made[0].1.payer; 32];
         let orders: Vec<_> = made.into_iter().map(|m| m.1).collect();
-        let (t, (b, a)) = least(3, || BlindBatch::new(lane, [0; 50], orders.clone(), Vec::new(), [0; 50]).unwrap());
+        let (t, (b, a)) = least(3, || BlindBatch::new(lane, [0; 50], 0, orders.clone(), Vec::new(), [0; 50]).unwrap());
         row(format!("n={n}: a batch of 32 orders put under its header"), t);
-        let (check, _) = least(3, || b.check(&s.com, &[0; 50], &holders, &a).unwrap());
+        let (check, _) = least(3, || b.check(&s.com, &[0; 50], 0, &holders, &a).unwrap());
         row(format!("n={n}: and checked by a member"), check);
         let (sign, gather, polka) = vote(&mut s, &b, &mut |m, c| m.prevote(c, lane, &b, None), Phase::Prevote);
         row(format!("n={n}: a vote signed"), sign);

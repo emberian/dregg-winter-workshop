@@ -196,6 +196,22 @@ impl<'a> BlockCtx<'a> {
         raw
     }
 
+    pub fn seal(&self, plaintext: &[u8], tape: &[u8]) -> Result<Vec<u8>, Error> {
+        let mut ct = self.build_header(tape);
+        let aead = ChaCha20Poly1305::new((&tape[..32]).into());
+        let body = aead
+            .encrypt(
+                &Nonce::default(),
+                Payload {
+                    msg: plaintext,
+                    aad: &aad_for(&self.domain, &self.id, &ct),
+                },
+            )
+            .map_err(|_| Error::Ciphertext)?;
+        ct.extend(body);
+        Ok(ct)
+    }
+
     pub fn reconstruct(&self, keys: &[(usize, Vector)], header: &[u8]) -> Vec<u8> {
         let s = self.s;
         let q = s.ring.q;
@@ -311,20 +327,7 @@ impl Committee<'_> {
     /// [`Committee::encrypt`] with the tape given: [`Committee::tape_len`] bytes, uniform and used once.
     pub fn seal(&self, id: &Hash, plaintext: &[u8], tape: &[u8]) -> Result<Vec<u8>, Error> {
         let u_keys = self.all_public_keys(id);
-        let ctx = BlockCtx::new(self.setup, self.slot, self.t, self.mode, *id, &u_keys);
-        let mut ct = ctx.build_header(tape);
-        let aead = ChaCha20Poly1305::new((&tape[..32]).into());
-        let body = aead
-            .encrypt(
-                &Nonce::default(),
-                Payload {
-                    msg: plaintext,
-                    aad: &aad_for(&ctx.domain, id, &ct),
-                },
-            )
-            .map_err(|_| Error::Ciphertext)?;
-        ct.extend(body);
-        Ok(ct)
+        BlockCtx::new(self.setup, self.slot, self.t, self.mode, *id, &u_keys).seal(plaintext, tape)
     }
 }
 

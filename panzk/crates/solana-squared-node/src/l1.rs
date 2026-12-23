@@ -20,6 +20,7 @@ use dsig_solana_wire::claim_run::BRIDGE;
 use dsig_solana_wire::crossing;
 use dsig_solana_wire::{wind_out, wire};
 use panzk_zkvm::solana_slot::partial_zk::SPL_TOKEN_PROGRAM_ID;
+use panzk_zkvm::solana_squared::samasika::{StakeTable, VrfPublicKey};
 use panzk_zkvm::solana_squared::batch::{Place, claim_data};
 use panzk_zkvm::solana_squared::evidence::{Address, Exit};
 use panzk_zkvm::solana_squared::operator::{Certificate, signed_by};
@@ -65,6 +66,12 @@ pub struct L1VaultSnapshot {
     pub min_bond: u64,
     /// All that is staked, and the root of the table of it.
     pub staked: u64,
+    /// Everybody in the table of stakes, and the tables of the last epochs that have begun, where there are many producers. The list may be of a moment
+    /// before or after the rest: whoever goes by it compares its root with `table_root`.
+    pub stakers: Vec<Stake>,
+    pub tables: Vec<EpochTable>,
+    /// Whose stake `bonded`, `unbonding`, `release_slot` and `convicted` are of: the client's own, or the manifest's operator's for one that has none.
+    pub staker: Address,
     pub table_root: [u8; 32],
     /// The manifest's operator as a staker: in the table, on its way out, and until when.
     pub bonded: u64,
@@ -170,6 +177,30 @@ impl L1VaultSnapshot {
             tip,
         })
     }
+}
+
+/// A staker in L1's table.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stake {
+    pub key: Address,
+    pub vrf: [u64; 4],
+    pub bonded: u64,
+    pub place: u32,
+}
+
+pub fn table_of(stakers: &[Stake]) -> StakeTable {
+    let mut t = StakeTable::default();
+    // A place is below 2^20 by the program that gave it.
+    stakers.iter().filter(|s| s.place >> samasika::LEVELS == 0).for_each(|s| t.set(s.place, VrfPublicKey(s.vrf), s.bonded));
+    t
+}
+
+/// The table of stakes when an epoch began.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpochTable {
+    pub epoch: u64,
+    pub root: [u64; 4],
+    pub total: u64,
 }
 
 /// What convicts a staker: its own signatures.
@@ -333,6 +364,8 @@ const LEGACY_BYTES: usize = wire::SOLANA_LEGACY_TX_MAX_BYTES;
 const CHUNK: usize = 3_600;
 /// Compute units of an ordinary call, of one that hashes a lot, and of one that checks a proof.
 const CALL_UNITS: u32 = 400_000;
+/// How long before slot 0 a vault of many producers is opened.
+const STAKING_SLOTS: u64 = 300;
 const HEAVY_UNITS: u32 = 1_400_000;
 const CRANK_UNITS: u32 = 1_350_000;
 /// Bytes of an account that a transaction has room for beside the path of its exit.
@@ -564,6 +597,8 @@ pub trait L1Rpc: Send + Sync {
     fn accounts(&self, keys: &[Pubkey]) -> Result<Vec<Option<L1Account>>, String>;
     /// The first `len` bytes of an account's data.
     fn data_prefix(&self, key: &Pubkey, len: usize) -> Result<Option<Vec<u8>>, String>;
+    /// The accounts of a program whose data are `len` bytes.
+    fn owned(&self, program: &Pubkey, len: usize) -> Result<Vec<(Pubkey, L1Account)>, String>;
     fn rent_exempt_minimum(&self, len: usize) -> Result<u64, String>;
     fn latest_blockhash(&self) -> Result<Hash, String>;
     /// Send a transaction and wait until it is confirmed: the compute units it took, zero where the cluster does not say.
@@ -582,6 +617,8 @@ pub struct VaultClient<R> {
     operator_tokens: Pubkey,
     /// The staker whose stake a snapshot tells of.
     staker: Address,
+    /// Where there are many producers: who was in the table with this root.
+    stakers: Option<Mutex<([u8; 32], Vec<Stake>)>>,
     finder_tokens: Pubkey,
     /// Pays for transactions and signs the ones anybody may send.
     payer: Option<Arc<Keypair>>,
@@ -597,14 +634,20 @@ pub type SolanaRpcL1Client = VaultClient<HttpRpc>;
 impl<R: L1Rpc> VaultClient<R> {
     /// A driver of the manifest's vault. Without a payer it only observes.
     pub fn new(rpc: Arc<R>, manifest: &NetworkManifest, payer: Option<Arc<Keypair>>, operator: Option<Arc<Keypair>>) -> Result<Self, String> {
+        // Of many producers each stakes under its own key.
+        let mint = manifest.dregg_mint()?;
+        let own = operator.as_ref().map(|k| k.pubkey().to_bytes()).filter(|_| manifest.producers.is_some());
+        let staker = own.map_or_else(|| manifest.operator_pubkey(), Ok)?;
+        let tokens = own.map_or_else(|| manifest.operator_tokens(), |k| Ok(associated_token_address(&k, &mint)))?;
         Ok(VaultClient {
             rpc,
             program_id: manifest.program_id()?,
             vault_address: manifest.vault_address()?,
-            mint: Pubkey::new_from_array(manifest.dregg_mint()?),
+            mint: Pubkey::new_from_array(mint),
             bond_account: Pubkey::new_from_array(manifest.bond_account()?),
-            operator_tokens: Pubkey::new_from_array(manifest.operator_tokens()?),
-            staker: manifest.operator_pubkey()?,
+            operator_tokens: Pubkey::new_from_array(tokens),
+            staker,
+            stakers: manifest.producers.as_ref().map(|_| Mutex::default()),
             finder_tokens: Pubkey::new_from_array(manifest.finder_tokens()?),
             payer,
             operator,
@@ -649,6 +692,26 @@ impl<R: L1Rpc> VaultClient<R> {
     pub fn staker(&self, staker: &Address) -> Result<Option<Staker>, String> {
         let of = |a: L1Account| Staker::from_bytes(&a.data).filter(|_| a.owner == self.program_id).ok_or("an account that is no staker's");
         self.account(&self.staker_address(staker))?.map(of).transpose().map_err(str::to_owned)
+    }
+
+    /// Everybody whose stake is in the table, which has the root `root`. They are looked up when the root is another than last time.
+    fn stakers(&self, root: &[u8; 32]) -> Result<Vec<Stake>, String> {
+        let Some(last) = &self.stakers else { return Ok(vec![]) };
+        let mut last = last.lock().map_err(|_| "a thread stopped while it read the stakers")?;
+        if last.0 == *root {
+            return Ok(last.1.clone());
+        }
+        let mut all = vec![];
+        for (at, a) in self.rpc.owned(&self.program(), samasika::STAKER_LEN)? {
+            // The program has other vaults' stakers too.
+            if let Some(s) = Staker::from_bytes(&a.data).filter(|s| s.bonded > 0 && self.staker_address(&s.key) == at) {
+                all.push(Stake { key: s.key, vrf: s.vrf, bonded: s.bonded, place: s.place });
+            }
+        }
+        if ledger_run::bytes(&table_of(&all).root()) == *root {
+            *last = (*root, all.clone());
+        }
+        Ok(all)
     }
 
     /// Stake `amount` more of the client's `$DREGG` under its key, for wins drawn with `vrf`. Another staker may take the place a new one asked for: then it asks again.
@@ -741,10 +804,15 @@ impl<R: L1Rpc> VaultClient<R> {
             return Err("the operator's key is not the manifest's".into());
         }
         let (execution, genesis) = (execution_name(manifest)?, manifest.genesis_ledger()?.commitment());
+        // The first two epochs are drawn with the table as slot 0 begins, so where there are many producers they have some time to stake before it.
+        let begins = match &manifest.producers {
+            Some(_) => u64_at(&self.account(&SYSVAR_CLOCK)?.ok_or("no clock on this L1")?.data, 0)? + STAKING_SLOTS,
+            None => 0,
+        };
         // The ledger is a step ledger, whoever vouches for it, so the vault can end without its committee.
-        // An entry of the queue may wait as long as a batch is waited for: then none settles without it. The ledger's clock is L1's, from now on.
+        // An entry of the queue may wait as long as a batch is waited for: then none settles without it. The ledger's clock is L1's, from `begins` or now on.
         let numbers = [manifest.lease_slots, manifest.unbond_slots, manifest.min_bond, manifest.wind_slots].map(u64::to_le_bytes).concat();
-        let data = [&[vault::OPEN][..], &namespace, self.mint.as_ref(), &genesis, &manifest.handoff()?.body(), &numbers, &execution, &manifest.lease_slots.to_le_bytes(), &vault::Mempool::default().to_bytes(), &[0; 8], &manifest.slot_len.to_le_bytes()].concat();
+        let data = [&[vault::OPEN][..], &namespace, self.mint.as_ref(), &genesis, &manifest.handoff()?.body(), &numbers, &execution, &manifest.lease_slots.to_le_bytes(), &vault::Mempool::default().to_bytes(), &begins.to_le_bytes(), &manifest.slot_len.to_le_bytes()].concat();
         let accounts = vec![signer(authority), rw(self.vault()), ro(self.bond_account), ro(SYSTEM)];
         // Begun again after it was stopped, it goes on from what is there.
         let mut units = 0;
@@ -752,7 +820,8 @@ impl<R: L1Rpc> VaultClient<R> {
             units += self.send(&[self.ix(accounts, data)], &[authority], CALL_UNITS).map_err(|e| format!("opening the vault: {e}"))?;
         }
         if self.staker(&operator.pubkey().to_bytes())?.is_none() {
-            units += self.stake(manifest.min_bond, &manifest.operator_vrf()?).map_err(|e| format!("bonding the operator: {e}"))?;
+            let bond = manifest.producers.as_ref().and_then(|p| p.list.first()).map_or(manifest.min_bond, |p| p.stake);
+            units += self.stake(bond, &manifest.operator_vrf()?).map_err(|e| format!("bonding the operator: {e}"))?;
         }
         if execution == [0; 32] {
             for p in &manifest.programs {
@@ -761,6 +830,22 @@ impl<R: L1Rpc> VaultClient<R> {
             }
         }
         Ok(units)
+    }
+
+    /// Have the producers after the first stake what the manifest says they do, in its order: `keys` are theirs. One that has a stake keeps it.
+    pub fn stake_producers(&self, manifest: &NetworkManifest, keys: Vec<Keypair>) -> Result<(), String> {
+        let Some(p) = &manifest.producers else { return Ok(()) };
+        for (e, key) in p.list.iter().skip(1).zip(keys) {
+            let one = Self::new(self.rpc.clone(), manifest, self.payer.clone(), Some(Arc::new(key)))?;
+            if hex::encode(one.staker) != e.ed25519_pubkey_hex.to_ascii_lowercase() {
+                return Err("a key that is not the producer's in the manifest".into());
+            }
+            if one.staker(&one.staker)?.is_none() {
+                let vrf = dsig_solana_wire::claim_run::dg(&crate::config::decode_hex_exact::<32>("vrf_pubkey_hex", &e.vrf_pubkey_hex)?);
+                one.stake(e.stake, &vrf).map_err(|x| format!("the stake of producer {}: {x}", e.ed25519_pubkey_hex))?;
+            }
+        }
+        Ok(())
     }
 
     /// The account of the sealed key, or rows of circuits, `vk_words`, written and frozen unless it is there. A key half written by a client that stopped is
@@ -998,6 +1083,10 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
         let word = |at| u64_at(&v, at);
         let seq = word(vault::V_SEQ)?;
         let staker = staker.and_then(|a| Staker::from_bytes(&a.data).filter(|_| a.owner == self.program_id)).unwrap_or_default();
+        let stakers = self.stakers(&ledger_run::bytes(&samasika::table(&v).root))?;
+        let now = samasika::slot_at(word(vault::V_GENESIS)?, word(vault::V_SLOT_LEN)?, slot).map(samasika::epoch_of).filter(|_| self.stakers.is_some());
+        let begun = now.map_or(0..0, |e| (e + 1).saturating_sub(samasika::SNAPSHOTS)..e + 1);
+        let tables = begun.filter_map(|epoch| samasika::table_at(&v, epoch).map(|t| EpochTable { epoch, root: t.root, total: t.total })).collect();
         let (staked, held) = (samasika::table(&v), u64_at(&bond.ok_or("no bond account on this L1")?.data, 64)?);
         if held < staked.total {
             return Err(format!("the bond account holds {held} $DREGG and the vault counts {} staked", staked.total));
@@ -1065,6 +1154,9 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
             density: samasika::density(&v),
             min_bond: word(vault::V_MIN_BOND)?,
             staked: staked.total,
+            stakers,
+            tables,
+            staker: self.staker,
             table_root: ledger_run::bytes(&staked.root),
             bonded: staker.bonded,
             unbonding: staker.unbonding,
@@ -1405,6 +1497,16 @@ impl L1Rpc for HttpRpc {
         let config = json!({ "encoding": "base64", "commitment": "confirmed", "dataSlice": { "offset": 0, "length": len } });
         let r = self.call("getAccountInfo", json!([key.to_string(), config]))?;
         Ok(Self::account_of(&r["value"])?.map(|a| a.data))
+    }
+
+    fn owned(&self, program: &Pubkey, len: usize) -> Result<Vec<(Pubkey, L1Account)>, String> {
+        let config = json!({ "encoding": "base64", "commitment": "confirmed", "filters": [{ "dataSize": len }] });
+        let r = self.call("getProgramAccounts", json!([program.to_string(), config]))?;
+        let of = |v: &Value| {
+            let key = v["pubkey"].as_str().and_then(|s| Pubkey::try_from(s).ok()).ok_or("getProgramAccounts: not an address")?;
+            Ok((key, Self::account_of(&v["account"])?.ok_or("getProgramAccounts: no account")?))
+        };
+        r.as_array().ok_or("getProgramAccounts: not a list")?.iter().map(of).collect()
     }
 
     fn rent_exempt_minimum(&self, len: usize) -> Result<u64, String> {

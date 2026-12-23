@@ -377,7 +377,7 @@ target/release/solana-squared localnet down --dir /tmp/ssq
 
 | Role (`--role`) | Holds | Does |
 |---|---|---|
-| `sequencer` | The operator's key, and the faucet's | Takes actions, proposes each batch to the committee, promises its header, hands out proving jobs, publishes and settles |
+| `sequencer` | The operator's key, and the faucet's; of many producers each has its own | Takes actions, proposes each batch to the committee, promises its header, hands out proving jobs, publishes and settles |
 | `committee` | One member's Ed25519 key and the seed of its votes and ticket keys | Votes twice on a batch, releases the keys of its tickets, makes the header again from what was locked, checks the proofs, signs; serves the published data |
 | `prover` | A key that pays for L1 transactions | Asks the sequencer for a batch and proves it. When L1 has waited long for a batch, settles what the committee certified |
 | `watchtower` | The same, for the finder | Keeps the promises it is shown in its log, compares them with each other and with what L1 settled, and sends again what L1 did not get; sends `STAKER_SLASH`, `WIND_OUT` |
@@ -386,6 +386,31 @@ target/release/solana-squared localnet down --dir /tmp/ssq
 **A batch.** The committee locks it by two votes of a quorum before anybody can read its sealed orders. The lock opens them. The batch is then a
 function of what was locked, so its header is known before its proof is, and a member signs no other: an operator that leaves out an order,
 moves one or adds one gets no certificate.
+
+**Many producers** (`core/producers.rs`; `keygen --producers 40,25,20,10,5`). Then each of them stakes on L1 under a key of its own (`STAKER_BOND`), and none has a seat. L1's
+clock counts the ledger's slots, `--slot-len` of its own to each. In every slot each producer draws in private against its stake (`samasika::draw`), so nobody knows beforehand whom
+to hold up. An epoch is drawn with L1's table of stakes as the epoch before it began, which every node makes of the stakers' accounts there and checks by the root. One slot in forty has a winner, who proposes a batch in a block: a header that says the whole chain in 320 bytes, a proof that it follows the last block and that the slot was won (146 kB, a
+tenth of a second to make), and a signature.
+
+* **A slot without a winner** has no block. A producer that is away owes none and loses nothing.
+* **Two winners after one block.** The members wait a quarter of a round for the second block, and vote for the one that `samasika::canonical_tip` takes (Lean `canonicalTip_congr`: all that
+  have seen the same blocks take the same one). The other producer's actions go into the next batch. If the votes split all the same, the next winner has the next round,
+  and proposes again what a quorum prevoted. A round is used up by a block that was won and by nothing else: a proposal for a later one brings the blocks before it.
+* **The lock** is the committee's, as before: no key opens an order until two votes of a quorum have ended the fork. Every producer opens the locked batch and has the same
+  state after it. Its maker promises it against its own stake, has it proved, certified and settled; another does when the maker has not in twelve rounds.
+* **Two blocks for one slot** with one producer's signature: a member that gets both hands them to the watchtowers, and L1 takes the stake (`STAKER_SLASH`).
+* **Actions** go to any producer and it passes them on.
+* **Another history** (`Chain::consider`). A node that comes late is told chains and takes the better one (`samasika::better_chain`): the longer of two that part late, and of two
+  that part early the one whose sparsest window has more blocks. So whoever has the keys of producers that left, and fills every later slot, still does not make up for
+  the slots right after they left. A node gives up no block whose lock it saw, and takes no block without the proof of its slot.
+
+**Orders without a ticket** (`slots.rs`, `slot_encrypt`). Where the members registered keys of slot encryption (`keygen --slot-orders`, and always with many producers) an order is
+sealed to a round, over the batch before: 2.3 kB beside what it holds for four members, 2.6 kB for 128. The sender asks for no ticket. It takes the members' keys for that batch from
+`GET /slot-keys` and checks each against the root in the manifest (`SlotSender`). A payer has one a round, and its ticket is a function of the round and the payer. It signs two fees for one
+nonce: the order's, and that with the price of the batch's key set. The ledger takes the second when nothing makes the ciphertext, so the order that was spoiled pays for the bytes that show
+it, and it costs the others nothing. Two things to know. An order that was sent, and that the batch of its round leaves out, is opened by the batch's keys all the same: a ticket's own key
+keeps such an order shut. And with fewer than 85 members, one honest member's key for the locked batch may by chance fit an order sealed to a round that failed
+(`sealed_across_rounds` in `/status` is false); at four members it takes two such chances, about one in 90,000 a failed round.
 
 **The log** (`wal.rs`). What a node promises, votes, releases or signs is in a log on its disk, with `fsync`, before it is sent. A node that is
 killed starts again from it and answers as it did. A record that was half written when the power went is cut off. A second process that is started on the
@@ -445,6 +470,7 @@ Answers are `{"ok": …}` or `{"error": "…"}`. What changes the ledger goes on
 | `POST /quote`, `/faucet`, `/swap`, `/exit` | As `solana-squared-desk` answers them; the last three once the batch is certified |
 | `POST /submit` | Any action. The operator's receipt, with its promise when the bond covers it |
 | `GET /ticket-keys?seq=&round=&ticket=` | The members' keys for a ticket, which the wallet checks against their registered roots |
+| `GET /slot-keys` | The members' keys of slot encryption for the next batch, each with its path to the root in the manifest |
 | `GET /light/account/<key>` | An account with its opening, the header's evidence, and what `ESCAPE` takes for it if the vault is wound out; for a Solana account that came down, its program, data and number too |
 | `POST /light/routed-nullifier` | That a nullifier was not spent, by openings against the closed epochs' roots |
 | `POST /watchtower/preconf` (at a watchtower) | Takes a promise that somebody holds |
@@ -459,10 +485,11 @@ host gets its own nodes' keys and no others. There is no container and no orches
 | Test | What it runs |
 |---|---|
 | `chaos_netsim` | The nodes' state machines, the ones the programs run, in one process under a simulated network that loses, delays and reorders messages, splits, and kills nodes |
+| `samasika_consensus` | Five producers of unequal stakes with the proofs of their slots, over three epochs: two winners after one block, two producers and a member away, a maker that goes down with its batch locked, an order opened and a spoiled one that pays, a longer chain that was sparse, two blocks for one slot that cost the stake, nodes that were away for seventy batches, stakes that leave L1's table and come into it, and nodes that crash on a network that loses, doubles and delays packets |
 | `multi_node_e2e` | Ten processes over sockets with the L1 program. Transfers, a sealed order, trades with the pool in the open and shielded, a private child's batch, a treasury's upgrade, exits paid on L1, an operator that promises twice and loses its bond. In a second network the committee and the sequencer stop for good, the watchtower winds the vault out, and it is left with its rent. In a third a counter leaves Solana, is counted on by messages, and comes home to its program. In a fourth the committee stops with one counter below and one in the queue, and both come home |
 
-**What it does not do.** L1 has a stake for each of many producers, and this network runs one sequencer and does not choose another: when it is gone, provers settle what was certified and
-nothing new is sequenced. Rosters do not change by themselves (`HANDOFF` is an L1 action that no role sends). A vault that asks for a run
+**What it does not do.** Where one sequencer has the seat the network does not choose another: when it is gone, provers settle what was certified and
+nothing new is sequenced. Somebody who stakes on L1 and is not in the manifest is in the draw, and the slots they win stay empty: nodes take blocks of the manifest's producers. Rosters do not change by themselves (`HANDOFF` is an L1 action that no role sends). A vault that asks for a run
 or a proof of each batch does not settle one with claims from this network. **`ESCAPE` pays accounts of a key or of L1's own.** The lamports
 of a public pool and of shielded notes have no holder it knows, and the fees that the ledger collected are nobody's: they stay in a vault that is wound out. `keygen`
 gives a vault that names its step ledger neither pool nor notes, and a committee's vault none with `--no-pool`. A vault that no batch settles in for the lease and

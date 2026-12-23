@@ -31,7 +31,6 @@ const REMEMBERED: usize = 1 << 14;
 /// What the faucet has.
 const FAUCET: u64 = 1 << 62;
 /// What the operator's token account holds, in least bonds.
-const BONDS: u64 = 5;
 /// Lamports the payer, the operator and the authority begin with.
 const PURSE: u64 = 100_000_000_000_000;
 const MOST_BODY: usize = 1 << 20;
@@ -116,6 +115,21 @@ impl Svm {
         let a = self.svm.get_account(key).filter(|a| a.lamports > 0)?;
         Some(L1Account { lamports: a.lamports, owner: a.owner.to_bytes(), executable: a.executable, data: a.data })
     }
+
+    fn owned(&self, program: &Pubkey, len: usize) -> Vec<(Pubkey, L1Account)> {
+        let all = self.svm.get_program_accounts(program).into_iter().filter(|a| a.1.data.len() == len);
+        all.filter_map(|(k, _)| Some((k, self.account(&k)?))).collect()
+    }
+}
+
+/// A token account of `owner` with `amount`.
+fn holding(mint: &Address, owner: &Address, amount: u64) -> Vec<u8> {
+    let mut d = vec![0; 165];
+    d[..32].copy_from_slice(mint);
+    d[32..64].copy_from_slice(owner);
+    d[64..72].copy_from_slice(&amount.to_le_bytes());
+    d[108] = 1;
+    d
 }
 
 /// The embedded cluster, with the vault program and those of the manifest.
@@ -163,27 +177,25 @@ impl LiteSvmRpc {
         self.lock()?.airdrop(&Pubkey::new_from_array(*to), lamports)
     }
 
-    /// Make the manifest's `$DREGG`: its mint, the vault's bond account, the operator's tokens and the finder's account.
+    /// Give `owner` a token account with `amount` of `$DREGG`, as nobody can on a cluster.
+    pub fn give_dregg(&self, m: &NetworkManifest, owner: &Address, amount: u64) -> Result<(), String> {
+        let (mint, mut l) = (m.dregg_mint()?, self.lock()?);
+        let data = holding(&mint, owner, amount);
+        let account = SvmAccount { lamports: l.svm.minimum_balance_for_rent_exemption(data.len()), data, owner: TOKEN, executable: false, rent_epoch: u64::MAX };
+        l.svm.set_account(Pubkey::new_from_array(associated_token_address(owner, &mint)), account).map_err(|e| format!("a $DREGG account: {e:?}"))
+    }
+
+    /// Make the manifest's `$DREGG`: its mint, the vault's bond account, the tokens of the operator or of every producer, and the finder's account.
     fn make_dregg(&self, m: &NetworkManifest) -> Result<(), String> {
-        let (mint, supply) = (m.dregg_mint()?, m.min_bond.checked_mul(BONDS).ok_or("the least bond is too large")?);
+        let (mint, holders) = (m.dregg_mint()?, m.holders()?);
+        let supply = holders.iter().try_fold(0u64, |s, h| s.checked_add(h.1)).ok_or("more $DREGG than there can be")?;
         let mut mint_data = vec![0; 82];
         mint_data[36..44].copy_from_slice(&supply.to_le_bytes());
         // Six decimals, and initialized.
         (mint_data[44], mint_data[45]) = (6, 1);
-        let holds = |owner: Address, amount: u64| {
-            let mut d = vec![0; 165];
-            d[..32].copy_from_slice(&mint);
-            d[32..64].copy_from_slice(&owner);
-            d[64..72].copy_from_slice(&amount.to_le_bytes());
-            d[108] = 1;
-            d
-        };
-        let accounts = [
-            (mint, mint_data),
-            (m.bond_account()?, holds(m.vault_address()?, 0)),
-            (m.operator_tokens()?, holds(m.operator_pubkey()?, supply)),
-            (m.finder_tokens()?, holds(m.finder_pubkey()?, 0)),
-        ];
+        let holds = |owner: Address, amount: u64| holding(&mint, &owner, amount);
+        let mut accounts = vec![(mint, mint_data), (m.bond_account()?, holds(m.vault_address()?, 0)), (m.finder_tokens()?, holds(m.finder_pubkey()?, 0))];
+        accounts.extend(holders.iter().map(|(k, n)| (associated_token_address(k, &mint), holds(*k, *n))));
         let mut l = self.lock()?;
         for (key, data) in accounts {
             let lamports = l.svm.minimum_balance_for_rent_exemption(data.len());
@@ -198,6 +210,10 @@ impl L1Rpc for LiteSvmRpc {
     fn accounts(&self, keys: &[Pubkey]) -> Result<Vec<Option<L1Account>>, String> {
         let l = self.lock()?;
         Ok(keys.iter().map(|k| l.account(k)).collect())
+    }
+
+    fn owned(&self, program: &Pubkey, len: usize) -> Result<Vec<(Pubkey, L1Account)>, String> {
+        Ok(self.lock()?.owned(program, len))
     }
 
     fn data_prefix(&self, key: &Pubkey, len: usize) -> Result<Option<Vec<u8>>, String> {
@@ -307,6 +323,12 @@ impl LiteSvmRpc {
             "getBalance" => with(json!(l.account(&key_of(&p[0])?).map_or(0, |a| a.lamports))),
             "getMinimumBalanceForRentExemption" => Ok(json!(l.svm.minimum_balance_for_rent_exemption(number(&p[0])? as usize))),
             "getAccountInfo" => with(account_json(l.account(&key_of(&p[0])?), &p[1])?),
+            // Of the filters, the length alone.
+            "getProgramAccounts" => {
+                let len = number(&p[1]["filters"][0]["dataSize"])? as usize;
+                let one = |(k, a): (Pubkey, L1Account)| Ok(json!({ "pubkey": k.to_string(), "account": account_json(Some(a), &p[1])? }));
+                Ok(l.owned(&key_of(&p[0])?, len).into_iter().map(one).collect::<Result<Vec<_>, (i64, String)>>()?.into())
+            }
             "getMultipleAccounts" => {
                 let keys = p[0].as_array().filter(|k| k.len() <= MOST_ACCOUNTS).ok_or_else(|| bad("a list of at most 100 addresses"))?;
                 with(keys.iter().map(|k| account_json(l.account(&key_of(k)?), &p[1])).collect::<Result<Vec<_>, _>>()?.into())

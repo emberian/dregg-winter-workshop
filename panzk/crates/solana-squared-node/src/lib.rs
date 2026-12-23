@@ -2,7 +2,7 @@
 //! The nodes of a SolanaSquared network, and the program that makes and runs one.
 //!
 //! * [`core`]: a node of any role as a state machine without I/O; [`book`]: what a locked batch does to the ledger; [`wal`]: the log it goes by after a restart;
-//! * [`net`]: its HTTP and WebSocket; [`wire`]: the encodings; [`onion`]: wallets' requests through two relays; [`health`]: readiness and metrics;
+//! * [`net`]: its HTTP and WebSocket; [`wire`]: the encodings; [`onion`]: wallets' requests through two relays; [`slots`]: orders sealed to a slot; [`health`]: readiness and metrics;
 //! * [`l1`]: the vault on Solana, over JSON-RPC or in this process; [`l1_proof`]: its check of a proof, here; [`prove`]: provers outside the network;
 //! * [`config`], [`cli`], [`deploy`]: configurations, keys, networks on one machine, `systemd` units; [`ops`]: what an operator does by hand;
 //! * [`bootstrap`]: a vault opened on a real cluster; [`journey`]: what a user does, checked on a network that runs.
@@ -21,5 +21,6 @@ pub mod net;
 pub mod ops;
 pub mod onion;
 pub mod prove;
+pub mod slots;
 pub mod wal;
 pub mod wire;

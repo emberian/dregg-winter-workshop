@@ -46,7 +46,7 @@ use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 
 use crate::config::{NetworkManifest, RoleConfig, RoleKind};
-use crate::core::{BroadcastTarget, NodeCore, NodeEffect, NodeIn, execute_prover_job};
+use crate::core::{BroadcastTarget, Making, NodeCore, NodeEffect, NodeIn, execute_prover_job};
 use crate::health::{L1Watch, metrics, unready};
 use crate::l1::{L1Action, L1Adapter as _, SolanaRpcL1Client};
 use crate::prove::{self, Asker, Lease, Outsiders};
@@ -91,11 +91,13 @@ struct Effects {
     role: RoleKind,
     me: PeerId,
     committee: Vec<u32>,
+    producers: u32,
     watchtowers: u32,
     outboxes: HashMap<PeerId, mpsc::Sender<WireMsg>>,
     ws: broadcast::Sender<WsEvent>,
     l1: std_mpsc::Sender<L1Action>,
     prover: std_mpsc::Sender<ProverJob>,
+    slots: std_mpsc::Sender<Box<Making>>,
     pending: HashMap<u64, oneshot::Sender<RpcResponse>>,
 }
 
@@ -121,6 +123,7 @@ impl Effects {
                 NodeEffect::Broadcast { target, msg } => {
                     let to: Vec<PeerId> = match target {
                         BroadcastTarget::AllCommittee => self.committee.iter().map(|i| PeerId::Committee(*i)).collect(),
+                        BroadcastTarget::AllProducers => (0..self.producers).map(PeerId::Producer).collect(),
                         BroadcastTarget::AllWatchtowers => (0..self.watchtowers).map(PeerId::Watchtower).collect(),
                         BroadcastTarget::AllLightClients => vec![PeerId::LightClient(0)],
                         // Provers poll.
@@ -140,6 +143,9 @@ impl Effects {
                 }
                 NodeEffect::RunProverJob(job) => {
                     let _ = self.prover.send(job);
+                }
+                NodeEffect::ProveSlot(making) => {
+                    let _ = self.slots.send(making);
                 }
                 NodeEffect::SubmitL1(action) => {
                     let _ = self.l1.send(action);
@@ -308,6 +314,10 @@ fn base_url(u: &str) -> String {
 /// Where each peer that has an address takes messages.
 fn addresses(m: &NetworkManifest) -> HashMap<PeerId, String> {
     let mut a = HashMap::from([(PeerId::Sequencer, base_url(&m.sequencer_url)), (PeerId::LightClient(0), base_url(&m.light_client_url))]);
+    if let Some(p) = &m.producers {
+        a.remove(&PeerId::Sequencer);
+        a.extend(p.list.iter().enumerate().map(|(i, e)| (PeerId::Producer(i as u32), base_url(&e.endpoint))));
+    }
     a.extend(m.members.iter().map(|e| (PeerId::Committee(e.index), base_url(&e.endpoint))));
     a.extend(m.watchtower_urls.iter().enumerate().map(|(i, u)| (PeerId::Watchtower(i as u32), base_url(u))));
     a
@@ -540,7 +550,8 @@ pub(crate) struct Server {
     token: Option<String>,
     provers: Outsiders,
     profile: String,
-    sequencer: String,
+    /// Who takes what a gateway passes on: the first that answers.
+    sequencers: Vec<String>,
     http: reqwest::Client,
     core: mpsc::Sender<CoreCmd>,
     ws: broadcast::Sender<WsEvent>,
@@ -628,8 +639,18 @@ impl Server {
 
     /// Pass a request on to the sequencer as it came.
     async fn forward(&self, method: Method, path: &str, body: Vec<u8>) -> (StatusCode, Vec<u8>) {
-        let req = self.http.request(method, format!("{}{path}", self.sequencer)).timeout(ANSWER_TIMEOUT);
-        let sent = req.header(header::CONTENT_TYPE, "application/json").body(body).send().await;
+        let mut sent = None;
+        for at in &self.sequencers {
+            let req = self.http.request(method.clone(), format!("{at}{path}")).timeout(ANSWER_TIMEOUT);
+            let r = req.header(header::CONTENT_TYPE, "application/json").body(body.clone()).send().await;
+            // One that did not take the connection has not had the request either.
+            let gone = r.as_ref().is_err_and(reqwest::Error::is_connect);
+            sent = Some(r);
+            if !gone {
+                break;
+            }
+        }
+        let Some(sent) = sent else { return (StatusCode::BAD_GATEWAY, b"no sequencer".to_vec()) };
         let failed = |e: String| (StatusCode::BAD_GATEWAY, json!({ "error": format!("the sequencer: {e}") }).to_string().into_bytes());
         match sent {
             Ok(r) => {
@@ -800,6 +821,12 @@ impl Server {
                 "/metrics" => self.metrics().await,
                 "/network" => self.asked(RpcRequest::GetNetwork).await,
                 "/state" => self.asked(RpcRequest::GetDeskState).await,
+                // As the members' tickets' keys, these are checked by whoever seals to them.
+                "/slot-keys" if self.gateway() => {
+                    let (status, b) = self.forward(Method::GET, "/slot-keys", Vec::new()).await;
+                    reply(status, b, true)
+                }
+                "/slot-keys" => self.asked(RpcRequest::GetSlotColumns).await,
                 "/ticket-keys" => {
                     let read = || Ok::<_, String>((query_num(q, "seq")?, query_num(q, "round")?, query_num(q, "ticket")?));
                     match read() {
@@ -1062,6 +1089,7 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
     let (ended_tx, ended) = watch::channel(false);
     let (l1_tx, l1_rx) = std_mpsc::channel();
     let (prover_tx, prover_rx) = std_mpsc::channel::<ProverJob>();
+    let (slots_tx, slots_rx) = std_mpsc::channel::<Box<Making>>();
     let slot = Arc::new(watch::Sender::new(0u64));
     let every = Duration::from_millis(cfg.poll_interval_ms.max(10));
 
@@ -1089,7 +1117,9 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
             outboxes: std::mem::take(&mut *core_queues.lock().expect("no holder panics")),
             ws: core_ws,
             l1: l1_tx,
+            producers: core_manifest.producers.as_ref().map_or(0, |p| p.list.len() as u32),
             prover: prover_tx,
+            slots: slots_tx,
             pending: HashMap::new(),
         };
         core_loop(&mut core, &mut fx, &mut core_rx);
@@ -1144,6 +1174,17 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
         }
     })?;
 
+    // The proofs of the slots a producer wins, which nobody else may make.
+    let slot_core = core_tx.clone();
+    thread("ssq-slots".into(), move || {
+        while let Ok(m) = slots_rx.recv() {
+            let done = NodeIn::SlotProved { seq: m.seq, slot: m.slot(), proof: m.prove() };
+            if slot_core.blocking_send(CoreCmd::Event(done)).is_err() {
+                return;
+            }
+        }
+    })?;
+
     let (tick_core, mut tick_stop, start) = (core_tx.clone(), stopping.clone(), Instant::now());
     tasks.spawn(async move {
         let mut timer = tokio::time::interval(every);
@@ -1158,7 +1199,11 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
         }
     });
 
-    let server = Arc::new(Server { role, token: cfg.auth_token, provers, profile: manifest.profile.clone(), sequencer: base_url(&manifest.sequencer_url), http, core: core_tx.clone(), ws, l1: l1_watch, stop: stopping.clone() });
+    let sequencers = match &manifest.producers {
+        Some(p) => p.list.iter().map(|e| base_url(&e.endpoint)).collect(),
+        None => vec![base_url(&manifest.sequencer_url)],
+    };
+    let server = Arc::new(Server { role, token: cfg.auth_token, provers, profile: manifest.profile.clone(), sequencers, http, core: core_tx.clone(), ws, l1: l1_watch, stop: stopping.clone() });
     if let Some((listener, key)) = onion {
         tasks.spawn(crate::onion::serve(listener, key, server.clone(), stopping.clone()));
     }

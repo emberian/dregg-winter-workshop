@@ -594,7 +594,7 @@ fn a_sealed_order_is_opened_and_paid(n: &Net, events: &Events, alice: &SigningKe
     let pays = blind_fee(&prices, ciphertext.len(), bits, 0).unwrap();
     let fee = blind_fee_message(&n.inst, &addr(alice), &COMMITMENT, me.nonce, open, &ciphertext, pays);
     let fee_signature = alice.sign(&fee).to_bytes();
-    let mut o = SealedOrder { ticket, payer: addr(alice), ciphertext, bits, tip: 0, fee, fee_signature, signature: [0; 64] };
+    let mut o = SealedOrder { ticket, payer: addr(alice), ciphertext, bits, tip: 0, fee, fee_signature, void: None, signature: [0; 64] };
     o.signature = alice.sign(&o.digest(&lane)).to_bytes();
     let wire = |o: &SealedOrder| {
         let mut w = BinWriter::new();
@@ -1052,7 +1052,7 @@ fn members_sign_only_what_they_locked(n: &Net, events: &Events, t: &Treasury, c:
         let v = n.see();
         (v.slot_at(v.slot - 1)? > pre.tip.slot).then_some(())
     });
-    let public = PublicPart { slot: pre.tip.slot + 1, deposits: vec![], items: vec![PublicItem { action, seed_hex: None }], prices: [1, 1, 1_000] };
+    let public = PublicPart { slot: pre.tip.slot + 1, inbox: pre.ledger.inbox, deposits: vec![], items: vec![PublicItem { action, seed_hex: None }], prices: [1, 1, 1_000] };
 
     // Four members lock it in two votes.
     let prev = events.find("the lock before", |e| match e {
@@ -1060,7 +1060,7 @@ fn members_sign_only_what_they_locked(n: &Net, events: &Events, t: &Treasury, c:
         _ => None,
     });
     let lane = com.lane(seq, 0);
-    let (blind, opening) = BlindBatch::new(lane, prev, vec![], vec![], PublicPart::digest(&public.to_bytes())).unwrap();
+    let (blind, opening) = BlindBatch::new(lane, prev, 0, vec![], vec![], PublicPart::digest(&public.to_bytes())).unwrap();
     let votes = |msg: WireMsg| -> Vec<Vote> {
         (0..4)
             .map(|i| match &to_member(i, &msg).unwrap()[..] {
@@ -1075,6 +1075,9 @@ fn members_sign_only_what_they_locked(n: &Net, events: &Events, t: &Treasury, c:
         batch_wire_hex: batch_wire_hex.clone(),
         availability_wire_hex: hex::encode(encode_availability(&opening)),
         valid_polka_hex: None,
+        block_hex: None,
+        public_hex: None,
+        earlier_hex: vec![],
     });
     let polka = Certificate::gather(&com, Ballot { lane, phase: Phase::Prevote, batch: blind.root() }, &prevotes).unwrap();
     let precommits = votes(WireMsg::PolkaReached { polka_cert_hex: hex::encode(encode_blind_cert(&polka).unwrap()) });
@@ -1109,6 +1112,8 @@ fn members_sign_only_what_they_locked(n: &Net, events: &Events, t: &Treasury, c:
             public_hex: hex::encode(public.to_bytes()),
             ticket_keys: vec![],
             releases: vec![],
+            slot_part_hex: None,
+            block_hex: None,
             after_hex: hex::encode(after.to_bytes()),
         },
     };

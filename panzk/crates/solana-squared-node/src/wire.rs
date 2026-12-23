@@ -43,6 +43,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum PeerId {
     Sequencer,
+    /// In a network of many producers there is no [`PeerId::Sequencer`], and these are its sequencers.
+    Producer(u32),
     Committee(u32),
     Prover(u32),
     Watchtower(u32),
@@ -299,6 +301,10 @@ pub fn write_sealed_order(w: &mut BinWriter, o: &SealedOrder) {
     w.u64(o.tip);
     w.bytes(&o.fee);
     w.fixed(&o.fee_signature);
+    w.opt(o.void.as_ref(), |w, (m, s)| {
+        w.bytes(m);
+        w.fixed(s);
+    });
     w.fixed(&o.signature);
 }
 
@@ -311,6 +317,7 @@ pub fn read_sealed_order(r: &mut BinReader<'_>) -> Option<SealedOrder> {
         tip: r.u64()?,
         fee: r.vec(65_536)?,
         fee_signature: r.fixed::<64>()?,
+        void: r.opt(|r| Some((r.vec(65_536)?, r.fixed::<64>()?)))?,
         signature: r.fixed::<64>()?,
     })
 }
@@ -322,6 +329,7 @@ pub fn write_blind_batch(w: &mut BinWriter, b: &BlindBatch) {
     for o in &b.orders {
         write_sealed_order(w, o);
     }
+    w.u32(b.pair);
     w.u32(b.next.len() as u32);
     for res in &b.next {
         w.fixed(&res.payer);
@@ -339,6 +347,7 @@ pub fn read_blind_batch(r: &mut BinReader<'_>) -> Option<BlindBatch> {
         return None;
     }
     let orders = (0..n_orders).map(|_| read_sealed_order(r)).collect::<Option<Vec<_>>>()?;
+    let pair = r.u32()?;
     let n_next = r.u32()? as usize;
     if n_next > 4096 {
         return None;
@@ -348,7 +357,7 @@ pub fn read_blind_batch(r: &mut BinReader<'_>) -> Option<BlindBatch> {
         .collect::<Option<Vec<_>>>()?;
     let public = r.fixed::<50>()?;
     let zoda = r.fixed::<144>()?;
-    Some(BlindBatch { lane, prev, orders, next, public, zoda })
+    Some(BlindBatch { lane, prev, orders, pair, next, public, zoda })
 }
 
 pub fn encode_blind_batch(b: &BlindBatch) -> Vec<u8> {
@@ -1603,6 +1612,12 @@ pub struct Sequencing {
     /// For each ticket, every member's key.
     pub ticket_keys: Vec<(u32, Vec<String>)>,
     pub releases: Vec<String>,
+    /// Of the orders under slot encryption, when there are any: `slots::encode_key_part`.
+    #[serde(default)]
+    pub slot_part_hex: Option<String>,
+    /// The block it was proposed in, where there are many producers.
+    #[serde(default)]
+    pub block_hex: Option<String>,
     /// `book::DeskState::to_bytes` after the batch.
     pub after_hex: String,
 }
@@ -1626,6 +1641,51 @@ pub enum WireMsg {
         batch_wire_hex: String,
         availability_wire_hex: String,
         valid_polka_hex: Option<String>,
+        /// Where there are many producers: `core::Block::to_bytes`, and the batch's public part, which the others need to follow it.
+        #[serde(default)]
+        block_hex: Option<String>,
+        #[serde(default)]
+        public_hex: Option<String>,
+        /// The other blocks for this number that were won: a round after the first needs as many.
+        #[serde(default)]
+        earlier_hex: Vec<String>,
+    },
+    /// A member has prevoted another batch in the round of a proposal: that one's block, if it still has it.
+    RoundTaken {
+        seq: u64,
+        block_hex: Option<String>,
+    },
+    /// A producer passes on an action: nobody knows who makes the next batch.
+    GossipAction {
+        action: MempoolAction,
+    },
+    /// A locked batch, for the other producers, who make the same state of it.
+    LockedBatch {
+        batch_wire_hex: String,
+        lock_cert_hex: String,
+        public_hex: String,
+        block_hex: String,
+    },
+    FetchLocked {
+        seq: u64,
+    },
+    /// The producers' stakes under a root that L1 had when an epoch began: place, key and stake of each.
+    FetchStakes {
+        root: Root,
+    },
+    Stakes {
+        places: Vec<(u32, Root, u64)>,
+    },
+    /// Two blocks that a producer signed for one slot, without their proofs: what costs it its stake.
+    TwoBlocks {
+        blocks_hex: Vec<String>,
+    },
+    /// The blocks from a number on, for a node that comes late or was away.
+    FetchChain {
+        from: u64,
+    },
+    ChainBlocks {
+        blocks_hex: Vec<String>,
     },
     /// Sequencer broadcasts a gathered `Phase::Prevote` quorum certificate (`polka`) to trigger `Precommit`.
     PolkaReached {
@@ -1639,12 +1699,17 @@ pub enum WireMsg {
     RequestTicketRelease {
         batch_wire_hex: String,
         lock_cert_hex: String,
+        #[serde(default)]
+        block_hex: Option<String>,
     },
     TicketReleaseReply {
         member: u32,
         seq: u64,
         round: u8,
         release_wire_hex: Option<String>,
+        /// Its key of slot encryption, for a batch with such orders: `slots::encode_slot_key`.
+        #[serde(default)]
+        slot_key_hex: Option<String>,
     },
     /// Sequencer/Prover submits a proved `Settled` batch to Committee members for verification & L1 header signing.
     CertifySettledBatch {
@@ -1811,6 +1876,8 @@ pub enum RpcRequest {
     SubmitAction { action: MempoolAction },
     /// Fetch published ticket keys for `(seq, round, ticket)` across all committee members so clients can `blind_seq::seal`.
     GetTicketKeys { seq: u64, round: u8, ticket: u32 },
+    /// The members' keys of slot encryption for the next batch, each with its path to the member's root in the manifest.
+    GetSlotColumns,
     /// Fetch verified `step::settle::LightProof` (handoffs + header + committee cert + 144 B ZODA sample + Merkle `Opening`) for `account_key`.
     GetAccountLightProof { account_key: Root },
     /// `GET /light/batch/<seq>`: a certified batch with what it pays, for the calls on L1 that claim it.

@@ -171,7 +171,7 @@ impl Audit {
                 let was = self.proposals.insert((b.lane.seq, lane[48]), b.clone());
                 assert!(was.is_none_or(|w| w.root() == b.root()), "one round, two proposals");
             }
-            WireMsg::RequestTicketRelease { batch_wire_hex, lock_cert_hex } if from == SEQ => {
+            WireMsg::RequestTicketRelease { batch_wire_hex, lock_cert_hex, .. } if from == SEQ => {
                 let b = decode_blind_batch(&raw(batch_wire_hex)).unwrap();
                 if self.locks.iter().all(|l| l.0.root() != b.root()) {
                     let c = solana_squared_node::wire::decode_blind_cert(&raw(lock_cert_hex)).unwrap();
@@ -458,6 +458,7 @@ impl Sim {
                 NodeEffect::Broadcast { target, msg } => {
                     let to: Vec<PeerId> = self.nodes.keys().copied().filter(|q| *q != p && match target {
                         BroadcastTarget::AllCommittee => matches!(q, PeerId::Committee(_)),
+                        BroadcastTarget::AllProducers => matches!(q, PeerId::Producer(_)),
                         BroadcastTarget::AllProvers => matches!(q, PeerId::Prover(_)),
                         BroadcastTarget::AllWatchtowers => matches!(q, PeerId::Watchtower(_)),
                         BroadcastTarget::AllLightClients => matches!(q, PeerId::LightClient(_)),
@@ -483,6 +484,7 @@ impl Sim {
                         self.at(when, Event::Proved { by: p, output });
                     }
                 }
+                NodeEffect::ProveSlot(m) => panic!("{p:?} is one sequencer, and draws no slot: {m:?}"),
                 NodeEffect::SubmitL1(a) if matches!(p, PeerId::Watchtower(_)) && name(p, &a).starts_with("slash") && !self.lost.is_empty() => {
                     self.acts.push((p, name(p, &a), Err("lost".into())));
                     if self.lost.pop_front() == Some(true) {
@@ -525,7 +527,7 @@ impl Sim {
             self.send(PeerId::Committee(i), SEQ, WireMsg::CastVote { vote_wire_hex: hex::encode(encode_vote(&v)) });
         }
         let release_wire_hex = Some(hex::encode(solana_squared_node::wire::encode_ticket_release(&leak).unwrap()));
-        self.send(PeerId::Committee(i), SEQ, WireMsg::TicketReleaseReply { member: i, seq: b.lane.seq, round: b.lane.round, release_wire_hex });
+        self.send(PeerId::Committee(i), SEQ, WireMsg::TicketReleaseReply { member: i, seq: b.lane.seq, round: b.lane.round, release_wire_hex, slot_key_hex: None });
     }
 
     /// Let `ms` pass.
@@ -684,7 +686,7 @@ impl Sim {
         let p = |k: &str| prices[k].as_u64().unwrap();
         let lamports = blind_fee(&Prices { byte: p("byte"), bit: p("bit"), margin: p("margin") }, ciphertext.len(), bits, tip).unwrap();
         let fee = blind_fee_message(&self.inst(), &me, &PLAIN, self.account(u).nonce, self.slot(), &ciphertext, lamports);
-        let mut o = SealedOrder { ticket, payer: me, ciphertext, bits, tip, fee_signature: u.sign(&fee).to_bytes(), fee, signature: [0; 64] };
+        let mut o = SealedOrder { ticket, payer: me, ciphertext, bits, tip, fee_signature: u.sign(&fee).to_bytes(), fee, void: None, signature: [0; 64] };
         o.signature = u.sign(&o.digest(&lane)).to_bytes();
         o
     }
@@ -776,7 +778,7 @@ fn partition(n: u32, f: u32) {
 
     // Somebody else has the votes. The lock is as good in its hands: a quorum gives it the seeds of batch A.
     let lock = Certificate::gather(&s.com, Ballot { lane, phase: Phase::Precommit, batch: root }, &precommits(&s)).unwrap();
-    let ask = WireMsg::RequestTicketRelease { batch_wire_hex: hex::encode(encode_blind_batch(&a)), lock_cert_hex: hex::encode(encode_blind_cert(&lock).unwrap()) };
+    let ask = WireMsg::RequestTicketRelease { batch_wire_hex: hex::encode(encode_blind_batch(&a)), lock_cert_hex: hex::encode(encode_blind_cert(&lock).unwrap()), block_hex: None };
     let honest = n - f;
     for i in 0..q as u32 {
         s.feed(PeerId::Committee(i), NodeIn::Net { from: PeerId::Prover(1), msg: ask.clone() });
@@ -787,12 +789,15 @@ fn partition(n: u32, f: u32) {
 
     // The rounds go by. A batch B with the certificate of nothing gets no vote of an honest member in any.
     s.until("round 2", 20_000, |s| s.audit.proposals.contains_key(&(1, 2)));
-    let (b, open) = BlindBatch::new(s.com.lane(1, 2), a.prev, vec![], vec![], [9; 50]).unwrap();
+    let (b, open) = BlindBatch::new(s.com.lane(1, 2), a.prev, 0, vec![], vec![], [9; 50]).unwrap();
     let rival = WireMsg::ProposeBlind {
         lane_hex: hex::encode(b.lane.bytes()),
         batch_wire_hex: hex::encode(encode_blind_batch(&b)),
         availability_wire_hex: hex::encode(solana_squared_node::wire::encode_availability(&open)),
         valid_polka_hex: None,
+        block_hex: None,
+        public_hex: None,
+        earlier_hex: vec![],
     };
     for i in 0..honest {
         s.feed(PeerId::Committee(i), NodeIn::Net { from: SEQ, msg: rival.clone() });
@@ -816,7 +821,7 @@ fn partition(n: u32, f: u32) {
     assert!(net(&now_a.port, 0) < i128::from(97 * SOL) && net(&now_b.port, 0) == i128::from(100 * SOL));
 
     // Nobody can open Bob's: the corrupt members' seeds are too few, and what the honest gave does not reach it.
-    let (alone, _) = BlindBatch::new(lane, a.prev, vec![second], vec![], [0; 50]).unwrap();
+    let (alone, _) = BlindBatch::new(lane, a.prev, 0, vec![second], vec![], [0; 50]).unwrap();
     let leaks: Vec<TicketRelease> = s.corrupt.values().map(|m| m.leak(&lane, &[1]).unwrap()).collect();
     let mut all: Vec<TicketRelease> = s.audit.releases.iter().filter(|r| r.1 == 1).map(|r| r.2.clone()).collect();
     all.extend(leaks.iter().cloned());

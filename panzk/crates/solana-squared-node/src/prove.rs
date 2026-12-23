@@ -267,7 +267,6 @@ pub fn bench(room: &str, gpu: bool, runs: u32) -> Result<(), String> {
         last_seq: 0,
         room_name: room.into(),
         tape_wire_hex: hex::encode(crate::wire::encode_proving_tape(&tape)),
-        lease_deadline_slot: 0,
     };
     ms(&|| match execute_prover_job(&job, BinZkProfile::Standard128, 0, gpu)? {
         ProverOutput::L1TransparentSpan { proof_words, .. } => Ok(8 * proof_words.len()),

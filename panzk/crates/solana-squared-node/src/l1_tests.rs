@@ -38,7 +38,7 @@ struct Net {
 /// A network without a genesis pool, so that its vault begins without deposits.
 fn net() -> Net {
     let dir = tempfile::tempdir().unwrap();
-    let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 1, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+    let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 1, slot_len: 1, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
     let committee = (0..4).map(|i| load_ed25519_signing_key(made.keys_dir.join(format!("committee-{i}.ed25519.key"))).unwrap()).collect();
     Net { _dir: dir, keys: made.keys_dir, manifest: NetworkManifest { genesis_pool: None, ..made.manifest }, committee }
 }
@@ -445,7 +445,7 @@ fn a_vault_that_checks_proofs_settles_by_one() {
     {
         use crate::l1_proof::{Claimed, Words, check};
         let s = l.observe_vault().unwrap();
-        let (place, deposits) = (s.place(l.vault_address).unwrap(), [Crossing::value(root_of(&A), 20_000_000)]);
+        let (place, deposits) = (s.place(l.vault_address, h.tip).unwrap(), [Crossing::value(root_of(&A), 20_000_000)]);
         let (others, paid) = ([Crossing::value(root_of(&A), 20_000_001)], [exits[0].crossing()]);
         let good = Words { key: &vk_words, book: &programs.book, proof: &proof_words };
         let of = Claimed { header: &h, place: &place, inbox: s.inbox, deposits: &deposits, exits: &paid, leaves_claims: false };
@@ -529,6 +529,9 @@ struct Silent {
 }
 
 impl L1Rpc for Silent {
+    fn owned(&self, program: &Pubkey, len: usize) -> Result<Vec<(Pubkey, L1Account)>, String> {
+        self.l1.owned(program, len)
+    }
     fn accounts(&self, keys: &[Pubkey]) -> Result<Vec<Option<L1Account>>, String> {
         self.l1.accounts(keys)
     }
@@ -899,6 +902,7 @@ impl Counting {
         let dir = tempfile::tempdir().unwrap();
         let elf = std::fs::read(workshop().join("dsig-v2/crates/crossing-counter-sbf/artifacts/crossing_counter.so")).expect("scripts/emit-all panzk/crossing-counter-sbf");
         let options = KeygenOptions {
+            slot_len: 1,
             max_seqs: 1,
             max_rounds: 1,
             ticket_bits: 1,

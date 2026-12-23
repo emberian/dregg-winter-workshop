@@ -18,16 +18,23 @@
 //! of the reservation back; the orders that do not open pay for the batch's one key set between them, however many
 //! they are. An order that opens to bytes sealed for another ticket or payer is no order ([`SlotBatchOpening`]): it
 //! needed no key set, and its reservation comes back like any opened order's.
+//!
+//! **In a [`BlindBatch`](super::super::blind_seq::BlindBatch)** ([`SlotBlindCommittee::key_part`], [`SlotBlindCommittee::read`]). There a
+//! payer reserves nothing: its account is kept still until the batch, and it has signed two fees for one nonce, of which the void one has the
+//! price of the whole key set on top. The ledger takes the one that the opening calls for. So an order that opens pays for no key set,
+//! and each one that does not pays for a whole one, where [`settle_slot_keyset_fees`] would have them share it: nobody can sign ahead for a
+//! share that depends on how many others spoil theirs.
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock};
 
 use super::super::Digest;
-use super::super::blind_seq::Lane;
+use super::super::blind_seq::{Lane, SealedOrder, SlotRules};
 use super::super::economics::Prices;
 use super::super::evidence::Address;
 use super::{
-    Admitted, BatchTracker, Committee, DirFreeError, DirectoryFreeWitness, Epoch, EpochTree, Error, FullRelease, Hash, KeyPart, Mode, Registration, Settled, Setup,
-    SlotSpec, build_directory_free_witness, read, settle, xof,
+    Admitted, BatchTracker, Committee, DirFreeError, DirectoryFreeWitness, Epoch, EpochTree, Error, FullRelease, Hash, Invalid, KeyPart, Mode, Registration, Release,
+    Settled, Setup, SilentColumn, SlotSpec, build_directory_free_witness, cipher, dirfree, read, settle, xof,
 };
 
 /// The identity that the orders of `lane` are sealed to, over the batch before with root `anchor`.
@@ -47,6 +54,7 @@ pub enum SlotBlindError {
     /// The order's ticket, and why the batch may not have it.
     Order(u32, &'static str),
     Batch(DirFreeError),
+    Part(Invalid),
 }
 
 impl From<Error> for SlotBlindError {
@@ -75,6 +83,19 @@ pub struct SlotBatchOpening {
     pub fees: BTreeMap<u32, Settled>,
 }
 
+/// What a locked batch's key part makes of an order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SlotOpening {
+    Order(Vec<u8>),
+    /// It opens, to bytes that were sealed for another ticket or payer.
+    Another,
+    /// No tape makes this ciphertext.
+    Void,
+}
+
+/// Bytes of a plaintext's binding, and of a ciphertext's tag.
+const FRAME: usize = 32 + 16;
+
 /// The orders' tickets and ciphertexts, where the tickets ascend.
 fn listed(orders: &[SlotSealedOrder]) -> Result<Vec<(u32, &[u8])>, SlotBlindError> {
     match orders.windows(2).find(|w| w[0].ticket >= w[1].ticket) {
@@ -88,33 +109,43 @@ fn spec(lane: &Lane, anchor: &Digest, t: usize, mode: Mode) -> SlotSpec {
 }
 
 /// A committee's admitted keys of an epoch, as senders and builders hold them.
-pub struct SlotBlindCommittee<'s> {
-    setup: &'s Setup,
+pub struct SlotBlindCommittee {
+    setup: Arc<Setup>,
     epoch: Epoch,
     threshold: usize,
     mode: Mode,
     admitted: Vec<Admitted>,
-    trees: Vec<EpochTree>,
+    /// Made when somebody asks for a root or a column: a member's takes half a gigabyte of hashing.
+    trees: OnceLock<Vec<EpochTree>>,
 }
 
-impl<'s> SlotBlindCommittee<'s> {
+impl SlotBlindCommittee {
     /// Admit the members' registrations for `epoch`, in the roster's order. `threshold` of them open an order.
-    pub fn new(setup: &'s Setup, epoch: Epoch, threshold: usize, mode: Mode, registrations: &[Registration]) -> Result<Self, Error> {
+    pub fn new(setup: Arc<Setup>, epoch: Epoch, threshold: usize, mode: Mode, registrations: &[Registration]) -> Result<Self, Error> {
         let admitted = registrations.iter().enumerate().map(|(i, r)| setup.admit(&epoch, i, r)).collect::<Result<Vec<_>, _>>()?;
         Self::from_admitted(setup, threshold, mode, admitted)
     }
 
     /// The committee of members admitted before, in the roster's order and of one epoch.
-    pub fn from_admitted(setup: &'s Setup, threshold: usize, mode: Mode, admitted: Vec<Admitted>) -> Result<Self, Error> {
+    pub fn from_admitted(setup: Arc<Setup>, threshold: usize, mode: Mode, admitted: Vec<Admitted>) -> Result<Self, Error> {
         let epoch = admitted.first().ok_or(Error::Parameters)?.epoch();
         setup.committee_for_batch(epoch.first_slot, 0, &admitted, threshold, mode)?;
-        let trees = admitted.iter().map(|a| EpochTree::new(setup, a)).collect();
-        Ok(SlotBlindCommittee { setup, epoch, threshold, mode, admitted, trees })
+        Ok(SlotBlindCommittee { setup, epoch, threshold, mode, admitted, trees: OnceLock::new() })
+    }
+
+    /// The members' trees, each made on a thread of its own.
+    fn trees(&self) -> &[EpochTree] {
+        self.trees.get_or_init(|| {
+            std::thread::scope(|s| {
+                let work: Vec<_> = self.admitted.iter().map(|a| s.spawn(|| EpochTree::new(&self.setup, a))).collect();
+                work.into_iter().map(|w| w.join().expect("a member's tree")).collect()
+            })
+        })
     }
 
     /// The members' roots of the epoch: all a verifier holds of their keys.
     pub fn roots(&self) -> Vec<Hash> {
-        self.trees.iter().map(EpochTree::root).collect()
+        self.trees().iter().map(EpochTree::root).collect()
     }
 
     /// A verifier's state at the start of the epoch.
@@ -130,11 +161,11 @@ impl<'s> SlotBlindCommittee<'s> {
 
     /// Lamports an order sets aside for a key set.
     pub fn reservation(&self, prices: &Prices) -> u64 {
-        ((2 + self.threshold * self.setup.release_entry_len()) as u64).saturating_mul(prices.byte)
+        (self.setup.key_set_len(self.threshold) as u64).saturating_mul(prices.byte)
     }
 
     /// The keys of the `batch`-th batch of the epoch that has orders, for `lane`.
-    fn committee(&self, lane: &Lane, batch: usize) -> Result<Committee<'s>, Error> {
+    fn committee(&self, lane: &Lane, batch: usize) -> Result<Committee<'_>, Error> {
         self.setup.committee_for_batch(lane.seq, batch, &self.admitted, self.threshold, self.mode)
     }
 
@@ -147,13 +178,67 @@ impl<'s> SlotBlindCommittee<'s> {
         Ok(SlotSealedOrder { ticket, payer: *payer, ciphertext, reserved: self.reservation(prices) })
     }
 
+    /// What a batch is checked by before it is opened.
+    pub fn rules(&self) -> SlotRules {
+        SlotRules { overhead: cipher::header_len_for(&self.setup, self.mode) + FRAME, pairs: self.epoch.slots as u32 }
+    }
+
+    pub fn threshold(&self) -> usize {
+        self.threshold
+    }
+
+    /// Whether `r` is its member's key for the batch of `lane` over `anchor`.
+    pub fn release_ok(&self, lane: &Lane, anchor: &Digest, pair: u32, r: &Release) -> bool {
+        self.committee(lane, pair as usize).is_ok_and(|c| c.check(&batch_id(lane, anchor), r).is_ok())
+    }
+
+    /// The key part of a locked batch's `orders`, from `threshold` releases or more: a tape for each that opens, and one key set where one does not.
+    pub fn key_part(&self, lane: &Lane, anchor: &Digest, pair: u32, orders: &[&SealedOrder], releases: &[Release]) -> Result<KeyPart, SlotBlindError> {
+        let cts: Vec<(u32, &[u8])> = orders.iter().map(|o| (o.ticket, &o.ciphertext[..])).collect();
+        Ok(self.committee(lane, pair as usize)?.key_part(&batch_id(lane, anchor), &cts, releases)?)
+    }
+
+    /// What `part` makes of `orders`, or why it is not their key part. Everybody who checks one reads the same.
+    pub fn read(&self, lane: &Lane, anchor: &Digest, pair: u32, orders: &[&SealedOrder], part: &KeyPart) -> Result<Vec<SlotOpening>, SlotBlindError> {
+        let id = batch_id(lane, anchor);
+        let cts: Vec<(u32, &[u8])> = orders.iter().map(|o| (o.ticket, &o.ciphertext[..])).collect();
+        let opened = self.committee(lane, pair as usize)?.check_key_part(&id, &cts, part).map_err(SlotBlindError::Part)?;
+        let of = |(o, (ticket, raw)): (&&SealedOrder, (u32, Option<Vec<u8>>))| match raw {
+            None => SlotOpening::Void,
+            Some(r) => r.strip_prefix(&bound(&id, ticket, &o.payer)[..]).map_or(SlotOpening::Another, |p| SlotOpening::Order(p.to_vec())),
+        };
+        Ok(orders.iter().zip(opened).map(of).collect())
+    }
+
+    /// Every member's public key for the batch of `lane` over `anchor`, each with its path to the member's root: what a sender needs that
+    /// has the roots alone ([`seal_by_columns`]).
+    pub fn columns(&self, lane: &Lane, anchor: &Digest, pair: u32) -> Result<Vec<SilentColumn>, Error> {
+        let id = batch_id(lane, anchor);
+        self.trees().iter().map(|t| t.open_silent_column(&self.setup, pair as usize, &id)).collect()
+    }
+
     /// The builder's opening of the batch that `lane` locked with `orders`, from the members' releases for its
     /// identity. Nothing for a batch without orders.
     pub fn open(&self, lane: &Lane, anchor: &Digest, batch: usize, orders: &[SlotSealedOrder], releases: &[FullRelease]) -> Result<DirectoryFreeWitness, SlotBlindError> {
         let cts = listed(orders)?;
         let spec = spec(lane, anchor, self.threshold, self.mode);
-        Ok(build_directory_free_witness(self.setup, &self.trees, &self.admitted, batch, &spec, &cts, releases)?)
+        Ok(build_directory_free_witness(&self.setup, self.trees(), &self.admitted, batch, &spec, &cts, releases)?)
     }
+}
+
+/// [`SlotBlindCommittee::seal`] for a sender that has the members' `roots` and no pair of theirs: the ciphertext of `payer`'s order, to the
+/// `columns` that anybody gave it.
+#[allow(clippy::too_many_arguments)]
+pub fn seal_by_columns(
+    setup: &Setup, roots: &[Hash], epoch_slots: usize, (threshold, mode): (usize, Mode), lane: &Lane, anchor: &Digest, pair: u32, columns: &[SilentColumn],
+    ticket: u32, payer: &Address, plaintext: &[u8],
+) -> Result<Vec<u8>, SlotBlindError> {
+    let spec = spec(lane, anchor, threshold, mode);
+    let keys = dirfree::public_keys(setup, roots, epoch_slots, &spec.id, pair as usize, columns).map_err(SlotBlindError::Batch)?;
+    let mut tape = vec![0; cipher::tape_len_for(threshold, mode)];
+    super::entropy(&mut tape)?;
+    let framed = [&bound(&spec.id, ticket, payer)[..], plaintext].concat();
+    Ok(cipher::BlockCtx::new(setup, spec.slot, threshold, mode, spec.id, &keys).seal(&framed, &tape)?)
 }
 
 /// What a verifier holds of a committee's epoch: the members' roots, and how many of their pairs are used.
@@ -180,7 +265,7 @@ impl SlotVerifier {
     pub fn verify(&mut self, setup: &Setup, lane: &Lane, anchor: &Digest, orders: &[SlotSealedOrder], prices: &Prices, witness: &DirectoryFreeWitness) -> Result<SlotBatchOpening, SlotBlindError> {
         let cts = listed(orders)?;
         let release_bytes = setup.release_entry_len();
-        let reserved = ((2 + self.threshold * release_bytes) as u64).saturating_mul(prices.byte);
+        let reserved = (setup.key_set_len(self.threshold) as u64).saturating_mul(prices.byte);
         if let Some(o) = orders.iter().find(|o| o.reserved != reserved) {
             return Err(SlotBlindError::Order(o.ticket, "the key-set reservation"));
         }

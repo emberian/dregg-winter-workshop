@@ -18,14 +18,13 @@ use solana_system_interface::instruction::{create_account, transfer};
 
 use crate::cli::KEY_FILES;
 use crate::config::{L1ExecutionKind, NetworkManifest, load_solana_keypair};
-use crate::l1::{HttpRpc, L1Adapter as _, L1Rpc as _, SolanaRpcL1Client, VaultClient, execution_name, rpc_url, sealed_key_digest};
+use crate::l1::{associated_token_address, HttpRpc, L1Adapter as _, L1Rpc as _, SolanaRpcL1Client, VaultClient, execution_name, rpc_url, sealed_key_digest};
 
 const TOKEN: Pubkey = Pubkey::new_from_array(SPL_TOKEN_PROGRAM_ID);
 const ASSOCIATED_TOKEN: Pubkey = Pubkey::from_str_const("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
 const SYSTEM: Pubkey = Pubkey::new_from_array([0; 32]);
 const MAINNET: &str = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
 /// A test token's supply, in least bonds, all of it the operator's.
-const BONDS: u64 = 5;
 const DECIMALS: u8 = 6;
 const MINT_LEN: usize = 82;
 const UNITS: u32 = 200_000;
@@ -55,7 +54,11 @@ fn make_token(l1: &SolanaRpcL1Client, m: &NetworkManifest, keys: &Path, authorit
         let begin = token(vec![AccountMeta::new(mint, false)], [&[20, DECIMALS][..], me.as_ref(), &[0]].concat());
         l1.send(&[make, begin], &[authority, &key], UNITS).map_err(|e| format!("the token's mint: {e}"))?;
     }
-    for (owner, at) in [(m.vault_address()?, m.bond_account()?), (m.operator_pubkey()?, m.operator_tokens()?), (m.finder_pubkey()?, m.finder_tokens()?)] {
+    let holders = m.holders()?;
+    let tokens = |k: &[u8; 32]| associated_token_address(k, &mint.to_bytes());
+    let mut accounts = vec![(m.vault_address()?, m.bond_account()?), (m.finder_pubkey()?, m.finder_tokens()?)];
+    accounts.extend(holders.iter().map(|(k, _)| (*k, tokens(k))));
+    for (owner, at) in accounts {
         let at = Pubkey::new_from_array(at);
         if l1.account(&at)?.is_none() {
             let ro = |k| AccountMeta::new_readonly(k, false);
@@ -66,12 +69,12 @@ fn make_token(l1: &SolanaRpcL1Client, m: &NetworkManifest, keys: &Path, authorit
     // Made and closed to more in one transaction, so a mint that still has an authority has no supply yet.
     let data = l1.account(&mint)?.filter(|a| a.owner == TOKEN.to_bytes() && a.data.len() == MINT_LEN).ok_or("the mint is no token's")?.data;
     if data[..4] != [0; 4] {
-        let supply = m.min_bond.checked_mul(BONDS).ok_or("the least bond is too large")?;
         let by = AccountMeta::new_readonly(me, true);
-        let all = [
-            token(vec![AccountMeta::new(mint, false), AccountMeta::new(Pubkey::new_from_array(m.operator_tokens()?), false), by.clone()], [&[7][..], &supply.to_le_bytes()].concat()),
-            token(vec![AccountMeta::new(mint, false), by], vec![6, 0, 0]),
-        ];
+        let give = |(k, n): &([u8; 32], u64)| {
+            token(vec![AccountMeta::new(mint, false), AccountMeta::new(Pubkey::new_from_array(tokens(k)), false), by.clone()], [&[7][..], &n.to_le_bytes()].concat())
+        };
+        let mut all: Vec<Instruction> = holders.iter().map(give).collect();
+        all.push(token(vec![AccountMeta::new(mint, false), by.clone()], vec![6, 0, 0]));
         l1.send(&all, &[authority], UNITS).map_err(|e| format!("the token's supply: {e}"))?;
     }
     Ok(())
@@ -109,6 +112,8 @@ pub fn bootstrap(dir: &Path, funder: &Path, payer_lamports: u64) -> Result<(), S
         }
         purses.push((key(&name)?.pubkey(), PURSE));
     }
+    let producers: Vec<Keypair> = (1..m.producers.as_ref().map_or(0, |p| p.list.len())).map(|i| load_solana_keypair(keys.join(format!("producer-{i}.key")))).collect::<Result<_, _>>()?;
+    purses.extend(producers.iter().map(|k| (k.pubkey(), PURSE)));
     for (to, lamports) in purses {
         let paid = fund(&l1, &funder, &to, lamports).map_err(|e| format!("paying {to}: {e}"))?;
         println!("purse     {to} +{paid} lamports");
@@ -128,6 +133,7 @@ pub fn bootstrap(dir: &Path, funder: &Path, payer_lamports: u64) -> Result<(), S
     }
 
     l1.open_and_bond(&m, &authority)?;
+    l1.stake_producers(&m, producers)?;
     let s = l1.observe_vault()?;
     let as_made = !s.convicted && s.slot_len == m.slot_len && s.execution == execution_name(&m)? && s.roster.to_handoff()? == m.handoff()?;
     if !as_made || s.bonded < m.min_bond {

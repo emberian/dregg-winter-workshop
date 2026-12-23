@@ -27,6 +27,7 @@
 
 mod committee;
 mod observer;
+mod producers;
 mod sequencer;
 mod shelf;
 
@@ -42,6 +43,7 @@ use panzk_zkvm::sem_vm::SemTileCounts;
 use panzk_zkvm::solana_squared::batch::{Availability, Place};
 use panzk_zkvm::solana_squared::blind_seq::{BlindBatch, Certificate as BlindCert, Committee, Lane, Member};
 use panzk_zkvm::solana_squared::operator::{Certificate, certified, signed_by};
+use panzk_zkvm::solana_squared::samasika::SlotProof;
 use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Hash, Offer};
 use panzk_zkvm::solana_squared::step::claims::ClaimBundle;
 use panzk_zkvm::solana_squared::step::l1::{Opening1, Programs, ROOMS};
@@ -50,11 +52,12 @@ use panzk_zkvm::solana_squared::step::{Batch, BatchZk, Ledger, ProvingTape, Root
 use panzk_zkvm::solana_squared::{Deposit, Digest, NATIVE, net};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::book::{CLEARING_FEE, DeskState, Env, accounts_of, flows_of, unhex};
 use crate::config::{NetworkManifest, RoleConfig, RoleKind, decode_hex_exact, load_ed25519_signing_key, load_secret_32};
 use crate::l1::{L1Action, L1VaultSnapshot};
+use crate::slots::{self, SlotKeys};
 use crate::wal::{ReplayState, Wal, WalRecord};
 use crate::wire::{
     self, BinReader, BinWriter, PeerId, ProverJob, ProverOutput, RpcRequest, RpcResponse, WireMsg, WsEvent, decode_availability, encode_availability,
@@ -66,12 +69,15 @@ use observer::{Follower, Tower, Worker};
 use sequencer::Sequencer;
 use shelf::Shelf;
 
+pub use producers::{Block, Chain, Making, ProducerEntry, ProducersConfig, Verdict, made_by, signed_block, vrf_pubkey_hex, vrf_secret};
 pub use sequencer::Proposal;
 
 /// Logical destination for broadcast messages emitted by `NodeCore`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BroadcastTarget {
     AllCommittee,
+    /// The others, in a network of many producers.
+    AllProducers,
     AllProvers,
     AllWatchtowers,
     AllLightClients,
@@ -88,6 +94,8 @@ pub enum NodeIn {
     L1Observed(L1VaultSnapshot),
     /// Prover worker job completion (local worker thread/GPU or remote worker callback).
     ProverCompleted(ProverOutput),
+    /// The proof that [`NodeEffect::ProveSlot`] asked for.
+    SlotProved { seq: u64, slot: u64, proof: Result<SlotProof, String> },
     /// Monotonic timer tick (`now_ms`, current observed `l1_slot`).
     Tick { now_ms: u64, l1_slot: u64 },
 }
@@ -105,6 +113,8 @@ pub enum NodeEffect {
     WsBroadcast(WsEvent),
     /// Execute a proving job (on a Prover Worker or local prover pool).
     RunProverJob(ProverJob),
+    /// Prove a slot this node won, in this process: it has the producer's secret. [`NodeIn::SlotProved`] answers it.
+    ProveSlot(Box<Making>),
     /// Submit an L1 transaction via `L1Adapter`.
     SubmitL1(L1Action),
 }
@@ -264,6 +274,10 @@ struct Common {
     manifest: NetworkManifest,
     env: Env,
     com: Committee,
+    /// The committee's keys of slot encryption, in a network that has them.
+    slots: Option<Arc<SlotKeys>>,
+    /// The chain of blocks, in a network of many producers.
+    chain: Option<Chain>,
     /// The committee's keys, in the roster's order.
     roster: Vec<[u8; 32]>,
     genesis: DeskState,
@@ -288,6 +302,53 @@ impl Common {
         self.manifest.operator_pubkey()
     }
 
+    /// Who makes batches here.
+    fn makers(&self) -> Result<Vec<[u8; 32]>, String> {
+        self.chain.as_ref().map_or_else(|| Ok(vec![self.operator()?]), |c| c.producers.keys())
+    }
+
+    /// Where a producer or the one sequencer takes messages, by a number that goes round.
+    fn maker(&self, turn: u64) -> PeerId {
+        self.chain.as_ref().map_or(PeerId::Sequencer, |c| PeerId::Producer((turn % c.producers.list.len().max(1) as u64) as u32))
+    }
+
+    /// Take what another node says of the chain, or ask it for what is missing before that.
+    fn on_blocks(&mut self, from: PeerId, blocks: &[String]) -> Result<Effects, String> {
+        let l1 = self.l1_slot;
+        let Some(c) = &mut self.chain else { return Err("this network has one sequencer".into()) };
+        if blocks.len() > KEPT {
+            return Err("more blocks than anybody keeps".into());
+        }
+        let blocks = blocks.iter().map(|b| Block::from_bytes(&unhex("a block", b)?).ok_or("not a block".to_string())).collect::<Result<Vec<_>, _>>()?;
+        if blocks.first().is_some_and(|b| b.seq > c.next_seq()) {
+            return Ok(vec![send(from, WireMsg::FetchChain { from: c.next_seq() })]);
+        }
+        c.consider(&blocks, l1).map(|_| vec![])
+    }
+
+    /// Begin the chain again at a locked batch, for a node that was away for longer than anybody can show it every block.
+    fn on_locked(&mut self, batch: &str, lock: &str, block: &str) -> Result<Effects, String> {
+        let batch = wire::decode_blind_batch(&unhex("a batch", batch)?).ok_or("not a batch")?;
+        let lock = wire::decode_blind_cert(&unhex("a certificate", lock)?).ok_or("not a certificate")?;
+        let block = Block::from_bytes(&unhex("a block", block)?).ok_or("not a block")?;
+        self.com.locks(&lock, &batch).map_err(why)?;
+        let Some(c) = self.chain.as_mut().filter(|c| block.names(&batch) && block.seq > c.next_seq()) else { return Ok(vec![]) };
+        c.anchor(block)?;
+        Ok(vec![])
+    }
+
+    /// The blocks from number `first` on.
+    fn blocks(&self, to: PeerId, first: u64) -> Effects {
+        let Some(c) = &self.chain else { return vec![] };
+        // From a number on whose block has no proof any more nobody can go on.
+        let all = c.blocks().iter().skip_while(|b| b.seq < first).take(KEPT);
+        if c.block(first).is_none_or(|b| b.proof.is_none()) {
+            return vec![];
+        }
+        let blocks_hex: Vec<String> = all.map(|b| hex::encode(b.to_bytes())).collect();
+        if blocks_hex.is_empty() { vec![] } else { vec![send(to, WireMsg::ChainBlocks { blocks_hex })] }
+    }
+
     fn certified(&self, h: &Header, cert: &Certificate) -> bool {
         (h.instance, h.epoch) == (self.env.instance, self.env.epoch) && certified(&self.com.roster, &cert_message(&digest_of(h)), cert)
     }
@@ -297,8 +358,9 @@ impl Common {
         if !self.certified(&s.header, &s.cert) {
             return Err("no quorum of the committee signed the header".into());
         }
-        if !signed_by(&self.operator()?, &strip_message(&s.header, &s.data, &s.availability), &s.operator_sig) {
-            return Err("the operator did not serve this".into());
+        let m = strip_message(&s.header, &s.data, &s.availability);
+        if !self.makers()?.iter().any(|k| signed_by(k, &m, &s.operator_sig)) {
+            return Err("nobody who makes batches served this".into());
         }
         if !s.availability.sample_ok(&s.header) || !s.availability.binds(&s.header, &s.data) {
             return Err("the data does not open under the header".into());
@@ -386,8 +448,7 @@ impl Common {
         });
         let left = |at: u64| at.saturating_sub(self.l1_slot);
         json!({
-            "seq": l.seq, "inbox": l.inbox, "deposits_waiting": l.pending_deposits.len(), "frozen": l.frozen, "seated": l.seated, "bonded": l.bonded,
-            "lease_slots_left": l.seated.then(|| left(l.deadline)),
+            "seq": l.seq, "inbox": l.inbox, "deposits_waiting": l.pending_deposits.len(), "frozen": l.frozen, "staked": l.staked, "bonded": l.bonded,
             "wind_slots_left": (l.wind_slots != 0 && !l.frozen).then(|| left(l.last_settled_slot.saturating_add(l.lease_slots).saturating_add(l.wind_slots))),
             "held_lamports": held.to_string(), "owed_lamports": owed.map(|o| o.to_string()), "solvent": owed.map(|o| held >= o),
         })
@@ -540,17 +601,22 @@ impl NodeCore {
         let key = || load_ed25519_signing_key(cfg.secret_key_file.as_ref().ok_or("this role needs secret_key_file")?);
         let roster = manifest.member_pubkeys()?;
         let handoff = manifest.handoff()?;
-        let com = Committee::new(handoff, &roster, manifest.ticket_bits, &manifest.member_registrations()?).map_err(why)?;
+        let mut com = Committee::new(handoff, &roster, manifest.ticket_bits, &manifest.member_registrations()?).map_err(why)?;
         let entropy = match &cfg.secret_key_file {
             Some(p) => load_secret_32(p)?,
             None => handoff.members_root,
         };
-        let env = Env::new(manifest, entropy, cfg.certs_dir.as_deref(), &cfg.wal_dir)?;
+        let slots = slots::load(manifest, &cfg.network_manifest.with_file_name("slot-keys"))?;
+        com.slots = slots.as_ref().map(|s| s.com.rules());
+        let mut env = Env::new(manifest, entropy, cfg.certs_dir.as_deref(), &cfg.wal_dir)?;
+        env.key_set = slots.as_ref().map_or(0, |s| s.key_set() as u64);
         let genesis = DeskState::genesis(&env, manifest)?;
         let mut common = Common {
             manifest: manifest.clone(),
             env,
             com,
+            slots,
+            chain: manifest.producers.as_ref().map(|p| Chain::open(p, handoff.instance, manifest.bin_profile(), cfg.wal_dir.join("blocks"))).transpose()?,
             roster,
             genesis,
             l1: None,
@@ -563,12 +629,20 @@ impl NodeCore {
         };
         common.restore();
         let (peer_id, of) = match cfg.role {
-            RoleKind::Sequencer => (PeerId::Sequencer, Role::Sequencer(Box::new(Sequencer::open(&mut common, cfg, key()?, replay)?))),
+            RoleKind::Sequencer => {
+                let me = match (&common.chain, cfg.producer_index) {
+                    (None, _) => PeerId::Sequencer,
+                    (Some(_), Some(i)) => PeerId::Producer(i),
+                    (Some(_), None) => return Err("a network of many producers: this one needs its producer_index".into()),
+                };
+                (me, Role::Sequencer(Box::new(Sequencer::open(&mut common, cfg, key()?, replay)?)))
+            }
             RoleKind::Committee => {
                 let i = cfg.member_index.ok_or("committee role requires member_index")?;
                 let secret = load_secret_32(cfg.member_master_seed_file.as_ref().ok_or("committee role requires member_master_seed_file")?)?;
                 let m = Member::new(&handoff, i, &secret, 0..manifest.max_seqs_per_epoch, manifest.max_rounds, manifest.ticket_bits).map_err(why)?;
-                (PeerId::Committee(i), Role::Committee(Box::new(Seat::open(&common, m, key()?, replay)?)))
+                let slots = common.slots.as_ref().map(|s| s.secrets(i, &secret)).transpose()?.unwrap_or_default();
+                (PeerId::Committee(i), Role::Committee(Box::new(Seat::open(&common, m, slots, key()?, replay)?)))
             }
             RoleKind::Prover => {
                 let id = cfg.prover_id.unwrap_or(0);
@@ -589,7 +663,7 @@ impl NodeCore {
                 (c.now_ms, c.l1_slot) = (c.now_ms.max(now_ms), c.l1_slot.max(l1_slot));
                 match &mut self.of {
                     Role::Sequencer(s) => s.tick(c, wal),
-                    Role::Committee(s) => Ok(s.tick(c)),
+                    Role::Committee(s) => s.tick(c, wal),
                     Role::Prover(w) => w.tick(c),
                     Role::Watchtower(t) => t.look(c),
                     Role::LightClient(f) => Ok(f.tick(c, None)),
@@ -601,14 +675,18 @@ impl NodeCore {
                 if c.l1.as_ref().is_some_and(|old| (l1.slot, l1.seq) < (old.slot, old.seq)) {
                     return Ok(vec![]);
                 }
+                let lacks = c.chain.as_mut().map(|k| k.observe(&l1)).transpose()?.flatten();
                 c.l1 = Some(l1);
+                let ask = |root| [send(c.maker(c.now_ms / c.retry_ms()), WireMsg::FetchStakes { root }), to_all(BroadcastTarget::AllCommittee, WireMsg::FetchStakes { root })];
+                let mut out: Effects = lacks.into_iter().flat_map(ask).collect();
                 c.let_go();
-                match &mut self.of {
-                    Role::Sequencer(s) => s.on_l1(c, wal),
-                    Role::Prover(w) => w.tick(c),
-                    Role::Watchtower(t) => t.look(c),
-                    _ => Ok(vec![]),
-                }
+                out.extend(match &mut self.of {
+                    Role::Sequencer(s) => s.on_l1(c, wal)?,
+                    Role::Prover(w) => w.tick(c)?,
+                    Role::Watchtower(t) => t.look(c)?,
+                    _ => vec![],
+                });
+                Ok(out)
             }
             NodeIn::ProverCompleted(output) => match &mut self.of {
                 // Of the sequencer's own thread, which has no number among the provers.
@@ -616,6 +694,29 @@ impl NodeCore {
                 Role::Prover(w) => w.on_output(c, output),
                 _ => Ok(vec![]),
             },
+            NodeIn::SlotProved { seq, slot, proof } => match &mut self.of {
+                Role::Sequencer(s) => s.on_slot_proved(c, wal, seq, slot, proof),
+                _ => Ok(vec![]),
+            },
+            NodeIn::Net { from, msg: WireMsg::FetchChain { from: first } } => {
+                let blocks = c.blocks(from, first);
+                Ok(match &self.of {
+                    Role::Sequencer(s) if blocks.is_empty() => s.last_locked(first).map(|m| send(from, m)).into_iter().collect(),
+                    _ => blocks,
+                })
+            }
+            NodeIn::Net { msg: WireMsg::LockedBatch { batch_wire_hex, lock_cert_hex, block_hex, .. }, .. } if !matches!(self.of, Role::Sequencer(_)) => {
+                c.on_locked(&batch_wire_hex, &lock_cert_hex, &block_hex)
+            }
+            NodeIn::Net { from, msg: WireMsg::FetchStakes { root } } => {
+                let of = c.chain.as_ref().and_then(|k| k.stakes_of(&root));
+                Ok(of.map(|places| send(from, WireMsg::Stakes { places })).into_iter().collect())
+            }
+            NodeIn::Net { msg: WireMsg::Stakes { places }, .. } => match (&mut c.chain, &c.l1) {
+                (Some(k), Some(l1)) => k.told_stakes(&places, l1).map(|()| vec![]),
+                _ => Err("this node asked for no stakes".into()),
+            },
+            NodeIn::Net { from, msg: WireMsg::ChainBlocks { blocks_hex } } => c.on_blocks(from, &blocks_hex),
             NodeIn::Net { from, msg } => match &mut self.of {
                 Role::Sequencer(s) => s.on_msg(c, wal, from, msg),
                 Role::Committee(s) => s.on_msg(c, wal, from, msg),
@@ -653,6 +754,10 @@ impl NodeCore {
                 Role::Sequencer(s) => return Ok(s.ticket_keys(c, req_id, seq, round, ticket)),
                 _ => Err("the sequencer gathers the members' keys".into()),
             },
+            RpcRequest::GetSlotColumns => match &self.of {
+                Role::Sequencer(s) => s.slot_columns(c),
+                _ => Err("the sequencer knows the next batch".into()),
+            },
             RpcRequest::ReportPreconf { instance_hex, slot, seq, digest_hex, signature_hex } => match &mut self.of {
                 Role::Watchtower(t) => {
                     let mut out = t.on_msg(c, &mut self.wal, WireMsg::PreconfGossip { instance_hex, slot, seq, digest_hex, signature_hex });
@@ -677,6 +782,11 @@ impl NodeCore {
         let mut v = json!({
             "role": self.role.as_str(), "peer": self.peer_id, "epoch": c.env.epoch, "certified_seq": c.views.last_key_value().map(|v| *v.0),
             "l1_seq": c.l1.as_ref().map(|l| l.seq), "l1_slot": c.l1_slot, "wal_records": self.wal.next_seq(), "wal_bytes": self.wal.bytes(),
+            "chain": c.chain.as_ref().map(|k| {
+                let (s, slot) = (k.tip().summary, k.slot(c.l1_slot));
+                json!({ "length": s.chain_length, "slot": s.global_slot, "slot_now": slot, "epoch": s.epoch, "min_window_density": s.min_window_density,
+                        "tip_hex": hex::encode(&wide(&k.tip().root())[..32]) })
+            }),
             "vault": c.vault(), "shows_settled": c.last_settled().is_none_or(|s| c.views.contains_key(&s)),
         });
         let more = match &self.of {
@@ -690,6 +800,11 @@ impl NodeCore {
             v.extend(more);
         }
         v
+    }
+
+    /// The chain of blocks, in a network of many producers.
+    pub fn chain(&self) -> Option<&Chain> {
+        self.common.chain.as_ref()
     }
 
     /// The last certified batch this node has checked.

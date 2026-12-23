@@ -346,6 +346,31 @@ impl BatchTracker {
         self.next_batch
     }
 
+    /// Check an opened column of `(batch, id)` against its member's root, and take its key.
+    fn column(&self, setup: &Setup, id: &Hash, batch: usize, col: &SilentColumn, keys: &mut [Option<Vector>]) -> Result<(), DirFreeError> {
+        let j = col.member;
+        if j >= keys.len() || col.u_bytes.len() != setup.k * D * setup.bits / 8 {
+            return Err(DirFreeError::InvalidSilentColumn(j));
+        }
+        if keys[j].is_some() {
+            return Err(DirFreeError::DuplicateMember(j));
+        }
+        if col.path.len() != self.depth {
+            return Err(DirFreeError::BadMerkleProof(j));
+        }
+        let u = vectors(unpack(&col.u_bytes, setup.bits), setup.k);
+        if u.iter().flatten().any(|&v| v >= setup.ring.q) {
+            return Err(DirFreeError::InvalidSilentColumn(j));
+        }
+        let c_idx = challenge_index(setup, id, j);
+        let leaf = u_leaf(batch, c_idx, &col.u_bytes);
+        if verify_merkle(leaf, batch * CHALLENGES + c_idx, &col.path) != self.roots[j] {
+            return Err(DirFreeError::BadMerkleProof(j));
+        }
+        keys[j] = Some(u);
+        Ok(())
+    }
+
     /// Check a batch's witness and key part against the roots. The count of
     /// used pairs moves exactly when the batch has orders and is accepted.
     pub fn verify_slot(
@@ -389,7 +414,6 @@ impl BatchTracker {
 
         let mut u_keys: Vec<Option<Vector>> = vec![None; n];
         let rel_bytes = setup.k * D * 4 / 8;
-        let col_bytes = setup.k * D * setup.bits / 8;
 
         // u_i = A^T z_i + z'_i (mod q) for the releasing members.
         for auth in releases {
@@ -424,36 +448,9 @@ impl BatchTracker {
 
         // An opened column for each of the others.
         for col in silent {
-            let j = col.member;
-            if j >= n || col.u_bytes.len() != col_bytes {
-                return Err(DirFreeError::InvalidSilentColumn(j));
-            }
-            if u_keys[j].is_some() {
-                return Err(DirFreeError::DuplicateMember(j));
-            }
-            if col.path.len() != self.depth {
-                return Err(DirFreeError::BadMerkleProof(j));
-            }
-            let u = vectors(unpack(&col.u_bytes, setup.bits), setup.k);
-            if u.iter().flatten().any(|&v| v >= setup.ring.q) {
-                return Err(DirFreeError::InvalidSilentColumn(j));
-            }
-            let c_idx = challenge_index(setup, &spec.id, j);
-            let leaf = u_leaf(*batch, c_idx, &col.u_bytes);
-            let merkle_idx = (*batch * CHALLENGES) + c_idx;
-            if verify_merkle(leaf, merkle_idx, &col.path) != self.roots[j] {
-                return Err(DirFreeError::BadMerkleProof(j));
-            }
-            u_keys[j] = Some(u);
+            self.column(setup, &spec.id, *batch, col, &mut u_keys)?;
         }
-
-        let mut all_u = Vec::with_capacity(n);
-        for (i, slot_u) in u_keys.into_iter().enumerate() {
-            let Some(u) = slot_u else {
-                return Err(DirFreeError::MissingMember(i));
-            };
-            all_u.push(u);
-        }
+        let all_u = all_of(u_keys)?;
 
         // The key part against u_0..u_{N-1}.
         let opened =
@@ -461,6 +458,25 @@ impl BatchTracker {
         self.next_batch += 1;
         Ok(opened)
     }
+}
+
+/// Every member's key, or who is missing.
+fn all_of(keys: Vec<Option<Vector>>) -> Result<Vec<Vector>, DirFreeError> {
+    let one = |(i, u): (usize, Option<Vector>)| u.ok_or(DirFreeError::MissingMember(i));
+    keys.into_iter().enumerate().map(one).collect()
+}
+
+/// The members' public keys for `(batch, id)`, from an opened column of each under its root.
+pub(crate) fn public_keys(setup: &Setup, roots: &[Hash], epoch_slots: usize, id: &Hash, batch: usize, columns: &[SilentColumn]) -> Result<Vec<Vector>, DirFreeError> {
+    let tracker = BatchTracker::new(roots.to_vec(), epoch_slots)?;
+    if roots.len() != setup.n || batch >= epoch_slots {
+        return Err(DirFreeError::Parameters);
+    }
+    let mut keys = vec![None; roots.len()];
+    for c in columns {
+        tracker.column(setup, id, batch, c, &mut keys)?;
+    }
+    all_of(keys)
 }
 
 fn check_release_against_u(setup: &Setup, u: &[Poly], r: &Release) -> Result<Vector, Error> {

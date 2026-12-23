@@ -242,7 +242,7 @@ fn a_sequencer_killed_at_each_transaction_ends_its_settlement() {
     wire.change(|p| p.lossy = false);
 
     let end = n.see();
-    assert_eq!((end.seq, end.bonded, end.seated), (begun.seq + batches, bond, true));
+    assert_eq!((end.seq, end.bonded, end.convicted), (begun.seq + batches, bond, false));
     let cost = purse_before - purse() - (total - paid_before);
     assert!(cost <= batches * calm + cuts * (rent / 4), "{cost} lamports for {batches} batches of {calm} and {cuts} cuts");
     assert_eq!(n.node(&n.tower, "/status").unwrap()["equivocation"], false, "it promised no batch twice");
@@ -437,7 +437,7 @@ fn what_is_bent_is_refused_and_only_who_signed_it_pays() {
     alarms.find("the watchtower to say so", |e| matches!(e, WsEvent::WatchtowerAlert { kind, .. } if kind == "zoda_strip").then_some(()));
     assert_eq!(n.node(&n.gateway, "/state").unwrap(), state);
     let now = n.see();
-    assert_eq!((now.bonded, now.seated, now.dregg_supply), (begun.bonded, true, begun.dregg_supply), "nobody has paid for any of it");
+    assert_eq!((now.bonded, now.convicted, now.dregg_supply), (begun.bonded, false, begun.dregg_supply), "nobody has paid for any of it");
 
     // Every node says how it stands.
     let (ok, said) = n.tool(&["status", "--manifest", &n.file("network.toml")]);
@@ -458,8 +458,8 @@ fn what_is_bent_is_refused_and_only_who_signed_it_pays() {
 
     // The operator promises another batch at a number it promised before.
     let promise = |digest: [u8; 32]| {
-        let p = Preconf { instance: n.vault(), seq: now.seq + 5, digest };
-        let m = json!({ "instance_hex": hex::encode(p.instance), "seq": p.seq, "digest_hex": hex::encode(digest), "signature_hex": hex::encode(operator.sign(&p.to_bytes()).to_bytes()) });
+        let p = Preconf { instance: n.vault(), slot: 1 << 40, seq: now.seq + 5, digest };
+        let m = json!({ "instance_hex": hex::encode(p.instance), "slot": p.slot, "seq": p.seq, "digest_hex": hex::encode(digest), "signature_hex": hex::encode(operator.sign(&p.to_bytes()).to_bytes()) });
         ask("POST", &format!("{}/watchtower/preconf", n.tower), Some(&m)).unwrap()
     };
     promise([1; 32]);
@@ -468,6 +468,6 @@ fn what_is_bent_is_refused_and_only_who_signed_it_pays() {
     let (salt, was) = (n.salt(), n.balances(&[home]));
     let seq = n.act(|slot| n.transfer(salt, &alice, To::Above(home), 1_000_000, None, slot));
     n.paid_out(seq, &[(home, 1_000_000)], &was);
-    assert!(!n.see().seated && !n.see().frozen);
+    assert!(n.see().convicted && !n.see().frozen);
     println!("the operator has lost its bond, and batch {seq} settled without it");
 }

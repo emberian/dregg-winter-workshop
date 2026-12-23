@@ -32,6 +32,10 @@ impl RoleKeys {
         let named = |s: String| Some(s);
         let none = RoleKeys { secret: None, payer: None, master: None, beside: None };
         match role {
+            // A producer beside the first pays for its transactions itself.
+            RoleKind::Sequencer if index > 0 => {
+                RoleKeys { secret: named(format!("producer-{index}.key")), payer: named(format!("producer-{index}.key")), ..none }
+            }
             RoleKind::Sequencer => {
                 RoleKeys { secret: named("operator.key".into()), payer: named("payer.key".into()), beside: named("faucet.key".into()), ..none }
             }
@@ -66,6 +70,7 @@ pub(crate) fn role_config(role: RoleKind, index: u32, bind_addr: String, keys: &
         member_index: (role == RoleKind::Committee).then_some(index),
         member_master_seed_file: at(files.master),
         prover_id: (role == RoleKind::Prover).then_some(index),
+        producer_index: (role == RoleKind::Sequencer).then_some(index),
         gpu,
         span_batch_target: 1,
         poll_interval_ms: 100,
@@ -86,6 +91,7 @@ impl ClusterNodeSpec {
         match self.role {
             RoleKind::Committee => self.member_index.unwrap_or(0),
             RoleKind::Prover => self.prover_id.unwrap_or(0),
+            RoleKind::Sequencer => self.producer_index.unwrap_or(0),
             _ => 0,
         }
     }
@@ -118,6 +124,7 @@ fn validate(m: &ClusterManifest, network: &NetworkManifest) -> Result<(), String
     }
     plain("cluster_name", &m.cluster_name, "._-")?;
     let (mut names, mut dirs, mut members, mut provers) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    let mut producers = BTreeSet::new();
     let mut ports: BTreeMap<(&str, u16), Vec<SocketAddr>> = BTreeMap::new();
     for n in &m.nodes {
         let of = |what: &str| format!("node {}: {what}", n.unit_name);
@@ -159,6 +166,15 @@ fn validate(m: &ClusterManifest, network: &NetworkManifest) -> Result<(), String
                     return Err(of(&format!("prover {i} runs twice")));
                 }
             }
+            RoleKind::Sequencer => {
+                let i = n.producer_index.unwrap_or(0);
+                if i as usize >= network.producers.as_ref().map_or(1, |p| p.list.len()) {
+                    return Err(of(&format!("the network has no producer {i}")));
+                }
+                if !producers.insert(i) {
+                    return Err("two sequencers of one operator's key would promise against each other".into());
+                }
+            }
             _ => {}
         }
     }
@@ -166,11 +182,8 @@ fn validate(m: &ClusterManifest, network: &NetworkManifest) -> Result<(), String
     if !missing.is_empty() {
         return Err(format!("no host runs committee members {missing:?}"));
     }
-    match m.nodes.iter().filter(|n| n.role == RoleKind::Sequencer).count() {
-        1 => Ok(()),
-        0 => Err("no host runs the sequencer".into()),
-        _ => Err("two sequencers of one operator's key would promise against each other".into()),
-    }
+    // Of many producers any may run elsewhere. The one sequencer has to run.
+    if producers.is_empty() { Err("no host runs the sequencer".into()) } else { Ok(()) }
 }
 
 fn url_ok(url: &str) -> bool {
@@ -302,7 +315,15 @@ pub fn emit_systemd_deployment(manifest: &ClusterManifest, out_dir: &Path) -> Re
     for n in &manifest.nodes {
         let url = n.public_url.trim_end_matches('/').to_string();
         match n.role {
-            RoleKind::Sequencer => network.sequencer_url = url,
+            RoleKind::Sequencer => {
+                let i = n.producer_index.unwrap_or(0);
+                if let Some(p) = network.producers.as_mut().and_then(|p| p.list.get_mut(i as usize)) {
+                    p.endpoint = url.clone();
+                }
+                if i == 0 {
+                    network.sequencer_url = url;
+                }
+            }
             RoleKind::LightClient => network.light_client_url = url,
             RoleKind::Watchtower => network.watchtower_urls.push(url),
             RoleKind::Committee => {

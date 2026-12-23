@@ -52,6 +52,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::config::{L1ExecutionKind, NetworkManifest, decode_hex_exact};
+use crate::slots::slot_fees;
 use crate::wire::{BinReader, BinWriter, MempoolAction, ShieldedRecordWire, decode_onetime_sig, read_claim_proof, read_vk_desc};
 
 /// Lamports a batch's proposer takes of a clearing of shielded swaps.
@@ -133,6 +134,8 @@ pub struct Env {
     pub pool: Option<PoolEnv>,
     /// L1 runs this vault's batches or checks their proofs, and takes nobody's word for what they leave to be shown: they leave nothing.
     pub claimless: bool,
+    /// Bytes of a batch's key set of slot encryption. Zero: the committee has no such keys.
+    pub key_set: u64,
     /// What a proof for this vault has room for, where L1 checks proofs. A batch with more would never settle, nor any after it.
     room: Option<SemTileCounts>,
     /// Signs the faucet's payments. A node without it does not check their signature here: the claim's proof shows it.
@@ -162,6 +165,7 @@ impl Env {
             solana,
             pool: PoolEnv::of(m)?,
             claimless: m.execution != L1ExecutionKind::CommitteeFastPath,
+            key_set: 0,
             room: match &m.execution {
                 L1ExecutionKind::L1ZkProof { room, .. } => Some(crate::core::room(crate::l1::room_name(room))?),
                 _ => None,
@@ -521,6 +525,9 @@ pub struct PublicItem {
 pub struct PublicPart {
     /// The slot of the ledger that the batch is the block of.
     pub slot: u64,
+    /// The number of the first entry it takes from L1's queue.
+    #[serde(default)]
+    pub inbox: u64,
     /// L1's next entries, each [`Entry::to_bytes`] in hex.
     pub deposits: Vec<String>,
     pub items: Vec<PublicItem>,
@@ -556,6 +563,16 @@ impl PublicPart {
 /// Lamports a sealed order pays: its bytes and the trace bits it asks for, a margin and the tip.
 pub fn blind_fee(prices: &Prices, ciphertext: usize, bits: u64, tip: u64) -> Option<u64> {
     quote(prices, &Usage { bytes: ciphertext as u64 + 256, bits }, tip)?.total().filter(|n| *n < LIMIT)
+}
+
+/// An order of a locked batch, opened.
+#[derive(Clone, Debug)]
+pub struct Unsealed {
+    pub order: SealedOrder,
+    /// `None`: what was sealed is no payload.
+    pub holds: Option<Payload>,
+    /// Nothing makes its ciphertext, and the batch's key set was published to show it: it pays for that.
+    pub void: bool,
 }
 
 /// The trace bits of a transfer with `legs` accounts and `exits` payments out.
@@ -1271,17 +1288,23 @@ impl Draft {
     }
 
     /// The fee of a sealed order, paid by its payer's leg. `Err` when the payer cannot, or signed another.
-    pub fn pay_blind(&mut self, env: &mut Env, prices: &Prices, o: &SealedOrder) -> Result<u64, String> {
-        let lamports = blind_fee(prices, o.ciphertext.len(), o.bits, o.tip).ok_or("an amount")?;
+    pub fn pay_blind(&mut self, env: &mut Env, prices: &Prices, o: &SealedOrder, void: bool) -> Result<u64, String> {
+        let (lamports, message, signature) = match &o.void {
+            None => (blind_fee(prices, o.ciphertext.len(), o.bits, o.tip).ok_or("an amount")?, &o.fee, o.fee_signature),
+            Some((m, s)) => {
+                let [fee, all] = slot_fees(prices, env.key_set, o.ciphertext.len(), o.bits, o.tip).ok_or("an amount")?;
+                if void { (all, m, *s) } else { (fee, &o.fee, o.fee_signature) }
+            }
+        };
         let pay = |env: &Env, w: &mut Work| {
             let key = key_of(&o.payer);
             let v = vk_account(w.batch.ledger(), &key)?;
             let com = narrow(&v.commitment).ok_or("a commitment")?;
-            if blind_fee_message(&env.inst, &o.payer, &com, v.nonce, w.slot(), &o.ciphertext, lamports) != o.fee {
+            if blind_fee_message(&env.inst, &o.payer, &com, v.nonce, w.slot(), &o.ciphertext, lamports) != *message {
                 return Err("the fee is not of this ciphertext, price, slot and nonce".to_string());
             }
             let legs = vec![leg(key, com, -signed(lamports)?, (NATIVE, 0), Auth::Claimed)];
-            let proof = Proof::Signed { desc: VkDesc::Signer(o.payer), signature: o.fee_signature };
+            let proof = Proof::Signed { desc: VkDesc::Signer(o.payer), signature };
             w.run(&Transaction { salt: fee_salt(&o.ciphertext), legs, fee: lamports, ..Transaction::default() }, vec![proof])
         };
         self.w = tried(env, &self.w, pay, true)?.0;
@@ -1346,12 +1369,15 @@ pub struct Assembled {
 }
 
 /// Make the batch after `pre`. With `prove`, the proposer's proofs of its own legs are made too; the header is the same without.
-pub fn assemble(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[(SealedOrder, Option<Payload>)], prove: bool) -> Result<Assembled, String> {
+pub fn assemble(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], prove: bool) -> Result<Assembled, String> {
     // A node that cannot check a payment says so. If it left the payment out, it would make another batch than the others.
     if public.items.iter().any(|i| matches!(i.action, MempoolAction::TreasuryPay { .. })) && !env.lacks(&pre.admitted)?.is_empty() {
         return Err("a treasury pays under a circuit whose certificate this node lacks".into());
     }
-    let mut d = Draft::new(env, pre, &public.entries()?)?;
+    // What was locked is made, whatever its proposer put in it, or no batch would ever follow: entries that are not the next ones, or more than a batch
+    // can send back, are not taken in.
+    let next = public.entries().ok().filter(|_| public.inbox == pre.ledger.inbox).unwrap_or_default();
+    let mut d = Draft::new(env, pre, &next).or_else(|_| Draft::new(env, pre, &[]))?;
     // Results stay by the item's place in the public part.
     let mut results: Vec<Result<Value, String>> = Vec::new();
     let mut placed = Vec::new();
@@ -1370,8 +1396,8 @@ pub fn assemble(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[(S
     let told = std::mem::take(&mut d.results);
     results.iter_mut().zip(&placed).filter(|(_, p)| **p).zip(told).for_each(|((r, _), t)| *r = t);
     let prices = public.prices();
-    let paid: Vec<bool> = blind.iter().map(|(o, _)| d.pay_blind(env, &prices, o).is_ok()).collect();
-    let ran = blind.iter().zip(paid).map(|((o, p), paid)| paid && p.as_ref().is_some_and(|p| d.run_blind(env, o.bits, p).is_ok())).collect();
+    let paid: Vec<bool> = blind.iter().map(|b| d.pay_blind(env, &prices, &b.order, b.void).is_ok()).collect();
+    let ran = blind.iter().zip(paid).map(|(b, paid)| paid && b.holds.as_ref().is_some_and(|p| d.run_blind(env, b.order.bits, p).is_ok())).collect();
 
     let deposits = d.deposits;
     let Work { batch, proofs, notes_at, mut state, gone } = d.w;
@@ -1532,13 +1558,14 @@ mod tests {
     }
 
     impl Two {
-        fn batch(&mut self, deposits: &[([u8; 32], u64)], actions: Vec<MempoolAction>, blind: &[(SealedOrder, Option<Payload>)]) -> Assembled {
+        fn batch(&mut self, deposits: &[([u8; 32], u64)], actions: Vec<MempoolAction>, blind: &[Unsealed]) -> Assembled {
             self.take(deposits.iter().map(|(to, n)| Entry { of: Deposit::value(*n, solana_key(to)), brings: vec![] }).collect(), actions, blind)
         }
 
-        fn take(&mut self, entries: Vec<Entry>, actions: Vec<MempoolAction>, blind: &[(SealedOrder, Option<Payload>)]) -> Assembled {
+        fn take(&mut self, entries: Vec<Entry>, actions: Vec<MempoolAction>, blind: &[Unsealed]) -> Assembled {
             let public = PublicPart {
                 slot: self.state.tip.slot + 1,
+                inbox: self.state.ledger.inbox,
                 deposits: entries.iter().map(|e| hex::encode(e.to_bytes())).collect(),
                 items: actions
                     .into_iter()
@@ -1748,12 +1775,12 @@ mod tests {
             let (ciphertext, bits) = (vec![0xEE; 300], transfer_bits(1, 1));
             let lamports = blind_fee(&Prices { byte: 1, bit: 1, margin: 1_000 }, 300, bits, 7).unwrap();
             let fee = blind_fee_message(inst, &me, &plain, nonce, slot, &ciphertext, lamports);
-            (SealedOrder { ticket: 0, payer: me, ciphertext, bits, tip: 7, fee_signature: user.sign(&fee).to_bytes(), fee, signature: [0; 64] }, lamports)
+            (SealedOrder { ticket: 0, payer: me, ciphertext, bits, tip: 7, fee_signature: user.sign(&fee).to_bytes(), fee, void: None, signature: [0; 64] }, lamports)
         };
         let inst = t.member.inst;
         // One more swap of the same note, and an order with another's signature, are refused and change nothing.
         let (garbage, fee) = sealed(1, slot, &inst);
-        let a = t.batch(&[], vec![swap(&x), swap(&x), trade([1; 64]), trade(signature)], &[(garbage, None)]);
+        let a = t.batch(&[], vec![swap(&x), swap(&x), trade([1; 64]), trade(signature)], &[Unsealed { order: garbage, holds: None, void: false }]);
         assert_eq!(a.results.iter().map(Result::is_ok).collect::<Vec<_>>(), [true, false, false, true]);
         assert_eq!(a.ran, [false]);
         let v = t.state.ledger.get(&key).unwrap().as_vk().unwrap().clone();

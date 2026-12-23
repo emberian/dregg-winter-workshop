@@ -769,7 +769,7 @@ impl<'a> Sim<'a> {
             ciphertext[at] ^= 1 << self.rng.below(8);
         }
         let bits = if kind == Kind::Heavy { 1 } else { economics::trace_bits(6, if self.cfg.token.is_some() { 105 } else { 0 }) };
-        let mut o = SealedOrder { ticket, payer: me, ciphertext, bits, tip: self.rng.below(20_000), fee: Vec::new(), fee_signature: [0; 64], signature: [0; 64] };
+        let mut o = SealedOrder { ticket, payer: me, ciphertext, bits, tip: self.rng.below(20_000), fee: Vec::new(), fee_signature: [0; 64], void: None, signature: [0; 64] };
         o.fee = order_fee(self.chain(), &self.roles, &o).ok_or("a fee")?;
         o.fee_signature = by.sign(&o.fee).to_bytes();
         o.signature = by.sign(&o.digest(lane)).to_bytes();
@@ -993,8 +993,8 @@ impl<'a> Sim<'a> {
             // One order is left out: its sender, or the sequencer, or the network.
             let left = (!orders.is_empty()).then(|| orders.remove(self.rng.below(orders.len() as u64) as usize));
             let (kinds, orders): (Vec<_>, Vec<_>) = orders.into_iter().unzip();
-            let (batch, avail) = BlindBatch::new(lane, self.last, orders, next.to_vec(), public).map_err(text("a batch"))?;
-            batch.check(&self.seats.com, &self.last, &self.holders, &avail).map_err(text("an honest batch"))?;
+            let (batch, avail) = BlindBatch::new(lane, self.last, 0, orders, next.to_vec(), public).map_err(text("a batch"))?;
+            batch.check(&self.seats.com, &self.last, 0, &self.holders, &avail).map_err(text("an honest batch"))?;
             ensure!(BlindBatch::sample_ok(&batch.root(), &batch.zoda, &avail), "a light client's sample");
             for o in &batch.orders {
                 ensure!(order_fee(self.chain(), &self.roles, o).as_ref() == Some(&o.fee), "an order's fee");
@@ -1056,9 +1056,9 @@ impl<'a> Sim<'a> {
         let mut b = batch.clone();
         b.orders[0] = copy;
         let mut holders = self.holders.clone();
-        ensure!(matches!(b.check(&self.seats.com, &self.last, &holders, avail), Err(BlindError::Order(0, "the ticket is another's"))), "a copy at another's ticket");
+        ensure!(matches!(b.check(&self.seats.com, &self.last, 0, &holders, avail), Err(BlindError::Order(0, "the ticket is another's"))), "a copy at another's ticket");
         holders[b.orders[0].ticket as usize] = addr(&thief);
-        ensure!(matches!(b.check(&self.seats.com, &self.last, &holders, avail), Err(BlindError::Order(0, "sealed for another payer"))), "a copied ciphertext");
+        ensure!(matches!(b.check(&self.seats.com, &self.last, 0, &holders, avail), Err(BlindError::Order(0, "sealed for another payer"))), "a copied ciphertext");
         self.out.copies_refused += 1;
         Ok(())
     }

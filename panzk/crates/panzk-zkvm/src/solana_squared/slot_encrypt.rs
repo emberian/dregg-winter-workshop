@@ -254,6 +254,11 @@ impl Setup {
         2 + self.k * D * 4 / 8
     }
 
+    /// Bytes of a key set of `t` releases, with their count.
+    pub fn key_set_len(&self, t: usize) -> usize {
+        2 + t * self.release_entry_len()
+    }
+
     fn fits(&self, epoch: &Epoch, member: usize) -> bool {
         member < self.n && epoch.slots >= 1 && epoch.slots <= self.shape.ell
     }
@@ -292,6 +297,14 @@ impl Setup {
             )
             .expect("ternary samples");
         Ok((Registration { pairs, proof }, secrets))
+    }
+
+    /// The secrets that [`Setup::register_seeded`] makes from `seed`, for a member that has registered.
+    pub fn secrets(&self, epoch: &Epoch, member: usize, seed: Hash) -> Result<Vec<Secret>, Error> {
+        if !self.fits(epoch, member) {
+            return Err(Error::Registration(member));
+        }
+        Ok(self.build(member, self.samples(epoch, member, seed)).1)
     }
 
     fn samples(&self, epoch: &Epoch, member: usize, seed: Hash) -> Vec<Samples> {
