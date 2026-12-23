@@ -10,13 +10,17 @@ Solana's machine has no carry-less product and one-instruction arithmetic modulo
 therefore over a prime field, and what it has to say of the proofs before it is mostly products of `GF(2^192)`. This file is
 the reduction of such a product to one equation of a prime field's extension `E`.
 
-Write the elements of `K φ = GF(2)[X]/(φ)` as lists of bits. Over the *integers*,
+Write the elements of `K φ = GF(2)[X]/(φ)` as lists of small numbers, read modulo two. Over the *integers*,
 
     a(X) b(X) + q(X) φ(X) + c(X) = v(X) + 2 h(X)                                                           (∗)
 
-for some bits `q` (the quotient) and small `h` (the carries) exactly when `v = a b + c` in `K φ`. (∗) is an equation of polynomials
+for some `q` (the quotient) and `h` (the carries) exactly when `v = a b + c` in `K φ`. (∗) is an equation of polynomials
 with coefficients below the prime, so it holds in `ℤ[X]` when it holds modulo the prime, and it is checked at a random `β ∈ E`,
-where each side is a linear function of the committed bits.
+where each side is a linear function of the committed cells.
+
+Nothing in (∗) asks that a coefficient of `a`, `b`, `q` or `v` be a bit: it is read modulo two. What the reduction needs is that no
+coefficient of either side reaches the prime. So a cell is a digit below five, and a carry is three such digits, `h < 125`; an honest
+row has bits and `h ≤ 99`.
 
 * `product_of_identity`: (∗) gives `v = a b + c` in `K φ`.
 * `row_points`: where `v ≠ a b + c`, (∗) holds at no more than `D` points of `E`, whatever `q` and `h` are.
@@ -112,14 +116,33 @@ theorem evN_agree_le (p D : Nat) (hp : 0 < p)
   rw [getD_map_natToRing, getD_map_natToRing] at h
   exact hinj _ _ (getD_lt p hp P hP n) (getD_lt p hp Q hQ n) h
 
-/-- What the columns of one row are allowed to hold: bits, in no more places than the field has, and carries of seven bits. -/
+/-- A product of polynomials with coefficients up to `P` and up to `T`. -/
+theorem nMul_le_of : ∀ (p q : List Nat) (P T : Nat), (∀ c ∈ p, c ≤ P) → (∀ c ∈ q, c ≤ T) →
+    ∀ c ∈ nMul p q, c ≤ p.length * (P * T)
+  | [], _, _, _, _, _ => by simp [nMul]
+  | a :: p, q, P, T, hp, hq => by
+    intro c hc
+    rw [nMul] at hc
+    have ha : a ≤ P := hp a (by simp)
+    have h2 : ∀ c ∈ (0 :: nMul p q), c ≤ p.length * (P * T) := by
+      intro c hc
+      rcases List.mem_cons.mp hc with rfl | hc
+      · exact Nat.zero_le _
+      · exact nMul_le_of p q P T (fun c hc => hp c (by simp [hc])) hq c hc
+    have h3 := nAdd_le _ _ _ _ (nScale_le a T q hq) h2 c hc
+    have h4 : a * T ≤ P * T := Nat.mul_le_mul_right T ha
+    rw [List.length_cons, Nat.succ_mul]
+    omega
+
+/-- What the columns of one row are allowed to hold: digits below five, in no more places than the field has, and carries of three
+such digits. -/
 structure RowOk (d : Nat) (a b q c v h : List Nat) : Prop where
-  a1 : ∀ x ∈ a, x ≤ 1
-  b1 : ∀ x ∈ b, x ≤ 1
-  q1 : ∀ x ∈ q, x ≤ 1
-  c1 : ∀ x ∈ c, x ≤ 1
-  v1 : ∀ x ∈ v, x ≤ 1
-  h1 : ∀ x ∈ h, x ≤ 127
+  a1 : ∀ x ∈ a, x ≤ 4
+  b1 : ∀ x ∈ b, x ≤ 4
+  q1 : ∀ x ∈ q, x ≤ 4
+  c1 : ∀ x ∈ c, x ≤ 4
+  v1 : ∀ x ∈ v, x ≤ 4
+  h1 : ∀ x ∈ h, x ≤ 124
   al : a.length ≤ d
   bl : b.length ≤ d
   ql : q.length ≤ d
@@ -137,7 +160,7 @@ theorem length_modN (φ : Modulus GF2) : (modN φ).length = φ.low.length + 1 :=
   simp [modN, Modulus.full]
 
 theorem lhs_bounds (φ : Modulus GF2) {a b q c v h : List Nat} (r : RowOk φ.low.length a b q c v h) :
-    (lhs φ a b q c).length ≤ 2 * φ.low.length ∧ ∀ x ∈ lhs φ a b q c, x ≤ 2 * φ.low.length + 1 := by
+    (lhs φ a b q c).length ≤ 2 * φ.low.length ∧ ∀ x ∈ lhs φ a b q c, x ≤ 20 * φ.low.length + 4 := by
   have hd := φ.pos
   constructor
   · have h1 := length_nMul_le a b φ.low.length (φ.low.length - 1) r.al (by have := r.bl; omega)
@@ -146,29 +169,29 @@ theorem lhs_bounds (φ : Modulus GF2) {a b q c v h : List Nat} (r : RowOk φ.low
     rw [lhs, length_nAdd, length_nAdd]
     omega
   · intro x hx
-    have h1 : ∀ x ∈ nMul a b, x ≤ φ.low.length := fun x hx => by
-      have := nMul_le a b 1 r.a1 r.b1 x hx
-      have := r.al
+    have h1 : ∀ x ∈ nMul a b, x ≤ 16 * φ.low.length := fun x hx => by
+      have h := nMul_le_of a b 4 4 r.a1 r.b1 x hx
+      have := Nat.mul_le_mul_right (4 * 4) r.al
       omega
-    have h2 : ∀ x ∈ nMul q (modN φ), x ≤ φ.low.length := fun x hx => by
-      have := nMul_le q (modN φ) 1 r.q1 (modN_le φ) x hx
-      have := r.ql
+    have h2 : ∀ x ∈ nMul q (modN φ), x ≤ 4 * φ.low.length := fun x hx => by
+      have h := nMul_le_of q (modN φ) 4 1 r.q1 (modN_le φ) x hx
+      have := Nat.mul_le_mul_right (4 * 1) r.ql
       omega
     have := nAdd_le _ _ _ _ (nAdd_le _ _ _ _ h1 h2) r.c1 x hx
     omega
 
 theorem rhs_bounds {d : Nat} {a b q c v h : List Nat} (r : RowOk d a b q c v h) :
-    (rhs v h).length ≤ 2 * d ∧ ∀ x ∈ rhs v h, x ≤ 255 := by
+    (rhs v h).length ≤ 2 * d ∧ ∀ x ∈ rhs v h, x ≤ 252 := by
   constructor
   · have := r.vl
     have := r.hl
     rw [rhs, length_nAdd, nScale, List.length_map]
     omega
   · intro x hx
-    exact nAdd_le _ _ _ _ r.v1 (nScale_le 2 127 h r.h1) x hx
+    exact nAdd_le _ _ _ _ r.v1 (nScale_le 2 124 h r.h1) x hx
 
-/-- **One row.** Where the bits `v` are not `a b + c` in `K φ`, the sides of (∗) agree at fewer than `2 d` points. -/
-theorem row_points (φ : Modulus GF2) (p : Nat) (hp : 2 * φ.low.length + 1 < p) (hp' : 255 < p)
+/-- **One row.** Where `v` is not `a b + c` in `K φ`, the sides of (∗) agree at fewer than `2 d` points. -/
+theorem row_points (φ : Modulus GF2) (p : Nat) (hp : 20 * φ.low.length + 4 < p) (hp' : 252 < p)
     (hinj : ∀ a b : Nat, a < p → b < p → (natToRing a : E) = natToRing b → a = b)
     {a b q c v h : List Nat} (r : RowOk φ.low.length a b q c v h)
     (hne : reduce2phi φ v ≠ add (mul (reduce2phi φ a) (reduce2phi φ b)) (reduce2phi φ c))
@@ -197,12 +220,12 @@ structure At (φ : Modulus GF2) (N : Nat) (first second c last : List Nat) (V Q 
   step : ∀ i, i + 2 < N → evN β (lhs φ (V (i + 1)) (V i) (Q i) c) = evN β (rhs (V (i + 2)) (H i))
   last : evN β (V (N - 1)) = evN β last
 
-/-- Bits, `d` of them at most. -/
-def Bits (d : Nat) (l : List Nat) : Prop := (∀ x ∈ l, x ≤ 1) ∧ l.length ≤ d
+/-- Digits below five, `d` of them at most. A public value is given by its bits, which are such digits. -/
+def Digits (d : Nat) (l : List Nat) : Prop := (∀ x ∈ l, x ≤ 4) ∧ l.length ≤ d
 
-theorem ends_points (φ : Modulus GF2) (p : Nat) (hp : 1 < p)
+theorem ends_points (φ : Modulus GF2) (p : Nat) (hp : 4 < p)
     (hinj : ∀ a b : Nat, a < p → b < p → (natToRing a : E) = natToRing b → a = b)
-    {u v : List Nat} (hu : Bits φ.low.length u) (hv : Bits φ.low.length v) (hne : reduce2phi φ u ≠ reduce2phi φ v)
+    {u v : List Nat} (hu : Digits φ.low.length u) (hv : Digits φ.low.length v) (hne : reduce2phi φ u ≠ reduce2phi φ v)
     (S : List E) (hS : S.Nodup) :
     (S.filter fun β => decide (evN β u = evN β v)).length ≤ 2 * φ.low.length - 1 := by
   have hd := φ.pos
@@ -213,14 +236,14 @@ theorem ends_points (φ : Modulus GF2) (p : Nat) (hp : 1 < p)
     (fun h => hne (by rw [reduce2phi_eq_evN, reduce2phi_eq_evN]; exact evN_congr _ _ _ h)) S hS
 
 open Classical in
-/-- **A run.** When the committed bits are not a run between the public values, all the equations hold together at fewer than
-`2 d` points `β`, however many rows there are. -/
-theorem chain_points (φ : Modulus GF2) (p : Nat) (hp : 2 * φ.low.length + 1 < p) (hp' : 255 < p)
+/-- **A run.** When the committed digits, read modulo two, are not a run between the public values, all the equations hold together at
+fewer than `2 d` points `β`, however many rows there are. -/
+theorem chain_points (φ : Modulus GF2) (p : Nat) (hp : 20 * φ.low.length + 4 < p) (hp' : 252 < p)
     (hinj : ∀ a b : Nat, a < p → b < p → (natToRing a : E) = natToRing b → a = b)
     (N : Nat) (first second c last : List Nat) (V Q H : Nat → List Nat)
-    (hf : Bits φ.low.length first) (hs : Bits φ.low.length second) (hc : Bits φ.low.length c)
-    (hl : Bits φ.low.length last) (hV : ∀ i, Bits φ.low.length (V i)) (hQ : ∀ i, Bits φ.low.length (Q i))
-    (hH : ∀ i, (∀ x ∈ H i, x ≤ 127) ∧ (H i).length ≤ 2 * φ.low.length)
+    (hf : Digits φ.low.length first) (hs : Digits φ.low.length second) (hc : Digits φ.low.length c)
+    (hl : Digits φ.low.length last) (hV : ∀ i, Digits φ.low.length (V i)) (hQ : ∀ i, Digits φ.low.length (Q i))
+    (hH : ∀ i, (∀ x ∈ H i, x ≤ 124) ∧ (H i).length ≤ 2 * φ.low.length)
     (hbad : ¬ Run φ N (reduce2phi φ first) (reduce2phi φ second) (reduce2phi φ c) (reduce2phi φ last)
       (fun i => reduce2phi φ (V i)))
     (S : List E) (hS : S.Nodup) :

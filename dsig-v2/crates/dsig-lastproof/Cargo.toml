@@ -10,7 +10,7 @@ resolver = "2"
 
 [dependencies]
 rayon = "1"
-sha3 = "0.10"
+sha2 = "0.10"
 
 [dev-dependencies]
 litesvm = "0.18.3"

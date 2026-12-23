@@ -100,10 +100,14 @@ fn a_table_that_is_not_a_run() {
         Chain::new(&so).check(&run.statement(), &prove(&plan, &run))
     };
     let whole = units(|_| ()).expect("a run");
-    let cell = units(|r| r.table[63 << 12 | 200] = true).expect_err("a cell that is not used");
-    let row = units(|r| r.table[9 << 12 | 77] ^= true).expect_err("a bit of a value");
-    assert_eq!(units(|r| r.table[30 << 12 | 256 + 5] ^= true), Err(row), "a bit of a quotient");
-    assert_eq!(units(|r| r.table[50 << 12 | 3 * 512 + 100] ^= true), Err(row), "a carry");
+    // A cell no equation reads may hold any digit, and no cell may hold anything else.
+    units(|r| r.table[63 << 11 | 200] = 4).expect("a digit in a cell that stands in no equation");
+    let cell = units(|r| r.table[63 << 11 | 200] = 5).expect_err("a cell that is not a digit");
+    assert_eq!(units(|r| r.table[50 << 11 | 2 * 512 + 100] += 5), Err(cell), "a carry's digit past four");
+    let row = units(|r| r.table[9 << 11 | 77] ^= 1).expect_err("a bit of a value");
+    assert_eq!(units(|r| r.table[9 << 11 | 77] += 2), Err(row), "a value's digit of the same parity");
+    assert_eq!(units(|r| r.table[30 << 11 | 256 + 5] ^= 1), Err(row), "a bit of a quotient");
+    assert_eq!(units(|r| r.table[50 << 11 | 3 * 512 + 100] ^= 1), Err(row), "a carry");
     let end = units(|r| r.values.last_mut().unwrap()[1] ^= 1 << 9).expect_err("another last value");
     println!("stopped after: cells {cell}, rows {row}, the end {end}; a run takes {whole}");
     // The cells' check comes first, then the rows', and the ends are in the last comparison.
@@ -122,9 +126,9 @@ fn a_run_of_256() {
 fn a_run_of_1024() {
     run_of(10);
 }
-/// As many products as the check of a SolanaSquared batch has. The prover takes some 30 GB.
+/// The prover takes some 7 GB.
 #[test]
-#[ignore = "30 GB"]
+#[ignore = "7 GB"]
 fn a_run_of_32768() {
     run_of(15);
 }

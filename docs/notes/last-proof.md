@@ -96,22 +96,43 @@ proved Johnson regime with 20 bits of grinding (`Plan.plans_sound`), the convent
 
 | Values | Units | Proof | Upload | The products alone on L1, at 1,241 |
 |---|---|---|---|---|
-| 64 | 644,548 | 66,960 B | 19 tx | 0.08M |
-| 256 | 754,983 | 78,480 B | 22 tx | 0.32M |
-| 1,024 | 939,099 | 99,888 B | 28 tx | 1.27M |
-| 32,768 | 1,360,640 | 147,632 B | 42 tx | 40.7M |
+| 64 | 591,277 | 55,040 B | 16 tx | 0.08M |
+| 256 | 676,657 | 64,784 B | 18 tx | 0.32M |
+| 1,024 | 877,065 | 87,232 B | 25 tx | 1.27M |
+| 32,768 | 1,378,298 | 143,304 B | 40 tx | 40.7M |
 
-The last row is as many products as the check of a batch has. Its table is `2^27` cells; proving it took 258 s and 28 GB on 16 cores, with a prover
-that is not tuned.
+A row of the table is 2,048 cells, each a digit below five: 192 for a value, 192 for its quotient, and three for each of 384 carries. Nothing in the
+identity asks for bits, only that no coefficient reach the prime, so one check of degree six says every cell is a digit, and a carry costs three cells where it
+cost seven. The table of 32,768 products is `2^26` cells.
 
-* **Lean, proved** (`Dsig/LastProof`): the product identity; the table of bits; both sum-checks against any prover; `accepted_run`: when the checks pass and
-  the opening is true of the committed table, the bits are a run between the public ends, or the coins fell in one of six cases whose shares are bounded and
-  sum to under `2^-170`.
+* **Lean, proved** (`Dsig/LastProof`): the product identity over digits read modulo two; the table; both sum-checks against any prover; `accepted_run`: when
+  the checks pass and the opening is true of the committed table, the digits are a run between the public ends, or the coins fell in one of six cases whose
+  shares are bounded and sum to under `2^-170`.
 * **Lean, the program** (`SolanaLift/LastProof`): the field, the transcript, the paths and the whole check as sBPF, assembled and read back by trjitt's loader and verifier.
-* **Rust** (`dsig-v2/crates/dsig-lastproof`): the prover, and the runs above, each with a changed bit in 9 places of the statement and 151 of the proof, all refused.
+* **Rust** (`dsig-v2/crates/dsig-lastproof`): the prover, and the runs above, each with a changed bit in 9 places of the statement and 151 of the proof, all refused;
+  tables with a cell that is no digit, or a row that is no product, are stopped by the check meant for them.
 
 Not proved: WHIR's soundness over a prime field, which `accepted_run` takes as its opening; that `X^6 - 31` is irreducible; that the public factors the program
 evaluates in closed form are the extensions the theorem names; that the program computes `Accepts` (the assembler's semantics has no system calls yet).
+
+## The prover
+
+32,768 products, on a 12900 with 22 threads that other builds were using (load 6 to 29), `/usr/bin/time`:
+
+| | Wall | Processor time | Memory |
+|---|---|---|---|
+| As first written (`7d9ad616e`) | 216 s | 2,977 s | 28.7 GB |
+| Now | 6.0 s | 104 s | 7.4 GB |
+
+Of the 216 s, 175 were three codes and their trees: the table's (63 s), the table's after the first six folds (97 s, at rate `2^-8`) and the next (15 s). The cells' check took
+17 s and the weights of the opening 16 s, both passes over `2^27` elements of the extension. What changed:
+
+* The second code is at rate `2^-6` and the third at `2^-8`; nine more rows are read for it.
+* A code's points are cosets of the roots of the word's own size, so a word of `2^20` coefficients is sixteen transforms of `2^20`, each in cache, and not one of `2^24`.
+* The trees and the transcript are SHA-256, which Solana charges as Keccak and processors have instructions for.
+* No pass is made over `2^26` elements of the extension. A cell is a digit, so a sum over cells is a sum of small multiples kept unreduced; the first three rounds of
+  the cells' check sort pairs, fours and eights of digits into classes that share a polynomial; the opening's weight is a sum of three products of a function of a
+  cell's first six bits and a function of the rest.
 
 ## What is left for the real one
 
@@ -119,5 +140,6 @@ evaluates in closed form are the extensions the theorem names; that the program 
    with 12 rounds, which halves it.
 2. Wiring: which value goes where. The binary verifier is already a list of operations that Lean emits; it becomes a fixed committed column, read by a memory
    argument.
-3. Carries by a lookup instead of seven bits each: a row falls from 3,065 cells to about 800.
-4. `2^27` to `2^28` cells of bits is what makes the prover slow. Point 3, or committing bits by a lattice, is the lever.
+3. The prover's time is the table's size. A lookup for the carries would bring a row to 1,024 cells only with a second commitment or some 280 more rounds of
+   sum-check on Solana (*estimate*: 0.3M units), which the transaction has no room for; digits of base ten and values packed three bits to a cell would, at a
+   check of degree eleven.

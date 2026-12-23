@@ -2,7 +2,7 @@
 /-!
 # `SolanaLift.LastProof.Plan` — the shape of a last proof: its opening, its transcript's order, where each part lies
 
-The statement is a run of `2^k` values of `GF(2^192)` (`Dsig.LastProof.Arith.Run`). Its table has `n = 12 + k` variables
+The statement is a run of `2^k` values of `GF(2^192)` (`Dsig.LastProof.Arith.Run`). Its table has `n = 11 + k` variables
 (`Dsig.LastProof.Table`). The proof commits to it over `F_p`, `p = 15 · 2^27 + 1`, and draws its challenges in
 `E = F_p[X]/(X^6 - 31)`, of `185.4` bits.
 
@@ -43,7 +43,7 @@ structure Plan where
 
 namespace Plan
 
-def n (p : Plan) : Nat := 12 + p.k
+def n (p : Plan) : Nat := 11 + p.k
 
 /-- Bytes of an element of `E`. -/
 def fe : Nat := 24
@@ -69,14 +69,14 @@ def roundBytes (p : Plan) (i : Nat) : Nat :=
 
 /-- Where the parts of the proof start, from its first byte. -/
 def cellsAt (p : Plan) : Nat := (32 <<< (p.rounds[0]!).cap) + fe
-def rowsAt (p : Plan) : Nat := p.cellsAt + 3 * fe * p.n + fe
+def rowsAt (p : Plan) : Nat := p.cellsAt + 6 * fe * p.n + fe
 def openAt (p : Plan) : Nat := p.rowsAt + 3 * fe * p.k + 5 * fe
 def roundAt (p : Plan) (i : Nat) : Nat := p.openAt + ((List.range i).map p.roundBytes).sum
 def bytes (p : Plan) : Nat := p.roundAt p.rounds.length + 2 * fe * p.fin
 
 /-- What names the plan in the transcript, and what the prover reads. -/
 def describe (p : Plan) : String :=
-  s!"lastproof/v1 k {p.k} fin {p.fin} grind {p.grind}" ++
+  s!"lastproof/v2 k {p.k} fin {p.fin} grind {p.grind}" ++
     String.join (p.rounds.map fun r => s!" round {r.k} {r.D} {r.t} {r.cap}")
 
 end Plan
@@ -107,12 +107,13 @@ def Plan.roundOk (p : Plan) (i : Nat) : Bool :=
 
 def Plan.sound (p : Plan) : Bool := p.ok && (List.range p.rounds.length).all p.roundOk
 
-/-- The plans, of `2^6`, `2^8`, `2^10` and `2^15` values. The check of a SolanaSquared batch over `GF(2^192)` has about `2^15` products. -/
-def plan6 : Plan := ⟨6, [⟨6, 18, 37, 6⟩, ⟨3, 19, 22, 5⟩, ⟨3, 17, 20, 5⟩, ⟨2, 10, 37, 6⟩], 4, 20⟩
-def plan8 : Plan := ⟨8, [⟨6, 20, 37, 6⟩, ⟨4, 20, 22, 5⟩, ⟨4, 17, 20, 5⟩, ⟨2, 10, 37, 6⟩], 4, 20⟩
-def plan10 : Plan := ⟨10, [⟨6, 21, 44, 6⟩, ⟨4, 21, 25, 5⟩, ⟨3, 19, 22, 5⟩, ⟨3, 17, 20, 5⟩, ⟨2, 10, 37, 6⟩], 4, 20⟩
-def plan15 : Plan :=
-  ⟨15, [⟨6, 25, 55, 6⟩, ⟨4, 25, 28, 5⟩, ⟨4, 23, 22, 5⟩, ⟨4, 20, 20, 5⟩, ⟨3, 17, 20, 5⟩, ⟨2, 10, 37, 6⟩], 4, 20⟩
+/-- The plans, of `2^6`, `2^8`, `2^10` and `2^15` values. The check of a SolanaSquared batch over `GF(2^192)` has more than `2^15` products.
+The first table of `plan15` is encoded at rate `2^-4` and the second at `2^-6`: the prover's time is the size of those two codes. The last
+table has six variables: sending its 64 coefficients is cheaper to check than one more round of rows. -/
+def plan6 : Plan := ⟨6, [⟨6, 17, 37, 6⟩, ⟨3, 18, 22, 5⟩, ⟨2, 17, 20, 5⟩], 6, 20⟩
+def plan8 : Plan := ⟨8, [⟨6, 19, 37, 6⟩, ⟨4, 19, 22, 5⟩, ⟨3, 17, 20, 5⟩], 6, 20⟩
+def plan10 : Plan := ⟨10, [⟨6, 20, 44, 6⟩, ⟨4, 20, 25, 5⟩, ⟨3, 18, 22, 5⟩, ⟨2, 17, 20, 5⟩], 6, 20⟩
+def plan15 : Plan := ⟨15, [⟨6, 24, 55, 6⟩, ⟨4, 22, 37, 5⟩, ⟨4, 20, 28, 5⟩, ⟨3, 20, 20, 5⟩, ⟨3, 17, 20, 5⟩], 6, 20⟩
 
 def plans : List Plan := [plan6, plan8, plan10, plan15]
 

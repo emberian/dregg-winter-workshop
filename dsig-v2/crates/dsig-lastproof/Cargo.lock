@@ -944,7 +944,7 @@ version = "0.1.0"
 dependencies = [
  "litesvm",
  "rayon",
- "sha3",
+ "sha2 0.10.9",
  "solana-account",
  "solana-address 2.8.0",
  "solana-compute-budget",

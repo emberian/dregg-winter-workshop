@@ -1,10 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The run, and its table of bits (`Dsig.LastProof.Table`).
+//! The run, and its table of digits (`Dsig.LastProof.Table`).
+
+use rayon::prelude::*;
 
 /// An element of `GF(2)[X]/(X^192 + X^7 + X^2 + X + 1)`, by its bits.
 pub type W = [u64; 3];
 
 const LOW: [usize; 4] = [0, 1, 2, 7];
+
+/// Cells of a row, as a logarithm.
+pub const ROW: usize = 11;
+/// Where a row keeps a quotient's digits, and the first digits of its carries; the other digits follow every `CARRIES` cells.
+pub const QUOTIENT: usize = 256;
+pub const CARRIES: usize = 512;
+/// Digits of a carry, in base `BASE`.
+pub const DIGITS: usize = 3;
+pub const BASE: u32 = 5;
 
 fn bit(a: &[u64], i: usize) -> bool {
     a[i / 64] >> (i % 64) & 1 == 1
@@ -41,24 +52,28 @@ pub struct Run {
     pub second: W,
     pub constant: W,
     pub values: Vec<W>,
-    pub table: Vec<bool>,
+    /// A digit below `BASE` a cell.
+    pub table: Vec<u8>,
 }
 
 impl Run {
     pub fn new(k: usize, first: W, second: W, constant: W) -> Run {
         let rows = 1usize << k;
         let mut values = vec![first, second];
-        let mut table = vec![false; rows << 12];
-        for r in 0..rows {
-            let v = values[r];
-            let cells = &mut table[r << 12..(r + 1) << 12];
-            (0..192).for_each(|i| cells[i] = bit(&v, i));
-            if r + 2 >= rows {
-                continue;
-            }
-            let a = values[r + 1];
-            let (next, q) = mul_add(&a, &v, &constant);
+        let mut quotients = vec![];
+        for r in 0..rows - 2 {
+            let (next, q) = mul_add(&values[r + 1], &values[r], &constant);
             values.push(next);
+            quotients.push(q);
+        }
+        let mut table = vec![0u8; rows << ROW];
+        table.par_chunks_exact_mut(1 << ROW).enumerate().for_each(|(r, cells)| {
+            let v = values[r];
+            (0..192).for_each(|i| cells[i] = bit(&v, i) as u8);
+            if r + 2 >= rows {
+                return;
+            }
+            let (a, q, next) = (values[r + 1], quotients[r], values[r + 2]);
             // The sides of the identity over the integers, less twice the carries.
             let mut sum = [0u32; 384];
             for i in (0..192).filter(|i| bit(&a, *i)) {
@@ -66,17 +81,21 @@ impl Run {
             }
             for i in (0..192).filter(|i| bit(&q, *i)) {
                 LOW.iter().chain(&[192]).for_each(|l| sum[i + l] += 1);
-                cells[256 + i] = true;
+                cells[QUOTIENT + i] = 1;
             }
             for i in 0..192 {
                 sum[i] += bit(&constant, i) as u32;
                 sum[i] -= bit(&next, i) as u32;
             }
             for (i, s) in sum.into_iter().enumerate() {
-                assert!(s % 2 == 0 && s < 256);
-                (0..7).for_each(|j| cells[512 * (j + 1) + i] = s >> (j + 1) & 1 == 1);
+                assert!(s % 2 == 0 && s / 2 < BASE.pow(DIGITS as u32));
+                let mut h = s / 2;
+                for j in 0..DIGITS {
+                    cells[CARRIES * (j + 1) + i] = (h % BASE) as u8;
+                    h /= BASE;
+                }
             }
-        }
+        });
         Run { first, second, constant, values, table }
     }
 

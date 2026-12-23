@@ -7,24 +7,25 @@ import Dsig.LastProof.Table
 The verifier (`SolanaLift.LastProof.Verifier`) holds a commitment to a table `T`, two transcripts of a sum-check, ten values, and one opening,
 of the combination of the ten by the powers of `γ`. `Accepts` is what it checks, the opening taken as true of `T`:
 
-* `cells`: the first sum-check ends on `eq(τ, z) t (t - used(z))`, for the value `t` it was sent;
+* `cells`: the first sum-check ends on `eq(τ, z) Z(t)`, `Z(t) = t (t - 1) (t - 2) (t - 3) (t - 4)`, for the value `t` it was sent;
 * `rows`: the second ends on `sel(r) (a v + φ q + c - w - h)`, for the five values it was sent;
 * `opened`: `Σ γ^j value_j` is `Σ γ^j truth_j`, where the truths are the linear functions of `T` the ten values are said to be, the
   ends of the run among them.
 
-`accepted_run`: when these hold and the bits of `T` are not a run between the public values, one of six things happened to the verifier's coins,
+`accepted_run`: when these hold and the digits of `T`, read modulo two, are not a run between the public values, one of six things happened to
+the verifier's coins,
 each of which has at most the stated share of them:
 
 | Case | Coins | Share of them, over `|S|` | Theorem |
 |---|---|---|---|
 | a false value among ten true sums | `γ` | `9` | `combination_points` |
-| a cell that is not a bit, hidden | `τ` | `n` | `cells_point` |
-| a false first sum-check that ends true | `z` | `3 n` | `cells_sumcheck` |
+| a cell that is not a digit, hidden | `τ` | `n` | `cells_point` |
+| a false first sum-check that ends true | `z` | `6 n` | `cells_sumcheck` |
 | a false run whose equations all hold at a point | `β` | `383` | `chain_points` |
 | a false row, hidden | `ρ` | `k` | `rows_point` |
 | a false second sum-check that ends true | `r` | `3 k` | `rows_sumcheck` |
 
-With `|E| > 2^185` and `n ≤ 27` each is below `2^-176`.
+With `|E| > 2^185` and `n ≤ 26` each is below `2^-176`.
 
 **What is not here.** That the opening's combination is true of one table `T` fixed by the commitment, but for the errors `Plan.sound` adds up, is the
 soundness of WHIR (ePrint 2024/1586, Theorem 5.2) with the mutual correlated agreement of ePrint 2026/2056, Theorem 5.12; it is not
@@ -116,17 +117,14 @@ def truths (T : Nat → E) (k : Nat) (c : Coins E) : List E :=
 
 /-- What the verifier checks of a proof over a table of `2^k` rows, its opening taken as true of `T`. -/
 structure Accepts (φ : Modulus GF2) (k : Nat) (e : Ends) (T : Nat → E) (c : Coins E) (p : Sent E) : Prop where
-  cells : scRun p.cells (fun _ => 3) [] zero c.z = some (mul (mle (eqTab c.tau) c.z) (mul p.t (sub p.t (mle usedE c.z))))
+  cells : scRun p.cells (fun _ => 6) [] zero c.z = some (mul (mle (eqTab c.tau) c.z) (z5 p.t))
   rows : scRun p.rows (fun _ => 3) [] zero c.r = some (mul (mle (selEq k c.rho) c.r)
     (sub (add (add (mul p.a p.v) (mul (evN c.beta (modN φ)) p.q)) (evN c.beta e.const)) (add p.w p.h)))
   opened : combine c.gamma (values e c.beta p) = combine c.gamma (truths T k c)
 
 theorem cells_last (T : Nat → E) (τ z : List E) :
-    evalMle (cellTerms T τ) z = mul (mle (eqTab τ) z) (mul (mle T z) (sub (mle T z) (mle usedE z))) := by
-  show add (mul one (mul (mle (eqTab τ) z) (mul (mle T z) (mul (mle T z) one))))
-    (add (mul (neg one) (mul (mle (eqTab τ) z) (mul (mle T z) (mul (mle usedE z) one)))) zero) = _
-  rw [one_mul, mul_one, mul_one, add_zero, LawfulCommRing.neg_mul, one_mul, LawfulCommRing.mul_sub, LawfulCommRing.mul_sub,
-    sub_eq_add_neg]
+    evalMle (cellTerms T τ) z = mul (mle (eqTab τ) z) (z5 (mle T z)) :=
+  z5_expand _ _
 
 theorem rows_algebra (s a v m q c w h : E) :
     add (mul one (mul s (mul a (mul v one)))) (add (mul m (mul s (mul q one))) (add (mul c (mul s one))
@@ -141,25 +139,25 @@ theorem rows_last (T : Nat → E) (k : Nat) (β : E) (p : Pub E) (ρ r : List E)
         (add (mle (ahead k 2 (linV T β)) r) (mle (linH T β) r))) :=
   rows_algebra _ _ _ _ _ _ _ _
 
-/-- **An accepted proof.** Where the checks pass, the opening being true of `T`, the bits of `T` are a run of products of `K φ` between the public
-values, or the coins fell in one of six cases, each bounded by the theorem named beside it in the table above. -/
+/-- **An accepted proof.** Where the checks pass, the opening being true of `T`, the digits of `T`, read modulo two, are a run of products of `K φ`
+between the public values, or the coins fell in one of six cases, each bounded by the theorem named beside it in the table above. -/
 theorem accepted_run (φ : Modulus GF2) {k : Nat} (hk : 1 ≤ k) (e : Ends) (T : Nat → E) (c : Coins E) (p : Sent E)
     (h : Accepts φ k e T c p) :
     Run φ (2 ^ k) (reduce2phi φ e.first) (reduce2phi φ e.second) (reduce2phi φ e.const) (reduce2phi φ e.last)
-      (fun i => reduce2phi φ (valueBits T i)) ∨
+      (fun i => reduce2phi φ (valueDigits T i)) ∨
     (values e c.beta p ≠ truths T k c ∧ combine c.gamma (values e c.beta p) = combine c.gamma (truths T k c)) ∨
-    (¬ Cells T (12 + k) ∧ mle (cellDefect T) c.tau = zero) ∨
-    (mle (cellDefect T) c.tau ≠ zero ∧ scRun p.cells (fun _ => 3) [] zero c.z = some (evalMle (cellTerms T c.tau) c.z)) ∨
+    (¬ Cells T (11 + k) ∧ mle (cellDefect T) c.tau = zero) ∨
+    (mle (cellDefect T) c.tau ≠ zero ∧ scRun p.cells (fun _ => 6) [] zero c.z = some (evalMle (cellTerms T c.tau) c.z)) ∨
     (¬ Run φ (2 ^ k) (reduce2phi φ e.first) (reduce2phi φ e.second) (reduce2phi φ e.const) (reduce2phi φ e.last)
-        (fun i => reduce2phi φ (valueBits T i)) ∧
-      At φ (2 ^ k) e.first e.second e.const e.last (valueBits T) (quotBits T) (carries T) c.beta) ∨
+        (fun i => reduce2phi φ (valueDigits T i)) ∧
+      At φ (2 ^ k) e.first e.second e.const e.last (valueDigits T) (quotDigits T) (carries T) c.beta) ∨
     ((∃ r, r < 2 ^ k ∧ rowDefect T k c.beta ⟨evN c.beta (modN φ), evN c.beta e.const⟩ r ≠ zero) ∧
       mle (rowDefect T k c.beta ⟨evN c.beta (modN φ), evN c.beta e.const⟩) c.rho = zero) ∨
     (mle (rowDefect T k c.beta ⟨evN c.beta (modN φ), evN c.beta e.const⟩) c.rho ≠ zero ∧
       scRun p.rows (fun _ => 3) [] zero c.r =
         some (evalMle (rowTerms T k c.beta ⟨evN c.beta (modN φ), evN c.beta e.const⟩ c.rho) c.r)) := by
   by_cases hrun : Run φ (2 ^ k) (reduce2phi φ e.first) (reduce2phi φ e.second) (reduce2phi φ e.const) (reduce2phi φ e.last)
-      (fun i => reduce2phi φ (valueBits T i))
+      (fun i => reduce2phi φ (valueDigits T i))
   · exact .inl hrun
   refine .inr ?_
   by_cases hv : values e c.beta p = truths T k c
@@ -172,7 +170,7 @@ theorem accepted_run (φ : Modulus GF2) {k : Nat} (hk : 1 ≤ k) (e : Ends) (T :
   rotate_left
   · refine .inr (.inl ⟨hτ, ?_⟩)
     rw [h.cells, cells_last, ht]
-  by_cases hT : Cells T (12 + k)
+  by_cases hT : Cells T (11 + k)
   rotate_left
   · exact .inl ⟨hT, hτ⟩
   refine .inr (.inr ?_)

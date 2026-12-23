@@ -8,8 +8,9 @@ The one account of the instruction holds, from byte `64` of its data, the statem
 its second, the constant, its last) and after it the proof, laid out as `Plan` says. The program returns when the proof is good and
 ends with a fault otherwise. It keeps its work in the heap and writes nothing to the account.
 
-**The transcript** is one digest `s`. It starts as the plan's name. Taking in bytes makes it `keccak(s ‖ bytes)`, and a challenge drawn with
-nothing taken in between makes it `keccak(s)`. A challenge in `E` is six fields of 40 bits of `s`, each modulo `p`: no value of
+**The transcript** is one digest `s`. It starts as the plan's name. Taking in bytes makes it `sha256(s ‖ bytes)`, and a challenge drawn with
+nothing taken in between makes it `sha256(s)`. The trees are of SHA-256 too: Solana charges it as it charges Keccak, and a prover's
+processor has instructions for it. A challenge in `E` is six fields of 40 bits of `s`, each modulo `p`: no value of
 a coordinate is likelier than `(1 + 2^-9) / p`.
 -/
 
@@ -40,8 +41,9 @@ def fRound2 := 16
 def fWord := 17
 def fRootPower := 18
 def fMulAdd := 19
+def fRound6 := 20
 /-- The queries of round `i` are function `fQueries + i`. -/
-def fQueries := 20
+def fQueries := 21
 
 def heap : Nat := 0x300000000
 /-- The transcript's digest, and eight bytes more that a read of the last field may touch. -/
@@ -49,16 +51,17 @@ def state : Nat := heap
 def slices : Nat := heap + 64
 def digest : Nat := heap + 96
 
-def callKeccak : Code := .ops [.callSyscall 0xd7793abb]
+/-- `sol_sha256`: the digest of the `r2` slices at `r1`, to `r3`. -/
+def callHash : Code := .ops [.callSyscall 0x11f49d86]
 
 /-- `fTake`: the transcript takes in the `r2` bytes at `r1`. -/
 def takeF : Code := .seq (.ops
   [const r4 (.ofNat slices), const r3 (.ofNat state), st64 r4 0 r3, movi r5 32, st64 r4 8 r5, st64 r4 16 r1, st64 r4 24 r2,
-   mov r1 r4, movi r2 2]) callKeccak
+   mov r1 r4, movi r2 2]) callHash
 
 /-- `fNext`: the transcript steps. -/
 def nextF : Code := .seq (.ops
-  [const r1 (.ofNat slices), const r3 (.ofNat state), st64 r1 0 r3, movi r5 32, st64 r1 8 r5, movi r2 1]) callKeccak
+  [const r1 (.ofNat slices), const r3 (.ofNat state), st64 r1 0 r3, movi r5 32, st64 r1 8 r5, movi r2 1]) callHash
 
 /-- `fChallenge`: the element the digest gives, at `r1`. -/
 def challengeF : Code := .ops <|
@@ -71,7 +74,7 @@ def pathF : Code :=
   .seq (.loop
     (.seq [const r1 (.ofNat slices), const r3 (.ofNat digest), mov r4 r3, mov r5 r7, mov r0 r6, andi r0 1] <|
      .seq (.unless ⟨.eq, r0, .imm 0⟩ [mov r4 r7, mov r5 r3]) <|
-     .seq [st64 r1 0 r4, st64 r1 16 r5, movi r2 2] <| .seq callKeccak
+     .seq [st64 r1 0 r4, st64 r1 16 r5, movi r2 2] <| .seq callHash
       [rsh r6 1, addi r7 32, addi r8 (-1)])
     ⟨.ne, r8, .imm 0⟩) <|
   .seq [lsh r6 5, add r9 r6, const r3 (.ofNat digest)] <|
@@ -84,27 +87,19 @@ def frame (i : Nat) : List Insn := [mov r1 fp, addi r1 (-(24 * Int32.ofNat (i + 
 def call3 (f : Nat) (d a b : Reg × Int32) : Code :=
   .seq (.ops ([mov r1 d.1, addi r1 d.2, mov r2 a.1, addi r2 a.2, mov r3 b.1, addi r3 b.2])) (.call f)
 
-/-- `fRound3`: the claim at `r1` against the round polynomial `c0 + c1 x + c2 x^2 + c3 x^3`, sent as `(c0, c2, c3)` at `r2`: `c1` is what
-makes the sum over `0` and `1` the claim. The claim becomes the value at the element at `r3`. -/
-def round3F : Code :=
+/-- `fRound3`, `fRound2`, `fRound6`: the claim at `r1` against the round polynomial `c0 + c1 x + … + cd x^d`, sent as `(c0, c2, …, cd)` at `r2`:
+`c1` is what makes the sum over `0` and `1` the claim. The claim becomes the value at the element at `r3`. -/
+def roundF (d : Nat) : Code :=
   let claim : Reg × Int32 := (r6, 0)
-  let c (i : Int32) : Reg × Int32 := (r7, 24 * i)
+  -- the `i`-th element sent: `c0`, then `c2` and on
+  let c (i : Nat) : Reg × Int32 := (r7, 24 * Int32.ofNat i)
   let r : Reg × Int32 := (r8, 0)
   let t : Reg × Int32 := (fp, -24)
-  .seq (.ops [mov r6 r1, mov r7 r2, mov r8 r3]) <| .all
-   [call3 fSub t claim (c 0), call3 fSub t t (c 0), call3 fSub t t (c 1), call3 fSub t t (c 2),
-    call3 fMul claim (c 2) r, call3 fAdd claim claim (c 1), call3 fMul claim claim r, call3 fAdd claim claim t,
-    call3 fMul claim claim r, call3 fAdd claim claim (c 0)]
-
-/-- `fRound2`: the same for `c0 + c1 x + c2 x^2`, sent as `(c0, c2)`. -/
-def round2F : Code :=
-  let claim : Reg × Int32 := (r6, 0)
-  let c (i : Int32) : Reg × Int32 := (r7, 24 * i)
-  let r : Reg × Int32 := (r8, 0)
-  let t : Reg × Int32 := (fp, -24)
-  .seq (.ops [mov r6 r1, mov r7 r2, mov r8 r3]) <| .all
-   [call3 fSub t claim (c 0), call3 fSub t t (c 0), call3 fSub t t (c 1),
-    call3 fMul claim (c 1) r, call3 fAdd claim claim t, call3 fMul claim claim r, call3 fAdd claim claim (c 0)]
+  .seq (.ops [mov r6 r1, mov r7 r2, mov r8 r3]) <| .all <|
+    [call3 fSub t claim (c 0), call3 fSub t t (c 0)] ++ ((List.range (d - 1)).map fun i => call3 fSub t t (c (i + 1))) ++
+    [call3 fMul claim (c (d - 1)) r] ++
+    ((List.range (d - 2)).reverse.flatMap fun i => [call3 fAdd claim claim (c (i + 1)), call3 fMul claim claim r]) ++
+    [call3 fAdd claim claim t, call3 fMul claim claim r, call3 fAdd claim claim (c 0)]
 
 /-- `fWord`: `r1 := Σ bit_i table[i]` over the 192 bits of the element of `GF(2^192)` at `r2`, for the elements at `r3`. A sum of 192 residues fits. -/
 def wordF : Code :=
@@ -240,7 +235,7 @@ def queriesF (p : Plan) (i cap rows final : Nat) (w : Places) : Code :=
   .loop (.all
     [ .ops [mov r0 r7, andi r0 7], .unless ⟨.ne, r0, .imm 0⟩ (.call fNext),
       .ops [mov r0 r7, andi r0 7, lsh r0 2, const r1 (.ofNat state), add r1 r0, ld32 r8 r1 0, andi r8 (Int32.ofNat (2 ^ r.D - 1))],
-      .ops [const r1 (.ofNat slices), st64 r1 0 r6, const r0 (.ofNat len), st64 r1 8 r0, movi r2 1, const r3 (.ofNat digest)], callKeccak,
+      .ops [const r1 (.ofNat slices), st64 r1 0 r6, const r0 (.ofNat len), st64 r1 8 r0, movi r2 1, const r3 (.ofNat digest)], callHash,
       .seq [mov r1 r8, mov r2 r6, addi r2 (Int32.ofNat len), movi r3 (Int32.ofNat (r.D - r.cap)), const r4 (.ofNat cap)] (.call fPath),
       .ops [mov r1 r7, muli r1 24, const r0 (.ofNat w.values), add r1 r0, mov r2 r6, const r3 (.ofNat w.table)],
       if i = 0 then .seq [movi r4 (Int32.ofNat (2 ^ r.k / 4))] (.call fDotBase)
@@ -281,27 +276,20 @@ def mainG (p : Plan) (name : List UInt64) : Gen (List Code × Nat) := do
   copyTo claim naught
   let z ← room n
   let cells := proofAt + p.cellsAt
-  canonical cells (3 * n + 1)
+  canonical cells (6 * n + 1)
   for i in [0:n] do
-    take (cells + 72 * i) 72
+    take (cells + 144 * i) 144
     challengeTo (z + 24 * i)
-    at3 fRound3 claim (cells + 72 * i) (z + 24 * i)
-  let t1 := cells + 72 * n
+    at3 fRound6 claim (cells + 144 * i) (z + 24 * i)
+  let t1 := cells + 144 * n
   take t1 24
-  let mut nz : Array Nat := #[]
-  for j in [6:12] do nz := nz.push (← fSubNew one (z + 24 * j))
-  let e0 ← fMulNew nz[3]! nz[4]!
-  mulTo e0 e0 nz[5]!
-  let a76 ← fMulNew (z + 24 * 7) (z + 24 * 6)
-  let a87 ← fMulNew (z + 24 * 8) (z + 24 * 7)
-  subTo a76 one a76
-  subTo a87 one a87
-  let us ← fMulNew e0 a76
-  let ne0 ← fSubNew one e0
-  mulTo ne0 ne0 a87
-  addTo us us ne0
-  let v ← fSubNew t1 us
-  mulTo v v t1
+  -- `eq(τ, z) t (t - 1) (t - 2) (t - 3) (t - 4)`
+  let v ← room 1
+  copyTo v t1
+  let u ← room 1
+  for j in [1:5] do
+    subTo u t1 (← constant j)
+    mulTo v v u
   let eqz ← eqOf one tau z n
   mulTo v v eqz
   same v claim
@@ -359,7 +347,7 @@ def mainG (p : Plan) (name : List UInt64) : Gen (List Code × Nat) := do
   let mut fs : List Code := []
   let mut cap := cap0
   let mut batches : List (Nat × Nat × Nat × Nat × Nat) := []
-  let table ← room (2 ^ ((p.rounds.map (·.k)).foldl max 0))
+  let table ← room (2 ^ ((p.rounds.map (·.k)).foldl max p.fin))
   let wvalues ← room ((p.rounds.map (·.t)).foldl max 0)
   let mut final := 0
   for i in [0:p.rounds.length] do
@@ -428,36 +416,45 @@ def mainG (p : Plan) (name : List UInt64) : Gen (List Code × Nat) := do
   let mut weights : Array Nat := #[]
   weights := weights.push (← eqPowersExt one zeta0 xb n)
   weights := weights.push (← eqOf one z x n)
-  -- Along a row: `Π ((1 - x_j) + x_j β^(2^j))`.
+  -- Along a row: `P_m = Π_{j < m} ((1 - x_j) + x_j β^(2^j))`, the weight `β^i` of cell `i < 2^m`; kept for `m = 6, 7, 8`.
   let along ← room 1
   copyTo along one
   let t ← room 1
+  let kept ← room 2
   for j in [0:8] do
-    mulTo t (x + 24 * j) (if 2 ^ j < 192 then powers + 24 * 2 ^ j else powers)
+    if j ≥ 6 then copyTo (kept + 24 * (j - 6)) along
+    mulTo t (x + 24 * j) (powers + 24 * 2 ^ j)
     addTo t t (xb + 48 * j)
     mulTo along along t
+  let p6 := kept
+  let p7 := kept + 24
+  -- The digits of a value or a quotient, `i < 192`: `(1 - x_7) P_7 + x_7 (1 - x_6) β^128 P_6`, where `x_9 = x_10 = 0`.
+  let digits ← fMulNew (xb + 48 * 7) p7
+  let high ← fMulNew (x + 24 * 7) (xb + 48 * 6)
+  mulTo high high (powers + 24 * 128)
+  mulTo high high p6
+  addTo digits digits high
   let first ← fMulNew (xb + 48 * 9) (xb + 48 * 10)
-  mulTo first first (xb + 48 * 11)
-  let colV ← fMulNew first along
-  let colQ ← fMulNew colV (x + 24 * 8)
-  mulTo colV colV (xb + 48 * 8)
-  let b256 ← fMulNew (powers + 24 * 128) (powers + 24 * 127)
-  mulTo b256 b256 beta
-  mulTo t (x + 24 * 8) b256
-  addTo t t (xb + 48 * 8)
-  mulTo along along t
-  -- `Σ_{j ≥ 1} 2^j eq(j, ·)` over the last three column variables
-  let colH ← room 1
-  copyTo colH one
-  for (j, m) in [(9, 1), (10, 3), (11, 15)] do
-    let c ← constant m
-    mulTo t (x + 24 * j) c
-    addTo t t one
-    mulTo colH colH t
-  subTo colH colH first
-  mulTo colH colH along
+  mulTo digits digits first
+  let colQ ← fMulNew digits (x + 24 * 8)
+  let colV ← fMulNew digits (xb + 48 * 8)
+  -- The digits of the carries, `i < 384`: `(1 - x_8) P_8 + x_8 (1 - x_7) β^256 P_7`, by `2, 10, 50` where `(x_9, x_10)` is `(1, 0), (0, 1), (1, 1)`:
+  -- `2 x_9 + 10 x_10 + 38 x_9 x_10`.
+  let b256 ← fMulNew (powers + 24 * 128) (powers + 24 * 128)
+  let colH ← fMulNew (xb + 48 * 8) along
+  mulTo high (x + 24 * 8) (xb + 48 * 7)
+  mulTo high high b256
+  mulTo high high p7
+  addTo colH colH high
+  let planes ← fMulNew (x + 24 * 9) (x + 24 * 10)
+  mulTo planes planes (← constant 38)
+  mulTo t (x + 24 * 9) (← constant 2)
+  addTo planes planes t
+  mulTo t (x + 24 * 10) (← constant 10)
+  addTo planes planes t
+  mulTo colH colH planes
   -- Across rows: `eq(r, ·)`, and one and two rows on.
-  let xr := x + 24 * 12
+  let xr := x + 24 * 11
   let eqs ← room (k + 1)
   copyTo (eqs + 24 * k) one
   for i in (List.range k).reverse do
@@ -465,7 +462,7 @@ def mainG (p : Plan) (name : List UInt64) : Gen (List Code × Nat) := do
     mulTo (eqs + 24 * i) (eqs + 24 * (i + 1)) e
   let nr ← room k
   for i in [0:k] do subTo (nr + 24 * i) one (r + 24 * i)
-  let nx (i : Nat) : Nat := xb + 48 * (12 + i)
+  let nx (i : Nat) : Nat := xb + 48 * (11 + i)
   -- `Σ_i (Π_{l < i} r_l (1 - x_l)) (1 - r_i) x_i Π_{l > i} eq_l`, over the variables from `from` on
   let ahead (start : Nat) : Gen Nat := do
     let d ← room 1
@@ -533,6 +530,7 @@ def nameWords (p : Plan) : List UInt64 :=
 def verifier (p : Plan) : List Code × Nat :=
   let ((fs, ends), b) := (mainG p (nameWords p)).run {}
   ([.seq (.all b.code.toList) [movi r0 0], productF false, addF, subF, dotBaseF, dotExtF fMulAdd, canonF, tableF true fMul fSub, tableF false fMul fSub,
-    hornerBaseF, eqPowersF fMul (.ofNat ends), takeF, nextF, challengeF, pathF, round3F, round2F, wordF, rootPowerF, productF true] ++ fs, b.next - heap)
+    hornerBaseF, eqPowersF fMul (.ofNat ends), takeF, nextF, challengeF, pathF, roundF 3, roundF 2, wordF, rootPowerF, productF true, roundF 6] ++ fs,
+    b.next - heap)
 
 end SolanaLift.LastProof
