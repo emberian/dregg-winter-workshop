@@ -60,7 +60,8 @@ The runtime reads the instruction, the accounts and what is said of them where t
 
 This is Agave 4.3: `system_processor.rs` (`transfer_verified`, `create_account_allow_prefund`) for what becomes of the accounts, and `cpi.rs` (`update_caller_account`) for what the caller's
 memory has of it afterwards. That writes, for an account given as writable, its lamports, owner, length and data in the header, and the length once more in the caller's own description of the
-account, which is at `infos`. `infos` is therefore among what changes. `CreateAccountAllowPrefund` is behind a feature of its name; without it the invocation does not come back. -/
+account, which is at `infos`. `infos` is therefore among what changes. That the header at an address is one that the runtime wrote, and not bytes that look like one, `cpi.rs` checks too
+(`check_account_info_pointer`, under the feature `syscall_parameter_address_restrictions`); the vault's program takes its addresses from the walk of the accounts. `CreateAccountAllowPrefund` is behind a feature of its name; without it the invocation does not come back. -/
 structure SystemDoes (S : Runtime) : Prop where
   /-- `Transfer`: the source had the lamports, and the target's sum does not wrap (`checked_sub_lamports`, `checked_add_lamports`). -/
   transfer : ∀ {g g' : GuestMem} {ix infos metas data a b : Nat} {signers k n : UInt64}, Flat g → heap ≤ infos ∧ infos + 112 ≤ input → ToSystem g ix metas data 2 12 →
