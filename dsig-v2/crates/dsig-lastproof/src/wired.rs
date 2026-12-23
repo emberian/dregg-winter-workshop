@@ -6,6 +6,7 @@
 //! function of a row's 2,048 cells times a function of the row, so the table is summed against it a row at a time, each row by one element.
 
 use crate::circuit::{BASE, BLOCKS, Circuit, FIXED, PUBLIC, ROW, WORDS};
+use crate::hashed::{self, READS};
 use crate::hashing::RAW;
 use crate::lanes;
 use crate::field::{E, P, Sum6, inverse, mul, sub, wide};
@@ -29,6 +30,12 @@ impl Key {
     pub fn new(plan: Plan, circuit: Circuit) -> Result<Key, String> {
         circuit.check()?;
         let (cap, _) = plan.fixed;
+        let mut plan = plan;
+        if circuit.lanes.is_some() && !plan.lanes {
+            // The columns' value.
+            plan.lanes = true;
+            plan.bytes += 24;
+        }
         if plan.k != circuit.k {
             return Err(format!("a plan of 2^{} rows for a circuit of 2^{}", plan.k, circuit.k));
         }
@@ -97,7 +104,7 @@ fn blocks_at(table: &[u8], betas: &[E]) -> Vec<E> {
 }
 
 /// The coefficients of the polynomial of degree below `v.len()` with the values `v` at `0, 1, …`.
-fn interpolate(v: &[E]) -> Vec<E> {
+pub(crate) fn interpolate(v: &[E]) -> Vec<E> {
     let n = v.len();
     let mut out = vec![E::ZERO; n];
     for (j, vj) in v.iter().enumerate() {
@@ -118,18 +125,18 @@ fn interpolate(v: &[E]) -> Vec<E> {
 
 /// A sum-check of `Σ_x eq(point, x) q(x)` from its rounds' `q`: the factor `eq` of the round's variable is put in here, and the coefficient
 /// of `X` left out of what is sent.
-struct EqRounds<'a> {
+pub(crate) struct EqRounds<'a> {
     point: &'a [E],
     /// `eq` of the coordinates bound so far.
     bound: E,
-    at: Vec<E>,
+    pub(crate) at: Vec<E>,
 }
 
 impl EqRounds<'_> {
-    fn new(point: &[E]) -> EqRounds<'_> {
+    pub(crate) fn new(point: &[E]) -> EqRounds<'_> {
         EqRounds { point, bound: E::ONE, at: vec![] }
     }
-    fn round(&mut self, q: &[E], wire: &mut Wire) -> E {
+    pub(crate) fn round(&mut self, q: &[E], wire: &mut Wire) -> E {
         let tau = self.point[self.at.len()];
         let (l0, l1) = (self.bound * (E::ONE - tau), self.bound * (tau + tau - E::ONE));
         let mut s = vec![E::ZERO; q.len() + 1];
@@ -299,6 +306,24 @@ pub fn prove_in(key: &Key, table: &[u8], statement: &[u64; WORDS], told: &mut dy
     drop(values);
     clock.part("the rows' check");
 
+    // The rows that hash.
+    let hashed = hashed::check(table, k, sorted != 0, &mut wire);
+    // The lanes' columns: the cells of words 0 to 2 of the 64 rows from `left` on are those of the rows from `right` on, row and place
+    // exchanged. Both sides at one point: its first six coordinates the row of the one and the place of the other.
+    let columns = key.circuit.lanes.map(|(_, right)| {
+        let (left, right) = (key.circuit.hashing.base as usize, right as usize);
+        let mut kappa = vec![wire.challenge()];
+        (1..14).for_each(|_| kappa.push(wire.draw()));
+        let (first, second, word) = (eq_table(&kappa[..6]), eq_table(&kappa[6..12]), eq_table(&kappa[12..]));
+        let sums = [along_rows(&table[left << ROW..], &first), along_rows(&table[right << ROW..], &second)];
+        let of = |by: &[E]| (0..1 << ROW).map(|c| if c % 32 < 3 { by[c / 32] * word[c % 32] } else { E::ZERO }).collect::<Vec<E>>();
+        let cells = [of(&second), of(&first)];
+        wire.send_elements(&[sums[0].iter().zip(&cells[0]).map(|(a, b)| *a * *b).sum()]);
+        let rows = [[vec![E::ZERO; left], first].concat(), [vec![E::ZERO; right], second].concat()];
+        (rows, cells, sums)
+    });
+    clock.part("the hashing's check");
+
     // The reads. Slot `t` and word `i` have the power `μ^(3 t + i)`, so the sum over addresses is of one product.
     let mu = wire.challenge();
     let mus: Vec<E> = std::iter::successors(Some(E::ONE), |x| Some(*x * mu)).take(12).collect();
@@ -378,7 +403,7 @@ pub fn prove_in(key: &Key, table: &[u8], statement: &[u64; WORDS], told: &mut dy
     clock.part("the wires' check");
 
     // One linear function of the table for all the claims: a sum of functions of a row's cells, each times a function of the row.
-    let g: Vec<E> = std::iter::successors(Some(E::ONE), |x| Some(*x * gamma)).take(14 + 4 * nch).collect();
+    let g: Vec<E> = std::iter::successors(Some(E::ONE), |x| Some(*x * gamma)).take(16 + 4 * nch + READS).collect();
     let cell = |b: usize, u: usize| b + 32 * u;
     // The blocks' weights in the value and in the three words from an address, whose places weigh `β^u`.
     let value = |b: usize| [E::ONE, b128, at_beta.b256].get(b).copied().unwrap_or(E::ZERO);
@@ -403,10 +428,43 @@ pub fn prove_in(key: &Key, table: &[u8], statement: &[u64; WORDS], told: &mut dy
     let of_public = places(&|b| g[12 + 4 * nch] * value(b));
     let public_rows: Vec<E> = [vec![E::ZERO; PUBLIC], eq_table(&xi)].concat();
     let z_cells: Vec<E> = eq_table(&z[..ROW]).iter().map(|e| *e * gamma).collect();
-    let by_rows = [zeta_rows, eq_table(&z[ROW..]), er, es, eq_table(&r2), public_rows];
-    let cells = [zeta_cells, z_cells, of_row, of_words, of_wires, of_public];
-    let mut zeta_sums = Some(zeta_sums);
-    let terms = by_rows.iter().zip(cells).map(|(by, cells)| [zeta_sums.take().unwrap_or_else(|| along_rows(table, by)), cells]).collect();
+    let mut by_rows = vec![zeta_rows, eq_table(&z[ROW..]), er, es, eq_table(&r2), public_rows];
+    let mut cells = vec![zeta_cells, z_cells, of_row, of_words, of_wires, of_public];
+    let mut sums = vec![Some(zeta_sums), None, None, None, None, None];
+    // The hashing's reads, after the others: each is a cell of a row at the check's point, or of the row one or two above it. The rows'
+    // variables are a row's bits from the top.
+    let reads = 14 + 4 * nch;
+    let (words, places) = (eq_table(&hashed.point[k..k + 5]), eq_table(&hashed.point[k + 5..]));
+    let mut of_reads = [(); 3].map(|_| vec![E::ZERO; 1 << ROW]);
+    for j in 0..READS {
+        for c in 0..1 << ROW {
+            let (up, b, u) = hashed::read(j, c % 32, c / 32);
+            of_reads[up][b + 32 * u] = of_reads[up][b + 32 * u] + g[reads + j] * words[c % 32] * places[c / 32];
+        }
+    }
+    let at_rows = eq_table(&hashed.point[..k].iter().rev().copied().collect::<Vec<E>>());
+    debug_assert_eq!(
+        of_reads.iter().zip(&hashed.rows).flat_map(|(of, summed)| of.iter().zip(summed).map(|(a, b)| *a * *b)).sum::<E>(),
+        (0..READS).map(|j| g[reads + j] * hashed.values[j]).sum::<E>(),
+        "the reads' values are the table's by their weights"
+    );
+    for (up, (of, summed)) in of_reads.into_iter().zip(hashed.rows).enumerate() {
+        // The first row is read by itself and by the rows that have it above them.
+        let mut by = at_rows[up..].to_vec();
+        by[0] = at_rows[..=up].iter().copied().sum();
+        debug_assert!(along_rows(table, &by) == summed, "the table bound to a row is its rows by the point's weights");
+        by_rows.push(by);
+        cells.push(of);
+        sums.push(Some(summed));
+    }
+    if let Some((rows, of, summed)) = columns {
+        for (i, ((by, of), summed)) in rows.into_iter().zip(of).zip(summed).enumerate() {
+            by_rows.push(by);
+            cells.push(of.iter().map(|c| *c * g[reads + READS + i]).collect());
+            sums.push(Some(summed));
+        }
+    }
+    let terms = by_rows.iter().zip(cells).zip(sums).map(|((by, cells), sums)| [sums.unwrap_or_else(|| along_rows(table, by)), cells]).collect();
     // With the first variables bound, a term's cells are the other places of each row.
     let weight = |cells: &[Vec<E>]| {
         let mut weight = vec![E::ZERO; 1 << (n - k0)];

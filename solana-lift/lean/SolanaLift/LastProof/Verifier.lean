@@ -55,6 +55,12 @@ def fMerge := 21
 def fRound4 := 22
 /-- The queries of round `i` are function `fQueries + i`. -/
 def fQueries := 23
+/-- After the queries' functions: the round of the wires' check, the round of degree five, `shiftF`, and the parts of the check that are
+functions of their own (`inFunction`). -/
+def fRoundW (p : Plan) : Nat := fQueries + p.rounds.length
+def fRound5 (p : Plan) : Nat := fRoundW p + 1
+def fShift (p : Plan) : Nat := fRoundW p + 2
+def fParts (p : Plan) : Nat := fRoundW p + 3
 
 def heap : Nat := 0x300000000
 /-- The transcript's digest, and eight bytes more that a read of the last field may touch. -/
@@ -142,6 +148,27 @@ def roundF (d : Nat) : Code :=
     ((List.range (d - 2)).reverse.flatMap fun i => [call3 fAdd claim claim (c (i + 1)), call3 fMul claim claim r]) ++
     [call3 fAdd claim claim t, call3 fMul claim claim r, call3 fAdd claim claim (c 0)]
 
+/-- `fShift`: for two points `a` and `b` of `r4` coordinates and the number `r3`, what `Σ_v eq(a, v) eq(b, v + r3)` is over the `v` whose
+sum has no carry out of the coordinates, and over those whose sum has one: from `(1, 0)` at `r1`, the two sums. The table at `r2` has for
+each coordinate, the lowest first, three elements: `eq(a_i, b_i)`, `(1 - a_i) b_i` and `a_i (1 - b_i)`. A coordinate takes the pair
+`(f0, f1)` of the sums without and with a carry into it to `(f0 S + f1 U, f1 D)` where the number's bit is clear and to `(f0 U, f0 D + f1 S)`
+where it is set. -/
+def shiftF : Code :=
+  let f0 : Reg × Int32 := (r6, 0)
+  let f1 : Reg × Int32 := (r6, 24)
+  let s : Reg × Int32 := (r7, 0)
+  let u : Reg × Int32 := (r7, 24)
+  let d : Reg × Int32 := (r7, 48)
+  let t : Reg × Int32 := (fp, -24)
+  let keep (off : Int16) : Code := .ops ((List.range 3).flatMap fun i => [ld64 r0 fp (-24 + 8 * i16 i), st64 r6 (off + 8 * i16 i) r0])
+  let bit : Code := .ops [mov r0 r8, andi r0 1]
+  .seq (.ops [mov r6 r1, mov r7 r2, mov r8 r3, mov r9 r4]) <|
+  .loop (.all
+    [ bit, .unless ⟨.ne, r0, .imm 0⟩ (.all [call3 fMul t f0 s, call3 fMulAdd t f1 u, call3 fMul f1 f1 d, keep 0]),
+      bit, .unless ⟨.eq, r0, .imm 0⟩ (.all [call3 fMul t f1 s, call3 fMulAdd t f0 d, call3 fMul f0 f0 u, keep 24]),
+      .ops [rsh r8 1, addi r7 72, addi r9 (-1)] ])
+    ⟨.ne, r9, .imm 0⟩
+
 def powMod (b e : Nat) : Nat := Id.run do
   let mut (r, b, e) := (1, b % prime, e)
   while e > 0 do
@@ -175,6 +202,11 @@ structure Build where
   marks : Bool := false
   /-- Where the check is cut: at each cut the pieces of code before it, and the heap in use there. -/
   cuts : Array (Nat × Nat) := #[]
+  /-- The most of the heap that was ever in use. -/
+  top : Nat := heap + 128
+  /-- The parts of the check that are functions of their own, the first of them function `partsAt`. -/
+  parts : Array Code := #[]
+  partsAt : Nat := 0
 
 abbrev Gen := StateM Build
 
@@ -188,7 +220,31 @@ def cutAt (p : Plan) (c : Cut) : Gen Unit := do
   if p.cuts.contains c then modify fun b => { b with cuts := b.cuts.push (b.code.size, b.next) }
 
 /-- Room for `n` elements of `E`. -/
-def room (n : Nat) : Gen Nat := modifyGet fun b => (b.next, { b with next := b.next + 24 * n })
+def room (n : Nat) : Gen Nat := modifyGet fun b => (b.next, { b with next := b.next + 24 * n, top := max b.top (b.next + 24 * n) })
+
+/-- `g`, whose rooms are free again after it: what it leaves there is read by nothing that follows. -/
+def withRooms {α : Type} (g : Gen α) : Gen α := do
+  let next := (← get).next
+  let a ← g
+  modify fun b => { b with next }
+  return a
+
+/-- `g` with its rooms in the `count` elements at `at_`, which nothing after it reads, if they are enough; else as `withRooms`. -/
+def withRoomsAt {α : Type} (at_ count : Nat) (g : Gen α) : Gen α := do
+  let b ← get
+  let (a, b') := g.run { b with next := at_ }
+  if b'.next ≤ at_ + 24 * count then
+    set { b' with next := b.next, top := max b.top b'.top }
+    return a
+  else withRooms g
+
+/-- `g` as a function of its own, called here: its code is of calls with addresses, so it is the same there as here. -/
+def inFunction {α : Type} (g : Gen α) : Gen α := do
+  let before := (← get).code
+  modify fun b => { b with code := #[] }
+  let a ← g
+  modify fun b => { b with code := before.push (.call (b.partsAt + b.parts.size)), parts := b.parts.push (.all b.code.toList) }
+  return a
 
 def at3 (f d a b : Nat) : Gen Unit := put (.seq [const r1 (.ofNat d), const r2 (.ofNat a), const r3 (.ofNat b)] (.call f))
 
@@ -417,6 +473,8 @@ structure Opened where
   sent : Nat
   batches : List Batch
   queries : List Code
+  /-- Rooms that only the opening used, and how many elements they are: the round's table, the rows' values, places and nodes. -/
+  spare : Nat × Nat
 
 /-- The opening of the claim at `claim`. The commitment to the table is at `cap0`, that to the circuit's words at `capAt`. -/
 def openingG (p : Plan) (pr cap0 capAt claim : Nat) : Gen Opened := do
@@ -431,6 +489,7 @@ def openingG (p : Plan) (pr cap0 capAt claim : Nat) : Gen Opened := do
   let drawn ← room ((most + 2) / 3)
   let nodes ← room ((5 * (most + 1) + 2) / 3)
   let second : Second := ⟨capAt, ← room ((5 * ((p.rounds[0]!).t + 1) + 2) / 3)⟩
+  let spare := (table, ((← get).next - table) / 24)
   let mut final := 0
   for i in [0:p.rounds.length] do
     let rd := p.rounds[i]!
@@ -493,7 +552,7 @@ def openingG (p : Plan) (pr cap0 capAt claim : Nat) : Gen Opened := do
   put (.seq [const r1 (.ofNat table), const r2 (.ofNat (x + 24 * start)), movi r3 (Int32.ofNat p.fin)] (.call fMonomials))
   let sent ← room 1
   put (.seq [const r1 (.ofNat sent), const r2 (.ofNat final), const r3 (.ofNat table), movi r4 (Int32.ofNat (2 ^ p.fin))] (.call fDotExt))
-  return ⟨x, sent, batches, fs⟩
+  return ⟨x, sent, batches, fs, spare⟩
 
 /-- The pairs `(1 - x_i, 2 x_i - 1)`. -/
 def pairsG (one x n : Nat) : Gen Nat := do

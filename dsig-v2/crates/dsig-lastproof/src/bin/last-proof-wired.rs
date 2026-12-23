@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The prover of wired tables, on files.
 //!
-//! * `last-proof-wired cap PLAN DIR`: from `DIR/lastproof.rows`, the commitment its program is made with, to `DIR/lastproof.cap`.
+//! * `last-proof-wired cap PLAN DIR`: from `DIR/lastproof.rows`, the commitment its program is made with, to `DIR/lastproof.cap`; and to
+//!   `DIR/lastproof.cols` the words `cols LEFT RIGHT`, the rows of the columns' check, or nothing where the circuit has no lanes: what
+//!   `solana-lift-last-proof program` is given after the program's file.
 //! * `last-proof-wired prove PLAN DIR`: from `DIR/lastproof.rows` and `DIR/streams.bin`, the statement and the proof, to `DIR/lastproof.statement`
 //!   and `DIR/lastproof.proof`; says how long each part took.
 //! * `last-proof-wired fill DIR`: only the circuit's run on the streams, or what is wrong with it.
-//! * `last-proof-wired sample K USED DIR [hashed]`: the circuit the tests and timings prove, with `USED` gates of `2^K` rows, as those two files; `hashed`, the one
-//!   whose streams are hashed in its rows.
+//! * `last-proof-wired sample K USED DIR [hashed | lanes]`: the circuit the tests and timings prove, with `USED` gates of `2^K` rows, as those two files; `hashed`, the one
+//!   whose streams are hashed in its rows; `lanes`, the one whose transcript takes the opening's lanes.
 
-use dsig_lastproof::circuit::{Circuit, read_streams, sample, sample_hashed, streams_bytes};
+use dsig_lastproof::circuit::{Circuit, read_streams, sample, sample_hashed, sample_lanes, streams_bytes};
 use dsig_lastproof::prover::Plan;
 use dsig_lastproof::wired::{Key, prove_in, statement_bytes};
 use std::path::Path;
@@ -29,7 +31,8 @@ fn run(args: &[&str]) -> Result<(), String> {
         let of = match hashed {
             [] => sample,
             ["hashed"] => sample_hashed,
-            _ => return Err("sample K USED DIR [hashed]".into()),
+            ["lanes"] => sample_lanes,
+            _ => return Err("sample K USED DIR [hashed | lanes]".into()),
         };
         let (circuit, streams) = of(number(k)?, number(used)?);
         write(&Path::new(dir).join("lastproof.rows"), &circuit.bytes())?;
@@ -44,7 +47,7 @@ fn run(args: &[&str]) -> Result<(), String> {
         return Ok(());
     }
     let [what @ ("cap" | "prove"), plan, dir] = args else {
-        return Err("usage: last-proof-wired cap PLAN DIR | prove PLAN DIR | fill DIR | sample K USED DIR [hashed]".into());
+        return Err("usage: last-proof-wired cap PLAN DIR | prove PLAN DIR | fill DIR | sample K USED DIR [hashed | lanes]".into());
     };
     let dir = Path::new(dir);
     let plan = String::from_utf8(read(Path::new(plan))?).ok().and_then(|t| Plan::read(&t)).ok_or("not a plan")?;
@@ -53,6 +56,8 @@ fn run(args: &[&str]) -> Result<(), String> {
     let key = Key::new(plan, Circuit::read(&read(&dir.join("lastproof.rows"))?)?)?;
     part("the circuit's code and tree, once for a circuit", start.elapsed().as_secs_f64());
     if *what == "cap" {
+        let cols = key.circuit.lanes.map_or(String::new(), |(_, right)| format!("cols {} {right}\n", key.circuit.hashing.base));
+        write(&dir.join("lastproof.cols"), cols.as_bytes())?;
         return write(&dir.join("lastproof.cap"), &key.cap());
     }
     let streams = read_streams(&read(&dir.join("streams.bin"))?)?;

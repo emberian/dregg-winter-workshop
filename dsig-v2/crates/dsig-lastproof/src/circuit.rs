@@ -21,7 +21,7 @@ pub const STATEMENT: usize = 19;
 /// Words of a statement.
 pub const WORDS: usize = 39;
 
-const MAGIC: &[u8; 8] = b"LPROWS03";
+const MAGIC: &[u8; 8] = b"LPROWS04";
 
 /// What a row reads, and how.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -65,9 +65,11 @@ pub struct Stream {
 }
 
 /// Streams of a circuit: what the binary proof's transcript absorbs, what is drawn from it, what one run hands another, the words of the trees,
-/// and the bits of the opening's 64 lanes by columns.
-pub const STREAMS: usize = 5;
+/// the bits of the opening's 64 lanes by columns, and words of the trees again that are read alone, each before two zero words.
+pub const STREAMS: usize = 6;
+const TREES: usize = 3;
 const COLUMNS: usize = 4;
+const ALONE: usize = 5;
 
 /// The file `lastproof.rows`: `2^k` rows, first the gates', then from `hashing.base` on those that hash and those that only hold words of
 /// the streams. These have no equation of their own over `K192`.
@@ -82,6 +84,8 @@ pub struct Circuit {
     pub statement: Vec<u32>,
     /// Of the opening's lanes, the place of the first in the first stream, and the first of the 64 rows that copy them.
     pub lanes: Option<(u32, u32)>,
+    /// Of each word of the trees that is read alone, which word of the trees' stream it is.
+    pub alone: Vec<u32>,
 }
 
 /// The words of the streams, in their order; those a circuit does not read may be left out, and the lanes' columns are made here.
@@ -139,10 +143,11 @@ impl Circuit {
         let hashing = Hashing { base, rows: hash, lead, calls, sponges };
         let statement = b.list()?;
         let lanes = if b.u32()? == 0 { None } else { Some((b.u32()?, b.u32()?)) };
+        let alone = b.list()?;
         if !b.0.is_empty() {
             return Err(format!("{} bytes after the end", b.0.len()));
         }
-        let c = Circuit { k, nch, gates, streams, hashing, statement, lanes };
+        let c = Circuit { k, nch, gates, streams, hashing, statement, lanes, alone };
         c.check()?;
         Ok(c)
     }
@@ -174,6 +179,8 @@ impl Circuit {
         out.extend(u32s(&[self.statement.len() as u32]));
         out.extend(u32s(&self.statement));
         out.extend(u32s(&self.lanes.map_or(vec![0], |(at, row)| vec![1, at, row])));
+        out.extend(u32s(&[self.alone.len() as u32]));
+        out.extend(u32s(&self.alone));
         out
     }
 
@@ -202,7 +209,7 @@ impl Circuit {
                 return Err(format!("the words of stream {s} are not those that its calls take or give"));
             }
         }
-        let mut at: Vec<u32> = self.streams.iter().flat_map(|s| &s.at).copied().filter(|a| *a != 0).collect();
+        let mut at: Vec<u32> = self.streams[..ALONE].iter().flat_map(|s| &s.at).copied().filter(|a| *a != 0).collect();
         at.sort_unstable();
         if at.windows(2).any(|a| a[0] == a[1]) || at.last().is_some_and(|a| *a as u64 >= 32 * rows) || at.iter().any(|a| *a % 32 >= FIXED as u32) {
             return Err("two words of the streams in one place, or one where none may be".into());
@@ -223,6 +230,11 @@ impl Circuit {
         };
         if self.streams[COLUMNS].at != columns {
             return Err("the lanes' columns are not in the leading rows".into());
+        }
+        // A word read alone is where the trees' stream has it.
+        let trees = &self.streams[TREES].at;
+        if self.alone.iter().any(|w| *w as usize >= trees.len()) || !self.streams[ALONE].at.iter().copied().eq(self.alone.iter().flat_map(|w| [trees[*w as usize], 0, 0])) {
+            return Err("a word read alone is not where the trees' stream has it".into());
         }
         if self.statement.len() > WORDS || self.statement.iter().any(|o| *o as usize >= self.streams[0].at.len()) {
             return Err("a statement word outside the first stream".into());
@@ -255,7 +267,7 @@ impl Circuit {
     fn placed(&self, streams: &[Vec<u64>]) -> Result<Vec<u64>, String> {
         let mut words = vec![0u64; 32 << self.k];
         words.par_chunks_exact_mut(32).zip(self.fixed()).for_each(|(w, fixed)| w[FIXED..].copy_from_slice(&fixed));
-        for (s, stream) in self.streams.iter().enumerate().filter(|(s, _)| *s != COLUMNS) {
+        for (s, stream) in self.streams.iter().enumerate().filter(|(s, _)| *s != COLUMNS && *s != ALONE) {
             let given = streams.get(s).map_or(&[][..], |w| w);
             // Every word that a call takes has to be there; one that a call gives, or that nothing reads, need not be.
             let needed = if s == 1 { stream.read as usize } else { stream.at.len() };
@@ -497,7 +509,28 @@ pub fn sample_hashed(k: usize, used: usize) -> (Circuit, Streams) {
     hashing.rows = hashing.count() as u32;
     let [taken, drawn, trees] = hashing.places();
     let third = 32 * (hashing.base + hashing.rows);
-    let c = circuit(k, used, [taken, drawn, (third..third + 25).collect(), trees, vec![]], hashing, &mut next);
+    let c = circuit(k, used, [taken, drawn, (third..third + 25).collect(), trees, vec![], vec![]], hashing, &mut next);
+    let streams = c.made_up(next);
+    (c, streams)
+}
+
+/// The same gates over a transcript of twelve calls whose 192 words are the opening's 64 lanes: rows 64 to 127 copy a lane each into a value,
+/// and the 64 rows before the transcript's have the lanes' bits by columns.
+pub fn sample_lanes(k: usize, used: usize) -> (Circuit, Streams) {
+    let mut next = random(k + 128);
+    let base = used.next_multiple_of(64);
+    let mut hashing = Hashing { base: base as u32, rows: 0, lead: 64, calls: vec![(16, true); 12], sponges: vec![] };
+    hashing.rows = hashing.count() as u32;
+    let [taken, drawn, _] = hashing.places();
+    let third = 32 * (hashing.base + hashing.rows);
+    let columns = (0..192).flat_map(|j| [32 * (hashing.base + j % 64) + j / 64, 0, 0]).collect();
+    let mut c = circuit(k, used, [taken, drawn, (third..third + 25).collect(), vec![], columns, vec![]], hashing, &mut next);
+    assert!(used >= 128 + 13);
+    for u in 0..64 {
+        let word = |e: usize| c.streams[0].at[3 * u + e];
+        c.gates[64 + u] = Gate { addr: [0, word(0), word(1), word(2)], sv: true, cp: true, ..Gate::default() };
+    }
+    c.lanes = Some((0, 64));
     let streams = c.made_up(next);
     (c, streams)
 }
@@ -545,5 +578,5 @@ fn circuit(k: usize, used: usize, at: [Vec<u32>; STREAMS], hashing: Hashing, mut
         gates.push(Gate { addr: [0, 0, from[0], from[1]], cm: true, ..Gate::default() });
     }
     let streams = at.map(|at| Stream { read: at.len() as u32, at });
-    Circuit { k, nch: (k + 6) / 2, gates, streams, hashing, statement, lanes: None }
+    Circuit { k, nch: (k + 6) / 2, gates, streams, hashing, statement, lanes: None, alone: vec![] }
 }

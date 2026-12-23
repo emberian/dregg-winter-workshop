@@ -66,6 +66,10 @@ structure Plan where
   /-- Where the check is cut into calls of the program (`Verifier.inCalls`), in the order of the check; none for a check in one call. They are
   no part of `describe`: the proof is the same however it is checked. -/
   cuts : List Cut
+  /-- The rows of the columns' check (`Dsig.LastProof.Cols`), where the circuit has the opening's lanes by columns: the first of the 64
+  rows that hold them by columns, and the first of the 64 that hold them by rows; multiples of 64. A circuit's, as its commitment is: `none` in
+  the plans below, and no part of `describe`. -/
+  cols : Option (Nat × Nat)
   deriving Repr, Inhabited
 
 namespace Plan
@@ -111,8 +115,13 @@ def rowsAt (p : Plan) : Nat := p.cellsAt + 6 * fe * p.n + fe
 /-- Values the rows' check ends on: twelve words read, then the value, the quotients, twice the carries, the constant, the three selectors, and
 whether the row's equation is off. -/
 def rowValues : Nat := 20
-/-- The reads' check after the rows' and its values, the wires' after the reads' and its seven, the opening after the wires'. -/
-def readsAt (p : Plan) : Nat := p.rowsAt + 4 * fe * p.k + rowValues * fe
+/-- The hashing's check after the rows' and its values: `k + 5` rounds of six elements for the rows' and the words' variables, six of five for the
+places', its 42 values (`Dsig.LastProof.hashReads`), and the columns' value where the circuit has columns. -/
+def hashAt (p : Plan) : Nat := p.rowsAt + 4 * fe * p.k + rowValues * fe
+def hashReads : Nat := 42
+def hashBytes (p : Plan) : Nat := fe * (6 * (p.k + 5) + 5 * 6 + hashReads + (if p.cols.isSome then 1 else 0))
+/-- The reads' check after the hashing's, the wires' after the reads' and its seven, the opening after the wires'. -/
+def readsAt (p : Plan) : Nat := p.hashAt + p.hashBytes
 def wiresAt (p : Plan) : Nat := p.readsAt + 2 * fe * (p.k + 5) + 7 * fe
 def openAt (p : Plan) : Nat := p.wiresAt + (p.nch + 1) * fe * p.k + 4 * p.nch * fe
 def roundAt (p : Plan) (i : Nat) : Nat := p.openAt + ((List.range i).map p.roundBytes).sum
@@ -157,15 +166,15 @@ def Plan.sound (p : Plan) : Bool := p.ok && (List.range p.rounds.length).all p.r
 than one more round of rows. Their checks are more than one transaction may take. That of `2^17` rows is cut where its halves are nearest
 each other; that of `2^18` rows after the rows of the first round, before which the sum-checks are, and before the weights, so that the first and the last call
 have room for a check more and its values. `plan9` and `plan10` are cut to test the same. -/
-def plan6 : Plan := ⟨6, [⟨6, 17, 37, 6, 5⟩, ⟨3, 18, 22, 5, 5⟩, ⟨2, 17, 20, 5, 5⟩], 6, 20, ⟨6, 5⟩, []⟩
-def plan7 : Plan := ⟨7, [⟨6, 18, 37, 6, 5⟩, ⟨3, 19, 22, 5, 5⟩, ⟨3, 17, 20, 5, 5⟩], 6, 20, ⟨6, 5⟩, []⟩
-def plan8 : Plan := ⟨8, [⟨6, 19, 37, 6, 5⟩, ⟨4, 19, 22, 5, 5⟩, ⟨3, 17, 20, 5, 5⟩], 6, 20, ⟨6, 5⟩, []⟩
-def plan9 : Plan := ⟨9, [⟨6, 20, 37, 6, 5⟩, ⟨4, 20, 22, 5, 5⟩, ⟨4, 17, 20, 5, 5⟩], 6, 20, ⟨6, 5⟩, [.rows 1]⟩
-def plan10 : Plan := ⟨10, [⟨6, 21, 37, 6, 5⟩, ⟨4, 21, 22, 5, 5⟩, ⟨4, 18, 20, 5, 5⟩], 7, 20, ⟨6, 5⟩, [.rows 0, .opened]⟩
+def plan6 : Plan := ⟨6, [⟨6, 17, 37, 6, 5⟩, ⟨3, 18, 22, 5, 5⟩, ⟨2, 17, 20, 5, 5⟩], 6, 20, ⟨6, 5⟩, [], none⟩
+def plan7 : Plan := ⟨7, [⟨6, 18, 37, 6, 5⟩, ⟨3, 19, 22, 5, 5⟩, ⟨3, 17, 20, 5, 5⟩], 6, 20, ⟨6, 5⟩, [], none⟩
+def plan8 : Plan := ⟨8, [⟨6, 19, 37, 6, 5⟩, ⟨4, 19, 22, 5, 5⟩, ⟨3, 17, 20, 5, 5⟩], 6, 20, ⟨6, 5⟩, [], none⟩
+def plan9 : Plan := ⟨9, [⟨6, 20, 37, 6, 5⟩, ⟨4, 20, 22, 5, 5⟩, ⟨4, 17, 20, 5, 5⟩], 6, 20, ⟨6, 5⟩, [.rows 1], none⟩
+def plan10 : Plan := ⟨10, [⟨6, 21, 37, 6, 5⟩, ⟨4, 21, 22, 5, 5⟩, ⟨4, 18, 20, 5, 5⟩], 7, 20, ⟨6, 5⟩, [.rows 0, .opened], none⟩
 def plan17 : Plan :=
-  ⟨17, [⟨6, 26, 55, 6, 5⟩, ⟨4, 24, 37, 5, 5⟩, ⟨4, 22, 28, 5, 5⟩, ⟨4, 20, 22, 5, 5⟩, ⟨4, 18, 19, 5, 5⟩], 6, 20, ⟨8, 4⟩, [.rows 1]⟩
+  ⟨17, [⟨6, 26, 55, 6, 5⟩, ⟨4, 24, 37, 5, 5⟩, ⟨4, 22, 28, 5, 5⟩, ⟨4, 20, 22, 5, 5⟩, ⟨4, 18, 19, 5, 5⟩], 6, 20, ⟨8, 4⟩, [.rows 1], none⟩
 def plan18 : Plan :=
-  ⟨18, [⟨6, 27, 55, 6, 5⟩, ⟨4, 25, 37, 5, 5⟩, ⟨4, 23, 28, 5, 5⟩, ⟨4, 21, 22, 5, 5⟩, ⟨4, 19, 19, 5, 5⟩], 7, 20, ⟨8, 4⟩, [.rows 0, .opened]⟩
+  ⟨18, [⟨6, 27, 55, 6, 5⟩, ⟨4, 25, 37, 5, 5⟩, ⟨4, 23, 28, 5, 5⟩, ⟨4, 21, 22, 5, 5⟩, ⟨4, 19, 19, 5, 5⟩], 7, 20, ⟨8, 4⟩, [.rows 0, .opened], none⟩
 
 def plans : List Plan := [plan6, plan7, plan8, plan9, plan10, plan17, plan18]
 

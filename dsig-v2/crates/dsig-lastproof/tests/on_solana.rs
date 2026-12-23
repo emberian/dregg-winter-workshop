@@ -4,9 +4,11 @@
 //! A program is of one circuit, by the commitment in its read-only data. Those of the sample circuits are in `artifacts`
 //! (`scripts/emit-all solift/last-proof`), or where `LAST_PROOF` says: for `2^k` rows `wired-<k>.plan`, `wired-<k>.so`, and `marked-<k>.so`,
 //! which logs the units left after each part of the check; `hashed-<k>.so` and `hashed-marked-<k>.so` are of the sample circuits whose streams are hashed in their
-//! rows. The plan of `2^9` rows is checked in two calls, that of `2^10` in three, the others in one.
+//! rows, and `lanes-10.so` of the one whose transcript takes the opening's lanes. The plan of `2^9` rows is checked in two calls, that of `2^10` in
+//! three, the others in one.
 
-use dsig_lastproof::circuit::{Circuit, Gate, Streams, WORDS, sample, sample_hashed};
+use dsig_lastproof::circuit::{Circuit, Gate, Streams, WORDS, sample, sample_hashed, sample_lanes};
+use dsig_lastproof::hashing::Kind;
 use dsig_lastproof::prover::Plan;
 use dsig_lastproof::wired::{Key, prove, prove_in, statement_bytes};
 use litesvm::LiteSVM;
@@ -173,6 +175,7 @@ enum Part {
     Start,
     Cells,
     Rows,
+    Hash,
     Reads,
     Wires,
     Public,
@@ -185,7 +188,7 @@ enum Part {
 
 fn parts(plan: &Plan) -> Vec<Part> {
     let rounds = (0..plan.rounds.len()).flat_map(|i| [Part::Folds(i), Part::Read(i)]);
-    [Part::Start, Part::Cells, Part::Rows, Part::Reads, Part::Wires, Part::Public].into_iter().chain(rounds).chain([Part::Sent, Part::Weights, Part::Last]).collect()
+    [Part::Start, Part::Cells, Part::Rows, Part::Hash, Part::Reads, Part::Wires, Part::Public].into_iter().chain(rounds).chain([Part::Sent, Part::Weights, Part::Last]).collect()
 }
 
 /// A sample circuit with its key, its streams, its programs, plain and marked.
@@ -231,7 +234,10 @@ fn circuit_of(mut c: Sample) {
     let proof = prove(&c.key, &table, &statement);
     let took = clock.elapsed();
     let s = statement_bytes(&statement);
-    let units = c.chain.check(&s, &proof).expect("a good proof");
+    let units = c.chain.check(&s, &proof).unwrap_or_else(|units| {
+        let ended = c.marked.marks(&s, &proof).len();
+        panic!("a good proof is stopped in {:?}, after {units} units", parts(&c.key.plan).get(ended))
+    });
     println!(
         "{used} rows of 2^{k}: {units} units, {} B of proof ({} siblings read together), {} transactions of 3,600 B, proved in {took:.2?}",
         proof.len(),
@@ -442,6 +448,115 @@ fn rows_that_are_off() {
         });
         println!("row {r}: {stopped:?}");
         assert!(stopped.is_some(), "row {r} switched");
+    }
+}
+
+/// Tables whose rows that hash are not the calls', proved as the protocol says: the hashing's check stops each, and the opening one whose fixed
+/// cells are not the circuit's.
+#[test]
+fn rows_that_do_not_hash() {
+    let mut c = Sample::hashed(8, 64);
+    let (table, statement) = c.key.circuit.fill(&c.streams).unwrap();
+    let cell = |r: usize, b: usize, u: usize| b + 32 * u + 2048 * r;
+    let base = c.key.circuit.hashing.base as usize;
+    let schedule = c.key.circuit.hashing.schedule();
+    let last = |kind: Kind| base + schedule.iter().rposition(|h| h.kind == kind).unwrap();
+    let gates = c.key.circuit.gates.clone();
+    let plan = c.key.plan.clone();
+    let mut proved = |fault: &dyn Fn(&mut Vec<u8>)| {
+        let mut t = table.clone();
+        fault(&mut t);
+        let proof = prove(&c.key, &t, &statement);
+        (c.stops(&statement, &proof), proof)
+    };
+    let (stopped, proof) = proved(&|_| ());
+    assert_eq!(stopped, None, "the circuit's own table");
+    // A cell of each kind of row: an offset of theta, a lane of a state, a word of the capacity.
+    for (kind, word) in [(Kind::Theta0, 7), (Kind::Sigma0, 9), (Kind::Absorb, 20), (Kind::First, 20), (Kind::Theta, 7), (Kind::Sigma, 9), (Kind::Out, 20)] {
+        assert_eq!(proved(&|t| t[cell(last(kind), word, 5)] ^= 1).0, Some(Part::Hash), "a cell of a row that is {kind:?}");
+    }
+    assert_eq!(proved(&|t| t[cell(last(Kind::Theta), 12, 40)] += 1).0, Some(Part::Hash), "a carry of a column's sum");
+    assert_eq!(proved(&|t| t[cell(last(Kind::Theta), 25, 3)] ^= 1).0, Some(Part::Hash), "lane 0 of a round's input");
+    // A word of a tree's message that no gate reads, in a chain's first state: with a cell that is 2 the state's own equation holds, and so
+    // does the column's with one more in its carry. The cell is no bit.
+    let (row, word) = (last(Kind::First), 5);
+    assert!(gates.iter().all(|g| g.addr.iter().all(|a| *a as usize != 32 * row + word)));
+    let place = (0..64).find(|u| table[cell(row, word, *u)] == 0).unwrap();
+    let no_bit = |t: &mut Vec<u8>| {
+        t[cell(row, word, place)] = 2;
+        t[cell(row + 1, 10 + word % 5, place)] += 1;
+    };
+    let mut t = table.clone();
+    no_bit(&mut t);
+    assert_eq!(dsig_lastproof::hashing::defect(&t, row, word, place), [0, 2]);
+    assert_eq!(dsig_lastproof::hashing::defect(&t, row + 1, word % 5, place), [0, 0]);
+    assert_eq!(proved(&no_bit).0, Some(Part::Hash), "a first state's cell that is no bit");
+    // A last state that is not the round's, in a row said to be of no kind: every equation holds, of a table whose fixed cell is not the
+    // one the circuit commits to.
+    let stopped = proved(&|t| {
+        t[cell(last(Kind::Out), 31, 28)] = 0;
+        t[cell(last(Kind::Out), 20, 5)] ^= 1;
+    })
+    .0;
+    assert!(matches!(stopped, Some(Part::Read(_) | Part::Last)), "a row's kind that is not the circuit's: {stopped:?}");
+    // Each of the values the check ends on, changed.
+    let ends: usize = plan.parts()[..4].iter().sum();
+    let s = statement_bytes(&statement);
+    for j in 0..42 {
+        let mut p = proof.clone();
+        p[ends - 24 * (42 - j) + j % 24] ^= 1 << (j % 8);
+        assert!(c.chain.check(&s, &p).is_err(), "the hashing's value {j}");
+    }
+    // And a byte of each of its rounds.
+    let start: usize = plan.parts()[..3].iter().sum();
+    let k = plan.k;
+    for i in 0..11 + k {
+        let at = start + if i < k + 5 { 144 * i } else { 144 * (k + 5) + 120 * (i - k - 5) };
+        let mut p = proof.clone();
+        p[at + 5 * i % 120] ^= 1;
+        assert!(c.chain.check(&s, &p).is_err(), "round {i} of the hashing's check");
+    }
+}
+
+/// A circuit whose transcript takes the opening's lanes, which 64 of its rows hold by columns: its check, in three calls; and a column that is
+/// not the lanes'.
+#[test]
+fn a_circuit_with_lanes() {
+    let k = 10;
+    let dir = artifacts();
+    let file = |name: &str| std::fs::read(dir.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let plan_text = String::from_utf8(file("wired-10.plan")).unwrap();
+    let (circuit, streams) = sample_lanes(k, 192);
+    assert_eq!(Circuit::read(&circuit.bytes()).unwrap(), circuit);
+    let key = Key::new(Plan::read(&plan_text).unwrap(), circuit).unwrap();
+    let so = file("lanes-10.so");
+    assert!(so.windows(key.cap().len()).any(|w| w == key.cap()), "the program is of another circuit");
+    let (table, statement) = key.circuit.fill(&streams).unwrap();
+    let (base, right) = (key.circuit.hashing.base as usize, key.circuit.lanes.unwrap().1 as usize);
+    let cell = |r: usize, b: usize, u: usize| b + 32 * u + 2048 * r;
+    // The columns are the lanes' bits.
+    assert!((0..64).all(|i| (0..64).all(|u| (0..3).all(|e| table[cell(base + i, e, u)] == table[cell(right + u, e, i)]))));
+    let s = statement_bytes(&statement);
+    let mut two = Two::new(&so, &plan_text, LIMIT).expect("a plan with cuts");
+    let proof = prove(&key, &table, &statement);
+    two.hold(&s, &proof);
+    let units = two.all().expect("a good proof");
+    println!("{units:?} units, {} B of proof, {} B of state", proof.len(), two.size);
+    assert_eq!(proof.len() - key.plan.bytes, (proof.len() - key.plan.bytes) / 32 * 32);
+    // A bit of a column: nothing but the columns' check reads it.
+    for (i, e, u) in [(0, 0, 0), (17, 1, 40), (63, 2, 63)] {
+        let mut t = table.clone();
+        t[cell(base + i, e, u)] ^= 1;
+        two.hold(&s, &prove(&key, &t, &statement));
+        assert_eq!(two.all(), Err(2), "bit {u} of word {e} of column {i}");
+    }
+    // The columns' value, and a hashing's value before it.
+    let ends: usize = key.plan.parts()[..4].iter().sum();
+    for at in [ends - 1, ends - 24, ends - 25, ends - 24 * 43] {
+        let mut p = proof.clone();
+        p[at] ^= 1;
+        two.hold(&s, &p);
+        assert!(two.all().is_err(), "proof byte {at}");
     }
 }
 

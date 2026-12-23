@@ -35,6 +35,8 @@ pub struct Plan {
     /// The depth of the commitment to the circuit's words, and the levels below it that the rows climb together.
     pub fixed: (usize, usize),
     pub bytes: usize,
+    /// The circuit has the opening's lanes by columns, and the proof their value.
+    pub lanes: bool,
     /// The transcript starts from the digest of this and the circuit's commitment.
     pub description: String,
 }
@@ -53,7 +55,7 @@ impl Plan {
         }
         let bytes = lines.next()?.strip_prefix("bytes ")?.parse().ok()?;
         let (k, fin, grind) = (num(2)?, num(4)?, num(6)?);
-        Some(Plan { k, fin, grind, rounds, fixed, bytes, description })
+        Some(Plan { k, fin, grind, rounds, fixed, bytes, lanes: false, description })
     }
     /// The levels a row climbs alone, in the prover's tree of round `i` and, in the first round, in the circuit's.
     fn own(&self, i: usize) -> (usize, usize) {
@@ -69,11 +71,12 @@ impl Plan {
     pub fn nch(&self) -> usize {
         (self.k + 6) / 2
     }
-    /// The bytes before the opening, by part: the commitment and the table's value at a random point; the cells' check; the rows'; the reads';
-    /// the wires'.
+    /// The bytes before the opening, by part: the commitment and the table's value at a random point; the cells' check; the rows'; the
+    /// hashing's, with the columns' value; the reads'; the wires'.
     pub fn parts(&self) -> Vec<usize> {
         let (n, k, nch) = (ROW + self.k, self.k, self.nch());
-        let checks = [6 * n + 1, 4 * k + 20, 2 * (k + 5) + 7, (nch + 1) * k + 4 * nch];
+        let hashing = 6 * (k + 5) + 5 * 6 + crate::hashed::READS + self.lanes as usize;
+        let checks = [6 * n + 1, 4 * k + 20, hashing, 2 * (k + 5) + 7, (nch + 1) * k + 4 * nch];
         [vec![(32 << self.rounds[0].cap) + 24], checks.map(|c| 24 * c).to_vec()].concat()
     }
     /// Where the rows read in round `i` begin in the proof, at the numbers of their draws: `SolanaLift.LastProof.Plan.roundAt i` and

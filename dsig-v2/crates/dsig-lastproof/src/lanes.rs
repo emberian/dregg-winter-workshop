@@ -12,7 +12,7 @@ use crate::field::{E, P, inverse, mul};
 const P64: u64 = P as u64;
 /// `p^-1` modulo `2^32`.
 const INVERSE: u32 = 0x8800_0001;
-const R: u32 = ((1u64 << 32) % P64) as u32;
+pub(crate) const R: u32 = ((1u64 << 32) % P64) as u32;
 
 /// `x 2^32`.
 pub fn factor(x: E) -> E {
@@ -20,7 +20,7 @@ pub fn factor(x: E) -> E {
 }
 
 /// Eight residues, and what makes products of them.
-trait Eight: Copy {
+pub(crate) trait Eight: Copy {
     /// The residues as the multiplier takes them.
     type Split: Copy;
     fn all(x: u32) -> Self;
@@ -39,11 +39,13 @@ trait Eight: Copy {
     /// The eight elements at `p`, `p + by`, `p + 2 by`, ….
     unsafe fn load(p: *const E, by: usize) -> [Self; 6];
     unsafe fn store(x: [Self; 6], p: *mut E);
+    /// The eight residues, to `p`.
+    unsafe fn put(self, p: *mut u32);
 }
 
 /// Without vectors of the processor's, or with those the compiler finds.
 #[derive(Clone, Copy)]
-struct Plain([u32; 8]);
+pub(crate) struct Plain([u32; 8]);
 
 /// `s / 2^32` for `s` below `p 2^32`.
 #[inline(always)]
@@ -133,11 +135,15 @@ impl Eight for Plain {
             unsafe { *p.add(i) = E(std::array::from_fn(|c| x[c].0[i])) };
         }
     }
+    #[inline(always)]
+    unsafe fn put(self, p: *mut u32) {
+        unsafe { *p.cast::<[u32; 8]>() = self.0 };
+    }
 }
 
 /// With AVX2: to be called only within `wide`, where the processor has it.
 #[cfg(target_arch = "x86_64")]
-mod avx2 {
+pub(crate) mod avx2 {
     use super::{E, Eight, INVERSE, P};
     use std::arch::x86_64::*;
 
@@ -290,16 +296,20 @@ mod avx2 {
                 }
             }
         }
+        #[inline(always)]
+        unsafe fn put(self, p: *mut u32) {
+            unsafe { _mm256_storeu_si256(p.cast(), self.0) };
+        }
     }
 }
 
 /// Eight elements.
-type Es<V> = [V; 6];
+pub(crate) type Es<V> = [V; 6];
 
 // What is generic in `V` is loops, not closures given to a library's function: a closure the compiler does not take into its caller is
 // compiled without the caller's vectors.
 #[inline(always)]
-fn all<V: Eight>(x: E) -> Es<V> {
+pub(crate) fn all<V: Eight>(x: E) -> Es<V> {
     let mut out = [V::all(x.0[0]); 6];
     for c in 1..6 {
         out[c] = V::all(x.0[c]);
@@ -307,14 +317,14 @@ fn all<V: Eight>(x: E) -> Es<V> {
     out
 }
 #[inline(always)]
-fn add<V: Eight>(mut a: Es<V>, b: Es<V>) -> Es<V> {
+pub(crate) fn add<V: Eight>(mut a: Es<V>, b: Es<V>) -> Es<V> {
     for c in 0..6 {
         a[c] = a[c].add(b[c]);
     }
     a
 }
 #[inline(always)]
-fn sub<V: Eight>(mut a: Es<V>, b: Es<V>) -> Es<V> {
+pub(crate) fn sub<V: Eight>(mut a: Es<V>, b: Es<V>) -> Es<V> {
     for c in 0..6 {
         a[c] = a[c].sub(b[c]);
     }
@@ -337,10 +347,10 @@ fn split<V: Eight>(a: Es<V>) -> [V::Split; 6] {
 
 /// A factor's coordinates, before them the last five times 31: coordinate `k` of `a b` is `Σ_i a_i by[5 + k - i]`.
 #[derive(Clone, Copy)]
-struct By<V: Eight>([V::Split; 11]);
+pub(crate) struct By<V: Eight>([V::Split; 11]);
 
 #[inline(always)]
-fn by<V: Eight>(b: Es<V>) -> By<V> {
+pub(crate) fn by<V: Eight>(b: Es<V>) -> By<V> {
     let c = V::all(mul(31, R)).split();
     let b = split(b);
     let mut out = [b[0]; 11];
@@ -351,7 +361,7 @@ fn by<V: Eight>(b: Es<V>) -> By<V> {
     By(out)
 }
 #[inline(always)]
-fn times<V: Eight>(a: Es<V>, b: &By<V>) -> Es<V> {
+pub(crate) fn times<V: Eight>(a: Es<V>, b: &By<V>) -> Es<V> {
     let (mut out, a, b) = (a, split(a), &b.0);
     for k in 0..6 {
         out[k] = V::dot([(a[0], b[5 + k]), (a[1], b[4 + k]), (a[2], b[3 + k]), (a[3], b[2 + k]), (a[4], b[1 + k]), (a[5], b[k])]);
@@ -421,7 +431,7 @@ fn filled<'a>(last: &'a mut [[E; 16]; 2], x: [&[E]; 2]) -> [&'a [E]; 2] {
     [&last[0], &last[1]]
 }
 #[inline(always)]
-fn total<V: Eight>(x: Es<V>) -> E {
+pub(crate) fn total<V: Eight>(x: Es<V>) -> E {
     let mut o = [E::ZERO; 8];
     unsafe { V::store(x, o.as_mut_ptr()) };
     o.into_iter().sum()
