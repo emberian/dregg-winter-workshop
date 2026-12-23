@@ -1,42 +1,28 @@
-//! Row-Interleaved Prefix `BinPcs` (`tiling.md` §2.3(a), `SCHOLAR_OUTLANDISH` §1.2)
-//! with `UniformPlan`-Compatible Hiding Rows & Split-Commitment Early-Freeze DA Mode.
+//! `BinPcs` over the live rows of a table: a commitment and an opening that leave out whole row
+//! blocks known to be zero, with a hiding form and a form whose stage-0 commitment comes in two parts.
 //!
-//! # Why Row-Interleaved Prefix `BinPcs` Eliminates 30–46% Power-of-2 Tail Waste
+//! [`crate::pcs::commit`] transforms and hashes all `2^w` packed words, the zero ones too. Here the
+//! `2^w` words are `2^f0` rows (`f0 = fold_schedule[0]`) of `2^m` words, `m = w - f0`: word
+//! `(u << m) | y` is column `y` of row `u`, and only the `L <= 2^f0` active rows are encoded, hashed
+//! or stored. A row that is not active is zero by definition.
 //!
-//! Monolithic [`crate::pcs::commit`] applies a global Möbius transform + `w`-layer additive RS FFT
-//! over all `2^w` packed words, so a tiled trace with `72.35M` bits (`tree 13`, `35`–`36` of `64`
-//! row blocks) or `93.18M` bits (`vp_c22`, `45` of `64` row blocks) still pays 100% of the `2^27`
-//! FFT, leaf hashing, and stage-0 fiber bytes on zero-padded tail words.
-//!
-//! [`PrefixBinPcs`] partitions the `2^w` words into `2^f0` independent row blocks (`f0 =
-//! fold_schedule[0]`, typically `2^6 = 64` rows) of `2^m` words each (`m = w - f0`, top `f0` word
-//! bits = row index `u`, low `m` word bits = column index `y`):
-//!
-//! 1. **Commit (`commit_prefix` / `commit_prefix_streaming`)**: Only the `L <= 2^f0` live rows are
-//!    transformed (`mobius_gf64` + `m`-layer additive RS FFT on the stage-1 coset `X^{m+R} +
-//!    U^{(0)}`, `f0` fewer FFT layers per row, L2/L3-cache-resident per core!). Dead rows are
-//!    implicitly zero and never encoded, hashed, or stored. Stage-0 leaf `q in 0..2^{m+R}` is the
-//!    `L`-symbol fiber `[code_row[0][q], ..., code_row[L-1][q]]` hashed into a 48-byte addressed
-//!    [`BinMerkleTree`] (`0` extra Merkle trees, identical height `h0 = m + R = d0 - f0`).
-//!    [`commit_prefix_streaming`] commits one row at a time in `O(N / 2^f0)` peak working RAM,
-//!    producing the bit-identical [`BinCommitment`] root.
-//! 2. **Open & Verify (`open_prefix` / `verify_prefix`)**: Stage 0 runs `f0` pure multilinear
-//!    row-binding sumcheck rounds (`[c0, c2]` only — `0` `fold_terms` in stage 0, skipping dead
-//!    row pairs!) yielding one folded polynomial `p^{(1)} = sum_{u in active} eq(r_row, u) * c_u`
-//!    in novel-basis coefficient form over `2^m` columns. By linearity of the additive RS code,
-//!    combining the `L` stage-0 fiber symbols with `eq(r_row, active_rows)` lands directly on
-//!    stage 1's codeword `code_1`, from which standard lockstep affine BaseFold runs unchanged
-//!    through stages `1..S-1` with full `Qrom128` / `Classical128` soundness preserved!
-//! 3. **Hiding (`UniformPlan`-Compatible) Mode (`PrefixBinPcs::new_hiding`)**: Keeps `L_data` live
-//!    data rows (each prefixed with `2^pad_bits` uniform pad words) plus `J` wholly uniform rows
-//!    at the top (`2^f0 - J .. 2^f0`), omitting the `2^f0 - J - L_data` dead middle rows completely,
-//!    and certifies honest-verifier zero knowledge via an exact `GF(2^64)` general-position rank
-//!    check (`PrefixBinPcs::general_position_hiding`).
-//! 4. **Split-Commitment Mode (`commit_prefix_split_da` + `commit_prefix_split_trace`)**: Freezes
-//!    a Stage-0 DA tree (`da_root`, `L_da` rows of `ephemeral_state_diff`) early for instant PoW
-//!    headers and light-client sampling, then commits the execution trace (`trace_root`, `L_trace`
-//!    rows) later and batch-folds BOTH into ONE shared Stage-1..S-1 `Qrom128` BaseFold opening —
-//!    guaranteeing 128-bit post-quantum inductive soundness even after DA shards are pruned!
+//! * **Commitment** ([`commit_prefix`], [`commit_prefix_streaming`]). Each active row is encoded by
+//!   itself, `m` additive FFT layers on the stage-1 coset `X^(m+R) + U^(0)` (`R = log_inv_rate`).
+//!   Leaf `q < 2^(m+R)` of the stage-0 tree holds the active rows' symbols at position `q`. The
+//!   streaming form encodes a row at a time and gives the same root.
+//! * **Opening** ([`open_prefix`], [`verify_prefix`]). Stage 0 is `f0` sum-check rounds that bind the
+//!   row variables to `r_row`. The code is linear, so a stage-0 fiber combined with
+//!   `eq(r_row, active rows)` is the symbol of the folded row, the word the later stages open as
+//!   [`crate::pcs`] does.
+//! * **Hiding** ([`PrefixBinPcs::new_hiding`], [`open_prefix_hiding`]). `J >= 16` rows are uniform
+//!   throughout and each data row begins with `2^pad_bits` uniform words, as in [`uniform`]. The
+//!   uniform rows are not a block at one end: sixteen of them are a 4-dimensional linear code in
+//!   `GF(2)^f0`, half of which has a one in each row-index bit, and the rest are the highest indices
+//!   left ([`PrefixBinPcs::uniform_row_indices`]). [`PrefixBinPcs::general_position_hiding`] is the
+//!   prover's rank check that they explain the view.
+//! * **Split commitment** ([`commit_prefix_split_da`], [`commit_prefix_split_trace`]). The first
+//!   `da_rows` active rows have a stage-0 tree of their own, whose root is known before the other
+//!   rows are; one opening ([`open_prefix_split`]) folds both trees' rows into one stage-1 word.
 
 use super::*;
 use dsig_field::keccak::{DOMAIN_LEAF, Sponge};
@@ -118,21 +104,13 @@ impl PrefixBinPcs {
     }
 
     /// Construct a 128-bit `UniformPlan`-compatible hiding Prefix `BinPcs` plan with `live_data_rows`
-    /// data rows (`0..live_data_rows`, each starting with `2^pad_bits` uniform pad words) and
-    /// `uniform_rows >= MIN_UNIFORM_ROWS_128` (`16`) wholly uniform rows at `2^f0 - uniform_rows .. 2^f0`.
+    /// data rows (each starting with `2^pad_bits` uniform pad words) and
+    /// `uniform_rows >= MIN_UNIFORM_ROWS_128` (`16`) wholly uniform rows, at
+    /// [`Self::uniform_row_indices`]. The data rows are the lowest indices those leave.
     pub fn new_hiding(
         params: BinPcsParams,
         live_data_rows: usize,
         uniform_rows: usize,
-    ) -> Result<Self, BinPcsError> {
-        Self::new_hiding_checked(params, live_data_rows, uniform_rows, uniform::MIN_UNIFORM_ROWS_128)
-    }
-
-    fn new_hiding_checked(
-        params: BinPcsParams,
-        live_data_rows: usize,
-        uniform_rows: usize,
-        min_uniform: usize,
     ) -> Result<Self, BinPcsError> {
         let canonical = params.canonical()?;
         if params != canonical || !params.target.is_deployable() {
@@ -143,20 +121,19 @@ impl PrefixBinPcs {
         let row_word_vars = params.word_vars.checked_sub(f0).ok_or(BinPcsError::Size)?;
         let pad_bits = (params.queries + 2).next_power_of_two().trailing_zeros() as usize;
         if live_data_rows == 0
-            || uniform_rows < min_uniform
+            || uniform_rows < uniform::MIN_UNIFORM_ROWS_128
             || live_data_rows + uniform_rows > total_rows
             || pad_bits >= row_word_vars
         {
             return Err(BinPcsError::Size);
         }
-        // Select `uniform_rows` bit-balanced row indices so EVERY stage-0 bit position `t in 0..f0`
-        // has both `0` and `1` uniform rows (avoiding the top-bit `c0 = 0` leak in the final
-        // stage-0 round!). For `f0 >= 4` and `uniform_rows >= 16`, the first 16 indices form a
-        // 4-dimensional linear code in `GF(2)^f0` with nonzero coordinate projection on every bit
-        // `t in 0..f0` (exactly 8 zeros and 8 ones per bit!).
+        // Every bit of the row index has to be `0` in some uniform row and `1` in another: were the
+        // uniform rows a block at the top, the last stage-0 round's `c0` would read data rows alone.
+        // The first 16 indices are a 4-dimensional linear code in `GF(2)^f0` that is not constant on
+        // any bit `t < f0`, so eight of them have a zero there and eight a one.
         let mut is_uniform_row = vec![false; total_rows];
         let mut uniform_row_indices = Vec::with_capacity(uniform_rows);
-        if f0 >= 4 && uniform_rows >= 16 {
+        if f0 >= 4 {
             // Nonzero 4-bit parity masks for extension bits `t >= 4`:
             // `[0b1111, 0b0111, 0b1011, 0b1101, 0b1110, 0b0011, 0b0101, 0b1001]`.
             const MASKS: [usize; 8] = [0b1111, 0b0111, 0b1011, 0b1101, 0b1110, 0b0011, 0b0101, 0b1001];
@@ -321,12 +298,7 @@ impl PrefixBinPcs {
         let rebuilt = if self.uniform_rows == 0 {
             Self::new(self.params.clone(), self.live_data_rows)?
         } else {
-            Self::new_hiding_checked(
-                self.params.clone(),
-                self.live_data_rows,
-                self.uniform_rows,
-                self.uniform_rows.min(uniform::MIN_UNIFORM_ROWS_128),
-            )?
+            Self::new_hiding(self.params.clone(), self.live_data_rows, self.uniform_rows)?
         };
         if *self != rebuilt {
             return Err(BinPcsError::Shape);
@@ -1785,7 +1757,8 @@ pub(crate) fn verify_prefix_core(
 impl PrefixBinPcs {
     /// Prover-side `GF(2^64)` general-position rank check for a hiding Prefix `BinPcs` opening:
     ///
-    /// 1. **Surjectivity onto `S`**: the `J` uniform row weights `c_v = eq_{f0}(r_row, 2^f0 - J + v)`
+    /// 1. **Surjectivity onto `S`**: the `J` uniform row weights `c_v = eq_{f0}(r_row, u_v)`,
+    ///    `u_v` the `v`-th of [`Self::uniform_row_indices`],
     ///    form a `5 x J` matrix over `GF(2^64)` of full rank `5` (so the uniform rows span every
     ///    post-stage-0 polynomial `S(w)` divisible by `V(w) = prod_{o in Q} (w - w_o)`).
     /// 2. **Syzygy span of `(lane_evals, stage0_sumcheck)`**: the `J - 5` nullspace syzygies
@@ -2242,10 +2215,7 @@ pub fn verify_prefix_split(
         MerkleOpeningCheck {
             params: &plan.params, tree_id: TREE_SPLIT_TRACE, height: d_row, positions: queries,
             width: total_l - da_rows, siblings: &proof.trace_siblings, root: com.trace_root,
-        }.verify_gf64(&trace_fibers).map_err(|error| match error {
-            BinPcsError::Merkle { .. } => BinPcsError::Merkle { tree: 0 },
-            other => other,
-        })?;
+        }.verify_gf64(&trace_fibers)?;
         Ok(folds)
     })
 }
@@ -2481,6 +2451,33 @@ mod tests {
         let mut bad_tr_com = com;
         bad_tr_com.trace_root[0] ^= 1;
         assert!(verify_prefix_split(&plan, da_rows, &bad_tr_com, &claims, &proof, &mut BinTranscript::new(b"split-test")).is_err());
+
+        // A wrong path is reported under its own tree.
+        let check = |p: &SplitPrefixBinPcsProof| verify_prefix_split(&plan, da_rows, &com, &claims, p, &mut BinTranscript::new(b"split-test"));
+        let mut bad = proof.clone();
+        bad.inner.openings[0].siblings[0][0] ^= 1;
+        assert_eq!(check(&bad), Err(BinPcsError::Merkle { tree: 0 }));
+        let mut bad = proof.clone();
+        bad.trace_siblings[0][0] ^= 1;
+        assert_eq!(check(&bad), Err(BinPcsError::Merkle { tree: TREE_SPLIT_TRACE as usize }));
+    }
+
+    /// A hiding plan has at least sixteen uniform rows, when it is made and when it is used.
+    #[test]
+    fn a_hiding_plan_below_the_uniform_row_floor_is_refused() {
+        let params = BinPcsParams::for_target(20, BinTarget::Classical128).unwrap();
+        let floor = uniform::MIN_UNIFORM_ROWS_128;
+        for j in 1..floor {
+            assert_eq!(PrefixBinPcs::new_hiding(params.clone(), 10, j).unwrap_err(), BinPcsError::Size, "{j}");
+        }
+        let plan = PrefixBinPcs::new_hiding(params, 10, floor).unwrap();
+        plan.validate().unwrap();
+        // The same plan less one uniform row, consistent in every other field.
+        let mut low = plan;
+        low.uniform_rows -= 1;
+        let dropped = low.uniform_row_indices.pop().unwrap();
+        low.active_rows.retain(|&u| u != dropped);
+        assert_eq!(low.validate(), Err(BinPcsError::Size));
     }
 
     /// Rank over `GF(2^64)` by Gaussian elimination.
