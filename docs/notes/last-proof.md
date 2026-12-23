@@ -115,12 +115,17 @@ less that cell). An absorbed or drawn word is a word of the rows of the Keccak c
 is a row that copies three. Sixteen rows are public: `1`,
 `Z`, `Z^2` and the statement's 39 words.
 
-* **Lean, proved.** `Dsig.LastProof.Wired.accepted_wired`: where the four checks pass and the opening is true of the committed table, every row holds in
-  `K192` and the public rows are the public values, or the coins fell in one of eleven cases, each counted. `LastProofSteps.Circuit.check_sound`: the
+* **Lean, proved.** `Dsig.LastProof.Hashed.accepted_hashed`: where the checks pass and the opening is true of the committed table, the table is of
+  digits, every row that is on holds in `K192`, the public rows are the public values, every cell satisfies the two equations of its row's kind, and the
+  columns are the lanes' rows exchanged; or the coins fell in one of fifteen cases, each counted. `KeccakTable.perm_words`, `KeccakSponge.hashed_of_defects`,
+  `chain_of_hashed`, `sponge_of_hashed`: where those equations hold, a call's last row is `Keccak-p[1600,12]` of the state before with its block, calls laid
+  end to end are the word duplex's (`Dsig.Emit.Duplex`), and a tree's are `TurboSHAKE256`. `LastProofSteps.Circuit.check_sound`: the
   compiler checks its own output, and where the check holds and the rows hold, every step's program accepts the streams the table holds
   (`TransparentRun.accepts`), the header's statement words are the public ones, and the wiring run's copies of them are the header's, which no step says.
-  `LastProofAccepted.accepted_steps` is the two together. `Multiproof.opened_paths`: the rows of a round, opened together, each have the path they would
-  have alone.
+  `LastProofHashing.transcript_of_hashed`, `trees_of_hashed`: the emitter checks that the rows' kinds are the calls' and that the streams' words are the
+  calls' words, and then stream 1 is what the duplex draws from the zero state on the blocks of stream 0, and each sponge's words are the hash of its message.
+  **`LastProofAccepted.accepted_whole` is all of it together**: an accepted proof's table holds a binary proof that its verifier's programs accept, with
+  its transcript and its trees hashed. `Multiproof.opened_paths`: the rows of a round, opened together, each have the path they would have alone.
 * **Lean, the program** (`SolanaLift/LastProof`, `Wired.lean`): the whole check as sBPF, for a plan and a circuit's commitment.
 * **Rust** (`dsig-v2/crates/dsig-lastproof`): the prover; circuits of `2^6` to `2^8` rows accepted (746,312 to 852,692 units), one of them with the calls of a transcript and two trees' messages in its rows, each with a changed bit in
   every word of the statement and about 200 places of the proof, all refused; a cell that is no digit, a value digit of the other parity, a quotient bit, a
@@ -166,17 +171,17 @@ switched-off rows: three calls of **814,355, 875,975 and 586,930 units**, 18,888
 4.0 GHz with the machine's others at load 45, 719 G instructions with the circuit's own tree (14.5 s) in them, 22.8 GB. The first call ends after the first round's rows
 and the last begins before the weights of the claim, so a check more has 585,000 units for its rounds and 813,000 for the weights of its values.
 
-**This is the runs and the claim batch of the binary check, not the whole of it.** The table does not yet say that the streams are the binary proof's
-transcript (its hashing), nor that the proof's opening checks: see the end of this note. Until it does, it cannot stand in for today's check.
+**This is the runs and the claim batch of the binary check, not the whole of it.** The programs that are emitted do not have the proof's opening yet,
+and the prover and the program do not check the hashing rows' equations yet: see the end of this note. Until both do, it cannot stand in for today's check.
 
 **The emitted steps are twice the machine's.** `large` has 81,832 products as Lean emits them, 66,938 after equal ones are shared; today's on-chain
 machine does 34,297, because its key maker loops and shares them in Rust and compares the result with the steps on random words. The table proves the
 steps. Rows by room, at `fe6d9a543`: small 79,465, large 99,628, huge 116,375 (`2^17` rows); open 133,075, claims 137,389, span 139,921, floor 144,375
 (`2^18`). Of these 11,000 to 17,000 a room are the copies of stream values.
 
-Not proved: WHIR's soundness over a prime field, which `accepted_wired` takes as its opening (outside this tree the mutual correlated agreement of a line
+Not proved: WHIR's soundness over a prime field, which `accepted_hashed` takes as its opening (outside this tree the mutual correlated agreement of a line
 in the Johnson regime is formalized over any field, and STIR and FRI, in ArkLib; WHIR is not); that `X^6 - 31` is irreducible; that the program computes
-`AcceptsW` (the assembler's semantics has no system calls yet); that the commitment a program holds is that of the rows Lean wrote (anyone can make it
+`AcceptsH` (the assembler's semantics has no system calls yet); that the commitment a program holds is that of the rows Lean wrote (anyone can make it
 again). The trees' digests are 32 bytes of SHA-256.
 
 ### The run that came first
@@ -297,30 +302,21 @@ load 50 and 33 GB; the 39 s of one quiet core above are of nearly the same circu
 
 ## What is left for the real one
 
-1. **The hashing of the binary proof in the same table.** The binary proof's transcript and trees should use the permutation at 12 rounds; today's
-   wire for L1 uses Keccak-256, 24 rounds, for both. The rows and their equations are in Lean (`Dsig.LastProof.KeccakTable`, `KeccakSponge`). A state
-   is 25 words of a row and a round is three rows: the theta offsets with two digits of carry, the carries of chi, and the state after with its constant
-   in the fixed word 27; 4,160 cells of the 5,184 the prover has in three rows. A first call of the transcript is 37 rows and each later one 38, its words in
-   the row before its first state; a call's first state is the state before with the padded words xored in, as `S + 2 P B = P + B` with no carry cell.
-   A row's kind is in fixed cells of word 31, and one function of the cell, `hashDefect`, a sum of products of at most four cells, is its equation.
-   `hashed_of_defects`: a table of digits that satisfies it at every cell has, in each call's last row, `Duplex.call` of the state before on the words the
-   table holds; `chain_of_hashed`, `draw_of_hashed`: calls one after another are the transcript's, and the word it draws is the table's at that place;
-   `fillPerm_perm`: the rows of a permutation can be filled for every state. That is 114,000 rows for 3,000 permutations (*count*). Not built: the
-   sum-check over cells that sums `hashDefect` (only its first count, `hash_point`), whose last claims are the table at places moved by a lane's rotation;
-   the rows' check with the fixed cell that switches a hashing row's own product off (`rowDefectR`: its equation and its count are proved, and the
-   check of `accepted_wired` does not use it yet, so a hashing row cannot be among the rows it speaks of); the prover and the program for both; and
-   the steps reading their absorbed and drawn words at these rows' addresses.
-2. **The binary proof's opening as steps.** Its rounds are steps in Lean (`PanZk.Zkvm.TransparentOpeningRounds`): the lanes' value at the point, the
-   folding rounds, the last polynomial and the comparison at the end, for any stages, with `opening_accepts`: the program accepts exactly the streams of
-   which the two equations of `Rounds` hold. Run on the opening of the real proof in `large` (715 steps; stages 5, 4, 4, 3 and six last variables), with the two values it takes as given
-   computed from their definitions, both checks hold, and a changed bit in each of the 251 values it uses is refused. The steps are not among the rows yet, because they take two values as given
-   that nothing states: the claim the rounds start from, a sum over the bits of the 64 lanes, and the weight at the end, a sum over the 192 conjugates of
-   the point. As rows the first is some 12,000 products and the second some 8,000 (*estimates*, from `Σ_u X^u Σ_i c_i s_u^(2^i)` and
-   `Σ_i c_i Π_t (1 + r_t + z_t^(2^i))`). The queries' folds (`machine.rs` `factors`, `leaf`) need the bits of the drawn places and the hashes of the
-   rows, so they come with 1. The rounds are of a room's own opening, whose stages the emitter has to be given: a room's `shape.txt` describes the
-   proof recursion uses, which is opened with other parameters.
-   One thing more has to change with it: the rows pin the header's words, and those are of the shape recursion uses, not of the proof L1 is given. The two differ
-   in the opening's parameters, so the streams a prover fills in begin with the room's header and not the proof's (`semvm::key::streams`).
+1. **The hashing's check in the prover and the program.** The binary proof's transcript and trees use the permutation at 12 rounds (the native wire:
+   the word duplex and `TurboSHAKE256`), and every call is rows of the table: the state after theta of each round, of bits, two rows a round, 26 rows a
+   permutation and 27 a call, its words in the row before its first state (`Dsig.LastProof.KeccakTable`, `KeccakSponge`). A row's kind is in fixed cells
+   of word 31; a cell has its kind's equation and some a second that says it is a bit, combined by a coin. The check is one sum-check over cells
+   (`Hashed.AcceptsH.hash`): 116 terms, degree six, 42 reads of the table at the rows above and at places moved by a lane's rotation, its index with the
+   row's bits first so that a prover keeps one table. Lean has it whole, with its counts. **The prover and the program do not have it yet** (they fill the
+   rows and switch their `K192` equation off), so on chain nothing speaks of those rows. `large` has 1,994 calls of the transcript, 53,837 rows.
+2. **The binary proof's opening among the emitted programs.** It is steps in Lean, whole (`PanZk.Zkvm.TransparentOpeningWhole`,
+   `openingWhole_accepts`: the program accepts exactly the streams of which `Opened` holds, and takes nothing as given but the claim): the lanes' value,
+   the claim the rounds start from (a Horner sum of the lanes' bits by columns, which the table gives by one linear check, `Cols`, where products would be
+   12,000), the rounds, the weight at the end (8,780 products), the places' bits, the folds, the agreement of the stages, the last polynomial, and the
+   routing of digests up each tree to a canopy. For `large` at 38 queries that is about 30,000 rows of arithmetic and 2,342 permutations of trees
+   (*count, from the source*). The emitter does not append these programs yet, and the binary proof has to be made for it: on the native wire, with
+   paths to a canopy (the one encoding whose calls do not depend on the places drawn), and with shape files of its own opening, so that the header the
+   rows pin is that proof's and not the one recursion uses (`step/last_wire.rs`).
 3. **Settlement by it** is built, for vaults that ask for it, behind a feature (below). It stays there until 1 and 2 are done.
 4. **Fewer rows.** The table is the emitted steps. Each loop the on-chain machine has and the Lean emitter lacks (tables of `eq` by doubling, the
    rounds' interpolation, the links' runs) is rows to save, with its theorem; at the machine's count the steps of a room might fit `2^16` rows (*estimate*). A
