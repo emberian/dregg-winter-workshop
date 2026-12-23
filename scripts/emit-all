@@ -89,14 +89,24 @@ if [ $OUTPUTS = 1 ]; then
   for o in "${O[@]}"; do tr ' ' '\n' <<<"$o"; done | sed '/^$/d' | sort -u; exit 0
 fi
 if [ -n "$STAGE" ]; then
-  absent=0 copied=0
-  for o in $(for o in "${O[@]}"; do tr ' ' '\n' <<<"$o"; done | sed '/^$/d' | sort -u); do
-    if [[ $o == */ ]]; then
-      if [ -d "$REPO/$o" ]; then mkdir -p "$STAGE/$o"; cp -pR "$REPO/$o". "$STAGE/$o"; copied=$((copied + 1))
-      else echo "absent: $o" >&2; absent=$((absent + 1)); fi
-    elif [ -f "$REPO/$o" ]; then mkdir -p "$(dirname "$STAGE/$o")"; cp -p "$REPO/$o" "$STAGE/$o"; copied=$((copied + 1))
+  # Clones where the file system has them (APFS, btrfs, XFS): the outputs are over 2 GB, and several
+  # lanes stage them at once. `cp` falls back to copying the bytes elsewhere.
+  if [ "$(uname)" = Darwin ]; then CP=(cp -cp); else CP=(cp --reflink=auto -p); fi
+  absent=0 copied=0 at="" batch=() in=/
+  flush() {
+    [ ${#batch[@]} -eq 0 ] || { mkdir -p "$STAGE/$at"; "${CP[@]}" "${batch[@]}" "$STAGE/$at/"; }
+    batch=()
+  }
+  for o in $(for o in "${O[@]}"; do tr ' ' '\n' <<<"$o"; done | sed '/^$/d' | LC_ALL=C sort -u); do
+    # an output inside a directory output went with it (the list is sorted, so the directory is first)
+    if [[ $o == "$in"* ]]; then copied=$((copied + 1))
+    elif [[ $o == */ && -d $REPO/$o ]]; then mkdir -p "$STAGE/$o"; "${CP[@]}" -R "$REPO/$o". "$STAGE/$o"; in=$o; copied=$((copied + 1))
+    elif [[ $o != */ && -f $REPO/$o ]]; then
+      [ "${o%/*}" = "$at" ] || { flush; at=${o%/*}; }
+      batch+=("$REPO/$o"); copied=$((copied + 1))
     else echo "absent: $o" >&2; absent=$((absent + 1)); fi
   done
+  flush
   echo "emit-all --stage: $copied outputs copied into $STAGE, $absent absent here"
   exit 0
 fi
