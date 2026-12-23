@@ -64,7 +64,7 @@ function Line(p: { of: Item; pool: string | null }) {
     case "leg": return <li><b>Update</b><span><Who of={i.account} /> {i.lamports !== 0n && moved(i.lamports)}{i.amount !== 0n && <> {i.amount > 0n ? "+" : "−"}{money(i.asset, i.amount < 0n ? -i.amount : i.amount, p.pool)}</>}{i.lamports === 0n && i.amount === 0n && "new state"}, update {i.nonce.toString()}, by {i.signed ? "a one-time signature" : "a proof or signature the committee checked"}{i.floor && ", under a floor"}</span></li>;
     case "exit": return <li><b>Out</b><span>{sol(i.lamports)} to <Who of={i.to} /> on Solana</span></li>;
     case "fee": return <li><b>Fee</b><span>{sol(i.lamports)}</span></li>;
-    case "created": return <li><b>Opened</b><span><Who of={i.account} /> under key <Key of={i.key} />{i.floor && <> and floor <Key of={i.floor} /></>}</span></li>;
+    case "created": return <li><b>Opened</b><span>{i.account ? <Who of={i.account} /> : "an account"} under key <Key of={i.key} />{i.floor && <> and floor <Key of={i.floor} /></>}</span></li>;
     case "upgrade": return <li data-is="upgrade"><b>New key</b><span><Who of={i.account} /> replaces key <Key of={i.from} /> with <Key of={i.to} />{i.floor ? <>, which a proof shows to keep its floor <Key of={i.floor} /></> : ", by its owner's consent"}</span></li>;
   }
 }

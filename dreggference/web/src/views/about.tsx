@@ -1,17 +1,24 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// What this is, for somebody who has heard of none of it: one proof a batch that Solana checks, what proofs of proofs add, who may make them, the proof that is
-// being built to make the check cheap, and what is still somebody's word. Each part says whether it runs on this network. The facts are those of
-// `panzk/docs/SOLANA_SQUARED.md` and `docs/notes/last-proof.md`: change them here when they change there.
+// What Solana² is and how it settles, for somebody who knows Solana. The figures of this network were measured on it (2026-12-23, 15 batches); the others are from
+// `docs/notes/proof-size.md` and `docs/notes/last-proof.md`. Each part says whether it runs here: change it when that changes.
 import { type JSX, Show, createResource } from "solid-js";
 import { type Chain, type Checked, checker } from "../chain";
 import { about, base58, count, decimal, short } from "../format";
 import { type Fact, Facts, Panel } from "../ui";
 import { Seen } from "./links";
 
-const Here = () => <p class="standing">Runs on this network.</p>;
-const Tested = (p: { children?: JSX.Element }) => <p class="standing">Built and tested, but not on this network. {p.children}</p>;
-/** The fingerprint of a state, without the half of it that is always empty. */
+const Here = (p: { children?: JSX.Element }) => <p class="standing">Runs on this network. {p.children}</p>;
+const Tested = (p: { children?: JSX.Element }) => <p class="standing">Built and tested, not active on this Devnet vault. {p.children}</p>;
+/** The two ends of a state root, without the zeros that fill it up. */
 const print = (root: string) => <span class="mono">{short(root.replace(/0{36}$/, ""), 8, 8)}</span>;
+
+/** For a network that settles by its committee's signatures. */
+const ByCommittee = (p: { of: { committeeSize: number; quorum: number } | undefined }) => <>
+  <p>This network settles by signatures instead of proofs. Each committee member runs every batch again, and the vault accepts a new state root when {p.of ? `${p.of.quorum} of ${p.of.committeeSize}` : "enough"} of them have signed it. Solana checks the signatures, and that no more SOL leaves than came in. It takes the committee's word that the payments were correct.</p>
+  <h2>Settling by proof</h2>
+  <p>A vault can check a proof of each batch instead, and then needs nobody's word for the payments. The proof shows that every payment was signed by its account, that deposits were taken in order, that no SOL was created or lost, and that the old state root leads to the new one.</p>
+  <p class="standing">Runs on our proof-settled Devnet network, not on this one.</p>
+</>;
 
 export function About(p: { chain: Chain }) {
   const { chain } = p, n = () => chain.network()!, vault = () => chain.status()?.vault;
@@ -19,66 +26,78 @@ export function About(p: { chain: Chain }) {
   const last = () => chain.batches().find((b): b is Checked => !("error" in b) && chain.settles(b.seq).done);
   const proves = () => n().oneTime;
   return <div class="narrow text">
-    <h1>How Solana² works</h1>
-    <p>Solana² is a network of its own that answers to Solana. Accounts and payments are here. Solana holds the SOL, and one fingerprint of all the accounts: a short number that changes if anything in any account changes.</p>
-    <p>Solana does not repeat the payments made here. It lets the fingerprint change only when it is shown a <strong>proof</strong> that everything behind the change followed the rules. A program on Solana checks that proof itself, so nobody has to be believed about the payments, not even whoever runs this network.</p>
+    <h1>Solana²</h1>
+    <p class="lead">Solana² is a validity rollup on Solana, built so that rollups can settle inside rollups. Your SOL sits in a vault program on Solana. Payments run here, in batches, and every batch settles with a proof that the vault program verifies on-chain.</p>
+    <Show when={proves()} fallback={<ByCommittee of={committee()} />}>
+      <p>On this Devnet network you can <a href="#/wallet">open an account and get test SOL</a>, send it by link, deposit from Phantom or any other Solana wallet, and withdraw back to Solana in under a minute. Every batch is in the <a href="#/ledger">Explorer</a>, and any Solana program can <a href="#/build">read a balance from here</a>.</p>
 
-    <h2>From a payment to a proof</h2>
-    <ol>
-      <li><strong>You pay.</strong> Your account's key signs, and within a few seconds the payment is in a batch with others.</li>
-      <li><strong>The batch becomes one proof.</strong> It says: start from this fingerprint, apply payments that their owners signed, take in these deposits, pay out these withdrawals, make or lose no SOL, and you arrive at that fingerprint.</li>
-      <li><strong>Solana checks the proof.</strong> That takes about 78 million units of computation. One Solana transaction may use 1.4 million, so the check is spread over a hundred or so. It costs the same for one payment as for a full batch.</li>
-      <li><strong>The fingerprint changes.</strong> The batch is settled, and Solana can pay its withdrawals.</li>
-    </ol>
-    <Show when={proves()} fallback={<p class="standing">This network settles by its committee's signatures instead. Solana does not check a proof of its batches.</p>}><Here /></Show>
-    <Show when={last()}>{b => <Panel title="The last batch that Solana settled"><Facts of={[["Batch", <a href={"#/ledger/" + b().seq}>{count(b().seq)}</a>], ["Fingerprint before", print(b().header.prevState)], ["Fingerprint after", print(b().header.postState)]]} /></Panel>}</Show>
+      <h2>How a batch settles</h2>
+      <ol>
+        <li><strong>You sign a payment.</strong> Your account signs with a hash-based one-time key. The sequencer puts the payment into the next batch, usually within 5 seconds.</li>
+        <li><strong>The batch is proved.</strong> The prover runs the whole batch and outputs one proof of under 300 KB. It shows that every payment was signed by its account, that deposits were taken in order, that no SOL was created or lost, and that the old state root leads to the new one.</li>
+        <li><strong>Solana verifies the proof.</strong> The vault program checks it in about 150 transactions and 65 million compute units, for 0.0008 SOL in fees. A batch with one payment costs the same as a full one of 48 actions.</li>
+        <li><strong>The vault moves to the new state root.</strong> That takes 4 to 6 seconds from the first of those transactions. Withdrawals in the batch can then be paid out.</li>
+      </ol>
+      <Here />
+    </Show>
+    <Show when={last()}>{b => <Panel title="Latest settled batch"><Facts of={[["Batch", <a href={"#/ledger/" + b().seq}>{count(b().seq)}</a>], ["Previous state root", print(b().header.prevState)], ["New state root", print(b().header.postState)]]} /></Panel>}</Show>
 
-    <h2>Proofs about proofs</h2>
-    <p>Checking a proof is a computation like any other, so it can be proved too. And what Solana does for this network, this network can do for another.</p>
-    <div class="nest" role="img" aria-label="Solana keeps a fingerprint of Solana². Solana² keeps a fingerprint of a network inside it, which can keep one of the next.">
-      <div><b>Solana</b> keeps the fingerprint of
-        <div><b>Solana²</b>, which can keep the fingerprint of
-          <div><b>a network inside it</b>, and so on</div></div></div></div>
-    <h3>A network inside the network</h3>
-    <p>To Solana², an inner network is one account that holds a fingerprint and some SOL. The inner network does as much as it likes, then brings one proof to change its fingerprint. It can never take out more than its account holds.</p>
+    <h2>Rollups inside rollups</h2>
+    <p>To Solana, all of Solana² is one state root in one vault. Solana² can hold another network in the same way: as one account with a state root and a balance. That network can hold a third.</p>
+    <div class="nest" role="img" aria-label="Solana holds the state root of Solana², which can hold the state root of a child network, and so on.">
+      <div><b>Solana</b> holds the state root of
+        <div><b>Solana²</b>, which can hold the state root of
+          <div><b>a child network</b>, and so on</div></div></div></div>
+    <h3>A child network settles in one payment</h3>
+    <p>A child network runs its own batches and settles each by one proof inside a batch of its parent. It can never withdraw more SOL than its account holds, whatever it proves. Solana sees none of it, and pays nothing extra for it.</p>
     <Tested />
-    <h3>Many batches, one proof</h3>
-    <p>Batches that follow each other can be proved together. Solana then does the expensive check once for all of them.</p>
+    <h3>Many batches share one proof</h3>
+    <p>Consecutive batches can be proved as one. The largest proof we have settled this way in tests carries 1,032 actions in 380 KB and costs Solana about 75 million compute units, only a little more than one small batch here.</p>
     <Tested />
-    <h3>One proof that has checked two others</h3>
-    <p>A proof can say "I checked these two proofs, and both are good". Whoever checks it needs neither of the two, and the step can be repeated.</p>
-    <Tested>This one is still too large for Solana to check.</Tested>
-    <h3>Accounts that travel</h3>
-    <p>An account of a Solana program can leave Solana, be used here by the very same program, and go home with what changed. While it is away, Solana keeps its place empty and locked, so it is never in two places. It can go on into an inner network and come back from there.</p>
-    <Tested>Here, only SOL crosses.</Tested>
+    <h3>A proof verifies other proofs</h3>
+    <p>Our verifier is itself a program that we can prove. One proof can show that two earlier proofs were verified, so whoever checks it needs neither of them. Repeat that, and any number of batches ends in one proof.</p>
+    <Tested>The program that verifies two proofs is still too large for the vault to check.</Tested>
+    <h3>Program accounts move between layers</h3>
+    <p>An account that belongs to a Solana program can move here, be used by the same deployed program bytecode, and move back with its new data. Its address on Solana stays locked meanwhile, so it is never live in two places. It can go on into a child network and return from there.</p>
+    <Tested>This network moves SOL only, and runs no Solana programs.</Tested>
 
-    <h2>Who can make a proof</h2>
-    <p>Anybody who has a batch's data, and the data of every batch is public. A proof is worth the same whoever made it, because Solana checks the proof and not its maker. A wrong one is refused. Solana also takes a finished batch from anybody who brings it.</p>
-    <p class="standing">On this network the operator makes every proof, and Solana also wants the operator's signatures on each batch. <a href="#/build">Run a prover on a network of your own</a></p>
-
-    <h2>The last proof</h2>
-    <p>The proofs here are quick to make, but not in a form that Solana checks cheaply. So we are building one more: a proof, shaped for what Solana does cheaply, that says "the batch's proof was checked, and it is good". Solana would check only that one. An unfinished version, which leaves out part of the check, took 2 million units where the same batch's own proof took 55 million.</p>
-    <p class="standing">Being built. It has not carried a complete real batch, and this network does not use it.</p>
-
-    <h2>What you still trust here</h2>
-    <p>This is a test network on Solana Devnet, its SOL has no value, and one operator runs it. The proofs cover the payments. These things they do not cover:</p>
+    <h2>What is different about the proofs</h2>
     <ul>
-      <li><strong>That it keeps running.</strong> The operator decides which payments go into a batch and when. It can leave yours out, and it can stop.</li>
-      <li><strong>That the data is public.</strong> Without a batch's data nobody else can continue from it. {committee() ? `${committee()!.quorum} of ${committee()!.committeeSize}` : "Most"} committee keys sign that it was published, and the operator holds all of them.</li>
-      <li><strong>The program on Solana.</strong> The operator can replace it, and with it take what it holds.</li>
-      <li><strong>This page.</strong> The operator serves it, and the wallet in it.</li>
-      <li><strong>The code.</strong> The proofs are built for 80 bits of security, and nobody outside has audited them.</li>
+      <li><strong>Hash-based, with no trusted setup.</strong> The proofs and your account's signatures rest on hash functions, not on elliptic curves, so they are designed to hold against quantum computers. The parts on Solana itself, its wallets and the committee's signatures, still use Ed25519.</li>
+      <li><strong>The batch program is written in Lean 4.</strong> Lean compiles it, and Lean's kernel checks our theorems about it: a batch conserves SOL, deposits are taken in order, an exit is paid once. The node and the vault program around it are Rust. They are tested against the Lean, not proved, and nobody outside has audited them.</li>
+      <li><strong>Anyone can prove a batch.</strong> A batch's data is public, and a proof counts the same whoever makes it. The vault rejects a wrong one from anybody.</li>
     </ul>
-    <p>The network can stop or start over at any time, and then what you hold here is gone.</p>
+    <p class="standing">On this network one operator makes all the proofs, because the vault also asks for signatures from a committee whose keys that operator holds. <a href="#/build">Run a network or a prover yourself</a>.</p>
 
-    <h2>Also good to know</h2>
+    <h2>The last proof: 65 million compute units down to 2.5 million</h2>
+    <p>Our batch proofs are fast to make but expensive for Solana to verify, because their arithmetic has no cheap instruction there. One multiplication takes 1,241 compute units. The last proof fixes that. It is a second proof, in arithmetic that costs Solana 138 units a multiplication, and it shows that the batch's proof was verified. The vault then checks only the last one.</p>
+    <div class="scroll"><table>
+      <thead><tr><th scope="col">What Solana verifies</th><th scope="col">Compute units</th><th scope="col">Proof</th><th scope="col">Where</th></tr></thead>
+      <tbody>
+        <tr><td>The batch's proof</td><td class="n">65.3 million</td><td class="n">under 300 KB</td><td>This network</td></tr>
+        <tr><td>The last proof, for a batch of 28 actions</td><td class="n">2.53 million</td><td class="n">210 KB</td><td>Solana's runtime on our test machine</td></tr>
+      </tbody></table></div>
+    <p class="standing">In development. A real batch's last proof verifies in three calls, but no vault has settled a batch with one yet. Making it takes over a minute.</p>
+
+    <h2>What you trust on this network</h2>
+    <p>This is a test network on Solana Devnet, and its SOL has no value. {proves() ? "The proofs stop anybody, the operator included, from settling a batch that breaks the rules. For the rest you rely on the operator:" : "One operator holds every key of the committee, so you rely on it for everything:"}</p>
     <ul>
-      <Show when={proves()}><li>Accounts, amounts and who paid whom are public. A proof here shows that the rules were kept. It hides nothing.</li></Show>
-      <li>A payment is done here in a few seconds. Solana settles a batch in {about(chain.settles(vault()?.seq ?? 0).seconds)}, one after another, so batches that queue take longer. Withdrawals are paid after that.</li>
-      <Show when={vault()?.wind_slots_left != null}><li>If no batch settles for about a month, anybody may close the network for good, and accounts leave it for Solana as the last settled batch has them.</li></Show>
+      <li><strong>It chooses what goes into a batch.</strong> It runs the only sequencer. It can delay a payment, leave it out, or stop.</li>
+      <li><strong>It can replace the vault program.</strong> It holds the upgrade key, and could use it to take the SOL in the vault.</li>
+      <li><strong>It holds all {committee() ? committee()!.committeeSize : 4} committee keys.</strong> {committee() ? committee()!.quorum : 3} of them sign that a batch's data was published. Without that data nobody else can take over.</li>
+      <li><strong>It serves this site,</strong> with the wallet in it.</li>
+      <li><strong>The security level is a test one.</strong> <Show when={proves()}>The proofs target 80 bits. </Show>There has been no outside audit.</li>
+    </ul>
+
+    <h2>Limits to know about</h2>
+    <ul>
+      <Show when={proves()}><li><strong>Nothing is private.</strong> Balances, amounts, and who paid whom are public. The proofs show that a batch is correct. They hide nothing.</li></Show>
+      <li><strong>It will be restarted.</strong> The committee's keys are good for 131,072 batches, about a week if batches run without a break. A restart is a new vault, and balances here do not carry over.</li>
+      <li><strong>Batches settle one at a time.</strong> Right now a new payment settles on Solana in {about(chain.settles(Number(chain.state()?.batches ?? 0)).seconds)}.</li>
+      <Show when={vault()?.wind_slots_left != null}><li><strong>If the operator disappears,</strong> anybody can freeze the vault after about a month without a batch. Accounts can then be withdrawn on Solana from the last settled state, without the operator.</li></Show>
     </ul>
     <Panel title="On Solana Devnet"><Facts of={[["Vault", <Seen chain={chain} of={base58(n().vault)} is="address"><span class="mono">{base58(n().vault)}</span></Seen>], ["Program", <Seen chain={chain} of={base58(n().bridge)} is="address"><span class="mono">{base58(n().bridge)}</span></Seen>],
       ...(vault() ? [["SOL held", decimal(BigInt(vault()!.held_lamports), 9)], ["Batches settled", count(vault()!.seq)]] as Fact[] : [])]} /></Panel>
-    <p><a href="https://github.com/emberian/dregg-winter-workshop/blob/main/panzk/docs/SOLANA_SQUARED.md" target="_blank" rel="noopener">The full description, with the theorems behind it</a></p>
+    <p><a href="https://github.com/emberian/dregg-winter-workshop/blob/main/panzk/docs/SOLANA_SQUARED.md" target="_blank" rel="noopener">Protocol specification, and which theorem is about which code</a></p>
   </div>;
 }

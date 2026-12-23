@@ -43,7 +43,7 @@ export function Wallet(p: { chain: Chain; session: Session }) {
     <Activity chain={chain} session={session} />
     </div><div class="under">
     <Show when={session.me() && !session.elsewhere()}><Settings session={session} /></Show>
-    <p class="notice">This is a test network on Solana Devnet, and SOL here has no value. One operator runs it. <a href="#/about">How it works, and what you trust the operator for</a></p>
+    <p class="notice">This is a test network on Solana Devnet, and SOL here has no value. One operator runs it. <a href="#/about">How it works, and what you trust</a></p>
     </div></div>;
 }
 
@@ -62,7 +62,7 @@ function Begin(p: { chain: Chain; session: Session }) {
   const fresh = doing(run("new")), again = doing(async () => run({ code: code() })());
   return <>
     <h1>Open an account</h1>
-    <p class="lead">Pay anybody in a few seconds, and move SOL in from Solana and back out. You get a little test SOL to start with.</p>
+    <p class="lead">Send SOL by link in seconds, deposit from Phantom or any Solana wallet, and withdraw to Solana in under a minute. A new account gets 0.02 test SOL.</p>
     <Show when={session.trouble()}><p class="banner" role="alert">{session.trouble()}</p></Show>
     <Show when={!session.hasExtension()} fallback={<Panel title="With the Solana² Cipherclerk" note="The extension is installed in this browser. It shows you each request before it signs."><Go of={fresh} name="Connect the extension" busy={step()} /></Panel>}>
       <div class="options">

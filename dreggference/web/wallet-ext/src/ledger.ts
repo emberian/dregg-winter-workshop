@@ -139,7 +139,9 @@ export class Ledger {
   async overview(): Promise<Overview> {
     const { n, node, solana, address } = await this.#pinned();
     const [s, account, l1] = await Promise.all([node.state(), failing(this.#own()),
-      failing(Promise.all([solana.balance(address), this.#settled(n, solana)]).then(([b, v]) => ({ balance: String(b), settled: v.settled })))]);
+      // What the ledger has does not wait for Solana. A public RPC can take a quarter of a minute to let a call through.
+      Promise.race([failing(Promise.all([solana.balance(address), this.#settled(n, solana)]).then(([b, v]) => ({ balance: String(b), settled: v.settled }))),
+        wait(2_500).then(() => ({ error: "Solana has not answered yet." }))])]);
     let batch: Overview["batch"];
     try { const c = this.#checked(n, s); batch = c && { seq: c.seq, postState: c.postState, signers: c.signers, soundnessBits: c.soundnessBits, bytes: s.light.length / 2 }; } catch (e) { batch = { error: said(e) }; }
     const good = !batch || !("error" in batch);
@@ -161,7 +163,7 @@ export class Ledger {
 
   /** The offers of this wallet whose notes nothing has spent. */
   #waiting(s: NodeState, activity: Entry[]): Waiting[] {
-    const spent = new Set(s.of?.spent ?? []), there = new Set(s.window.map(w => w.intent));
+    const spent = new Set(s.of?.spent ?? []), there = new Set((s.of ? s.window : []).map(w => w.intent));
     return activity.filter(a => a.offer && a.status === "done" && !spent.has(a.offer.nullifier))
       .map(({ id, offer: o }) => ({ id, sell: o!.sell, amount: o!.amount, least: o!.least, until: o!.until, over: !there.has(o!.intent) }))
       // One that is over, or was taken back by hand, is only a note again.

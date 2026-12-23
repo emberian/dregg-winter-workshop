@@ -89,7 +89,8 @@ const PAUSES = [500, 1_000, 2_000, 4_000, 8_000];
 export class Solana {
   readonly url: string;
   constructor(url: string) { this.url = baseUrl(url, "Solana RPC"); }
-  async #ask<T>(method: string, ...params: unknown[]): Promise<T> {
+  /** Any call, made again while the server takes no more of them. */
+  async ask<T>(method: string, ...params: unknown[]): Promise<T> {
     for (let tries = 0; ; tries++) {
       const v = await asked(this.url, "Solana", JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }), LOOK), e = v.error as { code?: unknown; message?: unknown } | undefined;
       if (!e) return v.result as T;
@@ -99,20 +100,20 @@ export class Solana {
       await new Promise(r => setTimeout(r, PAUSES[tries]! * (1 + Math.random() / 2)));
     }
   }
-  async balance(address: string): Promise<bigint> { return BigInt((await this.#ask<{ value: number }>("getBalance", address, { commitment: "confirmed" })).value); }
+  async balance(address: string): Promise<bigint> { return BigInt((await this.ask<{ value: number }>("getBalance", address, { commitment: "confirmed" })).value); }
   async account(address: string): Promise<{ owner: string; lamports: bigint; data: Uint8Array } | undefined> {
-    const { value: a } = await this.#ask<{ value: Info }>("getAccountInfo", address, { encoding: "base64", commitment: "confirmed" });
+    const { value: a } = await this.ask<{ value: Info }>("getAccountInfo", address, { encoding: "base64", commitment: "confirmed" });
     return a ? { owner: a.owner, lamports: BigInt(a.lamports), data: un64(a.data[0]) } : undefined;
   }
   /** The least that an account of so many bytes holds there. */
-  async rent(bytes: number): Promise<bigint> { return BigInt(await this.#ask<number>("getMinimumBalanceForRentExemption", bytes)); }
-  async blockhash(): Promise<string> { return (await this.#ask<{ value: { blockhash: string } }>("getLatestBlockhash", { commitment: "confirmed" })).value.blockhash; }
+  async rent(bytes: number): Promise<bigint> { return BigInt(await this.ask<number>("getMinimumBalanceForRentExemption", bytes)); }
+  async blockhash(): Promise<string> { return (await this.ask<{ value: { blockhash: string } }>("getLatestBlockhash", { commitment: "confirmed" })).value.blockhash; }
   /** Send a signed transaction, and wait until it has landed. */
   async send(transaction: Uint8Array): Promise<string> {
-    const signature = await this.#ask<string>("sendTransaction", in64(transaction), { encoding: "base64", preflightCommitment: "confirmed" });
+    const signature = await this.ask<string>("sendTransaction", in64(transaction), { encoding: "base64", preflightCommitment: "confirmed" });
     for (const end = Date.now() + 90_000; Date.now() < end; await new Promise(r => setTimeout(r, 1_000))) {
       // It is on its way: that nobody says how it goes for a moment is no failure of it.
-      const [s] = await this.#ask<{ value: ({ err: unknown; confirmationStatus?: string } | null)[] }>("getSignatureStatuses", [signature]).then(r => r.value, e => { if (e instanceof Unanswered) return []; throw e; });
+      const [s] = await this.ask<{ value: ({ err: unknown; confirmationStatus?: string } | null)[] }>("getSignatureStatuses", [signature]).then(r => r.value, e => { if (e instanceof Unanswered) return []; throw e; });
       if (s?.err) throw new Error("Solana refused the transaction: " + JSON.stringify(s.err));
       if (s && s.confirmationStatus !== "processed") return signature;
     }

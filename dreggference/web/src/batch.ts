@@ -35,17 +35,18 @@ export type Item =
   | { is: "leg"; account: string; key: string; floor: string | null; nonce: bigint; lamports: bigint; asset: string; amount: bigint; signed: boolean }
   | { is: "exit"; to: string; lamports: bigint }
   | { is: "fee"; lamports: bigint }
-  | { is: "created"; account: string; key: string; floor: string | null }
+  | { is: "created"; account: string | null; key: string; floor: string | null }
   | { is: "upgrade"; account: string; from: string; to: string; floor: string | null; nonce: bigint };
 export type Holds = { lamports: bigint; asset: string; tokens: bigint } | null;
 /** One transaction, or what the ledger did outside of any. */
 export type Step = { digest: string | null; items: Item[] };
 
-const NONE = "0".repeat(64);
+const NONE = "0".repeat(64), PLAIN = "01" + "0".repeat(62);
 /** The words of each kind of item after its tag. */
 const LENGTH: Record<number, number> = { 4: 0, 5: 32, 6: 12, 7: 24, 8: 36, 9: 16, 10: 4, 11: 32, 12: 20, 13: 40, 14: 20, 15: 8, 16: 32, 17: 16, 18: 16 };
 
-export function steps(data: string): Step[] {
+/** `at` is the address of the account that a wallet makes under a key (`ledger_run::home_of`). Of one made with a floor, another state or another number it is not known here. */
+export function steps(data: string, at: (key: string) => string): Step[] {
   const words = data.length / 16, view = new DataView(unhex(data).buffer), out: Step[] = [];
   const w = (i: number) => { if (i >= words) throw new Error("The batch's data ends within an item."); return view.getBigUint64(8 * i, true); };
   const root = (i: number) => { w(i + 3); return data.slice(16 * i, 16 * i + 64); };
@@ -55,26 +56,26 @@ export function steps(data: string): Step[] {
   const put = (item: Item) => { if (open) open.items.push(item); else out.push({ digest: null, items: [item] }); };
   // Past the header's cells.
   for (let t = 20; ;) {
-    const tag = Number(w(t)), at = t + 4;
+    const tag = Number(w(t)), i = t + 4;
     if (tag === 3) return out;
     const length = LENGTH[tag];
     if (length === undefined) throw new Error("The batch has an item of a kind this page does not know (" + tag + ").");
     switch (tag) {
-      case 5: put({ is: "deposit", to: root(at), lamports: w(at + 24), made: false }); break;
-      case 6: out.push(open = { digest: root(at), items: [] }); break;
-      case 7: put({ is: "account", account: root(at), was: w(at + 21) ? holds(at + 8) : null, now: holds(at + 16) }); break;
-      case 8: put({ is: "leg", account: root(at), key: root(at + 4), floor: named(at + 12), nonce: w(at + 9), lamports: signed(at + 28), asset: String(w(at + 29)), amount: signed(at + 30), signed: w(at + 31) === 1n }); break;
-      case 9: put({ is: "exit", to: root(at), lamports: w(at + 12) }); break;
-      case 10: put({ is: "fee", lamports: w(at) }); open = undefined; break;
-      case 11: put({ is: "upgrade", account: root(at), from: root(at + 4), to: root(at + 24), floor: named(at + 12), nonce: w(at + 9) }); break;
-      case 12: put({ is: "deposit", to: root(at), lamports: w(at + 12), made: w(at + 14) === 0n }); break;
-      case 13: put({ is: "returned", lamports: w(at + 28) }); break;
-      case 14: put({ is: "created", account: root(at), key: root(at + 4), floor: named(at + 8) }); break;
-      case 16: out.push(open = { digest: root(at + 24), items: [{ is: "call", from: root(at), lamports: w(at + 12) }] }); break;
-      case 17: put({ is: "returned", lamports: w(at + 12) }); break;
-      case 18: put({ is: "arrival", account: root(at), lamports: w(at + 4) }); break;
+      case 5: put({ is: "deposit", to: root(i), lamports: w(i + 24), made: false }); break;
+      case 6: out.push(open = { digest: root(i), items: [] }); break;
+      case 7: put({ is: "account", account: root(i), was: w(i + 21) ? holds(i + 8) : null, now: holds(i + 16) }); break;
+      case 8: put({ is: "leg", account: root(i), key: root(i + 4), floor: named(i + 12), nonce: w(i + 9), lamports: signed(i + 28), asset: String(w(i + 29)), amount: signed(i + 30), signed: w(i + 31) === 1n }); break;
+      case 9: put({ is: "exit", to: root(i), lamports: w(i + 12) }); break;
+      case 10: put({ is: "fee", lamports: w(i) }); open = undefined; break;
+      case 11: put({ is: "upgrade", account: root(i), from: root(i + 4), to: root(i + 24), floor: named(i + 12), nonce: w(i + 9) }); break;
+      case 12: put({ is: "deposit", to: root(i), lamports: w(i + 12), made: w(i + 14) === 0n }); break;
+      case 13: put({ is: "returned", lamports: w(i + 28) }); break;
+      case 14: put({ is: "created", account: w(i + 14) === 0n && w(i + 15) === 0n && root(i + 8) === PLAIN ? at(root(i)) : null, key: root(i), floor: w(i + 14) ? named(i + 4) : null }); break;
+      case 16: out.push(open = { digest: root(i + 24), items: [{ is: "call", from: root(i), lamports: w(i + 12) }] }); break;
+      case 17: put({ is: "returned", lamports: w(i + 12) }); break;
+      case 18: put({ is: "arrival", account: root(i), lamports: w(i + 4) }); break;
     }
-    t = at + length;
+    t = i + length;
   }
 }
 

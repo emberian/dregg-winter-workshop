@@ -23,7 +23,7 @@ const answer = async r => { const v = await r.json(); if (v.error) throw new Err
 const ask = path => fetch(SITE + "/node" + path).then(answer);
 const network = await ask("/network");
 assert.equal(network.oneTime, true, "a network that Solana checks by proof");
-const rpc = async (method, ...params) => { for (let i = 0; ; i++) try { return await fetch(network.rpc, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) }).then(answer); } catch (e) { if (i === 5) throw e; await new Promise(r => setTimeout(r, 2000)); } };
+const rpc = async (method, ...params) => { for (let i = 0; ; i++) try { return await fetch(network.rpc, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) }).then(answer); } catch (e) { if (i === 7) throw e; await new Promise(r => setTimeout(r, 1000 * 2 ** Math.min(i, 4))); } };
 const balance = async a => BigInt((await rpc("getBalance", a, { commitment: "confirmed" })).value);
 const DIGITS = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 const base58 = b => { let n = BigInt("0x" + b.toString("hex")), s = ""; for (; n; n /= 58n) s = DIGITS[Number(n % 58n)] + s; return "1".repeat(b.findIndex(x => x) < 0 ? b.length : b.findIndex(x => x)) + s; };
@@ -93,7 +93,7 @@ async function withdraws(u, amount, address) {
   const left = await u.did("Sent to Solana");
   await u.shot("on-the-way");
   step(`${u.who}'s withdrawal is in batch ${left.seq}; Solana has settled ${(await status()).vault.seq}`);
-  await until("Solana to pay " + u.who, async () => { await u.page.mouse.click(5, 5); return (await balance(to)) > before; }, PATIENCE, LOOKS);
+  await until("Solana to pay " + u.who, async () => { await u.page.mouse.click(5, 5); return (await balance(to).catch(() => before)) > before; }, PATIENCE, LOOKS);
   did.push([u.who + "'s withdrawal", (await u.did("Paid out on Solana")).signature]);
   step(u.who + " was paid out on Solana, unasked");
   return to;

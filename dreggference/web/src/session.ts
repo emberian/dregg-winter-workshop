@@ -125,7 +125,9 @@ export function createSession(chain: Chain) {
       // One look that fails takes nothing from the page: it shows what it had, and says that it is not of now.
       try {
         const now = await ledger.overview(), had = view(), kept = <K extends "account" | "solana">(k: K) => bad(now[k]) !== undefined && had && bad(had[k]) === undefined ? had[k] : now[k];
-        setView({ ...now, account: kept("account"), solana: kept("solana") }); setTrouble(had && (bad(now.account) ?? bad(now.solana)));
+        setView({ ...now, account: kept("account"), solana: kept("solana") }); setTrouble(had && bad(now.account));
+        // Solana was slow to answer: ask it again soon, and not only when a batch comes.
+        if (bad(now.solana)) setTimeout(() => void refresh(), 5_000);
       } catch (e) { setTrouble(said(e)); }
       void collect();
     })().finally(() => { reading = undefined; });
