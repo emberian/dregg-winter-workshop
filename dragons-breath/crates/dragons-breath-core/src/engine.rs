@@ -5,12 +5,12 @@
 //! * The private rows `X` become masked row droplets ([`Sprayer`]: Cauchy ramp plus RAA dual-LPN mask),
 //!   keyed by fresh 32-byte OS CSPRNG master entropy and per-call OS nonces.
 //! * The public weight is sliced along its output columns into coded strips ([`ColumnFountain`]), and
-//!   devices are partitioned into **disjoint worker clusters** so no single worker ever receives more
-//!   than `<= ramp_t` (`1` per cluster whenever fleet size permits!) droplets of a ramp polynomial.
+//!   devices are partitioned into disjoint worker clusters so no single worker ever receives more
+//!   than `<= ramp_t` (`1` per cluster whenever fleet size permits) droplets of a ramp polynomial.
 //! * Worker responses are verified individually via **fresh per-query full-width post-commit
 //!   Fiat-Shamir `F_{M31}` Freivalds** checks (`BLAKE3`-derived row probes + 4-`gamma` cross-strip
-//!   Lagrange consistency across the full strip width, `(4 / M31)^4 < 2^-116` soundness, ZERO
-//!   long-lived secret probe bank, `0` honest workers ever framed!) and erasure-interpolated
+//!   Lagrange consistency across the full strip width, `(4 / M31)^4 < 2^-116` soundness, zero
+//!   long-lived secret probe bank, `0` honest workers ever framed) and erasure-interpolated
 //!   directly beyond the half-distance Singleton bound.
 
 use alloc::boxed::Box;
@@ -91,7 +91,7 @@ impl Default for SprayConfig {
 
 impl SprayConfig {
     /// Construct a deterministic test-only configuration from an explicit 32-byte seed without
-    /// invoking `getrandom`. Compiled ONLY under `#[cfg(test)]` or `feature = "sim-test-seeds"`.
+    /// invoking `getrandom`. Compiled only under `#[cfg(test)]` or `feature = "sim-test-seeds"`.
     #[cfg(any(test, feature = "sim-test-seeds"))]
     pub fn with_test_seed(seed: [u8; 32]) -> Self {
         SprayConfig {
@@ -109,7 +109,7 @@ impl SprayConfig {
     }
 
     /// Convenience deterministic test-only constructor expanding a `u64` test tag via `BLAKE3`.
-    /// Compiled ONLY under `#[cfg(test)]` or `feature = "sim-test-seeds"`.
+    /// Compiled only under `#[cfg(test)]` or `feature = "sim-test-seeds"`.
     #[cfg(any(test, feature = "sim-test-seeds"))]
     pub fn with_test_seed_u64(seed: u64) -> Self {
         let mut h = blake3::Hasher::new();
@@ -239,10 +239,10 @@ pub struct SprayEngine {
 }
 
 impl SprayEngine {
-    /// Construct an in-process **simulated** fleet using client-derived worker signing keys.
+    /// Construct an in-process simulated fleet using client-derived worker signing keys.
     ///
     /// For simulation, benchmarks, and tests only: nothing is outsourced over a network and
-    /// blame targets local simulated keys. Production deployments MUST use [`SprayEngine::with_provider`].
+    /// blame targets local simulated keys. Production deployments must use [`SprayEngine::with_provider`].
     pub fn new_simulated(cfg: SprayConfig) -> Self {
         let n = cfg.devices;
         let keys: Vec<Ed448SigningKey> = (0..n)
@@ -314,10 +314,10 @@ impl SprayEngine {
 
     /// Plan `(k_rows, droplets_per_call, strips_b, disjoint_clusters)` so that:
     /// * `weightless_ramp` with `ramp_t == 0` is rejected outright (would expose cleartext `X`).
-    /// * When `ramp_t > 0`, **every cluster (and hence every worker) receives strictly `<= 1` droplet**
+    /// * When `ramp_t > 0`, every cluster (and hence every worker) receives strictly `<= 1` droplet
     ///   (`num_clusters >= droplets >= k_rows + ramp_t`), guaranteeing any coalition of `<= ramp_t`
     ///   workers sees at most `ramp_t` droplets (`0` dimensions of `X` leaked) and any coalition of
-    ///   `< ramp_t` workers sees strictly `< ramp_t` droplets! Returns an explicit error if the fleet
+    ///   `< ramp_t` workers sees strictly `< ramp_t` droplets. Returns an explicit error if the fleet
     ///   is too small to uphold this invariant.
     /// * Every cluster has enough expected honest responders to erasure-decode `strips_b` strips
     ///   after `SRPM3 Remark 2` post-commitment 2-`gamma` Freivalds blame.
@@ -433,7 +433,7 @@ impl SprayEngine {
         };
         let max_per_cl = if self.cfg.ramp_t > 0 { 1 } else { 0 };
         let cl_err = self.error_budget.div_ceil(clusters.len());
-        // Default to fresh per-query full-width post-commit Fiat-Shamir Freivalds (ZERO static bank!).
+        // Default to fresh per-query full-width post-commit Fiat-Shamir Freivalds (zero static bank).
         let grid = Grid2D::new_clustered_fullwidth(
             fountain,
             clusters,
@@ -671,7 +671,7 @@ mod tests {
         let views = proj.grid.worker_droplet_views(&ids);
         let sp = Sprayer::new(&proj.params, &proj.hint, &[9u8; 32], &x1, b"audit");
 
-        // Every single worker receives at most `1` droplet (`<= ramp_t`) and learns `0` dimensions of `X`!
+        // Every single worker receives at most `1` droplet (`<= ramp_t`) and learns `0` dimensions of `X`.
         for (&worker, worker_ids) in &views {
             assert!(
                 worker_ids.len() <= proj.params.t,
@@ -686,7 +686,7 @@ mod tests {
             );
         }
 
-        // Even any pair of colluding workers across any two clusters (`<= T = 2` droplets) leaks `0` dimensions!
+        // Even any pair of colluding workers across any two clusters (`<= T = 2` droplets) leaks `0` dimensions.
         let n_cl = proj.grid.clusters.len();
         if ids.len() <= n_cl {
             for a in 0..n_cl {
@@ -711,7 +711,7 @@ mod tests {
         let w = Mat::rand(16, 32, &mut xof);
         let x = Mat::rand(2, 16, &mut xof);
 
-        // 1. `weightless_ramp == true` with `ramp_t == 0` MUST be rejected (would expose cleartext X).
+        // 1. `weightless_ramp == true` with `ramp_t == 0` must be rejected (would expose cleartext X).
         let bad_weightless = SprayConfig {
             tier: SecurityTier::TestFast,
             weightless_ramp: true,
@@ -723,7 +723,7 @@ mod tests {
         assert!(err0.contains("ramp_t >= 1"), "unexpected error: {err0}");
 
         // 2. Undersized fleet (`devices = 2` for `ramp_t = 2`, needing >= 3 disjoint clusters for `<= 1` droplet/cluster)
-        // MUST return an explicit error instead of cramming > 1 droplet per cluster!
+        // must return an explicit error instead of cramming > 1 droplet per cluster.
         let small_fleet = SprayConfig {
             tier: SecurityTier::TestFast,
             devices: 2,
@@ -801,7 +801,7 @@ mod tests {
         (SprayEngine::with_provider(cfg, Box::new(fleet)), opens)
     }
 
-    /// FT-1 / WP-5: with no LPN noise behind the ramp, a single router reading every droplet would
+    /// With no LPN noise behind the ramp, a single router reading every droplet would
     /// hold `k + T` of them and recover `X`. The engine must refuse that topology before loading any
     /// strip, refuse partial over-threshold views, and accept views of at most `T` droplets.
     #[test]

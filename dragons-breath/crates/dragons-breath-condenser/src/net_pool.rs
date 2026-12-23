@@ -1,26 +1,23 @@
-//! Authenticated, post-quantum hybrid (`DRGNET01`: `X448 + ML-KEM-768 + Ed448 + ChaCha20Poly1305`)
-//! strip workers over TCP and 3-relay Decaf448 HORNET onion droplet transport
-//! (`OnionWorkerPool` / `OnionDropletTransport` over `dregg-onion::conveyor::LiveTcpConveyor`).
+//! Strip workers over TCP, reached directly or through onion relays.
 //!
-//! ## Direct Authenticated Worker Pool (`TcpStripPool` / `WorkerPool`)
-//! A `dragon_worker` process holds only its own coded strips, answers `q C_task` for incoming
-//! droplet queries and signs every answer with its static Ed448 key under canonical `DRGSLSH1`.
-//! [`TcpStripPool`] (aliased as [`WorkerPool`]) implements [`StripDevice`] and [`FleetProvider`],
-//! connects over [`dregg_id::transport`] (`DRGNET01` hybrid PQ `X448 + ML-KEM-768 + Ed448`
-//! [`AuthenticatedChannel`]), and supports both:
-//! - [`TcpStripPool::connect_directory`]: verifies every worker against a bonded [`EpochDirectory`],
-//!   requiring `ROLE_DROPLET_STRIP` and enforcing operator & ASN/TEE cohort diversity;
-//! - [`TcpStripPool::connect_pinned`] / [`TcpStripPool::connect_pinned_operators`]: pins explicit
-//!   worker `Ed448VerifyingKey`s / `OperatorId`s with zero TOFU fallback.
+//! ## Direct ([`TcpStripPool`])
+//! A `dragon_worker` process holds only its own coded strips, answers a query `q` with `q C_task` and signs every
+//! answer. [`TcpStripPool`] connects to a fleet over [`dregg_id::transport`] (`DRGNET01`: X448 + ML-KEM-768 key
+//! agreement, Ed448 authentication, ChaCha20-Poly1305 frames) and is a [`StripDevice`] and a [`FleetProvider`]:
+//! - [`TcpStripPool::connect_directory`] takes workers from a bonded [`EpochDirectory`] and checks their role and
+//!   the diversity of operators and hosting;
+//! - [`TcpStripPool::connect_pinned`] and [`TcpStripPool::connect_pinned_operators`] take keys the caller already
+//!   knows. No key is trusted on first use.
 //!
-//! ## 3-Relay Decaf448 HORNET Onion Droplet Conveyor (`OnionWorkerPool` / `OnionDropletTransport`)
-//! Even with per-worker AEAD, a passive observer on a direct client uplink observes packet
-//! destinations and per-cluster counts across `> T` droplets. [`OnionWorkerPool`] encapsulates
-//! every droplet `QUERY` together with an embedded `380 B` `SURB-AHDR` return envelope inside
-//! fixed-size `dregg-onion` [`CellClass`] frames routed through a live 3-relay Decaf448
-//! [`LiveTcpConveyor`] (`R_1 -> R_2 shuffle+cover -> R_3 -> Worker` and `SURB` return).
+//! A worker that is slow, dead, or refuses its strip is a missing answer; the strip code decodes without it.
 //!
-//! ### Router trust position
+//! ## Through onion relays ([`OnionWorkerPool`])
+//! On direct links an observer of the client sees which workers it talks to and how often. [`OnionWorkerPool`]
+//! puts every query, with a single-use reply envelope, in a fixed-size cell through three relays
+//! ([`LiveTcpConveyor`]), and fills every tick with cover cells. An answer carries about 7.6 KB of signatures, so
+//! the pool refuses a cell class that cannot hold one.
+//!
+//! ### Who reads a droplet
 //! Behind `R_3` a dispatcher opens the HORNET end-to-end layer and learns only the target task and
 //! its SURB. The droplet itself (`weight_key`, `query_id`, query matrix) is sealed a second time
 //! under a key of that task's router alone ([`ROUTER_SEAL_AAD`]), so router `t` opens exactly
@@ -80,6 +77,9 @@ pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 /// Handshake timeout on worker connections to prevent slow-loris stalls.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Strips a client uploads at the same time.
+const LOAD_FANOUT: usize = 16;
+
 // Encrypted `DRGNET01` application frame tags
 const WORKER_READY: u8 = 1;
 const LOAD: u8 = 2;
@@ -99,7 +99,7 @@ const ROUTER_TAG_LEN: usize = 16;
 /// HORNET worker ids of the per-task routers are `ROUTER_ID_BASE + task`.
 const ROUTER_ID_BASE: u32 = 0x4452_0000;
 
-/// Production alias for [`TcpStripPool`].
+/// Alias for [`TcpStripPool`].
 pub type WorkerPool = TcpStripPool;
 /// Alias for [`OnionWorkerPool`].
 pub type OnionDropletPool = OnionWorkerPool;
@@ -367,6 +367,8 @@ pub struct WorkerLimits {
     pub max_query_rows: usize,
     /// Multiply-adds of one answer: `query.r * strip.r * strip.c`.
     pub max_query_macs: u64,
+    /// Connections served at once, handshakes included. A further one is closed on accept.
+    pub max_connections: usize,
 }
 
 impl Default for WorkerLimits {
@@ -376,6 +378,7 @@ impl Default for WorkerLimits {
             max_strips: 4096,
             max_query_rows: 4096,
             max_query_macs: 1 << 32,
+            max_connections: 256,
         }
     }
 }
@@ -672,11 +675,24 @@ fn serve_inner(
 ) -> io::Result<()> {
     let strips: Strips = Arc::new(Mutex::new(StripStore::default()));
     let nonces = WorkerNonceSource::new()?;
+    let live = Arc::new(());
     for (conn_id, conn) in listener.incoming().enumerate() {
-        let s = conn?;
-        let (cfg, strips, nonces, policy) =
-            (cfg.clone(), strips.clone(), nonces.clone(), policy.clone());
+        let s = match conn {
+            Ok(s) => s,
+            // Out of descriptors, or a connection that died in the backlog: keep serving.
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+        };
+        // Every connection thread holds one clone of `live`, dropped however the thread ends.
+        if Arc::strong_count(&live) > cfg.limits.max_connections {
+            continue;
+        }
+        let (cfg, strips, nonces, policy, slot) =
+            (cfg.clone(), strips.clone(), nonces.clone(), policy.clone(), live.clone());
         std::thread::spawn(move || {
+            let _slot = slot;
             let _ = serve_conn(s, cfg, strips, nonces, conn_id as u64, policy);
         });
     }
@@ -898,7 +914,7 @@ fn handshake_worker_channel(
 }
 
 impl TcpStripPool {
-    /// Production entry point: connect to every worker endpoint and enforce its pre-pinned Ed448
+    /// Connect to every worker endpoint and enforce its pre-pinned Ed448
     /// [`Ed448VerifyingKey`] (with default `pq_root = [0u8; 32]`), establishing a `DRGNET01` hybrid
     /// PQ (`X448 + ML-KEM-768 + Ed448`) [`AuthenticatedChannel`] and verifying `ROLE_DROPLET_STRIP`.
     pub fn connect_pinned<A: ToSocketAddrs>(
@@ -950,7 +966,7 @@ impl TcpStripPool {
         Self::finish_connect(found, opts)
     }
 
-    /// Production directory entry point: connect to every worker endpoint over `DRGNET01`
+    /// Connect to every worker endpoint over `DRGNET01`
     /// (`dregg_id::transport::connect_directory`), verifying every worker is registered & bonded
     /// in `directory`, advertises `ROLE_DROPLET_STRIP`, and that the connected cohort satisfies
     /// `diversity` (distinct operators + ASN / TEE-vendor bucket limits).
@@ -1114,33 +1130,50 @@ impl TcpStripPool {
         ok
     }
 
-    /// Hand every live worker its strip for weight `key` over encrypted `DRGNET01` channels and wait for acks.
+    /// Hand every live worker its strip for weight `key` and wait for the acknowledgements. Strips go out
+    /// [`LOAD_FANOUT`] at a time, so a worker that stops reading delays only its own thread.
+    ///
+    /// A worker that refuses its strip is a missing worker, like one that died: it answers later queries with an
+    /// error, and the strip code decodes without it. The load fails when some worker refused and none accepted.
     fn load(&self, key: u64, strips: &[Mat]) -> Result<(), String> {
         if strips.len() != self.len() {
             return Err(format!("{} strips for {} workers", strips.len(), self.len()));
         }
         let suspects = self.inner.suspects.lock().unwrap().clone();
-        let mut waiting = BTreeSet::new();
-        for (task, strip) in strips.iter().enumerate() {
-            let mut p = key.to_le_bytes().to_vec();
-            put_mat(&mut p, strip);
-            if self.send(task as u32, LOAD, &p) && !suspects.contains(&(task as u32)) {
-                waiting.insert(task as u32);
+        let next = AtomicU64::new(0);
+        let sent = Mutex::new(BTreeSet::new());
+        std::thread::scope(|scope| {
+            for _ in 0..LOAD_FANOUT.min(strips.len()) {
+                scope.spawn(|| loop {
+                    let task = next.fetch_add(1, Ordering::Relaxed) as usize;
+                    let Some(strip) = strips.get(task) else { return };
+                    let mut p = Vec::with_capacity(16 + 4 * strip.d.len());
+                    p.extend_from_slice(&key.to_le_bytes());
+                    put_mat(&mut p, strip);
+                    if self.send(task as u32, LOAD, &p) {
+                        sent.lock().unwrap().insert(task as u32);
+                    }
+                });
             }
-        }
+        });
+        let mut waiting: BTreeSet<u32> = sent.into_inner().unwrap();
+        waiting.retain(|t| !suspects.contains(t));
+        let mut accepted = 0usize;
+        let mut refusal: Option<String> = None;
         let end = Instant::now() + self.inner.opts.load_timeout;
         let rx = self.inner.rx.lock().unwrap();
         while !waiting.is_empty() {
             let left = end.saturating_duration_since(Instant::now());
             match rx.recv_timeout(left) {
                 Ok(Event::Frame { task, kind: LOADED, payload }) if payload == key.to_le_bytes() => {
-                    waiting.remove(&task);
+                    accepted += waiting.remove(&task) as usize;
                 }
                 Ok(Event::Frame { task, kind: ERROR, payload })
                     if payload.len() >= 32 && payload[..8] == key.to_le_bytes() =>
                 {
+                    waiting.remove(&task);
                     let msg = String::from_utf8_lossy(&payload[32..]);
-                    return Err(format!("worker {task} refused LOAD for key {key}: {msg}"));
+                    refusal.get_or_insert_with(|| format!("worker {task} refused LOAD for key {key}: {msg}"));
                 }
                 Ok(Event::Closed { task }) => {
                     self.inner.conns[task as usize].alive.store(false, Ordering::Relaxed);
@@ -1150,7 +1183,10 @@ impl TcpStripPool {
                 Err(_) => break,
             }
         }
-        Ok(())
+        match refusal {
+            Some(msg) if accepted == 0 => Err(msg),
+            _ => Ok(()),
+        }
     }
 
     /// Dispatch a heterogeneous batch of `(task, weight_key, query_id, query)` requests concurrently
@@ -1423,6 +1459,14 @@ pub struct OnionPoolStats {
     pub answers_recovered: usize,
     pub r2_tamper_rejected: u64,
     pub r2_cover_injected: u64,
+    /// Queries not sent because their answers would not fit one reply cell of the pool's class.
+    pub oversized_queries: u64,
+}
+
+/// Bytes of the reply message that carries an answer of `rows x cols`.
+fn onion_answer_bytes(rows: usize, cols: usize) -> usize {
+    let values = rows.saturating_mul(cols);
+    1 + SignedResponse::encoded_bytes(values, values <= MAX_DROPLET_FREIVALDS_STRIP_LEN)
 }
 
 type MultiWorkerStrips = Arc<Mutex<BTreeMap<(u32, u64), (Arc<Mat>, [u8; 32])>>>;
@@ -1439,6 +1483,8 @@ struct OnionInner {
     circuits: Vec<ClientCircuit>,
     pacer: Mutex<Option<EpochLockedPacer>>,
     next_tick: AtomicU64,
+    /// Widest strip of every opened weight key, which fixes the size of its answers.
+    strip_cols: Mutex<BTreeMap<u64, usize>>,
     cfg: OnionPoolConfig,
     fleet_size: usize,
     pinned_keys: BTreeMap<u32, Ed448VerifyingKey>,
@@ -1745,6 +1791,7 @@ impl OnionWorkerPool {
             circuits,
             pacer: Mutex::new(pacer),
             next_tick: AtomicU64::new(cfg.t_start as u64),
+            strip_cols: Mutex::new(BTreeMap::new()),
             cfg,
             fleet_size,
             pinned_keys,
@@ -1948,6 +1995,7 @@ impl OnionWorkerPool {
             circuits,
             pacer: Mutex::new(pacer),
             next_tick: AtomicU64::new(cfg.t_start as u64),
+            strip_cols: Mutex::new(BTreeMap::new()),
             cfg,
             fleet_size,
             pinned_keys,
@@ -1970,7 +2018,7 @@ impl OnionWorkerPool {
         self.inner.fleet_size == 0
     }
 
-    /// Loopback TCP address of entry relay `R_1` (the ONLY destination visible on the client uplink).
+    /// Loopback TCP address of entry relay `R_1` (the only destination visible on the client uplink).
     pub fn conveyor_entry_addr(&self) -> SocketAddr {
         self.inner.entry_addr
     }
@@ -2121,6 +2169,12 @@ impl OnionWorkerPool {
             return Vec::new();
         }
 
+        let cols = self.inner.strip_cols.lock().unwrap().get(&self.key).copied().unwrap_or(0);
+        if onion_answer_bytes(query.r, cols) > class.max_reply_message_bytes() {
+            self.inner.stats.lock().unwrap().oversized_queries += 1;
+            return Vec::new();
+        }
+
         let mut answers: BTreeMap<u32, SignedResponse> = BTreeMap::new();
         let mut client_guard = self.inner.client.lock().unwrap();
         let Some(client) = client_guard.as_mut() else {
@@ -2192,6 +2246,10 @@ impl OnionWorkerPool {
                 frames.swap(i, j);
             }
 
+            // Relays refuse a tick more than one ahead of the conveyor's own clock.
+            if let Some(conveyor) = self.inner.conveyor.lock().unwrap().as_ref() {
+                conveyor.advance_tick(tick_id);
+            }
             let fwd_wire_bytes = frames.len() * class.forward_wire_bytes();
             let Ok((bwd_replies, bwd_wire_bytes)) = client.send_tick_measured(tick_id, &frames)
             else {
@@ -2276,6 +2334,12 @@ impl FleetProvider for OnionWorkerPool {
     }
 
     fn open(&mut self, key: u64, strips: &dyn Fn() -> Vec<Mat>) -> Result<Box<dyn StripDevice>, String> {
+        let strips = &|| {
+            let made = strips();
+            let cols = made.iter().map(|m| m.c).max().unwrap_or(0);
+            self.inner.strip_cols.lock().unwrap().insert(key, cols);
+            made
+        };
         match &self.inner.backend {
             OnionBackend::PinnedTcp(tcp) => {
                 let mut pool_clone = tcp.clone();
@@ -2307,6 +2371,15 @@ impl FleetProvider for OnionWorkerPool {
                 }
             }
         }
+        let (class, cols) = (self.inner.cfg.class, self.inner.strip_cols.lock().unwrap().get(&key).copied());
+        if let Some(cols) = cols {
+            let (have, max) = (onion_answer_bytes(1, cols), class.max_reply_message_bytes());
+            if have > max {
+                return Err(format!(
+                    "a one-row answer over {cols} columns is {have} bytes; a {class:?} reply cell holds {max}"
+                ));
+            }
+        }
         Ok(Box::new(OnionWorkerPool { inner: self.inner.clone(), key }))
     }
 
@@ -2315,7 +2388,7 @@ impl FleetProvider for OnionWorkerPool {
     }
 
     /// Relays and the dispatcher read no droplet, and router `t` opens only task `t`'s droplets
-    /// (see the module's router trust position), so the observers are the workers themselves:
+    /// (see "Who reads a droplet" above), so the observers are the workers themselves:
     /// in-process workers live in the client, and remote workers sharing an operator form one.
     fn observer_domains(&self) -> Option<Vec<Vec<u32>>> {
         match &self.inner.backend {
@@ -2453,7 +2526,7 @@ impl Drop for LocalWorkers {
     }
 }
 
-/// Spawn `faults.len()` local workers and connect a **pinned `DRGNET01`** [`TcpStripPool`] to them.
+/// Spawn `faults.len()` local workers and connect a pinned `DRGNET01` [`TcpStripPool`] to them.
 pub fn spawn_local_pool(
     faults: &[WorkerFaults],
     opts: PoolOptions,
@@ -2547,7 +2620,7 @@ mod tests {
         let (k1b, _) = ch1.recv_frame().unwrap();
         assert_eq!(k1b, LOADED);
 
-        // Attacker on Client 2 tries to overwrite `key = 42` with garbage `s2`: MUST be refused!
+        // Attacker on Client 2 tries to overwrite `key = 42` with garbage `s2`: must be refused.
         let s_att = TcpStream::connect(addr).unwrap();
         let mut ch2 = drgnet_connect_pinned(s_att, op, Some(vk), None).unwrap();
         let _ = ch2.recv_frame().unwrap(); // WORKER_READY
@@ -2602,7 +2675,7 @@ mod tests {
         p
     }
 
-    /// WP-1: a pinned worker refuses strangers outright; a directory worker lets any bonded client
+    /// A pinned worker refuses strangers outright; a directory worker lets any bonded client
     /// QUERY but only `load_operators` LOAD, so a squatter cannot bind the operator's strip key;
     /// the strip store and query cost are capped.
     #[test]
@@ -2622,6 +2695,7 @@ mod tests {
             max_strips: 8,
             max_query_rows: 3,
             max_query_macs: 1 << 20,
+            ..WorkerLimits::default()
         };
         let op = cfg.descriptor.operator_id;
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2685,7 +2759,61 @@ mod tests {
         assert_eq!(decode_answer(&p).unwrap().to_mat(), ColumnFountain::respond(&strip, &q));
     }
 
-    /// WP-5: a droplet sealed for task `a` opens only under router `a`, and cannot be re-addressed
+    /// One worker that refuses its strip is one missing answer, not a failed load; a load nobody accepts fails.
+    #[test]
+    fn a_worker_that_refuses_its_strip_does_not_stop_the_fleet() {
+        let fleet = |full: &[u32]| {
+            let endpoints: Vec<(SocketAddr, Ed448VerifyingKey)> = (0..3u32)
+                .map(|task| {
+                    let sk = Ed448SigningKey::from_seed([0x71 + task as u8; SECRET_KEY_LEN]);
+                    let vk = sk.verifying_key();
+                    let mut cfg = WorkerConfig::new(task, sk);
+                    if full.contains(&task) {
+                        cfg.limits.max_strips = 0;
+                    }
+                    (spawn_single_worker(cfg), vk)
+                })
+                .collect();
+            TcpStripPool::connect_pinned(&endpoints, PoolOptions::default()).unwrap()
+        };
+        let mut xof = Xof::new(&[b"refused-load"]);
+        let strips: Vec<Mat> = (0..3).map(|_| Mat::rand(4, 4, &mut xof)).collect();
+        let q = Mat::rand(2, 4, &mut xof);
+
+        let mut pool = fleet(&[1]);
+        let mut device = pool.open(5, &|| strips.clone()).unwrap();
+        let answers = device.answer_all(3, 1, &q, 3);
+        let mut tasks: Vec<u32> = answers.iter().map(|a| a.task).collect();
+        tasks.sort_unstable();
+        assert_eq!(tasks, [0, 2]);
+        for a in &answers {
+            assert_eq!(a.to_mat(), ColumnFountain::respond(&strips[a.task as usize], &q));
+        }
+
+        let Err(err) = fleet(&[0, 1, 2]).open(5, &|| strips.clone()) else { panic!("no worker holds a strip") };
+        assert!(err.contains("strip store full"), "{err}");
+    }
+
+    /// Connections above the cap are closed; a freed slot serves again.
+    #[test]
+    fn connections_above_the_cap_are_closed_until_one_ends() {
+        let sk = Ed448SigningKey::from_seed([0x7a; SECRET_KEY_LEN]);
+        let vk = sk.verifying_key();
+        let mut cfg = WorkerConfig::new(0, sk);
+        cfg.limits.max_connections = 1;
+        let op = cfg.descriptor.operator_id;
+        let addr = spawn_single_worker(cfg);
+        let first = raw_client(addr, op, vk, None).unwrap();
+        assert!(raw_client(addr, op, vk, None).is_err());
+        drop(first);
+        let end = Instant::now() + Duration::from_secs(10);
+        while raw_client(addr, op, vk, None).is_err() {
+            assert!(Instant::now() < end, "the slot was never freed");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// A droplet sealed for task `a` opens only under router `a`, and cannot be re-addressed
     /// by the dispatcher (task, tick and cohort are AAD).
     #[test]
     fn router_seal_is_task_scoped_and_not_readdressable() {
@@ -2703,7 +2831,30 @@ mod tests {
         assert_eq!(routers.iter().map(|r| r.opened.load(Ordering::Relaxed)).collect::<Vec<_>>(), [0, 1, 0]);
     }
 
-    /// WP-5: `k + T = 3` droplets sprayed over three disjoint clusters of two workers through the
+    /// Signatures alone overflow the smallest cell class: opening a weight says so, instead of every query going
+    /// unanswered. A class that holds one row still counts the queries whose answers would not fit.
+    #[test]
+    fn onion_pool_refuses_answers_larger_than_its_reply_cell() {
+        let pool = |class| {
+            let workers = vec![WorkerConfig::new(0, Ed448SigningKey::from_seed([0x7b; SECRET_KEY_LEN]))];
+            let cfg = OnionPoolConfig { class, batch_size: 1, t_end: 100, ..OnionPoolConfig::default() };
+            OnionWorkerPool::with_workers(workers, cfg).unwrap()
+        };
+        let mut xof = Xof::new(&[b"onion-oversized"]);
+        let strips = vec![Mat::rand(2, 64, &mut xof)];
+        let Err(err) = pool(CellClass::Small4KiB).open(1, &|| strips.clone()) else { panic!("4 KiB cannot hold it") };
+        assert!(err.contains("Small4KiB"), "{err}");
+
+        let mut onion = pool(CellClass::Stream40KiB);
+        let mut dev = onion.open(1, &|| strips.clone()).unwrap();
+        let answers = dev.answer_all(1, 1, &Mat::rand(1, 2, &mut xof), 1);
+        assert_eq!(answers.len(), 1);
+        assert_eq!(1 + encode_answer(&answers[0]).len(), onion_answer_bytes(1, 64));
+        assert!(dev.answer_all(1, 2, &Mat::rand(400, 2, &mut xof), 1).is_empty());
+        assert_eq!((onion.stats().oversized_queries, onion.stats().real_cells_sent), (1, 1));
+    }
+
+    /// `k + T = 3` droplets sprayed over three disjoint clusters of two workers through the
     /// live conveyor. Every task router opens exactly one droplet; none sees the three that
     /// determine `X` (the old single router opened all six cells).
     #[test]
@@ -2802,13 +2953,13 @@ mod tests {
         let op_honest = cfg.descriptor.operator_id;
         let addr = spawn_single_worker(cfg);
 
-        // 1. Wrong pinned verifying key MUST fail closed with PermissionDenied!
+        // 1. Wrong pinned verifying key must fail closed with PermissionDenied.
         let err = TcpStripPool::connect_pinned(&[(addr, vk_other)], PoolOptions::default())
             .err()
             .expect("mismatched pinned key must fail");
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
 
-        // 2. MITM proxy that flips 1 bit in DRGNET01 SERVER_HELLO Ed448 signature MUST fail closed!
+        // 2. MITM proxy that flips 1 bit in DRGNET01 SERVER_HELLO Ed448 signature must fail closed.
         let bad_sig_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let bad_sig_addr = bad_sig_listener.local_addr().unwrap();
         std::thread::spawn(move || {
@@ -2828,7 +2979,7 @@ mod tests {
             .expect("corrupted Ed448 handshake signature must fail");
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
 
-        // 3. Post-handshake MITM bit-flip on an encrypted DRGNET01 frame MUST fail AEAD!
+        // 3. Post-handshake MITM bit-flip on an encrypted DRGNET01 frame must fail AEAD.
         let mitm_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mitm_addr = mitm_listener.local_addr().unwrap();
         std::thread::spawn(move || {
@@ -2846,7 +2997,7 @@ mod tests {
             // Forward WORKER_READY cleanly.
             let (l0, ct0) = read_drgnet_frame_raw(&mut srv).unwrap();
             write_drgnet_frame_raw(&mut cli, l0, &ct0).unwrap();
-            // Forward LOAD cleanly, then flip 1 bit in worker's encrypted LOADED frame!
+            // Forward LOAD cleanly, then flip 1 bit in worker's encrypted LOADED frame.
             let (l1, ct1) = read_drgnet_frame_raw(&mut cli).unwrap();
             write_drgnet_frame_raw(&mut srv, l1, &ct1).unwrap();
             let (l2, mut ct2) = read_drgnet_frame_raw(&mut srv).unwrap();
@@ -3058,14 +3209,14 @@ mod tests {
             });
         }
 
-        // 1. Unauthenticated client MUST be rejected by server `ClientVerifyPolicy::Directory`!
+        // 1. Unauthenticated client must be rejected by server `ClientVerifyPolicy::Directory`.
         assert!(
             TcpStripPool::connect_directory(&addrs, &dir, CohortDiversity::strict(3), PoolOptions::default())
                 .is_err(),
             "unauthenticated client must be rejected under ClientVerifyPolicy::Directory"
         );
 
-        // 2. Authenticated client in directory succeeds with strict ASN/operator diversity!
+        // 2. Authenticated client in directory succeeds with strict ASN/operator diversity.
         let opts = PoolOptions {
             client_auth: Some(Arc::new(ClientIdentity::new(cli_sk, cli_desc))),
             ..PoolOptions::default()
@@ -3078,7 +3229,7 @@ mod tests {
         assert_eq!(descs[&2].epoch, epoch);
         assert_eq!(descs[&2].pq_root, pq_root);
 
-        // 3. Query the fleet, catch corrupt worker 2, and verify its on-chain DRGSLSH1 FraudProofEnvelope!
+        // 3. Query the fleet, catch corrupt worker 2, and verify its on-chain DRGSLSH1 FraudProofEnvelope.
         let mut xof = Xof::new(&[b"dir-fraud-test"]);
         let w = Mat::rand(4, 4, &mut xof);
         let f = ColumnFountain::new(4, 4, 1).unwrap();
@@ -3104,7 +3255,7 @@ mod tests {
         )
         .unwrap();
 
-        // 4. Worker missing ROLE_DROPLET_STRIP MUST be rejected by `connect_directory`.
+        // 4. Worker missing ROLE_DROPLET_STRIP must be rejected by `connect_directory`.
         let l_wrong = TcpListener::bind("127.0.0.1:0").unwrap();
         let wrong_addr = l_wrong.local_addr().unwrap();
         let d_clone = dir.clone();
@@ -3125,7 +3276,7 @@ mod tests {
         .expect("wrong-role node must fail closed");
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
 
-        // 5. Same-ASN cohort violating `max_per_domain_bucket = 1` MUST fail closed!
+        // 5. Same-ASN cohort violating `max_per_domain_bucket = 1` must fail closed.
         let l_dup = TcpListener::bind("127.0.0.1:0").unwrap();
         let dup_addr = l_dup.local_addr().unwrap();
         let d_clone = dir.clone();
@@ -3242,7 +3393,7 @@ mod tests {
         )
         .is_err());
 
-        // 2. C1 attempt (b): same query_id = 7 AND identical Q1 across two connections & two strips S1 != S2!
+        // 2. C1 attempt (b): same query_id = 7 AND identical Q1 across two connections & two strips S1 != S2.
         let a3 = send_query(&mut ch2, 2, 7, &q1);
         assert_eq!(a1.context, a3.context, "same (query_id, Q1) yields same query_context");
         assert_ne!(a1.worker_nonce, a3.worker_nonce, "worker monotonic nonce must differ across connections");
@@ -3259,7 +3410,7 @@ mod tests {
         )
         .is_err());
 
-        // 3. H1 attempt: try to frame honest answer `a1` (computed over Q1) against substituted query Q2 != Q1!
+        // 3. H1 attempt: try to frame honest answer `a1` (computed over Q1) against substituted query Q2 != Q1.
         let keys = BTreeMap::from([(0u32, vk)]);
         let fake_cert_q2 = SlashCert::new(1, 0, query_context(7, &q2), 0, 0, vec![a1.clone()]);
         assert_eq!(
@@ -3281,7 +3432,7 @@ mod tests {
         );
         assert_eq!(a1.to_onchain_freivalds_fault_witness(), Err(CertError::NotBlamed));
 
-        // 4. H1 + C1 on OnionWorkerPool exit path too!
+        // 4. H1 + C1 on OnionWorkerPool exit path too.
         let onion_sk = Ed448SigningKey::from_seed([0x62u8; SECRET_KEY_LEN]);
         let onion_vk = onion_sk.verifying_key();
         let onion_cfg = OnionPoolConfig {

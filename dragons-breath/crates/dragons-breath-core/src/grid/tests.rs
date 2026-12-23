@@ -359,7 +359,7 @@ fn disjoint_cluster_routing_gives_full_shannon_entropy_and_blocks_over_budget_le
     // `k_rows = 4, ramp_t = 2`, weightless Cauchy ramp over `M31`:
     // - Broadcasting all `6` droplets to 1 worker leaks `4/4` rows (`collusion_leak_dims == 4`).
     // - Disjoint cluster routing (`6` clusters of `4` workers = `24` tasks, `1` droplet/worker) leaks `0/4`
-    //   and admits an explicit 1-to-1 mask bijection mapping `X_1` to ANY candidate `X_2`!
+    //   and admits an explicit 1-to-1 mask bijection mapping `X_1` to ANY candidate `X_2`.
     let (k_in, n_cols, strips, k_rows, ramp_t) = (16usize, 16usize, 2usize, 4usize, 2usize);
     let mut rng = Xof::new(&[b"grid-shannon-entropy"]);
     let w = Mat::rand(k_in, n_cols, &mut rng);
@@ -393,7 +393,7 @@ fn disjoint_cluster_routing_gives_full_shannon_entropy_and_blocks_over_budget_le
     let ids: Vec<u64> = (0..6).collect();
     let mut sp = Sprayer::new(&params, &hint, &[0x41u8; 32], &x1, b"disjoint");
 
-    // Contrast: broadcasting all `6` droplets to one worker leaks ALL `4` blocks (`collusion_leak_dims == 4`)!
+    // Contrast: broadcasting all `6` droplets to one worker leaks all `4` blocks (`collusion_leak_dims == 4`).
     assert_eq!(sp.collusion_leak_dims(&ids), k_rows);
 
     let views = grid.worker_droplet_views(&ids);
@@ -403,8 +403,8 @@ fn disjoint_cluster_routing_gives_full_shannon_entropy_and_blocks_over_budget_le
     }
 
     // Explicit adversarial reconstruction test: given Worker 0's observed query `q_0 = X_0 + c_{0,0} R_0 + c_{0,1} R_1`
-    // (and even colluding with Worker 1's `q_1 = X_1 + c_{1,0} R_0 + c_{1,1} R_1`, `2 == ramp_t` droplets!),
-    // construct exact masks `(R'_0, R'_1)` under alternative secret `x2` that produce the IDENTICAL queries `(q_0, q_1)`!
+    // (and even colluding with Worker 1's `q_1 = X_1 + c_{1,0} R_0 + c_{1,1} R_1`, `2 == ramp_t` droplets),
+    // construct exact masks `(R'_0, R'_1)` under alternative secret `x2` that produce the IDENTICAL queries `(q_0, q_1)`.
     let mut sp_probe = Sprayer::new(&params, &hint, &[0x41u8; 32], &x1, b"disjoint");
     let (_, c0) = sp_probe.coefficients(0);
     let (_, c1) = sp_probe.coefficients(1);
@@ -507,7 +507,7 @@ fn postcommit_freivalds_survives_fast_byzantine_liar_without_stall() {
     let w = Mat::rand(k, n_cols, &mut rng);
     let x = Mat::rand(16, k, &mut rng);
     let fountain = ColumnFountain::new(k, n_cols, strips).unwrap();
-    let (mut fleet, workers) = Fleet::new(&w, &fountain, n, 0, &[0]); // worker 0 is Byzantine & FIRST!
+    let (mut fleet, workers) = Fleet::new(&w, &fountain, n, 0, &[0]); // worker 0 is Byzantine & FIRST.
     let digests: BTreeMap<u32, [u8; 32]> = (0..n as u32)
         .map(|t| (t, fleet.strip_digests[t as usize]))
         .collect();
@@ -563,15 +563,15 @@ fn postcommit_freivalds_survives_fast_byzantine_liar_without_stall() {
 }
 
 /// Adversarial falsifier: when Byzantine workers exceed `e` on one cluster and force `StallAfterBlame`,
-/// `Grid2D` MUST still build, verify, and return `SlashCert`s via `DropletFailure::StallBlamed`
+/// `Grid2D` must still build, verify, and return `SlashCert`s via `DropletFailure::StallBlamed`
 /// so stall-forcing liars never escape slashing.
 #[test]
 fn stall_after_blame_still_emits_verified_slash_certs() {
     let mut rng = Xof::new(&[b"stall-blame-certs"]);
     let (k, n_cols, strips, e) = (24, 32, 4, 1);
     // 2 disjoint clusters of 5 workers each:
-    // cluster 0 (`0..5`) has 2 liars (`0, 1`) -> only 3 < 4 honest -> StallAfterBlame!
-    // cluster 1 (`5..10`) is clean -> enough droplets still succeed for ClearRows/Sprayer!
+    // cluster 0 (`0..5`) has 2 liars (`0, 1`) -> only 3 < 4 honest -> StallAfterBlame.
+    // cluster 1 (`5..10`) is clean -> enough droplets still succeed for ClearRows/Sprayer.
     let n = 10;
     let w = Mat::rand(k, n_cols, &mut rng);
     let x = Mat::rand(8, k, &mut rng);
@@ -595,7 +595,7 @@ fn stall_after_blame_still_emits_verified_slash_certs() {
     .unwrap();
 
     // Droplets 0, 2, 4 -> cluster 0 (stalls with 2 liars); droplets 1, 3, 5, 7 -> cluster 1 (succeeds).
-    // Even if ignite stalls, test a run where cluster 1 supplies enough droplets (`needed = 3`)!
+    // Even if ignite stalls, test a run where cluster 1 supplies enough droplets (`needed = 3`).
     // Cluster routing is `idx % 2`: idx 0, 2, 4 -> cluster 0 (stalls); idx 1, 3, 5 -> cluster 1 (succeeds).
     let ids: Vec<u64> = vec![0, 1, 2, 3, 4, 5];
     let mut sp = crate::spray::Sprayer::new(&params, &hint, &[0x33u8; 32], &x, b"sb");
@@ -624,7 +624,7 @@ fn stall_after_blame_still_emits_verified_slash_certs() {
     assert_eq!(convicted, BTreeSet::from([0, 1]));
 }
 
-/// Regression falsifier: under post-commit Freivalds, the initial hard blocking quorum MUST stay
+/// Regression falsifier: under post-commit Freivalds, the initial hard blocking quorum must stay
 /// at `strips` (not `strips + e`), so a hung straggler in an honest cluster never blocks a round
 /// once `strips` honest answers have arrived.
 #[test]

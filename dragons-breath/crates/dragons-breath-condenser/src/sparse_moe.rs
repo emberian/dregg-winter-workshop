@@ -67,7 +67,8 @@ pub struct MoeStats {
     pub padded_rows: usize,
     /// Rows a dense layer would compute, `E * B`.
     pub dense_rows: usize,
-    /// Query bytes uploaded for each expert's product; equal for every expert.
+    /// Query bytes uploaded for each expert's product. Equal for every expert, except for whole droplets that
+    /// replace lost ones: those follow the fleet's failures, never the routing.
     pub upload_bytes_per_expert: Vec<usize>,
 }
 
@@ -163,7 +164,7 @@ impl MoeSprayer {
         MoeSprayer { engine: SprayEngine::with_provider(cfg, provider), last: MoeStats::default(), layer_id: 0 }
     }
 
-    /// Run expert projections on an in-process **simulated** fleet (tests/benchmarks only).
+    /// Run expert projections on an in-process simulated fleet (tests/benchmarks only).
     pub fn new_simulated(cfg: SprayConfig) -> Self {
         MoeSprayer { engine: SprayEngine::new_simulated(cfg), last: MoeStats::default(), layer_id: 0 }
     }
@@ -272,12 +273,25 @@ mod tests {
         assert_eq!(s.real_per_expert.iter().sum::<usize>(), b * k);
         assert!(s.real_per_expert.iter().any(|&c| c != s.real_per_expert[0]), "routing should be uneven: {:?}", s.real_per_expert);
         assert_eq!(s.m_max, *s.real_per_expert.iter().max().unwrap());
-        assert!(s.upload_bytes_per_expert.iter().all(|&u| u == s.upload_bytes_per_expert[0]), "{:?}", s.upload_bytes_per_expert);
         assert_eq!(sp.engine.stats.calls, e);
         assert!(s.padded_rows >= s.real_rows && s.padded_rows < s.dense_rows);
         assert!(sp.engine.stats.slash_certs > 0);
         assert_eq!(sp.engine.stats.honest_blamed, 0);
         std::println!("moe: E={e} k={k} B={b} M_max={} padded {} real {} dense {} overhead {:.2}x", s.m_max, s.padded_rows, s.real_rows, s.dense_rows, s.overhead());
+    }
+
+    /// With nothing lost, what goes to the fleet is the same for every expert however uneven the routing is.
+    #[test]
+    fn upload_size_does_not_depend_on_the_routing() {
+        let l = layer(6, 2, 16, 12, b"a");
+        let xs = tokens(24, 16, b"a");
+        let mut clean = cfg();
+        (clean.loss, clean.byzantine) = (0.0, 0.0);
+        let mut sp = MoeSprayer::new_simulated(clean);
+        assert_eq!(sp.forward(&l, &xs).unwrap(), l.forward_clear(&xs).unwrap());
+        let (rows, sent) = (&sp.last.real_per_expert, &sp.last.upload_bytes_per_expert);
+        assert!(rows.iter().any(|&r| r != rows[0]), "routing should be uneven: {rows:?}");
+        assert!(sent.iter().all(|&u| u == sent[0]), "{sent:?}");
     }
 
     #[test]

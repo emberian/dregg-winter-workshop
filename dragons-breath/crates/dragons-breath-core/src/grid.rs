@@ -221,7 +221,7 @@ pub struct Grid2D {
     /// Hard cap on droplets of a single ramp polynomial sent to any one cluster (`0` = unguarded test code).
     pub max_droplets_per_cluster: usize,
     /// Whether to run fresh per-query full-width post-commit Fiat-Shamir `F_{M31}` Freivalds
-    /// verification against `blame_weight` (ZERO static probe bank!).
+    /// verification against `blame_weight` (zero static probe bank).
     fresh_fullwidth: bool,
     /// Expected `strip_digest` per worker task (enforced on incoming responses when populated).
     pub strip_digests: BTreeMap<u32, [u8; 32]>,
@@ -254,8 +254,8 @@ impl Grid2D {
     }
 
     /// Construct a disjoint-cluster `Grid2D` backed by **fresh per-query full-width post-commit
-    /// Fiat-Shamir `F_{M31}` Freivalds** verification against the public weight `w` (**ZERO** static
-    /// probe bank!) and enforcing `<= max_droplets_per_cluster` droplets per worker.
+    /// Fiat-Shamir `F_{M31}` Freivalds verification against the public weight `w` (zero** static
+    /// probe bank) and enforcing `<= max_droplets_per_cluster` droplets per worker.
     pub fn new_clustered_fullwidth(
         fountain: ColumnFountain,
         clusters: Vec<Vec<u32>>,

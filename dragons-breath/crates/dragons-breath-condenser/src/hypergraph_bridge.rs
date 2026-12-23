@@ -100,7 +100,7 @@ impl HypergraphBridge {
         HypergraphBridge { engine: SprayEngine::with_provider(cfg, provider), stats: BridgeStats::default() }
     }
 
-    /// Run sprayed `MatVec` edges on an in-process **simulated** fleet (tests/benchmarks only).
+    /// Run sprayed `MatVec` edges on an in-process simulated fleet (tests/benchmarks only).
     pub fn new_simulated(cfg: SprayConfig) -> Self {
         HypergraphBridge { engine: SprayEngine::new_simulated(cfg), stats: BridgeStats::default() }
     }

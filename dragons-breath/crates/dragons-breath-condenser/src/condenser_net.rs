@@ -3,13 +3,13 @@
 //! active-malicious 3PC engine [`dark_3pc_core`] (`ZmExt2` = `F_p61 x F_m61` with `Ext2` SPDZ MACs).
 //!
 //! ## Roles
-//! * **Shards** (`dragon_condenser_shard`, indices 0 = AMD SEV-SNP, 1 = Intel TDX, 2 = AWS Nitro). Each
+//! * Shards (`dragon_condenser_shard`, indices 0 = AMD SEV-SNP, 1 = Intel TDX, 2 = AWS Nitro). Each
 //!   generates an ephemeral `X448` + `Ed448` session identity bound into TEE `report_data`, presents vendor evidence, verifies the whole
 //!   [`TriadPolicy`] triad itself, and links to its two peers over channels only the attested key holders can
 //!   use. Pairwise `dark-3pc-core` seeds are negotiated exclusively inside each pairwise attested channel so
 //!   no third shard ever observes a pair's seed, while the joint public-coin seed comes from a commit-reveal
 //!   of one contribution per shard through [`TriadSeed::provision`].
-//! * **Client** ([`run_session`]): the owner of the data. It verifies the triad, shares the private leaves,
+//! * Client ([`run_session`]): the owner of the data. It verifies the triad, shares the private leaves,
 //!   and relays droplets to the miner [`Pool`]. No client-dealt Beaver/daBit correlation tape is needed:
 //!   [`dark_3pc_core::Party`] generates, sacrifices, and MAC-checks all correlations between the shards.
 //!
@@ -173,7 +173,7 @@ fn unix_now() -> i64 {
 }
 
 /// Synthetic PKI attestor backed by explicit per-session test roots and `tee_verify_core::synthetic`.
-/// Strictly gated behind `#[cfg(any(test, feature = "insecure-synthetic-pki"))]`: NEVER compiled
+/// Strictly gated behind `#[cfg(any(test, feature = "insecure-synthetic-pki"))]`: never compiled
 /// into default production builds.
 #[cfg(any(test, feature = "insecure-synthetic-pki"))]
 pub struct PkiAttestor {
@@ -1073,7 +1073,7 @@ impl ShardRunner {
                 responses_held.push((id, y_held));
             }
             // Co-held import of spark-check residuals into `dark-3pc-core` (`ZmExt2`, unsigned `[0, M31)`):
-            // enforces pair MAC agreement on every shard's residual before opening!
+            // enforces pair MAC agreement on every shard's residual before opening.
             let res_zm = self
                 .party
                 .import_from_coheld_mod_checked(&res_mine_u64, &res_held_u64, M31_Q, false);
@@ -2320,7 +2320,7 @@ mod tests {
         m.0
     }
 
-    /// WP-4: a shard-chosen droplet count far beyond the bytes it sent is refused before the
+    /// A shard-chosen droplet count far beyond the bytes it sent is refused before the
     /// client reserves `count` droplets (it used to `Vec::with_capacity(count)` and abort).
     #[test]
     fn droplet_count_beyond_message_bytes_is_refused_before_allocation() {
@@ -2345,7 +2345,7 @@ mod tests {
         assert!(matches!(sum_droplet_shares(&prog, &two), Err(NetError::Protocol(m)) if m == "droplet count exceeds the message"));
     }
 
-    /// WP-3: the shard spends a TEE quote only on an admitted, fresh, rate-limited `HELLO`.
+    /// The shard spends a TEE quote only on an admitted, fresh, rate-limited `HELLO`.
     #[test]
     fn hello_gate_requires_admitted_signer_refuses_replay_and_rate_limits_offers() {
         use dregg_id::ed448::SECRET_KEY_LEN;
@@ -2459,7 +2459,7 @@ mod tests {
         }
     }
 
-    /// WP-3 / GLM A2: a client that connects and never sends `HELLO` is shut after
+    /// A client that connects and never sends `HELLO` is shut after
     /// `GREETING_TIMEOUT` by the greeting front, gets no TEE offer, and the session loop never
     /// waits on it.
     #[test]

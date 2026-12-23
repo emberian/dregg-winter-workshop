@@ -243,7 +243,7 @@ mod avx2 {
             let po = out.as_mut_ptr();
             let mut j = 0usize;
 
-            // Keep 16 output columns in 4 YMM registers across ALL terms (zero stack `acc` traffic).
+            // Keep 16 output columns in 4 YMM registers across all terms (zero stack `acc` traffic).
             while j + 16 <= n {
                 let mut e0 = _mm256_setzero_si256();
                 let mut o0 = _mm256_setzero_si256();
@@ -540,7 +540,7 @@ mod avx2 {
         let po = out.d.as_mut_ptr();
 
         // Accumulator layout for a chunk of `mr <= 4` rows and `jb_vecs = ceil(jl/8)` 8-col groups:
-        // `acc[(v * mr + r) * 8 .. +8]` holds `[e0..e3, o0..o3]` so all `mr` rows of one 8-col group are adjacent!
+        // `acc[(v * mr + r) * 8 .. +8]` holds `[e0..e3, o0..o3]` so all `mr` rows of one 8-col group are adjacent.
         let mut acc = vec![0u64; 4 * JB];
 
         let mut i0 = 0usize;
@@ -748,7 +748,7 @@ mod avx2 {
             }
             // General / tall A: pack `NC = 64` (8 panels of 8 cols) x `KC = 255` (85*3) of B into
             // L2/L1-resident micro-panels so B is read once in contiguous 4-cacheline runs and the
-            // 4x8 AVX2 microkernel runs strictly in YMM registers with zero stack acc spills!
+            // 4x8 AVX2 microkernel runs strictly in YMM registers with zero stack acc spills.
             const KC: usize = 255;
             const PANELS: usize = 8;
             const NC: usize = PANELS * 8; // 64 cols
@@ -770,7 +770,7 @@ mod avx2 {
                 while k0 < kd {
                     let kl = KC.min(kd - k0);
 
-                    // When n == 8, B[k0..k0+kl, 0..8] is already contiguous `kl x 8` (zero packing copy!).
+                    // When n == 8, B[k0..k0+kl, 0..8] is already contiguous `kl x 8` (zero packing copy).
                     if n != 8 {
                         let full_panels = nc / 8;
                         let tail_cols = nc % 8;
@@ -795,7 +795,7 @@ mod avx2 {
                         }
                     }
 
-                    // Run 4x8 AVX2 microkernel across all rows of A against each L1-resident panel!
+                    // Run 4x8 AVX2 microkernel across all rows of A against each L1-resident panel.
                     for p in 0..num_panels {
                         let panel_ptr = if n == 8 { pb.add(k0 * 8) } else { bp.as_ptr().add(p * KC * 8) };
                         let p_acc = acc_block.as_mut_ptr().add(p * m * 8);
@@ -1225,7 +1225,7 @@ pub(crate) fn matmul_slice(a: &Mat, b_rows: usize, b_cols: usize, b_data: &[u32]
     if a.r == 0 || b_rows == 0 || b_cols == 0 {
         return out;
     }
-    // For thin `a` (like `4 x 64 * 64 x 1088` in fullwidth Freivalds), dispatch directly via lincomb!
+    // For thin `a` (like `4 x 64 * 64 x 1088` in fullwidth Freivalds), dispatch directly via lincomb.
     let mut terms: Vec<(u32, &[u32])> = Vec::with_capacity(b_rows);
     for i in 0..a.r {
         terms.clear();

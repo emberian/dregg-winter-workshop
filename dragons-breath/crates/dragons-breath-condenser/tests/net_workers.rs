@@ -173,7 +173,7 @@ fn pinned_aead_worker_pool_rejects_wrong_pubkey_and_mitm_frame_tamper() {
     let workers = LocalWorkers::spawn(&exe, &[WorkerFaults::default(); 6]).expect("spawn workers");
     let honest_pinned = workers.pinned();
 
-    // (a) Substituting one pinned Ed448 verifying key in the roster MUST fail closed (PermissionDenied).
+    // (a) Substituting one pinned Ed448 verifying key in the roster must fail closed (PermissionDenied).
     let mut wrong_roster = honest_pinned.clone();
     let attacker_sk = Ed448SigningKey::from_seed([0xEEu8; SECRET_KEY_LEN]);
     wrong_roster[2].1 = attacker_sk.verifying_key();
@@ -183,7 +183,7 @@ fn pinned_aead_worker_pool_rejects_wrong_pubkey_and_mitm_frame_tamper() {
     assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
 
     // (b) Active MITM running a valid DRGNET01 server with attacker's own Ed448 keypair
-    // MUST fail closed against `connect_pinned`!
+    // must fail closed against `connect_pinned`.
     let mitm_sub_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let mitm_sub_addr = mitm_sub_listener.local_addr().unwrap().to_string();
     let attacker_cfg = WorkerConfig::new(0, attacker_sk);
@@ -205,9 +205,9 @@ fn pinned_aead_worker_pool_rejects_wrong_pubkey_and_mitm_frame_tamper() {
 
     // (c) Active MITM sitting in front of worker 0 that lets DRGNET01 handshake + WORKER_READY +
     // LOAD complete, then flips 1 bit inside worker 0's first encrypted QUERY ANSWER frame:
-    // - Client DRGNET01 ChaCha20Poly1305 AEAD MUST reject the tampered frame, increment
+    // - Client DRGNET01 ChaCha20Poly1305 AEAD must reject the tampered frame, increment
     //   `aead_auth_failures`, and close worker 0's socket.
-    // - Remaining honest workers still let `SprayEngine` recover the exact `X * W`!
+    // - Remaining honest workers still let `SprayEngine` recover the exact `X * W`.
     let target_w0 = honest_pinned[0].0.clone();
     let mitm_tamper_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let mitm_tamper_addr = mitm_tamper_listener.local_addr().unwrap().to_string();
@@ -222,6 +222,13 @@ fn pinned_aead_worker_pool_rejects_wrong_pubkey_and_mitm_frame_tamper() {
         let mut chello = vec![0u8; CLIENT_HELLO_NO_AUTH_LEN];
         if cli.read_exact(&mut chello).is_err() {
             return;
+        }
+        // The last base byte announces the client's own descriptor and signature.
+        if chello[CLIENT_HELLO_NO_AUTH_LEN - 1] == 1 {
+            chello.resize(CLIENT_HELLO_NO_AUTH_LEN + NodeDescriptor::WIRE_LEN + SIGNATURE_LEN, 0);
+            if cli.read_exact(&mut chello[CLIENT_HELLO_NO_AUTH_LEN..]).is_err() {
+                return;
+            }
         }
         assert_eq!(&chello[..8], MAGIC);
         if srv.write_all(&chello).is_err() {
@@ -240,7 +247,7 @@ fn pinned_aead_worker_pool_rejects_wrong_pubkey_and_mitm_frame_tamper() {
         if write_drgnet_frame_raw(&mut cli, lr, &ctr).is_err() {
             return;
         }
-        // Forward LOAD + LOADED cleanly, then tamper with the first encrypted ANSWER frame!
+        // Forward LOAD + LOADED cleanly, then tamper with the first encrypted ANSWER frame.
         let mut srv_frames = 0usize;
         loop {
             let Ok((cl, cct)) = read_drgnet_frame_raw(&mut cli) else { return };
@@ -250,7 +257,7 @@ fn pinned_aead_worker_pool_rejects_wrong_pubkey_and_mitm_frame_tamper() {
             let Ok((sl, mut sct)) = read_drgnet_frame_raw(&mut srv) else { return };
             srv_frames += 1;
             if srv_frames == 2 && !sct.is_empty() {
-                sct[0] ^= 0x01; // 1-bit MITM flip on encrypted DRGNET01 ANSWER ciphertext!
+                sct[0] ^= 0x01; // 1-bit MITM flip on encrypted DRGNET01 ANSWER ciphertext.
                 tampered_flag.store(true, Ordering::Release);
             }
             if write_drgnet_frame_raw(&mut cli, sl, &sct).is_err() {
@@ -299,7 +306,7 @@ fn live_three_relay_onion_worker_pool_runs_spray_engine_and_blames_corrupt_worke
     let descs = tcp_pool.descriptors();
 
     let onion_cfg = OnionPoolConfig {
-        class: CellClass::Small4KiB,
+        class: CellClass::Stream40KiB,
         batch_size: CohortSize::B32.as_usize(),
         cohort_id: 77,
         t_start: 0,
@@ -328,7 +335,7 @@ fn live_three_relay_onion_worker_pool_runs_spray_engine_and_blames_corrupt_worke
     assert!(eng.stats.slash_certs > 0, "corrupt worker 7 must be caught");
     assert_eq!(eng.stats.honest_blamed, 0, "0 honest workers may ever be blamed");
 
-    // Verify EVERY emitted SlashCert independently via `verify_against_strip` AND `to_fraud_envelope`!
+    // Verify EVERY emitted SlashCert independently via `verify_against_strip` AND `to_fraud_envelope`.
     assert!(!eng.blame_records().is_empty());
     for rec in eng.blame_records() {
         assert_eq!(rec.cert.accused_task, 7, "only corrupt worker 7 may be accused");
@@ -370,7 +377,7 @@ fn live_three_relay_onion_worker_pool_runs_spray_engine_and_blames_corrupt_worke
         }
     }
 
-    // 2. Full token-for-token `synthetic_model` LLM generation over the same live 3-relay conveyor!
+    // 2. Full token-for-token `synthetic_model` LLM generation over the same live 3-relay conveyor.
     let (core, qw) = synthetic_model();
     let mut clear = QuantLinear { weights: &qw, backend: ClearBackend::new(&qw) };
     let want_tokens = core.generate(&mut clear, &PROMPT, 4, &[], |_, _| {}).unwrap();
@@ -381,7 +388,7 @@ fn live_three_relay_onion_worker_pool_runs_spray_engine_and_blames_corrupt_worke
     assert!(lin.backend.stats().slash_certs > 0);
     assert_eq!(lin.backend.stats().honest_blamed, 0);
 
-    // 3. Assert strictly constant-volume uplink traffic (ZERO destination/count leakage!).
+    // 3. Assert strictly constant-volume uplink traffic (zero destination/count leakage).
     let st = onion.stats();
     assert!(st.ticks > 0);
     assert!(st.real_cells_sent > 0);

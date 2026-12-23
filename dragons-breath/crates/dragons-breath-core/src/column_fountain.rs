@@ -558,18 +558,18 @@ impl ColumnFountain {
     }
 
     /// Fresh per-query full-width post-commit Fiat-Shamir `F_{M31}` Freivalds verification and
-    /// beyond-Singleton erasure interpolation against the public weight matrix `w` (**ZERO** static
-    /// probe bank!).
+    /// beyond-Singleton erasure interpolation against the public weight matrix `w` (zero static
+    /// probe bank).
     ///
-    /// * Strictly **AFTER** all worker `SignedResponse`s are collected and committed, derives fresh
+    /// * Strictly AFTER all worker `SignedResponse`s are collected and committed, derives fresh
     ///   row-combination probes `alpha^(p) <- (F_{M31}^*)^rows` (`min(rows, 4)` trials; full-rank
     ///   when `rows <= 4`, `4` independent uniform trials when `rows > 4`) and `4` distinct fresh
     ///   Lagrange evaluation points `gamma_0..gamma_3 <- F_{M31}^* \ {beta_i}` via `BLAKE3`.
-    /// * Checks `<alpha^(p), Y_i[:, c]> == <(alpha^(p) * Q), C_{beta_i}[:, c]>` across the **FULL**
+    /// * Checks `<alpha^(p), Y_i[:, c]> == <(alpha^(p) * Q), C_{beta_i}[:, c]>` across the FULL
     ///   strip width `c in 0..width` for every worker `i`, plus 4-`gamma` full-width Lagrange
     ///   cross-strip consistency on the chosen `B` honest workers.
     /// * Soundness error: `0` when `rows <= 4` (full-rank invertible `alpha` matrix over `F_{M31}`),
-    ///   and `<= (1 / (M31 - 1))^4 < 2^-123 < (4 / M31)^4 < 2^-116` when `rows > 4`, with **ZERO**
+    ///   and `<= (1 / (M31 - 1))^4 < 2^-123 < (4 / M31)^4 < 2^-116` when `rows > 4`, with zero
     ///   long-lived secret probe bank that could leak or admit a persistent error kernel.
     /// * Drops all `a` convicted liars, pinpoints each liar's exact corrupted `(row, col)` entry
     ///   (`SlashCert::verify_against_strip` verified), and interpolates directly from any `B`
@@ -692,7 +692,7 @@ impl ColumnFountain {
         }
 
         // Full-width post-commitment 4-`gamma` Lagrange cross-strip consistency check over the
-        // chosen `B` verified responses across ALL `width` columns, using precomputed barycentric
+        // chosen `B` verified responses across all `width` columns, using precomputed barycentric
         // weights (`O(B)` per gamma/blame point instead of `O(B^2)`).
         let chosen_pts = &verified_pts[..self.strips];
         let bary = Barycentric::new(chosen_pts);
@@ -1076,7 +1076,7 @@ impl SignedResponse {
     }
 
     /// Like [`Self::sign_for_epoch`], allowing fault-injection harnesses to override the signed
-    /// `spark_hint_eval` inside [`Self::freivalds`]. Honest workers MUST pass `None`.
+    /// `spark_hint_eval` inside [`Self::freivalds`]. Honest workers must pass `None`.
     #[allow(clippy::too_many_arguments)]
     pub fn sign_for_epoch_with_freivalds_override(
         task: u32,
@@ -1250,24 +1250,14 @@ impl SignedResponse {
 
     /// Wire size in bytes.
     pub fn bytes(&self) -> usize {
-        4 + 32
-            + 32
-            + 4
-            + 4
-            + 4 * self.values.len()
-            + SIGNATURE_LEN
-            + PqAttestation::LEN
-            + PUBLIC_KEY_LEN
-            + 8
-            + 32
-            + 32
-            + 32
-            + 1
-            + if self.freivalds.is_some() {
-                32 + 4 + SIGNATURE_LEN + PqAttestation::LEN
-            } else {
-                0
-            }
+        Self::encoded_bytes(self.values.len(), self.freivalds.is_some())
+    }
+
+    /// Encoded size of a response with `values` field elements, signatures and attestations included.
+    pub const fn encoded_bytes(values: usize, freivalds: bool) -> usize {
+        let signed = SIGNATURE_LEN + PqAttestation::LEN;
+        let fixed = 4 + 32 + 32 + 4 + 4 + signed + PUBLIC_KEY_LEN + 8 + 32 + 32 + 32 + 1;
+        fixed + 4 * values + if freivalds { 32 + 4 + signed } else { 0 }
     }
 }
 
@@ -1412,7 +1402,7 @@ impl SlashCert {
             return Err(CertError::StripDigest);
         }
         resp.verify(workers.get(&resp.task).ok_or(CertError::UnknownWorker)?)?;
-        // Compute ONLY the accused `(row, col)` dot product instead of the full `query * strip` matmul.
+        // Compute only the accused `(row, col)` dot product instead of the full `query * strip` matmul.
         let flat = self.column as usize;
         let row = flat / strip.c;
         let col = flat % strip.c;

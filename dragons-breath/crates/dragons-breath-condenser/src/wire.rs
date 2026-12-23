@@ -829,7 +829,7 @@ mod tests {
         (server.join().unwrap(), client)
     }
 
-    /// WP-2: a peer that streams frames faster than the consumer reads must be throttled by TCP
+    /// A peer that streams frames faster than the consumer reads must be throttled by TCP
     /// flow control, not absorbed into `rx_buf` / the decrypted-frame queue. The slow side keeps
     /// sending while flooded, and every frame still arrives in order once it reads.
     #[test]

@@ -8,22 +8,22 @@
 //!
 //! Supported PIR schemes over the same board:
 //!
-//! * **Two-server AES-NI BGI16 DPF-XOR PIR** ([`DpfKey`], [`dpf_gen`], [`dpf_eval_all`],
+//! * Two-server AES-NI BGI16 DPF-XOR PIR ([`DpfKey`], [`dpf_gen`], [`dpf_eval_all`],
 //!   [`dpf_answer`], [`dpf_answer_u64_batch`], [`pickup_dpf`]). Default for both `4 KiB` async token
 //!   boards (`256 B` upload at `M = 16,384`, `0 B` client hint) and sharded `M = 64` (`4.03 GiB`)
 //!   hibernated agent snapshot buckets ([`ShardedBoard`]). Multi-query cohort pickups scan board
 //!   DRAM once, with every scan task's accumulators sized to stay in L1 ([`DPF_L1_ACC_WORDS`]).
-//! * **Two-server raw XOR PIR** ([`xor_query`], [`xor_answer`], [`xor_reconstruct`], [`pickup_xor`]).
+//! * Two-server raw XOR PIR ([`xor_query`], [`xor_answer`], [`xor_reconstruct`], [`pickup_xor`]).
 //!   Information-theoretically uniform queries, word-vectorized XOR scan.
-//! * **Single-server `StreamReinsPIRe-PIR`** ([`StreamReinsPirePirServer`],
+//! * Single-server `StreamReinsPIRe-PIR` ([`StreamReinsPirePirServer`],
 //!   [`StreamReinsPirePirClient`], [`pickup_stream_rlwe`]). Reuses `dark-pouw::stream_reinspire`'s
 //!   58-bit Delta-aligned Proth prime [`dark_pouw::stream_reinspire::Q_STREAM`], `KskUpload`,
 //!   `StreamQuery`, `StreamMaskPublic`, and two-mask Horner packing over `u16` board columns —
 //!   delivering a `29.0 KiB` `(A_1, A_2)` epoch hint on `4 KiB` boards (`>550×` smaller than
-//!   SimplePIR's `16 MiB` hint!).
-//! * **Single-server Zero-Hint Packed-RLWE PIR** ([`PackedRlwePirServer`],
+//!   SimplePIR's `16 MiB` hint).
+//! * Single-server Zero-Hint Packed-RLWE PIR ([`PackedRlwePirServer`],
 //!   [`PackedRlwePirClient`], [`pickup_packed_rlwe`]). Native negacyclic NTT mod `Q_STREAM` with
-//!   `p = 2^16` (`1` polynomial per `4 KiB` slot) and **`0 B` client hint**.
+//!   `p = 2^16` (`1` polynomial per `4 KiB` slot) and `0 B` client hint.
 //!
 //! [`discovery`] layers recipient note discovery on the same frozen boards: senders deposit
 //! fixed-size sealed rows into pseudorandom per-epoch buckets, and recipients fetch their whole
@@ -767,7 +767,7 @@ pub struct DpfCw {
 }
 
 /// Compressed 2-party BGI16 DPF key (`18 + 17 * depth` wire bytes: `120 B` at `M = 64`, `188 B` at
-/// `M = 1,024`, `256 B` at `M = 16,384`, `0 B` client hint!).
+/// `M = 1,024`, `256 B` at `M = 16,384`, `0 B` client hint).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DpfKey {
     pub party: u8,
@@ -1105,7 +1105,7 @@ pub fn dpf_answer_u64_batch(
     let q_count = qbits.len();
     const FOUR_RUSSIANS_THRESHOLD: usize = 8;
     // 32 u64s = 256 B: `tab` (16 * 256 B = 4 KiB = 1 L1d way) + `accs` (32 * 256 B = 8 KiB = 2 ways)
-    // + 4 strided 4 KiB board rows (4 ways) = 7 ways <= 8-way Zen3 L1d associativity (zero thrashing!).
+    // + 4 strided 4 KiB board rows (4 ways) = 7 ways <= 8-way Zen3 L1d associativity (zero thrashing).
     const FOUR_RUSSIANS_MAX_WLEN: usize = 32;
     let stripe_words = if q_count >= FOUR_RUSSIANS_THRESHOLD {
         FOUR_RUSSIANS_MAX_WLEN.min(slot_words).max(1)
@@ -1976,7 +1976,7 @@ pub mod rlwe_pir {
     }
 
     /// Compact per-epoch `StreamReinsPIRe-PIR` hint: `(A_1, A_2)` packed at 58 bits (`29.0 KiB` for
-    /// a `4 KiB` board at `Everyday80` `n = 2048` — `565×` smaller than `16 MiB` SimplePIR!).
+    /// a `4 KiB` board at `Everyday80` `n = 2048` — `565×` smaller than `16 MiB` SimplePIR).
     #[derive(Clone, PartialEq, Eq)]
     pub struct StreamRlweHint {
         pub epoch: u64,
@@ -2301,7 +2301,7 @@ pub mod rlwe_pir {
             let mut a2_all = Vec::with_capacity(out_blocks);
 
             for jb in 0..out_blocks {
-                // 1. Compute f'_i directly in NTT slots (zero inverse/forward round-trip!).
+                // 1. Compute f'_i directly in NTT slots (zero inverse/forward round-trip).
                 let f_hats: Vec<Vec<u64>> = (0..n)
                     .into_par_iter()
                     .map(|i| {
@@ -2339,7 +2339,7 @@ pub mod rlwe_pir {
                     })
                     .collect();
 
-                // 2. Single-pass length-2n DFT per NTT slot r to produce W^+_k, W^-_k!
+                // 2. Single-pass length-2n DFT per NTT slot r to produce W^+_k, W^-_k.
                 let slot_evals: Vec<(Vec<u64>, Vec<u64>)> = (0..n)
                     .into_par_iter()
                     .map(|r| {
@@ -2899,7 +2899,7 @@ pub mod rlwe_pir {
     // Zero-Hint Packed-RLWE PIR (0 B Client Hint, n = 2048, Q_STREAM 58-bit, p = 2^16)
     // -----------------------------------------------------------------------------------------
 
-    /// Seed-compressed Zero-Hint Packed-RLWE PIR query (`0 B` client hint!).
+    /// Seed-compressed Zero-Hint Packed-RLWE PIR query (`0 B` client hint).
     /// Public `a_j` polynomials are expanded deterministically from `a_seed`, so the client only
     /// transmits `a_seed` (`32 B`) plus the `M` masked polynomials `b_j` in NTT form.
     #[derive(Clone, Debug)]
@@ -2976,7 +2976,7 @@ pub mod rlwe_pir {
         }
 
         /// Precompute the NTT representation of an immutable board (`n = 2048` for production, or
-        /// smaller power-of-two `n` for fast tests). Client needs **`0 B` offline hint**.
+        /// smaller power-of-two `n` for fast tests). Client needs `0 B` offline hint.
         pub fn new(board: &Board, n: usize) -> Result<Self, DeadDropError> {
             if !n.is_power_of_two() || !(4..=4096).contains(&n) {
                 return Err(DeadDropError::BadParams("Packed-RLWE ring degree must be power-of-two in 4..=4096"));
@@ -3021,7 +3021,7 @@ pub mod rlwe_pir {
                     want: self.n_slots,
                 });
             }
-            // Stream slots in parallel row-blocks with ONE L2-resident `a_j` scratch buffer per task:
+            // Stream slots in parallel row-blocks with one L2-resident `a_j` scratch buffer per task:
             // eliminates the `256 MiB` `q_a` allocation and 1M strided TLB misses, keeping `db_ntt`
             // and `query.b_ntt` 100% sequential with division-free `fold_u128_q` every 1024 slots.
             let n = self.n;
@@ -3092,7 +3092,7 @@ pub mod rlwe_pir {
         }
     }
 
-    /// Zero-Hint Packed-RLWE PIR client (`0 B` offline hint!).
+    /// Zero-Hint Packed-RLWE PIR client (`0 B` offline hint).
     pub struct PackedRlwePirClient {
         n: usize,
         n_slots: usize,
@@ -3748,7 +3748,7 @@ mod tests {
         assert_eq!(mgr.active().filled(), 0);
         let d10 = frozen_10.digest();
 
-        // Flooding epoch 11 with new posts MUST NOT mutate frozen epoch 10!
+        // Flooding epoch 11 with new posts must not mutate frozen epoch 10.
         for i in 0..32u32 {
             let r = mgr.post(&format!("epoch-11-msg-{i}").into_bytes()).unwrap();
             assert_eq!(r.epoch, 11);
@@ -3779,7 +3779,7 @@ mod tests {
                 assert_eq!(k0_test.wire_bytes(), 120);
             }
 
-            // Batch Q = 16 simultaneous cohort queries in ONE DRAM pass!
+            // Batch Q = 16 simultaneous cohort queries in one DRAM pass.
             let idxs: Vec<usize> = (0..16).map(|j| (j * 5 + 3) % n).collect();
             let mut ks0 = Vec::with_capacity(idxs.len());
             let mut ks1 = Vec::with_capacity(idxs.len());
@@ -3907,14 +3907,14 @@ mod tests {
             assert_eq!(got, posted_sm[idx].0, "small StreamReinsPIRe-PIR mismatch at slot {idx}");
         }
 
-        // 2. PRODUCTION Everyday80 (n = 2048, 58-bit Q_STREAM) on a real 4 KiB slot board!
-        //    Verifies exact 29,696 B (29.0 KiB) (A_1, A_2) epoch hint (>550x smaller than 16 MiB SimplePIR!)
-        //    and bit-exact 4 KiB slot recovery!
+        // 2. PRODUCTION Everyday80 (n = 2048, 58-bit Q_STREAM) on a real 4 KiB slot board.
+        //    Verifies exact 29,696 B (29.0 KiB) (A_1, A_2) epoch hint (>550x smaller than 16 MiB SimplePIR)
+        //    and bit-exact 4 KiB slot recovery.
         let (board_4k, posted_4k) = random_board(12, 64, 4096, "stream-pir-4k-prod");
         let seed_4k = stream_pir_seed(12, 64, 4096);
         let prod_params = StreamReinsPireProfile::Everyday80.params();
         let (srv_4k, hint_4k) = StreamReinsPirePirServer::new(&board_4k, seed_4k, prod_params).unwrap();
-        // Exact 58-bit 1-block (A_1, A_2) hint size = 2 * 2048 * 58 / 8 = 29,696 B (29.0 KiB)!
+        // Exact 58-bit 1-block (A_1, A_2) hint size = 2 * 2048 * 58 / 8 = 29,696 B (29.0 KiB).
         assert_eq!(hint_4k.blocks(), 1);
         assert_eq!(hint_4k.mask_wire_bytes(), 29_696);
         assert!(16 * 1024 * 1024 / hint_4k.mask_wire_bytes() > 550);
@@ -3924,7 +3924,7 @@ mod tests {
         let got_4k = pickup_stream_rlwe(&srv_4k, &cli_4k, &posted_4k[target].1, &mut x).unwrap();
         assert_eq!(got_4k, posted_4k[target].0, "Everyday80 4 KiB StreamReinsPIRe-PIR mismatch!");
 
-        // 3. Zero-Hint Packed-RLWE PIR (0 B client hint, n = 2048, Q_STREAM 58-bit, 1 poly / 4 KiB slot)!
+        // 3. Zero-Hint Packed-RLWE PIR (0 B client hint, n = 2048, Q_STREAM 58-bit, 1 poly / 4 KiB slot).
         let packed_srv = PackedRlwePirServer::new(&board_4k, 2048).unwrap();
         let packed_cli = PackedRlwePirClient::new(64, 4096, 2048).unwrap();
         let got_packed = pickup_packed_rlwe(&packed_srv, &packed_cli, &posted_4k[target].1, &mut x).unwrap();

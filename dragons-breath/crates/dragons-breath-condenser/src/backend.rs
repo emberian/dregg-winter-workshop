@@ -25,8 +25,8 @@ pub struct SprayedBackend<'a> {
 }
 
 impl<'a> SprayedBackend<'a> {
-    /// Construct a **simulated** in-process sprayed backend (client-derived worker keys).
-    /// Production deployments MUST use [`SprayedBackend::with_provider`].
+    /// Construct a simulated in-process sprayed backend (client-derived worker keys).
+    /// Production deployments must use [`SprayedBackend::with_provider`].
     pub fn new_simulated(weights: &'a QuantWeights, cfg: SprayConfig) -> Self {
         SprayedBackend { weights, engine: SprayEngine::new_simulated(cfg) }
     }
@@ -76,7 +76,7 @@ impl SprayOutsourcer {
         Ok(SprayOutsourcer { engine: SprayEngine::with_provider(cfg, provider), weights: clear.into_weights() })
     }
 
-    /// Holds every `Public` leaf of `prog` (taken from `leaves`) on an in-process **simulated** fleet.
+    /// Holds every `Public` leaf of `prog` (taken from `leaves`) on an in-process simulated fleet.
     pub fn from_leaves_simulated(prog: &TensorProgram, leaves: &HashMap<NodeId, IMat>, cfg: SprayConfig) -> Result<Self, ProgramError> {
         let clear = ClearOutsourcer::from_leaves(prog, leaves)?;
         Ok(SprayOutsourcer { engine: SprayEngine::new_simulated(cfg), weights: clear.into_weights() })

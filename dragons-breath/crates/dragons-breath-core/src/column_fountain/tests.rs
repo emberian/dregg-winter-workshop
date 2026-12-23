@@ -320,7 +320,7 @@ fn srpm3_obs1_colluding_precommit_forgery_fails_1000_of_1000() {
         // Colluders target a pre-commitment check point `gamma_0` outside `pts_all`.
         let gamma_0 = (n_resp as u32) + 5 + (trial as u32 % 1000);
         // Construct monic degree `B - 1` polynomial `P(X) = (X - gamma_0) * prod_{i=2}^{B-1} (X - beta_i)`
-        // vanishing on all `B - 2` honest interpolation workers `2..B` AND at `gamma_0`!
+        // vanishing on all `B - 2` honest interpolation workers `2..B` AND at `gamma_0`.
         let mut poly = vec![fsub(0, gamma_0), 1u32];
         for &beta_i in &pts_all[2..strips] {
             let mut next = vec![0u32; poly.len() + 1];
@@ -348,7 +348,7 @@ fn srpm3_obs1_colluding_precommit_forgery_fails_1000_of_1000() {
             }
         }
 
-        // Confirm naive pre-committed check at `gamma_0` is 100% fooled!
+        // Confirm naive pre-committed check at `gamma_0` is 100% fooled.
         let lam_0 = lagrange_eval_weights(first_b, gamma_0);
         let want_g0 = matmul(&q, &fountain.strip_at_point(&w, gamma_0));
         let mut got_g0 = Mat::zeros(2, width);
@@ -394,7 +394,7 @@ fn srpm3_obs1_colluding_precommit_forgery_fails_1000_of_1000() {
 
 #[test]
 fn postcommit_freivalds_frames_zero_honest_when_e_plus_1_lie_and_decodes_2x_beyond_singleton() {
-    // 1. Exact `over_radius_case` (`a = e + 1` coordinated poisoners that framed `e` honest workers in RS!):
+    // 1. Exact `over_radius_case` (`a = e + 1` coordinated poisoners that framed `e` honest workers in RS):
     for (strips, e) in [(4usize, 1usize), (12, 3), (32, 6)] {
         let n_resp = strips + 2 * e + 1; // `strips + e` honest + `e + 1` coordinated liars
         let (sks, vks) = keys(n_resp);
@@ -414,7 +414,7 @@ fn postcommit_freivalds_frames_zero_honest_when_e_plus_1_lie_and_decodes_2x_beyo
             .map(|t| {
                 let mut ans = ColumnFountain::respond(&strips_mat[t], &q);
                 if t <= e {
-                    // `a = e + 1` coordinated liars shift along `other_poly(beta_t)`!
+                    // `a = e + 1` coordinated liars shift along `other_poly(beta_t)`.
                     let shift = eval_poly(&other_poly, task_point(t as u32));
                     assert_ne!(shift, 0);
                     for v in ans.d.iter_mut() {
@@ -440,7 +440,7 @@ fn postcommit_freivalds_frames_zero_honest_when_e_plus_1_lie_and_decodes_2x_beyo
                 cert.verify_against_strip(99, &q, &strips_mat[b.task as usize], &vks),
                 Ok(())
             );
-            // Wrong query_id or substituted query MUST fail context verification!
+            // Wrong query_id or substituted query must fail context verification.
             let q_other = Mat::rand(q.r, q.c, &mut rng);
             assert_eq!(
                 cert.verify_against_strip(99, &q_other, &strips_mat[b.task as usize], &vks),
@@ -450,7 +450,7 @@ fn postcommit_freivalds_frames_zero_honest_when_e_plus_1_lie_and_decodes_2x_beyo
                 cert.verify_against_strip(100, &q, &strips_mat[b.task as usize], &vks),
                 Err(CertError::Context)
             );
-            // Substituted strip MUST fail strip_digest binding!
+            // Substituted strip must fail strip_digest binding.
             let mut wrong_strip = strips_mat[b.task as usize].clone();
             wrong_strip.d[0] = fadd(wrong_strip.d[0], 1);
             assert_eq!(
@@ -467,7 +467,7 @@ fn postcommit_freivalds_frames_zero_honest_when_e_plus_1_lie_and_decodes_2x_beyo
         }
     }
 
-    // 2. Full `2x` beyond Singleton sweep (`B = 12, n_resp = 18`: Singleton max `e = 3`, Remark 2 max `a = 6`!):
+    // 2. Full `2x` beyond Singleton sweep (`B = 12, n_resp = 18`: Singleton max `e = 3`, Remark 2 max `a = 6`):
     let (k, strips, width, n_resp, e_singleton) = (32usize, 12usize, 8usize, 18usize, 3usize);
     let (sks, vks) = keys(n_resp);
     let mut rng = xof("2x-singleton-sweep");
@@ -480,7 +480,7 @@ fn postcommit_freivalds_frames_zero_honest_when_e_plus_1_lie_and_decodes_2x_beyo
 
     for a_byz in [4usize, 5, 6] {
         assert!(a_byz > e_singleton && a_byz <= 2 * e_singleton);
-        // Corrupt a specific non-zero row & column (`row = 2, col = 5 -> flat = 2 * 8 + 5 = 21`) to prove exact column pinpointing!
+        // Corrupt a specific non-zero row & column (`row = 2, col = 5 -> flat = 2 * 8 + 5 = 21`) to prove exact column pinpointing.
         let bad_flat = 2 * width + 5;
         let signed: Vec<SignedResponse> = (0..n_resp)
             .map(|t| {
@@ -498,7 +498,7 @@ fn postcommit_freivalds_frames_zero_honest_when_e_plus_1_lie_and_decodes_2x_beyo
         let refs: Vec<&Mat> = mats.iter().collect();
         assert!(fountain.decode(&tasks, &refs, e_singleton).is_err());
 
-        // `SRPM3 Remark 2` post-commitment full-width Freivalds decodes exact `qW` up to `a = 6 = 2 * e_singleton`!
+        // `SRPM3 Remark 2` post-commitment full-width Freivalds decodes exact `qW` up to `a = 6 = 2 * e_singleton`.
         let dec = fountain
             .decode_postcommit_fullwidth_freivalds(&q, &w, &ctx, &[a_byz as u8; 32], &signed)
             .expect("decodes cleanly up to n_resp - B = 6 (2x Singleton!)");
@@ -515,7 +515,7 @@ fn postcommit_freivalds_frames_zero_honest_when_e_plus_1_lie_and_decodes_2x_beyo
                 cert.verify_against_strip(2026, &q, &coded[b.task as usize], &vks),
                 Ok(())
             );
-            // Claiming wrong column (`row * width`) on the same liar MUST be rejected as `NotBlamed`!
+            // Claiming wrong column (`row * width`) on the same liar must be rejected as `NotBlamed`.
             let wrong_col = SlashCert::new(strips, e_singleton, ctx, 2 * width, b.task, signed.clone());
             assert_eq!(
                 wrong_col.verify_against_strip(2026, &q, &coded[b.task as usize], &vks),
@@ -601,9 +601,9 @@ fn fresh_fullwidth_freivalds_catches_static_bank_kernel_evasion_and_verifies_sla
     // 1. Construct a nonzero error vector `e` in the left kernel of a fixed 4-column probe bank, the
     //    shape of the deleted static `StripSparkHint` (FT-2): every check `err * bank == 0` passes.
     // 2. Confirm default `decode_postcommit_fullwidth_freivalds` catches worker 0 100% of the time
-    //    for BOTH `rows <= 4` (exact full-rank alpha) AND `rows = 8 > 4` (4 fresh independent rounds,
+    //    for both `rows <= 4` (exact full-rank alpha) AND `rows = 8 > 4` (4 fresh independent rounds,
     //    `<= (1/(M31-1))^4 < 2^-123 < (4/M31)^4 < 2^-116`), pinpointing the exact bad `(row, col)`
-    //    and passing `SlashCert::verify_against_strip` with 0 honest workers blamed!
+    //    and passing `SlashCert::verify_against_strip` with 0 honest workers blamed.
     let (k, strips, width) = (24usize, 6usize, 16usize);
     let n_cols = strips * width;
     let n_resp = strips + 2; // 8 workers (1 corruptor + 7 honest)
@@ -627,7 +627,7 @@ fn fresh_fullwidth_freivalds_catches_static_bank_kernel_evasion_and_verifies_sla
             .map(|t| {
                 let mut ans = ColumnFountain::respond(&coded[t], &q);
                 if t == 0 {
-                    // Worker 0 adds the static-bank kernel vector `kern_err` to `target_row`!
+                    // Worker 0 adds the static-bank kernel vector `kern_err` to `target_row`.
                     for c in 0..width {
                         ans.d[target_row * width + c] =
                             fadd(ans.d[target_row * width + c], kern_err[c]);
@@ -641,7 +641,7 @@ fn fresh_fullwidth_freivalds_catches_static_bank_kernel_evasion_and_verifies_sla
         let err_row = Mat { r: 1, c: width, d: kern_err.clone() };
         assert!(matmul(&err_row, &static_bank).d.iter().all(|&v| v == 0));
 
-        // New default fresh per-query full-width post-commit Freivalds catches worker 0 cleanly!
+        // New default fresh per-query full-width post-commit Freivalds catches worker 0 cleanly.
         let fresh = fountain
             .decode_postcommit_fullwidth_freivalds(&q, &w, &ctx, &[0x44u8; 32], &signed)
             .expect("fresh full-width Freivalds decodes exact qW");
@@ -704,7 +704,7 @@ fn fresh_fullwidth_freivalds_2x_beyond_singleton_and_stall_after_blame_pinpoints
         assert_eq!(cert.verify_against_strip(4242, &q, &coded[b.task as usize], &vks), Ok(()));
     }
 
-    // With 5 liars (`12 - 5 = 7 < 8`), StallAfterBlame STILL pinpoints exact `bad_flat` for all 5 liars!
+    // With 5 liars (`12 - 5 = 7 < 8`), StallAfterBlame STILL pinpoints exact `bad_flat` for all 5 liars.
     let signed_5: Vec<SignedResponse> = (0..n_resp)
         .map(|t| {
             let mut ans = ColumnFountain::respond(&coded[t], &q);
@@ -813,17 +813,17 @@ fn slash_cert_to_fraud_envelope_verifies_on_chain_and_rejects_mismatches() {
     assert_eq!(rt, env);
     rt.verify().unwrap();
 
-    // Wrong epoch / session_id / pq_root MUST fail closed
+    // Wrong epoch / session_id / pq_root must fail closed
     assert!(cert.to_fraud_envelope(epoch + 1, accused_sid, pq_root).verify().is_err());
     assert!(cert.to_fraud_envelope(epoch, [0x11u8; 32], pq_root).verify().is_err());
     assert!(cert.to_fraud_envelope(epoch, accused_sid, [0x22u8; 32]).verify().is_err());
 
-    // Tampered signature MUST fail closed
+    // Tampered signature must fail closed
     let mut bad_env = env.clone();
     bad_env.sig_a.0[0] ^= 0x01;
     assert!(bad_env.verify().is_err());
 
-    // Honest Freivalds commitment refuses fault-witness export; corrupted hint exports DRGCFLT1 v1!
+    // Honest Freivalds commitment refuses fault-witness export; corrupted hint exports DRGCFLT1 v1.
     let strip0 = f.strip_for(&w, 0);
     let ans0 = ColumnFountain::respond(&strip0, &q);
     let honest_resp = SignedResponse::sign_for_epoch(

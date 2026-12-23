@@ -3,7 +3,7 @@
 //! One token per sprayed pass wastes the fountain: a `B = 1` query needs `T + 1` droplet rows for `T`
 //! mask rows, whereas a batch of `B = K` rows needs only `K + T + 2` droplets for `K` positions. A cheap
 //! local drafter (cleartext, at the client) proposes up to `K - 1` continuation tokens; the pending
-//! token and the proposals go through the target model as ONE causal batch (every layer's `B = K`
+//! token and the proposals go through the target model as one causal batch (every layer's `B = K`
 //! activation matrix is sprayed once, not `K` times), and the longest prefix the target agrees with is
 //! kept together with the target's own next token. The result is exactly the greedy token sequence of
 //! token-by-token decoding, in fewer sprayed rounds.

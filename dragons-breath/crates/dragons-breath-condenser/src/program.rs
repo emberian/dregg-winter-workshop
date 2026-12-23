@@ -1,10 +1,10 @@
 //! Tensor programs: a DAG of outsourced contractions and condenser barriers over `M31` fixed point.
 //!
 //! A program mixes two kinds of stage.
-//! * **Contractions** `Y = A W` with `A` private and `W` public ([`Op::Contract`]). These are the only
+//! * Contractions `Y = A W` with `A` private and `W` public ([`Op::Contract`]). These are the only
 //!   stages handed to an [`Outsourcer`] (in production: spray, catalyze, ignite on the untrusted miner
 //!   pool). The weights are public and referenced by [`WeightRef`].
-//! * **Condenser stages**: everything else. Products of two private operands ([`Op::MatMulPriv`],
+//! * Condenser stages: everything else. Products of two private operands ([`Op::MatMulPriv`],
 //!   [`Op::BatchedEinsum`]), elementwise sums, the nonlinear barriers (`RmsNorm`, `SiLU`, `GeLU`, `Softmax`,
 //!   `RoPE`, `Clip`), their VJPs and the `SgdUpdate`. They run inside the attested condenser, in the clear
 //!   from the condenser's point of view.
@@ -22,7 +22,7 @@
 //!   `k * B_A * B_W`. The program refuses to be built unless `k * B_A * B_W <= RANGE`, i.e. each product
 //!   must satisfy `B_A * B_W <= RANGE / k` (about `2^30 / fan_in`). Under that condition the field value of
 //!   the accumulator is its exact integer value, so it cannot wrap mod `M31`;
-//! * the condenser then **requantizes** ([`requantize`]): a rounded shift right by `FRAC`, which takes the
+//! * the condenser then requantizes ([`requantize`]): a rounded shift right by `FRAC`, which takes the
 //!   accumulator back to scale `2^FRAC` with bound `(k * B_A * B_W + 2^(FRAC-1)) >> FRAC`;
 //! * every nonlinear barrier maps into a bounded range that is a function of its input bound
 //!   (`Softmax` into `[0, ONE]`, `RmsNorm` into `sqrt(cols) * ONE`, `Clip` into `[lo, hi]`, ...), so chains

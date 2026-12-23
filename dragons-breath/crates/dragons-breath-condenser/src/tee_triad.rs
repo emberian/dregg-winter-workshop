@@ -1207,7 +1207,7 @@ mod tests {
         assert_eq!(q2.len(), 2);
 
         // 5-enclave quorum across all 3 vendors (2 SNP + 2 TDX + 1 Nitro) with threshold = 3 and
-        // max_per_vendor = 2 guarantees NO single vendor compromise can reach threshold 3!
+        // max_per_vendor = 2 guarantees NO single vendor compromise can reach threshold 3.
         let extra_snp = EnclaveOffer {
             evidence: rig.snp(BINS[0], report_data_binding(&NONCE, &[0xD4; 32])),
             shard_pubkey: [0xD4; 32],
@@ -1231,19 +1231,19 @@ mod tests {
         assert_eq!(q5.len(), 5);
 
         // Privacy predicate for (3, 5) with max_per_vendor = 2:
-        // Any 1 compromised vendor controls <= 2 < 3 enclaves -> PRIVATE!
+        // Any 1 compromised vendor controls <= 2 < 3 enclaves -> PRIVATE.
         for v in [Vendor::AmdSevSnp, Vendor::IntelTdx, Vendor::AwsNitro] {
             let one = BTreeSet::from([v]);
             assert!(quorum_seed_private(&q5, &one, 3), "single vendor {v:?} must not break (3,5)");
         }
-        // Compromising SNP (2) + TDX (2) = 4 >= 3 enclaves -> NOT private!
+        // Compromising SNP (2) + TDX (2) = 4 >= 3 enclaves -> NOT private.
         let snp_tdx = BTreeSet::from([Vendor::AmdSevSnp, Vendor::IntelTdx]);
         assert!(!quorum_seed_private(&q5, &snp_tdx, 3));
-        // Compromising SNP (2) + Nitro (1) = 3 >= 3 enclaves -> NOT private!
+        // Compromising SNP (2) + Nitro (1) = 3 >= 3 enclaves -> NOT private.
         let snp_nitro = BTreeSet::from([Vendor::AmdSevSnp, Vendor::AwsNitro]);
         assert!(!quorum_seed_private(&q5, &snp_nitro, 3));
 
-        // Concentration attack: 3 SNP + 1 TDX + 1 Nitro violates max_per_vendor = 2!
+        // Concentration attack: 3 SNP + 1 TDX + 1 Nitro violates max_per_vendor = 2.
         let extra_snp2 = EnclaveOffer {
             evidence: rig.snp(BINS[0], report_data_binding(&NONCE, &[0xF6; 32])),
             shard_pubkey: [0xF6; 32],
@@ -1294,7 +1294,7 @@ mod tests {
         let shares = qseed.split_threshold_shares(&[0x99u8; 32]).unwrap();
         assert_eq!(shares.len(), 5);
 
-        // Every C(5, 3) = 10 subset of 3 shares MUST reconstruct `want_seed` byte-for-byte!
+        // Every C(5, 3) = 10 subset of 3 shares must reconstruct `want_seed` byte-for-byte.
         for i in 0..5 {
             for j in (i + 1)..5 {
                 for k in (j + 1)..5 {
@@ -1304,17 +1304,17 @@ mod tests {
                 }
             }
         }
-        // Fewer than `t = 3` shares MUST be rejected!
+        // Fewer than `t = 3` shares must be rejected.
         assert_eq!(
             QuorumSeed::reconstruct_threshold_seed(&shares[..2], 3),
             Err(TriadError::ThresholdNotMet { have: 2, need: 3 })
         );
-        // Duplicate x-coordinate MUST be rejected!
+        // Duplicate x-coordinate must be rejected.
         assert_eq!(
             QuorumSeed::reconstruct_threshold_seed(&[shares[0], shares[0], shares[1]], 3),
             Err(TriadError::DuplicateShareIndex(shares[0].0))
         );
-        // Replayed nonce on second QuorumSeed::provision MUST fail!
+        // Replayed nonce on second QuorumSeed::provision must fail.
         assert_eq!(
             QuorumSeed::provision(&pol, &mut ledger, spec, &offers5, vec![[1u8; 32]; 5]).err(),
             Some(TriadError::ReplayedNonce)

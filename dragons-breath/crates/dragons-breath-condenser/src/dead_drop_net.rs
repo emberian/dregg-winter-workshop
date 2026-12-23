@@ -319,7 +319,7 @@ pub struct Replica {
     /// `/sync-merge`. Distinct from `admin_token`.
     sync_token: Option<[u8; 32]>,
     deposit_admission: Option<DepositAdmission>,
-    /// Immutable frozen-epoch `StreamReinsPIRe-PIR` servers keyed by epoch (built at most once!).
+    /// Immutable frozen-epoch `StreamReinsPIRe-PIR` servers keyed by epoch (built at most once).
     rlwe_frozen: Mutex<BTreeMap<u64, Arc<CachedRlwe>>>,
     /// One RLWE server build at a time (frozen or active). Requests that miss the cache wait
     /// here holding no PIR permit, then re-check the cache, so concurrent cold requests for one
@@ -1962,7 +1962,7 @@ fn pickup_dpf_batch_tcp_admitted(
 
 /// Single-server `StreamReinsPIRe-PIR` over TCP (`/hint-rlwe` + `/pir-rlwe`), reusing
 /// `dark-pouw::stream_reinspire`'s 58-bit `Q_STREAM` (`~29 KiB` epoch hint on `4 KiB` boards —
-/// `>550×` smaller than SimplePIR's `16 MiB` hint!).
+/// `>550×` smaller than SimplePIR's `16 MiB` hint).
 pub fn pickup_rlwe_tcp(replica: SocketAddr, receipt: &Receipt, rng: &mut Xof) -> Result<Vec<u8>, DropError> {
     pickup_rlwe_tcp_admitted(replica, None, receipt, rng)
 }
@@ -2034,7 +2034,7 @@ const ONION_STATUS_BOARD_ERR: u8 = 2;
 const ONION_STATUS_MALFORMED: u8 = 3;
 
 /// Fixed-cadence retry discipline closing active corruption reaction-attack timing oracles:
-/// on [`DeadDropError::Integrity`] or transport failure, NEVER retries immediately; waits strictly
+/// on [`DeadDropError::Integrity`] or transport failure, never retries immediately; waits strictly
 /// until the next scheduled metronome cadence slot (`cadence`). With [`Self::run_with_cover`] the
 /// client also keeps emitting cover queries at the same cadence for a random number of slots
 /// after it gives up, so an attacker who corrupts every attempt cannot tell from the traffic when
@@ -3533,7 +3533,7 @@ mod tests {
             expected.push(payload);
         }
 
-        // Roll over epoch 10 -> frozen immutable epoch 10; open active epoch 11!
+        // Roll over epoch 10 -> frozen immutable epoch 10; open active epoch 11.
         let roll = rollover_replicated_with_admin_token(replicas, &TEST_TOKENS).unwrap();
         assert_eq!((roll.frozen_epoch, roll.active_epoch, roll.filled), (10, 11, 20));
 
@@ -3543,7 +3543,7 @@ mod tests {
         assert!(matches!(request(addr0, "POST", "/pir-lwe", &[]), Err(DropError::Http { status: 404, .. })));
 
         // Simultaneously flood active epoch 11 with new /post requests while picking up epoch 10
-        // via /pir-dpf, /pir-dpf-batch, and /pir-rlwe -> ZERO 409 Conflict races!
+        // via /pir-dpf, /pir-dpf-batch, and /pir-rlwe -> zero 409 Conflict races.
         for j in 0..16usize {
             let r = post_replicated(replicas, &vec![0xCCu8; 256 + j]).unwrap();
             assert_eq!(r.epoch, 11);
@@ -3560,7 +3560,7 @@ mod tests {
             assert_eq!(unseal(&tickets[i].key, 10, &batch_got[i]).unwrap(), expected[i]);
         }
 
-        // 3. Single-server StreamReinsPIRe-PIR (/hint-rlwe + /pir-rlwe) at Everyday80 (n = 2048, 29 KiB hint!)
+        // 3. Single-server StreamReinsPIRe-PIR (/hint-rlwe + /pir-rlwe) at Everyday80 (n = 2048, 29 KiB hint)
         let got_rlwe = pickup_rlwe_tcp(addr0, &tickets[15].receipt, &mut rng).unwrap();
         assert_eq!(unseal(&tickets[15].key, 10, &got_rlwe).unwrap(), expected[15]);
     }
@@ -3571,7 +3571,7 @@ mod tests {
         let stamp_epoch = 55u64;
         let replica = Arc::new(Replica::new(Board::new(55, 4, 256).unwrap(), None));
         let relays = [RelayNode::new(301), RelayNode::new(302), RelayNode::new(303)];
-        let class = CellClass::Large64KiB;
+        let class = CellClass::Stamped512KiB;
         let circuit = ClientCircuit::setup(&relays, 1000, 1, 0, 100).unwrap();
         let gateway = OnionDeadDropGateway::start(
             relays,
@@ -3686,7 +3686,7 @@ mod tests {
             gw1.conveyor.advance_tick(tick);
         };
 
-        // 1. Wrong-relay DRGSTMP2 stamp MUST be rejected by gateway 1000!
+        // 1. Wrong-relay DRGSTMP2 stamp must be rejected by gateway 1000.
         advance(1);
         let wrong_relay_stamp = issue(2000);
         assert!(matches!(
@@ -3705,14 +3705,14 @@ mod tests {
         let r1 = onion_post(&mut cli1, &circuit1, &gw1.worker_pk, 2, class, &post_s1, &sealed).unwrap();
         assert_eq!(r0, r1);
 
-        // 3. Double-spending the exact same DRGSTMP2 stamp MUST be rejected!
+        // 3. Double-spending the exact same DRGSTMP2 stamp must be rejected.
         advance(3);
         assert!(matches!(
             onion_post(&mut cli0, &circuit0, &gw0.worker_pk, 3, class, &post_s0, b"replay"),
             Err(DropError::Stamp(StampError::InvalidSignature))
         ));
 
-        // 4. Freeze epoch 55 immutably on both replicas, then pick up via 3-hop onion DPF-XOR!
+        // 4. Freeze epoch 55 immutably on both replicas, then pick up via 3-hop onion DPF-XOR.
         rep0.rollover_direct().unwrap();
         rep1.rollover_direct().unwrap();
         let mut rng = os_rng();
@@ -3733,7 +3733,7 @@ mod tests {
         .unwrap();
         assert_eq!(unseal(&key, 55, &picked).unwrap(), secret_msg);
 
-        // 4b. Single-server StreamReinsPIRe-PIR pickup over the exact same 3-hop HORNET Conveyor!
+        // 4b. Single-server StreamReinsPIRe-PIR pickup over the exact same 3-hop HORNET Conveyor.
         let hint_55 = StreamRlweHint::from_bytes(&rep0.rlwe_for_epoch(Some(55)).unwrap().hint_bytes).unwrap();
         advance(20);
         let picked_rlwe = onion_pickup_rlwe(
@@ -3921,7 +3921,7 @@ mod tests {
         assert_eq!(post_matches[0][0], ONION_STATUS_OK);
         assert!(Receipt::from_bytes(&post_matches[0][1..]).is_some());
 
-        // 4. 1 real OP_PIR_DPF query (+ 31 cover slots) — 4 KiB answer padded to identical wire size!
+        // 4. 1 real OP_PIR_DPF query (+ 31 cover slots) — 4 KiB answer padded to identical wire size.
         let [k0, _k1] = dpf_gen(64, seed_receipt.slot, &mut rng).unwrap();
         let mut dpf_body = Vec::with_capacity(8 + k0.wire_bytes());
         dpf_body.extend_from_slice(&seed_receipt.epoch.to_le_bytes());
@@ -3938,7 +3938,7 @@ mod tests {
         assert_eq!(dpf_matches[0][0], ONION_STATUS_OK);
         assert_eq!(dpf_matches[0].len(), 1 + 32 + 4096);
 
-        // 5. 1 rejected-stamp query (+ 31 cover slots) — error reply ALSO padded to identical wire size!
+        // 5. 1 rejected-stamp query (+ 31 cover slots) — error reply ALSO padded to identical wire size.
         let (f_rej, st_rej) = mk_onion_frame(&circuits[2], 5, &wrong_stamp, ONION_OP_POST, b"bad");
         gw.conveyor.advance_tick(5);
         let (rep_one_rej, wire_one_rej) = cli.send_tick_measured(5, &[f_rej]).unwrap();
@@ -3976,7 +3976,7 @@ mod tests {
         let (rep_full, wire_full) = cli.send_tick_measured(6, &full_frames).unwrap();
         assert_reply_volume("full 32-member real cohort", cohort_size, &rep_full, wire_full);
 
-        // All 32 honest cohort members recover their exact authenticated replies!
+        // All 32 honest cohort members recover their exact authenticated replies.
         for (slot, state) in &full_states {
             let matches: Vec<_> = rep_full
                 .iter()
@@ -4038,7 +4038,7 @@ mod tests {
             .to_compact();
 
         // Client builds two anonymous dead-drop envelopes (POST at tick 10, FETCH at tick 11) on
-        // the EXACT same ClientCircuit.
+        // the exact same ClientCircuit.
         let (surb_10, state_10) = circuit.build_surb_envelope(
             10,
             b"receipt-10".len() + SURB_E2E_TAG_LEN,
@@ -4085,7 +4085,7 @@ mod tests {
         assert!(!gw_surb_10.ahdr_bwd.windows(16).any(|w| w == &circuit.fs_bwd[2][..16]));
         assert!(!gw_surb_11.ahdr_bwd.windows(16).any(|w| w == &circuit.fs_bwd[2][..16]));
 
-        // Both SURBs still route cleanly through R_3 -> R_2 -> R_1 -> Client!
+        // Both SURBs still route cleanly through R_3 -> R_2 -> R_1 -> Client.
         let mut r10 = gw_surb_10.seal_reply(10, cohort_id, b"receipt-10");
         let mut r11 = gw_surb_11.seal_reply(11, cohort_id, b"answer-11");
         for hop in (0..HOPS).rev() {
@@ -4168,7 +4168,10 @@ mod tests {
             expiry_era: Some(900),
             body: b"first contact".to_vec(),
         };
+        // The epoch scheduler's step: relays refuse a tick more than one ahead of their conveyor's clock.
+        let step = |tick: u64| [&gw0, &gw1].map(|gw| gw.conveyor.advance_tick(tick));
         let mut tick = 1u64;
+        step(tick);
         let (s0, s1) = (issue(w0), issue(w1));
         let (hs_bucket, maker_secret) = onion_handshake_deposit_replicated(
             [&mut m0, &mut m1],
@@ -4185,6 +4188,7 @@ mod tests {
         .unwrap();
         assert_eq!(hs_bucket, handshake_buckets(&recipient_pk_hash(&taker_kp.public), epoch, n_buckets)[0]);
         tick += 1;
+        step(tick);
         let maker_ch = BushelDiscoveryDrop::new(&maker_secret, b"maker->taker");
         let bucket = maker_ch.bucket(epoch, n_buckets);
         let buckets: BTreeSet<u32> = (epoch..epoch + 8).map(|e| maker_ch.bucket(e, n_buckets)).collect();
@@ -4218,6 +4222,7 @@ mod tests {
             .unwrap();
             assert_eq!(b, bucket);
             tick += 1;
+            step(tick);
         }
         // A stranger's row in the same bucket: the taker's trial decryption skips it.
         let stranger = BushelDiscoveryDrop::new(&[0x99; 32], b"maker->taker");
@@ -4229,6 +4234,7 @@ mod tests {
             assert_eq!(e, epoch);
         }
         tick += 1;
+        step(tick);
 
         rep0.rollover_direct().unwrap();
         rep1.rollover_direct().unwrap();
@@ -4253,6 +4259,7 @@ mod tests {
         let taker_secret = contacts[0].channel_secret;
         let taker_ch = BushelDiscoveryDrop::new(&taker_secret, b"maker->taker");
         tick += 1;
+        step(tick);
 
         let fetch = |ch: &BushelDiscoveryDrop, t0: &mut TcpConveyorClient, t1: &mut TcpConveyorClient, tick: u64, rng: &mut Xof| {
             let (s0, s1) = (issue(w0), issue(w1));
@@ -4278,6 +4285,7 @@ mod tests {
         assert_eq!(got, want);
 
         // The reverse direction of the same pair has nothing waiting.
+        step(tick + 1);
         let reverse = BushelDiscoveryDrop::new(&taker_secret, b"taker->maker");
         assert!(fetch(&reverse, &mut t0, &mut t1, tick + 1, &mut rng).is_empty());
 
