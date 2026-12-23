@@ -128,13 +128,15 @@ def ok (base k : Nat) : Bool :=
       (List.range (p.1.length - 1)).all (fun i => !(Q (s + 27 * i)).fin && decide (p.1.getD i 0 = 17)) &&
       (Q (s + 27 * (p.1.length - 1))).fin && decide (p.1.getD (p.1.length - 1) 0 ≤ 16) &&
       decide ((Q (s + 27 * (p.1.length - 1))).dom = UInt8.ofNat p.2) && decide (s + 27 * (p.1.length - 1) + 25 < 2 ^ k)) &&
-  H.kinds.all HashRow.ok
+  H.kinds.all fun h => h.ok && decide (h.kappa < 2 ^ 64)
 
-/-- The streams' words are the calls' words: stream 0 the transcript's blocks, stream 1 the first 17 words of the last state of each call
-that is drawn from, stream 3 each sponge's blocks and then the first 17 words of its last state. -/
+/-- The rows that hash come after the programs', and the streams' words are the calls' words: stream 0 the transcript's blocks, stream 1
+the first 17 words of the last state of each call that is drawn from, stream 3 each sponge's blocks and then the first 17 words of its last
+state. -/
 def placed (C : Circuit) : Bool :=
   let s0 := C.base + H.lead
   let lens := H.calls.map (·.1)
+  decide (C.rows.size ≤ C.base) &&
   (List.range H.calls.length).all (fun i =>
     let a := before lens i
     let d := 17 * drawnBefore H.calls i
@@ -226,12 +228,35 @@ theorem Hashing.chain_of_ok (H : Hashing) (base : Nat) (h : H.ok base k = true) 
   rw [hl]
   exact ⟨isCall_sound h1, h2, h3, h4⟩
 
+/-- The programs' rows are before the rows that hash. -/
+theorem Hashing.placed_base (H : Hashing) (C : Circuit) (hp : H.placed C = true) : C.rows.size ≤ C.base := by
+  simp only [Hashing.placed, Bool.and_eq_true, decide_eq_true_eq] at hp
+  exact hp.1.1
+
+/-- Every row's kind takes at most 17 words, and at most 16 in a last block; and its constant is a word. -/
+theorem Hashing.rows_ok (H : Hashing) (base : Nat) (h : H.ok base k = true) :
+    ∀ r, (H.Q base r).ok = true ∧ (H.Q base r).kappa < 2 ^ 64 := by
+  simp only [Hashing.ok, Bool.and_eq_true] at h
+  intro r
+  show (kindAt H.kinds base r).ok = true ∧ (kindAt H.kinds base r).kappa < 2 ^ 64
+  unfold kindAt
+  split
+  · exact ⟨rfl, by decide⟩
+  · by_cases hr : r - base < H.kinds.size
+    · rw [Array.getD_eq_getD_getElem?, Array.getElem?_eq_getElem hr]
+      have h2 := Array.all_eq_true.mp h.2 (r - base) hr
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at h2
+      exact h2
+    · rw [Array.getD_eq_getD_getElem?, Array.getElem?_eq_none (by omega)]
+      exact ⟨rfl, by decide⟩
+
 /-- **The streams of a hashed table are a transcript's.** -/
 theorem transcript_of_hashed (H : Hashing) (C : Circuit) (hH : Hashed k (H.Q C.base) T) (hok : H.ok C.base k = true)
     (hp : H.placed C = true) : Transcript (C.streams (memWord T)) H.calls := by
   obtain ⟨hchain, hfit⟩ := H.chain_of_ok C.base hok
-  simp only [Hashing.placed, Bool.and_eq_true, List.all_eq_true, List.mem_range, beq_iff_eq, Bool.or_eq_true, Bool.not_eq_true'] at hp
-  obtain ⟨hcalls, _⟩ := hp
+  simp only [Hashing.placed, Bool.and_eq_true, List.all_eq_true, List.mem_range, beq_iff_eq, Bool.or_eq_true, Bool.not_eq_true',
+    decide_eq_true_eq] at hp
+  obtain ⟨⟨_, hcalls⟩, _⟩ := hp
   intro n hn hsq j hj
   have hlen : n < (H.calls.map (·.1)).length := by rw [List.length_map]; exact hn
   have hst := chain_of_hashed hH (C.base + H.lead) (H.calls.map (·.1)) hchain n hlen (hfit n hn)
@@ -259,7 +284,7 @@ theorem trees_of_hashed (H : Hashing) (C : Circuit) (hH : Hashed k (H.Q C.base) 
     (hp : H.placed C = true) : Trees (C.streams (memWord T)) H.sponges := by
   simp only [Hashing.ok, Bool.and_eq_true, List.all_eq_true, List.mem_range, decide_eq_true_eq, Bool.not_eq_true'] at hok
   obtain ⟨⟨_, hsp⟩, _⟩ := hok
-  simp only [Hashing.placed, Bool.and_eq_true, List.all_eq_true, List.mem_range, beq_iff_eq] at hp
+  simp only [Hashing.placed, Bool.and_eq_true, List.all_eq_true, List.mem_range, beq_iff_eq, decide_eq_true_eq] at hp
   obtain ⟨_, hpl⟩ := hp
   intro t ht i hi
   obtain ⟨⟨⟨⟨⟨⟨hpos, hcall⟩, hfull⟩, hfin⟩, hlast⟩, hdom⟩, hfit⟩ := hsp t ht
@@ -349,6 +374,6 @@ def main (args : List String) : IO Unit :=
   | [dir] => emit dir
   | _ => throw (IO.userError "usage: ssq-lastproof-emit <dir>")
 
-#assert_std_axioms isCall_sound Hashing.chain_of_ok transcript_of_hashed trees_of_hashed main
+#assert_std_axioms isCall_sound Hashing.chain_of_ok Hashing.rows_ok transcript_of_hashed trees_of_hashed main
 
 end PanZk.Zkvm.LastProofSteps
