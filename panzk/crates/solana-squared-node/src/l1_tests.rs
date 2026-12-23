@@ -47,7 +47,7 @@ impl Net {
     /// The vault, in the slot after its ledger's first, which is the genesis block's.
     fn open(&self) -> InMemoryLiteSvmL1 {
         let l = bootstrap_l1(&self.manifest, &program(), &self.keys).unwrap();
-        l.warp_slots(1).unwrap();
+        l.warp_slots(self.manifest.slot_len).unwrap();
         l
     }
 

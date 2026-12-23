@@ -350,17 +350,18 @@ fn anybody_settles_a_span() {
     assert_eq!((p.l.tip(), p.l.tip().length, p.l.vault_u64(l1::V_SEQ)), (good, 6, 1));
     assert_eq!(samasika::density(&p.vault()), FULL_DENSITY, "no window is measured yet");
 
-    // Forty blocks in the sub-windows from 70 on, then one long after: the windows between are counted by nobody and known all the same.
-    let from = 70 * S;
-    p.l.warp(from + 12 * S);
-    let thick: Vec<u64> = (0..40).map(|i| from + S / 5 * i).collect();
-    for (blocks, least) in [(thick, 5), (vec![from + 11 * S], 4)] {
+    // Five blocks in each of eight sub-windows, four of them in the first window that is measured; then one block so late that the last window before it has two of
+    // the eight. The windows between are counted by nobody and known all the same.
+    let first = samasika::MEASURED_FROM - 4;
+    p.l.warp((first + 17) * S);
+    let thick: Vec<u64> = (0..40).map(|i| (first + i / 5) * S + i % 5).collect();
+    for (blocks, least) in [(thick, 20), (vec![(first + 16) * S], 10)] {
         let tip = on(&p.l, &blocks);
         let was = (p.l.tip(), samasika::density(&p.vault()));
         let (n, cert, h) = batch(&mut p, tip);
         println!("{} blocks: {} units", blocks.len(), p.l.settle_now(&h, &cert, false, &[]).unwrap().compute_units_consumed);
         p.n = n;
-        println!("the least window: {}, expected about {least}", samasika::density(&p.vault()));
+        assert_eq!(samasika::density(&p.vault()), least);
         assert_eq!(Some(samasika::density(&p.vault())), was.0.span(was.1, &tip));
     }
     p.l.warp(3_000 * S);

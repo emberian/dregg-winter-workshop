@@ -306,6 +306,25 @@ whoever asks has a staker paid back whose window is over (`STAKER_RELEASE`), to 
 deep, under the compression that the ledger's circuits have; its leaf is `H(vrf key, [stake, 0, 0, 0])`. L1 keeps the root and the total as they were when each of the last four epochs
 began, and epoch `e` is drawn with those of `e - 1`. So a stake that leaves the table is at risk until the end of the next epoch and then for the vault's window.
 
+**The numbers of the slot lottery** (Lean `Samasika/Parameters.lean`, with the argument). A slot in forty has a winner when all stake draws; a sub-window is `2^14` slots, a window ten of them, an epoch 63,
+and the seed is gathered in the first 42. They are made for a block that reaches every producer within four slots, its proof made and checked: then the inequalities that Theorem 2 of Ouroboros Samasika
+(ePrint 2020/352) asks of the parameters hold with two thirds of the stake honest while half of it is awake, and with three fifths while all of it is. How long a slot is, the vault says (`slot_len`, in slots of L1; `keygen --slot-len`):
+a quarter of the longest delay. Five of L1's 200 ms make a second, for four seconds. On 2026-12-23 a slot's proof took under 0.3 s on one core (0.12 s on four) and 8 ms to check, and a megabyte took 1.1 s, 150 KB 0.25 s, over an
+open connection to a host 112 ms away. The rest is for longer ways, new connections and clocks that do not agree, none of which was measured: a network that knows its delay to be shorter can take shorter slots. Everything below is in proportion to that delay.
+
+| One block in | Slot; latest block | A block every | Final at 2^-40; 2^-80, two thirds honest | The same, three fifths honest | Epoch |
+|---|---|---|---|---|---|
+| **40 slots (what runs)** | 1 s; 4 s | 40 s | 9.1 h; 15.2 h | 29.7 h; 48.7 h | 11.9 days |
+| 40 slots | 0.4 s; 1.6 s | 16 s | 3.6 h; 6.1 h | 11.9 h; 19.5 h | 4.8 days |
+| 64 slots | 1 s; 4 s | 64 s | 14.0 h; 23.3 h | 44.1 h; 71.8 h | 8.7 days at least |
+| 4 slots, outside that theorem | 4 s; 4 s | 16 s | 2.6 h; 4.6 h | 7.8 h; 13.5 h | not covered by it |
+
+At one block in 40 slots the hours are Lean's (`MarginNumbers.final_two_thirds_delay4`: 32,652 and 54,664 slots; `final_three_fifths_delay4`: 106,959 and 175,333); the other two rows are from a script, in floating point. They are for the chain alone. A batch that the committee has locked, or L1 has settled, does not wait for them.
+
+What an epoch costs is a staker's way out: a stake that leaves is at risk until the next epoch's end, so up to two epochs, 24 days at a second a slot. Sub-windows of `2^13` slots would halve that. Two thirds honest would still be
+covered, with 60% of all stake awake, and three fifths no longer by the theorem.
+
+
 **Time on L1.** A batch names the tip its blocks end in. L1 takes a later slot than the vault's and none that its own clock has not come to, checks the counts of the last eleven sub-windows
 against the ones it had, and works out the least window density itself; the batch does not say it. A batch whose blocks lie in more sub-windows than are counted settles in parts. A block that lost
 its slot to another winner's convicts nobody: only a promise, which is made after the committee's lock, says that a batch will settle.

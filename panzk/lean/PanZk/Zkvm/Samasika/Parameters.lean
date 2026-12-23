@@ -25,7 +25,7 @@ how old a fork is before two chains are compared by density (`long_range_is_old`
 
 The premises are inequalities between numbers. The error terms of the paper's theorem are another matter: its chain growth fails with chance about
 `exp(-(ε β f)² s / 256)`, which says something only from some `10^10` slots on (`paper_growth_exponent_small`). What a window of this size is worth is counted
-directly from the draws, in `SlotOdds` and the files on it.
+directly from the draws in `MarginNumbers`: `floor_two_thirds_delay4` and `floor_three_fifths_delay4` for a window, `final_*_delay4` for the slots until a block is final.
 -/
 
 namespace PanZk.Zkvm.Samasika

@@ -1047,6 +1047,11 @@ fn members_sign_only_what_they_locked(n: &Net, events: &Events, t: &Treasury, c:
         statement_words: Some(c.v2.statement.clone()),
         zolean_cert_hex: Some(hex::encode(&c.v2.cert)),
     };
+    // The members take no slot that their sight of L1's clock has not come to. It is behind by less than one of L1's slots.
+    until("the slot after the tip's to begin", || {
+        let v = n.see();
+        (v.slot_at(v.slot - 1)? > pre.tip.slot).then_some(())
+    });
     let public = PublicPart { slot: pre.tip.slot + 1, deposits: vec![], items: vec![PublicItem { action, seed_hex: None }], prices: [1, 1, 1_000] };
 
     // Four members lock it in two votes.
