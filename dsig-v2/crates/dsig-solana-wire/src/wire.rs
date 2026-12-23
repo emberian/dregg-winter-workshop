@@ -33,7 +33,8 @@ pub const OP_CLOSE_STAGE: u8 = 8;
 /// consumer pins only the digest, which the same bytes uploaded again reproduce.
 pub const OP_CLOSE_VK: u8 = 12;
 /// Return the verified stage payload and scratch rent to its writer, retaining
-/// the receipt header for later consumption. Opcodes 21–28 are already assigned.
+/// the receipt header for later consumption. Opcodes 21 to 26, 28, 30 and 31 are the row pool's
+/// ([`crate::row_stage`], [`crate::row_vault`], [`crate::row_order`]).
 pub const OP_SHRINK_VERIFIED: u8 = 29;
 
 /// `OP_CLOSE_VK` data; accounts `[writer (signer, mut, rent recipient), vk_pda (mut)]`.

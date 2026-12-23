@@ -90,7 +90,7 @@ fn borrow64_word(x: u64, y: u64) -> u64 {
 }
 
 /// Build the `zkLean`-shaped word + 16-read 256-entry `ShoutRead` circuit (`word_vars = 8`)
-/// and generate witness + `pub_words` for arbitrary `(acc0, key0)` inputs (supporting `B >= 1`!).
+/// and generate witness + `pub_words` for arbitrary `(acc0, key0)` inputs (for `B >= 1`).
 fn build_zklean_word_shout_instance(acc0: u64, key0: u64) -> (Vec<u8>, Digest, Vec<u64>, Vec<(u16, u64)>) {
     const MIX_C: u64 = 0xA5A5_5A5A_1357_9BDF;
     let table: Vec<u64> = (0..256u64)
@@ -727,7 +727,7 @@ fn host_prover_and_nostd_verifier_roundtrip_single_and_batched() {
     let (vk1, d1, w1, p1) = build_zklean_word_shout_circuit();
     let (vk2, d2, w2, p2) = conservation_k4_honest();
 
-    // Build B = 4 distinct zkLean instances sharing ONE WprgVk!
+    // Build B = 4 distinct zkLean instances sharing one WprgVk.
     let mut b4_w = Vec::new();
     let mut b4_p = Vec::new();
     for inst in 0..4u64 {
@@ -940,7 +940,7 @@ fn litesvm_sbfv3_profile_substeps_and_benchmark1_zklean_b1() {
         vk_freeze_cu
     );
 
-    // First run a per-substep CU profile on stage A (then close for 100% rent refund) to inspect exact sub-step budgets!
+    // Each sub-step's CU on stage A, which is then closed.
     let (st_prof, _, _) = h.upload_stage_raw(
         vk_pda,
         [2u8; 32],
@@ -965,9 +965,9 @@ fn litesvm_sbfv3_profile_substeps_and_benchmark1_zklean_b1() {
     println!("  [Substep sum]: {} CU", costs.iter().sum::<u64>());
     let fin_prof = h.finalize_ephemeral_close(st_prof).unwrap();
     assert_receipt(&fin_prof, vk_digest, proved.statements_root, 1, TIER_EVERYDAY80, proved.proof_bytes.len());
-    println!("  OP_FINALIZE_EPHEMERAL_CLOSE (0 permanent accounts, 0 lamports): {} CU", fin_prof.compute_units_consumed);
+    println!("  OP_FINALIZE_EPHEMERAL_CLOSE: {} CU", fin_prof.compute_units_consumed);
 
-    // Now run packed verification schedule and verify 100% rent refund (0 permanent lamports locked)!
+    // The packed schedule on a second stage: everything but the fees comes back.
     let bal_before = h.svm.get_balance(&h.writer.pubkey()).unwrap();
     let (st_pack, stage_init_cu, stage_write_cus) = h.upload_stage_raw(
         vk_pda,
@@ -1016,7 +1016,7 @@ fn litesvm_sbfv3_profile_substeps_and_benchmark1_zklean_b1() {
     assert_eq!(
         bal_before - bal_after,
         total_txs * 5_000,
-        "0 permanent lamports locked — 100% of temporary staging rent must be refunded!"
+        "the whole of the stage's rent must be refunded"
     );
     let steps = profiled_schedule(&costs);
     let (packed_vk, key_txs) = h.fused_small_vk([5; 32], &vk_payload, vk_digest);
@@ -1154,7 +1154,6 @@ fn litesvm_sbfv3_benchmark3_batched_b4_zklean_shout_cpi() {
     let w_refs: Vec<&[u64]> = witnesses.iter().map(|v| v.as_slice()).collect();
     let p_refs: Vec<&[(u16, u64)]> = pub_words_owned.iter().map(|v| v.as_slice()).collect();
     let proved = prove_solana_slab_batch(&vk_payload, &w_refs, &p_refs, &[0x77; 32]);
-    let vk_view = VkView::parse(&vk_payload).unwrap();
 
     println!(
         "\n=== Benchmark 3: B=4 Batched zkLean Word + 16x256 ShoutRead in ONE Proof (m=12, Everyday80 >=81.360033b QROM@2^40 / >=112.945892b classical@2^64) ==="
@@ -1246,7 +1245,7 @@ fn litesvm_sbfv3_benchmark4_batched_b8_zklean_shout() {
 
 #[test]
 fn litesvm_sbfv3_adversarial_tamper_suite_batch_instance_and_all_phases() {
-    let (vk_payload, vk_digest, witness, pub_words) = build_zklean_word_shout_circuit();
+    let (vk_payload, _, witness, pub_words) = build_zklean_word_shout_circuit();
     let proved = prove_solana_slab(&vk_payload, &witness, &pub_words, &[0x55; 32]);
     let vk_view = VkView::parse(&vk_payload).unwrap();
     let rv = vk_view.wprg.row_vars();
@@ -1256,7 +1255,7 @@ fn litesvm_sbfv3_adversarial_tamper_suite_batch_instance_and_all_phases() {
     let (vk_pda, _, _) = h.upload_vk([31u8; 32], &vk_payload);
 
     // 1. Wrong statements_root rejected at OP_FREEZE_STAGE, premature cranks/finalizes rejected,
-    //    and OP_CLOSE_STAGE refunds 100% of temporary rent!
+    //    and OP_CLOSE_STAGE refunds the whole rent.
     let mut wrong_root = proved.statements_root;
     wrong_root[0] ^= 1;
     let bal0 = h.svm.get_balance(&h.writer.pubkey()).unwrap();
@@ -1268,10 +1267,10 @@ fn litesvm_sbfv3_adversarial_tamper_suite_batch_instance_and_all_phases() {
     assert!(h.svm.get_account(&st1).is_none());
     let bal1 = h.svm.get_balance(&h.writer.pubkey()).unwrap();
     let expected_fees = (1 + w1.len() + 3 + 1) as u64 * 5_000;
-    assert_eq!(bal0 - bal1, expected_fees, "100% of aborted stage rent must be refunded");
-    println!("  [tamper PASS] Premature crank/finalize + wrong statements_root rejected; 100% rent refunded");
+    assert_eq!(bal0 - bal1, expected_fees, "the aborted stage's rent must be refunded");
+    println!("  [tamper PASS] Premature crank/finalize + wrong statements_root rejected; rent refunded");
 
-    // 2. Tampered batch instance `b = 2` `pub_io` inside a real `B = 4` proof!
+    // 2. Tampered batch instance `b = 2` `pub_io` inside a real `B = 4` proof.
     let mut witnesses_b4 = Vec::new();
     let mut pubs_b4 = Vec::new();
     for inst in 0..4u64 {
@@ -1304,7 +1303,7 @@ fn litesvm_sbfv3_adversarial_tamper_suite_batch_instance_and_all_phases() {
     custom(h.freeze_stage(vk_pda, st_b2a).unwrap_err(), ERR_PUBLIC_IO_MISMATCH);
     h.close_stage(st_b2a).unwrap();
 
-    // 2b. Even if attacker recomputes statements_root to match forged b=2 pub_io -> rejected cryptographically!
+    // 2b. The same with statements_root recomputed to match: the freeze takes it, a crank refuses it.
     let (log_b, bad_pub_blocks) = parse_batched_pub_io(&bad_b4).unwrap();
     let forged_root = compute_statements_root(&HostKeccak256, log_b, bad_pub_blocks, vk_view.wprg.num_words).unwrap();
     assert_ne!(forged_root, proved_b4.statements_root);
@@ -1366,7 +1365,7 @@ fn litesvm_sbfv3_adversarial_tamper_suite_batch_instance_and_all_phases() {
                 }
             }
         }
-        let err = caught.unwrap_or_else(|| panic!("case '{name}' MUST be rejected on-chain!"));
+        let err = caught.unwrap_or_else(|| panic!("case '{name}' must be rejected on chain"));
         custom(err, expect_err);
         h.close_stage(st).unwrap();
         assert!(h.svm.get_account(&st).is_none());
@@ -2024,7 +2023,7 @@ fn litesvm_sbfv3_standard128_roundtrip_and_downgrade_rejection() {
         Ok(SolanaSecurityTier::Standard128)
     );
     // 3. Downgrade rejection on-chain: submitting an Everyday80 proof into a Standard128 Stage PDA
-    //    MUST fail closed at OP_FREEZE_STAGE with ERR_TIER_DOWNGRADE!
+    //    fails at OP_FREEZE_STAGE with ERR_TIER_DOWNGRADE.
     let e80 = prove_solana_slab_with_tier(
         &vk_payload,
         &witness,
@@ -2074,7 +2073,7 @@ fn litesvm_sbfv3_standard128_roundtrip_and_downgrade_rejection() {
 
 /// Single-source Lean 4 **universally quantified (`∀ x : UInt64`)** symbolic 64-bit wire-partition
 /// `WPRG` v1 circuit (`PanZk.ZkLean.U64RoundtripFutamura.u64ForallSymbolicWordCircuit`, 87 words,
-/// 84 `WordAnd` rows, 0 `IntMul` rows; ZERO concrete `x_0` inputs — proves `∀ x : UInt64` across
+/// 84 `WordAnd` rows, 0 `IntMul` rows; no word is a concrete `x`: it states `∀ x : UInt64` across
 /// all `2^64` inputs via Lean 4 `u64ForallSymbolic_implies_u64_roundtrip`).
 const U64_ROUNDTRIP_FORALL_WPROG: &[u8] =
     include_bytes!("../../../../panzk/benchmarks/zklean_reproducible/u64_roundtrip_forall_symbolic.wprog");
@@ -2174,7 +2173,6 @@ fn litesvm_sbfv3_u64_roundtrip_forall_symbolic_standard128() {
 
     // Solve causal witness for the universally quantified `∀ x : UInt64` symbolic 8-lane partition
     // (`en = !0`, `arg0 = loMasks = 0x00FF_00FF_00FF_00FF`, `arg1 = hiMasks = 0x00FF_00FF_00FF_00FF`, `fuel_in = 10`).
-    // ZERO concrete `x_0` input! Soundness holds over ALL 2^64 values of `x : UInt64`!
     const CANON_MASK_WORD: u64 = 0x00FF_00FF_00FF_00FF;
     let honest_inputs = [u64::MAX, CANON_MASK_WORD, CANON_MASK_WORD, 10u64];
     let witness = solve_semreg_wprg_trace(&wprg, &honest_inputs).expect("causal witness solves");
@@ -2322,7 +2320,7 @@ fn litesvm_sbfv3_4kb_v1_staging_vs_legacy_920b_and_oversize_rejection() {
     let mut h = SvmHarness::new();
     let (vk_pda, _, _) = h.upload_vk([0xC1; 32], &vk_payload);
 
-    // 1. Upload with 3,800 B Solana SIMD-0385 v1 chunks (`4.13x` fewer upload txs!).
+    // 1. Upload with 3,800 B Solana SIMD-0385 v1 chunks.
     let v1_chunks = pf.proof_bytes.len().div_ceil(MAX_CHUNK_V1);
     let legacy_chunks = pf.proof_bytes.len().div_ceil(MAX_CHUNK_LEGACY);
     assert!(legacy_chunks >= v1_chunks * 4);
@@ -2343,7 +2341,7 @@ fn litesvm_sbfv3_4kb_v1_staging_vs_legacy_920b_and_oversize_rejection() {
     let fin_v1 = h.finalize_ephemeral_close(stage_v1).unwrap();
     assert_receipt(&fin_v1, vk_digest, pf.statements_root, 1, TIER_EVERYDAY80, pf.proof_bytes.len());
 
-    // 2. Legacy 920 B chunk staging STILL works identically within 1,232 B MTU!
+    // 2. Legacy 920 B chunks, which fit a 1,232 B packet.
     let salt_leg = [0xC3; 32];
     let stage_leg = Address::find_program_address(&[STAGE_SEED, h.writer.pubkey().as_ref(), &salt_leg], &PROGRAM).0;
     let mut init = vec![OP_INIT_STAGE];
@@ -2375,7 +2373,7 @@ fn litesvm_sbfv3_4kb_v1_staging_vs_legacy_920b_and_oversize_rejection() {
     h.freeze_stage(vk_pda, stage_leg).unwrap();
     h.close_stage(stage_leg).unwrap();
 
-    // 3. Oversized chunk (`MAX_CHUNK_V1 + 1 = 3,801 B`) MUST fail closed with InvalidInstructionData!
+    // 3. Oversized chunk (`MAX_CHUNK_V1 + 1 = 3,801 B`) fails with InvalidInstructionData.
     let salt_bad = [0xC4; 32];
     let stage_bad = Address::find_program_address(&[STAGE_SEED, h.writer.pubkey().as_ref(), &salt_bad], &PROGRAM).0;
     let mut init_b = vec![OP_INIT_STAGE];

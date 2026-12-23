@@ -1,5 +1,4 @@
-//! Native Solana `sol_keccak256` syscall oracle with bit-for-bit identical pure-Rust Keccak-256
-//! (`0x01` Keccak padding, `r = 136`, `c = 64`) fallback on host targets.
+//! Keccak-256 (`0x01` padding) behind one trait: the `sol_keccak256` syscall on Solana, `dsig_field`'s on a host.
 
 /// 32-byte Keccak-256 digest (`Everyday80`).
 pub type Digest = [u8; 32];
@@ -15,7 +14,7 @@ pub const DIGEST48_BYTES: usize = 48;
 /// Hash oracle interface shared identically between on-chain SBF (`SolKeccak256`) and host
 /// (`HostKeccak256`).
 pub trait Keccak256Oracle {
-    /// Hash one contiguous byte slice (optimal `k = 1` syscall cost on Solana SBF).
+    /// Hash one contiguous byte slice (one syscall slice on Solana).
     fn keccak256(&self, data: &[u8]) -> Digest;
 
     /// Hash multiple byte slices in order without requiring heap concatenation.
@@ -157,186 +156,19 @@ impl Keccak256Oracle for SolKeccak256 {
     }
 }
 
-/// Pure-Rust Keccak-256 (`0x01` padding) matching Solana `sol_keccak256` bit-for-bit.
+/// Keccak-256 of `dsig_field`, the same function as Solana's `sol_keccak256`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HostKeccak256;
-
-const RC: [u64; 24] = [
-    0x0000_0000_0000_0001,
-    0x0000_0000_0000_8082,
-    0x8000_0000_0000_808a,
-    0x8000_0000_8000_8000,
-    0x0000_0000_0000_808b,
-    0x0000_0000_8000_0001,
-    0x8000_0000_8000_8081,
-    0x8000_0000_0000_8009,
-    0x0000_0000_0000_008a,
-    0x0000_0000_0000_0088,
-    0x0000_0000_8000_8009,
-    0x0000_0000_8000_000a,
-    0x0000_0000_8000_808b,
-    0x8000_0000_0000_008b,
-    0x8000_0000_0000_8089,
-    0x8000_0000_0000_8003,
-    0x8000_0000_0000_8002,
-    0x8000_0000_0000_0080,
-    0x0000_0000_0000_800a,
-    0x8000_0000_8000_000a,
-    0x8000_0000_8000_8081,
-    0x8000_0000_0000_8080,
-    0x0000_0000_8000_0001,
-    0x8000_0000_8000_8008,
-];
-
-#[inline(always)]
-const fn keccak_round(a: &mut [u64; 25], rc: u64) {
-    let c0 = a[0] ^ a[5] ^ a[10] ^ a[15] ^ a[20];
-    let c1 = a[1] ^ a[6] ^ a[11] ^ a[16] ^ a[21];
-    let c2 = a[2] ^ a[7] ^ a[12] ^ a[17] ^ a[22];
-    let c3 = a[3] ^ a[8] ^ a[13] ^ a[18] ^ a[23];
-    let c4 = a[4] ^ a[9] ^ a[14] ^ a[19] ^ a[24];
-
-    let d0 = c4 ^ c1.rotate_left(1);
-    let d1 = c0 ^ c2.rotate_left(1);
-    let d2 = c1 ^ c3.rotate_left(1);
-    let d3 = c2 ^ c4.rotate_left(1);
-    let d4 = c3 ^ c0.rotate_left(1);
-
-    let b00 = a[0] ^ d0;
-    let b01 = (a[6] ^ d1).rotate_left(44);
-    let b02 = (a[12] ^ d2).rotate_left(43);
-    let b03 = (a[18] ^ d3).rotate_left(21);
-    let b04 = (a[24] ^ d4).rotate_left(14);
-    let b05 = (a[3] ^ d3).rotate_left(28);
-    let b06 = (a[9] ^ d4).rotate_left(20);
-    let b07 = (a[10] ^ d0).rotate_left(3);
-    let b08 = (a[16] ^ d1).rotate_left(45);
-    let b09 = (a[22] ^ d2).rotate_left(61);
-    let b10 = (a[1] ^ d1).rotate_left(1);
-    let b11 = (a[7] ^ d2).rotate_left(6);
-    let b12 = (a[13] ^ d3).rotate_left(25);
-    let b13 = (a[19] ^ d4).rotate_left(8);
-    let b14 = (a[20] ^ d0).rotate_left(18);
-    let b15 = (a[4] ^ d4).rotate_left(27);
-    let b16 = (a[5] ^ d0).rotate_left(36);
-    let b17 = (a[11] ^ d1).rotate_left(10);
-    let b18 = (a[17] ^ d2).rotate_left(15);
-    let b19 = (a[23] ^ d3).rotate_left(56);
-    let b20 = (a[2] ^ d2).rotate_left(62);
-    let b21 = (a[8] ^ d3).rotate_left(55);
-    let b22 = (a[14] ^ d4).rotate_left(39);
-    let b23 = (a[15] ^ d0).rotate_left(41);
-    let b24 = (a[21] ^ d1).rotate_left(2);
-
-    a[0] = b00 ^ ((!b01) & b02) ^ rc;
-    a[1] = b01 ^ ((!b02) & b03);
-    a[2] = b02 ^ ((!b03) & b04);
-    a[3] = b03 ^ ((!b04) & b00);
-    a[4] = b04 ^ ((!b00) & b01);
-
-    a[5] = b05 ^ ((!b06) & b07);
-    a[6] = b06 ^ ((!b07) & b08);
-    a[7] = b07 ^ ((!b08) & b09);
-    a[8] = b08 ^ ((!b09) & b05);
-    a[9] = b09 ^ ((!b05) & b06);
-
-    a[10] = b10 ^ ((!b11) & b12);
-    a[11] = b11 ^ ((!b12) & b13);
-    a[12] = b12 ^ ((!b13) & b14);
-    a[13] = b13 ^ ((!b14) & b10);
-    a[14] = b14 ^ ((!b10) & b11);
-
-    a[15] = b15 ^ ((!b16) & b17);
-    a[16] = b16 ^ ((!b17) & b18);
-    a[17] = b17 ^ ((!b18) & b19);
-    a[18] = b18 ^ ((!b19) & b15);
-    a[19] = b19 ^ ((!b15) & b16);
-
-    a[20] = b20 ^ ((!b21) & b22);
-    a[21] = b21 ^ ((!b22) & b23);
-    a[22] = b22 ^ ((!b23) & b24);
-    a[23] = b23 ^ ((!b24) & b20);
-    a[24] = b24 ^ ((!b20) & b21);
-}
-
-#[inline]
-pub(crate) fn keccak_f1600(st: &mut [u64; 25]) {
-    for &rc in &RC {
-        keccak_round(st, rc);
-    }
-}
-
-/// Streaming pure-Rust Keccak-256 (`rate = 136`, `0x01` pad).
-struct Keccak256State {
-    st: [u64; 25],
-    buf: [u8; 136],
-    pos: usize,
-}
-
-impl Keccak256State {
-    const fn new() -> Self {
-        Self {
-            st: [0u64; 25],
-            buf: [0u8; 136],
-            pos: 0,
-        }
-    }
-
-    fn absorb_block(&mut self) {
-        for i in 0..17 {
-            let off = 8 * i;
-            let w = u64::from_le_bytes([
-                self.buf[off],
-                self.buf[off + 1],
-                self.buf[off + 2],
-                self.buf[off + 3],
-                self.buf[off + 4],
-                self.buf[off + 5],
-                self.buf[off + 6],
-                self.buf[off + 7],
-            ]);
-            self.st[i] ^= w;
-        }
-        keccak_f1600(&mut self.st);
-    }
-
-    fn update(&mut self, mut data: &[u8]) {
-        while !data.is_empty() {
-            let take = (136 - self.pos).min(data.len());
-            self.buf[self.pos..self.pos + take].copy_from_slice(&data[..take]);
-            self.pos += take;
-            data = &data[take..];
-            if self.pos == 136 {
-                self.absorb_block();
-                self.pos = 0;
-            }
-        }
-    }
-
-    fn finalize(mut self) -> Digest {
-        self.buf[self.pos..136].fill(0);
-        self.buf[self.pos] ^= 0x01;
-        self.buf[135] ^= 0x80;
-        self.absorb_block();
-        let mut out = [0u8; 32];
-        for i in 0..4 {
-            out[8 * i..8 * i + 8].copy_from_slice(&self.st[i].to_le_bytes());
-        }
-        out
-    }
-}
 
 impl Keccak256Oracle for HostKeccak256 {
     #[inline]
     fn keccak256(&self, data: &[u8]) -> Digest {
-        let mut st = Keccak256State::new();
-        st.update(data);
-        st.finalize()
+        dsig_field::keccak::keccak256(data)
     }
 
     #[inline]
     fn keccak256_slices(&self, slices: &[&[u8]]) -> Digest {
-        let mut st = Keccak256State::new();
+        let mut st = dsig_field::keccak::Keccak256::new();
         for s in slices {
             st.update(s);
         }
@@ -385,20 +217,13 @@ mod tests {
     }
 
     #[test]
-    fn keccak256_cross_checks_dsig_field_at_rate_boundaries() {
+    fn slices_hash_as_their_concatenation() {
         let mut input = [0u8; 273];
         for (i, byte) in input.iter_mut().enumerate() {
             *byte = (31 * i + 7) as u8;
         }
-        for len in [0, 1, 135, 136, 137, 271, 273] {
-            assert_eq!(
-                host_keccak256(&input[..len]),
-                dsig_field::keccak::keccak256(&input[..len]),
-                "length {len}",
-            );
-        }
         let split = HostKeccak256.keccak256_slices(&[&input[..1], &input[1..137], &input[137..]]);
-        assert_eq!(split, dsig_field::keccak::keccak256(&input));
+        assert_eq!(split, host_keccak256(&input));
 
         // 48-byte S128 double-Keccak-256 matches slice splitting and is domain-separated from keccak256.
         let d48 = host_keccak384(&input);
@@ -407,25 +232,24 @@ mod tests {
         assert_eq!(d48, d48_split);
         assert_ne!(&d48[..32], &host_keccak256(&input)[..]);
     }
-}
 
-#[cfg(test)]
-#[test]
-fn sbf_vk_digest_binds_both_halves_and_length() {
-    extern crate std;
-    let h = HostKeccak256;
-    let mut p = std::vec![0u8; SBF_VK_SINGLE_HASH_LIMIT + 1];
-    let small = &p[..SBF_VK_SINGLE_HASH_LIMIT];
-    assert_eq!(sbf_vk_digest(&h, small), h.keccak256(small));
-    let left = sbf_vk_leaf(&h, &p, false);
-    let right = sbf_vk_leaf(&h, &p, true);
-    let root = sbf_vk_digest(&h, &p);
-    assert_eq!(root, sbf_vk_root(&h, p.len(), &left, &right));
-    assert_ne!(root, sbf_vk_root(&h, p.len(), &right, &left));
-    assert_ne!(root, sbf_vk_root(&h, p.len() - 1, &left, &right));
-    p[0] = 1;
-    assert_ne!(root, sbf_vk_digest(&h, &p));
-    p[0] = 0;
-    *p.last_mut().unwrap() = 1;
-    assert_ne!(root, sbf_vk_digest(&h, &p));
+    #[test]
+    fn sbf_vk_digest_binds_both_halves_and_length() {
+        extern crate std;
+        let h = HostKeccak256;
+        let mut p = std::vec![0u8; SBF_VK_SINGLE_HASH_LIMIT + 1];
+        let small = &p[..SBF_VK_SINGLE_HASH_LIMIT];
+        assert_eq!(sbf_vk_digest(&h, small), h.keccak256(small));
+        let left = sbf_vk_leaf(&h, &p, false);
+        let right = sbf_vk_leaf(&h, &p, true);
+        let root = sbf_vk_digest(&h, &p);
+        assert_eq!(root, sbf_vk_root(&h, p.len(), &left, &right));
+        assert_ne!(root, sbf_vk_root(&h, p.len(), &right, &left));
+        assert_ne!(root, sbf_vk_root(&h, p.len() - 1, &left, &right));
+        p[0] = 1;
+        assert_ne!(root, sbf_vk_digest(&h, &p));
+        p[0] = 0;
+        *p.last_mut().unwrap() = 1;
+        assert_ne!(root, sbf_vk_digest(&h, &p));
+    }
 }

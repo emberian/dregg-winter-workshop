@@ -1,14 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! On-Chain Solana `SBPFv3` (`dsig_solana_sbf.so` in `LiteSVM`) Verification & CU Benchmark for
-//! Single-Source Lean `sbpf_lifted_token_settlement.wprog` (`PanZk.Zkvm.SbpfZkExec`).
-//!
-//! Measures exact on-chain `SBPFv3` compute units (`CU`), transaction packet counts, proof wire
-//! sizes, and 100% stage-rent refund across:
-//! - `SolanaSecurityTier::Everyday80` (`GF(2^192)` Wiedemann tower, `B = 1` & `B = 4` batched),
-//! - `SolanaSecurityTier::Standard128` (`GF(2^320)` Wiedemann tower, 48B double-Keccak, `B = 1`),
-//! - `SolanaSecurityTier::EvmJohnson128` (`Common128`'s round-by-round `2^-128` at rate `1/16`) and the
-//!   settlement tiers `SettleCommon128` (`B = 1` & `B = 4`) and `SettleEveryday80` (rate `1/64`),
-//! plus on-chain `SBPFv3` refusal of a 1-bit mutated proof byte.
+//! What `dsig_solana_sbf.so` costs in LiteSVM to verify the Lean circuit `sbpf_lifted_token_settlement.wprog`
+//! (`PanZk.Zkvm.SbpfZkExec`): compute units, cranks and proof bytes at `Everyday80` and `SettleCommon128` (one
+//! statement and four), `Standard128`, `EvmJohnson128` and `SettleEveryday80`. The stage's rent comes back, and a proof
+//! with one bit changed is refused.
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -408,7 +402,7 @@ fn litesvm_sbfv3_sbpf_lifted_settlement_cu_benchmark() {
         h.send(vec![h.signer(), rw(st_prof)], vec![OP_FINALIZE_EPHEMERAL_CLOSE], 200_000)
             .unwrap();
 
-        // Pass 2: Packed < 1.35M CU/tx schedule + OP_FINALIZE_EPHEMERAL_CLOSE (100% rent refund!):
+        // Pass 2: Packed < 1.35M CU/tx schedule + OP_FINALIZE_EPHEMERAL_CLOSE:
         let bal_before = h.svm.get_balance(&h.writer.pubkey()).unwrap();
         let (st_pack, up_txs2, _up_cu2, freeze_cu2) = h.upload_and_freeze_stage(
             vk_pda,
@@ -436,10 +430,10 @@ fn litesvm_sbfv3_sbpf_lifted_settlement_cu_benchmark() {
             .send(vec![h.signer(), rw(st_pack)], vec![OP_FINALIZE_EPHEMERAL_CLOSE], 200_000)
             .unwrap();
         assert_eq!(&fin_meta.return_data.data[0..8], b"PQVERF02");
-        assert!(h.svm.get_account(&st_pack).is_none(), "100% ephemeral stage rent refunded");
+        assert!(h.svm.get_account(&st_pack).is_none(), "the stage must be closed");
         let total_txs_sent = (up_txs2 + 1 + packed_plan.len() + 1) as u64;
         let bal_after = h.svm.get_balance(&h.writer.pubkey()).unwrap();
-        assert_eq!(bal_before - bal_after, total_txs_sent * 5_000, "zero locked rent lamports!");
+        assert_eq!(bal_before - bal_after, total_txs_sent * 5_000, "the stage's whole rent must be refunded");
 
         let total_verify_and_fin = freeze_cu2 + packed_crank_cu + fin_meta.compute_units_consumed;
         println!(
@@ -476,7 +470,7 @@ fn litesvm_sbfv3_sbpf_lifted_settlement_cu_benchmark() {
                     break;
                 }
             }
-            assert!(rejected, "on-chain SBPFv3 verifier MUST reject 1-bit tampered proof!");
+            assert!(rejected, "the program must refuse a proof with one bit changed");
         }
     }
 }

@@ -759,7 +759,7 @@ mod host {
         }
     }
 
-    /// GLM S-3: a block whose single template row is over the crank's per-step work budget would
+    /// A block whose single template row is over the crank's per-step work budget would
     /// freeze and then never crank under 1.4M CU. The freeze refuses it; normal blocks still freeze
     /// and every row of them fits one sub-step.
     #[test]

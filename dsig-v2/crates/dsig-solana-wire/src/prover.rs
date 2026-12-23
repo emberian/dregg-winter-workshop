@@ -1,15 +1,10 @@
-//! Host & Browser-WASM `SolanaKeccakSlab` prover (`std` feature): builds single-instance
-//! (`B = 1`) and algebraically batched (`B = 2^{log_b}`, `1 <= B <= 8`) Lean `WPRG` + `ShoutRead`
-//! + `PublicIO` proofs over both:
-//! * [`SolanaSecurityTier::Everyday80`] (`Ext3 = GF(2^192)`, `32 B` Keccak-256 Merkle digests,
-//!   rate `1/16`, `98` or `109` queries, `16` PoW bits), and
-//! * [`SolanaSecurityTier::Standard128`] (`Ext5 = GF(2^320)`, `48 B` double-Keccak-256 Merkle
-//!   digests, rate `1/8`, `223` or `255` queries, `20` PoW bits).
+//! The host and browser (wasm) prover of `SolanaKeccakSlab` (`std` feature): one statement or a batch of
+//! `2^log_b <= 8` statements of a Lean `WPRG` circuit (with its `ShoutRead` reads) or an `SLBC` circuit, at every
+//! [`SolanaSecurityTier`] (their rates, queries and grinding: [`crate::pcs`]).
 //!
-//! Uses row-local 6-bit-round outer zerocheck, op-bucketed 6-bit-round inner sumcheck, fused
-//! step-0 BaseFold folding, and streaming `O(log N)`-RAM Stage-0 Merkle commitment/opening so
-//! even depth-12 `DRGPOOL5` (`11,982` words, `word_vars = 14`, `m = 16`) proves in `< 35 MiB`
-//! peak heap on both native hosts and `wasm32-unknown-unknown`.
+//! The outer zerocheck binds the six bit rounds row by row and the inner sumcheck groups words by shift, so
+//! neither holds a table over single bits. Stage 0 keeps the upper Merkle tree and recomputes the subtrees it
+//! opens; where the mask's codeword is over the caller's limit it is encoded a block at a time.
 
 extern crate std;
 
@@ -23,7 +18,7 @@ use crate::field::{
     mle_u64_with_eq_f, xor_transform_f,
 };
 use crate::keccak::{
-    DIGEST32_BYTES, DIGEST48_BYTES, Digest, HostKeccak256, host_keccak256, keccak_f1600,
+    DIGEST32_BYTES, DIGEST48_BYTES, Digest, HostKeccak256, host_keccak256,
 };
 use crate::pcs::{
     BaseFoldParams, MAX_QUERIES_S128, STAGE0_SALT_BYTES, STAGE0_SALT_BYTES_S128,
@@ -173,7 +168,7 @@ impl ProverTier for ProverE80 {
     const DIGEST_BYTES: usize = DIGEST32_BYTES;
     const SALT_BYTES: usize = STAGE0_SALT_BYTES;
 
-    /// Every `Ext3` / `32 B` tier: `Everyday80`, `EvmUnique80`, `EvmJohnson128`.
+    /// Every tier of the `Ext3` layout: all but `Standard128`.
     #[inline]
     fn params(tier: SolanaSecurityTier, wv_total: usize) -> Option<BaseFoldParams> {
         if tier.is_ext3_layout() { BaseFoldParams::for_tier(tier, wv_total) } else { None }
@@ -406,9 +401,8 @@ fn next_salt_from_xof(rng: &mut XofRng, out: &mut [u8]) {
     }
 }
 
-/// Stage-0 subtree cache height (`2^4 = 16` leaves per subtree -> `<= 1.0 MiB` upper tree at
-/// `Everyday80` / `<= 1.5 MiB` at `Standard128` for `m = 16`, cutting Stage-0 opening hashing by
-/// `~55x–86x` while eliminating 2x redundant LCH coset encoding!).
+/// Height of the Stage-0 subtrees that are recomputed when a leaf in them is opened (`2^4 = 16` leaves);
+/// the tree above them is kept.
 const STAGE0_SUBTREE_H: usize = 4;
 
 #[inline]
@@ -486,8 +480,7 @@ fn hash_stage0_block_subtrees<P: ProverTier>(
 /// `STAGE0_SUBTREE_H` (`<= 1.5 MiB`).
 ///
 /// When `keep_code_w == false` (`Standard128` at `m = 16`, where `code_w` would be `20 MiB`),
-/// streams `2.5 MiB` `blk_w` slices instead of allocating `code_w` so total peak heap stays
-/// strictly `< 35 MiB` (well below the `45 MiB` browser WASM budget!).
+/// encodes it in `2.5 MiB` blocks and keeps none of them.
 fn build_stage0_cache<P: ProverTier>(
     p_m_coeffs: &[GF2_64],
     omega_coeffs: &[P::F],
@@ -570,7 +563,7 @@ fn build_stage0_cache<P: ProverTier>(
         Some(code_w)
     } else {
         // Stream `blk_w` (`2.5 MiB` per worker, capped at 4 workers -> `<= 10 MiB` transient) so
-        // `S128 m=16` never materializes the `20 MiB` `code_w` buffer!
+        // `S128 m=16` never holds the `20 MiB` `code_w`.
         #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-threads"))]
         {
             let workers = n_blocks.min(4);
@@ -678,8 +671,8 @@ fn build_stage0_cache<P: ProverTier>(
 }
 
 /// Emit opened Stage-0 leaf fibers and exact Octopus-deduplicated Merkle siblings using the cached
-/// `(code_m, code_w)` codewords and [`Stage0UpperTree`], re-hashing ONLY the `<= q` touched
-/// `16`-leaf subtrees instead of all `262,144` leaves (`~55x–86x` fewer opening hashes!).
+/// `(code_m, code_w)` codewords and [`Stage0UpperTree`], re-hashing only the `16`-leaf
+/// subtrees that hold an opened leaf.
 #[allow(clippy::too_many_arguments)]
 fn emit_stage0_openings_and_octopus_cached<P: ProverTier>(
     code_m: &[GF2_64],
@@ -724,8 +717,7 @@ fn emit_stage0_openings_and_octopus_cached<P: ProverTier>(
     let mut saved_lo: Vec<Vec<DigBuf>> =
         (0..subtree_h).map(|l| Vec::with_capacity(needed[l].len())).collect();
 
-    // When `code_w` was folded in-place to cap `S128 m=16` peak heap `< 45 MiB`, lazily re-encode
-    // only the touched `2^m` blocks of `omega_coeffs` into a single `2.5 MiB` scratch buffer.
+    // Where `code_w` was not kept, re-encode only the touched `2^m` blocks of `omega_coeffs` into a single `2.5 MiB` scratch buffer.
     let block_m = omega_coeffs.map_or(0, |c| c.len());
     let leaves_per_block = block_m >> 1;
     let mut blk_w = if code_w.is_none() { vec![P::F::ZERO; block_m] } else { Vec::new() };
@@ -980,7 +972,7 @@ fn pow_template_ok(base: &[u64; 25], k: usize, dom_u32: u64, nonce: u64, pow_bit
     let mut st = *base;
     st[k] = dom_u32 | (nonce << 32);
     st[k + 1] = (nonce >> 32) | (0x01u64 << 32);
-    keccak_f1600(&mut st);
+    dsig_field::keccak::keccak_f(&mut st);
     st[0].trailing_zeros() >= pow_bits
 }
 
@@ -988,8 +980,7 @@ fn pow_template_ok(base: &[u64; 25], k: usize, dom_u32: u64, nonce: u64, pow_bit
 ///
 /// For `pow_bits <= 18` (`<= 2^18` hashes, `< 0.5 ms` native), runs directly on the caller thread
 /// without OS thread-spawn overhead. For heavier `pow_bits > 18` (`Standard128`), searches across
-/// worker threads and returns the strictly minimal winning nonce so proofs are 100% deterministic
-/// given `(witness, entropy)`.
+/// worker threads and returns the least winning nonce, so a proof is a function of `(witness, entropy)`.
 #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-threads"))]
 fn grind_pow_generic(state: &[u8], domain: &[u8; 4], pow_bits: u32) -> u64 {
     if pow_bits == 0 {
@@ -1573,7 +1564,7 @@ fn send_outer_round<P: ProverTier>(
 }
 
 /// Row-local 6-bit-round outer zerocheck (`s = 0..6`) followed by the remaining `rv_total + 1`
-/// rounds over the compact `2^{rv_total + 1}` folded table (`53x` less RAM than the `2^{6+rv+1}` table!).
+/// rounds over the compact `2^{rv_total + 1}` folded table.
 /// Every round carries the outer mask ([`OuterMaskRun`]); the last value returned is the mask's
 /// evaluation at the outer point.
 #[allow(clippy::too_many_arguments)]
@@ -1820,7 +1811,7 @@ fn run_outer_zerocheck<P: ProverTier>(
         eq_j = fold_ext_vec(&eq_j, r_s);
     }
 
-    // Materialize the compact `2^{rv_total + 1}` folded tables after all 6 bit rounds!
+    // Materialize the compact `2^{rv_total + 1}` folded tables after all 6 bit rounds.
     let mut eq_r_j = [P::F::ZERO; 64];
     fill_eq_table_f(&r_outer[0..6], &mut eq_r_j);
     let ej_dot = eq_j[0];
@@ -1875,7 +1866,7 @@ fn run_outer_zerocheck<P: ProverTier>(
 }
 
 /// Op-bucketed 6-bit-round inner sumcheck (`s = 0..6`), then materialized `2^{wv_total + 1}`
-/// word+b sumcheck (`40x` less RAM and `20x` faster than materializing `2^{6 + wv_total + 1}`!).
+/// word+b sumcheck.
 #[allow(clippy::too_many_arguments)]
 fn run_masked_inner_sumcheck_low_ram<P: ProverTier>(
     t: &mut P::T,
@@ -1926,7 +1917,7 @@ fn run_masked_inner_sumcheck_low_ram<P: ProverTier>(
     // Discover occurring shift ops (`<= 512`, typically `<= 30` in Keccak/WPRG circuits).
     let mut op_slot_map = [u16::MAX; 512];
     let mut ops_list: Vec<LeanShiftOp> = Vec::new();
-    // Always reserve slot 0 for `LeanShiftOp::Id` so we accumulate Id words into one dense vector!
+    // Always reserve slot 0 for `LeanShiftOp::Id` so we accumulate Id words into one dense vector.
     let id_bucket = LeanShiftOp::Id.bucket().unwrap();
     let id_slot = (id_bucket.0 as usize) * 64 + id_bucket.1 as usize;
     op_slot_map[id_slot] = 0;
@@ -1988,7 +1979,7 @@ fn run_masked_inner_sumcheck_low_ram<P: ProverTier>(
         }
     }
 
-    // Blinding half (`b = 1`): shares `F = eq_r_j` (`op = Id`), so fold directly into `g_ops[0]`!
+    // Blinding half (`b = 1`): shares `F = eq_r_j` (`op = Id`), so fold directly into `g_ops[0]`.
     let mut eq_r_rows_lo = vec![P::F::ZERO; 1usize << mv];
     fill_eq_table_f(&r_rows[..mv], &mut eq_r_rows_lo);
     let scale_blind = r_rb * pad_tail;
@@ -2307,9 +2298,8 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
         let omega: Vec<P::F> = (0..(1usize << m)).map(|_| P::next_elem(&mut rng)).collect();
         let salts_seed = rng.next_seed32();
 
-        // Compute Stage-0 coset codewords and upper Merkle tree ONCE (avoiding 3x LCH butterfly
-        // encoding and 2x full Stage-0 Merkle hashing!). When `code_w > 16 MiB` (`S128` at `m=16`),
-        // stream `blk_w` (`2.5 MiB`) instead of holding `20 MiB` `code_w` so peak heap stays `< 35 MiB`.
+        // The Stage-0 codewords and the upper Merkle tree, once for the commitment and the openings.
+        // `code_w` is kept only up to `code_w_limit` bytes.
         let keep_code_w = (1usize << d0) * P::F::BYTES <= code_w_limit;
         let mut p_m_coeffs = p_m.clone();
         mobius_gf64(&mut p_m_coeffs);
@@ -2806,8 +2796,8 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
                     }
                     folded
                 } else {
-                    // Stream `omega_coeffs` per block (`<= 4` workers × `2.5 MiB` transient) while
-                    // reading cached `code_m` so `S128 m=16` peak heap stays strictly `< 45 MiB`!
+                    // Stream `omega_coeffs` per block (`<= 4` workers × `2.5 MiB` transient) beside
+                    // the cached `code_m`.
                     let oc = omega_coeffs_opt.as_deref().unwrap();
                     let block_m = 1usize << m;
                     let n_blocks = 1usize << (d0 - m);
@@ -4232,7 +4222,7 @@ mod hvzk_tests {
 
     /// Standard128 (`Ext5`, `48 B` digests, `223` or `255` queries, `20` PoW bits): round-trip positive,
     /// batching (`B = 2`), SLBC round-trip, downgrade rejection (`E80 -> S128`), header-flip tamper
-    /// rejection, and HVZK witness-hiding tape independence!
+    /// rejection, and HVZK witness-hiding tape independence.
     #[test]
     fn standard128_roundtrip_downgrade_rejection_and_hvzk_hiding() {
         let (vk_payload, vk_digest) = encode_vk_payload(&secret_word_circuit(), &[], &[]);
@@ -4289,7 +4279,7 @@ mod hvzk_tests {
         assert_ne!(&s128_1.proof_bytes[12..60], &s128_2.proof_bytes[12..60]);
         verify_solana_slab_host(&vk_payload, &s128_2).unwrap();
 
-        // 3. Downgrade rejection: Everyday80 proof MUST be refused when Standard128 is required!
+        // 3. Downgrade rejection: Everyday80 proof is refused where Standard128 is required.
         let e80 = prove_solana_slab_with_tier(
             &vk_payload,
             &w_s1,
@@ -4311,7 +4301,7 @@ mod hvzk_tests {
         spoofed.proof_bytes[5] = TIER_STANDARD128;
         assert!(host_verify(&vk_payload, &spoofed).is_err());
 
-        // 5. Receipt minimum-tier gate refuses E80 -> S128 downgrade!
+        // 5. Receipt minimum-tier gate refuses an E80 -> S128 downgrade.
         let make_receipt = |tier: u8, proof_len: u32| -> [u8; RECEIPT_BYTES] {
             let mut r = [0u8; RECEIPT_BYTES];
             r[0..8].copy_from_slice(RECEIPT_MAGIC);
@@ -4337,7 +4327,7 @@ mod hvzk_tests {
             Ok(SolanaSecurityTier::Standard128)
         );
 
-        // 6. Batched `B = 2` Standard128 proof round-trip!
+        // 6. Batched `B = 2` Standard128 proof round-trip.
         let s128_b2 = prove_solana_slab_batch_with_tier(
             &vk_payload,
             &[&w_s1, &w_s2],
@@ -4354,7 +4344,7 @@ mod hvzk_tests {
         tampered.proof_bytes[last] ^= 0x01;
         assert!(verify_solana_slab_host(&vk_payload, &tampered).is_err());
 
-        // 8. SLBC v2 Standard128 round-trip!
+        // 8. SLBC v2 Standard128 round-trip.
         let slbc = SlbcBuilder {
             num_words: 4,
             pub_words: vec![2],

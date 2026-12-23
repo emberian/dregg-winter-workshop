@@ -1,7 +1,7 @@
 //! Zero-copy `#![no_std]` reader for Lean-emitted 36-byte `WPRG` v1 word circuits and optional
 //! `ShoutRead` public lookup table specs (`WprgVk` PDA payload).
 
-use crate::field::{EXT3_BYTES, EXT5_BYTES, Ext3, mle_u64_with_eq};
+use crate::field::{EXT3_BYTES, EXT5_BYTES};
 use crate::pcs::TIER_STANDARD128;
 use crate::slbc::{SLBC_MAGIC, SlbcVk};
 
@@ -685,11 +685,11 @@ impl<'a> VkView<'a> {
     /// zero-check by a degree-3 mask in every round (`prover::OuterMask`; Lean
     /// `Dsig.Spine.SlabOuterMask.sent_rounds_unique_mask`: for fixed nonzero challenges the sent
     /// sum and rounds are those of exactly one mask whatever the rows hold), its finals by the
-    /// blind rows, and the public I/O and inner sumcheck by the inner mask (GLM S-1). Both masks'
+    /// blind rows, and the public I/O and inner sumcheck by the inner mask. Both masks'
     /// evaluations are tied to their committed coefficients by the opening. The `ShoutRead`
     /// sub-protocol is not masked: it publishes `v_read`, its table-sumcheck messages, `ek` and
     /// every GKR layer value, all fixed by the read addresses and values and the public
-    /// challenges (GLM S-5). So a VK with `ShoutRead` reads is not zero-knowledge; every `SLBC`
+    /// challenges. So a VK with `ShoutRead` reads is not zero-knowledge; every `SLBC`
     /// VK (tables lowered to `AND` rows) is.
     #[inline]
     pub fn hvzk(&self) -> bool {
@@ -729,188 +729,4 @@ impl<'a> VkView<'a> {
     pub fn n_blocks(&self) -> usize {
         self.slbc.as_ref().map_or(0, |s| s.n_blocks)
     }
-}
-
-/// Compute `sum_{dst=0..64, Some(src) = op.src_bit(dst)} eq_r_j[dst] * eq_rho_j[src]`.
-pub fn shift_bilinear(op: LeanShiftOp, eq_r_j: &[Ext3; 64], eq_rho_j: &[Ext3; 64]) -> Ext3 {
-    let mut acc = Ext3::ZERO;
-    for dst in 0..64 {
-        if let Some(src) = op.src_bit(dst) {
-            acc ^= eq_r_j[dst] * eq_rho_j[src];
-        }
-    }
-    acc
-}
-
-/// Compact fixed-capacity memoization cache for `shift_bilinear` keyed by packed 16-bit Lean shift op.
-/// Stack footprint: `16 * (2 + 24) + 8 ≈ 424` bytes!
-pub struct ShiftCache {
-    keys: [u16; 16],
-    vals: [Ext3; 16],
-    len: usize,
-}
-
-impl ShiftCache {
-    pub const fn new() -> Self {
-        Self { keys: [0; 16], vals: [Ext3::ZERO; 16], len: 0 }
-    }
-
-    #[inline]
-    pub fn get(&mut self, op: LeanShiftOp, eq_r_j: &[Ext3; 64], eq_rho_j: &[Ext3; 64]) -> Ext3 {
-        let key = op.pack_u16();
-        for i in 0..self.len {
-            if self.keys[i] == key {
-                return self.vals[i];
-            }
-        }
-        let v = shift_bilinear(op, eq_r_j, eq_rho_j);
-        if self.len < 16 {
-            self.keys[self.len] = key;
-            self.vals[self.len] = v;
-            self.len += 1;
-        }
-        v
-    }
-}
-
-/// Compute `const_sum` contribution of rows `row_start..row_end` with zero heap allocation.
-pub fn compute_const_sum_range(
-    wprg: &WprgView<'_>,
-    row_start: usize,
-    row_end: usize,
-    eq_r_j: &[Ext3; 64],
-    eq_r_i: &[Ext3],
-    scale_data: Ext3,
-    gamma: Ext3,
-) -> Ext3 {
-    let g2 = gamma * gamma;
-    let mut acc = Ext3::ZERO;
-    let end = row_end.min(wprg.num_and_rows);
-    for i in row_start..end {
-        let ca = wprg.row_const(i, 0);
-        let cb = wprg.row_const(i, 1);
-        let cc = wprg.row_const(i, 2);
-        if (ca | cb | cc) == 0 {
-            continue;
-        }
-        let ei = scale_data * eq_r_i[i];
-        let mut row_acc = Ext3::ZERO;
-        if ca != 0 {
-            row_acc ^= mle_u64_with_eq(ca, eq_r_j);
-        }
-        if cb != 0 {
-            row_acc ^= gamma * mle_u64_with_eq(cb, eq_r_j);
-        }
-        if cc != 0 {
-            row_acc ^= g2 * mle_u64_with_eq(cc, eq_r_j);
-        }
-        acc ^= ei * row_acc;
-    }
-    acc
-}
-
-/// Grouped-by-op `eval_step_weight` over rows `row_start..row_end`:
-/// XORs `eq_rho_w[w]` for all terms sharing `(row, side, op)` BEFORE multiplying by `eq_r_i[i]`
-/// and `shift_bilinear(op)`, slashing `Ext3` multiplications by ~3x–4x on Lean `WPRG` rows!
-#[allow(clippy::too_many_arguments)]
-pub fn eval_step_weight_range(
-    wprg: &WprgView<'_>,
-    row_start: usize,
-    row_end: usize,
-    eq_r_j: &[Ext3; 64],
-    eq_r_i: &[Ext3],
-    eq_rho_j: &[Ext3; 64],
-    eq_rho_w: &[Ext3],
-    scale_data: Ext3,
-    gamma: Ext3,
-    cache: &mut ShiftCache,
-) -> Ext3 {
-    let g2 = gamma * gamma;
-    let side_coeffs = [Ext3::ONE, gamma, g2];
-    let mut acc = Ext3::ZERO;
-    let end = row_end.min(wprg.num_and_rows);
-    for i in row_start..end {
-        // Group terms in this row by distinct shift op (a Lean WPRG row has at most ~4 distinct ops).
-        let mut row_ops = [0u16; 8];
-        let mut row_sums = [Ext3::ZERO; 8];
-        let mut row_op_len = 0usize;
-
-        for side in 0..3 {
-            let (lo, hi) = wprg.row_term_range(i, side);
-            if lo == hi {
-                continue;
-            }
-            // Accumulate per-op XOR sums for this `(row, side)` first (0 muls per term!).
-            let mut side_ops = [0u16; 8];
-            let mut side_xors = [Ext3::ZERO; 8];
-            let mut side_op_len = 0usize;
-            for idx in lo..hi {
-                let (w, op) = wprg.term(idx);
-                let key = op.pack_u16();
-                let mut found = false;
-                for k in 0..side_op_len {
-                    if side_ops[k] == key {
-                        side_xors[k] ^= eq_rho_w[w];
-                        found = true;
-                        break;
-                    }
-                }
-                if !found {
-                    if side_op_len < 8 {
-                        side_ops[side_op_len] = key;
-                        side_xors[side_op_len] = eq_rho_w[w];
-                        side_op_len += 1;
-                    } else {
-                        // Overflow fallback (never hit by Lean WPRG rows, still exact).
-                        let sc = if side == 0 { eq_rho_w[w] } else { side_coeffs[side] * eq_rho_w[w] };
-                        acc ^= eq_r_i[i] * sc * cache.get(op, eq_r_j, eq_rho_j);
-                    }
-                }
-            }
-            for k in 0..side_op_len {
-                let key = side_ops[k];
-                let val = if side == 0 { side_xors[k] } else { side_coeffs[side] * side_xors[k] };
-                let mut found = false;
-                for r in 0..row_op_len {
-                    if row_ops[r] == key {
-                        row_sums[r] ^= val;
-                        found = true;
-                        break;
-                    }
-                }
-                if !found {
-                    if row_op_len < 8 {
-                        row_ops[row_op_len] = key;
-                        row_sums[row_op_len] = val;
-                        row_op_len += 1;
-                    } else {
-                        let op = LeanShiftOp::decode((key & 0xFF) as u8, (key >> 8) as u8).unwrap();
-                        acc ^= eq_r_i[i] * val * cache.get(op, eq_r_j, eq_rho_j);
-                    }
-                }
-            }
-        }
-
-        let mut row_val = Ext3::ZERO;
-        for r in 0..row_op_len {
-            let key = row_ops[r];
-            let op = LeanShiftOp::decode((key & 0xFF) as u8, (key >> 8) as u8).unwrap();
-            row_val ^= row_sums[r] * cache.get(op, eq_r_j, eq_rho_j);
-        }
-        acc ^= eq_r_i[i] * row_val;
-    }
-    scale_data * acc
-}
-
-/// Evaluate `T~(r_t, tau_j) = sum_{t=0}^{2^log_t - 1} eq_t[t] * mle_u64(table[t], eq_j)`
-/// (at most `256` `Ext3` multiplies!).
-pub fn eval_shout_table_mle(spec: &ShoutSpec<'_>, eq_t: &[Ext3], eq_j: &[Ext3; 64]) -> Ext3 {
-    let mut acc = Ext3::ZERO;
-    for t in 0..spec.table_len() {
-        let entry = spec.table_entry(t);
-        if entry != 0 {
-            acc ^= eq_t[t] * mle_u64_with_eq(entry, eq_j);
-        }
-    }
-    acc
 }

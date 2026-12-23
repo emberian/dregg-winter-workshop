@@ -54,10 +54,10 @@ pub const DP_CAP: usize = 96;
 /// Offset span of one carry-automaton cluster (in units of the stride's power-of-two part).
 pub const CLUSTER_SPAN: usize = 63;
 
-// The carry automaton's largest state array is `max(d_len, s_odd + 2)` entries (GLM S-4).
+// The carry automaton's largest state array is `max(d_len, s_odd + 2)` entries.
 const _: () = assert!(MAX_ODD_STRIDE + 2 <= DP_CAP && CLUSTER_SPAN + 1 <= DP_CAP);
 
-/// Work units of one SLIR template-row crank sub-step (GLM S-3). A unit is about one `Ext3`
+/// Work units of one SLIR template-row crank sub-step. A unit is about one `Ext3`
 /// multiplication (~350 CU on SBPFv3, from the SLIR steps of the LiteSVM SLBC benchmark), so a
 /// full step stays near `0.9M` CU. The crank takes rows while they fit, at least one per step, and
 /// `OP_FREEZE_VK` refuses a block with a single row over the budget, so every frozen VK cranks.

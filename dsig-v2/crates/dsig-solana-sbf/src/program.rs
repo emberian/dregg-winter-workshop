@@ -334,8 +334,7 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
 
         // OP_FINALIZE_EPHEMERAL_CLOSE: data = []
         // accounts = [writer (signer, mut, refund target), stage_pda (mut)]
-        // 0 permanent accounts, 0 permanent lamports locked, 100% staging rent refunded,
-        // emits canonical 80 B `VerifiedProofReceipt` (`PQVERF02`) via `sol_set_return_data`!
+        // The receipt (`PQVERF02`, 80 B) is the return data; the stage's rent goes back to the writer.
         (OP_FINALIZE_EPHEMERAL_CLOSE, [writer, stage]) if data.is_empty() => {
             let (vk_digest, statements_root, batch_count, tier, proof_len) =
                 read_verified_stage(id, writer, stage)?;

@@ -1,9 +1,8 @@
 //! Known answers for the EVM `SolanaKeccakSlab` verifier's field arithmetic and transcript.
 //!
-//! `cargo test -p dsig-solana-wire --test evm_field_kats` checks nothing by itself beyond the
-//! crate's own arithmetic; with `EVM_KAT_OUT=<path>` it writes the Lean module
-//! `Dreggference.Evm.KeccakSlabKatData` that the Lean verifier's `#guard`s replay through the
-//! emitted bytecode.
+//! The Lean module `Dreggference.Evm.KeccakSlabKatData`, which the Lean verifier's `#guard`s replay
+//! through the emitted bytecode, is what this crate's arithmetic and transcript give. With
+//! `EVM_KAT_OUT=<path>` the test writes that module instead of comparing it.
 
 use dsig_solana_wire::field::{Ext3, GF2_64};
 use dsig_solana_wire::keccak::HostKeccak256;
@@ -29,9 +28,9 @@ fn hex(bs: &[u8]) -> String {
 }
 
 #[test]
-fn write_evm_field_kats() {
+fn the_lean_known_answers_are_this_crates() {
     let mut rng = Rng(0x243F_6A88_85A3_08D3);
-    let mut special = vec![0u64, 1, 2, 3, u64::MAX, 1 << 63, 0x8000_0000_0000_0001];
+    let special = [0u64, 1, 2, 3, u64::MAX, 1 << 63, 0x8000_0000_0000_0001];
     let (mut ga, mut gb, mut gc) = (Vec::new(), Vec::new(), Vec::new());
     for i in 0..40 {
         let a = if i < special.len() { special[i] } else { rng.next() };
@@ -40,7 +39,6 @@ fn write_evm_field_kats() {
         gb.push(b);
         gc.push((GF2_64(a) * GF2_64(b)).0);
     }
-    special.clear();
     let (mut ea, mut eb, mut ec) = (Vec::new(), Vec::new(), Vec::new());
     for i in 0..24 {
         let a = if i == 0 { Ext3([u64::MAX; 3]) } else { Ext3([rng.next(), rng.next(), rng.next()]) };
@@ -99,5 +97,8 @@ fn write_evm_field_kats() {
     );
     if let Ok(path) = std::env::var("EVM_KAT_OUT") {
         std::fs::write(path, src).unwrap();
+    } else {
+        let lean = include_str!("../../../../dreggference/lean/Dreggference/Evm/KeccakSlabKatData.lean");
+        assert_eq!(src, lean);
     }
 }
