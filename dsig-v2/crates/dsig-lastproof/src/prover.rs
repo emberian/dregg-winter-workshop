@@ -8,7 +8,8 @@
 //! and eights of digits into classes that share one polynomial.
 
 use crate::circuit::{BASE, ROW};
-use crate::field::{Coset, E, Fixed, P, Sum6, Transform, inverse, mul, pow, reversed, root, rows_of, sub, wide};
+use crate::field::{Coset, E, Fixed, P, Sum6, Transform, mul, pow, reversed, root, rows_of, sub, wide};
+use crate::{hash, lanes};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 
@@ -119,13 +120,16 @@ impl Wire {
     }
 }
 
+/// Elements of `E` one thread takes at a time.
+const LANE: usize = 1 << 10;
+
 /// `eq(point, ·)`, the first coordinate on the lowest bit.
 pub(crate) fn eq_table(point: &[E]) -> Vec<E> {
-    let mut t = vec![E::ONE];
-    for r in point {
-        let high: Vec<E> = t.par_iter().with_min_len(1 << 10).map(|v| *v * *r).collect();
-        t.par_iter_mut().with_min_len(1 << 10).zip(&high).for_each(|(v, h)| *v = *v - *h);
-        t.extend(high);
+    let mut t = vec![E::ZERO; 1 << point.len()];
+    t[0] = E::ONE;
+    for (i, r) in point.iter().enumerate() {
+        let (low, high) = t[..2 << i].split_at_mut(1 << i);
+        low.par_chunks_mut(LANE).zip(high.par_chunks_mut(LANE)).for_each(|(l, h)| lanes::part(l, *r, h));
     }
     t
 }
@@ -148,7 +152,9 @@ pub(crate) fn powers(z: E, n: usize) -> Vec<E> {
 }
 
 pub(crate) fn fold(t: &mut Vec<E>, r: E) {
-    *t = t.par_chunks_exact(2).with_min_len(1 << 10).map(|p| p[0] + (p[1] - p[0]) * r).collect();
+    let mut out = vec![E::ZERO; t.len() / 2];
+    out.par_chunks_mut(LANE).zip(t.par_chunks(2 * LANE)).for_each(|(o, t)| lanes::fold(t, r, o));
+    *t = out;
 }
 
 fn mle(t: &[E], point: &[E]) -> E {
@@ -246,9 +252,7 @@ impl Committed {
                 || vec![0u32; SPAN * words],
                 |block, (s, leaves)| {
                     rows_of(rows, dim, s * SPAN, leaves.len(), block);
-                    for (row, leaf) in block.chunks_exact(words).zip(leaves) {
-                        *leaf = Sha256::digest(bytes_of(row)).into();
-                    }
+                    hash::digests(bytes_of(&block[..leaves.len() * words]), 4 * words, leaves);
                 },
             );
             lap(2);
@@ -258,13 +262,11 @@ impl Committed {
         while tree.last().unwrap().len() > 1 << cap {
             let below = tree.last().unwrap();
             let group = if below.len() > dim { 2 * dim } else { below.len() };
-            let up = below
-                .par_chunks_exact(group)
-                .flat_map(|g| {
-                    let (x, y) = g.split_at(group / 2);
-                    x.par_iter().zip(y).with_min_len(1 << 8).map(|(x, y)| Sha256::new().chain_update(x).chain_update(y).finalize().into())
-                })
-                .collect();
+            let mut up = vec![[0u8; 32]; below.len() / 2];
+            up.par_chunks_exact_mut(group / 2).zip(below.par_chunks_exact(group)).for_each(|(up, g)| {
+                let (x, y) = g.split_at(group / 2);
+                up.par_chunks_mut(LANE).zip(x.par_chunks(LANE)).zip(y.par_chunks(LANE)).for_each(|((up, x), y)| hash::pairs(x, y, up));
+            });
             tree.push(up);
         }
         lap(3);
@@ -318,21 +320,6 @@ impl Committed {
     }
 }
 
-/// The coefficients of `Π_c (u0 - c + X (u1 - u0))` over the digits `c`: what a cell's check is of on the line from `u0` to `u1`.
-fn on_line(u0: E, u1: E) -> [E; 6] {
-    let d = u1 - u0;
-    let mut p = [E::ZERO; 6];
-    p[0] = E::ONE;
-    for c in 0..BASE as usize {
-        let a = u0 - E::base(c as u32);
-        for i in (0..=c + 1).rev() {
-            let low = if i <= c { p[i] * a } else { E::ZERO };
-            p[i] = if i > 0 { low + p[i - 1] * d } else { low };
-        }
-    }
-    p
-}
-
 /// `t (t - 1) (t - 2) (t - 3) (t - 4)`.
 #[inline(always)]
 fn check(t: E) -> E {
@@ -341,71 +328,40 @@ fn check(t: E) -> E {
     (y2 - E::ONE) * (y2 - E::base(4)) * y
 }
 
-/// The coefficients of the polynomial of degree five with the values `v` at `0, …, 5`.
-fn interpolate(v: &[E; 6]) -> [E; 6] {
-    let mut out = [E::ZERO; 6];
-    for (j, vj) in v.iter().enumerate() {
-        // `Π_{m ≠ j} (X - m) / (j - m)`
-        let mut l = [0u32; 6];
-        l[0] = 1;
-        let mut den = 1;
-        for m in (0..6).filter(|m| *m != j) {
-            for i in (0..6).rev() {
-                l[i] = sub(if i > 0 { l[i - 1] } else { 0 }, mul(l[i], m as u32));
+/// For each class of eight consecutive digits, read as a number in base five, the sum of `eq(point, ·)` over the places it stands in.
+fn by_class(table: &[u8], point: &[E]) -> Vec<E> {
+    let classes = (BASE as usize).pow(8);
+    let l = point.len().min(10);
+    let (lo, hi) = (eq_table(&point[..l]), eq_table(&point[l..]));
+    // Each place's weight, summed by class in as many parts as there are threads.
+    let part = (hi.len().div_ceil(rayon::current_num_threads())).max(1);
+    let sums = table
+        .par_chunks(part << (3 + l))
+        .zip(hi.par_chunks(part))
+        .map(|(blocks, hs)| {
+            let mut sums = vec![Sum6::default(); classes];
+            let mut e = vec![E::ZERO; 1 << l];
+            for (block, h) in blocks.chunks_exact(8 << l).zip(hs) {
+                lanes::scaled(&lo, *h, &mut e);
+                block.as_chunks().0.iter().zip(&e).for_each(|(cells, e)| sums[class(cells)].add(e, 1));
             }
-            den = mul(den, sub(j as u32, m as u32));
-        }
-        let inv = inverse(den);
-        for i in 0..6 {
-            out[i] = out[i] + vj.scale(mul(l[i], inv));
-        }
-    }
-    out
+            sums
+        })
+        .reduce_with(|mut a, b| {
+            a.par_iter_mut().zip(&b).for_each(|(a, b)| a.join(b));
+            a
+        });
+    sums.unwrap().par_iter().map(|s| s.value()).collect()
 }
 
-/// For each class of `2^g` consecutive digits, read as a number in base five, the sum of `eq(point, ·)` over the places it stands in.
-fn by_class(table: &[u8], g: usize, point: &[E]) -> Vec<E> {
-    let classes = (BASE as usize).pow(1 << g);
-    let class = |cells: &[u8]| cells.iter().rev().fold(0usize, |c, d| c * BASE as usize + *d as usize);
-    let l = point.len().min(14);
-    let (lo, hi) = (eq_table(&point[..l]), eq_table(&point[l..]));
-    if classes <= 625 {
-        // Few classes: the sums of the low part's weights a class takes in a block, then the block's weight.
-        table
-            .par_chunks_exact(1 << (g + l))
-            .zip(&hi)
-            .fold(
-                || vec![E::ZERO; classes],
-                |mut acc, (block, h)| {
-                    let mut sums = vec![Sum6::default(); classes];
-                    block.chunks_exact(1 << g).zip(&lo).for_each(|(cells, e)| sums[class(cells)].add(e, 1));
-                    acc.iter_mut().zip(&sums).for_each(|(a, s)| *a = *a + s.value() * *h);
-                    acc
-                },
-            )
-            .reduce(|| vec![E::ZERO; classes], |mut a, b| {
-                a.iter_mut().zip(&b).for_each(|(a, b)| *a = *a + *b);
-                a
-            })
-    } else {
-        // Many classes: each place's weight, summed by class in as many parts as there are threads.
-        let part = (hi.len().div_ceil(rayon::current_num_threads())).max(1);
-        let sums = table
-            .par_chunks(part << (g + l))
-            .zip(hi.par_chunks(part))
-            .map(|(blocks, hs)| {
-                let mut sums = vec![Sum6::default(); classes];
-                for (block, h) in blocks.chunks_exact(1 << (g + l)).zip(hs) {
-                    block.chunks_exact(1 << g).zip(&lo).for_each(|(cells, e)| sums[class(cells)].add(&(*e * *h), 1));
-                }
-                sums
-            })
-            .reduce(|| vec![Sum6::default(); classes], |mut a, b| {
-                a.iter_mut().zip(&b).for_each(|(a, b)| a.join(b));
-                a
-            });
-        sums.par_iter().map(|s| s.value()).collect()
-    }
+/// Eight digits as a number in base five, the first the lowest.
+#[inline(always)]
+fn class(cells: &[u8; 8]) -> usize {
+    let x = u64::from_le_bytes(*cells);
+    // Pairs of digits, then fours.
+    let x = (x & 0x00ff_00ff_00ff_00ff) + 5 * (x >> 8 & 0x00ff_00ff_00ff_00ff);
+    let x = (x & 0x0000_ffff_0000_ffff) + 25 * (x >> 16 & 0x0000_ffff_0000_ffff);
+    ((x & 0xffff_ffff) + 625 * (x >> 32)) as usize
 }
 
 /// The cells' check: `Σ_x eq(tau, x) Z(T(x)) = 0`. Returns its point and the table's value there. The first `sorted` rounds are made by
@@ -424,52 +380,55 @@ pub(crate) fn cells(table: &[u8], tau: &[E], sorted: usize, wire: &mut Wire) -> 
         bound = bound * (E::ONE - tau[j] - r + (tau[j] * r).scale(2));
         z.push(r);
     };
-    // The first rounds by classes. `values[c]`: what a group of digits of class `c` has become under the challenges so far.
-    let mut values: Vec<E> = (0..if sorted == 0 { 256 } else { BASE }).map(E::base).collect();
-    for j in 0..sorted {
-        let weights = by_class(table, j + 1, &tau[j + 1..]);
-        let side = values.len();
-        let q = weights
-            .par_iter()
-            .enumerate()
-            .filter(|(_, w)| **w != E::ZERO)
-            .map(|(c, w)| on_line(values[c % side], values[c / side]).map(|x| x * *w))
-            .reduce(|| [E::ZERO; 6], |a, b| std::array::from_fn(|i| a[i] + b[i]));
-        round(q, j, &mut z, wire);
-        let r = z[j];
-        values = (0..side * side).into_par_iter().map(|c| values[c % side] + (values[c / side] - values[c % side]) * r).collect();
-    }
-    let class = |cells: &[u8]| cells.iter().rev().fold(0usize, |c, d| c * BASE as usize + *d as usize);
-    let mut t: Vec<E> = table.par_chunks_exact(1 << sorted).map(|cells| values[class(cells)]).collect();
-    drop(values);
-    // The rest on the table itself. `e` is `eq` of the coordinates after the round's.
+    // `q` from its coefficients above the first. What is left of the sum is `q(0) + tau_j (q(1) - q(0))`.
+    let mut left = E::ZERO;
+    let mut round = |above: [E; 5], first: Option<E>, j: usize, z: &mut Vec<E>, wire: &mut Wire| {
+        let q0 = first.unwrap_or_else(|| left - tau[j] * above.iter().copied().sum());
+        let q = [q0, above[0], above[1], above[2], above[3], above[4]];
+        round(q, j, z, wire);
+        left = q.iter().rev().fold(E::ZERO, |s, c| s * z[j] + *c);
+    };
+    let join = |a: [E; 5], b: [E; 5]| std::array::from_fn(|i| a[i] + b[i]);
+    let mut t: Vec<E> = if sorted == 0 {
+        table.par_iter().map(|c| lanes::factor(E::base(*c as u32))).collect()
+    } else {
+        assert!(sorted == 3 && n >= 3);
+        // The first three rounds by classes. `values[c]`: what a group of digits of class `c` has become under the challenges so far.
+        let mut values: Vec<E> = (0..BASE).map(|c| lanes::factor(E::base(c))).collect();
+        // The weights of the classes of eight digits; those of four and of two are sums of them, by which half is bound to which bit.
+        let eights = by_class(table, &tau[3..]);
+        let halves = |w: &[E], side: usize, r: E| -> Vec<E> {
+            let mut out = vec![[E::ZERO; 2]; side];
+            for (high, row) in w.chunks_exact(side).enumerate() {
+                for (low, w) in row.iter().enumerate() {
+                    out[low][0] = out[low][0] + *w;
+                    out[high][1] = out[high][1] + *w;
+                }
+            }
+            out.iter().map(|[l, h]| *l + (*h - *l) * r).collect()
+        };
+        let fours = halves(&eights, 625, tau[2]);
+        let twos = halves(&fours, 25, tau[1]);
+        for (j, weights) in [twos, fours, eights].iter().enumerate() {
+            let above = weights.par_chunks(values.len()).zip(&values).map(|(e, v)| lanes::lines_to(&values, *v, e)).reduce(|| [E::ZERO; 5], join);
+            round(above, None, j, &mut z, wire);
+            let mut next = vec![E::ZERO; values.len() * values.len()];
+            next.par_chunks_mut(values.len()).zip(&values).for_each(|(o, v)| lanes::between(&values, *v, z[j], o));
+            values = next;
+        }
+        table.par_chunks_exact(8).with_min_len(LANE).map(|cells| values[class(cells.try_into().unwrap())]).collect()
+    };
+    // The rest on the table itself, whose elements are factors. `e` is `eq` of the coordinates after the round's.
     let mut e = eq_table(&tau[sorted + 1..]);
     for j in sorted..n {
-        let v = t
-            .par_chunks_exact(2)
-            .zip(&e)
-            .with_min_len(1 << 8)
-            .fold(
-                || [E::ZERO; 6],
-                |mut acc, (p, e)| {
-                    // Cells no equation reads are zero in an honest table, and so are their folds.
-                    if p[0] == E::ZERO && p[1] == E::ZERO {
-                        return acc;
-                    }
-                    let d = p[1] - p[0];
-                    let mut x = p[0];
-                    for a in acc.iter_mut() {
-                        *a = *a + check(x) * *e;
-                        x = x + d;
-                    }
-                    acc
-                },
-            )
-            .reduce(|| [E::ZERO; 6], |a, b| std::array::from_fn(|i| a[i] + b[i]));
-        round(interpolate(&v), j, &mut z, wire);
+        let above = t.par_chunks(2 * LANE).zip(e.par_chunks(LANE)).map(|(t, e)| lanes::lines(t, e)).reduce(|| [E::ZERO; 5], join);
+        // A table of digits sums to nothing; one with another cell does not.
+        let first = (j == 0).then(|| t.par_chunks_exact(2).zip(&e).map(|(p, e)| check(lanes::plain(p[0])) * *e).sum());
+        round(above, first, j, &mut z, wire);
         fold(&mut t, z[j]);
         e = e.par_chunks(2).with_min_len(1 << 10).map(|p| p.iter().copied().sum()).collect();
     }
+    t[0] = lanes::plain(t[0]);
     wire.send_elements(&[t[0]]);
     (z, t[0])
 }
@@ -493,10 +452,9 @@ impl Clock<'_> {
 
 /// A round of the sum-check of `Σ_x f(x) w(x)`: its polynomial's coefficients of `1` and `X^2`.
 pub(crate) fn round2(f: &[E], w: &[E]) -> [E; 2] {
-    (0..f.len() / 2)
-        .into_par_iter()
-        .with_min_len(1 << 10)
-        .map(|i| [f[2 * i] * w[2 * i], (f[2 * i + 1] - f[2 * i]) * (w[2 * i + 1] - w[2 * i])])
+    f.par_chunks(2 * LANE)
+        .zip(w.par_chunks(2 * LANE))
+        .map(|(f, w)| lanes::round2(f, w))
         .reduce(|| [E::ZERO; 2], |a, b| [a[0] + b[0], a[1] + b[1]])
 }
 

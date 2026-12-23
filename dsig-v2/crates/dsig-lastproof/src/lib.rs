@@ -7,5 +7,7 @@
 
 pub mod circuit;
 pub mod field;
+pub mod hash;
+pub mod lanes;
 pub mod prover;
 pub mod wired;

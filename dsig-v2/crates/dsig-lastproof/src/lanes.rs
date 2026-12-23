@@ -1,0 +1,594 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Elements of `E` eight at a time, a coordinate to a vector: folds, sums of products, and the sums of the cells' check.
+//!
+//! A product of vectors is Montgomery's: `mul(a, b)` is `a b / 2^32`. So a factor is kept times `2^32` and what it multiplies is kept as it
+//! is, and the product is again an element as it is. In memory an element is its six residues, as everywhere else.
+
+#[cfg(target_arch = "x86_64")]
+use crate::field::wide;
+use crate::field::{E, P, inverse, mul};
+
+const P64: u64 = P as u64;
+/// `p^-1` modulo `2^32`.
+const INVERSE: u32 = 0x8800_0001;
+const R: u32 = ((1u64 << 32) % P64) as u32;
+
+/// `x 2^32`.
+pub fn factor(x: E) -> E {
+    x.scale(R)
+}
+
+/// Eight residues, and what makes products of them.
+trait Eight: Copy {
+    /// The residues as the multiplier takes them.
+    type Split: Copy;
+    fn all(x: u32) -> Self;
+    fn add(self, o: Self) -> Self;
+    fn sub(self, o: Self) -> Self;
+    fn split(self) -> Self::Split;
+    /// The sum of the products over `2^32`, reduced once: up to six of them.
+    fn dot<const N: usize>(pairs: [(Self::Split, Self::Split); N]) -> Self;
+    /// The eight elements at `p`, `p + by`, `p + 2 by`, ….
+    unsafe fn load(p: *const E, by: usize) -> [Self; 6];
+    unsafe fn store(x: [Self; 6], p: *mut E);
+}
+
+/// Without vectors of the processor's, or with those the compiler finds.
+#[derive(Clone, Copy)]
+struct Plain([u32; 8]);
+
+impl Eight for Plain {
+    type Split = [u32; 8];
+    #[inline(always)]
+    fn all(x: u32) -> Self {
+        Plain([x; 8])
+    }
+    #[inline(always)]
+    fn add(self, o: Self) -> Self {
+        Plain(std::array::from_fn(|i| {
+            let s = self.0[i] + o.0[i];
+            s.min(s.wrapping_sub(P))
+        }))
+    }
+    #[inline(always)]
+    fn sub(self, o: Self) -> Self {
+        Plain(std::array::from_fn(|i| {
+            let d = self.0[i].wrapping_sub(o.0[i]);
+            d.min(d.wrapping_add(P))
+        }))
+    }
+    #[inline(always)]
+    fn split(self) -> [u32; 8] {
+        self.0
+    }
+    #[inline(always)]
+    fn dot<const N: usize>(pairs: [([u32; 8], [u32; 8]); N]) -> Self {
+        const { assert!(N <= 6) };
+        let top = P64 << 32;
+        let part = |from: usize, to: usize| -> [u64; 8] {
+            let mut s = [0u64; 8];
+            for (a, b) in &pairs[from..to] {
+                for i in 0..8 {
+                    s[i] += a[i] as u64 * b[i] as u64;
+                }
+            }
+            if to - from > 2 { s.map(|x| x.min(x.wrapping_sub(top))) } else { s }
+        };
+        let s = if N <= 3 {
+            part(0, N)
+        } else {
+            let (x, y) = (part(0, N / 2), part(N / 2, N));
+            std::array::from_fn(|i| {
+                let s = x[i] + y[i];
+                s.min(s.wrapping_sub(top))
+            })
+        };
+        Plain(s.map(|s| {
+            let q = (s as u32).wrapping_mul(INVERSE);
+            let d = ((s >> 32) as u32).wrapping_sub(((q as u64 * P64) >> 32) as u32);
+            d.min(d.wrapping_add(P))
+        }))
+    }
+    #[inline(always)]
+    unsafe fn load(p: *const E, by: usize) -> [Self; 6] {
+        let e: [E; 8] = std::array::from_fn(|i| unsafe { *p.add(i * by) });
+        std::array::from_fn(|c| Plain(std::array::from_fn(|i| e[i].0[c])))
+    }
+    #[inline(always)]
+    unsafe fn store(x: [Self; 6], p: *mut E) {
+        for i in 0..8 {
+            unsafe { *p.add(i) = E(std::array::from_fn(|c| x[c].0[i])) };
+        }
+    }
+}
+
+/// With AVX2: to be called only within `wide`, where the processor has it.
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use super::{E, Eight, INVERSE, P};
+    use std::arch::x86_64::*;
+
+    #[derive(Clone, Copy)]
+    pub struct Avx2(__m256i);
+
+    #[inline(always)]
+    fn least(a: __m256i, b: __m256i) -> __m256i {
+        unsafe { _mm256_min_epu32(a, b) }
+    }
+
+    /// A sum below `2 p 2^32` to one below `p 2^32`: its high word at most, for the low one stays.
+    #[inline(always)]
+    fn lower(s: __m256i) -> __m256i {
+        unsafe { least(s, _mm256_sub_epi32(s, _mm256_set1_epi64x((P as i64) << 32))) }
+    }
+    #[inline(always)]
+    fn sum<const N: usize>(x: &[__m256i; N], from: usize, to: usize) -> __m256i {
+        let mut s = x[from];
+        for i in from + 1..to {
+            s = unsafe { _mm256_add_epi64(s, x[i]) };
+        }
+        if to - from > 2 { lower(s) } else { s }
+    }
+    /// The sum, and the multiple of `p` with its low word.
+    #[inline(always)]
+    fn halves<const N: usize>(x: [__m256i; N]) -> (__m256i, __m256i) {
+        unsafe {
+            let s = if N <= 3 { sum(&x, 0, N) } else { lower(_mm256_add_epi64(sum(&x, 0, N / 2), sum(&x, N / 2, N))) };
+            let q = _mm256_mul_epu32(s, _mm256_set1_epi32(INVERSE as i32));
+            (s, _mm256_mul_epu32(q, _mm256_set1_epi32(P as i32)))
+        }
+    }
+    /// The first four coordinates of the elements at `p` and `q`, and the last two.
+    #[inline(always)]
+    unsafe fn first(p: *const E, q: *const E) -> __m256i {
+        unsafe { _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128(p.cast())), _mm_loadu_si128(q.cast()), 1) }
+    }
+    #[inline(always)]
+    unsafe fn last(p: *const E, q: *const E) -> __m256i {
+        unsafe {
+            let (p, q) = (p.cast::<__m128i>().add(1), q.cast::<__m128i>().add(1));
+            _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadl_epi64(p)), _mm_loadl_epi64(q), 1)
+        }
+    }
+
+    impl Eight for Avx2 {
+        /// The even places' residues, and the odd ones' each a place lower.
+        type Split = (__m256i, __m256i);
+        #[inline(always)]
+        fn all(x: u32) -> Self {
+            Avx2(unsafe { _mm256_set1_epi32(x as i32) })
+        }
+        #[inline(always)]
+        fn add(self, o: Self) -> Self {
+            unsafe {
+                let s = _mm256_add_epi32(self.0, o.0);
+                Avx2(least(s, _mm256_sub_epi32(s, Self::all(P).0)))
+            }
+        }
+        #[inline(always)]
+        fn sub(self, o: Self) -> Self {
+            unsafe {
+                let d = _mm256_sub_epi32(self.0, o.0);
+                Avx2(least(d, _mm256_add_epi32(d, Self::all(P).0)))
+            }
+        }
+        #[inline(always)]
+        fn split(self) -> Self::Split {
+            (self.0, unsafe { _mm256_srli_epi64(self.0, 32) })
+        }
+        #[inline(always)]
+        fn dot<const N: usize>(pairs: [(Self::Split, Self::Split); N]) -> Self {
+            const { assert!(N <= 6) };
+            unsafe {
+                let mut even = [_mm256_setzero_si256(); N];
+                let mut odd = even;
+                for i in 0..N {
+                    let (a, b) = pairs[i];
+                    even[i] = _mm256_mul_epu32(a.0, b.0);
+                    odd[i] = _mm256_mul_epu32(a.1, b.1);
+                }
+                let ((s0, q0), (s1, q1)) = (halves(even), halves(odd));
+                let s = _mm256_blend_epi32(_mm256_srli_epi64(s0, 32), s1, 0b1010_1010);
+                let q = _mm256_blend_epi32(_mm256_srli_epi64(q0, 32), q1, 0b1010_1010);
+                Avx2(s).sub(Avx2(q))
+            }
+        }
+        #[inline(always)]
+        unsafe fn load(p: *const E, by: usize) -> [Self; 6] {
+            unsafe {
+                let (p0, p1, p2, p3) = (p, p.add(by), p.add(2 * by), p.add(3 * by));
+                let (p4, p5, p6, p7) = (p.add(4 * by), p.add(5 * by), p.add(6 * by), p.add(7 * by));
+                let (a0, a1, a2, a3) = (first(p0, p4), first(p1, p5), first(p2, p6), first(p3, p7));
+                let (b0, b1, b2, b3) = (last(p0, p4), last(p1, p5), last(p2, p6), last(p3, p7));
+                let (t0, t1) = (_mm256_unpacklo_epi32(a0, a1), _mm256_unpacklo_epi32(a2, a3));
+                let (t2, t3) = (_mm256_unpackhi_epi32(a0, a1), _mm256_unpackhi_epi32(a2, a3));
+                let (t4, t5) = (_mm256_unpacklo_epi32(b0, b1), _mm256_unpacklo_epi32(b2, b3));
+                [
+                    Avx2(_mm256_unpacklo_epi64(t0, t1)),
+                    Avx2(_mm256_unpackhi_epi64(t0, t1)),
+                    Avx2(_mm256_unpacklo_epi64(t2, t3)),
+                    Avx2(_mm256_unpackhi_epi64(t2, t3)),
+                    Avx2(_mm256_unpacklo_epi64(t4, t5)),
+                    Avx2(_mm256_unpackhi_epi64(t4, t5)),
+                ]
+            }
+        }
+        #[inline(always)]
+        unsafe fn store(x: [Self; 6], p: *mut E) {
+            unsafe {
+                let (r0, r1) = (_mm256_unpacklo_epi32(x[0].0, x[1].0), _mm256_unpacklo_epi32(x[2].0, x[3].0));
+                let (r2, r3) = (_mm256_unpackhi_epi32(x[0].0, x[1].0), _mm256_unpackhi_epi32(x[2].0, x[3].0));
+                let (h0, h1) = (_mm256_unpacklo_epi32(x[4].0, x[5].0), _mm256_unpackhi_epi32(x[4].0, x[5].0));
+                let a = [_mm256_unpacklo_epi64(r0, r1), _mm256_unpackhi_epi64(r0, r1), _mm256_unpacklo_epi64(r2, r3), _mm256_unpackhi_epi64(r2, r3)];
+                let b = [h0, _mm256_unpackhi_epi64(h0, h0), h1, _mm256_unpackhi_epi64(h1, h1)];
+                for i in 0..4 {
+                    let (x, y) = (p.add(i).cast::<__m128i>(), p.add(i + 4).cast::<__m128i>());
+                    _mm_storeu_si128(x, _mm256_castsi256_si128(a[i]));
+                    _mm_storel_epi64(x.add(1), _mm256_castsi256_si128(b[i]));
+                    _mm_storeu_si128(y, _mm256_extracti128_si256(a[i], 1));
+                    _mm_storel_epi64(y.add(1), _mm256_extracti128_si256(b[i], 1));
+                }
+            }
+        }
+    }
+}
+
+/// Eight elements.
+type Es<V> = [V; 6];
+
+// What is generic in `V` is loops, not closures given to a library's function: a closure the compiler does not take into its caller is
+// compiled without the caller's vectors.
+#[inline(always)]
+fn all<V: Eight>(x: E) -> Es<V> {
+    let mut out = [V::all(x.0[0]); 6];
+    for c in 1..6 {
+        out[c] = V::all(x.0[c]);
+    }
+    out
+}
+#[inline(always)]
+fn add<V: Eight>(mut a: Es<V>, b: Es<V>) -> Es<V> {
+    for c in 0..6 {
+        a[c] = a[c].add(b[c]);
+    }
+    a
+}
+#[inline(always)]
+fn sub<V: Eight>(mut a: Es<V>, b: Es<V>) -> Es<V> {
+    for c in 0..6 {
+        a[c] = a[c].sub(b[c]);
+    }
+    a
+}
+/// `a` and a base element, to the first coordinate.
+#[inline(always)]
+fn plus<V: Eight>(mut a: Es<V>, x: V) -> Es<V> {
+    a[0] = a[0].add(x);
+    a
+}
+#[inline(always)]
+fn split<V: Eight>(a: Es<V>) -> [V::Split; 6] {
+    let mut out = [a[0].split(); 6];
+    for c in 1..6 {
+        out[c] = a[c].split();
+    }
+    out
+}
+
+/// A factor's coordinates, before them the last five times 31: coordinate `k` of `a b` is `Σ_i a_i by[5 + k - i]`.
+#[derive(Clone, Copy)]
+struct By<V: Eight>([V::Split; 11]);
+
+#[inline(always)]
+fn by<V: Eight>(b: Es<V>) -> By<V> {
+    let c = V::all(mul(31, R)).split();
+    let b = split(b);
+    let mut out = [b[0]; 11];
+    for j in 1..6 {
+        out[j - 1] = V::dot([(b[j], c)]).split();
+        out[5 + j] = b[j];
+    }
+    By(out)
+}
+#[inline(always)]
+fn times<V: Eight>(a: Es<V>, b: &By<V>) -> Es<V> {
+    let (mut out, a, b) = (a, split(a), &b.0);
+    for k in 0..6 {
+        out[k] = V::dot([(a[0], b[5 + k]), (a[1], b[4 + k]), (a[2], b[3 + k]), (a[3], b[2 + k]), (a[4], b[1 + k]), (a[5], b[k])]);
+    }
+    out
+}
+#[inline(always)]
+fn square<V: Eight>(a: Es<V>) -> Es<V> {
+    let c = V::all(mul(31, R)).split();
+    let two = split(add(a, a));
+    let a = split(a);
+    // Those of 3, 4 and 5 times 31.
+    let (h3, h4, h5) = (V::dot([(a[3], c)]).split(), V::dot([(a[4], c)]).split(), V::dot([(a[5], c)]).split());
+    [
+        V::dot([(a[0], a[0]), (two[1], h5), (two[2], h4), (a[3], h3)]),
+        V::dot([(two[0], a[1]), (two[2], h5), (two[3], h4)]),
+        V::dot([(two[0], a[2]), (a[1], a[1]), (two[3], h5), (a[4], h4)]),
+        V::dot([(two[0], a[3]), (two[1], a[2]), (two[4], h5)]),
+        V::dot([(two[0], a[4]), (two[1], a[3]), (a[2], a[2]), (a[5], h5)]),
+        V::dot([(two[0], a[5]), (two[1], a[4]), (two[2], a[3])]),
+    ]
+}
+
+/// `f` with the vectors the processor has.
+macro_rules! best {
+    ($f:ident :: <_ $(, $g:ident)*> ($($x:expr),*)) => {{
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") {
+            return wide(#[inline(always)] || $f::<avx2::Avx2 $(, $g)*>($($x),*));
+        }
+        $f::<Plain $(, $g)*>($($x),*)
+    }};
+}
+
+/// `out[i] = f(i-th eight of each of `x`)`, a short last eight made up with zeros. `x[j]` has `each[j]` elements for one of `out`.
+#[inline(always)]
+fn map<V: Eight, const N: usize>(x: [&[E]; N], each: [usize; N], out: &mut [E], f: impl Fn([*const E; N]) -> Es<V>) {
+    let whole = out.len() & !7;
+    for j in 0..N {
+        assert!(x[j].len() == each[j] * out.len());
+    }
+    for i in (0..whole).step_by(8) {
+        let mut p = x.map(<[E]>::as_ptr);
+        for j in 0..N {
+            p[j] = unsafe { p[j].add(i * each[j]) };
+        }
+        unsafe { V::store(f(p), out.as_mut_ptr().add(i)) };
+    }
+    if whole < out.len() {
+        let last: [[E; 16]; N] = std::array::from_fn(|j| short(&x[j][whole * each[j]..]));
+        let mut o = [E::ZERO; 8];
+        unsafe { V::store(f(last.each_ref().map(|l| l.as_ptr())), o.as_mut_ptr()) };
+        let rest = out.len() - whole;
+        out[whole..].copy_from_slice(&o[..rest]);
+    }
+}
+#[inline(always)]
+fn short(x: &[E]) -> [E; 16] {
+    let mut l = [E::ZERO; 16];
+    l[..x.len()].copy_from_slice(x);
+    l
+}
+/// `x`, made up with zeros in `last`.
+#[inline(always)]
+fn filled<'a>(last: &'a mut [[E; 16]; 2], x: [&[E]; 2]) -> [&'a [E]; 2] {
+    *last = x.map(short);
+    [&last[0], &last[1]]
+}
+#[inline(always)]
+fn total<V: Eight>(x: Es<V>) -> E {
+    let mut o = [E::ZERO; 8];
+    unsafe { V::store(x, o.as_mut_ptr()) };
+    o.into_iter().sum()
+}
+
+/// `out[i] = t[2 i] + (t[2 i + 1] - t[2 i]) r`.
+pub fn fold(t: &[E], r: E, out: &mut [E]) {
+    #[inline(always)]
+    fn go<V: Eight>(t: &[E], r: E, out: &mut [E]) {
+        let r = by(all::<V>(factor(r)));
+        map([t], [2], out, #[inline(always)] |[p]| unsafe {
+            let (x, y) = (V::load(p, 2), V::load(p.add(1), 2));
+            add(x, times(sub(y, x), &r))
+        });
+    }
+    best!(go::<_>(t, r, out))
+}
+
+/// `out[i] = t[i] + (to - t[i]) r`.
+pub fn between(t: &[E], to: E, r: E, out: &mut [E]) {
+    #[inline(always)]
+    fn go<V: Eight>(t: &[E], to: E, r: E, out: &mut [E]) {
+        let (to, r) = (all::<V>(to), by(all::<V>(factor(r))));
+        map([t], [1], out, #[inline(always)] |[p]| {
+            let x = unsafe { V::load(p, 1) };
+            add(x, times(sub(to, x), &r))
+        });
+    }
+    best!(go::<_>(t, to, r, out))
+}
+
+/// `high[i] = t[i] r`, and `t[i]` less that.
+pub fn part(t: &mut [E], r: E, high: &mut [E]) {
+    #[inline(always)]
+    fn go<V: Eight>(t: &mut [E], r: E, high: &mut [E]) {
+        let r = by(all::<V>(factor(r)));
+        let whole = t.len() & !7;
+        assert!(t.len() == high.len());
+        for i in (0..whole).step_by(8) {
+            unsafe {
+                let x = V::load(t.as_ptr().add(i), 1);
+                let h = times(x, &r);
+                V::store(h, high.as_mut_ptr().add(i));
+                V::store(sub(x, h), t.as_mut_ptr().add(i));
+            }
+        }
+        if whole < t.len() {
+            let (mut l, mut h) = (short(&t[whole..]), [E::ZERO; 8]);
+            unsafe {
+                let x = V::load(l.as_ptr(), 1);
+                let y = times(x, &r);
+                V::store(y, h.as_mut_ptr());
+                V::store(sub(x, y), l.as_mut_ptr());
+            }
+            let rest = t.len() - whole;
+            t[whole..].copy_from_slice(&l[..rest]);
+            high[whole..].copy_from_slice(&h[..rest]);
+        }
+    }
+    best!(go::<_>(t, r, high))
+}
+
+/// `out[i] = t[i] r`.
+pub fn scaled(t: &[E], r: E, out: &mut [E]) {
+    #[inline(always)]
+    fn go<V: Eight>(t: &[E], r: E, out: &mut [E]) {
+        let r = by(all::<V>(factor(r)));
+        map([t], [1], out, #[inline(always)] |[p]| times(unsafe { V::load(p, 1) }, &r));
+    }
+    best!(go::<_>(t, r, out))
+}
+
+/// `Σ_i f[2 i] w[2 i]` and `Σ_i (f[2 i + 1] - f[2 i]) (w[2 i + 1] - w[2 i])`.
+pub fn round2(f: &[E], w: &[E]) -> [E; 2] {
+    #[inline(always)]
+    fn go<V: Eight>(f: &[E], w: &[E]) -> [E; 2] {
+        assert!(f.len() == w.len() && f.len() % 2 == 0);
+        let mut sums = [all::<V>(E::ZERO); 2];
+        let mut last = [[E::ZERO; 16]; 2];
+        for (f, w) in f.chunks(16).zip(w.chunks(16)) {
+            let [f, w] = if f.len() == 16 { [f, w] } else { filled(&mut last, [f, w]) };
+            let (f, w) = (f.as_ptr(), w.as_ptr());
+            let (f0, f1, w0, w1) = unsafe { (V::load(f, 2), V::load(f.add(1), 2), V::load(w, 2), V::load(w.add(1), 2)) };
+            sums[0] = add(sums[0], times(f0, &by(w0)));
+            sums[1] = add(sums[1], times(sub(f1, f0), &by(sub(w1, w0))));
+        }
+        // Neither side was a factor's: the products lack a `2^32`.
+        [factor(total(sums[0])), factor(total(sums[1]))]
+    }
+    best!(go::<_>(f, w))
+}
+
+/// What the cells' check sums, for `Z(t) = t (t - 1) (t - 2) (t - 3) (t - 4)`: the coefficients of `X, …, X^5` of
+/// `Σ_i e[i] Z(u_i + X (v_i - u_i))`.
+///
+/// With `y = u - 2` it is `Z = y^5 - 5 y^3 + 4 y`, whose derivatives over the factorials are `5 y^4 - 15 y^2 + 4`, `5 y (2 y^2 - 3)`,
+/// `5 (2 y^2 - 1)`, `5 y` and 1; and `e d^m` is a product more for each `m`.
+#[derive(Clone, Copy)]
+struct Lines<V: Eight>([Es<V>; 5]);
+
+impl<V: Eight> Lines<V> {
+    #[inline(always)]
+    fn new() -> Self {
+        Lines([all(E::ZERO); 5])
+    }
+    /// `u` and `v` are factors, `e` is not.
+    #[inline(always)]
+    fn add(&mut self, u: Es<V>, v: Es<V>, e: Es<V>) {
+        let d = by(sub(v, u));
+        let y = plus(u, V::all(mul(P - 2, R)));
+        let y2 = square(y);
+        let y4 = square(y2);
+        let twice = add(y2, y2);
+        // `5 y^4 - 15 y^2 + 4 = 5 (y^4 - 3 y^2) + 4`
+        let a = sub(y4, add(twice, y2));
+        let a4 = add(a, a);
+        let a = plus(add(add(a4, a4), a), V::all(mul(4, R)));
+        let y = by(y);
+        let e1 = times(e, &d);
+        let e2 = times(e1, &d);
+        let e3 = times(e2, &d);
+        let e4 = times(e3, &d);
+        let e5 = times(e4, &d);
+        let s = &mut self.0;
+        s[0] = add(s[0], times(e1, &by(a)));
+        s[1] = add(s[1], times(times(e2, &y), &by(plus(twice, V::all(mul(P - 3, R))))));
+        s[2] = add(s[2], times(e3, &by(plus(twice, V::all(mul(P - 1, R))))));
+        s[3] = add(s[3], times(e4, &y));
+        s[4] = add(s[4], e5);
+    }
+    #[inline(always)]
+    fn done(self) -> [E; 5] {
+        let [a, b, c, d, e] = self.0;
+        let s = [total(a), total(b), total(c), total(d), total(e)];
+        [s[0], s[1].scale(5), s[2].scale(5), s[3].scale(5), s[4]]
+    }
+}
+
+/// The sums of the cells' check over the pairs of `t`, whose elements are factors: `u_i = t[2 i]`, `v_i = t[2 i + 1]`.
+pub fn lines(t: &[E], e: &[E]) -> [E; 5] {
+    #[inline(always)]
+    fn go<V: Eight>(t: &[E], e: &[E]) -> [E; 5] {
+        assert!(t.len() == 2 * e.len());
+        let (mut sums, mut last) = (Lines::<V>::new(), [[E::ZERO; 16]; 2]);
+        for (t, e) in t.chunks(16).zip(e.chunks(8)) {
+            // Cells no equation reads are zero, and so are their folds.
+            if t.iter().all(|x| *x == E::ZERO) {
+                continue;
+            }
+            let [t, e] = if t.len() == 16 { [t, e] } else { filled(&mut last, [t, e]) };
+            unsafe { sums.add(V::load(t.as_ptr(), 2), V::load(t.as_ptr().add(1), 2), V::load(e.as_ptr(), 1)) };
+        }
+        sums.done()
+    }
+    best!(go::<_>(t, e))
+}
+
+/// The same over the places of `u`, all of which have `v`.
+pub fn lines_to(u: &[E], v: E, e: &[E]) -> [E; 5] {
+    #[inline(always)]
+    fn go<V: Eight>(u: &[E], v: E, e: &[E]) -> [E; 5] {
+        assert!(u.len() == e.len());
+        let (mut sums, mut last) = (Lines::<V>::new(), [[E::ZERO; 16]; 2]);
+        for (u, e) in u.chunks(8).zip(e.chunks(8)) {
+            let [u, e] = if u.len() == 8 { [u, e] } else { filled(&mut last, [u, e]) };
+            unsafe { sums.add(V::load(u.as_ptr(), 1), all(v), V::load(e.as_ptr(), 1)) };
+        }
+        sums.done()
+    }
+    best!(go::<_>(u, v, e))
+}
+
+/// An element that is a factor, as it is.
+pub fn plain(x: E) -> E {
+    x.scale(inverse(R))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Elements among whose residues zero and the largest are common.
+    fn sample(n: usize, seed: u64) -> Vec<E> {
+        let mut s = seed;
+        let mut next = || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            match s >> 61 {
+                0 => 0,
+                1..=3 => P - 1,
+                _ => ((s >> 20) % P64) as u32,
+            }
+        };
+        (0..n).map(|_| E(std::array::from_fn(|_| next()))).collect()
+    }
+
+    #[test]
+    fn as_one_at_a_time() {
+        for n in (1..20).chain([64, 100]) {
+            let (t, w, e, r) = (sample(2 * n, 1), sample(2 * n, 2), sample(n, 3), sample(2, 4 + n as u64));
+            let mut out = vec![E::ZERO; n];
+            fold(&t, r[0], &mut out);
+            assert!((0..n).all(|i| out[i] == t[2 * i] + (t[2 * i + 1] - t[2 * i]) * r[0]));
+            between(&e, r[1], r[0], &mut out);
+            assert!((0..n).all(|i| out[i] == e[i] + (r[1] - e[i]) * r[0]));
+            scaled(&e, r[0], &mut out);
+            assert!((0..n).all(|i| out[i] == e[i] * r[0]));
+            let mut low = e.clone();
+            part(&mut low, r[0], &mut out);
+            assert!((0..n).all(|i| out[i] == e[i] * r[0] && low[i] == e[i] - out[i]));
+            let two = [
+                (0..n).map(|i| t[2 * i] * w[2 * i]).sum(),
+                (0..n).map(|i| (t[2 * i + 1] - t[2 * i]) * (w[2 * i + 1] - w[2 * i])).sum(),
+            ];
+            assert_eq!(round2(&t, &w), two);
+
+            // The five sums, as the polynomial they are the coefficients of has its values.
+            let z = |x: E| (0..5).fold(E::ONE, |p, c| p * (x - E::base(c)));
+            let f: Vec<E> = t.iter().map(|x| factor(*x)).collect();
+            assert!(f.iter().zip(&t).all(|(f, t)| plain(*f) == *t));
+            let u: Vec<E> = f.iter().step_by(2).copied().collect();
+            for (sums, to) in [(lines(&f, &e), None), (lines_to(&u, factor(r[1]), &e), Some(r[1]))] {
+                for x in 1..7 {
+                    let at = |i: usize, x: u32| t[2 * i] + (to.unwrap_or(t[2 * i + 1]) - t[2 * i]).scale(x);
+                    let want: E = (0..n).map(|i| e[i] * (z(at(i, x)) - z(at(i, 0)))).sum();
+                    assert_eq!(sums.iter().rev().fold(E::ZERO, |s, c| (s + *c).scale(x)), want);
+                }
+            }
+        }
+    }
+}
