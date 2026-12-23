@@ -60,7 +60,7 @@ theorem mulVec_basis {m k : Nat} (A : Fin m → Fin k → F) (s : Fin k) (i : Fi
   unfold mulVec
   exact fsum_ite_mul' s (fun t => A i t)
 
-/-- **Rows independent implies surjective.** If no nonzero combination of the rows of `A` vanishes,
+/-- Rows independent implies surjective. If no nonzero combination of the rows of `A` vanishes,
 every target vector is `A x` for some `x`. -/
 theorem mulVec_surjective : ∀ {m k : Nat} (A : Fin m → Fin k → F),
     (∀ w : Fin m → F, vecMul w A = (fun _ => 0) → ∀ i, w i = 0) →

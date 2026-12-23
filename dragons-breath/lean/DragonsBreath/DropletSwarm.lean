@@ -304,7 +304,7 @@ theorem codeword_eq_of_eval_eq {n d : Nat} (a : Fin n → K) (ha : Function.Inje
     obtain ⟨i, _, rfl⟩ := List.mem_map.mp hs
     exact h i
 
-/-- **Slash-certificate soundness.** If the received word is within `e` errors of both the true
+/-- Slash-certificate soundness. If the received word is within `e` errors of both the true
 dimension-`k+T` codeword and the decoded one, with `k + T + 2e <= n`, the two codewords coincide.
 Consequently a position where the decoded value differs from the received value is a position where
 the received value differs from the true codeword, and a received value equal to the true codeword
@@ -355,7 +355,7 @@ theorem coef_pmul_ramp (C : List K) (x : K) : ∀ (r : List K) (i : Nat),
     rw [ih]
     grind
 
-/-- **Exact droplet reconstruction.** Evaluating the product `ramp * C` is the product of the
+/-- Exact droplet reconstruction. Evaluating the product `ramp * C` is the product of the
 evaluations, and subtracting the known product `(random part) * C` leaves `x * C_i` at coefficient
 `T + i`. -/
 theorem droplet_reconstruction_exact {T : Nat} (r : Fin T → K) (x : K) (C : List K) :
@@ -544,7 +544,7 @@ theorem rampRandomnessExtractor_spec {T : Nat} (a : Fin T → K) (ha : Function.
   rw [eval_ofFn_coef _ T _ (length_interpolate_le a _), eval_interpolate ha]
   grind
 
-/-- **Perfect `T`-collusion privacy.** For `T` distinct evaluation points, any original
+/-- Perfect `T`-collusion privacy. For `T` distinct evaluation points, any original
 secret and randomness, and any replacement secret, there is exactly one replacement randomness that
 produces the same `T` droplet values. -/
 theorem t_collusion_privacy {T : Nat} (a : Fin T → K) (ha : Function.Injective a)

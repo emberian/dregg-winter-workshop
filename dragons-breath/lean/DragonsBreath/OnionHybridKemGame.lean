@@ -538,7 +538,7 @@ theorem protected_rom_hop (project : I → S) (hproject : ∀ pub s, project (in
   rw [hbadEq] at hbadLe
   exact Nat.le_trans hbadLe hbadBound
 
-/-- **Generic dual-PRF/ROM combiner theorem.** A real/random distinguishing numerator is bounded by
+/-- Generic dual-PRF/ROM combiner theorem. A real/random distinguishing numerator is bounded by
 the explicit protected-component reduction plus the exact adaptive-ROM query-union numerator. -/
 theorem protected_game_advantage (project : I → S) (hproject : ∀ pub s, project (input pub s) = s) :
     natAbsDiff (protectedCount comp rom input A .real) (protectedCount comp rom input A .random) ≤
@@ -601,7 +601,7 @@ structure DecafPublic (Capsule KemHash DhPublic KemSecret DhPublicPoint DhSecret
   knownKemSecret : KemSecret
   gapCdh : DhPublicPoint → Option DhSecret
 
-/-- **ML-KEM-768 survives a total classical/quantum Decaf448 break.** `componentAdv` is the explicit
+/-- ML-KEM-768 survives a total classical/quantum Decaf448 break. `componentAdv` is the explicit
 ML-KEM IND-CCA reduction above; the second term is `Q / Cs` after clearing the common denominator. -/
 theorem hybrid_kem_ind_cca_of_mlkem
     {Capsule KemHash DhPublic KemSecret DhSecret KemCiphertext Key : Type}
@@ -619,7 +619,7 @@ theorem hybrid_kem_ind_cca_of_mlkem
   intro input
   exact protected_game_advantage comp rom input A (fun i => i.ssKem) (fun _pub _s => rfl)
 
-/-- **Decaf448 survives catastrophic ML-KEM failure.** The same proof now protects `ss_dh`; the
+/-- Decaf448 survives catastrophic ML-KEM failure. The same proof now protects `ss_dh`; the
 public view hands `ss_kem` and a Gap-CDH interface to the classical/CDH-bounded adversary. -/
 theorem hybrid_kem_ind_cca_of_decaf448
     {Capsule KemHash DhPublic KemSecret DhSecret DhPublicPoint Key : Type}
@@ -659,7 +659,7 @@ def unframedCcaCount {Role KemSecret DhSecret KemHash DhPublic Capsule : Type}
       unframedHybridSecret H role ssKem ssDh staticKemHash staticDh capsule₀
     if challengeKey == replayKey then 1 else 0
 
-/-- **`#tooth` decapsulation-malleability replay.** Two different capsules decapsulating to the same
+/-- `#tooth` decapsulation-malleability replay. Two different capsules decapsulating to the same
 component secret produce exactly the same unframed key. With either component broken, the adversary
 knows the other KDF inputs and can submit the modified capsule to its CCA oracle; no component or ROM
 assumption turns this replay into a fresh key. -/
@@ -696,7 +696,7 @@ def replayHello {Hybrid Nonce Key : Type} [DecidableEq Key]
     (derive : Hybrid → Nonce → UInt64 → Key) (hybrid : Hybrid) (nonce₀ nonce₁ : Nonce) (unixS : UInt64) : Bool :=
   derive hybrid nonce₀ unixS == derive hybrid nonce₁ unixS
 
-/-- **`#tooth` BS-2.** Omitting the client nonce makes the complete session key independent of the
+/-- `#tooth` BS-2. Omitting the client nonce makes the complete session key independent of the
 hello nonce, so the replay detector accepts on every coin. Two distinct nonces make the exhibited
 replay non-trivial; the returned count is the full one-coin mass. -/
 theorem tooth_stateless_hello_replays_session_key
@@ -862,7 +862,7 @@ theorem frame_world_bound {Header Body Outer : Type}
   have h := Nat.add_le_add_left h1 (prfAdv PH (headerReduction PH PB PO maskH maskB A plain))
   exact Nat.le_trans h0 (by simpa only [Nat.add_assoc] using h)
 
-/-- **DRGBLND1 two-link decorrelation.** Against an observer of both client→ingress and
+/-- DRGBLND1 two-link decorrelation. Against an observer of both client→ingress and
 ingress→egress links, real-data versus cover distinguishing is bounded by the three explicit
 ChaCha20 reductions in each world. Fixed `pad_to + 28` wire length is part of the model: only
 same-type/same-length header and body values enter the observation. -/
@@ -899,7 +899,7 @@ theorem drgblnd1_link_decorrelation {Header Body Outer : Type}
 /-- Bit-vector mask used by the deployed header/body model. -/
 def bitwiseMask {n : Nat} (x y : BitVec n) : BitVec n := x ^^^ y
 
-/-- **Full bitwise DRGBLND1 game.** The header is all `12 * 8 = 96` bits, and the fixed-length body
+/-- Full bitwise DRGBLND1 game. The header is all `12 * 8 = 96` bits, and the fixed-length body
 and outer ciphertext have arbitrary bit widths. This is the complete bit-vector version of the
 three-hop bound, not merely a Boolean flag observation. -/
 theorem drgblnd1_bitwise_link_decorrelation {outerBits bodyBits : Nat}
@@ -936,7 +936,7 @@ theorem drgblnd1_real_data_vs_cover (PH PB PO : PrfSampler Bool)
 def unmaskedFrameCount (PH PB PO : PrfSampler Bool) (plain : FramePlain Bool Bool) : Nat :=
   qsum PH.C fun _h => qsum PB.C fun _b => qsum PO.C fun _o => if plain.flag then 1 else 0
 
-/-- **`#tooth` pre-BS-3 unmasked `FLAG_COVER` AAD.** The adversary reads the cover flag directly:
+/-- `#tooth` pre-BS-3 unmasked `FLAG_COVER` AAD. The adversary reads the cover flag directly:
 zero accepting coins for a data frame and the full coin mass for cover. Thus its normalized advantage
 is exactly one (for non-empty coin spaces), not merely a PRF/query bound. -/
 theorem tooth_unmasked_flag_cover_aad_advantage_one (PH PB PO : PrfSampler Bool) :

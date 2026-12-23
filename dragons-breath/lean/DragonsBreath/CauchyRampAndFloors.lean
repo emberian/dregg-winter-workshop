@@ -7,22 +7,22 @@ Consolidates the unique algebraic & cryptanalytic droplet theorems onto `Dragons
 `DragonsBreath.DropletSwarm`, and `DragonsBreath.PositiveCryptanalysis` (zero duplicate `M31`
 primality or Lagrange engines):
 
-1. **`broadcast_all_droplets_breaks_ramp_privacy` (Negative Floor):**
+1. `broadcast_all_droplets_breaks_ramp_privacy` (Negative Floor):
    Sending `M ≥ K + T` evaluations of a degree-`(K + T - 1)` multi-secret ramp polynomial
    `List.ofFn x ++ List.ofFn r` at distinct points `pts` uniquely determines **all `K` secret
-   inputs `x`** and **all `T` random masks `r`**.
-2. **`precommit_gamma_forgery_floor` (Negative Floor):**
+   inputs `x` and all `T` random masks `r`.
+2. `precommit_gamma_forgery_floor` (Negative Floor):
    If challenge `γ` is known before workers commit their responses:
    - A single worker (`w ≥ 2`) constructs nonzero `δ = constructPrecommitDelta hw γ` satisfying
      `dotVec γ δ = 0` and `dotVec γ (y + δ) = dotVec γ y`;
    - Colluding workers (`SRPM3` Obs. 1) construct the monic polynomial `numer (γ₀ :: honestPts)`
      of top coefficient `1` vanishing at `γ₀` and at every honest point `β ∈ honestPts`.
-3. **`cauchy_ramp_disjoint_t_privacy` (Exact `dragons-breath-core/src/spray.rs` Cauchy Encoder):**
+3. `cauchy_ramp_disjoint_t_privacy` (Exact `dragons-breath-core/src/spray.rs` Cauchy Encoder):
    For `cauchySprayedDroplet α dataRow β x R = dotVec dataRow x + dotVec (cauchyMaskRow α β) R`
    with `cauchyMaskRow α β t = (β - α t)⁻¹`, any coalition observing `m ≤ T` droplets at distinct
    evaluation points `β` disjoint from distinct mask poles `α` sees an explicit two-sided uniform
    bijection on `Fin T → F` between any two secrets `x₁, x₂ : Fin K → F`.
-4. **`postcommit_freivalds_k_probe_exact_cheat_rate` & `m31_postcommit_freivalds_k_probe`:**
+4. `postcommit_freivalds_k_probe_exact_cheat_rate` & `m31_postcommit_freivalds_k_probe`:
    Extends `postcommit_freivalds_exact_cheat_rate` across `k` independent post-commit probes
    `Γ : Fin k → Fin w → F`, proving `acceptScheduleCount * (card F)^k = card (Fin k → Fin w → F)`
    for every committed `adv X W ≠ honestMatVec X W` (instantiated over `Fin m31`).
@@ -65,7 +65,7 @@ private theorem ofFn_injective {α : Type u} {n : Nat} {u v : Fin n → α}
   have hi := congrArg (fun l => l[i.val]?) h
   simpa [List.getElem?_ofFn] using hi
 
-/-- **Negative Floor (`broadcast_all_droplets_breaks_ramp_privacy`):**
+/-- Negative Floor (`broadcast_all_droplets_breaks_ramp_privacy`):
     Observing `pts.length ≥ K + T` evaluations of `multiRampPoly x r` at distinct points `pts`
     uniquely determines all `K` secrets `x` and all `T` masks `r`. -/
 theorem broadcast_all_droplets_breaks_ramp_privacy
@@ -142,7 +142,7 @@ theorem numer_top_one : ∀ pts : List F, coef (numer pts) pts.length = 1
     rw [hhigh, hshift, ih]
     grind
 
-/-- **Negative Floor (`precommit_gamma_forgery_floor`):**
+/-- Negative Floor (`precommit_gamma_forgery_floor`):
     Knowing `γ` before committing responses enables 100% undetected single-worker nonzero perturbation
     `δ` (`dotVec γ (y + δ) = dotVec γ y`) AND colluding monic vanishing polynomial `numer (γ₀ :: honestPts)`. -/
 theorem precommit_gamma_forgery_floor
@@ -309,7 +309,7 @@ private theorem fsum_prefix_zero_above {m : Nat} :
       rw [ih]
       rfl
 
-/-- **Positive Theorem (`cauchy_ramp_disjoint_t_privacy` — Exact `spray.rs` Cauchy Encoder):**
+/-- Positive Theorem (`cauchy_ramp_disjoint_t_privacy` — Exact `spray.rs` Cauchy Encoder):
     Any coalition observing `m ≤ T` droplets at distinct evaluation points `β : Fin m → F` disjoint
     from distinct Cauchy poles `α : Fin T → F` sees an exact two-sided uniform mask bijection on `F^T`
     between every pair of secret vectors `x₁, x₂ : Fin K → F`. -/
@@ -421,7 +421,7 @@ def freivaldsResidualSchedule {F : Type u} [Fld F] {K w k : Nat}
     (Γ : Fin k → Fin w → F) : Fin k → F :=
   fun r => dotVec (adv X W) (Γ r) - dotVec X (sparkProbe W (Γ r))
 
-/-- **Exact `k`-Probe Post-Commit Freivalds Soundness (`postcommit_freivalds_k_probe_exact_cheat_rate`):**
+/-- Exact `k`-Probe Post-Commit Freivalds Soundness (`postcommit_freivalds_k_probe_exact_cheat_rate`):
     1. Honest responses `honestMatVec X W` pass every `k`-probe schedule `Γ` (`0` false positives).
     2. For any committed `adv X W ≠ honestMatVec X W`, the accepting `k`-probe schedule count
        `fibreCount (freivaldsResidualSchedule adv X W) 0` satisfies

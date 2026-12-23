@@ -142,7 +142,7 @@ theorem mulVec_add_hom {m : Nat} (A : Fin m → Fin k → F) (x y : Fin k → F)
   funext i
   exact mulVec_add A x y i
 
-/-- **Junta form.** If the code `{A x}` has dual distance at least `d`, a function of fewer
+/-- Junta form. If the code `{A x}` has dual distance at least `d`, a function of fewer
 than `d` coordinates has the same expectation on a uniform codeword as on a uniform vector:
 `|F^n| * sum_x f(A x) = |F^k| * sum_c f(c)`. -/
 theorem junta_expectation_eq {A : Fin n → Fin k → F} {d : Nat} (hd : DualDistanceGE A d)
@@ -175,7 +175,7 @@ def LowFeature (d : Nat) (f : (Fin n → F) → R) : Prop :=
   ∃ L : List (Junta F R n), (∀ J ∈ L, J.m < d ∧ Function.Injective J.σ) ∧
     ∀ c, f c = lsum (L.map (fun J => J.eval c))
 
-/-- **Theorem 1 (`dual_distance_fools_low_degree`).** Every low-degree feature test has the same
+/-- Theorem 1 (`dual_distance_fools_low_degree`). Every low-degree feature test has the same
 expectation on a uniform codeword of a code with dual distance at least `d` as on a uniform
 vector, i.e. its advantage is exactly zero. -/
 theorem dual_distance_fools_low_degree {A : Fin n → Fin k → F} {d : Nat}
@@ -341,7 +341,7 @@ def walsh {n : Nat} (a e : Fin n → Bool) : R :=
 /-- Hamming weight of a Boolean vector. -/
 def wtB {n : Nat} (a : Fin n → Bool) : Nat := (List.finRange n).countP (fun i => a i)
 
-/-- **Exact bias (`noisy_character_bias`).** For i.i.d. Bernoulli(`tau`) noise `e`, the expected
+/-- Exact bias (`noisy_character_bias`). For i.i.d. Bernoulli(`tau`) noise `e`, the expected
 value of the Walsh character `(-1)^(a . e)` is exactly `(1 - 2 tau)^(wt a)`. The identity holds
 in every commutative ring. -/
 theorem noisy_character_bias {n : Nat} (τ : R) (a : Fin n → Bool) :
@@ -367,7 +367,7 @@ end Noisy
 
 section NoisyBound
 
-/-- **Bias bound (`noisy_character_bias_le`).** A character of weight at least `d` has noisy bias at
+/-- Bias bound (`noisy_character_bias_le`). A character of weight at least `d` has noisy bias at
 most `|1 - 2 tau|^d` when `|1 - 2 tau| <= 1`, for rational `tau`. -/
 theorem noisy_character_bias_le {n : Nat} (τ : Rat) (hτ : qabs (1 - 2 * τ) ≤ 1) (a : Fin n → Bool)
     (d : Nat) (hw : d ≤ wtB a) :
@@ -523,7 +523,7 @@ theorem IsTwoSidedIdeal.eq_top {I : Mat K n → Prop} (hI : IsTwoSidedIdeal I) {
   have := hI.mul_left B _ hOne
   rwa [Mat.mul_one] at this
 
-/-- **`matrix_ring_has_no_proper_two_sided_ideal`.** Every two-sided ideal of `M_n(K)` over a field
+/-- `matrix_ring_has_no_proper_two_sided_ideal`. Every two-sided ideal of `M_n(K)` over a field
 `K` is zero or everything. -/
 theorem matrix_ring_has_no_proper_two_sided_ideal (I : Mat K n → Prop) (hI : IsTwoSidedIdeal I) :
     (∀ A, I A → A = Mat.zero) ∨ (∀ A, I A) := by
@@ -534,7 +534,7 @@ theorem matrix_ring_has_no_proper_two_sided_ideal (I : Mat K n → Prop) (hI : I
     funext i j
     exact Classical.byContradiction (fun hne => h ⟨A, hA, i, j, hne⟩)
 
-/-- **`matrix_hom_injective_of_ne_zero`.** A map from `M_n(K)` to a ring that preserves sums and
+/-- `matrix_hom_injective_of_ne_zero`. A map from `M_n(K)` to a ring that preserves sums and
 products and is not identically zero is injective: `M_n(K)` has no nontrivial quotient. -/
 theorem matrix_hom_injective_of_ne_zero {S : Type v} [Ring S] (f : Mat K n → S)
     (hadd : ∀ A B, f (Mat.add A B) = f A + f B) (hmul : ∀ A B, f (Mat.mul A B) = f A * f B)
@@ -723,7 +723,7 @@ theorem tv_conv_le (p a b : G → Rat) (hp : ∀ z, 0 ≤ p z) (hp1 : esum G p =
       _ = esum G (fun w => qabs (a w - b w)) := by rw [esum_mul_right, hp1]; grind
   grind
 
-/-- **Theorem 4 (`nested_security`).** Let the view be `Z + M` with `Z ~ ramp` and `M ~ mask`
+/-- Theorem 4 (`nested_security`). Let the view be `Z + M` with `Z ~ ramp` and `M ~ mask`
 independent probability distributions on a finite abelian group.
 * If the ramp part is uniform, the view is exactly uniform for every mask distribution.
 * For every ramp distribution, the view is within `tv mask unif` of uniform, so two views (for
@@ -854,10 +854,10 @@ private theorem pw_one_eq {R : Type u} [CommRing R] : ∀ k : Nat, pw (1 : R) k 
   | 0 => rfl
   | k + 1 => by simp only [pw, pw_one_eq k]; exact Semiring.mul_one 1
 
-/-- **Theorem 5a (`cohort_intersection_expectation`).**
+/-- Theorem 5a (`cohort_intersection_expectation`).
     1. For any retention probability `ρ`, `expectedCohortIntersection B m ρ = 1 + (B - 1) * ρ^m`.
     2. For intra-epoch sticky `EpochDirectory` cohort pinning (`ρ = 1`, `1 ≤ B`), the expected
-       intersection size is **identically `B`** for every conversation length `m`! -/
+       intersection size is identically `B` for every conversation length `m`. -/
 theorem cohort_intersection_expectation {R : Type u} [CommRing R] (B m : Nat) (ρ : R) :
     expectedCohortIntersection B m ρ = 1 + ncast (B - 1) * (ρ ^ m) ∧
     (1 ≤ B → expectedCohortIntersection B m (1 : R) = ncast B) := by
@@ -929,15 +929,15 @@ private theorem cohort_drop_floor_aux {α : Type v} [DecidableEq α] (c0 : List 
     simp only [List.all_cons, List.length_cons, Nat.succ_mul]
     omega
 
-/-- **Theorem 5b (`sticky_vs_random_cohort_separation`).**
+/-- Theorem 5b (`sticky_vs_random_cohort_separation`).
     For any cohort size `B ≥ 2` and multi-turn horizon `m ≥ 1`:
     1. Whenever naive random retention `ρ_rand = (B - 1) / (U - 1)` satisfies `0 ≤ ρ_rand < 1 - c`
        (`c` the `StickyCohortGuard` per-epoch churn cap), random re-sampling strictly degrades
        expected anonymity relative to sticky `EpochDirectory` cohort pinning:
        `expectedCohortIntersection B m ρ_rand < expectedCohortIntersection B m (1 - c)`.
-    2. Against an **arbitrary** (even correlated/adversarial) churn schedule `epochs` where at most
+    2. Against an arbitrary (even correlated/adversarial) churn schedule `epochs` where at most
        `d_max` members of initial cohort `c0` (`c0.length = B`) depart per epoch, the deterministic
-       intersection `c0 ∩ ⋂ epochs` retains at least `B - epochs.length * d_max` members! -/
+       intersection `c0 ∩ ⋂ epochs` retains at least `B - epochs.length * d_max` members. -/
 theorem sticky_vs_random_cohort_separation {α : Type v} [DecidableEq α]
     (B m d_max : Nat) (hB : 2 ≤ B) (hm : 1 ≤ m)
     (ρ_rand c : Rat) (hρ0 : 0 ≤ ρ_rand) (hgap : ρ_rand < 1 - c)
@@ -960,15 +960,15 @@ theorem sticky_vs_random_cohort_separation {α : Type v} [DecidableEq α]
     rw [hc0] at h
     omega
 
-/-- **Theorem 5c (`deployed_b128_cohort_separation`).**
+/-- Theorem 5c (`deployed_b128_cohort_separation`).
     At deployed `CohortSize::B128` (`B = 128`, directory population `U = 4097`, `StickyCohortGuard`
     churn bound `c = 1 / 20`):
-    - Naive per-turn random re-sampling (`ρ_rand = 127 / 4096`) collapses to **strictly fewer than `2`**
-      expected survivors after just `T = 3` turns (`m = 2` transitions)!
-    - Intra-epoch sticky `EpochDirectory` pinning preserves **all `128`** members (`m = 2` and `m = 14`).
+    - Naive per-turn random re-sampling (`ρ_rand = 127 / 4096`) collapses to strictly fewer than `2`
+      expected survivors after just `T = 3` turns (`m = 2` transitions).
+    - Intra-epoch sticky `EpochDirectory` pinning preserves all `128` members (`m = 2` and `m = 14`).
     - Across `2` epoch boundaries (`5%` independent churn) sticky pinning retains `> 115` expected members
-      (deterministic worst-case floor `128 - 2 * 6 = 116`), and across `14` epoch boundaries (`15` epochs!)
-      retains `> 62` expected members! -/
+      (deterministic worst-case floor `128 - 2 * 6 = 116`), and across `14` epoch boundaries (`15` epochs)
+      retains `> 62` expected members. -/
 theorem deployed_b128_cohort_separation :
     expectedCohortIntersection 128 2 (127 / 4096 : Rat) < 2 ∧
     expectedCohortIntersection 128 2 (1 : Rat) = 128 ∧
@@ -1013,16 +1013,16 @@ theorem dotVec_honestMatVec {F : Type u} [Fld F] {K w : Nat}
     intro row; rw [mul_fsum]
   rw [fsum_congr hL, fsum_congr hR, fsum_comm]
 
-/-- **Theorem 6a (`postcommit_freivalds_exact_cheat_rate`).**
+/-- Theorem 6a (`postcommit_freivalds_exact_cheat_rate`).
     For any finite field `F` (`[Fld F] [DecidableEq F] [FinEnum F]`) and any Phase-1 adversary
-    `adv : (Fin K → F) → (Fin K → Fin w → F) → (Fin w → F)` committing `y := adv X W` **before**
+    `adv : (Fin K → F) → (Fin K → Fin w → F) → (Fin w → F)` committing `y := adv X W` before
     `γ : Fin w → F` is sampled:
-    1. **Honest Completeness (`0` false positives):** `dotVec (honestMatVec X W) γ = dotVec X (sparkProbe W γ)`
-       for **every** `γ ∈ F^w` (proved by `fsum_comm`, zero `P → P`!).
-    2. **Exact Schwartz–Zippel Fibre Cardinality:** Whenever `adv X W ≠ honestMatVec X W`, the
+    1. Honest Completeness (`0` false positives): `dotVec (honestMatVec X W) γ = dotVec X (sparkProbe W γ)`
+       for every `γ ∈ F^w` (proved by `fsum_comm`, zero `P → P`).
+    2. Exact Schwartz–Zippel Fibre Cardinality: Whenever `adv X W ≠ honestMatVec X W`, the
        accepting challenge set `{γ ∈ F^w | dotVec (adv X W) γ - dotVec X (sparkProbe W γ) = 0}` has
        exact cardinality `|F^w| / |F|` (`acceptCount * card F = card (Fin w → F)`), i.e. cheat
-       probability **identically `1 / |F|`**! -/
+       probability identically `1 / |F|`! -/
 theorem postcommit_freivalds_exact_cheat_rate
     {F : Type u} [Fld F] [DecidableEq F] [FinEnum F] {K w : Nat}
     (adv : (Fin K → F) → (Fin K → Fin w → F) → (Fin w → F))
@@ -1075,32 +1075,33 @@ theorem postcommit_freivalds_exact_cheat_rate
       _ = b := by rw [hinv, Semiring.one_mul]
   exact (card_eq_fibre_mul φ hAdd hSurj).symm
 
-/-- **Theorem 6b (`coded_kn_relay_disjoint_recovery`).**
-    Models `DRGCODE1` (`onion/crates/dregg-onion/src/coded.rs`) over `N` `3`-hop relay-disjoint
-    circuits (`relayAt : Fin N → Fin 3 → RelayId` pairwise distinct across all `(circuit, hop)` pairs):
-    1. Any `faultyRelays` of cardinality `≤ N - K` corrupts or drops **at most `faultyRelays.length ≤ N - K`
-       circuits**, leaving `≥ K` intact circuits!
-    2. From any `K` surviving evaluations `y_surv j = DropletSwarm.eval (List.ofFn msg) (α_surv j)`
-       at distinct points `α_surv : Fin K → F`, `DropletSwarm.interpolate` recovers `msg`
-       **uniquely and identically** in `1` tick with `0` retries! -/
+/-- A message coded over `N` circuits survives `N - K` bad relays (`onion/crates/dregg-onion/src/coded.rs`).
+
+Circuit `c` runs over the relays `relayAt c 0 .. relayAt c 2`, no relay serves twice, and `c` carries the evaluation
+at `α c` of the polynomial with coefficients `msg`. A faulty relay may do anything to the circuits it is on (`hit`);
+what arrives on the others is what was sent. Then:
+
+* at most one circuit is hit per faulty relay;
+* some `K` circuits are not hit;
+* any `K` distinct circuits that are not hit give back `msg`, by interpolation of what arrived on them. -/
 theorem coded_kn_relay_disjoint_recovery
     {F : Type u} [Fld F] [DecidableEq F] {RelayId : Type v} [DecidableEq RelayId]
     {K N : Nat} (hKN : K ≤ N)
     (relayAt : Fin N → Fin 3 → RelayId)
     (hDisjoint : ∀ c₁ h₁ c₂ h₂, relayAt c₁ h₁ = relayAt c₂ h₂ → c₁ = c₂ ∧ h₁ = h₂)
     (faultyRelays : List RelayId) (hFaults : faultyRelays.length ≤ N - K)
-    (msg : Fin K → F)
-    (α_surv : Fin K → F) (hα_inj : Function.Injective α_surv) :
+    (msg : Fin K → F) (α : Fin N → F) (hα : Function.Injective α) (arrived : Fin N → F) :
     let hit : Fin N → Bool := fun c =>
       decide (relayAt c 0 ∈ faultyRelays ∨ relayAt c 1 ∈ faultyRelays ∨ relayAt c 2 ∈ faultyRelays)
-    let badCircuits := (List.finRange N).filter hit
-    let goodCircuits := (List.finRange N).filter (fun c => !hit c)
-    let y_surv : Fin K → F := fun j => DropletSwarm.eval (List.ofFn msg) (α_surv j)
-    let recovered : Fin K → F := fun t => DropletSwarm.coef (DropletSwarm.interpolate α_surv y_surv) t.val
-    badCircuits.length ≤ faultyRelays.length ∧
-    K ≤ goodCircuits.length ∧
-    recovered = msg := by
-  intro hit badCircuits goodCircuits y_surv recovered
+    (∀ c, hit c = false → arrived c = DropletSwarm.eval (List.ofFn msg) (α c)) →
+    ((List.finRange N).filter hit).length ≤ faultyRelays.length ∧
+    (∃ pick : Fin K → Fin N, Function.Injective pick ∧ ∀ j, hit (pick j) = false) ∧
+    (∀ pick : Fin K → Fin N, Function.Injective pick → (∀ j, hit (pick j) = false) →
+      (fun t : Fin K => DropletSwarm.coef
+        (DropletSwarm.interpolate (fun j => α (pick j)) (fun j => arrived (pick j))) t.val) = msg) := by
+  intro hit hArrived
+  let badCircuits := (List.finRange N).filter hit
+  let goodCircuits := (List.finRange N).filter (fun c => !hit c)
   let wit : Fin N → RelayId := fun c =>
     if relayAt c 0 ∈ faultyRelays then relayAt c 0
     else if relayAt c 1 ∈ faultyRelays then relayAt c 1
@@ -1137,20 +1138,36 @@ theorem coded_kn_relay_disjoint_recovery
         cases hit x <;> simp_all <;> omega
     rw [hsum, List.length_finRange]
   have hGoodGe : K ≤ goodCircuits.length := by omega
-  have hListEq : List.ofFn recovered = List.ofFn msg := by
-    apply DropletSwarm.eq_of_agree ((List.finRange K).map α_surv)
-      (DropletSwarm.nodup_map_inj α_surv hα_inj (List.nodup_finRange K)) _ _
-      (by simp) (by simp)
-    intro s hs
-    obtain ⟨j, _, rfl⟩ := List.mem_map.mp hs
-    dsimp only [recovered]
-    rw [DropletSwarm.eval_ofFn_coef _ K _ (DropletSwarm.length_interpolate_le α_surv y_surv),
-        DropletSwarm.eval_interpolate hα_inj]
-  have hRecEq : recovered = msg := by
+  have hGoodNd : goodCircuits.Nodup := (List.nodup_finRange N).filter _
+  refine ⟨hBadLe, ⟨fun j => goodCircuits[j.val]'(Nat.lt_of_lt_of_le j.isLt hGoodGe), ?_, ?_⟩, ?_⟩
+  · intro a b hab
+    rcases Nat.lt_trichotomy a.val b.val with h | h | h
+    · exact absurd hab (List.pairwise_iff_getElem.mp hGoodNd _ _ _ (Nat.lt_of_lt_of_le b.isLt hGoodGe) h)
+    · exact Fin.ext h
+    · exact absurd hab.symm (List.pairwise_iff_getElem.mp hGoodNd _ _ _ (Nat.lt_of_lt_of_le a.isLt hGoodGe) h)
+  · intro j
+    have hm := (List.mem_filter.mp
+      (List.getElem_mem (l := goodCircuits) (Nat.lt_of_lt_of_le j.isLt hGoodGe))).2
+    simpa using hm
+  · intro pick hPick hOk
+    let pts : Fin K → F := fun j => α (pick j)
+    let vals : Fin K → F := fun j => arrived (pick j)
+    have hPts : Function.Injective pts := fun a b h => hPick (hα h)
+    let recovered : Fin K → F := fun t => DropletSwarm.coef (DropletSwarm.interpolate pts vals) t.val
+    have hListEq : List.ofFn recovered = List.ofFn msg := by
+      apply DropletSwarm.eq_of_agree ((List.finRange K).map pts)
+        (DropletSwarm.nodup_map_inj pts hPts (List.nodup_finRange K)) _ _
+        (by simp) (by simp)
+      intro s hs
+      obtain ⟨j, _, rfl⟩ := List.mem_map.mp hs
+      dsimp only [recovered]
+      rw [DropletSwarm.eval_ofFn_coef _ K _ (DropletSwarm.length_interpolate_le pts vals),
+        DropletSwarm.eval_interpolate hPts]
+      exact hArrived (pick j) (hOk j)
+    show recovered = msg
     funext i
     have := congrArg (fun l => l[i.val]?) hListEq
     simpa [List.getElem?_ofFn] using this
-  exact ⟨hBadLe, hGoodGe, hRecEq⟩
 
 end PostCommitAndCodedOnion
 

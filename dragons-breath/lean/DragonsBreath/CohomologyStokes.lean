@@ -126,7 +126,7 @@ theorem pair_bd2_d1 (σ : Fin nF → R) (ψ : Fin nE → R) :
 /-- A closed 1-chain. -/
 def IsCycle (γ : Fin nE → R) : Prop := bd1 C γ = fun _ => 0
 
-/-- **Zero-noise gauge cancellation.** A closed 1-chain pairs to zero with every coboundary. -/
+/-- Zero-noise gauge cancellation. A closed 1-chain pairs to zero with every coboundary. -/
 theorem coboundary_vanishes_on_cycles (γ : Fin nE → R) (hγ : IsCycle C γ) (φ : Fin nV → R) :
     pair nE γ (d0 C φ) = 0 := by
   rw [← pair_bd1_d0, hγ]
