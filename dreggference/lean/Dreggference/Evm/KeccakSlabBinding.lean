@@ -268,7 +268,7 @@ theorem parse_sound (hf : fns[fnReject]? = some fReject) (hr : fnReject < rank) 
   refine hoare_weaken (fun _ h => h) (fun s ⟨_, hs⟩ => ⟨F7, ⟨vk7, vl7, p7, ⟨n, n7, by show 4 + _ + (wordAt' ctx.calldata 100 - 4 - keyLength ctx.calldata) = _; omega, h2⟩, d7, s7⟩, hs⟩) (fun _ h => h)
     (need_sound hf hr (ev_and (ev_gt (ev_ld (by decide) d7) (ev_push (by decide))) (ev_gt (ev_ld (by decide) s7) (ev_push (by decide)))) (by decide))
 
-theorem bind_sound (hf : fns[fnReject]? = some fReject) (hr : fnReject < rank) (hl : ctx.calldata.length < 2 ^ 128) {F : Nat → UInt8} (h : Parsed ctx.calldata F) :
+theorem bind_sound (hf : fns[fnReject]? = some fReject) (hr : fnReject < rank) {F : Nat → UInt8} (h : Parsed ctx.calldata F) :
     EvmHoare fns ctx rank hidden (Line w F []) (fun s => Bound ctx.calldata ∧ ∃ G, Line w G [] s) (Fin C) bindEnvelope := by
   have hk := keyLength_lt ctx.calldata
   obtain ⟨n, hn, hfit, hin⟩ := h.pLen
@@ -379,7 +379,7 @@ theorem main_sound (tier qe qo pow : Nat) (hf : fns[fnReject]? = some fReject) (
   refine hoare_weaken (P := Branch (Line w G []) (fun _ => False)) (fun s hs => P3WideRead.branch_st (fun _ t ht => ht) (fun h _ _ => by cases h) hs) (fun _ h => h) (fun _ h => h)
     (hoare_if fin_halt (fun _ _ h _ _ => h) ?_ (fun _ h => h.elim))
   refine hoare_seq (parse_sound hf hr hl G) fun s ⟨H, hp, hs⟩ => ?_
-  refine (hoare_seq (bind_sound hf hr hl hp) fun s ⟨b, _, _⟩ => given b _ (fun _ => True) s trivial) s hs
+  refine (hoare_seq (bind_sound hf hr hp) fun s ⟨b, _, _⟩ => given b _ (fun _ => True) s trivial) s hs
 
 /-- `accepts_bound` at any tier. -/
 theorem accepts_bound_at (tier : Nat) {code : ByteArray} (hcomp : (keccakSlabVerifierAt tier).compile = .ok code)

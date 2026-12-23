@@ -795,7 +795,7 @@ theorem round_sum {α : Type} (G : R) (W : Nat → R) (l : List α) (P : α → 
 
 variable (u v : List R)
 
-theorem lit_rounds (p' : Nat) (hp : p' < 2) (l : Lit) :
+theorem lit_rounds (p' : Nat) (l : Lit) :
     sumTo (fun r => mul (roundW u (r + 3)) (litVal u (22 + p') r l)) 24 = byRoundV u l := by
   cases l with
   | zero => exact sumTo_eq_zero _ fun r _ => mul_zero _
@@ -881,7 +881,7 @@ theorem dummyConst_lanes (two : ∀ x : R, add x x = zero)
     rw [rowAt_dummy _ p' r j hp hr hj, gate_dummy u hu (hx r hr), row_const_dummy two u hu g (hx r hr)]
   rw [sumTo_congr 24 e, round_sum]
   refine congrArg (mul _) (total_map_congr fun s _ => ?_)
-  rw [lit_rounds u p' hp]
+  rw [lit_rounds u p']
 
 /-- **The dummy rounds' matrix**, lane by lane, summed over the rounds. -/
 theorem dummyMatrix_lanes (two : ∀ x : R, add x x = zero)

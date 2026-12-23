@@ -101,8 +101,8 @@ theorem units_after (τ : St) : (unitsE 1).ev ctx τ = (stepAt ctx τ).after 0 :
   simp only [Nat.mul_one, Nat.reduceAdd] at u
   rw [u, StepOpening.after, ite_eq_left rfl]; rfl
 
-theorem verdict_after (τ : St) {ly : Nat} (h : ly ≠ 0) (hv : (at' 10 0 10).ev ctx τ < 256) : (verdictE (at' 10 0 10)).ev ctx τ = (stepAt ctx τ).after ly := by
-  rw [verdictE_ev hv, StepOpening.after, ite_eq_right h]; rfl
+theorem verdict_after (τ : St) {ly : Nat} (h : ly ≠ 0) : (verdictE (at' 10 0 10)).ev ctx τ = (stepAt ctx τ).after ly := by
+  rw [verdictE_ev, StepOpening.after, ite_eq_right h]; rfl
 
 /-- The range checks of an opened step. -/
 theorem stepConds_ev {τ : St} (h : (allE stepConds).ev ctx τ ≠ 0) : (stepAt ctx τ).Ok := by
@@ -142,7 +142,7 @@ theorem opened_states {τ : St} {Q : St → Prop} {c : Cmd} (hv : (at' 10 0 10).
     show wp ctx Z True _ Q (St.set _ 17 _)
     rw [e]
     refine rest _ _ hx' ?_
-    rw [verdict_after _ h0 (by rw [at_set (by decide), at_set (by decide), at_set (by decide)]; exact hv), stepAt_set (by decide), stepAt_set (by decide), stepAt_set (by decide)]
+    rw [verdict_after _ h0, stepAt_set (by decide), stepAt_set (by decide), stepAt_set (by decide)]
   · have h0 : τ.v 12 = 0 := h0
     refine rest _ _ (by rw [h0]; exact hx.trans (inputE_step τ)) ?_
     rw [h0, hy, units_after, stepAt_set (by decide)]

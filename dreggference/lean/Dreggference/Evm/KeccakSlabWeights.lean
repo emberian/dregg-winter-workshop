@@ -328,7 +328,7 @@ structure RowsDone (data : Bytes) (L : Lay) (N M W O T : Nat) (eI eW : Nat → F
   same : Same (rowD L) μ ν
 
 theorem row_wp {L : Lay} {N M W O T i : Nat} {eI eW : Nat → F} {μ ν : Mem} (hΓ : Γ 1 = some mulSpec) (hrank : fnReject < rank) (lay : L.Ok N W) (cx : Ctx L N M W O T eI eW μ)
-    (hN : N ≤ 2 ^ 14) (hO : O < 2 ^ 64) (hT : T < 2 ^ 63) (hM : M < 2 ^ 32) (hi : i < N) (rd : RowsDone data L N M W O T eI eW μ i ν) :
+    (hN : N ≤ 2 ^ 14) (hO : O < 2 ^ 64) (hT : T < 2 ^ 63) (hi : i < N) (rd : RowsDone data L N M W O T eI eW μ i ν) :
     rowS.wp data Γ rank (RowsDone data L N M W O T eI eW μ (i + 1)) ν := by
   have o : ∀ i, i < 1000 → i < 2 ^ 64 := fun i h => Nat.lt_trans h (by decide)
   have cν := cx.same lay rd.same
@@ -465,7 +465,7 @@ theorem weights_wp {L : Lay} {N M W O T : Nat} {eI eW : Nat → F} {μ : Mem} (h
     refine ⟨rd.le, ⟨o 181 (by decide), o 184 (by decide)⟩, ?_⟩
     rw [lt_ev (show (X.r (R 53)).ev data ν = i from rd.row) (show (X.r (R 56)).ev data ν = N from (cx.same lay rd.same).rg.rows), ite01]
   · intro i ν _ hi rd
-    exact row_wp hΓ hrank lay cx hN hO hT hM hi rd
+    exact row_wp hΓ hrank lay cx hN hO hT hi rd
   · intro ν rd
     refine ⟨hrank, by decide, ⟨o 667 (by decide), o 185 (by decide)⟩, fun hl => ?_⟩
     have last : offAt data O (3 * N) = M :=

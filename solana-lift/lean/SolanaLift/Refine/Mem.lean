@@ -651,8 +651,7 @@ variable {cfg : Svm.MemCfg} {j : GuestMem} {s : Svm.Memory} (hm : MemRel cfg j s
   (w : MemWidth) {vaddr : UInt64} {off : Nat} (val : UInt64)
 include hm
 
-theorem stack_store_at (hl : s.translate cfg vaddr (memSz w).bytes true = some ⟨.stack, off⟩)
-    (hfit : off + w.bytes.toNat ≤ j.stack.data.size) :
+theorem stack_store_at (hl : s.translate cfg vaddr (memSz w).bytes true = some ⟨.stack, off⟩) :
     ∃ l, s.translate cfg vaddr (memSz w).bytes true = some l ∧
       MemRel cfg { j with stack := { j.stack with data := writeBytesLE j.stack.data off w val } }
         (s.store l (memSz w).bytes val) :=
@@ -719,7 +718,7 @@ theorem stack_store (hng : cfg.stackGaps = false) (h : j.stack.offsetOf vaddr w.
   obtain ⟨hreg, hoff, hfit⟩ := window_addr hm.stack (R := 2) rfl (by decide) h (memSz_pos w)
   obtain ⟨-, -, hfit'⟩ := offsetOf_some h
   rw [Nat.zero_add] at hoff
-  exact stack_store_at hm w val (translate_stack cfg s true hng hreg hoff (by rw [memSz_bytes]; omega)) hfit'
+  exact stack_store_at hm w val (translate_stack cfg s true hng hreg hoff (by rw [memSz_bytes]; omega))
 
 theorem stack_store_gapped (hg : cfg.stackGaps = true)
     (h : j.stack.offsetOfGapped 4096 vaddr w.bytes = some off) :
@@ -738,7 +737,7 @@ theorem stack_store_gapped (hg : cfg.stackGaps = true)
   have := translate_stack_gapped cfg s true (n := (memSz w).bytes) hg hreg (by rw [hoff]; simp)
     hev (by rw [memSz_bytes]; omega)
   rw [← hphys] at this
-  exact stack_store_at hm w val this hfit
+  exact stack_store_at hm w val this
 
 
 end stores

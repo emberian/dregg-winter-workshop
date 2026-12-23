@@ -445,6 +445,7 @@ section
 variable {a b c : Nat} (ha : a < 2 ^ 64) (hb : b < 2 ^ 64) (hc : c < 2 ^ 64)
 include ha hb hc
 
+omit hc in
 theorem pair1_three : pair1 (three a b c) = two a b := by
   apply Nat.eq_of_testBit_eq; intro p
   rw [testBit_two (Nat.lt_trans ha (by decide))]
@@ -511,7 +512,7 @@ theorem mulWord_three {a0 a1 a2 b0 b1 b2 : Nat} (h0 : a0 < 2 ^ 64) (h1 : a1 < 2 
   have rl := Dsig.BinField.GF64.reduce128_lt
   have c3 := x (w (b := b2) h1) (w (b := b1) h2)
   have c4 := w (b := b2) h2
-  simp only [mulWord, pair1_three h0 h1 h2, pair1_three g0 g1 g2, pair2_three h0 h1 h2, pair2_three g0 g1 g2, pair3_three h0 h1 h2, pair3_three g0 g1 g2,
+  simp only [mulWord, pair1_three h0 h1, pair1_three g0 g1, pair2_three h0 h1 h2, pair2_three g0 g1 g2, pair3_three h0 h1 h2, pair3_three g0 g1 g2,
     slot_product h0 h1 g0 g1, slot_product h1 h2 g1 g2, slot_product h2 h0 g2 g0, two_low (w (b := b1) h1), two_low (w (b := b2) h2), two_high (w (b := b1) h1), two_high (w (b := b2) h2)]
   rw [shl_two (x c3 c4), show ∀ q r : Nat, q ^^^ two 0 r = two q 0 ^^^ two 0 r from fun q r => by rw [show two q 0 = q by unfold two; omega],
     two_xor c3 (by decide), two_xor (w h0) (by simpa using c3), Nat.xor_zero, Nat.zero_xor, lanes (x (w h0) c3) (x (x (w h0) (w h1)) (x c3 c4)),

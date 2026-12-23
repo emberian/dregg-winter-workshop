@@ -170,7 +170,7 @@ theorem one_byte (n : Nat) : (abi [n * 2 ^ 248 % 2 ^ 256]).take 1 = [UInt8.ofNat
   simp only [abi, List.flatMap_cons, List.flatMap_nil, List.append_nil]
   rw [word_toNat (by simp)]; rfl
 
-theorem verdictE_ev {e : Exp} (h : e.ev ctx σ < 256) : (verdictE e).ev ctx σ = keccakNat [UInt8.ofNat (e.ev ctx σ)] := by
+theorem verdictE_ev {e : Exp} : (verdictE e).ev ctx σ = keccakNat [UInt8.ofNat (e.ev ctx σ)] := by
   rw [verdictE, ev_hash]; simp only [Args.ofList, Args.ev]; rw [ev_shl _ _ (by omega), one_byte]
 
 theorem inputE_ev (b : Fin 48) (o : Nat) : (inputE b o).ev ctx σ = (openAt ctx σ b o).input := by
@@ -181,7 +181,7 @@ theorem digestE_ev {b : Fin 48} {o : Nat} (h : (openAt ctx σ b o).verdict < 256
     (digestE p b o).ev ctx σ = ((openAt ctx σ b o).claim p.model p.policy).digest := by
   rw [digestE, ev_hash]
   simp only [Args.ofList, Args.ev]
-  rw [abi_take (by simp), inputE_ev, verdictE_ev h, ev_lit, ev_lit, ev_lit, Nat.mod_eq_of_lt p.keys_lt.2.2.2.1, Nat.mod_eq_of_lt p.keys_lt.2.2.2.2]
+  rw [abi_take (by simp), inputE_ev, verdictE_ev, ev_lit, ev_lit, ev_lit, Nat.mod_eq_of_lt p.keys_lt.2.2.2.1, Nat.mod_eq_of_lt p.keys_lt.2.2.2.2]
   rfl
 
 end
