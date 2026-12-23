@@ -300,7 +300,7 @@ try {
   // --- Shielded notes, spent by a proof made in the extension ---
   step('Shielded notes');
   const mineNotes = [await pay(to.address, "5000000000", "0", "05"), await pay(to.address, "3000000000", "0", "06"), await pay(to.address, "900", "7", "07")];
-  const of = { account: fill(32, 0xc5), asset: "7", pool: fill(32, 0xb0) + fill(18, 0), slack: ["4096", "4096"], floor: "1000", profile: "everyday80",
+  const of = { account: fill(32, 0xc5), asset: "7", pool: fill(32, 0xb0) + fill(18, 0), slack: ["4096", "4096"], floor: "1000", epochSlots: "16", profile: "everyday80",
     leaves: [fill(32, 1), fill(32, 2), ...mineNotes.map(r => r.commitment)], spent: [], records: mineNotes };
   // From another tab: a tab may ask 30 times a minute.
   const other = await context.newPage();

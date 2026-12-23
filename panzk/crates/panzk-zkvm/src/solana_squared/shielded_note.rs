@@ -52,7 +52,14 @@ pub struct ShieldedKey {
     /// The least lamports and the least tokens a swap moves: the price of a few units is all rounding (Lean
     /// `tooth_price_of_a_dust_order`).
     pub floor: u64,
+    /// Slots of a nullifier epoch (`super::routed_nullifiers`).
+    pub epoch_slots: u64,
 }
+
+/// The nullifiers' ladder of every shielded account (`shielded_amm::LADDER`): runs of up to `2^8` epochs, blocks of up to `2^16`
+/// values.
+pub const LADDER_LEVELS: u32 = 8;
+pub const LADDER_DEPTH: usize = 16;
 
 /// The digests of the circuits of a spend and of a clearing, for who holds neither circuit. The tests of `prover-wasm` hold them against
 /// the circuits.
@@ -72,8 +79,16 @@ pub const CIRCUITS: [Digest; 2] = [
 impl ShieldedKey {
     /// The key's digest, for the digests of the spend circuit and the clearing circuit.
     pub fn digest_of(&self, circuits: [&Digest; 2]) -> Digest {
-        let w: Vec<u8> = [self.asset, self.slack[0], self.slack[1], self.floor].iter().flat_map(|w| w.to_le_bytes()).collect();
-        digest50(b"solana-squared.vk.shielded/v1", &[circuits[0], circuits[1], &self.pool, &w])
+        let w: Vec<u8> = [self.asset, self.slack[0], self.slack[1], self.floor, self.epoch_slots, LADDER_LEVELS as u64, LADDER_DEPTH as u64]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        digest50(b"solana-squared.vk.shielded/v2", &[circuits[0], circuits[1], &self.pool, &w])
+    }
+
+    /// The nullifier epoch of a slot.
+    pub fn epoch(&self, slot: u64) -> u64 {
+        slot / self.epoch_slots.max(1)
     }
 }
 

@@ -47,6 +47,8 @@ const VAULT: [u8; 32] = [0xc0; 32];
 const USD: u64 = 7_777;
 /// Lamports a batch's proposer takes of a swap.
 const FEE: u64 = 5_000;
+/// Slots of a nullifier epoch: a batch is a slot.
+const EPOCH_SLOTS: u64 = 16;
 const START: Pool = Pool { lamports: 400_000_000_000, tokens: 90_000_000_000, fees: 0, withheld: 0 };
 /// What the faucet has, and pays at once: lamports, and base units of the token.
 const FAUCET: [u64; 2] = [1 << 50, 1 << 50];
@@ -169,8 +171,8 @@ impl Desk {
         };
         let faucet = SigningKey::from_bytes(&seed()?);
         let payer = faucet.verifying_key().to_bytes();
-        let key = ShieldedKey { asset: USD, pool: solana_key(&POOL), slack: [1 << 12; 2], floor: 1_000 };
-        let notes = Shielded::new(key, of.instance(), key_of(&NOTES));
+        let key = ShieldedKey { asset: USD, pool: solana_key(&POOL), slack: [1 << 12; 2], floor: 1_000, epoch_slots: EPOCH_SLOTS };
+        let notes = Shielded::new(key, of.instance(), key_of(&NOTES), 0);
         let account = |desc: &VkDesc, commitment: Root, tokens: u64| {
             let port = vec![(NATIVE, 0), (USD, tokens as i128)];
             Account::Vk(VkAccount { vk: wide(&vk_of(desc)), floor: None, commitment: wide(&commitment), port, nonce: 0 })
@@ -252,7 +254,7 @@ impl Desk {
         let hashes = |l: &[Hash]| l.iter().map(|h| Hex(*h)).collect::<Vec<_>>().write();
         let account = object([
             ("account", Hex(NOTES).write()), ("asset", Num(k.asset).write()), ("pool", Hex(k.pool).write()), ("slack", k.slack.map(Num).write()),
-            ("floor", Num(k.floor).write()), ("profile", Value::Text("everyday80".into())), ("leaves", hashes(&s.leaves)), ("spent", hashes(&s.spent)),
+            ("floor", Num(k.floor).write()), ("epochSlots", Num(k.epoch_slots).write()), ("profile", Value::Text("everyday80".into())), ("leaves", hashes(&s.leaves)), ("spent", hashes(&s.spent)),
             ("records", s.records.write()),
         ]);
         let pool = object([("lamports", Num(s.pool.lamports).write()), ("tokens", Num(s.pool.tokens).write())]);
@@ -286,7 +288,7 @@ impl Desk {
         let (salt, keys) = (amm::shield_salt(&notes, nonce), vec![key_of(&payer), key_of(&NOTES)]);
         let tx = tx_of(&salt, &[], keys.iter().copied());
         let cms: Vec<Hash> = notes.iter().map(|n| n.commitment()).collect();
-        let m = self.now.notes.shield(notes, nonce, Opening { exits: vec![], keys: keys.clone() })?;
+        let m = self.now.notes.shield(notes, nonce, Opening { exits: vec![], keys: keys.clone() }, b.ledger().slot)?;
         let pays = claimed(keys[0], [1, 0, 0, 0], PAYS.map(|n| -(n as i64)));
         let digest = b.leg_digest(&tx, &keys[0], &pays.commitment, &pays.moves).ok_or("the faucet's account")?;
         let signature = self.faucet.sign(&wide(&digest)).to_bytes();
@@ -341,7 +343,7 @@ impl Desk {
         // One transaction: the shielded account gives the pool its net order.
         let (salt, keys) = (self.salt(), [key_of(&NOTES), key_of(&POOL)]);
         let tx = tx_of(&salt, &[], keys.into_iter());
-        let (com, moved) = self.now.notes.swapped(&intents, &c)?;
+        let (com, moved) = self.now.notes.swapped(&intents, &c, b.ledger().slot)?;
         let st = self.now.notes.statement(b.ledger(), &tx, &com, moved).ok_or("the shielded account")?;
         let m = self.now.notes.swap(&st, intents, &c, PROFILE, seed()?)?;
         let (pool, leg) = fission::prove(&pool_key(), &self.now.pool, &[c.ask], PROFILE, seed()?).map_err(why)?;
@@ -362,7 +364,7 @@ impl Desk {
         let out = lamports.checked_add(fee).filter(|n| *n < LIMIT && lamports != 0).ok_or("an amount")?;
         self.check(&spend, out, &exit_binding(&self.now.notes.scope(), &to, lamports, fee))?;
         let (mut b, salt, made, nfs) = (self.batch(), self.salt(), spend.made, spend.nullifiers);
-        let m = self.now.notes.exited(spend, to, lamports, fee, salt)?;
+        let m = self.now.notes.exited(spend, to, lamports, fee, salt, b.ledger().slot)?;
         let legs = vec![claimed(key_of(&NOTES), m.after.commitment(), m.moved)];
         b.transaction(&Transaction { salt, legs, exits: vec![(to, lamports)], fee, writes: vec![] }).map_err(why)?;
         let mut next = State { notes: m.after, ..self.now.clone() };

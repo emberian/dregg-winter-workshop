@@ -20,6 +20,15 @@
 //! **What an observer sees** of a swap is the order the account gave the pool and what it was paid, the fee, how many owners
 //! there were, their nullifiers and the new notes' commitments. No amount, direction, limit or owner of any of them is in a
 //! leg. An owner that is alone in a batch trades the batch's amount: what is hidden is who among the owners traded what.
+//!
+//! **Nullifiers** are horizon-routed ([`super::routed_nullifiers`], Lean `PanZk.Pool.RoutedNullifiers` and its `Step`): time is
+//! cut into epochs of [`ShieldedKey::epoch_slots`] slots, and a spend's nullifier `nf` routes the value
+//! `routed_nullifier(nf, l, e >> l)` into one block of each level `l` of a ladder. The account keeps the values of its two active
+//! epochs, one root per open block and a map of closed blocks' roots, not every nullifier there ever was. A leg that spends shows
+//! each nullifier unspent since the account's first epoch by at most `2 m` interval openings against closed roots, for an account
+//! younger than `2^m` epochs ([`Routed`]). Every spend names that first epoch as its note's birth: it is a lower bound of every
+//! note's (Lean `bornOk`), so a spend cannot skip the block where its note was spent before (Lean `late_born_double_spend`), and
+//! all spends at one epoch open the same blocks, which says nothing of a note's age.
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -28,22 +37,25 @@ use dreggference_wire::pool_spend::quad_node_hash;
 use dreggference_wire::pool5::{DrgPool5Note, POOL5_QUAD_DEPTH, POOL5_QUAD_ZERO_HASHES, SparsePool5Tree, pool5_nullifier};
 use dsig_binfield::{BinZkProfile, Destination};
 use dsig_field::rng::XofRng;
+use dsig_sheetpan::sorted_gap_nft::BatchInsertWitness;
 use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit};
 
 use super::fission::{self, Ask, Book, Order, Pool, PoolKey};
-use super::shielded_note::{TERMS_TAG, exit_binding, exit_notes, intent_notes, swap_binding};
+use super::routed_nullifiers::{Block, Refusal, RoutedArchive, RoutedParams, RoutedVerifier, SpendTx, closing, cover};
+use super::shielded_note::{LADDER_DEPTH, LADDER_LEVELS, TERMS_TAG, exit_binding, exit_notes, intent_notes, swap_binding};
 pub use super::shielded_note::{
     Hash, NoteRecord, Offer, Owned, ShieldedKey, Spending, bytes, note_asset, owner_of, pay_to, receive, scope, words,
 };
 pub use super::shielded_spend::{Spend, spend_circuit};
 use super::step::{LIMIT, Ledger, Root, short, tx_of, wide};
 use super::tape::Tape;
-use super::tree::Trie;
 use super::{Asset, Delta, Digest, Key, LegStatement, NATIVE};
 use crate::bushel_host::digest50;
 
 /// The intents one proof clears.
 pub const SLOTS: usize = 8;
+/// The nullifiers' ladder ([`super::shielded_note::LADDER_LEVELS`], [`super::shielded_note::LADDER_DEPTH`]).
+pub const LADDER: RoutedParams = RoutedParams { levels: LADDER_LEVELS, depth: LADDER_DEPTH };
 /// Roots a note may be spent under: the last ones.
 pub const ANCHORS: usize = 32;
 const NOTE_TAG: &[u8] = b"DRGPN5\x01";
@@ -116,29 +128,69 @@ impl Frontier {
     }
 }
 
-/// A shielded account's state as its receiver needs it: of the nullifiers, the part a leg asks about.
-#[derive(Clone, Debug, Default)]
+/// What shows one nullifier unspent and records it: its history at the leg's epoch (`tx.nk` is the nullifier), and the insertions
+/// of its routed values into the open blocks of levels `0..=L`.
+#[derive(Clone, Debug)]
+pub struct Routed {
+    pub tx: SpendTx,
+    pub inserts: Vec<BatchInsertWitness>,
+}
+
+impl Routed {
+    /// Bytes of the openings, roots and insertion witnesses.
+    pub fn witness_bytes(&self) -> usize {
+        let insert = |w: &BatchInsertWitness| {
+            16 + 50 * 2 + w.runs.iter().map(|r| 8 + 100 + 50 * r.nullifiers.len()).sum::<usize>()
+                + w.updates.iter().map(|u| 8 + 200 + 50 * u.siblings.len()).sum::<usize>()
+        };
+        self.tx.witness_bytes() + self.inserts.iter().map(insert).sum::<usize>()
+    }
+}
+
+/// A shielded account's state as its receiver needs it: of the closed nullifier blocks, the part a leg asks about. The nullifiers'
+/// first epoch is the account's: no note of it is older, and every spend names it as its note's birth.
+#[derive(Clone, Debug)]
 pub struct View {
     pub notes: Frontier,
     /// The last roots, newest last.
     pub anchors: Vec<Hash>,
-    pub spent: Trie,
+    pub nullifiers: RoutedVerifier,
 }
 
 impl View {
-    pub fn commitment(&self) -> Root {
-        let left: Vec<u8> = (0..POOL5_QUAD_DEPTH).flat_map(|l| self.notes.left[l][..self.notes.digit(l)].concat()).collect();
-        let parts: [&[u8]; 4] = [&self.notes.next.to_le_bytes(), &left, self.anchors.as_flattened(), &self.spent.root()];
-        short(&digest50(b"solana-squared.shielded/v1", &parts))
+    /// The state of an account with no notes, whose first nullifier epoch is `born`.
+    pub fn new(born: u64) -> Self {
+        View { notes: Frontier::default(), anchors: Vec::new(), nullifiers: RoutedVerifier::starting(LADDER, born) }
     }
 
-    fn spend(&mut self, nf: &Hash) -> Result<(), String> {
-        let k = wide(&words(nf));
-        match self.spent.get(&k) {
-            Some(None) => self.spent.put(&k, [1; 32]).ok_or("a nullifier's place".into()),
-            Some(Some(_)) => Err("a note spent before".into()),
-            None => Err("a nullifier the state's part does not answer for".into()),
+    pub fn commitment(&self) -> Root {
+        let left: Vec<u8> = (0..POOL5_QUAD_DEPTH).flat_map(|l| self.notes.left[l][..self.notes.digit(l)].concat()).collect();
+        let parts: [&[u8]; 4] = [&self.notes.next.to_le_bytes(), &left, self.anchors.as_flattened(), &self.nullifiers.commitment()];
+        short(&digest50(b"solana-squared.shielded/v2", &parts))
+    }
+
+    /// Close every nullifier epoch before `epoch`.
+    fn advance(&mut self, epoch: u64) -> Result<(), String> {
+        self.nullifiers.advance_to(epoch).map_err(|e| format!("a rollover of the nullifiers: {e:?}"))
+    }
+
+    /// Spend `nfs`, each with its history (`routed`, in order): accepted against the state (Lean `bornOk` and `acceptsB`), then
+    /// recorded by verified insertions.
+    fn spend(&mut self, nfs: &[Hash], routed: &[Routed]) -> Result<(), String> {
+        if nfs.len() != routed.len() {
+            return Err("a nullifier without its history, or a history without its nullifier".into());
         }
+        for (nf, r) in nfs.iter().zip(routed) {
+            if r.tx.nk != *nf {
+                return Err("a history of another nullifier".into());
+            }
+            self.nullifiers.accept(&r.tx).map_err(|e| match e {
+                Refusal::Born => "a birth epoch other than the account's".to_string(),
+                e => format!("a note spent before, or its history: {e:?}"),
+            })?;
+            self.nullifiers.commit(&r.tx, &r.inserts).map_err(|e| format!("a nullifier's insertion: {e:?}"))?;
+        }
+        Ok(())
     }
 
     fn add(&mut self, cms: impl IntoIterator<Item = Hash>) -> Result<(), String> {
@@ -289,13 +341,15 @@ pub struct Buy {
     pub until: u64,
     pub owner: Hash,
     pub salt: [u8; 24],
+    /// The shielded account that makes the note.
+    pub shielded: Root,
 }
 
 impl Buy {
     /// The recipient of the child's exit of [`Self::spends`] lamports.
     pub fn digest(&self) -> Root {
         let w: Vec<u8> = [self.asset, self.lamports, self.least, self.fee, self.until].iter().flat_map(|w| w.to_le_bytes()).collect();
-        short(&digest50(b"solana-squared.child-order/v1", &[&self.pool, &w, &self.owner, &self.salt]))
+        short(&digest50(b"solana-squared.child-order/v2", &[&self.pool, &w, &self.owner, &self.salt, &bytes(&self.shielded)]))
     }
 
     pub fn spends(&self) -> Option<u64> {
@@ -359,11 +413,28 @@ pub struct ShieldedLeg {
     pub key: ShieldedKey,
     pub before: View,
     pub op: Op,
+    /// The history of each nullifier the op spends, in order.
+    pub routed: Vec<Routed>,
 }
 
 impl Op {
     /// Carry it out on `view`, with its proofs checked: what the account moves.
-    fn apply(&self, key: &ShieldedKey, view: &mut View, scope: &Hash, st: &LegStatement, book: &Book, profile: BinZkProfile) -> Result<[i64; 2], String> {
+    #[allow(clippy::too_many_arguments)]
+    fn apply(
+        &self,
+        key: &ShieldedKey,
+        view: &mut View,
+        routed: &[Routed],
+        scope: &Hash,
+        st: &LegStatement,
+        book: &Book,
+        profile: BinZkProfile,
+    ) -> Result<[i64; 2], String> {
+        // A floor no swap can meet would keep every token the account takes in (`Order::moves` stays under `LIMIT`).
+        if key.floor == 0 || key.floor >= LIMIT {
+            return Err("a key whose floor no swap can meet".into());
+        }
+        view.advance(key.epoch(st.slot))?;
         let moved = match self {
             Op::Shield { notes, nonce, opening } => {
                 if !opening.opens(&st.tx, &shield_salt(notes, *nonce)) {
@@ -377,6 +448,7 @@ impl Op {
                     }
                     sum[i] = i64::try_from(n.amount).ok().and_then(|a| sum[i].checked_add(a)).ok_or("an amount")?;
                 }
+                view.spend(&[], routed)?;
                 view.add(notes.iter().map(DrgPool5Note::commitment))?;
                 sum
             }
@@ -402,7 +474,8 @@ impl Op {
                         .map_err(|e| format!("the clearing: {e:?}"))?;
                     spends.into_iter().try_for_each(|h| h.join().map_err(|_| "a spend's verifier".to_string())?)
                 })?;
-                s.intents.iter().flat_map(|x| &x.nullifiers).try_for_each(|nf| view.spend(nf))?;
+                let nfs: Vec<Hash> = s.intents.iter().flat_map(|x| x.nullifiers).collect();
+                view.spend(&nfs, routed)?;
                 view.add(s.payouts.iter().copied().chain(s.intents.iter().flat_map(|x| [x.made[1], x.made[2]])))?;
                 book.order(st.tx, key.pool, key.asset, &s.ask, s.paid);
                 m
@@ -410,6 +483,10 @@ impl Op {
             Op::Bought(buys) => {
                 let mut got = 0i64;
                 for (b, paid) in buys {
+                    // The order names the account that makes its notes, or a proposer could deliver it into any account of the pool.
+                    if b.shielded != short(&st.key) {
+                        return Err("an order for another shielded account".into());
+                    }
                     if (b.pool, b.asset) != (key.pool, key.asset) || st.slot > b.until || *paid == 0 || *paid < b.least {
                         return Err("an order of another pool, past its last slot, or not filled".into());
                     }
@@ -417,6 +494,7 @@ impl Op {
                     book.order(st.tx, key.pool, key.asset, &b.ask(), *paid);
                     book.delivered(st.tx, b.digest(), b.spends().ok_or("an amount")?);
                 }
+                view.spend(&[], routed)?;
                 view.add(buys.iter().map(|(b, paid)| b.note(*paid).commitment()))?;
                 [0, got]
             }
@@ -430,7 +508,7 @@ impl Op {
                     return Err("a spend under a root the account does not keep".into());
                 }
                 spend.check(scope, out, &exit_binding(scope, to, *lamports, *fee), profile)?;
-                spend.nullifiers.iter().try_for_each(|nf| view.spend(nf))?;
+                view.spend(&spend.nullifiers, routed)?;
                 view.add(spend.made)?;
                 [-(out as i64), 0]
             }
@@ -448,7 +526,7 @@ impl ShieldedLeg {
         if wide(&view.commitment()) != st.before {
             return Err("not the shielded account's state".into());
         }
-        let moved = self.op.apply(&self.key, &mut view, &scope(inst, &short(&st.key)), st, book, profile)?;
+        let moved = self.op.apply(&self.key, &mut view, &self.routed, &scope(inst, &short(&st.key)), st, book, profile)?;
         if wide(&view.commitment()) != st.after {
             return Err("the shielded account's state after".into());
         }
@@ -471,6 +549,8 @@ pub struct Shielded {
     /// The notes' commitments, in the tree's order.
     leaves: Vec<Hash>,
     view: View,
+    /// Every nullifier block's full tree, for the openings and insertions of legs.
+    archive: RoutedArchive,
 }
 
 /// A leg made, with the account after it.
@@ -489,10 +569,18 @@ pub struct Intent {
 }
 
 impl Shielded {
-    pub fn new(key: ShieldedKey, inst: Root, address: Root) -> Self {
-        let mut view = View::default();
+    /// The account made at `slot`: its first nullifier epoch is that slot's.
+    pub fn new(key: ShieldedKey, inst: Root, address: Root, slot: u64) -> Self {
+        let born = key.epoch(slot);
+        let mut view = View::new(born);
         view.close();
-        Shielded { key, inst, address, tree: SparsePool5Tree::new(POOL5_QUAD_DEPTH).expect("the pool's depth"), leaves: Vec::new(), view }
+        let tree = SparsePool5Tree::new(POOL5_QUAD_DEPTH).expect("the pool's depth");
+        Shielded { key, inst, address, tree, leaves: Vec::new(), view, archive: RoutedArchive::starting(LADDER, born) }
+    }
+
+    /// The account's nullifier state in full.
+    pub fn nullifiers(&self) -> &RoutedVerifier {
+        &self.view.nullifiers
     }
 
     pub fn commitment(&self) -> Root {
@@ -527,15 +615,43 @@ impl Shielded {
         Ok(Intent { offer, until, spend })
     }
 
-    /// The part of the state that answers for `nfs`.
-    fn part(&self, nfs: &[Hash]) -> View {
-        let keys: Vec<Digest> = nfs.iter().map(|n| wide(&words(n))).collect();
-        View { spent: self.view.spent.prune(&keys), ..self.view.clone() }
+    /// The part of the state that answers for the closed nullifier blocks `blocks`.
+    fn part(&self, blocks: &[Block]) -> View {
+        View { nullifiers: self.view.nullifiers.prune(blocks), ..self.view.clone() }
     }
 
-    /// Follow a leg the ledger took: what every operator does with a leg it reads.
-    pub fn follow(&self, op: &Op) -> Result<Shielded, String> {
+    /// Close every nullifier epoch before the one of `slot`.
+    fn advance(&mut self, slot: u64) -> Result<(), String> {
+        let epoch = self.key.epoch(slot);
+        self.view.advance(epoch)?;
+        self.archive.advance_to(epoch);
+        Ok(())
+    }
+
+    /// The history of each of `nfs` in a leg at `slot`, and the closed blocks that leg reads or writes: those of the rollover to
+    /// its epoch and the covers. `Err` if a note was spent before.
+    fn history(&self, nfs: &[Hash], slot: u64) -> Result<(Vec<Routed>, Vec<Block>), String> {
+        let mut a = self.clone();
+        let mut blocks = closing(LADDER.levels, self.view.nullifiers.epoch(), self.key.epoch(slot));
+        a.advance(slot)?;
+        let (born, now) = (a.view.nullifiers.start(), a.view.nullifiers.epoch());
+        let mut out = Vec::new();
+        for nf in nfs {
+            let tx = a.archive.spend(nf, born, now).ok_or("a note spent before")?;
+            blocks.extend(cover(LADDER.levels, tx.born, tx.horizon));
+            a.view.nullifiers.accept(&tx).map_err(|e| format!("a note spent before, or its history: {e:?}"))?;
+            let inserts = a.archive.insert(&tx).map_err(|e| format!("a nullifier's insertion: {e:?}"))?;
+            let r = Routed { inserts, tx };
+            a.view.spend(&[*nf], core::slice::from_ref(&r))?;
+            out.push(r);
+        }
+        Ok((out, blocks))
+    }
+
+    /// Follow a leg the ledger took at `slot`: what every operator does with a leg it reads.
+    pub fn follow(&self, op: &Op, routed: &[Routed], slot: u64) -> Result<Shielded, String> {
         let mut next = self.clone();
+        next.advance(slot)?;
         let (nfs, cms): (Vec<Hash>, Vec<Hash>) = match op {
             Op::Shield { notes, .. } => (vec![], notes.iter().map(DrgPool5Note::commitment).collect()),
             Op::Swap(s) => (
@@ -545,7 +661,10 @@ impl Shielded {
             Op::Bought(buys) => (vec![], buys.iter().map(|(b, paid)| b.note(*paid).commitment()).collect()),
             Op::Exit { spend, .. } => (spend.nullifiers.to_vec(), spend.made.to_vec()),
         };
-        nfs.iter().try_for_each(|nf| next.view.spend(nf))?;
+        next.view.spend(&nfs, routed)?;
+        for r in routed {
+            next.archive.insert(&r.tx).map_err(|e| format!("a nullifier's insertion: {e:?}"))?;
+        }
         next.view.add(cms.iter().copied())?;
         cms.iter().try_for_each(|c| next.tree.insert(*c).map(|_| ()).ok_or("a note the tree does not take"))?;
         next.leaves.extend(cms);
@@ -554,30 +673,35 @@ impl Shielded {
         Ok(next)
     }
 
-    fn made(&self, op: Op, nfs: &[Hash], moved: [i64; 2]) -> Result<Made, String> {
-        Ok(Made { after: self.follow(&op)?, leg: ShieldedLeg { key: self.key, before: self.part(nfs), op }, moved })
+    fn made(&self, op: Op, nfs: &[Hash], moved: [i64; 2], slot: u64) -> Result<Made, String> {
+        let (routed, blocks) = self.history(nfs, slot)?;
+        let after = self.follow(&op, &routed, slot)?;
+        Ok(Made { after, leg: ShieldedLeg { key: self.key, before: self.part(&blocks), op, routed }, moved })
     }
 
-    /// Make `notes` in the transaction that `opening` opens with the salt [`shield_salt`].
-    pub fn shield(&self, notes: Vec<DrgPool5Note>, nonce: u64, opening: Opening) -> Result<Made, String> {
+    /// Make `notes` in the transaction that `opening` opens with the salt [`shield_salt`], at `slot`.
+    pub fn shield(&self, notes: Vec<DrgPool5Note>, nonce: u64, opening: Opening, slot: u64) -> Result<Made, String> {
         let sum = |a| notes.iter().filter(|n| n.asset_id == note_asset(a)).map(|n| n.amount as i64).sum::<i64>();
         let moved = [sum(NATIVE), sum(self.key.asset)];
-        self.made(Op::Shield { notes, nonce, opening }, &[], moved)
+        self.made(Op::Shield { notes, nonce, opening }, &[], moved, slot)
     }
 
-    /// The notes of children's orders, each with what it was paid.
-    pub fn bought(&self, buys: Vec<(Buy, u64)>) -> Result<Made, String> {
+    /// The notes of children's orders, each with what it was paid, at `slot`.
+    pub fn bought(&self, buys: Vec<(Buy, u64)>, slot: u64) -> Result<Made, String> {
         let got = buys.iter().map(|b| b.1 as i64).sum();
-        self.made(Op::Bought(buys), &[], [0, got])
+        self.made(Op::Bought(buys), &[], [0, got], slot)
     }
 
-    /// The account after a swap of `intents` cleared as `c`, before anything is proved: the leg's commitment.
-    pub fn swapped(&self, intents: &[Intent], c: &Clearing) -> Result<(Root, [i64; 2]), String> {
-        let mut view = self.view.clone();
-        intents.iter().flat_map(|x| &x.spend.nullifiers).try_for_each(|nf| view.spend(nf))?;
-        view.add(self.payouts(intents, c).into_iter().chain(intents.iter().flat_map(|x| [x.spend.made[1], x.spend.made[2]])))?;
-        view.close();
-        Ok((view.commitment(), moves(&self.key, &c.ask, c.paid, c.fee).ok_or("a swap that moves nothing")?))
+    /// The account after a swap of `intents` cleared as `c` at `slot`, before anything is proved: the leg's commitment.
+    pub fn swapped(&self, intents: &[Intent], c: &Clearing, slot: u64) -> Result<(Root, [i64; 2]), String> {
+        let nfs: Vec<Hash> = intents.iter().flat_map(|x| x.spend.nullifiers).collect();
+        let (routed, _) = self.history(&nfs, slot)?;
+        let mut next = self.clone();
+        next.advance(slot)?;
+        next.view.spend(&nfs, &routed)?;
+        next.view.add(self.payouts(intents, c).into_iter().chain(intents.iter().flat_map(|x| [x.spend.made[1], x.spend.made[2]])))?;
+        next.view.close();
+        Ok((next.view.commitment(), moves(&self.key, &c.ask, c.paid, c.fee).ok_or("a swap that moves nothing")?))
     }
 
     fn payouts(&self, intents: &[Intent], c: &Clearing) -> Vec<Hash> {
@@ -615,23 +739,34 @@ impl Shielded {
             .map_err(|e| format!("the clearing: {e:?}"))?;
         let nfs: Vec<Hash> = intents.iter().flat_map(|x| x.spend.nullifiers).collect();
         let spends = intents.into_iter().map(|x| x.spend).collect();
-        self.made(Op::Swap(Box::new(Swap { until, ask: c.ask, paid: c.paid, fee: c.fee, intents: spends, payouts, proof })), &nfs, m)
+        self.made(Op::Swap(Box::new(Swap { until, ask: c.ask, paid: c.paid, fee: c.fee, intents: spends, payouts, proof })), &nfs, m, st.slot)
     }
 
-    /// Spend `owned` to the address `to` above, in the transaction of this account alone with the salt `salt`.
+    /// Spend `owned` to the address `to` above, in the transaction of this account alone with the salt `salt`, at `slot`.
     #[allow(clippy::too_many_arguments)]
-    pub fn exit(&self, owned: &Owned, to: Root, lamports: u64, fee: u64, salt: Root, change_salt: [u8; 24], profile: BinZkProfile, seed: [u8; 32]) -> Result<Made, String> {
+    pub fn exit(
+        &self,
+        owned: &Owned,
+        to: Root,
+        lamports: u64,
+        fee: u64,
+        salt: Root,
+        change_salt: [u8; 24],
+        slot: u64,
+        profile: BinZkProfile,
+        seed: [u8; 32],
+    ) -> Result<Made, String> {
         let out = lamports.checked_add(fee).ok_or("an amount")?;
         let made = exit_notes(owned, out, (owned.note.owner_root, change_salt)).ok_or("more than the note has, or no lamports")?;
         let spend = self.spend(owned, made, out, exit_binding(&self.scope(), &to, lamports, fee), profile, seed)?;
-        self.exited(spend, to, lamports, fee, salt)
+        self.exited(spend, to, lamports, fee, salt, slot)
     }
 
-    /// The exit that the owner proved as `spend`, elsewhere.
-    pub fn exited(&self, spend: Spend, to: Root, lamports: u64, fee: u64, salt: Root) -> Result<Made, String> {
+    /// The exit that the owner proved as `spend`, elsewhere, at `slot`.
+    pub fn exited(&self, spend: Spend, to: Root, lamports: u64, fee: u64, salt: Root, slot: u64) -> Result<Made, String> {
         let out = lamports.checked_add(fee).ok_or("an amount")?;
         let nfs = spend.nullifiers;
-        self.made(Op::Exit { spend: Box::new(spend), to, lamports, fee, salt }, &nfs, [-(out as i64), 0])
+        self.made(Op::Exit { spend: Box::new(spend), to, lamports, fee, salt }, &nfs, [-(out as i64), 0], slot)
     }
 
     /// The nullifier `owned` is spent under, for its owner to know whether it was.
@@ -655,4 +790,65 @@ pub fn proof_bytes(op: &Op) -> BTreeMap<&'static str, usize> {
         Op::Shield { .. } | Op::Bought(_) => {}
     }
     m
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn account() -> Shielded {
+        let key = ShieldedKey { asset: 7, pool: [0; 50], slack: [0; 2], floor: 1, epoch_slots: 2 };
+        Shielded::new(key, [1, 2, 3, 4], [5, 6, 7, 8], 0)
+    }
+
+    /// What an operator does with a leg that spends `nfs` at `slot`.
+    fn spent(s: &Shielded, nfs: &[Hash], slot: u64) -> Shielded {
+        let (routed, blocks) = s.history(nfs, slot).unwrap();
+        let mut part = s.part(&blocks);
+        part.advance(s.key.epoch(slot)).unwrap();
+        part.spend(nfs, &routed).unwrap();
+        let mut next = s.clone();
+        next.advance(slot).unwrap();
+        next.view.spend(nfs, &routed).unwrap();
+        routed.iter().for_each(|r| drop(next.archive.insert(&r.tx).unwrap()));
+        assert_eq!(part.nullifiers.commitment(), next.view.nullifiers.commitment(), "the leg's part ends where the account does");
+        next
+    }
+
+    /// The receiver refuses a second spend of a nullifier in the active window and in the closed past, a stale history, another
+    /// nullifier's history, and a birth epoch after the account's: the plain routed check would take that one (Lean
+    /// `late_born_double_spend`), the account's binding does not.
+    #[test]
+    fn a_spent_note_stays_spent_across_epochs() {
+        let s = account();
+        let (a, b, fresh) = ([0x11; 32], [0x22; 32], [0x33; 32]);
+        let s = spent(&s, &[a, b], 0);
+        // the same epoch: the active set has it
+        assert!(s.history(&[a], 1).unwrap_err().contains("a note spent before"));
+        // epoch 1: the closed block of epoch 0 has it
+        let s1 = spent(&s, &[fresh], 3);
+        assert!(s1.history(&[b], 3).unwrap_err().contains("a note spent before"));
+        // epoch 3: the epoch-0 set is gone; the closed block of epoch 0 has it, and the archive has no opening
+        let mut s3 = s1.clone();
+        s3.advance(6).unwrap();
+        assert_eq!((s3.view.nullifiers.epoch(), s3.view.nullifiers.footprint().active_values), (3, 0));
+        assert!(s3.history(&[a], 6).unwrap_err().contains("a note spent before"));
+        let mut v = s3.view.clone();
+        // another note's openings under this nullifier
+        let (mut forged, _) = s3.history(&[[0x44; 32]], 6).unwrap();
+        forged[0].tx.nk = a;
+        assert!(v.clone().spend(&[a], &forged).unwrap_err().contains("a note spent before, or its history"));
+        // the history it had at epoch 0
+        let (stale, _) = s.history(&[[0x55; 32]], 0).unwrap();
+        let mut stale = stale;
+        stale[0].tx.nk = a;
+        assert!(v.clone().spend(&[a], &stale).unwrap_err().contains("Horizon"));
+        // born at epoch 1: the cover of [1, 3) misses epoch 0, so the archive opens it and the routed check accepts it.
+        // (Here the open block of the top level still holds epoch 0, so its insertion would fail too; a spend older than
+        // that block meets nothing but the cover.)
+        let tx = s3.archive.spend(&a, 1, 3).expect("a cover that skips epoch 0");
+        assert!(v.nullifiers.accept_born_attested(&tx).is_ok());
+        let late = Routed { inserts: Vec::new(), tx };
+        assert!(v.spend(&[a], &[late]).unwrap_err().contains("a birth epoch other than the account's"));
+    }
 }

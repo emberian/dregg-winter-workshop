@@ -1,18 +1,22 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Shielded cash swapped against a public pool, many owners at once, in a batch of a step ledger; and a private child ledger whose
-//! sBPF program's user buys from the same pool.
+//! sBPF program's user buys from the same pool. Owners are paid at diversified ML-KEM-1024 addresses and find their notes by
+//! scanning; the notes' nullifiers are horizon-routed, so a note born epochs ago is spent by a few openings against closed blocks.
 #![cfg(feature = "full")]
 
 use std::time::Instant;
 
-use dreggference_wire::pool5::DrgPool5Note;
+use dreggference_wire::pool5::{DrgPool5Note, pool5_pk_prf};
 use dsig_binfield::BinZkProfile;
+use dsig_realcrypto::mlkem_diversified::Wallet;
 use ed25519_dalek::{Signer, SigningKey};
 use panzk_zkvm::solana_squared::evidence::{Proof, StepChain, VkDesc, World};
 use panzk_zkvm::solana_squared::fission::{self, Ask, Filled, Order, Pool, PoolKey, Rate, Terms};
 use panzk_zkvm::sbpf_zk_exec::{SbpfVersion, insn};
 use panzk_zkvm::solana_squared::private_l3::{self, App, Called, Data, Pays, PrivateLeg};
-use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Buy, Clearing, Intent, Offer, Op, Opening, Owned, Shielded, ShieldedKey, Swap};
+use panzk_zkvm::solana_squared::shielded_amm::{
+    self as amm, Buy, Clearing, Intent, Offer, Op, Opening, Owned, Shielded, ShieldedKey, ShieldedLeg, Swap,
+};
 use panzk_zkvm::solana_squared::step::claims::{self, ClaimBundle, key_of};
 use panzk_zkvm::solana_squared::step::{self, Auth, Batch, BatchZk, Keys, LIMIT, Ledger, Moves, Root, StepLeg, Transaction, tx_of};
 use panzk_zkvm::solana_squared::{Account, Deposit, NATIVE, VkAccount, solana_key};
@@ -21,6 +25,9 @@ const E80: BinZkProfile = BinZkProfile::Everyday80;
 const POOL: [u8; 32] = [0xb0; 32];
 const NOTES: [u8; 32] = [0xc5; 32];
 const ABOVE: [u8; 32] = [0xe1; 32];
+const LATER: [u8; 32] = [0xe2; 32];
+/// Slots of a nullifier epoch.
+const EPOCH: u64 = 2;
 const USD: u64 = 7_777;
 const FEE: u64 = 5_000;
 const START: Pool = Pool { lamports: 40_000_000, tokens: 90_000_000, fees: 0, withheld: 0 };
@@ -65,8 +72,9 @@ struct Settled {
     bundle: ClaimBundle,
     deposits: Vec<Deposit>,
     exits: Vec<panzk_zkvm::solana_squared::evidence::Exit>,
-    /// Which claim is the swap's.
+    /// Which claim is the swap's, and which the spend of an older note's.
     swap: usize,
+    late: usize,
     clearing: Clearing,
     offers: Vec<Offer>,
     notes: Shielded,
@@ -77,8 +85,8 @@ fn settle() -> Settled {
     let mut w = World::default();
     w.add_step(of);
     let inst = of.instance();
-    let key = ShieldedKey { asset: USD, pool: solana_key(&POOL), slack: [1 << 12; 2], floor: 1_000 };
-    let mut notes = Shielded::new(key, inst, key_of(&NOTES));
+    let key = ShieldedKey { asset: USD, pool: solana_key(&POOL), slack: [1 << 12; 2], floor: 1_000, epoch_slots: EPOCH };
+    let mut notes = Shielded::new(key, inst, key_of(&NOTES), 0);
     let account = |vk: Root, commitment: Root, tokens: u64| {
         let port = vec![(NATIVE, 0), (USD, tokens as i128)];
         Account::Vk(VkAccount { vk: step::wide(&vk), floor: None, commitment: step::wide(&commitment), port, nonce: 0 })
@@ -96,19 +104,35 @@ fn settle() -> Settled {
     }
     let mut proofs = Vec::new();
 
-    // 1. Each owner pays one note in.
-    let owned: Vec<Owned> = (0..8u8)
+    // 1. Each owner pays one note in, to a fresh address of its own wallet, and finds it among the records by scanning.
+    let sks: Vec<[u8; 32]> = (0..8u8).map(|i| [0x40 + i; 32]).collect();
+    let wallets: Vec<Wallet> = (0..8u8).map(|i| Wallet::from_seed(&[0x90 + i; 32], &pool5_pk_prf(&sks[i as usize]))).collect();
+    let mut records = Vec::new();
+    for (i, w) in wallets.iter().enumerate() {
+        let addr = w.address(&w.index(&[i as u8; 8]));
+        assert_eq!(addr.0.len(), 1_584);
+        let (asset, n) = if i < 5 { (NATIVE, LAMPORTS[i]) } else { (USD, TOKENS[i - 5]) };
+        records.push(amm::pay_to(&addr, asset, n, &[0xa0 + i as u8; 32]).unwrap());
+    }
+    // A payment to somebody else among them.
+    let stranger = Wallet::from_seed(&[0xee; 32], &pool5_pk_prf(&[0xef; 32]));
+    records.push(amm::pay_to(&stranger.address(&stranger.index(&[0; 8])), NATIVE, 5, &[0xab; 32]).unwrap());
+    let (paid_in, records): (Vec<DrgPool5Note>, Vec<_>) = records.into_iter().unzip();
+    let t = Instant::now();
+    let owned: Vec<Owned> = (0..8)
         .map(|i| {
-            let (key, guard) = ([0x40 + i; 32], [0; 32]);
-            let (asset, n) = if i < 5 { (NATIVE, LAMPORTS[i as usize]) } else { (USD, TOKENS[i as usize - 5]) };
-            Owned { note: DrgPool5Note::standard(amm::note_asset(asset), n, amm::owner_of(&key, &guard), [i + 7; 24]), key, guard }
+            let found = amm::receive(&wallets[i], &sks[i], &records);
+            assert_eq!(found.len(), 1, "owner {i} finds its one note");
+            assert_eq!((found[0].0, found[0].1.note), (i, paid_in[i]));
+            found[0].1
         })
         .collect();
+    println!("8 owners scanned {} records of {} bytes each in {:?}", records.len(), records[0].kem.len() + 40 + 32, t.elapsed());
     let made: Vec<DrgPool5Note> = owned.iter().map(|o| o.note).collect();
     let salt = amm::shield_salt(&made, 1);
     let keys: Vec<Root> = (0..8).map(|i| key_of(&address(i))).chain([key_of(&NOTES)]).collect();
     let tx = tx_of(&salt, &[], keys.iter().copied());
-    let m = notes.shield(made, 1, Opening { exits: vec![], keys }).unwrap();
+    let m = notes.shield(made, 1, Opening { exits: vec![], keys }, b.ledger().slot).unwrap();
     let mut legs = Vec::new();
     for (i, o) in owned.iter().enumerate() {
         let n = -(o.note.amount as i64);
@@ -121,7 +145,9 @@ fn settle() -> Settled {
     b.transaction(&Transaction { salt, legs, ..Transaction::default() }).unwrap();
     notes = m.after;
 
-    // 2. Each proves an intent with its own key. The rest is the clearer's, who has the offers alone.
+    // 2. Each proves an intent with its own key, to be paid at another address of its wallet. The rest is the clearer's, who has
+    // the offers alone.
+    let payee = |i: usize| wallets[i].index(&[0x80 + i as u8; 8]);
     let t = Instant::now();
     let intents: Vec<Intent> = owned
         .iter()
@@ -131,7 +157,7 @@ fn settle() -> Settled {
             let amount = if i == 0 { o.note.amount - 1_000_000 } else { o.note.amount };
             let sell = i >= 5;
             let least = if sell { amount / 4 } else { amount };
-            let owner = amm::owner_of(&[0x60 + i as u8; 32], &[0; 32]);
+            let owner = wallets[i].address(&payee(i)).owner_root();
             let offer = Offer { sell, amount, least, owner, salt_in: [i as u8 + 21; 24], salt_out: [i as u8 + 41; 24] };
             notes.intend(o, offer, [i as u8 + 61; 24], 10, E80, [i as u8; 32]).unwrap()
         })
@@ -151,7 +177,7 @@ fn settle() -> Settled {
     let salt = [2, 0, 0, 0];
     let keys = [NOTES, address(PUBLIC), POOL].map(|a| key_of(&a));
     let tx = tx_of(&salt, &[], keys.into_iter());
-    let (com, moved) = notes.swapped(&intents, &clearing).unwrap();
+    let (com, moved) = notes.swapped(&intents, &clearing, b.ledger().slot).unwrap();
     let st = notes.statement(b.ledger(), &tx, &com, moved).unwrap();
     let t = Instant::now();
     let m = notes.swap(&st, intents, &clearing, E80, [9; 32]).unwrap();
@@ -173,19 +199,53 @@ fn settle() -> Settled {
 
     // 3. A seller spends what it was paid, to an address above.
     let i = 6;
-    let paid = Owned { note: offers[i].payout(USD, clearing.payouts[i]), key: [0x60 + i as u8; 32], guard: [0; 32] };
+    let paid = Owned { note: offers[i].payout(USD, clearing.payouts[i]), key: sks[i], guard: wallets[i].guardian_root(&payee(i)) };
     let (to, n, salt) = (key_of(&ABOVE), 100_000, [3, 0, 0, 0]);
-    let m = notes.exit(&paid, to, n, FEE, salt, [99; 24], E80, [11; 32]).unwrap();
+    let m = notes.exit(&paid, to, n, FEE, salt, [99; 24], b.ledger().slot, E80, [11; 32]).unwrap();
     let t = Transaction { salt, legs: vec![claimed(key_of(&NOTES), m.after.commitment(), m.moved)], exits: vec![(to, n)], fee: FEE, writes: vec![] };
     b.transaction(&t).unwrap();
     proofs.push(Proof::Shielded(Box::new(m.leg)));
     notes = m.after;
 
+    // 4. Epochs pass, and the window of active epochs moves on from the one everything above was spent in. Owner 0 spends its
+    // change, born in epoch 0, from epoch 3: each nullifier by at most 2 m openings against closed blocks, for 3 < 2^m.
+    while key.epoch(b.ledger().slot) < 3 {
+        b.tick();
+    }
+    let change = Owned { note: DrgPool5Note::standard(amm::note_asset(NATIVE), 1_000_000, owned[0].note.owner_root, [61; 24]), ..owned[0] };
+    let (later, n2, salt) = (key_of(&LATER), 400_000, [4, 0, 0, 0]);
+    let m = notes.exit(&change, later, n2, FEE, salt, [98; 24], b.ledger().slot, E80, [12; 32]).unwrap();
+    for r in &m.leg.routed {
+        assert_eq!((r.tx.born, r.tx.horizon), (0, 3));
+        assert!(r.tx.openings.len() <= 2 * 2);
+    }
+    println!(
+        "a note born 3 epochs earlier: {} openings for each nullifier; {} bytes of history and insertions for the leg's 2",
+        m.leg.routed[0].tx.openings.len(),
+        m.leg.routed.iter().map(amm::Routed::witness_bytes).sum::<usize>()
+    );
+    let t = Transaction { salt, legs: vec![claimed(key_of(&NOTES), m.after.commitment(), m.moved)], exits: vec![(later, n2)], fee: FEE, writes: vec![] };
+    b.transaction(&t).unwrap();
+    let late = proofs.len();
+    proofs.push(Proof::Shielded(Box::new(m.leg)));
+    notes = m.after;
+    let fp = notes.nullifiers().footprint();
+    assert_eq!((notes.nullifiers().epoch(), fp.closed_roots, fp.active_values), (3, 3 + 1 + 0, 2));
+    println!("the account's nullifier state: {fp:?}, {} bytes", fp.bytes());
+    // The seller's note again: its nullifier is in a closed block, and nobody has an opening that says otherwise.
+    let Err(again) = notes.exit(&paid, to, 1, FEE, [5, 0, 0, 0], [97; 24], b.ledger().slot, E80, [13; 32]) else {
+        panic!("a second spend of the seller's note")
+    };
+    assert!(again.contains("a note spent before"), "{again}");
+
     let t = Instant::now();
     let (batch, after) = b.prove(E80, [6; 32]).unwrap();
     println!("the batch of {} actions proved in {:?}, {} bytes", batch.acts, t.elapsed(), batch.proof.byte_len());
-    let exits = vec![panzk_zkvm::solana_squared::evidence::Exit { recipient: ABOVE, amount: n }];
-    Settled { w, of, before, after, batch, bundle: ClaimBundle { proofs, pq: None }, deposits, exits, swap, clearing, offers, notes }
+    let exits = vec![
+        panzk_zkvm::solana_squared::evidence::Exit { recipient: ABOVE, amount: n },
+        panzk_zkvm::solana_squared::evidence::Exit { recipient: LATER, amount: n2 },
+    ];
+    Settled { w, of, before, after, batch, bundle: ClaimBundle { proofs, pq: None }, deposits, exits, swap, late, clearing, offers, notes }
 }
 
 impl Settled {
@@ -194,13 +254,20 @@ impl Settled {
     }
 
     #[track_caller]
-    fn refused(&self, why: &str, f: impl FnOnce(&mut Swap)) {
+    fn refused_leg(&self, at: usize, why: &str, f: impl FnOnce(&mut ShieldedLeg)) {
         let mut b = self.bundle.clone();
-        let Proof::Shielded(p) = &mut b.proofs[self.swap] else { panic!("the shielded account's leg") };
-        let Op::Swap(s) = &mut p.op else { panic!("a swap") };
-        f(s);
+        let Proof::Shielded(p) = &mut b.proofs[at] else { panic!("the shielded account's leg") };
+        f(p);
         let e = self.check(&b).unwrap_err();
         assert!(e.contains(why), "{why}: {e}");
+    }
+
+    #[track_caller]
+    fn refused(&self, why: &str, f: impl FnOnce(&mut Swap)) {
+        self.refused_leg(self.swap, why, |p| {
+            let Op::Swap(s) = &mut p.op else { panic!("a swap") };
+            f(s)
+        })
     }
 }
 
@@ -229,7 +296,7 @@ fn many_owners_swap_shielded_notes_with_a_public_pool_by_one_order() {
     let v = s.after.get(&key_of(&NOTES)).unwrap().as_vk().unwrap();
     assert_eq!(v.commitment, step::wide(&s.notes.commitment()));
     let (paid_l, paid_t) = s.offers.iter().zip(&s.clearing.payouts).fold((0, 0), |(l, t), (o, p)| if o.sell { (l + p, t) } else { (l, t + p) });
-    let live = [1_000_000 + paid_l - 100_000 - FEE, paid_t];
+    let live = [1_000_000 + paid_l - 100_000 - FEE - 400_000 - FEE, paid_t];
     assert_eq!(v.port, vec![(NATIVE, (live[0] + s.clearing.rest[0]) as i128), (USD, (live[1] + s.clearing.rest[1]) as i128)]);
 
     // Other payouts, pool prices, fees or terms than the proofs have.
@@ -246,12 +313,23 @@ fn many_owners_swap_shielded_notes_with_a_public_pool_by_one_order() {
     // One note in two intents, and a net order the pool's proof does not have.
     s.refused("the clearing", |x| x.intents[4] = x.intents[3].clone());
     s.refused("the orders of a pool's proof", |x| x.ask.least -= 1);
+
+    // The older note's spend with another birth epoch than the account's (a later one would skip the block of an earlier spend),
+    // without one nullifier's history, with the histories swapped, with an opening, a closed root or an insertion changed.
+    s.refused_leg(s.late, "a birth epoch other than the account's", |p| p.routed[0].tx.born = 1);
+    s.refused_leg(s.late, "without its history", |p| drop(p.routed.pop()));
+    s.refused_leg(s.late, "a history of another nullifier", |p| p.routed.swap(0, 1));
+    s.refused_leg(s.late, "a note spent before, or its history", |p| p.routed[0].tx.openings[0].leaf.hi = p.routed[0].tx.openings[0].leaf.lo);
+    s.refused_leg(s.late, "a note spent before, or its history", |p| p.routed[1].tx.roots[0][7] ^= 1);
+    s.refused_leg(s.late, "a nullifier's insertion", |p| p.routed[0].inserts[3].post_root[0] ^= 1);
+    // A state before the leg that is not the account's.
+    s.refused_leg(s.late, "not the shielded account's state", |p| p.before.anchors[0][0] ^= 1);
 }
 
 /// The limits an owner sets decide whether it takes part.
 #[test]
 fn a_batch_pays_every_limit_or_names_who_it_cannot_pay() {
-    let key = ShieldedKey { asset: USD, pool: solana_key(&POOL), slack: [1 << 20; 2], floor: 1_000 };
+    let key = ShieldedKey { asset: USD, pool: solana_key(&POOL), slack: [1 << 20; 2], floor: 1_000, epoch_slots: EPOCH };
     let offer = |sell, amount, least| Offer { sell, amount, least, owner: [1; 32], salt_in: [2; 24], salt_out: [3; 24] };
     let clear = |l: &[Offer]| amm::clear(&key, &pool_key(), &START, l, FEE);
     // 90 tokens for 40 lamports, less the fee.
@@ -348,8 +426,8 @@ fn nested() -> Nested {
     let l3 = Ledger::genesis(genesis, &[]).unwrap();
 
     // The parent: the pool, the shielded notes, the child, and somebody who pays into the child.
-    let key = ShieldedKey { asset: USD, pool: solana_key(&POOL), slack: [1 << 12; 2], floor: 1_000 };
-    let mut notes = Shielded::new(key, inst, key_of(&NOTES));
+    let key = ShieldedKey { asset: USD, pool: solana_key(&POOL), slack: [1 << 12; 2], floor: 1_000, epoch_slots: EPOCH };
+    let mut notes = Shielded::new(key, inst, key_of(&NOTES), 0);
     let account = |vk: Root, commitment: Root, tokens: u64| {
         let port = vec![(NATIVE, 0), (USD, tokens as i128)];
         Account::Vk(VkAccount { vk: step::wide(&vk), floor: None, commitment: step::wide(&commitment), port, nonce: 0 })
@@ -389,7 +467,7 @@ fn nested() -> Nested {
 
     // 2. Inside, the user pays into the vault and takes some out, and sends lamports to the public pool for tokens in a shielded note.
     let owner = amm::owner_of(&[0x71; 32], &[0; 32]);
-    let buy = Buy { pool: solana_key(&POOL), asset: USD, lamports: 600_000, least: 1_300_000, fee: FEE, until: 10, owner, salt: [0x33; 24] };
+    let buy = Buy { pool: solana_key(&POOL), asset: USD, lamports: 600_000, least: 1_300_000, fee: FEE, until: 10, owner, salt: [0x33; 24], shielded: key_of(&NOTES) };
     let mut c = Batch::new(inner, &l3);
     let mut called = Vec::new();
     let mut data = data;
@@ -421,7 +499,7 @@ fn nested() -> Nested {
     println!("its runs took {:?} steps", leg.calls.iter().map(|c| c.run.fuel_limit - c.run.fuel_out).collect::<Vec<_>>());
     let (o, pool) = fission::prove(&pool_key(), &START, &[buy.ask()], E80, [5; 32]).unwrap();
     let paid = o.paid[0];
-    let m = notes.bought(vec![(buy, paid)]).unwrap();
+    let m = notes.bought(vec![(buy, paid)], b.ledger().slot).unwrap();
     legs.push(proofs.len());
     proofs.extend([Proof::PrivateStep(Box::new(leg)), Proof::Shielded(Box::new(m.leg)), Proof::FissionedPool(Box::new(pool))]);
     let of_legs = vec![
@@ -491,6 +569,11 @@ fn a_private_child_runs_sbpf_and_buys_from_the_public_pool() {
     let Proof::Shielded(n) = &mut b.proofs[s.legs[1] + 1] else { panic!("the notes' leg") };
     n.op = Op::Bought(vec![(Buy { owner: [9; 32], ..s.buy }, s.paid)]);
     assert!(s.check(&b).is_err());
+    // An order of the child delivered into another shielded account of the same pool.
+    let Proof::Shielded(n) = &mut b.proofs[s.legs[1] + 1] else { panic!("the notes' leg") };
+    n.op = Op::Bought(vec![(Buy { shielded: key_of(&POOL), ..s.buy }, s.paid)]);
+    let e = s.check(&b).unwrap_err();
+    assert!(e.contains("an order for another shielded account"), "{e}");
 }
 
 /// What the program refuses has no run, and what it does not do has no link.

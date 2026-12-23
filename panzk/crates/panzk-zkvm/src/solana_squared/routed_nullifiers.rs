@@ -279,6 +279,8 @@ pub enum Refusal {
     Insert(u32),
     /// A closed root this part of the state does not reach.
     Unreached(Block),
+    /// A birth epoch other than the validator's first epoch (see [`RoutedVerifier::accept`]).
+    Born,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -334,6 +336,7 @@ impl RoutedVerifier {
 
     /// A validator whose first epoch is `epoch` (Lean `genesisState` there).
     pub fn starting(params: RoutedParams, epoch: u64) -> Self {
+        assert!(params.levels < 62 && params.depth < 63, "a ladder whose blocks and trees fit in 64-bit indices");
         let genesis_root = SortedGapTree::new(params.depth).expect("tree depth").root();
         let open = (0..=params.levels).map(|l| OpenRun { run: epoch >> l, root: genesis_root, next: 1 }).collect();
         Self { params, start: epoch, cur: epoch, prev: Vec::new(), current: Vec::new(), open, closed: Trie::default(), genesis_root }
@@ -345,6 +348,11 @@ impl RoutedVerifier {
 
     pub fn epoch(&self) -> u64 {
         self.cur
+    }
+
+    /// The first epoch. No note this validator records was born before it.
+    pub fn start(&self) -> u64 {
+        self.start
     }
 
     /// The value the map holds for a closed block's root.
@@ -386,9 +394,21 @@ impl RoutedVerifier {
         Self { closed: self.closed.prune(keys.iter()), ..self.clone() }
     }
 
-    /// Lean `acceptsB`: horizon, active window, and one opening per block of the cover against the
-    /// root the map holds for it.
+    /// Lean `bornOk` with one lower bound for every note, then `acceptsB`: the spend names the first
+    /// epoch as its note's birth. Every note this validator records was born at or after it, so the
+    /// cover reaches every block an earlier spend of the note can be in (`honestView_trace_sound`).
+    /// A spend that could name a later epoch would skip that block (Lean `late_born_double_spend`).
     pub fn accept(&self, tx: &SpendTx) -> Result<(), Refusal> {
+        if tx.born != self.start {
+            return Err(Refusal::Born);
+        }
+        self.accept_born_attested(tx)
+    }
+
+    /// Lean `acceptsB` alone: horizon, active window, and one opening per block of the cover against
+    /// the root the map holds for it. Only for a caller whose spend proof shows that `tx.born` is at
+    /// most the birth epoch the note commitment fixes, and that the note exists (Lean `bornOk`).
+    pub fn accept_born_attested(&self, tx: &SpendTx) -> Result<(), Refusal> {
         let (c, h) = (self.cur, tx.horizon);
         if !(tx.born <= h && h <= c && c <= h + 1) {
             return Err(Refusal::Horizon);
@@ -482,6 +502,7 @@ impl RoutedArchive {
     }
 
     pub fn starting(params: RoutedParams, epoch: u64) -> Self {
+        assert!(params.levels < 62 && params.depth < 63, "a ladder whose blocks and trees fit in 64-bit indices");
         Self { params, cur: epoch, trees: HashMap::new() }
     }
 
@@ -524,6 +545,9 @@ impl RoutedArchive {
     /// The spend of note `(nk, born)` at horizon `h`: one opening per block of the cover, or `None`
     /// if a block already holds the note's value (it was spent) or is not closed.
     pub fn spend(&mut self, nk: &[u8; 32], born: u64, h: u64) -> Option<SpendTx> {
+        if born > h {
+            return None;
+        }
         let (mut openings, mut roots) = (Vec::new(), Vec::new());
         for b in cover(self.params.levels, born, h) {
             if b.stop() > self.cur {
@@ -594,8 +618,9 @@ mod tests {
             let p = RoutedParams { levels, depth };
             Self { v: RoutedVerifier::new(p), a: RoutedArchive::new(p) }
         }
+        /// The tests know each note's birth epoch, which a spend proof would attest.
         fn try_spend(&mut self, tx: &SpendTx) -> Result<(), Refusal> {
-            self.v.accept(tx)?;
+            self.v.accept_born_attested(tx)?;
             let ws = self.a.insert(tx)?;
             self.v.commit(tx, &ws)
         }
@@ -644,7 +669,7 @@ mod tests {
                 // the same note again in the same epoch: the active window refuses it
                 let again = lg.a.spend(&nk(id), born, c);
                 if let Some(again) = again {
-                    assert!(matches!(lg.v.accept(&again), Err(Refusal::ActiveWindow(_))));
+                    assert!(matches!(lg.v.accept_born_attested(&again), Err(Refusal::ActiveWindow(_))));
                 }
                 spent.push(pick);
                 spent_at.push((id, born, c));
@@ -655,7 +680,7 @@ mod tests {
                 assert!(lg.a.spend(&nk(id), born, c).is_none());
                 let mut forged = lg.a.spend(&nk(id ^ (1 << 40)), born, c).expect("a fresh key");
                 forged.nk = nk(id);
-                assert!(matches!(lg.v.accept(&forged), Err(Refusal::Opening(_)) | Err(Refusal::ActiveWindow(_))));
+                assert!(matches!(lg.v.accept_born_attested(&forged), Err(Refusal::Opening(_)) | Err(Refusal::ActiveWindow(_))));
             }
             let fp = lg.v.footprint();
             assert_eq!(fp.open_runs, 7);
@@ -699,21 +724,21 @@ mod tests {
         // a horizon ahead of the ledger names an unclosed block
         let mut ahead = tx.clone();
         ahead.horizon = 6;
-        assert_eq!(lg.v.accept(&ahead), Err(Refusal::Horizon));
+        assert_eq!(lg.v.accept_born_attested(&ahead), Err(Refusal::Horizon));
         // dropping an opening
         let mut short = tx.clone();
         short.openings.pop();
-        assert_eq!(lg.v.accept(&short), Err(Refusal::OpeningCount));
+        assert_eq!(lg.v.accept_born_attested(&short), Err(Refusal::OpeningCount));
         // an opening whose leaf is changed
         let mut bad = tx.clone();
         bad.openings[0].leaf.hi = bad.openings[0].leaf.lo;
-        assert!(matches!(lg.v.accept(&bad), Err(Refusal::Opening(_))));
+        assert!(matches!(lg.v.accept_born_attested(&bad), Err(Refusal::Opening(_))));
         // a root other than the one the map holds for its block
         let mut wrong = tx.clone();
         wrong.roots[0][0] ^= 1;
-        assert!(matches!(lg.v.accept(&wrong), Err(Refusal::MissingRoot(_))));
+        assert!(matches!(lg.v.accept_born_attested(&wrong), Err(Refusal::MissingRoot(_))));
         // a tampered insertion witness for level 1
-        lg.v.accept(&tx).unwrap();
+        lg.v.accept_born_attested(&tx).unwrap();
         let mut ws = lg.a.insert(&tx).unwrap();
         ws[1].post_root[0] ^= 1;
         assert_eq!(lg.v.commit(&tx, &ws), Err(Refusal::Insert(1)));
@@ -749,6 +774,26 @@ mod tests {
         assert!(matches!(bare.accept(&tx), Err(Refusal::Unreached(_))));
     }
 
+    /// Without an attested birth epoch the validator takes its first epoch as every note's. A spend
+    /// naming a later one would skip the block of an earlier spend (Lean `late_born_double_spend`):
+    /// `accept_born_attested` takes it, `accept` refuses it.
+    #[test]
+    fn a_later_birth_epoch_is_refused_without_attestation() {
+        let mut lg = Ledger::new(3, 8);
+        let tx = lg.a.spend(&nk(5), 0, 0).unwrap();
+        lg.v.accept(&tx).unwrap();
+        let ws = lg.a.insert(&tx).unwrap();
+        lg.v.commit(&tx, &ws).unwrap();
+        for _ in 0..12 {
+            lg.end_epoch();
+        }
+        // born at 9: the cover of [9, 12) misses epoch 0, and so does the open block of the top level, epochs 8..15
+        let late = lg.a.spend(&nk(5), 9, 12).expect("a cover that skips epoch 0");
+        assert!(lg.v.accept_born_attested(&late).is_ok());
+        assert_eq!(lg.v.accept(&late), Err(Refusal::Born));
+        assert!(lg.a.spend(&nk(5), 0, 12).is_none());
+    }
+
     #[test]
     fn a_double_spend_meets_in_the_closed_past() {
         // spent at 3, again at 20 with horizon 20: the cover of [born, 20) holds the block of 3
@@ -765,7 +810,7 @@ mod tests {
                 let mut tx = lg.a.spend(&nk(10), born, 20).unwrap();
                 tx.nk = nk(9);
                 let meet = cover(5, born, 20).into_iter().find(|b| b.contains(3)).unwrap();
-                let refused = lg.v.accept(&tx);
+                let refused = lg.v.accept_born_attested(&tx);
                 assert!(matches!(refused, Err(Refusal::Opening(_))), "{refused:?}");
                 eprintln!("double spend of epoch 3 met at block {meet:?}");
             }

@@ -55,6 +55,8 @@ record! {
         pool: Hex<50>,
         slack: [Num; 2],
         floor: Num,
+        /// Slots of a nullifier epoch.
+        epoch_slots: Num,
         profile: Profile,
         /// Every note's commitment, in order, and every nullifier.
         leaves: Vec<Hex<32>>,
@@ -158,7 +160,13 @@ struct Mine {
 
 impl Shielded {
     fn key(&self) -> Digest {
-        let k = ShieldedKey { asset: self.asset.0, pool: self.pool.0, slack: self.slack.map(|n| n.0), floor: self.floor.0 };
+        let k = ShieldedKey {
+            asset: self.asset.0,
+            pool: self.pool.0,
+            slack: self.slack.map(|n| n.0),
+            floor: self.floor.0,
+            epoch_slots: self.epoch_slots.0,
+        };
         k.digest_of(CIRCUITS.each_ref())
     }
 
