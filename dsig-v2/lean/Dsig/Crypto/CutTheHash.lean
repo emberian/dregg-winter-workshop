@@ -32,7 +32,10 @@ second, after the barrier of `Dsig.Crypto.BeltWal` has passed, the output share 
 
 The commitment is modelled as perfectly hiding (a bijection of its blinding for each committed
 pair) and binding, and the MAC as exact, through the three hypotheses of `Spec`; `Ceremony` meets
-them for the affine tag over any commutative ring with an invertible `α`.
+them for the affine tag over any commutative ring with an invertible `α`, by comparing the tags
+with a frozen vector. The holder of `identity/crates/dregg-belt` keeps no such vector (from a tag
+and `α` it could compute the share); there a wrong value passes under one `α` at most
+(`BeltWal.wrong_value_fixes_alpha`), a bound and not the equality of `Ceremony.accepted_values`.
 -/
 
 namespace Dsig.Crypto.CutTheHash

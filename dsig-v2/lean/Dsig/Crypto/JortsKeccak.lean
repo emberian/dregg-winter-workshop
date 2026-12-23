@@ -24,7 +24,8 @@ that names the profile, the role and the position, so a chain step is one sponge
   `Dsig.Emit.MlDsa`; the theorems hold for any `H` with 32-byte output.
 
 What is not here: the signer and its key generation (`identity/crates/dregg-belt`), so a leaf
-nobody signed is covered only by the secrecy of its chain starts.
+nobody signed is covered only by the secrecy of its chain starts. A signature that crate made is
+checked here (`vectorWire`): `verify` accepts it with 365 calls.
 -/
 
 namespace Dsig.Crypto.JortsKeccak
@@ -712,6 +713,48 @@ def keccak256 (msg : Bytes) : Bytes :=
 #guard (keccakPad (List.replicate 136 0)).length == 272 && (keccakPad (List.replicate 135 0)).length == 136
 
 #guard (Adrs.chainStep .ev80 5 7 258).encode == hexBytes "01010000050000000700000002010000"
+
+/-! ## A signature made by the signer
+
+`identity/crates/dregg-belt/tests/vectors/jorts_keccak_ev80.txt`: an `ev80` signature of leaf 5
+with counter 3542, which that crate's test `the_ev80_vector_file_is_what_the_signer_makes` pins. -/
+
+def vectorSeed : Bytes := hexBytes "10267dbfc1c7416a321853e903e4e9286c43e3dc"
+def vectorRoot : Bytes := hexBytes "3bdfd06d863ac2643678856b11f3e53d208e73f1"
+def vectorMessage : Bytes := hexBytes "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"
+def vectorWire : Bytes := hexBytes (
+    "05000000d60d0000260caf0bc28d0d18688e46c67635b935c231df06da01b70ee6a3effb66105a1d207215ab2358e5e7" ++
+    "da823d1511cc0dd1fbedde53cd401acc87b56b579e1b4031c9629d70fd9aa7d6ef6f42d37bdc7f494504806d41fd572d" ++
+    "9c5db560b825d5faa669e2df8d657131e1ff479b4b75a19957c6666e47ff0bb2b128b9693a1b53e5ee975f4891229295" ++
+    "50a33f106bc4d8d1bd85f47dee0d4c69a443cfaff57abb559755d6b8d3501402a397d5dad9a6e1cc461976fb8cc7567d" ++
+    "cf85b3298ab4dd6747f9de045559d1097d66e7e223d15b66ea995d693027d3be780f78202f0abd2e3642baae321fccf0" ++
+    "fe48607fe3042b26facc654d130cc46924d856e2c19c92b141f1d9f17f85e2fdae92e22b8e6db1c8f360e9c63b86f3e8" ++
+    "0b2e16d7804b3849f25f8b196f1cb477a360b44ef229a91119e3232158eb6dfcf1247772b1e4a1c0aae7e157eee529b2" ++
+    "5abc9f81423b4eb7d34e302720dee6ddea72292eed74bb3eea6b93adf87027b61ba15baeda5ac49bde54b29803bccccb" ++
+    "e8d172d3ae97f4af23aecb6eda8da60fc263e169ede657fb3196e2f7cab20391704b1309679ce6a94ebce8fec0a135fa" ++
+    "9e1cb4f8d4c32c12ff895323aac680bc2cccd20db57d00c3cad5838c83ed2ad667bad8c9649bbd15d64b0d753b880bc0" ++
+    "c009ffc495e221118aca2e1a7a16ba000d86ae97efbf4339a2ab7527fb1266f8eacd0672beee94c3c13cbdaa63e1175c" ++
+    "8198494b5422abcfc05ab46e7cc7857ebf5da0eaccf8be397737716859f448eeb5684f9533a3536e841d39d9a1739e38" ++
+    "5b364ac47c05d32c121241c17e5b475aa14d687daf87abe7b4318dd14c038c81991cde621be931bc1df108c671d241ac" ++
+    "6bde8fe26ba43e6d67ff4e8f5dcedf5a3d90d9e7a11331de0c6e6dde81c0459227d33f5c07ae45057e5f6743a713108c" ++
+    "b39d0547b459c5c73f3616abd1412bc17d35f6e4171ccb5e43b9130d488a0b1100cc18c61e29ad10c1c7bc5b6ee05652" ++
+    "1ae773d9028fff4e77edf9477603566d809a2de181216522f7d4063935e985aeaf4656a5d2c6d3d4464eb7a20b7cb5bd" ++
+    "efea2dc7a7c9bf733618b619b8e64b1c9c7cfb2da2c3df686036543b6105a14f6e09c62060adc26852032da24baece1a" ++
+    "1bd5b54981483ebb66faf52a22b1bac810b95f234856ff10714bc4309fce9b8b6f33fbf95d9a8c94d96cd52310522833" ++
+    "0f1f4a69")
+
+#guard vectorWire.length == 868 && wireLeaf .ev80 vectorWire == 5 && wireCtr .ev80 vectorWire == 3542
+#guard (Adrs.chainStep .ev80 5 7 9).encode == hexBytes "01010000050000000700000009000000"
+-- One chain step of the signature's first node.
+#guard chainStep .ev80 keccak256 vectorSeed 5 7 9 (wireNode .ev80 vectorWire 0) ==
+  hexBytes "e7462f560b8365149ce1e06188acf9ee0c4f9e51"
+-- The receiver accepts it, with the calls the meter counts; another message, a changed chain
+-- node and a changed path node are refused.
+#guard verify .ev80 keccak256 vectorSeed vectorRoot vectorMessage vectorWire
+#guard (queries .ev80 keccak256 vectorSeed vectorRoot vectorMessage vectorWire 5).length + 1 == 365
+#guard !verify .ev80 keccak256 vectorSeed vectorRoot (vectorMessage.set 0 0) vectorWire
+#guard !verify .ev80 keccak256 vectorSeed vectorRoot vectorMessage (vectorWire.set 40 (vectorWire[40]! ^^^ 1))
+#guard !verify .ev80 keccak256 vectorSeed vectorRoot vectorMessage (vectorWire.set 860 (vectorWire[860]! ^^^ 1))
 
 /-- The reduction with Keccak-256 for `H`. -/
 theorem keccak_two_signatures_one_leaf (p : Profile) (seed root m₁ m₂ s₁ s₂ : Bytes)

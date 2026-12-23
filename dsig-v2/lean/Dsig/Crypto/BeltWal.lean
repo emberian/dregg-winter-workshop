@@ -16,6 +16,8 @@ affine one-time MAC tag.
 * `masked_residual`: the MAC equation checked on a masked value with the offset `β - α r` leaves
   `e_tag - α e_value`, the errors alone; `verifyShare` multiplies it by a checked unit before the
   zero test, so the test's one bit is all that leaves.
+* `wrong_value_fixes_alpha`: a party that sends another value than its share passes the check
+  under at most one `α`, and its own share and tag say nothing about `α`.
 * `bad_share_aborts`: a collection holding one failing share aborts and leaves the latch as it was,
   whatever the other shares are.
 * `no_leaf_twice_across_crashes`: over any sequence of requests, restarts, torn writes and damaged
@@ -439,6 +441,29 @@ theorem no_leaf_twice_across_crashes (q : Quorum) (keys : MacKeys R) :
 
 end Mac
 
+/-! ## A wrong value without the key -/
+
+/-- **A wrong value passes under at most one `α`.** A party holds a share `s` and its tag `τ`; for
+every `α` there is an offset `β = τ - α s` under which they are a valid pair, so the pair says
+nothing about `α`. If it sends another value (`eValue ≠ 0`) with any tag, the masked check passes
+for one `α` at most: over a field of `2 ^ k` elements, with probability `2 ^ -k`. A permit holder
+that keeps no copy of the tags relies on this bound. -/
+theorem wrong_value_fixes_alpha {R : Type} [LawfulIntegralDomain R] (alpha alpha' tau s r eValue eTag : R)
+    (wrong : eValue ≠ zero)
+    (pass : maskedResidual alpha (sub (sub tau (mul alpha s)) (mul alpha r)) (add (add s r) eValue)
+      (add tau eTag) = zero)
+    (pass' : maskedResidual alpha' (sub (sub tau (mul alpha' s)) (mul alpha' r))
+      (add (add s r) eValue) (add tau eTag) = zero) : alpha = alpha' := by
+  have key : ∀ a : R, maskedResidual a (sub (sub tau (mul a s)) (mul a r)) (add (add s r) eValue)
+      (add tau eTag) = zero → eTag = mul a eValue := by
+    intro a h
+    have e : add tau eTag = add (macTag a (sub tau (mul a s)) s) eTag := by
+      unfold macTag
+      rw [LawfulCommRing.add_sub_cancel_left]
+    rw [e, masked_residual] at h
+    exact LawfulCommRing.eq_of_sub_eq_zero h
+  exact LawfulIntegralDomain.mul_right_cancel wrong ((key alpha pass).symm.trans (key alpha' pass'))
+
 /-! ## Instances -/
 
 /-- An honest opening over the integers; the same share under another message; a changed masked
@@ -515,6 +540,7 @@ theorem detect_catches {Sig : Type} (verify : Header → Sig → Bool) (a b : He
 
 #assert_std_axioms
   masked_residual
+  wrong_value_fixes_alpha
   verifyShare_residual
   opened_spec
   duplicate_quorum_rejected
