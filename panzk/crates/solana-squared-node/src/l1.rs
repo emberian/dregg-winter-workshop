@@ -16,6 +16,7 @@ use dsig_solana_wire::bridge_vault::{self as vault, Handoff, Header, Preconf, ce
 use dsig_solana_wire::keccak::{HostKeccak256, Keccak256Oracle as _};
 use dsig_solana_wire::ledger_run::{self, RUN_SEED};
 use dsig_solana_wire::semvm::{machine, settle};
+use dsig_solana_wire::claim_run::BRIDGE;
 use dsig_solana_wire::crossing;
 use dsig_solana_wire::{wind_out, wire};
 use panzk_zkvm::solana_slot::partial_zk::SPL_TOKEN_PROGRAM_ID;
@@ -195,7 +196,16 @@ pub enum L1Action {
     SlashLease,
     /// Freeze a vault whose committee has gone silent past `V_LEASE_SLOTS + V_WIND_SLOTS` (`WIND_OUT`).
     WindOut,
-    /// Reclaim an uncollected L1 deposit `index` from a frozen vault (`RECLAIM`).
+    /// Land an account out of the last settled state of a frozen vault, as it last was there (`crossing::ESCAPE`). All of it is in what
+    /// `GET /light/account/<key>` answers: `escape_data` is `escape.self`, `owner` and `data` are `owner_hex` and `data_hex`.
+    LandEscaped {
+        account: Address,
+        escape_data: Vec<u8>,
+        owner: Address,
+        data: Vec<u8>,
+    },
+    /// Give back entry `index` of a frozen vault's queue, which no batch took: lamports to `recipient` (`RECLAIM`), or an account to its address,
+    /// which `recipient` is then (`crossing::RECLAIM`).
     ReclaimDeposit {
         index: u64,
         recipient: Address,
@@ -265,6 +275,8 @@ const FLOWS: usize = 20;
 const MAX_CRANKS: usize = 512;
 /// Bytes of an account that a transaction has room for beside the path of its exit.
 const LANDED_INLINE: usize = 2_560;
+/// Bytes of an account and its opening that one has room for.
+const ESCAPED_INLINE: usize = 3_340;
 /// Pairs of a one-time signature in one item of a run ([`L1Action::SettleLedgerRun`]).
 pub const RUN_PAIRS: usize = 27;
 /// Pairs of a consent's signature in one transaction, which is then a legacy one.
@@ -299,6 +311,11 @@ fn u64_at(d: &[u8], at: usize) -> Result<u64, String> {
 
 fn bytes_at<const N: usize>(d: &[u8], at: usize) -> Result<[u8; N], String> {
     d.get(at..at + N).map(|b| b.try_into().expect("N bytes")).ok_or_else(|| "an account shorter than its layout".into())
+}
+
+/// Where a call of the crossing finds `len` bytes: `at` bytes into what [`VaultClient::with_written`] wrote.
+fn brought_from(at: usize, len: usize) -> Vec<u8> {
+    [&[1][..], &((wire::VK_HEADER_BYTES + at) as u32).to_le_bytes(), &(len as u32).to_le_bytes()].concat()
 }
 
 /// The associated token account of `owner` for `mint`, where wallets look for it.
@@ -574,10 +591,9 @@ impl<R: L1Rpc> VaultClient<R> {
             return Err("the operator's key is not the manifest's".into());
         }
         let (execution, genesis) = (execution_name(manifest)?, manifest.genesis_ledger()?.commitment());
-        // L1 can end a vault only when it can open its state, a step ledger's.
-        let wind = if execution == [0; 32] { 0 } else { manifest.wind_slots };
+        // The ledger is a step ledger, whoever vouches for it, so the vault can end without its committee.
         // An entry of the queue may wait as long as the operator may take over a batch: then no batch settles without it.
-        let numbers = [manifest.lease_slots, manifest.unbond_slots, manifest.min_bond, wind].map(u64::to_le_bytes).concat();
+        let numbers = [manifest.lease_slots, manifest.unbond_slots, manifest.min_bond, manifest.wind_slots].map(u64::to_le_bytes).concat();
         let data = [&[vault::OPEN][..], &namespace, self.mint.as_ref(), &genesis, &manifest.handoff()?.body(), &numbers, &execution, &manifest.lease_slots.to_le_bytes()].concat();
         let accounts = vec![signer(authority), rw(self.vault()), ro(self.bond_account), ro(SYSTEM)];
         let opened = self.send(&[self.ix(accounts, data)], &[authority], CALL_UNITS).map_err(|e| format!("opening the vault: {e}"))?;
@@ -749,9 +765,42 @@ impl<R: L1Rpc> VaultClient<R> {
         if data.len() <= LANDED_INLINE {
             return send(SYSTEM, [&owner[..], &[0], data].concat());
         }
-        // More than fits beside the exit's path is written into an account first, which the payer has back.
+        self.with_written(data, |held| send(held, [&owner[..], &brought_from(0, data.len())].concat()))
+    }
+
+    /// Land an account out of the last state of a frozen vault. The network has no instances below it, so the account is in the vault's own ledger.
+    fn land_escaped(&self, key: &Address, escape_data: &[u8], owner: &Address, data: &[u8]) -> Result<u64, String> {
+        let payer = self.payer()?;
+        let opening = escape_data.split_first().filter(|e| *e.0 == wind_out::SELF).ok_or("not the opening of a Solana account")?.1;
+        // What its program had given up to go elsewhere the bridge has, with where to, whose it was, and its data.
+        let (given, owner, data) = if *owner == BRIDGE {
+            let (head, data) = data.split_at_checked(crossing::SEALED).ok_or("an account given up, cut short")?;
+            ([&[1][..], &head[..32]].concat(), &head[32..], data)
+        } else {
+            (vec![0], &owner[..], data)
+        };
+        // The record that the accounts of its owner cross, which one made below needs.
+        let mover = self.pda(&[crossing::MOVER_SEED, &self.vault_address, owner]);
+        let place = u32::from_le_bytes(key[..4].try_into().expect("4 bytes"));
+        let paid = self.pda(&[vault::ESCAPE_SEED, &self.vault_address, &(place >> vault::ESCAPE_BITS).to_le_bytes()]);
+        let (key, shell) = (Pubkey::new_from_array(*key), self.pda(&[crossing::SHELL_SEED, key]));
+        let send = |from: Pubkey, brings: Vec<u8>| {
+            let accounts = vec![signer(payer), rw(self.vault()), rw(paid), rw(key), rw(shell), ro(SYSTEM), ro(from), ro(mover)];
+            self.send(&[self.ix(accounts, [&[crossing::ESCAPE][..], &brings].concat())], &[payer], HEAVY_UNITS)
+        };
+        // Zero instances further down, the opening, whether it was given up, whose it is; then the data.
+        let head = [&[0][..], opening, &given, owner].concat();
+        if head.len() + data.len() <= ESCAPED_INLINE {
+            return send(SYSTEM, [&[0][..], &head, &[0], data].concat());
+        }
+        let head = [&head[..], &brought_from(head.len() + 9, data.len())].concat();
+        self.with_written(&[&head[..], data].concat(), |held| send(held, brought_from(0, head.len())))
+    }
+
+    /// Call `f` with an account that has `data` after a header, for a call that has no room for it ([`brought_from`]). The payer has its rent back.
+    fn with_written(&self, data: &[u8], f: impl FnOnce(Pubkey) -> Result<u64, String>) -> Result<u64, String> {
         let digest = HostKeccak256.keccak256(data);
-        let held = self.pda(&[wire::VK_SEED, payer.pubkey().as_ref(), &digest]);
+        let held = self.pda(&[wire::VK_SEED, self.payer()?.pubkey().as_ref(), &digest]);
         let mut units = 0;
         let written = match self.rpc.data_prefix(&held, wire::VK_HEADER_BYTES)?.filter(|h| !h.is_empty()) {
             Some(h) => u32::from_le_bytes(bytes_at(&h, wire::VK_WRITTEN)?) as usize,
@@ -761,9 +810,9 @@ impl<R: L1Rpc> VaultClient<R> {
             }
         };
         units += self.write_bytes(held, data, written)?;
-        let landed = send(held, [&owner[..], &[1], &(wire::VK_HEADER_BYTES as u32).to_le_bytes(), &(data.len() as u32).to_le_bytes()].concat());
+        let done = f(held);
         let closed = self.close_bytes(held).unwrap_or(0);
-        Ok(landed? + units + closed)
+        Ok(done? + units + closed)
     }
 
     /// Make the payer's account for `len` bytes with this digest, at `account`.
@@ -1004,6 +1053,7 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
                 self.send(&all, &[payer], CALL_UNITS)
             }
             L1Action::LandAccount { header, exits, index, owner, data } => self.land(header, exits, *index, owner, data),
+            L1Action::LandEscaped { account, escape_data, owner, data } => self.land_escaped(account, escape_data, owner, data),
             L1Action::SlashEquivocation { evidence } => {
                 let payer = self.payer()?;
                 let operator: Address = bytes_at(&self.vault_data()?, vault::V_OPERATOR)?;
@@ -1017,9 +1067,15 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
             L1Action::ReclaimDeposit { index, recipient } => {
                 let record = self.record(vault::DEPOSIT_SEED, *index);
                 let held = self.rpc.data_prefix(&record, vault::DEPOSIT_LEN)?.ok_or("the deposit has no record")?;
-                let paid = Pubkey::new_from_array(bytes_at(&held, vault::D_PAYER)?);
-                let accounts = vec![rw(self.vault()), rw(record), rw(Pubkey::new_from_array(*recipient)), rw(paid)];
-                self.send(&[self.ix(accounts, vec![vault::RECLAIM])], &[self.payer()?], CALL_UNITS)
+                let (paid, to) = (Pubkey::new_from_array(bytes_at(&held, vault::D_PAYER)?), Pubkey::new_from_array(*recipient));
+                let (op, accounts) = if u64_at(&held, vault::D_KIND)? == ledger_run::ACCOUNT {
+                    // Whom the record names is the account's shell.
+                    let shell = Pubkey::new_from_array(bytes_at(&held, vault::D_BACK)?);
+                    (crossing::RECLAIM, vec![rw(self.vault()), rw(record), rw(paid), rw(to), rw(shell)])
+                } else {
+                    (vault::RECLAIM, vec![rw(self.vault()), rw(record), rw(to), rw(paid)])
+                };
+                self.send(&[self.ix(accounts, vec![op])], &[self.payer()?], CALL_UNITS)
             }
             L1Action::EscapeAccount { place, recipient, escape_data, ed25519_consent, onetime_consent_run } => {
                 let payer = self.payer()?;

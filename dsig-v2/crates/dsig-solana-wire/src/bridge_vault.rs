@@ -33,10 +33,11 @@
 //!
 //! A vault that names neither trusts a quorum to have verified the batch.
 //!
-//! * A vault of a step ledger ends when its committee is gone ([`WIND_OUT`]): once no batch has settled for the lease and
-//!   [`V_WIND_SLOTS`] more, anybody may freeze it, for good. Nothing is deposited or settled after that. The deposits no batch took
-//!   go back ([`RECLAIM`]), the exits of settled batches are claimed as before, and each account's lamports leave with a path to
-//!   it under the settled state ([`ESCAPE`], [`crate::wind_out`]): all at once, but a treasury's by updates its floor allows.
+//! * A vault whose state is a step ledger's ends when its committee is gone ([`WIND_OUT`]). One that names a step ledger always does; one
+//!   that names none does when whoever opened it named a time for it, whose word it is that the state is such a ledger's. Once no batch
+//!   has settled for the lease and [`V_WIND_SLOTS`] more, anybody may freeze it, for good. Nothing is deposited or settled after that. The
+//!   deposits no batch took go back ([`RECLAIM`]), the exits of settled batches are claimed as before, and each account's lamports leave
+//!   with a path to it under the settled state ([`ESCAPE`], [`crate::wind_out`]): all at once, but a treasury's by updates its floor allows.
 
 use crate::keccak::{Digest, Keccak256Oracle};
 use crate::ledger_run::{Crossing, Dg, bytes};
@@ -156,8 +157,8 @@ pub const V_BONDED: usize = V_MIN_BOND + 8;
 pub const V_UNBONDING: usize = V_BONDED + 8;
 pub const V_UNBOND_WINDOW: usize = V_UNBONDING + 8;
 pub const V_RELEASE_SLOT: usize = V_UNBOND_WINDOW + 8;
-/// Slots past the lease without a settled batch after which the vault may be frozen; zero for a vault of no step ledger, whose state
-/// L1 cannot open.
+/// Slots past the lease without a settled batch after which the vault may be frozen. Zero: never, for its state is not one that L1 can open. Only
+/// a vault without [`V_EXECUTION`] may have zero, and one that has more says that its state is a step ledger's.
 pub const V_WIND_SLOTS: usize = V_RELEASE_SLOT + 8;
 /// The slot of the last settled batch, or of the opening. Taking the seat does not move it.
 pub const V_SETTLED: usize = V_WIND_SLOTS + 8;
@@ -212,9 +213,9 @@ pub const MAX_EXITS: usize = 1 << EXIT_DEPTH;
 pub const MAX_MEMBERS: usize = 64;
 
 /// `OPEN` data after the opcode: namespace, mint, genesis state, committee body, lease slots,
-/// unbonding window, least bond, slots to the wind-out, the step ledger's name, slots an entry may wait.
+/// unbonding window, least bond, slots to the wind-out ([`V_WIND_SLOTS`]), the step ledger's name, slots an entry may wait.
 pub const OPEN_DATA: usize = 32 + 32 + 50 + HANDOFF_BODY + 32 + 32 + 8;
-/// The most slots a vault of a step ledger may take, lease and all, before it can be frozen: some 300 days. Nobody deposits into one
+/// The most slots a vault that ends may take, lease and all, before it can be frozen: some 300 days. Nobody deposits into one
 /// that never ends.
 pub const MAX_WIND_SLOTS: u64 = 1 << 26;
 

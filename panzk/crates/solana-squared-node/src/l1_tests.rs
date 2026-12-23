@@ -119,7 +119,7 @@ fn a_committee_vault_over_http() {
     assert_eq!((s.operator, s.bonded, s.dregg_supply, s.finder_dregg), (n.manifest.operator_pubkey().unwrap(), bond, 5 * bond, 0));
     assert_eq!(s.roster.to_handoff().unwrap(), n.manifest.handoff().unwrap());
     assert_eq!(s.state, n.manifest.genesis_ledger().unwrap().commitment());
-    assert_eq!((s.vault_lamports, s.wind_slots, s.execution), (s.rent_exempt_minimum, 0, [0; 32]));
+    assert_eq!((s.vault_lamports, s.wind_slots, s.execution), (s.rent_exempt_minimum, n.manifest.wind_slots, [0; 32]));
 
     assert!(l.deposit(5_000_000, &solana_key(&A), None).unwrap() > 0, "the server says what a transaction took");
     l.deposit(3_000_000, &solana_key(&B), Some([7; 32])).unwrap();
@@ -155,8 +155,8 @@ fn a_committee_vault_over_http() {
     let records = [(vault::DEPOSIT_SEED, 0), (vault::DEPOSIT_SEED, 1), (vault::BATCH_SEED, 0)].map(|(seed, i)| l.record(seed, i));
     assert!(l.rpc.accounts(&records).unwrap().iter().all(|r| r.as_ref().is_none_or(|r| r.lamports == 0)));
 
-    // A frozen vault is a step ledger's; this one never winds out.
-    l.warp_slots_rpc(1 << 40).unwrap();
+    // A lease that is over ends no vault.
+    l.warp_slots_rpc(n.manifest.lease_slots + 1).unwrap();
     refused(l.execute_action(&L1Action::WindOut), STATE);
 
     let heir = Handoff { epoch: 1, prev_entry: n.manifest.handoff().unwrap().digest(&HostKeccak256), prev_closing_batch: s.last_batch, ..n.manifest.handoff().unwrap() };
@@ -423,65 +423,180 @@ fn a_vault_that_checks_proofs_settles_by_one() {
     everybody_leaves(&n, &l, &|n| l.warp_slots(n).unwrap(), &after, &keys, &h, &exits);
 }
 
+/// A committee's vault whose ledger runs the counter, on its L1.
+struct Counting {
+    n: Net,
+    l: InMemoryLiteSvmL1,
+    holder: Keypair,
+}
+
+const COUNTERS: Pubkey = Pubkey::new_from_array([0xC0; 32]);
+const HELD: u64 = 5_000_000;
+
+impl Counting {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let elf = std::fs::read(workshop().join("dsig-v2/crates/crossing-counter-sbf/artifacts/crossing_counter.so")).expect("scripts/emit-all panzk/crossing-counter-sbf");
+        let options = KeygenOptions {
+            max_seqs: 1,
+            max_rounds: 1,
+            ticket_bits: 1,
+            programs: vec![crate::config::ProgramEntry { address_hex: hex::encode(COUNTERS), elf_hex: hex::encode(elf) }],
+            program_id: Some([97; 32]),
+            pool: false,
+            ..KeygenOptions::new(dir.path().join("net"))
+        };
+        let made = generate_cluster_configs(&options).unwrap();
+        let committee = (0..4).map(|i| load_ed25519_signing_key(made.keys_dir.join(format!("committee-{i}.ed25519.key"))).unwrap()).collect();
+        let n = Net { keys: made.keys_dir, manifest: made.manifest, committee, _dir: dir };
+        Counting { l: n.open(), n, holder: Keypair::new_from_array([0x61; 32]) }
+    }
+
+    fn at_count(&self, n: u64) -> Vec<u8> {
+        [self.holder.pubkey().as_ref(), &n.to_le_bytes()].concat()
+    }
+
+    fn call(&self, accounts: Vec<AccountMeta>, data: Vec<u8>) {
+        self.l.send(&[Instruction { program_id: COUNTERS, accounts, data }], &[self.l.payer().unwrap(), &self.holder], CALL_UNITS).unwrap();
+    }
+
+    fn shell(&self, k: &Keypair) -> Pubkey {
+        self.l.pda(&[crossing::SHELL_SEED, k.pubkey().as_ref()])
+    }
+
+    /// Make a counter at the address of `k`, count to 3, and send it away.
+    fn sent(&self, k: &Keypair) {
+        let (l, k) = (&self.l, (k, k.pubkey()));
+        let (payer, by) = (l.payer().unwrap(), AccountMeta::new_readonly(self.holder.pubkey(), true));
+        l.send(&[solana_system_interface::instruction::create_account(&payer.pubkey(), &k.1, HELD, 40, &COUNTERS)], &[payer, k.0], CALL_UNITS).unwrap();
+        [0, 3].into_iter().for_each(|n| self.call(vec![rw(k.1), by.clone()], vec![n]));
+        let (signs, bump) = Pubkey::find_program_address(&[crossing::SIGNER_SEED], &COUNTERS);
+        let mover = l.pda(&[crossing::MOVER_SEED, &l.vault_address, COUNTERS.as_ref()]);
+        let record = l.record(vault::DEPOSIT_SEED, l.observe_vault().unwrap().deposits_total_count);
+        let accounts = vec![rw(k.1), ro(signs), signer(payer), rw(self.shell(k.0)), rw(l.vault()), ro(mover), rw(record), ro(SYSTEM), ro(l.program()), by];
+        self.call(accounts, [&b"SSQcross"[..], &[0, bump]].concat());
+    }
+
+    /// The counter of `k` is back with these bytes, for its program to fetch.
+    fn is_home(&self, k: &Keypair, data: &[u8]) {
+        let shell = self.l.account(&self.shell(k)).unwrap().unwrap();
+        assert_eq!((shell.data[crossing::S_PHASE], &shell.data[crossing::S_DATA..]), (crossing::HOME, data));
+    }
+}
+
 /// Accounts of a manifest's program leave L1 with their bytes in the queue's observation, and are landed: with a few bytes in the instruction, with
 /// more in an account that is written first, and one given back with none.
 #[test]
 fn accounts_leave_and_land() {
     use dsig_solana_wire::ledger_run::ACCOUNT;
-    let dir = tempfile::tempdir().unwrap();
-    let elf = std::fs::read(workshop().join("dsig-v2/crates/crossing-counter-sbf/artifacts/crossing_counter.so")).expect("scripts/emit-all panzk/crossing-counter-sbf");
-    let (counters, holder) = (Pubkey::new_from_array([0xC0; 32]), Keypair::new_from_array([0x61; 32]));
-    let options = KeygenOptions {
-        max_seqs: 1,
-        max_rounds: 1,
-        ticket_bits: 1,
-        programs: vec![crate::config::ProgramEntry { address_hex: hex::encode(counters), elf_hex: hex::encode(elf) }],
-        program_id: Some([97; 32]),
-        ..KeygenOptions::new(dir.path().join("net"))
-    };
-    let made = generate_cluster_configs(&options).unwrap();
-    let committee = (0..4).map(|i| load_ed25519_signing_key(made.keys_dir.join(format!("committee-{i}.ed25519.key"))).unwrap()).collect();
-    let n = Net { keys: made.keys_dir, manifest: NetworkManifest { genesis_pool: None, ..made.manifest }, committee, _dir: dir };
-    let l = n.open();
-    let payer = l.payer.clone().unwrap();
-    let hers = holder.pubkey().to_bytes();
-    let counted = |n: u64| [&hers[..], &n.to_le_bytes()].concat();
-    let (signs, bump) = Pubkey::find_program_address(&[crossing::SIGNER_SEED], &counters);
-    let by = AccountMeta::new_readonly(holder.pubkey(), true);
-    let call = |accounts: Vec<AccountMeta>, data: Vec<u8>, by: &[&Keypair]| l.send(&[Instruction { program_id: counters, accounts, data }], by, CALL_UNITS);
-
+    let c = Counting::new();
+    let (n, l) = (&c.n, &c.l);
     let keys: Vec<Keypair> = (0xC1..0xC4).map(|n| Keypair::new_from_array([n; 32])).collect();
-    for (i, k) in keys.iter().enumerate() {
-        let make = solana_system_interface::instruction::create_account(&payer.pubkey(), &k.pubkey(), 5_000_000, 40, &counters);
-        l.send(&[make], &[&payer, k], CALL_UNITS).unwrap();
-        call(vec![rw(k.pubkey()), by.clone()], vec![0], &[&payer, &holder]).unwrap();
-        call(vec![rw(k.pubkey()), by.clone()], vec![3], &[&payer, &holder]).unwrap();
-        let (shell, mover) = (l.pda(&[crossing::SHELL_SEED, k.pubkey().as_ref()]), l.pda(&[crossing::MOVER_SEED, &l.vault_address, counters.as_ref()]));
-        let accounts = vec![rw(k.pubkey()), ro(signs), signer(&payer), rw(shell), rw(l.vault()), ro(mover), rw(l.record(vault::DEPOSIT_SEED, i as u64)), ro(SYSTEM), ro(l.program()), by.clone()];
-        call(accounts, [&b"SSQcross"[..], &[0, bump]].concat(), &[&payer, &holder]).unwrap();
-    }
+    keys.iter().for_each(|k| c.sent(k));
     let s = l.observe_vault().unwrap();
     for (i, d) in s.pending_deposits.iter().enumerate() {
         let e = d.to_entry().unwrap();
-        assert_eq!((e.of.kind, &e.brings), (ACCOUNT, &[counters.as_ref(), &counted(3)].concat()), "entry {i}");
+        assert_eq!((e.of.kind, &e.brings), (ACCOUNT, &[COUNTERS.as_ref(), &c.at_count(3)].concat()), "entry {i}");
     }
 
     // What the ledger made of them is the committee's word here.
-    let became = [counted(9), vec![7; 6_000], vec![]];
+    let became = [c.at_count(9), vec![7; 6_000], vec![]];
     let exits: Vec<Exit> = vec![
-        Exit { recipient: keys[0].pubkey().to_bytes(), amount: 5_000_000, kind: ACCOUNT, data: crossing::marked(0, counters.as_array(), &became[0]) },
-        Exit { recipient: keys[1].pubkey().to_bytes(), amount: 5_000_000, kind: ACCOUNT, data: crossing::marked(1, counters.as_array(), &became[1]) },
-        Exit::of(&Crossing::given_back(panzk_zkvm::solana_squared::step::claims::key_of(&s.pending_deposits[2].back_pubkey), 5_000_000, 2)),
+        Exit { recipient: keys[0].pubkey().to_bytes(), amount: HELD, kind: ACCOUNT, data: crossing::marked(0, COUNTERS.as_array(), &became[0]) },
+        Exit { recipient: keys[1].pubkey().to_bytes(), amount: HELD, kind: ACCOUNT, data: crossing::marked(1, COUNTERS.as_array(), &became[1]) },
+        Exit::of(&Crossing::given_back(panzk_zkvm::solana_squared::step::claims::key_of(&s.pending_deposits[2].back_pubkey), HELD, 2)),
     ];
-    let h = next(&l, l.vault_address, [5; 50], &exits);
+    let h = next(l, l.vault_address, [5; 50], &exits);
     l.execute_action(&settle(&h, n.certify(&h, &[0, 1, 2]), true)).unwrap();
-    let land = |index: usize, data: &[u8]| l.execute_action(&L1Action::LandAccount { header: h, exits: exits.clone(), index, owner: counters.to_bytes(), data: data.to_vec() });
-    assert!(land(0, &counted(8)).is_err(), "other bytes than it went home with");
+    let land = |index: usize, data: &[u8]| l.execute_action(&L1Action::LandAccount { header: h, exits: exits.clone(), index, owner: COUNTERS.to_bytes(), data: data.to_vec() });
+    assert!(land(0, &c.at_count(8)).is_err(), "other bytes than it went home with");
     for (i, k) in keys.iter().enumerate() {
         let units = land(i, &became[i]).unwrap();
-        let shell = l.account(&l.pda(&[crossing::SHELL_SEED, k.pubkey().as_ref()])).unwrap().unwrap();
-        let there = if i == 2 { counted(3) } else { became[i].clone() };
-        assert_eq!((shell.data[crossing::S_PHASE], &shell.data[crossing::S_DATA..]), (crossing::HOME, &there[..]));
+        let there = if i == 2 { c.at_count(3) } else { became[i].clone() };
+        c.is_home(k, &there);
         println!("landed with {} bytes for {units} units", there.len());
+    }
+}
+
+/// A committee's vault that names a time ends like one that names its ledger. Nobody freezes it early. Then each account comes home out of the last
+/// settled state as it was there, once, by what the light client has of it, and one that no batch took in as it left; and the vault has its rent.
+#[test]
+fn a_committee_vault_ends_and_accounts_come_home() {
+    let c = Counting::new();
+    let (n, l) = (&c.n, &c.l);
+    let rent = l.observe_vault().unwrap().rent_exempt_minimum;
+    let keys: Vec<Keypair> = (0xC1..0xC5).map(|n| Keypair::new_from_array([n; 32])).collect();
+    keys[..3].iter().for_each(|k| c.sent(k));
+    // The last state, on the committee's word: one counted on, one grown, and one that its program had given up to go home.
+    let sealed = crossing::sealed_data(&BRIDGE, COUNTERS.as_array(), &c.at_count(12));
+    let is = [(COUNTERS.to_bytes(), c.at_count(9)), (COUNTERS.to_bytes(), vec![7; 6_000]), (BRIDGE, sealed)];
+    let mut b = Batch::new(n.manifest.step_chain().unwrap().instance(), &n.manifest.genesis_ledger().unwrap());
+    for (i, (k, (owner, data))) in keys.iter().zip(&is).enumerate() {
+        b.arrive(step::claims::key_of(k.pubkey().as_array()), HELD, [1; 4], crossing::marked(i as u64, owner, data)).unwrap();
+    }
+    let last = b.ledger();
+    let h = next(l, l.vault_address, last.commitment(), &[]);
+    l.execute_action(&settle(&h, n.certify(&h, &[0, 1, 2]), true)).unwrap();
+    c.sent(&keys[3]);
+
+    let land = |i: usize, data: &[u8]| {
+        let account = keys[i].pubkey().to_bytes();
+        let escape_data = last.escape(&step::claims::key_of(&account), wind_out::SELF).unwrap();
+        l.execute_action(&L1Action::LandEscaped { account, escape_data, owner: is[i].0, data: data.to_vec() })
+    };
+    let back = L1Action::ReclaimDeposit { index: 3, recipient: keys[3].pubkey().to_bytes() };
+    l.warp_slots(n.manifest.lease_slots + n.manifest.wind_slots).unwrap();
+    refused(l.execute_action(&L1Action::WindOut), STATE);
+    refused(land(0, &is[0].1), STATE);
+    refused(l.execute_action(&back), STATE);
+    l.warp_slots(1).unwrap();
+    l.execute_action(&L1Action::WindOut).unwrap();
+
+    refused(land(0, &c.at_count(8)), DENIED);
+    for (i, there) in [c.at_count(9), vec![7; 6_000], c.at_count(12)].into_iter().enumerate() {
+        let units = land(i, &is[i].1).unwrap();
+        println!("landed out of a dead ledger with {} bytes for {units} units", there.len());
+        c.is_home(&keys[i], &there);
+        refused(land(i, &is[i].1), STATE);
+    }
+    println!("one that no batch took in: {} units", l.execute_action(&back).unwrap());
+    c.is_home(&keys[3], &c.at_count(3));
+    assert_eq!(l.observe_vault().unwrap().vault_lamports, rent);
+}
+
+/// Who opens a vault says when it may end. One that names its ledger has to say so; one of the committee's that names no time never ends.
+/// A step ledger has keys of 32 bytes. An entry for a longer one would keep every batch after it from settling, and then the vault could be ended.
+#[test]
+fn a_deposit_that_no_batch_can_take_in_is_refused() {
+    let c = Counting::new();
+    let mut to = [0; 50];
+    to[..32].copy_from_slice(&A);
+    to[49] = 1;
+    refused(c.l.deposit(1_000_000, &to, None), "InvalidInstructionData");
+    to[49] = 0;
+    c.l.deposit(1_000_000, &to, None).unwrap();
+}
+
+#[test]
+fn a_vault_ends_only_at_a_time_it_named() {
+    let c = Counting::new();
+    let of = |execution, wind_slots| NetworkManifest { execution, wind_slots, programs: vec![], ..c.n.manifest.clone() };
+    let open = |m: &NetworkManifest| bootstrap_l1(m, &program(), &c.n.keys);
+    let whole = NetworkManifest { programs: c.n.manifest.programs.clone(), ..of(L1ExecutionKind::CommitteeFastPath, 0) };
+    let l = open(&whole).unwrap();
+    assert_eq!(l.observe_vault().unwrap().wind_slots, 0);
+    l.warp_slots(1 << 40).unwrap();
+    refused(l.execute_action(&L1Action::WindOut), STATE);
+    for (execution, wind, ok) in [
+        (L1ExecutionKind::StepLedgerRun, 0, false),
+        (L1ExecutionKind::StepLedgerRun, 1_000, true),
+        (L1ExecutionKind::CommitteeFastPath, vault::MAX_WIND_SLOTS, false),
+        (L1ExecutionKind::CommitteeFastPath, vault::MAX_WIND_SLOTS - c.n.manifest.lease_slots, true),
+        (L1ExecutionKind::CommitteeFastPath, u64::MAX, false),
+    ] {
+        match open(&of(execution.clone(), wind)) {
+            Ok(_) => assert!(ok, "opened: {execution:?}, {wind}"),
+            Err(e) => assert!(!ok && e.contains("InvalidInstructionData"), "{execution:?}, {wind}: {e}"),
+        }
     }
 }

@@ -66,6 +66,13 @@ pub enum Commands {
         /// Where the vault program is on L1, if it is there already. Otherwise a key is made for it.
         #[arg(long, value_parser = l1_address)]
         program_id: Option<Pubkey>,
+        /// Slots past the operator's lease without a settled batch after which anybody may freeze the vault, for good, and everybody leaves by what the
+        /// last settled state has of them. Longer than any outage the network is to survive.
+        #[arg(long, default_value_t = WIND_SLOTS)]
+        wind_slots: u64,
+        /// Begin without a public pool, a shielded account and a faucet. What they hold when a vault is frozen has no holder to take it out.
+        #[arg(long)]
+        no_pool: bool,
     },
     /// Run a single composable node role daemon (`sequencer`, `committee`, `prover`, `watchtower`, `light-client`).
     Node {
@@ -181,7 +188,7 @@ pub struct NodeDaemonArgs {
 
 pub fn run_cli(cli: Cli) -> Result<(), String> {
     match cli.command {
-        Commands::Keygen { out_dir, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu, programs, program_id } => {
+        Commands::Keygen { out_dir, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu, programs, program_id, wind_slots, no_pool } => {
             let made = generate_cluster_configs(&KeygenOptions {
                 committee_size,
                 fault_bound,
@@ -193,6 +200,8 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
                 execution: execution.into(),
                 programs,
                 program_id: program_id.map(|k| k.to_bytes()),
+                wind_slots,
+                pool: !no_pool,
                 ..KeygenOptions::new(out_dir)
             })?;
             println!("vault     {}", made.manifest.vault_address_hex);
@@ -279,10 +288,10 @@ fn runtime() -> Result<tokio::runtime::Runtime, String> {
 // --- keygen ---
 
 /// Slots the operator has to settle the next batch, the window an unbonding waits out, and the slots past the lease after which a vault
-/// of a step ledger may be frozen.
+/// that no batch settles in may be frozen for good, by anybody.
 const LEASE_SLOTS: u64 = 100;
 const UNBOND_SLOTS: u64 = 50;
-const WIND_SLOTS: u64 = 1_000;
+const WIND_SLOTS: u64 = 216_000;
 /// The operator's bond: 1,000,000 `$DREGG` of six decimals. At the sequencer's default prices it covers promises of 810 SOL at once,
 /// where the faucet pays 5.
 const MIN_BOND: u64 = 1_000_000_000_000;
@@ -317,6 +326,10 @@ pub struct KeygenOptions {
     pub programs: Vec<ProgramEntry>,
     /// Where the vault program is on L1. `None`: a key is made for it.
     pub program_id: Option<[u8; 32]>,
+    /// Slots past the lease without a settled batch after which anybody may freeze the vault, for good.
+    pub wind_slots: u64,
+    /// Whether a committee's network begins with a public pool, a shielded account and a faucet.
+    pub pool: bool,
 }
 
 impl KeygenOptions {
@@ -337,6 +350,8 @@ impl KeygenOptions {
             max_rounds: 4,
             programs: vec![],
             program_id: None,
+            wind_slots: WIND_SLOTS,
+            pool: true,
         }
     }
 }
@@ -529,7 +544,7 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
         lease_slots: LEASE_SLOTS,
         unbond_slots: UNBOND_SLOTS,
         min_bond: MIN_BOND,
-        wind_slots: WIND_SLOTS,
+        wind_slots: o.wind_slots,
         ticket_bits: o.ticket_bits,
         max_rounds: o.max_rounds,
         max_seqs_per_epoch: o.max_seqs,
@@ -557,9 +572,9 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
     let chain = manifest.step_chain()?;
     manifest.chain_digest_hex = hex::encode(chain.digest());
     manifest.step_instance_hex = hex::encode(&wide(&chain.instance())[..32]);
-    // A vault that names its step ledger can be frozen, and then an account leaves by its holder's word. A pool and a shielded account
-    // have no holder, so their lamports would stay for good: such a network begins with an empty ledger.
-    let pool = (o.execution == L1ExecutionKind::CommitteeFastPath).then_some(pool);
+    // A vault can be frozen, and then an account leaves by its holder's word. A pool and a shielded account have no holder, so their lamports
+    // would stay for good. L1 is shown no claim of theirs by a network either, so only a committee's begins with them, unless it is asked not to.
+    let pool = (o.pool && o.execution == L1ExecutionKind::CommitteeFastPath).then_some(pool);
     let genesis = match &pool {
         Some(p) => genesis_ledger(p, faucet, chain.instance())?,
         None => Ledger::genesis(Vec::new(), &[]).map_err(|e| format!("the genesis ledger: {e:?}"))?,

@@ -174,7 +174,7 @@ documentation says what the program and the account have to be.
   transaction that settles that instance's batch. It keeps its number, so its digest is the same on every layer below Solana (`own_number_is_fresh`).
   A vault of the first kind settles this. One that takes nobody's word does not yet: the leg of the instance below is a proof of its batch, which Solana does not
   check among a batch's claims.
-* **When the committee is gone** `crossing::ESCAPE` lands it out of the last settled state, following it through up to two instances further down, out of
+* **When the committee is gone**, and the vault is wound out (section 6, either kind), `crossing::ESCAPE` lands it out of the last settled state, following it through up to two instances further down, out of
   none of which more is paid than the ledger above it holds for it; and `crossing::RECLAIM` one that no batch took in. Both are anybody's.
 * **As what it became.** An account comes home with the owner it has then. Where that is another program than the one it left with, that program's accounts have to cross to this
   vault too: the record that says so goes with `LAND`.
@@ -246,7 +246,7 @@ lease has lapsed. No node makes this exit yet, and the fees the kernel collects 
 | A dishonest quorum | can settle a false state | cannot; it can still withhold data or stop |
 | A batch with claims | settles: each member checks them | settles when L1 has established the same claims itself (`CLAIMS_*`, `claim_run`): legs and consents of Ed25519 keys, legs of programs' keys, transactions of Solana programs, and, where the instance names a checker of floors, treasuries' updates and upgrades |
 | Claims L1 cannot establish | | a post-quantum wallet's leg, a gate's: such a batch does not settle |
-| A dead committee | the vault stops | anybody winds it out after the lease and `V_WIND_SLOTS` more (`WIND_OUT`): `RECLAIM` returns deposits, `ESCAPE` pays accounts: whole, but a treasury by updates its floor allows. An account under a key of the row above has no way out, and had none before |
+| A dead committee | the same as on the right, if whoever opened the vault named a time for it (`V_WIND_SLOTS`), whose word it then is that the state is a step ledger's: the state is the last one that the committee signed for. If not, the vault stops | anybody winds it out after the lease and `V_WIND_SLOTS` more (`WIND_OUT`): `RECLAIM` returns deposits, `ESCAPE` pays accounts: whole, but a treasury by updates its floor allows. An account under a key of the row above has no way out, and had none before |
 | In `demo` | the first half | the second half, a batch with no claims |
 | In `self-upgrade` | yes: **L1 takes the committee's word that the upgrade's certificate holds** | shown by `solana_squared_e2e` `treasury::` |
 
@@ -301,6 +301,8 @@ in the instance's name. `localnet up` puts them on its L1, and opening the vault
   the batch again from what was locked and when it checks the batch's claims.
 * A batch's published data has, after the tape, the bytes of each account that came, changed or left in it (`book::accounts_of`). So whoever has the data can land an
   account that left (`L1Action::LandAccount`); its program then fetches it.
+* When the committee is gone, `GET /light/account/<key>` has what lands an account as it last was (`L1Action::LandEscaped`), and `L1Action::ReclaimDeposit` gives
+  back one that no batch took in.
 
 **For wallets.** The light client serves what the Solana² Cipherclerk and the web desk ask (`VITE_SOLANA2_LEDGER` names it to the desk).
 Answers are `{"ok": …}` or `{"error": "…"}`. What changes the ledger goes on to the sequencer.
@@ -325,12 +327,14 @@ host gets its own nodes' keys and no others. There is no container and no orches
 | Test | What it runs |
 |---|---|
 | `chaos_netsim` | The nodes' state machines, the ones the programs run, in one process under a simulated network that loses, delays and reorders messages, splits, and kills nodes |
-| `multi_node_e2e` | Ten processes over sockets with the L1 program. Transfers, a sealed order, trades with the pool in the open and shielded, a private child's batch, a treasury's upgrade, exits paid on L1, an operator that promises twice and loses its bond. In a second network the committee and the sequencer stop for good, the watchtower winds the vault out, and it is left with its rent. In a third a counter leaves Solana, is counted on by messages, and comes home to its program |
+| `multi_node_e2e` | Ten processes over sockets with the L1 program. Transfers, a sealed order, trades with the pool in the open and shielded, a private child's batch, a treasury's upgrade, exits paid on L1, an operator that promises twice and loses its bond. In a second network the committee and the sequencer stop for good, the watchtower winds the vault out, and it is left with its rent. In a third a counter leaves Solana, is counted on by messages, and comes home to its program. In a fourth the committee stops with one counter below and one in the queue, and both come home |
 
 **What it does not do.** One sequencer has the seat, and the network does not choose another: when it is gone, provers settle what was certified and
 nothing new is sequenced. Rosters do not change by themselves (`HANDOFF` is an L1 action that no role sends). A vault that asks for a run
 or a proof of each batch does not settle one with claims from this network. **`ESCAPE` pays accounts of a key or of L1's own.** The lamports
-of a public pool and of shielded notes have no holder it knows. So `keygen` gives a vault that can be wound out neither.
+of a public pool and of shielded notes have no holder it knows, and the fees that the ledger collected are nobody's: they stay in a vault that is wound out. `keygen`
+gives a vault that names its step ledger neither pool nor notes, and a committee's vault none with `--no-pool`. A vault that no batch settles in for the lease and
+`--wind-slots` more (216,000, about a day, unless `keygen` is told another number) can be frozen by anybody, for good, and the watchtower does it.
 
 ## 8. Lean and Rust
 

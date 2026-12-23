@@ -134,9 +134,10 @@ fn open(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     if window == 0 || window > MAX_WIND_SLOTS {
         return Err(BAD);
     }
-    // A vault of a step ledger ends some day without its committee; another's state is not one this program opens.
-    let ends = wind != 0 && lease.checked_add(wind).is_some_and(|n| n <= MAX_WIND_SLOTS);
-    if (rest[32..64] == [0; 32]) != (wind == 0) || (wind != 0 && !ends) {
+    // To name when a vault may end without its committee is to say that its state is a step ledger's, the only one this program opens. A vault
+    // that names its execution has one, and must end some day. Of one that names none, whoever opens it says so here, or it never ends.
+    let sound = if wind == 0 { rest[32..64] == [0; 32] } else { lease.checked_add(wind).is_some_and(|n| n <= MAX_WIND_SLOTS) };
+    if !sound {
         return Err(BAD);
     }
     // The bond's account: of the mint, the vault's alone.
@@ -231,7 +232,9 @@ fn post(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
 pub(super) fn enqueue(id: &Address, payer: &AccountView, vault: &mut AccountView, record: &mut AccountView, e: &Entry<'_>) -> Result<u64, ProgramError> {
     let Entry { amount, to, back, kind, what, message } = *e;
     let v = live(id, vault)?;
-    if amount == 0 || (v[V_EXECUTION..V_WINDOW] != [0; 32] && to[32..] != [0; 18]) {
+    // A step ledger has keys of 32 bytes. An entry for another could not be taken in, and nothing after it: it would stop the vault.
+    let steps = v[V_EXECUTION..V_WINDOW] != [0; 32] || rd_u64(&v, V_WIND_SLOTS) != 0;
+    if amount == 0 || (steps && to[32..] != [0; 18]) {
         return Err(BAD);
     }
     let index = rd_u64(&v, V_DEPOSITS);

@@ -120,6 +120,7 @@ pub struct NetworkManifest {
     pub lease_slots: u64,
     pub unbond_slots: u64,
     pub min_bond: u64,
+    /// Slots past the lease without a settled batch after which anybody may freeze the vault for good. Zero: never, in a vault of the committee's.
     pub wind_slots: u64,
     pub ticket_bits: u8,
     pub max_rounds: u8,

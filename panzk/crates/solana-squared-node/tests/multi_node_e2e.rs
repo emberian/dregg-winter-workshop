@@ -26,7 +26,7 @@ use futures_util::StreamExt as _;
 use panzk_zkvm::sbpf_zk_exec::{SbpfVersion, insn};
 use panzk_zkvm::solana_squared::batch::Place;
 use panzk_zkvm::solana_squared::blind_seq::{self, Ballot, BlindBatch, Certificate, Committee, Phase, Reservation, SealedOrder, Vote};
-use panzk_zkvm::solana_squared::evidence::{BRIDGE_PROGRAM, Instruction, Proof, StepChain, VkDesc, message, release_data};
+use panzk_zkvm::solana_squared::evidence::{BRIDGE_PROGRAM, Chain, Instruction, Proof, StepChain, VkDesc, message, release_data};
 use panzk_zkvm::solana_squared::fission::{Ask, Order};
 use panzk_zkvm::solana_squared::operator::signed_by;
 use panzk_zkvm::solana_squared::private_l3::{self, App, Called, Data, Pays};
@@ -1185,105 +1185,174 @@ impl Net {
     }
 }
 
+/// A network whose ledger runs the counter's program, and alice, who counts.
+struct Counting {
+    n: Net,
+    chain: Chain,
+    alice: SigningKey,
+    /// Alice on L1.
+    holder: Keypair,
+    hers: [u8; 32],
+}
+
+/// The lamports of a counter.
+const HAS: u64 = 5_000_000;
+
+impl Counting {
+    fn up(change: impl FnOnce(&mut KeygenOptions)) -> Self {
+        let elf = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../dsig-v2/crates/crossing-counter-sbf/artifacts/crossing_counter.so"));
+        let elf = elf.expect("scripts/emit-all panzk/crossing-counter-sbf");
+        let n = Net::with(|o| {
+            // The program names the bridge on Solana, so the bridge is there.
+            o.program_id = Some([97; 32]);
+            o.programs = vec![ProgramEntry { address_hex: hex::encode(COUNTERS), elf_hex: hex::encode(elf) }];
+            change(o);
+        });
+        let (alice, holder) = (user(60), Keypair::new_from_array([60; 32]));
+        n.l1.airdrop_rpc(&addr(&alice), 1_000_000_000).unwrap();
+        Counting { chain: n.m().solana_chain().unwrap().unwrap(), hers: addr(&alice), alice, holder, n }
+    }
+
+    fn counted(&self, n: u64) -> Vec<u8> {
+        [&self.hers[..], &n.to_le_bytes()].concat()
+    }
+
+    /// The counters' program, on L1.
+    fn call(&self, accounts: Vec<AccountMeta>, data: Vec<u8>) -> Result<u64, String> {
+        self.n.on_l1(&[L1Instruction { program_id: COUNTERS, accounts, data }], &[&self.holder])
+    }
+
+    fn count_there(&self, k: Pubkey, by: u8) -> Result<u64, String> {
+        self.call(vec![writes(k), AccountMeta::new_readonly(self.holder.pubkey(), true)], vec![by])
+    }
+
+    /// Make a counter on L1, and count to 3.
+    fn make(&self, counter: &Keypair) {
+        let make = solana_system_interface::instruction::create_account(&self.holder.pubkey(), &counter.pubkey(), HAS, 40, &COUNTERS);
+        self.n.on_l1(&[make], &[&self.holder, counter]).unwrap();
+        for n in [0, 3] {
+            self.count_there(counter.pubkey(), n).unwrap();
+        }
+    }
+
+    /// The program's address for signing with its bump, a counter's shell, and the bridge.
+    fn parts(&self, k: Pubkey) -> (Pubkey, u8, Pubkey, Pubkey) {
+        let (signs, bump) = Pubkey::find_program_address(&[SIGNER_SEED], &COUNTERS);
+        (signs, bump, self.n.pda(&[SHELL_SEED, k.as_ref()]), Pubkey::new_from_array(self.n.m().program_id().unwrap()))
+    }
+
+    /// It leaves L1 by its program's own instruction.
+    fn leave(&self, k: Pubkey) -> u64 {
+        let (n, (signs, bump, shell, bridge)) = (&self.n, self.parts(k));
+        let mover = n.pda(&[MOVER_SEED, &n.vault(), COUNTERS.as_ref()]);
+        let (vault, none) = (Pubkey::new_from_array(n.vault()), Pubkey::new_from_array(SYSTEM));
+        let accounts = vec![
+            writes(k), reads(signs), AccountMeta::new(self.holder.pubkey(), true), writes(shell), writes(vault), reads(mover), writes(n.entry()), reads(none), reads(bridge),
+            AccountMeta::new_readonly(self.holder.pubkey(), true),
+        ];
+        let units = self.call(accounts, [&b"SSQcross"[..], &[0, bump]].concat()).unwrap();
+        assert!(self.count_there(k, 1).is_err(), "it is not there");
+        units
+    }
+
+    /// One that landed is fetched by its program.
+    fn fetch(&self, k: Pubkey) -> u64 {
+        let (signs, bump, shell, bridge) = self.parts(k);
+        // Who landed it paid for its growth, if it grew.
+        let payer = Pubkey::new_from_array(self.n.key("payer.key").verifying_key().to_bytes());
+        let accounts = vec![writes(k), reads(signs), writes(shell), writes(self.holder.pubkey()), writes(payer), reads(bridge)];
+        self.call(accounts, [&b"SSQcross"[..], &[1, bump]].concat()).unwrap()
+    }
+
+    /// It is on L1, its program's, at the count `n`, and counts on.
+    fn is_there(&self, k: Pubkey, n: u64) {
+        let there = || self.n.l1.rpc.accounts(&[k]).unwrap().remove(0).unwrap();
+        assert_eq!((there().owner, there().lamports, there().data), (COUNTERS.to_bytes(), HAS, self.counted(n)));
+        self.count_there(k, 1).unwrap();
+        assert_eq!(there().data, self.counted(n + 1));
+    }
+
+    /// The instruction that counts, below.
+    fn count(&self, k: Pubkey, by: u8) -> Instruction {
+        Instruction { program: COUNTERS.to_bytes(), accounts: vec![(k.to_bytes(), false, true), (self.hers, true, false)], data: vec![by] }
+    }
+
+    /// A message for the ledger, told apart by `nonce`, and the action that sends it signed by `by`.
+    fn message(&self, nonce: u64, instructions: &[Instruction]) -> Vec<u8> {
+        message(&self.chain, nonce, &self.hers, instructions)
+    }
+
+    fn send(&self, m: &[u8], by: &SigningKey) -> MempoolAction {
+        MempoolAction::Message { message_hex: hex::encode(m), signatures_hex: vec![hex::encode(by.sign(m).to_bytes())] }
+    }
+}
+
 /// A counter lives on Solana, goes down to the network, is counted there by its own program, on messages sent to the network and through L1's
 /// queue, and comes home with the count, where the program counts on. One member of the committee at a
 /// time is away meanwhile.
 #[test]
 fn a_counter_crosses_and_comes_home() {
-    let elf = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../dsig-v2/crates/crossing-counter-sbf/artifacts/crossing_counter.so"));
-    let elf = elf.expect("scripts/emit-all panzk/crossing-counter-sbf");
-    let n = Net::with(|o| {
-        // The program names the bridge on Solana, so the bridge is there.
-        o.program_id = Some([97; 32]);
-        o.programs = vec![ProgramEntry { address_hex: hex::encode(COUNTERS), elf_hex: hex::encode(elf) }];
-    });
-    let chain = n.m().solana_chain().unwrap().unwrap();
+    let c = Counting::up(|_| ());
+    let (n, hers, alice) = (&c.n, c.hers, &c.alice);
     let network = ask("GET", &format!("{}/network", n.gateway), None).unwrap();
-    assert_eq!(text(&network["solana"]), hex::encode(chain.digest()));
-    let (alice, holder, counter) = (user(60), Keypair::new_from_array([60; 32]), Keypair::new_from_array([0xC1; 32]));
-    let (hers, k) = (addr(&alice), counter.pubkey());
-    let at = k.to_bytes();
-    let counted = |n: u64| [&hers[..], &n.to_le_bytes()].concat();
-    const HAS: u64 = 5_000_000;
-
-    // On Solana: alice makes a counter and counts to 3.
-    n.l1.airdrop_rpc(&hers, 1_000_000_000).unwrap();
-    let count_there = |by: u8| n.on_l1(&[L1Instruction { program_id: COUNTERS, accounts: vec![writes(k), AccountMeta::new_readonly(holder.pubkey(), true)], data: vec![by] }], &[&holder]);
-    let make = solana_system_interface::instruction::create_account(&holder.pubkey(), &k, HAS, 40, &COUNTERS);
-    n.on_l1(&[make], &[&holder, &counter]).unwrap();
-    count_there(0).unwrap();
-    count_there(3).unwrap();
+    assert_eq!(text(&network["solana"]), hex::encode(c.chain.digest()));
+    let counter = Keypair::new_from_array([0xC1; 32]);
+    let (k, at) = (counter.pubkey(), counter.pubkey().to_bytes());
+    c.make(&counter);
     // What she pays with below, which is hers there as here.
     n.deposit(&hers, 100_000);
 
-    // It leaves by its program's own instruction.
-    let vault = Pubkey::new_from_array(n.vault());
-    let (signs, bump) = Pubkey::find_program_address(&[SIGNER_SEED], &COUNTERS);
-    let (shell, mover) = (n.pda(&[SHELL_SEED, &at]), n.pda(&[MOVER_SEED, &n.vault(), COUNTERS.as_ref()]));
-    let (none, to) = (Pubkey::new_from_array(SYSTEM), Pubkey::new_from_array(n.m().program_id().unwrap()));
-    let accounts = vec![
-        writes(k), reads(signs), AccountMeta::new(holder.pubkey(), true), writes(shell), writes(vault), reads(mover), writes(n.entry()), reads(none), reads(to),
-        AccountMeta::new_readonly(holder.pubkey(), true),
-    ];
     let t = Instant::now();
-    let left = n.on_l1(&[L1Instruction { program_id: COUNTERS, accounts, data: [&b"SSQcross"[..], &[0, bump]].concat() }], &[&holder]).unwrap();
-    assert!(count_there(1).is_err(), "it is not there");
+    let left = c.leave(k);
     n.still();
     println!("the counter leaves L1 for {left} units, and is in a settled batch after {:.2?}", t.elapsed());
     let (lamports, data, number) = n.held(&at);
-    assert_eq!((lamports, &data), (HAS, &counted(3)));
+    assert_eq!((lamports, &data), (HAS, &c.counted(3)));
 
     // Below: messages for this ledger. A member that is away when the counter changes has the change from the others.
-    let count = |by: u8| Instruction { program: COUNTERS.to_bytes(), accounts: vec![(at, false, true), (hers, true, false)], data: vec![by] };
-    let send = |m: &[u8], by: &SigningKey| MempoolAction::Message { message_hex: hex::encode(m), signatures_hex: vec![hex::encode(by.sign(m).to_bytes())] };
     n.of.kill("committee-3").unwrap();
-    let five = message(&chain, 0, &hers, &[count(5)]);
+    let five = c.message(0, &[c.count(k, 5)]);
     let t = Instant::now();
-    n.act(|_| send(&five, &alice));
+    n.act(|_| c.send(&five, alice));
     println!("a message: from the wallet to a settled batch in {:.2?}", t.elapsed());
-    assert_eq!(n.held(&at), (HAS, counted(8), number));
-    n.refused("the same message again", |_| send(&five, &alice));
-    let six = message(&chain, 1, &hers, &[count(6)]);
-    n.refused("a message with another's signature", |_| send(&six, &user(61)));
-    n.refused("a message the program refuses", |_| send(&message(&chain, 2, &hers, &[count(0)]), &alice));
+    assert_eq!(n.held(&at), (HAS, c.counted(8), number));
+    n.refused("the same message again", |_| c.send(&five, alice));
+    n.refused("a message with another's signature", |_| c.send(&c.message(1, &[c.count(k, 6)]), &user(61)));
+    n.refused("a message the program refuses", |_| c.send(&c.message(2, &[c.count(k, 0)]), alice));
     n.of.start("committee-3").unwrap();
     n.of.kill("committee-0").unwrap();
 
     // One that alice signs on Solana, by a transaction there.
-    let two = message(&chain, 3, &hers, &[count(2)]);
-    let post = [&[bridge::POST][..], &20_000u64.to_le_bytes(), &hers, &two].concat();
-    let accounts = vec![AccountMeta::new(holder.pubkey(), true), writes(vault), writes(n.entry()), reads(none), AccountMeta::new_readonly(holder.pubkey(), true)];
+    let (signs, bump, _, bridge_there) = c.parts(k);
+    let post = [&[bridge::POST][..], &20_000u64.to_le_bytes(), &hers, &c.message(3, &[c.count(k, 2)])].concat();
+    let (vault, none) = (Pubkey::new_from_array(n.vault()), Pubkey::new_from_array(SYSTEM));
+    let accounts = vec![AccountMeta::new(c.holder.pubkey(), true), writes(vault), writes(n.entry()), reads(none), AccountMeta::new_readonly(c.holder.pubkey(), true)];
     let t = Instant::now();
-    n.on_l1(&[L1Instruction { program_id: to, accounts, data: post }], &[&holder]).unwrap();
+    n.on_l1(&[L1Instruction { program_id: bridge_there, accounts, data: post }], &[&c.holder]).unwrap();
     n.still();
     println!("a message through L1's queue: in a settled batch after {:.2?}", t.elapsed());
-    assert_eq!(n.held(&at), (HAS, counted(10), number));
+    assert_eq!(n.held(&at), (HAS, c.counted(10), number));
     n.of.start("committee-0").unwrap();
 
     // It leaves the network the way it left Solana.
     let (sys, below) = ((SYSTEM, false, false), (BRIDGE_PROGRAM, false, false));
     let accounts = vec![(at, false, true), (signs.to_bytes(), false, false), (hers, true, true), sys, below, sys, sys, sys, below, (hers, true, true)];
     let leave = Instruction { program: COUNTERS.to_bytes(), accounts, data: [&b"SSQcross"[..], &[0, bump]].concat() };
-    let release = Instruction { program: BRIDGE_PROGRAM, accounts: vec![(at, false, true)], data: release_data(HAS, &marked(number, COUNTERS.as_array(), &counted(10))) };
-    let out = message(&chain, 4, &hers, &[leave, release]);
+    let home = marked(number, COUNTERS.as_array(), &c.counted(10));
+    let release = Instruction { program: BRIDGE_PROGRAM, accounts: vec![(at, false, true)], data: release_data(HAS, &home) };
+    let out = c.message(4, &[leave, release]);
     let t = Instant::now();
-    let seq = n.act(|_| send(&out, &alice));
+    let seq = n.act(|_| c.send(&out, alice));
     println!("the counter leaves the network: settled in {:.2?}", t.elapsed());
 
     // Whoever has the batch's published data can land it.
     let s = n.served(1, seq);
     let (exits, accounts) = (flows_of(&s.data).unwrap().1, accounts_of(&s.data).unwrap());
     let [(key, is)] = &accounts[..] else { panic!("one account: {accounts:?}") };
-    assert_eq!((key, &is.data, exits.len()), (&at, &counted(10), 1));
+    assert_eq!((key, &is.data, exits.len()), (&at, &c.counted(10), 1));
     let landed = n.l1.execute_action(&L1Action::LandAccount { header: s.header, exits, index: 0, owner: is.owner, data: is.data.clone() }).unwrap();
-    let payer = Pubkey::new_from_array(n.key("payer.key").verifying_key().to_bytes());
-    let accounts = vec![writes(k), reads(signs), writes(shell), writes(holder.pubkey()), writes(payer), reads(to)];
-    let fetched = n.on_l1(&[L1Instruction { program_id: COUNTERS, accounts, data: [&b"SSQcross"[..], &[1, bump]].concat() }], &[&holder]).unwrap();
-    println!("on Solana: landed for {landed} units, fetched by its program for {fetched}");
-    let home = || n.l1.rpc.accounts(&[k]).unwrap().remove(0).unwrap();
-    assert_eq!((home().owner, home().lamports, home().data), (COUNTERS.to_bytes(), HAS, counted(10)));
-    count_there(1).unwrap();
-    assert_eq!(home().data, counted(11));
+    println!("on Solana: landed for {landed} units, fetched by its program for {}", c.fetch(k));
+    c.is_there(k, 10);
 }
 
 // --- 6. The end of a vault ---
@@ -1403,4 +1472,58 @@ fn a_dead_committee_leaves_nothing_in_the_vault() {
     let end = n.see();
     assert_eq!(end.vault_lamports, end.rent_exempt_minimum, "nothing of anybody's is left");
     println!("the vault holds its rent, {} lamports, and nothing else", end.vault_lamports);
+}
+
+/// The committee and the sequencer of a network that runs programs stop for good. The watchtower winds the vault out, though it names no ledger: who
+/// opened it said that it may end. A counter comes home as it last was below, by what the light client has of it, and counts on; one that no batch
+/// took in comes home as it left; a wallet has its lamports. What is left in the vault is its rent and the fees that messages paid.
+#[test]
+fn a_dead_committee_sends_the_accounts_home() {
+    let c = Counting::up(|o| o.pool = false);
+    let (n, hers) = (&c.n, c.hers);
+    let rent = n.see().rent_exempt_minimum;
+    let [below, late] = [0xC1, 0xC2].map(|b| Keypair::new_from_array([b; 32]));
+    [&below, &late].into_iter().for_each(|k| c.make(k));
+    n.deposit(&hers, 100_000);
+    c.leave(below.pubkey());
+    n.still();
+    let five = c.message(0, &[c.count(below.pubkey(), 5)]);
+    n.act(|_| c.send(&five, &c.alice));
+    n.still();
+    assert_eq!(n.held(&below.pubkey().to_bytes()).1, c.counted(8));
+    let purse = n.shown(&key_of(&hers)).lamports;
+    let fees = 100_000 - purse;
+    assert!(fees > 0);
+
+    n.of.stop("sequencer").unwrap();
+    (0..4).for_each(|i| n.of.stop(&format!("committee-{i}")).unwrap());
+    let index = n.see().deposits_total_count;
+    c.leave(late.pubkey());
+    let s = n.see();
+    assert_eq!((s.execution, s.vault_lamports), ([0; 32], rent + 100_000 + 2 * HAS));
+    n.l1.warp_slots_rpc(s.lease_slots + s.wind_slots / 2).unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(!n.see().frozen, "not early");
+    n.l1.warp_slots_rpc(s.lease_slots + s.wind_slots).unwrap();
+    until("the watchtower to wind the vault out", || n.see().frozen.then_some(()));
+
+    let shows = |k: &[u8; 32]| ask("GET", &format!("{}/light/account/{}", n.gateway, hex_of(&key_of(k))), None).unwrap();
+    let (account, v) = (below.pubkey().to_bytes(), shows(&below.pubkey().to_bytes()));
+    let land = |data: Vec<u8>| {
+        let owner = unhex(&v["owner_hex"]).try_into().unwrap();
+        n.l1.execute_action(&L1Action::LandEscaped { account, escape_data: unhex(&v["escape"]["self"]), owner, data })
+    };
+    land(c.counted(9)).unwrap_err();
+    let landed = land(unhex(&v["data_hex"])).unwrap();
+    c.fetch(below.pubkey());
+    c.is_there(below.pubkey(), 8);
+    let back = n.l1.execute_action(&L1Action::ReclaimDeposit { index, recipient: late.pubkey().to_bytes() }).unwrap();
+    c.fetch(late.pubkey());
+    c.is_there(late.pubkey(), 3);
+    let (was, escape_data) = (n.l1.balance(&hers).unwrap(), unhex(&shows(&hers)["escape"]["self"]));
+    let place = key_of(&hers)[0] as u32;
+    let paid = n.l1.execute_action(&L1Action::EscapeAccount { place, recipient: hers, escape_data, ed25519_consent: None, onetime_consent_run: None }).unwrap();
+    assert_eq!(n.l1.balance(&hers).unwrap(), was + purse);
+    println!("out of a dead network: a counter for {landed} units, one that no batch took in for {back}, a wallet's lamports for {paid}");
+    assert_eq!(n.see().vault_lamports, rent + fees, "the fees are nobody's to take");
 }
