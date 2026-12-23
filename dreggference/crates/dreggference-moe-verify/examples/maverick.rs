@@ -112,7 +112,7 @@ fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let sizes: Vec<usize> = a[1..].iter().map(|n| n.parse().expect("a number of requests")).collect();
     let open = match a[0].as_str() { "audit" => false, "open" => true, _ => panic!("audit | open") };
-    let shape = Shape { d: 5120, h: 8192, layers: 1, experts: if open { 1 } else { 128 }, k: 1, shared: true, outputs: 2 };
+    let shape = Shape { d: 5120, h: 8192, layers: 1, experts: if open { 1 } else { 128 }, k: 1, shared: true, outputs: 2, memory: None };
     let tables = Tables::default();
     println!("threads {}, load {}", dsig_field::par::threads(), std::fs::read_to_string("/proc/loadavg").unwrap_or_default().trim());
     let stream = Generated::default();

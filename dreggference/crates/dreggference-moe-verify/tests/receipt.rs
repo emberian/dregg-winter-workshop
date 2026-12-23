@@ -41,7 +41,7 @@ impl BlockSource for Generated {
     }
 }
 
-const SHAPE: Shape = Shape { d: 96, h: 64, layers: 3, experts: 8, k: 2, shared: true, outputs: 5 };
+const SHAPE: Shape = Shape { d: 96, h: 64, layers: 3, experts: 8, k: 2, shared: true, outputs: 5, memory: None };
 
 fn requests(n: usize, seed: u64) -> Vec<i16> {
     let mut s = seed;
@@ -86,6 +86,30 @@ fn a_window_is_opened_without_weights_and_its_encoding_is_the_only_one() {
             assert!(Receipt::from_bytes(&bad).and_then(|r| check(&m, &r)).is_err(), "{grouping:?}, byte {}", bytes.len() / 40 * i);
         }
     }
+}
+
+/// The tokens of one sequence through blocks with a memory. Order matters, and what a token reads is what the ones before it wrote.
+#[test]
+fn a_hybrid_network_is_opened_and_its_tokens_are_a_sequence() {
+    let shape = Shape { layers: 2, memory: Some(Memory { heads: 2, width: 48 }), ..SHAPE };
+    let x = requests(6, 11);
+    let m = opened(&shape, Grouping::Experts, x.clone());
+    let bytes = m.receipt.to_bytes().unwrap();
+    assert_eq!(check(&m, &Receipt::from_bytes(&bytes).unwrap()).unwrap(), m.outputs);
+    let run = |x: &[i16]| Run::new(&shape, &Tables::default(), &Generated::default(), x, CELLS).unwrap().outputs;
+    let (d, last) = (shape.d, 5 * shape.outputs);
+    assert_eq!(run(&x[..5 * d]), m.outputs[..last], "a token does not depend on the later ones");
+    let swapped = [&x[d..2 * d], &x[..d], &x[2 * d..]].concat();
+    assert_ne!(run(&swapped)[last..], m.outputs[last..], "the last token read the order of the first two");
+    assert_ne!(run(&x[5 * d..]), m.outputs[last..]);
+    // The products of the memory are proved like the others.
+    for i in [0, 1] {
+        let mut r = m.receipt.clone();
+        r.products[i][3] += 1 << 20;
+        assert!(check(&m, &r).is_err(), "product {i}");
+    }
+    let plain = Release { shape: Shape { memory: None, ..shape }, ..m.release };
+    assert!(verify(&plain, &Tables::default(), None::<&Generated>, &CONTEXT, &x, &m.receipt).is_err());
 }
 
 /// A network without routing or a shared expert in some block still has a group for its router.
@@ -256,7 +280,7 @@ fn zero_width_huge_count_is_refused_without_oom() {
 
 #[test]
 fn product_magnitude_matches_lean_p_half_boundary() {
-    let shape = Shape { d: 32, h: 32, layers: 1, experts: 1, k: 1, shared: false, outputs: 1 };
+    let shape = Shape { d: 32, h: 32, layers: 1, experts: 1, k: 1, shared: false, outputs: 1, memory: None };
     let t = Tables::default();
     let x = vec![0i16; 32];
     let make = |v: i64| vec![vec![0; 1], vec![0; 32], vec![0; 32], vec![0; 32], vec![v]];

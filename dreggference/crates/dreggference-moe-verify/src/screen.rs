@@ -156,7 +156,7 @@ const _: () = assert!(BIAS < 127);
 /// One block of four experts, one to a request. Requests for old recipients go to expert 0, which flags half
 /// the free balance; those for new ones to expert 1, which flags a tenth.
 pub fn demonstration() -> (Shape, Weights) {
-    let shape = Shape { d: 32, h: 32, layers: 1, experts: 4, k: 1, shared: false, outputs: HEADS };
+    let shape = Shape { d: 32, h: 32, layers: 1, experts: 4, k: 1, shared: false, outputs: HEADS, memory: None };
     let of = |slot, expert| MatrixId { layer: 0, slot, expert };
     const TWO: u8 = 4;
     const ONE: u8 = 2;

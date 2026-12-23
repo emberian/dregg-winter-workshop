@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The network: `layers` blocks and a head. A block normalizes its input, routes each request to its top
 //! `k` experts by the router's logits (ties to the smaller index), adds the gated output of those experts
-//! and of the block's shared expert, if it has one, to the input.
+//! and of the block's shared expert, if it has one, to the input. In a hybrid network a block first does the
+//! same with the output of its recurrent memory ([`crate::memory`]); its requests are then the tokens of one
+//! sequence, in order, and in the others they have nothing to do with each other.
 //!
 //! Activations are 16-bit integers in units of `2^-8`, products are exact, and every rounding is to the
 //! nearest integer with ties to even, then clamped to 16 bits.
 
+use crate::memory::{Head, Token, MAX_WIDTH};
 use dreggference_qwen_verify::luts::PublicLuts;
 use dsig_projection::mxfp4::BIAS;
 use dsig_projection::release::{select_top_k, MatrixId, MatrixShape, DENSE};
@@ -15,7 +18,7 @@ pub const PLACES: u32 = 8;
 /// Binary places of a weight: `MXFP4`'s unit is `2^(BIAS - 128)`.
 pub const WEIGHT_PLACES: u32 = 128 - BIAS as u32;
 /// Binary places of the sigmoid's table.
-const GATE_PLACES: u32 = 10;
+pub(crate) const GATE_PLACES: u32 = 10;
 
 /// The matrices of a layer, and of the head (which is in layer `layers`).
 pub const GATE: u32 = 0;
@@ -23,6 +26,17 @@ pub const UP: u32 = 1;
 pub const DOWN: u32 = 2;
 pub const ROUTER: u32 = 3;
 pub const HEAD: u32 = 4;
+/// What a memory takes from a token: the heads' queries, then their keys, their values, their rates and their decays.
+pub const MIX: u32 = 5;
+/// The heads' outputs to the residual stream.
+pub const MERGE: u32 = 6;
+
+/// The recurrent memory of a block: its heads and the width of each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Memory {
+    pub heads: usize,
+    pub width: usize,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Shape {
@@ -37,13 +51,15 @@ pub struct Shape {
     /// Whether a block also has an expert that every request goes through.
     pub shared: bool,
     pub outputs: usize,
+    pub memory: Option<Memory>,
 }
 
 impl Shape {
     pub fn check(&self) -> Result<(), String> {
         let width = |n: usize| n != 0 && n % 32 == 0 && n <= 1 << 15;
         let ok = width(self.d) && width(self.h) && (1..=1 << 10).contains(&self.layers) && (1..=1 << 12).contains(&self.experts)
-            && (1..=self.experts).contains(&self.k) && (1..=1 << 20).contains(&self.outputs);
+            && (1..=self.experts).contains(&self.k) && (1..=1 << 20).contains(&self.outputs)
+            && self.memory.is_none_or(|m| (1..=MAX_WIDTH).contains(&m.width) && m.heads <= 1 << 15 && width(m.heads * m.width));
         if ok { Ok(()) } else { Err("a network's shape".into()) }
     }
 
@@ -55,6 +71,8 @@ impl Shape {
             GATE | UP if layer && expert => Some((self.h, self.d)),
             DOWN if layer && expert => Some((self.d, self.h)),
             ROUTER if layer && id.expert == DENSE => Some((self.experts, self.d)),
+            MIX if layer && id.expert == DENSE => self.memory.map(|m| (m.heads * (3 * m.width + 2), self.d)),
+            MERGE if layer && id.expert == DENSE => self.memory.map(|m| (self.d, m.heads * m.width)),
             HEAD if id.layer as usize == self.layers && id.expert == DENSE => Some((self.outputs, self.d)),
             _ => None,
         }
@@ -64,7 +82,7 @@ impl Shape {
     pub fn matrices(&self, log_cells: usize) -> Vec<MatrixShape> {
         let mut out = Vec::new();
         for layer in 0..=self.layers as u32 {
-            for slot in [GATE, UP, DOWN, ROUTER, HEAD] {
+            for slot in [GATE, UP, DOWN, ROUTER, HEAD, MIX, MERGE] {
                 for expert in (0..self.experts as u32).chain([DENSE]) {
                     let id = MatrixId { layer, slot, expert };
                     if let Some((rows, cols)) = self.matrix(id) {
@@ -77,7 +95,8 @@ impl Shape {
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        let v = [self.d, self.h, self.layers, self.experts, self.k, self.shared as usize, self.outputs];
+        let m = self.memory.unwrap_or(Memory { heads: 0, width: 0 });
+        let v = [self.d, self.h, self.layers, self.experts, self.k, self.shared as usize, self.outputs, m.heads, m.width];
         v.iter().flat_map(|v| (*v as u64).to_le_bytes()).collect()
     }
 }
@@ -129,7 +148,7 @@ pub fn divide(n: i128, d: i128) -> i128 {
     if 2 * r > d || (2 * r == d && q & 1 == 1) { q + 1 } else { q }
 }
 
-fn small(v: i128) -> i16 {
+pub(crate) fn small(v: i128) -> i16 {
     v.clamp(i16::MIN.into(), i16::MAX.into()) as i16
 }
 
@@ -145,6 +164,24 @@ pub fn normalize(x: &[i16]) -> Vec<i16> {
     x.iter().map(|&v| small(divide(i128::from(v) << (PLACES + 8), root))).collect()
 }
 
+/// What the memory of a block gives for normalized tokens, before it is brought to the residual stream's units.
+fn recall(m: Memory, layer: u32, tables: &Tables, z: &[i16], from: &mut impl Products) -> Result<Vec<i64>, String> {
+    let (all, w) = (m.heads * m.width, m.width);
+    let mixed: Vec<i16> = from.product(MatrixId { layer, slot: MIX, expert: DENSE }, z)?.iter().map(|&v| shift(v, WEIGHT_PLACES)).collect();
+    let mut heads: Vec<Head> = (0..m.heads).map(|_| Head::new(w)).collect();
+    let mut out = Vec::with_capacity(mixed.len());
+    for token in mixed.chunks_exact(3 * all + 2 * m.heads) {
+        let (vectors, gates) = token.split_at(3 * all);
+        for (h, head) in heads.iter_mut().enumerate() {
+            let of = |part: usize| &vectors[part * all + h * w..][..w];
+            let (query, key) = (normalize(of(0)), normalize(of(1)));
+            let gate = |i: usize| tables.sigmoid(gates[i * m.heads + h]);
+            out.extend(head.step(&Token { query: &query, key: &key, value: of(2), rate: gate(0), decay: gate(1) }));
+        }
+    }
+    from.product(MatrixId { layer, slot: MERGE, expert: DENSE }, &out)
+}
+
 /// Requests, one row of `d` activations each, to one row of `outputs` exact integers each.
 pub fn forward(shape: &Shape, tables: &Tables, x: &[i16], from: &mut impl Products) -> Result<Vec<i64>, String> {
     let d = shape.d;
@@ -155,6 +192,10 @@ pub fn forward(shape: &Shape, tables: &Tables, x: &[i16], from: &mut impl Produc
     let normal = |x: &[i16]| -> Vec<i16> { x.chunks_exact(d).flat_map(normalize).collect() };
     let mut x = x.to_vec();
     for layer in 0..shape.layers as u32 {
+        if let Some(m) = shape.memory {
+            let y = recall(m, layer, tables, &normal(&x), from)?;
+            x.iter_mut().zip(y).for_each(|(x, y)| *x = small(i128::from(*x) + divide(y.into(), 1 << WEIGHT_PLACES)));
+        }
         let z = normal(&x);
         let logits = from.product(MatrixId { layer, slot: ROUTER, expert: DENSE }, &z)?;
         // Who goes to each expert, and how much of its output they take.

@@ -16,10 +16,12 @@
 //!   this way: `d` independent rows of `X` and `Y = X W^T` determine `W`
 //!   (`Dreggference.Moe.PublicRows.rows_determine_weights`).
 //!
-//! The blocks have no attention. A network of them sees one vector for each request.
+//! The blocks have no attention. A request is one vector, or in a hybrid network, whose blocks have a recurrent
+//! memory ([`memory`]), one token of the window's sequence.
 
 #![deny(warnings)]
 
+pub mod memory;
 pub mod net;
 pub mod receipt;
 pub mod screen;
