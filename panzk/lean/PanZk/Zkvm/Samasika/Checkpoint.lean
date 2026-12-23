@@ -5,7 +5,7 @@ import PanZk.Zkvm.Samasika.WindowDensity
 # What L1 makes of a batch's blocks
 
 A batch that settles on L1 names the tip its blocks end in: the chain's length, the slot, and the eleven counts. Nobody tells L1 the minimum window density.
-`Tip.span` works it out of the old counts and the new ones, and refuses what no blocks lead to (`dsig_solana_wire::samasika::Tip::span`, line for line).
+`BatchTip.span` works it out of the old counts and the new ones, and refuses what no blocks lead to (`dsig_solana_wire::samasika::Tip::span`, line for line).
 
 `span_exact`: whatever the chain before, and however many blocks the batch has, over any gaps, the minimum L1 arrives at is the summary's, which is that of
 the whole history (`WindowDensity`). L1 refuses a true tip in one case only, when some of the batch's blocks are in none of the sub-windows that are counted: then its
@@ -20,52 +20,52 @@ local macro "omw" : tactic =>
   `(tactic| (have hw : windowLen = 10 := rfl; have hr : registerLen = 11 := rfl; omega))
 
 /-- What a batch says of its last block, and the vault keeps. -/
-structure Tip where
+structure BatchTip where
   length : Nat
   slot : Nat
   counts : List Nat
   deriving DecidableEq, Repr
 
-def SamasikaSummary.tip (s : SamasikaSummary) : Tip := ⟨s.chainLength, s.globalSlot, s.subWindows⟩
+def SamasikaSummary.tip (s : SamasikaSummary) : BatchTip := ⟨s.chainLength, s.globalSlot, s.subWindows⟩
 
 /-- What the old tip `t` counts in the sub-window that entry `i` of the new one is for. -/
-def Tip.was (p : Params) (t n : Tip) (i : Nat) : Nat :=
+def BatchTip.was (p : Params) (t n : BatchTip) (i : Nat) : Nat :=
   if p.subWindow n.slot - p.subWindow t.slot ≤ i then t.counts.getD (i - (p.subWindow n.slot - p.subWindow t.slot)) 0 else 0
 
 /-- The new blocks there. -/
-def Tip.more (p : Params) (t n : Tip) (i : Nat) : Nat := n.counts.getD i 0 - t.was p n i
+def BatchTip.more (p : Params) (t n : BatchTip) (i : Nat) : Nat := n.counts.getD i 0 - t.was p n i
 
 /-- The slots it has after the old tip's and up to the new one's. -/
-def Tip.room (p : Params) (t n : Tip) (i : Nat) : Nat :=
+def BatchTip.room (p : Params) (t n : BatchTip) (i : Nat) : Nat :=
   if i ≤ p.subWindow n.slot then
     min ((p.subWindow n.slot - i + 1) * p.subWindowSlots) (n.slot + 1) - max ((p.subWindow n.slot - i) * p.subWindowSlots) (t.slot + 1)
   else 0
 
 /-- Blocks lead from `t` to `n`, and all of them are counted. -/
-abbrev Tip.Leads (p : Params) (t n : Tip) : Prop :=
+abbrev BatchTip.Leads (p : Params) (t n : BatchTip) : Prop :=
   p.subWindow t.slot ≤ p.subWindow n.slot ∧
     (∀ i ∈ List.range registerLen, t.was p n i ≤ n.counts.getD i 0 ∧ t.more p n i ≤ t.room p n i) ∧ 0 < t.more p n 0 ∧
     t.length + ((List.range registerLen).map (t.more p n)).sum = n.length
 
 /-- The blocks in sub-window `j`, by the new counts, or the old ones, or neither. -/
-def Tip.blocks (p : Params) (t n : Tip) (j : Nat) : Nat :=
+def BatchTip.blocks (p : Params) (t n : BatchTip) (j : Nat) : Nat :=
   if p.subWindow n.slot < j + registerLen then n.counts.getD (p.subWindow n.slot - j) 0
   else if j ≤ p.subWindow t.slot ∧ p.subWindow t.slot < j + registerLen then t.counts.getD (p.subWindow t.slot - j) 0
   else 0
 
 /-- The first sub-window after the old tip's at whose beginning a measured window is over. -/
-def Tip.firstEnd (p : Params) (t : Tip) : Nat := max (p.graceSubWindows + windowLen) (p.subWindow t.slot + 1)
+def BatchTip.firstEnd (p : Params) (t : BatchTip) : Nat := max (p.graceSubWindows + windowLen) (p.subWindow t.slot + 1)
 
 /-- The ends to look at: no more than two windows' worth of them. -/
-def Tip.ends (p : Params) (t n : Tip) : List Nat :=
+def BatchTip.ends (p : Params) (t n : BatchTip) : List Nat :=
   ((List.range (2 * registerLen + 1)).map (t.firstEnd p + ·)).filter fun e => decide (e ≤ p.subWindow n.slot)
 
 /-- The blocks of the window that is over at the beginning of sub-window `e`. -/
-def Tip.windowAt (p : Params) (t n : Tip) (e : Nat) : Nat :=
+def BatchTip.windowAt (p : Params) (t n : BatchTip) (e : Nat) : Nat :=
   ((List.range windowLen).map fun i => t.blocks p n (e - windowLen + i)).sum
 
 /-- **L1's rule.** The minimum after a batch that goes from `t` to `n`, if it settles. -/
-def Tip.span (p : Params) (t : Tip) (least : Nat) (n : Tip) : Option Nat :=
+def BatchTip.span (p : Params) (t : BatchTip) (least : Nat) (n : BatchTip) : Option Nat :=
   if t.Leads p n then some (((t.ends p n).map (t.windowAt p n)).foldl min least) else none
 
 /-! ## The counts of a true tip -/
@@ -139,7 +139,7 @@ section True
 variable {p : Params} {slots ts : List Nat} {s s' : SamasikaSummary}
 
 /-- A true chain `slots` with the summary `s`, and `ts` after it with `s'`. -/
-structure Extends (p : Params) (slots ts : List Nat) (s s' : SamasikaSummary) : Prop where
+structure ExtendsSummary (p : Params) (slots ts : List Nat) (s s' : SamasikaSummary) : Prop where
   old : Summarizes p slots s
   new : Summarizes p (slots ++ ts) s'
   asc : ts.Pairwise (· < ·)
@@ -147,29 +147,29 @@ structure Extends (p : Params) (slots ts : List Nat) (s s' : SamasikaSummary) : 
   last : s'.globalSlot ∈ ts
 
 theorem extends_foldl (h : Summarizes p slots s) (ne : ts ≠ []) (asc : (s.globalSlot :: ts).Pairwise (· < ·)) :
-    Extends p slots ts s (ts.foldl (stepDensity p) s) where
+    ExtendsSummary p slots ts s (ts.foldl (stepDensity p) s) where
   old := h
   new := foldl_summarizes ts h asc
   asc := (List.pairwise_cons.mp asc).2
   after := (List.pairwise_cons.mp asc).1
   last := foldl_slot_mem ts s ne
 
-namespace Extends
+namespace ExtendsSummary
 
-theorem oldIn (x : Extends p slots ts s s') : ∀ t ∈ slots, p.subWindow t ≤ p.subWindow s.globalSlot :=
+theorem oldIn (x : ExtendsSummary p slots ts s s') : ∀ t ∈ slots, p.subWindow t ≤ p.subWindow s.globalSlot :=
   fun t ht => subWindow_mono p (x.old.last t ht)
 
-theorem newFrom (x : Extends p slots ts s s') : ∀ t ∈ ts, p.subWindow s.globalSlot ≤ p.subWindow t :=
+theorem newFrom (x : ExtendsSummary p slots ts s s') : ∀ t ∈ ts, p.subWindow s.globalSlot ≤ p.subWindow t :=
   fun t ht => subWindow_mono p (Nat.le_of_lt (x.after t ht))
 
-theorem newUpto (x : Extends p slots ts s s') : ∀ t ∈ ts, t ≤ s'.globalSlot := fun t ht => x.new.last t (by simp [ht])
+theorem newUpto (x : ExtendsSummary p slots ts s s') : ∀ t ∈ ts, t ≤ s'.globalSlot := fun t ht => x.new.last t (by simp [ht])
 
-theorem newIn (x : Extends p slots ts s s') : ∀ t ∈ ts, p.subWindow t ≤ p.subWindow s'.globalSlot :=
+theorem newIn (x : ExtendsSummary p slots ts s s') : ∀ t ∈ ts, p.subWindow t ≤ p.subWindow s'.globalSlot :=
   fun t ht => subWindow_mono p (x.newUpto t ht)
 
-theorem on (x : Extends p slots ts s s') : p.subWindow s.globalSlot ≤ p.subWindow s'.globalSlot := x.newFrom _ x.last
+theorem on (x : ExtendsSummary p slots ts s s') : p.subWindow s.globalSlot ≤ p.subWindow s'.globalSlot := x.newFrom _ x.last
 
-theorem was (x : Extends p slots ts s s') {i : Nat} (hi : i < registerLen) :
+theorem was (x : ExtendsSummary p slots ts s s') {i : Nat} (hi : i < registerLen) :
     s.tip.was p s'.tip i = if i ≤ p.subWindow s'.globalSlot then subWindowCount p slots (p.subWindow s'.globalSlot - i) else 0 := by
   have le := x.on
   show (if p.subWindow s'.globalSlot - p.subWindow s.globalSlot ≤ i then
@@ -182,19 +182,19 @@ theorem was (x : Extends p slots ts s s') {i : Nat} (hi : i < registerLen) :
     · rw [ite_eq_right (by omega), ite_eq_right g]
   · next h => rw [ite_eq_left (by omega), subWindowCount_later x.oldIn (by omega)]
 
-theorem count (x : Extends p slots ts s s') {i : Nat} (hi : i < registerLen) :
+theorem count (x : ExtendsSummary p slots ts s s') {i : Nat} (hi : i < registerLen) :
     s'.tip.counts.getD i 0 = s.tip.was p s'.tip i +
       if i ≤ p.subWindow s'.globalSlot then subWindowCount p ts (p.subWindow s'.globalSlot - i) else 0 := by
   rw [x.was hi]
   simp only [SamasikaSummary.tip, x.new.register.2 _ hi, subWindowCount_append]
   split <;> simp
 
-theorem more (x : Extends p slots ts s s') {i : Nat} (hi : i < registerLen) :
+theorem more (x : ExtendsSummary p slots ts s s') {i : Nat} (hi : i < registerLen) :
     s.tip.more p s'.tip i = if i ≤ p.subWindow s'.globalSlot then subWindowCount p ts (p.subWindow s'.globalSlot - i) else 0 := by
-  rw [Tip.more, x.count hi, Nat.add_sub_cancel_left]
+  rw [BatchTip.more, x.count hi, Nat.add_sub_cancel_left]
 
 /-- A true tip is one that blocks lead to, if all the new blocks are counted, and only then. -/
-theorem leads_iff (x : Extends p slots ts s s') :
+theorem leads_iff (x : ExtendsSummary p slots ts s s') :
     s.tip.Leads p s'.tip ↔ ∀ t ∈ ts, p.subWindow s'.globalSlot ≤ p.subWindow t + windowLen := by
   have sum : ((List.range registerLen).map (s.tip.more p s'.tip)).sum =
       ts.countP fun t => decide (p.subWindow s'.globalSlot ≤ p.subWindow t + windowLen) := by
@@ -225,7 +225,7 @@ theorem leads_iff (x : Extends p slots ts s s') :
       exact lengths
 
 /-- What L1 takes a sub-window to hold, it holds. -/
-theorem blocks (x : Extends p slots ts s s') (all : ∀ t ∈ ts, p.subWindow s'.globalSlot ≤ p.subWindow t + windowLen) {j : Nat}
+theorem blocks (x : ExtendsSummary p slots ts s s') (all : ∀ t ∈ ts, p.subWindow s'.globalSlot ≤ p.subWindow t + windowLen) {j : Nat}
     (le : j ≤ p.subWindow s'.globalSlot) (near : p.subWindow s.globalSlot < j + registerLen) :
     s.tip.blocks p s'.tip j = subWindowCount p (slots ++ ts) j := by
   show (if p.subWindow s'.globalSlot < j + registerLen then s'.subWindows.getD (p.subWindow s'.globalSlot - j) 0
@@ -244,24 +244,24 @@ theorem blocks (x : Extends p slots ts s s') (all : ∀ t ∈ ts, p.subWindow s'
       simp only [Nat.add_zero]; congr 1; omega
     · next g => rw [subWindowCount_later x.oldIn (by omega)]
 
-theorem windowAt (x : Extends p slots ts s s') (all : ∀ t ∈ ts, p.subWindow s'.globalSlot ≤ p.subWindow t + windowLen) {e : Nat}
+theorem windowAt (x : ExtendsSummary p slots ts s s') (all : ∀ t ∈ ts, p.subWindow s'.globalSlot ≤ p.subWindow t + windowLen) {e : Nat}
     (le : e ≤ p.subWindow s'.globalSlot) (past : p.subWindow s.globalSlot < e) (ten : windowLen ≤ e) :
     s.tip.windowAt p s'.tip e = windowCount p (slots ++ ts) (e - windowLen) := by
-  rw [windowCount_split, Tip.windowAt]
+  rw [windowCount_split, BatchTip.windowAt]
   congr 1
   refine List.map_congr_left fun i hi => ?_
   have := List.mem_range.mp hi
   exact x.blocks all (by omw) (by omw)
 
-theorem mem_ends {t n : Tip} {e : Nat} :
+theorem mem_ends {t n : BatchTip} {e : Nat} :
     e ∈ t.ends p n ↔ (t.firstEnd p ≤ e ∧ e ≤ t.firstEnd p + 2 * registerLen) ∧ e ≤ p.subWindow n.slot := by
-  simp only [Tip.ends, List.mem_filter, List.mem_map, List.mem_range, decide_eq_true_eq]
+  simp only [BatchTip.ends, List.mem_filter, List.mem_map, List.mem_range, decide_eq_true_eq]
   constructor
   · rintro ⟨⟨i, hi, rfl⟩, h⟩; omega
   · rintro ⟨h, h'⟩; exact ⟨⟨e - t.firstEnd p, by omega, by omega⟩, h'⟩
 
 /-- A window that was over before the new blocks has what it had. -/
-theorem over (x : Extends p slots ts s s') {w : Nat} (h : w + windowLen ≤ p.subWindow s.globalSlot) :
+theorem over (x : ExtendsSummary p slots ts s s') {w : Nat} (h : w + windowLen ≤ p.subWindow s.globalSlot) :
     windowCount p (slots ++ ts) w = windowCount p slots w := by
   unfold windowCount
   rw [List.countP_append]
@@ -271,7 +271,7 @@ theorem over (x : Extends p slots ts s s') {w : Nat} (h : w + windowLen ≤ p.su
   simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
 
 /-- The minimum L1 arrives at is the summary's. -/
-theorem least (x : Extends p slots ts s s') (all : ∀ t ∈ ts, p.subWindow s'.globalSlot ≤ p.subWindow t + windowLen) :
+theorem least (x : ExtendsSummary p slots ts s s') (all : ∀ t ∈ ts, p.subWindow s'.globalSlot ≤ p.subWindow t + windowLen) :
     ((s.tip.ends p s'.tip).map (s.tip.windowAt p s'.tip)).foldl min s.minWindowDensity = s'.minWindowDensity := by
   have on := x.on
   have old := historicalMin_least p slots (p.subWindow s.globalSlot)
@@ -280,7 +280,7 @@ theorem least (x : Extends p slots ts s s') (all : ∀ t ∈ ts, p.subWindow s'.
   have at_ : ∀ e ∈ s.tip.ends p s'.tip, s.tip.windowAt p s'.tip e = windowCount p (slots ++ ts) (e - windowLen) ∧
       p.graceSubWindows + windowLen ≤ e ∧ e ≤ p.subWindow s'.globalSlot := fun e he => by
     have h := mem_ends.mp he
-    simp only [Tip.firstEnd, SamasikaSummary.tip] at h
+    simp only [BatchTip.firstEnd, SamasikaSummary.tip] at h
     exact ⟨x.windowAt all h.2 (by omega) (by omega), by omega, h.2⟩
   rw [x.new.minimum]
   refine LeastOf.unique ⟨Nat.le_trans mine.1 old.1, fun w hw => ?_, ?_⟩ (historicalMin_least p _ _)
@@ -290,17 +290,17 @@ theorem least (x : Extends p slots ts s s') (all : ∀ t ∈ ts, p.subWindow s'.
       exact Nat.le_trans mine.1 (old.2.1 w (mem_completedWindows.mpr ⟨hw.1, before⟩))
     · by_cases near : w + windowLen ≤ s.tip.firstEnd p + 2 * registerLen
       · have he : w + windowLen ∈ s.tip.ends p s'.tip := mem_ends.mpr (by
-          simp only [Tip.firstEnd, SamasikaSummary.tip] at near ⊢; omega)
+          simp only [BatchTip.firstEnd, SamasikaSummary.tip] at near ⊢; omega)
         have := mine.2.1 _ he
         rwa [(at_ _ he).1, Nat.add_sub_cancel] at this
       · -- One of the first windows after the tip is empty.
         have he : s.tip.firstEnd p + windowLen ∈ s.tip.ends p s'.tip := mem_ends.mpr (by
-          simp only [Tip.firstEnd, SamasikaSummary.tip] at near ⊢; omw)
+          simp only [BatchTip.firstEnd, SamasikaSummary.tip] at near ⊢; omw)
         have := mine.2.1 _ he
         rw [(at_ _ he).1, Nat.add_sub_cancel] at this
         have empty : windowCount p (slots ++ ts) (s.tip.firstEnd p) = 0 := by
           simp only [windowCount, List.countP_eq_zero, Bool.and_eq_true, decide_eq_true_eq]
-          simp only [Tip.firstEnd, SamasikaSummary.tip] at near ⊢
+          simp only [BatchTip.firstEnd, SamasikaSummary.tip] at near ⊢
           intro t ht
           rcases List.mem_append.mp ht with ht | ht
           · have := x.oldIn t ht; omega
@@ -315,7 +315,7 @@ theorem least (x : Extends p slots ts s s') (all : ∀ t ∈ ts, p.subWindow s'.
     · obtain ⟨h1, h2, h3⟩ := at_ e he
       exact .inr ⟨e - windowLen, mem_completedWindows.mpr (by omega), by rw [h, h1]⟩
 
-end Extends
+end ExtendsSummary
 end True
 
 /-! ## What L1 settles -/
@@ -330,8 +330,8 @@ theorem span_exact {p : Params} {slots ts : List Nat} {s : SamasikaSummary} (h :
   have x := extends_foldl h ne asc
   dsimp only
   by_cases all : ∀ t ∈ ts, p.subWindow (ts.foldl (stepDensity p) s).globalSlot ≤ p.subWindow t + windowLen
-  · rw [Tip.span, ite_eq_left (x.leads_iff.mpr all), ite_eq_left all, x.least all, x.new.minimum]
-  · rw [Tip.span, ite_eq_right (fun l => all (x.leads_iff.mp l)), ite_eq_right all]
+  · rw [BatchTip.span, ite_eq_left (x.leads_iff.mpr all), ite_eq_left all, x.least all, x.new.minimum]
+  · rw [BatchTip.span, ite_eq_right (fun l => all (x.leads_iff.mp l)), ite_eq_right all]
 
 /-- A batch of one block settles after any gap: L1 follows whatever chain there is. -/
 theorem one_block_settles {p : Params} {slots : List Nat} {s : SamasikaSummary} (h : Summarizes p slots s) {t : Nat} (ht : s.globalSlot < t) :
@@ -341,8 +341,8 @@ theorem one_block_settles {p : Params} {slots : List Nat} {s : SamasikaSummary} 
   exact (span_exact h (ts := [t]) (by simp) (by simp [ht])).trans ((ite_eq_left all).trans (congrArg some (h.stepDensity ht).minimum.symm))
 
 /-- What settles goes on: a longer chain, in a later slot, whose minimum is no greater. So neither an old tip nor the tip of a shorter chain settles over the vault's. -/
-theorem span_goes_on {p : Params} {t n : Tip} {least m : Nat} (h : t.span p least n = some m) : t.length < n.length ∧ t.slot < n.slot ∧ m ≤ least := by
-  simp only [Tip.span] at h
+theorem span_goes_on {p : Params} {t n : BatchTip} {least m : Nat} (h : t.span p least n = some m) : t.length < n.length ∧ t.slot < n.slot ∧ m ≤ least := by
+  simp only [BatchTip.span] at h
   split at h
   · next l =>
     cases h
@@ -353,7 +353,7 @@ theorem span_goes_on {p : Params} {t n : Tip} {least m : Nat} (h : t.span p leas
       have eleven : (List.range registerLen) = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] := rfl
       simp only [eleven, List.map_cons, List.sum_cons] at e
       omega
-    · simp only [Tip.room, Nat.zero_le, ite_true] at room
+    · simp only [BatchTip.room, Nat.zero_le, ite_true] at room
       omega
   · cases h
 
@@ -377,6 +377,6 @@ two batches of one block each. -/
       a.tip.span p a.minWindowDensity b.tip = some b.minWindowDensity := by
   decide
 
-#assert_std_axioms span_exact one_block_settles span_goes_on Extends.leads_iff Extends.least last_eleven tooth_a_named_minimum tooth_a_hidden_block
+#assert_std_axioms span_exact one_block_settles span_goes_on ExtendsSummary.leads_iff ExtendsSummary.least last_eleven tooth_a_named_minimum tooth_a_hidden_block
 
 end PanZk.Zkvm.Samasika
