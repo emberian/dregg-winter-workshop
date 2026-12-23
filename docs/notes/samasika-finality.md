@@ -1,0 +1,120 @@
+# Finality for Samasika by a certificate of the stake
+
+*23 December 2026. Sizes and times are quoted from the measurements named beside them; what is marked estimate was not run.*
+
+The slot lottery alone settles a block in hours ([Parameters](../../panzk/lean/PanZk/Zkvm/Samasika/Parameters.lean): 32,652 slots to 2^-40 with two
+thirds of the stake honest). With two thirds of the stake awake and on the rules, the stakers can sign instead, and a block is final when more
+than two thirds of the epoch's stake has signed it. This note says what they sign, when, what it costs in each of the forms the workshop has, and
+which form is taken.
+
+## The rule
+
+[Finality.lean](../../panzk/lean/PanZk/Zkvm/Samasika/Finality.lean), wire format [finality.rs](../../dsig-v2/crates/dsig-solana-wire/src/finality.rs).
+
+* **A statement** says that a block is the `number`-th certified, after the statement it names. It is 120 bytes and names its whole history.
+* **Its signers** are the stakers of the table that the lottery uses at the block certified before it. It is certified when
+  `2 * total < 3 * signed`, in stake.
+* **A staker signs one statement a number**, for a block that has the last certified one, and only once it holds the lock of that block: the two
+  votes with a lock that the committee has today, weighted by stake (`one_lock`). Signing what one merely voted for convicts a staker that
+  followed every rule of the votes (`tooth_signing_a_vote_convicts`): the lock may go to another block in a later round. This is the decision
+  rule of *When May a Committee Sign?*.
+* **Two chains of certificates that part** have two statements after one statement, so one table certified both, and stakers with more than a
+  third of its total signed two statements of one number (`conflict_convicts`). Nothing is assumed about how many are on the rules, and a staker on
+  the rules is never among them. L1 takes their bonds as it does for two blocks in one slot.
+* **A reader** takes its chain among those that have its last certified block. A block certified once is then on every chain it takes
+  (`certified_stays`), while at most a third of each table is off the rules.
+* **Without a quorum** no statement is certified and nothing else changes: after the last certificate the chain is a tree of chains as from the
+  genesis block, and common prefix, growth and quality hold in it (`CertRun.tree`). The producers who were on another fork when the certificate came
+  are counted as if their slots had been won off the rules.
+
+Safety rests on the one signature a number, not on the votes. The votes are what lets honest stakers put that one signature on the same block.
+
+## Stake and signers
+
+A certificate that names every signer is as long as its signers are many. So the table lists seat holders, and every other staker stands behind
+one of them. `quorum_of_seats_is_of_stakers`: a quorum of the holders' table is more than two thirds of *all* stake, by the stakers behind those who
+signed. Stake behind nobody on the table is in the total and signs nothing, so it can only keep a certificate from forming. No stake is rounded.
+
+Where signers must have equal weight (the shares of a threshold key, a round's ticket keys), a stake `w` gets `w * S / total` of `S` seats, rounded
+down. More than two thirds of the seats is then more than two thirds of the stake, exactly (`seat_quorum_is_stake_quorum`). The rounding costs
+liveness only: stake surely holds `T` seats when its share of the seats is `T` and one more for each of its holders (`stake_reaches_seats`). With
+`S = 1,000` and 32 holders, two thirds and 3.3% of the stake. A third of the stake holds at most a third of the seats.
+
+## The forms a certificate can have
+
+"Signers" is the number that sign: two thirds of the stakers, or of the seat holders. Bytes are of the signatures or the proof alone; the statement
+adds 120 and the list of signers a bit each.
+
+| Form | Each epoch | 67 of 100 | 1,334 of 2,000 | 66,667 of 100,000 | Made in | Convicts | Assumes |
+|---|---|---|---|---|---|---|---|
+| Threshold signature (pqtr Regime A) | A key ceremony, and a dealt pool for every certificate | 9,256 B | 9,256 B | 9,256 B | 4.7 ms; 2.2 ms for 667 shares | nobody | Module-LWE, Module-SIS, Hint-MLWE; seats |
+| One-time hash signatures, WOTS+C `w = 256` (Regime B) | One 56-byte root a staker | 57,582 B | 1.15 MB | 57 MB | nothing to make | by name | SHAKE256 |
+| The same, `w = 16` | the same | 96,174 B | 1.91 MB | 96 MB | nothing | by name | SHAKE256 |
+| ML-DSA-44 signatures | A key a staker | 162 KB | 3.2 MB | 161 MB | nothing | by name | Module-LWE, Module-SIS |
+| ML-DSA-65, as the committee votes today | the same | 222 KB | 4.4 MB | 221 MB | nothing | by name | the same |
+| QUASI shares of one-time keys | A one-time key a statement | 31 KB (85 of 127, `d = 5`) | 244 KB (2,545 of 3,817, `d = 1`, semi-adaptive) | not in the paper's table | nothing | only those whose symbols differ | Keccak-256; equal seats; the assignment covers |
+| leanXMSS signatures in one proof | A key a staker | under 706 KB | about 0.75 MB (estimate) | about 1 MB (estimate) | 3.0 s for 700 on 8 threads, 17 s on one | by name, with the list | Keccak, the proof's random oracle |
+| ML-DSA signatures in one proof (Dovetail) | A key a staker | not measured here | not measured | the paper: 114 KB for 32,768 of ML-DSA-44 | not measured | by name, with 48 bytes a signer | the lattice opening's |
+
+Where the numbers are from:
+
+* Threshold and WOTS+C: `pqtr/crates/pqtr-sign/research/bench.out`, one Zen 5 core. The threshold signature is 9,256 bytes at every size and checks in
+  0.27 ms. A partial signature is 17,706 bytes with the commitment that hides the share, so a combiner takes in 1.2 MB at 100 seats and 23.6 MB at 2,000.
+* A pool is used for one signature. Dealt by `2f + 1` dealers it costs each seat holder 23.97 MiB at 2,000 seats (the paper) and about 1.2 MiB at 100 (scaled).
+  A cohort of about 390 dealers drawn in secret brings that to 4.7 MiB at any size, and needs a verifiable shuffle that is not built. In
+  `pqtr-sign` the key and the pools are dealt from one seed in one process; there is no ceremony over a network, and a dealer that deals badly is
+  not found. The commitment's binding is 116 bits at 100 seats and 91 at 2,000 by today's estimate (`docs/threshold-signing-checks` in pqtr).
+* The 100,000 column for signatures is the 2,000 column times fifty.
+* QUASI: `dsig-agg::quasi`, the chains of a share at 16 bytes each, for the rows of the paper's table nearest each size. Its key is used once.
+* leanXMSS: `dsig-v2/notes/keccak-gkr.md`, 700 signatures, 130,200 permutations: 705,680 bytes at `Classical128`, 912,740 at `Qrom128`. A signature is
+  2,404 bytes, so the proof is shorter than the signatures from about 300 signers on. The two larger sizes are that row grown by its 36 KiB a
+  doubling, and the lattice wrap (`dsig-v2/notes/compress.md`) is measured only up to `2^10` permutations.
+
+## What Solana pays to check one
+
+A packet carries about 3,600 bytes of proof (4,096-byte transactions); a transaction has 1.4M units.
+
+| Form | Units | Transactions | From |
+|---|---|---|---|
+| Threshold signature, as `pqtr-sign` checks it | about 2M | 3 to carry it, 2 to compute | estimate: ML-DSA-44's 351,244 scaled to a 6 by 6 module; 41 SHAKE256 blocks in software at 13,200; the challenge's norm cap, three products of 256 by 256 |
+| The same with its hash by the Keccak call and the cap left to signers | about 0.4M | 3 | estimate; whether a verifier may leave the cap out is not established |
+| ML-DSA-44, a prepared key | 351,244 a signature: 23.5M for 67, 469M for 1,334 | one a signature; two more a key, once | measured, `solana-mldsa.md` |
+| WOTS+C `w = 16`, hashed by the Keccak call | about 85,000 a signature: 5.7M for 67, 113M for 1,334 | 27 for 67; 530 for 1,334 | estimate: 365 calls at 124 units and their loop |
+| QUASI, 85 shares | about 0.7M | 9 | estimate: 3,272 calls; its hash is Keccak-256 already |
+| Any proof of signatures | 55 to 77M today; 3 to 5M with the last proof | 61 to 84; 55 and more | `last-proof.md` |
+| Any form, checked inside the proof that settles the batch | nothing more on L1 | none | the span's book checks it |
+| Ed25519 by the staker's key, as blocks and promises are signed today | the block's cost, not the program's | one for about 30 signers | the precompile |
+
+## The choice
+
+**The certificate names its signers.** A threshold signature is the only form that is short at every size, and it is the one form that cannot
+convict: two of them for conflicting blocks show that more than a third of the seats signed twice and not which. At the paper's threshold of
+`f + 1` seats, the seats off the rules can sign anything alone once they are more than a third, and leave no trace. It also has costs the others
+lack: a dealt pool for every certificate, megabytes to each seat holder, and a key ceremony that does not exist over a network. So it is not what
+finality rests on.
+
+**Short by few signers.** With stake behind seat holders the signers are as few as the table is short. At 16 holders a quorum of WOTS+C
+signatures is 9,478 bytes, where it crosses the threshold signature's 9,256; at 32 it is 19 kB, at 100 it is 58 kB. Who holds a seat is decided by
+the stake behind it each epoch, with no ceremony and one 56-byte root a holder.
+
+**A proof of signatures pays from about a thousand signers.** Below that the signatures themselves are shorter than any proof here. With
+100,000 stakers signing for themselves the proof would be about a megabyte and minutes to make: seats are the better answer to that size too.
+
+**On Solana**, a vault that settles by a proof has the certificate checked in that proof and pays nothing more. A vault that settles on a quorum
+takes the stakers' signatures in place of the committee's: one transaction for about 30 signers of the staker keys of today. The threshold
+signature would be the cheapest check there for a table of hundreds, at about 2M units as it stands. It can be added beside the certificate once a
+ceremony exists, for a vault that accepts that it convicts nobody.
+
+Which signature the stakers use follows their key. Today a staker signs its blocks with an Ed25519 key, and the statement is signed with the same
+key. When that key becomes the one-time key tree of the forward-secure schedule, a statement needs a leaf of its own, by its number: a slot's leaf
+signs the slot's block and may sign nothing else.
+
+## Orders that a batch leaves out
+
+One key opens every order of a round, so a producer can leave an order out of its batch and read it once the batch locks. Should a certifier
+refuse a batch that omits an order it has seen? Not by what it alone has seen: an order sent to some members and not to others would then split
+the honest votes and fail the round, at the sender's will. The rule that works is on what is public: each member signs, with its vote, the digests
+of the sealed orders it holds for the next round, and a batch is voted for only if it has every order that members with more than a third of the
+stake listed. One of those is on the rules, so the order was there to include, and every member reads the same lists. This belongs to the first of
+the two votes, not to the statement. An order that no such third listed in time can still be left out and read. A ticket's own key closes that,
+and reserved orders have one. It is not built.

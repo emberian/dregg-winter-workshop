@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Blocks that more than two thirds of the stake certified (Lean `PanZk.Zkvm.Samasika.Finality`).
+//!
+//! * **A statement** ([`Final`]) says that a block is the `number`-th one certified, after the statement named `before`. So a statement names its
+//!   whole history (Lean `Statement`, `Digest`), and there is one chain of them, or stakers who signed two of one number.
+//! * **Who certifies it** ([`certified_with`]): the stakes that the slot lottery uses at the block certified before. Two statements after one
+//!   statement are then measured against one table, which is what makes the stakers who signed both more than a third of it (Lean `conflict_convicts`).
+//! * **A quorum** ([`quorum`]) is more than two thirds of the table's total, in stake: `2 * total < 3 * signed`. Nothing is rounded.
+//! * **A staker signs one statement a number** (Lean `Ruled.once`), after it holds the lock of the block (Lean `SignsLocked`), and for a block that has
+//!   the one certified before it (`Ruled.onward`). Two statements of one number with one staker's signature take its bond ([`Final::conflicts`]), as
+//!   two blocks for one slot do. Being away costs nothing: a number that gets no quorum is not certified, and the chain goes on by the lottery
+//!   (Lean `CertRun.tree`).
+//! * **Equal seats** ([`seats`]) are for what must give its holders equal shares, a threshold key or a round's ticket keys: a stake's share of `of`
+//!   seats, rounded down (Lean `seat_quorum_is_stake_quorum`, `stake_reaches_seats`, `third_of_stake_third_of_seats`).
+
+use crate::keccak::Keccak256Oracle;
+use crate::samasika::{drawn_with, epoch_of};
+
+type Key = [u8; 32];
+
+pub const FINAL_TAG: &[u8; 8] = b"SSQFINL1";
+pub const FINAL_BYTES: usize = 8 + 32 + 8 + 32 + 8 + 32;
+
+/// The statement that the block of `slot` with the digest `digest` (what its producer signed of it, [`crate::samasika::Block`]) is certified, as the
+/// `number`-th block after the genesis block, and after the statement whose name is `before`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Final {
+    pub instance: Key,
+    /// One for the first block certified.
+    pub number: u64,
+    /// The name of statement `number - 1`; of the genesis ([`Final::genesis`]) for the first.
+    pub before: Key,
+    pub slot: u64,
+    pub digest: Key,
+}
+
+impl Final {
+    /// What the first statement goes on from: number zero, the genesis block's slot, nothing before it.
+    pub fn genesis(instance: Key, digest: Key) -> Self {
+        Final { instance, number: 0, before: [0; 32], slot: 0, digest }
+    }
+
+    pub fn to_bytes(&self) -> [u8; FINAL_BYTES] {
+        let mut b = [0; FINAL_BYTES];
+        b[..8].copy_from_slice(FINAL_TAG);
+        b[8..40].copy_from_slice(&self.instance);
+        b[40..48].copy_from_slice(&self.number.to_le_bytes());
+        b[48..80].copy_from_slice(&self.before);
+        b[80..88].copy_from_slice(&self.slot.to_le_bytes());
+        b[88..].copy_from_slice(&self.digest);
+        b
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        let b: &[u8; FINAL_BYTES] = b.try_into().ok()?;
+        let key = |at: usize| b[at..at + 32].try_into().expect("32 bytes");
+        let word = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().expect("8 bytes"));
+        (b[..8] == FINAL_TAG[..]).then(|| Final { instance: key(8), number: word(40), before: key(48), slot: word(80), digest: key(88) })
+    }
+
+    /// What the next statement names as the one before it: the hash of all of this one, so of its whole history (Lean `Digest.names_one`).
+    pub fn name(&self, h: &impl Keccak256Oracle) -> Key {
+        h.keccak256(&self.to_bytes())
+    }
+
+    /// The statement that certifies the block of `slot` with `digest` after this one. `None` for a block that is not later.
+    pub fn then(&self, h: &impl Keccak256Oracle, slot: u64, digest: Key) -> Option<Final> {
+        (slot > self.slot).then_some(())?;
+        Some(Final { instance: self.instance, number: self.number.checked_add(1)?, before: self.name(h), slot, digest })
+    }
+
+    /// Whether `next` goes on from this statement. That its block has this one's among those before it is not seen here: whoever signs has the
+    /// chain (Lean `Ruled.onward`).
+    pub fn followed_by(&self, h: &impl Keccak256Oracle, next: &Final) -> bool {
+        next.instance == self.instance && Some(next.number) == self.number.checked_add(1) && next.before == self.name(h) && next.slot > self.slot
+    }
+
+    /// **Two statements of one number** (Lean `Convicted`): whoever signed both loses its bond.
+    pub fn conflicts(&self, other: &Final) -> bool {
+        self.instance == other.instance && self.number == other.number && self != other
+    }
+}
+
+/// The epoch at whose beginning the stakes were as the statement after `before` is certified with them: those the lottery draws with at the
+/// slot of the block that `before` certified (Lean `Net.table`).
+pub fn certified_with(before: &Final) -> u64 {
+    drawn_with(epoch_of(before.slot))
+}
+
+/// **More than two thirds of the stake** (Lean `Table.Quorum`).
+pub fn quorum(signed: u64, total: u64) -> bool {
+    2 * u128::from(total) < 3 * u128::from(signed)
+}
+
+/// The seats of `stake` when `of` equal seats stand for `total` (Lean `seats`), rounded down. None for an empty table.
+pub fn seats(of: u64, total: u64, stake: u64) -> u64 {
+    if total == 0 { 0 } else { (u128::from(stake) * u128::from(of) / u128::from(total)) as u64 }
+}
+
+/// The stake of a statement's signers as it is added up: each staker once, in ascending order of its key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tally {
+    last: Option<Key>,
+    pub signed: u64,
+}
+
+impl Tally {
+    pub const NONE: Tally = Tally { last: None, signed: 0 };
+
+    /// One signer more, with its stake in the table the statement is certified with. `None` for a staker out of order, so for one counted before.
+    pub fn add(self, staker: &Key, stake: u64) -> Option<Tally> {
+        if self.last.is_some_and(|k| k >= *staker) {
+            return None;
+        }
+        Some(Tally { last: Some(*staker), signed: self.signed.checked_add(stake)? })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keccak::HostKeccak256;
+    use crate::samasika::EPOCH_SLOTS;
+
+    const H: HostKeccak256 = HostKeccak256;
+
+    #[test]
+    fn a_statement_names_its_history() {
+        let g = Final::genesis([1; 32], [2; 32]);
+        let a = g.then(&H, 40, [3; 32]).unwrap();
+        let b = a.then(&H, 90, [4; 32]).unwrap();
+        assert_eq!((a.number, b.number, b.before), (1, 2, a.name(&H)));
+        assert_eq!(Final::from_bytes(&b.to_bytes()), Some(b));
+        assert!(g.followed_by(&H, &a) && a.followed_by(&H, &b) && !g.followed_by(&H, &b) && !a.followed_by(&H, &a));
+        assert!(a.then(&H, 40, [9; 32]).is_none() && a.then(&H, 7, [9; 32]).is_none(), "a block that is not later");
+        // Another first block gives every later statement another name, whatever its own block.
+        let a2 = g.then(&H, 41, [3; 32]).unwrap();
+        let b2 = a2.then(&H, 90, [4; 32]).unwrap();
+        assert!((b2.slot, b2.digest) == (b.slot, b.digest) && b2 != b && b2.name(&H) != b.name(&H));
+        assert!(!a.followed_by(&H, &b2));
+        let mut bytes = b.to_bytes();
+        bytes[0] ^= 1;
+        assert!(Final::from_bytes(&bytes).is_none() && Final::from_bytes(&b.to_bytes()[1..]).is_none());
+        assert!(crate::samasika::Block::from_bytes(&b.to_bytes()[..crate::samasika::BLOCK_BYTES]).is_none(), "no other statement's bytes");
+    }
+
+    /// Lean `Convicted`: one number, two statements.
+    #[test]
+    fn two_statements_of_one_number() {
+        let g = Final::genesis([1; 32], [2; 32]);
+        let a = g.then(&H, 40, [3; 32]).unwrap();
+        assert!(!a.conflicts(&a));
+        assert!(a.conflicts(&Final { digest: [5; 32], ..a }) && a.conflicts(&Final { slot: 41, ..a }) && a.conflicts(&Final { before: [7; 32], ..a }));
+        assert!(!a.conflicts(&Final { number: 2, digest: [5; 32], ..a }) && !a.conflicts(&Final { instance: [9; 32], digest: [5; 32], ..a }));
+        // A staker that goes on from what it signed conflicts with nothing it signed.
+        let b = a.then(&H, 90, [4; 32]).unwrap();
+        assert!(!a.conflicts(&b) && !b.conflicts(&a));
+    }
+
+    /// Lean `Table.Quorum`, at the edges; `quorums_share`: two quorums overlap in more than a third.
+    #[test]
+    fn more_than_two_thirds() {
+        assert!(!quorum(2, 3) && quorum(3, 3) && !quorum(66, 99) && quorum(67, 99) && !quorum(6, 9) && quorum(7, 10) && !quorum(0, 0));
+        assert!(quorum(u64::MAX, u64::MAX) && !quorum(u64::MAX / 3 * 2, u64::MAX));
+        for total in 1..60u64 {
+            for a in 0..=total {
+                for b in 0..=total {
+                    if quorum(a, total) && quorum(b, total) {
+                        // Both are of one table, so they share at least `a + b - total`.
+                        assert!(3 * (a + b - total) > total, "{a} {b} {total}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Lean `seats_floor`, `seat_quorum_is_stake_quorum`, `stake_reaches_seats`, `third_of_stake_third_of_seats`, on tables drawn at random.
+    #[test]
+    fn seats_are_the_stake_rounded_down() {
+        let mut x = 9u64;
+        let mut draw = |n: u64| {
+            x = x.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(0x1405_7B7E_F767_814F);
+            (x >> 33) % n
+        };
+        let (mut quorums, mut reached) = (0, 0);
+        for _ in 0..4_000 {
+            let stakes: [u64; 12] = core::array::from_fn(|_| if draw(4) == 0 { 0 } else { 1 + draw(1_000) });
+            let behind_nobody = draw(300);
+            let total: u64 = stakes.iter().sum::<u64>() + behind_nobody;
+            let of = 1 + draw(400);
+            let pick: [bool; 12] = core::array::from_fn(|_| draw(3) != 0);
+            let stake: u64 = stakes.iter().zip(pick).filter(|x| x.1).map(|x| *x.0).sum();
+            let held: u64 = stakes.iter().zip(pick).filter(|x| x.1).map(|x| seats(of, total, *x.0)).sum();
+            let holders = pick.iter().filter(|p| **p).count() as u64;
+            assert!(u128::from(total) * u128::from(held) <= u128::from(of) * u128::from(stake));
+            assert!(stakes.iter().map(|s| seats(of, total, *s)).sum::<u64>() <= of);
+            if 2 * of < 3 * held {
+                assert!(quorum(stake, total));
+                quorums += 1;
+            }
+            // A threshold of `t` seats is reached by stake whose share of the seats is `t` and one more for each holder.
+            let t = 2 * of / 3 + 1;
+            if total > 0 && u128::from(total) * u128::from(t + holders) <= u128::from(of) * u128::from(stake) {
+                assert!(held >= t);
+                reached += 1;
+            }
+            if 3 * stake <= total {
+                assert!(3 * held <= of);
+            }
+        }
+        assert!(quorums > 100 && reached > 20, "{quorums} {reached}");
+        assert_eq!((seats(10, 0, 5), seats(0, 9, 5), seats(u64::MAX, u64::MAX, u64::MAX)), (0, 0, u64::MAX));
+    }
+
+    #[test]
+    fn a_signer_counts_once() {
+        let t = Tally::NONE.add(&[1; 32], 5).unwrap().add(&[2; 32], 7).unwrap();
+        assert_eq!(t.signed, 12);
+        assert!(t.add(&[2; 32], 1).is_none() && t.add(&[1; 32], 1).is_none() && t.add(&[3; 32], u64::MAX).is_none());
+        assert!(t.add(&[3; 32], 0).is_some());
+    }
+
+    /// The table is that of the block certified before, not of the block being certified: two statements after one are measured alike.
+    #[test]
+    fn the_table_is_the_one_before() {
+        let g = Final::genesis([1; 32], [2; 32]);
+        let a = g.then(&H, 3 * EPOCH_SLOTS + 5, [3; 32]).unwrap();
+        let early = a.then(&H, 3 * EPOCH_SLOTS + 9, [4; 32]).unwrap();
+        let late = a.then(&H, 7 * EPOCH_SLOTS, [5; 32]).unwrap();
+        assert_eq!((certified_with(&g), certified_with(&a)), (0, 2));
+        assert!(early.conflicts(&late));
+        assert_eq!((certified_with(&early), certified_with(&late)), (2, 6), "what comes after each is another matter");
+    }
+}
