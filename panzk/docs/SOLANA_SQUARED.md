@@ -433,7 +433,12 @@ tenth of a second to make), and a signature.
   block is final: no node takes a chain without it, however long or dense (Lean `certified_stays`), and a node that was away for long begins again at a final block
   and at no other. With a third of the stake away nothing more is final and nobody loses anything. The producers keep every batch that is not final, and one that comes back takes them one after another
   and signs each. `/status` has the number of final blocks (`final_blocks`).
-* **Two statements of one number** with one staker's signature: whoever gets both hands them to the watchtowers.
+* **L1 goes by that certificate.** Such a network opens a vault without a committee (`vault_committee`), which settles what its stakers certified and nothing else. Whoever made the block
+  shows L1 its certificate (`CERTIFY`), with as few signatures as make a quorum there, and then settles the batch; another producer does when the maker has not in twelve rounds. When the certificate
+  comes so late that L1 does not take that table any more, they have the next block measured by the stakes of these days.
+* **Two statements of one number** with one staker's signature: whoever gets both hands them to the watchtowers, and L1 takes the stake, and what stood
+  behind that staker in the table (`STAKER_SHARE`). While a staker with a third or more of a table is
+  convicted, nobody else makes a quorum of that table, and nothing settles until a later table is used.
 * **Two blocks for one slot** with one producer's signature: a member that gets both hands them to the watchtowers, and L1 takes the stake (`STAKER_SLASH`).
 * **Actions** go to any producer and it passes them on.
 * **Another history** (`Chain::consider`). A node that comes late is told chains and takes the better one (`samasika::better_chain`): the longer of two that part late, and of two

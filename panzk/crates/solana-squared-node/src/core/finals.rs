@@ -226,7 +226,8 @@ impl Finals {
         self.done
     }
 
-    fn statement(&self, n: u64) -> Option<Final> {
+    /// The statement of number `n` that this node goes by.
+    pub fn statement(&self, n: u64) -> Option<Final> {
         if n == 0 { Some(self.genesis) } else { self.line.get(&n).map(|e| e.named.statement) }
     }
 
@@ -239,6 +240,25 @@ impl Finals {
     pub fn certified(&self, n: u64) -> Option<Certified> {
         let e = self.line.get(&n).filter(|e| !e.signatures.is_empty())?;
         Some(Certified { named: e.named, signatures: e.signatures.clone() })
+    }
+
+    /// A quorum's signatures of statement `n` by the stakes `by`, in ascending order of their keys and as few as there may be: what L1 is shown. A staker that was convicted since
+    /// counts for nothing there, so another's signature may have to stand in for its.
+    pub fn quorum_of(&self, n: u64, by: &Weights) -> Option<(Final, Vec<(Key, Signature)>)> {
+        let e = self.line.get(&n)?;
+        let more = self.votes.get(&n).into_iter().flatten().filter(|v| v.1.named == e.named).map(|v| (*v.0, v.1.signature));
+        let all: BTreeMap<Key, Signature> = e.signatures.iter().copied().chain(more).collect();
+        let mut heavy: Vec<(u64, Key)> = all.keys().filter_map(|k| Some((*by.of.get(k)?, *k))).collect();
+        heavy.sort_unstable_by(|a, b| b.cmp(a));
+        let (mut signed, mut of) = (0, BTreeMap::new());
+        for (stake, k) in heavy {
+            if quorum(signed, by.total) {
+                break;
+            }
+            signed += stake;
+            of.insert(k, all[&k]);
+        }
+        quorum(signed, by.total).then(|| (e.named.statement, of.into_iter().collect()))
     }
 
     /// The certificates from number `n` on, for one that lacks them.
@@ -258,12 +278,28 @@ impl Finals {
     pub fn hold(&mut self, seq: u64, slot: u64, block: Key, header: Key, by: &dyn Fn(&Final) -> Option<Weights>) -> Result<News, String> {
         let n = seq + 1;
         if let Some(e) = self.line.get(&n) {
-            return if (e.named.block, e.named.header) == (block, header) { Ok(News::default()) } else { Err(format!("another block or state is certified at {seq} than this node has")) };
+            if (e.named.block, e.named.header) != (block, header) {
+                return Err(format!("another block or state is certified at {seq} than this node has"));
+            }
+            // Others certified it before. It signs all the same: L1 may lack one of theirs, when that staker is convicted by then.
+            let (named, mut news) = (e.named, News::default());
+            if e.own.is_none() && n > self.last {
+                news.signed.extend(self.sign(named));
+                self.line.get_mut(&n).expect("it is there").own = news.signed.first().map(|s| s.signature);
+                self.save(n)?;
+                self.last = n;
+            }
+            return Ok(news);
         }
         if n > self.done {
             self.opened.insert(n, (slot, block, header));
         }
         self.go_on(by)
+    }
+
+    fn sign(&self, named: Named) -> Option<Signed> {
+        let k = self.key.as_ref()?;
+        Some(Signed { named, staker: k.verifying_key().to_bytes(), signature: k.sign(&named.statement.to_bytes()).to_bytes() })
     }
 
     /// Sign what goes on from the last statement, and gather what a quorum signed.
@@ -276,18 +312,16 @@ impl Finals {
             let before = self.statement(at).ok_or("the statement before")?;
             let named = Named::after(&before, slot, block, header).ok_or("a block that is not after the last certified one")?;
             // A number it signed before has the entry that it signed, so it is not here.
-            let key = self.key.as_ref().filter(|_| at + 1 > self.last);
-            let own = key.map(|k| k.sign(&named.statement.to_bytes()).to_bytes());
-            self.line.insert(at + 1, Entry { named, own, signatures: vec![] });
+            let own = Some(()).filter(|_| at + 1 > self.last).and_then(|()| self.sign(named));
+            self.line.insert(at + 1, Entry { named, own: own.map(|s| s.signature), signatures: vec![] });
             if let Err(e) = self.save(at + 1) {
                 // It is not sent, and made again the same.
                 self.line.remove(&(at + 1));
                 self.opened.insert(at + 1, (slot, block, header));
                 return Err(e);
             }
-            if let (Some(signature), Some(k)) = (own, &self.key) {
+            if let Some(s) = own {
                 self.last = at + 1;
-                let s = Signed { named, staker: k.verifying_key().to_bytes(), signature };
                 self.votes.entry(at + 1).or_default().insert(s.staker, s);
                 news.signed.push(s);
             }
@@ -326,10 +360,19 @@ impl Finals {
         Ok(())
     }
 
-    /// A certificate that somebody shows: of the next statement, or of one this node has.
-    pub fn show(&mut self, c: Certified, by: &dyn Fn(&Final) -> Option<Weights>) -> Result<News, String> {
+    /// A certificate that somebody shows: of the next statement, or of one this node has. That which L1 took last (`l1`) needs no signatures, and a node that lacks the ones
+    /// before it goes on from there: it may not know any more whose stakes they are measured by.
+    pub fn show(&mut self, c: Certified, l1: Option<Final>, by: &dyn Fn(&Final) -> Option<Weights>) -> Result<News, String> {
         if c.named.statement.number <= self.done {
             return Ok(News::default());
+        }
+        if c.named.statement.number > self.done + 1 && l1 == Some(c.named.statement) && !c.signatures.is_empty() {
+            self.certify(&c)?;
+            // What it opened itself since the last one it knew is not in this line of statements any more.
+            self.line.retain(|n, e| *n > c.named.statement.number || !e.signatures.is_empty());
+            let mut news = self.go_on(by)?;
+            news.certified.insert(0, c);
+            return Ok(news);
         }
         let before = self.last_certified();
         c.check(&before, &by(&before).ok_or("this node does not know yet whose stakes certify the next block")?)?;
@@ -433,15 +476,15 @@ mod tests {
         // Whoever was not there is shown the certificates, one after another.
         let (first, second) = (n.all[0].certified(2).unwrap(), n.all[0].certified(3).unwrap());
         assert_eq!(Certified::from_bytes(&first.to_bytes()), Some(first.clone()));
-        assert!(n.all[3].show(second.clone(), &by).is_err(), "one that does not go on from its last");
+        assert!(n.all[3].show(second.clone(), None, &by).is_err(), "one that does not go on from its last");
         let mut short = first.clone();
         short.signatures.remove(0);
-        assert!(n.all[3].show(short, &by).is_err());
+        assert!(n.all[3].show(short, None, &by).is_err());
         let mut twice = first.clone();
         twice.signatures[1] = twice.signatures[0];
-        assert!(n.all[3].show(twice, &by).is_err());
-        assert_eq!(n.all[3].show(first, &by).unwrap().certified.len(), 1);
-        n.all[3].show(second, &by).unwrap();
+        assert!(n.all[3].show(twice, None, &by).is_err());
+        assert_eq!(n.all[3].show(first, None, &by).unwrap().certified.len(), 1);
+        n.all[3].show(second, None, &by).unwrap();
         assert_eq!(n.all[3].last_certified(), n.all[0].last_certified());
         assert!(n.all[3].hold(1, 13, [1; 32], [8; 32], &by).is_err(), "a state that is not the certified one");
     }

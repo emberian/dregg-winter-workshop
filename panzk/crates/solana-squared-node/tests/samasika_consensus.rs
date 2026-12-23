@@ -84,6 +84,9 @@ struct Sim {
     sign_twice: Option<SigningKey>,
     /// By number: the locked batch's root, and its tickets.
     locked: BTreeMap<u64, ([u8; 50], Vec<u32>)>,
+    /// The round of each lock, and the members in it; and every vote as it was first sent, by number: when, the member, the round, the phase and the batch.
+    locks: BTreeMap<u64, (u8, Vec<u32>)>,
+    cast: BTreeMap<u64, Vec<(u64, u32, u8, bool, String)>>,
     slot_proofs: Vec<(Duration, usize)>,
     /// The proofs of won slots are kept back until two producers have one for the same number, and then come at once.
     hold: bool,
@@ -98,6 +101,11 @@ impl Sim {
     }
 
     fn of(max_seqs: u64) -> Self {
+        Self::with(max_seqs, None)
+    }
+
+    /// `behind`: somebody who runs no node has staked so many least bonds behind that producer from the start.
+    fn with(max_seqs: u64, behind: Option<(u64, usize)>) -> Self {
         let so = std::env::var_os("SOLANA_SQUARED_SBF_SO").expect("SOLANA_SQUARED_SBF_SO names solana_squared_sbf.so");
         let dir = tempfile::tempdir().unwrap();
         let o = KeygenOptions {
@@ -114,12 +122,20 @@ impl Sim {
         }
         manifest.genesis_ledger_hex = hex::encode(Ledger::genesis(accounts, &[]).unwrap().to_snapshot_bytes());
         let l1 = bootstrap_l1(&manifest, &std::fs::read(so).unwrap(), &made.keys_dir).unwrap();
+        if let Some((stake, i)) = behind {
+            let k = user(50);
+            l1.rpc.give_dregg(&manifest, &address(&k), stake * BOND).unwrap();
+            l1.airdrop(&address(&k), SOL).unwrap();
+            let key = Arc::new(solana_keypair::Keypair::new_from_array(k.to_bytes()));
+            let to = manifest.producers.as_ref().unwrap().keys().unwrap()[i];
+            InMemoryLiteSvmL1::new(l1.rpc.clone(), &manifest, None, Some(key)).unwrap().stake_behind(stake * BOND, &vrf_secret(&k).public().0, &to).unwrap();
+        }
         for u in (0..USERS).map(user) {
             l1.deposit(100 * SOL, &solana_key(&address(&u)), None).unwrap();
         }
         let mut s = Sim {
             made, manifest, dir, l1, nodes: BTreeMap::new(), apart: BTreeSet::new(), queue: BTreeMap::new(), count: 0, now: 0, replies: BTreeMap::new(), asked: 0,
-            alerts: vec![], acts: vec![], proposed: BTreeMap::new(), rng: 1, lost: 0, twice: 0, jumps: None, doubles: None, sign_twice: None, locked: BTreeMap::new(), slot_proofs: vec![], hold: false, held: vec![], together: BTreeSet::new(),
+            alerts: vec![], acts: vec![], proposed: BTreeMap::new(), rng: 1, lost: 0, twice: 0, jumps: None, doubles: None, sign_twice: None, locked: BTreeMap::new(), locks: BTreeMap::new(), cast: BTreeMap::new(), slot_proofs: vec![], hold: false, held: vec![], together: BTreeSet::new(),
         };
         let t = Instant::now();
         let all = (0..4).map(PeerId::Committee).chain((0..5).map(PeerId::Producer)).chain([PeerId::Prover(0), PeerId::Watchtower(0), PeerId::LightClient(0)]);
@@ -159,11 +175,28 @@ impl Sim {
             }
             WireMsg::LockedBatch { batch_wire_hex, .. } => {
                 let b = decode_blind_batch(&raw(batch_wire_hex)).unwrap();
+                let WireMsg::LockedBatch { lock_cert_hex, .. } = msg else { unreachable!() };
+                let c = solana_squared_node::wire::decode_blind_cert(&raw(lock_cert_hex)).unwrap();
+                let by = (c.ballot.lane.round, c.votes.iter().map(|v| v.0.member).collect::<Vec<_>>());
                 let was = self.locked.insert(b.lane.seq, (b.root(), b.orders.iter().map(|o| o.ticket).collect()));
-                assert!(was.is_none_or(|w| w.0 == b.root()), "two locks at {}", b.lane.seq);
+                assert!(was.as_ref().is_none_or(|w| w.0 == b.root()), "two locks at {}: the second of round {}, in {by:?}; the first {:?}; votes {:?}", b.lane.seq, b.lane.round, self.locks.get(&b.lane.seq), self.votes(b.lane.seq));
+                self.locks.insert(b.lane.seq, by);
+            }
+            WireMsg::CastVote { vote_wire_hex } => {
+                let v = solana_squared_node::wire::decode_vote(&raw(vote_wire_hex)).unwrap();
+                let l = v.ballot.lane;
+                let all = self.cast.entry(l.seq).or_default();
+                let of = (v.signed.member, l.round, v.ballot.phase as u8 == 1, hex::encode(&v.ballot.batch[..4]));
+                if all.iter().all(|a| (a.1, a.2, a.3, &a.4) != (of.0, of.1, of.2, &of.3)) {
+                    all.push((self.now, of.0, of.1, of.2, of.3));
+                }
             }
             _ => {}
         }
+    }
+
+    fn votes(&self, seq: u64) -> &[(u64, u32, u8, bool, String)] {
+        self.cast.get(&seq).map_or(&[], |v| v)
     }
 
     fn send(&mut self, from: PeerId, to: PeerId, msg: WireMsg) {
@@ -488,14 +521,14 @@ fn five_producers_make_one_chain() {
     check_chain(&s);
     step("two winners made one chain", &s);
 
-    // One producer goes down and another is cut off. The others go on, and nobody loses a bond for it.
+    // One producer goes down and another is cut off, with 300 of the 1,000 staked. The others go on, and nobody loses a bond for it.
     let bond = |s: &Sim| { let v = s.l1.observe_vault().unwrap(); v.staked + v.unbonding };
     let (was, from) = (bond(&s), s.blocks().len());
     s.nodes.insert(PeerId::Producer(1), None);
-    s.apart.insert(PeerId::Producer(3));
+    s.apart.insert(PeerId::Producer(4));
     s.nodes.insert(PeerId::Committee(2), None);
     s.until("five more batches without two of the producers", 120_000, |s| s.blocks().len() >= from + 5 && s.settled() as usize >= from + 3);
-    let away: Vec<_> = [1, 3].map(|i| key(&s, i)).into();
+    let away: Vec<_> = [1, 4].map(|i| key(&s, i)).into();
     assert!(s.blocks()[from + 1..].iter().all(|b| !away.contains(&b.producer)));
     s.run(5_000);
     assert_eq!(bond(&s), was, "an honest producer that was away lost a bond");
@@ -879,6 +912,8 @@ fn the_stake_certifies_blocks() {
     let (n, blocks) = (done(&s), s.producer(1).chain().unwrap().next_seq());
     s.until("five blocks more", 120_000, |s| s.producer(1).chain().unwrap().next_seq() >= blocks + 5);
     assert_eq!(done(&s), n, "600 of 1,000 are no quorum");
+    s.run(20_000);
+    assert_eq!(s.settled(), n, "L1 settles what is certified and nothing else");
     assert_eq!(bond(&s), was, "a staker that was away lost something");
     // Those that go down in the meantime have what they signed on their disks.
     s.nodes.insert(PeerId::Producer(2), None);
@@ -887,6 +922,10 @@ fn the_stake_certifies_blocks() {
     let to = s.producer(1).chain().unwrap().next_seq();
     s.until("the blocks of the meantime to be final", 60_000, |s| done(s) >= to && one_statement(s));
     check_statements(&s);
+    s.until("them on L1", 60_000, |s| s.settled() >= to);
+    // L1 has the chain of statements that the nodes have.
+    let l1 = s.l1.observe_vault().unwrap().certified.unwrap().statement().unwrap();
+    assert!(l1.number >= to && s.producer(3).certificate(l1.number).unwrap().named.statement == l1);
     println!("final up to block {to}; {n} before the largest staker went away and {} after it was back", done(&s));
     assert!(s.alerts.is_empty() && s.acts.iter().all(|a| !a.1.starts_with("Slash")), "{:?}", s.alerts);
 }
@@ -909,17 +948,33 @@ fn check_statements(s: &Sim) {
     }
 }
 
-/// A staker that signs two statements of one number is found out by whoever sees both.
+/// A staker that signs two statements of one number loses its stake by its two signatures, and so does whoever stands behind it. Nobody else loses anything, and the network
+/// goes on.
 #[test]
-fn two_statements_of_one_number_are_shown() {
-    let mut s = Sim::new();
-    s.until("a final block", 60_000, |s| s.producer(0).last_certified().unwrap().number >= 1);
-    let key = load_ed25519_signing_key(s.made.keys_dir.join("producer-3.key")).unwrap();
-    s.sign_twice = Some(key.clone());
-    s.until("the watchtower to see it", 60_000, |s| s.alerts.iter().any(|a| a.1 == "two_statements"));
+fn two_statements_of_one_number_cost_the_stake() {
+    let mut s = Sim::with(96, Some((60, 3)));
+    // Whoever staked behind it counts from the next epoch's table on, and the blocks of the epoch after that are certified by that one.
+    for e in 1..=2 {
+        let n = s.settled();
+        s.until("final blocks", 60_000, |s| s.settled() >= n + 2);
+        s.jump(e * SSQ.slots_per_epoch + 3);
+    }
+    let n = s.settled();
+    s.until("blocks by the table that has both", 60_000, |s| s.settled() >= n + 2);
+    let weight = |s: &Sim, i: usize| { let v = s.l1.observe_vault().unwrap(); v.voters.iter().find(|x| x.key == key(s, i)).unwrap().weights.iter().find(|w| w.0 == 1).unwrap().1 };
+    assert_eq!((weight(&s, 3), weight(&s, 2)), ((STAKES[3] + 60) * BOND, STAKES[2] * BOND));
+    let its = load_ed25519_signing_key(s.made.keys_dir.join("producer-3.key")).unwrap();
+    let stakes = |s: &Sim| s.l1.observe_vault().unwrap().stakers.into_iter().map(|x| (x.key, x.bonded)).collect::<BTreeMap<_, _>>();
+    let mut before = stakes(&s);
+    s.sign_twice = Some(its.clone());
+    s.until("both stakes to be taken", 60_000, |s| stakes(s).len() < 5);
+    assert!(s.alerts.iter().any(|a| a.1 == "two_statements"));
+    assert_eq!((before.remove(&address(&its)), before.remove(&address(&user(50)))), (Some(STAKES[3] * BOND), Some(60 * BOND)));
+    assert_eq!(stakes(&s), before, "nobody else's stake moves");
     s.sign_twice = None;
-    let n = s.producer(0).last_certified().unwrap().number;
-    s.until("more final blocks", 60_000, |s| s.producer(0).last_certified().unwrap().number >= n + 2);
+    // The others have 900 of the 1,060 of the table that still certifies, and its own signature counts for nothing on L1.
+    let n = s.settled();
+    s.until("more batches on L1", 90_000, |s| s.settled() >= n + 3 && s.agree());
 }
 
 /// Packets are lost, late and doubled, and producers and members go down at any moment and come back with their logs. No producer makes two blocks in a slot,
@@ -988,18 +1043,18 @@ fn whoever_was_away_for_long_comes_back() {
     println!("{} batches away, and back at {n}; {} on L1", 70, s.settled());
 }
 
-/// A producer that signs two blocks for a slot it won loses its stake by its two signatures. The network goes on, with one chain.
+/// A producer that signs two blocks for a slot it won loses its stake by its two signatures. The network goes on, with one chain: it had less than a third of the stake.
 #[test]
 fn two_blocks_for_one_slot_cost_the_stake() {
     let mut s = Sim::new();
     s.until("a batch", 60_000, |s| s.settled() >= 1);
     let before = s.l1.observe_vault().unwrap();
-    assert!(before.bonded > 0 && !before.convicted);
-    s.doubles = Some(load_ed25519_signing_key(s.made.keys_dir.join("operator.key")).unwrap());
-    s.until("the stake to be taken", 200_000, |s| s.l1.observe_vault().unwrap().convicted);
-    let after = s.l1.observe_vault().unwrap();
-    assert_eq!(after.bonded + after.unbonding, 0);
-    assert_eq!(after.staked, before.staked - before.bonded);
+    let me = key(&s, 1);
+    s.doubles = Some(load_ed25519_signing_key(s.made.keys_dir.join("producer-1.key")).unwrap());
+    let has = |s: &Sim| s.l1.observe_vault().unwrap().stakers.iter().find(|x| x.key == me).map(|x| x.bonded);
+    assert_eq!(has(&s), Some(STAKES[1] * BOND));
+    s.until("the stake to be taken", 200_000, |s| has(s).is_none());
+    assert_eq!(s.l1.observe_vault().unwrap().staked, before.staked - STAKES[1] * BOND);
     assert!(s.alerts.iter().any(|a| a.1 == "two_blocks"));
     s.doubles = None;
     let n = s.settled();

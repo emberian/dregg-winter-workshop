@@ -22,7 +22,7 @@
 //! All of that is for the blocks after the last one that the stake certified ([`super::finals`]). A chain without a certified block is refused, whatever its
 //! length or density, and a node that was away for long begins again at a certified block ([`Chain::anchor`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use dsig_binfield::BinZkProfile;
@@ -246,8 +246,11 @@ pub struct Chain {
     tables: BTreeMap<u64, StakeTable>,
     /// The tables this node has seen on L1, each when it was the last.
     known: Vec<StakeTable>,
-    /// Whose key and wins are at a place of a table.
-    names: BTreeMap<(u32, Root), [u8; 32]>,
+    /// Whose signatures count for how much, by the table of an epoch; and everybody that this node has seen on L1 with a stake.
+    voters: BTreeMap<u64, Weights>,
+    stakers: BTreeSet<[u8; 32]>,
+    /// Those that were convicted: L1 counts none of their signatures any more.
+    convicted: BTreeSet<[u8; 32]>,
     /// The blocks before this number are final, and what the last certificates name: by number, what the block's producer signed.
     done: u64,
     certified: BTreeMap<u64, [u8; 32]>,
@@ -323,10 +326,8 @@ impl Chain {
         let hash = root_of(&instance);
         let genesis = Header { summary: Summary::genesis(&SSQ, seed, table.commitment(), hash), ledger: hash };
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let keys = producers.keys()?;
-        let names = table.iter().map(|(p, k, _)| ((p, k.0), keys[p as usize])).collect();
         let mut c = Chain {
-            producers: producers.clone(), instance, profile, keys, names, done: 0, certified: BTreeMap::new(), proved: 0, genesis, first: 0, blocks: vec![], seen: 0, tables: BTreeMap::from([(0, table.clone())]), known: vec![table], clock: None, dir,
+            producers: producers.clone(), instance, profile, keys: producers.keys()?, voters: BTreeMap::new(), stakers: BTreeSet::new(), convicted: BTreeSet::new(), done: 0, certified: BTreeMap::new(), proved: 0, genesis, first: 0, blocks: vec![], seen: 0, tables: BTreeMap::from([(0, table.clone())]), known: vec![table], clock: None, dir,
         };
         if let Ok(b) = std::fs::read(c.stakes_file()) {
             c.tables.extend(Self::read_stakes(&b).ok_or_else(|| format!("{} does not read", c.stakes_file().display()))?);
@@ -381,7 +382,12 @@ impl Chain {
     pub fn observe(&mut self, l1: &L1VaultSnapshot) -> Result<Option<Root>, String> {
         self.clock = Some((l1.genesis, l1.slot_len));
         let now = table_of(&l1.stakers);
-        self.names.extend(l1.stakers.iter().map(|s| ((s.place, s.vrf), s.key)));
+        self.stakers.extend(l1.voters.iter().map(|v| v.key));
+        self.convicted.extend(l1.voters.iter().filter(|v| v.convicted).map(|v| v.key));
+        for t in &l1.tables {
+            let of = l1.voters.iter().filter_map(|v| Some((v.key, v.weights.iter().find(|w| w.0 == t.epoch && w.1 > 0)?.1))).collect();
+            self.voters.insert(t.epoch, Weights { total: t.total, of });
+        }
         // Read a moment before or after a stake moved, it is not L1's, and the next look has it.
         if (wide(&now.root())[..32] == l1.table_root) && now.total() == l1.staked && self.known.last() != Some(&now) {
             self.known.push(now);
@@ -389,21 +395,21 @@ impl Chain {
         self.fill(&l1.tables)
     }
 
-    /// Who had what stake when `epoch` began. One whose key this node does not know is in the total alone.
+    /// Whose signatures count for how much by the table of `epoch`, as L1 has it.
     pub fn weights(&self, epoch: u64) -> Option<Weights> {
-        let t = self.tables.get(&epoch)?;
-        let mut w = Weights { total: t.total(), of: BTreeMap::new() };
-        for (p, k, s) in t.iter() {
-            if let Some(key) = self.names.get(&(p, k.0)) {
-                *w.of.entry(*key).or_default() += s;
-            }
-        }
+        self.voters.get(&epoch).cloned()
+    }
+
+    /// The same as L1 counts them now: nothing for a staker that was convicted since.
+    pub fn weights_on_l1(&self, epoch: u64) -> Option<Weights> {
+        let mut w = self.weights(epoch)?;
+        w.of.retain(|k, _| !self.convicted.contains(k));
         Some(w)
     }
 
-    /// Whether `key` is in a table this node knows.
+    /// Whether this node has seen a stake of `key` on L1.
     pub fn has_staked(&self, key: &[u8; 32]) -> bool {
-        self.names.values().any(|k| k == key)
+        self.stakers.contains(key)
     }
 
     /// The table with the root `root`, for a node that lacks it.

@@ -18,6 +18,10 @@ use super::{
 use crate::book::flows_of;
 use crate::config::L1ExecutionKind;
 
+/// Slots of L1 after which two statements are shown there again, and how often: L1 may not have had them, or not what every stake behind the staker owes for them, or
+/// this node may have lacked the statement before.
+const AGAIN: u64 = 150;
+const TIMES: u32 = 4;
 /// The number of the job in which a prover proves a lapsed batch by itself.
 const OWN_JOB: u64 = 1 << 63;
 
@@ -89,9 +93,10 @@ impl Worker {
             return Ok(vec![to_all(BroadcastTarget::AllCommittee, WireMsg::SampleDa { seq, include_full_data: true })]);
         };
         let (header, cert) = (s.header, s.cert.clone());
+        let Some(warrant) = c.warrant(seq, &cert) else { return Ok(vec![]) };
         match &c.manifest.execution {
             L1ExecutionKind::CommitteeFastPath => {
-                Ok(vec![NodeEffect::SubmitL1(L1Action::SettleBatch { header, cert })])
+                Ok(vec![NodeEffect::SubmitL1(L1Action::SettleBatch { header, cert: warrant })])
             }
             L1ExecutionKind::L1ZkProof { room, .. } => {
                 let (deposits, exits) = flows_of(&s.data).ok_or("published data that is no batch's")?;
@@ -124,7 +129,7 @@ impl Worker {
         }
     }
 
-    pub(super) fn on_output(&mut self, _: &mut Common, o: ProverOutput) -> Result<Effects, String> {
+    pub(super) fn on_output(&mut self, c: &mut Common, o: ProverOutput) -> Result<Effects, String> {
         let id = match &o {
             ProverOutput::OffchainStepBatch { job_id, .. } | ProverOutput::L1TransparentSpan { job_id, .. } | ProverOutput::PermissionlessSettledOnL1 { job_id, .. } => *job_id,
         };
@@ -135,7 +140,7 @@ impl Worker {
             let s = self.strips.get(first_seq).ok_or("a batch it does not have")?;
             let action = L1Action::SettleTrustlessProof {
                 header: s.header,
-                cert: s.cert.clone(),
+                cert: c.warrant(*first_seq, &s.cert).ok_or("a batch that the stake has not certified on L1")?,
                 vk_words: vk_words.clone(),
                 book_words: book_words.clone(),
                 proof_words: proof_words.clone(),
@@ -200,8 +205,8 @@ pub(super) struct Tower {
     wound: Option<u64>,
     /// The producers it has shown L1 for two blocks, with the slot.
     fined: BTreeSet<([u8; 32], u64)>,
-    /// The stakers it has shown L1 for two statements of one number.
-    convicted: BTreeSet<[u8; 32]>,
+    /// Two statements of one number, by who signed both; the slot of L1 in which it last showed them there, and how often it did.
+    twice: BTreeMap<[u8; 32], ([Signed; 2], u64, u32)>,
 }
 
 impl Tower {
@@ -271,7 +276,7 @@ impl Tower {
     pub(super) fn look(&mut self, c: &mut Common) -> Result<Effects, String> {
         let operator = c.operator()?;
         let Some(l1) = &c.l1 else { return Ok(vec![]) };
-        let (mut out, now) = (Vec::new(), c.l1_slot);
+        let (mut out, now) = (self.show_twice(c), c.l1_slot);
         // Once a fault. If L1 still has the stake a quarter of a lease later, the transaction was lost.
         let (held, lost) = (l1.bonded.saturating_add(l1.unbonding) > 0, |at: u64| now > at + (l1.lease_slots / 4).max(1));
         if let Some(a) = self.conviction(operator, l1, &mut out).filter(|_| held && self.shown.is_none_or(lost)) {
@@ -295,10 +300,27 @@ impl Tower {
         if a.staker != b.staker || one.instance != c.env.instance || !one.conflicts(&two) || !c.chain.as_ref().is_some_and(|k| k.has_staked(&a.staker)) {
             return Err("no fault of a staker".into());
         }
-        if !self.convicted.insert(a.staker) {
+        if self.twice.contains_key(&a.staker) {
             return Ok(vec![]);
         }
-        Ok(vec![alert("two_statements", format!("staker {} signed two statements of number {}", hex::encode(a.staker), one.number))])
+        self.twice.insert(a.staker, ([a, b], 0, 0));
+        let mut out = vec![alert("two_statements", format!("staker {} signed two statements of number {}", hex::encode(a.staker), one.number))];
+        out.extend(self.show_twice(c));
+        Ok(out)
+    }
+
+    fn show_twice(&mut self, c: &Common) -> Effects {
+        let mut out = vec![];
+        for (staker, (said, at, times)) in &mut self.twice {
+            if *times >= TIMES || (*times > 0 && c.l1_slot < *at + AGAIN) {
+                continue;
+            }
+            (*at, *times) = (c.l1_slot, *times + 1);
+            let before = said[0].named.statement.number.checked_sub(1).and_then(|n| c.finals.as_ref()?.statement(n));
+            let evidence = Evidence::TwoStatements(said.map(|s| (s.named.statement, s.signature)), before);
+            out.push(NodeEffect::SubmitL1(L1Action::Slash { staker: *staker, evidence }));
+        }
+        out
     }
 
     /// Two blocks for one slot with one producer's signature take its stake.

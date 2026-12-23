@@ -1566,10 +1566,11 @@ impl Sequencer {
             }
             out.extend(self.certify(seq, c)?);
         }
+        out.extend(c.show_l1(self.me(), standby_ms(c))?);
         let Some(l1) = c.l1.as_ref().filter(|l| !l.frozen) else { return Ok(out) };
         // Anybody may settle it. Its maker does, and the other producers when that takes too long.
         let Some(q) = self.behind.get_mut(&l1.seq).filter(|q| q.until_ms.is_none_or(|t| t <= c.now_ms)) else { return Ok(out) };
-        let Some(cert) = q.cert.clone() else { return Ok(out) };
+        let Some(cert) = q.cert.as_ref().and_then(|x| c.warrant(l1.seq, x)) else { return Ok(out) };
         if q.l1_ms.is_some_and(|t| c.now_ms.saturating_sub(t) < 4 * c.round_ms) {
             return Ok(out);
         }

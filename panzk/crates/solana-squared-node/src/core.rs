@@ -32,12 +32,12 @@ mod producers;
 mod sequencer;
 mod shelf;
 
-use dsig_solana_wire::samasika::Tip;
+use dsig_solana_wire::samasika::{Tip, epoch_of};
 use dsig_solana_wire::ledger_run::Crossing;
 use dsig_binfield::BinZkProfile;
 use dsig_field::keccak::digest50_framed;
 use dsig_solana_wire::bridge_vault::{HEADER_BYTES, Header, cert_message};
-use dsig_solana_wire::finality::{Final, certified_with};
+use dsig_solana_wire::finality::{AHEAD as CERTIFIED_AHEAD, Final, certified_with, takes_until};
 use dsig_solana_wire::keccak::HostKeccak256;
 use dsig_solana_wire::semvm::machine;
 use dsig_solana_wire::wind_out;
@@ -58,7 +58,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::book::{CLEARING_FEE, DeskState, Env, accounts_of, flows_of, unhex};
 use crate::config::{NetworkManifest, RoleConfig, RoleKind, decode_hex_exact, load_ed25519_signing_key, load_secret_32};
-use crate::l1::{L1Action, L1VaultSnapshot};
+use crate::l1::{L1Action, L1VaultSnapshot, Warrant};
 use crate::slots::{self, SlotKeys};
 use crate::wal::{ReplayState, Wal, WalRecord};
 use crate::wire::{
@@ -285,6 +285,8 @@ struct Common {
     /// What the stake certified of it, in the nodes that follow it, and when this one last sent or asked again.
     finals: Option<Finals>,
     finals_ms: u64,
+    /// The number of the statement that L1 lacks next, since when this node could show it, and when it last did.
+    shown: Option<(u64, u64, Option<u64>)>,
     /// The committee's keys, in the roster's order.
     roster: Vec<[u8; 32]>,
     genesis: DeskState,
@@ -328,7 +330,9 @@ impl Common {
         F: FnOnce(&mut Finals, &dyn Fn(&Final) -> Option<finals::Weights>) -> Result<News, String>,
     {
         let (Some(k), Some(s)) = (&mut self.chain, &mut self.finals) else { return Err("this node follows no chain of statements".into()) };
-        let news = f(s, &|before| k.weights(certified_with(before)))?;
+        // L1 may measure the statement after its last one by a later table, when it was long in coming.
+        let l1 = self.l1.as_ref().and_then(|l| l.certified.as_ref()).and_then(|c| Some((c.statement()?, c.table_epoch)));
+        let news = f(s, &|before| k.weights(l1.filter(|l| l.0 == *before).map_or(certified_with(before), |l| l.1)))?;
         let mut out = vec![];
         for x in &news.signed {
             out.extend(Self::signature(x));
@@ -342,7 +346,7 @@ impl Common {
             // The producers gather it themselves. The others get it from who made the block, or ask.
             if s.key().is_some() && k.block(seq).map(|b| b.producer) == s.key() {
                 let m = WireMsg::Statements { certified_hex: vec![hex::encode(c.to_bytes())] };
-                out.extend([BroadcastTarget::AllCommittee, BroadcastTarget::AllLightClients, BroadcastTarget::AllWatchtowers].map(|t| to_all(t, m.clone())));
+                out.extend([BroadcastTarget::AllCommittee, BroadcastTarget::AllLightClients, BroadcastTarget::AllWatchtowers, BroadcastTarget::AllProvers].map(|t| to_all(t, m.clone())));
             }
         }
         Ok(out)
@@ -364,11 +368,51 @@ impl Common {
         let Some(f) = self.finals.as_ref().filter(|_| self.now_ms.saturating_sub(self.finals_ms) >= 2 * retry) else { return Ok(vec![]) };
         self.finals_ms = self.now_ms;
         let mut out: Effects = f.waiting().iter().flat_map(Self::signature).collect();
-        if self.chain.as_ref().is_some_and(|k| k.next_seq() > f.done()) {
-            out.push(send(self.maker(self.now_ms / retry), WireMsg::FetchStatements { from: f.done() + 1 }));
+        let on_l1 = self.final_on_l1().map_or(0, |f| f.number);
+        if on_l1 > f.done() || self.chain.as_ref().is_some_and(|k| k.next_seq() > f.done()) {
+            out.push(send(self.maker(self.now_ms / retry), WireMsg::FetchStatements { from: on_l1.max(f.done() + 1) }));
         }
         out.extend(self.say(|f, by| f.go_on(by))?);
         Ok(out)
+    }
+
+    /// The last statement that L1 took.
+    fn final_on_l1(&self) -> Option<Final> {
+        self.l1.as_ref()?.certified.as_ref()?.statement()
+    }
+
+    /// Show L1 the next certificate, or have it measured by the stakes of these days. Who made the block (`me`) does it at once and the others after `standby_ms`.
+    fn show_l1(&mut self, me: [u8; 32], standby_ms: u64) -> Result<Effects, String> {
+        let (Some(k), Some(f), Some(l1), Some(last)) = (&self.chain, &self.finals, &self.l1, self.final_on_l1()) else { return Ok(vec![]) };
+        let (Some(table), Some(now)) = (l1.certified.as_ref().map(|c| c.table_epoch), l1.slot_at(self.l1_slot)) else { return Ok(vec![]) };
+        let n = last.number + 1;
+        if l1.frozen || n > f.done() || n > l1.seq + CERTIFIED_AHEAD {
+            return Ok(vec![]);
+        }
+        let action = if epoch_of(now) >= takes_until(table) {
+            L1Action::Remeasure
+        } else {
+            let Some((statement, signatures)) = k.weights_on_l1(table).and_then(|w| f.quorum_of(n, &w)) else { return Ok(vec![]) };
+            if !last.followed_by(&HostKeccak256, &statement) {
+                return Err(format!("L1 has another history of certified blocks than this node, up to number {}", last.number));
+            }
+            L1Action::Certify { statement, signatures }
+        };
+        let (_, since, sent) = self.shown.filter(|s| s.0 == n).unwrap_or((n, self.now_ms, None));
+        let mine = k.block(n - 1).is_some_and(|b| b.producer == me);
+        let due = match sent {
+            Some(t) => self.now_ms >= t + 4 * self.round_ms,
+            None => mine || self.now_ms >= since + standby_ms,
+        };
+        self.shown = Some((n, since, if due { Some(self.now_ms) } else { sent }));
+        Ok(if due { vec![NodeEffect::SubmitL1(action)] } else { vec![] })
+    }
+
+    /// By what batch `seq` settles on L1: `None` where its stakers have to certify it first.
+    fn warrant(&self, seq: u64, cert: &Certificate) -> Option<Warrant> {
+        let Some(f) = &self.finals else { return Some(Warrant::Committee(cert.clone())) };
+        let c = f.certified(seq + 1).filter(|_| self.final_on_l1().is_some_and(|l| l.number > seq))?;
+        Some(Warrant::Stake { block: c.named.block })
     }
 
     /// What to ask for when this node has no certificate of the block of number `seq`.
@@ -383,10 +427,10 @@ impl Common {
             return Err("a statement of somebody who has not staked".into());
         }
         let mut out = self.say(|f, by| f.vote(s, by))?;
-        // Whoever still sends it has not seen the certificate.
-        let has = self.finals.as_ref().map(|f| f.from(s.named.statement.number)).unwrap_or_default();
-        if matches!(from, PeerId::Producer(_)) && !has.is_empty() {
-            out.push(send(from, WireMsg::Statements { certified_hex: has.iter().map(|c| hex::encode(c.to_bytes())).collect() }));
+        // Whoever still sends it may not have seen the certificate.
+        let has = self.finals.as_ref().and_then(|f| f.certified(s.named.statement.number));
+        if let (PeerId::Producer(_), Some(c)) = (from, has) {
+            out.push(send(from, WireMsg::Statements { certified_hex: vec![hex::encode(c.to_bytes())] }));
         }
         Ok(out)
     }
@@ -398,7 +442,8 @@ impl Common {
         let mut out = vec![];
         for c in all {
             let c = Certified::from_bytes(&unhex("a certificate", c)?).ok_or("not a certificate")?;
-            out.extend(self.say(|f, by| f.show(c, by))?);
+            let l1 = self.final_on_l1();
+            out.extend(self.say(|f, by| f.show(c, l1, by))?);
         }
         Ok(out)
     }
@@ -712,8 +757,9 @@ impl NodeCore {
             env,
             com,
             slots,
-            finals: manifest.producers.as_ref().filter(|_| cfg.role != RoleKind::Prover).map(|_| Finals::open(handoff.instance, &genesis.ledger.commitment(), cfg.wal_dir.join("statements"))).transpose()?,
+            finals: manifest.producers.as_ref().map(|_| Finals::open(handoff.instance, &genesis.ledger.commitment(), cfg.wal_dir.join("statements"))).transpose()?,
             finals_ms: 0,
+            shown: None,
             chain: manifest.producers.as_ref().map(|p| Chain::open(p, handoff.instance, manifest.bin_profile(), cfg.wal_dir.join("blocks"))).transpose()?,
             roster,
             genesis,
@@ -935,6 +981,11 @@ impl NodeCore {
     /// The last statement that the stake certified, in a network of many producers: its number is that of the blocks that are final.
     pub fn last_certified(&self) -> Option<Final> {
         self.common.finals.as_ref().map(Finals::last_certified)
+    }
+
+    /// The certificate of statement `n`, where this node has it.
+    pub fn certificate(&self, n: u64) -> Option<Certified> {
+        self.common.finals.as_ref()?.certified(n)
     }
 
     /// The last certified batch this node has checked.

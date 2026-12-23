@@ -99,7 +99,7 @@ fn next(l: &impl L1Adapter, vault: Address, post: Digest, exits: &[Exit]) -> Hea
 }
 
 fn settle(h: &Header, cert: Certificate) -> L1Action {
-    L1Action::SettleBatch { header: *h, cert }
+    L1Action::SettleBatch { header: *h, cert: cert.into() }
 }
 
 fn refused(r: Result<u64, String>, why: &str) {
@@ -400,7 +400,7 @@ fn a_step_ledgers_vault_runs_its_batch_and_winds_out_over_http() {
     let h = next(&l, l.vault_address, b.ledger().commitment(), &exits);
     let run = |h: &Header| L1Action::SettleLedgerRun {
         header: *h,
-        cert: n.certify(h, &[0, 1, 2]),
+        cert: n.certify(h, &[0, 1, 2]).into(),
         opening: ledger.l1_opening(),
         items: b.l1_items(RUN_PAIRS).unwrap(),
     };
@@ -434,7 +434,7 @@ fn a_vault_that_checks_proofs_settles_by_one() {
     let h = next(&l, l.vault_address, after.commitment(), &exits);
     let by_proof = |h: &Header, proof_words: &[u64]| L1Action::SettleTrustlessProof {
         header: *h,
-        cert: n.certify(h, &[0, 1, 2]),
+        cert: n.certify(h, &[0, 1, 2]).into(),
         vk_words: vk_words.clone(),
         book_words: programs.book.clone(),
         proof_words: proof_words.to_vec(),
@@ -644,7 +644,7 @@ mod by_last_proof {
         fn action(&self, h: &Header, proof: &LastProof) -> L1Action {
             L1Action::SettleLastProof {
                 header: *h,
-                cert: self.n.certify(h, &[0, 1, 2]),
+                cert: self.n.certify(h, &[0, 1, 2]).into(),
                         proof: proof.clone(),
                 deposits: vec![Deposit::value(20_000_000, solana_key(&A)).crossing().unwrap()],
                 exits: vec![self.exits[0].crossing()],
@@ -829,7 +829,7 @@ fn a_run_goes_on_where_it_stopped() {
     };
     let run = |h: &Header, items: Vec<Vec<u8>>| L1Action::SettleLedgerRun {
         header: *h,
-        cert: n.certify(h, &[0, 1, 2]),
+        cert: n.certify(h, &[0, 1, 2]).into(),
         opening: ledger.l1_opening(),
         items,
     };

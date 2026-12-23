@@ -275,6 +275,11 @@ impl NetworkManifest {
         Ok(h)
     }
 
+    /// The committee that the vault on L1 goes by: none where there are many producers, whose stake certifies the batches there.
+    pub fn vault_committee(&self) -> Result<[u8; HANDOFF_BODY], String> {
+        if self.producers.is_some() { Ok([0; HANDOFF_BODY]) } else { Ok(self.handoff()?.body()) }
+    }
+
     pub fn step_chain(&self) -> Result<StepChain, String> {
         Ok(StepChain {
             id: solana_key(&self.vault_address()?),

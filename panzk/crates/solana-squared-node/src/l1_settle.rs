@@ -154,7 +154,7 @@ pub(super) fn words(b: &[u8]) -> Vec<u64> {
 pub(super) struct Settling<'a, R> {
     pub(super) l1: &'a VaultClient<R>,
     pub(super) h: &'a Header,
-    cert: &'a Certificate,
+    cert: &'a Warrant,
     /// Signs the settlement.
     by: &'a Keypair,
     work: Work<'a>,
@@ -170,7 +170,7 @@ pub(super) struct Settling<'a, R> {
 impl<R: L1Rpc> VaultClient<R> {
     /// Settle batch `h`, going on from wherever an earlier attempt with this payer stopped: the compute units it took. An error is
     /// L1's reasons not to have it, or that L1 did not answer, and then it is to be tried again.
-    pub(super) fn settle(&self, h: &Header, cert: &Certificate, work: Work<'_>) -> Result<u64, String> {
+    pub(super) fn settle(&self, h: &Header, cert: &Warrant, work: Work<'_>) -> Result<u64, String> {
         let by = self.payer()?;
         let mut s = Settling { l1: self, h, cert, by, work, units: 0, slot: 0, seen: None, refused: vec![] };
         let (begun, mut times) = (Instant::now(), String::new());
@@ -333,11 +333,19 @@ impl<R: L1Rpc> Settling<'_, R> {
                 Ok(true)
             }
             SettlementOp::Certified => {
-                let c = self.committee(&self.seen()?.0)?;
-                if members_root(&HostKeccak256, self.cert.members.as_flattened()) != c.members_root {
+                let v = &self.seen()?.0;
+                let cert = match self.cert {
+                    Warrant::Committee(cert) => cert,
+                    Warrant::Stake { block } => {
+                        let of = finality::certified(&HostKeccak256, block, &h.digest(&HostKeccak256));
+                        return if finality::certified_at(v, h.seq) == Some(of) { Ok(true) } else { self.no("the stake has not certified this batch on L1") };
+                    }
+                };
+                let c = self.committee(v)?;
+                if members_root(&HostKeccak256, cert.members.as_flattened()) != c.members_root {
                     return self.no("a certificate of another committee");
                 }
-                match self.signatures(&c) {
+                match self.signatures(cert, &c) {
                     Ok(_) => Ok(true),
                     Err(why) => self.no(why),
                 }
@@ -395,8 +403,8 @@ impl<R: L1Rpc> Settling<'_, R> {
         Ok(Handoff::from_body(self.l1.vault_address, &bytes_at(v, vault::V_COMMITTEE)?))
     }
 
-    fn signatures(&self, c: &Handoff) -> Result<Instruction, String> {
-        signatures_of(self.cert, &cert_message(&self.h.digest(&HostKeccak256)), c.quorum as usize)
+    fn signatures(&self, cert: &Certificate, c: &Handoff) -> Result<Instruction, String> {
+        signatures_of(cert, &cert_message(&self.h.digest(&HostKeccak256)), c.quorum as usize)
     }
 
     /// Make the work's account and begin it, in one transaction.
@@ -492,8 +500,11 @@ impl<R: L1Rpc> Settling<'_, R> {
     /// of it as there is room for, and the rest before.
     fn finish(&mut self) -> Result<bool, String> {
         let (l1, h) = (self.l1, self.h);
-        let c = self.committee(&self.seen()?.0)?;
-        let data = [&[vault::SETTLE][..], &h.to_bytes(), &[0], self.cert.members.as_flattened()].concat();
+        let head = [&[vault::SETTLE][..], &h.to_bytes()].concat();
+        let (signatures, data) = match self.cert {
+            Warrant::Committee(c) => (Some(self.signatures(c, &self.committee(&self.seen()?.0)?)?), [&head[..], &[0], c.members.as_flattened()].concat()),
+            Warrant::Stake { block } => (None, [&head[..], block].concat()),
+        };
         let last = if h.inbox == 0 { SYSTEM } else { l1.record(vault::DEPOSIT_SEED, h.inbox - 1) };
         let (batch, next) = (l1.record(vault::BATCH_SEED, h.seq), l1.record(vault::DEPOSIT_SEED, h.inbox));
         let mut accounts = vec![signer(self.by), rw(l1.vault()), rw(batch), ro(last), ro(next), ro(SYSVAR_INSTRUCTIONS), ro(SYSTEM)];
@@ -510,10 +521,9 @@ impl<R: L1Rpc> Settling<'_, R> {
                 _ => vec![],
             };
         }
-        let signatures = self.signatures(&c)?;
         let whole = |tells: &[Instruction]| -> Vec<Instruction> {
             let settle = l1.ix(accounts.clone(), data.clone());
-            [signatures.clone()].into_iter().chain(tells.iter().cloned()).chain([settle]).chain(close.clone()).collect()
+            signatures.clone().into_iter().chain(tells.iter().cloned()).chain([settle]).chain(close.clone()).collect()
         };
         let room = |all: &[Instruction]| signed_tx(all, &[self.by], HEAVY_UNITS, Hash::default()).is_ok_and(|tx| encode_transaction(&tx).is_ok());
         let mut before = 0;

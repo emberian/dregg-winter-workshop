@@ -2,6 +2,7 @@
 //! The vault on L1: what is seen of it ([`L1VaultSnapshot`]) and what is done there ([`L1Action`]), by transactions for `solana_squared_sbf.so`. They go over
 //! Solana's JSON-RPC to a cluster ([`HttpRpc`]), or to LiteSVM in this process.
 
+use dsig_solana_wire::finality::{self, Final};
 use dsig_solana_wire::ledger_run::Crossing;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -70,6 +71,10 @@ pub struct L1VaultSnapshot {
     /// before or after the rest: whoever goes by it compares its root with `table_root`.
     pub stakers: Vec<Stake>,
     pub tables: Vec<EpochTable>,
+    /// Whose certificates count for how much, by those tables, and the last statement that the stake certified on L1 with the epoch whose table certifies the
+    /// next. `None`: the vault goes by a committee.
+    pub voters: Vec<Voter>,
+    pub certified: Option<CertifiedWire>,
     /// Whose stake `bonded`, `unbonding`, `release_slot` and `convicted` are of: the client's own, or the manifest's operator's for one that has none.
     pub staker: Address,
     pub table_root: [u8; 32],
@@ -188,11 +193,53 @@ pub struct Stake {
     pub place: u32,
 }
 
+/// What stood behind `s` when epoch `e` began, whether or not it was convicted since: its account keeps the weights it had up to then.
+fn had(s: &Staker, e: u64) -> Option<u64> {
+    if !s.convicted {
+        return s.weight_at(e);
+    }
+    s.convicted_in.checked_sub(e).filter(|i| *i < samasika::SNAPSHOTS).map(|_| s.weights[(e % samasika::SNAPSHOTS) as usize])
+}
+
 pub fn table_of(stakers: &[Stake]) -> StakeTable {
     let mut t = StakeTable::default();
     // A place is below 2^20 by the program that gave it.
     stakers.iter().filter(|s| s.place >> samasika::LEVELS == 0).for_each(|s| t.set(s.place, VrfPublicKey(s.vrf), s.bonded));
     t
+}
+
+/// What stood behind a staker when each of the last epochs began; also of one that was convicted since, whose signatures count for nothing on L1 any more.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Voter {
+    pub key: Address,
+    pub convicted: bool,
+    pub weights: Vec<(u64, u64)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CertifiedWire {
+    pub statement_hex: String,
+    pub table_epoch: u64,
+}
+
+impl CertifiedWire {
+    pub fn statement(&self) -> Option<Final> {
+        Final::from_bytes(&hex::decode(&self.statement_hex).ok()?)
+    }
+}
+
+/// By what a batch settles: its committee's signatures, or, in a vault of the stakers, that they certified it on L1 before ([`L1Action::Certify`]).
+#[derive(Clone, Debug)]
+pub enum Warrant {
+    Committee(Certificate),
+    /// What the producer of its block signed.
+    Stake { block: [u8; 32] },
+}
+
+impl From<Certificate> for Warrant {
+    fn from(c: Certificate) -> Self {
+        Warrant::Committee(c)
+    }
 }
 
 /// The table of stakes when an epoch began.
@@ -208,6 +255,8 @@ pub struct EpochTable {
 pub enum Evidence {
     /// Two blocks for one slot.
     TwoBlocks([(Block, [u8; 64]); 2]),
+    /// Two statements of one number, and the one that both follow, where they do and who shows them has it: then all that stood behind the staker shares its conviction.
+    TwoStatements([(Final, [u8; 64]); 2], Option<Final>),
     /// Two promises that cannot both be kept.
     Equivocation([(Preconf, [u8; 64]); 2]),
     /// One promise, where L1 settled another batch.
@@ -220,6 +269,7 @@ impl Evidence {
         let promise = |(p, s): &(Preconf, [u8; 64])| (p.to_bytes().to_vec(), *s);
         match self {
             Evidence::TwoBlocks(said) => said.iter().map(|(b, s)| (b.to_bytes().to_vec(), *s)).collect(),
+            Evidence::TwoStatements(said, _) => said.iter().map(|(f, s)| (f.to_bytes().to_vec(), *s)).collect(),
             Evidence::Equivocation(said) => said.iter().map(promise).collect(),
             Evidence::Broken(said) => vec![promise(said)],
         }
@@ -229,15 +279,22 @@ impl Evidence {
 /// Outbound L1 transaction intent emitted by `NodeCore` and executed by `L1Adapter`.
 #[derive(Clone, Debug)]
 pub enum L1Action {
-    /// Settle a batch of a vault that takes its committee's word (`SETTLE`).
+    /// Show L1 the stake's certificate of the next block (`CERTIFY`): its signers in ascending order of their keys.
+    Certify {
+        statement: Final,
+        signatures: Vec<(Address, [u8; 64])>,
+    },
+    /// Have the next block certified by the stakes of these days, when L1 takes no certificate by those of the last block any more (`CERTIFY` with no data).
+    Remeasure,
+    /// Settle a batch of a vault that takes its committee's or its stakers' word (`SETTLE`).
     SettleBatch {
         header: Header,
-        cert: Certificate,
+        cert: Warrant,
     },
     /// Trustless L1 proof check (`seal_vk` if needed + `CHECK_OPEN`/`WRITE`/`CRANK`/`FLOWS`/`SETTLE`) + `SETTLE`.
     SettleTrustlessProof {
         header: Header,
-        cert: Certificate,
+        cert: Warrant,
         vk_words: Vec<u64>,
         /// The rows of the circuits the key runs over.
         book_words: Vec<u64>,
@@ -249,7 +306,7 @@ pub enum L1Action {
     #[cfg(feature = "last-proof")]
     SettleLastProof {
         header: Header,
-        cert: Certificate,
+        cert: Warrant,
         proof: LastProof,
         deposits: Vec<Crossing>,
         exits: Vec<Crossing>,
@@ -257,7 +314,7 @@ pub enum L1Action {
     /// Settle a batch of a vault that names a step ledger by running its items on L1 (`RUN_OPEN`, `RUN_ITEMS`, `SETTLE`, `RUN_CLOSE`).
     SettleLedgerRun {
         header: Header,
-        cert: Certificate,
+        cert: Warrant,
         /// `Ledger::l1_opening` of the ledger the batch starts from.
         opening: Vec<u8>,
         /// `Batch::l1_items` with [`RUN_PAIRS`] pairs of a signature to an item.
@@ -639,7 +696,7 @@ pub struct VaultClient<R> {
     /// The staker whose stake a snapshot tells of.
     staker: Address,
     /// Where there are many producers: who was in the table with this root.
-    stakers: Option<Mutex<([u8; 32], Vec<Stake>)>>,
+    stakers: Option<Mutex<(([u8; 32], u64), Vec<Stake>, Vec<Voter>)>>,
     finder_tokens: Pubkey,
     /// Pays for transactions and signs the ones anybody may send.
     payer: Option<Arc<Keypair>>,
@@ -720,24 +777,27 @@ impl<R: L1Rpc> VaultClient<R> {
         self.account(&self.staker_address(staker))?.map(of).transpose().map_err(str::to_owned)
     }
 
-    /// Everybody whose stake is in the table, which has the root `root`. They are looked up when the root is another than last time.
-    fn stakers(&self, root: &[u8; 32]) -> Result<Vec<Stake>, String> {
-        let Some(last) = &self.stakers else { return Ok(vec![]) };
+    /// Everybody whose stake is in the table, which has the root `root`, and the weights by the tables of `epochs`. They are looked up when the root or the last epoch is
+    /// another than last time: a stake that moves behind another counts there from the next epoch on.
+    fn stakers(&self, root: &[u8; 32], epochs: &std::ops::Range<u64>) -> Result<(Vec<Stake>, Vec<Voter>), String> {
+        let Some(last) = &self.stakers else { return Ok((vec![], vec![])) };
         let mut last = last.lock().map_err(|_| "a thread stopped while it read the stakers")?;
-        if last.0 == *root {
-            return Ok(last.1.clone());
+        if last.0 == (*root, epochs.end) {
+            return Ok((last.1.clone(), last.2.clone()));
         }
-        let mut all = vec![];
+        let (mut all, mut voters) = (vec![], vec![]);
         for (at, a) in self.rpc.owned(&self.program(), samasika::STAKER_LEN)? {
             // The program has other vaults' stakers too.
-            if let Some(s) = Staker::from_bytes(&a.data).filter(|s| s.bonded > 0 && self.staker_address(&s.key) == at) {
+            let Some(s) = Staker::from_bytes(&a.data).filter(|s| self.staker_address(&s.key) == at) else { continue };
+            if s.bonded > 0 {
                 all.push(Stake { key: s.key, vrf: s.vrf, bonded: s.bonded, place: s.place });
             }
+            voters.push(Voter { key: s.key, convicted: s.convicted, weights: epochs.clone().filter_map(|e| Some((e, had(&s, e)?))).collect() });
         }
         if ledger_run::bytes(&table_of(&all).root()) == *root {
-            *last = (*root, all.clone());
+            *last = ((*root, epochs.end), all.clone(), voters.clone());
         }
-        Ok(all)
+        Ok((all, voters))
     }
 
     /// Stake `amount` more of the client's `$DREGG` under its key, for wins drawn with `vrf`, all of its stake behind `to`: whose certificates it counts for. Another staker may take the place a new one asked for: then it asks again.
@@ -886,7 +946,7 @@ impl<R: L1Rpc> VaultClient<R> {
         // The ledger is a step ledger, whoever vouches for it, so the vault can end without its committee.
         // An entry of the queue may wait as long as a batch is waited for: then none settles without it. The ledger's clock is L1's, from `begins` or now on.
         let numbers = [manifest.lease_slots, manifest.unbond_slots, manifest.min_bond, manifest.wind_slots].map(u64::to_le_bytes).concat();
-        let data = [&[vault::OPEN][..], &namespace, self.mint.as_ref(), &genesis, &manifest.handoff()?.body(), &numbers, &execution, &manifest.lease_slots.to_le_bytes(), &vault::Mempool::default().to_bytes(), &begins.to_le_bytes(), &manifest.slot_len.to_le_bytes()].concat();
+        let data = [&[vault::OPEN][..], &namespace, self.mint.as_ref(), &genesis, &manifest.vault_committee()?, &numbers, &execution, &manifest.lease_slots.to_le_bytes(), &vault::Mempool::default().to_bytes(), &begins.to_le_bytes(), &manifest.slot_len.to_le_bytes()].concat();
         let accounts = vec![signer(authority), rw(self.vault()), ro(self.bond_account), ro(SYSTEM)];
         // Begun again after it was stopped, it goes on from what is there.
         let mut units = 0;
@@ -1123,7 +1183,38 @@ impl<R: L1Rpc> VaultClient<R> {
         let signed: Vec<_> = evidence.signed().into_iter().map(|(m, sig)| (*staker, sig, m)).collect();
         let mut accounts = vec![rw(self.vault()), rw(self.staker_address(staker)), rw(self.staker_address(&s.to)), rw(self.bond_account), rw(self.mint), rw(self.finder_tokens), ro(TOKEN), ro(SYSVAR_INSTRUCTIONS)];
         accounts.extend(self.pages(s.place));
-        self.send(&[ed25519_ix(&signed)?, self.ix(accounts, vec![vault::STAKER_SLASH, 0])], &[self.payer()?], CALL_UNITS)
+        let mut data = vec![vault::STAKER_SLASH, 0];
+        let Evidence::TwoStatements(said, before) = evidence else {
+            return self.send(&[ed25519_ix(&signed)?, self.ix(accounts, data)], &[self.payer()?], CALL_UNITS);
+        };
+        // By which table: of those that measure what follows `before`, one in which it had weight and by which it is not convicted yet.
+        let v = self.vault_data()?;
+        let before = before.filter(|b| said.iter().all(|f| b.followed_by(&HostKeccak256, &f.0)));
+        let table = before.and_then(|b| {
+            let mut all = finality::certified_with(&b)..=finality::table_epoch(&v);
+            all.find(|e| finality::measured_by(&v, &b, *e) && had(&s, *e).is_some_and(|w| w > 0) && !s.liable_for(*e)).map(|e| (b, e))
+        });
+        if let Some((b, epoch)) = &table {
+            data.extend([&b.to_bytes()[..], &epoch.to_le_bytes()].concat());
+        }
+        let mut units = 0;
+        if table.is_some() || !s.convicted {
+            units += self.send(&[ed25519_ix(&signed)?, self.ix(accounts, data)], &[self.payer()?], CALL_UNITS)?;
+        }
+        Ok(units + self.share_all(staker)?)
+    }
+
+    /// Take from every stake what it shares of the conviction of `guilty`.
+    fn share_all(&self, guilty: &Address) -> Result<u64, String> {
+        let (by, mut units, mut left) = (self.staker(guilty)?.ok_or("no such staker")?, 0, vec![]);
+        for (at, a) in self.rpc.owned(&self.program(), samasika::STAKER_LEN)? {
+            let Some(s) = Staker::from_bytes(&a.data).filter(|s| s.owes(&by) > 0 && self.staker_address(&s.key) == at) else { continue };
+            match self.share_conviction(&s.key, guilty) {
+                Ok(n) => units += n,
+                Err(e) => left.push(e),
+            }
+        }
+        if left.is_empty() { Ok(units) } else { Err(format!("{} stakes have not shared a conviction yet: {}", left.len(), left[0])) }
     }
 }
 
@@ -1157,9 +1248,10 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
         let word = |at| u64_at(&v, at);
         let seq = word(vault::V_SEQ)?;
         let staker = staker.and_then(|a| Staker::from_bytes(&a.data).filter(|_| a.owner == self.program_id)).unwrap_or_default();
-        let stakers = self.stakers(&ledger_run::bytes(&samasika::table(&v).root))?;
         let now = samasika::slot_at(word(vault::V_GENESIS)?, word(vault::V_SLOT_LEN)?, slot).map(samasika::epoch_of).filter(|_| self.stakers.is_some());
         let begun = now.map_or(0..0, |e| (e + 1).saturating_sub(samasika::SNAPSHOTS)..e + 1);
+        let (stakers, voters) = self.stakers(&ledger_run::bytes(&samasika::table(&v).root), &begun)?;
+        let certified = vault::of_stakers(&v).then(|| CertifiedWire { statement_hex: hex::encode(finality::last(&v, self.vault_address).to_bytes()), table_epoch: finality::table_epoch(&v) });
         let tables = begun.filter_map(|epoch| samasika::table_at(&v, epoch).map(|t| EpochTable { epoch, root: t.root, total: t.total })).collect();
         let (staked, held) = (samasika::table(&v), u64_at(&bond.ok_or("no bond account on this L1")?.data, 64)?);
         if held < staked.total {
@@ -1230,6 +1322,8 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
             staked: staked.total,
             stakers,
             tables,
+            voters,
+            certified,
             staker: self.staker,
             table_root: ledger_run::bytes(&staked.root),
             bonded: staker.bonded,
@@ -1271,6 +1365,13 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
 
     fn execute_action(&self, action: &L1Action) -> Result<u64, String> {
         match action {
+            L1Action::Certify { statement, signatures } => {
+                let (signed, mut accounts) = (statement.to_bytes().to_vec(), vec![rw(self.vault()), ro(SYSVAR_INSTRUCTIONS)]);
+                accounts.extend(signatures.iter().map(|s| ro(self.staker_address(&s.0))));
+                let by = ed25519_ix(&signatures.iter().map(|(k, s)| (*k, *s, signed.clone())).collect::<Vec<_>>())?;
+                self.send(&[by, self.ix(accounts, [&[vault::CERTIFY, 0][..], &signed].concat())], &[self.payer()?], CALL_UNITS)
+            }
+            L1Action::Remeasure => self.send(&[self.ix(vec![rw(self.vault())], vec![vault::CERTIFY])], &[self.payer()?], CALL_UNITS),
             L1Action::SettleBatch { header, cert } => self.settle(header, cert, Work::Vouched),
             L1Action::SettleTrustlessProof { header, cert, vk_words, book_words, proof_words, deposits, exits } => {
                 self.settle(header, cert, Work::Check(Check { vk_words, book_words, proof_words, flows: [deposits, exits] }))
