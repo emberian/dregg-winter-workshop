@@ -45,11 +45,12 @@ inductive LcnfBinOp where
   | eqZero
   deriving DecidableEq, Repr
 
-/-- What a `let` may bind. -/
+/-- What a `let` may bind. `prim id` is the operation the environment gives the number `id`. -/
 inductive LcnfLetVal (R : Type) where
   | arg (a : LcnfArg R)
   | binOp (op : LcnfBinOp) (lhs rhs : LcnfArg R)
   | lutLookup (tableId : Nat) (idx : LcnfArg R)
+  | prim (id : Nat) (args : List (LcnfArg R))
   | stateRead (tok : LcnfArg R) (addr : LcnfArg R)
   | stateWrite (tok : LcnfArg R) (addr val : LcnfArg R)
   deriving DecidableEq, Repr
@@ -135,6 +136,7 @@ def evalLcnfLet {R : Type} [CommRingOps R] [DecidableEq R]
   | .binOp .mul a b => (mul (evalLcnfArg varVals a) (evalLcnfArg varVals b), st)
   | .binOp .eqZero a _ => (if evalLcnfArg varVals a = zero then one else zero, st)
   | .lutLookup tid i => (env.lutLookup tid (evalLcnfArg varVals i), st)
+  | .prim id args => (env.coprocEval id (args.map (evalLcnfArg varVals)), st)
   | .stateRead _ addr =>
     (readLinStore st (env.valToIndex (evalLcnfArg varVals addr)), st)
   | .stateWrite _ addr val =>
@@ -210,6 +212,7 @@ def lowerLcnfLetOp {R : Type} [CommRingOps R] (varPorts : List (PortRef R)) : Lc
   | .binOp .mul a b => .simple (.mul (lowerLcnfArg varPorts a) (lowerLcnfArg varPorts b)) none
   | .binOp .eqZero a _ => .simple (.eqZero (lowerLcnfArg varPorts a)) none
   | .lutLookup tid i => .simple (.lutQuery tid (lowerLcnfArg varPorts i)) none
+  | .prim id args => .simple (.coprocCall id (args.map (lowerLcnfArg varPorts))) none
   | .stateRead (.stateTok id) addr =>
     .simple (.stateRead ⟨id⟩ (lowerLcnfArg varPorts addr)) (some ⟨id + 1⟩)
   | .stateRead _ addr =>
@@ -452,6 +455,10 @@ private theorem lowerLcnfLetOp_eval {R : Type} [LawfulCommRing R] [DecidableEq R
         lowerLcnfArg_eval hEnv a, lowerLcnfArg_eval hEnv b]
   | lutLookup tid i =>
     simp [lowerLcnfLetOp, evalNode, evalSimpleOp, evalLcnfLet, lowerLcnfArg_eval hEnv i]
+  | prim id args =>
+    have h : (evalPortRef inVals nodeVals ∘ lowerLcnfArg varPorts) = evalLcnfArg varVals :=
+      funext (lowerLcnfArg_eval hEnv)
+    simp [lowerLcnfLetOp, evalNode, evalSimpleOp, evalLcnfLet, h]
   | stateRead tok addr =>
     cases tok <;>
       simp [lowerLcnfLetOp, evalNode, evalSimpleOp, evalLcnfLet, lowerLcnfArg_eval hEnv addr]
@@ -500,7 +507,7 @@ private theorem lowerThetaBodyNodes_sim {R : Type} [LawfulCommRing R] [Decidable
         · exact hBnd p hm
       simpa [lowerThetaBodyNodes, evalThetaBodyLcnf, evalLcnfLet] using
         lowerThetaBodyNodes_sim env inVals rest _ nodeVals _ st hEnv' hBnd'
-    | binOp op a b | lutLookup a b | stateRead a b | stateWrite a b _ =>
+    | binOp op a b | lutLookup a b | prim a b | stateRead a b | stateWrite a b _ =>
       let step := evalLcnfLet env varVals st v
       have hStep := lowerLcnfLetOp_eval env hEnv st v
       let nv₁ := nodeVals ++ [step.1]
@@ -641,7 +648,7 @@ private theorem lowerLcnfNodes_sim {R : Type} [LawfulCommRing R] [DecidableEq R]
         · exact hBnd p hm
       simpa [lowerLcnfNodes, evalLcnf, evalLcnfLet] using
         lowerLcnfNodes_sim env inVals body tok _ nodeVals _ st hWf hEnv' hBnd'
-    | binOp op a b | lutLookup a b | stateRead a b | stateWrite a b _ =>
+    | binOp op a b | lutLookup a b | prim a b | stateRead a b | stateWrite a b _ =>
       simp only [LcnfCode.wf] at hWf
       let step := evalLcnfLet env varVals st v
       have hStep := lowerLcnfLetOp_eval env hEnv st v
@@ -805,7 +812,7 @@ private theorem lowerLcnfLetOp_linear {R : Type} [CommRingOps R] (varPorts : Lis
     simp only [checkLcnfLetLinear, Option.some.injEq] at h
     subst h
     cases op <;> simp [lowerLcnfLetOp, checkNodeLinearity, checkSimpleOpLinearity]
-  | lutLookup tid i =>
+  | lutLookup _ _ | prim _ _ =>
     simp only [checkLcnfLetLinear, Option.some.injEq] at h
     subst h
     simp [lowerLcnfLetOp, checkNodeLinearity, checkSimpleOpLinearity]
@@ -867,7 +874,7 @@ private theorem lowerThetaBodyNodes_linear {R : Type} [CommRingOps R] :
             | (split at hv <;> cases hv; rfl)
         subst hm
         exact lowerThetaBodyNodes_linear rest _ _ _ _ h
-      | binOp _ _ _ | lutLookup _ _ | stateRead _ _ | stateWrite _ _ _ =>
+      | binOp _ _ _ | lutLookup _ _ | prim _ _ | stateRead _ _ | stateWrite _ _ _ =>
         exact .cons (checkLcnfLetLinear_le hv) hn.1 hn.2 (lowerThetaBodyNodes_linear rest _ _ _ _ h)
 
 /-- A conditional over arms that all end at `t`. -/
@@ -940,7 +947,7 @@ private theorem lowerLcnfNodes_linear {R : Type} [CommRingOps R] :
         subst hm
         simp only [lowerLcnfNodes]
         exact lowerLcnfNodes_linear body _ _ _ _ h
-      | binOp _ _ _ | lutLookup _ _ | stateRead _ _ | stateWrite _ _ _ =>
+      | binOp _ _ _ | lutLookup _ _ | prim _ _ | stateRead _ _ | stateWrite _ _ _ =>
         simp only [lowerLcnfNodes, nextToken, hv, Option.getD_some]
         exact .cons (checkLcnfLetLinear_le hv) hn.1 hn.2 (lowerLcnfNodes_linear body _ _ _ _ h)
   | .ifBool cond wf wt, varPorts, curIdx, tok, t, h => by

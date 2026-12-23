@@ -200,6 +200,8 @@ import Dsig.Emit.WotsMerkleWiringDerive
 import Dsig.Emit.Kat
 import Dsig.Emit.SharedPullRange
 import Dsig.Compiler.Rvsdg
+import Dsig.Compiler.RvsdgSlab
+import Dsig.Compiler.RvsdgWRegion
 import Dsig.Compiler.SlottedEgraph
 import Dsig.Compiler.ProofcellCatena
 import Dsig.Compiler.LcnfToRvsdg
