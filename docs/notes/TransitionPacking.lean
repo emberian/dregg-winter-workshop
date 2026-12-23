@@ -171,7 +171,7 @@ theorem application_sound {D : Type} [DecidableEq D]
     (pins : Counts p steps height total)
     (ok : ScopedSheetpan.Accepts pcs coin vk a b height root) :
     Run app (rounds * steps) a b ∨
-    Nonempty (FramedXofCollision Xof) ∨
+    Nonempty (FramedXofCollision Xof (loggedInputs log)) ∨
     ∃ j c r, j ≤ height ∧ ScopedSheetpan.Bad pcs log coin vk a j c r := by
   classical
   rcases knowledge_sound p Xof consistent lower pins ok with ⟨_, run⟩ | exception

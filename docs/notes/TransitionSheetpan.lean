@@ -416,7 +416,7 @@ theorem knowledge_sound (Xof : List Nat → D)
     {root : D} (ok : ScopedSheetpan.Accepts pcs coin vk g cur height root) :
     ((∃ ss, (extractIvcChain log decodeSheetpan (blockOk p) vk g height cur root).1 =
        .chain ss ∧ ValidChain (blockOk p) g cur height ss) ∧ Run (Step p) steps g cur) ∨
-    Nonempty (FramedXofCollision Xof) ∨
+    Nonempty (FramedXofCollision Xof (loggedInputs log)) ∨
     ∃ j c r, j ≤ height ∧ ScopedSheetpan.Bad pcs log coin vk g j c r := by
   rcases ScopedSheetpan.knowledge_sound Xof consistent (lowering_contract p lower) ok with
     ⟨ss, extracted, valid⟩ | exception
