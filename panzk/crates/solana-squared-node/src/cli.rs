@@ -111,9 +111,9 @@ pub enum Commands {
     /// Prove for a network from outside it: ask its sequencer for jobs, prove them, check the proofs and send them back. It needs a key that the
     /// sequencer's `prover_keys` names, and has no other state; stop it at any time, and its job goes to another.
     Prove {
-        /// The sequencer, `https://…` or the near end of a tunnel to it.
-        #[arg(long)]
-        sequencer: String,
+        /// The sequencer, `https://…` or the near end of a tunnel to it. Of a network with many producers each one's, which are asked in turn.
+        #[arg(long = "sequencer", required = true)]
+        sequencers: Vec<String>,
         /// The vault's address, base58 or hex.
         #[arg(long)]
         vault: String,
@@ -354,15 +354,15 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
             let manifest = NetworkManifest::load(&role_cfg.network_manifest)?;
             runtime()?.block_on(crate::net::run_daemon(role_cfg, manifest))
         }
-        Commands::Prove { sequencer, vault, key_file, gpu, idle_s } => {
+        Commands::Prove { sequencers, vault, key_file, gpu, idle_s } => {
             if !key_file.exists() {
                 write_secret_0600(&key_file, &fresh_secret()?)?;
             }
             let b58 = || bs58::decode(&vault).into_vec().ok().and_then(|v| v.try_into().ok());
             let vault = crate::config::decode_hex_exact("vault", &vault).ok().or_else(b58).ok_or("--vault is no address")?;
-            let prover = crate::prove::Outside::new(&sequencer, vault, &key_file)?;
-            println!("prover {}", prover.address());
-            prover.run(gpu, idle_s.map(Duration::from_secs))
+            let all = sequencers.iter().map(|s| crate::prove::Outside::new(s, vault, &key_file)).collect::<Result<Vec<_>, _>>()?;
+            println!("prover {}", all[0].address());
+            crate::prove::run(&all, gpu, idle_s.map(Duration::from_secs))
         }
         Commands::ProveBench { room, gpu, runs } => crate::prove::bench(&room, gpu, runs),
         Commands::OnionKey { key_file } => {

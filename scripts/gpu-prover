@@ -3,7 +3,7 @@
 # A SolanaSquared prover for a machine with a GPU that is somebody else's and may go away: `solana-squared` with Vulkan, and what it reads.
 #
 #   gpu-prover bundle <out.tar.gz>       build it, for x86-64 Linux with glibc 2.35 or later (cargo-zigbuild; zig on PATH)
-#   gpu-prover start [bench]             on the machine, in the unpacked bundle: find the GPU, time a batch, and with SEQUENCER and VAULT set, prove
+#   gpu-prover start [bench]             on the machine, in the unpacked bundle: find the GPU, time a batch, and with SEQUENCER (one or more) and VAULT set, prove
 #   gpu-prover colab-bench <bundle> [GPU]  time a batch on one Colab VM of the account that `colab` is logged in to, and stop the VM
 #
 # Provers: docs/notes/outside-provers.md. BUNDLE_PROFILE picks the cargo profile (release).
@@ -19,7 +19,7 @@ bundle() {
   dir=$(mktemp -d)
   mkdir "$dir/gpu-prover"
   cp "$bin" "$root/scripts/gpu-prover" "$dir/gpu-prover/"
-  (cd "$rooms" && for v in */verifier.vops; do install -D -m 644 "$v" "$dir/gpu-prover/rooms/$v"; done)
+  (cd "$rooms" && for v in */verifier.vops */header.txt; do install -D -m 644 "$v" "$dir/gpu-prover/rooms/$v"; done)
   tar -C "$dir" -czf "$out" gpu-prover
   rm -r "$dir"
   ls -l "$out"
@@ -27,16 +27,18 @@ bundle() {
 
 # The Vulkan loader, and the driver's manifest where a container has the driver without one.
 vulkan() {
-  if ! ldconfig -p | grep -q 'libvulkan\.so\.1'; then
+  local libs
+  libs=$(ldconfig -p)
+  if [[ $libs != *libvulkan.so.1* ]]; then
     echo "installing libvulkan1"
-    apt-get install -y -qq libvulkan1 >/dev/null || { apt-get update -qq && apt-get install -y -qq libvulkan1 >/dev/null; }
+    apt-get install -y -qq libvulkan1 >/dev/null || { apt-get update -qq; apt-get install -y -qq libvulkan1 >/dev/null; }
   fi
   if command -v nvidia-smi >/dev/null; then
     nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader
     if ! ls /usr/share/vulkan/icd.d/nvidia*.json /etc/vulkan/icd.d/nvidia*.json >/dev/null 2>&1; then
       local lib
-      lib=$(ldconfig -p | sed -n 's/.*libGLX_nvidia\.so\.0 .*=> //p' | head -1)
-      [ -n "$lib" ] || lib=$(find /usr/lib64-nvidia /usr/lib/x86_64-linux-gnu -maxdepth 1 -name libGLX_nvidia.so.0 2>/dev/null | head -1)
+      lib=$(sed -n '/libGLX_nvidia\.so\.0 /{s/.*=> //p;q;}' <<<"$libs")
+      [ -n "$lib" ] || lib=$(find /usr/lib64-nvidia /usr/lib/x86_64-linux-gnu -maxdepth 1 -name libGLX_nvidia.so.0 -print -quit 2>/dev/null || true)
       [ -n "$lib" ] || { echo "this machine has the compute half of NVIDIA's driver only: no libGLX_nvidia.so.0, so no Vulkan" >&2; exit 1; }
       printf '{"file_format_version":"1.0.0","ICD":{"library_path":"%s","api_version":"1.3.0"}}\n' "$lib" >nvidia_icd.json
       export VK_ICD_FILENAMES=$PWD/nvidia_icd.json
@@ -52,7 +54,9 @@ start() {
   ./solana-squared prove-bench --gpu --room "${ROOM:-small}" --runs "${RUNS:-3}"
   echo "ready after $((SECONDS - from)) s"
   if [ "${1:-}" != bench ]; then
-    exec ./solana-squared prove --gpu --sequencer "${SEQUENCER:?}" --vault "${VAULT:?}" --key-file "${KEY_FILE:-prover.key}"
+    local s of=()
+    for s in ${SEQUENCER:?}; do of+=(--sequencer "$s"); done
+    exec ./solana-squared prove --gpu "${of[@]}" --vault "${VAULT:?}" --key-file "${KEY_FILE:-prover.key}"
   fi
 }
 

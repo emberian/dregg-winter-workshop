@@ -21,7 +21,8 @@ paid for on L1 again and again. A prover can waste its own lease and nothing mor
 ## Setting one up
 
 On the prover: `solana-squared prove --sequencer https://… --vault <address> --key-file prover.key --gpu`. It makes the key if there is none, and
-prints the public key. In the sequencer's configuration:
+prints the public key. A network with many producers has a `--sequencer` for each, asked in turn: the maker of a batch gives out its job. In the
+configuration of each:
 
     auth_token = "…"            # required with prover_keys: without it everybody is a peer
     prover_keys = ["<public key>", …]
@@ -31,6 +32,17 @@ The HTTP server has no TLS. Between machines, put a TLS proxy or an SSH tunnel i
 `scripts/gpu-prover bundle out.tar.gz` packs the program and the rooms' verifiers for x86-64 Linux with glibc 2.35 or later. Unpacked on the machine,
 `gpu-prover/gpu-prover start` finds the Vulkan driver, times a full batch with `prove-bench`, and proves for `$SEQUENCER` and `$VAULT`.
 The GPU has to offer compute subgroups of 32.
+
+`prove-bench` on a Radeon RX 6750 XT against 24 threads of the same busy machine (load 30, 2026-12-23), with the check of each proof, first run left out:
+
+| Room | For | GPU | CPU |
+|---|---|---|---|
+| `small` | the committee | 0.8 s | 1.6 s |
+| `small` | L1 | 0.8 s | 1.2 s |
+| `large` | the committee | 1.5 s | 5.8 s |
+| `large` | L1 | 1.4 s | 7.1 s |
+
+No NVIDIA card has run it yet.
 
 ## Colab
 

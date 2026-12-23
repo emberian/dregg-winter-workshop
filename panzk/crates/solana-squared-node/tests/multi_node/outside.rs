@@ -21,7 +21,8 @@ impl Drop for Process {
 }
 
 fn prover(n: &Net, key: &Path) -> Process {
-    let args = ["prove", "--sequencer", &n.sequencer, "--vault", &n.m().vault_address_hex, "--key-file", &key.to_string_lossy()].map(str::to_owned);
+    // The first of the two is not there.
+    let args = ["prove", "--sequencer", "http://127.0.0.1:9", "--sequencer", &n.sequencer, "--vault", &n.m().vault_address_hex, "--key-file", &key.to_string_lossy()].map(str::to_owned);
     Process(Command::new(env!("CARGO_BIN_EXE_solana-squared")).args(args).stdout(Stdio::null()).spawn().unwrap())
 }
 

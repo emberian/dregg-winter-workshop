@@ -214,31 +214,39 @@ impl Outside {
             Err(e) => Turn::Failed(format!("{what}: {e}")),
         })
     }
+}
 
-    /// Prove until `idle` passes without a job (never, without one), or the process is stopped. A sequencer that does not answer is asked again.
-    pub fn run(&self, gpu: bool, idle: Option<Duration>) -> Result<(), String> {
-        let (mut last, mut wait) = (Instant::now(), 1);
-        loop {
-            match self.turn(MOST_WAIT.min(idle.unwrap_or(MOST_WAIT)), gpu) {
-                Ok(Turn::Idle) => wait = 1,
+/// Prove for `all`, asked in turn, until `idle` passes without a job (never, without one), or the process is stopped. One that does not answer does
+/// not hold up the others, and is asked again.
+pub fn run(all: &[Outside], gpu: bool, idle: Option<Duration>) -> Result<(), String> {
+    let each = MOST_WAIT.min(idle.unwrap_or(MOST_WAIT)) / all.len().max(1) as u32;
+    let (mut last, mut wait) = (Instant::now(), 1);
+    loop {
+        let mut answered = false;
+        for p in all {
+            match p.turn(each, gpu) {
+                Ok(Turn::Idle) => answered = true,
                 Ok(Turn::Proved(what, took)) => {
                     println!("{what}: proved in {:.2} s and accepted", took.as_secs_f64());
-                    (last, wait) = (Instant::now(), 1);
+                    (last, answered) = (Instant::now(), true);
                 }
                 Ok(Turn::Failed(e)) => {
                     eprintln!("{e}");
+                    answered = true;
                     std::thread::sleep(Duration::from_secs(1));
                 }
-                Err(e) => {
-                    eprintln!("the sequencer: {e}");
-                    std::thread::sleep(Duration::from_secs(wait));
-                    wait = (2 * wait).min(30);
-                }
+                Err(e) => eprintln!("{}: {e}", p.url),
             }
-            if idle.is_some_and(|i| last.elapsed() >= i) {
-                println!("no job for {} s", last.elapsed().as_secs());
-                return Ok(());
-            }
+        }
+        if idle.is_some_and(|i| last.elapsed() >= i) {
+            println!("no job for {} s", last.elapsed().as_secs());
+            return Ok(());
+        }
+        if answered {
+            wait = 1;
+        } else {
+            std::thread::sleep(Duration::from_secs(wait));
+            wait = (2 * wait).min(30);
         }
     }
 }
