@@ -38,9 +38,11 @@ share of `S` equal seats, rounded down: `seat_quorum_is_stake_quorum` (more than
 two thirds of the stake, exactly), `stake_reaches_seats` (what stake surely has `T` seats: `T` and one seat for each
 holder), `third_of_stake_third_of_seats`.
 
-**The chain a reader takes** (`takeTip`). Of the chains it knows, those that have its last certified block; among them
-any rule chooses (`ForkChoice.canonicalTip`, `ForkCert.selectWith`). `certified_stays`: a block certified once is on
-every chain the reader takes from then on, whatever it is told later.
+**The chain a reader takes** (`takeTip`). Of the tips it knows, those whose chain has its last certified block; among
+them any rule chooses. `certified_stays`: a block certified once is on every chain the reader takes from then on,
+whatever it is told later. `certified_on_canonical_tip` is that with `ForkChoice.canonicalTip` for the rule, which is
+then Samasika's own among the tips left; a certificate is a checkpoint in the sense of `ForkCert.checkpoint_or_count`,
+by the block itself where that one is by the boundary records.
 
 **Without a quorum the chain goes on.** `CertRun` is a run in which, from slot `from_` on, the producers on the rules
 build on chains that have the certified block, and among those on one at least as long as every block on the rules
@@ -635,20 +637,22 @@ theorem tooth_two_signatures_two_chains :
 
 /-! ## The chain a reader takes -/
 
-variable [DecidableEq α]
+variable [DecidableEq α] {τ : Type}
 
-/-- The chains that have the block `c`. -/
-def having (c : List α) (tips : List (List α)) : List (List α) := tips.filter fun t => c.isSuffixOf t
+/-- The candidates whose chain has the block `c`. A candidate is whatever the reader compares (a tip with its summary);
+`chainOf` is the chain it stands for. -/
+def having (chainOf : τ → List α) (c : List α) (tips : List τ) : List τ := tips.filter fun t => c.isSuffixOf (chainOf t)
 
-/-- **The reader's rule.** Of the chains it knows, those that have its last certified block; `best` chooses among them. -/
-def takeTip (best : List (List α) → Option (List α)) (h : Statement α) (tips : List (List α)) : Option (List α) :=
-  best (having (h.headD []) tips)
+/-- **The reader's rule.** Of the candidates it knows, those whose chain has its last certified block; `best` chooses
+among them. -/
+def takeTip (chainOf : τ → List α) (best : List τ → Option τ) (h : Statement α) (tips : List τ) : Option τ :=
+  best (having chainOf (h.headD []) tips)
 
-/-- What any rule that chooses among chains does. -/
-def Chooses (best : List (List α) → Option (List α)) : Prop := ∀ l t, best l = some t → t ∈ l
+/-- What any rule that chooses among candidates does. -/
+def Chooses (best : List τ → Option τ) : Prop := ∀ l t, best l = some t → t ∈ l
 
-theorem takeTip_has {best : List (List α) → Option (List α)} (cb : Chooses best) {h : Statement α} (l : Linear h)
-    {tips : List (List α)} {t : List α} (e : takeTip best h tips = some t) : ∀ x ∈ h, x <:+ t := by
+theorem takeTip_has {chainOf : τ → List α} {best : List τ → Option τ} (cb : Chooses best) {h : Statement α} (l : Linear h)
+    {tips : List τ} {t : τ} (e : takeTip chainOf best h tips = some t) : ∀ x ∈ h, x <:+ chainOf t := by
   cases h with
   | nil => intro x hx; simp at hx
   | cons b h =>
@@ -658,15 +662,28 @@ theorem takeTip_has {best : List (List α) → Option (List α)} (cb : Chooses b
     exact (l.head_has x hx).trans m.2
 
 /-- **A certified block is on every chain a reader takes from then on.** The reader holds some chain of certificates at
-least as long as the one that certified the block, and chooses among the chains that have its last block; then
-whatever chains it is shown, and whatever `best` prefers, the block is on the chain it takes. -/
+least as long as the one that certified the block, and chooses among the candidates that have its last block; then
+whatever it is shown, and whatever `best` prefers, the block is on the chain it takes. -/
 theorem certified_stays {off : ι → Bool} (third : ∀ g, (N.table g).Third off) (ruled : ∀ i, off i = false → N.Ruled i)
-    {best : List (List α) → Option (List α)} (cb : Chooses best) {h h' : Statement α} (f : N.Final h) (f' : N.Final h')
-    (le : h.length ≤ h'.length) {x : List α} (hx : x ∈ h) {tips : List (List α)} {t : List α}
-    (e : takeTip best h' tips = some t) : x <:+ t := by
+    {chainOf : τ → List α} {best : List τ → Option τ} (cb : Chooses best) {h h' : Statement α} (f : N.Final h)
+    (f' : N.Final h') (le : h.length ≤ h'.length) {x : List α} (hx : x ∈ h) {tips : List τ} {t : τ}
+    (e : takeTip chainOf best h' tips = some t) : x <:+ chainOf t := by
   have s : h <:+ h' := (final_comparable third ruled f f').elim id fun s =>
     (s.eq_of_length (Nat.le_antisymm s.length_le le)) ▸ List.suffix_refl _
   exact takeTip_has cb (final_linear (fun g => (third g).twoThirds) ruled f') e x (s.subset hx)
+
+/-- `ForkChoice.canonicalTip` is a rule that chooses among the tips it is given. -/
+theorem canonicalTip_chooses (p : Params) (now : Nat) : Chooses (canonicalTip p now) := fun _ _ h =>
+  (mem_candidates.mp (mem_champions.mp (canonicalTip_spec h).1).1).1
+
+/-- **With Samasika's own rule.** A reader that takes the canonical tip of the tips whose chains have its last certified
+block has every certified block on the chain of the tip it takes. Among those tips the rule is `ForkChoice`'s as it
+was: the best of each short-range class, then the densest. -/
+theorem certified_on_canonical_tip {off : ι → Bool} (third : ∀ g, (N.table g).Third off)
+    (ruled : ∀ i, off i = false → N.Ruled i) (p : Params) (now : Nat) {chainOf : Tip → List α} {h h' : Statement α}
+    (f : N.Final h) (f' : N.Final h') (le : h.length ≤ h'.length) {x : List α} (hx : x ∈ h) {tips : List Tip} {t : Tip}
+    (e : takeTip chainOf (canonicalTip p now) h' tips = some t) : x <:+ chainOf t :=
+  certified_stays third ruled (canonicalTip_chooses p now) f f' le hx e
 
 end Certificates
 
@@ -809,7 +826,7 @@ end Growth
 #assert_std_axioms weight_behind quorum_of_seats_is_of_stakers seat_quorum_is_stake_quorum stake_reaches_seats
   third_of_stake_third_of_seats one_lock signers_agree tooth_signing_a_vote_convicts ruled_never_convicted
   conflict_convicts final_comparable certified_blocks_agree conflicting_blocks_convict
-  tooth_two_signatures_two_chains certified_stays Digest.names_one CertRun.tree after_certificate_common_prefix
+  tooth_two_signatures_two_chains certified_stays certified_on_canonical_tip Digest.names_one CertRun.tree after_certificate_common_prefix
   after_certificate_growth
 
 end PanZk.Zkvm.Samasika.Finality
