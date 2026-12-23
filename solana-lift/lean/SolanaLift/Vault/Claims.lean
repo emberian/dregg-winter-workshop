@@ -639,19 +639,20 @@ section
 variable {S : Runtime} {ε : Env} {U : List Nat}
 
 /-- What is asked of a call that finds the address of a name of eight bytes, a key of region `r1`, and `n` bytes at `o` of region `r2`. -/
-def finds (c : Call) (name : String) (r1 r2 o n : Nat) : Bool :=
-  c.name = sysFindPda && c.args = [.lit (.ofNat slices), .lit (.ofNat 3), .ptr rProg 0, .lit (.ofNat pdaAt), .lit (.ofNat bumpAt)] && c.cells.all Cell.inHeap && c.given = 0 &&
+def findsAt (c : Call) (name : String) (r1 r2 o n : Nat) : Bool :=
+  c.name = sysFindPda && c.args = [.lit (.ofNat slices), .lit (.ofNat 3), .ptr rProg 0, .lit (.ofNat pdaAt), .lit (.ofNat bumpAt)] && c.cells.all Cell.inHeap &&
   c.notes = (List.range 4).map (fun j => (0, pdaAt - heap + 8 * j)) && Sym.look .b8 0 (nameAt 0 - heap) c.cells = some (.lit (word name)) &&
   Sym.look .b8 0 (slices - heap) c.cells = some (.lit (.ofNat (nameAt 0))) && Sym.look .b8 0 (slices + 8 - heap) c.cells = some (.lit 8) &&
   Sym.look .b8 0 (slices + 16 - heap) c.cells = some (.ptr r1 aKey) && Sym.look .b8 0 (slices + 24 - heap) c.cells = some (.lit 32) &&
   Sym.look .b8 0 (slices + 32 - heap) c.cells = some (.ptr r2 o) && Sym.look .b8 0 (slices + 40 - heap) c.cells = some (.lit (.ofNat n))
 
-theorem derived_ok (T : Tidy' S) {c : Call} (h : c.holds S ε U) (h0 : 0 ∈ U) {N : Nat} (R : Roomy N ε.g0) (hN : 1760 ≤ N ∧ N ≤ 32768) {name : String} {r1 r2 o n : Nat} (is : finds c name r1 r2 o n = true)
+/-- The address is what the runtime gave then. -/
+theorem derived_then (T : Tidy' S) {c : Call} (h : c.holds S ε U) (h0 : 0 ∈ U) {N : Nat} (R : Roomy N ε.g0) (hN : 1760 ≤ N ∧ N ≤ 32768) {name : String} {r1 r2 o n : Nat} (is : findsAt c name r1 r2 o n = true)
     (a1 : input ≤ ε.base r1 ∧ ε.base r1 < 2 ^ 41) (a2 : input ≤ ε.base r2 ∧ ε.base r2 < 2 ^ 41) (ap : input ≤ ε.base rProg ∧ ε.base rProg < 2 ^ 41) (ho : o < 32768 ∧ n < 32768) :
-    Derived S (dgOf ε.g0 (ε.at_ rProg 0)) [tagB name, dgB (dgOf ε.g0 (ε.at_ r1 aKey)), bytesAt ε.g0 (ε.at_ r2 o) n] (dg4 ε.gave) := by
+    Derived S (dgOf ε.g0 (ε.at_ rProg 0)) [tagB name, dgB (dgOf ε.g0 (ε.at_ r1 aKey)), bytesAt ε.g0 (ε.at_ r2 o) n] (dg4 fun j => ε.gave (c.given + j)) := by
   obtain ⟨g, m, H, e, k⟩ := h
-  simp only [finds, Bool.and_eq_true, decide_eq_true_eq] at is
-  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨i1, i2⟩, i3⟩, i4⟩, i5⟩, i6⟩, s1⟩, s2⟩, s3⟩, s4⟩, s5⟩, s6⟩ := is
+  simp only [findsAt, Bool.and_eq_true, decide_eq_true_eq] at is
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨i1, i2⟩, i3⟩, i5⟩, i6⟩, s1⟩, s2⟩, s3⟩, s4⟩, s5⟩, s6⟩ := is
   have Kg := H.only_heap i3
   have cs : slices = 12884902192 := rfl
   have c0 : heap = 12884901888 := rfl
@@ -681,10 +682,18 @@ theorem derived_ok (T : Tidy' S) {c : Call} (h : c.holds S ε U) (h0 : 0 ∈ U) 
     · rw [lit_toNat (by omega)]; exact same a2 o n ho.1 (by omega)
   · refine Life.dg4_congr fun j hj => ?_
     have := k j 0 (pdaAt - heap + 8 * j) (by rw [i5, List.getElem?_map, List.getElem?_range hj]; rfl)
-    rw [i4, Nat.zero_add] at this
     obtain ⟨x, hx⟩ := Rm.word Km.flat (p := pdaAt + 8 * j) (by omega) (by omega)
     rw [ofNat_add, wAt_load Km.flat hx, this, show ε.at_ 0 (pdaAt - heap + 8 * j) = .ofNat (pdaAt + 8 * j) by show UInt64.ofNat (ε.base 0 + _) = _; rw [H.lay.heap]; exact congrArg _ (by omega),
       show m.load .b8 _ = _ from hx]; rfl
+/-- As the first thing that it gave. -/
+def finds (c : Call) (name : String) (r1 r2 o n : Nat) : Bool := findsAt c name r1 r2 o n && c.given = 0
+
+theorem derived_ok (T : Tidy' S) {c : Call} (h : c.holds S ε U) (h0 : 0 ∈ U) {N : Nat} (R : Roomy N ε.g0) (hN : 1760 ≤ N ∧ N ≤ 32768) {name : String} {r1 r2 o n : Nat} (is : finds c name r1 r2 o n = true)
+    (a1 : input ≤ ε.base r1 ∧ ε.base r1 < 2 ^ 41) (a2 : input ≤ ε.base r2 ∧ ε.base r2 < 2 ^ 41) (ap : input ≤ ε.base rProg ∧ ε.base rProg < 2 ^ 41) (ho : o < 32768 ∧ n < 32768) :
+    Derived S (dgOf ε.g0 (ε.at_ rProg 0)) [tagB name, dgB (dgOf ε.g0 (ε.at_ r1 aKey)), bytesAt ε.g0 (ε.at_ r2 o) n] (dg4 ε.gave) := by
+  simp only [finds, Bool.and_eq_true, decide_eq_true_eq] at is
+  have := derived_then T h h0 R hN is.1 a1 a2 ap ho
+  simpa only [is.2, Nat.zero_add] using this
 end
 
 /-! ## What a claim asks -/

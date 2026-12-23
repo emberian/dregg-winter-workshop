@@ -8,12 +8,13 @@ statement is about, and what no statement covers.
 
 **1. The actions are the program's own.** `SolanaLift.Vault.World`, about the vault program that Lean emits. `handlers` is the program's table, and `the_table_is_whole` is decided over it, so an instruction
 that is added there and nowhere else fails the file. `whatever_anybody_sends`: a vault's account, after any runs of the emitted file by anybody and whatever else happens on Solana, is a port of the model
-(`Boundary.Since`). It takes a proof of `Refines` for each handler. Twenty-one instructions have a vault. `OPEN` begins one, and eighteen of the others are proved; `owed` is the list of the two that are not, `LAND` and the escape
-of an account that crossed, and Lean computes it.
+(`Boundary.Since`). It takes a proof of `Refines` for each handler. Twenty-one instructions have a vault. `OPEN` begins one, and nineteen of the others are proved; `owed`, which Lean computes, has the one that is not, the escape
+of an account that crossed. It pays what the account had in an instance further down together with what it had here, and the model has no such move yet: `Moves.escape` pays what one record of the settled
+state has.
 
-How the later ten were done is `Vault/Sweep`: a handler is run on symbols to its end, through its loops, writes at an index and accounts of a size that is not known before, and `sweep_sound` says that the
+How the later eleven were done is `Vault/Sweep`: a handler is run on symbols to its end, through its loops, writes at an index and accounts of a size that is not known before, and `sweep_sound` says that the
 machine's memory is one of the states that the run comes to. Whoever sends an instruction may give one account twice; the run is made for every way in which those that the handler writes can coincide, so of these
-no premise says that accounts differ. What the older eight, and the return of an account that crossed, take for granted of the other accounts they are given, that a record of this program is the port's, is the
+no premise says that accounts differ. What the older eight, and the landing and the return of an account that crossed, take for granted of the other accounts they are given, that a record of this program is the port's, is the
 structure `Fit`: that the program's own writes bring it about is not proved.
 
 **2. Safety is refinement to a ledger that has nothing but balances.** `SolanaSquaredIdeal`, about `apply`, the ledger's kernel, whose `Action`s are all that a batch can do. `every_run_is_ideal`: any
@@ -53,7 +54,7 @@ function does. There is no model for the search. `Ledger` steps by `apply`. `Vau
 | the kernel before accounts had addresses of their own | an account of one party's key at another's address, in 2 actions |
 | the kernel with `Config.home` | nothing in 5 actions |
 | the Rust vault before `844b0ad46` | eight deposits at once, or one message where the settler does not bring L1 the claim it leaves, and nothing settles any more |
-| both vaults with a gap between entries | the deposits stop nobody, in 6 rounds. A message stops the Lean one, whose `CHECK_SETTLE` takes no claims yet |
+| both vaults with a gap between entries | the deposits stop nobody, in 6 rounds. A message stopped the Lean one, whose `CHECK_SETTLE` took no claims; it does since `5f4fde76e`, and the search has not been run on it again |
 
 A search finds things. That it found nothing says nothing of what is deeper, or of actions it was not given.
 

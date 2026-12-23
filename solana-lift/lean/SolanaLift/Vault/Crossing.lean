@@ -167,7 +167,7 @@ def landedF : Stm := .all [
     .st .b8 shell (sf sLander) (at_ xAmount), .st .b1 shell (sf sPhase) (lit pHome), credit 254 shell (at_ xAmount)],
   .unless (ne (at_ xNeed) 0) <| .all [
     .unless (ne (at_ xTold) 1) <| .all [
-      rent, put xNeed 0,
+      must 256 (le (at_ xLen) (lit maxData)), rent, put xNeed 0,
       .unless (le (least (at_ xLen + lit sData)) (w8 shell aLamports)) <| put xNeed (least (at_ xLen + lit sData) - w8 shell aLamports),
       .unless (eq (at_ xNeed) 0) <| transfer (at_ xLander) shell (at_ xNeed),
       .st .b8 shell aLen (at_ xLen + lit sData),

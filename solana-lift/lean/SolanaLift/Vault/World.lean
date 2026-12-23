@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Vault.Crosses
 import SolanaLift.Vault.Claims
+import SolanaLift.Vault.Lands
 import SolanaLift.Vault.Leaves
 import SolanaLift.Vault.Resolves
 import SolanaLift.Vault.Returned
@@ -110,6 +111,11 @@ structure Fit (Q : Asked) (S : Runtime) (K : List UInt8 → Nat → UInt64) (P :
   crossed : wd g tagAt = some (.ofNat Crossing.opReclaim) →
     ((∀ j, j < 4 → ∀ x, wd g (A 1 + (aOwner + 8 * j)) = some x → ∀ y, wd g (D + l + 8 * j) = some y → x = y) → ∀ i, dw g (A 1) dIndex = some i → IsEntry P g (A 1) i.toNat) ∧
     ∃ i, dw g (A 1) dIndex = some i
+  land : wd g tagAt = some (.ofNat Crossing.opLand) → 6 ≤ c → Whole g D l ∧ (∃ who, (who = id ∨ who = landerToo) ∧ SameOf Ks A who) ∧ Paid P g (A 1) ∧ ∃ (first : Nat) (es : List Exit),
+    ((∀ j, j < 4 → ∀ x, wd g (A 2 + (aOwner + 8 * j)) = some x → ∀ y, wd g (D + l + 8 * j) = some y → x = y) →
+      Derived S (dgOf g (.ofNat (D + l))) [tagB "SSQBATCH", dgB (dgOf g (.ofNat (A 1 + aKey))), leB 8 (wAt g (.ofNat (D + Crossing.cSeq)))] (dgOf g (.ofNat (A 2 + aKey))) →
+      IsBatch K P g (A 2) (dgOf g (.ofNat (A 1 + aKey))) (wAt g (.ofNat (D + Crossing.cSeq))) first es) ∧
+    ∀ i to, to = dgOf g (.ofNat (A 4 + aKey)) ∨ to = dgOf g (.ofNat (A 5 + aKey)) → ¬ Collides K (dgOf g (.ofNat (A 1 + aKey))) (wAt g (.ofNat (D + Crossing.cSeq))) es (sibsOf g D) i (claimExit g D to)
   claim : wd g tagAt = some (.ofNat Life.opClaim) → (∃ who, (who = id ∨ who = payerToo) ∧ Same 4 A who) ∧ Paid P g (A 0) ∧ ∃ (first : Nat) (es : List Exit),
     ((∀ j, j < 4 → ∀ x, wd g (A 1 + (aOwner + 8 * j)) = some x → ∀ y, wd g (D + l + 8 * j) = some y → x = y) →
       Derived S (dgOf g (.ofNat (D + l))) [tagB "SSQBATCH", dgB (dgOf g (.ofNat (A 0 + aKey))), leB 8 (wAt g (.ofNat (D + Crossing.cSeq)))] (dgOf g (.ofNat (A 1 + aKey))) →
@@ -183,6 +189,28 @@ theorem crossing_reclaim_refines (T : Tidy' S) (Y : SystemDoes S) : Refines H Q 
   obtain ⟨i, to, m, acts, held, kept⟩ := crossing_reclaim_acts (H := H) (Q := Q) (N := N) (vault := vault) (now := now) T Y B r (count_five T B r) hV (reached_kept (port_reached since)) hrec there
   exact ⟨⟨_, _, .inr acts, pos, held⟩, kept⟩
 
+/-- A landing asks for eight accounts, after its notes. -/
+theorem land_count (T : Tidy' S) {g0 g g' : GuestMem} {c D l n : Nat} {A L : Nat → Nat} (B : Began g0 g c A L D l) (r : Crossing.land.eval S statements (n + 1) 1 g = .ok g') : 6 ≤ c := by
+  obtain ⟨m, h1, r⟩ := Res.bind_ok r
+  obtain ⟨u, h2, -⟩ := Res.bind_ok r
+  obtain ⟨v, h3, -⟩ := Res.bind_ok h2
+  obtain ⟨x, y, e1, e2, ge⟩ := Test.held (must_ok (n := n) (d := 1) h3).1
+  have K := foot_keeps T.tidy (n + 1) 1 (Crossing.note Crossing.landNotes) (Crossing.landNotes.map fun x => (x.1, 8)) (by decide +kernel) g m B.flat h1
+  have few := B.walked.few
+  rw [show (Test.mk .ge (at_ countAt) 8).a = at_ countAt from rfl, at_val, K.wd B.flat (by decide) (by decide), B.walked.count] at e1
+  cases e1; cases e2
+  have ge : (8 : UInt64) ≤ .ofNat c := by simpa [evalJcc64] using ge
+  rw [UInt64.le_iff_toNat_le, lit_toNat (by omega)] at ge
+  have : (8 : UInt64).toNat = 8 := rfl
+  omega
+
+theorem land_refines (T : Tidy' S) (Y : SystemDoes S) (hK : Hashes S K) : Refines H Q N vault S (Fit Q S K) Crossing.opLand 1 Crossing.land := fun B t r _ _ _ now _ _ since pos hV f => by
+  have c6 := land_count T B r
+  obtain ⟨Wh, ⟨who, hw, q⟩, paid, first, es, hrec, apart⟩ := f.land t c6
+  obtain ⟨i, to, whom, bad | ⟨m, -, -, acts, held, -, kept⟩⟩ := land_acts (H := H) (Q := Q) (N := N) (vault := vault) (now := now) T Y hK B Wh r c6 hw q hV paid (reached_kept (port_reached since)) hrec
+  · exact absurd bad (apart i to whom)
+  · exact ⟨⟨_, _, .inr acts, pos, held⟩, kept⟩
+
 theorem hand_off_refines (T : Tidy' S) (Y : SystemDoes S) (asks : Asks) : Refines H Q N vault S asks Life.opHandOff 0 Life.handOff := fun B _ r _ _ _ _ _ _ _ pos hV _ =>
   have h := hand_off_leaves T Y B r hV
   ⟨⟨_, [], .inl rfl, pos, h.1⟩, h.2⟩
@@ -254,10 +282,10 @@ theorem settle_refines (T : Tidy' S) (Y : SystemDoes S) (hK : Hashes S K) : Refi
   exact ⟨⟨_, _, .inr acts, pos, held⟩, kept⟩
 
 /-- The instructions whose `Refines` is a theorem of this file. One that is added leaves `owed`. -/
-def shown : List Nat := [Life.opDeposit, Settle.opSettle, Life.opClaim, Life.opFreeze, Life.opReclaim, Life.opEscape, Life.opDepositClose, OrderFill.opFill, Life.opHandOff, Settle.opFlows, Settle.opCheckSettle, OrderFill.opExpire, Life.opPost, SealedQueue.opSeal, Crossing.opTake, Crossing.opSeal, SealedQueue.opResolve, Crossing.opReclaim]
+def shown : List Nat := [Life.opDeposit, Settle.opSettle, Life.opClaim, Life.opFreeze, Life.opReclaim, Life.opEscape, Life.opDepositClose, OrderFill.opFill, Life.opHandOff, Settle.opFlows, Settle.opCheckSettle, OrderFill.opExpire, Life.opPost, SealedQueue.opSeal, Crossing.opTake, Crossing.opSeal, SealedQueue.opResolve, Crossing.opReclaim, Crossing.opLand]
 /-- **What is still a premise of `whatever_anybody_sends`**, and all of it. -/
 def owed : List Nat := (onVault.map (·.1)).filter fun op => !shown.contains op
-example : owed = [Crossing.opLand, Crossing.opEscape] := by decide
+example : owed = [Crossing.opEscape] := by decide
 
 /-! ## A life -/
 
@@ -332,7 +360,7 @@ theorem and_so_it_is_solvent {asks : Asks} (all : ∀ op i s, (op, i) ∈ onVaul
   obtain ⟨P, rent, _, _, since, _, held⟩ := whatever_anybody_sends all b hS life
   exact ⟨P, rent, held, (port_solvent since).1, (port_once since).1, (port_once since).2.1⟩
 
-#assert_std_axioms freeze_refines deposit_close_refines deposit_refines fill_refines reclaim_refines claim_refines escape_refines settle_refines hand_off_refines flows_refines check_settle_refines expire_refines post_refines seal_refines crossing_take_refines crossing_seal_refines resolve_refines crossing_reclaim_refines the_table_is_whole any_run_is_the_models whatever_anybody_sends and_so_it_is_solvent
+#assert_std_axioms freeze_refines deposit_close_refines deposit_refines fill_refines reclaim_refines claim_refines escape_refines settle_refines hand_off_refines flows_refines check_settle_refines expire_refines post_refines seal_refines crossing_take_refines crossing_seal_refines resolve_refines crossing_reclaim_refines land_refines the_table_is_whole any_run_is_the_models whatever_anybody_sends and_so_it_is_solvent
 
 end
 end SolanaLift.Vault
