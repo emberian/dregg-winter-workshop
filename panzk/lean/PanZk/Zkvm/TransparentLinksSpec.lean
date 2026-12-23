@@ -1465,7 +1465,7 @@ theorem verify_spec (L : Link) (p : Part) (h : Host) (hp : L.parts = [p]) (hh : 
       (VChecks S L p h (pos L p h cur.apos cur.sblocks) (run S L p h (pos L p h cur.apos cur.sblocks)) epos)
       (fun _ _ => True) := by
   have h0 : Inv S ({ cur, epos } : St bin320) := inv_init cur epos
-  unfold verify
+  unfold verify verifySeparate
   simp only [hp, hh, hsh, targetClaims_one L p hp, rowClaims_eq, List.forIn_cons, List.forIn_nil, List.mapM_cons,
     List.mapM_nil, List.zip_cons_cons, List.zip_nil_left, List.zipIdx_cons, List.zipIdx_nil, bind_assoc, pure_bind,
     Bool.false_eq_true, ite_false, List.length_cons, List.length_nil, List.nil_append, List.cons_append,

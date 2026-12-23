@@ -1448,8 +1448,8 @@ mod tests {
         for (name, link) in proof.arena_link.iter().map(|l| ("arena", l))
             .chain(proof.exec_links.iter().map(|l| ("exec", l))) {
             let inner = link.inner();
-            eprintln!("depth2 {name} sharing {:?}", inner.shared_host_cost());
-            eprintln!("depth2 {name} hosts={} target_batches={} payload={} hiding={}",
+            let (row, batch) = inner.shared.as_ref().map_or((0, 0), |s| (s.row.len(), s.batch.len()));
+            eprintln!("depth2 {name} hosts={} parts={} row_rounds={row} batch_rounds={batch} payload={} hiding={}",
                 inner.hosts.len(), inner.target_batches.len(), inner.byte_len(), link.added_bytes());
         }
         fp_root.zk_proof = SemVmZkProof::from_bytes(&wire).expect("decode the terminal SemVM proof");

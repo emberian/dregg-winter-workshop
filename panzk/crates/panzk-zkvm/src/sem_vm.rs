@@ -7845,13 +7845,13 @@ impl<E: ChallengeField> SemTransparentInner<E> {
         }
         let (ab, rem) = read_opt_blob(rest)?;
         rest = rem;
-        let arena_link = decode_opt(ab, PointerLinkProof::<E>::decode)?;
+        let arena_link = decode_opt(ab, PointerLinkProof::<E>::decode_shared)?;
         let (kb, rem) = read_opt_blob(rest)?;
         rest = rem;
         let keccak = decode_opt(kb, SpongeProof::<E>::decode)?;
         let (hpb, rem) = read_opt_blob(rest)?;
         rest = rem;
-        let hash_link = decode_opt(hpb, PointerLinkProof::<E>::decode)?;
+        let hash_link = decode_opt(hpb, PointerLinkProof::<E>::decode_shared)?;
         let (mb, rem) = read_opt_blob(rest)?;
         rest = rem;
         let intmul = decode_opt(mb, IntMulProof::from_bytes)?;
@@ -7865,7 +7865,7 @@ impl<E: ChallengeField> SemTransparentInner<E> {
         for _ in 0..n {
             let (b, rem) = read_blob(rest)?;
             rest = rem;
-            exec_links.push(PointerLinkProof::<E>::decode(b)?);
+            exec_links.push(PointerLinkProof::<E>::decode_shared(b)?);
         }
         let (ab, rem) = read_opt_blob(rest)?;
         rest = rem;
@@ -8223,18 +8223,18 @@ impl SemVmZkProof {
         };
         let arena_link = match r.flag()? {
             0 => None,
-            1 => Some(HiddenProof::read_with(&mut r, PointerLinkProof::from_bytes)?),
+            1 => Some(HiddenProof::read_with(&mut r, PointerLinkProof::from_bytes_shared)?),
             _ => return None,
         };
         let hash_link = match r.flag()? {
             0 => None,
-            1 => Some(HiddenProof::read_with(&mut r, PointerLinkProof::from_bytes)?),
+            1 => Some(HiddenProof::read_with(&mut r, PointerLinkProof::from_bytes_shared)?),
             _ => return None,
         };
         let n_exec = r.count_within(64, 1)?;
         let mut exec_links = Vec::with_capacity(n_exec);
         for _ in 0..n_exec {
-            exec_links.push(HiddenProof::read_with(&mut r, PointerLinkProof::from_bytes)?);
+            exec_links.push(HiddenProof::read_with(&mut r, PointerLinkProof::from_bytes_shared)?);
         }
         let adjacent = match r.flag()? {
             0 => None,

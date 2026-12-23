@@ -17,12 +17,18 @@ one-hot pointer selects:
   ending at `access~(r) · M~(r)` with `M~(r)` computed from the parts' sent
   values (a part's columns combined by the powers of `γ`), the part selectors
   and the address polynomial;
-* the hosts' shares add up to `access~(r)` and `rv`;
-* per host, the row sum-check of degree `max(d + 2, 3)` against
+* without shared rounds: the hosts' shares add up to `access~(r)` and `rv`;
+  per host, the row sum-check of degree `max(d + 2, 3)` against
   `access_k + λ₂ rv_k + λ live_k Σ_i α_i π(r_i)`, ending at the row summand of
-  the sent row values times `eq(τ_k, (π, ρ))`;
-* one claim batch per target part, host segment and pointer segment (or, with
-  shared batches, one ragged sum-check for all host and pointer segments).
+  the sent row values times `eq(τ_k, (π, ρ))`; and one claim batch per target
+  part, host segment and pointer segment;
+* with shared rounds (`Link.shared`, as SemVM runs every link): one row
+  sum-check for all hosts against `access~(r) + λ₂ rv + λ Σ_k live_k Σ_i α_ki π(r_i)`,
+  over as many variables as the host with most rows has, ending at the sum of
+  the hosts' row summands, each times `eq(τ_k, point_<n_k) Π_{j ≥ n_k} (1 + point_j)`
+  (a host's row point is the first `n_k` coordinates of the one point, and no
+  share is sent); and one ragged sum-check for the claims of every segment:
+  the parts, the host segments and the pointer segments.
 
 **What it exports.** Its table claims and nothing else, in the order the
 native verifier returns them: one per target part, then per host the host
@@ -477,15 +483,15 @@ def rowClaims (L : Link) (c : Coins) (h : Host) (r point vals : List V) : VM F (
         return out }
   return (host, ptr)
 
-/-- `pointer_link::shared::verify`: one ragged degree-2 sum-check for every
-host and pointer segment's claims. Each segment has its own batching challenge
-(drawn first, two per host) and its own mixing challenge, drawn at the round
-where as many variables remain as the segment has free; its target enters the
-running claim there. The rounds end at `Σ value · mix · W~(x_suffix)`. -/
-def sharedVerify (L : Link) (groups : List (SegClaims F × SegClaims F)) : VM F (List (List V × V)) := do
-  let n := groups.foldl (fun acc g => max acc (max g.1.freeVars g.2.freeVars)) 0
-  let coins ← challenges (2 * groups.length)
-  let segs : List (SegClaims F) := groups.flatMap fun g => [g.1, g.2]
+/-- `pointer_link::shared::verify`: one ragged degree-2 sum-check for the claims
+of every segment: the parts, then each host's host segment and pointer segment.
+Each segment has its own batching challenge (drawn first) and its own mixing
+challenge, drawn at the round where as many variables remain as the segment has
+free; its target enters the running claim there. The rounds end at
+`Σ value · mix · W~(x_suffix)`. -/
+def sharedVerify (L : Link) (segs : List (SegClaims F)) : VM F (List (List V × V)) := do
+  let n := segs.foldl (fun acc g => max acc g.freeVars) 0
+  let coins ← challenges segs.length
   let mut mixes : List (Nat × V) := []
   let mut claim ← const 0
   let mut point := []
@@ -500,23 +506,36 @@ def sharedVerify (L : Link) (groups : List (SegClaims F × SegClaims F)) : VM F 
       let r ← challenge
       point := point ++ [r]
       claim ← reduceRound 2 claim msg r
+  let fin ← recv segs.length
   let mut claims := []
-  for k in List.range groups.length do
-    let fin ← recv 2
-    for (j, value) in [(2 * k, fin.getD 0 0), (2 * k + 1, fin.getD 1 0)] do
-      let some g := segs[j]? | pure ()
-      let x := point.drop (n - g.freeVars)
-      let weight ← mul ((mixes.lookup j).getD 0) (← g.weightEval (coins.getD j 0) x)
-      claim ← add claim (← mul value weight)
-      claims := claims ++ [(← lift L.bitVars g.seg (g.point x), value)]
+  for (g, j) in segs.zipIdx do
+    let value := fin.getD j 0
+    let x := point.drop (n - g.freeVars)
+    let weight ← mul ((mixes.lookup j).getD 0) (← g.weightEval (coins.getD j 0) x)
+    claim ← add claim (← mul value weight)
+    claims := claims ++ [(← lift L.bitVars g.seg (g.point x), value)]
   assertZero claim
   return claims
 
+/-- A host's `live Σ_i α_i π(r_i)` (`PointerLinkCo::row_mirror_target` without
+`λ`): `live` the sum of the first `P` entries of the `eq` table of its row
+point's port variables. `pis` is `chunkPis`. -/
+def rowMirrorTarget (h : Host) (tau alpha pis : List V) : VM F V := do
+  let live ← sum ((← eqTable (tau.take h.portVars)).take h.ports.length)
+  mul live (← dot alpha pis)
+
+/-- `PointerLinkCo::shared_row_scale`: what multiplies a host's row summand at
+the end of the one row sum-check, `eq(τ_k, point_<n) Π_{j ≥ n} (1 + point_j)`
+with `n` the host's row variables: the host's `eq` stands on the zero suffix of
+the variables it does not have. -/
+def sharedRowScale (tau point : List V) : VM F (List V) := do
+  return (← eqFactors tau (point.take tau.length)) ++ (← (point.drop tau.length).mapM fun x => lin 1 [(x, 1)])
+
 /-! ## The verifier -/
 
-/-- `PointerLinkCo::verify_in` in the transparent mode for the shape `L`,
-after the run's counter word. It ends by exporting the table claims. -/
-def verify (L : Link) : VM F Unit := do
+/-- `PointerLinkCo::verify_in` without shared rounds: a claim batch a part, the
+hosts' shares, and per host its own row sum-check and its two claim batches. -/
+def verifySeparate (L : Link) : VM F Unit := do
   let c ← bind L
   let d := L.widths.length
   let rv ← recv1
@@ -535,7 +554,6 @@ def verify (L : Link) : VM F Unit := do
   let lambda ← challenge
   let lambda2 ← challenge
   let pis ← chunkPis L r
-  let mut pending := []
   for ((h, share), k) in (L.hosts.zip shares).zipIdx do
     let (tau, mu, alpha) := (c.tau.getD k [], c.mu.getD k 0, c.alpha.getD k [])
     let target ← rowTarget h tau alpha pis lambda lambda2 (share.getD 0 0) (share.getD 1 0)
@@ -544,15 +562,47 @@ def verify (L : Link) : VM F Unit := do
     let summand ← rowSummand L mu alpha lambda lambda2 vals
     assertZero (← add reduced (← prod (summand :: (← eqFactors tau point))))
     let (host, ptr) ← rowClaims L c h r point vals
-    if L.shared then
-      pending := pending ++ [(host, ptr)]
-    else
-      claims := claims ++ [← verifyBatch L.bitVars host]
-      claims := claims ++ [← verifyBatch L.bitVars ptr]
-  if L.shared then
-    claims := claims ++ (← sharedVerify L pending)
+    claims := claims ++ [← verifyBatch L.bitVars host]
+    claims := claims ++ [← verifyBatch L.bitVars ptr]
   for (pt, value) in claims do
     «export» (pt ++ [value])
+
+/-- `PointerLinkCo::verify_in` with shared rounds: `λ, λ₂` after `access`; one
+row sum-check for all hosts; per host its row values and its term of the final
+check; the check; one claim batch for every segment. -/
+def verifyShared (L : Link) : VM F Unit := do
+  let c ← bind L
+  let d := L.widths.length
+  let rv ← recv1
+  let (r, reduced) ← verifyRounds rv L.entryVars 2
+  let tVals ← recv L.parts.length
+  let access ← recv1
+  let mR ← entryEval L c tVals r
+  assertZero (← add reduced (← mul access mR))
+  -- `PointerLinkCo::draw_row_coins`: after `access` and `rv`; the hosts send no shares.
+  let lambda ← challenge
+  let lambda2 ← challenge
+  let pis ← chunkPis L r
+  let mirrors ← L.hosts.zipIdx.mapM fun (h, k) => rowMirrorTarget h (c.tau.getD k []) (c.alpha.getD k []) pis
+  let target ← lin 0 [(access, 1), (← mul rv lambda2, 1), (← mul lambda (← sum mirrors), 1)]
+  let rowVars := L.hosts.foldl (fun acc h => max acc h.rowVars) 0
+  let (point, reduced) ← verifyRounds target rowVars L.rowDegree
+  let mut terms := [reduced]
+  let mut segs := targetClaims L c r tVals
+  for (h, k) in L.hosts.zipIdx do
+    let (tau, mu, alpha) := (c.tau.getD k [], c.mu.getD k 0, c.alpha.getD k [])
+    let vals ← recv (2 + 2 * d)
+    let summand ← rowSummand L mu alpha lambda lambda2 vals
+    terms := terms ++ [← prod (summand :: (← sharedRowScale tau point))]
+    let (host, ptr) ← rowClaims L c h r (point.take h.rowVars) vals
+    segs := segs ++ [host, ptr]
+  assertZero (← sum terms)
+  for (pt, value) in ← sharedVerify L segs do
+    «export» (pt ++ [value])
+
+/-- `PointerLinkCo::verify_in` in the transparent mode for the shape `L`,
+after the run's counter word. It ends by exporting the table claims. -/
+def verify (L : Link) : VM F Unit := if L.shared then verifyShared L else verifySeparate L
 
 /-- The `pointer_link` family of `TransparentEmit.families`. -/
 def family (ps : List Nat) : Option (VM F Unit) := (parse ps).map verify

@@ -2,8 +2,8 @@
 # `Dsig.Spine.SharedLinkBatch` — joint soundness of the shared pointer-link batch
 
 `crates/dsig-slab/src/pointer_link/shared.rs` (taken when `PointerLink::shared_batches` is set)
-reduces the claim batches of every host of a pointer link, the `SegClaims` pairs `pending` that
-`row_claims` builds, with one degree-2 sum-check instead of one sum-check per batch. A segment
+reduces the claim batches of every segment of a pointer link (the parts' `target_claims`, then the
+pairs `row_claims` builds) with one degree-2 sum-check instead of one sum-check per batch. A segment
 `s` has `vars_s` free variables (`SegClaims::free_vars`), a table `m_s` over them (the
 segment's fold) and claims `⟨L_si, m_s⟩ = v_si`. Over `n ≥ max_s vars_s` variables:
 
@@ -41,8 +41,8 @@ variables its sum would be multiplied by `2^(n - vars_s) = 0`.
 
 Correspondence with `shared.rs`:
 
-* `schedule`: `verify` draws `t.challenge_exts(2 * groups.len())`, one per segment with the
-  groups flattened as host, pointer, host, pointer, …, then runs `for i in 0..=n`, drawing the
+* `schedule`: `verify` draws `t.challenge_fields(segs.len())`, one per segment (the parts, then
+  host, pointer, host, pointer, …), then runs `for i in 0..=n`, drawing the
   mixes of the segments with `n - free_vars = i` in that order and then the round challenge.
 * `claimStep`: a mix is `claim = claim + h.target(c[0]) * mix[0]`; a round is
   `a.reduce_round(claim, &recv, 2, r)`.

@@ -363,45 +363,25 @@ fn what_a_proof_is_made_of() {
         let links = [("arena", inner.arena_link.as_ref()), ("hash", inner.hash_link.as_ref())].into_iter().chain(inner.exec_links.iter().map(|l| ("exec", Some(l))));
         for (kind, l) in links.filter_map(|(k, l)| l.map(|l| (k, l))) {
             let sum = |r: &[Vec<BinExt192>]| r.iter().map(Vec::len).sum::<usize>();
-            let batches = |b: &mut dyn Iterator<Item = &dsig_slab::pointer_link::ClaimBatchProof<BinExt192>>| b.map(|b| (b.rounds.len(), sum(&b.rounds) + 1)).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
-            let target = batches(&mut l.target_batches.iter());
+            let shared = l.shared.as_ref().expect("a SemVM link shares its rounds");
+            let segments = l.target_batches.len() + 2 * l.hosts.len();
             println!(
-                "  LINK {kind}: index {} rounds {} values; t_vals {} in {} parts; target batches {} rounds {} values; {} hosts",
+                "  LINK {kind}: index {} rounds {} values; t_vals {} in {} parts; {} hosts",
                 l.index_rounds.len(),
                 sum(&l.index_rounds),
                 l.t_vals.len(),
                 l.target_batches.len(),
-                target.0,
-                target.1,
                 l.hosts.len()
             );
             let of = |f: &dyn Fn(&dsig_slab::pointer_link::HostLinkProof<BinExt192>) -> usize| l.hosts.iter().map(f).sum::<usize>();
-            let (host, ptr) = (batches(&mut l.hosts.iter().map(|h| &h.host_batch)), batches(&mut l.hosts.iter().map(|h| &h.ptr_batch)));
             println!(
-                "    hosts: row {} rounds {} values; chunk {} mirror {}; host batches {} rounds {} values; pointer batches {} rounds {} values",
-                of(&|h| h.row_rounds.len()),
-                of(&|h| sum(&h.row_rounds)),
+                "    one row check {} rounds {} values; hosts' chunk {} mirror {}; one batch of {segments} segments {} rounds {} values",
+                shared.row.len(),
+                sum(&shared.row),
                 of(&|h| h.chunk.len()),
                 of(&|h| h.mirror.len()),
-                host.0,
-                host.1,
-                ptr.0,
-                ptr.1
-            );
-        }
-        // What sharing rounds would leave of each lookup's hosts, by its own model.
-        for l in [inner.arena_link.as_ref(), inner.hash_link.as_ref()].into_iter().flatten().chain(&inner.exec_links) {
-            let c = l.shared_host_cost();
-            let parts = l.target_batches.iter().map(|b| b.rounds.len());
-            println!(
-                "  SHARED link of {} hosts: rows {} B to {} B, host and pointer batches {} B to {} B; target batches {} rounds, {} the longest",
-                c.hosts,
-                c.row_bytes_before,
-                c.row_bytes_shared,
-                c.batch_bytes_before,
-                c.batch_bytes_shared,
-                parts.clone().sum::<usize>(),
-                parts.max().unwrap_or(0)
+                shared.batch.len(),
+                sum(&shared.batch) + segments
             );
         }
         let tiles = p.proof.trace_shape.tiles.as_ref().unwrap();

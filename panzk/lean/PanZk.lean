@@ -146,6 +146,7 @@ import PanZk.Zkvm.SemVmDagTally
 import PanZk.Zkvm.SemVmBookDigest
 import PanZk.Zkvm.PortChecks
 import PanZk.Zkvm.SemVmHiddenPointerTables
+import PanZk.Zkvm.SemVmHiddenPointerRows
 import PanZk.Zkvm.SemVmHiddenHvzk
 import PanZk.Zkvm.SemVmHiddenLinks
 import PanZk.Zkvm.SemVmHiddenAligned

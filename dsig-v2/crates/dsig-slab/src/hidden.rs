@@ -745,25 +745,33 @@ impl<E: ChallengeField> ApprovedHidingPayload for crate::pointer_link::PointerLi
             return None;
         }
         let row_deg = d.checked_add(2)?.max(3);
+        let rows = |rounds: &[Vec<E>]| rounds.iter().all(|r| r.len() == row_deg).then(|| rounds.len().checked_mul(row_deg)).flatten();
         let mut total = 2usize
             .checked_add(self.index_rounds.len().checked_mul(2)?)?
             .checked_add(self.t_vals.len())?;
         for b in &self.target_batches {
             total = total.checked_add(claim_batch_field_count(b)?)?;
         }
+        // A link with shared rounds sends no shares and its rounds once, for all hosts and segments.
+        let shares = match &self.shared {
+            None => 2,
+            Some(shared) => {
+                if !shared.batch.iter().all(|r| r.len() == 2) {
+                    return None;
+                }
+                total = total.checked_add(rows(&shared.row)?)?.checked_add(shared.batch.len().checked_mul(2)?)?;
+                0
+            }
+        };
         for h in &self.hosts {
-            if h.chunk.len() != d
-                || h.mirror.len() != d
-                || !h.row_rounds.iter().all(|r| r.len() == row_deg)
-            {
+            if h.chunk.len() != d || h.mirror.len() != d {
                 return None;
             }
-            let row_r = h.row_rounds.len().checked_mul(row_deg)?;
             let hb = claim_batch_field_count(&h.host_batch)?;
             let pb = claim_batch_field_count(&h.ptr_batch)?;
             total = total
-                .checked_add(4)?
-                .checked_add(row_r)?
+                .checked_add(shares + 2)?
+                .checked_add(rows(&h.row_rounds)?)?
                 .checked_add(d.checked_mul(2)?)?
                 .checked_add(hb)?
                 .checked_add(pb)?;

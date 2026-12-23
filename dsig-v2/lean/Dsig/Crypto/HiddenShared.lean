@@ -5,16 +5,17 @@ import Dsig.Tactics.StdAxioms
 /-!
 # `Dsig.Crypto.HiddenShared` — the shared batch of a pointer link as a verifier program, and its bound
 
-`pointer_link/shared.rs` `verify` reduces the claim batches of every host of a pointer link (a host
-segment and a pointer segment per host, `SegClaims` pairs) with one degree-2 sum-check. Over
-`n = max_s free_s` variables it draws one coefficient `β_s` per segment, then for `i = 0 … n`
-draws the mix `μ_s` of every segment with `n - free_s = i` (in group order, host before pointer)
-and adds `μ_s · Σ_j β_s^j v_sj` to the claim, and for `i < n` runs one round (two values, a
-challenge, `reduce_round`). It then receives the two values of each group, adds
-`v_s · μ_s · W_s(β_s, x_s)` to the claim, returns each `(x_s, v_s)` (`x_s` the last `free_s`
-round challenges) as a claim on its segment, and checks that the claim is zero.
+`pointer_link/shared.rs` `verify` reduces the claim batches of every segment of a pointer link (the
+target's parts, then a host segment and a pointer segment per host: `SegClaims`) with one degree-2
+sum-check. Over `n = max_s free_s` variables it draws one coefficient `β_s` per segment, then for
+`i = 0 … n` draws the mix `μ_s` of every segment with `n - free_s = i` (in segment order) and adds
+`μ_s · Σ_j β_s^j v_sj` to the claim, and for `i < n` runs one round (two values, a challenge,
+`reduce_round`). It then receives the value of each segment, adds `v_s · μ_s · W_s(β_s, x_s)` to the
+claim, returns each `(x_s, v_s)` (`x_s` the last `free_s` round challenges) as a claim on its
+segment, and checks that the claim is zero.
 
-* `SSeg`, `flat`, `mixes`, `sloop`, `finals`, `sharedProg`: that verifier as a `VProg`, in its order.
+* `SSeg`, `mixes`, `sloop`, `finals`, `sharedProg`: that verifier as a `VProg`, in its order;
+  `flat`: the hosts' pairs as segments, host before pointer.
 * `truth`: the value the claim has when every value is true, `Σ_s μ_s Σ_y W_s(x, y) F_s(x, y)` with the
   entered variables bound; `roundTerms`: one round's summand as terms of one variable.
 * `Bound.shared`: **if some claim of some segment is false** of that segment's table, the shared
@@ -50,7 +51,7 @@ def flat : List (SSeg R P × SSeg R P) → List (SSeg R P)
   | g :: gs => g.1 :: g.2 :: flat gs
 
 /-- `dimensions`: the largest free variable count. -/
-def sdim (gs : List (SSeg R P × SSeg R P)) : Nat := ((flat gs).map (·.f)).foldr max 0
+def sdim (segs : List (SSeg R P)) : Nat := (segs.map (·.f)).foldr max 0
 
 /-- Set entry `s` of a table of mixes. -/
 def updF (μ : Nat → R) (s : Nat) (m : R) : Nat → R := fun t => if t = s then m else μ t
@@ -74,23 +75,20 @@ def sloop (node : Nat → R) (n : Nat) (βs : List R) (segs : List (SSeg R P))
   | j + 1, nw, c, μ, x => mixes n (n - (j + 1)) βs (fun c' μ' =>
       rounds node 2 1 nw c' [] fun nw' r c'' => sloop node n βs segs fin j nw' c'' μ' (x ++ r)) segs 0 c μ
 
-/-- The closing loop: per group the two values, the claim's two terms, the two returned claims;
-then `a.zero(claim)`. -/
+/-- The closing loop: per segment its value, the claim's term, the returned claim; then
+`a.zero(claim)`. -/
 def finals (n : Nat) (βs : List R) (μ : Nat → R) (x : List R) :
-    List (SSeg R P × SSeg R P) → Nat → Nat → Lin R → VProg R P
+    List (SSeg R P) → Nat → Nat → Lin R → VProg R P
   | [], _, _, c => .check c .done
   | g :: gs, s, nw, c =>
-    .recv (.recv (.claim (g.1.pt (x.drop (n - g.1.f))) (Lin.at' nw)
-      (.claim (g.2.pt (x.drop (n - g.2.f))) (Lin.at' (nw + 1))
-        (finals n βs μ x gs (s + 2) (nw + 2)
-          ((c.plus ((Lin.at' nw).smul (mul (μ s) (mle (bWeight (βs.getD s zero) g.1.cl) (x.drop (n - g.1.f)))))).plus
-            ((Lin.at' (nw + 1)).smul
-              (mul (μ (s + 1)) (mle (bWeight (βs.getD (s + 1) zero) g.2.cl) (x.drop (n - g.2.f))))))))))
+    .recv (.claim (g.pt (x.drop (n - g.f))) (Lin.at' nw)
+      (finals n βs μ x gs (s + 1) (nw + 1)
+        (c.plus ((Lin.at' nw).smul (mul (μ s) (mle (bWeight (βs.getD s zero) g.cl) (x.drop (n - g.f))))))))
 
 /-- **`shared::verify`** on `nw` wires: a coefficient per segment, the loop, the closing loop. -/
-def sharedProg (node : Nat → R) (gs : List (SSeg R P × SSeg R P)) (nw : Nat) : VProg R P :=
-  coins (flat gs).length fun βs =>
-    sloop node (sdim gs) βs (flat gs) (fun nw' μ x c => finals (sdim gs) βs μ x gs 0 nw' c) (sdim gs) nw
+def sharedProg (node : Nat → R) (segs : List (SSeg R P)) (nw : Nat) : VProg R P :=
+  coins segs.length fun βs =>
+    sloop node (sdim segs) βs segs (fun nw' μ x c => finals (sdim segs) βs μ x segs 0 nw' c) (sdim segs) nw
       (Lin.const zero) (fun _ => zero) []
 
 /-- The mixes of step `i`. -/
@@ -102,7 +100,7 @@ def loopN (n : Nat) (segs : List (SSeg R P)) : Nat → Nat
   | j + 1 => mixCount n (n - (j + 1)) segs + (1 + loopN n segs j)
 
 /-- The coins of the shared batch. -/
-def sharedN (gs : List (SSeg R P × SSeg R P)) : Nat := (flat gs).length + loopN (sdim gs) (flat gs) (sdim gs)
+def sharedN (segs : List (SSeg R P)) : Nat := segs.length + loopN (sdim segs) segs (sdim segs)
 
 end Prog
 
@@ -530,14 +528,12 @@ theorem Bound.sloop (h2 : Char2 R) (hS : S.Nodup) (node : Nat → R) (h0 : node 
       obtain ⟨r, _, rfl⟩ := mem_tuples_one hρ
       rwa [roundTerms_mle n βs F μ' x r segs 0 hnm] at hne
 
-/-- The closing sum `Σ_s μ_s W_s~(x_s) F_s~(x_s)` over the groups from flat index `s`. -/
+/-- The closing sum `Σ_s μ_s W_s~(x_s) F_s~(x_s)` over the segments from index `s`. -/
 def finSum (n : Nat) (βs : List R) (F : Nat → Nat → R) (μ : Nat → R) (x : List R) :
-    List (SSeg R P × SSeg R P) → Nat → R
+    List (SSeg R P) → Nat → R
   | [], _ => zero
-  | g :: gs, s => add (add (CommRingOps.mul (μ s) (CommRingOps.mul (mle (bWeight (βs.getD s zero) g.1.cl) (x.drop (n - g.1.f)))
-        (mle (F s) (x.drop (n - g.1.f)))))
-      (CommRingOps.mul (μ (s + 1)) (CommRingOps.mul (mle (bWeight (βs.getD (s + 1) zero) g.2.cl) (x.drop (n - g.2.f)))
-        (mle (F (s + 1)) (x.drop (n - g.2.f)))))) (finSum n βs F μ x gs (s + 2))
+  | g :: gs, s => add (CommRingOps.mul (μ s) (CommRingOps.mul (mle (bWeight (βs.getD s zero) g.cl) (x.drop (n - g.f)))
+        (mle (F s) (x.drop (n - g.f))))) (finSum n βs F μ x gs (s + 1))
 
 omit [DecidableEq R] in
 theorem ps_full' (W F : Nat → R) {f : Nat} {y : List R} (h : y.length = f) :
@@ -545,70 +541,59 @@ theorem ps_full' (W F : Nat → R) {f : Nat} {y : List R} (h : y.length = f) :
 
 omit [DecidableEq R] in
 /-- At the end of the rounds the truth is the closing sum. -/
-theorem truth_flat (n : Nat) (βs : List R) (F : Nat → Nat → R) (μ : Nat → R) (x : List R) (hx : x.length = n) :
-    ∀ (gs : List (SSeg R P × SSeg R P)) (s : Nat), (∀ g ∈ flat gs, g.f ≤ n) →
-      truth n βs F μ x (flat gs) s = finSum n βs F μ x gs s
+theorem truth_fin (n : Nat) (βs : List R) (F : Nat → Nat → R) (μ : Nat → R) (x : List R) (hx : x.length = n) :
+    ∀ (gs : List (SSeg R P)) (s : Nat), (∀ g ∈ gs, g.f ≤ n) →
+      truth n βs F μ x gs s = finSum n βs F μ x gs s
   | [], _, _ => rfl
   | g :: gs, s, hf => by
-    have h1 := hf g.1 List.mem_cons_self
-    have h2 := hf g.2 (List.mem_cons_of_mem _ List.mem_cons_self)
-    show add _ (add _ (truth n βs F μ x (flat gs) (s + 1 + 1))) = add (add _ _) _
-    rw [truth_flat n βs F μ x hx gs (s + 1 + 1) (fun g' hg' => hf g' (List.mem_cons_of_mem _
-      (List.mem_cons_of_mem _ hg'))), ps_full' _ _ (by simp; omega), ps_full' _ _ (by simp; omega), add_assoc]
+    have h1 := hf g List.mem_cons_self
+    show add _ (truth n βs F μ x gs (s + 1)) = add _ _
+    rw [truth_fin n βs F μ x hx gs (s + 1) (fun g' hg' => hf g' (List.mem_cons_of_mem _ hg')),
+      ps_full' _ _ (by simp; omega)]
 
 /-- **The closing loop** is refused when the claim and the closing sum differ: it then fails unless
 some returned claim is false. -/
 theorem Bound.finals (h2 : Char2 R) (n : Nat) (βs : List R) (F : Nat → Nat → R) (μ : Nat → R) (x : List R)
-    (G : List (SSeg R P × SSeg R P))
-    (hQ : ∀ s g, (flat G)[s]? = some g → ∀ e, Q (g.pt (x.drop (n - g.f))) e = true →
+    (G : List (SSeg R P))
+    (hQ : ∀ s g, G[s]? = some g → ∀ e, Q (g.pt (x.drop (n - g.f))) e = true →
       mle (F s) (x.drop (n - g.f)) = e) :
-    ∀ (gs : List (SSeg R P × SSeg R P)) (s : Nat) (env : List R) (c : Lin R) (a : R) (i : Nat) (dr : List R),
-      (flat G).drop s = flat gs → Val env c a → add a (finSum n βs F μ x gs s) ≠ zero →
+    ∀ (gs : List (SSeg R P)) (s : Nat) (env : List R) (c : Lin R) (a : R) (i : Nat) (dr : List R),
+      G.drop s = gs → Val env c a → add a (finSum n βs F μ x gs s) ≠ zero →
       Bound Q msg S (HiddenRun.finals n βs μ x gs s env.length c) i dr env 0 0
   | [], s, env, c, a, i, dr, _, hc, hne => Bound.check fun h0 => by
       rw [hc.here] at h0; exact absurd (by rw [h0]; exact add_zero _) hne
   | g :: gs, s, env, c, a, i, dr, hd, hc, hne => by
-    have hd1 : (flat G).drop s = g.1 :: g.2 :: flat gs := hd
-    have hg1 := getElem?_of_drop hd1
-    have hd2 := drop_succ_of_drop hd1
-    have hg2 := getElem?_of_drop hd2
-    have hd3 := drop_succ_of_drop hd2
-    refine Bound.recvs (s := 2) ?_
-    have hext : env ++ (List.range 2).map (fun j => msg (i + j) dr) = env ++ [msg (i + 0) dr, msg (i + 1) dr] := rfl
+    have hg1 := getElem?_of_drop hd
+    have hd2 := drop_succ_of_drop hd
+    refine Bound.recvs (s := 1) ?_
+    have hext : env ++ (List.range 1).map (fun j => msg (i + j) dr) = env ++ [msg (i + 0) dr] := rfl
     rw [hext]
     generalize msg (i + 0) dr = vh
-    generalize msg (i + 1) dr = vp
-    have hah : Val (env ++ [vh, vp]) (Lin.at' env.length) vh := by
-      have := Val.at (env := env ++ [vh, vp]) (i := env.length) (by simp)
+    have hah : Val (env ++ [vh]) (Lin.at' env.length) vh := by
+      have := Val.at (env := env ++ [vh]) (i := env.length) (by simp)
       simpa [List.getD_eq_getElem?_getD] using this
-    have hap : Val (env ++ [vh, vp]) (Lin.at' (env.length + 1)) vp := by
-      have := Val.at (env := env ++ [vh, vp]) (i := env.length + 1) (by simp)
-      simpa [List.getD_eq_getElem?_getD] using this
-    refine Bound.claim fun hq1 => Bound.claim fun hq2 => ?_
+    refine Bound.claim fun hq1 => ?_
     rw [hah.here] at hq1
-    rw [hap.here] at hq2
-    have e1 := hQ s g.1 hg1 vh hq1
-    have e2 := hQ (s + 1) g.2 hg2 vp hq2
-    subst e1 e2
-    have hlen : (env ++ [mle (F s) (x.drop (n - g.1.f)), mle (F (s + 1)) (x.drop (n - g.2.f))]).length = env.length + 2 := by simp
-    have := Bound.finals h2 n βs F μ x G hQ gs (s + 2) _
-      ((c.plus ((Lin.at' env.length).smul (CommRingOps.mul (μ s) (mle (bWeight (βs.getD s zero) g.1.cl) (x.drop (n - g.1.f)))))).plus ((Lin.at' (env.length + 1)).smul (CommRingOps.mul (μ (s + 1)) (mle (bWeight (βs.getD (s + 1) zero) g.2.cl) (x.drop (n - g.2.f))))))
-      (add (add a (CommRingOps.mul (CommRingOps.mul (μ s) (mle (bWeight (βs.getD s zero) g.1.cl) (x.drop (n - g.1.f)))) (mle (F s) (x.drop (n - g.1.f)))))
-        (CommRingOps.mul (CommRingOps.mul (μ (s + 1)) (mle (bWeight (βs.getD (s + 1) zero) g.2.cl) (x.drop (n - g.2.f)))) (mle (F (s + 1)) (x.drop (n - g.2.f))))) (i + 2) dr hd3
-      (((hc.ext _).plus (hah.smul (CommRingOps.mul (μ s) (mle (bWeight (βs.getD s zero) g.1.cl) (x.drop (n - g.1.f)))))).plus (hap.smul (CommRingOps.mul (μ (s + 1)) (mle (bWeight (βs.getD (s + 1) zero) g.2.cl) (x.drop (n - g.2.f)))))) (by
+    have e1 := hQ s g hg1 vh hq1
+    subst e1
+    have hlen : (env ++ [mle (F s) (x.drop (n - g.f))]).length = env.length + 1 := by simp
+    have := Bound.finals h2 n βs F μ x G hQ gs (s + 1) _
+      (c.plus ((Lin.at' env.length).smul (CommRingOps.mul (μ s) (mle (bWeight (βs.getD s zero) g.cl) (x.drop (n - g.f))))))
+      (add a (CommRingOps.mul (CommRingOps.mul (μ s) (mle (bWeight (βs.getD s zero) g.cl) (x.drop (n - g.f)))) (mle (F s) (x.drop (n - g.f)))))
+      (i + 1) dr hd2
+      ((hc.ext _).plus (hah.smul (CommRingOps.mul (μ s) (mle (bWeight (βs.getD s zero) g.cl) (x.drop (n - g.f)))))) (by
         intro h0
         apply hne
         rw [← h0]
-        show add a (add (add _ _) (finSum n βs F μ x gs (s + 2))) = _
+        show add a (add _ (finSum n βs F μ x gs (s + 1))) = _
         field_alg)
     rwa [hlen] at this
 
 omit [LawfulField R] [DecidableEq R] in
-theorem le_sdim (G : List (SSeg R P × SSeg R P)) : ∀ g ∈ flat G, g.f ≤ sdim G := by
+theorem le_sdim (G : List (SSeg R P)) : ∀ g ∈ G, g.f ≤ sdim G := by
   intro g hg
   unfold sdim
-  generalize flat G = l at hg
-  induction l with
+  induction G with
   | nil => simp at hg
   | cons a l ih =>
     rcases List.mem_cons.mp hg with rfl | hg
@@ -631,15 +616,15 @@ not their true values on its table `F s₀`, the shared batch is accepted on at 
 `(K - 1 + C + n) / |S|` of its coins: `K - 1` values of `β_{s₀}`, the `C` coins of the loop
 (one value per mix, two per round over `n` rounds). -/
 theorem Bound.shared (h2 : Char2 R) (hS : S.Nodup) (node : Nat → R) (h0 : node 0 = zero) (h1 : node 1 = one)
-    (hnd : NodesDistinct node 3) (G : List (SSeg R P × SSeg R P)) (F : Nat → Nat → R)
-    (hQ : ∀ s g, (flat G)[s]? = some g → ∀ x : List R, x.length = g.f → ∀ e, Q (g.pt x) e = true → mle (F s) x = e)
-    {env : List R} {vals : Nat → List R} (hv : ∀ s g, (flat G)[s]? = some g → ClaimVals env g.cl (vals s))
-    (s₀ : Nat) (g₀ : SSeg R P) (hg₀ : (flat G)[s₀]? = some g₀)
+    (hnd : NodesDistinct node 3) (G : List (SSeg R P)) (F : Nat → Nat → R)
+    (hQ : ∀ s g, G[s]? = some g → ∀ x : List R, x.length = g.f → ∀ e, Q (g.pt x) e = true → mle (F s) x = e)
+    {env : List R} {vals : Nat → List R} (hv : ∀ s g, G[s]? = some g → ClaimVals env g.cl (vals s))
+    (s₀ : Nat) (g₀ : SSeg R P) (hg₀ : G[s₀]? = some g₀)
     (hfalse : vals s₀ ≠ g₀.cl.map fun c => sumTo (fun x => CommRingOps.mul (c.w x) (F s₀ x)) (2 ^ g₀.f)) (i : Nat) (dr : List R) :
     Bound Q msg S (sharedProg node G env.length) i dr env (sharedN G)
-      ((g₀.cl.length - 1) + (loopN (sdim G) (flat G) (sdim G) + sdim G)) := by
+      ((g₀.cl.length - 1) + (loopN (sdim G) G (sdim G) + sdim G)) := by
   let n := sdim G
-  let E := (flat G).length
+  let E := G.length
   have hs₀ : s₀ < E := lt_of_getElem? hg₀
   have hlen : (vals s₀).length = g₀.cl.length := (hv s₀ g₀ hg₀).length_eq
   let tru := g₀.cl.map fun c => sumTo (fun x => CommRingOps.mul (c.w x) (F s₀ x)) (2 ^ g₀.f)
@@ -659,11 +644,11 @@ theorem Bound.shared (h2 : Char2 R) (hS : S.Nodup) (node : Nat → R) (h0 : node
     have hT : A ((βs.drop s₀).take 1) = true := decide_eq_true he.symm
     rw [hT] at hβ
     exact absurd hβ (by decide)
-  refine Bound.sloop h2 hS node h0 h1 hnd n βs F (flat G) (le_sdim G) vals s₀ g₀ hg₀ hbad
+  refine Bound.sloop h2 hS node h0 h1 hnd n βs F G (le_sdim G) vals s₀ g₀ hg₀ hbad
     (fun env' c cv μ x i' dr' hc hx hne => Bound.finals h2 n βs F μ x G
       (fun s g hs e he => hQ s g hs _ (by simp; have := le_sdim G g (List.mem_of_getElem? hs); omega) e he)
       G 0 env' c cv i' dr' rfl hc (by
-        rw [← truth_flat n βs F μ x hx G 0 (le_sdim G)]
+        rw [← truth_fin n βs F μ x hx G 0 (le_sdim G)]
         intro h0
         exact hne (by rw [← add_zero cv, ← h0, ← add_assoc, add_self_char2 h2, zero_add]))) n env (Lin.const zero) zero
     (fun _ => zero) [] i (dr ++ βs) (by simp) (Nat.le_refl _) hv (Val.const env zero) (fun _ _ _ _ => rfl)

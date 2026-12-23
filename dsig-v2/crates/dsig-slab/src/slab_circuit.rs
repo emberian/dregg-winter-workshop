@@ -5073,7 +5073,7 @@ mod tests {
         let mp = proofs_a.1.inner();
         let sent_mul = mp.padded_values();
         assert_eq!(sent_mul.len(), mul_co.hidden_shape(&plan.layout).sends);
-        let shout_sent = |s: &PointerLinkProof| -> Vec<BinExt> { s.sent_in_order(false) };
+        let shout_sent = |s: &PointerLinkProof| -> Vec<BinExt> { s.sent_in_order() };
         let sent_s0 = shout_sent(proofs_a.2.inner());
         let sent_s1 = shout_sent(proofs_a.3.inner());
         let sent_wr: Vec<BinExt> = proofs_a.4.inner().parts.iter().map(|p| p.sum)

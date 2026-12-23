@@ -287,7 +287,7 @@ impl LinkReplay {
         proof: &PointerLinkProof,
         words: &mut [u64],
     ) -> R<()> {
-        self.replay_of().record(self.seg, rec, dst, proof.sent_in_order(false), words)
+        self.replay_of().record(self.seg, rec, dst, proof.sent_in_order(), words)
     }
 
     /// Register the rows over the replay segment and write the cells they
@@ -304,7 +304,7 @@ impl LinkReplay {
         dst: &mut Vec<SqueezeDstSpan>,
         proof: &PointerLinkProof,
     ) -> R<Vec<u64>> {
-        self.replay_of().replay(self.seg, rec, dst, proof.sent_in_order(false))
+        self.replay_of().replay(self.seg, rec, dst, proof.sent_in_order())
     }
 
     /// The region of the replay's rows, over segment `self.seg` of `layout`.

@@ -77,6 +77,28 @@
 //!    public port list. So is a part's one claim, over its columns. Each segment's claims are batched
 //!    by one degree-2 sum-check over the other variables into one claim ([`fold_shared`]).
 //!
+//! *Shared rounds* ([`PointerLinkCo::shared_batches`], which every link of the semantic zkVM
+//! runs). Steps 3 and 4 above run a sum-check a host and one a segment. With shared rounds:
+//!
+//! 3'. No shares are sent. After `access~(r)`, `lambda` and `lambda2` are drawn, and one row
+//!    sum-check runs for all hosts, over `N = max_k row_vars_k` variables, from
+//!    `access~(r) + lambda2 rv + lambda sum_k live_k sum_i alpha_ki pi_{w_i}(r_i)`. Host `k`'s
+//!    summand keeps its own low variables: its `eq(tau_k, .)` stands on the zero suffix of the
+//!    variables it does not have and its rows repeat along them, so the summand sums to the host's
+//!    own row sum and has the degree it had. The sum-check ends at one point; host `k`'s row point
+//!    `(pi, rho)` is the first `row_vars_k` coordinates of it, the prover sends each host's rows'
+//!    values there, and the verifier checks that the reduced claim is
+//!    `sum_k summand_k eq(tau_k, point_<n_k) prod_{j >= n_k} (1 + point_j)`. The index side's
+//!    `access~(r)` and `rv` are bound by this one identity as each host's shares were by its own:
+//!    `lambda, lambda2` are drawn after them.
+//! 4'. The claims of every segment (the parts, the host segments, the pointer segments) are
+//!    reduced by one degree-2 sum-check ([`shared`]): a coefficient challenge a segment, a mixing
+//!    challenge a segment drawn at the round where as many variables are left as the segment has
+//!    free, and one value a segment at the end.
+//!
+//! The proof then has the rounds of the host with most rows and of the segment with most free
+//! variables, where it had every host's and every segment's.
+//!
 //! If every claim is true, every enabled port's coordinates are the columns (and the address) of
 //! the entry its pointer selects, up to the Schwartz-Zippel errors of the compressions, the row
 //! weights and the sum-checks, each a small degree over the challenge field `E`
@@ -340,6 +362,9 @@ pub struct ClaimBatchProof<E: ChallengeField = BinExt> {
     pub value: E,
 }
 
+/// A host's part of a link's proof. With shared rounds ([`PointerLinkCo::shared_batches`]) the host
+/// sends no shares and runs no rounds of its own: `access` and `rv` are zero, `row_rounds` and both
+/// batches' rounds are empty, and each batch has its segment's value alone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostLinkProof<E: ChallengeField = BinExt> {
     pub access: E,
@@ -363,9 +388,19 @@ pub struct PointerLinkProof<E: ChallengeField = BinExt> {
     /// Per part: its columns at the entry point, compressed: `sum_c gamma_c T_kc,tau~(r_<w_k)`.
     pub t_vals: Vec<E>,
     pub access: E,
-    /// One claim batch per part.
+    /// One claim batch per part; with shared rounds, a part's value and no rounds.
     pub target_batches: Vec<ClaimBatchProof<E>>,
     pub hosts: Vec<HostLinkProof<E>>,
+    /// The rounds a link's hosts and segments share ([`PointerLinkCo::shared_batches`]).
+    pub shared: Option<SharedRounds<E>>,
+}
+
+/// The rounds of a link with shared rounds: one row sum-check for all hosts, and one claim batch for
+/// all segments (the parts, then each host's host segment and pointer segment).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedRounds<E: ChallengeField = BinExt> {
+    pub row: Vec<Vec<E>>,
+    pub batch: Vec<Vec<E>>,
 }
 
 fn write_batch<E: ChallengeField>(w: &mut Writer, b: &ClaimBatchProof<E>) {
@@ -377,119 +412,62 @@ fn read_batch<E: ChallengeField>(r: &mut Reader<'_>) -> Option<ClaimBatchProof<E
     Some(ClaimBatchProof { rounds: r.field_rounds()?, value: r.field()? })
 }
 
-/// Counterfactual sizes for one link, excluding the outer slab, framing outside
-/// `PointerLinkProof`, and hidden product messages (unchanged in this model).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SharedHostCost {
-    pub hosts: usize,
-    pub wire_before: usize,
-    pub wire_shared: usize,
-    pub row_bytes_before: usize,
-    pub row_bytes_shared: usize,
-    pub batch_bytes_before: usize,
-    pub batch_bytes_shared: usize,
-    pub pad_slots_saved: usize,
-}
-
 impl<E: ChallengeField> PointerLinkProof<E> {
-    /// Price a ragged host reduction from a well-shaped proof. The index and
-    /// target batches are already shared. Keep **all** shares, per-host finals,
-    /// terminal segment values and hidden products. Replace only the round lists:
-    ///
-    /// 1. After absorbing every share, randomly combine the host row claims.
-    /// 2. After absorbing all row finals, randomly combine *both* the host and
-    ///    pointer segment dot products (each has degree two).
-    ///
-    /// Each shorter claim enters the running sum at the round with exactly
-    /// its number of variables remaining. At the terminal use the corresponding
-    /// challenge suffix. In particular a zero-variable host enters at the
-    /// terminal itself. Repeating a shorter summand across a Boolean dummy
-    /// variable would cancel it in characteristic two.
-    ///
-    /// This is a size model, not a codec. The proposed two stages need fresh
-    /// independent mixing coins and a new verifier and soundness argument.
-    pub fn shared_host_cost(&self) -> SharedHostCost {
-        let price = |lists: Vec<&[Vec<E>]>| {
-            let fields = lists.iter().flat_map(|rs| rs.iter()).map(Vec::len).sum::<usize>();
-            // Within each stage valid proofs have one common width.
-            let shared = lists.iter().map(|rs| rs.iter().map(Vec::len).sum::<usize>()).max().unwrap_or(0);
-            // Writer::rounds stores two u64s even for an empty list.
-            (fields * E::BYTES + lists.len() * 16,
-             shared * E::BYTES + if lists.is_empty() { 0 } else { 16 },
-             fields - shared)
-        };
-        let (row_bytes_before, row_bytes_shared, row_slots) =
-            price(self.hosts.iter().map(|h| h.row_rounds.as_slice()).collect());
-        let (batch_bytes_before, batch_bytes_shared, batch_slots) =
-            price(self.hosts.iter().flat_map(|h| [h.host_batch.rounds.as_slice(), h.ptr_batch.rounds.as_slice()]).collect());
-        let wire_before = self.to_bytes().len();
-        SharedHostCost {
-            hosts: self.hosts.len(),
-            wire_before,
-            wire_shared: wire_before - row_bytes_before - batch_bytes_before + row_bytes_shared + batch_bytes_shared,
-            row_bytes_before,
-            row_bytes_shared,
-            batch_bytes_before,
-            batch_bytes_shared,
-            pad_slots_saved: row_slots + batch_slots,
-        }
-    }
-
-    /// The values the prover sends, in the order it sends them (`shared`: the link runs
-    /// [`PointerLinkCo::shared_batches`]): what a hiding run pads, and the field values a
-    /// transparent verifier absorbs, in stream order (`PanZk.Zkvm.TransparentLinks.verify`'s
+    /// The values the prover sends, in the order it sends them: what a hiding run pads, and the
+    /// field values a transparent verifier absorbs, in stream order (`PanZk.Zkvm.TransparentLinks.verify`'s
     /// `recv`s), which an in-circuit replay of the verifier writes into its input cells.
-    pub fn sent_in_order(&self, shared: bool) -> Vec<E> {
+    pub fn sent_in_order(&self) -> Vec<E> {
         let mut log = Vec::new();
         log.push(self.rv);
         log.extend(self.index_rounds.iter().flatten().copied());
         log.extend(&self.t_vals);
         log.push(self.access);
-        for b in &self.target_batches {
-            log.extend(b.rounds.iter().flatten().copied());
-            log.push(b.value);
-        }
-        for h in &self.hosts {
-            log.push(h.access);
-            log.push(h.rv);
-        }
-        for h in &self.hosts {
-            log.extend(h.row_rounds.iter().flatten().copied());
+        let finals = |log: &mut Vec<E>, h: &HostLinkProof<E>| {
             log.extend([h.en, h.val]);
             log.extend(&h.chunk);
             log.extend(&h.mirror);
-            if !shared {
-                log.extend(h.host_batch.rounds.iter().flatten().copied());
-                log.push(h.host_batch.value);
-                log.extend(h.ptr_batch.rounds.iter().flatten().copied());
-                log.push(h.ptr_batch.value);
+        };
+        match &self.shared {
+            None => {
+                for b in &self.target_batches {
+                    log.extend(b.rounds.iter().flatten().copied());
+                    log.push(b.value);
+                }
+                for h in &self.hosts {
+                    log.push(h.access);
+                    log.push(h.rv);
+                }
+                for h in &self.hosts {
+                    log.extend(h.row_rounds.iter().flatten().copied());
+                    finals(&mut log, h);
+                    log.extend(h.host_batch.rounds.iter().flatten().copied());
+                    log.push(h.host_batch.value);
+                    log.extend(h.ptr_batch.rounds.iter().flatten().copied());
+                    log.push(h.ptr_batch.value);
+                }
             }
-        }
-        if shared {
-            log.extend(self.hosts[0].host_batch.rounds.iter().flatten().copied());
-            for h in &self.hosts {
-                log.extend([h.host_batch.value, h.ptr_batch.value]);
+            Some(shared) => {
+                log.extend(shared.row.iter().flatten().copied());
+                for h in &self.hosts {
+                    finals(&mut log, h);
+                }
+                log.extend(shared.batch.iter().flatten().copied());
+                log.extend(self.target_batches.iter().map(|b| b.value));
+                for h in &self.hosts {
+                    log.extend([h.host_batch.value, h.ptr_batch.value]);
+                }
             }
         }
         log
     }
 
-    /// Bytes of all field elements carried by this proof.
+    /// Bytes of all field elements this proof sends.
     pub fn byte_len(&self) -> usize {
-        let batch = |b: &ClaimBatchProof<E>| b.rounds.iter().map(Vec::len).sum::<usize>() + 1;
-        let mut elems = 2 + self.index_rounds.iter().map(Vec::len).sum::<usize>() + self.t_vals.len();
-        elems += self.target_batches.iter().map(batch).sum::<usize>();
-        for h in &self.hosts {
-            elems += 4
-                + h.row_rounds.iter().map(Vec::len).sum::<usize>()
-                + h.chunk.len()
-                + h.mirror.len()
-                + batch(&h.host_batch)
-                + batch(&h.ptr_batch);
-        }
-        E::BYTES * elems
+        E::BYTES * self.sent_in_order().len()
     }
 
+    /// A link without shared rounds: its values in the order of [`Self::decode`]. A link with
+    /// shared rounds: [`Self::decode_shared`]'s, which has no shares and one list of rounds a stage.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut w = Writer::new();
         w.ext(self.rv);
@@ -497,27 +475,49 @@ impl<E: ChallengeField> PointerLinkProof<E> {
         w.count(self.t_vals.len());
         w.exts(&self.t_vals);
         w.ext(self.access);
-        w.count(self.target_batches.len());
-        for b in &self.target_batches {
-            write_batch(&mut w, b);
-        }
-        w.count(self.hosts.len());
-        for h in &self.hosts {
-            w.exts(&[h.access, h.rv]);
-            w.rounds(&h.row_rounds);
+        let finals = |w: &mut Writer, h: &HostLinkProof<E>| {
             w.exts(&[h.en, h.val]);
             for v in [&h.chunk, &h.mirror] {
                 w.count(v.len());
                 w.exts(v);
             }
-            write_batch(&mut w, &h.host_batch);
-            write_batch(&mut w, &h.ptr_batch);
+        };
+        match &self.shared {
+            None => {
+                w.count(self.target_batches.len());
+                for b in &self.target_batches {
+                    write_batch(&mut w, b);
+                }
+                w.count(self.hosts.len());
+                for h in &self.hosts {
+                    w.exts(&[h.access, h.rv]);
+                    w.rounds(&h.row_rounds);
+                    finals(&mut w, h);
+                    write_batch(&mut w, &h.host_batch);
+                    write_batch(&mut w, &h.ptr_batch);
+                }
+            }
+            Some(shared) => {
+                w.rounds(&shared.row);
+                w.count(self.hosts.len());
+                for h in &self.hosts {
+                    finals(&mut w, h);
+                }
+                w.rounds(&shared.batch);
+                w.count(self.target_batches.len());
+                for b in &self.target_batches {
+                    w.ext(b.value);
+                }
+                for h in &self.hosts {
+                    w.exts(&[h.host_batch.value, h.ptr_batch.value]);
+                }
+            }
         }
         w.finish()
     }
 
-    /// The inverse of [`Self::to_bytes`] over `E`; [`PointerLinkProof::from_bytes`] is its form at
-    /// `GF(2^320)`, which callers name without a field.
+    /// The inverse of [`Self::to_bytes`] over `E` for a link without shared rounds;
+    /// [`PointerLinkProof::from_bytes`] is its form at `GF(2^320)`, which callers name without a field.
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let mut r = Reader::new(bytes);
         let rv = r.field()?;
@@ -545,7 +545,49 @@ impl<E: ChallengeField> PointerLinkProof<E> {
             hosts.push(HostLinkProof { access, rv, row_rounds, en, val, chunk, mirror, host_batch, ptr_batch });
         }
         r.finish()?;
-        Some(Self { rv, index_rounds, t_vals, access, target_batches, hosts })
+        Some(Self { rv, index_rounds, t_vals, access, target_batches, hosts, shared: None })
+    }
+
+    /// The inverse of [`Self::to_bytes`] over `E` for a link with shared rounds
+    /// ([`PointerLinkCo::shared_batches`]).
+    pub fn decode_shared(bytes: &[u8]) -> Option<Self> {
+        let mut r = Reader::new(bytes);
+        let rv = r.field()?;
+        let index_rounds = r.field_rounds()?;
+        let c = r.count()?;
+        let t_vals = r.fields(c)?;
+        let access = r.field()?;
+        let row = r.field_rounds()?;
+        let n = r.count()?;
+        let value = |value: E| ClaimBatchProof { rounds: Vec::new(), value };
+        let mut hosts = Vec::with_capacity(n.min(64));
+        for _ in 0..n {
+            let (en, val) = (r.field()?, r.field()?);
+            let mut list = || {
+                let len = r.count()?;
+                r.fields(len)
+            };
+            let (chunk, mirror) = (list()?, list()?);
+            hosts.push(HostLinkProof {
+                access: E::ZERO,
+                rv: E::ZERO,
+                row_rounds: Vec::new(),
+                en,
+                val,
+                chunk,
+                mirror,
+                host_batch: value(E::ZERO),
+                ptr_batch: value(E::ZERO),
+            });
+        }
+        let batch = r.field_rounds()?;
+        let nb = r.count()?;
+        let target_batches = r.fields(nb)?.into_iter().map(value).collect();
+        for h in &mut hosts {
+            (h.host_batch.value, h.ptr_batch.value) = (r.field()?, r.field()?);
+        }
+        r.finish()?;
+        Some(Self { rv, index_rounds, t_vals, access, target_batches, hosts, shared: Some(SharedRounds { row, batch }) })
     }
 }
 
@@ -553,6 +595,11 @@ impl PointerLinkProof {
     /// [`PointerLinkProof::decode`] at `GF(2^320)`.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         Self::decode(bytes)
+    }
+
+    /// [`PointerLinkProof::decode_shared`] at `GF(2^320)`.
+    pub fn from_bytes_shared(bytes: &[u8]) -> Option<Self> {
+        Self::decode_shared(bytes)
     }
 }
 
@@ -947,8 +994,10 @@ impl<E: ChallengeField> RowCols<E> {
     }
 }
 
-/// Parallel vectorized Gruen row sum-check over `eq(tau, row) * (mu * en * (prod chunk_i + lambda2 * V)
-/// + lambda * sum alpha_i * chunk_i * mirror_i)`:
+/// One host's row sum-check over `eq(tau, row) * (mu * en * (prod chunk_i + lambda2 * V)
+/// + lambda * sum alpha_i * chunk_i * mirror_i)`, a round at a time: [`Self::message`] makes a round's
+/// message and [`Self::bind`] takes its challenge, so that a link's hosts can share their rounds
+/// ([`prove_rows_shared`]). A parallel vectorized Gruen prover:
 /// * factors `eq(tau, .)` out via Gruen (0 `eq_table` materialization, degree `d + 1` inner evals),
 /// * pre-scales `V <- lambda2 * V` once before round 0 (`0` `lambda2` muls inside sumcheck),
 /// * evaluates degree-2 mirror checks via SIMD [`weighted_pair_products`] + odd dot (pulling
@@ -959,43 +1008,115 @@ impl<E: ChallengeField> RowCols<E> {
 /// The rows come from `fill(first, cols)`, which writes the rows from `first` on into `cols`. A host
 /// of more than `2^ROW_TABLE_VARS` rows runs its first rounds without tables: a block of a round's
 /// entries is made from its rows and folded by the challenges so far, in cache, each round again.
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn prove_row_sumcheck_gruen<E: ChallengeField>(
-    tau: &[E],
+struct RowProver<'a, E: ChallengeField> {
+    tau: &'a [E],
     mu: E,
     lambda: E,
     lambda2: E,
-    alpha: &[E],
+    alpha: &'a [E],
     // Constant `en == 1` across all rows is preserved under every multilinear fold (`1 + r*(1+1) = 1`),
     // letting us skip `en` folds/multiplies and collapse degree `d <= 2` row checks to pure SIMD.
     en_all_one: bool,
-    fill: &(dyn Fn(usize, &mut RowCols<E>) + Sync),
-    tx: &mut Tx<'_, E>,
-) -> (Vec<Vec<E>>, Vec<E>, E, E, Vec<E>, Vec<E>) {
-    let vars = tau.len();
-    let d = alpha.len();
-    let q_deg = d + 1;
-    let row_deg = (d + 2).max(3);
-    debug_assert_eq!(row_deg, q_deg + 1);
-
-    // The entries `first ..` of the tables that the challenges `bound` leave, into `cols`.
-    let entries = |first: usize, bound: &[E], cols: &mut RowCols<E>, spare: &mut RowCols<E>| {
-        fill(first << bound.len(), cols);
-        let v = core::mem::take(&mut cols.v);
-        spare.v.resize(v.len(), E::ZERO);
-        scale_slice(lambda2, &v, &mut spare.v);
-        (cols.v, spare.v) = (core::mem::take(&mut spare.v), v);
-        for &r in bound {
-            cols.fold(r, spare);
-        }
-    };
+    fill: &'a (dyn Fn(usize, &mut RowCols<E>) + Sync),
+    /// Rounds before the tables are written.
+    without_tables: usize,
+    en: Vec<E>,
+    v_scaled: Vec<E>,
+    chunks: Vec<Vec<E>>,
+    mirrors: Vec<Vec<E>>,
+    point: Vec<E>,
+    k_pref: E,
+    u_claim: E,
+    /// The round polynomial without its `eq` factor, at the nodes, of the message last made.
+    q_evals: Vec<E>,
     #[cfg(feature = "vulkan")]
-    let on_device = crate::gpu::takes_table(1 << vars);
-    #[cfg(not(feature = "vulkan"))]
-    let on_device = false;
-    // Rounds before the tables are written.
-    let without_tables = if on_device { 0 } else { vars.saturating_sub(ROW_TABLE_VARS).min(ROW_ROUNDS_WITHOUT_TABLES) };
-    let tables = |bound: &[E]| -> [Vec<Vec<E>>; 4] {
+    gpu_row: Option<(crate::gpu::RowSession<E>, bool)>,
+    #[cfg(feature = "vulkan")]
+    round_was_gpu: bool,
+}
+
+/// The entries `first ..` of a host's row tables that the challenges `bound` leave, into `cols`.
+fn row_entries<E: ChallengeField>(
+    fill: &(dyn Fn(usize, &mut RowCols<E>) + Sync),
+    lambda2: E,
+    first: usize,
+    bound: &[E],
+    cols: &mut RowCols<E>,
+    spare: &mut RowCols<E>,
+) {
+    fill(first << bound.len(), cols);
+    let v = core::mem::take(&mut cols.v);
+    spare.v.resize(v.len(), E::ZERO);
+    scale_slice(lambda2, &v, &mut spare.v);
+    (cols.v, spare.v) = (core::mem::take(&mut spare.v), v);
+    for &r in bound {
+        cols.fold(r, spare);
+    }
+}
+
+impl<'a, E: ChallengeField> RowProver<'a, E> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        tau: &'a [E],
+        mu: E,
+        lambda: E,
+        lambda2: E,
+        alpha: &'a [E],
+        en_all_one: bool,
+        fill: &'a (dyn Fn(usize, &mut RowCols<E>) + Sync),
+    ) -> Self {
+        let (vars, d) = (tau.len(), alpha.len());
+        #[cfg(feature = "vulkan")]
+        let on_device = crate::gpu::takes_table(1 << vars);
+        #[cfg(not(feature = "vulkan"))]
+        let on_device = false;
+        let without_tables = if on_device { 0 } else { vars.saturating_sub(ROW_TABLE_VARS).min(ROW_ROUNDS_WITHOUT_TABLES) };
+        let mut p = Self {
+            tau,
+            mu,
+            lambda,
+            lambda2,
+            alpha,
+            en_all_one,
+            fill,
+            without_tables,
+            en: Vec::new(),
+            v_scaled: Vec::new(),
+            chunks: vec![Vec::new(); d],
+            mirrors: vec![Vec::new(); d],
+            point: Vec::with_capacity(vars),
+            k_pref: E::ONE,
+            u_claim: E::ZERO,
+            q_evals: Vec::new(),
+            #[cfg(feature = "vulkan")]
+            gpu_row: None,
+            #[cfg(feature = "vulkan")]
+            round_was_gpu: false,
+        };
+        if without_tables == 0 {
+            p.write_tables();
+        }
+        #[cfg(feature = "vulkan")]
+        if vars >= 2 {
+            p.gpu_row = crate::gpu::maybe_start_pointer_link_row_gpu(
+                &p.v_scaled,
+                &p.chunks,
+                &p.mirrors,
+                if en_all_one { None } else { Some(&p.en[..]) },
+                &tau[1..],
+            );
+        }
+        p
+    }
+
+    fn vars(&self) -> usize {
+        self.tau.len()
+    }
+
+    /// The tables that the challenges so far leave.
+    fn write_tables(&mut self) {
+        let (vars, d) = (self.tau.len(), self.alpha.len());
+        let (fill, lambda2, bound) = (self.fill, self.lambda2, &self.point[..]);
         let len = 1usize << (vars - bound.len());
         let mut cols: Vec<Vec<E>> = (0..2 + 2 * d).map(|_| par::fill_vec(len, E::ZERO, 1 << 12, |_, _| {})).collect();
         let outs: Vec<tile::Out<'_, E>> = cols.iter_mut().map(|c| tile::Out::new(c)).collect();
@@ -1007,7 +1128,7 @@ fn prove_row_sumcheck_gruen<E: ChallengeField>(
             || (RowCols::new(d, run << bound.len()), RowCols::new(d, 0)),
             |(mut cols, mut spare), i| {
                 cols.resize(run << bound.len());
-                entries(i * run, bound, &mut cols, &mut spare);
+                row_entries(fill, lambda2, i * run, bound, &mut cols, &mut spare);
                 let made = [&cols.en, &cols.v].into_iter().chain(&cols.chunks).chain(&cols.mirrors);
                 for (out, col) in outs.iter().zip(made) {
                     // SAFETY: run `i` alone writes its entries of every column.
@@ -1018,232 +1139,227 @@ fn prove_row_sumcheck_gruen<E: ChallengeField>(
             |a, _| a,
         );
         drop(outs);
-        let mirrors = cols.split_off(2 + d);
-        let chunks = cols.split_off(2);
-        let v = cols.split_off(1);
-        [cols, v, chunks, mirrors]
-    };
-    let one = |mut v: Vec<Vec<E>>| v.pop().expect("one column");
-    let (mut en, mut v_scaled, mut chunks, mut mirrors) = if without_tables == 0 {
-        let [en, v, chunks, mirrors] = tables(&[]);
-        (one(en), one(v), chunks, mirrors)
-    } else {
-        (Vec::new(), Vec::new(), vec![Vec::new(); d], vec![Vec::new(); d])
-    };
+        self.mirrors = cols.split_off(2 + d);
+        self.chunks = cols.split_off(2);
+        self.v_scaled = cols.pop().expect("the v column");
+        self.en = cols.pop().expect("the en column");
+    }
 
-    let mut rounds = Vec::with_capacity(vars);
-    let mut point: Vec<E> = Vec::with_capacity(vars);
-    let mut k_pref = E::ONE;
-    let mut u_claim = E::ZERO;
+    /// The sums of the round after `self.point`: the summand without `eq` at the nodes, and each
+    /// chunk's mirror products.
+    fn round_sums(&self, need_u1: bool) -> (Vec<E>, Vec<[E; 3]>) {
+        let (vars, d) = (self.tau.len(), self.alpha.len());
+        let q_deg = d + 1;
+        let round = self.point.len();
+        let (fill, lambda2, en_all_one, without_tables) = (self.fill, self.lambda2, self.en_all_one, self.without_tables);
+        let (point, en, v_scaled, chunks, mirrors) = (&self.point[..], &self.en, &self.v_scaled, &self.chunks, &self.mirrors);
+        let threads = par::threads().max(1);
+        let pairs = 1usize << (vars - round - 1);
+        let eq = StreamingEq::new(&self.tau[round + 1..]);
+        let blk_pairs = (pairs / (threads * 2)).clamp(64, 512).min(pairs).max(1);
+        let blocks = pairs.div_ceil(blk_pairs);
+        par::fold_range(
+            blocks,
+            1,
+            || {
+                (
+                    vec![E::ZERO; q_deg + 1],
+                    vec![[E::ZERO; 3]; d],
+                    vec![E::ZERO; blk_pairs],
+                    vec![E::ZERO; d],
+                    vec![E::ZERO; d],
+                    vec![E::ZERO; if d == 1 && !en_all_one { 2 * blk_pairs } else { 0 }],
+                    (RowCols::new(d, 0), RowCols::new(d, 0)),
+                )
+            },
+            |(mut e_sum, mut m_sum, mut w_buf, mut c0s, mut dcs, mut cv_buf, mut made), blk| {
+                let start = blk * blk_pairs;
+                let n = (pairs - start).min(blk_pairs);
+                fill_streaming_eq(&eq, start, &mut w_buf[..n]);
+                // The block's entries, off the tables or made here; `lo .. hi` are its own.
+                let (cols, spare) = &mut made;
+                let (lo, hi) = if round < without_tables {
+                    cols.resize(2 * n << round);
+                    row_entries(fill, lambda2, 2 * start, point, cols, spare);
+                    (0, 2 * n)
+                } else {
+                    (2 * start, 2 * (start + n))
+                };
+                let (en, v_scaled, chunks, mirrors) =
+                    if round < without_tables { (&cols.en, &cols.v, &cols.chunks, &cols.mirrors) } else { (en, v_scaled, chunks, mirrors) };
 
-    #[cfg(feature = "vulkan")]
-    let mut gpu_row = if vars >= 2 {
-        crate::gpu::maybe_start_pointer_link_row_gpu(&v_scaled, &chunks, &mirrors, if en_all_one { None } else { Some(&en[..]) }, &tau[1..])
-    } else {
-        None
-    };
+                for i in 0..d {
+                    let [p0, p1, pinf] = weighted_pair_products_01inf(&w_buf[..n], &chunks[i][lo..hi], &mirrors[i][lo..hi]);
+                    m_sum[i][0] ^= p0;
+                    m_sum[i][1] ^= p1;
+                    m_sum[i][2] ^= pinf;
+                }
 
-    let threads = par::threads().max(1);
-    for round in 0..vars {
-        let tau_t = tau[round];
+                if en_all_one && d == 2 {
+                    let [p0, p1, pinf] = weighted_pair_products_01inf(&w_buf[..n], &chunks[0][lo..hi], &chunks[1][lo..hi]);
+                    let (mut v0_sum, mut v1_sum) = (E::ZERO, E::ZERO);
+                    for j in 0..n {
+                        let wj = w_buf[j];
+                        v0_sum ^= wj * v_scaled[lo + 2 * j];
+                        v1_sum ^= wj * v_scaled[lo + 2 * j + 1];
+                    }
+                    let dp = p0 ^ p1;
+                    let dv = v0_sum ^ v1_sum;
+                    e_sum[0] ^= p0 ^ v0_sum;
+                    e_sum[1] ^= p1 ^ v1_sum;
+                    for u in 2..=q_deg {
+                        let nu = u as u64;
+                        let xu = E::domain_node(nu);
+                        let pu = p0 ^ dp.mul_node(nu) ^ ((xu * (E::ONE ^ xu)) * pinf);
+                        let vu = v0_sum ^ dv.mul_node(nu);
+                        e_sum[u] ^= pu ^ vu;
+                    }
+                } else if en_all_one && d == 1 {
+                    let (mut s0, mut s1) = (E::ZERO, E::ZERO);
+                    for j in 0..n {
+                        let wj = w_buf[j];
+                        s0 ^= wj * (chunks[0][lo + 2 * j] ^ v_scaled[lo + 2 * j]);
+                        s1 ^= wj * (chunks[0][lo + 2 * j + 1] ^ v_scaled[lo + 2 * j + 1]);
+                    }
+                    let ds = s0 ^ s1;
+                    e_sum[0] ^= s0;
+                    e_sum[1] ^= s1;
+                    for u in 2..=q_deg {
+                        e_sum[u] ^= s0 ^ ds.mul_node(u as u64);
+                    }
+                } else if !en_all_one && d == 1 {
+                    for k in 0..2 * n {
+                        cv_buf[k] = chunks[0][lo + k] ^ v_scaled[lo + k];
+                    }
+                    let [p0, p1, pinf] = weighted_pair_products_01inf(&w_buf[..n], &en[lo..hi], &cv_buf[..2 * n]);
+                    let dp = p0 ^ p1;
+                    e_sum[0] ^= p0;
+                    e_sum[1] ^= p1;
+                    for u in 2..=q_deg {
+                        let nu = u as u64;
+                        let xu = E::domain_node(nu);
+                        e_sum[u] ^= p0 ^ dp.mul_node(nu) ^ ((xu * (E::ONE ^ xu)) * pinf);
+                    }
+                } else {
+                    for j in 0..n {
+                        let wj = w_buf[j];
+                        if wj == E::ZERO {
+                            continue;
+                        }
+                        let idx = lo + 2 * j;
+                        let (en0, en1) = if en_all_one {
+                            (E::ONE, E::ONE)
+                        } else {
+                            (en[idx], en[idx + 1])
+                        };
+                        if en0 == E::ZERO && en1 == E::ZERO {
+                            continue;
+                        }
+                        let (v0, v1) = (v_scaled[idx], v_scaled[idx + 1]);
+                        let (den, dv) = (en0 ^ en1, v0 ^ v1);
+                        let mut prod0 = E::ONE;
+                        let mut prod1 = E::ONE;
+                        for i in 0..d {
+                            let c0 = chunks[i][idx];
+                            let c1 = chunks[i][idx + 1];
+                            c0s[i] = c0;
+                            dcs[i] = c0 ^ c1;
+                            prod0 *= c0;
+                            if need_u1 {
+                                prod1 *= c1;
+                            }
+                        }
+                        if en0 == E::ONE && den == E::ZERO {
+                            e_sum[0] ^= wj * (prod0 ^ v0);
+                            if need_u1 {
+                                e_sum[1] ^= wj * (prod1 ^ v1);
+                            }
+                            for u in 2..=q_deg {
+                                let nu = u as u64;
+                                let v_u = v0 ^ dv.mul_node(nu);
+                                let mut prod_u = c0s[0] ^ dcs[0].mul_node(nu);
+                                for i in 1..d {
+                                    prod_u *= c0s[i] ^ dcs[i].mul_node(nu);
+                                }
+                                e_sum[u] ^= wj * (prod_u ^ v_u);
+                            }
+                        } else {
+                            if en0 != E::ZERO {
+                                e_sum[0] ^= wj * (if en0 == E::ONE { prod0 ^ v0 } else { en0 * (prod0 ^ v0) });
+                            }
+                            if need_u1 && en1 != E::ZERO {
+                                e_sum[1] ^= wj * (if en1 == E::ONE { prod1 ^ v1 } else { en1 * (prod1 ^ v1) });
+                            }
+                            for u in 2..=q_deg {
+                                let nu = u as u64;
+                                let en_u = en0 ^ den.mul_node(nu);
+                                let v_u = v0 ^ dv.mul_node(nu);
+                                let mut prod_u = c0s[0] ^ dcs[0].mul_node(nu);
+                                for i in 1..d {
+                                    prod_u *= c0s[i] ^ dcs[i].mul_node(nu);
+                                }
+                                e_sum[u] ^= wj * (en_u * (prod_u ^ v_u));
+                            }
+                        }
+                    }
+                }
+                (e_sum, m_sum, w_buf, c0s, dcs, cv_buf, made)
+            },
+            |(mut ea, mut ma, w_buf, c0s, dcs, cv_buf, made), (eb, mb, ..)| {
+                for (x, y) in ea.iter_mut().zip(&eb) {
+                    *x ^= *y;
+                }
+                for (x, y) in ma.iter_mut().zip(&mb) {
+                    x[0] ^= y[0];
+                    x[1] ^= y[1];
+                    x[2] ^= y[2];
+                }
+                (ea, ma, w_buf, c0s, dcs, cv_buf, made)
+            },
+        )
+        .pipe_row()
+    }
+
+    /// The message of the round after the challenges bound so far: the round polynomial at the
+    /// nodes `0, 2, .., row_deg`.
+    fn message(&mut self) -> Vec<E> {
+        let d = self.alpha.len();
+        let (q_deg, row_deg) = (d + 1, (d + 2).max(3));
+        debug_assert_eq!(row_deg, q_deg + 1);
+        let round = self.point.len();
+        let tau_t = self.tau[round];
         let need_u1 = round == 0 || tau_t == E::ZERO;
 
         #[cfg(feature = "vulkan")]
-        let gpu_eval: Option<(Vec<E>, Vec<[E; 3]>)> = gpu_row.as_mut().map(|(sess, _)| sess.take_round_eval());
+        let pre: Option<(Vec<E>, Vec<[E; 3]>)> = self.gpu_row.as_mut().map(|(sess, _)| sess.take_round_eval());
         #[cfg(feature = "vulkan")]
-        let round_was_gpu = gpu_eval.is_some();
-
-        let (e_acc, m_acc) = {
-            #[cfg(feature = "vulkan")]
-            let pre = gpu_eval;
-            #[cfg(not(feature = "vulkan"))]
-            let pre: Option<(Vec<E>, Vec<[E; 3]>)> = None;
-            if let Some(ev) = pre {
-                ev
-            } else {
-                let pairs = 1usize << (vars - round - 1);
-                let eq = StreamingEq::new(&tau[round + 1..]);
-                let blk_pairs = (pairs / (threads * 2)).clamp(64, 512).min(pairs).max(1);
-                let blocks = pairs.div_ceil(blk_pairs);
-                par::fold_range(
-                    blocks,
-                    1,
-                    || {
-                        (
-                            vec![E::ZERO; q_deg + 1],
-                            vec![[E::ZERO; 3]; d],
-                            vec![E::ZERO; blk_pairs],
-                            vec![E::ZERO; d],
-                            vec![E::ZERO; d],
-                            vec![E::ZERO; if d == 1 && !en_all_one { 2 * blk_pairs } else { 0 }],
-                            (RowCols::new(d, 0), RowCols::new(d, 0)),
-                        )
-                    },
-                    |(mut e_sum, mut m_sum, mut w_buf, mut c0s, mut dcs, mut cv_buf, mut made), blk| {
-                        let start = blk * blk_pairs;
-                        let n = (pairs - start).min(blk_pairs);
-                        fill_streaming_eq(&eq, start, &mut w_buf[..n]);
-                        // The block's entries, off the tables or made here; `lo .. hi` are its own.
-                        let (cols, spare) = &mut made;
-                        let (lo, hi) = if round < without_tables {
-                            cols.resize(2 * n << round);
-                            entries(2 * start, &point, cols, spare);
-                            (0, 2 * n)
-                        } else {
-                            (2 * start, 2 * (start + n))
-                        };
-                        let (en, v_scaled, chunks, mirrors) =
-                            if round < without_tables { (&cols.en, &cols.v, &cols.chunks, &cols.mirrors) } else { (&en, &v_scaled, &chunks, &mirrors) };
-
-                        for i in 0..d {
-                            let [p0, p1, pinf] = weighted_pair_products_01inf(&w_buf[..n], &chunks[i][lo..hi], &mirrors[i][lo..hi]);
-                            m_sum[i][0] ^= p0;
-                            m_sum[i][1] ^= p1;
-                            m_sum[i][2] ^= pinf;
-                        }
-
-                        if en_all_one && d == 2 {
-                            let [p0, p1, pinf] = weighted_pair_products_01inf(&w_buf[..n], &chunks[0][lo..hi], &chunks[1][lo..hi]);
-                            let (mut v0_sum, mut v1_sum) = (E::ZERO, E::ZERO);
-                            for j in 0..n {
-                                let wj = w_buf[j];
-                                v0_sum ^= wj * v_scaled[lo + 2 * j];
-                                v1_sum ^= wj * v_scaled[lo + 2 * j + 1];
-                            }
-                            let dp = p0 ^ p1;
-                            let dv = v0_sum ^ v1_sum;
-                            e_sum[0] ^= p0 ^ v0_sum;
-                            e_sum[1] ^= p1 ^ v1_sum;
-                            for u in 2..=q_deg {
-                                let nu = u as u64;
-                                let xu = E::domain_node(nu);
-                                let pu = p0 ^ dp.mul_node(nu) ^ ((xu * (E::ONE ^ xu)) * pinf);
-                                let vu = v0_sum ^ dv.mul_node(nu);
-                                e_sum[u] ^= pu ^ vu;
-                            }
-                        } else if en_all_one && d == 1 {
-                            let (mut s0, mut s1) = (E::ZERO, E::ZERO);
-                            for j in 0..n {
-                                let wj = w_buf[j];
-                                s0 ^= wj * (chunks[0][lo + 2 * j] ^ v_scaled[lo + 2 * j]);
-                                s1 ^= wj * (chunks[0][lo + 2 * j + 1] ^ v_scaled[lo + 2 * j + 1]);
-                            }
-                            let ds = s0 ^ s1;
-                            e_sum[0] ^= s0;
-                            e_sum[1] ^= s1;
-                            for u in 2..=q_deg {
-                                e_sum[u] ^= s0 ^ ds.mul_node(u as u64);
-                            }
-                        } else if !en_all_one && d == 1 {
-                            for k in 0..2 * n {
-                                cv_buf[k] = chunks[0][lo + k] ^ v_scaled[lo + k];
-                            }
-                            let [p0, p1, pinf] = weighted_pair_products_01inf(&w_buf[..n], &en[lo..hi], &cv_buf[..2 * n]);
-                            let dp = p0 ^ p1;
-                            e_sum[0] ^= p0;
-                            e_sum[1] ^= p1;
-                            for u in 2..=q_deg {
-                                let nu = u as u64;
-                                let xu = E::domain_node(nu);
-                                e_sum[u] ^= p0 ^ dp.mul_node(nu) ^ ((xu * (E::ONE ^ xu)) * pinf);
-                            }
-                        } else {
-                            for j in 0..n {
-                                let wj = w_buf[j];
-                                if wj == E::ZERO {
-                                    continue;
-                                }
-                                let idx = lo + 2 * j;
-                                let (en0, en1) = if en_all_one {
-                                    (E::ONE, E::ONE)
-                                } else {
-                                    (en[idx], en[idx + 1])
-                                };
-                                if en0 == E::ZERO && en1 == E::ZERO {
-                                    continue;
-                                }
-                                let (v0, v1) = (v_scaled[idx], v_scaled[idx + 1]);
-                                let (den, dv) = (en0 ^ en1, v0 ^ v1);
-                                let mut prod0 = E::ONE;
-                                let mut prod1 = E::ONE;
-                                for i in 0..d {
-                                    let c0 = chunks[i][idx];
-                                    let c1 = chunks[i][idx + 1];
-                                    c0s[i] = c0;
-                                    dcs[i] = c0 ^ c1;
-                                    prod0 *= c0;
-                                    if need_u1 {
-                                        prod1 *= c1;
-                                    }
-                                }
-                                if en0 == E::ONE && den == E::ZERO {
-                                    e_sum[0] ^= wj * (prod0 ^ v0);
-                                    if need_u1 {
-                                        e_sum[1] ^= wj * (prod1 ^ v1);
-                                    }
-                                    for u in 2..=q_deg {
-                                        let nu = u as u64;
-                                        let v_u = v0 ^ dv.mul_node(nu);
-                                        let mut prod_u = c0s[0] ^ dcs[0].mul_node(nu);
-                                        for i in 1..d {
-                                            prod_u *= c0s[i] ^ dcs[i].mul_node(nu);
-                                        }
-                                        e_sum[u] ^= wj * (prod_u ^ v_u);
-                                    }
-                                } else {
-                                    if en0 != E::ZERO {
-                                        e_sum[0] ^= wj * (if en0 == E::ONE { prod0 ^ v0 } else { en0 * (prod0 ^ v0) });
-                                    }
-                                    if need_u1 && en1 != E::ZERO {
-                                        e_sum[1] ^= wj * (if en1 == E::ONE { prod1 ^ v1 } else { en1 * (prod1 ^ v1) });
-                                    }
-                                    for u in 2..=q_deg {
-                                        let nu = u as u64;
-                                        let en_u = en0 ^ den.mul_node(nu);
-                                        let v_u = v0 ^ dv.mul_node(nu);
-                                        let mut prod_u = c0s[0] ^ dcs[0].mul_node(nu);
-                                        for i in 1..d {
-                                            prod_u *= c0s[i] ^ dcs[i].mul_node(nu);
-                                        }
-                                        e_sum[u] ^= wj * (en_u * (prod_u ^ v_u));
-                                    }
-                                }
-                            }
-                        }
-                        (e_sum, m_sum, w_buf, c0s, dcs, cv_buf, made)
-                    },
-                    |(mut ea, mut ma, w_buf, c0s, dcs, cv_buf, made), (eb, mb, ..)| {
-                        for (x, y) in ea.iter_mut().zip(&eb) {
-                            *x ^= *y;
-                        }
-                        for (x, y) in ma.iter_mut().zip(&mb) {
-                            x[0] ^= y[0];
-                            x[1] ^= y[1];
-                            x[2] ^= y[2];
-                        }
-                        (ea, ma, w_buf, c0s, dcs, cv_buf, made)
-                    },
-                )
-                .pipe_row()
-            }
+        {
+            self.round_was_gpu = pre.is_some();
+        }
+        #[cfg(not(feature = "vulkan"))]
+        let pre: Option<(Vec<E>, Vec<[E; 3]>)> = None;
+        let (e_acc, m_acc) = match pre {
+            Some(ev) => ev,
+            None => self.round_sums(need_u1),
         };
 
         // Combine degree-2 mirror polynomial across chunks (pulling `alpha[i]` outside pair sum).
         let (mut m0, mut m1, mut minf) = (E::ZERO, E::ZERO, E::ZERO);
         for i in 0..d {
-            let ai = alpha[i];
+            let ai = self.alpha[i];
             m0 ^= ai * m_acc[i][0];
             m1 ^= ai * m_acc[i][1];
             minf ^= ai * m_acc[i][2];
         }
         let dm = m0 ^ m1;
 
+        let (mu, lambda) = (self.mu, self.lambda);
         let mut q_evals = vec![E::ZERO; q_deg + 1];
         q_evals[0] = (mu * e_acc[0]) ^ (lambda * m0);
         q_evals[1] = if need_u1 {
             (mu * e_acc[1]) ^ (lambda * m1)
         } else {
-            (u_claim ^ ((E::ONE ^ tau_t) * q_evals[0])) * tau_t.inverse()
+            (self.u_claim ^ ((E::ONE ^ tau_t) * q_evals[0])) * tau_t.inverse()
         };
         for u in 2..=q_deg {
             let xu = E::domain_node(u as u64);
@@ -1252,52 +1368,57 @@ fn prove_row_sumcheck_gruen<E: ChallengeField>(
         }
         let q_top = interpolate_at(&q_evals, E::domain_node(row_deg as u64));
 
-        let one_tau = E::ONE ^ tau_t;
+        let (k_pref, one_tau) = (self.k_pref, E::ONE ^ tau_t);
         let mut msg = Vec::with_capacity(row_deg);
         msg.push(k_pref * one_tau * q_evals[0]);
         for u in 2..=q_deg {
             msg.push(k_pref * (one_tau ^ E::domain_node(u as u64)) * q_evals[u]);
         }
         msg.push(k_pref * (one_tau ^ E::domain_node(row_deg as u64)) * q_top);
+        self.q_evals = q_evals;
+        msg
+    }
 
-        let sent = tx.send(LABEL_ROW, &msg);
-        let r = tx.draw_challenge();
-        rounds.push(sent);
-        point.push(r);
-
-        u_claim = interpolate_at(&q_evals, r);
-        k_pref *= one_tau ^ r;
+    /// Take the challenge of the round whose message was just made.
+    fn bind(&mut self, r: E) {
+        let vars = self.tau.len();
+        let round = self.point.len();
+        let one_tau = E::ONE ^ self.tau[round];
+        self.point.push(r);
+        self.u_claim = interpolate_at(&self.q_evals, r);
+        self.k_pref *= one_tau ^ r;
 
         #[cfg(feature = "vulkan")]
-        if round_was_gpu {
+        if self.round_was_gpu {
+            let tau = self.tau;
             let next_tau_rest = if round + 2 <= vars { &tau[round + 2..] } else { &[] };
             let next_need_u1 = round + 1 < vars && tau[round + 1] == E::ZERO;
-            let (mut sess, auto) = gpu_row.take().expect("gpu_row live");
+            let (mut sess, auto) = self.gpu_row.take().expect("gpu_row live");
             match sess.bind_and_advance(r, next_tau_rest, next_need_u1) {
                 Ok(None) => {
-                    gpu_row = Some((sess, auto));
+                    self.gpu_row = Some((sess, auto));
                 }
                 Ok(Some(tail)) => {
                     crate::gpu::record_pointer_link_row_stats(sess.stats());
-                    v_scaled = tail.v_scaled;
-                    chunks = tail.chunks;
-                    mirrors = tail.mirrors;
+                    self.v_scaled = tail.v_scaled;
+                    self.chunks = tail.chunks;
+                    self.mirrors = tail.mirrors;
                     if let Some(en_tail) = tail.en {
-                        en = en_tail;
+                        self.en = en_tail;
                     }
                 }
                 Err(_) if auto => {
                     crate::gpu::record_cpu_fallback();
                     crate::gpu::record_pointer_link_row_stats(sess.stats());
-                    for &prev_r in &point {
-                        if !en_all_one {
-                            en = fold(&en, prev_r);
+                    for &prev_r in &self.point {
+                        if !self.en_all_one {
+                            self.en = fold(&self.en, prev_r);
                         }
-                        v_scaled = fold(&v_scaled, prev_r);
-                        for c in &mut chunks {
+                        self.v_scaled = fold(&self.v_scaled, prev_r);
+                        for c in &mut self.chunks {
                             *c = fold(c, prev_r);
                         }
-                        for m in &mut mirrors {
+                        for m in &mut self.mirrors {
                             *m = fold(m, prev_r);
                         }
                     }
@@ -1306,34 +1427,113 @@ fn prove_row_sumcheck_gruen<E: ChallengeField>(
                     "Vulkan PointerLinkCo row sumcheck bind failed inside try_with_gpu scope: {e}"
                 ),
             }
-            continue;
+            return;
         }
+        let _ = vars;
 
-        if round + 1 < without_tables {
-            continue;
+        if round + 1 < self.without_tables {
+            return;
         }
-        if round + 1 == without_tables {
-            let [e, v, c, m] = tables(&point);
-            (en, v_scaled, chunks, mirrors) = (one(e), one(v), c, m);
-            continue;
+        if round + 1 == self.without_tables {
+            self.write_tables();
+            return;
         }
-        if !en_all_one {
-            en = fold(&en, r);
+        if !self.en_all_one {
+            self.en = fold(&self.en, r);
         }
-        v_scaled = fold(&v_scaled, r);
-        for c in &mut chunks {
+        self.v_scaled = fold(&self.v_scaled, r);
+        for c in &mut self.chunks {
             *c = fold(c, r);
         }
-        for m in &mut mirrors {
+        for m in &mut self.mirrors {
             *m = fold(m, r);
         }
     }
 
-    let en_val = if en_all_one { E::ONE } else { en[0] };
-    let v_val = if lambda2 != E::ZERO { v_scaled[0] * lambda2.inverse() } else { E::ZERO };
-    let chunk_vals: Vec<E> = chunks.into_iter().map(|c| c[0]).collect();
-    let mirror_vals: Vec<E> = mirrors.into_iter().map(|m| m[0]).collect();
-    (rounds, point, en_val, v_val, chunk_vals, mirror_vals)
+    /// The rows' values at the row point, after the last round: `en`, the compressed coordinates
+    /// `V`, each chunk and each mirror.
+    fn finals(&self) -> (E, E, Vec<E>, Vec<E>) {
+        let en_val = if self.en_all_one { E::ONE } else { self.en[0] };
+        let v_val = if self.lambda2 != E::ZERO { self.v_scaled[0] * self.lambda2.inverse() } else { E::ZERO };
+        (en_val, v_val, self.chunks.iter().map(|c| c[0]).collect(), self.mirrors.iter().map(|m| m[0]).collect())
+    }
+
+    /// What the sum-check ends at, after the last round: `eq(tau, point)` times the summand of the
+    /// rows' values.
+    fn end(&self) -> E {
+        let en_val = if self.en_all_one { E::ONE } else { self.en[0] };
+        let prod = self.chunks.iter().fold(E::ONE, |acc, c| acc * c[0]);
+        let oh = self.alpha.iter().zip(&self.chunks).zip(&self.mirrors).fold(E::ZERO, |acc, ((&a, c), m)| acc ^ (a * c[0] * m[0]));
+        self.k_pref * ((self.mu * en_val * (prod ^ self.v_scaled[0])) ^ (self.lambda * oh))
+    }
+}
+
+/// A host's row sum-check on its own target: its rounds, its row point and its rows' values there.
+fn prove_rows_own<E: ChallengeField>(mut p: RowProver<'_, E>, tx: &mut Tx<'_, E>) -> (Vec<Vec<E>>, Vec<E>, (E, E, Vec<E>, Vec<E>)) {
+    let mut rounds = Vec::with_capacity(p.vars());
+    for _ in 0..p.vars() {
+        let sent = tx.send(LABEL_ROW, &p.message());
+        let r = tx.draw_challenge();
+        rounds.push(sent);
+        p.bind(r);
+    }
+    let finals = p.finals();
+    (rounds, core::mem::take(&mut p.point), finals)
+}
+
+/// The row sum-checks of a link's hosts as one, over as many variables as the host with most rows
+/// has (Lean `PanZk.Zkvm.HiddenPointer.PLink.rowTAll`). A host of fewer variables keeps its own low
+/// ones: its `eq(tau_k, .)` stands on the zero suffix of the others and its rows repeat along them,
+/// so over the cube its summand sums to its own row sum, its row point is the first `row_vars` of
+/// the one point, and after its own rounds its round polynomial is its end value times
+/// `prod_j (1 + r_j) (1 + X)` over the rounds since. No host has a coin of its own and none enters
+/// late. Returns the rounds, the point and each host's rows' values at its prefix of the point.
+///
+/// Every host's row tables are in memory at once.
+fn prove_rows_shared<E: ChallengeField>(
+    mut hosts: Vec<RowProver<'_, E>>,
+    row_deg: usize,
+    tx: &mut Tx<'_, E>,
+) -> (Vec<Vec<E>>, Vec<E>, Vec<(E, E, Vec<E>, Vec<E>)>) {
+    let n = hosts.iter().map(RowProver::vars).max().unwrap_or(0);
+    // A host past its own rounds: its end value times the selector of the rounds since.
+    let mut done: Vec<Option<E>> = hosts.iter().map(|p| (p.vars() == 0).then(|| p.end())).collect();
+    let (mut rounds, mut point) = (Vec::with_capacity(n), Vec::with_capacity(n));
+    for _ in 0..n {
+        let mut msg = vec![E::ZERO; row_deg];
+        for (p, tail) in hosts.iter_mut().zip(&done) {
+            match tail {
+                Some(c) => {
+                    msg[0] ^= *c;
+                    for u in 2..=row_deg {
+                        msg[u - 1] ^= *c * (E::ONE ^ E::domain_node(u as u64));
+                    }
+                }
+                None => {
+                    for (m, x) in msg.iter_mut().zip(p.message()) {
+                        *m ^= x;
+                    }
+                }
+            }
+        }
+        let sent = tx.send(LABEL_ROW, &msg);
+        let r = tx.draw_challenge();
+        rounds.push(sent);
+        point.push(r);
+        for (p, tail) in hosts.iter_mut().zip(&mut done) {
+            match tail {
+                Some(c) => *c *= E::ONE ^ r,
+                None => {
+                    p.bind(r);
+                    if p.point.len() == p.vars() {
+                        *tail = Some(p.end());
+                    }
+                }
+            }
+        }
+    }
+    let finals = hosts.iter().map(RowProver::finals).collect();
+    (rounds, point, finals)
 }
 
 trait RowFoldOut<A, B> {
@@ -1692,11 +1892,14 @@ impl<E: ChallengeField> PointerLinkCo<E> {
         PointerLinkCo { target, hosts, widths, described, shared_batches, field: core::marker::PhantomData }
     }
 
-    /// One ragged sum-check for all host and pointer segment claims in place of a claim batch
-    /// per segment ([`shared`]). Both parties select it in advance; it changes the challenge
-    /// schedule and the masking budget. Lean `Dsig.Spine.SharedLinkBatch.shared_link_batch_sound`
-    /// bounds the accepting coins by `(Σ_s (K_s − 1) + E + 2n) / |S|` (`E` segments, host then
-    /// pointer per group, `K_s` claims in segment `s`, `n` variables); SemVM runs every link so.
+    /// Shared rounds: one row sum-check for all hosts in place of one a host ([`prove_rows_shared`]),
+    /// on the index side's `access` and `rv` themselves, so the hosts send no shares; and one ragged
+    /// sum-check for the claims of every segment (the parts, the host segments, the pointer
+    /// segments) in place of a claim batch a segment ([`shared`]). Both parties select it in
+    /// advance; it changes the challenge schedule and the masking budget. Lean
+    /// `PanZk.Zkvm.HiddenPointer.pointerProg` is this verifier and `pointer_bound` its bound;
+    /// `Dsig.Crypto.HiddenRun.Bound.shared` bounds the batch by `(K_s - 1 + E + 2n) / |S|` (`E`
+    /// segments, `K_s` claims in the false segment, `n` variables). SemVM runs every link so.
     pub fn shared_batches(mut self) -> Self {
         self.shared_batches = true;
         self
@@ -1730,6 +1933,7 @@ impl<E: ChallengeField> PointerLinkCo<E> {
                     ptr_batch: batch(BIT_VARS),
                 })
                 .collect(),
+            shared: None,
         }
     }
 
@@ -1925,16 +2129,37 @@ impl<E: ChallengeField> PointerLinkCo<E> {
         a.mul(v[0].clone(), prod + val.clone() * coins.lambda2) * coins.mu[k] + oh * coins.lambda
     }
 
-    /// `access ^ lambda2 rv ^ lambda live sum_i alpha_i pi(r_i)`, `live` the weight of the rows
-    /// that are ports: the sum of the first `P` entries of the `eq` table of the row point's port
-    /// variables (Lean `rowTargetRs`, `Dsig.Piop.PointerLinkRows.live_weight`).
-    fn row_target<V: Val<E>>(&self, coins: &Coins<E>, k: usize, access: V, rv: V, r: &[E]) -> V {
+    /// Host `k`'s `lambda live sum_i alpha_i pi(r_i)`, `live` the weight of the rows that are ports:
+    /// the sum of the first `P` entries of the `eq` table of the row point's port variables (Lean
+    /// `Dsig.Piop.PointerLinkRows.live_weight`, `PanZk.Zkvm.HiddenPointer.PLink.livePi`).
+    fn row_mirror_target(&self, coins: &Coins<E>, k: usize, r: &[E]) -> E {
         let h = &self.hosts[k];
         let live = eq_table(&coins.tau[k][..h.port_vars()])[..h.ports.len()].iter().fold(E::ZERO, |acc, &e| acc ^ e);
         let oh = (0..self.widths.len()).fold(E::ZERO, |acc, i| {
             acc ^ (coins.alpha[k][i] * mirror_pi(&r[self.chunk_shift(i)..self.chunk_shift(i) + self.widths[i]]))
         });
-        access + rv * coins.lambda2 + V::from(coins.lambda * live * oh)
+        coins.lambda * live * oh
+    }
+
+    /// `access ^ lambda2 rv ^ lambda live sum_i alpha_i pi(r_i)` for the hosts `ks`: one host's
+    /// target on its shares (Lean `rowTargetRs`), or every host's on the index side's `access` and
+    /// `rv` (Lean `PLink.targetAll`).
+    fn row_target<V: Val<E>>(&self, coins: &Coins<E>, ks: core::ops::Range<usize>, access: V, rv: V, r: &[E]) -> V {
+        let mirrors = ks.fold(E::ZERO, |acc, k| acc ^ self.row_mirror_target(coins, k, r));
+        access + rv * coins.lambda2 + V::from(mirrors)
+    }
+
+    /// Variables of the one row sum-check of a link with shared rounds: the most a host has.
+    fn shared_row_vars(&self) -> usize {
+        self.hosts.iter().map(LinkHost::row_vars).max().unwrap_or(0)
+    }
+
+    /// What multiplies host `k`'s row summand at the end of the one row sum-check at `point`:
+    /// `eq(tau_k, point_<n_k)` and the selector `prod_{j >= n_k} (1 + point_j)` of the zero suffix
+    /// (Lean `PanZk.Zkvm.HiddenPointer.hostScale`).
+    fn shared_row_scale(&self, coins: &Coins<E>, k: usize, point: &[E]) -> E {
+        let (own, past) = point.split_at(self.hosts[k].row_vars());
+        past.iter().fold(eq_eval(&coins.tau[k], own), |acc, &x| acc * (E::ONE ^ x))
     }
 
     /// The claim on each part at its entry point `r_<w_k`: the gather of its columns' words with
@@ -2152,20 +2377,22 @@ impl<E: ChallengeField> Coprocessor<E> for PointerLinkCo<E> {
         let tg = &self.target;
         let (w, d) = (tg.entry_vars(), self.widths.len());
         let batch = |free_vars: usize| 2 * free_vars + 1;
-        // `rv`, `index_rounds`, a value per part, `access`, and one claim batch per part.
-        let mut sends = 1 + 2 * w + tg.parts.len() + 1;
-        for part in &tg.parts {
-            let free = layout.segments().get(part.seg.0).map_or(0, |s| s.vars.saturating_sub(part.entry_vars));
-            sends += batch(free);
-        }
+        let part_free = |part: &TargetPart| layout.segments().get(part.seg.0).map_or(0, |s| s.vars.saturating_sub(part.entry_vars));
         let row_deg = self.row_degree();
-        for h in &self.hosts {
-            // `[share_access, share_rv]`, `row_rounds`, `[en, val, chunk, mirror]`, host batch, ptr batch.
-            sends += 2 + h.row_vars() * row_deg + (2 + 2 * d);
-            sends += if self.shared_batches { 2 } else { batch(h.stride_vars) + batch(BIT_VARS) };
-        }
+        // `rv`, `index_rounds`, a value per part, `access`.
+        let mut sends = 1 + 2 * w + tg.parts.len() + 1;
         if self.shared_batches {
-            sends += 2 * self.hosts.iter().map(|h| h.stride_vars.max(BIT_VARS)).max().unwrap_or(0);
+            // The one row sum-check; `[en, val, chunk, mirror]` a host; the one claim batch; a value a segment.
+            let batch_vars = tg.parts.iter().map(part_free).chain(self.hosts.iter().map(|h| h.stride_vars.max(BIT_VARS))).max().unwrap_or(0);
+            sends += self.shared_row_vars() * row_deg + self.hosts.len() * (2 + 2 * d);
+            sends += 2 * batch_vars + tg.parts.len() + 2 * self.hosts.len();
+        } else {
+            // One claim batch per part; per host `[share_access, share_rv]`, `row_rounds`,
+            // `[en, val, chunk, mirror]`, host batch, ptr batch.
+            sends += tg.parts.iter().map(|part| batch(part_free(part))).sum::<usize>();
+            for h in &self.hosts {
+                sends += 2 + h.row_vars() * row_deg + (2 + 2 * d) + batch(h.stride_vars) + batch(BIT_VARS);
+            }
         }
         // 1 index final (`access * M~(r)`) + per host: `(d - 1)` chunk product chain + `1` (`en * ...`) + `d` mirrors.
         let products = 1 + 2 * d * self.hosts.len();
@@ -2254,11 +2481,18 @@ impl<E: ChallengeField> Coprocessor<E> for PointerLinkCo<E> {
         let sent_access = tx.send(LABEL_INDEX_FINALS, &[access_r])[0];
         lap("link/part-evals");
         let mut claims = Vec::new();
+        let part_claims = self.target_claims(layout, &coins, &r, &t_vals);
         let mut target_batches = Vec::with_capacity(tg.parts.len());
-        for (g, m) in self.target_claims(layout, &coins, &r, &t_vals).iter().zip(lanes) {
-            let (b, c) = Self::prove_batch_in(table, g, Some(m), tx);
-            target_batches.push(b);
-            claims.push(c);
+        // The parts' lane values: the `m` of their claims, in their own batches here or in the one shared batch.
+        let mut part_folds = Vec::new();
+        if self.shared_batches {
+            part_folds = lanes;
+        } else {
+            for (g, m) in part_claims.iter().zip(lanes) {
+                let (b, c) = Self::prove_batch_in(table, g, Some(m), tx);
+                target_batches.push(b);
+                claims.push(c);
+            }
         }
         lap("link/target-batches");
 
@@ -2273,39 +2507,42 @@ impl<E: ChallengeField> Coprocessor<E> for PointerLinkCo<E> {
             .collect();
         // Every host's shares, absorbed before `lambda` and `lambda2` are drawn (see
         // `draw_row_coins`). The access share is `sum_row eq(tau_k, row) mu_k en prod_i chunk_i`, read
-        // off the enabled pointers.
+        // off the enabled pointers. With shared rounds the hosts send none: the one row sum-check
+        // starts from `access` and `rv` themselves, which the transcript has.
         let mut shares = Vec::with_capacity(self.hosts.len());
-        for (k, h) in self.hosts.iter().enumerate() {
-            let host = table.segment(h.seg);
-            let ptrs = table.segment(h.ptr_seg);
-            let (lane_words, pv) = (1usize << (h.stride_vars - BIT_VARS), h.port_vars());
-            let eq_tau_k = StreamingEq::new(&coins.tau[k]);
-            let sum = par::fold_range(
-                1 << h.lane_vars,
-                256,
-                || E::ZERO,
-                |mut sum, lane| {
-                    let lw = &host[lane * lane_words..(lane + 1) * lane_words];
-                    for (p, port) in h.ports.iter().enumerate() {
-                        if lw[port.en_word] & 1 == 1 {
-                            let row = (lane << pv) | p;
-                            let chunks = specs.iter().zip(&chunk_eqs);
-                            sum ^= chunks.fold(eq_tau_k.eval_at(row), |acc, (spec, (e_r, _))| acc * compress(e_r, spec.bits(ptrs[row])));
+        if !self.shared_batches {
+            for (k, h) in self.hosts.iter().enumerate() {
+                let host = table.segment(h.seg);
+                let ptrs = table.segment(h.ptr_seg);
+                let (lane_words, pv) = (1usize << (h.stride_vars - BIT_VARS), h.port_vars());
+                let eq_tau_k = StreamingEq::new(&coins.tau[k]);
+                let sum = par::fold_range(
+                    1 << h.lane_vars,
+                    256,
+                    || E::ZERO,
+                    |mut sum, lane| {
+                        let lw = &host[lane * lane_words..(lane + 1) * lane_words];
+                        for (p, port) in h.ports.iter().enumerate() {
+                            if lw[port.en_word] & 1 == 1 {
+                                let row = (lane << pv) | p;
+                                let chunks = specs.iter().zip(&chunk_eqs);
+                                sum ^= chunks.fold(eq_tau_k.eval_at(row), |acc, (spec, (e_r, _))| acc * compress(e_r, spec.bits(ptrs[row])));
+                            }
                         }
-                    }
-                    sum
-                },
-                |a, b| a ^ b,
-            );
-            let sent = tx.send(LABEL_SHARES, &[coins.mu[k] * sum, host_rvs[k]]);
-            shares.push((sent[0], sent[1]));
+                        sum
+                    },
+                    |a, b| a ^ b,
+                );
+                let sent = tx.send(LABEL_SHARES, &[coins.mu[k] * sum, host_rvs[k]]);
+                shares.push((sent[0], sent[1]));
+            }
         }
         coins.lambda = tx.draw_challenge();
         coins.lambda2 = tx.draw_challenge();
         lap("link/shares");
         // A host's compact rows (`en`, pre-combined `v`, `chunk[0..d]`, `mirror[0..d]`), never
         // `eq(tau_k, .)` or `nc` separate coordinate tables: made where the row sum-check reads them,
-        // so that one host's are in memory at a time, and a large host's never whole.
+        // so that a large host's are never whole before its first rounds have folded them.
         let fill_rows = |h: &LinkHost, first: usize, cols: &mut RowCols<E>| {
             let host = table.segment(h.seg);
             let ptrs = table.segment(h.ptr_seg);
@@ -2326,64 +2563,73 @@ impl<E: ChallengeField> Coprocessor<E> for PointerLinkCo<E> {
                 }
             }
         };
-        let mut hosts = Vec::with_capacity(self.hosts.len());
-        let mut pending = Vec::new();
-        let mut folds = Vec::new();
-        for (k, (h, (share_access, share_rv))) in self.hosts.iter().zip(shares).enumerate() {
+        let fills: Vec<_> = self.hosts.iter().map(|h| move |first: usize, cols: &mut RowCols<E>| fill_rows(h, first, cols)).collect();
+        let row_prover = |k: usize| {
+            let h = &self.hosts[k];
             let (host_words, lane_words) = (table.segment(h.seg), 1usize << (h.stride_vars - BIT_VARS));
             let en_all_one = h.ports.len() == 1 << h.port_vars()
                 && host_words.chunks_exact(lane_words).all(|lw| h.ports.iter().all(|port| lw[port.en_word] & 1 == 1));
-            let (row_rounds, point, en_val, v_val, chunk_vals, mirror_vals) = prove_row_sumcheck_gruen(
-                &coins.tau[k],
-                coins.mu[k],
-                coins.lambda,
-                coins.lambda2,
-                &coins.alpha[k],
-                en_all_one,
-                &|first, cols| fill_rows(h, first, cols),
-                tx,
-            );
+            RowProver::new(&coins.tau[k], coins.mu[k], coins.lambda, coins.lambda2, &coins.alpha[k], en_all_one, &fills[k])
+        };
+        let host_proof = |row_rounds: Vec<Vec<E>>, shares: (E, E), sent_vals: &[E], host_batch: ClaimBatchProof<E>, ptr_batch: ClaimBatchProof<E>| HostLinkProof {
+            access: shares.0,
+            rv: shares.1,
+            row_rounds,
+            en: sent_vals[0],
+            val: sent_vals[1],
+            chunk: sent_vals[2..2 + d].to_vec(),
+            mirror: sent_vals[2 + d..].to_vec(),
+            host_batch,
+            ptr_batch,
+        };
+        let mut hosts = Vec::with_capacity(self.hosts.len());
+        if self.shared_batches {
+            let (row, point, finals) = prove_rows_shared((0..self.hosts.len()).map(row_prover).collect(), self.row_degree(), tx);
+            lap("link/row-sumcheck");
+            let mut pending = Vec::with_capacity(self.hosts.len());
+            let mut folds = Vec::with_capacity(self.hosts.len());
+            let mut sent = Vec::with_capacity(self.hosts.len());
+            for (k, (h, (en_val, v_val, chunk_vals, mirror_vals))) in self.hosts.iter().zip(finals).enumerate() {
+                let own = &point[..h.row_vars()];
+                let vals: Vec<E> = [en_val, v_val].into_iter().chain(chunk_vals).chain(mirror_vals).collect();
+                let sent_vals = tx.send(LABEL_ROW_FINALS, &vals);
+                folds.push(fold_shared(table.segment(h.seg), h.lane_vars + h.stride_vars, h.stride_vars, &own[h.port_vars()..]));
+                pending.push(self.row_claims(&coins, k, &r, own, &vals));
+                sent.push(sent_vals);
+            }
+            let (batch, values) = shared::prove(table, &part_claims, part_folds, &pending, folds, tx, &mut claims);
+            lap("link/row-batches");
+            let value = |value: E| ClaimBatchProof { rounds: Vec::new(), value };
+            let (part_values, host_values) = values.split_at(tg.parts.len());
+            target_batches.extend(part_values.iter().map(|&v| value(v)));
+            for (sent_vals, v) in sent.iter().zip(host_values.chunks_exact(2)) {
+                hosts.push(host_proof(Vec::new(), (E::ZERO, E::ZERO), sent_vals, value(v[0]), value(v[1])));
+            }
+            let shared = Some(SharedRounds { row, batch });
+            return Ok((PointerLinkProof { rv: sent_rv, index_rounds, t_vals: sent_t_vals, access: sent_access, target_batches, hosts, shared }, claims));
+        }
+        for (k, (h, shares)) in self.hosts.iter().zip(shares).enumerate() {
+            let (row_rounds, point, (en_val, v_val, chunk_vals, mirror_vals)) = prove_rows_own(row_prover(k), tx);
             // `m` of the host's claim batch. A host of one lane has none: its claim batch reads the
             // words ([`prove_lane_gathers_in`]).
             let rho = &point[h.port_vars()..];
-            let one_lane = h.lane_vars == 0 && !self.shared_batches;
+            let one_lane = h.lane_vars == 0;
             let m_host = if one_lane { Vec::new() } else { fold_shared(table.segment(h.seg), h.lane_vars + h.stride_vars, h.stride_vars, rho) };
             let vals: Vec<E> = [en_val, v_val].into_iter().chain(chunk_vals).chain(mirror_vals).collect();
             let sent_vals = tx.send(LABEL_ROW_FINALS, &vals);
             lap("link/row-sumcheck");
             let (host_g, ptr_g) = self.row_claims(&coins, k, &r, &point, &vals);
-            let (host_batch, ptr_batch) = if self.shared_batches {
-                pending.push((host_g, ptr_g));
-                folds.push(m_host);
-                let empty = ClaimBatchProof { rounds: Vec::new(), value: E::ZERO };
-                (empty.clone(), empty)
+            let (host_batch, hc) = if one_lane {
+                prove_lane_gathers_in(table, &host_g, tx)
             } else {
-                let (host_batch, hc) = if one_lane {
-                    prove_lane_gathers_in(table, &host_g, tx)
-                } else {
-                    Self::prove_batch_in(table, &host_g, Some(m_host), tx)
-                };
-                let (ptr_batch, pc) = Self::prove_batch_in(table, &ptr_g, None, tx);
-                claims.extend([hc, pc]);
-                (host_batch, ptr_batch)
+                Self::prove_batch_in(table, &host_g, Some(m_host), tx)
             };
-            hosts.push(HostLinkProof {
-                access: share_access,
-                rv: share_rv,
-                row_rounds,
-                en: sent_vals[0],
-                val: sent_vals[1],
-                chunk: sent_vals[2..2 + d].to_vec(),
-                mirror: sent_vals[2 + d..].to_vec(),
-                host_batch,
-                ptr_batch,
-            });
+            let (ptr_batch, pc) = Self::prove_batch_in(table, &ptr_g, None, tx);
+            claims.extend([hc, pc]);
+            hosts.push(host_proof(row_rounds, shares, &sent_vals, host_batch, ptr_batch));
             lap("link/row-batches");
         }
-        if self.shared_batches {
-            shared::prove(table, &pending, folds, &mut hosts, tx, &mut claims);
-        }
-        Ok((PointerLinkProof { rv: sent_rv, index_rounds, t_vals: sent_t_vals, access: sent_access, target_batches, hosts }, claims))
+        Ok((PointerLinkProof { rv: sent_rv, index_rounds, t_vals: sent_t_vals, access: sent_access, target_batches, hosts, shared: None }, claims))
     }
 
     fn verify_in<A: Algebra<E>>(
@@ -2400,6 +2646,7 @@ impl<E: ChallengeField> Coprocessor<E> for PointerLinkCo<E> {
             || proof.t_vals.len() != n_parts
             || proof.target_batches.len() != n_parts
             || proof.hosts.iter().any(|hp| hp.chunk.len() != d || hp.mirror.len() != d)
+            || proof.shared.is_some() != self.shared_batches
         {
             return Err(PointerLinkError::ProofShape);
         }
@@ -2415,7 +2662,43 @@ impl<E: ChallengeField> Coprocessor<E> for PointerLinkCo<E> {
             return Err(PointerLinkError::IndexFinal);
         }
         let mut claims = Vec::with_capacity(n_parts + 2 * self.hosts.len());
-        for (g, b) in self.target_claims(layout, &coins, &r, &t_vals).iter().zip(&proof.target_batches) {
+        let part_claims = self.target_claims(layout, &coins, &r, &t_vals);
+        let row_vals = |hp: &HostLinkProof<E>| -> Vec<E> { [&hp.en, &hp.val].into_iter().chain(&hp.chunk).chain(&hp.mirror).copied().collect() };
+        if let Some(shared) = &proof.shared {
+            // A host has no share and no round of its own, and a segment's batch is its value.
+            let bare = |b: &ClaimBatchProof<E>| b.rounds.is_empty();
+            if proof.target_batches.iter().any(|b| !bare(b))
+                || proof.hosts.iter().any(|hp| {
+                    hp.access != E::ZERO || hp.rv != E::ZERO || !hp.row_rounds.is_empty() || !bare(&hp.host_batch) || !bare(&hp.ptr_batch)
+                })
+            {
+                return Err(PointerLinkError::ProofShape);
+            }
+            Self::draw_row_coins(&mut coins, t);
+            let target = self.row_target(&coins, 0..self.hosts.len(), access, rv, &r);
+            let (point, reduced) = hidden::verify_rounds(a, t, LABEL_ROW, target, &shared.row, self.shared_row_vars(), self.row_degree())
+                .ok_or(PointerLinkError::ProofShape)?;
+            let mut end = reduced;
+            let mut pending = Vec::with_capacity(self.hosts.len());
+            for (k, (h, hp)) in self.hosts.iter().zip(&proof.hosts).enumerate() {
+                let vals = a.recv(t, LABEL_ROW_FINALS, &row_vals(hp));
+                let summand = self.row_summand(a, &coins, k, &vals);
+                end = end + summand * self.shared_row_scale(&coins, k, &point);
+                pending.push(self.row_claims(&coins, k, &r, &point[..h.row_vars()], &vals));
+            }
+            if !a.zero(end) {
+                return Err(PointerLinkError::RowFinal);
+            }
+            let values: Vec<E> = proof
+                .target_batches
+                .iter()
+                .map(|b| b.value)
+                .chain(proof.hosts.iter().flat_map(|hp| [hp.host_batch.value, hp.ptr_batch.value]))
+                .collect();
+            shared::verify(layout, &part_claims, &pending, &shared.batch, &values, a, t, &mut claims)?;
+            return Ok(claims);
+        }
+        for (g, b) in part_claims.iter().zip(&proof.target_batches) {
             claims.push(Self::verify_batch_in(a, layout, g, b, t)?);
         }
 
@@ -2433,27 +2716,18 @@ impl<E: ChallengeField> Coprocessor<E> for PointerLinkCo<E> {
             return Err(PointerLinkError::Shares);
         }
         Self::draw_row_coins(&mut coins, t);
-        let mut pending = Vec::new();
         for (k, ((h, hp), (sh_access, sh_rv))) in self.hosts.iter().zip(&proof.hosts).zip(shares).enumerate() {
-            let target = self.row_target(&coins, k, sh_access, sh_rv, &r);
+            let target = self.row_target(&coins, k..k + 1, sh_access, sh_rv, &r);
             let (point, reduced) = hidden::verify_rounds(a, t, LABEL_ROW, target, &hp.row_rounds, h.row_vars(), self.row_degree())
                 .ok_or(PointerLinkError::ProofShape)?;
-            let raw_vals: Vec<E> = [&hp.en, &hp.val].into_iter().chain(&hp.chunk).chain(&hp.mirror).copied().collect();
-            let vals = a.recv(t, LABEL_ROW_FINALS, &raw_vals);
+            let vals = a.recv(t, LABEL_ROW_FINALS, &row_vals(hp));
             let summand = self.row_summand(a, &coins, k, &vals);
             if !a.zero(reduced + summand * eq_eval(&coins.tau[k], &point)) {
                 return Err(PointerLinkError::RowFinal);
             }
             let (host_g, ptr_g) = self.row_claims(&coins, k, &r, &point, &vals);
-            if self.shared_batches {
-                pending.push((host_g, ptr_g));
-            } else {
-                claims.push(Self::verify_batch_in(a, layout, &host_g, &hp.host_batch, t)?);
-                claims.push(Self::verify_batch_in(a, layout, &ptr_g, &hp.ptr_batch, t)?);
-            }
-        }
-        if self.shared_batches {
-            shared::verify(layout, &pending, &proof.hosts, a, t, &mut claims)?;
+            claims.push(Self::verify_batch_in(a, layout, &host_g, &hp.host_batch, t)?);
+            claims.push(Self::verify_batch_in(a, layout, &ptr_g, &hp.ptr_batch, t)?);
         }
         Ok(claims)
     }

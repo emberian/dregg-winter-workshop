@@ -67,6 +67,7 @@ import Dsig.Piop.PointerLinkBinExt
 import Dsig.Piop.PointerLinkRows
 import Dsig.Piop.PointerLinkZk
 import Dsig.Piop.PointerLinkParts
+import Dsig.Piop.ZeroSuffix
 import Dsig.Kripke.ModalFixpoint
 import Dsig.Automata.Compositional
 import Dsig.Automata.DcborTreeAut

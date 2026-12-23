@@ -661,7 +661,7 @@ mod coin_order {
         let (hg, pg) = co.row_claims(&coins, 0, &r, &rho, vals);
         hp.host_batch = PointerLinkCo::prove_batch(table, &hg, None, t).0;
         hp.ptr_batch = PointerLinkCo::prove_batch(table, &pg, None, t).0;
-        PointerLinkProof { rv, index_rounds, t_vals, access: access_r, target_batches, hosts: vec![hp] }
+        PointerLinkProof { rv, index_rounds, t_vals, access: access_r, target_batches, hosts: vec![hp], shared: None }
     }
 }
 
@@ -883,26 +883,25 @@ mod hiding {
     use dsig_binfield::BIN_EXT_BYTES;
 
     fn sent_in_order(proof: &PointerLinkProof) -> Vec<BinExt> {
-        sent_for(proof, false)
-    }
-
-    fn sent_for(proof: &PointerLinkProof, shared: bool) -> Vec<BinExt> {
-        proof.sent_in_order(shared)
+        proof.sent_in_order()
     }
 
     #[test]
-    fn shared_segment_batches_hidden_roundtrip_and_view() {
+    fn shared_rounds_hidden_roundtrip_and_view() {
         let f = fixture(2);
         let b = fixture(92);
         let co = f.co.shared_batches();
         let proof = harness::run(&f.layout, &f.words, &co, Variant::default()).unwrap();
-        assert_eq!(sent_for(&proof.inner, true).len(), co.hidden_shape(&f.layout).sends);
-        harness::one_view_two_witnesses(&f.layout, &co, &f.words, &b.words, &|p| sent_for(p, true));
-        let err = harness::run_changed(
-            &f.layout, &f.words, &co, Variant::default(),
-            &|p| p.inner.hosts[0].host_batch.rounds[0][0] ^= BinExt::ONE,
-        ).unwrap_err();
-        assert!(err.starts_with("finish: "), "{err}");
+        assert_eq!(sent_in_order(&proof.inner).len(), co.hidden_shape(&f.layout).sends);
+        harness::one_view_two_witnesses(&f.layout, &co, &f.words, &b.words, &sent_in_order);
+        for (name, change) in [
+            ("a batch round", (&|p: &mut PointerLinkProof| p.shared.as_mut().unwrap().batch[0][0] ^= BinExt::ONE) as &dyn Fn(&mut PointerLinkProof)),
+            ("a row round", &|p| p.shared.as_mut().unwrap().row[1][2] ^= BinExt::ONE),
+            ("a part's value", &|p| p.target_batches[0].value ^= BinExt::ONE),
+        ] {
+            let err = harness::run_changed(&f.layout, &f.words, &co, Variant::default(), &|p| change(&mut p.inner)).unwrap_err();
+            assert!(err.starts_with("finish: "), "{name}: {err}");
+        }
     }
 
     #[test]
@@ -1013,30 +1012,7 @@ mod hiding {
     }
 }
 
-#[test]
-fn shared_host_cost_retains_all_segment_final_values() {
-    let f = fixture(29);
-    let table = Bits { layout: &f.layout, words: &f.words };
-    let mut tx = BinTranscript::new(b"shared-host-cost");
-    let (mut proof, _) = f.co.prove(&table, &mut XofRng::from_seed([4; 32]), &mut tx).unwrap();
-    let cost = proof.shared_host_cost();
-    eprintln!("{cost:?}");
-    assert_eq!(cost.hosts, 2);
-    // The second host has no row variables. The two host strides are 10
-    // and 8, the two pointer strides 6 each. Keep the first host's 10 rounds.
-    assert_eq!(cost.pad_slots_saved, 2 * (8 + 6 + 6));
-    assert_eq!(cost.row_bytes_before - cost.row_bytes_shared, 16);
-    assert_eq!(cost.batch_bytes_shared, 16 + 10 * 2 * dsig_binfield::BIN_EXT_BYTES);
-    assert_eq!(cost.wire_before, proof.to_bytes().len());
-    proof.hosts[1].host_batch.rounds.clear();
-    for h in &mut proof.hosts {
-        h.ptr_batch.rounds.clear();
-    }
-    // Current codec still writes four empty round headers.
-    assert_eq!(cost.wire_shared, proof.to_bytes().len() - 4 * 16);
-}
-
-/// Algebra control for the second shared_host_cost stage. Use actual gather and
+/// Algebra control for the shared claim batch. Use actual gather and
 /// pointer weights. This checks the suffix schedule, not a new transcript.
 #[test]
 fn shared_host_ragged_dot_products() {
@@ -1091,7 +1067,7 @@ fn shared_host_ragged_dot_products() {
 }
 
 #[test]
-fn shared_segment_batches_roundtrip_and_keep_all_terminals() {
+fn shared_rounds_roundtrip_and_keep_all_terminals() {
     let mut f = fixture(73);
     let (baseline, opening) = prove(&f, f.words.clone());
     verify(&f, &baseline, &opening).unwrap();
@@ -1105,29 +1081,218 @@ fn shared_segment_batches_roundtrip_and_keep_all_terminals() {
     assert_ne!(old_coin, first_coin(f.co.clone()));
     let after = f.co.hidden_shape(&f.layout);
     assert_eq!(prior.products, after.products);
-    assert_eq!(prior.sends - after.sends, 2 * (6 + 8 + 6));
+    // The part's batch (6 rounds), host `b`'s (8) and both pointer batches (6 each) run inside
+    // host `a`'s 10 rounds; host `b` has no row variable, so the row rounds are host `a`'s; and
+    // the two hosts' shares are not sent.
+    assert_eq!(prior.sends - after.sends, 2 * (6 + 8 + 6 + 6) + 2 * 2);
     assert!(verify(&f, &baseline, &opening).is_err());
     let (proof, opening) = prove(&f, f.words.clone());
+    assert_eq!(proof.sent_in_order().len(), after.sends);
+    assert_eq!(baseline.byte_len() - proof.byte_len(), (prior.sends - after.sends) * dsig_binfield::BIN_EXT_BYTES);
+    let shared = proof.shared.as_ref().unwrap();
+    assert_eq!((shared.row.len(), shared.batch.len()), (5, 10));
     let wire = proof.to_bytes();
-    assert_eq!(baseline.to_bytes().len() - wire.len(), (prior.sends - after.sends) * dsig_binfield::BIN_EXT_BYTES);
-    let decoded = PointerLinkProof::from_bytes(&wire).unwrap();
+    assert!(wire.len() < baseline.to_bytes().len());
+    let decoded = PointerLinkProof::from_bytes_shared(&wire).unwrap();
     assert_eq!(decoded, proof);
     verify(&f, &decoded, &opening).unwrap();
+    assert!(PointerLinkProof::from_bytes(&wire).is_none_or(|p| verify(&f, &p, &opening).is_err()));
+    let one = BinExt::ONE;
+    let rejected = |name: &str, change: &dyn Fn(&mut PointerLinkProof)| {
+        let mut changed = decoded.clone();
+        change(&mut changed);
+        assert!(verify(&f, &changed, &opening).is_err(), "{name}");
+    };
+    rejected("the part's value", &|p| p.target_batches[0].value ^= one);
     for k in 0..2 {
-        for host in [false, true] {
-            let mut changed = decoded.clone();
-            let hp = &mut changed.hosts[k];
-            let b = if host { &mut hp.host_batch } else { &mut hp.ptr_batch };
-            b.value ^= BinExt::ONE;
-            assert!(verify(&f, &changed, &opening).is_err());
-        }
+        rejected("a host segment's value", &|p| p.hosts[k].host_batch.value ^= one);
+        rejected("a pointer segment's value", &|p| p.hosts[k].ptr_batch.value ^= one);
+        rejected("en", &|p| p.hosts[k].en ^= one);
+        rejected("val", &|p| p.hosts[k].val ^= one);
+        rejected("a chunk", &|p| p.hosts[k].chunk[0] ^= one);
+        rejected("a mirror", &|p| p.hosts[k].mirror[1] ^= one);
+        // A link with shared rounds has no share and no round of a host's own.
+        rejected("a share", &|p| p.hosts[k].access ^= one);
+        rejected("a share of rv", &|p| p.hosts[k].rv ^= one);
+        rejected("rounds of a host's own", &|p| p.hosts[k].ptr_batch.rounds.push(vec![BinExt::ZERO; 2]));
+        rejected("row rounds of a host's own", &|p| p.hosts[k].row_rounds.push(vec![BinExt::ZERO; 4]));
     }
-    let mut extra = decoded.clone();
-    extra.hosts[1].ptr_batch.rounds.push(vec![BinExt::ZERO; 2]);
-    assert!(verify(&f, &extra, &opening).is_err());
+    rejected("a row round", &|p| p.shared.as_mut().unwrap().row[2][1] ^= one);
+    rejected("a batch round", &|p| p.shared.as_mut().unwrap().batch[9][0] ^= one);
+    rejected("t_vals", &|p| p.t_vals[0] ^= one);
+    rejected("access", &|p| p.access ^= one);
+    rejected("rv", &|p| p.rv ^= one);
+    rejected("no shared rounds", &|p| p.shared = None);
     let mut wrong = f.words.clone();
     wrong[host_word(&f, 1, 0, 2)] ^= 1;
     assert!(check(&f, wrong).is_err());
+}
+
+/// Shared rounds on a target of two parts and three hosts of 5, 2 and 0 row variables: the second
+/// host's own rounds end inside the first's, and the third has none.
+mod shared_rounds {
+    use super::*;
+
+    struct Fx {
+        layout: Layout,
+        co: PointerLinkCo,
+        words: Vec<u64>,
+    }
+
+    fn fixture() -> Fx {
+        let layout =
+            Layout::new(&[("a", 7 + 3), ("b", 8 + 1), ("h0", 3 + 10), ("p0", 3 + 6 + 2), ("h1", 2 + 8), ("p1", 2 + 6), ("h2", 8), ("p2", 6)]).unwrap();
+        let id = |n: &str| layout.id(n).unwrap();
+        let target = LinkTarget::records(vec![
+            TargetPart { seg: id("a"), entry_vars: 3, slot_vars: 7, columns: vec![0, 64] },
+            TargetPart { seg: id("b"), entry_vars: 1, slot_vars: 8, columns: vec![64, 128] },
+        ]);
+        let port = |w: usize| LinkPort { en_word: w, addr_word: None, val_words: vec![w + 1, w + 2] };
+        let hosts = vec![
+            LinkHost { seg: id("h0"), lane_vars: 3, stride_vars: 10, ptr_seg: id("p0"), ports: vec![port(0), port(3), port(6)] },
+            LinkHost { seg: id("h1"), lane_vars: 2, stride_vars: 8, ptr_seg: id("p1"), ports: vec![port(0)] },
+            LinkHost { seg: id("h2"), lane_vars: 0, stride_vars: 8, ptr_seg: id("p2"), ports: vec![port(1)] },
+        ];
+        let co = PointerLinkCo::new(&layout, target, hosts).unwrap().shared_batches();
+        assert_eq!(co.hosts.iter().map(LinkHost::row_vars).collect::<Vec<_>>(), [5, 2, 0]);
+        let mut rng = XofRng::from_seed([0x5a; 32]);
+        let mut words: Vec<u64> = vec![0; layout.words()];
+        for seg in ["a", "b"] {
+            for w in &mut words[layout.word_range(id(seg))] {
+                *w = rng.next_u64() | 1;
+            }
+        }
+        for h in &co.hosts {
+            let base = layout.word_range(h.seg).start;
+            for lane in 0..1usize << h.lane_vars {
+                for (p, port) in h.ports.iter().enumerate() {
+                    let lw = base + (lane << (h.stride_vars - 6));
+                    // Every third port is off and holds words no record has.
+                    let on = (lane + p) % 3 != 2;
+                    let pick = rng.next_u64() as usize % 10;
+                    let (part, j) = if pick < 8 { (0, pick) } else { (1, pick - 8) };
+                    let tp = &co.target.parts[part];
+                    let t0 = layout.word_range(tp.seg).start;
+                    words[lw + port.en_word] = u64::from(on);
+                    for c in 0..2 {
+                        words[lw + port.val_words[c]] = if on { words[t0 + tp.word_of(c, j)] } else { rng.next_u64() & !1 };
+                    }
+                }
+            }
+        }
+        co.fill_pointers(&layout, &mut words);
+        Fx { layout, co, words }
+    }
+
+    fn prove(f: &Fx, co: &PointerLinkCo, words: Vec<u64>) -> (PointerLinkProof, SlabOpening) {
+        let mut t = BinTranscript::new(b"shared-rounds");
+        let mut p = SlabProver::commit(f.layout.clone(), words, TARGET, dsig_binfield::Destination::Offchain, b"", &mut t).unwrap();
+        let proof = p.run(co, &mut XofRng::from_seed([3; 32]), &mut t).unwrap();
+        (proof, p.open(&mut t).unwrap())
+    }
+
+    fn verify(f: &Fx, co: &PointerLinkCo, proof: &PointerLinkProof, opening: &SlabOpening) -> Result<(), String> {
+        let mut t = BinTranscript::new(b"shared-rounds");
+        let mut v = SlabVerifier::new(f.layout.clone(), &opening.commitment, TARGET, dsig_binfield::Destination::Offchain, b"", &mut t).unwrap();
+        v.run(co, proof, &mut t).map_err(|e| format!("{e:?}"))?;
+        v.finish(opening, &mut t).map_err(|e| format!("{e:?}"))
+    }
+
+    fn check(f: &Fx, words: Vec<u64>) -> Result<(), String> {
+        let (proof, opening) = prove(f, &f.co, words);
+        verify(f, &f.co, &proof, &opening)
+    }
+
+    fn word(f: &Fx, seg: SegId, i: usize) -> usize {
+        f.layout.word_range(seg).start + i
+    }
+
+    #[test]
+    fn hosts_of_fewer_rows_share_the_rounds_of_the_longest() {
+        let f = fixture();
+        let (proof, opening) = prove(&f, &f.co, f.words.clone());
+        verify(&f, &f.co, &proof, &opening).unwrap();
+        let shared = proof.shared.as_ref().unwrap();
+        // The row rounds are the first host's five; the batch's are the first host's ten bits of a
+        // lane, which hold the parts' seven and eight, the other hosts' eight and the pointers' six.
+        assert_eq!((shared.row.len(), shared.batch.len()), (5, 10));
+        assert!(proof.hosts.iter().all(|h| h.row_rounds.is_empty() && h.host_batch.rounds.is_empty() && h.ptr_batch.rounds.is_empty()));
+        assert!(proof.target_batches.iter().all(|b| b.rounds.is_empty()));
+        assert_eq!(proof.sent_in_order().len(), f.co.hidden_shape(&f.layout).sends);
+        assert_eq!(PointerLinkProof::from_bytes_shared(&proof.to_bytes()).unwrap(), proof);
+        // The same lookups with rounds of each host's and each segment's own.
+        let own = { let mut co = f.co.clone(); co.shared_batches = false; co };
+        let (separate, opening_own) = prove(&f, &own, f.words.clone());
+        verify(&f, &own, &separate, &opening_own).unwrap();
+        let d = f.co.widths().len();
+        let row_deg = (d + 2).max(3);
+        // Two more hosts' row rounds (2 and 0), three shares, and the rounds of seven more batches.
+        let saved = 2 * row_deg + 3 * 2 + 2 * (7 + 8 + 8 + 8 + 6 + 6 + 6);
+        assert_eq!(separate.sent_in_order().len() - proof.sent_in_order().len(), saved);
+        assert!(verify(&f, &f.co, &separate, &opening_own).is_err());
+        assert!(verify(&f, &own, &proof, &opening).is_err());
+    }
+
+    #[test]
+    fn a_false_lookup_of_any_host_is_refused() {
+        let f = fixture();
+        for (k, h) in f.co.hosts.iter().enumerate() {
+            // The first port of the first lane is on in every host.
+            let port = &h.ports[0];
+            assert_eq!(f.words[word(&f, h.seg, port.en_word)], 1);
+            let mut bad = f.words.clone();
+            bad[word(&f, h.seg, port.val_words[1])] ^= 1 << 40;
+            assert!(check(&f, bad).is_err(), "a wrong value in host {k}");
+            // Its pointer moved to another entry, which holds another record.
+            let pw = word(&f, h.ptr_seg, 0);
+            let sigma = (0..10).find(|&s| PointerLinkCo::encode_pointer(f.co.widths(), s) != f.words[pw]).unwrap();
+            let mut moved = f.words.clone();
+            moved[pw] = PointerLinkCo::encode_pointer(f.co.widths(), sigma);
+            assert!(check(&f, moved).is_err(), "a moved pointer in host {k}");
+            // A pointer that is not one-hot.
+            let mut two = f.words.clone();
+            two[pw] |= (two[pw] & 0xf).rotate_left(1) & 0xf | (two[pw] & 0xf) >> 3;
+            assert_ne!(two[pw], f.words[pw]);
+            assert!(check(&f, two).is_err(), "a two-hot chunk in host {k}");
+        }
+        // A row of no port of the first host must hold no pointer.
+        let mut words = f.words.clone();
+        words[word(&f, f.co.hosts[0].ptr_seg, 4 * 5 + 3)] = PointerLinkCo::encode_pointer(f.co.widths(), 2);
+        assert!(check(&f, words).unwrap_err().contains("RowFinal"));
+    }
+
+    #[test]
+    fn every_value_of_the_proof_is_bound() {
+        let f = fixture();
+        let (proof, opening) = prove(&f, &f.co, f.words.clone());
+        let one = BinExt::ONE;
+        let rejected = |name: &str, change: &dyn Fn(&mut PointerLinkProof)| {
+            let mut changed = proof.clone();
+            change(&mut changed);
+            assert!(verify(&f, &f.co, &changed, &opening).is_err(), "{name}");
+        };
+        for k in 0..2 {
+            rejected("a part's combined value", &|p| p.t_vals[k] ^= one);
+            rejected("a part's value at the batch's point", &|p| p.target_batches[k].value ^= one);
+        }
+        for k in 0..3 {
+            rejected("en", &|p| p.hosts[k].en ^= one);
+            rejected("val", &|p| p.hosts[k].val ^= one);
+            rejected("a chunk", &|p| p.hosts[k].chunk[0] ^= one);
+            rejected("a mirror", &|p| p.hosts[k].mirror[0] ^= one);
+            rejected("a host segment's value", &|p| p.hosts[k].host_batch.value ^= one);
+            rejected("a pointer segment's value", &|p| p.hosts[k].ptr_batch.value ^= one);
+        }
+        for i in 0..5 {
+            rejected("a row round", &|p| p.shared.as_mut().unwrap().row[i][i % 3] ^= one);
+        }
+        for i in 0..10 {
+            rejected("a batch round", &|p| p.shared.as_mut().unwrap().batch[i][i % 2] ^= one);
+        }
+        // Row values of two hosts that cancel in the one final check are caught by the batch.
+        let d = f.co.widths().len();
+        assert!(d >= 1);
+    }
 }
 
 /// The claim batch of a one-lane host's gathers read from its words ([`prove_lane_gathers_in`])

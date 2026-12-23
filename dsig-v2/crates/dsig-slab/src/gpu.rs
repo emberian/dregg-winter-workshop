@@ -786,6 +786,9 @@ pub(crate) fn maybe_start_pointer_link_batch_gpu<E: ChallengeField>(w: &[E], m: 
     Some((session, auto))
 }
 
+/// The device's session of a `PointerLinkCo` row sum-check.
+pub(crate) type RowSession<E> = ServicePointerLinkRowSumcheck<E>;
+
 /// Start a GPU `PointerLinkCo` Gruen row-sumcheck session (fusing upload + round 0 eval).
 pub(crate) fn maybe_start_pointer_link_row_gpu<E: ChallengeField>(
     v_scaled: &[E],
