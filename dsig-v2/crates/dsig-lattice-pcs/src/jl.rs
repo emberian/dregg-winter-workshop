@@ -27,7 +27,7 @@ pub enum TailError {
     Shape,
     LinearLane,
     AjtaiCommitment,
-    /// The shipped final check: some `|z| > FINAL_MAX_ABS`.
+    /// A final coefficient outside its range.
     NormBound,
     /// `||z_final||_2^2` above the plan's bound.
     FinalL2Bound,
@@ -156,8 +156,12 @@ pub fn jl_max_block_sq(p: &[i128]) -> u128 {
 /// `||p_k||_2^2 <= 256 b_sq` for every `JL_ROWS`-row block `p_k` of a stacked projection `p`
 /// (`p.len()` a positive multiple of `JL_ROWS`).
 pub fn jl_blocks_within(p: &[i128], b_sq: u128) -> bool {
-    let bound = b_sq.saturating_mul(256);
-    !p.is_empty() && p.len() % JL_ROWS == 0 && p.chunks(JL_ROWS).all(|blk| norm_sq_i128(blk) <= bound)
+    !p.is_empty() && p.len() % JL_ROWS == 0 && p.chunks(JL_ROWS).all(|blk| jl_block_within(blk, b_sq))
+}
+
+/// `||p||_2^2 <= 256 b_sq`. A bound past `u128` admits nothing: [`norm_sq_i128`] saturates there.
+pub(crate) fn jl_block_within(p: &[i128], b_sq: u128) -> bool {
+    b_sq.checked_mul(256).is_some_and(|bound| norm_sq_i128(p) <= bound)
 }
 
 impl JlMatrix {
@@ -506,5 +510,14 @@ mod tests {
         assert!(unpack_wide(&wider, vals.len()).is_none());
         // Truncated rejected.
         assert!(unpack_wide(&enc[..enc.len() - 1], vals.len()).is_none());
+    }
+
+    #[test]
+    fn a_bound_past_u128_admits_no_projection() {
+        let huge = vec![i128::MAX; JL_ROWS];
+        assert!(!jl_blocks_within(&huge, u128::MAX / 256 + 1));
+        assert!(!jl_blocks_within(&[1; JL_ROWS], u128::MAX));
+        assert!(jl_blocks_within(&[1; JL_ROWS], 1));
+        assert!(!jl_blocks_within(&[2; JL_ROWS], 1));
     }
 }

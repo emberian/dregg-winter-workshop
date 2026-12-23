@@ -5,15 +5,15 @@ import Dsig.Tactics
 # `Dsig.Crypto.Ring71Fold` — Multi-Instance `Ring71` Folding, Cyclo Additive Norm Growth & Conditional Residual Norm Bounds
 
 Mechanizes the algebraic folding identities, Schwartz–Zippel soundness, and conditional witness
-norm-control bounds of `crates/dsig-lattice-pcs/src/fold_ring71.rs` over
+norm-control bounds of `crates/dsig-lattice-pcs/src/micro_payment_fold.rs` over
 `Ring71 = Z_{p61}[X] / Phi_71(X) = K m71`, combining Cyclo-style asymmetric `c_0 = 1` folding
 (`ePrint 2026/359`) with pre-fold Johnson–Lindenstrauss `l_2`-norm checks before invoking `OuterLab`:
 
-1. **Shared-Lane (`FoldMode::SharedLane`) Linear Folding (`sharedLane_fold_sz_28_9_sound`)**:
+1. **Shared-Lane (`PaymentFoldMode::SharedLane`) Linear Folding (`sharedLane_fold_sz_28_9_sound`)**:
    Proves the exact linear residual identity for `K` instances sharing lane `l` with `c_0 = 1, c_1..c_{K-1} ∈ C_{28, 9}`
    and `0` cross terms; if ANY instance `a < K` violates `<l, w_a> ≠ y_a`, strictly fewer than `2^-130`
    (`≤ 1 / |C_{28, 9}|`) of `(C_{28, 9})^{K-1}` tuples satisfy `<l, w_fold> = y_fold`.
-2. **Heterogeneous-Lane (`FoldMode::HeterogeneousLanes`) Quadratic Cross-Term Folding (`hetero_fold_multivar_28_9_sound`)**:
+2. **Heterogeneous-Lane (`PaymentFoldMode::HeterogeneousLanes`) Quadratic Cross-Term Folding (`hetero_fold_multivar_28_9_sound`)**:
    Proves the exact degree-2 multivariate residual identity with public diagonals `y_a` and `K(K-1)/2` symmetric
    off-diagonal cross terms `h_{a,b} = <l_a, w_b> + <l_b, w_a>`; if ANY instance `a < K` violates `<l_a, w_a> ≠ y_a`,
    strictly fewer than `2^-129` (`≤ 2 / |C_{28, 9}|`) of `(C_{28, 9})^{K-1}` tuples satisfy
@@ -49,7 +49,7 @@ norm-control bounds of `crates/dsig-lattice-pcs/src/fold_ring71.rs` over
 6. **Deployed `K = 2, 4, 8, 16` Folding Plans (`deployed_fold_plans_verified`) & Falsifiers**:
    Kernel-checks `delta_0 ≤ 1.0045` (the `Everyday80` tier: BKZ `beta ~ 335`, about 86 bits
    quantum / 98 bits classical Core-SVP, NOT 128-bit) and no-wraparound `< (p61/2)^2` on the
-   conditional pre-extracted residual bound `multiFoldSisBoundSq` matching `fold_ring71.rs` at
+   conditional pre-extracted residual bound `multiFoldSisBoundSq` matching `micro_fold_sis_bound_sq` at
    `n = 256` (`K = 2, 4, 8, 16`) and `n = 1024` (`K = 16`), plus descriptive falsifiers,
    `rewinding_det_exceeds_p61_barrier`, and `#guard_msgs in #audit_iacr_theorems`.
    `deployed_fold_plans_standard128` checks the same plans against `Standard128`
@@ -234,7 +234,7 @@ section HeteroLane
 
 variable {R : Type} [LawfulCommRing R]
 
-/-- Folded RHS in `HeterogeneousLanes` mode (`fold_ring71.rs`):
+/-- Folded RHS in `HeterogeneousLanes` mode (`micro_payment_fold.rs`):
 `y_0 + Σ_{a=1}^{K-1} c_a^2 y_a + Σ_{0 ≤ a < b < K} c_a c_b h_{a,b}`.
 Diagonal terms `y_a` are public; only the `K(K-1)/2` off-diagonal symmetric cross terms are sent. -/
 def evalHeteroFoldedRhs (ys hCross cs : List R) : R :=
@@ -500,7 +500,7 @@ section BatchFolded
 
 variable {R : Type} [LawfulCommRing R]
 
-/-- Lean mirror of `fold_ring71.rs::batch_folded_relation`. -/
+/-- Lean mirror of `micro_payment_fold.rs::batch_folded_relation`. -/
 def batchFoldedLane (A : List (List R)) (lFold : List R) (alpha : R) : List R :=
   vadd lFold (matComb (powsFrom alpha alpha A.length) A)
 
@@ -607,7 +607,7 @@ theorem fold_jl_3copy_instance_sound (m : Nat) (pMod piUMod : List Fp61)
 
 section NormBounds
 
-/-- Exact Lean mirror of `fold_ring71.rs::multi_fold_sis_bound_sq` with `CHAL71_OP2_CEIL = 113`:
+/-- Exact Lean mirror of `micro_payment_fold.rs::micro_fold_sis_bound_sq` (`Everyday80`) with `CHAL71_OP2_CEIL = 113`:
 `(ceilSqrt(jlProvenSq foldBoundSq) + (1 + (k - 1) * 113) * ceilSqrt(jlProvenSq inBoundSq))^2`. -/
 def multiFoldSisBoundSq (k inBoundSq foldBoundSq : Nat) : Nat :=
   let uIn := ceilSqrt (jlProvenSq inBoundSq)
@@ -615,7 +615,8 @@ def multiFoldSisBoundSq (k inBoundSq foldBoundSq : Nat) : Nat :=
   let beta := bExt + (1 + (k - 1) * 113) * uIn
   beta * beta
 
-/-- Exact Lean mirror of `fold_ring71.rs::cyclo_sequential_bound`: `bAcc0 + steps * 113 * bIn`. -/
+/-- The norm bound of `micro_payment_fold.rs::StreamingRing71Accumulator` after `steps` folds of
+equally bounded instances: `bAcc0 + steps * 113 * bIn`. -/
 def cycloSequentialBound (bAcc0 bIn steps : Nat) : Nat :=
   bAcc0 + steps * 113 * bIn
 
@@ -636,7 +637,7 @@ private theorem sqVec_mulPhi71_le_113_sq (n : Nat) (c : Nat → Int) (V : Int) (
   have heq : (113 * 113 : Int) * (V * V) = (113 * V) * (113 * V) := by ac_rfl
   exact Int.le_trans hsum (heq ▸ hmul)
 
-/-- **Conditional multi-instance residual norm bound (`fold_ring71.rs::multi_fold_sis_bound_sq`).**
+/-- **Conditional multi-instance residual norm bound (`micro_payment_fold.rs::micro_fold_sis_bound_sq` (`Everyday80`)).**
 **Scope & Extraction Boundary**: This theorem assumes pre-existing short power-basis lifts
 `w_0, ..., w_{K-1}` (`hw : ∀ b < k, sqVec n 70 (w b) ≤ jlProvenSq inBoundSq`, with `w b j 70 = 0`)
 and a short folded lift `z` (`hz : sqVec n 70 z ≤ jlProvenSq foldBoundSq`), with folding challenges
@@ -797,7 +798,7 @@ end NormBounds
 
 section DeployedFoldPlans
 
-/-- Specification of a deployed `FoldPlan` (`crates/dsig-lattice-pcs/src/fold_ring71.rs`). -/
+/-- The numbers of a `MicroPaymentPlan` (`crates/dsig-lattice-pcs/src/micro_payment_fold.rs`). -/
 structure FoldPlanSpec where
   numInstances : Nat
   witnessLen : Nat
@@ -818,7 +819,7 @@ def foldPlanSoundnessCheck (p : FoldPlanSpec) : Bool :=
   decide (p.betaFoldSq < maxBetaSq71) &&
   sisRankOk71Exact p.betaFoldSq p.commitRank
 
-/-- Exact deployed `FoldPlan` instances matching `fold_ring71.rs` at `n = 256` (`K = 2, 4, 8, 16`)
+/-- The `Everyday80` `MicroPaymentPlan` numbers at `n = 256` (`K = 2, 4, 8, 16`)
 and `n = 1024` (`K = 16`) with ternary input witnesses (`inBoundSq = 70 * n`). -/
 def mkFoldPlanSpec (k n commitRank : Nat) : FoldPlanSpec :=
   let inBoundSq := n * 70

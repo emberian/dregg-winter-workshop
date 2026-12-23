@@ -9,8 +9,8 @@ publish.workspace = true
 default = ["std"]
 # Thread-pool parallelism and OS services on top of `alloc`.
 std = ["alloc", "dsig-field/std"]
-# Heap-allocated prover/verifier surfaces (`OuterLab`, CRS, proofs). Without it only the
-# zero-allocator `ring71` core and the Golomb-Rice codec compile, for Solana SBF programs.
+# The provers and the verifiers that allocate. Without it only the no-heap modules named at the top
+# of `src/lib.rs` compile.
 alloc = ["dsig-field/alloc"]
 vulkan = ["std", "dep:dsig-vulkan"]
 # The batched Keccak GKR of `dsig-keccak-gkr` discharged through the Dovetail lift
@@ -25,7 +25,6 @@ dsig-binfield = { path = "../dsig-binfield", optional = true }
 
 [dev-dependencies]
 dsig-whir = { path = "../dsig-whir" }
-dsig-hypergraph = { path = "../dsig-hypergraph" }
 
 # The workspace lint set, plus `target_os = "solana"` as an expected cfg for SBF scratch paths.
 [lints.rust]

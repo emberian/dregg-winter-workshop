@@ -1,24 +1,18 @@
-//! `dsig-lattice-pcs`: OuterLab71, our own lattice polynomial commitment scheme: a two-tier Ajtai
-//! commitment over the field ring `R_{p61} = Z_{p61}[X] / Phi_71(X) = GF(p61^70)` opened by an
-//! outer-committed `LaBRADOR` recursion with Johnson-Lindenstrauss norm projections and an
-//! exact-`l_2` final round, in the LaBRADOR / Greyhound family. It is not the published Akita
-//! (ePrint 2026/1983, `github.com/LayerZero-Labs/akita`), whose ring, norm argument and proofs
-//! differ; until 2026-12-17 this crate called its own construction "Akita". The comparison and
-//! measurements are in `docs/notes/lattice-akita.md`.
+//! `dsig-lattice-pcs`: OuterLab71, a lattice polynomial commitment scheme in the LaBRADOR /
+//! Greyhound family: a two-tier Ajtai commitment over the field ring
+//! `R_{p61} = Z_{p61}[X] / Phi_71(X) = GF(p61^70)`, opened by an outer-committed `LaBRADOR`
+//! recursion with Johnson-Lindenstrauss norm projections and an exact-`l_2` final round.
 //!
-//! Binding rests on Module-SIS over `Z_{p61}[X] / Phi_71(X)` with every tier and every folding
-//! round sized via [`ring71::sis_rank_ring71_for_tier`] to match [`ring71::SecurityTier`]:
+//! Binding rests on Module-SIS over `Z_{p61}[X] / Phi_71(X)`, with every tier and every folding
+//! round sized via [`ring71::sis_rank_ring71_for_tier`] to a [`ring71::SecurityTier`]:
 //! [`ring71::SecurityTier::Everyday80`] (the default) targets `delta_0 <= 1.0045` (`beta = 335`,
 //! `97.8`-bit classical BDGL16 / `86.1`-bit quantum CL21 Core-SVP), and
 //! [`ring71::SecurityTier::Standard128`] targets `delta_0 <= 1.003409` (`beta = 499`, `145.7`-bit
-//! classical / `128.2`-bit quantum Core-SVP). The retired split ring
-//! `X^64 + 1` is kept only under `#[cfg(test)]` for historical zero-divisor regression tests.
+//! classical / `128.2`-bit quantum Core-SVP).
 //!
-//! `#![no_std]`-compatible: with `default-features = false` only the zero-allocator
-//! [`ring71`] core ([`ring71::Ring71Coeff`], [`ring71::Ring71Ntt`], [`ring71::CHAL71_OP2_CEIL`])
-//! and the [`golomb_rice`] witness codec compile — no heap, no threads, suitable for Solana SBF
-//! verifiers; `alloc` adds the `OuterLab` prover/verifier surfaces, `std` (the default) adds
-//! thread-pool parallelism.
+//! With `default-features = false` the crate is `no_std` without a heap: the [`ring71`] arithmetic,
+//! the [`golomb_rice`] codec, and the [`outer_lab_nostd`] and [`pikkufold`] verifiers with the
+//! [`radix8_ajtai`] arithmetic they read. `alloc` adds the provers, `std` (the default) the threads.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 #![deny(warnings)]
@@ -44,9 +38,6 @@ pub mod keccak_dovetail;
 pub mod fastbool;
 #[cfg(feature = "alloc")]
 pub mod fold_rel;
-#[cfg(all(test, feature = "alloc"))]
-#[allow(dead_code)]
-mod fold_ring71;
 #[cfg(feature = "vulkan")]
 pub mod gpu;
 pub mod golomb_rice;
@@ -79,9 +70,6 @@ pub mod wire;
 
 #[cfg(all(test, feature = "alloc"))]
 mod pcs_tests;
-#[cfg(all(test, feature = "alloc"))]
-#[allow(dead_code)]
-mod ring64;
 
 #[cfg(all(test, feature = "alloc"))]
 mod ring_tests {

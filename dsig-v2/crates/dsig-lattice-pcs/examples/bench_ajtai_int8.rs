@@ -1,5 +1,5 @@
 //! Benchmark of `Ring71` `int8` / `int16` Ajtai leaf commitment (`ajtai_int8.rs`) against the
-//! CRT/NTT path (`commit_fp_ntt`).
+//! CRT/NTT path (`commit_fp`).
 //!
 //! `RUSTFLAGS='-C target-cpu=native' cargo run --release -p dsig-lattice-pcs --example bench_ajtai_int8`
 
@@ -87,7 +87,7 @@ fn bench_scale(log_n: usize) {
         prove_open(&params, &st_simd, &point, &mut tr).unwrap()
     });
     println!(
-        "2^{log_n} ({}x{}, k0={}, k1={}): commit_fp_int16 {c_simd_ms:.1} ms vs commit_fp_ntt {c_ntt_ms:.1} ms | prove {p_ms:.1} ms | proof {:.1} KiB",
+        "2^{log_n} ({}x{}, k0={}, k1={}): commit_fp_int16 {c_simd_ms:.1} ms vs commit_fp {c_ntt_ms:.1} ms | prove {p_ms:.1} ms | proof {:.1} KiB",
         params.shape.m_rows,
         params.shape.n_col,
         params.shape.kappa_0,

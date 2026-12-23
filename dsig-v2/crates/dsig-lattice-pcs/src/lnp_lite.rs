@@ -704,6 +704,8 @@ impl LnpLiteShape {
 /// Upper bound on rejection-sampling retries in Step 2 (`zbar`) and Step 5 (masked opening) of
 /// [`prove_lnp_lite`], guaranteeing termination on malformed or out-of-bounds witnesses.
 pub const LNP_LITE_MAX_TRIALS: u32 = 256;
+/// Restarts of the first projection in Step 1 before the witness is refused as too large.
+pub const LNP_LITE_MAX_PROJ_RESTARTS: u32 = 64;
 
 pub struct LnpLiteCrs {
     /// Transparent seed this CRS was expanded from (bound into every standalone and embedded transcript).
@@ -1496,7 +1498,7 @@ pub fn prove_lnp_lite_tampered<T: WordChannel + Clone>(
         let x = pi.project(&s_coef);
         if !tamper.skip_bounds && x.iter().any(|&v| v.abs() > k) {
             stats.proj_restarts += 1;
-            if stats.proj_restarts > 64 {
+            if stats.proj_restarts > LNP_LITE_MAX_PROJ_RESTARTS {
                 return Err(LnpError::WitnessBound);
             }
             continue;

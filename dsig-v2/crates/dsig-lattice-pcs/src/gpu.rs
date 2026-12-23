@@ -86,7 +86,11 @@ pub fn commit_fp_gpu(
             "general Fp columns need OuterLab71Params::setup (6 leaf limbs)".into(),
         ));
     }
-    if crs.inner.leaf_limbs != GENERAL_LIMBS || crs.inner.m_rows != params.shape.m_rows || crs.inner.n_col != params.shape.n_col {
+    if crs.inner.leaf_limbs != GENERAL_LIMBS
+        || crs.inner.m_rows != params.shape.m_rows
+        || crs.inner.n_col != params.shape.n_col
+        || crs.inner.kappa_1 != params.shape.kappa_1
+    {
         return Err(dsig_vulkan::Error::Shape("the GPU CRS was uploaded from other parameters".into()));
     }
     if evals.len() != params.shape.num_scalars() {

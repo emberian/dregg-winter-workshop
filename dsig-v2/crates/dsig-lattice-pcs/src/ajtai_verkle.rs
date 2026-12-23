@@ -286,8 +286,6 @@ impl AjtaiVerkleParams {
     /// Multiply `A_{level, slot}` by a slice of `cols_per_slot(level)` digit rings.
     pub fn mul_slot(&self, mat: &[Vec<Ring71Ntt>], digits: &[Ring71Coeff]) -> AjtaiVerkleCommit {
         debug_assert_eq!(mat.len(), self.kappa);
-        let cols = self.cols_per_slot(0).max(digits.len());
-        let _ = cols;
         if digits.iter().all(Ring71Coeff::is_zero) {
             return AjtaiVerkleCommit::zero(self.kappa);
         }
@@ -656,7 +654,7 @@ impl AjtaiVerkleTree {
         let arity = self.params.config.arity as u64;
         let mut level_commits: BTreeMap<u64, AjtaiVerkleCommit> = BTreeMap::new();
         // Group populated leaves by parent id.
-        let mut touched_parents: BTreeSet<u64> = self.leaves.keys().map(|&idx| idx / arity).collect();
+        let touched_parents: BTreeSet<u64> = self.leaves.keys().map(|&idx| idx / arity).collect();
         for &pid in &touched_parents {
             let c = self.full_recommit_node(0, pid);
             if !c.is_zero() {
@@ -684,9 +682,7 @@ impl AjtaiVerkleTree {
                 }
             }
             level_commits = next_commits;
-            touched_parents = next_parents;
         }
-        let _ = touched_parents;
         level_commits
             .remove(&0)
             .unwrap_or_else(|| AjtaiVerkleCommit::zero(self.params.kappa))
@@ -1503,35 +1499,6 @@ pub fn verify_batch_outer_lab(
         .map_err(AjtaiVerkleError::OuterLabVerify)
 }
 
-/// Diagnostic tracker contrasting flat trapdoor/BASIS `O(U)` linear witness-norm growth against
-/// `AjtaiVerkle71`'s strictly constant `<= B_gadget` norm invariance.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FlatTrapdoorNormTracker {
-    pub step_norm: u128,
-    pub sis_ceiling: u128,
-    pub accumulated_norm: u128,
-    pub updates: u64,
-}
-
-impl FlatTrapdoorNormTracker {
-    pub const fn new(step_norm: u128, sis_ceiling: u128) -> Self {
-        Self { step_norm, sis_ceiling, accumulated_norm: 0, updates: 0 }
-    }
-
-    /// Apply `count` additive trapdoor proof updates without canonical re-digitization.
-    pub fn apply_updates(&mut self, count: u64) {
-        self.updates = self.updates.saturating_add(count);
-        self.accumulated_norm = self
-            .accumulated_norm
-            .saturating_add((count as u128).saturating_mul(self.step_norm));
-    }
-
-    /// True once accumulated proof norm exceeds the Module-SIS binding ceiling (`O(U)` failure).
-    pub const fn sis_broken(&self) -> bool {
-        self.accumulated_norm > self.sis_ceiling
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1591,18 +1558,6 @@ mod tests {
 
         // Strict constant witness-norm invariance: `<= 1024` across all updates.
         assert!(tree.max_witness_inf_norm() <= params.gadget_inf_bound);
-
-        // Contrast against flat trapdoor O(U) norm growth:
-        let mut trapdoor = FlatTrapdoorNormTracker::new(
-            params.gadget_inf_bound as u128 * 1000,
-            ceil_sqrt(params.beta_sis_sq),
-        );
-        trapdoor.apply_updates(1_000_000_000_000u64); // 10^12 updates
-        assert!(trapdoor.sis_broken(), "flat trapdoor must overflow SIS ceiling across 10^12 updates");
-        assert!(
-            tree.max_witness_inf_norm() <= params.gadget_inf_bound,
-            "AjtaiVerkle71 stays strictly <= B_gadget"
-        );
     }
 
     #[test]

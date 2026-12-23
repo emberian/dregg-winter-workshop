@@ -1,13 +1,8 @@
-//! Hardware-native `Radix8-Ajtai-Dot4` Module-SIS commitments over power-of-two cyclotomic rings
-//! `R_q = Z_q[X] / (X^256 + 1)` (`q_45 = 2^45 - 591` with `L = 6` balanced `INT8` planes, and
-//! `q_49 = 2^49 - 2911` with `L = 7` balanced `INT8` planes) plus splitting-safe `p_i == 5 (mod 8)`
-//! byte-prime CRT commitments (`Q_6^* = 229*197*181*173*157*149` and `Q_8^* = Q_6^* * 109 * 101`).
-//!
-//! All three Bonsai 2.5 27B dimensions (`K = 5120 = 20 * 256`, `N = 17408 = 68 * 256`,
-//! `n_sis = kappa * 256 = 1024`) are exact multiples of `256` (zero padding on GPU WMMA `16x16x16`
-//! and TPU MXU tiles). Slicing `Rot(A)` into `L` balanced `i8` planes turns full-layer commitment
-//! into `L` pure `INT8 x INT8 -> INT32` GEMMs (`0` `i32` overflow for `K <= 130_000`, `0` NTTs,
-//! `0` Merkle trees) followed by ONE shift-add-mod-`q` pseudo-Mersenne epilogue.
+//! Module-SIS commitments over `R_q = Z_q[X] / (X^256 + 1)` for matrix hardware: `q_45 = 2^45 - 591`
+//! in `6` balanced base-256 digit planes and `q_49 = 2^49 - 2911` in `7`. A commitment is one
+//! `i8 x i8 -> i32` matrix product per plane (no `i32` overflow for `K <= 130_000`), recombined by
+//! shifts and one pseudo-Mersenne reduction. `dsig-vulkan` runs the same products on a GPU, and
+//! [`crate::pikkufold`] commits with the `q_49` ring.
 
 #[cfg(feature = "alloc")]
 use alloc::vec;
@@ -53,42 +48,6 @@ pub const RING256_Q45_BYTES: usize = 1440;
 /// Maximum `K` dimension guaranteed free of `i32` overflow for full signed `i8` (`[-128, 127]`)
 /// witnesses (`130_000 * 128 * 128 = 2_129_920_000 < i32::MAX`).
 pub const MAX_NO_OVERFLOW_K_INT8: usize = 130_000;
-
-/// Splitting-safe byte-prime family (`p_i == 5 (mod 8)`): over every `p_i`, `X^d + 1` splits into
-/// exactly TWO irreducible factors of degree `d / 2`, so any nonzero `y` with
-/// `||y||_inf < sqrt(p_min / 2)` (`8.63` for `Q_6^*`, `7.10` for `Q_8^*`) is deterministically
-/// invertible modulo every `p_i` and hence modulo `Q_6^*` / `Q_8^*`.
-pub const Q6_STAR_PRIMES: [u16; 6] = [229, 197, 181, 173, 157, 149];
-pub const Q6_STAR: u64 = 33_045_498_471_017;
-pub const Q6_STAR_MAX_PRIME: u64 = 229;
-/// Composite Module-SIS non-triviality ceiling `Q_6^* / p_max` (`~2^37.07`).
-pub const Q6_STAR_COMPOSITE_SIS_CEIL: u64 = Q6_STAR / Q6_STAR_MAX_PRIME;
-pub const Q6_STAR_CRT_MHATS: [u64; 6] = [
-    144_303_486_773,
-    167_743_647_061,
-    182_571_814_757,
-    191_014_442_029,
-    210_480_881_981,
-    221_781_868_933,
-];
-pub const Q6_STAR_CRT_INVS: [u64; 6] = [209, 55, 123, 128, 139, 75];
-
-/// 8-prime `p_i == 5 (mod 8)` family (`~2^58.34`), composite SIS ceiling `Q_8^* / 229 ~ 2^50.5`.
-pub const Q8_STAR_PRIMES: [u16; 8] = [229, 197, 181, 173, 157, 149, 109, 101];
-pub const Q8_STAR: u64 = 363_797_892_667_426_153;
-pub const Q8_STAR_MAX_PRIME: u64 = 229;
-pub const Q8_STAR_COMPOSITE_SIS_CEIL: u64 = Q8_STAR / Q8_STAR_MAX_PRIME;
-pub const Q8_STAR_CRT_MHATS: [u64; 8] = [
-    1_588_637_085_883_957,
-    1_846_689_810_494_549,
-    2_009_933_108_659_813,
-    2_102_877_992_297_261,
-    2_317_184_029_728_829,
-    2_441_596_595_083_397,
-    3_337_595_345_572_717,
-    3_601_959_333_340_853,
-];
-pub const Q8_STAR_CRT_INVS: [u64; 8] = [147, 49, 81, 149, 123, 92, 104, 45];
 
 /// Supported pseudo-Mersenne moduli for `Radix8-Ajtai-Dot4`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -291,36 +250,6 @@ pub const fn recombine_radix8_q49(planes: &[i32; Q49_PLANES]) -> u64 {
         acc = reduce_q49_u64(sum);
     }
     acc
-}
-
-/// Reconstruct a canonical residue in `[0, Q_6^*)` from its 6 residues modulo `Q6_STAR_PRIMES`.
-#[inline(always)]
-pub const fn crt_reconstruct_q6_star(residues: &[u16; 6]) -> u64 {
-    let mut acc = 0u128;
-    let mut i = 0usize;
-    while i < 6 {
-        let p = Q6_STAR_PRIMES[i] as u64;
-        let r = (residues[i] as u64) % p;
-        let coeff = (r * Q6_STAR_CRT_INVS[i]) % p;
-        acc += (coeff as u128) * (Q6_STAR_CRT_MHATS[i] as u128);
-        i += 1;
-    }
-    (acc % (Q6_STAR as u128)) as u64
-}
-
-/// Reconstruct a canonical residue in `[0, Q_8^*)` from its 8 residues modulo `Q8_STAR_PRIMES`.
-#[inline(always)]
-pub const fn crt_reconstruct_q8_star(residues: &[u16; 8]) -> u64 {
-    let mut acc = 0u128;
-    let mut i = 0usize;
-    while i < 8 {
-        let p = Q8_STAR_PRIMES[i] as u64;
-        let r = (residues[i] as u64) % p;
-        let coeff = (r * Q8_STAR_CRT_INVS[i]) % p;
-        acc += (coeff as u128) * (Q8_STAR_CRT_MHATS[i] as u128);
-        i += 1;
-    }
-    (acc % (Q8_STAR as u128)) as u64
 }
 
 // Contract one output diagonal at a time. The previous positive and
@@ -740,111 +669,6 @@ impl Radix8AjtaiCrs {
     }
 }
 
-/// Splitting-safe byte-prime CRT Ajtai helper over `Q_6^* = 229 * 197 * 181 * 173 * 157 * 149`
-/// (`p_i == 5 mod 8`, `~2^44.91`), executing 6 independent `INT8 x INT8 -> INT32` GEMMs with zero
-/// bit-plane recombination inside the inner loop and explicit composite-SIS non-triviality checks.
-#[cfg(feature = "alloc")]
-#[derive(Clone, Debug)]
-pub struct CrtAjtaiQ6Star {
-    pub kappa: usize,
-    pub m_blocks: usize,
-    /// `[6][n_sis][k_dim]` centered residues in `[-(p_i-1)/2, (p_i-1)/2]` (all fit in `i8`!).
-    pub prime_planes: Vec<i8>,
-}
-
-#[cfg(feature = "alloc")]
-impl CrtAjtaiQ6Star {
-    pub fn n_sis(&self) -> usize {
-        self.kappa * DEG256
-    }
-
-    pub fn k_dim(&self) -> usize {
-        self.m_blocks * DEG256
-    }
-
-    /// Verify the composite-modulus Module-SIS non-triviality bound `beta_sis < Q_6^* / p_max`,
-    /// guarding against single-factor scaling attacks modulo `p_max = 229`.
-    pub const fn composite_sis_nontrivial(beta_sis: u64) -> bool {
-        beta_sis > 0 && beta_sis < Q6_STAR_COMPOSITE_SIS_CEIL
-    }
-
-    /// Derive a deterministic `Q_6^*` CRT Ajtai CRS over `Z_{Q_6^*}[X] / (X^256 + 1)`.
-    pub fn setup(kappa: usize, m_blocks: usize, seed: [u8; 32]) -> Self {
-        assert!(kappa > 0 && m_blocks > 0);
-        let n_sis = kappa * DEG256;
-        let k_dim = m_blocks * DEG256;
-        let plane_stride = n_sis * k_dim;
-        let mut prime_planes = vec![0i8; 6 * plane_stride];
-        let mut rng = XofRng::from_seed(seed);
-
-        for r in 0..kappa {
-            for j in 0..m_blocks {
-                let poly: [u64; DEG256] = core::array::from_fn(|_| rng.next_u64() % Q6_STAR);
-                for (pi, &p) in Q6_STAR_PRIMES.iter().enumerate() {
-                    let p64 = p as u64;
-                    let half = (p64 - 1) / 2;
-                    let base = pi * plane_stride;
-                    for c in 0..DEG256 {
-                        let row_off = base + (r * DEG256 + c) * k_dim + j * DEG256;
-                        for t in 0..=c {
-                            let res = poly[c - t] % p64;
-                            prime_planes[row_off + t] = if res <= half {
-                                res as i8
-                            } else {
-                                -((p64 - res) as i8)
-                            };
-                        }
-                        for t in (c + 1)..DEG256 {
-                            let res = poly[c + DEG256 - t] % p64;
-                            let neg = if res == 0 { 0 } else { p64 - res };
-                            prime_planes[row_off + t] = if neg <= half {
-                                neg as i8
-                            } else {
-                                -((p64 - neg) as i8)
-                            };
-                        }
-                    }
-                }
-            }
-        }
-        Self {
-            kappa,
-            m_blocks,
-            prime_planes,
-        }
-    }
-
-    /// Commit `W` (`k_dim x n_cols` `i8`) across all 6 `p_i == 5 (mod 8)` byte-prime planes and
-    /// return both the per-prime residues `[6][n_sis * n_cols]` and reconstructed `mod Q_6^*` values.
-    pub fn commit_matrix_i8(&self, w_row_major: &[i8], n_cols: usize) -> (Vec<[u16; 6]>, Vec<u64>) {
-        let n_sis = self.n_sis();
-        let k_dim = self.k_dim();
-        assert_eq!(w_row_major.len(), k_dim * n_cols);
-        let plane_stride = n_sis * k_dim;
-        let mut per_prime = vec![[0u16; 6]; n_sis * n_cols];
-        let mut reconstructed = vec![0u64; n_sis * n_cols];
-
-        for row in 0..n_sis {
-            for n in 0..n_cols {
-                let mut res = [0u16; 6];
-                for (pi, &p) in Q6_STAR_PRIMES.iter().enumerate() {
-                    let a_row = &self.prime_planes
-                        [pi * plane_stride + row * k_dim..pi * plane_stride + (row + 1) * k_dim];
-                    let mut acc = 0i32;
-                    for k in 0..k_dim {
-                        acc += (a_row[k] as i32) * (w_row_major[k * n_cols + n] as i32);
-                    }
-                    res[pi] = acc.rem_euclid(p as i32) as u16;
-                }
-                let idx = row * n_cols + n;
-                per_prime[idx] = res;
-                reconstructed[idx] = crt_reconstruct_q6_star(&res);
-            }
-        }
-        (per_prime, reconstructed)
-    }
-}
-
 #[cfg(all(test, feature = "alloc"))]
 mod tests {
     use super::*;
@@ -934,39 +758,6 @@ mod tests {
                         );
                     }
                 }
-            }
-        }
-    }
-
-    #[test]
-    fn q6_star_and_q8_star_crt_reconstruction_and_ajtai_parity() {
-        for &p in &Q8_STAR_PRIMES {
-            assert_eq!(p % 8, 5, "prime {p} must satisfy p == 5 (mod 8)");
-        }
-        let mut rng = SplitMix64::new(6868);
-        for _ in 0..200 {
-            let x6 = rng.next_u64() % Q6_STAR;
-            let r6: [u16; 6] = core::array::from_fn(|i| (x6 % Q6_STAR_PRIMES[i] as u64) as u16);
-            assert_eq!(crt_reconstruct_q6_star(&r6), x6);
-
-            let x8 = rng.next_u64() % Q8_STAR;
-            let r8: [u16; 8] = core::array::from_fn(|i| (x8 % Q8_STAR_PRIMES[i] as u64) as u16);
-            assert_eq!(crt_reconstruct_q8_star(&r8), x8);
-        }
-        assert!(CrtAjtaiQ6Star::composite_sis_nontrivial(1u64 << 36));
-        assert!(!CrtAjtaiQ6Star::composite_sis_nontrivial(Q6_STAR_COMPOSITE_SIS_CEIL));
-
-        // Verify CrtAjtaiQ6Star agrees with direct mod-Q_6^* schoolbook commitment.
-        let crt = CrtAjtaiQ6Star::setup(1, 2, [0x66; 32]);
-        let k_dim = crt.k_dim();
-        let w: Vec<i8> = (0..k_dim).map(|i| ((i % 3) as i8) - 1).collect();
-        let (per_p, recon) = crt.commit_matrix_i8(&w, 1);
-        for row in 0..crt.n_sis() {
-            for pi in 0..6 {
-                assert_eq!(
-                    (recon[row] % Q6_STAR_PRIMES[pi] as u64) as u16,
-                    per_p[row][pi]
-                );
             }
         }
     }

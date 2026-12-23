@@ -5,8 +5,8 @@
 //! `R_q = F_{p61^70}`. Every nonzero element is invertible, so a polynomial identity of degree `d`
 //! over `R_q` checked at one challenge drawn from a set `C` of distinct elements errs with
 //! probability at most `d / |C|`, with no assumption on how the challenge distributes over NTT
-//! slots (there is one slot). This is the ring of every OuterLab71 commitment and opening; the
-//! earlier split ring `X^64 + 1` (64 linear slots) survives only as test code (`ring64.rs`).
+//! slots (there is one slot). `X^64 + 1` splits into linear factors modulo `p61` and lacks this:
+//! two short challenges there can differ by a zero divisor.
 //!
 //! **Representation.** [`Ring71Coeff`] is the power basis `c_0 + c_1 X + ... + c_69 X^69`.
 //! Products are computed modulo `X^71 - 1` (a cyclic convolution) and then reduced by
@@ -896,26 +896,6 @@ fn draw_bits<T: WordChannel>(tr: &mut T, bits: usize) -> usize {
     (tr.draw_word() & ((1u64 << bits) - 1)) as usize
 }
 
-/// A challenge with exactly `weight` nonzero coefficients, each in `{-2, -1, 1, 2}`, uniform over
-/// the `C(70, weight) 4^weight` such elements. Positions are drawn without replacement (7 bits,
-/// rejected above 69 or repeated), values from 2 bits each.
-pub fn sample_challenge71<T: WordChannel>(tr: &mut T, domain: &[u8], label: &[u8], weight: usize) -> Ring71Coeff {
-    assert!(weight <= DEG71);
-    tr.absorb_bytes(domain, label);
-    let mut coeffs = [0i64; DEG71];
-    let mut placed = 0;
-    while placed < weight {
-        let pos = draw_bits(tr, 7);
-        if pos >= DEG71 || coeffs[pos] != 0 {
-            continue;
-        }
-        let v = draw_bits(tr, 2) as i64;
-        coeffs[pos] = [1, -1, 2, -2][v as usize];
-        placed += 1;
-    }
-    Ring71Coeff::from_signed(&coeffs)
-}
-
 /// Optimal short challenge set `C_{28, 9}` over `Phi_71`:
 /// `28` coefficients in `{-1, +1}` and `9` in `{-2, +2}`.
 /// `|C| = C(70, 28) * C(42, 9) * 2^37 = 2^130.327`, exact `||c||_1 = 46`, `||c||_2^2 = 64`.
@@ -1030,11 +1010,6 @@ pub fn chal71_split_set_log2(t1: usize, t2: usize) -> f64 {
     };
     (binom(DEG71, t1) * binom(DEG71 - t1, t2)).log2() + (t1 + t2) as f64
 }
-
-/// Challenge weight of the OuterLab71 tier folds: `|C| = C(70, 32) 4^32 ~ 2^130.2`.
-pub const TIER_WEIGHT71: usize = 32;
-/// Challenge weight of the LaBRADOR fold: `|C| = C(70, 34) 4^34 ~ 2^134.6`.
-pub const FOLD_WEIGHT71: usize = 34;
 
 /// A uniform element (70 independent uniform coefficients), for batching linear constraints.
 pub fn sample_uniform71<T: WordChannel>(tr: &mut T, label: &[u8]) -> Ring71Coeff {
@@ -1924,7 +1899,7 @@ mod tests {
         let mut rng = SplitMix64::new(73);
         let mut tr = Transcript::new(b"ring71-test");
         for i in 0..200u32 {
-            let c = sample_challenge71(&mut tr, b"t", &i.to_le_bytes(), TIER_WEIGHT71);
+            let c = sample_chal71_28_9(&mut tr, b"t", &i.to_le_bytes());
             let u = short(&mut rng, 2047);
             let prod = c.mul(&u);
             assert!(prod.norm_inf() as u128 <= 2 * c.norm_l1() * u.norm_inf() as u128);
@@ -1941,27 +1916,13 @@ mod tests {
         // Differences of distinct challenges are units, as in any field.
         let mut tr = Transcript::new(b"ring71-test");
         for i in 0..20u32 {
-            let c1 = sample_challenge71(&mut tr, b"t", &i.to_le_bytes(), FOLD_WEIGHT71);
-            let c2 = sample_challenge71(&mut tr, b"t", &(i + 100).to_le_bytes(), FOLD_WEIGHT71);
+            let c1 = sample_chal71_28_9(&mut tr, b"t", &i.to_le_bytes());
+            let c2 = sample_chal71_28_9(&mut tr, b"t", &(i + 100).to_le_bytes());
             let d = c1.sub(&c2);
             assert!(!d.is_zero());
             assert_eq!(d.mul(&d.inverse().unwrap()), Ring71Coeff::one());
         }
         assert!(Ring71Coeff::ZERO.inverse().is_none());
-    }
-
-    #[test]
-    fn challenges_have_the_stated_shape_and_set_sizes() {
-        let mut tr = Transcript::new(b"ring71-test");
-        for (w, min_bits) in [(TIER_WEIGHT71, 130.0), (FOLD_WEIGHT71, 134.5)] {
-            assert!(challenge_set_log2(w) >= min_bits, "{} < {min_bits}", challenge_set_log2(w));
-            for i in 0..50u32 {
-                let c = sample_challenge71(&mut tr, b"t", &i.to_le_bytes(), w);
-                let cs = c.centered();
-                assert_eq!(cs.iter().filter(|&&v| v != 0).count(), w);
-                assert!(cs.iter().all(|&v| v.abs() <= 2));
-            }
-        }
     }
 
     #[test]
@@ -1976,55 +1937,6 @@ mod tests {
         let mut big = [0u8; RING71_WIRE_BYTES];
         big[..8].copy_from_slice(&((1u64 << 61) - 1).to_le_bytes());
         assert!(Ring71Coeff::from_wire_bytes(&big).is_none());
-    }
-
-    /// The shipped ring has fold challenges whose difference is a zero divisor; this ring does not.
-    ///
-    /// `D` has 18 coefficients `+-1` and vanishes at one NTT slot of `X^64 + 1` modulo `p61` (found by
-    /// lattice reduction of `{d : d(r) = 0}` for a primitive 128th root `r`, a lattice of
-    /// determinant `p61` in dimension 64, so it has vectors of length about 2). Splitting its
-    /// support between two weight-16 `+-1` challenges `x` and `x'` with seven common coefficients
-    /// gives two valid `LaBRADOR` fold challenges of the shipped ring (`sample_fold_challenge`'s
-    /// set: 16 coefficients `+-1`, units) with `x - x' = D` a zero divisor. A two-transcript
-    /// extractor that divides by `x - x'` fails for that pair, and an error supported on that slot
-    /// is invisible to it. In `Z_p61[X] / Phi_71` every difference of distinct challenges is a unit
-    /// (`every_nonzero_element_is_invertible`; `Dsig.Crypto.Phi71Field` for the field itself).
-    #[test]
-    fn regression_the_shipped_ring_has_challenge_pairs_with_a_zero_divisor_difference() {
-        use crate::ring64::{RING_DIM, Ring64Coeff};
-        const D: [i64; RING_DIM] = [0, 0, 1, -1, 0, -1, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 0, 0, 0, 1, 0, 0, -1, 0, -1, 0, 1, 0, 0, 1, 0, -1, 1, 0, 1, 0, 0, 0, 0, 0, 0, -1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, -1, 0, 1, 0, 0, 0, 0, -1, 0, 1, 0];
-        let support: Vec<usize> = (0..RING_DIM).filter(|&k| D[k] != 0).collect();
-        let free: Vec<usize> = (0..RING_DIM).filter(|&k| D[k] == 0).collect();
-        assert_eq!(support.len(), 18);
-        let (mut x, mut y) = ([0i64; RING_DIM], [0i64; RING_DIM]);
-        for (n, &k) in support.iter().enumerate() {
-            if n % 2 == 0 { x[k] = D[k] } else { y[k] = -D[k] }
-        }
-        for &k in &free[..7] {
-            x[k] = 1;
-            y[k] = 1;
-        }
-        let (xr, yr) = (Ring64Coeff::from_signed(x), Ring64Coeff::from_signed(y));
-        for c in [&xr, &yr] {
-            assert_eq!(c.norm_l1(), 16, "weight-16 +-1 challenge");
-            assert_eq!(c.norm_inf(), 1);
-            assert!(c.to_ntt().is_unit(), "in the unit-filtered challenge set");
-        }
-        let diff = xr.to_ntt().sub(&yr.to_ntt());
-        assert_eq!(diff.to_coeff(), Ring64Coeff::from_signed(D));
-        assert!(!diff.is_unit(), "x - x' is a zero divisor");
-        assert!(diff.0.iter().any(|&s| s == Fp::ZERO));
-        assert_ne!(xr, yr);
-
-        // One such pair in Phi_71: two weight-16 elements differ by a unit, as every pair does in a field.
-        let mut a = [0i64; DEG71];
-        let mut b = [0i64; DEG71];
-        for k in 0..16 {
-            a[k] = 1;
-            b[k + 9] = 1;
-        }
-        let d71 = Ring71Coeff::from_signed(&a).sub(&Ring71Coeff::from_signed(&b));
-        assert_eq!(d71.mul(&d71.inverse().unwrap()), Ring71Coeff::one());
     }
 
     #[test]

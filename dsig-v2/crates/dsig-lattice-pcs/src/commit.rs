@@ -1,10 +1,10 @@
 //! 2-tier `Ring71` commitment (`commit.rs`).
 //!
-//! - `{0, 1}` bit columns and sparse one-hot columns commit with **additions only** (`0` muls,
-//!   `0` NTTs on leaves, `0` work on zero entries!) via contiguous cyclic shifts in `Z[X]/(X^71 - 1)`.
+//! - `{0, 1}` bit columns and sparse one-hot columns commit with additions only, as cyclic shifts in
+//!   `Z[X]/(X^71 - 1)`.
 //! - General `Fp61` columns decompose into `GENERAL_LIMBS = 6` balanced base-`2^11` limbs in
-//!   `[-1023, 1024]` and commit via the SIMD `int16` Ajtai GEMM ([`crate::ajtai_int8`]) by default,
-//!   matching the reference CRT/NTT path bit for bit.
+//!   `[-1023, 1024]` and commit through the CRT transforms ([`commit_fp`]). [`commit_fp_int16`]
+//!   computes the same commitment with the `int16` matrix kernel of [`crate::ajtai_int8`].
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -438,9 +438,6 @@ fn decompose_fp_rows(params: &OuterLab71Params, evals: &[Fp]) -> Vec<Vec<Ring71C
     })
 }
 
-/// Commit a general field table using the CRT/NTT kernel.
-pub use commit_fp_ntt as commit_fp;
-
 /// Compute the same commitment using the signed 16-bit matrix kernel.
 pub fn commit_fp_int16(
     params: &OuterLab71Params,
@@ -468,8 +465,8 @@ pub fn commit_fp_int16(
     )
 }
 
-/// Compute a general field commitment using the `Ring71` CRT transforms.
-pub fn commit_fp_ntt(
+/// Commit a general field table using the `Ring71` CRT transforms.
+pub fn commit_fp(
     params: &OuterLab71Params,
     evals: &[Fp],
     blinder_seed: [u8; 32],
@@ -511,6 +508,7 @@ pub fn commit_fp_with_tier1(
     assert_eq!(shape.leaf_limbs, GENERAL_LIMBS, "GeneralFp needs OuterLab71Params::setup (not setup_norm1)");
     assert_eq!(shape.mask_counts, 0);
     assert_eq!(tier1.len(), shape.m_rows, "tier1 row count");
+    assert!(tier1.iter().all(|row| row.len() == shape.kappa_1), "tier1 rank");
     let leaf_limbs = decompose_fp_rows(params, evals);
     let muls = shape.m_rows * GENERAL_LIMBS * shape.n_col * shape.kappa_1;
     finish_root(
@@ -527,8 +525,9 @@ pub fn commit_fp_with_tier1(
     )
 }
 
-/// Test helper: commit raw custom limb polynomials directly (used by adversarial mutation tests).
-pub fn commit_raw_limbs(
+/// Commits limb polynomials as given, whatever values they encode.
+#[cfg(test)]
+pub(crate) fn commit_raw_limbs(
     params: &OuterLab71Params,
     kind: ColumnKind,
     evals: Vec<Fp>,

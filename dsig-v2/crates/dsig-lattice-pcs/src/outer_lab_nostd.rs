@@ -78,8 +78,6 @@ pub const OLAB_STEP_DONE: u8 = 14;
 
 /// Default work chunks per crank tuned to stay comfortably under `1.4M CU` on Solana `SBPFv3`.
 pub const OLAB_LANE_INIT_CHUNK: usize = 19;
-pub const OLAB_JL_BLOCKS_E80: usize = 2;
-pub const OLAB_JL_BLOCKS_S128: usize = 1;
 pub const OLAB_FOLD_LANE_CHUNK: usize = 16;
 pub const OLAB_MAT_COL_CHUNK: usize = 16;
 pub const OLAB_DIGIT_INIT_CHUNK: usize = 32;

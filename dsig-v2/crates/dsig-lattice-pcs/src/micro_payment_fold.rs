@@ -1,30 +1,23 @@
-//! Homomorphic micro-folding (`MicroPaymentFolder` over `Ring71` + `PikkuMicroAccumulator` over
-//! `R_{q_49}`) for folding `K` (`2..=64`) sequential or cross-user anonymous payment / capability
-//! instances (`t_acc' = t_acc + c * t_i` with **0 Keccak hashes per algebraic fold step**) into
-//! ONE succinct `Standard128` `OuterLab` settlement proof.
+//! Folding `K` (`2..=64`) committed linear instances `(t_i = A w_i, <l_i, w_i> = y_i)` over `Ring71`
+//! into one [`crate::outer_lab`] proof ([`MicroPaymentFolder`], wire `MPF1`), and the same
+//! accumulation without a settlement proof over `R_{q_49}` ([`PikkuMicroAccumulator`]).
 //!
-//! # Construction
+//! A research construction. It is not hiding: the commitments carry no blinder, and the
+//! projections and folded openings are functions of the witnesses. Lean
+//! `Dsig.Crypto.MicroVoleithAndFoldSound` proves the fold homomorphic, its norm bound and the
+//! two-transcript extraction; extracting a short opening of every single instance from a
+//! settlement is open.
 //!
-//! 1. **Zero-hash homomorphic payment accumulation (`StreamingRing71Accumulator` / `PikkuMicroAccumulator`)**:
-//!    - Over `Ring71 = GF(p61^70)`: each payment / capability tick `i` commits a short witness
-//!      vector `w_i` (`||w_i||_2^2 <= B_in^2`) as `t_i = A w_i` (pure NTT dot product, 0 hashes)
-//!      with linear payment/conservation claim `<l_i, w_i> = y_i`. Asymmetric `Cyclo` folding
-//!      (`c_0 = 1`, `c_i <- C_{30, 11}` for `Standard128` with `||c||_op <= 124`, or `C_{28, 9}`
-//!      for `Everyday80` with `||c||_op <= 113`) updates `t_acc' = t_acc + c_i * t_i`,
-//!      `y_acc' = y_acc + c_i * y_i`, `w_acc' = w_acc + c_i * w_i` with strictly additive norm
-//!      growth `B_acc(K) <= B_in * (1 + (K - 1) * ||c||_op)` and **0 Keccak hashes per fold step**.
-//!    - Over `R_{q_49} = Z_{q_49}[X] / (X^256 + 1)`: [`PikkuMicroAccumulator`] folds sparse-ternary
-//!      `C_{80,0}` challenges (`||c||_op <= 18.0`, exact Q16 spectral bound) directly via
-//!      [`crate::radix8_ajtai::negacyclic_add_sparse_ternary_q49`] (0 hashes, 0 NTTs, `~10-20 us`/tick).
-//! 2. **Sound batch settlement into ONE `Standard128` `OuterLab` proof (`MicroPaymentFolder`)**:
-//!    - Pre-fold per-instance Johnson–Lindenstrauss `l_2`-norm certificates (`||p_i||_2^2 <= 256 B_in^2`
-//!      checked over exact integers + `JL_COPIES = 3` trace equations folded with degree-2
-//!      `gamma_t in S_3`, `|S_3| = p61^3 > 2^{182}`).
-//!    - Supports both [`PaymentFoldMode::SharedLane`] (0 cross terms; sequential ticks / homogeneous
-//!      pool spends) and [`PaymentFoldMode::HeterogeneousLanes`] (`K(K-1)/2` symmetric off-diagonal
-//!      cross terms; cross-user heterogeneous capability claims).
-//!    - Batches `A w_fold == t_fold` and `<l_fold, w_fold> == y_fold` via uniform
-//!      `alpha in GF(p61^70)` into ONE succinct `Standard128` [`OuterLabProof`].
+//! 1. **Accumulation.** With `c_0 = 1` and short `c_i` (`C_{30, 11}`, `||c||_op <= 124`, at
+//!    `Standard128`; `C_{28, 9}`, `<= 113`, at `Everyday80`), a step adds `c_i` times an instance to
+//!    `(t_acc, y_acc, w_acc)`, so the norm grows additively: `B_in (1 + (K - 1) ||c||_op)`. Over
+//!    `R_{q_49}` the challenges are the sparse ternary `C_{80,0}` with `||c||_op <= 18`.
+//! 2. **Settlement.** Each instance sends a projection `p_i` with `||p_i||_2^2 <= 256 B_in^2`,
+//!    checked over the integers and tied to its witness by `JL_COPIES = 3` trace equations folded
+//!    with degree-2 `gamma_t` (`p61^3 > 2^182` of them). Instances share one functional
+//!    ([`PaymentFoldMode::SharedLane`], no cross terms) or have their own
+//!    ([`PaymentFoldMode::HeterogeneousLanes`], `K (K - 1) / 2` cross terms). `A w = t` and
+//!    `<l, w> = y` of the fold are batched by a uniform `alpha` into one [`OuterLabProof`].
 
 use alloc::vec::Vec;
 
@@ -34,8 +27,8 @@ use dsig_field::rng::XofRng;
 use dsig_field::transcript::Transcript;
 
 use crate::jl::{
-    JL_COPIES, JL_ROWS, JlMatrix, ProveError, TailError, WIDE_MAX_BITS, ceil_sqrt, jl_proven_sq,
-    norm_sq_i128, pack_wide, unpack_wide,
+    JL_COPIES, JL_ROWS, JlMatrix, ProveError, TailError, WIDE_MAX_BITS, ceil_sqrt, jl_block_within,
+    jl_proven_sq, pack_wide, unpack_wide,
 };
 use crate::outer_lab::{
     OuterJlMsg, OuterLabCrs, OuterLabPlan, OuterLabProof, Ring71Commit, prove_outer_lab,
@@ -164,8 +157,7 @@ pub fn micro_fold_sis_bound_sq(
     beta.checked_mul(beta)
 }
 
-/// Complete certified plan for homomorphically folding `K in 2..=64` anonymous payments into ONE
-/// succinct `OuterLab` settlement proof.
+/// Complete certified plan for folding `K in 2..=64` payments into one `OuterLab` settlement proof.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MicroPaymentPlan {
     pub tier: SecurityTier,
@@ -328,7 +320,7 @@ impl MicroPaymentCrs {
     }
 }
 
-/// One public anonymous payment / capability instance `(t_i = A w_i, <l_i, w_i> = y_i)`.
+/// One public payment / capability instance `(t_i = A w_i, <l_i, w_i> = y_i)`.
 #[derive(Clone, Debug)]
 pub struct MicroPaymentInstance {
     pub commit: Ring71Commit,
@@ -755,7 +747,7 @@ impl MicroPaymentFolder {
         for (i, w) in witnesses.iter().enumerate() {
             let s: Vec<i64> = w.iter().flat_map(|e| e.centered()).collect();
             let p = pi.project(&s);
-            if norm_sq_i128(&p) > plan.in_bound_sq.saturating_mul(256) {
+            if !jl_block_within(&p, plan.in_bound_sq) {
                 return Err(MicroPaymentProveError::InputJlBound { instance: i });
             }
             let p64: Vec<i64> = p
@@ -919,7 +911,7 @@ impl MicroPaymentFolder {
         for (i, jm) in proof.jl_msgs.iter().enumerate() {
             let p = unpack_wide(&jm.projection, JL_ROWS).ok_or(MicroPaymentVerifyError::Shape)?;
             let p128: Vec<i128> = p.iter().map(|&v| v as i128).collect();
-            if norm_sq_i128(&p128) > plan.in_bound_sq.saturating_mul(256) {
+            if !jl_block_within(&p128, plan.in_bound_sq) {
                 return Err(MicroPaymentVerifyError::JlProjectionBound { instance: i });
             }
             tr.absorb(b"mpfold/jl-proj-idx", &label_pair(i, jm.projection.len()));

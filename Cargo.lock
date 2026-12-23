@@ -2455,7 +2455,6 @@ version = "0.1.0"
 dependencies = [
  "dsig-binfield",
  "dsig-field",
- "dsig-hypergraph",
  "dsig-keccak-gkr",
  "dsig-vulkan",
  "dsig-whir",

@@ -13,7 +13,7 @@ Every module of `dsig-v2/crates/dsig-dark-coord/src` and `dreggference/crates/dr
 | Construction | Lean | Rust | In L² |
 |---|---|---|---|
 | Guardian recovery and device rotation | `PanZk.Bushel.GuardedWallet`: `release_sound`, `release_one_event`, `funds_need_quorum`, `finish_needs_guardians`, `freeze_revokes`, `policy_of_key`, `guarded_account` | `solana_squared/guarded_wallet.rs` | `VkDesc::GuardedWallet`, signed or stripped |
-| The wallet model's recovery | `PanZk.Bushel.PqSmartWallet`: `other_posts_do_not_block`, `laneOf_inj` | `dsig-realcrypto/tests/solanasquared_pq_wallet_batch.rs` | model of an L1 wallet |
+| The wallet model's recovery | `PanZk.Bushel.PqSmartWallet`: `other_posts_do_not_block`, `laneOf_inj` | none (`solana_squared/guarded_wallet.rs` runs the same recovery) | model of an L1 wallet |
 | Sequential beacon | `Dsig.Crypto.PqSequentialBeacon`: `verify_output`, `beacon_unique`, `opening_sound`, `sequential`, `temporal_gate_output`, `clock_output`, `clock_rounds` | `dsig-dark-coord/src/pq_vdf.rs` | `solana_squared/clock.rs`, for a receiver that asks for it |
 | PayWord streams | `PanZk.Zkvm.SolanaSquaredPayWord`: `settle_pays`, `settle_needs_word`, `settle_accepted`, `paid_is_settled`, `never_over_cap`, `outflow_before_expiry`, `channel_account` | `solana_squared/payword.rs` | `VkDesc::PayWord` |
 | A payee by its name | `SolanaSquaredPayWord.one_owner` | `payword::{name_key, owned_by}` | the account at the name's key |
