@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import SolanaLift.Vault.Ends
+import SolanaLift.Vault.Alone
 
 /-!
 # An exit that is claimed, and what that writes
@@ -546,8 +546,6 @@ end
 
 The word that names it is read again when the handler is over (`main`), so it matters that no handler writes there. -/
 
-/-- The word at `tagAt` is what it was. -/
-def TagSame (g m : GuestMem) : Prop := ∀ t, wd g tagAt = some t → wd m tagAt = some t
 
 theorem TagSame.trans {a b c : GuestMem} (x : TagSame a b) (y : TagSame b c) : TagSame a c := fun t h => y t (x t h)
 theorem tag_off {g m : GuestMem} {W : List (Nat × Nat)} (K : Keeps W g m) (F : Flat g) (o : Off W tagAt 8) : TagSame g m := fun t h => (K.wd F (by decide) o).trans h

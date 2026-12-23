@@ -133,7 +133,8 @@ def flow : Stm :=
       .unless (eq (.bin .and (at_ yFound) 1) 1) <| .loop (.all [
           slicesOf [(lit (nameAt 1), 8), (front (at_ yI), 32), (lit yNode, 32)], .sys sysKeccak [lit slices, 3, lit yNode],
           put yI (at_ yI + 1), put yFound (.bin .rsh (at_ yFound) 1)]) (eq (.bin .and (at_ yFound) 1) 0),
-      copy 32 (front (at_ yI)) (lit yNode), .st .b8 check (bw bCount) (b bCount + 1),
+      -- One of the nine that there are.
+      must 423 (le (at_ yI) 8), copy 32 (front (at_ yI)) (lit yNode), .st .b8 check (bw bCount) (b bCount + 1),
       must 422 (le (w8 f 32) (.lit 0xffffffffffffffff - b bTotal)), .st .b8 check (bw bTotal) (b bTotal + w8 f 32)],
     put yAt (at_ yAt + lit flowLen), put yLeft (at_ yLeft - lit flowLen)]
 

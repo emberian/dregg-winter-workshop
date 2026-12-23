@@ -15,20 +15,19 @@ set_option autoImplicit false
 
 variable {S : Runtime} {g0 g g' : GuestMem} {c D l : Nat} {A L : Nat → Nat}
 
+/-- The word at `tagAt` is what it was. -/
+def TagSame (g m : GuestMem) : Prop := ∀ t, wd g tagAt = some t → wd m tagAt = some t
+
 /-- What a run says that wrote nothing of the vault, which is region `r`: its words, the byte that says whether it is frozen, its lamports; nor the word that says which instruction it is. -/
 def untouches (o : After) (r : Nat) : Bool :=
   keeps o.sym r fields && o.rest = [] && Sym.look .b1 r (aData + vFrozen) o.sym.cells = some (.old .b1 r (aData + vFrozen)) && Sym.look .b8 r aLamports o.sym.cells = some (.old .b8 r aLamports) &&
   Sym.look .b8 0 (tagAt - heap) o.sym.cells = some (.old .b8 0 (tagAt - heap))
 
-/-- **Such a run leaves the port**, whatever else it did. The vault is account `i`, and none before it. -/
-theorem left_alone (T : Tidy' S) (B : Began g0 g c A L D l) {who : Nat → Nat} (q : Same c A who) {s : Stm} {stops : List Nat} {n m k d : Nat} {o : After}
-    (e : through (regions c who) statements stops n m ⟨start c who, [], [s]⟩ = some [o]) {i : Nat} (hi : i < 32) (there : i + 1 ∈ regions c who) (says : untouches o (i + 1) = true)
-    (h : s.eval S statements (k + 1) d g = .ok g') {P : Port} {rent : Nat} (hV : Held P rent g (A i)) : Held P rent g' (A i) ∧ ∀ t, wd g tagAt = some t → wd g' tagAt = some t := by
+/-- **A state in which nothing of the vault was written has the port**, whatever else was done. The vault is account `i`, and none before it. -/
+theorem untouched {ε : Env} {U : List Nat} {o : After} (K : Holds ε U o.sym g') (eb : ε.base = baseOf A D l) (e0 : ε.g0 = g) {i : Nat} (hi : i < 32) (h0 : 0 ∈ U) (there : i + 1 ∈ U)
+    (says : untouches o (i + 1) = true) {P : Port} {rent : Nat} (hV : Held P rent g (A i)) : Held P rent g' (A i) ∧ ∀ t, wd g tagAt = some t → wd g' tagAt = some t := by
   simp only [untouches, Bool.and_eq_true, decide_eq_true_eq] at says
-  obtain ⟨⟨⟨⟨kf, rest⟩, lf⟩, ll⟩, lt⟩ := says
-  obtain ⟨ε, u, eb, e0, K, -, r⟩ := ran_one T B q e (Runs.one h)
-  rw [rest] at r
-  cases r
+  obtain ⟨⟨⟨⟨kf, -⟩, lf⟩, ll⟩, lt⟩ := says
   have b : ε.base (i + 1) = A i := by rw [eb]; exact base_acct hi
   have old : ∀ {w : MemWidth} {p : Nat} {x : UInt64}, p + size w ≤ room (i + 1) → Sym.look w (i + 1) p o.sym.cells = some (.old w (i + 1) p) → g.load w (.ofNat (A i + p)) = some x →
       g'.load w (.ofNat (A i + p)) = some x := fun {w p x} hp hl hx => by
@@ -54,7 +53,17 @@ theorem left_alone (T : Tidy' S) (B : Began g0 g c A L D l) {who : Nat → Nat} 
     exact ⟨x, fun j hj => kw _ (this j hj) _ (hx j hj), e⟩
   · obtain ⟨x, hx, e⟩ := hV.lamports
     exact ⟨x, old (Nat.le_trans (by decide) big) ll hx, e⟩
-  · exact tag_kept K (mem_regions.2 (.inl rfl)) lt (by rw [e0]; exact ht)
+  · exact tag_kept K h0 lt (by rw [e0]; exact ht)
+
+/-- **Such a run leaves the port.** -/
+theorem left_alone (T : Tidy' S) (B : Began g0 g c A L D l) {who : Nat → Nat} (q : Same c A who) {s : Stm} {stops : List Nat} {n m k d : Nat} {o : After}
+    (e : through (regions c who) statements stops n m ⟨start c who, [], [s]⟩ = some [o]) {i : Nat} (hi : i < 32) (there : i + 1 ∈ regions c who) (says : untouches o (i + 1) = true)
+    (h : s.eval S statements (k + 1) d g = .ok g') {P : Port} {rent : Nat} (hV : Held P rent g (A i)) : Held P rent g' (A i) ∧ ∀ t, wd g tagAt = some t → wd g' tagAt = some t := by
+  have rest : o.rest = [] := by simp only [untouches, Bool.and_eq_true, decide_eq_true_eq] at says; exact says.1.1.1.2
+  obtain ⟨ε, u, eb, e0, K, -, r⟩ := ran_one T B q e (Runs.one h)
+  rw [rest] at r
+  cases r
+  exact untouched K eb e0 hi (mem_regions.2 (.inl rfl)) there says hV
 
 /-! ## The record of an entry that was taken in -/
 

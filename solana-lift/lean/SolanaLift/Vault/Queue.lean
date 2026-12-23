@@ -104,7 +104,8 @@ def cNeed := shared + 616
 
 /-- The seeds are the first `cSeeds` slices. The account is no one's yet, whatever lamports somebody sent it; `cPayer` pays what it lacks. -/
 def createF : Stm := .all [
-  signer 20 (at_ cPayer),
+  -- Who pays is another, and has no data, as the System program asks of whoever gives lamports: so it is no account of this program.
+  must 24 (ne (at_ cPayer) (at_ cTarget)), must 25 (eq (w8 (at_ cPayer) aLen) 0), signer 20 (at_ cPayer),
   .sys sysFindPda [lit slices, at_ cSeeds, pid, lit pdaAt, lit bumpAt],
   isPda 21 (at_ cTarget), allZero 22 32 (at_ cTarget) aOwner, must 23 (eq (w8 (at_ cTarget) aLen) 0),
   rent, put cNeed (least (at_ cLen)),

@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import SolanaLift.Vault.Alone
+import SolanaLift.Vault.Bystanders
 import SolanaLift.Vault.Claims
 import SolanaLift.Vault.Leaves
 import SolanaLift.Vault.Sends
@@ -129,6 +129,22 @@ theorem freeze_refines (T : Tidy' S) (asks : Asks) : Refines H Q N vault S asks 
   obtain rfl := clk t told
   exact ⟨⟨_, _, .inr acts, held⟩, kept⟩
 
+theorem hand_off_refines (T : Tidy' S) (Y : SystemDoes S) (asks : Asks) : Refines H Q N vault S asks Life.opHandOff 0 Life.handOff := fun B _ r _ _ _ _ _ _ _ hV _ =>
+  have h := hand_off_leaves T Y B r hV
+  ⟨⟨_, [], .inl rfl, h.1⟩, h.2⟩
+
+theorem flows_refines (T : Tidy' S) (Y : SystemDoes S) (asks : Asks) : Refines H Q N vault S asks Settle.opFlows 1 Settle.flows := fun B _ r _ _ _ _ _ _ _ hV _ =>
+  have h := flows_leaves T Y B r hV
+  ⟨⟨_, [], .inl rfl, h.1⟩, h.2⟩
+
+theorem check_settle_refines (T : Tidy' S) (Y : SystemDoes S) (asks : Asks) : Refines H Q N vault S asks Settle.opCheckSettle 1 Settle.checkSettle := fun B _ r _ _ _ _ _ _ _ hV _ =>
+  have h := check_settle_leaves T Y B r hV
+  ⟨⟨_, [], .inl rfl, h.1⟩, h.2⟩
+
+theorem expire_refines (T : Tidy' S) (Y : SystemDoes S) (asks : Asks) : Refines H Q N vault S asks OrderFill.opExpire 1 OrderFill.expire := fun B _ r _ _ _ _ _ _ _ hV _ =>
+  have h := expire_leaves T Y B r hV
+  ⟨⟨_, [], .inl rfl, h.1⟩, h.2⟩
+
 open Life Settle in
 /-- It has a vault and changes nothing of it. -/
 theorem deposit_close_refines (T : Tidy' S) : Refines H Q N vault S (Fit Q S K) Life.opDepositClose 0 Life.depositClose := fun B t r _ _ _ _ _ _ _ hV f => by
@@ -184,10 +200,10 @@ theorem settle_refines (T : Tidy' S) (Y : SystemDoes S) (hK : Hashes S K) : Refi
   exact ⟨⟨_, _, .inr acts, held⟩, kept⟩
 
 /-- The instructions whose `Refines` is a theorem of this file. One that is added leaves `owed`. -/
-def shown : List Nat := [Life.opDeposit, Settle.opSettle, Life.opClaim, Life.opFreeze, Life.opReclaim, Life.opEscape, Life.opDepositClose, OrderFill.opFill]
+def shown : List Nat := [Life.opDeposit, Settle.opSettle, Life.opClaim, Life.opFreeze, Life.opReclaim, Life.opEscape, Life.opDepositClose, OrderFill.opFill, Life.opHandOff, Settle.opFlows, Settle.opCheckSettle, OrderFill.opExpire]
 /-- **What is still a premise of `whatever_anybody_sends`**, and all of it. -/
 def owed : List Nat := (onVault.map (·.1)).filter fun op => !shown.contains op
-example : owed = [Life.opHandOff, Settle.opFlows, Settle.opCheckSettle, Life.opPost, OrderFill.opExpire, SealedQueue.opSeal, SealedQueue.opResolve, Crossing.opTake, Crossing.opSeal, Crossing.opLand, Crossing.opEscape, Crossing.opReclaim] := by decide
+example : owed = [Life.opPost, SealedQueue.opSeal, SealedQueue.opResolve, Crossing.opTake, Crossing.opSeal, Crossing.opLand, Crossing.opEscape, Crossing.opReclaim] := by decide
 
 /-! ## A life -/
 
@@ -262,7 +278,7 @@ theorem and_so_it_is_solvent {asks : Asks} (all : ∀ op i s, (op, i) ∈ onVaul
   obtain ⟨P, rent, _, _, since, held⟩ := whatever_anybody_sends all b hS life
   exact ⟨P, rent, held, (port_solvent since).1, (port_once since).1, (port_once since).2.1⟩
 
-#assert_std_axioms freeze_refines deposit_close_refines deposit_refines fill_refines reclaim_refines claim_refines escape_refines settle_refines the_table_is_whole any_run_is_the_models whatever_anybody_sends and_so_it_is_solvent
+#assert_std_axioms freeze_refines deposit_close_refines deposit_refines fill_refines reclaim_refines claim_refines escape_refines settle_refines hand_off_refines flows_refines check_settle_refines expire_refines the_table_is_whole any_run_is_the_models whatever_anybody_sends and_so_it_is_solvent
 
 end
 end SolanaLift.Vault

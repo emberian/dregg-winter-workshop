@@ -162,11 +162,11 @@ theorem over_ok (H : Holds ε U s g) (sc : s.scoped = true) {outs : List Span} (
 
 /-- What `createF` does once the account is found to be no one's, and what it asks before. -/
 def createTail : Stm := match createF with
-  | .seq _ (.seq _ (.seq _ (.seq _ (.seq _ t)))) => t
+  | .seq _ (.seq _ (.seq _ (.seq _ (.seq _ (.seq _ (.seq _ t)))))) => t
   | _ => .skip
 
-theorem createF_eq : createF = .seq (signer 20 (at_ cPayer)) (.seq (.sys sysFindPda [lit slices, at_ cSeeds, pid, lit pdaAt, lit bumpAt]) (.seq (isPda 21 (at_ cTarget))
-    (.seq (allZero 22 32 (at_ cTarget) aOwner) (.seq (must 23 (eq (w8 (at_ cTarget) aLen) 0)) createTail)))) := rfl
+theorem createF_eq : createF = .seq (must 24 (ne (at_ cPayer) (at_ cTarget))) (.seq (must 25 (eq (w8 (at_ cPayer) aLen) 0)) (.seq (signer 20 (at_ cPayer)) (.seq (.sys sysFindPda [lit slices, at_ cSeeds, pid, lit pdaAt, lit bumpAt]) (.seq (isPda 21 (at_ cTarget))
+    (.seq (allZero 22 32 (at_ cTarget) aOwner) (.seq (must 23 (eq (w8 (at_ cTarget) aLen) 0)) createTail)))))) := rfl
 
 /-- The account at `t` came to be: it was no one's and empty, its address is the one that the runtime found for the first `k` slices under the program whose address is at `i`, and now it is that
 program's, `len` bytes and all zero. The account at `p` paid what it lacked, if anything. -/
@@ -177,6 +177,8 @@ structure Created (S : Runtime) (p t i k len : Nat) (g m : GuestMem) : Prop wher
   empty : wd g (t + aLen) = some 0
   now : Fresh m t (.ofNat len) fun j => (wd g (i + 8 * j)).getD 0
   paid : (∃ n, Moved g m p t n) ∨ (wd m (p + aLamports) = wd g (p + aLamports) ∧ ∃ y, wd g (t + aLamports) = some y ∧ wd m (t + aLamports) = some y)
+  /-- Who paid has no data. -/
+  bare : wd g (p + aLen) = some 0
 
 def cells0 (p t k len : Nat) : List (Nat × V) :=
   [(idAt - heap, .ptr rProg 0), (cPayer - heap, .ptr p 0), (cTarget - heap, .ptr t 0), (cSeeds - heap, .lit (.ofNat k)), (cLen - heap, .lit (.ofNat len))]
@@ -257,6 +259,18 @@ theorem create_ok (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) {base ext : Nat 
   have gr : growth = 10240 := rfl
   -- Before the account is made.
   rw [createF_eq] at r
+  obtain ⟨ma, ea, r⟩ := Res.bind_ok r
+  obtain ⟨-, z⟩ := must_ok ea
+  replace z := z.symm; subst z
+  obtain ⟨mb, eb, r⟩ := Res.bind_ok r
+  obtain ⟨qb, z⟩ := must_ok eb
+  replace z := z.symm; subst z
+  have bare : wd g (base p + aLen) = some 0 := by
+    obtain ⟨x, h1, h2⟩ := eq_held qb
+    cases h2
+    simp only [w8, E.val, at_val, Option.bind_eq_some_iff] at h1
+    obtain ⟨y, hy, h1⟩ := h1
+    rw [w2 _ hy, ofNat_off _ (by decide)] at h1; exact h1
   obtain ⟨m0, e0, r⟩ := Res.bind_ok r
   obtain ⟨m1, e1, r⟩ := Res.bind_ok r
   obtain ⟨m2, e2, r⟩ := Res.bind_ok r
@@ -454,9 +468,9 @@ theorem create_ok (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) {base ext : Nat 
       rcases hn with rfl | rfl
       · obtain ⟨mv, fr, K⟩ := Y.create Hu.flat (by omega) ins (nam 0 t (.inl ⟨rfl, rfl⟩)) (nam 1 p (.inr ⟨rfl, rfl⟩)) (by unfold Apart; omega) s13 sn ssp sow hs
         obtain ⟨x, y, h1, h2, h3⟩ := mv
-        exact ⟨⟨addr, nob, empty.2, fr, .inl ⟨_, x, y, by rw [← bef (by omega) (by omega)]; exact h1, by rw [← bef (by omega) (by omega)]; exact h2, h3⟩⟩, wide K (by simp)⟩
+        exact ⟨⟨addr, nob, empty.2, fr, .inl ⟨_, x, y, by rw [← bef (by omega) (by omega)]; exact h1, by rw [← bef (by omega) (by omega)]; exact h2, h3⟩, bare⟩, wide K (by simp)⟩
       · obtain ⟨⟨y, h1, h2⟩, fr, K⟩ := Y.createFree Hu.flat (by omega) ins (nam 0 t (.inl ⟨rfl, rfl⟩)) s13 sn ssp sow hs
-        refine ⟨⟨addr, nob, empty.2, fr, .inr ⟨?_, y, by rw [← bef (by omega) (by omega)]; exact h1, h2⟩⟩, wide K (by simp)⟩
+        refine ⟨⟨addr, nob, empty.2, fr, .inr ⟨?_, y, by rw [← bef (by omega) (by omega)]; exact h1, h2⟩, bare⟩, wide K (by simp)⟩
         rw [K.wd Hu.flat (by omega) fun w hw => ?_, bef (by omega) (by omega)]
         simp only [List.mem_cons, List.not_mem_nil, or_false] at hw
         rcases hw with rfl | rfl <;> simp only <;> omega
