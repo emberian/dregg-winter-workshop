@@ -21,8 +21,8 @@ On hbox, three threads share one clone of origin/main (repo.git) and two warm so
   runs each light gate whose executable or data changed since that gate last ran. When a library
   does not compile, the files its errors name (then its crate's directory) come from the last commit
   in which it did, every substitution is named in the verdict, and the build is tried again.
-* slow: the gates of class heavy, and light gates that passed 4 minutes or 8 GB, one at a time from
-  copies of their executables, beside the batches.
+* slow: two workers beside the batches, from copies of the executables: one for the gates of class
+  heavy, one for light gates that took over 90 seconds or 8 GB and for those that need the GPU.
 
 Requests (`test <crate> [target] <filters...>` on the bus) are gates for one run of the next batch.
 State, logs and the verdict are under LOOP; `verdict.txt` is rewritten whenever something finishes.
@@ -53,6 +53,7 @@ SBF = ROOT / "sbf"
 HEAVY_BINS = ROOT / "heavy-bins"
 FLOOR_GB = 30                                        # no step starts with less free on /
 LIGHT_JOBS, LIGHT_MEM, LIGHT_S = 4, "8G", 300
+SLOW_S = 90                                          # a light gate that took longer leaves the batches
 HEAVY_MEM, HEAVY_S = "48G", 3 * 3600
 WIDE_S = 3600                                        # gates of a feature set are built this often
 ARTIFACT_WAIT_S = 15 * 60                            # a batch waits this long for the newest artifacts
@@ -960,7 +961,7 @@ def batch(c):
             elif not old.get("queued"):
                 with LOCK:
                     old["commit"], old["seq"] = c, seq
-        slow = [g for g in run if (g["class"] == "heavy" or S["gates"].get(g["id"], {}).get("slow")) and not g.get("request")]
+        slow = [g for g in run if (g["class"] == "heavy" or on_gpu(g["line"]) or S["gates"].get(g["id"], {}).get("slow")) and not g.get("request")]
         light = [g for g in run if g not in slow]
         light.sort(key=lambda g: (not g.get("request"), S["gates"].get(g["id"], {}).get("status") == "green",
                                   -S["gates"].get(g["id"], {}).get("secs", 60)))
@@ -978,7 +979,7 @@ def batch(c):
     def one(i_g):
         i, g = i_g
         res = run_gate(src, g, g["exes"], LIGHT_MEM, LIGHT_S, d / f"gate-{i:03d}-{g['name']}.log", "batch", 4)
-        if res["status"] in ("oom", "timeout") or res["secs"] > 240:
+        if res["status"] in ("oom", "timeout") or res["secs"] > SLOW_S:
             with LOCK:
                 old = S["gates"].setdefault(g["id"], never(g, c, bid))
                 old["slow"] = True
@@ -1007,18 +1008,24 @@ def batch(c):
     write_verdict()
 
 
-def slow_loop():
+def on_gpu(line):
+    return "DSIG_VULKAN_REQUIRE_GPU=1" in line
+
+
+def slow_loop(who, heavy):
+    """Runs queued gates one at a time: those of class heavy, or the others."""
     HEAVY_BINS.mkdir(exist_ok=True)
     while True:
         try:
             with LOCK:
-                q = [(S["gates"][k].get("status") != "never-run", S["gates"][k].get("ranat", 0), k) for k in S["gates"] if S["gates"][k].get("queued")]
+                q = [(S["gates"][k].get("status") != "never-run", S["gates"][k].get("ranat", 0), k) for k in S["gates"] if S["gates"][k].get("queued")
+                     and (S["gates"][k]["line"].split("\t")[5:6] == ["heavy"] and not on_gpu(S["gates"][k]["line"])) == heavy]
             if not q:
-                doing("slow", "idle")
+                doing(who, "idle")
                 time.sleep(20)
                 continue
             gid = min(q)[2]
-            doing("slow", f"waiting for the build to copy the next of {len(q)}")
+            doing(who, f"waiting for the build to copy the next of {len(q)}")
             with BINS:
                 with LOCK:
                     j = S["gates"].get(gid, {}).get("queued")
@@ -1037,9 +1044,9 @@ def slow_loop():
                     with LOCK:
                         S["gates"][gid].update(queued=False, exe=None, note=f"its executable was gone: {x}")
                     continue
-            doing("slow", f"{j['line'].replace(chr(9), ' ')[:140]} ({len(q)} in the queue)")
+            doing(who, f"{j['line'].replace(chr(9), ' ')[:140]} ({len(q)} in the queue)")
             lg = LOOP / "logs/slow" / f"{time.strftime('%m%d-%H%M%S')}-{j['name']}-{gid[:6]}.log"
-            res = run_gate(GATE / "src", j, exes, HEAVY_MEM, HEAVY_S, lg, "slow", 8)
+            res = run_gate(GATE / "src", j, exes, HEAVY_MEM if heavy else "24G", HEAVY_S, lg, who, 8 if heavy else 4)
             shutil.rmtree(own, ignore_errors=True)
             with LOCK:
                 now = S["gates"].get(gid)
@@ -1124,8 +1131,8 @@ def run():
         os._exit(0)
     signal.signal(signal.SIGTERM, leave)
     log("loop starts")
-    for f in (lean_loop, batch_loop, slow_loop):
-        threading.Thread(target=f, daemon=True).start()
+    for f, a in ((lean_loop, ()), (batch_loop, ()), (slow_loop, ("heavy", True)), (slow_loop, ("slow", False))):
+        threading.Thread(target=f, args=a, daemon=True).start()
     while True:
         time.sleep(3600)
         prune_logs()

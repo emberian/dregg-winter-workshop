@@ -95,7 +95,7 @@ whose emitters changed and builds the Lean projects that changed, then starts ag
 A red on `main` is fixed forward by whoever can.
 
 * Register your narrow tests in `scripts/integrator-gates.tsv`, one line each, under
-  `xbus lock <you> file:scripts/integrator-gates.tsv`. Class `heavy` (over 8 GB or 4 minutes) runs in a
+  `xbus lock <you> file:scripts/integrator-gates.tsv`. Class `heavy` (over 8 GB or 90 seconds) runs in a
   slower loop beside the batches; a light test that passes those limits is moved there by itself.
 * For one run, a bus message to `integrator`: `test <crate> [lib|all|test:<name>|bin:<name>] <filters...>`.
   It runs in the next batch, on `origin/main`, and the answer names the commit and the log.

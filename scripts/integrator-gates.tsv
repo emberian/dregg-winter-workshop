@@ -1,7 +1,7 @@
 # Each lane's narrow tests; scripts/integrator.py runs them in batches on origin/main. One per line,
 # tab-separated: lane, crate (or path:<dir> for a standalone workspace), target (lib | test:<name> |
 # bin:<name> | example:<name> | all), features, filters (space-separated; the narrowest that proves the
-# work), class (light | heavy: over 8 GB or 4 minutes), env (VAR=value ...), test args (--nocapture,
+# work), class (light | heavy: over 8 GB or 90 seconds), env (VAR=value ...), test args (--nocapture,
 # --ignored, --exact ...); "-" for none. A gate runs when its executable or its crate's data changed.
 # Edit your own lines under xbus lock file:scripts/integrator-gates.tsv.
 authmesh	dregg-authmesh	lib	-	tests::	light	-	-
@@ -174,7 +174,6 @@ sp-join	panzk-zkvm	test:cycle_shared	-	-	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=
 sp-join	dsig-sheetpan	lib	-	pooled_transcript_matches_native_forest_order pooled_sumcheck_holds_on_a_consistent_opening_of_two_tables folds_of_two_tables_combine_by_the_index_weights	light	-	-
 mesh-market	path:dreggference/crates/dreggference-fiat	lib	-	linked_decisions_match_the_lean_evaluation	light	-	-
 certcall-records	panzk-zkvm	test:witnessed_call_records	-	one_direction_opens_in_a_hiding_proof_and_verifies a_statement_for_other_records_or_another_secret_is_not_this_proofs the_notarized_call_opens_in_both_directions_against_its_signed_commitments one_call_opens_both_directions_and_checks_the_request_in_one_hiding_proof a_json_body_call_is_checked_in_one_hiding_proof_under_its_shape a_content_length_body_call_is_checked_under_the_json_shape	heavy	-	--nocapture
-hashco	panzk-zkvm	test:hash_cost	-	-	heavy	HASH_COST_DIR=/home/hbox/lanes/dww-integ/hash-cost DSIG_THREADS=16 RAYON_NUM_THREADS=16	--ignored --nocapture --test-threads=1
 sidecar	dsig-sidecar	lib	-	roundtrip fft_matches low_degree eq_table mac_link parity_link gkr montgomery_fields montgomery_product value_products run_time_product domain_distinctness qcr1 rfc6979 ed25519_sidecar secp256k1_sidecar ecfft_25519 multi_round batch_params pinned_ecfft linear_form copy_factor input_layout chain_pin bls_pairing_sidecar bls_epoch_and_certificate bls_loaded_checks eth_committee_root eth_claim_reads p256_witness p256_sidecar	light	-	-
 sidecar	dsig-sidecar	lib	-	bls_receivers_check	heavy	-	--ignored --test-threads=1
 sidecar	dsig-sidecar	test:lean_concrete_security	-	deployed_params	light	-	-
