@@ -16,14 +16,17 @@
 //!   `emberdancer`, or an embedded multi-client `LiteSVM` HTTP RPC server running real `solana_squared_sbf.so`;
 //! * [`net`]: HTTP/JSON-RPC + WebSocket transport server & peer driver;
 //! * [`onion`]: wallets' requests through two relays, sealed to the node, and the gateway that a wallet's machine runs for them;
+//! * [`bootstrap`]: opens a network's vault on a real cluster;
 //! * [`deploy`] & [`cli`]: zero-Kubernetes `keygen`, multi-process `localnet up|status|down`, and hardened
 //!   `systemd` + SSH/rsync bare-metal rollout manifests.
 
 pub mod book;
+pub mod bootstrap;
 pub mod cli;
 pub mod config;
 pub mod core;
 pub mod deploy;
+pub mod journey;
 pub mod l1;
 pub mod net;
 pub mod onion;

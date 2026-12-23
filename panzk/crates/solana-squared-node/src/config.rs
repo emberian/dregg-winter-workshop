@@ -164,10 +164,21 @@ impl NetworkManifest {
     pub fn load(path: impl AsRef<Path>) -> Result<Self, String> {
         let p = path.as_ref();
         let text = fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
-        toml::from_str(&text).map_err(|e| format!("{}: {e}", p.display()))
+        let m: Self = toml::from_str(&text).map_err(|e| format!("{}: {e}", p.display()))?;
+        m.shows_no_key().map_err(|e| format!("{}: {e}", p.display()))?;
+        Ok(m)
+    }
+
+    /// Everybody reads a manifest, and wallets are given its L1 address.
+    fn shows_no_key(&self) -> Result<(), String> {
+        if self.l1_rpc_url.contains(['?', '@']) {
+            return Err(format!("l1_rpc_url has a query or a password, and a manifest is public: a provider's key goes in the file that {} names", crate::l1::PROVIDER_KEY_FILE));
+        }
+        Ok(())
     }
 
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), String> {
+        self.shows_no_key()?;
         let p = path.as_ref();
         if let Some(parent) = p.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;

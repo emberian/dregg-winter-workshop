@@ -1,8 +1,8 @@
 # The Pool5 Devnet deployment closed, 2026-12-22
 
 Treasury `B1HbyyXjJoh2xmh3VjBAnUBwHtn1kUwNkU9Ma5S9tsmY`: 10.424729900 SOL before, **52.434770688
-SOL** after, on Devnet (genesis `EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG`). The keys stay on hbox
-in `/tank/dreggfi/devnet/keys` (0600).
+SOL** after, on Devnet (genesis `EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG`). The keys stay with
+their operator, readable by nobody else.
 
 | Closed | SOL | Transaction |
 |---|---:|---|
@@ -20,11 +20,20 @@ in `/tank/dreggfi/devnet/keys` (0600).
 
 The keys had to go before their verifier: a closed program can close nothing it owns.
 
+The owner's deployer key `4zrxtw5c…` closed the four older programs the same day at 17:48 EST, to the treasury:
+
+| Closed | SOL | Transaction |
+|---|---:|---|
+| `2wdZX…9nGK14`, the earlier verifier | 5.019388 | `25M5wNbr5axaxQ6xMqW9Ad1gHAGwyizCwPthGdVAo5jAzraP8MgtehVVxKhU1sbeJSJsJGnQG62wP7NKc9ZGQSwy` |
+| `Dn9oF…9u3En`, the first core | 1.981898 | `Wo9gxkJJR6BzhLj8bmaarGi3CS7dRBD1f2YHTVpANfCLTzwjczoJ5sYnvQR76h1emrqaduHfJefiK15jvXCKoTd` |
+| `CRAoV…FRuP4`, the court | 0.148292 | `44JzRaxfWPUJag4Nmv5QvKk8MLvGQXrkAmTzK689MDruGSo593kx3TaaVGHeg5DuxQMH2CeHhmgccjyp2mm2ckRA` |
+| `9heTw…kThn`, the old custody | 0.134201 | `321TRQm6ambbLbdzoC1fezqVma1LHEjyb4um1jgS2PqFwBtbHX8aiVGCkvK2xFHUDa9KgvzYCTbHvGgoMoPDb2od` |
+
+7.283778900 SOL. The first and the third owned no accounts.
+
 Not returned:
 
-* The owner's deployer key `4zrxtw5c…` still holds the earlier verifier `2wdZX…` (5.019 SOL) and court
-  `CRAo…` (0.148). Nothing depends on either now:
-  `solana -ud -k <deployer key> program close <ID> --bypass-warning`.
+* 0.0128 SOL is in seven accounts of `Dn9oF…` and `9heTw…`, which had no instruction to return it.
 * 0.48 SOL is stranded for good in accounts of the closed core, which had no instruction to return it:
   0.17 of rent and unspent balance in 29 accounts, 0.31 of wSOL deposits in two pool vaults.
 * Token accounts with test USDC and DREGG balances were left open (0.003 SOL of rent).

@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! `solana-squared bootstrap`: the vault of a network that `keygen` made, opened on a real cluster.
+//!
+//! `l1-server` puts the token's accounts into an L1 of its own as it likes. A cluster takes them by transactions, and any of those may be the last before the
+//! machine stops. So each step first looks at whether L1 has what it makes, and running the command again finishes it.
+
+use std::path::Path;
+use std::sync::Arc;
+
+
+use panzk_zkvm::solana_slot::partial_zk::SPL_TOKEN_PROGRAM_ID;
+use serde_json::json;
+use solana_address::Address as Pubkey;
+use solana_instruction::{AccountMeta, Instruction};
+use solana_keypair::Keypair;
+use solana_signer::Signer as _;
+use solana_system_interface::instruction::{create_account, transfer};
+
+use crate::cli::KEY_FILES;
+use crate::config::{L1ExecutionKind, NetworkManifest, load_solana_keypair};
+use crate::l1::{HttpRpc, L1Adapter as _, L1Rpc as _, SolanaRpcL1Client, VaultClient, execution_name, rpc_url, sealed_key_digest};
+
+const TOKEN: Pubkey = Pubkey::new_from_array(SPL_TOKEN_PROGRAM_ID);
+const ASSOCIATED_TOKEN: Pubkey = Pubkey::from_str_const("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
+const SYSTEM: Pubkey = Pubkey::new_from_array([0; 32]);
+const MAINNET: &str = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
+/// A test token's supply, in least bonds, all of it the operator's.
+const BONDS: u64 = 5;
+const DECIMALS: u8 = 6;
+const MINT_LEN: usize = 82;
+const UNITS: u32 = 200_000;
+/// What the operator, the authority, the watchtower and each prover are brought up to: fees, and the rent of a batch's record or an answer to a lapsed lease.
+const PURSE: u64 = 200_000_000;
+
+fn token(accounts: Vec<AccountMeta>, data: Vec<u8>) -> Instruction {
+    Instruction { program_id: TOKEN, accounts, data }
+}
+
+/// Bring `to` up to `lamports`: what it lacked.
+fn fund(l1: &SolanaRpcL1Client, funder: &Keypair, to: &Pubkey, lamports: u64) -> Result<u64, String> {
+    let lacks = lamports.saturating_sub(l1.balance(&to.to_bytes())?);
+    if lacks > 0 {
+        l1.send(&[transfer(&funder.pubkey(), to, lacks)], &[funder], UNITS)?;
+    }
+    Ok(lacks)
+}
+
+/// Make the manifest's test token, unless it is there: its supply the operator's, and nobody can make more.
+fn make_token(l1: &SolanaRpcL1Client, m: &NetworkManifest, keys: &Path, authority: &Keypair) -> Result<(), String> {
+    let mint = Pubkey::new_from_array(m.dregg_mint()?);
+    let me = authority.pubkey();
+    if l1.account(&mint)?.is_none() {
+        let key = load_solana_keypair(keys.join("dregg-mint.key"))?;
+        let make = create_account(&me, &mint, l1.rpc.rent_exempt_minimum(MINT_LEN)?, MINT_LEN as u64, &TOKEN);
+        let begin = token(vec![AccountMeta::new(mint, false)], [&[20, DECIMALS][..], me.as_ref(), &[0]].concat());
+        l1.send(&[make, begin], &[authority, &key], UNITS).map_err(|e| format!("the token's mint: {e}"))?;
+    }
+    for (owner, at) in [(m.vault_address()?, m.bond_account()?), (m.operator_pubkey()?, m.operator_tokens()?), (m.finder_pubkey()?, m.finder_tokens()?)] {
+        let at = Pubkey::new_from_array(at);
+        if l1.account(&at)?.is_none() {
+            let ro = |k| AccountMeta::new_readonly(k, false);
+            let accounts = vec![AccountMeta::new(me, true), AccountMeta::new(at, false), ro(Pubkey::new_from_array(owner)), ro(mint), ro(SYSTEM), ro(TOKEN)];
+            l1.send(&[Instruction { program_id: ASSOCIATED_TOKEN, accounts, data: vec![1] }], &[authority], UNITS).map_err(|e| format!("the token account {at}: {e}"))?;
+        }
+    }
+    // Made and closed to more in one transaction, so a mint that still has an authority has no supply yet.
+    let data = l1.account(&mint)?.filter(|a| a.owner == TOKEN.to_bytes() && a.data.len() == MINT_LEN).ok_or("the mint is no token's")?.data;
+    if data[..4] != [0; 4] {
+        let supply = m.min_bond.checked_mul(BONDS).ok_or("the least bond is too large")?;
+        let by = AccountMeta::new_readonly(me, true);
+        let all = [
+            token(vec![AccountMeta::new(mint, false), AccountMeta::new(Pubkey::new_from_array(m.operator_tokens()?), false), by.clone()], [&[7][..], &supply.to_le_bytes()].concat()),
+            token(vec![AccountMeta::new(mint, false), by], vec![6, 0, 0]),
+        ];
+        l1.send(&all, &[authority], UNITS).map_err(|e| format!("the token's supply: {e}"))?;
+    }
+    Ok(())
+}
+
+fn words(path: &Path) -> Result<Vec<u64>, String> {
+    let b = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let (w, rest) = b.as_chunks::<8>();
+    if rest.is_empty() { Ok(w.iter().map(|w| u64::from_le_bytes(*w)).collect()) } else { Err(format!("{}: not whole words", path.display())) }
+}
+
+pub fn bootstrap(dir: &Path, funder: &Path, payer_lamports: u64) -> Result<(), String> {
+    let m = NetworkManifest::load(dir.join("network.toml"))?;
+    if m.genesis_pool.is_some() {
+        return Err("the genesis pool and faucet begin with more lamports than anybody has on a cluster: make the network with --no-pool".into());
+    }
+    let keys = dir.join("keys");
+    let key = |name: &str| load_solana_keypair(keys.join(name)).map(Arc::new);
+    let (funder, payer, operator, authority) = (load_solana_keypair(funder)?, key("payer.key")?, key("operator.key")?, key("authority.key")?);
+    let l1: SolanaRpcL1Client = VaultClient::new(Arc::new(HttpRpc::new(rpc_url(&m))), &m, Some(payer.clone()), Some(operator.clone()))?;
+
+    if l1.rpc.call("getGenesisHash", json!([]))?.as_str().ok_or("getGenesisHash: no hash")? == MAINNET {
+        return Err("this is mainnet, and the network's token is one for tests".into());
+    }
+    let program = Pubkey::new_from_array(m.program_id()?);
+    if !l1.account(&program)?.is_some_and(|a| a.executable) {
+        return Err(format!("there is no program at {program}: deploy solana_squared_sbf.so there first"));
+    }
+
+    let mut purses = vec![(payer.pubkey(), payer_lamports), (operator.pubkey(), PURSE), (authority.pubkey(), PURSE), (Pubkey::new_from_array(m.finder_pubkey()?), PURSE)];
+    for j in 0.. {
+        let name = format!("prover-{j}.key");
+        if !keys.join(&name).exists() {
+            break;
+        }
+        purses.push((key(&name)?.pubkey(), PURSE));
+    }
+    for (to, lamports) in purses {
+        let paid = fund(&l1, &funder, &to, lamports).map_err(|e| format!("paying {to}: {e}"))?;
+        println!("purse     {to} +{paid} lamports");
+    }
+    make_token(&l1, &m, &keys, &authority)?;
+    println!("token     {}", Pubkey::new_from_array(m.dregg_mint()?));
+
+    if let L1ExecutionKind::L1ZkProof { room, .. } = &m.execution {
+        let [k, book] = KEY_FILES.map(|f| words(&dir.join(f)));
+        let (k, book) = (k?, book?);
+        if room.split_once(':').map(|r| r.1) != Some(&hex::encode(sealed_key_digest(&k))) {
+            return Err(format!("{} is not the key that the manifest names", KEY_FILES[0]));
+        }
+        for (what, w) in [("key", &k), ("circuits", &book)] {
+            println!("{what:<9} {} ({} bytes)", l1.seal_key(w).map_err(|e| format!("sealing the {what}: {e}"))?, 8 * w.len());
+        }
+    }
+
+    l1.open_and_bond(&m, &authority)?;
+    let s = l1.observe_vault()?;
+    let as_made = s.seated && s.operator == m.operator_pubkey()? && s.execution == execution_name(&m)? && s.roster.to_handoff()? == m.handoff()?;
+    if !as_made || s.bonded < m.min_bond {
+        return Err("the vault there is not as the manifest has it".into());
+    }
+    println!("vault     {} at batch {}, slot {}", Pubkey::new_from_array(m.vault_address()?), s.seq, s.slot);
+    Ok(())
+}

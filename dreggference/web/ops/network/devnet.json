@@ -1,7 +1,49 @@
 {
   "schema": "dreggfi-network/1",
   "network": "devnet",
-  "status": "retired-awaiting-solana-squared",
+  "status": "solana-squared",
+  "solana_squared": {
+    "name": "Solana² devnet",
+    "rpc": "https://api.devnet.solana.com",
+    "genesis": "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG",
+    "program_id": "Aoii4d3uEpiii7ghKw9ZRb7gvDn2KgdTWicFczRFH2T4",
+    "vault": "5Ya1rLbFJXmAXgTDY5Hkoad1K6MdeZH9ueUECsGwFhav",
+    "token_mint": "6iW5etACeUdFpQZDUqMFKw9DHZn2MphmcBPvhz4t6V9m",
+    "operator": "62nQGh6RF7oc3PNMaBcPBqaieXLAyssVFVhqdgEL7ToK",
+    "committee": [
+      "PruFn4juAQjfwyGGehT9fQmVkfFLe2fqvYUbR2wTZtH",
+      "8k96iTQ7NHMB7EPJ6299msYzKKUxeFCzKK5ZtgnkP9at",
+      "3BvHk2MxN7r5wJofpPg1V9sNefamhLihrfh3G2mHwmwR",
+      "GEE8Yoiz9kfpYn6giXXccVecoCPAfMxKP9MCGgPihob6"
+    ],
+    "execution": {
+      "mode": "l1-zk-proof",
+      "room": "open",
+      "key_keccak256": "f254331a3db1febbfa92eabbcf778098d49aeb6b4021c441fbca0d758e76d159",
+      "key_account": "7DhbpTbsFKMg4HF6z1osDA2r5hHMnWkwZku3fsSL5BCB",
+      "circuits_account": "6EWZm2MVraVwrBcpWEgCUygPavi439Zb3jw71gAV5SMa"
+    },
+    "profile": "everyday80",
+    "lease_slots": 216000,
+    "unbond_slots": 216000,
+    "wind_slots": 6480000,
+    "chain": "4fcdd974ad318050c6b3a790e2c88b376fc42c0b6431c9504ea2228c4b58b1da02c90c85064b06e9316fb98b531374a43e91",
+    "instance": "89907e47e8b6c8a9833cbcc2324e2859f175c6b12c4dd8cdb22c873939c7601e",
+    "anchor": "53535148414e4431438515248e34e0e144d5315ce1cd48d3ac23cab973b66e887e2a8aade0c0143f0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001ac51818313b4a5d570612d1c534299e93088f105686a381118f55502b475e64040000000100000003000000",
+    "first_batches": {
+      "settled": [
+        "2maFb1LzC7Xaq5zyjZrEpzxHMXdHxnTssmiNKqRQyEyYxr5r2YQN47KdDjsnkcNTtmv47DncdXfbgBJZpo3qxFAo",
+        "4LRUewjQM5LWMPKvHzfd3LVyTJpjeTFfAYo5cRdkmRuNJ4PXHbCcVnko8Z2XdiAuZ1viz8Kdcijg4VGk2WqCXkXA",
+        "5FbfouHuTunvVecCjfish5whycgkYcB3N927jbpJZ2vA63LY8Eer5JMWus4qw5fpAGz64g4sA7phYn4YDPG6xHY1",
+        "bAFzvrmuXzKFp4gqAp3m38LzqzhQp18x347Jj6sUGV2DkqKjoaGKhVYx3CpHpit9a2bFk3t6XCgrBmviKHZjw9K",
+        "49mAQF3A9EGjAmQAgnDHov6z2y2N1D8SpT73wKQfLZzTFVtHdS5QTYEGxZtyAGNGn1rpwbXWarvkQLt89akLgPaL"
+      ],
+      "opened": "2p5ZMqWJFGRuARK8eigxcnUvhfFuKNhuoAUL15b2F94knx8GuGr5i6qwP1nmHwpvvXeD8acNo8AwVzoV98xDoz9W",
+      "bonded": "675RUqVjr1nkSFYMRJzmZPJjo7aX5TfCjEBKKd7eAZAoudysYEJ17XVP8rrXQpehYoWzotuA74gKVerd94NtxMCF",
+      "deposit": "3iSSQaqiQpKa7koT8isj5XwvgZApNZNCr3dA7P3zogS1jpRxX6Su8dyWg9pAD7kvSApc7zzKKtk3faCntdNvXAmt",
+      "exit_paid": "Mty9zV8yJ75FdcW6mvPMHWq9HTXvFGqmzjCqcbzy3rfhu27GwLqk7RkHGwBtDnkBGVjA8YdWn9TUVVSzKzvfZS5"
+    }
+  },
   "gateway": {
     "bind": "10.10.1.10:47921",
     "root": "/opt/dreggfi-demo",

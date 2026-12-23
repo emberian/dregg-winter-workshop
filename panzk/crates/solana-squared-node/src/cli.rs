@@ -26,7 +26,7 @@ use crate::config::{
     ClusterManifest, ClusterNodeSpec, GenesisPoolConfig, L1ExecutionKind, MemberManifestEntry, NetworkManifest, ProgramEntry, RoleConfig, RoleKind, write_secret_0600,
 };
 use crate::deploy::role_config;
-use crate::l1::{associated_token_address, vault_address};
+use crate::l1::{associated_token_address, sealed_key_digest, vault_address};
 
 #[derive(Debug, Parser)]
 #[command(name = "solana-squared", about = "SolanaSquared production node & zero-Kubernetes cluster manager")]
@@ -70,6 +70,17 @@ pub enum Commands {
         /// last settled state has of them. Longer than any outage the network is to survive.
         #[arg(long, default_value_t = WIND_SLOTS)]
         wind_slots: u64,
+        /// Slots the operator has to settle the next batch, and an idle one's longest time between two. On a cluster a batch settled by its proof takes minutes.
+        #[arg(long, default_value_t = LEASE_SLOTS)]
+        lease_slots: u64,
+        /// Slots a bond waits before its operator has it back.
+        #[arg(long, default_value_t = UNBOND_SLOTS)]
+        unbond_slots: u64,
+        /// Batches the committee has keys for. The network ends there until its committee hands over.
+        #[arg(long, default_value_t = MAX_SEQS)]
+        max_seqs: u64,
+        #[arg(long)]
+        name: Option<String>,
         /// Begin without a public pool, a shielded account and a faucet. What they hold when a vault is frozen has no holder to take it out.
         #[arg(long)]
         no_pool: bool,
@@ -120,6 +131,31 @@ pub enum Commands {
         #[arg(long)]
         out_dir: PathBuf,
     },
+    /// Open the vault of a network that `keygen` made on its cluster, where the vault program is already: pay its keys, make its token, seal the key of its
+    /// proofs, open and bond. Begun again, it goes on from what is there. Not for mainnet.
+    Bootstrap {
+        /// The directory `keygen` wrote.
+        #[arg(long)]
+        dir: PathBuf,
+        /// Pays for it all: a key in hex or as the Solana CLI writes it.
+        #[arg(long)]
+        funder_key: PathBuf,
+        /// Lamports that whoever settles is brought up to. It lends L1 a few SOL while a proof is checked.
+        #[arg(long, default_value_t = 6_000_000_000)]
+        payer_lamports: u64,
+    },
+    /// Do what a user does on a network that runs, and check each step: two accounts, a deposit from L1, a payment, and an exit that L1 pays.
+    Journey {
+        /// The directory `keygen` wrote.
+        #[arg(long)]
+        dir: PathBuf,
+        /// Pays for the deposit and the claim on L1.
+        #[arg(long)]
+        payer_key: PathBuf,
+        /// The longest that one step may take, in seconds.
+        #[arg(long, default_value_t = 1_200)]
+        patience_s: u64,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -149,6 +185,9 @@ pub enum LocalnetAction {
         /// The address of the vault program, for programs that were built to name it.
         #[arg(long, value_parser = l1_address)]
         program_id: Option<Pubkey>,
+        /// L1 is the cluster that the network of `dir` names, where `bootstrap` opened its vault: start the nodes alone. After `down` they go on from their logs.
+        #[arg(long)]
+        on_cluster: bool,
     },
     /// Inspect live PID liveness and `/status` RPC telemetry across all spawned localnet processes.
     Status {
@@ -162,12 +201,17 @@ pub enum LocalnetAction {
     },
 }
 
-/// The ways of settling that `keygen` makes a vault for. A vault that checks proofs is named by its room's sealed key, which is made
-/// after the network: its manifest is written with [`KeygenOptions::execution`].
+/// The room that `keygen` makes a vault for whose batches L1 checks proofs of: the smallest that takes every kind of entry of L1's queue. A vault whose proofs
+/// had no room for one kind would stop for good at the first of it.
+const ROOM: &str = "open";
+
+/// The ways of settling that `keygen` makes a vault for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum ExecutionArg {
     CommitteeFastPath,
     StepLedgerRun,
+    /// L1 checks a proof of each batch.
+    L1Proof,
 }
 
 fn l1_address(s: &str) -> Result<Pubkey, String> {
@@ -185,6 +229,7 @@ impl From<ExecutionArg> for L1ExecutionKind {
         match a {
             ExecutionArg::CommitteeFastPath => L1ExecutionKind::CommitteeFastPath,
             ExecutionArg::StepLedgerRun => L1ExecutionKind::StepLedgerRun,
+            ExecutionArg::L1Proof => L1ExecutionKind::L1ZkProof { room: ROOM.into(), floors_enabled: false },
         }
     }
 }
@@ -202,7 +247,7 @@ pub struct NodeDaemonArgs {
 
 pub fn run_cli(cli: Cli) -> Result<(), String> {
     match cli.command {
-        Commands::Keygen { out_dir, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu, programs, program_id, wind_slots, no_pool } => {
+        Commands::Keygen { out_dir, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu, programs, program_id, wind_slots, no_pool, lease_slots, unbond_slots, max_seqs, name } => {
             let made = generate_cluster_configs(&KeygenOptions {
                 committee_size,
                 fault_bound,
@@ -216,6 +261,10 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
                 program_id: program_id.map(|k| k.to_bytes()),
                 wind_slots,
                 pool: !no_pool,
+                lease_slots,
+                unbond_slots,
+                max_seqs,
+                name: name.unwrap_or_else(|| NAME.into()),
                 ..KeygenOptions::new(out_dir)
             })?;
             println!("vault     {}", made.manifest.vault_address_hex);
@@ -250,7 +299,7 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
             l1_server(&bind_addr, &program, manifest.as_deref(), bootstrap_keys_dir.as_deref())
         }
         Commands::Localnet { action } => match action {
-            LocalnetAction::Up { dir, committee_size, fault_bound, provers, base_port, program, gpu, execution, programs, program_id } => {
+            LocalnetAction::Up { dir, committee_size, fault_bound, provers, base_port, program, gpu, execution, programs, program_id, on_cluster } => {
                 let net = localnet_up(&LocalnetOptions {
                     committee_size,
                     fault_bound,
@@ -261,6 +310,7 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
                     execution: execution.into(),
                     programs,
                     program_id: program_id.map(|k| k.to_bytes()),
+                    on_cluster,
                     ..LocalnetOptions::new(dir)
                 })?;
                 for p in &net.processes {
@@ -291,6 +341,8 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
                 Ok(())
             }
         },
+        Commands::Bootstrap { dir, funder_key, payer_lamports } => crate::bootstrap::bootstrap(&dir, &funder_key, payer_lamports),
+        Commands::Journey { dir, payer_key, patience_s } => crate::journey::journey(&dir, &payer_key, Duration::from_secs(patience_s)),
         Commands::DeploySystemd { manifest, out_dir } => {
             for p in crate::deploy::emit_systemd_deployment(&ClusterManifest::load(manifest)?, &out_dir)? {
                 println!("{}", p.display());
@@ -316,10 +368,15 @@ fn runtime() -> Result<tokio::runtime::Runtime, String> {
 
 // --- keygen ---
 
+/// Beside the manifest of a vault that checks proofs: the words of its key, and of the rows of circuits the key runs over, for [`crate::bootstrap`] to seal.
+pub(crate) const KEY_FILES: [&str; 2] = ["l1-key.words", "l1-circuits.words"];
+
 /// Slots the operator has to settle the next batch, the window an unbonding waits out, and the slots past the lease after which a vault
 /// that no batch settles in may be frozen for good, by anybody.
 const LEASE_SLOTS: u64 = 100;
 const UNBOND_SLOTS: u64 = 50;
+const MAX_SEQS: u64 = 256;
+const NAME: &str = "Solana² localnet";
 const WIND_SLOTS: u64 = 216_000;
 /// The operator's bond: 1,000,000 `$DREGG` of six decimals. At the sequencer's default prices it covers promises of 810 SOL at once,
 /// where the faucet pays 5.
@@ -357,6 +414,9 @@ pub struct KeygenOptions {
     pub program_id: Option<[u8; 32]>,
     /// Slots past the lease without a settled batch after which anybody may freeze the vault, for good.
     pub wind_slots: u64,
+    /// Slots the operator has for the next batch, and a bond waits.
+    pub lease_slots: u64,
+    pub unbond_slots: u64,
     /// Whether a committee's network begins with a public pool, a shielded account and a faucet.
     pub pool: bool,
 }
@@ -366,7 +426,7 @@ impl KeygenOptions {
     pub fn new(out_dir: impl Into<PathBuf>) -> Self {
         KeygenOptions {
             out_dir: out_dir.into(),
-            name: "Solana² localnet".into(),
+            name: NAME.into(),
             committee_size: 4,
             fault_bound: 1,
             provers: 2,
@@ -375,11 +435,13 @@ impl KeygenOptions {
             l1_rpc_url: None,
             gpu: false,
             execution: L1ExecutionKind::CommitteeFastPath,
-            max_seqs: 256,
+            max_seqs: MAX_SEQS,
             max_rounds: 4,
             programs: vec![],
             program_id: None,
             wind_slots: WIND_SLOTS,
+            lease_slots: LEASE_SLOTS,
+            unbond_slots: UNBOND_SLOTS,
             pool: true,
         }
     }
@@ -445,7 +507,7 @@ fn nodes(committee: u32, provers: u32) -> Vec<(RoleKind, u32)> {
     members.chain(rest).chain((0..provers).map(|j| (RoleKind::Prover, j))).collect()
 }
 
-fn fresh_secret() -> Result<[u8; 32], String> {
+pub(crate) fn fresh_secret() -> Result<[u8; 32], String> {
     panzk_zkvm::fresh_zk_seed(b"solana-squared/keygen/v1", [0; 32]).map_err(|e| format!("the system's randomness: {e}"))
 }
 
@@ -570,8 +632,8 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
         finder_tokens_hex: hex::encode(associated_token_address(&finder, &mint)),
         finder_pubkey_hex: hex::encode(finder),
         operator_pubkey_hex: hex::encode(operator),
-        lease_slots: LEASE_SLOTS,
-        unbond_slots: UNBOND_SLOTS,
+        lease_slots: o.lease_slots,
+        unbond_slots: o.unbond_slots,
         min_bond: MIN_BOND,
         wind_slots: o.wind_slots,
         ticket_bits: o.ticket_bits,
@@ -610,6 +672,16 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
     };
     manifest.genesis_ledger_hex = hex::encode(genesis.to_snapshot_bytes());
     manifest.genesis_pool = pool;
+    if let L1ExecutionKind::L1ZkProof { room, .. } = &o.execution
+        && !room.contains(':')
+    {
+        let words = crate::core::l1_key(&manifest, room)?;
+        let named = format!("{room}:{}", hex::encode(sealed_key_digest(&words[0])));
+        for (name, w) in KEY_FILES.iter().zip(&words) {
+            fs::write(dir.join(name), w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()).map_err(|e| format!("{name}: {e}"))?;
+        }
+        manifest.execution = L1ExecutionKind::L1ZkProof { room: named, floors_enabled: false };
+    }
 
     let me = std::env::var("USER").unwrap_or_else(|_| "solana-squared".into());
     let mut specs = Vec::new();
@@ -736,6 +808,7 @@ fn stop_signal() -> Result<impl Future<Output = ()>, String> {
 /// How long a process may take to answer after it is started, and to end after it is asked to.
 const READY_WITHIN: Duration = Duration::from_secs(120);
 const ENDS_WITHIN: Duration = Duration::from_secs(20);
+const L1_SERVER: &str = "l1-server";
 
 /// What `solana-squared localnet up` starts.
 #[derive(Clone, Debug)]
@@ -752,6 +825,8 @@ pub struct LocalnetOptions {
     /// As [`KeygenOptions`] has them.
     pub programs: Vec<ProgramEntry>,
     pub program_id: Option<[u8; 32]>,
+    /// L1 is a cluster that runs already, with the vault open, and not a process of this localnet.
+    pub on_cluster: bool,
     /// `solana_squared_sbf.so`; `$SOLANA_SQUARED_SBF_SO` when it is not named.
     pub program: Option<PathBuf>,
     /// The `solana-squared` binary; `$SOLANA_SQUARED_BIN`, or the one running, when it is not named.
@@ -771,6 +846,7 @@ impl LocalnetOptions {
             execution: k.execution,
             programs: k.programs,
             program_id: k.program_id,
+            on_cluster: false,
             program: None,
             binary: None,
         }
@@ -981,19 +1057,24 @@ fn end(dir: &Path, name: &str, signal: i32) -> Result<String, String> {
 /// Make a network in `o.dir`, unless `keygen` has, and start L1 and every node of it. When this returns they all answer; on an error
 /// none is left running.
 pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
-    let program = o.program.clone().or_else(|| std::env::var_os("SOLANA_SQUARED_SBF_SO").map(PathBuf::from)).ok_or("--program, or $SOLANA_SQUARED_SBF_SO, names solana_squared_sbf.so")?;
-    let program = canonical(&program)?;
+    let program = || {
+        let named = o.program.clone().or_else(|| std::env::var_os("SOLANA_SQUARED_SBF_SO").map(PathBuf::from));
+        canonical(&named.ok_or("--program, or $SOLANA_SQUARED_SBF_SO, names solana_squared_sbf.so")?)
+    };
     let binary = match o.binary.clone().or_else(|| std::env::var_os("SOLANA_SQUARED_BIN").map(PathBuf::from)) {
         Some(b) => canonical(&b)?,
         None => std::env::current_exe().map_err(|e| format!("this program's path: {e}"))?,
     };
     fs::create_dir_all(&o.dir).map_err(|e| format!("{}: {e}", o.dir.display()))?;
     let dir = canonical(&o.dir)?;
-    if dir.join("wal").exists() || dir.join("localnet.json").exists() {
+    if !o.on_cluster && (dir.join("wal").exists() || dir.join("localnet.json").exists()) {
         return Err(format!("{} has had a localnet. Its L1 ended with it, and the nodes' logs are of that one: use a new directory", dir.display()));
     }
     let network = dir.join("network.toml");
     if !network.exists() {
+        if o.on_cluster {
+            return Err(format!("{} has no network: `keygen` makes it, and `bootstrap` opens its vault", dir.display()));
+        }
         generate_cluster_configs(&KeygenOptions {
             committee_size: o.committee_size,
             fault_bound: o.fault_bound,
@@ -1007,17 +1088,20 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
         })?;
     }
     let manifest = NetworkManifest::load(&network)?;
-    let l1_addr = manifest.l1_rpc_url.strip_prefix("http://127.0.0.1:").map(|port| format!("127.0.0.1:{}", port.trim_end_matches('/')));
-    let l1_addr = l1_addr.ok_or_else(|| format!("a localnet has its own L1, and this network's is {}", manifest.l1_rpc_url))?;
     let word = |p: &Path| p.to_string_lossy().into_owned();
     let process = |name: String, url: String, args: Vec<String>| LocalProcess { name, url, binary: binary.clone(), args };
-    let mut processes = vec![process(
-        "l1-server".into(),
-        format!("http://{l1_addr}"),
-        ["l1-server", "--bind-addr", &l1_addr, "--program", &word(&program), "--manifest", &word(&network), "--bootstrap-keys-dir", &word(&dir.join("keys"))]
-            .map(String::from)
-            .to_vec(),
-    )];
+    let mut processes = vec![];
+    if !o.on_cluster {
+        let l1_addr = manifest.l1_rpc_url.strip_prefix("http://127.0.0.1:").map(|port| format!("127.0.0.1:{}", port.trim_end_matches('/')));
+        let l1_addr = l1_addr.ok_or_else(|| format!("this network's L1 is {}: start its nodes with --on-cluster", manifest.l1_rpc_url))?;
+        processes.push(process(
+            L1_SERVER.into(),
+            format!("http://{l1_addr}"),
+            ["l1-server", "--bind-addr", &l1_addr, "--program", &word(&program()?), "--manifest", &word(&network), "--bootstrap-keys-dir", &word(&dir.join("keys"))]
+                .map(String::from)
+                .to_vec(),
+        ));
+    }
     let provers = (0..).take_while(|j| dir.join(format!("prover-{j}.toml")).exists()).count() as u32;
     for (role, index) in nodes(manifest.members.len() as u32, provers) {
         let name = node_name(role, index);
@@ -1037,10 +1121,13 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
     fs::write(dir.join("localnet.json"), text).map_err(|e| format!("{}: {e}", dir.display()))?;
     let net = LocalnetHandle { dir, manifest, processes };
     let started = (|| {
-        let (l1, rest) = net.processes.split_first().ok_or("no processes")?;
-        net.spawn(l1)?;
-        net.wait_healthy(&[&l1.name])?;
-        rest.iter().try_for_each(|p| net.spawn(p))?;
+        // The L1 that the nodes look at first, where it is one of them.
+        let (l1, nodes): (Vec<_>, Vec<_>) = net.processes.iter().partition(|p| p.name == L1_SERVER);
+        for p in l1 {
+            net.spawn(p)?;
+            net.wait_healthy(&[&p.name])?;
+        }
+        nodes.into_iter().try_for_each(|p| net.spawn(p))?;
         net.wait_healthy(&net.processes.iter().map(|p| p.name.as_str()).collect::<Vec<_>>())
     })();
     match started {
@@ -1072,7 +1159,7 @@ pub fn localnet_down(dir: &Path) -> Result<Vec<String>, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(format!("{}: {e}", dir.display())),
     };
-    names.sort_by_key(|n| (n == "l1-server", n.clone()));
+    names.sort_by_key(|n| (n == L1_SERVER, n.clone()));
     // One that does not end keeps none of the others running.
     let (done, left): (Vec<_>, Vec<_>) = names.iter().map(|n| end(&dir, n, libc::SIGTERM)).partition(Result::is_ok);
     let words = |l: Vec<Result<String, String>>| l.into_iter().map(|r| r.unwrap_or_else(|e| e)).collect::<Vec<_>>();

@@ -44,7 +44,7 @@ use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Hash, Offer};
 use panzk_zkvm::solana_squared::step::claims::ClaimBundle;
 use panzk_zkvm::solana_squared::step::l1::{Opening1, Programs, ROOMS};
 use panzk_zkvm::solana_squared::step::settle::{LightProof, Settled, light_verify};
-use panzk_zkvm::solana_squared::step::{Ledger, Root, prove_published_da_l1, wide};
+use panzk_zkvm::solana_squared::step::{Batch, Ledger, Root, prove_published_da_l1, wide};
 use panzk_zkvm::solana_squared::{Deposit, Digest, NATIVE, net};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -641,7 +641,7 @@ fn on_device<R>(gpu: bool, f: impl FnOnce() -> R) -> Result<R, String> {
 }
 
 /// The counts of the room `name`, which take a whole batch to make.
-fn room(name: &str) -> Result<SemTileCounts, String> {
+pub(crate) fn room(name: &str) -> Result<SemTileCounts, String> {
     static MADE: Mutex<BTreeMap<String, SemTileCounts>> = Mutex::new(BTreeMap::new());
     let mut made = MADE.lock().map_err(why)?;
     if let Some(c) = made.get(name) {
@@ -658,6 +658,16 @@ fn room_programs(name: &str) -> Result<Programs, String> {
     let base = std::env::var_os("SSQ_L1_DIR")
         .map_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/../panzk-zkvm/artifacts/sem_vm/solana_squared_l1").into(), std::path::PathBuf::from);
     Programs::read(&base, name)
+}
+
+/// The key under which L1 checks the proofs of `manifest`'s batches in the room `name`, and the rows of circuits it runs over. It is of the vault and not of a
+/// batch, so it is read off the proof of an empty one.
+pub fn l1_key(manifest: &NetworkManifest, name: &str) -> Result<[Vec<u64>; 2], String> {
+    let (counts, programs) = (room(name)?, room_programs(name)?);
+    let mut batch = Batch::new(manifest.step_chain()?.instance(), &manifest.genesis_ledger()?);
+    batch.tick();
+    let (proof, _) = batch.prove_l1(l1_opening(manifest.bin_profile(), name), &counts, l1_seed(&[name.as_bytes()])).map_err(why)?;
+    Ok([proof.key(&programs).map_err(why)?, programs.book])
 }
 
 fn l1_opening(profile: BinZkProfile, room: &str) -> Opening1 {

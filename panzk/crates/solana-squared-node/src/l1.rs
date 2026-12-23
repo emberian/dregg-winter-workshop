@@ -605,7 +605,7 @@ impl<R: L1Rpc> VaultClient<R> {
         Instruction { program_id: self.program(), accounts, data }
     }
 
-    fn send(&self, instructions: &[Instruction], by: &[&Keypair], units: u32) -> Result<u64, String> {
+    pub(crate) fn send(&self, instructions: &[Instruction], by: &[&Keypair], units: u32) -> Result<u64, String> {
         Ok(self.try_send(instructions, by, units)?)
     }
 
@@ -614,7 +614,7 @@ impl<R: L1Rpc> VaultClient<R> {
         self.rpc.submit(&signed_tx(instructions, by, units, blockhash).map_err(Unlanded::Refused)?)
     }
 
-    fn account(&self, key: &Pubkey) -> Result<Option<L1Account>, String> {
+    pub(crate) fn account(&self, key: &Pubkey) -> Result<Option<L1Account>, String> {
         Ok(self.rpc.accounts(std::slice::from_ref(key))?.pop().flatten())
     }
 
@@ -648,12 +648,17 @@ impl<R: L1Rpc> VaultClient<R> {
         let numbers = [manifest.lease_slots, manifest.unbond_slots, manifest.min_bond, manifest.wind_slots].map(u64::to_le_bytes).concat();
         let data = [&[vault::OPEN][..], &namespace, self.mint.as_ref(), &genesis, &manifest.handoff()?.body(), &numbers, &execution, &manifest.lease_slots.to_le_bytes(), &vault::Mempool::default().to_bytes()].concat();
         let accounts = vec![signer(authority), rw(self.vault()), ro(self.bond_account), ro(SYSTEM)];
-        let opened = self.send(&[self.ix(accounts, data)], &[authority], CALL_UNITS).map_err(|e| format!("opening the vault: {e}"))?;
+        // Begun again after it was stopped, it goes on from what is there.
+        let mut units = 0;
+        if self.account(&self.vault())?.is_none_or(|a| a.owner != self.program_id) {
+            units += self.send(&[self.ix(accounts, data)], &[authority], CALL_UNITS).map_err(|e| format!("opening the vault: {e}"))?;
+        }
         let data = [&[vault::BOND][..], &manifest.min_bond.to_le_bytes()].concat();
         let convicted = self.conviction(&operator.pubkey().to_bytes());
         let accounts = vec![signer(operator), rw(self.vault()), rw(self.operator_tokens), rw(self.bond_account), ro(TOKEN), ro(convicted)];
-        let bonded = self.send(&[self.ix(accounts, data)], &[operator], CALL_UNITS).map_err(|e| format!("bonding the operator: {e}"))?;
-        let mut units = opened + bonded;
+        if self.vault_data()?[vault::V_SEATED] != 1 {
+            units += self.send(&[self.ix(accounts, data)], &[operator], CALL_UNITS).map_err(|e| format!("bonding the operator: {e}"))?;
+        }
         if execution == [0; 32] {
             for p in &manifest.programs {
                 let address = crate::config::decode_hex_exact("programs.address_hex", &p.address_hex)?;
@@ -665,7 +670,7 @@ impl<R: L1Rpc> VaultClient<R> {
 
     /// The account of the sealed key, or rows of circuits, `vk_words`, written and frozen unless it is there. A key half written by a client that stopped is
     /// written to its end.
-    fn seal_key(&self, vk_words: &[u64]) -> Result<Pubkey, String> {
+    pub fn seal_key(&self, vk_words: &[u64]) -> Result<Pubkey, String> {
         let payer = self.payer()?;
         let (payload, digest) = (sealed(vk_words), sealed_key_digest(vk_words));
         let mut keys = self.keys.lock().map_err(|_| "a thread stopped while it sealed a key")?;
@@ -1108,7 +1113,58 @@ use last_proof::LastProof;
 // --- A cluster over HTTP ---
 
 /// How long a transaction may take to be confirmed: past that its blockhash is too old for it to land.
-const CONFIRM_WITHIN: Duration = Duration::from_secs(90);
+const CONFIRM_WITHIN: Duration = Duration::from_secs(120);
+/// How often one that no block has yet is sent again: a leader that had no room for it dropped it, and told nobody.
+const RESEND_EVERY: Duration = Duration::from_secs(2);
+/// When to begin to ask whether its blockhash is still good.
+const ASK_AFTER: Duration = Duration::from_secs(20);
+/// How long an account's least balance is taken to be what it was: the price of a byte changes a few times a year.
+const RENT_FOR: Duration = Duration::from_secs(600);
+
+/// Names the file with the key of an RPC provider that wants one. `~/.helius-key` when it is not set.
+pub const PROVIDER_KEY_FILE: &str = "HELIUS_API_KEY_FILE";
+/// Hosts whose calls carry that key. A manifest names the host alone: it is public, and the key is its operator's.
+const PROVIDER: &str = ".helius-rpc.com";
+
+/// Names the RPC that this machine's nodes ask, in place of the manifest's: that one is for everybody, wallets too.
+pub const RPC_URL: &str = "SOLANA_SQUARED_L1_RPC_URL";
+
+/// Where this machine asks the L1 of `manifest`.
+pub fn rpc_url(manifest: &NetworkManifest) -> String {
+    std::env::var(RPC_URL).ok().filter(|u| !u.is_empty()).unwrap_or_else(|| manifest.l1_rpc_url.clone())
+}
+
+/// Whether the RPC at `url` is this machine's own, which may be asked as often as one likes.
+pub fn is_local(url: &str) -> bool {
+    host_of(url).is_some_and(|h| h == "localhost" || h == "[::1]" || h.starts_with("127."))
+}
+
+fn host_of(url: &str) -> Option<&str> {
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    Some(if host.starts_with('[') { host.split_inclusive(']').next()? } else { host.split(':').next()? })
+}
+
+/// The key that calls to `url` carry, if its host wants one.
+fn provider_key(url: &str) -> Result<Option<String>, String> {
+    if !host_of(url).is_some_and(|h| h.ends_with(PROVIDER)) {
+        return Ok(None);
+    }
+    if !url.starts_with("https://") {
+        return Err("the provider's key goes over https alone".into());
+    }
+    let file = std::env::var_os(PROVIDER_KEY_FILE)
+        .map(std::path::PathBuf::from)
+        .or_else(|| Some(std::path::PathBuf::from(std::env::var_os("HOME")?).join(".helius-key")))
+        .ok_or_else(|| format!("{PROVIDER_KEY_FILE} names no file"))?;
+    let key = std::fs::read_to_string(&file).map_err(|e| format!("the key for {url}, in the file that {PROVIDER_KEY_FILE} names: {e}"))?;
+    let key = key.trim();
+    if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return Err(format!("the file that {PROVIDER_KEY_FILE} names holds no key"));
+    }
+    Ok(Some(key.into()))
+}
 
 /// Whether `sendTransaction`'s error is of the transaction: it was run on a state of the cluster and failed, or it is malformed or wrongly signed. A
 /// node that is behind or has not seen the blockhash says nothing of it.
@@ -1123,6 +1179,9 @@ fn not_seen(e: &str) -> bool {
 /// Solana's JSON-RPC over HTTP.
 pub struct HttpRpc {
     pub rpc_url: String,
+    /// The provider's key, or why there is none. It is in no error and no log.
+    key: Result<Option<String>, String>,
+    rents: Mutex<BTreeMap<usize, (u64, Instant)>>,
     agent: ureq::Agent,
     id: AtomicU64,
 }
@@ -1130,16 +1189,25 @@ pub struct HttpRpc {
 impl HttpRpc {
     pub fn new(rpc_url: impl Into<String>) -> Self {
         let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(30)).build();
-        HttpRpc { rpc_url: rpc_url.into(), agent, id: AtomicU64::new(1) }
+        let rpc_url = rpc_url.into();
+        HttpRpc { key: provider_key(&rpc_url), rpc_url, rents: Mutex::default(), agent, id: AtomicU64::new(1) }
     }
 
     /// One call: its result, or the cluster's error. A call the cluster did not answer, or had no room for, is made again.
     pub fn call(&self, method: &str, params: Value) -> Result<Value, String> {
         let id = self.id.fetch_add(1, Ordering::Relaxed);
         let body = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        let key = self.key.as_ref().map_err(Clone::clone)?;
         let mut wait = Duration::from_millis(100);
-        for left in (0..5).rev() {
-            let why = match self.agent.post(&self.rpc_url).send_json(&body) {
+        let mut tried = 0;
+        loop {
+            let request = self.agent.post(&self.rpc_url);
+            let request = match key {
+                Some(k) => request.query("api-key", k),
+                None => request,
+            };
+            let mut most = 5;
+            let why = match request.send_json(&body) {
                 Ok(r) => {
                     let mut reply: Value = r.into_json().map_err(|e| format!("{method}: not a JSON reply: {e}"))?;
                     if let Some(e) = reply.get("error").filter(|e| !e.is_null()) {
@@ -1148,22 +1216,32 @@ impl HttpRpc {
                     }
                     return reply.get_mut("result").map(Value::take).ok_or_else(|| format!("{method}: a reply without a result"));
                 }
-                Err(ureq::Error::Status(code, _)) if code == 429 || code >= 500 => format!("HTTP {code}"),
+                Err(ureq::Error::Status(429, _)) => {
+                    // Asked too often: it answers again after some seconds.
+                    most = 8;
+                    "HTTP 429".into()
+                }
+                Err(ureq::Error::Status(code, _)) if code >= 500 => format!("HTTP {code}"),
                 Err(ureq::Error::Status(code, _)) => return Err(format!("{method}: HTTP {code}")),
-                Err(ureq::Error::Transport(t)) => t.to_string(),
+                // Its text has the whole URL in it, with the key.
+                Err(ureq::Error::Transport(t)) => match t.message() {
+                    Some(m) if key.as_ref().is_none_or(|k| !m.contains(k.as_str())) => format!("{}: {m}", t.kind()),
+                    _ => t.kind().to_string(),
+                },
             };
-            if left == 0 {
+            tried += 1;
+            if tried == most {
                 return Err(format!("{method}: {why}"));
             }
             std::thread::sleep(wait);
             wait *= 2;
         }
-        unreachable!("the last call returns")
     }
 
-    /// Wait until the transaction `signature` is confirmed, or say how it failed.
-    fn confirm(&self, signature: &str) -> Result<(), Unlanded> {
+    /// Wait until the transaction `signature` is confirmed, or say how it failed. `sent` is it, with its blockhash, to be sent again until a block has it.
+    fn confirm(&self, signature: &str, sent: Option<(&str, &Hash)>) -> Result<(), Unlanded> {
         let (begun, mut wait) = (Instant::now(), Duration::from_millis(5));
+        let (mut again, mut expired) = (begun + RESEND_EVERY, false);
         loop {
             let r = self.call("getSignatureStatuses", json!([[signature]])).map_err(Unlanded::Unanswered)?;
             let s = &r["value"][0];
@@ -1172,6 +1250,19 @@ impl HttpRpc {
             }
             if matches!(s["confirmationStatus"].as_str(), Some("confirmed" | "finalized")) {
                 return Ok(());
+            }
+            // Its blockhash was too old before this last look, and no block has it.
+            if expired && s.is_null() {
+                return Err(Unlanded::Unanswered(format!("transaction {signature} did not land before its blockhash was too old")));
+            }
+            if let Some((body, hash)) = sent.filter(|_| s.is_null() && Instant::now() >= again) {
+                // What it says is no news of the transaction: its status is.
+                let _ = self.call("sendTransaction", json!([body, { "encoding": "base64", "skipPreflight": true, "maxRetries": 0 }]));
+                if begun.elapsed() > ASK_AFTER {
+                    let valid = self.call("isBlockhashValid", json!([hash.to_string(), { "commitment": "confirmed" }]));
+                    expired = valid.is_ok_and(|v| v["value"] == json!(false));
+                }
+                again = Instant::now() + RESEND_EVERY;
             }
             if begun.elapsed() > CONFIRM_WITHIN {
                 return Err(Unlanded::Unanswered(format!("transaction {signature} was not confirmed within {CONFIRM_WITHIN:?}")));
@@ -1211,8 +1302,13 @@ impl L1Rpc for HttpRpc {
     }
 
     fn rent_exempt_minimum(&self, len: usize) -> Result<u64, String> {
+        if let Some((rent, _)) = self.rents.lock().map_err(|_| "a thread stopped here")?.get(&len).filter(|r| r.1.elapsed() < RENT_FOR) {
+            return Ok(*rent);
+        }
         let r = self.call("getMinimumBalanceForRentExemption", json!([len]))?;
-        r.as_u64().ok_or_else(|| "getMinimumBalanceForRentExemption: not a number".into())
+        let rent = r.as_u64().ok_or("getMinimumBalanceForRentExemption: not a number")?;
+        self.rents.lock().map_err(|_| "a thread stopped here")?.insert(len, (rent, Instant::now()));
+        Ok(rent)
     }
 
     fn latest_blockhash(&self) -> Result<Hash, String> {
@@ -1231,7 +1327,7 @@ impl L1Rpc for HttpRpc {
             Err(e) if e.contains("AlreadyProcessed") || e.contains("already been processed") => {}
             Err(e) => return Err(if ran_and_failed(&e) { Unlanded::Refused(e) } else { Unlanded::Unanswered(e) }),
         }
-        self.confirm(&signature)?;
+        self.confirm(&signature, Some((&body, tx.message.recent_blockhash())))?;
         let config = json!({ "encoding": "base64", "commitment": "confirmed", "maxSupportedTransactionVersion": 1 });
         let units = self.call("getTransaction", json!([signature, config])).ok().and_then(|r| r["meta"]["computeUnitsConsumed"].as_u64());
         Ok(units.unwrap_or(0))
@@ -1242,7 +1338,7 @@ impl VaultClient<HttpRpc> {
     /// A client of the manifest's cluster. The key files are 32 bytes in hex or the Solana CLI's JSON; without them it only observes.
     pub fn from_manifest(manifest: &NetworkManifest, payer_key_file: Option<&Path>, operator_key_file: Option<&Path>) -> Result<Self, String> {
         let load = |p: Option<&Path>| p.map(|p| load_solana_keypair(p).map(Arc::new)).transpose();
-        Self::new(Arc::new(HttpRpc::new(manifest.l1_rpc_url.clone())), manifest, load(payer_key_file)?, load(operator_key_file)?)
+        Self::new(Arc::new(HttpRpc::new(rpc_url(manifest))), manifest, load(payer_key_file)?, load(operator_key_file)?)
     }
 
     /// Move an embedded L1's clock on: the slot it is at then. A real cluster has no such call.
@@ -1253,7 +1349,7 @@ impl VaultClient<HttpRpc> {
     /// Ask the cluster's faucet for lamports, and wait for them.
     pub fn airdrop_rpc(&self, pubkey: &Address, lamports: u64) -> Result<(), String> {
         let r = self.rpc.call("requestAirdrop", json!([Pubkey::new_from_array(*pubkey).to_string(), lamports]))?;
-        Ok(self.rpc.confirm(r.as_str().ok_or("requestAirdrop: not a signature")?)?)
+        Ok(self.rpc.confirm(r.as_str().ok_or("requestAirdrop: not a signature")?, None)?)
     }
 }
 
@@ -1268,3 +1364,7 @@ pub use litesvm_backend::{InMemoryLiteSvmL1, LiteSvmRpc, LiteSvmRpcServer, RpcSe
 #[cfg(all(test, feature = "litesvm-backend"))]
 #[path = "l1_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "l1_http_tests.rs"]
+mod http_tests;

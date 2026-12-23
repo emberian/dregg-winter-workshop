@@ -120,3 +120,28 @@ fn down_ends_what_a_localnet_started_and_nothing_else() {
     assert!(fs::read_dir(dir.join("pids")).unwrap().next().is_none());
     assert!(localnet_down(&dir).unwrap().is_empty());
 }
+
+/// A vault that checks proofs is made with its key, and its sequencer takes no more into a batch than a proof has room for. The queue is taken in order, so the
+/// first batch too large for its proof would have been the vault's last.
+#[test]
+fn a_batch_has_room_in_its_proof() {
+    use crate::book::{DeskState, Draft, Entry, Env};
+    use panzk_zkvm::solana_squared::Deposit;
+    let dir = tempfile::tempdir().unwrap();
+    let options = KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 1, execution: ExecutionArg::L1Proof.into(), ..KeygenOptions::new(dir.path().join("net")) };
+    let m = generate_cluster_configs(&options).unwrap().manifest;
+    let L1ExecutionKind::L1ZkProof { room, .. } = &m.execution else { panic!("{:?}", m.execution) };
+    let digest = room.strip_prefix("open:").unwrap();
+    let words: Vec<u64> = fs::read(dir.path().join("net").join(KEY_FILES[0])).unwrap().chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().unwrap())).collect();
+    assert_eq!(hex::encode(sealed_key_digest(&words)), digest);
+
+    let mut env = Env::new(&m, [1; 32], None, dir.path()).unwrap();
+    let state = DeskState::genesis(&env, &m).unwrap();
+    // To addresses that nobody has here, which is the kind of entry a small room has none of.
+    let entries: Vec<Entry> = (0..64u8).map(|i| Entry { of: Deposit::value(1_000, solana_key(&[i + 1; 32])), brings: vec![] }).collect();
+    let fits = (0..=64).take_while(|n| Draft::new(&mut env, &state, &entries[..*n]).is_ok()).count() - 1;
+    println!("{fits} such deposits in a batch");
+    assert!((1..64).contains(&fits), "{fits}");
+    let why = Draft::new(&mut env, &state, &entries[..fits + 1]).err().unwrap();
+    assert!(why.contains("no room left"), "{why}");
+}

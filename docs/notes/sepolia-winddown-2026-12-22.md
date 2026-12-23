@@ -26,22 +26,7 @@ wallet that had funded it:
 The owner's two test wallets were not otherwise touched. `fi-demo.dregg.pro` answers `410 Gone`. The
 operator and model-status services behind it are stopped and disabled, and their keys are kept.
 
-## Four older Devnet programs, not closed
+## Four older Devnet programs, closed
 
-All four still hold program data, and the upgrade authority of each is the owner's deployer key
-`4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP`, which was not available here.
-
-| Program | Program data |
-|---|---:|
-| `2wdZXyWXYKQuZvhKeUNtx2V1Lxg2qcN6FNQsvU9nGK14` | 5.019388275 SOL |
-| `Dn9oFTTPeNFbHBmgBUZPr97NPVv3XkcfAFrKPUN9u3En` | 1.981897675 SOL |
-| `CRAoVPesiaS7TdLJFNLLfaUFXh4mgnhfcyLiNzYFRuP4` | 0.148291675 SOL |
-| `9heTwnYuQgmCTGm8oaEavYUBZRMtVqRvYPefrerJkThn` | 0.134201275 SOL |
-
-7.283778900 SOL in all. For each:
-
-    solana -ud -k <deployer key> program close <ID> \
-      --recipient B1HbyyXjJoh2xmh3VjBAnUBwHtn1kUwNkU9Ma5S9tsmY --bypass-warning
-
-Closing is permanent, and a closed program can return nothing it owns. What they own is small: six
-accounts of `Dn9o…` (0.011512825 SOL) and one of `9heT…` (0.001256600 SOL). The other two own none.
+`2wdZX…`, `Dn9oF…`, `CRAoV…` and `9heTw…` were closed later the same day by their upgrade authority. 7.283778900 SOL went to the
+treasury `B1HbyyXjJoh2xmh3VjBAnUBwHtn1kUwNkU9Ma5S9tsmY`; the transactions are in `devnet-reclaim-2026-12-22.md`.

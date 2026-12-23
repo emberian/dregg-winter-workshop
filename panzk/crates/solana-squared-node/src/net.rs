@@ -14,7 +14,7 @@
 //! web desk: bytes in hex, 64-bit numbers in decimal strings, `{"ok": …}` or `{"error": "…"}`. A light client passes what
 //! changes the ledger on to the sequencer and answers the rest itself.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::mpsc as std_mpsc;
@@ -185,52 +185,74 @@ fn thread(name: String, f: impl FnOnce() + Send + 'static) -> Result<std::thread
 
 // --- L1 ---
 
-/// Observe the vault every `every`, and carry out what the state machine submits, one after another.
+/// How often each node looks at an L1 that is not on its machine, at least. A slot takes 0.4 s, and a provider counts the calls.
+const REMOTE_L1: Duration = Duration::from_secs(2);
+
+fn settles(a: &L1Action) -> Option<u64> {
+    match a {
+        L1Action::SettleBatch { header, .. } | L1Action::SettleLedgerRun { header, .. } | L1Action::SettleTrustlessProof { header, .. } => Some(header.seq),
+        #[cfg(feature = "last-proof")]
+        L1Action::SettleLastProof { header, .. } => Some(header.seq),
+        _ => None,
+    }
+}
+
+/// Observe the vault every `every`, and after each thing that is done there. What the state machine submits is carried out beside that, one after another: a batch
+/// takes minutes to settle on a real cluster, and meanwhile deposits come in and leases end.
 fn l1_loop(
-    role: RoleKind, client: &SolanaRpcL1Client, every: Duration, actions: &std_mpsc::Receiver<L1Action>, core: &mpsc::Sender<CoreCmd>, slot: &watch::Sender<u64>,
+    role: RoleKind, client: &SolanaRpcL1Client, every: Duration, actions: std_mpsc::Receiver<L1Action>, core: &mpsc::Sender<CoreCmd>, slot: &watch::Sender<u64>,
     ws: &broadcast::Sender<WsEvent>,
 ) {
-    let mut down: Option<String> = None;
-    let mut due = Instant::now();
-    loop {
-        match actions.recv_timeout(due.saturating_duration_since(Instant::now())) {
-            Ok(action) => {
-                let settled = match &action {
-                    L1Action::SettleBatch { header, .. } | L1Action::SettleLedgerRun { header, .. } | L1Action::SettleTrustlessProof { header, .. } => Some(header.seq),
-                    #[cfg(feature = "last-proof")]
-                    L1Action::SettleLastProof { header, .. } => Some(header.seq),
-                    _ => None,
-                };
-                match client.execute_action(&action) {
-                    Ok(units) => {
-                        if let Some(seq) = settled {
-                            let _ = ws.send(WsEvent::BatchSettledOnL1 { seq, l1_slot: *slot.borrow(), units });
-                        }
+    let (did, done) = std_mpsc::channel();
+    std::thread::scope(|s| {
+        s.spawn(move || l1_actions(role, client, &actions, slot, ws, &did));
+        let mut down: Option<String> = None;
+        loop {
+            match client.observe_vault() {
+                Ok(snap) => {
+                    if down.take().is_some() {
+                        eprintln!("[{}] L1 answers again", role.as_str());
                     }
-                    Err(e) => eprintln!("[{}] L1 did not take {}: {e}", role.as_str(), name_of(&action)),
+                    slot.send_replace(snap.slot);
+                    if core.blocking_send(CoreCmd::Event(NodeIn::L1Observed(snap))).is_err() {
+                        return;
+                    }
+                }
+                Err(e) => {
+                    if down.as_ref() != Some(&e) {
+                        eprintln!("[{}] L1 does not answer: {e}", role.as_str());
+                        down = Some(e);
+                    }
                 }
             }
-            Err(std_mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std_mpsc::RecvTimeoutError::Disconnected) => return,
-        }
-        match client.observe_vault() {
-            Ok(snap) => {
-                if down.take().is_some() {
-                    eprintln!("[{}] L1 answers again", role.as_str());
-                }
-                slot.send_replace(snap.slot);
-                if core.blocking_send(CoreCmd::Event(NodeIn::L1Observed(snap))).is_err() {
-                    return;
-                }
-            }
-            Err(e) => {
-                if down.as_ref() != Some(&e) {
-                    eprintln!("[{}] L1 does not answer: {e}", role.as_str());
-                    down = Some(e);
-                }
+            if done.recv_timeout(every) == Err(std_mpsc::RecvTimeoutError::Disconnected) {
+                return;
             }
         }
-        due = Instant::now() + every;
+    });
+}
+
+/// Carry out what the state machine submits, until it ends.
+fn l1_actions(
+    role: RoleKind, client: &SolanaRpcL1Client, actions: &std_mpsc::Receiver<L1Action>, slot: &watch::Sender<u64>, ws: &broadcast::Sender<WsEvent>,
+    did: &std_mpsc::Sender<()>,
+) {
+    let mut waiting: VecDeque<L1Action> = VecDeque::new();
+    while let Some(action) = waiting.pop_front().or_else(|| actions.recv().ok()) {
+        let settled = settles(&action);
+        match client.execute_action(&action) {
+            Ok(units) => {
+                if let Some(seq) = settled {
+                    let _ = ws.send(WsEvent::BatchSettledOnL1 { seq, l1_slot: *slot.borrow(), units });
+                }
+            }
+            Err(e) => eprintln!("[{}] L1 did not take {}: {e}", role.as_str(), name_of(&action)),
+        }
+        // Meanwhile a settlement was asked for again and again. If it is still wanted after the next look, it is once more.
+        waiting.extend(actions.try_iter().filter(|a| settled.is_none() || settles(a) != settled));
+        if did.send(()).is_err() {
+            return;
+        }
     }
 }
 
@@ -971,7 +993,8 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
         match SolanaRpcL1Client::from_manifest(&l1_manifest, l1_cfg.payer_key_file.as_deref(), operator) {
             Ok(client) => {
                 let _ = made_tx.send(Ok(()));
-                l1_loop(role, &client, every, &l1_rx, &l1_core, &l1_slot, &l1_ws);
+                let every = if crate::l1::is_local(&crate::l1::rpc_url(&l1_manifest)) { every } else { every.max(REMOTE_L1) };
+                l1_loop(role, &client, every, l1_rx, &l1_core, &l1_slot, &l1_ws);
             }
             Err(e) => drop(made_tx.send(Err(e))),
         }

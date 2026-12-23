@@ -362,7 +362,9 @@ killed starts again from it and answers as it did. A record that was half writte
 
 **L1** (`l1.rs`). The nodes speak Solana's JSON-RPC, to a cluster or to `solana-squared l1-server`, which is LiteSVM with the vault program behind
 the same calls and one more that moves its clock. `--execution` says what the vault asks of a batch: `committee-fast-path` or `step-ledger-run`,
-the two kinds of section 6.
+the two kinds of section 6, or `l1-proof`, a proof of it that L1 checks, in the room `open`. On a cluster `bootstrap` makes the token, seals the proofs' key
+and opens the vault, `localnet up --on-cluster` starts the nodes, and `journey` does what a user does and checks each step.
+[`solana-squared-devnet.md`](../../docs/notes/solana-squared-devnet.md) is the network on Solana Devnet, and how to make another.
 
 **Between nodes** (`net.rs`). A message is a `POST /peer`, and what the receiver has to say to it at once comes back in the answer. So a prover
 needs no address: it asks for work. `auth_token` in a node's configuration, one for the whole network, keeps others from that endpoint;
@@ -383,7 +385,7 @@ in the instance's name. `localnet up` puts them on its L1, and opening the vault
 * When the committee is gone, `GET /light/account/<key>` has what lands an account as it last was (`L1Action::LandEscaped`), and `L1Action::ReclaimDeposit` gives
   back one that no batch took in.
 
-**For wallets.** The light client serves what the Solana² Cipherclerk and the web desk ask (`dreggference/web` finds it on this machine, or by `VITE_SOLANA2_NODE`).
+**For wallets.** The light client serves what the Solana² Cipherclerk and the web desk ask (`VITE_SOLANA2_LEDGER` names it to the desk).
 Answers are `{"ok": …}` or `{"error": "…"}`. What changes the ledger goes on to the sequencer.
 
 | Request | Answer |

@@ -27,6 +27,7 @@ use dsig_field::keccak::digest50_framed;
 use dsig_realcrypto::mlkem_diversified::{ADDRESS_BYTES, Address as Payee};
 use dsig_solana_wire::bridge_vault::{Header, message_salt};
 use ed25519_dalek::{Signer as _, SigningKey};
+use panzk_zkvm::sem_vm::SemTileCounts;
 use panzk_zkvm::solana_slot::account_proof::AccountInfoSnapshot;
 use panzk_zkvm::solana_slot::partial_zk::SYSTEM_PROGRAM_ID;
 use panzk_zkvm::solana_squared::batch::{Availability, Place, publish};
@@ -131,6 +132,8 @@ pub struct Env {
     pub pool: Option<PoolEnv>,
     /// L1 runs this vault's batches or checks their proofs, and takes nobody's word for what they leave to be shown: they leave nothing.
     pub claimless: bool,
+    /// What a proof for this vault has room for, where L1 checks proofs. A batch with more would never settle, nor any after it.
+    room: Option<SemTileCounts>,
     /// Signs the faucet's payments. A node without it does not check their signature here: the claim's proof shows it.
     pub faucet: Option<SigningKey>,
     /// What the node's proofs draw their randomness from, beside the operating system's.
@@ -158,6 +161,10 @@ impl Env {
             solana,
             pool: PoolEnv::of(m)?,
             claimless: m.execution != L1ExecutionKind::CommitteeFastPath,
+            room: match &m.execution {
+                L1ExecutionKind::L1ZkProof { room, .. } => Some(crate::core::room(crate::l1::room_name(room))?),
+                _ => None,
+            },
             faucet: None,
             entropy,
             floors: floors.unwrap_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/../panzk-zkvm/artifacts").into()),
@@ -167,6 +174,13 @@ impl Env {
 
     pub fn profile(&self) -> BinZkProfile {
         self.of.profile
+    }
+
+    /// Whether one proof takes all of `batch`.
+    fn has_room(&self, batch: &Batch) -> Result<(), String> {
+        let Some(room) = &self.room else { return Ok(()) };
+        let run = batch.proving_tape().run().map_err(|e| format!("the ledger refuses it: {e:?}"))?;
+        if SemTileCounts::of(&run).fits(room) { Ok(()) } else { Err("the batch has no room left for it in its proof: send it for the next".into()) }
     }
 
     /// Randomness for one use, which `parts` name.
@@ -1030,6 +1044,7 @@ impl Draft {
         for (index, e) in (state.ledger.inbox..).zip(entries) {
             w.take_in(env, index, e)?;
         }
+        env.has_room(&w.batch)?;
         let deposits = entries.iter().map(|e| e.of.clone()).collect();
         Ok(Draft { w, deposits, swaps: vec![], trades: vec![], held: BTreeSet::new(), items: vec![], results: vec![] })
     }
@@ -1295,6 +1310,7 @@ fn tried<R>(env: &mut Env, w: &Work, f: impl Fn(&Env, &mut Work) -> Result<R, St
     }
     let mut next = w.clone();
     let r = f(env, &mut next)?;
+    env.has_room(&next.batch)?;
     Ok((next, r))
 }
 
