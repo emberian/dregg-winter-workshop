@@ -198,8 +198,8 @@ The lifted commitment is the slower one at these sizes, and the difference is on
 `perf record` at `2^24` (8.12 s lifted, 6.90 s plain): the transforms are 3.84 s lifted and
 4.36 s plain, and moving the rows' symbols into the leaves is 1.43 s lifted, where the plain
 codeword's reordering is too small to show. A leaf takes four symbols from each of eight
-codewords at a bit-reversed place, one cache miss each, 64 million of them; the plain code has
-fibers of 32. A reordering that stays in cache would take most of it back; it is not written.
+codewords at a bit-reversed place, one cache miss each, 16.8 million of them at this size; the
+plain code has fibers of 32. A reordering that stays in cache would take most of it back; it is not written.
 
 ### hbox
 
