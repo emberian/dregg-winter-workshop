@@ -25,16 +25,27 @@ epoch, lets every spend at one horizon open the same blocks. `stepAdvance` ends 
 epoch: every open run whose last epoch it was is closed into the list, a fresh run takes its place,
 and the current set becomes the previous one.
 
-* `inv_genesis`, `inv_insert`, `inv_advance`: `Inv` (the state is the honest one for the history of
-  accepted spends) holds at genesis, after an accepted spend unless the witnesses exhibit a Merkle
-  collision, and after every rollover.
-* `inv_honestView`: an invariant state's view is `HonestView`, so `routed_unique_spend` and
-  `routed_complete` apply to what a validator holds.
-* `honestView_trace_sound`: from genesis, any sequence of spends (accepted or refused) and rollovers
-  leaves an invariant state whose accepted spends form a `RunLB` (`Run` with a lower bound of the
-  birth epoch; `Run.toLB`), with no note key spent twice (`history_unique_spends_lb`), or a Merkle
-  collision. The state has `L + 1` open runs, two active sets and exactly
-  `Σ_{ℓ ≤ L} ⌊cur / 2^ℓ⌋ ≤ 2 cur` closed roots (`closed_length`, `closedCount_le`).
+The proofs follow a ghost of the state (`GState`): the same sets, with the trees behind the roots.
+`GState.toV` forgets the trees and is what the validator holds. `Inv bornOf hist G` says the ghost is
+the honest one for the history of accepted spends: the sets are the history's level-0 sets, each open
+tree is a partial sorted-gap tree of its block's values, there is exactly one honest tree per closed
+block, every spend is at or after its note's birth, and no note key repeats.
+
+* `inv_genesis`: the ghost of `genesisState` is honest for the empty history.
+* `honestView_insert_preserved`: if `stepInsert` takes a spend at `G.toV`, this computes an honest ghost
+  for the history extended by the spend whose roots are the validator's next state, or a Merkle
+  collision. The collision is computed from the ghost's trees, the witnesses and the spend's openings
+  (`batch_insert_sound_or_collision`, `merkle_path_update_sound_or_collision`), not merely shown to
+  exist: for a compressing hash some collision always exists, so an unlocated `∨ collision` would say
+  nothing. A second spend of a key of the history is one of these: it meets the earlier spend in the
+  active window, which refuses it, or in the closed block of its cover that holds the earlier epoch.
+* `honestView_rollover_preserved`, `advanceG_toV`: a rollover keeps the ghost honest and its roots are
+  `stepAdvance`'s.
+* `honestView_trace_sound`: from genesis, along any sequence of spends (accepted or refused) and
+  rollovers, an honest ghost of the state reached, or a computed collision. `inv_consequences`: the
+  view is `HonestView` (so `routed_unique_spend` and `routed_complete` apply), no note key is spent
+  twice, and the state holds `L + 1` open runs, two active sets and exactly
+  `closedCount L cur = Σ_{ℓ ≤ L} ⌊cur / 2^ℓ⌋ ≤ 2 cur` closed roots (`closedCount_le`).
 * Teeth: dropping the outgoing epoch's set at rollover (`tooth_premature_drop`) or taking the
   ladder's insertion roots unverified (`tooth_unverified_merge`) accepts a second spend of a note
   that names its true birth epoch. Naming a later one is `late_born_double_spend`.
@@ -149,6 +160,16 @@ theorem findRoot_of_mem {Digest : Type} :
       · exact absurd h.symm hne
       · exact findRoot_of_mem h
 
+/-- The validator's state with the trees behind its roots: what a proof follows, never what the
+validator stores (`GState.toV` is that). -/
+structure GState (d : Nat) where
+  cur : Nat
+  prevSet : List Nat
+  curSet : List Nat
+  openT : Nat → MTree d
+  openNext : Nat → Nat
+  closedT : List (Block × MTree d)
+
 section Validator
 
 variable {Digest : Type} [DecidableEq Digest]
@@ -248,197 +269,10 @@ def stepAdvance (S : VState Digest) : VState Digest :=
     opens := fun ℓ => if (S.cur + 1) % 2 ^ ℓ = 0 then ⟨genesisRoot HLeaf HNode MAX d, 1⟩ else S.opens ℓ
     closed := S.closed ++ (closing L S.cur).map fun ℓ => (⟨ℓ, S.cur / 2 ^ ℓ⟩, (S.opens ℓ).root) }
 
-/-! ## 4. The invariant -/
+/-! ## 4. The ghost state and the invariant -/
 
 /-- The number of closed blocks of levels `≤ L` at epoch `c`. -/
 def closedCount (c : Nat) : Nat := ((List.range (L + 1)).map fun ℓ => c / 2 ^ ℓ).sum
-
-/-- The state is the honest one for `hist`: active sets are the history's level-0 sets, each open
-block's root and slot belong to an honest partial tree of its values, `closed` has exactly one entry
-per closed block of the ladder, and each closed root is the root of an honest tree. -/
-structure Inv (hist : History) (S : VState Digest) : Prop where
-  epochs : ∀ p ∈ hist, p.2 ≤ S.cur
-  curSet : S.curSet = treeSet nf L hist 0 S.cur
-  prevSet : 1 ≤ S.cur → S.prevSet = treeSet nf L hist 0 (S.cur - 1)
-  opens : ∀ ℓ ≤ L, ∃ t : MTree d, t.root HLeaf HNode = (S.opens ℓ).root ∧ (S.opens ℓ).next ≤ 2 ^ d ∧
-    PartitionsDomain MAX (t.activeLeaves (S.opens ℓ).next) (treeSet nf L hist ℓ (S.cur / 2 ^ ℓ)) ∧
-    TailEmpty t (S.opens ℓ).next
-  keys : ∀ b, b ∈ S.closed.map Prod.fst ↔ b.level ≤ L ∧ b.stop ≤ S.cur
-  keysNodup : (S.closed.map Prod.fst).Nodup
-  closed : ∀ p ∈ S.closed, ∃ t : MTree d, t.root HLeaf HNode = p.2 ∧
-    HonestTree MAX t (treeSet nf L hist p.1.level p.1.run)
-  count : S.closed.length = closedCount L S.cur
-
-theorem genesis_open (hM : 0 < MAX) :
-    PartitionsDomain MAX ((genesisTree MAX d).activeLeaves 1) [] ∧ TailEmpty (genesisTree MAX d) 1 := by
-  refine ⟨?_, fun i h1 h2 => genesisTree_get_pos MAX d i (by omega) h2⟩
-  have : (genesisTree MAX d).activeLeaves 1 = [⟨0, MAX⟩] := by
-    simp [MTree.activeLeaves, genesisTree_get_zero]
-  rw [this]
-  exact genesis_partitions_domain hM
-
-theorem treeSet_nil (ℓ j : Nat) : treeSet nf L [] ℓ j = [] := by simp [treeSet]
-
-/-- **Genesis.** -/
-theorem inv_genesis (hM : 0 < MAX) :
-    Inv HLeaf HNode nf L MAX d [] (genesisState HLeaf HNode MAX d) := by
-  refine ⟨fun p hp => (by cases hp), (by simp [genesisState, treeSet_nil]), ?_, ?_, ?_,
-    (by simp [genesisState]), ?_, ?_⟩
-  · intro h; simp [genesisState] at h
-  · intro ℓ _
-    obtain ⟨hp, ht⟩ := genesis_open MAX d hM
-    refine ⟨genesisTree MAX d, rfl, Nat.one_le_two_pow, ?_, ht⟩
-    simpa [genesisState, treeSet_nil] using hp
-  · intro b
-    simp only [genesisState, List.map_nil, List.not_mem_nil, false_iff, not_and]
-    intro _ h
-    have := b.start_lt_stop
-    omega
-  · intro p hp; simp [genesisState] at hp
-  · simp only [genesisState, List.length_nil, closedCount, Nat.zero_div]
-    exact (sum_map_zero _).symm
-
-/-- **An invariant state's view is the honest view.** -/
-theorem inv_honestView {hist : History} {S : VState Digest}
-    (hinv : Inv HLeaf HNode nf L MAX d hist S) :
-    HonestView HLeaf HNode nf L MAX d hist (S.view HLeaf HNode MAX d) := by
-  refine ⟨hinv.curSet, hinv.prevSet, ?_⟩
-  intro b hl hs
-  obtain ⟨r, hr⟩ := findRoot_of_mem ((hinv.keys b).mpr ⟨hl, hs⟩)
-  obtain ⟨t, ht, hh⟩ := hinv.closed _ (findRoot_mem hr)
-  refine ⟨t, ?_, hh⟩
-  simp only [VState.view, hr, Option.getD_some]
-  exact ht
-
-/-! ## 5. Preservation -/
-
-/-- **Insertion preserves the invariant.** If `stepInsert` takes the spend, the new state is the
-honest one for the history extended by it, the spend was accepted against the honest view and named
-a lower bound of its note's birth epoch, at or before which the note exists; or the witnesses
-exhibit a Merkle collision. -/
-theorem inv_insert {bornOf : Nat → Nat} {hist : History} {S S' : VState Digest} {s : Spend Digest}
-    {w : Nat → LevelInsert Digest} (hinv : Inv HLeaf HNode nf L MAX d hist S)
-    (hstep : stepInsert HLeaf HNode nf L MAX d bornOf S s w = some S') :
-    (Inv HLeaf HNode nf L MAX d (hist ++ [(s.key, S.cur)]) S' ∧ S'.cur = S.cur ∧
-      s.born ≤ bornOf s.key ∧ bornOf s.key ≤ S.cur ∧
-      accepts HLeaf HNode nf L d (S.view HLeaf HNode MAX d) s) ∨
-    Nonempty (MerkleCollision HLeaf HNode) := by
-  unfold stepInsert at hstep
-  split at hstep
-  · next hc =>
-    cases hstep
-    simp only [Bool.and_eq_true, bornOk, decide_eq_true_eq, List.all_eq_true, List.mem_range] at hc
-    obtain ⟨⟨hacc, hb1, hb2⟩, hlev⟩ := hc
-    by_cases hcol : Nonempty (MerkleCollision HLeaf HNode)
-    · exact Or.inr hcol
-    left
-    -- every level's verified insertion lands on an honest tree
-    have hopen : ∀ ℓ ≤ L, ∃ t : MTree d, t.root HLeaf HNode = (w ℓ).postRoot ∧ (w ℓ).postNext ≤ 2 ^ d ∧
-        PartitionsDomain MAX (t.activeLeaves (w ℓ).postNext)
-          (treeSet nf L hist ℓ (S.cur / 2 ^ ℓ) ++ [nf s.key ℓ (S.cur / 2 ^ ℓ)]) ∧
-        TailEmpty t (w ℓ).postNext := by
-      intro ℓ hℓ
-      obtain ⟨t, hroot, hbd, hpart, htail⟩ := hinv.opens ℓ hℓ
-      have hv := hlev ℓ (by omega)
-      simp only [levelOk, ← hroot] at hv
-      match batch_insert_sound_or_collision HLeaf HNode MAX d t _ _ _ _ _ _ hbd hpart htail hv with
-      | .inr col => exact absurd ⟨col⟩ hcol
-      | .inl v => exact ⟨v.postTree, v.postRootEq, v.postBound, v.postPartition, v.postTailEmpty⟩
-    refine ⟨⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, hinv.count⟩, rfl, hb1, hb2,
-      (acceptsB_iff HLeaf HNode nf L d _ s).mp hacc⟩
-    · intro p hp
-      rcases List.mem_append.mp hp with hp | hp
-      · exact hinv.epochs p hp
-      · simp only [List.mem_singleton] at hp; subst hp; exact Nat.le_refl _
-    · simp only [recordSpend, treeSet_snoc, hinv.curSet]
-      simp
-    · intro h1
-      simp only [recordSpend] at h1 ⊢
-      rw [hinv.prevSet h1, treeSet_snoc]
-      have : S.cur ≠ S.cur - 1 := by omega
-      simp [this]
-    · intro ℓ hℓ
-      obtain ⟨t, h1, h2, h3, h4⟩ := hopen ℓ hℓ
-      refine ⟨t, ?_, ?_, ?_, ?_⟩ <;> simp only [recordSpend, hℓ, ↓reduceIte]
-      · exact h1
-      · exact h2
-      · rw [treeSet_snoc]; simpa [hℓ] using h3
-      · exact h4
-    · exact hinv.keys
-    · exact hinv.keysNodup
-    · intro p hp
-      obtain ⟨t, ht, hh⟩ := hinv.closed p hp
-      refine ⟨t, ht, ?_⟩
-      have hk := (hinv.keys p.1).mp (List.mem_map_of_mem hp)
-      have hlt := (stop_le_iff p.1 S.cur).mp hk.2
-      rw [treeSet_snoc]
-      have : ¬ (p.1.level ≤ L ∧ S.cur / 2 ^ p.1.level = p.1.run) := by omega
-      simpa [this] using hh
-  · cases hstep
-
-/-- **Rollover preserves the invariant.** -/
-theorem inv_advance {hist : History} {S : VState Digest} (hM : 0 < MAX)
-    (hinv : Inv HLeaf HNode nf L MAX d hist S) :
-    Inv HLeaf HNode nf L MAX d hist (stepAdvance HLeaf HNode L MAX d S) := by
-  have hep := hinv.epochs
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-  · intro p hp; have := hep p hp; simp only [stepAdvance]; omega
-  · simp only [stepAdvance]
-    exact (treeSet_future hep (by simp)).symm
-  · intro _
-    simp only [stepAdvance, Nat.add_sub_cancel]
-    exact hinv.curSet
-  · intro ℓ hℓ
-    simp only [stepAdvance]
-    have hdiv := succ_div_pow S.cur ℓ
-    split
-    · next hz =>
-      obtain ⟨hp, ht⟩ := genesis_open MAX d hM
-      refine ⟨genesisTree MAX d, rfl, Nat.one_le_two_pow, ?_, ht⟩
-      rw [treeSet_future hep (j := (S.cur + 1) / 2 ^ ℓ)]
-      · exact hp
-      · have := Nat.div_mul_cancel (Nat.dvd_iff_mod_eq_zero.mpr hz)
-        omega
-    · next hz =>
-      simp only [hz, ↓reduceIte, Nat.add_zero] at hdiv
-      rw [hdiv]
-      exact hinv.opens ℓ hℓ
-  · intro b
-    simp only [stepAdvance, List.map_append, List.mem_append]
-    rw [hinv.keys b, stop_le_succ_iff]
-    simp only [List.map_map, closing, List.mem_map, List.mem_filter, List.mem_range,
-      decide_eq_true_eq, Function.comp_def]
-    constructor
-    · rintro (⟨h1, h2⟩ | ⟨ℓ, ⟨hℓ, hz⟩, rfl⟩)
-      · exact ⟨h1, Or.inl h2⟩
-      · exact ⟨by simp only; omega, Or.inr ⟨hz, rfl⟩⟩
-    · rintro ⟨h1, h2 | ⟨hz, hr⟩⟩
-      · exact Or.inl ⟨h1, h2⟩
-      · exact Or.inr ⟨b.level, ⟨by omega, hz⟩, by rw [← hr]⟩
-  · simp only [stepAdvance, List.map_append, List.map_map]
-    rw [List.nodup_append]
-    refine ⟨hinv.keysNodup, ?_, ?_⟩
-    · apply List.Pairwise.map _ (fun a b (h : a ≠ b) e => h (congrArg Block.level e))
-      exact List.Pairwise.filter _ List.nodup_range
-    · intro a ha b hb hab
-      subst hab
-      have hk := ((hinv.keys a).mp ha).2
-      simp only [List.mem_map, closing, List.mem_filter, Function.comp_def] at hb
-      obtain ⟨ℓ, -, rfl⟩ := hb
-      have := (stop_le_iff ⟨ℓ, S.cur / 2 ^ ℓ⟩ S.cur).mp hk
-      simp only at this
-      omega
-  · intro p hp
-    simp only [stepAdvance, List.mem_append, List.mem_map, closing, List.mem_filter,
-      List.mem_range, decide_eq_true_eq] at hp
-    rcases hp with hp | ⟨ℓ, ⟨hℓ, _⟩, rfl⟩
-    · exact hinv.closed p hp
-    · obtain ⟨t, hroot, hbd, hpart, htail⟩ := hinv.opens ℓ (by omega)
-      exact ⟨t, hroot, _, hbd, hpart, htail⟩
-  · simp only [stepAdvance, List.length_append, List.length_map, hinv.count, closedCount, closing]
-    rw [sum_succ_div]
-
-/-! ## 6. Memory -/
 
 /-- `Σ_{ℓ ≤ L} ⌊c / 2^ℓ⌋ ≤ 2 c`: at most two closed roots per elapsed epoch. -/
 theorem closedCount_le (c : Nat) : closedCount L c ≤ 2 * c := by
@@ -454,67 +288,385 @@ theorem closedCount_le (c : Nat) : closedCount L c ≤ 2 * c := by
       rw [Nat.div_div_eq_div_mul, Nat.pow_succ]
     omega
 
-/-! ## 7. Runs whose spends name a lower bound of the birth epoch -/
 
-/-- `Run` with `s.born ≤ bornOf s.key ≤ cur` in place of `s.born = bornOf s.key`. -/
-inductive RunLB (bornOf : Nat → Nat) : History → Prop
-  | nil : RunLB bornOf []
-  | snoc {hist : History} (V : View Digest) (s : Spend Digest) :
-      RunLB bornOf hist →
-      (∀ p ∈ hist, p.2 ≤ V.cur) →
-      HonestView HLeaf HNode nf L MAX d hist V →
-      s.born ≤ bornOf s.key → bornOf s.key ≤ V.cur →
-      accepts HLeaf HNode nf L d V s →
-      RunLB bornOf (hist ++ [(s.key, V.cur)])
+/-- The roots of a list of closed trees. -/
+def rootsOf (l : List (Block × MTree d)) : List (Block × Digest) := l.map fun p => (p.1, p.2.root HLeaf HNode)
 
-theorem RunLB.born_le {bornOf : Nat → Nat} {hist : History}
-    (hr : RunLB HLeaf HNode nf L MAX d bornOf hist) : ∀ p ∈ hist, bornOf p.1 ≤ p.2 := by
-  induction hr with
-  | nil => intro p hp; cases hp
-  | snoc V s _ _ _ _ hb2 _ ih =>
-    intro p hp
-    rcases List.mem_append.mp hp with hp | hp
-    · exact ih p hp
-    · simp only [List.mem_singleton] at hp; subst hp; exact hb2
+theorem findRoot_rootsOf : ∀ (l : List (Block × MTree d)) (b : Block),
+    findRoot (rootsOf HLeaf HNode d l) b = (findRoot l b).map (MTree.root HLeaf HNode)
+  | [], _ => rfl
+  | p :: ps, b => by
+    simp only [rootsOf, List.map_cons, findRoot]
+    by_cases h : p.1 = b
+    · simp [h]
+    · simp only [h, ↓reduceIte]
+      exact findRoot_rootsOf ps b
 
-/-- A run that names an equal birth epoch names a lower bound. -/
-theorem Run.toLB {bornOf : Nat → Nat} {hist : History}
-    (hr : Run HLeaf HNode nf bornOf L MAX d hist) : RunLB HLeaf HNode nf L MAX d bornOf hist := by
-  induction hr with
-  | nil => exact RunLB.nil
-  | snoc V s _ hmono hv hb hacc ih =>
-    exact RunLB.snoc V s ih hmono hv (Nat.le_of_eq hb) (hb ▸ Nat.le_trans hacc.1 hacc.2.1) hacc
+/-- What the validator holds of a ghost state: the roots of its trees. -/
+def GState.toV (G : GState d) : VState Digest :=
+  ⟨G.cur, G.prevSet, G.curSet, fun ℓ => ⟨(G.openT ℓ).root HLeaf HNode, G.openNext ℓ⟩,
+    rootsOf HLeaf HNode d G.closedT⟩
 
-/-- **No double spend along such a run** (`history_unique_spends` for lower bounds). -/
-theorem history_unique_spends_lb {bornOf : Nat → Nat} {hist : History}
-    (hr : RunLB HLeaf HNode nf L MAX d bornOf hist) :
-    (∀ (i j : Nat) (hi : i < hist.length) (hj : j < hist.length),
-      i < j → hist[i].1 ≠ hist[j].1) ∨ Nonempty (MerkleCollision HLeaf HNode) := by
-  induction hr with
-  | nil => left; intro i j hi; simp at hi
-  | snoc V s hrun hmono hv hb1 hb2 hacc ih =>
-    rename_i hist0
-    rcases ih with ih | col
-    · by_cases hdup : ∃ p ∈ hist0, p.1 = s.key
-      · obtain ⟨p, hp, hk⟩ := hdup
-        right
-        have hpm : (s.key, p.2) ∈ hist0 := by rw [← hk]; exact hp
-        have hbp : s.born ≤ p.2 := Nat.le_trans hb1 (by rw [← hk]; exact RunLB.born_le HLeaf HNode nf L MAX d hrun p hp)
-        exact routed_unique_spend hv hpm hbp (hmono p hp) hacc
-      · left
-        intro i j hi hj hij
-        simp only [List.length_append, List.length_singleton] at hi hj
-        rw [List.getElem_append_left (by omega)]
-        by_cases hjl : j < hist0.length
-        · rw [List.getElem_append_left hjl]; exact ih i j (by omega) hjl hij
-        · rw [List.getElem_append_right (by omega)]
-          have hj' : j - hist0.length = 0 := by omega
-          simp only [hj', List.getElem_singleton]
-          intro heq
-          exact hdup ⟨hist0[i], List.getElem_mem _, heq⟩
-    · right; exact col
+/-- The ghost state is the honest one for `hist`: active sets are the history's level-0 sets, each
+open tree is a partial tree of its block's values, `closedT` has exactly one tree per closed block
+of the ladder, each an honest tree of the block's values; every spend of the history is at or after
+its note's birth, and no note key repeats. -/
+structure Inv (bornOf : Nat → Nat) (hist : History) (G : GState d) : Prop where
+  epochs : ∀ p ∈ hist, p.2 ≤ G.cur
+  born : ∀ p ∈ hist, bornOf p.1 ≤ p.2
+  fresh : (hist.map Prod.fst).Nodup
+  curSet : G.curSet = treeSet nf L hist 0 G.cur
+  prevSet : 1 ≤ G.cur → G.prevSet = treeSet nf L hist 0 (G.cur - 1)
+  opens : ∀ ℓ ≤ L, G.openNext ℓ ≤ 2 ^ d ∧
+    PartitionsDomain MAX ((G.openT ℓ).activeLeaves (G.openNext ℓ)) (treeSet nf L hist ℓ (G.cur / 2 ^ ℓ)) ∧
+    TailEmpty (G.openT ℓ) (G.openNext ℓ)
+  keys : ∀ b, b ∈ G.closedT.map Prod.fst ↔ b.level ≤ L ∧ b.stop ≤ G.cur
+  keysNodup : (G.closedT.map Prod.fst).Nodup
+  closed : ∀ p ∈ G.closedT, HonestTree MAX p.2 (treeSet nf L hist p.1.level p.1.run)
+  count : G.closedT.length = closedCount L G.cur
 
-/-! ## 8. Traces from genesis -/
+theorem genesis_open (hM : 0 < MAX) :
+    PartitionsDomain MAX ((genesisTree MAX d).activeLeaves 1) [] ∧ TailEmpty (genesisTree MAX d) 1 := by
+  refine ⟨?_, fun i h1 h2 => genesisTree_get_pos MAX d i (by omega) h2⟩
+  have : (genesisTree MAX d).activeLeaves 1 = [⟨0, MAX⟩] := by
+    simp [MTree.activeLeaves, genesisTree_get_zero]
+  rw [this]
+  exact genesis_partitions_domain hM
+
+theorem treeSet_nil (ℓ j : Nat) : treeSet nf L [] ℓ j = [] := by simp [treeSet]
+
+/-- The ghost of `genesisState`. -/
+def genesisG : GState d := ⟨0, [], [], fun _ => genesisTree MAX d, fun _ => 1, []⟩
+
+theorem genesisG_toV : (genesisG MAX d).toV HLeaf HNode = genesisState HLeaf HNode MAX d := rfl
+
+/-- **Genesis.** -/
+theorem inv_genesis (bornOf : Nat → Nat) (hM : 0 < MAX) : Inv nf L MAX d bornOf [] (genesisG MAX d) := by
+  refine ⟨fun p hp => (by cases hp), fun p hp => (by cases hp), List.nodup_nil,
+    (by simp [genesisG, treeSet_nil]), ?_, ?_, ?_, (by simp [genesisG]), ?_, ?_⟩
+  · intro h; simp [genesisG] at h
+  · intro ℓ _
+    obtain ⟨hp, ht⟩ := genesis_open MAX d hM
+    refine ⟨Nat.one_le_two_pow, ?_, ht⟩
+    simpa [genesisG, treeSet_nil] using hp
+  · intro b
+    simp only [genesisG, List.map_nil, List.not_mem_nil, false_iff, not_and]
+    intro _ h
+    have := b.start_lt_stop
+    omega
+  · intro p hp; simp [genesisG] at hp
+  · simp only [genesisG, List.length_nil, closedCount, Nat.zero_div]
+    exact (sum_map_zero _).symm
+
+/-- **An invariant state's view is the honest view**, so `routed_unique_spend` and `routed_complete`
+apply to what a validator holds. -/
+theorem inv_honestView {bornOf : Nat → Nat} {hist : History} {G : GState d}
+    (hinv : Inv nf L MAX d bornOf hist G) :
+    HonestView HLeaf HNode nf L MAX d hist ((G.toV HLeaf HNode).view HLeaf HNode MAX d) := by
+  refine ⟨hinv.curSet, hinv.prevSet, ?_⟩
+  intro b hl hs
+  obtain ⟨t, ht⟩ := findRoot_of_mem ((hinv.keys b).mpr ⟨hl, hs⟩)
+  refine ⟨t, ?_, hinv.closed _ (findRoot_mem ht)⟩
+  simp only [VState.view, GState.toV, findRoot_rootsOf, ht, Option.map_some, Option.getD_some]
+
+/-- What an invariant state holds: the honest view, a history without a repeated key, and exactly
+`closedCount L cur ≤ 2 cur` closed roots beside `L + 1` open runs and two active sets. -/
+theorem inv_consequences {bornOf : Nat → Nat} {hist : History} {G : GState d}
+    (hinv : Inv nf L MAX d bornOf hist G) :
+    HonestView HLeaf HNode nf L MAX d hist ((G.toV HLeaf HNode).view HLeaf HNode MAX d) ∧
+      (hist.map Prod.fst).Nodup ∧
+      (G.toV HLeaf HNode).closed.length = closedCount L G.cur ∧
+      (G.toV HLeaf HNode).closed.length ≤ 2 * G.cur := by
+  have hl : (G.toV HLeaf HNode).closed.length = closedCount L G.cur := by
+    simp only [GState.toV, rootsOf, List.length_map]; exact hinv.count
+  exact ⟨inv_honestView HLeaf HNode nf L MAX d hinv, hinv.fresh, hl, hl ▸ closedCount_le L G.cur⟩
+
+/-! ## 5. Insertion -/
+
+/-- An accepted opening of a value that an honest tree holds yields a Merkle collision, computed from
+the opening's path and the tree. -/
+def openingCollision {t : MTree d} {S : List Nat} {x : Nat} {o : Opening Digest}
+    (ht : HonestTree MAX t S) (hc : o.check HLeaf HNode d (t.root HLeaf HNode) x = true) (hx : x ∈ S) :
+    MerkleCollision HLeaf HNode :=
+  match merkle_path_update_sound_or_collision HLeaf HNode t o.idx o.leaf o.sibs
+      (by simp only [Opening.check, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hc; exact hc.1.1.1.2)
+      (by simp only [Opening.check, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hc; exact hc.2) with
+  | .inr col => col
+  | .inl ok => absurd hx (by
+      simp only [Opening.check, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hc
+      obtain ⟨⟨⟨⟨hidx, _⟩, hlo⟩, hhi⟩, _⟩ := hc
+      obtain ⟨next, _, hpart, htail⟩ := ht
+      by_cases hn : o.idx < next
+      · have hmem : o.leaf ∈ t.activeLeaves next := ok.leafEq ▸ mtree_get_mem_active t hn
+        exact spent_not_in_any_gap hpart hmem hlo hhi
+      · have he := htail o.idx (by omega) hidx
+        rw [ok.leafEq] at he
+        rw [he] at hlo hhi
+        simp only [GapLeaf.empty] at hlo hhi
+        omega)
+
+/-- What a verified insertion leaves at level `ℓ`: a tree with the claimed root and slot, partial for
+the block's values and the spend's. -/
+def LevelPost (hist : History) (cur key : Nat) (w : Nat → LevelInsert Digest) (ℓ : Nat) (t : MTree d) : Prop :=
+  t.root HLeaf HNode = (w ℓ).postRoot ∧ (w ℓ).postNext ≤ 2 ^ d ∧
+    PartitionsDomain MAX (t.activeLeaves (w ℓ).postNext)
+      (treeSet nf L hist ℓ (cur / 2 ^ ℓ) ++ [nf key ℓ (cur / 2 ^ ℓ)]) ∧
+    TailEmpty t (w ℓ).postNext
+
+/-- Each level's verified insertion (`levelOk`), run on the ghost's tree of that level: the trees after
+it, or the Merkle collision `batch_insert_sound_or_collision` computes from the tree and the witness. -/
+def levelTrees {bornOf : Nat → Nat} {hist : History} {G : GState d} (hinv : Inv nf L MAX d bornOf hist G)
+    (key : Nat) (w : Nat → LevelInsert Digest)
+    (hlev : ∀ ℓ, ℓ < L + 1 → levelOk HLeaf HNode nf MAX d (G.toV HLeaf HNode) key w ℓ = true) :
+    (ls : List Nat) → (∀ ℓ ∈ ls, ℓ ≤ L) →
+      PSum {f : Nat → MTree d // ∀ ℓ ∈ ls, LevelPost HLeaf HNode nf L MAX d hist G.cur key w ℓ (f ℓ)}
+        (MerkleCollision HLeaf HNode)
+  | [], _ => .inl ⟨G.openT, fun _ h => absurd h List.not_mem_nil⟩
+  | ℓ :: ls, hls =>
+    have hℓ : ℓ ≤ L := hls ℓ List.mem_cons_self
+    match batch_insert_sound_or_collision HLeaf HNode MAX d (G.openT ℓ) (treeSet nf L hist ℓ (G.cur / 2 ^ ℓ))
+        (G.openNext ℓ) (w ℓ).postNext (w ℓ).postRoot [nf key ℓ (G.cur / 2 ^ ℓ)] (w ℓ).runs
+        (hinv.opens ℓ hℓ).1 (hinv.opens ℓ hℓ).2.1 (hinv.opens ℓ hℓ).2.2 (hlev ℓ (by omega)) with
+    | .inr col => .inr col
+    | .inl v =>
+      match levelTrees hinv key w hlev ls (fun l h => hls l (List.mem_cons_of_mem _ h)) with
+      | .inr col => .inr col
+      | .inl ⟨f, hf⟩ => .inl ⟨fun l => if l = ℓ then v.postTree else f l, by
+          intro l hl
+          by_cases he : l = ℓ
+          · subst he
+            dsimp only
+            rw [ite_eq_left_of_eq_true _ _ (eq_self _)]
+            exact ⟨v.postRootEq, v.postBound, v.postPartition, v.postTailEmpty⟩
+          · dsimp only
+            rw [ite_eq_right_of_eq_false _ _ (eq_false he)]
+            exact hf l (by rcases List.mem_cons.mp hl with h | h; exact absurd h he; exact h)⟩
+
+/-- **Insertion preserves the honest view** (`HonestView` through `Inv`). If `stepInsert` takes the
+spend at the validator's state `G.toV`, this computes a ghost state for the history extended by the
+spend, which is honest and whose roots are exactly the validator's next state; or a Merkle collision
+computed from the ghost's trees, the witnesses and the spend's openings. A second spend of a key of
+the history is one of the latter: it meets the earlier spend in the active window, which refuses it,
+or in the closed block of its cover that holds the earlier spend's epoch. -/
+def honestView_insert_preserved {bornOf : Nat → Nat} {hist : History} {G : GState d}
+    (hinv : Inv nf L MAX d bornOf hist G) (s : Spend Digest) (w : Nat → LevelInsert Digest)
+    {S' : VState Digest} (hstep : stepInsert HLeaf HNode nf L MAX d bornOf (G.toV HLeaf HNode) s w = some S') :
+    PSum {G' : GState d // Inv nf L MAX d bornOf (hist ++ [(s.key, G.cur)]) G' ∧ G'.toV HLeaf HNode = S'}
+      (MerkleCollision HLeaf HNode) := by
+  unfold stepInsert at hstep
+  split at hstep
+  · next hc =>
+    cases hstep
+    have hc' := hc
+    simp only [Bool.and_eq_true, bornOk, decide_eq_true_eq, List.all_eq_true, List.mem_range] at hc'
+    have hacc := (acceptsB_iff HLeaf HNode nf L d _ s).mp hc'.1.1
+    have hb1 : s.born ≤ bornOf s.key := hc'.1.2.1
+    have hb2 : bornOf s.key ≤ G.cur := hc'.1.2.2
+    have hlev := hc'.2
+    match hfind : hist.find? (fun p => p.1 == s.key) with
+    | some p =>
+      -- a second spend of `s.key`, whose earlier spend `p` is at epoch `p.2`
+      have hp : p ∈ hist := List.mem_of_find?_eq_some hfind
+      have hk : p.1 = s.key := by simpa using List.find?_some hfind
+      obtain ⟨hbh, hhc, hch, hact, hlen, hopen⟩ := hacc
+      have hbp : s.born ≤ p.2 := Nat.le_trans hb1 (hk ▸ hinv.born p hp)
+      have hle : p.2 ≤ G.cur := hinv.epochs p hp
+      if hwin : s.horizon ≤ p.2 then
+        exact absurd (hact p.2 hwin hle) (by
+          have hin : nf s.key 0 p.2 ∈ treeSet nf L hist 0 p.2 :=
+            mem_treeSet.mpr ⟨p, hp, Nat.zero_le _, by simp, by rw [hk]⟩
+          intro hnot
+          apply hnot
+          show nf s.key 0 p.2 ∈ (if p.2 = G.cur then G.curSet else G.prevSet)
+          have hch' : G.cur ≤ s.horizon + 1 := hch
+          split
+          · next he => rw [hinv.curSet, ← he]; exact hin
+          · next he =>
+            have h1 : 1 ≤ G.cur := by omega
+            rw [hinv.prevSet h1]
+            have : p.2 = G.cur - 1 := by omega
+            rw [← this]; exact hin)
+      else
+        have hhorizon : p.2 < s.horizon := by omega
+        match hq : ((cover L s.born s.horizon).zip s.openings).find?
+            (fun q => decide (q.1.start ≤ p.2 ∧ p.2 < q.1.stop)) with
+        | none =>
+          exact absurd hq (by
+            obtain ⟨b, hb, hce⟩ := (cover_mem_iff L s.born s.horizon p.2 hbh).mpr ⟨hbp, hhorizon⟩
+            obtain ⟨i, hi, rfl⟩ := List.getElem_of_mem hb
+            have hz : i < ((cover L s.born s.horizon).zip s.openings).length := by
+              simp only [List.length_zip]; omega
+            intro hnone
+            have := List.find?_eq_none.mp hnone _ (List.getElem_mem hz)
+            simp only [List.getElem_zip, decide_eq_true_eq] at this
+            exact this hce)
+        | some q =>
+          have hqm : q ∈ (cover L s.born s.horizon).zip s.openings := List.mem_of_find?_eq_some hq
+          have hqc : q.1.start ≤ p.2 ∧ p.2 < q.1.stop := by simpa using List.find?_some hq
+          have hqb : q.1 ∈ cover L s.born s.horizon := (List.of_mem_zip hqm).1
+          have hstop := (cover_stop_le L s.born s.horizon hbh _ hqb).2
+          have hlev' := cover_level_le L s.born s.horizon _ hqb
+          match ht : findRoot G.closedT q.1 with
+          | none =>
+            exact absurd ht (by
+              obtain ⟨t, ht'⟩ := findRoot_of_mem ((hinv.keys q.1).mpr ⟨hlev', by have h' : s.horizon ≤ G.cur := hhc; omega⟩)
+              rw [ht']; simp)
+          | some t =>
+            have hcheck : q.2.check HLeaf HNode d (t.root HLeaf HNode) (nf s.key q.1.level q.1.run) = true := by
+              obtain ⟨i, hi, hqi⟩ := List.mem_iff_getElem.mp hqm
+              simp only [List.length_zip] at hi
+              have h := hopen i (by omega) (by omega)
+              simp only [List.getElem_zip] at hqi
+              rw [← hqi]
+              have hr : ((G.toV HLeaf HNode).view HLeaf HNode MAX d).root q.1 = t.root HLeaf HNode := by
+                simp only [VState.view, GState.toV, findRoot_rootsOf, ht, Option.map_some, Option.getD_some]
+              rw [← hqi] at hr
+              simp only at hr ⊢
+              rw [← hr]; exact h
+            have hx : nf s.key q.1.level q.1.run ∈ treeSet nf L hist q.1.level q.1.run :=
+              mem_treeSet.mpr ⟨p, hp, hlev', (Block.contains_iff _ _).mp hqc, by rw [hk]⟩
+            exact .inr (openingCollision HLeaf HNode MAX d (hinv.closed _ (findRoot_mem ht)) hcheck hx)
+    | none =>
+      have hnew : ∀ p ∈ hist, p.1 ≠ s.key := by
+        intro p hp he
+        have := List.find?_eq_none.mp hfind p hp
+        simp [he] at this
+      match levelTrees HLeaf HNode nf L MAX d hinv s.key w (fun ℓ h => hlev ℓ h) (List.range (L + 1))
+          (fun ℓ h => by simp at h; omega) with
+      | .inr col => exact .inr col
+      | .inl ⟨f, hf⟩ =>
+        have hf' : ∀ ℓ ≤ L, LevelPost HLeaf HNode nf L MAX d hist G.cur s.key w ℓ (f ℓ) :=
+          fun ℓ h => hf ℓ (List.mem_range.mpr (by omega))
+        refine .inl ⟨{ G with
+            curSet := G.curSet ++ [nf s.key 0 G.cur]
+            openT := fun ℓ => if ℓ ≤ L then f ℓ else G.openT ℓ
+            openNext := fun ℓ => if ℓ ≤ L then (w ℓ).postNext else G.openNext ℓ }, ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩, ?_⟩
+        · intro p hp
+          rcases List.mem_append.mp hp with hp | hp
+          · exact hinv.epochs p hp
+          · simp only [List.mem_singleton] at hp; subst hp; exact Nat.le_refl _
+        · intro p hp
+          rcases List.mem_append.mp hp with hp | hp
+          · exact hinv.born p hp
+          · simp only [List.mem_singleton] at hp; subst hp; exact hb2
+        · rw [List.map_append, List.nodup_append]
+          refine ⟨hinv.fresh, by simp, ?_⟩
+          intro a ha b hb hab
+          simp only [List.map_cons, List.map_nil, List.mem_singleton] at hb
+          obtain ⟨p, hp, rfl⟩ := List.mem_map.mp ha
+          exact hnew p hp (hab.trans hb)
+        · simp only [treeSet_snoc, hinv.curSet]
+          simp
+        · intro h1
+          simp only at h1 ⊢
+          rw [hinv.prevSet h1, treeSet_snoc]
+          have : G.cur ≠ G.cur - 1 := by omega
+          simp [this]
+        · intro ℓ hℓ
+          obtain ⟨_, h2, h3, h4⟩ := hf' ℓ hℓ
+          simp only [hℓ, ↓reduceIte]
+          refine ⟨h2, ?_, h4⟩
+          rw [treeSet_snoc]; simpa [hℓ] using h3
+        · exact hinv.keys
+        · exact hinv.keysNodup
+        · intro p hp
+          have hh := hinv.closed p hp
+          have hk := (hinv.keys p.1).mp (List.mem_map_of_mem hp)
+          have hlt := (stop_le_iff p.1 G.cur).mp hk.2
+          rw [treeSet_snoc]
+          have : ¬ (p.1.level ≤ L ∧ G.cur / 2 ^ p.1.level = p.1.run) := by omega
+          simpa [this] using hh
+        · exact hinv.count
+        · simp only [GState.toV, recordSpend, VState.mk.injEq, true_and]
+          refine ⟨?_, trivial⟩
+          funext ℓ
+          by_cases hℓ : ℓ ≤ L
+          · simp only [hℓ, ↓reduceIte, (hf' ℓ hℓ).1]
+          · simp only [hℓ, ↓reduceIte]
+  · cases hstep
+
+/-! ## 6. Rollover -/
+
+/-- The ghost of `stepAdvance`: the trees of the blocks that end go to `closedT`. -/
+def advanceG (G : GState d) : GState d :=
+  { cur := G.cur + 1
+    prevSet := G.curSet
+    curSet := []
+    openT := fun ℓ => if (G.cur + 1) % 2 ^ ℓ = 0 then genesisTree MAX d else G.openT ℓ
+    openNext := fun ℓ => if (G.cur + 1) % 2 ^ ℓ = 0 then 1 else G.openNext ℓ
+    closedT := G.closedT ++ (closing L G.cur).map fun ℓ => (⟨ℓ, G.cur / 2 ^ ℓ⟩, G.openT ℓ) }
+
+theorem advanceG_toV (G : GState d) :
+    (advanceG L MAX d G).toV HLeaf HNode = stepAdvance HLeaf HNode L MAX d (G.toV HLeaf HNode) := by
+  simp only [advanceG, GState.toV, stepAdvance, rootsOf, List.map_append, List.map_map, VState.mk.injEq,
+    true_and]
+  refine ⟨?_, ?_⟩
+  · funext ℓ
+    by_cases hz : (G.cur + 1) % 2 ^ ℓ = 0 <;> simp [hz, genesisRoot]
+  · rfl
+
+/-- **Rollover preserves the honest view.** -/
+theorem honestView_rollover_preserved {bornOf : Nat → Nat} {hist : History} {G : GState d} (hM : 0 < MAX)
+    (hinv : Inv nf L MAX d bornOf hist G) : Inv nf L MAX d bornOf hist (advanceG L MAX d G) := by
+  have hep := hinv.epochs
+  refine ⟨?_, hinv.born, hinv.fresh, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro p hp; have := hep p hp; simp only [advanceG]; omega
+  · simp only [advanceG]
+    exact (treeSet_future hep (by simp)).symm
+  · intro _
+    simp only [advanceG, Nat.add_sub_cancel]
+    exact hinv.curSet
+  · intro ℓ hℓ
+    simp only [advanceG]
+    have hdiv := succ_div_pow G.cur ℓ
+    split
+    · next hz =>
+      obtain ⟨hp, ht⟩ := genesis_open MAX d hM
+      refine ⟨Nat.one_le_two_pow, ?_, ht⟩
+      rw [treeSet_future hep (j := (G.cur + 1) / 2 ^ ℓ)]
+      · exact hp
+      · have := Nat.div_mul_cancel (Nat.dvd_iff_mod_eq_zero.mpr hz)
+        omega
+    · next hz =>
+      simp only [hz, ↓reduceIte, Nat.add_zero] at hdiv
+      rw [hdiv]
+      exact hinv.opens ℓ hℓ
+  · intro b
+    simp only [advanceG, List.map_append, List.mem_append]
+    rw [hinv.keys b, stop_le_succ_iff]
+    simp only [List.map_map, closing, List.mem_map, List.mem_filter, List.mem_range,
+      decide_eq_true_eq, Function.comp_def]
+    constructor
+    · rintro (⟨h1, h2⟩ | ⟨ℓ, ⟨hℓ, hz⟩, rfl⟩)
+      · exact ⟨h1, Or.inl h2⟩
+      · exact ⟨by simp only; omega, Or.inr ⟨hz, rfl⟩⟩
+    · rintro ⟨h1, h2 | ⟨hz, hr⟩⟩
+      · exact Or.inl ⟨h1, h2⟩
+      · exact Or.inr ⟨b.level, ⟨by omega, hz⟩, by rw [← hr]⟩
+  · simp only [advanceG, List.map_append, List.map_map]
+    rw [List.nodup_append]
+    refine ⟨hinv.keysNodup, ?_, ?_⟩
+    · apply List.Pairwise.map _ (fun a b (h : a ≠ b) e => h (congrArg Block.level e))
+      exact List.Pairwise.filter _ List.nodup_range
+    · intro a ha b hb hab
+      subst hab
+      have hk := ((hinv.keys a).mp ha).2
+      simp only [List.mem_map, closing, List.mem_filter, Function.comp_def] at hb
+      obtain ⟨ℓ, -, rfl⟩ := hb
+      have := (stop_le_iff ⟨ℓ, G.cur / 2 ^ ℓ⟩ G.cur).mp hk
+      simp only at this
+      omega
+  · intro p hp
+    simp only [advanceG, List.mem_append, List.mem_map, closing, List.mem_filter,
+      List.mem_range, decide_eq_true_eq] at hp
+    rcases hp with hp | ⟨ℓ, ⟨hℓ, _⟩, rfl⟩
+    · exact hinv.closed p hp
+    · obtain ⟨hbd, hpart, htail⟩ := hinv.opens ℓ (by omega)
+      exact ⟨_, hbd, hpart, htail⟩
+  · simp only [advanceG, List.length_append, List.length_map, hinv.count, closedCount, closing]
+    rw [sum_succ_div]
+
+/-! ## 7. Traces from genesis -/
 
 /-- What reaches a validator: a spend with its per-level insertion witnesses, or the end of the
 epoch. -/
@@ -535,66 +687,45 @@ def stepEvent (bornOf : Nat → Nat) (st : VState Digest × History) : Event Dig
 def runEvents (bornOf : Nat → Nat) (es : List (Event Digest)) : VState Digest × History :=
   es.foldl (stepEvent HLeaf HNode nf L MAX d bornOf) (genesisState HLeaf HNode MAX d, [])
 
-theorem good_step {bornOf : Nat → Nat} (hM : 0 < MAX) {st : VState Digest × History}
-    (hinv : Inv HLeaf HNode nf L MAX d st.2 st.1) (hrun : RunLB HLeaf HNode nf L MAX d bornOf st.2)
-    (e : Event Digest) :
-    (Inv HLeaf HNode nf L MAX d (stepEvent HLeaf HNode nf L MAX d bornOf st e).2
-        (stepEvent HLeaf HNode nf L MAX d bornOf st e).1 ∧
-      RunLB HLeaf HNode nf L MAX d bornOf (stepEvent HLeaf HNode nf L MAX d bornOf st e).2) ∨
-    Nonempty (MerkleCollision HLeaf HNode) := by
-  cases e with
-  | advance => exact Or.inl ⟨inv_advance HLeaf HNode nf L MAX d hM hinv, hrun⟩
-  | spend s w =>
+/-- Along any events from a state with an honest ghost: an honest ghost of the state reached, or a
+Merkle collision computed from the ghosts' trees and the events' witnesses. -/
+def traceG (bornOf : Nat → Nat) (hM : 0 < MAX) :
+    (es : List (Event Digest)) → (st : VState Digest × History) → (G : GState d) →
+    Inv nf L MAX d bornOf st.2 G → G.toV HLeaf HNode = st.1 →
+    PSum {G' : GState d // Inv nf L MAX d bornOf (es.foldl (stepEvent HLeaf HNode nf L MAX d bornOf) st).2 G' ∧
+        G'.toV HLeaf HNode = (es.foldl (stepEvent HLeaf HNode nf L MAX d bornOf) st).1}
+      (MerkleCollision HLeaf HNode)
+  | [], _, G, hinv, hG => .inl ⟨G, hinv, hG⟩
+  | .advance :: es, st, G, hinv, hG =>
+    traceG bornOf hM es (stepAdvance HLeaf HNode L MAX d st.1, st.2) (advanceG L MAX d G)
+      (honestView_rollover_preserved nf L MAX d hM hinv) (by rw [advanceG_toV, hG])
+  | .spend s w :: es, st, G, hinv, hG => by
+    rw [List.foldl_cons]
     cases h : stepInsert HLeaf HNode nf L MAX d bornOf st.1 s w with
-    | none => simp only [stepEvent, h]; exact Or.inl ⟨hinv, hrun⟩
+    | none =>
+      have e : stepEvent HLeaf HNode nf L MAX d bornOf st (.spend s w) = st := by simp only [stepEvent, h]
+      rw [e]
+      exact traceG bornOf hM es st G hinv hG
     | some S' =>
-      simp only [stepEvent, h]
-      rcases inv_insert HLeaf HNode nf L MAX d hinv h with ⟨hinv', -, hb1, hb2, hacc⟩ | col
-      · exact Or.inl ⟨hinv', RunLB.snoc (st.1.view HLeaf HNode MAX d) s hrun hinv.epochs
-          (inv_honestView HLeaf HNode nf L MAX d hinv) hb1 hb2 hacc⟩
-      · exact Or.inr col
-
-theorem good_fold {bornOf : Nat → Nat} (hM : 0 < MAX) :
-    ∀ (es : List (Event Digest)) (st : VState Digest × History),
-    Inv HLeaf HNode nf L MAX d st.2 st.1 → RunLB HLeaf HNode nf L MAX d bornOf st.2 →
-    (Inv HLeaf HNode nf L MAX d (es.foldl (stepEvent HLeaf HNode nf L MAX d bornOf) st).2
-        (es.foldl (stepEvent HLeaf HNode nf L MAX d bornOf) st).1 ∧
-      RunLB HLeaf HNode nf L MAX d bornOf (es.foldl (stepEvent HLeaf HNode nf L MAX d bornOf) st).2) ∨
-    Nonempty (MerkleCollision HLeaf HNode)
-  | [], _, hinv, hrun => Or.inl ⟨hinv, hrun⟩
-  | e :: es, st, hinv, hrun => by
-    rcases good_step HLeaf HNode nf L MAX d hM hinv hrun e with ⟨hinv', hrun'⟩ | col
-    · exact good_fold hM es _ hinv' hrun'
-    · exact Or.inr col
+      have e : stepEvent HLeaf HNode nf L MAX d bornOf st (.spend s w) = (S', st.2 ++ [(s.key, st.1.cur)]) := by
+        simp only [stepEvent, h]
+      rw [e]
+      have hc : G.cur = st.1.cur := by rw [← hG]; rfl
+      match honestView_insert_preserved HLeaf HNode nf L MAX d hinv s w (S' := S') (by rw [hG]; exact h) with
+      | .inr col => exact .inr col
+      | .inl ⟨G', hinv', hG'⟩ => exact traceG bornOf hM es (S', st.2 ++ [(s.key, st.1.cur)]) G' (hc ▸ hinv') hG'
 
 /-- **Traces are sound.** From genesis, after any sequence of spends (each accepted or refused) and
-rollovers, the validator's state is the honest one for the history of accepted spends, so its view
-is `HonestView` (and `routed_unique_spend`, `routed_complete` apply to it); the accepted spends form a
-`RunLB`, no note key among them repeats; and the state holds `L + 1` open runs, the level-0 sets of two
-epochs and exactly `closedCount L cur ≤ 2 cur` closed roots. Or some witness exhibited a Merkle
-collision. -/
-theorem honestView_trace_sound (hM : 0 < MAX) (bornOf : Nat → Nat) (es : List (Event Digest)) :
-    (Inv HLeaf HNode nf L MAX d (runEvents HLeaf HNode nf L MAX d bornOf es).2
-        (runEvents HLeaf HNode nf L MAX d bornOf es).1 ∧
-      HonestView HLeaf HNode nf L MAX d (runEvents HLeaf HNode nf L MAX d bornOf es).2
-        ((runEvents HLeaf HNode nf L MAX d bornOf es).1.view HLeaf HNode MAX d) ∧
-      RunLB HLeaf HNode nf L MAX d bornOf (runEvents HLeaf HNode nf L MAX d bornOf es).2 ∧
-      (∀ (i j : Nat) (hi : i < (runEvents HLeaf HNode nf L MAX d bornOf es).2.length)
-        (hj : j < (runEvents HLeaf HNode nf L MAX d bornOf es).2.length),
-        i < j → (runEvents HLeaf HNode nf L MAX d bornOf es).2[i].1 ≠
-          (runEvents HLeaf HNode nf L MAX d bornOf es).2[j].1) ∧
-      (runEvents HLeaf HNode nf L MAX d bornOf es).1.closed.length =
-        closedCount L (runEvents HLeaf HNode nf L MAX d bornOf es).1.cur ∧
-      (runEvents HLeaf HNode nf L MAX d bornOf es).1.closed.length ≤
-        2 * (runEvents HLeaf HNode nf L MAX d bornOf es).1.cur) ∨
-    Nonempty (MerkleCollision HLeaf HNode) := by
-  rcases good_fold HLeaf HNode nf L MAX d (bornOf := bornOf) hM es (genesisState HLeaf HNode MAX d, [])
-      (inv_genesis HLeaf HNode nf L MAX d hM) RunLB.nil with ⟨hinv, hrun⟩ | col
-  · rcases history_unique_spends_lb HLeaf HNode nf L MAX d hrun with huniq | col
-    · refine Or.inl ⟨hinv, inv_honestView HLeaf HNode nf L MAX d hinv, hrun, huniq, hinv.count, ?_⟩
-      exact Nat.le_trans (Nat.le_of_eq hinv.count) (closedCount_le L _)
-    · exact Or.inr col
-  · exact Or.inr col
+rollovers, this computes an honest ghost of the validator's state for the history of accepted spends,
+or a Merkle collision from the ghosts' trees and the witnesses. With `inv_consequences`: the
+validator's view is `HonestView`, no note key is spent twice, and the state holds `L + 1` open runs,
+two active sets and exactly `closedCount L cur ≤ 2 cur` closed roots. -/
+def honestView_trace_sound (bornOf : Nat → Nat) (hM : 0 < MAX) (es : List (Event Digest)) :
+    PSum {G : GState d // Inv nf L MAX d bornOf (runEvents HLeaf HNode nf L MAX d bornOf es).2 G ∧
+        G.toV HLeaf HNode = (runEvents HLeaf HNode nf L MAX d bornOf es).1}
+      (MerkleCollision HLeaf HNode) :=
+  traceG HLeaf HNode nf L MAX d bornOf hM es (genesisState HLeaf HNode MAX d, []) (genesisG MAX d)
+    (inv_genesis nf L MAX d bornOf hM) (genesisG_toV HLeaf HNode MAX d)
 
 /-- An accepted spend with a lower bound of its note's birth epoch, whose witnesses verify is taken. With `inv_honestView` and
 `routed_complete`, every unspent note of age below `2^L` has an accepted spend. -/
@@ -623,7 +754,7 @@ def stepInsertUnverified (bornOf : Nat → Nat) (S : VState Digest) (s : Spend D
 
 end Validator
 
-/-! ## 9. Teeth -/
+/-! ## 8. Teeth -/
 
 /-- The partial tree of the one value `1` below `2`, with both slots in use. -/
 theorem oneTree_open : PartitionsDomain 2 (oneTree.activeLeaves 2) [1] ∧ TailEmpty oneTree 2 := by
@@ -650,16 +781,18 @@ state `S` is the honest one for that history. After a rollover that drops the ou
 the view accepts a second spend of the note at horizon 0 naming its true birth epoch 0 (empty cover,
 active window `[0, 1]`). After `stepAdvance` the same spend is refused. -/
 #tooth tooth_premature_drop : ∀ {Dg : Type} [DecidableEq Dg] (hl : GapLeaf → Dg) (hn : Dg → Dg → Dg),
-    ∃ S : VState Dg, Inv hl hn (fun _ _ _ => 1) 3 2 1 [(7, 0)] S ∧
-      accepts hl hn (fun _ _ _ => 1) 3 1 ((stepAdvanceDrop hl hn 3 2 1 S).view hl hn 2 1) ⟨7, 0, 0, []⟩ ∧
-      ¬ accepts hl hn (fun _ _ _ => 1) 3 1 ((stepAdvance hl hn 3 2 1 S).view hl hn 2 1) ⟨7, 0, 0, []⟩ := by
+    ∃ G : GState 1, Inv (fun _ _ _ => 1) 3 2 1 (fun _ => 0) [(7, 0)] G ∧
+      accepts hl hn (fun _ _ _ => 1) 3 1 ((stepAdvanceDrop hl hn 3 2 1 (G.toV hl hn)).view hl hn 2 1) ⟨7, 0, 0, []⟩ ∧
+      ¬ accepts hl hn (fun _ _ _ => 1) 3 1 ((stepAdvance hl hn 3 2 1 (G.toV hl hn)).view hl hn 2 1) ⟨7, 0, 0, []⟩ := by
   intro Dg _ hl hn
-  refine ⟨⟨0, [], [1], fun _ => ⟨oneTree.root hl hn, 2⟩, []⟩, ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩, ?_, ?_⟩
+  refine ⟨⟨0, [], [1], fun _ => oneTree, fun _ => 2, []⟩, ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩, ?_, ?_⟩
   · intro p hp; simp at hp; subst hp; exact Nat.le_refl _
+  · intro p hp; simp at hp; subst hp; exact Nat.le_refl _
+  · simp
   · rfl
   · intro h; simp at h
   · intro ℓ hℓ
-    refine ⟨oneTree, rfl, Nat.le_refl _, ?_, oneTree_open.2⟩
+    refine ⟨Nat.le_refl _, ?_, oneTree_open.2⟩
     have : treeSet (fun _ _ _ => 1) 3 [(7, 0)] ℓ (0 / 2 ^ ℓ) = [1] := by
       simp only [treeSet, List.filterMap_cons, List.filterMap_nil]
       simp [hℓ]
@@ -676,14 +809,14 @@ active window `[0, 1]`). After `stepAdvance` the same spend is refused. -/
   · show 0 = closedCount 3 0
     decide
   · have hc : cover 3 0 0 = [] := by decide
-    refine ⟨by simp, by simp [VState.view, stepAdvanceDrop, stepAdvance], by
-      simp [VState.view, stepAdvanceDrop, stepAdvance], ?_, by simp [hc], ?_⟩
+    refine ⟨by simp, by simp [VState.view, stepAdvanceDrop, stepAdvance, GState.toV], by
+      simp [VState.view, stepAdvanceDrop, stepAdvance, GState.toV], ?_, by simp [hc], ?_⟩
     · intro a _ _
-      simp [View.active, VState.view, stepAdvanceDrop, stepAdvance]
+      simp [View.active, VState.view, stepAdvanceDrop, stepAdvance, GState.toV]
     · intro i hi; simp [hc] at hi
   · rintro ⟨-, -, -, hwin, -⟩
-    apply hwin 0 (Nat.le_refl _) (by simp [VState.view, stepAdvance])
-    simp [View.active, VState.view, stepAdvance]
+    apply hwin 0 (Nat.le_refl _) (by simp [VState.view, stepAdvance, GState.toV])
+    simp [View.active, VState.view, stepAdvance, GState.toV]
 
 /-- **Ladder insertions must be verified.** From genesis (`L = 1`, one-slot trees), a spend of key
 `7` born at epoch 0 is accepted at epoch 0 by an insertion that takes each level's claimed root
@@ -740,9 +873,9 @@ birth epoch 0 is accepted against that view. `stepInsert` refuses the same witne
       exact ho
 
 #assert_std_axioms stop_le_iff succ_div_pow stop_le_succ_iff treeSet_future treeSet_snoc
-  sum_succ_div findRoot_mem findRoot_of_mem acceptsB_iff genesis_open inv_genesis inv_honestView
-  inv_insert inv_advance closedCount_le RunLB.born_le Run.toLB history_unique_spends_lb good_step
-  good_fold honestView_trace_sound stepInsert_of
+  sum_succ_div findRoot_mem findRoot_of_mem findRoot_rootsOf acceptsB_iff genesis_open inv_genesis
+  inv_honestView inv_consequences openingCollision levelTrees honestView_insert_preserved advanceG_toV
+  honestView_rollover_preserved closedCount_le traceG honestView_trace_sound stepInsert_of
   oneTree_open tooth_premature_drop tooth_unverified_merge
 
 end PanZk.Pool.RoutedNullifiers.Step
