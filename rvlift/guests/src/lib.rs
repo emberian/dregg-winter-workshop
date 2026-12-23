@@ -1,7 +1,7 @@
 //! Runtime of the rvlift benchmark guests.
 //!
 //! On the zkVM targets (`riscv64im-succinct-zkvm-elf`, `riscv32im-succinct-zkvm-elf`), `_start`
-//! sets `sp` and calls the guest; the calls are ECALLs of the ABI of `RvLift.Isa.Exec`:
+//! sets `sp` and calls the guest; the calls are ECALLs of the ABI of `RvLift.Isa.Sem`:
 //! `a7 = 93` exit(a0), `a7 = 64` write(fd = a0 = 1, ptr = a1, len = a2), `a7 = 0x100` marker(a0),
 //! which delimits the measured region. On any other target the same guests run natively
 //! (standard output, process exit status), which gives their expected outputs.

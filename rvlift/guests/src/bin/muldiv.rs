@@ -33,6 +33,8 @@ op!(divuw, "divuw", |a, b| if b as u32 == 0 { !0 } else { sx((a as u32 / b as u3
 op!(remw, "remw", |a, b| if b as u32 == 0 { sx(a as i32) } else { sx((a as i32).wrapping_rem(b as i32)) });
 op!(remuw, "remuw", |a, b| if b as u32 == 0 { sx(a as i32) } else { sx((a as u32 % b as u32) as i32) });
 op!(mulh, "mulh", |a, b| ((a as i64 as i128 * b as i64 as i128) >> 64) as u64);
+op!(mulhu, "mulhu", |a, b| ((a as u128 * b as u128) >> 64) as u64);
+op!(mulw, "mulw", |a, b| sx((a as i32).wrapping_mul(b as i32)));
 op!(mulhsu, "mulhsu", |a, b| ((a as i64 as i128).wrapping_mul(b as i128) >> 64) as u64);
 op!(sll, "sll", |a, b| a << (b & 63));
 op!(srl, "srl", |a, b| a >> (b & 63));
@@ -54,7 +56,7 @@ fn run() -> usize {
         let m = a & (1 << 63);
         for r in [
             div(a, b), rem(a, b), divu(a, b), remu(a, b), divw(a, b), remw(a, b), divuw(a, b), remuw(a, b),
-            div(m, b), rem(m, b), divw(m >> 32, b), remw(m >> 32, b), mulh(a, b), mulhsu(a, b), a.wrapping_mul(b),
+            div(m, b), rem(m, b), divw(m >> 32, b), remw(m >> 32, b), mulh(a, b), mulhsu(a, b), mulhu(a, b), a.wrapping_mul(b), mulw(a, b),
             sll(b, a), srl(b, a), sllw(b, a), srlw(b, a), sraw(b, a), slt(a, b),
         ] {
             acc = acc.rotate_left(5) ^ r;
