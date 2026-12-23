@@ -23,6 +23,7 @@ panzk-zkvm = { workspace = true }
 dsig-solana-wire = { path = "../../../dsig-v2/crates/dsig-solana-wire", default-features = false, features = ["std"] }
 dsig-binfield = { workspace = true }
 dsig-field = { workspace = true, features = ["std"] }
+dsig-lastproof = { path = "../../../dsig-v2/crates/dsig-lastproof", optional = true }
 dsig-realcrypto = { workspace = true }
 dsig-slab = { workspace = true }
 dregg-onion = { workspace = true }
@@ -46,6 +47,7 @@ libc = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { version = "0.10", optional = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "fs", "process"] }
@@ -80,3 +82,5 @@ litesvm-backend = [
     "panzk-zkvm/devnet",
 ]
 vulkan = ["panzk-zkvm/vulkan", "dsig-slab/vulkan"]
+# Settling by a last proof, which does not yet say that a batch's proof is good (`l1::last_proof`). Its vault program is built with the same feature.
+last-proof = ["dep:dsig-lastproof", "dep:sha2"]

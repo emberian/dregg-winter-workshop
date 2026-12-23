@@ -23,7 +23,7 @@ pub(super) fn words(b: &[u8]) -> Result<&[u64], ProgramError> {
     Ok(unsafe { core::slice::from_raw_parts(b.as_ptr().cast(), b.len() / 8) })
 }
 
-fn words_mut(b: &mut [u8]) -> Result<&mut [u64], ProgramError> {
+pub(super) fn words_mut(b: &mut [u8]) -> Result<&mut [u64], ProgramError> {
     if b.as_ptr() as usize % 8 != 0 {
         return Err(STATE);
     }

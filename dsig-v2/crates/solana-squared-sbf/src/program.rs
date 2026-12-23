@@ -3,6 +3,8 @@
 mod bridge;
 mod claims;
 mod crossing;
+#[cfg(feature = "last-proof")]
+mod last_proof;
 mod order;
 mod sealed;
 mod semvm;
@@ -24,6 +26,8 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
         crate::sealed::SEAL | crate::sealed::RESOLVE => sealed::process(id, accounts, op, data),
         crate::crossing::TAKE..=crate::crossing::MOVER => crossing::process(id, accounts, op, data),
         crate::crossing::SEND_TOKEN | crate::crossing::FETCH_TOKEN => token::process(id, accounts, op, data),
+        #[cfg(feature = "last-proof")]
+        crate::semvm::last_proof::PROOF_OPEN..=crate::semvm::last_proof::TAKE => last_proof::process(id, accounts, op, data),
         _ => key_account(id, accounts, op, data, |_, payload| admitted(payload)),
     }
 }

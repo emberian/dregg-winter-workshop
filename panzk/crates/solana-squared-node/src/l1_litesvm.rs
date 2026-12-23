@@ -137,10 +137,14 @@ impl LiteSvmRpc {
     pub fn of_manifest(m: &NetworkManifest, so: &[u8]) -> Result<Self, String> {
         let rpc = Self::new(&m.program_id()?, so)?;
         for p in &m.programs {
-            let address = crate::config::decode_hex_exact("programs.address_hex", &p.address_hex)?;
-            rpc.lock()?.svm.add_program(Pubkey::new_from_array(address), &p.elf()?).map_err(|e| format!("the program {}: {e:?}", p.address_hex))?;
+            rpc.add_program(&crate::config::decode_hex_exact("programs.address_hex", &p.address_hex)?, &p.elf()?)?;
         }
         Ok(rpc)
+    }
+
+    /// Put the program `so` at `address`, fixed for good.
+    pub fn add_program(&self, address: &Address, so: &[u8]) -> Result<(), String> {
+        self.lock()?.svm.add_program(Pubkey::new_from_array(*address), so).map_err(|e| format!("the program {}: {e:?}", hex::encode(address)))
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, Svm>, String> {

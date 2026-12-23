@@ -252,6 +252,38 @@ One transaction holds the first two. The last two need the check split over two 
 run's program did not do and the table's now does. On the 22 loaded threads the plan in the tree took a quarter of the one core's time; what a quiet machine of sixteen cores gives
 was not measured.
 
+## A batch settled by it
+
+The vault's program takes the statement from the state account of the last proof's program and goes on as after a check of its own
+(`dsig_solana_wire::semvm::last_proof`). `TAKE` reads the word "checked", the circuit's name and the 39 words, of which the first 32 are the batch's
+and the rest must be zero, and makes a finished check of them, whose key is a digest of that program's address, the circuit's name and the five words of the
+statement a proof may not choose. Then the batch's flows are told and the vault settles, by the same instructions as today. A vault settles so only if
+whoever opened it named that key; nothing about the state account has to be trusted, for another program's makes a check under a key nobody
+named. Only the opener of the state may take it, since who carries a check is paid for it.
+
+**It is behind the feature `last-proof`, in the program and in the node, and the program that is deployed does not have it.** An accepted last proof does not
+yet say that its streams are a proof's, so whoever makes one can choose the statement. The test of the whole path shows it: it settles a batch by a circuit of 400
+rows that knows nothing of batches. A vault that names such a key today has its committee's word and no more.
+
+The node (`solana-squared-node`, `l1::last_proof`) makes the proof, writes it to L1, has it checked in the two calls and settles, by the program made
+from `activities/Settlement.lean`: a settlement stopped after any of its transactions goes on from there, and one that finds another proof's work closes it
+first. The transaction that makes the check closes the proof's account and the other program's state, so their rent is back before the vault settles.
+
+One batch of three actions in the room `large`, proved, given its last proof, and settled in LiteSVM through both paths, with the shapes at `2f5bf19fc`
+(98,354 rows). A transaction is as a cluster takes it, up to 4,096 bytes; the Ed25519 precompile is a stand-in there that costs one unit.
+
+| | By the last proof | By the check of the binary proof |
+|---|---|---|
+| Units, all transactions | **2,075,263** | 55,042,598 |
+| Transactions | **65** | 75 |
+| Bytes on the wire | 211,654 | 260,278 |
+| The most units in one | 1,017,447 | 1,227,670 |
+
+The 65 are one that makes the proof's account, 55 uploads, the two calls of 984,835 and 1,017,447 units, one that makes the check and closes the other two
+accounts (3,866), two that tell the flows (18,912 and 18,856), one that names the vault's key (714), the settlement (14,105), and two that close the check and
+the deposit's record (371 and 4,991). The other column had its key and its circuits' rows on L1 already. The last proof took 52 s on 8 threads of a machine at
+load 50 and 33 GB; the 39 s of one quiet core above are of nearly the same circuit. The program is 225,640 bytes and is of one circuit, so a room whose shape changes needs another.
+
 ## What is left for the real one
 
 1. **The hashing of the binary proof in the same table.** The binary proof's transcript and trees should use the permutation at 12 rounds; today's
@@ -267,10 +299,18 @@ was not measured.
    the rows' check with the fixed cell that switches a hashing row's own product off (`rowDefectR`: its equation and its count are proved, and the
    check of `accepted_wired` does not use it yet, so a hashing row cannot be among the rows it speaks of); the prover and the program for both; and
    the steps reading their absorbed and drawn words at these rows' addresses.
-2. **The binary proof's opening as steps.** The folds, the last polynomial and the ring switch's weight are not among the emitted steps: for proofs
-   over `GF(2^192)` Lean has them only as the Rust of `semvm/machine.rs`. They have to be written in Lean as the runs are.
-3. **Settlement by it.** The L1 program would take a check's statement from this program's state account (owner, name, the word "checked", the
-   39 words) where it takes it from its own machine's account today, beside today's check until 1 and 2 are done. Not started.
+2. **The binary proof's opening as steps.** Its rounds are steps in Lean (`PanZk.Zkvm.TransparentOpeningRounds`): the lanes' value at the point, the
+   folding rounds, the last polynomial and the comparison at the end, for any stages, with `opening_accepts`: the program accepts exactly the streams of
+   which the two equations of `Rounds` hold. Run on the opening of the real proof in `large` (715 steps; stages 5, 4, 4, 3 and six last variables), with the two values it takes as given
+   computed from their definitions, both checks hold, and a changed bit in each of the 251 values it uses is refused. The steps are not among the rows yet, because they take two values as given
+   that nothing states: the claim the rounds start from, a sum over the bits of the 64 lanes, and the weight at the end, a sum over the 192 conjugates of
+   the point. As rows the first is some 12,000 products and the second some 8,000 (*estimates*, from `Σ_u X^u Σ_i c_i s_u^(2^i)` and
+   `Σ_i c_i Π_t (1 + r_t + z_t^(2^i))`). The queries' folds (`machine.rs` `factors`, `leaf`) need the bits of the drawn places and the hashes of the
+   rows, so they come with 1. The rounds are of a room's own opening, whose stages the emitter has to be given: a room's `shape.txt` describes the
+   proof recursion uses, which is opened with other parameters.
+   One thing more has to change with it: the rows pin the header's words, and those are of the shape recursion uses, not of the proof L1 is given. The two differ
+   in the opening's parameters, so the streams a prover fills in begin with the room's header and not the proof's (`semvm::key::streams`).
+3. **Settlement by it** is built, for vaults that ask for it, behind a feature (below). It stays there until 1 and 2 are done.
 4. **Fewer rows.** The table is the emitted steps. Each loop the on-chain machine has and the Lean emitter lacks (tables of `eq` by doubling, the
    rounds' interpolation, the links' runs) is rows to save, with its theorem; at the machine's count the steps of a room might fit `2^16` rows (*estimate*). A
    fixed cell that switches a row's own equation off would let a stream's row hold 27 words and save the copies.

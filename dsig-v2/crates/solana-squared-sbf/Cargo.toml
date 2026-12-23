@@ -17,6 +17,11 @@ dsig-solana-wire = { path = "../dsig-solana-wire", default-features = false }
 pinocchio = { version = "0.12", default-features = false, features = ["account-resize"] }
 pinocchio-system = { version = "0.7.1", default-features = false }
 
+[features]
+# Settling by the state account of the last proof's program (`dsig_solana_wire::semvm::last_proof`), which says less than a check does. Not in the
+# program that is deployed.
+last-proof = []
+
 [profile.release]
 codegen-units = 1
 lto = "fat"

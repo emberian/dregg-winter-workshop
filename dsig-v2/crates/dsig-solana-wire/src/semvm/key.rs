@@ -57,6 +57,10 @@ pub struct Form<'a> {
 
 type Made<T> = Result<T, String>;
 
+#[path = "streams.rs"]
+mod streams;
+pub use streams::streams;
+
 // --- Lean's programs ---
 
 #[derive(Clone, Debug, PartialEq, Eq)]

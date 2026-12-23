@@ -33,6 +33,16 @@ pub(super) enum Work<'a> {
     Vouched,
     Check(Check<'a>),
     Run(Steps<'a>),
+    #[cfg(feature = "last-proof")]
+    Last(LastCheck<'a>),
+}
+
+/// A last proof, and what its batch took in and paid.
+#[cfg(feature = "last-proof")]
+#[derive(Clone, Copy)]
+pub(super) struct LastCheck<'a> {
+    pub proof: &'a LastProof,
+    pub flows: [&'a [Crossing]; 2],
 }
 
 /// The check of a proof.
@@ -117,14 +127,14 @@ impl Steps<'_> {
     }
 }
 
-fn words(b: &[u8]) -> Vec<u64> {
+pub(super) fn words(b: &[u8]) -> Vec<u64> {
     b.chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().expect("8 bytes"))).collect()
 }
 
 /// One attempt.
-struct Settling<'a, R> {
-    l1: &'a VaultClient<R>,
-    h: &'a Header,
+pub(super) struct Settling<'a, R> {
+    pub(super) l1: &'a VaultClient<R>,
+    pub(super) h: &'a Header,
     cert: &'a Certificate,
     /// Signs the settlement.
     by: &'a Keypair,
@@ -186,7 +196,7 @@ impl<R: L1Rpc> Settling<'_, R> {
     }
 
     /// Send a transaction: whether L1 took it.
-    fn sent(&mut self, instructions: &[Instruction], by: &[&Keypair], units: u32) -> Result<bool, String> {
+    pub(super) fn sent(&mut self, instructions: &[Instruction], by: &[&Keypair], units: u32) -> Result<bool, String> {
         match self.l1.try_send(instructions, by, units) {
             Ok(n) => {
                 self.units += n;
@@ -202,6 +212,8 @@ impl<R: L1Rpc> Settling<'_, R> {
         match self.work {
             Work::Vouched => Err("a vault that takes its committee's word has no work done".into()),
             Work::Check(_) => Ok(self.l1.check_address()?.0),
+            #[cfg(feature = "last-proof")]
+            Work::Last(_) => Ok(self.l1.check_address()?.0),
             Work::Run(_) => self.l1.run_address(SETTLEMENT_RUN),
         }
     }
@@ -213,6 +225,17 @@ impl<R: L1Rpc> Settling<'_, R> {
 
     fn ask(&mut self, op: SettlementOp) -> Result<bool, String> {
         let (l1, h) = (self.l1, self.h);
+        #[cfg(feature = "last-proof")]
+        if let Work::Last(LastCheck { proof, flows }) = self.work {
+            match op {
+                SettlementOp::Held => return Ok(self.last_held(proof)?.any()),
+                SettlementOp::Fits => return self.last_fits(proof),
+                SettlementOp::Clear => return self.last_clear(proof),
+                SettlementOp::Make => return self.last_make(proof),
+                SettlementOp::Work => return self.last(proof, flows),
+                _ => {}
+            }
+        }
         match op {
             SettlementOp::Next => {
                 let v = l1.vault_data()?;
@@ -250,9 +273,9 @@ impl<R: L1Rpc> Settling<'_, R> {
             SettlementOp::Fits => {
                 let Some(held) = self.account()? else { return Ok(false) };
                 match &self.work {
-                    Work::Vouched => Ok(false),
                     Work::Check(c) => c.fits(&held, h),
                     Work::Run(r) => Ok(r.taken(&held, l1.payer()?.pubkey().to_bytes(), h, &l1.vault_data()?)?.is_some()),
+                    _ => Ok(false),
                 }
             }
             SettlementOp::Clear => {
@@ -262,9 +285,9 @@ impl<R: L1Rpc> Settling<'_, R> {
             }
             SettlementOp::Make => self.make(),
             SettlementOp::Work => match &self.work {
-                Work::Vouched => Ok(false),
                 Work::Check(_) => self.check(),
                 Work::Run(_) => self.run(),
+                _ => Ok(false),
             },
             SettlementOp::Settle => {
                 let c = self.committee(&l1.vault_data()?)?;
@@ -303,7 +326,6 @@ impl<R: L1Rpc> Settling<'_, R> {
     fn make(&mut self) -> Result<bool, String> {
         let (l1, payer) = (self.l1, self.l1.payer()?);
         let all = match &self.work {
-            Work::Vouched => return Ok(false),
             Work::Run(r) => {
                 let data = [&[vault::RUN_OPEN][..], &SETTLEMENT_RUN.to_le_bytes(), r.opening].concat();
                 vec![l1.ix(vec![signer(payer), ro(l1.vault()), rw(self.address()?), ro(SYSTEM)], data)]
@@ -321,13 +343,14 @@ impl<R: L1Rpc> Settling<'_, R> {
                     l1.ix(vec![signer(payer), ro(vk), rw(at)], vec![vault::CHECK_OPEN]),
                 ]
             }
+            _ => return Ok(false),
         };
         self.sent(&all, &[payer], CALL_UNITS)
     }
 
     /// Send a call of the work. A refusal counts only if the account is as it was before: otherwise a transaction of an earlier attempt landed after all,
     /// this one was made for what was there before it, and the next attempt goes on from what is.
-    fn step(&mut self, account: Pubkey, seen: &[u8], instructions: &[Instruction], units: u32) -> Result<bool, String> {
+    pub(super) fn step(&mut self, account: Pubkey, seen: &[u8], instructions: &[Instruction], units: u32) -> Result<bool, String> {
         let took = self.sent(instructions, &[self.l1.payer()?], units)?;
         if !took && self.l1.rpc.data_prefix(&account, seen.len())?.as_deref() != Some(seen) {
             return Err(format!("the work of batch {} moved on under this attempt: {}", self.h.seq, self.refused.join("; ")));
@@ -363,7 +386,7 @@ impl<R: L1Rpc> Settling<'_, R> {
         // An account is zero where nothing is written.
         let mut rest = c.chunks()?.filter(|(at, c)| held[proof + at..][..c.len()] != **c);
         let mut cranks = 0;
-        let mut head = loop {
+        let head = loop {
             let head = l1.rpc.data_prefix(&check, 8 * machine::c::LEN)?.ok_or("the check's account is gone")?;
             if u64_at(&head, 8 * machine::c::PHASE)? >= machine::DONE {
                 break l1.rpc.data_prefix(&check, 8 * (machine::c::LEN + size_of::<settle::Batch>() / 8))?.ok_or("the check's account is gone")?;
@@ -389,6 +412,12 @@ impl<R: L1Rpc> Settling<'_, R> {
         if u64_at(&head, 8 * machine::c::PHASE)? == machine::SETTLED {
             return Ok(true);
         }
+        self.tell(check, head, flows, &sealed_key_digest(vk_words))
+    }
+
+    /// Tell the finished check, whose account begins with `head`, what the batch took in and paid and that the vault settles by its key `key`.
+    pub(super) fn tell(&mut self, check: Pubkey, mut head: Vec<u8>, flows: [&[Crossing]; 2], key: &[u8; 32]) -> Result<bool, String> {
+        let (l1, payer) = (self.l1, self.l1.payer()?);
         let told = settle::batch(&mut words(&head)).ok_or("a check shorter than its layout")?.told();
         let first = u64_at(&l1.vault_data()?, vault::V_INBOX)?;
         let (deposits, exits) = told.map_or((0, 0), |(inbox, exits)| (inbox.saturating_sub(first) as usize, exits as usize));
@@ -407,7 +436,7 @@ impl<R: L1Rpc> Settling<'_, R> {
             }
             head = l1.rpc.data_prefix(&check, head.len())?.ok_or("the check's account is gone")?;
         }
-        let data = [&[vault::CHECK_SETTLE][..], &sealed_key_digest(vk_words)].concat();
+        let data = [&[vault::CHECK_SETTLE][..], key].concat();
         self.step(check, &head, &[l1.ix(accounts, data)], CALL_UNITS)
     }
 }

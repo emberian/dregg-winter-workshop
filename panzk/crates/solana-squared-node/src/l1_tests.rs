@@ -529,6 +529,236 @@ fn settles_when_nothing_is_answered(n: &Net, l: &InMemoryLiteSvmL1, a: &L1Action
     (landed, attempts)
 }
 
+/// Batches settled by a last proof. They need `solana_squared_sbf.so` built with its feature `last-proof` (`SOLANA_SQUARED_LAST_PROOF_SO`, or the program
+/// crate's `target/last-proof`) and the artifacts of `scripts/emit-all solift/last-proof`.
+#[cfg(feature = "last-proof")]
+mod by_last_proof {
+    use super::*;
+    use crate::l1::last_proof::LastProver;
+    use dsig_lastproof::circuit::sample;
+    use dsig_solana_wire::semvm::last_proof as at_l1;
+    use panzk_zkvm::solana_squared::Deposit;
+    use panzk_zkvm::solana_squared::step::l1::L1Proof;
+    use std::time::Instant;
+
+    const CHECKER: Address = [0xA5; 32];
+
+    fn settler() -> Vec<u8> {
+        let so = std::env::var_os("SOLANA_SQUARED_LAST_PROOF_SO").map_or_else(|| workshop().join("dsig-v2/crates/solana-squared-sbf/target/last-proof/solana_squared_sbf.so"), Into::into);
+        std::fs::read(&so).unwrap_or_else(|e| panic!("{}: {e}", so.display()))
+    }
+
+    fn of_lastproof(file: &str) -> Vec<u8> {
+        let path = workshop().join("dsig-v2/crates/dsig-lastproof/artifacts").join(file);
+        std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    }
+
+    /// A network whose vault settles by the key `named` in the room `room`, a batch of it proved in that room, and the program of the last proof on its L1.
+    struct Proved {
+        n: Net,
+        proof: L1Proof,
+        after: Ledger,
+        programs: Programs,
+        exits: [Exit; 1],
+        checker: Vec<u8>,
+        ledger_keys: [Keys; 2],
+    }
+
+    impl Proved {
+        fn new(room: &str, checker: Vec<u8>) -> Self {
+            let programs = Programs::read(&workshop().join("panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1"), room).unwrap();
+            let counts = ROOMS.iter().find(|r| r.0 == room).unwrap().1.counts().unwrap();
+            let exits = [Exit::pay([0xE1; 32], 1_000_000)];
+            let (n, ledger, ledger_keys) = step_net(|m| m.execution.clone());
+            let b = batch(&n.manifest, &ledger, &ledger_keys, &exits[0].recipient);
+            let (proof, after) = b.prove_l1(Opening1::of_room(room), &counts, [5; 32]).unwrap();
+            Proved { n, proof, after, programs, exits, checker, ledger_keys }
+        }
+
+        /// A new L1 whose vault names `key`, with the deposit the batch takes in, and the batch's header.
+        fn open(&mut self, so: &[u8], key: &[u8; 32]) -> (InMemoryLiteSvmL1, Header) {
+            self.n.manifest.execution = L1ExecutionKind::L1ZkProof { room: format!("small:{}", hex::encode(key)), floors_enabled: false };
+            let l = bootstrap_l1(&self.n.manifest, so, &self.n.keys).unwrap();
+            l.rpc.add_program(&CHECKER, &self.checker).unwrap();
+            l.deposit(20_000_000, &solana_key(&A), None).unwrap();
+            let h = next(&l, l.vault_address, self.after.commitment(), &self.exits);
+            (l, h)
+        }
+
+        fn action(&self, h: &Header, proof: &LastProof) -> L1Action {
+            L1Action::SettleLastProof {
+                header: *h,
+                cert: self.n.certify(h, &[0, 1, 2]),
+                as_operator: true,
+                proof: proof.clone(),
+                deposits: vec![Deposit::value(20_000_000, solana_key(&A)).crossing().unwrap()],
+                exits: vec![self.exits[0].crossing()],
+            }
+        }
+    }
+
+    fn purse(l: &InMemoryLiteSvmL1) -> u64 {
+        l.balance(&l.payer().unwrap().pubkey().to_bytes()).unwrap()
+    }
+
+    /// The whole way with a small circuit, one that says nothing of a batch: it copies a statement and checks sums and products of its own. That it settles
+    /// is why a vault must not name such a key, and why the program has these instructions only behind a feature.
+    #[test]
+    fn a_batch_settles_by_what_the_last_proofs_program_says() {
+        let mut p = Proved::new("small", of_lastproof("wired-9.so"));
+        let (circuit, mut streams) = sample(9, 400);
+        let words = p.proof.words().unwrap();
+        let from = p.proof.key(&p.programs).unwrap()[machine::k::STATEMENT] as usize;
+        for (j, at) in circuit.statement.iter().enumerate() {
+            streams[0][*at as usize] = if j < machine::STATEMENT_WORDS { words[from + j] } else { 0 };
+        }
+        let prover = LastProver::new(std::str::from_utf8(&of_lastproof("wired-9.plan")).unwrap(), &circuit.bytes(), CHECKER).unwrap();
+        let last = prover.prove(&streams).unwrap();
+        let key = last.key().unwrap();
+        assert!(matches!(LastProver::new("not\na plan", &circuit.bytes(), CHECKER), Err(e) if e.contains("two calls")));
+
+        let (l, h) = p.open(&settler(), &key);
+        let before = purse(&l);
+        // All of them sign a state the batch does not leave: the check is good, the settlement is not, and nothing is left behind.
+        refused(l.execute_action(&p.action(&Header { post_state: [9; 50], ..h }, &last)), DENIED);
+        // A proof with a changed bit, one of each half.
+        for at in [8 * at_l1::WORDS + 3, last.bytes.len() - 1] {
+            let mut bad = last.clone();
+            bad.bytes[at] ^= 1;
+            assert!(l.execute_action(&p.action(&h, &bad)).is_err());
+        }
+        assert_eq!(l.observe_vault().unwrap().seq, 0);
+        let units = l.execute_action(&p.action(&h, &last)).unwrap();
+        println!("settled by a last proof of {} bytes: {units} units", last.bytes.len());
+        assert_eq!(l.observe_vault().unwrap().state, p.after.commitment());
+        // The rent of all three accounts is back, and that of the deposit's record: only fees are gone.
+        let least = l.rpc.rent_exempt_minimum(8 * at_l1::CHECK_WORDS).unwrap();
+        assert!(before < purse(&l) + least, "{before}, now {}", purse(&l));
+        everybody_leaves(&p.n, &l, &|n| l.warp_slots(n).unwrap(), &p.after, &p.ledger_keys, &h, &p.exits);
+
+        // An L1 that answers nothing, and one that takes every second transaction only.
+        let (calm, _) = p.open(&settler(), &key);
+        let (whole, _) = settles_when_nothing_is_answered(&p.n, &calm, &p.action(&h, &last), Loses::Answers);
+        let (calm, _) = p.open(&settler(), &key);
+        assert_eq!(settles_when_nothing_is_answered(&p.n, &calm, &p.action(&h, &last), Loses::Both).0, whole);
+        println!("in {whole} transactions, stopped at each");
+
+        // The work of another proof is in the way, stopped at each place it may stop.
+        let mut other = last.clone();
+        *other.bytes.last_mut().unwrap() ^= 1;
+        for stops in [1, 5, whole] {
+            let (l, _) = p.open(&settler(), &key);
+            let cut = p.n.cutting(&l, Loses::Answers);
+            (0..stops).for_each(|_| drop(cut.execute_action(&p.action(&h, &other)).unwrap_err()));
+            l.execute_action(&p.action(&h, &last)).unwrap();
+            assert_eq!(l.observe_vault().unwrap().seq, 1);
+        }
+    }
+
+    /// Vaults that did not ask for it: one that names the key of the binary check, one that names another circuit's, and the program as it is deployed.
+    #[test]
+    fn no_other_vault_settles_by_a_last_proof() {
+        let mut p = Proved::new("small", of_lastproof("wired-9.so"));
+        let (circuit, streams) = sample(9, 400);
+        let last = LastProver::new(std::str::from_utf8(&of_lastproof("wired-9.plan")).unwrap(), &circuit.bytes(), CHECKER).unwrap().prove(&streams);
+        // The sample's own statement has more words than a batch's, so no check is made of it.
+        let mut last = last.unwrap();
+        let (l, h) = p.open(&settler(), &last.key().unwrap());
+        refused(l.execute_action(&p.action(&h, &last)), STATE);
+
+        let mut streams = streams;
+        let words = p.proof.words().unwrap();
+        let vk = p.proof.key(&p.programs).unwrap();
+        for (j, at) in circuit.statement.iter().enumerate() {
+            streams[0][*at as usize] = if j < machine::STATEMENT_WORDS { words[vk[machine::k::STATEMENT] as usize + j] } else { 0 };
+        }
+        last = LastProver::new(std::str::from_utf8(&of_lastproof("wired-9.plan")).unwrap(), &circuit.bytes(), CHECKER).unwrap().prove(&streams).unwrap();
+        let other = LastProof { circuit: [1; 32], ..last.clone() }.key().unwrap();
+        for named in [sealed_key_digest(&vk), other] {
+            let (l, h) = p.open(&settler(), &named);
+            refused(l.execute_action(&p.action(&h, &last)), &format!("Custom({})", machine::Refused::Key as u32));
+        }
+        let (l, h) = p.open(&program(), &last.key().unwrap());
+        refused(l.execute_action(&p.action(&h, &last)), "InvalidInstructionData");
+    }
+
+    /// An L1 that says what each transaction took.
+    struct Metered {
+        l1: Arc<LiteSvmRpc>,
+        took: Mutex<Vec<(u64, usize)>>,
+    }
+
+    impl L1Rpc for Metered {
+        fn accounts(&self, keys: &[Pubkey]) -> Result<Vec<Option<L1Account>>, String> {
+            self.l1.accounts(keys)
+        }
+        fn data_prefix(&self, key: &Pubkey, len: usize) -> Result<Option<Vec<u8>>, String> {
+            self.l1.data_prefix(key, len)
+        }
+        fn rent_exempt_minimum(&self, len: usize) -> Result<u64, String> {
+            self.l1.rent_exempt_minimum(len)
+        }
+        fn latest_blockhash(&self) -> Result<Hash, String> {
+            self.l1.latest_blockhash()
+        }
+        fn submit(&self, tx: &VersionedTransaction) -> Result<u64, Unlanded> {
+            let units = self.l1.submit(tx)?;
+            self.took.lock().unwrap().push((units, encode_transaction(tx).unwrap().len()));
+            Ok(units)
+        }
+    }
+
+    /// Settle `h` by `action` on `l`, and say what every transaction took.
+    fn measured(what: &str, p: &Proved, l: &InMemoryLiteSvmL1, action: &L1Action) {
+        let key = |k: &str| Some(Arc::new(load_solana_keypair(p.n.keys.join(k)).unwrap()));
+        let rpc = Arc::new(Metered { l1: l.rpc.clone(), took: Mutex::new(vec![]) });
+        let c = VaultClient::new(rpc.clone(), &p.n.manifest, key("payer.key"), key("operator.key")).unwrap();
+        let start = Instant::now();
+        let units = c.execute_action(action).unwrap();
+        let wall = start.elapsed();
+        let took = rpc.took.lock().unwrap().clone();
+        assert_eq!(units, took.iter().map(|t| t.0).sum::<u64>());
+        println!("{what}: {} transactions, {units} units, {} bytes on the wire, {wall:.2?} in LiteSVM", took.len(), took.iter().map(|t| t.1).sum::<usize>());
+        println!("  units of each: {:?}", took.iter().map(|t| t.0).collect::<Vec<_>>());
+        assert_eq!(l.observe_vault().unwrap().state, p.after.commitment());
+    }
+
+    /// A real batch in `large`, by its last proof and by the check of its proof, each with what it takes. `LAST_PROOF_ROOM` has the room's `lastproof.rows`,
+    /// `wired-17.plan`, and `last-proof.so`, the program for their commitment. The proof takes 33 GB.
+    #[test]
+    #[ignore = "the circuit of a room is too large for a test"]
+    fn a_real_batch_both_ways() {
+        let dir = PathBuf::from(std::env::var_os("LAST_PROOF_ROOM").expect("LAST_PROOF_ROOM"));
+        let file = |name: &str| std::fs::read(dir.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let clock = Instant::now();
+        let mut p = Proved::new("large", file("last-proof.so"));
+        println!("{:.2?}: the batch and its proof", clock.elapsed());
+        let clock = Instant::now();
+        let streams = p.proof.streams(&p.programs).unwrap();
+        println!("{:.2?}: its streams, of {:?} words", clock.elapsed(), streams.each_ref().map(Vec::len));
+        let clock = Instant::now();
+        let prover = LastProver::new(std::str::from_utf8(&file("wired-17.plan")).unwrap(), &file("lastproof.rows"), CHECKER).unwrap();
+        assert!(p.checker.windows(prover.commitment().len()).any(|w| w == prover.commitment()), "the program is of another circuit");
+        println!("{:.2?}: the circuit's tree, once a room", clock.elapsed());
+        let clock = Instant::now();
+        let last = prover.prove(&streams).unwrap();
+        println!("{:.2?}: the last proof, {} bytes", clock.elapsed(), last.bytes.len());
+        drop(prover);
+
+        let (l, h) = p.open(&settler(), &last.key().unwrap());
+        measured("by the last proof", &p, &l, &p.action(&h, &last));
+
+        let (vk_words, proof_words) = (p.proof.key(&p.programs).unwrap(), p.proof.words().unwrap());
+        let (l, h) = p.open(&program(), &sealed_key_digest(&vk_words));
+        for k in [&vk_words, &p.programs.book] {
+            l.seal_key(k).unwrap();
+        }
+        let L1Action::SettleLastProof { cert, as_operator, deposits, exits, .. } = p.action(&h, &last) else { unreachable!() };
+        let by_check = L1Action::SettleTrustlessProof { header: h, cert, as_operator, vk_words, book_words: p.programs.book.clone(), proof_words, deposits, exits };
+        measured("by the check of its proof", &p, &l, &by_check);
+    }
+}
+
 /// The payer of a run stops at every transaction; one that stopped after the vault settled, or in the run of another batch, leaves an account that the
 /// next attempt closes; and when the operator is gone for good, somebody else settles the batch from nothing.
 #[test]

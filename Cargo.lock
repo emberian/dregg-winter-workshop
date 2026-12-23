@@ -2462,6 +2462,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dsig-lastproof"
+version = "0.1.0"
+dependencies = [
+ "dsig-field",
+ "rayon",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "dsig-lattice-pcs"
 version = "0.1.0"
 dependencies = [
@@ -8475,6 +8484,7 @@ dependencies = [
  "dreggference-wire",
  "dsig-binfield",
  "dsig-field",
+ "dsig-lastproof",
  "dsig-realcrypto",
  "dsig-slab",
  "dsig-solana-wire",
@@ -8492,6 +8502,7 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "solana-account",
  "solana-address 2.8.0",
  "solana-clock 3.2.1",

@@ -108,6 +108,8 @@ pub struct Programs {
     pub programs: Vec<u8>,
     /// The rows of the circuits those run over. The rooms of the step book share them: L1 holds them once.
     pub book: Vec<u64>,
+    /// The words of the header that verifier was written for ([`L1Proof::streams`]).
+    pub header: Vec<u64>,
 }
 
 impl Programs {
@@ -117,9 +119,14 @@ impl Programs {
             let path = rooms.join(name).join("verifier.vops");
             std::fs::read(&path).map_err(|e| format!("{}: {e} (scripts/emit-all panzk/solana-squared-l1)", path.display()))
         };
+        let path = rooms.join(name).join("header.txt");
+        let header = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        // A line is a place and the word there, in hex.
+        let word = |l: &str| l.split_once(" 0x").and_then(|(_, w)| u64::from_str_radix(w, 16).ok()).ok_or_else(|| format!("{}: {l}", path.display()));
+        let header = header.lines().filter(|l| !l.starts_with('#')).map(word).collect::<Result<_, _>>()?;
         // The room of claims has every kind of item, so every circuit of the step book. A certificate's book has one room.
         let whole = if name == super::l1_floor::ROOM { name } else { "claims" };
-        Ok(Self { programs: of(name)?, book: key::book(&of(whole)?)? })
+        Ok(Self { programs: of(name)?, book: key::book(&of(whole)?)?, header })
     }
 }
 
@@ -260,19 +267,33 @@ impl L1Proof {
         Ok(out)
     }
 
+    /// The three streams of words that the programs of its room's verifier read (`dsig_solana_wire::semvm::key::streams`), which the last proof's rows are over.
+    /// The check L1 runs is run here, for what its transcript draws.
+    pub fn streams(&self, programs: &Programs) -> Result<[Vec<u64>; 3], SemVmError> {
+        use dsig_solana_wire::keccak::HostKeccak256;
+        use dsig_solana_wire::semvm::machine::{self, CHECK_MAGIC, PROGRAM, c, k};
+        const UNITS: u64 = 1_300_000;
+        let refused = |e: machine::Refused| SemVmError::Opening(format!("L1's check: {e:?}"));
+        let (key, words) = (self.key(programs)?, self.words()?);
+        let state = machine::state_words(&key).ok_or_else(|| SemVmError::Opening("no key".into()))?;
+        let mut check = vec![0; state + words.len()];
+        (check[c::MAGIC], check[c::PHASE], check[c::PROOF]) = (CHECK_MAGIC, PROGRAM, words.len() as u64);
+        check[state..].copy_from_slice(&words);
+        // What is drawn is kept until the runs are done.
+        while check[c::PHASE] == PROGRAM {
+            machine::crank(&HostKeccak256, &key, &programs.book, &mut check, UNITS, words.len() as u64).map_err(refused)?;
+        }
+        let word = |i: usize| key[i] as usize;
+        let drawn = &check[c::LEN..c::LEN + word(k::DRAWS)];
+        key::streams(&programs.programs, &programs.header, &events(&self.transcript()?), word(k::HEADER), &words[..word(k::ABSORBED)], drawn).map_err(SemVmError::Opening)
+    }
+
     /// The key of the proofs in this one's room, which `programs` is of.
     pub fn key(&self, programs: &Programs) -> Result<Vec<u64>, SemVmError> {
         let t = self.transcript()?;
         let (p, statement, root) = self.program.keccak_form(&self.statement, &self.policy(), &self.proof)?;
         let header: Vec<u64> = t.iter().map_while(|e| if let ChainEvent::Absorb(w) = e { Some(*w) } else { None }).take(root + 4).collect();
-        let events: Vec<Event> = t
-            .iter()
-            .map(|e| match e {
-                ChainEvent::Absorb(_) => Event::Absorb,
-                ChainEvent::Draw => Event::Draw,
-                ChainEvent::Align => Event::Align,
-            })
-            .collect();
+        let events = events(&t);
         let steps = p.word_vars + 1;
         let subspaces = p.subspaces(steps);
         let opening = Opening {
@@ -286,6 +307,17 @@ impl L1Proof {
         };
         make(&Form { programs: &programs.programs, book: &programs.book, events: &events, header: &header, statement, root, opening }).map_err(SemVmError::Opening)
     }
+}
+
+/// What a verifier does to its transcript, without the words.
+fn events(t: &[ChainEvent]) -> Vec<Event> {
+    t.iter()
+        .map(|e| match e {
+            ChainEvent::Absorb(_) => Event::Absorb,
+            ChainEvent::Draw => Event::Draw,
+            ChainEvent::Align => Event::Align,
+        })
+        .collect()
 }
 
 /// A stretch of a proof's transcript, and the messages in it: the words the proof gives between two draws, in order.

@@ -197,6 +197,8 @@ fn l1_loop(
             Ok(action) => {
                 let settled = match &action {
                     L1Action::SettleBatch { header, .. } | L1Action::SettleLedgerRun { header, .. } | L1Action::SettleTrustlessProof { header, .. } => Some(header.seq),
+                    #[cfg(feature = "last-proof")]
+                    L1Action::SettleLastProof { header, .. } => Some(header.seq),
                     _ => None,
                 };
                 match client.execute_action(&action) {

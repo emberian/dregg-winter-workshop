@@ -96,6 +96,7 @@ members = [
 # and external differential validation / benchmark / fuzz harnesses.
 exclude = [
     "consensus",
+    "dsig-v2/crates/dsig-lastproof",
     "dsig-v2/crates/dsig-solana-sbf",
     "dreggference/crates/dreggference-program",
     "dreggference/crates/dreggference-col-dispute",

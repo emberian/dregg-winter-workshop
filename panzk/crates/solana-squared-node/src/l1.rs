@@ -174,6 +174,16 @@ pub enum L1Action {
         deposits: Vec<Crossing>,
         exits: Vec<Crossing>,
     },
+    /// Settle a batch by a last proof that says its proof's runs accept ([`last_proof`], and what it does not say).
+    #[cfg(feature = "last-proof")]
+    SettleLastProof {
+        header: Header,
+        cert: Certificate,
+        as_operator: bool,
+        proof: LastProof,
+        deposits: Vec<Crossing>,
+        exits: Vec<Crossing>,
+    },
     /// Settle a batch of a vault that names a step ledger by running its items on L1 (`RUN_OPEN`, `RUN_ITEMS`, `SETTLE`, `RUN_CLOSE`).
     SettleLedgerRun {
         header: Header,
@@ -987,6 +997,10 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
             L1Action::SettleTrustlessProof { header, cert, as_operator, vk_words, book_words, proof_words, deposits, exits } => {
                 self.settle(header, cert, *as_operator, Work::Check(Check { vk_words, book_words, proof_words, flows: [deposits, exits] }))
             }
+            #[cfg(feature = "last-proof")]
+            L1Action::SettleLastProof { header, cert, as_operator, proof, deposits, exits } => {
+                self.settle(header, cert, *as_operator, Work::Last(settling::LastCheck { proof, flows: [deposits, exits] }))
+            }
             L1Action::SettleLedgerRun { header, cert, as_operator, opening, items } => {
                 self.settle(header, cert, *as_operator, Work::Run(Steps { opening, packed: pack_items(items) }))
             }
@@ -1084,6 +1098,12 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
 #[path = "l1_settle.rs"]
 mod settling;
 use settling::{Check, Steps, Work};
+
+#[cfg(feature = "last-proof")]
+#[path = "l1_last_proof.rs"]
+pub mod last_proof;
+#[cfg(feature = "last-proof")]
+use last_proof::LastProof;
 
 // --- A cluster over HTTP ---
 
