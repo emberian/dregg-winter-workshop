@@ -339,6 +339,7 @@ import PanZk.Zkvm.ShieldedPublicLiquidity
 import PanZk.Zkvm.PrivateRunCircuit
 import PanZk.Zkvm.PrivateL3Svm
 import PanZk.Zkvm.BlindSequencing
+import PanZk.Zkvm.SlotEncryption
 import PanZk.Zkvm.SequencerEconomics
 import PanZk.Zkvm.InferenceActionGate
 import PanZk.Zkvm.WithdrawalScreen

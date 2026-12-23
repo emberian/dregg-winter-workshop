@@ -25,6 +25,8 @@
 //!   `solanaSquaredStepBook`;
 //! * [`blind_seq`]: orders sealed to a round of the committee, ordered as ciphertexts and opened by the batch it locks
 //!   (`BlindSequencing.lean`);
+//! * [`slot_encrypt`]: orders sealed to the whole committee under one short lattice ciphertext, opened by the keys
+//!   its members release for the batch they lock, and what an order that does not open pays (`SlotEncryption.lean`);
 //! * [`economics`]: what an action pays, and how much a bonded sequencer may promise (`SequencerEconomics.lean`);
 //! * `simulator` (tests): an instance over several epochs with people in it who cheat;
 //! * [`vault`]: treasuries that count what they release, under circuits admitted for a floor;
@@ -65,6 +67,7 @@ pub mod private_l3;
 pub mod shielded_amm;
 pub mod shielded_note;
 pub mod shielded_spend;
+pub mod slot_encrypt;
 pub mod step;
 mod tape;
 pub mod tree;

@@ -73,6 +73,11 @@ curve25519-dalek = { version = "4.1", optional = true }
 blake3 = { workspace = true, optional = true }
 # Notes' keys and spends' witnesses are wiped (`solana_squared::shielded_note`).
 zeroize = { workspace = true, optional = true }
+# Slot encryption (`solana_squared::slot_encrypt`): its SHAKE256 streams, the body of an order, and the logarithm
+# and sine of its noise as one software routine on every machine.
+sha3 = { workspace = true, optional = true }
+chacha20poly1305 = { workspace = true, optional = true }
+libm = { version = "0.2", optional = true }
 ed25519-dalek = { version = "2.2", optional = true }
 # The committee's schedule of ML-KEM-768 keys and its votes (`solana_squared::blind_seq`).
 pqtr-sched = { git = "https://github.com/emberian/pqtr", rev = "756c413fcb9c4c6eb1c6316c92536dfdeed498f9", optional = true }
@@ -147,6 +152,9 @@ full = [
     "dep:curve25519-dalek",
     "dep:blake3",
     "dep:zeroize",
+    "dep:sha3",
+    "dep:chacha20poly1305",
+    "dep:libm",
     "dep:ed25519-dalek",
     "dep:pqtr-sched",
     "dep:pqtr-core",
