@@ -21,8 +21,11 @@ last block they know certified or locked, and among those what the lottery's rul
   comes (`CertifiedRun.sound`), and the two facts that `Finality.CertRun` assumes of its producers are consequences of
   the rule (`CertifiedRun.certRun`). A run of `Theorem2` is the case in which only the genesis block is certified
   (`CertifiedRun.genesis`).
-* The blocks that locks lead to are on one chain (`LockedTo.head_suffix`), so a producer that goes on to a later lock
-  keeps every block locked before (`keeps_every_lock`).
+* The block the producers keep moves on with the locks. The blocks that locks lead to are on one chain
+  (`LockedTo.head_suffix`), so a producer that goes on to a later lock keeps every block locked before
+  (`keeps_every_lock`), and from the slot by which the producers on the rules hold a lock, every block they make has
+  every block locked up to it (`no_locked_block_is_left`). Before that slot a producer that was not yet shown the lock
+  may build beside it.
 
 **Stakers** vote, after the last lock, for a block at any height above it; a lock there locks every block up to it,
 and the statements stay one a block, in order (`spanOn`, `Next`, `LockedAhead`).
@@ -47,7 +50,8 @@ and the statements stay one a block, in order (`spanOn`, `Next`, `LockedAhead`).
   nothing the lottery had settled is left. `next_statements_are_held` is that for the statements signed after the
   lock, and `CertifiedRun.next_is_of_what_grew` for a run whose producers keep the last locked block.
 * `a_returning_quorum_locks`: the block of such a pivot is on the chain of every staker on the rules, so the rules let
-  all of them prevote it, and stakers with more than two thirds of the stake that are back lock it in one round.
+  all of them prevote it, and after any votes in which no quorum prevoted anything, stakers with more than two thirds
+  of the stake that are back lock it in one round.
 
 Not covered: a clock for the votes (that they are cast, arrive and end when messages are delayed; "held when it voted"
 is a slot from `since` on, not the round's); `Theorem2.Rule` for `betterChain` on the chains above a certificate
@@ -616,12 +620,14 @@ def CertifiedRun.after (R : CertifiedRun slot W delay upto better) :
       rw [List.nil_append, tip] at this
       exact List.append_cancel_right this
 
-/-- **A producer that goes on to a later lock keeps every earlier one.** The chain it holds with the block of a
-statement that locks lead to has every block of every statement whose blocks are locked up to there. -/
-theorem keeps_every_lock {ι : Type} {N : Net ι β} {V : Statement β → Votes ι (List β)} {p : Statement β}
-    (lp : LockedTo N V [] p) (better : Nat → List β → List β → Bool) (evs : List (Nat × List β)) :
-    ∀ x ∈ p, x <:+ tipHaving better (p.headD []) evs := by
-  have o : OneABlock p := lp.oneABlock fun _ _ s => absurd (List.eq_nil_of_suffix_nil s) (List.cons_ne_nil _ _)
+/-- **A producer that goes on to a later lock keeps every earlier one.** The chain it holds at a block that has the
+last block of a statement whose blocks are locked has every block of that statement. -/
+theorem keeps_every_lock {ι : Type} {N : Net ι β} {V : Statement β → Votes ι (List β)} {s : Statement β}
+    (ls : LockedAhead N V s) (better : Nat → List β → List β → Bool) (evs : List (Nat × List β)) {c : List β}
+    (hc : s.headD [] <:+ c) : ∀ x ∈ s, x <:+ tipHaving better c evs := by
+  obtain ⟨p, lp, sp⟩ := ls
+  have o : OneABlock s := fun b g su =>
+    lp.oneABlock (fun _ _ s => absurd (List.eq_nil_of_suffix_nil s) (List.cons_ne_nil _ _)) b g (su.trans sp)
   have lin : ∀ (q : Statement β), OneABlock q → Linear q := by
     intro q
     induction q with
@@ -634,9 +640,27 @@ theorem keeps_every_lock {ι : Type} {N : Net ι β} {V : Statement β → Votes
         obtain ⟨x, rfl⟩ := oq b (c :: q) (List.suffix_refl _)
         exact ⟨List.suffix_cons _ _, ih fun b' g s => oq b' g (s.trans (List.suffix_cons _ _))⟩
   intro x hx
-  cases p with
+  cases s with
   | nil => simp at hx
-  | cons b p => exact ((lin _ o).head_has x hx).trans (tipHaving_has better b evs)
+  | cons b s => exact (((lin _ o).head_has x hx).trans hc).trans (tipHaving_has better c evs)
+
+/-- **No locked block is left by a producer that holds its lock.** Take a statement whose blocks are locked, and a slot
+`f` from which every producer on the rules holds it: each builds on `tipHaving` at a block that has the statement's
+last, that block itself or one locked later. Then every block they make from `f` on has every block of the statement.
+Before `f` a producer that was not yet shown the lock may build beside it; nothing can prevent that. With
+`certified_is_locked` this is every certified block. -/
+theorem no_locked_block_is_left {ι : Type} {N : Net ι β} {V : Statement β → Votes ι (List β)} {s : Statement β}
+    (ls : LockedAhead N V s) {slot : β → Nat} {better : Nat → List β → List β → Bool} {ruled : List β → Bool}
+    (ruled_nil : ruled [] = false) {f : Nat}
+    (built : ∀ {b : β} {l : List β}, ruled (b :: l) = true → f ≤ slot b →
+      ∃ c evs, s.headD [] <:+ c ∧ tipHaving better c evs = l)
+    {l : List β} (r : ruled l = true) (fl : f ≤ label slot l) : ∀ x ∈ s, x <:+ l := by
+  cases l with
+  | nil => rw [ruled_nil] at r; exact absurd r (by decide)
+  | cons b l =>
+    obtain ⟨c, evs, hc, e⟩ := built r fl
+    intro x hx
+    exact (e ▸ keeps_every_lock ls better evs hc x hx).trans (List.suffix_cons _ _)
 
 /-- **A run of `Theorem2` is the case in which only the genesis block is certified.** -/
 def CertifiedRun.genesis (R : Run slot W delay upto better) : CertifiedRun slot W delay upto better where
@@ -757,7 +781,8 @@ theorem locked_is_held (hV : Follows Tb off V) (ho : Tb.Third off) (hp : Prevote
 /-- **The quorum that returns certifies the chain that grew.** Let the votes be cast from slot `since` on, and take any
 pivot that was `delay` slots old by then. Against every chain that a party on the rules holds from then on, the locked
 block has the pivot's block, which that chain has too, or is itself within it: the lock leaves no block that the
-lottery had settled, and what it locks beyond is on a chain that a staker on the rules held. -/
+lottery had settled, and what it locks beyond is on a chain that a staker on the rules held. The locked block may
+be the pivot's or one before it: that the votes are for the newest such block is not said. -/
 theorem lock_keeps_what_settled (hV : Follows Tb off V) (ho : Tb.Third off) (hh : HoldsViable T off holds since)
     (hp : PrevotesHeld holds Tb off V since upto) {r : Nat} {v : List β} (l : Locked Tb V r v) {s : Nat}
     (p : Pivot W delay s) (hs : s + delay ≤ since) {n₂ : Nat} {t₂ : List β} (v₂ : T.Viable n₂ t₂) (h₂ : s + delay ≤ n₂)
@@ -771,34 +796,76 @@ theorem lock_keeps_what_settled (hV : Follows Tb off V) (ho : Tb.Third off) (hh 
   have b := T.viable_through_pivot p su hP eP v₂ h₂ u₂
   exact ⟨P, hP, eP, b, List.suffix_or_suffix_of_suffix a vs⟩
 
-/-- **The rules let a quorum that is back lock what grew, in one round.** The block of a pivot `delay` slots old is on
-the chain of every staker on the rules, so each of them may prevote it; when those awake have more than two thirds of
-the stake, there are votes on the rules that lock it. (That they are cast and arrive is not said: there is no clock
-for the votes here.) -/
-theorem a_returning_quorum_locks [DecidableEq β] {awake : ι → Bool} {s : Nat} (p : Pivot W delay s)
-    (hs : s + delay ≤ since) (hu : since ≤ upto) (q : Tb.Quorum (fun i => awake i && !off i))
-    (hh : HoldsViable T off holds since) :
-    ∃ (P : List β) (V : Votes ι (List β)), T.ruled P = true ∧ label slot P = s ∧ Follows Tb off V ∧
-      PrevotesHeld holds Tb off V since upto ∧ Locked Tb V 0 P := by
+/-- **The rules let a quorum that is back lock what grew, in one round.** Take any votes so far in which no quorum
+prevoted anything (the quorum was away), and a round `r` nobody has voted in. The block of a pivot `delay` slots old is
+on the chain of every staker on the rules, so each of them may prevote it; when those awake have more than two thirds
+of the stake, the votes so far and theirs in round `r` are votes on the rules that lock it. (That they are cast and
+arrive is not said: there is no clock for the votes here.) -/
+theorem a_returning_quorum_locks [DecidableEq β] {awake : ι → Bool} {s since₀ : Nat} (p : Pivot W delay s)
+    (hs : s + delay ≤ since) (hu : since ≤ upto) (le : since₀ ≤ since) (q : Tb.Quorum (fun i => awake i && !off i))
+    (hh : HoldsViable T off holds since) {V₀ : Votes ι (List β)} {r : Nat} (hV₀ : Follows Tb off V₀)
+    (hp₀ : PrevotesHeld holds Tb off V₀ since₀ upto)
+    (fresh : ∀ r' i v, r ≤ r' → V₀.prevote r' i v = false ∧ V₀.precommit r' i v = false)
+    (away : ∀ r' v, ¬ Polka Tb V₀ r' v) :
+    ∃ (P : List β) (V : Votes ι (List β)), T.ruled P = true ∧ label slot P = s ∧
+      (∀ r' i v, r' < r → V.prevote r' i v = V₀.prevote r' i v ∧ V.precommit r' i v = V₀.precommit r' i v) ∧
+      Follows Tb off V ∧ PrevotesHeld holds Tb off V since₀ upto ∧ Locked Tb V r P := by
   have hd := T.delay_pos
   have su : s < upto := by omega
   obtain ⟨P, hP, eP⟩ := T.pivot_block p su
-  let vote : Nat → ι → List β → Bool := fun r i v => decide (r = 0) && decide (v = P) && (awake i && !off i)
-  have all : Tb.Quorum (fun i => vote 0 i P) := by
-    have e : (fun i => vote 0 i P) = fun i => awake i && !off i := funext fun i => by simp [vote]
-    rw [e]; exact q
-  refine ⟨P, ⟨vote, vote⟩, hP, eP, ⟨fun i r v w _ h₁ h₂ => ?_, fun i r v _ h => ?_, fun i r r' v w _ lt h₁ h₂ _ => ?_⟩,
-    fun i r v oi pv => ?_, all⟩
-  · simp only [vote, Bool.and_eq_true, decide_eq_true_eq] at h₁ h₂
-    rw [h₁.1.2, h₂.1.2]
-  · simp only [vote, Bool.and_eq_true, decide_eq_true_eq] at h
-    obtain ⟨⟨rfl, rfl⟩, _⟩ := h
-    exact all
-  · simp only [vote, Bool.and_eq_true, decide_eq_true_eq] at h₁ h₂
+  let vote : Nat → ι → List β → Bool := fun r' i v => decide (r' = r) && decide (v = P) && (awake i && !off i)
+  have vote_iff : ∀ r' i v, vote r' i v = true ↔ (r' = r ∧ v = P) ∧ awake i = true ∧ off i = false := fun r' i v => by
+    simp only [vote, Bool.and_eq_true, decide_eq_true_eq, Bool.not_eq_true']
+  have old_before : ∀ {r' i v}, V₀.prevote r' i v = true → r' < r := fun {r' i v} h =>
+    Nat.lt_of_not_le fun c => by rw [(fresh r' i v c).1] at h; exact absurd h (by decide)
+  have oldc_before : ∀ {r' i v}, V₀.precommit r' i v = true → r' < r := fun {r' i v} h =>
+    Nat.lt_of_not_le fun c => by rw [(fresh r' i v c).2] at h; exact absurd h (by decide)
+  have all : Tb.Quorum (fun i => V₀.prevote r i P || vote r i P) := by
+    have m : Tb.signed (fun i => awake i && !off i) ≤ Tb.signed (fun i => V₀.prevote r i P || vote r i P) :=
+      weight_mono _ fun i _ h => by
+        simp only [Bool.and_eq_true, Bool.not_eq_true'] at h
+        simp only [Bool.or_eq_true]
+        exact .inr ((vote_iff r i P).mpr ⟨⟨rfl, rfl⟩, h.1, h.2⟩)
+    unfold Table.Quorum at q ⊢
     omega
-  · simp only [vote, Bool.and_eq_true, decide_eq_true_eq] at pv
-    obtain ⟨⟨_, rfl⟩, _⟩ := pv
-    exact .inl ⟨since, Nat.le_refl _, hu, T.viable_through_pivot p su hP eP (hh i since oi (Nat.le_refl _) hu) hs hu⟩
+  have allc : Tb.Quorum (fun i => V₀.precommit r i P || vote r i P) := by
+    have m : Tb.signed (fun i => awake i && !off i) ≤ Tb.signed (fun i => V₀.precommit r i P || vote r i P) :=
+      weight_mono _ fun i _ h => by
+        simp only [Bool.and_eq_true, Bool.not_eq_true'] at h
+        simp only [Bool.or_eq_true]
+        exact .inr ((vote_iff r i P).mpr ⟨⟨rfl, rfl⟩, h.1, h.2⟩)
+    unfold Table.Quorum at q ⊢
+    omega
+  refine ⟨P, ⟨fun r' i v => V₀.prevote r' i v || vote r' i v, fun r' i v => V₀.precommit r' i v || vote r' i v⟩, hP, eP,
+    fun r' i v lt => ?_, ⟨fun i r' v w oi h₁ h₂ => ?_, fun i r' v oi h => ?_, fun i r₁ r₂ v w oi lt h₁ h₂ _ => ?_⟩,
+    fun i r' v oi pv => ?_, allc⟩
+  · have z : vote r' i v = false := Bool.eq_false_iff.mpr fun h => by have := (vote_iff r' i v).mp h; omega
+    simp only [z, Bool.or_false, and_self]
+  · simp only [Bool.or_eq_true] at h₁ h₂
+    rcases h₁ with h₁ | h₁ <;> rcases h₂ with h₂ | h₂
+    · exact hV₀.prevote_once i r' v w oi h₁ h₂
+    · have := old_before h₁; have := (vote_iff r' i w).mp h₂; omega
+    · have := old_before h₂; have := (vote_iff r' i v).mp h₁; omega
+    · rw [((vote_iff r' i v).mp h₁).1.2, ((vote_iff r' i w).mp h₂).1.2]
+  · simp only [Bool.or_eq_true] at h
+    rcases h with h | h
+    · exact absurd (hV₀.precommit_polka i r' v oi h) (away r' v)
+    · obtain ⟨⟨rfl, rfl⟩, _⟩ := (vote_iff r' i v).mp h
+      exact all
+  · simp only [Bool.or_eq_true] at h₁ h₂
+    rcases h₁ with h₁ | h₁
+    · exact absurd (hV₀.precommit_polka i r₁ v oi h₁) (away r₁ v)
+    · have e₁ := ((vote_iff r₁ i v).mp h₁).1.1
+      rcases h₂ with h₂ | h₂
+      · have := old_before h₂; omega
+      · have := ((vote_iff r₂ i w).mp h₂).1.1; omega
+  · simp only [Bool.or_eq_true] at pv
+    rcases pv with pv | pv
+    · rcases hp₀ i r' v oi pv with h | ⟨r'', _, pk⟩
+      · exact .inl h
+      · exact absurd pk (away r'' v)
+    · obtain ⟨⟨_, rfl⟩, _⟩ := (vote_iff r' i v).mp pv
+      exact .inl ⟨since, le, hu, T.viable_through_pivot p su hP eP (hh i since oi (Nat.le_refl _) hu) hs hu⟩
 
 /-- The votes for chains, as votes for the blocks above the block `c`. -/
 def _root_.PanZk.Zkvm.Samasika.Finality.Votes.above (V : Votes ι (List β)) (c : List β) : Votes ι (List β) :=
@@ -839,7 +906,7 @@ end Return
 #assert_std_axioms stakers_sign_one_statement lockedAhead_unique lockedAhead_one_block lockedAhead_height
   signsAhead_onward signsAhead_ruled certified_is_locked lock_is_at_a_lock holder_signs_locked signsSpans_ahead
   lock_makes_next tooth_votes_follow_a_lock_not_a_certificate tipHaving_has tipHaving_eq_having
-  tooth_a_longer_chain_without_the_block keeps_every_lock CertifiedRun.has CertifiedRun.after CertifiedRun.genesis
+  tooth_a_longer_chain_without_the_block keeps_every_lock no_locked_block_is_left CertifiedRun.has CertifiedRun.after CertifiedRun.genesis
   CertifiedRun.sound CertifiedRun.certRun polka_is_held locked_is_held lock_keeps_what_settled a_returning_quorum_locks
   next_statements_are_held CertifiedRun.next_is_of_what_grew
 
