@@ -97,6 +97,15 @@ def outDot : List Digits → List Int → Int
 
 def logit (m : Model) (x : Withdrawal) : Int := outDot m.out (units m x) + m.bias
 
+def numbered {α : Type} (f : α → List Int) (l : List α) : List Int := (l.length : Int) :: l.flatMap f
+
+/-- Every number of the model, each list behind its length: what a commitment to the weights hashes. -/
+def Model.numbers (m : Model) : List Int :=
+  numbered (numbered fun s : Fin 4 => [(s.val : Int)]) m.drain ++ numbered (fun t : Nat => [(t : Int)]) m.sizes ++
+    numbered (fun s : Fin 63 => [(s.val : Int)]) m.hashMul ++ numbered (fun b : Fin 64 => [(b.val : Int)]) m.hashBits ++
+    numbered (fun u : List Int × Int => numbered (fun z : Int => [z]) u.1 ++ [u.2]) m.hidden ++
+    numbered (numbered fun d : Bool × Fin 32 => [(d.1.toNat : Int), (d.2.val : Int)]) m.out ++ [m.bias]
+
 /-- `1` clean (" safe"), `2` suspicious (" fraud"). -/
 def verdict (m : Model) (x : Withdrawal) : Nat := if 0 < logit m x then 2 else 1
 
