@@ -1,5 +1,5 @@
 import PanZk.Zkvm.TransparentMults
-import Dsig.Sheetpan.Shift
+import PanZk.Zkvm.TransparentShift
 
 /-! # The word-gate coprocessor's transparent verifier
 
@@ -16,7 +16,7 @@ namespace PanZk.Zkvm.TransparentWords
 open PanZk.Zkvm.TransparentRun PanZk.Zkvm.TransparentVm
 open PanZk.Zkvm.TransparentMults (Parse nat many ceilLog2 eqTable prefixEqDot)
 open Dsig.BinField
-open Dsig.Sheetpan (srcBit opOk)
+open Dsig.Sheetpan (opOk)
 
 set_option autoImplicit false
 
@@ -60,14 +60,6 @@ of `r_j`. -/
 def constBitSum (c : Nat) (eqRJ : List V) : VM F V :=
   lin 0 ((List.range 64).filterMap fun j => if c.testBit j then some (eqRJ.getD j 0, 1) else none)
 
-/-- `word_ops::shift_bilinear`: `Σ_dst eq(r_j, dst) eq(ρ_j, src_op(dst))`. -/
-def shiftBilinear (op : Nat) (eqRJ eqRhoJ : List V) : VM F V := do
-  let ps ← (List.range 64).filterMapM fun dst => do
-    match srcBit op dst with
-    | some src => return some (← mul (eqRJ.getD dst 0) (eqRhoJ.getD src 0))
-    | none => return none
-  sum ps
-
 /-- `word_ops::compute_const_sum` on flat rows placed at `0`: the rows'
 constants at `(r_j, r_i)`, `Σ_i eq(r_i, i) (A_i + γ B_i + γ² C_i)(r_j)`, from the
 `eq` tables of `r_j` and `r_i` (`flat_scale` is one: the rows fill `r_i`). -/
@@ -85,15 +77,19 @@ def constSum (rows : List Row) (eqRJ eqRI : List V) (gamma g2 : V) : VM F V := d
 
 /-- `word_ops::eval_step_weight` on flat rows placed at `0`: per row, side and
 term `eq(r_i, i) · eq(ρ_w, word) · Σ_dst eq(r_j, dst) eq(ρ_j, src_op(dst))`,
-the sides weighted `1, γ, γ²`, from the `eq` tables of `r_j`, `r_i`, `ρ_j` and
-`ρ_w`; one shift form per distinct shift (`ShiftBilinearCache`). -/
-def stepWeight (rows : List Row) (eqRJ eqRI eqRhoJ eqRhoW : List V) (gamma g2 : V) : VM F V := do
+the sides weighted `1, γ, γ²`, from the points `r_j` and `ρ_j` and the `eq` tables of `r_i` and
+`ρ_w`; one shift form per distinct shift (`TransparentShift.shift_spec`), over blocks the shifts share. -/
+def stepWeight (rows : List Row) (rJ rhoJ eqRI eqRhoW : List V) (gamma g2 : V) : VM F V := do
+  let both ← (rJ.zip rhoJ).mapM fun (x, y) => mul x y
+  let mut known : TransparentShift.Known := []
   let mut shifts : List (Nat × V) := []
   for row in rows do
     for side in row.sides do
       for t in side do
         if (shifts.lookup t.op).isNone then
-          shifts := (t.op, ← shiftBilinear t.op eqRJ eqRhoJ) :: shifts
+          let (v, k) ← TransparentShift.shift (rJ.getD · 0) (rhoJ.getD · 0) (both.getD · 0) t.op known
+          known := k
+          shifts := (t.op, v) :: shifts
   let stepSide := fun (side : Nat) => do
     let perRow ← rows.zipIdx.mapM fun (row, i) => do
       let ts := row.sides.getD side []
@@ -239,9 +235,8 @@ def verifyRagged (G : Ragged) : VM F Unit := do
     let target ← lin 0 [(fin.getD 0 0, 1), (← mul (fin.getD 1 0) gamma, 1), (← mul (fin.getD 2 0) g2, 1), (cSum, 1)]
     let (rho, fInner) ← verifyQuadRounds target (bitVarsWord + wv)
     let val ← recv1
-    let eqRhoJ ← eqTable (rho.take bitVarsWord)
     let eqRhoW ← eqTable (rho.drop bitVarsWord)
-    let wRho ← stepWeight R.rows eqRJ eqRI eqRhoJ eqRhoW gamma g2
+    let wRho ← stepWeight R.rows (rOuter.take bitVarsWord) (rho.take bitVarsWord) eqRI eqRhoW gamma g2
     assertZero (← add fInner (← mul val wRho))
     «export» (rho ++ rhoLane ++ (← liftBits G.bitVars R.segVars R.sel) ++ [val])
 
