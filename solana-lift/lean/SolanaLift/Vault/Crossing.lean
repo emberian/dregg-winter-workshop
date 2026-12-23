@@ -237,24 +237,29 @@ def takeExit : Stm :=
     must 278 (le (at_ xAmount) (.lit 0xffffffffffffffff - field vault vClaimed)), must 279 (le (field vault vClaimed + at_ xAmount) (field vault vExited)),
     .st .b8 vault (aData + vClaimed) (field vault vClaimed + at_ xAmount)]
 
-/-- What `land` asks before anything is written but its own words. -/
-def landChecks : Stm := .all [
-  must 280 (.mk .ge (at_ countAt) 8), put xLander (acct 0), put xVault (acct 1), put xBatch (acct 2), put xSponsor (acct 3), put xKey (acct 4), put xShell (acct 5), put xFrom (acct 7),
-  must 281 (.mk .ge ixl (lit claimLen)), signer 282 (at_ xLander), fromApart 289 [vault, at_ xBatch, shell], isShell, inPhase 283 pAway, ofVault,
-  need 284 [eq (w8 ixd cKind) (lit kAccount), eq (w8 ixd cKind) (lit kBack)]]
+/-- Where the accounts of `land` are noted. -/
+def landNotes : List (Nat × Nat) := [(xLander, 0), (xVault, 1), (xBatch, 2), (xSponsor, 3), (xKey, 4), (xShell, 5), (xFrom, 7)]
+def note (l : List (Nat × Nat)) : Stm := .all <| l.map fun (x, i) => put x (acct i)
+
+/-- What `land` asks of what it is given. It writes nothing. -/
+def landTests : Stm := .all [
+  must 280 (.mk .ge (at_ countAt) 8), must 281 (.mk .ge ixl (lit claimLen)), signer 282 (at_ xLander), fromApart 289 [vault, at_ xBatch, shell], isShell, inPhase 283 pAway, ofVault,
+  need 284 [eq (w8 ixd cKind) (lit kAccount), eq (w8 ixd cKind) (lit kBack)],
+  -- A departure given back is this shell's.
+  need 287 [ne (w8 ixd cKind) (lit kBack), eq (w8 ixd cWhat) (w8 shell (sf sMark))]]
 
 /-- Data: a claim, then, unless the exit gives the departure back, the account's owner and its bytes. Accounts: lander (signer), vault, batch record, who paid for it, the account, shell,
 System program, the account that has the bytes, and the record that the accounts of a new owner cross. -/
-def land : Stm := landChecks ++ .all [
+def land : Stm := note landNotes ++ (landTests ++ .all [
   .unless (ne (w8 ixd cKind) (lit kAccount)) <| .all [
     -- The account as it is now, of this shell's number.
     put xAt (ixd + lit claimLen), put xLeft (ixl - lit claimLen), ownerOf 8, brought,
     marked (w8 shell (sf sMark)) (at_ xOwner) (at_ xBytes) (at_ xLen), same 285 32 (lit lanes) ixd 0 cWhat, put xTo (key + lit aKey), put xTold 1],
   .unless (ne (w8 ixd cKind) (lit kBack)) <| .all [
     -- This shell's departure given back, whose bytes it has.
-    must 286 (eq ixl (lit claimLen)), must 287 (eq (w8 ixd cWhat) (w8 shell (sf sMark))), allZero 287 24 ixd (cWhat + 8), put xTo (shell + lit aKey), put xTold 0],
+    must 286 (eq ixl (lit claimLen)), allZero 287 24 ixd (cWhat + 8), put xTo (shell + lit aKey), put xTold 0],
   takeExit, put xEmpty (at_ xLeft), debit 288 vault (at_ xAmount), .call fLanded,
-  .unless (ne (at_ xEmpty) 0) <| close (at_ xBatch) (at_ xSponsor)]
+  .unless (ne (at_ xEmpty) 0) <| close (at_ xBatch) (at_ xSponsor)])
 where fLanded := 7
 
 /-- The shell goes, and what was paid for it back to who paid. -/
@@ -297,22 +302,25 @@ def draw (o : Nat) (amount most : E) : Stm := .all [
   must 310 (le amount (.lit 0xffffffffffffffff - field vault o)), must 311 (le (field vault o + amount) most),
   .st .b8 vault (aData + o) (field vault o + amount), debit 312 vault amount]
 
-/-- What `reclaim` asks before anything is written but its own words. -/
-def reclaimChecks : Stm :=
+def reclaimNotes : List (Nat × Nat) := [(xVault, 0), (xRecord, 1), (xLander, 2), (xKey, 3), (xShell, 4)]
+
+/-- What `reclaim` asks of what it is given. It writes nothing. -/
+def reclaimTests : Stm :=
   let r := at_ xRecord
   .all [
-    must 320 (eq (at_ countAt) 5), must 321 (eq ixl 1), put xVault (acct 0), put xRecord (acct 1), put xLander (acct 2), put xKey (acct 3), put xShell (acct 4),
-    isFrozen vault, isShell, inPhase 322 pAway, ofVault,
+    must 320 (eq (at_ countAt) 5), must 321 (eq ixl 1), isFrozen vault, isShell, inPhase 322 pAway, ofVault,
     owned 323 r, must 324 (.mk .ge (w8 r aLen) (lit depositLen)), must 325 (eq (w8 r aData) (.lit (word "SSQDEPST"))),
-    putName 0 "SSQDEPST", findPda [(lit (nameAt 0), 8), (vault + lit aKey, 32), (r + lit (aData + dIndex), 8)], isPda 326 r,
+    -- The record is of this departure, and no batch took it in.
     must 327 (eq (w8 r (aData + dKind)) (lit kAccount)), must 328 (eq (w8 r (aData + dIndex)) (w8 shell (sf sMark))),
-    -- No batch took it in.
     must 329 (.mk .ge (w8 shell (sf sMark)) (field vault vInbox)), same 330 32 (at_ xLander) r aKey (aData + dPayer),
-    must 331 (le (field vault vTaken) (field vault vDeposited)), put xAmount (w8 r (aData + dAmount))]
+    must 331 (le (field vault vTaken) (field vault vDeposited))]
 
 /-- Accounts: vault, the record of the deposit, who paid for it, the account, shell. As it left. -/
-def reclaim : Stm := reclaimChecks ++ .all [
-  draw vReclaimed (at_ xAmount) (field vault vDeposited - field vault vTaken), put xTold 0, .call fLanded, close (at_ xRecord) (at_ xLander)]
+def reclaim : Stm :=
+  let r := at_ xRecord
+  note reclaimNotes ++ (reclaimTests ++ .all [
+    putName 0 "SSQDEPST", findPda [(lit (nameAt 0), 8), (vault + lit aKey, 32), (r + lit (aData + dIndex), 8)], isPda 326 r, put xAmount (w8 r (aData + dAmount)),
+    draw vReclaimed (at_ xAmount) (field vault vDeposited - field vault vTaken), put xTold 0, .call fLanded, close r (at_ xLander)])
 where fLanded := 7
 
 end SolanaLift.Vault.Crossing

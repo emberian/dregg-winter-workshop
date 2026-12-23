@@ -69,7 +69,7 @@ impl Both {
         let (vault, bump) = Address::find_program_address(&[v::VAULT_SEED, payer.pubkey().as_ref(), &[0; 32]], &PROGRAM);
         let mut both = Both { rust: chain("SOLANA_SQUARED_SBF_SO", "../solana-squared-sbf/target/deploy/solana_squared_sbf.so"), lean: chain("LEAN_VAULT_SO", "artifacts/vault_handlers.so"), payer, vault, quiet: false };
         both.put(both.payer.pubkey(), SYSTEM, 10_000_000_000, vec![]);
-        let mut b = vec![0; v::VAULT_LEN];
+        let mut b = vec![0; v::VAULT_SPACE];
         b[..8].copy_from_slice(v::VAULT_SEED);
         b[v::V_AUTHORITY..v::V_NAMESPACE].copy_from_slice(both.payer.pubkey().as_ref());
         b[v::V_BUMP] = bump;

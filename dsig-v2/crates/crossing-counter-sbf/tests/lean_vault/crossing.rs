@@ -256,12 +256,18 @@ fn a_departure_no_batch_took_in() {
     b.vault_put(v::V_INBOX, &0u64.to_le_bytes());
     // Another departure's record, or an entry of lamports.
     let whole = b.get(&record);
-    for (at, x, check) in [(v::D_KIND, 0, 327), (v::D_INDEX, 1, 326), (0, 0, 325)] {
+    for (at, x, check) in [(v::D_KIND, 0, 327), (v::D_INDEX, 1, 328), (0, 0, 325)] {
         let mut r = whole.data.clone();
         r[at] = x;
         b.put(record, PROGRAM, whole.lamports, r);
         assert_eq!(b.send(&[], a.clone(), vec![RECLAIM], &[]), Err(Some(check)));
     }
+    // Its bytes at an address where the program makes no record of it.
+    let copy = Address::new_from_array([98; 32]);
+    b.put(copy, PROGRAM, whole.lamports, whole.data.clone());
+    let mut from_copy = a.clone();
+    from_copy[1] = rw(copy);
+    assert_eq!(b.send(&[], from_copy, vec![RECLAIM], &[]), Err(Some(326)));
     b.put(record, PROGRAM, whole.lamports, whole.data);
     let mut to_alice = a.clone();
     to_alice[2] = rw(alice().pubkey());

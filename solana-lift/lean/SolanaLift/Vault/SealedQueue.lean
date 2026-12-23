@@ -151,11 +151,18 @@ def asCall : Stm := .all [
   .st .b8 (at_ rRecord) (aData + dKind) (lit kCall),
   compress fPermute (at_ rRecord) (at_ rRecord) (lit rSalt) (aData + dData) (aData + dBack) 0]
 
+/-- Which outcome an entry may have: a clear one passes, and a hidden one is opened in time or refused on the holders' word, or has expired after it. It writes nothing. -/
+def turnTests : Stm :=
+  let kind : E := w8 (at_ rRecord) (aData + dKind)
+  .all [
+    need 144 [ne (at_ rTag) (lit tClear), ne kind (lit kSealed)], need 145 [eq (at_ rTag) (lit tClear), eq kind (lit kSealed)],
+    need 146 [ne (at_ rTag) (lit tOpened), eq (at_ rLate) 0], need 147 [ne (at_ rTag) (lit tOpened), ne (at_ rSaid) 0],
+    need 152 [ne (at_ rTag) (lit tNone), ne (at_ rSaid) 0], need 154 [ne (at_ rTag) (lit tExpired), eq (at_ rLate) 1]]
+
 /-- One entry, the next one that waits, becomes what the next outcome says. -/
 def turn : Stm :=
   let r := at_ rRecord
   let v := at_ wVault
-  let hidden (n : Nat) : Stm := must n (eq (w8 r (aData + dKind)) (lit kSealed))
   let left : E := at_ rEnd - at_ rOut
   .all [
     put rRecord (w8 (lit table + .bin .lsh (at_ rI) 3)),
@@ -165,17 +172,16 @@ def turn : Stm :=
     put rLate 0, put rSalt (w8 r (aData + dSlot)),
     -- A slot past the largest is never reached.
     .unless (lt (.lit 0xffffffffffffffff - at_ rSalt) (field v vKeys)) <| .unless (le slotNow (at_ rSalt + field v vKeys)) <| put rLate 1,
-    .unless (ne (at_ rTag) (lit tClear)) <| must 144 (ne (w8 r (aData + dKind)) (lit kSealed)),
+    turnTests,
     .unless (ne (at_ rTag) (lit tOpened)) <| .all [
-      hidden 145, must 146 (eq (at_ rLate) 0), must 147 (ne (at_ rSaid) 0),
       must 148 (le 34 left), put rKey (at_ rOut), put rMsgLen (w2 (at_ rOut) 32), put rMsg (at_ rOut + 34), put rOut (at_ rOut + 34),
       must 148 (le (at_ rMsgLen) left), put rOut (at_ rOut + at_ rMsgLen), must 149 (le (at_ rMsgLen) (lit maxMessage)),
       putName 0 "SSQSEAL1",
       hash (lit rDigest) [(lit (nameAt 0), 8), (v + lit aKey, 32), (r + lit (aData + depositLen), 32), (at_ rKey, 32), (at_ rMsg, at_ rMsgLen)],
       same 150 32 (lit rDigest) r 0 (aData + dData),
       openedSalt, asCall],
-    .unless (ne (at_ rTag) (lit tNone)) <| .all [hidden 151, must 152 (ne (at_ rSaid) 0), zero 32 (lit rSalt), asCall],
-    .unless (ne (at_ rTag) (lit tExpired)) <| .all [hidden 153, must 154 (eq (at_ rLate) 1), zero 32 (lit rSalt), asCall],
+    .unless (ne (at_ rTag) (lit tNone)) <| .all [zero 32 (lit rSalt), asCall],
+    .unless (ne (at_ rTag) (lit tExpired)) <| .all [zero 32 (lit rSalt), asCall],
     -- Its link: the chain is of what the entries became.
     link (lit rChain) (lit rChain) (lit rAt) (r + lit (aData + dAmount)) (r + lit (aData + dTo)) (r + lit (aData + dKind)) (r + lit (aData + dData)),
     copy 32 r (lit rChain) (aData + dChain) 0,

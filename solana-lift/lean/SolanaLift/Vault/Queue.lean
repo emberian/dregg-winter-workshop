@@ -42,7 +42,8 @@ def vHolders := vKeys + 8
 def vHoldersN := vHolders + 32
 def vHoldersT := vHoldersN + 1
 def vEntries := vHoldersT + 1
-def vaultLen := vEntries + 1
+/-- The account's size: the fields, and the digests of the last 256 settled batches, which none of these handlers reads. -/
+def vaultLen := vEntries + 1 + 32 * 256
 
 def dIndex := 8
 def dAmount := 16

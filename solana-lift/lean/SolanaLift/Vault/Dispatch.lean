@@ -1,0 +1,192 @@
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+import SolanaLift.Vault.CrossingSound
+import SolanaLift.Vault.OrderSound
+import SolanaLift.Vault.Emitted
+
+/-!
+# From the deployed file to a handler
+
+`vault_runs`: when the program in the file ends with success, the instruction's first byte names one of its handlers, and that handler went through, from the memory that the walk of the
+accounts left. With `fill_accepts`, `land_accepts` and the others, what is proved of a handler is so of the file.
+-/
+
+namespace SolanaLift.Vault
+open Trjitt Trjitt.Sbpf SolanaLift.Asm Kit
+
+set_option autoImplicit false
+
+section
+variable {S : Runtime}
+
+/-- It stores and compares, and no more. -/
+def Stm.plain : Stm → Bool
+  | .sys .. | .call _ | .raw _ => false
+  | .seq a b => a.plain && b.plain
+  | .unless _ s | .loop s _ => s.plain
+  | _ => true
+
+/-- Stores leave the memory laid out as it was. -/
+theorem plain_flat {fs : List Stm} : ∀ (n d : Nat) (s : Stm), s.plain = true → ∀ {g g' : GuestMem}, Flat g → s.eval S fs n d g = .ok g' → Flat g'
+  | 0, _, _, _, _, _, _, h => by cases h
+  | n + 1, d, s, p, g, g', F, h => by
+    have again := plain_flat (fs := fs) n d
+    change s.evalWith S fs (Stm.eval S fs n) d g = .ok g' at h
+    induction s generalizing g g' with
+    | skip => cases h; exact F
+    | refuse => cases h
+    | sys | call | raw => cases p
+    | st w a o v =>
+      have h := Res.of_ok h
+      simp only [Option.bind_eq_some_iff] at h
+      obtain ⟨_, _, _, _, h⟩ := h
+      exact (store_keeps F h).flat
+    | seq a b iha ihb =>
+      simp only [Stm.plain, Bool.and_eq_true] at p
+      obtain ⟨m, h1, h2⟩ := Res.bind_ok h
+      exact ihb p.2 _ _ (iha p.1 _ _ F h1) h2
+    | «unless» t s ih =>
+      simp only [Stm.evalWith] at h
+      split at h
+      · cases h
+      · cases h; exact F
+      · exact ih p _ _ F h
+    | loop s t ih =>
+      obtain ⟨m, h1, h2⟩ := Res.bind_ok h
+      have k := ih p _ _ F h1
+      split at h2
+      · cases h2
+      · exact again (.loop s t) p k h2
+      · cases h2; exact k
+
+/-- The entries of the table, tried one after another: the one of the tag is called, and before it nothing is written. -/
+theorem dispatch {fs : List Stm} {n d : Nat} (hd : d < 63) {tag : UInt64} : ∀ (l : List (Nat × Stm)) (k : Nat), (∀ (j : Nat) (x : Nat × Stm), l[j]? = some x → fs[fHandlers + (k + j)]? = some x.2 ∧ x.1 < 256) →
+    (l.map (·.1)).Nodup → ∀ (rest : Stm) {g g' : GuestMem}, (at_ tagAt).val g = some tag →
+    (Stm.all ((l.zipIdx k).map (fun ((op, _), i) => Stm.unless (Kit.ne (at_ tagAt) (lit op)) (.call (fHandlers + i))) ++ [rest])).eval S fs (n + 1) d g = .ok g' →
+    (∀ x ∈ l, tag ≠ .ofNat x.1) ∨ ∃ x ∈ l, tag = .ofNat x.1 ∧ ∃ m, x.2.eval S fs n (d + 1) g = .ok m
+  | [], _, _, _, _, _, _, _, _ => .inl fun _ h => by cases h
+  | (op, s) :: l, k, at_', nd, rest, g, g', ht, h => by
+    have cut : ∃ m, (Stm.unless (Kit.ne (at_ tagAt) (lit op)) (.call (fHandlers + k))).eval S fs (n + 1) d g = .ok m ∧
+        (Stm.all ((l.zipIdx (k + 1)).map (fun ((op, _), i) => Stm.unless (Kit.ne (at_ tagAt) (lit op)) (.call (fHandlers + i))) ++ [rest])).eval S fs (n + 1) d m = .ok g' := by
+      cases l with
+      | nil => exact Res.bind_ok h
+      | cons x l => exact Res.bind_ok h
+    obtain ⟨m, h1, h2⟩ := cut
+    have tv : (Kit.ne (at_ tagAt) (lit op)).val g = some (tag != .ofNat op) := by
+      show ((at_ tagAt).val g).bind (fun a => some (evalJcc64 .ne a (.ofNat op))) = _
+      rw [ht]; rfl
+    change (match (Kit.ne (at_ tagAt) (lit op)).val g with
+      | none => Res.no | some true => .ok g | some false => (Stm.call (fHandlers + k)).evalWith S fs (Stm.eval S fs n) d g) = .ok m at h1
+    rw [tv] at h1
+    simp only [List.map_cons, List.nodup_cons] at nd
+    by_cases c : tag = .ofNat op
+    · have : (tag != .ofNat op) = false := by simp [c]
+      rw [this] at h1
+      refine .inr ⟨_, List.mem_cons_self, c, ?_⟩
+      simp only [Stm.evalWith, hd, ite_true] at h1
+      rw [show fs[fHandlers + k]? = some s from (at_' 0 _ rfl).1] at h1
+      exact ⟨m, h1⟩
+    · have : (tag != .ofNat op) = true := by simpa using c
+      rw [this] at h1; cases h1
+      rcases dispatch hd l (k + 1) (fun j x hx => by
+        have := at_' (j + 1) x (by simpa using hx)
+        rwa [show k + (j + 1) = k + 1 + j by omega] at this) nd.2 rest ht h2 with a | ⟨x, hx, e, r⟩
+      · exact .inl fun x hx => (List.mem_cons.1 hx).elim (fun e => e ▸ c) (a x)
+      · exact .inr ⟨x, List.mem_cons_of_mem _ hx, e, r⟩
+
+/-- What `main` means: its handlers, by the instruction's first byte. `m0` is the memory after the walk of the accounts. -/
+theorem main_runs {n : Nat} {g g' : GuestMem} (F : Flat g) (h : main.eval S statements (n + 1) 0 g = .ok g') :
+    ∃ m0 m1 tag, Flat m1 ∧ accounts.eval S statements (n + 1) 0 g = .ok m0 ∧ (w1 ixd).val m0 = some tag ∧ Keeps [(tagAt, 8)] m0 m1 ∧ (at_ tagAt).val m1 = some tag ∧
+      ∃ x ∈ handlers, tag = .ofNat x.1 ∧ ∃ m, x.2.eval S statements n 1 m1 = .ok m := by
+  obtain ⟨m0, h1, h2⟩ := Res.bind_ok (show (accounts.eval S statements (n + 1) 0 g).bind (fun g => (Stm.all _).eval S statements (n + 1) 0 g) = .ok g' from h)
+  obtain ⟨m0', h3, h4⟩ := Res.bind_ok (show ((must 7 (Kit.ne ixl 0)).eval S statements (n + 1) 0 m0).bind (fun g => (Stm.all _).eval S statements (n + 1) 0 g) = .ok g' from h2)
+  have e0 : m0' = m0 := by
+    have k := must_held h3
+    change (match (Kit.ne ixl 0).val m0 with | none => Res.no | some true => .ok m0 | some false => .no) = _ at h3
+    rw [k] at h3; cases h3; rfl
+  subst e0
+  obtain ⟨m1, h5, h6⟩ := Res.bind_ok (show ((put tagAt (w1 ixd)).eval S statements (n + 1) 0 m0').bind (fun g => (Stm.all _).eval S statements (n + 1) 0 g) = .ok g' from h4)
+  have t0 : tagAt = 12884903064 := rfl
+  have tn : (UInt64.ofNat tagAt).toNat = tagAt := lit_toNat (by omega)
+  obtain ⟨tag, e1, e2, k⟩ := put_ok (plain_flat _ _ accounts (by decide +kernel) F h1) h5
+  rw [show off (.ofNat 0) = 0 from by decide, UInt64.add_zero] at e2 k
+  rw [tn] at k
+  have ht : (at_ tagAt).val m1 = some tag := by
+    show m1.load .b8 (.ofNat tagAt + off (.ofNat 0)) = _
+    rw [show off (.ofNat 0) = 0 from by decide, UInt64.add_zero]; exact e2
+  refine ⟨m0', m1, tag, k.flat, h1, e1, k, ht, ?_⟩
+  have places : ∀ (j : Nat) (x : Nat × Stm), handlers[j]? = some x → statements[fHandlers + (0 + j)]? = some x.2 ∧ x.1 < 256 := by
+    intro j x hx
+    have hj : j < 10 := (List.getElem?_eq_some_iff.1 hx).1
+    rcases (by omega : j = 0 ∨ j = 1 ∨ j = 2 ∨ j = 3 ∨ j = 4 ∨ j = 5 ∨ j = 6 ∨ j = 7 ∨ j = 8 ∨ j = 9) with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+      (cases hx; exact ⟨rfl, by decide⟩)
+  rcases dispatch (by decide) handlers 0 places (by decide) _ ht h6 with a | a
+  · -- None is its: the last check says no.
+    exfalso
+    have last : ∀ (l : List Stm) (r : Stm) {u u' : GuestMem}, (Stm.all (l ++ [r])).eval S statements (n + 1) 0 u = .ok u' → (∀ s ∈ l, ∀ v v', (at_ tagAt).val v = some tag → s.eval S statements (n + 1) 0 v = .ok v' → v' = v) →
+        (at_ tagAt).val u = some tag → r.eval S statements (n + 1) 0 u = .ok u' := by
+      intro l r
+      induction l with
+      | nil => intro u u' h _ _; exact h
+      | cons s l ih =>
+        intro u u' h q t
+        have : ∃ m, s.eval S statements (n + 1) 0 u = .ok m ∧ (Stm.all (l ++ [r])).eval S statements (n + 1) 0 m = .ok u' := by
+          cases l with
+          | nil => exact Res.bind_ok h
+          | cons x l => exact Res.bind_ok h
+        obtain ⟨m, a1, a2⟩ := this
+        have := q s List.mem_cons_self u m t a1
+        subst this
+        exact ih a2 (fun s hs => q s (List.mem_cons_of_mem _ hs)) t
+    have l := last _ _ h6 (fun s hs v v' t e => by
+      obtain ⟨⟨⟨op, b⟩, i⟩, hi, rfl⟩ := List.mem_map.1 hs
+      have hm := List.fst_mem_of_mem_zipIdx hi
+      have ne : (tag != .ofNat op) = true := by simpa using a _ hm
+      have tv : (Kit.ne (at_ tagAt) (lit op)).val v = some (tag != .ofNat op) := by
+        show ((at_ tagAt).val v).bind (fun a => some (evalJcc64 .ne a (.ofNat op))) = _
+        rw [t]; rfl
+      change (match (Kit.ne (at_ tagAt) (lit op)).val v with
+        | none => Res.no | some true => .ok v | some false => _) = .ok v' at e
+      rw [tv, ne] at e; cases e; rfl) ht
+    obtain ⟨t, hm, e⟩ := need_held l
+    obtain ⟨⟨op, b⟩, ho, rfl⟩ := List.mem_map.1 hm
+    obtain ⟨x, p1, p2⟩ := eq_held e
+    rw [ht] at p1; cases p1; cases p2
+    exact a _ ho rfl
+  · exact a
+
+/-- **A success of the deployed program is a handler's.** `m0` is the memory after the walk of the accounts; the handler starts from it, with the first byte of the data written down. -/
+theorem vault_runs {out : Assembled} (b : build = .ok out) {h : SyscallHandler} (hS : Answers h S) {vm v : VmState} (V : Entry vm) (F : Flat vm.mem) {k : Nat}
+    (e : runFuel out.prog h k vm = .halt .ok v) : ∃ n m0 m1 tag, Flat m1 ∧ accounts.eval S statements (n + 1) 0 vm.mem = .ok m0 ∧ (w1 ixd).val m0 = some tag ∧ Keeps [(tagAt, 8)] m0 m1 ∧ (at_ tagAt).val m1 = some tag ∧
+      ∃ x ∈ handlers, tag = .ofNat x.1 ∧ ∃ m, x.2.eval S statements n 1 m1 = .ok m := by
+  have r := vault_accepted b hS V e
+  cases k with
+  | zero => cases r
+  | succ n => exact ⟨n, main_runs F r⟩
+
+/-- **The deployed program fills only orders of its own vault, by the deposit they name.** `D`, `V` and `I` are where the walk of the accounts found the instruction's data, the second account
+and the program's address. -/
+theorem vault_fills {K : List UInt8 → Nat → UInt64} (T : Tidy S) (H : Hashes S K) {out : Assembled} (b : build = .ok out) {h : SyscallHandler} (hS : Answers h S) {vm v : VmState}
+    (V : Entry vm) (F : Flat vm.mem) {k : Nat} (e : runFuel out.prog h k vm = .halt .ok v) : ∃ m1, Flat m1 ∧ ((at_ tagAt).val m1 = some (.ofNat OrderFill.opFill) →
+      ∀ D Va I, OrderFill.Points m1 dataAt D → OrderFill.Points m1 (table + 8) Va → OrderFill.Points m1 idAt I → OrderFill.Filled S K m1 D Va I) := by
+  have r := vault_accepted b hS V e
+  cases k with
+  | zero => cases r
+  | succ n =>
+    obtain ⟨m0, m1, tag, F1, -, -, -, ht, x, hx, e1, m, h3⟩ := main_runs F r
+    refine ⟨m1, F1, fun t D Va I PD PV PI => ?_⟩
+    rw [ht] at t
+    have t : UInt64.ofNat x.1 = .ofNat OrderFill.opFill := e1.symm.trans (Option.some.inj t)
+    have : x = (OrderFill.opFill, OrderFill.fill) := by
+      simp only [handlers, List.mem_cons, List.not_mem_nil, or_false] at hx
+      rcases hx with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+      · rfl
+      all_goals exact absurd t (by decide)
+    subst this
+    cases n with
+    | zero => cases h3
+    | succ n => exact OrderFill.fill_accepts T H F1 PD PV PI h3
+
+#assert_std_axioms main_runs vault_runs vault_fills
+
+end
+end SolanaLift.Vault
