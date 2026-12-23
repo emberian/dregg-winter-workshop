@@ -51,7 +51,8 @@ export class Node {
   }
   network(): Promise<Record<string, unknown>> { return this.#ask("/network"); }
   state(): Promise<NodeState> { return this.#ask("/state"); }
-  account(address: string): Promise<NodeAccount> { return this.#ask("/light/account/" + address); }
+  /** `null`, or an error, when it has none there. */
+  account(address: string): Promise<NodeAccount | null> { return this.#ask("/light/account/" + address); }
   batch(seq: bigint): Promise<NodeBatch> { return this.#ask("/light/batch/" + seq); }
   quote(sell: boolean, amount: bigint): Promise<{ pays: string }> { return this.#ask("/quote", JSON.stringify(encode({ sell, amount })), LOOK); }
   /** `/faucet`, `/swap` and `/exit`, answered when the batch is certified. */

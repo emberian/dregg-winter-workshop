@@ -435,7 +435,7 @@ fn an_account_is_taken_under_a_certified_header() {
 /// What a batch pays is the header's, and a claim is read by the wallet as any page's transaction is.
 #[test]
 fn own_l1_transactions_are_read_like_anybodys() {
-    use dsig_solana_wire::bridge_vault::{B_CLAIMED, B_PAYER, BATCH_LEN, VAULT_LEN, exit_leaf, exit_node};
+    use dsig_solana_wire::bridge_vault::{B_CLAIMED, B_PAYER, BATCH_LEN, VAULT_SPACE, exit_leaf, exit_node};
     use dsig_solana_wire::ledger_run::Crossing;
     let me = me();
     let to = [0x42; 32];
@@ -464,7 +464,7 @@ fn own_l1_transactions_are_read_like_anybodys() {
     record[B_CLAIMED] = 2;
     assert!(claim(&record).unwrap_err().contains("claimed already"));
 
-    let mut vault = vec![0u8; VAULT_LEN];
+    let mut vault = vec![0u8; VAULT_SPACE];
     vault[..8].copy_from_slice(b"SSQVAULT");
     let deposit = json!({ "deposit": { "pins": pins(), "deposit": { "to": me["publicKey"], "lamports": "2000000000", "blockhash": hex(&[9; 32]) } } });
     let r = review(&json!({ "transaction": { "transaction": ask_(deposit.clone(), &vault).unwrap() } }));

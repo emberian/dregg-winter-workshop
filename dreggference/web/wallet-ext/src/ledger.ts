@@ -77,6 +77,7 @@ export class Ledger {
     const { n, node } = await this.#pinned();
     let a;
     try { a = await node.account(address); } catch (e) { if (/no account there|no certified batch/.test(said(e))) return null; throw e; }
+    if (a === null) return null;
     const opening = a.escape.self ?? a.escape.signer ?? a.escape.one_time ?? a.escape.owner;
     if (!opening) throw new Error("The node does not open the account.");
     const shown = this.wallet.core.call<Shown>({ verifyAccount: { anchor: n.anchor, account: { address, opening,

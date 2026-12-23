@@ -101,6 +101,7 @@ try {
   async function answering(run, ...steps) {
     let next = context.waitForEvent("page");
     next.catch(() => {});
+    await toolbar.bringToFront();
     const result = run();
     // A step that fails is the failure to report, not what it leaves waiting.
     let over = false, early;
@@ -117,7 +118,7 @@ try {
   }
   const press = name => async w => { said.push(await w.locator("main").innerText()); await w.getByRole("button", { name, exact: true }).click(); };
   step("browser");
-  // A page of the wallet is in sight from the start: with none, a busy machine may never run the extension's worker.
+  // A page of the wallet is in sight whenever a site asks: with none, a busy machine leaves the extension's worker waiting for a minute.
   const toolbar = await context.newPage();
   await toolbar.goto(base + "popup.html");
   const page = await context.newPage();

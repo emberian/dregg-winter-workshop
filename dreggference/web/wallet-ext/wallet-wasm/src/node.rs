@@ -9,7 +9,7 @@
 //! signs it by [`crate::intent::review`], which knows nothing of where it came from.
 
 use dsig_solana_wire::bridge_vault::{
-    B_CLAIMED, B_PAYER, BATCH_LEN, BATCH_SEED, CLAIM, DEPOSIT, DEPOSIT_SEED, EXIT_DEPTH, HEADER_BYTES, Header, MAX_EXITS, V_DEPOSITS, V_SEQ, VAULT_LEN, VAULT_SEED,
+    B_CLAIMED, B_PAYER, BATCH_LEN, BATCH_SEED, CLAIM, DEPOSIT, DEPOSIT_SEED, EXIT_DEPTH, HEADER_BYTES, Header, MAX_EXITS, V_DEPOSITS, V_SEQ, VAULT_SEED, VAULT_SPACE,
     exit_leaf, exit_node, paid_to,
 };
 use dsig_solana_wire::claim_run::{Reader, dg};
@@ -186,7 +186,7 @@ record! {
 }
 
 pub fn vault(data: &[u8]) -> Result<Vault, String> {
-    if data.len() != VAULT_LEN || !data.starts_with(VAULT_SEED) {
+    if data.len() != VAULT_SPACE || !data.starts_with(VAULT_SEED) {
         return Err("Not a vault of this version.".into());
     }
     Ok(Vault { settled: Num(le(data, V_SEQ)), deposits: Num(le(data, V_DEPOSITS)) })
