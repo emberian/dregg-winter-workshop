@@ -363,6 +363,7 @@ import PanZk.Zkvm.FixedPointSemVmVerifier
 import PanZk.Zkvm.FractalSolanaSquared
 import PanZk.Zkvm.ShieldedPublicLiquidity
 import PanZk.Zkvm.ShieldedIntentReclaim
+import PanZk.Zkvm.ShieldedFrozenExit
 import PanZk.Zkvm.PrivateRunCircuit
 import PanZk.Zkvm.PrivateL3Svm
 import PanZk.Zkvm.BlindSequencing
