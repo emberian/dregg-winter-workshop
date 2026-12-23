@@ -1,0 +1,73 @@
+# What is proved of SolanaSquared against everybody, and what is not
+
+Two defects of 2026-12-23 contradicted no theorem. One posted message left a claim that the network did not bring to L1, and no later batch settled. An account could be made under one party's key at
+another's address. Both lay in what the theorems did not range over: every instruction that anybody can send, and who may act at an address. This note says what ranges over that now, which definition each
+statement is about, and what no statement covers.
+
+## Three statements
+
+**1. The actions are the program's own.** `SolanaLift.Vault.World`, about the vault program that Lean emits. `handlers` is the program's table, and `the_table_is_whole` is decided over it, so an instruction
+that is added there and nowhere else fails the file. `whatever_anybody_sends`: a vault's account, after any runs of the emitted file by anybody and whatever else happens on Solana, is a port of the model
+(`Boundary.Since`). It takes a proof of `Refines` for each handler. Deposit, order fill, settlement by a proof, claim, freeze, reclaim, escape and the closing of a deposit have one; `owed` is the list of the twelve that have not, and Lean
+computes it. What those eight take for granted of the other accounts they are given, that a record of this program is the port's, is the structure `Fit`: that the program's own writes bring it about is not
+proved.
+
+**2. Safety is refinement to a ledger that has nothing but balances.** `SolanaSquaredIdeal`, about `apply`, the ledger's kernel, whose `Action`s are all that a batch can do. `every_run_is_ideal`: any
+actions, by anybody, in any order. An address has less after an action only if whoever has it agreed to that action, and of each asset nothing is made or lost but by what crosses.
+`an_address_names_its_key`: the key of an account came by consents from the key that its address is the hash of. Below it are the step book (`Sound`, `Refine`) and L1's check of its proof
+(`SolanaSquaredTop.settled_batch_is_the_runtimes`), which have a settled batch as a run of `apply`; `settled_batch_is_ideal` puts them together.
+
+**3. One user with nothing but Solana gets out, and nobody stops the settler.**
+
+* An entry is taken in or returned by a slot that its sender knows when it sends (`Boundary.taken_or_returned`).
+* Whatever others send, a settler that keeps the pace of the queue is never refused for what it leaves behind (`many_entries_stop_nobody`); nor are the key holders' silence and a late key a reason
+  (`MempoolLive.silence_never_freezes`).
+* A frozen vault pays each deposit that no batch took, each exit, and each account whose holder shows what its key asks (`SolanaSquaredTop.nobody_holds_it`), one transaction for each. This is of the model: that the emitted program accepts what the model allows is not proved, only that what it
+  accepts the model allows.
+
+## Is this universal composability?
+
+Not where nothing is hidden. Each statement above is about all runs, against parties that do anything, and says that a run of the real thing is a run of the ideal one or that two different inputs with one hash
+are among those that the run hashed (`Broken H Q`, found in the run and not merely said to exist). Such refinements compose: one after another, with the two lists of hashed inputs put together. A probability enters
+once, at the end, for finding a collision among `Q`.
+
+A composition theorem in the sense of universal composability is needed in three places, and none is proved here:
+
+* **Proofs that others are built on.** `Checks` takes it that a check that finished is of a run that exists. The hash that turns those proofs non-interactive is also the hash of the trees and the
+  signatures, so extraction has to hold with all of them asking one random oracle. One game over all queries would do instead.
+* **What the pool and sealed orders hide.** That is an indistinguishability, for which the tree has `ProbabilisticRelationalHoare` and the CryptHOL developments. A simulator that answers for the oracle and an
+  extractor that reads it have to live together, which is where hiding and the item above meet.
+* **Sealed orders whose keys come later.** The simulator has to open a commitment after it made it, against parties that are corrupted on the way.
+
+## The search
+
+`veil/ClosedWorld` runs the bounded model checker of Veil on these definitions themselves: `Search.machine` makes its transition system of a step function, and `reachable_iff` says that what it reaches is what that
+function does. There is no model for the search. `Ledger` steps by `apply`. `Vault` steps by `Svm.executeTxn` on the bytes of a vault program, Lean's or `rustc`'s.
+
+| Searched | Found |
+|---|---|
+| the kernel before accounts had addresses of their own | an account of one party's key at another's address, in 2 actions |
+| the kernel with `Config.home` | nothing in 5 actions |
+| the Rust vault before `844b0ad46` | eight deposits at once, or one message where the settler does not bring L1 the claim it leaves, and nothing settles any more |
+| both vaults with a gap between entries | the deposits stop nobody, in 6 rounds. A message stops the Lean one, whose `CHECK_SETTLE` takes no claims yet |
+
+A search finds things. That it found nothing says nothing of what is deeper, or of actions it was not given.
+
+Veil's generator of verification conditions was not used: it reads the bodies of actions in Veil's language, so the system would have to be written again there and proved equal to this one. The proofs here are by
+hand over the definitions, and the handlers' by running the program's text on symbols (`Vault/Trace`).
+
+## What no statement covers
+
+* **The vault program that is deployed** is the Rust one. The Lean one agrees with it on every transaction of `tests/lean_vault`; that is a test. Its instructions that Lean does not have are `INVOKE`, `READ`, `RUN_*`,
+  `CHECK_OPEN`/`WRITE`/`CRANK`, `CLAIMS_*`, `STAKER_*`, `CERTIFY`, `MOVER` and those of tokens.
+* **The runtime under the emitted program**: that its calls do what `SystemDoes`, `Tidy'` and `Hashes` say, and that nobody but the owner writes an account, as a premise of `Lives`. The second is a theorem of
+  the runtime's specification (`Svm.SlotBank.commit_changed`) that is not joined to it.
+* **Whose signature a debit of a Solana wallet needs.** `Agreed.program` says that a run of Solana's programs was shown that wrote the account. That a wallet's lamports fall only in a transaction that the
+  wallet signed is the runtime's to say, and nobody has proved it of `Svm`.
+* **Accounts that stay in a frozen vault**: those under a key that no book of L1 checks (post-quantum and guarded wallets, pools, child ledgers), and lamports sent to an address whose account was not made yet:
+  L1 pays a Solana account at its address, and nobody has a key for that one.
+* **That a claim can always be shown.** A batch that takes an entry in leaves a claim that L1 has to establish within its limits. That it can, for every message that anybody can post, is tested and not proved.
+* **The node**, which has no definition in Lean: what it puts in a batch, when, and what it tells L1. Both defects of the settlement were there or in what it assumed. It also has no hand-over to a next
+  committee: the keys of this one end after `max-seqs` batches, and with them the settlement.
+* **The web app, the wallet, the faucet and the front.**
+* **Stakers**: their certificates are in the vault's Rust alone; `Samasika` proves the rule of the chain and not that the program applies it.

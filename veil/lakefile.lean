@@ -23,6 +23,11 @@ lean_lib «CommonsMind» where
 lean_lib ClosedWorld where
   globs := #[.submodules `ClosedWorld]
 
+/-- `lake exe closed-world-ledger [DEPTH]` -/
+@[default_target]
+lean_exe «closed-world-ledger» where
+  root := `ClosedWorldLedger
+
 /-- `lake exe closed-world-vault PROGRAM.so GAP DEPOSITS DEPTH [messages]` -/
 @[default_target]
 lean_exe «closed-world-vault» where

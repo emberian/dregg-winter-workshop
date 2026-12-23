@@ -3,6 +3,7 @@ import SolanaLift.SolanaSquaredClaims
 import SolanaLift.SbpfZkExec.EveryLayer
 import PanZk.Zkvm.AccountHomes
 import PanZk.Zkvm.PrivateL3Svm
+import PanZk.Zkvm.SolanaSquaredIdeal
 import PanZk.Zkvm.SolanaSquaredBook.MempoolLive
 
 /-!
@@ -14,6 +15,7 @@ Lean semantics of the Solana runtime.
 * `settled_batch_is_the_runtimes` (**safety**): a proof of the step book was checked and its claims were shown (`Checks`). Then the settled root is the one some actions of the kernel lead to.
   Every Solana account they write is what `Svm.bpfExecute` left, from the account the ledger had. Every account of a key moved by its own key. Of each asset, what the
   ledger holds changed by what the vault took in less what it paid. No signer is in the hypotheses.
+* `settled_batch_is_ideal` (**safety, seen from an address**): such a batch is a run of a ledger that has nothing but balances (`Ideal`), in which only who agreed is debited; and an address names its key.
 * `proved_run_everywhere`, `accounts_have_one_home` (**layers**): `AccountHomes` is about accounts on many layers and any relation `Runs`. Here `Runs` is the runtime's outcome, the same in the
   environment of every layer (`SvmRuns`). A proved run of the book is such, of a program that invokes none, and so is a satisfied conservation step of a System transfer
   (`system_step_everywhere`). So an account is in one place with one content, a program does to it below what it does on Solana, and it can come home.
@@ -126,6 +128,22 @@ theorem settled_batch_is_the_runtimes {cfg : Config} {env : ExecEnv} {r : Readin
   obtain ⟨p, ev⟩ := kind
   obtain ⟨m, runs, at_, rfl, ran⟩ := applyAll_ran run before x after p q ev some_
   exact ⟨m, runs, at_, ev, ran⟩
+
+/-- **A settled batch is a run of the ideal ledger**, whoever made it, proved it and brought it. Take a ledger in which every account of a key is at the address of one. Then, unless blocks that were hashed
+collide, some actions lead to the state under the new root; each takes from those alone who agreed to it (`Agreed`), and in every state on the way an address names its key (`Homed`). No signer is in the
+hypotheses, and nothing is said of who anybody is. -/
+theorem settled_batch_is_ideal {cfg : Config} {env : ExecEnv} {r : Reading} {N : Native M} (bc : BookCfg H Q cfg) {pre inst post : Dg}
+    {ds es : List Crossing} (checks : Checks K env r H Q N inst pre post ds es)
+    {s : L2State} (g : Good s) (w : StateIn H Q s) (ri : RootIn H Q s) (e : rootOf H s = pre) (nd : NextDeposits H Q cfg s.inbox ds)
+    (homed : PanZk.Zkvm.SolanaSquared.AllHomed cfg (l1WithRuns K env r H Q N inst) s) :
+    PanZk.Zkvm.SolanaSquared.Book.Broken H Q ∨ ∃ (acts : List (Action (Seen M ⊕ List (BookRun K)))) (s' : L2State), rootOf H s' = post ∧ Good s' ∧
+      PanZk.Zkvm.SolanaSquared.Ideal.Run (fun s a k => PanZk.Zkvm.SolanaSquared.Agreed cfg (l1WithRuns K env r H Q N inst) s k a) L2State.ideal cfg (l1WithRuns K env r H Q N inst) s acts s' ∧
+      PanZk.Zkvm.SolanaSquared.AllHomed cfg (l1WithRuns K env r H Q N inst) s' ∧ acts.flatMap exitsOf = es.map (fun e => (native, e.n.toNat)) ∧
+      ∀ a, supply s' a - supply s a = net s'.vault a - net s.vault a := by
+  refine (settled_batch_is_the_runtimes bc checks g w ri e nd).imp id ?_
+  rintro ⟨acts, s', run, g', _, _, e', _, ex, _⟩
+  obtain ⟨ideal, homed', sums⟩ := PanZk.Zkvm.SolanaSquared.every_run_is_ideal acts run homed
+  exact ⟨acts, s', e', g', ideal, homed', ex, sums⟩
 
 end Safety
 
@@ -409,6 +427,6 @@ end Together
 
 end SolanaLift.SolanaSquared
 
-#assert_std_axioms SolanaLift.SolanaSquared.settled_batch_is_the_runtimes SolanaLift.SolanaSquared.proved_run_everywhere SolanaLift.SolanaSquared.system_step_everywhere
+#assert_std_axioms SolanaLift.SolanaSquared.settled_batch_is_the_runtimes SolanaLift.SolanaSquared.settled_batch_is_ideal SolanaLift.SolanaSquared.proved_run_everywhere SolanaLift.SolanaSquared.system_step_everywhere
   SolanaLift.SolanaSquared.accounts_have_one_home SolanaLift.SolanaSquared.nobody_holds_it
   SolanaLift.SolanaSquared.settled_under SolanaLift.SolanaSquared.solana_squared SolanaLift.SolanaSquared.ledgers_in_ledgers
