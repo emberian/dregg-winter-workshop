@@ -34,8 +34,8 @@ basis of `GF2_64` (`Trace64.dual64`, 64 words) and `1, Z^2, Z` the dual of `1, Z
 * `kat_trace`, `kat_pluck`, `kat_mask`, `kat_artinSchreier`, `kat_dual`: the known answers the Rust
   tests of `trace192.rs` assert on the same inputs.
 
-An additive map to `GF(2)` that squaring fixes and that is not zero is the absolute trace (such maps
-are `x ↦ Tr(c x)` with `c² = c`); `tr_add`, `field.tr_sq` and `field.tr_c1` are those three facts.
+`Trace192.tr` is the absolute trace: `Σ_{s < 192} x^(2^s)` is one exactly when `tr x` holds
+(`Trace192.trace_is_frobenius_sum` in `Dsig.Crypto.Hilbert90TracePackingFrobenius`).
 -/
 
 namespace Dsig.Crypto.Hilbert90TracePacking
