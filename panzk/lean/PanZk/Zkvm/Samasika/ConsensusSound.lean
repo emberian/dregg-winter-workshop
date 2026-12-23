@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.Samasika.ForkChoice
+import PanZk.Zkvm.Samasika.VrfThreshold
 
 /-!
 # What the Samasika rules give a chain
@@ -58,5 +59,85 @@ from, by publishing its block or keeping it. With the cutoff both choices give t
   decide +kernel
 
 #assert_std_axioms next_epoch_seed_fixed tooth_last_slot_moves_the_seed
+
+/-! ## Slots won -/
+
+/-- A block producer: its stake, whether it follows the rules, and its VRF output at each slot. -/
+structure Producer where
+  stake : Nat
+  honest : Bool
+  vrf : Nat → Dg
+
+/-- Some producer of the given kind wins slot `t`, by the integer threshold of `VrfThreshold`. -/
+def won (ps : List Producer) (total : Nat) (honest : Bool) (t : Nat) : Bool :=
+  ps.any fun q => q.honest == honest && wins (q.vrf t) q.stake total
+
+/-- How many slots of `[a, b)` satisfy `w`. -/
+def slotsIn (w : Nat → Bool) (a b : Nat) : Nat := (List.range b).countP fun t => decide (a ≤ t) && w t
+
+theorem slotsIn_succ (w : Nat → Bool) (a b : Nat) :
+    slotsIn w a (b + 1) = slotsIn w a b + if a ≤ b ∧ w b = true then 1 else 0 := by
+  simp [slotsIn, List.range_succ, List.countP_append, List.countP_cons]
+
+theorem slotsIn_empty (w : Nat → Bool) {a b : Nat} (h : b ≤ a) : slotsIn w a b = 0 := by
+  simp only [slotsIn, List.countP_eq_zero, List.mem_range, Bool.and_eq_true, decide_eq_true_eq]
+  omega
+
+/-- The blocks of a chain in `[a, b)`, by their slots. -/
+def blocksIn (l : List Nat) (a b : Nat) : Nat := l.countP fun t => decide (a ≤ t) && decide (t < b)
+
+theorem blocksIn_succ (l : List Nat) {a b : Nat} (h : a ≤ b) :
+    blocksIn l a (b + 1) = blocksIn l a b + blocksIn l b (b + 1) := by
+  induction l with
+  | nil => rfl
+  | cons t l ih =>
+    simp only [blocksIn, List.countP_cons, Bool.and_eq_true, decide_eq_true_eq] at ih ⊢
+    rw [ih]
+    by_cases h1 : t = b
+    · subst h1; simp [h]; omega
+    · by_cases h2 : a ≤ t ∧ t < b
+      · rw [ite_eq_left (by omega), ite_eq_left h2, ite_eq_right (by omega)]; omega
+      · rw [ite_eq_right (by omega), ite_eq_right h2, ite_eq_right (by omega)]; omega
+
+theorem blocksIn_empty (l : List Nat) {a b : Nat} (h : b ≤ a) : blocksIn l a b = 0 := by
+  simp only [blocksIn, List.countP_eq_zero, Bool.and_eq_true, decide_eq_true_eq]
+  omega
+
+/-- A chain whose blocks in `[a, b)` are all in slots of `w` has at most as many there as `w`. -/
+theorem blocksIn_le_slotsIn {w : Nat → Bool} {l : List Nat} {a b : Nat} (hl : l.Pairwise (· < ·))
+    (h : ∀ t, t ∈ l → a ≤ t → t < b → w t = true) : blocksIn l a b ≤ slotsIn w a b := by
+  induction b with
+  | zero => rw [blocksIn_empty l (Nat.zero_le _)]; exact Nat.zero_le _
+  | succ b ih =>
+    by_cases hab : a ≤ b
+    · have h1 := ih fun t ht h1 h2 => h t ht h1 (by omega)
+      have h2 : blocksIn l b (b + 1) ≤ 1 := countP_interval_le hl b 1
+      rw [blocksIn_succ l hab, slotsIn_succ]
+      by_cases hw : w b = true
+      · rw [ite_eq_left ⟨hab, hw⟩]; omega
+      · have : blocksIn l b (b + 1) = 0 := by
+          simp only [blocksIn, List.countP_eq_zero, Bool.and_eq_true, decide_eq_true_eq]
+          intro t ht hx
+          have e : t = b := by omega
+          exact hw (e ▸ h t ht (by omega) (by omega))
+        omega
+    · rw [blocksIn_empty l (by omega)]; exact Nat.zero_le _
+
+/-- A chain with a block in every slot of `w` in `[a, b)` has at least as many there as `w`. -/
+theorem slotsIn_le_blocksIn {w : Nat → Bool} {l : List Nat} {a b : Nat}
+    (h : ∀ t, a ≤ t → t < b → w t = true → t ∈ l) : slotsIn w a b ≤ blocksIn l a b := by
+  induction b with
+  | zero => rw [slotsIn_empty w (Nat.zero_le _)]; exact Nat.zero_le _
+  | succ b ih =>
+    by_cases hab : a ≤ b
+    · have h1 := ih fun t h1 h2 hw => h t h1 (by omega) hw
+      rw [blocksIn_succ l hab, slotsIn_succ]
+      by_cases hw : w b = true
+      · have : 0 < blocksIn l b (b + 1) := by
+          simp only [blocksIn, List.countP_pos_iff, Bool.and_eq_true, decide_eq_true_eq]
+          exact ⟨b, h b hab (by omega) hw, by omega⟩
+        rw [ite_eq_left ⟨hab, hw⟩]; omega
+      · rw [ite_eq_right (fun h => hw h.2)]; omega
+    · rw [slotsIn_empty w (by omega)]; exact Nat.zero_le _
 
 end PanZk.Zkvm.Samasika
