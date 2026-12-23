@@ -15,9 +15,13 @@ A value is a GF(2)-linear form of witness words, so an exclusive or, a shift, an
 ones, a complement and a sign flip take no row. What does take a row:
 
 * `carry a b k`: the carries of `a + b + k`. A sum, a difference, an order comparison and a zero test
-  are each a form over one carry word, and equal calls share it: `x < y` and `x - y` take one row.
+  are each a form over one carry word, and equal calls share it: `x < y` and then `x - y` take one row. A sum
+  whose carries nothing has asked for is a word of its own (`sumRow`), also one row, so sums of sums do not grow.
 * `andF x y`: a product of two forms, for `and`, `or` and the arms of a conditional.
 * `commit e`: a word for a form with more than `maxTerms` terms or a shift that does not compose.
+
+Forms that share no bit are joined by `or` or `+` without a row (`apart`), as packed fields and the halves of
+a rotation are.
 
 A comparison keeps the form whose top bit is its result (`Val.truth`), so branching on it, asserting it
 and combining it with others need no further test. Constants fold while lowering, loops are unrolled, and
@@ -92,14 +96,81 @@ theorem bounded_norm {n : Nat} {l : SlabLin} (h : l.Bounded n) : (SlabLinElim.no
   · exact h t ht
   · cases ht
 
-/-- The exclusive or of two forms, equal terms cancelled. -/
-def xorF (x y : SlabLin) : SlabLin := SlabLinElim.norm (x.xor y)
+/-- One operation that selects what `a` and `b` do, when they select no bit of the result both: the two halves
+of a rotation are one term. -/
+def fuseOp? (a b : SlabShiftOp) : Option SlabShiftOp :=
+  if (List.range 64).all fun i => (a.src i).isNone || (b.src i).isNone then
+    SlabShiftOp.fit? fun i => (a.src i).or (b.src i)
+  else none
+
+theorem fuseOp?_eval {a b o : SlabShiftOp} (h : fuseOp? a b = some o) (x : BitVec 64) :
+    o.eval x = a.eval x ^^^ b.eval x := by
+  unfold fuseOp? at h
+  rw [Option.ite_none_right_eq_some, List.all_eq_true] at h
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  have hd := h.1 i (List.mem_range.mpr hi)
+  rw [SlabShiftOp.eval_of_src (SlabShiftOp.fit?_src h.2) x i hi, BitVec.getLsbD_xor, a.getLsbD_eval x i hi, b.getLsbD_eval x i hi]
+  cases ha : a.src i <;> cases hb : b.src i <;> simp [ha, hb] at hd ⊢
+
+/-- Add a term, fused with one of the same word when they fit one operation. -/
+def fuseIn (t : Nat × SlabShiftOp) : List (Nat × SlabShiftOp) → List (Nat × SlabShiftOp)
+  | [] => [t]
+  | u :: us =>
+    match (if u.1 = t.1 then fuseOp? u.2 t.2 else none) with
+    | some o => (u.1, o) :: us
+    | none => u :: fuseIn t us
+
+theorem fuseIn_spec (t : Nat × SlabShiftOp) : ∀ us : List (Nat × SlabShiftOp),
+    (∀ w : Wit, termsXor w (fuseIn t us) = t.2.eval (w t.1) ^^^ termsXor w us) ∧
+      ∀ v ∈ fuseIn t us, v.1 = t.1 ∨ ∃ u ∈ us, u.1 = v.1
+  | [] => ⟨fun w => termsXor_cons w t.1 t.2 [], fun v hv => .inl (by rw [List.mem_singleton.mp hv])⟩
+  | u :: us => by
+    obtain ⟨h1, h2⟩ := fuseIn_spec t us
+    unfold fuseIn
+    split
+    · rename_i o ho
+      rw [Option.ite_none_right_eq_some] at ho
+      refine ⟨fun w => ?_, fun v hv => ?_⟩
+      · rw [termsXor_cons, termsXor_cons w u.1 u.2, fuseOp?_eval ho.2, ho.1, BitVec.xor_comm (u.2.eval _), BitVec.xor_assoc]
+      · rcases List.mem_cons.mp hv with rfl | hv
+        · exact .inl ho.1
+        · exact .inr ⟨v, List.mem_cons_of_mem _ hv, rfl⟩
+    · refine ⟨fun w => ?_, fun v hv => ?_⟩
+      · rw [termsXor_cons w u.1 u.2, termsXor_cons w u.1 u.2, h1, ← BitVec.xor_assoc, ← BitVec.xor_assoc,
+          BitVec.xor_comm (u.2.eval _)]
+      · rcases List.mem_cons.mp hv with rfl | hv
+        · exact .inr ⟨v, List.mem_cons_self, rfl⟩
+        · exact (h2 v hv).imp id fun ⟨x, hx, e⟩ => ⟨x, List.mem_cons_of_mem _ hx, e⟩
+
+def fuse (l : SlabLin) : SlabLin := ⟨l.constWord, l.terms.foldr fuseIn []⟩
+
+theorem fuse_eval (l : SlabLin) (w : Wit) : (fuse l).eval w = l.eval w := by
+  have : ∀ ts : List (Nat × SlabShiftOp), termsXor w (ts.foldr fuseIn []) = termsXor w ts := fun ts => by
+    induction ts with
+    | nil => rfl
+    | cons t ts ih => rw [List.foldr_cons, (fuseIn_spec t _).1, ih, termsXor_cons w t.1 t.2]
+  rw [eval_eq, eval_eq l, fuse, this]
+
+theorem bounded_fuse {n : Nat} {l : SlabLin} (h : l.Bounded n) : (fuse l).Bounded n := by
+  have : ∀ ts : List (Nat × SlabShiftOp), (∀ t ∈ ts, t.1 < n) → ∀ v ∈ ts.foldr fuseIn [], v.1 < n := fun ts => by
+    induction ts with
+    | nil => intro _ v hv; cases hv
+    | cons t ts ih =>
+      intro ht v hv
+      rcases (fuseIn_spec t _).2 v hv with e | ⟨u, hu, e⟩
+      · rw [e]; exact ht t List.mem_cons_self
+      · rw [← e]; exact ih (fun x hx => ht x (List.mem_cons_of_mem _ hx)) u hu
+  exact this l.terms h
+
+/-- The exclusive or of two forms, equal terms cancelled and halves joined. -/
+def xorF (x y : SlabLin) : SlabLin := fuse (SlabLinElim.norm (x.xor y))
 
 theorem xorF_eval (x y : SlabLin) (w : Wit) : (xorF x y).eval w = x.eval w ^^^ y.eval w := by
-  rw [xorF, SlabLinElim.eval_norm, eval_xor]
+  rw [xorF, fuse_eval, SlabLinElim.eval_norm, eval_xor]
 
 theorem bounded_xorF {n : Nat} {x y : SlabLin} (hx : x.Bounded n) (hy : y.Bounded n) :
-    (xorF x y).Bounded n := bounded_norm (bounded_xor hx hy)
+    (xorF x y).Bounded n := bounded_fuse (bounded_norm (bounded_xor hx hy))
 
 /-- `op` after `inner`, `op` itself when `inner` is the identity. -/
 def comp? (op inner : SlabShiftOp) : Option SlabShiftOp :=
@@ -132,9 +203,54 @@ theorem shiftTs_spec {op : SlabShiftOp} : ∀ {ts ts' : List (Nat × SlabShiftOp
       · obtain ⟨v, hv, e⟩ := h2 u hu
         exact ⟨v, List.mem_cons_of_mem _ hv, e⟩
 
+/-- The bits a form can set. -/
+def support (l : SlabLin) : BitVec 64 := l.terms.foldl (fun m t => m ||| selMask t.2.src) l.constWord
+
+theorem selMask_bit (f : Nat → Option Nat) (i : Nat) (hi : i < 64) : (selMask f).getLsbD i = (f i).isSome := by
+  simp [selMask, BitVec.getLsbD_ofBoolListLE, List.getElem?_range hi, List.getD_eq_getElem?_getD]
+
+theorem support_bit (w : Wit) (i : Nat) (hi : i < 64) : ∀ (ts : List (Nat × SlabShiftOp)) (m v : BitVec 64),
+    (m.getLsbD i = false → v.getLsbD i = false) →
+    (ts.foldl (fun m t => m ||| selMask t.2.src) m).getLsbD i = false → (v ^^^ termsXor w ts).getLsbD i = false
+  | [], m, v, h, hs => by rw [termsXor_nil, BitVec.xor_zero]; exact h hs
+  | t :: ts, m, v, h, hs => by
+    rw [termsXor_cons, ← BitVec.xor_assoc]
+    refine support_bit w i hi ts _ _ (fun hm => ?_) hs
+    rw [BitVec.getLsbD_or, Bool.or_eq_false_iff, selMask_bit _ i hi] at hm
+    rw [BitVec.getLsbD_xor, h hm.1, SlabShiftOp.getLsbD_eval _ _ i hi]
+    cases ht : t.2.src i with
+    | none => rfl
+    | some _ => rw [ht] at hm; exact absurd hm.2 (by simp)
+
+theorem support_eval (l : SlabLin) (w : Wit) (i : Nat) (hi : i < 64) (h : (support l).getLsbD i = false) :
+    (l.eval w).getLsbD i = false := by
+  rw [eval_eq]
+  exact support_bit w i hi l.terms _ _ id h
+
+/-- No bit can be set in both. -/
+def apart (x y : SlabLin) : Bool := support x &&& support y == 0#64
+
+theorem apart_and {x y : SlabLin} (h : apart x y = true) (w : Wit) : x.eval w &&& y.eval w = 0#64 := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  have hb := congrArg (·.getLsbD i) (eq_of_beq h)
+  simp only [BitVec.getLsbD_and, BitVec.getLsbD_zero, Bool.and_eq_false_iff] at hb ⊢
+  exact hb.imp (support_eval x w i hi) (support_eval y w i hi)
+
+theorem apart_add {x y : SlabLin} (h : apart x y = true) (w : Wit) : x.eval w ^^^ y.eval w = x.eval w + y.eval w := by
+  have ha := apart_and h w
+  rw [BitVec.add_eq_or_of_and_eq_zero _ _ ha]
+  apply BitVec.eq_of_getLsbD_eq
+  intro i _
+  have hb := congrArg (·.getLsbD i) ha
+  simp only [BitVec.getLsbD_and, BitVec.getLsbD_zero, BitVec.getLsbD_xor, BitVec.getLsbD_or] at hb ⊢
+  revert hb
+  cases (x.eval w).getLsbD i <;> cases (y.eval w).getLsbD i <;> simp
+
 /-! ## The builder -/
 
-/-- Rows are newest first. `carries` and `ands` name the word of a carry or product already made. -/
+/-- Rows are newest first. `carries`, `ands`, `divs` and `words` name the word of a carry, product, quotient or
+form already made. -/
 structure St where
   next : Nat
   rows : List SlabAndRow := []
@@ -143,6 +259,7 @@ structure St where
   carries : Std.HashMap (SlabLin × SlabLin × SlabLin) Nat := {}
   ands : Std.HashMap (SlabLin × SlabLin) Nat := {}
   divs : Std.HashMap (Nat × Nat) Nat := {}
+  words : Std.HashMap SlabLin Nat := {}
 
 structure St.Sat (D : List ShoutTableDecl) (s : St) (w : Wit) : Prop where
   rows : ∀ r ∈ s.rows, r.Sat w
@@ -173,6 +290,7 @@ structure St.Inv (D : List ShoutTableDecl) (s : St) : Prop where
     z < s.next ∧ (⟨a, b, SlabLin.word z⟩ : SlabAndRow) ∈ s.rows
   divs : ∀ (n d q : Nat), s.divs[(n, d)]? = some q → 2 ≤ q ∧ q + 5 < s.next ∧
     (∀ r ∈ (divRows n d (q - 2)).1, r ∈ s.rows) ∧ ∀ r ∈ (divRows n d (q - 2)).2, r ∈ s.muls
+  words : ∀ (e : SlabLin) (i : Nat), s.words[e]? = some i → i < s.next ∧ SlabAndRow.eqLin (SlabLin.word i) e ∈ s.rows
 
 /-- Every table is public, so an entry does not depend on the witness. -/
 def Pub (D : List ShoutTableDecl) : Prop := ∀ d ∈ D, tableWords d = []
@@ -286,6 +404,7 @@ theorem St.Inv.mono (hi : s.Inv D) {n : Nat} (hn : s.next ≤ n) {rows : List Sl
   divs a b q h := by
     obtain ⟨h1, h2, h3, h4⟩ := hi.divs a b q h
     exact ⟨h1, Nat.lt_of_lt_of_le h2 hn, fun r hx => hr _ (h3 r hx), h4⟩
+  words e i h := ⟨Nat.lt_of_lt_of_le (hi.words e i h).1 hn, hr _ (hi.words e i h).2⟩
 
 theorem define_ext (hD : Pub D) (hi : s.Inv D) {r : SlabAndRow} (hb : r.Bounded (s.next + 1))
     (hv : ∀ w : Wit, ∃ v, r.Sat (upd w s.next v)) :
@@ -323,7 +442,11 @@ theorem require_ext (hi : s.Inv D) {r : SlabAndRow} (hb : r.Bounded s.next) :
 def commit (e : SlabLin) (s : St) : Nat × St :=
   match bareWord? e with
   | some i => (i, s)
-  | none => (s.next, s.define (SlabAndRow.eqLin (SlabLin.word s.next) e))
+  | none =>
+    match s.words[e]? with
+    | some i => (i, s)
+    | none =>
+      (s.next, { s.define (SlabAndRow.eqLin (SlabLin.word s.next) e) with words := s.words.insert e s.next })
 
 theorem commit_ext (hD : Pub D) (hi : s.Inv D) {e : SlabLin} (he : e.Bounded s.next) :
     Ext D s (commit e s).2 (fun _ => True) (fun w => w (commit e s).1 = e.eval w) ∧
@@ -335,11 +458,32 @@ theorem commit_ext (hD : Pub D) (hi : s.Inv D) {e : SlabLin} (he : e.Bounded s.n
     subst this
     exact ⟨Ext.refl hi fun w _ => (eval_word w i).symm, he (i, .id) List.mem_cons_self⟩
   | none =>
-    refine ⟨(define_ext hD hi ?_ fun w => ⟨e.eval w, ?_⟩).weaken (fun _ _ h => h) fun w _ h => ?_, Nat.lt_succ_self _⟩
-    · exact ⟨bounded_zero _, bounded_zero _, bounded_xor (bounded_word (Nat.lt_succ_self _)) (lin_bounded_mono he (Nat.le_succ _))⟩
-    · rw [eqLin_sat_iff, eval_word, upd_self, lin_congr he (upd_agree _ _ _)]
-    · rw [eqLin_sat_iff, eval_word] at h
-      exact h
+    dsimp only
+    cases hm : s.words[e]? with
+    | some i =>
+      obtain ⟨h1, h2⟩ := hi.words _ _ hm
+      exact ⟨Ext.refl hi fun w hw => by
+        have := (eqLin_sat_iff w _ _).mp (hw.rows _ h2)
+        rwa [eval_word] at this, h1⟩
+    | none =>
+      have hself : s.next < s.next + 1 := Nat.lt_succ_self _
+      have h := define_ext hD hi (r := SlabAndRow.eqLin (SlabLin.word s.next) e)
+        ⟨bounded_zero _, bounded_zero _, bounded_xor (bounded_word hself) (lin_bounded_mono he (Nat.le_succ _))⟩
+        fun w => ⟨e.eval w, by rw [eqLin_sat_iff, eval_word, upd_self, lin_congr he (upd_agree _ _ _)]⟩
+      refine ⟨?_, hself⟩
+      exact {
+        le := h.le, rows := h.rows, muls := h.muls, reads := h.reads
+        inv := { h.inv with
+          words := fun e' i hc => by
+            rcases getElem?_insert_or hc with ⟨rfl, rfl⟩ | hc
+            · exact ⟨hself, List.mem_cons_self⟩
+            · exact h.inv.words e' i hc }
+        sound := fun w hw => by
+          have := (eqLin_sat_iff w _ _).mp (hw.rows _ List.mem_cons_self)
+          rwa [eval_word] at this
+        complete := fun w hw hp => by
+          obtain ⟨w', h1, h2⟩ := h.complete w hw hp
+          exact ⟨w', h1, ⟨h2.rows, h2.muls, h2.reads⟩⟩ }
 
 /-- The terms a form may have before it becomes a word. -/
 def maxTerms : Nat := 8
@@ -490,6 +634,7 @@ def andF (x y : SlabLin) (s : St) : SlabLin × St :=
   | some l => (SlabLinElim.norm l, s)
   | none =>
   if x = y then (x, s) else
+  if apart x y then (SlabLin.zero, s) else
   match s.ands[(x, y)]? with
   | some z => (SlabLin.word z, s)
   | none =>
@@ -523,6 +668,9 @@ theorem andF_yields (hD : Pub D) (hi : s.Inv D) {x y : SlabLin} (hx : x.Bounded 
   · rename_i h
     subst h
     exact .same hi hx fun w => BitVec.and_self.symm
+  split
+  · rename_i h
+    exact .same hi (bounded_zero _) fun w => (eval_zero w).trans (apart_and h w).symm
   have hrow : ∀ (z : Nat) (w : Wit), (⟨x, y, SlabLin.word z⟩ : SlabAndRow).Sat w ↔
       (SlabLin.word z).eval w = x.eval w &&& y.eval w := fun z w => by
     unfold SlabAndRow.Sat
@@ -918,7 +1066,8 @@ theorem divWords_ext (hD : Pub D) (hi : s.Inv D) {n d : Nat} (hn : n < s.next) (
             exact ⟨by omega, by simp only; omega, fun r hr => List.mem_append_left _ hr, fun r hr => List.mem_append_left _ hr⟩
           · obtain ⟨h1, h2, h3, h4⟩ := hi.divs a b q h
             exact ⟨h1, by simp only; omega, fun r hr => List.mem_append_right _ (h3 r hr),
-              fun r hr => List.mem_append_right _ (h4 r hr)⟩ }
+              fun r hr => List.mem_append_right _ (h4 r hr)⟩
+        words := fun e i h => ⟨by have := (hi.words e i h).1; simp only; omega, List.mem_append_right _ (hi.words e i h).2⟩ }
       sound := fun w hw => divRows_sound (fun r hr => hw.rows r (List.mem_append_left _ hr))
         fun r hr => hw.muls r (List.mem_append_left _ hr)
       complete := fun w hw _ => by
@@ -960,13 +1109,74 @@ theorem shift_gives (hD : Pub D) (hi : s.Inv D) (op : WShiftOp) {k : Nat} (hk : 
     exact .same hi hx fun w ho => ⟨ho, by cases op <;> simp [WShiftOp.eval]⟩
   · exact (shiftF_yields hD hi _ hx.1).gives fun w _ => shiftOp_eval op hk _
 
-/-- `x + y + k`. -/
+/-- `x ≪ 1`, when that is one form. -/
+def double? (x : SlabLin) : Option SlabLin := (shiftTs (.sll 1) x.terms).map fun ts => fuse ⟨x.constWord <<< 1, ts⟩
+
+theorem double?_spec {x l : SlabLin} (h : double? x = some l) :
+    (∀ w : Wit, l.eval w = x.eval w <<< 1) ∧ ∀ n, x.Bounded n → l.Bounded n := by
+  obtain ⟨ts, hs, rfl⟩ := Option.map_eq_some_iff.mp h
+  obtain ⟨h1, h2⟩ := shiftTs_spec hs
+  have e : ∀ v : BitVec 64, SlabShiftOp.eval (.sll 1) v = v <<< 1 := fun v => eval_sll 1 v (by decide)
+  refine ⟨fun w => ?_, fun n hb => bounded_fuse fun t ht => ?_⟩
+  · rw [fuse_eval, eval_eq, h1, e, eval_eq x, BitVec.shiftLeft_xor_distrib]
+  · obtain ⟨u, hu, e1⟩ := h2 t ht
+    rw [← e1]; exact hb u hu
+
+/-- The row `x + y + k = w z`, given the doubles of `x` and `y` (`SlabCall.sumRow_iff`). -/
+def sumRow (x y x1 y1 : SlabLin) (k : Bool) (z : Nat) : SlabAndRow :=
+  ⟨y1.xor (sl1 z), x1.xor (sl1 z),
+    (((xorF (xorF x1 y1) (xorF x y)).xor (SlabLin.const (bit k))).xor (sl1 z)).xor (SlabLin.word z)⟩
+
+theorem sumRow_sat {x y x1 y1 : SlabLin} {k : Bool} {z : Nat} {w : Wit} (hx : x1.eval w = x.eval w <<< 1)
+    (hy : y1.eval w = y.eval w <<< 1) :
+    (sumRow x y x1 y1 k z).Sat w ↔ w z = x.eval w + y.eval w + bit k := by
+  unfold SlabAndRow.Sat sumRow
+  dsimp only
+  rw [eval_xor, eval_xor, eval_xor, eval_xor, eval_xor, xorF_eval, xorF_eval, xorF_eval, eval_sl1, eval_word, eval_const, hx, hy]
+  refine Iff.trans ?_ (SlabCall.sumRow_iff (x.eval w) (y.eval w) (w z) k)
+  have : ∀ a b c d e f g : BitVec 64, (a ^^^ b ^^^ (c ^^^ d) ^^^ g ^^^ e) ^^^ f = ((a ^^^ b) ^^^ e) ^^^ (((c ^^^ d) ^^^ f) ^^^ g) := by
+    intro a b c d e f g; ac_rfl
+  rw [this]; rfl
+
+/-- `x + y + k`. Without a common bit nothing carries. The sum is a form of its carries when a
+comparison has made them already; otherwise it is a word. -/
 def addF (x y : SlabLin) (k : Bool) (s : St) : SlabLin × St :=
-  let r := carry x y k s
-  tidy (sumF x y k r.1) r.2
+  if k = false ∧ apart x y then tidy (xorF x y) s else
+  match (if s.carries.contains (x, y, SlabLin.const (bit k)) then none else double? x), double? y with
+  | some x1, some y1 => (SlabLin.word s.next, s.define (sumRow x y x1 y1 k s.next))
+  | _, _ =>
+    let r := carry x y k s
+    tidy (sumF x y k r.1) r.2
 
 theorem addF_yields (hD : Pub D) (hi : s.Inv D) {x y : SlabLin} (hx : x.Bounded s.next) (hy : y.Bounded s.next)
     (k : Bool) : Yields D s (addF x y k s) fun w => x.eval w + y.eval w + bit k := by
+  unfold addF
+  split
+  · rename_i h
+    obtain ⟨h1, h2⟩ := tidy_yields hD hi (bounded_xorF hx hy)
+    refine ⟨h1.weaken (fun _ _ h => h) fun w _ e => e.trans ?_, h2⟩
+    dsimp only
+    rw [xorF_eval, apart_add h.2, h.1]
+    exact (BitVec.add_zero _).symm
+  dsimp only
+  split
+  · rename_i x1 y1 h1 h2
+    have h1 : double? x = some x1 := by
+      split at h1
+      · cases h1
+      · exact h1
+    obtain ⟨ex, bx⟩ := double?_spec h1
+    obtain ⟨ey, by'⟩ := double?_spec h2
+    have hself : s.next < s.next + 1 := Nat.lt_succ_self _
+    have up : ∀ {l : SlabLin}, l.Bounded s.next → l.Bounded (s.next + 1) := fun h => lin_bounded_mono h (Nat.le_succ _)
+    have hz := bounded_shift hself (.sll 1)
+    have h := define_ext hD hi (r := sumRow x y x1 y1 k s.next)
+      ⟨bounded_xor (up (by' _ hy)) hz, bounded_xor (up (bx _ hx)) hz,
+        bounded_xor (bounded_xor (bounded_xor (up (bounded_xorF (bounded_xorF (bx _ hx) (by' _ hy)) (bounded_xorF hx hy)))
+          (bounded_const _ _)) hz) (bounded_word hself)⟩
+      (fun w => ⟨x.eval w + y.eval w + bit k, by
+        rw [sumRow_sat (ex _) (ey _), upd_self, lin_congr hx (upd_agree _ _ _), lin_congr hy (upd_agree _ _ _)]⟩)
+    exact ⟨h.weaken (fun _ _ h => h) fun w _ e => (eval_word w _).trans ((sumRow_sat (ex w) (ey w)).mp e), bounded_word hself⟩
   obtain ⟨h1, h2⟩ := carry_ext hD hi hx hy k
   have hb : (sumF x y k (carry x y k s).1).Bounded (carry x y k s).2.next :=
     bounded_xorF (bounded_xorF (lin_bounded_mono hx h1.le) (lin_bounded_mono hy h1.le))
@@ -2429,7 +2639,8 @@ theorem compile_spec {T : List (List Word64)} {pubIn : List Nat} {r : WRegion} {
     reads := fun _ h => nomatch h
     carries := fun _ _ _ _ h => by simp at h
     ands := fun _ _ _ h => by simp at h
-    divs := fun _ _ _ h => by simp at h }
+    divs := fun _ _ _ h => by simp at h
+    words := fun _ _ h => by simp at h }
   have hb : allBounded (inputs n) n := fun v hv => by
     obtain ⟨i, hi, rfl⟩ := List.mem_map.mp hv
     exact ⟨bounded_word (List.mem_range.mp hi), fun _ h => nomatch h⟩

@@ -31,7 +31,8 @@ attribute [local instance high] instBEqOfDecidableEq
 /-- `smap[j]` is the slot that slot `j` of a template is renamed to. -/
 abbrev SlotMap := List Nat
 
-/-- An expression over numbered slots. -/
+/-- An expression over numbered slots. `prim1` and `prim2` are the environment's operations on one and two
+operands (`RvsdgEnv.coprocEval`), about which the rules know nothing but congruence. -/
 inductive SlottedTemplate (R : Type) where
   | slot (idx : Nat)
   | const (val : R)
@@ -41,6 +42,8 @@ inductive SlottedTemplate (R : Type) where
   | scale (coeff : R) (src : SlottedTemplate R)
   | gammaMux (sel whenFalse whenTrue : SlottedTemplate R)
   | lutQuery (tableId : Nat) (idx : SlottedTemplate R)
+  | prim1 (id : Nat) (arg : SlottedTemplate R)
+  | prim2 (id : Nat) (lhs rhs : SlottedTemplate R)
   deriving DecidableEq, Repr
 
 /-- The value of a template when slot `i` holds `slots[i]`, `zero` past the end. -/
@@ -59,14 +62,16 @@ def evalSlottedTemplate {R : Type} [CommRingOps R] [DecidableEq R]
       evalSlottedTemplate env slots wt
   | .lutQuery tid idx =>
     env.lutLookup tid (evalSlottedTemplate env slots idx)
+  | .prim1 id a => env.coprocEval id [evalSlottedTemplate env slots a]
+  | .prim2 id a b => env.coprocEval id [evalSlottedTemplate env slots a, evalSlottedTemplate env slots b]
 
 /-- Every lookup on the arms taken has an index `lutOk` accepts. A lookup in the arm not taken does not
 count, so moving it out of a conditional can break this. -/
 def slottedLutSafe {R : Type} [CommRingOps R] [DecidableEq R]
     (env : RvsdgEnv R) (lutOk : Nat → R → Bool) (slots : List R) : SlottedTemplate R → Bool
   | .slot _ | .const _ => true
-  | .scale _ a => slottedLutSafe env lutOk slots a
-  | .add a b | .sub a b | .mul a b =>
+  | .scale _ a | .prim1 _ a => slottedLutSafe env lutOk slots a
+  | .add a b | .sub a b | .mul a b | .prim2 _ a b =>
     slottedLutSafe env lutOk slots a && slottedLutSafe env lutOk slots b
   | .gammaMux sel wf wt =>
     slottedLutSafe env lutOk slots sel &&
@@ -80,8 +85,8 @@ def slottedLutSafe {R : Type} [CommRingOps R] [DecidableEq R]
 /-- The template has no lookup. -/
 def isPureNoLut {R : Type} : SlottedTemplate R → Bool
   | .slot _ | .const _ => true
-  | .scale _ a => isPureNoLut a
-  | .add a b | .sub a b | .mul a b => isPureNoLut a && isPureNoLut b
+  | .scale _ a | .prim1 _ a => isPureNoLut a
+  | .add a b | .sub a b | .mul a b | .prim2 _ a b => isPureNoLut a && isPureNoLut b
   | .gammaMux s f t => isPureNoLut s && isPureNoLut f && isPureNoLut t
   | .lutQuery _ _ => false
 
@@ -90,8 +95,8 @@ theorem pureNoLut_implies_lutSafe {R : Type} [CommRingOps R] [DecidableEq R]
     (env : RvsdgEnv R) (lutOk : Nat → R → Bool) (slots : List R) :
     ∀ t : SlottedTemplate R, isPureNoLut t = true → slottedLutSafe env lutOk slots t = true
   | .slot _, _ | .const _, _ => rfl
-  | .scale _ a, h => pureNoLut_implies_lutSafe env lutOk slots a h
-  | .add a b, h | .sub a b, h | .mul a b, h => by
+  | .scale _ a, h | .prim1 _ a, h => pureNoLut_implies_lutSafe env lutOk slots a h
+  | .add a b, h | .sub a b, h | .mul a b, h | .prim2 _ a b, h => by
     simp only [isPureNoLut, Bool.and_eq_true] at h
     simp [slottedLutSafe, pureNoLut_implies_lutSafe env lutOk slots a h.1,
       pureNoLut_implies_lutSafe env lutOk slots b h.2]
@@ -116,6 +121,8 @@ def renameSlots {R : Type} [CommRingOps R] (smap : SlotMap) : SlottedTemplate R 
   | .scale c a => .scale c (renameSlots smap a)
   | .gammaMux s f t => .gammaMux (renameSlots smap s) (renameSlots smap f) (renameSlots smap t)
   | .lutQuery tid i => .lutQuery tid (renameSlots smap i)
+  | .prim1 id a => .prim1 id (renameSlots smap a)
+  | .prim2 id a b => .prim2 id (renameSlots smap a) (renameSlots smap b)
 
 /-- Evaluating a renamed template is evaluating the template on the renamed slots. -/
 theorem evalSlottedTemplate_renameSlots {R : Type} [CommRingOps R] [DecidableEq R]
@@ -156,6 +163,13 @@ theorem evalSlottedTemplate_renameSlots {R : Type} [CommRingOps R] [DecidableEq 
   | .lutQuery tid i => by
     simp [renameSlots, evalSlottedTemplate,
       evalSlottedTemplate_renameSlots env callerSlots smap i]
+  | .prim1 _ a => by
+    simp [renameSlots, evalSlottedTemplate,
+      evalSlottedTemplate_renameSlots env callerSlots smap a]
+  | .prim2 _ a b => by
+    simp [renameSlots, evalSlottedTemplate,
+      evalSlottedTemplate_renameSlots env callerSlots smap a,
+      evalSlottedTemplate_renameSlots env callerSlots smap b]
 
 /-! ## 2. Rewrite steps -/
 
@@ -163,8 +177,8 @@ theorem evalSlottedTemplate_renameSlots {R : Type} [CommRingOps R] [DecidableEq 
 def checkSlotsInBounds {R : Type} (arity : Nat) : SlottedTemplate R → Bool
   | .slot idx => decide (idx < arity)
   | .const _ => true
-  | .scale _ a => checkSlotsInBounds arity a
-  | .add a b | .sub a b | .mul a b => checkSlotsInBounds arity a && checkSlotsInBounds arity b
+  | .scale _ a | .prim1 _ a => checkSlotsInBounds arity a
+  | .add a b | .sub a b | .mul a b | .prim2 _ a b => checkSlotsInBounds arity a && checkSlotsInBounds arity b
   | .gammaMux s f t =>
     checkSlotsInBounds arity s && checkSlotsInBounds arity f && checkSlotsInBounds arity t
   | .lutQuery _ i => checkSlotsInBounds arity i
@@ -193,6 +207,10 @@ inductive SlottedStepRule (R : Type) where
   | scaleFuse
   | mulConstToScale
   | factorAddScale
+  | factorAddMul
+  | factorSubMul
+  | factorAddCoeff
+  | factorSubCoeff
   | gammaConstFalse
   | gammaConstTrue
   | gammaSameArms
@@ -203,6 +221,8 @@ inductive SlottedStepRule (R : Type) where
   | congrScale (rA : SlottedStepRule R)
   | congrGamma (rS rF rT : SlottedStepRule R)
   | congrLut (rIdx : SlottedStepRule R)
+  | congrPrim1 (rA : SlottedStepRule R)
+  | congrPrim2 (rL rR : SlottedStepRule R)
   deriving Repr
 
 /-- Whether `rule` rewrites `lhs` to `rhs`. -/
@@ -231,6 +251,10 @@ def checkSlottedStep {R : Type} [CommRingOps R] [DecidableEq R]
     (match rhsM with | .const c => decide (c = c' ∧ lhsM = a') | _ => false)
   | .factorAddScale, .add (.scale c₁ a) (.scale c₂ b), .scale c₃ d =>
     decide (add c₁ c₂ = c₃ ∧ a = b ∧ a = d)
+  | .factorAddMul, .add (.mul a c) (.mul b c'), rhs => decide (c = c' ∧ .mul (.add a b) c = rhs)
+  | .factorSubMul, .sub (.mul a c) (.mul b c'), rhs => decide (c = c' ∧ .mul (.sub a b) c = rhs)
+  | .factorAddCoeff, .add (.scale c a) (.scale c' b), rhs => decide (c = c' ∧ .scale c (.add a b) = rhs)
+  | .factorSubCoeff, .sub (.scale c a) (.scale c' b), rhs => decide (c = c' ∧ .scale c (.sub a b) = rhs)
   | .gammaConstFalse, .gammaMux (.const s) wf _, rhs =>
     decide (env.valToIndex s = 0 ∧ wf = rhs)
   | .gammaConstTrue, .gammaMux (.const s) _ wt, rhs =>
@@ -253,8 +277,15 @@ def checkSlottedStep {R : Type} [CommRingOps R] [DecidableEq R]
     checkSlottedStep env rS s₁ s₂ && checkSlottedStep env rF f₁ f₂ && checkSlottedStep env rT t₁ t₂
   | .congrLut rIdx, .lutQuery tid₁ i₁, .lutQuery tid₂ i₂ =>
     decide (tid₁ = tid₂) && checkSlottedStep env rIdx i₁ i₂
+  | .congrPrim1 rA, .prim1 id₁ a₁, .prim1 id₂ a₂ => decide (id₁ = id₂) && checkSlottedStep env rA a₁ a₂
+  | .congrPrim2 rL rR, .prim2 id₁ a₁ b₁, .prim2 id₂ a₂ b₂ =>
+    decide (id₁ = id₂) && checkSlottedStep env rL a₁ a₂ && checkSlottedStep env rR b₁ b₂
   | _, _, _ => false
 
+private theorem safe_factor (a b c : Bool) : ((a && b) && c) = ((a && c) && (b && c)) := by
+  cases a <;> cases b <;> cases c <;> rfl
+
+set_option maxHeartbeats 800000 in
 /-- An accepted step keeps the value and the safety of lookups, on every input and for every `lutOk`. -/
 theorem checkSlottedStep_sound {R : Type} [LawfulCommRing R] [DecidableEq R]
     (env : RvsdgEnv R) (lutOk : Nat → R → Bool) :
@@ -492,6 +523,63 @@ theorem checkSlottedStep_sound {R : Type} [LawfulCommRing R] [DecidableEq R]
     rcases h with ⟨rfl, hIdx⟩
     obtain ⟨heI, hsI⟩ := ihIdx _ _ hIdx slots
     simp [evalSlottedTemplate, slottedLutSafe, heI, hsI]
+  | factorAddMul =>
+    intro lhs rhs h slots
+    cases lhs <;> try cases h
+    rename_i x y
+    cases x <;> try cases h
+    cases y <;> try cases h
+    simp only [checkSlottedStep, decide_eq_true_eq] at h
+    rcases h with ⟨rfl, rfl⟩
+    refine ⟨by simp [evalSlottedTemplate, right_distrib], ?_⟩
+    simp only [slottedLutSafe]
+    exact safe_factor _ _ _
+  | factorSubMul =>
+    intro lhs rhs h slots
+    cases lhs <;> try cases h
+    rename_i x y
+    cases x <;> try cases h
+    cases y <;> try cases h
+    simp only [checkSlottedStep, decide_eq_true_eq] at h
+    rcases h with ⟨rfl, rfl⟩
+    refine ⟨by simp [evalSlottedTemplate, sub_eq_add_neg, right_distrib, neg_mul], ?_⟩
+    simp only [slottedLutSafe]
+    exact safe_factor _ _ _
+  | factorAddCoeff =>
+    intro lhs rhs h slots
+    cases lhs <;> try cases h
+    rename_i x y
+    cases x <;> try cases h
+    cases y <;> try cases h
+    simp only [checkSlottedStep, decide_eq_true_eq] at h
+    rcases h with ⟨rfl, rfl⟩
+    exact ⟨by simp [evalSlottedTemplate, left_distrib], rfl⟩
+  | factorSubCoeff =>
+    intro lhs rhs h slots
+    cases lhs <;> try cases h
+    rename_i x y
+    cases x <;> try cases h
+    cases y <;> try cases h
+    simp only [checkSlottedStep, decide_eq_true_eq] at h
+    rcases h with ⟨rfl, rfl⟩
+    exact ⟨by simp [evalSlottedTemplate, sub_eq_add_neg, left_distrib, mul_neg], rfl⟩
+  | congrPrim1 rA ihA =>
+    intro lhs rhs h slots
+    cases lhs <;> try cases h
+    cases rhs <;> try cases h
+    simp only [checkSlottedStep, Bool.and_eq_true, decide_eq_true_eq] at h
+    rcases h with ⟨rfl, hA⟩
+    obtain ⟨heA, hsA⟩ := ihA _ _ hA slots
+    simp [evalSlottedTemplate, slottedLutSafe, heA, hsA]
+  | congrPrim2 rL rR ihL ihR =>
+    intro lhs rhs h slots
+    cases lhs <;> try cases h
+    cases rhs <;> try cases h
+    simp only [checkSlottedStep, Bool.and_eq_true, decide_eq_true_eq] at h
+    obtain ⟨⟨rfl, h1⟩, h2⟩ := h
+    obtain ⟨he1, hs1⟩ := ihL _ _ h1 slots
+    obtain ⟨he2, hs2⟩ := ihR _ _ h2 slots
+    simp [evalSlottedTemplate, slottedLutSafe, he1, he2, hs1, hs2]
 
 /-! ## 3. Certificates between regions -/
 
@@ -507,6 +595,8 @@ def substSlottedTemplate {R : Type} [CommRingOps R] (args : List (SlottedTemplat
   | .gammaMux s f t =>
     .gammaMux (substSlottedTemplate args s) (substSlottedTemplate args f) (substSlottedTemplate args t)
   | .lutQuery tid i => .lutQuery tid (substSlottedTemplate args i)
+  | .prim1 id a => .prim1 id (substSlottedTemplate args a)
+  | .prim2 id a b => .prim2 id (substSlottedTemplate args a) (substSlottedTemplate args b)
 
 theorem eval_substSlottedTemplate {R : Type} [CommRingOps R] [DecidableEq R]
     (env : RvsdgEnv R) (inVals : List R) (args : List (SlottedTemplate R)) :
@@ -540,6 +630,11 @@ theorem eval_substSlottedTemplate {R : Type} [CommRingOps R] [DecidableEq R]
       eval_substSlottedTemplate env inVals args t]
   | .lutQuery tid i => by
     simp [substSlottedTemplate, evalSlottedTemplate, eval_substSlottedTemplate env inVals args i]
+  | .prim1 _ a => by
+    simp [substSlottedTemplate, evalSlottedTemplate, eval_substSlottedTemplate env inVals args a]
+  | .prim2 _ a b => by
+    simp [substSlottedTemplate, evalSlottedTemplate,
+      eval_substSlottedTemplate env inVals args a, eval_substSlottedTemplate env inVals args b]
 
 /-- The template of a port, given those of the values computed so far. -/
 def portToSlotted {R : Type} [CommRingOps R] (nodeTs : List (SlottedTemplate R)) :
@@ -549,8 +644,8 @@ def portToSlotted {R : Type} [CommRingOps R] (nodeTs : List (SlottedTemplate R))
   | .const v => some (.const v)
   | .erased => some (.const zero)
 
-/-- The template of a simple operation. State operations, zero tests, bit operations and coprocessor
-calls have none. -/
+/-- The template of a simple operation. State operations, zero tests, bit operations and coprocessor calls
+on other than one or two operands have none. -/
 def opToSlotted {R : Type} [CommRingOps R] (acc : List (SlottedTemplate R)) :
     RvsdgOp R → Option (SlottedTemplate R)
   | .const v => some (.const v)
@@ -559,6 +654,8 @@ def opToSlotted {R : Type} [CommRingOps R] (acc : List (SlottedTemplate R)) :
   | .mul a b => do return .mul (← portToSlotted acc a) (← portToSlotted acc b)
   | .scale c a => do return .scale c (← portToSlotted acc a)
   | .lutQuery tid i => do return .lutQuery tid (← portToSlotted acc i)
+  | .coprocCall id [a] => do return .prim1 id (← portToSlotted acc a)
+  | .coprocCall id [a, b] => do return .prim2 id (← portToSlotted acc a) (← portToSlotted acc b)
   | _ => none
 
 /-- Result `j` of a two-armed conditional with selector `sel` and arguments `args`. -/
@@ -672,7 +769,27 @@ private theorem opToSlotted_eval {R : Type} [CommRingOps R] [DecidableEq R]
     | some ta =>
       rw [ha] at h; cases h
       simp [evalSimpleOp, evalSlottedTemplate, portToSlotted_eval env inVals acc a ta ha]
-  | eqZero _ | bitAnd _ _ | bitXor _ _ | coprocCall _ _ | stateRead _ _ | stateWrite _ _ _ => cases h
+  | eqZero _ | bitAnd _ _ | bitXor _ _ | stateRead _ _ | stateWrite _ _ _ => cases h
+  | coprocCall id args =>
+    rcases args with _ | ⟨a, _ | ⟨b, _ | ⟨_, _⟩⟩⟩
+    · cases h
+    · simp only [opToSlotted, bind, Option.bind] at h
+      cases ha : portToSlotted acc a with
+      | none => rw [ha] at h; cases h
+      | some ta =>
+        rw [ha] at h; cases h
+        simp [evalSimpleOp, evalSlottedTemplate, portToSlotted_eval env inVals acc a ta ha]
+    · simp only [opToSlotted, bind, Option.bind] at h
+      cases ha : portToSlotted acc a with
+      | none => rw [ha] at h; cases h
+      | some ta =>
+        rw [ha] at h; dsimp only at h
+        cases hb : portToSlotted acc b with
+        | none => rw [hb] at h; cases h
+        | some tb =>
+          rw [hb] at h; cases h
+          simp [evalSimpleOp, evalSlottedTemplate, portToSlotted_eval env inVals acc a ta ha, portToSlotted_eval env inVals acc b tb hb]
+    · cases h
 
 private theorem evalGammaArm_two {R : Type} [CommRingOps R] [DecidableEq R]
     (env : RvsdgEnv R) (sel : Nat) (vals : List R) (st : LinStore R) (armF armT : RvsdgRegion R) :
@@ -894,8 +1011,8 @@ def slottedLutSafeWith {R : Type} [CommRingOps R] [DecidableEq R]
     SlottedTemplate R → Bool
   | .slot idx => slotSafes[idx]?.getD true
   | .const _ => true
-  | .scale _ a => slottedLutSafeWith env lutOk slots slotSafes a
-  | .add a b | .sub a b | .mul a b =>
+  | .scale _ a | .prim1 _ a => slottedLutSafeWith env lutOk slots slotSafes a
+  | .add a b | .sub a b | .mul a b | .prim2 _ a b =>
     slottedLutSafeWith env lutOk slots slotSafes a && slottedLutSafeWith env lutOk slots slotSafes b
   | .gammaMux sel wf wt =>
     slottedLutSafeWith env lutOk slots slotSafes sel &&
@@ -912,8 +1029,8 @@ private theorem slottedLutSafeWith_nil {R : Type} [CommRingOps R] [DecidableEq R
       slottedLutSafeWith env lutOk slots [] t = slottedLutSafe env lutOk slots t
   | .slot _ => by simp [slottedLutSafeWith, slottedLutSafe]
   | .const _ => rfl
-  | .scale _ a => slottedLutSafeWith_nil env lutOk slots a
-  | .add a b | .sub a b | .mul a b => by
+  | .scale _ a | .prim1 _ a => slottedLutSafeWith_nil env lutOk slots a
+  | .add a b | .sub a b | .mul a b | .prim2 _ a b => by
     simp [slottedLutSafeWith, slottedLutSafe,
       slottedLutSafeWith_nil env lutOk slots a, slottedLutSafeWith_nil env lutOk slots b]
   | .gammaMux s f t => by
@@ -941,8 +1058,8 @@ private theorem slottedLutSafeWith_subst {R : Type} [CommRingOps R] [DecidableEq
         List.getElem?_eq_none (by simp; omega)
       rw [h1, h2]; rfl
   | .const _ => rfl
-  | .scale _ a => slottedLutSafeWith_subst env lutOk inVals inSafes args a
-  | .add a b | .sub a b | .mul a b => by
+  | .scale _ a | .prim1 _ a => slottedLutSafeWith_subst env lutOk inVals inSafes args a
+  | .add a b | .sub a b | .mul a b | .prim2 _ a b => by
     simp [substSlottedTemplate, slottedLutSafeWith,
       slottedLutSafeWith_subst env lutOk inVals inSafes args a,
       slottedLutSafeWith_subst env lutOk inVals inSafes args b]
@@ -1007,7 +1124,27 @@ private theorem opToSlotted_lutSafe {R : Type} [CommRingOps R] [DecidableEq R]
       rw [ha] at h; cases h
       simp [opLutSafe, opPorts, slottedLutSafeWith, portToSlotted_eval env inVals acc a ta ha,
         portToSlotted_lutSafe env lutOk inVals inSafes acc a ta ha]
-  | eqZero _ | bitAnd _ _ | bitXor _ _ | coprocCall _ _ | stateRead _ _ | stateWrite _ _ _ => cases h
+  | eqZero _ | bitAnd _ _ | bitXor _ _ | stateRead _ _ | stateWrite _ _ _ => cases h
+  | coprocCall id args =>
+    rcases args with _ | ⟨a, _ | ⟨b, _ | ⟨_, _⟩⟩⟩
+    · cases h
+    · simp only [opToSlotted, bind, Option.bind] at h
+      cases ha : portToSlotted acc a with
+      | none => rw [ha] at h; cases h
+      | some ta =>
+        rw [ha] at h; cases h
+        simp [opLutSafe, opPorts, slottedLutSafeWith, portToSlotted_lutSafe env lutOk inVals inSafes acc a ta ha]
+    · simp only [opToSlotted, bind, Option.bind] at h
+      cases ha : portToSlotted acc a with
+      | none => rw [ha] at h; cases h
+      | some ta =>
+        rw [ha] at h; dsimp only at h
+        cases hb : portToSlotted acc b with
+        | none => rw [hb] at h; cases h
+        | some tb =>
+          rw [hb] at h; cases h
+          simp [opLutSafe, opPorts, slottedLutSafeWith, portToSlotted_lutSafe env lutOk inVals inSafes acc a ta ha, portToSlotted_lutSafe env lutOk inVals inSafes acc b tb hb]
+    · cases h
 
 mutual
 private theorem regionToSlotted_withLutSafe {R : Type} [CommRingOps R] [DecidableEq R]

@@ -203,9 +203,11 @@ import Dsig.Emit.WotsMerkleWiringDerive
 import Dsig.Emit.Kat
 import Dsig.Emit.SharedPullRange
 import Dsig.Compiler.Rvsdg
+import Dsig.Compiler.RvsdgRewrite
 import Dsig.Compiler.RvsdgSlab
 import Dsig.Compiler.RvsdgWRegion
 import Dsig.Compiler.SlottedEgraph
+import Dsig.Compiler.StructuredKernels
 import Dsig.Compiler.ProofcellCatena
 import Dsig.Compiler.LcnfToRvsdg
 import Dsig.Compiler.MultiBackendPiop
@@ -331,6 +333,10 @@ import Dsig.Compiler.WRegion
 import Dsig.Compiler.WRegionOpt
 import Dsig.Compiler.WRegionSlab
 import Dsig.Compiler.WRegionWord
+import Dsig.Compiler.Wqo
+import Dsig.Compiler.LoopSupercompile
+import Dsig.Compiler.LoopKernels
+import Dsig.Compiler.RvsdgLoops
 import Dsig.Compiler.CatenaLower
 import Dsig.Compiler.ZeroCopyParser
 import Dsig.Compiler.FutamuraWordMembrane

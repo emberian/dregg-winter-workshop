@@ -45,7 +45,7 @@ def arithEval (x : List Fp61) : Tm → Fp61
   | .gammaMux s f t =>
     Fp61.add (Fp61.mul (arithEval x s) (Fp61.add (arithEval x t) (Fp61.mul (Fp61.neg Fp61.one) (arithEval x f))))
       (arithEval x f)
-  | .lutQuery _ _ => Fp61.zero
+  | .lutQuery _ _ | .prim1 _ _ | .prim2 _ _ _ => Fp61.zero
 
 /-- Template `t` on the composite `st`: the new state and the wire carrying `t`. -/
 def compileT (n : Nat) (st : CSt) : Tm → Option (CSt × Nat)
@@ -92,7 +92,7 @@ def compileT (n : Nat) (st : CSt) : Tm → Option (CSt × Nat)
           let r2 := r1.1.edge1 .add [] [wt, r1.2]
           let r3 := r2.1.edge1 .mul [] [ws, r2.2]
           some (r3.1.edge1 .add [] [r3.2, wf])
-  | .lutQuery _ _ => none
+  | .lutQuery _ _ | .prim1 _ _ | .prim2 _ _ _ => none
 
 def compileAll (n : Nat) (st : CSt) : List Tm → Option (CSt × List Nat)
   | [] => some (st, [])
@@ -266,7 +266,8 @@ theorem compileT_spec (x : List Fp61) (hu0 : ∀ i < n0, u0 i = x[i]?.getD CommR
     have k3 : u6 r3.2 = Fp61.mul (arithEval x s) (Fp61.add (arithEval x t) (Fp61.mul (Fp61.neg Fp61.one) (arithEval x f))) := by
       rw [v6, portVal_mul]; simp [s5, k2]
     rw [v7, portVal_add]; simp [arithEval, k3, f6]
-  | .lutQuery _ _, _, _, _, _, _, _, hc => by simp [compileT] at hc
+  | .lutQuery _ _, _, _, _, _, _, _, hc | .prim1 _ _, _, _, _, _, _, _, hc | .prim2 _ _ _, _, _, _, _, _, _, hc => by
+    simp [compileT] at hc
 
 theorem compileAll_spec (x : List Fp61) (hu0 : ∀ i < n0, u0 i = x[i]?.getD CommRingOps.zero) :
     ∀ (ts : List Tm) {st st' : CSt} {u : Assign} {ws : List Nat}, CSim n0 u0 st u →
@@ -328,7 +329,7 @@ theorem compileT_accepts (n : Nat) : ∀ (t : Tm) (st : CSt) {r : CSt × Nat}, c
     rename_i s3 wt ht
     have := compileT_accepts n s st hs; have := compileT_accepts n f s1 hf; have := compileT_accepts n t s2 ht
     simp_all [checkSlotsInBounds, isPureNoLut]
-  | .lutQuery _ _, _, _, h => by simp [compileT] at h
+  | .lutQuery _ _, _, _, h | .prim1 _ _, _, _, h | .prim2 _ _ _, _, _, h => by simp [compileT] at h
 
 theorem compileAll_accepts (n : Nat) : ∀ (ts : List Tm) (st : CSt) {r : CSt × List Nat},
     compileAll n st ts = some r → ts.all (checkSlotsInBounds n) = true ∧ ts.all isPureNoLut = true
@@ -373,7 +374,8 @@ theorem extractNet_eval (n : Nat) (ts : List Tm) (net : Net) (h : extractNet n t
   simp only [Net.evalWires, List.length_range, hx, ite_true]
   exact c.sim.eval
 
-/-- Every selector of the template's live muxes evaluates to `0` or `1`. -/
+/-- Every selector of the template's live muxes evaluates to `0` or `1`, and it has no operation without a
+polynomial reading. -/
 def MuxBool (x : List Fp61) : Tm → Prop
   | .slot _ | .const _ => True
   | .add a b | .sub a b | .mul a b => MuxBool x a ∧ MuxBool x b
@@ -381,6 +383,7 @@ def MuxBool (x : List Fp61) : Tm → Prop
   | .gammaMux s f t =>
     (arithEval x s = Fp61.zero ∨ arithEval x s = Fp61.one) ∧ MuxBool x s ∧ MuxBool x f ∧ MuxBool x t
   | .lutQuery _ i => MuxBool x i
+  | .prim1 _ _ | .prim2 _ _ _ => False
 
 /-- **The polynomial reading is the template's semantics** on templates without lookups whose
 selectors are boolean, under an environment that reads `0` as index `0` and `1` otherwise. -/
@@ -416,6 +419,7 @@ theorem arithEval_eq_eval (env : RvsdgEnv Fp61) (h0 : env.valToIndex Fp61.zero =
     · rw [hz, mux_zero]; simp [h0]
     · rw [ho, mux_one]; simp [h1]
   | .lutQuery _ _, hp, _ => by simp [isPureNoLut] at hp
+  | .prim1 _ _, _, hm | .prim2 _ _ _, _, hm => hm.elim
 
 theorem outputChains_eval (env : RvsdgEnv Fp61) :
     ∀ (ss ds : List Tm) (cs : List (List (SlottedStepRule Fp61 × Tm))),

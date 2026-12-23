@@ -55,7 +55,10 @@ row `row` of instance `instance` of uniform block `block` defines `dst`, or is i
 `(m ≪ 1) ⊕ K`, row `midx` its mask row `m = dst ∧ M`: `mcWord`), `8 dst m block instance row mrow`
 (the same for template rows `row`, `mrow` of one instance of a uniform block), `9 dst idx` (row `idx`
 is the one-row lane adder of `dst`, `laddRow`: `dst` is `laddWord` of its operands) and
-`10 dst block instance row` (the same for a template row).
+`10 dst block instance row` (the same for a template row), `11 dst idx` (flat read `idx`, of a public
+table, gives `dst` the first word of the entry at its address), `12 dst idx` and
+`13 dst block instance row` (a flat or template row that is the one-row adder of `dst`: `sumWord` of its sides
+with `dst` read as zero).
 -/
 
 namespace Dsig.Compiler.SlabCall
@@ -457,6 +460,180 @@ theorem ladd_complete {a b dst : Nat} {K cin : BitVec 64} (hcin : cin &&& ~~~lan
         mcBit_ladd _ _ _ j (by omega), BitVec.getLsbD_xor]
       simp [show j % 16 ≠ 15 by omega]
 
+/-! ## The one-row adder of 64-bit words
+
+`x + y + k = s` in one row, over the sum and not the carries: with `L = x ⊕ y ⊕ s` the carry into each bit,
+`((y≪1 ⊕ s≪1) ∧ (x≪1 ⊕ s≪1)) = (x≪1 ⊕ y≪1 ⊕ s≪1) ⊕ L ⊕ k` (`sumRow_iff`). Such a row has its word `s` once under
+`≪ 1` on each side and once bare in `c`, so bit `i + 1` of `s` is fixed by bit `i`: `sumDefines` checks only
+those positions, and `sum_unique` gives the word (`sumWord`). -/
+
+theorem sumRow_iff (A B S : BitVec 64) (k : Bool) :
+    ((B <<< 1 ^^^ S <<< 1) &&& (A <<< 1 ^^^ S <<< 1)) ^^^
+        (((A <<< 1 ^^^ B <<< 1) ^^^ S <<< 1) ^^^ (((A ^^^ B) ^^^ S) ^^^ (if k then 1#64 else 0#64))) = 0#64 ↔
+      S = A + B + (if k then 1#64 else 0#64) := by
+  have key : ∀ K : BitVec 64, K = (if k then 1#64 else 0#64) → ∀ S, S = A ^^^ B ^^^ ((carryWord A B k <<< 1) ^^^ K) →
+      S = A + B + K := by
+    intro K hK S hS
+    have hk : ∀ i, 0 < i → K.getLsbD i = false := by
+      rw [hK]; cases k
+      · exact zero_bits
+      · exact one_bits
+    have hk0 : K.getLsbD 0 = k := by rw [hK]; cases k <;> rfl
+    have h := (carry_spec (A := A) (B := B) (C := carryWord A B k) hk ?_).2
+    · rw [hS]
+      apply BitVec.eq_of_toNat_eq
+      rw [h, hk0, BitVec.toNat_add, BitVec.toNat_add, hK]
+      cases k <;> simp
+    · apply BitVec.eq_of_getLsbD_eq
+      intro i hi
+      have hL : ((carryWord A B k <<< 1) ^^^ K).getLsbD i = BitVec.carry i A B k := by
+        cases i with
+        | zero => rw [BitVec.getLsbD_xor, shl1_bit_zero, hk0, BitVec.carry_zero, Bool.false_xor]
+        | succ n =>
+          rw [BitVec.getLsbD_xor, hk (n + 1) (by omega), shl1_bit_succ _ _ hi, Bool.xor_false]
+          exact carryWord_bit A B _ n (by omega)
+      simp only [BitVec.getLsbD_xor, BitVec.getLsbD_and, BitVec.getLsbD_zero] at hL ⊢
+      rw [hL, carryWord_bit A B k i hi, BitVec.carry_succ]
+      cases A.getLsbD i <;> cases B.getLsbD i <;> cases BitVec.carry i A B k <;> rfl
+  generalize hK : (if k then 1#64 else 0#64 : BitVec 64) = K at key ⊢
+  have key := key K rfl
+  have hk0 : K.getLsbD 0 = k := by rw [← hK]; cases k <;> rfl
+  have hk : ∀ i, 0 < i → K.getLsbD i = false := by
+    rw [← hK]; cases k
+    · exact zero_bits
+    · exact one_bits
+  -- the row, bit by bit, is the recurrence of the carries
+  have bits : ((B <<< 1 ^^^ S <<< 1) &&& (A <<< 1 ^^^ S <<< 1)) ^^^
+        (((A <<< 1 ^^^ B <<< 1) ^^^ S <<< 1) ^^^ (((A ^^^ B) ^^^ S) ^^^ K)) = 0#64 ↔
+      ∀ i, i < 64 → (A.getLsbD i ^^ B.getLsbD i ^^ S.getLsbD i) = BitVec.carry i A B k := by
+    constructor
+    · intro h i
+      have hb := fun j => congrArg (·.getLsbD j) h
+      simp only [BitVec.getLsbD_xor, BitVec.getLsbD_and, BitVec.getLsbD_zero] at hb
+      induction i with
+      | zero =>
+        intro _
+        have h0 := hb 0
+        simp only [shl1_bit_zero, hk0] at h0
+        rw [BitVec.carry_zero]
+        revert h0
+        cases A.getLsbD 0 <;> cases B.getLsbD 0 <;> cases S.getLsbD 0 <;> cases k <;> decide
+      | succ n ih =>
+        intro hn
+        have h1 := hb (n + 1)
+        have h2 := ih (by omega)
+        simp only [shl1_bit_succ _ _ hn, hk (n + 1) (by omega)] at h1
+        rw [BitVec.carry_succ, ← h2]
+        revert h1
+        cases A.getLsbD n <;> cases B.getLsbD n <;> cases S.getLsbD n <;> cases A.getLsbD (n + 1) <;>
+          cases B.getLsbD (n + 1) <;> cases S.getLsbD (n + 1) <;> decide
+    · intro h
+      apply BitVec.eq_of_getLsbD_eq
+      intro i hi
+      simp only [BitVec.getLsbD_xor, BitVec.getLsbD_and, BitVec.getLsbD_zero]
+      cases i with
+      | zero =>
+        have h0 := h 0 hi
+        rw [BitVec.carry_zero] at h0
+        simp only [shl1_bit_zero, hk0]
+        revert h0
+        cases A.getLsbD 0 <;> cases B.getLsbD 0 <;> cases S.getLsbD 0 <;> cases k <;> decide
+      | succ n =>
+        have h1 := h (n + 1) hi
+        rw [BitVec.carry_succ, ← h n (by omega)] at h1
+        simp only [shl1_bit_succ _ _ hi, hk (n + 1) (by omega)]
+        revert h1
+        cases A.getLsbD n <;> cases B.getLsbD n <;> cases S.getLsbD n <;> cases A.getLsbD (n + 1) <;>
+          cases B.getLsbD (n + 1) <;> cases S.getLsbD (n + 1) <;> decide
+  have hL : ∀ i, i < 64 → ((carryWord A B k <<< 1) ^^^ K).getLsbD i = BitVec.carry i A B k := fun i hi => by
+    cases i with
+    | zero => rw [BitVec.getLsbD_xor, shl1_bit_zero, hk0, BitVec.carry_zero, Bool.false_xor]
+    | succ n =>
+      rw [BitVec.getLsbD_xor, hk (n + 1) (by omega), shl1_bit_succ _ _ hi, Bool.xor_false]
+      exact carryWord_bit A B _ n (by omega)
+  have eq : S = A ^^^ B ^^^ ((carryWord A B k <<< 1) ^^^ K) ↔
+      ∀ i, i < 64 → (A.getLsbD i ^^ B.getLsbD i ^^ S.getLsbD i) = BitVec.carry i A B k := by
+    constructor
+    · intro h i hi
+      rw [← hL i hi]
+      conv => lhs; rw [h]
+      simp only [BitVec.getLsbD_xor]
+      cases A.getLsbD i <;> cases B.getLsbD i <;> simp
+    · intro h
+      apply BitVec.eq_of_getLsbD_eq
+      intro i hi
+      rw [BitVec.getLsbD_xor, hL i hi, ← h i hi, BitVec.getLsbD_xor]
+      cases A.getLsbD i <;> cases B.getLsbD i <;> cases S.getLsbD i <;> rfl
+  rw [bits, ← eq]
+  exact ⟨key S, fun h => h.trans (key _ rfl).symm⟩
+
+/-- Bit `i` of the word a sum row determines, from its sides without that word. -/
+def sumBit (P Q C : BitVec 64) : Nat → Bool
+  | 0 => (P.getLsbD 0 && Q.getLsbD 0) ^^ C.getLsbD 0
+  | i + 1 => ((P.getLsbD (i + 1) ^^ sumBit P Q C i) && (Q.getLsbD (i + 1) ^^ sumBit P Q C i)) ^^
+      (C.getLsbD (i + 1) ^^ sumBit P Q C i)
+
+def sumWord (P Q C : BitVec 64) : BitVec 64 :=
+  (BitVec.ofBoolListLE ((List.range 64).map (sumBit P Q C))).setWidth 64
+
+theorem sumWord_bit (P Q C : BitVec 64) (i : Nat) (hi : i < 64) : (sumWord P Q C).getLsbD i = sumBit P Q C i := by
+  rw [sumWord, BitVec.getLsbD_setWidth, BitVec.getLsbD_ofBoolListLE]
+  simp [hi, List.getD_eq_getElem?_getD]
+
+/-- The terms of `l` on `dst`. -/
+def termsOn (dst : Nat) (l : SlabLin) : List (Nat × SlabShiftOp) := l.terms.filter fun t => t.1 == dst
+
+/-- `dst` occurs once under `≪ 1` in each of `a` and `b`, and once bare and once under `≪ 1` in `c`. -/
+def sumDefines (dst : Nat) (r : SlabAndRow) : Bool :=
+  termsOn dst r.a == [(dst, .sll 1)] && termsOn dst r.b == [(dst, .sll 1)] &&
+    (termsOn dst r.c == [(dst, .sll 1), (dst, .id)] || termsOn dst r.c == [(dst, .id), (dst, .sll 1)])
+
+theorem eval_dropWord (dst : Nat) (l : SlabLin) (w : Nat → BitVec 64) :
+    l.eval w = (dropWord dst l).eval w ^^^ termsXor w (termsOn dst l) := by
+  rw [eval_eq, eval_eq (dropWord dst l), termsXor_split w (fun t => t.1 == dst) l.terms]
+  show l.constWord ^^^ (termsXor w (termsOn dst l) ^^^ termsXor w (dropWord dst l).terms) = l.constWord ^^^ _ ^^^ _
+  rw [BitVec.xor_assoc, BitVec.xor_comm (termsXor w (termsOn dst l))]
+
+theorem sum_unique {dst : Nat} {r : SlabAndRow} (h : sumDefines dst r = true) (w : Nat → BitVec 64) (hs : r.Sat w) :
+    w dst = sumWord ((dropWord dst r.a).eval w) ((dropWord dst r.b).eval w) ((dropWord dst r.c).eval w) := by
+  simp only [sumDefines, Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at h
+  obtain ⟨⟨ha, hb⟩, hc⟩ := h
+  have s1 : SlabShiftOp.eval (.sll 1) (w dst) = w dst <<< 1 := eval_sll 1 _ (by decide)
+  have ea := eval_dropWord dst r.a w
+  have eb := eval_dropWord dst r.b w
+  have ec := eval_dropWord dst r.c w
+  rw [ha, termsXor_cons, termsXor_nil, BitVec.xor_zero, s1] at ea
+  rw [hb, termsXor_cons, termsXor_nil, BitVec.xor_zero, s1] at eb
+  have ec : r.c.eval w = (dropWord dst r.c).eval w ^^^ (w dst <<< 1 ^^^ w dst) := by
+    rcases hc with hc | hc
+    · rw [ec, hc, termsXor_cons, termsXor_cons, termsXor_nil, BitVec.xor_zero, s1]; rfl
+    · rw [ec, hc, termsXor_cons, termsXor_cons, termsXor_nil, BitVec.xor_zero, s1, BitVec.xor_comm (SlabShiftOp.id.eval _)]; rfl
+  unfold SlabAndRow.Sat at hs
+  rw [ea, eb, ec] at hs
+  generalize (dropWord dst r.a).eval w = P at hs ⊢
+  generalize (dropWord dst r.b).eval w = Q at hs ⊢
+  generalize (dropWord dst r.c).eval w = C at hs ⊢
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  rw [sumWord_bit _ _ _ i hi]
+  have hb := fun j => congrArg (·.getLsbD j) hs
+  simp only [BitVec.getLsbD_xor, BitVec.getLsbD_and, BitVec.getLsbD_zero] at hb
+  induction i with
+  | zero =>
+    have h0 := hb 0
+    simp only [shl1_bit_zero] at h0
+    unfold sumBit
+    revert h0
+    cases P.getLsbD 0 <;> cases Q.getLsbD 0 <;> cases C.getLsbD 0 <;> cases (w dst).getLsbD 0 <;> decide
+  | succ n ih =>
+    have h1 := hb (n + 1)
+    simp only [shl1_bit_succ _ _ hi] at h1
+    unfold sumBit
+    rw [← ih (by omega)]
+    revert h1
+    cases P.getLsbD (n + 1) <;> cases Q.getLsbD (n + 1) <;> cases C.getLsbD (n + 1) <;> cases (w dst).getLsbD n <;>
+      cases (w dst).getLsbD (n + 1) <;> decide
+
 /-! ## A multiplication row determines its two result words -/
 
 /-- The word `l` is, when it is one bare word. -/
@@ -558,6 +735,8 @@ inductive Step where
   | mul (lo hi : Nat) (r : SlabMul64Row)
   | mcarry (dst m : Nat) (A B : SlabLin) (M K : BitVec 64) (rc rm : SlabAndRow)
   | ladd (dst a b : Nat) (K cin : BitVec 64) (r : SlabAndRow)
+  | read (dst : Nat) (addr : SlabLin) (rows : List (List (BitVec 64)))
+  | sum (dst : Nat) (r : SlabAndRow)
 
 def Step.dsts : Step → List Nat
   | .row dst _ => [dst]
@@ -566,6 +745,8 @@ def Step.dsts : Step → List Nat
   | .call _ _ outs => outs
   | .mcarry dst .. => [dst]
   | .ladd dst .. => [dst]
+  | .read dst .. => [dst]
+  | .sum dst _ => [dst]
 
 def Step.reads : Step → List Nat
   | .row dst r => rowReads dst r
@@ -574,12 +755,16 @@ def Step.reads : Step → List Nat
   | .mul _ _ r => linWords r.lhs ++ linWords r.rhs
   | .mcarry _ _ A B .. => linWords A ++ linWords B
   | .ladd _ a b .. => [a, b]
+  | .read _ addr _ => linWords addr
+  | .sum dst r => linWords (dropWord dst r.a) ++ linWords (dropWord dst r.b) ++ linWords (dropWord dst r.c)
 
 def Step.wf : Step → Bool
   | .row dst r => rowDefines dst r
   | .carry dst A B cin r => rowCarries dst A B cin r
   | .mul lo hi r => mulDefines lo hi r
   | .call .. => true
+  | .read .. => true
+  | .sum dst r => sumDefines dst r
   | .mcarry dst m A B M K rc rm => rowMCarries dst m A B M K rc rm
   | .ladd dst a b K cin r => laddRow a b K cin dst == r && cin &&& ~~~lane16Ones == 0#64
 
@@ -591,6 +776,8 @@ def Step.Holds (w : Nat → BitVec 64) : Step → Prop
   | .mul _ _ r => r.Sat w
   | .mcarry _ _ _ _ _ _ rc rm => rc.Sat w ∧ rm.Sat w
   | .ladd _ _ _ _ _ r => r.Sat w
+  | .sum _ r => r.Sat w
+  | .read dst addr rows => w dst = (rows.getD (addr.eval w).toNat []).getD 0 0#64
 
 def Step.exec (w : Nat → BitVec 64) : Step → Nat → BitVec 64
   | .row dst r => upd w dst (rowVal dst r w)
@@ -599,6 +786,8 @@ def Step.exec (w : Nat → BitVec 64) : Step → Nat → BitVec 64
   | .mul lo hi r => upd (upd w lo (mulLo r w)) hi (mulHi r w)
   | .mcarry dst _ A B M K _ _ => upd w dst (mcWord (A.eval w) (B.eval w) M K)
   | .ladd dst a b K cin _ => upd w dst (laddWord (w a) (w b ^^^ K) cin)
+  | .sum dst r => upd w dst (sumWord ((dropWord dst r.a).eval w) ((dropWord dst r.b).eval w) ((dropWord dst r.c).eval w))
+  | .read dst addr rows => upd w dst ((rows.getD (addr.eval w).toNat []).getD 0 0#64)
 
 def runSteps : List Step → (Nat → BitVec 64) → Nat → BitVec 64
   | [], w => w
@@ -752,6 +941,38 @@ theorem runSteps_eq (w : Nat → BitVec 64) : ∀ (ss : List Step) (known : Std.
           rcases contains_insAll _ _ _ hi with h1 | h1
           · exact absurd (List.mem_singleton.1 h1) hid
           · exact hk i h1
+      | sum dst r =>
+        have hA : (dropWord dst r.a).eval cur = (dropWord dst r.a).eval w := eval_congr fun j hj =>
+          hk j (hreads j (List.mem_append.2 (.inl (List.mem_append.2 (.inl hj)))))
+        have hB : (dropWord dst r.b).eval cur = (dropWord dst r.b).eval w := eval_congr fun j hj =>
+          hk j (hreads j (List.mem_append.2 (.inl (List.mem_append.2 (.inr hj)))))
+        have hC : (dropWord dst r.c).eval cur = (dropWord dst r.c).eval w := eval_congr fun j hj =>
+          hk j (hreads j (List.mem_append.2 (.inr hj)))
+        have hval := (sum_unique hwf w hs).symm
+        rw [← hA, ← hB, ← hC] at hval
+        show upd cur dst (sumWord ((dropWord dst r.a).eval cur) ((dropWord dst r.b).eval cur) ((dropWord dst r.c).eval cur)) i = w i
+        unfold upd
+        by_cases hid : i = dst
+        · subst hid
+          simp only [↓reduceIte]
+          exact hval
+        · simp only [hid, ↓reduceIte]
+          rcases contains_insAll _ _ _ hi with h1 | h1
+          · exact absurd (List.mem_singleton.1 h1) hid
+          · exact hk i h1
+      | read dst addr rows =>
+        have hA : addr.eval cur = addr.eval w := eval_congr fun j hj => hk j (hreads j hj)
+        have hval : (rows.getD (addr.eval cur).toNat []).getD 0 0#64 = w dst := by rw [hA]; exact hs.symm
+        show upd cur dst ((rows.getD (addr.eval cur).toNat []).getD 0 0#64) i = w i
+        unfold upd
+        by_cases hid : i = dst
+        · subst hid
+          simp only [↓reduceIte]
+          exact hval
+        · simp only [hid, ↓reduceIte]
+          rcases contains_insAll _ _ _ hi with h1 | h1
+          · exact absurd (List.mem_singleton.1 h1) hid
+          · exact hk i h1
     exact runSteps_eq w ss _ _ hrest (fun t ht => hh t (List.mem_cons_of_mem _ ht)) hnext
 
 /-! ## The definitions of a circuit -/
@@ -790,7 +1011,9 @@ the carry row of `dst`, instance
 quotient `q` and remainder `r`, or row `idx` is the carry row of `dst` whose carry in is its
 masked carries `m`, row `midx` the mask row (`mcarry`; `bmcarry` for template rows `j`, `jm` of
 one instance of a uniform block), or row `idx` is the one-row lane adder of `dst`
-(`ladd`; `bladd` for template row `j` of one instance). -/
+(`ladd`; `bladd` for template row `j` of one instance), or read `idx` of a public table gives `dst`
+the first word of its entry, or row `idx` determines the sum `dst` it has on both sides under `≪ 1`
+(`sumDefines`; `bsum` for template row `j` of one instance). -/
 inductive Def where
   | row (dst idx : Nat)
   | carry (dst idx : Nat)
@@ -803,6 +1026,9 @@ inductive Def where
   | bmcarry (dst m block inst j jm : Nat)
   | ladd (dst idx : Nat)
   | bladd (dst block inst j : Nat)
+  | read (dst idx : Nat)
+  | sum (dst idx : Nat)
+  | bsum (dst block inst j : Nat)
   deriving DecidableEq, Repr, Inhabited
 
 /-- The result words of a multiplication row whose result forms are bare words. -/
@@ -852,7 +1078,39 @@ theorem Circuit.blockRow_mem {c : Circuit} {k i j : Nat} {r : SlabAndRow} (h : c
     · cases h
   · cases h
 
+/-- Read `idx` as the definition of `dst`: its table is public and the first word it returns is `dst`. -/
+def readStep (c : SlabCircuit) (dst idx : Nat) : Option Step :=
+  match c.shoutReads[idx]? with
+  | some ⟨tid, addr, v :: _⟩ =>
+    match c.shoutTables[tid]? with
+    | some ⟨_, _, .publicTable rows⟩ => if bareWord? v = some dst then some (.read dst addr rows) else none
+    | _ => none
+  | _ => none
+
+theorem readStep_holds {c : SlabCircuit} {dst idx : Nat} {s : Step} (h : readStep c dst idx = some s)
+    {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hs : c.Sat pubIo w) : s.Holds w := by
+  unfold readStep at h
+  split at h
+  · rename_i tid addr v vs hr
+    split at h
+    · rename_i ab tw rows ht
+      split at h
+      · rename_i hv
+        cases h
+        obtain ⟨d, e, _, _, hval⟩ := hs.2.2.2.2 _ (List.mem_append.2 (.inr (List.mem_of_getElem? hr)))
+        have e : c.shoutTables[tid]? = some d := e
+        rw [ht] at e
+        cases e
+        have h0 := hval 0 (by simp)
+        have h0 : v.eval w = (rows.getD (addr.eval w).toNat []).getD 0 0#64 := h0
+        rw [bareWord?_eq hv, eval_word] at h0
+        exact h0
+      · cases h
+    · cases h
+  · cases h
+
 def Circuit.step (c : Circuit) (fn : Fns) : Def → Option Step
+  | .read dst idx => readStep c.base dst idx
   | .row dst idx => (c.base.andRows[idx]?).map (Step.row dst)
   | .carry dst idx => (c.base.andRows[idx]?).map (carryStep dst)
   | .call k f r =>
@@ -878,6 +1136,8 @@ def Circuit.step (c : Circuit) (fn : Fns) : Def → Option Step
     | some rc, some rm => some (mcarryStep dst m rc rm)
     | _, _ => none
   | .ladd dst idx => (c.base.andRows[idx]?).map (laddStep dst)
+  | .sum dst idx => (c.base.andRows[idx]?).map (Step.sum dst)
+  | .bsum dst k i j => (c.blockRow k i j).map (Step.sum dst)
   | .bladd dst k i j => (c.blockRow k i j).map (laddStep dst)
 
 def Circuit.steps (c : Circuit) (fn : Fns) : List Def → Option (List Step)
@@ -954,6 +1214,15 @@ theorem Circuit.step_holds (c : Circuit) (fn : Fns) {canon : Nat → List (BitVe
     simp only [Circuit.step, Option.map_eq_some_iff] at h
     obtain ⟨r, hr, rfl⟩ := h
     exact hs.1.2.2.1 r (List.mem_append.2 (.inr (List.mem_of_getElem? hr)))
+  | read dst idx => exact readStep_holds h hs.1
+  | sum dst idx =>
+    simp only [Circuit.step, Option.map_eq_some_iff] at h
+    obtain ⟨r, hr, rfl⟩ := h
+    exact hs.1.2.2.1 r (List.mem_append.2 (.inr (List.mem_of_getElem? hr)))
+  | bsum dst k i j =>
+    simp only [Circuit.step, Option.map_eq_some_iff] at h
+    obtain ⟨r, hr, rfl⟩ := h
+    exact hs.1.2.2.1 r (Circuit.blockRow_mem hr)
   | bladd dst k i j =>
     simp only [Circuit.step, Option.map_eq_some_iff] at h
     obtain ⟨r, hr, rfl⟩ := h
@@ -1055,6 +1324,7 @@ def Circuit.Ix.blockRow (x : Circuit.Ix) (k i j : Nat) : Option SlabAndRow :=
 
 /-- `Circuit.step`, reading the arrays. -/
 def Circuit.Ix.step (x : Circuit.Ix) (fn : Fns) : Def → Option Step
+  | .read dst idx => readStep x.c.base dst idx
   | .row dst idx => (x.rows[idx]?).map (Step.row dst)
   | .carry dst idx => (x.rows[idx]?).map (carryStep dst)
   | .call k f r =>
@@ -1080,6 +1350,8 @@ def Circuit.Ix.step (x : Circuit.Ix) (fn : Fns) : Def → Option Step
     | some rc, some rm => some (mcarryStep dst m rc rm)
     | _, _ => none
   | .ladd dst idx => (x.rows[idx]?).map (laddStep dst)
+  | .sum dst idx => (x.rows[idx]?).map (Step.sum dst)
+  | .bsum dst k i j => (x.blockRow k i j).map (Step.sum dst)
   | .bladd dst k i j => (x.blockRow k i j).map (laddStep dst)
 
 theorem Circuit.ix_blockRow (c : Circuit) (k i j : Nat) : c.ix.blockRow k i j = c.blockRow k i j := by
@@ -1095,7 +1367,9 @@ theorem Circuit.ix_step (c : Circuit) (fn : Fns) (d : Def) : c.ix.step fn d = c.
   | bcarry => simp only [Circuit.Ix.step, Circuit.step, Circuit.ix_blockRow]
   | bmcarry => simp only [Circuit.Ix.step, Circuit.step, Circuit.ix_blockRow]
   | bladd => simp only [Circuit.Ix.step, Circuit.step, Circuit.ix_blockRow]
+  | bsum => simp only [Circuit.Ix.step, Circuit.step, Circuit.ix_blockRow]
   | div => rfl
+  | read => rfl
   | _ => simp [Circuit.Ix.step, Circuit.step, Circuit.ix, List.getElem?_toArray]
 
 /-- Resolve and check each definition in turn, adding its words to `known`; the words known at
@@ -1199,7 +1473,7 @@ def Circuit.divisions (c : Circuit) : Array (Nat × Nat × Nat × Nat) := Id.run
   return out
 
 /-- An order of definitions from the words `inputs`, found by a work list: each row, call instance,
-multiplication row and division waits on its distinct unknown words, and each word lists who reads
+multiplication row, division and table read waits on its distinct unknown words, and each word lists who reads
 it. When a word becomes known its readers' counts drop; a row with one unknown word that it
 defines or carries, or two that are a carry word and its mask (`mcarryStep`), and an instance,
 multiplication row or division whose operands are known, is taken. Every row, instance and word is
@@ -1223,7 +1497,9 @@ def Circuit.schedule (c : Circuit) (inputs : List Nat) : List Def := Id.run do
   let nR := rows.size
   let nI := insts.size
   let nM := muls.size
-  let total := nR + nI + nM + divs.size
+  let nD := divs.size
+  let looks := c.base.shoutReads.toArray
+  let total := nR + nI + nM + nD + looks.size
   -- the mask rows `⟨d, M, m⟩`, by `(d, m)`
   let mut masks : Std.HashMap (Nat × Nat) Nat := {}
   for idx in [0:nR] do
@@ -1238,6 +1514,7 @@ def Circuit.schedule (c : Circuit) (inputs : List Nat) : List Def := Id.run do
   for (_, _, _, ins, _) in insts do waits := waits.push ins.eraseDups.toArray
   for m in muls do waits := waits.push (linWords m.lhs ++ linWords m.rhs).eraseDups.toArray
   for (_, _, nn, dd) in divs do waits := waits.push [nn, dd].eraseDups.toArray
+  for rd in looks do waits := waits.push (linWords rd.addr).eraseDups.toArray
   -- who reads each word, as offsets into one array
   let mut off : Array Nat := Array.replicate (n + 1) 0
   for ws in waits do
@@ -1296,6 +1573,12 @@ def Circuit.schedule (c : Circuit) (inputs : List Nat) : List Def := Id.run do
             | some (k, i, j) => .bladd dst k i j)
           newly := [dst]
           done := done.set! id true
+        else if sumDefines dst r then
+          defs := defs.push (match src with
+            | none => .sum dst id
+            | some (k, i, j) => .bsum dst k i j)
+          newly := [dst]
+          done := done.set! id true
       | [u, v] =>
         -- a carry row whose carry in is its own masked carries
         match r.c.terms with
@@ -1332,11 +1615,20 @@ def Circuit.schedule (c : Circuit) (inputs : List Nat) : List Def := Id.run do
           newly := [lo, hi]
       | none => pure ()
       done := done.set! id true
-    else
+    else if id < nR + nI + nM + nD then
       let (q, r, nn, dd) := divs[id - nR - nI - nM]!
       if !(known.getD q false && known.getD r false) then
         defs := defs.push (.div q r nn dd)
         newly := [q, r]
+      done := done.set! id true
+    else
+      let idx := id - nR - nI - nM - nD
+      match (looks[idx]!.vals.head?).bind bareWord? with
+      | some dst =>
+        if !known.getD dst false && (readStep c.base dst idx).isSome then
+          defs := defs.push (.read dst idx)
+          newly := [dst]
+      | none => pure ()
       done := done.set! id true
     for x in newly do
       if x < n && !known[x]! then
@@ -1410,6 +1702,9 @@ def encodeRun (c : Circuit) (inputs : List (Nat × Nat)) (ds : List Def) : ByteA
       | .bmcarry dst m k i j jm => u a [8, dst, m, k, i, j, jm]
       | .ladd dst idx => u a [9, dst, idx]
       | .bladd dst k i j => u a [10, dst, k, i, j]
+      | .read dst idx => u a [11, dst, idx]
+      | .sum dst idx => u a [12, dst, idx]
+      | .bsum dst k i j => u a [13, dst, k, i, j]
   return a
 
 /-- A carry row whose carry in is its own masked carries (`LatticePack.laneRows` on words

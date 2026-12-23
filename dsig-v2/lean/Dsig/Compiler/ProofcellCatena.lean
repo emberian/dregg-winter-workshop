@@ -4,25 +4,15 @@ import Dsig.Compiler.Rvsdg
 import Dsig.Compiler.SlottedEgraph
 import Dsig.Piop.Core
 
-/-! # `Dsig.Compiler.ProofcellCatena` — `Proofcell` 2-Cell Diagram-Pasting Soundness (Modulo Hypergraph Isomorphism) & `Catena` Capability/Region Invariants
+/-! # `Dsig.Compiler.ProofcellCatena`: pasting rewrites of optics, and linear capability wires
 
-Mechanizes the categorical proof-certificate and capability architecture in Lean `4.36.0`:
-1. **Strict Open-Hypergraph Isomorphisms (`HypergraphIso`, `checkHypergraphIso_sound`)**:
-   - Explicit bijections `(nodeMap, edgeMap)` preserving wire weights/sorts, edge labels, ordered
-     incidence `s, t`, and boundary legs `inPort, outPort` preserve both forward `evalFwd` AND
-     reverse-mode `evalRev` cotangent pullbacks!
-2. **`Proofcell` 2-Cell String-Diagram Certificates (`Rewrite2Cell`, `ProofCell`, `evalProofCell_preserves_denote`)**:
-   - Formalizes `Cell::R` (sound axiom rewrite `src => tgt`), `Cell::C0` (horizontal monoidal tensor
-     `⊗`), `Cell::C1` (horizontal sequential composition `;`), `Cell::C2` (vertical transitivity
-     modulo `HypergraphIso`!), and `Cell::Copy` (DAG sharing of subproofs).
-   - Proves `evalProofCell_preserves_denote`: every valid 2-cell diagram evaluates to a boundary-
-     preserving rewrite `src => tgt` whose forward semantics AND reverse-mode `AdjointOptic`
-     pairing are preserved identically!
-3. **`Catena` Linear Capabilities (`CapOwn` vs `CapRef`), Proof-Carrying `u64.gt` + `assert`, & Flat `!closure` Regions**:
-   - Enforces single-owner linear `cap.own` wires (`falsifier theorem falsifier_cap_own_duplicate_or_discard_rejected`),
-   - Proves `cmpGt_assert_sound` (`u64.gt` returning `(b, b=true -> x>y, b=false -> ¬(x>y))` composed
-     with `assert`), and flat `!closure` boundary-marker region discovery!
--/
+* `checkHypergraphIso_sound`: two one-layer open hypergraphs related by an accepted bijection of nodes and
+  edges have the same forward map.
+* `ProofCell` is a diagram of rewrites between optics: tensor, sequential composition, transitivity through
+  equal intermediate maps, and a shared sub-diagram. `evalProofCell_preserves_denote`: in a diagram whose
+  leaves and seams keep the forward map, so do its two ends. Nothing here is about the reverse maps.
+* `checkCapLinearity`: a wire of sort `capOwn` has one producer and one consumer and enters no discard edge.
+* `cmpGt_assert_sound`: an assertion on a comparison succeeds exactly when it holds. -/
 namespace Dsig.Compiler
 
 open Dsig.Piop
@@ -32,7 +22,7 @@ open CommRingOps LawfulCommRing
 set_option autoImplicit false
 attribute [local instance high] instBEqOfDecidableEq
 
-/-! ## 1. Open-Hypergraph Isomorphism & Denotational Invariance (`checkHypergraphIso_sound`) -/
+/-! ## 1. Isomorphic hypergraphs have the same forward map -/
 
 /-- Explicit isomorphism witness between two 1-layer `OpenHypergraph`s `G₁, G₂ : OpenHypergraph R W E I O`.
     (`nodePerm` and `nodeInv` witness a bijection on `Fin W`; `edgePerm` and `edgeInv` on `Fin E`). -/
@@ -75,9 +65,7 @@ private theorem finSum_equiv {R : Type} [LawfulCommRing R] :
     · have hne : j ≠ σ i := fun heq => hi (by rw [heq, hL i])
       simp [hi, hne]
 
-/-- **Isomorphism Invariance of `OpenHypergraph` Evaluation (`checkHypergraphIso_sound`)**:
-    Whenever `checkHypergraphIso iso G₁ G₂ = true`, `G₁` and `G₂` denote the **exact same** forward
-    operator `evalFwd 1 G₁ x = evalFwd 1 G₂ x` AND reverse cotangent pullback! -/
+/-- Hypergraphs related by an accepted isomorphism have the same forward map. -/
 theorem checkHypergraphIso_sound {R : Type} [LawfulCommRing R] [DecidableEq R]
     {W E I O : Nat} {iso : HypergraphIso W E} {G₁ G₂ : OpenHypergraph R W E I O}
     (hIso : checkHypergraphIso iso G₁ G₂ = true) (x : Vec R I) :
@@ -114,12 +102,7 @@ theorem checkHypergraphIso_sound {R : Type} [LawfulCommRing R] [DecidableEq R]
       fun heq => ht (by rw [← hnL (G₁.t e), heq, hnL (G₁.outPort o)])
     simp [ht, ht']
 
-/-! ## 2. `Proofcell` 2-Cell String-Diagram Certificates (`ProofCell`, `evalProofCell_preserves_denote`)
-
-Models `proofcell::Cell` (`R`, `C0` horizontal tensor, `C1` horizontal composition, `C2` vertical
-transitivity, `Copy` DAG sharing) over `AdjointOptic` morphisms, proving that ANY pasted 2-cell
-diagram built from denotation-preserving axiom cells `R` evaluates to a boundary-valid rewrite
-preserving BOTH forward evaluation AND exact linear-adjoint cotangent pullbacks! -/
+/-! ## 2. Diagrams of rewrites -/
 
 /-- A 1-cell morphism `Vec R A → Vec R B` packaged with its reverse-adjoint `AdjointOptic R A B`. -/
 abbrev Morph1 (R : Type) (A B : Nat) := AdjointOptic R A B
@@ -134,14 +117,9 @@ structure Rewrite2Cell (R : Type) (A B : Nat) where
   src : Morph1 R A B
   tgt : Morph1 R A B
 
-/-- Well-typed 2-cell pasting tree / DAG expression (`ProofCell R A B`):
-    * `axiomR rw`: primitive 2-cell `rw : src ⇒ tgt`,
-    * `refl m`: identity 2-cell `m ⇒ m`,
-    * `c0 p₁ p₂`: horizontal monoidal tensor `(f₁ ⇒ g₁) ⊗ (f₂ ⇒ g₂)`,
-    * `c1 p₁ p₂`: horizontal sequential composition `(f₁ ⇒ g₁) ; (f₂ ⇒ g₂)`,
-    * `c2 p₁ p₂ hBridge`: vertical transitivity `(f ⇒ h₁) • (h₂ ⇒ g)` where `OpticDenoteEq h₁ h₂`
-      (instantiated either by syntactic equality `h₁ = h₂` or by `checkHypergraphIso_sound`!),
-    * `letCopy shared body`: `Cell::Copy` DAG sharing of a derived 2-cell across multiple uses! -/
+/-- A diagram of rewrites: a leaf, the identity on `m`, the tensor `c0`, the sequential composition `c1`, the
+transitivity `c2` (its middle maps are compared in `ProofCellSound`), and `letCopy`, which uses the result of
+one diagram several times in another. -/
 inductive ProofCell (R : Type) : Nat → Nat → Type 1 where
   | axiomR {A B : Nat} (rw : Rewrite2Cell R A B) : ProofCell R A B
   | refl {A B : Nat} (m : Morph1 R A B) : ProofCell R A B
@@ -192,11 +170,7 @@ def ProofCellSound {R : Type} : {A B : Nat} → ProofCell R A B → Prop
     ProofCellSound shared ∧
     (∀ rw, OpticDenoteEq rw.src rw.tgt → ProofCellSound (use rw))
 
-/-- **Master `Proofcell` 2-Cell Diagram-Pasting Theorem (`evalProofCell_preserves_denote`)**:
-    Every sound 2-cell string diagram (`C0` tensor, `C1` sequential, `C2` vertical modulo
-    `HypergraphIso`, `Copy` DAG sharing) evaluates to a rewrite `src ⇒ tgt` with identical forward
-    denotation `OpticDenoteEq src tgt` AND identical cotangent inner products whenever `src`, `tgt`
-    are linear adjoints! -/
+/-- The two ends of a sound diagram have the same forward map. -/
 theorem evalProofCell_preserves_denote {R : Type} :
     ∀ {A B : Nat} (p : ProofCell R A B),
       ProofCellSound p →
@@ -222,15 +196,14 @@ theorem evalProofCell_preserves_denote {R : Type} :
     evalProofCell_preserves_denote (use (evalProofCell shared)) (h.2 (evalProofCell shared)
       (evalProofCell_preserves_denote shared h.1))
 
-/-- `C2` vertical bridge directly from `checkHypergraphIso`: two 1-layer `OpenHypergraph`s certified
-    by `checkHypergraphIso iso G₁ G₂ = true` satisfy `OpticDenoteEq` for `ProofCell.c2`! -/
+/-- An accepted isomorphism is a seam for `ProofCell.c2`. -/
 theorem hypergraphIso_c2_seam_sound {R : Type} [LawfulCommRing R] [DecidableEq R]
     {W E I O : Nat} {iso : HypergraphIso W E} {G₁ G₂ : OpenHypergraph R W E I O}
     (hIso : checkHypergraphIso iso G₁ G₂ = true) :
     OpticDenoteEq (toAdjointOptic 1 G₁) (toAdjointOptic 1 G₂) :=
   fun x => checkHypergraphIso_sound hIso x
 
-/-! ## 3. `Catena` Linear `cap.own` / `cap.ref` Capabilities, Proof-Carrying `u64.gt` + `assert`, & `!closure` Regions -/
+/-! ## 3. Capability wires and checked comparisons -/
 
 inductive CapSort where
   | val
@@ -266,8 +239,7 @@ def discardedCapOwn (g : FlatCapGraph) : Bool :=
   g.edges.any fun e =>
     e.isDiscard && e.sources.any (fun u => g.wireSorts[u]? == some .capOwn)
 
-/-- Static `cap.own` capability checker: every `CapSort.capOwn` wire must have exact producer count `1`,
-    exact consumer count `1`, and must NEVER enter a discard hyperedge! -/
+/-- Every `capOwn` wire has one producer and one consumer, and none enters a discard edge. -/
 def checkCapLinearity (g : FlatCapGraph) : Bool :=
   !discardedCapOwn g &&
   (List.range g.wireSorts.length).all fun w =>
@@ -285,10 +257,8 @@ theorem checkCapLinearity_sound {g : FlatCapGraph} (h : checkCapLinearity g = tr
   simp [List.getElem?_eq_getElem hw, hOwn] at hwAll
   exact hwAll
 
-/-- `theorem` (`falsifier_cap_own_duplicate_or_discard_rejected`):
-    1. Duplicating a `cap.own` wire across two consumer edges (`consumers = 2`), OR
-    2. Feeding a `cap.own` wire into a discard edge (`isDiscard = true`),
-    is rejected by `checkCapLinearity` (`= false`), while `cap.ref` allows shared reads (`= true`)! -/
+/-- An owned wire read twice, or discarded, is refused; a shared reference read twice and an owned wire passed
+on once are accepted. -/
 theorem falsifier_cap_own_duplicate_or_discard_rejected :
     let dupOwn : FlatCapGraph := {
       wireSorts := [.capOwn, .val, .val]
@@ -321,8 +291,7 @@ theorem falsifier_cap_own_duplicate_or_discard_rejected :
   dsimp only
   decide
 
-/-- Proof-carrying comparison `u64.gt : (x, y) → (b : Bool) × (b = true → y < x) × (b = false → ¬(y < x))`
-    paired with partial `assertBool` (`Option` crash semantics when `b = false`), matching `Catena`! -/
+/-- The result of `y < x` with what each value of it means, as Catena's `u64.gt` returns. -/
 structure CmpGtResult (x y : Nat) where
   flag : Bool
   whenTrue : flag = true → y < x

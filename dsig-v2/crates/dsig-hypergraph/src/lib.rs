@@ -42,8 +42,8 @@
 //! * [`veiled_region`]: the same region kernels and `Umem` steps over hidden port cells: lookups
 //!   lowered to committed one-hot selectors, proved by the masked reverse-adjoint sumcheck, pages
 //!   held as carried zero-knowledge WHIR commitments, no ported word shown to the verifier.
-//! * [`slotted_egraph`]: Slotted E-Graphs + Cranelift-style Acyclic E-Graphs (`AeGraph`),
-//!   multi-backend cost-model extraction, and RFC 8949 §4.2 `dCBOR` certificates (`EqSatCert`).
+//! * [`slotted_egraph`]: equality saturation over region terms with slots, extraction by cost, and
+//!   certificates of the result (`EqSatCert`).
 //!
 //! Every polynomial commitment is `dsig-whir`; every challenge comes from `dsig_field::Transcript`.
 

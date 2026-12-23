@@ -109,7 +109,10 @@
 //! Lean `mcarry_unique`) and `8 dst m block instance row mrow` (the same for template rows `row`,
 //! `mrow` of one instance of a uniform block), `9 dst idx` (flat AND row `idx` is the one-row lane
 //! adder of `dst = A + B + cin` in 16-bit lanes, Lean `laddRow` / `ladd_unique`) and
-//! `10 dst block instance row` (the same for a template row).
+//! `10 dst block instance row` (the same for a template row), `11 dst idx` (flat read `idx`, of a
+//! public table, gives `dst` the first word of the entry at its address; Lean `readStep`), `12 dst idx`
+//! and `13 dst block instance row` (a flat or template row with `dst` under `<< 1` on both sides, the one-row
+//! adder of `dst`; Lean `sumDefines` / `sum_unique`).
 //! Lean `Circuit.run_eq` says the result is the witness whenever the circuit has one with those
 //! input words; [`LoadedSlabCircuit::check_witness`] still decides whether it has.
 //!
@@ -895,6 +898,18 @@ fn port_pieces(b: &SlabArxBlock, co: &ArxCo<'_>, layout: &Layout) -> Vec<Vec<(us
         .collect()
 }
 
+/// The word `s` with `(a ^ s << 1) & (b ^ s << 1) = c ^ s << 1 ^ s`: bit `i + 1` of `s` is fixed by bit `i`
+/// (Lean `sumWord`).
+fn sum_from_row(a: u64, b: u64, c: u64) -> u64 {
+    let (mut s, mut below) = (0, 0);
+    for i in 0..64 {
+        let bit = |x: u64| x >> i & 1;
+        below ^= ((bit(a) ^ below) & (bit(b) ^ below)) ^ bit(c);
+        s |= below << i;
+    }
+    s
+}
+
 /// `dst` of a one-row lane adder from its sides read with `dst` zero: `a = sll16(B, 1)`,
 /// `b = sll16(A, 1)`, `c = sll16(A ^ B, 1) ^ A ^ B ^ cin`, `cin` at lanes' first bits. Bits 0..14
 /// of each lane of `A` and `B` are the shifted sides; `c ^ a ^ b = A ^ B ^ cin` gives each lane's
@@ -1540,9 +1555,7 @@ impl LoadedSlabCircuit {
     /// module docs) in order. Input `k` of the file takes `values[source_k]`. The result is not
     /// checked here: [`Self::check_witness`] decides whether it satisfies the circuit.
     pub fn run(&self, slrn: &[u8], values: &[u64]) -> Result<Vec<u64>, SlabCircuitError> {
-        if !self.projections.is_empty() {
-            return Err(SlabCircuitError::Unsupported("run needs a circuit without projection words"));
-        }
+        let block_reads: usize = self.blocks.iter().map(|b| b.count * b.reads.len()).sum();
         let block_rows: usize = self.blocks.iter().map(|b| b.count * b.and_rows.len()).sum();
         let flat_rows = self.and_rows - block_rows;
         let mut r = Reader { bytes: slrn, pos: 0 };
@@ -1595,6 +1608,30 @@ impl LoadedSlabCircuit {
                         let sum = x.wrapping_add(y).wrapping_add(c & 1);
                         (x & y) | ((x ^ y) & !sum)
                     };
+                }
+                kind @ (12 | 13) => {
+                    let dst = r.u32()?;
+                    if dst >= self.num_words {
+                        return Err(SlabCircuitError::Malformed("run definition out of range"));
+                    }
+                    w[dst] = 0;
+                    let [a, b, c] = if kind == 12 {
+                        let idx = r.u32()?;
+                        if idx >= flat_rows {
+                            return Err(SlabCircuitError::Malformed("run definition out of range"));
+                        }
+                        self.system.eval_flat_row(idx, &w)
+                    } else {
+                        let (block, instance, row) = (r.u32()?, r.u32()?, r.u32()?);
+                        let Some(blk) = self.system.blocks.get(block) else {
+                            return Err(SlabCircuitError::Malformed("run block out of range"));
+                        };
+                        if instance >= blk.count || row >= blk.template_rows() {
+                            return Err(SlabCircuitError::Malformed("run block definition out of range"));
+                        }
+                        blk.eval_instance_row(instance, row, &w)
+                    };
+                    w[dst] = sum_from_row(a, b, c);
                 }
                 kind @ (9 | 10) => {
                     // The one-row lane adder of `dst = A + B + cin` (Lean `laddRow`, `ladd_unique`):
@@ -1671,6 +1708,22 @@ impl LoadedSlabCircuit {
                     }
                     let (x, y) = (w[n], w[d]);
                     (w[q], w[rem]) = if y == 0 { (0, 0) } else { (x / y, x % y) };
+                }
+                11 => {
+                    let (dst, idx) = (r.u32()?, r.u32()?);
+                    let Some(rd) = self.reads.get(block_reads.saturating_add(idx)) else {
+                        return Err(SlabCircuitError::Malformed("run read out of range"));
+                    };
+                    let table = &self.tables[rd.table];
+                    if dst >= self.num_words || rd.vals.first() != Some(&dst) || !matches!(table.source, TableSource::Public(_)) {
+                        return Err(SlabCircuitError::Malformed("run read is not on its word"));
+                    }
+                    let addr = match rd.addr.checked_sub(self.num_words) {
+                        None => w[rd.addr],
+                        Some(k) => self.projections[k].eval(&w),
+                    };
+                    // An address past the table has no satisfying witness; the check refuses it.
+                    w[dst] = if addr >> table.addr_bits == 0 { table.entry(&w, addr as usize, 0) } else { 0 };
                 }
                 1 => {
                     let (block, instance) = (r.u32()?, r.u32()?);

@@ -45,6 +45,11 @@ root = "Dsigc"
 name = "futamura-emit"
 root = "FutamuraEmit"
 
+# Programs compiled through LCNF, RVSDG and WRegion (dsig-v2/crates/dsig-slab/descriptors/structured_*).
+[[lean_exe]]
+name = "structured-emit"
+root = "StructuredEmit"
+
 # Curve circuits and witness recipes for dsig-v2/crates/dsig-curves/artifacts.
 [[lean_exe]]
 name = "dsig-curves-emit"

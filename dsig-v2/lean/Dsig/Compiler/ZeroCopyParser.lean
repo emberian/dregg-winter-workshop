@@ -1,23 +1,16 @@
 import Dsig.Compiler.WRegion
 import Dsig.Automata.Compositional
 
-/-! # `Dsig.Compiler.ZeroCopyParser`: 3-primitive Lean-verified zero-copy parser kit
+/-! # `Dsig.Compiler.ZeroCopyParser`: parser primitives over `WRegion`
 
-Implements and verifies the three reusable zero-copy parser primitives over `WRegion` and the
-unified binary spine:
-
-1. **`SliceView`**: `O(1)` unaligned subword read of `1..=8` bytes at an arbitrary byte offset
-   `off` using only `2` aligned `Word64` `ShoutRead`/`Twist` lookups + shift-combine
-   (`sliceView_sound`), replacing `O(N)` barrel-shifter muxes.
-2. **`BijectiveTlv`**: Cinderella/Longfellow angelic skeleton verification for `ASN.1 DER`
-   (`X.509`), `RFC 8949 §4.2 dCBOR`, and `RFC 8446 §5.2 TLS 1.3` records in `O(T)` `SliceView`
-   reads with canonical minimal-length enforcement, container depth-stack invariants, bijective
-   cursor coverage, and explicit parsed-field extraction (`extractTlvFields`, `bijectiveTlv_sound`).
-3. **`ShoutDfa`**: Table-driven byte automaton (`s_{i+1} = T_DFA[s_i || byte_i]` in 1 `Shout`
-   lookup per byte) with machine-checked characteristic-2 exact 1-hotness guard
-   (`e1 = 1 ∧ e2 = 0`, `char2OneHot4_iff_weight_one`, rejecting Hamming-weight-3 forgery),
-   explicit trace extractor, and soundness/completeness (`shoutDfa_sound`, `shoutDfa_complete`).
--/
+* `SliceView`: 1 to 8 bytes at any byte offset, from two aligned word lookups and a shift
+  (`sliceView_sound`).
+* `BijectiveTlv`: checks a parse of nested tag-length-value records (DER, dCBOR, TLS records) that the prover
+  supplies: minimal lengths, container depth, and a cursor that covers the input once
+  (`extractTlvFields`, `bijectiveTlv_sound`).
+* `ShoutDfa`: a byte automaton with one table lookup per byte. `char2OneHot4_iff_weight_one` is the check over
+  characteristic 2 that a selector of four bits has weight one, which a parity test alone would also pass at
+  weight three (`shoutDfa_sound`, `shoutDfa_complete`). -/
 
 namespace Dsig.Compiler.ZeroCopyParser
 

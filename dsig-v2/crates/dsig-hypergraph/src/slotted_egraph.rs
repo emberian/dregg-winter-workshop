@@ -1,32 +1,20 @@
-//! Slotted E-Graphs, Cranelift-style Acyclic E-Graphs (`AeGraph`), Multi-Backend
-//! Cost Extraction, and RFC 8949 §4.2 Deterministic CBOR (`dCBOR`) Equality-Saturation Certificates.
+//! Slotted e-graphs: equality saturation over region terms, extraction by cost, and certificates.
 //!
-//! ### Architecture
-//! 1. **Slotted E-Graphs (PLDI 2025 style)**:
-//!    Every e-class `c` is parameterized by canonical local parameter slots `0..arity(c)`.
-//!    References are [`AppliedId`]s `(ClassId, Vec<SlotId>)` pairing an e-class with an explicit
-//!    caller-slot argument list. Children of an e-node have their slot arguments canonicalized in
-//!    first-occurrence order (`shape`), so subgraphs under distinct region binders or `γ`-arms
-//!    share one canonical equivalence class without de Bruijn index shifting blowup.
-//! 2. **Proof-Relevant Slotted Union-Find**:
-//!    Merging `AppliedId(c1, args1)` with `AppliedId(c2, args2)` records the exact slot injection /
-//!    bijection `slot_map: S(rep) -> S(child)` (shrinking slots cleanly when algebraic annihilators
-//!    like `0 * x -> 0`, `x - x -> 0`, or constant `γ`-muxes eliminate redundant wires), and
-//!    detects/rejects unsound slot permutations.
-//! 3. **Cranelift-Style Acyclic E-Graph (`AeGraph`) & Multi-Backend Extractor (`CostModel`)**:
-//!    Supports both single-pass scoped acyclic e-graph construction and full relational rewrite
-//!    saturation, extracting minimal-cost RVSDG / `OpenHypergraph` circuits priced across:
-//!    - `OpticGkr`: `0` committed intermediate cells on pure dataflow subgraphs,
-//!    - `Shout { d, log_b }`: bit-priced `d * B` per-query indicator cost (`d * B < 128` crossover),
-//!    - `ShapeBLogUp`: word-priced multiplicity `LogUp`,
-//!    - `PronySyndrome`: `2m` power-sum syndromes for ultra-sparse (`2m < K`) active support.
-//! 4. **Deterministic CBOR (`dCBOR`) Certificate Codec**:
-//!    Serializes and validates [`EqSatCert`] in strict RFC 8949 §4.2 canonical form.
+//! An e-class is parameterised by local slots `0..arity`; a reference to it is an [`AppliedId`], the class with
+//! the caller's slots for them. Children are numbered in order of first use (`shape`), so the same subterm under
+//! different binders or conditional arms is one class. A union records the slot map between the two classes and
+//! refuses one that would permute the slots of an operation that is not symmetric; a rule that erases a subterm
+//! drops its slots.
+//!
+//! [`AeGraph`] builds in one pass without saturation. Extraction minimises a [`CostModel`], which prices lookup
+//! tables by the backend that would prove them. [`EqSatCert`] is the chain of steps from the source to the
+//! result in canonical dCBOR, by rules whose soundness is Lean's `Dsig.Compiler.checkSlottedStep_sound`.
+//! The Lean checker also has rules this crate does not search for (common factors) and operations it does not
+//! represent (`prim1`, `prim2`); `Dsig.Compiler.RvsdgRewrite` finds those.
 
 use std::collections::HashMap;
 
 use dsig_field::Fp;
-
 
 pub type SlotId = u32;
 pub type ClassId = u32;
@@ -145,7 +133,7 @@ impl CostModel {
     }
 }
 
-/// Proof-relevant rewrite rule tags recorded inside [`EqSatCert`] (aligned 1-to-1 with Lean's `SlottedStepRule`).
+/// Proof-relevant rewrite rule tags recorded inside [`EqSatCert`] (each a rule of Lean's `SlottedStepRule`, which has more).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CertRule {
     AddZeroRight,
