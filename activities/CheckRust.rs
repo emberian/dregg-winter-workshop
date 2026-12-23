@@ -5,6 +5,14 @@ use std::collections::BTreeSet;
 use std::fmt::Write;
 use std::{fs, path::Path, process::Command};
 
+// The settlement of a SolanaSquared batch, which solana-squared-node compiles as it is here.
+mod settlement {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../panzk/crates/solana-squared-node/src/l1_settlement.rs"
+    ));
+}
+
 type Ask<'a> = dyn FnMut(&'static str) -> Result<bool, &'static str> + 'a;
 type Runner = fn(&mut Ask<'_>) -> Result<bool, &'static str>;
 
@@ -194,6 +202,7 @@ fn kernel(audit: Audit) {
                     "Resources",
                     "Projection",
                     "Delivery",
+                    "Settlement",
                     "Main",
                 ][..],
             ),
@@ -241,6 +250,12 @@ fn native_calls_match_lean() {
     });
     audit.compare("observer", "Lease", "Projection.observer", |f| {
         observer(|op| f(label(op, op.name())))
+    });
+    audit.compare("worked", "Settlement", "Settlement.worked", |f| {
+        settlement::worked(|op| f(label(op, op.name())))
+    });
+    audit.compare("vouched", "Settlement", "Settlement.vouched", |f| {
+        settlement::vouched(|op| f(label(op, op.name())))
     });
     audit.capacity();
     eprintln!(

@@ -21,7 +21,7 @@ roots = ["ExitLiquidity", "RecoveryRights"]
 
 [[lean_lib]]
 name = "ActivityAudit"
-roots = ["Core", "Native", "Lease", "Delivery", "Handoff", "Safety", "Projection", "Recovery", "Resources", "Conditional", "Main", "Audit", "ConditionalAudit", "ChargedLease", "ChargedLeaseAudit", "LeaseArguments", "ChargedProjection", "Statement", "StatementAudit", "PrivateContinuation", "PrivateContinuationAudit", "PrivateTrace", "PortableAnswer"]
+roots = ["Core", "Native", "Lease", "Delivery", "Handoff", "Safety", "Projection", "Recovery", "Resources", "Settlement", "Conditional", "Main", "Audit", "ConditionalAudit", "ChargedLease", "ChargedLeaseAudit", "LeaseArguments", "ChargedProjection", "Statement", "StatementAudit", "PrivateContinuation", "PrivateContinuationAudit", "PrivateTrace", "PortableAnswer"]
 
 [[lean_exe]]
 name = "lease-decision"

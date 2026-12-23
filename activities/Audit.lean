@@ -7,6 +7,7 @@ import Resources
 import Safety
 import Recovery
 import Handoff
+import Settlement
 
 -- Deliberately name the endpoints. Adding a theorem over an unrelated model
 -- does not change this audit unless it is a dependency of an endpoint here.
@@ -64,3 +65,14 @@ import Handoff
 #assert_std_axioms Resources.capacity_exact
 #assert_std_axioms Resources.capacity_edge
 #assert_std_axioms Resources.admitted_prefix
+#assert_std_axioms Settlement.checked
+#assert_std_axioms Settlement.sent_when_allowed
+#assert_std_axioms Settlement.ends_clean
+#assert_std_axioms Settlement.work_is_kept
+#assert_std_axioms Settlement.one_account
+#assert_std_axioms Settlement.settled_once
+#assert_std_axioms Settlement.history_allowed
+#assert_std_axioms Settlement.one_of_others
+#assert_std_axioms Settlement.willing_answers
+#assert_std_axioms Settlement.restart_settles
+#assert_std_axioms Settlement.restart_finds

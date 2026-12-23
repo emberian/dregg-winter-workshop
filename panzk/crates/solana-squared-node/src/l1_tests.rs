@@ -94,7 +94,7 @@ fn next(l: &impl L1Adapter, vault: Address, post: Digest, exits: &[Exit]) -> Hea
 }
 
 fn settle(h: &Header, cert: Certificate, as_operator: bool) -> L1Action {
-    L1Action::SettleBatch { header: *h, cert, as_operator, check_account: None }
+    L1Action::SettleBatch { header: *h, cert, as_operator }
 }
 
 fn refused(r: Result<u64, String>, why: &str) {
@@ -132,7 +132,7 @@ fn a_committee_vault_over_http() {
     let exits = [Exit::pay([0xE0; 32], 100), Exit::pay([0xE1; 32], 2_000_000)];
     let h = next(&l, vault, [9; 50], &exits);
     refused(l.execute_action(&settle(&h, n.certify(&h, &[0, 1]), true)), "a quorum of 3");
-    refused(l.execute_action(&settle(&h, n.certify(&h, &[0, 1, 2]), false)), DENIED);
+    refused(l.execute_action(&settle(&h, n.certify(&h, &[0, 1, 2]), false)), "the operator's to settle");
     let mut other = h;
     other.exits_total += 1;
     refused(l.execute_action(&settle(&other, n.certify(&h, &[0, 1, 2]), true)), "a quorum of 3");
@@ -152,6 +152,10 @@ fn a_committee_vault_over_http() {
     assert_eq!(l.balance(&exits[1].recipient).unwrap(), 2_000_000);
     refused(l.execute_action(&claim(1)), "all it pays is claimed");
     // The settlement closed the records of the deposits it took in, and the last claim the batch's.
+    // Asked for again, it is settled, and another in its place is not.
+    l.execute_action(&settle(&h, n.certify(&h, &[0, 1, 2]), true)).unwrap();
+    let other = Header { post_state: [8; 50], ..h };
+    refused(l.execute_action(&settle(&other, n.certify(&other, &[0, 1, 2]), true)), "does not follow the vault");
     let records = [(vault::DEPOSIT_SEED, 0), (vault::DEPOSIT_SEED, 1), (vault::BATCH_SEED, 0)].map(|(seed, i)| l.record(seed, i));
     assert!(l.rpc.accounts(&records).unwrap().iter().all(|r| r.as_ref().is_none_or(|r| r.lamports == 0)));
 
@@ -421,6 +425,182 @@ fn a_vault_that_checks_proofs_settles_by_one() {
     println!("a batch settled by its proof of {} bytes: {units} units", 8 * proof_words.len());
     assert_eq!(l.observe_vault().unwrap().state, after.commitment());
     everybody_leaves(&n, &l, &|n| l.warp_slots(n).unwrap(), &after, &keys, &h, &exits);
+
+    // Another vault like it, whose L1 answers no transaction. Somebody sent lamports to where the check will be.
+    let calm = n.open();
+    calm.deposit(20_000_000, &solana_key(&A), None).unwrap();
+    calm.airdrop(&calm.check_address().unwrap().0.to_bytes(), calm.rpc.rent_exempt_minimum(0).unwrap()).unwrap();
+    let (whole, _) = settles_when_nothing_is_answered(&n, &calm, &by_proof(&h, &proof_words), Loses::Answers);
+    // And one that takes every other transaction only.
+    let calm = n.open();
+    calm.deposit(20_000_000, &solana_key(&A), None).unwrap();
+    assert_eq!(settles_when_nothing_is_answered(&n, &calm, &by_proof(&h, &proof_words), Loses::Both).0, whole);
+    println!("a batch settled by its proof in {whole} transactions, stopped at each");
+    // A check that is of another proof is closed, and the batch settles by its own.
+    let calm = n.open();
+    calm.deposit(20_000_000, &solana_key(&A), None).unwrap();
+    for k in [&vk_words, &programs.book] {
+        calm.seal_key(k).unwrap();
+    }
+    let cut = n.cutting(&calm, Loses::Answers);
+    (0..8).for_each(|_| drop(cut.execute_action(&by_proof(&h, &bad)).unwrap_err()));
+    let mut other = proof_words.clone();
+    other[machine::written_from(&vk_words)] ^= 1;
+    (0..12).for_each(|_| drop(cut.execute_action(&by_proof(&h, &other)).unwrap_err()));
+    calm.execute_action(&by_proof(&h, &proof_words)).unwrap();
+    assert!(calm.account(&calm.check_address().unwrap().0).unwrap().is_none());
+}
+
+/// What an L1 does with the transactions it does not answer.
+#[derive(Clone, Copy, PartialEq)]
+enum Loses {
+    /// It carries them out.
+    Answers,
+    /// It carries out every second one.
+    Both,
+}
+
+/// An L1 that answers no transaction.
+struct Silent {
+    l1: Arc<LiteSvmRpc>,
+    loses: Loses,
+    seen: AtomicU64,
+    /// Transactions that landed.
+    landed: AtomicU64,
+}
+
+impl L1Rpc for Silent {
+    fn accounts(&self, keys: &[Pubkey]) -> Result<Vec<Option<L1Account>>, String> {
+        self.l1.accounts(keys)
+    }
+    fn data_prefix(&self, key: &Pubkey, len: usize) -> Result<Option<Vec<u8>>, String> {
+        self.l1.data_prefix(key, len)
+    }
+    fn rent_exempt_minimum(&self, len: usize) -> Result<u64, String> {
+        self.l1.rent_exempt_minimum(len)
+    }
+    fn latest_blockhash(&self) -> Result<Hash, String> {
+        self.l1.latest_blockhash()
+    }
+    fn submit(&self, tx: &VersionedTransaction) -> Result<u64, Unlanded> {
+        let n = self.seen.fetch_add(1, Ordering::Relaxed);
+        if self.loses == Loses::Answers || n % 2 == 1 {
+            self.l1.submit(tx)?;
+            self.landed.fetch_add(1, Ordering::Relaxed);
+        }
+        Err(Unlanded::Unanswered("no answer".into()))
+    }
+}
+
+impl Net {
+    /// A client of the same keys whose L1 answers no transaction.
+    fn cutting(&self, l: &InMemoryLiteSvmL1, loses: Loses) -> VaultClient<Silent> {
+        let key = |k: &str| Some(Arc::new(load_solana_keypair(self.keys.join(k)).unwrap()));
+        let rpc = Silent { l1: l.rpc.clone(), loses, seen: 0.into(), landed: 0.into() };
+        VaultClient::new(Arc::new(rpc), &self.manifest, key("payer.key"), key("operator.key")).unwrap()
+    }
+}
+
+/// Every attempt is stopped by its first transaction. Each goes on from the one before, so together they send what one would that nothing stops: `(n, attempts)`
+/// for `n` transactions, and the payer is out no rent.
+fn settles_when_nothing_is_answered(n: &Net, l: &InMemoryLiteSvmL1, a: &L1Action, loses: Loses) -> (u64, u64) {
+    let cut = n.cutting(l, loses);
+    let mut attempts = 1;
+    while let Err(e) = cut.execute_action(a) {
+        assert!(e.contains("no answer"), "{e}");
+        attempts += 1;
+        assert!(attempts < 1_000);
+    }
+    // The last one had only the deposits' records to close, and whether that lands does not matter.
+    let landed = cut.rpc.landed.load(Ordering::Relaxed) - u64::from(loses == Loses::Answers);
+    assert_eq!(attempts - 1, if loses == Loses::Both { 2 * landed } else { landed });
+    for left in [cut.check_address().unwrap().0, cut.run_address(u64::MAX).unwrap()] {
+        assert!(l.account(&left).unwrap().is_none_or(|a| a.owner != l.program_id), "an account is left");
+    }
+    (landed, attempts)
+}
+
+/// The payer of a run stops at every transaction; one that stopped after the vault settled, or in the run of another batch, leaves an account that the
+/// next attempt closes; and when the operator is gone for good, somebody else settles the batch from nothing.
+#[test]
+fn a_run_goes_on_where_it_stopped() {
+    let (n, ledger, keys) = step_net(|_| L1ExecutionKind::StepLedgerRun);
+    let exits = [Exit::pay([0xE1; 32], 1_000_000)];
+    let b = batch(&n.manifest, &ledger, &keys, &exits[0].recipient);
+    let open = || {
+        let l = n.open();
+        l.deposit(20_000_000, &solana_key(&A), None).unwrap();
+        let h = next(&l, l.vault_address, b.ledger().commitment(), &exits);
+        (l, h)
+    };
+    let run = |h: &Header, as_operator, items: Vec<Vec<u8>>| L1Action::SettleLedgerRun {
+        header: *h,
+        cert: n.certify(h, &[0, 1, 2]),
+        as_operator,
+        opening: ledger.l1_opening(),
+        items,
+    };
+    let items = b.l1_items(RUN_PAIRS).unwrap();
+    // It is made, given its items, settled by, and closed.
+    let sends = pack_items(&items).len() as u64 + 3;
+    for loses in [Loses::Answers, Loses::Both] {
+        let (l, h) = open();
+        let payer = l.payer().unwrap().pubkey().to_bytes();
+        let before = l.balance(&payer).unwrap();
+        assert_eq!(settles_when_nothing_is_answered(&n, &l, &run(&h, true, items.clone()), loses).0, sends);
+        assert_eq!(l.observe_vault().unwrap().seq, 1);
+        assert!(before < l.balance(&payer).unwrap() + l.rpc.rent_exempt_minimum(dsig_solana_wire::ledger_run::RUN_LEN).unwrap(), "only fees are gone");
+    }
+
+    // A run that stopped where this one never does is no beginning of it.
+    let (l, h) = open();
+    let cut = n.cutting(&l, Loses::Answers);
+    let other = vec![items[0].clone()];
+    (0..2).for_each(|_| drop(cut.execute_action(&run(&h, true, other.clone())).unwrap_err()));
+    let at = l.run_address(u64::MAX).unwrap();
+    assert!(l.account(&at).unwrap().is_some());
+    l.execute_action(&run(&h, true, items.clone())).unwrap();
+    assert!(l.account(&at).unwrap().is_none());
+
+    // The operator is gone in the middle. Before its lease is over nobody else may, and makes no account for it either.
+    let (l, h) = open();
+    let gone = n.cutting(&l, Loses::Answers);
+    (0..3).for_each(|_| drop(gone.execute_action(&run(&h, true, items.clone())).unwrap_err()));
+    let key = Keypair::new_from_array([0x77; 32]);
+    l.airdrop(&key.pubkey().to_bytes(), 1_000_000_000).unwrap();
+    let rescuer = InMemoryLiteSvmL1::new(l.rpc.clone(), &n.manifest, Some(Arc::new(key)), None).unwrap();
+    let purse = |l: &InMemoryLiteSvmL1| l.balance(&l.payer().unwrap().pubkey().to_bytes()).unwrap();
+    let full = purse(&rescuer);
+    refused(rescuer.execute_action(&run(&h, false, items.clone())), "the operator's to settle");
+    assert_eq!(purse(&rescuer), full);
+    l.warp_slots(n.manifest.lease_slots + 1).unwrap();
+    rescuer.execute_action(&run(&h, false, items.clone())).unwrap();
+    // The operator is back: its batch is settled, and it has its rent.
+    assert!(l.account(&at).unwrap().is_some());
+    l.execute_action(&run(&h, true, items)).unwrap();
+    assert!(l.account(&at).unwrap().is_none());
+    assert_eq!(l.observe_vault().unwrap().seq, 1);
+}
+
+/// An L1 proof hides nothing, and its seed is of what it proves: a prover that lost one makes the same again.
+#[test]
+fn a_lost_proof_is_made_again() {
+    let (n, ledger, keys) = step_net(|m| m.execution.clone());
+    let b = batch(&n.manifest, &ledger, &keys, &[0xE1; 32]);
+    let tape = b.proving_tape();
+    let job = crate::wire::ProverJob::L1TransparentSpan {
+        job_id: 1,
+        first_seq: 0,
+        last_seq: 0,
+        room_name: "small".into(),
+        tape_wire_hex: hex::encode(crate::wire::encode_proving_tape(&tape)),
+        lease_deadline_slot: 0,
+    };
+    let made = [1, 2].map(|prover| match crate::core::execute_prover_job(&job, n.manifest.bin_profile(), prover, false).unwrap() {
+        crate::wire::ProverOutput::L1TransparentSpan { proof_words, .. } => proof_words,
+        _ => unreachable!(),
+    });
+    assert!(made[0] == made[1]);
 }
 
 /// A committee's vault whose ledger runs the counter, on its L1.

@@ -32,6 +32,8 @@ pub(super) struct Worker {
     strips: BTreeMap<u64, Strip>,
     /// The batch it settles itself, and when it last tried.
     rescue: Option<(u64, u64)>,
+    /// The number of a batch it proved for L1, and what it submitted: submitted again, it goes on where L1 stopped.
+    proved: Option<(u64, L1Action)>,
 }
 
 fn job_id(j: &ProverJob) -> u64 {
@@ -42,7 +44,7 @@ fn job_id(j: &ProverJob) -> u64 {
 
 impl Worker {
     pub(super) fn new(id: u32) -> Self {
-        Worker { id, busy: None, done: None, asked_ms: None, strips: BTreeMap::new(), rescue: None }
+        Worker { id, busy: None, done: None, asked_ms: None, strips: BTreeMap::new(), rescue: None, proved: None }
     }
 
     pub(super) fn status(&self) -> Value {
@@ -73,13 +75,16 @@ impl Worker {
         }
         let seq = l1.seq;
         self.rescue = Some((seq, c.now_ms));
+        if let Some((_, action)) = self.proved.as_ref().filter(|p| p.0 == seq) {
+            return Ok(vec![NodeEffect::SubmitL1(action.clone())]);
+        }
         let Some(s) = self.strips.get(&seq).filter(|s| s.header.prev_state[..] == l1.state[..]) else {
             return Ok(vec![to_all(BroadcastTarget::AllCommittee, WireMsg::SampleDa { seq, include_full_data: true })]);
         };
         let (header, cert) = (s.header, s.cert.clone());
         match &c.manifest.execution {
             L1ExecutionKind::CommitteeFastPath => {
-                Ok(vec![NodeEffect::SubmitL1(L1Action::SettleBatch { header, cert, as_operator: false, check_account: None })])
+                Ok(vec![NodeEffect::SubmitL1(L1Action::SettleBatch { header, cert, as_operator: false })])
             }
             L1ExecutionKind::L1ZkProof { room, .. } => {
                 let (deposits, exits) = flows_of(&s.data).ok_or("published data that is no batch's")?;
@@ -121,7 +126,7 @@ impl Worker {
         }
         if let (true, ProverOutput::L1TransparentSpan { first_seq, vk_words, book_words, proof_words, deposits, exits, .. }) = (id & OWN_JOB != 0, &o) {
             let s = self.strips.get(first_seq).ok_or("a batch it does not have")?;
-            return Ok(vec![NodeEffect::SubmitL1(L1Action::SettleTrustlessProof {
+            let action = L1Action::SettleTrustlessProof {
                 header: s.header,
                 cert: s.cert.clone(),
                 as_operator: false,
@@ -130,7 +135,9 @@ impl Worker {
                 proof_words: proof_words.clone(),
                 deposits: deposits.clone(),
                 exits: exits.clone(),
-            })]);
+            };
+            self.proved = Some((*first_seq, action.clone()));
+            return Ok(vec![NodeEffect::SubmitL1(action)]);
         }
         let msg = WireMsg::SubmitProverOutput { output: o };
         self.done = Some((id, msg.clone()));

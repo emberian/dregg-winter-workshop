@@ -34,6 +34,7 @@ use dsig_binfield::BinZkProfile;
 use dsig_field::keccak::digest50_framed;
 use dsig_solana_wire::bridge_vault::{HEADER_BYTES, Header, cert_message};
 use dsig_solana_wire::keccak::HostKeccak256;
+use dsig_solana_wire::semvm::machine;
 use dsig_solana_wire::wind_out;
 use panzk_zkvm::sem_vm::SemTileCounts;
 use panzk_zkvm::solana_squared::batch::{Availability, Place};
@@ -673,9 +674,17 @@ fn notes_before(proof: &[u8]) -> Option<Vec<Hash>> {
     (0..r.u32()?).map(|_| r.fixed::<32>()).collect()
 }
 
+/// The seed of a proof for L1, which hides nothing: of what it proves, so that whoever lost one makes the same again and L1's check of it goes on.
+fn l1_seed(of: &[&[u8]]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_derive_key("solana-squared-node l1 proof seed v1");
+    for x in of {
+        h.update(&(x.len() as u64).to_le_bytes()).update(x);
+    }
+    h.finalize().into()
+}
+
 /// Do a proving job, on this thread. The daemon's worker and the tests both call it.
 pub fn execute_prover_job(job: &ProverJob, profile: BinZkProfile, prover_id: u32, gpu: bool) -> Result<ProverOutput, String> {
-    let seed = panzk_zkvm::fresh_zk_seed(b"solana-squared/prover-job/v1", [0; 32]).map_err(why)?;
     match job {
         ProverJob::OffchainStepBatch {
             job_id, seq, at_instance_hex, at_epoch, at_inbox_chain_hex, pre_ledger_snapshot_hex, tape_wire_hex, claim_proofs_wire_hex, deposits_wire, exits_wire, ..
@@ -699,6 +708,7 @@ pub fn execute_prover_job(job: &ProverJob, profile: BinZkProfile, prover_id: u32
                 seq: *seq,
                 inbox_chain: decode_hex_exact("at_inbox_chain_hex", at_inbox_chain_hex)?,
             };
+            let seed = panzk_zkvm::fresh_zk_seed(b"solana-squared/prover-job/v1", [0; 32]).map_err(why)?;
             let batch = on_device(gpu, || tape.prove_offchain(profile, seed))?.map_err(why)?;
             let settled = Settled::new(&at, &pre, batch, ClaimBundle { proofs, pq: None }, deposits, exits, tape.published()).map_err(why)?;
             let settled_wire_hex = hex::encode(wire::encode_settled_step_batch(&settled, &before)?);
@@ -707,6 +717,7 @@ pub fn execute_prover_job(job: &ProverJob, profile: BinZkProfile, prover_id: u32
         ProverJob::L1TransparentSpan { job_id, first_seq, last_seq, room_name, tape_wire_hex, .. } => {
             let tape = wire::decode_proving_tape(&unhex("a tape", tape_wire_hex)?).ok_or("not a tape")?;
             let (counts, programs) = (room(crate::l1::room_name(room_name))?, room_programs(crate::l1::room_name(room_name))?);
+            let seed = l1_seed(&[room_name.as_bytes(), tape_wire_hex.as_bytes()]);
             let p = on_device(gpu, || tape.prove_l1(l1_opening(profile, crate::l1::room_name(room_name)), &counts, seed))?.map_err(why)?;
             Ok(ProverOutput::L1TransparentSpan {
                 job_id: *job_id,
@@ -723,6 +734,7 @@ pub fn execute_prover_job(job: &ProverJob, profile: BinZkProfile, prover_id: u32
         }
         ProverJob::PermissionlessDaFallback { job_id, seq, room_name, inst, pre_root, published_da_hex, deposits, exits, .. } => {
             let (counts, programs, data) = (room(crate::l1::room_name(room_name))?, room_programs(crate::l1::room_name(room_name))?, unhex("published data", published_da_hex)?);
+            let seed = l1_seed(&[room_name.as_bytes(), machine::bytes(inst), machine::bytes(pre_root), &data]);
             let made = on_device(gpu, || prove_published_da_l1(inst, pre_root, &data, l1_opening(profile, crate::l1::room_name(room_name)), &counts, seed))?;
             let p = made.map_err(why)?;
             Ok(ProverOutput::L1TransparentSpan {

@@ -87,6 +87,11 @@ impl Batch {
         }
     }
 
+    /// How far its flows are told, once it is known which batch it is: the deposits of the vault's queue up to this one, and so many exits.
+    pub fn told(&self) -> Option<(u64, u64)> {
+        (self.begun == 1).then_some((self.inbox, self.n))
+    }
+
     fn frontier(&self) -> Frontier {
         self.frontier.map(|x| digest(&x))
     }

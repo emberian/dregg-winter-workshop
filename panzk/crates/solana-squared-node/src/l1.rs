@@ -144,12 +144,11 @@ impl L1VaultSnapshot {
 /// Outbound L1 transaction intent emitted by `NodeCore` and executed by `L1Adapter`.
 #[derive(Clone, Debug)]
 pub enum L1Action {
-    /// Committee-quorum settlement (`SETTLE`), optionally referencing an on-chain verified proof `check` account.
+    /// Settle a batch of a vault that takes its committee's word (`SETTLE`).
     SettleBatch {
         header: Header,
         cert: Certificate,
         as_operator: bool,
-        check_account: Option<Address>,
     },
     /// Trustless L1 proof check (`seal_vk` if needed + `CHECK_OPEN`/`WRITE`/`CRANK`/`FLOWS`/`SETTLE`) + `SETTLE`.
     SettleTrustlessProof {
@@ -269,10 +268,6 @@ const CHUNK: usize = 3_600;
 const CALL_UNITS: u32 = 400_000;
 const HEAVY_UNITS: u32 = 1_400_000;
 const CRANK_UNITS: u32 = 1_350_000;
-/// Deposits or exits told in one `CHECK_FLOWS`.
-const FLOWS: usize = 20;
-/// Calls a check may take after its proof is written. The largest rooms take some fifty.
-const MAX_CRANKS: usize = 512;
 /// Bytes of an account that a transaction has room for beside the path of its exit.
 const LANDED_INLINE: usize = 2_560;
 /// Bytes of an account and its opening that one has room for.
@@ -284,8 +279,6 @@ const CONSENT_PAIRS: usize = 8;
 /// Compute units a run's item takes for each hash it makes, rounded up, and what a transaction of items may use.
 const HASH_UNITS: usize = 6_000;
 const ITEM_UNITS: usize = 1_250_000;
-/// Records of deposits closed by one transaction.
-const CLOSED_AT_ONCE: usize = 16;
 /// Accounts asked for in one `getMultipleAccounts`.
 const MOST_ACCOUNTS: usize = 100;
 
@@ -475,6 +468,29 @@ pub struct L1Account {
     pub data: Vec<u8>,
 }
 
+/// Why a transaction is not known to have done its work. The two call for different things: after a refusal the client goes on
+/// to what follows from it, and without an answer it stops, and finds out from L1 when it begins again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unlanded {
+    /// L1 will not have it.
+    Refused(String),
+    /// It may have landed, or may yet.
+    Unanswered(String),
+}
+
+impl std::fmt::Display for Unlanded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Unlanded::Refused(why) | Unlanded::Unanswered(why)) = self;
+        f.write_str(why)
+    }
+}
+
+impl From<Unlanded> for String {
+    fn from(u: Unlanded) -> String {
+        u.to_string()
+    }
+}
+
 /// The calls a [`VaultClient`] makes: [`HttpRpc`] sends them to a cluster, and `LiteSvmRpc` answers them in this process.
 pub trait L1Rpc: Send + Sync {
     /// Accounts as they are in one slot.
@@ -484,7 +500,7 @@ pub trait L1Rpc: Send + Sync {
     fn rent_exempt_minimum(&self, len: usize) -> Result<u64, String>;
     fn latest_blockhash(&self) -> Result<Hash, String>;
     /// Send a transaction and wait until it is confirmed: the compute units it took, zero where the cluster does not say.
-    fn submit(&self, tx: &VersionedTransaction) -> Result<u64, String>;
+    fn submit(&self, tx: &VersionedTransaction) -> Result<u64, Unlanded>;
 }
 
 // --- The driver ---
@@ -559,7 +575,12 @@ impl<R: L1Rpc> VaultClient<R> {
     }
 
     fn send(&self, instructions: &[Instruction], by: &[&Keypair], units: u32) -> Result<u64, String> {
-        self.rpc.submit(&signed_tx(instructions, by, units, self.rpc.latest_blockhash()?)?)
+        Ok(self.try_send(instructions, by, units)?)
+    }
+
+    fn try_send(&self, instructions: &[Instruction], by: &[&Keypair], units: u32) -> Result<u64, Unlanded> {
+        let blockhash = self.rpc.latest_blockhash().map_err(Unlanded::Unanswered)?;
+        self.rpc.submit(&signed_tx(instructions, by, units, blockhash).map_err(Unlanded::Refused)?)
     }
 
     fn account(&self, key: &Pubkey) -> Result<Option<L1Account>, String> {
@@ -611,39 +632,6 @@ impl<R: L1Rpc> VaultClient<R> {
         Ok(units)
     }
 
-    fn settle(&self, h: &Header, cert: &Certificate, as_operator: bool, shown: Option<Pubkey>) -> Result<u64, String> {
-        let by = if as_operator { self.operator()? } else { self.payer()? };
-        let v = self.vault_data()?;
-        let quorum = Handoff::from_body(self.vault_address, &bytes_at(&v, vault::V_COMMITTEE)?).quorum as usize;
-        let signatures = signatures_of(cert, &cert_message(&h.digest(&HostKeccak256)), quorum)?;
-        let data = [&[vault::SETTLE][..], &h.to_bytes(), &[0], cert.members.as_flattened()].concat();
-        let last = if h.inbox == 0 { SYSTEM } else { self.record(vault::DEPOSIT_SEED, h.inbox - 1) };
-        let batch = self.record(vault::BATCH_SEED, h.seq);
-        let mut accounts = vec![signer(by), rw(self.vault()), rw(batch), ro(last), ro(self.record(vault::DEPOSIT_SEED, h.inbox)), ro(SYSVAR_INSTRUCTIONS), ro(SYSTEM)];
-        accounts.extend(shown.map(ro));
-        let units = self.send(&[signatures, self.ix(accounts, data)], &[by], CALL_UNITS)?;
-        // The batch is settled whether the records of its deposits go or not.
-        Ok(units + self.close_deposits(u64_at(&v, vault::V_INBOX)?..h.inbox).unwrap_or(0))
-    }
-
-    /// Close the records of deposits that batches took in: their rent goes back to who paid it. One that is gone already is passed over.
-    fn close_deposits(&self, taken: std::ops::Range<u64>) -> Result<u64, String> {
-        let (taken, mut units): (Vec<u64>, u64) = (taken.collect(), 0);
-        for some in taken.chunks(CLOSED_AT_ONCE) {
-            let records: Vec<Pubkey> = some.iter().map(|i| self.record(vault::DEPOSIT_SEED, *i)).collect();
-            let mut closing = Vec::new();
-            for (record, held) in records.iter().zip(self.rpc.accounts(&records)?) {
-                let Some(held) = held.filter(|r| r.owner == self.program_id && r.data.len() >= vault::DEPOSIT_LEN) else { continue };
-                let payer = Pubkey::new_from_array(bytes_at(&held.data, vault::D_PAYER)?);
-                closing.push(self.ix(vec![ro(self.vault()), rw(*record), rw(payer)], vec![vault::DEPOSIT_CLOSE]));
-            }
-            if !closing.is_empty() {
-                units += self.send(&closing, &[self.payer()?], HEAVY_UNITS)?;
-            }
-        }
-        Ok(units)
-    }
-
     /// The account of the sealed key, or rows of circuits, `vk_words`, written and frozen unless it is there. A key half written by a client that stopped is
     /// written to its end.
     fn seal_key(&self, vk_words: &[u64]) -> Result<Pubkey, String> {
@@ -670,68 +658,6 @@ impl<R: L1Rpc> VaultClient<R> {
         self.send(&[self.ix(vec![signer(payer), rw(account)], vec![wire::OP_FREEZE_VK])], &[payer], HEAVY_UNITS)?;
         keys.insert(digest, account);
         Ok(account)
-    }
-
-    /// Make the account of a check of `proof_words` and begin it.
-    fn open_check(&self, vk: Pubkey, vk_words: &[u64], proof_words: &[u64]) -> Result<(Pubkey, u64), String> {
-        let (payer, new) = (self.payer()?, Keypair::new());
-        let space = 8 * (machine::state_words(vk_words).ok_or("the words are not a proof's key")? + proof_words.len());
-        let rent = self.rpc.rent_exempt_minimum(space)?;
-        let make = solana_system_interface::instruction::create_account(&payer.pubkey(), &new.pubkey(), rent, space as u64, &self.program());
-        let open = self.ix(vec![signer(payer), ro(vk), rw(new.pubkey())], vec![vault::CHECK_OPEN]);
-        let units = self.send(&[make, open], &[payer, &new], CALL_UNITS)?;
-        Ok((new.pubkey(), units))
-    }
-
-    /// Write the proof and check it, call by call, then tell what its batch took in and paid.
-    fn run_check(
-        &self, check: Pubkey, [vk, book]: [Pubkey; 2], vk_words: &[u64], proof_words: &[u64], deposits: &[Crossing], exits: &[Crossing],
-    ) -> Result<u64, String> {
-        let payer = self.payer()?;
-        // The words before are the key's, and the check takes them from it.
-        let from = 8 * machine::written_from(vk_words);
-        let bytes = machine::bytes(proof_words).get(from..).ok_or("a proof shorter than its header")?;
-        let mut rest = bytes.chunks(CHUNK).enumerate().map(|(i, c)| (from + i * CHUNK, c));
-        let (mut units, mut cranks) = (0, 0);
-        loop {
-            let head = self.rpc.data_prefix(&check, 8 * machine::c::LEN)?.ok_or("the check's account is gone")?;
-            if u64_at(&head, 8 * machine::c::PHASE)? == machine::DONE {
-                break;
-            }
-            let more = rest.next();
-            if more.is_none() {
-                cranks += 1;
-                if cranks > MAX_CRANKS {
-                    return Err(format!("the check of the proof is not done after {MAX_CRANKS} calls"));
-                }
-            }
-            let there = more.map_or(proof_words.len(), |(at, c)| (at + c.len()) / 8);
-            let write = more.map(|(at, c)| {
-                let data = [&[vault::CHECK_WRITE][..], &(at as u32).to_le_bytes(), c].concat();
-                self.ix(vec![signer(payer), rw(check)], data)
-            });
-            let data = [&[vault::CHECK_CRANK][..], &CRANK_UNITS.to_le_bytes(), &(there as u32).to_le_bytes()].concat();
-            let crank = self.ix(vec![signer(payer), ro(vk), ro(book), rw(check)], data);
-            units += self.send(&write.into_iter().chain([crank]).collect::<Vec<_>>(), &[payer], CRANK_UNITS)?;
-        }
-        let accounts = vec![signer(payer), ro(self.vault()), rw(check)];
-        for (kind, list) in [(settle::DEPOSIT, deposits), (settle::EXIT, exits)] {
-            // The first call names the vault's batch, so a batch of no flows has one too.
-            let parts: Vec<&[Crossing]> = if list.is_empty() { vec![list] } else { list.chunks(FLOWS).collect() };
-            for part in parts {
-                let flows = part.iter().flat_map(Crossing::to_bytes);
-                let data = [vault::CHECK_FLOWS, kind].into_iter().chain(flows).collect();
-                units += self.send(&[self.ix(accounts.clone(), data)], &[payer], HEAVY_UNITS)?;
-            }
-        }
-        let data = [&[vault::CHECK_SETTLE][..], &sealed_key_digest(vk_words)].concat();
-        Ok(units + self.send(&[self.ix(accounts, data)], &[payer], CALL_UNITS)?)
-    }
-
-    /// Close an account of the payer's work, a check or a run, for its rent.
-    fn close(&self, op: u8, account: Pubkey) -> Result<u64, String> {
-        let payer = self.payer()?;
-        self.send(&[self.ix(vec![signer(payer), rw(account)], vec![op])], &[payer], CALL_UNITS)
     }
 
     fn land(&self, header: &Header, exits: &[Exit], index: usize, owner: &Address, data: &[u8]) -> Result<u64, String> {
@@ -856,27 +782,6 @@ impl<R: L1Rpc> VaultClient<R> {
         let payer = self.payer()?;
         let data = [&[vault::RUN_ITEMS][..], items].concat();
         self.send(&[self.ix(vec![signer(payer), rw(run)], data)], &[payer], HEAVY_UNITS)
-    }
-
-    fn settle_run(&self, h: &Header, cert: &Certificate, as_operator: bool, opening: &[u8], items: &[Vec<u8>]) -> Result<u64, String> {
-        let (payer, run) = (self.payer()?, self.run_address(h.seq)?);
-        let mut units = 0;
-        // A run this payer began and did not finish.
-        if self.account(&run)?.is_some_and(|a| a.owner == self.program_id) {
-            units += self.close(vault::RUN_CLOSE, run)?;
-        }
-        let data = [&[vault::RUN_OPEN][..], &h.seq.to_le_bytes(), opening].concat();
-        let accounts = vec![signer(payer), ro(self.vault()), rw(run), ro(SYSTEM)];
-        units += self.send(&[self.ix(accounts, data)], &[payer], CALL_UNITS)?;
-        let settled = (|| {
-            for data in pack_items(items) {
-                units += self.add_items(run, &data)?;
-            }
-            self.settle(h, cert, as_operator, Some(run))
-        })();
-        // The rent comes back whether or not the batch settled; that it did not is the error to report.
-        let closed = self.close(vault::RUN_CLOSE, run).unwrap_or(0);
-        Ok(settled? + units + closed)
     }
 
     fn slash_accounts(&self) -> Vec<AccountMeta> {
@@ -1016,21 +921,12 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
 
     fn execute_action(&self, action: &L1Action) -> Result<u64, String> {
         match action {
-            L1Action::SettleBatch { header, cert, as_operator, check_account } => {
-                self.settle(header, cert, *as_operator, check_account.map(Pubkey::new_from_array))
-            }
+            L1Action::SettleBatch { header, cert, as_operator } => self.settle(header, cert, *as_operator, Work::Vouched),
             L1Action::SettleTrustlessProof { header, cert, as_operator, vk_words, book_words, proof_words, deposits, exits } => {
-                let (vk, book) = (self.seal_key(vk_words)?, self.seal_key(book_words)?);
-                let (check, opened) = self.open_check(vk, vk_words, proof_words)?;
-                let settled = self
-                    .run_check(check, [vk, book], vk_words, proof_words, deposits, exits)
-                    .and_then(|n| Ok(n + self.settle(header, cert, *as_operator, Some(check))?));
-                // As for a run: the rent comes back either way.
-                let closed = self.close(vault::CHECK_CLOSE, check).unwrap_or(0);
-                Ok(settled? + opened + closed)
+                self.settle(header, cert, *as_operator, Work::Check(Check { vk_words, book_words, proof_words, flows: [deposits, exits] }))
             }
             L1Action::SettleLedgerRun { header, cert, as_operator, opening, items } => {
-                self.settle_run(header, cert, *as_operator, opening, items)
+                self.settle(header, cert, *as_operator, Work::Run(Steps { opening, packed: pack_items(items) }))
             }
             L1Action::ClaimExit { header, exits, index } => {
                 let payer = self.payer()?;
@@ -1126,10 +1022,26 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
     }
 }
 
+// --- Settling a batch ---
+
+#[path = "l1_settle.rs"]
+mod settling;
+use settling::{Check, Steps, Work};
+
 // --- A cluster over HTTP ---
 
 /// How long a transaction may take to be confirmed: past that its blockhash is too old for it to land.
 const CONFIRM_WITHIN: Duration = Duration::from_secs(90);
+
+/// Whether `sendTransaction`'s error is of the transaction: it was run on a state of the cluster and failed, or it is malformed or wrongly signed. A
+/// node that is behind or has not seen the blockhash says nothing of it.
+fn ran_and_failed(e: &str) -> bool {
+    ["(-32002)", "(-32003)", "(-32602)"].iter().any(|code| e.ends_with(code)) && !not_seen(e)
+}
+
+fn not_seen(e: &str) -> bool {
+    e.contains("BlockhashNotFound") || e.contains("Blockhash not found")
+}
 
 /// Solana's JSON-RPC over HTTP.
 pub struct HttpRpc {
@@ -1173,19 +1085,19 @@ impl HttpRpc {
     }
 
     /// Wait until the transaction `signature` is confirmed, or say how it failed.
-    fn confirm(&self, signature: &str) -> Result<(), String> {
+    fn confirm(&self, signature: &str) -> Result<(), Unlanded> {
         let (begun, mut wait) = (Instant::now(), Duration::from_millis(5));
         loop {
-            let r = self.call("getSignatureStatuses", json!([[signature]]))?;
+            let r = self.call("getSignatureStatuses", json!([[signature]])).map_err(Unlanded::Unanswered)?;
             let s = &r["value"][0];
             if !s["err"].is_null() {
-                return Err(format!("transaction {signature}: {}", s["err"]));
+                return Err(Unlanded::Refused(format!("transaction {signature}: {}", s["err"])));
             }
             if matches!(s["confirmationStatus"].as_str(), Some("confirmed" | "finalized")) {
                 return Ok(());
             }
             if begun.elapsed() > CONFIRM_WITHIN {
-                return Err(format!("transaction {signature} was not confirmed within {CONFIRM_WITHIN:?}"));
+                return Err(Unlanded::Unanswered(format!("transaction {signature} was not confirmed within {CONFIRM_WITHIN:?}")));
             }
             std::thread::sleep(wait);
             wait = (wait * 2).min(Duration::from_millis(500));
@@ -1233,14 +1145,14 @@ impl L1Rpc for HttpRpc {
         hash.map(Hash::new_from_array).ok_or_else(|| "getLatestBlockhash: not a blockhash".into())
     }
 
-    fn submit(&self, tx: &VersionedTransaction) -> Result<u64, String> {
-        let signature = tx.signatures.first().ok_or("a transaction nobody signed")?.to_string();
-        let body = BASE64.encode(encode_transaction(tx)?);
+    fn submit(&self, tx: &VersionedTransaction) -> Result<u64, Unlanded> {
+        let signature = tx.signatures.first().ok_or_else(|| Unlanded::Refused("a transaction nobody signed".into()))?.to_string();
+        let body = BASE64.encode(encode_transaction(tx).map_err(Unlanded::Refused)?);
         match self.call("sendTransaction", json!([body, { "encoding": "base64", "preflightCommitment": "confirmed" }])) {
             Ok(_) => {}
             // It landed when it was sent before, and its reply was lost.
             Err(e) if e.contains("AlreadyProcessed") || e.contains("already been processed") => {}
-            Err(e) => return Err(e),
+            Err(e) => return Err(if ran_and_failed(&e) { Unlanded::Refused(e) } else { Unlanded::Unanswered(e) }),
         }
         self.confirm(&signature)?;
         let config = json!({ "encoding": "base64", "commitment": "confirmed", "maxSupportedTransactionVersion": 1 });
@@ -1264,7 +1176,7 @@ impl VaultClient<HttpRpc> {
     /// Ask the cluster's faucet for lamports, and wait for them.
     pub fn airdrop_rpc(&self, pubkey: &Address, lamports: u64) -> Result<(), String> {
         let r = self.rpc.call("requestAirdrop", json!([Pubkey::new_from_array(*pubkey).to_string(), lamports]))?;
-        self.rpc.confirm(r.as_str().ok_or("requestAirdrop: not a signature")?)
+        Ok(self.rpc.confirm(r.as_str().ok_or("requestAirdrop: not a signature")?)?)
     }
 }
 

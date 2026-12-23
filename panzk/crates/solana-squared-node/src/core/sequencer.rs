@@ -975,7 +975,7 @@ impl Sequencer {
         }
         let header = q.a.header;
         let action = match &c.manifest.execution {
-            L1ExecutionKind::CommitteeFastPath => L1Action::SettleBatch { header, cert, as_operator: true, check_account: None },
+            L1ExecutionKind::CommitteeFastPath => L1Action::SettleBatch { header, cert, as_operator: true },
             L1ExecutionKind::StepLedgerRun => {
                 let items = q.a.batch.l1_items(RUN_PAIRS).ok_or("a batch with a claim that L1 has nobody to check")?;
                 L1Action::SettleLedgerRun { header, cert, as_operator: true, opening: q.opening.clone(), items }

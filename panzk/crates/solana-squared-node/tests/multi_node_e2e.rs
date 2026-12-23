@@ -1163,7 +1163,7 @@ impl Net {
         all.push(solana_compute_budget_interface::ComputeBudgetInstruction::set_compute_unit_limit(400_000));
         let m = solana_message::Message::new_with_blockhash(&all, Some(&by[0].pubkey()), &self.l1.rpc.latest_blockhash()?);
         let tx = solana_transaction::versioned::VersionedTransaction::try_new(solana_message::VersionedMessage::Legacy(m), by).map_err(|e| e.to_string())?;
-        self.l1.rpc.submit(&tx)
+        Ok(self.l1.rpc.submit(&tx)?)
     }
 
     fn pda(&self, seeds: &[&[u8]]) -> Pubkey {

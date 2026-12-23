@@ -211,8 +211,9 @@ impl L1Rpc for LiteSvmRpc {
         Ok(self.lock()?.fresh_blockhash())
     }
 
-    fn submit(&self, tx: &VersionedTransaction) -> Result<u64, String> {
-        self.lock()?.submit(tx.clone()).map(|(_, units)| units)
+    fn submit(&self, tx: &VersionedTransaction) -> Result<u64, Unlanded> {
+        let sent = self.lock().map_err(Unlanded::Unanswered)?.submit(tx.clone());
+        sent.map(|(_, units)| units).map_err(|e| if not_seen(&e) { Unlanded::Unanswered(e) } else { Unlanded::Refused(e) })
     }
 }
 

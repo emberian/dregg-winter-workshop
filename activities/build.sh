@@ -6,12 +6,15 @@ out="$PWD/build"
 mkdir -p "$out/program"
 src=../dreggference/crates/dreggference-lease/src
 target="$src/program/generated.rs"
+settlement=../panzk/crates/solana-squared-node/src/l1_settlement.rs
 # Every activity module, its audits and the `activity` compiler, from this Lake project.
 lake build ActivityAudit activity
 bin=.lake/build/bin/activity
 "$bin" emit > "$out/program/generated.rs"
 "$bin" report
 "$bin" paths > "$out/paths"
+# The check below reads the settlement where its crate has it.
+if [[ ${1:-} == --write ]]; then "$bin" emit-settlement > "$settlement"; else "$bin" emit-settlement | cmp "$settlement" -; fi
 if [[ ${1:-} != --write ]]; then cmp "$target" "$out/program/generated.rs"; fi
 cp "$src/program.rs" "$out/"
 (
