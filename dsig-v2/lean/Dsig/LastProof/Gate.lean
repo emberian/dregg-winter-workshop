@@ -44,6 +44,22 @@ def Gate.ok (k nch : Nat) (g : Gate) : Bool :=
   decide (g.kappa < 2 ^ 64) && (List.range 4).all (fun t => decide (g.addr t < 32 * 2 ^ k) && decide (g.addr t % 32 ≤ 29) &&
     decide (g.addr t < 4 ^ nch)) && !(g.cp && g.cm)
 
+/-- What `Gate.ok` says of each address. -/
+theorem Gate.ok_addr {k nch : Nat} {g : Gate} (h : g.ok k nch = true) :
+    ∀ t, g.addr t < 32 * 2 ^ k ∧ g.addr t % 32 ≤ 29 ∧ g.addr t < 4 ^ nch := by
+  simp only [Gate.ok, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq, List.mem_range] at h
+  obtain ⟨⟨_, hall⟩, _⟩ := h
+  intro t
+  match t with
+  | 0 => exact ⟨(hall 0 (by omega)).1.1, (hall 0 (by omega)).1.2, (hall 0 (by omega)).2⟩
+  | 1 => exact ⟨(hall 1 (by omega)).1.1, (hall 1 (by omega)).1.2, (hall 1 (by omega)).2⟩
+  | 2 => exact ⟨(hall 2 (by omega)).1.1, (hall 2 (by omega)).1.2, (hall 2 (by omega)).2⟩
+  | _ + 3 => exact ⟨(hall 3 (by omega)).1.1, (hall 3 (by omega)).1.2, (hall 3 (by omega)).2⟩
+
+theorem Gate.ok_flags {k nch : Nat} {g : Gate} (h : g.ok k nch = true) : (g.cp && g.cm) = false := by
+  simp only [Gate.ok, Bool.and_eq_true, Bool.not_eq_true'] at h
+  exact h.2
+
 /-- The value of `K192` at an address of a memory of words. -/
 def memValue (W : Nat → GF2_64) (a : Nat) : K192 := K192.mk3 (W a) (W (a + 1)) (W (a + 2))
 
