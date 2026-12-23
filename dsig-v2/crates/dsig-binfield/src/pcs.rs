@@ -1000,18 +1000,26 @@ fn fft_cache_block(
     }
 }
 
+/// What [`fft_passes`] shows the finished codeword to: `see(off, words)` for parts that tile it, each
+/// of whole runs of `unit` words (a power of two), however many threads share the pass.
+#[derive(Clone, Copy)]
+struct CodeHook<'a> {
+    unit: usize,
+    see: &'a (dyn Fn(usize, &[GF2_64]) + Sync),
+}
+
 /// The layers `s - 1` down to `stop` of the transform of the codeword `cur`, up to six per pass
 /// over memory ([`fft_layers_in_one_pass`]); `new_buf(n, align, min_units, pass)` makes the second
 /// buffer, running `pass` on its aligned chunks ([`par::for_each_aligned_chunk_mut`]), the first
-/// time one is needed. `last(off, words)` sees each part of the finished codeword as the last pass
-/// writes it (a tile while it is in cache, [`fft_tile_pass`]).
+/// time one is needed. `last` sees each part of the finished codeword as the last pass writes it
+/// (a tile while it is in cache, [`fft_tile_pass`]).
 fn fft_passes<B: core::ops::DerefMut<Target = [GF2_64]> + Default>(
     mut cur: B,
     d: usize,
     mut s: usize,
     stop: usize,
     luts: &[[[GF2_64; 256]; 4]],
-    last: Option<&(dyn Fn(usize, &[GF2_64]) + Sync)>,
+    last: Option<CodeHook<'_>>,
     new_buf: impl Fn(usize, usize, usize, &(dyn Fn(usize, &mut [GF2_64]) + Sync)) -> B,
 ) -> B {
     let n = 1usize << d;
@@ -1022,15 +1030,16 @@ fn fft_passes<B: core::ops::DerefMut<Target = [GF2_64]> + Default>(
         {
             let src = &cur[..];
             let hook = if s - g == stop { last } else { None };
-            let pass = |off: usize, out: &mut [GF2_64]| fft_pass(src, out, off, d, s, g, luts, hook);
+            let pass = |off: usize, out: &mut [GF2_64]| fft_pass(src, out, off, d, s, g, luts, hook.map(|h| h.see));
             // A small codeword is one task; a tile pass hands each task whole tiles; the others,
-            // runs of 64 words.
+            // runs of 64 words, or of the hook's unit where that is longer.
             let (align, min_units) = if n < (1 << 16) {
                 (n, 1)
             } else if g > 3 {
                 (FFT_TILE_ROW << g, 1)
             } else {
-                (1 << 6, 1 << 7)
+                let run = hook.map_or(1 << 6, |h| h.unit.max(1 << 6));
+                (run, ((1 << 13) / run).max(1))
             };
             if next.is_empty() {
                 next = new_buf(n, align, min_units, &pass);
@@ -1812,7 +1821,7 @@ fn commit_tables(params: &BinPcsParams, words: &[u64]) -> (Buf<GF2_64>, Buf<GF2_
             let out = unsafe { leaf_out.range(off / f0, part.len() / f0) };
             hash.hash_leaves_gf64_at(0, off / f0, part, f0, out);
         };
-        fft_passes(code0, d, low, 0, &luts, Some(&hash_part), |n, align, min_units, pass| {
+        fft_passes(code0, d, low, 0, &luts, Some(CodeHook { unit: f0, see: &hash_part }), |n, align, min_units, pass| {
             // SAFETY: the pass writes every word of each chunk it is given, and the chunks tile `0..n`.
             let mut next: Buf<GF2_64> = unsafe { arena::uninit(n) };
             par::for_each_aligned_chunk_mut(&mut next, align, min_units, pass);
@@ -1948,7 +1957,7 @@ impl PartEncoder {
 
     /// Part `part` of the code of `coeffs`, its layers' last pass calling `last` ([`fft_passes`]) at
     /// offsets in the part.
-    fn encode(&self, coeffs: &[GF2_64], part: usize, last: Option<&(dyn Fn(usize, &[GF2_64]) + Sync)>) -> Buf<GF2_64> {
+    fn encode(&self, coeffs: &[GF2_64], part: usize, last: Option<CodeHook<'_>>) -> Buf<GF2_64> {
         let (m, p) = (self.m, self.p);
         assert_eq!(coeffs.len(), 1 << m);
         // The basis' factor of coefficient bit `p + i` at every point of the part.
@@ -1998,7 +2007,7 @@ fn commit_by_parts(params: &BinPcsParams, mut table: Buf<GF2_64>, keep: bool) ->
             let out = unsafe { leaf_out.range(off / f0, words.len() / f0) };
             hash.hash_leaves_gf64_at(0, part * part_leaves + off / f0, words, f0, out);
         };
-        let code = encoder.encode(&table, part, Some(&hash_part));
+        let code = encoder.encode(&table, part, Some(CodeHook { unit: f0, see: &hash_part }));
         if keep {
             code_parts.push(code);
         }
@@ -4599,6 +4608,37 @@ mod tests {
                 let forged = run(&parts).unwrap();
                 assert!(verify(&params, &commitment, &claims, &forged, &mut BinTranscript::new(b"by-parts")).is_err());
             }
+        }
+    }
+
+    /// The last pass of a transform shows its hook whole units however the pass is split: here into
+    /// the shortest chunks it allows, which is what an awkward number of threads comes to.
+    #[test]
+    fn the_last_pass_shows_whole_units_in_the_shortest_chunks() {
+        let (d, m) = (17usize, 14usize);
+        let params = BinPcsParams::new_with_schedule(m + 6, 1, vec![4, 3], m - 7, BinTarget::Classical128, 0).unwrap();
+        let subs = params.subspaces(m);
+        let luts: Vec<[[GF2_64; 256]; 4]> = (0..m).map(|s| subs.byte_luts(s)).collect();
+        let mut rng = SplitMix64::new(0x0F1BE5);
+        let code: Vec<GF2_64> = (0..1usize << d).map(|_| GF2_64(rng.next_u64())).collect();
+        let whole = |n: usize, _: usize, _: usize, pass: &(dyn Fn(usize, &mut [GF2_64]) + Sync)| {
+            let mut out = vec![GF2_64::ZERO; n];
+            pass(0, &mut out);
+            out
+        };
+        let want = fft_passes(code.clone(), d, 3, 0, &luts, None, whole);
+        for unit in [1usize << 4, 1 << 6, 1 << 8, 1 << 10] {
+            let seen = std::sync::Mutex::new(vec![GF2_64::ZERO; 1 << d]);
+            let see = |off: usize, part: &[GF2_64]| {
+                assert!(off.is_multiple_of(unit) && part.len().is_multiple_of(unit), "{} words at {off} for units of {unit}", part.len());
+                seen.lock().unwrap()[off..off + part.len()].copy_from_slice(part);
+            };
+            let got = fft_passes(code.clone(), d, 3, 0, &luts, Some(CodeHook { unit, see: &see }), |n, align, _, pass| {
+                let mut out = vec![GF2_64::ZERO; n];
+                out.chunks_mut(align).enumerate().for_each(|(i, part)| pass(i * align, part));
+                out
+            });
+            assert!(got == want && *seen.lock().unwrap() == want, "units of {unit}");
         }
     }
 
