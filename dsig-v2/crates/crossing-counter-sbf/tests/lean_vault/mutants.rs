@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Every handler on a transaction that it takes, with one or two things about it changed: a byte of the data, its length, an account in the place of another or given twice, a byte or the
+//! length of an account, its owner, its lamports, who signs. `Both::send` has the two programs agree on each.
+//!
+//! One thing is left out, on which they do not: an account home from bytes in an account, where that is the lander's own purse. The Rust program holds the purse's data
+//! while it has the System program take rent from it, which its library refuses. The Lean one takes it: lamports leave the purse and its data stays as it was read.
+use super::*;
+use dsig_solana_wire::crossing::*;
+use dsig_solana_wire::ledger_run::ZERO;
+use dsig_solana_wire::sealed::{Outcome, RESOLVE, SEAL};
+use dsig_solana_wire::vault_order::{EXPIRE, FILL, MAGIC, Order};
+
+/// A transaction that both take, from accounts that are there.
+struct Case {
+    b: Both,
+    before: Vec<Instruction>,
+    accounts: Vec<AccountMeta>,
+    data: Vec<u8>,
+    signers: Vec<Keypair>,
+    /// Which account has the bytes that land.
+    from: Option<usize>,
+}
+
+struct Rng(u64);
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        ((self.0 >> 33) as usize) % n
+    }
+    fn byte(&mut self, was: u8) -> u8 {
+        match self.below(4) {
+            0 => was ^ (1 << self.below(8)),
+            1 => 0,
+            2 => 0xff,
+            _ => self.below(256) as u8,
+        }
+    }
+    /// Near the ends as often as anywhere: that is where the fields are.
+    fn place(&mut self, n: usize) -> usize {
+        match self.below(3) {
+            0 => self.below(n.min(64)),
+            1 => n - 1 - self.below(n.min(64)),
+            _ => self.below(n),
+        }
+    }
+}
+
+fn mutants(name: &str, make: fn() -> Case, n: usize) {
+    let mut c = make();
+    c.b.quiet = true;
+    let mut keys: Vec<Address> = c.accounts.iter().map(|a| a.pubkey).collect();
+    keys.extend([c.b.payer.pubkey(), c.b.vault, PROGRAM, SYSTEM]);
+    keys.sort();
+    keys.dedup();
+    // What the transaction may change is laid out afresh for each. The runtime's own accounts stay.
+    let own: Vec<(Address, Account)> = keys.iter().filter(|k| ![PROGRAM, SYSTEM, sealed::INSTRUCTIONS].contains(k)).map(|k| (*k, c.b.get(k))).collect();
+    let mut rng = Rng(name.bytes().fold(7, |h, b| h * 31 + b as u64));
+    let (mut taken, mut refused) = (0, 0);
+    for i in 0..n {
+        let (mut accounts, mut data, mut at) = (c.accounts.clone(), c.data.clone(), own.clone());
+        // The first is as it was; the others have one change, and some two.
+        for _ in 0..if i == 0 { 0 } else { 1 + rng.below(4) / 3 } {
+            match rng.below(10) {
+                0 | 1 => {
+                    let k = rng.place(data.len());
+                    data[k] = rng.byte(data[k]);
+                }
+                2 => {
+                    if rng.below(2) == 0 {
+                        data.truncate(1 + rng.below(data.len()));
+                    } else {
+                        data.extend((0..1 + rng.below(40)).map(|_| 0));
+                    }
+                }
+                3 => {
+                    let (x, y) = (rng.below(accounts.len()), rng.below(accounts.len()));
+                    accounts[x].pubkey = accounts[y].pubkey;
+                    // The runtime has one word on who signs and what is written, for an account given twice.
+                    accounts[x].is_signer = accounts[y].is_signer;
+                }
+                4 => {
+                    let (x, y) = (rng.below(accounts.len()), rng.below(accounts.len()));
+                    accounts.swap(x, y);
+                }
+                5 => {
+                    let x = rng.below(accounts.len());
+                    if rng.below(2) == 0 { accounts[x].is_writable ^= true } else { drop(accounts.remove(x)) }
+                    if accounts.is_empty() {
+                        accounts = c.accounts.clone();
+                    }
+                }
+                6 | 7 => {
+                    let a = &mut at[rng.below(own.len())].1;
+                    if !a.data.is_empty() {
+                        let k = rng.place(a.data.len());
+                        a.data[k] = rng.byte(a.data[k]);
+                    }
+                }
+                8 => {
+                    let a = &mut at[rng.below(own.len())].1;
+                    let len = a.data.len();
+                    a.data.resize(match rng.below(3) { 0 => rng.below(len + 1), 1 => len + 1 + rng.below(40), _ => 0 }, 0);
+                }
+                _ => {
+                    let x = rng.below(own.len());
+                    let a = &mut at[x].1;
+                    match rng.below(3) {
+                        0 => a.owner = [PROGRAM, SYSTEM, crossing::COUNTERS][rng.below(3)],
+                        1 => a.lamports = [0, 1, 890_880, a.lamports / 2, a.lamports + 1, u64::MAX / 4][rng.below(6)],
+                        _ => a.data.iter_mut().for_each(|b| *b = 0),
+                    }
+                }
+            }
+        }
+        if i != 0 && c.from.is_some_and(|f| accounts.get(f).is_some_and(|a| a.pubkey == accounts[0].pubkey)) {
+            continue;
+        }
+        // Who signs with a key signs still.
+        accounts.iter_mut().for_each(|a| a.is_signer &= a.pubkey == c.b.payer.pubkey() || c.signers.iter().any(|k| k.pubkey() == a.pubkey));
+        let payer = c.b.payer.pubkey();
+        for (k, mut a) in at {
+            if k == payer {
+                a = Account { lamports: a.lamports.clamp(1_000_000_000, 1 << 50), owner: SYSTEM, data: vec![], ..a };
+            }
+            c.b.put(k, a.owner, a.lamports, a.data);
+        }
+        let signers: Vec<Keypair> = c.signers.iter().filter(|k| accounts.iter().any(|a| a.is_signer && a.pubkey == k.pubkey())).map(|k| k.insecure_clone()).collect();
+        let r = c.b.send(&c.before, accounts, data, &signers.iter().collect::<Vec<_>>());
+        assert!(i != 0 || r.is_ok(), "{name}: as it was: {r:?}");
+        if r.is_ok() { taken += 1 } else { refused += 1 }
+    }
+    println!("{name}: {taken} taken by both, {refused} by neither");
+}
+
+fn filling() -> Case {
+    let b = Both::new();
+    let i = orders::invoice(&b);
+    let t = orders::terms(&i);
+    let deposit = at(&[v::DEPOSIT_SEED, b.vault.as_ref(), &0u64.to_le_bytes()]);
+    let accounts = vec![by(b.payer.pubkey()), rw(b.vault), rw(deposit), ro(SYSTEM), rw(orders::record(&b, &t))];
+    Case { before: vec![], accounts, data: [&[FILL][..], &orders::GENESIS, &t, &i.encode(), &orders::PAYEE].concat(), signers: vec![], from: None, b }
+}
+
+fn expiring() -> Case {
+    let mut b = Both::new();
+    let i = orders::invoice(&b);
+    let t = orders::terms(&i);
+    b.clock(200, 1_001);
+    let record = at(&[MAGIC, &Order::parse(&H, &t, &i.scope).unwrap().intent_id]);
+    let accounts = vec![by(b.payer.pubkey()), rw(b.vault), ro(SYSTEM), rw(record)];
+    Case { before: vec![], accounts, data: [&[EXPIRE][..], &orders::GENESIS, &t].concat(), signers: vec![], from: None, b }
+}
+
+fn posting() -> Case {
+    let b = sealed::new();
+    let accounts = vec![by(b.payer.pubkey()), rw(b.vault), rw(sealed::entry(&b, 0)), ro(SYSTEM), AccountMeta::new_readonly(sealed::alice().pubkey(), true), by(b.payer.pubkey())];
+    Case { before: vec![], accounts, data: [&[SEAL][..], &7u64.to_le_bytes(), &[4; 32], &[5; 32], &[6; 200]].concat(), signers: vec![sealed::alice()], from: None, b }
+}
+
+fn resolving() -> Case {
+    let mut b = sealed::new();
+    let (k, m) = ([7; 32], sealed::message(&sealed::alice().pubkey(), &[1; 40]));
+    sealed::post(&mut b, &k, &m).unwrap();
+    sealed::clear(&mut b, 100);
+    sealed::post(&mut b, &k, &m).unwrap();
+    let out = sealed::outcomes(&[Outcome::Opened { key: &k, message: &m }, Outcome::Clear, Outcome::None]);
+    let w = dsig_solana_wire::sealed::word(&H, b.vault.as_array(), 0, &out);
+    let [x, y, _] = sealed::holders();
+    let accounts = [vec![rw(b.vault), ro(sealed::INSTRUCTIONS)], (0..3).map(|i| rw(sealed::entry(&b, i))).collect()].concat();
+    let data = [&[RESOLVE, 1, 3][..], &sealed::keys(&sealed::holders()), &out].concat();
+    Case { before: vec![sealed::signed(&[&x, &y], &w)], accounts, data, signers: vec![], from: None, b }
+}
+
+fn expired() -> Case {
+    let mut b = sealed::new();
+    sealed::post(&mut b, &[7; 32], &[1; 50]).unwrap();
+    sealed::clear(&mut b, 100);
+    b.clock(101 + sealed::KEYS, 2_000);
+    let accounts = vec![rw(b.vault), ro(sealed::INSTRUCTIONS), rw(sealed::entry(&b, 0)), rw(sealed::entry(&b, 1))];
+    Case { before: vec![], accounts, data: vec![RESOLVE, 0, 0, 3, 0], signers: vec![], from: None, b }
+}
+
+fn taking() -> Case {
+    let mut b = crossing::new();
+    let k = Keypair::new_from_array([9; 32]);
+    b.put(k.pubkey(), SYSTEM, 5_000_000, vec![]);
+    let shell = at(&[SHELL_SEED, k.pubkey().as_ref()]);
+    let accounts = vec![by(k.pubkey()), AccountMeta::new_readonly(k.pubkey(), true), by(b.payer.pubkey()), rw(shell), rw(b.vault), rw(crossing::deposit(&b, 0)), ro(SYSTEM)];
+    Case { before: vec![], accounts, data: vec![TAKE], signers: vec![k], from: None, b }
+}
+
+fn landing() -> Case {
+    let mut b = crossing::gone();
+    let nine = crossing::at_count(9);
+    let x = crossing::exit(0, crossing::COUNTERS, &nine, crossing::LAMPORTS);
+    let (batch, claim) = crossing::settled(&mut b, &x, 2, crossing::LAMPORTS);
+    let accounts = crossing::landing(&b, batch, SYSTEM, &[]);
+    Case { before: vec![], accounts, data: [&[LAND][..], &claim, &crossing::here(crossing::COUNTERS, &nine)].concat(), signers: vec![], from: Some(7), b }
+}
+
+fn giving_back() -> Case {
+    let mut b = crossing::gone();
+    crossing::land(&mut b, &crossing::exit(0, SYSTEM, &[1; 20], 9_000_000), &crossing::here(SYSTEM, &[1; 20])).unwrap();
+    let payer = b.payer.pubkey();
+    let accounts = vec![rw(crossing::COUNTER), ro(SYSTEM), rw(crossing::shell()), rw(payer), rw(payer)];
+    Case { before: vec![], accounts, data: vec![BACK], signers: vec![], from: None, b }
+}
+
+fn escaping() -> Case {
+    let mut b = crossing::gone();
+    let twelve = crossing::at_count(12);
+    let key = dsig_solana_wire::claim_run::dg(crossing::COUNTER.as_ref());
+    let (state, opening) = crossing::state_of(1, &[[key, marked(0, crossing::COUNTERS.as_array(), &twelve), [1, crossing::LAMPORTS, 0, 0], ZERO, ZERO, ZERO]]);
+    crossing::settled_at(&mut b, &state, crossing::LAMPORTS);
+    b.vault_put(v::V_FROZEN, &[1]);
+    let places = at(&[v::ESCAPE_SEED, b.vault.as_ref(), &(key[0] as u32 >> v::ESCAPE_BITS).to_le_bytes()]);
+    let accounts = vec![by(b.payer.pubkey()), rw(b.vault), rw(places), rw(crossing::COUNTER), rw(crossing::shell()), ro(SYSTEM), ro(SYSTEM)];
+    Case { before: vec![], accounts, data: crossing::escaping(&[&[0][..], &opening[0]].concat(), None, &twelve), signers: vec![], from: Some(6), b }
+}
+
+fn reclaiming() -> Case {
+    let mut b = crossing::gone();
+    b.vault_put(v::V_FROZEN, &[1]);
+    let accounts = vec![rw(b.vault), rw(crossing::deposit(&b, 0)), rw(b.payer.pubkey()), rw(crossing::COUNTER), rw(crossing::shell())];
+    Case { before: vec![], accounts, data: vec![RECLAIM], signers: vec![], from: None, b }
+}
+
+macro_rules! each {
+    ($($f:ident $n:expr;)*) => { $(#[test] fn $f() { mutants(stringify!($f), super::$f, $n) })* };
+}
+mod each {
+    use super::mutants;
+    each! { filling 700; expiring 700; posting 700; resolving 700; expired 700; taking 700; landing 700; giving_back 700; escaping 250; reclaiming 700; }
+}

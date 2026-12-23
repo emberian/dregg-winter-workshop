@@ -114,6 +114,12 @@ root = "SolanaLiftLastProof"
 name = "solana-lift-tower"
 root = "SolanaLiftTower"
 
+# The vault's handlers for orders, the sealed queue and accounts that cross (SolanaLift.Vault), as one sBPF program:
+# `solana-lift-vault-handlers OUT.so`. SolanaLift.Vault.Emitted says what it accepts.
+[[lean_exe]]
+name = "solana-lift-vault-handlers"
+root = "SolanaLiftVaultHandlers"
+
 [[require]]
 name = "panzk"
 path = "../../panzk/lean"

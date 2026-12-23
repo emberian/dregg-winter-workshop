@@ -17,10 +17,12 @@ pinocchio-system = { version = "0.7.1", default-features = false }
 solana-crossing = { path = "../solana-crossing" }
 
 [dev-dependencies]
+dsig-field = { path = "../dsig-field" }
 dsig-solana-wire = { path = "../dsig-solana-wire" }
-litesvm = "0.18.3"
+litesvm = { version = "0.18.3", features = ["precompiles"] }
 solana-account = "4.7"
 solana-address = { version = ">=2.7.0, <2.9" }
+solana-clock = "3"
 solana-instruction = "~3.5.0"
 solana-keypair = "3.1.2"
 solana-signer = "3.0.1"
