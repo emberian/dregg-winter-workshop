@@ -14,6 +14,8 @@ About the statements of `PanZk.ZkLean.AgileVerifier`, none of this exported:
   the one that does not check the assets' equations (`minting_verifier_refuted`), the one whose signature is
   not over the step (`leaky_auth_refuted`), an external verifier the identity does not permit
   (`unpermitted_label_refuted`), and a permitted one taken to stand for another program (`relabelled_refuted`).
+* `dig_binds`: two steps with one digest are one step (context, roots, flows), or a block the digest hashed has
+  a second preimage. So a signature on a digest is a signature of one step at one place in one history.
 * `sound_located`: against a round-by-round sound verifier, an accepted transcript gives the property or
   names the round whose challenge was one of the few bad ones (`bad_few`). `lucky_count` counts: of the
   `R ^ n` ways to answer `n` queries, each with at most `b` bad answers whatever was answered before, at most
@@ -340,6 +342,71 @@ theorem relabelled_refuted (ports : Ports) (exit : Nat) (code : Code) (vk : Tms)
     ¬ AdmitsVerifier ports exit (Lbls.cons k spec Lbls.nil) code vk rounds bound com view inv
       (Lbls.cons k spec' Lbls.nil) :=
   fun h => (either_iff.1 (h.1 k spec' fun _ f _ => f ⟨rfl, rfl⟩)).elim (fun e => hne e.2) absurd_iff.1
+
+/-! ## What a signature on a step's digest is a signature of -/
+
+def portCount : Ports → Nat
+  | .nil => 0
+  | .cons _ _ r => portCount r + 1
+
+/-- The blocks that the digest of the flows hashes. -/
+noncomputable def flowBlocks (H : Nat → Nat → Nat) : Ports → (Nat → Nat) → (Nat → Nat) → List (Nat × Nat)
+  | .nil, _, _ => []
+  | .cons _ _ r, inn, out =>
+    (inn 0, H (out 0) (flows H r (shift inn) (shift out))) :: (out 0, flows H r (shift inn) (shift out)) ::
+      flowBlocks H r (shift inn) (shift out)
+
+/-- The blocks that a step's digest hashes. -/
+noncomputable def digBlocks (H : Nat → Nat → Nat) (p : Ports) (ctx pre post : Nat) (inn out : Nat → Nat) : List (Nat × Nat) :=
+  (ctx, H pre (H post (flows H p inn out))) :: (pre, H post (flows H p inn out)) :: (post, flows H p inn out) ::
+    flowBlocks H p inn out
+
+/-- One of the blocks has a second preimage. -/
+def SecondOf (H : Nat → Nat → Nat) (l : List (Nat × Nat)) : Prop :=
+  ∃ blk ∈ l, ∃ a b, H blk.1 blk.2 = H a b ∧ (a, b) ≠ blk
+
+theorem hnode (H : Nat → Nat → Nat) {a b a' b' : Nat} (e : H a b = H a' b') :
+    (a = a' ∧ b = b') ∨ ∃ x y, H a b = H x y ∧ (x, y) ≠ (a, b) := by
+  by_cases h : a = a' ∧ b = b'
+  · exact .inl h
+  · exact .inr ⟨a', b', e, fun he => h ⟨(Prod.mk.inj he).1.symm, (Prod.mk.inj he).2.symm⟩⟩
+
+theorem flows_binds (H : Nat → Nat → Nat) : ∀ (p : Ports) (inn out inn' out' : Nat → Nat),
+    flows H p inn out = flows H p inn' out' →
+    (∀ i, i < portCount p → inn i = inn' i ∧ out i = out' i) ∨ SecondOf H (flowBlocks H p inn out)
+  | .nil, _, _, _, _, _ => .inl fun _ hi => absurd hi (Nat.not_lt_zero _)
+  | .cons _ _ r, inn, out, inn', out', h => by
+    have e : H (inn 0) (H (out 0) (flows H r (shift inn) (shift out))) =
+        H (inn' 0) (H (out' 0) (flows H r (shift inn') (shift out'))) := h
+    rcases hnode H e with ⟨e1, e2⟩ | ⟨x, y, hx, hne⟩
+    · rcases hnode H e2 with ⟨e3, e4⟩ | ⟨x, y, hx, hne⟩
+      · rcases flows_binds H r (shift inn) (shift out) (shift inn') (shift out') e4 with hr | ⟨blk, hm, rest⟩
+        · refine .inl fun i hi => ?_
+          cases i with
+          | zero => exact ⟨e1, e3⟩
+          | succ j => exact hr j (Nat.lt_of_succ_lt_succ hi)
+        · exact .inr ⟨blk, List.mem_cons_of_mem _ (List.mem_cons_of_mem _ hm), rest⟩
+      · exact .inr ⟨_, List.mem_cons_of_mem _ (List.mem_cons_self), x, y, hx, hne⟩
+    · exact .inr ⟨_, List.mem_cons_self, x, y, hx, hne⟩
+
+/-- **A signature on a step's digest is a signature of that step.** Two steps of a cell with one digest have
+one context, the same two roots and the same flows at every port, or a block that the first digest hashed
+has a second preimage. So under a hash without second preimages, what a holder signed is one step, of one
+cell, at one place in its history. -/
+theorem dig_binds (H : Nat → Nat → Nat) (p : Ports) (ctx pre post ctx' pre' post' : Nat) (inn out inn' out' : Nat → Nat)
+    (h : dig H p ctx pre post inn out = dig H p ctx' pre' post' inn' out') :
+    (ctx = ctx' ∧ pre = pre' ∧ post = post' ∧ ∀ i, i < portCount p → inn i = inn' i ∧ out i = out' i) ∨
+      SecondOf H (digBlocks H p ctx pre post inn out) := by
+  have e : H ctx (H pre (H post (flows H p inn out))) = H ctx' (H pre' (H post' (flows H p inn' out'))) := h
+  rcases hnode H e with ⟨e1, e2⟩ | ⟨x, y, hx, hne⟩
+  · rcases hnode H e2 with ⟨e3, e4⟩ | ⟨x, y, hx, hne⟩
+    · rcases hnode H e4 with ⟨e5, e6⟩ | ⟨x, y, hx, hne⟩
+      · rcases flows_binds H p inn out inn' out' e6 with hr | ⟨blk, hm, rest⟩
+        · exact .inl ⟨e1, e3, e5, hr⟩
+        · exact .inr ⟨blk, List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ hm)), rest⟩
+      · exact .inr ⟨_, List.mem_cons_of_mem _ (List.mem_cons_of_mem _ List.mem_cons_self), x, y, hx, hne⟩
+    · exact .inr ⟨_, List.mem_cons_of_mem _ List.mem_cons_self, x, y, hx, hne⟩
+  · exact .inr ⟨_, List.mem_cons_self, x, y, hx, hne⟩
 
 /-! ## Round by round, located -/
 
@@ -823,7 +890,7 @@ theorem asset_conserved {id : Identity} {g : Impl} {s₀ : Nat → Nat} {es : Li
 end Chain
 
 #assert_std_axioms alu64_lawful no_clash dead_verifier_refuted minting_verifier_refuted leaky_auth_refuted
-  unpermitted_label_refuted relabelled_refuted sound_located bad_few lucky_count run_admits genealogy_chain_sound wins_played way_out
+  unpermitted_label_refuted relabelled_refuted dig_binds sound_located bad_few lucky_count run_admits genealogy_chain_sound wins_played way_out
   direct_admits tree_admits fold_admits chain_to_tree tree_to_chain stay_carries replaced_twice asset_conserved
 
 end PanZk.ZkLean.AgileVerifier

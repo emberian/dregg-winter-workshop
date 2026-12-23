@@ -242,6 +242,23 @@ theorem accepts_took (I : Interp) (code : Code) (vk : Tms) (rounds : Nat) (hd in
   rw [(go_run I _ code _).1, tapesC_eq, pushTC_eq, playedC_eq]
   exact Iff.rfl
 
-#assert_std_axioms bitsVal_num eval_val check_sat go_run fsChal_lt accepts_took
+/-- **A step the chain accepts of an admitted verifier is within the identity, or names what broke.** From a
+state the root opens to: the new root opens to a state within the floor of the ports, with the invariant;
+or the old commitment has a second preimage; or one of the challenges, each the hash of the transcript before
+it, is among the at most `bound` bad ones of its round (`bad_few`), which an oracle gives with the odds
+`lucky_count` counts. -/
+theorem accepts_sound (I : Interp) (hl : Lawful I.alu) {id : Identity} {im : Impl} (adm : Admits id im)
+    (lbl : Holds I.H I.alu I.sg I.ex (vkOf I im.vk) im.labels) (s : Nat → Nat) (hi : holds I.H I.alu I.sg I.ex im.inv s)
+    (post ctx : Nat) (inn out : Nat → Nat) (seed : Nat) (proof : List (List Nat))
+    (h : accepts I im.code (vkOf I im.vk) im.rounds (head (root I.H I.alu I.sg I.ex im.com s) post ctx) inn out seed proof =
+      true) :
+    stepGoal I id im s post ctx inn out ∨
+      Lucky (accOf I im.code im.vk (head (root I.H I.alu I.sg I.ex im.com s) post ctx) inn out) (num im.bound)
+        (stepGoal I id im s post ctx inn out) im.rounds noMsgs zeros (fun k => tapeOf (proof.getD k []))
+        (fsChal I seed proof) := by
+  obtain ⟨cage, _⟩ := adm.2 I.H I.alu I.sg I.ex hl lbl
+  exact sound_located _ _ _ _ _ _ _ _ (cage s post ctx inn out hi) ((accepts_took I _ _ _ _ _ _ _ _).1 h)
+
+#assert_std_axioms bitsVal_num eval_val check_sat go_run fsChal_lt accepts_took accepts_sound
 
 end PanZk.ZkLean.AgileVerifier
