@@ -121,15 +121,27 @@ done
 RENEW=$!
 
 "${SSH[@]}" "mkdir -p $D/src $D/target"
+# The shared target once reached 155 GB of a 455 GB disk in two hours and filled it. 67 GB of that
+# was incremental state, which a tree synced from origin/main never reuses and which keeps sccache
+# from caching the workspace's own crates; 45 GB was 33 test binaries of 2 GB each, nearly all of
+# it full debug information. So: no incremental state, and line tables only (a backtrace still
+# names file and line). The gate also refuses to start on a disk that is nearly full.
+FREE_GB=$("${SSH[@]}" "df -BG --output=avail / | tail -1 | tr -dc 0-9")
+if [ "${FREE_GB:-0}" -lt 30 ]; then
+  echo "hbox_gate: hbox / has ${FREE_GB:-?} GB free; not starting a build under 30 GB. Tell ember." >&2
+  exit 75
+fi
+GATE_ENV="CARGO_TARGET_DIR=$D/target RUSTC_WRAPPER=sccache SWARM_MEM_MAX=32G CARGO_INCREMENTAL=0"
+for prof in DEV TEST MEASURE; do GATE_ENV="$GATE_ENV CARGO_PROFILE_${prof}_DEBUG=line-tables-only"; done
 rsync -rlzc --no-times --delete --exclude /target/ -e "ssh -o ServerAliveInterval=15" "$STAGE/" "hbox:$D/src/"
 echo "hbox_gate: $REV $BASE plus $NCHANGED change(s), for $LANE"
 rc=0
 if [ -n "$RUN" ]; then
   printf '%s\n' "$RUN" | "${SSH[@]}" "cat > $D/run-$LANE.sh"
-  "${SSH[@]}" "cd $D/src && CARGO_TARGET_DIR=$D/target RUSTC_WRAPPER=sccache SWARM_MEM_MAX=32G swarm-build bash $D/run-$LANE.sh" || rc=$?
+  "${SSH[@]}" "cd $D/src && $GATE_ENV swarm-build bash $D/run-$LANE.sh" || rc=$?
   exit "$rc"
 fi
-"${SSH[@]}" "cd $D/src && CARGO_TARGET_DIR=$D/target RUSTC_WRAPPER=sccache SWARM_MEM_MAX=32G swarm-build bash scripts/fast_gate.sh" || rc=$?
+"${SSH[@]}" "cd $D/src && $GATE_ENV swarm-build bash scripts/fast_gate.sh" || rc=$?
 if [ "$rc" -ne 0 ]; then
   mkdir -p target
   scp -q "hbox:$D/src/target/fast-gate.log" target/hbox-fast-gate.log 2>/dev/null \
