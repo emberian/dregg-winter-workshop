@@ -8,7 +8,8 @@ import SolanaLift.Vault.Life
 of that (`dsig_solana_wire::semvm::last_proof`), `flows` is told what the batch took in and paid, whose digests the statement has, `checkSettle` finds that all is told and that the vault names the
 key (`dsig_solana_wire::semvm::settle`), and `settle` compares the check with the batch's header and the vault.
 
-A check that leaves claims to be shown is refused here: a batch settles by its proof alone. So is one that comes with a run of the ledger in place of a check.
+A check may leave claims, as one of a batch does that gives a message back. They are shown in an account of claims (`dsig_solana_wire::claim_run::Head`), which another program keeps: one that the vault names
+among the keys it settles by, as it names what the proofs are of. A check that comes with a run of the ledger in its place is refused.
 -/
 
 namespace SolanaLift.Vault.Settle
@@ -149,21 +150,44 @@ def flows : Stm := .all [
   put yKind (w1 ixd 1), must 435 (ne (at_ yKind) 0), must 435 (le (at_ yKind) 2), put yAt (ixd + 2), put yLeft (ixl - 2),
   .unless (eq (at_ yLeft) 0) <| .loop (must 436 (le (lit flowLen) (at_ yLeft)) ++ flow) (ne (at_ yLeft) 0)]
 
-/-- All is told, no claim is left, and the vault settles by the check's key. Data: the digests of the keys the vault settles by. Accounts: payer (signer), vault, check. -/
+/-! An account of claims, in words: its tag, then of which vault and ledger they are, the digest of them, how many, whether one is under way, and how many are not of the queue's calls alone. -/
+def claimsTag : UInt64 := word "SSQCLM02"
+def mw (i : Nat) : Nat := aData + 8 * i
+def mVault := 5
+def mInstance := 9
+def mClaims := 13
+def mCount := 17
+def mPhase := 18
+def mForeign := 19
+
+/-- Some of the digests in the data are the 32 bytes at `o` of `a`: `yFound` says so. `yLeft` has their length. -/
+def amongKeys (a : E) (o : Nat) : Stm := .all [
+  put yFound 0, put yI 0,
+  .loop (
+    let d (i : Nat) : E := .bin .xor (w8 (ixd + at_ yI) (1 + 8 * i)) (w8 a (o + 8 * i))
+    .all [.unless (ne (.bin .or (.bin .or (d 0) (d 1)) (.bin .or (d 2) (d 3))) 0) <| put yFound 1, put yI (at_ yI + 32)]) (lt (at_ yI) (at_ yLeft))]
+
+/-- All is told, the claims it leaves are shown, and the vault settles by the check's key. Data: the digests of the keys the vault settles by, and among them the address of the program that shows claims.
+Accounts: payer (signer), vault, check, and where it leaves claims the account that has them shown, whoever's it is. -/
 def checkSettle : Stm :=
   let b (j : Nat) : E := w8 check (bw j)
+  let shown : E := acct 3
   .all [
-    must 440 (eq (at_ countAt) 3), put yPayer (acct 0), put yVault (acct 1), put yCheck (acct 2), isVault (at_ yVault), opened, ofBatch, must 441 (eq (w8 check (cw kPhase)) (lit kDone)),
-    same 442 32 check (at_ yVault) (bw bVault) aKey, must 443 (eq (b bBegun) 1), same 444 64 check check (bw bTold) (bw bDigests), allZero 445 32 check (bw bClaims),
+    need 440 [eq (at_ countAt) 3, eq (at_ countAt) 4], put yPayer (acct 0), put yVault (acct 1), put yCheck (acct 2), isVault (at_ yVault), opened, ofBatch, must 441 (eq (w8 check (cw kPhase)) (lit kDone)),
+    same 442 32 check (at_ yVault) (bw bVault) aKey, must 443 (eq (b bBegun) 1), same 444 64 check check (bw bTold) (bw bDigests),
     -- One of the keys, at most sixteen of them.
-    put yLeft (ixl - 1), must 446 (le (at_ yLeft) (lit (32 * 16))), must 446 (eq (.bin .and (at_ yLeft) 31) 0), must 447 (ne (at_ yLeft) 0), put yFound 0, put yI 0,
-    .loop (
-      let d (i : Nat) : E := .bin .xor (w8 (ixd + at_ yI) (1 + 8 * i)) (w8 check (cw (kKey + i)))
-      .all [.unless (ne (.bin .or (.bin .or (d 0) (d 1)) (.bin .or (d 2) (d 3))) 0) <| put yFound 1, put yI (at_ yI + 32)]) (lt (at_ yI) (at_ yLeft)),
-    must 447 (eq (at_ yFound) 1),
+    put yLeft (ixl - 1), must 446 (le (at_ yLeft) (lit (32 * 16))), must 446 (eq (.bin .and (at_ yLeft) 31) 0), must 447 (ne (at_ yLeft) 0),
+    amongKeys check (cw kKey), must 447 (eq (at_ yFound) 1),
     putName 0 "SSQKEYS1", hash (lit yNode) [(lit (nameAt 0), 8), (check + lit (bw bInstance), 32), (ixd + 1, at_ yLeft)], same 448 32 (lit yNode) (at_ yVault) 0 (aData + vExecution),
+    -- The claims, if there are any; `yKind` is how many of them somebody chose.
+    put yKind 0,
+    .unless (eq (.bin .or (.bin .or (b bClaims) (b (bClaims + 1))) (.bin .or (b (bClaims + 2)) (b (bClaims + 3)))) 0) <| .all [
+      must 445 (eq (at_ countAt) 4), must 452 (.mk .ge (w8 shown aLen) (lit (8 * (mForeign + 1)))), must 453 (eq (w8 shown (mw 0)) (.lit claimsTag)),
+      amongKeys shown aOwner, must 454 (eq (at_ yFound) 1),
+      must 455 (eq (w8 shown (mw mPhase)) 0), must 456 (ne (w8 shown (mw mCount)) 0), same 457 32 shown check (mw mVault) (bw bVault), same 458 32 shown check (mw mInstance) (bw bInstance),
+      same 459 32 shown check (mw mClaims) (bw bClaims), put yKind (w8 shown (mw mForeign))],
     -- Of entries of the queue alone, one at least: it has as many actions as they come to.
-    put yFound 0, .unless (eq (b bOwes) 0) <| .unless (ne (b bOwes) (b bActs)) <| put yFound 1,
+    put yFound 0, .unless (eq (b bOwes) 0) <| .unless (ne (b bOwes) (b bActs)) <| .unless (ne (at_ yKind) 0) <| put yFound 1,
     .st .b8 check (bw bEntries) (at_ yFound), .st .b8 check (cw kPhase) (lit kSettled)]
 
 /-- Accounts: payer (signer), check. -/

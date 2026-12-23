@@ -19,7 +19,7 @@ def heapAt (p n : Nat) : Span := ⟨0, p - heap, some n⟩
 /-- The loops over the signatures write the words that they count with. -/
 def handOffJ : List Join := handOff.loops.map fun s => { stm := s, outs := [heapAt wI 48] }
 
-/-- The loop over the keys that a vault settles by. -/
+/-- The loops over the keys that a vault settles by. -/
 def checkSettleJ : List Join := checkSettle.loops.map fun s => { stm := s, outs := [heapAt yI 8, heapAt yFound 8] }
 
 /-- The branches of a statement, but for checks. -/
@@ -58,9 +58,30 @@ theorem hand_off_leaves (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D
   obtain rfl := count_is (N := 2) (by decide +kernel) B r
   exact leaves_port T Y B (J := fun _ => handOffJ) (n := 2000) (i := 0) (by decide) (by decide +kernel) r hV
 
+/-- With or without claims. The account that has them is only read. -/
+theorem check_settle_runs : sweepsOf [0, 1, 2] (fun _ => checkSettleJ) checkSettle 2000 (fun who o => untouches o.at_ (who 1 + 1)) = true := by decide +kernel
+
 theorem check_settle_leaves (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) (r : checkSettle.eval S statements (n + 1) d g = .ok g') (hV : Held P rent g (A 1)) : Held P rent g' (A 1) ∧ TagSame g g' := by
-  obtain rfl := count_is (N := 3) (by decide +kernel) B r
-  exact leaves_port T Y B (J := fun _ => checkSettleJ) (n := 2000) (i := 1) (by decide) (by decide +kernel) r hV
+  have few := B.walked.few
+  have c3 : 3 ≤ c := by
+    obtain ⟨m, h1, -⟩ := Res.bind_ok r
+    obtain ⟨t, ht, e⟩ := need_held h1
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at ht
+    have go : ∀ {N : Nat}, 3 ≤ N → N < 2 ^ 64 → (Kit.eq (at_ countAt) (lit N)).val g = some true → 3 ≤ c := fun {N} h3 hN e => by
+      obtain ⟨x, e1, e2⟩ := eq_held e
+      rw [at_val, B.walked.count] at e1; cases e1
+      have e := congrArg UInt64.toNat (Option.some.inj e2)
+      rw [lit_toNat hN, lit_toNat (n := c) (by omega)] at e; omega
+    rcases ht with rfl | rfl
+    · exact go (N := 3) (by decide) (by decide) e
+    · exact go (N := 4) (by decide) (by decide) e
+  have lt : ∀ i ∈ [0, 1, 2], i < c := fun i hi => by have : ∀ i ∈ [0, 1, 2], i < 3 := by decide
+                                                     have := this i hi; omega
+  obtain ⟨who, o, ε, q, says, eb, -, e0, K, -, -⟩ := sweepsOf_ok T Y B (by decide) lt check_settle_runs r
+  obtain ⟨f1, f2, f3⟩ := q.first 1 (by decide)
+  have := lt _ f1
+  rw [f3] at hV ⊢
+  exact untouched K eb e0 (i := who 1) (by omega) (mem_regionsOf.2 (.inl rfl)) (mem_regionsOf.2 (.inr (.inr (.inr ⟨who 1, f1, f2, rfl⟩)))) says hV
 
 theorem expire_leaves (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) (r : OrderFill.expire.eval S statements (n + 1) d g = .ok g') (hV : Held P rent g (A 1)) : Held P rent g' (A 1) ∧ TagSame g g' := by
   obtain rfl : c = 4 := by

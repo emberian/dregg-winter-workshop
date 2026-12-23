@@ -38,8 +38,8 @@ fn signed(sysvar: &AccountView, index: u8) -> impl Fn(&[u8; 32], &[u8]) -> bool 
 
 #[inline(never)]
 fn open(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
+    // Whose vault it is does not matter: who settles compares its address, and another program's vault may name this one for its claims.
     let [payer, vault, claims, records @ ..] = a else { return Err(BAD) };
-    super::bridge::vault_of(id, vault)?;
     if !payer.is_signer() || !claims.owned_by(id) {
         return Err(STATE);
     }

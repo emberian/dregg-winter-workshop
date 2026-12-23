@@ -37,6 +37,7 @@ def small (n : Nat) : B := u64 n ++ zeros 24
 
 def program := key 97
 def checker := key 98
+def shower := key 99
 def settler := key 3
 def stranger := key 2
 def authority := key 4
@@ -47,6 +48,7 @@ def mint := key 55
 def bonds := key 56
 def said := key 57
 def check := key 58
+def claimsAt := key 59
 
 def vaultAt : Pubkey × UInt8 := pda program [text "SSQVAULT", authority.bytes, zeros 32]
 def vault := vaultAt.1
@@ -58,7 +60,8 @@ def fixed : B := zeros 24 ++ u64 (2 ^ 32)
 
 /-- The key that `take` gives the check of this circuit, and what a vault that settles by it names. -/
 def checkKey : B := keccak [text "SSQLAST1", checker.bytes, circuit, fixed, u64 0]
-def execution : B := keccak [text "SSQKEYS1", instance_, checkKey]
+/-- The keys that the vault settles by: of the proofs, and the program that shows what claims they leave. -/
+def keysOf (shows : Pubkey) : B := checkKey ++ shows.bytes
 
 /-- How a vault is opened, and how a settler goes about it. -/
 structure Terms where
@@ -68,6 +71,8 @@ structure Terms where
   /-- Entries that a batch has room for, and the slots between two batches. -/
   room : Nat
   pace : Nat
+  /-- The program whose accounts of claims the vault takes: another, or for a vault program that shows them itself that one. -/
+  shows : Pubkey
 
 def wallet (n : Nat) : Account := ⟨n, .empty, system, false⟩
 
@@ -77,7 +82,7 @@ def genesis (elf : B) : Chain :=
     (bonds, ⟨2039280, token, (Pubkey.ofBytes? (tokenKey.foldl (fun b w => b ++ u64 w.toNat) .empty)).getD default, false⟩)], 1000⟩
 
 def openData (t : Terms) : B :=
-  ⟨#[32]⟩ ++ zeros 32 ++ mint.bytes ++ (zeros 50) ++ zeros 116 ++ u64 100 ++ u64 9 ++ u64 7 ++ u64 100 ++ execution ++ u64 t.window ++ (zeros 42 ++ ⟨#[1]⟩) ++ u64 0 ++ u64 1 ++
+  ⟨#[32]⟩ ++ zeros 32 ++ mint.bytes ++ (zeros 50) ++ zeros 116 ++ u64 100 ++ u64 9 ++ u64 7 ++ u64 100 ++ keccak [text "SSQKEYS1", instance_, keysOf t.shows] ++ u64 t.window ++ (zeros 42 ++ ⟨#[1]⟩) ++ u64 0 ++ u64 1 ++
     (match t.gap with | some g => u64 g | none => .empty)
 
 def opened (elf : B) (t : Terms) : Except String Chain :=
@@ -159,14 +164,17 @@ def settle (t : Terms) (c : Chain) : Except String Chain := do
     match outs.find? (·.data == small (inbox + i)) with
     | some x => if e.kind = kCall then labelled "CHECK_FLOWS, out" (c.send settler [(program, ofCheck, ⟨#[49, 2]⟩ ++ x.words)]) else return c
     | none => return c) c
-  let c ← labelled "CHECK_SETTLE" <| c.send settler [(program, ofCheck, ⟨#[50]⟩ ++ checkKey)]
+  -- The claims it leaves, as `claim_run::Head` has them when each is shown: none is under way, and all are of calls of the queue.
+  let left := (outs.filter (·.kind == kBack)).length
+  let c := if left = 0 then c else c.put claimsAt ⟨10 ^ 9, text "SSQCLM02" ++ settler.bytes ++ vault.bytes ++ instance_ ++ claims ++ u64 left ++ zeros 30000, t.shows, false⟩
+  let c ← labelled "CHECK_SETTLE" <| c.send settler [(program, if left = 0 then ofCheck else ofCheck ++ [ro claimsAt], ⟨#[50]⟩ ++ keysOf t.shows)]
   let v := Chain.data c vault
   let last := entryAt (inbox + n - 1)
   let total := (outs.map (·.n)).foldl (· + ·) 0
   let header := vault.bytes ++ u64 0 ++ u64 seq ++ v.extract vState (vState + 50) ++ (new ++ zeros 18) ++ zeros 144 ++ u64 (inbox + n) ++ (Chain.data c last).extract dChain (dChain + 32) ++
     exitsRootOf seq outs ++ u64 total ++ v.extract vTip (vTip + 38)
   let c ← labelled "SETTLE" <| c.send settler [(program, [by_ settler, rw vault, rw (batchAt seq), ro last, ro (entryAt (inbox + n)), ro Pubkey.sysvarInstructions, ro system, ro check], ⟨#[34]⟩ ++ header)]
-  return { c with accounts := c.accounts.filter fun (k, _) => k != check && k != said }
+  return { c with accounts := c.accounts.filter fun (k, _) => k != check && k != said && k != claimsAt }
 
 /-! ## The search -/
 

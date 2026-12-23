@@ -92,6 +92,9 @@ fn resolve(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
             return Err(STATE);
         }
         let mut r = record.try_borrow_mut()?;
+        if &r[..8] != DEPOSIT_SEED {
+            return Err(STATE);
+        }
         let kind = rd_u64(&r, D_KIND);
         let late = now > rd_u64(&r, D_SLOT).saturating_add(rd_u64(&v, V_KEYS));
         let salt = match (kind == SEALED, outcome) {
