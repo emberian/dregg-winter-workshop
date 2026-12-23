@@ -4,7 +4,6 @@
 use crate::field::{
     badd, binv, bmul, bneg, bsub, pack_bb_31b, unpack_bb_31b, ByteCursor, INV2_BB, P, P_U32,
 };
-#[allow(unused_imports)]
 use crate::par::*;
 use alloc::{
     collections::BTreeSet,

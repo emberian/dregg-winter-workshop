@@ -6,8 +6,12 @@
 mod demo;
 
 use dreggference_qwen_verify::{claim::Screen, WeightModelRoot24L};
+use std::sync::Mutex;
 
 const ROOT_BYTES: usize = 170;
+
+/// The screen of the last call; its public tables serve every later one.
+static SCREEN: Mutex<Option<Screen>> = Mutex::new(None);
 
 #[no_mangle]
 pub extern "C" fn reserve(len: usize) -> *mut u8 {
@@ -30,7 +34,15 @@ pub unsafe extern "C" fn verify(ptr: *mut u8, len: usize, drain: bool) -> u32 {
     } else {
         demo::ordinary()
     };
-    Screen::new(root)
+    let Ok(mut cached) = SCREEN.lock() else {
+        return 0;
+    };
+    let screen = match cached.take() {
+        Some(s) => s.for_model(root),
+        None => Screen::new(root),
+    };
+    cached
+        .insert(screen)
         .rule(&w, evidence)
         .map_or(0, |r| r.output()[0] as u32)
 }

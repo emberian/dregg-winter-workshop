@@ -1,41 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The Reed-Solomon column commitment openings, verifier side.
 
-#[allow(unused_imports)]
-use super::absent::*;
-#[allow(unused_imports)]
-use super::ext4::*;
-#[allow(unused_imports)]
-use super::gkr::*;
-#[allow(unused_imports)]
-use super::layer::*;
-#[allow(unused_imports)]
-use super::params::*;
-#[allow(unused_imports)]
-use super::turn::*;
-#[allow(unused_imports)]
-use crate::field::*;
-#[allow(unused_imports)]
-use crate::par::*;
-#[allow(unused_imports)]
+use super::ext4::{
+    build_eq_table_lsb_ext4, cshake256_32, merkle_node_cshake, ntt_ext4_in_place,
+    precompute_twiddles_bb, CShakeTranscript, Ext4,
+};
+use crate::field::{bpow, ByteCursor, G_PRIM, P, P_U32};
 use alloc::{
-    borrow::ToOwned,
-    boxed::Box,
-    collections::{BTreeMap, BTreeSet},
     format,
     string::{String, ToString},
     vec,
     vec::Vec,
 };
-#[allow(unused_imports)]
-use core::fmt;
-#[allow(unused_imports)]
-use core::ops::{Add, Mul, Neg, Sub};
-#[allow(unused_imports)]
-use sha3::{
-    digest::{ExtendableOutput, Update, XofReader},
-    CShake256, CShake256Core,
-};
+use core::ops::{Add, Mul};
 
 pub(super) const PCS_LEAF_DOM: &[u8] = b"QW35-PCS-LEAF-V1";
 
@@ -50,7 +27,7 @@ pub struct PcsParams {
     pub t_cols: usize,
     /// Enable zero-knowledge column tail hiding (`h_hide >= t_cols`), salted leaves, and `Ext4` eval/prox mask rows.
     pub zk: bool,
-    /// Maximum number of distinct multilinear evaluation claims opened against this commitment (`1..=4`).
+    /// Maximum number of distinct multilinear evaluation claims opened against this commitment (`1..=8`).
     pub max_evals: usize,
 }
 
@@ -289,7 +266,7 @@ pub struct ClaimEvalOpening {
     pub u_eval_coeffs: Vec<Ext4>,
 }
 
-/// Self-contained succinct PCS opening proof (`to_bytes` / `from_bytes`, zero witness access).
+/// PCS opening proof, read from the wire by `read_from`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PcsOpeningProof {
     pub shape: PcsShape,

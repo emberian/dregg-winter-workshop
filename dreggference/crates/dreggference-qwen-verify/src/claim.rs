@@ -105,7 +105,8 @@ pub struct Withdrawal {
     pub gate: Word,
     pub id: Word,
     pub recipient: Word,
-    /// In units of which the native coin has 10^18.
+    /// In units of which one native coin has 10^18: wei on an EVM chain. A gate on a ledger with
+    /// coarser units scales them (a lamport is 10^9).
     pub amount: u128,
     /// The gate's balance less what it already owes to open withdrawals.
     pub free_balance: u128,
@@ -158,7 +159,8 @@ impl Withdrawal {
         action_context(&self.chain, &self.gate, &self.id)
     }
 
-    /// The input commitment the gate stores: `keccak256(abi.encode(recipient, amount, free, new))`.
+    /// The input commitment the gate stores: keccak256 of four 32-byte big-endian words, the
+    /// recipient, the amount, the free balance and the new-recipient flag, with no offsets or lengths.
     pub fn input_commitment(&self) -> Word {
         keccak(&[
             &self.recipient,
@@ -187,6 +189,7 @@ impl Withdrawal {
 pub struct Screen {
     model_root: WeightModelRoot24L,
     luts: PublicLuts,
+    lut_digest: Digest400,
     model: Word,
     policy: Word,
 }
@@ -200,6 +203,17 @@ impl Screen {
             policy: policy_commitment(&lut_digest),
             model_root,
             luts,
+            lut_digest,
+        }
+    }
+
+    /// The same policy over another checkpoint. The public tables, which take most of the time of
+    /// [`Screen::new`] to compute and hash, are kept.
+    pub fn for_model(self, model_root: WeightModelRoot24L) -> Self {
+        Self {
+            model: model_commitment(&model_root, &self.lut_digest),
+            model_root,
+            ..self
         }
     }
 
@@ -270,7 +284,8 @@ impl Screen {
     }
 }
 
-/// `keccak256(abi.encode(systemId, innerVerifierCommitment, nativeModelCommitment, pinnedFilesHash))`.
+/// keccak256 of four 32-byte words: the keccak256 hashes of the system's name, the inner verifier's
+/// name, the serialized weight root and the digest of the public tables.
 fn model_commitment(root: &WeightModelRoot24L, luts: &Digest400) -> Word {
     let mut native = Vec::new();
     root.write_to(&mut native);

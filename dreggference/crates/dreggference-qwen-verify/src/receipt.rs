@@ -7,7 +7,6 @@ use crate::field::{
     bb_from_i64, pack_bb_31b, unpack_bb_31b, ByteCursor, SubtableMeta, INV2_BB, P_U32,
 };
 use crate::luts::PublicLuts;
-#[allow(unused_imports)]
 use crate::par::*;
 use crate::soundness::{compute_full_24l_composed_soundness, Full24LSoundnessSummary};
 use crate::whir::*;
@@ -940,7 +939,7 @@ fn canonical_range_bucket_plans() -> Vec<RangeBucketPlan> {
         }
     }
 
-    let max_bucket_cells = 1usize << 24; // `D1bRangeExt4Proof::read_from` caps `m_wit <= 24`.
+    let max_bucket_cells = 1usize << 24; // Every bucket has `m_wit <= 24`.
     let mut plans = Vec::new();
     for (m_tab, mut items) in by_tab {
         items.sort_by_key(|item| core::cmp::Reverse(item.2));
@@ -2569,10 +2568,11 @@ pub fn verify_full_24l_qwen35_receipt(
 
     // Step D: Verify all `16` `pub_ind_proofs`:
     let mut pi_idx = 0usize;
+    // Without a subtable the witness value at the terminal point is returned, for the caller to bind.
     let mut verify_wit_pub = |spec: &str,
                               claim: Ext10,
                               wit_mat: usize,
-                              wit_st: usize,
+                              wit_st: Option<usize>,
                               wit_pt_map: Option<WitPtMapFn>,
                               eval_pub_fn: &dyn Fn(&[Ext10]) -> Ext10,
                               z_s: Vec<Ext10>,
@@ -2594,36 +2594,40 @@ pub fn verify_full_24l_qwen35_receipt(
         let scale = eq_mle_ext10(&z_s, &ch).mul(p_at_r);
         let mapped_pt = wit_pt_map.map_or_else(|| ch.clone(), |f| f(&ch));
         let mut custom_w = Ext10::ZERO;
-        if wit_mat == 2 && wit_st < 999 {
-            onl_cl[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
-                vec![LinearTermExt10::PointEval {
-                    subtable: wit_st,
-                    point: mapped_pt,
-                    weight: scale,
-                }],
-                gm_limb_ids,
-                &w_at,
-                rho,
-                term,
-            ));
-        } else if wit_st < 999 {
-            let wev = pull_term_eval(wit_mat, wit_st, mapped_pt, t_cur, onl_cl)?;
-            onl_cl[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
-                Vec::new(),
-                gm_limb_ids,
-                &w_at,
-                rho,
-                term.sub(scale.mul(wev)),
-            ));
-        } else {
-            custom_w = next_term_raw(t_cur)?;
-            onl_cl[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
-                Vec::new(),
-                gm_limb_ids,
-                &w_at,
-                rho,
-                term.sub(scale.mul(custom_w)),
-            ));
+        match wit_st {
+            Some(subtable) if wit_mat == 2 => {
+                onl_cl[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
+                    vec![LinearTermExt10::PointEval {
+                        subtable,
+                        point: mapped_pt,
+                        weight: scale,
+                    }],
+                    gm_limb_ids,
+                    &w_at,
+                    rho,
+                    term,
+                ));
+            }
+            Some(subtable) => {
+                let wev = pull_term_eval(wit_mat, subtable, mapped_pt, t_cur, onl_cl)?;
+                onl_cl[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
+                    Vec::new(),
+                    gm_limb_ids,
+                    &w_at,
+                    rho,
+                    term.sub(scale.mul(wev)),
+                ));
+            }
+            None => {
+                custom_w = next_term_raw(t_cur)?;
+                onl_cl[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
+                    Vec::new(),
+                    gm_limb_ids,
+                    &w_at,
+                    rho,
+                    term.sub(scale.mul(custom_w)),
+                ));
+            }
         }
         Ok((ch, custom_w))
     };
@@ -2651,7 +2655,7 @@ pub fn verify_full_24l_qwen35_receipt(
         "pi_gdn_gamma_zc",
         Ext10::ZERO,
         0,
-        M0_GAMMA,
+        Some(M0_GAMMA),
         None,
         &eval_bad_ge,
         z_g1,
@@ -2664,7 +2668,7 @@ pub fn verify_full_24l_qwen35_receipt(
         "pi_gdn_lwy_slt",
         Ext10::ZERO,
         0,
-        M0_L_WY,
+        Some(M0_L_WY),
         None,
         &eval_bad_gt,
         z_g2,
@@ -2677,7 +2681,7 @@ pub fn verify_full_24l_qwen35_receipt(
         "pi_gdn_awy_ut",
         Ext10::ZERO,
         0,
-        M0_A_WY,
+        Some(M0_A_WY),
         None,
         &eval_bad_ge,
         z_g3,
@@ -2739,7 +2743,7 @@ pub fn verify_full_24l_qwen35_receipt(
             "pi_gqa_rope_q_diag",
             cl_qd,
             3,
-            b2 + RGRP_YOUT,
+            Some(b2 + RGRP_YOUT),
             Some(map_q18_to_rms),
             &eval_rdiag18,
             z_rq.clone(),
@@ -2751,7 +2755,7 @@ pub fn verify_full_24l_qwen35_receipt(
             "pi_gqa_rope_q_cross",
             cl_qc,
             3,
-            b2 + RGRP_YOUT,
+            Some(b2 + RGRP_YOUT),
             Some(map_q18_swap_to_rms),
             &eval_rcross18,
             z_rq,
@@ -2809,7 +2813,7 @@ pub fn verify_full_24l_qwen35_receipt(
             "pi_gqa_rope_k_diag",
             cl_kd,
             3,
-            b2 + RGRP_YOUT,
+            Some(b2 + RGRP_YOUT),
             Some(map_k16_to_rms),
             &eval_rdiag16,
             z_rk.clone(),
@@ -2821,7 +2825,7 @@ pub fn verify_full_24l_qwen35_receipt(
             "pi_gqa_rope_k_cross",
             cl_kc,
             3,
-            b2 + RGRP_YOUT,
+            Some(b2 + RGRP_YOUT),
             Some(map_k16_swap_to_rms),
             &eval_rcross16,
             z_rk,
@@ -2845,7 +2849,7 @@ pub fn verify_full_24l_qwen35_receipt(
             "pi_gqa_sc_caus",
             Ext10::ZERO,
             1,
-            M1_SC_Q8,
+            Some(M1_SC_Q8),
             None,
             &eval_non_caus,
             zc1,
@@ -2858,7 +2862,7 @@ pub fn verify_full_24l_qwen35_receipt(
             "pi_gqa_sel_caus",
             Ext10::ZERO,
             1,
-            M1_SEL_MAX,
+            Some(M1_SEL_MAX),
             None,
             &eval_non_caus,
             zc2,
@@ -2873,7 +2877,7 @@ pub fn verify_full_24l_qwen35_receipt(
             "pi_gqa_usm_caus",
             usm_ev,
             1,
-            999,
+            None,
             None,
             &eval_caus,
             zc3,
@@ -2903,7 +2907,7 @@ pub fn verify_full_24l_qwen35_receipt(
             "pi_gqa_esm_caus",
             esm_ev,
             1,
-            M1_E_SM_RAW,
+            Some(M1_E_SM_RAW),
             None,
             &eval_caus,
             zc4,
@@ -2917,7 +2921,7 @@ pub fn verify_full_24l_qwen35_receipt(
             "pi_gqa_psm_caus",
             Ext10::ZERO,
             1,
-            M1_P_SM,
+            Some(M1_P_SM),
             None,
             &eval_non_caus,
             zc5,
@@ -2938,7 +2942,7 @@ pub fn verify_full_24l_qwen35_receipt(
             "pi_gqa_dpsm_caus",
             dpsm_ev,
             1,
-            999,
+            None,
             None,
             &eval_caus,
             zc6,
@@ -2979,7 +2983,7 @@ pub fn verify_full_24l_qwen35_receipt(
             spec,
             dn_ev,
             3,
-            999,
+            None,
             None,
             &eval_act,
             zr,

@@ -1,41 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The automaton for texts without an `sk-` key.
 
-#[allow(unused_imports)]
-use super::ext4::*;
-#[allow(unused_imports)]
-use super::gkr::*;
-#[allow(unused_imports)]
-use super::layer::*;
-#[allow(unused_imports)]
-use super::params::*;
-#[allow(unused_imports)]
-use super::pcs::*;
-#[allow(unused_imports)]
-use super::turn::*;
-#[allow(unused_imports)]
-use crate::field::*;
-#[allow(unused_imports)]
-use crate::par::*;
-#[allow(unused_imports)]
-use alloc::{
-    borrow::ToOwned,
-    boxed::Box,
-    collections::{BTreeMap, BTreeSet},
-    format,
-    string::{String, ToString},
-    vec,
-    vec::Vec,
-};
-#[allow(unused_imports)]
-use core::fmt;
-#[allow(unused_imports)]
-use core::ops::{Add, Mul, Neg, Sub};
-#[allow(unused_imports)]
-use sha3::{
-    digest::{ExtendableOutput, Update, XofReader},
-    CShake256, CShake256Core,
-};
+use alloc::vec::Vec;
 
 #[inline]
 pub fn is_sk_key_char(b: u8) -> bool {
@@ -47,7 +13,7 @@ pub fn is_sk_key_char(b: u8) -> bool {
 ///   State `1`: matched `'s'` (accepting)
 ///   State `2`: matched `"sk"` (accepting)
 ///   State `3`: matched `"sk-"` (accepting unless followed by `KeyChar`)
-///   State `4`: INESCAPABLE SINK (`q_sink` — entered once `"sk-" · KeyChar` occurs anywhere in `w`; non-accepting).
+///   State `4`: absorbing sink, entered once `"sk-" · KeyChar` occurs anywhere in `w` (non-accepting)
 #[inline]
 pub fn padded_complement_sk_step(state: u8, byte: u8) -> u8 {
     match state {

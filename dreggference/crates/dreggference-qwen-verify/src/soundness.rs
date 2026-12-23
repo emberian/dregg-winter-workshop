@@ -2,7 +2,6 @@
 //! The soundness ledger at the only dimensions the verifier accepts, in thousandths of a bit. The
 //! same arithmetic is evaluated by the Lean kernel in `dsig-v2/lean-real/DsigReal/Qwen24lLedger.lean`.
 
-#[allow(unused_imports)]
 use crate::par::*;
 use crate::whir::{ONLINE_WHIR_STAGES, PUBLIC_WEIGHT_WHIR_STAGES};
 use alloc::vec::Vec;

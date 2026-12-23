@@ -1,41 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! LogUp-GKR range and table checks and the matrix-product sumchecks, verifier side.
 
-#[allow(unused_imports)]
-use super::absent::*;
-#[allow(unused_imports)]
-use super::ext4::*;
-#[allow(unused_imports)]
-use super::layer::*;
-#[allow(unused_imports)]
-use super::params::*;
-#[allow(unused_imports)]
-use super::pcs::*;
-#[allow(unused_imports)]
-use super::turn::*;
-#[allow(unused_imports)]
-use crate::field::*;
-#[allow(unused_imports)]
-use crate::par::*;
-#[allow(unused_imports)]
+use super::ext4::{
+    build_eq_table_lsb_ext4, eq_lin_ext4, eq_mle_ext4, eval_cubic_zero_one_two_inf_ext4,
+    eval_quad_zero_one_inf_ext4, mle_eval_bb_at_ext4, CShakeTranscript, Ext4,
+};
+use crate::field::ByteCursor;
 use alloc::{
-    borrow::ToOwned,
-    boxed::Box,
-    collections::{BTreeMap, BTreeSet},
     format,
     string::{String, ToString},
-    vec,
     vec::Vec,
 };
-#[allow(unused_imports)]
-use core::fmt;
-#[allow(unused_imports)]
 use core::ops::{Add, Mul, Neg, Sub};
-#[allow(unused_imports)]
-use sha3::{
-    digest::{ExtendableOutput, Update, XofReader},
-    CShake256, CShake256Core,
-};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GruenRoundExt4Msg {
@@ -259,10 +235,14 @@ pub(super) fn squeeze_non_base_ext4_d1b(tr: &mut CShakeTranscript, label: &[u8])
     }
 }
 
-/// Complete dual-pole (`~2^{-194}` LogUp collision bound) `Ext4` Helper-Free `D1b` LogUp-GKR proof
-/// that all `2^m_wit` entries of `R_rem` lie in `[0, 2^m_tab)`, using `ProveKit v2` §3.2 prefix
-/// subdomain lifting on the `2^m_tab` multiplicity commitment (`0` helper columns!) and checking
-/// BOTH `root_P0 == 0` and `root_P1 == 0` simultaneously over one shared GKR walk (`1` `z_leaf`).
+/// LogUp-GKR proof over `Ext4` that all `2^m_wit` entries of `R_rem` lie in `[0, 2^m_tab)`, using
+/// `ProveKit v2` §3.2 prefix subdomain lifting on the `2^m_tab` multiplicity commitment, with no
+/// helper columns. Two poles are checked (`root_P0 == 0` and `root_P1 == 0`) over one shared GKR
+/// walk ending at one `z_leaf`.
+///
+/// The two poles bring the LogUp collision term alone to about `2^{-194}`. That is not the soundness
+/// of the proof: every sumcheck round draws from the 123.7-bit field `Ext4`, and the commitments are
+/// 32-byte digests, so those are its ceilings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct D1bRangeExt4Proof {
     pub m_wit: usize,

@@ -17,11 +17,16 @@ export async function verifier(wasm) {
 
 if (typeof process !== "undefined" && process.argv?.[1]?.endsWith("verify.mjs")) {
   const { readFile } = await import("node:fs/promises");
+  const mode = process.argv[5];
+  if (mode !== "ordinary" && mode !== "drain") {
+    console.error(`unknown withdrawal ${mode}: ordinary | drain`);
+    process.exit(2);
+  }
   const [wasm, root, evidence] = await Promise.all(process.argv.slice(2, 5).map((p) => readFile(p)));
   const run = await verifier(wasm);
   for (let i = 0; i < Number(process.argv[6] ?? 1); i++) {
     const t = performance.now();
-    const r = run(root, evidence, process.argv[5] === "drain");
+    const r = run(root, evidence, mode === "drain");
     console.log(`${r.ruling} in ${(performance.now() - t).toFixed(0)} ms, ${(r.memory / 2 ** 20).toFixed(0)} MiB of memory`);
   }
 }

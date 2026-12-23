@@ -1,37 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! BabyBear's degree-4 extension, 32-byte cSHAKE256 paths and their transcript.
 
-#[allow(unused_imports)]
-use super::absent::*;
-#[allow(unused_imports)]
-use super::gkr::*;
-#[allow(unused_imports)]
-use super::layer::*;
-#[allow(unused_imports)]
-use super::params::*;
-#[allow(unused_imports)]
-use super::pcs::*;
-#[allow(unused_imports)]
-use super::turn::*;
-#[allow(unused_imports)]
-use crate::field::*;
-#[allow(unused_imports)]
-use crate::par::*;
-#[allow(unused_imports)]
-use alloc::{
-    borrow::ToOwned,
-    boxed::Box,
-    collections::{BTreeMap, BTreeSet},
-    format,
-    string::{String, ToString},
-    vec,
-    vec::Vec,
-};
-#[allow(unused_imports)]
-use core::fmt;
-#[allow(unused_imports)]
+use crate::field::{badd, binv, bmul, bneg, bsub, root_of_unity_bb, ByteCursor, INV2_BB, P, P_U32};
+use alloc::{collections::BTreeSet, format, string::String, vec, vec::Vec};
 use core::ops::{Add, Mul, Neg, Sub};
-#[allow(unused_imports)]
 use sha3::{
     digest::{ExtendableOutput, Update, XofReader},
     CShake256, CShake256Core,
@@ -510,13 +482,12 @@ impl CShakeTranscript {
         let mask = domain_size - 1;
         let mut reader = self.xof_reader(label);
         let mut chosen = Vec::with_capacity(count);
-        let mut seen = vec![false; domain_size];
+        let mut seen = BTreeSet::new();
         let mut buf = [0u8; 4];
         while chosen.len() < count {
             XofReader::read(&mut reader, &mut buf);
             let idx = (u32::from_le_bytes(buf) as usize) & mask;
-            if !seen[idx] {
-                seen[idx] = true;
+            if seen.insert(idx) {
                 chosen.push(idx);
             }
         }

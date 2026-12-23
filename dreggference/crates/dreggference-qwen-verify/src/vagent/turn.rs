@@ -1,41 +1,28 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The turn statement, its receipt, redaction, the LL(1) JSON replay and the bundle verifiers.
 
-#[allow(unused_imports)]
-use super::absent::*;
-#[allow(unused_imports)]
-use super::ext4::*;
-#[allow(unused_imports)]
-use super::gkr::*;
-#[allow(unused_imports)]
-use super::layer::*;
-#[allow(unused_imports)]
-use super::params::*;
-#[allow(unused_imports)]
-use super::pcs::*;
-#[allow(unused_imports)]
-use crate::field::*;
-#[allow(unused_imports)]
-use crate::par::*;
-#[allow(unused_imports)]
+use super::absent::{padded_complement_sk_step, run_padded_complement_sk_dfa};
+use super::ext4::{
+    build_eq_table_lsb_ext4, cshake256_32, eq_mle_ext4, mle_eval_bb_at_ext4, CShakeTranscript, Ext4,
+};
+use super::gkr::{
+    verify_d1b_public_table_ext4, verify_d1b_range_ext4, verify_gruen_einsum_mode2_ext4,
+    D1bRangeExt4Proof, GruenMode2Ext4Proof,
+};
+use super::layer::{
+    verify_audited_gdn_layer_standalone, AuditedGdnLayerVerifyStmt, SuccinctGdnLayerProof,
+};
+use super::pcs::{verify_pcs_claims, MleEvalClaim, PcsOpeningProof, PcsParams, PcsShape};
+use crate::field::ByteCursor;
 use alloc::{
-    borrow::ToOwned,
     boxed::Box,
-    collections::{BTreeMap, BTreeSet},
     format,
     string::{String, ToString},
     vec,
     vec::Vec,
 };
-#[allow(unused_imports)]
 use core::fmt;
-#[allow(unused_imports)]
-use core::ops::{Add, Mul, Neg, Sub};
-#[allow(unused_imports)]
-use sha3::{
-    digest::{ExtendableOutput, Update, XofReader},
-    CShake256, CShake256Core,
-};
+use core::ops::{Add, Mul, Sub};
 
 /// Magic headers shared byte-for-byte with `Minidregg.Assurance.VerifiableAgentTurnWeld`.
 pub const VASTMT01_MAGIC: &[u8; 8] = b"VASTMT01";
@@ -1100,9 +1087,10 @@ pub(super) fn eval_eof_indicator_mle(word_len: usize, pad_len: usize, z_pt: &[Ex
     acc
 }
 
-/// Hardened zero-cleartext ZK `Absent("sk-...")` DFA receipt closing BOTH:
+/// Zero-knowledge `Absent("sk-...")` DFA receipt. It establishes:
 /// 1) Stride-`4096` tuple injectivity + position-dependent `t < word_len => b[t] in [0, 256)` and `t >= word_len => b[t] == 256`,
-/// 2) `248`-bit Schwartz-Zippel MLE binding of `opt_cleartext_bytes` (`w_clean`) against `bytes_pcs_root` at `(z_dfa_leaf, z_b8_leaf)`.
+/// 2) binding of `opt_cleartext_bytes` (`w_clean`) to `bytes_pcs_root` by evaluation at `z_dfa_leaf` and `z_b8_leaf`,
+///    at the 103.5 bits of the column openings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HardenedPaddedAbsenceZkReceipt {
     pub word_len: usize,
@@ -1282,7 +1270,7 @@ pub fn verify_hardened_padded_absence_zk(
         let (q_end, _) = run_padded_complement_sk_dfa(clear);
         if q_end >= 4 || q_end != receipt.final_state {
             return Err(
-                "cleartext bytes fail padded-complement Absent(\"sk-...\") DFA!".to_string(),
+                "cleartext bytes fail padded-complement Absent(\"sk-...\") DFA".to_string(),
             );
         }
         let mut expected_bytes_pad = vec![256u32; receipt.pad_len];
@@ -1292,10 +1280,7 @@ pub fn verify_hardened_padded_absence_zk(
         if mle_eval_bb_at_ext4(&expected_bytes_pad, &z_dfa_leaf) != receipt.b_at_dfa_leaf
             || mle_eval_bb_at_ext4(&expected_bytes_pad, &z_b8_leaf) != receipt.b_pad_at_zb8
         {
-            return Err(
-                "third-party re-pointing forgery refused: w_clean MLE != committed bytes_pcs_root!"
-                    .to_string(),
-            );
+            return Err("w_clean MLE != committed bytes_pcs_root".to_string());
         }
     }
 
@@ -1410,7 +1395,7 @@ pub fn verify_hardened_padded_absence_zk(
 /// Hardened turn-bound `U1` audit bundle (`QW35U1P2`) uniting:
 /// 1) Statement-bound `SuccinctGdnLayerProof` (absorbing `prompt_root`, `raw_root`, `clean_root`, `boundary_roots`),
 /// 2) `D1b` signed-quotient range checks on `UW` (`[-65536, 65536)`) and `RHS` (`[-16384, 16384)`) preventing `mod P` wraparound,
-/// 3) `HardenedPaddedAbsenceZkReceipt` (stride `4096` + position-dependent EOF check + 248-bit `w_clean` MLE binding).
+/// 3) `HardenedPaddedAbsenceZkReceipt` (stride `4096` + position-dependent EOF check + `w_clean` evaluation binding).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HardenedVAgentU1AuditBundle {
     pub audited_layer: usize,
@@ -1687,10 +1672,10 @@ pub fn verify_hardened_vagent_u1_bundle(
 /// 2) `receipt_bytes` (`VAGENT01` Lean quarantine receipt proving `w_clean == redactBytes defaultSecretRules w_raw`),
 /// 3) `u1_zk_audit_bytes` (`QW35U1P2` statement-bound `BabyBear Ext4` GDN+SwiGLU + UW/RHS D1b + stride-4096 ZK `Absent`).
 ///
-/// NOTE ON SECRET HYGIENE: `VAgent01Bundle` carries `rcpt.prompt_bytes` and `rcpt.w_raw` so the
-/// local TCB / enclave verifier (`verifyAgentTurnBytes` in Lean) can verify `w_clean == redactBytes w_raw`.
-/// Before crossing an untrusted network boundary, strip all raw secrets via
-/// `VAgent01Bundle::to_public_redacted_bytes()` (`PublicRedactedVAgent01Bundle`, `0` cleartext secrets).
+/// The receipt carries `prompt_bytes` and `w_raw`, secrets included, because the local verifier
+/// (`verifyAgentTurnBytes` in Lean) recomputes `w_clean == redactBytes w_raw`. This form stays with
+/// the party that holds the raw text; what is published is a [`PublicRedactedVAgent01Bundle`], which
+/// the prover writes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VAgent01Bundle {
     pub stmt_bytes: Vec<u8>,
@@ -1700,10 +1685,9 @@ pub struct VAgent01Bundle {
     pub u1_zk_audit_bytes: Vec<u8>,
 }
 
-/// External zero-secret wire bundle (`0xA2` envelope): omits `prompt_bytes` and `w_raw` completely
-/// (`0` occurrences of `"sk-"` anywhere in serialized octets!) while preserving full standalone
-/// verification of `VASTMT01`, `U1` VRF + `turnChainRoot`, `QW35U1P2` `Ext4` layer + ZK `Absent` +
-/// 248-bit `w_clean` MLE binding, and 139-rule LL(1) `miniJsonCfg` AST extraction.
+/// The published wire bundle (`0xA2` envelope). It omits `prompt_bytes` and `w_raw`, and is verified
+/// alone: `VASTMT01`, the `U1` layer choice and `turnChainRoot`, the `QW35U1P2` `Ext4` layer, the
+/// `Absent` proof with `w_clean` bound to it, and the 139-rule LL(1) `miniJsonCfg` AST extraction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublicRedactedVAgent01Bundle {
     pub stmt_bytes: Vec<u8>,
@@ -1789,7 +1773,7 @@ impl PublicRedactedVAgent01Bundle {
 
 /// Policy-pinned standalone verifier for `VAgent01Bundle`:
 /// enforces optional trusted `expected_weight_root` and `expected_qs_binding` pins in addition to
-/// the full Lean-mirror weld + `QW35U1P2` statement-bound `Ext4` layer + UW/RHS `D1b` + 248-bit `w_clean` MLE check.
+/// the full Lean-mirror weld + `QW35U1P2` statement-bound `Ext4` layer + UW/RHS `D1b` + `w_clean` evaluation check.
 pub fn verify_vagent01_bytes_with_policy(
     bundle_bytes: &[u8],
     expected_weight_root: Option<&[u8; 32]>,
@@ -1825,16 +1809,7 @@ pub fn verify_vagent01_bytes_with_policy(
         .clone()
         .try_into()
         .map_err(|_| "expected 25 boundary roots")?;
-    // Verify both zero-cleartext ZK (`None`) AND 248-bit MLE-bound `Some(&rcpt.w_clean)`.
-    verify_hardened_vagent_u1_bundle(
-        &stmt,
-        &bnd_arr,
-        rcpt.audited_layer,
-        &b.qs_binding,
-        &b.zk_absence_content_root,
-        None,
-        &b.u1_zk_audit_bytes,
-    )?;
+    // Given `w_clean`, the verifier makes every check it makes without it and also binds `w_clean`.
     verify_hardened_vagent_u1_bundle(
         &stmt,
         &bnd_arr,
@@ -1860,7 +1835,7 @@ pub fn verify_vagent01_bytes_pinned(
     )
 }
 
-/// Standalone verifier for external zero-secret `PublicRedactedVAgent01Bundle` (`0` cleartext secrets on wire).
+/// Verifier for the published `PublicRedactedVAgent01Bundle`.
 pub fn verify_public_redacted_vagent01_bytes(
     bundle_bytes: &[u8],
     expected_weight_root: Option<&[u8; 32]>,
@@ -1910,7 +1885,7 @@ pub fn verify_public_redacted_vagent01_bytes(
     // Verify `w_clean` contains zero secrets under all 5 canonical rules (`redact(w_clean) == w_clean`).
     let rules = default_secret_rules();
     if redact_bytes_canonical(&rules, &pb.w_clean) != pb.w_clean {
-        return Err("w_clean still contains secret pattern!".to_string());
+        return Err("w_clean still contains secret pattern".to_string());
     }
     let ast = exec_mini_attr_replay(&pb.rule_indices, &pb.w_clean)?;
     if ast != stmt.claimed_ast {

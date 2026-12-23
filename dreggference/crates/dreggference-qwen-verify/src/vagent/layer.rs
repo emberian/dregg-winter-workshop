@@ -1,41 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The proof of one gated-DeltaNet layer.
 
-#[allow(unused_imports)]
-use super::absent::*;
-#[allow(unused_imports)]
-use super::ext4::*;
-#[allow(unused_imports)]
-use super::gkr::*;
-#[allow(unused_imports)]
-use super::params::*;
-#[allow(unused_imports)]
-use super::pcs::*;
-#[allow(unused_imports)]
-use super::turn::*;
-#[allow(unused_imports)]
-use crate::field::*;
-#[allow(unused_imports)]
-use crate::par::*;
-#[allow(unused_imports)]
+use super::ext4::{cshake256_32, CShakeTranscript, Ext4, MerkleSinglePath};
+use super::gkr::{
+    verify_d1b_range_ext4, verify_gruen_einsum_mode2_ext4, verify_mxfp4_delayed_bjk_horner_ext4,
+    verify_strict_lower_tri_ext4, D1bRangeExt4Proof, GruenMode2Ext4Proof, Mxfp4DelayedBjkExt4Proof,
+};
+use super::params::{WY_SCALE, WY_SHIFT};
+use super::pcs::{verify_pcs_claims, MleEvalClaim, PcsOpeningProof, PcsParams, PcsShape};
+use crate::field::ByteCursor;
 use alloc::{
-    borrow::ToOwned,
-    boxed::Box,
-    collections::{BTreeMap, BTreeSet},
-    format,
     string::{String, ToString},
-    vec,
     vec::Vec,
 };
-#[allow(unused_imports)]
-use core::fmt;
-#[allow(unused_imports)]
-use core::ops::{Add, Mul, Neg, Sub};
-#[allow(unused_imports)]
-use sha3::{
-    digest::{ExtendableOutput, Update, XofReader},
-    CShake256, CShake256Core,
-};
+use core::ops::{Add, Sub};
 
 /// Self-contained succinct proof for a full-width `Gated DeltaNet` WY chunk (`H_v = 16` or `H_v = 48 -> 64`)
 /// + `MXFP4` E2M1 delayed-bind 0-mul Horner projection + `U1` boundary residual weld.

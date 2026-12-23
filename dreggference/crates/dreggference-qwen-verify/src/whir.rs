@@ -7,7 +7,6 @@ use crate::field::{
     binv, bmul, bpow, pack_bb_31b, root_of_unity_bb, unpack_bb_31b, ByteCursor, SubtableMeta,
     G_PRIM, P_U32,
 };
-#[allow(unused_imports)]
 use crate::par::*;
 use alloc::{
     collections::BTreeMap,
@@ -1301,7 +1300,13 @@ impl WhirBatchOpeningProofExt10 {
     }
 }
 
+/// The weights of the `3 * m_bits` round-mask coefficients, for the mask's sum over the cube and for
+/// its value at `r`. Without rounds there is no mask, and both are empty.
 fn build_internal_gm_weights_ext10(m_bits: usize, r: &[Ext10]) -> (Vec<Ext10>, Vec<Ext10>) {
+    debug_assert_eq!(r.len(), m_bits);
+    if m_bits == 0 {
+        return (Vec::new(), Vec::new());
+    }
     let n_u = 3 * m_bits;
     let sc = bpow(2, (m_bits - 1) as u64);
     let two_sc = bmul(2, sc);
