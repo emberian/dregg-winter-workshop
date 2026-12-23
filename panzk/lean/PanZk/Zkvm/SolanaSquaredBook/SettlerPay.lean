@@ -74,7 +74,7 @@ inductive Does (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (rule : Rule) 
 
 /-- A desk some instructions led to from an opened vault. -/
 inductive Led (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (rule : Rule) : Desk → Prop where
-  | opened (root : Dg) (now lease wind : Nat) : Led H Q N vault rule ⟨⟨[], 0, [], root, now, lease, wind, false, [], [], [], [], 0⟩, [], [], []⟩
+  | opened (root : Dg) (now lease wind : Nat) : Led H Q N vault rule ⟨⟨[], 0, [], root, now, lease, wind, false, [], [], [], [], 0, []⟩, [], [], []⟩
   | then_ {d d' : Desk} {ps : List (Dg × Nat)} (now : Nat) (by_ : Dg) (h : Led H Q N vault rule d) (m : Does H Q N vault rule now by_ d ps d') :
       Led H Q N vault rule d'
 
@@ -199,7 +199,7 @@ theorem no_work_no_pay {d d' : Desk} (h : Led H Q N vault opener d) {i n now : N
 theorem paying_the_signer_robs (N : Native M) (vault worker rival : Dg) (more n : Nat) :
     ∃ d d' : Desk, Led H Q N vault signer d ∧ d.v.exits = [(settlerName, n)] ∧ d.calls = List.replicate (more + 2) (worker, 0) ∧
       Does H Q N vault signer 0 rival d [(rival, n)] d' := by
-  let v₀ : Vault := ⟨[], 0, [], Dg.zero, 0, 0, 0, false, [], [], [], [], 0⟩
+  let v₀ : Vault := ⟨[], 0, [], Dg.zero, 0, 0, 0, false, [], [], [], [], 0, []⟩
   let v₁ : Vault := { v₀ with deposits := [(worker, n)], lamports := n }
   let v₂ : Vault := { v₁ with inbox := 1, exits := [(settlerName, n)] }
   have dep : Moves H Q N vault 0 v₀ [] v₁ := by simpa [v₀, v₁] using Moves.deposit (H := H) (Q := Q) (N := N) (vault := vault) (now := 0) v₀ worker n rfl

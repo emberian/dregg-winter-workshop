@@ -375,6 +375,7 @@ import PanZk.Zkvm.FractalSolanaSquared
 import PanZk.Zkvm.ShieldedPublicLiquidity
 import PanZk.Zkvm.ShieldedIntentReclaim
 import PanZk.Zkvm.ShieldedFrozenExit
+import PanZk.Zkvm.SolanaSquaredBook.NotesOut
 import PanZk.Zkvm.PrivateRunCircuit
 import PanZk.Zkvm.PrivateL3Svm
 import PanZk.Zkvm.BlindSequencing

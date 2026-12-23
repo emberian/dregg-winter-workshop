@@ -319,7 +319,7 @@ variable (H Q N vault S)
 the one before left it. -/
 inductive Lives (asks : Asks) (out : Assembled) (h : SyscallHandler) : Nat → GuestMem → Nat → Prop where
   /-- `OPEN` made it: a port with nothing in it. -/
-  | opened {g : GuestMem} {a rent : Nat} (root : Dg) (now lease wind window gap : Nat) (is : Held ⟨⟨[], 0, [], root, now, lease, wind, false, [], [], [], [], 0⟩, [], window, gap⟩ rent g a) :
+  | opened {g : GuestMem} {a rent : Nat} (root : Dg) (now lease wind window gap : Nat) (is : Held ⟨⟨[], 0, [], root, now, lease, wind, false, [], [], [], [], 0, []⟩, [], window, gap⟩ rent g a) :
       Lives asks out h now g a
   /-- A transaction ran the file, with success. The instruction that it was has a vault, at `a'`: there the runtime laid the account out as it was, and the others are what the instruction asks. -/
   | ran {clock now k : Nat} {g : GuestMem} {vm v : VmState} {a a' : Nat} (was : Lives asks out h clock g a) (on : clock ≤ now) (clk : Tells S now)

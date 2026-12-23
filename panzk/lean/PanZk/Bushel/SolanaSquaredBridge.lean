@@ -262,10 +262,12 @@ theorem bushel_never_locked (nb : ¬ Broken H Q) {v : Vault} (h : Reached H Q N 
 
 /-- **No move of a frozen vault puts an object anywhere else.** Whoever makes it: a claim, a reclaim, another account's escape or leg leaves the object where it
 is, and a leg of its own key takes it to a state its class allows. `own` holds of a key that L1 knows by finished proofs alone (`unread_key_never_moves`). `apart`: the object's commitment is no
-ledger's root, for out of an account whose state is a ledger the accounts of that ledger go home (`Moves.home`). -/
+ledger's root, for out of an account whose state is a ledger the accounts of that ledger go home or leave (`Moves.home`, `Moves.below`). `plain`: no spend of a note is proved
+under the object's key, for an account of notes pays its notes' owners (`Moves.note`). -/
 theorem frozen_kept (nb : ¬ Broken H Q) {v v' : Vault} (f : v.frozen = true) (u : Under H Q v s) (here : (k, .vk w) ∈ s.accounts)
     (hosted : Hosted (l1Backend H Q N vault) K open_ w.vk) (own : ∀ paid p to n, ¬ Takes H Q N vault (enc k (.vk w)) paid p to n)
     (apart : ∀ i R, ¬ Opens H Q (stand v.went (slot k) (nar w.commitment)) i R)
+    (plain : ∀ to c nf₀ nf₁ n, N.proves (nar w.vk) (noteOut H vault (nar k) to c nf₀ nf₁ n) = false)
     {now : Nat} {ps : List (Dg × Nat)} (mv : Moves H Q N vault now v ps v') {m : Nat} {y : B.State} (in_ : Inside K v k w m y) :
     v'.frozen = true ∧ ((∃ m' y', Inside K v' k w m' y') ∨ ∃ z, SolanaSquaredInterop.Broken K.H [(m, y), z]) := by
   have good : GoodVk w := by have g := u.good.ledger.accounts _ here; cases g; assumption
@@ -340,6 +342,33 @@ theorem frozen_kept (nb : ¬ Broken H Q) {v v' : Vault} (f : v.frozen = true) (u
         cases there with
         | here _ _ _ _ _ _ _ _ op => exact apart _ _ op
         | further _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ op => exact apart _ _ op
+  | note k' x mt fl cm pt to nf₀ nf₁ n _ opens _ shown =>
+    refine ⟨f, .inl ⟨m, y, in_.commitment, in_.inv, ?_⟩⟩
+    have ne : slotOf k' ≠ slot k := by
+      intro at_
+      obtain ⟨m0, fl0, pt0, e0, _, _⟩ := keyed_vk k w
+      rw [at_] at opens shown
+      have r := (record opens).trans e0
+      simp only [List.cons.injEq, and_true] at r
+      obtain ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩ := r
+      rw [plain] at shown
+      cases shown
+    have b := in_.backed
+    simp only [out, ite_eq_right ne]
+    omega
+  | below i x mt fl cm pt to j R p n _ inst _ opens =>
+    refine ⟨f, .inl ⟨m, y, in_.commitment, in_.inv, ?_⟩⟩
+    have ne : slotOf i ≠ slot k := by
+      intro at_
+      obtain ⟨m0, fl0, pt0, e0, _, _⟩ := keyed_vk k w
+      rw [at_] at inst opens
+      have r := (record inst).trans e0
+      simp only [List.cons.injEq, and_true] at r
+      obtain ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩ := r
+      exact apart _ _ opens
+    have b := in_.backed
+    simp only [out, ite_eq_right ne]
+    omega
 
 end Frozen
 

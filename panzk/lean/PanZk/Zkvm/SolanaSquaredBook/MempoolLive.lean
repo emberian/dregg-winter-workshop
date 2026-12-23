@@ -54,7 +54,7 @@ inductive Goes (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (now : Nat) : 
 /-- The two after some instructions, the last of them in slot `clock`. -/
 inductive Running (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) : Nat → Mail C E → Prop where
   | opened (root : Dg) (lease wind window gap : Nat) :
-      Running H Q N vault 0 ⟨⟨⟨[], 0, [], root, 0, lease, wind, false, [], [], [], [], 0⟩, [], window, gap⟩, ⟨[], []⟩⟩
+      Running H Q N vault 0 ⟨⟨⟨[], 0, [], root, 0, lease, wind, false, [], [], [], [], 0, []⟩, [], window, gap⟩, ⟨[], []⟩⟩
   | then_ {clock : Nat} {m m' : Mail C E} {ps : List (Dg × Nat)} (now : Nat) (on : clock ≤ now) (h : Running H Q N vault clock m)
       (g : Goes S n t keys says H Q N vault now m ps m') : Running H Q N vault now m'
 
@@ -176,7 +176,7 @@ end Machine
 within the keys' nothing resolves it, and nothing settles without it. -/
 #tooth tooth_a_window_shorter_than_the_keys : ∀ {K X : Type} (S : Sealing K X Unit Unit) (keys window lease wind now l : Nat) (back root : Dg) (to : Key),
     window < now → now ≤ keys →
-    let m : Mail Unit Unit := ⟨⟨⟨[(back, l)], 0, [], root, 0, lease, wind, false, [], [], [], [], l⟩, [0], window, 0⟩, ⟨[(0, .sealed to l () ())], []⟩⟩
+    let m : Mail Unit Unit := ⟨⟨⟨[(back, l)], 0, [], root, 0, lease, wind, false, [], [], [], [], l, []⟩, [0], window, 0⟩, ⟨[(0, .sealed to l () ())], []⟩⟩
     ∀ ps m', Goes S 3 1 keys (fun _ (_ : Word_ K X) => False) H Q N vault now m ps m' → m'.p.v.settledAt = 0 ∧ m'.q.outs = [] := by
   intro K X S keys window lease wind now l back root to past within m ps m' g
   have silent : ∀ w : Word_ K X, ¬ Mempool.Vouched 3 1 (fun _ (_ : Word_ K X) => False) w := fun w v => by

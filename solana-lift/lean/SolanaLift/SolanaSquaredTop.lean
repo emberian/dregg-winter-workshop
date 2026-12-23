@@ -309,7 +309,7 @@ def Recorded (cfg : Config) (v : Vault) : Prop :=
 inductive Settled (K : SbpfWordSem.Dig → SbpfWordSem.Dig → SbpfWordSem.Dig) (env : ExecEnv) (r : Reading) (H : Comp) (Q : Asked) (N : Native M) (vault inst : Dg) (cfg : Config) :
     Vault → Prop where
   | opened {s : L2State} (g : Good s) (w : StateIn H Q s) (ri : RootIn H Q s) (z : s.inbox = 0) (b : Backed s) (none_ : net s.vault native = 0) (now lease wind : Nat) :
-      Settled K env r H Q N vault inst cfg ⟨[], 0, [], rootOf H s, now, lease, wind, false, [], [], [], [], 0⟩
+      Settled K env r H Q N vault inst cfg ⟨[], 0, [], rootOf H s, now, lease, wind, false, [], [], [], [], 0, []⟩
   | batch {v : Vault} {post : Dg} {ds es : List Crossing} (now : Nat) (h : Settled K env r H Q N vault inst cfg v) (live : v.frozen = false)
       (checks : Checks K env r H Q N inst v.root post ds es) (nd : NextDeposits H Q cfg v.inbox ds) (queue : Recorded cfg v) (recorded : v.inbox + ds.length ≤ v.deposits.length)
       (covered : amt (v.exits ++ es.map fun e => (e.to, e.n.toNat)) ≤ amt (v.deposits.take (v.inbox + ds.length))) :

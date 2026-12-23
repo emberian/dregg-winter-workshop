@@ -106,6 +106,14 @@ def takes (L : Notes) (port : Nat) (F : Left) (x : SpendPub) (out : Word) : Opti
     some ⟨x.nf₁ :: x.nf₀ :: F.marks, F.paid + out.toNat⟩
   else none
 
+/-- What the vault keeps after an exit it took, and that the port had what it paid. -/
+theorem takes_some {L : Notes} {port : Nat} {F G : Left} {x : SpendPub} {out : Word} (t : takes L port F x out = some G) :
+    G = ⟨x.nf₁ :: x.nf₀ :: F.marks, F.paid + out.toNat⟩ ∧ F.paid + out.toNat ≤ port := by
+  simp only [takes] at t
+  split at t
+  · rename_i c; exact ⟨(Option.some.inj t).symm, c.2.2.2⟩
+  · cases t
+
 /-- Exits, one after another. -/
 def run (L : Notes) (port : Nat) : Left → List (SpendPub × Word) → Option Left
   | F, [] => some F
@@ -267,7 +275,7 @@ theorem covered_at_the_freeze {Q : Asked} {ts : List (Act d scope)} {L₀ : Note
     L₀.live lamports ≤ n ∨ ∃ t ∈ ts, ∃ x ∈ t.ins, ∃ made, Break Q d made x :=
   (notes_always_covered shown ran).imp (fun h => by have := h lamports; omega) id
 
-#assert_std_axioms exit_opens exit_is_an_act behind_at_freeze both_spent takes_behind run_behind frozen_notes_stay_covered
+#assert_std_axioms exit_opens exit_is_an_act takes_some behind_at_freeze both_spent takes_behind run_behind frozen_notes_stay_covered
   exits_pay_no_more_than_the_notes the_port_refuses_no_exit takes_marks run_marks no_nullifier_leaves_twice covered_at_the_freeze
 
 end PanZk.Zkvm.ShieldedFrozenExit

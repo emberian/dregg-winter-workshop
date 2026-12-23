@@ -113,7 +113,7 @@ inductive Then (H : Comp) (Q : Asked) (N : Native M) (vault here : Dg) (terms : 
       Then H Q N vault here terms R a c
 
 def Opened (d : Desk') : Prop :=
-  d.records = [] ∧ d.made = [] ∧ ∃ root now lease wind, d.v = ⟨[], 0, [], root, now, lease, wind, false, [], [], [], [], 0⟩
+  d.records = [] ∧ d.made = [] ∧ ∃ root now lease wind, d.v = ⟨[], 0, [], root, now, lease, wind, false, [], [], [], [], 0, []⟩
 
 variable {terms : Dg → Asks} {R : Rule'} {here : Dg}
 
@@ -132,7 +132,7 @@ theorem deposits_stay {now : Nat} {v v' : Vault} {ps : List (Dg × Nat)} (m : Mo
     (h : v.deposits[j]? = some x) : v'.deposits[j]? = some x := by
   cases m with
   | deposit back n live => exact (List.getElem?_append_left (List.getElem?_eq_some_iff.1 h).1).trans h
-  | settle | claim | windOut | reclaim | escape | leave | home => exact h
+  | settle | claim | windOut | reclaim | escape | leave | home | note | below => exact h
 
 /-- **A record is for good.** -/
 theorem record_stays {a b : Desk'} (h : Then H Q N vault here terms R a b) {x : Dg × Outcome} (m : x ∈ a.records) : x ∈ b.records := by
@@ -283,7 +283,7 @@ theorem solver_takes_nothing_back {a d : Desk'} (o : Opened a) (h : Then H Q N v
     {ps : List (Dg × Nat)} {v' : Vault} (r : Moves H Q N vault now d.v ps v') (new : j ∈ v'.reclaimed) (old : j ∉ d.v.reclaimed) :
     Broken H Q ∨ ps = [(i.back, i.amount.toNat)] := by
   cases r with
-  | deposit | settle | claim | windOut | escape | leave | home => exact absurd new old
+  | deposit | settle | claim | windOut | escape | leave | home | note | below => exact absurd new old
   | reclaim i' to n' frozen untaken is =>
     rcases List.mem_cons.1 new with rfl | new
     · refine (filled_as_invoiced o h m n q).imp_right fun e => ?_
@@ -296,7 +296,7 @@ theorem solver_takes_nothing_back {a d : Desk'} (o : Opened a) (h : Then H Q N v
 
 One fill at a vault opened at 0, frozen at 1, under a rule with one check left out. -/
 
-private def new : Desk' := ⟨⟨[], 0, [], Dg.zero, 0, 0, 0, false, [], [], [], [], 0⟩, [], []⟩
+private def new : Desk' := ⟨⟨[], 0, [], Dg.zero, 0, 0, 0, false, [], [], [], [], 0, []⟩, [], []⟩
 
 private theorem fill_and_reclaim {here : Dg} {terms : Dg → Asks} {R : Rule'} (k payee solver : Dg) (i : Invoice) (order : R.reads here (terms k))
     (named : R.names (terms k) i) (hashed : ChainIn H Q Dg.zero i.blocks) (paid : payee ≠ Dg.zero) :
