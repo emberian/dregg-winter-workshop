@@ -49,7 +49,8 @@ build on chains that have the certified block, and among those on one at least a
 that has it too and is `delay` slots old. `CertRun.tree`: the blocks after the certified one are a `Tree`
 (`Execution`), with the slots before `from_` counted as won off the rules. So common prefix, chain growth and chain
 quality hold after a certificate as they do from the genesis block, whether or not another certificate ever comes
-(`after_certificate_common_prefix`, `after_certificate_growth`).
+(`after_certificate_common_prefix`, `after_certificate_growth`). A run of `Execution` is the case in which only the
+genesis block is certified (`CertRun.genesis`).
 
 Not covered: that a quorum signs when two thirds of the stake are awake and on the rules (liveness of the two votes
 under delays); the signatures themselves; that a statement's digest is what was signed (`Digest.names_one` is the part
@@ -635,6 +636,29 @@ theorem tooth_two_signatures_two_chains :
     by decide, ⟨[[7]], [[8]], .inl ⟨rfl, by omega⟩, .inr ⟨rfl, by omega⟩, rfl, by decide⟩,
     ⟨[[7]], [[8]], .inl ⟨rfl, by omega⟩, .inr ⟨rfl, by omega⟩, rfl, by decide⟩, none 0 (.inl rfl), none 2 (.inr rfl)⟩
 
+/-- Three of `toyTable`'s stakers certify block 7 and then block 8 after it; the fourth signs nothing. -/
+def toyChain : Net Nat Nat where
+  table _ := toyTable
+  signs i h := i < 3 ∧ (h = [[7]] ∨ h = [[8, 7], [7]])
+
+/-- **The rule can be kept, and then says something.** In `toyChain` every staker is on the rules, the two statements
+are a chain of certificates, and a third statement of the same stakers for a block without block 7 would not be. -/
+theorem tooth_a_chain_on_the_rules :
+    (∀ i, toyChain.Ruled i) ∧ toyChain.Final [[8, 7], [7]] ∧ ¬ toyChain.Final [[9], [7]] := by
+  refine ⟨fun i => ⟨fun h h' s s' e => ?_, fun b c h s => ?_⟩, ⟨⟨fun i => decide (i < 3), fun i _ hs => ?_, by decide⟩,
+    ⟨fun i => decide (i < 3), fun i _ hs => ?_, by decide⟩, trivial⟩, fun f => ?_⟩
+  · rcases s.2 with rfl | rfl <;> rcases s'.2 with rfl | rfl <;> first | rfl | exact absurd e (by decide)
+  · rcases s.2 with e | e
+    · exact absurd (congrArg List.length e) (by simp)
+    · obtain ⟨rfl, e'⟩ := List.cons.inj e
+      obtain ⟨rfl, -⟩ := List.cons.inj e'
+      exact List.suffix_cons _ _
+  · exact ⟨by simpa using hs, .inr rfl⟩
+  · exact ⟨by simpa using hs, .inl rfl⟩
+  · obtain ⟨s, hs, q⟩ := f.1
+    obtain ⟨i, hi, si, -⟩ := Table.quorum_has (off := fun _ => false) (by decide) q
+    rcases (hs i hi si).2 with e | e <;> exact absurd e (by decide)
+
 /-! ## The chain a reader takes -/
 
 variable [DecidableEq α] {τ : Type}
@@ -805,6 +829,33 @@ def CertRun.tree (R : CertRun slot W delay upto) : Tree slot (W.after R.from_) d
       (by rw [label_append R.cert h.1.2, label_append R.cert h'.1.2]; exact d)
     simpa using this
 
+/-- **A run without a certificate is the case of the genesis block**, and a run of `Execution` in which the chains of
+the producers on the rules have a block from some slot on is a run with that block certified. -/
+def CertRun.ofTree (T : Tree slot W delay upto) (cert : List β) (from_ : Nat) (hc : T.chain cert)
+    (hb : label slot cert < from_) (has : ∀ {l : List β}, T.ruled l = true → from_ ≤ label slot l → cert <:+ l) :
+    CertRun slot W delay upto where
+  chain := T.chain
+  ruled := T.ruled
+  delay_pos := T.delay_pos
+  tail := T.tail
+  later := T.later
+  ruled_chain := T.ruled_chain
+  ruled_before := T.ruled_before
+  on_rules := T.on_rules
+  off_rules := T.off_rules
+  one := T.one
+  made := T.made
+  cert := cert
+  from_ := from_
+  cert_chain := hc
+  cert_before := hb
+  has := has
+  heard r r' _ _ d := T.heard r r' d
+
+/-- Every run of `Execution` is one, with nothing certified but the genesis block. -/
+def CertRun.genesis (T : Tree slot W delay upto) : CertRun slot W delay upto :=
+  CertRun.ofTree T [] 1 T.root (Nat.lt_succ_self 0) fun _ _ => List.nil_suffix
+
 /-- **Common prefix after a certificate.** Two chains that parties on the rules hold after it have the same blocks up
 to any pivot `delay` old, of the slots from `from_` on. No further certificate is asked for. -/
 theorem after_certificate_common_prefix (R : CertRun slot W delay upto) {s n₁ n₂ : Nat} {t₁ t₂ : List β}
@@ -826,7 +877,7 @@ end Growth
 #assert_std_axioms weight_behind quorum_of_seats_is_of_stakers seat_quorum_is_stake_quorum stake_reaches_seats
   third_of_stake_third_of_seats one_lock signers_agree tooth_signing_a_vote_convicts ruled_never_convicted
   conflict_convicts final_comparable certified_blocks_agree conflicting_blocks_convict
-  tooth_two_signatures_two_chains certified_stays certified_on_canonical_tip Digest.names_one CertRun.tree after_certificate_common_prefix
+  tooth_two_signatures_two_chains tooth_a_chain_on_the_rules CertRun.ofTree certified_stays certified_on_canonical_tip Digest.names_one CertRun.tree after_certificate_common_prefix
   after_certificate_growth
 
 end PanZk.Zkvm.Samasika.Finality
