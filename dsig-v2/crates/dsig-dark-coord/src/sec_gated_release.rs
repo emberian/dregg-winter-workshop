@@ -53,9 +53,9 @@
 //!      * [`GateCondition::AttestedWebFact`] (notary quorum root & predicate digest),
 //!      * [`GateCondition::TemporalEpoch`] (unbiasable sequential beacon scope & epoch).
 //!    - Maps `id` to a pseudorandom weight-`w_phi` selector `phi(id) in {0, 1}^{m_s}`
-//!      (Fisher-Yates from an XOF of `(crs_seed, id)`, [`SecGatedParams::cover_free_support`]). No
-//!      bound on the number of released conditions is enforced, so an unreleased condition is not
-//!      guaranteed a column outside every released support.
+//!      (Fisher-Yates from an XOF of `(crs_seed, id)`, [`SecGatedParams::selector_support`]). The
+//!      profiles take `m_s = 1024` and `w_phi = 20` (`C(1024, 20) > 2^138` selectors);
+//!      [`SecGatedParams::setup_with_selector`] takes another geometry.
 //!    - Wraps arbitrary-length payloads under key-committing `TurboSHAKE256`-SIV authenticated
 //!      encryption bound to the Dual-Regev Module-LWE syndrome `[U | v]`.
 //!
@@ -72,8 +72,47 @@
 //!    - The aggregated slot key `sk_id` unlocks **all `M` sealed payloads** for `condition` in
 //!      `O(1)` quorum work, and every accepted `sk_id` decrypts every honest ciphertext
 //!      (`worst_case_accepted_noise < floor(p61 / 4)`), for any dealers whose proofs verified.
+//!
+//! # How many conditions one ceremony opens
+//!
+//! A released key is exact: `sk_id = S * phi(id)` is the sum of the `w_phi` columns of the master
+//! secret that `phi(id)` selects, with nothing added. The master key has no trapdoor, so those
+//! `m_s` columns are all the secret there is, and one ceremony opens a bounded number of
+//! conditions.
+//!
+//! - **The budget.** A seat releases [`SecGatedParams::max_releases`] distinct conditions and
+//!   then answers [`GateReleaseError::ReleaseBudgetExhausted`] to a new one; a condition it has
+//!   released it answers again. A key takes `t` seats, so the seats together open at most
+//!   [`SecGatedParams::max_condition_keys`] `= floor(N * max_releases / t)` conditions. After that
+//!   the committee runs a new ceremony. A payload still sealed under the old master key stays
+//!   sealed: a sender who cannot seal again uses [`crate::gate_slot`], where every slot has its own
+//!   committed key.
+//! - **What an unreleased condition rests on.** While one column of its support is outside every
+//!   released support, opening it is Module-LWE on that column: every released key is computed
+//!   without it. After `Q` releases chosen without regard to it, all `w_phi` of its columns are
+//!   covered with probability about `(1 - (1 - w_phi / m_s)^Q)^w_phi`: `2^-37` at `Q = 16` and
+//!   `2^-9.6` at `Q = 64` for `m_s = 1024, w_phi = 20`
+//!   ([`SecGatedParams::covered_support_probability`]; a seat reports its own count of uncovered
+//!   columns, [`SeatSecretShare::uncovered_column_count`]). A condition whose support is covered
+//!   still has a key the released keys do not determine, as long as its selector is outside their
+//!   linear span. It then rests on Module-LWE given the released keys as exact linear hints, and
+//!   this module has no reduction for that.
+//! - **Released conditions someone chose.** Whoever can have conditions of their choosing
+//!   released covers a chosen condition's support with about `w_phi` of them, and opens it
+//!   outright with released selectors that span its own. The cheapest spanning set known here
+//!   keeps `G = max_condition_keys` selectors inside `G` columns that contain the target's, at
+//!   `C(m_s, w_phi) / C(G, w_phi)` hashes for each. Setup refuses a budget where that is below
+//!   `2^64`, the work of finding two conditions with one selector among `C(m_s, w_phi) >= 2^128`.
+//!   A seat serving conditions that anyone can make true (a theorem under the claimant's own key,
+//!   a delay anyone can compute) also spends its budget on whoever asks first: such a seat limits
+//!   what it serves with [`SecGatedParams::with_predicate_verifier`].
+//! - **A seat's memory.** What a seat has released and which one-shot discharges it has consumed
+//!   live in memory. The host writes [`SeatSecretShare::state_bytes`] to durable storage before a
+//!   release leaves it and restarts the seat with [`SeatSecretShare::restore_state`]: a seat
+//!   restarted without them would start a new budget and admit a consumed discharge again.
 
 use core::fmt;
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use dregg_authmesh::ConsumedDischarges;
@@ -81,9 +120,10 @@ use dsig_field::fp::{Fp, P};
 use dsig_field::keccak::TurboShake256;
 use dsig_field::rng::XofRng;
 use dsig_lattice_pcs::ring71::{
-    DEG71, Ring71Acc, Ring71Coeff, Ring71Ntt, SecurityTier, centered_fp, fp_from_signed,
-    sis_rank_ring71_for_tier,
+    DEG71, RING71_WIRE_BYTES, Ring71Acc, Ring71Coeff, Ring71Ntt, SecurityTier, centered_fp,
+    fp_from_signed, sis_rank_ring71_for_tier,
 };
+use num_bigint::BigUint;
 use num_integer::Integer;
 
 use crate::authmesh_gate::{
@@ -123,15 +163,36 @@ pub const QUARTER_MODULUS: u64 = P / 4;
 /// (`||a * b||_inf <= 2 * ||a||_1 * ||b||_inf <= 140 * ||a||_inf * ||b||_inf`).
 const RING71_INF_EXPANSION: u128 = (2 * DEG71) as u128;
 
-/// Module-LWE security and the selector of a condition: a set of columns. There are about `2^135` sets,
-/// so two conditions with one set, where a release for either opens both, take about `2^67` hashes to find.
+/// Columns `m_s` of the master secret under [`SecGatedParams::setup`].
+pub const DEFAULT_SELECTOR_COLUMNS: usize = 1024;
+
+/// Columns `w_phi` a condition's selector takes under [`SecGatedParams::setup`]
+/// (`C(1024, 20) > 2^138`).
+pub const DEFAULT_SELECTOR_WEIGHT: usize = 20;
+
+/// The most conditions a seat releases under [`SecGatedParams::setup`]: a condition chosen without
+/// regard to `64` released ones has all its columns covered with probability about `2^-9.6`
+/// ([`SecGatedParams::covered_support_probability`]).
+pub const DEFAULT_MAX_RELEASES: usize = 64;
+
+/// The most columns a selector geometry may have.
+pub const MAX_SELECTOR_COLUMNS: usize = 1 << 14;
+
+/// `log2` of the hashes a selector attack must cost: `C(m_s, w_phi) >= 2^(2 * 64)` puts two
+/// conditions with one selector at `2^64`, and a spanning set of released selectors is held to the
+/// same work ([`SecGatedParams::setup_with_selector`]).
+pub const SELECTOR_WORK_BITS: u32 = 64;
+
+/// Module-LWE security. The selector of a condition is a set of `w_phi` of the `m_s` columns; with
+/// `C(m_s, w_phi)` sets, two conditions with one set, where a release for either opens both, take
+/// about `sqrt(C(m_s, w_phi))` hashes to find (`2^69` at `m_s = 1024, w_phi = 20`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SecGatedProfile {
     /// Rank `k = 43` over `Ring71` (`3010` integer secret dimensions, `beta = 500`, `132.5b`
-    /// quantum Core-SVP), `m_s = 256` columns, selector weight `w_phi = 32` (`C(256, 32) > 2^135`).
+    /// quantum Core-SVP). At the default selector the decryption noise admits up to 11 seats.
     Standard128,
     /// Rank `k = 31` over `Ring71` (`2170` integer secret dimensions, `beta = 316`, `83.7b`
-    /// quantum Core-SVP), `m_s = 256` columns, selector weight `w_phi = 32` (`C(256, 32) > 2^135`).
+    /// quantum Core-SVP).
     CompactEveryday,
 }
 
@@ -150,17 +211,6 @@ impl SecGatedProfile {
             Self::Standard128 => 43,
             Self::CompactEveryday => 31,
         }
-    }
-
-    /// Fixed Hamming weight `w_phi = 32` of each condition's selector support in `0..m_s`.
-    pub const fn selector_weight(self) -> usize {
-        32
-    }
-
-    /// Number of columns `m_s = 256` in each seat's Module-LWE secret and abort key
-    /// (`binom(256, 32) > 2^135.4` supports; a collision takes about `2^67` hashes).
-    pub const fn selector_columns(self) -> usize {
-        256
     }
 
     /// Short noise bound `eta` for per-seat DKG secrets and encryption coins (`beta >= 500` / `316`).
@@ -233,8 +283,11 @@ pub enum GateReleaseError {
     PredicateUnsatisfied,
     /// A claim on an `Authmesh` gate was not admitted by this seat.
     Authmesh(AuthmeshRefusal),
-    /// Distinct `gate_id` collided on selector support or exhausted cover-free column isolation.
+    /// Two conditions with one selector: the key of the one this seat released opens the other.
     SelectorCollision,
+    /// This seat has released [`SecGatedParams::max_releases`] conditions and releases no new one
+    /// under this master key.
+    ReleaseBudgetExhausted,
     /// A seat has not signed the assignment of this slot to this gate, or has assigned it to another.
     SlotNotAssigned { seat: usize },
     /// Seat rejected a replayed claim nullifier or a cross-CRS share query.
@@ -1113,8 +1166,14 @@ impl SecSharingMatrix {
 pub struct SecGatedParams {
     pub profile: SecGatedProfile,
     pub crs_seed: [u8; 32],
-    /// Canonical ceremony digest binding `(crs_seed, profile, sharing, share_key_rank)` against
-    /// cross-ceremony replay.
+    /// Columns `m_s` of the master secret, of every seat's share and of every share key.
+    pub selector_columns: usize,
+    /// Columns `w_phi` in the selector of a condition.
+    pub selector_weight: usize,
+    /// Distinct conditions a seat releases under this master key.
+    pub max_releases: usize,
+    /// Canonical ceremony digest binding `(crs_seed, profile, selector_columns, selector_weight,
+    /// max_releases, sharing, share_key_rank)` against cross-ceremony replay.
     pub ceremony_id: [u8; 32],
     /// Public `k x k` CRS matrix `A` in NTT domain for fast matrix-vector products, plus power basis.
     pub a_coeff: Vec<Ring71Coeff>,
@@ -1160,6 +1219,9 @@ impl fmt::Debug for SecGatedParams {
         f.debug_struct("SecGatedParams")
             .field("profile", &self.profile)
             .field("crs_seed", &self.crs_seed)
+            .field("selector_columns", &self.selector_columns)
+            .field("selector_weight", &self.selector_weight)
+            .field("max_releases", &self.max_releases)
             .field("sharing", &self.sharing)
             .field("share_key_rank", &self.share_key_rank)
             .field("dealer_proof", &self.dealer_proof)
@@ -1184,14 +1246,16 @@ impl fmt::Debug for SecGatedParams {
 fn bounded_share_key_rank(
     profile: SecGatedProfile,
     n_seats: usize,
+    selector_columns: usize,
+    selector_weight: usize,
 ) -> Result<(usize, AmortizedProofParams), GateReleaseError> {
     let tier = profile.security_tier();
     let k = profile.module_rank();
     let eta = profile.short_eta() as u64;
-    let w_phi = profile.selector_weight() as u128;
+    let w_phi = selector_weight as u128;
     let mut kp = k + 1;
     for _ in 0..16 {
-        let pp = AmortizedProofParams::new(tier, k, kp, profile.selector_columns(), eta, n_seats)
+        let pp = AmortizedProofParams::new(tier, k, kp, selector_columns, eta, n_seats)
             .ok_or(GateReleaseError::InvalidParameters)?;
         let inf = w_phi * (n_seats as u128) * (pp.key_error_bound() as u128 + eta as u128);
         let beta_sq = inf
@@ -1207,23 +1271,101 @@ fn bounded_share_key_rank(
     Err(GateReleaseError::InvalidParameters)
 }
 
+/// `C(n, k)`.
+fn binomial(n: usize, k: usize) -> BigUint {
+    if k > n {
+        return BigUint::default();
+    }
+    let mut acc = BigUint::from(1u32);
+    for i in 0..k.min(n - k) {
+        acc = acc * (n - i) / (i + 1);
+    }
+    acc
+}
+
+/// The conditions `n_seats` seats open together when each releases `max_releases` and a key takes
+/// `quorum` of them: `floor(n_seats * max_releases / quorum)`.
+fn condition_key_budget(policy: SecAccessPolicy, max_releases: usize) -> usize {
+    policy.num_seats().saturating_mul(max_releases) / policy.min_active_seats().max(1)
+}
+
+/// `C(m_s, w_phi) >= 2^SELECTOR_WORK_BITS * C(keys, w_phi)`: selectors of `keys` released
+/// conditions that span a chosen one, all inside `keys` columns, cost at least
+/// `2^SELECTOR_WORK_BITS` hashes each.
+fn spanning_set_is_out_of_reach(selector_columns: usize, selector_weight: usize, keys: usize) -> bool {
+    binomial(selector_columns, selector_weight)
+        >= binomial(keys, selector_weight) << SELECTOR_WORK_BITS
+}
+
 impl SecGatedParams {
-    /// Construct and validate parameters from a 32-byte public CRS seed.
+    /// Construct and validate parameters from a 32-byte public CRS seed, with the default selector
+    /// (`m_s = 1024, w_phi = 20`) and the largest release budget up to [`DEFAULT_MAX_RELEASES`]
+    /// that [`Self::setup_with_selector`] accepts for `policy`: `64` when a key takes more than
+    /// half of the seats, fewer when a small quorum lets the seats open many more conditions
+    /// together than any one of them releases.
     pub fn setup(
         profile: SecGatedProfile,
         policy: SecAccessPolicy,
         crs_seed: [u8; 32],
+    ) -> Result<Self, GateReleaseError> {
+        let (m_s, w_phi) = (DEFAULT_SELECTOR_COLUMNS, DEFAULT_SELECTOR_WEIGHT);
+        let max_releases = (1..=DEFAULT_MAX_RELEASES)
+            .rev()
+            .find(|&q| spanning_set_is_out_of_reach(m_s, w_phi, condition_key_budget(policy, q)))
+            .ok_or(GateReleaseError::InvalidParameters)?;
+        Self::setup_with_selector(profile, policy, crs_seed, m_s, w_phi, max_releases)
+    }
+
+    /// [`Self::setup`] with a chosen selector geometry and release budget. A wider selector
+    /// (`selector_columns`) serves more conditions and costs as much more in every DKG message;
+    /// the decryption noise grows with `selector_columns * selector_weight * num_seats`.
+    ///
+    /// Refused unless all of these hold:
+    /// - `1 <= selector_weight < selector_columns <= MAX_SELECTOR_COLUMNS`, and
+    ///   `C(selector_columns, selector_weight) >= 2^128`: two conditions with one selector take
+    ///   `2^64` hashes to find;
+    /// - `1 <= max_releases < selector_columns`, and
+    ///   `C(selector_columns, selector_weight) >= 2^64 * C(G, selector_weight)` for
+    ///   `G = floor(num_seats * max_releases / quorum)`, the conditions the seats open together
+    ///   ([`Self::max_condition_keys`]): released selectors that span a chosen condition's inside
+    ///   `G` columns take `2^64` hashes each;
+    /// - the worst-case decryption noise of an accepted condition key is below `floor(p61 / 4)`;
+    /// - the Module-LWE and Module-SIS instances meet the profile's Core-SVP tier.
+    pub fn setup_with_selector(
+        profile: SecGatedProfile,
+        policy: SecAccessPolicy,
+        crs_seed: [u8; 32],
+        selector_columns: usize,
+        selector_weight: usize,
+        max_releases: usize,
     ) -> Result<Self, GateReleaseError> {
         let k = profile.module_rank();
         let eta_i64 = profile.short_eta();
         if eta_i64 <= 0 {
             return Err(GateReleaseError::InvalidParameters);
         }
+        if selector_weight == 0
+            || selector_weight >= selector_columns
+            || selector_columns > MAX_SELECTOR_COLUMNS
+            || binomial(selector_columns, selector_weight).bits() <= u64::from(2 * SELECTOR_WORK_BITS)
+            || max_releases == 0
+            || max_releases >= selector_columns
+        {
+            return Err(GateReleaseError::InvalidParameters);
+        }
         let sharing = SecSharingMatrix::build(policy, &crs_seed)?;
+        if !spanning_set_is_out_of_reach(
+            selector_columns,
+            selector_weight,
+            condition_key_budget(policy, max_releases),
+        ) {
+            return Err(GateReleaseError::InvalidParameters);
+        }
         let n = policy.num_seats() as u64;
         let eta = eta_i64 as u64;
-        let w_phi = profile.selector_weight() as u64;
-        let (share_key_rank, dealer_proof) = bounded_share_key_rank(profile, policy.num_seats())?;
+        let w_phi = selector_weight as u64;
+        let (share_key_rank, dealer_proof) =
+            bounded_share_key_rank(profile, policy.num_seats(), selector_columns, selector_weight)?;
 
         // Primal-uSVP BKZ Core-SVP gate on the DKG keys (`70*k` samples), on Dual-Regev offline
         // ciphertexts (`70*(k + 1)` samples per key-carrier column), and on a dealer's secret given
@@ -1278,12 +1420,21 @@ impl SecGatedParams {
         let share_a_ntt: Vec<Vec<Ring71Ntt>> = (0..policy.num_seats())
             .map(|j| expand_share_key_matrix(b"DRG/SEC-GATE/SHARE-KEY-A/v1", &crs_seed, j, share_key_rank, k))
             .collect();
-        let ceremony_id =
-            compute_ceremony_id(b"DRG/SEC-GATE/CEREMONY/v3", profile, &crs_seed, &sharing, share_key_rank);
+        let ceremony_id = compute_ceremony_id(
+            b"DRG/SEC-GATE/CEREMONY/v4",
+            profile,
+            &crs_seed,
+            [selector_columns, selector_weight, max_releases],
+            &sharing,
+            share_key_rank,
+        );
 
         Ok(Self {
             profile,
             crs_seed,
+            selector_columns,
+            selector_weight,
+            max_releases,
             ceremony_id,
             a_coeff,
             a_ntt,
@@ -1309,7 +1460,7 @@ impl SecGatedParams {
             crs_seed: &self.crs_seed,
             tier: self.profile.security_tier(),
             k: self.profile.module_rank(),
-            cols: self.profile.selector_columns(),
+            cols: self.selector_columns,
             eta: self.profile.short_eta(),
             a_ntt: &self.a_ntt,
             sharing: &self.sharing,
@@ -1357,32 +1508,49 @@ impl SecGatedParams {
         Self::setup(profile, policy, seed)
     }
 
-    /// Deterministically map a 32-byte `gate_id` to a sorted
-    /// `w_phi`-element subset of `0..m_s` (`binom(256, 32) > 2^135.4`) via unbiased domain-separated
-    /// Fisher–Yates sampling.
-    pub fn cover_free_support(&self, gate_id: &[u8; 32]) -> Vec<usize> {
-        let m_s = self.profile.selector_columns();
-        let w_phi = self.profile.selector_weight();
-        let mut xof = TurboShake256::new(TURBOSHAKE_DOMAIN);
-        xof.absorb(b"DRG/GATE/PHI/v2");
-        xof.absorb(&self.crs_seed);
-        xof.absorb(gate_id);
-        let mut pool: Vec<usize> = (0..m_s).collect();
-        for i in 0..w_phi {
-            let span = (m_s - i) as u64;
-            let limit = u64::MAX - (u64::MAX % span);
-            let offset = loop {
-                let v = xof.squeeze_u64();
-                if v < limit {
-                    break (v % span) as usize;
-                }
-            };
-            pool.swap(i, i + offset);
-        }
-        let mut supp = pool[..w_phi].to_vec();
-        supp.sort_unstable();
-        supp
+    /// The selector of `gate_id`: a sorted `w_phi`-element subset of `0..m_s`, a pseudorandom
+    /// function of `(crs_seed, gate_id)`.
+    pub fn selector_support(&self, gate_id: &[u8; 32]) -> Vec<usize> {
+        selector_support(&self.crs_seed, self.selector_columns, self.selector_weight, gate_id)
     }
+
+    /// The conditions the seats open together: each key takes a quorum of seats and each seat
+    /// releases [`Self::max_releases`], so `floor(num_seats * max_releases / quorum)`.
+    pub fn max_condition_keys(&self) -> usize {
+        condition_key_budget(self.sharing.policy, self.max_releases)
+    }
+
+    /// `(1 - (1 - w_phi / m_s)^released)^w_phi`: the probability that every column of one
+    /// condition's selector is in the selector of some of `released` other conditions, when the
+    /// selectors are independent. Below it, the condition has a column no released key touches.
+    pub fn covered_support_probability(&self, released: usize) -> f64 {
+        let miss = 1.0 - self.selector_weight as f64 / self.selector_columns as f64;
+        (1.0 - miss.powi(released.min(i32::MAX as usize) as i32)).powi(self.selector_weight as i32)
+    }
+}
+
+/// A sorted `w_phi`-element subset of `0..m_s` by unbiased Fisher-Yates sampling from an XOF of
+/// `(crs_seed, gate_id)`.
+fn selector_support(crs_seed: &[u8; 32], m_s: usize, w_phi: usize, gate_id: &[u8; 32]) -> Vec<usize> {
+    let mut xof = TurboShake256::new(TURBOSHAKE_DOMAIN);
+    xof.absorb(b"DRG/GATE/PHI/v2");
+    xof.absorb(crs_seed);
+    xof.absorb(gate_id);
+    let mut pool: Vec<usize> = (0..m_s).collect();
+    for i in 0..w_phi {
+        let span = (m_s - i) as u64;
+        let limit = u64::MAX - (u64::MAX % span);
+        let offset = loop {
+            let v = xof.squeeze_u64();
+            if v < limit {
+                break (v % span) as usize;
+            }
+        };
+        pool.swap(i, i + offset);
+    }
+    let mut supp = pool[..w_phi].to_vec();
+    supp.sort_unstable();
+    supp
 }
 
 /// A dealer's proof that the share keys it published hold a sharing of the short secret behind
@@ -1486,13 +1654,56 @@ pub struct DkgComplaint {
     pub complaint_sig: PqSignature,
 }
 
+/// The first bytes of [`SeatSecretShare::secret_bytes`].
+const SEAT_SECRET_MAGIC: &[u8] = b"DRG/SEC-GATE/SEAT-SECRET/v1";
+
 /// What a `SecGatedRelease` seat has released and consumed.
 #[derive(Clone, Default)]
 struct SeatReleaseState {
-    /// `(gate_id, support)` released by this seat.
-    released_gates: Vec<([u8; 32], Vec<usize>)>,
+    /// The conditions this seat has released.
+    released: BTreeSet<[u8; 32]>,
+    /// Their selectors: two conditions with one selector have one key.
+    released_supports: BTreeSet<Vec<usize>>,
+    /// Bit `c` is set when column `c` is in the selector of a released condition.
+    covered: Vec<u64>,
     /// One-shot discharges consumed by admitted claims on `Authmesh` gates.
     consumed_discharges: ConsumedDischarges,
+}
+
+impl SeatReleaseState {
+    /// Whether `gate_id`, with selector `supp`, would be a new release: `Ok(false)` when this seat
+    /// has released it, an error when it may not be released.
+    fn is_new_release(
+        &self,
+        gate_id: &[u8; 32],
+        supp: &[usize],
+        max_releases: usize,
+    ) -> Result<bool, GateReleaseError> {
+        if self.released.contains(gate_id) {
+            return Ok(false);
+        }
+        if self.released.len() >= max_releases {
+            return Err(GateReleaseError::ReleaseBudgetExhausted);
+        }
+        if self.released_supports.contains(supp) {
+            return Err(GateReleaseError::SelectorCollision);
+        }
+        Ok(true)
+    }
+
+    /// Record a release [`Self::is_new_release`] found new, on `supp`, a subset of `0..m_s`.
+    fn record(&mut self, gate_id: &[u8; 32], supp: Vec<usize>, m_s: usize) {
+        self.covered.resize(m_s.div_ceil(64), 0);
+        for &col in &supp {
+            self.covered[col / 64] |= 1 << (col % 64);
+        }
+        self.released.insert(*gate_id);
+        self.released_supports.insert(supp);
+    }
+
+    fn covered_columns(&self) -> usize {
+        self.covered.iter().map(|w| w.count_ones() as usize).sum()
+    }
 }
 
 /// Aggregated long-term secret share held by seat `seat_idx` after dealer-free `(t, N)` DKG
@@ -1503,6 +1714,10 @@ pub struct SeatSecretShare {
     pub crs_seed: [u8; 32],
     pub ceremony_id: [u8; 32],
     pub profile: SecGatedProfile,
+    /// The selector geometry and release budget of the ceremony ([`SecGatedParams`]).
+    pub selector_columns: usize,
+    pub selector_weight: usize,
+    pub max_releases: usize,
     /// Aggregated `k x m_s` share `S^{(j)} = sum_i P_i(x_j)` of the master secret, an element of
     /// `R_q^{k x m_s}` (not short).
     pub s_j: Vec<Ring71Coeff>,
@@ -1513,12 +1728,15 @@ pub struct SeatSecretShare {
 
 impl Clone for SeatSecretShare {
     fn clone(&self) -> Self {
-        let snap = self.release_state.lock().map(|g| g.clone()).unwrap_or_default();
+        let snap = self.release_state.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
         Self {
             seat_idx: self.seat_idx,
             crs_seed: self.crs_seed,
             ceremony_id: self.ceremony_id,
             profile: self.profile,
+            selector_columns: self.selector_columns,
+            selector_weight: self.selector_weight,
+            max_releases: self.max_releases,
             s_j: self.s_j.clone(),
             auth_sk: self.auth_sk.clone(),
             release_state: Mutex::new(snap),
@@ -1549,46 +1767,175 @@ impl SeatSecretShare {
         Ok(guard.consumed_discharges.clone())
     }
 
-    /// Record the release of `gate_id` on support `supp`, refusing a selector collision, and
-    /// consume the one-shot discharges of the admitted `Authmesh` claim it is released for. A
-    /// refused release consumes nothing.
-    fn check_and_record_support(
+    /// Record the release of `gate_id` and consume the one-shot discharges of the admitted
+    /// `Authmesh` claim it is released for. A new condition is refused once the budget is spent
+    /// ([`GateReleaseError::ReleaseBudgetExhausted`]) and when a released condition has its
+    /// selector ([`GateReleaseError::SelectorCollision`]); a released condition is answered again.
+    /// A refused release records and consumes nothing. The work is `O(w_phi log max_releases)`.
+    fn record_release(
         &self,
         gate_id: &[u8; 32],
-        supp: &[usize],
         admitted: Option<&Admitted>,
-    ) -> Result<(), GateReleaseError> {
+    ) -> Result<Vec<usize>, GateReleaseError> {
+        let supp = selector_support(&self.crs_seed, self.selector_columns, self.selector_weight, gate_id);
         let mut guard = self
             .release_state
             .lock()
             .map_err(|_| GateReleaseError::InvalidParameters)?;
-        let gates = &guard.released_gates;
-        let released_before = match gates.iter().find(|(id, _)| id == gate_id) {
-            Some((_, prev_supp)) if prev_supp.as_slice() == supp => true,
-            Some(_) => return Err(GateReleaseError::SelectorCollision),
-            None => false,
-        };
-        if !released_before {
-            if gates.iter().any(|(_, prev_supp)| prev_supp.as_slice() == supp) {
-                return Err(GateReleaseError::SelectorCollision);
-            }
-            if !gates.is_empty()
-                && supp
-                    .iter()
-                    .all(|col| gates.iter().any(|(_, prev)| prev.binary_search(col).is_ok()))
-            {
-                return Err(GateReleaseError::SelectorCollision);
-            }
-        }
+        let is_new = guard.is_new_release(gate_id, &supp, self.max_releases)?;
         if let Some(admitted) = admitted
             && !admitted.consume(&mut guard.consumed_discharges)
         {
             return Err(AuthmeshRefusal::DischargeConsumed.into());
         }
-        if !released_before {
-            guard.released_gates.push((*gate_id, supp.to_vec()));
+        if is_new {
+            guard.record(gate_id, supp.clone(), self.selector_columns);
         }
+        Ok(supp)
+    }
+
+    /// The distinct conditions this seat has released, out of [`SecGatedParams::max_releases`].
+    pub fn released_gate_count(&self) -> Result<usize, GateReleaseError> {
+        let guard = self.release_state.lock().map_err(|_| GateReleaseError::InvalidParameters)?;
+        Ok(guard.released.len())
+    }
+
+    /// The columns of the master secret in no selector this seat has released. A condition with
+    /// one of them in its selector has a column that none of this seat's released keys touches.
+    pub fn uncovered_column_count(&self) -> Result<usize, GateReleaseError> {
+        let guard = self.release_state.lock().map_err(|_| GateReleaseError::InvalidParameters)?;
+        Ok(self.selector_columns - guard.covered_columns())
+    }
+
+    /// What this seat has released and consumed, for [`Self::restore_state`]: the conditions and the
+    /// discharges, each in ascending order. It holds no secret. The host stores it durably before a
+    /// release share leaves the seat.
+    pub fn state_bytes(&self) -> Result<Vec<u8>, GateReleaseError> {
+        let guard = self.release_state.lock().map_err(|_| GateReleaseError::InvalidParameters)?;
+        let mut out = self.state_header().to_vec();
+        out.extend((guard.released.len() as u64).to_le_bytes());
+        out.extend(guard.released.iter().flatten());
+        out.extend((guard.consumed_discharges.iter().len() as u64).to_le_bytes());
+        for (issuer, nonce) in guard.consumed_discharges.iter() {
+            out.extend(issuer.to_le_bytes());
+            out.extend(nonce.to_le_bytes());
+        }
+        Ok(out)
+    }
+
+    /// Take up what [`Self::state_bytes`] wrote, on a seat that has released and consumed nothing
+    /// (one just rebuilt by [`Self::from_secret_bytes`]). Bytes of another seat or ceremony, with
+    /// conditions or discharges repeated or out of order, with two conditions of one selector, with
+    /// more conditions than the budget, or with anything left over are refused and leave the seat
+    /// as it was.
+    pub fn restore_state(&self, state: &[u8]) -> Result<(), GateReleaseError> {
+        fn word(bytes: &mut &[u8]) -> Option<u64> {
+            Some(u64::from_le_bytes(*bytes.split_off(..8)?.as_array()?))
+        }
+        let decode = |mut rest: &[u8]| -> Option<SeatReleaseState> {
+            let mut restored = SeatReleaseState::default();
+            let released = word(&mut rest)?;
+            if released > self.max_releases as u64 {
+                return None;
+            }
+            for _ in 0..released {
+                let gate_id: [u8; 32] = *rest.split_off(..32)?.as_array()?;
+                let supp = selector_support(&self.crs_seed, self.selector_columns, self.selector_weight, &gate_id);
+                let ascending = restored.released.last().is_none_or(|last| *last < gate_id);
+                if !ascending || !restored.is_new_release(&gate_id, &supp, self.max_releases).ok()? {
+                    return None;
+                }
+                restored.record(&gate_id, supp, self.selector_columns);
+            }
+            let consumed = word(&mut rest)?;
+            let mut keys = BTreeSet::new();
+            for _ in 0..consumed {
+                let key = (word(&mut rest)?, word(&mut rest)?);
+                if keys.last().is_some_and(|last| *last >= key) {
+                    return None;
+                }
+                keys.insert(key);
+            }
+            restored.consumed_discharges = keys.into_iter().collect();
+            rest.is_empty().then_some(restored)
+        };
+        let restored = state
+            .strip_prefix(&self.state_header())
+            .and_then(decode)
+            .ok_or(GateReleaseError::InvalidParameters)?;
+        let mut guard = self.release_state.lock().map_err(|_| GateReleaseError::InvalidParameters)?;
+        if !guard.released.is_empty() || guard.consumed_discharges.iter().len() != 0 {
+            return Err(GateReleaseError::ReplayOrDuplicateQuery);
+        }
+        *guard = restored;
         Ok(())
+    }
+
+    /// The seat's share and signing key, for [`Self::from_secret_bytes`]. These bytes are the
+    /// seat's whole secret: the host keeps them as it keeps the seat.
+    pub fn secret_bytes(&self) -> Vec<u8> {
+        let auth = self.auth_sk.to_secret_bytes();
+        let mut out = Vec::with_capacity(
+            SEAT_SECRET_MAGIC.len() + 48 + auth.len() + self.s_j.len() * RING71_WIRE_BYTES,
+        );
+        out.extend(SEAT_SECRET_MAGIC);
+        out.extend(self.ceremony_id);
+        out.extend((self.seat_idx as u64).to_le_bytes());
+        out.extend((auth.len() as u64).to_le_bytes());
+        out.extend(auth);
+        for ring in &self.s_j {
+            out.extend(ring.to_wire_bytes());
+        }
+        out
+    }
+
+    /// The seat [`Self::secret_bytes`] wrote for the ceremony of `params`, having released and
+    /// consumed nothing: [`Self::restore_state`] gives it back what it had.
+    pub fn from_secret_bytes(params: &SecGatedParams, bytes: &[u8]) -> Result<Self, GateReleaseError> {
+        let parse = |mut rest: &[u8]| -> Option<Self> {
+            let ceremony_id: [u8; 32] = *rest.split_off(..32)?.as_array()?;
+            let seat_idx = usize::try_from(u64::from_le_bytes(*rest.split_off(..8)?.as_array()?)).ok()?;
+            let auth_len = usize::try_from(u64::from_le_bytes(*rest.split_off(..8)?.as_array()?)).ok()?;
+            let auth_sk = PqSecretKey::from_secret_bytes(rest.split_off(..auth_len)?).ok()?;
+            let len = params.profile.module_rank() * params.selector_columns;
+            if ceremony_id != params.ceremony_id
+                || seat_idx >= params.sharing.rows
+                || rest.len() != len * RING71_WIRE_BYTES
+            {
+                return None;
+            }
+            let s_j = rest
+                .chunks_exact(RING71_WIRE_BYTES)
+                .map(|chunk| Ring71Coeff::from_wire_bytes(chunk.as_array()?))
+                .collect::<Option<Vec<_>>>()?;
+            Some(Self {
+                seat_idx,
+                crs_seed: params.crs_seed,
+                ceremony_id,
+                profile: params.profile,
+                selector_columns: params.selector_columns,
+                selector_weight: params.selector_weight,
+                max_releases: params.max_releases,
+                s_j,
+                auth_sk,
+                release_state: Mutex::new(SeatReleaseState::default()),
+            })
+        };
+        bytes
+            .strip_prefix(SEAT_SECRET_MAGIC)
+            .and_then(parse)
+            .ok_or(GateReleaseError::InvalidParameters)
+    }
+
+    /// What names this seat's state: the ceremony, the seat and its signing key.
+    fn state_header(&self) -> [u8; 32] {
+        let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
+        h.absorb(b"DRG/SEC-GATE/SEAT-STATE/v1");
+        h.absorb(&self.ceremony_id);
+        h.absorb(&self.crs_seed);
+        h.absorb_u64(self.seat_idx as u64);
+        h.absorb(&GatePredicateWitness::vk_anchor_digest(&self.auth_sk.pk));
+        h.digest32()
     }
 
     /// Sign an explicit `(gate_id, z_s)` pair under this seat's `auth_sk` (the honest release path,
@@ -1629,8 +1976,8 @@ impl MasterPublicKey {
     /// Project `B * phi(id) in R_q^k` for a 32-byte `gate_id`.
     pub fn condition_syndrome(&self, params: &SecGatedParams, gate_id: &[u8; 32]) -> Vec<Ring71Coeff> {
         let k = params.profile.module_rank();
-        let m_s = params.profile.selector_columns();
-        let supp = params.cover_free_support(gate_id);
+        let m_s = params.selector_columns;
+        let supp = params.selector_support(gate_id);
         project_columns(&self.b_master, k, m_s, &supp)
     }
 }
@@ -1724,6 +2071,9 @@ pub fn dkg_finalize_seat(
         crs_seed: params.crs_seed,
         ceremony_id: params.ceremony_id,
         profile: params.profile,
+        selector_columns: params.selector_columns,
+        selector_weight: params.selector_weight,
+        max_releases: params.max_releases,
         s_j,
         auth_sk,
         release_state: Mutex::new(SeatReleaseState::default()),
@@ -1784,27 +2134,26 @@ pub fn encrypt_offline_os(
     condition: &GateCondition,
     payload: &[u8],
 ) -> Result<GatedCiphertext, GateReleaseError> {
-    condition.validate()?;
-    let k = params.profile.module_rank();
-    let m_s = params.profile.selector_columns();
-    if mpk.b_master.len() != k * m_s {
-        return Err(GateReleaseError::InvalidParameters);
-    }
     let mut rng = XofRng::from_os().map_err(|_| GateReleaseError::Entropy)?;
-    Ok(encrypt_offline_with_rng(params, mpk, condition, payload, &mut rng))
+    encrypt_offline_with_rng(params, mpk, condition, payload, &mut rng)
 }
 
-/// [`encrypt_offline_os`] after its checks, with the caller's coins.
-fn encrypt_offline_with_rng(
+/// [`encrypt_offline_os`] with the caller's coins. A condition that is not canonical, and so could
+/// never be released, and a master key of another shape are refused.
+pub fn encrypt_offline_with_rng(
     params: &SecGatedParams,
     mpk: &MasterPublicKey,
     condition: &GateCondition,
     payload: &[u8],
     rng: &mut XofRng,
-) -> GatedCiphertext {
+) -> Result<GatedCiphertext, GateReleaseError> {
+    condition.validate()?;
     let gate_id = condition.gate_id();
     let k = params.profile.module_rank();
     let eta = params.profile.short_eta();
+    if mpk.b_master.len() != k * params.selector_columns {
+        return Err(GateReleaseError::InvalidParameters);
+    }
 
     let mut sym_key = [0u8; 32];
     rng.fill(&mut sym_key);
@@ -1841,17 +2190,17 @@ fn encrypt_offline_with_rng(
     let encrypted_payload = PAYLOAD_SIV.xor(&sym_key, &header_digest, &siv_tag, payload);
     zeroize_bytes(&mut sym_key);
 
-    GatedCiphertext {
+    Ok(GatedCiphertext {
         gate_id,
         u_matrix,
         v_carriers,
         siv_tag,
         encrypted_payload,
-    }
+    })
 }
 
-/// Seat `share.seat_idx` verifies `witness` for `condition`, enforces selector collision / column
-/// isolation safety, and emits **1** authenticated partial extraction share `z^{(i)}`.
+/// Seat `share.seat_idx` verifies `witness` for `condition`, counts the condition against its
+/// release budget, and emits **1** authenticated partial extraction share `z^{(i)}`.
 pub fn extract_partial_gated_os(
     params: &SecGatedParams,
     share: &SeatSecretShare,
@@ -1891,7 +2240,8 @@ pub fn extract_partial_presented_os<A: CallAuthenticator>(
     extract_partial_checked_with_rng(params, share, &gate_id, Some(&admitted), &mut rng)
 }
 
-/// Internal / KAT helper producing an authenticated partial share after selector collision check.
+/// The release of `gate_id` by a seat that has checked its witness: recorded against the seat's
+/// budget, then signed.
 pub(crate) fn extract_partial_checked_with_rng(
     params: &SecGatedParams,
     share: &SeatSecretShare,
@@ -1902,16 +2252,17 @@ pub(crate) fn extract_partial_checked_with_rng(
     if share.crs_seed != params.crs_seed
         || share.ceremony_id != params.ceremony_id
         || share.profile != params.profile
+        || (share.selector_columns, share.selector_weight, share.max_releases)
+            != (params.selector_columns, params.selector_weight, params.max_releases)
     {
         return Err(GateReleaseError::ReplayOrDuplicateQuery);
     }
     let k = params.profile.module_rank();
-    let m_s = params.profile.selector_columns();
+    let m_s = params.selector_columns;
     if share.s_j.len() != k * m_s {
         return Err(GateReleaseError::InvalidParameters);
     }
-    let supp = params.cover_free_support(gate_id);
-    share.check_and_record_support(gate_id, &supp, admitted)?;
+    let supp = share.record_release(gate_id, admitted)?;
 
     let z_s = project_columns(&share.s_j, k, m_s, &supp);
     share.sign_partial_payload_with_rng(params, *gate_id, z_s, rng)
@@ -1939,7 +2290,7 @@ pub fn verify_partial_share(
     partial: &PartialExtractionShare,
 ) -> Result<(), GateReleaseError> {
     let k = params.profile.module_rank();
-    let m_s = params.profile.selector_columns();
+    let m_s = params.selector_columns;
     let kp = params.share_key_rank;
     let culprit = partial.seat_idx;
     if culprit >= params.sharing.rows
@@ -1962,7 +2313,7 @@ pub fn verify_partial_share(
     if partial.gate_id != *gate_id {
         return Err(GateReleaseError::ShareForAnotherCondition { seat: culprit });
     }
-    let supp = params.cover_free_support(gate_id);
+    let supp = params.selector_support(gate_id);
     let key_id = project_columns(&mpk.seat_share_keys[culprit], kp, m_s, &supp);
     if !share_opens_key(&params.share_a_ntt[culprit], kp, k, 1, &key_id, &partial.z_s, params.release_share_bound) {
         return Err(GateReleaseError::IdentifiableAbort { culprit });
@@ -3265,6 +3616,7 @@ fn compute_ceremony_id(
     domain: &[u8],
     profile: SecGatedProfile,
     crs_seed: &[u8; 32],
+    selector: [usize; 3],
     sharing: &SecSharingMatrix,
     share_key_rank: usize,
 ) -> [u8; 32] {
@@ -3275,6 +3627,9 @@ fn compute_ceremony_id(
         SecGatedProfile::CompactEveryday => 2,
     }]);
     h.absorb(crs_seed);
+    for value in selector {
+        h.absorb_u64(value as u64);
+    }
     h.absorb_u32(sharing.rows as u32);
     h.absorb_u32(sharing.cols as u32);
     h.absorb_u64(sharing.clearing_delta as u64);
@@ -3485,8 +3840,41 @@ pub(crate) mod tests {
         SignedDischarge, Target, ThirdPartyCaveat, discharge_message, link_message,
     };
     use crate::pq_adaptor_sig::sign as pq_sign;
-    use dsig_lattice_pcs::ring71::RING71_WIRE_BYTES;
     use crate::pq_vdf::prove_streaming_checkpoints;
+
+    /// The ceremony of `profile` and `policy` on a 256-column selector of weight 32 with a budget
+    /// of 8 releases: a quarter of the DKG work of the profiles' selector, for the tests of the
+    /// sharing, the dealing and the conditions. The tests of the budget run the profiles' own.
+    fn narrow_setup(
+        profile: SecGatedProfile,
+        policy: SecAccessPolicy,
+        crs_seed: [u8; 32],
+    ) -> Result<SecGatedParams, GateReleaseError> {
+        SecGatedParams::setup_with_selector(profile, policy, crs_seed, 256, 32, 8)
+    }
+
+    fn narrow_setup_os(profile: SecGatedProfile, policy: SecAccessPolicy) -> Result<SecGatedParams, GateReleaseError> {
+        let mut seed = [0u8; 32];
+        XofRng::from_os().map_err(|_| GateReleaseError::Entropy)?.fill(&mut seed);
+        narrow_setup(profile, policy, seed)
+    }
+
+    /// A condition that anyone opens by showing the preimage of its pinned digest.
+    fn preimage_gate(tag: u16) -> (GateCondition, GatePredicateWitness) {
+        let notary_quorum_root = [0x71; 32];
+        let mut predicate_digest = [0u8; 32];
+        predicate_digest[..2].copy_from_slice(&tag.to_le_bytes());
+        let attestation_payload = format!("fact {tag}").into_bytes();
+        let required_notary_anchor = GatePredicateWitness::web_attestation_digest(
+            &notary_quorum_root,
+            &predicate_digest,
+            &attestation_payload,
+        );
+        (
+            GateCondition::AttestedWebFact { notary_quorum_root, predicate_digest, required_notary_anchor },
+            GatePredicateWitness::WebFactAttestation { attestation_payload, notary_attestation: None },
+        )
+    }
 
     pub(crate) fn sample_theorem_gate(tag: u8) -> (GateCondition, GatePredicateWitness) {
         let env_root = [tag; 32];
@@ -3523,7 +3911,7 @@ pub(crate) mod tests {
             (3, 5, vec![1, 3, 4]),
             (5, 8, vec![0, 2, 3, 5, 7]),
         ] {
-            let params = SecGatedParams::setup_os(
+            let params = narrow_setup_os(
                 SecGatedProfile::CompactEveryday,
                 SecAccessPolicy::ExactThreshold {
                     threshold: t,
@@ -3570,7 +3958,7 @@ pub(crate) mod tests {
 
     #[test]
     fn standard128_multi_payload_o1_batch_unlock_and_temporal_vdf_gate() {
-        let params = SecGatedParams::setup_os(
+        let params = narrow_setup_os(
             SecGatedProfile::Standard128,
             SecAccessPolicy::ExactThreshold {
                 threshold: 2,
@@ -3619,7 +4007,7 @@ pub(crate) mod tests {
 
     #[test]
     fn wrong_condition_semantic_security_and_predicate_refusal() {
-        let params = SecGatedParams::setup_os(
+        let params = narrow_setup_os(
             SecGatedProfile::CompactEveryday,
             SecAccessPolicy::ExactThreshold {
                 threshold: 3,
@@ -3698,7 +4086,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_release_share_off_the_polynomial_names_its_signer_and_an_honest_seat_is_never_named() {
-        let params = SecGatedParams::setup_os(
+        let params = narrow_setup_os(
             SecGatedProfile::CompactEveryday,
             SecAccessPolicy::ExactThreshold {
                 threshold: 3,
@@ -3795,13 +4183,13 @@ pub(crate) mod tests {
         for idx in 0..2048u32 {
             let mut gid = [0u8; 32];
             gid[..4].copy_from_slice(&idx.to_le_bytes());
-            assert!(seen_supports.insert(params.cover_free_support(&gid)));
+            assert!(seen_supports.insert(params.selector_support(&gid)));
         }
     }
 
     #[test]
     fn sec_lossless_expander_ramp_sharing_end_to_end() {
-        let params = SecGatedParams::setup(
+        let params = narrow_setup(
             SecGatedProfile::CompactEveryday,
             SecAccessPolicy::LosslessExpanderRamp {
                 privacy_threshold: 3,
@@ -3970,7 +4358,7 @@ pub(crate) mod tests {
     #[test]
     fn authmesh_gate_consumes_a_one_shot_discharge_once_per_seat() {
         let m = mesh();
-        let params = SecGatedParams::setup(
+        let params = narrow_setup(
             SecGatedProfile::CompactEveryday,
             SecAccessPolicy::ExactThreshold { threshold: 2, num_seats: 3 },
             [0x6D; 32],
@@ -4004,6 +4392,251 @@ pub(crate) mod tests {
         assert!(release(0, &claim(78)).is_ok());
         let sk = aggregate_condition_key(&params, &mpk, &cond, &[p0, p1]).unwrap();
         assert_eq!(decrypt_with_condition_key(&params, &sk, &ct).unwrap(), b"discharged payload");
+    }
+
+    #[test]
+    fn a_ceremony_releases_its_whole_budget_and_then_only_what_it_has_released() {
+        let params = SecGatedParams::setup(
+            SecGatedProfile::CompactEveryday,
+            SecAccessPolicy::ExactThreshold { threshold: 2, num_seats: 3 },
+            [0xB6; 32],
+        )
+        .unwrap();
+        assert_eq!(
+            (params.selector_columns, params.selector_weight, params.max_releases),
+            (DEFAULT_SELECTOR_COLUMNS, DEFAULT_SELECTOR_WEIGHT, DEFAULT_MAX_RELEASES)
+        );
+        assert_eq!(params.max_condition_keys(), 96);
+        let at_budget = params.covered_support_probability(params.max_releases);
+        assert!(at_budget > 1.2e-3 && at_budget < 1.4e-3, "{at_budget}");
+        assert!(params.covered_support_probability(16) < 1e-11);
+
+        let (mpk, shares) = run_dealer_free_dkg_os(&params).unwrap();
+        let mut rng = XofRng::from_seed([0xB7; 32]);
+        let release = |cond: &GateCondition, witness: &GatePredicateWitness| {
+            [0usize, 2].map(|j| extract_partial_gated_os(&params, &shares[j], cond, witness))
+        };
+        let mut covered = BTreeSet::new();
+        let mut sealed = Vec::new();
+        for i in 0..params.max_releases {
+            let (cond, witness) = preimage_gate(i as u16);
+            let payload = format!("payload {i}").into_bytes();
+            let ct = encrypt_offline_with_rng(&params, &mpk, &cond, &payload, &mut rng).unwrap();
+            let partials = release(&cond, &witness).map(Result::unwrap);
+            let sk = aggregate_condition_key(&params, &mpk, &cond, &partials).unwrap();
+            assert_eq!(decrypt_with_condition_key(&params, &sk, &ct).unwrap(), payload);
+
+            covered.extend(params.selector_support(&cond.gate_id()));
+            assert_eq!(shares[0].released_gate_count().unwrap(), i + 1);
+            assert_eq!(
+                shares[0].uncovered_column_count().unwrap(),
+                params.selector_columns - covered.len()
+            );
+            sealed.push((cond, witness, ct, payload, partials));
+        }
+
+        // The budget of seats 0 and 2 is spent: they refuse a new condition, and seat 1, which
+        // has released nothing, does not open it alone.
+        let (cond, witness) = preimage_gate(1000);
+        assert_eq!(release(&cond, &witness), [(); 2].map(|()| Err(GateReleaseError::ReleaseBudgetExhausted)));
+        assert_eq!(shares[0].released_gate_count().unwrap(), params.max_releases);
+        let lone = extract_partial_gated_os(&params, &shares[1], &cond, &witness).unwrap();
+        assert_eq!(
+            aggregate_condition_key(&params, &mpk, &cond, &[lone]),
+            Err(GateReleaseError::InsufficientOrInvalidQuorum)
+        );
+
+        // Every released condition is still answered, with the share given before.
+        for (cond, witness, ct, payload, partials) in &sealed {
+            let again = release(cond, witness).map(Result::unwrap);
+            assert!(again.iter().zip(partials).all(|(a, b)| a.z_s == b.z_s));
+            let sk = aggregate_condition_key(&params, &mpk, cond, &again).unwrap();
+            assert_eq!(&decrypt_with_condition_key(&params, &sk, ct).unwrap(), payload);
+        }
+        assert_eq!(shares[0].released_gate_count().unwrap(), params.max_releases);
+    }
+
+    #[test]
+    fn a_restarted_seat_keeps_what_it_released_and_consumed() {
+        let m = mesh();
+        let policy = SecAccessPolicy::ExactThreshold { threshold: 2, num_seats: 3 };
+        let params = narrow_setup(SecGatedProfile::CompactEveryday, policy, [0xD1; 32])
+            .unwrap()
+            .with_era(MESH_MAX_ERA);
+        let (mpk, shares) = run_dealer_free_dkg_os(&params).unwrap();
+        let seat = &shares[0];
+        let gate = m.gate;
+        let caveat = ThirdPartyCaveat { verifier: m.notary, caveat_id: 4 };
+        let held = AuthGrant { caveats: vec![caveat], ..m.grant(m.payee, SETTLE) };
+        let claim = |nonce| m.claim(m.payee, held.clone(), m.discharge(nonce), ReleaseRequest::ConditionKey);
+        let presented = |seat: &SeatSecretShare, c: &AuthmeshClaim<core::convert::Infallible>| {
+            extract_partial_presented_os(&params, seat, &gate, &m.keys, c)
+        };
+        let fact = |seat: &SeatSecretShare, tag: u16| {
+            let (cond, witness) = preimage_gate(tag);
+            extract_partial_gated_os(&params, seat, &cond, &witness)
+        };
+
+        let spent = claim(77);
+        let mesh_share = presented(seat, &spent).unwrap();
+        let fact_share = fact(seat, 1).unwrap();
+        let state = seat.state_bytes().unwrap();
+        let secret = seat.secret_bytes();
+        let restart = || SeatSecretShare::from_secret_bytes(&params, &secret).unwrap();
+
+        // Restarted without its state, the seat has forgotten both: it counts from zero and
+        // admits the spent discharge again.
+        let forgetful = restart();
+        assert_eq!(forgetful.released_gate_count().unwrap(), 0);
+        assert!(presented(&forgetful, &spent).is_ok());
+
+        let restarted = restart();
+        restarted.restore_state(&state).unwrap();
+        assert_eq!(restarted.state_bytes().unwrap(), state);
+        assert_eq!(restarted.released_gate_count().unwrap(), 2);
+        assert_eq!(restarted.uncovered_column_count().unwrap(), seat.uncovered_column_count().unwrap());
+        assert_eq!(
+            presented(&restarted, &spent),
+            Err(GateReleaseError::Authmesh(AuthmeshRefusal::Auth(AuthFailure::DischargeReplayed)))
+        );
+        // It answers what it released with the shares it gave, and they still open the key.
+        assert_eq!(presented(&restarted, &claim(78)).unwrap().z_s, mesh_share.z_s);
+        let again = fact(&restarted, 1).unwrap();
+        assert_eq!(again.z_s, fact_share.z_s);
+        let (cond, _) = preimage_gate(1);
+        aggregate_condition_key(&params, &mpk, &cond, &[again, fact(&shares[1], 1).unwrap()]).unwrap();
+        // Its budget goes on from where it was.
+        assert_eq!(restarted.released_gate_count().unwrap(), 2);
+        for tag in 2..params.max_releases as u16 {
+            fact(&restarted, tag).unwrap();
+        }
+        assert_eq!(fact(&restarted, 100), Err(GateReleaseError::ReleaseBudgetExhausted));
+
+        // A seat that has released or consumed does not take up a state.
+        assert_eq!(restarted.restore_state(&state), Err(GateReleaseError::ReplayOrDuplicateQuery));
+
+        let refused = |seat: &SeatSecretShare, bytes: &[u8]| {
+            seat.restore_state(bytes) == Err(GateReleaseError::InvalidParameters)
+                && seat.released_gate_count().unwrap() == 0
+        };
+        // Another seat's state, and a state with a byte changed, missing or added.
+        let other_seat = SeatSecretShare::from_secret_bytes(&params, &shares[1].secret_bytes()).unwrap();
+        assert!(refused(&other_seat, &state));
+        let mut changed = state.clone();
+        changed[0] ^= 1;
+        assert!(refused(&restart(), &changed));
+        assert!(refused(&restart(), &state[..state.len() - 1]));
+        assert!(refused(&restart(), &[state.as_slice(), &[0]].concat()));
+        // A condition or a discharge written twice or out of order, more conditions than the budget.
+        let written = |gates: &[[u8; 32]], discharges: &[(u64, u64)]| {
+            let mut out = state[..32].to_vec();
+            out.extend((gates.len() as u64).to_le_bytes());
+            out.extend(gates.iter().flatten());
+            out.extend((discharges.len() as u64).to_le_bytes());
+            for (issuer, nonce) in discharges {
+                out.extend(issuer.to_le_bytes());
+                out.extend(nonce.to_le_bytes());
+            }
+            out
+        };
+        let mut gates: Vec<[u8; 32]> =
+            (0..=params.max_releases as u16).map(|tag| preimage_gate(tag).0.gate_id()).collect();
+        gates.sort_unstable();
+        assert!(restart().restore_state(&written(&gates[..2], &[(5, 6), (5, 7)])).is_ok());
+        assert!(refused(&restart(), &written(&[gates[0], gates[0]], &[])));
+        assert!(refused(&restart(), &written(&[gates[1], gates[0]], &[])));
+        assert!(refused(&restart(), &written(&gates, &[])));
+        assert!(refused(&restart(), &written(&gates[..1], &[(5, 6), (5, 6)])));
+        assert!(refused(&restart(), &written(&gates[..1], &[(5, 7), (5, 6)])));
+
+        // The seat's secret is for its own ceremony, whole.
+        let other_ceremony = narrow_setup(SecGatedProfile::CompactEveryday, policy, [0xD2; 32]).unwrap();
+        assert!(SeatSecretShare::from_secret_bytes(&other_ceremony, &secret).is_err());
+        assert!(SeatSecretShare::from_secret_bytes(&params, &secret[..secret.len() - 1]).is_err());
+        let mut altered = secret.clone();
+        let auth_secret_at = SEAT_SECRET_MAGIC.len() + 48 + restarted.auth_sk.pk.to_bytes().len() + 4;
+        altered[auth_secret_at] ^= 1;
+        assert!(SeatSecretShare::from_secret_bytes(&params, &altered).is_err());
+    }
+
+    #[test]
+    fn setup_holds_a_selector_and_a_budget_to_their_bounds() {
+        let seed = [0x5C; 32];
+        let two_of_three = SecAccessPolicy::ExactThreshold { threshold: 2, num_seats: 3 };
+        let with = |profile, policy, m_s, w_phi, q| {
+            SecGatedParams::setup_with_selector(profile, policy, seed, m_s, w_phi, q).map(|_| ())
+        };
+        let compact = SecGatedProfile::CompactEveryday;
+        let refused = Err(GateReleaseError::InvalidParameters);
+
+        // Fewer than `2^128` selectors (`C(64, 8) < 2^33`, `C(1024, 18) < 2^128 <= C(1024, 19)`).
+        assert_eq!(with(compact, two_of_three, 64, 8, 4), refused);
+        assert_eq!(with(compact, two_of_three, 1024, 18, 64), refused);
+        assert_eq!(with(compact, two_of_three, 1024, 19, 64), Ok(()));
+        // A selector that is no proper subset of the columns, or too wide.
+        assert_eq!(with(compact, two_of_three, 1024, 0, 4), refused);
+        assert_eq!(with(compact, two_of_three, 40, 40, 4), refused);
+        assert_eq!(with(compact, two_of_three, MAX_SELECTOR_COLUMNS + 1, 20, 4), refused);
+        // No budget, or one that is not below the number of columns.
+        assert_eq!(with(compact, two_of_three, 1024, 20, 0), refused);
+        assert_eq!(with(compact, two_of_three, 256, 32, 256), refused);
+        // A budget that lets the seats release selectors spanning a chosen one inside few columns:
+        // 96 keys on 256 columns of weight 32 is `2^51` hashes a selector, 60 keys is `2^78`.
+        assert_eq!(with(compact, two_of_three, 256, 32, 64), refused);
+        assert_eq!(with(compact, two_of_three, 256, 32, 40), Ok(()));
+        // A quorum of 2 of 10 opens five times what a seat releases: the default budget is 24.
+        let two_of_ten = SecAccessPolicy::ExactThreshold { threshold: 2, num_seats: 10 };
+        assert_eq!(with(compact, two_of_ten, 1024, 20, 64), refused);
+        assert_eq!(with(compact, two_of_ten, 1024, 20, 25), refused);
+        let params = SecGatedParams::setup(compact, two_of_ten, seed).unwrap();
+        assert_eq!((params.max_releases, params.max_condition_keys()), (24, 120));
+        // Twice the columns is twice the decryption noise, which `Standard128` at 8 seats has no
+        // room for.
+        let five_of_eight = SecAccessPolicy::ExactThreshold { threshold: 5, num_seats: 8 };
+        assert_eq!(with(SecGatedProfile::Standard128, five_of_eight, 2048, 20, 8), refused);
+        assert_eq!(with(SecGatedProfile::Standard128, five_of_eight, 1024, 20, 8), Ok(()));
+
+        // The profiles' selector at committees of 2 to 10 seats: the share-key ranks, mask widths
+        // and noise that `Dsig.Crypto.SecGatedRelease` pins (`shipped_profiles_noise_lt_quarter_p61`,
+        // `shipped_noise_values`).
+        for (profile, gamma_s, ranks, gamma_f_at_10, noise_at_10) in [
+            (compact, 11_377_049_600u64, [51usize, 52, 53, 55, 55], 100_925_440_000u64, 158_004_407_959_552_004u128),
+            (SecGatedProfile::Standard128, 25_249_710_080, [71, 72, 74, 76, 77], 226_072_985_600, 486_410_336_075_776_004),
+        ] {
+            for ((t, n), k_prime) in [(2usize, 2usize), (2, 3), (3, 5), (5, 8), (6, 10)].into_iter().zip(ranks) {
+                let policy = SecAccessPolicy::ExactThreshold { threshold: t, num_seats: n };
+                let params = SecGatedParams::setup(profile, policy, seed).unwrap();
+                assert_eq!(params.share_key_rank, k_prime, "{profile:?} ({t}, {n})");
+                assert_eq!(params.dealer_proof.gamma_s, gamma_s);
+                assert_eq!(params.max_releases, DEFAULT_MAX_RELEASES);
+                assert!(params.worst_case_accepted_noise < QUARTER_MODULUS as u128);
+                if n == 10 {
+                    assert_eq!(params.dealer_proof.gamma_f, gamma_f_at_10);
+                    assert_eq!(params.worst_case_accepted_noise, noise_at_10);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn encryption_refuses_a_condition_that_is_not_canonical_and_a_key_of_another_shape() {
+        let policy = SecAccessPolicy::ExactThreshold { threshold: 2, num_seats: 2 };
+        let params = narrow_setup(SecGatedProfile::CompactEveryday, policy, [0xE1; 32]).unwrap();
+        let (mpk, _) = run_dealer_free_dkg_os(&params).unwrap();
+        let mut rng = XofRng::from_seed([0xE2; 32]);
+        let (cond, _) = preimage_gate(7);
+        assert!(encrypt_offline_with_rng(&params, &mpk, &cond, b"sealed", &mut rng).is_ok());
+        let never = GateCondition::TemporalEpoch { beacon_scope: [0x33; 32], epoch: 0 };
+        assert_eq!(
+            encrypt_offline_with_rng(&params, &mpk, &never, b"sealed", &mut rng),
+            Err(GateReleaseError::InvalidParameters)
+        );
+        // The master key of a ceremony with another number of columns.
+        let wider = SecGatedParams::setup(SecGatedProfile::CompactEveryday, policy, [0xE1; 32]).unwrap();
+        assert_eq!(
+            encrypt_offline_with_rng(&wider, &mpk, &cond, b"sealed", &mut rng),
+            Err(GateReleaseError::InvalidParameters)
+        );
     }
 
     /// The GitHub and web-origin gates on real `pqtlsn-receipt/6` fixtures from pqtlsn's offline
@@ -4045,7 +4678,7 @@ pub(crate) mod tests {
         let context = |receipt: &[u8], hex: &str| {
             panzk_zktls::pqtlsn_receipt::verify_receipt(receipt, &pins(hex)).unwrap().statement.core.context
         };
-        let params = SecGatedParams::setup(
+        let params = narrow_setup(
             SecGatedProfile::CompactEveryday,
             SecAccessPolicy::ExactThreshold { threshold: 2, num_seats: 3 },
             [0x6E; 32],
@@ -4160,7 +4793,7 @@ pub(crate) mod tests {
 
     /// `s` opens `b = A s + e` with `||e||_inf <= e_bound`: `s` is the master secret.
     fn opens_master_key(params: &SecGatedParams, b: &[Ring71Coeff], s: &[Ring71Coeff], e_bound: u64) -> bool {
-        let (k, cols) = (params.profile.module_rank(), params.profile.selector_columns());
+        let (k, cols) = (params.profile.module_rank(), params.selector_columns);
         let a_s = mul_a_matrix_plus_e(&params.a_ntt, k, cols, s, &vec![Ring71Coeff::ZERO; k * cols]);
         b.iter().zip(&a_s).all(|(b_r, as_r)| b_r.sub(as_r).norm_inf() <= e_bound)
     }
@@ -4196,7 +4829,7 @@ pub(crate) mod tests {
     #[test]
     fn t_minus_one_seats_learn_nothing_about_the_master_secret() {
         let (t, n) = (5usize, 8usize);
-        let params = SecGatedParams::setup(
+        let params = narrow_setup(
             SecGatedProfile::CompactEveryday,
             SecAccessPolicy::ExactThreshold { threshold: t, num_seats: n },
             [0x5Eu8; 32],
@@ -4289,7 +4922,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_package_that_misses_its_share_key_names_the_dealer_and_a_false_complaint_names_the_complainer() {
-        let params = SecGatedParams::setup(
+        let params = narrow_setup(
             SecGatedProfile::CompactEveryday,
             SecAccessPolicy::ExactThreshold { threshold: 2, num_seats: 3 },
             [0x6Au8; 32],
@@ -4345,7 +4978,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_key_contribution_that_cancels_the_others_is_named() {
-        let params = SecGatedParams::setup(
+        let params = narrow_setup(
             SecGatedProfile::CompactEveryday,
             SecAccessPolicy::ExactThreshold { threshold: 2, num_seats: 3 },
             [0x7Au8; 32],
@@ -4446,7 +5079,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_dealer_whose_shares_are_not_of_the_secret_behind_its_key_is_named() {
-        let params = SecGatedParams::setup(
+        let params = narrow_setup(
             SecGatedProfile::CompactEveryday,
             SecAccessPolicy::ExactThreshold { threshold: 2, num_seats: 3 },
             [0x81u8; 32],
@@ -4485,7 +5118,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_sharing_proof_for_a_secret_that_is_not_short_or_for_a_chosen_challenge_is_refused() {
-        let params = SecGatedParams::setup(
+        let params = narrow_setup(
             SecGatedProfile::CompactEveryday,
             SecAccessPolicy::ExactThreshold { threshold: 2, num_seats: 3 },
             [0x84u8; 32],
@@ -4580,7 +5213,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_share_key_hides_its_share_behind_a_short_error_and_opens_to_it() {
-        let params = SecGatedParams::setup(
+        let params = narrow_setup(
             SecGatedProfile::CompactEveryday,
             SecAccessPolicy::ExactThreshold { threshold: 2, num_seats: 3 },
             [0x86u8; 32],
@@ -4634,7 +5267,7 @@ pub(crate) mod tests {
     /// are independent, and the combination is as wide as the field.
     #[test]
     fn the_share_keys_of_two_seats_outside_a_coalition_do_not_cancel_the_dealers_secret() {
-        let params = SecGatedParams::setup(
+        let params = narrow_setup(
             SecGatedProfile::CompactEveryday,
             SecAccessPolicy::ExactThreshold { threshold: 2, num_seats: 3 },
             [0x88u8; 32],
@@ -4702,8 +5335,8 @@ pub(crate) mod tests {
             let t0 = Instant::now();
             assert!(dealer_package_opens(&frame, 1, &b.share_keys[1], &pkgs[1].s_share));
             let open = t0.elapsed();
-            let key_id = project_columns(&b.share_keys[1], frame.kp, frame.cols, &params.cover_free_support(&[7u8; 32]));
-            let z = project_columns(&pkgs[1].s_share, frame.k, frame.cols, &params.cover_free_support(&[7u8; 32]));
+            let key_id = project_columns(&b.share_keys[1], frame.kp, frame.cols, &params.selector_support(&[7u8; 32]));
+            let z = project_columns(&pkgs[1].s_share, frame.k, frame.cols, &params.selector_support(&[7u8; 32]));
             let t0 = Instant::now();
             assert!(share_opens_key(&frame.share_a_ntt[1], frame.kp, frame.k, 1, &key_id, &z, params.release_share_bound));
             let release_check = t0.elapsed();

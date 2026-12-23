@@ -537,6 +537,43 @@ impl PqSecretKey {
         };
         Ok((pk.clone(), Self { pk, s }))
     }
+
+    /// The key for [`Self::from_secret_bytes`], so that a signer keeps it across a restart:
+    /// `len(pk)(4) || pk || s(vec_len * 534)`. These bytes are the secret.
+    pub fn to_secret_bytes(&self) -> Vec<u8> {
+        let pk = self.pk.to_bytes();
+        let mut out = Vec::with_capacity(4 + pk.len() + self.s.len() * RING71_WIRE_BYTES);
+        out.extend_from_slice(&(pk.len() as u32).to_le_bytes());
+        out.extend_from_slice(&pk);
+        for s_i in &self.s {
+            out.extend_from_slice(&s_i.to_wire_bytes());
+        }
+        out
+    }
+
+    /// The key [`Self::to_secret_bytes`] wrote. A secret that is not short, or is not the secret
+    /// of the public key beside it, is refused.
+    pub fn from_secret_bytes(bytes: &[u8]) -> Result<Self, AdaptorError> {
+        let (pk_len, rest) = bytes.split_first_chunk::<4>().ok_or(AdaptorError::InvalidParameters)?;
+        let (pk_bytes, s_bytes) = rest
+            .split_at_checked(u32::from_le_bytes(*pk_len) as usize)
+            .ok_or(AdaptorError::InvalidParameters)?;
+        let pk = PqPublicKey::from_bytes(pk_bytes)?;
+        if s_bytes.len() != pk.params.vec_len() * RING71_WIRE_BYTES {
+            return Err(AdaptorError::InvalidParameters);
+        }
+        let mut s = Vec::with_capacity(pk.params.vec_len());
+        for chunk in s_bytes.chunks_exact(RING71_WIRE_BYTES) {
+            let arr: &[u8; RING71_WIRE_BYTES] = chunk.try_into().unwrap();
+            s.push(Ring71Coeff::from_wire_bytes(arr).ok_or(AdaptorError::InvalidParameters)?);
+        }
+        let short = s.iter().all(|r| r.norm_inf() <= pk.params.eta_sk as u64);
+        if !short || mul_a_full(&pk.a_left_ntt, pk.params.module_rank(), pk.params.left_cols(), &s) != pk.pk_t {
+            zeroize_rings(&mut s);
+            return Err(AdaptorError::InvalidParameters);
+        }
+        Ok(Self { pk, s })
+    }
 }
 
 impl ShortWitness {

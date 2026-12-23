@@ -3,69 +3,46 @@ import Dsig.Prelude.CountingGame
 import Dsig.Prelude.ProbabilisticRelationalHoare
 
 /-!
-# `Dsig.Crypto.SecGatedRelease` — Mechanized Soundness, `O(1)` Multi-Payload Homomorphism, Identifiable Abort & `pRHL` IND-CPA Reduction for Dealer-Free `(t, N)` Module-LWE Condition-Gated Release
+# `Dsig.Crypto.SecGatedRelease`: release of a condition key by a `(t, N)` committee
 
-**Status, 2026-12-22:** the Rust module holds the bounded mode only. Its second mode was withdrawn
-because it leaked through partial decryptions; `WitnessKemAndPolicyRabe` keeps the model of it. A
-release to one claimant goes through `gate_slot.rs`.
+The protocol of `dsig-v2/crates/dsig-dark-coord/src/sec_gated_release.rs`: Module-LWE over
+`Ring71 = Z_{p61}[X] / Φ_71(X)`, a dealer-free DKG that shares each dealer's short secret by a linear
+sharing over `F_{p61}` with uniform coefficients, one share key per seat under that seat's own tall
+matrix, and Dual-Regev encryption to `B * φ(id)`. Ring elements are their coefficient vectors:
+multiplication by a fixed element is an integer matrix, so `A` and the seats' `A'_j` are integer
+matrices over flattened coordinates and every congruence is `ModEqQ`.
 
-**Status, 2026-12-21: this file models a design the Rust no longer has.**
-`sec_gated_release.rs` shares each dealer's secret by Shamir over `F_{p61}` with uniform
-coefficients (the integer everywhere-short sharing modelled below let `t - 1` seats recover the
-master secret), so a seat's share is a uniform element of `R_q`. Against the items below:
+1. **Parameters** (`AmortizedProofParams::new`, `SecGatedParams::setup_with_selector`). The noise of
+   an accepted condition key and the mask widths of a dealer's proof, with the two profiles pinned
+   at the default selector (`m_s = 1024`, `w_φ = 20`) for every committee of up to 10 seats
+   (`shipped_profiles_noise_lt_quarter_p61`), the gap that share-key uniqueness needs
+   (`shipped_share_key_gap_lt_half_p61`), the selector counts of the setup check
+   (`shipped_selector_bounds`), and the count of conditions a committee opens from the budget of
+   its seats (`condition_keys_le_budget`).
+2. **Sharing over `F_{p61}`.** The sum of the dealers' sharings is a sharing of the sum
+   (`shamir_dkg_homomorphism_mod`); certified weights reconstruct `Δ * S`, and `S` after scaling by
+   `Δ⁻¹` (`shamir_reconstruction_mod`, `shamir_reconstruction_scaled`, `exists_modular_inverse`); a
+   coalition whose rows of `Ĝ` have a right inverse mod `q` sees shares that are uniform and the
+   same for every secret (`shamir_coalition_view_zero_loss`), and has no reconstruction weights
+   (`unauthorised_coalition_has_no_weights_mod`).
+3. **Share keys.** A release share is accepted when it opens its seat's projected key within
+   `w_φ N η` (`shareOpensKeyBool`): an honest seat's share is accepted
+   (`honest_seat_passes_shareOpensKey`), only a seat whose share fails is named
+   (`identifiable_abort_blames_only_deviating_seat`, `honest_seat_is_never_blamed`), and an accepted
+   share is the sharing's own when `A'_j` has no short vector in its image
+   (`accepted_share_unique_under_sis`). Two accepted answers of a dealer to challenges that differ in
+   one column open that column exactly (`amortized_sharing_coordinate_extraction`).
+4. **Decryption.** Every key that opens the master key at `φ(id)` decrypts every ciphertext sealed
+   to `id` (`o1_slot_key_unlocks_all_M_payloads`), and the key a quorum's accepted shares
+   interpolate is such a key (`quorum_release_decrypts_every_payload`).
+5. **Unreleased conditions.** A column of a condition's selector outside every released selector
+   is untouched by every released key (`uncovered_column_is_unqueried`); a cover-free family
+   guarantees one (`cover_free_unqueried_column_exists`); and the masked carrier of the ideal game
+   hides the message with no loss (`uniform_otp_ind_cpa_zero_loss`,
+   `sec_gated_ind_cpa_prhl_reduction`).
 
-* Item 1: the pinned profiles (`k = 4, p_cf = 7` and `k = 8, p_cf = 11`) are not the shipped ones
-  (`k = 31` and `k = 43`, `m_s = 256`, `w_phi = 32`), and the Rust `worst_case_accepted_noise` is
-  now computed from the bound a dealer's proof gives on its secret, not from `eta`.
-* Item 2: there is no short share and no abort key `A S^{(j)} + E^{(j)}`. A dealer publishes, for
-  each seat `j`, a share key `T = A'_j P(x_j) + F` for that seat's own matrix `A'_j`, which has
-  more rows than columns (a Module-LWE sample whose secret is the uniform share and whose error is
-  short), and proves that the keys hold a sharing of the short secret behind its `B_i`.
-  `sec_everywhere_short_share_bound`, `sec_dealer_free_dkg_homomorphism` and
-  `sec_abort_key_reconstruction` describe the former sharing.
-  The integer reconstruction identity `sum_u lambda_u S^{(act u)} = Delta * S` still holds for the
-  field shares, read mod `p61`.
-* Item 3: a release share is accepted when `||T^{(j)} phi(id) - A'_j z||_inf <= w_phi N eta`, with
-  no norm bound on `z`. The shape of the guarantee is the one stated here (an honest seat's share
-  passes; a seat is named only by a share it signed that fails), but `partialVerify` and the
-  theorems about it are about the former check and say nothing about this one. That an accepted
-  share is the sharing's own rests on Module-SIS for the parity-check matrix of `A'_j` and on the
-  soundness of the dealer's proof, and that the keys hide the shares rests on Module-LWE with
-  `k + N k'` samples; none of these is stated in Lean.
-* Item 4 is about encryption and does not depend on the sharing.
-
-Nothing below has been re-proved for the new design.
-
-Mechanizes the cryptographic obligations of `dsig-v2/crates/dsig-dark-coord/src/sec_gated_release.rs`
-using `Dsig.Prelude.CountingGame` and `Dsig.Prelude.ProbabilisticRelationalHoare` (zero Mathlib,
-zero custom axioms, zero `sorry`):
-
-1. **Shipped `Ring71` Concrete Parameter & Malicious-Accepted-Share Noise Pins:**
-   Verifies that both `CompactEveryday` (`k = 4, p_cf = 7`) and `Standard128` (`k = 8, p_cf = 11`)
-   across `(2, 3)`, `(3, 5)`, and `(5, 8)` satisfy `worstCaseAcceptedNoise < floor(p61 / 4)`.
-2. **Dealer-Free Linear `(t, N)` DKG & `SEC` Everywhere-Short Ramp/Threshold Sharing (`arXiv:2611.30063`):**
-   - `sec_everywhere_short_share_bound`: `|S^{(j)}| ≤ β_g * β_s + c_exp * β_R` (Lemma 12).
-   - `sec_dealer_free_dkg_homomorphism`: linear dealer-free sum of `N` seat deals equals a single
-     `SEC` deal of `(∑ S_i, ∑ R_i)` with public abort-key compatibility.
-   - `sec_exact_integer_reconstruction` & `sec_abort_key_reconstruction`: exact integer
-     reconstruction `∑_u λ_u S^{(act u)} = Δ * S` and `∑_u λ_u abort_key_{act u} = Δ * mpk`.
-   - `sec_unauthorised_coalition_cannot_certify`: negative privacy tooth proving `< t` (or `≤ k_p`
-     unimodular-minor) coalitions admit zero valid integer reconstruction certificates.
-3. **1-Round Linear Identifiable-Abort Soundness & `O(1)` Multi-Payload Decryption Correctness:**
-   - `honest_seat_passes_partialVerify` & `identifiable_abort_blames_only_deviating_seat`:
-     zero-framing guarantee (no honest seat is ever blamed as `culprit`).
-   - `accepted_partial_satisfies_linear_commitment_and_norm`: every accepted share satisfies both
-     short norm bounds and the linear public `abort_key_i` relation modulo `q`.
-   - `o1_slot_key_unlocks_all_M_payloads`: **one** aggregated `sk_id` (`O(1)` quorum output)
-     unconditionally decrypts **all `M` independent offline ciphertexts** for `id` — even when
-     partial shares come from an adversarial subset passing `partialVerify`!
-4. **Cover-Free Wrong-Condition Isolation & Game-Hopping IND-CPA Reduction via `pRHL`:**
-   - `cover_free_unqueried_column_exists`: constructive counting proof that `Q` condition releases
-     (`Q * d < p`) leave an isolated unqueried Module-LWE column `ℓ^*` on every distinct target
-     condition `id^*`.
-   - `uniform_otp_ind_cpa_zero_loss` & `sec_gated_ind_cpa_prhl_reduction`: multi-hop IND-CPA
-     reduction discharging the uniform masking ideal game with **exact `0` loss** via
-     `prhl_bijection_zero_loss` and composing game hops via `ProbabilisticRelationalHoare`.
+Module-LWE and Module-SIS enter as hypotheses of the theorems that use them (`hSis`, `hHopFalse`,
+`hHopTrue`).
 -/
 
 namespace Dsig.Crypto.SecGatedRelease
@@ -75,54 +52,7 @@ set_option autoImplicit false
 open Dsig.Prelude.CountingGame
 open Dsig.Prelude.ProbabilisticRelationalHoare
 
-/-! ## 1. Shipped `Ring71` Concrete Parameter & Noise-Safety Pins -/
-
-/-- Prime modulus `p61 = 2^61 - 2^54 + 1` of `Ring71 = Z_{p61}[X] / Φ_71(X)`. -/
-def p61 : Nat := (1 <<< 61) - (1 <<< 54) + 1
-
-/-- Half-modulus bit encoding step `⌊p61 / 2⌋`. -/
-def halfP61 : Nat := p61 / 2
-
-/-- Quarter-modulus threshold decoding radius `⌊p61 / 4⌋`. -/
-def quarterP61 : Nat := p61 / 4
-
-/-- Degree `d = 70` of `Φ_71(X) = 1 + X + ... + X^{70}`. -/
-def deg71 : Nat := 70
-
-/-- Power-basis `ℓ_∞` multiplication expansion ceiling `2 * 70 = 140` in `Ring71`. -/
-def ring71InfExpansion : Nat := 2 * deg71
-
-/-- Exact worst-case decryption noise formula from `SecGatedParams::setup` in
-`sec_gated_release.rs` across *all* partial shares passing `verify_partial_share`. -/
-def worstCaseAcceptedNoise
-    (k numSeats eta betaR wPhi maxRowTailL1 maxLambdaL1 : Nat) : Nat :=
-  let maxSingleDeal := eta + maxRowTailL1 * betaR
-  let maxAggShare := numSeats * maxSingleDeal
-  let maxPartialZS := wPhi * maxAggShare
-  let betaPert := (Nat.max maxPartialZS 256) * 16
-  let maxPartialZE := maxPartialZS + betaPert
-  let eSkBound := maxLambdaL1 * (betaPert + maxPartialZE)
-  let skBound := maxLambdaL1 * maxPartialZS
-  k * ring71InfExpansion * eta * (eSkBound + skBound) + eta
-
-/-- **Shipped `Ring71` Noise Safety Theorem (`shipped_profiles_noise_lt_quarter_p61`).**
-Verifies that both BKZ-hardened `CompactEveryday` (`k = 31, η = 4, β_r = 5, w_φ = 32`) and
-`Standard128` (`k = 43, η = 4, β_r = 5, w_φ = 32`) across `(2, 2)`, `(2, 3)`, `(3, 5)`, and `(5, 8)`
-(with exact centered-point Vandermonde `max_row_tail_l1` and `max_lambda_l1` bounds, `~4.0×` margin
-at `(5, 8)` `Standard128` and `> 80,000×` margin at `(3, 5)`) stay strictly below `⌊p61 / 4⌋`. -/
-theorem shipped_profiles_noise_lt_quarter_p61 :
-    -- (2, 2): x ∈ {1, -1}, max_row_tail_l1 = 1, Δ = 2, max_lambda_l1 = 2
-    worstCaseAcceptedNoise 43 2 4 5 32 1 2 < quarterP61 ∧
-    -- (2, 3): x ∈ {1, -1, 2}, max_row_tail_l1 = 2, Δ = 6, max_lambda_l1 = 18
-    worstCaseAcceptedNoise 43 3 4 5 32 2 18 < quarterP61 ∧
-    -- (3, 5): x ∈ {1, -1, 2, -2, 3}, max_row_tail_l1 = 3 + 9 = 12, Δ = 120, max_lambda_l1 = 840
-    worstCaseAcceptedNoise 43 5 4 5 32 12 840 < quarterP61 ∧
-    -- (5, 8): x ∈ {±1, ±2, ±3, ±4}, max_row_tail_l1 = 4+16+64+256 = 340, Δ = 40320, max_lambda_l1 = 403200
-    worstCaseAcceptedNoise 43 8 4 5 32 340 403200 < quarterP61 ∧
-    worstCaseAcceptedNoise 31 8 4 5 32 340 403200 < quarterP61 := by
-  decide
-
-/-! ## 2. Linear Dealer-Free `(t, N)` DKG & `SEC` Everywhere-Short Sharing (`arXiv:2611.30063`) -/
+/-! ## Sums, congruences and centered remainders -/
 
 private theorem qsumInt_congr {n : Nat} {f g : Fin n → Int} (h : ∀ i, f i = g i) :
     qsumInt n f = qsumInt n g := by
@@ -141,6 +71,18 @@ private theorem qsumInt_comm (m n : Nat) (f : Fin m → Fin n → Int) :
     simp only [qsumInt]
     rw [ih (fun i j => f i.castSucc j), ← qsumInt_add]
 
+private theorem qsumInt_sub (n : Nat) (f g : Fin n → Int) :
+    qsumInt n (fun i => f i - g i) = qsumInt n f - qsumInt n g := by
+  induction n with
+  | zero => rfl
+  | succ m ih => simp only [qsumInt, ih (fun u => f u.castSucc) (fun u => g u.castSucc)]; omega
+
+private theorem qsumInt_mul_right (c : Int) (n : Nat) (f : Fin n → Int) :
+    qsumInt n (fun i => f i * c) = qsumInt n f * c := by
+  have h : (fun i : Fin n => f i * c) = (fun i : Fin n => c * f i) := by
+    funext i; exact Int.mul_comm _ _
+  rw [h, qsumInt_mul_left, Int.mul_comm]
+
 private theorem qsumInt_natAbs_le : ∀ (n : Nat) (f : Fin n → Int),
     (qsumInt n f).natAbs ≤ qsum n (fun i => (f i).natAbs)
   | 0, _ => Nat.le_refl 0
@@ -152,69 +94,464 @@ private theorem qsumInt_natAbs_le : ∀ (n : Nat) (f : Fin n → Int),
     have ih := qsumInt_natAbs_le m (fun i => f i.castSucc)
     omega
 
-/-- Single `SEC` share row `S_j = g_j * s + ∑_{c < m} G_hat_{j, c} * r_c` (`arXiv:2611.30063` Eq. 2). -/
+/-- A sum with one nonzero term: `∑_i [i = c] f i = f c`. -/
+private theorem qsumInt_indicator : ∀ (n : Nat) (f : Fin n → Int) (c : Fin n),
+    qsumInt n (fun i => if i = c then f i else 0) = f c
+  | 0, _, c => c.elim0
+  | m + 1, f, c => by
+    simp only [qsumInt]
+    by_cases hl : c = Fin.last m
+    · subst hl
+      have hz : (fun i : Fin m => if i.castSucc = Fin.last m then f i.castSucc else 0) =
+          (fun _ : Fin m => (0 : Int)) := by
+        funext i
+        have hne : i.castSucc ≠ Fin.last m := by
+          intro h
+          have := congrArg Fin.val h
+          simp [Fin.last] at this
+          omega
+        simp [hne]
+      rw [hz, qsumInt_const]
+      simp
+    · have hlt : c.val < m := by
+        have := c.isLt
+        by_cases h : c.val < m
+        · exact h
+        · exfalso; apply hl; apply Fin.ext; simp [Fin.last]; omega
+      have hcs : (⟨c.val, hlt⟩ : Fin m).castSucc = c := Fin.ext rfl
+      have hinit : (fun i : Fin m => if i.castSucc = c then f i.castSucc else 0) =
+          (fun i : Fin m => if i = ⟨c.val, hlt⟩ then f i.castSucc else 0) := by
+        funext i
+        by_cases hi : i = ⟨c.val, hlt⟩
+        · subst hi; simp [hcs]
+        · have hne : i.castSucc ≠ c := by
+            intro h
+            apply hi
+            apply Fin.ext
+            have := congrArg Fin.val h
+            simpa using this
+          simp [hi, hne]
+      rw [hinit, qsumInt_indicator m (fun i => f i.castSucc) ⟨c.val, hlt⟩, hcs]
+      have hlast : Fin.last m ≠ c := fun h => hl h.symm
+      simp [hlast]
+
+/-- Two weightings that differ by one at `c` and nowhere else: the sums differ by `f c`. -/
+private theorem qsumInt_point_diff {n : Nat} (f x y : Fin n → Int) (c : Fin n)
+    (hc : x c = y c + 1) (hrest : ∀ c', c' ≠ c → x c' = y c') :
+    qsumInt n (fun i => f i * x i) = qsumInt n (fun i => f i * y i) + f c := by
+  have hsplit : (fun i : Fin n => f i * x i) =
+      (fun i : Fin n => f i * y i + (if i = c then f i else 0)) := by
+    funext i
+    by_cases hi : i = c
+    · subst hi; simp only [↓reduceIte]; rw [hc, Int.mul_add, Int.mul_one]
+    · simp only [hi, ↓reduceIte, Int.add_zero]; rw [hrest i hi]
+  rw [hsplit, qsumInt_add, qsumInt_indicator]
+
+private theorem qsum_comm (a b : Nat) (F : Fin a → Fin b → Nat) :
+    qsum a (fun i => qsum b (fun j => F i j)) = qsum b (fun j => qsum a (fun i => F i j)) := by
+  induction a with
+  | zero => simp [qsum_const]
+  | succ a iha => simp only [qsum, iha (fun i j => F i.castSucc j), ← qsum_add]
+
+/-- Integer congruence modulo `q` (`x - y = t * q`). -/
+def ModEqQ (q : Int) (x y : Int) : Prop :=
+  ∃ t : Int, x - y = t * q
+
+theorem modEqQ_refl (q x : Int) : ModEqQ q x x := ⟨0, by simp⟩
+
+theorem modEqQ_of_eq {q x y : Int} (h : x = y) : ModEqQ q x y := h ▸ modEqQ_refl q x
+
+theorem modEqQ_symm {q a b : Int} (h : ModEqQ q a b) : ModEqQ q b a := by
+  rcases h with ⟨t, ht⟩
+  refine ⟨-t, ?_⟩
+  rw [Int.neg_mul]
+  omega
+
+theorem modEqQ_trans {q a b c : Int} (h1 : ModEqQ q a b) (h2 : ModEqQ q b c) : ModEqQ q a c := by
+  rcases h1 with ⟨t1, ht1⟩
+  rcases h2 with ⟨t2, ht2⟩
+  refine ⟨t1 + t2, ?_⟩
+  rw [Int.add_mul]
+  omega
+
+theorem modEqQ_add {q a b c d : Int} (h1 : ModEqQ q a b) (h2 : ModEqQ q c d) :
+    ModEqQ q (a + c) (b + d) := by
+  rcases h1 with ⟨t1, ht1⟩
+  rcases h2 with ⟨t2, ht2⟩
+  refine ⟨t1 + t2, ?_⟩
+  rw [Int.add_mul]
+  omega
+
+theorem modEqQ_sub {q a b c d : Int} (h1 : ModEqQ q a b) (h2 : ModEqQ q c d) :
+    ModEqQ q (a - c) (b - d) := by
+  rcases h1 with ⟨t1, ht1⟩
+  rcases h2 with ⟨t2, ht2⟩
+  refine ⟨t1 - t2, ?_⟩
+  rw [Int.sub_mul]
+  omega
+
+theorem modEqQ_mul_left {q a b : Int} (c : Int) (h : ModEqQ q a b) :
+    ModEqQ q (c * a) (c * b) := by
+  rcases h with ⟨t, ht⟩
+  refine ⟨c * t, ?_⟩
+  have hsub : c * a - c * b = c * (a - b) := (Int.mul_sub c a b).symm
+  rw [hsub, ht, Int.mul_assoc]
+
+theorem modEqQ_mul_right {q a b : Int} (c : Int) (h : ModEqQ q a b) :
+    ModEqQ q (a * c) (b * c) := by
+  rw [Int.mul_comm a c, Int.mul_comm b c]
+  exact modEqQ_mul_left c h
+
+theorem modEqQ_qsumInt {n : Nat} {q : Int} {f g : Fin n → Int}
+    (h : ∀ i : Fin n, ModEqQ q (f i) (g i)) :
+    ModEqQ q (qsumInt n f) (qsumInt n g) := by
+  induction n with
+  | zero => exact modEqQ_refl q 0
+  | succ n ih =>
+    simp only [qsumInt]
+    exact modEqQ_add (ih (fun i => h i.castSucc)) (h (Fin.last n))
+
+theorem modEqQ_emod_eq {q a b : Int} (h : ModEqQ q a b) : a % q = b % q := by
+  rcases h with ⟨t, ht⟩
+  have ha : a = b + t * q := by omega
+  rw [ha, Int.add_mul_emod_self_right]
+
+theorem modEqQ_emod (q a : Int) : ModEqQ q (a % q) a := by
+  refine ⟨-(a / q), ?_⟩
+  have h := Int.emod_add_mul_ediv a q
+  rw [Int.neg_mul, Int.mul_comm (a / q) q]
+  omega
+
+/-- **Bézout over `Nat`.** -/
+theorem exists_bezout (a b : Nat) : ∃ x y : Int, x * (a : Int) + y * (b : Int) = (Nat.gcd a b : Nat) := by
+  induction a, b using Nat.gcd.induction with
+  | H0 n => exact ⟨0, 1, by simp⟩
+  | H1 m n _ ih =>
+    rcases ih with ⟨x, y, hxy⟩
+    refine ⟨y - x * ((n : Int) / (m : Int)), x, ?_⟩
+    have hrec : Nat.gcd m n = Nat.gcd (n % m) m := Nat.gcd_rec m n
+    have hmod : ((n % m : Nat) : Int) = (n : Int) - (m : Int) * ((n : Int) / (m : Int)) := by
+      rw [Int.natCast_emod, Int.emod_def]
+    rw [hmod] at hxy
+    have e1 : x * ((n : Int) - (m : Int) * ((n : Int) / (m : Int))) =
+        x * (n : Int) - x * ((n : Int) / (m : Int)) * (m : Int) := by
+      rw [Int.mul_sub, Int.mul_comm (m : Int) ((n : Int) / (m : Int)), Int.mul_assoc]
+    have e2 : (y - x * ((n : Int) / (m : Int))) * (m : Int) =
+        y * (m : Int) - x * ((n : Int) / (m : Int)) * (m : Int) := Int.sub_mul _ _ _
+    rw [hrec]
+    omega
+
+/-- **An inverse mod `q` of anything coprime to `q`** (`Δ⁻¹` for the clearing scalar `Δ`). -/
+theorem exists_modular_inverse (a q : Nat) (h : Nat.gcd a q = 1) :
+    ∃ x : Int, ModEqQ (q : Int) (x * (a : Int)) 1 := by
+  rcases exists_bezout a q with ⟨x, y, hxy⟩
+  rw [h] at hxy
+  refine ⟨x, -y, ?_⟩
+  rw [Int.neg_mul]
+  omega
+
+/-- Centered remainder in `(-q/2, q/2]` for a modulus `q > 0`. -/
+def centeredMod (q : Nat) (x : Int) : Int :=
+  let r := x % (q : Int)
+  if r ≤ (q / 2 : Nat) then r else r - (q : Int)
+
+theorem centeredMod_modEqQ (q : Nat) (x : Int) :
+    ModEqQ (q : Int) x (centeredMod q x) := by
+  unfold centeredMod
+  have hdiv : x % (q : Int) + (q : Int) * (x / (q : Int)) = x :=
+    Int.emod_add_mul_ediv x (q : Int)
+  dsimp only
+  split
+  · refine ⟨x / (q : Int), ?_⟩
+    rw [Int.mul_comm (x / (q : Int)) (q : Int)]; omega
+  · refine ⟨x / (q : Int) + 1, ?_⟩
+    rw [Int.add_mul, Int.one_mul, Int.mul_comm (x / (q : Int)) (q : Int)]; omega
+
+theorem centeredMod_congr {q : Nat} {x y : Int} (h : ModEqQ (q : Int) x y) :
+    centeredMod q x = centeredMod q y := by
+  unfold centeredMod
+  rw [modEqQ_emod_eq h]
+
+/-- The centered remainder of anything of absolute value below `q / 2` is itself. -/
+theorem centeredMod_eq_self_of_lt_half {q : Nat} {e : Int} (he : 2 * e.natAbs < q) :
+    centeredMod q e = e := by
+  unfold centeredMod
+  by_cases hnonneg : 0 ≤ e
+  · have he_lt : e < (q : Int) := by omega
+    have hmod : e % (q : Int) = e := Int.emod_eq_of_lt hnonneg he_lt
+    dsimp only
+    rw [hmod]
+    split <;> omega
+  · have hlo : 0 ≤ e + (q : Int) := by omega
+    have hhi : e + (q : Int) < (q : Int) := by omega
+    have hmod : e % (q : Int) = e + (q : Int) := by
+      have h1 : (e + 1 * (q : Int)) % (q : Int) = e % (q : Int) :=
+        Int.add_mul_emod_self_right e 1 (q : Int)
+      rw [Int.one_mul] at h1
+      rw [← h1]
+      exact Int.emod_eq_of_lt hlo hhi
+    dsimp only
+    rw [hmod]
+    split <;> omega
+
+theorem centeredMod_eq_self_of_small {q : Nat} (hq : 4 ≤ q) {e : Int}
+    (he : e.natAbs ≤ q / 4) :
+    centeredMod q e = e :=
+  centeredMod_eq_self_of_lt_half (by omega)
+
+/-- Anything congruent to a value of absolute value below `q / 2` has that value as its centered
+remainder. -/
+theorem centeredMod_eq_of_modEqQ {q : Nat} {x e : Int} (h : ModEqQ (q : Int) x e)
+    (he : 2 * e.natAbs < q) : centeredMod q x = e := by
+  rw [centeredMod_congr h, centeredMod_eq_self_of_lt_half he]
+
+/-- Modular addition `(x + shift) mod q` over `Fin q` (`q > 0`). -/
+def modShift {q : Nat} (hq : 0 < q) (shift : Nat) (x : Fin q) : Fin q :=
+  ⟨(x.val + shift) % q, Nat.mod_lt _ hq⟩
+
+theorem modShift_injective {q : Nat} (hq : 0 < q) (shift : Nat) :
+    Function.Injective (modShift hq shift) := by
+  let invShift := (q - (shift % q)) % q
+  have hcancel : ∀ x : Fin q, modShift hq invShift (modShift hq shift x) = x := by
+    intro x
+    apply Fin.ext
+    dsimp [modShift, invShift]
+    have hmod_lt : shift % q < q := Nat.mod_lt shift hq
+    have hsum : ((x.val + shift) % q + (q - shift % q) % q) % q =
+        (x.val + (shift % q + (q - shift % q))) % q := by
+      have h1 : ((x.val + shift) % q + (q - shift % q) % q) % q =
+          ((x.val + shift) + (q - shift % q)) % q := by
+        rw [Nat.add_mod ((x.val + shift) % q), Nat.mod_mod, Nat.mod_mod, ← Nat.add_mod]
+      have h2 : ((x.val + shift) + (q - shift % q)) % q =
+          (x.val + (shift % q + (q - shift % q))) % q := by
+        have hs : q * (shift / q) + shift % q = shift := Nat.div_add_mod shift q
+        have halg : (x.val + shift) + (q - shift % q) =
+            (x.val + (shift % q + (q - shift % q))) + (shift / q) * q := by
+          rw [Nat.mul_comm q (shift / q)] at hs
+          omega
+        rw [halg, Nat.add_mul_mod_self_right]
+      rw [h1, h2]
+    rw [hsum]
+    have hsub_add : shift % q + (q - shift % q) = q := by omega
+    rw [hsub_add, Nat.add_mod_right]
+    exact Nat.mod_eq_of_lt x.isLt
+  intro x y hxy
+  have := congrArg (modShift hq invShift) hxy
+  simpa [hcancel] using this
+
+/-! ## 1. Parameters of the shipped profiles -/
+
+/-- Prime modulus `p61 = 2^61 - 2^54 + 1` of `Ring71 = Z_{p61}[X] / Φ_71(X)`. -/
+def p61 : Nat := (1 <<< 61) - (1 <<< 54) + 1
+
+/-- Half-modulus bit encoding step `⌊p61 / 2⌋`. -/
+def halfP61 : Nat := p61 / 2
+
+/-- Quarter-modulus threshold decoding radius `⌊p61 / 4⌋`. -/
+def quarterP61 : Nat := p61 / 4
+
+/-- Degree `d = 70` of `Φ_71(X) = 1 + X + ... + X^{70}`. -/
+def deg71 : Nat := 70
+
+/-- Power-basis `ℓ_∞` multiplication expansion ceiling `2 * 70 = 140` in `Ring71`. -/
+def ring71InfExpansion : Nat := 2 * deg71
+
+/-- `REJECTION_RATIO` of `AmortizedProofParams`. -/
+def rejectionRatio : Nat := 8
+
+/-- `beta = cols * eta`: the largest coefficient of `X c` for a binary challenge column `c` and
+`‖X‖_∞ ≤ eta`. -/
+def proofBeta (cols eta : Nat) : Nat := cols * eta
+
+/-- `gamma_s = beta * n_S * 8` with `n_S = 2 * k * reps * 70` masked coefficients. -/
+def gammaS (k reps cols eta : Nat) : Nat :=
+  proofBeta cols eta * (2 * k * reps * deg71) * rejectionRatio
+
+/-- `gamma_f = beta * n_F * 8` with `n_F = numSeats * kp * reps * 70` masked coefficients. -/
+def gammaF (numSeats kp reps cols eta : Nat) : Nat :=
+  proofBeta cols eta * (numSeats * kp * reps * deg71) * rejectionRatio
+
+/-- `accept_s = gamma_s - beta`, the largest accepted `‖Q_0‖_∞` and `‖Z_E‖_∞`. -/
+def acceptS (k reps cols eta : Nat) : Nat := gammaS k reps cols eta - proofBeta cols eta
+
+/-- `accept_f = gamma_f - beta`, the largest accepted `‖Z_{F, j}‖_∞`. -/
+def acceptF (numSeats kp reps cols eta : Nat) : Nat :=
+  gammaF numSeats kp reps cols eta - proofBeta cols eta
+
+/-- `secret_bound = 2 * accept_s` on the secret and error a dealer's proof extracts. -/
+def secretBound (k reps cols eta : Nat) : Nat := 2 * acceptS k reps cols eta
+
+/-- `key_error_bound = 2 * accept_f` on the share-key errors a dealer's proof extracts. -/
+def keyErrorBound (numSeats kp reps cols eta : Nat) : Nat := 2 * acceptF numSeats kp reps cols eta
+
+/-- `key_s_bound = w_φ * N * secret_bound`, which is also `key_e_bound`. -/
+def keySBound (k reps cols eta wPhi numSeats : Nat) : Nat :=
+  wPhi * numSeats * secretBound k reps cols eta
+
+/-- `release_share_bound = w_φ * N * eta`. -/
+def releaseShareBound (wPhi numSeats eta : Nat) : Nat := wPhi * numSeats * eta
+
+/-- `worst_case_accepted_noise` of `SecGatedParams::setup_with_selector`:
+`k * 140 * eta * (key_s_bound + key_e_bound) + eta`. -/
+def worstCaseAcceptedNoise (k reps cols eta wPhi numSeats : Nat) : Nat :=
+  k * ring71InfExpansion * eta *
+      (keySBound k reps cols eta wPhi numSeats + keySBound k reps cols eta wPhi numSeats) + eta
+
+theorem worstCaseAcceptedNoise_mono_seats (k reps cols eta wPhi : Nat) {n n' : Nat} (h : n ≤ n') :
+    worstCaseAcceptedNoise k reps cols eta wPhi n ≤ worstCaseAcceptedNoise k reps cols eta wPhi n' := by
+  unfold worstCaseAcceptedNoise keySBound
+  have hk : wPhi * n * secretBound k reps cols eta ≤ wPhi * n' * secretBound k reps cols eta :=
+    Nat.mul_le_mul_right _ (Nat.mul_le_mul_left _ h)
+  exact Nat.add_le_add_right (Nat.mul_le_mul_left _ (Nat.add_le_add hk hk)) _
+
+/-- **The noise of the shipped profiles** at the default selector (`cols = 1024`, `w_φ = 20`,
+`eta = 4`): `CompactEveryday` (`k = 31`, `reps = 80`) and `Standard128` (`k = 43`, `reps = 128`).
+For every committee of at most 10 seats the worst-case decryption noise of an accepted condition
+key is below `⌊p61 / 4⌋`, and the mask widths of a dealer's proof are below it at the share-key
+ranks `k'` that setup computes for `2`, `3`, `5`, `8` and `10` seats. -/
+theorem shipped_profiles_noise_lt_quarter_p61 :
+    (∀ n, n ≤ 10 → worstCaseAcceptedNoise 31 80 1024 4 20 n < quarterP61) ∧
+    (∀ n, n ≤ 10 → worstCaseAcceptedNoise 43 128 1024 4 20 n < quarterP61) ∧
+    gammaS 31 80 1024 4 < quarterP61 ∧
+    gammaS 43 128 1024 4 < quarterP61 ∧
+    gammaF 2 51 80 1024 4 < quarterP61 ∧ gammaF 3 52 80 1024 4 < quarterP61 ∧
+    gammaF 5 53 80 1024 4 < quarterP61 ∧ gammaF 8 55 80 1024 4 < quarterP61 ∧
+    gammaF 10 55 80 1024 4 < quarterP61 ∧
+    gammaF 2 71 128 1024 4 < quarterP61 ∧ gammaF 3 72 128 1024 4 < quarterP61 ∧
+    gammaF 5 74 128 1024 4 < quarterP61 ∧ gammaF 8 76 128 1024 4 < quarterP61 ∧
+    gammaF 10 77 128 1024 4 < quarterP61 := by
+  have hc : worstCaseAcceptedNoise 31 80 1024 4 20 10 < quarterP61 := by decide
+  have hs : worstCaseAcceptedNoise 43 128 1024 4 20 10 < quarterP61 := by decide
+  refine ⟨fun n hn => Nat.lt_of_le_of_lt (worstCaseAcceptedNoise_mono_seats _ _ _ _ _ hn) hc,
+    fun n hn => Nat.lt_of_le_of_lt (worstCaseAcceptedNoise_mono_seats _ _ _ _ _ hn) hs, ?_⟩
+  decide
+
+/-- The values `SecGatedParams::setup` computes at 10 seats (the Rust test
+`setup_holds_a_selector_and_a_budget_to_their_bounds` prints them). -/
+theorem shipped_noise_values :
+    worstCaseAcceptedNoise 31 80 1024 4 20 10 = 158004407959552004 ∧
+    worstCaseAcceptedNoise 43 128 1024 4 20 10 = 486410336075776004 ∧
+    gammaS 31 80 1024 4 = 11377049600 ∧ gammaS 43 128 1024 4 = 25249710080 ∧
+    gammaF 10 55 80 1024 4 = 100925440000 ∧ gammaF 10 77 128 1024 4 = 226072985600 := by
+  decide
+
+/-- **The gap share-key uniqueness needs** (`accepted_share_unique_under_sis`, `hGap`): at the
+shipped ranks, twice the sum of the error the sharing's own opening may have (`w_φ N` share keys with
+errors up to `key_error_bound`) and the error an accepted release share may have (`w_φ N eta`) is
+below `p61`. -/
+theorem shipped_share_key_gap_lt_half_p61 :
+    2 * (20 * 10 * keyErrorBound 10 55 80 1024 4 + releaseShareBound 20 10 4) < p61 ∧
+    2 * (20 * 10 * keyErrorBound 10 77 128 1024 4 + releaseShareBound 20 10 4) < p61 := by
+  decide
+
+/-- `C(n, k)` by the multiplicative formula. -/
+def binom (n k : Nat) : Nat :=
+  (List.range k).foldl (fun acc i => acc * (n - i) / (i + 1)) 1
+
+theorem binom_small : binom 10 3 = 120 ∧ binom 1024 1 = 1024 ∧ binom 20 20 = 1 := by decide
+
+/-- **The selector counts of the setup check** at `m_s = 1024`, `w_φ = 20`: there are at least
+`2^128` selectors, and `2^64` times as many as lie inside the columns of `G` released ones, for the
+most conditions `G` a committee opens under the default budget: `64` (every seat in every
+release), `96` (`2` of `3`), `102` (`5` of `8`), `106` (`3` of `5`), and `120`, the largest `G`
+that setup accepts. -/
+theorem shipped_selector_bounds :
+    2 ^ 128 ≤ binom 1024 20 ∧
+    2 ^ 64 * binom 64 20 ≤ binom 1024 20 ∧
+    2 ^ 64 * binom 96 20 ≤ binom 1024 20 ∧
+    2 ^ 64 * binom 102 20 ≤ binom 1024 20 ∧
+    2 ^ 64 * binom 106 20 ≤ binom 1024 20 ∧
+    2 ^ 64 * binom 120 20 ≤ binom 1024 20 ∧
+    binom 1024 20 < 2 ^ 64 * binom 121 20 := by
+  decide
+
+/-- **How many conditions a committee opens.** If each of `numSeats` seats releases at most
+`maxReleases` conditions and each of `keys` condition keys took the shares of at least `quorum`
+seats, then `keys * quorum ≤ numSeats * maxReleases`: the bound `max_condition_keys`. -/
+theorem condition_keys_le_budget {keys numSeats : Nat} (quorum maxReleases : Nat)
+    (served : Fin keys → Fin numSeats → Bool)
+    (hQuorum : ∀ g : Fin keys, quorum ≤ qsum numSeats (fun j => if served g j then 1 else 0))
+    (hBudget : ∀ j : Fin numSeats, qsum keys (fun g => if served g j then 1 else 0) ≤ maxReleases) :
+    keys * quorum ≤ numSeats * maxReleases := by
+  have h1 : keys * quorum ≤
+      qsum keys (fun g => qsum numSeats (fun j => if served g j then 1 else 0)) := by
+    have hc : qsum keys (fun _ => quorum) ≤
+        qsum keys (fun g => qsum numSeats (fun j => if served g j then 1 else 0)) :=
+      qsum_le_qsum hQuorum
+    rwa [qsum_const] at hc
+  rw [qsum_comm] at h1
+  exact Nat.le_trans h1 (qsum_le_mul hBudget)
+
+/-! ## 2. Linear sharing over `F_{p61}` -/
+
+/-- Seat `j`'s share `g_j * s + ∑_{c < m} Ĝ_{j, c} * r_c` of a secret `s` under the sharing matrix
+`G = [g | Ĝ]` and coefficients `r` (`eval_sharing_row`). The Rust reduces it mod `p61`. -/
 def secShare {N m : Nat} (g : Fin N → Int) (gHat : Fin N → Fin m → Int)
     (s : Int) (r : Fin m → Int) (j : Fin N) : Int :=
   g j * s + qsumInt m (fun c => gHat j c * r c)
 
-/-- **Everywhere-Short `SEC` Share Norm Bound (`sec_everywhere_short_share_bound`, Lemma 12).**
-If `|s| ≤ β_s`, `|g_j| ≤ β_g`, `∑_c |G_hat_{j, c}| ≤ c_exp`, and `∀ c, |r_c| ≤ β_r`, then
-`|secShare_j| ≤ β_g * β_s + c_exp * β_r`. -/
-theorem sec_everywhere_short_share_bound {N m : Nat}
-    (g : Fin N → Int) (gHat : Fin N → Fin m → Int)
-    (s : Int) (r : Fin m → Int) (j : Fin N)
-    (betaG betaS cExp betaR : Nat)
-    (hg : (g j).natAbs ≤ betaG)
-    (hs : s.natAbs ≤ betaS)
-    (hRow : qsum m (fun c => (gHat j c).natAbs) ≤ cExp)
-    (hr : ∀ c : Fin m, (r c).natAbs ≤ betaR) :
-    (secShare g gHat s r j).natAbs ≤ betaG * betaS + cExp * betaR := by
-  unfold secShare
-  have htri := Int.natAbs_add_le (g j * s) (qsumInt m (fun c => gHat j c * r c))
-  have h1 : (g j * s).natAbs ≤ betaG * betaS := by
-    rw [Int.natAbs_mul]
-    exact Nat.mul_le_mul hg hs
-  have h2 : (qsumInt m (fun c => gHat j c * r c)).natAbs ≤
-      qsum m (fun c => (gHat j c).natAbs * betaR) := by
-    refine Nat.le_trans (qsumInt_natAbs_le m _) ?_
-    apply qsum_le_qsum; intro c
-    rw [Int.natAbs_mul]
-    exact Nat.mul_le_mul_left _ (hr c)
-  rw [qsum_mul_right] at h2
-  have h3 := Nat.mul_le_mul_right betaR hRow
-  omega
+theorem secShare_congr_tail {N m : Nat} {q : Int} (g : Fin N → Int) (gHat : Fin N → Fin m → Int)
+    (s : Int) {r r' : Fin m → Int} (h : ∀ c, ModEqQ q (r c) (r' c)) (j : Fin N) :
+    ModEqQ q (secShare g gHat s r j) (secShare g gHat s r' j) :=
+  modEqQ_add (modEqQ_refl q _) (modEqQ_qsumInt (fun c => modEqQ_mul_left (gHat j c) (h c)))
 
-/-- **Linear Dealer-Free `(t, N)` DKG Homomorphism (`sec_dealer_free_dkg_homomorphism`).**
-Summing `N` independent seats' local `SEC` deals equals a single `SEC` deal of the aggregated
-master secret `∑_i S_i` under aggregated randomness `c ↦ ∑_i R_{i, c}` (zero trusted dealer!). -/
-theorem sec_dealer_free_dkg_homomorphism {N m : Nat}
+/-- Summing the dealers' sharings gives a sharing of the summed secret under the summed
+coefficients, as integers. -/
+theorem sec_dealer_free_dkg_homomorphism {N m D : Nat}
     (g : Fin N → Int) (gHat : Fin N → Fin m → Int)
-    (sSeat : Fin N → Int) (rSeat : Fin N → Fin m → Int) (j : Fin N) :
-    qsumInt N (fun i => secShare g gHat (sSeat i) (rSeat i) j) =
-      secShare g gHat (qsumInt N sSeat) (fun c => qsumInt N (fun i => rSeat i c)) j := by
+    (sSeat : Fin D → Int) (rSeat : Fin D → Fin m → Int) (j : Fin N) :
+    qsumInt D (fun i => secShare g gHat (sSeat i) (rSeat i) j) =
+      secShare g gHat (qsumInt D sSeat) (fun c => qsumInt D (fun i => rSeat i c)) j := by
   unfold secShare
-  rw [qsumInt_add, ← qsumInt_mul_left, qsumInt_comm N m]
-  have hrhs : qsumInt m (fun c => qsumInt N (fun i => gHat j c * rSeat i c)) =
-      qsumInt m (fun c => gHat j c * qsumInt N (fun i => rSeat i c)) := by
+  rw [qsumInt_add, ← qsumInt_mul_left, qsumInt_comm D m]
+  have hrhs : qsumInt m (fun c => qsumInt D (fun i => gHat j c * rSeat i c)) =
+      qsumInt m (fun c => gHat j c * qsumInt D (fun i => rSeat i c)) := by
     apply qsumInt_congr; intro c
-    exact qsumInt_mul_left (gHat j c) N (fun i => rSeat i c)
+    exact qsumInt_mul_left (gHat j c) D (fun i => rSeat i c)
   rw [hrhs]
 
-/-- Public integer certificate check for `SEC` reconstruction weights `λ` on active seats `act`:
-`λ^T * g_act = Δ` and `∀ c, λ^T * (G_hat_act)_{·, c} = 0`. -/
+/-- **Dealer-free DKG over `F_q`** (`dkg_finalize`). Seat `j` adds the packages it received, each
+congruent mod `q` to its dealer's share for `j`. The sum is, mod `q`, seat `j`'s share of the
+summed secret under the summed coefficients: the seats hold a sharing of `S = ∑_i S_i` that no
+dealer chose. -/
+theorem shamir_dkg_homomorphism_mod {N m D : Nat} {q : Int}
+    (g : Fin N → Int) (gHat : Fin N → Fin m → Int)
+    (sSeat : Fin D → Int) (rSeat : Fin D → Fin m → Int) (j : Fin N)
+    (pkg : Fin D → Int)
+    (hPkg : ∀ i, ModEqQ q (pkg i) (secShare g gHat (sSeat i) (rSeat i) j)) :
+    ModEqQ q (qsumInt D pkg)
+      (secShare g gHat (qsumInt D sSeat) (fun c => qsumInt D (fun i => rSeat i c)) j) := by
+  rw [← sec_dealer_free_dkg_homomorphism]
+  exact modEqQ_qsumInt hPkg
+
+/-- Weights `λ` on the seats `act` with `λ^T g_act = Δ` and `λ^T Ĝ_act = 0`, as integers
+(`verify_reconstruction_weights`). -/
 def IsCertifiedRecon {N m S : Nat}
     (g : Fin N → Int) (gHat : Fin N → Fin m → Int) (delta : Int)
     (act : Fin S → Fin N) (lam : Fin S → Int) : Prop :=
   qsumInt S (fun u => lam u * g (act u)) = delta ∧
   ∀ c : Fin m, qsumInt S (fun u => lam u * gHat (act u) c) = 0
 
-/-- **Exact Integer `SEC` Secret Reconstruction (`sec_exact_integer_reconstruction`, Lemma 5).** -/
-theorem sec_exact_integer_reconstruction {N m S : Nat}
+/-- The same two equations mod `q`. -/
+def IsCertifiedReconMod {N m S : Nat} (q : Int)
     (g : Fin N → Int) (gHat : Fin N → Fin m → Int) (delta : Int)
-    (act : Fin S → Fin N) (lam : Fin S → Int)
-    (hCert : IsCertifiedRecon g gHat delta act lam)
-    (s : Int) (r : Fin m → Int) :
-    qsumInt S (fun u => lam u * secShare g gHat s r (act u)) = delta * s := by
+    (act : Fin S → Fin N) (lam : Fin S → Int) : Prop :=
+  ModEqQ q (qsumInt S (fun u => lam u * g (act u))) delta ∧
+  ∀ c : Fin m, ModEqQ q (qsumInt S (fun u => lam u * gHat (act u) c)) 0
+
+theorem IsCertifiedRecon.toMod {N m S : Nat} (q : Int)
+    {g : Fin N → Int} {gHat : Fin N → Fin m → Int} {delta : Int}
+    {act : Fin S → Fin N} {lam : Fin S → Int} (h : IsCertifiedRecon g gHat delta act lam) :
+    IsCertifiedReconMod q g gHat delta act lam :=
+  ⟨modEqQ_of_eq h.1, fun c => modEqQ_of_eq (h.2 c)⟩
+
+/-- A weighted sum of shares, by coefficient of the sharing polynomial. -/
+theorem sec_recon_expand {N m S : Nat}
+    (g : Fin N → Int) (gHat : Fin N → Fin m → Int)
+    (act : Fin S → Fin N) (lam : Fin S → Int) (s : Int) (r : Fin m → Int) :
+    qsumInt S (fun u => lam u * secShare g gHat s r (act u)) =
+      qsumInt S (fun u => lam u * g (act u)) * s +
+      qsumInt m (fun c => qsumInt S (fun u => lam u * gHat (act u) c) * r c) := by
   have hexp : (fun u : Fin S => lam u * secShare g gHat s r (act u)) =
       (fun u : Fin S =>
         (lam u * g (act u)) * s +
@@ -225,71 +562,168 @@ theorem sec_exact_integer_reconstruction {N m S : Nat}
     apply congrArg ((lam u * g (act u)) * s + ·)
     apply qsumInt_congr; intro c
     rw [Int.mul_assoc]
-  rw [hexp, qsumInt_add]
-  have h1 : qsumInt S (fun u => (lam u * g (act u)) * s) =
-      qsumInt S (fun u => lam u * g (act u)) * s := by
-    have hcomm : (fun u : Fin S => (lam u * g (act u)) * s) =
-        (fun u : Fin S => s * (lam u * g (act u))) := by
-      funext u; exact Int.mul_comm _ _
-    rw [hcomm, qsumInt_mul_left, Int.mul_comm]
-  rw [h1, hCert.1, qsumInt_comm S m]
-  have hzero : qsumInt m (fun c => qsumInt S (fun u => (lam u * gHat (act u) c) * r c)) = 0 := by
-    have hinner : ∀ c : Fin m,
-        qsumInt S (fun u => (lam u * gHat (act u) c) * r c) = 0 := by
-      intro c
-      have hcomm : (fun u : Fin S => (lam u * gHat (act u) c) * r c) =
-          (fun u : Fin S => r c * (lam u * gHat (act u) c)) := by
-        funext u; exact Int.mul_comm _ _
-      rw [hcomm, qsumInt_mul_left, hCert.2 c, Int.mul_zero]
-    have hcz : (fun c : Fin m => qsumInt S (fun u => (lam u * gHat (act u) c) * r c)) =
-        (fun _ : Fin m => (0 : Int)) := by
-      funext c; exact hinner c
-    rw [hcz, qsumInt_const, Int.mul_zero]
-  omega
+  rw [hexp, qsumInt_add, qsumInt_mul_right, qsumInt_comm S m]
+  apply congrArg (qsumInt S (fun u => lam u * g (act u)) * s + ·)
+  apply qsumInt_congr; intro c
+  exact qsumInt_mul_right (r c) S _
 
-/-- **Public Abort-Key Compatibility (`sec_abort_key_reconstruction`, Lemmas 17–18).**
-For any module matrix action `L(S^{(j)}, E^{(j)}) = ⟨aRow, S^{(j)}⟩ + E^{(j)}_row`, certified
-reconstruction over the seats' public abort keys yields `Δ * (⟨aRow, S⟩ + E_row)`. -/
-theorem sec_abort_key_reconstruction {N m S k : Nat}
+/-- Certified integer weights reconstruct `Δ * s` from integer shares. -/
+theorem sec_exact_integer_reconstruction {N m S : Nat}
     (g : Fin N → Int) (gHat : Fin N → Fin m → Int) (delta : Int)
     (act : Fin S → Fin N) (lam : Fin S → Int)
     (hCert : IsCertifiedRecon g gHat delta act lam)
-    (aRow : Fin k → Int)
-    (sVec : Fin k → Int) (rSVec : Fin k → Fin m → Int)
-    (eVal : Int) (rE : Fin m → Int) :
-    let sShare (j : Fin N) (col : Fin k) := secShare g gHat (sVec col) (rSVec col) j
-    let eShare (j : Fin N) := secShare g gHat eVal rE j
-    let abortKeyRow (j : Fin N) := qsumInt k (fun col => aRow col * sShare j col) + eShare j
-    qsumInt S (fun u => lam u * abortKeyRow (act u)) =
-      delta * (qsumInt k (fun col => aRow col * sVec col) + eVal) := by
-  intro sShare eShare abortKeyRow
-  have hexp : (fun u : Fin S => lam u * abortKeyRow (act u)) =
-      (fun u : Fin S =>
-        qsumInt k (fun col => aRow col * (lam u * sShare (act u) col)) +
-        lam u * eShare (act u)) := by
-    funext u
-    dsimp [abortKeyRow]
-    rw [Int.mul_add, ← qsumInt_mul_left]
-    apply congrArg (· + lam u * eShare (act u))
-    apply qsumInt_congr; intro col
-    rw [← Int.mul_assoc, Int.mul_comm (lam u) (aRow col), Int.mul_assoc]
-  rw [hexp, qsumInt_add, qsumInt_comm S k]
-  have hk : qsumInt k (fun col => qsumInt S (fun u => aRow col * (lam u * sShare (act u) col))) =
-      delta * qsumInt k (fun col => aRow col * sVec col) := by
-    have hcol : (fun col : Fin k => qsumInt S (fun u => aRow col * (lam u * sShare (act u) col))) =
-        (fun col : Fin k => delta * (aRow col * sVec col)) := by
-      funext col
-      rw [qsumInt_mul_left,
-          sec_exact_integer_reconstruction g gHat delta act lam hCert (sVec col) (rSVec col),
-          ← Int.mul_assoc, Int.mul_comm (aRow col) delta, Int.mul_assoc]
-    rw [hcol, qsumInt_mul_left]
-  have he := sec_exact_integer_reconstruction g gHat delta act lam hCert eVal rE
-  rw [hk, he, Int.mul_add]
+    (s : Int) (r : Fin m → Int) :
+    qsumInt S (fun u => lam u * secShare g gHat s r (act u)) = delta * s := by
+  rw [sec_recon_expand, hCert.1]
+  have hz : (fun c : Fin m => qsumInt S (fun u => lam u * gHat (act u) c) * r c) =
+      (fun _ : Fin m => (0 : Int)) := by
+    funext c; rw [hCert.2 c, Int.zero_mul]
+  rw [hz, qsumInt_const, Int.mul_zero, Int.add_zero]
 
-/-- **Unauthorized Coalition Privacy Tooth (`sec_unauthorised_coalition_cannot_certify`, Lemma 10).**
-Whenever `g|_U` lies in the `Int`-column span of `G_hat|_U` (holding for every `< t` Vandermonde
-coalition and every `≤ k_p` unimodular-minor expander coalition) and `Δ ≠ 0`, *no* integer
-reconstruction vector `λ` exists on `U`! -/
+/-- **Reconstruction over `F_q`** (`aggregate_condition_key` before scaling). Shares `σ_u` that
+are, mod `q`, the seats' shares of `s` combine under certified weights to `Δ * s` mod `q`. -/
+theorem shamir_reconstruction_mod {N m S : Nat} {q : Int}
+    (g : Fin N → Int) (gHat : Fin N → Fin m → Int) (delta : Int)
+    (act : Fin S → Fin N) (lam : Fin S → Int)
+    (hCert : IsCertifiedReconMod q g gHat delta act lam)
+    (s : Int) (r : Fin m → Int) (sigma : Fin S → Int)
+    (hShare : ∀ u, ModEqQ q (sigma u) (secShare g gHat s r (act u))) :
+    ModEqQ q (qsumInt S (fun u => lam u * sigma u)) (delta * s) := by
+  have h1 : ModEqQ q (qsumInt S (fun u => lam u * sigma u))
+      (qsumInt S (fun u => lam u * secShare g gHat s r (act u))) :=
+    modEqQ_qsumInt (fun u => modEqQ_mul_left (lam u) (hShare u))
+  rw [sec_recon_expand] at h1
+  have h2 : ModEqQ q
+      (qsumInt m (fun c => qsumInt S (fun u => lam u * gHat (act u) c) * r c)) 0 := by
+    have hz : ModEqQ q
+        (qsumInt m (fun c => qsumInt S (fun u => lam u * gHat (act u) c) * r c))
+        (qsumInt m (fun _ => (0 : Int))) :=
+      modEqQ_qsumInt (fun c => by
+        have := modEqQ_mul_right (r c) (hCert.2 c)
+        rwa [Int.zero_mul] at this)
+    rwa [qsumInt_const, Int.mul_zero] at hz
+  have h3 := modEqQ_add (modEqQ_mul_right s hCert.1) h2
+  rw [Int.add_zero] at h3
+  exact modEqQ_trans h1 h3
+
+/-- **The released key** (`aggregate_condition_key`): scaled by an inverse `Δ⁻¹` of the clearing
+scalar, the combination of the shares is `s` itself mod `q`. -/
+theorem shamir_reconstruction_scaled {N m S : Nat} {q : Int}
+    (g : Fin N → Int) (gHat : Fin N → Fin m → Int) (delta dInv : Int)
+    (hInv : ModEqQ q (dInv * delta) 1)
+    (act : Fin S → Fin N) (lam : Fin S → Int)
+    (hCert : IsCertifiedReconMod q g gHat delta act lam)
+    (s : Int) (r : Fin m → Int) (sigma : Fin S → Int)
+    (hShare : ∀ u, ModEqQ q (sigma u) (secShare g gHat s r (act u))) :
+    ModEqQ q (dInv * qsumInt S (fun u => lam u * sigma u)) s := by
+  have h1 := modEqQ_mul_left dInv
+    (shamir_reconstruction_mod g gHat delta act lam hCert s r sigma hShare)
+  have h2 := modEqQ_mul_right s hInv
+  rw [Int.one_mul, Int.mul_assoc] at h2
+  exact modEqQ_trans h1 h2
+
+/-- The clearing scalars of the exact thresholds `(2, 2)`, `(2, 3)`, `(3, 5)` and `(5, 8)` are
+invertible mod `p61`. -/
+theorem shipped_clearing_scalars_invertible :
+    Nat.gcd 2 p61 = 1 ∧ Nat.gcd 6 p61 = 1 ∧ Nat.gcd 120 p61 = 1 ∧ Nat.gcd 40320 p61 = 1 := by
+  decide
+
+/-- A coalition's shares of `s` under coefficients `r` are its shares of `s'` under the
+coefficients `r + (s - s') w`, when `w` solves `Ĝ_U w = g_U` mod `q`. -/
+theorem shamir_coalition_shift {N m U : Nat} {q : Int}
+    (g : Fin N → Int) (gHat : Fin N → Fin m → Int) (coal : Fin U → Fin N) (w : Fin m → Int)
+    (hSpan : ∀ u : Fin U, ModEqQ q (g (coal u)) (qsumInt m (fun c => gHat (coal u) c * w c)))
+    (s s' : Int) (r : Fin m → Int) (u : Fin U) :
+    ModEqQ q (secShare g gHat s r (coal u))
+      (secShare g gHat s' (fun c => r c + (s - s') * w c) (coal u)) := by
+  unfold secShare
+  have hsum : qsumInt m (fun c => gHat (coal u) c * (r c + (s - s') * w c)) =
+      qsumInt m (fun c => gHat (coal u) c * r c) +
+        (s - s') * qsumInt m (fun c => gHat (coal u) c * w c) := by
+    rw [← qsumInt_mul_left, ← qsumInt_add]
+    apply qsumInt_congr; intro c
+    rw [Int.mul_add, Int.mul_left_comm]
+  rw [hsum]
+  have hw := modEqQ_mul_left (s - s') (hSpan u)
+  rcases hw with ⟨t, ht⟩
+  refine ⟨t, ?_⟩
+  have e1 : (s - s') * g (coal u) = g (coal u) * s - g (coal u) * s' := by
+    rw [Int.sub_mul, Int.mul_comm s, Int.mul_comm s']
+  omega
+
+/-- **A coalition whose rows of `Ĝ` have a right inverse mod `q`** (full row rank, which is what
+`rank_mod_p61` certifies for every set of at most `privacy_threshold` seats) has `g_U` in the image
+of `Ĝ_U`. -/
+theorem span_of_right_inverse {N m U : Nat} {q : Int}
+    (g : Fin N → Int) (gHat : Fin N → Fin m → Int) (coal : Fin U → Fin N)
+    (rInv : Fin m → Fin U → Int)
+    (hInv : ∀ u u' : Fin U,
+      ModEqQ q (qsumInt m (fun c => gHat (coal u) c * rInv c u')) (if u' = u then 1 else 0))
+    (u : Fin U) :
+    ModEqQ q (g (coal u))
+      (qsumInt m (fun c => gHat (coal u) c * qsumInt U (fun u' => rInv c u' * g (coal u')))) := by
+  have hswap : qsumInt m (fun c => gHat (coal u) c * qsumInt U (fun u' => rInv c u' * g (coal u'))) =
+      qsumInt U (fun u' => qsumInt m (fun c => gHat (coal u) c * rInv c u') * g (coal u')) := by
+    have h1 : (fun c : Fin m => gHat (coal u) c * qsumInt U (fun u' => rInv c u' * g (coal u'))) =
+        (fun c : Fin m => qsumInt U (fun u' => gHat (coal u) c * rInv c u' * g (coal u'))) := by
+      funext c
+      rw [← qsumInt_mul_left]
+      apply qsumInt_congr; intro u'
+      rw [Int.mul_assoc]
+    rw [h1, qsumInt_comm m U]
+    apply qsumInt_congr; intro u'
+    exact qsumInt_mul_right (g (coal u')) m _
+  rw [hswap]
+  have hdelta : ModEqQ q
+      (qsumInt U (fun u' => qsumInt m (fun c => gHat (coal u) c * rInv c u') * g (coal u')))
+      (qsumInt U (fun u' => if u' = u then g (coal u') else 0)) := by
+    apply modEqQ_qsumInt; intro u'
+    have h := modEqQ_mul_right (g (coal u')) (hInv u u')
+    by_cases hu : u' = u
+    · simpa [hu] using h
+    · simpa [hu] using h
+  rw [qsumInt_indicator] at hdelta
+  exact modEqQ_symm hdelta
+
+/-- **No weights for a coalition.** When `g_U` is in the image of `Ĝ_U` mod `q` and `Δ` is not
+`0` mod `q`, no weights on the coalition pass the certificate, even mod `q`. -/
+theorem unauthorised_coalition_has_no_weights_mod {N m U : Nat} {q : Int}
+    (g : Fin N → Int) (gHat : Fin N → Fin m → Int) (delta : Int)
+    (hDelta : ¬ ModEqQ q delta 0)
+    (coal : Fin U → Fin N) (w : Fin m → Int)
+    (hSpan : ∀ u : Fin U, ModEqQ q (g (coal u)) (qsumInt m (fun c => gHat (coal u) c * w c)))
+    (lam : Fin U → Int) :
+    ¬ IsCertifiedReconMod q g gHat delta coal lam := by
+  intro hCert
+  apply hDelta
+  -- `λ^T g_U ≡ λ^T Ĝ_U w = (λ^T Ĝ_U) w ≡ 0`.
+  have h1 : ModEqQ q (qsumInt U (fun u => lam u * g (coal u)))
+      (qsumInt U (fun u => lam u * qsumInt m (fun c => gHat (coal u) c * w c))) :=
+    modEqQ_qsumInt (fun u => modEqQ_mul_left (lam u) (hSpan u))
+  have h2 : qsumInt U (fun u => lam u * qsumInt m (fun c => gHat (coal u) c * w c)) =
+      qsumInt m (fun c => qsumInt U (fun u => lam u * gHat (coal u) c) * w c) := by
+    have hin : (fun u : Fin U => lam u * qsumInt m (fun c => gHat (coal u) c * w c)) =
+        (fun u : Fin U => qsumInt m (fun c => lam u * gHat (coal u) c * w c)) := by
+      funext u
+      rw [← qsumInt_mul_left]
+      apply qsumInt_congr; intro c
+      rw [Int.mul_assoc]
+    rw [hin, qsumInt_comm U m]
+    apply qsumInt_congr; intro c
+    exact qsumInt_mul_right (w c) U _
+  have h3 : ModEqQ q (qsumInt m (fun c => qsumInt U (fun u => lam u * gHat (coal u) c) * w c)) 0 := by
+    have hz : ModEqQ q
+        (qsumInt m (fun c => qsumInt U (fun u => lam u * gHat (coal u) c) * w c))
+        (qsumInt m (fun _ => (0 : Int))) :=
+      modEqQ_qsumInt (fun c => by
+        have := modEqQ_mul_right (w c) (hCert.2 c)
+        rwa [Int.zero_mul] at this)
+    rwa [qsumInt_const, Int.mul_zero] at hz
+  rw [h2] at h1
+  exact modEqQ_trans (modEqQ_symm hCert.1) (modEqQ_trans h1 h3)
+
+/-- The same over the integers: when `g_U` is in the integer column span of `Ĝ_U` and `Δ ≠ 0`,
+no integer weights on the coalition pass `verify_reconstruction_weights`. -/
 theorem sec_unauthorised_coalition_cannot_certify {N m U : Nat}
     (g : Fin N → Int) (gHat : Fin N → Fin m → Int) (delta : Int)
     (hDelta : delta ≠ 0)
@@ -317,104 +751,122 @@ theorem sec_unauthorised_coalition_cannot_certify {N m U : Nat}
     rw [h2, qsumInt_const, Int.mul_zero]
   exact hDelta (hCert.1.symm.trans hsum)
 
-/-! ## 3. Linear Identifiable-Abort Soundness & `O(1)` Multi-Payload Decryption Correctness -/
+/-- The coefficients `(a, x)`: `a` followed by one more. -/
+def tailSnoc {q m : Nat} (a : Fin m → Fin q) (x : Fin q) : Fin (m + 1) → Fin q :=
+  fun c => if h : c.val < m then a ⟨c.val, h⟩ else x
 
-/-- Integer congruence modulo `q` (`x - y = t * q`). -/
-def ModEqQ (q : Int) (x y : Int) : Prop :=
-  ∃ t : Int, x - y = t * q
+/-- `m` coefficients, each uniform in `Fin q`. -/
+def uniformTail {q : Nat} : (m : Nat) → Dist (q ^ m) (Fin m → Fin q)
+  | 0 => fun _ => fun c => c.elim0
+  | m + 1 => (uniformTail m).bind (fun a => fun x : Fin q => tailSnoc a x)
 
-theorem modEqQ_refl (q x : Int) : ModEqQ q x x := ⟨0, by simp⟩
+/-- Uniform coefficients, coupled with themselves shifted by any fixed vector. -/
+theorem uniformTail_shift_coupling {q : Nat} (hq : 0 < q) : ∀ (m : Nat) (d : Fin m → Nat),
+    PrhlTriple (q ^ m) (uniformTail (q := q) m) (uniformTail (q := q) m)
+      (fun a b => ∀ c, b c = modShift hq (d c) (a c)) 0
+  | 0, _ =>
+    prhl_bijection_zero_loss _ _ _ _ id (fun _ _ h => h) (fun _ c => c.elim0)
+  | m + 1, d => by
+    have ih := uniformTail_shift_coupling hq m (fun c => d c.castSucc)
+    have hstep : ∀ a b : Fin m → Fin q, (∀ c, b c = modShift hq (d c.castSucc) (a c)) →
+        PrhlTriple q (fun x : Fin q => tailSnoc a x) (fun x : Fin q => tailSnoc b x)
+          (fun a' b' => ∀ c, b' c = modShift hq (d c) (a' c)) 0 := by
+      intro a b hab
+      refine prhl_bijection_zero_loss q _ _ _ (modShift hq (d (Fin.last m)))
+        (modShift_injective hq _) ?_
+      intro x c
+      unfold tailSnoc
+      by_cases h : c.val < m
+      · have hc : (⟨c.val, h⟩ : Fin m).castSucc = c := Fin.ext rfl
+        have := hab ⟨c.val, h⟩
+        rw [hc] at this
+        simpa [h] using this
+      · have hc : c = Fin.last m := by
+          apply Fin.ext
+          have := c.isLt
+          simp [Fin.last]
+          omega
+        simp [hc]
+    have hb := prhl_bind ih hstep
+    have h0 : 0 * q + q ^ m * 0 = 0 := by simp
+    rw [h0] at hb
+    exact hb
 
-theorem modEqQ_add {q a b c d : Int} (h1 : ModEqQ q a b) (h2 : ModEqQ q c d) :
-    ModEqQ q (a + c) (b + d) := by
-  rcases h1 with ⟨t1, ht1⟩
-  rcases h2 with ⟨t2, ht2⟩
-  refine ⟨t1 + t2, ?_⟩
-  rw [Int.add_mul]
-  omega
+/-- What a coalition `coal` sees of a secret `s` shared with coefficients `r`: its seats' shares
+mod `q`. -/
+def coalitionView {N m U : Nat} (q : Nat) (hq : 0 < q)
+    (g : Fin N → Int) (gHat : Fin N → Fin m → Int) (coal : Fin U → Fin N) (s : Int)
+    (r : Fin m → Fin q) (u : Fin U) : Fin q :=
+  ⟨(secShare g gHat s (fun c => ((r c).val : Int)) (coal u) % (q : Int)).toNat, by
+    have h2 := Int.emod_lt_of_pos (secShare g gHat s (fun c => ((r c).val : Int)) (coal u))
+      (by omega : (0 : Int) < (q : Int))
+    omega⟩
 
-theorem modEqQ_sub {q a b c d : Int} (h1 : ModEqQ q a b) (h2 : ModEqQ q c d) :
-    ModEqQ q (a - c) (b - d) := by
-  rcases h1 with ⟨t1, ht1⟩
-  rcases h2 with ⟨t2, ht2⟩
-  refine ⟨t1 - t2, ?_⟩
-  rw [Int.sub_mul]
-  omega
+/-- **Privacy of the sharing** (`t - 1` seats of the exact threshold; at most `privacy_threshold`
+seats of the ramp). For a coalition with `g_U` in the image of `Ĝ_U` mod `q`
+(`span_of_right_inverse`), the shares it sees of a secret `s` under uniform coefficients and the
+shares it sees of any other secret `s'` are coupled with no loss: the coefficient shift
+`r ↦ r + (s - s') w` is a bijection that carries one view to the other. The coalition's view is the
+same distribution for every secret. -/
+theorem shamir_coalition_view_zero_loss {N m U q : Nat} (hq : 0 < q)
+    (g : Fin N → Int) (gHat : Fin N → Fin m → Int) (coal : Fin U → Fin N) (w : Fin m → Int)
+    (hSpan : ∀ u : Fin U,
+      ModEqQ (q : Int) (g (coal u)) (qsumInt m (fun c => gHat (coal u) c * w c)))
+    (s s' : Int) :
+    PrhlTriple (q ^ m)
+      (Dist.map (coalitionView q hq g gHat coal s) (uniformTail m))
+      (Dist.map (coalitionView q hq g gHat coal s') (uniformTail m))
+      Eq 0 := by
+  let d : Fin m → Nat := fun c => (((s - s') * w c) % (q : Int)).toNat
+  have hqpos : (0 : Int) < (q : Int) := by omega
+  have hd : ∀ c, ModEqQ (q : Int) ((d c : Nat) : Int) ((s - s') * w c) := by
+    intro c
+    have hnn := Int.emod_nonneg ((s - s') * w c) (by omega : (q : Int) ≠ 0)
+    have hcast : ((d c : Nat) : Int) = ((s - s') * w c) % (q : Int) := Int.toNat_of_nonneg hnn
+    rw [hcast]
+    exact modEqQ_emod _ _
+  rcases uniformTail_shift_coupling hq m d with ⟨π₁, π₂, bad, h1, h2, hR, hb⟩
+  refine ⟨π₁, π₂, bad, h1, h2, ?_, hb⟩
+  intro i hi
+  have hrel := hR i hi
+  funext u
+  apply Fin.ext
+  simp only [Dist.map, coalitionView]
+  apply congrArg Int.toNat
+  apply modEqQ_emod_eq
+  -- The second view's coefficients are the first's plus `(s - s') w`, mod `q`.
+  have htail : ∀ c, ModEqQ (q : Int) (((uniformTail (q := q) m (π₂ i) c).val : Nat) : Int)
+      (((uniformTail (q := q) m (π₁ i) c).val : Nat) + (s - s') * w c) := by
+    intro c
+    rw [hrel c]
+    simp only [modShift]
+    rw [Int.natCast_emod, Int.natCast_add]
+    exact modEqQ_trans (modEqQ_emod _ _) (modEqQ_add (modEqQ_refl _ _) (hd c))
+  exact modEqQ_trans
+    (shamir_coalition_shift g gHat coal w hSpan s s' _ u)
+    (modEqQ_symm (secShare_congr_tail g gHat s' htail (coal u)))
 
-theorem modEqQ_mul_left {q a b : Int} (c : Int) (h : ModEqQ q a b) :
-    ModEqQ q (c * a) (c * b) := by
-  rcases h with ⟨t, ht⟩
-  refine ⟨c * t, ?_⟩
-  have hsub : c * a - c * b = c * (a - b) := (Int.mul_sub c a b).symm
-  rw [hsub, ht, Int.mul_assoc]
+/-- One seat of the `(2, 3)` threshold (points `1, -1, 2`, one coefficient beyond the secret) is
+such a coalition mod `p61`: each point has an inverse. -/
+theorem two_of_three_single_seat_spans :
+    ModEqQ (p61 : Int) 1 (1 * 1) ∧ ModEqQ (p61 : Int) 1 (-1 * -1) ∧
+    ModEqQ (p61 : Int) 1 (2 * ((p61 + 1) / 2 : Nat)) := by
+  refine ⟨⟨0, by decide⟩, ⟨0, by decide⟩, ⟨-1, by decide⟩⟩
 
-theorem modEqQ_qsumInt {n : Nat} {q : Int} {f g : Fin n → Int}
-    (h : ∀ i : Fin n, ModEqQ q (f i) (g i)) :
-    ModEqQ q (qsumInt n f) (qsumInt n g) := by
-  induction n with
-  | zero => exact modEqQ_refl q 0
-  | succ n ih =>
-    simp only [qsumInt]
-    exact modEqQ_add (ih (fun i => h i.castSucc)) (h (Fin.last n))
+/-! ## 3. Share keys: release shares, blame, uniqueness, and the dealer's proof -/
 
-/-- Centered remainder in `(-q/2, q/2]` for odd prime modulus `q > 0`. -/
-def centeredMod (q : Nat) (x : Int) : Int :=
-  let r := x % (q : Int)
-  if r ≤ (q / 2 : Nat) then r else r - (q : Int)
+/-- Row `r` of `M z` for an integer matrix `M`. Multiplication by a fixed element of `Ring71` is
+such a matrix on coefficient vectors, so `A` and the seats' `A'_j` are matrices here. -/
+def matVec {rows cols : Nat} (a : Fin rows → Fin cols → Int) (z : Fin cols → Int) (r : Fin rows) : Int :=
+  qsumInt cols (fun c => a r c * z c)
 
-theorem centeredMod_modEqQ (q : Nat) (x : Int) :
-    ModEqQ (q : Int) x (centeredMod q x) := by
-  unfold centeredMod
-  have hdiv : x % (q : Int) + (q : Int) * (x / (q : Int)) = x :=
-    Int.emod_add_mul_ediv x (q : Int)
-  dsimp only
-  split
-  · refine ⟨x / (q : Int), ?_⟩
-    rw [Int.mul_comm (x / (q : Int)) (q : Int)]; omega
-  · refine ⟨x / (q : Int) + 1, ?_⟩
-    rw [Int.add_mul, Int.one_mul, Int.mul_comm (x / (q : Int)) (q : Int)]; omega
-
-theorem centeredMod_eq_self_of_small {q : Nat} (hq : 4 ≤ q) {e : Int}
-    (he : e.natAbs ≤ q / 4) :
-    centeredMod q e = e := by
-  unfold centeredMod
-  by_cases hnonneg : 0 ≤ e
-  · have he_lt : e < (q : Int) := by omega
-    have hmod : e % (q : Int) = e := Int.emod_eq_of_lt hnonneg he_lt
-    dsimp only
-    rw [hmod]
-    split <;> omega
-  · have hneg : e < 0 := by omega
-    have hlo : 0 ≤ e + (q : Int) := by omega
-    have hhi : e + (q : Int) < (q : Int) := by omega
-    have hmod : e % (q : Int) = e + (q : Int) := by
-      have h1 : (e + 1 * (q : Int)) % (q : Int) = e % (q : Int) :=
-        Int.add_mul_emod_self_right e 1 (q : Int)
-      rw [Int.one_mul] at h1
-      rw [← h1]
-      exact Int.emod_eq_of_lt hlo hhi
-    dsimp only
-    rw [hmod]
-    split <;> omega
-
-/-- 1-round partial extraction share broadcast by seat `seatIdx` (`z_S`, perturbation-masked `z_E`). -/
-structure PartialShare (k : Nat) where
-  zS : Fin k → Int
-  zE : Fin k → Int
-
-/-- Decidable `O(k)` non-interactive linear identifiable-abort check (`verify_partial_share` in Rust,
-**zero NIZKs**): checks `|z_S| ≤ B_zS`, `|z_E| ≤ B_zE`, and
-`|centeredMod q (⟨A_row, z_S⟩ + z_E_row - abortKey_row)| ≤ β_pert`. -/
-def partialVerifyBool {k : Nat} (q bZS bZE betaPert : Nat)
-    (aMat : Fin k → Fin k → Int) (abortKeyId : Fin k → Int)
-    (p : PartialShare k) : Bool :=
-  let okS := (findFin? k (fun r => decide (bZS < (p.zS r).natAbs))).isNone
-  let okE := (findFin? k (fun r => decide (bZE < (p.zE r).natAbs))).isNone
-  let okLin := (findFin? k (fun r =>
-    let lhs := qsumInt k (fun c => aMat r c * p.zS c) + p.zE r
-    let res := centeredMod q (lhs - abortKeyId r)
-    decide (betaPert < res.natAbs))).isNone
-  okS && okE && okLin
+theorem matVec_sub {rows cols : Nat} (a : Fin rows → Fin cols → Int) (z z' : Fin cols → Int)
+    (r : Fin rows) :
+    matVec a (fun c => z c - z' c) r = matVec a z r - matVec a z' r := by
+  unfold matVec
+  rw [← qsumInt_sub]
+  apply qsumInt_congr; intro c
+  exact Int.mul_sub _ _ _
 
 private theorem isNone_findFin?_iff {k : Nat} (pred : Fin k → Bool) :
     (findFin? k pred).isNone = true ↔ ∀ r : Fin k, pred r = false := by
@@ -431,91 +883,220 @@ private theorem isNone_findFin?_iff {k : Nat} (pred : Fin k → Bool) :
       rw [h idx] at ht
       nomatch ht
 
-/-- **Honest Partial Share Completeness (`honest_seat_passes_partialVerify`).**
-Every honest seat whose share projection `(sProj, eProj)` and local centered perturbation `pPert`
-satisfy the parameter bounds passes `partialVerifyBool` unconditionally! -/
-theorem honest_seat_passes_partialVerify {k : Nat}
-    (q bZS bZE betaPert : Nat) (hq : 4 ≤ q) (hPertLt : betaPert ≤ q / 4)
-    (aMat : Fin k → Fin k → Int)
-    (sProj eProj pPert : Fin k → Int)
-    (hsBound : ∀ r : Fin k, (sProj r).natAbs ≤ bZS)
-    (hpBound : ∀ r : Fin k, (pPert r).natAbs ≤ betaPert)
-    (heBound : ∀ r : Fin k, (eProj r + pPert r).natAbs ≤ bZE) :
-    let abortKeyId : Fin k → Int := fun r => qsumInt k (fun c => aMat r c * sProj c) + eProj r
-    let honestShare : PartialShare k := { zS := sProj, zE := fun r => eProj r + pPert r }
-    partialVerifyBool q bZS bZE betaPert aMat abortKeyId honestShare = true := by
-  intro abortKeyId honestShare
-  unfold partialVerifyBool
-  simp only [Bool.and_eq_true, isNone_findFin?_iff]
-  refine ⟨⟨?_, ?_⟩, ?_⟩
-  · intro r; exact decide_eq_false (Nat.not_lt.mpr (hsBound r))
-  · intro r; exact decide_eq_false (Nat.not_lt.mpr (heBound r))
-  · intro r
-    have hdiff : qsumInt k (fun c => aMat r c * sProj c) + (eProj r + pPert r) - abortKeyId r =
-        pPert r := by
-      dsimp [abortKeyId]; omega
-    rw [hdiff, centeredMod_eq_self_of_small hq (Nat.le_trans (hpBound r) hPertLt)]
-    exact decide_eq_false (Nat.not_lt.mpr (hpBound r))
+/-- The check of a release share `z` of seat `j` against its projected share key
+`keyId = T^{(j)} φ(id)` (`share_opens_key` in `verify_partial_share`):
+`‖keyId - A'_j z‖_∞ ≤ bound`, with the difference reduced mod `q` to its centered remainder. There
+is no bound on `z`, which is a share over `F_q`. -/
+def shareOpensKeyBool {kp k : Nat} (q bound : Nat) (aSeat : Fin kp → Fin k → Int)
+    (keyId : Fin kp → Int) (z : Fin k → Int) : Bool :=
+  (findFin? kp (fun r =>
+    decide (bound < (centeredMod q (keyId r - matVec aSeat z r)).natAbs))).isNone
 
-/-- Search active partial shares in canonical order for the first failing culprit (`IdentifiableAbort`). -/
-def findAbortCulprit? {k S : Nat}
-    (q bZS bZE betaPert : Nat)
-    (aMat : Fin k → Fin k → Int)
-    (abortKeys : Fin S → Fin k → Int)
-    (shares : Fin S → PartialShare k) : Option (Fin S) :=
-  findFin? S (fun u => !partialVerifyBool q bZS bZE betaPert aMat (abortKeys u) (shares u))
+theorem shareOpensKeyBool_iff {kp k : Nat} (q bound : Nat) (aSeat : Fin kp → Fin k → Int)
+    (keyId : Fin kp → Int) (z : Fin k → Int) :
+    shareOpensKeyBool q bound aSeat keyId z = true ↔
+      ∀ r : Fin kp, (centeredMod q (keyId r - matVec aSeat z r)).natAbs ≤ bound := by
+  unfold shareOpensKeyBool
+  rw [isNone_findFin?_iff]
+  constructor
+  · intro h r; exact Nat.not_lt.mp (of_decide_eq_false (h r))
+  · intro h r; exact decide_eq_false (Nat.not_lt.mpr (h r))
 
-/-- **Zero-Framing Identifiable-Abort Soundness (`identifiable_abort_blames_only_deviating_seat`).**
-Whenever `findAbortCulprit?` blames seat `culprit`, that seat's message genuinely failed
-`partialVerifyBool` — an honest seat satisfying `honest_seat_passes_partialVerify` can *never* be
-blamed as `culprit`! -/
-theorem identifiable_abort_blames_only_deviating_seat {k S : Nat}
-    (q bZS bZE betaPert : Nat)
-    (aMat : Fin k → Fin k → Int)
-    (abortKeys : Fin S → Fin k → Int)
-    (shares : Fin S → PartialShare k)
+/-- **An honest seat's release share is accepted.** The seat's projected key is its projected
+share under `A'_j` plus the errors `F_{i, j}` of the `N` dealers' share keys in the `w_φ` selected
+columns, each at most `eta` (the seat checked this at setup, `dkg_finalize`). The seat answers with
+its projected share `z`; the check sees a residual of at most `w_φ * N * eta`. -/
+theorem honest_seat_passes_shareOpensKey {kp k wPhi numSeats : Nat} (q eta : Nat)
+    (hGap : 2 * (wPhi * numSeats * eta) < q)
+    (aSeat : Fin kp → Fin k → Int) (z : Fin k → Int)
+    (fErr : Fin wPhi → Fin numSeats → Fin kp → Int)
+    (hErr : ∀ c i r, (fErr c i r).natAbs ≤ eta)
+    (keyId : Fin kp → Int)
+    (hKey : ∀ r, ModEqQ (q : Int) (keyId r)
+      (matVec aSeat z r + qsumInt wPhi (fun c => qsumInt numSeats (fun i => fErr c i r)))) :
+    shareOpensKeyBool q (releaseShareBound wPhi numSeats eta) aSeat keyId z = true := by
+  rw [shareOpensKeyBool_iff]
+  intro r
+  have hbound : (qsumInt wPhi (fun c => qsumInt numSeats (fun i => fErr c i r))).natAbs ≤
+      wPhi * numSeats * eta := by
+    refine Nat.le_trans (qsumInt_natAbs_le wPhi _) ?_
+    rw [Nat.mul_assoc]
+    apply qsum_le_mul; intro c
+    refine Nat.le_trans (qsumInt_natAbs_le numSeats _) ?_
+    apply qsum_le_mul; intro i
+    exact hErr c i r
+  have hres : ModEqQ (q : Int) (keyId r - matVec aSeat z r)
+      (qsumInt wPhi (fun c => qsumInt numSeats (fun i => fErr c i r))) := by
+    rcases hKey r with ⟨t, ht⟩
+    exact ⟨t, by omega⟩
+  rw [centeredMod_eq_of_modEqQ hres (by omega)]
+  exact hbound
+
+/-- The first seat, in order, whose release share does not open its key (`aggregate_condition_key`
+stops there with `IdentifiableAbort`). -/
+def findAbortCulprit? {kp k S : Nat} (q bound : Nat)
+    (aSeats : Fin S → Fin kp → Fin k → Int)
+    (keys : Fin S → Fin kp → Int)
+    (shares : Fin S → Fin k → Int) : Option (Fin S) :=
+  findFin? S (fun u => !shareOpensKeyBool q bound (aSeats u) (keys u) (shares u))
+
+/-- **A named seat's share fails the check.** -/
+theorem identifiable_abort_blames_only_deviating_seat {kp k S : Nat} (q bound : Nat)
+    (aSeats : Fin S → Fin kp → Fin k → Int)
+    (keys : Fin S → Fin kp → Int)
+    (shares : Fin S → Fin k → Int)
     {culprit : Fin S}
-    (hAbort : findAbortCulprit? q bZS bZE betaPert aMat abortKeys shares = some culprit) :
-    partialVerifyBool q bZS bZE betaPert aMat (abortKeys culprit) (shares culprit) = false := by
+    (hAbort : findAbortCulprit? q bound aSeats keys shares = some culprit) :
+    shareOpensKeyBool q bound (aSeats culprit) (keys culprit) (shares culprit) = false := by
   have hhit := findFin?_some hAbort
-  cases hv : partialVerifyBool q bZS bZE betaPert aMat (abortKeys culprit) (shares culprit)
+  cases hv : shareOpensKeyBool q bound (aSeats culprit) (keys culprit) (shares culprit)
   · rfl
   · rw [hv] at hhit; nomatch hhit
 
-/-- **Linear Public Commitment & Norm Extraction from Accepted Share (`accepted_partial_satisfies_linear_commitment_and_norm`).**
-Every accepted partial share (even from a computationally unbounded malicious seat!) satisfies the
-norm bounds `|z_S| ≤ B_zS`, `|z_E| ≤ B_zE` and the modular linear relation
-`⟨A_row, z_S⟩ ≡ abortKeyId_row + (δ_row - z_E_row) (mod q)` with `|δ_row| ≤ β_pert`! -/
-theorem accepted_partial_satisfies_linear_commitment_and_norm {k : Nat}
-    (q bZS bZE betaPert : Nat)
-    (aMat : Fin k → Fin k → Int) (abortKeyId : Fin k → Int)
-    (p : PartialShare k)
-    (hAcc : partialVerifyBool q bZS bZE betaPert aMat abortKeyId p = true) :
-    (∀ r : Fin k, (p.zS r).natAbs ≤ bZS) ∧
-    (∀ r : Fin k, (p.zE r).natAbs ≤ bZE) ∧
-    ∃ deltaP : Fin k → Int,
-      (∀ r : Fin k, (deltaP r).natAbs ≤ betaPert) ∧
-      (∀ r : Fin k,
-        ModEqQ (q : Int)
-          (qsumInt k (fun c => aMat r c * p.zS c))
-          (abortKeyId r + (deltaP r - p.zE r))) := by
-  unfold partialVerifyBool at hAcc
-  simp only [Bool.and_eq_true, isNone_findFin?_iff] at hAcc
-  rcases hAcc with ⟨⟨hS, hE⟩, hLin⟩
-  refine ⟨?_, ?_, ?_⟩
-  · intro r; exact Nat.not_lt.mp (of_decide_eq_false (hS r))
-  · intro r; exact Nat.not_lt.mp (of_decide_eq_false (hE r))
-  · let deltaP : Fin k → Int := fun r =>
-      centeredMod q (qsumInt k (fun c => aMat r c * p.zS c) + p.zE r - abortKeyId r)
-    refine ⟨deltaP, ?_, ?_⟩
-    · intro r; exact Nat.not_lt.mp (of_decide_eq_false (hLin r))
-    · intro r
-      have hm := centeredMod_modEqQ q (qsumInt k (fun c => aMat r c * p.zS c) + p.zE r - abortKeyId r)
-      rcases hm with ⟨t, ht⟩
-      refine ⟨t, ?_⟩
-      change (qsumInt k (fun c => aMat r c * p.zS c) + p.zE r - abortKeyId r) - deltaP r =
-        t * (q : Int) at ht
+/-- **A seat whose share opens its key is never named**, whatever the other seats sent. With
+`honest_seat_passes_shareOpensKey`: no honest seat is named. -/
+theorem honest_seat_is_never_blamed {kp k S : Nat} (q bound : Nat)
+    (aSeats : Fin S → Fin kp → Fin k → Int)
+    (keys : Fin S → Fin kp → Int)
+    (shares : Fin S → Fin k → Int)
+    (honest : Fin S)
+    (hHonest : shareOpensKeyBool q bound (aSeats honest) (keys honest) (shares honest) = true) :
+    findAbortCulprit? q bound aSeats keys shares ≠ some honest := by
+  intro hAbort
+  have h := identifiable_abort_blames_only_deviating_seat q bound aSeats keys shares hAbort
+  rw [hHonest] at h
+  nomatch h
+
+/-- **An accepted share is the sharing's own** (`SecGatedParams::share_key_rank`). The projected
+key opens to the sharing's share `z₀` with an error of at most `b₀`
+(`b₀ = w_φ N key_error_bound` for dealers whose proofs verified). An accepted share `z` opens it
+within `b₁ = w_φ N eta`. Then `A'_j (z - z₀)` is within `b₀ + b₁` of `0` mod `q`. `hSis` says that
+`A'_j` sends nothing but `0` that close to `0`: Module-SIS for the parity checks of the tall
+`A'_j`, at rank `k' - k`. Hence `z = z₀` mod `q`. `shipped_share_key_gap_lt_half_p61` is `hGap`
+at the shipped parameters. -/
+theorem accepted_share_unique_under_sis {kp k : Nat} (q b0 b1 : Nat)
+    (hGap : 2 * (b0 + b1) < q)
+    (aSeat : Fin kp → Fin k → Int) (keyId : Fin kp → Int)
+    (z0 : Fin k → Int) (f0 : Fin kp → Int)
+    (hF0 : ∀ r, (f0 r).natAbs ≤ b0)
+    (hKey : ∀ r, ModEqQ (q : Int) (keyId r) (matVec aSeat z0 r + f0 r))
+    (hSis : ∀ d : Fin k → Int,
+      (∀ r, (centeredMod q (matVec aSeat d r)).natAbs ≤ b0 + b1) → ∀ c, ModEqQ (q : Int) (d c) 0)
+    (z : Fin k → Int)
+    (hAcc : shareOpensKeyBool q b1 aSeat keyId z = true) :
+    ∀ c, ModEqQ (q : Int) (z c) (z0 c) := by
+  rw [shareOpensKeyBool_iff] at hAcc
+  have hshort : ∀ r, (centeredMod q (matVec aSeat (fun c => z c - z0 c) r)).natAbs ≤ b0 + b1 := by
+    intro r
+    let delta := centeredMod q (keyId r - matVec aSeat z r)
+    have hdelta : (delta).natAbs ≤ b1 := hAcc r
+    have hres : ModEqQ (q : Int) (matVec aSeat (fun c => z c - z0 c) r) (f0 r - delta) := by
+      rw [matVec_sub]
+      rcases centeredMod_modEqQ q (keyId r - matVec aSeat z r) with ⟨t1, ht1⟩
+      rcases hKey r with ⟨t2, ht2⟩
+      refine ⟨t2 - t1, ?_⟩
+      rw [Int.sub_mul]
+      change keyId r - matVec aSeat z r - delta = t1 * (q : Int) at ht1
       omega
+    have hf := hF0 r
+    have hsmall : (f0 r - delta).natAbs ≤ b0 + b1 := by omega
+    rw [centeredMod_eq_of_modEqQ hres (by omega)]
+    exact hsmall
+  intro c
+  rcases hSis _ hshort c with ⟨t, ht⟩
+  exact ⟨t, by omega⟩
+
+/-- One repetition of a dealer's answer in `AmortizedSharingProof`: a column of each `Q_ρ` (one
+per column of the sharing matrix, `ρ = 0` for the secret), of `Z_E`, and of each seat's `Z_{F, j}`. -/
+structure SharingResponse (gTail k kp numSeats : Nat) where
+  q : Fin (gTail + 1) → Fin k → Int
+  zE : Fin k → Int
+  zF : Fin numSeats → Fin kp → Int
+
+/-- Seat `j`'s evaluation of the columns `p` of a sharing polynomial: `∑_ρ G[j, ρ] p_ρ`. -/
+def sharingEval {gTail k numSeats : Nat} (gMat : Fin numSeats → Fin (gTail + 1) → Int)
+    (p : Fin (gTail + 1) → Fin k → Int) (j : Fin numSeats) (x : Fin k) : Int :=
+  qsumInt (gTail + 1) (fun rho => gMat j rho * p rho x)
+
+/-- `verify_amortized_sharing` on one repetition, for the first message `(w, wSeat)` that the
+proof's digest commits to and the challenge column `chal` hashed from it: the short answers are in
+their boxes, `W = A Q_0 + Z_E - B c`, and `W_j = A'_j (∑_ρ G[j, ρ] Q_ρ) + Z_{F, j} - T_j c` for
+every seat `j`, mod `q`. `bCols c` and `tCols j c` are column `c` of `B_i` and of `T_{i, j}`. -/
+def SharingAccepts {gTail k kp numSeats cols : Nat} (q : Int) (acceptS acceptF : Nat)
+    (aMat : Fin k → Fin k → Int) (aSeat : Fin numSeats → Fin kp → Fin k → Int)
+    (gMat : Fin numSeats → Fin (gTail + 1) → Int)
+    (bCols : Fin cols → Fin k → Int) (tCols : Fin numSeats → Fin cols → Fin kp → Int)
+    (w : Fin k → Int) (wSeat : Fin numSeats → Fin kp → Int)
+    (chal : Fin cols → Int) (resp : SharingResponse gTail k kp numSeats) : Prop :=
+  (∀ r, (resp.q 0 r).natAbs ≤ acceptS) ∧
+  (∀ r, (resp.zE r).natAbs ≤ acceptS) ∧
+  (∀ j r, (resp.zF j r).natAbs ≤ acceptF) ∧
+  (∀ r, ModEqQ q (w r)
+    (matVec aMat (resp.q 0) r + resp.zE r - qsumInt cols (fun c => bCols c r * chal c))) ∧
+  (∀ j r, ModEqQ q (wSeat j r)
+    (matVec (aSeat j) (sharingEval gMat resp.q j) r + resp.zF j r -
+      qsumInt cols (fun c => tCols j c r * chal c)))
+
+/-- **Special soundness of the dealer's proof, one column at a time.** Two accepted answers to
+one first message, for challenges that agree in a repetition except at column `c`, where one has
+`1` and the other `0`, differ by an exact opening of column `c`: a secret `p 0` and an error `e`
+with `B[c] = A (p 0) + e`, and sharing coefficients `p` with `p 0` the secret and errors `f_j`
+with `T_j[c] = A'_j (∑_ρ G[j, ρ] p_ρ) + f_j` for every seat, where
+`‖p 0‖_∞, ‖e‖_∞ ≤ 2 * accept_s = secret_bound` and `‖f_j‖_∞ ≤ 2 * accept_f = key_error_bound`.
+The share keys of an accepting dealer hold a sharing of the short secret behind its key. -/
+theorem amortized_sharing_coordinate_extraction {gTail k kp numSeats cols : Nat} (q : Int)
+    (acceptS acceptF : Nat)
+    (aMat : Fin k → Fin k → Int) (aSeat : Fin numSeats → Fin kp → Fin k → Int)
+    (gMat : Fin numSeats → Fin (gTail + 1) → Int)
+    (bCols : Fin cols → Fin k → Int) (tCols : Fin numSeats → Fin cols → Fin kp → Int)
+    (w : Fin k → Int) (wSeat : Fin numSeats → Fin kp → Int)
+    (chal chal' : Fin cols → Int) (resp resp' : SharingResponse gTail k kp numSeats)
+    (hAcc : SharingAccepts q acceptS acceptF aMat aSeat gMat bCols tCols w wSeat chal resp)
+    (hAcc' : SharingAccepts q acceptS acceptF aMat aSeat gMat bCols tCols w wSeat chal' resp')
+    (c : Fin cols) (hDiff : chal c = chal' c + 1)
+    (hSame : ∀ c', c' ≠ c → chal c' = chal' c') :
+    ∃ (p : Fin (gTail + 1) → Fin k → Int) (e : Fin k → Int) (f : Fin numSeats → Fin kp → Int),
+      (∀ r, (p 0 r).natAbs ≤ 2 * acceptS) ∧
+      (∀ r, (e r).natAbs ≤ 2 * acceptS) ∧
+      (∀ j r, (f j r).natAbs ≤ 2 * acceptF) ∧
+      (∀ r, ModEqQ q (bCols c r) (matVec aMat (p 0) r + e r)) ∧
+      (∀ j r, ModEqQ q (tCols j c r) (matVec (aSeat j) (sharingEval gMat p j) r + f j r)) := by
+  rcases hAcc with ⟨hQ, hE, hF, hW, hWs⟩
+  rcases hAcc' with ⟨hQ', hE', hF', hW', hWs'⟩
+  have hsub : ∀ a b : Int, ∀ n : Nat, a.natAbs ≤ n → b.natAbs ≤ n → (a - b).natAbs ≤ 2 * n := by
+    intro a b n ha hb; omega
+  refine ⟨fun rho x => resp.q rho x - resp'.q rho x, fun r => resp.zE r - resp'.zE r,
+    fun j r => resp.zF j r - resp'.zF j r, ?_, ?_, ?_, ?_, ?_⟩
+  · intro r; exact hsub _ _ _ (hQ r) (hQ' r)
+  · intro r; exact hsub _ _ _ (hE r) (hE' r)
+  · intro j r; exact hsub _ _ _ (hF j r) (hF' j r)
+  · intro r
+    have hpoint := qsumInt_point_diff (fun c' => bCols c' r) chal chal' c hDiff hSame
+    have hlin := matVec_sub aMat (resp.q 0) (resp'.q 0) r
+    rcases hW r with ⟨t1, ht1⟩
+    rcases hW' r with ⟨t2, ht2⟩
+    refine ⟨t1 - t2, ?_⟩
+    rw [Int.sub_mul]
+    simp only [] at hlin hpoint ⊢
+    omega
+  · intro j r
+    have hpoint := qsumInt_point_diff (fun c' => tCols j c' r) chal chal' c hDiff hSame
+    have heval : sharingEval gMat (fun rho x => resp.q rho x - resp'.q rho x) j =
+        (fun x => sharingEval gMat resp.q j x - sharingEval gMat resp'.q j x) := by
+      funext x
+      unfold sharingEval
+      rw [← qsumInt_sub]
+      apply qsumInt_congr; intro rho
+      exact Int.mul_sub _ _ _
+    have hlin := matVec_sub (aSeat j) (sharingEval gMat resp.q j) (sharingEval gMat resp'.q j) r
+    rcases hWs j r with ⟨t1, ht1⟩
+    rcases hWs' j r with ⟨t2, ht2⟩
+    refine ⟨t1 - t2, ?_⟩
+    rw [Int.sub_mul, heval]
+    simp only [] at hlin hpoint ⊢
+    omega
+
+/-! ## 4. Decryption: every key that opens the master key decrypts every payload -/
 
 /-- Power-basis element `c_0 + c_1 X + ... + c_{69} X^{69}` of `Ring71 = Z[X] / Φ_71(X)`. -/
 abbrev Ring71Elem : Type := Fin deg71 → Int
@@ -588,7 +1169,7 @@ theorem ring71Adj0_natAbs_le (a : Ring71Elem) (bA : Nat)
       have h2' := hA ⟨70 - u.val, hi2⟩
       omega
 
-/-- **Mechanized `Ring71` Power-Basis Expansion Bound (`ring71Mul_coeff_natAbs_le`).**
+/-- **`Ring71` power-basis expansion bound.**
 Every coefficient `(a * b)_c` modulo `Φ_71(X)` satisfies `|(a * b)_c| ≤ 140 * ‖a‖_∞ * ‖b‖_∞`
 (`ring71InfExpansion = 2 * deg71 = 140`), and `|(a * b)_0| ≤ 140 * ‖a‖_∞ * ‖b‖_∞`. -/
 theorem ring71Mul_coeff_natAbs_le (a b : Ring71Elem) (bA bB : Nat)
@@ -646,27 +1227,29 @@ theorem ring71UnflatCol_flatIdx {k : Nat} (row : Fin k) (c : Fin deg71) :
   apply Fin.ext; dsimp [ring71UnflatCol, ring71FlatIdx]
   rw [Nat.mul_comm row.val deg71, Nat.mul_add_mod, Nat.mod_eq_of_lt c.isLt]
 
-/-- Offline Dual-Regev `Ring71` ciphertext `(u, v)` encrypted to `b_id = B * φ(id)` under scaling `Δ`
+/-- Offline Dual-Regev `Ring71` ciphertext `(u, v)` encrypted to `b_id = B * φ(id)`
 (`u ∈ Ring71^k` represented in the `adj₀` dual basis and `v ∈ Int` carrying bit coefficient `0`). -/
 structure OfflineGatedCt (k : Nat) where
   u : Fin k → Ring71Elem
   v : Int
 
-/-- Offline `Ring71` encryption of a message bit `msg : Bool` under public `(aMat, bId, delta)` and
-short `Ring71` coins `(r, eU : Fin k → Ring71Elem)` and scalar carrier noise `eV : Int`. -/
+/-- Offline `Ring71` encryption of a message bit `msg : Bool` under public `(aMat, bId)` and
+short `Ring71` coins `(r, eU : Fin k → Ring71Elem)` and scalar carrier noise `eV : Int`
+(`encrypt_offline_with_rng`: `U = A^T R + E_u`, `v = b_id^T R + e_v + ⌊q / 2⌋ * msg`). -/
 def encryptBit {k : Nat} (q : Nat)
     (aMat : Fin (k * deg71) → Fin (k * deg71) → Int)
-    (bId : Fin (k * deg71) → Int) (delta : Int)
+    (bId : Fin (k * deg71) → Int)
     (r eU : Fin k → Ring71Elem) (eV : Int) (msg : Bool) : OfflineGatedCt k :=
   { u := fun col j =>
       qsumInt k (fun row =>
         qsumInt deg71 (fun i => aMat (ring71FlatIdx row i) (ring71FlatIdx col j) * ring71Adj0 (r row) i)) +
       ring71Adj0 (eU col) j
-    v := qsumInt k (fun row => ring71Dot0 (r row) (fun i => delta * bId (ring71FlatIdx row i))) + eV +
+    v := qsumInt k (fun row => ring71Dot0 (r row) (fun i => bId (ring71FlatIdx row i))) + eV +
          (if msg then ((q / 2 : Nat) : Int) else 0) }
 
-/-- Local `O(1)` threshold decryption of an `OfflineGatedCt` over `Ring71^k` using the single
-aggregated slot key `skId : Fin (k * deg71) → Int` (`k` elements of `Ring71`). -/
+/-- Local decryption of an `OfflineGatedCt` over `Ring71^k` with a condition key
+`skId : Fin (k * deg71) → Int` (`decrypt_with_condition_key`: `v - sk^T U`, decoded at
+`⌊q / 4⌋`). -/
 def decryptBit {k : Nat} (q : Nat) (skId : Fin (k * deg71) → Int) (ct : OfflineGatedCt k) : Bool :=
   let noisy := ct.v - qsumInt k (fun col => qsumInt deg71 (fun j => skId (ring71FlatIdx col j) * ct.u col j))
   decide (q / 4 < (centeredMod q noisy).natAbs)
@@ -758,107 +1341,78 @@ private theorem decodeBit_of_small_noise {q : Nat} (hq : 8 ≤ q)
     · have hgt : q / 4 < (target - (q : Int)).natAbs := by dsimp [target]; omega
       exact decide_eq_true hgt
 
-/-- **`O(1)` Multi-Payload `Ring71` Slot-Key Homomorphism & Unconditional Accepted-Share Decryption
-Theorem (`o1_slot_key_unlocks_all_M_payloads`).**
-Over `Ring71^k` (`k * deg71` flattened module coordinates with proven `ring71InfExpansion = 140`),
-once `S` active seats output partial shares passing `partialVerifyBool` (zero NIZKs!) and any
-combiner aggregates **one** compact slot key `sk_id = ∑_{u < S} λ_u z_S^{(u)}` (`O(1)` size and
-`O(1)` quorum work independent of `M`), `decryptBit q sk_id` **unconditionally recovers every one
-of `M` independent offline `Ring71` ciphertexts** `m : Fin M` whenever the exact Rust noise budget
-`k * ring71InfExpansion * eta * (lamL1 * (betaPert + bZE) + lamL1 * bZS) + eta < q / 4` holds! -/
-theorem o1_slot_key_unlocks_all_M_payloads {k S M : Nat}
-    (q bZS bZE betaPert eta lamL1 : Nat) (hq : 8 ≤ q)
+/-- `condition_key_opens`: `sk` opens the master key at `b_id = B * φ(id)`, that is
+`‖sk‖_∞ ≤ key_s_bound` and `‖b_id - A sk‖_∞ ≤ key_e_bound`. -/
+def conditionKeyOpensBool {n : Nat} (q keySBound keyEBound : Nat)
+    (aMat : Fin n → Fin n → Int) (bId : Fin n → Int) (sk : Fin n → Int) : Bool :=
+  (findFin? n (fun c => decide (keySBound < (sk c).natAbs))).isNone &&
+  (findFin? n (fun r =>
+    decide (keyEBound < (centeredMod q (bId r - matVec aMat sk r)).natAbs))).isNone
+
+theorem conditionKeyOpensBool_iff {n : Nat} (q keySBound keyEBound : Nat)
+    (aMat : Fin n → Fin n → Int) (bId : Fin n → Int) (sk : Fin n → Int) :
+    conditionKeyOpensBool q keySBound keyEBound aMat bId sk = true ↔
+      (∀ c : Fin n, (sk c).natAbs ≤ keySBound) ∧
+      (∀ r : Fin n, (centeredMod q (bId r - matVec aMat sk r)).natAbs ≤ keyEBound) := by
+  unfold conditionKeyOpensBool
+  rw [Bool.and_eq_true, isNone_findFin?_iff, isNone_findFin?_iff]
+  constructor
+  · rintro ⟨h1, h2⟩
+    exact ⟨fun c => Nat.not_lt.mp (of_decide_eq_false (h1 c)),
+      fun r => Nat.not_lt.mp (of_decide_eq_false (h2 r))⟩
+  · rintro ⟨h1, h2⟩
+    exact ⟨fun c => decide_eq_false (Nat.not_lt.mpr (h1 c)),
+      fun r => decide_eq_false (Nat.not_lt.mpr (h2 r))⟩
+
+/-- **One key, every payload** (`o1_slot_key_unlocks_all_M_payloads`). Any `skId` that
+`condition_key_opens` accepts for `b_id` decrypts every one of `M` ciphertexts sealed to `b_id`
+with coins bounded by `eta`, when
+`k * 140 * eta * (key_s_bound + key_e_bound) + eta < q / 4` (`worst_case_accepted_noise`,
+`shipped_profiles_noise_lt_quarter_p61`). The key is one vector of `k` ring elements whatever `M`
+is, and nothing is assumed about where it came from. -/
+theorem o1_slot_key_unlocks_all_M_payloads {k M : Nat}
+    (q keySBound keyEBound eta : Nat) (hq : 8 ≤ q)
     (aMat : Fin (k * deg71) → Fin (k * deg71) → Int)
-    (bId : Fin (k * deg71) → Int) (delta : Int)
-    (abortKeys : Fin S → Fin (k * deg71) → Int)
-    (lam : Fin S → Int)
-    (hLamL1 : qsum S (fun u => (lam u).natAbs) ≤ lamL1)
-    (hAbortRecon : ∀ row : Fin (k * deg71),
-      qsumInt S (fun u => lam u * abortKeys u row) = delta * bId row)
-    (partials : Fin S → PartialShare (k * deg71))
-    (hAllVerified : ∀ u : Fin S,
-      partialVerifyBool q bZS bZE betaPert aMat (abortKeys u) (partials u) = true)
+    (bId : Fin (k * deg71) → Int)
+    (skId : Fin (k * deg71) → Int)
+    (hOpens : conditionKeyOpensBool q keySBound keyEBound aMat bId skId = true)
     (hNoiseBudget :
-      k * ring71InfExpansion * eta * (lamL1 * (betaPert + bZE) + lamL1 * bZS) + eta < q / 4)
-    -- Arbitrary batch of `M` offline `Ring71^k` ciphertexts sealed independently to `bId`:
+      k * ring71InfExpansion * eta * (keySBound + keyEBound) + eta < q / 4)
     (rBatch eUBatch : Fin M → Fin k → Ring71Elem)
     (eVBatch : Fin M → Int)
     (msgs : Fin M → Bool)
     (hR : ∀ (m : Fin M) (row : Fin k) (c : Fin deg71), (rBatch m row c).natAbs ≤ eta)
     (hEU : ∀ (m : Fin M) (col : Fin k) (c : Fin deg71), (eUBatch m col c).natAbs ≤ eta)
     (hEV : ∀ m : Fin M, (eVBatch m).natAbs ≤ eta) :
-    let skId : Fin (k * deg71) → Int := fun col => qsumInt S (fun u => lam u * (partials u).zS col)
     ∀ m : Fin M,
       decryptBit q skId
-        (encryptBit q aMat bId delta (rBatch m) (eUBatch m) (eVBatch m) (msgs m)) = msgs m := by
-  classical
-  intro skId m
+        (encryptBit q aMat bId (rBatch m) (eUBatch m) (eVBatch m) (msgs m)) = msgs m := by
+  intro m
+  rw [conditionKeyOpensBool_iff] at hOpens
+  rcases hOpens with ⟨hSkNorm, hENorm⟩
   let idx (row : Fin k) (c : Fin deg71) : Fin (k * deg71) := ring71FlatIdx row c
-  -- Extract witness `deltaP u` from each accepted share `u : Fin S`.
-  have hextract := fun u =>
-    accepted_partial_satisfies_linear_commitment_and_norm q bZS bZE betaPert
-      aMat (abortKeys u) (partials u) (hAllVerified u)
-  let deltaP : Fin S → Fin (k * deg71) → Int := fun u => Classical.choose (hextract u).2.2
-  have hdelta_spec : ∀ u : Fin S,
-      (∀ r : Fin (k * deg71), (deltaP u r).natAbs ≤ betaPert) ∧
-      (∀ r : Fin (k * deg71),
-        ModEqQ (q : Int)
-          (qsumInt (k * deg71) (fun c => aMat r c * (partials u).zS c))
-          (abortKeys u r + (deltaP u r - (partials u).zE r))) :=
-    fun u => Classical.choose_spec (hextract u).2.2
   let eSk : Fin (k * deg71) → Int := fun row =>
-    qsumInt S (fun u => lam u * (deltaP u row - (partials u).zE row))
+    -(centeredMod q (bId row - matVec aMat skId row))
   have hSplitSum : ∀ (F : Fin (k * deg71) → Int),
       qsumInt k (fun row => qsumInt deg71 (fun c => F (idx row c))) = qsumInt (k * deg71) F :=
     qsumInt_prod_deg71_split k
-  -- 1. Prove `A * skId ≡ Δ * bId + eSk (mod q)` entry-by-entry.
+  -- 1. `A * skId ≡ bId + eSk (mod q)` with `|eSk| ≤ keyEBound`.
   have hAsk : ∀ r : Fin (k * deg71),
       ModEqQ (q : Int)
         (qsumInt (k * deg71) (fun c => aMat r c * skId c))
-        (delta * bId r + eSk r) := by
+        (bId r + eSk r) := by
     intro r
-    have hswap : qsumInt (k * deg71) (fun c => aMat r c * skId c) =
-        qsumInt S (fun u => lam u * qsumInt (k * deg71) (fun c => aMat r c * (partials u).zS c)) := by
-      dsimp [skId]
-      have h1 : (fun c : Fin (k * deg71) => aMat r c * qsumInt S (fun u => lam u * (partials u).zS c)) =
-          (fun c : Fin (k * deg71) => qsumInt S (fun u => lam u * (aMat r c * (partials u).zS c))) := by
-        funext c
-        rw [← qsumInt_mul_left]
-        apply qsumInt_congr; intro u
-        rw [← Int.mul_assoc, Int.mul_comm (aMat r c) (lam u), Int.mul_assoc]
-      rw [h1, qsumInt_comm (k * deg71) S]
-      apply qsumInt_congr; intro u
-      exact qsumInt_mul_left (lam u) (k * deg71) _
-    rw [hswap, ← hAbortRecon r]
-    dsimp [eSk]
-    rw [← qsumInt_add]
-    apply modEqQ_qsumInt; intro u
-    have hm := modEqQ_mul_left (lam u) ((hdelta_spec u).2 r)
-    rwa [Int.mul_add] at hm
-  -- 2. Bound `|skId c|` and `|eSk r|`.
-  have hSkNorm : ∀ c : Fin (k * deg71), (skId c).natAbs ≤ lamL1 * bZS := by
-    intro c
-    refine Nat.le_trans (qsumInt_natAbs_le S _) ?_
-    refine Nat.le_trans (qsum_le_qsum (g := fun u => (lam u).natAbs * bZS) ?_) ?_
-    · intro u; rw [Int.natAbs_mul]; exact Nat.mul_le_mul_left _ ((hextract u).1 c)
-    · rw [qsum_mul_right]; exact Nat.mul_le_mul_right bZS hLamL1
-  have hESkNorm : ∀ r : Fin (k * deg71), (eSk r).natAbs ≤ lamL1 * (betaPert + bZE) := by
+    rcases centeredMod_modEqQ q (bId r - matVec aMat skId r) with ⟨t, ht⟩
+    refine ⟨-t, ?_⟩
+    rw [Int.neg_mul]
+    simp only [eSk, matVec] at ht ⊢
+    omega
+  have hESkNorm : ∀ r : Fin (k * deg71), (eSk r).natAbs ≤ keyEBound := by
     intro r
-    refine Nat.le_trans (qsumInt_natAbs_le S _) ?_
-    refine Nat.le_trans (qsum_le_qsum (g := fun u => (lam u).natAbs * (betaPert + bZE)) ?_) ?_
-    · intro u
-      rw [Int.natAbs_mul]
-      apply Nat.mul_le_mul_left
-      have hsub : (deltaP u r - (partials u).zE r).natAbs ≤
-          (deltaP u r).natAbs + ((partials u).zE r).natAbs := by
-        have h := Int.natAbs_add_le (deltaP u r) (-(partials u).zE r)
-        rw [Int.natAbs_neg] at h; exact h
-      have h1 := (hdelta_spec u).1 r
-      have h2 := (hextract u).2.1 r
-      omega
-    · rw [qsum_mul_right]; exact Nat.mul_le_mul_right _ hLamL1
+    simp only [eSk, Int.natAbs_neg]
+    exact hENorm r
   -- 3. Expand `Ring71^k` decryption inner product modulo `q`.
-  let ct := encryptBit q aMat bId delta (rBatch m) (eUBatch m) (eVBatch m) (msgs m)
+  let ct := encryptBit q aMat bId (rBatch m) (eUBatch m) (eVBatch m) (msgs m)
   let rFlat : Fin (k * deg71) → Int := fun z =>
     ring71Adj0 (rBatch m (ring71UnflatRow z)) (ring71UnflatCol z)
   have hrFlatIdx : ∀ (row : Fin k) (i : Fin deg71),
@@ -914,12 +1468,12 @@ theorem o1_slot_key_unlocks_all_M_payloads {k S M : Nat}
     rw [hUFlat, bilinear_transpose_swap (k * deg71) aMat skId rFlat]
     have hprod : ModEqQ (q : Int)
         (qsumInt (k * deg71) (fun r => qsumInt (k * deg71) (fun c => aMat r c * skId c) * rFlat r))
-        (qsumInt k (fun row => ring71Dot0 (rBatch m row) (fun i => delta * bId (idx row i))) +
+        (qsumInt k (fun row => ring71Dot0 (rBatch m row) (fun i => bId (idx row i))) +
          qsumInt k (fun row => ring71Dot0 (rBatch m row) (fun i => eSk (idx row i)))) := by
-      have hRhs : qsumInt k (fun row => ring71Dot0 (rBatch m row) (fun i => delta * bId (idx row i))) +
+      have hRhs : qsumInt k (fun row => ring71Dot0 (rBatch m row) (fun i => bId (idx row i))) +
           qsumInt k (fun row => ring71Dot0 (rBatch m row) (fun i => eSk (idx row i))) =
-          qsumInt (k * deg71) (fun r => (delta * bId r + eSk r) * rFlat r) := by
-        rw [← hSplitSum (fun r => (delta * bId r + eSk r) * rFlat r), ← qsumInt_add]
+          qsumInt (k * deg71) (fun r => (bId r + eSk r) * rFlat r) := by
+        rw [← hSplitSum (fun r => (bId r + eSk r) * rFlat r), ← qsumInt_add]
         apply qsumInt_congr; intro row
         unfold ring71Dot0
         rw [← qsumInt_add]
@@ -952,35 +1506,115 @@ theorem o1_slot_key_unlocks_all_M_payloads {k S M : Nat}
       rw [Int.natAbs_neg] at ha hb
       omega
     have hb1 : (qsumInt k (fun row => ring71Dot0 (rBatch m row) (fun i => eSk (idx row i)))).natAbs ≤
-        k * (ring71InfExpansion * eta * (lamL1 * (betaPert + bZE))) := by
+        k * (ring71InfExpansion * eta * (keyEBound)) := by
       refine Nat.le_trans (qsumInt_natAbs_le k _) ?_
       apply qsum_le_mul; intro row
       exact ring71Dot0_natAbs_le (rBatch m row) (fun i => eSk (idx row i))
-        eta (lamL1 * (betaPert + bZE)) (hR m row) (fun i => hESkNorm (idx row i))
+        eta (keyEBound) (hR m row) (fun i => hESkNorm (idx row i))
     have hb2 : (qsumInt k (fun col => ring71Dot0 (eUBatch m col) (fun j => skId (idx col j)))).natAbs ≤
-        k * (ring71InfExpansion * eta * (lamL1 * bZS)) := by
+        k * (ring71InfExpansion * eta * (keySBound)) := by
       refine Nat.le_trans (qsumInt_natAbs_le k _) ?_
       apply qsum_le_mul; intro col
       exact ring71Dot0_natAbs_le (eUBatch m col) (fun j => skId (idx col j))
-        eta (lamL1 * bZS) (hEU m col) (fun j => hSkNorm (idx col j))
+        eta (keySBound) (hEU m col) (fun j => hSkNorm (idx col j))
     have hev := hEV m
-    have halg : k * (ring71InfExpansion * eta * (lamL1 * (betaPert + bZE))) +
-        k * (ring71InfExpansion * eta * (lamL1 * bZS)) =
-        k * ring71InfExpansion * eta * (lamL1 * (betaPert + bZE) + lamL1 * bZS) := by
+    have halg : k * (ring71InfExpansion * eta * keyEBound) +
+        k * (ring71InfExpansion * eta * keySBound) =
+        k * ring71InfExpansion * eta * (keySBound + keyEBound) := by
+      rw [Nat.add_comm keySBound keyEBound]
       simp only [← Nat.mul_add, Nat.mul_assoc]
     omega
   unfold decryptBit
   exact decodeBit_of_small_noise hq (msgs m) _ err hNoisyMod hErrLt
 
-/-! ## 4. Cover-Free Wrong-Condition Column Isolation & Multi-Hop `pRHL` IND-CPA Reduction -/
+/-- **What a quorum releases decrypts every payload** (`aggregate_condition_key`, then
+`decrypt_with_condition_key`). Coordinate by coordinate: the accepted release shares `z u` are, mod
+`q`, the seats' shares of the projected master secret `sPhi = S * φ(id)`
+(`accepted_share_unique_under_sis` and `shamir_dkg_homomorphism_mod`), the weights are certified
+with `Δ⁻¹ = dInv`, and the master key is `b_id = A * sPhi + ePhi` with `‖sPhi‖_∞ ≤ key_s_bound` and
+`‖ePhi‖_∞ ≤ key_e_bound` (`amortized_sharing_coordinate_extraction` for each of the `N` dealers
+and `w_φ` columns). Then the centered `Δ⁻¹ ∑_u λ_u z_u` is `sPhi` itself, it opens the master key,
+and it decrypts every ciphertext sealed to `id`. -/
+theorem quorum_release_decrypts_every_payload {k M N mTail S : Nat}
+    (q keySBound keyEBound eta : Nat) (hq : 8 ≤ q)
+    (hKeyGap : 2 * keySBound < q ∧ 2 * keyEBound < q)
+    (hNoiseBudget :
+      k * ring71InfExpansion * eta * (keySBound + keyEBound) + eta < q / 4)
+    (g : Fin N → Int) (gHat : Fin N → Fin mTail → Int) (delta dInv : Int)
+    (hInv : ModEqQ (q : Int) (dInv * delta) 1)
+    (act : Fin S → Fin N) (lam : Fin S → Int)
+    (hCert : IsCertifiedReconMod (q : Int) g gHat delta act lam)
+    (aMat : Fin (k * deg71) → Fin (k * deg71) → Int)
+    (bId sPhi ePhi : Fin (k * deg71) → Int)
+    (tailPhi : Fin (k * deg71) → Fin mTail → Int)
+    (hS : ∀ x, (sPhi x).natAbs ≤ keySBound)
+    (hE : ∀ x, (ePhi x).natAbs ≤ keyEBound)
+    (hMaster : ∀ r, ModEqQ (q : Int) (bId r) (matVec aMat sPhi r + ePhi r))
+    (z : Fin S → Fin (k * deg71) → Int)
+    (hShare : ∀ u x, ModEqQ (q : Int) (z u x) (secShare g gHat (sPhi x) (tailPhi x) (act u)))
+    (rBatch eUBatch : Fin M → Fin k → Ring71Elem)
+    (eVBatch : Fin M → Int)
+    (msgs : Fin M → Bool)
+    (hR : ∀ (m : Fin M) (row : Fin k) (c : Fin deg71), (rBatch m row c).natAbs ≤ eta)
+    (hEU : ∀ (m : Fin M) (col : Fin k) (c : Fin deg71), (eUBatch m col c).natAbs ≤ eta)
+    (hEV : ∀ m : Fin M, (eVBatch m).natAbs ≤ eta) :
+    let skId : Fin (k * deg71) → Int := fun x =>
+      centeredMod q (dInv * qsumInt S (fun u => lam u * z u x))
+    skId = sPhi ∧
+    conditionKeyOpensBool q keySBound keyEBound aMat bId skId = true ∧
+    ∀ m : Fin M,
+      decryptBit q skId
+        (encryptBit q aMat bId (rBatch m) (eUBatch m) (eVBatch m) (msgs m)) = msgs m := by
+  intro skId
+  have hsk : skId = sPhi := by
+    funext x
+    have hx := shamir_reconstruction_scaled g gHat delta dInv hInv act lam hCert
+      (sPhi x) (tailPhi x) (fun u => z u x) (fun u => hShare u x)
+    have hsx := hS x
+    exact centeredMod_eq_of_modEqQ hx (by omega)
+  have hopens : conditionKeyOpensBool q keySBound keyEBound aMat bId skId = true := by
+    rw [hsk, conditionKeyOpensBool_iff]
+    refine ⟨hS, fun r => ?_⟩
+    have hres : ModEqQ (q : Int) (bId r - matVec aMat sPhi r) (ePhi r) := by
+      rcases hMaster r with ⟨t, ht⟩
+      exact ⟨t, by omega⟩
+    have her := hE r
+    rw [centeredMod_eq_of_modEqQ hres (by omega)]
+    exact her
+  exact ⟨hsk, hopens,
+    o1_slot_key_unlocks_all_M_payloads q keySBound keyEBound eta hq aMat bId skId hopens
+      hNoiseBudget rBatch eUBatch eVBatch msgs hR hEU hEV⟩
 
-/-- **Constructive Cover-Free Column Isolation Theorem (`cover_free_unqueried_column_exists`).**
-If `φ : GateId → Fin mCols → Bool` assigns every condition a support of weight `≥ p` such that
-any two distinct conditions overlap in at most `d` columns (as in our degree-`d` Reed-Solomon
-selector over `GF(p)` where `mCols = p^2`), then after *any* `Q` condition releases
-`released : Fin Q → GateId` with `Q * d < p`, every distinct target condition
-`target ∉ {released 0, ..., released (Q-1)}` possesses at least one completely unqueried column
-`colStar` (`φ target colStar = true` and `∀ q, φ (released q) colStar = false`)! -/
+/-! ## 5. Unreleased conditions -/
+
+/-- **A column outside every released selector is untouched by every released key.** A seat
+keeps the union of the selectors it has released (`covered`, the bitset of `SeatReleaseState`) and
+counts the columns outside it (`uncovered_column_count`). A condition with such a column `col` in
+its selector has a column of the master secret that no released key `S * φ(id)` involves, which is
+the premise of the reduction to Module-LWE on that column. -/
+theorem uncovered_column_is_unqueried {GateId : Type} {mCols Q : Nat}
+    (phi : GateId → Fin mCols → Bool) (released : Fin Q → GateId)
+    (covered : Fin mCols → Bool)
+    (hCovered : ∀ c, covered c = (findFin? Q (fun i => phi (released i) c)).isSome)
+    (target : GateId) (col : Fin mCols)
+    (hTarget : phi target col = true) (hUncovered : covered col = false) :
+    phi target col = true ∧ ∀ i : Fin Q, phi (released i) col = false := by
+  refine ⟨hTarget, ?_⟩
+  have hnone : (findFin? Q (fun i => phi (released i) col)).isNone = true := by
+    have h := hCovered col
+    rw [hUncovered] at h
+    cases hf : findFin? Q (fun i => phi (released i) col) with
+    | none => rfl
+    | some i => rw [hf] at h; simp at h
+  exact (isNone_findFin?_iff _).mp hnone
+
+/-- **A cover-free family keeps a column for every unreleased condition.** If `φ` gives every
+condition a support of weight at least `p` and any two conditions overlap in at most `d` columns,
+then after any `Q` releases with `Q * d < p` every other condition has a column outside all
+released supports. The shipped selector is pseudorandom, not such a family: it has this column
+for a condition unless all `w_φ` of its columns are covered, which a seat counts
+(`uncovered_column_is_unqueried`) and which has probability about
+`(1 - (1 - w_φ / m_s)^Q)^{w_φ}` for releases chosen without regard to the condition. -/
 theorem cover_free_unqueried_column_exists {GateId : Type} {mCols p d Q : Nat}
     (phi : GateId → Fin mCols → Bool)
     (target : GateId) (released : Fin Q → GateId)
@@ -1002,7 +1636,7 @@ theorem cover_free_unqueried_column_exists {GateId : Type} {mCols p d Q : Nat}
   | none =>
     exfalso
     have hNone := findFin?_none hSearch
-    -- Every column `c` with `phi target c = true` must be hit by at least one `q : Fin Q`!
+    -- Every column `c` with `phi target c = true` is hit by at least one `q : Fin Q`.
     have hCovered : ∀ c : Fin mCols,
         (if phi target c then 1 else 0) ≤
           qsum Q (fun q => if (phi target c && phi (released q) c) then 1 else 0) := by
@@ -1016,7 +1650,7 @@ theorem cover_free_unqueried_column_exists {GateId : Type} {mCols p d Q : Nat}
         | none => rw [hfq] at hnc; nomatch hnc
         | some qHit =>
           have hqHit := findFin?_some hfq
-          -- Single term `qHit` in `qsum Q` contributes `1`!
+          -- The term `qHit` of `qsum Q` contributes `1`.
           have h1 : 1 ≤ qsum Q (fun q => if q = qHit then 1 else 0) := by
             have hup := qsum_perm Q (fun q => if q = qHit then 1 else 0) id (fun _ _ h => h)
             clear hup
@@ -1051,7 +1685,7 @@ theorem cover_free_unqueried_column_exists {GateId : Type} {mCols p d Q : Nat}
           by_cases hqq : q = qHit
           · subst hqq; simp [hqHit]
           · simp [hqq]
-    -- Sum `hCovered` over `c : Fin mCols`, swap `mCols` and `Q`, and apply `hPairwise`!
+    -- Sum `hCovered` over `c : Fin mCols`, swap `mCols` and `Q`, and apply `hPairwise`.
     have hSumLe : qsum mCols (fun c => if phi target c then 1 else 0) ≤
         qsum mCols (fun c =>
           qsum Q (fun q => if (phi target c && phi (released q) c) then 1 else 0)) :=
@@ -1072,41 +1706,6 @@ theorem cover_free_unqueried_column_exists {GateId : Type} {mCols p d Q : Nat}
       exact hPairwise target (released q) (hDistinct q)
     omega
 
-/-- Modular addition `(x + shift) mod q` over `Fin q` (`q > 0`), forming the constructive bijection
-for the ideal uniform Dual-Regev masking hop. -/
-def modShift {q : Nat} (hq : 0 < q) (shift : Nat) (x : Fin q) : Fin q :=
-  ⟨(x.val + shift) % q, Nat.mod_lt _ hq⟩
-
-theorem modShift_injective {q : Nat} (hq : 0 < q) (shift : Nat) :
-    Function.Injective (modShift hq shift) := by
-  let invShift := (q - (shift % q)) % q
-  have hcancel : ∀ x : Fin q, modShift hq invShift (modShift hq shift x) = x := by
-    intro x
-    apply Fin.ext
-    dsimp [modShift, invShift]
-    have hmod_lt : shift % q < q := Nat.mod_lt shift hq
-    have hsum : ((x.val + shift) % q + (q - shift % q) % q) % q =
-        (x.val + (shift % q + (q - shift % q))) % q := by
-      have h1 : ((x.val + shift) % q + (q - shift % q) % q) % q =
-          ((x.val + shift) + (q - shift % q)) % q := by
-        rw [Nat.add_mod ((x.val + shift) % q), Nat.mod_mod, Nat.mod_mod, ← Nat.add_mod]
-      have h2 : ((x.val + shift) + (q - shift % q)) % q =
-          (x.val + (shift % q + (q - shift % q))) % q := by
-        have hs : q * (shift / q) + shift % q = shift := Nat.div_add_mod shift q
-        have halg : (x.val + shift) + (q - shift % q) =
-            (x.val + (shift % q + (q - shift % q))) + (shift / q) * q := by
-          rw [Nat.mul_comm q (shift / q)] at hs
-          omega
-        rw [halg, Nat.add_mul_mod_self_right]
-      rw [h1, h2]
-    rw [hsum]
-    have hsub_add : shift % q + (q - shift % q) = q := by omega
-    rw [hsub_add, Nat.add_mod_right]
-    exact Nat.mod_eq_of_lt x.isLt
-  intro x y hxy
-  have := congrArg (modShift hq invShift) hxy
-  simpa [hcancel] using this
-
 /-- Ideal uniform Dual-Regev carrier game over `(header : Aux, u_v : Fin q)`: masks `encode(b)`
 with uniform `u_v ∈ Fin q`. -/
 def idealUniformCarrier {Aux : Type} {nAux q : Nat} (hq : 0 < q)
@@ -1114,9 +1713,9 @@ def idealUniformCarrier {Aux : Type} {nAux q : Nat} (hq : 0 < q)
     Dist (nAux * q) (Aux × Fin q) :=
   auxDist.bind (fun aux => fun uv : Fin q => (aux, modShift hq (encMsg b) uv))
 
-/-- **Ideal One-Time-Pad Zero-Loss Coupling via `pRHL` (`uniform_otp_ind_cpa_zero_loss`).**
-Applies `prhl_bind` + `prhl_bijection_zero_loss` to prove that `idealUniformCarrier ... false` and
-`idealUniformCarrier ... true` have **exact `0` relational distinguishing error** over `Aux × Fin q`! -/
+/-- **The ideal carrier hides the message with no loss.** The carriers of `false` and of `true`,
+each masked by a uniform element of `Fin q`, are coupled by a bijection of the mask (`prhl_bind`,
+`prhl_bijection_zero_loss`): the two ideal games are the same distribution. -/
 theorem uniform_otp_ind_cpa_zero_loss {Aux : Type} {nAux q : Nat} (hq : 0 < q)
     (auxDist : Dist nAux Aux) (encMsg : Bool → Nat) :
     PrhlTriple (nAux * q)
@@ -1163,14 +1762,13 @@ theorem uniform_otp_ind_cpa_zero_loss {Aux : Type} {nAux q : Nat} (hq : 0 < q)
   have hBind := prhl_bind hAux hCarrier
   simpa [idealUniformCarrier] using hBind
 
-/-- **End-to-End Multi-Hop `SecGatedRelease` IND-CPA Reduction via `pRHL`
-(`sec_gated_ind_cpa_prhl_reduction`).**
-For any unreleased `GateCondition` `id^*` (whose isolated unqueried column `ℓ^*` from
-`cover_free_unqueried_column_exists` makes the challenge view independent of all `Q` released
-partial shares), if the real `b = false` and `b = true` experiments couple (via Module-LWE +
-Dual-Regev `PrhlTriple` game hops) to `idealUniformCarrier` with concrete distinguishing losses
-`epsMlweFalse` and `epsMlweTrue`, then *every* boolean distinguisher `D` has IND-CPA advantage
-at most `epsMlweFalse + epsMlweTrue` (`+ 0` ideal loss by `uniform_otp_ind_cpa_zero_loss`)! -/
+/-- **IND-CPA from the two hops to the ideal game.** For an unreleased condition, suppose the
+real experiments for `false` and for `true` are each coupled with the ideal masked carrier at losses
+`epsMlweFalse` and `epsMlweTrue`. These two hops are Module-LWE: on the condition's column outside
+every released selector (`uncovered_column_is_unqueried`), which makes `b_id` uniform given every
+released key, and then on the encryption coins. Every distinguisher then tells the two real
+experiments apart by at most `epsMlweFalse + epsMlweTrue`: the ideal games contribute nothing
+(`uniform_otp_ind_cpa_zero_loss`). -/
 theorem sec_gated_ind_cpa_prhl_reduction {Aux : Type} {nAux q : Nat} (hq : 0 < q)
     (realExp : Bool → Dist (nAux * q) (Aux × Fin q))
     (auxDist : Dist nAux Aux) (encMsg : Bool → Nat)
@@ -1200,15 +1798,55 @@ theorem sec_gated_ind_cpa_prhl_reduction {Aux : Type} {nAux q : Nat} (hq : 0 < q
 end Dsig.Crypto.SecGatedRelease
 
 #assert_std_axioms
+  Dsig.Crypto.SecGatedRelease.modEqQ_refl
+  Dsig.Crypto.SecGatedRelease.modEqQ_of_eq
+  Dsig.Crypto.SecGatedRelease.modEqQ_symm
+  Dsig.Crypto.SecGatedRelease.modEqQ_trans
+  Dsig.Crypto.SecGatedRelease.modEqQ_add
+  Dsig.Crypto.SecGatedRelease.modEqQ_sub
+  Dsig.Crypto.SecGatedRelease.modEqQ_mul_left
+  Dsig.Crypto.SecGatedRelease.modEqQ_mul_right
+  Dsig.Crypto.SecGatedRelease.modEqQ_qsumInt
+  Dsig.Crypto.SecGatedRelease.modEqQ_emod_eq
+  Dsig.Crypto.SecGatedRelease.modEqQ_emod
+  Dsig.Crypto.SecGatedRelease.exists_bezout
+  Dsig.Crypto.SecGatedRelease.exists_modular_inverse
+  Dsig.Crypto.SecGatedRelease.centeredMod_modEqQ
+  Dsig.Crypto.SecGatedRelease.centeredMod_congr
+  Dsig.Crypto.SecGatedRelease.centeredMod_eq_self_of_lt_half
+  Dsig.Crypto.SecGatedRelease.centeredMod_eq_self_of_small
+  Dsig.Crypto.SecGatedRelease.centeredMod_eq_of_modEqQ
+  Dsig.Crypto.SecGatedRelease.modShift_injective
+  Dsig.Crypto.SecGatedRelease.worstCaseAcceptedNoise_mono_seats
   Dsig.Crypto.SecGatedRelease.shipped_profiles_noise_lt_quarter_p61
-  Dsig.Crypto.SecGatedRelease.sec_everywhere_short_share_bound
+  Dsig.Crypto.SecGatedRelease.shipped_noise_values
+  Dsig.Crypto.SecGatedRelease.shipped_share_key_gap_lt_half_p61
+  Dsig.Crypto.SecGatedRelease.binom_small
+  Dsig.Crypto.SecGatedRelease.shipped_selector_bounds
+  Dsig.Crypto.SecGatedRelease.condition_keys_le_budget
+  Dsig.Crypto.SecGatedRelease.secShare_congr_tail
   Dsig.Crypto.SecGatedRelease.sec_dealer_free_dkg_homomorphism
+  Dsig.Crypto.SecGatedRelease.shamir_dkg_homomorphism_mod
+  Dsig.Crypto.SecGatedRelease.IsCertifiedRecon.toMod
+  Dsig.Crypto.SecGatedRelease.sec_recon_expand
   Dsig.Crypto.SecGatedRelease.sec_exact_integer_reconstruction
-  Dsig.Crypto.SecGatedRelease.sec_abort_key_reconstruction
+  Dsig.Crypto.SecGatedRelease.shamir_reconstruction_mod
+  Dsig.Crypto.SecGatedRelease.shamir_reconstruction_scaled
+  Dsig.Crypto.SecGatedRelease.shipped_clearing_scalars_invertible
+  Dsig.Crypto.SecGatedRelease.shamir_coalition_shift
+  Dsig.Crypto.SecGatedRelease.span_of_right_inverse
+  Dsig.Crypto.SecGatedRelease.unauthorised_coalition_has_no_weights_mod
   Dsig.Crypto.SecGatedRelease.sec_unauthorised_coalition_cannot_certify
-  Dsig.Crypto.SecGatedRelease.honest_seat_passes_partialVerify
+  Dsig.Crypto.SecGatedRelease.uniformTail_shift_coupling
+  Dsig.Crypto.SecGatedRelease.shamir_coalition_view_zero_loss
+  Dsig.Crypto.SecGatedRelease.two_of_three_single_seat_spans
+  Dsig.Crypto.SecGatedRelease.matVec_sub
+  Dsig.Crypto.SecGatedRelease.shareOpensKeyBool_iff
+  Dsig.Crypto.SecGatedRelease.honest_seat_passes_shareOpensKey
   Dsig.Crypto.SecGatedRelease.identifiable_abort_blames_only_deviating_seat
-  Dsig.Crypto.SecGatedRelease.accepted_partial_satisfies_linear_commitment_and_norm
+  Dsig.Crypto.SecGatedRelease.honest_seat_is_never_blamed
+  Dsig.Crypto.SecGatedRelease.accepted_share_unique_under_sis
+  Dsig.Crypto.SecGatedRelease.amortized_sharing_coordinate_extraction
   Dsig.Crypto.SecGatedRelease.ring71Dot0_eq_ring71Mul_zero
   Dsig.Crypto.SecGatedRelease.ring71Adj0_natAbs_le
   Dsig.Crypto.SecGatedRelease.ring71Mul_coeff_natAbs_le
@@ -1216,8 +1854,10 @@ end Dsig.Crypto.SecGatedRelease
   Dsig.Crypto.SecGatedRelease.ring71UnflatRow_flatIdx
   Dsig.Crypto.SecGatedRelease.ring71UnflatCol_flatIdx
   Dsig.Crypto.SecGatedRelease.qsumInt_prod_deg71_split
+  Dsig.Crypto.SecGatedRelease.conditionKeyOpensBool_iff
   Dsig.Crypto.SecGatedRelease.o1_slot_key_unlocks_all_M_payloads
+  Dsig.Crypto.SecGatedRelease.quorum_release_decrypts_every_payload
+  Dsig.Crypto.SecGatedRelease.uncovered_column_is_unqueried
   Dsig.Crypto.SecGatedRelease.cover_free_unqueried_column_exists
-  Dsig.Crypto.SecGatedRelease.modShift_injective
   Dsig.Crypto.SecGatedRelease.uniform_otp_ind_cpa_zero_loss
   Dsig.Crypto.SecGatedRelease.sec_gated_ind_cpa_prhl_reduction
