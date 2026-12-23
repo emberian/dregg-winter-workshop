@@ -1,6 +1,6 @@
 # What the receiver can conclude
 
-15 December · [Named order](../solana-exit.md) · [Worker exits](../solana-short-close.md) · [Local Agave](../solana-agave-wallet.md)
+15 December · [Named order](../solana-exit.md) · [Worker exits](../solana-short-close.md) · Local Agave
 
 **An acceptance claim needs a named verifier, its exact inputs, and the
 authority for each input.** A successful local payment establishes the

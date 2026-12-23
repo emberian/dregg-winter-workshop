@@ -41,7 +41,7 @@ depends on timely publication. See [origin policy](../solana-origin.md),
 
 ## ETH → named SOL invoice → withdrawal → onward payment
 
-The [runner](../../../dreggference/scripts/reverse_order.py) used one
+The runner used one
 EVM vault, Spine, adapter and Solana bank. A new recipient and separate
 billing process issued each request. Billing announced an ML-DSA-44
 key commitment before issuance, encrypted the signed invoice for the
@@ -57,12 +57,12 @@ the approved invoice and precise order. The fixture tested a competing
 order ID, cold reopen, changed evidence and superseded contact data.
 The receipt watcher runs through the Lair interface.
 
-On fill the [Solana program](../../../dsig-v2/crates/dsig-solana-sbf/src/vault.rs)
+On fill the Solana program
 deposited the solver's SOL and published a recovery capsule and permanent
 outcome in one signed transaction. Expiry uses the same outcome address.
 The test publisher committed a three-account tree from that bank. A
 replacement relay supplied the inclusion path to the
-[origin adapter](../../../dreggference/scripts/ReverseOrigin.sol.in).
+origin adapter.
 The Lean vault and Spine resolved these three separate purchases.
 
 | Order | EVM gas incl. funding and checkpoint | Signed SOL outcome | ETH credited |
@@ -89,7 +89,7 @@ owner and salt. The quoted exchange is a test amount, not a market price.
 The expiry run deliberately separated vault finalization and adapter
 collection. Status 3 with a live adapter pin still meant the maker was
 waiting for money. The Lair observed a refund only after collection.
-The separate [four-order regression](../../../dreggference/scripts/reverse_origin_batch.py)
+The separate four-order regression
 uses synthetic bank inputs to isolate concurrent pooled refunds and
 swapped proof controls. Commits `4a31c6a6`, `b5cf83b6` and `d08a4752`.
 
@@ -97,17 +97,10 @@ swapped proof controls. Commits `4a31c6a6`, `b5cf83b6` and `d08a4752`.
 
 Use the existing [browser prerequisites](../solana-exit.md#replay),
 Foundry, warmed Lean vault and Spine artifacts and Solana platform tools.
-From the workshop root run the reverse direction.
-
-```sh
-scripts/check-solana-intents
-```
-
-For a warm run the launcher also accepts `ROW_STAGE_TEST_BINARY`,
-`DSIG_SOLANA_SBF_SO`, `SOLANA_ORIGIN_TEST_BINARY`, `DREGG_PROGRAM_SO`,
-`DREGG_FILL_ADAPTER_SO` and `ROW_TEST_BINARY`. The two row test
-executables serve different purposes. The first drives LiteSVM, the
-last checks browser JSP2 proof bytes. The forward command defaults
+The reverse direction's runner was
+deleted with the row vault on 22 December. A warm run of the forward direction also accepts
+`SOLANA_ORIGIN_TEST_BINARY`, `DREGG_PROGRAM_SO`, `DREGG_FILL_ADAPTER_SO` and
+`ROW_TEST_BINARY`, which checks browser JSP2 proof bytes. The forward command defaults
 to JSP2 Everyday80. The [experimental direct run](../solana-exit.md#replay)
 needs a matching direct wallet and verifier. No endpoint or public key
 from a live network is needed.

@@ -84,14 +84,13 @@ verify the native compiler, network service or file effects.
 
 ## Signed integration
 
-The [Rust wallet fixture](../../dreggference/crates/dreggference-node/tests/paired_departure.rs)
-reads the live stages and allowance. It calls the compiled `departure paired`
+The Rust wallet fixture
+read the live stages and allowance. It called the compiled `departure paired`
 command, checks the amounts against SDK liquidity and the payment deadline,
-then asks the [reservation book](../../dreggference/crates/dreggference-sdk/src/pool_tab/row/rescue.rs)
+then asks the reservation book
 to bind the pair. The host must still confirm the exact funding wires and
-the terminal actions before retiring either assignment. Run
-`scripts/check-consensus-wave wallet` with the
-[private validator and browser prerequisites](recovery-compiler.md#run-the-wallet).
+the terminal actions before retiring either assignment. The fixture was
+deleted with the row vault on 22 December 2026.
 
 The earlier Agave 4.5.0 run used a Python controller. It lost sponsors
 and writers, refused two worst-case reservations, recovered after a lost

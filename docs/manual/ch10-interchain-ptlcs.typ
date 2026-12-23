@@ -5,15 +5,15 @@
 
 Alice reserves five test SOL to buy at least 99 wei of ETH for Dave. Dave closes his browser. Suppose a solver deposits 100 wei into the agreed vault, publishes the new note root and goes offline. When Dave returns, what lets him spend the hundred? What lets someone else pay the solver? What would let Alice recover her five SOL if the deposit never happened?
 
-Follow the money on each ledger. The *maker* funds an order at the origin. A *solver* uses its own inventory to make the requested deposit at the destination. A *relayer* brings evidence back to the origin. A successful *claim* transfers the reserved principal to the solver's nominated account. The *recipient* has a separate right to spend the deposited note. Its opening, its spending authority and its spent status matter even after everyone agrees the solver earned payment.
+Follow the money on each ledger. The *maker* funds an order at the origin. A *solver* uses its own inventory to make the requested deposit at the destination. A *relayer* brings evidence back to the origin. A successful *claim* transfers the reserved principal to the solver's nominated account. The *recipient* has a separate right to spend the deposited note. Whether the recipient can spend it matters even after everyone agrees the solver earned payment.
 
 #manual-table(
   (74pt, 1fr, 1fr),
   [*Question*], [*SOL → ETH*], [*ETH → SOL*],
-  [What is held?], [Native lamports in a Solana reservation], [Native wei in an EVM vault through an adapter],
-  [Who delivers?], [A solver funds a vault note and publishes its root.], [A solver funds a public native SOL deposit with a recovery capsule.],
+  [What is held?], [Native lamports in a Solana reservation], [Native wei in an escrow contract],
+  [Who delivers?], [A solver funds a vault note and publishes its root.], [A solver deposits native SOL for an account in a vault's ledger.],
   [Who wins?], [The 32-byte Solana account in a verified fill], [The 20-byte EVM address in a committed Solana outcome],
-  [How can the maker recover?], [Under the strict policy, prove a storage gap after expiry.], [Seal an expiry outcome, request a refund, wait and collect.],
+  [How can the maker recover?], [Under the strict policy, prove a storage gap after expiry.], [Have the expiry recorded on Solana, and show the escrow that record.],
 )
 
 These are two independently funded purchases. The workshop exercises them on private Osaka Anvil and local Solana banks. A public reservation or deposit can reveal amounts and timing. An observer can correlate the two ledgers even if a later spend hides its input. The lattice routing experiment in #link(<ch10-ptlc>)[the second half of this chapter] explores a different way of linking payments, through signature witnesses. Neither purchase runs that protocol.
@@ -22,12 +22,12 @@ These are two independently funded purchases. The workshop exercises them on pri
 
 The order names both domains, assets, amounts, recipient commitments, deadline and nonce. A *scope* binds a chain and the selected deployment to a particular pool. A *pin* is a value the reader already expects, such as the hash of approved code. Accepting a relay's choice of both proof and pin would let it answer a different question. The payer fixes the route and refund policy before funding. A signed reply from a scoped contact authenticates what the billing service offered. Only an authenticated read of the funding account establishes what the maker reserved.
 
-The shared terms have a 376-byte packed representation. The intent ID hashes the domain tag `DRGXC/TERMS/v1` and all 376 bytes with Keccak-256. A fill key also binds the target scope. On the forward route, compare the complete 596-byte order with the reservation. It contains the 188-byte deployment and scope prefix, a 32-byte salt and the packed terms. Even the Spine scope, which the EVM event cannot attest, must match. The reverse payer separately binds the adapter and expected Solana account. A directory change after approval has no authority to redirect either purchase.
+The shared terms have a 376-byte packed representation. The intent ID hashes the domain tag `DRGXC/TERMS/v1` and all 376 bytes with Keccak-256. A fill key also binds the target scope. On the forward route, compare the complete 596-byte order with the reservation. It contains the 188-byte deployment and scope prefix, a 32-byte salt and the packed terms. Even the Spine scope, which the EVM event cannot attest, must match. The reverse payer's terms name the escrow and the Solana vault by their scopes. A directory change after approval has no authority to redirect either purchase.
 
 #rationale("Why a callback needs its own identity")[
   A request port occupies zero-based offsets 296 through 343 of the packed terms. To bind the original Powercall, commit the independent choices first. Allocate the callback, compute all 48 port bytes with the port itself excluded from the input, then derive the completed intent, accounts and approval. Feeding the derived account back into that calculation creates a cycle.
 
-  In the reverse capture, the fixture builds the field from deployment data and part of the invoice pin. Changing the last nonce byte changes the intent and outcome address while leaving all 48 bytes the same. Matching this field alone cannot identify the original invocation. The forward demonstration binds a real request port. #link(<ch-compiler>)[Chapter 17] follows the request across representations.
+  In the recorded reverse capture, the fixture builds the field from deployment data and part of the invoice pin. Changing the last nonce byte changes the intent and outcome address while leaving all 48 bytes the same. Matching this field alone cannot identify the original invocation. The forward demonstration binds a real request port. #link(<ch-compiler>)[Chapter 17] follows the request across representations.
 ]
 
 == Buying ETH with SOL <ch10-forward>
@@ -78,67 +78,82 @@ The local receiver trusts the checkpoint provider for history selection, executi
 
 == Buying SOL with ETH <ch10-reverse>
 
-Now Alice wants Dave to receive 48 million spendable lamports. She approves an invoice for 50 million, including a two-million-lamport exit fee. At the fixture price of 20 million wei per gross lamport and a solver service charge of $2.5 times 10^14$ wei, the EVM escrow holds $1.25 times 10^15$ wei. The fee for sending the funding transaction comes on top. These figures illustrate a test order. They carry no market-price assumption.
+Now Alice wants Dave to have 50 million lamports. She holds ETH. Dave has an account in the ledger of a SolanaSquared vault. A vault is one account of a program on Solana that holds an instance's lamports, and a deposit in it is credited to an account of the instance's ledger by the next batch. At the fixture price of 20 million wei per lamport and a solver service charge of $2.5 times 10^14$ wei, Alice locks $1.25 times 10^15$ wei. The fee for sending the funding transaction comes on top. These figures illustrate a test order. They carry no market-price assumption.
+
+=== The order names one deposit
+
+Dave's billing key signs a bill for the scoped contact. The bill holds the invoice, which will be public, and a number, which stays between Dave and Alice. The invoice has 130 bytes: a tag, the scope that names the vault, its program and the cluster, the lamports, Dave's account in the ledger, and an address on Solana that has the lamports back if the vault is frozen before a batch takes them in. The order's terms carry the invoice's hash in both fields that speak of the recipient. Two bills for one amount have the same invoice and different numbers, so Alice's payment book can pay both and neither twice.
+
+The address for a refund of the deposit is Dave's to name, and the solver cannot change it. If the solver could name itself, it would be paid by the escrow and have its lamports back when the vault froze.
 
 === The first solver disappears
 
-Dave's browser creates a 169-byte `DRGINV02` invoice. A separate billing signer attests it for the scoped contact. Alice's payment book reserves the note commitment before dispatch and retains the approved terms and invoice. The maker process can disappear before receiving the funding receipt. A new process opens the book with the wallet unlock and checks the escrow, deadline and adapter pin together at one authenticated EVM block. A lost reply gives no authority to fund again.
+Alice's book reserves the bill before dispatch and retains the approved terms and invoice. The maker process can disappear before receiving the funding receipt. A new process opens the book with the wallet unlock and reads one word of the escrow's storage, at the order's id, at one authenticated EVM block: zero is an unknown order, one a funded order, two a closed order. A lost reply gives no authority to fund again.
 
-The original solver leaves *before making a deposit*. A standby obtains the same order and invoice. It checks the route, funding and vault backing, target vacancy, clocks, allowable price, fees, rent and its available balance. In particular, the funding adapter accepts a maker-supplied target address. The solver independently derives the canonical PDA from the program, `JSP2REV1` and the intent ID and checks the stored pin. A deposit at the correct PDA against an escrow pinned elsewhere could leave it unpaid.
+The original solver leaves *before making a deposit*. A standby obtains the same order and invoice. It checks on its own node that the escrow is the one the terms name and that the order is funded and final. It checks the price, the fees, the rent and its balance, and that the order has no record on Solana. Then it signs one transaction.
 
-A standby supplies its own EVM payout address. Alice's earlier quote fixes the authorized economics. The winner is determined by the committed outcome. If an outcome already exists, a replacement should relay it and leave the payee unchanged. After a successful fill the original solver and the relayer can both leave without changing who earned the claim. Someone still has to publish and deliver the evidence.
+A standby supplies its own EVM payout address. Alice's earlier quote fixes the authorized economics. The winner is determined by the committed record. After a successful fill the original solver and the standby can both leave without changing who earned the claim. Someone still has to deliver the evidence.
 
-=== Expiry is a recorded outcome
+=== Expiry is a record too
 
-The Solana program uses one permanent PDA for either decision. Both branches require the correct intent and a nonzero 32-byte payer. The time is the Solana Clock's Unix timestamp, measured here against the order's expiry $E$.
+The Solana program keeps one permanent account for each order, at an address derived from the order's id. Two instructions can create it. The time is the Solana Clock's Unix timestamp, measured here against the order's expiry $E$.
 
 #manual-table(
   (60pt, 65pt, 1fr, 100pt),
-  [*Opcode*], [*Clock*], [*Effect on Solana*], [*EVM payee*],
-  [`FILL`], [$t <= E$], [Validate the pinned invoice, deposit exactly its gross amount with capsule, and write the outcome.], [Nonzero 20-byte address],
-  [`EXPIRE`], [$t > E$], [Pay rent to seal the empty order with an expiry outcome. No note is inserted.], [Twenty zero bytes],
+  [*Instruction*], [*Clock*], [*Effect on Solana*], [*EVM payee*],
+  [`FILL`], [$t <= E$], [Check the invoice against the terms, make exactly that deposit in the vault's ledger, and write the record.], [Nonzero 20-byte address],
+  [`EXPIRE`], [$t > E$], [Pay rent for a record that the order expired. Nothing is deposited.], [Twenty zero bytes],
 )
 
-The packed minimum is a big-endian 128-bit integer. This route requires an exact native amount that fits in 64 bits and agrees with the little-endian invoice amount. The program checks the invoice hash, profile, scope and deposit commitment recomputed from the amount, owner and salt. It creates the marker account, performs the deposit and writes the outcome in the same transaction. Only a committed transaction counts. A failed deposit or a later instruction failure must leave no usable fill marker.
+The packed minimum in the terms is a big-endian 128-bit integer. This route requires an exact native amount that fits in 64 bits and agrees with the little-endian amount of the invoice. The program creates the record, makes the deposit and writes both in one transaction, so a deposit that fails leaves no record. In Lean, `OrderFill` proves of its model that an order never has two records that differ (`records_agree`), that a filled order is delivered (`filled_is_delivered`) and that an expired one is not (`expired_is_not_delivered`).
 
 #example-box("Reading the right 101 bytes")[
-  The account concatenates an eight-byte tag, 32-byte intent ID, one-byte kind, eight-byte big-endian time, 32-byte payer and 20-byte payee. Prefix it with the program, genesis and PDA, each 32 bytes, to form the 197-byte checkpoint record. The adapter checks the hash of those first 96 bytes against the funding pin. The relay supplies the record and its ordered inclusion branch under an admitted root. The payee comes from the record. A later credit to the marker account cannot nominate a new winner.
+  The record concatenates an eight-byte tag, 32-byte order id, one-byte kind, eight-byte big-endian time, 32-byte payer and 20-byte payee. Prefix it with the program, genesis and the account's address, each 32 bytes, to form the 197 bytes that the evidence path carries. The payee comes from the record. A later credit to the account cannot nominate a new winner.
 ]
 
-The committed expiry is positive evidence that the destination closed this intent without a fill. An empty PDA read at one instant only tells the standby it may try to act. An omitted key in a table of changed accounts says even less. A previous fill can persist unchanged for many blocks.
+The committed expiry is positive evidence that the destination closed this order without a fill. An empty read at one instant only tells the standby it may try to act. An omitted key in a table of changed accounts says even less. A previous fill can persist unchanged for many blocks.
 
-=== Claim, refund and collection
+=== One contract pays by the record
 
-For a fill, `ReverseOrigin.relay` checks the membership proof, order, branch, time and payee. It clears the order pin and settles the exact payout through the Spine and vault in that transaction. In the standby experiment only the standby received the ETH. For an expiry, the relay requests a refund subject to the vault's own clock rules. The adapter is the maker *as seen by the vault*. This distinction matters when reading a finalized refund.
+The escrow is one contract, whose EVM bytecode is compiled from Lean. It has two calls. `fund` takes the terms and their exact amount from the maker, once, before the expiry, and refuses terms that the Solana program could not read. `settle` takes the terms and the 197 bytes. It asks a gate contract whether Solana holds that record, and sends the whole amount to the payee of a fill or to the maker of an expired order.
+
+There is no refund by the clock of this chain, no waiting period and no separate collection. Once the gate knows the record of an expiry, the refund is due at once. The theorem `escrow_outcome` is about the compiled bytes: every call that finishes either funded a new order with its amount, or closed a funded one and paid its amount once, by a record of that order that the gate knows.
 
 #manual-table(
-  (135pt, 1fr),
-  [*Authenticated observation*], [*Action from the recovering payer's book*],
-  [Open escrow], [`CheckDestination` restores the approved invoice. Look for the outcome before inviting another solver.],
-  [Refund requested, time at or before deadline], [`WaitThrough` retains the inclusive deadline. Read again after it passes.],
-  [Past deadline, or vault refunded with original pin still present], [`Collect` supplies the exact zero-value call to the pinned adapter. Anyone may submit it. Read again after inclusion.],
-  [Matching settled or refunded escrow, cleared pin], [Record `Paid` or `Refunded` for this order. An identical read can safely repeat.],
+  (150pt, 1fr),
+  [*What the payer's wallet reads*], [*What its book answers*],
+  [Funded, no record, in time], [`AwaitFill` restores the approved invoice, for a solver.],
+  [Funded, no record, too late], [`Expire`. Anybody can have the program write the expiry.],
+  [Funded, and a record], [`Settle` supplies the exact call to the escrow, with no value. Anyone may submit it.],
+  [Closed, and no record read], [`ReadRecord`. The escrow's word does not say whom it paid, and the record does.],
+  [Closed, and the record], [`Paid` or `Refunded`, kept for this order. An identical read can safely repeat.],
 )
 
-A direct vault finalizer can move the ETH into the adapter and stop there. The maker is still owed the principal. The collection call checks the escrow, finalizes if necessary, clears that order's pin and sends the exact amount to the maker authenticated at funding. If the receiver rejects ETH, the call reverts. A missing checkpoint, an unavailable relay or a permanently rejecting receiver can delay or prevent recovery. A terminal reply lost after recording the result can be recovered from the book. The encrypted guard used in the rehearsal shares a filesystem with the working copy. Rolling both back can erase that protection.
+The escrow is as live as Solana and its gate. While no record is known, the ETH stays where it is. If the maker is a contract that rejects ETH, `settle` reverts and can be sent again. A terminal reply lost after recording the result can be recovered from the book. The encrypted guard shares the machine with the working copy in our tests. Rolling both back can erase that protection.
 
-=== Recovering the deposited note
+=== From the deposit to Dave's account
 
-Dave needs the deposit history as well as his wallet. The 101-byte outcome tells the origin which branch won. It omits the note's location and authentication path. The wallet finds the committed deposit and recovery capsule, checks the note against its own secrets and the accepted pool history, verifies membership and checks whether it has been spent. A later scan can still find a deposited note after withdrawal. The spent check then rules it out. A public invoice discloses owner and salt at fill, while the recipient retains spending authority.
+The next batch of the instance takes the deposit in and credits Dave's account, which he spends with its key like any other. The solver gets the rent of the deposit's own account back at that point. The order's record stays.
 
-In a separate private Agave run, Chrome recovered a 13.7-million-lamport deposit on a fresh page with the same virtual authenticator. After a 2.7-million fee the wallet withdrew 11 million and signed a one-million-lamport onward transfer. The earlier page and local storage were gone. The authenticator survived. The solver had already been paid when an earlier trial ran short of temporary rent for withdrawal. A paid solver and a recipient able to exit are two independently testable outcomes. #link(<ch-browser>)[Chapter 19] follows the wallet.
+If the committee that settles batches disappears, anybody may freeze the vault after a fixed time. A deposit that no batch took in then goes to the address in the invoice, which is Dave's. A frozen vault takes no fill. It still lets orders expire, so Alice's refund does not depend on the vault being alive.
 
-=== Who may publish a winning record?
+=== Who says that Solana holds the record?
 
-In the fresh browser run, a trusted local publisher reads the bank and submits the root to the EVM. The contract checks the branch under that root. A dishonest publisher can undermine settlement and a silent one can freeze it. The separate `BankGate` replay puts a contract in the publication role for three historical orders on a new private chain. A courier supplies public evidence. One admitted bank supports two distinct expiry records, each with its own order pin and collection.
+The gate that exists in Lean is `vouch`: a fixed number of listed members have each sent it the record's hash. If that many members lie, a false record settles. If fewer than that many answer, the order waits. The escrow asks one narrow question, so a proof of Solana's finality can later take the members' place without a change to the escrow. #link(<ch-foreign>)[Chapter 20] describes the parts of such a proof and what they still assume.
 
-That replay restricts validation to one enrolled genesis validator, a fixed deployment profile and a checked set of account changes. It assumes valid execution, an honest non-equivocating anchor and binding of the bank difference. The browser payment still trusts its publisher. See #link(<ch-foreign>)[Chapter 20] for what the Votor certificate, bank footer, account images and EVM verifier establish.
+=== What ran in December
+
+A first version of this order ran on private chains in the week of 15 December 2026. It deposited into a pool of private notes whose checker and vault have since been retired, and an adapter contract in Solidity connected it to the EVM vault. For a refund, the adapter asked the vault, waited through a challenge period and then needed a separate collection call.
+
+In that run Chrome recovered a 13.7-million-lamport deposit on a fresh page with the same virtual authenticator. After a 2.7-million fee the wallet withdrew 11 million and signed a one-million-lamport onward transfer. The solver had already been paid when an earlier trial ran short of temporary rent for the withdrawal. A paid solver and a recipient able to exit are two independently testable outcomes.
+
+A trusted local publisher read the bank and submitted the root to the EVM. The separate `BankGate` replay put a contract in that role for three historical orders on a new private chain. It restricted validation to one enrolled genesis validator, a fixed deployment profile and a checked set of account changes.
 
 #rationale("Price publication separately")[
-  On the first 50-million-lamport LiteSVM fill the solver paid 61,328,320 lamports including account rent and a signature. At the test rate that cost 1,226,566,400,000,000 wei, leaving 23,433,600,000,000 wei from the quoted principal. Adding the actual checkpoint and relay bills turned the combined result into a loss of 337,304,274,633,577 wei. Those bills belonged to different actors. The example excludes deployment, capital costs, retries and the separately priced exit. The expiry caller also needs someone willing to pay rent.
+  On the first 50-million-lamport fill of that run the solver paid 61,328,320 lamports including account rent and a signature. At the test rate that cost 1,226,566,400,000,000 wei, leaving 23,433,600,000,000 wei from the quoted principal. Adding the actual checkpoint and relay bills turned the combined result into a loss of 337,304,274,633,577 wei. Those bills belonged to different actors. The example excludes deployment, capital costs and retries. The caller of an expiry also needs someone willing to pay rent.
 ]
 
-For local reproduction, run `scripts/check-solana-intents` (the EVM-to-Solana order) from a warmed workshop checkout with the verifier, browser and private-chain tools available. Inspect the recipient's balance, solver's payout and maker's collected principal separately. In the recorded forward example, five signed Solana packets covered reservation through payout across 64 history links. The subsequent ETH withdrawal required nine EVM transactions. The forward success and absence branches fork one funded state. The reverse fill and expiry runs use separate orders.
+To run the present order, `an_order_is_filled_once_or_expires` in `solana_squared_e2e.rs` fills one order and expires another on the compiled Solana program. The Lean program `evm-order-escrow` then funds both on the escrow's bytecode and settles them by the records that the first left. `vault_order.rs` in the SDK's tests covers the solver's checks and the payer's book.
 
 == What a challenge window buys <ch10-challenge>
 

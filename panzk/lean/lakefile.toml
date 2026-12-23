@@ -152,7 +152,7 @@ roots = ["Pool5EvmPortsEmit", "Pool5Emit", "ZkLeanSlabEmit", "ZkLeanUpgradeEmit"
 name = "pool5-emit"
 root = "Pool5Emit"
 
-# The JSP2 word contraction schedules in dsig-solana-wire/src/row_bank/word.
+# The JSP2 word contraction schedule whose length and hash Dreggference.Evm.RowWord pins.
 [[lean_exe]]
 name = "jsp2-plan-emit"
 root = "Jsp2PlanEmit"

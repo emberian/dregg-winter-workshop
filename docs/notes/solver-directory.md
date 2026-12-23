@@ -64,7 +64,7 @@ uses two synthetic contacts, Everyday80 EpochPIR, three in-process onion
 relays, ML-DSA-44 signatures and an embedded Spined genesis. It checks
 selection, silence, replay, changed service, domain, owner, key, deadline,
 revocation and re-granting the same slot. The
-[reverse payment fixture](../../dreggference/crates/dreggference-sdk/tests/support/row_reverse_order.rs)
+reverse payment fixture
 uses this route in a wallet authorization before the target fill.
 
 ```sh

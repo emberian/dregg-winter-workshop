@@ -18,7 +18,6 @@ pub mod meter;
 pub mod pcs;
 #[cfg(feature = "std")]
 pub mod prover;
-pub mod row_tree;
 pub mod semvm;
 pub mod slab;
 pub mod slbc;
@@ -29,18 +28,6 @@ pub mod wire;
 pub mod wprg;
 
 pub mod wind_out;
-
-pub mod row_order;
-pub mod row_service;
-pub mod row_stage;
-#[cfg(feature = "row-verifier")]
-pub mod row_bank;
-#[cfg(feature = "row-verifier")]
-pub mod row_prefix;
-#[cfg(feature = "row-verifier")]
-pub mod row_scalar;
-
-pub mod row_vault;
 
 #[cfg(feature = "std")]
 pub mod packets;

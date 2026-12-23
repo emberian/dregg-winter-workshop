@@ -2,8 +2,7 @@ import PanZk.Pool.Jsp2Plan
 import PanZk.Pool.Pool5JoinSplitEvmPorts
 
 /-!
-Emit or check `dsig-solana-wire/src/row_bank/word/{jsp2.bin, jsp2_sbf.bin}` from the JSP2
-Quarter descriptor. By default the descriptor is `encodeQuarter`; `--from RAW` reads already
+Emit or check `DIR/jsp2.bin` from the JSP2 Quarter descriptor. By default the descriptor is `encodeQuarter`; `--from RAW` reads already
 decompressed descriptor bytes instead (`gzip -dc pool5_joinsplit_evm_d16_q.jsp.gz`).
 
     lake exe jsp2-plan-emit [--check] [--from RAW] DIR
@@ -24,18 +23,15 @@ def main (args : List String) : IO UInt32 := do
   let raw ← match src with
     | some file => IO.FS.readBinFile file
     | none => Pool5JoinSplitEvm.Ports.encodeQuarter
-  match Jsp2Plan.programs raw with
+  match Jsp2Plan.program raw with
   | .error e => IO.eprintln s!"jsp2-plan-emit: {e}"; return 1
-  | .ok ((plan, planRegs), (sbf, sbfRegs)) =>
-    let mut ok := true
-    for (name, bytes, regs) in [("jsp2.bin", plan, planRegs), ("jsp2_sbf.bin", sbf, sbfRegs)] do
-      let path := System.FilePath.mk dir / name
-      IO.println s!"{name}: {regs} live registers, {bytes.size} bytes"
-      if check then
-        let old ← IO.FS.readBinFile path
-        if old.toList != bytes.toList then
-          IO.eprintln s!"stale JSP2 contraction: {path}"
-          ok := false
-      else
-        IO.FS.writeBinFile path bytes
-    return if ok then 0 else 1
+  | .ok (bytes, regs) =>
+    let path := System.FilePath.mk dir / "jsp2.bin"
+    IO.println s!"jsp2.bin: {regs} live registers, {bytes.size} bytes"
+    if check then
+      if (← IO.FS.readBinFile path).toList != bytes.toList then
+        IO.eprintln s!"stale JSP2 contraction: {path}"
+        return 1
+    else
+      IO.FS.writeBinFile path bytes
+    return 0

@@ -469,27 +469,6 @@ two actual Devnet sends on fi-demo.dregg.pro. Adding `--devnet --swap`
 also submits a 10 test USDC order for at least 0.01 wSOL. The test identities
 disappear when Chrome exits.
 
-### Local EVM to SOL recipient rehearsal
-
-The [reverse order runner](../scripts/reverse_order.py) uses Chrome's virtual
-CTAP2 authenticator with simulated user verification. Chrome performs the
-WebAuthn PRF calls. The test keeps the virtual device and its tab alive,
-clears site storage, and navigates away between actions. This exercises loss
-of the page, Wasm vault and saved credential ID. Closing Chrome destroys
-the simulated device. The test covers neither physical hardware nor passkey
-sync across devices.
-
-The [recipient](scripts/solana-passkey.mjs) sends the invoice directly to
-the local billing signer over an inherited pipe. It recovers the note from
-the local bank's history and checks the invoice commitment, verifier, payout
-address and fee terms before querying markers or proving. Each invoice has
-its own native payout and onward addresses derived inside the browser.
-Chrome signs with Web Crypto Ed25519. Noble derives the public address.
-The signer accepts only a recent blockhash for a fixed 1,000,000-lamport
-transfer between those accounts. The bank reconstructs that transfer and
-verifies its signature. The bank supplies the local snapshot and sees the
-marker queries. A successful fill publishes the invoice, owner and salt.
-
 ### Pin a recipient for this session
 
 In **Private send**, paste a receiving address and open **Pin this recipient

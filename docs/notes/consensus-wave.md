@@ -9,8 +9,8 @@ different handoff and supplies no payment evidence for this wallet.
 
 ## A withdrawal after the funding signer has exited
 
-The [paired Rust test](../../dreggference/crates/dreggference-node/tests/paired_departure.rs)
-deposits two notes in one private Agave vault. One upload is partial
+The paired Rust test, deleted with the row vault on 22 December,
+deposited two notes in one private Agave vault. One upload is partial
 and permits cleanup after expiry. The other is complete and permits
 payment before expiry. Both writers go out of scope and the sponsor
 key is dropped. The supervisor retains the live account reader, job
@@ -29,12 +29,12 @@ before binding the pair. A quote cannot publish a hold or transfer.
 Promising each independent operator its maximum before learning
 readiness requires 4,156,240 spendable lamports. The purse has
 2,979,000. A fixed allocation in the wrong order strands 1,177,240.
-The [SDK partition test](../../dreggference/crates/dreggference-sdk/src/pool_tab/row/rescue/tests.rs)
+The SDK partition test
 separately checks disjoint allowances. A trusted installer and one
 canonical directory per operator are essential. Two copies of the same
 authority can still allocate the same funds.
 
-The [SDK book](../../dreggference/crates/dreggference-sdk/src/pool_tab/row/rescue.rs)
+The SDK book
 selects one successor through AnchorPortal. It narrows the first maximum
 and binds the second assignment in that same publication. A competing
 lamport that lands first leaves the original hold intact and prevents
@@ -232,10 +232,8 @@ scripts/check-consensus-wave core history
 
 | Mode | Inputs and checks |
 |---|---|
-| core | Native Lean regression and paired snapshot, Rust consensus checks, captured policy replay, SDK book and node funding tests, and interrupted journal replacement. |
+| core | Native Lean regression and paired snapshot, Rust consensus checks, captured policy replay, node funding tests, and interrupted journal replacement. |
 | history | Offline SBF v3 build tools, fresh LiteSVM config histories, local enrollment, cold comparison and a signed meter test under the resulting clocks. |
-| wallet | [Wallet prerequisites](recovery-compiler.md#run-the-wallet), including DEPARTURE_WEB, DSIG_SOLANA_SBF_SO, Chrome and the loopback validator. Interrupts the controller before signing and the signer after each possible dispatch in separate runs. |
-| join, joined | [Fund three local escrows](../../consensus/agave/native-capture.md#funded-local-run) with an independently held live validator pin. Check a same-bank deployment opening or verify a joined XOF proof with stopped-ledger deployment replay. |
 | bank | Set FROZEN_CERT for the [bank replay](../../consensus/src/bin/bank-replay.rs). RUN10_APPROVED optionally supplies the approved ELF. |
 | routes | Set RUN10_NATIVE, PUBLIC_AGENT_FIXTURES, RUN10_APPROVED, FROZEN_CERT and BANK_XOF as below. Tests the native reader, exports the selected archive and resumes without the ELF in a fresh process. |
 | eth | Runs the [historical Fulu replay](../../consensus/src/bin/eth-replay.rs) and controls against its local fixture. |

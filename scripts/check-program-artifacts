@@ -1,45 +1,24 @@
 #!/usr/bin/env bash
-# Offline participant controls on prebuilt artifacts. Use the test executables
-# for dreggference-sdk's row_stage and pool5_coreceipt_cancel_litesvm targets.
-# ROW_* point at directories holding the browser-exported proof and statement.
-# No build, browser startup, live bank or RPC. Keep Everyday80 as the demo.
+# Offline participant control on prebuilt artifacts. POOL5_CANCEL_TEST is the
+# executable of dreggference-sdk's pool5_coreceipt_cancel_litesvm target.
+# No build, live bank or RPC.
 set -euo pipefail
 export DSIG_THREADS=2
 
-require_file() {
-    if [[ ! -f $1 || ! -s $1 || ! -r $1 ]]; then
-        printf 'missing or unreadable artifact %s\n' "$1" >&2
-        exit 2
-    fi
-}
-for var in ROW_STAGE_TEST POOL5_CANCEL_TEST DSIG_SOLANA_SBF_SO DREGG_PROGRAM_SO ROW_TRANSFER ROW_WITHDRAW ROW_STANDARD; do
-    if [[ -z ${!var:-} ]]; then
+for var in POOL5_CANCEL_TEST DSIG_SOLANA_SBF_SO DREGG_PROGRAM_SO; do
+    file=${!var:-}
+    if [[ ! -f $file || ! -s $file || ! -r $file ]]; then
         printf 'set %s to a prebuilt artifact path\n' "$var" >&2
         exit 2
     fi
 done
-for bin in "$ROW_STAGE_TEST" "$POOL5_CANCEL_TEST"; do
-    require_file "$bin"
-    if [[ ! -x $bin ]]; then
-        printf 'test binary is not executable %s\n' "$bin" >&2
-        exit 2
-    fi
-done
-require_file "$DSIG_SOLANA_SBF_SO"
-require_file "$DREGG_PROGRAM_SO"
-for dir in "$ROW_TRANSFER" "$ROW_WITHDRAW" "$ROW_STANDARD"; do
-    require_file "$dir/row-proof.bin"
-    require_file "$dir/row-statement.bin"
-done
+if [[ ! -x $POOL5_CANCEL_TEST ]]; then
+    printf 'test binary is not executable %s\n' "$POOL5_CANCEL_TEST" >&2
+    exit 2
+fi
 
-run_control() {
-    local binary=$1 name=$2
-    printf 'Checking %s\n' "$name"
-    # libtest exits successfully if a renamed or missing test matched nothing.
-    "$binary" --exact "$name" --include-ignored --test-threads=1 --color never |
-        awk '{print} /^test result: ok\. 1 passed; 0 failed;/ {passed++} END {exit passed != 1}'
-}
-run_control "$ROW_STAGE_TEST" browser_rows
-run_control "$ROW_STAGE_TEST" altered_browser_rows
-run_control "$ROW_STAGE_TEST" sponsor_exit_turns
-run_control "$POOL5_CANCEL_TEST" coreceipt_cancel_and_reclaim_standard128
+name=coreceipt_cancel_and_reclaim_standard128
+printf 'Checking %s\n' "$name"
+# libtest exits successfully if a renamed or missing test matched nothing.
+"$POOL5_CANCEL_TEST" --exact "$name" --include-ignored --test-threads=1 --color never |
+    awk '{print} /^test result: ok\. 1 passed; 0 failed;/ {passed++} END {exit passed != 1}'

@@ -801,9 +801,6 @@ pub fn ix_zk_close_vk(verifier: &Address, writer: &Address, vk: &Address) -> Ins
     )
 }
 
-/// Experimental JSP2 row stage and permissionless continuation.
-pub mod row;
-
 pub mod payword;
 pub mod risk;
 pub mod compact;

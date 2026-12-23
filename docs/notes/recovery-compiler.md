@@ -4,7 +4,7 @@ A complete upload can be paid by a replacement. An incomplete upload
 permits cleanup and recovery of the unspent note. The same reserve
 cannot promise both jobs a full payment before their stages are known.
 
-The private [paired withdrawal](../../dreggference/crates/dreggference-node/tests/paired_departure.rs)
+The private paired withdrawal
 uses the Rust SDK reservation book, a Rust funding signer and a native
 Lean admission check. The browser supplies Everyday80 invoice proofs.
 The exercise uses local Solana test funds. The earlier Osaka and passkey
@@ -69,11 +69,11 @@ exercise. It has no guaranteed backup until the pair is bound.
 A service selling coverage before funding must reserve at that earlier
 point. Both deposits have already landed in this test.
 
-The [SDK book](../../dreggference/crates/dreggference-sdk/src/pool_tab/row/rescue.rs)
+The SDK book
 publishes a single successor through AnchorPortal. A competing allocation
 cannot take the amount released by narrowing the first hold between
 the two assignments. All writers must use the same rollback-protected
-directory. The [book controls](../../dreggference/crates/dreggference-sdk/src/pool_tab/row/rescue/tests.rs)
+directory. The book controls
 check process interruption around publication, retries, a one-lamport
 shortfall, cloned authority and separately assigned allowances.
 
@@ -135,30 +135,18 @@ substitute for a required proof. Omitted bodies imply no privacy
 guarantee. See [retention and replay](consensus-wave.md#authority-and-evidence-are-separate-inputs)
 for the additional cost of surviving a packet loss.
 
-## Run the wallet
+## The wallet run
 
-The [workshop gate](../../scripts/check-consensus-wave) runs the
-deterministic checks separately from the signed wallet. Use a private
-Linux checkout, offline Rust dependencies, a C compiler and an Agave
-4.5.0 `solana-test-validator` on PATH. Reserve loopback RPC 18892, faucet
-19892, gossip 21492 and the validator port range 21000–21100. The
-[web directory](../../dreggference/web/scripts/solana-rows.mjs) must have
-Node, Vite, Playwright, Chrome and matching browser vault WASM in public/.
-Set CHROME_CHANNEL if a different installed channel is required. Use a
-row-verifier build of dsig_solana_sbf.so for SBF v3.
+The paired withdrawal ran on a private Agave 4.5.0 validator with the row
+vault, and was deleted with it on 22 December 2026. The
+[workshop gate](../../scripts/check-consensus-wave) still runs the
+deterministic checks with `scripts/check-consensus-wave core`.
 
-```sh
-export DEPARTURE_WEB="$PWD/dreggference/web"
-export DSIG_SOLANA_SBF_SO=/absolute/path/to/dsig_solana_sbf.so
-scripts/check-consensus-wave core
-scripts/check-consensus-wave wallet
-```
-
-The binding controller and the funding signer are separate child
-processes lost at different points in the native wallet test. The supervisor,
+The binding controller and the funding signer were separate child
+processes lost at different points in that test. The supervisor,
 actor keys, private signed files, retained pins, validator history and
-wallet fixtures survive. The two transactions are independently spendable
-while valid. Their sequencing relies on the trusted supervisor. The book
-and the chain have separate commit points. Packet fees, timely observation,
-bounded inclusion and a canonical local store remain assumptions. This
-exercise has no independent finality proof or distributed reserve service.
+wallet fixtures survived. The two transactions were independently spendable
+while valid. Their sequencing relied on the trusted supervisor. The book
+and the chain had separate commit points. Packet fees, timely observation,
+bounded inclusion and a canonical local store remained assumptions. The
+exercise had no independent finality proof or distributed reserve service.

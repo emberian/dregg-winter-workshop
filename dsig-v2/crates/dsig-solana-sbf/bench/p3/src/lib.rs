@@ -10,6 +10,7 @@ pinocchio::program_entrypoint!(process, 2);
 
 #[cfg(feature = "rate8")]
 mod exit;
+mod basis;
 mod fold;
 mod merkle;
 

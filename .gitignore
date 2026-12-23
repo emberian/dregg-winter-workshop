@@ -954,8 +954,6 @@ dreggference/web/public/*.wasm
 /dsig-v2/crates/dsig-sheetpan/descriptors/transition_mixer.wprg
 /dsig-v2/crates/dsig-sheetpan/descriptors/transition_store.wprg
 /dsig-v2/crates/dsig-sheetpan/descriptors/transition_permutation.wprg
-/dsig-v2/crates/dsig-solana-wire/src/row_bank/word/jsp2_sbf.bin
-/dsig-v2/crates/dsig-solana-wire/src/row_bank/word/jsp2.bin
 /panzk/benchmarks/zklean_reproducible/bench_theorems.export
 /panzk/benchmarks/zklean_reproducible/one_add_one.export
 /panzk/crates/panzk-zkvm/descriptors/pool5_poi_d2.slbc

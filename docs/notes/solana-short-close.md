@@ -158,5 +158,5 @@ reader nevertheless derives its output count from the same calculation
 as the writer. Both timeout readers require the expiry slot. The
 processor and SDK derive the same lease nullifier. This test exercises
 depth 12 and 4 KiB v1 packets. The 1,904-byte public close exceeds
-the legacy packet budget in the [Agave wallet run](solana-agave-wallet.md).
+the legacy packet budget in the Agave wallet run.
 An already authorized worker can still lose to timeout at expiry.

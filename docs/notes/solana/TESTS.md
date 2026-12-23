@@ -7,8 +7,7 @@ needed. There is no scheduled CI job for these resources.
 
 ## Funded LiteSVM journeys
 
-Build the three SBF v3 images when absent. The verifier needs the
-row-verifier feature.
+Build the three SBF v3 images when absent.
 
 ```sh
 export DSIG_THREADS=2 RAYON_NUM_THREADS=2
@@ -18,7 +17,7 @@ images=$(mktemp -d)
 (cd dreggference/crates/dreggference-fill-adapter &&
   cargo-build-sbf --arch v3 -j2 --sbf-out-dir "$images")
 (cd dsig-v2/crates/dsig-solana-sbf &&
-  cargo-build-sbf --arch v3 -j2 --features row-verifier --sbf-out-dir "$images")
+  cargo-build-sbf --arch v3 -j2 --sbf-out-dir "$images")
 export DREGG_PROGRAM_SO="$images/dreggference_program.so"
 export DREGG_FILL_ADAPTER_SO="$images/dreggference_fill_adapter.so"
 export DSIG_SOLANA_SBF_SO="$images/dsig_solana_sbf.so"
@@ -30,13 +29,13 @@ Then run each case by exact name, one thread each:
 t='cargo test --locked -j4 -p dreggference-sdk'
 $t --test solana_origin -- --include-ignored --exact --test-threads=1 \
   open_solver_or_timeout competing_at_deadline origin_adapter::signed_checkpoint_settlement
-$t --test row_stage -- --include-ignored --exact --test-threads=1 \
-  row_reverse_order::intent_fixture::one_approval_under_competing_solvers sponsor_exit_turns
+$t --test vault_order -- --exact --test-threads=1 \
+  intent_fixture::one_approval_under_competing_solvers
 $t --test pool5_payword102_and_relayer_litesvm -- --include-ignored --exact --test-threads=1 \
   short_close_d12 payword_d12_sbf_collection_and_timeout independent_rfq_d12
 ```
 
-Check that libtest reports eight passed tests in total: an exact filter
+Check that libtest reports seven passed tests in total: an exact filter
 that matches nothing still exits successfully.
 
 ## What a pass covers
@@ -44,7 +43,7 @@ that matches nothing still exits successfully.
 | Local exercise | Required behavior |
 |---|---|
 | Solana origin | Solver payout or timeout, competing submissions at expiry, signed checkpoint settlement and proven absence under the fixture pin |
-| Wallet and sponsor | Competing solvers under one approval, both partially allocated stages closed under all four rival sweep combinations, sponsor exit budget of exactly 15,000 lamports and the exact returned balance |
+| Wallet | Competing solvers under one approval |
 | Pool5 D12 | Public collection and timeout each in one signed packet, both split withdrawals, full timeout withdrawal, private PayWord collection and timeout, bilateral RFQ and independent exits |
 
 Every signed packet is sent through the tests' `Cost` helper
@@ -74,16 +73,11 @@ Keccak transcripts intentionally differ.
 
 ## Separate tests with additional dependencies
 
-* [Browser intents](../../../scripts/check-solana-intents) runs the
-  EVM-to-Solana reverse order with local browser and vault artifacts. [Browser rows](../../../scripts/check-solana-rows)
-  exercises real Chrome proof production.
-* [Agave wallet](../solana-agave-wallet.md) starts a local validator.
-  The [direct bank gate](../solana-bank-gate.md) recorded actual local EVM
+* The [direct bank gate](../solana-bank-gate.md) recorded actual local EVM
   funding, payout and refunds over Run10; its Lean builds with `lake build BankGate`.
   The separate PanZK packet checks leave field arithmetic in Rust.
 * [Recovery](../check-recovery.sh) compares Lean and Rust short-receipt
-  observations and checks the wider continuation laws. [Service](../../../scripts/check-solana-service)
-  checks economic reasoning and Rust vectors.
+  observations and checks the wider continuation laws.
 
 The [forelog](FORELOG.md) lists journeys which still need a combined test.
 For each new journey, keep the successful run, a false input, an interruption,

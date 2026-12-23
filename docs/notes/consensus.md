@@ -93,7 +93,7 @@ After local acceptance, fill/empty print the [adapter](../../dreggference/crates
 account data as hex. DRGXCP01 || scope32 || block32 || chain8 BE ||
 vault20 || code32. The adapter still needs a read-only account owned by
 its checkpoint program. No account write, deployment or transfer here.
-The [reverse path](../../dreggference/scripts/reverse_origin.py) instead
+The reverse path instead
 hashes selected 197-byte records with program, genesis, PDA and outcome.
 A local publisher authorizes the tree via publish(bytes32). Its outcome
 time and EVM clock do not authenticate a slot, bank, account completeness

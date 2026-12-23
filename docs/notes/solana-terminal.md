@@ -25,7 +25,7 @@ remote finality or production security follows from this exercise.
 
 ## What was bought
 
-The [native SOL test](solana-rows.md) starts with deposits of 75 and
+The native SOL test starts with deposits of 75 and
 25 million lamports. A browser spends two private inputs and creates
 commitments for 70 million to the recipient, 30 million change and a
 zero fee slot. Fresh browser processes independently withdraw the two
@@ -71,9 +71,7 @@ retries. Stage balances can be recycled sequentially. Add overlapping
 stages if several users are in flight. Add the actual principal,
 applicable durable reserve and fees to budget cash on hand.
 
-For new proof
-measurements run `scripts/check-solana-rows` and repeat with
-`--standard128` using the [local prerequisites](solana-rows.md).
+The verifier and its runner were deleted on 22 December 2026.
 
 * The [Coinbase Exchange ticker](https://docs.cdp.coinbase.com/api-reference/exchange-api/rest-api/products/get-product-ticker)
   for SOL-USD returned $56.30, trade 366656013 at 13:56:02 UTC.
@@ -97,7 +95,7 @@ measurements run `scripts/check-solana-rows` and repeat with
 
 ### What survives a spend
 
-[On-chain storage](../../dsig-v2/crates/dsig-solana-wire/src/row_vault.rs)
+On-chain storage
 has four distinct lifetimes.
 
 | Object | Data bytes | Minimum lamports at snapshot | Lifetime |
@@ -108,13 +106,13 @@ has four distinct lifetimes.
 | Nullifier marker | 8 | 350,200 | Two per spend |
 | Everyday80 transfer stage | 221,709 | 571,230,275 | Until closed |
 
-The [vault](../../dsig-v2/crates/dsig-solana-sbf/src/vault.rs) has no
+The vault has no
 reclaim path for its history and spend markers. Those balances remain
 tied up. The two tiny markers alone immobilize 700,400 lamports, over
 2.8 times the 250,000 lamports in base fees. A verifier that magically
 fit into one packet would still face this bill if custody stayed the same.
 
-The [stage](../../dsig-v2/crates/dsig-solana-wire/src/row_stage.rs)
+The stage
 uses 88 header bytes, 509 statement bytes, 77,216 proof bytes and
 143,896 work bytes. Initialization funds its final size even as it
 grows incrementally. At this price a single $5 rent-exempt account
@@ -136,7 +134,7 @@ It does not bound a compiler that also removes products.
 Factoring binary incidence matrices, lowering the WordAnd plan to
 1,746 products, specializing field multiplication and sharing equality
 and projection work helped more. On the same 77,072-byte browser proof
-the full [verification control](solana-rows.md) fell from 53,021,374
+the full verification control fell from 53,021,374
 to 34,435,798 CU. This control stops before custody. The funded transfer
 above uses a different 77,216-byte proof.
 
@@ -208,7 +206,7 @@ loses old roots or makes ordinary recovery dependent on another client.
 
 ## Experiment 2 · Who supplies the $32?
 
-A dedicated [rent reserve](solana-rent-lease.md) now pays for the
+A dedicated rent reserve now pays for the
 temporary proof account in the local native row experiment. A protocol
 sponsor funds a system account derived from its own key, a specific
 writer, a deadline and the verifier program. Its balance limits
@@ -233,7 +231,7 @@ the tail after payer departure. Those metrics determine whether a sponsor
 can offer immediate service at a small fee. A signature fee alone
 cannot price an indefinitely stranded stage.
 
-The [prefix code](../../dsig-v2/crates/dsig-solana-wire/src/row_prefix.rs)
+The prefix code
 now saves 39,264 bytes by reusing consumed proof bytes and retaining
 only the final 21 frames during binding. [Measurements and equations](solana-row-compiler.md)
 show where further savings would have to come from. It expands 578 coefficients

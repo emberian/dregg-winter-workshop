@@ -16,7 +16,7 @@ All experiments below use local signers, fixtures and private validators.
 
 | Question | First discriminating run | What counts as progress |
 |---|---|---|
-| Can the browser order pay through bank evidence? | Take the [fresh 169-byte invoice](../solana-agave-wallet.md) from approval through funded ETH escrow and Agave capture. Remove the local root publisher. Restart after the first confirmed bank page and let a different fee payer finish. | Match all 197 marker bytes, pay the quoted solver exactly once, withdraw and spend onward in a fresh browser. Refuse another order's genuinely certified bank. Repeat on expiry. Identify which bank and validator pins the reader still trusts. |
+| Can the browser order pay through bank evidence? | Take the fresh 169-byte invoice from approval through funded ETH escrow and Agave capture. Remove the local root publisher. Restart after the first confirmed bank page and let a different fee payer finish. | Match all 197 marker bytes, pay the quoted solver exactly once, withdraw and spend onward in a fresh browser. Refuse another order's genuinely certified bank. Repeat on expiry. Identify which bank and validator pins the reader still trusts. |
 | Can Solana accept the Ethereum checkpoint itself? | Feed a verified execution payload into the [retained-tip reader](../solana-history.md). First check a historic header through committee rotation. Separately run a local fill and proven absence under the same adapter. | Replace the administrative checkpoint write with checked succession. Reject an unrelated network, stale or conflicting update and a pre-expiry gap. Withhold the archive and require a visibly pending reservation, then resume without double payment. A historic mainnet header cannot authorize a local payment. |
 | Can a worker recover after unrelated work? | Close a [short lease](../solana-short-close.md), lose the transaction history and both submitting processes, and append unrelated notes. Give each owner just its retained rights and independently authenticated state. | Reconstruct the split and two paths, or identify precisely the missing siblings and price a recovery service. Withdraw independently in both orders. Refuse a stale spent lookup paired with a newer root. Keep public and private lease disclosure distinct. |
 | Can a recipient exit without SOL? | Benchmark a dedicated one-input exit against both exits in the 149-packet split. Reuse [Exit2's](../p3-exit.md) schedule ideas only where Pool5 ownership, nullifiers and commitments agree. Drop the sponsor after it funds the stage. | A replacement finishes without another user signature or debit. Reconcile sponsor principal, earned fee, abandonment, first-use rent and residual accounts. Report 4 KiB v1 signed packets, all cranks, total and peak CU. Keep the individual exit live without a batch. |
@@ -67,7 +67,7 @@ if we spend it all there. The remaining equations need room too.
 [The local gate](../solana-bank-gate.md) replaced the independent root
 signer for three replayed orders. The path version checked all three
 for 82.64M gas with deployment. It is not wired into the separate fresh
-[Agave browser journey](../solana-agave-wallet.md). The [obligations
+Agave browser journey. The [obligations
 register](OBLIGATIONS.md) describes the remaining assumptions.
 
 | Next experiment | Acceptance condition |

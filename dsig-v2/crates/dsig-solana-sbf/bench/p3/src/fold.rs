@@ -1,9 +1,7 @@
 //! Differential P3 STIR arithmetic benchmark. Draws, authenticated rows and
 //! reference answers come from the host. No transcript or commitment authority.
-use dsig_solana_wire::{
-    field::{Ext3, GF2_64, PreMulExt3, PreMulGf64, SlabExt},
-    row_tree::suffix::tower_word,
-};
+use crate::basis::tower_word;
+use dsig_solana_wire::field::{Ext3, GF2_64, PreMulExt3, PreMulGf64, SlabExt};
 use pinocchio::{ProgramResult, error::ProgramError};
 
 use crate::{DRAWS, N0, N1, N2, ROW_BYTES, SHAPE};

@@ -75,7 +75,7 @@ public blocks against the caller's expectations before funding a stage.
   exercises both outbox rails. The 14,848-byte header-fold evidence fits
   four packets. The payout checks the recipient, amount and root again
   at consumption. A failed last packet rolls back its verification step.
-* [JSP2](solana-rows.md) uses a different, experimental proof and a
+* JSP2 uses a different, experimental proof and a
   separately funded native SOL pool. Its smaller opening cannot be
   substituted for the existing Token-2022 spend receipt.
 

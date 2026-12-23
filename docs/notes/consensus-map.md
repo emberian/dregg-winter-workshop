@@ -46,7 +46,7 @@ persistence pattern without silently promoting the stream.
   It also enforces the domain cap. The SDK already builds both variants.
 * [The Lean EVM bridge](../../dreggference/lean/Dreggference/Evm/DreggFiSpineBridge.lean)
   derives the statement for `settleSpineTipVerified` and calls the proof
-  verifier. [ReverseOrigin](../../dreggference/scripts/ReverseOrigin.sol.in)
+  verifier. ReverseOrigin
   currently authorizes its bank root through a signer. Trace how the
   authenticated target outcome enters that exact statement and discharges
   the [interchain model's VerifyRel](../../dreggference/lean/Dreggference/InterchainConservation.lean).

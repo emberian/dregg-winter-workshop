@@ -261,7 +261,7 @@ def settles (r : Request) (x : Image) :=
   if r.kind == 1 then stamp x ≤ expiry r && r.payee != zeros 20
   else r.kind == 2 && stamp x > expiry r && r.payee == zeros 20
 
-/-- Same packed fields and big-endian amount bounds as row_order::Order::parse.
+/-- Same packed fields and big-endian amount bounds as vault_order::Order::parse.
 The receiver still has to source these terms from a live funded order. -/
 def termsOK (x scope : Bytes) : Bool :=
   let field := fun (offset n : Nat) => (x.drop offset).take n

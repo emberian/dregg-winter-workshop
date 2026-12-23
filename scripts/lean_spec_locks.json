@@ -108,12 +108,6 @@
         "reason": "`admit` is a structure field (`admit : AdmitOk pubIo ...`, the envelope's admission fact) and its use `ok.admit`, not the tactic. Renaming the field removes this entry."
       },
       {
-        "file": "dreggference/lean/Dreggference/RowService/Liveness.lean",
-        "token": "admit",
-        "max": 9,
-        "reason": "`admit` is the row-service admission predicate `Liveness.admit` and its uses, not the tactic."
-      },
-      {
         "file": "panzk/lean/PanZk/Bushel/ProofRepository.lean",
         "token": "admit",
         "max": 7,

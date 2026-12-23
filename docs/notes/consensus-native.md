@@ -257,7 +257,7 @@ below remains independent of the wallet and the funded bank runs.
   the pin survive, losing the signer after submission is recoverable. A pruned
   transaction and an expired blockhash leave the hold unresolved. A balance
   alone cannot identify a particular transfer.
-* The [SDK book](../../dreggference/crates/dreggference-sdk/src/pool_tab/row/rescue.rs)
+* The SDK book
   replays its local history on each operation. Checkpointed state needs a
   verified prefix, head comparison and concurrency tests before scaling this
   beyond the short purse. The book and chain do not commit atomically.

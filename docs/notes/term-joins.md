@@ -8,7 +8,7 @@ EVM execution and wallet approval remain separate obligations.
 
 Changing packed byte 375 from `b3` to `b2` changes intent `12366494…`
 to `5b5a1248…` and changes the outcome PDA. Both runs through the actual
-[Origin.prepare](../../dreggference/scripts/reverse_origin.py) put the
+Origin.prepare put the
 same 48 bytes in the bus. The fixture's bus is
 `Keccak256(program || genesis || target_scope) || invoice_pin[:16]`.
 It identifies neither the order nor an invocation. The second order is

@@ -13,7 +13,7 @@ the original outcome on a private validator.
 
 An archived mainnet block opens to a bank hash. Separately, captured
 local banks open to the record format consumed by
-[ReverseOrigin](../../dreggference/scripts/ReverseOrigin.sol.in).
+ReverseOrigin.
 We lack the changed account data for that mainnet bank, a proof of this
 relation on Ethereum, and live settlement. The current `publish(bytes32)`
 authority still decides which outcomes are accepted.
@@ -161,23 +161,23 @@ and its history, or prove the relevant loader, deployment and upgrade
 history. An owner public key alone cannot establish historical code.
 
 1. Derive the canonical pool PDA from `JSP2SOL1`, genesis and tier under
-   that program. Check the [scope](../../dsig-v2/crates/dsig-solana-wire/src/row_vault.rs)
+   that program. Check the scope
    against T. Set `id = Keccak256("DRGXC/TERMS/v1" || T)` and derive the
    outcome PDA from `JSP2REV1` and id. Check the stored pin against the
    hash of `program || genesis || PDA`. A maker-supplied address alone
    cannot choose which record counts.
 2. From the authenticated positive changes, require this key, program
-   owner, non-executable flag and [101 bytes](../../dsig-v2/crates/dsig-solana-wire/src/row_order.rs).
+   owner, non-executable flag and 101 bytes.
    Decode `JSP2REV1 || id32 || kind1 || timeBE8 || payer32 || payee20`.
    Require a nonzero payer. Fill requires kind 1, time ≤ expiry and
    nonzero payee. Expiry requires kind 2, time > expiry and zero payee.
-   [settle_order](../../dsig-v2/crates/dsig-solana-sbf/src/vault.rs)
+   settle_order
    takes Solana Clock time, requires an uninitialized marker and performs
    the invoice-bound deposit on fill, atomically. A later top-up keeps
    the original outcome time. Never substitute the footer time, EVM
    time or an observation deadline. Missing evidence leaves escrow open.
 3. Prepend the pin preimage to the 101 bytes. The result is the exact
-   197 bytes consumed by [ReverseOrigin.relay](../../dreggference/scripts/ReverseOrigin.sol.in).
+   197 bytes consumed by ReverseOrigin.relay.
    A singleton uses `Keccak256("JSP2REV1/ACCOUNT/v1" || record)`, index
    zero and an empty branch. Require a verifier-gated root in place of
    the signer path, binding network, deployment policy, accepted block,

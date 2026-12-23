@@ -150,7 +150,7 @@ here bound mobile performance. Cold work is still linear in history.
    Its 7.81M receipt cannot be applied to these balances. The
    [Hankel checks](smallwood-hankel.md) concern part of a different
    argument. Price full openings, masking, routing and delivery together.
-2. **Solana.** The [native invoice experiment](solana-invoice.md)
+2. **Solana.** The native invoice experiment
    already demonstrated a fresh-wallet onward payment, independent
    exits and sponsorship. Its signal about real output count differs
    from fixed-envelope delivery. Measure signed bytes, peak CU,

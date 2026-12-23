@@ -11,7 +11,7 @@ resolver = "2"
 crate-type = ["cdylib"]
 
 [dependencies]
-dsig-solana-wire = { path = "../../../dsig-solana-wire", default-features = false, features = ["row-verifier"] }
+dsig-solana-wire = { path = "../../../dsig-solana-wire", default-features = false }
 pinocchio = { version = "0.12", default-features = false }
 
 [profile.release]

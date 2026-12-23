@@ -107,20 +107,6 @@ The public close discloses the terms and both outputs. No cost ratio
 here establishes equivalent privacy. The older RFQ and short-close
 controls do not depend on the new browser or billing code.
 
-Run `scripts/check-solana-intents` from a warmed checkout, as in
-the [earlier replay](AFTLOG.md#replay). To vary the reverse order use
-the built row_stage binary with the matching verifier, Chrome, Playwright,
-Foundry and the web dependencies from the current lockfile.
-
-```sh
-DSIG_THREADS=2 python3 -B dreggference/scripts/reverse_order.py \
-  --row-test "$ROW_STAGE_TEST_BINARY" --branch fill \
-  --net-lamports 13000000 --wei-per-lamport 15000000 \
-  --solver-fee-wei 200000000000000 --max-debit-wei 1500000000000000
-```
-
-That case delivered 13M net. A cap below the approved escrow, or a
-service quote below the cold pool's rent and signature allowance, is
-refused before funding. These local tests assume the signed checkpoint
-represents the correct chain history. They leave physical passkey
-custody, remote finality and guaranteed inclusion unproved.
+The rehearsal of the reverse order and its runner were deleted with the
+row vault on 22 December. The order now deposits into a SolanaSquared vault
+([named invoices](../solana-named-invoice.md)).

@@ -6,7 +6,6 @@ license = "AGPL-3.0-or-later"
 description = "Zero-alloc #![no_std] SolanaKeccakSlab post-quantum ZK verifier core, wire codecs, and host prover shared between dsig-solana-sbf and host SDKs."
 
 [features]
-row-verifier = []
 default = []
 # Host prover and staging helpers (`alloc` keeps wasm32 builds thread/libc-free).
 std = ["dsig-field/alloc"]

@@ -55,7 +55,7 @@ different requests to the compiler.
 
 ### A callback can be reconstructed after the event
 
-The [reverse harness](../../../dreggference/scripts/reverse_origin.py)
+The reverse harness
 currently builds its 48-byte bus value from the deployment, target scope
 and invoice pin. The [forward fixture](../../../dreggference/crates/dreggference-sdk/tests/support/named_forward.rs)
 commits a nonce under SOL-ETH1. The [reverse observer](../../../dreggference/crates/dreggference-sdk/tests/support/intent_fixture.rs)
@@ -111,12 +111,12 @@ or a new proof system to test recovery.
    create a new observation tied to the original right. It must never
    create another reservation or make a local refund spendable.
 
-**Run** `scripts/check-solana-intents` with a directory rotation,
+**Run** the EVM-to-Solana order with a directory rotation,
 two recovered controllers, lost funding reply, lost terminal reply,
 expired local watch and replacement solver. Restore from an independent
 guard and refetch state. Require one debit, one authoritative outcome,
-a separately observed collection when needed, and an independent exit.
-The SDK already distinguishes pending collection in
+and an independent exit.
+The SDK already distinguishes an escrow that closed from one whose record is known in
 [resume_reverse](../../../dreggference/crates/dreggference-sdk/src/payment_intent/reverse.rs).
 A clock advance or a missing archive must never manufacture evidence.
 
@@ -148,11 +148,11 @@ keep the current format and document the irreducible archive dependency.
 
 ### C. Compile one decision into more than one backend · Solana, proof
 
-Use [Order::accepts and Outcome](../../../dsig-v2/crates/dsig-solana-wire/src/row_order.rs)
+Use Order::accepts and Outcome
 as the differential reference. Generate a pure decision over the exact
 101 bytes, expected intent and deadline. Compare Lean evaluation, emitted
 sBPF, a Lean-emitted SemBook and the checks inside
-[ReverseOrigin.relay](../../../dreggference/scripts/ReverseOrigin.sol.in).
+ReverseOrigin.relay.
 Keep deployment and account authentication as explicit inputs to the
 caller. Extend to invoice, scope, amount and deposit commitment only after
 the pure branch agrees. Require actual integration into two consumers
@@ -184,7 +184,7 @@ a combined build. Run a syscall-free generated kernel through trjitt
 Check loaded text, input serialization, return, writes, status and CU.
 A compiler theorem about emitted code does not certify a separate Rust ELF.
 
-Next replay [settle_order](../../../dsig-v2/crates/dsig-solana-sbf/src/vault.rs)
+Next replay settle_order
 with explicit Clock bytes, program-derived addresses, rent, memory,
 Keccak and system-program CPI. Replace trjitt's deterministic default
 Clock for this experiment. Exercise a prefunded marker, failing deposit,

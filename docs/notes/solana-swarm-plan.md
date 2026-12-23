@@ -46,12 +46,12 @@ implementation or reach something previously confined to a test.
 
 | Source and second consumer | First test that could disprove the reuse |
 |---|---|
-| [Row market and risk](../../dreggference/crates/dreggference-sdk/src/pool_tab/row/market.rs) → [PayWord journal](../../dreggference/crates/dreggference-node/src/chain/payword.rs) → dispute responders | Kill after recording the maximum expense and before confirmation. Reopen with an unresolved packet. Do not let a second job spend the same headroom. |
+| Row market and risk → [PayWord journal](../../dreggference/crates/dreggference-node/src/chain/payword.rs) → dispute responders | Kill after recording the maximum expense and before confirmation. Reopen with an unresolved packet. Do not let a second job spend the same headroom. |
 | [Pool5 path refresh](pool5-path-refresh.md) → wallet, auction seller, dormant worker | Apply one update to all three. Check each old prefix and new root locally. Membership alone cannot establish unspent status, available balance or finality. |
 | [ServiceWatch](../../dreggference/crates/dreggference-sdk/src/service_watch.rs) + [Dragon's Breath](market-delivery.md) → proof jobs and service operators | Hand off while the previous actor still has a valid receipt. Reject a stale transfer after a more recent one was accepted. An absent voucher must not become an idle declaration. |
 | [Proof repository](proof-repository.md) + [search delivery](proof-delivery.md) → paid upgrades and checking | Keep theorem identity stable across alternate proofs. Alter one imported assumption. A published checkpoint must not authorize the new theorem. |
 | [Grant controls](market-grants.md) → application budget for a wallet, worker or game bounty | Deliver twice during and after challenge. Check actual balance changes separately from proof acknowledgements. Never convert voucher formats by relabeling them. |
-| [Lean service checks](solana-service-proofs.md) → timeout, court and EVM challenge roles | Run each signed failure trace through the corresponding model. Require the same refusal, fee, state and eligible next action. Reuse the strategic theorem only after discharging its premises. |
+| Lean service checks → timeout, court and EVM challenge roles | Run each signed failure trace through the corresponding model. Require the same refusal, fee, state and eligible next action. Reuse the strategic theorem only after discharging its premises. |
 | [Shared openings](shared-openings.md) → inference, recursive checking and batch claims | Choose different public points against the same table. Require parity against the individual checks. Do not reuse hiding randomness or a single-use private prover state. |
 | [SBF layout work](solana-row-compiler.md) → EVM and recursive readers | Rebuild from one canonical descriptor. Differential-check addresses, transcript and all bank outputs before granting authority to any cheaper route. |
 

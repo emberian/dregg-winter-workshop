@@ -8,8 +8,6 @@
 //! * `OP_FINALIZE_EPHEMERAL_CLOSE` returns the receipt of a checked stage and refunds the stage; `OP_CLOSE_STAGE` gives one up.
 
 use dsig_solana_accounts::{BAD, STATE, close_and_refund, create_pda_funded, credit, key as key_account, rd_u16, rd_u32, wr_u16, wr_u32};
-#[cfg(feature = "row-verifier")]
-use dsig_solana_accounts::{rd_u64, wipe_close_and_refund};
 use pinocchio::{
     AccountView, Address, ProgramResult, Resize,
     error::ProgramError,
@@ -74,26 +72,8 @@ fn read_verified_stage(
     Ok((vk_d, st_root, batch_count, tier, proof_len))
 }
 
-#[cfg(feature = "row-verifier")]
-#[path = "row.rs"]
-mod row;
-#[cfg(feature = "row-verifier")]
-#[path = "vault.rs"]
-mod vault;
-
 pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> ProgramResult {
     let (&op, data) = ix.split_first().ok_or(BAD)?;
-    #[cfg(feature = "row-verifier")]
-    if (crate::row_stage::INIT..=crate::row_stage::CLOSE).contains(&op) {
-        return row::process(id, accounts, op, data);
-    }
-    #[cfg(feature = "row-verifier")]
-    if matches!(
-        op, crate::row_vault::DEPOSIT | crate::row_vault::SPEND | crate::row_vault::SPLIT_FEE
-            | crate::row_order::FILL | crate::row_order::EXPIRE
-    ) {
-        return vault::process(id, accounts, op, data);
-    }
     match (op, accounts) {
         // OP_INIT_STAGE: [salt:32][statements_root:32][batch_count:u16][tier:u8][proof_len:u32][optional compact layout:u8]
         // accounts = [writer (signer), vk_pda (ro), stage_pda (mut), system_program]

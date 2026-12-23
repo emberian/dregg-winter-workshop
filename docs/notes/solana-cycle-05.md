@@ -19,12 +19,12 @@ seller recovery and paid proof delivery experiments their own schedules.
 
 ## 1A · A repeatable wallet
 
-The [Chrome fixture](../../dreggference/web/scripts/solana-rows.mjs)
+The Chrome fixture
 opens the recipient in the sender's script and uses fixed indices and
 salts. Its one-input exits use the same dummy note and index. The
 [WASM vault](../../panzk/crates/panzk-passkey-wasm/src/pool5.rs#L615)
 fills credentials for both inputs, the [witness](../../dreggference/crates/dreggference-wire/src/pool5_joinsplit_evm.rs#L615)
-derives both nullifiers, and the [vault](../../dsig-v2/crates/dsig-solana-sbf/src/vault.rs)
+derives both nullifiers, and the vault
 marks both spent. Those fixture defaults would repeat the dummy
 nullifier if the same owner made another single-input spend in that
 pool. Confirm it in preview before paying for a proof.
@@ -35,12 +35,12 @@ pool. Confirm it in preview before paying for a proof.
   private salts per distinct operation, preserve them and the actual
   proof across retries. Compare both markers and all outputs in preview.
 * Extract the pure invoice lookup from [the EVM snapshot reader](../../dreggference/web/src/evm-snapshot.ts).
-  In the [Solana SDK](../../dreggference/crates/dreggference-sdk/src/pool_tab/row.rs)
+  In the Solana SDK
   retain the authenticated publication positions and roots already
   checked while reconstructing the prefix. Enumerate every matching
   commitment and check each candidate's index-specific nullifier.
   The paid transfer uses the memo for the complete fee address.
-* Extend `scripts/check-solana-rows --paid` with a separate, reusable
+* Extend the paid row run (deleted on 22 December) with a separate, reusable
   local runner. Shift the invoice position through concurrent appends,
   lose the sender's reference, and let the recipient find it and pay a
   third wallet. Exercise two same-owner spends, a spent first duplicate,
@@ -263,7 +263,7 @@ fees lost on failed attempts, capital at peak and final balances by role.
 
 | Area | First existing test or runner | New observation |
 |---|---|---|
-| Wallet | `scripts/check-solana-rows --paid` | Repeated single-input payments and a third owner after cold recovery |
+| Wallet | the paid row run, since deleted | Repeated single-input payments and a third owner after cold recovery |
 | Journal | `dreggference-node --lib` filter `chain::payword` plus SDK `market_delivery` | Replay the lost reply under a new controller with unchanged risk hold |
 | D12 and RFQ | SDK test `pool5_payword102_and_relayer_litesvm`, filters `joinsplit_d12_banked`, `payword_d12_sbf_collection_and_timeout` with ignored tests enabled | Freeze at each legal byte frontier, then independently prove both RFQ legs |
 | Seller | SDK test `funded_pool5`, filter `partial_fill_reopens_both_assets` | Buyer and seller see the right assets and close out all liabilities |

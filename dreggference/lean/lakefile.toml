@@ -93,11 +93,6 @@ name = "evm-read-slab"
 srcDir = "../research/evm-read"
 root = "Slab"
 
-# The row-service vectors scripts/check-solana-service compares with the Rust.
-[[lean_exe]]
-name = "row-service-vectors"
-root = "RowServiceVectors"
-
 # The S03 and ExitP graphs, tapes and gate-form digests, which the library build
 # compares with their definitions (Dreggference.Evm.P3GraphPins).
 [[lean_exe]]

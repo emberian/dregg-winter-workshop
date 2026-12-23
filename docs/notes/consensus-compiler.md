@@ -66,7 +66,7 @@ proof cannot allocate another [single-use right](authority-plans.md).
 
 ## Calculate the capital needed to leave
 
-In the [Agave wallet run](solana-agave-wallet.md), two roles finished
+In the Agave wallet run, two roles finished
 profitable but each began with 10 million lamports of working capital.
 A stage held 1,548,941,040 lamports of rent. Compute a minimum starting
 balance per role at each failure point, counting locked rent as unavailable,

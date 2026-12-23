@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Use a private checkout. Wallet, join and joined start local validators.
+# Use a private checkout.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export CARGO_BUILD_JOBS=2 DSIG_THREADS=2 RAYON_NUM_THREADS=2 SOLANA_RAYON_THREADS=2 TOKIO_WORKER_THREADS=2
@@ -63,7 +63,7 @@ linked_finality() (
 if [[ $# == 0 ]]; then set -- core; fi
 for mode in "$@"; do
     case "$mode" in
-        core|history|wallet|routes)
+        core|history|routes)
             (cd consensus && run lake build) ;;
     esac
     case "$mode" in
@@ -76,7 +76,6 @@ for mode in "$@"; do
             build --bin policy-history
             run "$bin/policy-history" tree
             run "$bin/policy-history" consensus/policy/fixture consensus/policy/receiver.json --compiler "$lean_bin"
-            require_tests book -p dreggference-sdk --lib -- pool_tab::row::rescue::
             require_tests rescue -p dreggference-node --lib -- chain::payword::rescue::
             require_tests cut -p dreggference-node --lib -- --ignored defense_journal::cut:: ;;
         history)
@@ -93,11 +92,6 @@ for mode in "$@"; do
             export HISTORY_WATERMARKS
             require_tests meter -p dreggference-node --lib -- \
                 --ignored --exact stream_dispute::tests::meter::signed_opening_after_policy_change ;;
-        wallet)
-            : "${DEPARTURE_WEB:?}" "${DSIG_SOLANA_SBF_SO:?}"
-            require_tests wallet -p dreggference-node --test paired_departure -- \
-                --ignored signed_paired_departure
-            grep -q 'test result: ok. 2 passed' "$out/wallet.log" ;;
         routes)
             : "${RUN10_NATIVE:?}" "${PUBLIC_AGENT_FIXTURES:?}" "${RUN10_APPROVED:?}" "${FROZEN_CERT:?}" "${BANK_XOF:?}"
             check --bin route-compare -- --include-ignored --test-threads=1
@@ -107,23 +101,6 @@ for mode in "$@"; do
                 "$lean_bin/select" --save "$out/selected" > "$out/routes.json"
             run env -i PATH=/nonexistent FROZEN_CERT="$FROZEN_CERT" BANK_XOF="$BANK_XOF" \
                 "$bin/route-compare" resume "$out/selected" "$pin" --limit 20364 ;;
-        join|joined)
-            : "${DSIG_SOLANA_SBF_SO:?}" "${FROZEN_CERT:?}"
-            mode_flag=--open-code
-            if [[ $mode == joined ]]; then
-                : "${BANK_XOF:?}"
-                mode_flag=--joined
-                BANK_XOF=$(realpath "$BANK_XOF")
-                export BANK_XOF
-            fi
-            FROZEN_CERT=$(realpath "$FROZEN_CERT")
-            DREGGFERENCE=$(realpath "${DREGGFERENCE:-dreggference}")
-            export FROZEN_CERT DREGGFERENCE
-            build --bin bank-capture --bin bank-export --bin bank-join
-            run cc -shared -fPIC consensus/agave/loopback.c -ldl -o "$out/loopback.so"
-            cp "$DSIG_SOLANA_SBF_SO" "$out/program.so"
-            driver=$(realpath "$bin/bank-join")
-            (cd "$out" && run "$driver" "$mode" "$mode_flag") ;;
         bank)
             : "${FROZEN_CERT:?}"
             build --bin bank-replay
@@ -148,6 +125,6 @@ for mode in "$@"; do
                 run "$bin/epoch-authority" "$out/client/checked" "$out/client/schedule" \
                     "$native" "${EPOCH_SNAPSHOT:?}" "${EPOCH_BLOCKS:?}" --controls
             fi ;;
-        *) echo "usage: scripts/check-consensus-wave [linked core history wallet routes bank join joined eth quorum authority vectors]" >&2; exit 2 ;;
+        *) echo "usage: scripts/check-consensus-wave [linked core history routes bank eth quorum authority vectors]" >&2; exit 2 ;;
     esac
 done

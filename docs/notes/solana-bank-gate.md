@@ -1,7 +1,7 @@
 # Who decides whether the ETH escrow pays?
 
 **Local result, 15 December 2026.** On private Osaka Anvil, the original
-[ReverseOrigin](../../dreggference/scripts/ReverseOrigin.sol.in) constructor
+ReverseOrigin constructor
 received the address of [BankGate](../../dreggference/scripts/bank_gate/BankGate.sol)
 as its immutable publication authority. Sending a root from the earlier
 signer failed. A courier without a validator or publisher key supplied
@@ -12,7 +12,7 @@ of two separate makers. A refund is counted only after collection.
 The runner funded fresh
 escrows with exactly the terms of [local Agave 4.5.0 captures](frozen-bank.md).
 It used historical test nonces and the matching local EVM scope. This is
-replay of known orders on a new private chain. The [WebAuthn order](solana-agave-wallet.md)
+replay of known orders on a new private chain. The WebAuthn order
 still uses a separate trusted RPC publisher. No live bridge is running.
 
 **Later Run10 update.** The [joint bank experiment](solana-bank-joint.md)
