@@ -57,7 +57,7 @@ MERGED_S = 1500                                      # the run of one executable
 SLOW_S = 90                                          # a light gate that took longer leaves the batches
 HEAVY_MEM, HEAVY_S = "48G", 3 * 3600
 WIDE_S = 3600                                        # gates of a feature set are built this often
-ARTIFACT_WAIT_S = 15 * 60                            # a batch waits this long for the newest artifacts
+ARTIFACT_WAIT_S = 60 * 60                            # a batch waits this long for the newest artifacts
 GATES = "scripts/integrator-gates.tsv"
 
 # No sccache: the targets here are kept, and the box's one sccache server shares a single job limit
@@ -454,14 +454,15 @@ def job_key(src, job, commit, keys, trees):
     return sha("\n".join(parts))
 
 
-# Jobs that take the better part of an hour: emitted after the others are stored, so that no batch
-# waits for them.
-LONG_JOBS = {"dregg/evm-block26651203"}
+# Jobs no batch waits for: one that takes the better part of an hour, and the optimised wasm packages,
+# which no gate reads. They are emitted after the others are stored.
+LATER_JOBS = {"dregg/evm-block26651203", "panzk/passkey-wasm", "dregg/flappy-wasm", "dregg/hfhss-wire-wasm", "hfhss/wire-wasm",
+              "dragons/studio-wasm"}
 
 
 def emit(commit, long=False):
     """Bring the Lean tree's artifacts to `commit` and store them in ARTS. The tree is claimed.
-    True when a job of LONG_JOBS is stale and was left for a second call with long=True."""
+    True when a job of LATER_JOBS is stale and was left for a second call with long=True."""
     src, d = LEAN / "src", LOOP / "logs" / f"emit-{time.strftime('%m%d-%H%M%S')}-{commit[:9]}"
     jobs = art_jobs(src)
     # The emitters of each project that changed since they were last built, one lake call a project.
@@ -494,9 +495,9 @@ def emit(commit, long=False):
         if old.get("key") != k or old.get("sig") != outputs_sig(src, j):
             stale.append(n)
     stale = list(dict.fromkeys(stale))
-    later = [n for n in stale if n in LONG_JOBS]
+    later = [n for n in stale if n in LATER_JOBS]
     if not long:
-        stale = [n for n in stale if n not in LONG_JOBS]
+        stale = [n for n in stale if n not in LATER_JOBS]
     failed = {}
     if stale:
         doing("lean", f"emitting {len(stale)} of {len(jobs)} artifact jobs at {commit[:9]}")
@@ -685,53 +686,85 @@ def resolve(src, commit, g):
     return g
 
 
-def build(src, commit, gates, d):
-    """Every executable the gates need: one cargo call for each manifest and feature set. Returns
-    {(package id, features, kind, name): executable}, the errors of what did not compile, by the
-    same key, and the errors of each package's library."""
+FAILED = re.compile(r"could not compile `([\w-]+)`(?: \((lib test|lib|bin|test|example|build script|bench)(?: \"([^\"]+)\")?(?: test)?\))?")
+
+
+def build(src, commit, gates, d, crates, ws, last):
+    """Every executable the gates need, one cargo call for each manifest and feature set. `crates` are
+    all workspace crates the gates file names: the call without features always selects the same ones,
+    because Cargo unites the features of the crates it is called for, and another selection is another
+    build of most of the workspace.
+
+    `cargo test --no-run` starts nothing new after its first error. So a test, example or binary that does
+    not compile is left out and the rest built again; for a library the caller first tries other files,
+    and in its `last` round the crate and all that is built from it are left out.
+
+    Returns {(package id, features, kind, name): executable}, what did not compile under the same keys,
+    {crate: kinds that failed} for libraries, and the packages that compiled."""
     groups, exe, err, libs, compiled = {}, {}, {}, {}, set()
     for g in gates:
-        groups.setdefault((g["manifest"], g["features"]) + ((g["crate"],) if g["features"] else ("",)), []).append(g)
-    for n, ((man, feat, _), gs) in enumerate(sorted(groups.items())):
-        sel = [] if man == "Cargo.toml" else ["--manifest-path", man]
-        if man == "Cargo.toml":
-            for c in sorted({g["crate"] for g in gs}):
-                sel += ["-p", c]
-        want = sorted({t for g in gs for t in g["targets"]})
-        if any(k == "lib" for k, _ in want):
-            sel.append("--lib")
-        for k, nm in want:
-            if k != "lib":
-                sel += [f"--{k}", nm]
-        if feat:
-            sel += ["--features", feat]
-        lg = d / f"build-{n}.log"
-        doing("batch", f"building {man if man != 'Cargo.toml' else str(len({g['crate'] for g in gs})) + ' crates'}{' with ' + feat if feat else ''} at {commit[:9]}")
-        cmd = "cargo test --locked --no-run --no-fail-fast --timings --message-format=json-render-diagnostics " + " ".join(map(shlex.quote, sel)) + f" > {lg}.json"
-        rc, s, pk, _ = step("batch", "build", cmd, lg, "48G", 2 * 3600, src,
-                            BUILD_ENV | {"CARGO_TARGET_DIR": str(GATE / "target")}, "integ-build", 14, weight=400)
-        for l in open(f"{lg}.json", errors="replace"):
-            if not l.startswith("{"):
-                continue
-            e = json.loads(l)
-            if e.get("reason") == "compiler-artifact":
-                k = e["target"]["kind"]
-                kind = "lib" if any("lib" in x or x == "proc-macro" for x in k) else k[0]
-                compiled.add(e["package_id"])
-                if e.get("executable") and (e["profile"]["test"] or kind in ("test", "bench")):
-                    exe[(e["package_id"], feat, kind, e["target"]["name"])] = e["executable"]
-        text = lg.read_text(errors="replace")
-        blocks = re.split(r"\n(?=error|warning)", "\n" + text)
-        for m in re.finditer(r"could not compile `([\w-]+)`(?: \((lib test|lib|bin|test|example|build script|bench)(?: \"([^\"]+)\")?( test)?\))?", text):
-            libs.setdefault(m[1], set()).add(m[2] or "lib")
+        own = g["features"] or g["manifest"] == "Cargo.toml" and g["crate"] not in crates      # a request for another crate
+        groups.setdefault((g["manifest"], g["features"], g["crate"] if own else ""), []).append(g)
+    for n, ((man, feat, one), gs) in enumerate(sorted(groups.items())):
+        what = man if man != "Cargo.toml" else one or f"{len(crates)} crates"
+        want = {tuple(t) for g in gs for t in g["targets"]}
+        pick = [one] if one else sorted(crates) if man == "Cargo.toml" else []
+        said, secs, peak = {}, 0, 0
+        for k in range(12):
+            sel = [x for c in pick for x in ("-p", c)] if man == "Cargo.toml" else ["--manifest-path", man]
+            sel += ["--lib"] if any(t[0] == "lib" for t in want) else []
+            sel += [x for t in sorted(want) if t[0] != "lib" for x in (f"--{t[0]}", t[1])] + (["--features", feat] if feat else [])
+            lg = d / f"build-{n}.{k}.log"
+            doing("batch", f"building {what}{' with ' + feat if feat else ''} at {commit[:9]}{f', again without {len(said)} that failed' if said else ''}")
+            cmd = "cargo test --locked --no-run --timings --message-format=json-render-diagnostics " + " ".join(map(shlex.quote, sel)) + f" > {lg}.json"
+            rc, s, pk, _ = step("batch", "build", cmd, lg, "48G", 2 * 3600, src,
+                                BUILD_ENV | {"CARGO_TARGET_DIR": str(GATE / "target")}, "integ-build", 14, weight=400)
+            secs, peak = secs + s, max(peak, pk)
+            for l in open(f"{lg}.json", errors="replace"):
+                if not l.startswith("{"):
+                    continue
+                e = json.loads(l)
+                if e.get("reason") == "compiler-artifact":
+                    ks = e["target"]["kind"]
+                    kind = "lib" if any("lib" in x or x == "proc-macro" for x in ks) else ks[0]
+                    compiled.add(e["package_id"])
+                    if e.get("executable") and (e["profile"]["test"] or kind in ("test", "bench")):
+                        exe[(e["package_id"], feat, kind, e["target"]["name"])] = e["executable"]
+            if rc == 0:
+                break
+            text = lg.read_text(errors="replace")
+            blocks = [b.strip() for b in re.split(r"\n(?=error|warning)", "\n" + text) if b.strip().startswith("error")]
+            blocks = [b for b in blocks if "could not compile" not in b.split("\n")[0]]
+            new = {(m[1], m[2] or "lib", m[3] or "") for m in FAILED.finditer(text)} - said.keys()
+            if not new:                       # not a compile error (the lock file, a timeout, memory): nothing to leave out
+                said[("", "", "")] = {"log": str(lg), "note": f"cargo exit {rc}: " + " ".join(text.strip().split("\n")[-3:])[:300]}
+                break
+            stop = False
+            for c, kind, name in new:
+                here = ws.dir(ws.member[c]) if man == "Cargo.toml" and c in ws.member else os.path.dirname(man)
+                mine = [b for b in blocks if f"--> {here}/" in b or f"--> {here}/".replace(os.path.dirname(man) + "/", "") in b] or blocks
+                said[(c, kind, name)] = {"log": str(lg), "note": " | ".join(" ".join(b.split("\n")[:2]).strip() for b in mine[:2])[:400]}
+                if kind in ("test", "bin", "example", "bench"):
+                    want.discard((kind, name))
+                else:
+                    libs.setdefault(c, set()).add(kind)
+                    if last and man == "Cargo.toml" and not one:
+                        gone = {x for x in pick if x == c or c in ws.member and ws.dir(ws.member[c]) in ws.closure(x)} if kind != "lib test" else {c}
+                        pick = [x for x in pick if x not in gone]
+                        for x in gone:
+                            said.setdefault((x, "lib", ""), said[(c, kind, name)])
+                    else:
+                        stop = True
+            if stop or not want or man == "Cargo.toml" and not pick:
+                break
+        with open(d / "times", "a") as f:
+            f.write(f"build-{n}\t{what}\t{feat or '-'}\trc {rc}\t{secs}s\t{peak}M\t{k + 1} calls\n")
         for g in gs:
             for t in g["targets"]:
-                k = (g["pid"], feat) + tuple(t)
-                if k not in exe:
-                    mine = [b.strip() for b in blocks if b.startswith("error") and "could not compile" not in b.split("\n")[0]]
-                    here = [b for b in mine if re.search(r"--> " + re.escape(g["dir"]) + "/", b)] or mine
-                    err[k] = {"log": str(lg), "note": " | ".join(" ".join(b.split("\n")[:2]).strip() for b in here[:2])[:400] or f"cargo exit {rc}"}
-        (d / "times").open("a").write(f"build-{n}\t{man}\t{feat or '-'}\trc {rc}\t{s}s\t{pk}M\n")
+                key = (g["pid"], feat) + tuple(t)
+                if key not in exe:
+                    err[key] = (said.get((g["name"], t[0], t[1])) or said.get((g["name"], "lib test", "")) or said.get((g["name"], "lib", ""))
+                                or next(iter(said.values()), {"log": str(lg), "note": f"not built; cargo exit {rc}"}))
     return exe, err, libs, compiled
 
 
@@ -852,7 +885,9 @@ def run_merged(src, gs, lg, who):
     filters = [] if any(not g["filters"] for g in gs) else sorted({f for g in gs for f in g["filters"].split()})
     res = run_gate(src, g0 | {"filters": " ".join(filters), "args": ""}, g0["exes"], "24G", MERGED_S, lg, who, 4)
     text = lg.read_text(errors="replace")
-    end = {m[1]: m[2] for m in re.finditer(r"^test (\S+)(?: - should panic)? \.\.\. (ok|FAILED|ignored)", text, re.M)}
+    # Not anchored: a test may print without a newline before its line. A test that runs its own binary
+    # again prints the child's line first; the last one counts.
+    end = {m[1]: m[2] for m in re.finditer(r"\btest (\S+)(?: - should panic)? \.\.\. (ok|FAILED|ignored)\b", text)}
     long = set(re.findall(r"^test (\S+) has been running for over 60 seconds", text, re.M))
     said = {m[1]: m[2] for m in re.finditer(r"^---- (\S+) stdout ----\n(.*?)(?=^---- |^failures:|\Z)", text, re.M | re.S)}
     out = {}
@@ -970,15 +1005,18 @@ def batch(c, wide=False):
         for g in good:
             if not g.get("request"):
                 S["gates"].setdefault(g["id"], never(g, c, bid))
+    crates = {g["crate"] for g in good if g["manifest"] == "Cargo.toml" and not g.get("request")}
     good = [g for g in good if bool(g["features"] and not g.get("request")) == wide]
     swaps, ws = {}, Workspace.of(src, "Cargo.toml", c)
-    for rnd in range(3):
-        exe, err, libs, compiled = build(src, c, good, d)
-        if rnd < 2 and libs and heal(src, c, libs, ws, d, rnd, swaps):
-            for f in d.glob("build-*"):
-                f.rename(d / f"round{rnd}-{f.name}")
-            continue
-        break
+    rnd = 0
+    while True:
+        exe, err, libs, compiled = build(src, c, good, d, crates, ws, rnd == 2)
+        if rnd == 2 or not libs:
+            break
+        healed = heal(src, c, libs, ws, d, rnd, swaps)
+        for f in d.glob("build-*"):
+            f.rename(d / f"round{rnd}-{f.name}")
+        rnd = rnd + 1 if healed else 2
     with LOCK:
         for n, i in ws.member.items():
             if i in compiled and n not in libs and not any(under(p, [ws.dir(i)]) for p, _ in swaps):
