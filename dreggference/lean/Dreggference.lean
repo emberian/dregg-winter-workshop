@@ -13,6 +13,10 @@ import Dreggference.ZivCanonicalMatmul
 import Dreggference.InterchainConservation
 import Dreggference.ObliviousNaming
 import Dreggference.FlappyRunSlabEmit
+import Dreggference.Moe.Mxfp4
+import Dreggference.Moe.Window
+import Dreggference.Moe.Receipt
+import Dreggference.Moe.PublicRows
 import Dreggference.Evm.VaultRefine
 import Dreggference.Evm.PikkuFoldMulKat
 import Dreggference.Evm.GuardKat

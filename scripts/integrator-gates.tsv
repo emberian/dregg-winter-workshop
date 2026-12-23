@@ -383,6 +383,7 @@ vk-refine	panzk-zkvm	lib	-	vk_refine::	light	-	-
 vk-refine	panzk-zkvm	test:zklean_vk_refinement	-	everyday80	heavy	-	--nocapture
 vinf3-segmented	bonsai-model	lib	-	segmented::	light	-	-
 moe-mxfp4	dsig-projection	lib	-	tests::	light	-	-
+moe-mxfp4	dreggference-moe-verify	test:receipt	-	a_ an_ one_ the_	light	-	-
 vinf5	dreggference-wire	lib	-	hop_slash	light	-	-
 astra1	dsig-whir	lib	-	fp_zoda:: uncached_stages_match_cached_ntt	light	-	-
 vinf2	dreggference-qwen-verify	lib	-	tables_equal ledger_equals claim_digest	light	-	-

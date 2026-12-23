@@ -1,0 +1,12 @@
+[package]
+name = "dreggference-moe-verify"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+publish = false
+description = "Receipts for a window of requests through routed MXFP4 expert blocks, and the ERC-8551 screen they support."
+
+[dependencies]
+dreggference-qwen-verify = { path = "../dreggference-qwen-verify" }
+dsig-field = { path = "../../../dsig-v2/crates/dsig-field" }
+dsig-projection = { path = "../../../dsig-v2/crates/dsig-projection" }
