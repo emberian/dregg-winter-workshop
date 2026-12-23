@@ -75,6 +75,62 @@ theorem samasikaSpans_meet (nb : ¬ Broken H Q) {pre mid post : Dg} {o₁ o₂ :
   · rw [rep']; exact replay_density_le _ _ _ _
   · rw [rep]; exact replay_density_le _ _ _ _
 
-#assert_std_axioms Run.replays samasikaSpan_chain samasikaSpans_meet
+/-! ## A block
+
+Under the small compression function of `Example`, one producer holds the whole table, and a key with a leaf for slot `1` alone. The
+statements above are of something. -/
+
+namespace SpanExample
+
+open Example (mixH all asked over over_path)
+
+/-- The secrets of the slot's one-time key, and the key. -/
+def xs : List Dg := List.replicate 128 Dg.zero
+def w : Dg := keyWots mixH xs wotsChains Dg.zero
+/-- The slot's secret. -/
+def ρ : Dg := ⟨5#64, 0#64, 0#64, 0#64⟩
+/-- The root of a key whose one leaf is at place `1`. -/
+def keyRoot : Dg := over 25 (mixH Dg.zero (mixH ρ w))
+def table : Dg := over stakeDepth (stakeLeaf mixH (vrfKey mixH keyRoot 0#64) 1#64)
+def stakes : Dg := stakesOf mixH table 1#64
+
+def h₀ : Head :=
+  ⟨⟨1#64, 0#64, 0#64, 0#64⟩, ⟨1#64, 0#64, 0#64, 163840#64⟩, Dg.zero, Dg.zero, stakes, stakes, Dg.zero, Dg.zero, Dg.zero, Dg.zero, Dg.zero⟩
+def r₀ : Dg := chain mixH h₀.blocks
+def out : Dg := vrfOut mixH ρ Dg.zero 1#64
+def h₁ : Head :=
+  ⟨⟨2#64, 1#64, 0#64, 1#64⟩, ⟨2#64, 0#64, 0#64, 163840#64⟩, Dg.zero, mixH Dg.zero out, stakes, stakes, Dg.zero, r₀, out, Dg.zero, Dg.zero⟩
+def r₁ : Dg := chain mixH h₁.blocks
+
+/-- A message of 64 digits one and 64 digits two, and the nonce that makes the block's roots hash to it. -/
+def msg : Dg := ⟨0x5555555555555555#64, 0x5555555555555555#64, 0xAAAAAAAAAAAAAAAA#64, 0xAAAAAAAAAAAAAAAA#64⟩
+def base : Dg := mixH r₀ r₁
+def nonce : Dg := ⟨msg.a - (base.a >>> 8) - 1#64, msg.b - base.b, msg.c - 3#64 * base.c, msg.d - base.d⟩
+
+theorem signed_msg : mixH nonce (mixH r₀ r₁) = msg := by decide +kernel
+
+theorem led : Led mixH all Dg.zero stakes 1#64 0#64 1#64 out msg :=
+  led_of_secrets (i := 0) xs (by show (List.replicate 128 Dg.zero).length = _; rw [List.length_replicate]; rfl)
+    ⟨trivial, ⟨Dg.zero :: List.replicate 25 Dg.zero, by decide, by
+      show Path mixH all (Dg.zero :: List.replicate 25 Dg.zero) 1 _ _
+      unfold Path
+      exact ⟨trivial, over_path 25 _⟩⟩, trivial⟩
+    ⟨trivial, ⟨_, by simp, over_path _ _⟩, trivial, rfl⟩ ⟨trivial, trivial⟩ (by decide +kernel) (by decide +kernel)
+
+theorem link : Link mixH all r₀ r₁ h₀ h₁ Dg.zero where
+  before := ⟨asked _ _, rfl⟩
+  after := ⟨asked _ _, rfl⟩
+  later := by decide
+  summary := by decide +kernel
+  filed := fun _ => ⟨trivial, trivial⟩
+  led := ⟨nonce, trivial, trivial, by rw [signed_msg]; exact led⟩
+
+/-- One block, as a span. -/
+theorem a_span : Spanned mixH all r₀ r₁ (chainFrom mixH Dg.zero (tapeOf h₀ h₁ Dg.zero)).words :=
+  ⟨0, _, Run.succ.2 ⟨r₁, h₀, h₁, Dg.zero, link, asked _ _, rfl, rfl⟩, rfl⟩
+
+end SpanExample
+
+#assert_std_axioms Run.replays samasikaSpan_chain samasikaSpans_meet SpanExample.a_span
 
 end PanZk.Zkvm.Samasika.Book
