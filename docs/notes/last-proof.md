@@ -147,6 +147,27 @@ is a row that copies three. Sixteen rows are public: `1`,
   them; so are rows in another order, under another draw's number or sent twice. The equations of the rows that hash hold on every table the prover
   fills, those of `large` among them (53,837 rows of 1,994 calls), and a changed cell breaks one (`tests/hashing_rows.rs`).
 
+### A real batch, checked whole
+
+`large`, a real proof of a batch on the native wire (Common128, word duplex, TurboSHAKE256 trees, rate `2^-8`, folds 6, 5, 5, a last polynomial of six
+variables, 29 queries under canopies of 32 digests, 20 bits of grinding), its shape files and streams recorded at `212b409b8`: the emitter's checks pass at
+217,262 rows of `2^18`, 121,924 gates and 94,434 rows that hash (1,772 calls of the transcript, 1,398 messages of the trees); the table filled from its
+streams holds every gate, every hashing equation of every cell and the lanes' columns. Proved, and checked in LiteSVM by the program Lean writes for
+this circuit's commitment, with the hashing's check and the columns' check in it; a changed word of the statement is refused by the first call, a
+changed byte of the proof by the second.
+
+| | |
+|---|---|
+| Units by call | **891,628, 879,391 and 759,952**, 2,530,971 in all |
+| Proof | 209,961 B, 59 uploads of 3,600 B; 19,920 B of state |
+| One isolated core at 4.0 GHz, the machine's others at load 27 | **100.1 s**, 926 G instructions, 26.2 GB |
+| The circuit's commitment, once a room, four threads | 25.8 s |
+| The program | 320,144 B, heap 27,824 of 32,768 |
+
+Of the 100 s: the table's code and tree 46.7 s, the hashing's check 25.8 s, the circuit's code and tree 18.3 s (in the prover's run, once a room
+otherwise), the second code and tree 9.8 s, the cells' check 4.1 s. The prover was that of `340a5c191`; the program was written from `main` of the same
+hour. What an accepted proof says of the binary proof is `TransparentOpeningAcceptedQueries.accepted_verifier` (above).
+
 ### A real batch
 
 `large`, the proof of a batch of 21 actions (Common128 at rate `2^-6`): its verifier's steps compiled by `ssq-lastproof-emit` from the shapes at
