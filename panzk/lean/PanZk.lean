@@ -106,6 +106,7 @@ import PanZk.Passkey.VcDecode
 import PanZk.Passkey.StandardVc
 import PanZk.Passkey.StandardVcSound
 import PanZk.Passkey.StandardVcEmit
+import PanZk.Passkey.StandardVcPresentation
 import PanZk.Passkey.WebAuthnSlab
 import PanZk.Passkey.WebAuthnSlabWitness
 import PanZk.Zkvm.WordCompile

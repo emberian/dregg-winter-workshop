@@ -34,8 +34,8 @@ the lengths of the holes. A template is data: one circuit serves every issuer.
   per scope.
 
 The two ECDSA verifications (the issuer's on `e`, the holder's on a public digest) are not part of this
-circuit. They are to be `dsig-sidecar` proofs tied to this trace by the MAC link, as the passkey's is in
-`PanZk.Passkey.SidecarPasskeySound`; that composition is not stated here.
+circuit: they are `dsig-sidecar` copies tied to this trace by the MAC link
+(`PanZk.Passkey.StandardVcPresentation.presentation_sound`).
 -/
 
 namespace PanZk.Passkey.StandardVc
