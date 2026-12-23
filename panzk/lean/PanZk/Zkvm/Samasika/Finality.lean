@@ -31,9 +31,10 @@ what they did.
 
 **When a staker may sign.** A number that honest stakers split their one signature over never gets a quorum. So they
 first agree by two votes with a lock, the committee's of `BlindSequencing` weighted by stake (`Votes`, `Follows`,
-`one_lock`). A staker signs a statement whose blocks were each locked in their turn (`SignsLockedChain`); which
-statements it has seen certified does not enter, so stakers on the rules sign one statement a number between them, the
-same history and the same block (`stakers_sign_one_statement`). A locked block is the only one its number can have
+`one_lock`). A staker signs a statement whose blocks are locked (`CertifiedGrowth.SignsAhead`: a lock may be of a block
+many blocks above the last, and the statements stay one a block); which statements it has seen certified does not
+enter, so stakers on the rules sign one statement a number between them, the same history and the same block
+(`CertifiedGrowth`'s `stakers_sign_one_statement`). A locked block is the only one its number can have
 (`locked_takes_the_number`), so whoever holds a lock keeps its block as it keeps a certified one. A staker that signed
 what it merely voted for is convicted while following the rules of the votes as soon as a later round locks another
 block (`tooth_signing_a_vote_convicts`). What stakers on the rules check before they sign, every certified statement
@@ -55,12 +56,13 @@ by the block itself where that one is by the boundary records.
 
 **Without a quorum the chain goes on.** `CertRun` is a run in which, from slot `from_` on, the producers on the rules
 build on chains that have the certified block, and among those on one at least as long as every block on the rules
-that has it too and is `delay` slots old. `CertRun.tree`: the blocks after the certified one are a `Tree`
+that has it too, is of slot `from_` or later, and is `delay` slots old. `CertRun.tree`: the blocks after the certified one are a `Tree`
 (`Execution`), with the slots before `from_` counted as won off the rules. So common prefix, chain growth and chain
 quality hold after a certificate as they do from the genesis block, whether or not another certificate ever comes
 (`after_certificate_common_prefix`, `after_certificate_growth`, `after_certificate_quality`). A run of `Execution` is
 the case in which only the genesis block is certified (`CertRun.genesis`). `CertRun` is about any block that the
-producers on the rules all build on from some slot; a certificate is what makes them (`takeTip_has`).
+producers on the rules all build on from some slot; a certificate is what makes them (`takeTip_has`), and its two
+fields `has` and `heard` are what the producers' rule gives (`CertifiedGrowth`: `CertifiedRun.certRun`).
 
 The genesis block is the empty chain, as in `Execution`, so the first statement's block has it.
 
@@ -710,41 +712,6 @@ theorem final_checked {off : ι → Bool} (two : ∀ g, (N.table g).TwoThirds of
     obtain ⟨i, hi, si, oi⟩ := Table.quorum_has (two g) q
     exact hP i oi _ (hs i hi si)
 
-/-! ### The votes and the statements together -/
-
-/-- Every block of the statement was locked in its turn, by the votes after the statement before it and with that
-statement's table. -/
-def LockedChain (N : Net ι α) (V : Statement α → Votes ι (List α)) : Statement α → Prop
-  | [] => True
-  | b :: h => (∃ r, Locked (N.table h) (V h) r b) ∧ LockedChain N V h
-
-/-- **The decision rule, for statements.** A staker on the rules signs a statement of blocks that were each locked in
-their turn. Which statements were certified before, and which of them a staker has seen, does not enter. -/
-def SignsLockedChain (N : Net ι α) (off : ι → Bool) (V : Statement α → Votes ι (List α)) : Prop :=
-  ∀ i s, off i = false → N.signs i s → LockedChain N V s
-
-theorem lockedChain_unique {off : ι → Bool} {V : Statement α → Votes ι (List α)}
-    (hV : ∀ h, Follows (N.table h) off (V h)) (ho : ∀ h, (N.table h).Third off) :
-    ∀ s s' : Statement α, LockedChain N V s → LockedChain N V s' → s.length = s'.length → s = s'
-  | [], [], _, _, _ => rfl
-  | [], _ :: _, _, _, e => absurd e (by simp)
-  | _ :: _, [], _, _, e => absurd e (by simp)
-  | b :: h, b' :: h', l, l', e => by
-    have eh := lockedChain_unique hV ho h h' l.2 l'.2 (by simpa using e)
-    subst eh
-    obtain ⟨r, lb⟩ := l.1
-    obtain ⟨r', lb'⟩ := l'.1
-    rw [one_lock (hV h) (ho h) lb lb']
-
-/-- **Stakers on the rules sign one statement a number between them**, while at most a third of each table's stake is
-off the rules: the same history and the same block, so their signatures add up. Each then also signs one statement a
-number itself (`Ruled.once`), which it does in any case by what it wrote down before it signed. -/
-theorem stakers_sign_one_statement {off : ι → Bool} {V : Statement α → Votes ι (List α)}
-    (hV : ∀ h, Follows (N.table h) off (V h)) (ho : ∀ h, (N.table h).Third off) (hS : SignsLockedChain N off V)
-    {i j : ι} (hi : off i = false) (hj : off j = false) {s s' : Statement α} (si : N.signs i s) (sj : N.signs j s')
-    (e : s.length = s'.length) : s = s' :=
-  lockedChain_unique hV ho s s' (hS i s hi si) (hS j s' hj sj) e
-
 /-! ### Two signatures of one number -/
 
 /-- Stakers 1 and 3 of `toyTable` sign two statements of number 1. -/
@@ -863,8 +830,9 @@ def _root_.PanZk.Zkvm.Samasika.Wins.after (W : Wins) (t : Nat) : Wins where
 
 /-- **A run with a certified block.** Every chain anybody made up to slot `upto`, as in `Tree`, but for what the
 producers on the rules build on: from slot `from_` on, by which they all have the certificate, a chain that has the
-certified block `cert`, and among those one at least as long as every block on the rules that has it and is `delay`
-slots old. A block on the rules that lacks it no longer counts, however long its chain. -/
+certified block `cert`, and among those one at least as long as every block on the rules that has it, is of slot
+`from_` or later, and is `delay` slots old. A block on the rules that lacks it no longer counts, however long its
+chain, and one made before `from_` counts as one off the rules. -/
 structure CertRun (W : Wins) (delay upto : Nat) where
   chain : List β → Prop
   ruled : List β → Bool
@@ -886,7 +854,7 @@ structure CertRun (W : Wins) (delay upto : Nat) where
   /-- The chain a producer on the rules takes has the certified block (`takeTip_has`). -/
   has : ∀ {l : List β}, ruled l = true → from_ ≤ label slot l → cert <:+ l
   heard : ∀ {l l' : List β}, ruled l = true → ruled l' = true → from_ ≤ label slot l → cert <:+ l' →
-    label slot l' + delay ≤ label slot l → l'.length < l.length
+    from_ ≤ label slot l' → label slot l' + delay ≤ label slot l → l'.length < l.length
 
 variable {slot} {W : Wins} {delay upto : Nat}
 
@@ -951,6 +919,7 @@ def CertRun.tree (R : CertRun slot W delay upto) : Tree slot (W.after R.from_) d
   heard {l l'} h h' d := by
     simp only [Bool.and_eq_true, Bool.not_eq_true', List.isEmpty_eq_false_iff, decide_eq_true_eq] at h h'
     have := R.heard h.1.1 h'.1.1 (by rw [label_append R.cert h.1.2]; exact h.2) (List.suffix_append _ _)
+      (by rw [label_append R.cert h'.1.2]; exact h'.2)
       (by rw [label_append R.cert h.1.2, label_append R.cert h'.1.2]; exact d)
     simpa using this
 
@@ -975,7 +944,7 @@ def CertRun.ofTree (T : Tree slot W delay upto) (cert : List β) (from_ : Nat) (
   cert_chain := hc
   cert_before := hb
   has := has
-  heard r r' _ _ d := T.heard r r' d
+  heard r r' _ _ _ d := T.heard r r' d
 
 /-- Every run of `Execution` is one, with nothing certified but the genesis block. -/
 def CertRun.genesis (T : Tree slot W delay upto) : CertRun slot W delay upto :=
@@ -1010,7 +979,7 @@ end Growth
 
 #assert_std_axioms weight_behind quorum_of_seats_is_of_stakers Table.quorums_share_without seat_quorum_is_stake_quorum stake_reaches_seats
   third_of_stake_third_of_seats one_lock signers_agree locked_takes_the_number tooth_signing_a_vote_convicts ruled_never_convicted
-  final_checked stakers_sign_one_statement after_certificate_quality
+  final_checked after_certificate_quality
   conflict_convicts final_comparable certified_blocks_agree conflicting_blocks_convict
   tooth_two_signatures_two_chains tooth_a_chain_on_the_rules CertRun.ofTree certified_stays certified_on_canonical_tip Digest.names_one CertRun.tree after_certificate_common_prefix
   after_certificate_growth
