@@ -137,6 +137,24 @@ thirty thousand times in bits, so a price by the bit alone overcharges short run
 | for L1 over GF(2^192), Everyday80 | 10.5 s, 329 KB, 10 ms | 20.5 s, 374 KB, 7 ms |
 | for L1 over GF(2^192), Common128 | 12.0 s, 274 KB, 12 ms | 23.5 s, 313 KB, 7 ms |
 
+**The same on a graphics card**, an AMD RX 6750 XT (12 GB, AMDVLK) beside the CPU of its machine, an i9-12900 on all its threads
+(`batch <room> gpu`, a build with `--features vulkan`; `solana_squared --gpu`). The less of two runs, each started below a load of 4; the
+card's pipelines were compiled before.
+
+| | 21 actions, CPU | 21, card | 101 actions, CPU | 101, card |
+|---|---|---|---|---|
+| for L1 over GF(2^192), Everyday80 | 0.96 s | 0.57 s | 3.5 s | 1.3 s |
+| for L1 over GF(2^192), Common128 | 0.98 s | 0.58 s | 3.9 s | 1.3 s |
+| for L1 over GF(2^320), Everyday80 | 1.1 s | 0.70 s | 4.3 s | 1.6 s |
+| for L1 over GF(2^320), Common128 | 1.2 s | 0.70 s | 4.2 s | 1.6 s |
+| hiding, Everyday80 | 2.4 s | 1.2 s | 9.7 s | 6.0 s |
+
+A proof for L1 made on the card is the CPU's, byte for byte (`tests/vulkan_solana_squared.rs`), so L1 takes it as it takes the other.
+Of the 1.3 s of 101 actions over GF(2^192): the table's commitment 0.27 s, the pointer links 0.22 s, the hash permutations 0.14 s, the
+claim batch 0.12 s, the word rows 0.10 s, the opening 0.04 s, and the rest the run and its table on the CPU. The kernels themselves take
+about 0.3 s. The hiding proof of 101 actions has two tables that no buffer of the card holds (its limit is 4 GiB), a zerocheck of 2^26 rows
+and the claim batch's 2^27 entries; the CPU does their sum-checks, and the card gains less there.
+
 **L1**, in LiteSVM. A batch settled on the committee's word is one transaction of 12,430 units (18,464 for the step ledger), and an exit's claim
 9,464. Settled by its proof, at the Common128 target, everything a settlement sends counted:
 
