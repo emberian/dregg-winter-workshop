@@ -5,7 +5,7 @@ use crate::{
     dreggfi_router::WalletPublicDescriptor,
     oblivious_naming::{
         NamingScopeMode, ObliviousLookupResult, OnlinePirResolution, PetnameBook,
-        ResolvedNameRecord, UnifiedAddressResolver,
+        ResolvedNameRecord,
     },
 };
 mod invoice;
@@ -39,7 +39,10 @@ impl std::fmt::Display for ContactError {
 }
 impl std::error::Error for ContactError {}
 
-impl UnifiedAddressResolver {
+/// Resolution of a contact whom the user approved before: against the pins they keep, and never by a fallback.
+pub struct ContactResolver;
+
+impl ContactResolver {
     /// Resolve a pre-approved wallet for a JoinSplit output, watcher handoff
     /// or other descriptor consumer. Preserve the updated book before sending.
     /// The local policy treats the directory lease end as exclusive. This

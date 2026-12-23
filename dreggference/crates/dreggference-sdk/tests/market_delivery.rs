@@ -79,7 +79,7 @@ fn address_watch_ticket<
 ) -> (Vec<u8>, T) {
     use dark_pouw::{stream_reinspire::BsgsSubringConfig, xof::SeedSource};
     use dregg_onion::hornet::{AffineSurbMode, ClientCircuit, RelayNode, SURB_E2E_TAG_LEN};
-    use dreggference_sdk::named_recipient::{ContactError, ContactPin};
+    use dreggference_sdk::named_recipient::{ContactError, ContactPin, ContactResolver};
     use dreggference_sdk::oblivious_naming::{
         derive_owner_auth_root, EpochPirClient, EpochPirMirror, NamingRecord, NamingScopeMode,
         ObliviousDirectory, OnlinePirResolution, PetnameBook, SealedAddressDelivery,
@@ -131,7 +131,7 @@ fn address_watch_ticket<
     let mut client = EpochPirClient::new(cfg, crs, &SeedSource::OsEntropy).unwrap();
     let (gap, records) = mirror.prestage_client(&client).unwrap();
     let mut resolve = |book: &mut PetnameBook, petname: &str, id, era| {
-        UnifiedAddressResolver::resolve_pinned_wallet(
+        ContactResolver::resolve_pinned_wallet(
             book,
             ContactPin {
                 petname,

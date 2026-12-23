@@ -229,10 +229,7 @@ fn missing_or_stale_directory_never_supplies_a_destination() {
 
 #[test]
 fn signed_eth_order() {
-    use dreggference_sdk::{
-        named_recipient::{ApprovedEthOrder, EthOrderLimits, IncomingEthOrder},
-        oblivious_naming::UnifiedAddressResolver,
-    };
+    use dreggference_sdk::named_recipient::{ApprovedEthOrder, ContactResolver, EthOrderLimits, IncomingEthOrder};
     use dreggference_wire::{
         interchain::{
             evm_pool_scope, solana_pool_scope, CrossChainCoReceiptTerms as Terms, SolanaOpenOrder,
@@ -364,7 +361,7 @@ fn signed_eth_order() {
     let review =
         |d: &mut Directory<_>, policy, proposal: &Terms, now, response: &IncomingEthOrder| {
             d.resolve(|book, contact, mode, pir| {
-                UnifiedAddressResolver::review_eth_order(
+                ContactResolver::review_eth_order(
                     book,
                     contact,
                     issuer.authority(),

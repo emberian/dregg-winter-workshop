@@ -97,7 +97,7 @@ impl InvoiceIssuer {
     }
 }
 
-impl UnifiedAddressResolver {
+impl ContactResolver {
     /// Check independent pins, local price policy, the scoped issuer and
     /// the exact proposed order before advancing the contact cursor.
     pub fn review_eth_order(

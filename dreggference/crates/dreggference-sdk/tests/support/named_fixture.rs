@@ -56,7 +56,7 @@ impl Directory {
         auth: &PqAttestation,
     ) -> Result<InvoiceReview, InvoiceError> {
         self.resolve(|book, request, mode, pir| {
-            UnifiedAddressResolver::review_invoice(book, request, mode, 20, pir, invoice, auth)
+            ContactResolver::review_invoice(book, request, mode, 20, pir, invoice, auth)
         })
     }
 }

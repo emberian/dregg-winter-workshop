@@ -13,7 +13,7 @@ test-funding-interruption = []
 dark-pouw = { workspace = true }
 dregg-authmesh = { workspace = true }
 dregg-onion = { workspace = true }
-oblivious-naming = { workspace = true }
+oblivious-naming = { workspace = true, features = ["attested"] }
 dreggference-wire = { path = "../dreggference-wire", features = ["std"] }
 dsig-binfield = { workspace = true }
 dsig-calltree = { workspace = true }

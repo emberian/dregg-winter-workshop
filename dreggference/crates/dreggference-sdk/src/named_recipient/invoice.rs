@@ -271,7 +271,7 @@ impl<V, const N: usize> std::ops::Deref for Approved<V, N> {
     }
 }
 
-impl UnifiedAddressResolver {
+impl ContactResolver {
     /// A missing or withheld answer fails closed. An unverified invoice
     /// cannot advance the saved contact's epoch or sequence cursor.
     pub fn review_invoice(

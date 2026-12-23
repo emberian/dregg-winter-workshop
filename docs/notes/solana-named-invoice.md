@@ -39,7 +39,7 @@ of the directory scope, name key, delivery key ID, record sequence and lease.
 `IncomingInvoice::seal` encrypts the invoice and signature to the payer's
 fresh return descriptor in a 5,710-byte DRGDISC2 envelope. Anyone can
 encrypt to that descriptor. After opening, the payer must call
-`UnifiedAddressResolver::review_invoice` against its own enrollment and
+`ContactResolver::review_invoice` against its own enrollment and
 authenticated checkpoint. This performs both EpochPIR reads, checks the
 owner and delivery keys, verifies the exact output and billing signature,
 and advances the contact cursors only on success. A miss, expired lease

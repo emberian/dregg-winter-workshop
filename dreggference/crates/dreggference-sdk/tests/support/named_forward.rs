@@ -7,7 +7,7 @@ use super::origin_ipc::decode_hex;
 use dreggference_sdk::{
     dreggfi_router::draw_os_bytes,
     named_recipient::*,
-    oblivious_naming::{PetnameBook, UnifiedAddressResolver},
+    oblivious_naming::PetnameBook,
 };
 use dreggference_wire::{
     interchain::{
@@ -87,7 +87,7 @@ pub(super) fn issue(
     let reply = payer.open(&sealed);
     let review = directory
         .resolve(|book, pin, mode, pir| {
-            UnifiedAddressResolver::review_eth_order(
+            ContactResolver::review_eth_order(
                 book, pin, authority, mode, 20, pir, limits, &order, &terms, now, &reply,
             )
         })

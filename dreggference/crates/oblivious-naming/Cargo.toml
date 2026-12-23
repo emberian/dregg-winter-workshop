@@ -5,19 +5,24 @@ edition = "2021"
 license.workspace = true
 description = "Names registered by a proof that does not show them, looked up by private information retrieval, and pinned in a book of petnames"
 
+[features]
+default = ["attested"]
+# Names that a notary or a gate's committee vouches for, and delivery by them.
+attested = ["dep:dsig-dark-coord", "dep:panzk-zktls"]
+
 [dependencies]
 dark-pouw = { workspace = true }
 dregg-authmesh = { workspace = true }
 dregg-onion = { workspace = true }
 dreggference-wire = { workspace = true, features = ["std"] }
 dsig-binfield = { workspace = true }
-dsig-dark-coord = { workspace = true }
+dsig-dark-coord = { workspace = true, optional = true }
 dsig-field = { workspace = true, features = ["std"] }
 dsig-realcrypto = { workspace = true }
 dsig-sheetpan = { workspace = true }
 dsig-slab = { workspace = true }
 panzk-passkey = { workspace = true }
-panzk-zktls = { workspace = true }
+panzk-zktls = { workspace = true, optional = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]

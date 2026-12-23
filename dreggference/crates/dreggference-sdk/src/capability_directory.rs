@@ -13,10 +13,10 @@
 //! payment. Never fail over an already dispatched payment to a second solver.
 
 use crate::{
-    named_recipient::{ContactError, ContactPin},
+    named_recipient::{ContactError, ContactPin, ContactResolver},
     oblivious_naming::{
         principal_pin, DirectoryRoot, NamingScopeMode, OnlinePirResolution, PetnameBook,
-        PrincipalPin, UnifiedAddressResolver,
+        PrincipalPin,
     },
 };
 use dregg_authmesh::{AuthCtx, Mldsa44Keyring};
@@ -227,7 +227,7 @@ impl RoutePolicy<'_> {
         let petname = pin.petname.to_owned();
         let directory = *pir.trusted_root;
         let (wallet, resolved) =
-            UnifiedAddressResolver::resolve_pinned_record(book, pin, mode, self.era, pir)
+            ContactResolver::resolve_pinned_record(book, pin, mode, self.era, pir)
                 .map_err(RouteError::Contact)?;
         let holder = resolved.principal_id().ok_or(RouteError::WrongProfile)?;
         let credential = profile
