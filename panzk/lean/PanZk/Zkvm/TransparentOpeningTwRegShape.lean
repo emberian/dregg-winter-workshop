@@ -7,7 +7,8 @@ import PanZk.Zkvm.TransparentOpeningPlan
 `TransparentOpeningPoints.TwReg` (each step's first basis element is neither `0` nor `1`, so `x ↦ x^2 + x` halves the step's domain) is
 what `TransparentOpeningFoldTrue`, `TransparentOpeningFinalTrue` and `TransparentOpeningQueryTrue` ask of the code's table. It is a
 property of the table alone, decided here by the kernel at the shape of 28 variables (`wordVars = 22`), folds `5 4 4 3`, six last
-variables and rate `1/4`: 23 steps, each an inverse in `GF(2^64)`.
+variables and rate `1/4`, and at the room's (`roomShape`: folds `6 5 5`, rate `2^-8`), with the room's other side conditions: 23 steps
+each, each an inverse in `GF(2^64)`.
 -/
 
 namespace PanZk.Zkvm.TransparentOpeningTwRegShape
@@ -15,5 +16,25 @@ namespace PanZk.Zkvm.TransparentOpeningTwRegShape
 open PanZk.Zkvm.TransparentOpeningPoints PanZk.Zkvm.TransparentOpeningPlan
 
 theorem twReg_large : TwReg (Shape.tws ⟨[5, 4, 4, 3], 6, 2, 38, 20, 6, 2⟩) (16 + 6) := by decide +kernel
+
+/-- **The room's opening** (`LastOpening::ROOM` of `panzk-zkvm`'s `last_wire.rs`, the `shape.txt` it writes for the room `large`): 28
+variables (`wordVars = 22`), folds `6 5 5`, six last variables, rate `2^-8`, 29 queries, 20 bits of grinding, canopies of depth 5 (32
+digests), a digest two values. `TransparentOpeningPlan.Shape` is the value `LastProofHashing.openingShape` reads from those lines. -/
+def roomShape : Shape := ⟨[6, 5, 5], 6, 8, 29, 20, 5, 2⟩
+
+/-- The room's table halves at every step: 23 steps of `twBases 30 23`. -/
+theorem twReg_room : TwReg roomShape.tws (roomShape.folds.sum + roomShape.final) := by decide +kernel
+
+/-- The room's other side conditions of `TransparentOpeningAcceptedQueries.accepted_verifier`: every fold of at least one variable, a stage,
+`d0 = 30 < 64`, `placeBits = 24 ≤ 56`, three trees, a digest of two values, and canopies of depth 5, no deeper than any tree (heights 24,
+19 and 14). -/
+theorem room_conditions :
+    (∀ k ∈ roomShape.folds, 1 ≤ k) ∧ roomShape.folds ≠ [] ∧ roomShape.d0 < 64 ∧ roomShape.placeBits ≤ 56 ∧
+      roomShape.folds.length < 256 ∧ roomShape.dig = 2 ∧ 1 ≤ roomShape.canopy ∧
+      (∀ s, s < roomShape.folds.length → roomShape.canopy ≤ roomShape.height s) := by decide
+
+example : roomShape.d0 = 30 ∧ roomShape.placeBits = 24 ∧ roomShape.height 1 = 19 ∧ roomShape.height 2 = 14 := by decide
+
+#assert_std_axioms twReg_large twReg_room room_conditions
 
 end PanZk.Zkvm.TransparentOpeningTwRegShape
