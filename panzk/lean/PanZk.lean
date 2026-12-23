@@ -260,6 +260,7 @@ import PanZk.ZkLean.ShardedProof
 import PanZk.ZkLean.PaymentGoal
 import PanZk.ZkLean.PaymentMeaning
 import PanZk.ZkLean.NextSizeUpgrade
+import PanZk.ZkLean.KernelConsistencyBook
 import PanZk.ZkLean.RawConv
 import PanZk.ZkLean.SlabEmit
 import PanZk.ZkLean.SlabWitness
