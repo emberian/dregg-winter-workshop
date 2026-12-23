@@ -23,6 +23,8 @@ export type Status = {
     wind_slots_left: number | null; held_lamports: string; owed_lamports: string | null; solvent: boolean | null } | null;
   l1?: { answered_ms_ago: number | null; error: string | null };
 };
+/** Seconds that a batch takes to be checked on Solana, one after another: measured on Devnet, until this page has seen for itself. */
+const SETTLES = 134;
 export type Light = { seq: string; signers: number; soundnessBits: number; sampled: [number, number]; postState: string; ms: number; bytes: number };
 export type Checked = { seq: number; raw: RawBatch; header: Header; steps: Step[]; signers: number; ms: number };
 export type Seen = { at: number; text: string; seq?: number };
@@ -45,7 +47,9 @@ export function createChain() {
   const [light, setLight] = createSignal<Light | { error: string }>();
   const [batches, setBatches] = createSignal<readonly (Checked | { seq: number; error: string })[]>([]);
   const [seen, setSeen] = createSignal<readonly Seen[]>([]);
-  let run = 0;
+  /** Seconds a batch takes to settle, as this page saw it last. */
+  const [pace, setPace] = createSignal(SETTLES);
+  let run = 0, lastSettled: { at: number; waited: boolean } | undefined;
 
   const note = (text: string, seq?: number) => setSeen(l => [{ at: Date.now(), text, ...(seq !== undefined && { seq }) }, ...l].slice(0, 40));
 
@@ -53,7 +57,12 @@ export function createChain() {
     const s = await asked<Status>(node, "/status");
     if (mine !== run) return;
     const settled = status()?.vault?.seq;
-    if (settled !== undefined && s.vault && s.vault.seq > settled) note(`Solana settled batch ${s.vault.seq - 1}`, s.vault.seq - 1);
+    if (settled !== undefined && s.vault && s.vault.seq > settled) {
+      note(`Solana settled batch ${s.vault.seq - 1}`, s.vault.seq - 1);
+      // The time from one settlement to the next is what a batch takes, if the next was waiting already.
+      if (lastSettled && lastSettled.waited && s.vault.seq === settled + 1) setPace(Math.round((Date.now() - lastSettled.at) / 1000));
+      lastSettled = { at: Date.now(), waited: (s.certified_seq ?? -1) >= s.vault.seq };
+    }
     setStatus(s);
     if (s.certified_seq === null ? state() : state()?.batches === String(s.certified_seq + 1)) return;
     const next = await node.state(), core = await checker(), from = performance.now();
@@ -122,6 +131,8 @@ export function createChain() {
 
   void follow(url());
   return {
+    /** Whether Solana has settled batch `seq`, and about how many seconds are left if not. */
+    settles(seq: number): { done: boolean; seconds: number } { const v = status()?.vault?.seq ?? 0; return { done: v > seq, seconds: Math.max(1, seq - v + 1) * pace() }; },
     url, link, network, status, state, light, batches, seen, stranger, batch, node: () => new Node(url()),
     /** Read another node from now on. */
     use(text: string) { const at = baseUrl(text, "node's address"); localStorage.setItem(NODE, at); setUrl(at); void follow(at); },

@@ -12,6 +12,7 @@
     "test:live": "node scripts/live-check.mjs"
   },
   "devDependencies": {
+    "@noble/post-quantum": "0.5.2",
     "@types/chrome": "0.3.10",
     "esbuild": "0.28.2",
     "typescript": "~5.9.3",

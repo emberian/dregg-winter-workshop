@@ -41,6 +41,9 @@ export const size = (bytes: number) => bytes < 10_000 ? count(bytes) + " B" : by
 export const said = (e: unknown) => e instanceof Error ? e.message : String(e);
 export const ago = (at: number) => { const s = Math.max(0, Math.round((Date.now() - at) / 1000)); return s < 60 ? s + " s ago" : s < 3600 ? Math.floor(s / 60) + " min ago" : new Date(at).toLocaleString(); };
 
+/** About how long, for somebody who waits. */
+export const about = (seconds: number) => seconds < 90 ? `about ${Math.ceil(seconds / 5) * 5} seconds` : `about ${Math.round(seconds / 60)} minutes`;
+
 export function concat(parts: readonly Uint8Array[]): Uint8Array<ArrayBuffer> {
   const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
   let at = 0;

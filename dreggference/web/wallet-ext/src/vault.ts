@@ -48,6 +48,40 @@ export async function open(s: Sealed, passphrase: string, prf?: Uint8Array): Pro
   catch { throw new Error("Wrong passphrase."); }
 }
 
+/** The seed in a page of ours: under a key that this browser made, keeps in IndexedDB, and gives no script the bytes of. Whoever uses the browser's
+ *  profile uses the wallet. What it is for is that a copy of `localStorage` alone is of no use. */
+export type Kept = { v: 2; kdf: "browser"; iv: string; ciphertext: string };
+const KEPT = text("solana2-vault/browser");
+
+function keyHere(make: boolean): Promise<CryptoKey | undefined> {
+  return new Promise((resolve, reject) => {
+    const r = indexedDB.open("solana2-cipherclerk", 1), no = () => reject(new Error("This browser keeps no data for this site, so it cannot keep a wallet."));
+    r.onupgradeneeded = () => r.result.createObjectStore("keys");
+    r.onerror = no;
+    r.onsuccess = async () => {
+      const db = r.result, done = (k: CryptoKey | undefined) => { db.close(); resolve(k); };
+      try {
+        // Made first, for a store's transaction ends while something else is awaited. The one that is there already is the one that counts.
+        const fresh = make ? await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]) : undefined;
+        const t = db.transaction("keys", make ? "readwrite" : "readonly"), all = t.objectStore("keys"), had = all.get("seed");
+        let key: CryptoKey | undefined;
+        had.onsuccess = () => { key = had.result as CryptoKey | undefined ?? fresh; if (fresh && key === fresh) all.put(fresh, "seed"); };
+        t.oncomplete = () => done(key);
+        t.onerror = t.onabort = () => { db.close(); no(); };
+      } catch { db.close(); no(); }
+    };
+  });
+}
+export async function sealHere(seed: Uint8Array): Promise<Kept> {
+  const iv = random(12), key = (await keyHere(true))!;
+  return { v: 2, kdf: "browser", iv: b64(iv), ciphertext: b64(new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: KEPT }, key, seed as B))) };
+}
+export async function openHere(k: Kept): Promise<Uint8Array> {
+  const key = await keyHere(false);
+  try { return new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(k.iv), additionalData: KEPT }, key!, unb64(k.ciphertext))); }
+  catch { throw new Error("This browser has lost the key of its wallet. Open the wallet again with its recovery code or with your Solana wallet."); }
+}
+
 const checksum = async (seed: Uint8Array) => new Uint8Array(await crypto.subtle.digest("SHA-256", new Uint8Array([...text("solana2-backup/v1"), ...seed]))).slice(0, 4);
 
 /** The seed as a person writes it down: 72 hex digits in groups, the last eight a check of the others. */

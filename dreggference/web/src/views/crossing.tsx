@@ -16,8 +16,8 @@ export function Crossing(p: { chain: Chain; session: Session }) {
   const open = doing(async () => session.act(x => x.open()));
   const account = () => good(session.view()?.account), none = () => session.view()?.account === null, solana = () => good(session.view()?.solana);
   return <>
-    <h1>One account, on Solana or here</h1>
-    <Show when={session.me() && !session.elsewhere()} fallback={<Panel title="Your account"><p class="empty">Connect the wallet to move SOL. You can look up any account below without one.</p></Panel>}>
+    <h1>Move SOL between Solana and here</h1>
+    <Show when={session.me() && !session.elsewhere()} fallback={<Panel title="Your account"><p class="empty">Open a wallet to move SOL. You can look up any account below without one.</p></Panel>}>
       <div class="bridge">
         <Panel title="On Solana">
           <p class="amount">{solana() ? sol(solana()!.balance) : "–"}</p>
@@ -26,8 +26,8 @@ export function Crossing(p: { chain: Chain; session: Session }) {
         </Panel>
         <div class="moves">
           <Field name="Amount" unit="SOL" value={amount()} set={setAmount} numeric />
-          <Go of={deposit} name="Bring here →" disabled={none() && p.chain.network()?.solana === null} />
-          <Go of={withdraw} name="← Take to Solana" quiet disabled={!account()} />
+          <Go of={deposit} name="Bring here" disabled={none() && p.chain.network()?.solana === null} />
+          <Go of={withdraw} name="Take to Solana" quiet disabled={!account()} />
         </div>
         <Panel title="On Solana²">
           <Switch>
@@ -47,11 +47,11 @@ export function Crossing(p: { chain: Chain; session: Session }) {
           </Switch>
         </Panel>
       </div>
-      <Show when={session.view()?.exits.length}><Panel title="On the way home">
+      <Show when={session.view()?.exits.length}><Panel title="On the way to Solana">
         <ul class="exits"><For each={session.view()!.exits}>{x => { const claim = doing(async () => { await session.act(l => l.claim(x.id)); }); return <li>
           <strong>{sol(x.lamports)}</strong>
-          <ol class="track"><li data-done="">certified in <a href={"#/ledger/" + x.seq}>batch {x.seq}</a></li><li data-done={x.settled ? "" : undefined}>settled on Solana</li><li data-done={x.claimed ? "" : undefined}>claimed</li></ol>
-          <Show when={x.settled && !x.claimed}><Go of={claim} name="Claim" /></Show></li>; }}</For></ul>
+          <span class="quiet">{x.claimed ? "Paid out on Solana" : x.settled ? "Settled, and ready to be paid out" : <>Solana has not settled <a href={"#/ledger/" + x.seq}>batch {x.seq}</a> yet</>}</span>
+          <Show when={x.settled && !x.claimed}><Go of={claim} name="Pay it out" /></Show></li>; }}</For></ul>
       </Panel></Show>
     </Show>
     <div class="columns"><Lookup chain={p.chain} session={session} /><Activity session={session} /></div>

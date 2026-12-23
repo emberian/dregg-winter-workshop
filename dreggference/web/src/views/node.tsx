@@ -22,10 +22,10 @@ const Start = () => <Panel title="Run a network here" note="It starts Solana wit
 export function Offline(p: { chain: Chain }) {
   const why = () => { const l = p.chain.link(); return l.is === "down" ? l.why : undefined; };
   return <Show when={why()} fallback={<p class="empty wait" role="status">Asking {p.chain.url()}…</p>}>
-    <h1>No ledger to show</h1>
+    <h1>The network does not answer</h1>
     <p class="banner" role="alert">{why()} <span class="mono">{p.chain.url()}</span></p>
-    <Show when={p.chain.stranger()}><p><button type="button" onClick={() => p.chain.accept()}>Pin the network that is there now</button></p></Show>
-    <div class="columns"><Panel title="Another node" class="wide" note="This page tries again by itself."><Address chain={p.chain} /></Panel><Show when={HOME === LOCAL} fallback={<Panel title="It may come back"><p class="empty">The network behind this page is an experiment that one operator runs. If it stays away, there is nothing you can do from here.</p></Panel>}><Start /></Show></div>
+    <Show when={p.chain.stranger()}><p><button type="button" onClick={() => p.chain.accept()}>Use the network that is there now</button></p></Show>
+    <div class="columns"><Panel title="Another node" class="wide" note="This page tries again by itself."><Address chain={p.chain} /></Panel><Show when={HOME === LOCAL} fallback={<Panel title="What you can do"><p class="empty">The network behind this page is a test that one operator runs. It may come back by itself. Until it does, nothing here can be sent or withdrawn. Your keys stay in this browser.</p></Panel>}><Start /></Show></div>
   </Show>;
 }
 
@@ -34,13 +34,13 @@ export function NodePage(p: { chain: Chain }) {
   return <>
     <h1>The node this page reads</h1>
     <div class="columns">
-      <Panel title="Address" class="wide" note="A node is not believed. This page checks headers, batches and accounts itself. The list of notes is the node's word: one it makes up cannot be spent, and one it keeps back is missing.">
+      <Panel title="Address" class="wide" note="This page reads the ledger from one node and checks what it says: signatures, data and accounts. A node can still withhold something, such as an account.">
         <Address chain={p.chain} />
-        <Facts of={[["Now", up() ? "answers" : p.chain.link().is === "down" ? (p.chain.link() as { why: string }).why : "connecting", up() ? "good" : "bad"],
+        <Facts of={[["Now", up() ? "Answers" : p.chain.link().is === "down" ? (p.chain.link() as { why: string }).why : "Connecting", up() ? "good" : "bad"],
           ...(s() ? [["Role", s()!.role], ["Certified up to", s()!.certified_seq === null ? "no batch yet" : "batch " + s()!.certified_seq], ["Solana slot", s()!.l1_slot.toLocaleString("en-US")],
             ["Solana answered", s()!.l1?.error ?? (s()!.l1?.answered_ms_ago == null ? "not yet" : s()!.l1!.answered_ms_ago + " ms before"), s()!.l1?.error ? "bad" : undefined]] as Fact[] : [])]} />
       </Panel>
-      <div class="stack"><Start /><Panel title="Hide who asks" note="Two relays carry each request in layers. The node does not learn who asks, and the relays do not learn what. Give the wallet and this page the gateway's address."><pre>{ONION}</pre></Panel></div>
+      <div class="stack"><Start /><Panel title="Hide who is asking" note="Run this on your computer and enter its address on the left. Requests then go through two relays: the node does not learn who asks, and the relays do not learn what."><pre>{ONION}</pre></Panel></div>
     </div>
   </>;
 }

@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// For somebody who writes Solana programs or wants to run a part of a network: what Solana can read of this one, how to pay into it, and the commands.
+import { For, Show, createSignal } from "solid-js";
+import { type Chain, HOME } from "../chain";
+import { base58, count, sol } from "../format";
+import { type Said, ask } from "../reading";
+import type { Session } from "../session";
+import { CopyButton, Facts, Field, Go, Panel, doing } from "../ui";
+
+const Code = (p: { text: string; what: string }) => <div class="snippet"><pre tabindex="0">{p.text}</pre><CopyButton text={p.text} name={"Copy " + p.what} /></div>;
+
+const calls = (vault: string, program: string, node: string) => `// data: [82, 0], then the account's path: GET ${node}/light/account/<address in hex>,
+// field escape.one_time, without its first byte. About 256,000 compute units.
+const SOLANA_SQUARED: Pubkey = pubkey!("${program}");
+const VAULT: Pubkey = pubkey!("${vault}");
+
+invoke(&Instruction { program_id: SOLANA_SQUARED, accounts: vec![AccountMeta::new_readonly(VAULT, false)], data }, &[vault.clone()])?;
+let (program, said) = get_return_data().ok_or(ProgramError::InvalidAccountData)?;
+require!(program == SOLANA_SQUARED && said[8..40] == account.to_bytes());
+let batches  = u64::from_le_bytes(said[0..8].try_into().unwrap());      // settled so far
+let updates  = u64::from_le_bytes(said[80..88].try_into().unwrap());    // signed by the account
+let lamports = u64::from_le_bytes(said[176..184].try_into().unwrap());`;
+
+const CLONE = "git clone https://github.com/emberian/dregg-winter-workshop && cd dregg-winter-workshop && scripts/emit-all panzk/solana-squared-l1";
+const LOCAL = `(cd dsig-v2/crates/solana-squared-sbf && cargo build-sbf --arch v3 -- --locked)
+cargo run --release -p solana-squared-node --bin solana-squared -- localnet up --dir net --program dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so`;
+const PROVE = "cargo run --release -p solana-squared-node --bin solana-squared -- prove --sequencer <the operator's URL> --vault <vault> --key-file prover.key";
+const PRODUCE = "cargo run --release -p solana-squared-node --bin solana-squared -- keygen --out-dir net --producers 40,25,20,10,5";
+
+export function Build(p: { chain: Chain; session: Session }) {
+  const { chain, session } = p, n = () => chain.network()!, [address, setAddress] = createSignal(""), [found, setFound] = createSignal<Said>();
+  /** Without one of the visitor's own, the account that was opened last. */
+  const example = () => { for (const b of chain.batches()) if (!("error" in b) && chain.settles(b.seq).done) for (const s of b.steps) for (const i of s.items) if (i.is === "created") return base58(i.account); return ""; };
+  const read = doing(async () => { setFound(undefined); const a = address().trim() || example(); if (!a) throw new Error("Enter an account's address."); setAddress(a); setFound(await ask(chain, a)); });
+  return <>
+    <h1>Build on it</h1>
+    <Panel title="Read an account from Solana" note="The program on Solana answers what an account here holds, against the last batch that it settled. Any Solana program can ask. Try it: this runs on Devnet now, and needs no wallet.">
+      <form class="form" onSubmit={e => { e.preventDefault(); void read.start(); }}>
+        <Field name="Account" value={address()} set={v => { setAddress(v); setFound(undefined); }} placeholder={example() || "An account's address"} />
+        <div class="actions"><Go of={read} name="Ask Solana" busy="Asking Devnet…" disabled={!address().trim() && !example()} /><Show when={session.me()}><button type="button" onClick={() => void session.accountKey().then(k => { setAddress(base58(k)); setFound(undefined); })}>Use my account</button></Show></div></form>
+      <Show when={found()}>{f => <div class="answer"><Facts of={[["Balance", sol(f().lamports)], ["Updates signed", count(f().nonce)], ["As of batch", count(f().batches - 1n)], ["Cost", `${count(f().units)} compute units, ${count(f().path)} bytes of instruction data`]]} /></div>}</Show>
+      <h3>From your program</h3>
+      <Code text={calls(base58(n().vault), base58(n().bridge), HOME)} what="the call" />
+    </Panel>
+    <Panel title="Read the ledger over HTTP" note="The node answers JSON with the evidence, so that you can check it instead of trusting it. This site's own Explorer does.">
+      <table class="plain-table"><thead><tr><th scope="col">Request</th><th scope="col">Answer</th></tr></thead><tbody>
+        <For each={[["/network", "What a client pins: the vault, the program, the committee"], ["/state", "The last batch's header, its signatures and a sample of its data"], ["/light/batch/0", "One batch with all of its data"], ["/status", "What is certified, what Solana has settled, what the vault holds"]] as const}>{([at, what]) => <tr><td><a href={HOME + at} target="_blank" rel="noopener" class="mono">{at}</a></td><td>{what}</td></tr>}</For>
+        <tr><td class="mono">/light/account/&lt;hex&gt;</td><td>An account, with its path under the last batch</td></tr></tbody></table>
+    </Panel>
+    <Panel title="Run a part of it" note="These need a computer of your own with Rust, Lean and a terminal. Start with a copy of the source:">
+      <Code text={CLONE} what="the command" />
+      <h3>Your own network</h3>
+      <p class="fine">All of it on one machine, with a Solana of its own. Your copy of this site then reads it at 127.0.0.1.</p>
+      <Code text={LOCAL} what="the commands" />
+      <h3>A prover</h3>
+      <p class="fine">It asks a network's operator for batches and proves them, on the processor, or on a graphics card if you build it with <code>--features vulkan</code> and add <code>--gpu</code>. An operator has to add your prover's key first. This network's operator proves every batch itself and takes no outside provers yet.</p>
+      <Code text={PROVE} what="the command" />
+      <h3>Staking and block production</h3>
+      <p class="fine">A network can have several producers who stake and take turns by lot. This one has a single operator, so there is nothing to stake here. The command makes the keys of such a network, with the stakes you name.</p>
+      <Code text={PRODUCE} what="the command" />
+    </Panel>
+    <Panel title="Withdrawals that a model approves" note="A separate demonstration: a vault holds withdrawals until an AI model has judged them, and a proof shows what the model said."><p><a href="#/gate">Open the demonstration</a></p></Panel>
+  </>;
+}

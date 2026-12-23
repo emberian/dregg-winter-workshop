@@ -63,7 +63,7 @@ from `pqtr-sched`.
 | `src/gate.ts` | Who may answer the wallet's questions, permissions, rates |
 | `src/wallet.ts` | The wallet, in the extension and in a page |
 | `src/ledger.ts`, `node.ts` | What the wallet does with the pinned network, and HTTP to the node and to Solana |
-| `src/vault.ts` | The seed at rest: PBKDF2-SHA256 at 600,000 rounds, AES-256-GCM, and a passkey's PRF if asked for |
+| `src/vault.ts` | The seed at rest: PBKDF2-SHA256 at 600,000 rounds, AES-256-GCM, and a passkey's PRF if asked for; in a page, a key of the browser's own |
 
 ## What it does not do
 
@@ -84,4 +84,5 @@ from `pqtr-sched`.
   a minute, and so did the first `verifyZodaLight`, which opens no window. In a page the prover has a worker.
 * A disclosure of innocence names the deposit it is about. The wallet does not make the pool's association proof, which does not.
 * `verifyZodaLight` shows who signed a header and that its data was published. That the batch was right is the committee's word.
-* A page that embeds the wallet shares memory with the open keys.
+* A page that embeds the wallet shares memory with the open keys. So the wallet there has no dialogs of its own: what the user pressed in the page is the
+  answer. It has no passphrase either. The browser keeps its seed, and whoever uses the browser's profile uses the wallet.

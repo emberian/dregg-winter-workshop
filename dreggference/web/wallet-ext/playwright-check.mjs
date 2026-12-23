@@ -49,7 +49,7 @@ const dapp = `import { getWallets } from "@wallet-standard/core";
   };`;
 const files = { "/dapp.js": [await bundle(dapp), "text/javascript"], "/style.css": [await readFile(here + "style.css"), "text/css"], "/wallet.wasm": [await readFile(extension + "/wallet.wasm"), "application/wasm"], "/prover.wasm": [await readFile(extension + "/prover.wasm"), "application/wasm"],
   "/embedded.js": [await bundle(`import { installEmbedded } from "./src/embedded.ts";
-    window.ready = fetch("/style.css").then(r => r.text()).then(style => { installEmbedded({ wasm: "/wallet.wasm", prover: "/prover.wasm", style }); }); ` + dapp), "text/javascript"] };
+    window.ready = fetch("/style.css").then(r => r.text()).then(style => { window.keeper = installEmbedded({ wasm: "/wallet.wasm", prover: "/prover.wasm", style }).keeper; }); ` + dapp), "text/javascript"] };
 const server = createServer((q, s) => {
   const f = files[q.url];
   if (f) return s.setHeader("content-type", f[1]).end(f[0]);
@@ -426,32 +426,21 @@ try {
   assert.equal(await both.evaluate(() => localStorage.length), 0);
   browser = await chromium.launch();
   const plain = await browser.newPage();
-  // The wallet's dialog is in a closed shadow root. The test, not the page, opens it.
-  await plain.addInitScript(() => { const f = Element.prototype.attachShadow; Element.prototype.attachShadow = function (o) { return f.call(this, { ...o, mode: "open" }); }; });
   await plain.goto(site + "/embedded");
   await plain.evaluate(() => window.ready);
-  const box = plain.locator("dialog"), click = async (title, name) => { await box.getByRole("heading", { name: title }).waitFor(); await box.getByRole("button", { name, exact: true }).click(); };
-  assert.deepEqual(await ask(plain, "connect", { silent: true }), []);
-  const connecting = ask(plain, "connect");
-  await setup(box);
-  await box.getByRole("button", { name: "Create vault" }).click();
-  await click("Connect", "Allow");
-  const [mine] = await connecting;
-  assert(!JSON.stringify(await plain.evaluate(() => ({ ...localStorage }))).includes(PASS));
-  for (const [name, ok] of [["Decline", false], ["Approve", true]]) {
-    const r = ask(plain, "message", text);
-    if (!ok) await click("Allow a site to ask", "Allow");
-    await box.getByRole("heading", { name: "Sign a text" }).waitFor();
-    await plain.evaluate(() => { for (const h of document.querySelectorAll("div")) for (const b of h.shadowRoot?.querySelectorAll("button") ?? []) b.click(); });
-    await click("Sign a text", name);
-    if (ok) assert(ed25519.verify(un((await r).signature), un(text), un(mine.publicKey))); else assert.match((await r).error, /declined/);
-  }
+  assert.deepEqual(await ask(plain, "connect"), [], "there is no wallet until the page makes one");
+  await plain.evaluate(() => window.keeper.keep());
+  const [mine] = await ask(plain, "connect"), code = await plain.evaluate(() => window.keeper.backup());
+  assert(!JSON.stringify(await plain.evaluate(() => ({ ...localStorage }))).includes(code.replaceAll("-", "").slice(0, 16)), "the seed is not in the page's store");
+  const answer = await ask(plain, "message", text);
+  assert(ed25519.verify(un(answer.signature), un(text), un(mine.publicKey)), "the page's own press is the answer");
   await plain.reload();
   await plain.evaluate(() => window.ready);
-  const back = ask(plain, "connect");
-  await box.locator("input[name=passphrase]").fill(PASS);
-  await click("Unlock the wallet", "Unlock");
-  assert.deepEqual(await back, [mine], "the same key after a reload, for the passphrase");
+  assert.deepEqual(await ask(plain, "connect"), [mine], "the same key after a reload");
+  await plain.evaluate(() => window.keeper.remove());
+  assert.deepEqual(await ask(plain, "connect"), [], "removed");
+  await plain.evaluate(c => window.keeper.restore(c), code);
+  assert.deepEqual(await ask(plain, "connect"), [mine], "and back by its recovery code");
 
   const kb = async f => ((await readFile(extension + "/" + f)).length / 1000).toFixed(0) + " KB";
   console.log(`wallet.wasm ${await kb("wallet.wasm")}, prover.wasm ${await kb("prover.wasm")}, compiled in ${proving.compiled.toFixed(0)} ms, ${(proving.memory / 2 ** 20).toFixed(0)} MiB at most`);

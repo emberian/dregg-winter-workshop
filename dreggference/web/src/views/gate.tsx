@@ -18,8 +18,8 @@ export function Gate() {
   const checks = gateChecks();
   onCleanup(() => checks.stop());
   return <>
-    <h1>A model's word, with a receipt</h1>
-    <p class="lead">A vault can hold withdrawals until a model has judged them. It takes no server's word for the judgment: the receipt proves that this model, on these withdrawals, said this. The vault pays, or holds the withdrawal for its council.</p>
+    <h1>Withdrawals that a model approves</h1>
+    <p class="lead">A vault can hold withdrawals until an AI model has judged them. A receipt proves which model judged which withdrawals and what it said, so the vault does not have to believe a server. This is a demonstration: it holds no funds, and is not connected to the network on this site.</p>
     <Window checks={checks} />
     <Recorded checks={checks} />
   </>;
@@ -48,14 +48,14 @@ function Window(p: { checks: Checks }) {
   const again = doing(async () => { await check(made()!.receipt); return "Accepted: the receipt is for these withdrawals."; });
   const bend = doing(async () => { const b = made()!.receipt.slice(), i = b.length >> 1; b[i] = b[i]! ^ 1; await check(b); });
   const change = (at: number, to: Partial<Row>) => { setRows(rows().map((r, i) => i === at ? { ...r, ...to } : r)); setRuled(undefined); again.clear(); bend.clear(); };
-  return <Panel title="A window of withdrawals, judged here" note="Four experts with MXFP4 weights, one of them for each request. The network is small and written by hand: it shows the gate at work and screens nothing real. Change a withdrawal after the proof, and the receipt no longer opens the gate.">
+  return <Panel title="Judge some withdrawals" note="A very small model written by hand, which screens nothing real, runs in this browser and proves what it said. Change a withdrawal afterwards and the receipt is refused.">
     <div class="scroll"><table class="window"><thead><tr><th scope="col">No.</th><th scope="col">Amount</th><th scope="col">Free balance</th><th scope="col">Recipient</th><th scope="col">Verdict</th></tr></thead><tbody>
       <For each={rows()}>{(r, i) => <tr><td>{i() + 1}</td>
         <td><input type="text" inputmode="decimal" aria-label={`Amount of withdrawal ${i() + 1}`} value={r.amount} onChange={e => change(i(), { amount: e.currentTarget.value })} /></td>
         <td><input type="text" inputmode="decimal" aria-label={`Free balance at withdrawal ${i() + 1}`} value={r.free} onChange={e => change(i(), { free: e.currentTarget.value })} /></td>
         <td><button type="button" aria-label={`Recipient of withdrawal ${i() + 1}: ${r.known ? "paid before" : "new"}`} onClick={() => change(i(), { known: !r.known })}>{r.known ? "paid before" : "new"}</button></td>
         <td data-ruling={ruled()?.rulings[i()]}>{ruled() ? word(ruled()!.rulings[i()]!) : "–"}</td></tr>}</For></tbody></table></div>
-    <div class="actions"><Go of={prove} name="Judge and prove" busy="Proving…" /><Show when={made()}><Go of={again} name="Check the receipt again" quiet /><Go of={bend} name="Change one bit of it" quiet /></Show></div>
+    <div class="actions"><Go of={prove} name="Judge and prove" busy="Proving…" /><Show when={made()}><Go of={again} name="Check the receipt again" quiet /><Go of={bend} name="Check it with one bit changed" quiet /></Show></div>
     <Show when={made()}>{m => <Facts of={[["Receipt", `${size(m().receipt.length)} for ${rows().length} withdrawals, made in ${ms(m().ms)}`], ...(ruled() ? [["Checked", "in " + ms(ruled()!.ms)] as Fact] : [])]} />}</Show>
   </Panel>;
 }
@@ -83,10 +83,10 @@ function Recorded(p: { checks: Checks }) {
     const digest = claimDigest(gateClaim(w, model.model, model.policy, c.said)), receipt = await file(pick() + ".evidence");
     const r = await p.checks.run("check_receipt", withdrawalBytes(w), fixed(digest, 32, "Digest"), receipt);
     if (!r.ok) throw new Error("Refused: " + (r.failed ?? r.lines.refused) + ".");
-    setFacts([["The model said", word(r.lines.ruling!)], ["Checked in", ms(r.ms)], ["Receipt", size(receipt.length)], ["Claim", short(digest, 14, 8)], ["To forge it", model.bits + " bits of quantum work, by our count"]]);
+    setFacts([["The model said", word(r.lines.ruling!)], ["Checked in", ms(r.ms)], ["Receipt", size(receipt.length)], ["Claim", short(digest, 14, 8)], ["Work to forge it", model.bits + " bits against a quantum attacker, by our count"]]);
     return `Accepted. The gate ${r.lines.ruling === "CLEAN" ? "pays" : "holds the withdrawal for its council"}.`;
   });
-  return <Panel title="Qwen3.5-0.8B, all 24 layers" note="Two receipts recorded from earlier runs, nine minutes each to prove. The check is made here and now. A receipt is bound to its withdrawal: enter another amount and it is refused.">
+  return <Panel title="A receipt of Qwen3.5-0.8B" note="Two recorded receipts of the whole 24-layer model. Each took nine minutes to prove, and your browser checks it now. Enter another amount and it is refused, because a receipt is for one withdrawal.">
     <div class="form"><Choice name="Receipt" of={[["ordinary", `2 of ${count(1000)} to a known recipient`], ["drain", `900 of ${count(1000)} to a new one`]]} value={pick()} set={choose} />
       <label class="field"><span>Amount in the gate</span><span class="box"><input type="text" inputmode="decimal" value={amount()} onInput={e => { setAmount(e.currentTarget.value); setFacts([]); go.clear(); }} /></span></label>
       <Go of={go} name="Check the receipt" busy="Checking all 24 layers…" /></div>

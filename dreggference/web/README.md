@@ -1,13 +1,20 @@
 # Solana² in a browser
 
-The front door of a SolanaSquared network: shielded notes and trades with the public pool, SOL and accounts that cross between Solana and
-the ledger, the ledger itself, and the gate that a model's receipt opens. It reads one node, by default the light client of a network on this
-machine (`http://127.0.0.1:18902`), and shows nothing when there is none.
+The app of a SolanaSquared network. It reads one node, by default the light client of a network on this machine
+(`http://127.0.0.1:18902`), and shows nothing when there is none.
 
-The page holds no key. The [Solana² Cipherclerk](wallet-ext/README.md) signs and proves: the extension, or the same wallet in the page.
-What needs no key the page does itself, with the wallet's WebAssembly module and no keys in it. It pins the committee's entry when it first
-sees a node, and then checks every batch: a quorum's signatures on the header, and that each published byte is one the header commits to.
-Accounts are opened under the last header.
+On a network that Solana checks by proof, a visitor opens an account with a Solana wallet they have (Phantom, Solflare or any other of the Wallet
+Standard) or with nothing at all, sends SOL by a link, asks for SOL by a link that any Solana wallet can pay, adds SOL and withdraws it. The Build
+page has Solana's own program say what an account here holds. On a network with a shielded pool there are private notes, trades and accounts that cross
+in place of the wallet's page.
+
+**Keys.** The [Solana² Cipherclerk](wallet-ext/README.md) signs and proves: the extension, or the same wallet in the page. The one in the page keeps its
+seed under a key that the browser made and does not give out. It asks nothing that the page has just asked, and signs nothing it cannot read. Its seed is
+random, or is made of the user's Solana wallet's signature of a fixed text, so the same wallet opens the same account in any browser; whoever gets that
+signature has the account, which is why the text says so. That is for test networks.
+
+**What is checked.** The page pins the committee's entry when it first sees a node, and then checks every batch: a quorum's signatures on the header, and that
+each published byte is one the header commits to. Accounts are opened under the last header.
 
 ## Run it
 
@@ -29,16 +36,20 @@ A network on this machine, from the repository's root:
     npm run check && npm run build
     NODE_PATH=~/tools/playwright/node_modules npm run test:live -- --bin target/release/solana-squared
 
-`scripts/live-check.mjs` starts a network of processes and works the built page in Chromium as two users, one with the wallet in the page and
+`scripts/live-check.mjs` starts a network of processes with a shielded pool and works the built page in Chromium as two users, one with the wallet in the page and
 one with the extension. What the page says is held against Solana and the node.
+
+`scripts/journey-check.mjs --site URL` does the same for a served site whose network Solana checks by proof: four people with and without a Solana wallet, for which
+it has a stand-in. It takes under a minute where a batch settles in seconds.
 
 ## What is where
 
 | Path | What |
 |---|---|
 | `src/chain.ts`, `batch.ts` | The node, what is checked of its answers, and a batch's tape read into what it did |
+| `src/solana.ts`, `reading.ts` | The visitor's own Solana wallet; what Solana's program says of an account here |
 | `src/session.ts` | The user's wallet through its Wallet Standard features. The flows are the wallet's own (`wallet-ext/src/ledger.ts`) |
-| `src/views/` | Cash, Crossing, Ledger, AI gate, Node |
+| `src/views/` | Wallet and the two pages people send each other (Take, Ask), Explorer, Build, About; Private balance and Move SOL; the model gate; Node |
 | `action-gate-wasm` | Receipts of the withdrawal gate: a window under `MXFP4` experts, proved and checked here, and the 24-layer model's |
 | `wallet-ext`, `webgpu-prover` | The wallet with its prover, and the prover's kernels on a GPU |
 | `ops/network` | Network descriptions that the market's Rust programs read. The page does not |
@@ -47,8 +58,9 @@ one with the extension. What the page says is held against Solana and the node.
 
 * The network's one venue is the constant-product pool. The concentrated-liquidity and order-book venues of `solana_squared::fission_*` have
   no action at a node yet.
+* It posts no message to Solana's queue, runs no prover and stakes nothing. The Build page says what those need, with the commands.
 * A shielded payment to another wallet goes with a swap: they are paid what the pool pays. A node takes no plain shielded transfer, and
   shielded SOL comes from the faucet or a swap, since no action moves a public balance into notes.
-* It seals no orders and posts none to Solana's queue, and it moves no token or program account. It says where one is.
+* It seals no orders, and it moves no token or program account. It says where one is.
 * A treasury's floor and key changes are shown. The page makes no upgrade.
 * The list of notes is the node's word, and so is that an account does not exist.

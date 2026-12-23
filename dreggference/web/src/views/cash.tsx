@@ -4,7 +4,7 @@ import { For, Match, Show, Switch, createEffect, createMemo, createSignal, on } 
 import type { Chain } from "../chain";
 import { TOKEN, ago, dial, money, plainly, size, sol, some, token, units } from "../format";
 import type { Session } from "../session";
-import { Choice, Copy, Field, Go, Panel, Plate, bad, doing, good } from "../ui";
+import { Choice, Copy, Field, Go, Panel, bad, doing, good } from "../ui";
 
 type Way = "swap" | "order" | "send" | "receive";
 
@@ -15,16 +15,12 @@ export function Cash(p: { chain: Chain; session: Session }) {
   const held = (native: boolean) => live().filter(n => (n.asset === "0") === native).reduce((s, n) => s + BigInt(n.amount), 0n);
   const shown = () => session.showing() && session.view() !== undefined;
   const price = () => { const l = pool(); return l && BigInt(l.lamports) > 0n ? Number(l.tokens) / 1e6 / (Number(l.lamports) / 1e9) : undefined; };
-  const light = () => good(chain.light());
   const show = doing(session.show);
   return <>
-    <h1>Private cash, private activity, public liquidity</h1>
-    <dl class="plates">
-      <Plate name="Shielded SOL" value={shown() ? dial(held(true), 9) : undefined} note={shown() ? some(live().filter(n => n.asset === "0").length, "note") : undefined} />
-      <Plate name={"Shielded " + TOKEN} value={shown() ? dial(held(false), 6) : undefined} note={shown() ? some(live().filter(n => n.asset !== "0").length, "note") : undefined} />
-      <Plate name="Pool price" value={price()?.toFixed(2)} note={TOKEN + " a SOL"} />
-      <Plate name="Last batch" value={light()?.seq} tone={bad(chain.light()) ? "bad" : undefined} note={bad(chain.light()) ?? (light() ? `checked here in ${light()!.ms.toFixed(1)} ms` : "none certified yet")} />
-    </dl>
+    <h1>Private balance</h1>
+    <Show when={bad(chain.light())}>{e => <p class="banner" role="alert">This page does not accept the node's last state: {e()}</p>}</Show>
+    <Show when={shown()}><p class="balance">{dial(held(true), 9)} <span>SOL</span> {dial(held(false), 6)} <span>{TOKEN}</span></p></Show>
+    <Show when={price()}>{x => <p class="fine">The pool trades one SOL for {x().toFixed(2)} {TOKEN}.</p>}</Show>
     <div class="columns">
       <Panel title="Trade and pay" class="wide">
         <Choice name="What to do" of={[["swap", "Private swap"], ["order", "Public order"], ["send", "Send to Solana"], ["receive", "Receive"]]} value={way()} set={setWay} />
@@ -40,7 +36,7 @@ export function Cash(p: { chain: Chain; session: Session }) {
       <div class="stack">
         <Panel title="Your notes" side={<Show when={shown()}><small>{some(chain.state()?.of?.records.length ?? 0, "payment")} tried</small></Show>}>
           <Switch>
-            <Match when={!session.me()}><p class="empty">Connect the Solana² Cipherclerk. Notes, keys and proofs stay in the wallet. If the extension is not installed, the same wallet opens in this page.</p></Match>
+            <Match when={!session.me()}><p class="empty">Open a wallet first. Its keys, notes and proofs stay on this device.</p></Match>
             <Match when={session.elsewhere()}><p class="empty">The wallet is on another network.</p></Match>
             <Match when={!session.showing()}><p class="empty">Your wallet finds your notes by trying each payment on the ledger with its key. This page then sees which ones are yours.</p><Go of={show} name="Show my notes" /></Match>
             <Match when={!session.view()?.notes.length}><p class="empty">No notes yet. Choose Receive to get test notes.</p></Match>
@@ -55,7 +51,7 @@ export function Cash(p: { chain: Chain; session: Session }) {
 }
 
 export function Activity(p: { session: Session }) {
-  return <Show when={p.session.view()?.activity.length}><Panel title="What you did">
+  return <Show when={p.session.view()?.activity.length}><Panel title="Activity">
     <ul class="log"><For each={p.session.view()!.activity.slice(0, 10)}>{e => <li data-is={e.status}>
       <strong>{e.title}</strong><span>{e.status === "working" ? "under way" : <>{e.seq !== undefined && <a href={"#/ledger/" + e.seq}>batch {e.seq}</a>} {ago(e.at)}</>}</span><p>{plainly(e.detail, p.session.asset())}</p></li>}</For></ul>
   </Panel></Show>;
@@ -112,7 +108,7 @@ function Send(p: { session: Session }) {
   return <div class="form">
     <div class="pair"><Field name="Amount" unit="SOL" value={amount()} set={setAmount} numeric /><Field name="To the Solana address" value={to()} set={setTo} placeholder="Any address" /></div>
     <Go of={go} name="Send" busy="Proving on this device…" disabled={!p.session.me()} />
-    <p class="fine">Solana sees the amount and who is paid, and not whose note it was. When its batch has settled, claim it under <a href="#/crossing">Crossing</a>.</p>
+    <p class="fine">Solana sees the amount and who is paid, and not whose note it was. When its batch has settled, claim it under <a href="#/crossing">Move SOL</a>.</p>
   </div>;
 }
 

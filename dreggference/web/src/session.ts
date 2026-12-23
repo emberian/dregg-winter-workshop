@@ -1,19 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// The user's wallet, through its Wallet Standard features alone: the extension where it is installed, and otherwise the same wallet
-// in this page. `Ledger` is the wallet's own way of working the network. Here it asks the wallet for signatures and proofs, and the
+// The user's wallet, through its Wallet Standard features: the extension where it is installed, and otherwise the same wallet in this page, which
+// `keeper` makes, restores and removes. `Ledger` is the wallet's own way of working the network. Here it asks the wallet for signatures and proofs, and the
 // module without keys (`chain.ts`) for everything that needs none, so this page never holds a key.
-import { getWallets } from "@wallet-standard/core";
 import { createSignal } from "solid-js";
 import walletStyle from "../wallet-ext/style.css?raw";
 import type { Core } from "../wallet-ext/src/core";
-import { installEmbedded } from "../wallet-ext/src/embedded";
+import { type Keeper, extension, installEmbedded } from "../wallet-ext/src/embedded";
 import { type Crossing, type Entry, Ledger, type Overview, type Party } from "../wallet-ext/src/ledger";
 import { inWorker } from "../wallet-ext/src/prover";
-import { type SolanaSquaredWallet, WALLET_NAME } from "../wallet-ext/src/provider";
+import type { SolanaSquaredWallet } from "../wallet-ext/src/provider";
 import type { Network } from "../wallet-ext/src/wallet";
 import { encode, hex, unhex } from "../wallet-ext/src/wire";
 import { type Chain, checker } from "./chain";
 import { plainly, said } from "./format";
+import { solanaWallets } from "./solana";
 import walletModule from "./wasm/wallet.wasm?url";
 
 export type Me = { address: string; publicKey: string };
@@ -65,7 +65,9 @@ function party(wallet: SolanaSquaredWallet, core: Core, network: Network, me: Me
 export function createSession(chain: Chain) {
   const [me, setMe] = createSignal<Me>(), [elsewhere, setElsewhere] = createSignal<string>();
   const [view, setView] = createSignal<Overview>(), [trouble, setTrouble] = createSignal<string>();
-  const [showing, setShowing] = createSignal(false), [inPage, setInPage] = createSignal(false);
+  const [showing, setShowing] = createSignal(false), [opening, setOpening] = createSignal(true);
+  const solana = solanaWallets();
+  let keeper: Keeper | undefined, paying = false;
   let wallet: SolanaSquaredWallet | undefined, ledger: Ledger | undefined, touched = Date.now(), reading: Promise<void> | undefined, seen = "";
   for (const e of ["pointerdown", "keydown"]) addEventListener(e, () => { touched = Date.now(); }, { passive: true });
 
@@ -74,32 +76,62 @@ export function createSession(chain: Chain) {
     return ledger;
   }
 
-  async function connect(): Promise<void> {
+  function installed(): SolanaSquaredWallet {
+    if (!wallet) {
+      ({ wallet, keeper } = installEmbedded({ wasm: walletModule, style: walletStyle, network: chain.network,
+        prover: inWorker(() => new Worker(new URL("./prover.worker.ts", import.meta.url), { type: "module" })) }));
+      wallet.features["standard:events"].on("change", ({ accounts }) => { if (!accounts?.length) left(); });
+    }
+    return wallet;
+  }
+  function left() { ledger = undefined; setMe(undefined); setView(undefined); setShowing(false); setTrouble(undefined); }
+
+  /** Use the wallet that there is: the extension, which asks the user, or this browser's. Whether there was one. */
+  async function connect(silent = false): Promise<boolean> {
     const network = chain.network();
     if (!network) throw new Error("There is no network to connect to yet.");
-    if (!wallet) {
-      setInPage(!getWallets().get().some(w => w.name === WALLET_NAME));
-      wallet = installEmbedded({ wasm: walletModule, style: walletStyle, network,
-        prover: inWorker(() => new Worker(new URL("./prover.worker.ts", import.meta.url), { type: "module" })) });
-      wallet.features["standard:events"].on("change", ({ accounts }) => { if (!accounts?.length) { ledger = undefined; setMe(undefined); setView(undefined); setShowing(false); } });
-    }
-    const account = (await wallet.features["standard:connect"].connect()).accounts[0];
-    if (!account) throw new Error("The wallet gave no account.");
-    const pinned = wallet.features["solanasquared:verifyZodaLight"].network(), of = { address: account.address, publicKey: hex(new Uint8Array(account.publicKey)) };
+    const w = installed(), account = (await w.features["standard:connect"].connect({ silent })).accounts[0];
+    if (!account) return false;
+    setTrouble(undefined);
+    const pinned = w.features["solanasquared:verifyZodaLight"].network(), of = { address: account.address, publicKey: hex(new Uint8Array(account.publicKey)) };
     setElsewhere(pinned?.vault === network.vault ? undefined : pinned?.name ?? "no network");
-    ledger = elsewhere() ? undefined : new Ledger(party(wallet, await checker(), network, of, showing));
+    ledger = elsewhere() ? undefined : new Ledger(party(w, await checker(), network, of, showing));
     setMe(of);
     await refresh();
+    return true;
+  }
+  /** On a visit: whoever has been here is let in without a question. */
+  async function resume(): Promise<void> {
+    try { if (!me()) await connect(true); } catch (e) { setTrouble(said(e)); } finally { setOpening(false); }
+  }
+  /** Open a wallet in this page: a new one, that of a recovery code, or the one that goes with the connected Solana wallet. */
+  async function start(from: "new" | "solana" | { code: string }): Promise<void> {
+    installed();
+    if (!keeper) { if (!await connect()) throw new Error("The wallet gave no account."); return; }
+    if (from === "solana") await keeper.keep(await solana.seed(chain.network()!.vault));
+    else if (from === "new") { if (!await keeper.exists() || trouble()) await keeper.keep(); }
+    else await keeper.restore(from.code);
+    await connect();
   }
 
   function refresh(): Promise<void> {
     return reading ??= (async () => {
       if (!ledger || !wallet) return;
       // A locked wallet would ask for its passphrase; one that is asked for ever would never lock.
-      if (showing() && !(await wallet.features["standard:connect"].connect({ silent: true })).accounts.length) return;
+      if (showing() && !keeper && !(await wallet.features["standard:connect"].connect({ silent: true })).accounts.length) return;
       if (!ledger) return;
       try { setView(await ledger.overview()); setTrouble(undefined); } catch (e) { setTrouble(said(e)); }
+      void collect();
     })().finally(() => { reading = undefined; });
+  }
+
+  /** Have Solana pay what is due. Only the wallet of this page does it unasked, for the user said yes when they sent it, and it costs this wallet the fee alone.
+   *  Where notes are shielded it never does: whoever asks for the payment of a note is seen on Solana beside it. */
+  async function collect(): Promise<void> {
+    const due = view()?.exits.find(x => x.settled && !x.claimed), there = view()?.solana;
+    if (paying || !chain.network()?.oneTime || !due || !keeper || !ledger || !there || "error" in there || BigInt(there.balance) < 10_000n) return;
+    paying = true;
+    try { await ledger.claim(due.id); setView(await ledger.overview()); } catch { /* It has a button too, which says why not. */ } finally { paying = false; }
   }
 
   /** Read again what changed: called whenever the node's state or the vault moved. */
@@ -132,10 +164,22 @@ export function createSession(chain: Chain) {
     return reader(await checker(), network).payment(seed);
   }
 
+  /** Pay SOL on Solana into an account here, by the connected Solana wallet. It takes no account. */
+  async function payIn(address: string, lamports: bigint): Promise<string> {
+    const network = chain.network(), by = solana.outside();
+    if (!network || !by) throw new Error("Connect a Solana wallet first.");
+    return reader(await checker(), network).payIn(address, lamports, by);
+  }
+
   return {
-    asset, crossing, payment, me, view, trouble, elsewhere, showing, inPage, connect, refresh, moved, act, ledger: mine,
+    asset, crossing, payment, payIn, me, view, trouble, elsewhere, showing, opening, connect, resume, start, solana, refresh, moved, act, ledger: mine,
+    /** The address of the wallet's account here, in hex. */
+    accountKey: () => mine().here(),
+    /** Whether the wallet is the extension, which has a window of its own. */
+    hasExtension: () => extension() !== undefined && !keeper,
+    backup: () => { if (!keeper) throw new Error("The extension keeps the recovery code."); return keeper.backup(); },
     async show() { setShowing(true); try { await wallet!.features["solanasquared:shielded"].notes(chain.state()!.of!); await refresh(); } catch (e) { setShowing(false); throw e; } },
-    async disconnect() { await wallet?.features["standard:disconnect"].disconnect(); ledger = undefined; setMe(undefined); setView(undefined); setShowing(false); },
+    async disconnect() { if (keeper) await keeper.remove(); else await wallet?.features["standard:disconnect"].disconnect(); left(); },
     /** An address for one payment to this wallet. */
     address: () => { mine(); return wallet!.features["solanasquared:receive"].address(crypto.getRandomValues(new BigUint64Array(1))[0]!).then(a => hex(a.address)); },
   };

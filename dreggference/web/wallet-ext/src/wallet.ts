@@ -4,7 +4,7 @@
 import type { Account, Core, Review } from "./core.ts";
 import { type Attempt, type Kind, type Method, type Permissions, allowed, readPermissions } from "./gate.ts";
 import type { Prove } from "./prover.ts";
-import { type Sealed, open, seal, seedOf } from "./vault.ts";
+import { type Kept, type Sealed, backupOf, open, openHere, seal, sealHere, seedOf } from "./vault.ts";
 import { Node, baseUrl } from "./node.ts";
 import { encode, hex, unhex } from "./wire.ts";
 
@@ -120,6 +120,26 @@ export class Wallet {
     });
   }
 
+  /** In a page of ours: keep `seed` under this browser's own key, in place of any wallet that was here. */
+  keep(seed: Uint8Array): Promise<void> {
+    return this.#write(async () => {
+      await this.store.set("vault", await sealHere(seed));
+      this.#take(seed);
+    });
+  }
+  /** What a page of ours keeps, where it is no passphrase's. */
+  async kept(): Promise<Kept | undefined> {
+    const v = await this.store.get("vault") as Sealed | Kept | undefined;
+    return v?.v === 2 ? v : undefined;
+  }
+  /** The recovery code of a wallet that this browser keeps. */
+  async backup(): Promise<string> {
+    const kept = await this.kept();
+    if (!kept) throw new Error("This wallet showed its recovery code when it was made, and does not show it again.");
+    const seed = await openHere(kept);
+    try { return await backupOf(seed); } finally { seed.fill(0); }
+  }
+
   async passkey(): Promise<Sealed["passkey"]> { return (await this.store.get("vault") as Sealed | undefined)?.passkey; }
 
   async unlock(passphrase: string, prf?: string): Promise<void> {
@@ -176,6 +196,11 @@ export class Wallet {
   }
 
   async #unlocked(origin: string): Promise<Account> {
+    const kept = this.#account ? undefined : await this.kept();
+    if (kept) {
+      const seed = await openHere(kept);
+      try { this.#take(seed); } finally { seed.fill(0); }
+    }
     if (!this.#account) {
       if (!await this.exists()) throw new Error("Set the wallet up first: open it from the toolbar.");
       const attempt: Attempt = async x => {

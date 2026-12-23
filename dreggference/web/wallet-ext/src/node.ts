@@ -88,6 +88,8 @@ export class Solana {
     const { value: a } = await this.#ask<{ value: Info }>("getAccountInfo", address, { encoding: "base64", commitment: "confirmed" });
     return a ? { owner: a.owner, lamports: BigInt(a.lamports), data: un64(a.data[0]) } : undefined;
   }
+  /** The least that an account of so many bytes holds there. */
+  async rent(bytes: number): Promise<bigint> { return BigInt(await this.#ask<number>("getMinimumBalanceForRentExemption", bytes)); }
   async blockhash(): Promise<string> { return (await this.#ask<{ value: { blockhash: string } }>("getLatestBlockhash", { commitment: "confirmed" })).value.blockhash; }
   /** Send a signed transaction, and wait until it has landed. */
   async send(transaction: Uint8Array): Promise<string> {

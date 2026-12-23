@@ -1,39 +1,53 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// The wallet inside a page of ours, with nothing to install. It is the extension's wallet with its questions in a dialog of the page
-// and its sealed vault in the page's `localStorage`. The page's own code shares its memory and could read the open keys, so it is for
-// test networks and for pages whose every script is ours. When the extension is there it is used instead.
+// The wallet inside a page of ours, with nothing to install. It is the extension's wallet with its sealed seed in the page's `localStorage`.
+//
+// The page's own code shares its memory and could read the open keys, so it is for test networks and for pages whose every script is ours. For the
+// same reason it asks the user nothing that the page has just asked: what they pressed there is their answer. It still reads each request and signs
+// none that it cannot open. When the extension is there it is used instead, and that one asks.
 import { getWallets } from "@wallet-standard/core";
 import { Core } from "./core.ts";
 import type { Attempt, Kind } from "./gate.ts";
 import { type Prove, fetched, prover } from "./prover.ts";
 import { type SolanaSquaredWallet, WALLET_NAME, createWallet, register } from "./provider.ts";
-import { draw, setup } from "./ui.ts";
+import type { Review } from "./core.ts";
+import { draw } from "./ui.ts";
+import { seedOf } from "./vault.ts";
 import { LOCK_MINUTES, type Network, type PageRequest, Wallet } from "./wallet.ts";
 import { encode } from "./wire.ts";
 
 const PREFIX = "solana2-cipherclerk/2/";
 
+/** What a page does with the wallet it holds. */
+export type Keeper = {
+  exists(): Promise<boolean>;
+  /** Keep the wallet of this seed, or of a new one. */
+  keep(seed?: Uint8Array): Promise<void>;
+  restore(code: string): Promise<void>;
+  /** The recovery code. */
+  backup(): Promise<string>;
+  /** Take the wallet and all it noted out of this browser. */
+  remove(): Promise<void>;
+};
+
+export const extension = (): SolanaSquaredWallet | undefined => getWallets().get().find(w => w.name === WALLET_NAME) as SolanaSquaredWallet | undefined;
+
 /** `wasm` is the bytes of `wallet.wasm`, or where they are; `prover` is where `prover.wasm` is, or a prover, as of `inWorker`; `style` the text of `style.css`. */
-export function installEmbedded(options: { wasm: BufferSource | string | URL; prover: string | URL | Prove; style: string; network?: Network }): SolanaSquaredWallet {
-  const extension = getWallets().get().find(w => w.name === WALLET_NAME);
-  if (extension) return extension as SolanaSquaredWallet;
+export function installEmbedded(options: { wasm: BufferSource | string | URL; prover: string | URL | Prove; style: string; network?: () => Network | undefined }): { wallet: SolanaSquaredWallet; keeper?: Keeper } {
+  const other = extension();
+  if (other) return { wallet: other };
 
   // Made here, so that a page whose policy allows no inline style can have the wallet.
   const style = new CSSStyleSheet();
   style.replaceSync(options.style);
   let last: Promise<unknown> = Promise.resolve();
-  /** One dialog at a time, which only the user closes; after a yes it stays until `work` ends. */
-  function dialog<T>(fill: (root: HTMLElement, done: (v: T | undefined) => void) => void, work?: Promise<unknown>): Promise<T | undefined> {
+  /** One dialog at a time, which only the user closes. */
+  function dialog<T>(fill: (root: HTMLElement, done: (v: T | undefined) => void) => void): Promise<T | undefined> {
     const next = last.then(() => new Promise<T | undefined>(resolve => {
       const host = document.createElement("div"), shadow = host.attachShadow({ mode: "closed" });
       const box = document.createElement("dialog"), root = document.createElement("main");
       box.append(root); shadow.append(box);
       shadow.adoptedStyleSheets = [style];
-      const done = (v: T | undefined) => {
-        const close = () => host.remove();
-        if (work && v !== undefined) work.then(close, close); else close();
-        resolve(v);
-      };
+      const done = (v: T | undefined) => { host.remove(); resolve(v); };
       box.addEventListener("cancel", e => { e.preventDefault(); done(undefined); });
       document.documentElement.append(host);
       box.showModal();
@@ -41,6 +55,12 @@ export function installEmbedded(options: { wasm: BufferSource | string | URL; pr
     }));
     last = next.catch(() => {});
     return next;
+  }
+  /** What the page asked already is answered by it. The rest is asked. */
+  async function ask<T>(kind: Kind, details: unknown, attempt?: Attempt): Promise<T | undefined> {
+    if (kind === "permission" || kind === "network") return true as T;
+    if (kind === "intent") { const { review } = details as { review: Review }; return (review.refused === null ? review.shown : undefined) as T | undefined; }
+    return dialog<T>((root, done) => draw(root, kind, details, { attempt: async x => attempt?.(x), decide: async answer => done(answer === null ? undefined : answer as T) }));
   }
 
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -50,25 +70,34 @@ export function installEmbedded(options: { wasm: BufferSource | string | URL; pr
     const wallet: Wallet = new Wallet(core, {
       get: async key => JSON.parse(localStorage.getItem(PREFIX + key) ?? "null") ?? undefined,
       set: async (key, value) => localStorage.setItem(PREFIX + key, JSON.stringify(value)),
-    }, <T>(kind: Kind, details: unknown, attempt?: Attempt, work?: Promise<unknown>) => dialog<T>((root, done) => draw(root, kind, details, {
-      attempt: async x => attempt?.(x), decide: async answer => done(answer === null ? undefined : answer as T) }), work),
-    typeof prove === "function" ? prove : prover(() => fetched(prove)), () => { clearTimeout(timer); timer = setTimeout(() => wallet.lock(), LOCK_MINUTES * 60_000); });
+    }, ask, typeof prove === "function" ? prove : prover(() => fetched(prove)), () => { clearTimeout(timer); timer = setTimeout(() => wallet.lock(), LOCK_MINUTES * 60_000); });
     return wallet;
   })();
 
-  return register(createWallet({
+  const keep = async (seed: Uint8Array) => { try { await (await started).keep(seed); } finally { seed.fill(0); } };
+  const keeper: Keeper = {
+    exists: async () => (await started).exists(),
+    keep: seed => keep(seed ?? crypto.getRandomValues(new Uint8Array(32))),
+    restore: async code => keep(await seedOf(code)),
+    backup: async () => (await started).backup(),
+    async remove() {
+      (await started).lock();
+      // How often each one-time key has signed stays: the wallet may come back.
+      for (const k of Object.keys(localStorage)) if (k.startsWith(PREFIX) && k !== PREFIX + "oneTime") localStorage.removeItem(k);
+    },
+  };
+  return { keeper, wallet: register(createWallet({
     request: async (r: PageRequest) => {
       const wallet = await started;
       if (!await wallet.exists()) {
-        if (r.method === "connect" && r.silent) return { accounts: [] };
-        await dialog<true>((root, done) => setup(root, async v => {
-          await wallet.create(v.backup, v.passphrase, v.passkey && { id: Uint8Array.from(v.passkey.id), salt: Uint8Array.from(v.passkey.salt), prf: Uint8Array.from(v.passkey.prf) });
-          done(true);
-        }));
+        if (r.method === "connect") return { accounts: [] };
+        throw new Error("There is no wallet in this browser yet.");
       }
-      // The page's own network is still the user's to accept.
-      if (options.network && !await wallet.network()) await wallet.setNetwork(options.network);
-      return wallet.serve(location.origin, encode(r) as PageRequest);
+      // The page keeps its own pin of a network, and asks the user when another is at the same address.
+      const n = options.network?.();
+      if (n) await wallet.setNetwork(n);
+      // A wallet that this browser keeps opens without a question, so there is nothing to be silent about.
+      return wallet.serve(location.origin, encode(r.method === "connect" && await wallet.kept() ? { method: "connect" } : r) as PageRequest);
     },
-  }));
+  })) };
 }

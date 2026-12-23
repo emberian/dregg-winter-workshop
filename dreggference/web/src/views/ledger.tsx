@@ -4,8 +4,8 @@ import { For, Match, Show, Switch, createResource, createSignal } from "solid-js
 import { address32, unhex } from "../../wallet-ext/src/wire";
 import { type Holds, type Item, type Step, rule } from "../batch";
 import { type Chain, type Checked, checker } from "../chain";
-import { ago, base58, count, decimal, money, ms, said, short, size, sol, some } from "../format";
-import { Copy, type Fact, Facts, Field, Panel, Plate, bad } from "../ui";
+import { about, base58, count, money, ms, said, short, size, sol } from "../format";
+import { Copy, type Fact, Facts, Field, Panel, bad } from "../ui";
 
 export function Ledger(p: { chain: Chain; at: string }) {
   return <Switch fallback={<Overview chain={p.chain} />}>
@@ -14,15 +14,13 @@ export function Ledger(p: { chain: Chain; at: string }) {
   </Switch>;
 }
 
-/** Solana's slots as time, at 0.4 s each. */
-const days = (slots: number) => { const h = slots * 0.4 / 3600; return h >= 48 ? some(Math.floor(h / 24), "day") : some(Math.floor(h), "hour"); };
-
 /** What a batch did, in a line. */
 function summary(all: readonly Step[]): string {
   const n = (f: (i: Item) => boolean) => all.flatMap(s => s.items).filter(f).length;
-  return [[n(i => i.is === "deposit" || i.is === "arrival" || i.is === "call"), "in from Solana", "in from Solana"], [all.filter(s => s.digest && s.items[0]?.is !== "call").length, "transaction", "transactions"],
-    [n(i => i.is === "created"), "account opened", "accounts opened"], [n(i => i.is === "upgrade"), "key upgrade", "key upgrades"], [n(i => i.is === "exit" || i.is === "returned"), "out to Solana", "out to Solana"]]
-    .filter(x => x[0]).map(x => `${x[0]} ${x[0] === 1 ? x[1] : x[2]}`).join(", ") || "time passed";
+  const out = n(i => i.is === "exit"), paid = all.filter(t => t.digest && t.items[0]?.is !== "call" && !t.items.some(i => i.is === "exit" || i.is === "upgrade")).length;
+  return [[n(i => i.is === "deposit" || i.is === "arrival" || i.is === "call"), "deposit from Solana", "deposits from Solana"], [paid, "payment", "payments"],
+    [n(i => i.is === "created"), "account opened", "accounts opened"], [n(i => i.is === "upgrade"), "key changed", "keys changed"], [out, "withdrawal to Solana", "withdrawals to Solana"], [n(i => i.is === "returned"), "deposit returned", "deposits returned"]]
+    .filter(x => x[0]).map(x => `${x[0]} ${x[0] === 1 ? x[1] : x[2]}`).join(", ") || "Nothing but the clock";
 }
 
 function Overview(p: { chain: Chain }) {
@@ -30,43 +28,24 @@ function Overview(p: { chain: Chain }) {
   const go = (e: Event) => {
     e.preventDefault();
     const q = query().trim();
-    try { location.hash = /^\d{1,15}$/.test(q) ? "#/ledger/" + q : "#/ledger/account/" + (address32(q), q); setWrong(""); } catch { setWrong("Neither a batch's number nor an address."); }
+    try { location.hash = /^\d{1,15}$/.test(q) ? "#/ledger/" + q : "#/ledger/account/" + (address32(q), q); setWrong(""); } catch { setWrong(q ? "That is neither a batch number nor an address." : "Enter a batch number or an address."); }
   };
+  const total = () => Number(chain.state()?.batches ?? 0), left = () => total() - (vault()?.seq ?? 0);
   return <>
-    <h1>Every batch, checked in this browser</h1>
-    <dl class="plates">
-      <Plate name="Certified" value={chain.state() && count(BigInt(chain.state()!.batches))} note={`batches, to slot ${chain.state()?.slot ?? "–"}`} />
-      <Plate name="Settled on Solana" value={vault() ? count(vault()!.seq) : undefined} note={vault() ? some(vault()!.deposits_waiting, "deposit") + " waiting" : "Solana not seen yet"} />
-      <Plate name="In the vault" value={vault() ? decimal(BigInt(vault()!.held_lamports), 9) : undefined} tone={vault()?.solvent === false ? "bad" : undefined}
-        note={vault()?.owed_lamports ? `SOL; it owes ${decimal(BigInt(vault()!.owed_lamports!), 9)}` : "SOL"} />
-      <Plate name="Without its committee" value={vault() ? vault()!.frozen ? "Frozen" : vault()!.wind_slots_left == null ? "Stays" : days(vault()!.wind_slots_left!) : undefined} tone={vault()?.frozen ? "bad" : undefined}
-        note={vault()?.frozen ? "accounts leave by the last settled state" : vault()?.wind_slots_left == null ? "nobody can freeze this vault" : "with no batch settled, and anybody may freeze it"} />
-    </dl>
-    <form class="search" onSubmit={go}><Field name="Batch or account" value={query()} set={setQuery} placeholder="A number, or a Solana address" /><button type="submit">Open</button><p class="outcome" data-is="failed" role="status">{wrong()}</p></form>
+    <h1>Explorer</h1>
+    <form class="search" onSubmit={go}><Field name="Batch or account" value={query()} set={setQuery} placeholder="A number or an address" /><button type="submit">Look up</button><p class="outcome" data-is="failed" role="status">{wrong()}</p></form>
+    <Show when={vault()?.solvent === false}><p class="banner" role="alert">The vault on Solana holds {sol(vault()!.held_lamports)} and owes {sol(vault()!.owed_lamports ?? "0")}.</p></Show>
     <Show when={bad(chain.light())}>{e => <p class="banner" role="alert">This page does not accept the node's last state: {e()}</p>}</Show>
-    <div class="columns">
-      <Panel title="Batches" class="wide" note="Each row was checked here: a quorum of the committee signed the header, and the published bytes are the ones it commits to.">
-        <Show when={chain.batches().length} fallback={<p class="empty">No batch is certified yet.</p>}>
-          <div class="scroll"><table><thead><tr><th scope="col">Batch</th><th scope="col">What it did</th><th scope="col">Data</th><th scope="col">Signed</th><th scope="col">Solana</th></tr></thead>
-            <tbody><For each={chain.batches()}>{b => <Show when={!("error" in b) && b as Checked} fallback={<tr data-bad=""><td><a href={"#/ledger/" + b.seq}>{b.seq}</a></td><td colspan="4">{bad(b)}</td></tr>}>{c => <tr>
-              <td><a href={"#/ledger/" + c().seq}>{count(c().seq)}</a></td><td>{summary(c().steps)}</td><td class="n">{size(c().raw.data_hex.length / 2)}</td><td class="n">{c().signers}</td>
-              <td>{(vault()?.seq ?? 0) > c().seq ? "settled" : <span class="waits">waiting</span>}</td></tr>}</Show>}</For></tbody></table></div>
-        </Show>
-      </Panel>
-      <div class="stack">
-        <Panel title="Now"><Show when={chain.seen().length} fallback={<p class="empty">Certificates and settlements appear here as they happen.</p>}>
-          <ul class="log"><For each={chain.seen().slice(0, 12)}>{e => <li><strong>{e.text}</strong><span>{ago(e.at)}</span></li>}</For></ul></Show></Panel>
-        <Network chain={chain} />
-      </div>
-    </div>
+    <Panel title="Batches" note={<><Show when={vault()} fallback="Solana has not been read yet. ">{left() > 0 ? `Solana has ${left() === 1 ? "one batch" : count(left()) + " batches"} left to settle, ${about(chain.settles(total() - 1).seconds)}. ` : total() ? "Solana has settled all of them. " : ""}</Show>Your browser checked the committee's signatures and every byte of data in each row.</>}>
+      <Show when={chain.batches().length} fallback={<p class="empty">There are no batches yet. The first payment makes one.</p>}>
+        <table class="batches"><thead><tr><th scope="col">Batch</th><th scope="col">What happened</th><th scope="col" class="wide-only">Data</th><th scope="col">On Solana</th></tr></thead>
+          <tbody><For each={chain.batches()}>{b => <Show when={!("error" in b) && b as Checked} fallback={<tr data-bad=""><td><a href={"#/ledger/" + b.seq}>{b.seq}</a></td><td colspan="3">{bad(b)}</td></tr>}>{c => <tr>
+            <td><a href={"#/ledger/" + c().seq}>{count(c().seq)}</a></td><td>{summary(c().steps)}</td><td class="n wide-only">{size(c().raw.data_hex.length / 2)}</td>
+            <td>{chain.settles(c().seq).done ? "Settled" : <span class="waits">Waiting</span>}</td></tr>}</Show>}</For></tbody></table>
+        <Show when={total() > chain.batches().length}><p class="fine">These are the newest {chain.batches().length} of {count(total())}. Look up an older one by its number.</p></Show>
+      </Show>
+    </Panel>
   </>;
-}
-
-function Network(p: { chain: Chain }) {
-  const n = () => p.chain.network()!;
-  const [anchor] = createResource(() => p.chain.network()?.anchor, async a => (await checker()).call<{ epoch: string; committeeSize: number; faultBound: number; quorum: number }>({ anchor: { anchor: a } }));
-  return <Panel title="Network"><Facts of={[["Name", n().name], ["Vault", <Copy text={base58(n().vault)} what="the vault's address" />], ["Program", <Copy text={base58(n().bridge)} what="the program's address" />],
-    ["Committee", anchor() ? `${anchor()!.quorum} of ${anchor()!.committeeSize} sign, epoch ${anchor()!.epoch}` : "–"], ["Solana programs", n().solana === null ? "none run here" : n().programs.length ? <For each={n().programs}>{a => <Copy text={base58(a)} what="a program's address" />}</For> : "none yet"]]} /></Panel>;
 }
 
 const Who = (p: { of: string }) => <a class="who" href={"#/ledger/account/" + base58(p.of)} title={base58(p.of)}>{short(base58(p.of), 5, 4)}</a>;
@@ -95,15 +74,15 @@ function Batch(p: { chain: Chain; seq: number }) {
   const [got] = createResource(() => p.chain.network() && { seq: p.seq }, ({ seq }) => p.chain.batches().find((b): b is Checked => b.seq === seq && !("error" in b)) ?? p.chain.batch(seq));
   const settled = () => (p.chain.status()?.vault?.seq ?? 0) > p.seq, pool = () => p.chain.state()?.of?.asset ?? null;
   return <>
-    <p class="crumbs"><a href="#/ledger">Ledger</a><Show when={p.seq > 0}><a href={"#/ledger/" + (p.seq - 1)}>← {p.seq - 1}</a></Show><Show when={p.seq + 1 < Number(p.chain.state()?.batches ?? 0)}><a href={"#/ledger/" + (p.seq + 1)}>{p.seq + 1} →</a></Show></p>
+    <p class="crumbs"><a href="#/ledger">Explorer</a><Show when={p.seq > 0}><a href={"#/ledger/" + (p.seq - 1)}>Batch {p.seq - 1}</a></Show><Show when={p.seq + 1 < Number(p.chain.state()?.batches ?? 0)}><a href={"#/ledger/" + (p.seq + 1)}>Batch {p.seq + 1}</a></Show></p>
     <h1>Batch {count(p.seq)}</h1>
     <Show when={!got.error} fallback={<p class="banner" role="alert">{said(got.error)}</p>}><Show when={got()} fallback={<p class="empty">Reading and checking it…</p>}>{b => <>
-      <ol class="track big"><li data-done="">certified by {b().signers} members</li><li data-done="">all {size(b().raw.data_hex.length / 2)} of data checked in {ms(b().ms)}</li><li data-done={settled() ? "" : undefined}>{settled() ? "settled on Solana" : "not settled on Solana yet"}</li></ol>
+      <p class="lead">{settled() ? "Settled on Solana." : <>Not settled on Solana yet: {about(p.chain.settles(p.seq).seconds)} left.</>} {b().signers} committee members signed it. This browser checked all {size(b().raw.data_hex.length / 2)} of its data in {ms(b().ms)}.</p>
       <div class="columns">
-        <Panel title="What it did" class="wide"><For each={b().steps.filter(s => s.items.length)} fallback={<p class="empty">The ledger's clock moved by a slot, and nothing else.</p>}>{s => <div class="step">
+        <Panel title="What happened" class="wide"><For each={b().steps.filter(s => s.items.length)} fallback={<p class="empty">No payments. The batch only moved the ledger's clock.</p>}>{s => <div class="step">
           <Show when={s.digest}>{d => <p class="step-of">Transaction <Copy text={d()} what="the transaction's digest" head={10} tail={6} /></p>}</Show><ul class="items"><For each={s.items}>{i => <Line of={i} pool={pool()} />}</For></ul></div>}</For></Panel>
-        <Panel title="Header"><Facts of={[["State before", <Key of={b().header.prevState} />], ["State after", <Key of={b().header.postState} />], ["Data roots", <Copy text={b().header.zoda} what="the 144-byte commitment" head={8} tail={6} />],
-          ["Taken in", some(Number(b().header.inbox), "entry", "entries") + " of Solana's queue so far"], ["Pays out", sol(b().header.exitsTotal)], ["Exits root", <Key of={b().header.exitsRoot} />], ["Epoch", b().header.epoch.toString()]] as Fact[]} /></Panel>
+        <Panel title="Header"><Facts of={[["State before", <Key of={b().header.prevState} />], ["State after", <Key of={b().header.postState} />], ["Data commitment", <Copy text={b().header.zoda} what="the 144-byte commitment" head={8} tail={6} />],
+          ["Deposits taken so far", count(b().header.inbox)], ["Pays out on Solana", sol(b().header.exitsTotal)], ["Withdrawals root", <Key of={b().header.exitsRoot} />], ["Epoch", b().header.epoch.toString()]] as Fact[]} /></Panel>
       </div></>}</Show></Show>
   </>;
 }
@@ -124,21 +103,21 @@ function Account(p: { chain: Chain; address: string }) {
   const upgrades = () => p.chain.batches().flatMap(b => "error" in b ? [] : b.steps.flatMap(s => s.items).filter((i): i is Extract<Item, { is: "upgrade" }> => i.is === "upgrade" && base58(i.account) === p.address).map(i => ({ seq: b.seq, i })));
   const own = (key: string) => key === p.chain.state()?.of?.account ? "The shielded account: every private note is in it" : key === p.chain.state()?.of?.pool.slice(0, 64) ? "The public pool" : undefined;
   return <>
-    <p class="crumbs"><a href="#/ledger">Ledger</a></p>
+    <p class="crumbs"><a href="#/ledger">Explorer</a></p>
     <h1 class="mono">{short(p.address, 12, 8)}</h1>
     <Show when={!got.error} fallback={<p class="banner" role="alert">{said(got.error)}</p>}>
       <Show when={got.latest !== undefined} fallback={<p class="empty">Reading and checking it…</p>}>
-        <Show when={got.latest} fallback={<p class="empty">The node says that nothing is at this address. It may still be <a href="#/crossing">on Solana</a>. Nothing proves an absence.</p>}>{a => <div class="columns">
-          <Panel title={own(a().key) ?? "Account"} class="wide" side={<small>opened under batch <a href={"#/ledger/" + a().shown.seq}>{a().shown.seq}</a></small>}>
+        <Show when={got.latest} fallback={<p class="empty">The node has no account at this address. A node could hide one, and this page has no way to prove that it did not.</p>}>{a => <div class="columns">
+          <Panel title={own(a().key) ?? "Balance"} class="wide" side={<small>as of batch <a href={"#/ledger/" + a().shown.seq}>{a().shown.seq}</a></small>}>
             <p class="amount">{sol(a().shown.lamports)}<Show when={a().shown.tokens !== "0"}> <span>and {money(a().shown.asset, a().shown.tokens, pool())}</span></Show></p>
             <Facts of={[["Address", <Copy text={p.address} what="the address" head={16} tail={12} />],
               ...(a().shown.held ? [["Program", <Copy text={base58(a().shown.held!.owner)} what="the program" />], ["Data", size(a().shown.held!.data.length / 2)], ["Left Solana as", "departure " + a().shown.held!.number]] as Fact[] : []),
-              ...(a().rule ? [["Key", <Key of={a().rule!.key} />], ["Updates", a().shown.nonce ?? "–"], ["State", a().shown.commitment ? <Key of={a().shown.commitment!} /> : "–"]] as Fact[] : [])]} />
+              ...(a().rule ? [["Key", <Key of={a().rule!.key} />], ["Updates signed", a().shown.nonce ?? "–"]] as Fact[] : [])]} />
             <Show when={a().shown.held?.data}>{d => <pre class="data">{d().slice(0, 2048).match(/.{1,64}/g)!.join("\n")}{d().length > 2048 ? "\n…" : ""}</pre>}</Show>
           </Panel>
-          <Show when={a().rule}>{r => <Panel title="Its rule" note={r().floor ? "This account can replace its own key. A new key is taken when a .zolean proof shows that it keeps the floor and the owner consents. The floor itself never changes." : "The account has no floor, so its owner alone decides about a new key."}>
-            <Facts of={[["Floor", r().floor ? <Key of={r().floor!} /> : "none", r().floor ? "good" : "quiet"], ["Key now", <Key of={r().key} />]]} />
-            <ul class="items"><For each={upgrades()} fallback={<li><span>No key was replaced in the batches this page has read.</span></li>}>{u => <li data-is="upgrade"><b><a href={"#/ledger/" + u.seq}>Batch {u.seq}</a></b><span><Key of={u.i.from} /> → <Key of={u.i.to} /></span></li>}</For></ul>
+          <Show when={a().rule}>{r => <Panel title="Key" note={r().floor ? "This account can replace its own key. A new key is accepted when a proof shows that it still meets the account's fixed minimum rule and the owner agrees." : "Its owner can replace the key at any time."}>
+            <Facts of={[...(r().floor ? [["Minimum rule", <Key of={r().floor!} />]] as Fact[] : []), ["Current key", <Key of={r().key} />]] as Fact[]} />
+            <ul class="items"><For each={upgrades()} fallback={<li><span>The key has not changed in the batches this page has read.</span></li>}>{u => <li data-is="upgrade"><b><a href={"#/ledger/" + u.seq}>Batch {u.seq}</a></b><span><Key of={u.i.from} /> → <Key of={u.i.to} /></span></li>}</For></ul>
           </Panel>}</Show>
         </div>}</Show>
       </Show>
