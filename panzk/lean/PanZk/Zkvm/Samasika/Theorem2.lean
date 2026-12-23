@@ -23,6 +23,10 @@ the slots won (`Pivots`, and one inequality a window), and a run's shape (`Tree`
 * `long_range_keeps`: the rule from the summaries (`ForkChoice.betterChain`) does not prefer a long-range fork to a
   viable chain. `fork_shown_keeps`: nor does the rule with the fork shown (`ForkCert.betterWith`), which asks the count
   of one window only.
+* `Run.theorem2`: a run whose parties take what their rule prefers among the chains they are shown. If the rule goes
+  by length in its short range and keeps a viable chain against any other (`Rule`), every producer on the rules builds
+  on a viable chain, and the four properties hold. The paper's proof is this induction, over the slots at which a
+  party meets a long-range fork.
 
 **The odds** of the premises, for independent uniform draws, are `MarginOdds` and `MarginNumbers`.
 
@@ -34,7 +38,14 @@ the slots won (`Pivots`, and one inequality a window), and a run's shape (`Tree`
   with its seed throughout (`Lock.short_range_one_seed`).
 * Stake that is on the rules stays on them: a key is off the rules if its secret ever reaches the party that forks
   (`ForwardSecure` is what limits that to the slots after it does).
-* `heard`: a block is with every producer on the rules `delay` slots after its own.
+* `Seen.told`: a block on the rules is shown to every producer on the rules before it is `delay` slots old.
+
+## What is not joined yet
+
+`Rule` is stated for any rule. For `betterChain` its `short` is `short_range_by_length` and its `long` is
+`long_range_keeps`, whose hypotheses on the window (`after`, `inside`, `over`) must still be found for every fork from
+`Parameters`' numbers, and `close` is common prefix at the cutoff with `Lock.shortRange_of_same_start`: these two
+derivations are arithmetic on the parameters and are not in Lean.
 -/
 
 namespace PanZk.Zkvm.Samasika
@@ -197,6 +208,17 @@ theorem long_range_keeps {k start now s w floor lim : Nat} {t u₀ ext : List Bl
 
 end
 
+/-- **In its short range our rule goes by length**: what `Rule.short` asks. -/
+theorem short_range_by_length {p : Params} {now : Nat} {a b : Tip} (h : shortRange p now a b = true) :
+    (betterChain p now a b = true → b.summary.chainLength ≤ a.summary.chainLength) ∧
+      (betterChain p now a b = false → a.summary.chainLength ≤ b.summary.chainLength) := by
+  refine ⟨fun g => Nat.le_of_not_lt fun lt => ?_, fun g => Nat.le_of_not_lt fun lt => ?_⟩
+  · have := tieRank_of_longer lt
+    have := (better_short h).mp g
+    omega
+  · have := (better_short h).mpr (tieRank_of_longer lt)
+    rw [g] at this; exact absurd this (by decide)
+
 /-! ## The rule with the fork shown -/
 
 section
@@ -228,6 +250,235 @@ theorem fork_shown_keeps (nb : ¬ Broken H Q) {k start now s lim : Nat} {t u₀ 
 
 end
 
-#assert_std_axioms Tree.dense long_range_density long_range_keeps fork_shown_keeps
+/-! ## A run with the rule
+
+A party on the rules is shown chains, in the order of its clock, and takes one when its rule finds it better than what
+it holds; a producer on the rules builds on what it holds. `heard`, which `Tree` assumes, is then a consequence of what
+the rule does (`Rule`), by induction over the slots: up to each slot the run is a `Tree`, so the rule's long-range
+comparisons keep viable chains there, so the blocks of the next slot are built on viable chains. This is the
+induction of the paper's proof of Theorem 2, over the slots at which a party meets a long-range fork. -/
+
+section run
+variable {β : Type} (slot : β → Nat)
+
+/-- The chain a party holds after it was shown the chains `evs` in order, each at a clock slot. -/
+def tipAfter (better : Nat → List β → List β → Bool) (evs : List (Nat × List β)) : List β :=
+  evs.foldl (fun cur e => if better e.1 e.2 cur then e.2 else cur) []
+
+/-- What a producer on the rules was shown before slot `n`: chains of no later block than its clock, in the order of
+its clock, and every block on the rules, before that block was `delay` slots old. -/
+structure Seen (ruled : List β → Bool) (shown : List β → Prop) (delay n : Nat) (evs : List (Nat × List β)) : Prop where
+  early : ∀ e ∈ evs, e.1 < n ∧ shown e.2 ∧ label slot e.2 ≤ e.1
+  order : evs.Pairwise fun e e' => e.1 ≤ e'.1
+  told : ∀ g, ruled g = true → label slot g + delay ≤ n → ∃ e ∈ evs, e.2 = g ∧ e.1 < label slot g + delay
+
+/-- A run: the chains made, as in `Tree`, and in place of `heard` how a producer on the rules comes by the chain it
+builds on. `shown` are the chains anybody is shown: those of the run, and forks that are drawn otherwise. -/
+structure Run (W : Wins) (delay upto : Nat) (better : Nat → List β → List β → Bool) where
+  chain : List β → Prop
+  ruled : List β → Bool
+  shown : List β → Prop
+  delay_pos : 0 < delay
+  root : chain []
+  tail : ∀ {b : β} {l : List β}, chain (b :: l) → chain l
+  later : ∀ {b : β} {l : List β}, chain (b :: l) → label slot l < slot b
+  ruled_chain : ∀ {l : List β}, ruled l = true → chain l
+  ruled_nil : ruled [] = false
+  ruled_before : ∀ {l : List β}, ruled l = true → label slot l < upto
+  on_rules : ∀ {l : List β}, ruled l = true → W.hon (label slot l) = true
+  off_rules : ∀ {b : β} {l : List β}, chain (b :: l) → ruled (b :: l) = false → W.off (slot b) = true
+  one : ∀ {l l' : List β}, ruled l = true → ruled l' = true → label slot l = label slot l' →
+    W.sole (label slot l) = true → l = l'
+  made : ∀ t, 0 < t → t < upto → W.hon t = true → ∃ l, ruled l = true ∧ label slot l = t
+  built : ∀ {b : β} {l : List β}, ruled (b :: l) = true →
+    ∃ evs, Seen slot ruled shown delay (slot b) evs ∧ tipAfter better evs = l
+
+variable {slot} {W : Wins} {delay upto : Nat} {better : Nat → List β → List β → Bool} (R : Run slot W delay upto better)
+
+/-- Up to slot `n`, a block on the rules is longer than every block on the rules `delay` slots older. -/
+def Run.HeardTo (n : Nat) : Prop :=
+  ∀ {l l' : List β}, R.ruled l = true → R.ruled l' = true → label slot l ≤ n → label slot l' + delay ≤ label slot l →
+    l'.length < l.length
+
+/-- The run up to slot `m`, as a tree. -/
+def Run.cut (m : Nat) (hm : m < upto) (h : R.HeardTo m) : Tree slot W delay (m + 1) where
+  chain l := R.chain l ∧ label slot l ≤ m
+  ruled l := R.ruled l && decide (label slot l ≤ m)
+  delay_pos := R.delay_pos
+  root := ⟨R.root, Nat.zero_le _⟩
+  tail c := ⟨R.tail c.1, Nat.le_of_lt (Nat.lt_of_lt_of_le (R.later c.1) c.2)⟩
+  later c := R.later c.1
+  ruled_chain r := by
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at r
+    exact ⟨R.ruled_chain r.1, r.2⟩
+  ruled_nil := by simp [R.ruled_nil]
+  ruled_before r := by
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at r
+    omega
+  on_rules r := by
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at r
+    exact R.on_rules r.1
+  off_rules c r := by
+    refine R.off_rules c.1 ?_
+    have := c.2
+    simpa [this] using r
+  one r r' e s := by
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at r r'
+    exact R.one r.1 r'.1 e s
+  made t pos lt hon := by
+    obtain ⟨l, r, e⟩ := R.made t pos (by omega) hon
+    exact ⟨l, by simp only [Bool.and_eq_true, decide_eq_true_eq]; exact ⟨r, by omega⟩, e⟩
+  heard r r' le := by
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at r r'
+    exact h r.1 r'.1 r.2 le
+
+/-- **What the parties' rule must do**, on a run. `near` is the rule's short range.
+
+* `short`: between chains that are near, the rule goes by length.
+* `long`: against a viable chain, a chain that is not near is not better. For our rules this is `long_range_keeps` and
+  `fork_shown_keeps`, with the counts they ask.
+* `close`: a block on the rules is near every viable chain while it is less than `delay` slots old. For our rule this
+  is common prefix at the cutoff of the epoch before (`Tree.common_prefix`, `shortRange_of_same_start`).
+* `alike`: a chain that is near a chain of the run is of the run, that is, drawn as it is (`short_range_one_seed`). -/
+structure Rule (near : Nat → List β → List β → Prop) : Prop where
+  short : ∀ {n : Nat} {c l : List β}, near n c l →
+    (better n c l = true → l.length ≤ c.length) ∧ (better n c l = false → c.length ≤ l.length)
+  long : ∀ {m : Nat} (hm : m < upto) (h : R.HeardTo m) {n : Nat} {l c : List β}, (R.cut m hm h).Viable n l → R.shown c →
+    label slot c ≤ n → ¬ near n c l → better n c l = false
+  close : ∀ {m : Nat} (hm : m < upto) (h : R.HeardTo m) {n : Nat} {l g : List β}, (R.cut m hm h).Viable n l →
+    (R.cut m hm h).ruled g = true → n < label slot g + delay → near n g l
+  alike : ∀ {n : Nat} {c l : List β}, R.chain l → R.shown c → near n c l → R.chain c
+
+variable {R}
+
+/-- What a producer holds after the chains it was shown is as long as every block on the rules it was shown in time. -/
+theorem Run.fold {near : Nat → List β → List β → Prop} (rule : Rule R near) {m : Nat} (hm : m < upto) (h : R.HeardTo m)
+    {evs : List (Nat × List β)} (seen : Seen slot R.ruled R.shown delay (m + 1) evs) :
+    ∀ (rest done : List (Nat × List β)) (cur : List β), evs = done ++ rest → R.chain cur → label slot cur ≤ m →
+      (∀ e ∈ rest, label slot cur ≤ e.1) →
+      (∀ e ∈ done, R.ruled e.2 = true → e.1 < label slot e.2 + delay → e.2.length ≤ cur.length) →
+      ∀ e ∈ evs, R.ruled e.2 = true → e.1 < label slot e.2 + delay →
+        e.2.length ≤ (rest.foldl (fun cur e => if better e.1 e.2 cur then e.2 else cur) cur).length
+  | [], done, cur, eq, _, _, _, inv => by
+    rw [List.append_nil] at eq
+    intro e he
+    exact inv e (eq ▸ he)
+  | e :: rest, done, cur, eq, cc, lc, lr, inv => by
+    have ord : (e :: rest).Pairwise fun e e' => e.1 ≤ e'.1 := by
+      have := seen.order
+      rw [eq, List.pairwise_append] at this
+      exact this.2.1
+    obtain ⟨o1, o2⟩ := List.pairwise_cons.mp ord
+    obtain ⟨et, es, el⟩ := seen.early e (eq ▸ by simp)
+    have viable : (R.cut m hm h).Viable e.1 cur := by
+      refine ⟨⟨cc, lc⟩, lr e (by simp), fun l' r' due => ?_⟩
+      have r'' : R.ruled l' = true := by
+        simp only [Run.cut, Bool.and_eq_true] at r'
+        exact r'.1
+      obtain ⟨e₁, m₁, rfl, t₁⟩ := seen.told l' r'' (by omega)
+      rw [eq] at m₁
+      rcases List.mem_append.mp m₁ with d | d
+      · exact inv e₁ d r'' t₁
+      · rcases List.mem_cons.mp d with d | d
+        · subst d; omega
+        · have := o1 e₁ d; omega
+    show ∀ e' ∈ evs, _ → _ → _ ≤ (rest.foldl _ (if better e.1 e.2 cur then e.2 else cur)).length
+    by_cases b : better e.1 e.2 cur = true
+    · have nr : near e.1 e.2 cur := Classical.byContradiction fun no => by
+        rw [rule.long hm h viable es el no] at b; exact absurd b (by decide)
+      have len := (rule.short nr).1 b
+      rw [ite_eq_left b]
+      refine Run.fold rule hm h seen rest (done ++ [e]) e.2 (by rw [eq, List.append_assoc]; rfl) (rule.alike cc es nr)
+        (by omega) (fun e' he' => Nat.le_trans el (o1 e' he')) fun e' he' r' t' => ?_
+      rcases List.mem_append.mp he' with d | d
+      · exact Nat.le_trans (inv e' d r' t') len
+      · rw [List.mem_singleton.mp d]; exact Nat.le_refl _
+    · rw [ite_eq_right b]
+      refine Run.fold rule hm h seen rest (done ++ [e]) cur (by rw [eq, List.append_assoc]; rfl) cc lc
+        (fun e' he' => lr e' (by simp [he'])) fun e' he' r' t' => ?_
+      rcases List.mem_append.mp he' with d | d
+      · exact inv e' d r' t'
+      · rw [List.mem_singleton.mp d] at r' t' ⊢
+        have r'' : (R.cut m hm h).ruled e.2 = true := by
+          simp only [Run.cut, Bool.and_eq_true, decide_eq_true_eq]
+          exact ⟨r', by omega⟩
+        exact (rule.short (rule.close hm h viable r'' t')).2 (Bool.eq_false_iff.mpr b)
+
+/-- **A producer on the rules builds on a chain as long as every block on the rules `delay` slots old**, whatever it
+was shown, under the rule. -/
+theorem Run.heard {near : Nat → List β → List β → Prop} (rule : Rule R near) : ∀ N, R.HeardTo N := by
+  intro N
+  induction N using Nat.strongRecOn with
+  | ind N ih =>
+    intro l l' r r' le due
+    have hd := R.delay_pos
+    by_cases lt : label slot l < N
+    · exact ih (label slot l) lt r r' (Nat.le_refl _) due
+    · cases l with
+      | nil => rw [R.ruled_nil] at r; exact absurd r (by decide)
+      | cons b l₀ =>
+        have eN : slot b = N := by have : label slot (b :: l₀) = slot b := rfl; omega
+        obtain ⟨evs, seen, tip⟩ := R.built r
+        have before := R.ruled_before r
+        have hm : N - 1 < upto := by have : label slot (b :: l₀) = slot b := rfl; omega
+        have seen' : Seen slot R.ruled R.shown delay (N - 1 + 1) evs := by
+          rw [show N - 1 + 1 = slot b by have : label slot (b :: l₀) = slot b := rfl; omega]; exact seen
+        have all := Run.fold rule hm (ih (N - 1) (by have : label slot (b :: l₀) = slot b := rfl; omega)) seen' evs [] []
+          rfl R.root (Nat.zero_le _) (fun _ _ => Nat.zero_le _) (fun _ he => absurd he List.not_mem_nil)
+        obtain ⟨e, he, rfl, te⟩ := seen.told l' r' (by have : label slot (b :: l₀) = slot b := rfl; omega)
+        have := all e he r' te
+        unfold tipAfter at tip
+        rw [tip] at this
+        exact Nat.lt_succ_of_le this
+
+/-- **The run is a tree**: every theorem of `Execution` holds of it. -/
+def Run.tree {near : Nat → List β → List β → Prop} (rule : Rule R near) : Tree slot W delay upto where
+  chain := R.chain
+  ruled := R.ruled
+  delay_pos := R.delay_pos
+  root := R.root
+  tail := R.tail
+  later := R.later
+  ruled_chain := R.ruled_chain
+  ruled_nil := R.ruled_nil
+  ruled_before := R.ruled_before
+  on_rules := R.on_rules
+  off_rules := R.off_rules
+  one := R.one
+  made := R.made
+  heard r r' le := Run.heard rule _ r r' (Nat.le_refl _) le
+
+/-- **Theorem 2, the counting part.** In a run whose parties follow a rule that goes by length in its short range and
+keeps a viable chain against any other (`Rule`), with a pivot in every `k` slots: what a producer on the rules builds
+on is viable, and viable chains have common prefix, existential chain quality, chain growth and chain quality. -/
+theorem Run.theorem2 {near : Nat → List β → List β → Prop} (rule : Rule R near) {k start : Nat}
+    (ps : Pivots W delay k start upto) :
+    (∀ {b : β} {l : List β}, R.ruled (b :: l) = true → (R.tree rule).Viable (slot b) l) ∧
+    (∀ {m n₁ n₂ : Nat} {t₁ t₂ : List β}, (R.tree rule).Viable n₁ t₁ → (R.tree rule).Viable n₂ t₂ → start ≤ m →
+      m + k + delay ≤ n₁ → n₁ ≤ n₂ → n₂ ≤ upto →
+      t₁.filter (fun x => decide (slot x ≤ m)) = t₂.filter (fun x => decide (slot x ≤ m))) ∧
+    (∀ {a now : Nat} {t : List β}, (R.tree rule).Viable now t → start ≤ a → a + k + delay ≤ now → now ≤ upto →
+      ∃ P, R.ruled P = true ∧ a ≤ label slot P ∧ label slot P < a + k ∧ P <:+ t) ∧
+    (∀ {a b now : Nat} {t : List β}, (R.tree rule).Viable now t → now ≤ upto → start ≤ a → b ≤ now →
+      a + k + k + delay ≤ b → slotsIn (isolated delay W.hon) (a + k + delay) (b - k - delay) ≤ inSpan slot a b t) ∧
+    (∀ {s₁ s₂ now : Nat} {t : List β}, Pivot W delay s₁ → Pivot W delay s₂ → s₁ < s₂ → (R.tree rule).Viable now t →
+      s₂ + delay ≤ now → now ≤ upto →
+      slotsIn (isolated delay W.hon) (s₁ + delay) (s₂ + 1) ≤
+        (R.tree rule).ruledIn (s₁ + 1) (s₂ + 1) t + slotsIn W.off (s₁ + 1) (s₂ + 1)) := by
+  refine ⟨fun {b l} r => ?_, fun v₁ v₂ am h₁ le u₂ => (R.tree rule).common_prefix_slots ps v₁ v₂ am h₁ le u₂,
+    fun {a now t} v sa h u => ?_, fun v hu ha hb wide => (R.tree rule).dense ps v hu ha hb wide,
+    fun p₁ p₂ lt v h u => (R.tree rule).quality p₁ p₂ lt v h u⟩
+  · have c := R.ruled_chain r
+    refine ⟨R.tail c, Nat.le_of_lt (R.later c), fun l' r' due => ?_⟩
+    exact Nat.le_of_lt_succ (Run.heard rule _ r r' (Nat.le_refl _) due)
+  · have := R.delay_pos
+    obtain ⟨s, h1, h2, p⟩ := ps a sa (by omega)
+    obtain ⟨P, hP, eP, su⟩ := (R.tree rule).exists_ruled p v (by omega) u
+    exact ⟨P, hP, by omega, by omega, su⟩
+
+end run
+
+#assert_std_axioms Tree.dense long_range_density long_range_keeps short_range_by_length fork_shown_keeps Run.heard
+  Run.theorem2
 
 end PanZk.Zkvm.Samasika
