@@ -51,7 +51,7 @@ fn buffer_key() -> Key {
 }
 /// The vault in the validator's genesis: open, with no deposit yet.
 fn vault_key() -> Result<Key> {
-    Ok(pda(bank::program(), &[VAULT_SEED, &[0; 64]])?)
+    Ok(pda(bank::program(), &[VAULT_SEED, &[0; 32], &[0; 32]])?)
 }
 fn require(ok: bool, msg: &'static str) -> Result<()> {
     if !ok {

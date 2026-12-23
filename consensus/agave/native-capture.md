@@ -11,7 +11,7 @@ order policy. A capture directory is a producer's output, never a trust root.
 ## Build and run on a private Linux host
 
 From the workshop root, use an isolated build tree. Put the Agave 4.5.0
-validator and ledger tools on PATH. Reserve 28792 and 28793 for RPC,
+validator and ledger tools on PATH, and RocksDB's `ldb` there or in LDB. Reserve 28792 and 28793 for RPC,
 28794 for the faucet, 29199 for gossip and 29200–29300 for dynamic ports. The preloaded
 shim restricts the validator's wildcard listeners to loopback as well.
 
