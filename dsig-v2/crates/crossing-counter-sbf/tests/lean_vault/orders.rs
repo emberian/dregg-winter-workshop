@@ -30,7 +30,7 @@ pub fn record(b: &Both, t: &[u8]) -> Address {
     at(&[MAGIC, &Order::parse(&H, t, &invoice(b).scope).unwrap().intent_id])
 }
 
-fn fill(b: &mut Both, t: &[u8; TERMS], i: &[u8; INVOICE], payee: &[u8]) -> Result<u64, Option<u64>> {
+pub fn fill(b: &mut Both, t: &[u8; TERMS], i: &[u8; INVOICE], payee: &[u8]) -> Result<u64, Option<u64>> {
     let deposit = at(&[v::DEPOSIT_SEED, b.vault.as_ref(), &b.get(&b.vault).data[v::V_DEPOSITS..v::V_CHAIN]]);
     // A record for terms that are no order is at an address that nobody makes one at.
     let record = Order::parse(&H, t, &invoice(b).scope).map_or(Address::new_from_array([77; 32]), |o| at(&[MAGIC, &o.intent_id]));

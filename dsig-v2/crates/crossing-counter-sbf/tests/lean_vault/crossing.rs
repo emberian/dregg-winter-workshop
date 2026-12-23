@@ -30,6 +30,12 @@ pub fn deposit(b: &Both, i: u64) -> Address {
 
 pub fn new() -> Both {
     let mut b = Both::new();
+    counters(&mut b);
+    b
+}
+
+/// The counters' program, a counter, and the vault's record that this program's accounts cross.
+pub fn counters(b: &mut Both) {
     let so = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/artifacts/crossing_counter.so")).unwrap();
     for svm in [&mut b.rust, &mut b.lean] {
         svm.add_program(COUNTERS, &so).unwrap();
@@ -38,10 +44,9 @@ pub fn new() -> Both {
     b.put(COUNTER, COUNTERS, LAMPORTS, at_count(3));
     let mover = at(&[MOVER_SEED, b.vault.as_ref(), COUNTERS.as_ref()]);
     b.put(mover, PROGRAM, 10_000_000, MOVER_SEED.to_vec());
-    b
 }
 
-fn leave(b: &mut Both) -> Sent {
+pub fn leave(b: &mut Both) -> Sent {
     let record = deposit(b, word(&b.get(&b.vault).data, v::V_DEPOSITS));
     let mover = at(&[MOVER_SEED, b.vault.as_ref(), COUNTERS.as_ref()]);
     let accounts = vec![
@@ -51,7 +56,7 @@ fn leave(b: &mut Both) -> Sent {
     b.send_to(COUNTERS, &[], accounts, [&b"SSQcross"[..], &[0, signing().1]].concat(), &[&alice()])
 }
 
-fn fetch(b: &mut Both) -> Sent {
+pub fn fetch(b: &mut Both) -> Sent {
     let payer = b.payer.pubkey();
     let accounts = vec![rw(COUNTER), ro(signing().0), rw(shell()), rw(payer), rw(payer), ro(PROGRAM)];
     b.send_to(COUNTERS, &[], accounts, [&b"SSQcross"[..], &[1, signing().1]].concat(), &[])

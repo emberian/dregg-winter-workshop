@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Vault.Emitted
 
-/-! The vault's handlers for orders, the sealed queue and accounts that cross, as an sBPF program: `solana-lift-vault-handlers OUT.so`. -/
+/-! The vault's program (`SolanaLift.Vault.Program`) as sBPF: `solana-lift-vault-handlers OUT.so`. -/
 
 open SolanaLift.Asm SolanaLift.Vault
 

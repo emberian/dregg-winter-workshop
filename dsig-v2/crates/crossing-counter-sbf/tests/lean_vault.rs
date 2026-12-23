@@ -19,6 +19,8 @@ use solana_transaction::Transaction;
 mod crossing;
 #[path = "lean_vault/life.rs"]
 mod life;
+#[path = "lean_vault/lifecycle.rs"]
+mod lifecycle;
 #[path = "lean_vault/mutants.rs"]
 mod mutants;
 #[path = "lean_vault/orders.rs"]

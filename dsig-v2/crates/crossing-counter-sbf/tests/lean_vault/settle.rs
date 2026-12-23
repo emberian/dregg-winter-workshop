@@ -86,7 +86,10 @@ pub fn said(b: &mut Both, of: &Batch) {
 }
 
 pub fn take(b: &mut Both) -> Sent {
-    let a = vec![by(b.payer.pubkey()), ro(SAID), rw(CHECK)];
+    take_of(b, SAID)
+}
+pub fn take_of(b: &mut Both, said: Address) -> Sent {
+    let a = vec![by(b.payer.pubkey()), ro(said), rw(CHECK)];
     b.send(&[], a, vec![TAKE], &[])
 }
 pub fn on_check(b: &Both) -> Vec<AccountMeta> {

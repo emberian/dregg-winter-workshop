@@ -120,8 +120,8 @@ root = "SolanaLiftVault"
 name = "solana-lift-tower"
 root = "SolanaLiftTower"
 
-# The vault's handlers for orders, the sealed queue and accounts that cross (SolanaLift.Vault), as one sBPF program:
-# `solana-lift-vault-handlers OUT.so`. SolanaLift.Vault.Emitted says what it accepts.
+# The vault's program (SolanaLift.Vault) on the accounts of dsig_solana_wire::bridge_vault, as sBPF: opening, deposits, settlement on a
+# last proof, exits, the end, orders, the sealed queue and accounts that cross: `solana-lift-vault-handlers OUT.so`. SolanaLift.Vault.Emitted says what it accepts.
 [[lean_exe]]
 name = "solana-lift-vault-handlers"
 root = "SolanaLiftVaultHandlers"
