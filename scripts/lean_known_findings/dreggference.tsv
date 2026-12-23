@@ -1,0 +1,259 @@
+premise never established	Dreggference.D12Ledger.AllExact
+premise never established	Dreggference.D12Ledger.AllProved
+premise never established	Dreggference.D12Ledger.Exact
+premise never established	Dreggference.D12Ledger.Fresh
+premise never established	Dreggference.D12LedgerCircuit.AllVerified
+premise never established	Dreggference.D12LedgerCircuit.SpentAt
+premise never established	Dreggference.D12LedgerCircuit.Verified
+premise never established	Dreggference.Evm.BlockKeys.FrameIn
+premise never established	Dreggference.Evm.BlockKeys.KeccakRel
+premise never established	Dreggference.Evm.BlockKeys.Proved
+premise never established	Dreggference.Evm.BlockKeys.TreeIn
+premise never established	Dreggference.Evm.BlockKeys.TreesIn
+premise never established	Dreggference.Evm.BlockLog.Source
+premise never established	Dreggference.Evm.BlockLog.Stmts.Wired
+premise never established	Dreggference.Evm.BlockLog.WdOk
+premise never established	Dreggference.Evm.Elab.PackedFieldM.Respected
+premise never established	Dreggference.Evm.Erc8551.Verifier.Backed
+premise never established	Dreggference.Evm.Erc8551.Verifier.Clash
+premise never established	Dreggference.Evm.Jsp2TreeCall.JExit
+premise never established	Dreggference.Evm.Jsp2TreeCall.sibOk
+premise never established	Dreggference.Evm.KeccakSlab.Run.Nibbles
+premise never established	Dreggference.Evm.NodeTmpl.CallsHold
+premise never established	Dreggference.Evm.P3EqTable.In
+premise never established	Dreggference.Evm.P3ExitTape.dummyBit
+premise never established	Dreggference.Evm.P3Hiding.Implements
+premise never established	Dreggference.Evm.P3Hiding.Observer.avoids
+premise never established	Dreggference.Evm.P3OrdinaryFront.DecAt
+premise never established	Dreggference.Evm.P3OrdinaryPrefix.PreAt
+premise never established	Dreggference.Evm.P3OrdinaryProg.Alt
+premise never established	Dreggference.Evm.P3OrdinaryRun.Above
+premise never established	Dreggference.Evm.P3OrdinaryRun.At
+premise never established	Dreggference.Evm.P3OrdinaryRun.Mid
+premise never established	Dreggference.Evm.P3PaymentEffects.DisjointInputs
+premise never established	Dreggference.Evm.P3RoundShifts.SIn
+premise never established	Dreggference.Evm.P3SoundnessBudget.Covered
+premise never established	Dreggference.Evm.P3SoundnessBudget.Reductions
+premise never established	Dreggference.Evm.P3WideLine.Frame
+premise never established	Dreggference.Evm.PikkuFoldSeam.E0
+premise never established	Dreggference.Evm.PikkuFoldSeam.E4
+premise never established	Dreggference.Evm.PikkuFoldSeam.HK
+premise never established	Dreggference.Evm.PikkuFoldSeam.Inputs
+premise never established	Dreggference.Evm.PikkuFoldSeam.PA
+premise never established	Dreggference.Evm.PikkuFoldSeam.Probe
+premise never established	Dreggference.Evm.PikkuFoldSeam.RangeOk
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.C80.Found
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.C80.Holds
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.C80.Prior
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Absorbed
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Back
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Bank
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.BeforeSc
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.CanRead
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.CoordFrame
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.CoordInv
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.CosPrefix
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.DotState
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Empty
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.FrontState
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Got
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Loaded
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.LoadedRows
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.LoadedTrace
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Lookup
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.PointState
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.PointWords
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Points
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Scattering
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Splitting
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Tracks
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Transformed
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Zeros
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.TableAndItems
+premise never established	Dreggference.Evm.PikkuFoldSeam.SameHigh
+premise never established	Dreggference.Evm.PikkuFoldSeam.Scan
+premise never established	Dreggference.Evm.PikkuFoldSeam.St
+premise never established	Dreggference.Evm.PikkuFoldSeam.Tested
+premise never established	Dreggference.Evm.PikkuFoldSeam.Vars
+premise never established	Dreggference.Evm.RowError.Defects
+premise never established	Dreggference.Evm.Seg.Accepted
+premise never established	Dreggference.Evm.Seg.Handoff.Words
+premise never established	Dreggference.Evm.Seg.KeccakReqs
+premise never established	Dreggference.Evm.Seg.MemTable.Holds
+premise never established	Dreggference.Evm.Seg.SegChain
+premise never established	Dreggference.Evm.SegStack.Plain
+premise never established	Dreggference.Evm.StateHolds.AcctHeld
+premise never established	Dreggference.Evm.StateSuffixRel
+premise never established	Dreggference.Evm.Sym.CallCode
+premise never established	Dreggference.Evm.Sym.CallEnds
+premise never established	Dreggference.Evm.Sym.CallMatch
+premise never established	Dreggference.Evm.Sym.CallTree.AllSound
+premise never established	Dreggference.Evm.Sym.Final
+premise never established	Dreggference.Evm.Sym.FrameEnd.Res
+premise never established	Dreggference.Evm.Sym.FrameGas.Meters
+premise never established	Dreggference.Evm.Sym.InputsHold
+premise never established	Dreggference.Evm.Sym.KeyFrame.Accepted
+premise never established	Dreggference.Evm.Sym.KeyTree.Accepted
+premise never established	Dreggference.Evm.Sym.KeyTree.AllAccepted
+premise never established	Dreggference.Evm.Sym.KeyTree.Linked
+premise never established	Dreggference.Evm.Sym.KeyTree.LinkedAt
+premise never established	Dreggference.Evm.Sym.MemShape.Ok
+premise never established	Dreggference.Evm.Sym.ObsLink
+premise never established	Dreggference.Evm.Sym.PathHyp
+premise never established	Dreggference.Evm.Sym.SettleAgree
+premise never established	Dreggference.Evm.Sym.StageOk
+premise never established	Dreggference.Evm.Sym.Tree.ChildEnds
+premise never established	Dreggference.Evm.Sym.Tree.Conds
+premise never established	Dreggference.Evm.Sym.Tree.GasMatch
+premise never established	Dreggference.Evm.Sym.Tree.GasRest
+premise never established	Dreggference.Evm.Sym.Tree.Linked
+premise never established	Dreggference.Evm.Sym.Tree.Observed
+premise never established	Dreggference.Evm.SysStmt.SysRuns
+premise never established	Dreggference.Evm.Tactics.IsRevertWithSelectorOrOog
+premise never established	Dreggference.Evm.TmplBlock.OneCalls
+premise never established	Dreggference.Evm.TrieCircuit.Digest
+premise never established	Dreggference.Evm.TrieOpen.KidsRel
+premise never established	Dreggference.Evm.TxCallCircuit.AccsOk
+premise never established	Dreggference.Evm.TxCallCircuit.CallFork
+premise never established	Dreggference.Evm.TxCallCircuit.SlotsV
+premise never established	Dreggference.Evm.TxCreate.DepOk
+premise never established	Dreggference.Evm.TxCycle.Named
+premise never established	Dreggference.Evm.TxPlainCircuit.InsStep
+premise never established	Dreggference.Evm.TxPlainCircuit.Step
+premise never established	Dreggference.Evm.TxSig.RecoverAgrees
+premise never established	Dreggference.Evm.TxTreeStmt.RootEnd.OfEnd
+premise never established	Dreggference.Evm.TxTreeStmt.RootEnd.Rest
+premise never established	Dreggference.Evm.Weth9Block.AcctAt
+premise never established	Dreggference.Evm.Weth9Block.Writes
+premise never established	Dreggference.Evm.Weth9Tx.StorageOf
+premise never established	Dreggference.Evm.Wp.Ran
+premise never established	Dreggference.Finality.EthCycle.Claimed
+premise never established	Dreggference.Finality.Fulu.Current
+premise never established	Dreggference.Finality.Fulu.Next
+premise never established	Dreggference.Finality.Fulu.Opens
+premise never established	Dreggference.Finality.Fulu.Signed
+premise never established	Dreggference.Finality.HeadBytes.ScopeFits
+premise never established	Dreggference.Finality.History.Binds
+premise never established	Dreggference.Finality.History.ParentSound
+premise never established	Dreggference.Finality.LiveHead.Certified
+premise never established	Dreggference.Finality.Ordered
+premise never established	Dreggference.Finality.Program.Faithful
+premise never established	Dreggference.Finality.Program.Linked
+premise never established	Dreggference.Finality.Ssz.LightHeader.checked
+premise never established	Dreggference.Finality.Transport.Allowed
+premise never established	Dreggference.Finality.Trie.Binds
+premise never established	Dreggference.Manifest.manifestDepthValid
+premise never established	Dreggference.Manifest.manifestValid
+premise never established	Dreggference.ObliviousNaming.IsCanonicalPadded64
+premise never established	Dreggference.R1Composition.accepted
+premise never established	Dreggference.RowService.Liveness.Bounded
+premise never established	Dreggference.TabEscrow.Action.ClaimsOnChain
+premise never established	Dreggference.TabEscrow.Action.FinalizesBefore
+premise never established	Dreggference.VaultInvariants.RewardCapped
+proof[unused-hypothesis]	Dreggference.Evm.Erc8551.Verifier.verdictE_ev
+proof[unused-hypothesis]	Dreggference.Evm.KeccakSlab.Binding.bind_sound
+proof[unused-hypothesis]	Dreggference.Evm.KeccakSlab.Mul.pair1_three
+proof[unused-hypothesis]	Dreggference.Evm.KeccakSlab.Run.row_wp
+proof[unused-hypothesis]	Dreggference.Evm.P3ExitTape.lit_rounds
+shape[restates-premise]	Dreggference.Evm.Sym.NoPub.of
+shape[unlocated-collision]	Dreggference.ColDispute.honest_miner_never_slashed
+shape[unlocated-collision]	Dreggference.ColDispute.importGroupSeq_unique_slices
+shape[unlocated-collision]	Dreggference.ColDispute.merkleFold_same_index_eq_or_collision
+shape[unlocated-collision]	Dreggference.Evm.BlockFlat.OutStmts.fold_out
+shape[unlocated-collision]	Dreggference.Evm.BlockFlat.block_flat
+shape[unlocated-collision]	Dreggference.Evm.BlockLog.acctW_empty_iff
+shape[unlocated-collision]	Dreggference.Evm.BlockLog.code_eq_of_kec
+shape[unlocated-collision]	Dreggference.Evm.BlockLog.code_size_of_kec
+shape[unlocated-collision]	Dreggference.Evm.BlockLog.fold_view
+shape[unlocated-collision]	Dreggference.Evm.BlockLog.holds_congr
+shape[unlocated-collision]	Dreggference.Evm.BlockLog.isEmpty_congr
+shape[unlocated-collision]	Dreggference.Evm.BlockLog.runBody_view
+shape[unlocated-collision]	Dreggference.Evm.BlockState.block_state
+shape[unlocated-collision]	Dreggference.Evm.BlockStateTable.block_state_table
+shape[unlocated-collision]	Dreggference.Evm.BlockStateTable.block_state_table_bytes
+shape[unlocated-collision]	Dreggference.Evm.BlockTrie.acct_before
+shape[unlocated-collision]	Dreggference.Evm.BlockTrie.addrKey_inj
+shape[unlocated-collision]	Dreggference.Evm.BlockTrie.before_agrees
+shape[unlocated-collision]	Dreggference.Evm.BlockTrie.block_root
+shape[unlocated-collision]	Dreggference.Evm.BlockTrie.eq_empty_of_root
+shape[unlocated-collision]	Dreggference.Evm.BlockTrie.lastW_slot
+shape[unlocated-collision]	Dreggference.Evm.BlockTrie.lastW_writes
+shape[unlocated-collision]	Dreggference.Evm.BlockTrie.slotKey_inj
+shape[unlocated-collision]	Dreggference.Evm.FinalizedRun.finalized_run
+shape[unlocated-collision]	Dreggference.Evm.StateTrie.bind_child
+shape[unlocated-collision]	Dreggference.Evm.StateTrie.refOf_eq
+shape[unlocated-collision]	Dreggference.Evm.StateTrie.refines_of_root
+shape[unlocated-collision]	Dreggference.Evm.StateTrie.storage_root_of_root
+shape[unlocated-collision]	Dreggference.Evm.Sym.KeyTree.accAt_view
+shape[unlocated-collision]	Dreggference.Evm.Sym.KeyTree.acc_view
+shape[unlocated-collision]	Dreggference.Evm.Sym.Tree.acc_gas
+shape[unlocated-collision]	Dreggference.Evm.Sym.acc_gas_call
+shape[unlocated-collision]	Dreggference.Evm.Sym.acctEq_of_view
+shape[unlocated-collision]	Dreggference.Evm.Sym.acctSame_of_view
+shape[unlocated-collision]	Dreggference.Evm.Sym.callAgree_of_view
+shape[unlocated-collision]	Dreggference.Evm.Sym.effRun_obs
+shape[unlocated-collision]	Dreggference.Evm.Sym.enter_run_re
+shape[unlocated-collision]	Dreggference.Evm.Sym.keyTree_acc_run
+shape[unlocated-collision]	Dreggference.Evm.Sym.not_isEmpty_of_acctW
+shape[unlocated-collision]	Dreggference.Evm.Sym.rdSame_of_view
+shape[unlocated-collision]	Dreggference.Evm.Sym.step_swap
+shape[unlocated-collision]	Dreggference.Evm.Sym.view_setBalance_acct
+shape[unlocated-collision]	Dreggference.Evm.Sym.view_transfer
+shape[unlocated-collision]	Dreggference.Evm.Sym.xferAcc_acctEq
+shape[unlocated-collision]	Dreggference.Evm.SysStmt.sys_view
+shape[unlocated-collision]	Dreggference.Evm.TrieCall.acct_root
+shape[unlocated-collision]	Dreggference.Evm.TrieCall.update_root
+shape[unlocated-collision]	Dreggference.Evm.TrieCircuit.acct_root
+shape[unlocated-collision]	Dreggference.Evm.TrieCircuit.put_root
+shape[unlocated-collision]	Dreggference.Evm.TrieCircuit.update_root
+shape[unlocated-collision]	Dreggference.Evm.TrieCircuit.write_root
+shape[unlocated-collision]	Dreggference.Evm.TxAnchor.anchored
+shape[unlocated-collision]	Dreggference.Evm.TxAnchor.anchored_header
+shape[unlocated-collision]	Dreggference.Evm.TxAuth.authLoop
+shape[unlocated-collision]	Dreggference.Evm.TxAuth.step_apply
+shape[unlocated-collision]	Dreggference.Evm.TxAuth.topRuns_auth
+shape[unlocated-collision]	Dreggference.Evm.TxCallCircuit.call_root
+shape[unlocated-collision]	Dreggference.Evm.TxCallCircuit.code_eq_of_kec
+shape[unlocated-collision]	Dreggference.Evm.TxCallCircuit.sf_write
+shape[unlocated-collision]	Dreggference.Evm.TxCallCircuit.slotKey_inj
+shape[unlocated-collision]	Dreggference.Evm.TxCallCircuit.slots_sf
+shape[unlocated-collision]	Dreggference.Evm.TxCreate.newAddr_fresh
+shape[unlocated-collision]	Dreggference.Evm.TxCycle.run_chain
+shape[unlocated-collision]	Dreggference.Evm.TxPlainCircuit.addrKey_inj
+shape[unlocated-collision]	Dreggference.Evm.TxPlainCircuit.code_empty
+shape[unlocated-collision]	Dreggference.Evm.TxPlainCircuit.ins_root
+shape[unlocated-collision]	Dreggference.Evm.TxPlainCircuit.plain_core
+shape[unlocated-collision]	Dreggference.Evm.TxPlainCircuit.plain_root
+shape[unlocated-collision]	Dreggference.Evm.TxPlainCircuit.plain_root_legacy
+shape[unlocated-collision]	Dreggference.Evm.TxPlainCircuit.step_root
+shape[unlocated-collision]	Dreggference.Evm.TxSigCircuit.plain_root_signed
+shape[unlocated-collision]	Dreggference.Evm.TxTreeStmt.getCode_of_view
+shape[unlocated-collision]	Dreggference.Evm.TxTreeStmt.kec_inj
+shape[unlocated-collision]	Dreggference.Evm.TxTreeStmt.not_isEmpty_of_view
+shape[unlocated-collision]	Dreggference.Evm.TxTreeStmt.sweepNeeds_settle
+shape[unlocated-collision]	Dreggference.Evm.TxTreeStmt.sweepOk_settle
+shape[unlocated-collision]	Dreggference.Evm.TxTreeStmt.view_addBalance
+shape[unlocated-collision]	Dreggference.Evm.TxTreeStmt.view_erase_empty
+shape[unlocated-collision]	Dreggference.Evm.TxTreeStmt.view_settle
+shape[unlocated-collision]	Dreggference.Evm.TxTreeStmt.view_sweep
+shape[unlocated-collision]	Dreggference.Evm.TxTreeStmt.view_sweepFold
+shape[unlocated-collision]	Dreggference.Evm.Weth9Block.chain_from
+shape[unlocated-collision]	Dreggference.Evm.Weth9Block.eq_of_root
+shape[unlocated-collision]	Dreggference.Evm.Weth9Block.writes_at
+shape[unlocated-collision]	Dreggference.Evm.Weth9Keys.transfer_called
+shape[unlocated-collision]	Dreggference.Evm.Weth9TxCall.weth9_root
+shape[unlocated-collision]	Dreggference.Finality.EthereumChain.attested_canonical
+shape[unlocated-collision]	Dreggference.Finality.EthereumChain.execution_binds
+shape[unlocated-collision]	Dreggference.Finality.EthereumChain.finalized_binds
+shape[unlocated-collision]	Dreggference.Finality.EthereumChain.good_boot
+shape[unlocated-collision]	Dreggference.Finality.EthereumChain.good_chain
+shape[unlocated-collision]	Dreggference.Finality.EthereumChain.good_step
+shape[unlocated-collision]	Dreggference.Finality.EthereumChain.receipt_final
+shape[unlocated-collision]	Dreggference.Finality.Ssz.committee_binds
+shape[unlocated-collision]	Dreggference.Finality.Ssz.header_binds
+shape[unlocated-collision]	Dreggference.Finality.Ssz.keyRoot_binds
+shape[unlocated-collision]	Dreggference.Finality.Ssz.sha_binds
+shape[unlocated-collision]	Dreggference.Finality.Ssz.sha_branch_binds
+shape[unlocated-collision]	Dreggference.Finality.Ssz.stateRoot_binds
+shape[unlocated-collision]	Dreggference.Finality.Ssz.tree_binds
+shape[unlocated-collision]	Dreggference.ObliviousNaming.merkleFold_same_index_unique_or_collision

@@ -184,7 +184,8 @@ def collectPremisePreds (env : Environment) (isOurs : Name → Bool)
       (args[0]?.map (collectPremisePreds env isOurs · fuel) |>.getD #[]) ++
       (args[1]?.map (collectPremisePreds env isOurs · fuel) |>.getD #[])
     | some h =>
-      if isOurs h && isPredicate env h then #[h] else #[]
+      -- A record's field is whatever the record says: the record is what has to be built.
+      if isOurs h && isPredicate env h && !env.isProjectionFn h then #[h] else #[]
     | none => #[]
 
 /-- Detect `Fact`-named wrapper classes used to smuggle arbitrary `Prop` assumptions via `[...]`. -/
@@ -794,6 +795,14 @@ def fixtureWords : List String :=
 private def containsWord (hay needle : String) : Bool :=
   (hay.splitOn needle).length > 1
 
+/-- Does the name `last` claim something universal? A claim word that is itself the name of a constant in
+the statement (`safe_cons : safe (i :: is) s = …`) only says what the statement is about. -/
+def claimsUniversal (last : String) (type : Expr) : Bool :=
+  let named := type.getUsedConstants.filterMap fun c => match privateToUserName c with
+    | .str _ s => some s.toLower
+    | _ => none
+  (last.toLower.splitOn "_").any fun w => universalClaimWords.contains w && !named.contains w
+
 /-- `spec.closed_seed`, narrowed to the case that misleads: the name carries a universal claim
 and names a function, and the statement only runs that function on closed inputs. A closed fact
 about a named constant, and a predicate that quantifies inside its definition, are not fixtures.
@@ -806,7 +815,7 @@ def isClosedFixtureUnderUniversalName (env : Environment) (isOurs : Name → Boo
     | _ => ""
   let whole := (toString user).toLower
   unless (telescope type).1.isEmpty do return false
-  unless (last.splitOn "_").any universalClaimWords.contains do return false
+  unless claimsUniversal last type do return false
   if fixtureWords.any (containsWord whole) then return false
   let stmt := expandPreds env isOurs type
   if (stmt.find? fun e => e.isForall || e.isLambda).isSome then return false
@@ -852,7 +861,7 @@ def unusedHypotheses (d : TheoremVal) : MetaM (Array Name) := do
 are the same definition. -/
 def definitionalClaim (d : TheoremVal) : Bool := Id.run do
   let .str _ last := privateToUserName d.name | return false
-  unless (last.toLower.splitOn "_").any universalClaimWords.contains do return false
+  unless claimsUniversal last d.type do return false
   let rec body : Expr → Expr
     | .mdata _ b | .lam _ _ b _ => body b
     | e => e
@@ -974,8 +983,8 @@ private def isTrivialValue (e : Expr) : Bool :=
 /-- `p a₁ … aₙ` says nothing when its type arguments are all `Unit` or `Empty`, or, for a
 predicate with no type arguments, when every value argument is the unit or an empty collection.
 One `Unit` parameter among real ones (an observation type, say) does not make an instance
-trivial. -/
-def isTrivialInstance (env : Environment) (fact : Expr) : Bool := Id.run do
+trivial, and neither do `Unit` types when a value argument varies (`free`): that is a family. -/
+def isTrivialInstance (env : Environment) (fact : Expr) (free : Expr → Bool := fun _ => false) : Bool := Id.run do
   let fact := fact.consumeMData
   let some p := headConst fact | return false
   let some info := env.find? p | return false
@@ -985,6 +994,7 @@ def isTrivialInstance (env : Environment) (fact : Expr) : Bool := Id.run do
   let mut trivialTypes := 0
   let mut values := 0
   let mut trivialValues := 0
+  let mut family := false
   for h : i in [0:args.size] do
     let arg := args[i]
     let some (bi, dom) := doms[i]? | continue
@@ -995,11 +1005,13 @@ def isTrivialInstance (env : Environment) (fact : Expr) : Bool := Id.run do
     else
       values := values + 1
       if isTrivialValue arg then trivialValues := trivialValues + 1
-  if types > 0 then return trivialTypes == types
+      if free arg then family := true
+  if types > 0 then return trivialTypes == types && !family
   return values > 0 && trivialValues == values
 
-/-- Facts a conclusion establishes: conjuncts, the body of an existential at a rigid unknown, and
-whatever a plain project predicate unfolds to. `stop` marks the predicates to report. -/
+/-- Facts a conclusion establishes: conjuncts, the body of an existential at a rigid unknown, what a
+conjunct says of every value (but not what it carries from one value to another, `P s → P (f s)`), either
+side of an equivalence with something else, and whatever a plain project predicate unfolds to. `stop` marks the predicates to report. -/
 private partial def factsOf (env : Environment) (isOurs : Name → Bool) (stop : NameSet)
     (e : Expr) (fuel : Nat) : MetaM (Array Expr) := do
   if fuel == 0 then return #[]
@@ -1007,11 +1019,21 @@ private partial def factsOf (env : Environment) (isOurs : Name → Bool) (stop :
   if core.isAppOfArity ``And 2 then
     return (← factsOf env isOurs stop (core.getArg! 0) (fuel - 1)) ++
       (← factsOf env isOurs stop (core.getArg! 1) (fuel - 1))
+  if core.isAppOfArity ``Iff 2 then
+    -- Each side is established by the other, unless the other assumes it.
+    let side := fun (got given : Expr) => do
+      let assumed := collectPremisePreds env isOurs given 8
+      return (← factsOf env isOurs stop got (fuel - 1)).filter fun f => !(headConst f).any assumed.contains
+    return (← side (core.getArg! 0) (core.getArg! 1)) ++ (← side (core.getArg! 1) (core.getArg! 0))
   if core.isAppOfArity ``Exists 2 then
     let w ← mkFreshExprMVar (core.getArg! 0) (kind := .syntheticOpaque)
     return ← factsOf env isOurs stop ((core.getArg! 1).beta #[w]) (fuel - 1)
   match core with
   | .letE _ _ v b _ => return ← factsOf env isOurs stop (b.instantiate1 v) (fuel - 1)
+  | .forallE .. =>
+    let assumed := (telescope core).1.flatMap fun (_, t) => collectPremisePreds env isOurs t 8
+    let (_, _, body) ← forallMetaTelescope core
+    return (← factsOf env isOurs stop body (fuel - 1)).filter fun f => !(headConst f).any assumed.contains
   | _ => pure ()
   match core.getAppFn with
   | .const h ls =>
@@ -1036,24 +1058,32 @@ private def passThroughHead (env : Environment) (n : Name) : Bool :=
   n == ``And.left || n == ``And.right || n == ``id || n == ``Eq.mp || n == ``Eq.mpr ||
   n == ``cast || env.isProjectionFn n
 
-/-- The argument is a proof built from a lemma or constructor, not a hypothesis handed on. -/
-private partial def isDirectProof (env : Environment) (e : Expr) : Bool :=
+/-- The argument is a proof built from a lemma or constructor, not a hypothesis handed on. `ctx` says
+the same of the variables in scope, innermost first: a `have` is as direct as what it names. -/
+private partial def isDirectProof (env : Environment) (ctx : List Bool) (e : Expr) : Bool :=
   let c := e.consumeMData
   match c with
-  | .lam _ _ b _ => isDirectProof env b
-  | .letE _ _ v b _ => !largerThan 20000 c && isDirectProof env (b.instantiate1 v)
-  | .proj _ _ b => isDirectProof env b
+  | .lam _ _ b _ => isDirectProof env (false :: ctx) b
+  | .letE _ _ v b _ => isDirectProof env (isDirectProof env ctx v :: ctx) b
+  | .proj _ _ b => isDirectProof env ctx b
   | _ =>
-    match c.getAppFn with
-    | .lam .. => !largerThan 20000 c && isDirectProof env c.headBeta
+    match c.getAppFn' with
+    | .bvar i => ctx.getD i false
+    | f@(.lam ..) => underArgs f c.getAppArgs.toList ctx
     | .const n _ =>
       if vacuousHead n then false
       else if passThroughHead env n then
         match c.getAppArgs.back? with
-        | some last => isDirectProof env last
+        | some last => isDirectProof env ctx last
         | none => false
       else true
     | _ => false
+where
+  /-- The body of a redex `(fun h => b) v`, with `h` as direct as `v`. -/
+  underArgs (f : Expr) (args : List Expr) (inner : List Bool) : Bool :=
+    match f.consumeMData, args with
+    | .lam _ _ b _, a :: rest => underArgs b rest (isDirectProof env ctx a :: inner)
+    | b, _ => isDirectProof env inner b
 
 structure PremiseThm where
   /-- Binders up to and including the last predicate premise. -/
@@ -1064,6 +1094,8 @@ structure PremiseThm where
 structure ProducerFact where
   decl : Name
   trivial : Bool
+  /-- The conclusion is about a term with a constructor at its head, `P (x :: l)` say. -/
+  builds : Bool
   assumes : Array Name
 
 structure Site where
@@ -1086,30 +1118,54 @@ private def assumedPreds (env : Environment) (isOurs : Name → Bool) (wanted : 
       out := out ++ collectPremisePreds env isOurs binder 8
   return some out
 
-/-- Applications of premise-carrying theorems inside `value`, each with its arguments. -/
-private def premiseSites (thms : Std.HashMap Name PremiseThm) (value : Expr) :
-    Array (Name × Array Expr) := Id.run do
-  let mut todo := [value]
-  let mut seen : Std.HashSet Expr := {}
+/-- A place in a proof term: which variables in scope name direct proofs (`isDirectProof`), and a number
+that tells two scopes apart. Closed terms are all read in scope 0. -/
+private structure Scope where
+  id : Nat := 0
+  direct : List Bool := []
+
+/-- Applications of premise-carrying theorems inside `value`, each with its arguments and with which of
+them are direct proofs. -/
+private partial def premiseSites (env : Environment) (thms : Std.HashMap Name PremiseThm) (value : Expr) :
+    Array (Name × Array Expr × (Expr → Bool)) := Id.run do
+  let mut todo : List (Expr × Scope) := [(value, {})]
+  let mut seen : Std.HashSet (Nat × Expr) := {}
   let mut out := #[]
+  let mut next := 1
   while true do
     match todo with
     | [] => break
-    | x :: rest =>
+    | (x, s) :: rest =>
       todo := rest
-      if seen.contains x then continue
-      seen := seen.insert x
+      let s := if x.hasLooseBVars then s else {}
+      if seen.contains (s.id, x) then continue
+      seen := seen.insert (s.id, x)
       match x with
       | .app .. =>
-        let fn := x.getAppFn
+        let fn := x.getAppFn'
         let args := x.getAppArgs
         if let .const n _ := fn then
           if let some t := thms[n]? then
-            if args.size ≥ t.arity then out := out.push (n, args)
-        todo := fn :: args.toList ++ todo
-      | .lam _ t b _ | .forallE _ t b _ => todo := t :: b :: todo
-      | .letE _ t v b _ => todo := t :: v :: b :: todo
-      | .mdata _ b | .proj _ _ b => todo := b :: todo
+            if args.size ≥ t.arity then out := out.push (n, args, isDirectProof env s.direct)
+        for a in args do todo := (a, s) :: todo
+        -- The body of a redex `(fun h => b) v` sees `h` as `v`.
+        let mut body := fn
+        let mut inner := s
+        for a in args do
+          let .lam _ t b _ := body.consumeMData | break
+          todo := (t, inner) :: todo
+          inner := { id := next, direct := isDirectProof env s.direct a :: inner.direct }
+          next := next + 1
+          body := b
+        todo := (body, inner) :: todo
+      | .lam _ t b _ | .forallE _ t b _ =>
+        todo := (t, s) :: (b, { id := next, direct := false :: s.direct }) :: todo
+        next := next + 1
+      | .letE _ t v b _ =>
+        todo := (t, s) :: (v, s) ::
+          (b, { id := next, direct := isDirectProof env s.direct v :: s.direct }) :: todo
+        next := next + 1
+      | .mdata _ b | .proj _ _ b => todo := (b, s) :: todo
       | _ => pure ()
   return out
 
@@ -1190,7 +1246,8 @@ structure GateResult where
 /-- A project predicate assumed by some theorem must be established somewhere: by a producer (a
 theorem, definition or constructor that concludes it without assuming it, at an instance that is
 not `Unit`, `Empty` or an empty collection) or by a consumer that applies the theorem with the
-premise proved outright. Under `strictTelescopes`, a theorem with two or more predicate premises
+premise proved outright. A predicate proved of a trivial instance is established too when some producer
+that assumes nothing else unestablished carries it to a larger one, as `P l → P (x :: l)` does. Under `strictTelescopes`, a theorem with two or more predicate premises
 also needs them established together, by one such consumer or by producers that unify at a shared
 instantiation. -/
 def premiseGate (env : Environment) (decls : Array (Name × ConstantInfo))
@@ -1224,12 +1281,20 @@ def premiseGate (env : Environment) (decls : Array (Name × ConstantInfo))
     let facts ← isolated <| (do
       let (_, _, concl) ← forallMetaTelescope info.type
       let fs ← factsOf env isOurs wanted concl 12
-      fs.mapM instantiateMVars) <|> pure #[]
+      -- With each fact, its arguments that vary: not the rigid witness of an existential.
+      fs.mapM fun f => do
+        let f ← instantiateMVars f
+        return (f, ← f.getAppArgs.filterM fun a => do
+          (← getMVars a).anyM fun m => return !(← m.getKind).isSyntheticOpaque)) <|> pure #[]
     let mut out : Array (Name × ProducerFact) := #[]
-    for fact in facts do
+    for (fact, varies) in facts do
       let some h := headConst fact | continue
-      if h == name || assumes.contains h then continue
-      out := out.push (h, { decl := name, trivial := isTrivialInstance env fact, assumes })
+      if h == name then continue
+      let builds := fact.getAppArgs.any fun a => (a.consumeMData.getAppFn.constName?.bind env.find?).any fun
+        | .ctorInfo c => c.numFields > 0 && a.hasExprMVar
+        | _ => false
+      if assumes.contains h && !builds then continue
+      out := out.push (h, { decl := name, trivial := isTrivialInstance env fact varies.contains, builds, assumes })
     return out
   let made ← phase "premise producers" <| inParallel env opts.jobs decls fun d =>
     return (← within d.1 "conclusion" (conclusions d)).getD #[]
@@ -1245,7 +1310,7 @@ def premiseGate (env : Environment) (decls : Array (Name × ConstantInfo))
       let some value := info.value? (allowOpaque := true) | return #[]
       unless value.getUsedConstants.any thms.contains do return #[]
       let mut out := #[]
-      for (t, args) in premiseSites thms value do
+      for (t, args, direct) in premiseSites env thms value do
         if t == name then continue
         let some pt := thms[t]? | continue
         let some tinfo := env.find? t | continue
@@ -1253,7 +1318,7 @@ def premiseGate (env : Environment) (decls : Array (Name × ConstantInfo))
         let mut allDirect := true
         for (i, _) in pt.slots do
           let some arg := args[i]? | continue
-          unless isDirectProof env arg do
+          unless direct arg do
             allDirect := false
             continue
           let some (_, dom) := binders[i]? | continue
@@ -1278,7 +1343,8 @@ def premiseGate (env : Environment) (decls : Array (Name × ConstantInfo))
       let mut changed := false
       for (p, fs) in produced do
         if ok.contains p then continue
-        if fs.any fun f => !f.trivial && f.assumes.all ok.contains then
+        let base := fs.any fun f => !f.assumes.contains p && f.assumes.all ok.contains
+        if fs.any fun f => !f.trivial && f.assumes.all fun q => ok.contains q || (q == p && base) then
           ok := ok.insert p
           changed := true
       if !changed then break
@@ -1290,7 +1356,7 @@ def premiseGate (env : Environment) (decls : Array (Name × ConstantInfo))
     if ok.contains p then continue
     unestablished := unestablished.push p
     let disp := privateToUserName p
-    let onlyTrivial := (produced.getD p #[]).find? (·.trivial)
+    let onlyTrivial := (produced.getD p #[]).find? fun f => f.trivial && !f.assumes.contains p
     match onlyTrivial with
     | some f =>
       errors := errors.push <| Prod.mk p <|

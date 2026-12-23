@@ -37,6 +37,17 @@ theorem soundRules_nil : SoundRules [] := by intro r h; cases h
 theorem checker_sound (rules : List Nat) (h : SoundRules rules) (r : Nat) (hr : r ∈ rules) :
     run [r] = run [r + 1] := by rw [← h r hr]
 
+-- A smaller instance from a larger one is not evidence either.
+theorem soundRules_tail (r : Nat) (rules : List Nat) (h : SoundRules (r :: rules)) : SoundRules rules :=
+  fun x hx => h x (List.mem_cons_of_mem _ hx)
+theorem soundRules_tails : 0 ≤ 1 ∧ ∀ r rules, SoundRules (r :: rules) → SoundRules rules :=
+  ⟨Nat.zero_le 1, soundRules_tail⟩
+-- Nor is a proof handed on under a new name.
+theorem checker_sound_named (rules : List Nat) (h : SoundRules rules) (r : Nat) (hr : r ∈ rules) :
+    run [r] = run [r + 1] := by
+  have h' := h
+  exact checker_sound rules h' r hr
+
 -- (7) two premises, each witnessed somewhere, never jointly satisfiable
 def IsZero (n : Nat) : Prop := n = 0
 def IsOne (n : Nat) : Prop := n = 1

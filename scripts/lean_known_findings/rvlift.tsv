@@ -1,0 +1,4 @@
+premise never established	RvLift.Arx.PortAccepted
+premise never established	RvLift.Isa.Fetched
+premise never established	RvLift.Isa.Instr.Encodable
+shape[unlocated-collision]	RvLift.Arx.registered_received
