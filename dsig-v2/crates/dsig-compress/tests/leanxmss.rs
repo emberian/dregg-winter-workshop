@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use dsig_agg::leanxmss::{AggregateStatement, PublicKey, SIG_SIZE, Signature, prove_aggregate, trace_aggregate, verify_aggregate};
-use dsig_compress::WrapError;
+use dsig_compress::{SecurityTier, WrapError};
 use dsig_compress::leanxmss::{
     WrappedAggregate, WrappedAggregateError, checkpointed_params_for, params_for, prove_aggregate_wrapped,
     prove_aggregate_wrapped_traced, verify_aggregate_wrapped,
@@ -29,7 +29,7 @@ fn signers(count: usize) -> (AggregateStatement, Vec<Signature>) {
 #[test]
 fn wrapped_aggregate_verifies_is_smaller_and_rejects_changed_statements() {
     let (stmt, sigs) = signers(2);
-    let params = params_for(&stmt).unwrap();
+    let params = params_for(&stmt, SecurityTier::Everyday80).unwrap();
     assert_eq!(params.bit_vars, 21);
     let proof = prove_aggregate_wrapped(&params, &stmt, &sigs).unwrap();
     verify_aggregate_wrapped(&params, &stmt, &proof).unwrap();
@@ -76,7 +76,7 @@ fn wrapped_aggregate_verifies_is_smaller_and_rejects_changed_statements() {
 #[test]
 fn regression_a_signature_of_another_message_is_rejected_through_the_wrap() {
     let (stmt, sigs) = signers(2);
-    let params = params_for(&stmt).unwrap();
+    let params = params_for(&stmt, SecurityTier::Everyday80).unwrap();
     // An invalid signature has no trace.
     let mut swapped = sigs.clone();
     swapped.swap(0, 1);
@@ -106,8 +106,8 @@ fn regression_a_signature_of_another_message_is_rejected_through_the_wrap() {
 #[test]
 fn checkpointed_aggregate_verifies_and_is_smaller() {
     let (stmt, sigs) = signers(2);
-    let full = params_for(&stmt).unwrap();
-    let half = checkpointed_params_for(&stmt).unwrap();
+    let full = params_for(&stmt, SecurityTier::Everyday80).unwrap();
+    let half = checkpointed_params_for(&stmt, SecurityTier::Everyday80).unwrap();
     let a = prove_aggregate_wrapped(&full, &stmt, &sigs).unwrap();
     let b = prove_aggregate_wrapped(&half, &stmt, &sigs).unwrap();
     verify_aggregate_wrapped(&half, &stmt, &b).unwrap();

@@ -81,5 +81,5 @@ pub use wrap::{
     SlabOuterLabParams, SlabOuterLabProof, SlabOuterLabProver, SlabOuterLabVerifier, WrapError,
     WrapParams, WrappedBytes, WrappedProof, bind_slab_outerlab, commit_slab_outerlab,
     commit_slab_outerlab_os, prove_slab_outerlab, prove_wrapped, prove_wrapped_with_rng,
-    verify_slab_outerlab, verify_wrapped,
+    tier_for_target, verify_slab_outerlab, verify_wrapped,
 };

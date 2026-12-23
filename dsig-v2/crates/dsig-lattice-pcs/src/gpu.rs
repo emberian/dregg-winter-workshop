@@ -206,7 +206,7 @@ mod tests {
         let Some(dev) = device("gpu_commit_fp_matches_cpu_and_verifies_opening") else {
             return;
         };
-        let params = OuterLab71Params::setup(12, [0x22; 32]).unwrap();
+        let params = OuterLab71Params::setup_for_tier(12, SecurityTier::Everyday80, [0x22; 32]).unwrap();
         let crs = upload_crs(&dev, &params).unwrap();
         let mut rng = SplitMix64::new(99);
         let evals: Vec<Fp> = (0..1 << 12).map(|_| rng.fp()).collect();
@@ -241,7 +241,7 @@ mod tests {
         let got = ring_to_ntt_gpu(&dev, &rings).unwrap();
         let want = par::map_range(rings.len(), 256, |i| rings[i].to_ntt());
         assert!(got == want, "ring NTT past 65,535 groups");
-        let params = OuterLab71Params::setup(22, [0x23; 32]).unwrap();
+        let params = OuterLab71Params::setup_for_tier(22, SecurityTier::Everyday80, [0x23; 32]).unwrap();
         let crs = upload_crs(&dev, &params).unwrap();
         let evals: Vec<Fp> = (0..1 << 22).map(|_| rng.fp()).collect();
         let gpu_st = commit_fp_gpu(&dev, &crs, &params, &evals, [0x78; 32]).unwrap();
@@ -260,7 +260,7 @@ mod tests {
         };
         let mut rng = SplitMix64::new(5);
         for nv in [12usize, 13, 14, 16, 18, 20, 22] {
-            let params = OuterLab71Params::setup_norm1(nv, [0x31; 32]).unwrap();
+            let params = OuterLab71Params::setup_norm1_for_tier(nv, SecurityTier::Everyday80, [0x31; 32]).unwrap();
             let crs = upload_crs(&dev, &params).unwrap();
             let n_words = params.shape.num_rings();
             let mut single = vec![0u64; n_words];
@@ -286,7 +286,7 @@ mod tests {
                 let (val, proof) = prove_open(&params, &st, &z, &mut Transcript::new(b"gpu-bits")).unwrap();
                 verify_open(&params, &st.root, &z, val, ColumnKind::Bit, None, &proof, &mut Transcript::new(b"gpu-bits"))
                     .unwrap();
-                let general = OuterLab71Params::setup(nv, [0x31; 32]).unwrap();
+                let general = OuterLab71Params::setup_for_tier(nv, SecurityTier::Everyday80, [0x31; 32]).unwrap();
                 let general_crs = upload_crs(&dev, &general).unwrap();
                 assert!(commit_bits_packed_gpu(&dev, &general_crs, &params, &columns[0], [0x42; 32]).is_err());
                 let evals: Vec<Fp> = (0..1usize << nv).map(|_| rng.fp()).collect();

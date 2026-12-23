@@ -1213,7 +1213,7 @@ impl PikkuFoldParams {
         2 * self.n_trace as usize * (1usize << self.v_rings) * core::mem::size_of::<K8>()
     }
 
-    /// First-class default shipping profile: **`Everyday80`** (`delta_0 <= 1.0045`, `m_JL = 320`,
+    /// The **`Everyday80`** profile (`delta_0 <= 1.0045`, `m_JL = 320`,
     /// `K_4` `196b`, `256b` FS, `>= 80b` quantum Core-SVP & QROM).
     /// At `v_rings = 20` (`N = 2^28` ternary weights): `kappa = 4`, `5,580 B` (`5.45 KiB`) proof.
     pub const fn everyday80(v_rings: u8) -> Self {

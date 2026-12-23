@@ -74,8 +74,8 @@ fn field_rows_round_trip_binpcs_and_outerlab() {
     let p = prog.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80, dsig_binfield::Destination::Offchain), [0x31; 32])).unwrap();
     assert_eq!(p.inner.fields.len(), 1);
     prog.verify(&exec.statement, &p, &SemBinPcsPolicy::new(BinTarget::Everyday80, dsig_binfield::Destination::Offchain)).unwrap();
-    let a = prog.prove(&exec, &SemProveOptions::new(SemOuterLabPolicy, [0x32; 32])).unwrap();
-    prog.verify(&exec.statement, &a, &SemOuterLabPolicy).unwrap();
+    let a = prog.prove(&exec, &SemProveOptions::new(SemOuterLabPolicy::new(BinTarget::Everyday80), [0x32; 32])).unwrap();
+    prog.verify(&exec.statement, &a, &SemOuterLabPolicy::new(BinTarget::Everyday80)).unwrap();
 }
 
 /// Prove a table with one bit of `word` of `lane` flipped, and return the coprocessor that rejects it.

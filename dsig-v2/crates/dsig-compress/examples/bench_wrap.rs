@@ -1,5 +1,7 @@
 //! Sizes and times of the `Ring71` + Outer-Committed `LaBRADOR` + Exact-`l_2` Tail wrap against
-//! `BinPcs` on the same permutations, with the three claims of the leanXMSS aggregate.
+//! `BinPcs` on the same permutations, with the three claims of the leanXMSS aggregate. The wrap is
+//! measured at both `Ring71` tiers: `Standard128` is the one a 128-bit `BinPcs` target is wrapped
+//! at and the one to set beside the `BinPcs` rows printed here; `Everyday80` is the 80-bit class.
 //!
 //! `RUSTFLAGS="-C target-cpu=native" cargo run --release -p dsig-compress --example bench_wrap [log2 instances ...]`
 
@@ -7,7 +9,7 @@ use std::time::Instant;
 
 use dsig_binfield::poly::mle_eval_bits;
 use dsig_binfield::{BinExt, BinPcsError, BinTarget, BinTranscript};
-use dsig_compress::{BinClaim, WrapError, WrapParams, WrappedProof, prove_wrapped, verify_wrapped};
+use dsig_compress::{BinClaim, SecurityTier, WrapError, WrapParams, WrappedProof, prove_wrapped, verify_wrapped};
 use dsig_field::keccak::State;
 use dsig_field::par;
 use dsig_keccak_gkr::{GkrError, Variant, prove_committed_with, verify_committed_with};
@@ -92,22 +94,24 @@ fn main() {
             );
         }
 
-        for checkpointed in [false, true] {
+        for (tier, checkpointed) in [
+            (SecurityTier::Standard128, false),
+            (SecurityTier::Standard128, true),
+            (SecurityTier::Everyday80, false),
+            (SecurityTier::Everyday80, true),
+        ] {
+            let build = || {
+                if checkpointed {
+                    WrapParams::checkpointed_with_tier(instances, tier)
+                } else {
+                    WrapParams::with_tier(instances, tier)
+                }
+            };
             let t0 = Instant::now();
-            let params = if checkpointed {
-                WrapParams::checkpointed(instances)
-            } else {
-                WrapParams::new(instances)
-            }
-            .unwrap();
+            let params = build().unwrap();
             let setup_cold_ms = ms(t0);
             let t0 = Instant::now();
-            let _cached = if checkpointed {
-                WrapParams::checkpointed(instances)
-            } else {
-                WrapParams::new(instances)
-            }
-            .unwrap();
+            let _cached = build().unwrap();
             let setup_cached_ms = ms(t0);
 
             let t0 = Instant::now();
@@ -141,7 +145,7 @@ fn main() {
                 best = best.min(ms(t0));
             }
             println!(
-                "2^{log_b} perms  Ring71-wrap{} (l1={}, l2={}): root {:.1} + batch {:.1} + bridge {:.1} + opening {:.1} = OUTER {:.1} KiB (+ gkr {:.1} = total {:.1} KiB); setup {setup_cold_ms:.0}/{setup_cached_ms:.3} ms, prove {prove_ms:.0} ms, decode {decode_ms:.1} ms, verify {best:.1} ms",
+                "2^{log_b} perms  Ring71-wrap {tier:?}{} (l1={}, l2={}): root {:.1} + batch {:.1} + bridge {:.1} + opening {:.1} = OUTER {:.1} KiB (+ gkr {:.1} = total {:.1} KiB); setup {setup_cold_ms:.0}/{setup_cached_ms:.3} ms, prove {prove_ms:.0} ms, decode {decode_ms:.1} ms, verify {best:.1} ms",
                 if checkpointed { ", 12L GKR" } else { "" },
                 params.bridge_l1,
                 params.bridge_l2(),

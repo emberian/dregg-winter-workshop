@@ -5,9 +5,10 @@
 //!
 //! Verifies the exact `OuterLabProof::to_bytes()` wire format produced by
 //! `crate::outer_lab::prove_outer_lab_seeded` across `1..=4` rounds and both
-//! [`SecurityTier::Everyday80`] (`delta_0 <= 1.0045`, `1 x 256` JL rows, `C_{28,9}`) and
-//! [`SecurityTier::Standard128`] (`delta_0 <= 1.003409`, `2 x 256 = 512` JL rows, `C_{30,11}`,
-//! `>= 128.2b` CL21 quantum Core-SVP).
+//! [`SecurityTier::Everyday80`] (`delta_0 <= 1.0045`, `1 x 256` JL rows, `C_{28,9}` with 64 fold
+//! nonces, `86.1b` CL21 quantum / `97.8b` classical Core-SVP) and
+//! [`SecurityTier::Standard128`] (`delta_0 <= 1.003409`, `2 x 256 = 512` JL rows, `C_{30,11}` with
+//! 32 fold nonces, `128.2b` CL21 quantum / `145.7b` classical Core-SVP).
 //!
 //! All Module-SIS ranks (`rank_a`, `rank_o`) and exact worst-case `LEASH`-safe `l_2` bounds are
 //! recomputed on-chain from `(tier, n0, in_bound_sq, schedule)` using

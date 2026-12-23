@@ -323,11 +323,12 @@ mod tests {
     use crate::commit::commit_raw_limbs;
     use crate::verifier::{OuterLab71VerifyError, verify_open};
     use dsig_field::rng::SplitMix64;
+    use crate::ring71::SecurityTier;
 
     #[test]
     fn norm1_ternary_outerlab_commits_with_zero_muls_and_rejects_non_trit_value_two() {
         let log_n = 14usize; // N = 16,384
-        let params = OuterLab71Params::setup_norm1(log_n, [0x44; 32]).unwrap();
+        let params = OuterLab71Params::setup_norm1_for_tier(log_n, SecurityTier::Everyday80, [0x44; 32]).unwrap();
         let tile = PackedTernaryTile::sample_bonsai_tile(128, 100, log_n, 0xABCD);
         let (st, stats) = commit_ternary_packed(&params, &tile, [0x55; 32]);
 

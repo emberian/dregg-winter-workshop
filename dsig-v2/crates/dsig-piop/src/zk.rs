@@ -388,9 +388,10 @@ pub enum LinkedTailTarget {
     Qrom128,
     /// Explicit opt-in classical / heuristic-Fiat-Shamir target ONLY ([`WhirOpenings::Ring71Tail`],
     /// magic `"ZKU2"`): closes WHIR Round-0 with `dsig-lattice-pcs` (`Ring71` + Outer-Committed
-    /// `LaBRADOR`). Because `dsig-lattice-pcs` uses interactive 128-bit JL / `C_{28,9}` bounds and
-    /// classical 128-bit Module-SIS (`delta_0 <= 1.0045`), this mode is NOT 128-bit QROM sound and
-    /// is rejected by [`Self::Qrom128`] verifiers.
+    /// `LaBRADOR`) at `SecurityTier::Standard128` (`delta_0 <= 1.003409`: `145.7`-bit classical /
+    /// `128.2`-bit quantum Core-SVP; `C_{30,11}` folds of `2^-131.69` a round; two JL projections
+    /// a round). Those are bounds of an interactive argument under Fiat-Shamir, so this mode is
+    /// NOT 128-bit QROM sound and is rejected by [`Self::Qrom128`] verifiers.
     ClassicalHeuristicFs,
 }
 

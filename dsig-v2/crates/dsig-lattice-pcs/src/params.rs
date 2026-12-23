@@ -2,11 +2,11 @@
 //!
 //! Every tier's Module-SIS rank (`kappa_0` for root `B`, `kappa_1` for leaf `A`, `kappa_v` for
 //! row-eval outer commitment `B_v`) and every round of [`OuterLabPlan`] is sized via
-//! [`sis_rank_ring71_for_tier`] so that EVERY matrix satisfies the chosen [`SecurityTier`] bound
-//! (`SecurityTier::Everyday80` default: `delta_0 <= 1.0045`, `beta = 335`, `97.8`-bit classical /
-//! `86.1`-bit quantum Core-SVP; `SecurityTier::Standard128`: `delta_0 <= 1.003409`, `beta = 499`,
-//! `145.7`-bit classical / `128.2`-bit quantum Core-SVP) and `beta_2 < p61 / 2` over
-//! `Z_{p61}[X] / Phi_71(X)`.
+//! [`sis_rank_ring71_for_tier`] so that every matrix satisfies the bound of the [`SecurityTier`]
+//! its caller names (`SecurityTier::Everyday80`: `delta_0 <= 1.0045`, `beta = 335`, `97.8`-bit
+//! classical / `86.1`-bit quantum Core-SVP; `SecurityTier::Standard128`: `delta_0 <= 1.003409`,
+//! `beta = 499`, `145.7`-bit classical / `128.2`-bit quantum Core-SVP) and `beta_2 < p61 / 2` over
+//! `Z_{p61}[X] / Phi_71(X)`. No constructor here picks a tier.
 
 use alloc::vec::Vec;
 
@@ -154,23 +154,6 @@ pub struct OuterLab71Shape {
 }
 
 impl OuterLab71Shape {
-    /// Shape capable of opening every [`ColumnKind`] (plain, no bridge mask).
-    pub fn new(num_vars: usize) -> Option<Self> {
-        Self::with_options(num_vars, GENERAL_LIMBS, 0)
-    }
-
-    /// Compact shape for norm-1 (`Bit` / `Ternary`) columns (plain, no bridge mask).
-    pub fn with_leaf_limbs(num_vars: usize, leaf_limbs: usize) -> Option<Self> {
-        Self::with_options(num_vars, leaf_limbs, 0)
-    }
-
-    /// Optimal 2-tier `Ring71` shape for `(num_vars, leaf_limbs, mask_counts)` under the default
-    /// [`SecurityTier::Everyday80`] Core-SVP profile (`delta_0 <= 1.0045`, `beta = 335`,
-    /// `97.8`-bit classical / `86.1`-bit quantum Core-SVP).
-    pub fn with_options(num_vars: usize, leaf_limbs: usize, mask_counts: usize) -> Option<Self> {
-        Self::with_tier(num_vars, leaf_limbs, mask_counts, SecurityTier::Everyday80)
-    }
-
     /// Optimal 2-tier `Ring71` shape for `(num_vars, leaf_limbs, mask_counts, tier)` minimizing
     /// wire bytes with worst-case deterministic `LEASH`-safe decomposition bounds and enforcing
     /// `tier`'s Core-SVP bound on every matrix (`Everyday80`: `delta_0 <= 1.0045`, `beta = 335`,
@@ -264,7 +247,7 @@ impl OuterLab71Shape {
                 .checked_mul(1u128 << num_vars)?
         };
         // Empirical mean of `||sum c_i s_i||_2^2 / ||S||_2^2` is 68 (Bit) / 128 (dense) for `C_{28, 9}`.
-        // Keep `Everyday80` identical and scale `Standard128` proportionally to `||c||_2^2`.
+        // That mean is `Everyday80`'s; `Standard128`'s scales with `||c||_2^2`.
         let base_grow: u128 = if leaf_limbs == 1 && num_vars >= 16 { 180 } else { 256 };
         let grow_r0: u128 = match tier {
             SecurityTier::Everyday80 => base_grow,
@@ -487,32 +470,17 @@ fn build_a_double(a_coeff: &[Vec<Ring71Coeff>], n_col: usize) -> Vec<Vec<[u64; 2
 }
 
 impl OuterLab71Params {
-    /// Parameters able to open every [`ColumnKind`] (`Everyday80` default).
-    pub fn setup(num_vars: usize, seed: [u8; 32]) -> Option<Self> {
-        Self::setup_with_options(num_vars, GENERAL_LIMBS, 0, SecurityTier::Everyday80, seed)
-    }
-
-    /// Compact parameters for norm-1 (`Bit` / `Ternary`) columns only (`Everyday80` default).
-    pub fn setup_norm1(num_vars: usize, seed: [u8; 32]) -> Option<Self> {
-        Self::setup_with_options(num_vars, 1, 0, SecurityTier::Everyday80, seed)
-    }
-
-    /// Compact parameters for norm-1 columns with `mask_counts` blinded bridge masks (`Everyday80` default).
-    pub fn setup_norm1_with_mask(num_vars: usize, mask_counts: usize, seed: [u8; 32]) -> Option<Self> {
-        Self::setup_with_options(num_vars, 1, mask_counts, SecurityTier::Everyday80, seed)
-    }
-
-    /// Parameters able to open every [`ColumnKind`] at an explicit [`SecurityTier`].
+    /// Parameters able to open every [`ColumnKind`], at `tier`.
     pub fn setup_for_tier(num_vars: usize, tier: SecurityTier, seed: [u8; 32]) -> Option<Self> {
         Self::setup_with_options(num_vars, GENERAL_LIMBS, 0, tier, seed)
     }
 
-    /// Compact norm-1 parameters at an explicit [`SecurityTier`].
+    /// Compact parameters for norm-1 (`Bit` / `Ternary`) columns only, at `tier`.
     pub fn setup_norm1_for_tier(num_vars: usize, tier: SecurityTier, seed: [u8; 32]) -> Option<Self> {
         Self::setup_with_options(num_vars, 1, 0, tier, seed)
     }
 
-    /// Compact norm-1 masked parameters at an explicit [`SecurityTier`].
+    /// Compact parameters for norm-1 columns with `mask_counts` blinded bridge masks, at `tier`.
     pub fn setup_norm1_with_mask_for_tier(
         num_vars: usize,
         mask_counts: usize,
@@ -573,8 +541,8 @@ impl OuterLab71Params {
         match kind {
             ColumnKind::Bit | ColumnKind::Ternary => (&self.lab_plan_norm1, &self.lab_crs_norm1),
             ColumnKind::GeneralFp => (
-                self.lab_plan_fp.as_ref().expect("GeneralFp requires OuterLab71Params::setup"),
-                self.lab_crs_fp.as_ref().expect("GeneralFp requires OuterLab71Params::setup"),
+                self.lab_plan_fp.as_ref().expect("GeneralFp requires OuterLab71Params::setup_for_tier"),
+                self.lab_crs_fp.as_ref().expect("GeneralFp requires OuterLab71Params::setup_for_tier"),
             ),
         }
     }
@@ -616,24 +584,27 @@ mod tests {
     use crate::ring71::root_hermite_delta0_ring71;
 
     #[test]
-    fn every_tier_and_round_meets_everyday80_delta0_across_all_scales() {
+    fn every_matrix_and_round_meets_its_tier_delta0_across_all_scales() {
+      for tier in [SecurityTier::Everyday80, SecurityTier::Standard128] {
+        let ceiling = tier.max_delta0_f64();
         for (leaf, mask) in [(1usize, 0usize), (1, 320), (1, 640), (1, 1280), (GENERAL_LIMBS, 0)] {
             for nv in 12..=28 {
-                let s = OuterLab71Shape::with_options(nv, leaf, mask).unwrap();
+                let s = OuterLab71Shape::with_tier(nv, leaf, mask, tier).unwrap();
+                assert_eq!(s.tier, tier);
                 assert_eq!(s.l_row + s.l_col + 6, nv);
                 let d0_b = root_hermite_delta0_ring71(s.beta_b_sq, s.kappa_0);
                 let d0_a = root_hermite_delta0_ring71(s.beta_a_sq, s.kappa_1);
-                assert!(d0_b <= 1.0045, "nv={nv} leaf={leaf} mask={mask} kappa_0={} d0={d0_b}", s.kappa_0);
-                assert!(d0_a <= 1.0045, "nv={nv} leaf={leaf} mask={mask} kappa_1={} d0={d0_a}", s.kappa_1);
+                assert!(d0_b <= ceiling, "{tier:?} nv={nv} leaf={leaf} mask={mask} kappa_0={} d0={d0_b}", s.kappa_0);
+                assert!(d0_a <= ceiling, "{tier:?} nv={nv} leaf={leaf} mask={mask} kappa_1={} d0={d0_a}", s.kappa_1);
                 assert!(s.beta_a_sq < ((P / 2) as u128) * ((P / 2) as u128));
-                let plan = OuterLabPlan::build(s.w1_len(s.widest_kind()), s.w1_bound_sq).unwrap();
+                let plan = OuterLabPlan::build_for_tier(s.w1_len(s.widest_kind()), s.w1_bound_sq, tier).unwrap();
                 let mut r_info = Vec::new();
                 for (r, rp) in plan.rounds.iter().enumerate() {
                     let da = root_hermite_delta0_ring71(rp.beta_a_sq, rp.rank_a);
-                    assert!(da <= 1.0045, "nv={nv} r{r} rank_a={} d0={da}", rp.rank_a);
+                    assert!(da <= ceiling, "{tier:?} nv={nv} r{r} rank_a={} d0={da}", rp.rank_a);
                     if rp.rank_o > 0 {
                         let do_ = root_hermite_delta0_ring71(rp.beta_o_sq, rp.rank_o);
-                        assert!(do_ <= 1.0045, "nv={nv} r{r} rank_o={} d0={do_}", rp.rank_o);
+                        assert!(do_ <= ceiling, "{tier:?} nv={nv} r{r} rank_o={} d0={do_}", rp.rank_o);
                         r_info.push(format!("r{r}:a={}({da:.4})/o={}({do_:.4})", rp.rank_a, rp.rank_o));
                     } else {
                         r_info.push(format!("r{r}:a={}({da:.4})", rp.rank_a));
@@ -644,7 +615,7 @@ mod tests {
                     || (leaf == GENERAL_LIMBS && matches!(nv, 16 | 18 | 20 | 24))
                 {
                     println!(
-                        "nv={nv} leaf={leaf} mask={mask} shape={}x{} k0={}({d0_b:.4}) k1={}({d0_a:.4}) | {}",
+                        "{tier:?} nv={nv} leaf={leaf} mask={mask} shape={}x{} k0={}({d0_b:.4}) k1={}({d0_a:.4}) | {}",
                         s.m_rows,
                         s.n_col,
                         s.kappa_0,
@@ -654,6 +625,7 @@ mod tests {
                 }
             }
         }
+      }
     }
 
     #[test]

@@ -174,13 +174,13 @@ fn run_and_compare_at_scale(bit_vars: usize) {
     let (word_co, binext_co, sponge_co) = inst.coprocessors();
 
     // Warm up CRS caches for both schemes before timing prove & verify.
-    let lab_params = SlabLaBinius71Params::for_layout(&inst.layout).unwrap();
-    let lab_params2 = SlabLaBinius71Params::for_layout(&inst.layout).unwrap();
+    let lab_params = SlabLaBinius71Params::for_layout_with_tier(&inst.layout, SecurityTier::Everyday80).unwrap();
+    let lab_params2 = SlabLaBinius71Params::for_layout_with_tier(&inst.layout, SecurityTier::Everyday80).unwrap();
     assert!(lab_params.shares_crs_with(&lab_params2), "LaBinius71 CRS must be cached in OnceLock");
     assert!(lab_params.tier0_delta0() <= 1.0045);
     assert!(lab_params.root_delta0() <= 1.0045);
 
-    let outerlab_params = SlabOuterLabParams::for_layout(&inst.layout).unwrap();
+    let outerlab_params = SlabOuterLabParams::for_layout_with_tier(&inst.layout, SecurityTier::Everyday80).unwrap();
 
     // --- 1. Prove & Verify with SlabLaBinius71Prover / Verifier ---
     let mut rng_lab = XofRng::from_seed([0xA1; 32]);
@@ -369,7 +369,7 @@ fn labinius71_standard128_tier_verifies_end_to_end() {
 fn labinius71_adversarial_falsifiers_all_rejected() {
     let inst = MultiCoInstance::build(16);
     let (word_co, binext_co, sponge_co) = inst.coprocessors();
-    let params = SlabLaBinius71Params::for_layout(&inst.layout).unwrap();
+    let params = SlabLaBinius71Params::for_layout_with_tier(&inst.layout, SecurityTier::Everyday80).unwrap();
 
     // Honest baseline proof + claims.
     let mut rng = XofRng::from_seed([0xB2; 32]);
@@ -761,7 +761,7 @@ fn labinius71_zk_multi_coprocessor_bit_vars_16_and_standard128_and_falsifiers() 
     let (word_co, binext_co, sponge_co) = inst.coprocessors();
 
     // 1. Everyday80 end-to-end ZK benchmark + SLBZ wire codec roundtrip.
-    let params = SlabLaBinius71ZkParams::for_layout(&inst.layout).unwrap();
+    let params = SlabLaBinius71ZkParams::for_layout_with_tier(&inst.layout, SecurityTier::Everyday80).unwrap();
     assert!(params.tier0_delta0() <= SecurityTier::Everyday80.max_delta0_f64());
     assert!(params.root_delta0() <= SecurityTier::Everyday80.max_delta0_f64());
 
@@ -1123,10 +1123,10 @@ fn labinius71_batch_aggregation_u16_benchmark_and_falsifiers() {
     let (word_co, binext_co, sponge_co) = inst.coprocessors();
 
     // Warm up CRS caches before timing.
-    let agg_params = AggregatedLaBinius71Params::for_layout(&inst.layout, U).unwrap();
+    let agg_params = AggregatedLaBinius71Params::for_layout_with_tier(&inst.layout, U, SecurityTier::Everyday80).unwrap();
     assert!(agg_params.tier0_delta0() <= SecurityTier::Everyday80.max_delta0_f64());
     assert!(agg_params.root_delta0() <= SecurityTier::Everyday80.max_delta0_f64());
-    let solo_params = SlabLaBinius71Params::for_layout(&inst.layout).unwrap();
+    let solo_params = SlabLaBinius71Params::for_layout_with_tier(&inst.layout, SecurityTier::Everyday80).unwrap();
 
     // Build `U = 16` distinct client witness tables (varying sponge messages per client).
     let client_words: Vec<Vec<u64>> = (0..U)

@@ -19,6 +19,7 @@ fn main() {
     #[cfg(feature = "vulkan")]
     use dsig_lattice_pcs::gpu::{commit_bits_packed_gpu, upload_crs};
     use dsig_lattice_pcs::params::OuterLab71Params;
+    use dsig_lattice_pcs::ring71::SecurityTier;
     use dsig_lattice_pcs::prover::{LinearForm, prove_open_linear};
 
     /// The Dovetail form without its factored table: the opening expands all `N` weights.
@@ -63,7 +64,7 @@ fn main() {
     for log_n in scales {
         let layout = layout_for(log_n);
         assert!(layout.is_valid::<Gf128>(), "{layout:?}");
-        let params = OuterLab71Params::setup_norm1(log_n, [0x44; 32]).unwrap();
+        let params = OuterLab71Params::setup_norm1_for_tier(log_n, SecurityTier::Everyday80, [0x44; 32]).unwrap();
         let mut rng = SplitMix64::new(log_n as u64);
         let mut bits = vec![0u64; params.shape.num_rings()];
         for w in bits[..(1usize << layout.hash_vars()) / 64].iter_mut() {

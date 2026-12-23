@@ -9,7 +9,7 @@ use dsig_field::transcript::Transcript;
 use dsig_lattice_pcs::outer_lab::{
     OuterLabCrs, OuterLabPlan, prove_outer_lab, verify_outer_lab,
 };
-use dsig_lattice_pcs::ring71::{Ring71Coeff, Ring71Ntt, dot71};
+use dsig_lattice_pcs::ring71::{Ring71Coeff, Ring71Ntt, SecurityTier, dot71};
 
 fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1e3
@@ -25,7 +25,7 @@ fn bench_outer_lab71(n0: usize, bound: i64) {
         })
         .collect();
     let in_sq: u128 = w.iter().flat_map(|e| e.centered()).map(|v| (v as i128 * v as i128) as u128).sum();
-    let plan = OuterLabPlan::build(n0, in_sq).unwrap();
+    let plan = OuterLabPlan::build_for_tier(n0, in_sq, SecurityTier::Everyday80).unwrap();
     let crs = OuterLabCrs::setup(&plan, [6; 32]);
     let mut xr = XofRng::from_seed([7; 32]);
     let lane: Vec<Ring71Ntt> =

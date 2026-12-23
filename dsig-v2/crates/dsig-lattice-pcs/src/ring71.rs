@@ -899,8 +899,14 @@ fn draw_bits<T: WordChannel>(tr: &mut T, bits: usize) -> usize {
 /// Optimal short challenge set `C_{28, 9}` over `Phi_71`:
 /// `28` coefficients in `{-1, +1}` and `9` in `{-2, +2}`.
 /// `|C| = C(70, 28) * C(42, 9) * 2^37 = 2^130.327`, exact `||c||_1 = 46`, `||c||_2^2 = 64`.
-/// - Degree-1 tier fold error: `1 / |C| = 2^-130.33 < 2^-128`.
-/// - Degree-2 quadratic fold error: `2 / |C| = 2^-129.33 < 2^-128`.
+/// - One draw, degree-1 tier fold: `1 / |C| = 2^-130.33`
+///   (`Dsig.Crypto.Phi71Field.tier_fold_28_9_error`).
+/// - One draw, degree-2 quadratic fold: `2 / |C| = 2^-129.33`
+///   (`Dsig.Crypto.Phi71Field.outer_lab_fold_28_9_error`).
+/// - The `OuterLab` verifier accepts any of [`CHAL71_MAX_TRIALS`] `= 64` fold nonces, so the
+///   degree-2 fold error of a round is `2 * 64 / |C| = 2^-123.33`, not the one-draw figure
+///   (`Dsig.Crypto.LaBinius71Reduction.outerLab_fold_grind64_sound` proves `< 2^-123`;
+///   `outerLab_grind64_not_below_2_124` that it is above `2^-124`).
 ///
 /// NOTE: `CHAL71_L1 = 46` is the cyclic (`X^71 - 1`) `l_1` norm of `c`, NOT the power-basis
 /// `l_2 -> l_2` operator norm modulo `Phi_71(X) = 1 + X + ... + X^70`. For all `Phi_71` `l_2`
@@ -1106,21 +1112,30 @@ pub const fn geometry_scaled_71(beta_sq: u128) -> Option<u128> {
     Some(prod.div_ceil(PHI71_SIS_GEOMETRY_SQ.1))
 }
 
-/// Security tier governing BKZ Core-SVP Module-SIS rank sizing and QROM soundness budgets.
+/// The level a `Ring71` construction is sized for: the Module-SIS ranks of every matrix, the fold
+/// challenge set and its nonces, and the JL projections of a round. There is no default: every
+/// constructor takes one, or takes the target of the proof it wraps and reads the tier off it.
 ///
-/// * [`SecurityTier::Everyday80`] (first-class default): `delta_0 <= 1.0045` (`beta_BKZ = 335` ->
-///   `97.8`-bit classical BDGL16 / `86.1`-bit quantum CL21 Core-SVP, strictly `>= 80`-bit quantum;
-///   Chen 2013 and `Dsig.Crypto.TailExtraction.ring71_tier_core_svp_bits`), with `C_{28, 9}` fold
-///   challenges (`CHAL71_OP2_CEIL = 113`).
-/// * [`SecurityTier::Standard128`] (post-quantum / QROM-128 reference): `delta_0 <= 1.003409`
-///   (`beta_BKZ = 499` -> `145.7`-bit classical BDGL16 / `128.2`-bit quantum CL21 Core-SVP), with
-///   `C_{30, 11}` fold challenges (`CHAL71_STD128_OP2_CEIL = 124`, `32` trials:
-///   `2 * 32 / |C_{30, 11}| = 2^-131.69` per round), two independent JL projections per round, and a
-///   complete union bound [`slb_soundness_terms`] below `2^-128`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+/// | | `Everyday80` | `Standard128` |
+/// |---|---|---|
+/// | root-Hermite ceiling `delta_0` | `1.0045` | `1.003409` |
+/// | least BKZ blocksize reaching it (`[Che13]` estimate) | `335` | `499` |
+/// | classical Core-SVP, `0.292 beta` (`[BDGL16]` sieve) | `97.8` bits | `145.7` bits |
+/// | quantum Core-SVP, `0.257 beta` (`[CL21]` sieve) | `86.1` bits | `128.2` bits |
+/// | fold challenges | `C_{28, 9}`, `2^130.33` | `C_{30, 11}`, `2^137.69` |
+/// | fold nonces accepted a round | `64` | `32` |
+/// | degree-2 fold error a round, nonces counted | `2^-123.33` | `2^-131.69` |
+/// | JL projections a round (`2^-128` each, cited `[BS23, Lemma 2.2]`) | `1` | `2` |
+/// | union bound of a four-round opening ([`slb_soundness_terms`]) | `< 2^-121` | `< 2^-128.64` |
+///
+/// The Core-SVP rows are `Dsig.Crypto.TailExtraction.ring71_tier_core_svp_bits` (the products
+/// `0.292 beta` and `0.257 beta`; the blocksizes themselves come from the `[Che13]` formula,
+/// evaluated outside Lean). `Everyday80` is an 80-bit-class level by every row: its name is the
+/// quantum floor it clears, and nothing about it is 128-bit. A proof whose target is a 128-bit one
+/// is wrapped at `Standard128`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum SecurityTier {
-    #[default]
     Everyday80 = 0,
     Standard128 = 1,
 }
@@ -1614,14 +1629,6 @@ pub const fn sis_rank_ring71_for_tier(beta_sq: u128, min_rank: usize, tier: Secu
     if k > min_rank { k } else { min_rank }
 }
 
-/// Least Module-SIS rank `kappa >= min_rank` over `Z_{p61}[X] / Phi_71(X)` for the default
-/// [`SecurityTier::Everyday80`] profile (`delta_0 <= 1.0045`, `beta = 335` -> `97.8b` cl /
-/// `86.1b` qu Core-SVP). Use [`sis_rank_ring71_for_tier`] with [`SecurityTier::Standard128`] for
-/// `delta_0 <= 1.003409` (`beta = 499` -> `128.2b` quantum CL21 Core-SVP).
-pub const fn sis_rank_ring71(beta_sq: u128, min_rank: usize) -> usize {
-    sis_rank_ring71_for_tier(beta_sq, min_rank, SecurityTier::Everyday80)
-}
-
 /// Least Module-SIS rank `kappa >= min_rank` over a power-of-two cyclotomic ring
 /// `Z_q[X] / (X^degree + 1)` (canonical-embedding geometry factor = `1`, orthogonal scaling)
 /// achieving `tier`'s BKZ Core-SVP bound (`delta_0 <= 1.0045` for `Everyday80`,
@@ -2058,6 +2065,11 @@ mod tests {
         // One JL projection per round (cited error `2^-128` each) breaks the budget; 64 `OuterLab`
         // fold trials would leave `4_079_633_275` units (`2^-128.074`), so `Standard128` uses 32.
         assert!(!slb_soundness_below_2_128(SecurityTier::Everyday80, SlbSoundnessConfig::WORST));
+        // The same envelope at `Everyday80`: between `2^-122` and `2^-121`, its `OuterLab` folds
+        // (`4 * 2 * 64 / |C_{28, 9}| = 2^-121.33`) carrying nearly all of it.
+        let e80 = slb_soundness_terms(SecurityTier::Everyday80, SlbSoundnessConfig::WORST);
+        assert!(e80.total() < 1u128 << (SOUNDNESS_UNIT_LOG2 - 121) && e80.total() > 1u128 << (SOUNDNESS_UNIT_LOG2 - 122));
+        assert!(2 * e80.outer_fold > e80.total());
         let one_jl = worst.total() - worst.jl + OUTER_LAB_ROUNDS_MAX as u128 * (1u128 << 32);
         assert!(one_jl >= SOUNDNESS_BUDGET_UNITS_128);
         let trials_64 = worst.total() - worst.outer_fold

@@ -78,6 +78,7 @@ use dsig_lattice_pcs::keccak_dovetail::{
     verify_hash,
 };
 use dsig_lattice_pcs::params::ColumnKind;
+pub use dsig_lattice_pcs::ring71::SecurityTier;
 pub use dsig_lattice_pcs::params::OuterLab71Params;
 use dsig_lattice_pcs::prover::{LinearForm, OuterLab71Proof, prove_open_linear};
 use dsig_lattice_pcs::verifier::{OuterLab71VerifyError, verify_open_linear};
@@ -958,9 +959,11 @@ pub enum MlDsaBatchError {
     Opening(OuterLab71VerifyError),
 }
 
-/// The opening's parameters for a batch of `records` signatures.
-pub fn params(records: usize, seed: [u8; 32]) -> Option<OuterLab71Params> {
-    OuterLab71Params::setup_norm1(RECORD_VARS + records.trailing_zeros() as usize, seed)
+/// The opening's parameters for a batch of `records` signatures, at `tier`. The aggregate is as
+/// strong as this opening: ML-DSA-65 itself is NIST category 3, and a batch opened at
+/// [`SecurityTier::Everyday80`] is an 80-bit-class statement about it.
+pub fn params(records: usize, tier: SecurityTier, seed: [u8; 32]) -> Option<OuterLab71Params> {
+    OuterLab71Params::setup_norm1_for_tier(RECORD_VARS + records.trailing_zeros() as usize, tier, seed)
 }
 
 fn draw_lift_chals(t: &mut BinTranscript, c_prime: &[u64]) -> (Ext5, Ext5) {
@@ -1238,7 +1241,7 @@ mod tests {
     #[test]
     fn records_of_shared_keys_are_accepted_and_bound() {
         let (st, sigs) = signed_shared(50);
-        let params = params(4, [0x62; 32]).unwrap();
+        let params = params(4, SecurityTier::Everyday80, [0x62; 32]).unwrap();
         let bits = witness_table(&st, &sigs).unwrap();
         run(&st, &bits, &params).unwrap();
 
@@ -1266,9 +1269,20 @@ mod tests {
     #[test]
     fn mldsa65_batch_completeness_and_refusals() {
         let (st, sigs, raw) = signed(2, 3);
-        let params = params(2, [0x61; 32]).unwrap();
+        let params = params(2, SecurityTier::Everyday80, [0x61; 32]).unwrap();
         let bits = witness_table(&st, &sigs).unwrap();
         run(&st, &bits, &params).unwrap();
+
+        // The same batch at `Standard128`: accepted there, and a proof made at one tier is
+        // refused by the receiver at the other.
+        let strong = super::params(2, SecurityTier::Standard128, [0x61; 32]).unwrap();
+        run(&st, &bits, &strong).unwrap();
+        for (made, other) in [(&params, &strong), (&strong, &params)] {
+            let (root, proof) = prove_table(made, &st, &bits, [7; 32], &mut BinTranscript::new(b"mldsa-dt")).unwrap();
+            verify(made, &root, &st, &proof, &mut BinTranscript::new(b"mldsa-dt")).unwrap();
+            assert!(MlDsaBatchProof::from_bytes(other, st.len(), &proof.to_bytes()).is_none());
+            assert!(verify(other, &root, &st, &proof, &mut BinTranscript::new(b"mldsa-dt")).is_err());
+        }
 
         // One `w1` bit flipped (the hash and the `UseHint` equation both read it).
         let mut bad = bits.clone();

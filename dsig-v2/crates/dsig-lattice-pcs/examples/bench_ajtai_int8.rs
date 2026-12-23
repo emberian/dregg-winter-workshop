@@ -16,7 +16,7 @@ use dsig_lattice_pcs::ajtai_int8::{
 use dsig_lattice_pcs::commit::{commit_fp_int16, commit_fp};
 use dsig_lattice_pcs::params::{OuterLab71Params, GENERAL_LIMBS, LEAF_SCALARS_PER_RING, LIMB_BITS};
 use dsig_lattice_pcs::prover::prove_open;
-use dsig_lattice_pcs::ring71::{DEG71, Ring71Coeff, Ring71Ntt, decompose_balanced71_into, dot71};
+use dsig_lattice_pcs::ring71::{DEG71, Ring71Coeff, Ring71Ntt, SecurityTier, decompose_balanced71_into, dot71};
 
 fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1e3
@@ -67,7 +67,7 @@ fn leaf_ntt(mat: &[Vec<Ring71Ntt>], limbs: &[Vec<Ring71Coeff>]) -> Vec<Vec<Ring7
 }
 
 fn bench_scale(log_n: usize) {
-    let params = OuterLab71Params::setup(log_n, [0x42; 32]).unwrap();
+    let params = OuterLab71Params::setup_for_tier(log_n, SecurityTier::Everyday80, [0x42; 32]).unwrap();
     let n = params.shape.num_scalars();
     let mut rng = XofRng::from_seed([7; 32]);
     let evals: Vec<Fp> = (0..n).map(|_| rng.fp()).collect();

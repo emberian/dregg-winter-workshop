@@ -1594,14 +1594,9 @@ fn cached_params_inner(bit_vars: usize, tier: SecurityTier) -> Option<Arc<Params
 }
 
 impl SlabLaBinius71Params {
-    /// Build cached parameters for a `2^bit_vars`-bit table under [`SecurityTier::Everyday80`].
-    pub fn new(bit_vars: usize) -> Option<Self> {
-        Self::with_tier(bit_vars, SecurityTier::Everyday80)
-    }
-
-    /// Build cached parameters directly from a `dsig-slab` [`Layout`].
-    pub fn for_layout(layout: &Layout) -> Option<Self> {
-        Self::new(layout.bit_vars())
+    /// Cached parameters for the table of a `dsig-slab` [`Layout`], at `tier`.
+    pub fn for_layout_with_tier(layout: &Layout, tier: SecurityTier) -> Option<Self> {
+        Self::with_tier(layout.bit_vars(), tier)
     }
 
     /// Build cached parameters for `(bit_vars, tier)`.
@@ -4019,12 +4014,8 @@ fn cached_zk_params_inner(bit_vars: usize, cop_bits_len: usize, tier: SecurityTi
 }
 
 impl SlabLaBinius71ZkParams {
-    pub fn new(bit_vars: usize) -> Option<Self> {
-        Self::with_tier(bit_vars, SecurityTier::Everyday80)
-    }
-
-    pub fn for_layout(layout: &Layout) -> Option<Self> {
-        Self::new(layout.bit_vars())
+    pub fn for_layout_with_tier(layout: &Layout, tier: SecurityTier) -> Option<Self> {
+        Self::with_tier(layout.bit_vars(), tier)
     }
 
     pub fn with_tier(bit_vars: usize, tier: SecurityTier) -> Option<Self> {
@@ -7182,12 +7173,8 @@ fn cached_agg_params_inner(
 }
 
 impl AggregatedLaBinius71Params {
-    pub fn new(bit_vars: usize, batch_size: usize) -> Option<Self> {
-        Self::with_tier(bit_vars, batch_size, SecurityTier::Everyday80)
-    }
-
-    pub fn for_layout(layout: &Layout, batch_size: usize) -> Option<Self> {
-        Self::new(layout.bit_vars(), batch_size)
+    pub fn for_layout_with_tier(layout: &Layout, batch_size: usize, tier: SecurityTier) -> Option<Self> {
+        Self::with_tier(layout.bit_vars(), batch_size, tier)
     }
 
     pub fn with_tier(bit_vars: usize, batch_size: usize, tier: SecurityTier) -> Option<Self> {
@@ -8579,7 +8566,7 @@ mod tests {
     fn tampered_tier0_gt_rejected_by_outer_lab() {
         let layout = Layout::new(&[("w", 12)]).unwrap();
         let bit_vars = layout.bit_vars();
-        let params = SlabLaBinius71Params::for_layout(&layout).unwrap();
+        let params = SlabLaBinius71Params::for_layout_with_tier(&layout, SecurityTier::Everyday80).unwrap();
         let mut rng = XofRng::from_seed([0x41u8; 32]);
         let words: Vec<u64> = (0..layout.words()).map(|_| rng.next_u64()).collect();
         let bits = Bits { layout: &layout, words: &words };

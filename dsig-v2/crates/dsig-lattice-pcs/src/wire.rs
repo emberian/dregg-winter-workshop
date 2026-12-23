@@ -137,13 +137,14 @@ mod tests {
     use crate::fastbool::FASTBOOL_MAX_RETRIES;
     use crate::prover::prove_open;
     use crate::verifier::verify_open;
+    use crate::ring71::SecurityTier;
 
     #[test]
     fn proof_bytes_roundtrip_and_malformed_strings_are_rejected() {
         let mut rng = SplitMix64::new(31);
         for kind in [ColumnKind::Bit, ColumnKind::GeneralFp] {
             let nv = 13;
-            let params = OuterLab71Params::setup(nv, [9u8; 32]).unwrap();
+            let params = OuterLab71Params::setup_for_tier(nv, SecurityTier::Everyday80, [9u8; 32]).unwrap();
             let st = if kind == ColumnKind::Bit {
                 let words: Vec<u64> = (0..params.shape.num_rings()).map(|_| rng.next_u64()).collect();
                 commit_bits_packed(&params, &words, [1u8; 32])

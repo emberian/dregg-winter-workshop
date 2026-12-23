@@ -74,7 +74,7 @@ use std::sync::OnceLock;
 use dsig_binfield::pcs::uniform::{MIN_UNIFORM_ROWS_128, UniformPlan};
 use dsig_binfield::pcs::{FiberWire, OpeningEncoding, WORD_CLAIM_INDEX_BITS};
 use dsig_binfield::{BIN_DIGEST_BYTES, BinDigest, BinExt, BinExt192, BinPcsParams, BinTarget, BinTranscript, BinZkProfile, ChallengeField, Destination};
-use dsig_compress::{SlabOuterLabParams, SlabOuterLabProof, SlabOuterLabProver, SlabOuterLabVerifier};
+use dsig_compress::{SecurityTier, SlabOuterLabParams, SlabOuterLabProof, SlabOuterLabProver, SlabOuterLabVerifier, tier_for_target};
 use dsig_field::keccak::{DOMAIN_SEM_BOOK, RC, State as DuplexState, keccak_p, round as keccak_round};
 use dsig_field::rng::XofRng;
 use dsig_realcrypto::sha256::sha256;
@@ -5634,17 +5634,17 @@ impl SemVmProgram {
         Ok(digest)
     }
 
-    /// Prove a compressed [`SlabOuterLabProof`] (a table opening under 64 KiB) from an assembled table.
+    /// Prove a compressed [`SlabOuterLabProof`] from an assembled table, at the tier of `policy`'s target.
     fn prove_outerlab_table(
         &self,
         stmt: &SemVmStatement,
         assembled: SemPlainTable,
+        policy: &SemOuterLabPolicy,
         seed: [u8; 32],
     ) -> Result<SemVmOuterLabProof, SemVmError> {
         self.validate_shape(&assembled.shape, false)?;
         let (layout, shape) = (assembled.layout, assembled.shape);
-        let params = SlabOuterLabParams::for_layout(&layout)
-            .ok_or_else(|| SemVmError::Layout(format!("unsupported OuterLab71 bit_vars={}", layout.bit_vars())))?;
+        let params = policy.params(&layout)?;
         let mut rng = XofRng::from_seed(seed);
         let mut words = assembled.words;
         fill_intmul_mask(&layout, &shape, &mut words, &mut rng)?;
@@ -5657,21 +5657,19 @@ impl SemVmProgram {
         Ok(SemVmOuterLabProof { trace_shape: shape, opening, inner })
     }
 
-    /// Return the [`SlabOuterLabParams`] for a given [`SemTraceShape`] (used for wire serialization).
-    pub fn outerlab_params(&self, shape: &SemTraceShape) -> Result<SlabOuterLabParams, SemVmError> {
+    /// The [`SlabOuterLabParams`] of a proof of the shape `shape` under `policy` (the wire form
+    /// needs them).
+    pub fn outerlab_params(&self, shape: &SemTraceShape, policy: &SemOuterLabPolicy) -> Result<SlabOuterLabParams, SemVmError> {
         self.validate_shape(shape, false)?;
-        let layout = self.build_plain_layout(shape)?;
-        SlabOuterLabParams::for_layout(&layout)
-            .ok_or_else(|| SemVmError::Layout(format!("unsupported OuterLab71 bit_vars={}", layout.bit_vars())))
+        policy.params(&self.build_plain_layout(shape)?)
     }
 
-    /// Verify a compressed [`SemVmOuterLabProof`] against `(self, stmt)`.
-    fn verify_outerlab(&self, stmt: &SemVmStatement, proof: &SemVmOuterLabProof) -> Result<(), SemVmError> {
+    /// Verify a compressed [`SemVmOuterLabProof`] against `(self, stmt)` under `policy`.
+    fn verify_outerlab(&self, stmt: &SemVmStatement, policy: &SemOuterLabPolicy, proof: &SemVmOuterLabProof) -> Result<(), SemVmError> {
         let shape = &proof.trace_shape;
         self.validate_shape(shape, false)?;
         let layout = self.build_plain_layout(shape)?;
-        let params = SlabOuterLabParams::for_layout(&layout)
-            .ok_or_else(|| SemVmError::Layout(format!("unsupported OuterLab71 bit_vars={}", layout.bit_vars())))?;
+        let params = policy.params(&layout)?;
         let mut t = BinTranscript::new(PROTOCOL_OUTERLAB);
         let stmt_bytes = self.statement_bytes(stmt, shape);
         let mut sv = SlabOuterLabVerifier::new(params, layout.clone(), &proof.opening.root, &stmt_bytes, &mut t)
@@ -7413,10 +7411,43 @@ impl<E: ChallengeField> SemBinPcsPolicy<E> {
     }
 }
 
-/// Compressed `Ring71` LaBRADOR [`SlabOuterLabProof`] (`SPA1`), a table opening under 64 KiB. Hides
-/// nothing.
+/// Compressed `Ring71` LaBRADOR [`SlabOuterLabProof`] (`SPA1`) at a [`BinTarget`]. Hides nothing.
+///
+/// The lattice opening has two levels ([`SecurityTier`]) and takes its own from the target
+/// ([`dsig_compress::tier_for_target`]): `Standard128` (`delta_0 <= 1.003409`, `145.7`-bit classical
+/// / `128.2`-bit quantum Core-SVP, a whole opening below `2^-128`) for every 128-bit target, and
+/// `Everyday80` (`delta_0 <= 1.0045`, `97.8` / `86.1` bits, `2^-123.33` a fold round) for
+/// [`BinTarget::Everyday80`] alone. The target is the receiver's, as [`SemBinPcsPolicy`]'s is: the
+/// tier fixes the shape of the opening and is in the parameters its transcript absorbs, so a
+/// receiver at a 128-bit target refuses a proof made at `Everyday80`.
+///
+/// A table of `2^18` bits opens in 62,826 B at `Standard128` and 51,783 B at `Everyday80`; its
+/// [`SemBinPcsPolicy`] opening at `Qrom128` is 63,224 B (the Merkle path book of
+/// `tests/sem_vm_v2.rs`, 2026-12-23).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SemOuterLabPolicy;
+pub struct SemOuterLabPolicy {
+    pub target: BinTarget,
+}
+
+impl SemOuterLabPolicy {
+    pub fn new(target: BinTarget) -> Self {
+        Self { target }
+    }
+
+    /// The `Ring71` tier of the policy's target; an error for a target that is not deployable.
+    pub fn tier(&self) -> Result<SecurityTier, SemVmError> {
+        tier_for_target(self.target)
+            .ok_or_else(|| SemVmError::Layout(format!("no OuterLab71 tier for the target {:?}", self.target)))
+    }
+
+    /// The opening parameters of a table with this layout.
+    pub(crate) fn params(&self, layout: &Layout) -> Result<SlabOuterLabParams, SemVmError> {
+        let tier = self.tier()?;
+        SlabOuterLabParams::for_layout_with_tier(layout, tier).ok_or_else(|| {
+            SemVmError::Layout(format!("unsupported OuterLab71 bit_vars={} at {tier:?}", layout.bit_vars()))
+        })
+    }
+}
 
 /// Hiding zero-knowledge [`ZkSlabProver`] under the uniform opening (`ZKU1`): word rows, field
 /// rows, integer multiplications, pointer links, static/adjacent links and wiring all run hiding
@@ -7581,11 +7612,11 @@ impl backend::Backend for SemOuterLabPolicy {
 
     fn prove(&self, program: &SemVmProgram, input: SemProveInput<'_>, seed: [u8; 32]) -> Result<SemVmOuterLabProof, SemVmError> {
         let (stmt, table) = program.plain_table_input(input, true)?;
-        program.prove_outerlab_table(stmt, table, seed)
+        program.prove_outerlab_table(stmt, table, self, seed)
     }
 
     fn verify(&self, program: &SemVmProgram, stmt: &SemVmStatement, proof: &SemVmOuterLabProof) -> Result<(), SemVmError> {
-        program.verify_outerlab(stmt, proof)
+        program.verify_outerlab(stmt, self, proof)
     }
 }
 
@@ -7918,14 +7949,14 @@ impl SemVmOuterLabProof {
         out
     }
 
-    pub fn from_bytes(program: &SemVmProgram, bytes: &[u8]) -> Option<Self> {
+    pub fn from_bytes(program: &SemVmProgram, policy: &SemOuterLabPolicy, bytes: &[u8]) -> Option<Self> {
         let rest = bytes.strip_prefix(SEM_OUTERLAB_PROOF_MAGIC.as_slice())?;
         let (sb, rest) = read_blob(rest)?;
         let (trace_shape, s_rem) = SemTraceShape::read_from(sb, true)?;
         if !s_rem.is_empty() {
             return None;
         }
-        let params = program.outerlab_params(&trace_shape).ok()?;
+        let params = program.outerlab_params(&trace_shape, policy).ok()?;
         let (ob, rest) = read_blob(rest)?;
         let opening = SlabOuterLabProof::from_bytes(&params, ob)?;
         let (inner, rem) = SemTransparentInner::read_from(rest)?;

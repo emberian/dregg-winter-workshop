@@ -479,8 +479,8 @@ fn scenario5_adversarial_falsifiers_outerlab_compression_and_hiding_zk() {
         .unwrap();
     let binpcs_open_bytes = binpcs_proof.opening.to_bytes().len();
 
-    let outerlab_proof = merkle_prog.prove(&b_exec, &SemProveOptions::new(SemOuterLabPolicy, [0x54; 32])).unwrap();
-    let outerlab_params = merkle_prog.outerlab_params(&outerlab_proof.trace_shape).unwrap();
+    let outerlab_proof = merkle_prog.prove(&b_exec, &SemProveOptions::new(SemOuterLabPolicy::new(BinTarget::Qrom128), [0x54; 32])).unwrap();
+    let outerlab_params = merkle_prog.outerlab_params(&outerlab_proof.trace_shape, &SemOuterLabPolicy::new(BinTarget::Qrom128)).unwrap();
     let outerlab_open_bytes = outerlab_proof.opening.to_bytes(&outerlab_params).len();
     let outerlab_wire = outerlab_proof.to_bytes(&outerlab_params);
     assert_eq!(&outerlab_wire[..4], &SEM_OUTERLAB_PROOF_MAGIC);
@@ -504,15 +504,36 @@ fn scenario5_adversarial_falsifiers_outerlab_compression_and_hiding_zk() {
         "SlabOuterLabProof opening ({outerlab_open_bytes} B) must stay < 64 KiB ({sizes:?})"
     );
 
-    let outerlab_dec = SemVmOuterLabProof::from_bytes(&merkle_prog, &outerlab_wire).unwrap();
+    let outerlab_dec = SemVmOuterLabProof::from_bytes(&merkle_prog, &SemOuterLabPolicy::new(BinTarget::Qrom128), &outerlab_wire).unwrap();
     assert_eq!(outerlab_dec, outerlab_proof);
-    assert!(SemVmOuterLabProof::from_bytes(&merkle_prog, &outerlab_wire[..outerlab_wire.len() - 1]).is_none());
-    merkle_prog.verify(&b_exec.statement, &outerlab_dec, &SemOuterLabPolicy).unwrap();
+    assert!(SemVmOuterLabProof::from_bytes(&merkle_prog, &SemOuterLabPolicy::new(BinTarget::Qrom128), &outerlab_wire[..outerlab_wire.len() - 1]).is_none());
+    merkle_prog.verify(&b_exec.statement, &outerlab_dec, &SemOuterLabPolicy::new(BinTarget::Qrom128)).unwrap();
+
+    // The lattice opening takes its tier from the policy's target: `Standard128` at `Qrom128`,
+    // `Everyday80` at `Everyday80`. A receiver at the 128-bit target refuses a proof made at the
+    // 80-bit class, as bytes and as a proof, and the other way round.
+    let everyday = SemOuterLabPolicy::new(BinTarget::Everyday80);
+    let qrom = SemOuterLabPolicy::new(BinTarget::Qrom128);
+    assert_eq!(outerlab_params.tier(), dsig_compress::SecurityTier::Standard128);
+    let everyday_proof = merkle_prog.prove(&b_exec, &SemProveOptions::new(everyday, [0x54; 32])).unwrap();
+    let everyday_params = merkle_prog.outerlab_params(&everyday_proof.trace_shape, &everyday).unwrap();
+    assert_eq!(everyday_params.tier(), dsig_compress::SecurityTier::Everyday80);
+    merkle_prog.verify(&b_exec.statement, &everyday_proof, &everyday).unwrap();
+    assert!(merkle_prog.verify(&b_exec.statement, &everyday_proof, &qrom).is_err());
+    assert!(merkle_prog.verify(&b_exec.statement, &outerlab_dec, &everyday).is_err());
+    let everyday_wire = everyday_proof.to_bytes(&everyday_params);
+    assert!(SemVmOuterLabProof::from_bytes(&merkle_prog, &qrom, &everyday_wire).is_none());
+    assert!(SemVmOuterLabProof::from_bytes(&merkle_prog, &everyday, &outerlab_wire).is_none());
+    eprintln!(
+        "Semantic zkVM v2 Merkle DAG opening: SlabOuterLabProof at Everyday80 = {} B, at Standard128 = {} B",
+        everyday_proof.opening.to_bytes(&everyday_params).len(),
+        outerlab_open_bytes,
+    );
 
     // Wrong statement rejected by OuterLab71 verifier.
     let mut bad_m_stmt = b_exec.statement.clone();
     bad_m_stmt.settled_root[0] ^= 1;
-    assert!(merkle_prog.verify(&bad_m_stmt, &outerlab_dec, &SemOuterLabPolicy).is_err());
+    assert!(merkle_prog.verify(&bad_m_stmt, &outerlab_dec, &SemOuterLabPolicy::new(BinTarget::Qrom128)).is_err());
 
     // --- Part C: Hiding Zero-Knowledge Mode (word rows + `PointerLinkCo` via `run_hidden`) ---
     // 1. Recursive ADT tree evaluator in Hiding ZK mode!
@@ -550,8 +571,8 @@ fn scenario5_adversarial_falsifiers_outerlab_compression_and_hiding_zk() {
 
     // Also verify OuterLab71 opening on the recursive ADT tree evaluator (smaller bit_vars!) and
     // test verifier-side rejection of a mutated ChannelProof / PointerLinkProof / SpongeProof.
-    let tree_outerlab = tree_prog.prove(&tree_exec, &SemProveOptions::new(SemOuterLabPolicy, [0x57; 32])).unwrap();
-    let tree_outerlab_params = tree_prog.outerlab_params(&tree_outerlab.trace_shape).unwrap();
+    let tree_outerlab = tree_prog.prove(&tree_exec, &SemProveOptions::new(SemOuterLabPolicy::new(BinTarget::Qrom128), [0x57; 32])).unwrap();
+    let tree_outerlab_params = tree_prog.outerlab_params(&tree_outerlab.trace_shape, &SemOuterLabPolicy::new(BinTarget::Qrom128)).unwrap();
     let tree_outerlab_bytes = tree_outerlab.opening.to_bytes(&tree_outerlab_params).len();
     eprintln!(
         "Semantic zkVM v2 Recursive ADT tree opening (bit_vars={}): SlabOuterLabProof = {} B ({:.2} KiB)",
@@ -559,7 +580,7 @@ fn scenario5_adversarial_falsifiers_outerlab_compression_and_hiding_zk() {
         tree_outerlab_bytes,
         tree_outerlab_bytes as f64 / 1024.0
     );
-    tree_prog.verify(&tree_exec.statement, &tree_outerlab, &SemOuterLabPolicy).unwrap();
+    tree_prog.verify(&tree_exec.statement, &tree_outerlab, &SemOuterLabPolicy::new(BinTarget::Qrom128)).unwrap();
 
     // Mutate a valid BinPcs proof's call/return link and confirm verifier rejects!
     let mut bad_chan_proof = binpcs_proof.clone();
@@ -605,16 +626,16 @@ fn trap_outcome_triggers_atomic_state_revert_across_binpcs_and_outerlab() {
     let p_bin = prog.prove(&exec_trap, &SemProveOptions::new(binpcs, [0x61; 32])).unwrap();
     prog.verify(&exec_trap.statement, &p_bin, &binpcs).unwrap();
 
-    let p_outerlab = prog.prove(&exec_trap, &SemProveOptions::new(SemOuterLabPolicy, [0x62; 32])).unwrap();
-    prog.verify(&exec_trap.statement, &p_outerlab, &SemOuterLabPolicy).unwrap();
+    let p_outerlab = prog.prove(&exec_trap, &SemProveOptions::new(SemOuterLabPolicy::new(BinTarget::Everyday80), [0x62; 32])).unwrap();
+    prog.verify(&exec_trap.statement, &p_outerlab, &SemOuterLabPolicy::new(BinTarget::Everyday80)).unwrap();
 
     // Non-trapping run settles `settled_root == [arg0 + 1, 0, 0, 0]`.
     let exec_ok = prog.execute(0, 41, 0, 20, pre_root, vec![]).unwrap();
     assert_eq!(exec_ok.statement.outcome, SemOutcome::Ok);
     assert_eq!(exec_ok.statement.ret0, 42);
     assert_eq!(exec_ok.statement.settled_root, [42, 0, 0, 0]);
-    let p_ok = prog.prove(&exec_ok, &SemProveOptions::new(SemOuterLabPolicy, [0x63; 32])).unwrap();
-    prog.verify(&exec_ok.statement, &p_ok, &SemOuterLabPolicy).unwrap();
+    let p_ok = prog.prove(&exec_ok, &SemProveOptions::new(SemOuterLabPolicy::new(BinTarget::Everyday80), [0x63; 32])).unwrap();
+    prog.verify(&exec_ok.statement, &p_ok, &SemOuterLabPolicy::new(BinTarget::Everyday80)).unwrap();
 }
 
 #[test]
@@ -656,12 +677,12 @@ fn scenario6_skewed_multi_region_ragged_sumcheck_benchmark_and_falsifiers() {
     assert_eq!(binpcs_dec, binpcs_proof);
     prog.verify(&exec.statement, &binpcs_dec, &SemBinPcsPolicy::new(BinTarget::Qrom128, dsig_binfield::Destination::Offchain)).unwrap();
 
-    let outerlab_proof = prog.prove(&exec, &SemProveOptions::new(SemOuterLabPolicy, [0x72; 32])).unwrap();
-    let outerlab_params = prog.outerlab_params(&outerlab_proof.trace_shape).unwrap();
+    let outerlab_proof = prog.prove(&exec, &SemProveOptions::new(SemOuterLabPolicy::new(BinTarget::Qrom128), [0x72; 32])).unwrap();
+    let outerlab_params = prog.outerlab_params(&outerlab_proof.trace_shape, &SemOuterLabPolicy::new(BinTarget::Qrom128)).unwrap();
     let outerlab_wire = outerlab_proof.to_bytes(&outerlab_params);
-    let outerlab_dec = SemVmOuterLabProof::from_bytes(&prog, &outerlab_wire).unwrap();
+    let outerlab_dec = SemVmOuterLabProof::from_bytes(&prog, &SemOuterLabPolicy::new(BinTarget::Qrom128), &outerlab_wire).unwrap();
     assert_eq!(outerlab_dec, outerlab_proof);
-    prog.verify(&exec.statement, &outerlab_dec, &SemOuterLabPolicy).unwrap();
+    prog.verify(&exec.statement, &outerlab_dec, &SemOuterLabPolicy::new(BinTarget::Qrom128)).unwrap();
 
     // Direct side-by-side coprocessor benchmark: 1 `RaggedSimdWordAndCo` vs 5 separate `SimdWordAndCo`s!
     let plain_tbl = prog.assemble_plain_table(&exec, false).unwrap();

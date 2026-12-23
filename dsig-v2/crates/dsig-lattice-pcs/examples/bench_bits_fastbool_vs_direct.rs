@@ -41,7 +41,7 @@ fn main() {
     for log_n in [16usize, 18, 20, 22] {
         let n = 1usize << log_n;
         let mut rng = SplitMix64::new(0xB175 + log_n as u64);
-        let params = OuterLab71Params::setup_norm1(log_n, [0x42; 32]).unwrap();
+        let params = OuterLab71Params::setup_norm1_for_tier(log_n, SecurityTier::Everyday80, [0x42; 32]).unwrap();
         let words: Vec<u64> = (0..params.shape.num_rings()).map(|_| rng.next_u64()).collect();
         let state = commit_bits_packed(&params, &words, [0x11; 32]);
         let point: Vec<Ext5> = (0..log_n).map(|_| rng.ext5()).collect();

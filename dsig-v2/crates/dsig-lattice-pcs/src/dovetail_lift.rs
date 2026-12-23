@@ -849,6 +849,7 @@ mod tests {
     use crate::commit::commit_bits_packed;
     use dsig_field::rng::SplitMix64;
     use dsig_field::transcript::Transcript;
+    use crate::ring71::SecurityTier;
 
     fn gf_rand(rng: &mut SplitMix64) -> Gf128 {
         Gf128(((rng.next_u64() as u128) << 64) | rng.next_u64() as u128)
@@ -995,7 +996,7 @@ mod tests {
     fn fixture(seed: u64, layout: DovetailLayout) -> Fixture {
         assert!(layout.is_valid::<Gf128>());
         let nv = layout.num_vars();
-        let params = OuterLab71Params::setup_norm1(nv, [0x5d; 32]).unwrap();
+        let params = OuterLab71Params::setup_norm1_for_tier(nv, SecurityTier::Everyday80, [0x5d; 32]).unwrap();
         let mut rng = SplitMix64::new(seed);
         let mut bits = vec![0u64; params.shape.num_rings()];
         for w in bits[..(1usize << layout.hash_vars()) / 64].iter_mut() {

@@ -1,16 +1,23 @@
 //! Outer-committed `LaBRADOR` + exact-`l_2` tail over `Ring71 = Z_{p61}[X] / Phi_71(X)`.
 //!
-//! Combines three ingredients to reach `< 64 KiB` outer proofs with exact Core-SVP Module-SIS
-//! sizing matching [`SecurityTier`] (`SecurityTier::Everyday80` default: `delta_0 <= 1.0045`,
-//! `beta = 335`, `97.8`-bit classical / `86.1`-bit quantum Core-SVP; `SecurityTier::Standard128`:
-//! `delta_0 <= 1.003409`, `beta = 499`, `145.7`-bit classical / `128.2`-bit quantum Core-SVP):
+//! Combines three ingredients for a short opening with exact Core-SVP Module-SIS sizing at the
+//! [`SecurityTier`] the plan is built for (`SecurityTier::Everyday80`:
+//! `delta_0 <= 1.0045`, `beta = 335`, `97.8`-bit classical / `86.1`-bit quantum Core-SVP;
+//! `SecurityTier::Standard128`: `delta_0 <= 1.003409`, `beta = 499`, `145.7`-bit classical /
+//! `128.2`-bit quantum Core-SVP):
 //!
 //! 1. **Field-ring single-lane folding (`Ring71 = GF(p61^70)`)**:
 //!    Each round splits the witness `u` into `r` blocks `u_0, ..., u_{r-1}` and folds with
-//!    `c_0 = 1` and `c_1, ..., c_{r-1}` drawn from `C_{28, 9}` (`28` coeffs in `{-1, +1}`,
-//!    `9` in `{-2, +2}`: `|C| = C(70, 28) C(42, 9) 2^37 = 2^130.33`, `||c||_1 = 46`, `||c||_2^2 = 64`).
-//!    The degree-2 folded linear identity has Schwartz-Zippel error at most `2 / |C| = 2^-129.33`,
-//!    and batching all ring constraints into a single lane over `GF(p61^70)` has error `< 2^-4200`.
+//!    `c_0 = 1` and `c_1, ..., c_{r-1}` drawn from the tier's challenge set: at `Everyday80`
+//!    `C_{28, 9}` (`28` coeffs in `{-1, +1}`, `9` in `{-2, +2}`: `|C| = C(70, 28) C(42, 9) 2^37 =
+//!    2^130.33`, `||c||_1 = 46`, `||c||_2^2 = 64`), at `Standard128` `C_{30, 11}` (`2^137.69`).
+//!    The degree-2 folded linear identity has Schwartz-Zippel error at most `2 / |C|` for one
+//!    draw (`2^-129.33` over `C_{28, 9}`); the verifier accepts any of `tier.fold_max_trials()`
+//!    fold nonces, so a round's fold error is `2 * 64 / |C_{28, 9}| = 2^-123.33` at `Everyday80`
+//!    (`Dsig.Crypto.LaBinius71Reduction.outerLab_fold_grind64_sound`,
+//!    `outerLab_grind64_not_below_2_124`) and `2 * 32 / |C_{30, 11}| = 2^-131.69` at
+//!    `Standard128`. Batching all ring constraints into a single lane over `GF(p61^70)` has error
+//!    `< 2^-4200`.
 //! 2. **Outer commitments (`u_1`, `u_2`) on non-final rounds**:
 //!    Instead of sending `r * rank_a` inner block commitments `t_b = A u_b` and `r(r+1)/2 - 1`
 //!    quadratic cross terms `h_{a,b}` in the clear, non-final rounds decompose them into balanced
@@ -171,8 +178,8 @@ pub struct OuterLabPlan {
 }
 
 /// Honest `l_2^2` fold growth factor for `z = u_0 + sum_{b=1}^{r-1} c_b u_b` (`c_b` from `tier`'s
-/// challenge set: `C_{28, 9}` for `Everyday80`, `C_{30, 11}` for `Standard128`).
-/// Keeps `Everyday80` byte-identical while scaling `Standard128` proportionally to `||c||_2^2`.
+/// challenge set: `C_{28, 9}` for `Everyday80`, `C_{30, 11}` for `Standard128`): the factors below
+/// are `Everyday80`'s, and `Standard128`'s scale with `||c||_2^2`.
 const fn honest_fold_grow_sq(n_in: usize, arity: usize, tier: SecurityTier) -> u128 {
     let base = if n_in < 64 {
         512
@@ -206,12 +213,6 @@ pub fn outer_lab_sis_bound_sq_for_tier(
     let b_z = ceil_sqrt(z_proven_sq);
     let beta = b_z.checked_add(b_fold)?;
     beta.checked_mul(beta)
-}
-
-/// Exact integer `beta_A^2` for inner matrix `A` under JL-bounded extraction in `Z[X] / Phi_71(X)`
-/// for the default [`SecurityTier::Everyday80`] challenge set (`CHAL71_OP2_CEIL = 113`).
-pub fn outer_lab_sis_bound_sq(z_proven_sq: u128, in_bound_sq: u128, arity: usize) -> Option<u128> {
-    outer_lab_sis_bound_sq_for_tier(z_proven_sq, in_bound_sq, arity, SecurityTier::Everyday80)
 }
 
 /// Evaluate a concrete schedule `[(arity, commit_t, commit_h, digit_bits)]` for `tier` using
@@ -353,14 +354,8 @@ impl OuterLabPlan {
         eval_schedule_for_tier(n0, in_bound_sq, spec, tier)
     }
 
-    /// Choose the byte-optimal [`SecurityTier::Everyday80`] (`delta_0 <= 1.0045`, `beta = 335`,
-    /// `97.8`-bit classical / `86.1`-bit quantum Core-SVP) schedule for an initial witness of `n0`
-    /// rings with squared `l_2` bound `in_bound_sq`.
-    pub fn build(n0: usize, in_bound_sq: u128) -> Option<Self> {
-        Self::build_for_tier(n0, in_bound_sq, SecurityTier::Everyday80)
-    }
-
-    /// Choose the byte-optimal `LEASH`-safe schedule targeting `tier`
+    /// Choose the byte-optimal `LEASH`-safe schedule for an initial witness of `n0` rings with
+    /// squared `l_2` bound `in_bound_sq`, every rank sized for `tier`
     /// (`Everyday80`: `delta_0 <= 1.0045`, `beta = 335`, `97.8`-bit classical / `86.1`-bit quantum
     /// Core-SVP; `Standard128`: `delta_0 <= 1.003409`, `beta = 499`, `145.7`-bit classical /
     /// `128.2`-bit quantum Core-SVP).
@@ -488,8 +483,9 @@ impl OuterLabPlan {
             out.extend_from_slice(&rp.in_bound_sq.to_le_bytes());
             out.extend_from_slice(&rp.out_bound_sq.to_le_bytes());
         }
-        // Append tier tag for non-default tiers (injective domain separation while keeping
-        // Everyday80 transcript prefixes byte-identical).
+        // The tier: no byte for tier `0` (`Everyday80`), the tier's number after the rounds for any
+        // other. The round count ahead of the rounds makes the two readings distinct, and
+        // `outer_lab_nostd::encode_plan_transcript_bytes` writes the same bytes.
         if self.tier != SecurityTier::Everyday80 {
             out.push(self.tier as u8);
         }
@@ -2141,7 +2137,7 @@ mod tests {
                 .map(|v| (v as i128 * v as i128) as u128)
                 .sum();
             let in_bound_sq = true_sq.max(1);
-            let plan = OuterLabPlan::build(n0, in_bound_sq).unwrap();
+            let plan = OuterLabPlan::build_for_tier(n0, in_bound_sq, SecurityTier::Everyday80).unwrap();
 
             // Verify delta_0 <= 1.0045 on EVERY inner and outer matrix of EVERY round!
             for (i, rp) in plan.rounds.iter().enumerate() {
@@ -2215,7 +2211,7 @@ mod tests {
     #[test]
     fn round0_jl_rejects_oversized_extra_trace_weights_and_overflow_projection() {
         let n0 = 16usize;
-        let plan = OuterLabPlan::build(n0, 1u128 << 30).unwrap();
+        let plan = OuterLabPlan::build_for_tier(n0, 1u128 << 30, SecurityTier::Everyday80).unwrap();
         let crs = OuterLabCrs::setup(&plan, [3u8; 32]);
         let witness = vec![Ring71Coeff::ZERO; n0];
         let committed = commit_round0(&crs, &plan, &mut Transcript::new(b"jl-neg"), witness);
@@ -2315,7 +2311,7 @@ mod tests {
             }
         }
 
-        // Exact `LEASH`-safe `Everyday80` schedules emitted by `OuterLab71Shape::with_options` + `OuterLabPlan::build`,
+        // Exact `LEASH`-safe `Everyday80` schedules emitted by `OuterLab71Shape::with_tier` + `OuterLabPlan::build_for_tier`,
         // checked against the full `Dsig.Crypto.OuterLabSound.planSoundnessCheck` invariants.
         let expected: &[(&str, usize, usize, usize, usize, u128, &[ExpectedRound])] = &[
             (
@@ -2397,9 +2393,9 @@ mod tests {
 
         const MAX_BETA_SQ: u128 = ((P / 2) as u128) * ((P / 2) as u128);
         for &(label, nv, leaf, mask, exp_n0, exp_in_sq, exp_rounds) in expected {
-            let s = OuterLab71Shape::with_options(nv, leaf, mask).unwrap();
+            let s = OuterLab71Shape::with_tier(nv, leaf, mask, SecurityTier::Everyday80).unwrap();
             let n0 = s.w1_len(s.widest_kind());
-            let plan = OuterLabPlan::build(n0, s.w1_bound_sq).unwrap();
+            let plan = OuterLabPlan::build_for_tier(n0, s.w1_bound_sq, SecurityTier::Everyday80).unwrap();
             // Exercise deployed metadata through nv=24. The cursor parser
             // requires at least one byte beyond the header.
             let mut header = olb1_header(&plan, &[0; 32], &[1; 32], &[2; 32], &Ring71Coeff::ZERO).unwrap();
@@ -2459,7 +2455,7 @@ mod tests {
             .flat_map(|e| e.centered())
             .map(|v| (v as i128 * v as i128) as u128)
             .sum();
-        let plan = OuterLabPlan::build(n0, true_sq.max(1)).unwrap();
+        let plan = OuterLabPlan::build_for_tier(n0, true_sq.max(1), SecurityTier::Everyday80).unwrap();
         let crs = OuterLabCrs::setup(&plan, [0x11u8; 32]);
         let mut xrng = XofRng::from_seed([0x22u8; 32]);
         let lane: Vec<Ring71Ntt> =
@@ -2775,7 +2771,7 @@ mod quad_tests {
                 .collect();
             let true_sq: u128 =
                 witness.iter().flat_map(|e| e.centered()).map(|v| (v as i128 * v as i128) as u128).sum();
-            let plan = OuterLabPlan::build(n0, true_sq.max(1)).unwrap();
+            let plan = OuterLabPlan::build_for_tier(n0, true_sq.max(1), SecurityTier::Everyday80).unwrap();
             let crs = OuterLabCrs::setup(&plan, [0x3Cu8; 32]);
             let mut xrng = XofRng::from_seed([0x3Du8; 32]);
             let lane: Vec<Ring71Ntt> =

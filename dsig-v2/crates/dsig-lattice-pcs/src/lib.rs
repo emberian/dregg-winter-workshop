@@ -4,11 +4,13 @@
 //! recursion with Johnson-Lindenstrauss norm projections and an exact-`l_2` final round.
 //!
 //! Binding rests on Module-SIS over `Z_{p61}[X] / Phi_71(X)`, with every tier and every folding
-//! round sized via [`ring71::sis_rank_ring71_for_tier`] to a [`ring71::SecurityTier`]:
-//! [`ring71::SecurityTier::Everyday80`] (the default) targets `delta_0 <= 1.0045` (`beta = 335`,
-//! `97.8`-bit classical BDGL16 / `86.1`-bit quantum CL21 Core-SVP), and
-//! [`ring71::SecurityTier::Standard128`] targets `delta_0 <= 1.003409` (`beta = 499`, `145.7`-bit
-//! classical / `128.2`-bit quantum Core-SVP).
+//! round sized via [`ring71::sis_rank_ring71_for_tier`] to the [`ring71::SecurityTier`] its caller
+//! names (there is no default): [`ring71::SecurityTier::Everyday80`] is `delta_0 <= 1.0045`
+//! (`beta = 335`, `97.8`-bit classical BDGL16 / `86.1`-bit quantum CL21 Core-SVP, a fold error of
+//! `2^-123.33` a round with its 64 nonces), and [`ring71::SecurityTier::Standard128`] is
+//! `delta_0 <= 1.003409` (`beta = 499`, `145.7`-bit classical / `128.2`-bit quantum Core-SVP,
+//! `2^-131.69` a round with its 32 nonces, a whole opening below `2^-128`). The table at
+//! [`ring71::SecurityTier`] has every figure beside its source.
 //!
 //! With `default-features = false` the crate is `no_std` without a heap: the [`ring71`] arithmetic,
 //! the [`golomb_rice`] codec, and the [`outer_lab_nostd`] and [`pikkufold`] verifiers with the

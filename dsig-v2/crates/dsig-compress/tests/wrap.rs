@@ -14,7 +14,7 @@ use dsig_keccak_gkr::{GkrProof, Variant, stacked_boundary_words};
 use dsig_lattice_pcs::fold_rel::BridgeMaskClaim;
 use dsig_lattice_pcs::outer_lab::{TCommitMsg, pack_l2_witness, unpack_l2_witness};
 use dsig_lattice_pcs::params::{BRIDGE_MASK_MAX, ColumnKind};
-use dsig_lattice_pcs::ring71::{DEG71, Ring71Coeff};
+use dsig_lattice_pcs::ring71::{DEG71, Ring71Coeff, SecurityTier};
 use dsig_lattice_pcs::jl::{TailError, ceil_sqrt};
 use dsig_lattice_pcs::verifier::OuterLab71VerifyError;
 
@@ -56,8 +56,8 @@ fn verify(params: &WrapParams, proof: &WrappedProof) -> Result<(), WrapError> {
 
 #[test]
 fn honest_wrap_verifies_round_trips_and_caches_crs() {
-    let params = WrapParams::new(INSTANCES).unwrap();
-    let params_again = WrapParams::new(INSTANCES).unwrap();
+    let params = WrapParams::with_tier(INSTANCES, SecurityTier::Everyday80).unwrap();
+    let params_again = WrapParams::with_tier(INSTANCES, SecurityTier::Everyday80).unwrap();
     assert!(Arc::ptr_eq(&params.outerlab, &params_again.outerlab), "CRS must be cached in OnceLock");
     assert_eq!(params.bit_vars, 15);
     let ins = inputs(1);
@@ -80,7 +80,7 @@ fn honest_wrap_verifies_round_trips_and_caches_crs() {
     assert!(WrappedProof::from_bytes(&params, sizes.gkr, &bytes[..bytes.len() - 1]).is_none());
 
     // Another split of the bridge is another proof system: the proof does not transfer.
-    let other = WrapParams::with_bridge_l2(INSTANCES, 0).unwrap();
+    let other = WrapParams::for_variant_with_tier(Variant::Keccak24, INSTANCES, 0, SecurityTier::Everyday80).unwrap();
     assert!(verify(&other, &proof).is_err());
     let proof2 = prove(&other, &ins);
     verify(&other, &proof2).unwrap();
@@ -89,7 +89,7 @@ fn honest_wrap_verifies_round_trips_and_caches_crs() {
 
 #[test]
 fn extra_claims_are_discharged_by_the_same_opening() {
-    let params = WrapParams::new(INSTANCES).unwrap();
+    let params = WrapParams::with_tier(INSTANCES, SecurityTier::Everyday80).unwrap();
     let ins = inputs(2);
     let run = |lie: bool| {
         let mut t = BinTranscript::new(b"wrap-test");
@@ -120,7 +120,7 @@ fn extra_claims_are_discharged_by_the_same_opening() {
 
 #[test]
 fn regression_an_extra_claim_that_is_not_opened_would_let_a_lie_through() {
-    let params = WrapParams::new(INSTANCES).unwrap();
+    let params = WrapParams::with_tier(INSTANCES, SecurityTier::Everyday80).unwrap();
     let ins = inputs(8);
     let run = |hand_over: bool| {
         let mut t = BinTranscript::new(b"wrap-test");
@@ -149,7 +149,7 @@ fn regression_an_extra_claim_that_is_not_opened_would_let_a_lie_through() {
 
 #[test]
 fn regression_forged_inner_proofs_are_rejected() {
-    let params = WrapParams::new(INSTANCES).unwrap();
+    let params = WrapParams::with_tier(INSTANCES, SecurityTier::Everyday80).unwrap();
     let ins = inputs(3);
     let proof = prove(&params, &ins);
     let bytes = proof.to_bytes(&params);
@@ -182,7 +182,7 @@ fn regression_a_committed_table_that_is_not_the_permutation_table_is_rejected() 
     use dsig_compress::{prove_claim_batch, prove_bridge_with_masks, sample_bridge_masks};
     use dsig_lattice_pcs::commit::commit_bits_packed_with_mask;
 
-    let params = WrapParams::new(INSTANCES).unwrap();
+    let params = WrapParams::with_tier(INSTANCES, SecurityTier::Everyday80).unwrap();
     let ins = inputs(7);
     let outs: Vec<State> = ins
         .iter()
@@ -233,7 +233,7 @@ fn regression_a_committed_table_that_is_not_the_permutation_table_is_rejected() 
 
 #[test]
 fn regression_tampered_outer_witness_and_blinded_bridge_are_rejected() {
-    let params = WrapParams::new(INSTANCES).unwrap();
+    let params = WrapParams::with_tier(INSTANCES, SecurityTier::Everyday80).unwrap();
     let proof = prove(&params, &inputs(5));
     let (plan, _) = params.outerlab.lab_for(ColumnKind::Bit);
     let last = plan.rounds.last().unwrap();
@@ -290,7 +290,7 @@ fn regression_tampered_outer_witness_and_blinded_bridge_are_rejected() {
 
 #[test]
 fn regression_norm_bound_violation_is_rejected() {
-    let params = WrapParams::new(INSTANCES).unwrap();
+    let params = WrapParams::with_tier(INSTANCES, SecurityTier::Everyday80).unwrap();
     let proof = prove(&params, &inputs(6));
     let (plan, _) = params.outerlab.lab_for(ColumnKind::Bit);
     let last = plan.rounds.last().unwrap();
@@ -316,8 +316,8 @@ fn verify_v(params: &WrapParams, proof: &WrappedProof) -> Result<(), WrapError> 
 
 #[test]
 fn checkpointed_wrap_verifies_with_half_the_gkr() {
-    let full = WrapParams::new(INSTANCES).unwrap();
-    let half = WrapParams::checkpointed(INSTANCES).unwrap();
+    let full = WrapParams::with_tier(INSTANCES, SecurityTier::Everyday80).unwrap();
+    let half = WrapParams::checkpointed_with_tier(INSTANCES, SecurityTier::Everyday80).unwrap();
     assert_eq!((half.io_vars, half.bit_vars), (full.bit_vars, full.bit_vars + 1));
     let ins = inputs(9);
     let proof = prove_v(&half, &ins);
@@ -337,9 +337,9 @@ fn checkpointed_wrap_verifies_with_half_the_gkr() {
         verify_wrapped(&half, Variant::Keccak24, &proof, &mut BinTranscript::new(b"wrap-test"), no_extra),
         Err(WrapError::Shape)
     );
-    assert!(WrapParams::for_variant(Variant::TurboShake12, INSTANCES, 1).is_some());
+    assert!(WrapParams::for_variant_with_tier(Variant::TurboShake12, INSTANCES, 1, SecurityTier::Everyday80).is_some());
 
-    let mut forged = WrapParams::checkpointed(INSTANCES).unwrap();
+    let mut forged = WrapParams::checkpointed_with_tier(INSTANCES, SecurityTier::Everyday80).unwrap();
     forged.bit_vars = forged.io_vars;
     assert_eq!(forged.check(), Err(WrapError::Shape));
     assert_eq!(verify_v(&forged, &proof), Err(WrapError::Shape));
@@ -348,7 +348,7 @@ fn checkpointed_wrap_verifies_with_half_the_gkr() {
         prove_wrapped(&forged, forged.variant, &ins, &mut t, |_, _, _| Ok::<_, WrapError>((Vec::new(), ()))),
         Err(WrapError::Shape)
     ));
-    let mut forged = WrapParams::new(INSTANCES).unwrap();
+    let mut forged = WrapParams::with_tier(INSTANCES, SecurityTier::Everyday80).unwrap();
     forged.variant = Variant::Keccak24Checkpointed;
     assert_eq!(forged.check(), Err(WrapError::Shape));
 }
@@ -359,7 +359,7 @@ fn regression_a_wrong_midpoint_is_rejected() {
     use dsig_lattice_pcs::commit::commit_bits_packed_with_mask;
     use dsig_lattice_pcs::verifier::verify_open_linear_with_mask;
 
-    let params = WrapParams::checkpointed(INSTANCES).unwrap();
+    let params = WrapParams::checkpointed_with_tier(INSTANCES, SecurityTier::Everyday80).unwrap();
     let ins = inputs(10);
     let outs: Vec<State> = ins
         .iter()
@@ -469,9 +469,9 @@ fn regression_a_wrong_midpoint_is_rejected() {
 
 #[test]
 fn turboshake12_wrap_verifies_round_trips_and_rejects_cross_variant_and_tamper() {
-    let ts_params = WrapParams::turboshake12(INSTANCES).unwrap();
-    let k24_params = WrapParams::new(INSTANCES).unwrap();
-    let ck_params = WrapParams::checkpointed(INSTANCES).unwrap();
+    let ts_params = WrapParams::turboshake12_with_tier(INSTANCES, SecurityTier::Everyday80).unwrap();
+    let k24_params = WrapParams::with_tier(INSTANCES, SecurityTier::Everyday80).unwrap();
+    let ck_params = WrapParams::checkpointed_with_tier(INSTANCES, SecurityTier::Everyday80).unwrap();
     assert_eq!(ts_params.io_vars, k24_params.io_vars);
     assert_eq!(ts_params.bit_vars, k24_params.io_vars);
     assert_eq!(ts_params.variant, Variant::TurboShake12);
@@ -634,10 +634,10 @@ fn spine_outerlab_multi_coprocessor_simd_lookup_channel_compresses_opening() {
     fill_lookup(&mut table, &arena, &queries);
 
     // Build SlabOuterLabParams (`DEFAULT_SLAB_BRIDGE_L2 = 0`).
-    let params = SlabOuterLabParams::for_layout(&layout).unwrap();
+    let params = SlabOuterLabParams::for_layout_with_tier(&layout, SecurityTier::Everyday80).unwrap();
     assert_eq!(params.bit_vars, layout.bit_vars());
     assert_eq!(params.bridge_l2(), 0);
-    assert!(Arc::ptr_eq(&params.outerlab, &SlabOuterLabParams::for_layout(&layout).unwrap().outerlab));
+    assert!(Arc::ptr_eq(&params.outerlab, &SlabOuterLabParams::for_layout_with_tier(&layout, SecurityTier::Everyday80).unwrap().outerlab));
 
     // Prove via SlabOuterLabProver + verify via SlabOuterLabVerifier.
     let mut rng = XofRng::from_seed([0x5A; 32]);
@@ -971,7 +971,7 @@ fn bare_claim_batch_and_tier0_bind_external_claim_points() {
     );
 
     // 2. Standalone `prove_slab_outerlab` AND wrapper `SlabOuterLabProver::push_claims`.
-    let outerlab = SlabOuterLabParams::for_layout(&layout).unwrap();
+    let outerlab = SlabOuterLabParams::for_layout_with_tier(&layout, SecurityTier::Everyday80).unwrap();
     let mut tp = BinTranscript::new(b"f1-outerlab-bare");
     let cstate = commit_slab_outerlab(&outerlab, &bits, &mut rng, &mut tp).unwrap();
     let root = cstate.root().clone();
@@ -1017,7 +1017,7 @@ fn bare_claim_batch_and_tier0_bind_external_claim_points() {
     );
 
     // 3. Tier-0 client aggregation (`submit_tier0_folded_opening` / `verify_aggregated_labinius71_subset`).
-    let agg_params = AggregatedLaBinius71Params::new(n, 2).unwrap();
+    let agg_params = AggregatedLaBinius71Params::with_tier(n, 2, SecurityTier::Everyday80).unwrap();
     let mut tc0 = BinTranscript::new(b"f1-tier0-c0");
     let mut tc1 = BinTranscript::new(b"f1-tier0-c1");
     let c0 = commit_tier0_for_aggregation(&agg_params, &bits, &mut tc0).unwrap();

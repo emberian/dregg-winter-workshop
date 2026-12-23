@@ -4,8 +4,9 @@
 //! 48-byte `c̃` each record carries), and setup / witness / prove / verify milliseconds, beside
 //! FIPS 204 verification of the same signatures one by one.
 //!
-//! `cargo run --profile measure -p dsig-realcrypto --example bench_mldsa65_dovetail [--keys N] [B ...]`
+//! `cargo run --profile measure -p dsig-realcrypto --example bench_mldsa65_dovetail --tier everyday80|standard128 [--keys N] [B ...]`
 //!
+//! `--tier` is the opening's `Ring71` level ([`SecurityTier`]); the bench has no default one.
 //! `--keys N`: the records are signed by `N` keys in turn (a wallet's devices); without it every
 //! record has its own key. `statement` is the verifier's work before the proof: each distinct
 //! key's `tr`, `ExpandA` and `NTT(t1)`, and each record's `μ` and `SampleInBall`. The last columns
@@ -18,7 +19,9 @@ use std::time::Instant;
 use dsig_binfield::BinTranscript;
 use dsig_field::keccak::shake256;
 use dsig_realcrypto::mldsa65::{self, CTILDE_BYTES, Signature};
-use dsig_realcrypto::mldsa65_dovetail::{KeyData, PublicRecord, Statement, params, prove_table, verify_timed, witness_table};
+use dsig_realcrypto::mldsa65_dovetail::{
+    KeyData, PublicRecord, SecurityTier, Statement, params, prove_table, verify_timed, witness_table,
+};
 use ml_dsa::{ExpandedSigningKey, MlDsa65, Seed};
 
 const CTX: &[u8] = b"dsig/mldsa65-dovetail/bench";
@@ -29,18 +32,30 @@ fn ms(t: Instant) -> f64 {
 
 fn main() {
     let mut keys_arg = None;
+    let mut tier = None;
     let mut sizes = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         if a == "--keys" {
             keys_arg = args.next().and_then(|n| n.parse::<usize>().ok());
+        } else if a == "--tier" {
+            tier = match args.next().as_deref() {
+                Some("everyday80") => Some(SecurityTier::Everyday80),
+                Some("standard128") => Some(SecurityTier::Standard128),
+                _ => None,
+            };
         } else if let Ok(b) = a.parse::<usize>() {
             sizes.push(b);
         }
     }
+    let Some(tier) = tier else {
+        eprintln!("usage: bench_mldsa65_dovetail --tier everyday80|standard128 [--keys N] [B ...]");
+        std::process::exit(2);
+    };
     if sizes.is_empty() {
         sizes = vec![1, 8, 32, 128];
     }
+    println!("OuterLab71 opening at {tier:?}");
     println!(
         "{:>5} {:>5} {:>8} {:>8} {:>7} {:>6} {:>8} {:>9} {:>9} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} | {:>7} {:>7} {:>7} {:>7} {:>7} | {:>16}",
         "B", "keys", "gkr B", "red B", "quot B", "C' B", "open B", "total B", "B/sig", "setup", "witness", "prove",
@@ -84,7 +99,7 @@ fn main() {
         assert_eq!(st.distinct_keys(), nkeys);
 
         let t = Instant::now();
-        let prm = params(b, [0x5a; 32]).unwrap();
+        let prm = params(b, tier, [0x5a; 32]).unwrap();
         let setup_ms = ms(t);
         let t = Instant::now();
         let bits = witness_table(&st, &decoded).unwrap();

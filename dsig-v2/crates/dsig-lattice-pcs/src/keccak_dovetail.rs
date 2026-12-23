@@ -917,7 +917,7 @@ mod tests {
         let b = records.trailing_zeros() as usize;
         let h = rec.record_vars + b;
         let layout = DovetailLayout { chunks: [7, (h - 7) / 2, h - 7 - (h - 7) / 2], word_max: 80, num_words: 64 };
-        let params = OuterLab71Params::setup_norm1(layout.num_vars(), [0x31; 32]).unwrap();
+        let params = OuterLab71Params::setup_norm1_for_tier(layout.num_vars(), SecurityTier::Everyday80, [0x31; 32]).unwrap();
         let mut rng = SplitMix64::new(seed);
         let mut bits = vec![0u64; params.shape.num_rings()];
         let mut publics = Vec::with_capacity(records * 3);

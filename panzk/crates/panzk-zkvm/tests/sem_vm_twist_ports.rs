@@ -158,12 +158,12 @@ fn the_twist_book_proves_and_verifies_in_every_mode() {
 fn the_twist_book_proves_under_the_outerlab_opening() {
     let prog = book("twist_vm");
     let exec = run(&prog, SEED, 13);
-    let proof = prog.prove(&exec, &SemProveOptions::with_fixed_seed_for_testing(SemOuterLabPolicy, [3; 32])).unwrap();
+    let proof = prog.prove(&exec, &SemProveOptions::with_fixed_seed_for_testing(SemOuterLabPolicy::new(BinTarget::Everyday80), [3; 32])).unwrap();
     assert_eq!(proof.inner.twists.len(), 2);
-    prog.verify(&exec.statement, &proof, &SemOuterLabPolicy).unwrap();
+    prog.verify(&exec.statement, &proof, &SemOuterLabPolicy::new(BinTarget::Everyday80)).unwrap();
     let mut bad = proof.clone();
     bad.inner.twists.clear();
-    assert!(prog.verify(&exec.statement, &bad, &SemOuterLabPolicy).is_err());
+    assert!(prog.verify(&exec.statement, &bad, &SemOuterLabPolicy::new(BinTarget::Everyday80)).is_err());
 }
 
 /// A transparent proof from a table whose port cells were edited after the execution is refused

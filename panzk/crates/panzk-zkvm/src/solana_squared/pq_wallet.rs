@@ -22,7 +22,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use dsig_binfield::BinTranscript;
 use dsig_realcrypto::mldsa65::{self, CTILDE_BYTES, Signature};
 use dsig_realcrypto::mldsa65_dovetail::{
-    KeyData, MlDsaBatchProof, OuterLab71Commitment, OuterLab71Params, PublicRecord, Statement, params, prove, verify,
+    KeyData, MlDsaBatchProof, OuterLab71Commitment, OuterLab71Params, PublicRecord, SecurityTier, Statement, params, prove,
+    verify,
 };
 
 use super::Digest;
@@ -153,7 +154,13 @@ pub struct Aggregate {
     pub proof: MlDsaBatchProof,
 }
 
-/// The opening's parameters for `records` signatures, made once for each size.
+/// The `Ring71` tier of an [`Aggregate`]'s opening. A stripped leg is accepted on the aggregate in
+/// place of its ML-DSA-65 signatures (NIST category 3), so the aggregate is opened at the stronger
+/// of the two tiers: `delta_0 <= 1.003409`, `145.7`-bit classical / `128.2`-bit quantum Core-SVP,
+/// `2^-131.69` a fold round.
+pub const AGGREGATE_TIER: SecurityTier = SecurityTier::Standard128;
+
+/// The opening's parameters for `records` signatures at [`AGGREGATE_TIER`], made once for each size.
 fn params_for(records: usize) -> Result<Arc<OuterLab71Params>, String> {
     static PARAMS: OnceLock<Mutex<BTreeMap<usize, Arc<OuterLab71Params>>>> = OnceLock::new();
     let mut made = PARAMS.get_or_init(Default::default).lock().expect("no holder panics");
@@ -161,7 +168,7 @@ fn params_for(records: usize) -> Result<Arc<OuterLab71Params>, String> {
         return Ok(p.clone());
     }
     let seed = *digest50(b"solana-squared.pq-aggregate.params/v1", &[]).first_chunk::<32>().expect("32 bytes");
-    let p = Arc::new(params(records, seed).ok_or("a batch of signatures too large for the opening")?);
+    let p = Arc::new(params(records, AGGREGATE_TIER, seed).ok_or("a batch of signatures too large for the opening")?);
     made.insert(records, p.clone());
     Ok(p)
 }

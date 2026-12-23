@@ -10,6 +10,7 @@ use dsig_field::transcript::Transcript;
 use dsig_lattice_pcs::commit::{commit_bits_packed, commit_fp, commit_sparse_ones};
 use dsig_lattice_pcs::params::{OuterLab71Params, ColumnKind};
 use dsig_lattice_pcs::prover::prove_open;
+use dsig_lattice_pcs::ring71::SecurityTier;
 use dsig_lattice_pcs::verifier::verify_open;
 
 fn main() {
@@ -33,7 +34,6 @@ fn main() {
     for &log_n in scales {
         let t_setup = Instant::now();
         let params = if row_control {
-            use dsig_lattice_pcs::ring71::SecurityTier;
             println!("Standard128 dense bit capacity control");
             if std::env::args().any(|s| s == "--norm1") {
                 OuterLab71Params::setup_norm1_for_tier(log_n, SecurityTier::Standard128, [0x42; 32])
@@ -41,7 +41,7 @@ fn main() {
                 OuterLab71Params::setup_for_tier(log_n, SecurityTier::Standard128, [0x42; 32])
             }
         } else {
-            OuterLab71Params::setup(log_n, [0x42; 32])
+            OuterLab71Params::setup_for_tier(log_n, SecurityTier::Everyday80, [0x42; 32])
         }.unwrap();
         let setup_ms = t_setup.elapsed().as_secs_f64() * 1000.0;
         let n = params.shape.num_scalars();

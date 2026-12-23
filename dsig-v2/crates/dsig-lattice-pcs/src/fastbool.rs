@@ -1441,8 +1441,9 @@ mod tests {
         use crate::prover::prove_open;
         use crate::verifier::verify_open;
         use dsig_whir::evm::KeccakChannel;
+        use crate::ring71::SecurityTier;
         let nv = 12;
-        let p = OuterLab71Params::setup_norm1(nv, [7; 32]).unwrap();
+        let p = OuterLab71Params::setup_norm1_for_tier(nv, SecurityTier::Everyday80, [7; 32]).unwrap();
         let mut rng = SplitMix64::new(77);
         let words: Vec<u64> = (0..p.shape.num_rings()).map(|_| rng.next_u64()).collect();
         let st = commit_bits_packed(&p, &words, [8; 32]);

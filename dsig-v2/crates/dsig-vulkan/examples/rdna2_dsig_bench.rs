@@ -18,7 +18,7 @@ use dsig_field::keccak::State;
 use dsig_field::rng::SplitMix64;
 use dsig_keccak_gkr::Variant;
 use dsig_lattice_pcs::params::{OuterLab71Params, GENERAL_LIMBS};
-use dsig_lattice_pcs::ring71::{CRT71_LEN, DEG71, Ring71Acc, Ring71Coeff};
+use dsig_lattice_pcs::ring71::{CRT71_LEN, DEG71, Ring71Acc, Ring71Coeff, SecurityTier};
 use dsig_vulkan::{Device, cpu};
 
 fn median(mut v: Vec<f64>) -> f64 {
@@ -156,7 +156,7 @@ fn main() {
 
     // (c) Ring71 OuterLab71 tier-1 commitment of a general Fp column using VRAM-cached `GpuCrs`.
     for nv in pick(&[16, 18, 20], &[12]) {
-        let params = OuterLab71Params::setup(nv, [7; 32]).unwrap();
+        let params = OuterLab71Params::setup_for_tier(nv, SecurityTier::Everyday80, [7; 32]).unwrap();
         let s = params.shape;
         let cols = GENERAL_LIMBS * s.n_col;
         let mut mat = Vec::with_capacity(s.kappa_1 * cols * CRT71_LEN);

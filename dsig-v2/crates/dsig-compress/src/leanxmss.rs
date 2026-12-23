@@ -10,6 +10,7 @@ use dsig_agg::wiring::{self, WiringError, WiringProof};
 use dsig_binfield::{BIN_EXT_BYTES, BinExt};
 use dsig_field::keccak::State;
 use dsig_keccak_gkr::GkrProof;
+use dsig_lattice_pcs::ring71::SecurityTier;
 
 use crate::wrap::{WrapError, WrapParams, WrappedProof, prove_wrapped, verify_wrapped};
 
@@ -68,16 +69,16 @@ impl From<WrapError> for WrappedAggregateError {
     }
 }
 
-/// Wrap parameters for `stmt` (its padded permutation count fixes the table), with the 24-layer
-/// GKR.
-pub fn params_for(stmt: &AggregateStatement) -> Option<WrapParams> {
-    WrapParams::new(stmt.padded_permutations())
+/// Wrap parameters for `stmt` (its padded permutation count fixes the table) at `tier`, with the
+/// 24-layer GKR.
+pub fn params_for(stmt: &AggregateStatement, tier: SecurityTier) -> Option<WrapParams> {
+    WrapParams::with_tier(stmt.padded_permutations(), tier)
 }
 
-/// Wrap parameters for `stmt` with the 12-layer checkpointed GKR: half the GKR transcript, for a
-/// committed table twice as large.
-pub fn checkpointed_params_for(stmt: &AggregateStatement) -> Option<WrapParams> {
-    WrapParams::checkpointed(stmt.padded_permutations())
+/// Wrap parameters for `stmt` at `tier` with the 12-layer checkpointed GKR: half the GKR
+/// transcript, for a committed table twice as large.
+pub fn checkpointed_params_for(stmt: &AggregateStatement, tier: SecurityTier) -> Option<WrapParams> {
+    WrapParams::checkpointed_with_tier(stmt.padded_permutations(), tier)
 }
 
 fn wiring_elements(w: &WiringProof) -> impl Iterator<Item = &BinExt> {

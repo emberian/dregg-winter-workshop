@@ -6,10 +6,17 @@
 //!    (`c' = c + 2 * m`, with fresh OS-random `m` bound inside `root`) leaving one linear form
 //!    on the committed bits plus a mask evaluation claim;
 //! 3. [`dsig_lattice_pcs::prover::prove_open_linear_with_mask`]: both claims and booleanity are
-//!    opened on the `Ring71` root commitment under `SecurityTier::Everyday80` by default
-//!    (`delta_0 <= 1.0045`, `beta = 335`, `97.8`-bit classical / `86.1`-bit quantum Core-SVP;
-//!    `SecurityTier::Standard128` uses `delta_0 <= 1.003409`, `beta = 499`, `145.7`-bit classical /
-//!    `128.2`-bit quantum Core-SVP).
+//!    opened on the `Ring71` root commitment.
+//!
+//! The level of step 3 is a [`SecurityTier`], and no constructor here picks one. A caller names
+//! it, or names the [`BinTarget`] of the proof being wrapped and [`tier_for_target`] reads it off:
+//! every 128-bit target is wrapped at `SecurityTier::Standard128` (`delta_0 <= 1.003409`,
+//! `beta = 499`, `145.7`-bit classical / `128.2`-bit quantum Core-SVP, `2^-131.69` a fold round
+//! with its 32 nonces, a whole opening below `2^-128`), and only [`BinTarget::Everyday80`] at
+//! `SecurityTier::Everyday80` (`delta_0 <= 1.0045`, `beta = 335`, `97.8`-bit classical /
+//! `86.1`-bit quantum Core-SVP, `2^-123.33` a fold round with its 64 nonces). The tier fixes the
+//! ranks and so the shape of the proof, and the parameter descriptor every transcript absorbs
+//! carries it: a receiver at one tier refuses a proof made at the other.
 //!
 //! CRS expansion is cached in a process-wide [`OnceLock`] so repeated parameter lookups and
 //! verifications incur zero CRS setup overhead.
@@ -43,14 +50,16 @@ use crate::bridge::{
 pub const CRS_SEED: [u8; 32] = *b"dsig-compress/ring71-crs/v2\0\0\0\0\0";
 
 /// Default number of high index bits the bridge sends blinded counts for (`320 * 2^l2` counts).
-/// At `l2 = 2` (`1280` blinded counts = `5.35 KiB`), `2^8` permutations lands `< 64 KiB` outer proof
-/// while halving `bridge::weight_at` (`2^(n - 2)`) so total verification stays `<= 15 ms`.
+/// `l2 = 2` is `1280` blinded counts (`5.35 KiB`) and a quarter of the work in `bridge::weight_at`
+/// (`2^(n - 2)`). At `2^8` permutations the outer proof is then `79.5 KiB` at `Standard128` and
+/// `65.3 KiB` at `Everyday80`, verified in `23.9` and `14.7 ms` (12 threads, Apple M2 Max,
+/// 2026-12-23; `notes/compress.md`).
 pub const DEFAULT_BRIDGE_L2: usize = 2;
 
 /// Default bridge high-bit split for [`SlabOuterLabParams::new`]: `l2 = 0` (`320` blinded counts =
 /// `1.40 KiB`), minimizing bridge overhead so `root + batch + bridge` stays `~4.2 KiB` alongside
-/// the `Ring71` `OuterLab71Proof` opening (47,268 B at 2^18 and 58,023 B at 2^20 bits, Everyday80,
-/// measured 2026-12-17).
+/// the `Ring71` `OuterLab71Proof` opening (47,268 B at 2^18 and 58,023 B at 2^20 bits at
+/// `Everyday80`, measured 2026-12-17; 57,806 B at 2^18 bits at `Standard128`, measured 2026-12-23).
 pub const DEFAULT_SLAB_BRIDGE_L2: usize = 0;
 
 /// Canonical 4-byte magic prefix for [`SlabOuterLabProof::to_bytes`].
@@ -74,6 +83,22 @@ fn cached_outerlab(bit_vars: usize, mask_counts: usize, tier: SecurityTier) -> O
     Some(guard.entry((bit_vars, mask_counts, tier)).or_insert_with(|| built.clone()).clone())
 }
 
+/// The `Ring71` tier a proof at `target` is wrapped at: [`SecurityTier::Standard128`] for every
+/// 128-bit target, [`SecurityTier::Everyday80`] for [`BinTarget::Everyday80`] alone. `None` for a
+/// target that is not deployable.
+pub fn tier_for_target(target: BinTarget) -> Option<SecurityTier> {
+    if !target.is_deployable() {
+        return None;
+    }
+    match target {
+        BinTarget::Classical128 | BinTarget::Qrom128 | BinTarget::Qrom148 | BinTarget::Common128 => {
+            Some(SecurityTier::Standard128)
+        }
+        BinTarget::Everyday80 => Some(SecurityTier::Everyday80),
+        _ => None,
+    }
+}
+
 /// Public parameters of a wrap over `instances` permutations.
 #[derive(Clone)]
 pub struct WrapParams {
@@ -90,35 +115,20 @@ pub struct WrapParams {
 }
 
 impl WrapParams {
-    /// Parameters with the default bridge split, for the 24-layer GKR.
-    pub fn new(instances: usize) -> Option<Self> {
-        Self::with_bridge_l2(instances, DEFAULT_BRIDGE_L2)
-    }
-
-    /// Parameters with the default bridge split, for the 12-layer checkpointed GKR.
-    pub fn checkpointed(instances: usize) -> Option<Self> {
-        Self::for_variant(Variant::Keccak24Checkpointed, instances, DEFAULT_BRIDGE_L2)
-    }
-
-    /// Parameters with the default bridge split, for the 12-round `TurboSHAKE` GKR (`RC[12..24]`).
-    pub fn turboshake12(instances: usize) -> Option<Self> {
-        Self::for_variant(Variant::TurboShake12, instances, DEFAULT_BRIDGE_L2)
-    }
-
-    /// Parameters for the 24-layer GKR with the bridge sending blinded counts for `2^l2` slices.
-    pub fn with_bridge_l2(instances: usize, l2: usize) -> Option<Self> {
-        Self::for_variant(Variant::Keccak24, instances, l2)
-    }
-
-    /// Parameters for `variant` with the bridge sending blinded counts for `2^l2` slices
-    /// (`Everyday80` default tier).
-    pub fn for_variant(variant: Variant, instances: usize, l2: usize) -> Option<Self> {
-        Self::for_variant_with_tier(variant, instances, l2, SecurityTier::Everyday80)
-    }
-
-    /// Parameters with the default bridge split and an explicit [`SecurityTier`], for the 24-layer GKR.
+    /// Parameters at `tier` with the default bridge split, for the 24-layer GKR.
     pub fn with_tier(instances: usize, tier: SecurityTier) -> Option<Self> {
         Self::for_variant_with_tier(Variant::Keccak24, instances, DEFAULT_BRIDGE_L2, tier)
+    }
+
+    /// Parameters at `tier` with the default bridge split, for the 12-layer checkpointed GKR.
+    pub fn checkpointed_with_tier(instances: usize, tier: SecurityTier) -> Option<Self> {
+        Self::for_variant_with_tier(Variant::Keccak24Checkpointed, instances, DEFAULT_BRIDGE_L2, tier)
+    }
+
+    /// Parameters at `tier` with the default bridge split, for the 12-round `TurboSHAKE` GKR
+    /// (`RC[12..24]`).
+    pub fn turboshake12_with_tier(instances: usize, tier: SecurityTier) -> Option<Self> {
+        Self::for_variant_with_tier(Variant::TurboShake12, instances, DEFAULT_BRIDGE_L2, tier)
     }
 
     /// Parameters for `variant` with the bridge sending blinded counts for `2^l2` slices at `tier`.
@@ -154,7 +164,8 @@ impl WrapParams {
         self.variant == Variant::Keccak24Checkpointed
     }
 
-    /// Check that all public fields match what [`Self::for_variant`] builds.
+    /// Check that all public fields match what [`Self::for_variant_with_tier`] builds at the
+    /// parameters' own tier.
     pub fn check(&self) -> Result<(), WrapError> {
         let io_vars = ROW_VARS + self.instances.trailing_zeros() as usize + 1;
         let bit_vars = io_vars + self.checkpointed_layout() as usize;
@@ -492,51 +503,24 @@ pub struct SlabOuterLabParams {
 }
 
 impl SlabOuterLabParams {
-    /// Build parameters for a `2^bit_vars`-bit table using [`DEFAULT_SLAB_BRIDGE_L2`] (`l2 = 0`)
-    /// at the default [`SecurityTier::Everyday80`] tier.
-    pub fn new(bit_vars: usize) -> Option<Self> {
-        Self::with_bridge_l2_for_tier(bit_vars, DEFAULT_SLAB_BRIDGE_L2, SecurityTier::Everyday80)
-    }
-
-    /// Build parameters for a `2^bit_vars`-bit table at an explicit [`SecurityTier`].
+    /// Parameters for a `2^bit_vars`-bit table at `tier`, with [`DEFAULT_SLAB_BRIDGE_L2`]
+    /// (`l2 = 0`).
     pub fn new_for_tier(bit_vars: usize, tier: SecurityTier) -> Option<Self> {
         Self::with_bridge_l2_for_tier(bit_vars, DEFAULT_SLAB_BRIDGE_L2, tier)
     }
 
-    /// Build parameters directly from a `dsig-slab` [`Layout`], for its committed table
-    /// (`Everyday80` default tier).
-    pub fn for_layout(layout: &Layout) -> Option<Self> {
-        Self::new(layout.committed_vars())
-    }
-
-    /// Build parameters directly from a `dsig-slab` [`Layout`] at an explicit [`SecurityTier`].
+    /// Parameters for the committed table of a `dsig-slab` [`Layout`], at `tier`.
     pub fn for_layout_with_tier(layout: &Layout, tier: SecurityTier) -> Option<Self> {
         Self::new_for_tier(layout.committed_vars(), tier)
     }
 
-    /// Build parameters directly from a `dsig-slab` [`Layout`] matching a deployable [`BinTarget`]:
-    /// every 128-bit target (`Classical128` / `Qrom128`) enforces [`SecurityTier::Standard128`]
-    /// (`128.2`-bit quantum Core-SVP), never silently downgrading to `Everyday80`; [`BinTarget::Everyday80`]
-    /// takes [`SecurityTier::Everyday80`].
+    /// Parameters for the committed table of a `dsig-slab` [`Layout`] whose proof has the target
+    /// `target`, at [`tier_for_target`]'s tier: `Standard128` for every 128-bit target.
     pub fn for_layout_for_target(layout: &Layout, target: BinTarget) -> Option<Self> {
-        if !target.is_deployable() {
-            return None;
-        }
-        let tier = match target {
-            BinTarget::Classical128 | BinTarget::Qrom128 | BinTarget::Qrom148 => SecurityTier::Standard128,
-            BinTarget::Everyday80 => SecurityTier::Everyday80,
-            _ => return None,
-        };
-        Self::for_layout_with_tier(layout, tier)
+        Self::for_layout_with_tier(layout, tier_for_target(target)?)
     }
 
-    /// Build parameters with explicit bridge slice count `2^l2` (`320 * 2^l2` blinded counts)
-    /// at the default [`SecurityTier::Everyday80`] tier.
-    pub fn with_bridge_l2(bit_vars: usize, l2: usize) -> Option<Self> {
-        Self::with_bridge_l2_for_tier(bit_vars, l2, SecurityTier::Everyday80)
-    }
-
-    /// Build parameters with explicit bridge slice count `2^l2` and [`SecurityTier`].
+    /// Parameters with the bridge slice count `2^l2` (`320 * 2^l2` blinded counts), at `tier`.
     pub fn with_bridge_l2_for_tier(bit_vars: usize, l2: usize, tier: SecurityTier) -> Option<Self> {
         if l2 > bit_vars || crate::bridge::check_split(bit_vars, bit_vars - l2).is_err() {
             return None;
@@ -555,7 +539,8 @@ impl SlabOuterLabParams {
         self.bit_vars - self.bridge_l1
     }
 
-    /// Check that all public fields are consistent with [`Self::with_bridge_l2`].
+    /// Check that all public fields are consistent with [`Self::with_bridge_l2_for_tier`] at the
+    /// parameters' own tier.
     pub fn check(&self) -> Result<(), WrapError> {
         let expected_masks =
             if self.bridge_l1 <= self.bit_vars && self.bit_vars - self.bridge_l1 <= crate::bridge::MAX_BRIDGE_L2 {

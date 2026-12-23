@@ -6,11 +6,15 @@
 //! # Security Target (Classical / Heuristic Fiat-Shamir ONLY — NOT 128-bit QROM)
 //! - **Not for [`crate::zk::LinkedTailTarget::Qrom128`]:** While the Round-0 commitments use
 //!   400-bit (`50 B`) salted Merkle trees and `[DKT26]` `JohnsonLinear` proximity, the closing
-//!   `dsig-lattice-pcs` opening uses interactive ~128-bit JL (`256` rows, `2^-128` interactive),
-//!   `C_{28,9}` folding (`2 / |C| = 2^-129.33`), `JL_COPIES = 3` (`p61^-3 ~ 2^-183`), and
-//!   classical 128-bit Module-SIS (`delta_0 <= 1.0045` with `Phi_71` operator-norm ceiling
-//!   `CHAL71_OP2_CEIL = 113`). Under Fiat-Shamir grinding those interactive bounds degrade to
-//!   ~64 bits classical FS and do **not** meet 128-bit QROM (`[CDHZ25]` at `t = 2^64`).
+//!   `dsig-lattice-pcs` opening is an interactive argument made non-interactive by Fiat-Shamir.
+//!   It runs at [`TAIL_TIER`] `= SecurityTier::Standard128`: Module-SIS ranks for
+//!   `delta_0 <= 1.003409` (`beta = 499`: `145.7`-bit classical, `128.2`-bit quantum Core-SVP),
+//!   `C_{30,11}` folding with 32 nonces (`2 * 32 / |C| = 2^-131.69` a round), two 256-row JL
+//!   projections a round (`2^-256`, from the cited `2^-128` each), `JL_COPIES = 3`
+//!   (`p61^-3 ~ 2^-183`), `Phi_71` operator-norm ceiling `CHAL71_STD128_OP2_CEIL = 124`. Those
+//!   are round-by-round figures of the interactive protocol; with a `2^64` query budget against
+//!   them they leave about 64 bits, and they do **not** meet 128-bit QROM (`[CDHZ25]` at
+//!   `t = 2^64`).
 //! - Accordingly, this tail is gated strictly behind [`crate::zk::LinkedTailTarget::ClassicalHeuristicFs`]
 //!   (wire magic `"ZKU2"`) and rejected by the default `Qrom128` verifier (which uses pure
 //!   400-bit QROM staggered WHIR `PairProof`, wire magic `"ZKU1"`).
@@ -28,6 +32,7 @@ use dsig_field::{Ext5, Fp, Transcript, WordChannel, par, poly};
 use dsig_lattice_pcs::commit::{OuterLab71Commitment, commit_fp_int16};
 use dsig_lattice_pcs::params::{OuterLab71Params, ColumnKind};
 use dsig_lattice_pcs::prover::{OuterLab71Proof, LinearForm, prove_open_linear};
+use dsig_lattice_pcs::ring71::SecurityTier;
 use dsig_lattice_pcs::verifier::verify_open_linear;
 use dsig_whir::round0::{
     bind_round0, check_grind, grind_and_absorb, monomial_weights, open_round0_queries,
@@ -36,8 +41,12 @@ use dsig_whir::round0::{
 };
 use dsig_whir::{Commitment as WhirCommitment, Opening, ProverState, WhirError, WhirParams};
 
-/// Transparent CRS seed for the `Ring71` tail commitment (`OuterLab71Params::setup`).
+/// Transparent CRS seed for the `Ring71` tail commitment (`OuterLab71Params::setup_for_tier`).
 const TAIL_CRS_SEED: [u8; 32] = *b"dsig-piop/ring71-whir-tail/v1\0\0\0";
+
+/// The tail's `Ring71` tier. Its Round-0 trees and proximity test are sized for 128 bits, so the
+/// opening that closes them is too.
+pub(crate) const TAIL_TIER: SecurityTier = SecurityTier::Standard128;
 
 /// Single PoW grinding round bits covering the 3-way shift query challenge (`A0`, `B0`, `R0`).
 pub(crate) const TAIL_GRIND_BITS: usize = 26;
@@ -65,7 +74,7 @@ fn outerlab_params_for(nv: usize) -> Option<&'static OuterLab71Params> {
     if let Some(&p) = guard.get(&nv) {
         return Some(p);
     }
-    let p = Box::leak(Box::new(OuterLab71Params::setup(nv, TAIL_CRS_SEED)?));
+    let p = Box::leak(Box::new(OuterLab71Params::setup_for_tier(nv, TAIL_TIER, TAIL_CRS_SEED)?));
     guard.insert(nv, p);
     Some(p)
 }

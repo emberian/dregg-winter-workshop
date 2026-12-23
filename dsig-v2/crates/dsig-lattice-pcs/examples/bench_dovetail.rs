@@ -14,6 +14,7 @@ use dsig_lattice_pcs::dovetail_lift::{
     verify, word_balance,
 };
 use dsig_lattice_pcs::params::OuterLab71Params;
+use dsig_lattice_pcs::ring71::SecurityTier;
 
 fn layout_for(log_n: usize) -> DovetailLayout {
     // Hash region `2^(log_n - 1)`: chunks low to high, the lowest at least one 64-bit word.
@@ -38,7 +39,7 @@ fn main() {
         let layout = layout_for(log_n);
         assert!(layout.is_valid::<Gf128>(), "{layout:?}");
         let t = Instant::now();
-        let params = OuterLab71Params::setup_norm1(log_n, [0x44; 32]).unwrap();
+        let params = OuterLab71Params::setup_norm1_for_tier(log_n, SecurityTier::Everyday80, [0x44; 32]).unwrap();
         let setup_ms = t.elapsed().as_secs_f64() * 1e3;
 
         let mut rng = SplitMix64::new(log_n as u64);

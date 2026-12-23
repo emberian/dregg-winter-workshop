@@ -15,7 +15,7 @@ use crate::fold_rel::BridgeMaskClaim;
 use crate::outer_lab::{TCommitMsg, pack_l2_witness, unpack_l2_witness};
 use crate::params::{OuterLab71Params, BRIDGE_MASK_MAX, ColumnKind};
 use crate::prover::{prove_open, prove_open_linear, prove_open_linear_with_mask};
-use crate::ring71::{CHAL71_MAX_TRIALS, DEG71, Ring71Coeff, fp_from_signed};
+use crate::ring71::{CHAL71_MAX_TRIALS, DEG71, Ring71Coeff, SecurityTier, fp_from_signed};
 use crate::jl::{TailError, ceil_sqrt};
 use crate::verifier::{
     OuterLab71VerifyError, verify_open, verify_open_linear, verify_open_linear_with_mask,
@@ -27,7 +27,7 @@ fn random_point(rng: &mut SplitMix64, n: usize) -> Vec<Ext5> {
 
 #[test]
 fn sparse_one_hot_matches_packed_bits_and_opens() {
-    let params = OuterLab71Params::setup(14, [7u8; 32]).unwrap();
+    let params = OuterLab71Params::setup_for_tier(14, SecurityTier::Everyday80, [7u8; 32]).unwrap();
     let ones = [3usize, 1024, 8191, 15_999];
     let mut packed = vec![0u64; params.shape.num_rings()];
     for &idx in &ones {
@@ -55,7 +55,7 @@ fn sparse_one_hot_matches_packed_bits_and_opens() {
 
 #[test]
 fn general_fp61_simd_commit_matches_ntt_bit_for_bit_and_opens() {
-    let params = OuterLab71Params::setup(13, [21u8; 32]).unwrap();
+    let params = OuterLab71Params::setup_for_tier(13, SecurityTier::Everyday80, [21u8; 32]).unwrap();
     let mut rng = SplitMix64::new(1234);
     let evals: Vec<Fp> = (0..params.shape.num_scalars()).map(|_| rng.fp()).collect();
     let st_simd = commit_fp_int16(&params, &evals, [33u8; 32]);
@@ -80,7 +80,7 @@ fn general_fp61_simd_commit_matches_ntt_bit_for_bit_and_opens() {
 
 #[test]
 fn regression_expected_kind_and_parameters_are_bound() {
-    let params = OuterLab71Params::setup(13, [55u8; 32]).unwrap();
+    let params = OuterLab71Params::setup_for_tier(13, SecurityTier::Everyday80, [55u8; 32]).unwrap();
     let mut rng = SplitMix64::new(2026);
     let packed: Vec<u64> = (0..params.shape.num_rings()).map(|_| rng.next_u64()).collect();
     let st = commit_bits_packed(&params, &packed, [66u8; 32]);
@@ -100,7 +100,7 @@ fn regression_expected_kind_and_parameters_are_bound() {
         verify_open(&params, &st.root, &point, v_claim, ColumnKind::Ternary, None, &relabelled, &mut Transcript::new(b"bind"))
             .is_err()
     );
-    let mut other = OuterLab71Params::setup(13, [55u8; 32]).unwrap();
+    let mut other = OuterLab71Params::setup_for_tier(13, SecurityTier::Everyday80, [55u8; 32]).unwrap();
     other.crs_seed[0] ^= 1;
     assert!(
         verify_open(&other, &st.root, &point, v_claim, ColumnKind::Bit, None, &proof, &mut Transcript::new(b"bind")).is_err()
@@ -109,7 +109,7 @@ fn regression_expected_kind_and_parameters_are_bound() {
 
 #[test]
 fn adversarial_mutations_all_rejected() {
-    let params = OuterLab71Params::setup(13, [55u8; 32]).unwrap();
+    let params = OuterLab71Params::setup_for_tier(13, SecurityTier::Everyday80, [55u8; 32]).unwrap();
     let mut rng = SplitMix64::new(2027);
     let packed: Vec<u64> = (0..params.shape.num_rings()).map(|_| rng.next_u64()).collect();
     let st = commit_bits_packed(&params, &packed, [66u8; 32]);
@@ -238,7 +238,7 @@ fn two_point_weights(p0: &[Ext5], p1: &[Ext5], c: Ext5) -> Vec<Ext5> {
 #[test]
 fn linear_form_opening_and_blinded_mask_claim_and_falsifiers() {
     let nv = 13;
-    let params = OuterLab71Params::setup_norm1(nv, [5u8; 32]).unwrap();
+    let params = OuterLab71Params::setup_norm1_for_tier(nv, SecurityTier::Everyday80, [5u8; 32]).unwrap();
     let mut rng = SplitMix64::new(808);
     let words: Vec<u64> = (0..params.shape.num_rings()).map(|_| rng.next_u64()).collect();
     let st = commit_bits_packed(&params, &words, [6u8; 32]);
@@ -257,7 +257,7 @@ fn linear_form_opening_and_blinded_mask_claim_and_falsifiers() {
 
     // Blinded bridge mask committed inside root + checked in round 0 merged traces!
     let mask_counts = 640usize;
-    let mparams = OuterLab71Params::setup_norm1_with_mask(nv, mask_counts, [9u8; 32]).unwrap();
+    let mparams = OuterLab71Params::setup_norm1_with_mask_for_tier(nv, mask_counts, SecurityTier::Everyday80, [9u8; 32]).unwrap();
     let masks: Vec<i64> = (0..mask_counts)
         .map(|_| (rng.next_u64() % (2 * BRIDGE_MASK_MAX as u64 + 1)) as i64 - BRIDGE_MASK_MAX)
         .collect();
@@ -287,7 +287,7 @@ fn linear_form_opening_and_blinded_mask_claim_and_falsifiers() {
 #[test]
 fn proof_size_report() {
     for nv in [13usize, 16] {
-        let params = OuterLab71Params::setup_norm1(nv, [3u8; 32]).unwrap();
+        let params = OuterLab71Params::setup_norm1_for_tier(nv, SecurityTier::Everyday80, [3u8; 32]).unwrap();
         let mut rng = SplitMix64::new(nv as u64);
         let packed: Vec<u64> = (0..params.shape.num_rings()).map(|_| rng.next_u64()).collect();
         let st = commit_bits_packed(&params, &packed, [4u8; 32]);
@@ -362,7 +362,7 @@ fn adversarial_completeness_torture() {
 
     for nv in [12usize, 13, 16, 18] {
         // 1. Norm-1 (`Bit` and `Ternary`)
-        let norm1_params = OuterLab71Params::setup_norm1(nv, [0x41u8; 32]).unwrap();
+        let norm1_params = OuterLab71Params::setup_norm1_for_tier(nv, SecurityTier::Everyday80, [0x41u8; 32]).unwrap();
         let num_rings = norm1_params.shape.num_rings();
         let n_col = norm1_params.shape.n_col;
 
@@ -506,7 +506,7 @@ fn adversarial_completeness_torture() {
 
         // 3. Blinded bridge mask (`with_mask`, `mask_counts = 1280`)
         let mask_counts = 1280usize;
-        let mask_params = OuterLab71Params::setup_norm1_with_mask(nv, mask_counts, [0x44u8; 32]).unwrap();
+        let mask_params = OuterLab71Params::setup_norm1_with_mask_for_tier(nv, mask_counts, SecurityTier::Everyday80, [0x44u8; 32]).unwrap();
         let m_rings = mask_params.shape.num_rings();
         let m_ncol = mask_params.shape.n_col;
         let masks_sqwave: Vec<i64> = (0..mask_counts)
@@ -579,7 +579,7 @@ fn adversarial_completeness_torture() {
         }
 
         // 4. GeneralFp (saturated balanced limbs & correlated square-wave concentrators)
-        let fp_params = OuterLab71Params::setup(nv, [0x46u8; 32]).unwrap();
+        let fp_params = OuterLab71Params::setup_for_tier(nv, SecurityTier::Everyday80, [0x46u8; 32]).unwrap();
         let n_scalars = fp_params.shape.num_scalars();
         let fp_row_scalars = fp_params.shape.n_col * LEAF_SCALARS_PER_RING;
 
@@ -658,7 +658,7 @@ fn adversarial_completeness_torture_standard128() {
     use dsig_field::par;
     use crate::jl::ProveError;
     use crate::outer_lab::ratio_probe;
-    use crate::ring71::{SecurityTier, root_hermite_delta0_ring71};
+    use crate::ring71::root_hermite_delta0_ring71;
     use crate::ternary_bonsai::{PackedTernaryTile, commit_ternary_packed};
 
     const SEEDS: usize = 128;

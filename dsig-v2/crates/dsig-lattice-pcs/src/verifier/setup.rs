@@ -138,11 +138,12 @@ mod tests {
     use crate::verifier::{verify_open, verify_open_deferred};
     use alloc::vec;
     use dsig_field::{rng::SplitMix64, transcript::Transcript};
+    use crate::ring71::SecurityTier;
 
     #[test]
     fn agrees_across_column_kinds() {
         let nv = 14;
-        let mut p = OuterLab71Params::setup(nv, [42; 32]).unwrap();
+        let mut p = OuterLab71Params::setup_for_tier(nv, SecurityTier::Everyday80, [42; 32]).unwrap();
         let mut rng = SplitMix64::new(127);
         let point: Vec<_> = (0..nv).map(|_| rng.ext5()).collect();
         let n = p.shape.num_rings();
