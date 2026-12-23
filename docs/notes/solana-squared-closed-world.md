@@ -70,8 +70,11 @@ hand over the definitions, and the handlers' by running the program's text on sy
   the runtime's specification (`Svm.SlotBank.commit_changed`) that is not joined to it.
 * **Whose signature a debit of a Solana wallet needs.** `Agreed.program` says that a run of Solana's programs was shown that wrote the account. That a wallet's lamports fall only in a transaction that the
   wallet signed is the runtime's to say, and nobody has proved it of `Svm`.
-* **Accounts that stay in a frozen vault**: those under a key that no book of L1 checks (post-quantum and guarded wallets, pools, child ledgers), and lamports sent to an address whose account was not made yet:
-  L1 pays a Solana account at its address, and nobody has a key for that one.
+* **Accounts that stay in a frozen vault.** The model pays a shielded account's notes, each by a spend of it and once (`WindOut.Moves.note`,
+  `NotesOut.a_frozen_vault_pays_every_note`, on `ShieldedFrozenExit`), and the accounts of an instance below that were made there (`Moves.below`); accounts that came
+  down from Solana go home (`Moves.home`). Neither program has the instructions for a note or for a plain account below yet, so those stay until it does. No statement
+  and no program lets out an account under a keyset of ML-DSA devices or under a guarded wallet: L1 checks neither signature. And lamports sent to an address whose
+  account was not made yet: L1 pays a Solana account at its address, and nobody has a key for that one.
 * **That a claim can always be shown.** A batch that takes an entry in leaves a claim that L1 has to establish within its limits. That it can, for every message that anybody can post, is tested and not proved.
 * **The node**, which has no definition in Lean: what it puts in a batch, when, and what it tells L1. Both defects of the settlement were there or in what it assumed. It also has no hand-over to a next
   committee: the keys of this one end after `max-seqs` batches, and with them the settlement.
