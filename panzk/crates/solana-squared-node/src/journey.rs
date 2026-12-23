@@ -138,8 +138,10 @@ impl Journey {
     fn shown(&self, k: &User) -> Result<Option<(Account, u64)>, String> {
         let (handoff, key) = (self.m.handoff()?, k.account());
         let v = match self.ask(&self.m.light_client_url, &format!("/light/account/{}", hex::encode(address_of(&key))), None) {
+            // The light client says so when nothing is at the address.
+            Ok(Value::Null) => return Ok(None),
             Ok(v) => v,
-            Err(e) if e.contains("no account there") || e.contains("no certified batch yet") => return Ok(None),
+            Err(e) if e.contains("no certified batch yet") => return Ok(None),
             Err(e) => return Err(e),
         };
         let bytes = unhex(&v["account_hex"])?;
