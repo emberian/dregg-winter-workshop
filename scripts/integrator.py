@@ -922,15 +922,17 @@ def batch_loop():
                 continue
             batch(pick)
             last = pick
+            if time.time() - S["wide"] > WIDE_S:
+                batch(pick, wide=True)
         except Exception:
             log("batch: " + traceback.format_exc()[-2500:])
             doing("batch", "failed; see runner.log")
             time.sleep(60)
 
 
-def batch(c):
+def batch(c, wide=False):
     src, t0 = GATE / "src", time.time()
-    bid = time.strftime("%m%d-%H%M")
+    bid = time.strftime("%m%d-%H%M") + ("f" if wide else "")
     d = LOOP / "logs" / f"{bid}-{c[:9]}"
     d.mkdir(parents=True, exist_ok=True)
     t = {}
@@ -962,15 +964,13 @@ def batch(c):
             del S["gates"][k]
     for g, why in bad:
         record(g, {"status": "bad-row", "note": why, "log": "", "secs": 0, "peak": 0}, c, bid, None, 0)
-    # A feature set rebuilds its crate and what it depends on, so those gates take part once in WIDE_S
-    # (and when one is asked for); between two of these they keep their result.
-    wide = bool(S["batches"]) and time.time() - S["wide"] > WIDE_S
+    # A feature set rebuilds its crate and what it depends on, so those gates have a batch of their own
+    # once in WIDE_S, after an ordinary one (one that is asked for goes with the ordinary ones).
     with LOCK:
         for g in good:
             if not g.get("request"):
                 S["gates"].setdefault(g["id"], never(g, c, bid))
-    if not wide:
-        good = [g for g in good if not g["features"] or g.get("request")]
+    good = [g for g in good if bool(g["features"] and not g.get("request")) == wide]
     swaps, ws = {}, Workspace.of(src, "Cargo.toml", c)
     for rnd in range(3):
         exe, err, libs, compiled = build(src, c, good, d)
@@ -994,7 +994,8 @@ def batch(c):
         miss = [k for k in ks if k not in exe]
         if miss:
             e = err.get(miss[0], {"log": "", "note": "not built"})
-            record(g, {"status": "build-red", "secs": 0, "peak": 0, **e}, c, bid, None, 0)
+            lag = arts != c and re.search(r"couldn't read .*No such file", e["note"])      # its emitter ran at an older commit
+            record(g, {"status": "no-artifact-yet" if lag else "build-red", "secs": 0, "peak": 0, **e}, c, bid, None, 0)
             continue
         g["exes"] = [exe[k] for k in ks]
         for x in g["exes"]:
@@ -1144,7 +1145,7 @@ def write_verdict():
         o.append(f"Written {time.strftime('%m-%d %H:%M:%S %Z')}. origin/main is {str(S['head'])[:9]}; hbox load {os.getloadavg()[0]:.0f}, {free_gb()} GB free on /.")
         if b:
             o.append(f"Last batch {b['id']}: commit {b['commit'][:9]}, artifacts of {str(b['arts'])[:9]}, {b['secs']}s ("
-                     + ", ".join(f"{k} {v}s" for k, v in b["stages"].items()) + f"), {b['ran']} light gates in {b.get('runs', b['ran'])} runs, {b['slow']} queued for the slow loop{', feature sets included' if b.get('wide') else ''}.")
+                     + ", ".join(f"{k} {v}s" for k, v in b["stages"].items()) + f"), {b['ran']} light gates in {b.get('runs', b['ran'])} runs, {b['slow']} queued for the slow loop{' (feature sets)' if b.get('wide') else ''}.")
             for p, at, n in b["swaps"]:
                 o.append(f"  substituted: {p} from {at[:9]}, because {n} did not compile")
         o.append("Now: " + "; ".join(f"{k} (since {v[0]}): {v[1]}" for k, v in sorted(NOW.items())))
