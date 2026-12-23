@@ -43,19 +43,21 @@ mod lane_kit;
 use dsig_field::rng::XofRng;
 use dsig_slab::word_ops::WordCircuitBundle;
 use lane_kit::{Form, Lanes, Statement, Template, lanes_cost, prove, reps, sizes, table};
-use panzk_zkvm::word_ivc::cycle::{StepProgram, class_step, ports_from_lean};
+use panzk_zkvm::word_ivc::cycle::{StepProgram, class_step};
 
 fn artifact(file: &str) -> Vec<u8> {
     let path = format!("{}/artifacts/{file}", env!("CARGO_MANIFEST_DIR"));
     std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e} (scripts/emit-all panzk/class-steps panzk/class-lanes)"))
 }
 
-/// Class `name`'s step and how many declared inputs follow its state (the call's words).
+/// Class `name`'s step and how many declared inputs follow its state: the call's words, and the outputs of the class's
+/// hash ports (the escrow has one), which are inputs that are not published.
 fn step(name: &str) -> (StepProgram, usize) {
     let (wprog, ports) = (artifact(&format!("{name}_step.wprog")), artifact(&format!("{name}_step.ports")));
     let inputs = WordCircuitBundle::from_lean_wprg_bytes(&wprog).unwrap().input_words;
-    let args = ports_from_lean(&ports).unwrap().0.public.iter().filter(|&&i| i < inputs).count();
-    (class_step(&wprog, &ports).unwrap(), args)
+    let step = class_step(&wprog, &ports).unwrap();
+    let args = inputs - step.program().state_words();
+    (step, args)
 }
 
 fn template(name: &str, form: &str) -> (Template, usize) {
