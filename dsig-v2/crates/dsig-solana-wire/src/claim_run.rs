@@ -23,7 +23,7 @@
 //!   instruction, instruction by instruction. The rules are those of `sbpf_zk_exec` and of the runtime's
 //!   (de)serialization, which the off-chain prover has.
 //!
-//! What is not known here is refused: another key's leg, a program that invokes another, a syscall the
+//! What is not known here is refused: another key's leg, a program that invokes another than the ledger's bridge ([`give`]), a syscall the
 //! execution book does not have. Then the batch does not settle; it is never settled on somebody's word.
 
 use dsig_field::keccak::{Sponge, digest50_framed};
@@ -1232,16 +1232,17 @@ impl<'a> Tx<'a> {
 
     /// Every write's digests, every leg and every exit, in order: the transaction's digest and its claim.
     fn finish(&mut self) -> Res<bool> {
-        if !self.take(price::BLOCK * (8 + 3 * self.h.images + 7 * self.h.calls + 24 * self.exits()?)) {
-            return Ok(false);
-        }
         let b = &self.m[..self.h.message as usize];
         let msg = Message::read(b)?;
+        let (exits, blocks) = exits(b, &msg)?;
+        if self.left < price::BLOCK * (8 + 3 * self.h.images + 7 * self.h.calls + blocks) {
+            return Ok(false);
+        }
         let salt = short(&digest50_framed(b"solana-squared.tx/v1", &[b]));
         let (images, calls) = (&self.h.image[..self.h.images as usize], &self.h.call[..self.h.calls as usize]);
         // What is owed is chained from the last exit back.
         let mut owed = ZERO;
-        for n in (0..self.exits()?).rev() {
+        for n in (0..exits).rev() {
             owed = owe(&exit_at(b, &msg, n)?, &owed);
         }
         let mut tx = compress(&ZERO, &compress(&salt, &owed));
@@ -1261,7 +1262,7 @@ impl<'a> Tx<'a> {
         for c in calls {
             x = chain_from(x, &[[7, 0, 0, 0], chain(&[tx, c.key, c.commitment, [c.lamports, 0, 0, 0]])]);
         }
-        for n in 0..self.exits()? {
+        for n in 0..exits {
             let e = exit_at(b, &msg, n)?;
             x = chain_from(x, &[[8, e.n, e.kind, 0], e.to, e.data]);
         }
@@ -1270,16 +1271,6 @@ impl<'a> Tx<'a> {
         self.h.count += 1;
         self.h.phase = IDLE;
         Ok(true)
-    }
-
-    fn exits(&self) -> Res<u64> {
-        let b = self.message();
-        let msg = Message::read(b)?;
-        let mut n = 0;
-        while exit_at(b, &msg, n).is_ok() {
-            n += 1;
-        }
-        Ok(n)
     }
 
     // --- Bytecode ---
@@ -1576,6 +1567,26 @@ impl Writer<'_> {
         self.b[self.at..self.at + part.len()].copy_from_slice(part);
         self.at += part.len();
     }
+}
+
+/// Blocks of [`call_digest`] of a call of `len` bytes: its label and the account that asks, each after its length, then the call after its own.
+fn call_blocks(len: usize) -> u64 {
+    ((8 + 22 + 8 + 32 + 8 + len) / 136 + 1) as u64
+}
+
+/// How many exits the message asks for, and the blocks that [`Tx::finish`] hashes for them: three of what is owed and three of the claim for each, and
+/// the bytes of a call twice. That is one piece of work, so it has to fit in one call for every message there is.
+fn exits(b: &[u8], msg: &Message<'_>) -> Res<(u64, u64)> {
+    let (mut at, mut n, mut blocks) = (msg.body, 0, 0);
+    for _ in 0..msg.instructions {
+        let (ix, next) = instruction(b, at)?;
+        if let Some((_, Some(_))) = moved(msg.key(ix.program)?, &ix)? {
+            n += 1;
+            blocks += 6 + if ix.data[0] == 2 { 2 * call_blocks(ix.data.len() - 41) } else { 0 };
+        }
+        at = next;
+    }
+    Ok((n, blocks))
 }
 
 /// The `n`-th exit the message asks for. A call is asked for by the account that pays its lamports.
@@ -2054,5 +2065,48 @@ mod tests {
         assert_eq!(Message::read(&make_msg(1, 1, 0, 2)).err(), Some(Refused::Message));
         // Signed + read-only unsigned accounts cannot exceed total accounts `n`.
         assert_eq!(Message::read(&make_msg(1, 0, 2, 2)).err(), Some(Refused::Message));
+    }
+
+    /// The last piece of a transaction's evidence is one call's work whatever the message asks for: exits up to the last byte a message has, and as
+    /// many legs and accounts as there is room for.
+    #[test]
+    fn the_last_piece_fits_in_a_call() {
+        let message = |keys: usize, exit: &dyn Fn() -> Vec<u8>| {
+            let mut b = vec![1, 0, 0, keys as u8];
+            b.extend([9; 32]);
+            b.extend(BRIDGE);
+            b.extend((2..keys).flat_map(|i| [i as u8 + 100; 32]));
+            b.extend([5; 32]);
+            let (at, mut n) = (b.len(), 0);
+            b.push(0);
+            loop {
+                let data = exit();
+                let ix = [&[1, 1, 0][..], &if data.len() < 128 { vec![data.len() as u8] } else { vec![data.len() as u8 | 128, (data.len() >> 7) as u8] }, &data].concat();
+                if b.len() + ix.len() > MESSAGE || n == 127 {
+                    break;
+                }
+                b.extend(ix);
+                n += 1;
+            }
+            b[at] = n;
+            (b, n as u64)
+        };
+        let pay = || [&[1][..], &7u64.to_le_bytes(), &[3; 32]].concat();
+        let call = |data: usize| move || [&[2][..], &7u64.to_le_bytes(), &[3; 32], &[4; 32], &[0, 0], &vec![6; data]].concat();
+        let most = 1_350_000 - price::CALL;
+        for keys in 3..32 {
+            for exit in [&pay as &dyn Fn() -> Vec<u8>, &call(0), &call(24), &call(160), &call(500)] {
+                let (b, made) = message(keys, exit);
+                let msg = Message::read(&b).unwrap();
+                let (n, blocks) = exits(&b, &msg).unwrap();
+                assert_eq!(n, made);
+                assert!(exit_at(&b, &msg, n).is_err() && (0..n).all(|i| exit_at(&b, &msg, i).is_ok()));
+                let (calls, images) = (keys.min(MAX_CALLS), keys.saturating_sub(MAX_CALLS).min(MAX_IMAGES));
+                assert!(price::BLOCK * (8 + 3 * images as u64 + 7 * calls as u64 + blocks) <= most, "{keys} keys, {n} exits: {blocks} blocks");
+            }
+        }
+        let (b, n) = message(3, &pay);
+        assert_eq!(exits(&b, &Message::read(&b).unwrap()).unwrap(), (n, 6 * n));
+        assert_eq!([1, 57, 58, 193, 194].map(call_blocks), [1, 1, 2, 2, 3]);
     }
 }
