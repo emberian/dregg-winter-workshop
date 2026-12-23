@@ -83,10 +83,13 @@ def kinds : Array HashRow := Id.run do
     for (len, i) in lens.zipIdx do out := out ++ callKinds (i == 0) len (i + 1 == lens.length) dom
   return out
 
-/-- **The kind of every row** of a table whose rows after the programs' start at `base`. -/
-def Q (base r : Nat) : HashRow := if r < base then plainRow else H.kinds.getD (r - base) plainRow
-
 end Hashing
+
+/-- The kind of row `r`, the kinds of the rows from `base` on being `ks`. -/
+def kindAt (ks : Array HashRow) (base r : Nat) : HashRow := if r < base then plainRow else ks.getD (r - base) plainRow
+
+/-- **The kind of every row** of a table whose rows after the programs' start at `base`. -/
+def Hashing.Q (H : Hashing) (base : Nat) : Nat → HashRow := kindAt H.kinds base
 
 /-- `IsCall`, decided. -/
 def isCall (Q : Nat → HashRow) (s len : Nat) (fc : Bool) : Bool :=
@@ -110,7 +113,8 @@ variable (H : Hashing)
 
 /-- The transcript's calls and the sponges' are the rows' kinds, in a table of `2^k` rows whose rows after the programs' start at `base`. -/
 def ok (base k : Nat) : Bool :=
-  let Q := H.Q base
+  let ks := H.kinds
+  let Q := kindAt ks base
   let s0 := base + H.lead
   (List.range H.calls.length).all (fun i =>
     let len := (H.calls.getD i (0, false)).1
@@ -132,15 +136,17 @@ def placed (C : Circuit) : Bool :=
   let s0 := C.base + H.lead
   let lens := H.calls.map (·.1)
   (List.range H.calls.length).all (fun i =>
-    (List.range (lens.getD i 0)).all (fun j => C.wordAddr 0 (before lens i + j) == 32 * (if i = 0 then s0 else s0 + 27 * i - 1) + j) &&
-    (!(H.calls.getD i (0, false)).2 ||
-      (List.range 17).all fun j => C.wordAddr 1 (17 * drawnBefore H.calls i + j) == 32 * (s0 + 27 * i + 25) + j)) &&
+    let a := before lens i
+    let d := 17 * drawnBefore H.calls i
+    (List.range (lens.getD i 0)).all (fun j => C.wordAddr 0 (a + j) == 32 * (if i = 0 then s0 else s0 + 27 * i - 1) + j) &&
+    (!(H.calls.getD i (0, false)).2 || (List.range 17).all fun j => C.wordAddr 1 (d + j) == 32 * (s0 + 27 * i + 25) + j)) &&
   (List.range H.sponges.length).all fun t =>
     let p := H.sponges.getD t ([], 0)
     let s := C.base + H.spongeRows.1.getD t 0
     let a := spongeAt H.sponges t
-    (List.range p.1.length).all (fun i => (List.range (p.1.getD i 0)).all fun j =>
-      C.wordAddr 3 (a + before p.1 i + j) == 32 * (if i = 0 then s else s + 27 * i - 1) + j) &&
+    (List.range p.1.length).all (fun i =>
+      let b := a + before p.1 i
+      (List.range (p.1.getD i 0)).all fun j => C.wordAddr 3 (b + j) == 32 * (if i = 0 then s else s + 27 * i - 1) + j) &&
     (List.range 17).all fun j => C.wordAddr 3 (a + p.1.sum + j) == 32 * (s + 27 * (p.1.length - 1) + 25) + j
 
 end Hashing
