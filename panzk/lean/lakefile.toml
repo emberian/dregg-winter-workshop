@@ -277,6 +277,11 @@ root = "PanZk.Zkvm.InferenceGateEmit"
 name = "private-defi-emit"
 root = "PrivateDefiEmit"
 
+# The network that reads the letters of an agent of SolanaSquared (PanZk.Zkvm.SovereignMind), for panzk-zkvm/artifacts/agent_mind: `lake exe sovereign-mind-emit DIR`.
+[[lean_exe]]
+name = "sovereign-mind-emit"
+root = "SovereignMindEmit"
+
 # The bound opening books (PanZk.Zkvm.FpPcs); the registered q22 parallel book is
 # `lake exe panzk-fp-pcs-emit --positional --parallel DIR 22 190 grammar0.txt,grammar3.txt source.txt`.
 [[lean_exe]]

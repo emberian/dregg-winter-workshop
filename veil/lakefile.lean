@@ -27,3 +27,8 @@ lean_exe «closed-world-ledger» where
 @[default_target]
 lean_exe «closed-world-vault» where
   root := `ClosedWorldVault
+
+/-- `lake exe closed-world-agent [DEPTH]` -/
+@[default_target]
+lean_exe «closed-world-agent» where
+  root := `ClosedWorldAgent

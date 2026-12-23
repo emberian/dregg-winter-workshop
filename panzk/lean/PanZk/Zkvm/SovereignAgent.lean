@@ -1,0 +1,1127 @@
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+import PanZk.ToolCall.Episode
+import PanZk.Zkvm.SolanaSquaredL2
+
+/-!
+# An agent of SolanaSquared that nobody has the key of, and that anybody can run
+
+The agent is a `VkAccount` whose key is its `Terms`. No secret goes with it: a leg of the account is one `Move`, which every receiver makes itself (`step`), and no consent to another key is ever accepted
+(`keyless`). Its commitment is of an `Agent`: the mind, the memory, the letters that wait, its money and what it owes.
+
+**An episode** takes three blocks, and none of its steps asks who does it.
+
+1. `mail`: a letter, with a fee for whoever runs the episode that answers it. The fee is never the agent's money.
+2. `cut`: the letters that wait become a `Cut`. What the episode may read and spend is in it: the letters, the budget, the places for payments, the epoch's meter. Whatever others do afterwards changes none of it.
+3. `crank`: from the second block after the cut, anybody makes the episode. Its seed is of the cut and of the draw of **the first** block after it (`Host.beacon (c.slot + 1)`). A rule that took any later
+   block would let whoever cranks pick one, and with it the outcome.
+
+`episode_output_unique`: so there is one outcome of a cut, whoever cranks, whenever, and whatever anybody did in between. Two keepers who race make the same one, and there is nothing to lease, to dispute or to
+slash.
+
+**A mind is one of two things** (`Mind`). A `reflex` is run by every receiver, and its episode can be made by anybody at any time (`crank_never_waits_for_anybody`). A `vk` is the key of a brain that no receiver
+runs: whoever cranks shows the words that it gave (`Shown`) and a proof that they are what the brain gives on this prompt and this seed. The proof is of a function (`Host.Thinks`), so the keeper who makes it has
+no choice either. If nobody proves the episode within `Terms.lapse` slots of the cut, anybody closes it (`Move.pass`): nothing is done, and the fee that waited goes to the treasury.
+
+**The mind is not trusted**, of either kind. What the acts of an episode may spend is checked act by act (`admitted`, `SpendOk`), after the thought and outside it. So `reserve_never_touched` and `epoch_cap` hold of every mind, a new one included, and a change of mind has nothing to prove about them. It is the agent's own act, and waits for
+`Terms.delay` slots in sight of everybody (`a_mind_is_its_own_choice`).
+
+**Payments are left to be collected** (`Due`). An account of this ledger takes part in no transaction without its key's word, so an episode that paid others at once would wait for them. What nobody collects
+goes back to the treasury (`Move.lapse`).
+
+**What is outside the ledger is asked for with money** (`Act.ask`). The agent has no key of any service. It names a request by its digest and sets lamports aside; whoever has access makes the call and shows the
+receipt (`Move.fulfil`), is paid, and the answer is a letter to the agent, from the request. `a_call_is_paid_on_a_receipt`: that money goes nowhere else, and back when nobody answers. `a_receipt_pays_once`: a receipt has a time, and
+the agent takes none that is not later than the last that it took.
+
+**What is assumed.** `Host.beacon` is a function: the chain has one block after another. A producer knows whether it won a slot before others do, and may keep a block to itself, so whoever has a part of the stake can
+pass over some draws at the price of the block. That a receiver runs `step` is `FloorSound` for `agentFloor`, as for any key.
+-/
+
+namespace PanZk.Zkvm.SolanaSquared.Sovereign
+
+set_option autoImplicit false
+
+/-- What an agent is for good: the account's key is the digest of this. -/
+structure Terms where
+  /-- The least fee of a letter. -/
+  least : Nat
+  /-- Lamports of the treasury that no act takes. -/
+  reserve : Nat
+  /-- What the agent may spend in an epoch, and the slots of one. -/
+  epochCap : Nat
+  epochSlots : Nat
+  /-- What it pays for an episode that no letter pays for. -/
+  bounty : Nat
+  /-- Letters that wait, and payments that nobody has collected, at most. -/
+  room : Nat
+  /-- Words of a letter, and of the memory, at most. -/
+  words : Nat
+  /-- Slots after its cut in which a payment can be collected before it may go back. -/
+  lapse : Nat
+  /-- Slots from an episode's cut until the mind that it chose can be put in. -/
+  delay : Nat
+  deriving DecidableEq, Repr
+
+/-- What a treasury lets be spent of it: within the epoch's cap, there, and above the reserve. -/
+def SpendOk (spent n cap budget reserve : Nat) : Prop := spent + n ≤ cap ∧ n ≤ budget ∧ reserve ≤ budget - n
+
+instance (spent n cap budget reserve : Nat) : Decidable (SpendOk spent n cap budget reserve) := by unfold SpendOk; infer_instance
+
+/-- A mind: one that every receiver runs, or the key of a brain, whose thoughts are shown with a proof. -/
+inductive Mind (R : Type) where
+  | reflex (r : R)
+  | vk (brain : Digest)
+  deriving DecidableEq, Repr
+
+structure Letter where
+  sender : Key
+  words : List Nat
+  fee : Nat
+  deriving DecidableEq, Repr
+
+/-- What a thought asks for. -/
+inductive Act where
+  /-- Lamports to an account of the ledger, and to an address of L1. -/
+  | pay (to : Key) (n : Nat)
+  | send (to : Key) (n : Nat)
+  /-- A letter to another agent, with its fee. -/
+  | write (to : Key) (words : List Nat) (fee : Nat)
+  /-- Wake up so many slots after the cut. -/
+  | wake (after : Nat)
+  /-- Take the mind with this digest. -/
+  | become (mind : Digest)
+  /-- A call of the tool plan's intent of this number (`PanZk.ToolCall.ToolPlan`). -/
+  | tool (intent : Nat)
+  /-- Lamports for whoever shows a receipt of the call `request`. -/
+  | ask (request : Digest) (n : Nat)
+  deriving DecidableEq, Repr
+
+/-- What comes of thinking: the memory after, and the acts. -/
+structure Thought where
+  memory : List Nat
+  acts : List Act
+  deriving DecidableEq, Repr
+
+/-- What a keeper shows of a brain's thought: the words that it gave, and the proof. -/
+structure Shown where
+  words : List (BitVec 64)
+  proof : List UInt8
+  deriving DecidableEq, Repr
+
+/-- How a payment leaves the account. -/
+inductive Way where
+  | here
+  | above
+  | letter (words : List Nat)
+  /-- For a receipt of the call that `Due.to` is the digest of. -/
+  | call
+  deriving DecidableEq, Repr
+
+/-- A payment that waits to be collected. -/
+structure Due where
+  to : Key
+  lamports : Nat
+  way : Way
+  /-- After this slot it may go back. -/
+  last : Nat
+  deriving DecidableEq, Repr
+
+/-- All that an episode reads beside the mind and the memory, as it was when the letters were cut off. -/
+structure Cut where
+  slot : Nat
+  letters : List Letter
+  /-- It is also the wakeup that the agent asked for. -/
+  woke : Bool
+  /-- What whoever makes the episode gets. It is set aside. -/
+  reward : Nat
+  budget : Nat
+  places : Nat
+  deriving DecidableEq, Repr
+
+variable {M : Type}
+
+structure Agent (M : Type) where
+  mind : Mind M
+  memory : List Nat := []
+  /-- Episodes made. -/
+  episode : Nat := 0
+  inbox : List Letter := []
+  cut : Option Cut := none
+  treasury : Nat := 0
+  /-- The epoch of the last cut, and what was spent in it. -/
+  epoch : Nat := 0
+  spent : Nat := 0
+  wakeAt : Option Nat := none
+  dues : List Due := []
+  /-- The mind it chose, and from which slot on it can be put in. -/
+  next : Option (Digest × Nat) := none
+  /-- The time of the last receipt that it took. -/
+  heard : Nat := 0
+  deriving DecidableEq, Repr
+
+/-- What an episode is asked: its seed is of all of this. -/
+structure Prompt (M : Type) where
+  episode : Nat
+  mind : Mind M
+  memory : List Nat
+  spent : Nat
+  cut : Cut
+
+/-- What is around an agent. -/
+structure Host (M : Type) where
+  /-- The draw of the block whose batch is the ledger's slot `t`. -/
+  beacon : Nat → Option Digest
+  seed : Prompt M → Digest → Digest
+  /-- A reflex on a prompt and its seed. -/
+  think : M → Prompt M → Digest → Thought
+  /-- Whether this is a proof that the brain with this key gives these words on the prompt and its seed. -/
+  verify : Digest → Prompt M → Digest → Shown → Bool
+  /-- The thought that a brain's words are. -/
+  read : List (BitVec 64) → Thought
+  /-- The time at which the call with this digest was answered with these words, if this is a receipt of it. -/
+  answers : Digest → List Nat → List UInt8 → Option Nat
+  digest : Mind M → Digest
+
+/-- The thought that a receiver takes. It runs a reflex itself, and of a brain it checks what is shown. -/
+def Host.thought (H : Host M) (p : Prompt M) (seed : Digest) (shown : Option Shown) : Option Thought :=
+  match p.mind, shown with
+  | .reflex r, none => some (H.think r p seed)
+  | .vk d, some x => if H.verify d p seed x = true then some (H.read x.words) else none
+  | _, _ => none
+
+inductive Move (M : Type) where
+  | mail (l : Letter)
+  | fund (n : Nat)
+  | cut
+  /-- With what is shown of a brain's thought; of a reflex there is nothing to show. -/
+  | crank (shown : Option Shown)
+  /-- Nobody proved the episode in time. -/
+  | pass
+  /-- The payment at this place leaves. -/
+  | collect (i : Nat)
+  /-- The call that the payment at this place is for was answered with these words, as the receipt shows. -/
+  | fulfil (i : Nat) (words : List Nat) (receipt : List UInt8)
+  | lapse (i : Nat)
+  | adopt (m : Mind M)
+
+/-! ## The meter -/
+
+/-- What is left of an episode's means. -/
+structure Purse where
+  spent : Nat
+  budget : Nat
+  places : Nat
+
+def Act.cost : Act → Option Nat
+  | .pay _ n | .send _ n | .write _ _ n | .ask _ n => some n
+  | .wake _ | .become _ | .tool _ => none
+
+def Purse.admits (T : Terms) (p : Purse) (a : Act) : Bool :=
+  match a.cost with
+  | none => true
+  | some n => decide (0 < n ∧ SpendOk p.spent n T.epochCap p.budget T.reserve ∧ 0 < p.places)
+
+def Purse.after (p : Purse) (a : Act) : Purse :=
+  match a.cost with
+  | none => p
+  | some n => ⟨p.spent + n, p.budget - n, p.places - 1⟩
+
+/-- The acts that are done, in order. One that is not admitted spends nothing, and the next sees the same purse. -/
+def admitted (T : Terms) : Purse → List Act → List Act
+  | _, [] => []
+  | p, a :: as => if p.admits T a then a :: admitted T (p.after a) as else admitted T p as
+
+def paid (as : List Act) : Nat := (as.map fun a => a.cost.getD 0).sum
+
+def dueOf (last : Nat) : Act → Option Due
+  | .pay to n => some ⟨to, n, .here, last⟩
+  | .send to n => some ⟨to, n, .above, last⟩
+  | .write to ws n => some ⟨to, n, .letter ws, last⟩
+  | .ask request n => some ⟨request, n, .call, last⟩
+  | .wake _ | .become _ | .tool _ => none
+
+/-! ## The moves -/
+
+def fees (l : List Letter) : Nat := (l.map (·.fee)).sum
+def owed (l : List Due) : Nat := (l.map (·.lamports)).sum
+
+/-- All that the account must hold for the agent to be what it says. -/
+def Agent.held (s : Agent M) : Nat := s.treasury + fees s.inbox + ((s.cut.map (·.reward)).getD 0) + owed s.dues
+
+def Agent.asks (s : Agent M) (c : Cut) : Prompt M := ⟨s.episode, s.mind, s.memory, s.spent, c⟩
+
+/-- Wakeups are no further off than this. -/
+def horizon : Nat := 2 ^ 32
+
+/-- What an episode comes to. -/
+structure Outcome where
+  memory : List Nat
+  acts : List Act
+
+def outcome (T : Terms) (p : Prompt M) (t : Thought) : Outcome :=
+  ⟨t.memory.take T.words, admitted T ⟨p.spent, p.cut.budget, p.cut.places⟩ t.acts⟩
+
+def Outcome.wakes (o : Outcome) (c : Cut) : Option Nat :=
+  (o.acts.filterMap fun | .wake k => some (c.slot + min k horizon) | _ => none).getLast?
+
+def Outcome.becomes (o : Outcome) : Option Digest :=
+  (o.acts.filterMap fun | .become d => some d | _ => none).getLast?
+
+/-- The agent after the episode of the cut `c` with this outcome. -/
+def Agent.finish (T : Terms) (s : Agent M) (c : Cut) (o : Outcome) : Agent M :=
+  { s with
+    memory := o.memory, episode := s.episode + 1, cut := none, treasury := s.treasury - paid o.acts, spent := s.spent + paid o.acts
+    wakeAt := (o.wakes c).orElse fun _ => if c.woke then none else s.wakeAt
+    dues := s.dues ++ o.acts.filterMap (dueOf (c.slot + T.lapse))
+    next := (o.becomes.map (·, c.slot + T.delay)).orElse fun _ => s.next }
+
+def Agent.due (s : Agent M) (slot : Nat) : Bool := (s.wakeAt.map fun w => decide (w ≤ slot)).getD false
+
+/-- What of this epoch's cap is used at `slot`. -/
+def Agent.used (T : Terms) (s : Agent M) (slot : Nat) : Nat := if slot / T.epochSlots = s.epoch then s.spent else 0
+
+def Agent.cutOff (T : Terms) (s : Agent M) (slot : Nat) : Option (Agent M) :=
+  let places := T.room - s.dues.length
+  if s.cut.isSome then none
+  else if s.inbox ≠ [] then
+    some { s with inbox := [], epoch := slot / T.epochSlots, spent := s.used T slot, cut := some ⟨slot, s.inbox, s.due slot, fees s.inbox, s.treasury, places⟩ }
+  else if s.due slot = true ∧ 0 < T.bounty ∧ SpendOk (s.used T slot) T.bounty T.epochCap s.treasury T.reserve then
+    some { s with treasury := s.treasury - T.bounty, epoch := slot / T.epochSlots, spent := s.used T slot + T.bounty,
+                  cut := some ⟨slot, [], true, T.bounty, s.treasury - T.bounty, places⟩ }
+  else none
+
+/-- Whether an episode of the cut `c` can still be made: one that needs a proof, for `Terms.lapse` slots. -/
+def Agent.open_ (T : Terms) (s : Agent M) (c : Cut) (slot : Nat) : Bool :=
+  match s.mind with
+  | .reflex _ => true
+  | .vk _ => decide (slot ≤ c.slot + T.lapse)
+
+/-- The agent after a cut whose episode nobody proved. -/
+def Agent.passed (s : Agent M) (c : Cut) : Agent M :=
+  { s with episode := s.episode + 1, cut := none, treasury := s.treasury + c.reward, wakeAt := if c.woke then none else s.wakeAt }
+
+/-- What of a call's payment comes back as the fee of its answer. -/
+def Terms.reply (T : Terms) (n : Nat) : Nat := min T.least n
+
+/-- **The agent's rule**, for a leg in the ledger's slot `slot`. -/
+def step (H : Host M) (T : Terms) (slot : Nat) (s : Agent M) : Move M → Option (Agent M)
+  | .mail l => if T.least ≤ l.fee ∧ l.words.length ≤ T.words ∧ s.inbox.length < T.room then some { s with inbox := s.inbox ++ [l] } else none
+  | .fund n => some { s with treasury := s.treasury + n }
+  | .cut => s.cutOff T slot
+  | .crank shown =>
+    match s.cut with
+    | none => none
+    | some c =>
+      if c.slot + 2 ≤ slot ∧ s.open_ T c slot = true then
+        (H.beacon (c.slot + 1)).bind fun b => (H.thought (s.asks c) (H.seed (s.asks c) b) shown).map fun t => s.finish T c (outcome T (s.asks c) t)
+      else none
+  | .pass =>
+    match s.cut with
+    | none => none
+    | some c => if s.open_ T c slot = false then some (s.passed c) else none
+  | .collect i => (s.dues[i]?).bind fun d => if d.way = .call then none else some { s with dues := s.dues.eraseIdx i }
+  | .fulfil i words receipt => (s.dues[i]?).bind fun d => (H.answers d.to words receipt).bind fun time =>
+      if d.way = .call ∧ words.length ≤ T.words ∧ s.inbox.length < T.room ∧ s.heard < time then
+        some { s with dues := s.dues.eraseIdx i, inbox := s.inbox ++ [⟨d.to, words, T.reply d.lamports⟩], heard := time }
+      else none
+  | .lapse i => (s.dues[i]?).bind fun d => if d.last < slot then some { s with dues := s.dues.eraseIdx i, treasury := s.treasury + d.lamports } else none
+  | .adopt m =>
+    match s.next, s.cut with
+    | some (d, from_), none => if H.digest m = d ∧ from_ ≤ slot then some { s with mind := m, next := none } else none
+    | _, _ => none
+
+/-- What the account gains by a move. -/
+def Move.gain (T : Terms) (s : Agent M) : Move M → Int
+  | .mail l => l.fee
+  | .fund n => n
+  | .crank _ => -((s.cut.map (·.reward)).getD 0 : Nat)
+  | .collect i => -((s.dues[i]?.map (·.lamports)).getD 0 : Nat)
+  | .fulfil i _ _ => -((s.dues[i]?.map fun d => d.lamports - T.reply d.lamports).getD 0 : Nat)
+  | _ => 0
+
+/-- What is true of an agent from its first state on (`Good.genesis`). -/
+structure Good (T : Terms) (s : Agent M) : Prop where
+  cap : s.spent ≤ T.epochCap
+  dues : s.dues.length ≤ T.room
+  inbox : s.inbox.length ≤ T.room
+  cut : ∀ c, s.cut = some c → c.budget ≤ s.treasury ∧ s.dues.length + c.places ≤ T.room
+
+theorem Good.genesis (T : Terms) (m : Mind M) : Good T { mind := m : Agent M } :=
+  ⟨Nat.zero_le _, Nat.zero_le _, Nat.zero_le _, fun _ h => nomatch h⟩
+
+/-! ## What the meter keeps, of any acts -/
+
+theorem owed_append (a b : List Due) : owed (a ++ b) = owed a + owed b := by simp [owed]
+theorem fees_append (a b : List Letter) : fees (a ++ b) = fees a + fees b := by simp [fees]
+
+theorem owed_dueOf (last : Nat) : ∀ as : List Act, owed (as.filterMap (dueOf last)) = paid as
+  | [] => rfl
+  | a :: as => by
+    have ih := owed_dueOf last as
+    simp only [owed, paid] at ih
+    cases a <;> simp [owed, paid, List.filterMap_cons, dueOf, Act.cost, ih]
+
+/-- Of a purse and any acts: what those that are done cost was there, above the reserve and within the epoch's cap, and there are places for all of their payments. -/
+theorem admitted_fits (T : Terms) (last : Nat) : ∀ (as : List Act) (p : Purse),
+    paid (admitted T p as) ≤ p.budget ∧ min p.budget T.reserve ≤ p.budget - paid (admitted T p as) ∧
+      p.spent + paid (admitted T p as) ≤ max p.spent T.epochCap ∧ ((admitted T p as).filterMap (dueOf last)).length ≤ p.places
+  | [], p => by simp [admitted, paid]; omega
+  | a :: as, p => by
+    unfold admitted
+    split
+    · rename_i ok
+      cases e : a.cost with
+      | none =>
+        have ih := admitted_fits T last as p
+        have d : dueOf last a = none := by cases a <;> simp_all [Act.cost, dueOf]
+        simpa [Purse.after, e, paid, d] using ih
+      | some n =>
+        have ih := admitted_fits T last as ⟨p.spent + n, p.budget - n, p.places - 1⟩
+        have ok : 0 < n ∧ SpendOk p.spent n T.epochCap p.budget T.reserve ∧ 0 < p.places := by simpa [Purse.admits, e] using ok
+        unfold SpendOk at ok
+        have d : ∃ x, dueOf last a = some x := by cases a <;> simp_all [Act.cost, dueOf]
+        obtain ⟨x, d⟩ := d
+        simp only [Purse.after, e]
+        have c : paid (a :: admitted T ⟨p.spent + n, p.budget - n, p.places - 1⟩ as) = n + paid (admitted T ⟨p.spent + n, p.budget - n, p.places - 1⟩ as) := by
+          simp [paid, e]
+        rw [c]
+        simp only [List.filterMap_cons, d, List.length_cons]
+        dsimp only at ih
+        omega
+    · exact admitted_fits T last as p
+
+/-! ## What every move keeps -/
+
+theorem owed_eraseIdx : ∀ (l : List Due) (i : Nat) (d : Due), l[i]? = some d → owed (l.eraseIdx i) + d.lamports = owed l
+  | [], _, _, h => by simp at h
+  | x :: l, 0, d, h => by
+    simp only [List.getElem?_cons_zero, Option.some.injEq] at h
+    subst h; simp [owed]; omega
+  | x :: l, i + 1, d, h => by
+    simp only [List.getElem?_cons_succ] at h
+    have ih := owed_eraseIdx l i d h
+    simp only [owed] at ih
+    simp only [List.eraseIdx_cons_succ, owed, List.map_cons, List.sum_cons]
+    omega
+
+/-- What an episode that was made says. -/
+theorem crank_some {H : Host M} {T : Terms} {slot : Nat} {s t : Agent M} {x : Option Shown} (h : step H T slot s (.crank x) = some t) :
+    ∃ c b th, s.cut = some c ∧ c.slot + 2 ≤ slot ∧ s.open_ T c slot = true ∧ H.beacon (c.slot + 1) = some b ∧ H.thought (s.asks c) (H.seed (s.asks c) b) x = some th ∧
+      t = s.finish T c (outcome T (s.asks c) th) := by
+  simp only [step] at h
+  split at h
+  · cases h
+  rename_i c e
+  split at h
+  · rename_i ok
+    obtain ⟨b, hb, h⟩ := Option.bind_eq_some_iff.1 h
+    obtain ⟨th, ht, rfl⟩ := Option.map_eq_some_iff.1 h
+    exact ⟨c, b, th, e, ok.1, ok.2, hb, ht, rfl⟩
+  · cases h
+
+theorem pass_some {H : Host M} {T : Terms} {slot : Nat} {s t : Agent M} (h : step H T slot s .pass = some t) :
+    ∃ c, s.cut = some c ∧ s.open_ T c slot = false ∧ t = s.passed c := by
+  simp only [step] at h
+  split at h
+  · cases h
+  rename_i c e
+  split at h
+  · rename_i late; exact ⟨c, e, late, (Option.some.inj h).symm⟩
+  · cases h
+
+theorem collect_some {H : Host M} {T : Terms} {slot i : Nat} {s t : Agent M} (h : step H T slot s (.collect i) = some t) :
+    ∃ d, s.dues[i]? = some d ∧ d.way ≠ .call ∧ t = { s with dues := s.dues.eraseIdx i } := by
+  obtain ⟨d, e, h⟩ := Option.bind_eq_some_iff.1 h
+  split at h
+  · cases h
+  · rename_i no; exact ⟨d, e, no, (Option.some.inj h).symm⟩
+
+theorem fulfil_some {H : Host M} {T : Terms} {slot i : Nat} {ws : List Nat} {r : List UInt8} {s t : Agent M} (h : step H T slot s (.fulfil i ws r) = some t) :
+    ∃ d time, s.dues[i]? = some d ∧ H.answers d.to ws r = some time ∧ (d.way = .call ∧ ws.length ≤ T.words ∧ s.inbox.length < T.room ∧ s.heard < time) ∧
+      t = { s with dues := s.dues.eraseIdx i, inbox := s.inbox ++ [⟨d.to, ws, T.reply d.lamports⟩], heard := time } := by
+  obtain ⟨d, e, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨time, a, h⟩ := Option.bind_eq_some_iff.1 h
+  split at h
+  · rename_i ok; exact ⟨d, time, e, a, ok, (Option.some.inj h).symm⟩
+  · cases h
+
+theorem Agent.finish_good {T : Terms} {s : Agent M} {c : Cut} (g : Good T s) (e : s.cut = some c) (t : Thought) :
+    Good T (s.finish T c (outcome T (s.asks c) t)) := by
+  obtain ⟨_, _, u, l⟩ := admitted_fits T (c.slot + T.lapse) t.acts ⟨s.spent, c.budget, c.places⟩
+  have := g.cap
+  obtain ⟨_, room⟩ := g.cut c e
+  refine ⟨?_, ?_, g.inbox, fun _ h => nomatch h⟩
+  · simp only [Agent.finish, outcome, Agent.asks] at u ⊢; omega
+  · simp only [Agent.finish, outcome, Agent.asks, List.length_append] at l ⊢; omega
+
+theorem Good.used {T : Terms} {s : Agent M} (g : Good T s) (slot : Nat) : s.used T slot ≤ T.epochCap := by
+  have := g.cap
+  unfold Agent.used; split <;> omega
+
+theorem step_good {H : Host M} {T : Terms} {slot : Nat} {s t : Agent M} {m : Move M} (g : Good T s) (h : step H T slot s m = some t) : Good T t := by
+  cases m with
+  | mail l =>
+    simp only [step] at h
+    split at h
+    · rename_i ok
+      obtain rfl := Option.some.inj h
+      exact ⟨g.cap, g.dues, by simp only [List.length_append, List.length_singleton]; omega, g.cut⟩
+    · cases h
+  | fund n =>
+    obtain rfl := Option.some.inj h
+    exact ⟨g.cap, g.dues, g.inbox, fun c e => ⟨Nat.le_trans (g.cut c e).1 (Nat.le_add_right ..), (g.cut c e).2⟩⟩
+  | cut =>
+    have used := g.used slot
+    have dues := g.dues
+    simp only [step, Agent.cutOff] at h
+    split at h
+    · cases h
+    split at h
+    · obtain rfl := Option.some.inj h
+      refine ⟨used, g.dues, Nat.zero_le _, fun c e => ?_⟩
+      obtain rfl := Option.some.inj e
+      exact ⟨Nat.le_refl _, by dsimp only; omega⟩
+    split at h
+    · rename_i ok
+      obtain rfl := Option.some.inj h
+      refine ⟨ok.2.2.1, g.dues, g.inbox, fun c e => ?_⟩
+      obtain rfl := Option.some.inj e
+      exact ⟨Nat.le_refl _, by dsimp only; omega⟩
+    · cases h
+  | crank x =>
+    obtain ⟨c, b, th, e, _, _, _, _, rfl⟩ := crank_some h
+    exact Agent.finish_good g e th
+  | pass =>
+    obtain ⟨c, e, _, rfl⟩ := pass_some h
+    exact ⟨g.cap, g.dues, g.inbox, fun _ h => nomatch h⟩
+  | fulfil i ws r =>
+    obtain ⟨d, _, _, _, ok, rfl⟩ := fulfil_some h
+    have le : (s.dues.eraseIdx i).length ≤ s.dues.length := List.length_eraseIdx_le ..
+    exact ⟨g.cap, Nat.le_trans le g.dues, by simp only [List.length_append, List.length_singleton]; omega,
+      fun c e => ⟨(g.cut c e).1, Nat.le_trans (Nat.add_le_add_right le _) (g.cut c e).2⟩⟩
+  | collect i =>
+    obtain ⟨d, _, _, rfl⟩ := collect_some h
+    have le : (s.dues.eraseIdx i).length ≤ s.dues.length := List.length_eraseIdx_le ..
+    exact ⟨g.cap, Nat.le_trans le g.dues, g.inbox, fun c e => ⟨(g.cut c e).1, Nat.le_trans (Nat.add_le_add_right le _) (g.cut c e).2⟩⟩
+  | lapse i =>
+    obtain ⟨d, _, h⟩ := Option.bind_eq_some_iff.1 h
+    split at h
+    · obtain rfl := Option.some.inj h
+      have le : (s.dues.eraseIdx i).length ≤ s.dues.length := List.length_eraseIdx_le ..
+      exact ⟨g.cap, Nat.le_trans le g.dues, g.inbox,
+        fun c e => ⟨Nat.le_trans (g.cut c e).1 (Nat.le_add_right ..), Nat.le_trans (Nat.add_le_add_right le _) (g.cut c e).2⟩⟩
+    · cases h
+  | adopt m =>
+    simp only [step] at h
+    split at h
+    · split at h
+      · obtain rfl := Option.some.inj h
+        exact ⟨g.cap, g.dues, g.inbox, g.cut⟩
+      · cases h
+    · cases h
+
+/-- **Lamports are neither made nor lost**: what the agent must hold changes by what the leg moves. -/
+theorem step_held {H : Host M} {T : Terms} {slot : Nat} {s t : Agent M} {m : Move M} (g : Good T s) (h : step H T slot s m = some t) :
+    (t.held : Int) = s.held + m.gain T s := by
+  cases m with
+  | mail l =>
+    simp only [step] at h
+    split at h
+    · obtain rfl := Option.some.inj h
+      have one : fees [l] = l.fee := by simp [fees]
+      have := fees_append s.inbox [l]
+      simp only [Agent.held, Move.gain]; omega
+    · cases h
+  | fund n => obtain rfl := Option.some.inj h; simp only [Agent.held, Move.gain]; omega
+  | cut =>
+    simp only [step, Agent.cutOff] at h
+    split at h
+    · cases h
+    rename_i no
+    have none_ : s.cut = none := by cases e : s.cut <;> simp_all
+    split at h
+    · obtain rfl := Option.some.inj h
+      simp only [Agent.held, none_, Move.gain, fees, List.map_nil, List.sum_nil, Option.map_some, Option.map_none, Option.getD_some, Option.getD_none]; omega
+    split at h
+    · rename_i ok
+      have := ok.2.2.2.1
+      obtain rfl := Option.some.inj h
+      simp only [Agent.held, none_, Move.gain, Option.map_some, Option.map_none, Option.getD_some, Option.getD_none]; omega
+    · cases h
+  | crank x =>
+    obtain ⟨c, b, th, e, _, _, _, _, rfl⟩ := crank_some h
+    have le := (admitted_fits T 0 th.acts ⟨s.spent, c.budget, c.places⟩).1
+    have := (g.cut c e).1
+    simp only [Agent.held, Agent.finish, outcome, Agent.asks, owed_append, owed_dueOf, Move.gain, e, Option.map_some, Option.map_none, Option.getD_some, Option.getD_none] at le ⊢
+    omega
+  | pass =>
+    obtain ⟨c, e, _, rfl⟩ := pass_some h
+    simp only [Agent.held, Agent.passed, Move.gain, e, Option.map_some, Option.map_none, Option.getD_some, Option.getD_none]; omega
+  | fulfil i ws r =>
+    obtain ⟨d, _, e, _, _, rfl⟩ := fulfil_some h
+    have := owed_eraseIdx s.dues i d e
+    have one : fees [⟨d.to, ws, T.reply d.lamports⟩] = T.reply d.lamports := by simp [fees]
+    have le : T.reply d.lamports ≤ d.lamports := Nat.min_le_right ..
+    simp only [Agent.held, Move.gain, e, Option.map_some, Option.getD_some, fees_append, one]; omega
+  | collect i =>
+    obtain ⟨d, e, _, rfl⟩ := collect_some h
+    have := owed_eraseIdx s.dues i d e
+    simp only [Agent.held, Move.gain, e, Option.map_some, Option.getD_some]; omega
+  | lapse i =>
+    obtain ⟨d, e, h⟩ := Option.bind_eq_some_iff.1 h
+    split at h
+    · obtain rfl := Option.some.inj h
+      have := owed_eraseIdx s.dues i d e
+      simp only [Agent.held, Move.gain]; omega
+    · cases h
+  | adopt m =>
+    simp only [step] at h
+    split at h
+    · split at h
+      · obtain rfl := Option.some.inj h; simp only [Agent.held, Move.gain]; omega
+      · cases h
+    · cases h
+
+/-- **A letter is paid for by whoever sends it.** It adds its fee and leaves the treasury as it was; and whoever makes the episode of a cut with letters gets the letters' fees. -/
+theorem mail_never_drains_treasury {H : Host M} {T : Terms} {slot : Nat} {s t : Agent M} :
+    (∀ l, step H T slot s (.mail l) = some t → t.treasury = s.treasury ∧ T.least ≤ l.fee) ∧
+      (s.inbox ≠ [] → s.cutOff T slot = some t → t.treasury = s.treasury ∧ ∃ c, t.cut = some c ∧ c.letters = s.inbox ∧ c.reward = fees s.inbox) := by
+  constructor
+  · intro l h
+    simp only [step] at h
+    split at h
+    · rename_i ok; obtain rfl := Option.some.inj h; exact ⟨rfl, ok.1⟩
+    · cases h
+  · intro ne h
+    simp only [Agent.cutOff] at h
+    split at h
+    · cases h
+    · obtain rfl := Option.some.inj h
+      exact ⟨rfl, _, rfl, rfl, rfl⟩
+
+/-! ## Any run, of any mind -/
+
+/-- One move after another, each in some slot. -/
+inductive Run (H : Host M) (T : Terms) : Agent M → Agent M → Prop where
+  | nil (s : Agent M) : Run H T s s
+  | cons {s t u : Agent M} {slot : Nat} {m : Move M} (one : step H T slot s m = some t) (rest : Run H T t u) : Run H T s u
+
+theorem Run.append {H : Host M} {T : Terms} {s t u : Agent M} (a : Run H T s t) (b : Run H T t u) : Run H T s u := by
+  induction a with
+  | nil => exact b
+  | cons one _ ih => exact .cons one (ih b)
+
+theorem Run.good {H : Host M} {T : Terms} {s t : Agent M} (r : Run H T s t) (g : Good T s) : Good T t := by
+  induction r with
+  | nil => exact g
+  | cons one _ ih => exact ih (step_good g one)
+
+theorem step_reserve {H : Host M} {T : Terms} {slot : Nat} {s t : Agent M} {m : Move M} (g : Good T s) (h : step H T slot s m = some t) :
+    min s.treasury T.reserve ≤ t.treasury := by
+  cases m with
+  | mail l => rw [(mail_never_drains_treasury.1 l h).1]; omega
+  | fund n => obtain rfl := Option.some.inj h; dsimp only; omega
+  | cut =>
+    simp only [step, Agent.cutOff] at h
+    split at h
+    · cases h
+    split at h
+    · obtain rfl := Option.some.inj h; dsimp only; omega
+    split at h
+    · rename_i ok; have := ok.2.2.2.2; obtain rfl := Option.some.inj h; dsimp only; omega
+    · cases h
+  | crank x =>
+    obtain ⟨c, b, th, e, _, _, _, _, rfl⟩ := crank_some h
+    have fits := admitted_fits T 0 th.acts ⟨s.spent, c.budget, c.places⟩
+    have := (g.cut c e).1
+    simp only [Agent.finish, outcome, Agent.asks] at fits ⊢
+    omega
+  | pass => obtain ⟨c, _, _, rfl⟩ := pass_some h; simp only [Agent.passed]; omega
+  | fulfil i ws r => obtain ⟨d, _, _, _, _, rfl⟩ := fulfil_some h; dsimp only; omega
+  | collect i => obtain ⟨d, _, _, rfl⟩ := collect_some h; dsimp only; omega
+  | lapse i =>
+    obtain ⟨d, _, h⟩ := Option.bind_eq_some_iff.1 h
+    split at h
+    · obtain rfl := Option.some.inj h; dsimp only; omega
+    · cases h
+  | adopt m =>
+    simp only [step] at h
+    split at h
+    · split at h
+      · obtain rfl := Option.some.inj h; dsimp only; omega
+      · cases h
+    · cases h
+
+/-- **The reserve is kept**, over any moves of anybody and whatever the mind is or becomes, a brain that nobody but its keeper has seen included: a treasury that has it does not fall below it, and one that has less does not fall. -/
+theorem reserve_never_touched {H : Host M} {T : Terms} {s t : Agent M} (r : Run H T s t) (g : Good T s) : min s.treasury T.reserve ≤ t.treasury := by
+  induction r with
+  | nil => omega
+  | cons one _ ih => have := step_reserve g one; have := ih (step_good g one); omega
+
+/-- **The epoch's cap**: what an agent has spent since its epoch began, wakeups that it paid for included, is within it, and a treasury falls by nothing else. -/
+theorem epoch_cap {H : Host M} {T : Terms} {slot : Nat} {s t : Agent M} {m : Move M} (g : Good T s) (h : step H T slot s m = some t) :
+    t.spent ≤ T.epochCap ∧ (t.treasury < s.treasury →
+      ((∃ x, m = .crank x) ∧ t.epoch = s.epoch ∧ s.treasury - t.treasury = t.spent - s.spent) ∨
+      (m = .cut ∧ t.epoch = slot / T.epochSlots ∧ s.treasury - t.treasury = t.spent - s.used T slot)) := by
+  refine ⟨(step_good g h).cap, fun fell => ?_⟩
+  cases m with
+  | mail l => rw [(mail_never_drains_treasury.1 l h).1] at fell; omega
+  | fund n => obtain rfl := Option.some.inj h; dsimp only at fell; omega
+  | cut =>
+    simp only [step, Agent.cutOff] at h
+    split at h
+    · cases h
+    split at h
+    · obtain rfl := Option.some.inj h; exact absurd fell (Nat.lt_irrefl _)
+    split at h
+    · rename_i ok; have := ok.2.2.2.1; obtain rfl := Option.some.inj h; exact .inr ⟨rfl, rfl, by dsimp only; omega⟩
+    · cases h
+  | crank x =>
+    obtain ⟨c, b, th, e, _, _, _, _, rfl⟩ := crank_some h
+    have fits := (admitted_fits T 0 th.acts ⟨s.spent, c.budget, c.places⟩).1
+    have := (g.cut c e).1
+    refine .inl ⟨⟨x, rfl⟩, rfl, ?_⟩
+    simp only [Agent.finish, outcome, Agent.asks] at fits ⊢
+    omega
+  | pass => obtain ⟨c, _, _, rfl⟩ := pass_some h; simp only [Agent.passed] at fell; omega
+  | fulfil i ws r => obtain ⟨d, _, _, _, _, rfl⟩ := fulfil_some h; exact absurd fell (Nat.lt_irrefl _)
+  | collect i => obtain ⟨d, _, _, rfl⟩ := collect_some h; exact absurd fell (Nat.lt_irrefl _)
+  | lapse i =>
+    obtain ⟨d, _, h⟩ := Option.bind_eq_some_iff.1 h
+    split at h
+    · obtain rfl := Option.some.inj h; dsimp only at fell; omega
+    · cases h
+  | adopt m =>
+    simp only [step] at h
+    split at h
+    · split at h
+      · obtain rfl := Option.some.inj h; exact absurd fell (Nat.lt_irrefl _)
+      · cases h
+    · cases h
+
+/-! ## One cut, one outcome -/
+
+/-- What anybody did while a cut waits: any moves but those that end it. -/
+inductive Meanwhile (H : Host M) (T : Terms) : Agent M → Agent M → Prop where
+  | nil (s : Agent M) : Meanwhile H T s s
+  | cons {s t u : Agent M} {slot : Nat} {m : Move M} (other : (∀ x, m ≠ .crank x) ∧ m ≠ .pass) (one : step H T slot s m = some t) (rest : Meanwhile H T t u) : Meanwhile H T s u
+
+/-- A cut stays as it is until its episode is made, with all that the episode reads. Nobody makes another one in its place. -/
+theorem Meanwhile.keeps {H : Host M} {T : Terms} {s t : Agent M} (r : Meanwhile H T s t) {c : Cut} (e : s.cut = some c) :
+    t.cut = some c ∧ t.asks c = s.asks c ∧ t.wakeAt = s.wakeAt ∧ t.next = s.next ∧ t.epoch = s.epoch := by
+  induction r with
+  | nil => exact ⟨e, rfl, rfl, rfl, rfl⟩
+  | @cons s t u slot m other one _ ih =>
+    have same : t.cut = some c ∧ t.asks c = s.asks c ∧ t.wakeAt = s.wakeAt ∧ t.next = s.next ∧ t.epoch = s.epoch := by
+      cases m with
+      | mail l =>
+        simp only [step] at one
+        split at one
+        · obtain rfl := Option.some.inj one; exact ⟨e, rfl, rfl, rfl, rfl⟩
+        · cases one
+      | fund n => obtain rfl := Option.some.inj one; exact ⟨e, rfl, rfl, rfl, rfl⟩
+      | cut => simp [step, Agent.cutOff, e] at one
+      | crank x => exact absurd rfl (other.1 x)
+      | pass => exact absurd rfl other.2
+      | fulfil i ws r => obtain ⟨d, _, _, _, _, rfl⟩ := fulfil_some one; exact ⟨e, rfl, rfl, rfl, rfl⟩
+      | collect i => obtain ⟨d, _, _, rfl⟩ := collect_some one; exact ⟨e, rfl, rfl, rfl, rfl⟩
+      | lapse i =>
+        obtain ⟨d, _, one⟩ := Option.bind_eq_some_iff.1 one
+        split at one
+        · obtain rfl := Option.some.inj one; exact ⟨e, rfl, rfl, rfl, rfl⟩
+        · cases one
+      | adopt m => simp [step, e] at one
+    obtain ⟨a, b, w, n, p⟩ := ih same.1
+    exact ⟨a, b.trans same.2.1, w.trans same.2.2.1, n.trans same.2.2.2.1, p.trans same.2.2.2.2⟩
+
+/-- **What a brain's key says**: a proof under `d` is of words that `f` gives on the prompt and the seed. It is what the proof system's soundness and the circuit's theorem come to (`SovereignMind.circuit_thinks`). -/
+def Host.Thinks (H : Host M) (d : Digest) (f : Prompt M → Digest → Option (List (BitVec 64))) : Prop :=
+  ∀ p seed x, H.verify d p seed x = true → f p seed = some x.words
+
+/-- A mind that has one thought on one prompt and seed: any reflex, and a brain whose key says so. -/
+def Host.OneThought (H : Host M) : Mind M → Prop
+  | .reflex _ => True
+  | .vk d => ∃ f, H.Thinks d f
+
+theorem Host.OneThought.eq {H : Host M} {p : Prompt M} {seed : Digest} (one : H.OneThought p.mind) {x y : Option Shown} {t u : Thought}
+    (ht : H.thought p seed x = some t) (hu : H.thought p seed y = some u) : t = u := by
+  unfold Host.thought at ht hu
+  cases e : p.mind with
+  | reflex r => rw [e] at ht hu; cases x <;> cases y <;> simp_all
+  | vk d =>
+    rw [e] at one ht hu
+    obtain ⟨f, hf⟩ := one
+    cases x with
+    | none => cases ht
+    | some x =>
+      cases y with
+      | none => cases hu
+      | some y =>
+        dsimp only at ht hu
+        split at ht
+        · rename_i vx
+          split at hu
+          · rename_i vy
+            have same := (hf p seed x vx).symm.trans (hf p seed y vy)
+            rw [← Option.some.inj ht, ← Option.some.inj hu, Option.some.inj same]
+          · cases hu
+        · cases ht
+
+/-- **One cut has one outcome.** `s` is the agent when its letters were cut off. Two keepers make the episode, each after whatever anybody did in the meantime (`u` and `v`), in a slot of their choice, and each with a
+proof of its own if the mind is a brain. Both have the outcome that `s` and the first draw after the cut determine: the same memory, the same acts, the same payments, the same next mind, for the same reward. -/
+theorem episode_output_unique {H : Host M} {T : Terms} {s u v t w : Agent M} {c : Cut} {i j : Nat} {x y : Option Shown} (one : H.OneThought s.mind) (cut : s.cut = some c)
+    (a : Meanwhile H T s u) (b : Meanwhile H T s v) (hu : step H T i u (.crank x) = some t) (hv : step H T j v (.crank y) = some w) :
+    ∃ d th, H.beacon (c.slot + 1) = some d ∧ H.thought (s.asks c) (H.seed (s.asks c) d) x = some th ∧ H.thought (s.asks c) (H.seed (s.asks c) d) y = some th ∧
+      let o := outcome T (s.asks c) th
+      t = u.finish T c o ∧ w = v.finish T c o ∧
+      (t.mind, t.memory, t.episode, t.epoch, t.spent, t.wakeAt, t.next) = (w.mind, w.memory, w.episode, w.epoch, w.spent, w.wakeAt, w.next) ∧
+      (∃ new, t.dues = u.dues ++ new ∧ w.dues = v.dues ++ new) ∧ (Move.crank x).gain T u = (Move.crank y).gain T v := by
+  obtain ⟨cu, au, wu, nu, pu⟩ := a.keeps cut
+  obtain ⟨cv, av, wv, nv, pv⟩ := b.keeps cut
+  obtain ⟨c', d, th, e, _, _, hd, ht, rfl⟩ := crank_some hu
+  obtain rfl := Option.some.inj (cu.symm.trans e)
+  obtain ⟨c'', d', th', e', _, _, hd', ht', rfl⟩ := crank_some hv
+  obtain rfl := Option.some.inj (cv.symm.trans e')
+  obtain rfl := Option.some.inj (hd.symm.trans hd')
+  rw [au] at ht ⊢
+  rw [av] at ht' ⊢
+  obtain rfl := Host.OneThought.eq (p := s.asks c) one ht ht'
+  have p := au.trans av.symm
+  simp only [Agent.asks, Prompt.mk.injEq] at p
+  refine ⟨d, th, hd, ht, ht', rfl, rfl, ?_, ⟨_, rfl, rfl⟩, by simp only [Move.gain, cu, cv]⟩
+  simp only [Agent.finish, p.1, p.2.1, p.2.2.2.1, pu, pv, wu, wv, nu, nv]
+
+/-- **Nobody has to be waited for.** A cut of an agent with a reflex, whose next block is there, can be cranked by anybody from the block after that on, whatever the reflex is and the letters say. -/
+theorem crank_never_waits_for_anybody {H : Host M} {T : Terms} {s : Agent M} {c : Cut} {b : Digest} {slot : Nat} {r : M} (mind : s.mind = .reflex r) (cut : s.cut = some c)
+    (beacon : H.beacon (c.slot + 1) = some b) (later : c.slot + 2 ≤ slot) :
+    step H T slot s (.crank none) = some (s.finish T c (outcome T (s.asks c) (H.think r (s.asks c) (H.seed (s.asks c) b)))) := by
+  simp [step, cut, beacon, later, Agent.open_, Host.thought, Agent.asks, mind]
+
+/-- And one with a brain, by whoever has a proof, in time; and then by anybody without one. So a brain that nobody runs, or that fails on some letter, keeps no agent from its next letters. -/
+theorem brain_never_blocks {H : Host M} {T : Terms} {s : Agent M} {c : Cut} {b d : Digest} (mind : s.mind = .vk d) (cut : s.cut = some c) (beacon : H.beacon (c.slot + 1) = some b) :
+    (∀ slot x, c.slot + 2 ≤ slot → slot ≤ c.slot + T.lapse → H.verify d (s.asks c) (H.seed (s.asks c) b) x = true →
+      step H T slot s (.crank (some x)) = some (s.finish T c (outcome T (s.asks c) (H.read x.words)))) ∧
+    (∀ slot, c.slot + T.lapse < slot → step H T slot s .pass = some (s.passed c)) := by
+  constructor
+  · intro slot x h1 h2 h3
+    have m : (s.asks c).mind = .vk d := mind
+    simp [step, cut, beacon, h1, h2, Agent.open_, mind, Host.thought, m, h3]
+  · intro slot h
+    simp [step, cut, Agent.open_, mind, h]
+
+/-- A cut is passed over only after the time in which its episode could be made, so no keeper who has a proof is passed by. Nothing is done by it, and nobody is paid. -/
+theorem pass_is_after_every_crank {H : Host M} {T : Terms} {s u v t w : Agent M} {c : Cut} {i j : Nat} {x : Option Shown} (cut : s.cut = some c) (a : Meanwhile H T s u) (b : Meanwhile H T s v)
+    (hu : step H T i u (.crank x) = some t) (hv : step H T j v .pass = some w) : i < j ∧ w = v.passed c ∧ Move.pass.gain T v = 0 := by
+  obtain ⟨cu, au, _⟩ := a.keeps cut
+  obtain ⟨cv, av, _⟩ := b.keeps cut
+  obtain ⟨c', _, _, e, _, h1, _⟩ := crank_some hu
+  obtain rfl := Option.some.inj (cu.symm.trans e)
+  obtain ⟨c'', e', h2, rfl⟩ := pass_some hv
+  obtain rfl := Option.some.inj (cv.symm.trans e')
+  have mu : u.mind = s.mind := congrArg Prompt.mind au
+  have mv : v.mind = s.mind := congrArg Prompt.mind av
+  refine ⟨?_, rfl, rfl⟩
+  unfold Agent.open_ at h1 h2
+  rw [mu] at h1; rw [mv] at h2
+  cases m : s.mind <;> simp_all <;> omega
+
+/-- And a letter that waits can always be cut off for an episode, unless one is under way. -/
+theorem letters_can_be_sealed {T : Terms} {s : Agent M} (slot : Nat) (free : s.cut = none) (some_ : s.inbox ≠ []) : (s.cutOff T slot).isSome := by
+  simp [Agent.cutOff, free, some_]
+
+/-- **An agent's mind is its own choice**: another one is put in only if an episode chose it, and no mind is chosen but by an episode's acts, `Terms.delay` slots after whose cut it can be put in at the earliest. -/
+theorem a_mind_is_its_own_choice {H : Host M} {T : Terms} {slot : Nat} {s t : Agent M} {m : Move M} (h : step H T slot s m = some t) :
+    (t.mind = s.mind ∨ ∃ from_, s.next = some (H.digest t.mind, from_) ∧ from_ ≤ slot) ∧
+    (t.next = s.next ∨ t.next = none ∨ ∃ c b x th d, s.cut = some c ∧ H.beacon (c.slot + 1) = some b ∧ m = .crank x ∧
+      H.thought (s.asks c) (H.seed (s.asks c) b) x = some th ∧ .become d ∈ (outcome T (s.asks c) th).acts ∧ t.next = some (d, c.slot + T.delay)) := by
+  cases m with
+  | mail l =>
+    simp only [step] at h
+    split at h
+    · obtain rfl := Option.some.inj h; exact ⟨.inl rfl, .inl rfl⟩
+    · cases h
+  | fund n => obtain rfl := Option.some.inj h; exact ⟨.inl rfl, .inl rfl⟩
+  | cut =>
+    simp only [step, Agent.cutOff] at h
+    split at h
+    · cases h
+    split at h
+    · obtain rfl := Option.some.inj h; exact ⟨.inl rfl, .inl rfl⟩
+    split at h
+    · obtain rfl := Option.some.inj h; exact ⟨.inl rfl, .inl rfl⟩
+    · cases h
+  | crank x =>
+    obtain ⟨c, b, th, e, _, _, hb, ht, rfl⟩ := crank_some h
+    refine ⟨.inl rfl, ?_⟩
+    cases k : (outcome T (s.asks c) th).becomes with
+    | none => exact .inl (by simp [Agent.finish, k])
+    | some d =>
+      refine .inr (.inr ⟨c, b, x, th, d, e, hb, rfl, ht, ?_, by simp [Agent.finish, k]⟩)
+      obtain ⟨a, ha, is⟩ := List.mem_filterMap.1 (List.mem_of_getLast? k)
+      cases a <;> simp_all
+  | pass => obtain ⟨c, _, _, rfl⟩ := pass_some h; exact ⟨.inl rfl, .inl rfl⟩
+  | fulfil i ws r => obtain ⟨d, _, _, _, _, rfl⟩ := fulfil_some h; exact ⟨.inl rfl, .inl rfl⟩
+  | collect i => obtain ⟨d, _, _, rfl⟩ := collect_some h; exact ⟨.inl rfl, .inl rfl⟩
+  | lapse i =>
+    obtain ⟨d, _, h⟩ := Option.bind_eq_some_iff.1 h
+    split at h
+    · obtain rfl := Option.some.inj h; exact ⟨.inl rfl, .inl rfl⟩
+    · cases h
+  | adopt m =>
+    simp only [step] at h
+    split at h
+    · rename_i d from_ hn _
+      split at h
+      · rename_i ok; obtain rfl := Option.some.inj h; exact ⟨.inr ⟨from_, by rw [hn, ok.1], ok.2⟩, .inr (.inl rfl)⟩
+      · cases h
+    · cases h
+
+/-! ## What it asks of the world outside -/
+
+theorem mem_or_eraseIdx {α : Type} : ∀ {l : List α} {i : Nat} {x e : α}, x ∈ l → l[i]? = some e → x = e ∨ x ∈ l.eraseIdx i
+  | y :: l, 0, x, e, h, he => by
+    simp only [List.getElem?_cons_zero, Option.some.injEq] at he
+    subst he
+    simpa using h
+  | y :: l, i + 1, x, e, h, he => by
+    simp only [List.getElem?_cons_succ] at he
+    rcases List.mem_cons.1 h with rfl | h
+    · exact .inr (by simp)
+    · rcases mem_or_eraseIdx h he with h | h
+      · exact .inl h
+      · exact .inr (by simp [h])
+
+/-- **What is set aside for a call is paid for a receipt of that call and for nothing else.** Whatever anybody does, it stays; or somebody shows a receipt of the call, and its answer waits as a letter from the call;
+or its time is over and it is in the treasury again. -/
+theorem a_call_is_paid_on_a_receipt {H : Host M} {T : Terms} {slot : Nat} {s t : Agent M} {m : Move M} (h : step H T slot s m = some t) {d : Due} (at_ : d ∈ s.dues) (call : d.way = .call) :
+    d ∈ t.dues ∨
+    (∃ i words receipt time, m = .fulfil i words receipt ∧ H.answers d.to words receipt = some time ∧ s.heard < time ∧ ⟨d.to, words, T.reply d.lamports⟩ ∈ t.inbox ∧
+      m.gain T s = -((d.lamports - T.reply d.lamports : Nat) : Int)) ∨
+    (∃ i, m = .lapse i ∧ d.last < slot ∧ t.treasury = s.treasury + d.lamports) := by
+  cases m with
+  | mail l =>
+    simp only [step] at h
+    split at h
+    · obtain rfl := Option.some.inj h; exact .inl at_
+    · cases h
+  | fund n => obtain rfl := Option.some.inj h; exact .inl at_
+  | cut =>
+    simp only [step, Agent.cutOff] at h
+    split at h
+    · cases h
+    split at h
+    · obtain rfl := Option.some.inj h; exact .inl at_
+    split at h
+    · obtain rfl := Option.some.inj h; exact .inl at_
+    · cases h
+  | crank x => obtain ⟨c, b, th, _, _, _, _, _, rfl⟩ := crank_some h; exact .inl (List.mem_append_left _ at_)
+  | pass => obtain ⟨c, _, _, rfl⟩ := pass_some h; exact .inl at_
+  | collect i =>
+    obtain ⟨e, he, no, rfl⟩ := collect_some h
+    rcases mem_or_eraseIdx at_ he with rfl | k
+    · exact absurd call no
+    · exact .inl k
+  | fulfil i ws r =>
+    obtain ⟨e, time, he, a, ok, rfl⟩ := fulfil_some h
+    rcases mem_or_eraseIdx at_ he with rfl | k
+    · exact .inr (.inl ⟨i, ws, r, time, rfl, a, ok.2.2.2, by simp, by simp [Move.gain, he]⟩)
+    · exact .inl k
+  | lapse i =>
+    obtain ⟨e, he, h⟩ := Option.bind_eq_some_iff.1 h
+    split at h
+    · rename_i late
+      obtain rfl := Option.some.inj h
+      rcases mem_or_eraseIdx at_ he with rfl | k
+      · exact .inr (.inr ⟨i, rfl, late, rfl⟩)
+      · exact .inl k
+    · cases h
+  | adopt m =>
+    simp only [step] at h
+    split at h
+    · split at h
+      · obtain rfl := Option.some.inj h; exact .inl at_
+      · cases h
+    · cases h
+
+/-- The time of the last receipt does not go back. -/
+theorem step_heard {H : Host M} {T : Terms} {slot : Nat} {s t : Agent M} {m : Move M} (h : step H T slot s m = some t) : s.heard ≤ t.heard := by
+  cases m with
+  | mail l =>
+    simp only [step] at h
+    split at h
+    · obtain rfl := Option.some.inj h; exact Nat.le_refl _
+    · cases h
+  | fund n => obtain rfl := Option.some.inj h; exact Nat.le_refl _
+  | cut =>
+    simp only [step, Agent.cutOff] at h
+    split at h
+    · cases h
+    split at h
+    · obtain rfl := Option.some.inj h; exact Nat.le_refl _
+    split at h
+    · obtain rfl := Option.some.inj h; exact Nat.le_refl _
+    · cases h
+  | crank x => obtain ⟨c, b, th, _, _, _, _, _, rfl⟩ := crank_some h; exact Nat.le_refl _
+  | pass => obtain ⟨c, _, _, rfl⟩ := pass_some h; exact Nat.le_refl _
+  | collect i => obtain ⟨d, _, _, rfl⟩ := collect_some h; exact Nat.le_refl _
+  | fulfil i ws r => obtain ⟨d, time, _, _, ok, rfl⟩ := fulfil_some h; exact Nat.le_of_lt ok.2.2.2
+  | lapse i =>
+    obtain ⟨d, _, h⟩ := Option.bind_eq_some_iff.1 h
+    split at h
+    · obtain rfl := Option.some.inj h; exact Nat.le_refl _
+    · cases h
+  | adopt m =>
+    simp only [step] at h
+    split at h
+    · split at h
+      · obtain rfl := Option.some.inj h; exact Nat.le_refl _
+      · cases h
+    · cases h
+
+/-- **A receipt pays once.** After somebody was paid for one, no payment for the same call is had with it again, whatever happens in between and however often the agent asks for that call. -/
+theorem a_receipt_pays_once {H : Host M} {T : Terms} {s t u : Agent M} {i j a b : Nat} {d e : Due} {ws : List Nat} {r : List UInt8} (at_ : s.dues[a]? = some d)
+    (first : step H T i s (.fulfil a ws r) = some t) (run : Run H T t u) (again : u.dues[b]? = some e) (same : e.to = d.to) : step H T j u (.fulfil b ws r) = none := by
+  obtain ⟨d', time, h1, h2, _, rfl⟩ := fulfil_some first
+  obtain rfl := Option.some.inj (at_.symm.trans h1)
+  have later : time ≤ u.heard := by
+    generalize hq : ({ s with dues := s.dues.eraseIdx a, inbox := s.inbox ++ [⟨d.to, ws, T.reply d.lamports⟩], heard := time } : Agent M) = q at run
+    have : time = q.heard := by rw [← hq]
+    rw [this]
+    clear hq this
+    induction run with
+    | nil => exact Nat.le_refl _
+    | cons one _ ih => exact Nat.le_trans (step_heard one) (ih again)
+  cases k : step H T j u (.fulfil b ws r) with
+  | none => rfl
+  | some v =>
+    obtain ⟨e', time', h3, h4, ok, _⟩ := fulfil_some k
+    obtain rfl := Option.some.inj (again.symm.trans h3)
+    rw [same, h2] at h4
+    obtain rfl := Option.some.inj h4
+    omega
+
+/-! ## Its tool calls -/
+
+open PanZk.ToolCall PanZk.WitnessedCall in
+/-- The episode as `PanZk.ToolCall` has it: the thought is the intents that its acts call, and the mail is the cut's. `canonical` and `bytes` are the prompt's digest and the seed as bytes. -/
+def toolEpisode (H : Host M) (T : Terms) (who : PanZk.Bushel.PrincipalId) (canonical : Prompt M → Bytes) (bytes : Digest → Bytes) (meter : UInt64) (p : Prompt M) (beacon : Digest) (t : Thought) :
+    PanZk.ToolCall.Episode where
+  agent := who
+  canonical := canonical p
+  seed := bytes (H.seed p beacon)
+  thought := (outcome T p t).acts.filterMap fun | .tool k => some k | _ => none
+  mail := p.cut.letters.map (·.words)
+  epoch := BitVec.ofNat 64 (p.cut.slot / T.epochSlots)
+  start := meter
+  era := BitVec.ofNat 64 (p.cut.slot / T.epochSlots)
+
+open PanZk.ToolCall PanZk.WitnessedCall in
+/-- **Whoever carries an agent's calls out of the ledger chooses none of them.** Two carriers, who made or saw the episode of one cut on different runs, and each have a sealed run of its calls, have the same calls with the
+same authorizations, and the same ones refused for the same reasons. -/
+theorem carriers_choose_nothing {H : Host M} {T : Terms} {s u v : Agent M} {c : Cut} {b : Digest} {q q' : Option Shown} {t t' : Thought} (one : H.OneThought s.mind) (cut : s.cut = some c) (x : Meanwhile H T s u) (y : Meanwhile H T s v)
+    (ht : H.thought (u.asks c) (H.seed (u.asks c) b) q = some t) (ht' : H.thought (v.asks c) (H.seed (v.asks c) b) q' = some t')
+    {who : PanZk.Bushel.PrincipalId} {canonical : Prompt M → Bytes} {bytes : Digest → Bytes} {meter : UInt64} {plan : ToolPlan} {P P' : PanZk.WitnessedCall.Primitives} {j j' : List CallRecord}
+    {k k' : List PanZk.WitnessedCall.Run.Carry} (h : SealedEpisode P plan (toolEpisode H T who canonical bytes meter (u.asks c) b t) j k)
+    (h' : SealedEpisode P' plan (toolEpisode H T who canonical bytes meter (v.asks c) b t') j' k') :
+    j.map CallRecord.auth = j'.map CallRecord.auth ∧
+      ∀ (n : Nat) (r r' : CallRecord), j[n]? = some r → j'[n]? = some r' → r.spends = r'.spends ∧ ∀ w, r.outcome = .refused w ↔ r'.outcome = .refused w := by
+  rw [(x.keeps cut).2.1] at h ht
+  rw [(y.keeps cut).2.1] at h' ht'
+  obtain rfl := Host.OneThought.eq (p := s.asks c) one ht ht'
+  exact sealedEpisode_determined h h'
+
+/-! ## In the ledger -/
+
+variable {P : Type}
+
+/-- What a leg under these terms is allowed to be, `read` giving the agent that a commitment is of: a move, and what it moves in lamports and in nothing else. -/
+def agentFloor (H : Host M) (T : Terms) (read : Digest → Agent M) (st : LegStatement) : Prop :=
+  ∃ m, step H T st.slot (read st.before) m = some (read st.after) ∧ ∀ a, net (ofDeltas st.deltas) a = if a = native then m.gain T (read st.before) else 0
+
+/-- What the account holds beyond what the agent must have. -/
+def surplus (read : Digest → Agent M) (v : VkAccount) : Int := net v.port native - (read v.commitment).held
+
+theorem AllAllowed.run {allows : Floors} {f : Digest} {H : Host M} {T : Terms} {read : Digest → Agent M} (floor : allows f = agentFloor H T read) {tx : Digest} {slot : Nat}
+    {v w : VkAccount} (h : AllAllowed (P := P) allows f tx slot v w) (g : Good T (read v.commitment)) :
+    Run H T (read v.commitment) (read w.commitment) ∧ surplus read w = surplus read v := by
+  induction h with
+  | same v => exact ⟨.nil _, rfl⟩
+  | leg l ok _ ih =>
+    rw [floor] at ok
+    obtain ⟨m, one, moved⟩ := ok
+    simp only [VkAccount.states] at one moved
+    have kept := step_held g one
+    have moved := moved native
+    obtain ⟨run, same⟩ := ih (step_good g one)
+    refine ⟨.cons one run, same.trans ?_⟩
+    simp only [ite_true] at moved
+    show net (adjust _ (ofDeltas l.deltas)) native - ((read l.commitment).held : Int) = _
+    rw [net_adjust, moved, kept]
+    unfold surplus; omega
+
+/-- **What a batch does to an agent is a run of it**, whoever sent the actions: from a state whose floored accounts refine their floors, the account is there after any accepted batch, under the same floor, its agent
+went from what it was to what it is by its own moves, and it holds at least as much beyond what the agent must have as before. -/
+theorem agent_over_batch {cfg : Config} {be : Backend P} {allows : Floors} (sound : FloorSound be allows) {k : Key} {f : Digest} {H : Host M} {T : Terms} {read : Digest → Agent M}
+    (floor : allows f = agentFloor H T read) :
+    ∀ (acts : List (Action P)) {s s' : L2State}, applyAll cfg be s acts = some s' → Floored be allows s → ∀ {v : VkAccount}, get k s.accounts = some (.vk v) → v.floor = some f →
+      Good T (read v.commitment) →
+        ∃ w, get k s'.accounts = some (.vk w) ∧ w.floor = some f ∧ Run H T (read v.commitment) (read w.commitment) ∧ surplus read v ≤ surplus read w
+  | [], s, s', h, _, v, g, ef, _ => by
+    obtain rfl := (Option.some.inj h).symm
+    exact ⟨v, g, ef, .nil _, Int.le_refl _⟩
+  | a :: acts, s, s', h, fl, v, g, ef, good => by
+    simp only [applyAll] at h
+    split at h
+    · cases h
+    rename_i s₁ e
+    have one : applyAll cfg be s [a] = some s₁ := by simp only [applyAll, e]
+    obtain ⟨fl₁, ⟨u, gu, eu, _⟩, each⟩ := solanaSquared_upgrade_preserves_floor sound [a] one fl g ef
+    obtain ⟨m, m', x, y, r1, r2, g1, g2, how⟩ := each [] a [] rfl
+    obtain rfl := Option.some.inj r1
+    obtain rfl := Option.some.inj (e.symm.trans r2)
+    obtain rfl := Account.vk.inj (Option.some.inj (g.symm.trans g1))
+    obtain rfl := Account.vk.inj (Option.some.inj (gu.symm.trans g2))
+    have first : Run H T (read v.commitment) (read u.commitment) ∧ surplus read v ≤ surplus read u := by
+      rcases how with ⟨tx, slot, all⟩ | ⟨e1, e2⟩ | ⟨d, _, _, rfl⟩
+      · obtain ⟨r, q⟩ := AllAllowed.run floor all good
+        exact ⟨r, Int.le_of_eq q.symm⟩
+      · exact ⟨by rw [e1]; exact .nil _, by unfold surplus; rw [e1, e2]; exact Int.le_refl _⟩
+      · refine ⟨.nil _, ?_⟩
+        show net v.port native - _ ≤ net (bump _ _ v.port) native - ((read v.commitment).held : Int)
+        rw [net_bump]; split <;> omega
+    obtain ⟨w, gw, ew, run, more⟩ := agent_over_batch sound floor acts h fl₁ gu eu (first.1.good good)
+    exact ⟨w, gw, ew, first.1.append run, Int.le_trans first.2 more⟩
+
+/-- **What holds of an agent after any batch**: its account covers all that it owes and has, its reserve is there if it was, and the epoch's spending is within its cap. -/
+theorem agent_keeps {cfg : Config} {be : Backend P} {allows : Floors} (sound : FloorSound be allows) {k : Key} {f : Digest} {H : Host M} {T : Terms} {read : Digest → Agent M}
+    (floor : allows f = agentFloor H T read) {acts : List (Action P)} {s s' : L2State} (run : applyAll cfg be s acts = some s') (fl : Floored be allows s) {v : VkAccount}
+    (at_ : get k s.accounts = some (.vk v)) (ef : v.floor = some f) (good : Good T (read v.commitment)) (covered : 0 ≤ surplus read v) :
+    ∃ w, get k s'.accounts = some (.vk w) ∧ 0 ≤ surplus read w ∧ min (read v.commitment).treasury T.reserve ≤ (read w.commitment).treasury ∧
+      (read w.commitment).spent ≤ T.epochCap := by
+  obtain ⟨w, gw, _, r, le⟩ := agent_over_batch sound floor acts run fl at_ ef good
+  exact ⟨w, gw, Int.le_trans covered le, reserve_never_touched r good, (r.good good).cap⟩
+
+/-- **Nobody has its key**: where no consent to replace the key is ever accepted, as none is of `Terms`, the account at `k` stays under it over any batch. -/
+theorem keyless {cfg : Config} {be : Backend P} {k : Key} {vk : Digest} (none_ : ∀ tx j n next p, be.handover vk tx j n next p = false) :
+    ∀ (acts : List (Action P)) {s s' : L2State}, applyAll cfg be s acts = some s' → ∀ {v : VkAccount}, get k s.accounts = some (.vk v) → v.vk = vk →
+      ∃ w, get k s'.accounts = some (.vk w) ∧ w.vk = vk
+  | [], s, s', h, v, g, e => by
+    obtain rfl := (Option.some.inj h).symm
+    exact ⟨v, g, e⟩
+  | a :: acts, s, s', h, v, g, e => by
+    simp only [applyAll] at h
+    split at h
+    · cases h
+    rename_i s₁ one
+    obtain ⟨u, gu, _, how⟩ := vkAccount_needs_its_key one g
+    have same : u.vk = vk := by
+      rcases how with rfl | ⟨_, _, up⟩ | ⟨_, _, _, _, up⟩ | ⟨_, _, _, rfl⟩
+      · exact e
+      · exact up.vk_eq.trans e
+      · have := up.handover; rw [e, none_] at this; cases this
+      · exact e
+    exact keyless none_ acts h gu same
+
+#assert_std_axioms admitted_fits step_good step_held mail_never_drains_treasury reserve_never_touched epoch_cap Host.OneThought.eq episode_output_unique
+  crank_never_waits_for_anybody brain_never_blocks pass_is_after_every_crank a_call_is_paid_on_a_receipt a_receipt_pays_once letters_can_be_sealed a_mind_is_its_own_choice carriers_choose_nothing agent_over_batch agent_keeps keyless
+
+end PanZk.Zkvm.SolanaSquared.Sovereign
