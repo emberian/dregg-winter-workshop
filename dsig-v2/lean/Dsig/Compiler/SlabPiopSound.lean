@@ -752,6 +752,7 @@ theorem mul_upper_pin_load_bearing :
     unfold SlabMul64Row.Sat
     decide +kernel
 
-#assert_std_axioms slabClaimsHold_implies_slabCircuitSat
+#assert_std_axioms slabClaimsHold_implies_slabCircuitSat slabSpine_sound slab_unsat_opening_bound
+  bitClaim_holds_iff
 
 end Dsig.Compiler.SlabPiopSound

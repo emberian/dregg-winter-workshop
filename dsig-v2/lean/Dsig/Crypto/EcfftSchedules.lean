@@ -1,5 +1,6 @@
 import Dsig.Crypto.CircleP256
 import Dsig.ConcreteSecurity.Destination
+import Dsig.Tactics.StdAxioms
 
 /-!
 # BaseFold schedules over elliptic-curve FFT domains
@@ -29,7 +30,7 @@ vocabulary). A batch opening's rate follows from where its proof goes (`batchLog
   rate `1/16`, the fewest bytes.
 * `offchain`: checked natively by a receiver, or folded. Prover time is what matters, so the
   opening takes rate `1/4`: the code is four times shorter, and so the encoding and the domain. On
-  persvati's 4.0 GHz bench core the BLS12-381 epoch proof over 644 keys (`log_deg = 21`,
+  one 4.0 GHz core the BLS12-381 epoch proof over 644 keys (`log_deg = 21`,
   `Everyday80`) proves in 12.7 s warm instead of 40.9 s, at 869 KB instead of 540 KB and a peak of
   1.9 GB instead of 6.5 GB (ember chose this rule on 2026-12-18).
 
@@ -337,5 +338,11 @@ circle-p256 name=ecfft-bls381-batch-standard128-rate4 profile=1 log_deg=22 log_i
 -/
 #guard_msgs in
 #eval IO.println (String.intercalate "\n" (rateSchedules.map CircleBaseFoldSchedule.descriptor))
+
+#assert_std_axioms schedules_checked batch_schedules_checked destination_batch_checked_every_size
+  destination_batch_smallest_size batch_queries_tight single_parameters_fail_at_batch_size
+  ed25519Batch80_qrom_sound ed25519Batch128_qrom_sound bls381Batch80_qrom_sound bls381Batch128_qrom_sound
+  p256Batch80_qrom_sound p256Batch128_qrom_sound rate_schedules_checked_every_size
+  rate_schedules_smallest_size rate_queries_tight
 
 end Dsig.Crypto.EcfftSchedules

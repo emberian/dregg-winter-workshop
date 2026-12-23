@@ -615,7 +615,7 @@ def Layout.pieces : Layout :=
 
 /-- A slot of 3 words in a group of 2 instances from word 5: pieces of 2 and 1 words; the first
 piece starts at 6 (a multiple of 2) and holds words 6 to 9, the second words 10 and 11; instance 1
-holds ranks 0, 1, 2 at 8, 9 and 11. --/
+holds ranks 0, 1, 2 at 8, 9 and 11. -/
 example : binPieces 3 = [2, 1] ∧ (List.range 3).map (Layout.pieces.pos 3 2 5 1) = [8, 9, 11] ∧
     Layout.pieces.fin 3 2 5 = 12 := by decide
 

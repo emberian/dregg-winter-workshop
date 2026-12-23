@@ -3,6 +3,7 @@ import Dsig.Piop.TwistChar2
 import Dsig.Tactics.FieldAlg
 import Dsig.BinField.BinExt
 import Dsig.Tooth
+import Dsig.Tactics.StdAxioms
 
 /-!
 # `Dsig.Compiler.UniformRowBlockSound` — sublinear uniform-row-block automata
@@ -1631,5 +1632,8 @@ one into bit 1. Replacing that carry by zero flips the emitted target bit. -/
   decide
 
 end Affine
+
+#assert_std_axioms eqPrefixSum_sound evalIndexBitSum_sound evalAffineClusterSum_sound indexGeneral_sound
+  indexFull_sound affineGeneral_sound affineFullEval_sound
 
 end Dsig.Compiler.UniformRowBlockSound

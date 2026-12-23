@@ -21,7 +21,8 @@ row:
 `divW_sound`: every witness satisfying the rows has `w q, w r = divVal (w n) (w d)`. The words
 other than `q` and `r` are each defined by one row from words before them, so a run of the
 circuit's definitions (`Dsig.Compiler.SlabCall.Circuit.run`) computes them once `q` and `r` are
-known; `SlabCall.Def.div` is the definition of `q` and `r`, checked against these rows.
+known; `SlabCall.Def.div` (in `Dsig.Compiler.SlabRun`) is the definition of `q` and `r`, checked
+against these rows there.
 -/
 
 namespace Dsig.Compiler.SlabDiv
@@ -185,5 +186,7 @@ theorem divW_sound (w : Nat → BitVec 64) (n d : Nat) :
     refine ⟨BitVec.eq_of_toNat_eq (by rw [BitVec.toNat_udiv, hu.1]), ?_⟩
     simp only [h0, ↓reduceIte]
     exact BitVec.eq_of_toNat_eq (by rw [BitVec.toNat_umod, hu.2])
+
+#assert_std_axioms divW_sound
 
 end Dsig.Compiler.SlabDiv

@@ -4,8 +4,8 @@ import Dsig.Compiler.SlabRun
 # `Dsig.Compiler.SlabLinElim` — linear witness elimination
 
 A slab circuit pays for every word it commits and every row it constrains, linear or not
-(measured on persvati on a lifted sBPF path: about 0.38 µs per committed word and 0.35 µs per
-row per lane). Lowerings commit many words that are GF(2)-linear functions of other words — a
+(measured on a lifted sBPF path: about 0.38 µs per committed word and 0.35 µs per row per
+lane). Lowerings commit many words that are GF(2)-linear functions of other words — a
 frame copy `out = in`, a constant, `x = y ⊕ (z >>> 3)`, the output of a mux whose two arms are
 one word — and spend a row asserting each. This pass removes them.
 
@@ -120,49 +120,8 @@ theorem copyOf_eval {e : SlabLin} {j : Nat} (h : copyOf e = some j) (w : Nat →
     exact BitVec.zero_xor
   · simp [copyOf] at h
 
-/-! Every shift is GF(2)-linear: each output bit is one input bit or zero. -/
-
-theorem rotr_xor (x y : BitVec 64) (n : Nat) :
-    (x ^^^ y).rotateRight n = x.rotateRight n ^^^ y.rotateRight n := by
-  ext i hi; simp [BitVec.getElem_rotateRight]; split <;> simp
-theorem rotr32_xor (x y : BitVec 32) (n : Nat) :
-    (x ^^^ y).rotateRight n = x.rotateRight n ^^^ y.rotateRight n := by
-  ext i hi; simp [BitVec.getElem_rotateRight]; split <;> simp
-theorem extract_xor (x y : BitVec 64) (s l : Nat) :
-    BitVec.extractLsb' s l (x ^^^ y) = BitVec.extractLsb' s l x ^^^ BitVec.extractLsb' s l y := by
-  ext i hi; simp
-theorem append_xor (a b : BitVec 32) (c d : BitVec 32) :
-    (a ^^^ c).append (b ^^^ d) = a.append b ^^^ c.append d := by
-  apply BitVec.eq_of_getLsbD_eq
-  intro i hi
-  show ((a ^^^ c) ++ (b ^^^ d)).getLsbD i = ((a ++ b) ^^^ (c ++ d)).getLsbD i
-  simp only [BitVec.getLsbD_append, BitVec.getLsbD_xor]
-  split <;> rfl
-theorem append_xor' (a b : BitVec 32) (c d : BitVec 32) :
-    (a ^^^ c) ++ (b ^^^ d) = (a ++ b) ^^^ (c ++ d) :=
-  append_xor a b c d
-theorem shl_xor (a b : BitVec 64) (n : Nat) : (a ^^^ b) <<< n = a <<< n ^^^ b <<< n := by
-  apply BitVec.eq_of_getLsbD_eq
-  intro i hi
-  simp only [BitVec.getLsbD_shiftLeft, BitVec.getLsbD_xor]
-  cases decide (i < n) <;> cases decide (i < 64) <;> simp
-theorem shr_xor (a b : BitVec 64) (n : Nat) : (a ^^^ b) >>> n = a >>> n ^^^ b >>> n := by
-  apply BitVec.eq_of_getLsbD_eq
-  intro i hi
-  simp only [BitVec.getLsbD_ushiftRight, BitVec.getLsbD_xor]
-theorem sar_xor (a b : BitVec 64) (n : Nat) :
-    (a ^^^ b).sshiftRight n = a.sshiftRight n ^^^ b.sshiftRight n :=
-  BitVec.sshiftRight_xor_distrib a b n
-theorem shl32_xor (a b : BitVec 32) (n : Nat) : (a ^^^ b) <<< n = a <<< n ^^^ b <<< n := by
-  apply BitVec.eq_of_getLsbD_eq
-  intro i hi
-  simp only [BitVec.getLsbD_shiftLeft, BitVec.getLsbD_xor]
-  cases decide (i < n) <;> cases decide (i < 32) <;> simp
-theorem shr32_xor (a b : BitVec 32) (n : Nat) : (a ^^^ b) >>> n = a >>> n ^^^ b >>> n := by
-  apply BitVec.eq_of_getLsbD_eq
-  intro i hi
-  simp only [BitVec.getLsbD_ushiftRight, BitVec.getLsbD_xor]
-/- `SlabShiftOp.eval_xor` is proved for every operation in `SlabCircuit` (`getLsbD_eval`). -/
+/-! Every shift is GF(2)-linear, each output bit being one input bit or zero:
+`SlabShiftOp.eval_xor`, proved for every operation in `SlabCircuit` (`getLsbD_eval`). -/
 
 theorem SlabShiftOp.eval_zero (op : SlabShiftOp) : op.eval 0#64 = 0#64 := by
   have h := SlabShiftOp.eval_xor op 0#64 0#64
@@ -1179,5 +1138,8 @@ def findRoles (c : Circuit) : Roles := Id.run do
       | some (some k) => ro := ro.set! p (some (.const k))
       | some none => pure ()
   return ro
+
+#assert_std_axioms elimWith_sound elimWith_complete elim_sound elim_complete elimCompact_sound
+  elimCompact_complete lanes_sound lanes_complete
 
 end Dsig.Compiler.SlabLinElim

@@ -648,13 +648,13 @@ theorem compileRowProg_sound {P : RowProg} {pubIo : List (BitVec 64)} {w : Nat �
   obtain ⟨hio, hand, _, hrd⟩ := (sat_iff_pubIo _ pubIo w).1 h
   exact ⟨hio, compileRows_sound P.tables w P.rows P.baseWords hand hrd⟩
 
-/-! ## `SlabM` — Auto-Offset Certified Monadic `SlabCircuit` Builder
+/-! ## `SlabM`: a monadic builder of `SlabCircuit`s
 
-Compositional, zero-magic-offset monadic circuit builder over `SlabCircuit`. Tracks sequential
-`nextWord`, `pubIoRev`, the AND rows `rowsRev` and the 64×64-bit multiplication rows
-`mulRowsRev` (`emitMulRow`, the circuit's `mulRows`), exposing typed wire handles (`WWord`,
-`WVec n`), monotonic row-satisfaction transport (`sat_mono`), and step-by-step soundness
-combinators (`SlabSound`, `SlabSoundPub`, `SlabM.run_sound`, `foldRangeM_sound`). A state's
+A circuit builder over `SlabCircuit` that assigns word offsets itself. Its state tracks the next
+word `nextWord`, `pubIoRev`, the AND rows `rowsRev` and the 64×64-bit multiplication rows
+`mulRowsRev` (`emitMulRow`, the circuit's `mulRows`). It gives typed wire handles (`WWord`,
+`WVec n`), transport of row satisfaction along a run (`sat_mono`), and soundness combinators
+applied step by step (`SlabSound`, `SlabSoundPub`, `SlabM.run_sound`, `foldRangeM_sound`). A state's
 rows hold (`SlabSt.RowsSat`) when its AND rows and its multiplication rows all hold. -/
 
 /-- Incremental builder state of a `SlabM` circuit. -/
@@ -878,10 +878,10 @@ theorem SlabSound.weaken {w : Nat → BitVec 64} {α : Type} {m : SlabM α} {P Q
     (hm : SlabSound w m P) (himp : ∀ a, P a → Q a) : SlabSound w m Q :=
   ⟨fun s hsat => himp _ (hm.hold s hsat)⟩
 
-/-- **Compositional Monadic Step Lemma (`SlabSound.step`).**
+/-- **The step lemma (`SlabSound.step`).**
 Given `hm : SlabSound w m P` and any continuation `k : α → SlabM β`, row satisfaction at the end of
-`m >>= k` automatically transports back to `m.run s` via `sat_mono ((k a).lawful _)` to supply `P a`
-to `hk` — in `O(1)` with zero word-offset arithmetic and zero typeclass search! -/
+`m >>= k` transports back to `m.run s` by `sat_mono ((k a).lawful _)` and supplies `P a` to `hk`;
+no word offset appears in the statement. -/
 theorem SlabSound.step {w : Nat → BitVec 64} {α β : Type}
     {m : SlabM α} {k : α → SlabM β} {P : α → Prop} {Goal : β → Prop}
     (hm : SlabSound w m P)
@@ -1594,7 +1594,7 @@ theorem turboShake1BlockFullW_sound (w : Nat → BitVec 64) {n : Nat}
     exact hout m hm⟩
 
 /-- Absorb `pfx ++ LE(msg)` (`≤ 135` bytes) in one `Keccak-p[1600,12]` block and return the
-32-byte (`WVec 4`) squeezed digest, with zero hardcoded word offsets. -/
+32-byte (`WVec 4`) squeezed digest; the builder assigns every word offset. -/
 def turboShake1BlockW {n : Nat} (pfx : List UInt8) (msg : WVec n)
     (domain : UInt8 := 0x1F) : SlabM (WVec 4) :=
   ⟨fun s =>

@@ -40,9 +40,9 @@ instance and one library call and one template hash per table entry, while a lan
 over its own ids (`Prog 64` for RISC-V) and the two plans have one key.
 
 **Measured** (`slab-plan-bench`, `PlanBench.lean`): on a census-shaped plan of 87,282 instances of
-7,970 templates the compiled key takes 0.37 s on one Mac core at load 14 to 26 (the specification
-takes 2.7 s already at 8,192 instances and grows quadratically); on the fib guest's shape (8,108
-instances, 2 templates) 12 ms against 20.9 s. The compiled time is spent building the key's
+7,970 templates the compiled key takes 0.37 s on one core (the specification takes 2.7 s already at
+8,192 instances and grows quadratically); on the fib guest's shape (8,108 instances, 2 templates)
+12 ms against 20.9 s. The compiled time is spent building the key's
 per-instance rows, which it must return.
 -/
 
@@ -464,9 +464,9 @@ theorem GSt.fresh_inv [LawfulBEq T] {lib : T → Option Tmpl} {byT : Std.HashMap
         simp [Array.getElem?_push, this, h1]
       · have : j ≠ rank.size := by omega
         simp [Array.getElem?_push, this, h2]
-      · rw [Array.getElem?_push, if_neg hg', List.getElem_append_left hjn]
+      · rw [Array.getElem?_push, ite_eq_right hg', List.getElem_append_left hjn]
         exact h3
-      · rw [Array.getElem?_push, if_neg hg']
+      · rw [Array.getElem?_push, ite_eq_right hg']
         exact h4
     · have hjn' : j = pre.length := by simp at hj; omega
       subst hjn'
@@ -624,10 +624,10 @@ theorem slotMapC_eq (ins : List Nat) (n : Nat) (base : Nat → Nat) (al : Array 
     cases hp : posOf i ins with
     | some p => simp [List.getD_eq_getElem?_getD]
     | none =>
-      simp only [hp]
+      simp only
       rw [posOf_free ins n i hi hp]
       rfl
-  · simp [List.getElem?_range, hi]
+  · simp [hi]
 
 /-! ## The groups' records -/
 
@@ -1025,7 +1025,7 @@ theorem planKeyC_eq {T : Type} [BEq T] [Hashable T] [LawfulBEq T] (lay : Layout)
     have hall : insts.all (fun i => (lib i.tmpl).isSome) = true := List.all_eq_true.2 hI.all
     have htm : tmplsOf lib insts = some (tmsOf lib insts) := by
       unfold tmplsOf
-      rw [if_pos hall]
+      rw [ite_eq_left hall]
       rfl
     obtain ⟨hL, hgood⟩ := mkInfos_spec lay (poolC insts).arr.size st.grp
     have hsz : (poolC insts).arr.size = (constPool insts).length := by
@@ -1084,7 +1084,7 @@ theorem planKeyC_eq {T : Type} [BEq T] [Hashable T] [LawfulBEq T] (lay : Layout)
             (by rw [Array.getElem?_toList]; exact h4))
       rw [hb, hLget, GInfo.slot_eq hgi]
     rw [placeC_eq hpI H insts 0 #[] #[] #[] rfl]
-    simp only [Array.toList_empty, List.map_nil, List.nil_append]
+    simp only [List.map_nil, List.nil_append]
     cases place lay lib (poolC insts).arr.toList (infos.toList.map GInfo.view) 0 [] insts with
     | none => rfl
     | some ss => exact congrArg some (keyOfC_eq _ hgood ss)

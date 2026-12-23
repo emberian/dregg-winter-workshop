@@ -344,6 +344,7 @@ import Dsig.Compiler.SlabCircuitCodec
 import Dsig.Compiler.SlabGadgets
 import Dsig.Compiler.SlabGroup
 import Dsig.Compiler.SlabKeccak
+import Dsig.Compiler.SlabAxioms
 import Dsig.Compiler.SlabDsl
 import Dsig.Compiler.Arx
 import Dsig.Compiler.ArxSkip

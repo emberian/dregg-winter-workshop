@@ -1,4 +1,5 @@
 import Dsig.Compiler.SlabCircuit
+import Dsig.Tactics.StdAxioms
 
 /-!
 # `Dsig.Compiler.SlabMask` — masks and compositions of linear-form terms
@@ -129,7 +130,7 @@ theorem SlabShiftOp.andConst?_eval {op : SlabShiftOp} {c : BitVec 64} {r : Optio
     simp only [SlabShiftOp.andSrc, Option.isNone_iff_eq_none] at this
     simp only [Option.elim, BitVec.getLsbD_zero]
     by_cases hc : c.getLsbD i
-    · rw [if_pos hc] at this; rw [this]; rfl
+    · simp only [hc, ↓reduceIte] at this; rw [this]; rfl
     · simp [hc]
   · obtain ⟨op', h', rfl⟩ := Option.map_eq_some_iff.mp h
     show (op'.eval x).getLsbD i = _
@@ -340,5 +341,9 @@ def MaskCode.low32 : MaskCode := ⟨6, 0, 31⟩
 /- The bytes 1 of a word, as `(x >> 8) & 0xFF` and as one operation. -/
 #guard ((SlabShiftOp.srl 8).andConst? 0xFF#64).map (·.map fun op => op.eval 0x1122334455667788#64) ==
   some (some 0x77#64)
+
+#assert_std_axioms MaskCode.ofBits?_bits SlabShiftOp.fit?_src SlabShiftOp.eval_of_src
+  SlabShiftOp.andConst?_eval SlabShiftOp.after?_eval SlabLin.andConst?_eval SlabLin.shift?_eval
+  SlabLin.andConst?_terms SlabLin.shift?_terms SlabShiftOp.sext32_eval
 
 end Dsig.Compiler.SlabCircuit

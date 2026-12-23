@@ -541,7 +541,7 @@ example : (planParts lib insts).map (fun p =>
     some (9, 2) := by decide
 
 /-- Under `Layout.pow2` the slot of two words keeps stride 2 and the group starts at word 2, the
-first multiple of 2 after the pool's one word: eight words, against seven laid out exactly. --/
+first multiple of 2 after the pool's one word: eight words, against seven laid out exactly. -/
 example : (planKey lib insts .pow2).map (fun K => (K.base.numWords, K.base.blocks.map (·.refs))) =
     some (8, [[.index, .affine 2 2, .affine 3 2]]) := by decide
 example : (planKey lib insts).map (fun K => (K.base.numWords, K.base.blocks.map (·.refs))) =

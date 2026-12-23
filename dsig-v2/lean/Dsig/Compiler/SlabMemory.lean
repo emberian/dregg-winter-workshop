@@ -1194,4 +1194,7 @@ theorem zero_nodup_of_lane_rows (w : Nat → Word) (n : Nat) (en key next gap : 
 
 end MemLayout
 
+#assert_std_axioms msetBlock_sat gtRows_sound gtRows_complete pairRows_sound pairRows_complete
+  MemLayout.holds_of_sat MemLayout.valid_of_sat_zero
+
 end Dsig.Compiler.SlabMemory

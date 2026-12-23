@@ -415,8 +415,8 @@ theorem ladd_unique {a b dst : Nat} {K cin : BitVec 64} (hcin : cin &&& ~~~lane1
       rw [bits (j + 1) h, laddIn_succ _ _ _ j h]
       by_cases e : (j + 1) % 16 = 0
       · simp [e, show j % 16 = 15 by omega]
-      · simp only [e, ↓reduceIte, Nat.add_sub_cancel, show j % 16 ≠ 15 by omega, decide_true, Bool.and_true,
-          c0 (j + 1) h e, Bool.xor_false, mcBit_ladd _ _ _ j (by omega), ih (by omega), BitVec.getLsbD_xor]
+      · simp only [e, ↓reduceIte, Nat.add_sub_cancel, c0 (j + 1) h e, Bool.xor_false,
+          mcBit_ladd _ _ _ j (by omega), ih (by omega), BitVec.getLsbD_xor]
         simp [show j % 16 ≠ 15 by omega]
   apply BitVec.eq_of_getLsbD_eq
   intro i hi
@@ -453,8 +453,8 @@ theorem ladd_complete {a b dst : Nat} {K cin : BitVec 64} (hcin : cin &&& ~~~lan
     rw [laddIn_succ _ _ _ j hi]
     by_cases e : (j + 1) % 16 = 0
     · simp [e, show j % 16 = 15 by omega]
-    · simp only [e, ↓reduceIte, Nat.add_sub_cancel, show j % 16 ≠ 15 by omega, decide_true, Bool.and_true,
-        c0 (j + 1) hi e, Bool.xor_false, mcBit_ladd _ _ _ j (by omega), BitVec.getLsbD_xor]
+    · simp only [e, ↓reduceIte, Nat.add_sub_cancel, c0 (j + 1) hi e, Bool.xor_false,
+        mcBit_ladd _ _ _ j (by omega), BitVec.getLsbD_xor]
       simp [show j % 16 ≠ 15 by omega]
 
 /-! ## A multiplication row determines its two result words -/
@@ -1461,4 +1461,5 @@ private def laddDemoBlock : Circuit :=
 
 end Dsig.Compiler.SlabCall
 
-#assert_std_axioms Dsig.Compiler.SlabCall.Circuit.run_eq
+#assert_std_axioms Dsig.Compiler.SlabCall.Circuit.run_eq Dsig.Compiler.SlabCall.Circuit.run_eq_on
+  Dsig.Compiler.SlabCall.Circuit.runOk_of_fast

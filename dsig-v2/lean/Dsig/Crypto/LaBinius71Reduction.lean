@@ -1034,4 +1034,6 @@ info: [IACR-AUDIT PASS] Dsig.Crypto.LaBinius71Reduction.pi2_ring_hom | axioms: s
   outerLab_grind64_not_below_2_124
 ]
 
+#assert_std_axioms slb1_committedRoot_concrete_sound rowFold_grind64_error_lt_2_128 C243_length C243_nodup
+
 end Dsig.Crypto.LaBinius71Reduction

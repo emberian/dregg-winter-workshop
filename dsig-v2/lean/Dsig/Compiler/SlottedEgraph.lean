@@ -3104,7 +3104,7 @@ example :
   · exact compilePolicyMembrane_eval_eq { valToIndex := Fp61.val } _ 1
       [Fp61.ofNat 3] [Fp61.ofNat 5] [Fp61.ofNat 2] rfl (fun r => (r, ⟨[]⟩)) []
 
-#assert_std_axioms checkEqSatCert_sound specializeRegion_eval_eq conjugateThetaNode_sound
-  hoistPrivFrozenWithBts_eval_eq hoistPrivFrozen_preserves_linearity compilePolicyMembrane_cache_length compilePolicyMembrane_two_priv
+#assert_std_axioms checkSlottedStep_sound checkEqSatCert_sound specializeRegion_eval_eq conjugateThetaNode_sound
+  hoistPrivFrozenWithBts_eval_eq hoistPrivFrozen_eval_eq hoistPrivFrozen_preserves_linearity compilePolicyMembrane_cache_length compilePolicyMembrane_two_priv
 
 end Dsig.Compiler

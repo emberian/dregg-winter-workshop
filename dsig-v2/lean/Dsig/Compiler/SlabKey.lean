@@ -1,5 +1,6 @@
 import Dsig.Compiler.SlabCall
 import Dsig.Digest50
+import Dsig.Tactics.StdAxioms
 
 /-!
 # `Dsig.Compiler.SlabKey` — which keys a node accepts for a statement
@@ -1012,5 +1013,12 @@ example : simCheck once twice ⟨#[0, 1, 2, 0], #[0, 0, 1], #[], #[]⟩ = false 
 example : once.weight < twice.weight := by decide
 
 end Small
+
+#assert_std_axioms key_sat equivalent_iff refines_of_circuit Canon.capped_bounded calls_sat_iff
+  simCheck_sound stands_of_key Stands.weaken recomputed_stands admits_recomputed_iff admits_stands
+  admit_sound admit_keeps accepts_means upgrade_stands call_linked admits_admitted admit_admits
+  committed_child committed_accepts planned_child expand_spec direct_binding plan_items planned_block
+  chain_inj root_inj reaches_registry recomputed_admitted admitted_stands follow_reaches recheck_sound
+  shown_mem root_accepts
 
 end Dsig.Compiler.SlabKey

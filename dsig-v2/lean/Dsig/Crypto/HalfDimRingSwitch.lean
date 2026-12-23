@@ -1,4 +1,5 @@
 import Dsig.Piop.Core
+import Dsig.Tactics.StdAxioms
 
 /-!
 # `Dsig.Crypto.HalfDimRingSwitch`
@@ -1035,5 +1036,17 @@ theorem falsifier_simulator_hypotheses_satisfiable :
   · intro h; exact absurd (congrFun h 0) (by decide)
 
 end LibraMask
+
+#assert_std_axioms p61_pos_and_inv2 falsifier_unbounded_quotient_forges_parity forgedQuotient_closed_form
+  falsifier_nonboolean_witness_breaks_parity bounded_parity_quotient_sound evalBase8_lt_bound
+  production_splits_wrap_free parity_quotient_exact_no_wrap falsifier_range_check_too_wide_admits_forgery
+  two_stage_ring_switch_sound linear_combiner_unique_fiber_root lambda_and_rbr_budget_arithmetic
+  coupled_libra_bridge_affine_bijection split_opcount_lt_full
+  LibraMask.libra_masked_sumcheck_simulator_bijection
+  LibraMask.known_mask_transcript_determines_witness_rounds LibraMask.limbRecover_limbOpen
+  LibraMask.perLimb_openings_recover_mask LibraMask.kronecker_opening_eq_mask_eval
+  LibraMask.eqBasisAtX_is_eq_basis LibraMask.eqBasisAtX_left_inverse
+  LibraMask.falsifier_kronecker_hides_what_limb_openings_reveal
+  LibraMask.falsifier_simulator_hypotheses_satisfiable
 
 end Dsig.Crypto.HalfDimRingSwitch
