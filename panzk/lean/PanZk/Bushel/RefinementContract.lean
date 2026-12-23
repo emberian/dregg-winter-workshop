@@ -711,7 +711,7 @@ accepted message, for `abs` to be a simulation onto `IdealVatWorld`:
 * `zk_extracts`: `ZkSlabExtractor` (`zk_prefix_spine_extracts_framed_transition`), root binding
   (`realizes_root_binding`, so `HashCollisionResistant` and commitment binding) and the spine's
   ordering rules make every `immediateZk` message a sequence of ideal steps;
-* `optimistic_extracts`: **given a watcher and the data**, the court's rules make every
+* `optimistic_extracts`: given a watcher and the data, the court's rules make every
   optimistic message either a sequence of ideal steps or a forfeiture of at least its bond;
 * `cert_admits`: the spine accepts no message whose grade does not admit its value at risk. -/
 structure IntegrityCarriers (B : Behaviors) (R : RealSystem)

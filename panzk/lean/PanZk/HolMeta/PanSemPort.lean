@@ -626,7 +626,7 @@ operations inside a standard HOL model `M : Model` (such as `linkModel D V`
 produced by `linkFastSem_bool` on the verified Pancake OpenTheory closure).
 
 Every carrier lives in `semTy M.var M.op _` at the exact HOL type of `panSem`,
-and `holEvaluate` is literally `M.const holPanSemEvaluateName .undef _`! -/
+and `holEvaluate` is literally `M.const holPanSemEvaluateName .undef _`. -/
 structure PanSemRep (M : Model) where
   -- HOL types inside `M`
   tyProg : HolType
@@ -1595,9 +1595,9 @@ theorem andStdTy_of_instSigTm {D : List LinkDef} (hnb : NoBaseRedef D) :
     simp only [forgetAll, Term.mk.injEq, TKind.abs.injEq] at hft
     exact ⟨trivial, andStdTy_of_instSigTm hnb x hft.2.2.1 hi.2⟩
 
-/-- **Semantic soundness of `splitHolAnd`**: in ANY `StdBase M` model, if `Holds M t` and `AndStdTy t`
-(every `HOL4.bool./\` leaf has erased type `bool -> bool -> bool`), then EVERY extracted conjunct
-`c ∈ splitHolAnd t` holds in `M` (`Holds M c`)! -/
+/-- **Semantic soundness of `splitHolAnd`**: in any `StdBase M` model, if `Holds M t` and `AndStdTy t`
+(every `HOL4.bool./\` leaf has erased type `bool -> bool -> bool`), then every extracted conjunct
+`c ∈ splitHolAnd t` holds in `M` (`Holds M c`). -/
 theorem splitHolAnd_holds {M : Model} (hStd : StdBase M) :
     (t : Term) → AndStdTy t → Holds M t → ∀ c, c ∈ splitHolAnd t → Holds M c
   | .mk i (.app (.mk i1 (.app (.mk i2 (.const n .undef ty2)) a ty1)) b ty), hand, ht, c, hc => by
@@ -1685,11 +1685,11 @@ def checkPanSemEvaluateExport (th : Thm) : Bool :=
     clauses.length == expectedEvaluateCtors.length &&
       (expectedEvaluateCtors.zip clauses).all fun (c, cl) => checkEvaluateClauseHead c cl
 
-/-- **Verified clause extraction from `linkFastSem` exports (`checkPanSemEvaluateExport_clauses_hold`)**:
+/-- Verified clause extraction from `linkFastSem` exports:
 when an exported theorem `th` of `panSem.ot.art` passes `checkPanSemEvaluateExport th = true`
 (no hypotheses, all 20 defining clauses present) and is verified in `linkModel D V` (`Sat [forgetThm th]`,
-`InstSigTm (sigOf D) (forgetAll th.concl)`, `NoBaseRedef D`), EVERY ONE of the 20 extracted clauses
-in `splitHolAnd (forgetAll th.concl)` holds in `linkModel D V` under every valuation `φ`! -/
+`InstSigTm (sigOf D) (forgetAll th.concl)`, `NoBaseRedef D`), every one of the 20 extracted clauses
+in `splitHolAnd (forgetAll th.concl)` holds in `linkModel D V` under every valuation `φ`. -/
 theorem checkPanSemEvaluateExport_clauses_hold {D : List LinkDef}
     (hwf : LinkDAGWF [] [] D) (hnb : NoBaseRedef D) (V : NeVar) {th : Thm}
     (hchk : checkPanSemEvaluateExport th = true)
@@ -1744,7 +1744,7 @@ private def ppOpt (a : HolType) : HolType := .mk 0 (.op ⟨["panPort", "option"]
 private def ppList (a : HolType) : HolType := .mk 0 (.op ⟨["panPort", "list"]⟩ .undef [a])
 
 /-- Total Pancake evaluator (returning `(some .Error, s)` on `ShMemLoad`/`ShMemStore`)
-used ONLY to witness non-vacuity of `PanEvaluateEquations`. -/
+used only to witness non-vacuity of `PanEvaluateEquations`. -/
 private def panEvalTotalGo (prog : Pan.Prog) (s : PanState) : Option PanResult × PanState :=
   match prog with
   | .Skip | .Annot _ _ => (none, s)
@@ -2604,7 +2604,7 @@ theorem pan_evaluate_port_nonvacuous :
 
 Removes the hardcoded `deterministicOracle` restriction on `ExtCall` (closing Link 5 of the
 semantic zkVM chain) so typed coprocessor FFI (`@sha256`, `@blake3`, `@chacha20_poly1305`,
-`@dfa`, `@merkle_verify`) is covered directly by the HOL4 `panSem.evaluate` ↔ Lean port theorem! -/
+`@dfa`, `@merkle_verify`) is covered directly by the HOL4 `panSem.evaluate` ↔ Lean port theorem. -/
 
 /-- An arbitrary functional FFI oracle matching `PanZk.Pancake.Machine.deterministicOracle`. -/
 abbrev FfiOracle := Nat → Name → List Word8 → List Word8 → OracleResult
@@ -2895,7 +2895,7 @@ decreasing_by
   all_goals try subst hp
   pan_dec_lex
 
-/-- A `noExtCall` program executes identically under EVERY `FfiOracle` (in particular, any pure /
+/-- A `noExtCall` program executes identically under every `FfiOracle` (in particular, any pure /
 memory / control-flow / call / subword Pancake program agrees across all FFI oracles). -/
 def noExtCall : Pan.Prog → Prop
   | .Skip | .Annot _ _ | .Assign _ _ _ | .Store _ _ | .Store32 _ _ | .StoreByte _ _
@@ -3307,10 +3307,10 @@ decreasing_by
   all_goals try subst h
   pan_dec_lex
 
-/-- **Parameterized FFI oracle port theorem (`pan_evaluate_port_oracle_extCall`)**: for ANY typed
+/-- Parameterized FFI oracle port theorem: for any typed
 coprocessor FFI oracle `oracle : FfiOracle` (e.g. `@sha256`, `@blake3`, `@chacha20_poly1305`,
 `@dfa`, `@merkle_verify`) and any `PanSemRep M` whose HOL `ExtCall` equation uses `oracle`,
-`evalWithOracle oracle (.ExtCall fn p1 l1 p2 l2) s` agrees bit-for-bit with `R.holEvaluate`! -/
+`evalWithOracle oracle (.ExtCall fn p1 l1 p2 l2) s` agrees bit-for-bit with `R.holEvaluate`. -/
 theorem pan_evaluate_port_oracle_extCall (M : Model) (R : PanSemRep M) (oracle : FfiOracle)
     (hExt : ∀ fn p1 l1 p2 l2 s,
       R.holEvaluate (R.pair (R.encProg (.ExtCall fn p1 l1 p2 l2)) (R.encState s)) =
@@ -3342,7 +3342,7 @@ theorem pan_evaluate_port_oracle_extCall (M : Model) (R : PanSemRep M) (oracle :
 
 /-- **Oracle-parameterized port corollary for `noExtCall` programs**: any `noShMem` + `noExtCall`
 Pancake program (including Twist RAM, `θ`-loops, multi-function calls, and subword accesses)
-evaluates identically under `evalWithOracle oracle` and `R.holEvaluate` for ANY `oracle`! -/
+evaluates identically under `evalWithOracle oracle` and `R.holEvaluate` for any `oracle`. -/
 theorem pan_evaluate_port_oracle_noExtCall (M : Model) (R : PanSemRep M)
     (hEqs : PanEvaluateEquations M R) (oracle : FfiOracle)
     (p : Pan.Prog) (s : PanState)

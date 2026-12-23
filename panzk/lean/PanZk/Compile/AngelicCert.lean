@@ -5,38 +5,22 @@ import PanZk.Tactics.RegionSimp
 import Dsig.Tactics.StdAxioms
 
 /-!
-# Verified Semantic zkVM Angelic Certificates & Multi-Word Arithmetic (`AngelicCert`)
+# `AngelicCert`: 256-bit arithmetic, Farkas certificates and Merkle paths as Pancake programs
 
-Builds three end-to-end verified, composable Pancake zkVM primitives over the real `TwistRam`
-and `AppGlue` compilation pipelines:
+Three programs that check a guessed witness, compiled through `TwistRam` or `AppGlue`.
 
-1. **Verified Multi-Word `u256` Arithmetic & Structured Twist-RAM Record Views**:
-   - Exact 4-limb (`U256`) ripple-carry addition (`u256AddStmt`, `u256AddStmt_sound`), ripple-borrow
-     subtraction (`u256SubStmt`, `u256SubStmt_sound`), and unsigned `<` comparison
-     (`u256Sub_borrow_iff_lt`).
-   - Non-overlapping typed Twist-RAM `RecordLayout` (`u64`, `u256`, `bytes32`, `slice`) and
-     `u256RecordAdd_twistRam_binary_sound`, proving end-to-end `GF(2)` binary gate table +
-     `TwistRealizes` soundness into `Crep.evaluate`!
-   - Angelic `@witness` 256-bit modular reduction (`u256ModReduce_sound`) plus negative falsifier
-     (`u256_mod_forged_remainder_ge_modulus_rejected`).
-
-2. **Verified Angelic `@farkas_cert` Linear-Infeasibility Certificates**:
-   - Self-contained integer Farkas lemma (`farkas_cert_infeasible`) over arbitrary `m × n` integer
-     matrices `A : Fin m → Fin n → Int`, `b : Fin m → Int`.
-   - Overflow-free signed 64-bit Pancake checker (`farkasCheckStmt`) over Twist RAM with explicit
-     witness bound `y_i < 2^16` (`farkas_no_wraparound`), proved sound end-to-end through
-     `TwistRam.twistRam_binary_sound` (`farkas_twistRam_binary_sound`).
-   - Descriptive negative falsifier (`farkas_unbounded_witness_wraparound_forges_feasible_system`)
-     demonstrating that omitting the `y_i < 2^16` range guard allows a malicious prover to forge
-     `yᵀ A ≡ 0 (mod 2^64)` and signed `yᵀ b <s 0` on a **feasible** system (`2x ≤ 1`, `x = 0`)!
-
-3. **Verified Angelic `@merkle_verify` Inclusion Proofs in Pancake `AppGlue`**:
-   - Parameterized `GlueProgram` (`merkleVerifyProg hashKind depth`) supporting `@sha256` and
-     `@blake3`, with angelic `@witness` direction bits (`dir_d ∈ {0, 1}`), branchless constant-time
-     conditional swap, and 1-line typed FFI per level.
-   - End-to-end soundness (`merkle_verify_angelic_sound`) via `AppGlue.angelic_witness_sound`:
-     accepting externalized run ⟹ `∃ idx siblings, idx < 2^depth ∧ merkleRoot H idx leaf siblings = pubRoot`.
-   - Descriptive negative falsifier (`merkle_flipped_direction_bit_rejected`).
+* **`u256`.** Four-limb addition, subtraction and comparison (`u256Add_spec`, `u256Sub_spec`,
+  `u256Sub_borrow_iff_lt`), record layouts in RAM (`RecordLayout`), and
+  `u256RecordAdd_twistRam_binary_sound`: a satisfied binary gate table with a consistent RAM gives a run of
+  `Crep.evaluate`. Modular reduction guesses quotient and remainder (`u256ModReduce_sound`); a remainder at least
+  the modulus is refused (`u256_mod_forged_remainder_ge_modulus_rejected`).
+* **Farkas.** A nonnegative combination of `A x ≤ b` with `yᵀ A = 0` and `yᵀ b < 0` shows there is no solution
+  (`farkas_cert_infeasible`). `farkasCheckStmt` checks one in signed 64-bit arithmetic, which does not wrap when
+  `y_i < 2^16` (`farkas_sum_in_bounds`, `farkas_twistRam_binary_sound`). Without that bound a wrapped
+  certificate passes for a feasible system (`farkas_unbounded_witness_wraparound_forges_feasible_system`).
+* **Merkle paths.** `merkleVerifyProg hashKind depth` over SHA-256 or BLAKE3, with guessed direction bits and a
+  branch-free swap. `merkle_verify_angelic_sound`: an accepting run gives an index below `2^depth` and siblings that
+  hash to the public root.
 -/
 
 namespace PanZk.Compile.AngelicCert
@@ -220,7 +204,7 @@ theorem u256Sub_spec (a b : U256) :
       2 ^ 256 * (if r3.2 then 1 else 0)
   omega
 
-/-- The borrow-out bit of `u256Sub a b` is `true` iff `a < b` as unsigned 256-bit integers! -/
+/-- The borrow-out bit of `u256Sub a b` is `true` iff `a < b` as unsigned 256-bit integers. -/
 theorem u256Sub_borrow_iff_lt (a b : U256) :
     (u256Sub a b).2 = true ↔ a.toNat < b.toNat := by
   have hspec := u256Sub_spec a b
@@ -229,10 +213,10 @@ theorem u256Sub_borrow_iff_lt (a b : U256) :
   have hbl := b.toNat_lt
   cases hb : (u256Sub a b).2 <;> simp [hb] at hspec ⊢ <;> omega
 
-/-- **Angelic `@witness` 256-bit modular reduction soundness:**
+/-- Angelic `@witness` 256-bit modular reduction soundness:
 given public modulus `M` (`M > 0`), dividend `x`, and angelic witness `(q, r)` with no-overflow
 product `p = q * M` verified by `u256Sub r M` having borrow `true` (`r < M`) and
-`u256Add p r = (x, false)`, the remainder and quotient are uniquely `x % M` and `x / M`! -/
+`u256Add p r = (x, false)`, the remainder and quotient are uniquely `x % M` and `x / M`. -/
 theorem u256ModReduce_sound (x M p r : U256) (q : Nat)
     (hp : p.toNat = q * M.toNat)
     (hlt : (u256Sub r M).2 = true)
@@ -248,8 +232,8 @@ theorem u256ModReduce_sound (x M p r : U256) (q : Nat)
   · have hMpos : 0 < M.toNat := by omega
     rw [hx, Nat.add_mul_div_left _ _ hMpos, Nat.div_eq_of_lt hrm, Nat.zero_add]
 
-/-- **Descriptive negative falsifier:** if a prover supplies a forged remainder `r ≥ M`
-(e.g. `r = M` with quotient `q - 1`), the `u256Sub r M` borrow check strictly rejects (`false`)! -/
+/-- Descriptive negative falsifier: if a prover supplies a forged remainder `r ≥ M`
+(e.g. `r = M` with quotient `q - 1`), the `u256Sub r M` borrow check strictly rejects (`false`). -/
 theorem u256_mod_forged_remainder_ge_modulus_rejected (M r : U256) (hge : M.toNat ≤ r.toNat) :
     (u256Sub r M).2 = false := by
   cases hb : (u256Sub r M).2
@@ -314,7 +298,7 @@ def adcLimbStmt (a b dst carry tmp : Nat) : FStmt :=
 
 /-- Verified Pancake `FStmt` that loads two `U256` fields (`aOff`, `bOff`) from Twist RAM,
 computes their exact 256-bit sum + carry, and stores the 4 result limbs at `outOff` and the
-1-bit carry at `carryOff`! -/
+1-bit carry at `carryOff`. -/
 def u256RecordAddStmt (aOff bOff outOff carryOff : Nat) : FStmt :=
   seqAll [
     -- Load `a[0..3]` into regs `1..4`
@@ -435,9 +419,9 @@ private theorem mexec_storeCell (L : Layout) (c src : Nat) (s s' : MSt)
     Bool.and_true]
   exact ⟨trivial, trivial, trivial⟩
 
-/-- **Exact `u256` Twist-RAM record adder execution theorem (`u256RecordAdd_mexec`):**
+/-- Exact `u256` Twist-RAM record adder execution theorem:
 running `u256RecordAddStmt` on any Twist-RAM state with disjoint `outOff..outOff+3` and `carryOff`
-within bounds writes the exact 256-bit sum `a + b` and 1-bit carry to Twist RAM! -/
+within bounds writes the exact 256-bit sum `a + b` and 1-bit carry to Twist RAM. -/
 theorem u256RecordAdd_mexec (L : Layout) (aOff bOff outOff carryOff : Nat) (s : MSt)
     (hb : s.vars.getD 0 0 = L.base)
     (hvars : u256RecordAddVars ≤ s.vars.length)
@@ -454,7 +438,7 @@ theorem u256RecordAdd_mexec (L : Layout) (aOff bOff outOff carryOff : Nat) (s : 
     (readU256Mem s'.mem outOff).toNat + 2 ^ 256 * (s'.mem.getD carryOff 0).toNat =
       a.toNat + b.toNat := by
   unfold u256RecordAddVars at hvars
-  -- Unfold step-by-step via our clean load / adcLimb / store lemmas!
+  -- Unfold step-by-step via our clean load / adcLimb / store lemmas.
   let s1 := mexec L (.assign 1 (.load (cellAddrExpr 0 (aOff + 0)))) true s
   have hl1 := mexec_loadCell L 1 (aOff + 0) s s1 rfl hb (by omega) (by omega) hfit
   have hb1 : s1.vars.getD 0 0 = L.base := by rw [hl1.2.2.2.2 0 (by omega), hb]
@@ -655,10 +639,10 @@ theorem u256RecordAdd_mexec (L : Layout) (aOff bOff outOff carryOff : Nat) (s : 
   rw [houtEq, hcarEq, boolWord_toNat]
   exact u256Add_spec (readU256Mem s.mem aOff) (readU256Mem s.mem bOff)
 
-/-- **End-to-End Twist-RAM Binary Gate Table Soundness for `u256` Record Addition:**
+/-- End-to-End Twist-RAM Binary Gate Table Soundness for `u256` Record Addition:
 Whenever the compiled `GF(2)` binary gate table of `twistRegion L.nvars (u256RecordAddStmt ...)`
 is satisfied together with `TwistRealizes`, `Crep.evaluate` executes cleanly AND the final
-Twist-RAM memory holds the exact 256-bit sum and carry! -/
+Twist-RAM memory holds the exact 256-bit sum and carry. -/
 theorem u256RecordAdd_twistRam_binary_sound (L : Layout) (amb : CrepState)
     (aOff bOff outOff carryOff : Nat)
     (sIn sOut : TSt) (resps : Nat → Word) (memInit : List Word)
@@ -700,7 +684,7 @@ theorem u256RecordAdd_twistRam_binary_sound (L : Layout) (amb : CrepState)
   obtain ⟨memFinal, hlen, hmatch, hcrep⟩ :=
     twistRam_binary_sound L amb p sIn sOut resps memInit tr inc hwf hinV houtV hmemLen hmemLt
       outW houtLt o x y hsat hio hOutVars hOutClk hOutOk hTwist
-  -- By `mexec_sound` + `Crep.evaluate` determinism, `memFinal` equals the `mexec` final memory!
+  -- By `mexec_sound` + `Crep.evaluate` determinism, `memFinal` equals the `mexec` final memory.
   let s0 : MSt := withMem { sIn with ok := true } memInit
   have h0_shaped : s0.Shaped L := ⟨hinV, hmemLen⟩
   have hmex := u256RecordAdd_mexec L aOff bOff outOff carryOff s0 hbase (by simp [s0, withMem, hinV]; exact hvars)
@@ -793,9 +777,9 @@ theorem finSum_abs_bound : ∀ (k : Nat) (B : Int) (f : Fin k → Int),
     have hneg : -((k : Int) + 1) * B = -(((k : Int) + 1) * B) := Int.neg_mul _ _
     omega
 
-/-- **Pure Mathematical Integer Farkas Lemma (`farkas_cert_infeasible`):**
+/-- Pure Mathematical Integer Farkas Lemma:
 if `y ≥ 0` satisfies `yᵀ A = 0` and `yᵀ b < 0`, then the linear inequality system `A x ≤ b`
-has NO integer solution `x : Fin n → Int`! -/
+has no integer solution `x : Fin n → Int`. -/
 theorem farkas_cert_infeasible (m n : Nat) (A : Fin m → Fin n → Int) (b : Fin m → Int)
     (y : Fin m → Nat)
     (hCol : ∀ j : Fin n, finSum m (fun i => (y i : Int) * A i j) = 0)
@@ -856,7 +840,7 @@ theorem intToWord_slt_zero_iff (z : Int) (hlo : -(2 ^ 63 : Int) ≤ z) (hhi : z 
   simp
 
 /-- Range bound guaranteeing zero 64-bit signed wraparound during Farkas accumulation:
-`m < 2^16`, `|coeff i| < 2^16`, and `y_i < 2^16` ⟹ `|∑ y_i * coeff_i| < 2^48 < 2^63`! -/
+`m < 2^16`, `|coeff i| < 2^16`, and `y_i < 2^16` ⟹ `|∑ y_i * coeff_i| < 2^48 < 2^63`. -/
 theorem farkas_sum_in_bounds (k : Nat) (hk : k < 2 ^ 16)
     (y : Fin k → Nat) (hy : ∀ i, y i < 2 ^ 16)
     (c : Fin k → Int) (hc : ∀ i, -(2 ^ 16 : Int) < c i ∧ c i < 2 ^ 16) :
@@ -916,13 +900,13 @@ def farkasColsStmt (m : Nat) : (k : Nat) → (Fin m → Fin k → Int) → FStmt
       (.seq (farkasDotStmt m (fun i => A i ⟨k, Nat.lt_succ_self k⟩))
         (.assign 1 (.op .Or (.var 1) (.var 2))))
 
-/-- **Complete Twist-RAM Pancake `@farkas_cert` Checker (`farkasCheckStmt`):**
+/-- Complete Twist-RAM Pancake `@farkas_cert` Checker:
 reads the prover's angelic dual witness `y_0 .. y_{m-1}` from Twist RAM cells `0..m-1`, enforces
 1. `err := 0`
-2. range guard `∀ i < m, y_i < 2^16` (preventing `mod 2^64` wraparound forgery!)
+2. range guard `∀ i < m, y_i < 2^16` (preventing `mod 2^64` wraparound forgery)
 3. `∀ j < n, ∑_i y_i * A_{i,j} = 0`
 4. signed `∑_i y_i * b_i <s 0`
-leaving `0` in register `1` (`err`) iff all checks pass! -/
+leaving `0` in register `1` (`err`) iff all checks pass. -/
 def farkasCheckStmt (m n : Nat) (A : Fin m → Fin n → Int) (b : Fin m → Int) : FStmt :=
   seqAll [
     .assign 1 (.const 0),
@@ -1094,10 +1078,10 @@ private theorem mexec_farkasCols (L : Layout) (m : Nat) :
       have heq : j = ⟨k, Nat.lt_succ_self k⟩ := Fin.ext hjeq
       rw [heq]; exact hk0
 
-/-- **Exact Pancake Execution Soundness for `@farkas_cert` (`farkasCheck_mexec_sound`):**
+/-- Exact Pancake Execution Soundness for `@farkas_cert`:
 If `farkasCheckStmt m n A b` accepts (`vars[1] = 0`) on Twist RAM containing the prover's angelic
 witness `y_0 .. y_{m-1}` (with matrix/RHS coefficients `< 2^16` and `m < 2^16`), then the integer
-linear system `A x ≤ b` is mathematically UNSATISFIABLE over `ℤ`! -/
+linear system `A x ≤ b` is mathematically UNSATISFIABLE over `ℤ`. -/
 theorem farkasCheck_mexec_sound (L : Layout) (m n : Nat)
     (A : Fin m → Fin n → Int) (b : Fin m → Int) (s : MSt)
     (hmLt : m < 2 ^ 16)
@@ -1148,10 +1132,10 @@ theorem farkasCheck_mexec_sound (L : Layout) (m n : Nat)
     exact (intToWord_slt_zero_iff _ hbd.1 hbd.2).mp hslt
   exact farkas_cert_infeasible m n A b y hColExact hRhsExact
 
-/-- **End-to-End Twist-RAM Binary Gate Table Soundness for `@farkas_cert`:**
+/-- End-to-End Twist-RAM Binary Gate Table Soundness for `@farkas_cert`:
 Whenever the compiled `GF(2)` binary gate table of `twistRegion L.nvars (farkasCheckStmt m n A b)`
 is satisfied together with `TwistRealizes` and outputs `ok = 1`, `errVar (reg 1) = 0`, the integer
-linear system `A x ≤ b` is mathematically UNSATISFIABLE over `ℤ`! -/
+linear system `A x ≤ b` is mathematically UNSATISFIABLE over `ℤ`. -/
 theorem farkas_twistRam_binary_sound (L : Layout) (amb : CrepState)
     (m n : Nat) (A : Fin m → Fin n → Int) (b : Fin m → Int)
     (sIn sOut : TSt) (resps : Nat → Word) (memInit : List Word)
@@ -1232,21 +1216,21 @@ theorem farkas_twistRam_binary_sound (L : Layout) (amb : CrepState)
     (by simp [s0, withMem, hmemLen]; exact hfit)
     (hvEq.trans hErrZero)
 
-/-- **Descriptive Negative Falsifier (`farkas_unbounded_witness_wraparound_forges_feasible_system`):**
-WITHOUT the `y_i < 2^16` range guard, the feasible `1 × 1` system `2·x ≤ 1` (satisfied by `x = 0`)
+/-- Descriptive Negative Falsifier:
+without the `y_i < 2^16` range guard, the feasible `1 × 1` system `2·x ≤ 1` (satisfied by `x = 0`)
 admits a malicious 64-bit witness `y = 2^63` (`0x8000_0000_0000_0000`) such that
 `y * 2 = 0 (mod 2^64)` AND signed `y * 1 = -2^63 <s 0`, forging a false "infeasibility proof"
-on a feasible linear system! This proves the range guard in `farkasCheckStmt` is mathematically
+on a feasible linear system. This proves the range guard in `farkasCheckStmt` is mathematically
 load-bearing. -/
 theorem farkas_unbounded_witness_wraparound_forges_feasible_system :
     let A : Fin 1 → Fin 1 → Int := fun _ _ => 2
     let b : Fin 1 → Int := fun _ => 1
     let yForged : Word := BitVec.ofNat 64 (2 ^ 63)
-    -- 1. System is genuinely feasible (`x = 0` satisfies `2 * 0 ≤ 1`)
+    -- 1. System is feasible (`x = 0` satisfies `2 * 0 ≤ 1`)
     (∃ x : Fin 1 → Int, ∀ i : Fin 1, finSum 1 (fun j => A i j * x j) ≤ b i) ∧
     -- 2. Forged unbounded `y = 2^63` fools both modular checks (`y * A ≡ 0` and signed `y * b <s 0`)
     (yForged * intToWord (A 0 0) = 0 ∧ wordCmp .Less (yForged * intToWord (b 0)) 0 = true) ∧
-    -- 3. Our range guard `y < 2^16` catches and rejects the forgery!
+    -- 3. Our range guard `y < 2^16` catches and rejects the forgery.
     wordCmp .Lower yForged (BitVec.ofNat 64 (2 ^ 16)) = false := by
   refine ⟨⟨fun _ => 0, fun _ => by simp [finSum]⟩, ⟨by decide, by decide⟩, by decide⟩
 
@@ -1298,7 +1282,7 @@ theorem branchless_cswap_spec (cur sib b : Word) (hb : b >>> 1 = 0) :
 2. load `cur[0..3]` from cells `0..3` into regs `2..5` and `sib_d[0..3]` from `16+4*d..16+4*d+3` into `6..9`
 3. compute `mask := 0 - dir_d` in reg `10`
 4. store branchless conditional swap `(left || right)` into hash input buffer cells `4..11`
-5. 1-line typed coprocessor FFI (`@sha256` or `@blake3`) hashing cells `4..11` into cells `0..3`! -/
+5. 1-line typed coprocessor FFI (`@sha256` or `@blake3`) hashing cells `4..11` into cells `0..3`. -/
 def merkleLevelStmts (hashKind : CoprocKind) (d : Nat) : List GlueStmt :=
   let dirReg := 11 + d
   let sibBase := 16 + 4 * d
@@ -1334,9 +1318,9 @@ def merkleFinalCheckStmts : List GlueStmt :=
     .assertEq (.var 5) (.var 9)
   ]
 
-/-- **Verified Angelic `@merkle_verify` `GlueProgram` (`merkleVerifyProg`):**
-Works for ANY 64-byte → 32-byte hash coprocessor (`CoprocKind.sha256 64` or `CoprocKind.blake3 64`)
-and arbitrary `depth : Nat`! -/
+/-- Verified Angelic `@merkle_verify` `GlueProgram`:
+Works for any 64-byte → 32-byte hash coprocessor (`CoprocKind.sha256 64` or `CoprocKind.blake3 64`)
+and arbitrary `depth : Nat`. -/
 def merkleVerifyProg (hashKind : CoprocKind) (depth : Nat) : GlueProgram :=
   let body := merkleLevelsFrom hashKind 0 depth ++ merkleFinalCheckStmts
   let firstReq := 11 + depth
@@ -1550,7 +1534,7 @@ private theorem ffiStep_mem_eq (H : Nat → List Word → List Word) (L : Layout
 
 /-- Helper: one `merkleLevelStmts` execution updates cells `0..3` to
 `merkleStep (H hashKind.callId) (dir_d == 1) cur sib_d`, preserving all cells `≥ 12` and all
-witness registers `11 + j` (`j > d`)! -/
+witness registers `11 + j` (`j > d`). -/
 private theorem merkleLevel_sound (H : Nat → List Word → List Word) (hashKind : CoprocKind)
     (hHlen : ∀ xs, xs.length = 8 → (H hashKind.callId xs).length = 4)
     (L : Layout) (depth d q r : Nat) (s : MSt)
@@ -1578,7 +1562,7 @@ private theorem merkleLevel_sound (H : Nat → List Word → List Word) (hashKin
     by_cases hz : s.vars.getD (11 + d) 0 = 0
     · exact Or.inl hz
     · exact Or.inr ((hcswap_dir 0 0).2 hz).1
-  -- Step through the 19 statements of `merkleLevelStmts` cleanly (without unfolding `hall`!)
+  -- Step through the 19 statements of `merkleLevelStmts` cleanly (without unfolding `hall`)
   -- Step 0: witness (writes only reg 1)
   let t0 := (GlueStmt.witness (11 + d) (.shift .Lsr (.var (11 + d)) 1) |>.lowerOne 0 1 q r).exec H L s
   have ht0_mem : t0.mem = s.mem := rfl
@@ -2058,11 +2042,11 @@ private theorem merkleFinalCheck_sound (H : Nat → List Word → List Word) (L 
   rw [hc0, hr0] at h0; rw [hc1, hr1] at h1; rw [hc2, hr2] at h2; rw [hc3, hr3] at h3
   simp only [slice4, h0, h1, h2, h3]
 
-/-- **End-to-End Angelic `@merkle_verify` Soundness (`merkle_verify_angelic_sound`):**
-For ANY 64-byte → 32-byte hash coprocessor (`@sha256` or `@blake3`) and ANY tree `depth : Nat`,
+/-- End-to-End Angelic `@merkle_verify` Soundness:
+For any 64-byte → 32-byte hash coprocessor (`@sha256` or `@blake3`) and any tree `depth : Nat`,
 if an externalized run of `merkleVerifyProg hashKind depth` accepts (`run ... = true`, `ok = true`,
 `resultVar = 0`), then there exist an angelic leaf index `idx < 2^depth` and `depth` 4-word
-siblings such that `merkleRoot (H hashKind.callId) idx leaf siblings = pubRoot`! -/
+siblings such that `merkleRoot (H hashKind.callId) idx leaf siblings = pubRoot`. -/
 theorem merkle_verify_angelic_sound (H : Nat → List Word → List Word)
     (hashKind : CoprocKind) (depth : Nat)
     (hin : hashKind.inWords = 8) (hout : hashKind.outWords = 4)
@@ -2125,10 +2109,10 @@ theorem merkle_verify_angelic_sound (H : Nat → List Word → List Word)
   rw [setMem_mem] at hroot
   rw [← hroot, hfinEq, hpubEq]
 
-/-- **Descriptive Negative Falsifier (`merkle_flipped_direction_bit_rejected`):**
+/-- Descriptive Negative Falsifier:
 For a non-commutative compression function `H` (distinguishing `leaf || sib` from `sib || leaf`),
 flipping the angelic direction bit (`0` → `1`) on a depth-1 Merkle proof causes the computed root
-to diverge from `pubRoot`, so `merkleVerifyProg` cannot accept! -/
+to diverge from `pubRoot`, so `merkleVerifyProg` cannot accept. -/
 theorem merkle_flipped_direction_bit_rejected :
     let H : List Word → List Word := fun xs => [xs.getD 0 0, xs.getD 4 0, 0, 0]
     let leaf : List Word := [1, 0, 0, 0]

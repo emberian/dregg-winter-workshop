@@ -20,7 +20,7 @@ article closure that links via `linkValidate` with only those axioms open.
     until linking. On any non-instance type `T`, `dval` and `holConst` explicitly fall back to an
     arbitrary element (`DefModel.dval_eq_fallback_of_not_inst`, `BaseModel.holConst_fallback_of_none`;
     see `DefModel.nonInstance_dval_ignores_definition`).
-  - `linked_bool` covers the **constant-definition-only syntactic relabeling** linker
+  - `linked_bool` covers the constant-definition-only syntactic relabeling linker
     (`LinkCheck.linkValidate` over `tdModel holBase V`, which rejects `defineTypeOp` type
     definitions). It additionally guarantees (`InstAt (envOf L)` AND `PrimInstAt`) that every
     defined AND primitive/base constant leaf in every exported theorem occurs at an instance of its
@@ -28,7 +28,7 @@ article closure that links via `linkValidate` with only those axioms open.
   - For multi-article closures with `defineTypeOp` type definitions (such as the 99 Pancake
     articles and 8 Candle articles), `panzk-art --link` runs the full provenance-blind semantic
     linker `LinkFastSem.linkFastSem` over `linkModel (eLD Dx) V` (`LinkFastSem.linkFastSem_bool`
-    and `LinkFastSem.linkFastSem_residual_sound`), NOT `linkValidate`.
+    and `LinkFastSem.linkFastSem_residual_sound`), not `linkValidate`.
 -/
 
 namespace PanZk.HolMeta
@@ -296,7 +296,7 @@ theorem linked_bool {arts : List (String × Report)}
   rw [hq']
   exact sat_mem (boolDefs_sat V) (List.mem_map_of_mem (f := fun b => (([] : List Term), b)) hbm)
 
-/-- Strengthening of `linked_bool`: EVERY constant leaf (both defined constants in `envOf L` AND
+/-- Strengthening of `linked_bool`: every constant leaf (both defined constants in `envOf L` AND
 base/primitive constants from `primPat`) in every relabeled export satisfies `AllConstInst`,
 guaranteeing that `dval` and `holConst` never hit their non-instance fallback on any exported
 theorem. -/

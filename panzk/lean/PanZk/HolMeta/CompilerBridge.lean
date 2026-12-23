@@ -8,35 +8,21 @@ import PanZk.Zkvm.AppGlue
 import Dsig.Tactics.StdAxioms
 
 /-!
-# End-to-End HOL4 `panSem.evaluate` ↔ Real Compiler Bridge (`CompilerBridge`)
+# HOL4's `panSem.evaluate` and the Lean compiler
 
-Connects `PanZk.HolMeta.PanSemPort` (`HOL4.panSem.evaluate` inside any standard HOL model `M`
-with representation `R : PanSemRep M` satisfying `PanEvaluateEquations M R`) directly to EVERY
-actual Pancake compiler construct emitted by the `panzk` toolchain:
+`PanSemPort` relates `HOL4.panSem.evaluate`, read in a HOL model `M` with a representation `R : PanSemRep M`
+satisfying `PanEvaluateEquations M R`, to the Lean `Pan.evaluate`. This file composes that with each compiler theorem:
 
-1. **Parameterless & parameterized Pancake entries with structured `θ`-loops**
-   (`hol_panSem_entry_sound`, `hol_panSem_params_sound`): composes `pan_evaluate_port` with
-   `PanCorrect.pan_sound` / `PanCorrect.pan_params_sound` (`entryRegion` / `compileRegion`).
-2. **Multi-function acyclic `Call`/`DecCall` graphs** (`hol_panSem_callInline_sound`): composes
-   `pan_evaluate_port` with `CallInline.pan_inline_sound`.
-3. **First-class `O(1)` Twist-RAM event ports** (`hol_panSem_twistRam_sound`,
-   `hol_panSem_twistRam_binary_sound`): composes `pan_evaluate_port` + `compile_prog_correct` with
-   `TwistRam.twistRam_sound` (`F_p` descriptor) and `TwistRam.twistRam_binary_sound` (`GF(2)`
-   binary gate table) + `Dsig.Piop.Twist.twist_identities_iff`.
-4. **Subword memory loads and stores (`LoadByte`, `StoreByte`, `Load32`, `Store32`)** over Twist
-   RAM (`hol_panSem_subword_twist_sound`).
-5. **Angelic `@witness` certificates & parameterized typed FFI** (`hol_panSem_appGlue_witness_sound`):
-   composes `AppGlue.angelic_witness_sound` with `PanSemPort.pan_evaluate_port_oracle_extCall` for
-   arbitrary typed coprocessor FFI oracles (`@sha256`, `@blake3`, `@chacha20_poly1305`, `@dfa`,
-   `@merkle_verify`).
-6. **Concrete linked-article `panSem.ot.art` bridge (`hol_linked_article_panSem_*`)**:
-   composes `PanSemArticleBridge.linked_article_pan_evaluate_port` (`checkText` + `linkFastSem` +
-   `noBaseRedefB` + `residualOpenF` + exact AST+type checker `checkPanSemEvaluateExact` verified
-   live on `articles/pancake/panSem.ot.art.xz` export `[139]` by `panzk-art --check-port`) directly
-   with Sections 1–4. These theorems derive `PanEvaluateEquations` instead of assuming it, and
-   assume in its place a `PanSemArticleModel` over the link model (the meanings of the HOL4
-   helper constants `eval`, `lookup_code`, `mem_stores`, ... as the Lean ones) and `Sat` of the
-   residual axioms `residualOpenF Dx u`. No `PanSemArticleModel` is constructed in the tree.
+1. entries with bounded loops, without and with parameters (`hol_panSem_entry_sound`, `hol_panSem_params_sound`);
+2. acyclic calls, by inlining (`hol_panSem_callInline_sound`);
+3. memory as Twist ports (`hol_panSem_twistRam_binary_sound`);
+4. byte and 32-bit loads and stores (`hol_panSem_subword_twist_sound`);
+5. guessed witnesses and foreign calls (`hol_panSem_appGlue_witness_sound`);
+6. the vendored article (`hol_linked_article_panSem_*`): `PanEvaluateEquations` is derived from export `[139]` of
+   `panSem.ot.art.xz` through `PanSemArticleBridge.linked_article_pan_evaluate_port`. In its place these theorems
+   assume a `PanSemArticleModel` over the link model (the HOL4 helper constants `eval`, `lookup_code`,
+   `mem_stores`, ... mean the Lean ones) and `Sat` of the residual axioms `residualOpenF Dx u`. No
+   `PanSemArticleModel` is constructed in the tree.
 -/
 
 namespace PanZk.HolMeta.CompilerBridge
@@ -55,7 +41,7 @@ Under any HOL4 model `(M, R)` satisfying `PanEvaluateEquations M R` and carrier 
 if the compiled `dsig` descriptor `panDescriptor L body` is satisfied for `sIn ↦ sOut` with
 `sOut.m.ok = true`, and `HOL4.panSem.evaluate` evaluates `Call none start []` from `s` to
 `(res, s1)` without error, then `res = some (.Return v)` matching `sOut.rv`, `sOut.m.mem`, and
-`sOut.m.clock`! -/
+`sOut.m.clock`. -/
 theorem hol_panSem_entry_sound (M : Model) (R : PanSemRep M)
     (hEqs : PanEvaluateEquations M R)
     (hInj : ∀ r1 s1 r2 s2,
@@ -116,9 +102,9 @@ theorem hol_panSem_params_sound (M : Model) (R : PanSemRep M)
 
 /-! ## 2. HOL4 `panSem.evaluate` ↔ Multi-Function Acyclic `Call` / `DecCall` (`CallInline`) -/
 
-/-- **HOL4 `panSem` ↔ Multi-Function Call-Inlined Pancake Programs (`CallInline.pan_inline_sound`).**
+/-- HOL4 `panSem` ↔ Multi-Function Call-Inlined Pancake Programs.
 Covers tail calls, non-tail `DecCall`/`Call`, and return-flag continuation guards across arbitrary
-acyclic call graphs in `code`! -/
+acyclic call graphs in `code`. -/
 theorem hol_panSem_callInline_sound (M : Model) (R : PanSemRep M)
     (hEqs : PanEvaluateEquations M R)
     (hInj : ∀ r1 s1 r2 s2,
@@ -157,7 +143,7 @@ compiled `O(1)` memory-free `TwistRam.twistRegion` is satisfied (in either the `
 the `GF(2)` binary gate table), AND `Dsig.Piop.Twist`'s pointwise identities (`TwistRealizes`) hold
 on the emitted `(live, isWrite, addr, val)` event ports, then `Crep.evaluate` executes from
 `memInit` to `memFinal` (`Twist.memAt`) and any error-free HOL4 `panSem.evaluate` execution of
-`panP` agrees on memory and clock! -/
+`panP` agrees on memory and clock. -/
 theorem hol_panSem_twistRam_binary_sound (M : Model) (R : PanSemRep M)
     (hEqs : PanEvaluateEquations M R)
     (hInj : ∀ r1 s1 r2 s2,
@@ -202,7 +188,7 @@ theorem hol_panSem_twistRam_binary_sound (M : Model) (R : PanSemRep M)
 
 /-! ## 4. HOL4 `panSem.evaluate` ↔ Subword Memory (`LoadByte`/`StoreByte`/`Load32`/`Store32`) & Angelic `@witness` + Typed FFI -/
 
-/-- **HOL4 `panSem` ↔ Subword Memory over Twist RAM (`Subword.subword_twist_sound`).** -/
+/-- HOL4 `panSem` ↔ Subword Memory over Twist RAM. -/
 theorem hol_panSem_subword_twist_sound (M : Model) (R : PanSemRep M)
     (hEqs : PanEvaluateEquations M R)
     (hInj : ∀ r1 s1 r2 s2,
@@ -250,8 +236,8 @@ theorem hol_panSem_subword_twist_sound (M : Model) (R : PanSemRep M)
 /-- **HOL4 `panSem` ↔ Angelic `@witness` & Typed Coprocessor FFI (`AppGlue.angelic_witness_sound` +
 `pan_evaluate_port_oracle_extCall`).**
 Bridges an accepting externalized `GlueProgram` run (with angelic `@witness` registers and typed
-coprocessor FFI oracle `H`) to BOTH the verified source execution (`AllHold`) AND the HOL4
-`panSem.evaluate` `ExtCall` semantics under a matching `FfiOracle`! -/
+coprocessor FFI oracle `H`) to both the verified source execution (`AllHold`) AND the HOL4
+`panSem.evaluate` `ExtCall` semantics under a matching `FfiOracle`. -/
 theorem hol_panSem_appGlue_witness_sound (M : Model) (R : PanSemRep M)
     (oracle : FfiOracle)
     (hExt : ∀ fn p1 l1 p2 l2 s,
@@ -378,7 +364,7 @@ theorem hol_linked_article_panSem_params_sound
   exact pan_params_sound code start bound params body hentry hbound L hwf hcost args sIn sOut
     hin hrun hout hok wit hsat s hready hholds res s1 hev hres
 
-/-- **Linked-article `panSem.ot.art` ↔ Multi-Function Acyclic `Call`/`DecCall` (`CallInline`).** -/
+/-- Linked-article `panSem.ot.art` ↔ Multi-Function Acyclic `Call`/`DecCall`. -/
 theorem hol_linked_article_panSem_callInline_sound
     {arts : List (String × Report)}
     (hchk : ∀ p, p ∈ arts → checkText p.1 = .ok p.2)
@@ -421,7 +407,7 @@ theorem hol_linked_article_panSem_callInline_sound
   exact pan_inline_sound code start fuel fresh bound params body hentry hbound L hwf hcost args
     sIn sOut hin hrun hout hok wit hsat s hready hholds res s1 hev hres
 
-/-- **Linked-article `panSem.ot.art` ↔ `O(1)` Twist-RAM Binary Gate Table (`twistRam_binary_sound`).** -/
+/-- Linked-article `panSem.ot.art` ↔ `O(1)` Twist-RAM Binary Gate Table. -/
 theorem hol_linked_article_panSem_twistRam_binary_sound
     {arts : List (String × Report)}
     (hchk : ∀ p, p ∈ arts → checkText p.1 = .ok p.2)
@@ -476,7 +462,7 @@ theorem hol_linked_article_panSem_twistRam_binary_sound
   obtain ⟨hmem, hclk⟩ := hCompSim hev _ hcrep
   exact ⟨memFinal, hlen, hmatch, hmem, hclk⟩
 
-/-- **Linked-article `panSem.ot.art` ↔ Subword Memory over Twist RAM (`Subword.subword_twist_sound`).** -/
+/-- Linked-article `panSem.ot.art` ↔ Subword Memory over Twist RAM. -/
 theorem hol_linked_article_panSem_subword_twist_sound
     {arts : List (String × Report)}
     (hchk : ∀ p, p ∈ arts → checkText p.1 = .ok p.2)

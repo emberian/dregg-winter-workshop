@@ -213,7 +213,7 @@ theorem dval_nonInstance_fallback (B : Model) {r : Term} {T : HolType}
     dval B r T = B.const ⟨[]⟩ .undef T := by
   rw [dval, dite_eq_right h]
 
-/-- If `r` has type `ty0` (`Wt [] r ty0`) and `T` is NOT a type instance of `ty0`, then
+/-- If `r` has type `ty0` (`Wt [] r ty0`) and `T` is not a type instance of `ty0`, then
 `dval B r T` hits the arbitrary fallback `B.const ⟨[]⟩ .undef T`. -/
 theorem dval_eq_fallback_of_not_inst (B : Model) {r : Term} {ty0 T : HolType}
     (w : Wt [] r ty0) (hnot : ∀ σ : String → HolType, tySubst σ ty0 ≠ T) :

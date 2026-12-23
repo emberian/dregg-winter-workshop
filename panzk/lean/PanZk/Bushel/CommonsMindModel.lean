@@ -4,48 +4,32 @@ import PanZk.Bushel.PrefixUmem
 import PanZk.Bushel.CommonsMindDecide
 import PanZk.Authmesh.Decision
 
-/-! # `PanZk.Bushel.CommonsMindModel` — Dual-Substrate `CommonsMind` Model Checker & Proofs
+/-! # `PanZk.Bushel.CommonsMindModel` — the operatorless agent as a transition system
 
-Models the **CommonsMind** operatorless "anyone-can-progress" public agent transition system with
-BOTH first-class cognition substrates, explicit anti-grinding & anti-mail-pump defenses, floor
-reserve projection on `S_floor * S_ext`, and constitutional upgrade rules:
+A public agent whose next thought any keeper may compute, paid from its own vault. The model has two
+ways to think, a mail account, a floor reserve and a rule for changing its constitution.
 
-1. **Dual First-Class Cognition Substrates (`CognitionSubstrate`):**
-   - **Open-Weights Dreggference (`openWeights`):** 2-phase commit `sealInboxFrontier` BEFORE
-     public beacon reveal (`revealBeacon`), fixing deterministic
-     `seed = H(constitution, epoch, cortex, sealedInbox, beacon)` and ONE unique next thought
-     (`openWeights_unique_next_thought`) backed by a bonded, unslashed `DreggWorker` `ScanSlash`
-     receipt. Defeats **Rerolling Keepers & Frontier Grinders**!
-   - **Frontier API zkTLS (`frontierZkTls`):** Ticketed `(t, N)` Threshold Deferred-Decryption
-     Notary lease (`panzk-zktls::threshold_notary`) for `(agentId, episodeSeq)`: pins a positive
-     `temperature` in the canonical request JSON (never `0`: a deterministic request lets the
-     keeper preview the completion on its own key and discard it), locks a keeper `leaseBond` forfeited on
-     abandon (`forfeitAbandonedLease`), and withholds `SATS_0` until `t` notaries attest
-     `(episodeSeq, reqDigest, respDigest)` so a keeper CANNOT peek-and-discard completions for
-     free! Includes **constitutional dormancy fallback** (`fallbackAfterDormancy` after
-     `dormancyEras` silent epochs) so corporate endpoint deprecation never kills the mind!
-2. **Anti-Mail-Pump Accounting (`MailGasEscrow` vs `SelfScheduledWakeup`):**
-   - External `postMail` MUST escrow its own cognitive gas (`gasPaid ≥ minMailGas`); processing
-     external mail draws keeper gas strictly from `mailGasEscrow` and NEVER drains `vaultFree`!
-   - Keyless Solana `UserVault` PDA `treasury` (`vaultFree`) ONLY pays keepers for
-     `SelfScheduledWakeup` emitted by the agent's own prior thought, clamped by `CLOSURE` Theorem 2
-     `maxEpochSpend` AND strictly preserving `vaultFree ≥ floorReserve`!
-3. **Floor-Reserve Projection Invariant on `S_floor * S_ext`:**
-   - Every reachable state satisfies `vaultFree ≥ floorReserve`, and projecting onto the spatial
-     genesis floor subtree `S_floor` (`PrefixUmem.SpatialSep`) leaves `floorReserve` reclaimable
-     via layout-free floor exit regardless of any extension subtree `S_ext`.
-4. **Explicit Constitutional Upgrade Rule (`ConstitutionMode := immutable | selfTimelocked d`):**
-   - `.immutable`: rejects every constitutional change forever (`immutable_constitution_never_changes`).
-   - `.selfTimelocked d`: accepts only self-proposed upgrades after `d` full epochs elapse
-     (`timelocked_upgrade_respects_delay`).
-5. **Verification Layers (`0 sorry`):**
-   - Universal Lean 4 theorems for ALL `P : CMParams` and ALL finite traces.
-   - Compile-time exhaustive BFS `#guard` model checks over `{ keepers := 2, epochs := 2, maxSpend := 3 }`
-     for BOTH `.immutable` and `.selfTimelocked 1` modes, plus **three mutation-testing `#guard`s**
-     confirming our checker catches (i) an omitted spend cap, (ii) a naive mail-pump treasury drain,
-     and (iii) an unsealed frontier grinder!
-   - Matching `verse-lab/veil` 2.0 specification (`veilCommonsMindSpec`) with toolchain report
-     (`panzk/lean` zero-dep `v4.36.0` vs `verse-lab/veil` `main` `v4.35.0` / `bump-v4.37.0-rc1`). -/
+* **Cognition (`CognitionSubstrate`).** `openWeights`: the inbox is sealed (`sealInboxFrontier`) before the
+  public beacon is revealed (`revealBeacon`), so the seed `H(constitution, epoch, cortex, sealedInbox, beacon)`
+  fixes one next thought (`openWeights_unique_next_thought`), backed by a bonded worker's receipt.
+  `frontierZkTls`: a threshold-notary lease for `(agentId, episodeSeq)`. The request pins a positive
+  `temperature` (a deterministic one would let the keeper preview the completion on its own key), the keeper
+  loses its bond if it abandons the lease (`frontier_abandon_always_forfeits_bond`), and the response stays encrypted
+  until `t` notaries attest its digest. After `dormancyEras` silent epochs the fallback applies
+  (`dormancy_fallback_saves_mind`).
+* **Mail (`WakeupKind`).** `postMail` escrows its own gas (`gasPaid ≥ minMailGas`) and
+  the keeper that processes it is paid from that escrow (`mail_pump_never_drains_treasury`). `vaultFree` pays only for wakeups the agent scheduled
+  itself, at most `maxEpochSpend` an epoch, and never below `floorReserve`.
+* **Floor.** Every reachable state has `vaultFree ≥ floorReserve` (`cmInv_reachable`), and the floor subtree can be
+  exited whatever the extension subtree holds (`floor_reserve_spatial_exit_preserved`).
+* **Constitution (`ConstitutionMode`).** `cmStep` refuses every change under `.immutable`; under
+  `.selfTimelocked d` it takes the agent's own proposals after `d` epochs.
+
+The theorems hold for every `P : CMParams` and every finite trace. `#guard`s also search the states exhaustively at
+two keepers, two epochs and `maxEpochSpend = 3` in both modes, and check that the search finds the fault in two broken
+variants: no spend cap, and mail paid from the treasury. `tooth_unsealed_grinder_diverges_while_sealed_is_unique`: with
+an unsealed inbox one beacon gives two outcomes. `veilCommonsMindSpec` is the same system as a Veil
+specification, with a note on toolchain versions. -/
 
 namespace PanZk.Bushel.CommonsMindModel
 
@@ -97,12 +81,12 @@ structure CMParams where
 inductive EpisodePhase where
   /-- Ready for either open-weights 2-phase seal OR frontier zkTLS ticketed notary lease. -/
   | idle
-  /-- Open-weights Phase 1: unread inbox frontier sealed BEFORE public beacon reveals. -/
+  /-- Open-weights Phase 1: unread inbox frontier sealed before public beacon reveals. -/
   | sealedInbox (mask : Nat)
   /-- Open-weights Phase 2: public beacon revealed after seal; deterministic seed fixed. -/
   | beaconRevealed (mask : Nat) (beacon : Nat)
   /-- Frontier zkTLS Phase: bonded `(t, N)` deferred-decryption notary lease held by `keeper`
-  over `mask` for the current `episodeSeq` (`SATS_0` withheld until quorum attests!). -/
+  over `mask` for the current `episodeSeq` (`SATS_0` withheld until quorum attests). -/
   | notaryLeased (keeper : Nat) (mask : Nat)
   deriving DecidableEq, Repr, Hashable
 
@@ -122,7 +106,7 @@ structure CMState where
   vaultFree : Nat
   /-- Cumulative payouts settled out of the keyless `UserVault` PDA. -/
   settledTotal : Nat
-  /-- Gas escrowed strictly by external `postMail` senders (never mixed with `vaultFree`!). -/
+  /-- Gas escrowed strictly by external `postMail` senders (never mixed with `vaultFree`). -/
   mailGasEscrow : Nat
   /-- `@confluent` stamped stimulus inbox bitmask (join-semilattice under bitwise OR). -/
   inboxMask : Nat
@@ -246,13 +230,13 @@ inductive CMRefusal where
   | noPendingUpgrade
   deriving DecidableEq, Repr
 
-/-- Permissionless actions in `CommonsMind` (zero human admin actions!). -/
+/-- Permissionless actions in `CommonsMind` (zero human admin actions). -/
 inductive CMAction where
-  /-- External `@confluent` mail submission: sender MUST escrow `gasPaid ≥ P.minMailGas`. -/
+  /-- External `@confluent` mail submission: sender must escrow `gasPaid ≥ P.minMailGas`. -/
   | postMail (stimId : Nat) (gasPaid : Nat)
-  /-- Open-weights Phase 1: seal unread inbox frontier BEFORE beacon reveals (anti-grinding). -/
+  /-- Open-weights Phase 1: seal unread inbox frontier before beacon reveals (anti-grinding). -/
   | sealInboxFrontier
-  /-- Open-weights Phase 2: reveal public randomness beacon AFTER inbox is sealed. -/
+  /-- Open-weights Phase 2: reveal public randomness beacon after inbox is sealed. -/
   | revealBeacon (beacon : Nat)
   /-- Open-weights execution: stapled `DreggWorker` `ScanSlash` receipt on unique `(sealed, seed)`. -/
   | stepOpenWeights (keeper : Nat) (wakeup : WakeupKind) (proof : OpenWeightsProof)
@@ -262,10 +246,10 @@ inductive CMAction where
   /-- Frontier zkTLS Phase 2a: settle ticketed lease with `(t, N)` deferred-decryption proof. -/
   | settleNotaryLease (keeper : Nat) (wakeup : WakeupKind) (proof : FrontierNotaryProof)
       (proposedSpend : Nat) (scheduleNextWakeup : Bool)
-  /-- Frontier zkTLS Phase 2b: abandon / timeout an active lease — FORFEITS keeper's lease bond! -/
+  /-- Frontier zkTLS Phase 2b: abandon / timeout an active lease — FORFEITS keeper's lease bond. -/
   | forfeitAbandonedLease
   /-- Constitutional dormancy fallback: after `dormancyEras` silent epochs on `frontierZkTls`,
-  permissionlessly fall back to `openWeights` so corporate API shutdown never kills the mind! -/
+  permissionlessly fall back to `openWeights` so corporate API shutdown never kills the mind. -/
   | fallbackAfterDormancy
   /-- Self-proposed constitutional upgrade (only permitted under `selfTimelocked`, never `immutable`). -/
   | proposeSelfUpgrade (newConstId : Nat)
@@ -282,10 +266,10 @@ def setBit (mask i : Nat) : Nat := mask ||| (1 <<< i)
 def maskSubset (sub sup : Nat) : Bool := (sub &&& sup) == sub
 
 /-- Shared budget & anti-mail-pump settlement check for an authenticated cognition step:
-- `externalMail`: pays keeper gas strictly from `mailGasEscrow` (zero drain on `vaultFree`!).
+- `externalMail`: pays keeper gas strictly from `mailGasEscrow` (zero drain on `vaultFree`).
 - `selfScheduledWakeup`: requires `s.selfWakeupPending = true`, enforces `CLOSURE` Theorem 2
   `s.epochSpent + proposedSpend ≤ P.maxEpochSpend`, enforces `proposedSpend ≤ s.vaultFree`, AND
-  enforces floor-reserve preservation `s.vaultFree - proposedSpend ≥ P.floorReserve`! -/
+  enforces floor-reserve preservation `s.vaultFree - proposedSpend ≥ P.floorReserve`. -/
 def checkSpendAndGas (P : CMParams) (s : CMState) (wakeup : WakeupKind) (proposedSpend : Nat) :
     StepOutcome CMRefusal (Nat × Nat × Nat × Nat) :=
   match wakeup with
@@ -400,7 +384,7 @@ def cmStep (P : CMParams) (s : CMState) : CMAction → StepOutcome CMRefusal CMS
     else if gasPaid < P.minMailGas then
       .refused .insufficientMailGas
     else
-      -- Idempotent on already-present stimulus bit; escrow gas only on genuinely new stimulus
+      -- Idempotent on already-present stimulus bit; escrow gas only on new stimulus
       let alreadyIn := bitSet s.inboxMask stimId
       let newEscrow := if alreadyIn then s.mailGasEscrow else s.mailGasEscrow + P.minMailGas
       .accepted { s with inboxMask := setBit s.inboxMask stimId, mailGasEscrow := newEscrow }
@@ -562,10 +546,10 @@ def phaseSealedSubset (s : CMState) : Prop :=
   | .idle => True
   | .sealedInbox m | .beaconRevealed m _ | .notaryLeased _ m => maskSubset m s.inboxMask = true
 
-/-- **Anti-Mail-Pump Theorem (`mail_pump_never_drains_treasury`):**
-An external `postMail` action NEVER decreases `vaultFree` or increases `settledTotal`, AND any
+/-- Anti-Mail-Pump Theorem:
+An external `postMail` action never decreases `vaultFree` or increases `settledTotal`, AND any
 cognition step triggered by `WakeupKind.externalMail` with `proposedSpend > 0` is refused while
-with `proposedSpend = 0` leaves `vaultFree` and `settledTotal` bit-for-bit unchanged! -/
+with `proposedSpend = 0` leaves `vaultFree` and `settledTotal` bit-for-bit unchanged. -/
 theorem mail_pump_never_drains_treasury (P : CMParams) (s : CMState) (stimId gasPaid : Nat) :
     (cmNext P s (.postMail stimId gasPaid)).vaultFree = s.vaultFree ∧
     (cmNext P s (.postMail stimId gasPaid)).settledTotal = s.settledTotal ∧
@@ -585,10 +569,10 @@ theorem mail_pump_never_drains_treasury (P : CMParams) (s : CMState) (stimId gas
     · cases h
     · cases h; exact ⟨rfl, rfl⟩
 
-/-- **Anti-Grinding Theorem 1 (`openWeights_unique_next_thought`):**
-Once `sealInboxFrontier` and `revealBeacon` have fixed `(sealedMask, beacon)`, ANY two keepers
+/-- Anti-Grinding Theorem 1:
+Once `sealInboxFrontier` and `revealBeacon` have fixed `(sealedMask, beacon)`, any two keepers
 `k1, k2` submitting valid `ScanSlash` cognition receipts produce the **exact same deterministic
-`cortexHash`** (zero rerolling, zero frontier grinding!). -/
+`cortexHash`** (zero rerolling, zero frontier grinding). -/
 theorem openWeights_unique_next_thought (P : CMParams) (s s1 s2 : CMState)
     (m beacon k1 k2 sp1 sp2 : Nat) (w1 w2 : WakeupKind) (p1 p2 : OpenWeightsProof) (n1 n2 : Bool)
     (hPhase : s.phase = .beaconRevealed m beacon)
@@ -627,10 +611,10 @@ theorem openWeights_unique_next_thought (P : CMParams) (s s1 s2 : CMState)
   obtain ⟨hc2, hp2, hs2, hpr2⟩ := extract h2
   exact ⟨hc1.trans hc2.symm, hp1.trans hp2.symm, hs1.trans hs2.symm, hpr1.trans hpr2.symm⟩
 
-/-- **Anti-Grinding Theorem 2 (`frontier_abandon_always_forfeits_bond`):**
-Abandoning a ticketed `(t, N)` threshold deferred-decryption notary lease ALWAYS sets
+/-- Anti-Grinding Theorem 2:
+Abandoning a ticketed `(t, N)` threshold deferred-decryption notary lease always sets
 `forfeitedBondMask` for the lease holder and returns the phase to `idle` (no free peek-and-discard,
-and no wedging by a crashed lease holder!). -/
+and no wedging by a crashed lease holder). -/
 theorem frontier_abandon_always_forfeits_bond (P : CMParams) (s : CMState) (holder mask : Nat)
     (hLease : s.phase = .notaryLeased holder mask) :
     ∃ s', cmStep P s .forfeitAbandonedLease = .accepted s' ∧
@@ -646,10 +630,10 @@ theorem frontier_abandon_always_forfeits_bond (P : CMParams) (s : CMState) (hold
   rw [Nat.and_one_is_mod]
   exact of_decide_eq_true hbit
 
-/-- **Constitutional Fallback Continuity (`dormancy_fallback_saves_mind`):**
-If a frontier API endpoint goes dark for `P.dormancyEras` epochs, ANY permissionless caller can
+/-- Constitutional Fallback Continuity:
+If a frontier API endpoint goes dark for `P.dormancyEras` epochs, any permissionless caller can
 activate `fallbackAfterDormancy`, transitioning cleanly to `openWeights` with `vaultFree` and
-`cortexHash` preserved! -/
+`cortexHash` preserved. -/
 theorem dormancy_fallback_saves_mind (P : CMParams) (s : CMState)
     (hSub : s.substrate = .frontierZkTls) (hDorm : P.dormancyEras ≤ s.silentEpochs) :
     ∃ s', cmStep P s .fallbackAfterDormancy = .accepted s' ∧
@@ -816,14 +800,14 @@ theorem cmInv_step (P : CMParams) (s : CMState) (act : CMAction)
       · cases hstep; exact ⟨⟨Nat.zero_le _, hCons, hFloor, hSub, hConst⟩, hp⟩
       · cases hstep
 
-/-- **Universal Reachability Invariant (`cmInv_reachable`):**
-For ANY `P : CMParams` with `P.floorReserve ≤ P.initialTreasury` and ANY finite action trace,
+/-- Universal Reachability Invariant:
+For any `P : CMParams` with `P.floorReserve ≤ P.initialTreasury` and any finite action trace,
 every reachable state preserves:
 1. `epochSpent ≤ P.maxEpochSpend` (`CLOSURE` Theorem 2);
 2. `vaultFree + settledTotal = P.initialTreasury` (exact `UserVault` conservation);
 3. `P.floorReserve ≤ vaultFree` (floor-reserve projection invariant on `S_floor * S_ext`);
 4. `processedMask ⊆ inboxMask`;
-5. `constitutionMode = .immutable → constitutionId = genesisConstitutionId`! -/
+5. `constitutionMode = .immutable → constitutionId = genesisConstitutionId`. -/
 theorem cmInv_reachable (P : CMParams) (hFloorInit : P.floorReserve ≤ P.initialTreasury)
     (acts : List CMAction) :
     CMInv P (cmRun P (CMState.init P) acts) := by
@@ -838,7 +822,7 @@ theorem cmInv_reachable (P : CMParams) (hFloorInit : P.floorReserve ≤ P.initia
     intro s hs
     exact ih (cmNext P s a) (cmInv_step P s a hs.1 hs.2)
 
-/-- **Spatial Floor-Reserve Projection (`floor_reserve_spatial_exit_preserved`):**
+/-- Spatial Floor-Reserve Projection:
 If `S_new = S_floor * S_ext` places the `CommonsMind` floor-reserve `rwTwistPage` at `pFloor`
 and any extension subtree at `pExt` (`BitPrefix.Disjoint pFloor pExt`), every reachable state
 retains `P.floorReserve ≤ vaultFree`, so the genesis floor exit runs layout-free via `blindSibling`
@@ -863,8 +847,8 @@ theorem floor_reserve_spatial_exit_preserved (H : UmemHash) (P : CMParams)
 /-! ## 3. Decidable Exhaustive Finite-State BFS Model Checker (`#guard`) -/
 
 /-- Canonical finite instance `{ keepers := 2, epochs := 2, maxSpend := 3 }` starting on
-`frontierZkTls` (testing BOTH frontier ticketed notary lease + dormancy fallback into open-weights
-2-phase sealed-inbox + beacon seed!). -/
+`frontierZkTls` (testing both frontier ticketed notary lease + dormancy fallback into open-weights
+2-phase sealed-inbox + beacon seed). -/
 def mcParamsFrontier : CMParams where
   numKeepers := 2
   numStimuli := 2
@@ -921,7 +905,7 @@ def bfsActions (P : CMParams) (s : CMState) : List CMAction :=
       | _ => []
   base ++ mailActs ++ crashActs ++ leaseActs ++ execActs
 
-/-- Adversarial actions checked at EVERY reachable state `s`:
+/-- Adversarial actions checked at every reachable state `s`:
 1. Unpaid mail-pump (`gasPaid = 0`) and external-mail treasury spend (`proposedSpend = 1`);
 2. Frontier-grinding / unsealed open-weights step + prompt/seed mismatch + unbonded/slashed worker;
 3. Frontier zkTLS sub-threshold notary (`t - 1`), no positive temperature, un-deferred `SATS_0`, wrong lease holder;
@@ -991,7 +975,7 @@ def checkStateProperties (P : CMParams) (s : CMState) : Bool :=
       | .accepted _ => true
       | .refused _ => cmNext P s act == s
   -- Crash-resilient liveness: in any idle state with unread mail + escrowed gas (or pending wakeup),
-  -- any surviving keeper can initiate progress (even if the other keeper crashed)!
+  -- any surviving keeper can initiate progress (even if the other keeper crashed).
   let livenessOk :=
     if s.phase != .idle then true
     else if s.inboxMask == s.processedMask && !s.selfWakeupPending then true
@@ -1031,23 +1015,23 @@ def runFrontierModelCheck : Bool × Nat :=
 def runOpenTimelockedModelCheck : Bool × Nat :=
   let (exhausted, states) := bfsExplore mcParamsOpenTimelocked cmStep 60000
   let allOk := states.all (checkStateProperties mcParamsOpenTimelocked)
-  -- Verify `selfTimelocked 1` upgrades ONLY at `epoch ≥ 1` (never at `epoch = 0`)!
+  -- Verify `selfTimelocked 1` upgrades only at `epoch ≥ 1` (never at `epoch = 0`).
   let noEarlyUpgrade := states.all fun s =>
     if s.epoch == 0 then s.constitutionId == mcParamsOpenTimelocked.genesisConstitutionId else true
   let maturesAtEpoch1 := states.any fun s => s.epoch == 1 && s.constitutionId == 99
   (exhausted && allOk && noEarlyUpgrade && maturesAtEpoch1, states.size)
 
--- Compile-time exhaustive BFS verification for dual-substrate Frontier zkTLS + Open-Weights fallback!
+-- Compile-time exhaustive BFS verification for dual-substrate Frontier zkTLS + Open-Weights fallback.
 #guard runFrontierModelCheck.1 == true
 #guard runFrontierModelCheck.2 > 200
 
--- Compile-time exhaustive BFS verification for Open-Weights + SelfTimelocked constitutional upgrade!
+-- Compile-time exhaustive BFS verification for Open-Weights + SelfTimelocked constitutional upgrade.
 #guard runOpenTimelockedModelCheck.1 == true
 #guard runOpenTimelockedModelCheck.2 > 200
 
-/-! ### Mutation-testing `#guard`s (proving our BFS catches 3 distinct real attacker exploits!) -/
+/-! ### Mutation-testing `#guard`s (proving our BFS catches 3 distinct real attacker exploits) -/
 
--- Mutation 1: omitting `floorReserve` / spend cap check allows breaching `maxEpochSpend` or `floorReserve`!
+-- Mutation 1: omitting `floorReserve` / spend cap check allows breaching `maxEpochSpend` or `floorReserve`.
 def buggyNoSpendCap (P : CMParams) (s : CMState) : CMAction → StepOutcome CMRefusal CMState
   | .stepOpenWeights _k .selfScheduledWakeup _ sp nextW =>
     if s.vaultFree < sp then .refused .insufficientTreasury
@@ -1060,7 +1044,7 @@ def buggyNoSpendCap (P : CMParams) (s : CMState) : CMAction → StepOutcome CMRe
 #guard (let (_, states) := bfsExplore mcParamsOpenTimelocked buggyNoSpendCap 5000
         states.any fun s => s.vaultFree < mcParamsOpenTimelocked.floorReserve) == true
 
--- Mutation 2: naive mail-pump bug (paying external mail gas out of `vaultFree` drains treasury below floorReserve!)
+-- Mutation 2: naive mail-pump bug (paying external mail gas out of `vaultFree` drains treasury below floorReserve)
 def buggyMailPumpDrainsVault (P : CMParams) (s : CMState) : CMAction → StepOutcome CMRefusal CMState
   | .postMail stimId _ =>
     if stimId < P.numStimuli && s.vaultFree > 0 then
@@ -1074,8 +1058,8 @@ def buggyMailPumpDrainsVault (P : CMParams) (s : CMState) : CMAction → StepOut
 #guard (let (_, states) := bfsExplore mcParamsFrontier buggyMailPumpDrainsVault 5000
         states.any fun s => s.vaultFree < mcParamsFrontier.floorReserve) == true
 
--- Mutation 3: frontier grinder bug (allowing `stepOpenWeights` to pick arbitrary mask AFTER beacon)
--- produces two distinct `cortexHash` outcomes from the same beacon!
+-- Mutation 3: frontier grinder bug (allowing `stepOpenWeights` to pick arbitrary mask after beacon)
+-- produces two distinct `cortexHash` outcomes from the same beacon.
 #tooth tooth_unsealed_grinder_diverges_while_sealed_is_unique :
     let seed1 := openWeightsSeed 42 0 42 1 1
     let seed2 := openWeightsSeed 42 0 42 3 1

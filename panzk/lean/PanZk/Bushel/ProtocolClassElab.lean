@@ -7,39 +7,23 @@ import PanZk.Zkvm.SemDsl
 import PanZk.Zkvm.SemVmBookDigest
 
 /-!
-# `PanZk.Bushel.ProtocolClassElab` — Ergonomic `protocol_class` Lean 4 Front-Door onto `SVB6` `SemDsl`
+# `PanZk.Bushel.ProtocolClassElab` — the `protocol_class` command
 
-Retires the old `SurfaceSyntax.lean` AST wrapper in favor of a genuine Lean 4 command elaborator
-(`declare_syntax_cat` + `@[command_elab protocolClassCmd]`) that elaborates declarative
-`protocol_class` definitions directly into:
+A command elaborator that takes a declaration of a class (state fields, ports, operations, one floor exit) and
+produces its `SemSrc` regions, its book and its metadata.
 
-1. **Named Packed State Layout (`sem_packed`):**
-   - Validates unique field names, positive widths, and `∑ widthBits ≤ 64` at elaboration time.
-   - Emits `<Class>.State`, `<Class>.StateW`, `pack`, `unpack`, `padOk`, `WF`, guarded `unpackW`,
-     and kernel-checked `[simp]` roundtrip theorems (reusing `PanZk.Zkvm.SemDsl.sem_packed`).
-2. **Named `DRGLINK/BUS/v1` Ports (`conservation` / `promise` / `notify` / `issuer_hook`):**
-   - Reuses canonical `PanZk.ZkLean.SemVmBook.{domDrgLinkA, domDrgLinkB}` and `PanZk.Bushel.DrgLinkPort`.
-   - Validates unique port names AND unique port `schemaId`s via `validateProtocolClassSpec`
-     directly inside `elabProtocolClass` AND emits kernel theorem `<Class>.spec_valid`.
-   - Emits `<Class>.port_<name> : NamedPortDecl` and salted 2-call `TurboShake12` commitment
-     builders `<Class>.commitPort_<name>W` + state-preserving `<Class>.commitPortAndReturn_<name>W`.
-3. **`@confluent` vs `@ordered` Operations & Mandatory Single `floor` Exit Obligation:**
-   - Enforces unique operation names, unique operation selectors, exactly ONE `floor` exit,
-     `exitMethodBit` discipline (set on the floor selector, clear on every non-floor selector),
-     and no duplicate config keys.
-   - Compiles every operation and floor exit directly into `SVB6` `SemSrc` regions, bundles them
-     into `<Class>.semBook`, `<Class>.semBookBytes`, `<Class>.bookDigest48`, `<Class>.artifact`,
-     coherent metadata proof `<Class>.artifact_coherent`, `<Class>.toMetaState`, and
-     `<Class>.floor_exit_admitted`.
-4. **Two Hardened Showcases Returning Exact Packed Post-States + Port Commitments:**
-   - `TokenHookEscrow`: stateful escrow returning packed `nextState` in `ret0` while emitting its
-     salted `DRGLINK/BUS/v1` `hook_port` commitment in `log` (NO caller-forged `hookOk` bit —
-     verified via host-composed `VerifiedIssuerHookSatisfied`), `@confluent op notify_wake`, and
-     live `floor unilateral_exit`.
-   - `PromiseStreamAgent`: non-blocking 16-soonvar reactive agent enforcing strict one-hot
-     `soonBit` (`x ≠ 0 ∧ (x &&& (x - 1)) = 0`), on-state `deadlineEra` + full 64-bit verified
-     `AuthCtx.verifiedEra`, returning exact packed `nextState`, and `floor drain_expired_holes`
-     clearing ONLY expired open soonvars while strictly preserving `resolvedHoles` replay bits.
+* **State (`sem_packed`).** Field names are unique, widths positive and at most 64 bits in total. The command emits
+  `<Class>.State`, `StateW`, `pack`, `unpack`, `padOk`, `WF`, `unpackW` and the round-trip lemmas.
+* **Ports (`conservation`, `promise`, `notify`, `issuer_hook`).** Names and `schemaId`s are unique
+  (`validateProtocolClassSpec`, and the emitted theorem `<Class>.spec_valid`). Each port gets a `NamedPortDecl` and a
+  builder of its salted commitment, `<Class>.commitPort_<name>W`.
+* **Operations.** `@confluent` or `@ordered`, with unique names and selectors, and exactly one `floor` exit; the bit
+  `exitMethodBit` is set on the floor's selector and on no other. The command emits `<Class>.semBook`,
+  `semBookBytes`, `bookDigest48`, `artifact`, `toMetaState` and `floor_exit_admitted`.
+* **Two classes.** `TokenHookEscrow` returns its packed next state and logs the commitment of its hook port; whether
+  the hook ran is checked by the host (`VerifiedIssuerHookSatisfied`), not taken from the caller.
+  `PromiseStreamAgent` holds sixteen promises, names one by a one-hot `soonBit`, takes the era from
+  `AuthCtx.verifiedEra`, and its floor `drain_expired_holes` clears the open expired ones and keeps `resolvedHoles`.
 -/
 
 namespace PanZk.Bushel.ProtocolClass
@@ -128,12 +112,12 @@ structure ProtocolClassArtifact where
   bookDigest48 : List UInt8
   statementLayout : ProtocolStatementLayout
 
-/-- Pure static validator checked BOTH inside `elabProtocolClass` AND as a kernel theorem
+/-- Pure static validator checked both inside `elabProtocolClass` AND as a kernel theorem
 `<Class>.spec_valid`:
 - Non-empty state fields with positive widths summing to `≤ 64` bits and unique names;
 - Unique port names AND unique port `schemaId`s;
 - Unique operation names AND unique operation selectors;
-- Exactly ONE `floor` exit obligation;
+- Exactly one `floor` exit obligation;
 - `exitMethodBit` set on the floor selector and clear on every non-floor selector. -/
 def validateProtocolClassSpec
     (stateFields : List NamedFieldDecl)
@@ -225,9 +209,9 @@ private theorem wp_constHashPtr0 {V : Nat → BitVec 64} {g : W .mask} {gVal : B
   rw [hlen] at hv
   exact ⟨Nat.lt_succ_self n, Nat.lt_succ_self n, rfl, hv⟩⟩
 
-/-- **Reusable `SemWP` lemma for `commitDrgLinkPortW`:**
+/-- Reusable `SemWP` lemma for `commitDrgLinkPortW`:
 Any active (`gVal = true`) call to `commitDrgLinkPortW schemaId p0 p1 p2 p3` from an empty effect
-log produces the exact 5-query `DRGLINK/BUS/v1` `TurboShake12` effect transcript! -/
+log produces the exact 5-query `DRGLINK/BUS/v1` `TurboShake12` effect transcript. -/
 theorem wp_commitDrgLinkPortW {V : Nat → BitVec 64} {g : W .mask} {n : Nat} {es : ESt}
     {schemaId : BitVec 64} {p0 p1 p2 p3 : W .u64}
     (hp0 : p0.id < n) (hp1 : p1.id < n) (hp2 : p2.id < n) (hp3 : p3.id < n)
@@ -265,7 +249,7 @@ theorem wp_commitDrgLinkPortW {V : Nat → BitVec 64} {g : W .mask} {n : Nat} {e
       hvsalt, hvdomA, hvdomB, hvschW, hvfourW]
   simp [BitVec.zero_xor]
 
-/-- **Reusable `SemWP` lemma for `commitDrgLinkPortAndReturnW`:**
+/-- Reusable `SemWP` lemma for `commitDrgLinkPortAndReturnW`:
 Emits the exact 5-query `DRGLINK/BUS/v1` port commitment transcript AND returns `nextState` in `ret0`. -/
 theorem wp_commitDrgLinkPortAndReturnW {V : Nat → BitVec 64} {g : W .mask} {n : Nat} {es : ESt}
     {schemaId : BitVec 64} {p0 p1 p2 p3 nextState : W .u64}
@@ -305,9 +289,9 @@ def ProtocolClassArtifact.Coherent (art : ProtocolClassArtifact) : Prop :=
   ∃ op ∈ art.ops,
     op.isFloorExit = true ∧ op.selector = art.floorSelector ∧ op.regionId = art.floorRegionId
 
-/-- Non-vacuous liveness predicate for a compiled `floor` exit region: for EVERY live state
+/-- Non-vacuous liveness predicate for a compiled `floor` exit region: for every live state
 satisfying `LiveState st`, there exists a valid command and fuel budget for which the compiled
-floor `SemSrc` terminates with `status = 0#64` (ruling out always-trapping floors!). -/
+floor `SemSrc` terminates with `status = 0#64` (ruling out always-trapping floors). -/
 def FloorRegionLive (floorSrc : SemSrc) (LiveState : BitVec 64 → Prop) : Prop :=
   ∀ st : BitVec 64, LiveState st →
     ∃ cmd fuel : BitVec 64, (evalSrc floorSrc st cmd fuel [] []).status = 0#64
@@ -526,7 +510,7 @@ private def elabModalityIdent (m : TSyntax `ident) : CommandElabM (OpModality ×
       else
         throwErrorAt item s!"protocol_class '{classStr}': unrecognized item"
 
-    -- Invoke the shared canonical `validateProtocolClassSpec` BEFORE elaborating any definitions!
+    -- Invoke the shared canonical `validateProtocolClassSpec` before elaborating any definitions.
     let valFields : List NamedFieldDecl :=
       stateFields.toList.map fun sf =>
         { name := sf.ident.getId.toString, bitOffset := sf.bitOffset, widthBits := sf.widthNat }
@@ -551,7 +535,7 @@ private def elabModalityIdent (m : TSyntax `ident) : CommandElabM (OpModality ×
     elabCommand (← `(command| sem_packed $stateStructId:ident where $[$fIdents:ident : $fWidths:num];*))
 
     -- Step 2: Elaborate named `DRGLINK/BUS/v1` ports (`port_<p>`, `commitPort_<p>W`,
-    -- `commitPortAndReturn_<p>W`) BEFORE ops so operation bodies can reference them directly.
+    -- `commitPortAndReturn_<p>W`) before ops so operation bodies can reference them directly.
     let mut portDeclIdents : Array (TSyntax `ident) := #[]
     for pt in ports do
       let pstr := pt.ident.getId.toString
@@ -703,7 +687,7 @@ end ProtocolClassMeta
 
 /-! ## 3. Showcase Class 1: `TokenHookEscrow` (Reactive Token-Hooked Escrow) -/
 
-/-- Packed command word for `TokenHookEscrow.settle` (NO caller-forged `hookOk` authority bit!):
+/-- Packed command word for `TokenHookEscrow.settle` (no caller-forged `hookOk` authority bit):
 - `delta` (`24` bits): requested settlement amount
 - `reserved` (`40` bits): must be `0` -/
 sem_packed EscrowSettleCmd where
@@ -717,14 +701,14 @@ sem_packed NotifyBadgeCmd where
   badge    : 16
   reserved : 48
 
-/-- **Showcase 1 (`TokenHookEscrow`):**
+/-- Showcase 1:
 Reactive token-hooked escrow declaring:
 - 64-bit packed state (`budget : 24`, `settled : 24`, `notifyBadge : 16`),
 - 3 named `DRGLINK/BUS/v1` ports (`value_port`, `hook_port`, `wake_port`),
 - `@ordered op settle`: enforces `0 < delta`, `settled + delta ≤ budget`, packs exact `nextState`,
-  commits `(budget, settled, delta, nextState)` onto `hook_port`, and returns `nextState` in `ret0`!
+  commits `(budget, settled, delta, nextState)` onto `hook_port`, and returns `nextState` in `ret0`.
   Host-composed settlement (`TokenHookEscrow.HostSettleAccepted`) additionally verifies an actual
-  `VerifiedIssuerHookDischarge` against the class registry and `hook_port` (zero mock booleans!),
+  `VerifiedIssuerHookDischarge` against the class registry and `hook_port` (zero mock booleans),
 - `@confluent op notify_wake` bitwise-OR joining `NotifyCap` badges with `0` value movement,
 - mandatory live `floor unilateral_exit` returning remaining unspent `budget - settled`. -/
 protocol_class TokenHookEscrow where
@@ -922,10 +906,10 @@ theorem TokenHookEscrow.settle_circuit_sound (w : Nat → BitVec 64)
     (fun ret log => TokenHookEscrow.SettleSpec (w wArg0) (w wArg1) ret log)
     (TokenHookEscrow.settle_wp (w wArg0) (w wArg1))).2
 
-/-- Host-composed `TokenHookEscrow` settlement acceptance (closing `H2`): requires BOTH the
+/-- Host-composed `TokenHookEscrow` settlement acceptance: requires both the
 compiled `SVB6` region succeeding (returning exact `nextState` and emitting `hook_port`) AND a
 real verified `VerifiedIssuerHookDischarge` matching the class policy's hook digest, schema,
-`DrgLinkPort`, `actionDigest`, and `delta` (zero caller-controlled `hookOk` booleans!). -/
+`DrgLinkPort`, `actionDigest`, and `delta` (zero caller-controlled `hookOk` booleans). -/
 def TokenHookEscrow.HostSettleAccepted {Proof : Type} (verify : HookVerifier Proof)
     (pol : AssetPolicyRegistry) (asset : AssetId) (H : Sponge64)
     (salt : Hash256) (actionDigest : Digest50)
@@ -989,10 +973,10 @@ theorem TokenHookEscrow.floor_exit_circuit_sound (w : Nat → BitVec 64)
       sem_vcgen
       exact ⟨by simp_all [TokenHookEscrow.State.unpack], by simp_all [TokenHookEscrow.State.unpack]⟩)).2
 
-/-- **Negative tooth (`tooth_tokenHookEscrow_sequential_overdraw_traps`):**
+/-- Negative tooth:
 Closing `C4`: call #1 settles `delta = 250` on `budget = 400, settled = 0` and returns the exact
-updated packed post-state `r1.ret`; feeding `r1.ret` DIRECTLY into call #2 (`delta = 250`,
-total `500 > 400`) strictly traps (`r2.status ≠ 0#64`)! -/
+updated packed post-state `r1.ret`; feeding `r1.ret` directly into call #2 (`delta = 250`,
+total `500 > 400`) strictly traps (`r2.status ≠ 0#64`). -/
 #tooth tooth_tokenHookEscrow_sequential_overdraw_traps :
     ∀ (fuel1 fuel2 : BitVec 64) (rs1 rs2 : List Reply),
       let st0 := TokenHookEscrow.State.pack { budget := 400#64, settled := 0#64, notifyBadge := 5#64 }
@@ -1011,7 +995,7 @@ total `500 > 400`) strictly traps (`r2.status ≠ 0#64`)! -/
   rw [hUnp1.1, hUnp1.2.1, hBud0, hSet0, hDel] at hCap2
   exact absurd hCap2 (by decide)
 
-/-- **Negative tooth (`tooth_tokenHookEscrow_missing_hook_proof_rejected`):**
+/-- Negative tooth:
 Closing `H2`: even when the `SVB6` region succeeds, `TokenHookEscrow.HostSettleAccepted`
 strictly rejects any settlement for a hook-pinned asset that lacks a verified
 `VerifiedIssuerHookDischarge`. -/
@@ -1029,7 +1013,7 @@ strictly rejects any settlement for a hook-pinned asset that lacks a verified
   obtain ⟨h, hm, _⟩ := hHook hookDigest TokenHookEscrow.port_hook_port.schemaId rfl
   cases hm
 
-/-- **Negative tooth (`tooth_tokenHookEscrow_overdraw_traps`):**
+/-- Negative tooth:
 Attempting to settle `delta = 401` on `budget = 500, settled = 100` traps `TokenHookEscrow.settle`. -/
 #tooth tooth_tokenHookEscrow_overdraw_traps :
     ∀ (fuelIn : BitVec 64) (rs : List Reply),
@@ -1046,8 +1030,8 @@ Attempting to settle `delta = 401` on `budget = 500, settled = 100` traps `Token
 
 /-! ## 4. Showcase Class 2: `PromiseStreamAgent` (Non-Blocking Multi-Soonvar Reactive Agent) -/
 
-/-- Packed command word for `PromiseStreamAgent.resolve_hole` (closing `H8` — NO caller-supplied
-expiry! Deadline lives in cell state `deadlineEra`, and `soonBit` MUST be strictly one-hot):
+/-- Packed command word for `PromiseStreamAgent.resolve_hole` (closing `H8` — no caller-supplied
+expiry. Deadline lives in cell state `deadlineEra`, and `soonBit` must be strictly one-hot):
 - `holeBit` (`16` bits): strictly ONE-HOT soonvar bit (`x ≠ 0 ∧ (x &&& (x - 1)) = 0`)
 - `nowEraLow` (`16` bits): host-authenticated verified anchor era (`≤ st.deadlineEra`)
 - `reserved` (`32` bits): must be `0` -/
@@ -1056,7 +1040,7 @@ sem_packed HoleResolveCmd where
   nowEraLow : 16
   reserved  : 32
 
-/-- Packed command word for `PromiseStreamAgent.drain_expired_holes` (closing `H9`):
+/-- Packed command word for `PromiseStreamAgent.drain_expired_holes`:
 - `expiredMask` (`16` bits): subset of `openHoles` to clear after `st.deadlineEra < nowEraLow`
 - `nowEraLow` (`16` bits): host-authenticated verified anchor era
 - `reserved` (`32` bits): must be `0` -/
@@ -1065,7 +1049,7 @@ sem_packed DrainExpiredCmd where
   nowEraLow   : 16
   reserved    : 32
 
-/-- **Showcase 2 (`PromiseStreamAgent`):**
+/-- Showcase 2:
 Non-blocking reactive agent supporting up to 16 concurrent open `Soonvar`s without head-of-line
 blocking, with:
 - 64-bit packed state (`openHoles : 16`, `resolvedHoles : 16`, `mailboxBits : 16`, `deadlineEra : 16`),
@@ -1074,8 +1058,8 @@ blocking, with:
   `nowEraLow ≤ st.deadlineEra`, open & fresh checks, returning exact packed `nextState` in `ret0`,
   and committing `(nextState, holeBit, nowEraLow, st.deadlineEra)` onto `promise_port`,
 - `@confluent op notify_mailbox` bitwise-OR joining `NotifyCap` wake badges into `mailboxBits`,
-- mandatory `floor drain_expired_holes` enforcing `st.deadlineEra < nowEraLow` and clearing ONLY
-  `expiredMask ⊆ openHoles` while **permanently preserving `resolvedHoles`** replay bits! -/
+- mandatory `floor drain_expired_holes` enforcing `st.deadlineEra < nowEraLow` and clearing only
+  `expiredMask ⊆ openHoles` while permanently preserving `resolvedHoles` replay bits. -/
 protocol_class PromiseStreamAgent where
   state openHoles     : 16
   state resolvedHoles : 16
@@ -1096,7 +1080,7 @@ protocol_class PromiseStreamAgent where
     let bitPred ← subW cmd.holeBit oneW
     let bitOverlap ← (cmd.holeBit &&w bitPred)
     requireEqW bitOverlap zW
-    -- Deadline verified against on-state `st.deadlineEra` (never caller-forged!).
+    -- Deadline verified against on-state `st.deadlineEra` (never caller-forged).
     requireLeW cmd.nowEraLow st.deadlineEra
     let isOpen ← (st.openHoles &&w cmd.holeBit)
     requireEqW isOpen cmd.holeBit
@@ -1123,9 +1107,9 @@ protocol_class PromiseStreamAgent where
     let cmdRaw ← arg1W .u64
     let st     ← PromiseStreamAgent.State.unpackW stRaw
     let cmd    ← DrainExpiredCmd.unpackW cmdRaw
-    -- Strictly require deadline expired (`st.deadlineEra < cmd.nowEraLow`)!
+    -- Strictly require deadline expired (`st.deadlineEra < cmd.nowEraLow`).
     requireLtW st.deadlineEra cmd.nowEraLow
-    -- Only allow draining bits that are actually open; NEVER erase `st.resolvedHoles`!
+    -- Only allow draining bits that are actually open; never erase `st.resolvedHoles`.
     let isOpen ← (st.openHoles &&w cmd.expiredMask)
     requireEqW isOpen cmd.expiredMask
     let nextOpen ← (st.openHoles ^w cmd.expiredMask)
@@ -1345,11 +1329,11 @@ def PromiseStreamAgent.HostResolveAccepted (ctx : AuthCtx) (stRaw cmdRaw fuelIn 
   (HoleResolveCmd.unpack cmdRaw).nowEraLow = ctx.verifiedEra ∧
   (evalSrc PromiseStreamAgent.op_resolve_hole_src stRaw cmdRaw fuelIn [] rs).status = 0#64
 
-/-- Pure functional specification of `PromiseStreamAgent.drain_expired_holes` (closing `H9`):
-1. `st.deadlineEra < cmd.nowEraLow` (strictly expired — non-expired holes CANNOT be drained!),
+/-- Pure functional specification of `PromiseStreamAgent.drain_expired_holes`:
+1. `st.deadlineEra < cmd.nowEraLow` (strictly expired — non-expired holes cannot be drained),
 2. `(st.openHoles &&& cmd.expiredMask) = cmd.expiredMask`,
 3. Returns packed post-state with `openHoles' = st.openHoles ^^^ cmd.expiredMask` and
-   **`resolvedHoles' = st.resolvedHoles`** (replay history strictly preserved!). -/
+   **`resolvedHoles' = st.resolvedHoles`** (replay history strictly preserved). -/
 def PromiseStreamAgent.DrainExpiredSpec (stRaw cmdRaw retState : BitVec 64) : Prop :=
   DrainExpiredCmd.padOk cmdRaw ∧
   let st := PromiseStreamAgent.State.unpack stRaw
@@ -1420,9 +1404,9 @@ theorem PromiseStreamAgent.notify_eval_sound (stRaw sigRaw fuelIn : BitVec 64) (
   sem_vcgen
   exact ⟨by simp_all [NotifyBadgeCmd.padOk], by simp_all [NotifyBadgeCmd.unpack], by simp_all⟩
 
-/-- **Negative tooth (`tooth_promiseStreamAgent_multibit_mask_traps`):**
+/-- Negative tooth:
 Closing `H8`: presenting a multi-bit mask (`holeBit = 0x0003#64`) traps `resolve_hole` even when
-both bits are open and fresh! -/
+both bits are open and fresh. -/
 #tooth tooth_promiseStreamAgent_multibit_mask_traps :
     ∀ (fuelIn : BitVec 64) (rs : List Reply),
       let st := PromiseStreamAgent.State.pack
@@ -1435,9 +1419,9 @@ both bits are open and fresh! -/
   rw [hb] at hOneHot
   exact absurd hOneHot (by decide)
 
-/-- **Negative tooth (`tooth_promiseStreamAgent_sequential_double_resolve_traps`):**
+/-- Negative tooth:
 Closing `C4`: call #1 resolves `holeBit = 0x0002#64` and returns exact packed `r1.ret`; feeding
-`r1.ret` DIRECTLY into call #2 with `holeBit = 0x0002#64` strictly traps! -/
+`r1.ret` directly into call #2 with `holeBit = 0x0002#64` strictly traps. -/
 #tooth tooth_promiseStreamAgent_sequential_double_resolve_traps :
     ∀ (fuel1 fuel2 : BitVec 64) (rs1 rs2 : List Reply),
       let st0 := PromiseStreamAgent.State.pack
@@ -1456,7 +1440,7 @@ Closing `C4`: call #1 resolves `holeBit = 0x0002#64` and returns exact packed `r
   rw [hUnp1.2.1, hR0, hB] at hFresh2
   exact absurd hFresh2 (by decide)
 
-/-- **Negative tooth (`tooth_promiseStreamAgent_expired_hole_traps`):**
+/-- Negative tooth:
 Attempting to resolve past on-state `deadlineEra` (`nowEraLow = 25 > deadlineEra = 20`) traps. -/
 #tooth tooth_promiseStreamAgent_expired_hole_traps :
     ∀ (fuelIn : BitVec 64) (rs : List Reply),
@@ -1471,7 +1455,7 @@ Attempting to resolve past on-state `deadlineEra` (`nowEraLow = 25 > deadlineEra
   rw [h1, h2] at hexp
   exact absurd hexp (by decide)
 
-/-- **Negative tooth (`tooth_promiseStreamAgent_highbit_era_rejected`):**
+/-- Negative tooth:
 Closing `H8`: an `AuthCtx` whose verified era has high bits (`0x10005#64`, truncating to `5 ≤ 20`)
 is strictly rejected by `HostResolveAccepted`. -/
 #tooth tooth_promiseStreamAgent_highbit_era_rejected :
@@ -1481,7 +1465,7 @@ is strictly rejected by `HostResolveAccepted`. -/
   intro stRaw cmdRaw fuelIn rs ctx hAcc
   exact absurd hAcc.1 (by decide)
 
-/-- **Negative tooth (`tooth_promiseStreamAgent_drain_nonexpired_traps`):**
+/-- Negative tooth:
 Closing `H9`: `drain_expired_holes` strictly traps when `nowEraLow ≤ st.deadlineEra`. -/
 #tooth tooth_promiseStreamAgent_drain_nonexpired_traps :
     ∀ (fuelIn : BitVec 64) (rs : List Reply),
@@ -1496,10 +1480,10 @@ Closing `H9`: `drain_expired_holes` strictly traps when `nowEraLow ≤ st.deadli
   rw [h1, h2] at hExp
   exact absurd hExp (by decide)
 
-/-- **Negative tooth (`tooth_promiseStreamAgent_drain_preserves_resolved_replay_bits`):**
+/-- Negative tooth:
 Closing `H9`: after `drain_expired_holes` succeeds on an expired open bit `0x0001#64`, any
 already-resolved bit (`0x0004#64`) remains set in `resolvedHoles`, so attempting to re-resolve
-`0x0004#64` strictly traps! -/
+`0x0004#64` strictly traps. -/
 #tooth tooth_promiseStreamAgent_drain_preserves_resolved_replay_bits :
     ∀ (fuel1 fuel2 : BitVec 64) (rs1 rs2 : List Reply),
       let st0 := PromiseStreamAgent.State.pack
@@ -1518,7 +1502,7 @@ already-resolved bit (`0x0004#64`) remains set in `resolvedHoles`, so attempting
   rw [hVal] at hRes2
   exact absurd hRes2 (by decide)
 
-/-- **Negative tooth (`tooth_trapping_floor_not_live`):**
+/-- Negative tooth:
 Closing `H4`: an always-trapping floor region fails `FloorRegionLive` even if a caller
 sticks its digest into `MetaState.floorSpec`. -/
 def alwaysTrapFloorSrc : SemSrc :=
@@ -1538,9 +1522,9 @@ def alwaysTrapFloorSrc : SemSrc :=
       (fun V _ _ _ _ => by sem_vcgen) hok).2
   exact absurd hEq (by decide)
 
-/-- **Negative tooth (`tooth_protocolClass_validate_rejects_bad_specs`):**
+/-- Negative tooth:
 Closing `H7`: `validateProtocolClassSpec` rejects missing floor, multiple floors, >64 state bits,
-duplicate selectors with distinct op names, duplicate port schemas, and bad `exitMethodBit`! -/
+duplicate selectors with distinct op names, duplicate port schemas, and bad `exitMethodBit`. -/
 #tooth tooth_protocolClass_validate_rejects_bad_specs :
     (validateProtocolClassSpec
       [{ name := "x", bitOffset := 0, widthBits := 64 }]

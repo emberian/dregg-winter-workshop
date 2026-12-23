@@ -3,14 +3,14 @@ import PanZk.ZkHol.Soundness
 import PanZk.Zkvm.SemBookLookFree
 
 /-!
-# `PanZk.ZkLean.ZkHolBookSoundSem`: Trace-Scoped `zkHolSemBook` Semantic Hashing & Arena Extraction
+# `PanZk.ZkLean.ZkHolBookSoundSem`: the statement's hashes, and the DAG in a run's heap
 
-Part 1 of the modular `zkHolSemBook` whole-book soundness mechanization:
-1. Public `HolTablesWf` well-formedness & conservative table extension (`extendHolTables_props`).
-2. Explicit computable finite statement-block collectors (`holStatementBlocks`) and trace-scoped
-   semantic AST hash injectivity (`semAt_decTy_eq_on`, `semAt_decTm_eq_on`, `semAt_decL_eq_on`)
-   under `SpongeInjOn H Q` (zero global `SpongeCollisionFree H`).
-3. Canonical `PanZk.ZkHol.Dag` extraction (`extractHolArena`, `extractHolMemo`, `extractHolDag`).
+* `HolTablesWf` and `extendHolTables`: a public name table, and its extension by fresh names up to the counts the
+  header claims.
+* `holStatementBlocks`: the blocks hashed in forming a statement. `semAt_decTy_eq_on`, `semAt_decTm_eq_on`,
+  `semAt_decL_eq_on`: when `H` is injective on the blocks in play, equal semantic hashes come from equal types, terms
+  and hypothesis lists.
+* `extractHolArena`, `extractHolMemo`, `extractHolDag`: the `PanZk.ZkHol.Dag` that a heap holds.
 -/
 
 namespace PanZk.ZkLean.SemVmBookSound

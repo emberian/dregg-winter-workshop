@@ -4,15 +4,12 @@ import PanZk.ZkLean.ZkHolRegionsMemo
 import PanZk.ZkLean.ZkHolRegionsStep
 
 /-!
-# `PanZk.ZkLean.ZkHolBookSound`: Trace-Scoped Whole-Book Soundness of `zkHolSemBook`
+# `PanZk.ZkLean.ZkHolBookSound`: an accepted run of `zkHolSemBook` gives a derivation
 
-Assembles the 12 per-region contracts (`R_0 .. R_11`) of `zkHolSemBook` with finite sponge-query
-extraction (`bookSem_extract_spongeQueries`) to prove `zkHolSemBook_regions_sound` with **strictly
-trace-scoped, non-vacuous escape clauses**:
-* `CollisionAmong H Q` over the finite union `Q` of the run's `.hash` queries `traceBlocks` and
-  `holStatementBlocks`, and
-* `HolEmptyLeafPreimageAmong H (· ∈ traceBlocks)` scoped exclusively to blocks actually queried
-  during the `BookSem zkHolSemBook` execution.
+`zkHolSemBook_regions_sound` puts the contracts of the twelve regions together. The run hashes a finite list of
+blocks (`traceBlocks`), and so does the statement (`holStatementBlocks`). Either two of these blocks collide, or
+the run hashed a theory leaf to zero (the value of an empty Merkle slot), or the header's sequent is derivable from
+the theory's axioms.
 -/
 
 namespace PanZk.ZkLean.SemVmBookSound
@@ -56,10 +53,10 @@ def holClosedSettledRoot (H : Sponge64) (thRoot : Digest48) (thDepth : Nat)
   let bg := H (domZoleanGoal, goalHash.lo.1, goalHash.lo.2.1, goalHash.lo.2.2.1, goalHash.lo.2.2.2, goalHash.w4, goalHash.w5, modeFlag)
   hashPair H bph bg
 
-/-- **Trace-Scoped `ZkHolRootContract → Deriv` Assembly Theorem (`zkHolRootContract_implies_deriv`):**
+/-- Trace-Scoped `ZkHolRootContract → Deriv` Assembly Theorem:
 Either `CollisionAmong H Q` holds on the finite union `Q b := QRun b ∨ b ∈ holStatementBlocks ...`,
 or `HolEmptyLeafPreimageAmong H QRun` holds on a block actually queried by the run (`QRun`),
-or `extractHolDag` yields an accepted `D : PanZk.ZkHol.Dag` and `PanZk.HolMeta.Deriv theoryAxioms goalHyps goalConcl`! -/
+or `extractHolDag` yields an accepted `D : PanZk.ZkHol.Dag` and `PanZk.HolMeta.Deriv theoryAxioms goalHyps goalConcl`. -/
 theorem zkHolRootContract_implies_deriv
     (H : Sponge64) (QRun : Block64 → Prop) (mem : Heap) (hdrPtr modeFlag ret : BitVec 64)
     (hRoot : ZkHolRootContract H QRun mem hdrPtr modeFlag ret)
@@ -399,7 +396,7 @@ theorem zkHolSemBook_all_regions_satisfy (H : Sponge64) (QRun : Block64 → Prop
   · exact zhEnvSortSrc_satisfies H QRun
   · exact zhFoldBusSrc_satisfies H QRun
 
-/-- **Trace-Scoped Whole-Book Soundness of `zkHolSemBook` (`zkHolSemBook_regions_sound`):**
+/-- Trace-Scoped Whole-Book Soundness of `zkHolSemBook`:
 Any execution `BookSem zkHolSemBook mem (SemSponge H) rec` of the emitted 12-region
 `PanZk.ZkLean.SemVmBook.zkHolSemBook` at entry region `0#64` (`zhRootSrc`) with `rec.carry = []`,
 `rec.status = 0#64`, and closed mode `nPorts = 0#64` yields an explicit finite list
@@ -410,8 +407,8 @@ Any execution `BookSem zkHolSemBook mem (SemSponge H) rec` of the emitted 12-reg
 2. `HolEmptyLeafPreimageAmong H (· ∈ traceBlocks)` holds (the trace actually queried a `domHolLeaf`
    block hashing to `0^256`), OR
 3. `extractHolDag` yields an accepted `PanZk.ZkHol.Dag` (`checkDag D = true`, `exports D tHyps tConcl = true`),
-   authenticates `(goalHyps, goalConcl)`, **and establishes `PanZk.HolMeta.Deriv theoryAxioms goalHyps goalConcl`**
-   while settling `holClosedSettledRoot` at `readHash4 mem rec.ret`! -/
+   authenticates `(goalHyps, goalConcl)`, and establishes `PanZk.HolMeta.Deriv theoryAxioms goalHyps goalConcl`
+   while settling `holClosedSettledRoot` at `readHash4 mem rec.ret`. -/
 theorem zkHolSemBook_regions_sound
     (H : Sponge64) (mem : Heap) (rec : SRec)
     (hsem : BookSem zkHolSemBook mem (SemSponge H) rec)

@@ -1252,7 +1252,7 @@ private theorem nonVacCrep_size :
     cborEncLen (encodeDescriptor (compileRegion nonVacCrepReg)) ≤ maxDescriptorBytes := by
   decide
 
-/-- **Non-vacuity of `emitted_sound`:** `buildArtifact` succeeds on a concrete crepLang
+/-- Non-vacuity of `emitted_sound`: `buildArtifact` succeeds on a concrete crepLang
 vector, its CBOR decodes back to the compiled descriptor, and `emitted_sound` applies with a
 non-empty honest witness satisfying `Sat`. -/
 theorem emitted_sound_inhabited :
@@ -1306,7 +1306,7 @@ private theorem nonVacPan_size :
     cborEncLen (encodeDescriptor (compileRegion nonVacPanReg)) ≤ maxDescriptorBytes := by
   decide
 
-/-- **Non-vacuity of `emitted_pan_sound`:** `buildPanArtifact` succeeds on a concrete `panLang`
+/-- Non-vacuity of `emitted_pan_sound`: `buildPanArtifact` succeeds on a concrete `panLang`
 vector, its CBOR decodes back to `panDescriptor`, and `emitted_pan_sound` applies without assuming
 any evaluation witness (`hev`/`hres`). -/
 theorem emitted_pan_sound_inhabited :
@@ -1383,7 +1383,7 @@ private theorem nonVacParams_size :
     cborEncLen (encodeDescriptor (compileRegion nonVacParamsReg)) ≤ maxDescriptorBytes := by
   decide
 
-/-- **Non-vacuity of `emitted_pan_params_sound`:** `buildPanParamsArtifact` succeeds on a
+/-- Non-vacuity of `emitted_pan_params_sound`: `buildPanParamsArtifact` succeeds on a
 parameterized `panLang` function (`id1(42) = 42`), with canonical decodable CBOR. -/
 theorem emitted_pan_params_sound_inhabited :
     ∃ (a : Artifact) (d : CanonicalDescriptor),

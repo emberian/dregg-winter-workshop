@@ -585,7 +585,7 @@ def expiryBucket (stride : Nat) (expiryEra : Era) : Nat :=
   expiryEra / stride
 
 /-- One pending awaited reply / reactive continuation hole. Both the deadline (`expiryEra`) and
-fallback (`onTimeoutFallback`) are mandatory fields, and holding pending holes NEVER head-of-line
+fallback (`onTimeoutFallback`) are mandatory fields, and holding pending holes never head-of-line
 blocks unrelated turns on the vat. -/
 structure PendingHole where
   holeId : HoleId
@@ -657,8 +657,8 @@ theorem lookup_insert_other (m : PendingHoleMap) (h : PendingHole) {k : HoleId}
   have hne' : h.holeId ≠ k := Ne.symm hne
   simp [insert, lookup, hne', lookup_erase_other m hne]
 
-/-- **Clock-wheel O(1) bucket-expiry theorem (`bucket_all_expired_of_lt`):**
-Once `now ≥ (bucketIdx + 1) * stride` (`stride > 0`), EVERY hole in `bucketIdx` has strictly
+/-- Clock-wheel O(1) bucket-expiry theorem:
+Once `now ≥ (bucketIdx + 1) * stride` (`stride > 0`), every hole in `bucketIdx` has strictly
 expired (`h.expiryEra < now`). -/
 theorem bucket_all_expired_of_lt (stride bucketIdx : Nat) (now : Era) (h : PendingHole)
     (hpos : 0 < stride) (hb : h.bucket stride = bucketIdx)
@@ -676,7 +676,7 @@ theorem bucket_all_expired_of_lt (stride bucketIdx : Nat) (now : Era) (h : Pendi
   rw [hmul] at hnow
   exact Nat.lt_of_lt_of_le hlt hnow
 
-/-- Bucket eviction NEVER evicts a hole that has not yet expired (`now ≤ ph.expiryEra`). -/
+/-- Bucket eviction never evicts a hole that has not yet expired (`now ≤ ph.expiryEra`). -/
 theorem evictBucket_preserves_live (stride bucketIdx : Nat) (now : Era)
     (m : PendingHoleMap) (e : HoleId × PendingHole)
     (hmem : e ∈ m) (hlive : now ≤ e.2.expiryEra) :
@@ -690,7 +690,7 @@ end PendingHoleMap
 /-! ### seL4-Asymmetric `NotifyCap` Reactivity -/
 
 /-- seL4-asymmetric notification capability rights (`{reset, receive, notify}` only;
-NEVER confers `call`, `reply`, or `grant`). -/
+never confers `call`, `reply`, or `grant`). -/
 structure NotifyRights where
   canReset : Bool
   canReceive : Bool
@@ -734,7 +734,7 @@ theorem NotifyRights.le_trans {a b c : NotifyRights}
     cases c1 <;> cases c2 <;> cases c3 <;> simp_all [NotifyRights.le]
 
 /-- seL4-asymmetric `NotifyCap`: authorizes depositing `badge` bits masked by `badgeMask` into
-`target`'s `@confluent` mailbox (`0` anchor touches) when `rights.canNotify = true`, and NEVER
+`target`'s `@confluent` mailbox (`0` anchor touches) when `rights.canNotify = true`, and never
 confers `Call`, `Reply`, or `Grant`. -/
 structure NotifyCap where
   target : VatId
@@ -764,7 +764,7 @@ theorem attenuates_trans {a b c : NotifyCap} (h1 : a.attenuates b) (h2 : b.atten
       rw [h1.2.2]
     rw [e, BitVec.and_assoc, h2.2.2, h1.2.2]⟩
 
-/-- **Attenuation never amplifies (`notifyCap_attenuate_no_amplify`):**
+/-- Attenuation never amplifies:
 If `child` attenuates `parent`, then every signal `child` admits is admitted by `parent`, and
 every `CapRight` `child` confers is conferred by `parent`. -/
 theorem notifyCap_attenuate_no_amplify {child parent : NotifyCap} (h : child.attenuates parent) :
@@ -809,7 +809,7 @@ theorem notifyCap_attenuate_no_amplify {child parent : NotifyCap} (h : child.att
 
 end NotifyCap
 
-/-- **Negative tooth (`tooth_notifyCap_cannot_call_or_grant`):**
+/-- Negative tooth:
 1. No `NotifyCap` EVER confers `CapRight.call`, `CapRight.reply`, or `CapRight.grant`, regardless
    of its rights or `badgeMask`.
 2. Stripping `canNotify` or clearing a badge bit during attenuation strictly refuses signals on
@@ -1007,7 +1007,7 @@ def installTurn (w : IdealVatWorld) (v : VatId) (env : Envelope) (vs' : VatState
   { w with vats := w.vats.set v vs', soup := w.soup.erase env ++ outs }
 
 /-- A non-blocking turn that ends without opening a new hole (`pendingHoles` preserved).
-Holding pending holes NEVER blocks unrelated turns on the vat! -/
+Holding pending holes never blocks unrelated turns on the vat. -/
 def turnStep (B : Behaviors) (w : IdealVatWorld) (v stepper : Nat) (env : Envelope) :
     Option IdealVatWorld :=
   match w.vats[v]? with
@@ -1022,7 +1022,7 @@ def turnStep (B : Behaviors) (w : IdealVatWorld) (v stepper : Nat) (env : Envelo
     else none
 
 /-- A non-blocking turn that registers a new pending hole into `vs.pendingHoles` while keeping
-all existing pending holes intact and keeping the vat live for concurrent turns! -/
+all existing pending holes intact and keeping the vat live for concurrent turns. -/
 def suspendStep (B : Behaviors) (w : IdealVatWorld) (v stepper : Nat) (env : Envelope) :
     Option IdealVatWorld :=
   match w.vats[v]? with
@@ -1037,7 +1037,7 @@ def suspendStep (B : Behaviors) (w : IdealVatWorld) (v stepper : Nat) (env : Env
     else none
 
 /-- Resolve a specific pending hole `hid` in `vs.pendingHoles` when its reply arrives no later
-than `ph.expiryEra`, removing ONLY `hid` and leaving all sibling pending holes intact. -/
+than `ph.expiryEra`, removing only `hid` and leaving all sibling pending holes intact. -/
 def resumeStep (B : Behaviors) (w : IdealVatWorld) (v stepper : Nat) (hid : HoleId)
     (env : Envelope) : Option IdealVatWorld :=
   match w.vats[v]? with
@@ -1088,7 +1088,7 @@ def evictBucketStep (w : IdealVatWorld) (v : VatId) (stride bucketIdx : Nat) :
                 soup := w.soup ++ fbs }
 
 /-- A local burst: all of `B.burst`'s operations or none of them. Non-blocking even when
-`vs.pendingHoles` is non-empty! -/
+`vs.pendingHoles` is non-empty. -/
 def burstStep (B : Behaviors) (w : IdealVatWorld) (v stepper : Nat) : Option IdealVatWorld :=
   match w.vats[v]? with
   | none => none
@@ -1901,7 +1901,7 @@ theorem confluent_ignores_pendingHoles (vs : VatState) (e : Envelope) (hm : Pend
   simp only [deposit, joinMailbox, Option.map_map]
   cases (MemOp.joinAt vs.mailbox e.payload).apply vs.mem <;> rfl
 
-/-- **seL4 `NotifyCap` signal diamond & zero-anchor law (`notifyStep_zero_anchor_and_diamond`):**
+/-- seL4 `NotifyCap` signal diamond & zero-anchor law:
 1. Any two `NotifyCap` deposits commute (whether to the same vat's `@confluent` mailbox or two
    distinct vats), never touch any ordering anchor, never require `pendingHoles = []`, and
    never alter balances or slices. -/
@@ -1948,9 +1948,9 @@ theorem ticks_reach (B : Behaviors) (w : IdealVatWorld) :
   | 0 => .refl w
   | n + 1 => .tail (ticks_reach B w n) (.step_tick _)
 
-/-- **A pending hole cannot lock its slot for good (`vat_hole_no_permanent_lock`):**
+/-- A pending hole cannot lock its slot for good:
 Whatever the rest of the world does or fails to do, time passing and `step_timeout` evict `hid`
-from `pendingHoles` (preserving all sibling holes!) and deliver its fallback. -/
+from `pendingHoles` (preserving all sibling holes) and deliver its fallback. -/
 theorem vat_hole_no_permanent_lock (B : Behaviors) (w : IdealVatWorld) (v : VatId)
     (vs : VatState) (hid : HoleId) (ph : PendingHole)
     (hv : w.vats[v]? = some vs) (hlu : vs.pendingHoles.lookup hid = some ph) :
@@ -1967,10 +1967,10 @@ theorem vat_hole_no_permanent_lock (B : Behaviors) (w : IdealVatWorld) (v : VatI
     Nat.lt_of_lt_of_le (Nat.lt_succ_self _) (Nat.le_add_left _ _)
   simp [timeoutStep, hv, hlu, hlt]
 
-/-- **Non-blocking concurrent execution (`vat_nonblocking_with_pending_holes`):**
-Having pending holes in `vs.pendingHoles` NEVER blocks an unrelated `turnStep`: if `runTurn`
+/-- Non-blocking concurrent execution:
+Having pending holes in `vs.pendingHoles` never blocks an unrelated `turnStep`: if `runTurn`
 accepts an unrelated envelope while keeping `vs'.pendingHoles = vs.pendingHoles`, `turnStep`
-succeeds immediately even while `vs.pendingHoles` is non-empty! -/
+succeeds immediately even while `vs.pendingHoles` is non-empty. -/
 theorem vat_nonblocking_with_pending_holes (B : Behaviors) (w : IdealVatWorld) (v stepper : Nat)
     (vs vs' : VatState) (env : Envelope) (outs : List Envelope)
     (hv : w.vats[v]? = some vs) (hstep : canStep vs stepper = true)
@@ -1980,7 +1980,7 @@ theorem vat_nonblocking_with_pending_holes (B : Behaviors) (w : IdealVatWorld) (
     turnStep B w v stepper env = some (installTurn w v env vs' outs) := by
   simp [turnStep, hv, hstep, henv, hdest, hport, hrun, hkeep]
 
-/-- Resume and timeout for the SAME `hid` are never both enabled: each hole resolves one way. -/
+/-- Resume and timeout for the same `hid` are never both enabled: each hole resolves one way. -/
 theorem resume_timeout_exclusive {B : Behaviors} {w w1 w2 : IdealVatWorld} {v s : Nat}
     {hid : HoleId} {env : Envelope}
     (hr : resumeStep B w v s hid env = some w1) (ht : timeoutStep w v hid = some w2) :
@@ -2491,9 +2491,9 @@ def stuckHole : PendingHole := ⟨7, 2, 3, ⟨9, 0⟩⟩
 def stuckVat : VatState := ⟨.leaf (.rw [1]), [], [], 100, [(7, stuckHole)], [], [], 0⟩
 def stuckAt (n : Era) : IdealVatWorld := ⟨n, [stuckVat], [], [], 0⟩
 
-/-- **Timeout / bucket eviction clears unanswered holes (`tooth_without_timeout_the_cut_deadlocks`):**
+/-- Timeout / bucket eviction clears unanswered holes:
 With no peer reply in `soup`, the unanswered hole `7` is evicted only by `timeoutStep` or
-`evictBucketStep` after era `3`, delivering its fallback `⟨9, 0⟩` without locking unrelated turns! -/
+`evictBucketStep` after era `3`, delivering its fallback `⟨9, 0⟩` without locking unrelated turns. -/
 #tooth tooth_without_timeout_the_cut_deadlocks :
     timeoutStep (stuckAt 3) 0 7 = none ∧
     timeoutStep (stuckAt 4) 0 7 =
@@ -2671,10 +2671,10 @@ def vatOf (w : IdealVatWorld) (v : VatId) : Option VatState := w.vats[v]?
   some (some (.leaf (.joined 4)), 103)
 -- `step_turn`, refused: the world is the same world.
 #guard check fun t => t.refused == t.mail
--- `step_suspend`: hole 7 is registered in `pendingHoles` non-blockingly!
+-- `step_suspend`: hole 7 is registered in `pendingHoles` non-blockingly.
 #guard check fun t => (vatOf t.suspended cmId).map (·.pendingHoles) ==
   some [(7, ⟨7, 2, 3, ⟨9, 0⟩⟩)]
--- `step_confluent` and `step_notify` while hole 7 is pending: mailbox updates with 0 anchor touches!
+-- `step_confluent` and `step_notify` while hole 7 is pending: mailbox updates with 0 anchor touches.
 #guard check fun t => (vatOf t.mailWhileSuspended cmId).map
   (fun v => (v.mem.getAt [false], v.balance, v.pendingHoles)) ==
   some (some (.leaf (.joined 12)), 99, [(7, ⟨7, 2, 3, ⟨9, 0⟩⟩)])

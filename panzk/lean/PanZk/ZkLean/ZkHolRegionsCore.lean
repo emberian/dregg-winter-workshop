@@ -770,7 +770,7 @@ open PanZk.OpenTheory
 open PanZk.HolMeta
 open PanZk.ZkHol
 
-/-- `R_3 (HOL): zhBuildTreeSrc` satisfies its divide-and-conquer table-pinning contract (`[C-01]` & Fable `T2`). -/
+/-- `R_3 (HOL): zhBuildTreeSrc` satisfies its divide-and-conquer table-pinning contract. -/
 theorem zhBuildTreeSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
     RegionSatisfiesContract zkHolSemBook (ScopedSemSponge H QRun) (zkHolContracts H QRun) zhBuildTreeSrc := by
   apply regionSatisfiesContract_of_opsBWP0 zkHolSemBook (ScopedSemSponge H QRun) (zkHolContracts H QRun)

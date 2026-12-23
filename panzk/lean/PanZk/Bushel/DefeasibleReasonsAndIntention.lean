@@ -5,41 +5,26 @@ import PanZk.Authmesh.UniformBlindVcSlabEmit
 import Dsig.Tactics.StdAxioms
 
 /-!
-# `PanZk.Bushel.DefeasibleReasonsAndIntention` — Hardened 3-Valued Defeasible `Reasons`, Zero-Re-Sign `Intention` Renewal, Cryptographic `CheckedCarry`, & Coalgebraic `BitVec 64` `stepFill64`
+# `PanZk.Bushel.DefeasibleReasonsAndIntention` — defeasible policies, standing intentions, partial fills
 
-Bridges hardened `Obend.{Reasons, Slot, Intention, Vault.Form, Vault.CheckedCarry, Vault.Transport}`
-semantics into `.zolean` (`SemDsl` / `sem_vm`), `DRGPOOL5`, and `UniformBlindVc`:
+Obend's `Reasons`, `Slot`, `Intention` and `Vault` forms over 64-bit words, tied to `SemDsl` regions and pool notes.
 
-1. **3-Valued Well-Founded Defeasible Policy Book (`gammaBits`, `wfBits`, `defeasiblePolicySrc`):**
-   * Formalizes Van Gelder–Ross–Schlipf 3-valued well-founded semantics (`supported`, `undefined`,
-     `unsupported`) via the alternating Gelfond–Lifschitz fixpoint `Γ ∘ Γ` over 64-bit atom
-     bitmasks (`BitVec 64` positive rules + negative defeaters, fed by verified 64-bit
-     slippage / timestamp / lot-size comparators).
-   * Proves `no_conclusion_from_positive_cycles`, `defeat_blocks_authorization`, and
-     `paradox_undefined_fails_closed` (`p :- not p` yields `.undefined` and is strictly refused).
-   * Authors `defeasiblePolicySrc` in `SemDsl` (`sem_packed` inputs, verified comparators,
-     exact `wfBits` evaluation, fail-closed trap on non-`.supported`, and private-salt 256-bit
-     `DRGLINK/BUS/v1` commitment via `hashReadW` + `hash8W` + `hashAllocW`), proved end-to-end
-     via `SemM.evalSrc_wp`, `SemM.compiled_region_wp`, and `sem_vcgen` (`#assert_std_axioms`).
-2. **Zero-Re-Sign Support Recapture (`ShieldedIntention.renew` & `permanent_block_irreversible`):**
-   * Separates a maker/agent's immutable signed `IntentionRef` (`noteCm`, `leafIdx`, `capId`,
-     `regSlot`, `policyDigest` (48 B), `expirySlot`, `makerAuthDigest`) from its evolving world
-     `IntentionPin` (`poolRoot`, `regRoot` 4-ary `TurboSHAKE256` Merkle witnesses).
-   * Proves `renew_preserves_maker_auth_without_resign` (arbitrary unrelated deposits advancing
-     `poolRoot_0 → poolRoot_1` are re-anchored without touching `sk_spend` or FaceID!) and
-     `permanent_block_irreversible` (spent nullifier, `nowSlot > expirySlot`, or revoked `capId`
-     in `regRoot` permanently blocks admission across all monotonic world extensions).
-3. **Cryptographic `CheckedCarry` Schema-Safe Title Migration & Shared-Origin Recovery:**
-   * Replaces uninterpreted `currentAllowed : Bool` with a cryptographic `UniformBlindVc`
-     non-revocation witness (`QuadMemberAt dReg regRoot (vcRegLeaf slot capId 0#64) slot`),
-     proving `copied_slot_grant_violates_noNewMeaning`, `translated_slot_grant_preserves_noNewMeaning`,
-     `translated_edit64_exact`, and crash-idempotent `Origin` journal recovery.
-4. **Coalgebraic Checked `BitVec 64` Partial-Fill Membrane (`stepFill64`):**
-   * Replaces unbounded `Nat` / single-fill assumptions with overflow-checked `BitVec 64`
-     multi-step partial fills (`stepFill64 : PartialFillForm64 → FillStep64 → Except FillErr64
-     (FillTurn64 × Option PartialFillForm64)`), proving exact conservation and cumulative ceiling
-     pro-rata preservation (`stepFill64_conserves_and_preserves_phi_min`,
-     `runFillChain64_conserves_total`).
+* **Policies (`gammaBits`, `wfBits`).** The well-founded semantics of rules with defeaters over 64 atoms, as the
+  alternating fixpoint `Γ ∘ Γ` on bit masks: an atom is supported, undefined or unsupported.
+  `no_conclusion_from_positive_cycles`, `defeat_blocks_authorization`, and `paradox_undefined_fails_closed`
+  (`p :- not p` is undefined, and undefined is refused). `defeasiblePolicySrc` evaluates `wfBits` in a region,
+  traps unless the conclusion is supported, and commits its result to a port; its specification goes through
+  `SemM.compiled_region_wp`.
+* **Intentions (`ShieldedIntention`).** The signed part (`IntentionRef`: note, capability, policy digest, expiry)
+  is apart from the roots it is checked against (`IntentionPin`). `renew` moves to newer roots without a new
+  signature (`renew_preserves_maker_auth_without_resign`). A spent nullifier, a passed expiry or a revoked
+  capability blocks it for good (`permanent_block_irreversible`).
+* **Carried titles (`CheckedCarry`).** Whether a grant is still current is a membership witness in the registry
+  (`QuadMemberAt`), not a flag. `copied_slot_grant_violates_noNewMeaning`,
+  `translated_slot_grant_preserves_noNewMeaning`, `translated_edit64_exact`; recovery from the `Origin` journal is
+  idempotent.
+* **Partial fills (`stepFill64`).** Overflow-checked steps on 64-bit amounts conserve value and keep the cumulative
+  pro-rata ceiling (`stepFill64_conserves_and_preserves_phi_min`, `runFillChain64_conserves_total`).
 -/
 
 namespace PanZk.Bushel.DefeasibleReasonsAndIntention
@@ -256,8 +241,8 @@ def statusBits (m : BitVec 64 × BitVec 64) (a : Nat) : WfStatus :=
   else if m.2.getLsbD a then .undefined
   else .unsupported
 
-/-- Fail-closed authorization decision: an action atom is admitted **strictly** when `.supported`
-(both `.undefined` and `.unsupported` are refused!). -/
+/-- Fail-closed authorization decision: an action atom is admitted strictly when `.supported`
+(both `.undefined` and `.unsupported` are refused). -/
 def admitsAtom (P : BitProgram) (a : Nat) : Bool :=
   statusBits (wfBits P) a == .supported
 
@@ -323,7 +308,7 @@ theorem popcount64_lt_of_sub_ne {a b : BitVec 64} (hsub : SubMask a b) (hne : a 
   obtain ⟨y, hy, hby, hay⟩ := hex
   exact filter_len_lt (fun i hi h => hsub i (List.mem_range.1 hi) h) (List.mem_range.2 hy) hby hay
 
-/-- **64-bit monotone stabilization (`bitvec64_stabilizes`):**
+/-- 64-bit monotone stabilization:
 Any rising sequence `seq : Nat → BitVec 64` with `seq (n+1) = F (seq n)` reaches a fixpoint by
 step `64` and stays constant thereafter. -/
 theorem bitvec64_stabilizes (F : BitVec 64 → BitVec 64) (seq : Nat → BitVec 64)
@@ -473,7 +458,7 @@ def UnfoundedSet (P : BitProgram) (U : BitVec 64) : Prop :=
   (P.facts &&& U = 0#64) ∧
   ∀ r ∈ P.rules, (r.conclBit &&& U ≠ 0#64) → (r.posMask &&& U ≠ 0#64)
 
-/-- **`no_conclusion_from_positive_cycles`:**
+/-- `no_conclusion_from_positive_cycles`:
 No atom in an unfounded set `U` (including any self-cycle `p :- p` or mutual positive cycle
 `p :- q, q :- p` without an external well-founded base) can ever become supported OR even possible
 in the 3-valued well-founded model (`statusBits (wfBits P) a = .unsupported`, `admitsAtom P a = false`). -/
@@ -520,7 +505,7 @@ theorem no_conclusion_from_positive_cycles (P : BitProgram) (U : BitVec 64)
       rw [BitVec.getLsbD_not, decide_eq_true ha, Bool.true_and, haU] at this; simp at this
   exact ⟨by simp [statusBits, hnotSup, hnotPos], by simp [admitsAtom, statusBits, hnotSup, hnotPos]⟩
 
-/-- **`defeat_blocks_authorization`:**
+/-- `defeat_blocks_authorization`:
 If defeater atom `d` is supported (`(wfBits P).1.getLsbD d = true`), `auth` is not a ground fact,
 and every rule concluding `auth` lists `d` in `negMask`, then `auth` is `.unsupported` and
 strictly refused (`admitsAtom P auth = false`). -/
@@ -569,9 +554,9 @@ private theorem single_bit_getLsbD (p i : Nat) (hp : p < 64) (hi : i < 64) :
         simp [this]
       simp [hlt, heq, h1]
 
-/-- **`paradox_undefined_fails_closed`:**
+/-- `paradox_undefined_fails_closed`:
 For any atom `p < 64`, the self-defeating rule `p :- not p` (`paradoxProgram p`) has VGRS status
-`.undefined` and is **strictly refused** (`admitsAtom = false`). -/
+`.undefined` and is strictly refused (`admitsAtom = false`). -/
 theorem paradox_undefined_fails_closed (p : Nat) (hp : p < 64) :
     statusBits (wfBits (paradoxProgram p)) p = .undefined ∧
     admitsAtom (paradoxProgram p) p = false := by
@@ -978,9 +963,9 @@ private theorem gamma_policy_congr_defeaters (a0 a1 J₁ J₂ : BitVec 64)
   rw [stepT_policy_congr_defeaters _ _ J₁ J₂ h5 h12 h13 h14,
       stepT_policy_congr_defeaters _ _ J₁ J₂ h5 h12 h13 h14]
 
-/-- **Exact 2-round alternating fixpoint theorem (`fastWfPolicy_eq_wfBits`):**
-For EVERY packed `(a0, a1 : BitVec 64)`, `fastWfPolicy (policyFactsMask a0 a1)` equals the
-full 64-step VGRS well-founded model `wfBits (policyProgram a0 a1)` bit-for-bit! -/
+/-- Exact 2-round alternating fixpoint theorem:
+For every packed `(a0, a1 : BitVec 64)`, `fastWfPolicy (policyFactsMask a0 a1)` equals the
+full 64-step VGRS well-founded model `wfBits (policyProgram a0 a1)` bit-for-bit. -/
 theorem fastWfPolicy_eq_wfBits (a0 a1 : BitVec 64) :
     fastWfPolicy (policyFactsMask a0 a1) = wfBits (policyProgram a0 a1) := by
   let P := policyProgram a0 a1
@@ -1382,7 +1367,7 @@ theorem wp_buildFactsMaskW {V : Nat → BitVec 64} {g : W .mask} {gVal : Bool} {
   · unfold policyFactsMask PolicyFactInput.unpack PolicyWindowInput.unpack
     simp_all only [BitVec.toNat_zero, Bool.and_eq_true, decide_eq_true_eq]
 
-/-- **Defeasible Policy Region (`defeasiblePolicyProg`):**
+/-- Defeasible Policy Region:
 1. Unpacks `PolicyFactInput` (`arg0`) and `PolicyWindowInput` (`arg1`) via `sem_packed` (rejecting
    any non-zero reserved padding).
 2. Evaluates verified 64-bit slippage, expiry, and lot-size comparators into ground fact bits.
@@ -1473,7 +1458,7 @@ private theorem wp_constHashPtr0 {V : Nat → BitVec 64} {g : W .mask} {gVal : B
   rw [hlen] at hv
   exact ⟨Nat.lt_succ_self n, Nat.lt_succ_self n, rfl, hv⟩⟩
 
-/-- **End-to-End `SemDsl` WP Proof for `defeasiblePolicyProg`:**
+/-- End-to-End `SemDsl` WP Proof for `defeasiblePolicyProg`:
 Composes `wp_buildFactsMaskW`, `wp_fastWfPolicyW`, `sem_vcgen`, `wp_hashReadW`, `wp_hash8W`,
 `wp_hashAllocW`, and `fastWfPolicy_eq_wfBits`. -/
 theorem defeasiblePolicyProg_wp (V : Nat → BitVec 64) (es₁ : ESt) (a0 a1 : BitVec 64)
@@ -1552,7 +1537,7 @@ theorem defeasiblePolicyProg_wp (V : Nat → BitVec 64) (es₁ : ESt) (a0 a1 : B
       hvsaltPtr, hvdomA, hvdomB, hvschW, hvfourW, hv0', hv1', hsuppEq, hpossEq]
   simp [BitVec.zero_xor]
 
-/-- **Top-Level `evalSrc` Soundness (`defeasiblePolicy_eval_sound`):**
+/-- Top-Level `evalSrc` Soundness:
 Every non-trapping execution of `defeasiblePolicySrc` satisfies `DefeasiblePolicySpec`
 (including `admitsAtom (policyProgram a0 a1) atomFillAuthorized = true` in full VGRS `wfBits`). -/
 theorem defeasiblePolicy_eval_sound (a0 a1 fuelIn : BitVec 64) (rs : List Reply)
@@ -1564,9 +1549,9 @@ theorem defeasiblePolicy_eval_sound (a0 a1 fuelIn : BitVec 64) (rs : List Reply)
     (fun ret log => DefeasiblePolicySpec a0 a1 ret log)
     (fun V es₁ h0 h1 hlog => defeasiblePolicyProg_wp V es₁ a0 a1 h0 h1 hlog) hok).2
 
-/-- **End-to-End Compiled `WordCircuit` Soundness (`defeasiblePolicy_circuit_sound`):**
+/-- End-to-End Compiled `WordCircuit` Soundness:
 Every satisfying assignment `w` of `(SemReg.compile defeasiblePolicySrc).circuit` on an enabled
-lane (`w wEn = allOnes`) with `status = 0` satisfies `DefeasiblePolicySpec`! -/
+lane (`w wEn = allOnes`) with `status = 0` satisfies `DefeasiblePolicySpec`. -/
 theorem defeasiblePolicy_circuit_sound (w : Nat → BitVec 64)
     (hsat : (SemReg.compile defeasiblePolicySrc).circuit.Sat w)
     (hen : w wEn = BitVec.allOnes 64)
@@ -1621,7 +1606,7 @@ theorem tooth_policy_halt_traps (fuelIn : BitVec 64) (rs : List Reply) :
     (admitsAtom_eq_of_wf_eq hwf).trans (by decide)
   rw [hfalse] at hadm; cases hadm
 
-/-- Negative tooth: sanction defeater (`SANCTION_HIT`) traps `defeasiblePolicySrc` EVEN when governance override is set! -/
+/-- Negative tooth: sanction defeater (`SANCTION_HIT`) traps `defeasiblePolicySrc` EVEN when governance override is set. -/
 theorem tooth_policy_sanction_overrides_exempt_traps (fuelIn : BitVec 64) (rs : List Reply) :
     (evalSrc defeasiblePolicySrc
       (baselineFactWord (bitOf atomSanctionHit ||| bitOf atomOverrideExempt))
@@ -1639,7 +1624,7 @@ theorem tooth_policy_sanction_overrides_exempt_traps (fuelIn : BitVec 64) (rs : 
   rw [hfalse] at hadm; cases hadm
 
 /-- Negative tooth: enabling the self-defeating paradox rule (`PARADOX_ENABLE`) makes `FILL_AUTHORIZED`
-`.undefined` and traps `defeasiblePolicySrc` (strict fail-closed!). -/
+`.undefined` and traps `defeasiblePolicySrc` (strict fail-closed). -/
 theorem tooth_policy_paradox_traps (fuelIn : BitVec 64) (rs : List Reply) :
     (evalSrc defeasiblePolicySrc (baselineFactWord (bitOf atomParadoxEnable)) baselineWindowWord fuelIn [] rs).status ≠ 0#64 := by
   intro hok
@@ -1682,7 +1667,7 @@ theorem tooth_policy_bad_padding_traps (fuelIn : BitVec 64) (rs : List Reply) :
 
 /-! ## 3. Zero-Re-Sign `ShieldedIntention` Renewal & Permanent Block Irreversibility -/
 
-/-- Maker/agent's **immutable signed reference (`IntentionRef`)** separating intent identity from
+/-- Maker/agent's immutable signed reference (`IntentionRef`) separating intent identity from
 evolving world roots (`poolRoot`, `regRoot`).
 * `noteCm` (`32 B`), `leafIdx` (`64-bit`), `noteNf` (`32 B` canonical leaf nullifier),
 * `capId` (`32 B`), `regSlot` (`64-bit` registry slot),
@@ -1721,7 +1706,7 @@ def WorldState.poolRoot {dPool dReg : Nat} (w : WorldState dPool dReg) : List (B
 def WorldState.regRoot {dPool dReg : Nat} (w : WorldState dPool dReg) : List (BitVec 64) :=
   pool5Root dReg w.regLeaves
 
-/-- **Monotonic world extension (`MonotonicWorldStep w w'`):**
+/-- Monotonic world extension (`MonotonicWorldStep w w'`):
 1. `DRGPOOL5` tree is append-only (all occupied leaves remain verbatim; arbitrarily many fresh
    deposits may append at empty slots, advancing `poolRoot_0 → poolRoot_1`);
 2. Spent nullifiers only grow (once a nullifier PDA exists on-chain, it is never un-spent);
@@ -1735,8 +1720,8 @@ structure MonotonicWorldStep {dPool dReg : Nat} (w w' : WorldState dPool dReg) :
                      w'.regLeaves slot.toNat = some (vcRegLeaf slot capId 1#64)
   slotMono       : w.nowSlot.toNat ≤ w'.nowSlot.toNat
 
-/-- Relayer/solver-reanchorable **world pin (`IntentionPin`)** carrying cryptographic Merkle paths
-anchoring `ref` to `(poolRoot, regRoot)` WITHOUT touching `makerAuthDigest` or `sk_spend`. -/
+/-- Relayer/solver-reanchorable world pin (`IntentionPin`) carrying cryptographic Merkle paths
+anchoring `ref` to `(poolRoot, regRoot)` without touching `makerAuthDigest` or `sk_spend`. -/
 structure IntentionPin (dPool dReg : Nat) where
   ref      : IntentionRef
   poolRoot : List (BitVec 64)
@@ -1744,7 +1729,7 @@ structure IntentionPin (dPool dReg : Nat) where
   regRoot  : List (BitVec 64)
   regPath  : List QuadStep
 
-/-- A pin is **cryptographically current and admissible** at world `w` when:
+/-- A pin is cryptographically current and admissible at world `w` when:
 1. `pin.poolPath` authenticates `ref.noteCm` at `ref.leafIdx` in `w.poolRoot`;
 2. `pin.regPath` authenticates the active (`flag = 0#64`) non-revocation leaf `vcRegLeaf ref.regSlot ref.capId 0#64`
    at `ref.regSlot` in `w.regRoot`;
@@ -1764,10 +1749,10 @@ def PinAdmissibleAt {dPool dReg : Nat} (w : WorldState dPool dReg) (pin : Intent
   pin.ref.noteNf ∉ w.spentNullifiers ∧
   w.nowSlot.toNat ≤ pin.ref.expirySlot.toNat
 
-/-- **Zero-Re-Sign Support Renewal (`renewPin`):**
+/-- Zero-Re-Sign Support Renewal:
 Given a stale pin `pin` (whose `poolRoot`/`regRoot` lagged behind new deposits) and fresh Merkle
 witness paths `(newPoolPath, newRegPath)` at `w'`, re-anchors `pin` to `w'` while preserving
-`pin.ref` and `pin.ref.makerAuthDigest` bit-for-bit! -/
+`pin.ref` and `pin.ref.makerAuthDigest` bit-for-bit. -/
 def renewPin {dPool dReg : Nat} (w' : WorldState dPool dReg) (pin : IntentionPin dPool dReg)
     (newPoolPath newRegPath : List QuadStep) : IntentionPin dPool dReg where
   ref      := pin.ref
@@ -1880,11 +1865,11 @@ private theorem buildQuadPathAux_spec (leaves : Pool)
 def canonicalQuadPath (leaves : Pool) (d idx : Nat) : List QuadStep :=
   buildQuadPathAux leaves 0 d idx
 
-/-- **`renew_preserves_maker_auth_without_resign`:**
+/-- `renew_preserves_maker_auth_without_resign`:
 When arbitrarily many unrelated deposits advance `w.poolRoot → w'.poolRoot` (e.g., 1,000 unrelated
 deposits at fresh indices `j ≠ pin.ref.leafIdx`), as long as the note remains unspent, unrevoked,
 and unexpired at `w'`, `renewPin` constructs a fresh admissible `pin'` at `w'` whose immutable
-`ref` and `makerAuthDigest` are **identical** (`pin'.ref = pin.ref`, zero touch to `sk_spend` / FaceID!). -/
+`ref` and `makerAuthDigest` are identical (`pin'.ref = pin.ref`, zero touch to `sk_spend` / FaceID). -/
 theorem renew_preserves_maker_auth_without_resign {dPool dReg : Nat}
     {w w' : WorldState dPool dReg} (hstep : MonotonicWorldStep w w')
     (pin : IntentionPin dPool dReg)
@@ -1930,10 +1915,10 @@ def PermanentlyBlocked {dPool dReg : Nat} (w : WorldState dPool dReg) (ref : Int
   ref.expirySlot.toNat < w.nowSlot.toNat ∨
   w.regLeaves ref.regSlot.toNat = some (vcRegLeaf ref.regSlot ref.capId 1#64)
 
-/-- **`permanent_block_irreversible`:**
+/-- `permanent_block_irreversible`:
 Once a `ShieldedIntention` is permanently blocked at world `w` (spent nullifier, `nowSlot > expirySlot`,
-or revoked `cap_id` in `regLeaves`), then across **ALL** monotonic world extensions `w'` and **ALL**
-candidate pins `pin'` (renewed or adversarial!), `pin'` can NEVER be admissible at `w'` unless
+or revoked `cap_id` in `regLeaves`), then across all monotonic world extensions `w'` and all
+candidate pins `pin'` (renewed or adversarial), `pin'` can never be admissible at `w'` unless
 two of the sponge calls of that pin's own registry check collide (`revokedRegQueries`). -/
 theorem permanent_block_irreversible {dPool dReg : Nat}
     {w w' : WorldState dPool dReg} (hstep : MonotonicWorldStep w w')
@@ -2005,9 +1990,9 @@ was already writable under `oldMask`. -/
 def NoNewMeaning64 (oldMask newMask : BitVec 64) : Prop :=
   ∀ m : VatFieldMeaning, SlotPermits newMask (nextSlot64 m) → SlotPermits oldMask (oldSlot64 m)
 
-/-- **Negative tooth (`copied_slot_grant_violates_noNewMeaning`):**
+/-- Negative tooth:
 Copying raw numeric slot mask `slotMask 3#64` across schema remap `(3 → 7, 8 → 3)` silently leaks
-`.membership` write authority (`NoNewMeaning64` fails!). -/
+`.membership` write authority (`NoNewMeaning64` fails). -/
 theorem copied_slot_grant_violates_noNewMeaning :
     ¬ NoNewMeaning64 (slotMask 3#64) (slotMask 3#64) := by
   intro h
@@ -2017,7 +2002,7 @@ theorem copied_slot_grant_violates_noNewMeaning :
   unfold SlotPermits oldSlot64 slotMask at hold
   exact absurd hold (by decide)
 
-/-- **Positive theorem (`translated_slot_grant_preserves_noNewMeaning`):**
+/-- Positive theorem:
 Semantically translating `slotMask 3#64 → slotMask 7#64` preserves `NoNewMeaning64`. -/
 theorem translated_slot_grant_preserves_noNewMeaning :
     NoNewMeaning64 (slotMask 3#64) (slotMask 7#64) := by
@@ -2053,7 +2038,7 @@ def translateEdit64 (e : VatEdit64) : Option VatEdit64 :=
   else if e.slot = 8#64 then some { e with slot := 3#64 }
   else none
 
-/-- **Exact semantic migration theorem (`translated_edit64_exact`):**
+/-- Exact semantic migration theorem:
 Translating a `BitVec 64` field edit preserves exact document update semantics across schema upgrades. -/
 theorem translated_edit64_exact (d : VatDoc64) (e : VatEdit64) :
     (translateEdit64 e).bind (nextEditStep64 d) = oldEditStep64 d e := by
@@ -2096,10 +2081,10 @@ inductive CryptoAdmission where
   | refused
   deriving DecidableEq
 
-/-- **Cryptographically verified carry admission (`admitCryptoCarry`):**
+/-- Cryptographically verified carry admission:
 Fixes `Obend.Vault.CheckedCarry.admit`'s uninterpreted `currentAllowed : Bool` by requiring a
 verified `UniformBlindVc` 4-ary Merkle non-revocation proof (`regPath`) against `regRoot`
-(`flag = 0#64` active leaf at `regSlot`)! -/
+(`flag = 0#64` active leaf at `regSlot`). -/
 def admitCryptoCarry (dReg : Nat) (regRoot : List (BitVec 64))
     (journal : List CryptoReceipt) (origin : CryptoOrigin)
     (meaning outcome : List (BitVec 64))
@@ -2134,9 +2119,9 @@ theorem checkedCarry_changed_meaning_refused (dReg : Nat) (regRoot : List (BitVe
       origin newMeaning candidate regSlot capId regPath = .refused := by
   simp [admitCryptoCarry, recoverCrypto, hne]
 
-/-- **Revoked capability refusal (`checkedCarry_revoked_cap_refused`):**
+/-- Revoked capability refusal:
 If `capId` at `regSlot` is revoked (`flag = 1#64`) in `regLeaves` (`regRoot = pool5Root dReg regLeaves`),
-a fresh request cannot be `.accepted` under ANY `regPath`, unless two of the sponge calls of
+a fresh request cannot be `.accepted` under any `regPath`, unless two of the sponge calls of
 that very check collide (`revokedRegQueries`). -/
 theorem checkedCarry_revoked_cap_refused (dReg : Nat) (regLeaves : Pool)
     (hRegWF : ∀ j leaf, regLeaves j = some leaf → leaf.length = 4)
@@ -2268,9 +2253,9 @@ def PartialFillForm64.Inv (f : PartialFillForm64) : Prop :=
   f.cumSold.toNat + f.remSell.toNat = f.totalSell.toNat ∧
   f.cumSold.toNat * f.totalMinBuy.toNat ≤ f.cumBuyRcvd.toNat * f.totalSell.toNat
 
-/-- **Coalgebraic Checked `BitVec 64` Partial-Fill Step (`stepFill64`):**
+/-- Coalgebraic Checked `BitVec 64` Partial-Fill Step:
 Returns `.ok (turn, none)` on final completion (`remAfter = 0`) or `.ok (turn, some nextForm)`
-on a valid rolling partial fill, enforcing zero 64-bit wraparound and exact ceiling pro-rata `Φ_min`! -/
+on a valid rolling partial fill, enforcing zero 64-bit wraparound and exact ceiling pro-rata `Φ_min`. -/
 def stepFill64 (f : PartialFillForm64) (step : FillStep64) :
     Except FillErr64 (FillTurn64 × Option PartialFillForm64) :=
   if f.expirySlot.toNat < step.nowSlot.toNat then .error .expired
@@ -2292,12 +2277,12 @@ def stepFill64 (f : PartialFillForm64) (step : FillStep64) :
         .ok (turn, some { f with remSell := remAfter, cumSold := cumSold', cumBuyRcvd := cumBuy' })
     | _, _ => .error .overflow64
 
-/-- **`stepFill64_conserves_and_preserves_phi_min`:**
+/-- `stepFill64_conserves_and_preserves_phi_min`:
 Every accepted `stepFill64` transition enforces `0 < turn.sold ≤ f.remSell`, exact overflow-free
 conservation `turn.sold + turn.remAfter = f.remSell`, ceiling pro-rata `Φ_min`, and either:
 * terminates (`none`) with full order completion `f.cumSold + turn.sold = f.totalSell` and
   `f.totalMinBuy ≤ f.cumBuyRcvd + turn.buyDelivered`; OR
-* emits `some f'` satisfying `f'.Inv` with strictly smaller `f'.remSell < f.remSell`! -/
+* emits `some f'` satisfying `f'.Inv` with strictly smaller `f'.remSell < f.remSell`. -/
 theorem stepFill64_conserves_and_preserves_phi_min
     {f : PartialFillForm64} (hInv : f.Inv)
     {step : FillStep64} {turn : FillTurn64} {next? : Option PartialFillForm64}
@@ -2392,10 +2377,10 @@ def runFillChain64 : PartialFillForm64 → List FillStep64 → Except FillErr64 
       | .error e => .error e
       | .ok (ts, rem?) => .ok (t :: ts, rem?)
 
-/-- **`runFillChain64_conserves_total`:**
-Across ANY multi-step chain of partial fills, total sold equals the reduction in `remSell`,
+/-- `runFillChain64_conserves_total`:
+Across any multi-step chain of partial fills, total sold equals the reduction in `remSell`,
 total buy delivered satisfies cumulative ceiling pro-rata `Φ_min`, and on full completion
-(`rem? = none`) `f.totalMinBuy ≤ f.cumBuyRcvd + totalBuyDelivered`! -/
+(`rem? = none`) `f.totalMinBuy ≤ f.cumBuyRcvd + totalBuyDelivered`. -/
 theorem runFillChain64_conserves_total :
     ∀ (steps : List FillStep64) (f : PartialFillForm64), f.Inv →
       ∀ (turns : List FillTurn64) (rem? : Option PartialFillForm64),
@@ -2466,7 +2451,7 @@ theorem tooth_stepFill64_underpay_rejected :
       { sellAsset := [1#64, 0#64, 0#64, 0#64], buyAsset := [2#64, 0#64, 0#64, 0#64]
       , totalSell := 3#64, totalMinBuy := 10#64, remSell := 3#64, minLot := 1#64
       , expirySlot := 500#64, cumSold := 0#64, cumBuyRcvd := 0#64 }
-    -- Floor(1 * 10 / 3) = 3 underpays by 1/3; ceiling requires 4!
+    -- Floor(1 * 10 / 3) = 3 underpays by 1/3; ceiling requires 4.
     stepFill64 f { sold := 1#64, buyDelivered := 3#64, nowSlot := 100#64 } = .error .underpaidProRata :=
   rfl
 

@@ -10,9 +10,9 @@ import Dsig.Tactics.StdAxioms
 nested `ite` mux chain over all `L.ncells` cells (`loadCells` / `storeCells`), costing
 `O(L.ncells)` gates per memory access (and `O(L.ncells^2)` across a pass over memory).
 
-This module lowers any `FStmt` — including `ite` and bounded `while` — into a **memory-free**
+This module lowers any `FStmt` — including `ite` and bounded `while` — into a memory-free
 `PureStmt` / `Region` with explicit **RAM event ports** `(live, isWrite, addr, val)` for each
-static memory access site. The compiled region has `nv + 2 + 4 * p.ramEvents` ports and **zero**
+static memory access site. The compiled region has `nv + 2 + 4 * p.ramEvents` ports and zero
 memory cell ports: its size is completely independent of `L.ncells`.
 
 * `texec`: event-emitting unrolled semantics on memory-free states;
@@ -505,7 +505,7 @@ theorem twistRealizes_of_checkRam {base : Word} {memInit : List Word} {evs : Lis
 
 /-! ## Event-emitting unrolled semantics (`texec`) for arbitrary `FStmt` -/
 
-/-- Number of static RAM event slots emitted by `p` (independent of `L.ncells`!). -/
+/-- Number of static RAM event slots emitted by `p` (independent of `L.ncells`). -/
 def _root_.PanZk.Compile.FStmt.ramEvents : FStmt → Nat
   | .skip => 0
   | .assign _ e => e.loads
@@ -1130,7 +1130,7 @@ theorem texec_complete_mexec (L : Layout) (resps : Nat → Word) :
 /-! ## Lowering `FStmt` to a memory-free `PureStmt` & `Region` with Twist event ports -/
 
 /-- Port count of the Twist-RAM region: `nv` variables, `clock`, `ok`, and 4 ports
-`(live, isWrite, addr, val)` per static RAM event. Completely independent of `L.ncells`! -/
+`(live, isWrite, addr, val)` per static RAM event. Completely independent of `L.ncells`. -/
 def nPortsT (nv E : Nat) : Nat := nv + 2 + 4 * E
 
 /-- Base port index of event `k < E`. -/
@@ -1180,7 +1180,7 @@ section Lower
 
 variable (nv E m : Nat)
 
-/-- Pure expression of `e` reading each `.load` directly from its dedicated `val_k` event port! -/
+/-- Pure expression of `e` reading each `.load` directly from its dedicated `val_k` event port. -/
 def trTV : FExp → Nat → PureExp (nPortsT nv E + m)
   | .const w, _ => cw w
   | .var i, _ => pvT nv E m i
@@ -1191,7 +1191,7 @@ def trTV : FExp → Nat → PureExp (nPortsT nv E + m)
   | .shift sh a n, off => shiftE sh (trTV a off) (pvT nv E m 0) n
 
 /-- Emit `(live, isWrite = 0, addr)` into event ports for every `.load` in `e`.
-Costs `O(1)` per load and zero scratch temporaries! -/
+Costs `O(1)` per load and zero scratch temporaries. -/
 def trTE (enSlot : Nat) : FExp → Nat → List (PureStmt (nPortsT nv E + m))
   | .const _, _ | .var _, _ => []
   | .load a, off =>
@@ -2254,7 +2254,7 @@ theorem wf_ignore_mem (L : Layout) : ∀ p : FStmt, p.WF L ↔ p.WF ⟨L.nvars, 
 
 /-! ## End-to-End Soundness and Completeness Theorems -/
 
-/-- Shared backend-agnostic core soundness theorem: given ANY circuit backend proving
+/-- Shared backend-agnostic core soundness theorem: given any circuit backend proving
 `(twistRegion L.nvars p).eval (encodeTwistIn ...) = outW`, together with `TwistRealizes` over the
 decoded event ports, `Crep.evaluate p.toCrep` executes cleanly from `memInit` to `memFinal`. -/
 theorem twistRam_of_region_eval (L : Layout) (amb : CrepState) (p : FStmt)
@@ -2314,7 +2314,7 @@ theorem twistRam_of_region_eval (L : Layout) (amb : CrepState) (p : FStmt)
 If the compiled memory-free Twist-RAM descriptor for `p` is satisfied on `(sIn, resps) ↦ (sOut, evs)`
 with `sOut.ok = true`, AND the Twist memory-consistency identities (`ReadId ∧ WriteId`) hold over
 the emitted `(live, isWrite, addr, val)` event ports from `memInit`, then `Crep.evaluate p.toCrep`
-executes from `memInit` to `memFinal` (`Twist.memAt`) and ends normally! -/
+executes from `memInit` to `memFinal` (`Twist.memAt`) and ends normally. -/
 theorem twistRam_sound (L : Layout) (amb : CrepState) (p : FStmt)
     (sIn sOut : TSt) (resps : Nat → Word) (memInit : List Word)
     (tr : Nat → Twist.Cycle Word) (inc : Nat → Word)
@@ -2426,7 +2426,7 @@ def load0Prog : FStmt := .assign 0 (.load (.const 0))
 def condLoadProg : FStmt := .ite (.var 1) (.assign 0 (.load (.const 0))) .skip
 
 /-- Negative falsifier 1: dropping Twist memory consistency allows a forged load (`99` when cell
-`0` holds `7`) whose input/output ports STILL satisfy `twistRegion`! -/
+`0` holds `7`) whose input/output ports STILL satisfy `twistRegion`. -/
 theorem twist_forged_load_accepted_without_consistency :
     let resps : Nat → Word := fun _ => 99#64
     let sIn : TSt := ⟨[0#64], 0#64, true⟩
@@ -2460,11 +2460,11 @@ def swapProg : FStmt :=
 
 /-- **Concrete `O(1)` vs `O(ncells^2)` gate-count win.**
 For `swapProg` on 16-cell and 64-cell memories:
-* `twistRegion`'s row cost is **constant** (`regionCost (twistRegion 2 swapProg)` does not depend
-  on `ncells` at all!);
+* `twistRegion`'s row cost is constant (`regionCost (twistRegion 2 swapProg)` does not depend
+  on `ncells` at all);
 * `fragRegion`'s mux-tree row cost blows up with `ncells` (`O(ncells^2)` across `gamma` / mux chains),
   so `twistRegion` is strictly smaller than `fragRegion` on both 16-cell and 64-cell layouts, and
-  over 10x smaller on 64 cells! -/
+  over 10x smaller on 64 cells. -/
 theorem twist_gate_count_beats_mux :
     regionCost (twistRegion 2 swapProg) < regionCost (fragRegion ⟨2, 16, 0#64⟩ swapProg) ∧
     10 * regionCost (twistRegion 2 swapProg) < regionCost (fragRegion ⟨2, 64, 0#64⟩ swapProg) := by

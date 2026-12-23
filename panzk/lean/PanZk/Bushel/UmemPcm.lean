@@ -5,76 +5,38 @@ import PanZk.Bushel.Authmesh
 import PanZk.Bushel.Modality
 import PanZk.Bushel.Meta
 
-/-! # `PanZk.Bushel.UmemPcm` — Iris-Style Semantic PCM over `PrefixUmem` and Modal BI Logic
+/-! # `PanZk.Bushel.UmemPcm` — the state tree as a partial commutative monoid, and its logic
 
-Semantic Partial Commutative Monoid (PCM / discrete Camera) model of prefix-radix spatial `Umem`
-state (`UmemTree`), avoiding a giant syntactic type-system AST so that every typing rule, framing
-law, persistent sensory projection, epistemic `Says` combination rule, and spatial upgrade exit
-guarantee is proved directly as a semantic lemma over the model — exposing exact side-conditions
-immediately in Lean's kernel.
+`UmemTree` states compose (`pcmOp`), and predicates over them form a separation logic. The rules are lemmas about
+the model; there is no syntax of types or derivations.
 
-## Contents
-
-1. **The `UmemTree` Partial Commutative Monoid (`pcmOp`, `pcmLe`):**
-   - `blindSibling h` composes with any subtree `t` whose `t.root H = h` to yield `some t`
-     (knowledge refinement / frame combination);
-   - `leaf (.roShoutPage lw c)` (and `empty`) is **duplicable** (`op x x = some x`);
-   - `leaf (.rwTwistPage lw c)` (and `saltedSparseMap`, `confluentJoin`, `sealedRegion`) is
-     **strictly exclusive** (`op x x = none`, while `op x (blindSibling (leafHash x)) = some x`);
-   - `branch l1 r1` and `branch l2 r2` compose componentwise.
-   - Fully mechanized: `pcmOp_comm`, `pcmOp_assoc`, `pcmOp_root_preserved`, and antisymmetry
-     of the extension order `pcmLe` (`pcmLe_refl`, `pcmLe_trans`, `pcmLe_antisymm`).
-
-2. **Iris Persistent Core (`pcmCore` = `!` Comonad = KeyKOS Transitive `Sensory`):**
-   - Keeps `roShoutPage`, `blindSibling`, and `empty` verbatim while folding every exclusive /
-     mutable leaf (`rwTwistPage`, `saltedSparseMap`, `confluentJoin`, `sealedRegion`) down to its
-     `50 B` `blindSibling (H.leafHash s)`.
-   - Proved: `pcmCore_idempotent`, `pcmCore_root_eq`, `pcmOp_core_self`, `pcmCore_mono`,
-     `pcmCore_eq_self_iff_no_exclusive`, `persistent_has_no_exclusive_rw`,
-     `persistent_has_no_exclusive_cap`, `persistent_refuses_all_rwTwist_steps`, and
-     `pcmCore_preserves_roShout`.
-
-3. **Semantic BI Logic (`UPred H`), Frame-Preserving Updates, and the Semantic Frame Rule:**
-   - Upward-closed predicates `UPred H` with `sep` (`P * Q`), `wand` (`P -* Q`), `pers` (`!P` / `□P`),
-     `atPrefix`, `ownsRwTwist`, `holdsRoShout`, plus all BI laws (`sep_comm`, `sep_assoc`,
-     `sep_wand_adj`, `pers_elim`, `pers_idem`, `pers_dup`, `pers_and_sep`).
-   - **Exposed Metatheoretic Discovery (`tooth_strict_fpu_forces_root_eq` &
-     `tooth_unrestricted_frame_rule_refuted_by_root_pinning`):** Because `blindSibling h` embeds
-     the Merkle root `h`, strict unmodified-frame `FramePreservingUpdate H a a'` implies
-     `a'.root H = a.root H` (satisfied by witness blinding `blindAt_strict_fpu`, refuted by any
-     root-changing mutation), and an unrestricted Frame Rule fails for root-pinning predicates.
-   - **Exact Resolution (Two Bridges):**
-     * **Merkle-Reanchored FPU (`ReanchoredFPU H pActive a a'`)** via `reanchorFrame`, proved for
-       every exclusive leaf update (`exclusive_leaf_update_reanchored`,
-       `applyRwTwistStep_reanchored_fpu`, `confluentJoin_update_reanchored_fpu`) and inducing the
-       semantic Frame Rule (`htriple_frame_rule`) for all `FrameSafeAt H pActive R` predicates
-       (automatically satisfied by every `SpatialOnly` predicate, closed under `sep`/`pers`/`and`/`or`).
-     * **Hash-Erased Spatial View PCM (`UmemView`, `viewOp`, `eraseBlinds`):** erasing `blindSibling`
-       digests to pure `.hole` turns `applyRwTwistStep` into a **literal unmodified-frame**
-       `ViewFPU` (`applyRwTwistStep_view_strict_fpu`), with `eraseBlinds` a PCM homomorphism
-       invariant under `reanchorFrame` (`eraseBlinds_reanchorFrame`).
-     * **`#tooth tooth_roShout_mutation_not_frame_preserving`:** `roShoutPage` is mathematically
-       immutable under both `pcmOp` and `viewOp`.
-
-4. **`Says` Under `*`, Locus Coercion, and `PreservesFloorReserve`:**
-   - Semantic `SaysAt H locus g P : UPred H` binding `g.root`, `g.holder`, `g.scope`, `locus.prefixScope`,
-     budget slice `[g.offset, g.offset + g.cap)`, `g.expiryEra`, and third-party caveats.
-   - **Exact Side-Condition Theorem (`says_sep_combine` & `says_sep_combine_common_era`):**
-     `(SaysAt H locus g1 P) * (SaysAt H locus g2 Q) ⊢ SaysAt H locus (combineGrant g1 g2) (P * Q)`
-     under same root, same holder, adjacent disjoint non-wrapping budget slices, and common live era,
-     preserving parent attenuation (`combineGrant_attenuates_parent`) and exact unit conservation
-     (`combineGrant_unitIn_exact`).
-   - **`#tooth tooth_says_sep_overlapping_slice_unsound`:** constructs an inhabited `roShoutPage`
-     state satisfying `(SaysAt g1 P) * (SaysAt g2 P)` for two `[0..50)` slices from a `50`-cap
-     parent where naive combination overspends `100 > 50`, blocked by `SliceDisjoint`/`SlicesAdjacent`.
-   - **`#tooth tooth_gapped_slice_hull_forges_units`** and locus-coercion laws
-     (`says_locus_narrow`, `says_sep_common_ancestor`, `tooth_locus_coercion_across_disjoint_prefix_refused`).
-   - **Closing the Empty-Floor-Vault Upgrade Attack (`spatial_upgrade_preserves_floor_exit_value`):**
-     pairing `PrefixUmem.spatial_floor_exit_layout_free` with semantic
-     `PreservesFloorReserve H pFloor reservePred` guarantees that in every reachable state of
-     `S_new = S_floor * S_ext`, the genesis floor exit executes layout-free via a `50 B`
-     `blindSibling` AND `sFloor` still satisfies `reservePred` so the exiting user recovers full
-     protected value — paired with `#tooth tooth_spatial_upgrade_without_reserve_drains_exit_value`. -/
+* **The monoid (`pcmOp`, `pcmLe`).** `blindSibling h` composes with any subtree of root `h` and gives that
+  subtree. `leaf (.roShoutPage ..)` and `empty` compose with themselves. The other leaves (`rwTwistPage`,
+  `saltedSparseMap`, `confluentJoin`, `sealedRegion`) do not, but compose with their own blinding. Branches compose
+  componentwise. `pcmOp_comm`, `pcmOp_assoc`, `pcmOp_root_preserved`; the extension order is antisymmetric
+  (`pcmLe_antisymm`).
+* **The core (`pcmCore`).** Read-only pages, blindings and `empty` stay, and every exclusive leaf becomes its
+  blinding: the persistent, read-only part of a state (`pcmCore_idempotent`, `pcmCore_root_eq`, `pcmOp_core_self`,
+  `pcmCore_mono`, `persistent_refuses_all_rwTwist_steps`).
+* **Predicates (`UPred H`).** Upward closed, with `sep`, `wand`, `pers`, `atPrefix`, `ownsRwTwist`, `holdsRoShout`
+  and the usual laws (`sep_comm`, `sep_assoc`, `sep_wand_adj`, `pers_elim`, `pers_idem`, `pers_dup`, `pers_and_sep`).
+* **Updates.** A blinding carries the root of what it blinds. So an update that leaves every frame unmodified
+  keeps the root (`tooth_strict_fpu_forces_root_eq`), and the frame rule fails for predicates that pin a root
+  (`tooth_unrestricted_frame_rule_refuted_by_root_pinning`). Two notions repair this:
+  - `ReanchoredFPU`: the frame's blindings are recomputed along the active path (`reanchorFrame`). Every
+    update of an exclusive leaf is one (`exclusive_leaf_update_reanchored`), and the frame rule `htriple_frame_rule`
+    holds for `FrameSafeAt` predicates, which include all `SpatialOnly` ones;
+  - `UmemView`: blindings erased to holes (`eraseBlinds`). There a write is an update with an unmodified frame
+    (`applyRwTwistStep_view_strict_fpu`).
+* **`Says`.** `SaysAt H locus g P` ties a grant's root, holder, scope, budget slice, expiry and caveats to a
+  state. Two of them combine under `sep` when root and holder agree, the slices are adjacent and
+  disjoint, and one era is live for both (`says_sep_combine`, `says_sep_combine_common_era`);
+  `combineGrant_attenuates_parent`, `combineGrant_unitIn_exact`. Overlapping slices and gapped slices are refuted
+  (`tooth_says_sep_overlapping_slice_unsound`, `tooth_gapped_slice_hull_forges_units`).
+* **Upgrades.** `spatial_upgrade_preserves_floor_exit_value`: in every reachable state of
+  `S_new = S_floor * S_ext` the floor's exit runs with the extension blinded and `sFloor` still satisfies
+  the reserve predicate, when the upgrade satisfies `PreservesFloorReserve`. Without that hypothesis the exit may find
+  nothing (`tooth_spatial_upgrade_without_reserve_drains_exit_value`). -/
 
 namespace PanZk.Bushel.UmemPcm
 
@@ -127,7 +89,7 @@ def pcmOp (H : UmemHash) : UmemTree → UmemTree → Option UmemTree
     | some l, some r => some (.branch l r)
     | _, _ => none
 
-/-- **PCM Law 1 (`pcmOp_root_preserved`):** whenever two partial trees compose, the composite
+/-- PCM Law 1: whenever two partial trees compose, the composite
 preserves the exact `Digest50` root of both inputs. -/
 theorem pcmOp_root_preserved (H : UmemHash) :
     ∀ {a b ab : UmemTree}, pcmOp H a b = some ab →
@@ -172,7 +134,7 @@ theorem pcmOp_root_preserved (H : UmemHash) :
   | .branch _ _, .empty, _, hop | .branch _ _, .leaf _, _, hop => by
     simp [pcmOp] at hop
 
-/-- **PCM Law 2 (`pcmOp_comm`):** `pcmOp` is strictly commutative. -/
+/-- PCM Law 2: `pcmOp` is strictly commutative. -/
 theorem pcmOp_comm (H : UmemHash) : ∀ (a b : UmemTree), pcmOp H a b = pcmOp H b a
   | .blindSibling h1, .blindSibling h2 => by
     simp only [pcmOp]
@@ -229,7 +191,7 @@ theorem pcmOp_rwTwist_blind (H : UmemHash) (lw : Nat) (c : Digest50) :
       some (.leaf (.rwTwistPage lw c)) := by
   simp [pcmOp_blind_right, UmemTree.root]
 
-/-- **PCM Law 3 (`pcmOp_assoc`):** `pcmOp` is strictly associative. -/
+/-- PCM Law 3: `pcmOp` is strictly associative. -/
 theorem pcmOp_assoc (H : UmemHash) :
     ∀ (a b c : UmemTree),
       (pcmOp H a b).bind (fun ab => pcmOp H ab c) =
@@ -400,7 +362,7 @@ theorem pcmOp_openedNodes_le (H : UmemHash) :
   | .branch _ _, .empty, _, hop | .branch _ _, .leaf _, _, hop => by
     simp [pcmOp] at hop
 
-/-- **Antisymmetry (`pcmLe_antisymm`):** `pcmLe H` is a genuine partial order (knowledge refinement
+/-- Antisymmetry: `pcmLe H` is a partial order (knowledge refinement
 lattice fibered over `Digest50` roots). -/
 theorem pcmLe_antisymm (H : UmemHash) {a b : UmemTree}
     (h1 : pcmLe H a b) (h2 : pcmLe H b a) : a = b := by
@@ -467,8 +429,8 @@ theorem pcmLe_getAt_leaf (H : UmemHash) {p : BitPrefix} {a b : UmemTree} {s : Um
 
 /-! ## 2. Iris Persistent Core (`pcmCore` = `!` Exponential Comonad = KeyKOS Transitive `Sensory`) -/
 
-/-- **Iris Persistent Core (`pcmCore`) — KeyKOS Transitive Deep-Sensory Projection:**
-Retains `roShoutPage`, `blindSibling`, and `empty` verbatim while folding EVERY mutable or
+/-- Iris Persistent Core (`pcmCore`) — KeyKOS Transitive Deep-Sensory Projection:
+Retains `roShoutPage`, `blindSibling`, and `empty` verbatim while folding every mutable or
 exclusive leaf (`rwTwistPage`, `saltedSparseMap`, `confluentJoin`, `sealedRegion`) down to its
 `50 B` `blindSibling (H.leafHash s)` commitment. -/
 def pcmCore (H : UmemHash) : UmemTree → UmemTree
@@ -494,7 +456,7 @@ def hasExclusiveCap : UmemTree → Bool
   | .leaf s => !(isDuplicableLeaf s)
   | .branch l r => hasExclusiveCap l || hasExclusiveCap r
 
-/-- **Core Law 1 (`pcmCore_idempotent`):** `!(!t) = !t`. -/
+/-- Core Law 1: `!(!t) = !t`. -/
 theorem pcmCore_idempotent (H : UmemHash) (t : UmemTree) :
     pcmCore H (pcmCore H t) = pcmCore H t := by
   induction t with
@@ -502,7 +464,7 @@ theorem pcmCore_idempotent (H : UmemHash) (t : UmemTree) :
   | leaf s => cases s <;> rfl
   | branch l r ihl ihr => simp [pcmCore, ihl, ihr]
 
-/-- **Core Law 2 (`pcmCore_root_eq`):** projecting to the persistent sensory core preserves the
+/-- Core Law 2: projecting to the persistent sensory core preserves the
 exact `Digest50` root commitment of every tree. -/
 theorem pcmCore_root_eq (H : UmemHash) (t : UmemTree) :
     (pcmCore H t).root H = t.root H := by
@@ -511,7 +473,7 @@ theorem pcmCore_root_eq (H : UmemHash) (t : UmemTree) :
   | leaf s => cases s <;> rfl
   | branch l r ihl ihr => simp [pcmCore, UmemTree.root, ihl, ihr]
 
-/-- **Core Law 3 (`pcmOp_core_self`):** Iris core duplication `t · core(t) = t`. -/
+/-- Core Law 3: Iris core duplication `t · core(t) = t`. -/
 theorem pcmOp_core_self (H : UmemHash) (t : UmemTree) :
     pcmOp H t (pcmCore H t) = some t := by
   induction t with
@@ -532,7 +494,7 @@ theorem pcmOp_core_left (H : UmemHash) (t : UmemTree) :
 theorem pcmLe_core_self (H : UmemHash) (t : UmemTree) : pcmLe H (pcmCore H t) t :=
   ⟨t, pcmOp_core_left H t⟩
 
-/-- **Core Law 4 (`pcmCore_mono`):** `pcmCore` is a strict PCM homomorphism. -/
+/-- Core Law 4: `pcmCore` is a strict PCM homomorphism. -/
 theorem pcmCore_mono (H : UmemHash) :
     ∀ {a b ab : UmemTree}, pcmOp H a b = some ab →
       pcmOp H (pcmCore H a) (pcmCore H b) = some (pcmCore H ab)
@@ -626,7 +588,7 @@ theorem hasOpenedRwTwist_of_no_exclusive :
     simp [hasOpenedRwTwist, hasOpenedRwTwist_of_no_exclusive l h.1,
       hasOpenedRwTwist_of_no_exclusive r h.2]
 
-/-- **KeyKOS Transitive Deep-Sensory Theorem (`persistent_has_no_exclusive_rw`):**
+/-- KeyKOS Transitive Deep-Sensory Theorem:
 Any persistent tree (`pcmCore H t = t`, i.e., a `!` Sensory capability tree) contains ZERO opened
 `rwTwistPage` capabilities at any depth or prefix. -/
 theorem persistent_has_no_exclusive_rw (H : UmemHash) (t : UmemTree)
@@ -648,7 +610,7 @@ theorem persistent_has_no_exclusive_cap (H : UmemHash) (t : UmemTree)
   have hno := (pcmCore_eq_self_iff_no_exclusive H t).mp hPers
   exact ⟨hno, fun p s hnd => hasExclusiveCap_false_getAt_none_exclusive t p s hno hnd⟩
 
-/-- Any persistent sensory tree unconditionally refuses EVERY `applyRwTwistStep` at every prefix. -/
+/-- Any persistent sensory tree unconditionally refuses every `applyRwTwistStep` at every prefix. -/
 theorem persistent_refuses_all_rwTwist_steps (H : UmemHash) (t : UmemTree)
     (hPers : pcmCore H t = t) (p : BitPrefix) (lw : Nat) (cOld cNew : Digest50) :
     applyRwTwistStep t p lw cOld cNew = none := by
@@ -678,7 +640,7 @@ theorem pcmCore_preserves_roShout (H : UmemHash) :
   | .branch l r, false :: rest, lw, c, h => pcmCore_preserves_roShout H l rest lw c h
   | .branch l r, true :: rest, lw, c, h => pcmCore_preserves_roShout H r rest lw c h
 
-/-- **Negative Tooth (`tooth_persistent_tree_cannot_hold_rwTwist`):**
+/-- Negative Tooth:
 No persistent view (`pcmCore H t = t`) can ever compose as a writer holding an opened `rwTwistPage`
 at any prefix `p`, nor can `pcmCore H t` itself retain any `rwTwistPage`. -/
 #tooth tooth_persistent_tree_cannot_hold_rwTwist :
@@ -881,14 +843,14 @@ end UPred
 
 /-! ### Strict vs. Merkle-Reanchored Frame-Preserving Updates -/
 
-/-- **Strict (unmodified-frame) Iris Frame-Preserving Update (`FramePreservingUpdate`):**
-updating `a` to `a'` preserves compatibility with EVERY unmodified frame `f`. -/
+/-- Strict (unmodified-frame) Iris Frame-Preserving Update:
+updating `a` to `a'` preserves compatibility with every unmodified frame `f`. -/
 def FramePreservingUpdate (H : UmemHash) (a a' : UmemTree) : Prop :=
   ∀ f : UmemTree, (pcmOp H a f).isSome = true → ∃ af' : UmemTree, pcmOp H a' f = some af'
 
-/-- **Exposed Metatheoretic Side-Condition (`tooth_strict_fpu_forces_root_eq`):**
+/-- Exposed Metatheoretic Side-Condition:
 Because `blindSibling h` carries a Merkle root digest checked by `pcmOp H`, any strict
-unmodified-frame `FramePreservingUpdate H a a'` MUST preserve the `Digest50` root
+unmodified-frame `FramePreservingUpdate H a a'` must preserve the `Digest50` root
 (`a'.root H = a.root H`). Thus witness blinding / root-preserving steps satisfy strict FPU, while
 root-changing state mutations require Merkle re-anchoring of blind sibling digests on the active
 spine (`ReanchoredFPU`) or erasing digests to the pure spatial ownership PCM (`UmemView`). -/
@@ -903,7 +865,7 @@ spine (`ReanchoredFPU`) or erasing digests to the pure spatial ownership PCM (`U
   exact hr1.symm.trans hr2
 
 /-- Blinding a resolvable subtree (`t.blindAt H p = some tb`) IS a strict unmodified-frame
-`FramePreservingUpdate`! (Knowledge coarsening preserves the root and remains compatible with every
+`FramePreservingUpdate`. (Knowledge coarsening preserves the root and remains compatible with every
 unmodified frame `f`.) -/
 theorem blindAt_strict_fpu (H : UmemHash) :
     ∀ (p : BitPrefix) (a tb : UmemTree),
@@ -975,8 +937,8 @@ theorem blindAt_strict_fpu (H : UmemHash) :
                   exact ⟨.branch bl br', by simp [pcmOp, hl, hbr']⟩
 
 /-- Re-anchor any compatible frame `f` along active prefix `pActive` after active view `a` mutates
-an owned exclusive leaf at `pActive` to `a'`: updates ONLY `.blindSibling _` digest(s) lying on
-the spine of `pActive` to `a'`'s updated digest, leaving EVERY `BitPrefix.Disjoint` subtree
+an owned exclusive leaf at `pActive` to `a'`: updates only `.blindSibling _` digest(s) lying on
+the spine of `pActive` to `a'`'s updated digest, leaving every `BitPrefix.Disjoint` subtree
 bit-for-bit identical. -/
 def reanchorFrame (H : UmemHash) : BitPrefix → UmemTree → UmemTree → Option UmemTree
   | _, .blindSibling _, a' => some (.blindSibling (a'.root H))
@@ -1118,8 +1080,8 @@ theorem offPathAligned_pcmCore (H : UmemHash) :
     | branch al' ar' =>
       exact ⟨(pcmCore_root_eq H fl).trans hal.1, offPathAligned_pcmCore H hal.2⟩
 
-/-- **Merkle-Reanchored Frame-Preserving Update (`ReanchoredFPU H pActive a a'`):**
-updating `a` to `a'` at `pActive` composes with EVERY compatible frame `f` after re-anchoring
+/-- Merkle-Reanchored Frame-Preserving Update (`ReanchoredFPU H pActive a a'`):
+updating `a` to `a'` at `pActive` composes with every compatible frame `f` after re-anchoring
 only the blind sibling digest(s) along `pActive`, preserving every `BitPrefix.Disjoint` frame
 subtree bit-for-bit. -/
 def ReanchoredFPU (H : UmemHash) (pActive : BitPrefix) (a a' : UmemTree) : Prop :=
@@ -1133,11 +1095,11 @@ def ReanchoredFPU (H : UmemHash) (pActive : BitPrefix) (a a' : UmemTree) : Prop 
       ∀ pFrame, BitPrefix.Disjoint pActive pFrame →
         f'.getAt pFrame = f.getAt pFrame ∧ full'.getAt pFrame = full.getAt pFrame
 
-/-- **Master Exclusive-Leaf Reanchored-FPU Theorem (`exclusive_leaf_update_reanchored`):**
-Mutating ANY owned exclusive leaf (`rwTwistPage`, `confluentJoin`, `saltedSparseMap`, or
+/-- Master Exclusive-Leaf Reanchored-FPU Theorem:
+Mutating any owned exclusive leaf (`rwTwistPage`, `confluentJoin`, `saltedSparseMap`, or
 `sealedRegion`, i.e. `isDuplicableLeaf sOld = false`) at `pActive` to any `sNew` induces a
 `ReanchoredFPU` that updates `full` identically at `pActive` and leaves every disjoint frame
-subtree bit-for-bit untouched! -/
+subtree bit-for-bit untouched. -/
 theorem exclusive_leaf_update_reanchored (H : UmemHash) :
     ∀ (pActive : BitPrefix) (a f full : UmemTree) (sOld sNew : UmemLeaf),
       isDuplicableLeaf sOld = false →
@@ -1426,8 +1388,8 @@ theorem eraseBlinds_hom (H : UmemHash) :
   | .branch _ _, .empty, _, hop | .branch _ _, .leaf _, _, hop => by
     simp [pcmOp] at hop
 
-/-- **Key Invariance (`eraseBlinds_reanchorFrame`):** re-anchoring a frame along `pActive` leaves
-its hash-erased spatial ownership view **strictly identical**! -/
+/-- Key Invariance: re-anchoring a frame along `pActive` leaves
+its hash-erased spatial ownership view strictly identical. -/
 theorem eraseBlinds_reanchorFrame (H : UmemHash) :
     ∀ {pActive : BitPrefix} {f a' f' : UmemTree},
       reanchorFrame H pActive f a' = some f' →
@@ -1460,7 +1422,7 @@ def ViewFPU (va va' : UmemView) : Prop :=
   ∀ vf : UmemView, (viewOp va vf).isSome = true → ∃ vaf' : UmemView, viewOp va' vf = some vaf'
 
 /-- On hash-erased spatial views (`UmemView`), mutating any exclusive leaf induces a **literal
-unmodified-frame** `ViewFPU`! -/
+unmodified-frame** `ViewFPU`. -/
 theorem exclusive_leaf_view_strict_fpu :
     ∀ (pActive : BitPrefix) (a a' : UmemTree) (sOld sNew : UmemLeaf),
       isDuplicableLeaf sOld = false →
@@ -1530,9 +1492,9 @@ theorem applyRwTwistStep_view_strict_fpu (pActive : BitPrefix) (lw : Nat)
       | roShoutPage _ _ | confluentJoin _ | saltedSparseMap _ | sealedRegion _ _ =>
         simp [hg] at hStep
 
-/-- **Negative Tooth (`tooth_roShout_mutation_not_frame_preserving`):**
+/-- Negative Tooth:
 Because `roShoutPage` is duplicable across frames, mutating `cOld → cNew` (`cNew ≠ cOld`) is
-NEVER frame-preserving under `pcmOp`, `reanchorFrame`, OR hash-erased `viewOp`! -/
+never frame-preserving under `pcmOp`, `reanchorFrame`, OR hash-erased `viewOp`. -/
 #tooth tooth_roShout_mutation_not_frame_preserving :
     ∀ (H : UmemHash) (lw : Nat) (cOld cNew : Digest50),
       cNew ≠ cOld →
@@ -1575,7 +1537,7 @@ payload of `blindSibling` nodes. -/
 def SpatialOnly {H : UmemHash} (R : UPred H) : Prop :=
   ∀ t1 t2 : UmemTree, eraseBlinds t1 = eraseBlinds t2 → R.holds t1 → R.holds t2
 
-/-- Every `SpatialOnly` predicate is automatically `FrameSafeAt H pActive` for EVERY `pActive`. -/
+/-- Every `SpatialOnly` predicate is automatically `FrameSafeAt H pActive` for every `pActive`. -/
 theorem spatialOnly_frameSafeAt {H : UmemHash} {R : UPred H}
     (hSp : SpatialOnly R) (pActive : BitPrefix) : FrameSafeAt H pActive R :=
   fun f _ f' _ hre hRf => hSp f f' (eraseBlinds_reanchorFrame H hre).symm hRf
@@ -1616,7 +1578,7 @@ theorem ownsConfluent_spatialOnly (H : UmemHash) (p : BitPrefix) (d : Digest50) 
   fun _ _ heq h => getAt_leaf_of_eraseBlinds_eq heq h
 
 /-- Any `atPrefix pFrame Q` with `BitPrefix.Disjoint pActive pFrame` is `FrameSafeAt H pActive`
-(even if `Q` itself inspects `sFrame.root H`!), because `pFrame` is bit-for-bit untouched. -/
+(even if `Q` itself inspects `sFrame.root H`), because `pFrame` is bit-for-bit untouched. -/
 theorem atPrefix_disjoint_frameSafeAt {H : UmemHash} {pActive pFrame : BitPrefix}
     (hdis : BitPrefix.Disjoint pActive pFrame) (Q : UPred H) :
     FrameSafeAt H pActive (UPred.atPrefix pFrame Q) := by
@@ -1642,7 +1604,7 @@ theorem frameSafeAt_pers {H : UmemHash} {pActive : BitPrefix} {R : UPred H}
 
 /-- Splitting a re-anchored frame across `pcmOp H f1 f2 = some f`: whenever `f` is off-path aligned
 with `a'` and re-anchors to `f'`, both halves `f1` and `f2` are off-path aligned and re-anchor
-cleanly to `f1'` and `f2'` composing to `f'` (zero hash-injectivity assumptions!). -/
+cleanly to `f1'` and `f2'` composing to `f'` (zero hash-injectivity assumptions). -/
 theorem reanchorFrame_split (H : UmemHash) :
     ∀ {pActive : BitPrefix} {f1 f2 f a' f' : UmemTree},
       pcmOp H f1 f2 = some f →
@@ -1785,7 +1747,7 @@ theorem reanchorFrame_split (H : UmemHash) :
                 by simp [reanchorFrame, hre1], by simp [reanchorFrame, hre2],
                 by simp [pcmOp, hl, hopR]⟩
 
-/-- `FrameSafeAt H pActive` is closed under separating conjunction `sep`! -/
+/-- `FrameSafeAt H pActive` is closed under separating conjunction `sep`. -/
 theorem frameSafeAt_sep {H : UmemHash} {pActive : BitPrefix} {R1 R2 : UPred H}
     (h1 : FrameSafeAt H pActive R1) (h2 : FrameSafeAt H pActive R2) :
     FrameSafeAt H pActive (UPred.sep R1 R2) := by
@@ -1795,7 +1757,7 @@ theorem frameSafeAt_sep {H : UmemHash} {pActive : BitPrefix} {R1 R2 : UPred H}
 
 /-! ### Local Action & Semantic Frame Rule -/
 
-/-- A step `step : UmemTree → Option UmemTree` is a **localized action at `pActive`** when any
+/-- A step `step : UmemTree → Option UmemTree` is a localized action at `pActive` when any
 successful step `step a = some a'` composes with every compatible frame `f` (`pcmOp H a f = some full`)
 by re-anchoring `f` along `pActive` (with `OffPathAligned H pActive f a'`) and producing the
 composed post-state `step full = some full'`. -/
@@ -1881,7 +1843,7 @@ theorem applyConfluentJoinStep_localAction (H : UmemHash) (pConf : BitPrefix)
       | rwTwistPage _ _ | roShoutPage _ _ | saltedSparseMap _ | sealedRegion _ _ =>
         simp [hg] at hStep
 
-/-- **Atomic `rwTwistPage` Hoare Triple (`htriple_rwTwist_step`):**
+/-- Atomic `rwTwistPage` Hoare Triple:
 `{ pActive ↦_rw (lw, cOld) } applyRwTwistStep pActive lw cOld cNew { pActive ↦_rw (lw, cNew) }`. -/
 theorem htriple_rwTwist_step (H : UmemHash) (pActive : BitPrefix)
     (lw : Nat) (cOld cNew : Digest50) :
@@ -1895,10 +1857,10 @@ theorem htriple_rwTwist_step (H : UmemHash) (pActive : BitPrefix)
   refine ⟨t', ?_, UmemTree.getAt_setAt_same hSet⟩
   simp [applyRwTwistStep, hGet', hSet]
 
-/-- **Semantic Frame Rule (`htriple_frame_rule`):**
-For ANY localized action `step` at `pActive` and ANY `FrameSafeAt H pActive R` (automatically
+/-- Semantic Frame Rule:
+For any localized action `step` at `pActive` and any `FrameSafeAt H pActive R` (automatically
 satisfied by every `SpatialOnly` predicate, every `atPrefix pFrame Q` with `pActive ⊥ pFrame`,
-and closed under `sep`, `pers`, `and`, `or`), `{P} step {Q}` lifts directly to `{P * R} step {Q * R}`! -/
+and closed under `sep`, `pers`, `and`, `or`), `{P} step {Q}` lifts directly to `{P * R} step {Q * R}`. -/
 theorem htriple_frame_rule (H : UmemHash) (pActive : BitPrefix)
     (step : UmemTree → Option UmemTree)
     (hLocal : LocalActionAt H pActive step)
@@ -1911,7 +1873,7 @@ theorem htriple_frame_rule (H : UmemHash) (pActive : BitPrefix)
   obtain ⟨f', full', hAlign, hReanch, hStepFull, hop'⟩ := hLocal a a' f full hStepA hop
   exact ⟨full', hStepFull, a', f', hop', hQa', hFrameSafe f a' f' hAlign hReanch hRf⟩
 
-/-- **Corollary (`htriple_rwTwist_frame`):** framing any `applyRwTwistStep` at `pActive` with any
+/-- Corollary: framing any `applyRwTwistStep` at `pActive` with any
 disjoint-prefix predicate `atPrefix pFrame R` (or any `SpatialOnly` predicate). -/
 theorem htriple_rwTwist_frame (H : UmemHash) (pActive pFrame : BitPrefix)
     (hdis : BitPrefix.Disjoint pActive pFrame)
@@ -1925,10 +1887,10 @@ theorem htriple_rwTwist_frame (H : UmemHash) (pActive pFrame : BitPrefix)
     _ _ _ (atPrefix_disjoint_frameSafeAt hdis R)
     (htriple_rwTwist_step H pActive lw cOld cNew)
 
-/-- **Unrestricted Frame Rule for Strict-FPU / Root-Preserving Steps (`htriple_frame_rule_strict`):**
+/-- Unrestricted Frame Rule for Strict-FPU / Root-Preserving Steps:
 When a step preserves compatibility with unmodified frames (`∀ a a' f full, step a = some a' →
 pcmOp H a f = some full → ∃ full', step full = some full' ∧ pcmOp H a' f = some full'`), the
-Frame Rule holds for **EVERY** `R : UPred H` (even root-pinning predicates!). -/
+Frame Rule holds for every `R : UPred H` (even root-pinning predicates). -/
 theorem htriple_frame_rule_strict (H : UmemHash)
     (step : UmemTree → Option UmemTree)
     (hStrictLocal : ∀ a a' f full, step a = some a' → pcmOp H a f = some full →
@@ -1940,9 +1902,9 @@ theorem htriple_frame_rule_strict (H : UmemHash)
   obtain ⟨full', hStepFull, hop'⟩ := hStrictLocal a a' f full hStepA hop
   exact ⟨full', hStepFull, a', f, hop', hQa', hRf⟩
 
-/-- **Negative Tooth (`tooth_unrestricted_frame_rule_refuted_by_root_pinning`):**
+/-- Negative Tooth:
 Without `FrameSafeAt` (allowing root-pinning `R := UPred.rootIs H oldRoot`), the unrestricted
-Frame Rule FAILS for `applyRwTwistStep` whenever the new leaf digest changes the root! -/
+Frame Rule FAILS for `applyRwTwistStep` whenever the new leaf digest changes the root. -/
 #tooth tooth_unrestricted_frame_rule_refuted_by_root_pinning :
     ∀ (H : UmemHash) (lw : Nat) (cOld cNew : Digest50) (sExt : UmemTree),
       let oldLeaf := UmemTree.leaf (.rwTwistPage lw cOld)
@@ -2033,7 +1995,7 @@ theorem le_minEra_iff (e e1 e2 : BitVec 64) :
   unfold minEra
   split <;> omega
 
-/-- Two grants have **adjacent disjoint non-wrapping budget slices**: `[lo1, hi1)` and `[lo2, hi2)`
+/-- Two grants have adjacent disjoint non-wrapping budget slices: `[lo1, hi1)` and `[lo2, hi2)`
 abut seamlessly without overlap (`hi1 = lo2 ∨ hi2 = lo1`) and their union stays below `2^64`. -/
 def SlicesAdjacent (g1 g2 : AuthGrant) : Prop :=
   (g1.sliceHi = g2.sliceLo ∨ g2.sliceHi = g1.sliceLo) ∧
@@ -2053,7 +2015,7 @@ theorem SlicesAdjacent.toSliceDisjoint {g1 g2 : AuthGrant} (h : SlicesAdjacent g
 - takes bitwise AND of `opsMask` (never escalating permitted operations);
 - merges adjacent slices `[lo1, hi1)` and `[hi1, hi2)` into `[lo1, hi2)` with exact unit sum;
 - takes the earlier `expiryEra` (`minEra`);
-- preserves all third-party caveats from BOTH grants (`g1.caveats ++ g2.caveats`). -/
+- preserves all third-party caveats from both grants (`g1.caveats ++ g2.caveats`). -/
 def combineGrant (g1 g2 : AuthGrant) : AuthGrant :=
   let mergedScope := (scopeMeet g1.scope g2.scope).getD g1.scope
   let mergedOffset := if g1.sliceHi = g2.sliceLo then g1.offset else g2.offset
@@ -2115,7 +2077,7 @@ theorem combineGrant_slice_bounds {g1 g2 : AuthGrant} (hadj : SlicesAdjacent g1 
         omega
       exact ⟨.inr ⟨h21, hlo, hhi⟩, by rw [hhi]; exact hadj.2.1⟩
 
-/-- **Exact Unit Conservation (`combineGrant_unitIn_exact`):**
+/-- Exact Unit Conservation:
 combining two adjacent grants neither creates a single unowned unit nor drops any owned unit. -/
 theorem combineGrant_unitIn_exact {g1 g2 : AuthGrant} (hadj : SlicesAdjacent g1 g2) (x : Nat) :
     (combineGrant g1 g2).unitIn x = g1.unitIn x + g2.unitIn x := by
@@ -2129,9 +2091,9 @@ theorem combineGrant_unitIn_exact {g1 g2 : AuthGrant} (hadj : SlicesAdjacent g1 
     rw [hlo, hhi]
     split <;> split <;> split <;> omega
 
-/-- **Attenuation Closure (`combineGrant_attenuates_parent`):**
+/-- Attenuation Closure:
 If `g1` and `g2` both attenuate `parent`, have a compatible target scope meet, and have adjacent
-budget slices, then `combineGrant g1 g2` ALSO attenuates `parent`! -/
+budget slices, then `combineGrant g1 g2` also attenuates `parent`. -/
 theorem combineGrant_attenuates_parent {g1 g2 parent : AuthGrant} {sm : GrantScope}
     (ha1 : Attenuates g1 parent) (ha2 : Attenuates g2 parent)
     (hScope : scopeMeet g1.scope g2.scope = some sm)
@@ -2190,7 +2152,7 @@ structure AuthorityLocus where
   callDigest : Option Digest50 := none
   deriving DecidableEq, Repr
 
-/-- **Semantic `SaysAt (H : UmemHash) (locus : AuthorityLocus) (g : AuthGrant) (P : UPred H)`:**
+/-- Semantic `SaysAt (H : UmemHash) (locus : AuthorityLocus) (g : AuthGrant) (P : UPred H)`:
 Holds of `t : UmemTree` iff:
 1. `g.root = locus.principal` (binds the issuing principal);
 2. `g.scope` covers `locus.target`;
@@ -2201,7 +2163,7 @@ Holds of `t : UmemTree` iff:
 7. `locus.evalPrefix` resolves in `t` (`(t.getAt locus.evalPrefix).isSome = true`);
 8. `P.holds t`.
 
-All eight components are upward-closed under `pcmLe H`, making `SaysAt` a genuine `UPred H`! -/
+All eight components are upward-closed under `pcmLe H`, making `SaysAt` a genuine `UPred H`. -/
 def SaysAt (H : UmemHash) (locus : AuthorityLocus) (g : AuthGrant) (P : UPred H) : UPred H where
   holds t :=
     g.root = locus.principal ∧
@@ -2220,7 +2182,7 @@ def SaysAt (H : UmemHash) (locus : AuthorityLocus) (g : AuthGrant) (P : UPred H)
       obtain ⟨subB, hgetB, _⟩ := pcmLe_getAt H hle hget
       exact ⟨hroot, hcov, hpre, hnw, hlive, hdis, by simp [hgetB], P.mono hle hP⟩
 
-/-- **Exact Side-Condition Theorem (`says_sep_combine`):**
+/-- Exact Side-Condition Theorem:
 `(SaysAt H locus g1 P) * (SaysAt H locus g2 Q) ⊢ SaysAt H locus (combineGrant g1 g2) (P * Q)`
 holds whenever:
 1. `g1.root = g2.root` (same issuing principal — also enforced by `combineGrant` preserving both roots);
@@ -2264,9 +2226,9 @@ theorem says_sep_combine (H : UmemHash) (locus : AuthorityLocus)
     rw [hsm]; exact hcovM
   exact ⟨hroot1, hScopeM, hpre1, hnwM, hliveM, hdisM, hresT, a, b, hop, hPa, hQb⟩
 
-/-- **Two-Era Common-Live-Era Variant (`says_sep_combine_common_era`):**
+/-- Two-Era Common-Live-Era Variant:
 When the left and right `SaysAt` statements are evaluated at possibly distinct eras `e1` and `e2`,
-they combine at ANY common live era `eCommon` satisfying `eCommon ≤ g1.expiryEra` and
+they combine at any common live era `eCommon` satisfying `eCommon ≤ g1.expiryEra` and
 `eCommon ≤ g2.expiryEra` (equivalently `eCommon ≤ minEra g1.expiryEra g2.expiryEra`), preserving
 exact root, holder, scope meet, adjacent budget slices, and caveat discharges. -/
 theorem says_sep_combine_common_era (H : UmemHash)
@@ -2306,7 +2268,7 @@ theorem says_sep_combine_common_era (H : UmemHash)
     rw [hsm]; exact hcovM
   exact ⟨hroot1, hScopeM, hpre1, hnwM, hliveM, hdisM, hresT, a, b, hop, hPa, hQb⟩
 
-/-- **Locus Coercion (Ancestor Resolution, `getAt_isSome_of_prefix`):**
+/-- Locus Coercion (Ancestor Resolution, `getAt_isSome_of_prefix`):
 If `t` resolves a child prefix `pChild` extending `pAnc` (`IsPrefix pAnc pChild`), then `pAnc`
 also resolves in `t`. -/
 theorem getAt_isSome_of_prefix {pAnc pChild : BitPrefix} {t : UmemTree}
@@ -2324,7 +2286,7 @@ theorem getAt_isSome_of_prefix {pAnc pChild : BitPrefix} {t : UmemTree}
       | false => exact ih ⟨s, rfl⟩ hres
       | true => exact ih ⟨s, rfl⟩ hres
 
-/-- **Locus Coercion (Downward Prefix Narrowing, `says_locus_narrow`):**
+/-- Locus Coercion (Downward Prefix Narrowing, `says_locus_narrow`):
 A `SaysAt` statement authorized on `pGrant` and evaluated at `pParent` coerces safely downward to
 any child prefix `pChild` (`IsPrefix pParent pChild`) whenever `pChild` resolves in the state
 (`atPrefix pChild top`), by transitivity of `BitPrefix.IsPrefix`. -/
@@ -2369,8 +2331,8 @@ theorem says_sep_common_ancestor (H : UmemHash)
   exact (says_sep_combine H ⟨principal, target, pAnc, pAnc, evalEra, ds, cd⟩ g1 g2 P Q hRoot hHolder hAdj).2.2.2.2 t
     ⟨a, b, hop, h1', h2'⟩
 
-/-- **Negative Tooth (`tooth_says_sep_distinct_roots_refused`):**
-Two grants issued by distinct principals (`g1.root ≠ g2.root`) can NEVER both inhabit `SaysAt`
+/-- Negative Tooth:
+Two grants issued by distinct principals (`g1.root ≠ g2.root`) can never both inhabit `SaysAt`
 under the same single-principal `AuthorityLocus`. -/
 #tooth tooth_says_sep_distinct_roots_refused :
     ∀ (H : UmemHash) (locus : AuthorityLocus) (g1 g2 : AuthGrant) (P Q : UPred H) (t : UmemTree),
@@ -2379,11 +2341,11 @@ under the same single-principal `AuthorityLocus`. -/
   intro H locus g1 g2 P Q t hne ⟨_, _, _, h1, h2⟩
   exact hne (h1.1.trans h2.1.symm)
 
-/-- **Negative Tooth (`tooth_says_sep_overlapping_slice_unsound`):**
-Without slice disjointness, combining two `Says` grants over the SAME `[0..50)` budget slice under
+/-- Negative Tooth:
+Without slice disjointness, combining two `Says` grants over the same `[0..50)` budget slice under
 `*` is UNSOUND: on a duplicable `roShoutPage` tree `t`, `(SaysAt g1 P) * (SaysAt g2 P)` IS
 inhabited for two attenuated `[0..50)` grants from a single `50`-cap parent, and naive cap
-addition yields **`100` from a `50` cap** (`100 > 50`)! Our `says_sep_combine` blocks this attack
+addition yields **`100` from a `50` cap** (`100 > 50`). Our `says_sep_combine` blocks this attack
 because `¬ SliceDisjoint g1 g2` and `¬ SlicesAdjacent g1 g2`. -/
 #tooth tooth_says_sep_overlapping_slice_unsound :
     ∀ (H : UmemHash) (rootId holderId : PrincipalId) (target : Target) (cRom : Digest50),
@@ -2416,10 +2378,10 @@ because `¬ SliceDisjoint g1 g2` and `¬ SlicesAdjacent g1 g2`. -/
   · intro hadj
     exact overlapping_children_not_disjoint g1 g2 rfl hCapPos hCapPos hadj.toSliceDisjoint
 
-/-- **Negative Tooth (`tooth_gapped_slice_hull_forges_units`):**
+/-- Negative Tooth:
 Two disjoint slices with a gap (`[0..30)` and `[50..80)`) satisfy `SliceDisjoint` (so their
 individual caps sum to `60 ≤ 100`), but merging them into the single convex-hull `AuthGrant`
-`[0..80)` forges unit `35`, which lies in neither grant! That is why single-grant `combineGrant`
+`[0..80)` forges unit `35`, which lies in neither grant. That is why single-grant `combineGrant`
 requires `SlicesAdjacent`. -/
 #tooth tooth_gapped_slice_hull_forges_units :
     ∀ (rootId holderId : PrincipalId),
@@ -2449,9 +2411,9 @@ requires `SlicesAdjacent`. -/
     show (if (0#64).toNat ≤ 35 ∧ 35 < (0#64).toNat + (80#64).toNat then 1 else 0) = 1
     decide
 
-/-- **Negative Tooth (`tooth_locus_coercion_across_disjoint_prefix_refused`):**
-A grant scoped to `[false]` can NEVER inhabit `SaysAt` at the disjoint sibling `[true]` NOR
-escalate upward to the root `[]` (for ANY grant `g`, predicate `P`, and tree `t`). -/
+/-- Negative Tooth:
+A grant scoped to `[false]` can never inhabit `SaysAt` at the disjoint sibling `[true]` NOR
+escalate upward to the root `[]` (for any grant `g`, predicate `P`, and tree `t`). -/
 #tooth tooth_locus_coercion_across_disjoint_prefix_refused :
     ∀ (H : UmemHash) (p : PrincipalId) (target : Target) (era : BitVec 64)
       (ds : List DischargeToken) (cd : Option Digest50)
@@ -2469,7 +2431,7 @@ escalate upward to the root `[]` (for ANY grant `g`, predicate `P`, and tree `t`
 
 /-! ### 4.3 `PreservesFloorReserve` & `spatial_upgrade_preserves_floor_exit_value` -/
 
-/-- **Semantic Floor-Reserve Preservation (`PreservesFloorReserve`):**
+/-- Semantic Floor-Reserve Preservation:
 An upgraded method `step : UmemTree → Option UmemTree` preserves the genesis floor reserve
 invariant `reservePred : UPred H` at prefix `pFloor` iff whenever `t` holds `sFloor` at `pFloor`
 satisfying `reservePred` and `step t = some t'`, `t'` still resolves `pFloor` to a subtree
@@ -2496,9 +2458,9 @@ theorem preservesFloorReserve_iff_atPrefix (H : UmemHash) (pFloor : BitPrefix)
   · intro h t t' sFloor hget hres hstep
     exact h t t' ⟨sFloor, hget, hres⟩ hstep
 
-/-- **Automatic Framing Corollary (`disjoint_setAt_preserves_floor_reserve`):**
+/-- Automatic Framing Corollary:
 Any upgraded extension method that only mutates a subtree at `pExt` with `BitPrefix.Disjoint pFloor pExt`
-**automatically** satisfies `PreservesFloorReserve H pFloor reservePred` for EVERY `reservePred`! -/
+automatically satisfies `PreservesFloorReserve H pFloor reservePred` for every `reservePred`. -/
 theorem disjoint_setAt_preserves_floor_reserve (H : UmemHash)
     (pFloor pExt : BitPrefix) (hdis : BitPrefix.Disjoint pFloor pExt)
     (reservePred : UPred H) (step : UmemTree → Option UmemTree)
@@ -2526,7 +2488,7 @@ def runSteps : List (UmemTree → Option UmemTree) → UmemTree → Option UmemT
     | none => none
     | some t1 => runSteps ms t1
 
-/-- Reachability invariant: across ANY sequence of upgraded methods that preserve both
+/-- Reachability invariant: across any sequence of upgraded methods that preserve both
 `PreservesSpatialSplit pFloor pExt` and `PreservesFloorReserve H pFloor reservePred`, every
 reachable state `tReach` retains a `SpatialSep tReach pFloor pExt sFloor sExt` with
 `reservePred.holds sFloor`. -/
@@ -2571,17 +2533,17 @@ theorem runSteps_preserves_spatial_and_reserve (H : UmemHash)
           (fun x hx => hAllReserve x (List.mem_cons_of_mem _ hx))
           t1 tReach sFloor1 sExt1 hSep1 hRes1 hRun
 
-/-- **Spatial Upgrade Preserves Floor Exit Value (`spatial_upgrade_preserves_floor_exit_value`):**
+/-- Spatial Upgrade Preserves Floor Exit Value:
 Pairing `PrefixUmem.spatial_floor_exit_layout_free` with semantic
 `PreservesFloorReserve H pFloor reservePred` across every upgraded method closes the
-empty-floor-vault upgrade attack: in EVERY reachable state `tReach` of `S_new = S_floor * S_ext`:
+empty-floor-vault upgrade attack: in every reachable state `tReach` of `S_new = S_floor * S_ext`:
 1. `SpatialSep tReach pFloor pExt sFloor sExt` holds (`S_floor` and `S_ext` remain prefix-disjoint);
 2. `reservePred.holds sFloor` STILL holds (no upgraded method drained or corrupted the floor vault);
 3. Blinding the ENTIRE arbitrary extension `sExt` into a single `50 B` `blindSibling` preserves
    the exact pre-state `Digest50` root (`tBlinded.root H = tReach.root H`);
 4. The immutable genesis `exitFn` executes layout-free on `tBlinded` with the **identical
-   `DeltaVec`** and **identical post-state `Digest50` root** as on full `tReach`;
-5. `recoversValue ds` holds — the exiting user recovers their full protected value! -/
+   `DeltaVec`** and identical post-state `Digest50` root as on full `tReach`;
+5. `recoversValue ds` holds — the exiting user recovers their full protected value. -/
 theorem spatial_upgrade_preserves_floor_exit_value (H : UmemHash)
     (pFloor pExt : BitPrefix) (reservePred : UPred H)
     (exitFn : FloorExitFn) (recoversValue : DeltaVec → Prop)
@@ -2616,12 +2578,12 @@ theorem spatial_upgrade_preserves_floor_exit_value (H : UmemHash)
   exact ⟨sFloor, sExt, sFloor', tBlinded, tBlinded', tNew', ds,
     hSep, hRes, hBlind, hPreRoot, hRunBlind, hRunNew, hPostRoot, hPostFloor, hPostExt, hVal⟩
 
-/-- **Negative Tooth (`tooth_spatial_upgrade_without_reserve_drains_exit_value`):**
+/-- Negative Tooth:
 Demonstrates why `spatial_floor_exit_layout_free` ALONE is insufficient without
 `PreservesFloorReserve`: an upgraded method `drainFloor` that preserves `SpatialSep [false] [true]`
 but overwrites `[false]` from `cFunded` to `cDrained` (`cDrained ≠ cFunded`) leaves the floor
 exit circuit layout-free yet drains the floor vault so the exiting user recovers zero value
-(`runFloorExitAt` returns empty deltas `[]`, violating `recoversValue`)! -/
+(`runFloorExitAt` returns empty deltas `[]`, violating `recoversValue`). -/
 #tooth tooth_spatial_upgrade_without_reserve_drains_exit_value :
     ∀ (H : UmemHash) (lw : Nat) (cFunded cDrained : Digest50) (sExt : UmemTree),
       cDrained ≠ cFunded →

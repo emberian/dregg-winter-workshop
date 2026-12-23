@@ -189,7 +189,7 @@ theorem disjoint_iff_not_prefix (p1 p2 : BitPrefix) :
           exact hb h.1
         exact ⟨fun _ => ⟨hn1, hn2⟩, fun _ => hdis⟩
 
-/-- **Non-overlap:** two disjoint prefixes share no common extension (address). -/
+/-- Non-overlap: two disjoint prefixes share no common extension (address). -/
 theorem disjoint_no_common_extension {p1 p2 : BitPrefix} (h : Disjoint p1 p2) :
     ∀ a : BitPrefix, ¬ (IsPrefix p1 a ∧ IsPrefix p2 a) := by
   intro a ⟨h1, h2⟩
@@ -325,7 +325,7 @@ def getAtAux : BitPrefix → UmemTree → Option UmemTree
 
 /-- Resolve the whole subtree at `p`. Crucially returns `none` if `p` attempts to descend past
 an atomic `leaf`, `blindSibling`, or `empty` slot (forbidding sub-page framing inside
-`rwTwistPage`!). -/
+`rwTwistPage`). -/
 abbrev getAt (t : UmemTree) (p : BitPrefix) : Option UmemTree :=
   getAtAux p t
 
@@ -461,7 +461,7 @@ theorem getAt_setAt_disjoint {t t' sub : UmemTree} {p1 p2 : BitPrefix}
           obtain ⟨r', hr', rfl⟩ := hset
           exact ih (p2 := r2) hdis hr'
 
-/-- Replacing a subtree at `p` by another subtree with the **same `Digest50` root** leaves the
+/-- Replacing a subtree at `p` by another subtree with the same `Digest50` root leaves the
 whole tree's `Digest50` root identical. -/
 theorem root_setAt_of_same_root (H : UmemHash) {t t' sub old : UmemTree} {p : BitPrefix}
     (hget : t.getAt p = some old) (hset : t.setAt p sub = some t')
@@ -590,12 +590,12 @@ end UmemTree
 
 /-! ## 3. The Atomic-Page `Frameable` Law and Blind-Frame Root Invariance -/
 
-/-- **Certified Framing Split (`Frameable`).**
+/-- Certified Framing Split.
 A framing split of `t` into an active transition region at `pActive` and an untouched sibling
-frame at `pFrame` is well-typed ONLY when:
+frame at `pFrame` is well-typed only when:
 1. `BitPrefix.Disjoint pActive pFrame` (strict prefix orthogonality);
 2. Both `pActive` and `pFrame` resolve to whole subtrees of `t` (`getAt` returns `some`), which
-   statically bans sub-slice framing inside an atomic `rwTwistPage` polynomial commitment! -/
+   statically bans sub-slice framing inside an atomic `rwTwistPage` polynomial commitment. -/
 structure Frameable (t : UmemTree) (pActive pFrame : BitPrefix) : Prop where
   disjoint : BitPrefix.Disjoint pActive pFrame
   activeResolvable : (t.getAt pActive).isSome = true
@@ -627,15 +627,15 @@ theorem spatialSep_branch (s1 s2 : UmemTree) :
   left_eq := rfl
   right_eq := rfl
 
-/-- **Blind-Frame Root Invariance (`blindFrame_root_invariant`):**
-For ANY `Frameable t pActive pFrame` split and ANY post-transition subtree `tActive'` replacing
+/-- Blind-Frame Root Invariance:
+For any `Frameable t pActive pFrame` split and any post-transition subtree `tActive'` replacing
 `pActive` (`t.setAt pActive tActive' = some t'`):
 1. Blinding `pFrame` in `t` (`t.blindAt H pFrame = some tBlind`) succeeds and yields the
-   **identical** pre-transition `Digest50` root `tBlind.root H = t.root H`;
-2. `tBlind` exposes the **exact same** active subtree at `pActive` (`tBlind.getAt pActive = t.getAt pActive`),
+   identical pre-transition `Digest50` root `tBlind.root H = t.root H`;
+2. `tBlind` exposes the exact same active subtree at `pActive` (`tBlind.getAt pActive = t.getAt pActive`),
    so the prover never opens a single byte of `pFrame`;
 3. Applying the same active transition `tActive'` on `tBlind` succeeds (`tBlind.setAt pActive tActive' = some tBlind'`),
-   yields the **identical** post-transition `Digest50` root `tBlind'.root H = t'.root H`, and
+   yields the identical post-transition `Digest50` root `tBlind'.root H = t'.root H`, and
    equals blinding `pFrame` in `t'` (`t'.blindAt H pFrame = some tBlind'`). -/
 theorem blindFrame_root_invariant (H : UmemHash) (t t' tActive' : UmemTree)
     (pActive pFrame : BitPrefix)
@@ -687,18 +687,18 @@ def runFloorExitAt (exitFn : FloorExitFn) (pFloor : BitPrefix) (t : UmemTree) :
     | some (sFloor', ds) =>
       (t.setAt pFloor sFloor').map fun t' => (t', ds)
 
-/-- **Layout-Free Spatial Floor Exit (`spatial_floor_exit_layout_free`):**
+/-- Layout-Free Spatial Floor Exit:
 When an upgraded bushel extends its state spatially as `S_new = S_floor * S_ext`
-(`SpatialSep tNew pFloor pExt sFloor sExt`, with `BitPrefix.Disjoint pFloor pExt`), ANY genesis
+(`SpatialSep tNew pFloor pExt sFloor sExt`, with `BitPrefix.Disjoint pFloor pExt`), any genesis
 floor exit transition `exitFn sFloor = some (sFloor', ds)` executes directly on `tNew` by
 carrying the ENTIRE arbitrary extension subtree `sExt` as a single `50 B` `blindSibling`:
-1. The blinded state `tBlinded` has the **exact same `Digest50` root** as `tNew`
+1. The blinded state `tBlinded` has the exact same `Digest50` root as `tNew`
    (`tBlinded.root H = tNew.root H`);
 2. Running the immutable genesis `exitFn` on `tBlinded` (zero bytes of `sExt` opened, zero
-   knowledge of the upgraded bushel's layout or circuit!) succeeds with the **exact same
-   `DeltaVec`** and **exact same post-state `Digest50` root** as running on full `tNew`;
+   knowledge of the upgraded bushel's layout or circuit) succeeds with the **exact same
+   `DeltaVec`** and exact same post-state `Digest50` root as running on full `tNew`;
 3. `sExt` is preserved bit-for-bit at `pExt` in `tNew'`, and `sFloor'` is installed at `pFloor`.
-Zero layout-migration certificate or upgrade-circuit availability is required! -/
+Zero layout-migration certificate or upgrade-circuit availability is required. -/
 theorem spatial_floor_exit_layout_free (H : UmemHash) (exitFn : FloorExitFn)
     (tNew sFloor sExt sFloor' : UmemTree) (pFloor pExt : BitPrefix) (ds : DeltaVec)
     (hSep : SpatialSep tNew pFloor pExt sFloor sExt)
@@ -723,9 +723,9 @@ theorem spatial_floor_exit_layout_free (H : UmemHash) (exitFn : FloorExitFn)
     UmemTree.getAt_setAt_same hSetNew,
     (UmemTree.getAt_setAt_disjoint hSep.disjoint hSetNew).trans hSep.right_eq⟩
 
-/-- **Spatial layout readability corollary for `MetaBushel` (`spatial_branch_exit_readable`):**
+/-- Spatial layout readability corollary for `MetaBushel`:
 Any upgraded state tree of the canonical form `UmemTree.branch sFloor sExt` is directly readable
-by a genesis floor verifier holding ONLY `sFloor` and the single `50 B` sibling root `extHash`,
+by a genesis floor verifier holding only `sFloor` and the single `50 B` sibling root `extHash`,
 regardless of what layout `sExt` uses. -/
 theorem spatial_branch_exit_readable (H : UmemHash) (exitFn : FloorExitFn)
     (sFloor sExt sFloor' : UmemTree) (ds : DeltaVec)
@@ -743,7 +743,7 @@ theorem spatial_branch_exit_readable (H : UmemHash) (exitFn : FloorExitFn)
 
 /-- Apply a dense `UmemTwistZk` page transition (`oldCommit → newCommit`) at `pPage`, requiring
 an opened `rwTwistPage` leaf with matching `logWords` and `oldCommit` (refuses `blindSibling` or
-any non-`rwTwistPage` slot!). -/
+any non-`rwTwistPage` slot). -/
 def applyRwTwistStep (t : UmemTree) (pPage : BitPrefix) (logWords : Nat)
     (oldCommit newCommit : Digest50) : Option UmemTree :=
   match t.getAt pPage with
@@ -753,7 +753,7 @@ def applyRwTwistStep (t : UmemTree) (pPage : BitPrefix) (logWords : Nat)
     else none
   | _ => none
 
-/-- **Negative Tooth 1 (`tooth_subpage_rwTwist_not_frameable`):**
+/-- Negative Tooth 1:
 Sub-page framing inside a single `rwTwistPage` polynomial commitment is UNINHABITED in `Frameable`.
 Even though `[false, false]` and `[false, true]` are `BitPrefix.Disjoint`, `UmemTree.getAt` never
 descends past the indivisible `rwTwistPage` leaf, so neither sub-prefix resolves. -/
@@ -772,8 +772,8 @@ descends past the indivisible `rwTwistPage` leaf, so neither sub-prefix resolves
     have hact := h.activeResolvable
     simp at hact
 
-/-- **Negative Tooth 2 (`tooth_ancestor_descendant_not_frameable`):**
-An ancestor prefix and its strict descendant can NEVER form a `Frameable` split, even when both
+/-- Negative Tooth 2:
+An ancestor prefix and its strict descendant can never form a `Frameable` split, even when both
 resolve to valid subtrees in `t`. -/
 #tooth tooth_ancestor_descendant_not_frameable :
     ∀ (s1 s2 s3 : UmemTree),
@@ -784,8 +784,8 @@ resolve to valid subtrees in `t`. -/
   · exact BitPrefix.not_disjoint_append_right [false] [true] h.disjoint
   · exact BitPrefix.not_disjoint_append_right [] [true] h.disjoint
 
-/-- **Negative Tooth 3 (`tooth_blind_active_page_refuses_rwTwist_step`):**
-A `blindSibling` at the active prefix CANNOT execute an `rwTwistPage` transition (even if its
+/-- Negative Tooth 3:
+A `blindSibling` at the active prefix cannot execute an `rwTwistPage` transition (even if its
 `50 B` hash matches the leaf hash): active transitions require opening the full atomic page. -/
 #tooth tooth_blind_active_page_refuses_rwTwist_step :
     ∀ (H : UmemHash) (logWords : Nat) (cOld cNew cOther : Digest50),
@@ -795,7 +795,7 @@ A `blindSibling` at the active prefix CANNOT execute an `rwTwistPage` transition
   intro H logWords cOld cNew cOther
   rfl
 
-/-- **Negative Tooth 4 (`tooth_overlapping_extension_breaks_floor_exit`):**
+/-- Negative Tooth 4:
 If an upgrade violates spatial separation by replacing the floor subtree at `[false]` with an
 opaque `sealedRegion` instead of placing the extension at a `BitPrefix.Disjoint` prefix `[true]`,
 an `rwTwistPage`-expecting genesis floor exit refuses (`none`) and no `SpatialSep` at `[false]`

@@ -6,37 +6,26 @@ import PanZk.Bushel.PrefixUmem
 import PanZk.Bushel.CapTpVatMesh
 
 /-!
-# `PanZk.Bushel.Soonvar` — Unified Constrained, Lattice-Narrowing (`LVar`), Pipelinable `Soonvar<T>` & Standing Multi-Fire Reactivity
+# `PanZk.Bushel.Soonvar` — promises with constraints, and standing triggers
 
-Consolidates `CapTpVatMesh`'s `ZkPromise` and `IdealVatWorld`'s `PendingHole` into ONE canonical
-primitive (`Soonvar` / `SoonTable`) together with standing multi-fire `EventStream` reactivity:
+A `Soonvar` is a value that another turn will supply, under constraints fixed when it is allocated. `SoonTable`
+holds them.
 
-1. **Canonical `48 B` `DRGLINK/BUS/v1` `SoonPortHeader`:**
-   Commits `(soonId, mode: Arg | CalleeTarget, constraintBookVk, fullMembraneRoot_32B, openEra,
-   expiryEra, stapledValueDigest, latticeBoundDigest)` directly into `DrgLinkPort` (`drglinkBusCommit48`),
-   closing unbound outputs (`C-4`), replayable resolution (`H-5`), strippable membranes (`H-6`), and
-   64-bit truncation (`M-1`), with zero hash-injectivity axioms (`soonPortHeader_binding_or_collision`).
-2. **Both Argument AND Callee-Target Pipelining (`PipelineMode.arg` & `PipelineMode.calleeTarget`):**
-   Supports calling an operation *on* an unresolved `Soonvar<Cap>` callee target as well as passing
-   unresolved `Soonvar` arguments, propagating transitive membranes and causal dependencies.
-3. **All 7 Constraint Modes + `@confluent` Monotonic Lattice Narrowing (`LVar`):**
-   - `(i)` `SemVmBook` refinement predicate `P(x)`,
-   - `(ii)` provenance book/cap-holder pin,
-   - `(iii)` dual causal lightcone + `[openEra, expiryEra]` `ClockWheel` window,
-   - `(iv)` stapled `Pool5CellValuePort` bounty/grief-bond note,
-   - `(v)` veiled `DRGRABE1` policy digest,
-   - `(vi)` cross-`Soonvar` conservation / 1-of-K race,
-   - `(vii)` `@confluent` monotonic interval narrowing (`IntervalBound.join` `⊔` — commutative,
-     associative, idempotent; triggers early downstream guards and collapses immediately to
-     `BrokenReason.unsatisfiable` on empty intersection!).
-4. **No Overwrite, Exact Correlation & Transitive `ClockWheel` Expiry Cascade:**
-   - Rejects duplicate `SoonId` allocation (`H12` — never overwrites an existing live `Soonvar`),
-   - Requires exact `(soonId, expectedHeader)` correlation + exactly-once `settledIds` replay table (`H13`, `H-5`),
-   - Transitively cascades `ClockWheel` expiry (`expiryEra < nowEra`) into `.broken (.upstreamBroken cause)`
-     across dependent `Soonvar` chains.
-5. **Standing Multi-Fire Reactivity (`EventStream` + `ReactiveTrigger` + `SlidingReactionBitmap512`):**
-   Standing triggers fire repeatedly for every `seq > cursorSeq` without dying after 1 shot, while
-   strictly rejecting replayed or out-of-order sequences via `SlidingReactionBitmap512`.
+* **The header.** `SoonPortHeader` commits the identifier, the mode, the constraint book, the full membrane root,
+  the open and expiry eras, and the digests of a stapled value and of the lattice bound, in one
+  `DRGLINK/BUS/v1` port. Two headers with one commitment are equal or give a collision
+  (`soonPortHeader_binding_or_collision`).
+* **Pipelining (`PipelineMode`).** An unresolved `Soonvar` may be an argument of a call or its target; membranes and
+  causal dependencies carry over.
+* **Constraints.** (i) a predicate given by a `SemVmBook`; (ii) a provenance pin; (iii) a causal cone and a window
+  `[openEra, expiryEra]`; (iv) a stapled value note; (v) a veiled policy digest; (vi) conservation across
+  `Soonvar`s, or a one-of-`K` race; (vii) `@confluent` narrowing of an interval (`IntervalBound.join`, a
+  semilattice), which breaks the promise as unsatisfiable when the intersection is empty.
+* **Resolution.** A live identifier is not allocated twice, a value must name the exact `(soonId, header)`, and each
+  settles once (`settledIds`). Expiry breaks the `Soonvar`s that depend on an expired one
+  (`.upstreamBroken cause`).
+* **Triggers.** A `ReactiveTrigger` on an `EventStream` fires for every `seq > cursorSeq`;
+  `SlidingReactionBitmap512` refuses replays.
 -/
 
 namespace PanZk.Bushel.Soonvar
@@ -73,7 +62,7 @@ def PipelineMode.tag : PipelineMode → BitVec 64
 
 /-- Canonical 48-byte-committed `DRGLINK/BUS/v1` `SoonPortHeader` binding every security-relevant
 field of a `Soonvar` inside its verified statement (full 256-bit `fullMembraneRoot`, never
-64-bit truncated!). -/
+64-bit truncated). -/
 structure SoonPortHeader where
   soonId : SoonId
   mode : PipelineMode
@@ -98,7 +87,7 @@ def spongeFoldWords (H : Sponge64) (acc : Hash256) : List (BitVec 64) → Hash25
   | w0 :: w1 :: w2 :: w3 :: rest =>
     spongeFoldWords H (H (acc.1, acc.2.1, acc.2.2.1, acc.2.2.2, w0, w1, w2, w3)) rest
 
-/-- Full 256-bit canonical commitment over a transitive `List MembraneId` (zero 64-bit truncation!). -/
+/-- Full 256-bit canonical commitment over a transitive `List MembraneId` (zero 64-bit truncation). -/
 def membraneStackRoot (H : Sponge64) (ms : List MembraneId) : Hash256 :=
   spongeFoldWords H (domSoonMembraneRoot, BitVec.ofNat 64 ms.length, 0#64, 0#64)
     (ms.map fun m => BitVec.ofNat 64 m)
@@ -120,7 +109,7 @@ def SoonPortHeader.toDrgLinkPort (H : Sponge64) (dir : DrgLinkPortDir)
     (hdr : SoonPortHeader) (salt : Hash256) : DrgLinkPort :=
   DrgLinkPort.mkCanonical H dir schemaSoonvarPortV1 (hdr.payload H) salt
 
-/-- **Header Commitment Binding or Finite Sponge Collision:**
+/-- Header Commitment Binding or Finite Sponge Collision:
 Two `SoonPortHeader`s sharing the same 48-byte `DRGLINK/BUS/v1` commitment either have identical
 `(payload, salt)` OR exhibit an explicit finite `CollisionAmong H` over their 4 queried sponge blocks. -/
 theorem soonPortHeader_binding_or_collision (H : Sponge64)
@@ -152,7 +141,7 @@ namespace IntervalBound
 def mkRange (lo hi : Int) : IntervalBound :=
   if h : lo ≤ hi then .range lo hi h else .empty
 
-/-- Monotonic lattice join `⊔` (intersection of admissible values = union of constraints!). -/
+/-- Monotonic lattice join `⊔` (intersection of admissible values = union of constraints). -/
 def join : IntervalBound → IntervalBound → IntervalBound
   | .unbounded, b => b
   | a, .unbounded => a
@@ -167,13 +156,13 @@ def contains (x : Int) : IntervalBound → Bool
   | .range lo hi _ => decide (lo ≤ x ∧ x ≤ hi)
 
 /-- Whether the interval guarantees every possible resolution satisfies `thr ≤ x`
-(enabling early downstream guard firing BEFORE full resolution!). -/
+(enabling early downstream guard firing before full resolution). -/
 def triggersLowerGuard (thr : Int) : IntervalBound → Bool
   | .unbounded => false
   | .empty => false
   | .range lo _ _ => decide (thr ≤ lo)
 
-/-- **I-Confluence Law 1 (Commutativity):** `a ⊔ b = b ⊔ a`. -/
+/-- I-Confluence Law 1 (Commutativity): `a ⊔ b = b ⊔ a`. -/
 theorem join_comm (a b : IntervalBound) : join a b = join b a := by
   cases a <;> cases b <;> simp [join, mkRange]
   rename_i l1 h1 _ l2 h2 _
@@ -181,7 +170,7 @@ theorem join_comm (a b : IntervalBound) : join a b = join b a := by
   have hmin : min h1 h2 = min h2 h1 := Int.min_comm h1 h2
   simp [hmax, hmin]
 
-/-- **I-Confluence Law 2 (Idempotence):** `a ⊔ a = a`. -/
+/-- I-Confluence Law 2 (Idempotence): `a ⊔ a = a`. -/
 theorem join_idem (a : IntervalBound) : join a a = a := by
   cases a with
   | unbounded => rfl
@@ -198,7 +187,7 @@ private theorem join_empty_right (x : IntervalBound) : join x .empty = .empty :=
 private theorem join_unbounded_right (x : IntervalBound) : join x .unbounded = x := by
   cases x <;> rfl
 
-/-- **I-Confluence Law 3 (Associativity):** `(a ⊔ b) ⊔ c = a ⊔ (b ⊔ c)`. -/
+/-- I-Confluence Law 3 (Associativity): `(a ⊔ b) ⊔ c = a ⊔ (b ⊔ c)`. -/
 theorem join_assoc (a b c : IntervalBound) : join (join a b) c = join a (join b c) := by
   cases a with
   | unbounded => rfl
@@ -233,8 +222,8 @@ theorem join_assoc (a b c : IntervalBound) : join (join a b) c = join a (join b 
             simp only [hNot, ↓reduceDIte]
           · simp only [h12, h23, ↓reduceDIte, join]
 
-/-- **Early Threshold Guard Monotonicity:** once a narrowing step makes `thr ≤ lo`, ANY further
-satisfiable narrowing `a ⊔ b ≠ .empty` preserves `triggersLowerGuard thr = true`! -/
+/-- Early Threshold Guard Monotonicity: once a narrowing step makes `thr ≤ lo`, any further
+satisfiable narrowing `a ⊔ b ≠ .empty` preserves `triggersLowerGuard thr = true`. -/
 theorem join_preserves_lowerGuard {a b : IntervalBound} {thr : Int}
     (hTrig : a.triggersLowerGuard thr = true) (hSat : join a b ≠ .empty) :
     (join a b).triggersLowerGuard thr = true := by
@@ -254,8 +243,8 @@ theorem join_preserves_lowerGuard {a b : IntervalBound} {thr : Int}
         omega
       · exact absurd rfl hSat
 
-/-- **Soundness of Early Guard:** if `triggersLowerGuard thr b = true`, EVERY `x` contained in `b`
-satisfies `thr ≤ x`! -/
+/-- Soundness of Early Guard: if `triggersLowerGuard thr b = true`, every `x` contained in `b`
+satisfies `thr ≤ x`. -/
 theorem triggersLowerGuard_sound {b : IntervalBound} {thr x : Int}
     (hTrig : b.triggersLowerGuard thr = true) (hIn : b.contains x = true) :
     thr ≤ x := by
@@ -293,7 +282,7 @@ inductive SoonConstraint where
   deriving DecidableEq, Repr
 
 /-- Monotone lifecycle state of a `Soonvar`:
-`narrowing` → `resolved` (exactly once!) OR `broken` (never un-breaks!). -/
+`narrowing` → `resolved` (exactly once) OR `broken` (never un-breaks). -/
 inductive SoonState where
   | narrowing (bounds : IntervalBound)
   | resolved (value : Int) (portCommit48 : Digest48)
@@ -317,7 +306,7 @@ structure SoonEntry where
 
 /-- Canonical `SoonTable` replacing both `CapTpVat.promises` and `IdealVatWorld.PendingHoleMap`:
 - `entries`: active/resolved/broken `Soonvar` entries,
-- `settledIds`: permanent exactly-once replay/nullifier set (never cleared on expiry!),
+- `settledIds`: permanent exactly-once replay/nullifier set (never cleared on expiry),
 - `bucketStride`: `ClockWheel` bucket stride for expiry scheduling. -/
 structure SoonTable where
   entries : List SoonEntry
@@ -336,7 +325,7 @@ def containsId (tbl : SoonTable) (sid : SoonId) : Bool :=
   tbl.entries.any (fun e => e.soonId == sid) || tbl.settledIds.contains sid
 
 /-- Allocate a fresh `Soonvar` (closing `H12`: strictly refuses any duplicate `soonId` that already
-exists in `entries` OR `settledIds` — never silently overwrites an existing live `Soonvar`!). -/
+exists in `entries` OR `settledIds` — never silently overwrites an existing live `Soonvar`). -/
 def allocate (tbl : SoonTable) (reg : MembraneRegistry) (entry : SoonEntry) : Option SoonTable :=
   if tbl.containsId entry.soonId then
     none
@@ -353,7 +342,7 @@ def allocate (tbl : SoonTable) (reg : MembraneRegistry) (entry : SoonEntry) : Op
     | _ => none
 
 /-- `@confluent` monotonic lattice narrowing on `sid`: computes `cur ⊔ delta`; if the intersection
-is empty, immediately transitions `sid` to `.broken .unsatisfiable`! -/
+is empty, immediately transitions `sid` to `.broken .unsatisfiable`. -/
 def narrow (tbl : SoonTable) (sid : SoonId) (delta : IntervalBound) : Option SoonTable :=
   match tbl.lookup sid with
   | none => none
@@ -371,7 +360,7 @@ def narrow (tbl : SoonTable) (sid : SoonId) (delta : IntervalBound) : Option Soo
     | _ => none
 
 /-- Mark all peer `Soonvar`s in any `crossSoonRace` constraint of `winner` as `.broken (.raceLost winnerId)`
-when `winner` settles (enforcing strict 1-of-K race semantics!). -/
+when `winner` settles (enforcing strict 1-of-K race semantics). -/
 private def breakRacePeers (winnerId : SoonId) (cs : List SoonConstraint)
     (entries : List SoonEntry) : List SoonEntry :=
   let peers : List SoonId := cs.flatMap fun
@@ -384,14 +373,14 @@ private def breakRacePeers (winnerId : SoonId) (cs : List SoonConstraint)
       | _ => e
     else e
 
-/-- Exactly-once authenticated resolution of `sid` (closing `H-5`, `H-6`, `H13`):
-1. `sid ∉ tbl.settledIds` (exactly-once replay guard!);
+/-- Exactly-once authenticated resolution of `sid`:
+1. `sid ∉ tbl.settledIds` (exactly-once replay guard);
 2. `e.header = presentedHeader` (exact `SoonPortHeader` correlation — another `Soonvar` sharing a
-   port cannot hijack `sid`!);
+   port cannot hijack `sid`);
 3. Every membrane in `e.membranes` is live in `reg`;
 4. `e.header.openEra ≤ nowEra ≤ e.header.expiryEra` (dual lightcone/ClockWheel window);
 5. `value` satisfies `curBounds.contains value = true` and `predicateOk = true`;
-6. Atomically marks `sid` resolved, inserts `sid` into `settledIds`, and cancels any 1-of-K race losers! -/
+6. Atomically marks `sid` resolved, inserts `sid` into `settledIds`, and cancels any 1-of-K race losers. -/
 def resolve (tbl : SoonTable) (reg : MembraneRegistry) (sid : SoonId)
     (presentedHeader : SoonPortHeader) (nowEra : BitVec 64)
     (value : Int) (portCommit48 : Digest48) (predicateOk : Bool) : Option SoonTable :=
@@ -440,10 +429,10 @@ def propagateBroken (reg : MembraneRegistry) : Nat → List SoonEntry → List S
   | 0, entries => entries
   | k + 1, entries => propagateBroken reg k (propagateBrokenOnce reg entries)
 
-/-- **`ClockWheel` Expiry & Transitive Cascade (`evictExpiredAndCascade`):**
+/-- `ClockWheel` Expiry & Transitive Cascade:
 Marks every unresolved `Soonvar` with `expiryEra < nowEra` as `.broken (.expired nowEra)` AND
 transitively propagates `.broken (.upstreamBroken cause)` / `.broken (.membraneRevoked m)` across
-all dependent `Soonvar` chains while preserving `settledIds` permanently! -/
+all dependent `Soonvar` chains while preserving `settledIds` permanently. -/
 def evictExpiredAndCascade (tbl : SoonTable) (reg : MembraneRegistry) (nowEra : BitVec 64) :
     SoonTable :=
   let expiredPass := tbl.entries.map fun e =>
@@ -455,7 +444,7 @@ def evictExpiredAndCascade (tbl : SoonTable) (reg : MembraneRegistry) (nowEra : 
     | _ => e
   { tbl with entries := propagateBroken reg expiredPass.length expiredPass }
 
-/-- **Replay Prevention Theorem (`resolve_prevents_second_resolve`):**
+/-- Replay Prevention Theorem:
 Once `resolve` succeeds on `sid`, any subsequent `resolve` on `sid` is unconditionally refused (`none`). -/
 theorem resolve_prevents_second_resolve {tbl tbl' : SoonTable} {reg reg2 : MembraneRegistry}
     {sid : SoonId} {hdr hdr2 : SoonPortHeader} {now now2 : BitVec 64}
@@ -479,7 +468,7 @@ theorem resolve_prevents_second_resolve {tbl tbl' : SoonTable} {reg reg2 : Membr
           simp [resolve]
         · cases h1
 
-/-- **Monotonic `settledIds` across `evictExpiredAndCascade`:** expiry eviction NEVER erases
+/-- Monotonic `settledIds` across `evictExpiredAndCascade`: expiry eviction never erases
 resolved replay nullifiers. -/
 theorem evictExpiredAndCascade_preserves_settledIds (tbl : SoonTable) (reg : MembraneRegistry)
     (nowEra : BitVec 64) :
@@ -539,7 +528,7 @@ theorem isSeen_markSeen_in_window (bm : SlidingReactionBitmap512) (seq : Nat)
 end SlidingReactionBitmap512
 
 /-- Standing multi-fire reactive trigger bound to an append-only `EventStream`:
-fires repeatedly for every matching event `seq > cursorSeq` without dying after 1 shot! -/
+fires repeatedly for every matching event `seq > cursorSeq` without dying after 1 shot. -/
 structure ReactiveTrigger where
   triggerId : BitVec 64
   streamId : BitVec 64
@@ -554,7 +543,7 @@ structure ReactiveTrigger where
 namespace ReactiveTrigger
 
 /-- Evaluate a standing trigger on `ev`: fires iff `active`, matching `streamId`, `cursorSeq < ev.seq`,
-unseen in `bitmap`, and `filterOk = true`. Keeps `active = true` so subsequent events keep firing! -/
+unseen in `bitmap`, and `filterOk = true`. Keeps `active = true` so subsequent events keep firing. -/
 def fireOnEvent (trig : ReactiveTrigger) (ev : StreamEvent) (filterOk : Bool) :
     Option ReactiveTrigger :=
   if trig.active && (ev.streamId == trig.streamId) &&
@@ -566,7 +555,7 @@ def fireOnEvent (trig : ReactiveTrigger) (ev : StreamEvent) (filterOk : Bool) :
   else
     none
 
-/-- **Standing Multi-Fire Theorem:** firing a trigger strictly advances `cursorSeq` and `fireCount`,
+/-- Standing Multi-Fire Theorem: firing a trigger strictly advances `cursorSeq` and `fireCount`,
 keeps `active = true`, and rejects any replay of `ev` (or any earlier `seq ≤ ev.seq`). -/
 theorem fireOnEvent_stays_active_and_blocks_replay {t t' : ReactiveTrigger} {ev : StreamEvent}
     {ok ok2 : Bool} (h : t.fireOnEvent ev ok = some t') :
@@ -600,7 +589,7 @@ private def sampleHeader (sid openE expE : BitVec 64) (mode : PipelineMode := .a
 
 private def dummyC48 : Digest48 := ⟨(1#64, 2#64, 3#64, 4#64), 5#64, 6#64⟩
 
-/-- **Negative Tooth 1 (`tooth_duplicate_soon_id_overwrite_refused`):**
+/-- Negative Tooth 1:
 Closing `H12`: allocating a second `Soonvar` with an already-live `SoonId` is strictly refused
 (`none`), never overwriting the original entry or its deadline/constraints. -/
 #tooth tooth_duplicate_soon_id_overwrite_refused :
@@ -615,7 +604,7 @@ Closing `H12`: allocating a second `Soonvar` with an already-live `SoonId` is st
     ((SoonTable.empty).allocate reg e1 >>= fun tbl1 => tbl1.allocate reg e2) = none := by
   decide
 
-/-- **Negative Tooth 2 (`tooth_wrong_header_cannot_resolve_soonvar`):**
+/-- Negative Tooth 2:
 Closing `H13`: a reply carrying a different `SoonPortHeader` (e.g. a sibling `Soonvar` sharing a
 port or modified mode/window) is strictly refused by `SoonTable.resolve`. -/
 #tooth tooth_wrong_header_cannot_resolve_soonvar :
@@ -630,9 +619,9 @@ port or modified mode/window) is strictly refused by `SoonTable.resolve`. -/
       tbl1.resolve reg 7#64 wrongHdr 10#64 42 dummyC48 true) = none := by
   decide
 
-/-- **Negative Tooth 3 (`tooth_empty_interval_narrowing_breaks_unsatisfiable`):**
+/-- Negative Tooth 3:
 `@confluent` monotonic lattice narrowing `[10, 50] ⊔ [60, 100]` immediately collapses the
-`Soonvar` to `.broken .unsatisfiable`, refusing any subsequent resolution! -/
+`Soonvar` to `.broken .unsatisfiable`, refusing any subsequent resolution. -/
 #tooth tooth_empty_interval_narrowing_breaks_unsatisfiable :
     let reg := MembraneRegistry.empty
     let b1 := IntervalBound.mkRange 10 50
@@ -647,10 +636,10 @@ port or modified mode/window) is strictly refused by `SoonTable.resolve`. -/
     (narrowed >>= fun t2 => t2.resolve reg 11#64 e.header 10#64 30 dummyC48 true) = none := by
   decide
 
-/-- **Negative Tooth 4 (`tooth_expiry_cascades_across_pipelined_chain`):**
-When `p1` (`expiryEra = 20`) expires at `nowEra = 25`, `evictExpiredAndCascade` marks BOTH `p1`
+/-- Negative Tooth 4:
+When `p1` (`expiryEra = 20`) expires at `nowEra = 25`, `evictExpiredAndCascade` marks both `p1`
 (`.expired 25`) AND its callee-target dependent `p2` (`expiryEra = 500`, `.upstreamBroken 1`)
-as broken, blocking resolution of `p2`! -/
+as broken, blocking resolution of `p2`. -/
 #tooth tooth_expiry_cascades_across_pipelined_chain :
     let reg := MembraneRegistry.empty
     let p1 : SoonEntry :=
@@ -668,7 +657,7 @@ as broken, blocking resolution of `p2`! -/
     (afterOpt >>= fun t => t.resolve reg 2#64 p2.header 25#64 99 dummyC48 true) = none := by
   decide
 
-/-- **Negative Tooth 5 (`tooth_revoked_membrane_blocks_soonvar_resolution`):**
+/-- Negative Tooth 5:
 Closing `H-6`: revoking membrane `55` carried on `Soonvar` `p` immediately refuses resolution. -/
 #tooth tooth_revoked_membrane_blocks_soonvar_resolution :
     let reg0 := MembraneRegistry.empty
@@ -682,8 +671,8 @@ Closing `H-6`: revoking membrane `55` carried on `Soonvar` `p` immediately refus
       tbl.resolve regRev 3#64 p.header 10#64 7 dummyC48 true) = none := by
   decide
 
-/-- **Negative Tooth 6 (`tooth_standing_trigger_multifire_and_replay_refusal`):**
-A standing `ReactiveTrigger` fires on `seq = 1` AND `seq = 2` (staying active!), then strictly
+/-- Negative Tooth 6:
+A standing `ReactiveTrigger` fires on `seq = 1` AND `seq = 2` (staying active), then strictly
 refuses replay of `seq = 1` or `seq = 2`. -/
 #tooth tooth_standing_trigger_multifire_and_replay_refusal :
     let trig0 : ReactiveTrigger :=

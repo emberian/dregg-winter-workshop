@@ -2417,7 +2417,7 @@ theorem linked_sem_sat {D : List LinkDef} (hwf : LinkDAGWF [] [] D)
 
 /-! ## Non-instance fallback characterization, extended `StdBase` axioms, and explicit `SeqTrue` propagation -/
 
-/-- Whenever `T` is NOT a type instance of a well-typed RHS `rhs` (`Wt [] rhs ty0`), `cdefVal`
+/-- Whenever `T` is not a type instance of a well-typed RHS `rhs` (`Wt [] rhs ty0`), `cdefVal`
 explicitly falls back to `Classical.choice`. This is why `InstSigTm (sigOf D)` is checked on every
 DAG entry and every exported theorem. -/
 theorem cdefVal_fallback_of_not_inst (I : LinkInterp) (V : NeVar)
@@ -2602,7 +2602,7 @@ theorem StdBase.setFvar {N : Model} (h : StdBase N)
 
 /-- Every axiom in `stdBaseAllAxioms` (`BoolDefs.axioms` plus `stdBaseExtraAxioms`) holds in
 `linkModel D V` at every type instance `σ` and every free-variable valuation `φ` (even for
-axioms with free variables!), provided `LinkDAGWF [] [] D` and `NoBaseRedef D`. -/
+axioms with free variables), provided `LinkDAGWF [] [] D` and `NoBaseRedef D`. -/
 theorem stdBaseAllAxioms_sat_linkModel {D : List LinkDef} (hwf : LinkDAGWF [] [] D)
     (hnb : NoBaseRedef D) (V : NeVar) :
     Sat (stdBaseAllAxioms.map fun b => ([], b)) (linkModel D V) := by
@@ -2631,7 +2631,7 @@ theorem seqTrue_cut {M : Model} {hs hs' : List Term} {c : Term}
 /-- Explicit `SeqTrue` form of `linked_sem_sat`: for every article, export `th`, type substitution
 `σ`, and valuation `φ`, both the erased sequent and the fully forgotten sequent hold as `SeqTrue`
 in `((linkModel D V).reindex σ).setFvar φ` (preserving `th.hyps` explicitly with zero silent
-hypotheses). When `th.hyps = []`, the conclusion holds unconditionally! -/
+hypotheses). When `th.hyps = []`, the conclusion holds unconditionally. -/
 theorem linked_sem_seqTrue {D : List LinkDef} (hwf : LinkDAGWF [] [] D)
     {Open : List (List Term × Term)} (V : NeVar)
     (hOpen : Sat Open (linkModel D V))
@@ -2658,7 +2658,7 @@ theorem linked_sem_seqTrue {D : List LinkDef} (hwf : LinkDAGWF [] [] D)
   simp only [hnil, List.map_nil, forgetThm] at h1 h2
   exact ⟨h1 fun _ h => absurd h List.not_mem_nil, h2 fun _ h => absurd h List.not_mem_nil⟩
 
-/-- Negative falsifier: dropping hypotheses from `SeqTrue` is unsound! In `linkModel [] V`,
+/-- Negative falsifier: dropping hypotheses from `SeqTrue` is unsound. In `linkModel [] V`,
 `[F] ⊢ F` is trivially true (`SeqTrue`), whereas `[] ⊢ F` is strictly false. -/
 theorem seqTrue_dropped_hyp_unsound (V : NeVar) :
     let fTm : Term := BaseTerms.cn fName BaseTerms.bo

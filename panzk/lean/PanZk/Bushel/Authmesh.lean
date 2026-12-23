@@ -677,7 +677,7 @@ def actsForOn (c : AuthCtx) (t : Target) (bit : Nat) : PrincipalId :=
 /-- The principal operation `bit` is done for, on the object the call is on. -/
 def actsFor (c : AuthCtx) (bit : Nat) : PrincipalId := c.actsForOn c.target bit
 
-/-- **Self-bound authority check:** confers authority on `self` only when `c.target = self`.
+/-- Self-bound authority check: confers authority on `self` only when `c.target = self`.
 Even if a context's `target` was spoofed to match a sibling grant's scope, the caller acts for
 itself on `self`. -/
 def actsForSelf (c : AuthCtx) (self : Target) (bit : Nat) : PrincipalId :=
@@ -882,11 +882,11 @@ def usedDischarges (c : AuthCtx) (t : Target) : List DischargeToken :=
   c.discharges.filter (c.usedByCall t)
 
 /-- Strict discharge discipline: every presented token must belong to `c.caller` and answer a
-real caveat of `c.grant` or its companion grant (blocking victim-token grief burning!). -/
+real caveat of `c.grant` or its companion grant (blocking victim-token grief burning). -/
 def allDischargesUsed (c : AuthCtx) (t : Target) : Bool :=
   c.discharges.all (c.usedByCall t)
 
-/-- Consume ONLY the discharge tokens actually used by `c`'s caveats on `t`, refusing the call
+/-- Consume only the discharge tokens actually used by `c`'s caveats on `t`, refusing the call
 (`none`) if any presented token belongs to another subject or is unused. -/
 def consumeUsedDischarges (consumed : List DischargeKey) (c : AuthCtx) (t : Target) :
     Option (List DischargeKey) :=
@@ -941,7 +941,7 @@ theorem consumeUsedDischarges_monotone {consumed consumed' : List DischargeKey} 
     {k : DischargeKey} (hk : k ∈ consumed) : k ∈ consumed' :=
   consumeDischarges_monotone (consumeUsedDischarges_eq_some h).2 hk
 
-/-- **Negative tooth (`tooth_victim_discharge_not_burned_by_caveat_free_call`):**
+/-- Negative tooth:
 A caller (`1#64`) holding a caveat-free self-grant who attaches a victim's (`subject = 2#64`)
 valid fresh discharge token is strictly refused by `consumeUsedDischarges`, preventing token
 grief-burning. -/
@@ -1025,7 +1025,7 @@ whatever its root is (`satisfiedBy_root_irrelevant`). A consumer refuses to pin 
 not require one (`gateRequiresOps64_iff` in `PanZk.Authmesh.DecisionSound` is its check). -/
 def RequiresOps (gate : AuthmeshPolicyGate) : Prop := gate.requiredOpsMask ≠ 0
 
-/-- **A gate that requires no operation does not depend on its root:** a context satisfies it
+/-- A gate that requires no operation does not depend on its root: a context satisfies it
 exactly when it satisfies the same gate with any other root. -/
 theorem satisfiedBy_root_irrelevant {gate : AuthmeshPolicyGate} (h : ¬ gate.RequiresOps)
     (root : PrincipalId) (consumed : List DischargeKey) (ctx : AuthCtx) (reqTarget : Target) :
@@ -1081,7 +1081,7 @@ theorem stepTransition_prevents_replay {gate : AuthmeshPolicyGate}
     simp [AuthCtx.consumeUsedDischarges, hall, hrep]
   · cases h1
 
-/-- **Valid Attenuated Chain Completeness (`policyGate_satisfied_by_valid_chain`).**
+/-- Valid Attenuated Chain Completeness.
 A caller holding the end of a valid attenuated chain from `gate.root` whose narrowed grant covers
 `reqTarget`, permits every bit in `gate.requiredOpsMask`, and is checked at `era ≤ gate.maxEra`
 satisfies `gate.satisfiedBy` (zero caveats case). -/
@@ -1110,8 +1110,8 @@ theorem policyGate_satisfied_by_valid_chain (gate : AuthmeshPolicyGate)
   · simp [AuthCtx.ofChain, AuthCtx.consumeUsedDischarges, AuthCtx.allDischargesUsed,
       AuthCtx.usedDischarges, consumeDischarges, dischargesFresh]
 
-/-- **Policy Gate Non-Amplification & Rejection Tooth (`tooth_unauthorized_ctx_cannot_satisfy_policy_gate`).**
-Any `AuthCtx` fails `gate.satisfiedBy` whenever ANY of the four security invariants is broken:
+/-- Policy Gate Non-Amplification & Rejection Tooth.
+Any `AuthCtx` fails `gate.satisfiedBy` whenever any of the four security invariants is broken:
 1. There is a required op bit on which `ctx.actsForOn reqTarget bit ≠ gate.root`;
 2. `ctx.target ≠ reqTarget` (spoofed target);
 3. `gate.maxEra.toNat < ctx.verifiedEra.toNat` (non-monotone era expiry);

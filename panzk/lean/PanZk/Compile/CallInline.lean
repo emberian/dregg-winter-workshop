@@ -2178,7 +2178,7 @@ def multiFnCode : List (Name × Pan.Function) :=
   ]
 
 /-- End-to-end concrete verification: `main(10, 7) = 2 * 10 + 7 = 27` through `panEntryInline`
-and `execEntry`! -/
+and `execEntry`. -/
 theorem multiFn_example :
     ∃ body, panEntryInline multiFnCode "main" 3 4 0 = some ([0, 1], body) ∧
       (execEntry ⟨12, 0, 0⟩ body
@@ -2225,7 +2225,7 @@ theorem multiFn_example :
       Stmt.brks, Stmt.usesVar, FExp.usesVar, stmtInScope, expInScope, bindDecs, captureRet]
   refine ⟨_, hcode, by decide, by decide⟩
 
-/-- **Tooth:** Dropping the `rf == 0` guard after a non-tail callee allows a callee that falls off
+/-- Tooth: Dropping the `rf == 0` guard after a non-tail callee allows a callee that falls off
 its body without returning (which `Crep.evaluate` rejects with `Error`) to be accepted as
 returning `0`. -/
 #tooth tooth_inline_needs_rf_guard :

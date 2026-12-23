@@ -416,7 +416,7 @@ def seqLoopCrep : Crep.Prog :=
 
 /-- **Nested loop cost win.** With `clock = 50`, stamping `clock` on both loops gives `50 * 50 = 2500`
 inner iterations (`O(clock^2)`), whereas per-loop bounds `[3, 2]` give `3 * 2 = 6` inner iterations
-(`O(b1 * b2)` — over 100x fewer rows!) and still fit the concrete run (`FitsExec`). -/
+(`O(b1 * b2)` — over 100x fewer rows) and still fit the concrete run (`FitsExec`). -/
 theorem nested_loop_per_bound_win :
     ∃ pTight pUniform : FStmt,
       FStmt.ofCrepWith [3, 2] 50 nestedLoopCrep = some pTight ∧
@@ -428,7 +428,7 @@ theorem nested_loop_per_bound_win :
   simp [FStmt.FitsExec, FitsLoop, FExp.eval, mexec, mloop, wordCmp, binopW, boolWord]
 
 /-- **Sequential loop cost win.** With `clock = 50`, uniform bounds give `50 + 50 = 100` copies,
-whereas per-loop bounds `[3, 2]` give `3 + 2 = 5` copies (over 10x fewer rows!) and satisfy `FitsExec`. -/
+whereas per-loop bounds `[3, 2]` give `3 + 2 = 5` copies (over 10x fewer rows) and satisfy `FitsExec`. -/
 theorem seq_loop_per_bound_win :
     ∃ pTight pUniform : FStmt,
       FStmt.ofCrepWith [3, 2] 50 seqLoopCrep = some pTight ∧

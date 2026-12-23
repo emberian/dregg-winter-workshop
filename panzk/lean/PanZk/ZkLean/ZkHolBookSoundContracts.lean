@@ -1044,7 +1044,7 @@ theorem stepAt_of_stepPinned {mem : Heap} {bundlePtr p : BitVec 64} {tbExt : Tab
   rw [h1, h2]
   exact ⟨rfl, rfl⟩
 
-/-- `tablesOk ar tbExt = true` from `extendHolTables_props` + `arenaOk` + `NodeCanonicalFields` + `R_5: hol_sort`! -/
+/-- `tablesOk ar tbExt = true` from `extendHolTables_props` + `arenaOk` + `NodeCanonicalFields` + `R_5: hol_sort`. -/
 theorem tablesOk_of_holSort {mem : Heap} {bundlePtr : BitVec 64} {tbExt : Tables}
     (hEq0 : tbExt.names[NAME_EQ]? = some eqName)
     (hAr1 : tbExt.names[NAME_ARROW]? = some arrowName)

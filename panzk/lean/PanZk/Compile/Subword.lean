@@ -8,7 +8,7 @@ pattern-match exhaustively on their constructors). This module defines the exten
 fragment `SExp` / `SStmt` adding `loadByte`, `load32`, `storeByte`, and `store32`, and compiles
 it directly into `FStmt` using bit-shifts, masks, and 4-byte alignment guards.
 
-Because the target is plain `FStmt`, subword programs inherit BOTH:
+Because the target is plain `FStmt`, subword programs inherit both:
 * the full `fragRegion` → `compileRegion` → `CanonicalDescriptor` pipeline (`subword_sound`), AND
 * the `O(1)` Twist-RAM event pipeline in `TwistRam.lean` (`subword_twist_sound`).
 
@@ -2286,7 +2286,7 @@ theorem subword_sound (L : Layout) (amb : CrepState) (p : SStmt) (sIn sOut : MSt
 
 /-- **Twist-RAM (`O(1)` per access) soundness for subword programs.**
 Subword programs lowered by `lowerStmt` compile directly through `TwistRam.twistRegion` with zero
-`O(ncells)` memory-mux overhead! -/
+`O(ncells)` memory-mux overhead. -/
 theorem subword_twist_sound (L : Layout) (amb : CrepState) (p : SStmt)
     (sIn : MSt) (sOut : TwistRam.TSt) (resps : Nat → Word)
     (tr : Nat → Dsig.Piop.Twist.Cycle Word) (inc : Nat → Word)
@@ -2381,9 +2381,9 @@ theorem subword_twist_sound (L : Layout) (amb : CrepState) (p : SStmt)
 
 /-! ## Concrete `#tooth`s for subword alignment, endianness, and sibling-byte preservation -/
 
-/-- **Tooth 1:** `Load32` at a misaligned address (`base + 2`, not divisible by 4) is rejected
+/-- Tooth 1: `Load32` at a misaligned address (`base + 2`, not divisible by 4) is rejected
 (`ok = false` in `lowerStmt` AND `Error` in `Crep.evaluate`), even though `byteAlign (base + 2)`
-is in bounds! -/
+is in bounds. -/
 #tooth tooth_load32_misaligned_rejected :
     let L : Layout := ⟨1, 1, 0x1000#64⟩
     let p : SStmt := .assign 0 (.load32 (.const 0x1002#64))
@@ -2395,7 +2395,7 @@ is in bounds! -/
   refine ⟨by decide, ?_⟩
   simp [SStmt.toCrep, SExp.toCrep, evaluate_assign, Crep.eval, memLoad32, MSt.toCrep]
 
-/-- **Tooth 2:** Endianness matters — `LoadByte` at `base + 0` on `0x0123456789abcdef` yields
+/-- Tooth 2: Endianness matters — `LoadByte` at `base + 0` on `0x0123456789abcdef` yields
 `0xef` under little-endian (`be = false`) and `0x01` under big-endian (`be = true`). -/
 #tooth tooth_subword_endianness_matters :
     let L : Layout := ⟨1, 1, 0x1000#64⟩
@@ -2406,8 +2406,8 @@ is in bounds! -/
     (mexec L' (lowerStmt true L.nvars p) true (extState sIn p.scratch)).vars.getD 0 0 = 0x01#64 :=
   ⟨by decide, by decide⟩
 
-/-- **Tooth 3:** `StoreByte` at unaligned `base + 3` writes ONLY byte 3 and preserves the other 7
-bytes, and `Store32` at `base + 4` writes ONLY the high 32 bits (LE), matching `Crep.evaluate`. -/
+/-- Tooth 3: `StoreByte` at unaligned `base + 3` writes only byte 3 and preserves the other 7
+bytes, and `Store32` at `base + 4` writes only the high 32 bits (LE), matching `Crep.evaluate`. -/
 #tooth tooth_storeByte_store32_preserves_siblings :
     let L : Layout := ⟨1, 1, 0x1000#64⟩
     let p : SStmt := .seq (.storeByte (.const 0x1003#64) (.const 0xaa#64))

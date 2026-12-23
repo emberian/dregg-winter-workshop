@@ -274,8 +274,8 @@ theorem paid_amount (sound : VerifierSound c Authenticated)
 
 /-! ## Reuse of immutable evidence
 
-The certificate is indexed by the **exact** owner-authenticated form and
-the **exact** bytes. A routing ID or map key alone cannot satisfy these
+The certificate is indexed by the exact owner-authenticated form and
+the exact bytes. A routing ID or map key alone cannot satisfy these
 indices. Proofs are erased.
 The host must protect this invariant or verify the receipt again. No
 result of checking the owner, era, membrane or capability is parked.

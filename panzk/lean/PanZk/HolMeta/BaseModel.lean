@@ -332,7 +332,7 @@ noncomputable def holBase : DBase where
 
 /-! ## Non-instance fallback behavior of `holConst` -/
 
-/-- Whenever a base constant occurs at a type `T` where `holAt?` returns `none` (i.e. NOT an
+/-- Whenever a base constant occurs at a type `T` where `holAt?` returns `none` (i.e. not an
 instance of its standard HOL shape), `holConst` explicitly falls back to `stdConst` (an arbitrary
 chosen element of `semTy V.1 O T` for non-`=` constants). -/
 theorem holConst_fallback_of_none (V : NeVar) (O : OpInterp)

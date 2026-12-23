@@ -8,52 +8,28 @@ import PanZk.Bushel.UmemPcm
 import PanZk.Bushel.CoreCalculus
 import PanZk.Zkvm.DagPcdAndMegacircuit
 
-/-! # `PanZk.Bushel.CapTpVatMesh` — Zero-Chain P2P CapTP / OCapN & Project Xanadu Multiverse Vat Mesh
+/-! # `PanZk.Bushel.CapTpVatMesh` — capabilities between vats
 
-Mechanized proofs mirroring `panzk/crates/panzk-zkvm/src/captp_vat.rs` (zero blockchain, zero
-global complex):
+The model behind `panzk/crates/panzk-zkvm/src/captp_vat.rs`: vats exchange capabilities directly, with no chain.
 
-1. **Positional-to-Epistemic Vat Boundary (`Φ`), Transitive Revocable Membranes (`MembraneId`),
-   & 3-Party `WormholeHandoff`:**
-   - `transitive_membrane_revocation_severs_all_descendants`: any capability derived across an
-     arbitrary chain of boundary exports, pass-through argument wraps, return-value wraps, nested
-     membrane wraps, and 3-party CapTP `WormholeHandoff` introductions inherits every enclosing
-     `MembraneId`; flipping one boolean in `revokeMembrane reg m` (`O(1)`) severs EVERY descendant
-     capability simultaneously (for both invocation and further handoff).
-   - `wormhole_handoff_preserves_attenuation_and_targets_c`: 3-party `WormholeHandoff` lets Vat A
-     introduce Vat B directly to Vat C (`capBC.hostVat = capAC.hostVat`), preserving grant
-     attenuation, `RegionScope` narrowing, and all transitive membranes on both legs.
-   - `#tooth tooth_unwrapped_membrane_escapes_revocation`: proves transitive wrapping is necessary
-     by constructing a naked capability returned across an unwrapped boundary that remains live and
-     invocable after `revokeMembrane`.
-
-2. **1-RTT `ZkPromise` Pipelining (`a <- b() <- c()`) & Capability-Seam Preservation:**
-   - `promise_pipelining_preserves_capability_seam`: immediately allocating an unresolved
-     `ZkPromise` `p1` and pipelining `p2` onto `p1` over a verified 4-vertex `DagPcd` causal
-     diamond preserves `AuthGrant` attenuation, `RegionScope` narrowing, transitive membranes from
-     both `capAB` and `capAC`, and authentic `DRGLINK/BUS/v1` port binding (zero port substitution)
-     on every collision-free execution log.
-   - `#tooth tooth_pipelined_promise_refuses_revoked_membrane`: revoking a membrane on `capAB`
-     refuses pipelining `p2` even while `capAC` remains live.
-
-3. **Project Xanadu Content-Addressed Transclusion & `PayWord` Micro-Royalty Chain:**
-   - `xanadu_transclusion_shares_root_and_forbids_rw_mutation`: mounting an author's persistent
-     `UmemPcm.pcmCore` projection shares the exact `50 B` `Digest50` Merkle root while
-     unconditionally refusing every `applyRwTwistStep` write mutation on the transcluded subtree.
-   - `payWord_tick_verifies_to_root`: `H^k(H^{maxTicks - k}(seed)) = H^{maxTicks}(seed)` for every
-     valid tick `k ≤ maxTicks`.
-
-4. **`O(1)` Multiverse Timeline Fork & `WormholeBorderMembrane` (`ConservationOfMatterFloor`):**
-   - `multiverse_wormhole_admits_iff_ancestor_cone_conserves_floor`: exact biconditional (`↔`)
-     powered by `DagPcdAndMegacircuit.dag_pcd_causal_cone_sound`: a live `WormholeBorderMembrane`
-     admits a timeline tip **iff** EVERY ancestor turn `u` in `tip`'s entire causal cone satisfied
-     `ObeysConservationFloor` (`outputMass = inputMass ∧ spawnedMatter = 0`) under
-     `conservationFloorDomain`.
-   - `#tooth tooth_creative_mode_fork_rejected_at_wormhole`: concrete 3-turn creative-mode +
-     laundering timeline (`genesis -> creativeSpawn (+1000) -> honestLaunder (+0)`) is refused at
-     the border (`false`), contrasted with a 3-turn honest alternate-timeline craft (`true`).
-   - `#tooth tooth_revoked_border_membrane_blocks_honest_crossing`: revoking the border membrane
-     in `O(1)` blocks even a `0`-violation conserving timeline. -/
+* **Membranes.** A capability that crosses a boundary (export, argument, return value, nested wrap, three-party
+  `WormholeHandoff`) inherits every enclosing `MembraneId`, so revoking one membrane disables everything derived
+  through it, for calls and for further handoffs (`transitive_membrane_revocation_severs_all_descendants`). A
+  capability returned unwrapped escapes (`tooth_unwrapped_membrane_escapes_revocation`).
+  `wormhole_handoff_preserves_attenuation_and_targets_c`: a handoff introduces B to C with the grant, scope and
+  membranes of both legs.
+* **Promises (`ZkPromise`).** Pipelining a call onto an unresolved result keeps attenuation, scope, the membranes of
+  both capabilities and the port binding, on a log without collisions
+  (`promise_pipelining_preserves_capability_seam`). A revoked membrane refuses the pipelined call
+  (`tooth_pipelined_promise_refuses_revoked_membrane`).
+* **Transclusion.** Mounting an author's `UmemPcm.pcmCore` shares its root and refuses every write
+  (`xanadu_transclusion_shares_root_and_forbids_rw_mutation`). `payWord_tick_verifies_to_root` is the hash-chain
+  identity of the payments.
+* **Forked timelines (`WormholeBorderMembrane`).** A live border admits a timeline's tip exactly when every turn in
+  the tip's causal cone conserved mass
+  (`multiverse_wormhole_admits_iff_ancestor_cone_conserves_floor`). A fork that spawned matter is refused after an
+  honest turn on top of it (`tooth_creative_mode_fork_rejected_at_wormhole`), and a revoked border refuses all
+  (`tooth_revoked_border_membrane_blocks_honest_crossing`). -/
 
 namespace PanZk.Bushel.CapTpVatMesh
 
@@ -93,14 +69,14 @@ def empty : MembraneRegistry := ⟨fun _ => false⟩
 
 end MembraneRegistry
 
-/-- **`O(1)` Membrane Revocation:** flips a single membrane bit (`id == m`). -/
+/-- `O(1)` Membrane Revocation: flips a single membrane bit (`id == m`). -/
 def revokeMembrane (reg : MembraneRegistry) (m : MembraneId) : MembraneRegistry where
   revoked := fun id => (id == m) || reg.revoked id
 
 /-- Transitive membrane stack composition (preserves every membrane from both operands). -/
 def mergeMembranes (a b : List MembraneId) : List MembraneId := a ++ b
 
-/-- A `SwissCap` is live iff NO membrane in its transitive `membranes` stack is revoked. -/
+/-- A `SwissCap` is live iff no membrane in its transitive `membranes` stack is revoked. -/
 def capLive (reg : MembraneRegistry) (c : SwissCap) : Bool :=
   c.membranes.all (fun m => !reg.revoked m)
 
@@ -148,7 +124,7 @@ def invokeSwissCap (reg : MembraneRegistry) (c : SwissCap) (t : Target) (p : Bit
   else none
 
 /-- Wrap capability `c` through additional enclosing membranes `outer` (never stripping existing
-membranes!), succeeding only if the merged stack is live. -/
+membranes), succeeding only if the merged stack is live. -/
 def wrapThroughMembranes (reg : MembraneRegistry) (c : SwissCap) (outer : List MembraneId) :
     Option SwissCap :=
   let ms := mergeMembranes c.membranes outer
@@ -158,7 +134,7 @@ def wrapThroughMembranes (reg : MembraneRegistry) (c : SwissCap) (outer : List M
 
 /-- 3-party CapTP `ThirdPartyHandoff` (`WormholeHandoff`): Vat A holding `capAC` (to Vat C) and
 `capAB` (to Vat B) introduces Vat B directly to Vat C with attenuated `(attGrant, attScope)`,
-preserving every membrane from BOTH `capAC` and `capAB` plus any `extraMembranes`. -/
+preserving every membrane from both `capAC` and `capAB` plus any `extraMembranes`. -/
 def wormholeHandoff (reg : MembraneRegistry) (capAC capAB : SwissCap)
     (newSwissId : SwissId) (attGrant : AuthGrant) (attScope : RegionScope)
     (extraMembranes : List MembraneId) : Option SwissCap :=
@@ -243,7 +219,7 @@ theorem wormholeHandoff_eq_some {reg : MembraneRegistry} {capAC capAB child : Sw
     exact ⟨hc.1, hc.2.1, hc.2.2.1, hc.2.2.2.1, rfl, rfl, rfl, rfl, rfl⟩
   · cases h
 
-/-- Any membrane in `root.membranes` is inherited by EVERY `TransitiveMembraneDescendant`. -/
+/-- Any membrane in `root.membranes` is inherited by every `TransitiveMembraneDescendant`. -/
 theorem transitive_descendant_inherits_membrane {root child : SwissCap}
     (hdesc : TransitiveMembraneDescendant root child) :
     ∀ m ∈ root.membranes, m ∈ child.membranes := by
@@ -266,11 +242,11 @@ theorem transitive_descendant_inherits_membrane {root child : SwissCap}
     rw [hms]
     exact List.mem_append_left _ (List.mem_append_right _ (ih m hm))
 
-/-- **Mark Miller Transitive Membrane Revocation (`transitive_membrane_revocation_severs_all_descendants`):**
-Calling `revokeMembrane reg m` (`O(1)` single-bit flip) severs EVERY capability `child` in the
+/-- Mark Miller Transitive Membrane Revocation:
+Calling `revokeMembrane reg m` (`O(1)` single-bit flip) severs every capability `child` in the
 entire transitive capability subgraph derived from any `m`-wrapped `root` (across arbitrary chains
 of exports, nested wraps, passed-in arguments, returned capabilities, and 3-party handoffs):
-`child` is dead (`capLive = false`), refuses EVERY invocation, and refuses EVERY further handoff. -/
+`child` is dead (`capLive = false`), refuses every invocation, and refuses every further handoff. -/
 theorem transitive_membrane_revocation_severs_all_descendants
     (reg : MembraneRegistry) (m : MembraneId) (root child : SwissCap)
     (hm : m ∈ root.membranes)
@@ -291,7 +267,7 @@ theorem transitive_membrane_revocation_severs_all_descendants
   · intro capOther sid ag asc extra
     constructor <;> simp [wormholeHandoff, hdead]
 
-/-- **3-Party `WormholeHandoff` Soundness (`wormhole_handoff_preserves_attenuation_and_targets_c`):**
+/-- 3-Party `WormholeHandoff` Soundness:
 A valid 3-party handoff eliminates the introducer (Vat B invokes `capAC.hostVat` directly),
 strictly attenuates authority & spatial scope, and never drops any membrane from either leg. -/
 theorem wormhole_handoff_preserves_attenuation_and_targets_c
@@ -326,14 +302,14 @@ theorem wormhole_handoff_preserves_attenuation_and_targets_c
     exact List.mem_append_left _ (List.mem_append_right _ hm)
 
 /-- Deliberately buggy return path that fails to wrap returned capabilities in the caller's
-membrane stack (used ONLY in `#tooth tooth_unwrapped_membrane_escapes_revocation`). -/
+membrane stack (used only in `#tooth tooth_unwrapped_membrane_escapes_revocation`). -/
 def buggyReturnWithoutMembraneWrap (raw : SwissCap) : SwissCap := raw
 
-/-- **Negative Tooth 1 (`tooth_unwrapped_membrane_escapes_revocation`):**
+/-- Negative Tooth 1:
 If a Vat boundary returns a naked capability `raw` without transitively attaching membrane `m = 7`,
 calling `revokeMembrane` severs the outer capability `cRoot` (`capLive = false`) while the escaped
 capability `buggyReturnWithoutMembraneWrap raw` remains live (`capLive = true`) and invocable —
-proving transitive wrapping is indispensable! -/
+proving transitive wrapping is indispensable. -/
 #tooth tooth_unwrapped_membrane_escapes_revocation :
     let m : MembraneId := 7
     let g := AuthGrant.self 42#64
@@ -363,7 +339,7 @@ structure ZkPromise (D : Type) where
 def promiseLive {D : Type} (reg : MembraneRegistry) (p : ZkPromise D) : Bool :=
   p.membranes.all (fun m => !reg.revoked m)
 
-/-- **RTT-0 `send_eventual`:** allocates `p1` immediately without waiting for `capAB.hostVat`. -/
+/-- RTT-0 `send_eventual`: allocates `p1` immediately without waiting for `capAB.hostVat`. -/
 def sendEventual {D : Type} (reg : MembraneRegistry) (pid : Nat) (originVat : VatId)
     (capAB : SwissCap) (reqGrant : AuthGrant) (reqScope : RegionScope) (originPort : D) :
     Option (ZkPromise D) :=
@@ -380,8 +356,8 @@ def sendEventual {D : Type} (reg : MembraneRegistry) (pid : Nat) (originVat : Va
     }
   else none
 
-/-- **Same-RTT `pipeline_send`:** wires `p2` to `p1`'s unresolved `DRGLINK/BUS/v1` port
-`p1.originPort`, inheriting every membrane from BOTH `p1` and `capAC`! -/
+/-- Same-RTT `pipeline_send`: wires `p2` to `p1`'s unresolved `DRGLINK/BUS/v1` port
+`p1.originPort`, inheriting every membrane from both `p1` and `capAC`. -/
 def pipelineSend {D : Type} (reg : MembraneRegistry) (pid2 : Nat) (p1 : ZkPromise D)
     (capAC : SwissCap) (pipeGrant : AuthGrant) (pipeScope : RegionScope) :
     Option (ZkPromise D) :=
@@ -398,16 +374,16 @@ def pipelineSend {D : Type} (reg : MembraneRegistry) (pid2 : Nat) (p1 : ZkPromis
     }
   else none
 
-/-- **1-RTT Promise-Pipelining Capability Seam Theorem (`promise_pipelining_preserves_capability_seam`):**
+/-- 1-RTT Promise-Pipelining Capability Seam Theorem:
 Whenever `sendEventual` allocates `p1`, `pipelineSend` emits `p2` in the same 1 RTT, and the 3-vat
 causal diamond `diamondParents` (`0 = vat_a`, `1 = vat_b`, `2 = vat_c_pre`, `3 = vat_c_merge`)
 verifies under `DagPcd` over a `LogBusCollisionFree` `DRGLINK/BUS/v1` log:
 1. `p2` strictly attenuates `capAC` (`Attenuates` + `RegionScope.narrows`);
-2. `p2` inherits EVERY membrane from BOTH `capAB` (via `p1`) and `capAC`, so revoking ANY membrane
+2. `p2` inherits every membrane from both `capAB` (via `p1`) and `capAC`, so revoking any membrane
    on either leg immediately kills `p2` (`promiseLive = false`);
 3. At the folded diamond merge vertex `3` (`vat_c`), the imported `DRGLINK/BUS/v1` openings equal
    the authentic exported openings of `1` (`vat_b`'s resolution of `p1`) and `2` (`vat_c`'s open
-   ingress), and every vertex in the 3-vat diamond satisfies compliance `Φ`! -/
+   ingress), and every vertex in the 3-vat diamond satisfies compliance `Φ`. -/
 theorem promise_pipelining_preserves_capability_seam {M W Salt D : Type}
     (reg : MembraneRegistry) (pid1 pid2 : Nat) (originVat : VatId)
     (capAB capAC : SwissCap)
@@ -468,9 +444,9 @@ theorem promise_pipelining_preserves_capability_seam {M W Salt D : Type}
     · cases hpipe
   · cases hsend
 
-/-- **Negative Tooth 2 (`tooth_pipelined_promise_refuses_revoked_membrane`):**
+/-- Negative Tooth 2:
 Once membrane `m = 11` wrapping `capAB` is revoked, `pipelineSend` unconditionally returns `none`
-even though `capAC` is completely unrevoked! -/
+even though `capAC` is completely unrevoked. -/
 #tooth tooth_pipelined_promise_refuses_revoked_membrane :
     let mAB : MembraneId := 11
     let g := AuthGrant.self 99#64
@@ -491,7 +467,7 @@ def mountXanaduTransclusion (H : UmemHash) (cellTree authorSubtree : UmemTree)
     (mountPfx : BitPrefix) : Option UmemTree :=
   cellTree.setAt mountPfx (pcmCore H authorSubtree)
 
-/-- **Project Xanadu Transclusion Theorem (`xanadu_transclusion_shares_root_and_forbids_rw_mutation`):**
+/-- Project Xanadu Transclusion Theorem:
 Mounting a transcluded subtree preserves the author's exact `50 B` `Digest50` root commitment AND
 unconditionally forbids every `applyRwTwistStep` write mutation anywhere inside the transcluded
 subtree (directly reusing `UmemPcm.pcmCore_root_eq` and `persistent_refuses_all_rwTwist_steps`). -/
@@ -522,7 +498,7 @@ theorem payWordIter_add {D : Type} (step : D → D) (a b : Nat) (x : D) :
     simp only [payWordIter, ih]
     rfl
 
-/-- **PayWord Micro-Royalty Tick Completeness (`payWord_tick_verifies_to_root`):**
+/-- PayWord Micro-Royalty Tick Completeness:
 For any `k ≤ maxTicks`, applying `k` steps of `step` to tick preimage `H^{maxTicks - k}(seed)`
 recovers the exact committed `payRoot = H^{maxTicks}(seed)`. -/
 theorem payWord_tick_verifies_to_root {D : Type} (step : D → D) (seed : D)
@@ -577,8 +553,8 @@ theorem sumViolations_eq_zero_iff (ps : List MatterPayload) :
       exact ⟨hall p (Or.inl rfl), fun q hq => hall q (Or.inr hq)⟩
 
 /-- Local `DagPcd` compliance predicate `Φ` enforced at every vertex of a multiverse timeline:
-1. Exact mass accounting `inputMass + spawnedMatter = outputMass` (any excess output mass MUST be
-   booked into `spawnedMatter > 0`!);
+1. Exact mass accounting `inputMass + spawnedMatter = outputMass` (any excess output mass must be
+   booked into `spawnedMatter > 0`);
 2. Monotonic violation accumulation `out.cumulativeViolation = sumViolations parents + spawnedMatter`;
 3. Pinned `conservationFloorDomain` physics tag. -/
 def conservationCompliancePhi (parents : List MatterPayload) (w : TurnConservationWit)
@@ -668,11 +644,11 @@ private theorem all_conserve_implies_cone_zero_violation {V Salt : Type}
     exact ih p hp hpCone hpAll
   omega
 
-/-- **Multiverse Wormhole Conservation Biconditional (`multiverse_wormhole_admits_iff_ancestor_cone_conserves_floor`):**
-Across ANY acyclic causal-cone timeline DAG verified via `DagPcd` over a collision-free
-`DRGLINK/BUS/v1` log, a live `WormholeBorderMembrane` admits `tip` **if and only if** EVERY
+/-- Multiverse Wormhole Conservation Biconditional:
+Across any acyclic causal-cone timeline DAG verified via `DagPcd` over a collision-free
+`DRGLINK/BUS/v1` log, a live `WormholeBorderMembrane` admits `tip` if and only if every
 ancestor turn `u` in `tip`'s entire causal cone obeyed `ConservationOfMatterFloor`
-(`outputMass = inputMass ∧ spawnedMatter = 0`) under `conservationFloorDomain`! -/
+(`outputMass = inputMass ∧ spawnedMatter = 0`) under `conservationFloorDomain`. -/
 theorem multiverse_wormhole_admits_iff_ancestor_cone_conserves_floor {V Salt D : Type}
     (parents : V → List V)
     (hwf : WellFounded (fun p v => p ∈ parents v))
@@ -713,14 +689,14 @@ theorem multiverse_wormhole_admits_iff_ancestor_cone_conserves_floor {V Salt D :
       (hall tip (InCausalCone.refl tip)).2
     simp [wormholeBorderAdmits, hLive, htipZero, htipDom]
 
-/-- **Negative Tooth 3 (`tooth_creative_mode_fork_rejected_at_wormhole`):**
+/-- Negative Tooth 3:
 Concrete 3-turn multiverse witness:
 1. A creative-mode infinite-spawn fork (`genesis -> spawn +1000 mass -> honest 1000->1000 craft`)
    still carries `cumulativeViolation = 1000 ≠ 0` after attempting to launder the item through a
-   conserving craft, so `wormholeBorderAdmits` returns `false`!
-2. A foreign `creativeSpawnDomain` timeline tip with `cumulativeViolation = 0` is ALSO rejected!
+   conserving craft, so `wormholeBorderAdmits` returns `false`.
+2. A foreign `creativeSpawnDomain` timeline tip with `cumulativeViolation = 0` is also rejected.
 3. A legitimate 3-turn alternate-timeline craft (`genesis -> mine 40->40 -> craft 40->40`) passes
-   all three compliance steps and is admitted (`wormholeBorderAdmits = true`)! -/
+   all three compliance steps and is admitted (`wormholeBorderAdmits = true`). -/
 #tooth tooth_creative_mode_fork_rejected_at_wormhole :
     let reg := MembraneRegistry.empty
     let borderM : MembraneId := 7777
@@ -749,7 +725,7 @@ Concrete 3-turn multiverse witness:
     wormholeBorderAdmits reg borderM pCraft = true := by
   decide
 
-/-- **Negative Tooth 4 (`tooth_revoked_border_membrane_blocks_honest_crossing`):**
+/-- Negative Tooth 4:
 Revoking `borderM` in `O(1)` shuts the wormhole border even against an honest `0`-violation item. -/
 #tooth tooth_revoked_border_membrane_blocks_honest_crossing :
     let borderM : MembraneId := 7777

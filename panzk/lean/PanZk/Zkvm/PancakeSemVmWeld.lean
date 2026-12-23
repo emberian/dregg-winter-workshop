@@ -801,9 +801,9 @@ def compileFExp (respsW : List (W .u64)) (enW : W .mask) (off : Nat) (stW : TStW
     let v ← shiftWW sh va k
     return (v, ea)
 
-/-- **Structural WP Soundness of `compileFExp` (`wp_compileFExp`):**
+/-- Structural WP Soundness of `compileFExp`:
 `compileFExp` performs zero arena/hash effects (`es'.log = es.log`), preserves all wire bounds,
-and evaluates to the EXACT value and `RamEvent` list of `TwistRam.texecE`! -/
+and evaluates to the exact value and `RamEvent` list of `TwistRam.texecE`. -/
 theorem wp_compileFExp {V : Nat → BitVec 64} {g : W .mask} {gVal : Bool}
     (respsW : List (W .u64)) (resps : Nat → Word)
     (hRespsVal : ∀ k, k < respsW.length → V (respsW.getD k ⟨0⟩).id = resps k)
@@ -1180,10 +1180,10 @@ private theorem wp_compileFLoop {V : Nat → BitVec 64} {g : W .mask} {gVal : Bo
       · exact hevsRLt ev hr
     · exact EventsMatch.append (EventsMatch.append hevsCMatch hevsBMatch) hevsRMatch
 
-/-- **Structural WP Soundness of `compileFStmt` (`wp_compileFStmt`):**
-For EVERY well-formed `p : FStmt`, `compileFStmt` performs zero arena/hash effects (`es'.log = es.log`)
+/-- Structural WP Soundness of `compileFStmt`:
+For every well-formed `p : FStmt`, `compileFStmt` performs zero arena/hash effects (`es'.log = es.log`)
 and reproduces `TwistRam.texec` bit-for-bit on `(vars, clock, ok)` and the entire emitted `RamEvent`
-stream! -/
+stream. -/
 theorem wp_compileFStmt {V : Nat → BitVec 64} {g : W .mask} {gVal : Bool}
     (respsW : List (W .u64)) (resps : Nat → Word)
     (hRespsVal : ∀ k, k < respsW.length → V (respsW.getD k ⟨0⟩).id = resps k) (nv : Nat) :
@@ -2980,8 +2980,8 @@ def capRingPushStep (newCap reqMask : Word) (mem : List Word) : List Word × Wor
   else
     (mem, 0#64)
 
-/-- **Hoare Safety Preservation Theorem (`capRingPushStep_preserves_safety`):**
-For EVERY safe 16-cell memory state `mem`, `capRingPushStep` preserves `CapRingSafe` (never
+/-- Hoare Safety Preservation Theorem:
+For every safe 16-cell memory state `mem`, `capRingPushStep` preserves `CapRingSafe` (never
 overflows `count ≤ 8`, preserves `head < 8`, preserves exact XOR checksum integrity) AND advances
 `epoch` monotonically (`memFinal[2] = mem[2] + 1` on accept, `memFinal = mem` on refuse). -/
 theorem capRingPushStep_preserves_safety (newCap reqMask : Word) (mem : List Word)
@@ -3144,7 +3144,7 @@ theorem capRing_honest_arena_runs :
 /-- **A full ring, or no authorization.**
 When the capability ring is full (`count = 8`) or unauthorized (`perm = 0`, `reqMask = 0x0F`),
 `capRingPushProg` accepts cleanly under `mexec` with `ok = true`, sets `v0 = 0`, and leaves
-every single cell of the 16-cell memory completely unchanged! -/
+every single cell of the 16-cell memory completely unchanged. -/
 theorem tooth_pancake_weld_full_ring_refuses_mutation :
     let fullMem : List Word := sampleCapRingMem.set 1 8#64
     let unauthMem : List Word := sampleCapRingMem.set 12 0#64
@@ -3157,7 +3157,7 @@ theorem tooth_pancake_weld_full_ring_refuses_mutation :
 /-- Positive golden execution check: pushing `0xCAFE` into `sampleCapRingMem` (`head = 1`, `count = 2`,
 `epoch = 5`, `permMask = 0xFF`) writes slot `3` (cell `7`), increments `count` to `3` and `epoch`
 to `6`, updates `checksum` to `0x11 ^^^ 0x22 ^^^ 0xCAFE = 0xCACD`, sets `v0 = 0x100000003`, and
-matches `capRingPushStep` bit-for-bit! -/
+matches `capRingPushStep` bit-for-bit. -/
 theorem capRingPush_honest_golden_matches_step :
     let mOut := mexec capRingLayout capRingPushProg true
       ⟨initVars 8 0xCAFE#64 0x0F#64, sampleCapRingMem, 16#64, true⟩
@@ -3169,7 +3169,7 @@ theorem capRingPush_honest_golden_matches_step :
 /-- **An unsafe page before the call.**
 Unsafe initial states violating `CapRingSafe` — `head = 8` (`¬ head < 8`), `count = 9` (`¬ count ≤ 8`),
 or a corrupted XOR checksum (`mem[3] ≠ capRingChecksum mem`) — unconditionally fail `mexec`
-(`ok = false`)! -/
+(`ok = false`). -/
 theorem tooth_pancake_weld_unsafe_prestate_traps :
     let badHeadMem : List Word := sampleCapRingMem.set 0 8#64
     let badCountMem : List Word := sampleCapRingMem.set 1 9#64

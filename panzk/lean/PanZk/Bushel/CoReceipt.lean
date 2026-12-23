@@ -8,42 +8,26 @@ import PanZk.Layerless.SpineTransition
 import Dsig.Tactics.StdAxioms
 
 /-!
-# `PanZk.Bushel.CoReceipt` — Asynchronous Two-Party Co-Receipt (`PendingForm`) Assembly
+# `PanZk.Bushel.CoReceipt` — a joint turn assembled from half-turns
 
-Formalizes asynchronous multi-party `MixedJoint` assembly without a central witness holder:
+Two parties, or up to eight, each prove their half of a balanced turn. Nobody holds both witnesses.
 
-1. **Party A (`CoReceipt` / `PendingForm`)** publishes a half-turn commitment
-   `legA = (before -> after, delta_A)` together with:
-   * a salted 50-byte blinded port commitment `portCommit = Com(y_port; r_port)`
-     (`Dsig.Category.blindPortCommit`), backed by Party A's hiding `BlindedPortZk` proof
-     (`PortSide.left`) that never reveals Party A's private interior witness `x_A`;
-   * a two-boundary `1st Futamura` residual membrane `(vkResidual, cMembrane)` encoding the
-     guarded hole predicate `HolePred(y_port)` (`Dsig.Compiler.FutamuraWordMembrane`), proved
-     bit-for-bit independent of hidden owner state and salt (`coReceipt_zero_meta_leakage`).
-2. **Party B (`CounterpartyFill`)** independently supplies the balancing half-turn
-   `legB = (before_B -> after_B, delta_B)` (with `delta_B = -delta_A` so `Balanced(delta_A ++ delta_B)`),
-   proves her own hiding `BlindedPortZk` leg (`PortSide.right`) against the SAME `portCommit`
-   (never seeing `x_A`, while Party A never sees `z_B`), and fills the residual `.slbc` membrane so
-   the hole predicate outputs accept (`1#64`) with guarded `SelfShout` LUT safety (`lutSafe = true`).
-3. **Assembly & Spine Acceptance:**
-   * `assembleCoReceipt` produces a 2-party balanced `MixedJoint` (`coReceipt_assembles_balanced_mixedJoint`,
-     `coReceipt_negated_deltas_commits`) conserving every asset across all owners;
-   * `coReceipt_blind_assembly_sound_or_collision` constructively composes
-     `Dsig.Category.blindedPort_compose_or_collision` and
-     `Dsig.Compiler.FutamuraWordMembrane.membraneFill_verified_sound` with ZERO hash-injectivity
-     assumptions: either genuine composed witnesses `(x_A, y_port, z_B, r_port)` satisfy both legs,
-     the unspecialized membrane policy holds on the genuine hidden state, and the `MixedJoint` commits,
-     OR an explicit `ConcreteCollision HPort` or `HasHashCollision HMembrane` is returned;
-   * `coReceiptEnvelope` lifts the assembled 2-party turn into a well-shaped `EnvelopeBucket.small`
-     `TurnEnvelope` (supporting both eternal and `MortalNullifierRing` `expiryEra` routing!),
-     accepted by `PanZk.Layerless.Spine.spineStep` (`spineStep_carries_coReceipt`).
-4. **`k`-party batch clearing (`BatchCoReceipt`, `2 ≤ k ≤ 8`):** `k` makers post half-turns
-   offline, an untrusted matcher fills every residual membrane with one clearing vector and
-   assembles one joint (`assembleBatchCoReceipts`). `batchCoReceipt_conserves_and_zero_leakage`:
-   balanced deltas commit and conserve, every maker's policy holds on its genuine hidden state
-   under the one clearing vector or the membrane hash collides, and no published residual circuit
-   depends on hidden state. The batch rides in a `large` envelope padded to eight slots whose
-   silhouette does not show `k` (`batchEnvelope_silhouette`, `spineStep_carries_batchCoReceipt`).
+* **The first party** publishes `legA = (before → after, delta_A)`, a salted commitment to its port value
+  (`Dsig.Category.blindPortCommit`) with its `BlindedPortZk` proof, and a residual circuit
+  `(vkResidual, cMembrane)` for its condition `HolePred(y_port)`
+  (`Dsig.Compiler.FutamuraWordMembrane`). The residual circuit does not depend on the hidden state or the salt
+  (`coReceipt_zero_meta_leakage`).
+* **The second party (`CounterpartyFill`)** supplies the half-turn with `delta_B = -delta_A`, its own proof against
+  the same commitment, and an input on which the residual circuit accepts.
+* **Assembly.** `assembleCoReceipt` gives a balanced two-party `MixedJoint`
+  (`coReceipt_assembles_balanced_mixedJoint`, `coReceipt_negated_deltas_commits`).
+  `coReceipt_blind_assembly_sound_or_collision`: there are witnesses `(x_A, y_port, z_B, r_port)` for both legs, the
+  first party's condition holds of its hidden state and the joint commits, or one of the two hashes collides.
+  `coReceiptEnvelope` puts the turn in a `small` envelope that the spine accepts (`spineStep_carries_coReceipt`).
+* **Batches (`BatchCoReceipt`, `2 ≤ k ≤ 8`).** `k` makers post half-turns and a matcher fills every residual
+  circuit with one clearing vector (`assembleBatchCoReceipts`). `batchCoReceipt_conserves_and_zero_leakage` is the
+  statement for a batch. Its envelope is padded to eight slots, so its shape does not show `k`
+  (`batchEnvelope_silhouette`, `spineStep_carries_batchCoReceipt`).
 -/
 
 namespace PanZk.Bushel
@@ -95,7 +79,7 @@ theorem net_negateDeltas (ds : DeltaVec) (a : AssetId)
     rw [hd, hr]
     split <;> omega
 
-/-- **Exact two-party delta cancellation (`balanced_append_negateDeltas`):**
+/-- Exact two-party delta cancellation:
 Pairing any negatable `delta_A` with `delta_B = negateDeltas delta_A` balances every asset to `0`. -/
 theorem balanced_append_negateDeltas (ds : DeltaVec) (hneg : ∀ d ∈ ds, deltaNegatable d) :
     Balanced (ds ++ negateDeltas ds) := by
@@ -162,7 +146,7 @@ theorem assembleCoReceipt_deltas? (co : CoReceipt) (fill : CounterpartyFill) :
     MixedJoint.deltas? (assembleCoReceipt co fill) = some (co.legA.deltas ++ fill.legB.deltas) := by
   simp [assembleCoReceipt, MixedJoint.deltas?, LegBody.deltas?]
 
-/-- **Two-party co-receipt balance theorem (`coReceipt_assembles_balanced_mixedJoint`):**
+/-- Two-party co-receipt balance theorem:
 When Party A's and Party B's deltas cancel per asset, `assembleCoReceipt co fill` commits as a
 balanced `MixedJoint` and conserves every asset across all owners in the ledger. -/
 theorem coReceipt_assembles_balanced_mixedJoint (co : CoReceipt) (fill : CounterpartyFill)
@@ -181,7 +165,7 @@ theorem coReceipt_assembles_balanced_mixedJoint (co : CoReceipt) (fill : Counter
   · exact hA
   · exact hB
 
-/-- **Exact opposite-delta corollary (`coReceipt_negated_deltas_commits`):**
+/-- Exact opposite-delta corollary:
 When Party B supplies `delta_B = negateDeltas delta_A` (for any non-`INT64_MIN` deltas),
 `assembleCoReceipt co fill` unconditionally commits as a balanced `MixedJoint`. -/
 theorem coReceipt_negated_deltas_commits (co : CoReceipt) (fill : CounterpartyFill)
@@ -192,7 +176,7 @@ theorem coReceipt_negated_deltas_commits (co : CoReceipt) (fill : CounterpartyFi
     rw [heq]; exact balanced_append_negateDeltas co.legA.deltas hneg
   exact (coReceipt_assembles_balanced_mixedJoint co fill hbal).1
 
-/-- **Zero meta-leakage of `CoReceipt`'s published residual circuit (`coReceipt_zero_meta_leakage`):**
+/-- Zero meta-leakage of `CoReceipt`'s published residual circuit:
 Publishing `vkResidual` from `captureBushelMembrane` leaks zero bits about the hidden owner state
 or membrane salt. -/
 theorem coReceipt_zero_meta_leakage
@@ -218,10 +202,10 @@ structure VerifiedMembraneFill
   pred_accepts : fill.outputs.head? = some 1#64
 
 /-- Constructive `Type`-valued outcome of assembling an asynchronous 2-party `CoReceipt`:
-EITHER genuine witnesses `(x_A, y_port, z_B, r_port)` satisfy both parties' hidden relations on
-the shared port, the original unspecialized membrane caveat holds on the genuine owner state with
+EITHER witnesses `(x_A, y_port, z_B, r_port)` satisfy both parties' hidden relations on
+the shared port, the original unspecialized membrane caveat holds on the owner state with
 `lutSafe = true`, and `assembleCoReceipt co fill` commits as a balanced `MixedJoint`;
-OR an explicit cryptographic collision in either `HPort` or `HMem` is constructively exhibited! -/
+OR an explicit cryptographic collision in either `HPort` or `HMem` is constructively exhibited. -/
 inductive CoReceiptAssemblyOutcome {X Z : Type}
     (HPort : ByteSeq → Anchor50)
     (HMem : List UInt8 → Digest50)
@@ -245,14 +229,14 @@ inductive CoReceiptAssemblyOutcome {X Z : Type}
   | portCollision (col : ConcreteCollision HPort)
   | membraneCollision (col : HasHashCollision HMem)
 
-/-- **Master Constructive Soundness Theorem (`coReceipt_blind_assembly_sound_or_collision`):**
+/-- Master Constructive Soundness Theorem:
 With ZERO central witness holder and ZERO hash-injectivity assumptions on `HPort` or `HMem`:
 if Party A proves `RelA(x_A, y_port)` against `co.portCommit`, Party B independently proves
-`RelB(y_port, z_B)` against the SAME `co.portCommit` and supplies a verified residual membrane
+`RelB(y_port, z_B)` against the same `co.portCommit` and supplies a verified residual membrane
 fill satisfying the guarded hole predicate (`1#64`) and delta balance (`Balanced`), then
 constructively EITHER:
-* genuine composed 2-party witnesses `(x_A, y_port, z_B, r_port)` satisfy both relations, the
-  original unspecialized membrane policy accepts on the genuine hidden owner state with
+* composed 2-party witnesses `(x_A, y_port, z_B, r_port)` satisfy both relations, the
+  original unspecialized membrane policy accepts on the hidden owner state with
   `lutSafe = true`, and `assembleCoReceipt co fill` commits as a balanced `MixedJoint`; OR
 * an explicit `ConcreteCollision HPort` or `HasHashCollision HMem` is exhibited. -/
 def coReceipt_blind_assembly_sound_or_collision {X Z : Type}
@@ -324,14 +308,14 @@ theorem coReceiptEnvelope_silhouette (era : UInt8) (proof : Digest50)
     (coReceiptEnvelope era proof co fill).silhouette = (.small, 2, 2, era, co.expiryEra) := by
   rfl
 
-/-- **Spine acceptance of an assembled 2-party `CoReceipt` (`spineStep_carries_coReceipt`):**
+/-- Spine acceptance of an assembled 2-party `CoReceipt`:
 When an assembled 2-party `coReceiptEnvelope` rides in an accepted `spineStep` (without intra-batch
 cut-elimination cancelling its slots):
 1. Both legs' commitments are appended to `s'.tctRoot`;
 2. The turn was verified at the era-pinned fee and passes `mortalWindowOk`;
-3. Eternal co-receipts (`co.expiryEra = none`) insert BOTH legs' pre-commits into eternal `blockNfs`;
-4. Mortal co-receipts (`co.expiryEra = some exp`) route BOTH legs' pre-commits into mortal bucket
-   `mortalBucketNfs blk exp` (evictable to `0` bytes once `exp < currentEra`!). -/
+3. Eternal co-receipts (`co.expiryEra = none`) insert both legs' pre-commits into eternal `blockNfs`;
+4. Mortal co-receipts (`co.expiryEra = some exp`) route both legs' pre-commits into mortal bucket
+   `mortalBucketNfs blk exp` (evictable to `0` bytes once `exp < currentEra`). -/
 theorem spineStep_carries_coReceipt {P : SpineParams} {s s' : NecessityState} {blk : SpineBlock}
     (hstep : spineStep P s blk = some s') (hnoCut : blk.ephemeralLinks = [])
     {era : UInt8} {proof : Digest50} {co : CoReceipt} {fill : CounterpartyFill}
@@ -381,9 +365,9 @@ private def sampleAnchor : Anchor50 := ⟨List.replicate 50 0x42, by decide⟩
 private def sampleVk : ResidualCircuitVk :=
   buildResidualVk [] ⟨1, 1, 1, [.binOp .ltu64 (.hole 0) (.hiddenState 0)]⟩ [0#64]
 
-/-- **Negative Tooth 1 (`tooth_coreceipt_mismatched_delta_rejected`):**
+/-- Negative Tooth 1:
 Party A debits `100` of asset `7`; if Party B credits `100`, the assembled `MixedJoint` commits,
-but if Party B supplies `99` (mismatched delta!), `assembleCoReceipt` refuses to commit and
+but if Party B supplies `99` (mismatched delta), `assembleCoReceipt` refuses to commit and
 `coReceiptFillAcceptedB` returns `false`. -/
 theorem tooth_coreceipt_mismatched_delta_rejected :
     let co : CoReceipt :=
@@ -407,7 +391,7 @@ theorem tooth_coreceipt_mismatched_delta_rejected :
   · intro h
     exact absurd ((MixedJoint.commitsB_iff _).mpr h) (by decide)
 
-/-- **Negative Tooth 2 (`tooth_coreceipt_wrong_hole_predicate_rejected`):**
+/-- Negative Tooth 2:
 Even when Party B matches Party A's delta (`+100` against `-100`), if the residual membrane hole
 predicate rejects (`outputs = [0#64]`), `coReceiptFillAcceptedB` rejects (`false`). -/
 theorem tooth_coreceipt_wrong_hole_predicate_rejected :
@@ -422,9 +406,9 @@ theorem tooth_coreceipt_wrong_hole_predicate_rejected :
     coReceiptFillAcceptedB co badPredFill = false := by
   decide
 
-/-- **Negative Tooth 3 (`tooth_coreceipt_mismatched_port_exhibits_collision`):**
+/-- Negative Tooth 3:
 If Party A and Party B claim to open the same `portCommit` with distinct port values (`y_A ≠ y_B`),
-composing them can NEVER produce a `.valid` assembly — it constructively yields `.portCollision`! -/
+composing them can never produce a `.valid` assembly — it constructively yields `.portCollision`. -/
 theorem tooth_coreceipt_mismatched_port_exhibits_collision {X Z : Type}
     (HPort : ByteSeq → Anchor50) (HMem : List UInt8 → Digest50)
     (RelA : X → List (BitVec 64) → Prop) (RelB : List (BitVec 64) → Z → Prop)
@@ -526,10 +510,10 @@ def applyCoReceiptCapHandoff (S : CapSys) (actorA recipientB : PrincipalId) (co 
       S.delegateSlot actorA h.capSlot h.viaSlot h.child h.dstSlot
     else none
 
-/-- **Atomic payment + capability introduction (`coReceipt_capHandoff_atomic_sound`):**
+/-- Atomic payment + capability introduction:
 When Party A's `CoReceipt` carries `capHandoff = some h` from `cB` (rooted at `B`) via `cC`
 (rooted at `recipientB`) with an attenuation `h.child` for `recipientB` into empty `h.dstSlot`,
-and Party B's fill balances deltas, BOTH halves execute atomically:
+and Party B's fill balances deltas, both halves execute atomically:
 1. `assembleCoReceipt co fill` commits as a balanced `MixedJoint` conserving every asset;
 2. `applyCoReceiptCapHandoff` advances `S` to `S'` where `recipientB`'s `dstSlot` holds
    `h.child` derived from `cB` and rooted at `B`;
@@ -569,7 +553,7 @@ theorem coReceipt_capHandoff_atomic_sound (S : CapSys) (actorA B recipientB : Pr
   rw [hstepEq] at hnew hinv hframe hnoB
   exact ⟨hcomm, _, happ, hnew, hroot, hinv, hframe, hnoB⟩
 
-/-- **Capability handoff preserves confinement (`coReceipt_capHandoff_preserves_confinement`):**
+/-- Capability handoff preserves confinement:
 Because `applyCoReceiptCapHandoff` routes strictly through `CapSys.delegateSlot`, an isolated
 component `G` stays closed across every accepted `CoReceipt` capability introduction. -/
 theorem coReceipt_capHandoff_preserves_confinement (G : PrincipalId → Prop) (S S' : CapSys)
@@ -616,7 +600,7 @@ theorem coReceipt_capHandoff_revoked_by_partyA (S : CapSys) (actorA recipientB :
     h.dstSlot cB cC h.child hB hBh hC hCroot hatt hholder hfree
   exact ⟨_, happ, hnone, hinv⟩
 
-/-- **Negative Tooth 4 (`tooth_coreceipt_handoff_wrong_recipient_refused`):**
+/-- Negative Tooth 4:
 If a `CoReceipt`'s `CapHandoff` addresses a different holder than the filling Party B,
 `applyCoReceiptCapHandoff` refuses (`none`). -/
 theorem tooth_coreceipt_handoff_wrong_recipient_refused (S : CapSys)
@@ -625,11 +609,11 @@ theorem tooth_coreceipt_handoff_wrong_recipient_refused (S : CapSys)
     applyCoReceiptCapHandoff S actorA recipientB co = none := by
   simp [applyCoReceiptCapHandoff, hco, hne]
 
-/-- **Negative Tooth 5 (`tooth_coreceipt_handoff_salt_mismatch_collision`):**
-If Party A and Party B open the SAME `portCommit` while binding DIFFERENT `CapHandoff` digests
+/-- Negative Tooth 5:
+If Party A and Party B open the same `portCommit` while binding DIFFERENT `CapHandoff` digests
 into their salted port commitments (`h₁.handoffDigest ≠ h₂.handoffDigest`), constructively
 exhibit EITHER a `ConcreteCollision HPort` OR a `ConcreteCollision HSalt` (zero hash-injectivity
-assumptions!). -/
+assumptions). -/
 def tooth_coreceipt_handoff_salt_mismatch_collision {X Z : Type}
     (HPort : ByteSeq → Anchor50) (HSalt : ByteSeq → Salt256)
     (RelA : X → List (BitVec 64) → Prop) (RelB : List (BitVec 64) → Z → Prop)
@@ -665,7 +649,7 @@ eight slots, so an observer does not learn `k`.
 * `assembleBatchCoReceipts_deltas?`: the joint's deltas are the makers' deltas, in order.
 * **`batchCoReceipt_conserves_and_zero_leakage`**: when the deltas balance, the joint commits and
   conserves every asset across all owners; every maker's membrane policy holds on that maker's
-  genuine hidden state under the one clearing vector, or the membrane hash collides; and every
+  hidden state under the one clearing vector, or the membrane hash collides; and every
   published residual circuit is the same whatever the hidden state and salt it was captured from.
 * **`batchCoReceipt_matcher_fee_conserves_and_enforces_maker_policies`**: when the matcher joins
   as one more half-turn credited a fee, the makers' net change is exactly minus that fee on its
@@ -730,7 +714,7 @@ structure BatchMaker (HMem : List UInt8 → Digest50) (tables : List (List Word6
 
 /-- **One maker's policy under the clearing vector.** A verified fill of the maker's residual
 membrane with `clearing` shows the maker's own unspecialized policy accepting on the maker's
-genuine hidden state with the same `clearing`, LUT-safe, or the membrane hash collides. -/
+hidden state with the same `clearing`, LUT-safe, or the membrane hash collides. -/
 theorem batchFill_policy_or_collision {HMem : List UInt8 → Digest50}
     {tables : List (List Word64)} (m : BatchMaker HMem tables) (clearing outputs : List Word64)
     (f : VerifiedBatchFill HMem tables m.half clearing outputs) :
@@ -761,7 +745,7 @@ every maker's membrane. If the makers' deltas balance, then
 
 1. the assembled joint commits, and for every `n` above every maker's owner index it conserves
    every asset across the `n` owners;
-2. for every maker, the maker's own policy accepts on the maker's genuine hidden state under the
+2. for every maker, the maker's own policy accepts on the maker's hidden state under the
    same `clearing`, LUT-safe, or the membrane hash collides;
 3. every maker's published residual circuit is the one captured from any hidden state and any
    salt: it carries nothing of the maker's state. -/
@@ -808,7 +792,7 @@ of its own to satisfy). If the deltas of the makers and the matcher balance, the
    across the `n` owners, the matcher included;
 2. the makers' own net change is exactly `-fee` on `feeAsset` and `0` on every other asset: what
    the matcher receives is the spread the makers' signed deltas give up, no more;
-3. for every maker, the maker's own policy accepts on the maker's genuine hidden state under the
+3. for every maker, the maker's own policy accepts on the maker's hidden state under the
    one `clearing` vector, LUT-safe, or the membrane hash collides: paying the matcher weakens no
    maker's limit;
 4. every maker's published residual circuit carries nothing of the maker's state. -/

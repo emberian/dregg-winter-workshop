@@ -1124,7 +1124,7 @@ theorem instSigTmB_sound (D : List LinkDefX) : (t : Term) → forgetAll (eraseTm
     exact ⟨trivial, instSigTmB_sound D x hft.2.2.1 h.2⟩
 
 /-- Check `LinkDAGWF` on a latest-first list `Dx` in linear time (building `sigMapOf` bottom-up
-via recursion so each entry checks its RHS/predicate against the suffix `rest`!). -/
+via recursion so each entry checks its RHS/predicate against the suffix `rest`). -/
 def dagWFG (laterC laterT : HashSet OTName) : List LinkDefX → Option (HashMap OTName HolType)
   | [] => some {}
   | .cdef c rhs :: rest =>
@@ -1515,7 +1515,7 @@ theorem tmTyMatchG_sound {g : Store} (hg : StoreOk g) :
 
 /-- Skeleton hash key of a term ignoring all type annotations (used only as an untrusted index
 to find candidate earlier exports for type-variable instantiation matching; `tmTyMatchG`
-verifies every match!). -/
+verifies every match). -/
 def skelKey : Term → UInt64
   | .mk _ (.const n _ _) => mixHash 1 (hash n)
   | .mk _ (.fvar n _) => mixHash 2 (hash n)
@@ -1588,8 +1588,8 @@ theorem matchHypsG_sound {g : Store} (hg : StoreOk g) :
       · exact hSubRest x hx
 
 /-- Check whether `y` covers `a` directly by id (fast `O(1)` path) or by polymorphic type
-instantiation (`tmTyMatchG` + `matchHypsG`), supporting BOTH hypothesis-free and multi-hypothesis
-sequents! -/
+instantiation (`tmTyMatchG` + `matchHypsG`), supporting both hypothesis-free and multi-hypothesis
+sequents. -/
 def coversSemF (y : XFThm) (a : XFAx) : Bool :=
   (y.c.id == a.c.id && y.hs.all fun h' => a.hs.any fun h => h'.id == h.id) ||
   match tmTyMatchG y.c a.c [] with
@@ -1601,7 +1601,7 @@ theorem coversSemF_sound {sy sa g : Store} (hg : StoreOk g) {y : XFThm} {a : XFA
     CoversF (forgetThm y.th) (forgetAx a.ax) := by
   simp only [coversSemF, Bool.or_eq_true, Bool.and_eq_true] at hc
   rcases hc with ⟨hcid, hhs⟩ | hpoly
-  · -- Exact match: use `σ0`!
+  · -- Exact match: use `σ0`.
     refine ⟨σ0, ?_, ?_⟩
     · have he := (id_eq_iff hg hy.1 ha.1).mp (eq_of_beq hcid)
       show tmTySubst σ0 (forgetAll y.th.concl) = forgetAll a.ax.concl
@@ -2276,7 +2276,7 @@ theorem linkFastSem_bool {arts : List (String × Report)}
         exact sat_mem (boolDefs_sat_linkModel hwf (noBaseRedefB_sound _ hnb) V)
           (List.mem_map_of_mem (f := fun b => (([] : List Term), b)) hbm)
 
-/-- **Consistency and general-model existence of a linked closure (`linkFastSem_bool_consistent`).**
+/-- Consistency and general-model existence of a linked closure.
 Composes `linkFastSem_bool` with `SelectModel.selectAx_sat_of_eps` and
 `SelectModel.exists_derivModel_of_sat`: whenever `linkFastSem` succeeds with only `bool_defs`
 axioms open and no base-constant redefinition (`noBaseRedefB Dx = true`), the theory formed by
@@ -2531,17 +2531,17 @@ of one of the 23 `StdBase`-verified axioms (`stdBaseAllAxioms`). -/
 def isStdBaseAxF (a : XFAx) : Bool :=
   stdBaseAllAxioms.any fun b => (tmTyMatchF b a.c []).isSome
 
-/-- Filter `u` down to ONLY the genuinely non-`StdBase` residual open axioms (discharging every
+/-- Filter `u` down to only the non-`StdBase` residual open axioms (discharging every
 `bool_defs` and `stdBaseExtraAxioms` instance whenever `noBaseRedefB Dx = true`). -/
 def residualOpenF (Dx : List LinkDefX) (u : List XFAx) : List XFAx :=
   if noBaseRedefB Dx then u.filter fun a => !(isStdBaseAxF a) else u
 
 /-- **Residual-axiom semantic linking & `SeqTrue` soundness beyond `bool_defs`**
-(`linkFastSem_residual_sound`): for ANY multi-article closure (including all 99 Pancake articles
+(`linkFastSem_residual_sound`): for any multi-article closure (including all 99 Pancake articles
 and 8 Candle articles where open axioms remain beyond `bool_defs`), `linkFastSem` discharges every
 constant definition, every `defineTypeOp` type definition, every resolved (including polymorphic
-multi-hypothesis!) cross-article import, and every `StdBase` axiom instance automatically.
-Assuming ONLY `Sat` of the explicit `residualOpenF Dx u` list, EVERY exported theorem of EVERY
+multi-hypothesis) cross-article import, and every `StdBase` axiom instance automatically.
+Assuming only `Sat` of the explicit `residualOpenF Dx u` list, every exported theorem of every
 article holds in `linkModel (eLD Dx) V` as `Sat` AND explicitly as `SeqTrue` (preserving every
 export's own `th.hyps` with zero silent hypotheses), and satisfies `InstSigTm (sigOf (eLD Dx))`
 so no defined or base constant ever hits a non-instance fallback. -/

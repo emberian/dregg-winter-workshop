@@ -5,44 +5,23 @@ import PanZk.Bushel.Spec
 import PanZk.Bushel.PrefixUmem
 import PanZk.Pool.Pool5SpendSlabEmit
 
-/-! # `PanZk.Bushel.Pool5CellBridge` — Unified `DRGPOOL5` Shielded Notes & `Bushel`/`Cell` `DeltaVec` Conservation Ports
+/-! # `PanZk.Bushel.Pool5CellBridge` — value between pool notes and cells
 
-Bridges the two parallel value worlds — `135 B` single-block `DRGPOOL5` (`DRGPN5`) shielded notes
-and stateful `Bushel` / `Cell` (`Umem` + `DeltaVec`) conservation ports — across `48`-byte salted
-`DRGLINK/BUS/v1` commitments:
+A cell and the shielded pool exchange value through a port: notes go in, notes come out, and the cell's balance
+changes by the difference.
 
-1. **Exact `135 B` `DRGPOOL5` Notes (`Pool5Note`) & Injective `AssetBridge`:**
-   - Every consumed or minted note commits via `PanZk.Pool.Pool5Spend.note5Commit` (`"DRGPN5\x01"`,
-     exact `135 B` single `Keccak-p[1600,12]` block, `Pool5Note.preimageBytes_eq_135`), with standard
-     value-port notes enforcing `appTag = [0, 0, 0, 0]` (`Pool5Note.isStandard`).
-   - `AssetBridge` maps each `Bushel` `AssetId` injectively to its 32-byte `DRGPOOL5` `asset_id`
-     (`4` 64-bit words), preventing cross-asset aliasing (`tooth_pool5_cell_cross_asset_laundering_rejected`).
-2. **48-Byte `DRGLINK/BUS/v1` Cross-World Port Binding (`drglinkBusCommit48`):**
-   - Exact 3-call `TurboShake12` commitment matching `panzk_zkvm::drglink_bus_commit48` bit-for-bit
-     with `domDrgLinkA = 0x2F4B4E494C475244#64`, `domDrgLinkB = 0x000031762F535542#64`, and
-     `schemaPool5CellPortV1 = 0x503543454C4C0001#64`.
-   - `drglinkBusCommit48_binding_or_collision`: zero hash-injectivity axioms — two witnesses sharing
-     a 48-byte `commit48` either carry the exact same `(schema, payload, salt)` or exhibit an explicit
-     concrete `Sponge64` collision among the 6 queried blocks.
-3. **`Pool5CellValuePort` Conservation & Zero-Inflation Theorems:**
-   - Sign convention aligned with `MixedJoint.Commits`: `cell_delta = bal_before - bal_after` is the
-     net flow released by the cell onto its conservation port (`< 0` when the cell absorbs value from
-     shielded notes into its `Umem` state; `> 0` when the cell disburses value into shielded notes).
-   - **Per-Asset Conservation Law (`Pool5CellValuePort.PortConserves`):**
-     `(sum(notes_in, a) : Int) + DeltaVec.net cellDeltas a = (sum(notes_out, a) : Int)` for every
-     `AssetId` `a`, and `sum(notes_in, aid) = sum(notes_out, aid)` for every unmapped `aid`.
-   - **`pool5_cell_port_delta_conservation`:** proves simultaneously:
-     1. Exact per-asset port conservation (`sum(notes_in) + cell_delta = sum(notes_out)`),
-     2. Exact zero-inflation global value invariance (`poolSupply' a + cellBal s' a = poolSupply a + cellBal s a`),
-     3. `Bushel` `MixedJoint.Commits` + invariant preservation `B.Inv p s'` + ledger `settle_conserves`,
-     4. Multi-turn inductive zero-inflation across arbitrary sequences of receive/mutate/payout turns
-        (`pool5_cell_port_seq_zero_inflation`).
-4. **Negative `#tooth` Refuters:**
-   - `tooth_pool5_cell_inflation_rejected`: `+1` change inflation strictly refused.
-   - `tooth_pool5_cell_cross_asset_laundering_rejected`: cross-asset swap without balancing cell delta strictly refused.
-   - `tooth_pool5_cell_nonstandard_appTag_rejected`: non-zero `appTag` note strictly refused.
-   - `tooth_pool5_cell_unmapped_shadow_mint_rejected`: minting on an unmapped 32-byte `assetId` strictly refused.
-   - `tooth_pool5_cell_wrong_bus48_payload_collision`: mismatched `DRGLINK/BUS/v1` payload yields a concrete `Sponge64` collision. -/
+* **Notes (`Pool5Note`).** Committed by `PanZk.Pool.Pool5Spend.note5Commit`, a 135-byte preimage in one block
+  (`Pool5Note.preimageBytes_eq_135`). A value-port note has `appTag = [0, 0, 0, 0]`. `AssetBridge` maps asset
+  identifiers to pool assets injectively.
+* **The port.** `drglinkBusCommit48` is the salted commitment of `panzk_zkvm::drglink_bus_commit48`. Two openings of
+  one commitment agree, or two of the six blocks collide (`drglinkBusCommit48_binding_or_collision`).
+* **Conservation (`Pool5CellValuePort.PortConserves`).** For every asset,
+  `sum(notes_in) + cell_delta = sum(notes_out)`, where `cell_delta = bal_before - bal_after` is what the cell releases,
+  the sign convention of `MixedJoint.Commits`; an unmapped asset passes through unchanged.
+  `pool5_cell_port_delta_conservation`: the port conserves, pool supply plus cell balance is constant, the joint
+  commits and keeps `B.Inv`. `pool5_cell_port_seq_zero_inflation`: the same over any sequence of turns.
+* **Refused.** One unit too much change, an asset swapped without a cell delta, a note with an `appTag`, a
+  mint of an unmapped asset; a wrong port payload gives a collision (the `tooth_pool5_cell_*` theorems). -/
 
 namespace PanZk.Bushel.Pool5CellBridge
 
@@ -68,10 +47,10 @@ def schemaPool5CellPortV1 : BitVec 64 := 0x503543454C4C0001#64
 /-- Domain tag for `canonicalPortPayload` (`"P5CPAY01"` LE). -/
 def domPool5CellPayload : BitVec 64 := 0x3130594150433550#64
 
-/-- **48-Byte `DRGLINK/BUS/v1` Full Binding or Concrete Sponge Collision:**
+/-- 48-Byte `DRGLINK/BUS/v1` Full Binding or Concrete Sponge Collision:
 Delegates directly to canonical `PanZk.Bushel.drglinkBusCommit48_or_collision`:
 two witnesses sharing a 48-byte `commit48` either carry identical `(schema, payload, salt)`
-OR exhibit an explicit collision among their queried sponge blocks. Zero hash-injectivity axioms! -/
+OR exhibit an explicit collision among their queried sponge blocks. Zero hash-injectivity axioms. -/
 theorem drglinkBusCommit48_binding_or_collision (H : Sponge64)
     (schema₁ schema₂ : BitVec 64) (p₁ s₁ p₂ s₂ : Hash256)
     (hEq : drglinkBusCommit48 H schema₁ p₁ s₁ = drglinkBusCommit48 H schema₂ p₂ s₂) :
@@ -121,12 +100,12 @@ def isStandard (n : Pool5Note) : Bool :=
 def commitment (n : Pool5Note) : List (BitVec 64) :=
   note5Commit n.assetId n.amount n.ownerRoot n.appTag n.salt
 
-/-- Every well-formed `Pool5Note` has a preimage of **exactly `135` bytes** (`1` rate block). -/
+/-- Every well-formed `Pool5Note` has a preimage of exactly `135` bytes (`1` rate block). -/
 theorem preimageBytes_eq_135 (n : Pool5Note) (hwf : n.WF) :
     note5Tag.length + 8 * (note5Words n.assetId n.amount n.ownerRoot n.appTag n.salt).length = 135 :=
   pool5Note_msg_bytes n.assetId n.ownerRoot n.appTag n.salt n.amount hwf.1 hwf.2.1 hwf.2.2.1 hwf.2.2.2
 
-/-- **Note-Commitment Binding:** two distinct well-formed `Pool5Note`s with the same `DRGPN5`
+/-- Note-Commitment Binding: two distinct well-formed `Pool5Note`s with the same `DRGPN5`
 commitment exhibit an explicit single-block `TurboSHAKE256` `TraceCollision`. -/
 theorem distinct_openings_collision (n₁ n₂ : Pool5Note)
     (hwf₁ : n₁.WF) (hwf₂ : n₂.WF)
@@ -249,12 +228,12 @@ def Pool5NoteSpendWitness.ValidSpend (depth : Nat) (poolRoot poolScope : List (B
 
 namespace Pool5CellValuePort
 
-/-- **Per-Asset Conservation Predicate (`sum(notes_in) + cell_delta = sum(notes_out)`):**
+/-- Per-Asset Conservation Predicate (`sum(notes_in) + cell_delta = sum(notes_out)`):
 1. For every `Bushel` `AssetId` `a`:
    `(sum(notes_in, a) : Int) + DeltaVec.net cellDeltas a = (sum(notes_out, a) : Int)` (over exact
-   integers `Int` — zero 64-bit wraparound inflation!).
+   integers `Int` — zero 64-bit wraparound inflation).
 2. For every 32-byte `DRGPOOL5` asset `aid` outside the image of `bridge.toPool5`:
-   `rawAssetSum notesIn aid = rawAssetSum notesOut aid` (no unmapped shadow-asset minting!). -/
+   `rawAssetSum notesIn aid = rawAssetSum notesOut aid` (no unmapped shadow-asset minting). -/
 def PortConserves (bridge : AssetBridge) (p : Pool5CellValuePort) : Prop :=
   (∀ a : AssetId,
     (assetNotesSum bridge p.notesIn a : Int) + DeltaVec.net p.cellDeltas a =
@@ -279,9 +258,9 @@ def absorbWords (H : Sponge64) (acc : Hash256) : List (BitVec 64) → Hash256
   | w0 :: w1 :: w2 :: w3 :: rest =>
     absorbWords H (H (acc.1, acc.2.1, acc.2.2.1, acc.2.2.2, w0, w1, w2, w3)) rest
 
-/-- Canonical serialization of EVERY public boundary field of a `Pool5CellValuePort`:
+/-- Canonical serialization of every public boundary field of a `Pool5CellValuePort`:
 `(cellId, preStateCommit, postStateCommit, poolRoot, poolScope, cellDeltas, inNullifiers,
-outCommitments)` — eliminates arbitrary caller-supplied `payloadOf` functions! -/
+outCommitments)` — eliminates arbitrary caller-supplied `payloadOf` functions. -/
 def canonicalPayloadWords (p : Pool5CellValuePort) : List (BitVec 64) :=
   let hdr : List (BitVec 64) :=
     [domPool5CellPayload, p.cellId.1] ++ digest50To7Words p.cellId.2 ++
@@ -311,7 +290,7 @@ def toDrgLinkPort (H : Sponge64) (salt : Hash256)
 - Authenticated per-input `Pool5NoteSpendWitness` matching `p.notesIn` and `p.inNullifiers`
   (ownership, `QuadMemberAt`, `note5Nullifier`, global `spentNullifiers` freshness, local `Nodup`),
 - Every output note well-formed (`135 B`), standard, nonzero commitment, pairwise distinct (`Nodup`),
-  and fresh against `existingCommitments` (blocking duplicate-commitment double-nullifier mints!),
+  and fresh against `existingCommitments` (blocking duplicate-commitment double-nullifier mints),
 - Nonzero `salt ≠ (0, 0, 0, 0)`, `p.busSchema = schemaPool5CellPortV1`, and exact canonical
   `busCommit48 = drglinkBusCommit48 H p.busSchema (p.canonicalPayload H) salt`. -/
 def Valid (bridge : AssetBridge) (H : Sponge64) (depth : Nat)
@@ -349,8 +328,8 @@ def conservesForListB (bridge : AssetBridge) (registered : List AssetId)
   allDeltasRegistered && allInRegistered && allOutRegistered && eachAssetConserves
 
 /-- Soundness of the executable conservation checker `conservesForListB`: whenever it returns
-`true`, the universal `PortConserves bridge p` property holds for EVERY `AssetId` and EVERY
-32-byte `DRGPOOL5` `asset_id`! -/
+`true`, the universal `PortConserves bridge p` property holds for every `AssetId` and every
+32-byte `DRGPOOL5` `asset_id`. -/
 theorem conservesForListB_sound (bridge : AssetBridge) (registered : List AssetId)
     (p : Pool5CellValuePort) (h : p.conservesForListB bridge registered = true) :
     p.PortConserves bridge := by
@@ -435,9 +414,9 @@ def EncodesPoolPortFlow (bridge : AssetBridge) (port : Pool5CellValuePort)
     DeltaVec.net poolDeltas a =
       (assetNotesSum bridge port.notesIn a : Int) - (assetNotesSum bridge port.notesOut a : Int)
 
-/-- **Port Balance Equivalence (`pool5_port_balanced_iff_conserves`):**
+/-- Port Balance Equivalence:
 Whenever `poolDeltas` encodes `sum(notes_in) - sum(notes_out)` per asset, the `MixedJoint` delta
-vector `port.cellDeltas ++ poolDeltas` is `Balanced` **if and only if**
+vector `port.cellDeltas ++ poolDeltas` is `Balanced` if and only if
 `∀ a, (sum(notes_in, a) : Int) + DeltaVec.net port.cellDeltas a = (sum(notes_out, a) : Int)`. -/
 theorem pool5_port_balanced_iff_conserves (bridge : AssetBridge) (port : Pool5CellValuePort)
     (poolDeltas : DeltaVec) (hEnc : EncodesPoolPortFlow bridge port poolDeltas) :
@@ -486,7 +465,7 @@ theorem Pool5CellValuePort.valid_notesIn_wf {bridge : AssetBridge} {H : Sponge64
   have hvs := hWits (w, nf) hmem
   exact ⟨hvs.1, hvs.2.1⟩
 
-/-- **Main Conservation Theorem (`pool5_cell_port_delta_conservation`):**
+/-- Main Conservation Theorem:
 For any stateful `BushelSpec` `B` with state commitment `HState`, faithful `Umem` balance
 accounting `CellBalanceAccounting B cellBal`, injective `AssetBridge` `bridge`, and fully
 authenticated `DRGLINK/BUS/v1`-linked `Pool5CellValuePort` `port` (checking `knownRoots`,
@@ -501,7 +480,7 @@ self-bound transition `B.step c params s op = .accepted (s', port.cellDeltas)`:
 3. **Invariant Preservation, `ValidJoint` & Ledger Conservation:**
    `B.Inv params s'`, AND for any `poolDeltas` encoding the `DRGPOOL5` port flow together with
    a valid `PrivLegOpening` for the pool leg, the 2-leg `MixedJoint` `[cellLeg, poolLeg]`
-   satisfies BOTH `MixedJoint.ValidJoint j` AND `MixedJoint.Commits j` and conserves every asset;
+   satisfies both `MixedJoint.ValidJoint j` AND `MixedJoint.Commits j` and conserves every asset;
 4. **Exact `135 B` Preimage Length:**
    every input and output `DrgPool5Note` has exact `135 B` single-block preimage length. -/
 theorem pool5_cell_port_delta_conservation
@@ -630,8 +609,8 @@ inductive Pool5CellTrace (B : BushelSpec) (HState : B.State → Digest50)
       Pool5CellTrace B HState bridge HBus depth params st₁ st₂ →
       Pool5CellTrace B HState bridge HBus depth params st₀ st₂
 
-/-- **Inductive Multi-Turn Zero-Inflation & Monotonic Nullifier-Set Theorem (`pool5_cell_port_seq_zero_inflation`):**
-Across ANY finite sequence of verified `Pool5CellTurn` transitions:
+/-- Inductive Multi-Turn Zero-Inflation & Monotonic Nullifier-Set Theorem:
+Across any finite sequence of verified `Pool5CellTurn` transitions:
 1. `B.Inv params stₙ.cellState` holds;
 2. `∀ a, stₙ.poolSupply a + cellBal stₙ.cellState a = st₀.poolSupply a + cellBal st₀.cellState a`;
 3. `spentNullifiers` and `existingCommitments` grow monotonically (no spent nullifier is ever cleared). -/
@@ -677,7 +656,7 @@ theorem pool5_cell_port_seq_zero_inflation
       rw [hCms]
       exact List.mem_append_right _ hcm
 
-/-- **Spatial Blind-Frame Preservation Across Shielded Value Turns:**
+/-- Spatial Blind-Frame Preservation Across Shielded Value Turns:
 Updating an active `Umem` leaf at `pActive` (e.g. an escrow/treasury cell's balance page) while
 blinding any spatially disjoint `pFrame` (`pActive.Disjoint pFrame`) leaves the `Digest50` root
 identical to the unblinded tree before AND after the `Pool5CellValuePort` step. -/
@@ -708,10 +687,10 @@ private def mkTestNote (aid : List (BitVec 64)) (amt : BitVec 64)
   appTag := appTag
   salt := [5#64, 6#64, 7#64]
 
-/-- **Negative Tooth 1 (`tooth_pool5_cell_inflation_rejected`):**
+/-- Negative Tooth 1:
 A cell receiving a `1,000` shielded `DRGPOOL5` note, absorbing `600` into its `Umem` balance
-(`cell_delta = -600`), and attempting to mint `401` change (`+1` atomic unit inflation!) is
-strictly refused by BOTH `PortConserves` and the executable checker `conservesForListB`. -/
+(`cell_delta = -600`), and attempting to mint `401` change (`+1` atomic unit inflation) is
+strictly refused by both `PortConserves` and the executable checker `conservesForListB`. -/
 #tooth tooth_pool5_cell_inflation_rejected :
     let asset : AssetId := 1#64
     let aid := testBridge.toPool5 asset
@@ -738,7 +717,7 @@ strictly refused by BOTH `PortConserves` and the executable checker `conservesFo
       DeltaVec.net] at h1
   · decide
 
-/-- **Negative Tooth 2 (`tooth_pool5_cell_cross_asset_laundering_rejected`):**
+/-- Negative Tooth 2:
 Consuming a `1,000` shielded note of `Asset 1` and minting a `1,000` shielded note of `Asset 2`
 with zero cell deltas (`cellDeltas = []`) is strictly rejected — assets can never cross-credit. -/
 #tooth tooth_pool5_cell_cross_asset_laundering_rejected :
@@ -767,7 +746,7 @@ with zero cell deltas (`cellDeltas = []`) is strictly rejected — assets can ne
       DeltaVec.net] at h1
   · decide
 
-/-- **Negative Tooth 3 (`tooth_pool5_cell_nonstandard_appTag_rejected`):**
+/-- Negative Tooth 3:
 A typed `DRGPOOL5` note (`appTag ≠ [0, 0, 0, 0]`, e.g. a `ShieldedCoReceipt` or `PayWord` note)
 cannot pass `Pool5Note.isStandard` to bypass its typed circuit through a standard value port. -/
 #tooth tooth_pool5_cell_nonstandard_appTag_rejected :
@@ -775,7 +754,7 @@ cannot pass `Pool5Note.isStandard` to bypass its typed circuit through a standar
     typedNote.isStandard = false := by
   decide
 
-/-- **Negative Tooth 4 (`tooth_pool5_cell_unmapped_shadow_mint_rejected`):**
+/-- Negative Tooth 4:
 Minting a `500` note on an unmapped 32-byte `assetId` (outside `testBridge.toPool5`'s image) with
 empty `cellDeltas` is strictly rejected by `PortConserves` and `conservesForListB`. -/
 #tooth tooth_pool5_cell_unmapped_shadow_mint_rejected :
@@ -805,9 +784,9 @@ empty `cellDeltas` is strictly rejected by `PortConserves` and `conservesForList
     simp [rawAssetSum, mkTestNote] at h2
   · decide
 
-/-- **Negative Tooth 5 (`tooth_pool5_cell_wrong_bus48_payload_collision`):**
+/-- Negative Tooth 5:
 If a forged `Pool5CellValuePort` payload `p₂ ≠ p₁` claims the identical 48-byte `DRGLINK/BUS/v1`
-commitment `commit48`, it constructively exhibits a concrete `Sponge64` collision! -/
+commitment `commit48`, it constructively exhibits a concrete `Sponge64` collision. -/
 #tooth tooth_pool5_cell_wrong_bus48_payload_collision :
     ∀ (H : Sponge64) (schema₁ schema₂ : BitVec 64) (p₁ s₁ p₂ s₂ : Hash256),
       p₁ ≠ p₂ →
@@ -819,7 +798,7 @@ commitment `commit48`, it constructively exhibits a concrete `Sponge64` collisio
   · exact absurd hp hne
   · exact hColl
 
-/-- **Negative Tooth 6 (`tooth_pool5_unknown_root_and_zero_salt_rejected`):**
+/-- Negative Tooth 6:
 A `Pool5CellValuePort` citing an unknown `poolRoot` OR a zero `busSalt` is strictly rejected by
 `Valid` even when its arithmetic balances. -/
 #tooth tooth_pool5_unknown_root_and_zero_salt_rejected :
@@ -831,10 +810,10 @@ A `Pool5CellValuePort` citing an unknown `poolRoot` OR a zero `busSalt` is stric
   intro bridge H depth knownRoots spent existing inWits salt p
   exact ⟨fun hNotMem hV => hNotMem hV.2.1, fun hV => hV.2.2.2.2.2.2.2.2.2.2.1 rfl⟩
 
-/-- **Negative Tooth 7 (`tooth_pool5_wrong_nullifier_or_replayed_nullifier_rejected`):**
-A `Pool5CellValuePort` whose claimed nullifier `nf` either does NOT equal `note5Nullifier` of its
+/-- Negative Tooth 7:
+A `Pool5CellValuePort` whose claimed nullifier `nf` either does not equal `note5Nullifier` of its
 witness OR already appears in `spentNullifiers` is strictly rejected by `Valid` — closing both
-single-turn fabrication (`C2`) and cross-turn replay (`C3`)! -/
+single-turn fabrication and cross-turn replay. -/
 #tooth tooth_pool5_wrong_nullifier_or_replayed_nullifier_rejected :
     ∀ (bridge : AssetBridge) (H : Sponge64) (depth : Nat)
       (knownRoots spent existing : List (List (BitVec 64)))
@@ -854,7 +833,7 @@ single-turn fabrication (`C2`) and cross-turn replay (`C3`)! -/
   · exact hNe hNfEq
   · exact hNotSpent hMem
 
-/-- **Negative Tooth 8 (`tooth_pool5_duplicate_commitment_rejected`):**
+/-- Negative Tooth 8:
 Attempting to mint an output note whose `DRGPN5` commitment already exists in `existingCommitments`
 (or duplicating the same commitment twice in `notesOut`) is strictly rejected by `Valid`. -/
 #tooth tooth_pool5_duplicate_commitment_rejected :

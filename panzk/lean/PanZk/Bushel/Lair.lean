@@ -8,35 +8,24 @@ import PanZk.Bushel.Pool5CellBridge
 import PanZk.Bushel.Soonvar
 
 /-!
-# `PanZk.Bushel.Lair` — Sovereign Private Execution & Confinement Home Hosting `1..N` `Cell`s
+# `PanZk.Bushel.Lair` — a private host of cells
 
-Canonical DreggOS ontology consolidation (unifying `BushelHost`, `CapTpVat`, `Pool5CellValuePort`,
-and `Soonvar` / `SoonTable`):
+A `Lair` hosts cells, keeps a latch on what it has signed, and exports capabilities.
 
-1. **`Lair` (`LairId`, `Lair`) & Single Typed `Cell` Namespace (`CellId = (BushelId, ObjectName)`):**
-   - Hosts `1..N` membrane-bounded durable `Cell`s over `PrefixRadixUmem`, strictly enforcing ONE
-     typed `CellKind` (`.tab | .classInstance | .peerCohort | .agent`) per `CellId` (closing
-     `H-11`: no mixed-kind collisions, no epoch-0 target overwrites!).
-   - **`BeltLatch` (Monotonic Outbound Anti-Equivocation):**
-     Every outbound `Lair` turn/receipt commits `(lairId, seq, prevHead, payloadDigest)` and
-     strictly advances `seq`; any two distinct messages signed at the same `(lairId, seq)` form
-     a self-proving `EquivocationProof` (`beltLatch_honest_never_equivocates`).
-2. **`Anchorcall` (Lair → Anchor Downcalls) & `Powercall` (External Contract → Lair Upcalls):**
-   - `Anchorcall`: `.readRoots | .burnNullifiers | .emitCommits | .hostIo`.
-   - `Powercall`: `.consumePort` (sync) and `.sendAsync` (offer-safe callback returning a
-     constrained `SoonId` allocated in the Lair's `SoonTable`).
-3. **Authenticated `SwissCap` Export Registry (`H10`):**
-   - `Lair.invokeSwissCap` requires membership in `lair.exports`, exact `hostLair`, exact
-     `DrgLinkPort`, live `MembraneRegistry`, AND a live `AuthCtx` whose caveats are discharged
-     under strict `AuthCtx.consumeUsedDischarges` (refusing forged unexported `SwissCap`s, expired
-     grants, and unmet caveats!).
-4. **Authorized Cell Migration (`H15`, `H-11`), `AuthorizedCellTurn` (`C-1`, `F-1`), & Non-Self-Finding
-   Bond Slashing (`H14`):**
-   - `Lair.freezeCell` requires a self-bound `AuthCtx` acting for the cell's controller
-     (`ctx.actsForSelf cellId.toTarget 0 = cell.controller`);
-   - `Lair.activateCell` requires a **vacant** target `CellId` and exact class-metadata match;
-   - `Lair.slashBond` requires `finder ≠ worker` so the worker's net forfeiture is strictly `bond`
-     (`≥ valueAtRisk`), closing the `finder = worker` `9 < 10` bond loophole (`H14`)!
+* **Cells.** `CellId = (BushelId, ObjectName)`, and each identifier has one `CellKind`
+  (`.tab | .classInstance | .peerCohort | .agent`), so two kinds cannot share a name.
+* **`BeltLatch`.** An outgoing turn or receipt commits `(lairId, seq, prevHead, payloadDigest)` and advances `seq`.
+  Two different messages signed at one `(lairId, seq)` are `EquivocationEvidence`; the messages a latch emits have one
+  payload per `seq` (`HistoryUnique`, `emit_preserves_historyUnique`).
+* **Calls.** `Anchorcall` goes down to the anchor (`.readRoots | .burnNullifiers | .emitCommits | .hostIo`).
+  `Powercall` comes up from a contract: `.consumePort`, or `.sendAsync`, which allocates a `SoonId` in the
+  lair's `SoonTable`.
+* **Exports.** `Lair.invokeSwissCap` requires the capability in `lair.exports`, with the same host and
+  `DrgLinkPort`, a live membrane, and an `AuthCtx` whose caveats are discharged (`AuthCtx.consumeUsedDischarges`).
+* **Migration.** `Lair.freezeCell` needs an `AuthCtx` acting for the cell's controller; `Lair.activateCell` needs
+  a vacant identifier and matching class metadata.
+* **Bonds.** `Lair.slashBond` requires `finder ≠ worker`: otherwise a worker would collect the finder's
+  reward out of its own bond (`slashBond_full_worker_loss`).
 -/
 
 namespace PanZk.Bushel.Lair
@@ -54,7 +43,7 @@ set_option autoImplicit false
 /-- Sovereign private execution & confinement home identifier. -/
 abbrev LairId := Nat
 
-/-- Strict single-kind tag per `CellId = (BushelId, ObjectName)` (closing `H-11`). -/
+/-- Strict single-kind tag per `CellId = (BushelId, ObjectName)`. -/
 inductive CellKind where
   | tab
   | classInstance
@@ -105,8 +94,8 @@ theorem init_historyUnique (lairId : LairId) (g : Digest50) :
     (init lairId g).HistoryUnique :=
   And.intro (fun _ h => nomatch h) List.nodup_nil
 
-/-- **Monotonic Anti-Equivocation Preservation:** every `BeltLatch.emit` preserves `HistoryUnique`,
-so an honest monotonic `BeltLatch` can NEVER emit two distinct payloads at the same `seq`! -/
+/-- Monotonic Anti-Equivocation Preservation: every `BeltLatch.emit` preserves `HistoryUnique`,
+so an honest monotonic `BeltLatch` can never emit two distinct payloads at the same `seq`. -/
 theorem emit_preserves_historyUnique (H : Digest50 → Nat → Digest50 → Digest50)
     (latch : BeltLatch) (p : Digest50) (hU : latch.HistoryUnique) :
     (emit H latch p).1.HistoryUnique ∧
@@ -176,14 +165,14 @@ structure CellRecord where
   deriving DecidableEq, Repr
 
 /-- Authoritative export entry stored on the exporting `Lair` (closing `H10` — raw `SwissCap`s
-not present in `Lair.exports` are strictly uninvokable!). -/
+not present in `Lair.exports` are strictly uninvokable). -/
 structure LairExportEntry where
   swissId : Nat
   cap : SwissCap
   port : DrgLinkPort
   deriving DecidableEq, Repr
 
-/-- Bond escrow record for optimistic verification (closing `H14` — `finder ≠ worker`!). -/
+/-- Bond escrow record for optimistic verification (closing `H14` — `finder ≠ worker`). -/
 structure BondRecord where
   worker : PrincipalId
   bond : Nat
@@ -216,21 +205,21 @@ def findCell (lair : Lair) (cid : CellId) : Option CellRecord :=
 def hasCell (lair : Lair) (cid : CellId) : Bool :=
   lair.cells.any fun c => c.cellId == cid
 
-/-- Register a fresh `Cell` inside `lair`, strictly enforcing ONE typed `CellKind` per `CellId`
-(closing `H-11`: refuses any duplicate `CellId` regardless of kind!). -/
+/-- Register a fresh `Cell` inside `lair`, strictly enforcing one typed `CellKind` per `CellId`
+(closing `H-11`: refuses any duplicate `CellId` regardless of kind). -/
 def openCell (lair : Lair) (rec : CellRecord) : Option Lair :=
   if lair.hasCell rec.cellId then
     none
   else
     some { lair with cells := rec :: lair.cells }
 
-/-- Authenticated `SwissCap` invocation on `lair` (closing `H10` & `H21`):
+/-- Authenticated `SwissCap` invocation on `lair`:
 1. `cap.hostVat = lair.lairId`,
 2. Exact match against authoritative `lair.exports` entry (matching `swissId`, `cap`, and `port`),
 3. All membranes live in `reg`,
 4. Self-bound `AuthCtx` (`ctx.target = target`, live grant + caveats discharged, `ctx.grant = cap.grant`),
 5. Operation bit permitted and `RegionScope` covers `(target, activePrefix)`,
-6. Atomically consumes ONLY used discharges via `ctx.consumeUsedDischarges`! -/
+6. Atomically consumes only used discharges via `ctx.consumeUsedDischarges`. -/
 def invokeSwissCap (lair : Lair) (reg : MembraneRegistry) (cap : SwissCap)
     (presentedPort : DrgLinkPort) (ctx : AuthCtx) (target : Target)
     (activePrefix : BitPrefix) (opBit : Nat) : Option Lair :=
@@ -253,10 +242,10 @@ def invokeSwissCap (lair : Lair) (reg : MembraneRegistry) (cap : SwissCap)
       else
         none
 
-/-- Authorized migration freeze (closing `H15`): freezes `cid` toward `destLair` ONLY when:
+/-- Authorized migration freeze: freezes `cid` toward `destLair` only when:
 1. `cid` exists on `lair` and is not already frozen;
 2. `ctx` is self-bound to `cid.toTarget`, acts for `cell.controller` (`actsForSelf`), and
-   its used discharges consume cleanly without replay! -/
+   its used discharges consume cleanly without replay. -/
 def freezeCell (lair : Lair) (cid : CellId) (destLair : LairId) (ctx : AuthCtx) : Option Lair :=
   match lair.findCell cid with
   | none => none
@@ -275,9 +264,9 @@ def freezeCell (lair : Lair) (cid : CellId) (destLair : LairId) (ctx : AuthCtx) 
           if c.cellId == cid then { c with frozenTo := some destLair } else c
         some { lair with cells := cells', consumedDischarges := consumed' }
 
-/-- Authorized migration activation on target `Lair` (closing `H-11`):
+/-- Authorized migration activation on target `Lair`:
 strictly requires the target `CellId` to be **VACANT** on `destLair` (never overwriting an existing
-live cell even at epoch 0!), requires `snapshot.frozenTo = some destLair.lairId`, and advances
+live cell even at epoch 0), requires `snapshot.frozenTo = some destLair.lairId`, and advances
 `epoch := snapshot.epoch + 1` with `frozenTo := none`. -/
 def activateCell (destLair : Lair) (snapshot : CellRecord) (expectedClassVk : Digest50) :
     Option Lair :=
@@ -294,7 +283,7 @@ def activateCell (destLair : Lair) (snapshot : CellRecord) (expectedClassVk : Di
 
 /-- Handle an external `Powercall` upcall into `lair`:
 - `.sendAsync` allocates the offer-safe callback `Soonvar` in `lair.soons` (returning updated `Lair`
-  and its allocated `SoonId`, rejecting duplicate `SoonId`s or revoked membranes!). -/
+  and its allocated `SoonId`, rejecting duplicate `SoonId`s or revoked membranes). -/
 def handlePowercall (lair : Lair) (reg : MembraneRegistry) (pc : Powercall) :
     Option (Lair × Option SoonId) :=
   match pc with
@@ -327,7 +316,7 @@ def AuthorizedCellTurn (B : BushelSpec) (HState : B.State → Digest50)
     (∃ consumed', ctx.consumeUsedDischarges lair.consumedDischarges cid.toTarget = some consumed')
 
 /-- Grief-repellent bond slashing (closing `H14` — prohibits `finder = worker` self-finding so the
-worker's net bond forfeiture is the full `b.bond ≥ b.valueAtRisk`!). -/
+worker's net bond forfeiture is the full `b.bond ≥ b.valueAtRisk`). -/
 def slashBond (b : BondRecord) (finder : PrincipalId) : Option (Nat × Nat) :=
   if finder = b.worker then
     none
@@ -338,9 +327,9 @@ def slashBond (b : BondRecord) (finder : PrincipalId) : Option (Nat × Nat) :=
     let burned := b.bond - finderReward
     some (finderReward, burned)
 
-/-- **Full Author Forfeiture Theorem (`slashBond_full_worker_loss`):**
+/-- Full Author Forfeiture Theorem:
 Whenever `slashBond b finder = some (reward, burned)`, `finder ≠ b.worker`, `reward + burned = b.bond`,
-and the worker's net bond loss is the full `b.bond ≥ b.valueAtRisk`! -/
+and the worker's net bond loss is the full `b.bond ≥ b.valueAtRisk`. -/
 theorem slashBond_full_worker_loss {b : BondRecord} {finder : PrincipalId} {reward burned : Nat}
     (h : slashBond b finder = some (reward, burned)) :
     finder ≠ b.worker ∧ reward + burned = b.bond ∧ b.valueAtRisk ≤ b.bond := by
@@ -367,9 +356,9 @@ private def sampleCell (cid : CellId) (kind : CellKind) (ctrl : PrincipalId) : C
   epoch := 0
   frozenTo := none
 
-/-- **Negative Tooth 1 (`tooth_forged_unexported_swisscap_rejected`):**
-Closing `H10`: a freshly constructed `SwissCap` NOT registered in `lair.exports` is strictly
-rejected by `Lair.invokeSwissCap` even when its membranes are empty and its `AuthCtx` is live! -/
+/-- Negative Tooth 1:
+Closing `H10`: a freshly constructed `SwissCap` not registered in `lair.exports` is strictly
+rejected by `Lair.invokeSwissCap` even when its membranes are empty and its `AuthCtx` is live. -/
 #tooth tooth_forged_unexported_swisscap_rejected :
     let lair := Lair.empty 1 0#400
     let target : Target := ⟨10#64, 1#400⟩
@@ -386,7 +375,7 @@ rejected by `Lair.invokeSwissCap` even when its membranes are empty and its `Aut
       (AuthCtx.self 5#64 target 10#64) target [] 0 = none := by
   decide
 
-/-- **Negative Tooth 2 (`tooth_unauthorized_migration_freeze_rejected`):**
+/-- Negative Tooth 2:
 Closing `H15`: an attacker (`caller = 2#64`) cannot freeze a cell controlled by `1#64`, and a
 context targeting a sibling cell (`⟨10, 2⟩`) cannot freeze `⟨10, 1⟩`. -/
 #tooth tooth_unauthorized_migration_freeze_rejected :
@@ -399,11 +388,11 @@ context targeting a sibling cell (`⟨10, 2⟩`) cannot freeze `⟨10, 1⟩`. -/
     (lairOpt >>= fun lair => lair.freezeCell cid 2 (AuthCtx.self 1#64 sib 10#64)) = none := by
   decide
 
-/-- **Negative Tooth 3 (`tooth_mixed_kind_and_occupied_target_migration_rejected`):**
+/-- Negative Tooth 3:
 Closing `H-11`:
 1. Opening a `.classInstance` on a `CellId` already occupied by a `.tab` is strictly refused;
 2. Activating a frozen snapshot onto a destination `Lair` where `CellId` is already occupied
-   (even at equal epoch `0`!) is strictly refused! -/
+   (even at equal epoch `0`) is strictly refused. -/
 #tooth tooth_mixed_kind_and_occupied_target_migration_rejected :
     let cid : CellId := (10#64, 1#400)
     let tabCell := sampleCell cid .tab 1#64
@@ -415,9 +404,9 @@ Closing `H-11`:
     (destOpt >>= fun destLair => destLair.activateCell frozenSnap 77#400) = none := by
   decide
 
-/-- **Negative Tooth 4 (`tooth_worker_self_finding_bond_slash_rejected`):**
+/-- Negative Tooth 4:
 Closing `H14`: `finder = worker` with `bond = valueAtRisk = 10` is strictly refused (`none`),
-closing the 9-vs-10 net-forfeiture loophole! -/
+closing the 9-vs-10 net-forfeiture loophole. -/
 #tooth tooth_worker_self_finding_bond_slash_rejected :
     let b : BondRecord := { worker := 42#64, bond := 10, valueAtRisk := 10 }
     Lair.slashBond b 42#64 = none ∧

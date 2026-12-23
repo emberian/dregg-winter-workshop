@@ -491,7 +491,7 @@ private theorem list_map_pair_eq {α β γ δ : Type} (f₁ : α → γ) (f₂ :
     simp only [List.map_cons, List.cons.injEq] at h1 h2 ⊢
     exact ⟨Prod.ext h1.1 h2.1, list_map_pair_eq f₁ f₂ g₁ g₂ xs ys h1.2 h2.2⟩
 
-/-- **The verifier of a ZK sparse turn (`apply_sparse_merkle_turn_zk`).** Unlike `sparseVerify`,
+/-- The verifier of a ZK sparse turn. Unlike `sparseVerify`,
 this verifier does not receive the full `post` vector or evaluate `BushelProg.run` in the clear:
 it checks the cell openings against `preRoot`, checks that `entries` names the exact written
 cells of `op`, and folds `entries` to `postRoot`. Consistency of the written words with the
@@ -529,7 +529,7 @@ structure SparseZkWitness (op : SparseBushelOp) (revealedMask : Nat → Bool)
     (writtenCells op.sg op.prog).map fun j =>
       w ((progCircuit op.sg op.prog).outputOffset + ((progLayout op.sg op.prog).nvars + j))
 
-/-- **ZK Sparse Merkle `WPRG` soundness (`sparseBushelOp_zk_turn_sound`):**
+/-- ZK Sparse Merkle `WPRG` soundness:
 When `sparseVerifyZk` accepts the openings and written update entries against the root of `store`
 and a sound hiding `WPRG` proof yields a `SparseZkWitness` (leaving unrevealed arguments, `tmp`
 slots, and interior circuit wires private), then either the Merkle hashes collide, OR there exist

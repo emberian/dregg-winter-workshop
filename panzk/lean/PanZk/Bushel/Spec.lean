@@ -76,7 +76,7 @@ abbrev Block64 :=
 /-- Abstract 64-byte -> 32-byte `TurboShake12` compression function. -/
 abbrev Sponge64 := Block64 → Hash256
 
-/-- Trace-scoped collision witness among finite block set `Q` (never vacuous global injectivity!). -/
+/-- Trace-scoped collision witness among finite block set `Q` (never vacuous global injectivity). -/
 def CollisionAmong (H : Sponge64) (Q : Block64 → Prop) : Prop :=
   ∃ b₁ b₂ : Block64, Q b₁ ∧ Q b₂ ∧ b₁ ≠ b₂ ∧ H b₁ = H b₂
 
@@ -109,7 +109,7 @@ def drglinkBusCommit48Blocks (H : Sponge64) (schema : BitVec 64)
     (sh.1, sh.2.1, sh.2.2.1, sh.2.2.2, payload.1, payload.2.1, payload.2.2.1, payload.2.2.2)
   [b1, b2]
 
-/-- Constructive binding-or-collision for `drglinkBusCommit48` (zero hash-injectivity axioms!). -/
+/-- Constructive binding-or-collision for `drglinkBusCommit48` (zero hash-injectivity axioms). -/
 theorem drglinkBusCommit48_or_collision (H : Sponge64)
     (schema₁ schema₂ : BitVec 64) (p₁ s₁ p₂ s₂ : Hash256)
     (hEq : drglinkBusCommit48 H schema₁ p₁ s₁ = drglinkBusCommit48 H schema₂ p₂ s₂) :
@@ -230,10 +230,10 @@ def mkCanonical (H : Sponge64) (dir : DrgLinkPortDir)
     liftedCommit48 := lift48
     commit50 := digest48ToDigest50 c48 }
 
-/-- **Unified `DRGLINK/BUS/v1` Binding or Finite Sponge Collision (`commit50` & `commit48`):**
+/-- Unified `DRGLINK/BUS/v1` Binding or Finite Sponge Collision (`commit50` & `commit48`):
 Two canonically built `DrgLinkPort`s with equal `commit50` (or equal `commit48`) carry identical
 `(schema, payload, salt)` OR exhibit an explicit finite `CollisionAmong H` over their 4 queried
-sponge blocks. Zero hash-injectivity axioms! -/
+sponge blocks. Zero hash-injectivity axioms. -/
 theorem mkCanonical_commit50_binding_or_collision (H : Sponge64)
     (d₁ d₂ : DrgLinkPortDir) (schema₁ schema₂ : BitVec 64)
     (p₁ s₁ p₂ s₂ : Hash256)
@@ -600,7 +600,7 @@ theorem inv_reachable (p : B.Params) (os : List B.Call) (s' : B.State) (ds : Del
     (h : B.run p (B.init p) os = some (s', ds)) : B.Inv p s' :=
   B.inv_run p os _ _ _ (B.inv_init p) h
 
-/-- One bushel step that ALSO enforces one-shot strict discharge consumption (`AuthCtx.consumeUsedDischarges`),
+/-- One bushel step that also enforces one-shot strict discharge consumption (`AuthCtx.consumeUsedDischarges`),
 threading the consumed-discharge set atomically with the bushel state transition. -/
 def stepWithConsumed (B : BushelSpec) (p : B.Params) (s : B.State) (consumed : List DischargeKey)
     (call : B.Call) : Option (B.State × DeltaVec × List DischargeKey) :=
@@ -664,9 +664,9 @@ theorem inv_runWithConsumed (B : BushelSpec) (p : B.Params) (os : List B.Call) :
             obtain ⟨hi2, hmono2⟩ := ih s1' s2 c1' c2 d2 hi1 hr
             exact ⟨hi2, fun k hk => hmono2 k (AuthCtx.consumeUsedDischarges_monotone hc hk)⟩
 
-/-- **Negative tooth (`tooth_bushel_run_replay_discharge_refused`):**
+/-- Negative tooth:
 Two consecutive `BushelSpec.runWithConsumed` calls presenting the same discharge token `d` are
-strictly refused (`none`) at the execution-state layer! -/
+strictly refused (`none`) at the execution-state layer. -/
 theorem tooth_bushel_run_replay_discharge_refused (B : BushelSpec) (p : B.Params) (s : B.State)
     (consumed : List DischargeKey) (c₁ c₂ : AuthCtx) (o₁ o₂ : B.Op) (d : DischargeToken)
     (hd₁ : d ∈ c₁.discharges) (hd₂ : d ∈ c₂.discharges) :
@@ -945,7 +945,7 @@ structure PrivLegOpening (l : PrivLeg) where
 - `.pub`: its `BushelSpec.step` must accept;
 - `.priv`: must possess a genuine `PrivLegOpening` (`PrivLeg.Opens` + `B.Inv` + self-bound target);
 - `.peer`: must have `w.unanimous = true` AND a `PrivLegOpening` whose cohort matches `w.cohort`
-  (`PrivLeg.OpensBonded`)! -/
+  (`PrivLeg.OpensBonded`). -/
 def LegValid (l : Leg) : Prop :=
   match l.body with
   | .pub pl => ∃ s' ds, pl.B.step pl.c pl.p pl.s pl.o = .accepted (s', ds)
@@ -954,7 +954,7 @@ def LegValid (l : Leg) : Prop :=
     w.unanimous = true ∧
       ∃ op : PrivLegOpening pl, op.B.cohort op.params op.state = w.cohort
 
-/-- **Full Proof-Carrying Joint Validity (`MixedJoint.ValidJoint`):**
+/-- Full Proof-Carrying Joint Validity:
 Distinguishes arithmetic balance (`MixedJoint.Commits`) from full security validity: a joint is
 valid iff it balances per asset (`MixedJoint.Commits`) AND every leg (`.pub`, `.priv`, `.peer`)
 satisfies `LegValid` (opening witness + invariant + unanimous cohort for `.peer`). -/
@@ -972,9 +972,9 @@ theorem MixedJoint.validJoint_append {j₁ j₂ : MixedJoint}
   · exact h₁.2 l hm
   · exact h₂.2 l hm
 
-/-- **Negative tooth (`tooth_non_unanimous_peer_leg_rejected_by_validJoint`):**
+/-- Negative tooth:
 A balanced joint containing a `.peer` leg with `unanimous = false` passes balance-only `Commits`
-but is STRICTLY REJECTED by `MixedJoint.ValidJoint`! -/
+but is STRICTLY REJECTED by `MixedJoint.ValidJoint`. -/
 #tooth tooth_non_unanimous_peer_leg_rejected_by_validJoint :
     let badPeer : PrivLeg := { before := 1#400, after := 2#400, deltas := [⟨1#64, 100#64⟩] }
     let counter : PrivLeg := { before := 3#400, after := 4#400, deltas := [⟨1#64, -100#64⟩] }
@@ -994,7 +994,7 @@ but is STRICTLY REJECTED by `MixedJoint.ValidJoint`! -/
     rw [hfalse] at hu
     cases hu
 
-/-- **Negative tooth (`tooth_fabricated_unopenable_priv_leg_rejected_by_validJoint`):**
+/-- Negative tooth:
 Any balanced joint whose `.priv` leg carries a `DeltaVec` that no opening in a given closed family
 can emit (specifically: a `.priv` leg lacking a `PrivLegOpening`, or a `.peer` leg with empty cohort)
 is strictly rejected by `MixedJoint.ValidJoint`. -/
@@ -1151,7 +1151,7 @@ initiation era), never `finalizationEra`. -/
 def ContestedExitClock.freezeEra (clk : ContestedExitClock) : BitVec 64 :=
   clk.holdEra
 
-/-- **Grief-repellent contested-exit clock freeze (`contestedExit_clockFreeze_griefRepellent`):**
+/-- Grief-repellent contested-exit clock freeze:
 For any non-era-reading off-spine operation (`B.era.readsEra o = false`) and any context `cHold`
 authenticated at `clk.holdEra`:
 1. Evaluating grant, companion, and discharge expiry against `clk.freezeEra = clk.holdEra` keeps
@@ -1187,8 +1187,8 @@ theorem contestedExit_clockFreeze_griefRepellent (B : BushelSpec) (clk : Contest
   · intro cFinal hSame
     exact B.era.indep cHold cFinal p s o hNoEra hSame
 
-/-- **Negative tooth (`tooth_preHold_expired_grant_still_refused`):**
-Freezing the contested-exit clock at `holdEra` does NOT revive a grant that had already expired
+/-- Negative tooth:
+Freezing the contested-exit clock at `holdEra` does not revive a grant that had already expired
 before the hold began (`g.expiryEra < clk.holdEra`). -/
 theorem tooth_preHold_expired_grant_still_refused (clk : ContestedExitClock) (g : AuthGrant)
     (hPreExpired : g.expiryEra.toNat < clk.holdEra.toNat) :
@@ -1627,7 +1627,7 @@ theorem MixedJoint.commitsWithHooks_of_no_hooks (expectedPort : Digest50)
   · rintro ⟨ds, hds, hbal⟩
     exact ⟨ds, hds, hbal, fun _ _ _ _ hreg => by cases hreg⟩
 
-/-- **Negative tooth (`tooth_missing_issuer_hook_rejected`):**
+/-- Negative tooth:
 When an `AssetId` class pins `transferHook = some hookBookDigest`, a balanced two-leg
 `MixedJoint` moving non-zero delta for that `AssetId` is STRICTLY REJECTED whenever:
 1. No discharge is presented (`discharges = []`), OR
@@ -1689,7 +1689,7 @@ structure AssetClassPolicy where
 /-- Registry mapping every `AssetId` to its class policy (hook + minimum conservation grade). -/
 abbrev AssetPolicyRegistry := AssetId → AssetClassPolicy
 
-/-- Proof-carrying issuer-hook discharge (NO mock boolean!): binds the exact `asset`,
+/-- Proof-carrying issuer-hook discharge (no mock boolean): binds the exact `asset`,
 `hookBookDigest`, canonical `DrgLinkPort` (checking `busSchema` AND `commit48`/`commit50`),
 `actionDigest`, `tradedAmount`, one-shot `dischargeNonce`, and an explicit verification relation
 `VerifyHookProof` over an opaque cryptographic proof object `Proof`. -/
@@ -1733,7 +1733,7 @@ def CertGrade.meetsMin : CertGrade → CertGrade → Bool
   | .optimisticWindow minB maxW, .optimisticWindow actB actW =>
     decide (minB ≤ actB ∧ actW ≤ maxW)
 
-/-- **Full Proof-Carrying Joint Validity with Verified Hooks & `minConservationGrade` (`ValidJointWithHooksAndGrade`):**
+/-- Full Proof-Carrying Joint Validity with Verified Hooks & `minConservationGrade`:
 Requires:
 1. `MixedJoint.ValidJoint j` (balance + real `PrivLegOpening` + unanimous `.peer` cohort);
 2. Every moved asset satisfies `CertGrade.meetsMin (pol d.asset).minConservationGrade actualGrade = true`
@@ -1755,7 +1755,7 @@ def MixedJoint.ValidJointWithHooksAndGrade {Proof : Type} (verify : HookVerifier
       VerifiedIssuerHookSatisfied verify pol expectedPort actionDigest
         absAmt consumedNonces discharges d.asset
 
-/-- **Negative tooth (`tooth_below_min_conservation_grade_rejected`):**
+/-- Negative tooth:
 An asset whose policy requires `.immediateZk` strictly rejects a joint carrying an optimistic
 `CertGrade.optimisticWindow` grade, even if the joint is otherwise valid and balanced. -/
 #tooth tooth_below_min_conservation_grade_rejected :
@@ -1775,10 +1775,10 @@ An asset whose policy requires `.immediateZk` strictly rejects a joint carrying 
   have hGrade := (hpol d hmem hnz).1
   simp [pol, CertGrade.meetsMin] at hGrade
 
-/-- **Negative tooth (`tooth_wrong_schema_or_replayed_hook_rejected`):**
+/-- Negative tooth:
 A `VerifiedIssuerHookDischarge` whose `port.schema` differs from the class's pinned schema OR
 whose `(asset, dischargeNonce)` is already in `consumedNonces` OR whose `actionDigest`/`tradedAmount`
-does not match is strictly rejected by `VerifiedIssuerHookSatisfied`! -/
+does not match is strictly rejected by `VerifiedIssuerHookSatisfied`. -/
 #tooth tooth_wrong_schema_or_replayed_hook_rejected :
     ∀ (Proof : Type) (verify : HookVerifier Proof)
       (asset : AssetId) (hookDigest actionDigest : Digest50)
@@ -1849,8 +1849,8 @@ def canonicalExitDeltas (asset : AssetId) (v : BitVec 64) : DeltaVec :=
 /-- Bounded contested peer exit enforcing:
 1. `cell < 2 ^ M.depth` and `M.owner cell = some own` (partial owner lookup);
 2. `a.firstHoldEra = some holdNat`, `c.verifiedEra.toNat = holdNat`, `holdNat ≤ now`, and
-   `a.windowPassed M.window now = true` (clock pinned directly to anchor history!);
-3. `a.paid + (M.valueOf o).toNat ≤ M.escrow` (with `M.escrow < 2 ^ 63`, forbidding signed wrap!);
+   `a.windowPassed M.window now = true` (clock pinned directly to anchor history);
+3. `a.paid + (M.valueOf o).toNat ≤ M.escrow` (with `M.escrow < 2 ^ 63`, forbidding signed wrap);
 4. Canonical zero-delta omission (`[]` when `valueOf o = 0`). -/
 def BoundedPeerExitModel.exitCell {Opening : Type} (M : BoundedPeerExitModel Opening)
     (now : Nat) (a : BoundedPeerAnchor) (c : AuthCtx) (cell : Nat) (o : Opening) :
@@ -1871,10 +1871,10 @@ def BoundedPeerExitModel.exitCell {Opening : Type} (M : BoundedPeerExitModel Ope
     else none
   | _, _ => none
 
-/-- **Exact Signed-Negation Non-Wrap Theorem (`boundedPeerExit_signed_delta_exact`):**
+/-- Exact Signed-Negation Non-Wrap Theorem:
 Because `M.escrow < 2 ^ 63` and `paid + v.toNat ≤ M.escrow`, every accepted bounded peer exit
 satisfies `DeltaVec.net ds M.asset = -((M.valueOf o).toNat : Int)` with zero two's-complement
-sign flip (including exact `[]` for `v = 0`)! -/
+sign flip (including exact `[]` for `v = 0`). -/
 theorem boundedPeerExit_signed_delta_exact {Opening : Type} (M : BoundedPeerExitModel Opening)
     {now : Nat} {a a' : BoundedPeerAnchor} {c : AuthCtx} {cell : Nat} {o : Opening}
     {ds : DeltaVec} (h : M.exitCell now a c cell o = some (a', ds)) :
@@ -1918,7 +1918,7 @@ theorem boundedPeerExit_signed_delta_exact {Opening : Type} (M : BoundedPeerExit
           simp [canonicalExitDeltas, hz]
       · cases h
 
-/-- **Negative tooth (`tooth_bounded_peer_exit_out_of_range_and_unbound_clock_refused`):**
+/-- Negative tooth:
 Out-of-range cell (`cell = 2 ^ M.depth`) and externally forged era (`c.verifiedEra ≠ firstHoldEra`)
 are both strictly refused (`none`). -/
 #tooth tooth_bounded_peer_exit_out_of_range_and_unbound_clock_refused :

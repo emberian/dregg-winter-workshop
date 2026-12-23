@@ -6,40 +6,22 @@ import PanZk.Bushel.CoReceipt
 import PanZk.Zkvm.SemDsl
 import PanZk.Zkvm.SemVmBookDigest
 
-/-! # `PanZk.Bushel.CoreCalculus` — Deduplicated Semantic PCM over `UmemPcm` & Real `SemVm` Lowering Witness
+/-! # `PanZk.Bushel.CoreCalculus` — grades, authority and state in one resource algebra
 
-Semantic resource-algebra layer for BushelCore built directly on the single canonical `UmemTree`
-PCM in `PanZk.Bushel.UmemPcm` (`pcmOp`, `pcmCore`, `reanchorFrame`, `isDuplicableLeaf`):
+The resources of a bushel program: a state tree from `UmemPcm`, and what its holder may do.
 
-1. **Usage Semiring Grades (`UsageGrade := zero | one | join | many`)**:
-   - Diamond preordered semiring (`zero ≤ one ≤ many`, `zero ≤ join ≤ many`) with idempotent
-     confluent addition (`join + join = join`), linear escape (`one + one = many`), and Granule
-     lax sub-distributivity (`r * s + r * t ≤ r * (s + t)`).
-2. **Single-Source Spatial PCM (Deduplicated onto `PanZk.Bushel.UmemPcm`)**:
-   - Zero duplicate PCM code: `BushelRes.op` delegates directly to `UmemPcm.pcmOp`,
-     `BushelRes.core` delegates directly to `UmemPcm.pcmCore`, and frame-preserving updates delegate
-     directly to `UmemPcm.exclusive_leaf_update_reanchored`.
-   - **Resolved `opaqueFrame` persistence rule:** consistent with `UmemPcm.isDuplicableLeaf`,
-     `IdealVat.ValLeaf.isDuplicable`, and `RefinementContract.commitLeaf_duplicable`, ONLY
-     `roShoutPage` is persistently duplicable; EVERY `sealedRegion` (including `.opaqueFrame`,
-     which may conceal mutable state owned by another custody locus) is strictly linear and
-     non-duplicable (`tooth_opaqueFrame_not_duplicable`), folding down to a `50 B` `blindSibling`
-     under `pcmCore`.
-3. **Authority & Epoch Product PCM (`AuthRes`, `BushelRes := UmemTree × AuthRes`)**:
-   - Combines an **Epoch Agreement Camera** (`Option (BitVec 64)`) with a **Disjoint `AuthGrant`
-     Budget-Slice PCM** (`GrantSlice.SliceDisjoint` across same-root grants) and region-refined
-     `RegionScope.region b i pfx`.
-   - `AuthRes.core` preserves verified epoch agreement while stripping all linear spending grants.
-4. **Semantic BI & Modal Connectives (`BushelProp H`)**:
-   - Separating conjunction `sep` (`P * Q`), persistent sensory comonad `bang` (`!P`), confluent
-     modality `confluent` (`¡_⊔ P`), FLAC `sealAt`, Garg–Pfenning `says` + `saysPending` modus
-     ponens discharge, coalgebraic `(S' ⊗ DeltaVec) ⊕ Refusal`, `keykos_semantic_sensory_law`,
-     and `says_sep_requires_compatible_era_and_disjoint_slices`.
-5. **Real `SemVm` (`SVB6`) Lowering Witness (`CoreToSemVmWitness`)**:
-   - Replaces the old 4 bare-`Prop` `CoreToOpenPiopSpec` stub with a genuine executable `SemBook`
-     (`SVB6`) + `SemSrc` lowering witness backed by `SemVmRefine.compile_refines`,
-     `SemM.evalSrc_wp`, `SemM.compiled_region_wp`, `UmemPcm.ReanchoredFPU`, and a concrete
-     inhabited witness (`concreteCoreSemVmWitness`) with negative `#tooth` refuters. -/
+* **Grades (`UsageGrade`).** `zero`, `one`, `join`, `many`, a preordered semiring with `join + join = join` and
+  `one + one = many`, in which `r * s + r * t ≤ r * (s + t)`.
+* **State.** `BushelRes.op` and `BushelRes.core` are `UmemPcm.pcmOp` and `UmemPcm.pcmCore` on the tree. Only
+  `roShoutPage` can be duplicated. A `sealedRegion` cannot, `.opaqueFrame` included, since it may hide state that
+  another party can change (`tooth_opaqueFrame_not_duplicable`).
+* **Authority (`AuthRes`).** An agreed epoch with disjoint budget slices of one grant (`GrantSlice.SliceDisjoint`) and
+  a region scope. `AuthRes.core` keeps the epoch and drops the slices.
+* **Predicates (`BushelProp H`).** `sep`, `bang`, `confluent`, `sealAt`, `says`, `saysPending`;
+  `keykos_semantic_sensory_law`, `says_sep_requires_compatible_era_and_disjoint_slices`.
+* **Lowering (`CoreToSemVmWitness`).** A `SemBook` with its region, its refinement
+  (`SemVmRefine.compile_refines`) and a frame-preserving update of the state;
+  `concreteCoreSemVmWitness` is one. -/
 
 namespace PanZk.Bushel.CoreCalculus
 
@@ -123,7 +105,7 @@ theorem joinBranch_le_iff (a b c : UsageGrade) :
     le (joinBranch a b) c = true ↔ le a c = true ∧ le b c = true := by
   cases a <;> cases b <;> cases c <;> decide
 
-/-- **Algebraic Tooth (`tooth_join_strict_distrib_fails`):**
+/-- Algebraic Tooth:
 Strict distributivity `join * (one + one) = join * one + join * one` fails (`many ≠ join`) because
 `join + join = join`, `one + one = many`, and `many * join = many` (protecting `!` from capturing
 mutable confluent handles); preordered sub-distributivity holds universally. -/
@@ -288,7 +270,7 @@ structure SealLabel where
 
 /-! ## 3. Canonical Spatial PCM Delegation (`UmemPcm.pcmOp`, `UmemPcm.pcmCore`, `UmemPcm.reanchorFrame`) -/
 
-/-- **Resolved `opaqueFrame` non-duplicability tooth (`tooth_opaqueFrame_not_duplicable`):**
+/-- Resolved `opaqueFrame` non-duplicability tooth:
 Under the single canonical PCM (`UmemPcm.pcmOp`), `.sealedRegion .opaqueFrame c` is strictly
 linear/non-duplicable (matching `RefinementContract.commitLeaf_duplicable` and
 `IdealVat.ValLeaf.isDuplicable`), and `UmemPcm.pcmCore` strips it to a `50 B` `blindSibling`. -/
@@ -301,7 +283,7 @@ linear/non-duplicable (matching `RefinementContract.commitLeaf_duplicable` and
   exact ⟨by simp [pcmOp, isDuplicableLeaf], rfl⟩
 
 /-- Frame-preserving update for an owned `rwTwistPage` at `pActive`, delegated directly to
-`UmemPcm.exclusive_leaf_update_reanchored` (zero duplicate PCM proof!). -/
+`UmemPcm.exclusive_leaf_update_reanchored` (zero duplicate PCM proof). -/
 theorem rwTwist_update_frame_preserving (H : UmemHash)
     (pActive : BitPrefix) (a f full : UmemTree) (lw : Nat) (cOld cNew : Digest50)
     (hGet : a.getAt pActive = some (.leaf (.rwTwistPage lw cOld)))
@@ -327,7 +309,7 @@ structure AuthRes where
 
 namespace AuthRes
 
-/-- Pairwise budget-slice compatibility between two grant lists: grants from the SAME root
+/-- Pairwise budget-slice compatibility between two grant lists: grants from the same root
 principal must carry strictly disjoint budget intervals (`GrantSlice.SliceDisjoint`). -/
 def grantsCompat (g1 g2 : List (PrincipalId × GrantSlice)) : Bool :=
   g1.all fun e1 => g2.all fun e2 =>
@@ -346,7 +328,7 @@ def op (a b : AuthRes) : Option AuthRes :=
   | some e =>
     if grantsCompat a.grants b.grants then some ⟨e, a.grants ++ b.grants⟩ else none
 
-/-- Persistent sensory core of `AuthRes`: keeps verified era agreement, strips ALL linear spending
+/-- Persistent sensory core of `AuthRes`: keeps verified era agreement, strips all linear spending
 grants (`grants := []`). -/
 def core (a : AuthRes) : AuthRes :=
   ⟨a.era, []⟩
@@ -382,7 +364,7 @@ def op (H : UmemHash) (a b : BushelRes) : Option BushelRes :=
   | some t, some auth => some (t, auth)
   | _, _ => none
 
-/-- **`!` Persistent Sensory Core on `BushelRes`:** delegates directly to `UmemPcm.pcmCore` to
+/-- `!` Persistent Sensory Core on `BushelRes`: delegates directly to `UmemPcm.pcmCore` to
 strip all exclusive `Umem` ownership to `blindSibling` AND strips all linear `AuthGrant` slices,
 keeping `roShoutPage` and era agreement. -/
 def core (H : UmemHash) (r : BushelRes) : BushelRes :=
@@ -455,7 +437,7 @@ def saysPending (H : UmemHash) (p : PrincipalId) (slice : GrantSlice) (era : Bit
     era.toNat ≤ slice.expiryEra.toNat ∧
     φ r
 
-/-- **KeyKOS Semantic Sensory Law (`keykos_semantic_sensory_law`):**
+/-- KeyKOS Semantic Sensory Law:
 1. `!P` is freely duplicable (`!P ⊢ !P * !P`);
 2. `!P` is idempotent (`!(!P) ↔ !P`);
 3. `BushelRes.core H r` contains ZERO exclusive `Umem` ownership (`hasExclusiveCap = false`)
@@ -474,8 +456,8 @@ theorem keykos_semantic_sensory_law (H : UmemHash) (P : BushelProp H) (r : Bushe
   · exact ⟨(persistent_has_no_exclusive_cap H (pcmCore H r.1) (pcmCore_idempotent H r.1)).1,
       rfl, pcmCore_root_eq H r.1⟩
 
-/-- **Exposed Side-Condition Theorem (`says_sep_requires_compatible_era_and_disjoint_slices`):**
-Separating conjunction `(p says_{s1}@e1 A) * (p says_{s2}@e2 B)` on the semantic PCM holds ONLY
+/-- Exposed Side-Condition Theorem:
+Separating conjunction `(p says_{s1}@e1 A) * (p says_{s2}@e2 B)` on the semantic PCM holds only
 when `e1 = e2` AND `GrantSlice.SliceDisjoint s1 s2`. -/
 theorem says_sep_requires_compatible_era_and_disjoint_slices
     (H : UmemHash) (p : PrincipalId) (s1 s2 : GrantSlice) (e1 e2 : BitVec 64)
@@ -512,7 +494,7 @@ theorem says_sep_requires_compatible_era_and_disjoint_slices
           exact ⟨rfl, hdis, rfl, List.mem_append_left _ h1.2.1, List.mem_append_right _ h2.2.1⟩
       · simp [heq] at ha
 
-/-- **Semantic Modus Ponens Caveat Discharge (`saysPending_discharge_sound`):**
+/-- Semantic Modus Ponens Caveat Discharge:
 When `slice` has a single caveat `cav` and `tok` satisfies `cav` for `holder` on `t` at `era`,
 discharging `cav` removes it cleanly to yield a caveat-free `says` grant slice. -/
 theorem saysPending_discharge_sound (H : UmemHash) (p holder : PrincipalId) (t : Target)
@@ -544,7 +526,7 @@ theorem coalgebraic_refusal_preserves_resource (m : CoalgebraicMethod) (r : Bush
     coalgebraicNext m r = r ∧ (coalgebraicNext m r).1 = r.1 ∧ (coalgebraicNext m r).2 = r.2 := by
   simp [coalgebraicNext, h]
 
-/-- **Negative Tooth 1 (`tooth_bang_cannot_own_rwTwist_or_grant`):**
+/-- Negative Tooth 1:
 No `!P` sensory proposition can ever assert ownership of an `rwTwistPage` leaf at `[]` OR
 membership of any linear `AuthGrant` in `r.2.grants`. -/
 #tooth tooth_bang_cannot_own_rwTwist_or_grant :
@@ -561,8 +543,8 @@ membership of any linear `AuthGrant` in `r.2.grants`. -/
   · intro h
     simp [bang, BushelRes.core, AuthRes.core] at h
 
-/-- **Negative Tooth 2 (`tooth_says_sep_incompatible_era_uninhabited`):**
-Two `Says` assertions at distinct verified eras (`10 ≠ 11`) can NEVER compose under `*`. -/
+/-- Negative Tooth 2:
+Two `Says` assertions at distinct verified eras (`10 ≠ 11`) can never compose under `*`. -/
 #tooth tooth_says_sep_incompatible_era_uninhabited :
     ∀ (H : UmemHash) (p : PrincipalId) (s1 s2 : GrantSlice) (A B : BushelProp H) (r : BushelRes),
       ¬ sep H (says H p s1 10#64 A) (says H p s2 11#64 B) r := by
@@ -570,9 +552,9 @@ Two `Says` assertions at distinct verified eras (`10 ≠ 11`) can NEVER compose 
   have heq := (says_sep_requires_compatible_era_and_disjoint_slices H p s1 s2 10#64 11#64 A B r h).1
   cases heq
 
-/-- **Negative Tooth 3 (`tooth_says_sep_overlapping_slice_uninhabited`):**
+/-- Negative Tooth 3:
 Two `Says` assertions by the same principal `p` over overlapping budget slices `[0, 100)` and
-`[50, 150)` can NEVER compose under `*` (preventing double-spending an attenuated cap). -/
+`[50, 150)` can never compose under `*` (preventing double-spending an attenuated cap). -/
 #tooth tooth_says_sep_overlapping_slice_uninhabited :
     ∀ (H : UmemHash) (p : PrincipalId) (e : BitVec 64) (A B : BushelProp H) (r : BushelRes),
       let s1 : GrantSlice := ⟨.any, 1#64, 0#64, 100#64, 99#64, []⟩
@@ -582,7 +564,7 @@ Two `Says` assertions by the same principal `p` over overlapping budget slices `
   have hdis := (says_sep_requires_compatible_era_and_disjoint_slices H p s1 s2 e e A B r h).2.1
   exact absurd hdis (by decide)
 
-/-- **Negative Tooth 4 (`tooth_says_wrong_verifier_cannot_discharge`):**
+/-- Negative Tooth 4:
 A `DischargeToken` from verifier `v' ≠ cav.verifier` never satisfies `cav`. -/
 #tooth tooth_says_wrong_verifier_cannot_discharge :
     ∀ (cav : ThirdPartyCaveat) (tok : DischargeToken) (holder : PrincipalId)
@@ -594,9 +576,9 @@ A `DischargeToken` from verifier `v' ≠ cav.verifier` never satisfies `cav`. -/
 
 /-! ## 7. Real `SemVm` (`SVB6`) Lowering Witness (`CoreToSemVmWitness`) -/
 
-/-- **Real `SemVm` (`SVB6`) lowering witness replacing the old 4 bare-`Prop` stub:**
+/-- Real `SemVm` (`SVB6`) lowering witness replacing the old 4 bare-`Prop` stub:
 Pairs a compiled `SemDsl` `SVB6` `SemBook` + entry `SemSrc` region with:
-1. A genuine kernel-checked functional specification `StepSpec` on `(arg0, arg1, ret, log)`
+1. A kernel-checked functional specification `StepSpec` on `(arg0, arg1, ret, log)`
    proved for every non-trapping `evalSrc` execution (`evalSound`),
 2. Derived compiled `WordCircuit` soundness (`circuit_sound` via `SemVmRefine.compile_refines`),
 3. Re-anchored spatial framing (`frame_preserving` via `UmemPcm.exclusive_leaf_update_reanchored`),
@@ -626,9 +608,9 @@ structure CoreToSemVmWitness (H : UmemHash) where
       tBlind.setAt pActive tActive' = some tBlind' ∧
       tBlind'.root H = t'.root H
 
-/-- **Compiled `WordCircuit` soundness derived generically for EVERY `CoreToSemVmWitness`:**
+/-- Compiled `WordCircuit` soundness derived generically for every `CoreToSemVmWitness`:
 Any satisfying assignment `w` of `(SemReg.compile W.entrySrc).circuit` on an enabled lane
-(`w wEn = allOnes`) with `FieldSat w` and `statusWord = 0#64` satisfies `W.StepSpec`! -/
+(`w wEn = allOnes`) with `FieldSat w` and `statusWord = 0#64` satisfies `W.StepSpec`. -/
 theorem CoreToSemVmWitness.circuit_sound {H : UmemHash} (W : CoreToSemVmWitness H)
     (w : Nat → BitVec 64)
     (hsat : (SemReg.compile W.entrySrc).circuit.Sat w)
@@ -732,9 +714,9 @@ theorem coreStep_eval_sound (st packedCmd fuelIn : BitVec 64) (rs : List Reply)
   · have : extractField64 0 8 packedCmd ≠ 0#64 := by rw [hM1]; decide
     exact Or.inr (by simp_all [CoreCmd.unpack])
 
-/-- **Concrete Inhabited `CoreToSemVmWitness`:**
+/-- Concrete Inhabited `CoreToSemVmWitness`:
 Proves that `CoreToSemVmWitness H` is constructively inhabited for every `UmemHash` by a real
-Lean-emitted `SVB6` `SemBook` (`coreStepBook`) with zero bare `Prop` stubs! -/
+Lean-emitted `SVB6` `SemBook` (`coreStepBook`) with zero bare `Prop` stubs. -/
 def concreteCoreSemVmWitness (H : UmemHash) : CoreToSemVmWitness H where
   book := coreStepBook
   entrySrc := coreStepSrc
@@ -764,7 +746,7 @@ def concreteCoreSemVmWitness (H : UmemHash) : CoreToSemVmWitness H where
       blindFrame_root_invariant H t t' tActive' pActive pFrame hFrame hStep
     exact ⟨tb, tb', h1, h2, h4, h6⟩
 
-/-- **Negative Tooth 5 (`tooth_coreSemVm_sensory_nonzero_delta_traps`):**
+/-- Negative Tooth 5:
 Attempting to pass a non-zero debit (`delta = 5`) on a sensory (`mode = 0`) call traps the
 compiled `SVB6` `coreStepSrc` region (`status ≠ 0#64`). -/
 #tooth tooth_coreSemVm_sensory_nonzero_delta_traps :
@@ -778,7 +760,7 @@ compiled `SVB6` `coreStepSrc` region (`status ≠ 0#64`). -/
   · rw [hu] at hdz; exact absurd hdz (by decide)
   · rw [hu] at hm1; exact absurd hm1 (by decide)
 
-/-- **Negative Tooth 6 (`tooth_coreSemVm_overcap_debit_traps`):**
+/-- Negative Tooth 6:
 Attempting to debit `delta = 51` beyond slice cap `cap = 50` traps `coreStepSrc`. -/
 #tooth tooth_coreSemVm_overcap_debit_traps :
     ∀ (fuelIn : BitVec 64) (rs : List Reply),

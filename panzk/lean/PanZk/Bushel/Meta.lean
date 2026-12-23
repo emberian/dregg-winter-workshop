@@ -1560,8 +1560,8 @@ theorem two_phase_moves_commitment (w : AnchorWorld) (hi : MigInv w) (src to : O
       ⟨(w src).epoch + 1, .live c⟩) to).phase = .live c := by simp
   exact ⟨_, _, _, hfreeze, hfin, hact, hlive₂, fun d c' hd => migInv_one_live hi₂ hd hlive₂⟩
 
-/-- **Per-cell anchor record (`CellAnchorRecord`)**: mutable ordering domain, migration epoch,
-and anchor phase live strictly on an individual cell `CellId = (BushelId, ObjectName)`, NEVER on
+/-- Per-cell anchor record: mutable ordering domain, migration epoch,
+and anchor phase live strictly on an individual cell `CellId = (BushelId, ObjectName)`, never on
 class-level `MetaState`. -/
 structure CellAnchorRecord where
   cellId : CellId
@@ -1597,7 +1597,7 @@ def multiCellMigStep (W : MultiCellAnchorWorld) (cell : CellId) (ev : MigEvent) 
     Option MultiCellAnchorWorld :=
   (migStep (W cell) ev).map (W.setCell cell)
 
-/-- Multi-cell migration invariant: EVERY cell independently satisfies `MigInv`. -/
+/-- Multi-cell migration invariant: every cell independently satisfies `MigInv`. -/
 def MultiCellMigInv (W : MultiCellAnchorWorld) : Prop :=
   ∀ cell : CellId, MigInv (W cell)
 
@@ -1618,8 +1618,8 @@ theorem multiCellMigStep_preserves_inv (W W' : MultiCellAnchorWorld) (cell : Cel
     · rw [MultiCellAnchorWorld.setCell_other W w' he]
       exact hi c'
 
-/-- **Per-cell isolation (`multiCell_freeze_preserves_siblings`):**
-Freezing cell `(b, i)` on `src` NEVER freezes or modifies sibling cell `(b, j)` (`j ≠ i`) of the
+/-- Per-cell isolation:
+Freezing cell `(b, i)` on `src` never freezes or modifies sibling cell `(b, j)` (`j ≠ i`) of the
 exact same class `b` (or any cell of any other class). -/
 theorem multiCell_freeze_preserves_siblings (W W' : MultiCellAnchorWorld)
     (b : BushelId) (i j : ObjectName) (hne : j ≠ i) (src to : OrderingDomain)
@@ -1633,10 +1633,10 @@ theorem multiCell_freeze_preserves_siblings (W W' : MultiCellAnchorWorld)
     subst h
     exact MultiCellAnchorWorld.setCell_other W w' (fun he => hne (Prod.mk.inj he).2)
 
-/-- **No ordering domain is inescapable (per-cell two-phase migration):**
+/-- No ordering domain is inescapable (per-cell two-phase migration):
 Any live cell `cell` anchored on `src` can migrate to any other `OrderingDomain` `to` in two
 phases (`freezeOnSource → FinalityReceipt → activateOnTarget`) while leaving every sibling cell
-`other ≠ cell` completely live and untouched on its own anchor! -/
+`other ≠ cell` completely live and untouched on its own anchor. -/
 theorem multiCell_migrate_two_phase (W : MultiCellAnchorWorld) (hi : MultiCellMigInv W)
     (cell : CellId) (src to : OrderingDomain) (c : Digest50)
     (hlive : (W cell src).phase = .live c) :
@@ -1660,9 +1660,9 @@ theorem multiCell_migrate_two_phase (W : MultiCellAnchorWorld) (hi : MultiCellMi
       (MultiCellAnchorWorld.setCell_other (W.setCell cell w₁) w₂ hne).trans
         (MultiCellAnchorWorld.setCell_other W w₁ hne)⟩
 
-/-- **Negative tooth (`tooth_freezing_one_cell_does_not_freeze_sibling_or_class`):**
+/-- Negative tooth:
 Freezing cell `(b, 1)` on `src` refuses transitions on `(b, 1)` YET sibling cell `(b, 2)` of the
-SAME class `b` remains live and accepts its transition on `src` without blocking the class or asset! -/
+same class `b` remains live and accepts its transition on `src` without blocking the class or asset. -/
 #tooth tooth_freezing_one_cell_does_not_freeze_sibling_or_class :
     ∀ (b : BushelId) (src to : OrderingDomain) (c₁ c₂ c₂' : Digest50),
       let W₀ : MultiCellAnchorWorld := fun cell =>

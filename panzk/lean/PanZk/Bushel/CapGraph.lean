@@ -773,7 +773,7 @@ def capLogHead {D : Type} (chain : D → CapLogEntry D → D) (init : D) :
 def ChainCollision {D : Type} (chain : D → CapLogEntry D → D) : Prop :=
   ∃ h₁ e₁ h₂ e₂, (h₁ ≠ h₂ ∨ e₁ ≠ e₂) ∧ chain h₁ e₁ = chain h₂ e₂
 
-/-- **Hash-chained capability log binding:** two distinct same-length logs with the same
+/-- Hash-chained capability log binding: two distinct same-length logs with the same
 hash-chain head exhibit a concrete `ChainCollision` (zero injectivity assumptions). -/
 theorem capLogHead_binding {D : Type} (chain : D → CapLogEntry D → D) :
     ∀ (l₁ l₂ : List (CapLogEntry D)) (h₁ h₂ : D),

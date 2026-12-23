@@ -24,7 +24,7 @@ a second extra cell. `tabStepProg` is the `BushelProg` of that total step, over 
   the total step on its ports and its `WPRG` bytes decode to it;
 * `tab_step_decode`: `tabDecode` of the twelve output cells of the total step is exactly
   `tabStep` — the accepted state and deltas, or the refusal with its reason;
-* `tab_step_circuit_refines`: **every satisfying trace** of the compiled circuit that carries the
+* `tab_step_circuit_refines`: every satisfying trace of the compiled circuit that carries the
   encoded call on its input ports has output memory cells whose `tabDecode` is `tabStep`.
 
 `tabStepWprg` is what `panzk-cycle-tab-emit` writes; the Rust host pins those bytes

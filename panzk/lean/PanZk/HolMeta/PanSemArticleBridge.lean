@@ -2,37 +2,20 @@ import PanZk.HolMeta.PanSemPort
 import Dsig.Tactics.StdAxioms
 
 /-!
-# Concrete Linked-Article Bridge: `articles/pancake/panSem.ot.art.xz` Export `[139]` → `PanEvaluateEquations`
+# From the article `panSem.ot.art.xz` to `PanEvaluateEquations`
 
-Eliminates the remaining abstract gap in `HolMeta/CompilerBridge.lean`:
+Export `[139]` of the vendored article is the conjunction of the defining equations of `HOL4.panSem.evaluate`.
 
-Previously, `checkPanSemEvaluateExport` checked only the LHS head constructor
-(`HOL4.panLang.<Ctor>`) of each clause in `panSem.ot.art.xz` export `[139]`, and
-`CompilerBridge` assumed `PanEvaluateEquations M R` as an abstract hypothesis.
-
-This module closes that seam:
-
-1. **Exact typed OpenTheory ASTs (`clause0_Skip .. clause19_ExtCall`)**: constructs all 18
-   `noShMem` defining equations of `HOL4.panSem.evaluate` as well-typed `TTerm [] bo` values
-   carrying BOTH their exact erased `Term` (matching `articles/pancake/panSem.ot.art.xz` export
-   `[139]` bit-for-bit, including every binder type and constant type!) AND their constructive
-   `Wt [] _ bo` typing derivations.
-2. **Exact decidable checker (`checkPanSemEvaluateExact`)**: verifies via `tmBeq` (giving
-   propositional equality via `tmBeq_eq`) that an exported OpenTheory theorem `th` has empty
-   hypotheses and that all 18 `noShMem` clauses of `splitHolAnd (forgetAll th.concl)` are
-   **syntactically and type-identical** to `clause0_Skip .. clause19_ExtCall` (plus head checks on
-   the 2 `ShMem` clauses). Executed live by `panzk-art --check-port` on `panSem.ot.art.xz`!
-3. **Semantic derivation (`panEvaluateEquations_of_article_export`)**: given any `StdBase M`
-   model (in particular `linkModel (eLD Dx) V` produced by `LinkFastSem.linkFastSem_residual_sound`)
-   satisfying `PanSemArticleModel M` (standard interpretations of auxiliary HOL4 datatypes and
-   helper constants — with **zero** assumption on `HOL4.panSem.evaluate`!), derives all 27 fields
-   of `PanEvaluateEquations M A.rep` directly from `checkPanSemEvaluateExact th = true` and
-   `Holds M (forgetAll th.concl)`.
-4. **End-to-end linked-article theorem (`linked_article_pan_evaluate_port`)**: composes
-   `LinkFastSem.linkFastSem_residual_sound`, `checkPanSemEvaluateExport_clauses_hold`,
-   `panEvaluateEquations_of_article_export`, and `PanSemPort.pan_evaluate_port` so every
-   `CompilerBridge` soundness theorem connects directly to `checkText` + `linkFastSem` +
-   `checkPanSemEvaluateExact` over the vendored Pancake OpenTheory articles!
+* `clause0_Skip .. clause19_ExtCall`: the eighteen equations without shared memory, as closed boolean terms with
+  their typing derivations.
+* `checkPanSemEvaluateExact` decides that a theorem has no hypotheses and that its clauses are those terms, types
+  included (`tmBeq_eq`), and checks the heads of the two `ShMem` clauses. `panzk-art --check-port` runs it on the
+  article.
+* `panEvaluateEquations_of_article_export`: in a model `M` with `StdBase M` and `PanSemArticleModel M` (the
+  datatypes and helper constants mean the Lean ones; nothing is assumed of `HOL4.panSem.evaluate`), a theorem
+  that passes the check and holds in `M` gives all 27 fields of `PanEvaluateEquations`.
+* `linked_article_pan_evaluate_port` composes this with `LinkFastSem.linkFastSem_residual_sound` and
+  `PanSemPort.pan_evaluate_port`.
 -/
 
 namespace PanZk.HolMeta.PanSemArticleBridge
@@ -779,7 +762,7 @@ end Clauses
 /-! ## 4. Exact AST + Type Checker (`checkPanSemEvaluateExact`) -/
 
 /-- Exact decidable checker for `articles/pancake/panSem.ot.art.xz` export `[139]`:
-verifies empty hypotheses, exact clause count `20`, **exact AST and type equality (`tmBeq`)**
+verifies empty hypotheses, exact clause count `20`, exact AST and type equality (`tmBeq`)
 for all 18 `noShMem` defining clauses (`0..5`, `8..19`), and LHS head checks for the 2 `ShMem`
 clauses (`6`, `7`). -/
 def checkPanSemEvaluateExact (th : Thm) : Bool :=
@@ -839,7 +822,7 @@ def diagnosePanSemEvaluateExact (th : Thm) : List Nat :=
     (checks.filter fun (_, ok) => !ok).map Prod.fst
 
 /-- Whenever `checkPanSemEvaluateExact th = true` and `Holds M (forgetAll th.concl)` (with
-`StdBase M` and `AndStdTy (forgetAll th.concl)`), ALL 18 exact `noShMem` clauses hold in `M`! -/
+`StdBase M` and `AndStdTy (forgetAll th.concl)`), all 18 exact `noShMem` clauses hold in `M`. -/
 theorem exact_clauses_hold {M : Model} (hStd : StdBase M) {th : Thm}
     (hchk : checkPanSemEvaluateExact th = true)
     (hand : AndStdTy (forgetAll th.concl))
@@ -888,7 +871,7 @@ types of `articles/pancake/panSem.ot.art.xz` export `[139]`.
 
 Critically, this structure makes **ZERO assumptions about `HOL4.panSem.evaluate`** — all 27
 defining equations of `PanEvaluateEquations M A.rep` are *derived* by
-`panEvaluateEquations_of_article_export` directly from the verified article export `[139]`! -/
+`panEvaluateEquations_of_article_export` directly from the verified article export `[139]`. -/
 structure PanSemArticleModel (M : Model) where
   rep : PanSemRep M
   -- Exact erased types match `panSem.ot.art.xz` export `[139]`
@@ -1490,7 +1473,7 @@ private theorem holds_fa6 {M : Model} (hStd : StdBase M) {a1 a2 a3 a4 a5 a6 : Ho
   rw [denote_tFa hStd] at d4; have d5 := d4 x5
   rw [denote_tFa hStd] at d5; have d6 := d5 x6; rwa [denote_tEq] at d6
 
-/-! ### Layer-by-layer `denote` evaluation combinators (linear-time, never unfolds unused branches!) -/
+/-! ### Layer-by-layer `denote` evaluation combinators (linear-time, never unfolds unused branches) -/
 
 private theorem eval_optCase_none {M : Model} (A : PanSemArticleModel M) {Γ : List HolType} {a b : HolType}
     (ρ : Env M.var M.op Γ) {o : TTerm Γ (tOpt a)} {n : TTerm Γ b} {s : TTerm Γ (ar a b)}
@@ -1699,7 +1682,7 @@ private theorem eval_ffiResCase_ret {M : Model} (A : PanSemArticleModel M) {Γ :
 local macro "step " e:term : tactic => `(tactic| (rw [$e:term]; rotate_right; exact rfl))
 local macro "step_by " e:term " with " t:tactic : tactic => `(tactic| (rw [$e:term]; rotate_right; $t))
 
-/-! ### Standalone per-clause derivations (each compiles independently in < 50 ms!) -/
+/-! ### Standalone per-clause derivations (each compiles independently in < 50 ms) -/
 
 private theorem derive_eq_Store {M : Model} (hStd : StdBase M) (A : PanSemArticleModel M)
     (h3 : Holds M clause3_Store.tm) (dest src : Pan.Exp) (s : PanState) :
@@ -2303,10 +2286,10 @@ private theorem derive_eq_ExtCall {M : Model} (hStd : StdBase M) (A : PanSemArti
                               rw [cast_cast, cast_eq, ← A.rep.withFfi_ok]
                               exact pair_ret_cast_raw A none _
 
-/-- **Main Semantic Derivation (`panEvaluateEquations_of_article_export`)**:
+/-- Main Semantic Derivation:
 From a verified `panSem.ot.art.xz` export `[139]` passing `checkPanSemEvaluateExact th = true`
 and holding in a `StdBase M` model `M` (`Holds M (forgetAll th.concl)` + `AndStdTy`), derives
-ALL 27 fields of `PanEvaluateEquations M A.rep` with ZERO assumptions on `HOL4.panSem.evaluate`! -/
+all 27 fields of `PanEvaluateEquations M A.rep` with ZERO assumptions on `HOL4.panSem.evaluate`. -/
 theorem panEvaluateEquations_of_article_export {M : Model} (hStd : StdBase M)
     (A : PanSemArticleModel M) {th : Thm}
     (hchk : checkPanSemEvaluateExact th = true)
