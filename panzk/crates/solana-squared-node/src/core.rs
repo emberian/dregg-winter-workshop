@@ -26,6 +26,7 @@
 //!   manifest's profile ([`crate::book::Env::child_of`]).
 
 mod committee;
+mod finals;
 mod observer;
 mod producers;
 mod sequencer;
@@ -36,6 +37,7 @@ use dsig_solana_wire::ledger_run::Crossing;
 use dsig_binfield::BinZkProfile;
 use dsig_field::keccak::digest50_framed;
 use dsig_solana_wire::bridge_vault::{HEADER_BYTES, Header, cert_message};
+use dsig_solana_wire::finality::{Final, certified_with};
 use dsig_solana_wire::keccak::HostKeccak256;
 use dsig_solana_wire::semvm::machine;
 use dsig_solana_wire::wind_out;
@@ -65,10 +67,12 @@ use crate::wire::{
 };
 
 use committee::Seat;
+use finals::News;
 use observer::{Follower, Tower, Worker};
 use sequencer::Sequencer;
 use shelf::Shelf;
 
+pub use finals::{Certified, Finals, Named, Signed, Weights};
 pub use producers::{Block, Chain, Making, ProducerEntry, ProducersConfig, Verdict, made_by, signed_block, vrf_pubkey_hex, vrf_secret};
 pub use sequencer::Proposal;
 
@@ -278,6 +282,9 @@ struct Common {
     slots: Option<Arc<SlotKeys>>,
     /// The chain of blocks, in a network of many producers.
     chain: Option<Chain>,
+    /// What the stake certified of it, in the nodes that follow it, and when this one last sent or asked again.
+    finals: Option<Finals>,
+    finals_ms: u64,
     /// The committee's keys, in the roster's order.
     roster: Vec<[u8; 32]>,
     genesis: DeskState,
@@ -313,6 +320,91 @@ impl Common {
         self.chain.as_ref().map_or(PeerId::Sequencer, |c| PeerId::Producer((turn % c.producers.list.len().max(1) as u64) as u32))
     }
 
+    // --- What the stake certifies ---
+
+    /// Do `f` with this node's statements, and pass on what came of it. `me` is the key of a producer.
+    fn say<F>(&mut self, f: F) -> Result<Effects, String>
+    where
+        F: FnOnce(&mut Finals, &dyn Fn(&Final) -> Option<finals::Weights>) -> Result<News, String>,
+    {
+        let (Some(k), Some(s)) = (&mut self.chain, &mut self.finals) else { return Err("this node follows no chain of statements".into()) };
+        let news = f(s, &|before| k.weights(certified_with(before)))?;
+        let mut out = vec![];
+        for x in &news.signed {
+            out.extend(Self::signature(x));
+        }
+        if let Some(two) = &news.twice {
+            out.push(to_all(BroadcastTarget::AllWatchtowers, WireMsg::TwoStatements { signed_hex: two.map(|s| hex::encode(s.to_bytes())).into() }));
+        }
+        for c in &news.certified {
+            let seq = c.named.statement.number - 1;
+            k.certify(seq, c.named.block)?;
+            // The producers gather it themselves. The others get it from who made the block, or ask.
+            if s.key().is_some() && k.block(seq).map(|b| b.producer) == s.key() {
+                let m = WireMsg::Statements { certified_hex: vec![hex::encode(c.to_bytes())] };
+                out.extend([BroadcastTarget::AllCommittee, BroadcastTarget::AllLightClients, BroadcastTarget::AllWatchtowers].map(|t| to_all(t, m.clone())));
+            }
+        }
+        Ok(out)
+    }
+
+    fn signature(s: &Signed) -> [NodeEffect; 2] {
+        [BroadcastTarget::AllProducers, BroadcastTarget::AllWatchtowers].map(|t| to_all(t, WireMsg::SignedStatement { signed_hex: hex::encode(s.to_bytes()) }))
+    }
+
+    /// This node holds the lock of the block `b` and has opened its batch, which settles with `header`: say so with its stake.
+    fn opened(&mut self, b: &Block, header: &Header) -> Effects {
+        let Some(digest) = self.chain.as_ref().map(|k| k.signed_digest(b)) else { return vec![] };
+        self.say(|f, by| f.hold(b.seq, b.slot(), digest, digest_of(header), by)).unwrap_or_else(|e| vec![alert("statement", e)])
+    }
+
+    /// Send again what no certificate has yet, and ask for the certificates of blocks that this node has and they are not here of.
+    fn statements(&mut self) -> Result<Effects, String> {
+        let retry = self.retry_ms();
+        let Some(f) = self.finals.as_ref().filter(|_| self.now_ms.saturating_sub(self.finals_ms) >= 2 * retry) else { return Ok(vec![]) };
+        self.finals_ms = self.now_ms;
+        let mut out: Effects = f.waiting().iter().flat_map(Self::signature).collect();
+        if self.chain.as_ref().is_some_and(|k| k.next_seq() > f.done()) {
+            out.push(send(self.maker(self.now_ms / retry), WireMsg::FetchStatements { from: f.done() + 1 }));
+        }
+        out.extend(self.say(|f, by| f.go_on(by))?);
+        Ok(out)
+    }
+
+    /// What to ask for when this node has no certificate of the block of number `seq`.
+    fn uncertified(&self, seq: u64) -> Option<WireMsg> {
+        let done = self.finals.as_ref().map_or(0, Finals::done);
+        (seq >= done).then_some(WireMsg::FetchStatements { from: done + 1 })
+    }
+
+    fn on_statement(&mut self, from: PeerId, signed: &str) -> Result<Effects, String> {
+        let s = Signed::from_bytes(&unhex("a statement", signed)?).ok_or("not a signed statement")?;
+        if !self.chain.as_ref().is_some_and(|k| k.has_staked(&s.staker)) {
+            return Err("a statement of somebody who has not staked".into());
+        }
+        let mut out = self.say(|f, by| f.vote(s, by))?;
+        // Whoever still sends it has not seen the certificate.
+        let has = self.finals.as_ref().map(|f| f.from(s.named.statement.number)).unwrap_or_default();
+        if matches!(from, PeerId::Producer(_)) && !has.is_empty() {
+            out.push(send(from, WireMsg::Statements { certified_hex: has.iter().map(|c| hex::encode(c.to_bytes())).collect() }));
+        }
+        Ok(out)
+    }
+
+    fn on_statements(&mut self, all: &[String]) -> Result<Effects, String> {
+        if all.len() > KEPT {
+            return Err("more certificates than anybody sends".into());
+        }
+        let mut out = vec![];
+        for c in all {
+            let c = Certified::from_bytes(&unhex("a certificate", c)?).ok_or("not a certificate")?;
+            out.extend(self.say(|f, by| f.show(c, by))?);
+        }
+        Ok(out)
+    }
+
+    // --- The chain ---
+
     /// Take what another node says of the chain, or ask it for what is missing before that.
     fn on_blocks(&mut self, from: PeerId, blocks: &[String]) -> Result<Effects, String> {
         let l1 = self.l1_slot;
@@ -327,12 +419,15 @@ impl Common {
         c.consider(&blocks, l1).map(|_| vec![])
     }
 
-    /// Begin the chain again at a locked batch, for a node that was away for longer than anybody can show it every block.
-    fn on_locked(&mut self, batch: &str, lock: &str, block: &str) -> Result<Effects, String> {
+    /// Begin the chain again at a certified block, for a node that was away for longer than anybody can show it every block.
+    fn on_locked(&mut self, from: PeerId, batch: &str, lock: &str, block: &str) -> Result<Effects, String> {
         let batch = wire::decode_blind_batch(&unhex("a batch", batch)?).ok_or("not a batch")?;
         let lock = wire::decode_blind_cert(&unhex("a certificate", lock)?).ok_or("not a certificate")?;
         let block = Block::from_bytes(&unhex("a block", block)?).ok_or("not a block")?;
         self.com.locks(&lock, &batch).map_err(why)?;
+        if let Some(ask) = self.uncertified(block.seq) {
+            return Ok(vec![send(from, ask)]);
+        }
         let Some(c) = self.chain.as_mut().filter(|c| block.names(&batch) && block.seq > c.next_seq()) else { return Ok(vec![]) };
         c.anchor(block)?;
         Ok(vec![])
@@ -617,6 +712,8 @@ impl NodeCore {
             env,
             com,
             slots,
+            finals: manifest.producers.as_ref().filter(|_| cfg.role != RoleKind::Prover).map(|_| Finals::open(handoff.instance, &genesis.ledger.commitment(), cfg.wal_dir.join("statements"))).transpose()?,
+            finals_ms: 0,
             chain: manifest.producers.as_ref().map(|p| Chain::open(p, handoff.instance, manifest.bin_profile(), cfg.wal_dir.join("blocks"))).transpose()?,
             roster,
             genesis,
@@ -629,6 +726,12 @@ impl NodeCore {
             views: BTreeMap::new(),
             shelf: matches!(cfg.role, RoleKind::Committee | RoleKind::LightClient).then(|| Shelf::open(cfg.wal_dir.join("batches"))).transpose()?,
         };
+        if let (Some(k), Some(f)) = (&mut common.chain, &mut common.finals) {
+            f.certificates().try_for_each(|c| k.certify(c.statement.number - 1, c.block))?;
+            if cfg.role == RoleKind::Sequencer {
+                f.sign_with(key()?);
+            }
+        }
         common.restore();
         let (peer_id, of) = match cfg.role {
             RoleKind::Sequencer => {
@@ -663,13 +766,15 @@ impl NodeCore {
         match input {
             NodeIn::Tick { now_ms, l1_slot } => {
                 (c.now_ms, c.l1_slot) = (c.now_ms.max(now_ms), c.l1_slot.max(l1_slot));
-                match &mut self.of {
-                    Role::Sequencer(s) => s.tick(c, wal),
-                    Role::Committee(s) => s.tick(c, wal),
-                    Role::Prover(w) => w.tick(c),
-                    Role::Watchtower(t) => t.look(c),
-                    Role::LightClient(f) => Ok(f.tick(c, None)),
-                }
+                let mut out = c.statements().unwrap_or_else(|e| vec![alert("statement", e)]);
+                out.extend(match &mut self.of {
+                    Role::Sequencer(s) => s.tick(c, wal)?,
+                    Role::Committee(s) => s.tick(c, wal)?,
+                    Role::Prover(w) => w.tick(c)?,
+                    Role::Watchtower(t) => t.look(c)?,
+                    Role::LightClient(f) => f.tick(c, None),
+                });
+                Ok(out)
             }
             NodeIn::L1Observed(l1) => {
                 c.l1_slot = c.l1_slot.max(l1.slot);
@@ -703,12 +808,30 @@ impl NodeCore {
             NodeIn::Net { from, msg: WireMsg::FetchChain { from: first } } => {
                 let blocks = c.blocks(from, first);
                 Ok(match &self.of {
-                    Role::Sequencer(s) if blocks.is_empty() => s.last_locked(first).map(|m| send(from, m)).into_iter().collect(),
+                    Role::Sequencer(s) if blocks.is_empty() => s.last_locked(c, first).map(|m| send(from, m)).into_iter().collect(),
                     _ => blocks,
                 })
             }
-            NodeIn::Net { msg: WireMsg::LockedBatch { batch_wire_hex, lock_cert_hex, block_hex, .. }, .. } if !matches!(self.of, Role::Sequencer(_)) => {
-                c.on_locked(&batch_wire_hex, &lock_cert_hex, &block_hex)
+            NodeIn::Net { from, msg: WireMsg::LockedBatch { batch_wire_hex, lock_cert_hex, block_hex, .. } } if !matches!(self.of, Role::Sequencer(_)) => {
+                c.on_locked(from, &batch_wire_hex, &lock_cert_hex, &block_hex)
+            }
+            NodeIn::Net { from, msg: WireMsg::SignedStatement { signed_hex } } => {
+                let mut out = c.on_statement(from, &signed_hex)?;
+                if let Role::Watchtower(t) = &mut self.of {
+                    // What it found itself it need not send to itself.
+                    for e in std::mem::take(&mut out) {
+                        match e {
+                            NodeEffect::Broadcast { target: BroadcastTarget::AllWatchtowers, msg } => out.extend(t.on_msg(c, wal, msg)?),
+                            e => out.push(e),
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            NodeIn::Net { msg: WireMsg::Statements { certified_hex }, .. } => c.on_statements(&certified_hex),
+            NodeIn::Net { from, msg: WireMsg::FetchStatements { from: first } } => {
+                let all: Vec<String> = c.finals.as_ref().map(|f| f.from(first)).unwrap_or_default().iter().map(|c| hex::encode(c.to_bytes())).collect();
+                Ok(if all.is_empty() { vec![] } else { vec![send(from, WireMsg::Statements { certified_hex: all })] })
             }
             NodeIn::Net { from, msg: WireMsg::FetchStakes { root } } => {
                 let of = c.chain.as_ref().and_then(|k| k.stakes_of(&root));
@@ -789,7 +912,7 @@ impl NodeCore {
                 json!({ "length": s.chain_length, "slot": s.global_slot, "slot_now": slot, "epoch": s.epoch, "min_window_density": s.min_window_density,
                         "tip_hex": hex::encode(&wide(&k.tip().root())[..32]) })
             }),
-            "vault": c.vault(), "shows_settled": c.last_settled().is_none_or(|s| c.views.contains_key(&s)),
+            "final_blocks": c.finals.as_ref().map(Finals::done), "vault": c.vault(), "shows_settled": c.last_settled().is_none_or(|s| c.views.contains_key(&s)),
         });
         let more = match &self.of {
             Role::Sequencer(s) => s.status(c),
@@ -807,6 +930,11 @@ impl NodeCore {
     /// The chain of blocks, in a network of many producers.
     pub fn chain(&self) -> Option<&Chain> {
         self.common.chain.as_ref()
+    }
+
+    /// The last statement that the stake certified, in a network of many producers: its number is that of the blocks that are final.
+    pub fn last_certified(&self) -> Option<Final> {
+        self.common.finals.as_ref().map(Finals::last_certified)
     }
 
     /// The last certified batch this node has checked.

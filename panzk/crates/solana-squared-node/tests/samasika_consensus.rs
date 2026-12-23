@@ -80,12 +80,16 @@ struct Sim {
     jumps: Option<PeerId>,
     /// A producer that signs another block for each slot it wins.
     doubles: Option<SigningKey>,
+    /// A staker that signs another statement for each number it signs, and sends that one to half of the others.
+    sign_twice: Option<SigningKey>,
     /// By number: the locked batch's root, and its tickets.
     locked: BTreeMap<u64, ([u8; 50], Vec<u32>)>,
     slot_proofs: Vec<(Duration, usize)>,
     /// The proofs of won slots are kept back until two producers have one for the same number, and then come at once.
     hold: bool,
     held: Vec<(PeerId, u64, NodeIn)>,
+    /// The slots of those that came at once.
+    together: BTreeSet<u64>,
 }
 
 impl Sim {
@@ -115,7 +119,7 @@ impl Sim {
         }
         let mut s = Sim {
             made, manifest, dir, l1, nodes: BTreeMap::new(), apart: BTreeSet::new(), queue: BTreeMap::new(), count: 0, now: 0, replies: BTreeMap::new(), asked: 0,
-            alerts: vec![], acts: vec![], proposed: BTreeMap::new(), rng: 1, lost: 0, twice: 0, jumps: None, doubles: None, locked: BTreeMap::new(), slot_proofs: vec![], hold: false, held: vec![],
+            alerts: vec![], acts: vec![], proposed: BTreeMap::new(), rng: 1, lost: 0, twice: 0, jumps: None, doubles: None, sign_twice: None, locked: BTreeMap::new(), slot_proofs: vec![], hold: false, held: vec![], together: BTreeSet::new(),
         };
         let t = Instant::now();
         let all = (0..4).map(PeerId::Committee).chain((0..5).map(PeerId::Producer)).chain([PeerId::Prover(0), PeerId::Watchtower(0), PeerId::LightClient(0)]);
@@ -217,6 +221,8 @@ impl Sim {
                     };
                     to.iter().for_each(|q| self.send(p, *q, last.clone()));
                 }
+                let other = self.sign_twice.as_ref().and_then(|k| second_statement(k, &msg));
+                other.into_iter().for_each(|m| to.iter().step_by(2).for_each(|q| self.send(p, *q, m.clone())));
                 let rival = self.doubles.clone().and_then(|k| self.rival(p, &k, &msg));
                 to.iter().for_each(|q| self.send(p, *q, msg.clone()));
                 rival.into_iter().for_each(|m| to.iter().for_each(|q| self.send(p, *q, m.clone())));
@@ -242,7 +248,10 @@ impl Sim {
                 self.held.push((p, m.seq, done));
                 if self.held.iter().filter(|h| h.1 == m.seq).map(|h| h.0).collect::<BTreeSet<_>>().len() > 1 {
                     self.hold = false;
-                    for (p, _, done) in std::mem::take(&mut self.held) {
+                    for (p, seq, done) in std::mem::take(&mut self.held) {
+                        if let NodeIn::SlotProved { slot, .. } = &done {
+                            self.together.extend((seq == m.seq).then_some(*slot));
+                        }
                         self.at(self.now + 150, Event::Give(p, done));
                     }
                 }
@@ -418,6 +427,17 @@ impl Sim {
     }
 }
 
+/// The statement that `msg` has a signature of by `key`, signed by it for another state.
+fn second_statement(key: &SigningKey, msg: &WireMsg) -> Option<WireMsg> {
+    use dsig_solana_wire::{finality::certified, keccak::HostKeccak256};
+    let WireMsg::SignedStatement { signed_hex } = msg else { return None };
+    let mut s = solana_squared_node::core::Signed::from_bytes(&hex::decode(signed_hex).unwrap()).filter(|s| s.staker == address(key))?;
+    s.named.header = [0x66; 32];
+    s.named.statement.digest = certified(&HostKeccak256, &s.named.block, &s.named.header);
+    s.signature = key.sign(&s.named.statement.to_bytes()).to_bytes();
+    Some(WireMsg::SignedStatement { signed_hex: hex::encode(s.to_bytes()) })
+}
+
 /// Every slot was won by who made its block, and the headers are one chain.
 fn check_chain(s: &Sim) {
     let mut slot = 0;
@@ -460,7 +480,9 @@ fn five_producers_make_one_chain() {
     let first: Vec<&Block> = rivals.iter().filter(|b| b.1 == 0).map(|b| &b.0).collect();
     assert!(first.len() > 1);
     // All that have heard both take the same one (Lean `canonicalTip_congr`).
-    let (b, best) = (&s.blocks()[n as usize], s.producer(0).chain().unwrap().choose(first.iter().copied()).unwrap());
+    // Of the two that came at once, and of the one that has the batch: a third winner may have come in time, or too late.
+    let b = &s.blocks()[n as usize];
+    let best = s.producer(0).chain().unwrap().choose(first.iter().copied().filter(|x| s.together.contains(&x.slot()) || x.batch == b.batch)).unwrap();
     assert_eq!(best.batch, b.batch, "another of two winners than everybody's");
     println!("  batch {n}: slots {:?} were won, and producer {} has the batch", first.iter().map(|b| (b.slot(), who(&s, &b.producer))).collect::<Vec<_>>(), who(&s, &b.producer));
     check_chain(&s);
@@ -612,7 +634,11 @@ fn epochs(s: &mut Sim, step: &dyn Fn(&str, &Sim)) {
         if e == 1 {
             assert!(of.iter().all(|b| b.header.summary.seed_eta == gathered), "the seed that was gathered in epoch 0");
         }
-        step(&format!("epoch {e}: {} batches", of.len()), s);
+        let batches = of.len();
+        // Those of epoch 2 are certified without the two that left, of whose stake the first block of the epoch still needed a quorum.
+        let n = s.blocks().len() as u64;
+        s.until("the epoch's blocks to be final", 60_000, |s| s.producer(0).last_certified().unwrap().number >= n);
+        step(&format!("epoch {e}: {batches} batches, all final"), s);
     }
 }
 
@@ -774,6 +800,126 @@ fn an_old_outage_does_not_give_the_chain_to_a_later_fork() {
     let mut misled = open("misled");
     fork.blocks().iter().for_each(|b| misled.told(b.clone()).unwrap());
     assert_eq!(misled.consider(ours.blocks(), now), Err("a block without its proof".into()));
+}
+
+/// Whoever has the certificate of a block takes no chain without it, however long and dense that one is. The same chain is taken by a node that has no
+/// certificate, but for its proofs, which nobody could make here.
+#[test]
+fn a_better_chain_without_the_certified_block_is_not_taken() {
+    use solana_squared_node::core::{Chain, ProducerEntry, ProducersConfig, vrf_pubkey_hex};
+    let keys: Vec<SigningKey> = (1..=2).map(|n| SigningKey::from_bytes(&[n; 32])).collect();
+    let entry = |k: &SigningKey, stake| ProducerEntry { ed25519_pubkey_hex: hex::encode(address(k)), vrf_pubkey_hex: vrf_pubkey_hex(&vrf_secret(k)), stake, endpoint: String::new() };
+    let of = ProducersConfig { seed_hex: "05".repeat(32), list: vec![entry(&keys[0], 80), entry(&keys[1], 20)] };
+    let dir = tempfile::tempdir().unwrap();
+    let open = |name: &str| {
+        let mut c = Chain::open(&of, [7; 32], dsig_binfield::BinZkProfile::Everyday80, dir.path().join(name)).unwrap();
+        c.set_clock(0, 1);
+        c
+    };
+    let grow = |c: &mut Chain, by: &SigningKey, from: u64, every: u64, n: u64| {
+        for slot in (0..n).map(|i| from + i * every) {
+            let b = c.unproved(by, slot, [slot, 9, 9, 9], [slot as u8; 50]).unwrap();
+            c.lock(b).unwrap();
+        }
+    };
+    let (mut ours, mut fork) = (open("ours"), open("fork"));
+    grow(&mut ours, &keys[0], 40, 40, 6);
+    fork.lock(ours.blocks()[0].clone()).unwrap();
+    grow(&mut fork, &keys[1], 41, 1, 60);
+    let node = |name: &str| {
+        let mut c = open(name);
+        ours.blocks().iter().for_each(|b| c.told(b.clone()).unwrap());
+        c
+    };
+    // It would take the longer one, if that had proofs.
+    assert_eq!(node("without").consider(fork.blocks(), 400), Err("a block without its proof".into()));
+    let refused = Err("a chain without a block that the stake certified".to_string());
+    let third = ours.signed_digest(&ours.blocks()[2]);
+    let mut c = node("with");
+    c.certify(2, third).unwrap();
+    assert_eq!((c.done(), c.consider(fork.blocks(), 400)), (3, refused.clone()));
+    // One that goes on from the certified block is as good as before.
+    let mut later = open("later");
+    ours.blocks()[..3].iter().for_each(|b| later.lock(b.clone()).unwrap());
+    grow(&mut later, &keys[1], 130, 1, 60);
+    assert_eq!(c.consider(later.blocks(), 400), Err("a block without its proof".into()));
+    // A node that was on the fork and gets the certificate leaves it, and one that has no block yet does not take it.
+    let mut misled = open("misled");
+    fork.blocks().iter().for_each(|b| misled.told(b.clone()).unwrap());
+    misled.certify(2, third).unwrap();
+    assert_eq!(misled.next_seq(), 2);
+    let mut new = open("new");
+    new.certify(2, third).unwrap();
+    assert_eq!(new.consider(fork.blocks(), 400), refused);
+    assert_eq!(new.consider(ours.blocks(), 400), Err("a block without its proof".into()));
+    // It begins again at the certified block and at no other.
+    assert_eq!(new.anchor(Block { proof: None, ..ours.blocks()[2].clone() }), Err("not a later block with its proof".into()));
+}
+
+/// The stakers sign each block that is locked, and more than two thirds of the stake make it final. With 400 of 1,000 away nothing more is final, the chain goes on and nobody
+/// loses anything. When that staker is back it signs what it missed, block after block.
+#[test]
+fn the_stake_certifies_blocks() {
+    let mut s = Sim::new();
+    let done = |s: &Sim| s.producer(1).last_certified().unwrap().number;
+    s.until("final blocks", 60_000, |s| done(s) >= 3);
+    // Two that have 300 together are not missed: 700 of 1,000 is a quorum.
+    [1, 4].map(PeerId::Producer).into_iter().for_each(|p| drop(s.nodes.insert(p, None)));
+    let last = |s: &Sim| s.producer(2).last_certified().unwrap().number;
+    let n = last(&s);
+    s.until("more of them without two stakers", 120_000, |s| last(s) >= n + 3);
+    [1, 4].map(PeerId::Producer).into_iter().for_each(|p| s.up(p));
+    s.until("everybody at one certificate", 60_000, |s| s.agree() && one_statement(s));
+    check_statements(&s);
+
+    let bond = |s: &Sim| { let v = s.l1.observe_vault().unwrap(); (v.staked, v.unbonding, v.stakers.iter().map(|x| x.bonded).collect::<Vec<_>>()) };
+    let was = bond(&s);
+    s.nodes.insert(PeerId::Producer(0), None);
+    s.run(3_000);
+    let (n, blocks) = (done(&s), s.producer(1).chain().unwrap().next_seq());
+    s.until("five blocks more", 120_000, |s| s.producer(1).chain().unwrap().next_seq() >= blocks + 5);
+    assert_eq!(done(&s), n, "600 of 1,000 are no quorum");
+    assert_eq!(bond(&s), was, "a staker that was away lost something");
+    // Those that go down in the meantime have what they signed on their disks.
+    s.nodes.insert(PeerId::Producer(2), None);
+    s.up(PeerId::Producer(2));
+    s.up(PeerId::Producer(0));
+    let to = s.producer(1).chain().unwrap().next_seq();
+    s.until("the blocks of the meantime to be final", 60_000, |s| done(s) >= to && one_statement(s));
+    check_statements(&s);
+    println!("final up to block {to}; {n} before the largest staker went away and {} after it was back", done(&s));
+    assert!(s.alerts.is_empty() && s.acts.iter().all(|a| !a.1.starts_with("Slash")), "{:?}", s.alerts);
+}
+
+/// All that are up and follow the chain have the same last certificate.
+fn one_statement(s: &Sim) -> bool {
+    let all: BTreeSet<Vec<u8>> = s.live().filter_map(|n| n.1.last_certified()).map(|f| f.to_bytes().to_vec()).collect();
+    all.len() == 1
+}
+
+/// The last certified statement is the chain of all the blocks before it, made again from them and the headers on L1.
+fn check_statements(s: &Sim) {
+    let (k, last) = (s.producer(0).chain().unwrap(), s.producer(0).last_certified().unwrap());
+    let b = &k.blocks()[last.number as usize - 1];
+    assert_eq!((b.seq + 1, b.slot(), k.done()), (last.number, last.slot, last.number));
+    for (p, n) in s.live().filter(|n| n.1.last_certified().is_some()) {
+        let k = n.chain().unwrap();
+        let of = |k: &solana_squared_node::core::Chain| k.block(b.seq).map(|b| k.signed_digest(b));
+        assert!(of(k).is_none_or(|d| Some(d) == of(s.producer(0).chain().unwrap())), "{p:?} is on another chain");
+    }
+}
+
+/// A staker that signs two statements of one number is found out by whoever sees both.
+#[test]
+fn two_statements_of_one_number_are_shown() {
+    let mut s = Sim::new();
+    s.until("a final block", 60_000, |s| s.producer(0).last_certified().unwrap().number >= 1);
+    let key = load_ed25519_signing_key(s.made.keys_dir.join("producer-3.key")).unwrap();
+    s.sign_twice = Some(key.clone());
+    s.until("the watchtower to see it", 60_000, |s| s.alerts.iter().any(|a| a.1 == "two_statements"));
+    s.sign_twice = None;
+    let n = s.producer(0).last_certified().unwrap().number;
+    s.until("more final blocks", 60_000, |s| s.producer(0).last_certified().unwrap().number >= n + 2);
 }
 
 /// Packets are lost, late and doubled, and producers and members go down at any moment and come back with their logs. No producer makes two blocks in a slot,

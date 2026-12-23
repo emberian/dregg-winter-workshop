@@ -12,7 +12,7 @@ use panzk_zkvm::solana_squared::step::settle::header_of;
 use panzk_zkvm::solana_squared::step::narrow;
 
 use super::{
-    Block, signed_block, unhex, BroadcastTarget, Common, Effects, L1Action, L1VaultSnapshot, NodeEffect, PeerId, ProverJob, ProverOutput, ReplayState, Strip, Value, Wal, WalRecord,
+    Block, Signed, signed_block, unhex, BroadcastTarget, Common, Effects, L1Action, L1VaultSnapshot, NodeEffect, PeerId, ProverJob, ProverOutput, ReplayState, Strip, Value, Wal, WalRecord,
     WireMsg, alert, decode_hex_exact, json, keep, send, strip_message, to_all, why,
 };
 use crate::book::flows_of;
@@ -200,6 +200,8 @@ pub(super) struct Tower {
     wound: Option<u64>,
     /// The producers it has shown L1 for two blocks, with the slot.
     fined: BTreeSet<([u8; 32], u64)>,
+    /// The stakers it has shown L1 for two statements of one number.
+    convicted: BTreeSet<[u8; 32]>,
 }
 
 impl Tower {
@@ -285,6 +287,20 @@ impl Tower {
         Ok(out)
     }
 
+    /// Two statements of one number with one staker's signature take its stake.
+    fn two_statements(&mut self, c: &Common, signed: &[String]) -> Result<Effects, String> {
+        let read = |s: &String| Signed::from_bytes(&unhex("a statement", s)?).filter(Signed::holds).ok_or("not a signed statement".to_string());
+        let [a, b]: [Signed; 2] = signed.iter().map(read).collect::<Result<Vec<_>, _>>()?.try_into().map_err(|_| "not two statements")?;
+        let (one, two) = (a.named.statement, b.named.statement);
+        if a.staker != b.staker || one.instance != c.env.instance || !one.conflicts(&two) || !c.chain.as_ref().is_some_and(|k| k.has_staked(&a.staker)) {
+            return Err("no fault of a staker".into());
+        }
+        if !self.convicted.insert(a.staker) {
+            return Ok(vec![]);
+        }
+        Ok(vec![alert("two_statements", format!("staker {} signed two statements of number {}", hex::encode(a.staker), one.number))])
+    }
+
     /// Two blocks for one slot with one producer's signature take its stake.
     fn two_blocks(&mut self, c: &Common, blocks: &[String]) -> Result<Effects, String> {
         let read = |b: &String| Block::from_bytes(&unhex("a block", b)?).ok_or("not a block".to_string());
@@ -324,6 +340,7 @@ impl Tower {
             }
             WireMsg::PublishDaStrip { .. } => self.strip(c, &msg),
             WireMsg::TwoBlocks { blocks_hex } => self.two_blocks(c, blocks_hex),
+            WireMsg::TwoStatements { signed_hex } => self.two_statements(c, signed_hex),
             _ => Err("not a message for a watchtower".into()),
         }
     }

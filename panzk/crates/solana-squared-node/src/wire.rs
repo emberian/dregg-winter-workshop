@@ -1650,6 +1650,22 @@ pub enum WireMsg {
     Stakes {
         places: Vec<(u32, Root, u64)>,
     },
+    /// A staker's signature of the statement that a block is certified: `core::finals::Signed::to_bytes`.
+    SignedStatement {
+        signed_hex: String,
+    },
+    /// The certificates from a statement's number on, for a node that lacks them.
+    FetchStatements {
+        from: u64,
+    },
+    /// Certified statements, one after another: `core::finals::Certified::to_bytes`.
+    Statements {
+        certified_hex: Vec<String>,
+    },
+    /// Two statements of one number that a staker signed: what costs it its stake.
+    TwoStatements {
+        signed_hex: Vec<String>,
+    },
     /// Two blocks that a producer signed for one slot, without their proofs: what costs it its stake.
     TwoBlocks {
         blocks_hex: Vec<String>,

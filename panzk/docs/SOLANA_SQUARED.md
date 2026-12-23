@@ -411,7 +411,7 @@ moves one or adds one gets no certificate.
 
 **Many producers** (`core/producers.rs`; `keygen --producers 40,25,20,10,5`). Then each of them stakes on L1 under a key of its own (`STAKER_BOND`), and none has a seat. L1's
 clock counts the ledger's slots, `--slot-len` of its own to each. In every slot each producer draws in private against its stake (`samasika::draw`), so nobody knows beforehand whom
-to hold up. An epoch is drawn with L1's table of stakes as the epoch before it began, which every node makes of the stakers' accounts there and checks by the root. One slot in forty has a winner, who proposes a batch in a block: a header that says the whole chain in 320 bytes, a proof that it follows the last block and that the slot was won (146 kB, a
+to hold up. An epoch is drawn with L1's table of stakes as the epoch before it began, which every node makes of the stakers' accounts there and checks by the root. One slot in forty has a winner, who proposes a batch in a block: a header that says the whole chain in 352 bytes, a proof that it follows the last block and that the slot was won (146 kB, a
 tenth of a second to make), and a signature.
 
 * **A slot without a winner** has no block. A producer that is away owes none and loses nothing.
@@ -420,6 +420,13 @@ tenth of a second to make), and a signature.
   and proposes again what a quorum prevoted. A round is used up by a block that was won and by nothing else: a proposal for a later one brings the blocks before it.
 * **The lock** is the committee's, as before: no key opens an order until two votes of a quorum have ended the fork. Every producer opens the locked batch and has the same
   state after it. Its maker promises it against its own stake, has it proved, certified and settled; another does when the maker has not in twelve rounds.
+* **The certificate of the stake** (`core/finals.rs`, Lean `Samasika/Finality`). A producer that holds the lock of a batch and has opened it has made the header with which the batch
+  settles. It signs the statement that the block and that header are the next final ones, after the statement before, so all that hold the lock sign the same 120 bytes. The signature is on its
+  disk first, and it signs one statement a number. When stakers with more than two thirds of the stake have signed, by the table that the slot lottery uses at the block before, the
+  block is final: no node takes a chain without it, however long or dense (Lean `certified_stays`), and a node that was away for long begins again at a final block
+  and at no other. With a third of the stake away nothing more is final and nobody loses anything. The producers keep every batch that is not final, and one that comes back takes them one after another
+  and signs each. `/status` has the number of final blocks (`final_blocks`).
+* **Two statements of one number** with one staker's signature: whoever gets both hands them to the watchtowers.
 * **Two blocks for one slot** with one producer's signature: a member that gets both hands them to the watchtowers, and L1 takes the stake (`STAKER_SLASH`).
 * **Actions** go to any producer and it passes them on.
 * **Another history** (`Chain::consider`). A node that comes late is told chains and takes the better one (`samasika::better_chain`): the longer of two that part late, and of two

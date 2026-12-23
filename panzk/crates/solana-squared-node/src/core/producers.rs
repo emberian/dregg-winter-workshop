@@ -18,6 +18,9 @@
 //! the fork is taken, however long the other is and whatever either was before (Lean `better_long_iff`). A stretch without blocks that both chains have
 //! costs neither. A chain that loses is not checked further. One that would win has its proofs checked first. What a node itself saw locked it never
 //! gives up.
+//!
+//! All of that is for the blocks after the last one that the stake certified ([`super::finals`]). A chain without a certified block is refused, whatever its
+//! length or density, and a node that was away for long begins again at a certified block ([`Chain::anchor`]).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -36,7 +39,8 @@ use panzk_zkvm::solana_squared::samasika::{
 use panzk_zkvm::solana_squared::step::{Root, short, wide};
 use serde::{Deserialize, Serialize};
 
-use super::why;
+use super::finals::Weights;
+use super::{KEPT, why};
 use crate::config::decode_hex_exact;
 use crate::l1::{EpochTable, L1VaultSnapshot, table_of};
 use crate::wire::{BinReader, BinWriter};
@@ -242,6 +246,13 @@ pub struct Chain {
     tables: BTreeMap<u64, StakeTable>,
     /// The tables this node has seen on L1, each when it was the last.
     known: Vec<StakeTable>,
+    /// Whose key and wins are at a place of a table.
+    names: BTreeMap<(u32, Root), [u8; 32]>,
+    /// The blocks before this number are final, and what the last certificates name: by number, what the block's producer signed.
+    done: u64,
+    certified: BTreeMap<u64, [u8; 32]>,
+    /// The first block that has its proof.
+    proved: u64,
     /// L1's slot in which slot 0 began, and how many of L1's a slot has, once this node has looked at the vault.
     clock: Option<(u64, u64)>,
     dir: PathBuf,
@@ -312,8 +323,10 @@ impl Chain {
         let hash = root_of(&instance);
         let genesis = Header { summary: Summary::genesis(&SSQ, seed, table.commitment(), hash), ledger: hash };
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let keys = producers.keys()?;
+        let names = table.iter().map(|(p, k, _)| ((p, k.0), keys[p as usize])).collect();
         let mut c = Chain {
-            producers: producers.clone(), instance, profile, keys: producers.keys()?, genesis, first: 0, blocks: vec![], seen: 0, tables: BTreeMap::from([(0, table.clone())]), known: vec![table], clock: None, dir,
+            producers: producers.clone(), instance, profile, keys, names, done: 0, certified: BTreeMap::new(), proved: 0, genesis, first: 0, blocks: vec![], seen: 0, tables: BTreeMap::from([(0, table.clone())]), known: vec![table], clock: None, dir,
         };
         if let Ok(b) = std::fs::read(c.stakes_file()) {
             c.tables.extend(Self::read_stakes(&b).ok_or_else(|| format!("{} does not read", c.stakes_file().display()))?);
@@ -334,6 +347,7 @@ impl Chain {
         if c.blocks.is_empty() {
             (c.first, c.seen) = (0, 0);
         }
+        c.proved = c.blocks.iter().find(|b| b.proof.is_some()).map_or(c.next_seq(), |b| b.seq);
         Ok(c)
     }
 
@@ -367,11 +381,29 @@ impl Chain {
     pub fn observe(&mut self, l1: &L1VaultSnapshot) -> Result<Option<Root>, String> {
         self.clock = Some((l1.genesis, l1.slot_len));
         let now = table_of(&l1.stakers);
+        self.names.extend(l1.stakers.iter().map(|s| ((s.place, s.vrf), s.key)));
         // Read a moment before or after a stake moved, it is not L1's, and the next look has it.
         if (wide(&now.root())[..32] == l1.table_root) && now.total() == l1.staked && self.known.last() != Some(&now) {
             self.known.push(now);
         }
         self.fill(&l1.tables)
+    }
+
+    /// Who had what stake when `epoch` began. One whose key this node does not know is in the total alone.
+    pub fn weights(&self, epoch: u64) -> Option<Weights> {
+        let t = self.tables.get(&epoch)?;
+        let mut w = Weights { total: t.total(), of: BTreeMap::new() };
+        for (p, k, s) in t.iter() {
+            if let Some(key) = self.names.get(&(p, k.0)) {
+                *w.of.entry(*key).or_default() += s;
+            }
+        }
+        Some(w)
+    }
+
+    /// Whether `key` is in a table this node knows.
+    pub fn has_staked(&self, key: &[u8; 32]) -> bool {
+        self.names.values().any(|k| k == key)
     }
 
     /// The table with the root `root`, for a node that lacks it.
@@ -492,12 +524,59 @@ impl Chain {
         self.blocks.get(seq.checked_sub(self.first)? as usize)
     }
 
-    /// Begin again at `b`, whose batch's lock this node has checked: the blocks between its own last one and `b` have no proofs any more, and nobody can
-    /// show them. Its proof says that its slot was won after a parent that nobody here knows, and its producer signed it: a header with another history,
-    /// for a batch the committee locked, is a second block of that slot by its producer.
+    /// What the producer of `b` signed of it.
+    pub fn signed_digest(&self, b: &Block) -> [u8; 32] {
+        signed_block(&self.instance, &b.header).digest
+    }
+
+    /// A quorum of the stake certified the block of number `seq`, whose producer signed `digest`. From here on this node takes no chain without it (Lean
+    /// `certified_stays`). It gives up a block that it was told of and that is not that one; one whose lock it saw is never another than the certified one, while
+    /// at most a third of the stake is off the rules.
+    pub fn certify(&mut self, seq: u64, digest: [u8; 32]) -> Result<(), String> {
+        self.certified.insert(seq, digest);
+        while self.certified.len() > KEPT {
+            self.certified.pop_first();
+        }
+        self.done = self.done.max(seq + 1);
+        if let Some(b) = self.block(seq).filter(|b| self.signed_digest(b) != digest) {
+            if b.seq < self.seen {
+                return Err(format!("a quorum of the stake certified another block at {seq} than the one this node saw locked"));
+            }
+            self.blocks.truncate((seq - self.first) as usize);
+        }
+        self.drop_proofs()
+    }
+
+    /// The number of blocks that are final.
+    pub fn done(&self) -> u64 {
+        self.done
+    }
+
+    /// Whether `b` is another block than the certified one of its number.
+    fn against(&self, b: &Block) -> bool {
+        self.certified.get(&b.seq).is_some_and(|d| *d != self.signed_digest(b))
+    }
+
+    /// The proofs of the last blocks are kept for whoever comes late, and those of the blocks that are not final, whose batches everybody still has to take one after another.
+    fn drop_proofs(&mut self) -> Result<(), String> {
+        while self.proved < self.done.min(self.next_seq().saturating_sub(PROVED)) {
+            if let Some(i) = self.proved.checked_sub(self.first) {
+                self.blocks[i as usize].proof = None;
+                self.save(&self.blocks[i as usize], self.proved < self.seen)?;
+            }
+            self.proved += 1;
+        }
+        Ok(())
+    }
+
+    /// Begin again at `b`, which a quorum of the stake certified and this node has checked that: the blocks between its own last one and `b` have no proofs any more, and
+    /// nobody can show them. The certificate names all of its header, so its history too.
     pub fn anchor(&mut self, b: Block) -> Result<(), String> {
         if b.seq <= self.next_seq() || b.proof.is_none() {
             return Err("not a later block with its proof".into());
+        }
+        if self.certified.get(&b.seq) != Some(&self.signed_digest(&b)) {
+            return Err("a block that this node has no certificate of".into());
         }
         if !self.is_producer(&b.producer) || !signed_by(&b.producer, &signed_block(&self.instance, &b.header).to_bytes(), &b.signature) || b.header.ledger != body(&self.instance, b.seq, &b.batch, &b.producer) {
             return Err("no producer's signature".into());
@@ -505,7 +584,7 @@ impl Chain {
         self.save(&b, true)?;
         let at = self.dir.join("first");
         std::fs::write(&at, b.seq.to_le_bytes()).map_err(|e| format!("{}: {e}", at.display()))?;
-        (self.first, self.seen) = (b.seq, b.seq + 1);
+        (self.first, self.seen, self.proved) = (b.seq, b.seq + 1, b.seq);
         self.blocks = vec![b];
         Ok(())
     }
@@ -575,6 +654,9 @@ impl Chain {
         }
         let seq = b.seq;
         self.follows(self.header_before(seq)?, seq, &b)?;
+        if self.against(&b) {
+            return Err(format!("a lock at {seq}, where the stake certified another block"));
+        }
         self.save(&b, true)?;
         // What another node told of the numbers from here on goes, unless it began with this very block.
         if self.block(seq).is_none_or(|o| o.header != b.header) {
@@ -582,15 +664,11 @@ impl Chain {
             self.blocks.push(b);
         }
         self.seen = seq + 1;
-        if let Some(old) = seq.checked_sub(PROVED).and_then(|s| s.checked_sub(self.first)) {
-            self.blocks[old as usize].proof = None;
-            self.save(&self.blocks[old as usize], true)?;
-        }
-        Ok(())
+        self.drop_proofs()
     }
 
     /// What another node says the chain is from its first block's number on. It is taken where it is better than this node's from there, after its
-    /// proofs were checked, and never against a lock that this node saw.
+    /// proofs were checked, never against a lock that this node saw, and never without a block that this node has the certificate of, however much better it is.
     pub fn consider(&mut self, other: &[Block], l1_slot: u64) -> Result<Verdict, String> {
         let now = self.slot(l1_slot).ok_or("this node has not seen L1's clock")? + AHEAD;
         let other = &other[other.iter().take_while(|b| b.seq < self.first).count()..];
@@ -598,6 +676,9 @@ impl Chain {
         let known = other.iter().take_while(ours).count();
         let new = &other[known..];
         let Some(first) = new.first() else { return Ok(Verdict::Known) };
+        if first.seq < self.done && self.block(first.seq).is_some() || new.iter().any(|b| self.against(b)) {
+            return Err("a chain without a block that the stake certified".into());
+        }
         // By their headers first: whoever has a worse chain is not worth the proofs.
         let mut parent = self.header_before(first.seq)?;
         for (i, b) in new.iter().enumerate() {
@@ -695,7 +776,7 @@ impl Chain {
     /// Begin at `b` without its proof: [`Self::anchor`] for tests.
     #[doc(hidden)]
     pub fn told_from(&mut self, b: Block) {
-        (self.first, self.seen) = (b.seq, b.seq + 1);
+        (self.first, self.seen, self.proved) = (b.seq, b.seq + 1, b.seq);
         self.blocks = vec![b];
     }
 

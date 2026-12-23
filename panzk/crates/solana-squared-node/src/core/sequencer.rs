@@ -163,8 +163,11 @@ struct Turn {
     heard: Vec<(Proposal, u64)>,
     /// A slot was won, and its block is being proved.
     making: Option<(Making, Proposal, Vec<Waiting>)>,
-    /// The last batches locked, for a producer that was away, and when this one last asked.
+    /// The last batches locked, and all that are not final, for a producer that was away: whoever has a third of the stake has to take them one after another
+    /// before any more is certified. They are in `dir` too, one a file.
     locked: BTreeMap<u64, WireMsg>,
+    dir: std::path::PathBuf,
+    /// When this one last asked for them.
     asked_ms: u64,
     /// For a producer that was away for longer than the others keep locked batches: the number of a later batch whose state it asked for, and that state.
     /// With the batch itself it goes on from there.
@@ -251,6 +254,20 @@ pub(super) struct Sequencer {
     tidied: bool,
 }
 
+/// The locked batches in `dir`.
+fn kept_locked(dir: &std::path::Path) -> Result<BTreeMap<u64, WireMsg>, String> {
+    let bad = |e: std::io::Error| format!("{}: {e}", dir.display());
+    std::fs::create_dir_all(dir).map_err(bad)?;
+    let mut all = BTreeMap::new();
+    for e in std::fs::read_dir(dir).map_err(bad)? {
+        let at = e.map_err(bad)?.path();
+        // One that does not read was being written when the node went down. The others have it.
+        let read = || Some((at.file_name()?.to_str()?.parse().ok()?, serde_json::from_slice(&std::fs::read(&at).ok()?).ok()?));
+        all.extend(read());
+    }
+    Ok(all)
+}
+
 /// Whether `p` is a quorum's prevotes for `b`.
 fn prevoted(c: &Common, p: &BlindCert, b: &BlindBatch) -> bool {
     p.ballot.phase == Phase::Prevote && p.ballot.batch == b.root() && c.com.certified(p).is_ok()
@@ -327,8 +344,9 @@ impl Sequencer {
             (Some(k), i) => {
                 i.filter(|i| k.producers.keys().is_ok_and(|l| l.get(*i as usize) == Some(&me))).ok_or("the key is not the producer's in the manifest")?;
                 let mut draws = Draws::new(&key);
+                let dir = cfg.wal_dir.join("locked");
                 k.signed()?.into_iter().for_each(|slot| draws.after(slot));
-                turn = Some(Turn { draws, round: 0, wins: Wins::default(), heard: vec![], making: None, locked: BTreeMap::new(), asked_ms: 0, ahead: None });
+                turn = Some(Turn { draws, round: 0, wins: Wins::default(), heard: vec![], making: None, locked: kept_locked(&dir)?, dir, asked_ms: 0, ahead: None });
             }
         }
         // The faucet's key is beside the operator's.
@@ -1005,6 +1023,10 @@ impl Sequencer {
             if seq < at + KEPT as u64 {
                 return Ok(vec![send(from, WireMsg::FetchLocked { seq: at })]);
             }
+            // It begins again only at a block that is final. With no certificate of this one it asks for its own next batch again after a while.
+            if let Some(ask) = c.uncertified(seq) {
+                return Ok(vec![send(from, ask)]);
+            }
             t.ahead = Some((seq, None));
             return Ok(vec![to_all(BroadcastTarget::AllCommittee, WireMsg::SampleDa { seq, include_full_data: true })]);
         }
@@ -1075,9 +1097,26 @@ impl Sequencer {
         Ok(out)
     }
 
-    /// The last locked batch, for a node that asks for blocks from `first` on, which nobody can show any more.
-    pub(super) fn last_locked(&self, first: u64) -> Option<WireMsg> {
-        self.turn.as_ref()?.locked.last_key_value().filter(|l| *l.0 > first).map(|l| l.1.clone())
+    /// The last batch that is locked and final, for a node that asks for blocks from `first` on, which nobody can show any more.
+    pub(super) fn last_locked(&self, c: &Common, first: u64) -> Option<WireMsg> {
+        let done = c.chain.as_ref()?.done();
+        self.turn.as_ref()?.locked.range(..done).next_back().filter(|l| *l.0 > first).map(|l| l.1.clone())
+    }
+
+    /// Keep a locked batch, and let go of what nobody asks for any more.
+    fn keep_locked(&mut self, c: &Common, seq: u64, m: WireMsg) -> Result<(), String> {
+        let (Some(t), Some(k)) = (&mut self.turn, &c.chain) else { return Ok(()) };
+        let to = t.dir.join(seq.to_string());
+        let (new, bytes) = (t.dir.join("new"), serde_json::to_vec(&m).map_err(why)?);
+        std::fs::write(&new, bytes).and_then(|()| std::fs::rename(&new, &to)).map_err(|e| format!("{}: {e}", to.display()))?;
+        t.locked.insert(seq, m);
+        while t.locked.len() > KEPT && t.locked.first_key_value().is_some_and(|l| *l.0 < k.done()) {
+            if let Some((seq, _)) = t.locked.pop_first() {
+                // One that stays is a file more.
+                let _ = std::fs::remove_file(t.dir.join(seq.to_string()));
+            }
+        }
+        Ok(())
     }
 
     /// Ask for the locked batches this node has not seen, when L1 or the others are further.
@@ -1231,6 +1270,7 @@ impl Sequencer {
         let r = if mine { self.recorded[&seq].clone() } else { RecordedPreconf { preconf: p, signature, value_at_risk: 0, promised: false } };
         let f = self.flight.take().expect("a flight");
         let (_, others) = f.p.locked()?;
+        let block = f.p.block.clone();
         let block_hex = f.p.block_hex();
         let lock = f.p.lock.expect("a lock");
         let mut out = vec![];
@@ -1309,16 +1349,22 @@ impl Sequencer {
         self.head = a.after.clone();
         self.last = Some((f.p.blind, lock));
         self.keys.retain(|k, _| k.0 > seq);
+        let mut locked = None;
         if let (Some(t), Some(m)) = (&mut self.turn, others) {
             t.round = 0;
             t.wins.clear();
             t.heard.clear();
-            keep(&mut t.locked, seq, m);
+            locked = Some(m);
             // The blocks, for those that follow the chain without the batches.
             let blocks_hex = how.block_hex.iter().cloned().collect::<Vec<_>>();
             for to in [BroadcastTarget::AllLightClients, BroadcastTarget::AllWatchtowers].iter().filter(|_| mine) {
                 out.push(to_all(*to, WireMsg::ChainBlocks { blocks_hex: blocks_hex.clone() }));
             }
+        }
+        if let (Some(m), Some(b)) = (locked, block) {
+            self.keep_locked(c, seq, m)?;
+            // This node has the lock and has made the header, so it says so with its stake.
+            out.extend(c.opened(&b, &a.header));
         }
         self.behind.insert(seq, Sequenced {
             a,
@@ -1657,7 +1703,7 @@ impl Sequencer {
             WireMsg::LockedBatch { batch_wire_hex, lock_cert_hex, public_hex, block_hex } => self.adopt(c, wal, from, [&batch_wire_hex, &lock_cert_hex, &public_hex, &block_hex]),
             // The one asked for, or the last, when that one is long gone here.
             WireMsg::FetchLocked { seq } => {
-                let m = self.turn.as_ref().and_then(|t| t.locked.get(&seq)).cloned().or_else(|| self.last_locked(seq));
+                let m = self.turn.as_ref().and_then(|t| t.locked.get(&seq)).cloned().or_else(|| self.last_locked(c, seq));
                 Ok(m.map(|m| send(from, m)).into_iter().collect())
             }
             WireMsg::PublishDaStrip { .. } if self.turn.is_some() => {
