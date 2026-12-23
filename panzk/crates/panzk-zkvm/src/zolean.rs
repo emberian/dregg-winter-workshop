@@ -4281,7 +4281,7 @@ impl HolInputImage {
     pub fn environment(&self, index: usize) -> Option<crate::word_ivc::arena::projection::ArenaQuery<'_>> {
         // R_0 and R_3 establish these bounds on a whole-book run.
         // Standalone observations take them from this immutable image.
-        let encoded = self.words[2 * self.bundle as usize + 27] >> 48;
+        let encoded = self.words[2 * self.bundle as usize + 26] >> 40;
         if index >= self.environment_len() || encoded as usize != self.count {
             return None;
         }

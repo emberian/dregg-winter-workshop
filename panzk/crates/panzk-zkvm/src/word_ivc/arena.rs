@@ -733,7 +733,7 @@ mod tests {
         let r = &p.regions()[9];
         assert_eq!(r.name, "hol_env_entry");
         let mut arena = vec![0; 30];
-        arena[27] = 2 << 48;
+        arena[26] = 2 << 40;
         let exec = p.execute(9, 0, 0, 1, [0; 4], arena.clone()).unwrap();
         assert_eq!(exec.statement.outcome, SemOutcome::Ok);
         assert_eq!(exec.statement.ret0, 16);
@@ -779,7 +779,8 @@ mod tests {
         arena[6] = 1;
         arena[9] = 6;
         arena[25] = 1;
-        arena[27] = (3 << 48) | 1;
+        arena[26] = 3 << 40;
+        arena[27] = 1;
         arena[29] = 2;
         arena
     }
