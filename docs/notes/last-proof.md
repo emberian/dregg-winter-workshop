@@ -125,7 +125,10 @@ is a row that copies three. Sixteen rows are public: `1`,
   `LastProofHashing.transcript_of_hashed`, `trees_of_hashed`: the emitter checks that the rows' kinds are the calls' and that the streams' words are the
   calls' words, and then stream 1 is what the duplex draws from the zero state on the blocks of stream 0, and each sponge's words are the hash of its message.
   **`LastProofAccepted.accepted_whole` is all of it together**: an accepted proof's table holds a binary proof that its verifier's programs accept, with
-  its transcript and its trees hashed. `Multiproof.opened_paths`: the rows of a round, opened together, each have the path they would have alone.
+  its transcript and its trees hashed. `LastProofOpened.accepted_opened` says it of the opening, whose program is among them: the streams satisfy
+  `TransparentOpeningWhole.Opened` (the lanes' value, the rounds, the drawn words' bits, the queries, the canopies' blocks), the claim the sum-check
+  starts from is the ring-switch claim of the lanes the transcript absorbed, and every digest a query's steps read, of a leaf, of a block on the way up
+  or of a canopy's block, is `TurboSHAKE256` of the block it follows. `Multiproof.opened_paths`: the rows of a round, opened together, each have the path they would have alone.
 * **Lean, the program** (`SolanaLift/LastProof`, `Wired.lean`): the whole check as sBPF, for a plan and a circuit's commitment.
 * **Rust** (`dsig-v2/crates/dsig-lastproof`): the prover; circuits of `2^6` to `2^8` rows accepted (746,312 to 852,692 units), one of them with the calls of a transcript and two trees' messages in its rows, each with a changed bit in
   every word of the statement and about 200 places of the proof, all refused; a cell that is no digit, a value digit of the other parity, a quotient bit, a
