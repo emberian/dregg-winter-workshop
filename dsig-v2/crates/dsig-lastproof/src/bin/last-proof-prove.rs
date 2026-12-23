@@ -13,7 +13,7 @@ fn main() {
         std::process::exit(2);
     };
     let start = Instant::now();
-    let run = Run::new(plan.k, [3, 5, 7], [11 << 40, 13, 17 << 60], [19, 23 << 32, 29]);
+    let run = Run::sample(plan.k);
     println!("{:8.3} s  the run and its table", start.elapsed().as_secs_f64());
     let proof = prove_timed(&plan, &run, &mut |part, seconds| println!("{seconds:8.3} s  {part}"));
     println!("{:8.3} s  in all, {} threads; {} B of proof for 2^{} values", start.elapsed().as_secs_f64(), rayon::current_num_threads(), proof.len(), plan.k);

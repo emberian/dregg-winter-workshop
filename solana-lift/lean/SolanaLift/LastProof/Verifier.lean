@@ -101,18 +101,27 @@ def roundF (d : Nat) : Code :=
     ((List.range (d - 2)).reverse.flatMap fun i => [call3 fAdd claim claim (c (i + 1)), call3 fMul claim claim r]) ++
     [call3 fAdd claim claim t, call3 fMul claim claim r, call3 fAdd claim claim (c 0)]
 
-/-- `fWord`: `r1 := Σ bit_i table[i]` over the 192 bits of the element of `GF(2^192)` at `r2`, for the elements at `r3`. A sum of 192 residues fits. -/
+/-- `fWord`: `r1 := Σ bit_i β^i` over the 192 bits of the element of `GF(2^192)` at `r2`, from the powers of `β` below the 32nd at `r3` and
+the 32nd at `r4`. Thirty-two bits at a time, the highest first: each is a sum of at most 32 residues a coordinate, kept in six registers, and
+between two of them the sum so far is multiplied by `β^32`. -/
 def wordF : Code :=
-  .seq (.ops ([movi r0 0] ++ (List.range 6).map fun l => st64 fp (-48 + 8 * i16 l) r0 )) <|
-  .seq (.all <| (List.range 3).map fun w =>
-    .seq [ld64 r4 r2 (i16 (8 * w)), movi r5 64] <|
-    .loop
-      (.seq [mov r0 r4, andi r0 1] <|
-       .seq (.unless ⟨.eq, r0, .imm 0⟩ (.ops <| (List.range 6).flatMap fun l =>
-          [ld64 r6 fp (-48 + 8 * i16 l), ld32 r7 r3 (i16 (4 * l)), add r6 r7, st64 fp (-48 + 8 * i16 l) r6]))
-        [rsh r4 1, addi r3 24, addi r5 (-1)])
-      ⟨.ne, r5, .imm 0⟩) <|
-  .ops <| (List.range 6).flatMap fun l => [ld64 r0 fp (-48 + 8 * i16 l), modp r0, st32 r1 (i16 (4 * l)) r0]
+  let acc : Nat → Reg := fun l => if l < 3 then UInt8.ofNat l else UInt8.ofNat (3 + l)
+  -- the frame: where the result goes, the bits, the powers, `β^32`; then the element of the 32 bits in hand
+  let temp : Int16 := -56
+  .seq (.ops [st64 fp (-8) r1, st64 fp (-16) r2, st64 fp (-24) r3, st64 fp (-32) r4]) <|
+  .all <| (List.range 6).reverse.map fun j =>
+    .seq (.ops ([ld64 r4 fp (-16), ld32 r4 r4 (i16 (4 * j)), ld64 r3 fp (-24)] ++ (List.range 6).map fun l => movi (acc l) 0)) <|
+    .seq (.unless ⟨.eq, r4, .imm 0⟩ <| .loop
+      (.seq [mov r9 r4, andi r9 1] <|
+       .seq (.unless ⟨.eq, r9, .imm 0⟩ (.ops <| (List.range 6).flatMap fun l => [ld32 r9 r3 (i16 (4 * l)), add (acc l) r9]))
+        [rsh r4 1, addi r3 24])
+      ⟨.ne, r4, .imm 0⟩) <|
+    .seq (.ops <| (List.range 6).flatMap fun l => [modp (acc l), st32 fp (temp + i16 (4 * l)) (acc l)]) <|
+    if j = 5 then
+      .ops ([ld64 r1 fp (-8)] ++ (List.range 3).flatMap fun i => [ld64 r0 fp (temp + 8 * i16 i), st64 r1 (i16 (8 * i)) r0])
+    else
+      .seq [ld64 r1 fp (-8), mov r2 r1, ld64 r3 fp (-32)] <| .seq (.call fMul) <|
+      .seq [ld64 r1 fp (-8), mov r2 r1, mov r3 fp, addi r3 (-56)] (.call fAdd)
 
 def powMod (b e : Nat) : Nat := Id.run do
   let mut (r, b, e) := (1, b % prime, e)
@@ -297,13 +306,20 @@ def mainG (p : Plan) (name : List UInt64) : Gen (List Code × Nat) := do
   let rho ← room k
   challengeTo rho
   for i in [1:k] do drawTo (rho + 24 * i)
-  let powers ← room 192
+  -- The powers of `beta` below the 32nd, and the 32nd, 64th, 128th and 192nd.
+  let powers ← room 32
   copyTo powers one
-  for i in [1:192] do mulTo (powers + 24 * i) (powers + 24 * (i - 1)) beta
+  for i in [1:32] do mulTo (powers + 24 * i) (powers + 24 * (i - 1)) beta
+  let b32 ← fMulNew (powers + 24 * 31) beta
+  let b64 ← fMulNew b32 b32
+  let b128 ← fMulNew b64 b64
+  let b192 ← fMulNew b128 b64
+  let power (j : Nat) : Nat := if j < 5 then powers + 24 * 2 ^ j else if j = 5 then b32 else if j = 6 then b64 else b128
   let words ← room 4
-  for i in [0:4] do at3 fWord (words + 24 * i) (statementAt + 24 * i) powers
-  let modulus ← fMulNew (powers + 24 * 191) beta
-  addTo modulus modulus (powers + 24 * 7)
+  for i in [0:4] do
+    put (.seq [const r1 (.ofNat (words + 24 * i)), const r2 (.ofNat (statementAt + 24 * i)), const r3 (.ofNat powers), const r4 (.ofNat b32)]
+      (.call fWord))
+  let modulus ← fAddNew b192 (powers + 24 * 7)
   addTo modulus modulus (powers + 24 * 2)
   addTo modulus modulus (powers + 24)
   addTo modulus modulus one
@@ -423,7 +439,7 @@ def mainG (p : Plan) (name : List UInt64) : Gen (List Code × Nat) := do
   let kept ← room 2
   for j in [0:8] do
     if j ≥ 6 then copyTo (kept + 24 * (j - 6)) along
-    mulTo t (x + 24 * j) (powers + 24 * 2 ^ j)
+    mulTo t (x + 24 * j) (power j)
     addTo t t (xb + 48 * j)
     mulTo along along t
   let p6 := kept
@@ -431,7 +447,7 @@ def mainG (p : Plan) (name : List UInt64) : Gen (List Code × Nat) := do
   -- The digits of a value or a quotient, `i < 192`: `(1 - x_7) P_7 + x_7 (1 - x_6) β^128 P_6`, where `x_9 = x_10 = 0`.
   let digits ← fMulNew (xb + 48 * 7) p7
   let high ← fMulNew (x + 24 * 7) (xb + 48 * 6)
-  mulTo high high (powers + 24 * 128)
+  mulTo high high b128
   mulTo high high p6
   addTo digits digits high
   let first ← fMulNew (xb + 48 * 9) (xb + 48 * 10)
@@ -440,7 +456,7 @@ def mainG (p : Plan) (name : List UInt64) : Gen (List Code × Nat) := do
   let colV ← fMulNew digits (xb + 48 * 8)
   -- The digits of the carries, `i < 384`: `(1 - x_8) P_8 + x_8 (1 - x_7) β^256 P_7`, by `2, 10, 50` where `(x_9, x_10)` is `(1, 0), (0, 1), (1, 1)`:
   -- `2 x_9 + 10 x_10 + 38 x_9 x_10`.
-  let b256 ← fMulNew (powers + 24 * 128) (powers + 24 * 128)
+  let b256 ← fMulNew b128 b128
   let colH ← fMulNew (xb + 48 * 8) along
   mulTo high (x + 24 * 8) (xb + 48 * 7)
   mulTo high high b256

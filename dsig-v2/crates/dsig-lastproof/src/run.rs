@@ -99,6 +99,12 @@ impl Run {
         Run { first, second, constant, values, table }
     }
 
+    /// The run the tests and the timings prove. Its first values and its constant have nearly every bit set: the check adds a power of the
+    /// random point for each bit of the statement, so this is about the most a statement costs.
+    pub fn sample(k: usize) -> Run {
+        Run::new(k, [!0; 3], [!2, !0, !0], [!0, !8, !0])
+    }
+
     /// The statement as the program reads it.
     pub fn statement(&self) -> Vec<u8> {
         [self.first, self.second, self.constant, *self.values.last().unwrap()].iter().flatten().flat_map(|w| w.to_le_bytes()).collect()

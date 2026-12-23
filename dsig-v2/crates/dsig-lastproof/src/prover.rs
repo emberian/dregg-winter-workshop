@@ -6,7 +6,7 @@
 //! sum over the cells is a sum of small multiples, kept unreduced, and the first three rounds of the cells' check sort the pairs, fours
 //! and eights of digits into classes that share one polynomial.
 
-use crate::field::{Coset, E, P, Sum6, Transform, inverse, mul, pow, reversed, root, rows_of, sub, wide};
+use crate::field::{Coset, E, Fixed, P, Sum6, Transform, inverse, mul, pow, reversed, root, rows_of, sub, wide};
 use crate::run::{BASE, CARRIES, DIGITS, QUOTIENT, ROW, Run};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
@@ -685,13 +685,25 @@ pub fn prove_timed(plan: &Plan, run: &Run, told: &mut dyn FnMut(&str, f64)) -> V
                     (by, eq_powers(y, l), eq_powers(pow(y, 1 << l), vars - l))
                 })
                 .collect();
-            weight.par_chunks_exact_mut(1 << l).zip(at_zeta.par_chunks_exact(1 << l)).enumerate().for_each(|(x, (w, e))| {
-                w.iter_mut().zip(e).for_each(|(w, e)| *w = *w + g * *e);
-                for (by, low, high) in &rows {
-                    let by = by.scale(high[x]);
-                    w.iter_mut().zip(low).for_each(|(w, e)| *w = *w + by.scale(*e));
-                }
-            });
+            // Each coordinate of a row's weight is a fixed residue times the words of `low`: summed unreduced over the rows.
+            weight.par_chunks_exact_mut(1 << l).zip(at_zeta.par_chunks_exact(1 << l)).enumerate().for_each_init(
+                || vec![vec![0u64; 1 << l]; 6],
+                |sums, (x, (w, e))| {
+                    sums.iter_mut().for_each(|s| s.fill(0));
+                    for (by, low, high) in &rows {
+                        for (s, by) in sums.iter_mut().zip(by.scale(high[x]).0) {
+                            let by = Fixed::new(by);
+                            wide(
+                                #[inline(always)]
+                                || s.iter_mut().zip(low).for_each(|(s, e)| *s += by.times(*e) as u64),
+                            );
+                        }
+                    }
+                    for (i, (w, e)) in w.iter_mut().zip(e).enumerate() {
+                        *w = *w + g * *e + E(std::array::from_fn(|c| (sums[c][i] % P as u64) as u32));
+                    }
+                },
+            );
             tree = c;
         } else {
             wire.next();

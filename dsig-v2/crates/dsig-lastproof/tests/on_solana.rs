@@ -62,7 +62,7 @@ fn run_of(k: usize) {
     // `LAST_PROOF_SAVE`: keep the proof there, and read it back when it is there.
     let kept = std::env::var_os("LAST_PROOF_SAVE").map(|d| std::path::PathBuf::from(d).join(format!("run-{k}.proof")));
     let mut chain = Chain::new(&std::fs::read(dir.join(format!("last-proof-{k}.so"))).unwrap());
-    let run = Run::new(k, [3, 5, 7], [11 << 40, 13, 17 << 60], [19, 23 << 32, 29]);
+    let run = Run::sample(k);
     let clock = std::time::Instant::now();
     let proof = kept.as_ref().and_then(|p| std::fs::read(p).ok()).unwrap_or_else(|| prove(&plan, &run));
     let took = clock.elapsed();

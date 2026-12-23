@@ -41,7 +41,7 @@ proximity bounds.
 |---|---|---|---|---|---|
 | Today's: binary, `GF(2^192)` | 55 to 77M | 61 to 84 | 194 to 300 KB | 0.4 to 2 s | ROM |
 | Today's, with products and their number cut (*estimate*) | 20 to 30M | the same: bytes set it | the same | the same | ROM |
-| **Prime field, one layer, saying "the binary check accepts"** (*estimate*) | 3 to 5M | 42 to 52 | 150 to 180 KB | minutes untuned, seconds to be shown | ROM |
+| **Prime field, one layer, saying "the binary check accepts"** (*estimate*) | 3 to 5M | 42 to 52 | 150 to 180 KB | 17 s of one core for the products of a batch, measured; see *The prover* | ROM |
 | The same, two layers, the inner one hashed with Poseidon2 (*estimate*) | 1 to 1.5M | 22 to 25 | 75 to 85 KB | more | ROM, and Poseidon2 as a hash |
 | Lattice opening (OuterLab71; Akita's figures) | over 100M | 20 and more to carry it, 80 and more to compute | 59 to 76 KB | seconds | Module-SIS |
 | Lattice fold a batch (PikkuFold) with a decider now and then | 2 to 3.4M a fold, and the batch's sum-checks | 3 to 5 for the fold | 11 to 17 KB for the fold | small | Module-SIS; the decider is not built |
@@ -96,14 +96,16 @@ proved Johnson regime with 20 bits of grinding (`Plan.plans_sound`), the convent
 
 | Values | Units | Proof | Upload | The products alone on L1, at 1,241 |
 |---|---|---|---|---|
-| 64 | 591,277 | 55,040 B | 16 tx | 0.08M |
-| 256 | 676,657 | 64,784 B | 18 tx | 0.32M |
-| 1,024 | 877,065 | 87,232 B | 25 tx | 1.27M |
-| 32,768 | 1,378,298 | 143,304 B | 40 tx | 40.7M |
+| 64 | 578,085 | 55,040 B | 16 tx | 0.08M |
+| 256 | 662,920 | 64,784 B | 18 tx | 0.32M |
+| 1,024 | 863,858 | 87,232 B | 25 tx | 1.27M |
+| 32,768 | 1,364,893 | 143,304 B | 40 tx | 40.7M |
+
+The units are of a statement with nearly every bit set, which costs about 10,000 more than a sparse one; the last row is 35,107 under a transaction's limit.
 
 A row of the table is 2,048 cells, each a digit below five: 192 for a value, 192 for its quotient, and three for each of 384 carries. Nothing in the
 identity asks for bits, only that no coefficient reach the prime, so one check of degree six says every cell is a digit, and a carry costs three cells where it
-cost seven. The table of 32,768 products is `2^26` cells.
+cost seven. The table of 32,768 products is `2^26` cells; it was `2^27`.
 
 * **Lean, proved** (`Dsig/LastProof`): the product identity over digits read modulo two; the table; both sum-checks against any prover; `accepted_run`: when
   the checks pass and the opening is true of the committed table, the digits are a run between the public ends, or the coins fell in one of six cases whose
@@ -114,32 +116,63 @@ cost seven. The table of 32,768 products is `2^26` cells.
 
 Not proved: WHIR's soundness over a prime field, which `accepted_run` takes as its opening; that `X^6 - 31` is irreducible; that the public factors the program
 evaluates in closed form are the extensions the theorem names; that the program computes `Accepts` (the assembler's semantics has no system calls yet).
+The trees' digests are 32 bytes of SHA-256.
 
 ## The prover
 
-32,768 products, on a 12900 with 22 threads that other builds were using (load 6 to 29), `/usr/bin/time`:
+32,768 products. One core is an isolated core of a Ryzen AI 9 HX 370 held at 4.0 GHz with nothing else on it (`perf stat`, `/usr/bin/time`). The threads
+are a 12900's, 22 of them, while other builds ran (load 5 to 8); the second line's time on them is of `def62630b`, two steps before the last, after which
+both machines were too busy to time (load over 20: 7 to 24 s for the same processor time).
 
-| | Wall | Processor time | Memory |
-|---|---|---|---|
-| As first written (`7d9ad616e`) | 216 s | 2,977 s | 28.7 GB |
-| Now | 6.0 s | 104 s | 7.4 GB |
+| | One core | Instructions | Memory | 22 threads | Processor time on them |
+|---|---|---|---|---|---|
+| As first written (`7d9ad616e`) | 660 s | 7,378 G | 28.7 GB | 216 s | 3,040 s |
+| Now | 17.4 s | 174 G | 7.4 GB | 4.6 s | 55 s |
 
-Of the 216 s, 175 were three codes and their trees: the table's (63 s), the table's after the first six folds (97 s, at rate `2^-8`) and the next (15 s). The cells' check took
-17 s and the weights of the opening 16 s, both passes over `2^27` elements of the extension. What changed:
+Of the first prover's time, eight tenths were three codes and their trees: the table's, the table's after the first six folds, at rate `2^-8`, and the next.
+The cells' check and the weights of the opening were passes over `2^27` elements of the extension. What changed:
 
-* The second code is at rate `2^-6` and the third at `2^-8`; nine more rows are read for it.
-* A code's points are cosets of the roots of the word's own size, so a word of `2^20` coefficients is sixteen transforms of `2^20`, each in cache, and not one of `2^24`.
-* The trees and the transcript are SHA-256, which Solana charges as Keccak and processors have instructions for.
+* The table is half the size, and the second code is at rate `2^-6`; nine more rows are read for it.
+* A code's points are cosets of the roots of the word's own size, so a word of `2^20` coefficients is sixteen transforms of `2^20`, each in cache, and not one of
+  `2^24`. A transform is eight residues at a time, its coset shift and three widest passes one sweep.
+* The trees and the transcript are SHA-256, which Solana charges as Keccak and processors have instructions for. A code stays word by word, as the
+  transforms write it; a row is gathered only to be hashed, and the tree is built in that order.
 * No pass is made over `2^26` elements of the extension. A cell is a digit, so a sum over cells is a sum of small multiples kept unreduced; the first three rounds of
   the cells' check sort pairs, fours and eights of digits into classes that share a polynomial; the opening's weight is a sum of three products of a function of a
   cell's first six bits and a function of the rest.
+
+Where the 17.4 s go: the two codes' transforms 5.1 s, their rows' and trees' hashing 6.3 s, the cells' check 2.9 s, everything else 3.2 s. The hashing is some
+175 million compressions at the speed the processor's instructions give. The transforms take 1.3 cycles a butterfly, eight residues to a vector. The
+cells' check is `2^23` elements of the extension at degree six. With more of the same work this plan might reach 13 to 15 s a core (*estimate*); it will
+not reach 5.
+
+### The dial between proving and checking
+
+Past that, the time is the cells times the codes' size, and the codes' size is paid back in rows read on Solana. Each line is measured: one core, the proof checked by the
+program Lean writes for that plan.
+
+| Rates of the first and second code | One core | Memory | Units | Proof | Uploads |
+|---|---|---|---|---|---|
+| `2^-5`, `2^-7` | 29.1 s | 14.4 GB | 1,251,291 | 130,984 B | 37 |
+| `2^-4`, `2^-6`, the plan in the tree | 17.4 s | 7.4 GB | 1,364,893 | 143,304 B | 40 |
+| `2^-3`, `2^-5` | 11.5 s | 3.8 GB | 1,549,634 | 162,792 B | 46 |
+| `2^-2`, `2^-4` | 8.2 s | 2.1 GB | 1,919,787 | 202,376 B | 57 |
+
+One transaction holds the first two. The last two need the check split over two transactions, with its state kept in an account between them, which the
+program does not do yet. On the 22 loaded threads the plan in the tree took a quarter of the one core's time; what a quiet machine of sixteen cores gives
+was not measured.
 
 ## What is left for the real one
 
 1. The hashing of the binary proof in the same table: 2,500 to 3,600 permutations, about as many cells again as the products. The binary proof should then hash
    with 12 rounds, which halves it.
 2. Wiring: which value goes where. The binary verifier is already a list of operations that Lean emits; it becomes a fixed committed column, read by a memory
-   argument.
-3. The prover's time is the table's size. A lookup for the carries would bring a row to 1,024 cells only with a second commitment or some 280 more rounds of
-   sum-check on Solana (*estimate*: 0.3M units), which the transaction has no room for; digits of base ten and values packed three bits to a cell would, at a
-   check of degree eleven.
+   argument. A `large` room's check has 38,105 products today, not 32,768, so one row a product is a table of `2^27` cells for the products alone and twice the
+   times above. 9,500 of them are already sums of products with one reduction, and a row holds a sum as well as a product, with one quotient and one set of
+   carries: rows, not products, are what the prover pays for.
+3. Fewer cells a row. A lookup for the carries would bring a row to 1,024 cells only with a second commitment or some 280 more rounds of sum-check on Solana
+   (*estimate*: 0.3M units), which the transaction has no room for. Digits of base ten and values packed three bits to a cell fit 1,024 cells with one
+   commitment, at a check of degree eleven, which costs the prover about what the smaller codes save (*estimate*).
+4. The check in two transactions, which opens the last two lines of the dial.
+5. Each doubling of the table costs the check some 60,000 units at the same rates (*estimate*: a node more on every path, a variable more in every row's
+   weight, and one more fold): at `2^27` cells one transaction holds the first line of the dial and not the plan in the tree.
