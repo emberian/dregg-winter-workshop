@@ -300,8 +300,8 @@ along a Twist umem chain. Lean `PZ/Bushel/AgentContinuation.lean`: a model "of `
 (`:4`) over an abstract `World`.
 
 **`commons_mind.rs`** (1,790 / 1,248) — **application** (host protocol, no proof of its own). Callers:
-`prefix_umem.rs` only. Three Lean models of it: `PZ/Bushel/CommonsMindModel.lean`,
-`PZ/Bushel/VatProofs/CommonsMindSimulation.lean`, and `veil/CommonsMind/*.lean`; none is about the
+`prefix_umem.rs` only. Two Lean models of it: `PZ/Bushel/CommonsMindModel.lean`
+and `veil/CommonsMind/*.lean`; neither is about the
 Rust, and the first disagrees with it (drift C-1..3).
 
 **`residual_membrane.rs`** (1,500 / 1,302) — **frontend** + **infrastructure**. [R] A three-tier word
@@ -419,7 +419,7 @@ shape) versus models Rust transcribes:
   ZkTlsProvenance}`, `Layerless/{SpineTransition,DpwtForkChoice,Mmr}`, `Zkvm/SortedGapNft`,
   `ZkHol/{Arena,SubstMemo,RuleCheck}` (for `zkhol::check_dag`).
 - **Spec layer with no Rust counterpart**: `Bushel/{IdealVatWorld,RefinementContract,VatProofs/*,
-  CoreCalculus,SurfaceSyntax,TabRefinement,SpineBridge,CompiledFloor,HolExport,HolDerivExport}`,
+  CoreCalculus,SurfaceSyntax,SpineBridge,CompiledFloor,HolExport,HolDerivExport}`,
   `Layerless/{NecessityLaws,FarkasSlackness,ConservationKernel}`.
 - Emitter mains `panzk/lean/{ZkHolSlabEmit,ZkLeanSlabEmit,ZkLeanUpgradeEmit}.lean` and
   `PrefixSpineSlabEmit.emitMain` are not `lean_exe` targets in `panzk/lean/lakefile.toml` [R], so

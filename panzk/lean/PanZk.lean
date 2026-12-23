@@ -99,8 +99,6 @@ import PanZk.Passkey.SidecarPasskeySound
 import PanZk.Passkey.Delegation
 import PanZk.Passkey.Sha256Slab
 import PanZk.Solana.Blake3Arx
-import PanZk.Solana.Blake3ArxNode
-import PanZk.Solana.Blake3ArxRows
 import PanZk.Passkey.Sha256Words
 import PanZk.Passkey.Sha256ArxChain
 import PanZk.Passkey.WebAuthnSlab
@@ -129,7 +127,6 @@ import PanZk.Zkvm.CycleTab
 import PanZk.Zkvm.CyclePieces
 import PanZk.Zkvm.CycleSeal
 import PanZk.Zkvm.ThreeStageFold
-import PanZk.Zkvm.TreeSound
 import PanZk.Zkvm.StraightlineIvcReduction
 import PanZk.Zkvm.SheetpanStepSound
 import PanZk.Zkvm.ScopedSheetpan
@@ -234,7 +231,6 @@ import PanZk.Bushel.TabStepEmit
 import PanZk.Bushel.SparseCompile
 import PanZk.Bushel.SaltedLeafSlab
 import PanZk.Bushel.Teeth
-import PanZk.Bushel.TabRefinement
 import PanZk.Bushel.TabFloorInstance
 import PanZk.Bushel.CompiledFloor
 import PanZk.Bushel.ZkTlsProvenance
@@ -297,7 +293,6 @@ import PanZk.Bushel.PrefixSpineSlabEmit
 import PanZk.Bushel.IdealVatWorld
 import PanZk.Bushel.RefinementContract
 import PanZk.Bushel.VatProofs.CarrierInstances
-import PanZk.Bushel.VatProofs.CommonsMindSimulation
 import PanZk.Authmesh.OnionStampSlabEmit
 import PanZk.Pool.PoolSpendSlabEmit
 import PanZk.Pool.Pool5SpendSlabEmit
@@ -367,3 +362,24 @@ import PanZk.Bushel.Soonvar
 import PanZk.Bushel.Lair
 import PanZk.Bushel.Cell
 import PanZk.ZkLean.InductiveKernelCheck
+import PanZk.Authmesh.TabGrant
+import PanZk.Bushel.CapAuthmesh
+import PanZk.Bushel.EscrowContext
+import PanZk.Bushel.HomeCell
+import PanZk.Bushel.PqSmartWalletDecoded
+import PanZk.Compile.AngelicCert
+import PanZk.Compile.EmitTooth
+import PanZk.Pancake.CompileProof.Tooth
+import PanZk.Pool.LatticeDiversifiedKey
+import PanZk.Pool.RoutedNullifiers
+import PanZk.Pool.RoutedNullifiersStep
+import PanZk.Solana.FoldBlocksCycle
+import PanZk.Solana.PohSlab
+import PanZk.ZkLean.ReflectiveTacticLratFarkas
+import PanZk.ZkLean.ReflectiveTacticReceipt
+import PanZk.ZkLean.ReflectiveTacticReceiptExamples
+import PanZk.ZkLean.SpineCert
+import PanZk.Zkvm.GuestRefinement
+import PanZk.Zkvm.KeyWeightCFits
+import PanZk.Zkvm.SolanaSquaredPayWord
+import PanZk.Zkvm.UpgradeBridge

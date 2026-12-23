@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.SbpfChipletSound.CallRegions
-import PanZk.Zkvm.SbpfChipletSound.SysBook
+import PanZk.Zkvm.SbpfChipletSound.Sys
 
 /-!
 # `PanZk.Zkvm.SbpfChipletSound.CallBook`: the chiplet book with recorded calls
@@ -22,6 +22,10 @@ open PanZk.Zkvm.SbpfZkExec (sbpfCfgCell)
 open PanZk.Zkvm.SbpfWordSem
 
 set_option autoImplicit false
+
+/-- A source of a book with distinct region numbers is the region of its number. -/
+theorem isRegion_of_mem {b : SemBook} {src : SemSrc} (h : checkUniqueRegionIds b = true) (hm : src ∈ b.srcs) : IsRegion b src :=
+  fun s hs he => uniqueRegionIds_eq_of_bv h s hs src hm he
 
 /-- The numbers a record answers: the two invocations, and the two questions about a sysvar (`PanZk.Zkvm.SbpfSysvarRecord`). -/
 def isRecorded (h : BitVec 32) : Bool :=

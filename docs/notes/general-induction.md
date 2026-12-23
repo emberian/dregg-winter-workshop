@@ -161,7 +161,7 @@ registers the WPRG, the number of applications per block, the initial
 state and the advice positions at genesis, and registers a recursive
 cycle (`word_ivc::WordIvc`) from that constant state. Every advice word
 is published: each application rolls its advice and new state into the
-cycle's digest (`PanZk.Zkvm.CycleMixer.mixer_step` for the mixer).
+cycle's digest (`PanZk.Zkvm.CycleLanes.step_iff`).
 Anyone may submit the next block. The node replays it from the public
 advice and its current tip, which gives the new state and digest, and
 accepts the cycle receipt only if it proves exactly that state and

@@ -58,8 +58,6 @@ premise never established	PanZk.Bushel.RefinementContract.RealSystem.honestWatch
 premise never established	PanZk.Bushel.SaltHiding
 premise never established	PanZk.Bushel.SignsOnce
 premise never established	PanZk.Bushel.TabFloor.DeadlineFits
-premise never established	PanZk.Bushel.TabRefinement.AdjAction.FinalizesBefore
-premise never established	PanZk.Bushel.TabRefinement.LaneAction.RespectsGrace
 premise never established	PanZk.Bushel.WalletAuthority.Signs
 premise never established	PanZk.Bushel.WalletAuthority.Standing
 premise never established	PanZk.Bushel.WalletAuthority.oneOk
@@ -415,9 +413,6 @@ premise never established	PanZk.Zkvm.TransparentOpeningQuery.StageCall
 premise never established	PanZk.Zkvm.TransparentOpeningW.FrobAt
 premise never established	PanZk.Zkvm.TransparentReplay.OpsSat
 premise never established	PanZk.Zkvm.TransparentRun.Pre
-premise never established	PanZk.Zkvm.TreeSound.Edge
-premise never established	PanZk.Zkvm.TreeSound.Join
-premise never established	PanZk.Zkvm.TreeSound.Local
 premise never established	PanZk.Zkvm.WordCompile.IntMul64Row.Bounded
 premise never established	PanZk.Zkvm.WordCompile.WBuild.Bounded
 premise never established	Solana.Bank.Observed

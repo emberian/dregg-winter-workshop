@@ -1,10 +1,11 @@
 import PanZk.WitnessedCall.ValueCommitGadgets
+import Dsig.CallTree.CallTree
 
 /-! # `PanZk.WitnessedCall.ValueCommit` — the value commitment of a witnessed call as `sem_vm` regions
 
 A committed hole of a witnessed call shows the verifier `c = valueCommitBytes salt v`
 (`Primitives.lean`: `TurboSHAKE256(salt ‖ v, 0x2A)`, its first 32 bytes), the commitment
-`dsig-calltree` proves (`Dsig.CallTree.CallTree.zkSegmentCommit`). The regions here compute it from
+`dsig-calltree` proves (`Dsig.CallTree.zkSegmentCommit`, `valueCommitBytes_eq_zkSegmentCommit`). The regions here compute it from
 the arena: the salt is the 32 bytes of the two cells at `sp`, the value a run of a stream
 (`TextRegions` §1: `streamBytes mem p lo len`), the bytes `esc v` the text scanner has checked.
 
@@ -39,6 +40,15 @@ little-endian words of `valueCommitBytes salt run`, when the book's sponge answe
 queries with `Keccak-p[1600, 12]` (the relation `SemVmLinkChecks.trace_sound_real` gives a trace
 of a `turboShake12` book). `commitBook_sound` composes them for the example book. The hash on words
 and the gadgets the regions use are in `ValueCommitGadgets`. -/
+
+namespace PanZk.WitnessedCall
+
+/-- The value commitment is the call tree's segment commitment, with its arguments in the other
+order: a commitment one of them shows is a commitment the other opens. -/
+theorem valueCommitBytes_eq_zkSegmentCommit (salt value : Bytes) :
+    valueCommitBytes salt value = Dsig.CallTree.zkSegmentCommit value salt := rfl
+
+end PanZk.WitnessedCall
 
 namespace PanZk.WitnessedCall.Text
 
@@ -670,3 +680,4 @@ end PanZk.WitnessedCall.Text
   PanZk.WitnessedCall.Text.commitBook_sound PanZk.WitnessedCall.Text.commitBook_anchors
   PanZk.WitnessedCall.Text.perm_lane PanZk.WitnessedCall.Text.turboShake_eq
   PanZk.WitnessedCall.Text.leWords4_valueCommit
+  PanZk.WitnessedCall.valueCommitBytes_eq_zkSegmentCommit

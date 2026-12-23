@@ -32,7 +32,8 @@ operands; the value is `1` or `0`), `5` shift (`u8` lsl, lsr, asr, ror = `0 .. 3
 then the operand). Words wrap modulo `2 ^ 64`; all integers little-endian. A hint's numerator and
 divisor are evaluated with the call's words as they stand after the hints before it. The hint
 is the quotient of the numerator by the divisor, written low word first into its slots; the program accepts that value and no other (`ChainWords.quot_iff`). The
-bytes are written only when they decode to a circuit of the same counters.
+bytes are written only when every size counter fits its header field and they decode to the
+circuit.
 Run from panzk/lean: `lake exe panzk-class-emit ../crates/panzk-zkvm/artifacts`
 (`scripts/emit-all`, job `panzk/class-steps`). `panzk-zkvm` registers each
 with `cell::Class::kit`.
@@ -68,13 +69,12 @@ def sizes (name : String) (cl : Kit.Class C S R Y) : IO Unit := do
 def write (dir stem : String) (c : WordCircuit) (ports : PanZk.Zkvm.CycleSound.Ports)
     (hashes : List PanZk.Zkvm.CycleLanes.HashPort := []) : IO Unit := do
   IO.println s!"{stem}: {c.numWords} words, {c.andRows.length} and rows, {c.mulRows.length} mul rows, output offset {c.outputOffset}"
+  unless decide c.CountersFit do
+    throw (IO.userError s!"{stem}.wprog: a size counter does not fit in 32 bits")
   let bytes := encodeWordCircuitWprg c
   match decodeWordCircuitWprg bytes with
-  | .ok d =>
-    if d.numWords != c.numWords || d.andRows.length != c.andRows.length ||
-        d.mulRows.length != c.mulRows.length || d.outputOffset != c.outputOffset then
-      throw (IO.userError s!"{stem}.wprog does not decode to the circuit")
-  | .error _ => throw (IO.userError s!"{stem}.wprog does not decode")
+  | .ok d => unless d = c do throw (IO.userError s!"{stem}.wprog does not decode to the circuit")
+  | .error e => throw (IO.userError s!"{stem}.wprog does not decode: {e}")
   IO.FS.writeBinFile s!"{dir}/{stem}.wprog" bytes
   IO.FS.writeBinFile s!"{dir}/{stem}.ports" (PanZk.Zkvm.CycleTab.encodePorts ports hashes)
   IO.println s!"wrote {bytes.size} bytes"

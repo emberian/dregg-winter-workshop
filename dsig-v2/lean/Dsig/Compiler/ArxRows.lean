@@ -42,7 +42,7 @@ words (`slot_sound_lane`, by induction over the ops: each form carries its regis
 `complete`: when the ports are in the relation and the interior is `fill` (per lane, the honest
 advice `Arx.Prog.advice` and the materialised registers' values), every row holds
 (`slot_complete_lane`, from `carries_ok`). `sha256Gadget_sound` and `sha512Gadget_sound` restate
-`sound` with the programs' `prog_eval`; the BLAKE3 instance is `PanZk.Solana.Blake3ArxRows`.
+`sound` with the programs' `prog_eval`.
 
 Sizes (`#guard`): SHA-256 932 words, 908 rows per slot of two compressions; SHA-512 1,172 words,
 1,148 rows per compression.
@@ -986,8 +986,8 @@ this gadget is one slot of two compressions.
 
 Its tag is `arx-lanes2`, not `arx2`: `arx2` is `SlabCallArx.arxCoPacked` (two values of one
 instance per word, half as many ports), the form `dsig_slab::slab_circuit` runs and the bank step
-uses. No emitter in `scripts/artifacts.tsv` lifts a circuit to calls of `arxCo2` (`sha256Gadget`,
-`PanZk.Solana.Blake3ArxRows.blake3Gadget`), and the Rust registry has no arm for `arx-lanes2`: it
+uses. No emitter in `scripts/artifacts.tsv` lifts a circuit to calls of `arxCo2` (`sha256Gadget`),
+and the Rust registry has no arm for `arx-lanes2`: it
 is an unemitted research form. -/
 def arxCo2 (prog : Prog 32) : Coprocessor where
   tag := "arx-lanes2"

@@ -60,9 +60,7 @@ weakest-precondition bridge from successful emitted-book execution to
 the two checked child batch relations and frontier fields.
 The q22 RAM leaves carry no Twist turn: the shard book's op rows are the
 memory argument (`GigacircuitShardRegions.shardBook_sound`), and the
-parallel book registers each leaf's own runs only. `FpTwistSource`
-describes a leaf folded beside a turn; its extraction and the Twist
-continuation/PCS soundness are open for that case.
+parallel book registers each leaf's own runs only.
 Rust lowering, primitive opening soundness, the Fiat–Shamir good event
 and full correlated hiding of the four child proofs, two parents and
 root remain explicit assumptions or obligations. The two root-level

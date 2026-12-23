@@ -861,7 +861,7 @@ theorem revoke_blocks {c : Call} {p q : St} {r : Result} (h : Accepted c p r) (h
 `vouches p c` is the decision the class's Join program makes on the words of
 a parent's state and a child's. Its grant clause `Grant.within` is the word
 decision `attenuates64` of `PanZk.Authmesh.Decision` on the two grants
-(`PanZk.Bushel.CapAuthmesh.within_attenuates64`): the same root, a scope no
+(`PanZk.Bushel.Cap.within_attenuates64`): the same root, a scope no
 wider, a sub-mask, both slices ending within a word and the child's inside
 the parent's, no later expiry. -/
 

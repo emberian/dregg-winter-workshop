@@ -4,8 +4,8 @@
 //! rolls its advice and its new state into the cycle's digest, so a
 //! receipt binds the whole history of advice, and a holder of the advice
 //! recomputes the digest it must carry ([`WordIvc::check_block`]).
-//! `PanZk.Zkvm.CycleMixer.mixer_step` states what a Step of the mixer
-//! registered this way proves. Receipts are transparent.
+//! `PanZk.Zkvm.CycleLanes.step_iff` states what a Step registered this way
+//! proves; the mixer is `PanZk.Zkvm.TransitionExamples.mixer`. Receipts are transparent.
 
 pub mod arena;
 pub mod calls;
@@ -201,7 +201,7 @@ pub(crate) mod tests {
         assert_eq!(p.state_at(&w, 0), &p.trace(&w, 1)[..4]);
         let next = mix.check_block(&genesis, &[[1], [2], [3]]).unwrap();
         assert_eq!((next.blocks, &next.state[..]), (1, &[41, 17, 18, 21][..]));
-        // CycleMixer.mixer_step: one digest extension per application,
+        // CycleLanes.step_iff: one digest extension per application,
         // over its message and the state it leaves.
         let mut digest = genesis.digest;
         for (m, s) in [(1, [17, 23, 41, 17]), (2, [23, 41, 17, 18]), (3, [41, 17, 18, 21])] {

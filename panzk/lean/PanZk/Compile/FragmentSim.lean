@@ -1,5 +1,8 @@
 import Dsig.Compiler.RegionDescriptor.WordOps
-import PanZk.Compile.Dsig
+import Dsig.Compiler.PanCatenaWeld
+import Dsig.Ir.LogUpBridge
+import Dsig.Emit.DcborEmit
+import Dsig.Tooth
 import PanZk.Compile.CrepSem
 
 /-! # dsig's Pancake fragment against the crepLang port
