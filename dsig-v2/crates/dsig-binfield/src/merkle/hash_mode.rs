@@ -1,5 +1,5 @@
 use super::*;
-use dsig_field::keccak::{DOMAIN_NODE, keccak256};
+use dsig_field::keccak::{DOMAIN_NODE, keccak256, keccak_f_batch};
 
 /// Which permutation-based hash a binary Merkle commitment uses at every level.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
@@ -49,6 +49,59 @@ fn keccak_digest(width: DigestWidth, input: &mut [u8]) -> BinDigest {
         out[32..w].copy_from_slice(&second[..w - 32]);
     }
     out
+}
+
+/// Messages hashed side by side, as many as the widest batch of permutations takes.
+const LANES: usize = 8;
+/// The bytes of a block of Keccak-256.
+const RATE: usize = 136;
+
+/// `out[i] = keccak_digest(width, message i)`: `message(i, input)` appends message `i`, all of one length, to `input`. A batch's
+/// permutations are made together: at eight lanes of AVX-512 a permutation costs a tenth of one alone.
+fn keccak_digests(width: DigestWidth, message: impl Fn(usize, &mut Vec<u8>), out: &mut [BinDigest]) {
+    let w = width.bytes();
+    let mut input = Vec::new();
+    for (batch, out) in out.chunks_mut(LANES).enumerate() {
+        input.clear();
+        let mut size = 0;
+        for i in 0..out.len() {
+            let start = input.len();
+            message(batch * LANES + i, &mut input);
+            let len = input.len() - start;
+            // The padding: a one after the message and one at the end of its last block.
+            let padded = (len / RATE + 1) * RATE;
+            input.resize(start + padded, 0);
+            input[start + len] ^= 1;
+            input[start + padded - 1] ^= 0x80;
+            assert!(i == 0 || padded == size, "messages of one length");
+            size = padded;
+        }
+        for branch in 0..w.div_ceil(32) {
+            let mut states = [[0u64; 25]; LANES];
+            let states = &mut states[..out.len()];
+            input.chunks_exact_mut(size).for_each(|m| m[BRANCH_OFFSET] = branch as u8);
+            for block in (0..size).step_by(RATE) {
+                for (state, m) in states.iter_mut().zip(input.chunks_exact(size)) {
+                    for (word, bytes) in state.iter_mut().zip(m[block..block + RATE].as_chunks::<8>().0) {
+                        *word ^= u64::from_le_bytes(*bytes);
+                    }
+                }
+                keccak_f_batch(states);
+            }
+            for (digest, state) in out.iter_mut().zip(states.iter()) {
+                let mut bytes = [0; 32];
+                for (b, word) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(state) {
+                    *b = word.to_le_bytes();
+                }
+                if branch == 0 {
+                    *digest = [0; BIN_DIGEST_BYTES];
+                    digest[..32].copy_from_slice(&bytes);
+                } else {
+                    digest[32..w].copy_from_slice(&bytes[..w - 32]);
+                }
+            }
+        }
+    }
 }
 
 fn keccak_field_leaf<F: Field>(
@@ -147,11 +200,13 @@ impl BinMerkleHash {
             }
             MerkleKind::Keccak => {
                 debug_assert_eq!(children.len(), parents.len() * 2);
-                for (i, (parent, pair)) in
-                    parents.iter_mut().zip(children.chunks_exact(2)).enumerate()
-                {
-                    *parent = self.hash_node(tree, level, offset + i as u64, &pair[0], &pair[1]);
-                }
+                let w = self.width.bytes();
+                let node = |i: usize, input: &mut Vec<u8>| {
+                    input.extend_from_slice(&keccak_header(DOMAIN_NODE, tree, level, offset + i as u64));
+                    input.extend_from_slice(&children[2 * i][..w]);
+                    input.extend_from_slice(&children[2 * i + 1][..w]);
+                };
+                keccak_digests(self.width, node, parents);
             }
         }
     }
@@ -267,17 +322,12 @@ impl BinMerkleHash {
 fn hash_keccak_leaves_into<F: Field>(digest: DigestWidth, tree: u64, first: usize, values: &[F], width: usize, out: &mut [BinDigest]) {
     assert!(width > 0 && values.len() == out.len() * width);
     par::for_each_chunk_mut(out, 256, |offset, chunk| {
-        let mut input = Vec::new();
-        for (i, leaf) in chunk.iter_mut().enumerate() {
+        let leaf = |i: usize, input: &mut Vec<u8>| {
             let index = offset + i;
-            *leaf = keccak_field_leaf(
-                digest,
-                &mut input,
-                tree,
-                (first + index) as u64,
-                &values[index * width..][..width],
-            );
-        }
+            input.extend_from_slice(&keccak_header(DOMAIN_LEAF, tree, 0, (first + index) as u64));
+            values[index * width..][..width].iter().for_each(|value| value.append_bytes(input));
+        };
+        keccak_digests(digest, leaf, chunk);
     });
 }
 
@@ -411,6 +461,32 @@ mod tests {
                     hash.climb_path(tree_id, index, leaf, &tree.path(index, depth)),
                     expected
                 );
+            }
+        }
+    }
+
+    /// A tree's leaves and nodes hashed side by side are those hashed one at a time, at every width, for whole batches and what is
+    /// left of one, and for messages that end just before, at and past the end of a block.
+    #[test]
+    fn keccak_batches_are_the_single_hashes() {
+        let values: Vec<GF2_64> = (0..40u64 * 21).map(|i| GF2_64(i.wrapping_mul(0x9E37_79B9_7F4A_7C15))).collect();
+        for digest in [DigestWidth::W32, DigestWidth::W40, DigestWidth::W48] {
+            let hash = BinMerkleHash::keccak(digest);
+            for count in [1usize, 7, 8, 21] {
+                // 26 bytes of header: 13 words leave six bytes of the first block, 14 do not fit it.
+                for width in [1usize, 13, 14, 32, 40] {
+                    let mut out = vec![[7u8; BIN_DIGEST_BYTES]; count];
+                    hash.hash_leaves_gf64_at(3, 5, &values[..count * width], width, &mut out);
+                    for (i, leaf) in out.iter().enumerate() {
+                        assert_eq!(*leaf, hash.hash_field_leaf(3, 5 + i as u64, &values[i * width..][..width]), "{digest:?} {count} {width}");
+                    }
+                }
+                let children: Vec<BinDigest> = (0..2 * count).map(|i| hash.hash_leaf(1, i as u64, b"child")).collect();
+                let mut parents = vec![[7u8; BIN_DIGEST_BYTES]; count];
+                hash.hash_nodes_batch(1, 2, 9, &children, &mut parents);
+                for (i, parent) in parents.iter().enumerate() {
+                    assert_eq!(*parent, hash.hash_node(1, 2, 9 + i as u64, &children[2 * i], &children[2 * i + 1]), "{digest:?} {count}");
+                }
             }
         }
     }

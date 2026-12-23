@@ -1929,9 +1929,14 @@ const WHOLE_CODE_BITS: usize = 26;
 const KEPT_CODE_BITS: usize = 29;
 /// `log2` of the longest part of a code encoded at once (`1 GiB`).
 const CODE_PART_BITS: usize = 27;
+/// `log2` of the longest part that is more than one coset of the coefficients' size (`512 MiB`), and of how many cosets it is at most: the
+/// halves of the transform's first layers are that many words, and those shorter than a vector go one layer a pass. On one core of a
+/// Ryzen AI 9 HX 370, `2^21` words at rate `2^-6` in parts of `2^21` took 1.26 times a word what a code in one piece takes.
+const COSETS_PART_BITS: usize = 26;
+const PART_COSET_BITS: usize = 3;
 
 /// The encoder of a code a part at a time: part `i` is the code's indices `i << p .. (i + 1) << p`, a
-/// coset of the subspace of the low `2^p`. There the high `m - p` factors of the novel basis are
+/// coset of the subspace of the low `2^p`. There the high `m - p` factors of the novel basis, if any, are
 /// constants, so the `2^m` coefficients fold to `2^p`, and the transform of size `2^p` evaluates
 /// those with each layer's twiddles moved by a constant.
 struct PartEncoder {
@@ -1943,15 +1948,17 @@ struct PartEncoder {
 
 impl PartEncoder {
     fn new(params: &BinPcsParams) -> Self {
-        Self::with_parts(params, params.word_vars.min(CODE_PART_BITS))
+        let m = params.word_vars;
+        let cosets = (m + params.log_inv_rate.min(PART_COSET_BITS)).min(COSETS_PART_BITS);
+        Self::with_parts(params, m.min(CODE_PART_BITS).max(cosets))
     }
 
-    /// Parts of `2^p` words, `FFT_CACHE_BITS + 3 <= p <= m`.
+    /// Parts of `2^p` words of the code, `FFT_CACHE_BITS + 3 <= p <= m + FFT_CACHE_BITS`.
     fn with_parts(params: &BinPcsParams, p: usize) -> Self {
         let m = params.word_vars;
-        assert!(p <= m && (FFT_CACHE_BITS + 3..=32).contains(&p), "a part past the transform's cache blocks");
+        assert!(p <= m + params.log_inv_rate.min(FFT_CACHE_BITS) && (FFT_CACHE_BITS + 3..=32).contains(&p), "a part past the transform's cache blocks");
         let subs = params.subspaces(m);
-        let luts = (0..p).map(|s| subs.byte_luts(s)).collect();
+        let luts = (0..p.min(m)).map(|s| subs.byte_luts(s)).collect();
         Self { m, p, subs, luts }
     }
 
@@ -1962,7 +1969,7 @@ impl PartEncoder {
         assert_eq!(coeffs.len(), 1 << m);
         // The basis' factor of coefficient bit `p + i` at every point of the part.
         let mut weights = vec![GF2_64::ONE];
-        for i in 0..m - p {
+        for i in 0..m.saturating_sub(p) {
             let factor = self.subs.point(p + i, part >> i);
             weights.extend_from_within(..);
             weights[1 << i..].iter_mut().for_each(|w| *w = *w * factor);
@@ -1975,7 +1982,7 @@ impl PartEncoder {
         }
         // SAFETY: `cache_blocks` writes every word before anything reads it.
         let mut code: Buf<GF2_64> = unsafe { arena::uninit(1 << p) };
-        cache_blocks(Columns::Folded { coeffs, weights: &weights }, &mut code, p, &luts);
+        cache_blocks(Columns::Folded { coeffs, weights: &weights }, &mut code, p.min(m), &luts);
         fft_passes(code, p, p - FFT_CACHE_BITS, 0, &luts, last, |n, align, min_units, pass| {
             // SAFETY: the pass writes every word of each chunk it is given, and the chunks tile `0..n`.
             let mut next: Buf<GF2_64> = unsafe { arena::uninit(n) };
@@ -4578,7 +4585,7 @@ mod tests {
                     BinPcsParams::new_with_schedule(bit_vars, rate, folds.clone(), last, BinTarget::Classical128, 0).unwrap().with_encoding(encoding);
                 let (commitment, kept) = commit(&params, &words);
                 assert!(!kept.code0.is_empty() && !kept.is_aside());
-                for p in [m, m - 1, 17] {
+                for p in [m + 1, m, m - 1, 17] {
                     let encoder = PartEncoder::with_parts(&params, p);
                     for part in 0..1usize << (m + rate - p) {
                         assert_eq!(&encoder.encode(&kept.coeffs, part, None)[..], &kept.code0[part << p..(part + 1) << p], "part {part} of 2^{p}");
@@ -4589,7 +4596,7 @@ mod tests {
                 assert_eq!((&parts.coeffs, parts.commitment.root), (&kept.coeffs, commitment.root));
                 let mut with_code = commit_by_parts(&params, table(&words), true);
                 with_code.set_aside();
-                assert!(with_code.code_parts.len() == 1 << rate && !with_code.is_aside());
+                assert!(with_code.code_parts.len() == 1 << (m + rate - PartEncoder::new(&params).p) && !with_code.is_aside());
 
                 let z: Vec<BinExt> = (0..bit_vars).map(|_| BinExt([(); 5].map(|_| GF2_64(rng.next_u64())))).collect();
                 let claims = vec![(z.clone(), crate::poly::mle_eval_bits(&words, &z))];
