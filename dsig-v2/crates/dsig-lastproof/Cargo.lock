@@ -950,6 +950,7 @@ name = "dsig-lastproof"
 version = "0.1.0"
 dependencies = [
  "dsig-field",
+ "dsig-solana-wire",
  "litesvm",
  "rayon",
  "sha2 0.10.9",
@@ -960,6 +961,14 @@ dependencies = [
  "solana-keypair",
  "solana-signer",
  "solana-transaction",
+]
+
+[[package]]
+name = "dsig-solana-wire"
+version = "0.1.0"
+dependencies = [
+ "dsig-field",
+ "pinocchio",
 ]
 
 [[package]]
@@ -1731,6 +1740,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
+name = "pinocchio"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "402c0799a02d9b979837f50cade9f758898813430873542b87a62aaa3d56022a"
+dependencies = [
+ "solana-account-view",
+ "solana-address 2.8.0",
+ "solana-define-syscall 5.4.0",
+ "solana-program-error",
+]
+
+[[package]]
 name = "pkcs8"
 version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2228,6 +2249,16 @@ dependencies = [
  "solana-address 2.8.0",
  "solana-program-error",
  "solana-program-memory",
+]
+
+[[package]]
+name = "solana-account-view"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6d648359fbdc962a6d4435b8a05b6f4920fa9ea2c12bb92d0284c7eefb81551f"
+dependencies = [
+ "solana-address 2.8.0",
+ "solana-program-error",
 ]
 
 [[package]]

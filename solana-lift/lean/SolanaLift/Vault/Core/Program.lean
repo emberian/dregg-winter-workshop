@@ -108,7 +108,15 @@ def tagNode : Nat := 0x4e45524f43515353
 /-- `SysvarC1ock11111111111111111111111111111111`. -/
 def clockKey : List Nat := [0xc974c71817d5a706, 0xb65e1d6998635628, 0x5c6d4b9ba3b85e8b, 0x215b5573]
 /-- "SSQ exit to whoever settled this" (`bridge_vault::SETTLER`). -/
-def settler : List Nat := [0x7469786520515353, 0x656f6877206f7420, 0x6c74746573207265, 0x7369687420646574]
+def settler : List Nat := [0x7469786520515353, 0x656f6877206f7420, 0x7474657320726576, 0x736968742064656c]
+
+/-- The words of a text, eight bytes each, the first byte lowest. -/
+def wordsOf (s : String) : List Nat :=
+  let b := s.toUTF8.toList
+  (List.range (b.length / 8)).map fun i => (List.range 8).foldr (fun j x => 256 * x + (b.getD (8 * i + j) 0).toNat) 0
+
+#guard settler == wordsOf "SSQ exit to whoever settled this"
+#guard [tagVault, tagRecord, tagNode] == wordsOf "SSQCOREVSSQCORERSSQCOREN"
 
 /-- The instruction has `accounts` accounts and `args` words of data, the operation among them. -/
 def shape (accounts args : Nat) : Act := .seq (same (w 0) (n accounts)) (same (x 0) (n (8 * args)))

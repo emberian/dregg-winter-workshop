@@ -14,6 +14,7 @@ rayon = "1"
 sha2 = "0.10"
 
 [dev-dependencies]
+dsig-solana-wire = { path = "../dsig-solana-wire" }
 litesvm = "0.18.3"
 solana-account = "4.7"
 solana-compute-budget = "4.3"
