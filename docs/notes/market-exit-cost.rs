@@ -84,7 +84,7 @@ fn main() {
     let view = VkView::parse(&vk).unwrap();
     assert_eq!(
         (view.wprg.num_words, view.wprg.num_and_rows),
-        (11992, 12078)
+        (11993, 12078)
     );
     let sk = [43; 32];
     let guardian = [0; 32];
@@ -138,7 +138,6 @@ fn main() {
                     out_notes: [5, 6, 7]
                         .map(|k| DrgPool5Note::standard(asset, 0, owner, [k + tag * 3; 24])),
                     pub_out: if branch == "combined" { 8 } else { 4 },
-                    reveal_pub_asset_when_zero: false,
                     binding,
                 };
                 let (stmt, trace) = wit.build_statement_and_trace().unwrap();

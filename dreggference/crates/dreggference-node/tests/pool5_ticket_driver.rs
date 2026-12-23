@@ -214,7 +214,6 @@ fn retained_ticket_through_118_and_onward_release_through_119_by_the_node_driver
             DrgPool5Note::standard(asset, 0, owner(PAYEE), [0xD3; 24]),
         ],
         pub_out: 0,
-        reveal_pub_asset_when_zero: false,
         binding: [0; 32],
     };
     let seller = Address::new_unique();

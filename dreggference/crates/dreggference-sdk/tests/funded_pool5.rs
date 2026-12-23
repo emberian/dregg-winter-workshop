@@ -139,7 +139,6 @@ fn withdraw(
         outputs: [81, 82, 83]
             .map(|s| DrgPool5Note::standard(asset, 0, input.note.owner_root, [s + offset; 24])),
         pub_out: amount,
-        reveal_pub_asset_when_zero: false,
         binding: pool5_spend_binding(
             &[1; 32],
             &[3; 32],
@@ -317,7 +316,6 @@ fn auction_change_funds_meter_and_worker_collects_after_client_departure() {
             ],
             outputs: [notes[0], notes[1], change],
             pub_out: 0,
-            reveal_pub_asset_when_zero: false,
             binding: pool5_spend_binding(&[1; 32], &[3; 32], &[0; 32], &[0; 32], 0, &memo_hash),
         };
         let proof = wallet.prove_spend(&req, &[76; 32]).unwrap();

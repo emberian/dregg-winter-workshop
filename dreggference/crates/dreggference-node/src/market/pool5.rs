@@ -199,7 +199,6 @@ fn spend_held(
         ],
         out_notes: [first, second, DrgPool5Note::standard(asset, 0, owner, draw_salt()?)],
         pub_out: 0,
-        reveal_pub_asset_when_zero: false,
         binding: [0; 32],
     };
     let payer = keypair("DREGG_BUYER_PAYER")?;
@@ -759,7 +758,6 @@ pub(super) fn release(args: &[String]) -> Result<()> {
             DrgPool5Note::standard(asset, 0, owner, draw()?),
         ],
         pub_out,
-        reveal_pub_asset_when_zero: false,
         binding: [0; 32],
     };
     let ledger = Ledger::release(

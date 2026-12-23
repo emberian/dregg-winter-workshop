@@ -91,7 +91,6 @@ impl Spending {
             ],
             out_notes: self.made,
             pub_out: self.out,
-            reveal_pub_asset_when_zero: false,
             binding: self.binding,
         };
         let (st, flat) = w.build_statement_and_trace().map_err(|e| format!("{e:?}"))?;

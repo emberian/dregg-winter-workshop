@@ -351,7 +351,6 @@ fn spend_witness() -> dreggference_wire::pool5::Pool5SpendWitness {
             DrgPool5Note::standard(asset, 0, owner, [0xD4; 24]),
         ],
         pub_out: 400,
-        reveal_pub_asset_when_zero: false,
         binding: [0x5B; 32],
     }
 }

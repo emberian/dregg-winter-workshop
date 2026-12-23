@@ -466,7 +466,6 @@ fn retained_ticket_reserves_room_and_releases_with_its_spend() {
             DrgPool5Note::standard(asset, 0, payee_id.owner_root(), [0xD4; 24]),
         ],
         pub_out: 3_500,
-        reveal_pub_asset_when_zero: false,
         binding,
     };
     let (stmt, trace) = witness.build_statement_and_trace().unwrap();

@@ -162,7 +162,6 @@ fn prove_with(
             DrgPool5Note::standard(QUOTE, 0, owner.owner_root, entropy()?),
         ],
         pub_out: 0,
-        reveal_pub_asset_when_zero: false,
         binding: if retained {
             circulation_binding(domain(), &frames)?
         } else {

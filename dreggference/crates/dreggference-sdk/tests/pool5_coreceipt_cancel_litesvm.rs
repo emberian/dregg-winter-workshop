@@ -696,7 +696,6 @@ fn run(tier: SolanaSecurityTier) {
             DrgPool5Note::standard(mint_a.to_bytes(), 0, maker_desc.owner_root, [0x2D; 24]),
         ],
         pub_out: 0,
-        reveal_pub_asset_when_zero: false,
         binding: [0xEE; 32],
     };
     assert!(

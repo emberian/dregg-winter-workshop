@@ -245,7 +245,6 @@ pub fn prove_opened(
             inputs: [input, Pool5VaultInput::dummy(12, owner, entropy()?)],
             outputs: [zero()?, zero()?, zero()?],
             pub_out: due,
-            reveal_pub_asset_when_zero: false,
             binding: destination(),
         };
         let proved = vault.prove_spend(&request, &entropy()?)?;

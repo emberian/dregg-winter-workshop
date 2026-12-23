@@ -1082,7 +1082,6 @@ fn exercise_payword(deep: bool) {
         ],
         out_notes: [payee_change_note, gasless_order.relayer_fee_note, zero_out],
         pub_out: 3_500,
-        reveal_pub_asset_when_zero: false,
         binding: gasless_order.public_statement.binding,
     };
     let (spend_stmt, spend_trace) = spend_wit.build_statement_and_trace().unwrap();

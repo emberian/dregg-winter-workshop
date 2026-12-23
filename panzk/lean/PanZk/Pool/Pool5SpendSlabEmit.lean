@@ -35,7 +35,8 @@ The specification, the `SlabCircuit` and its soundness proof for `DRGPOOL5`:
   with verified `owner_root`, `note5Commit`, `note5Nullifier` at `leafIdx = pathIdx`, and depth-`d`
   4-ary membership in `poolRoot`; or dummy with amount `0` and a leaf index at or above `2 ^ 63`),
   three output notes with verified
-  `note5Commit` over `txAsset`, exact natural-number conservation, and `pubOut ≠ 0 → pubAsset = txAsset`.
+  `note5Commit` over `txAsset`, exact natural-number conservation, `pubOut ≠ 0 → pubAsset = txAsset`
+  and `pubOut = 0 → pubAsset = 0`.
 * `pool5SpendCircuit_sound`: against any pool `leaves`, satisfaction yields a conserved spend
   whose inputs are the trace's own openings (commitment and leaf-index words of the trace) and
   whose every non-dummy input is `SlotResolved`: it occupies the slot `leafIdx < 4 ^ d` in
@@ -539,10 +540,14 @@ def output5Rows (d j : Nat) : List SlabAndRow :=
     (range4 37 ++ [o] ++ range4 (o + 1) ++ range4 (o + 5) ++ range3 (o + 9)) poolDomain ++
   (List.range 4).map (fun k => SlabAndRow.eqLin (SlabLin.word (o + 312 + k)) (SlabLin.word (pubCmBase + k)))
 
-/-- Shared public-asset gating and overflow-free `2-in / 3-out` conservation rows. -/
+/-- The carry word of the public-flow mask: the circuit's last word. -/
+def flagCarry (d : Nat) : Nat := 57 + 2 * inStride d + 3 * outStride
+
+/-- The public-flow mask (word `41`: all ones when `pubOut` is not zero, and zero when it is), the public asset it
+gates, and the overflow-free `2-in / 3-out` conservation rows. -/
 def conservation5Rows (d : Nat) : List SlabAndRow :=
-  [ boolRow 41
-  , ⟨SlabLin.not (SlabLin.word 41), SlabLin.word 32, SlabLin.zero⟩ ] ++
+  [ Dsig.Compiler.SlabDsl.carryRow (SlabLin.word 32) (SlabLin.const (BitVec.allOnes 64)) SlabLin.zero (flagCarry d)
+  , SlabAndRow.eqLin (SlabLin.word 41) (SlabLin.shift (flagCarry d) (.sar 63)) ] ++
   (List.range 4).map (fun k =>
     ⟨SlabLin.word 41, (SlabLin.word (28 + k)).xor (SlabLin.word (37 + k)), SlabLin.zero⟩) ++
   (List.range 4).map (fun k =>
@@ -600,6 +605,57 @@ theorem zero_mask_of_carry_eq {w : Nat → BitVec 64} {a b c m : Nat}
   · subst hi0; simpa [BitVec.msb_eq_getLsbD_last] using hmsb
   · simp [show ¬ (63 + i < 64) by omega, show ¬ (64 ≤ i) by omega, hmsb]
 
+/-- A word shifted right by 63 with its sign is all ones when its top bit is set, and zero otherwise. -/
+private theorem sar63_cases (v : BitVec 64) :
+    v.sshiftRight 63 = if (v >>> 63).toNat = 1 then BitVec.allOnes 64 else 0#64 := by
+  have hmsb : (v >>> 63).toNat = v.msb.toNat := by
+    rw [BitVec.msb_eq_getLsbD_last, BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow,
+      BitVec.getLsbD, Nat.testBit_eq_decide_div_mod_eq]
+    have := v.isLt
+    have : v.toNat / 2 ^ 63 < 2 := by omega
+    by_cases hh : v.toNat / 2 ^ 63 % 2 = 1 <;> simp [hh] <;> omega
+  rw [hmsb]
+  cases hm : v.msb
+  · simp only [Bool.toNat_false, show (0 : Nat) ≠ 1 by decide, ↓reduceIte]
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    rw [BitVec.getLsbD_sshiftRight]
+    by_cases hi0 : i = 0
+    · subst hi0
+      simpa [BitVec.msb_eq_getLsbD_last] using hm
+    · simp [show ¬ (63 + i < 64) by omega, show ¬ (64 ≤ i) by omega, hm]
+  · simp only [Bool.toNat_true, ↓reduceIte]
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    rw [BitVec.getLsbD_sshiftRight, BitVec.getLsbD_allOnes, decide_eq_true hi]
+    by_cases hi0 : i = 0
+    · subst hi0
+      simpa [BitVec.msb_eq_getLsbD_last] using hm
+    · simp [show ¬ (63 + i < 64) by omega, show ¬ (64 ≤ i) by omega, hm]
+
+/-- The carry of `w x + allOnes` and its sign extension make `w m` the mask of `w x ≠ 0`. -/
+theorem nonzero_mask_of_carry {w : Nat → BitVec 64} {x c m : Nat}
+    (hcr : (Dsig.Compiler.SlabDsl.carryRow (SlabLin.word x) (SlabLin.const (BitVec.allOnes 64))
+      SlabLin.zero c).Sat w)
+    (hmr : (SlabAndRow.eqLin (SlabLin.word m) (SlabLin.shift c (.sar 63))).Sat w) :
+    w m = if w x = 0#64 then 0#64 else BitVec.allOnes 64 := by
+  have hc := (Dsig.Compiler.SlabDsl.carryRow_spec
+    (by rw [eval_zero]; exact Dsig.Compiler.SlabDsl.zero_bits) hcr).1
+  rw [eval_word, eval_const, eval_zero, show ((0#64).getLsbD 0).toNat = 0 from rfl,
+    BitVec.toNat_allOnes, Nat.add_zero] at hc
+  rw [eqLin_sat_iff, eval_word, eval_shift] at hmr
+  have hsar : (SlabShiftOp.sar 63).eval (w c) = (w c).sshiftRight 63 := rfl
+  rw [hsar, sar63_cases, hc] at hmr
+  rw [hmr]
+  by_cases hz : w x = 0#64
+  · simp [hz]
+  · have hpos : 0 < (w x).toNat := by
+      rcases Nat.eq_zero_or_pos (w x).toNat with h0 | h0
+      · exact absurd (BitVec.eq_of_toNat_eq h0) hz
+      · exact h0
+    have yes : 2 ^ 64 ≤ (w x).toNat + (2 ^ 64 - 1) := by omega
+    simp [yes, hz]
+
 theorem neqNfRows_sound {w : Nat → BitVec 64} {d : Nat}
     (h : ∀ r ∈ neqNfRows d, r.Sat w) : w4 w 8 ≠ w4 w 12 := by
   unfold neqNfRows at h
@@ -619,9 +675,9 @@ theorem neqNfRows_sound {w : Nat → BitVec 64} {d : Nat}
   exact absurd hfin (by decide)
 
 /-- The `DRGPOOL5` `2-in / 3-out` multi-asset variable-amount spend circuit at tree depth `d`
-(`37` public words; `11,992` words at `d = 12`). -/
+(`37` public words; `11,993` words at `d = 12`). -/
 def pool5SpendCircuit (d : Nat) : SlabCircuit where
-  numWords := 57 + 2 * inStride d + 3 * outStride
+  numWords := 58 + 2 * inStride d + 3 * outStride
   pubIoWords := List.range 37
   andRows :=
     input5Rows d 0 ++ input5Rows d 1 ++
@@ -1040,8 +1096,8 @@ Every satisfying trace of `pool5SpendCircuit d` (`2 * d < 64`) proves:
 * three valid 135-byte output notes over `txAsset`,
 * **exact natural-number conservation** `effIn0 + effIn1 = out0 + out1 + out2 + pubOut`
   over the naturals, and
-* `pubOut ≠ 0 → pubAsset = txAsset`, and `pubAsset` is `txAsset` or zero in any case (the
-  public-flow flag, word `41`, is the prover's: with `pubOut = 0` it may publish either). -/
+* `pubOut ≠ 0 → pubAsset = txAsset`, and `pubOut = 0 → pubAsset = 0`: the public-flow mask, word
+  `41`, is of `pubOut` itself, so a spend that moves nothing out publishes no asset. -/
 theorem pool5SpendCircuit_sat_implies_valid (d : Nat) (hd : 2 * d < 64)
     (poolRoot poolScope nf0 nf1 cmOut0 cmOut1 cmOut2 pubAsset binding : List (BitVec 64))
     (pubOut : BitVec 64)
@@ -1065,7 +1121,8 @@ theorem pool5SpendCircuit_sat_implies_valid (d : Nat) (hd : 2 * d < 64)
       eff0.toNat + eff1.toNat = o0.toNat + o1.toNat + o2.toNat + pubOut.toNat ∧
       (pubOut ≠ 0#64 → pubAsset = txAsset) ∧
       nf0 ≠ nf1 ∧
-      (pubAsset = txAsset ∨ pubAsset = List.replicate 4 0#64) := by
+      (pubAsset = txAsset ∨ pubAsset = List.replicate 4 0#64) ∧
+      (pubOut = 0#64 → pubAsset = List.replicate 4 0#64) := by
   rw [sat_iff_pubIo] at h
   obtain ⟨hio, hand, -, -⟩ := h
   have hio' : poolRoot ++ poolScope ++ nf0 ++ nf1 ++ cmOut0 ++ cmOut1 ++ cmOut2 ++
@@ -1094,7 +1151,8 @@ theorem pool5SpendCircuit_sat_implies_valid (d : Nat) (hd : 2 * d < 64)
   unfold conservation5Rows at hcons
   simp only [forall_mem_append', forall_mem_cons',
     forall_mem_map_range] at hcons
-  obtain ⟨⟨⟨⟨⟨⟨⟨hMaskB, hNzGate, _⟩, hPubEq⟩, hPubZero⟩, hAddIn⟩, hAdd01⟩, hAdd012⟩, hAddTot⟩ := hcons
+  obtain ⟨⟨⟨⟨⟨⟨⟨hCarry, hFlag, _⟩, hPubEq⟩, hPubZero⟩, hAddIn⟩, hAdd01⟩, hAdd012⟩, hAddTot⟩ := hcons
+  have hMask := nonzero_mask_of_carry hCarry hFlag
   have hS1 := addNoOverflowRows_sound hAddIn
   have hS2 := addNoOverflowRows_sound hAdd01
   have hS3 := addNoOverflowRows_sound hAdd012
@@ -1104,35 +1162,29 @@ theorem pool5SpendCircuit_sat_implies_valid (d : Nat) (hd : 2 * d < 64)
     omega
   have hPubNz : w 32 ≠ 0#64 → w4 w 28 = w4 w 37 := by
     intro hne
-    rcases boolRow_sat hMaskB with hzero | hones
-    · rw [andZero_sat_iff] at hNzGate
-      simp only [eval_not, eval_word, hzero, BitVec.not_zero, BitVec.allOnes_and] at hNzGate
-      exact absurd hNzGate hne
-    · have f : ∀ k, k < 4 → w (28 + k) = w (37 + k) := fun k hk => by
-        have hr := hPubEq k hk
-        rw [andZero_sat_iff] at hr
-        simp only [eval_xor, eval_word, hones, BitVec.allOnes_and, BitVec.xor_eq_zero_iff] at hr
-        exact hr
-      exact list4_congr (f 0 (by decide)) (f 1 (by decide)) (f 2 (by decide)) (f 3 (by decide))
+    have hones : w 41 = BitVec.allOnes 64 := by rw [hMask]; simp [hne]
+    have f : ∀ k, k < 4 → w (28 + k) = w (37 + k) := fun k hk => by
+      have hr := hPubEq k hk
+      rw [andZero_sat_iff] at hr
+      simp only [eval_xor, eval_word, hones, BitVec.allOnes_and, BitVec.xor_eq_zero_iff] at hr
+      exact hr
+    exact list4_congr (f 0 (by decide)) (f 1 (by decide)) (f 2 (by decide)) (f 3 (by decide))
+  have hPubZ : w 32 = 0#64 → w4 w 28 = List.replicate 4 0#64 := by
+    intro he
+    have hzero : w 41 = 0#64 := by rw [hMask]; simp [he]
+    have f : ∀ k, k < 4 → w (28 + k) = 0#64 := fun k hk => by
+      have hr := hPubZero k hk
+      rw [andZero_sat_iff] at hr
+      simp only [eval_not, eval_word, hzero, BitVec.not_zero, BitVec.allOnes_and] at hr
+      exact hr
+    exact list4_congr (f 0 (by decide)) (f 1 (by decide)) (f 2 (by decide)) (f 3 (by decide))
   have hPubCases : w4 w 28 = w4 w 37 ∨ w4 w 28 = List.replicate 4 0#64 := by
-    rcases boolRow_sat hMaskB with hzero | hones
-    · right
-      have f : ∀ k, k < 4 → w (28 + k) = 0#64 := fun k hk => by
-        have hr := hPubZero k hk
-        rw [andZero_sat_iff] at hr
-        simp only [eval_not, eval_word, hzero, BitVec.not_zero, BitVec.allOnes_and] at hr
-        exact hr
-      exact list4_congr (f 0 (by decide)) (f 1 (by decide)) (f 2 (by decide)) (f 3 (by decide))
-    · left
-      have f : ∀ k, k < 4 → w (28 + k) = w (37 + k) := fun k hk => by
-        have hr := hPubEq k hk
-        rw [andZero_sat_iff] at hr
-        simp only [eval_xor, eval_word, hones, BitVec.allOnes_and, BitVec.xor_eq_zero_iff] at hr
-        exact hr
-      exact list4_congr (f 0 (by decide)) (f 1 (by decide)) (f 2 (by decide)) (f 3 (by decide))
+    by_cases he : w 32 = 0#64
+    · exact .inr (hPubZ he)
+    · exact .inl (hPubNz he)
   rw [hRootEq, hScopeEq, hNf0Eq, hNf1Eq, hCm0Eq, hCm1Eq, hCm2Eq, hPubAEq, hpo]
   exact ⟨w4 w 37, w 42, w 43, w (outB d 0), w (outB d 1), w (outB d 2),
-    rfl, dIn0, dIn1, ⟨dOut0⟩, ⟨dOut1⟩, ⟨dOut2⟩, hBal, hPubNz, hNfNeq, hPubCases⟩
+    rfl, dIn0, dIn1, ⟨dOut0⟩, ⟨dOut1⟩, ⟨dOut2⟩, hBal, hPubNz, hNfNeq, hPubCases, hPubZ⟩
 
 /-- A non-dummy `ValidInput5` witness against `pool5Root d leaves` resolves its slot. -/
 theorem validInput5_extract_slot (d : Nat) (leaves : Pool)
@@ -1187,7 +1239,8 @@ theorem pool5SpendCircuit_sound (d : Nat) (hd : 2 * d < 64) (leaves : Pool)
       eff0.toNat + eff1.toNat = o0.toNat + o1.toNat + o2.toNat + pubOut.toNat ∧
       (pubOut ≠ 0#64 → pubAsset = txAsset) ∧
       nf0 ≠ nf1 ∧
-      (pubAsset = txAsset ∨ pubAsset = List.replicate 4 0#64) := by
+      (pubAsset = txAsset ∨ pubAsset = List.replicate 4 0#64) ∧
+      (pubOut = 0#64 → pubAsset = List.replicate 4 0#64) := by
   have hRootLen : (pool5Root d leaves).length = 4 :=
     treeNode_length (poolLeaf leaves) (poolLeaf_length leaves hleaves) d 0
   obtain ⟨txAsset, eff0, eff1, o0, o1, o2, htx, ⟨v0, hcm0, hidx0⟩, ⟨v1, hcm1, hidx1⟩,

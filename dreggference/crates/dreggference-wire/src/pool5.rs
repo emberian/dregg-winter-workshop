@@ -560,7 +560,7 @@ impl Pool5SpendPublic {
 /// * Dummy inputs contribute `0` regardless of their `note.amount`.
 /// * Every real (non-dummy) input and every output MUST carry `tx_asset_id`.
 /// * If `pub_out > 0`, `pub_asset` MUST equal `tx_asset_id`.
-/// * If `pub_out == 0`, `pub_asset` is either `[0u8; 32]` (hidden asset) or `tx_asset_id`.
+/// * If `pub_out == 0`, `pub_asset` MUST be `[0u8; 32]`.
 /// * Every addition is checked overflow-free over 64-bit unsigned integers (`addNoOverflowRows`).
 pub fn check_pool5_conservation(
     tx_asset_id: &[u8; 32],
@@ -594,7 +594,7 @@ pub fn check_pool5_conservation(
         if !ct_eq_32(pub_asset, tx_asset_id) {
             return Err(Pool5Error::PublicAssetMismatch);
         }
-    } else if !is_zero_32(pub_asset) && !ct_eq_32(pub_asset, tx_asset_id) {
+    } else if !is_zero_32(pub_asset) {
         return Err(Pool5Error::PublicAssetMismatch);
     }
 
@@ -1212,10 +1212,8 @@ pub struct Pool5SpendWitness {
     pub tx_asset_id: [u8; 32],
     pub in_notes: [Pool5InputWitness; 2],
     pub out_notes: [DrgPool5Note; 3],
+    /// What leaves the notes. The public asset is `tx_asset_id` when this is not zero, and zero when it is.
     pub pub_out: u64,
-    /// When `pub_out == 0`, set `true` to expose `pub_asset = tx_asset_id`, or `false` to keep
-    /// `pub_asset = [0; 32]`. Ignored when `pub_out > 0` (`pub_asset` is forced to `tx_asset_id`).
-    pub reveal_pub_asset_when_zero: bool,
     pub binding: [u8; 32],
 }
 
@@ -1227,10 +1225,10 @@ pub const fn pool5_in_stride(depth: usize) -> usize {
 pub const POOL5_OUT_STRIDE: usize = 337;
 
 pub const fn pool5_spend_words(depth: usize) -> usize {
-    57 + 2 * pool5_in_stride(depth) + 3 * POOL5_OUT_STRIDE
+    58 + 2 * pool5_in_stride(depth) + 3 * POOL5_OUT_STRIDE
 }
 
-/// Witness trace words of the production depth-12 `DRGPOOL5` `2-in / 3-out` circuit (`11,992` words).
+/// Witness trace words of the production depth-12 `DRGPOOL5` `2-in / 3-out` circuit (`11,993` words).
 pub const POOL5_DEPTH12_WORDS: usize = pool5_spend_words(POOL5_QUAD_DEPTH);
 
 #[cfg(feature = "alloc")]
@@ -1252,8 +1250,7 @@ impl Pool5SpendWitness {
         if self.depth == 0 || self.depth > POOL5_QUAD_DEPTH {
             return Err(Pool5Error::InvalidDepth);
         }
-        let pub_nonzero = self.pub_out > 0 || self.reveal_pub_asset_when_zero;
-        let pub_asset = if pub_nonzero {
+        let pub_asset = if self.pub_out > 0 {
             self.tx_asset_id
         } else {
             [0u8; 32]
@@ -1298,7 +1295,10 @@ impl Pool5SpendWitness {
         put32(&mut w, 33, &self.binding);
 
         put32(&mut w, 37, &self.tx_asset_id);
-        w[41] = if pub_nonzero { u64::MAX } else { 0 };
+        // The mask of `pub_out != 0`, with its carry in the last word (Lean `flagCarry`).
+        let (flag_carry, flag) = carry_nonzero_mask(self.pub_out);
+        w[41] = flag;
+        w[pool5_spend_words(self.depth) - 1] = flag_carry;
         let eff0 = if self.in_notes[0].is_dummy { 0 } else { self.in_notes[0].note.amount };
         let eff1 = if self.in_notes[1].is_dummy { 0 } else { self.in_notes[1].note.amount };
         w[42] = eff0;
@@ -1971,6 +1971,11 @@ mod tests {
             check_pool5_conservation(&usdc, &[(&DrgPool5Note::standard(usdc, 50, own, [1; 24]), false), (&n0, true)], &[&DrgPool5Note::standard(usdc, 30, own, [2; 24]), &DrgPool5Note::standard(usdc, 0, own, [3; 24]), &DrgPool5Note::standard(usdc, 0, own, [4; 24])], &sol, 20),
             Err(Pool5Error::PublicAssetMismatch)
         );
+        // A spend that moves nothing out publishes no asset.
+        assert_eq!(
+            check_pool5_conservation(&usdc, &[(&DrgPool5Note::standard(usdc, 50, own, [1; 24]), false), (&n0, true)], &[&DrgPool5Note::standard(usdc, 50, own, [2; 24]), &DrgPool5Note::standard(usdc, 0, own, [3; 24]), &DrgPool5Note::standard(usdc, 0, own, [4; 24])], &usdc, 0),
+            Err(Pool5Error::PublicAssetMismatch)
+        );
     }
 
     #[test]
@@ -2079,7 +2084,6 @@ mod tests {
             ],
             out_notes: [out_payword, out_change, out_relayer],
             pub_out: 40,
-            reveal_pub_asset_when_zero: false,
             binding: [0xEE; 32],
         };
         let (stmt, trace) = wit.build_statement_and_trace().unwrap();
@@ -2211,7 +2215,6 @@ mod tests {
                 DrgPool5Note::standard(asset, 10, [0x55; 32], [0x05; 24]),
             ],
             pub_out: 0,
-            reveal_pub_asset_when_zero: false,
             binding: [0xEE; 32],
         };
         let (stmt1, trace1) = wit_private.build_statement_and_trace().unwrap();
@@ -2252,7 +2255,6 @@ mod tests {
                 DrgPool5Note::standard(asset, 5, [0x55; 32], [0x09; 24]),
             ],
             pub_out: 400,
-            reveal_pub_asset_when_zero: false,
             binding: [0xDD; 32],
         };
         let (stmt2, trace2) = wit_dummy_pub.build_statement_and_trace().unwrap();
@@ -2484,7 +2486,6 @@ mod tests {
                 DrgPool5Note::standard(asset_a, 0, owner, [0xE3; 24]),
             ],
             pub_out: 0,
-            reveal_pub_asset_when_zero: false,
             binding: [0xDD; 32],
         };
         assert_eq!(spend_dup.build_statement_and_trace(), Err(Pool5Error::DuplicateNullifier));
@@ -2553,7 +2554,6 @@ mod tests {
                 DrgPool5Note::standard(asset, 0, owner, [0x05; 24]),
             ],
             pub_out: 0,
-            reveal_pub_asset_when_zero: false,
             binding: [0x0B; 32],
         };
         let (stmt, trace) = wit.build_statement_and_trace().unwrap();

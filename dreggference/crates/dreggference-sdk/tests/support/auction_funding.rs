@@ -201,7 +201,6 @@ pub fn backed_auction() -> (ChainShieldedPool, [AuctionDelivery; 2]) {
                 DrgPool5Note::standard(note.asset_id, 0, note.owner_root, draw_os_bytes().unwrap())
             }),
             pub_out: note.amount,
-            reveal_pub_asset_when_zero: false,
             binding: binding(initial.pool_scope(), &book, i),
         };
         let proof = wallet

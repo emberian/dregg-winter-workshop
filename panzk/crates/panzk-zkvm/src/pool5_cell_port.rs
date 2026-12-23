@@ -1744,7 +1744,6 @@ mod tests {
             ],
             out_notes: [carol_spend_out0, carol_spend_out1, carol_spend_out2],
             pub_out: 0,
-            reveal_pub_asset_when_zero: false,
             binding: pool5_spend_binding(
                 &program_id,
                 &pool_id,

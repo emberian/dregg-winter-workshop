@@ -1950,7 +1950,7 @@ pub unsafe extern "C" fn pool5_scan_discovery_memos(ptr: *const u8, len: usize) 
 /// `in0_preimage (135)`, `in0_is_dummy (1)`, `in0_leaf_idx (8 LE)`, `in0_path (depth * 97)`,
 /// `in1_preimage (135)`, `in1_is_dummy (1)`, `in1_leaf_idx (8 LE)`, `in1_path (depth * 97)`,
 /// `out0_preimage (135)`, `out1_preimage (135)`, `out2_preimage (135)`, `pub_out (8 LE)`,
-/// `reveal_pub_asset (1)`, `binding (32)`, `entropy (32)`.
+/// `binding (32)`, `entropy (32)`.
 ///
 /// Answers `0` with packed `vk_digest (32)`, `statements_root (32)`, `nf0 (32)`, `nf1 (32)`,
 /// `cm_out0 (32)`, `cm_out1 (32)`, `cm_out2 (32)`, `pub_asset (32)`, `proof_bytes`.
@@ -1988,11 +1988,6 @@ pub unsafe extern "C" fn pool5_prove_spend(ptr: *const u8, len: usize) -> i32 {
         let out1 = note_from_preimage_field(f.next()?, "out1_preimage")?;
         let out2 = note_from_preimage_field(f.next()?, "out2_preimage")?;
         let pub_out = le64(f.next()?, "pub_out")?;
-        let reveal_pub = match f.next()? {
-            [0] => false,
-            [1] => true,
-            _ => return Err("reveal_pub_asset must be 0 or 1".into()),
-        };
         let binding = f.array::<32>("binding")?;
         let entropy = f.array::<32>("entropy")?;
         f.finish()?;
@@ -2019,7 +2014,6 @@ pub unsafe extern "C" fn pool5_prove_spend(ptr: *const u8, len: usize) -> i32 {
             ],
             outputs: [out0, out1, out2],
             pub_out,
-            reveal_pub_asset_when_zero: reveal_pub,
             binding,
         };
         with_pool5_vault(|v| match v.prove_spend(&spend_req, &entropy) {

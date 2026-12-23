@@ -244,7 +244,6 @@ pub fn fund(
         ],
         outputs: [openings[0].note(), openings[1].note(), change],
         pub_out: 0,
-        reveal_pub_asset_when_zero: false,
         binding: pool5_spend_binding(&[1; 32], &[3; 32], &[0; 32], &[0; 32], 0, &hash),
     };
     let proof = wallet.prove_spend(&req, &draw_os_bytes().map_err(err)?)?;
@@ -956,7 +955,6 @@ fn prove_worker_exit(
         ],
         outputs: [zero()?, zero()?, zero()?],
         pub_out: amount,
-        reveal_pub_asset_when_zero: false,
         binding: destination.binding(),
     };
     Ok(WorkerExit {

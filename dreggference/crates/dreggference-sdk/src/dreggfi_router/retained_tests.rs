@@ -196,7 +196,6 @@ fn exit_statement(
         ],
         out_notes: [mk(177), mk(178), mk(179)],
         pub_out: receipt.amount,
-        reveal_pub_asset_when_zero: false,
         binding: pool5_spend_binding(&[1; 32], &[3; 32], &[81; 32], &[82; 32], 0, &ZERO),
     };
     witness.build_statement_and_trace().unwrap().0
@@ -760,7 +759,6 @@ impl Capital<'_> {
             }),
             out_notes: outputs,
             pub_out: 0,
-            reveal_pub_asset_when_zero: false,
             binding: pool5_spend_binding(&[1; 32], &[3; 32], &ZERO, &ZERO, 0, &memo(&frames)),
         };
         let (stmt, _) = witness.build_statement_and_trace()?;

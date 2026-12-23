@@ -38,7 +38,6 @@ pub(super) fn prove(dir: &Path) -> Result<()> {
         ],
         outputs: [zero()?, zero()?, zero()?],
         pub_out: amount,
-        reveal_pub_asset_when_zero: false,
         binding: destination(),
     };
     let start = Instant::now();

@@ -528,7 +528,6 @@ impl FaceIdPrfShieldedIdentity {
             ],
             out_notes: [user_change_note, relayer_fee_note, zero_out_note],
             pub_out: recipient_payout,
-            reveal_pub_asset_when_zero: false,
             binding,
         };
         let (stmt, trace) = wit.build_statement_and_trace()?;
