@@ -1500,6 +1500,29 @@ where
     | refund d => obtain ⟨_, _, rfl⟩ := refund_some h; exact no w gw
     | tick => obtain rfl := (Option.some.inj h).symm; exact no w gw
 
+/-- A state none of whose accounts names a floor, an empty ledger say. -/
+theorem floored_of_unfloored {be : Backend P} {allows : Floors} {s : L2State}
+    (none_ : ∀ k v, get k s.accounts = some (.vk v) → v.floor = none) : Floored be allows s := fun k v f g e => by
+  rw [none_ k v g] at e; cases e
+
+/-- **Every state reached from one without floors is floored**, so `Floored` is no assumption about a ledger that began
+empty: an account gets its floor and its keys only by proofs the floor's verifier accepted. -/
+theorem applyAll_floored {cfg : Config} {be : Backend P} {allows : Floors} (sound : FloorSound be allows) :
+    ∀ (acts : List (Action P)) {s s' : L2State}, applyAll cfg be s acts = some s' →
+      (∀ k v, get k s.accounts = some (.vk v) → v.floor = none) → Floored be allows s' := by
+  have go : ∀ (acts : List (Action P)) {s s' : L2State}, applyAll cfg be s acts = some s' →
+      Floored be allows s → Floored be allows s' := by
+    intro acts
+    induction acts with
+    | nil => intro s s' h fl; obtain rfl := (Option.some.inj h).symm; exact fl
+    | cons a acts ih =>
+      intro s s' h fl
+      simp only [applyAll] at h
+      split at h
+      · cases h
+      · rename_i s₁ e; exact ih h (apply_floored sound e fl)
+  exact fun acts s s' h none_ => go acts h (floored_of_unfloored none_)
+
 /-- The updates that legs of an accepted action made to an account are ones its floor allows. -/
 inductive AllAllowed (allows : Floors) (f : Digest) (tx : Digest) (slot : Nat) : VkAccount → VkAccount → Prop where
   | same (v : VkAccount) : AllAllowed allows f tx slot v v
@@ -2079,7 +2102,7 @@ with a state that has another key registered they have one, and its header is th
 
 end Example
 
-#assert_std_axioms solanaSquared_zero_inflation solanaSquared_bridged vkAccount_needs_its_key no_replay no_foreign_tx_squatting
+#assert_std_axioms applyAll_floored solanaSquared_zero_inflation solanaSquared_bridged vkAccount_needs_its_key no_replay no_foreign_tx_squatting
   exec_accepts legAll_port apply_floored
   solanaSquared_upgrade_preserves_floor floorHolds_of_admits solanaSquared_court_never_slashes_honest court_refutes_false
   proven_claim_unrefuted honest_bond_never_falls settle_conserves Example.floorSound Example.batch_runs Example.batch_backed
