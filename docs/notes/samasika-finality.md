@@ -53,6 +53,8 @@ adds 120 and the list of signers a bit each.
 | ML-DSA-44 signatures | A key a staker | 162 KB | 3.2 MB | 161 MB | nothing | by name | Module-LWE, Module-SIS |
 | ML-DSA-65, as the committee votes today | the same | 222 KB | 4.4 MB | 221 MB | nothing | by name | the same |
 | QUASI shares of one-time keys | A one-time key a statement | 31 KB (85 of 127, `d = 5`) | 244 KB (2,545 of 3,817, `d = 1`, semi-adaptive) | not in the paper's table | nothing | only those whose symbols differ | Keccak-256; equal seats; the assignment covers |
+| A seal of each signer's forward-secure key, as a block has one now | The key a staker has | 388 KB | 7.7 MB | 386 MB | nothing | by name | the ledger's hash |
+| Those seals in one proof, as a span of blocks is proved | the same | 535 kB for 16 signers, more for 67 | not measured | not measured | 1.2 s for 16 | by name, with the list | the same, the proof's random oracle |
 | leanXMSS signatures in one proof | A key a staker | under 706 KB | about 0.75 MB (estimate) | about 1 MB (estimate) | 3.0 s for 700 on 8 threads, 17 s on one | by name, with the list | Keccak, the proof's random oracle |
 | ML-DSA signatures in one proof (Dovetail) | A key a staker | not measured here | not measured | the paper: 114 KB for 32,768 of ML-DSA-44 | not measured | by name, with 48 bytes a signer | the lattice opening's |
 
@@ -66,6 +68,9 @@ Where the numbers are from:
   not found. The commitment's binding is 116 bits at 100 seats and 91 at 2,000 by today's estimate (`docs/threshold-signing-checks` in pqtr).
 * The 100,000 column for signatures is the 2,000 column times fifty.
 * QUASI: `dsig-agg::quasi`, the chains of a share at 16 bytes each, for the rows of the paper's table nearest each size. Its key is used once.
+* Forward-secure seals: the span lane's first timings on a loaded Mac, test profile, 2026-12-23. A block's seal is 5,784 bytes and checks in
+  0.19 ms; one proof of a span is 219 kB and 0.26 s for one block, 314 kB and 0.8 s for four, 535 kB and 1.2 s for sixteen, at about 400 hashes a
+  block. A signer's seal in a certificate is the same work as a block's in a span.
 * leanXMSS: `dsig-v2/notes/keccak-gkr.md`, 700 signatures, 130,200 permutations: 705,680 bytes at `Classical128`, 912,740 at `Qrom128`. A signature is
   2,404 bytes, so the proof is shorter than the signatures from about 300 signers on. The two larger sizes are that row grown by its 36 KiB a
   doubling, and the lattice wrap (`dsig-v2/notes/compress.md`) is measured only up to `2^10` permutations.
@@ -95,19 +100,22 @@ finality rests on.
 
 **Short by few signers.** With stake behind seat holders the signers are as few as the table is short. At 16 holders a quorum of WOTS+C
 signatures is 9,478 bytes, where it crosses the threshold signature's 9,256; at 32 it is 19 kB, at 100 it is 58 kB. Who holds a seat is decided by
-the stake behind it each epoch, with no ceremony and one 56-byte root a holder.
+the stake behind it each epoch, with no ceremony and one 56-byte root a holder. Signed with the seals that blocks have, which are made to be cheap
+inside a proof and not to be short, the same quorums are 64 kB, 127 kB and 388 kB: a key for statements alone is worth its 56 bytes.
 
-**A proof of signatures pays from about a thousand signers.** Below that the signatures themselves are shorter than any proof here. With
-100,000 stakers signing for themselves the proof would be about a megabyte and minutes to make: seats are the better answer to that size too.
+**A proof of signatures pays from hundreds of signers.** Below that the signatures themselves are shorter than any proof here: sixteen seals are
+93 kB and their proof 535 kB; 700 leanXMSS signatures are 1.7 MB and their proof 0.7 MB. With 100,000 stakers signing for themselves the proof
+would be about a megabyte and minutes to make: seats are the better answer to that size too.
 
 **On Solana**, a vault that settles by a proof has the certificate checked in that proof and pays nothing more. A vault that settles on a quorum
 takes the stakers' signatures in place of the committee's: one transaction for about 30 signers of the staker keys of today. The threshold
 signature would be the cheapest check there for a table of hundreds, at about 2M units as it stands. It can be added beside the certificate once a
 ceremony exists, for a vault that accepts that it convicts nobody.
 
-Which signature the stakers use follows their key. Today a staker signs its blocks with an Ed25519 key, and the statement is signed with the same
-key. When that key becomes the one-time key tree of the forward-secure schedule, a statement needs a leaf of its own, by its number: a slot's leaf
-signs the slot's block and may sign nothing else.
+Which signature the stakers use follows their key. Today L1 knows a staker by an Ed25519 key, which signs its promises and convicts it of two
+blocks in a slot, and the statement is signed with the same key. The key that wins slots is becoming a tree of one-time keys with a leaf a slot.
+A statement cannot use a slot's leaf, which signs the slot's block and nothing else: it needs a leaf of its own by its number, or the
+statements' own key of the paragraph above.
 
 ## Orders that a batch leaves out
 
