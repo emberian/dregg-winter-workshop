@@ -182,7 +182,7 @@ void main() {
                 if (live) {
                     uint c1 = block_of(pos + (len - 1u));
                     for (uint c = block_of(pos); c <= c1; ++c) {
-                        if (keys[c] == 0u) atomicOr(keys[c], 1u);
+                        atomicOr(keys[c], 1u);
                     }
                 }
                 continue;

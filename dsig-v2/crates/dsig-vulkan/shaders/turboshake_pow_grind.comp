@@ -54,7 +54,7 @@ void main() {
 
     for (uint chunk_base = 0u; chunk_base < pc.batch_size; chunk_base += total_threads) {
         if (tid == 0u) {
-            uint cur = best_offset;
+            uint cur = atomicOr(best_offset, 0u);
             sh_stop = (cur <= chunk_base + wg_base_gid) ? 1u : 0u;
         }
         barrier();
