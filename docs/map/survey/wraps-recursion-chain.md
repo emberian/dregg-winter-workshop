@@ -737,6 +737,10 @@ Constants that two places must agree on, with or without a check:
    Classical128 binary front. The OuterLab fold is also `2^-123` under 64-trial grinding, not the
    `2^-129.33` the module header states (`LaBinius71Reduction.outerLab_grind64_not_below_2_124`)
    [R].
+   *Since 2026-12-23:* no constructor picks a tier. `SlabOuterLabParams`, `WrapParams` and the
+   `sem_vm` backend take one, or take the proof's `BinTarget` (`dsig_compress::tier_for_target`:
+   `Standard128` for every 128-bit target), and the headers named here give both tiers' figures
+   with the fold's error after its nonces; `dsig-v2/notes/compress.md` has the table and sizes.
 5. **Lean pins sheetpan parameters that the working tree is changing.** `SheetpanIvcBridge` and
    `SheetpanStepSound` proved `Q = 208` is minimal and `Q = 207` fails `2^-128` under the unique
    decoding accounting (since restated at `Q = 116` with the affine fold:
