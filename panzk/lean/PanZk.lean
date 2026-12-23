@@ -164,10 +164,10 @@ import PanZk.Zkvm.SemVmHiddenTiled
 import PanZk.Zkvm.SemVmHiddenSponge
 import PanZk.Zkvm.SemVmHiddenRows
 import PanZk.Zkvm.SemVmHiddenSolanaSquared
-import PanZk.Zkvm.SolanaSquaredVault
 import PanZk.Zkvm.ProofFission.Sound
 import PanZk.Zkvm.ProofFission.ClmmSound
 import PanZk.Zkvm.ProofFission.OrderbookSound
+import PanZk.Zkvm.SolanaSquaredVault
 import PanZk.Zkvm.SemVmHiddenSettlement
 import PanZk.Zkvm.TransparentRuns
 import PanZk.Zkvm.SemVmHiddenTwist
@@ -176,6 +176,7 @@ import PanZk.Zkvm.HiddenWiring
 import PanZk.Zkvm.HiddenWordBits
 import PanZk.Zkvm.HiddenRowAlgebra
 import PanZk.Zkvm.HiddenRagged
+import PanZk.Zkvm.RaggedInner
 import PanZk.Zkvm.HiddenFinals
 import PanZk.Zkvm.HiddenWordRows
 import PanZk.Zkvm.HiddenSpongeProg
@@ -385,5 +386,9 @@ import PanZk.ZkLean.ReflectiveTacticReceiptExamples
 import PanZk.ZkLean.SpineCert
 import PanZk.Zkvm.GuestRefinement
 import PanZk.Zkvm.KeyWeightCFits
+import PanZk.Zkvm.Samasika.Types
+import PanZk.Zkvm.Samasika.VrfThreshold
+import PanZk.Zkvm.Samasika.WindowDensity
+import PanZk.Zkvm.Samasika.ForkChoice
 import PanZk.Zkvm.SolanaSquaredPayWord
 import PanZk.Zkvm.UpgradeBridge
