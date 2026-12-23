@@ -823,6 +823,7 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/gate_settle.slbc
 /panzk/crates/panzk-zkvm/artifacts/gate_settle.wprg
 /panzk/crates/panzk-zkvm/artifacts/private_defi/private_run_link.slbc
+/panzk/crates/panzk-zkvm/artifacts/private_defi/swap_clear_8.kept
 /panzk/crates/panzk-zkvm/artifacts/private_defi/swap_clear_8.slbc
 /panzk/crates/panzk-zkvm/artifacts/escrow_step.ports
 /panzk/crates/panzk-zkvm/artifacts/escrow_step.wprog

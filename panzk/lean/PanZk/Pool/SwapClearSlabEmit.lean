@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Pool.CoReceiptFillSlabEmit
+import Dsig.Compiler.SlabLinElim
 import Dsig.Tooth
 
 /-!
@@ -18,6 +19,7 @@ gave and what came in is what they were paid, what went out, and a rest below a 
 commitments, the rate, and the four sums that crossed the pool's border. Amounts, directions, owners and limits are not.
 
 * `clearCircuit_sound`: a satisfying trace has intents with `ClearOk`.
+* `clearKey`: the circuit that is proved, without the words that are linear in others; `clearKey_clears` is the same for it.
 * `tooth_underpaid_note`, `tooth_limit_violated`, `tooth_unbacked_payout`: no trace pays less than the rate, less than the limit, or
   more than came in.
 -/
@@ -690,13 +692,55 @@ theorem gave_none {p : Pair} {r : Rate} (b : Bool) : ∀ {slots : List Slot} {fs
   · have := ok.backed.2; omega
   · exact h
 
-/-! ## Emission -/
+/-! ## The key
 
-/-- The circuit's bytes. -/
-def clearSlbc (n : Nat) : ByteArray := encodeSlabCircuitSlbc (clearCircuit n)
+`clearCircuit 8` has 8,231 words and 8,225 rows, a little over `2 ^ 13` of each, and a prover pays for the next power of two.
+Over 250 of its words are linear in others: constants of the sponge's blocks, digests that are copies, ends of the sums.
+`clearKey` is the circuit without them (7,962 words, 7,956 rows). -/
+
+/-- The circuit that is proved, and for each of its words the word of `clearCircuit n` it is. -/
+def clearKey (n : Nat) : Option (SlabCircuit × Array Nat) :=
+  match Dsig.Compiler.SlabLinElim.elimCompact [] ⟨clearCircuit n, []⟩ with
+  | some (c, kept) => if c.calls.isEmpty then some (c.base, kept) else none
+  | none => none
+
+theorem clearKey_spec {n : Nat} {key : SlabCircuit} {kept : Array Nat} (h : clearKey n = some (key, kept)) :
+    Dsig.Compiler.SlabLinElim.elimCompact [] ⟨clearCircuit n, []⟩ = some (⟨key, []⟩, kept) := by
+  unfold clearKey at h
+  split at h
+  · next c k e =>
+    split at h
+    · next hc =>
+      simp only [Option.some.injEq, Prod.mk.injEq] at h
+      obtain ⟨rfl, rfl⟩ := h
+      obtain ⟨base, calls⟩ := c
+      obtain rfl : calls = [] := by simpa using hc
+      exact e
+    · exact absurd h (by simp)
+  · exact absurd h (by simp)
+
+/-- **What satisfies the key gives a trace of `clearCircuit`** for the same public words, so every theorem about `clearCircuit`
+is one about the key. The emitter discharges `h`: it writes what `clearKey` returns. -/
+theorem clearKey_sound {n : Nat} {key : SlabCircuit} {kept : Array Nat} (h : clearKey n = some (key, kept))
+    {pubIo : List Word} {w : Nat → Word} (sat : key.Sat pubIo w) : ∃ v, (clearCircuit n).Sat pubIo v :=
+  ⟨_, (Dsig.Compiler.SlabLinElim.elimCompact_sound (clearKey_spec h) pubIo w ⟨sat, by simp⟩).1⟩
+
+/-- A trace of `clearCircuit`, read at the kept words, satisfies the key: what the prover does. -/
+theorem clearKey_complete {n : Nat} {key : SlabCircuit} {kept : Array Nat} (h : clearKey n = some (key, kept))
+    {pubIo : List Word} {w : Nat → Word} (sat : (clearCircuit n).Sat pubIo w) : key.Sat pubIo fun k => w (kept.getD k 0) :=
+  (Dsig.Compiler.SlabLinElim.elimCompact_complete (clearKey_spec h) pubIo w ⟨sat, by simp⟩).1
+
+/-- **An accepted key's trace is a clearing**: `clearCircuit_sound` for the circuit that is proved. -/
+theorem clearKey_clears {n : Nat} {key : SlabCircuit} {kept : Array Nat} (h : clearKey n = some (key, kept)) {p : Pair} {r : Rate}
+    {da db : Border} {slots : List Slot} (ha : p.a.length = 4) (hb : p.b.length = 4) (hn : slots.length = n)
+    (hs : ∀ s ∈ slots, s.1.length = 4 ∧ s.2.length = 4) {w : Nat → Word} (sat : key.Sat (publics p r da db slots) w) :
+    ∃ fs, ClearOk p r da db slots fs :=
+  let ⟨_, v⟩ := clearKey_sound h sat
+  clearCircuit_sound ha hb hn hs v
 
 end PanZk.Pool.SwapClear
 
 #assert_std_axioms PanZk.Pool.SwapClear.divideW_sound PanZk.Pool.SwapClear.clearCircuit_sound PanZk.Pool.SwapClear.note_inj
+  PanZk.Pool.SwapClear.clearKey_clears PanZk.Pool.SwapClear.clearKey_complete
   PanZk.Pool.SwapClear.limit_satisfied_for_every_intent PanZk.Pool.SwapClear.ClearOk.backed PanZk.Pool.SwapClear.tooth_limit_violated
   PanZk.Pool.SwapClear.tooth_underpaid_note PanZk.Pool.SwapClear.tooth_unbacked_payout

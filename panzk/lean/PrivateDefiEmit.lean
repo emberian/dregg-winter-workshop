@@ -3,7 +3,8 @@ import PanZk.Pool.SwapClearSlabEmit
 import PanZk.Zkvm.PrivateRunCircuit
 import Dsig.Emit.TurboShake
 
-/-! `private-defi-emit clear N OUT.slbc`: `PanZk.Pool.SwapClear.clearCircuit N`.
+/-! `private-defi-emit clear N OUT.slbc OUT.kept`: `PanZk.Pool.SwapClear.clearKey N`, and for each of its words the word of
+`clearCircuit N` it is (`u32`, little-endian).
 `private-defi-emit link ARGS MORE OUT.slbc`: `PanZk.Zkvm.PrivateRun.linkCircuit` of `layout ARGS MORE`. -/
 
 /-- `PrivateRun.H`, compiled. -/
@@ -20,11 +21,13 @@ def emit (name out : String) (c : Dsig.Compiler.SlabCircuit.SlabCircuit) : IO UI
 
 def main (args : List String) : IO UInt32 := do
   match args with
-  | ["clear", n, out] =>
+  | ["clear", n, out, words] =>
     let some n := n.toNat? | throw (IO.userError "expected a number of intents")
-    emit s!"swap-clear {n}" out (PanZk.Pool.SwapClear.clearCircuit n)
+    let some (key, kept) := PanZk.Pool.SwapClear.clearKey n | throw (IO.userError "the clearing's linear words do not eliminate")
+    IO.FS.writeBinFile words (kept.foldl Dsig.Compiler.SlabCircuit.pushU32LE ByteArray.empty)
+    emit s!"swap-clear {n}" out key
   | ["link", a, m, out] =>
     let some a := a.toNat? | throw (IO.userError "expected a number of arguments")
     let some m := m.toNat? | throw (IO.userError "expected a number of blocks")
     emit s!"private-run-link {a} {m}" out (PanZk.Zkvm.PrivateRun.linkCircuit (PanZk.Zkvm.PrivateRun.layoutWith hash a m))
-  | _ => throw (IO.userError "usage: private-defi-emit clear N OUT | link ARGS MORE OUT")
+  | _ => throw (IO.userError "usage: private-defi-emit clear N OUT KEPT | link ARGS MORE OUT")

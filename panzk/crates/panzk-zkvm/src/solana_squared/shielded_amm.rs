@@ -70,12 +70,18 @@ fn salt_words(s: &[u8; 24]) -> [u64; 3] {
 
 // --- Circuits ---
 
-/// Lean `SwapClear.clearCircuit 8`.
+/// Lean `SwapClear.clearKey 8`: `clearCircuit 8` without the words that are linear in others.
 fn clear_circuit() -> &'static LoadedSlabCircuit {
     static C: OnceLock<LoadedSlabCircuit> = OnceLock::new();
     C.get_or_init(|| {
         LoadedSlabCircuit::from_slbc_bytes(include_bytes!("../../artifacts/private_defi/swap_clear_8.slbc")).expect("the clearing circuit loads")
     })
+}
+
+/// The trace of [`clear_circuit`] that a trace of Lean `clearCircuit 8` gives (`clearKey_complete`): its words, read at the kept ones.
+fn kept_words(flat: &[u64]) -> Vec<u64> {
+    let kept = include_bytes!("../../artifacts/private_defi/swap_clear_8.kept").as_chunks::<4>().0;
+    kept.iter().map(|k| flat[u32::from_le_bytes(*k) as usize]).collect()
 }
 
 // --- The key and the commitment ---
@@ -344,7 +350,7 @@ fn clear_words(key: &ShieldedKey, m: [i64; 2], slots: &[(Hash, Hash)]) -> Vec<u6
     p
 }
 
-/// The witness of a clearing, as Lean `clearM` allocates it.
+/// The witness of a clearing: the words Lean `clearM` allocates, but for those [`kept_words`] leaves out.
 fn clear_witness(key: &ShieldedKey, m: [i64; 2], offers: &[Offer], public: &[u64]) -> Option<Vec<u64>> {
     let mut t = Tape(public.to_vec());
     let (a, b) = (words(&note_asset(NATIVE)), words(&note_asset(key.asset)));
@@ -381,7 +387,7 @@ fn clear_witness(key: &ShieldedKey, m: [i64; 2], offers: &[Offer], public: &[u64
         let rest = t.word(have.checked_sub(gone)?);
         t.at_most(rest, slack);
     }
-    Some(t.0)
+    Some(kept_words(&t.0))
 }
 
 // --- Legs ---
