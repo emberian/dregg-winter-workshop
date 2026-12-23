@@ -7,7 +7,8 @@ import PanZk.ZkLean.AgileVerifierChain
 `PanZk.ZkLean.AgileVerifier` says what a verifier's program means by recursors, for the kernel. Here the
 same meaning is a function that computes (`Tm.eval`, `Fm.check`, `Code.go`), proved to be that meaning
 (`go_run`), and the chain's acceptance of a proof that is not interactive (`accepts`): the prover's messages
-in order, each challenge the hash of everything said before it (`fsChal`), then the program on the tapes.
+in order, each challenge the low 128 bits of the hash of everything said before it (`fsChal`), then the
+program on the tapes.
 `accepts_took` says that this is `Took` at those messages and challenges, so `genealogy_chain_sound` is about
 what `accepts` takes, and a bad challenge it names is a value of the hash on a transcript.
 
@@ -199,10 +200,17 @@ def tapeOf (l : List Nat) : Nat → Nat := fun i => l.getD i 0
 /-- The transcript after a message: its length, then its words. -/
 def absorb (I : Interp) (t : Nat) (m : List Nat) : Nat := m.foldl I.H (I.H t m.length)
 
-/-- Challenge `k` is the hash of the seed and of the messages up to the `k`th. -/
-def fsChal (I : Interp) (seed : Nat) (proof : List (List Nat)) : Nat → Nat
+/-- The transcript after message `k`: the seed and the messages up to the `k`th, hashed. -/
+def fsState (I : Interp) (seed : Nat) (proof : List (List Nat)) : Nat → Nat
   | 0 => absorb I seed (proof.getD 0 [])
-  | k + 1 => absorb I (fsChal I seed proof k) (proof.getD (k + 1) [])
+  | k + 1 => absorb I (fsState I seed proof k) (proof.getD (k + 1) [])
+
+/-- Challenge `k` is the low 128 bits of the transcript after message `k`. The transcript goes on whole. A
+program may multiply a word of 64 bits by a challenge twice over and stay within a cell of 256 bits. -/
+def fsChal (I : Interp) (seed : Nat) (proof : List (List Nat)) (k : Nat) : Nat := fsState I seed proof k % 2 ^ 128
+
+theorem fsChal_lt (I : Interp) (seed : Nat) (proof : List (List Nat)) (k : Nat) : fsChal I seed proof k < 2 ^ 128 :=
+  Nat.mod_lt _ (Nat.two_pow_pos 128)
 
 def playedC : Nat → (Nat → Nat → Nat) → (Nat → Nat) → (Nat → Nat → Nat) → (Nat → Nat) → (Nat → Nat → Nat) × (Nat → Nat)
   | 0, ms, cs, _, _ => (ms, cs)
@@ -234,6 +242,6 @@ theorem accepts_took (I : Interp) (code : Code) (vk : Tms) (rounds : Nat) (hd in
   rw [(go_run I _ code _).1, tapesC_eq, pushTC_eq, playedC_eq]
   exact Iff.rfl
 
-#assert_std_axioms bitsVal_num eval_val check_sat go_run accepts_took
+#assert_std_axioms bitsVal_num eval_val check_sat go_run fsChal_lt accepts_took
 
 end PanZk.ZkLean.AgileVerifier
