@@ -3,7 +3,9 @@
 use super::*;
 use std::time::Instant;
 
-const SMALL: Params = Params { sub_window_slots: 4, slots_per_epoch: 48, seed_cutoff: 32, grace_sub_windows: 3 };
+const SMALL: Params = Params { sub_window_slots: 4, slots_per_epoch: 48, seed_cutoff: 32, grace_sub_windows: 3, settle_sub_windows: 1, fork_sub_windows: 10 };
+/// Lean `toyParams`.
+const TOY: Params = Params { sub_window_slots: 2, slots_per_epoch: 60, seed_cutoff: 40, grace_sub_windows: 0, settle_sub_windows: 1, fork_sub_windows: 10 };
 
 fn sk(i: u8) -> VrfSecretKey {
     VrfSecretKey::new([i + 1; 32])
@@ -112,7 +114,7 @@ fn the_book_refuses_what_the_rules_do() {
     let takes = |a: Vec<u64>| execute(&parent.root(), a).unwrap().statement.outcome == SemOutcome::Ok;
     assert!(takes(good.clone()));
     // The parent's header, the key, the stake, the total, the parts, the place, the table; the slot, its epoch and place; the siblings.
-    let checked = (0..48).chain([60, 61, 62, 64, 100, 143]);
+    let checked = (0..52).chain([64, 65, 66, 68, 104, 147]);
     for i in checked {
         for d in [1, u64::MAX, 1 << 40] {
             let mut a = good.clone();
@@ -123,7 +125,7 @@ fn the_book_refuses_what_the_rules_do() {
     // A slot nobody at this place won, and one that is not later.
     let lost = |slot: u64| {
         let mut a = good.clone();
-        a[60..63].copy_from_slice(&[slot, SSQ.epoch_of(slot), slot % SSQ.slots_per_epoch]);
+        a[64..67].copy_from_slice(&[slot, SSQ.epoch_of(slot), slot % SSQ.slots_per_epoch]);
         a
     };
     let again = (win.slot + 1..).find(|s| (0..5).any(|i| win.sk.0 == sk(i).0 && draw(&SSQ, &sk(i), &t, PLACES[i as usize], &parent.summary, *s).is_some())).unwrap();
@@ -209,6 +211,64 @@ fn forks_go_to_the_longer_late_and_the_denser_early() {
     seen.reverse();
     assert_eq!(canonical_tip(p, 400, &seen), one);
     assert_eq!(canonical_tip(p, 0, &seen), None);
+}
+
+/// The chain `at` with a block more in each of `slots`, and the records its blocks add to `records`.
+fn grow(p: &Params, tag: u64, mut at: Header, records: &mut Vec<Record>, slots: impl Iterator<Item = u64>) -> Header {
+    for slot in slots {
+        if at.summary.passes(p, slot) {
+            records.push(at.summary.record(at.root()));
+        }
+        let b = Block { slot, vrf_out: h([tag, slot, 0, 0], ZERO), parent_hash: at.root(), parent_stakes: ZERO };
+        at = Header { summary: at.summary.step(p, &b).unwrap(), ledger: [tag, slot, 0, 0] };
+    }
+    assert_eq!(at.summary.boundaries, chain_records(ZERO, records));
+    at
+}
+
+/// The chains of Lean's `tooth_a_weak_window_before_the_fork_is_passed`, and its numbers: a chain with an old outage beats a long fork made
+/// later, which the summaries alone give to the fork. Then `tooth_an_outage_after_the_fork`: the case counting does not decide.
+#[test]
+fn an_old_outage_does_not_cost_the_chain_a_later_fork() {
+    let p = &TOY;
+    let genesis = Header { summary: Summary::genesis(p, ZERO, ZERO, ZERO), ledger: ZERO };
+    // Nothing for twelve sub-windows, then a block at slot 25: both chains have it.
+    let mut shared = vec![];
+    let common = grow(p, 0, genesis, &mut shared, [25].into_iter());
+    let (mut ours, mut theirs) = (shared.clone(), shared.clone());
+    let honest = Tip::from(&grow(p, 1, common, &mut ours, (0..38).map(|i| 2 * i + 26)));
+    let fork = Tip::from(&grow(p, 2, common, &mut theirs, [27, 31, 35].into_iter().chain(46..101)));
+    assert_eq!((honest.summary.density_at(p, 100), fork.summary.density_at(p, 100)), (0, 0));
+    assert!(!short_range(p, 100, &honest, &fork));
+    assert!(better_chain(p, 100, &fork, &honest), "from the summaries alone the longer fork wins");
+    for c in [ForkCert::between(&ours, &theirs), ForkCert::between(&ours, &theirs).short()] {
+        assert!(c.check(&honest, &fork));
+        assert_eq!((c.fork_at(p, &honest, &fork), c.window(p, &honest, &fork), c.counts(p, &honest, &fork)), (13, (30, 50), (10, 6)));
+        assert!(better_with(p, 100, &honest, &fork, &c) && !better_with(p, 100, &fork, &honest, &c.swap()));
+        assert_eq!(select_with(p, 100, &honest, &fork, &c), honest);
+        assert_eq!(select_with(p, 100, &fork, &honest, &c.swap()), honest);
+        // The same records under the tips the wrong way round, a record left out, a length raised: none checks, and none moves a reader.
+        assert!(!c.check(&fork, &honest));
+        let mut bad = vec![c.clone(), c.clone(), c.clone()];
+        bad[0].shared.clear();
+        bad[1].right[0].length += 1;
+        bad[2].left.pop();
+        for b in &bad {
+            assert!(!b.check(&honest, &fork) || *b == c, "{b:?}");
+            assert_eq!(select_with(p, 100, &fork, &honest, &b.swap()), if *b == c { honest } else { fork });
+        }
+    }
+    let sent = ForkCert::between(&ours, &theirs).short();
+    assert_eq!(sent.shared.len(), 1);
+    assert_ne!(sent.before, ZERO);
+    assert_eq!(Record::from_bytes(&sent.shared[0].to_bytes()), sent.shared[0]);
+    // An outage after the fork: the honest chain has nothing from slot 27 to 59, and its own window is the weak one.
+    let mut weak = shared.clone();
+    let late = Tip::from(&grow(p, 1, common, &mut weak, [26].into_iter().chain((0..21).map(|i| 2 * i + 60))));
+    let c = ForkCert::between(&weak, &theirs);
+    assert!(c.check(&late, &fork));
+    assert_eq!((c.fork_at(p, &late, &fork), c.counts(p, &late, &fork)), (13, (0, 6)));
+    assert!(better_with(p, 100, &fork, &late, &c.swap()));
 }
 
 /// One proof: of its two headers and no others, and its size and times.

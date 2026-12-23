@@ -2,7 +2,7 @@
 //! Ouroboros Samasika: who may make the block of a slot, what a header says of its chain, and which of two chains to take.
 //!
 //! The rules are Lean's `PanZk.Zkvm.Samasika` in Rust, function by function: [`Params`], [`Summary`] with [`Summary::step`],
-//! [`threshold_value`], [`better_chain`] and [`canonical_tip`]. A block's header ([`Header`]) is a chain's summary and the root of the
+//! [`threshold_value`], [`better_chain`], [`canonical_tip`], and [`ForkCert`] with [`better_with`]. A block's header ([`Header`]) is a chain's summary and the root of the
 //! ledger it leaves, or of what determines that ledger, as a batch whose orders are still sealed does; its root is the block's hash.
 //!
 //! **A win** is private until its block is out. A producer's key is a hash of a secret ([`VrfSecretKey`]), committed beside their stake
@@ -10,6 +10,11 @@
 //! wins when its first word is below [`threshold_value`]. [`SlotProof`] is a proof of Lean's `samasikaBook` that the header under one
 //! root is one block after the header under another, by a producer in the table who won. It hides the key, the stake and the place. So a
 //! node holds the last header and one proof a block, and no history (Lean `samasikaRegion_sound`, `samasikaSpan_fold_sound`).
+//!
+//! **Where two chains parted.** A header holds [`Summary::boundaries`], a hash chain of one [`Record`] for every sub-window boundary a
+//! later block has passed. Whoever kept a chain's records (48 bytes each) shows another reader the ones since a shared one
+//! ([`ForkCert`]); the reader hashes them up to the two headers and compares the chains in one window after the fork ([`better_with`],
+//! Lean `better_long_iff`). A weak stretch before the fork is in both chains and does not enter.
 //!
 //! **One output a win.** A place in the table has one output for a seed and a slot (Lean `one_output`), so two blocks of one win show the
 //! same [`Summary::last_vrf_out`].
@@ -45,10 +50,14 @@ pub struct Params {
     pub seed_cutoff: u64,
     /// Windows that start before this sub-window are not measured.
     pub grace_sub_windows: u64,
+    /// Sub-windows passed over after the one two chains fork in, before the window they are compared on.
+    pub settle_sub_windows: u64,
+    /// Sub-windows of that window.
+    pub fork_sub_windows: u64,
 }
 
 /// Lean `ssqParams`: the ones [`SlotProof`] is about. `Samasika/Parameters.lean` says why these.
-pub const SSQ: Params = Params { sub_window_slots: 1 << 14, slots_per_epoch: 63 << 14, seed_cutoff: 42 << 14, grace_sub_windows: 21 };
+pub const SSQ: Params = Params { sub_window_slots: 1 << 14, slots_per_epoch: 63 << 14, seed_cutoff: 42 << 14, grace_sub_windows: 21, settle_sub_windows: 5, fork_sub_windows: 15 };
 
 impl Params {
     pub fn sub_window(&self, slot: u64) -> u64 {
@@ -83,6 +92,8 @@ pub struct Summary {
     pub sub_windows: [u16; REGISTER],
     pub min_window_density: u64,
     pub last_vrf_out: Root,
+    /// The hash chain of the boundary records ([`Record`]): one for every sub-window boundary a later block has passed.
+    pub boundaries: Root,
 }
 
 /// What a block adds to its parent's summary (Lean `Block`).
@@ -120,6 +131,7 @@ impl Summary {
             sub_windows,
             min_window_density: WINDOW * p.sub_window_slots,
             last_vrf_out: ZERO,
+            boundaries: ZERO,
         }
     }
 
@@ -171,8 +183,19 @@ impl Summary {
             staking_lock: if crossing { self.next_lock } else { self.staking_lock },
             next_lock: if early { b.parent_hash } else { self.next_lock },
             last_vrf_out: b.vrf_out,
+            boundaries: if self.passes(p, b.slot) { h(self.boundaries, self.record(b.parent_hash).leaf()) } else { self.boundaries },
             ..next
         })
+    }
+
+    /// Whether a block at `slot` is in a later sub-window than this one (Lean `Params.passes`): it then adds this block's record.
+    pub fn passes(&self, p: &Params, slot: u64) -> bool {
+        p.sub_window(self.global_slot) < p.sub_window(slot)
+    }
+
+    /// This block's record, `name` being its header's root.
+    pub fn record(&self, name: Root) -> Record {
+        Record { name, length: self.chain_length, slot: self.global_slot }
     }
 }
 
@@ -186,7 +209,7 @@ pub struct Header {
 
 impl Header {
     /// Lean `Head.blocks`.
-    pub fn blocks(&self) -> [Root; 10] {
+    pub fn blocks(&self) -> [Root; 11] {
         let s = &self.summary;
         let w = |i: usize| (0..4).map(|j| (s.sub_windows.get(4 * i + j).copied().unwrap_or(0) as u64) << (16 * j)).sum::<u64>();
         [
@@ -200,11 +223,12 @@ impl Header {
             s.next_lock,
             s.last_vrf_out,
             self.ledger,
+            s.boundaries,
         ]
     }
 
     /// The header that [`Self::blocks`] are of. The five unused lanes of the count words must be zero, so a header has one form.
-    pub fn from_blocks(b: &[Root; 10]) -> Option<Self> {
+    pub fn from_blocks(b: &[Root; 11]) -> Option<Self> {
         let lane = |i: usize| (b[1][i / 4] >> (16 * (i % 4))) as u16;
         let summary = Summary {
             chain_length: b[0][0],
@@ -220,17 +244,18 @@ impl Header {
             sub_windows: std::array::from_fn(lane),
             min_window_density: b[1][3],
             last_vrf_out: b[8],
+            boundaries: b[10],
         };
         (lane(REGISTER) == 0).then_some(Header { summary, ledger: b[9] })
     }
 
-    pub fn to_bytes(&self) -> [u8; 320] {
-        let mut out = [0; 320];
+    pub fn to_bytes(&self) -> [u8; 352] {
+        let mut out = [0; 352];
         self.blocks().as_flattened().iter().zip(out.chunks_mut(8)).for_each(|(w, c)| c.copy_from_slice(&w.to_le_bytes()));
         out
     }
 
-    pub fn from_bytes(b: &[u8; 320]) -> Option<Self> {
+    pub fn from_bytes(b: &[u8; 352]) -> Option<Self> {
         let word = |i: usize| u64::from_le_bytes(b[8 * i..8 * i + 8].try_into().expect("8 bytes"));
         Self::from_blocks(&std::array::from_fn(|i| std::array::from_fn(|j| word(4 * i + j))))
     }
@@ -428,6 +453,144 @@ pub fn canonical_tip(p: &Params, now: u64, seen: &[Tip]) -> Option<Tip> {
     let best = |t: &&&Tip| known.iter().all(|u| !(short_range(p, now, t, u) && t.rank() < u.rank()));
     let champions: Vec<_> = known.iter().filter(best).copied().collect();
     champions.iter().find(|t| champions.iter().all(|u| u == *t || better_chain(p, now, t, u))).map(|t| **t)
+}
+
+// --- Where two chains parted ---
+
+/// What a chain records of a sub-window boundary (Lean `Record`): the root of its last block before it, with the chain's length and slot
+/// there. One record stands for every boundary up to the next block's sub-window, so an outage of any length is one record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Record {
+    pub name: Root,
+    pub length: u64,
+    pub slot: u64,
+}
+
+impl Record {
+    pub const BYTES: usize = 48;
+
+    /// Lean `Record.leaf`.
+    pub fn leaf(&self) -> Root {
+        h(self.name, [self.length, self.slot, 0, 0])
+    }
+
+    pub fn to_bytes(&self) -> [u8; Self::BYTES] {
+        let mut out = [0; Self::BYTES];
+        let words = self.name.iter().chain([&self.length, &self.slot]);
+        words.zip(out.chunks_mut(8)).for_each(|(w, c)| c.copy_from_slice(&w.to_le_bytes()));
+        out
+    }
+
+    pub fn from_bytes(b: &[u8; Self::BYTES]) -> Self {
+        let word = |i: usize| u64::from_le_bytes(b[8 * i..8 * i + 8].try_into().expect("8 bytes"));
+        Record { name: std::array::from_fn(word), length: word(4), slot: word(5) }
+    }
+}
+
+/// The digest of `records` chained onto `before` (Lean `chainFrom` of their leaves): [`Summary::boundaries`] for a chain's own, from zero.
+pub fn chain_records(before: Root, records: &[Record]) -> Root {
+    records.iter().fold(before, |x, r| h(x, r.leaf()))
+}
+
+/// The records two chains have from a record of both on (Lean `ForkCert`): the digest of the ones before, the shared ones, and each
+/// chain's own after them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ForkCert {
+    pub before: Root,
+    pub shared: Vec<Record>,
+    pub left: Vec<Record>,
+    pub right: Vec<Record>,
+}
+
+impl Tip {
+    /// The tip's own record: what a boundary after it would record (Lean `Tip.mark`).
+    pub fn mark(&self) -> Record {
+        self.summary.record(self.hash)
+    }
+}
+
+impl ForkCert {
+    /// From two chains' whole records (Lean `ForkCert.between`).
+    pub fn between(a: &[Record], b: &[Record]) -> Self {
+        let n = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+        ForkCert { before: ZERO, shared: a[..n].to_vec(), left: a[n..].to_vec(), right: b[n..].to_vec() }
+    }
+
+    /// The same from the last shared record on, the digest of the ones before it in their place (Lean `ForkCert.short`): what is sent.
+    pub fn short(mut self) -> Self {
+        if let Some((last, rest)) = self.shared.split_last() {
+            self.before = chain_records(self.before, rest);
+            self.shared = vec![*last];
+        }
+        self
+    }
+
+    /// The same records for the two tips the other way round (Lean `ForkCert.swap`).
+    pub fn swap(&self) -> Self {
+        ForkCert { before: self.before, shared: self.shared.clone(), left: self.right.clone(), right: self.left.clone() }
+    }
+
+    fn marks(&self, own: &[Record], tip: &Tip) -> Vec<Record> {
+        self.shared.iter().chain(own).copied().chain([tip.mark()]).collect()
+    }
+
+    fn first(own: &[Record], tip: &Tip) -> Record {
+        own.first().copied().unwrap_or(tip.mark())
+    }
+
+    /// Lean `ForkCert.check`: the records hash up to both headers' digests, something is shared unless the records are whole, and the
+    /// chains part.
+    pub fn check(&self, a: &Tip, b: &Tip) -> bool {
+        let digest = |own: &[Record]| chain_records(chain_records(self.before, &self.shared), own);
+        digest(&self.left) == a.summary.boundaries
+            && digest(&self.right) == b.summary.boundaries
+            && (!self.shared.is_empty() || self.before == ZERO)
+            && Self::first(&self.left, a) != Self::first(&self.right, b)
+    }
+
+    /// The first sub-window at whose end the two chains hold different blocks (Lean `forkAt`).
+    pub fn fork_at(&self, p: &Params, a: &Tip, b: &Tip) -> u64 {
+        p.sub_window(Self::first(&self.left, a).slot).min(p.sub_window(Self::first(&self.right, b).slot))
+    }
+
+    /// The boundary before the window compared, and the one that ends it (Lean `lo`, `hi`).
+    fn bounds(&self, p: &Params, a: &Tip, b: &Tip) -> (u128, u128) {
+        let lo = self.fork_at(p, a, b) as u128 + p.settle_sub_windows as u128;
+        (lo, lo + p.fork_sub_windows as u128)
+    }
+
+    /// The window compared, as slots from the first to before the second (Lean `windowStart`, `windowEnd`).
+    pub fn window(&self, p: &Params, a: &Tip, b: &Tip) -> (u128, u128) {
+        let (lo, hi) = self.bounds(p, a, b);
+        ((lo + 1) * p.sub_window_slots as u128, (hi + 1) * p.sub_window_slots as u128)
+    }
+
+    /// The blocks of each chain in the window (Lean `countLeft`, `countRight`; `ForkCert.counts` says they are those).
+    pub fn counts(&self, p: &Params, a: &Tip, b: &Tip) -> (u64, u64) {
+        let (lo, hi) = self.bounds(p, a, b);
+        // Lean `countAt`: the length the last record at or before boundary `j` holds.
+        let at = |marks: &[Record], j: u128| marks.iter().filter(|r| p.sub_window(r.slot) as u128 <= j).last().map_or(0, |r| r.length);
+        let of = |marks: Vec<Record>| at(&marks, hi).saturating_sub(at(&marks, lo));
+        (of(self.marks(&self.left, a)), of(self.marks(&self.right, b)))
+    }
+
+    /// Lean `ForkCert.prefers`: the left chain has more blocks in the window, or as many and the better rank.
+    pub fn prefers(&self, p: &Params, a: &Tip, b: &Tip) -> bool {
+        let (left, right) = self.counts(p, a, b);
+        (left, a.rank()) > (right, b.rank())
+    }
+}
+
+/// Whether `a` is strictly better than `b` (Lean `betterWith`): the longer of two that part late; of two that part early, the one with
+/// more blocks in the window after the fork that `c` shows. Without a certificate that checks, neither is better.
+pub fn better_with(p: &Params, now: u64, a: &Tip, b: &Tip, c: &ForkCert) -> bool {
+    if short_range(p, now, a, b) { a.rank() > b.rank() } else { c.check(a, b) && c.prefers(p, a, b) }
+}
+
+/// Lean `selectWith`: `current` unless `candidate` is better; `c` has the current tip's records on the left. A candidate later than `now`
+/// is none.
+pub fn select_with(p: &Params, now: u64, current: &Tip, candidate: &Tip, c: &ForkCert) -> Tip {
+    if candidate.summary.global_slot <= now && better_with(p, now, candidate, current, &c.swap()) { *candidate } else { *current }
 }
 
 // --- Proofs ---
