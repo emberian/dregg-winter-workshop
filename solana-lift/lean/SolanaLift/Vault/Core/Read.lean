@@ -369,7 +369,7 @@ theorem on_putR {j m : Nat} (hr : p.heap 64 = some (ia m)) (h9 : p.r9 = ha 0) (h
 
 /-- Where the parts of an input are, as numbers. -/
 macro "places" l:(Lean.Parser.Tactic.location)? : tactic =>
-  `(tactic| simp only [v, dat, key, owner, lamports, dataLen, V, A1, R, C, room, vaultWords, recordWords, exitsMost, nodeWords, queue, Nat.reduceAdd, Nat.reduceMul] $[$l]?)
+  `(tactic| simp only [v, dat, key, owner, lamports, dataLen, V, A1, R, C, room, vaultWords, recordWords, exitsMost, nodeWords, nodeP, nodeN, escTo, escapeArgs, queue, Nat.reduceAdd, Nat.reduceMul] $[$l]?)
 
 /-- Take a list of acts that is `ok` apart, from the front: the comparisons as facts, the words left as `put1`s. -/
 macro "parts" "[" ls:Lean.Parser.Tactic.simpLemma,* "]" "at" h:ident : tactic =>

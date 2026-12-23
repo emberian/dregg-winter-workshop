@@ -275,36 +275,40 @@ def reclaimF : Act := .all <|
 
 /-- The lamports of a Solana account of the settled ledger, to its address. Accounts: the vault, the node before the account's place, a new node, whom it is. Data: 6; the
 other digests of the root (done transactions, registry), the ledger's vault, fees, slot and bond pool; the account's record, 6 blocks; the 32 siblings. -/
-def escapeF : Act := .all <|
-  let args := 1 + 12 + 24 + 128
-  let P := A1
-  let N := A1 + room nodeWords
-  let to := N + room nodeWords
-  let rec_ := 14
-  let place := Ex.imm .rsh (.imm .lsh (x rec_) 32) 32
-  [shape 4 args, vaultIs args 1, mine args P nodeWords, same (w (dat P)) (n tagNode), sameW (dat P + 1) (key V),
-    mine args N nodeWords, same (w (dat N)) (n 0),
+def escapeArgs : Nat := 1 + 12 + 24 + 128
+/-- The node before, the new node, and whom it is for. -/
+def nodeP : Nat := A1
+def nodeN : Nat := A1 + room nodeWords
+def escTo : Nat := A1 + room nodeWords + room nodeWords
+def escapeChecks : List Act :=
+  [shape 4 escapeArgs, vaultIs escapeArgs 1, mine escapeArgs nodeP nodeWords, same (w (dat nodeP)) (n tagNode), sameW (dat nodeP + 1) (key V),
+    mine escapeArgs nodeN nodeWords, same (w (dat nodeN)) (n 0),
     -- a Solana account, whose address is whom it is for
-    .need .ne (x (rec_ + 8)) (n 0), .need .le (x (rec_ + 8)) (n 3), sameX (key to) rec_,
-    .need .ne (x (rec_ + 9)) (n 0), .need .lt (x (rec_ + 9)) (n (2 ^ 60)),
-    fresh ] ++
-  (List.range 6).map (fun i => absorb fun k => x (rec_ + 4 * i + k)) ++
-  [.set 7 (.imm .add (.reg 6) (.ofNat (8 * (rec_ + 24)))), putH 64 place, .set 8 (n 32), .loop 8 (.all
-      [ -- the node on the left of its sibling, or on the right
-        .unless .ne (.imm .and (h 64) 1) (n 0) (four fun k => putH (4 + k) (e7 k)),
-        .unless .eq (.imm .and (h 64) 1) (n 0) (.seq (four fun k => putH (4 + k) (h k)) (four fun k => putH k (e7 k))),
-        .call fCompress, putH 64 (.imm .rsh (h 64) 1), .set 7 (.imm .add (.reg 7) 32)]),
-    -- the ledger's root over the accounts'
-    four fun k => putH (66 + k) (h k), fresh, absorb fun k => h (66 + k), absorb fun k => x (2 + k),
+    .need .ne (x 22) (n 0), .need .le (x 22) (n 3), sameX (key escTo) 14, .need .ne (x 23) (n 0), .need .lt (x 23) (n (2 ^ 60))]
+def escapeRecord : List Act :=
+  [fresh, absorb fun k => x (14 + k), absorb fun k => x (18 + k), absorb fun k => x (22 + k), absorb fun k => x (26 + k), absorb fun k => x (30 + k), absorb fun k => x (34 + k)]
+/-- The sibling at `r7`: the node is on its left, or on its right. -/
+def climbOne : Act := .all
+  [ .unless .ne (.imm .and (h 64) 1) (n 0) (four fun k => putH (4 + k) (e7 k)),
+    .unless .eq (.imm .and (h 64) 1) (n 0) (.seq (four fun k => putH (4 + k) (h k)) (four fun k => putH k (e7 k))),
+    .call fCompress, putH 64 (.imm .rsh (h 64) 1), .set 7 (.imm .add (.reg 7) 32) ]
+/-- The account's place: the low half of its address's first word. -/
+def escPlace : Ex := .imm .rsh (.imm .lsh (x 14) 32) 32
+def escapeClimb : List Act := [putH 64 escPlace, .set 7 (.imm .add (.reg 6) 304), .set 8 (n 32), .loop 8 climbOne]
+/-- The ledger's root over the accounts', which the heap has. -/
+def escapeRoot : List Act :=
+  [ four fun k => putH (66 + k) (h k), fresh, absorb fun k => h (66 + k), absorb fun k => x (2 + k),
     absorb fun k => if k = 0 then x 11 else if k = 1 then w (v 25) else n 0,
     four fun k => putH (66 + k) (h k), fresh, absorb fun k => h (66 + k), absorb fun k => x (6 + k),
     absorb fun k => if k = 0 then x 10 else if k = 1 then x 12 else if k = 2 then x 13 else n 0,
-    four fun k => same (h k) (w (v (4 + k))),
-    -- the node between its neighbours
-    putH 65 (.imm .add place 1), .need .lt (w (dat P + 5)) (h 65), .need .lt (h 65) (w (dat P + 6)),
-    putW (dat N) (n tagNode), four fun k => putW (dat N + 1 + k) (w (key V + k)), putW (dat N + 5) (h 65), putW (dat N + 6) (w (dat P + 6)),
-    putW (dat P + 6) (h 65),
-    pay to (x (rec_ + 9)) 32, .need .le (plus (w (v 29)) (w (v 32))) (w (v 27))]
+    four fun k => same (h k) (w (v (4 + k))) ]
+/-- The node between its neighbours, and the lamports. -/
+def escapeLeaves : List Act :=
+  [ putH 65 (.imm .add escPlace 1), .need .lt (w (dat nodeP + 5)) (h 65), .need .lt (h 65) (w (dat nodeP + 6)),
+    putW (dat nodeN) (n tagNode), four fun k => putW (dat nodeN + 1 + k) (w (key V + k)), putW (dat nodeN + 5) (h 65), putW (dat nodeN + 6) (w (dat nodeP + 6)),
+    putW (dat nodeP + 6) (h 65),
+    pay escTo (x 23) 32, .need .le (plus (w (v 29)) (w (v 32))) (w (v 27)) ]
+def escapeF : Act := .all (escapeChecks ++ (escapeRecord ++ (escapeClimb ++ (escapeRoot ++ escapeLeaves))))
 
 /-- A record with nothing left to claim, whose rent goes to who opened its batch's check. Accounts: the record, who that is. Data: 7. -/
 def closeF : Act := .all <|
