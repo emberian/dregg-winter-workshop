@@ -160,6 +160,11 @@ fn raw(v: &Value) -> Vec<u8> {
 fn number(v: &Value) -> u128 {
     u128::from_str_radix(v.as_str().unwrap().strip_prefix("0x").unwrap(), 16).unwrap()
 }
+/// The 32 bytes of a storage value, which the node gives as a number.
+fn stored(v: &Value) -> Vec<u8> {
+    let digits = v.as_str().unwrap().strip_prefix("0x").unwrap();
+    raw(&json!(format!("0x{digits:0>64}")))
+}
 fn word(n: u128) -> Vec<u8> {
     let mut w = vec![0; 16];
     w.extend(n.to_be_bytes());
@@ -405,7 +410,7 @@ pub fn generate(out: &Path, order: &[u8], payout: [u8; 32], position: u32) {
         let storage = &proof["storageProof"][0];
         let account: Vec<_> = proof["accountProof"].as_array().unwrap().iter().map(raw).collect();
         let path: Vec<_> = storage["proof"].as_array().unwrap().iter().map(raw).collect();
-        (account, path, number(&storage["value"]))
+        (account, path, stored(&storage["value"]))
     };
     // Authenticated absence of a fill at the shared fill-key mapping.
     let empty_case = |name: &str, when: u64, expected: u128| {
@@ -414,9 +419,9 @@ pub fn generate(out: &Path, order: &[u8], payout: [u8; 32], position: u32) {
         let (b, h, pin) = checkpoint();
         assert_eq!(number(&b["timestamp"]), u128::from(when));
         let (account, scope_path, scope) = witness(&b, &word(2));
-        assert_eq!(word(scope), terms[32..64]);
+        assert_eq!(scope, terms[32..64]);
         let (_, path, value) = witness(&b, &digest(&[&key[..], &word(103)].concat()));
-        assert_eq!(value, expected);
+        assert_eq!(value, word(expected));
         let bundle = rlp(&L(vec![
             B(b"DRGNAE01".to_vec()),
             B(prefix.to_vec()),
@@ -484,7 +489,7 @@ pub fn generate(out: &Path, order: &[u8], payout: [u8; 32], position: u32) {
     let export = [&prefix[..], &topics.concat(), &data].concat();
     assert_eq!(export.len(), 852);
     let (account, scope_path, scope) = witness(&published.block, &word(2));
-    assert_eq!(word(scope), terms[32..64]);
+    assert_eq!(scope, terms[32..64]);
     assert_eq!(number(&fr["logs"][0]["topics"][1]), u128::from(position));
     let root_event = cr["logs"].as_array().unwrap().last().unwrap();
     assert_eq!(number(&root_event["topics"][1]), u128::from(position) + 1);
