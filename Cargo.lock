@@ -178,10 +178,11 @@ dependencies = [
 name = "aikwua-telemetry"
 version = "0.1.0"
 dependencies = [
+ "dsig-binfield",
  "dsig-field",
  "dsig-piop",
  "dsig-realcrypto",
- "dsig-whir",
+ "dsig-slab",
 ]
 
 [[package]]

@@ -3,9 +3,8 @@
 #![allow(dead_code)]
 
 use aikwua_telemetry::batch::Sample;
-use aikwua_telemetry::pq_meter::{EnrolledStaticPk, HostBoundaryDiode, fp};
+use aikwua_telemetry::pq_meter::{EnrolledStaticPk, HostBoundaryDiode, Salt};
 use aikwua_telemetry::state_chain::MeterState;
-use dsig_field::Fp;
 
 /// A deterministic generator (xorshift64*) so tests reproduce across runs.
 pub struct Rng(pub u64);
@@ -22,8 +21,8 @@ impl Rng {
         self.next() % n
     }
 
-    pub fn salt(&mut self) -> [Fp; 2] {
-        [fp(self.next() & ((1u64 << 56) - 1)), fp(self.next() & ((1u64 << 56) - 1))]
+    pub fn salt(&mut self) -> Salt {
+        core::array::from_fn(|_| self.next())
     }
 }
 

@@ -8,7 +8,6 @@ use aikwua_telemetry::state_chain::{
     EpochLedger, StateChainError, TransitionWitness, prove_epoch, verify_epoch,
 };
 use common::{Rng, TestFacility, compliant};
-use dsig_field::Fp;
 
 #[test]
 fn multi_epoch_hiding_state_chain_proves_and_verifies_both_tiers() {
@@ -25,7 +24,7 @@ fn multi_epoch_hiding_state_chain_proves_and_verifies_both_tiers() {
         EpochLedger::new(7, fac.key.pk_leaf(), genesis.commit(), SecurityTier::Everyday80);
     let mut state = genesis.clone();
     let mut ep1_samples = Vec::new();
-    let mut ep1_salt = [Fp::ZERO; 2];
+    let mut ep1_salt = [0; 4];
     let mut bytes80 = 0usize;
 
     for ep in 1..=3u64 {
@@ -130,27 +129,27 @@ fn forged_public_statement_fields_are_rejected_by_zk_verifier() {
     assert!(verify_epoch(&bad_epoch, &proof, SecurityTier::Everyday80).is_err());
 
     let mut bad_prev = pub_stmt.clone();
-    bad_prev.prev_state_commit[0] = bad_prev.prev_state_commit[0] + Fp::ONE;
+    bad_prev.prev_state_commit[0] ^= 1;
     assert!(verify_epoch(&bad_prev, &proof, SecurityTier::Everyday80).is_err());
 
     let mut bad_next = pub_stmt.clone();
-    bad_next.next_state_commit[0] = bad_next.next_state_commit[0] + Fp::ONE;
+    bad_next.next_state_commit[0] ^= 1;
     assert!(verify_epoch(&bad_next, &proof, SecurityTier::Everyday80).is_err());
 
     let mut bad_nul = pub_stmt.clone();
-    bad_nul.nullifier[0] = bad_nul.nullifier[0] + Fp::ONE;
+    bad_nul.nullifier[0] ^= 1;
     assert!(verify_epoch(&bad_nul, &proof, SecurityTier::Everyday80).is_err());
 
     let mut bad_hnonce = pub_stmt.clone();
-    bad_hnonce.host_nonce_commit[0] = bad_hnonce.host_nonce_commit[0] + Fp::ONE;
+    bad_hnonce.host_nonce_commit[0] ^= 1;
     assert!(verify_epoch(&bad_hnonce, &proof, SecurityTier::Everyday80).is_err());
 
     let mut bad_attest = pub_stmt.clone();
-    bad_attest.attestation_commit[0] = bad_attest.attestation_commit[0] + Fp::ONE;
+    bad_attest.attestation_commit[0] ^= 1;
     assert!(verify_epoch(&bad_attest, &proof, SecurityTier::Everyday80).is_err());
 
     let mut bad_pk = pub_stmt.clone();
-    bad_pk.enrolled_pk_leaf[0] = bad_pk.enrolled_pk_leaf[0] + Fp::ONE;
+    bad_pk.enrolled_pk_leaf[0] ^= 1;
     assert!(verify_epoch(&bad_pk, &proof, SecurityTier::Everyday80).is_err());
 
     let mut bad_cap = pub_stmt;

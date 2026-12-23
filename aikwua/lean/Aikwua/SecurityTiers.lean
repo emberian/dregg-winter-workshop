@@ -1,58 +1,40 @@
-import Dsig.ConcreteSecurity.SecurityTier
+import Dsig.ConcreteSecurity.EverydayRows
+import Dsig.ConcreteSecurity.HidingRows
 
-/-! # `Aikwua.SecurityTiers`: Deployed `Everyday80` (Default) & `Standard128` (Reference) Bounds
+/-! # `Aikwua.SecurityTiers`: the opening's rows at the two deployed tiers
 
-Wires `Dsig.ConcreteSecurity.SecurityTier.everyday80` and `standard128` directly into Aikwua's
-soundness theorems (`aikwua_everyday80_sound`, `aikwua_standard128_sound`) so deployed WHIR
-parameter structs flow directly into the formalized QROM and ROM reduction theorems.
+An epoch's proof commits its trace in one hiding opening whose schedule is a row of a table: at
+`Everyday80` (the default) `everydayHidingOffchainRows`, at `Standard128` (the reference) the rows of
+`hidingRows` with the 128-bit target. Every row of either has the opening's soundness statement
+`Row.OpeningSound` at its own target, and no default row meets the reference target.
 
-Kept in its own module so the descriptor emitter (`aikwua-emit`) does not link `WhirShipped`'s
-rational-arithmetic table initializers at runtime.
+Kept in its own module so that the emitter does not link the tables' initializers.
 -/
 
 namespace Aikwua.SecurityTiers
 
 open Dsig.ConcreteSecurity
-open Dsig.ConcreteSecurity.Whir
-open Dsig.ConcreteSecurity.SecurityTier
+open Dsig.ConcreteSecurity.BinPcsPlan
 
 set_option autoImplicit false
 
-/-- Default shipping security tier for Aikwua telemetry proofs (`>= 80`-bit QROM at `2^40` quantum
-queries, `>= 104`-bit classical ROM at `2^64` queries). -/
-def defaultTier : TierConfig := everyday80
+/-- The default tier's rows: `2^-80` against `2^40` quantum queries. -/
+def everyday80Rows : List Row := everydayHidingOffchainRows
 
-/-- High-assurance reference security tier (`>= 128`-bit QROM at `2^64` quantum queries,
-`>= 200`-bit classical ROM at `2^64` queries). -/
-def referenceTier : TierConfig := standard128
+/-- The reference tier's rows: `2^-128` against `2^64` quantum queries. -/
+def standard128Rows : List Row := hidingRows.filter fun r => r.target == .qrom128
 
-/-- Deployed `Everyday80` soundness theorem for Aikwua's hiding WHIR commitments (`n = 8..20`). -/
-theorem aikwua_everyday80_sound (U : Unmodelled)
-    (hW : ACFY24_Thm5_2_RbrTerms U)
-    (hG : ProofOfWork_RbrTerms_AsAnalysed U)
-    (hQ : CDHZ25_QromEnvelope U)
-    (hR : RomEnvelope_AsStated U)
-    (hJL : DKT26_Thm5_12_JohnsonLinear_Preprint U) :
-    ∀ s ∈ everyday80ZkRows,
-      U.qrom s defaultTier.logQuantumQueries ≤ Frac.twoNeg defaultTier.targetQromBits ∧
-      U.rom s logQueryBudget ≤ Frac.twoNeg defaultTier.targetRomBits :=
-  everyday80_shipped_sound U hW hG hQ hR hJL
+theorem aikwua_everyday80_sound (r : Row) (hr : r ∈ everyday80Rows) : r.OpeningSound :=
+  everydayHidingOffchainRows_opening r hr
 
-/-- Deployed `Standard128` reference soundness theorem for Aikwua's hiding WHIR commitments (`n = 8..20`). -/
-theorem aikwua_standard128_sound (U : Unmodelled)
-    (hW : ACFY24_Thm5_2_RbrTerms U)
-    (hG : ProofOfWork_RbrTerms_AsAnalysed U)
-    (hQ : CDHZ25_QromEnvelope U)
-    (hR : RomEnvelope_AsStated U)
-    (hJL : DKT26_Thm5_12_JohnsonLinear_Preprint U) :
-    ∀ s ∈ standard128ZkRows,
-      U.qrom s referenceTier.logQuantumQueries ≤ Frac.twoNeg referenceTier.targetQromBits ∧
-      U.rom s logQueryBudget ≤ Frac.twoNeg referenceTier.targetRomBits :=
-  standard128_shipped_sound U hW hG hQ hR hJL
+theorem aikwua_standard128_sound (r : Row) (hr : r ∈ standard128Rows) :
+    r.OpeningSound ∧ r.soundness ≤ Frac.twoNeg 128 :=
+  hidingRows_opening r (List.mem_filter.1 hr).1
 
-/-- The two deployed tiers are strictly separated by kernel verification. -/
+theorem aikwua_everyday80_target : everyday80Rows.all (fun r => r.target == .everyday80) = true := by decide +kernel
+
+/-- No row of the default tier meets the reference tier's target. -/
 theorem aikwua_tiers_distinct :
-    everyday80ZkRows.all (fun s => !checkForTier referenceTier s) = true :=
-  everyday80_is_distinct_from_standard128
+    everyday80Rows.all (fun r => !Row.meets { r with target := .qrom128 }) = true := by decide +kernel
 
 end Aikwua.SecurityTiers

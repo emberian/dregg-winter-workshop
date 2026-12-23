@@ -1,5 +1,6 @@
 import Aikwua.EnvelopeDescriptor
 import Aikwua.AntiKleptoPq
+import Dsig.Prelude.CollisionIn
 
 /-! # `Aikwua.StateChain`: Hiding Cumulative Telemetry State Chain Specification
 
@@ -23,16 +24,12 @@ namespace Aikwua.StateChain
 
 open Aikwua.Envelope
 open Aikwua.AntiKleptoPq
-open Dsig.Piop (p61)
 
 set_option autoImplicit false
 
-/-- Fixed batch length per epoch: 128 samples = 256 bytes = 64 packed 32-bit limbs = 8 Poseidon2
-sponge absorptions. -/
+/-- Fixed batch length per epoch: 128 samples = 256 bytes = 32 words = 4 hash blocks. -/
 def batchSamples : Nat := 128
-def batchBytes : Nat := 256
-def batchLimbs : Nat := 64
-def spongeBlocks : Nat := 8
+def batchBlocks : Nat := 4
 
 /-- Private meter state at the end of an epoch. -/
 structure MeterState where
@@ -40,52 +37,65 @@ structure MeterState where
   epoch : Nat
   totalEnergy : Nat
   totalHighLinks : Nat
-  enrolledPkLeaf : List Nat
-  salt0 : Nat
-  salt1 : Nat
+  enrolledPkLeaf : Digest
+  salt : List (BitVec 64)
   deriving DecidableEq, Repr
 
-/-- Poseidon2 state commitment `S_e`. -/
-def stateCommit (s : MeterState) : List Nat :=
-  poseidonHashNat
-    [domState, s.meterId, s.epoch, s.totalEnergy, s.totalHighLinks,
-     s.enrolledPkLeaf.getD 0 0, s.enrolledPkLeaf.getD 1 0,
-     s.enrolledPkLeaf.getD 2 0, s.enrolledPkLeaf.getD 3 0,
-     s.salt0, s.salt1, 0]
+/-- The counters fit in a word, and the leaf is a digest. -/
+def MeterState.Inv (s : MeterState) : Prop :=
+  s.meterId < 2 ^ 64 ∧ s.epoch < 2 ^ 64 ∧ s.totalEnergy < 2 ^ 64 ∧ s.totalHighLinks < 2 ^ 64 ∧
+    s.enrolledPkLeaf.length = 4
+
+def stateInput (s : MeterState) : Query :=
+  (stateTag, [BitVec.ofNat 64 s.meterId, BitVec.ofNat 64 s.epoch, BitVec.ofNat 64 s.totalEnergy,
+    BitVec.ofNat 64 s.totalHighLinks] ++ s.enrolledPkLeaf ++ s.salt)
+
+/-- The state commitment `S_e`. -/
+def stateCommit (s : MeterState) : Digest := tsHash (stateInput s)
+
+theorem stateInput_inj {s s' : MeterState} (hs : s.Inv) (hs' : s'.Inv) (h : stateInput s = stateInput s') : s = s' := by
+  obtain ⟨a1, a2, a3, a4, a5⟩ := hs
+  obtain ⟨b1, b2, b3, b4, b5⟩ := hs'
+  have h := congrArg Prod.snd h
+  simp only [stateInput, List.cons_append, List.nil_append, List.cons.injEq] at h
+  obtain ⟨h1, h2, h3, h4, h5⟩ := h
+  have nat : ∀ {a b : Nat}, a < 2 ^ 64 → b < 2 ^ 64 → BitVec.ofNat 64 a = BitVec.ofNat 64 b → a = b := by
+    intro a b ha hb e
+    have := congrArg BitVec.toNat e
+    rwa [BitVec.toNat_ofNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt ha, Nat.mod_eq_of_lt hb] at this
+  obtain ⟨h5, h6⟩ := List.append_inj h5 (a5.trans b5.symm)
+  cases s; cases s'
+  simp only [MeterState.mk.injEq]
+  exact ⟨nat a1 b1 h1, nat a2 b2 h2, nat a3 b3 h3, nat a4 b4 h4, h5, h6⟩
+
+/-- **A state commitment opens to one state**, or the two states' hash inputs collide. -/
+theorem stateCommit_binding {s s' : MeterState} (hs : s.Inv) (hs' : s'.Inv) (h : stateCommit s = stateCommit s') :
+    s = s' ∨ Dsig.CollisionIn tsHash [stateInput s, stateInput s'] := by
+  by_cases e : stateInput s = stateInput s'
+  · exact .inl (stateInput_inj hs hs' e)
+  · exact .inr (.intro (List.mem_cons_self ..) (List.mem_cons_of_mem _ (List.mem_cons_self ..)) e h)
 
 /-- Unique anti-rollback epoch nullifier binding `(meterId, epoch, sk, prevSalt)`. -/
-def epochNullifier (meterId epoch sk0 sk1 prevSalt0 prevSalt1 : Nat) : List Nat :=
-  poseidonHashNat
-    [domNullifier, meterId, epoch, sk0, sk1, prevSalt0, prevSalt1, 0, 0, 0, 0, 0]
+def epochNullifier (meterId epoch : Nat) (sk prevSalt : List (BitVec 64)) : Digest :=
+  tsHash (nullifierTag, [BitVec.ofNat 64 meterId, BitVec.ofNat 64 epoch] ++ sk ++ prevSalt)
 
-/-- Pack 4 bytes `[b0, b1, b2, b3]` into a single little-endian 32-bit field limb (`< 2^32 < p61`). -/
-def pack4BytesLE (b0 b1 b2 b3 : Nat) : Nat :=
-  b0 + 256 * b1 + 65536 * b2 + 16777216 * b3
+/-- Four samples as the eight bytes of a little-endian word. -/
+def packWord (s0 s1 s2 s3 : Sample) : BitVec 64 :=
+  BitVec.ofNat 64 (s0.power.toNat + 2 ^ 8 * s0.link.toNat + 2 ^ 16 * s1.power.toNat + 2 ^ 24 * s1.link.toNat +
+    2 ^ 32 * s2.power.toNat + 2 ^ 40 * s2.link.toNat + 2 ^ 48 * s3.power.toNat + 2 ^ 56 * s3.link.toNat)
 
-/-- Split a 256-byte list into 64 packed 32-bit little-endian limbs. -/
-def packBatchLimbs (bytes : List Nat) : List Nat :=
-  (List.range batchLimbs).map fun c =>
-    pack4BytesLE
-      (bytes.getD (4 * c) 0)
-      (bytes.getD (4 * c + 1) 0)
-      (bytes.getD (4 * c + 2) 0)
-      (bytes.getD (4 * c + 3) 0)
+/-- Word `k` of a batch: samples `4k .. 4k+3`, zero past the end. -/
+def batchWord (ss : List Sample) (k : Nat) : BitVec 64 :=
+  let at_ := fun j => ss.getD (4 * k + j) ⟨0, 0⟩
+  packWord (at_ 0) (at_ 1) (at_ 2) (at_ 3)
 
-/-- 8-permutation Poseidon2 sponge committing all 64 packed 32-bit batch limbs (256 bytes). -/
-def batchCommitFromLimbs (meterId epoch : Nat) (limbs : List Nat) : List Nat :=
-  let init := [domBatch, meterId % p61, epoch % p61, 0]
-  (List.range spongeBlocks).foldl (fun h k =>
-    poseidonHashNat
-      [h.getD 0 0, h.getD 1 0, h.getD 2 0, h.getD 3 0,
-       limbs.getD (8 * k) 0, limbs.getD (8 * k + 1) 0,
-       limbs.getD (8 * k + 2) 0, limbs.getD (8 * k + 3) 0,
-       limbs.getD (8 * k + 4) 0, limbs.getD (8 * k + 5) 0,
-       limbs.getD (8 * k + 6) 0, limbs.getD (8 * k + 7) 0])
-    init
+/-- The batch commitment: a chain of four hashes from `(meterId, epoch, 0, 0)`, eight words each. -/
+def batchChain (meterId epoch : Nat) (words : Nat → BitVec 64) : Nat → Digest
+  | 0 => [BitVec.ofNat 64 meterId, BitVec.ofNat 64 epoch, 0#64, 0#64]
+  | k + 1 => tsHash (batchTag, batchChain meterId epoch words k ++ (List.range 8).map fun j => words (8 * k + j))
 
-/-- Batch commitment directly over `Sample`s (`encode ss` mapped to `Nat`). -/
-def batchCommit (meterId epoch : Nat) (ss : List Sample) : List Nat :=
-  batchCommitFromLimbs meterId epoch (packBatchLimbs ((encode ss).map UInt8.toNat))
+def batchCommit (meterId epoch : Nat) (ss : List Sample) : Digest :=
+  batchChain meterId epoch (batchWord ss) batchBlocks
 
 /-- Total energy (sum of power readings) of a batch of samples. -/
 def batchEnergy (ss : List Sample) : Nat :=
@@ -101,15 +111,15 @@ structure StateChainPublic where
   epoch : Nat
   maxTotalEnergy : Nat
   maxTotalHighLinks : Nat
-  enrolledPkLeaf : List Nat
-  hostNonceCommit : List Nat
-  prevStateCommit : List Nat
-  nextStateCommit : List Nat
-  nullifier : List Nat
-  attestationCommit : List Nat
+  enrolledPkLeaf : Digest
+  hostNonceCommit : Digest
+  prevStateCommit : Digest
+  nextStateCommit : Digest
+  nullifier : Digest
+  attestationCommit : Digest
   deriving DecidableEq, Repr
 
-/-- Explicit witness extracted from a satisfying PIOP assignment (`extractStateChainWitness`). -/
+/-- Explicit witness extracted from a satisfying trace (`StateChainSlab.extract`). -/
 structure ExtractedTransition where
   samples : List Sample
   prevState : MeterState
@@ -118,8 +128,8 @@ structure ExtractedTransition where
   deriving DecidableEq, Repr
 
 /-- Complete semantic specification checked for `StateChainPublic` and an explicitly extracted
-`ExtractedTransition`. Stated without bare existentials so `StateChainDescriptor.lean` proves
-`StateChainSpec pub (extractStateChainWitness pub w)`. -/
+`ExtractedTransition`. `Aikwua.StateChainSlab.stateChain_sound` proves it of the transition it reads off
+a satisfying trace. -/
 structure StateChainSpec (pub : StateChainPublic) (ex : ExtractedTransition) : Prop where
   samplesLen : ex.samples.length = batchSamples
   withinEnvelope : Within demoParams ex.samples
@@ -137,24 +147,22 @@ structure StateChainSpec (pub : StateChainPublic) (ex : ExtractedTransition) : P
   prevCommitEq : stateCommit ex.prevState = pub.prevStateCommit
   nextCommitEq : stateCommit ex.nextState = pub.nextStateCommit
   nullifierEq :
-    epochNullifier pub.meterId pub.epoch ex.meterKey.sk0 ex.meterKey.sk1
-      ex.prevState.salt0 ex.prevState.salt1 = pub.nullifier
+    epochNullifier pub.meterId pub.epoch ex.meterKey.sk ex.prevState.salt = pub.nullifier
   attestationEq :
-    coCommittedAttest ex.meterKey.sk0 ex.meterKey.sk1 pub.hostNonceCommit
+    coCommittedAttest ex.meterKey.sk pub.hostNonceCommit
       (batchCommit pub.meterId pub.epoch ex.samples) pub.epoch pub.meterId = pub.attestationCommit
 
 /-- Genesis state at epoch 0 with zero cumulative energy and zero cumulative high-link intervals. -/
-def genesisState (meterId : Nat) (pkLeaf : List Nat) (salt0 salt1 : Nat) : MeterState where
+def genesisState (meterId : Nat) (pkLeaf : Digest) (salt : List (BitVec 64)) : MeterState where
   meterId := meterId
   epoch := 0
   totalEnergy := 0
   totalHighLinks := 0
   enrolledPkLeaf := pkLeaf
-  salt0 := salt0
-  salt1 := salt1
+  salt := salt
 
 /-- Multi-epoch chain relation: every step satisfies `StateChainSpec`, consecutive steps match on
-`prevState = prev.nextState` (up to Poseidon2 collision resistance on `stateCommit`), and the chain
+`prevState = prev.nextState` (what equal state commitments give, `stateCommit_binding`), and the chain
 starts at `genesis`. -/
 def MultiEpochChain (genesis : MeterState) :
     List (StateChainPublic × ExtractedTransition) → MeterState → Prop
@@ -171,9 +179,9 @@ from `genesis` (epoch 0, energy 0, high links 0), every epoch's private batch st
 demoParams`, final epoch equals `k`, final cumulative energy equals the sum of all `k` batches'
 energy, and final high-link count equals the sum of all `k` batches' high-link intervals. -/
 theorem stateChain_multi_epoch_sound
-    (meterId : Nat) (pkLeaf : List Nat) (s0 s1 : Nat)
+    (meterId : Nat) (pkLeaf : Digest) (salt : List (BitVec 64))
     (chain : List (StateChainPublic × ExtractedTransition)) (finalSt : MeterState)
-    (hchain : MultiEpochChain (genesisState meterId pkLeaf s0 s1) chain finalSt) :
+    (hchain : MultiEpochChain (genesisState meterId pkLeaf salt) chain finalSt) :
     finalSt.meterId = meterId ∧
     finalSt.epoch = chain.length ∧
     finalSt.totalEnergy = (chain.map fun p => batchEnergy p.2.samples).sum ∧

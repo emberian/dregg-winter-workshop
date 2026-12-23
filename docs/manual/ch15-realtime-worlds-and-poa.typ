@@ -289,19 +289,20 @@ The meter commits to an attestation computed from exactly five inputs. They are 
 
 === A hiding cumulative state chain
 
-Each epoch the meter collects 128 private samples, each a power reading and an interconnect-utilization reading. The verifier never sees them. Instead, the meter's state $S_e$ (meter identity, epoch, cumulative energy, cumulative count of high-interconnect intervals, enrolled key leaf, and a fresh blinding salt) is committed with width-16 `Poseidon2` (`[GKS23]`), and each epoch proves the transition $S_(e-1) -> S_e$ in hiding mode:
+Each epoch the meter collects 128 private samples, each a power reading and an interconnect-utilization reading. The verifier never sees them. Instead, the meter's state $S_e$ (meter identity, epoch, cumulative energy, cumulative count of high-interconnect intervals, enrolled key leaf, and a fresh blinding salt) is committed with one block of `TurboSHAKE256`, and each epoch proves the transition $S_(e-1) -> S_e$ in hiding mode:
 
 ```text
-enrolled_pk_leaf   = Poseidon2(DOM_ENROLL, meter_id, tr[0..2], Com(A)[0..2], t_1[0..2], sk[0..2])
-batch_commit       = Poseidon2Sponge_8(DOM_BATCH, meter_id, epoch, pack32(power_0 || link_0 || ...))
-attestation_commit = Poseidon2(DOM_ATTEST, sk[0..2], host_nonce_commit[0..4], batch_commit[0..4],
-                               epoch + 2^24 * meter_id)
-next_state_commit  = Poseidon2(DOM_STATE, meter_id, epoch, next_energy, next_high,
-                               enrolled_pk_leaf[0..4], next_salt[0..2])
-epoch_nullifier    = Poseidon2(DOM_NULL, meter_id, epoch, sk[0..2], prev_salt[0..2])
+enrolled_pk_leaf   = H("AKW3KEY", meter_id, tr[0..4], Com(A)[0..4], t_1[0..4], sk[0..3])
+batch_commit       = h_4 where h_0 = (meter_id, epoch, 0, 0)
+                     and h_{k+1} = H("AKW3BAT", h_k, samples[32k..32k+32])
+attestation_commit = H("AKW3ATT", sk[0..3], host_nonce_commit[0..4], batch_commit[0..4],
+                       epoch, meter_id)
+next_state_commit  = H("AKW3STA", meter_id, epoch, next_energy, next_high,
+                       enrolled_pk_leaf[0..4], next_salt[0..4])
+epoch_nullifier    = H("AKW3NUL", meter_id, epoch, sk[0..3], prev_salt[0..4])
 ```
 
-The descriptor checks the 128 samples against an 11-state envelope automaton, advances the epoch by one and recomputes the cumulative totals under the public caps. It derives the epoch nullifier using the previous salt. To reject a replay the consumer must remember the accepted head and enforce non-reuse. The Lean list `epochPublicColumns` and Rust's `to_public_inputs` give 28 active public values. Four are meter identity, epoch and the two caps. Six groups of four bind the enrolled key, host nonce, previous state, next state, nullifier and attestation.
+The circuit checks each of the 128 samples against the envelope, keeping the current run of high readings in unary, advances the epoch by one and recomputes the cumulative totals under the public caps. It derives the epoch nullifier using the previous salt. To reject a replay the consumer must remember the accepted head and enforce non-reuse. Lean's `publicOf` and Rust's `StateChainPublic::words` give 28 public words. Four are meter identity, epoch and the two caps. Six groups of four bind the enrolled key, host nonce, previous state, next state, nullifier and attestation.
 
 #example-box("The envelope automaton on two sample runs")[
   The demonstration envelope requires every power reading to be at most 200 and forbids five consecutive intervals with interconnect utilization above 64. Feed the automaton the link readings `70, 80, 90, 65, 30`: the high-run counter climbs to 4 and resets on `30`, so the run is accepted. Feed it `70, 80, 90, 65, 66`: the fifth consecutive reading above 64 drives the automaton into its rejecting sink, and no satisfying witness exists. A single power reading of `201` is rejected the same way. The Rust test suite cross-checks the emitted transition table against the Lean predicate on 20,000 random batches and on exactly these boundary cases (4 against 5 high intervals, power 200 against 201).
@@ -354,15 +355,15 @@ A post-quantum signature key is large, and recomputing what depends only on the 
 
 #invariant-box(
   "State-chain soundness with explicit extraction",
-  [For every public assignment and witness satisfying the emitted six-table descriptor, the explicitly extracted transition satisfies every clause of `StateChainSpec`: 128 samples inside the envelope, epoch step by exactly one, exact cumulative updates under the caps, and exact `Poseidon2` commitments for both states, the nullifier, the enrolled key leaf, the eight-block batch sponge and the co-committed attestation. A multi-epoch theorem inducts from the genesis state over arbitrary chains.],
-  src: "Aikwua/StateChainSound.lean (stateChainDescriptor_sound) · Aikwua/StateChain.lean (stateChain_multi_epoch_sound) · Aikwua/AntiKleptoPq.lean (staticPk_keccak_reduction)",
+  [For all public words and any trace the emitted circuit accepts, the transition read off the trace satisfies every clause of `StateChainSpec`: 128 samples inside the envelope, epoch step by exactly one, exact cumulative updates under the caps, and exact `TurboSHAKE256` digests for both states, the nullifier, the enrolled key leaf, the four-block batch chain and the co-committed attestation. Two accepted transitions whose commitments meet share their state, or their two hash inputs collide. A multi-epoch theorem inducts from the genesis state over arbitrary chains.],
+  src: "Aikwua/StateChainSlab.lean (stateChain_sound, stateChain_links) · Aikwua/StateChain.lean (stateChain_multi_epoch_sound) · Aikwua/AntiKleptoPq.lean (staticPk_keccak_reduction)",
 )
 
-Two deployed tiers exist. `Everyday80` (at least 80-bit QROM security at $2^40$ queries) produces `230,303 B` proofs in `876 ms` with `19.9 ms` verification; `Standard128` (at least 128-bit QROM security at $2^64$) produces `331,631 B` proofs in `843 ms` with `12.5 ms` verification, both at `84.6 MB` peak memory on a 32-core host. The descriptor is emitted by Lean as canonical dCBOR (`119,082 B`) and checked byte for byte against the copy the Rust prover loads.
+Two tiers exist. `Everyday80` (80-bit QROM security at $2^40$ queries) produces proofs of about 76 kB in 53 ms with 5.2 ms verification; `Standard128` (128-bit QROM security at $2^64$) produces about 136 kB in 54 ms with 7.9 ms verification, both at 41 MB peak memory on a shared 16-thread server. The circuit is emitted by Lean (`189,537 B`), and a proof's transcript absorbs its digest.
 
 Where did the samples come from? The proof starts with the supplied batch. A meter fed invented low readings can still compute an accurate total for that batch. A physical installation needs a trusted path from the sensor, independent control of the host nonce and a policy for missing intervals. Tag uniqueness also leaves the choice of inputs and other outputs outside its scope.
 
-The Lean theorems cover the descriptor, multi-epoch accounting and tag uniqueness. A composed honest-verifier zero-knowledge theorem for the hiding prover and a byte-level refinement from the Rust verifier to descriptor satisfaction remain open. Checking an external ML-DSA-65 signature on the enrolled leaf inside the circuit is a separate composition.
+The Lean theorems here cover the circuit, multi-epoch accounting and tag uniqueness. That an accepted proof has a satisfying trace, and that it hides the trace, are statements about the slab prover and verifier. Checking an external ML-DSA-65 signature on the enrolled leaf inside the circuit is a separate composition.
 
 == The Public Operatorless Agent
 

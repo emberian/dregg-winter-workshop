@@ -6,10 +6,11 @@ version = 4
 name = "aikwua-telemetry"
 version = "0.1.0"
 dependencies = [
+ "dsig-binfield",
  "dsig-field",
  "dsig-piop",
  "dsig-realcrypto",
- "dsig-whir",
+ "dsig-slab",
 ]
 
 [[package]]
@@ -118,6 +119,37 @@ dependencies = [
  "rand",
  "subtle",
  "zeroize",
+]
+
+[[package]]
+name = "dsig-ring-switch"
+version = "0.1.0"
+dependencies = [
+ "dsig-binfield",
+ "dsig-field",
+ "dsig-keccak-gkr",
+ "dsig-whir",
+]
+
+[[package]]
+name = "dsig-slab"
+version = "0.1.0"
+dependencies = [
+ "dsig-binfield",
+ "dsig-field",
+ "dsig-keccak-gkr",
+ "dsig-piop",
+ "dsig-ring-switch",
+ "dsig-twist",
+ "lean-c-link",
+]
+
+[[package]]
+name = "dsig-twist"
+version = "0.1.0"
+dependencies = [
+ "dsig-binfield",
+ "dsig-field",
 ]
 
 [[package]]

@@ -1,9 +1,8 @@
 //! Hiding zero-knowledge cumulative state-chain proofs of anti-kleptographic post-quantum
 //! datacenter telemetry.
 //!
-//! Each epoch transition `S_{e-1} -> S_e` proves in zero knowledge (`dsig-piop` hiding mode:
-//! `Libra` sumcheck masking, hypercube column blinding, and hiding WHIR at `Everyday80` default
-//! or `Standard128` reference) that a meter enrolled under a static ML-DSA-65 registry leaf
+//! Each epoch transition `S_{e-1} -> S_e` proves in zero knowledge (`dsig-slab`'s hiding prover, at
+//! `Everyday80` by default or `Standard128` for reference) that a meter enrolled under a static ML-DSA-65 registry leaf
 //! `(tr, Com(A), t_1)` produced 128 private `(power_i, link_i)` samples satisfying:
 //!
 //! 1. `Aikwua.Envelope.Within demoParams samples` (every power `<= 200`, no run of `> 4`
@@ -15,8 +14,8 @@
 //!    the host boundary diode's `host_nonce_commit` (`0` subliminal bits).
 //!
 //! No raw sample byte, batch subtotal, blinding salt, or key preimage appears in public inputs.
-//! The descriptor is authored and proved sound in Lean (`lean/Aikwua/StateChainDescriptor.lean`,
-//! `stateChainDescriptor_sound`).
+//! The circuit is written and proved sound in Lean (`lean/Aikwua/StateChainSlab.lean`,
+//! `stateChain_sound`); its hashes are `TurboSHAKE256`.
 
 #![deny(warnings)]
 
@@ -26,4 +25,4 @@ pub mod defense;
 pub mod pq_meter;
 pub mod state_chain;
 
-pub use dsig_piop::SecurityTier;
+pub use state_chain::SecurityTier;

@@ -18,11 +18,7 @@ fn main() -> Result<(), String> {
     if !tail.is_empty() {
         return Err("partial ticket".into());
     }
-    let tickets = entries
-        .iter()
-        .map(Ticket::from_bytes)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| format!("ticket {e:?}"))?;
+    let tickets: Vec<_> = entries.iter().map(Ticket::from_bytes).collect();
     let start = Instant::now();
     let archive = Archive::reopen(Path::new(directory), policy, &tickets)
         .map_err(|e| format!("meter {} audit failed {e:?}", policy.meter_id))?;
@@ -32,7 +28,7 @@ fn main() -> Result<(), String> {
         policy.meter_id,
         policy.tier.name(),
         epoch,
-        head.map(|x| x.value()),
+        head,
         start.elapsed()
     );
     Ok(())

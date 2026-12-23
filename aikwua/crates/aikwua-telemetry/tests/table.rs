@@ -1,99 +1,165 @@
-//! Fast witness, descriptor-pin, DFA-table, and anti-kleptographic PQ checks (no proving).
+//! Fast checks of the emitted circuit and the anti-kleptographic attestation (no proving).
 
 mod common;
 
 use aikwua_telemetry::artifacts;
-use aikwua_telemetry::batch::{DEMO_PARAMS, MAX_SAMPLES, Sample, batch_energy, batch_high_links, encode, within};
+use aikwua_telemetry::batch::{DEMO_PARAMS, MAX_SAMPLES, Sample, batch_energy, batch_high_links, within};
 use aikwua_telemetry::pq_meter::{
-    MLDSA65_DYNAMIC_PERMS, MLDSA65_STATIC_PERMS, MLDSA65_TOTAL_PERMS, batch_commit,
-    co_committed_attest,
+    MLDSA65_DYNAMIC_PERMS, MLDSA65_STATIC_PERMS, MLDSA65_TOTAL_PERMS, batch_commit, co_committed_attest,
+    epoch_nullifier,
 };
 use aikwua_telemetry::state_chain::{
-    StateChainError, TransitionWitness, build_epoch_witness,
+    MeterState, StateChainError, StateChainPublic, TransitionWitness, build_epoch_witness, epoch_trace,
 };
 use common::{Rng, TestFacility, compliant};
-use dsig_field::{Fp, Transcript};
-use dsig_piop::{IdealOracle, Witness, prove, verify};
 
-fn check_witness_ideal(w: &Witness) -> Result<(), String> {
-    let mut oracle = IdealOracle::new();
-    let mut t_p = Transcript::new(b"aikwua-table-ideal");
-    let (proof, p_claims) = prove(w, &mut oracle, &mut t_p).map_err(|e| format!("prove: {e:?}"))?;
-    let mut t_v = Transcript::new(b"aikwua-table-ideal");
-    let v_claims = verify(&w.public_inputs(), &proof, &mut t_v).map_err(|e| format!("verify: {e:?}"))?;
-    oracle.discharge(&v_claims).map_err(|e| format!("oracle: {e:?}"))?;
-    if p_claims != v_claims {
-        return Err("prover/verifier claims mismatch".into());
-    }
-    Ok(())
+/// Whether Lean's compiled check of the circuit accepts a trace.
+fn accepts(public: &StateChainPublic, trace: &[u64]) -> bool {
+    artifacts::state_chain().check_witness(&public.words(), trace).is_ok()
 }
 
-/// Run the Lean-emitted `"delta"` transition table from `state_chain.dsig.cbor` on a sample slice.
-fn run_emitted_delta(samples: &[Sample]) -> bool {
-    let desc = artifacts::state_chain();
-    let (_, delta) = desc.table("delta").expect("delta table");
-    let col = |name: &str| -> Vec<u64> {
-        let (ci, _) = delta.column(name).expect("col");
-        delta.preprocessed_values(ci).expect("preprocessed").iter().map(|v| v.value()).collect()
-    };
-    let dst = col("dst");
-    let acc = col("acc");
-    let mut state = 0usize;
-    let mut bytes = encode(samples);
-    bytes.resize(2 * MAX_SAMPLES, 0);
-    for b in bytes {
-        let idx = state * 256 + b as usize;
-        state = dst[idx] as usize;
+/// One epoch's claim, held apart so that a test can bend it before the trace is written.
+struct Claim {
+    fac: TestFacility,
+    samples: Vec<Sample>,
+    prev: MeterState,
+    next: MeterState,
+    public: StateChainPublic,
+}
+
+impl Claim {
+    fn new(samples: Vec<Sample>) -> Self {
+        let mut rng = Rng(5);
+        let fac = TestFacility::new(7, 3);
+        let mut prev = fac.genesis(&mut rng);
+        (prev.epoch, prev.total_energy, prev.total_high_links) = (4, 1_000, 30);
+        let next = MeterState {
+            epoch: 5,
+            total_energy: 1_000 + batch_energy(&samples),
+            total_high_links: 30 + batch_high_links(&samples),
+            salt: rng.salt(),
+            ..prev.clone()
+        };
+        let host = fac.diode.epoch_nonce_commit(7, 5);
+        let public = StateChainPublic {
+            meter_id: 7,
+            epoch: 5,
+            max_total_energy: next.total_energy,
+            max_total_high_links: next.total_high_links,
+            enrolled_pk_leaf: fac.key.pk_leaf(),
+            host_nonce_commit: host,
+            prev_state_commit: prev.commit(),
+            next_state_commit: next.commit(),
+            nullifier: epoch_nullifier(7, 5, fac.key.sk, prev.salt),
+            attestation_commit: co_committed_attest(fac.key.sk, host, batch_commit(7, 5, &samples), 5, 7),
+        };
+        Self { fac, samples, prev, next, public }
     }
-    // Check `acc` on the final state by looking up any transition landing in `state` or running `acc` of last step.
-    let mut st = 0usize;
-    let mut last_acc = 0u64;
-    let mut bytes2 = encode(samples);
-    bytes2.resize(2 * MAX_SAMPLES, 0);
-    for b in bytes2 {
-        let idx = st * 256 + b as usize;
-        st = dst[idx] as usize;
-        last_acc = acc[idx];
+
+    fn accepted(&self) -> bool {
+        accepts(&self.public, &epoch_trace(&self.public, &self.samples, &self.prev, &self.next, &self.fac.key))
     }
-    assert_eq!(st, state);
-    last_acc == 1
 }
 
 #[test]
-fn emitted_state_chain_descriptor_delta_matches_within_on_20000_batches() {
-    let mut rng = Rng(0x2026_1202);
-    // Exact boundary cases: run of 4 vs 5, power 200 vs 201.
+fn the_circuit_accepts_exactly_the_batches_within_the_envelope() {
     let hi = Sample { power: 100, link: 65 };
     let lo = Sample { power: 100, link: 64 };
-    assert!(run_emitted_delta(&[hi, hi, hi, hi, lo, hi, hi, hi, hi]));
-    assert!(!run_emitted_delta(&[lo, hi, hi, hi, hi, hi, lo]));
-    assert!(run_emitted_delta(&[Sample { power: 200, link: 0 }]));
-    assert!(!run_emitted_delta(&[Sample { power: 201, link: 0 }]));
+    let ok = |batch: &[Sample]| Claim::new(batch.to_vec()).accepted();
+    // Runs of four and five, and power 200 and 201.
+    assert!(ok(&[hi, hi, hi, hi, lo, hi, hi, hi, hi]));
+    assert!(!ok(&[lo, hi, hi, hi, hi, hi, lo]));
+    assert!(ok(&[Sample { power: 200, link: 0 }]));
+    assert!(!ok(&[Sample { power: 201, link: 0 }]));
+    // The last sample of a full batch, and a run across a word boundary.
+    let full = |at: usize, s: Sample| (0..MAX_SAMPLES).map(|i| if i == at { s } else { lo }).collect::<Vec<_>>();
+    assert!(!ok(&full(127, Sample { power: 255, link: 0 })));
+    for start in [0, 1, 2, 3, 61, 123] {
+        let run = |len: usize| (0..MAX_SAMPLES).map(|i| if (start..start + len).contains(&i) { hi } else { lo }).collect::<Vec<_>>();
+        assert!(ok(&run(4)), "{start}");
+        assert!(!ok(&run(5)), "{start}");
+    }
 
-    for i in 0..20_000usize {
-        let n = 1 + (rng.below(MAX_SAMPLES as u64) as usize);
+    let mut rng = Rng(0x2026_1202);
+    let mut batches = Vec::new();
+    for i in 0..2_000usize {
+        let n = 1 + rng.below(MAX_SAMPLES as u64) as usize;
         let mut batch = if i % 2 == 0 {
             compliant(&mut rng, n)
         } else {
-            (0..n)
-                .map(|_| Sample {
-                    power: (190 + rng.below(20)) as u8,
-                    link: (60 + rng.below(15)) as u8,
-                })
-                .collect()
+            let mut near = |lo: u64, n: u64| (lo + rng.below(n)) as u8;
+            (0..n.min(12)).map(|_| Sample { power: near(182, 20), link: near(58, 12) }).collect()
         };
-        if i % 7 == 0 && n >= 5 {
-            let pos = rng.below((n - 4) as u64) as usize;
-            for s in &mut batch[pos..pos + 5] {
-                s.link = 200;
-            }
+        if i % 7 == 0 && batch.len() >= 5 {
+            let pos = rng.below((batch.len() - 4) as u64) as usize;
+            batch[pos..pos + 5].iter_mut().for_each(|s| s.link = 200);
         }
-        assert_eq!(
-            run_emitted_delta(&batch),
-            within(&DEMO_PARAMS, &batch),
-            "emitted delta table disagreed with Within on batch {i}"
-        );
+        batches.push(batch);
     }
+    let inside = batches.iter().filter(|b| within(&DEMO_PARAMS, b)).count();
+    assert!((200..=1_800).contains(&inside), "{inside}");
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    std::thread::scope(|scope| {
+        for part in batches.chunks(batches.len().div_ceil(threads)) {
+            scope.spawn(move || part.iter().for_each(|b| assert_eq!(ok(b), within(&DEMO_PARAMS, b), "{b:?}")));
+        }
+    });
+}
+
+#[test]
+fn a_bent_claim_is_refused() {
+    let claim = || Claim::new(compliant(&mut Rng(77), 128));
+    let refused = |bend: &dyn Fn(&mut Claim)| {
+        let mut c = claim();
+        bend(&mut c);
+        !c.accepted()
+    };
+    assert!(claim().accepted());
+    // Budgets are met with equality; one less is refused.
+    assert!(refused(&|c| c.public.max_total_energy -= 1));
+    assert!(refused(&|c| c.public.max_total_high_links -= 1));
+    // A successor that under-reports a total, or moves its epoch.
+    for bend in [
+        (|c: &mut Claim| c.next.total_energy -= 1) as fn(&mut Claim),
+        |c| c.next.total_high_links -= 1,
+        |c| c.next.epoch += 1,
+        |c| c.next.meter_id += 1,
+        |c| c.prev.total_energy += 1,
+        |c| c.prev.epoch -= 1,
+        |c| c.next.enrolled_pk_leaf[3] ^= 1 << 63,
+    ] {
+        assert!(refused(&|c| {
+            bend(c);
+            c.public.next_state_commit = c.next.commit();
+            c.public.prev_state_commit = c.prev.commit();
+        }));
+    }
+    // Each public digest, and the key.
+    for bend in [
+        (|c: &mut Claim| c.public.enrolled_pk_leaf[0] ^= 1) as fn(&mut Claim),
+        |c| c.public.host_nonce_commit[1] ^= 1,
+        |c| c.public.prev_state_commit[2] ^= 1,
+        |c| c.public.next_state_commit[3] ^= 1,
+        |c| c.public.nullifier[0] ^= 1,
+        |c| c.public.attestation_commit[0] ^= 1,
+        |c| c.public.epoch += 1,
+        |c| c.public.meter_id += 1,
+        |c| c.fac.key.sk[0] ^= 1,
+        |c| c.fac.key.tr[0] ^= 1,
+        |c| c.fac.key.com_a[1] ^= 1,
+        |c| c.fac.key.t1_hash[2] ^= 1,
+        |c| c.samples[40].power ^= 1,
+    ] {
+        assert!(refused(&bend));
+    }
+    // A total that would pass 2^64.
+    assert!(refused(&|c| {
+        c.prev.total_energy = u64::MAX;
+        c.next.total_energy = u64::MAX.wrapping_add(batch_energy(&c.samples));
+        c.public.prev_state_commit = c.prev.commit();
+        c.public.next_state_commit = c.next.commit();
+        c.public.max_total_energy = u64::MAX;
+    }));
 }
 
 #[test]
@@ -123,86 +189,39 @@ fn anti_kleptographic_pq_determinism_and_static_pk_keccak_accounting() {
 }
 
 #[test]
-fn multi_epoch_witness_satisfies_every_gate_pull_and_bus_and_rejects_mutations() {
-    let desc = artifacts::state_chain();
+fn chained_epochs_satisfy_the_circuit_and_forbidden_ones_are_refused_before_proving() {
     let fac = TestFacility::new(7, 3);
     let mut rng = Rng(101);
     let mut state = fac.genesis(&mut rng);
-    let max_energy = 100_000u64;
-    let max_high = 500u64;
-
-    // 3 chained epochs S_0 -> S_1 -> S_2 -> S_3 all satisfy `Witness::check()`.
-    let mut total_e = 0u64;
-    let mut total_h = 0u64;
-    let mut last_witness = None;
-    for ep in 1..=3u64 {
-        let samples = compliant(&mut rng, 128);
-        total_e += batch_energy(&samples);
-        total_h += batch_high_links(&samples);
-        let tw = TransitionWitness {
-            samples,
-            prev_state: state.clone(),
-            next_salt: rng.salt(),
-            meter_key: fac.key.clone(),
-            host_nonce_commit: fac.diode.epoch_nonce_commit(7, ep),
-            max_total_energy: max_energy,
-            max_total_high_links: max_high,
-        };
-        let (pub_stmt, next_state, witness) = build_epoch_witness(desc, &tw).expect("honest epoch witness");
-        check_witness_ideal(&witness).expect("every poly gate, LogUp pull, and LinMem bus must hold");
-        assert_eq!(pub_stmt.epoch, ep);
-        assert_eq!(pub_stmt.prev_state_commit, state.commit());
-        assert_eq!(pub_stmt.next_state_commit, next_state.commit());
-        assert_eq!(next_state.total_energy, total_e);
-        assert_eq!(next_state.total_high_links, total_h);
-        state = next_state;
-        last_witness = Some((witness, total_e));
-    }
-
-    // Mutating a single committed column in an otherwise valid witness breaks the PIOP relation.
-    let (mut tampered, last_e) = last_witness.unwrap();
-    tampered.set("epoch", "next_energy", vec![Fp::new(last_e + 1), Fp::ZERO]).unwrap();
-    assert!(check_witness_ideal(&tampered).is_err(), "tampering next_energy must violate gates/buses");
-
-    // Budget cap violation is rejected before proving.
-    let samples = compliant(&mut rng, 128);
-    let tight = TransitionWitness {
+    let transition = |samples, state: &MeterState, epoch, next_salt, max_total_energy| TransitionWitness {
         samples,
         prev_state: state.clone(),
-        next_salt: rng.salt(),
+        next_salt,
         meter_key: fac.key.clone(),
-        host_nonce_commit: fac.diode.epoch_nonce_commit(7, 4),
-        max_total_energy: state.total_energy, // strictly below next_energy
-        max_total_high_links: max_high,
+        host_nonce_commit: fac.diode.epoch_nonce_commit(7, epoch),
+        max_total_energy,
+        max_total_high_links: 500,
     };
-    assert!(matches!(build_epoch_witness(desc, &tight), Err(StateChainError::BudgetExceeded(_))));
-
-    // Envelope violations (power 201 and 5-run high link) are rejected.
-    let mut over_power = compliant(&mut rng, 128);
-    over_power[17] = Sample { power: 201, link: 0 };
-    let tw_pow = TransitionWitness {
-        samples: over_power,
-        prev_state: state.clone(),
-        next_salt: rng.salt(),
-        meter_key: fac.key.clone(),
-        host_nonce_commit: fac.diode.epoch_nonce_commit(7, 4),
-        max_total_energy: max_energy * 2,
-        max_total_high_links: max_high * 2,
-    };
-    assert!(matches!(build_epoch_witness(desc, &tw_pow), Err(StateChainError::InvalidBatch(_))));
-
-    let mut long_run = compliant(&mut rng, 128);
-    for s in &mut long_run[30..35] {
-        s.link = 200;
+    let (mut energy, mut high) = (0, 0);
+    for epoch in 1..=3u64 {
+        let samples = compliant(&mut rng, 128);
+        energy += batch_energy(&samples);
+        high += batch_high_links(&samples);
+        let tw = transition(samples, &state, epoch, rng.salt(), 100_000);
+        let (public, next, trace) = build_epoch_witness(&tw).expect("honest epoch");
+        assert!(accepts(&public, &trace));
+        assert_eq!((public.epoch, next.total_energy, next.total_high_links), (epoch, energy, high));
+        assert_eq!((public.prev_state_commit, public.next_state_commit), (state.commit(), next.commit()));
+        state = next;
     }
-    let tw_run = TransitionWitness {
-        samples: long_run,
-        prev_state: state,
-        next_salt: rng.salt(),
-        meter_key: fac.key,
-        host_nonce_commit: fac.diode.epoch_nonce_commit(7, 4),
-        max_total_energy: max_energy * 2,
-        max_total_high_links: max_high * 2,
-    };
-    assert!(matches!(build_epoch_witness(desc, &tw_run), Err(StateChainError::InvalidBatch(_))));
+
+    let refused = |samples: Vec<Sample>, cap| build_epoch_witness(&transition(samples, &state, 4, [0; 4], cap)).unwrap_err();
+    let good = compliant(&mut rng, 128);
+    assert!(matches!(refused(good.clone(), state.total_energy), StateChainError::BudgetExceeded(_)));
+    let mut over_power = good.clone();
+    over_power[17] = Sample { power: 201, link: 0 };
+    assert!(matches!(refused(over_power, 200_000), StateChainError::InvalidBatch(_)));
+    let mut long_run = good;
+    long_run[30..35].iter_mut().for_each(|s| s.link = 200);
+    assert!(matches!(refused(long_run, 200_000), StateChainError::InvalidBatch(_)));
 }

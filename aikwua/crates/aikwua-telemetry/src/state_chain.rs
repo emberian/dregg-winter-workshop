@@ -1,45 +1,62 @@
 //! Hiding zero-knowledge cumulative state-chain prover and verifier (`S_{e-1} -> S_e`).
 //!
-//! Proves and verifies the Lean-verified `stateChainDescriptor` (`Aikwua.StateChainDescriptor`,
-//! theorem `stateChainDescriptor_sound`) via `dsig-piop`'s hiding mode (`Libra` + column blinding
-//! + hiding WHIR):
+//! Proves and verifies the Lean word circuit `Aikwua.StateChainSlab.stateChainCircuit`
+//! (theorem `stateChain_sound`) with `dsig-slab`'s hiding prover:
 //!
 //! * **Zero raw telemetry disclosure**: all 128 private samples (`power_i`, `link_i`), previous
 //!   and next cumulative energy and high-link totals, blinding salts, and pre-enrolled PQ key
-//!   preimages (`tr, Com(A), t_1, sk`) live strictly in committed witness columns.
+//!   preimages (`tr, Com(A), t_1, sk`) are private words of the trace.
 //! * **Anti-kleptographic 2-of-2 PQ binding**: binds every epoch's private batch commitment to the
 //!   host boundary diode's `host_nonce_commit` and the meter's pre-enrolled `enrolled_pk_leaf`
 //!   with zero unilateral meter randomness (`Aikwua.AntiKleptoPq.subliminal_channel_capacity_zero`).
-//! * **Deployed two-tier security (`Everyday80` default + `Standard128` reference)**: selects
-//!   WHIR parameters via [`dsig_piop::SecurityTier`], matching
-//!   `Dsig.ConcreteSecurity.SecurityTier` (`aikwua_everyday80_sound` / `aikwua_standard128_sound`).
+//! * **Two tiers** ([`SecurityTier`]): `Everyday80` by default, `Standard128` as the reference
+//!   (`Aikwua.SecurityTiers`).
 
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
-use dsig_field::poseidon2::{RATE, sbox_columns, trace_sbox_columns};
+use dsig_binfield::{BinZkProfile, Destination};
 use dsig_field::rng::XofRng;
-use dsig_field::{Fp, Transcript};
-pub use dsig_piop::SecurityTier;
-use dsig_piop::{
-    PiopDescriptor, PublicInputs, Witness, WitnessError, ZkPiopProof, ZkVerifyError,
-    prove_zk_with_tier, verify_zk_closed_with_tier,
-};
+use dsig_slab::slab_circuit::{SlabCircuitError, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit};
+use dsig_slab::turboshake_block::{self as block, SLOT_WORDS};
 
 use crate::artifacts;
-use crate::batch::{
-    BATCH_BYTES, DEMO_PARAMS, MAX_SAMPLES, Sample, batch_energy, batch_high_links,
-    encode_padded_256, pack_batch_limbs, within,
-};
+use crate::batch::{DEMO_PARAMS, MAX_SAMPLES, Sample, batch_energy, batch_high_links, batch_words, encode, within};
 use crate::pq_meter::{
-    DOM_ATTEST, DOM_ENROLLED_PK, DOM_NULLIFIER, DOM_STATE, Digest4, EnrolledStaticPk,
-    batch_commit_from_bytes, co_committed_attest, epoch_nullifier, fp, poseidon2_hash,
+    ATTEST_TAG, BATCH_TAG, Digest4, ENROLLED_PK_TAG, EnrolledStaticPk, NULLIFIER_TAG, STATE_TAG, Salt, attest_words,
+    batch_blocks, batch_commit, co_committed_attest, epoch_nullifier, nullifier_words,
 };
 
-const PROTOCOL: &[u8] = b"aikwua-state-chain/v2";
+const PROTOCOL: &[u8] = b"aikwua-state-chain/v3";
 
-/// The circuit decomposes the predecessor epoch into three bytes.
+/// Epochs a chain admits: a ledger keeps one nullifier for each.
 pub(crate) const MAX_EPOCH: u64 = 1 << 24;
+
+/// The security level of an epoch's proof.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SecurityTier {
+    /// `2^-80` against `2^40` quantum queries.
+    #[default]
+    Everyday80,
+    /// `2^-128` against `2^64` quantum queries.
+    Standard128,
+}
+
+impl SecurityTier {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Everyday80 => "Everyday80",
+            Self::Standard128 => "Standard128",
+        }
+    }
+
+    fn profile(self) -> BinZkProfile {
+        match self {
+            Self::Everyday80 => BinZkProfile::Everyday80,
+            Self::Standard128 => BinZkProfile::Standard128,
+        }
+    }
+}
 
 /// Private cumulative meter state at the end of an epoch (`Aikwua.StateChain.MeterState`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,35 +66,23 @@ pub struct MeterState {
     pub total_energy: u64,
     pub total_high_links: u64,
     pub enrolled_pk_leaf: Digest4,
-    pub salt: [Fp; 2],
+    pub salt: Salt,
 }
 
 impl MeterState {
     /// Genesis state at epoch 0 (`total_energy = 0`, `total_high_links = 0`).
-    pub fn genesis(meter_id: u32, enrolled_pk_leaf: Digest4, salt: [Fp; 2]) -> Self {
+    pub fn genesis(meter_id: u32, enrolled_pk_leaf: Digest4, salt: Salt) -> Self {
         Self { meter_id, epoch: 0, total_energy: 0, total_high_links: 0, enrolled_pk_leaf, salt }
     }
 
-    /// Poseidon2 state commitment `S_e` (`Aikwua.StateChain.stateCommit`).
+    /// The state commitment `S_e` (`Aikwua.StateChain.stateCommit`).
     pub fn commit(&self) -> Digest4 {
-        poseidon2_hash(&self.commit_rate_inputs())
+        block::hash(STATE_TAG, &self.words())
     }
 
-    pub(crate) fn commit_rate_inputs(&self) -> [Fp; RATE] {
-        [
-            fp(DOM_STATE),
-            fp(self.meter_id as u64),
-            fp(self.epoch),
-            fp(self.total_energy),
-            fp(self.total_high_links),
-            self.enrolled_pk_leaf[0],
-            self.enrolled_pk_leaf[1],
-            self.enrolled_pk_leaf[2],
-            self.enrolled_pk_leaf[3],
-            self.salt[0],
-            self.salt[1],
-            Fp::ZERO,
-        ]
+    fn words(&self) -> Vec<u64> {
+        let counters = [u64::from(self.meter_id), self.epoch, self.total_energy, self.total_high_links];
+        [counters, self.enrolled_pk_leaf, self.salt].concat()
     }
 }
 
@@ -98,25 +103,19 @@ pub struct StateChainPublic {
 }
 
 impl StateChainPublic {
-    /// Bind the 24 public statement columns on row 0 of `"epoch"` (row 1 is inactive padding `0`).
-    pub fn to_public_inputs<'d>(&self, desc: &'d PiopDescriptor) -> Result<PublicInputs<'d>, WitnessError> {
-        let mut p = PublicInputs::new(desc);
-        let mut set1 = |col: &str, v: Fp| -> Result<(), WitnessError> {
-            p.set("epoch", col, vec![v, Fp::ZERO])
-        };
-        set1("meter_id", fp(self.meter_id as u64))?;
-        set1("epoch", fp(self.epoch))?;
-        set1("max_energy", fp(self.max_total_energy))?;
-        set1("max_high", fp(self.max_total_high_links))?;
-        for i in 0..4 {
-            set1(&format!("pk_leaf_{i}"), self.enrolled_pk_leaf[i])?;
-            set1(&format!("hnonce_{i}"), self.host_nonce_commit[i])?;
-            set1(&format!("prev_st_{i}"), self.prev_state_commit[i])?;
-            set1(&format!("next_st_{i}"), self.next_state_commit[i])?;
-            set1(&format!("nul_{i}"), self.nullifier[i])?;
-            set1(&format!("attest_{i}"), self.attestation_commit[i])?;
-        }
-        Ok(p)
+    /// The circuit's public words (`Aikwua.StateChainSlab.publicOf`).
+    pub fn words(&self) -> Vec<u64> {
+        let scalars = [u64::from(self.meter_id), self.epoch, self.max_total_energy, self.max_total_high_links];
+        [
+            scalars,
+            self.enrolled_pk_leaf,
+            self.host_nonce_commit,
+            self.prev_state_commit,
+            self.next_state_commit,
+            self.nullifier,
+            self.attestation_commit,
+        ]
+        .concat()
     }
 }
 
@@ -125,7 +124,7 @@ impl StateChainPublic {
 pub struct TransitionWitness {
     pub samples: Vec<Sample>,
     pub prev_state: MeterState,
-    pub next_salt: [Fp; 2],
+    pub next_salt: Salt,
     pub meter_key: EnrolledStaticPk,
     pub host_nonce_commit: Digest4,
     pub max_total_energy: u64,
@@ -137,8 +136,9 @@ pub struct TransitionWitness {
 pub enum StateChainError {
     InvalidBatch(&'static str),
     BudgetExceeded(&'static str),
-    Witness(WitnessError),
-    Verify(ZkVerifyError),
+    /// The circuit refuses the trace.
+    Witness(SlabCircuitError),
+    Verify(SlabCircuitError),
     ChainMismatch(&'static str),
     ReplayedNullifier,
 }
@@ -160,374 +160,135 @@ impl Timings {
 #[derive(Clone, Debug)]
 pub struct StateChainProof {
     pub tier: SecurityTier,
-    pub piop: ZkPiopProof,
+    pub proof: SlabCircuitProof,
 }
 
 impl StateChainProof {
     pub fn byte_len(&self) -> usize {
-        self.piop.to_bytes().len()
+        self.proof.to_bytes().len()
     }
 }
 
-/// Construct the public statement, successor private state, and full PIOP witness for one epoch.
-pub fn build_epoch_witness<'d>(
-    desc: &'d PiopDescriptor,
-    tw: &TransitionWitness,
-) -> Result<(StateChainPublic, MeterState, Witness<'d>), StateChainError> {
+const PUBLIC_WORDS: usize = 28;
+const HASHES: usize = 9;
+
+/// The trace of `Aikwua.StateChainSlab.stateChainCircuit`, in the order Lean's builder sets its words
+/// aside. Nothing is checked here: a claim that is not a valid transition gives a trace the circuit
+/// refuses.
+pub fn epoch_trace(
+    public: &StateChainPublic,
+    samples: &[Sample],
+    prev: &MeterState,
+    next: &MeterState,
+    key: &EnrolledStaticPk,
+) -> Vec<u64> {
+    let mut w = public.words();
+    let words = batch_words(samples);
+    let (blocks, batch) = batch_blocks(public.meter_id, public.epoch, &words);
+    let attest = attest_words(key.sk, public.host_nonce_commit, batch, public.epoch, public.meter_id);
+    let nullifier = nullifier_words(public.meter_id, public.epoch, key.sk, prev.salt);
+    w.resize(PUBLIC_WORDS + HASHES * SLOT_WORDS, 0);
+    let mut slots = w[PUBLIC_WORDS..].chunks_exact_mut(SLOT_WORDS);
+    let mut hash = |tag: &[u8], words: &[u64]| block::fill(slots.next().unwrap(), tag, words);
+    hash(STATE_TAG, &prev.words());
+    hash(STATE_TAG, &next.words());
+    hash(NULLIFIER_TAG, &nullifier);
+    hash(ENROLLED_PK_TAG, &key.leaf_words());
+    hash(ATTEST_TAG, &attest);
+    for input in &blocks {
+        hash(BATCH_TAG, input);
+    }
+
+    w.extend(words);
+    w.extend([prev.epoch, prev.total_energy, prev.total_high_links]);
+    for part in [&prev.salt[..], &next.salt, &key.tr, &key.com_a, &key.t1_hash, &key.sk] {
+        w.extend(part);
+    }
+    let (cap, cut) = (u64::from(DEMO_PARAMS.power_cap), u64::from(DEMO_PARAMS.link_high) + 1);
+    w.extend([0, 1, cap, cut]);
+    let (mut energy, mut high, mut run) = (prev.total_energy, prev.total_high_links, 0u64);
+    let mut bytes = encode(samples);
+    bytes.resize(2 * MAX_SAMPLES, 0);
+    for sample in bytes.chunks_exact(2) {
+        let (power, link) = (u64::from(sample[0]), u64::from(sample[1]));
+        let flag = u64::from(link >= cut);
+        energy = energy.wrapping_add(power);
+        high = high.wrapping_add(flag);
+        run = (flag * 0x1f) & (run << 1 ^ 1);
+        w.extend([power, link, at_most(power, cap), flag, at_most(cut, link), energy, high, run]);
+    }
+    w.extend([at_most(energy, public.max_total_energy), at_most(high, public.max_total_high_links)]);
+    w
+}
+
+/// The carries of `b + !a + 1`, whose last is one exactly when `a <= b` (`SlabDsl.assertLeW`).
+fn at_most(a: u64, b: u64) -> u64 {
+    let into = !a ^ b ^ b.wrapping_sub(a);
+    (!a & b) | ((!a ^ b) & into)
+}
+
+/// The public statement, successor private state and trace of one epoch.
+pub fn build_epoch_witness(tw: &TransitionWitness) -> Result<(StateChainPublic, MeterState, Vec<u64>), StateChainError> {
     if tw.samples.is_empty() || tw.samples.len() > MAX_SAMPLES {
         return Err(StateChainError::InvalidBatch("sample count must be in 1..=128"));
     }
     if !within(&DEMO_PARAMS, &tw.samples) {
         return Err(StateChainError::InvalidBatch("samples violate Aikwua.Envelope.Within"));
     }
-    if tw.meter_key.meter_id != tw.prev_state.meter_id {
+    let (prev, key) = (&tw.prev_state, &tw.meter_key);
+    if key.meter_id != prev.meter_id {
         return Err(StateChainError::InvalidBatch("meter_id mismatch between key and state"));
     }
-    let pk_leaf = tw.meter_key.pk_leaf();
-    if pk_leaf != tw.prev_state.enrolled_pk_leaf {
+    if key.pk_leaf() != prev.enrolled_pk_leaf {
         return Err(StateChainError::InvalidBatch("enrolled_pk_leaf mismatch"));
     }
-
-    if tw.prev_state.epoch >= MAX_EPOCH {
-        return Err(StateChainError::BudgetExceeded("previous epoch must fit in 24 bits"));
+    if prev.epoch >= MAX_EPOCH {
+        return Err(StateChainError::BudgetExceeded("epoch chain exhausted"));
     }
-    let epoch = tw.prev_state.epoch + 1;
-    let b_energy = batch_energy(&tw.samples);
-    let b_high = batch_high_links(&tw.samples);
-    let next_energy = tw.prev_state.total_energy + b_energy;
-    let next_high = tw.prev_state.total_high_links + b_high;
-    if next_energy > tw.max_total_energy || tw.prev_state.total_energy >= (1 << 24) {
-        return Err(StateChainError::BudgetExceeded("cumulative energy cap exceeded"));
-    }
-    if next_high > tw.max_total_high_links || tw.prev_state.total_high_links >= (1 << 16) {
-        return Err(StateChainError::BudgetExceeded("cumulative high-link cap exceeded"));
-    }
-    let energy_slack = tw.max_total_energy - next_energy;
-    let high_slack = tw.max_total_high_links - next_high;
-    if energy_slack >= (1 << 24) || high_slack >= (1 << 16) {
-        return Err(StateChainError::BudgetExceeded("slack exceeds byte-decomposition bound"));
-    }
-
-    let next_state = MeterState {
-        meter_id: tw.prev_state.meter_id,
-        epoch,
-        total_energy: next_energy,
-        total_high_links: next_high,
-        enrolled_pk_leaf: pk_leaf,
+    let within_budget = |total: u64, more: u64, cap: u64| total.checked_add(more).filter(|&sum| sum <= cap);
+    let next = MeterState {
+        epoch: prev.epoch + 1,
+        total_energy: within_budget(prev.total_energy, batch_energy(&tw.samples), tw.max_total_energy)
+            .ok_or(StateChainError::BudgetExceeded("cumulative energy cap exceeded"))?,
+        total_high_links: within_budget(prev.total_high_links, batch_high_links(&tw.samples), tw.max_total_high_links)
+            .ok_or(StateChainError::BudgetExceeded("cumulative high-link cap exceeded"))?,
         salt: tw.next_salt,
+        ..prev.clone()
     };
-
-    let bytes: [u8; BATCH_BYTES] = encode_padded_256(&tw.samples);
-    let limbs = pack_batch_limbs(&bytes);
-    let (bcommit, sponge_inputs, sponge_outputs) =
-        batch_commit_from_bytes(tw.prev_state.meter_id, epoch, &bytes);
-    let prev_commit = tw.prev_state.commit();
-    let next_commit = next_state.commit();
-    let nul = epoch_nullifier(tw.prev_state.meter_id, epoch, tw.meter_key.sk, tw.prev_state.salt);
-    let attest = co_committed_attest(
-        tw.meter_key.sk,
-        tw.host_nonce_commit,
-        bcommit,
-        epoch,
-        tw.prev_state.meter_id,
-    );
-
+    let batch = batch_commit(prev.meter_id, next.epoch, &tw.samples);
     let public = StateChainPublic {
-        meter_id: tw.prev_state.meter_id,
-        epoch,
+        meter_id: prev.meter_id,
+        epoch: next.epoch,
         max_total_energy: tw.max_total_energy,
         max_total_high_links: tw.max_total_high_links,
-        enrolled_pk_leaf: pk_leaf,
+        enrolled_pk_leaf: prev.enrolled_pk_leaf,
         host_nonce_commit: tw.host_nonce_commit,
-        prev_state_commit: prev_commit,
-        next_state_commit: next_commit,
-        nullifier: nul,
-        attestation_commit: attest,
+        prev_state_commit: prev.commit(),
+        next_state_commit: next.commit(),
+        nullifier: epoch_nullifier(prev.meter_id, next.epoch, key.sk, prev.salt),
+        attestation_commit: co_committed_attest(key.sk, tw.host_nonce_commit, batch, next.epoch, prev.meter_id),
     };
-
-    let witness = synthesize_piop_witness(
-        desc,
-        &public,
-        &tw.prev_state,
-        &next_state,
-        &tw.meter_key,
-        &bytes,
-        &limbs,
-        b_energy,
-        b_high,
-        energy_slack,
-        high_slack,
-        bcommit,
-        &sponge_inputs,
-        &sponge_outputs,
-    )
-    .map_err(StateChainError::Witness)?;
-
-    Ok((public, next_state, witness))
+    let trace = epoch_trace(&public, &tw.samples, prev, &next, key);
+    Ok((public, next, trace))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn synthesize_piop_witness<'d>(
-    desc: &'d PiopDescriptor,
-    public: &StateChainPublic,
-    prev_state: &MeterState,
-    next_state: &MeterState,
-    meter_key: &EnrolledStaticPk,
-    bytes: &[u8; BATCH_BYTES],
-    limbs: &[u64; 64],
-    b_energy: u64,
-    b_high: u64,
-    energy_slack: u64,
-    high_slack: u64,
-    bcommit: Digest4,
-    sponge_inputs: &[[Fp; RATE]],
-    sponge_outputs: &[Digest4],
-) -> Result<Witness<'d>, WitnessError> {
-    let mut w = Witness::new(desc);
-
-    // 1. Read the preprocessed DFA delta table directly from the Lean-emitted descriptor.
-    let (_, delta_t) = desc.table("delta").expect("delta table");
-    let get_pre = |name: &str| -> Vec<u64> {
-        let (ci, _) = delta_t.column(name).expect("delta col");
-        delta_t.preprocessed_values(ci).expect("preprocessed").iter().map(|v| v.value()).collect()
-    };
-    let d_src = get_pre("src");
-    let d_sym = get_pre("sym");
-    let d_dst = get_pre("dst");
-    let d_acc = get_pre("acc");
-    let mut delta_mult = vec![0u64; 4096];
-    let mut byte_mult = vec![0u64; 256];
-
-    // 2. Populate `"steps"` (256 rows).
-    let mut sym_col = Vec::with_capacity(256);
-    let mut state_col = Vec::with_capacity(256);
-    let mut next_state_col = Vec::with_capacity(256);
-    let mut is_acc_col = Vec::with_capacity(256);
-    let mut is_high_col = Vec::with_capacity(256);
-    let mut high_slack_col = Vec::with_capacity(256);
-    let mut cum_energy_col = Vec::with_capacity(256);
-    let mut next_energy_col = Vec::with_capacity(256);
-    let mut cum_high_col = Vec::with_capacity(256);
-    let mut next_high_col = Vec::with_capacity(256);
-    let mut pack_acc_col = Vec::with_capacity(256);
-    let mut next_pack_col = Vec::with_capacity(256);
-
-    let mut cur_state = 0usize;
-    let mut cur_energy = 0u64;
-    let mut cur_high = 0u64;
-    let mut cur_pack = 0u64;
-    for r in 0..256usize {
-        let sym = bytes[r] as usize;
-        let idx = cur_state * 256 + sym;
-        debug_assert_eq!(d_src[idx] as usize, cur_state);
-        debug_assert_eq!(d_sym[idx] as usize, sym);
-        let nxt_state = d_dst[idx] as usize;
-        let acc = d_acc[idx];
-        delta_mult[idx] += 1;
-
-        let is_power = r % 2 == 0;
-        let is_link = r % 2 == 1;
-        let is_high = u64::from(is_link && sym > DEMO_PARAMS.link_high as usize);
-        let h_slack = if is_link {
-            if is_high == 1 { (sym - 65) as u64 } else { (64 - sym) as u64 }
-        } else {
-            0
-        };
-        byte_mult[h_slack as usize] += 1;
-
-        let nxt_energy = cur_energy + if is_power { sym as u64 } else { 0 };
-        let nxt_high = cur_high + is_high;
-        let scale = match r % 4 {
-            0 => 1u64,
-            1 => 256,
-            2 => 65_536,
-            _ => 16_777_216,
-        };
-        let nxt_pack = if r % 4 == 0 { 0 } else { cur_pack } + scale * (sym as u64);
-
-        sym_col.push(fp(sym as u64));
-        state_col.push(fp(cur_state as u64));
-        next_state_col.push(fp(nxt_state as u64));
-        is_acc_col.push(fp(acc));
-        is_high_col.push(fp(is_high));
-        high_slack_col.push(fp(h_slack));
-        cum_energy_col.push(fp(cur_energy));
-        next_energy_col.push(fp(nxt_energy));
-        cum_high_col.push(fp(cur_high));
-        next_high_col.push(fp(nxt_high));
-        pack_acc_col.push(fp(cur_pack));
-        next_pack_col.push(fp(nxt_pack));
-
-        cur_state = nxt_state;
-        cur_energy = nxt_energy;
-        cur_high = nxt_high;
-        cur_pack = nxt_pack;
-    }
-
-    w.set("steps", "sym", sym_col)?;
-    w.set("steps", "state", state_col)?;
-    w.set("steps", "next_state", next_state_col)?;
-    w.set("steps", "is_acc_dst", is_acc_col)?;
-    w.set("steps", "is_high", is_high_col)?;
-    w.set("steps", "high_slack", high_slack_col)?;
-    w.set("steps", "cum_energy", cum_energy_col)?;
-    w.set("steps", "next_energy", next_energy_col)?;
-    w.set("steps", "cum_high", cum_high_col)?;
-    w.set("steps", "next_high", next_high_col)?;
-    w.set("steps", "pack_acc", pack_acc_col)?;
-    w.set("steps", "next_pack", next_pack_col)?;
-    w.set("delta", "mult", delta_mult.into_iter().map(fp).collect())?;
-
-    // 3. Populate `"epoch"` (2 rows: row 0 active, row 1 zero).
-    let mut set_ep = |col: &str, v: Fp| -> Result<(), WitnessError> {
-        w.set("epoch", col, vec![v, Fp::ZERO])
-    };
-    set_ep("meter_id", fp(public.meter_id as u64))?;
-    set_ep("epoch", fp(public.epoch))?;
-    set_ep("max_energy", fp(public.max_total_energy))?;
-    set_ep("max_high", fp(public.max_total_high_links))?;
-    for i in 0..4 {
-        set_ep(&format!("pk_leaf_{i}"), public.enrolled_pk_leaf[i])?;
-        set_ep(&format!("hnonce_{i}"), public.host_nonce_commit[i])?;
-        set_ep(&format!("prev_st_{i}"), public.prev_state_commit[i])?;
-        set_ep(&format!("next_st_{i}"), public.next_state_commit[i])?;
-        set_ep(&format!("nul_{i}"), public.nullifier[i])?;
-        set_ep(&format!("attest_{i}"), public.attestation_commit[i])?;
-        set_ep(&format!("bcommit_{i}"), bcommit[i])?;
-    }
-    set_ep("prev_epoch", fp(prev_state.epoch))?;
-    set_ep("prev_energy", fp(prev_state.total_energy))?;
-    set_ep("prev_high", fp(prev_state.total_high_links))?;
-    set_ep("batch_energy", fp(b_energy))?;
-    set_ep("batch_high", fp(b_high))?;
-    set_ep("next_energy", fp(next_state.total_energy))?;
-    set_ep("next_high", fp(next_state.total_high_links))?;
-    set_ep("energy_slack", fp(energy_slack))?;
-    set_ep("high_slack", fp(high_slack))?;
-    set_ep("prev_salt_0", prev_state.salt[0])?;
-    set_ep("prev_salt_1", prev_state.salt[1])?;
-    set_ep("next_salt_0", next_state.salt[0])?;
-    set_ep("next_salt_1", next_state.salt[1])?;
-    set_ep("tr_0", meter_key.tr[0])?;
-    set_ep("tr_1", meter_key.tr[1])?;
-    set_ep("com_a_0", meter_key.com_a[0])?;
-    set_ep("com_a_1", meter_key.com_a[1])?;
-    set_ep("t1_0", meter_key.t1_hash[0])?;
-    set_ep("t1_1", meter_key.t1_hash[1])?;
-    set_ep("sk_0", meter_key.sk[0])?;
-    set_ep("sk_1", meter_key.sk[1])?;
-
-    let mut push_byte = |col: &str, b: u64| -> Result<(), WitnessError> {
-        byte_mult[b as usize] += 1;
-        w.set("epoch", col, vec![fp(b), Fp::ZERO])
-    };
-    for i in 0..3 {
-        push_byte(&format!("pe_{i}"), (prev_state.total_energy >> (8 * i)) & 0xff)?;
-        push_byte(&format!("es_{i}"), (energy_slack >> (8 * i)) & 0xff)?;
-        push_byte(&format!("ep_{i}"), (prev_state.epoch >> (8 * i)) & 0xff)?;
-    }
-    for i in 0..2 {
-        push_byte(&format!("ph_{i}"), (prev_state.total_high_links >> (8 * i)) & 0xff)?;
-        push_byte(&format!("hs_{i}"), (high_slack >> (8 * i)) & 0xff)?;
-    }
-    w.set("byte_range", "mult", byte_mult.into_iter().map(fp).collect())?;
-
-    // 4. Populate `"sponge"` (8 rows).
-    for i in 0..4 {
-        let hin: Vec<Fp> = (0..8).map(|k| sponge_inputs[k][i]).collect();
-        let hout: Vec<Fp> = (0..8).map(|k| sponge_outputs[k][i]).collect();
-        w.set("sponge", &format!("h_in_{i}"), hin)?;
-        w.set("sponge", &format!("h_out_{i}"), hout)?;
-    }
-    for j in 0..8 {
-        let col: Vec<Fp> = (0..8).map(|k| fp(limbs[8 * k + j])).collect();
-        w.set("sponge", &format!("limb_{j}"), col)?;
-    }
-
-    // 5. Populate `"perm"` (16 rows: 13 active Poseidon2 permutations + 3 zero padding rows).
-    let mut perm_inputs = vec![[Fp::ZERO; RATE]; 16];
-    perm_inputs[0] = prev_state.commit_rate_inputs();
-    perm_inputs[1] = next_state.commit_rate_inputs();
-    perm_inputs[2] = [
-        fp(DOM_NULLIFIER),
-        fp(public.meter_id as u64),
-        fp(public.epoch),
-        meter_key.sk[0],
-        meter_key.sk[1],
-        prev_state.salt[0],
-        prev_state.salt[1],
-        Fp::ZERO,
-        Fp::ZERO,
-        Fp::ZERO,
-        Fp::ZERO,
-        Fp::ZERO,
-    ];
-    perm_inputs[3] = [
-        fp(DOM_ENROLLED_PK),
-        fp(public.meter_id as u64),
-        meter_key.tr[0],
-        meter_key.tr[1],
-        meter_key.com_a[0],
-        meter_key.com_a[1],
-        meter_key.t1_hash[0],
-        meter_key.t1_hash[1],
-        meter_key.sk[0],
-        meter_key.sk[1],
-        Fp::ZERO,
-        Fp::ZERO,
-    ];
-    for k in 0..8 {
-        perm_inputs[4 + k] = sponge_inputs[k];
-    }
-    let lane11 = fp(public.epoch) + fp(16_777_216) * fp(public.meter_id as u64);
-    perm_inputs[12] = [
-        fp(DOM_ATTEST),
-        meter_key.sk[0],
-        meter_key.sk[1],
-        public.host_nonce_commit[0],
-        public.host_nonce_commit[1],
-        public.host_nonce_commit[2],
-        public.host_nonce_commit[3],
-        bcommit[0],
-        bcommit[1],
-        bcommit[2],
-        bcommit[3],
-        lane11,
-    ];
-
-    for i in 0..RATE {
-        let col: Vec<Fp> = perm_inputs.iter().map(|row| row[i]).collect();
-        w.set("perm", &format!("in_{i}"), col)?;
-    }
-    let sbox_vals = trace_sbox_columns(&perm_inputs);
-    for (name, col) in sbox_columns().iter().zip(sbox_vals) {
-        w.set("perm", name, col)?;
-    }
-
-    Ok(w)
-}
-
-/// Prove one hiding cumulative state-chain transition at `tier` (`SecurityTier::Everyday80` default
-/// or `SecurityTier::Standard128` reference).
+/// Prove one hiding cumulative state-chain transition at `tier`.
 pub fn prove_epoch(
     tw: &TransitionWitness,
     tier: SecurityTier,
     rng_seed: [u8; 32],
 ) -> Result<(StateChainPublic, MeterState, StateChainProof, Timings), StateChainError> {
-    let desc = artifacts::state_chain();
-    let t0 = Instant::now();
-    let (public, next_state, witness) = build_epoch_witness(desc, tw)?;
-    let t_witness = t0.elapsed();
+    let circuit = artifacts::state_chain();
+    let start = Instant::now();
+    let (public, next, trace) = build_epoch_witness(tw)?;
+    let witness = start.elapsed();
 
-    let t1 = Instant::now();
+    let start = Instant::now();
     let mut rng = XofRng::from_seed(rng_seed);
-    let mut transcript = Transcript::new(PROTOCOL);
-    let (piop, obligations) =
-        prove_zk_with_tier(&witness, tier, &mut rng, &mut transcript).map_err(StateChainError::Witness)?;
-    debug_assert!(obligations.is_empty(), "stateChainDescriptor has zero Keccak obligations");
-    let t_prove = t1.elapsed();
-
-    Ok((public, next_state, StateChainProof { tier, piop }, Timings { witness: t_witness, prove: t_prove }))
+    let proof =
+        prove_slab_circuit(circuit, &public.words(), &trace, PROTOCOL, tier.profile(), Destination::Offchain, &mut rng)
+            .map_err(StateChainError::Witness)?;
+    Ok((public, next, StateChainProof { tier, proof }, Timings { witness, prove: start.elapsed() }))
 }
 
 /// Verify one hiding cumulative state-chain transition proof at `expected_tier`.
@@ -536,10 +297,8 @@ pub fn verify_epoch(
     proof: &StateChainProof,
     expected_tier: SecurityTier,
 ) -> Result<(), StateChainError> {
-    let desc = artifacts::state_chain();
-    let pub_inputs = public.to_public_inputs(desc).map_err(StateChainError::Witness)?;
-    let mut transcript = Transcript::new(PROTOCOL);
-    verify_zk_closed_with_tier(&pub_inputs, &proof.piop, expected_tier, &mut transcript)
+    let circuit = artifacts::state_chain();
+    verify_slab_circuit(circuit, &public.words(), PROTOCOL, expected_tier.profile(), Destination::Offchain, &proof.proof)
         .map_err(StateChainError::Verify)
 }
 
@@ -556,7 +315,7 @@ pub struct EpochLedger {
     // Keep exact set membership. The epoch is one input of a digest with
     // private key and salt. Monotone epoch numbers do not imply distinct
     // digests. At most MAX_EPOCH entries can be admitted from genesis.
-    seen_nullifiers: HashSet<[u64; 4]>,
+    seen_nullifiers: HashSet<Digest4>,
 }
 
 impl EpochLedger {
@@ -616,15 +375,14 @@ impl EpochLedger {
         if public.host_nonce_commit != expected_host_nonce_commit {
             return Err(StateChainError::ChainMismatch("host_nonce_commit mismatch"));
         }
-        let nul_key = public.nullifier.map(Fp::value);
-        if self.seen_nullifiers.contains(&nul_key) {
+        if self.seen_nullifiers.contains(&public.nullifier) {
             return Err(StateChainError::ReplayedNullifier);
         }
         verify_epoch(public, proof, self.expected_tier)
     }
 
     pub(crate) fn record_verified(&mut self, public: &StateChainPublic) {
-        self.seen_nullifiers.insert(public.nullifier.map(Fp::value));
+        self.seen_nullifiers.insert(public.nullifier);
         self.current_epoch = public.epoch;
         self.current_state_commit = public.next_state_commit;
     }

@@ -12,4 +12,5 @@ publish = false
 dsig-field = { path = "../../../dsig-v2/crates/dsig-field", features = ["std"] }
 dsig-piop = { path = "../../../dsig-v2/crates/dsig-piop" }
 dsig-realcrypto = { path = "../../../dsig-v2/crates/dsig-realcrypto" }
-dsig-whir = { path = "../../../dsig-v2/crates/dsig-whir" }
+dsig-binfield = { path = "../../../dsig-v2/crates/dsig-binfield" }
+dsig-slab = { path = "../../../dsig-v2/crates/dsig-slab" }

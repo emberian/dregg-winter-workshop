@@ -234,7 +234,7 @@ dreggference/web/public/*.wasm
 /solana-lift/artifacts/slot482658242/tx14_run0_inst3.lanes
 /solana-lift/artifacts/slot482658242/tx14_run0.links
 /solana-lift/artifacts/slot482658242/tx14_run0.input
-/aikwua/crates/aikwua-telemetry/artifacts/state_chain.dsig.cbor
+/aikwua/crates/aikwua-telemetry/artifacts/state_chain.slbc
 /aikwua/crates/aikwua-telemetry/artifacts/envelope.dsig.cbor
 /consensus/compiler/receipt_activity.table
 /consensus/research/epoch/quorum/fixture.json

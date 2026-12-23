@@ -1,4 +1,4 @@
-import Dsig.Emit.GuardrailDescriptor
+import Dsig.Compiler.SlabDsl
 
 /-! # `Aikwua.AntiKleptoPq`: Anti-Kleptographic Post-Quantum Meter Attestation
 
@@ -18,14 +18,12 @@ Formalizes two core mechanisms for treaty telemetry verification:
    (`subliminal_channel_capacity_zero`), contrasted with a falsifier for randomized signing
    (`randomized_signing_admits_subliminal_choice`).
 
-Deployed WHIR security tiers (`Everyday80` default + `Standard128` reference) are formalized in
-`Aikwua.SecurityTiers`.
+Every hash is one block of `TurboSHAKE256` over a seven-byte tag and 64-bit words, 32 bytes out.
 -/
 
 namespace Aikwua.AntiKleptoPq
 
-open Dsig.Emit.Guardrail (permuteNat)
-open Dsig.Piop (p61)
+open Dsig.Compiler.SlabDsl (turboShake1Block32)
 
 set_option autoImplicit false
 
@@ -63,68 +61,60 @@ theorem staticPk_keccak_reduction :
 
 /-! ## 2. Pre-Enrolled Static-`pk` Leaf & Co-Committed Deterministic Attestation -/
 
-/-- Domain separation constants (`< 2^56 < p61`). -/
-def domState : Nat := 0x01414b575f5354
-def domNullifier : Nat := 0x02414b575f4e4c
-def domEnrolledPk : Nat := 0x03414b575f504b
-def domBatch : Nat := 0x04414b575f4243
-def domAttest : Nat := 0x05414b575f4154
+/-- 32 bytes as four little-endian words. -/
+abbrev Digest := List (BitVec 64)
 
-/-- Canonical 4-limb Poseidon2 hash over 12 rate limbs (matching `Dsig.Emit.Guardrail.permuteNat`). -/
-def poseidonHashNat (rate12 : List Nat) : List Nat :=
-  let padded := (List.range 12).map (fun i => rate12.getD i 0 % p61) ++ [0, 0, 0, 0]
-  (permuteNat padded).take 4
+/-- What one hash reads: its tag and its words. -/
+abbrev Query := List UInt8 × List (BitVec 64)
+
+/-- One-block `TurboSHAKE256(tag ‖ words)`, 32 bytes. -/
+def tsHash (q : Query) : Digest := turboShake1Block32 q.1 q.2
+
+/-- `"AKW3STA"`, `"AKW3NUL"`, `"AKW3KEY"`, `"AKW3BAT"`, `"AKW3ATT"`: a state's commitment, an epoch's
+nullifier, an enrolled key's leaf, a batch's chain and an attestation. -/
+def stateTag : List UInt8 := [0x41, 0x4B, 0x57, 0x33, 0x53, 0x54, 0x41]
+def nullifierTag : List UInt8 := [0x41, 0x4B, 0x57, 0x33, 0x4E, 0x55, 0x4C]
+def enrolledPkTag : List UInt8 := [0x41, 0x4B, 0x57, 0x33, 0x4B, 0x45, 0x59]
+def batchTag : List UInt8 := [0x41, 0x4B, 0x57, 0x33, 0x42, 0x41, 0x54]
+def attestTag : List UInt8 := [0x41, 0x4B, 0x57, 0x33, 0x41, 0x54, 0x54]
 
 /-- Pre-enrolled static-`pk` ML-DSA-65 registry record `(tr, Com(A), t_1)` paired with the meter's
-enrolled identity secret `sk` (`2` field limbs). -/
+enrolled identity secret `sk`. -/
 structure EnrolledMeterKey where
   meterId : Nat
-  /-- First two field limbs of `tr = SHAKE256(pk, 64)`. -/
-  tr0 : Nat
-  tr1 : Nat
-  /-- First two field limbs of `Com(A) = Poseidon2(ExpandA(rho))`. -/
-  comA0 : Nat
-  comA1 : Nat
-  /-- First two field limbs of `Poseidon2(t_1)`. -/
-  t1_0 : Nat
-  t1_1 : Nat
-  /-- Meter hardware-enclave secret key limbs. -/
-  sk0 : Nat
-  sk1 : Nat
+  /-- Digest of `tr = SHAKE256(pk, 64)`. -/
+  tr : Digest
+  /-- Digest of `ExpandA(rho)`. -/
+  comA : Digest
+  /-- Digest of the encoded `t_1`. -/
+  t1 : Digest
+  /-- The meter's enclave secret: 192 bits. -/
+  sk : List (BitVec 64)
   deriving DecidableEq, Repr
 
 /-- Public registry leaf committed once at meter enrollment. -/
-def enrolledPkLeaf (k : EnrolledMeterKey) : List Nat :=
-  poseidonHashNat
-    [domEnrolledPk, k.meterId, k.tr0, k.tr1, k.comA0, k.comA1, k.t1_0, k.t1_1, k.sk0, k.sk1, 0, 0]
+def enrolledPkLeaf (k : EnrolledMeterKey) : Digest :=
+  tsHash (enrolledPkTag, BitVec.ofNat 64 k.meterId :: (k.tr ++ k.comA ++ k.t1 ++ k.sk))
 
 /-- Deterministic 2-of-2 co-committed PQ attestation digest: binds the meter's enrolled key `sk`,
 the host boundary diode's fresh commitment `hostNonceCommit`, the private batch commitment
 `batchCommit`, `epoch`, and `meterId` with zero meter-chosen per-signature randomness. -/
-def coCommittedAttest (sk0 sk1 : Nat) (hostNonceCommit batchCommit : List Nat)
-    (epoch meterId : Nat) : List Nat :=
-  poseidonHashNat
-    [domAttest, sk0, sk1,
-     hostNonceCommit.getD 0 0, hostNonceCommit.getD 1 0,
-     hostNonceCommit.getD 2 0, hostNonceCommit.getD 3 0,
-     batchCommit.getD 0 0, batchCommit.getD 1 0,
-     batchCommit.getD 2 0, batchCommit.getD 3 0,
-     (epoch + meterId * 16777216) % p61]
+def coCommittedAttest (sk : List (BitVec 64)) (hostNonceCommit batchCommit : Digest) (epoch meterId : Nat) : Digest :=
+  tsHash (attestTag, sk ++ hostNonceCommit ++ batchCommit ++ [BitVec.ofNat 64 epoch, BitVec.ofNat 64 meterId])
 
 /-- Validity predicate for a co-committed deterministic attestation. -/
-def ValidCoCommittedAttest (sk0 sk1 : Nat) (hostNonceCommit batchCommit : List Nat)
-    (epoch meterId : Nat) (tag : List Nat) : Prop :=
-  tag = coCommittedAttest sk0 sk1 hostNonceCommit batchCommit epoch meterId
+def ValidCoCommittedAttest (sk : List (BitVec 64)) (hostNonceCommit batchCommit : Digest)
+    (epoch meterId : Nat) (tag : Digest) : Prop :=
+  tag = coCommittedAttest sk hostNonceCommit batchCommit epoch meterId
 
 /-- **Zero Subliminal Channel Capacity Theorem:**
 For fixed `(sk, hostNonceCommit, batchCommit, epoch, meterId)`, any two valid co-committed
 attestations are identical (`tag₁ = tag₂`), leaving zero bits of unilateral subliminal bandwidth
 for Young–Yung kleptographic exfiltration. -/
-theorem subliminal_channel_capacity_zero (sk0 sk1 : Nat)
-    (hostNonceCommit batchCommit : List Nat) (epoch meterId : Nat)
-    (tag1 tag2 : List Nat)
-    (h1 : ValidCoCommittedAttest sk0 sk1 hostNonceCommit batchCommit epoch meterId tag1)
-    (h2 : ValidCoCommittedAttest sk0 sk1 hostNonceCommit batchCommit epoch meterId tag2) :
+theorem subliminal_channel_capacity_zero (sk : List (BitVec 64))
+    (hostNonceCommit batchCommit : Digest) (epoch meterId : Nat) (tag1 tag2 : Digest)
+    (h1 : ValidCoCommittedAttest sk hostNonceCommit batchCommit epoch meterId tag1)
+    (h2 : ValidCoCommittedAttest sk hostNonceCommit batchCommit epoch meterId tag2) :
     tag1 = tag2 := by
   rw [h1, h2]
 

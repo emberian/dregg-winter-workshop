@@ -6,13 +6,10 @@
 //! worker signatures, authority and any required court openings separately.
 
 use crate::SecurityTier;
-use crate::pq_meter::{Digest4, fp};
+use crate::pq_meter::Digest4;
 use crate::state_chain::{EpochLedger, StateChainError, StateChainProof, StateChainPublic};
-use dsig_field::{
-    Fp,
-    keccak::{sha3_256_parts, shake256_parts},
-};
-use dsig_piop::ZkPiopProof;
+use dsig_field::keccak::{sha3_256_parts, shake256_parts};
+use dsig_slab::slab_circuit::SlabCircuitProof;
 use std::{
     collections::HashSet,
     fs::{self, File},
@@ -21,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAGIC: &[u8; 8] = b"AKWDEF01";
+const MAGIC: &[u8; 8] = b"AKWDEF02";
 const HEADER: usize = 8 + 3 * 32;
 const MAX_BYTES: u64 = 8 << 20;
 
@@ -37,10 +34,10 @@ pub struct Enrollment {
 
 impl Enrollment {
     /// Public policy record for the independent auditor. Little-endian numbers,
-    /// then a tier byte and two canonical four-limb commitments.
+    /// then a tier byte and two four-word commitments.
     pub fn to_bytes(&self) -> [u8; 93] {
         let mut bytes = [0; 93];
-        bytes[..8].copy_from_slice(b"AKWPOL01");
+        bytes[..8].copy_from_slice(b"AKWPOL02");
         bytes[8..12].copy_from_slice(&self.meter_id.to_le_bytes());
         bytes[12..20].copy_from_slice(&self.max_energy.to_le_bytes());
         bytes[20..28].copy_from_slice(&self.max_high_links.to_le_bytes());
@@ -48,13 +45,13 @@ impl Enrollment {
             SecurityTier::Everyday80 => 80,
             SecurityTier::Standard128 => 128,
         };
-        bytes[29..61].copy_from_slice(&self.enrolled_pk_leaf.map(Fp::to_bytes).concat());
-        bytes[61..].copy_from_slice(&self.genesis.map(Fp::to_bytes).concat());
+        bytes[29..61].copy_from_slice(&digest_bytes(&self.enrolled_pk_leaf));
+        bytes[61..].copy_from_slice(&digest_bytes(&self.genesis));
         bytes
     }
 
     pub fn from_bytes(bytes: &[u8; 93]) -> Result<Self, Error> {
-        if &bytes[..8] != b"AKWPOL01" {
+        if &bytes[..8] != b"AKWPOL02" {
             return Err(Error::BadEvidence);
         }
         Ok(Self {
@@ -66,8 +63,8 @@ impl Enrollment {
                 128 => SecurityTier::Standard128,
                 _ => return Err(Error::BadEvidence),
             },
-            enrolled_pk_leaf: read_digest(&bytes[29..61])?,
-            genesis: read_digest(&bytes[61..])?,
+            enrolled_pk_leaf: read_digest(&bytes[29..61]),
+            genesis: read_digest(&bytes[61..]),
         })
     }
 }
@@ -82,9 +79,9 @@ pub struct Job {
 impl Job {
     fn evidence(&self, bytes: &[u8]) -> [u8; 32] {
         sha3_256_parts(&[
-            b"aikwua/defense-evidence/v1",
+            b"aikwua/defense-evidence/v2",
             &self.receipt,
-            &self.diode.map(Fp::to_bytes).concat(),
+            &digest_bytes(&self.diode),
             bytes,
         ])
     }
@@ -94,13 +91,13 @@ impl Job {
         let mut bytes = [0; 32];
         shake256_parts(
             &[
-                b"aikwua/defense-job/v1",
+                b"aikwua/defense-job/v2",
                 &self.receipt,
-                &self.diode.map(Fp::to_bytes).concat(),
+                &digest_bytes(&self.diode),
             ],
             &mut bytes,
         );
-        std::array::from_fn(|i| fp(u64::from_le_bytes(bytes[i * 8..][..8].try_into().unwrap())))
+        read_digest(&bytes)
     }
 }
 
@@ -115,28 +112,32 @@ impl Ticket {
     pub fn to_bytes(&self) -> [u8; 96] {
         let mut bytes = [0; 96];
         bytes[..32].copy_from_slice(&self.job.receipt);
-        bytes[32..64].copy_from_slice(&self.job.diode.map(Fp::to_bytes).concat());
+        bytes[32..64].copy_from_slice(&digest_bytes(&self.job.diode));
         bytes[64..].copy_from_slice(&self.evidence);
         bytes
     }
 
-    pub fn from_bytes(bytes: &[u8; 96]) -> Result<Self, Error> {
-        Ok(Self {
+    pub fn from_bytes(bytes: &[u8; 96]) -> Self {
+        Self {
             job: Job {
                 receipt: bytes[..32].try_into().unwrap(),
-                diode: read_digest(&bytes[32..64])?,
+                diode: read_digest(&bytes[32..64]),
             },
             evidence: bytes[64..].try_into().unwrap(),
-        })
+        }
     }
 }
 
-fn read_digest(bytes: &[u8]) -> Result<Digest4, Error> {
-    let mut result = [Fp::ZERO; 4];
-    for (x, word) in result.iter_mut().zip(bytes.chunks_exact(8)) {
-        *x = Fp::from_bytes(word.try_into().unwrap()).ok_or(Error::BadEvidence)?;
+fn digest_bytes(digest: &Digest4) -> [u8; 32] {
+    let mut bytes = [0; 32];
+    for (out, word) in bytes.chunks_exact_mut(8).zip(digest) {
+        out.copy_from_slice(&word.to_le_bytes());
     }
-    Ok(result)
+    bytes
+}
+
+fn read_digest(bytes: &[u8]) -> Digest4 {
+    std::array::from_fn(|i| u64::from_le_bytes(bytes[8 * i..8 * i + 8].try_into().unwrap()))
 }
 
 #[derive(Debug)]
@@ -179,10 +180,7 @@ impl Archive {
         enrollment: Enrollment,
         tickets: &[Ticket],
     ) -> Result<Self, Error> {
-        if tickets.len() as u64 > crate::state_chain::MAX_EPOCH
-            || enrollment.max_energy >= dsig_field::fp::P
-            || enrollment.max_high_links >= dsig_field::fp::P
-        {
+        if tickets.len() as u64 > crate::state_chain::MAX_EPOCH {
             return Err(Error::Budget);
         }
         if !directory.is_dir() {
@@ -227,13 +225,13 @@ impl Archive {
                 max_total_high_links: enrollment.max_high_links,
                 host_nonce_commit: challenge,
                 prev_state_commit: archive.ledger.current_state_commit,
-                next_state_commit: digest()?,
-                nullifier: digest()?,
-                attestation_commit: digest()?,
+                next_state_commit: digest(),
+                nullifier: digest(),
+                attestation_commit: digest(),
             };
             let proof = StateChainProof {
                 tier: enrollment.tier,
-                piop: ZkPiopProof::from_bytes(&bytes[HEADER..]).map_err(|_| Error::BadEvidence)?,
+                proof: SlabCircuitProof::from_wire_bytes(&bytes[HEADER..]).map_err(|_| Error::BadEvidence)?,
             };
             archive
                 .ledger
@@ -334,11 +332,9 @@ pub fn prepare(
         public.nullifier,
         public.attestation_commit,
     ] {
-        for limb in digest {
-            bytes.extend_from_slice(&limb.to_bytes());
-        }
+        bytes.extend_from_slice(&digest_bytes(&digest));
     }
-    bytes.extend_from_slice(&proof.piop.to_bytes());
+    bytes.extend_from_slice(&proof.proof.to_bytes());
     if bytes.len() as u64 > MAX_BYTES {
         return Err(Error::BadEvidence);
     }

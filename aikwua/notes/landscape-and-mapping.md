@@ -364,8 +364,8 @@ automaton, and the SHA-256, ECDSA and automaton checks on one committed table.
 - **Aggregation.** One proof per quarter instead of one per batch. A cumulative budget ("at most
   N joules of training-like intervals") needs arithmetic over all batches, not an automaton. The
   pattern exists in dsig-v2 for a different quantity: `crates/dsig-agg/src/guardrail_envelope.rs`
-  (`ced3651`) proves per turn, over committed private state, that `spend_total + cost ≤ spend_cap`
-  (`guardrailTurn_sound`, `lean/Dsig/Emit/GuardrailTurnSound.lean`, `1e79284`). A per-epoch nullifier
+  proves per turn, over committed private state, that `spend_total + cost ≤ spend_cap`
+  (`turn_opens`, `lean/Dsig/Emit/GuardrailSlab.lean`). A per-epoch nullifier
   makes a second use of one state reveal its secret, so forks and rollbacks are caught. Applying it
   to metered energy means replacing agent spend with the meter's batches; that is not built.
 - **Signature schemes.** Only P-256 (and ML-DSA-65) circuits exist. A meter or attestation report

@@ -8,7 +8,7 @@
 - **Topic surveys:** [`notes/survey-lucid-plans-treaty.md`](notes/survey-lucid-plans-treaty.md) (Lucid Computing, AI 2040 Plan A / Plan S, Amodo Design, treaties), [`notes/survey-hardware.md`](notes/survey-hardware.md) (hardware mechanisms, location, TEE/GPU attestation, workload classifiers), [`notes/survey-computation.md`](notes/survey-computation.md) (training/inference verification, model identity, logging)
 - **Exploratory probes:** [`notes/probe-witness-encryption.md`](notes/probe-witness-encryption.md) (Praxis witness encryption), [`notes/probe-garbled-ram.md`](notes/probe-garbled-ram.md)
 
-The telemetry proof system ships with two first-class security tiers wired directly to `Dsig.ConcreteSecurity.SecurityTier`: **`Everyday80`** (`>= 80`-bit QROM at `2^40`, `>= 104`-bit classical ROM, default) and **`Standard128`** (`>= 128`-bit QROM at `2^64`, `>= 200`-bit classical ROM, reference).
+The telemetry proof system ships with two security tiers, whose opening schedules are rows of the checked tables in `Dsig.ConcreteSecurity` (`Aikwua.SecurityTiers`): **`Everyday80`** (`80`-bit QROM at `2^40` quantum queries, default) and **`Standard128`** (`128`-bit QROM at `2^64`, reference).
 
 ## Construction
 
@@ -16,38 +16,40 @@ The telemetry proof system ships with two first-class security tiers wired direc
 Rather than unilateral randomized ECDSA (`ES256`, which exposes a 256-bit/batch nonce subliminal channel), each meter enrolls a static FIPS 204 ML-DSA-65 public-key leaf `(tr, Com(A), t_1)` paired with its enclave secret `sk` (`enrolled_pk_leaf`), eliminating `165 / 175` Keccak-f permutations (`17.5×` dynamic reduction, `staticPk_keccak_reduction`). Each epoch's attestation is deterministically co-committed with a fresh host boundary-diode challenge (`host_nonce_commit`), giving unique attestation tags (`subliminal_channel_capacity_zero`).
 
 ### Hiding Cumulative ZK State Chain (`lean/Aikwua/StateChain*.lean`, `crates/aikwua-telemetry/src/state_chain.rs`)
-A single Lean-emitted 6-table canonical dCBOR descriptor ([`crates/aikwua-telemetry/artifacts/state_chain.dsig.cbor`](crates/aikwua-telemetry/artifacts/state_chain.dsig.cbor), `119,082 B`, pinned identically across Lean and Rust to `dsig-v2 @ 44eea8e`) proves an epoch transition `S_{e-1} -> S_e` in hiding mode (`dsig_piop::prove_zk_with_tier` / `verify_zk_closed_with_tier`):
+A Lean-emitted word circuit (`crates/aikwua-telemetry/artifacts/state_chain.slbc`, 189,537 B, 4,041 words) proves an epoch transition `S_{e-1} -> S_e` with `dsig-slab`'s hiding prover. `H` is `TurboSHAKE256` over a tag and 64-bit words, 32 bytes out, one block a call:
 
 ```text
-enrolled_pk_leaf   = Poseidon2(DOM_ENROLL, meter_id, tr[0..2], Com(A)[0..2], t_1[0..2], sk[0..2])
-batch_commit       = Poseidon2Sponge_8(DOM_BATCH, meter_id, epoch, pack32(power_0 ‖ link_0 ‖ ...))
-attestation_commit = Poseidon2(DOM_ATTEST, sk[0..2], host_nonce_commit[0..4], batch_commit[0..4], epoch + 2^24 * meter_id)
-prev_state_commit  = Poseidon2(DOM_STATE, meter_id, prev_epoch, prev_energy, prev_high, enrolled_pk_leaf[0..4], prev_salt[0..2])
-next_state_commit  = Poseidon2(DOM_STATE, meter_id, epoch, next_energy, next_high, enrolled_pk_leaf[0..4], next_salt[0..2])
-epoch_nullifier    = Poseidon2(DOM_NULL, meter_id, epoch, sk[0..2], prev_salt[0..2])
+enrolled_pk_leaf   = H("AKW3KEY", meter_id, tr[0..4], Com(A)[0..4], t_1[0..4], sk[0..3])
+batch_commit       = h_4, h_0 = (meter_id, epoch, 0, 0), h_{k+1} = H("AKW3BAT", h_k, samples[32k..32k+32])
+attestation_commit = H("AKW3ATT", sk[0..3], host_nonce_commit[0..4], batch_commit[0..4], epoch, meter_id)
+prev_state_commit  = H("AKW3STA", meter_id, prev_epoch, prev_energy, prev_high, enrolled_pk_leaf[0..4], prev_salt[0..4])
+next_state_commit  = H("AKW3STA", meter_id, epoch, next_energy, next_high, enrolled_pk_leaf[0..4], next_salt[0..4])
+epoch_nullifier    = H("AKW3NUL", meter_id, epoch, sk[0..3], prev_salt[0..4])
 ```
 
-The verifier sees only 24 public scalars (`meter_id`, `epoch`, cumulative caps, commitments, and `epoch_nullifier`); all 128 per-window `(power, link)` samples, batch subtotals, cumulative totals, blinding salts, and key preimages remain private witness. Each transition enforces:
-1. All 128 private samples satisfy `Within demoParams` (`power <= 200`, and no run of 5 consecutive intervals with `link > 64`), compiled to an 11-state DFA (`envDfa_accepts_iff`).
+The verifier sees only 28 public words (`meter_id`, `epoch`, cumulative caps, commitments, and `epoch_nullifier`); all 128 per-window `(power, link)` samples, batch subtotals, cumulative totals, blinding salts, and key preimages remain private witness. Each transition enforces:
+1. All 128 private samples satisfy `Within demoParams` (`power <= 200`, and no run of 5 consecutive intervals with `link > 64`): eight words a sample, the run kept in unary.
 2. Strict epoch progression (`epoch = prev_epoch + 1`) and unique replay-blocking `epoch_nullifier`.
 3. Exact cumulative energy and high-link accumulation bounded by `max_total_energy` and `max_total_high_links`.
-4. Width-16 Poseidon2 consistency across `enrolled_pk_leaf`, `batch_commit`, `attestation_commit`, `prev_state_commit`, and `next_state_commit`.
+4. The digests above: `enrolled_pk_leaf`, `batch_commit`, `attestation_commit`, `prev_state_commit`, and `next_state_commit`.
 
-`stateChainDescriptor_sound` extracts all 128 private samples, state transitions, and key preimages explicitly via `extractStateChainWitness`, and `stateChain_multi_epoch_sound` inducts from `genesisState` across arbitrary multi-epoch chains.
+`stateChain_sound` proves every clause of `StateChainSpec` for the transition read off any trace the circuit accepts (`extract`). `stateChain_links` says that two accepted transitions whose commitments meet share their state, or their two hash inputs collide, and `stateChain_multi_epoch_sound` inducts from `genesisState` across arbitrary multi-epoch chains.
 
 ### Survey & Research Mapping (`notes/`)
 [`notes/landscape-and-mapping.md`](notes/landscape-and-mapping.md) organizes existing hardware, attestation, workload-classification, training/inference verification, logging, and treaty proposals around five questions (**where**, **how much**, **what workload**, **which model**, **who and how**) and maps where cryptographic proofs, exact integer recomputation, verified recorders, and open silicon designs bear on each bottleneck.
 
 ## Measured Benchmarks
 
-Measured on a 32-core x86-64 Linux host (`RUSTFLAGS='-C target-cpu=native' cargo run --release -p aikwua-telemetry --example prove_batch 5`, median of 5 runs after WHIR schedule cache warmup, 128 private samples per epoch):
+Measured on a shared 16-vCPU x86-64 server that was running other builds (`prove_batch 21`, 16 threads, median of 21 runs, 128 private samples per epoch):
 
 | Profile | Security Target | Proof Size | Witness | Prove (Median) | Verify (Median) | Peak RSS |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| **`Everyday80`** *(default)* | `>= 80`-bit QROM (`2^40`), `>= 104`-bit ROM (`2^64`) | **`230,303 B`** (`224.9 KiB`) | `0.43 ms` | **`876 ms`** | **`19.9 ms`** | `84.6 MB` |
-| **`Standard128`** *(reference)* | `>= 128`-bit QROM (`2^64`), `>= 200`-bit ROM (`2^64`) | **`331,631 B`** (`323.9 KiB`) | `0.20 ms` | **`843 ms`** | **`12.5 ms`** | `84.6 MB` |
+| **`Everyday80`** *(default)* | `80`-bit QROM (`2^40`) | **`75,976 B`** | `0.02 ms` | **`53 ms`** | **`5.2 ms`** | `41 MB` |
+| **`Standard128`** *(reference)* | `128`-bit QROM (`2^64`) | **`135,864 B`** | `0.02 ms` | **`54 ms`** | **`7.9 ms`** | `41 MB` |
 
-Tests in [`crates/aikwua-telemetry/tests/`](crates/aikwua-telemetry/tests/) cross-check the emitted DFA transition table against `Within` on `20,000` batches and exact boundary cases (`4` vs `5` high intervals, power `200` vs `201`), exercise 3-epoch hiding `EpochLedger` chains (`S_0 -> S_1 -> S_2 -> S_3`) under both tiers, and reject cross-tier substitutions, epoch replays, budget overruns, and tampered commitments. [`lean/Axioms.lean`](lean/Axioms.lean) audits theorem axioms. The Lean package and the Rust crate both take `dsig-v2` from this tree.
+A proof's size varies by a few hundred bytes from run to run.
+
+Tests in [`crates/aikwua-telemetry/tests/`](crates/aikwua-telemetry/tests/) check the emitted circuit against `Within` on `2,000` batches and exact boundary cases (`4` vs `5` high intervals, power `200` vs `201`), refuse a bent claim in every public word and private input, exercise 3-epoch hiding `EpochLedger` chains (`S_0 -> S_1 -> S_2 -> S_3`) under both tiers, and reject cross-tier substitutions, epoch replays, budget overruns, and tampered commitments. [`lean/Axioms.lean`](lean/Axioms.lean) audits theorem axioms. The Lean package and the Rust crate both take `dsig-v2` from this tree.
 
 ## Run Locally
 
@@ -58,23 +60,23 @@ RUSTFLAGS='-C target-cpu=native' cargo test --release -p aikwua-telemetry
 # 2. Benchmark hiding single-epoch proofs under Everyday80 and Standard128 (5 runs)
 RUSTFLAGS='-C target-cpu=native' cargo run --release -p aikwua-telemetry --example prove_batch 5
 
-# 3. Build Lean 4 proofs, audit axioms, and verify emitted descriptor artifacts byte-for-byte
-(cd lean && lake build Aikwua aikwua-emit && lake env lean Axioms.lean && lake exe aikwua-emit state-chain --check ../crates/aikwua-telemetry/artifacts/state_chain.dsig.cbor)
+# 3. Build Lean 4 proofs, audit axioms, and verify the emitted circuit byte-for-byte
+(cd lean && lake build Aikwua aikwua-emit && lake env lean Axioms.lean && lake exe aikwua-emit state-chain --check ../crates/aikwua-telemetry/artifacts/state_chain.slbc)
 ```
 
 ## Repository Map
 
 | Path | Role |
 | --- | --- |
-| `crates/aikwua-telemetry/` | Hiding cumulative state-chain prover/verifier (`EpochLedger`), PQ meter enrollment, pinned `.dsig.cbor` artifacts, tests, and `prove_batch` |
-| `lean/Aikwua/` | `Envelope`, `EnvelopeDescriptor`, `AntiKleptoPq`, `SecurityTiers`, `StateChain`, `StateChainDescriptor`, and `StateChainSound` |
-| `lean/Emit.lean`, `lean/Axioms.lean` | Canonical dCBOR emitter (`aikwua-emit`) and axiom check |
+| `crates/aikwua-telemetry/` | Hiding cumulative state-chain prover/verifier (`EpochLedger`), PQ meter enrollment, emitted circuits, tests, and `prove_batch` |
+| `lean/Aikwua/` | `Envelope`, `EnvelopeDescriptor`, `AntiKleptoPq`, `SecurityTiers`, `StateChain`, and `StateChainSlab` |
+| `lean/Emit.lean`, `lean/Axioms.lean` | Emitter (`aikwua-emit`) and axiom check |
 | `notes/`, `probe/` | Landscape synthesis (`landscape-and-mapping.md`), cited topic surveys (`survey-*.md`), and witness-encryption / garbled-RAM probes |
 
 ## Assumptions & Scope
 
-- **Upstream hiding PIOP refinement:** Lean theorems here prove `Sat stateChainDescriptor ⇒ StateChainSpec`, multi-epoch induction, zero-subliminal tag uniqueness, and deployed `Everyday80`/`Standard128` WHIR schedule bounds. Composed HVZK and byte-level Rust `verify_zk ⇒ Sat` refinement remain open upstream in `dsig-v2`.
-- **ML-DSA-65 enrollment vs. external signature check:** `EnrolledStaticPk` binds `(tr, Com(A), t_1)` and `sk` inside the state chain with deterministic 2-of-2 Poseidon2 attestation; verifying an external FIPS 204 ML-DSA-65 signature over the enrolled leaf in-circuit is a separate composition.
+- **The proof system is `dsig-slab`'s:** the Lean theorems here are about the circuit (`Sat stateChainCircuit ⇒ StateChainSpec`), multi-epoch induction, tag uniqueness and the opening's rows. That an accepted proof has a satisfying trace, and that it hides it, are statements about the prover and verifier in `dsig-v2`.
+- **ML-DSA-65 enrollment vs. external signature check:** `EnrolledStaticPk` binds `(tr, Com(A), t_1)` and `sk` inside the state chain with deterministic 2-of-2 attestation; verifying an external FIPS 204 ML-DSA-65 signature over the enrolled leaf in-circuit is a separate composition.
 - **Physical measurement boundary:** Cryptographic proofs establish that reported batches stayed inside the declared envelope; non-extraction of the meter secret `sk`, sensor calibration, and complete physical coverage remain hardware and deployment premises.
 - **Illustrative envelope constants:** The `power <= 200` / max-4-run `link > 64` rule demonstrates exact automaton-to-specification semantics; empirical workload separation is not measured here.
 

@@ -4,7 +4,7 @@ use crate::defense_journal::DefenseJournal;
 use aikwua_telemetry::{
     batch::Sample,
     defense::{Archive, Enrollment, Error, Job},
-    pq_meter::{fp, EnrolledStaticPk, HostBoundaryDiode},
+    pq_meter::{EnrolledStaticPk, HostBoundaryDiode},
     state_chain::{prove_epoch, MeterState, TransitionWitness},
     SecurityTier,
 };
@@ -40,7 +40,7 @@ fn check_meter_retention(gap: u64, history: Option<[u64; 2]>) {
     let client = SigningKey::from_bytes(&[0x33; 32]);
     let key = EnrolledStaticPk::enroll_from_seed(7, [21; 32]);
     let diode = HostBoundaryDiode::new([0x42; 32]);
-    let mut private = MeterState::genesis(7, key.pk_leaf(), [fp(1), fp(2)]);
+    let mut private = MeterState::genesis(7, key.pk_leaf(), [1, 2, 3, 4]);
     let enrollment = Enrollment {
         meter_id: 7,
         enrolled_pk_leaf: key.pk_leaf(),
@@ -59,7 +59,7 @@ fn check_meter_retention(gap: u64, history: Option<[u64; 2]>) {
     let mut roots = Vec::new();
     let mut defense_bytes = 0;
     let worker_pk = worker.verifying_key().to_bytes();
-    const CONTEXT: &[u8] = b"DRGCHN/AKWDEF/v1";
+    const CONTEXT: &[u8] = b"DRGCHN/AKWDEF/v2";
     const FIRST: u64 = 10_002;
     for seq in 1..=2u64 {
         let slot = FIRST + (seq - 1) * gap;
@@ -120,7 +120,7 @@ fn check_meter_retention(gap: u64, history: Option<[u64; 2]>) {
             &TransitionWitness {
                 samples: vec![Sample { power: 33, link: 5 }; 128],
                 prev_state: private,
-                next_salt: [fp(11 + seq), fp(22 + seq)],
+                next_salt: [11 + seq, 22 + seq, 0, 0],
                 meter_key: key.clone(),
                 host_nonce_commit: job.challenge(),
                 max_total_energy: enrollment.max_energy,

@@ -1,13 +1,14 @@
-//! Lean-emitted canonical dCBOR PIOP descriptors loaded under their pinned TurboSHAKE256 digests.
+//! The Lean-emitted circuits.
 //!
-//! * `state_chain.dsig.cbor` / `state_chain.pin`: `lake exe aikwua-emit state-chain OUT`
-//!   (`Aikwua.StateChain.stateChainDescriptor`).
+//! * `state_chain.slbc`: `lake exe aikwua-emit state-chain OUT`
+//!   (`Aikwua.StateChainSlab.stateChainCircuit`). A proof's transcript absorbs the circuit's digest.
 //! * `envelope.dsig.cbor` / `envelope.pin`: `lake exe aikwua-emit envelope 8 OUT`
 //!   (`Aikwua.Envelope.envDescriptor 8`).
 
 use std::sync::OnceLock;
 
 use dsig_piop::PiopDescriptor;
+use dsig_slab::slab_circuit::LoadedSlabCircuit;
 
 fn hex32(s: &str) -> [u8; 32] {
     let s = s.trim();
@@ -15,21 +16,12 @@ fn hex32(s: &str) -> [u8; 32] {
     core::array::from_fn(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).expect("a hex pin"))
 }
 
-/// The hiding cumulative state-chain descriptor, loaded under its pinned digest.
-pub fn state_chain() -> &'static PiopDescriptor {
-    static DESC: OnceLock<PiopDescriptor> = OnceLock::new();
-    DESC.get_or_init(|| {
-        PiopDescriptor::from_canonical_dcbor(
-            include_bytes!("../artifacts/state_chain.dsig.cbor"),
-            &hex32(include_str!("../artifacts/state_chain.pin")),
-        )
-        .expect("the pinned state-chain descriptor")
+/// The state-chain circuit.
+pub fn state_chain() -> &'static LoadedSlabCircuit {
+    static C: OnceLock<LoadedSlabCircuit> = OnceLock::new();
+    C.get_or_init(|| {
+        LoadedSlabCircuit::from_slbc_bytes(include_bytes!("../artifacts/state_chain.slbc")).expect("the emitted circuit")
     })
-}
-
-/// The state-chain descriptor's TurboSHAKE256 pin.
-pub fn state_chain_pin() -> [u8; 32] {
-    hex32(include_str!("../artifacts/state_chain.pin"))
 }
 
 /// The standalone envelope automaton descriptor, loaded under its pinned digest.

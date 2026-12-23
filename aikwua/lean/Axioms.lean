@@ -2,8 +2,7 @@ import Aikwua.EnvelopeDescriptor
 import Aikwua.AntiKleptoPq
 import Aikwua.SecurityTiers
 import Aikwua.StateChain
-import Aikwua.StateChainDescriptor
-import Aikwua.StateChainSound
+import Aikwua.StateChainSlab
 import Dsig.Tactics.StdAxioms
 
 /-! The axioms the headline theorems depend on; `lake env lean Axioms.lean` prints them. -/
@@ -17,5 +16,7 @@ import Dsig.Tactics.StdAxioms
 #assert_std_axioms Aikwua.SecurityTiers.aikwua_standard128_sound
 #assert_std_axioms Aikwua.SecurityTiers.aikwua_tiers_distinct
 #assert_std_axioms Aikwua.StateChain.stateChain_multi_epoch_sound
-#assert_std_axioms Aikwua.StateChain.stateChainDescriptor_sound
-#assert_std_axioms Aikwua.StateChain.demoSamples_within
+#assert_std_axioms Aikwua.SecurityTiers.aikwua_everyday80_target
+#assert_std_axioms Aikwua.StateChain.stateCommit_binding
+#assert_std_axioms Aikwua.StateChainSlab.stateChain_sound
+#assert_std_axioms Aikwua.StateChainSlab.stateChain_links

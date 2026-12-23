@@ -1,24 +1,23 @@
 //! The telemetry batch: samples, envelope checks, and packed batch limbs.
 //!
 //! A meter reports one [`Sample`] per interval (`power` and `link`, one byte each, in units of
-//! full scale / 255). Each epoch covers [`MAX_SAMPLES`] = 128 intervals (256 bytes, packed into
-//! 64 little-endian 32-bit limbs for the 8-block Poseidon2 sponge inside the hiding state-chain
-//! proof).
+//! full scale / 255). Each epoch covers [`MAX_SAMPLES`] = 128 intervals: 256 bytes, or 32
+//! little-endian words, hashed in four `TurboSHAKE256` blocks inside the hiding state-chain proof.
 //!
 //! [`within`] mirrors `Aikwua.Envelope.Within`, [`batch_energy`] mirrors `Aikwua.StateChain.batchEnergy`,
-//! [`batch_high_links`] mirrors `Aikwua.StateChain.batchHighLinks`, and [`pack_batch_limbs`] mirrors
-//! `Aikwua.StateChain.packBatchLimbs`.
+//! [`batch_high_links`] mirrors `Aikwua.StateChain.batchHighLinks`, and [`batch_words`] mirrors
+//! `Aikwua.StateChain.batchWord`.
 
 /// Bytes of the legacy batch header.
 pub const HEADER_LEN: usize = 16;
 /// The header's first four bytes.
 pub const MAGIC: [u8; 4] = *b"AKW1";
-/// Samples per epoch batch: 128 samples = 256 bytes = 64 packed 32-bit limbs.
+/// Samples per epoch batch: 128 samples = 256 bytes = 32 words.
 pub const MAX_SAMPLES: usize = 128;
 /// Byte length of an encoded 128-sample batch.
 pub const BATCH_BYTES: usize = 2 * MAX_SAMPLES;
-/// Number of 32-bit packed limbs per 128-sample batch.
-pub const BATCH_LIMBS: usize = BATCH_BYTES / 4;
+/// Words per 128-sample batch, four samples each.
+pub const BATCH_WORDS: usize = BATCH_BYTES / 8;
 
 /// One metering interval: board power and interconnect utilisation, in units of full scale / 255.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,27 +59,14 @@ pub fn encode(samples: &[Sample]) -> Vec<u8> {
     samples.iter().flat_map(|s| [s.power, s.link]).collect()
 }
 
-/// Encode up to 128 samples into a fixed 256-byte zero-padded buffer.
-pub fn encode_padded_256(samples: &[Sample]) -> [u8; BATCH_BYTES] {
+/// A batch of at most 128 samples as 32 little-endian words, zero-padded (`Aikwua.StateChain.batchWord`).
+pub fn batch_words(samples: &[Sample]) -> [u64; BATCH_WORDS] {
     assert!(samples.len() <= MAX_SAMPLES, "at most {MAX_SAMPLES} samples per epoch");
-    let mut out = [0u8; BATCH_BYTES];
-    for (i, s) in samples.iter().enumerate() {
-        out[2 * i] = s.power;
-        out[2 * i + 1] = s.link;
+    let mut out = [0u64; BATCH_WORDS];
+    for (i, b) in encode(samples).into_iter().enumerate() {
+        out[i / 8] |= u64::from(b) << (8 * (i % 8));
     }
     out
-}
-
-/// Pack 256 encoded sample bytes into 64 little-endian 32-bit limbs (`Aikwua.StateChain.packBatchLimbs`).
-pub fn pack_batch_limbs(bytes: &[u8; BATCH_BYTES]) -> [u64; BATCH_LIMBS] {
-    core::array::from_fn(|c| {
-        u32::from_le_bytes([
-            bytes[4 * c],
-            bytes[4 * c + 1],
-            bytes[4 * c + 2],
-            bytes[4 * c + 3],
-        ]) as u64
-    })
 }
 
 /// Cumulative power sum of a batch (`Aikwua.StateChain.batchEnergy`).
