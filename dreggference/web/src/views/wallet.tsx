@@ -153,7 +153,7 @@ function Withdraw(p: { chain: Chain; session: Session }) {
     if (least !== undefined && n < least) throw new Error(`Withdraw ${sol(least)} or more. Solana does not open an address with less.`);
     await session.act(x => x.withdraw(n, to()));
     setAmount("");
-    return "On its way. It arrives by itself, so you can close this page.";
+    return "On its way. It arrives by itself, usually within a minute. Keep this page open until it has.";
   });
   return <Panel title="Withdraw to Solana" note={<>Solana pays it once it has checked the proof of its batch, {about(chain.settles(Number(chain.state()?.batches ?? 0)).seconds)} from now.</>}>
     <form class="form" onInput={go.clear} onSubmit={e => { e.preventDefault(); void go.start(); }}>
