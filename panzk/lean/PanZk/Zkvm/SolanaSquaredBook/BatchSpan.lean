@@ -81,8 +81,8 @@ theorem Run.same {k : Nat} {c : Cx} {x : Left} {r : Dg} (h : Run H Q k c x r) : 
     | arrive _ k acc' back what l n there _ room amount fresh total held old new put hd =>
       exact .more (.arrive _ k acc' back what l n there rfl room amount fresh total held old new put hd)
         (ih ⟨idle, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩)
-    | create _ k vk fl cm acc' r floored _ some_ plain known new put hf =>
-      exact .more (.create _ k vk fl cm acc' r floored rfl some_ plain known new put hf)
+    | create _ k vk fl cm acc' r floored there number l _ some_ plain known home at_ old new put hf =>
+      exact .more (.create _ k vk fl cm acc' r floored there number l rfl some_ plain known home at_ old new put hf)
         (ih ⟨idle, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩)
     | register _ vk reg' _ some_ put =>
       exact .more (.register _ vk reg' rfl some_ put) (ih ⟨idle, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩)

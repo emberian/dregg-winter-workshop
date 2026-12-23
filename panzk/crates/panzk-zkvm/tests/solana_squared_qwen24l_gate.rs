@@ -31,7 +31,7 @@ use panzk_zkvm::solana_squared::qwen_gate::{
 };
 use panzk_zkvm::solana_squared::step::claims::{Claim, ClaimBundle, discharge, key_of, vk_of};
 use panzk_zkvm::solana_squared::step::{Auth, Batch, Keys, Ledger, Moves, Root, StepLeg, Transaction, account, short, tx_of};
-use panzk_zkvm::solana_squared::{Account, Action, Deposit, Leg, NATIVE, Refused, net, solana_key};
+use panzk_zkvm::solana_squared::{Account, Action, Deposit, Leg, NATIVE, Refused, VkAccount, net, solana_key};
 
 const E80: BinZkProfile = BinZkProfile::Everyday80;
 const COIN: u64 = 1_000_000_000;
@@ -134,12 +134,11 @@ impl Run {
     fn under(k: Known, profile: BinZkProfile, held: u64) -> Self {
         let of = StepChain { id: solana_key(&ledger_name()), profile, solana: None, floors: None };
         let funder = Keys::new([0x46; 32]);
-        let from = Ledger::genesis(vec![(key_of(&FUNDER), account(&funder.vk(), &[1, 0, 0, 0]))], &[]).unwrap();
-        let mut b = Batch::new(of.instance(), &from);
         let gate = Gate::new(k.config, vec![regular()]);
-        let vk = vk_of(&VkDesc::QwenGate(k.key.clone()));
-        b.register(vk).unwrap();
-        b.create(key_of(&gate_at()), vk, None, short(&gate.commitment())).unwrap();
+        // The recorded receipts name the gate's address, so the ledger begins with it.
+        let gated = account(&vk_of(&VkDesc::QwenGate(k.key.clone())), &short(&gate.commitment()));
+        let from = Ledger::genesis(vec![(key_of(&FUNDER), account(&funder.vk(), &[1, 0, 0, 0])), (key_of(&gate_at()), gated)], &[]).unwrap();
+        let mut b = Batch::new(of.instance(), &from);
         b.deposit(key_of(&FUNDER), DEPOSIT).unwrap();
         let mut r = Run { k, of, b, from, gate, funder, proofs: Vec::new(), salt: 0 };
         r.pay_in(Move::Fund { amount: held * COIN });
@@ -570,13 +569,13 @@ fn a_kernel_ledger_pays_by_its_message() {
     });
     let empty = AccountInfoSnapshot { pubkey: carrier, lamports: 0, owner: SYSTEM, executable: false, data: Vec::new() };
     let mut n = Node::new(&world, chain, vec![empty]).unwrap();
-    let pre = n.state.commitment();
-    let mut p = n.propose(&world, vec![Deposit::value(2_000 * COIN, solana_key(&carrier))]);
     let at = Place { ledger: ledger_name(), gate: gate_at() };
     let (vk, gate) = (VkDesc::QwenGate(key.clone()).digest(), Gate::new(config, vec![regular()]));
+    let gated = VkAccount { vk, floor: None, commitment: gate.commitment(), port: vec![], nonce: 0 };
+    n.state.accounts.put(solana_key(&gate_at()), Account::Vk(gated)).unwrap();
+    let pre = n.state.commitment();
+    let mut p = n.propose(&world, vec![Deposit::value(2_000 * COIN, solana_key(&carrier))]);
     p.act(Action::Deposit).unwrap();
-    p.act(Action::Register(vk)).unwrap();
-    p.act(Action::Create { key: solana_key(&gate_at()), vk, floor: None, commitment: gate.commitment(), admission: None }).unwrap();
     let transfer = |amount: u64| {
         let data = [&2u32.to_le_bytes()[..], &amount.to_le_bytes()].concat();
         Instruction { program: SYSTEM, accounts: vec![(carrier, true, true), (gate_at(), false, true)], data }

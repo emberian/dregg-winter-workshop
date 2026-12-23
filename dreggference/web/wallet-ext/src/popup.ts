@@ -91,10 +91,10 @@ function ledger(account: Account, n: Network): { panel: HTMLElement; refresh: ()
     facts.replaceChildren(
       ...batch === null ? row("Last batch", "none yet") : "error" in batch ? row("Refused", batch.error, "danger")
         : row("Last batch", `${batch.seq}, checked here: ${batch.signers} of the committee signed it, and ${batch.bytes.toLocaleString("en-US")} bytes show that its data was published`),
-      ...a === null ? row("Public account", "none at your address") : "error" in a ? row("Public account", a.error, "danger")
+      ...a === null ? row("Public account", "none yet") : "error" in a ? row("Public account", a.error, "danger")
         : a.plain ? row("Your account there", sol(a.lamports) + ", as a Solana account that messages use, as batch " + a.seq + " has it")
         : a.held ? row("Your account there", sol(a.lamports) + ", in the hands of a program, as batch " + a.seq + " has it")
-        : !a.mine ? row("Public account", "The account at your address is under somebody else's key. Pay nothing into it.", "danger")
+        : !a.mine ? row("Public account", "It has another key now than this wallet made it with.", "danger")
         : row("Public account", sol(a.lamports) + (a.tokens === "0" ? "" : " and " + of(a.asset, a.tokens)) + ", as batch " + a.seq + " has it"),
       ..."error" in solana ? row("Solana", solana.error, "danger") : row("On Solana", sol(solana.balance) + "; the vault has settled " + solana.settled + " batches"),
       ...pool ? row("Pool", sol(pool.lamports) + " and " + of(o.asset ?? "?", pool.tokens)) : []);

@@ -216,11 +216,13 @@ theorem apply_same {s t : L2State} (h : Same s t) (a : Action P) : SameS (apply 
           · trivial
     · trivial
   | register vk => exact ⟨h.accounts, h.registry.cons vk, h.done, h.vault, h.fees, h.inbox, h.bond, h.slot⟩
-  | create k vk floor c p =>
+  | create vk floor c n p =>
     simp only [apply, h.accounts.get, h.registry.has]
     split
-    · exact ⟨h.accounts.put _ _, h.registry, h.done, h.vault, h.fees, h.inbox, h.bond, h.slot⟩
     · trivial
+    · split
+      · exact ⟨h.accounts.put _ _, h.registry, h.done, h.vault, h.fees, h.inbox, h.bond, h.slot⟩
+      · trivial
   | upgrade k vk auth p =>
     simp only [apply, h.accounts.get]
     split

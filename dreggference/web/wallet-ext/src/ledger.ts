@@ -40,7 +40,7 @@ export type Overview = {
   network: { name: string; node: string };
   batch: Or<{ seq: string; postState: string; signers: number; soundnessBits: number; bytes: number } | null>;
   notes: Holding[]; asset: string | null; pool: NodeState["pool"];
-  /** The account at the wallet's own address in the ledger: `null` when the node says there is none. */
+  /** The wallet's account in the ledger: `null` when the node says there is none. */
   account: Or<Shown | null>;
   solana: Or<{ balance: string; settled: string }>;
   exits: Exit[]; links: Payment[]; activity: Entry[];
@@ -85,14 +85,16 @@ export class Ledger {
     if (!n) throw new Error("No network is pinned.");
     return { n, node: new Node(n.sequencer), solana: new Solana(n.rpc) };
   }
-  async #pinned(): Promise<{ n: Network; node: Node; solana: Solana; me: string; address: string }> {
+  /** `me` is the wallet's Solana address. Its public account is under `under`, at `here`, which is made of that key: nobody makes another account there. */
+  async #pinned(): Promise<{ n: Network; node: Node; solana: Solana; me: string; address: string; under: string; here: string }> {
     const a = this.wallet.account;
     if (!a) throw new Error("The wallet is locked.");
-    return { ...await this.#sides(), me: a.publicKey, address: a.address };
+    const sides = await this.#sides(), under = sides.n.oneTime ? await this.wallet.oneTimeKey() : this.wallet.core.call<string>({ signerKey: { me: a.publicKey } }).slice(0, 64);
+    return { ...sides, me: a.publicKey, address: a.address, under, here: this.wallet.core.call<string>({ accountAt: { key: under } }) };
   }
 
   /** The address of the wallet's account in the ledger. */
-  async here(): Promise<string> { return (await this.#pinned()).me; }
+  async here(): Promise<string> { return (await this.#pinned()).here; }
 
   // --- What there is ---
 
@@ -116,6 +118,12 @@ export class Ledger {
     return shown.plain && shown.lamports === "0" ? null : shown;
   }
 
+  /** The wallet's public account; or, on a network that runs Solana programs, its Solana account there. */
+  async #own(): Promise<Shown | null> {
+    const { n, me, here } = await this.#pinned();
+    return await this.#account(here) ?? (n.solana === null ? null : await this.#account(me));
+  }
+
   async #settled(n: Network, solana: Solana): Promise<{ settled: string; data: Uint8Array }> {
     const { vault } = this.wallet.core.call<{ vault: string }>({ places: { pins: await this.wallet.pins() } }), a = await solana.account(vault);
     if (!a || address32(a.owner) !== n.bridge) throw new Error("The pinned vault is not on this Solana.");
@@ -123,8 +131,8 @@ export class Ledger {
   }
 
   async overview(): Promise<Overview> {
-    const { n, node, solana, me, address } = await this.#pinned();
-    const [s, account, l1] = await Promise.all([node.state(), failing(this.#account(me)),
+    const { n, node, solana, address } = await this.#pinned();
+    const [s, account, l1] = await Promise.all([node.state(), failing(this.#own()),
       failing(Promise.all([solana.balance(address), this.#settled(n, solana)]).then(([b, v]) => ({ balance: String(b), settled: v.settled })))]);
     let batch: Overview["batch"];
     try { const c = this.#checked(n, s); batch = c && { seq: c.seq, postState: c.postState, signers: c.signers, soundnessBits: c.soundnessBits, bytes: s.light.length / 2 }; } catch (e) { batch = { error: said(e) }; }
@@ -226,13 +234,13 @@ export class Ledger {
 
   faucet(): Promise<Entry> {
     return this.#do("Test SOL from the faucet", async () => {
-      const { node, n, me } = await this.#pinned();
+      const { node, n, me, here } = await this.#pinned();
       if (n.oneTime) {
-        const before = BigInt((await this.#mine()).lamports), got = await node.lamports(me), here = BigInt(got.lamports);
+        const before = BigInt((await this.#mine()).lamports), got = await node.lamports(here, me), given = BigInt(got.lamports);
         const paid = { signature: got.signature, moved: got.lamports, detail: BigInt(got.above) ? `And ${got.above} lamports on Devnet, for this wallet's fees there.` : "" };
         for (const end = Date.now() + 120_000; Date.now() < end; await wait(1000)) {
-          const now = await this.#account(me);
-          if (now && BigInt(now.lamports) >= before + here) return { seq: now.seq, ...paid };
+          const now = await this.#account(here);
+          if (now && BigInt(now.lamports) >= before + given) return { seq: now.seq, ...paid };
         }
         return { ...paid, detail: "Solana has it, and no batch has taken it in yet." };
       }
@@ -284,25 +292,24 @@ export class Ledger {
   // --- The public account ---
 
   async #mine(): Promise<Shown & { nonce: string; commitment: string }> {
-    const a = await this.#account((await this.#pinned()).me);
-    if (!a) throw new Error("Open the public account first.");
-    // Whoever is first makes the account at an address, under a key of their choice.
-    if (!a.mine) throw new Error("The account at your address is under somebody else's key. Pay nothing into it.");
+    const a = await this.#account((await this.#pinned()).here);
+    if (!a || a.plain) throw new Error("Open the public account first.");
+    if (!a.mine) throw new Error("The account has another key now than the wallet made it with.");
     return a as Shown & { nonce: string; commitment: string };
   }
 
-  /** Make the account at the wallet's own address, under the kind of key that the network takes. */
+  /** Make the wallet's account, under the kind of key that the network takes. Lamports that came to its address first are in it. */
   open(): Promise<Entry> {
     return this.#do("Account opened", async () => {
-      const { node, n, me } = await this.#pinned(), vk = n.oneTime ? await this.wallet.oneTimeKey() : this.wallet.core.call<string>({ signerKey: { me } });
-      const make = { kind: "create_account", key: words(me), vk: words(vk), commitment: words(PLAIN), signer_pubkey_hex: n.oneTime ? null : me };
+      const { node, n, me, under } = await this.#pinned();
+      const make = { kind: "create_account", vk: words(under), commitment: words(PLAIN), number: new U64(0n), signer_pubkey_hex: n.oneTime ? null : me };
       let seq = 0;
       for (let tries = 1; ; tries++) {
         const { slot } = await node.next();
         try { ({ seq } = await node.submit(make)); break; } catch (e) { if (!full(e) || tries === 5) throw e; await this.#after(node, slot); }
       }
       await this.#until(node, n, BigInt(seq));
-      await this.#appears(() => this.#account(me));
+      await this.#appears(() => this.#own());
       await this.#mine();
       return { seq: String(seq), detail: "" };
     });
@@ -368,11 +375,11 @@ export class Ledger {
   /** Take what a link holds into the wallet's account, which is made with it when there is none. */
   take(seed: string): Promise<Entry> {
     return this.#do("Received by link", async () => {
-      const { me } = await this.#pinned(), { address } = this.wallet.core.call<{ address: string }>({ link: { seed } });
-      const from = await this.#account(address), mine = await this.#account(me) === null ? null : await this.#mine();
+      const { here, under } = await this.#pinned(), { address } = this.wallet.core.call<{ address: string }>({ link: { seed } });
+      const from = await this.#account(address), there = await this.#account(here), mine = there === null || there.plain ? null : await this.#mine();
       if (!from || from.lamports === "0" || from.nonce === null || from.commitment === null) throw new Error("Nothing is in this link. Somebody has taken it, or it was never paid.");
       const at = mine ?? { nonce: "0", commitment: PLAIN_STATE }, link = { seed, nonce: from.nonce, commitment: from.commitment };
-      const seq = await this.#update({ nonce: at.nonce, commitment: at.commitment }, BigInt(from.lamports), 0n, { take: { link } }, mine ? undefined : await this.wallet.oneTimeKey());
+      const seq = await this.#update({ nonce: at.nonce, commitment: at.commitment }, BigInt(from.lamports), 0n, { take: { link } }, mine ? undefined : under);
       return { seq: String(seq), moved: from.lamports, detail: "" };
     });
   }
@@ -380,11 +387,11 @@ export class Ledger {
   /** Lamports from L1 into it, of the wallet's own address there or of `by`. Where nothing is yet, a network that runs Solana programs makes a Solana account of them. */
   deposit(lamports: bigint, by?: Payer): Promise<Entry> {
     return this.#do("Added from Solana", async () => {
-      const { n, solana, me } = await this.#pinned(), at = await this.#account(me);
-      const before = at?.plain || (at === null && n.solana !== null) ? at : await this.#mine();
-      const signature = await this.#depositL1(n, solana, me, lamports, by ?? this.#self(me));
+      const { n, solana, me, here } = await this.#pinned(), at = await this.#own();
+      const before = at?.plain || (at === null && n.solana !== null) ? at : await this.#mine(), to = before && !before.plain ? here : me;
+      const signature = await this.#depositL1(n, solana, to, lamports, by ?? this.#self(me));
       for (const end = Date.now() + 90_000; Date.now() < end; await wait(500)) {
-        const now = await this.#account(me);
+        const now = await this.#account(to);
         if (now && BigInt(now.lamports) >= BigInt(before?.lamports ?? 0) + lamports) return { seq: now.seq, moved: String(lamports), signature, detail: "" };
       }
       return { signature, detail: `Solana has the ${lamports} lamports, and no batch has taken them in yet. They are safe there and will arrive.` };
@@ -420,12 +427,12 @@ export class Ledger {
   /** An order to the pool from the public account, which everybody sees. */
   order(sell: boolean, amount: bigint, least: bigint): Promise<Entry> {
     return this.#do("Public order", async () => {
-      const { node, n, me } = await this.#pinned(), s = await node.state(), a = await this.#mine();
+      const { node, n, me, here } = await this.#pinned(), s = await node.state(), a = await this.#mine();
       this.#checked(n, s);
       if (!s.of) throw new Error("This network has no pool.");
       const until = BigInt(s.slot) + GOOD_FOR;
-      const signed = await this.wallet.approve({ order: { pool: s.of.pool, asset: s.of.asset, sell, amount, least, fee: FEE, until, owner: me, nonce: a.nonce } });
-      const { seq } = await node.submit({ kind: "fission_order", owner_key: words(me), signer_pubkey_hex: me, sell, amount: new U64(amount), least: new U64(least), fee: new U64(FEE), until: new U64(until), signature_hex: signed.signature });
+      const signed = await this.wallet.approve({ order: { pool: s.of.pool, asset: s.of.asset, sell, amount, least, fee: FEE, until, owner: here, nonce: a.nonce } });
+      const { seq } = await node.submit({ kind: "fission_order", owner_key: words(here), signer_pubkey_hex: me, sell, amount: new U64(amount), least: new U64(least), fee: new U64(FEE), until: new U64(until), signature_hex: signed.signature });
       await this.#until(node, n, BigInt(seq));
       const now = await this.#mine(), got = sell ? BigInt(now.lamports) - BigInt(a.lamports) + FEE : BigInt(now.tokens) - BigInt(a.tokens);
       return { seq: String(seq), detail: got >= least ? `Filled: ${got} ${sell ? "lamports" : "units of asset " + s.of.asset}.` : "Not filled: the pool's price was past the limit." };
@@ -435,7 +442,7 @@ export class Ledger {
   /** Lamports of the public account to an address on L1, the wallet's own unless there is another. */
   withdraw(lamports: bigint, address?: string): Promise<Entry> {
     return this.#do("Sent to Solana", async () => {
-      const { node, n, me } = await this.#pinned(), s = await node.state(), at = await this.#account(me), to = address?.trim() ? address32(address) : me;
+      const { node, n, me, here } = await this.#pinned(), s = await node.state(), at = await this.#own(), to = address?.trim() ? address32(address) : me;
       if (n.oneTime) {
         const a = await this.#mine();
         return this.#left(node, n, await this.#update({ nonce: a.nonce, commitment: a.commitment }, lamports, FEE, { leave: { to } }), to, lamports);
@@ -452,9 +459,9 @@ export class Ledger {
       }
       const a = await this.#mine(), salt = [...crypto.getRandomValues(new Uint8Array(32))].map(x => x.toString(16).padStart(2, "0")).join("");
       this.#checked(n, s);
-      const signed = await this.wallet.approve({ leg: { ledger: "step", scheme: "ed25519", under: { signer: { key: me } }, key: me + "00".repeat(18), nonce: a.nonce, slot: BigInt(s.slot) + 1n, state: { same: a.commitment },
-        deltas: [{ asset: "0", delta: -(lamports + FEE) }], tx: { step: { salt, exits: [{ to, lamports }], keys: [me] } } } });
-      const { seq } = await node.submit({ kind: "transfer_or_exit", salt: words(salt), from: words(me), from_new_commitment: words(a.commitment.slice(0, 64)), to: null, to_new_commitment: null, exit_recipient_hex: to,
+      const signed = await this.wallet.approve({ leg: { ledger: "step", scheme: "ed25519", under: { signer: { key: me } }, key: here + "00".repeat(18), nonce: a.nonce, slot: BigInt(s.slot) + 1n, state: { same: a.commitment },
+        deltas: [{ asset: "0", delta: -(lamports + FEE) }], tx: { step: { salt, exits: [{ to, lamports }], keys: [here] } } } });
+      const { seq } = await node.submit({ kind: "transfer_or_exit", salt: words(salt), from: words(here), from_new_commitment: words(a.commitment.slice(0, 64)), to: null, to_new_commitment: null, exit_recipient_hex: to,
         lamports: new U64(lamports), asset: new U64(0n), token_amount: new U64(0n), fee: new U64(FEE), auth_hex: signed.signature, signer_pubkey_hex: me });
       await this.#until(node, n, BigInt(seq));
       return this.#left(node, n, BigInt(seq), to, lamports);

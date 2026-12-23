@@ -703,6 +703,11 @@ fn one_time_keys_sign_what_was_shown_and_say_which_key_did() {
     let me = me();
     let mine = un(&ask(json!("oneTimeKey")).unwrap());
     let opens = ask1("link", json!({ "seed": hex(&[6; 32]) })).unwrap();
+    // Each account is at the address of its key, and no other key's is there.
+    let at = |key: &[u8]| ask1("accountAt", json!({ "key": hex(key) })).unwrap();
+    let here = at(&mine);
+    assert_eq!(at(&un(&opens["key"])), opens["address"]);
+    assert!(here != opens["address"] && here != me["publicKey"]);
     let word = |v: &[u8]| short(&[v, &[0; 18]].concat());
     for (what, says, payer_is_me) in [
         (json!({ "leave": { "to": hex(&[5; 32]) } }), "LbUiWL3xVV8hTFYBVdbTNrpDo41NKS6o3LHHuDzjfcY", true),
@@ -714,11 +719,11 @@ fn one_time_keys_sign_what_was_shown_and_say_which_key_did() {
         assert_eq!(r["refused"], Value::Null);
         assert!(text_of(&r).to_lowercase().contains(&says.to_lowercase()), "{}", text_of(&r));
         let s = sign(&u, &r["shown"]).unwrap();
-        assert_eq!(s["from"] == me["publicKey"], payer_is_me);
+        assert_eq!(s["from"] == here, payer_is_me);
         let uses = s["uses"].as_array().unwrap();
         assert_eq!(uses.len(), s["auth"].as_array().unwrap().len());
         for (u, a) in uses.iter().zip(s["auth"].as_array().unwrap()) {
-            let of = if u["account"] == me["publicKey"] { mine.clone() } else { assert_eq!(u["account"], opens["address"]); un(&opens["key"]) };
+            let of = if u["account"] == here { mine.clone() } else { assert_eq!(u["account"], opens["address"]); un(&opens["key"]) };
             let sig = Signature::from_bytes(&un(a)).unwrap();
             assert_eq!(sig.to_bytes(), un(a));
             assert!(sig_ok(&word(&of), u["nonce"].as_str().unwrap().parse().unwrap(), &word(&un(&u["digest"])), &sig));
@@ -807,11 +812,12 @@ fn vectors_for_the_receiver() {
     // Of each one-time key that signed: what it signed, the key's root, and the signature's digest.
     let mine = ask(json!("oneTimeKey")).unwrap();
     let other = ask1("link", json!({ "seed": hex(&[6; 32]) })).unwrap()["key"].clone();
+    let here = ask1("accountAt", json!({ "key": mine })).unwrap();
     for (name, what) in [("update_leave", json!({ "leave": { "to": hex(&[5; 32]) } })), ("update_give", json!({ "give": link("0") })), ("update_take", json!({ "take": link("1") }))] {
         let u = update(what);
         let s = sign(&u, &review(&u)["shown"]).unwrap();
         let each = s["uses"].as_array().unwrap().iter().zip(s["auth"].as_array().unwrap()).map(|(u, a)| {
-            let key = if u["account"] == me["publicKey"] { &mine } else { &other };
+            let key = if u["account"] == here { &mine } else { &other };
             format!(" {} {} {}", u["digest"].as_str().unwrap(), key.as_str().unwrap(), hex(&digest50(b"signature", &[&un(a)])))
         });
         lines.push(name.to_string() + &each.collect::<String>());

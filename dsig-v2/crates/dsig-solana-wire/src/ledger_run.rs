@@ -226,6 +226,13 @@ impl Reader<'_> {
     }
 }
 
+/// The address of an account that is made (Lean `homeOf`): of its key, its floor, its first commitment and a number its maker chose. An entry of the queue and
+/// a payment name an account by its address alone, so no other account is made there.
+pub fn home_of(vk: &Dg, floor: Option<&Dg>, commitment: &Dg, number: u64) -> Dg {
+    let tag = if floor.is_some() { TAG_FLOOR } else { TAG_PLAIN };
+    chain_from(ZERO, &[*vk, floor.copied().unwrap_or(ZERO), *commitment, [tag, number, 0, 0]])
+}
+
 /// Lean `Put`: under the siblings read next, leaf `v` at the place of `key` gives the root `*r`, and with `w`
 /// there the root is the new `*r`.
 fn put(b: &mut Reader<'_>, levels: usize, place: u64, mut v: Dg, mut w: Dg, r: &mut Dg) -> Result<(), Refused> {
@@ -566,12 +573,14 @@ impl Run {
     #[inline(never)]
     fn create(&mut self, b: &mut Reader<'_>) -> Result<(), Refused> {
         self.between()?;
-        let (k, vk, com) = (b.dg()?, b.dg()?, b.dg()?);
+        let (vk, com, number, there, l) = (b.dg()?, b.dg()?, b.word()?, b.word()? & 1 == 1, b.word()?);
         if vk[0] == 0 {
             return Err(Refused::Kind);
         }
-        let new = chain_from(ZERO, &[k, vk, [TAG_PLAIN, 0, 0, 0], ZERO, com, ZERO]);
-        put(b, DEPTH, place(&k), ZERO, new, &mut self.c.acc)?;
+        let k = home_of(&vk, None, &com, number);
+        let (old, port) = if there { (chain_from(ZERO, &[k, EMPTY_DATA, [1, l, 0, 0], ZERO, ZERO, ZERO]), [1, l, 0, 0]) } else { (ZERO, ZERO) };
+        let new = chain_from(ZERO, &[k, vk, [TAG_PLAIN, 0, 0, 0], ZERO, com, port]);
+        put(b, DEPTH, place(&k), old, new, &mut self.c.acc)?;
         let mut reg = self.c.reg;
         put(b, DEPTH, place(&vk), vk, vk, &mut reg)?;
         self.c.acts += 1;

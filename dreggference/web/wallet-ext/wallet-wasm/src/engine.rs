@@ -105,6 +105,14 @@ pub mod step {
         chain_from(ZERO, l)
     }
 
+    /// The state an account is made with that a key alone signs for. It says nothing.
+    pub const PLAIN: Root = [1, 0, 0, 0];
+
+    /// The address of the account that the wallet makes under the key `vk`. Nobody makes another there.
+    pub fn account_at(vk: &Root) -> [u8; 32] {
+        wide(&dsig_solana_wire::ledger_run::home_of(vk, None, &PLAIN, 0))[..32].try_into().expect("32 bytes")
+    }
+
     /// The digest of the transaction that pays `exits`, lamports alone, and touches `keys`, both in order.
     pub fn tx_of(salt: &Root, exits: &[(Root, u64)], keys: &[Root]) -> Root {
         let exits: Vec<_> = exits.iter().map(|(to, n)| Crossing::value(*to, *n)).collect();

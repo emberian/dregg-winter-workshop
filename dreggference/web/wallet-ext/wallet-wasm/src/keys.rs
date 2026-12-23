@@ -123,7 +123,7 @@ impl Keys {
                 ("signedDigest", Bytes(bytes).write()),
                 ("publicKey", account.public_key.write()),
             ])),
-            Signs::Update(u) => Ok(u.sign(pins, &account, self.one_time())?.write()),
+            Signs::Update(u) => Ok(u.sign(pins, self.one_time())?.write()),
             Signs::Spend(plan) => {
                 let (job, public) = plan.job(self.notes.secret(b"proof", &[random, shown]));
                 crate::leave_job(job.to_bytes().ok_or("The ledger's proofs have parameters this wallet does not know.")?);

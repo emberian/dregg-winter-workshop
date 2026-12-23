@@ -9,7 +9,6 @@
 //! fresh seed opens, whoever has the seed moves it on to their own, and both signatures of either transaction are made here, in one place.
 
 use dsig_field::keccak::digest50_framed as digest50;
-use ed25519_dalek::SigningKey;
 
 use crate::engine::step::{self, KEY_DEPTH, Keys, Root, chain, short, wide};
 use crate::engine::{Digest, solana_key};
@@ -100,11 +99,12 @@ pub fn key(k: &Keys) -> [u8; 32] {
 }
 
 fn address(seed: &[u8; 32]) -> [u8; 32] {
-    SigningKey::from_bytes(seed).verifying_key().to_bytes()
+    step::account_at(&Keys::new(*seed).vk())
 }
 
 pub fn link(seed: &[u8; 32]) -> Opens {
-    Opens { address: Hex(address(seed)), key: Hex(key(&Keys::new(*seed))) }
+    let keys = Keys::new(*seed);
+    Opens { address: Hex(step::account_at(&keys.vk())), key: Hex(key(&keys)) }
 }
 
 /// One account's part in the transaction.
@@ -162,14 +162,14 @@ impl Update {
         Ok((title, effects))
     }
 
-    pub fn sign(&self, pins: &Pins, me: &Account, mine: &Keys) -> Result<Signed, String> {
+    pub fn sign(&self, pins: &Pins, mine: &Keys) -> Result<Signed, String> {
         let (all, n, inst) = (self.whole()?, self.lamports.0 as i64, short(&pinned(pins.instance, "instance name")?.0));
-        let own = |moves| Leg { address: me.public_key.0, nonce: self.nonce.0, state: short(&self.commitment.0), moves, keys: mine };
+        let own = |moves| Leg { address: step::account_at(&mine.vk()), nonce: self.nonce.0, state: short(&self.commitment.0), moves, keys: mine };
         let other: Option<(Keys, &Link)> = match &self.what {
             What::Leave { .. } => None,
             What::Give { link } | What::Take { link } => Some((Keys::new(link.seed.0), link)),
         };
-        let of_link = |moves| other.as_ref().map(|(keys, l)| Leg { address: address(&l.seed.0), nonce: l.nonce.0, state: short(&l.commitment.0), moves, keys });
+        let of_link = |moves| other.as_ref().map(|(keys, l)| Leg { address: step::account_at(&keys.vk()), nonce: l.nonce.0, state: short(&l.commitment.0), moves, keys });
         let (legs, exits) = match &self.what {
             What::Leave { to } => (vec![own(-all)], vec![(short(&to.0), self.lamports.0)]),
             What::Give { .. } => ([Some(own(-all)), of_link(n)].into_iter().flatten().collect(), vec![]),

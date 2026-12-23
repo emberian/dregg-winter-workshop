@@ -26,7 +26,7 @@ use dsig_solana_wire::bridge_vault::{self as l1, EXIT_DEPTH, Handoff, Header, MA
 use dsig_solana_wire::keccak::HostKeccak256;
 use dsig_solana_wire::samasika::Tip;
 
-use super::evidence::{Address, Chain, Exit, Proof, SolanaProof, Stripped, Verifier, World, exits_of, handover_tx, ledger_accounts, tx_digest};
+use super::evidence::{Address, Chain, Exit, Proof, SolanaProof, Stripped, Verifier, World, exits_of, handover_tx, home, ledger_accounts, tx_digest};
 use super::operator::{Certificate, Step, certified, follow};
 use super::pq_wallet::{Aggregate, SigClaim};
 use super::tree::{Trie, value_hash};
@@ -50,8 +50,8 @@ fn keys_of(chain: &Chain, s: &State, acts: &[Action<Proof>], deposits: &[Deposit
             Action::Register(vk) => {
                 vks.insert(*vk);
             }
-            Action::Create { key, vk, .. } => {
-                keys.insert(*key);
+            Action::Create { vk, floor, commitment, number, .. } => {
+                keys.insert(home(vk, floor.as_ref(), commitment, *number));
                 vks.insert(*vk);
             }
             Action::Upgrade { key, vk, .. } => {
@@ -110,6 +110,7 @@ impl BatchProof {
             place: None,
             names: &|tx| named.get(tx).cloned(),
             handover_tx: &|key, nonce, next| handover_tx(&chain.digest(), key, nonce, next),
+            home: &home,
         };
         // Stripped legs are accepted for what they claim: `receive` checks the aggregate of the claims.
         let be = Verifier::collecting(world, chain);
@@ -265,9 +266,9 @@ pub fn published(b: &BatchProof) -> Vec<u8> {
                 out.push(3);
                 out.extend(vk);
             }
-            Action::Create { key, vk, floor, commitment, .. } => {
+            Action::Create { vk, floor, commitment, number, .. } => {
                 out.push(4);
-                out.extend(key);
+                out.extend(number.to_le_bytes());
                 out.extend(vk);
                 put(&mut out, floor.as_ref().map_or(&[], |f| f));
                 out.extend(commitment);

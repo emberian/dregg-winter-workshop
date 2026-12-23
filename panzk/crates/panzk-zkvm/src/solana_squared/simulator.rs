@@ -240,6 +240,7 @@ fn with_rules<R>(chain: &Chain, first: u64, deposits: &[Deposit], messages: &BTr
         place: Some(&place),
         names: &|tx| Some(ledger_accounts(chain, messages.get(tx)?, &[]).ok()?.iter().map(solana_key).collect()),
         handover_tx: &|key, nonce, next| handover_tx(&chain.digest(), key, nonce, next),
+        home: &super::evidence::home,
     })
 }
 

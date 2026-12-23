@@ -18,6 +18,7 @@ use super::{
     keep, lane_of_hex, send, unhex, why,
 };
 use crate::book::{PublicPart, assemble};
+use crate::l1_shown::Shown;
 use crate::slots;
 use crate::wire::{
     Sequencing, decode_availability, decode_blind_batch, decode_blind_cert, decode_settled_step_batch, decode_ticket_key, decode_ticket_release, encode_ticket_key,
@@ -38,6 +39,8 @@ pub(super) struct Seat {
     /// The state before each batch, of the last ones.
     before: BTreeMap<u64, DeskState>,
     checkpoints: u32,
+    /// What shows L1 the claims of the batches it signed and has not seen published. It checked them, so it takes nobody else's.
+    shows: BTreeMap<u64, Shown>,
     follows: Follower,
     /// The secrets of its seats of slot encryption, by pair. They are taken when their keys are made, and those are written before they are sent.
     slots: Vec<Vec<Secret>>,
@@ -95,7 +98,7 @@ impl Seat {
             let s = DeskState::from_bytes(&c.env, state)?;
             before.insert(s.seq, s);
         }
-        Ok(Seat { member, key, said, unwritten: BTreeMap::new(), locked: BTreeMap::new(), before, checkpoints: 0, follows: Follower::default(), slots, heard: vec![], wins, bodies: vec![], locked_on, voting: (u64::MAX, 0) })
+        Ok(Seat { member, key, said, unwritten: BTreeMap::new(), locked: BTreeMap::new(), before, checkpoints: 0, shows: BTreeMap::new(), follows: Follower::default(), slots, heard: vec![], wins, bodies: vec![], locked_on, voting: (u64::MAX, 0) })
     }
 
     /// Get the published batches that did not reach this member.
@@ -418,6 +421,9 @@ impl Seat {
             return Err("the records or the admitted circuits are not the batch's".into());
         }
         c.env.keep_admissions(&settled.claims.proofs)?;
+        if let Some(s) = c.shown(&settled.batch.claims, &settled.claims.proofs)? {
+            super::keep(&mut self.shows, seq, s);
+        }
         let signature = self.key.sign(&cert_message(&digest_of(&settled.header))).to_bytes();
         let r = WalRecord::CommitteeHeaderSig { seq, header_bytes: header, signature };
         wal.append(&r).map_err(|e| e.to_string())?;
@@ -494,9 +500,12 @@ impl Seat {
     }
 
     fn strip(&mut self, c: &mut Common, wal: &mut Wal, msg: &WireMsg) -> Result<Effects, String> {
-        let s = Strip::read(msg)?;
+        let mut s = Strip::read(msg)?;
         if c.knows(s.header.seq) {
             return Ok(vec![]);
+        }
+        if let Some(own) = self.shows.remove(&s.header.seq) {
+            s.shown = Some(own);
         }
         c.check_strip(&s)?;
         if let (false, Some(state)) = (self.before.contains_key(&(s.header.seq + 1)), &s.state) {

@@ -331,19 +331,16 @@ theorem home_kept {fl : Option Digest50} {Good : Digest50 → Prop} (keys : Keys
   exact ⟨Q, w, gw, c, chain_stands keys c h⟩
 
 /-- **A new object**: an account made with the commitment of the class's first state, under a good key, stands there. -/
-theorem created_stands {fl : Option Digest50} {Good : Digest50 → Prop} {vk : Digest50} {s s' : L2State} {p : P}
+theorem created_stands {fl : Option Digest50} {Good : Digest50 → Prop} {vk : Digest50} {s s' : L2State} {n : Nat} {p : P}
     (good : SolanaSquared.admits be fl vk p = true → Good vk)
     (empty : ∀ a, K.held (B.init K.p) a = 0)
-    (h : SolanaSquared.apply cfg be s (.create k vk fl (K.H (0, B.init K.p)) p) = some s') :
-    ∃ v, SolanaSquared.get k s'.accounts = some (.vk v) ∧ Stands K fl Good (fun _ => 0) v 0 (B.init K.p) := by
-  simp only [SolanaSquared.apply] at h
-  split at h
-  · rename_i c
-    simp only [Bool.and_eq_true] at c
-    obtain rfl := (Option.some.inj h).symm
-    refine ⟨_, by rw [SolanaSquared.get_put, ite_eq_left rfl], ⟨good c.2, rfl, rfl, B.inv_init _, fun a => ?_⟩⟩
-    rw [empty]; exact Int.le_refl _
-  · cases h
+    (h : SolanaSquared.apply cfg be s (.create vk fl (K.H (0, B.init K.p)) n p) = some s') :
+    ∃ v over, SolanaSquared.get (cfg.home vk fl (K.H (0, B.init K.p)) n) s'.accounts = some (.vk v) ∧ Stands K fl Good over v 0 (B.init K.p) ∧
+      ∀ a, over a = SolanaSquared.net (SolanaSquared.heldBy (SolanaSquared.get (cfg.home vk fl (K.H (0, B.init K.p)) n) s.accounts)) a := by
+  obtain ⟨port, e, _, adm, rfl⟩ := SolanaSquared.create_some h
+  refine ⟨_, fun a => SolanaSquared.net port a, by rw [SolanaSquared.get_put, ite_eq_left rfl], ⟨good adm, rfl, rfl, B.inv_init _, fun a => ?_⟩,
+    SolanaSquared.waiting_holds e⟩
+  rw [empty]; simp
 
 /-- **An upgrade changes the code and nothing else.** The account has the new key, which its floor admits and its old key agreed to,
 with the commitment, the port and the floor it had; every other account is as it was; and the ledger holds of each asset what it held.

@@ -10,7 +10,7 @@ use panzk_zkvm::sbpf_zk_exec::cpi::{Programs, Reserved};
 use panzk_zkvm::solana_slot::account_proof::AccountInfoSnapshot;
 use panzk_zkvm::solana_slot::partial_zk::{SPL_TOKEN_PROGRAM_ID as TOKEN, SYSTEM_PROGRAM_ID as SYSTEM};
 use panzk_zkvm::solana_squared::batch::{BatchError, Node, Proposer, receive};
-use panzk_zkvm::solana_squared::evidence::{Address, Chain, Instruction, Proof, Verifier, VkDesc, World, message};
+use panzk_zkvm::solana_squared::evidence::{Address, Chain, Instruction, Proof, Verifier, VkDesc, World, home, message};
 use panzk_zkvm::solana_squared::guarded_wallet::{Approval, Devices, Formula, Move, Policy, State, WalletLeg, event};
 use panzk_zkvm::solana_squared::pq_wallet::{Aggregate, WALLET_CTX, strip};
 use panzk_zkvm::solana_squared::*;
@@ -18,7 +18,6 @@ use pqtr_sched::{Epoch, Master, Release};
 
 use ed25519_dalek::{Signer as _, SigningKey};
 
-const WALLET: Address = [0xA8; 32];
 const DELAY: u64 = 3;
 
 struct Device {
@@ -56,6 +55,7 @@ impl Guardian {
 }
 
 struct Wallet<'a> {
+    at: Address,
     policy: Policy,
     state: State,
     alice: &'a SigningKey,
@@ -67,10 +67,10 @@ impl Wallet<'_> {
     fn leg(&self, p: &Proposer<'_>, m: &[u8], slot: u64, action: Move, delta: i64, signers: &[(u8, &Device)]) -> Leg<Proof> {
         let after = self.state.next(&self.policy, slot, &action).unwrap_or(self.state.clone()).commitment();
         let deltas = if delta == 0 { vec![] } else { vec![Delta { asset: NATIVE, delta }] };
-        let st = p.leg_statement(m, solana_key(&WALLET), after, deltas.clone()).unwrap();
+        let st = p.leg_statement(m, solana_key(&self.at), after, deltas.clone()).unwrap();
         let approval = Approval::Signed(signers.iter().map(|(at, d)| (*at, d.sign(&st.digest()))).collect());
         let proof = Proof::GuardedWallet(Box::new(WalletLeg { policy: self.policy.clone(), before: self.state.clone(), action, approval }));
-        Leg { key: solana_key(&WALLET), commitment: after, deltas, proof }
+        Leg { key: solana_key(&self.at), commitment: after, deltas, proof }
     }
 
     /// Make a move: Alice pays the fee, and `amount` lamports from her when it is a spend into the wallet, or to her.
@@ -78,7 +78,7 @@ impl Wallet<'_> {
         self.nonce += 1;
         let alice = self.alice.verifying_key().to_bytes();
         // A transaction of the wallet's names it, whether it moves lamports or not.
-        let (src, dst) = if delta < 0 { (WALLET, alice) } else { (alice, WALLET) };
+        let (src, dst) = if delta < 0 { (self.at, alice) } else { (alice, self.at) };
         let data = [&2u32.to_le_bytes()[..], &delta.unsigned_abs().to_le_bytes()].concat();
         let ix = Instruction { program: SYSTEM, accounts: vec![(src, src == alice, true), (dst, false, true)], data };
         let m = message(p.chain(), self.nonce, &alice, &[ix]);
@@ -123,8 +123,9 @@ fn guardians_replace_lost_devices_in_a_batch() {
     let mut p = node.propose(&w, vec![Deposit::value(10_000_000, solana_key(&alice.verifying_key().to_bytes()))]);
     p.act(Action::Deposit).unwrap();
     p.act(Action::Register(vk)).unwrap();
-    p.act(Action::Create { key: solana_key(&WALLET), vk, floor: None, commitment: state.commitment(), admission: None }).unwrap();
-    let mut wal = Wallet { policy, state, alice: &alice, nonce: 0 };
+    p.act(Action::Create { vk, floor: None, commitment: state.commitment(), number: 0, admission: None }).unwrap();
+    let at = home(&vk, None, &state.commitment(), 0)[..32].try_into().unwrap();
+    let mut wal = Wallet { at, policy, state, alice: &alice, nonce: 0 };
 
     wal.act(&mut p, 0, Move::Spend, 5_000, &[(0, &dev[0]), (2, &dev[2])]).unwrap();
     assert!(refused(wal.act(&mut p, 0, Move::Spend, 10, &[(0, &dev[0])])));
@@ -158,7 +159,7 @@ fn guardians_replace_lost_devices_in_a_batch() {
         let be = Verifier::new(&w, &w.chains[&chain]);
         let accepts = |delta| {
             let leg = wal.leg(&p, &m, DELAY, of(&[0, 2], lane), delta, &[]);
-            let st = p.leg_statement(&m, solana_key(&WALLET), leg.commitment, leg.deltas.clone()).unwrap();
+            let st = p.leg_statement(&m, solana_key(&wal.at), leg.commitment, leg.deltas.clone()).unwrap();
             be.leg(&vk, &st, &leg.proof)
         };
         assert_eq!((accepts(0), accepts(-1), accepts(1)), (true, false, false));
@@ -173,7 +174,7 @@ fn guardians_replace_lost_devices_in_a_batch() {
     let batch = p.finish();
     let got = receive(&w, &w.chains[&chain], &batch, &genesis).unwrap();
     assert_eq!(got.post.commitment(), node.state.commitment());
-    let a = node.state.accounts.get(&solana_key(&WALLET)).unwrap().unwrap().as_vk().unwrap().clone();
+    let a = node.state.accounts.get(&solana_key(&wal.at)).unwrap().unwrap().as_vk().unwrap().clone();
     assert_eq!((net(&a.port, NATIVE), a.commitment, a.vk), (3_000, wal.state.commitment(), vk));
 
     // --- A stripped leg: the signatures left to the batch's aggregate ---
@@ -181,9 +182,9 @@ fn guardians_replace_lost_devices_in_a_batch() {
     let mut p = node.propose(&w, Vec::new());
     let alice_at = alice.verifying_key().to_bytes();
     let data = [&2u32.to_le_bytes()[..], &500u64.to_le_bytes()].concat();
-    let m = message(p.chain(), 200, &alice_at, &[Instruction { program: SYSTEM, accounts: vec![(WALLET, false, true), (alice_at, false, true)], data }]);
+    let m = message(p.chain(), 200, &alice_at, &[Instruction { program: SYSTEM, accounts: vec![(wal.at, false, true), (alice_at, false, true)], data }]);
     let mut leg = wal.leg(&p, &m, DELAY, Move::Spend, -500, &[]);
-    let st = p.leg_statement(&m, solana_key(&WALLET), leg.commitment, leg.deltas.clone()).unwrap();
+    let st = p.leg_statement(&m, solana_key(&wal.at), leg.commitment, leg.deltas.clone()).unwrap();
     let (approval, signatures): (Vec<_>, Vec<_>) = [(0u8, &dev[0]), (2, &dev[4])]
         .map(|(at, d)| strip(&d.pk, &st.digest(), &d.sign(&st.digest())).map(|(c, s)| ((at, c), s)).unwrap())
         .into_iter()

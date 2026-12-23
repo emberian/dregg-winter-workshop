@@ -51,6 +51,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 
 use dsig_binfield::{BinZkProfile, Destination};
+pub use dsig_solana_wire::ledger_run::home_of;
 use dsig_solana_wire::ledger_run::{self as wire, Crossing, EMPTY_DATA, carried, owed};
 
 use claims::{Claim, EvItem};
@@ -614,16 +615,21 @@ impl Batch {
         self.turn_back(to, lamports, back, salt, wire::CALL)
     }
 
+    /// The lamports at `key`, where a wallet's account or nothing may be.
+    fn wallet_at(&self, key: &Root) -> Result<Option<u64>, StepError> {
+        match self.ledger.get(key) {
+            Some(Account::Svm { lamports, token: None, data }) if *data == wide(&EMPTY_DATA) => Ok(Some(*lamports)),
+            None if self.ledger.acc.node(0, place(key)) == ZERO => Ok(None),
+            _ => Err(StepError::Place),
+        }
+    }
+
     /// Take in the next entry made above, an account that came down ([`dsig_solana_wire::crossing`]): put it at its address `to`, where nothing
     /// is or lamports alone, with the digest `what` of its owner and data (Lean `account_arrives`). Where something else is, [`StepError::Place`], and
     /// [`Self::send_back`] is what is left.
     pub fn arrive(&mut self, to: Root, lamports: u64, back: Root, what: Root) -> Result<(), StepError> {
         let amount = StepError::Shape("an amount");
-        let was = match self.ledger.get(&to) {
-            Some(Account::Svm { lamports, token: None, data }) if *data == wide(&EMPTY_DATA) => Some(*lamports),
-            None if self.ledger.acc.node(0, place(&to)) == ZERO => None,
-            _ => return Err(StepError::Place),
-        };
+        let was = self.wallet_at(&to)?;
         let total = was.unwrap_or(0).checked_add(lamports).filter(|n| *n < LIMIT).ok_or(amount.clone())?;
         self.ledger.vault = self.ledger.vault.checked_add(lamports).filter(|v| *v < LIMIT).ok_or(amount)?;
         let (sibs, _) = self.ledger.put(to, Account::Svm { lamports: total, token: None, data: wide(&what) })?;
@@ -715,25 +721,26 @@ impl Batch {
         Ok(())
     }
 
-    /// Make an empty account at `key`, which has none, under the registered key `vk`. That `vk` refines `floor` is a claim.
-    pub fn create(&mut self, key: Root, vk: Root, floor: Option<Root>, commitment: Root) -> Result<(), StepError> {
-        if self.ledger.acc.node(0, place(&key)) != ZERO {
-            return Err(StepError::Place);
-        }
+    /// Make an account under the registered key `vk`, and return its address, which is [`home_of`] what it is made of. It has the lamports that came there
+    /// before it. That `vk` refines `floor` is a claim.
+    pub fn create(&mut self, vk: Root, floor: Option<Root>, commitment: Root, number: u64) -> Result<Root, StepError> {
+        let key = home_of(&vk, floor.as_ref(), &commitment, number);
+        let was = self.wallet_at(&key)?;
         if vk[0] == NATIVE || self.ledger.registry.node(0, place(&vk)) != vk {
             return Err(StepError::Shape("a key that is not registered"));
         }
         let known = self.ledger.registry.siblings(place(&vk));
-        let v = VkAccount { vk: wide(&vk), floor: floor.as_ref().map(wide), commitment: wide(&commitment), port: Vec::new(), nonce: 0 };
+        let port = was.map(|n| (NATIVE, i128::from(n))).into_iter().collect();
+        let v = VkAccount { vk: wide(&vk), floor: floor.as_ref().map(wide), commitment: wide(&commitment), port, nonce: 0 };
         let (sibs, _) = self.ledger.put(key, Account::Vk(v))?;
         self.tag(14);
-        self.tape.extend([key, vk, floor.unwrap_or(ZERO), commitment].concat());
+        self.tape.extend([vk, floor.unwrap_or(ZERO), commitment].concat());
         self.far(sibs);
         self.far(known);
-        self.tape.extend([floor.is_some() as u64, 0]);
+        self.tape.extend([floor.is_some() as u64, number, was.is_some() as u64, was.unwrap_or(0), 0, 0]);
         self.claims.extend(floor.map(|floor| Claim::Floor { floor, vk }));
         self.acts += 1;
-        Ok(())
+        Ok(key)
     }
 
     /// Give the account at `key` the registered key `next`. That its present key agrees, and that `next`
@@ -918,8 +925,8 @@ impl Batch {
                     out.push(item(l1::ARRIVE, &[&words[..5], &words[6..16], far(words[5], DEPTH)]));
                     16
                 }
-                l1::CREATE if words[18] == 0 => {
-                    out.push(item(l1::CREATE, &[&words[..8], &words[12..16], far(words[16], DEPTH), far(words[17], DEPTH)]));
+                l1::CREATE if words[14] == 0 => {
+                    out.push(item(l1::CREATE, &[&words[..4], &words[8..12], &words[15..18], far(words[12], DEPTH), far(words[13], DEPTH)]));
                     20
                 }
                 l1::REGISTER => {

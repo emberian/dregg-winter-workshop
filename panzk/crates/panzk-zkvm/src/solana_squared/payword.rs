@@ -15,7 +15,8 @@
 //! The payee serves against [`Channel::backed`]: a port that covers the cap. Settling costs the receiver one hash a tick.
 //!
 //! A payee may go by a name ([`name_key`], the key of `Dreggference.ObliviousNaming`): the name's account is the one at its key,
-//! under its owner's signature key ([`owned_by`]). One ledger root has at most one account there. Whoever creates it first has it.
+//! under its owner's signature key ([`owned_by`]). One ledger root has at most one account there: one the ledger began with, for an account that is made is at the
+//! address of its own key ([`super::evidence::home`]).
 
 use dsig_dark_coord::pq_vdf::{TURBOSHAKE_PAD_BYTE, turbo_shake12_step};
 use dsig_field::keccak::{TurboShake256, turboshake256};

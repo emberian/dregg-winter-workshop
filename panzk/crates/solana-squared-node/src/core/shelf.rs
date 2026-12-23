@@ -10,6 +10,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use super::Strip;
+use crate::l1_shown::Shown;
 use super::{BinReader, BinWriter, decode_availability, encode_availability, read_op_cert, write_op_cert};
 use dsig_solana_wire::bridge_vault::Header;
 
@@ -27,6 +28,7 @@ impl Strip {
         w.bytes(&self.data);
         w.bytes(&encode_availability(&self.availability));
         w.fixed(&self.operator_sig);
+        w.opt(self.shown.as_ref(), |w, s| w.bytes(&s.to_bytes()));
         w.finish()
     }
 
@@ -38,6 +40,7 @@ impl Strip {
             data: r.vec(MOST)?,
             availability: decode_availability(r.slice(MOST)?)?,
             operator_sig: r.fixed()?,
+            shown: r.opt(|r| Shown::from_bytes(r.slice(MOST)?))?,
             state: None,
         };
         r.is_empty().then_some(s)
@@ -120,7 +123,7 @@ mod tests {
         let header = Header { seq: 12, ..Header::from_bytes(&[0; dsig_solana_wire::bridge_vault::HEADER_BYTES]) };
         let cert = Certificate { members: vec![[1; 32], [2; 32]], signatures: vec![(1, [3; 64])] };
         let availability = Availability::open_under(&[7; 50], &data, &publish(&data).unwrap().1).unwrap();
-        let s = Strip { header, cert, availability, data, operator_sig: [4; 64], state: Some(vec![5; 100]) };
+        let s = Strip { header, cert, availability, data, operator_sig: [4; 64], state: Some(vec![5; 100]), shown: Some(Shown { opening: vec![6; 9], calls: vec![vec![7], vec![8; 3]] }) };
         shelf.put(&s).unwrap();
         // Another copy without the state does not take it away.
         shelf.put(&Strip { state: None, ..s.clone() }).unwrap();

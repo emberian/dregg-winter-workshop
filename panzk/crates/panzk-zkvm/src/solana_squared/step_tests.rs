@@ -95,6 +95,7 @@ fn with_rules<R>(first: u64, deposits: &[Crossing], txs: &[&Transaction], f: imp
         place: Some(&|k| place(&narrow(k).unwrap())),
         names: &|tx| named.get(tx).cloned(),
         handover_tx: &|k, n, vk| wide(&chain(&[narrow(k).unwrap(), narrow(vk).unwrap(), [3, n, 0, 0]])),
+        home: &|vk, floor, c, n| wide(&home_of(&narrow(vk).unwrap(), floor.map(|f| narrow(f).unwrap()).as_ref(), &narrow(c).unwrap(), n)),
     })
 }
 
@@ -405,50 +406,54 @@ fn no_deposit_is_in_the_way() {
 #[test]
 fn accounts_and_keys_are_made_in_a_batch() {
     let from = ledger();
-    let (new, vk) = (r(60), keys(2).vk());
+    let vk = keys(2).vk();
+    let new = home_of(&vk, None, &r(1), 0);
     let mut b = Batch::new(INST, &from);
     b.register(vk).unwrap();
-    b.create(new, vk, None, r(1)).unwrap();
-    b.deposit(new, 500).unwrap();
+    // Lamports that come to the address before its account are the account's.
+    b.deposit(new, 100).unwrap();
+    assert_eq!(b.create(vk, None, r(1), 0), Ok(new));
+    b.deposit(new, 400).unwrap();
     let t = transfer(&mut b, r(1), &[(2, new, r(2), Moves::lamports(-400))], vec![out(r(900), 400)], 0);
     b.transaction(&t).unwrap();
     both(&from, &b).unwrap();
-    let create = |key, floor: Option<Root>| Action::Create {
-        key: wide(&key),
+    let create = |floor: Option<Root>| Action::Create {
         vk: wide(&vk),
         floor: floor.as_ref().map(wide),
         commitment: wide(&r(1)),
+        number: 0,
         admission: Some(None),
     };
-    let acts = [Action::Register(wide(&vk)), create(new, None), Action::Deposit, action(&t)];
+    let acts = [Action::Register(wide(&vk)), Action::Deposit, create(None), Action::Deposit, action(&t)];
     agrees(&from, &b.ledger, &b.deposits, &[&t], &acts);
-    b.create(r(61), vk, Some(r(55)), r(1)).unwrap();
+    b.create(vk, Some(r(55)), r(1), 0).unwrap();
     assert_eq!(b.claims, [Claim::Floor { floor: r(55), vk }]);
     assert_eq!(b.run().unwrap().statement.outs[1..5], chain(&[b.claims[0].digest(&INST).unwrap()]));
     assert_eq!(b.l1_items(60), None);
 
     // Again, over an account, under a key nobody registered.
     assert_eq!(b.register(vk), Err(StepError::Place));
-    assert_eq!(b.create(new, vk, None, r(1)), Err(StepError::Place));
-    assert!(b.create(r(62), keys(0).vk(), None, r(1)).is_err());
+    assert_eq!(b.create(vk, None, r(1), 0), Err(StepError::Place));
+    assert!(b.create(keys(0).vk(), None, r(1), 0).is_err());
+    // Another key, another state, a floor or another number: another address.
+    let others = [home_of(&keys(0).vk(), None, &r(1), 0), home_of(&vk, None, &r(2), 0), home_of(&vk, Some(&ZERO), &r(1), 0), home_of(&vk, None, &r(1), 1)];
+    assert!(others.iter().all(|k| *k != new));
     assert!(b.register([0, 1, 2, 3]).is_err(), "the id of lamports");
     // The program's own refusals, on a tape its maker changed.
     let changed = |f: &dyn Fn(&mut Batch)| {
         let mut b = Batch::new(INST, &from);
         b.register(vk).unwrap();
-        b.create(new, vk, None, r(1)).unwrap();
+        b.create(vk, None, r(1), 0).unwrap();
         f(&mut b);
         both(&from, &b)
     };
     assert_eq!(changed(&|_| ()), Ok(()));
-    // Account 2's place, with its siblings: what is there is not nothing.
-    assert_eq!(changed(&|b| {
-        let at = item_at(b, 14);
-        b.tape[at..at + 4].copy_from_slice(&r(2));
-        b.far[DEPTH..2 * DEPTH].copy_from_slice(&from.acc.siblings(2));
-    }), Err(StepError::Refused));
+    // Account 2's place, with its siblings; lamports that nobody sent there; another number, so another address, at the place of this one.
+    assert_eq!(changed(&|b| b.far[DEPTH..2 * DEPTH].copy_from_slice(&from.acc.siblings(2))), Err(StepError::Refused));
+    assert_eq!(changed(&|b| { let at = item_at(b, 14); b.tape[at + 16..at + 18].copy_from_slice(&[1, 5]) }), Err(StepError::Refused));
+    assert_eq!(changed(&|b| { let at = item_at(b, 14); b.tape[at + 15] = 1 }), Err(StepError::Refused));
     // Another key than the one registered; the registered one over a key that is there.
-    assert_eq!(changed(&|b| { let at = item_at(b, 14); b.tape[at + 4] ^= 1 }), Err(StepError::Refused));
+    assert_eq!(changed(&|b| { let at = item_at(b, 14); b.tape[at] ^= 1 }), Err(StepError::Refused));
     assert_eq!(changed(&|b| {
         let at = item_at(b, 15);
         b.tape[at..at + 4].copy_from_slice(&r(77));

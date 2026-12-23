@@ -322,6 +322,12 @@ pub fn handover_tx(chain: &Digest, key: &Key, nonce: u64, next: &Digest) -> Dige
     digest50(b"solana-squared.handover/v1", &[chain, key, &nonce.to_le_bytes(), next])
 }
 
+/// The address of an account that is made ([`super::Rules::home`]): 32 bytes, as those of Solana's accounts are, so that a deposit can name it.
+pub fn home(vk: &Digest, floor: Option<&Digest>, commitment: &Digest, number: u64) -> Key {
+    let of = digest50(b"solana-squared.home/v1", &[vk, floor.map_or(&[], |f| &f[..]), commitment, &number.to_le_bytes()]);
+    solana_key(of[..32].try_into().expect("32 bytes"))
+}
+
 #[derive(Clone, Debug)]
 pub enum Proof {
     Solana(Box<SolanaProof>),

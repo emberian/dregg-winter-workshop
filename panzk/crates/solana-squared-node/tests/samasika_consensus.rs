@@ -602,7 +602,7 @@ fn orders_under_slot_encryption(s: &mut Sim, u: &[SigningKey]) {
         let slot = s.producer(2).head().unwrap().ledger.slot + 1;
         let inst = s.producer(2).env().inst;
         let order = |s: &mut Sim, n: usize, spoil: bool| {
-            let by = Payer { key: &u[n], commitment: PLAIN, nonce: s.account(&u[n]).nonce, slot };
+            let by = Payer { key: &u[n], account: key_of(&address(&u[n])), commitment: PLAIN, nonce: s.account(&u[n]).nonce, slot };
             let hidden = s.pay(&u[n], home, sent, 1);
             let (lane, ticket, mut ct) = sender.seal(&columns, &address(&u[n]), &blind_payload(&hidden)).unwrap();
             if spoil {

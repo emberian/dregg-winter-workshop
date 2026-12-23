@@ -45,7 +45,7 @@ use panzk_zkvm::solana_squared::step::claims::{Claim, key_of, solana_run, stripp
 use panzk_zkvm::solana_squared::step::l1_claims;
 use panzk_zkvm::solana_squared::step::settle::header_of;
 use panzk_zkvm::solana_squared::step::stuck::{StuckProof, taken};
-use panzk_zkvm::solana_squared::step::{Auth, Batch, LIMIT, Ledger, Moves, ProvingTape, Root, Signature, StepError, StepLeg, Transaction, narrow, short, tx_of, wide};
+use panzk_zkvm::solana_squared::step::{Auth, Batch, LIMIT, Ledger, Moves, ProvingTape, Root, Signature, StepError, StepLeg, Transaction, home_of, narrow, short, tx_of, wide};
 use panzk_zkvm::solana_squared::vault::{self, FloorRegistry};
 use panzk_zkvm::solana_squared::{Account, Deposit, Digest, NATIVE, net, solana_key};
 use serde::{Deserialize, Serialize};
@@ -132,7 +132,8 @@ pub struct Env {
     /// The Solana programs that run here, if any do.
     pub solana: Option<Chain>,
     pub pool: Option<PoolEnv>,
-    /// L1 runs this vault's batches or checks their proofs, and takes nobody's word for what they leave to be shown: they leave nothing.
+    /// L1 runs this vault's batches or checks their proofs, and takes nobody's word for what they leave to be shown. So no action leaves anything; only an entry of
+    /// L1's queue that the ledger cannot take in does, and L1 is shown that ([`crate::l1_shown`]).
     pub claimless: bool,
     /// Bytes of a batch's key set of slot encryption. Zero: the committee has no such keys.
     pub key_set: u64,
@@ -585,10 +586,18 @@ fn fee_salt(ciphertext: &[u8]) -> Root {
     [SealedOrder::fee_nonce(ciphertext), u64::from_le_bytes(*b"ssq-fee\0"), 0, 0]
 }
 
+/// The state an account is made with that a key alone signs for.
+pub const PLAIN: Root = [1, 0, 0, 0];
+
+/// The account an Ed25519 key pays for a sealed order from: the one that it makes, or the one a ledger began with at its address.
+pub fn account_of(ledger: &Ledger, signer: &[u8; 32]) -> Root {
+    let made = home_of(&vk_of(&VkDesc::Signer(*signer)), None, &PLAIN, 0);
+    if ledger.get(&made).is_some_and(|a| a.as_vk().is_some()) { made } else { key_of(signer) }
+}
+
 /// The [`SealedOrder::fee`] of a payer whose account has the commitment `commitment` and the nonce `nonce` when the order's batch runs,
 /// in slot `slot`: what the account's owner signs of the leg that pays `lamports`. So one signature pays for the order and is the leg's.
-pub fn blind_fee_message(inst: &Root, payer: &[u8; 32], commitment: &Root, nonce: u64, slot: u64, ciphertext: &[u8], lamports: u64) -> Vec<u8> {
-    let key = key_of(payer);
+pub fn blind_fee_message(inst: &Root, key: Root, payer: &[u8; 32], commitment: &Root, nonce: u64, slot: u64, ciphertext: &[u8], lamports: u64) -> Vec<u8> {
     let claim = Claim::Leg {
         tx: tx_of(&fee_salt(ciphertext), &[], std::iter::once(key)),
         key,
@@ -791,15 +800,15 @@ impl Work {
     fn act(&mut self, env: &Env, action: &MempoolAction, seed: Option<[u8; 32]>) -> Result<Value, String> {
         let none = Ok(Value::Null);
         match action {
-            MempoolAction::CreateAccount { key, vk, commitment, signer_pubkey_hex } => {
+            MempoolAction::CreateAccount { vk, commitment, number, signer_pubkey_hex } => {
                 if let Some(pk) = signer_pubkey_hex {
                     if vk_of(&VkDesc::Signer(decode_hex_exact("signer_pubkey_hex", pk)?)) != *vk {
                         return Err("the key is not the signer's".into());
                     }
                 }
                 self.register(*vk);
-                self.batch.create(*key, *vk, None, *commitment).map_err(why)?;
-                none
+                let key = self.batch.create(*vk, None, *commitment, *number).map_err(why)?;
+                Ok(json!({ "address_hex": hex::encode(address_of(&key)) }))
             }
             MempoolAction::TransferOrExit { .. } => self.transfer(action).map(|()| Value::Null),
             MempoolAction::ShieldedFaucet { payment_address_hex } => self.faucet(env, payment_address_hex, seed.ok_or("a faucet's randomness")?),
@@ -825,7 +834,7 @@ impl Work {
                 let auth = funder_auth_hex.as_deref().map(|a| authority(a, funder_signer_pubkey_hex.as_deref())).transpose()?;
                 self.private(env, *child_account, funder_account.zip(auth), *l).map(|()| Value::Null)
             }
-            MempoolAction::TreasuryCreate { address_hex, owner_pubkey_hex, floor_hex, circuit_code_hex, statement_words, zolean_cert_hex } => {
+            MempoolAction::TreasuryCreate { owner_pubkey_hex, floor_hex, circuit_code_hex, statement_words, zolean_cert_hex } => {
                 let desc = VkDesc::Vault {
                     floor: decode_hex_exact("floor_hex", floor_hex)?,
                     circuit: circuit_of(circuit_code_hex)?,
@@ -833,11 +842,11 @@ impl Work {
                 };
                 let VkDesc::Vault { floor, circuit, .. } = &desc else { unreachable!("a treasury's key") };
                 self.state.admitted.insert((*floor, *circuit));
-                let (vk, key) = (vk_of(&desc), key_of(&decode_hex_exact("address_hex", address_hex)?));
+                let (vk, floor) = (vk_of(&desc), short(floor));
                 self.register(vk);
-                self.batch.create(key, vk, Some(short(floor)), short(&vault::commitment(0))).map_err(why)?;
+                let key = self.batch.create(vk, Some(floor), short(&vault::commitment(0)), 0).map_err(why)?;
                 self.proofs.push(Proof::Floor { desc, admission: Some((statement_words.clone(), unhex("zolean_cert_hex", zolean_cert_hex)?)) });
-                none
+                Ok(json!({ "address_hex": hex::encode(address_of(&key)) }))
             }
             MempoolAction::TreasuryPay { address_hex, payouts, vault_proof_wire_hex, .. } => {
                 let raw = unhex("a treasury's proof", vault_proof_wire_hex)?;
@@ -922,7 +931,9 @@ impl Work {
                 let com = to_new_commitment.ok_or("the receiver's commitment")?;
                 if let Some(vk) = to_new_vk {
                     self.register(*vk);
-                    self.batch.create(*to, *vk, None, com).map_err(why)?;
+                    if self.batch.create(*vk, None, com, 0).map_err(why)? != *to {
+                        return Err("the receiver's address is not of that key and state".into());
+                    }
                 }
                 let (auth, proof) = next()?;
                 legs.push(leg(*to, com, signed(*lamports)?, (*asset, tokens), auth));
@@ -1051,12 +1062,12 @@ fn fresh(s: &DeskState, notes: &Shielded, spend: &Spend, out: u64, binding: &Has
 fn touches(env: &Env, a: &MempoolAction) -> Vec<Root> {
     let address = |s: &str| decode_hex_exact::<32>("", s).ok().map(|k| key_of(&k));
     match a {
-        MempoolAction::CreateAccount { key, .. } => vec![*key],
+        MempoolAction::CreateAccount { vk, commitment, number, .. } => vec![home_of(vk, None, commitment, *number)],
         MempoolAction::TransferOrExit { from, to, .. } => std::iter::once(*from).chain(*to).collect(),
         MempoolAction::FissionOrder { owner_key, .. } => vec![*owner_key],
         MempoolAction::ShieldedFaucet { .. } => env.pool.iter().map(|p| key_of(&p.faucet)).collect(),
         MempoolAction::PrivateL3Settle { child_account, funder_account, .. } => std::iter::once(*child_account).chain(*funder_account).collect(),
-        MempoolAction::TreasuryCreate { address_hex, .. } | MempoolAction::TreasuryPay { address_hex, .. } | MempoolAction::TreasuryUpgrade { address_hex, .. } => {
+        MempoolAction::TreasuryPay { address_hex, .. } | MempoolAction::TreasuryUpgrade { address_hex, .. } => {
             address(address_hex).into_iter().collect()
         }
         _ => vec![],
@@ -1301,10 +1312,10 @@ impl Draft {
             }
         };
         let pay = |env: &Env, w: &mut Work| {
-            let key = key_of(&o.payer);
+            let key = account_of(w.batch.ledger(), &o.payer);
             let v = vk_account(w.batch.ledger(), &key)?;
             let com = narrow(&v.commitment).ok_or("a commitment")?;
-            if blind_fee_message(&env.inst, &o.payer, &com, v.nonce, w.slot(), &o.ciphertext, lamports) != *message {
+            if blind_fee_message(&env.inst, key, &o.payer, &com, v.nonce, w.slot(), &o.ciphertext, lamports) != *message {
                 return Err("the fee is not of this ciphertext, price, slot and nonce".to_string());
             }
             let legs = vec![leg(key, com, -signed(lamports)?, (NATIVE, 0), Auth::Claimed)];
@@ -1618,9 +1629,12 @@ mod tests {
         let (sequencer, member) = (env(1), env(2));
         let state = DeskState::genesis(&member, &made.manifest).unwrap();
         let mut t = Two { sequencer, member, state };
-        let of = |n: u8| (key_of(&[n; 32]), Keys::new([n; 32]));
-        let (a, link, b) = (of(1), of(2), of(3));
         let (inst, plain) = (t.member.inst, [1, 0, 0, 0]);
+        let of = |n: u8| {
+            let k = Keys::new([n; 32]);
+            (home_of(&k.vk(), None, &plain, 0), k)
+        };
+        let (a, link, b) = (of(1), of(2), of(3));
         let pays = |from: &(Root, Keys), to: &(Root, Keys), nonces: [u64; 2], slot: u64, n: u64, made: bool| {
             let (salt, keys) = ([n, slot, 7, 7], [from.0, to.0]);
             let tx = tx_of(&salt, &[], keys.into_iter());
@@ -1633,10 +1647,10 @@ mod tests {
                 lamports: n, asset: NATIVE, token_amount: 0, fee: 0, auth_hex: [sign(from, nonces[0], -(n as i64)), sign(to, nonces[1], n as i64)].join(","), signer_pubkey_hex: None,
             }
         };
-        let create = MempoolAction::CreateAccount { key: a.0, vk: a.1.vk(), commitment: plain, signer_pubkey_hex: None };
+        let create = MempoolAction::CreateAccount { vk: a.1.vk(), commitment: plain, number: 0, signer_pubkey_hex: None };
         t.batch(&[], vec![create], &[]);
         let slot = t.state.ledger.slot + 1;
-        t.batch(&[([1; 32], 9_000)], vec![pays(&a, &link, [0, 0], slot, 5_000, true), pays(&link, &b, [1, 0], slot, 5_000, true)], &[]);
+        t.batch(&[(address_of(&a.0), 9_000)], vec![pays(&a, &link, [0, 0], slot, 5_000, true), pays(&link, &b, [1, 0], slot, 5_000, true)], &[]);
         let holds = |t: &Two, k: &Root| panzk_zkvm::solana_squared::net(&t.state.ledger.get(k).unwrap().holds(), NATIVE);
         assert_eq!([&a, &link, &b].map(|k| holds(&t, &k.0)), [4_000, 0, 5_000]);
         // An account that is there is not made again, so nobody's key is put in the place of another's.
@@ -1764,8 +1778,9 @@ mod tests {
         // A user's account, and the genesis lamports.
         let user = SigningKey::from_bytes(&[0x61; 32]);
         let me = user.verifying_key().to_bytes();
-        let (key, plain) = (key_of(&me), [7, 0, 0, 0]);
-        let create = MempoolAction::CreateAccount { key, vk: vk_of(&VkDesc::Signer(me)), commitment: plain, signer_pubkey_hex: Some(hex::encode(me)) };
+        let (vk, plain) = (vk_of(&VkDesc::Signer(me)), PLAIN);
+        let key = home_of(&vk, None, &plain, 0);
+        let create = MempoolAction::CreateAccount { vk, commitment: plain, number: 0, signer_pubkey_hex: Some(hex::encode(me)) };
         let g = m.genesis_pool.as_ref().unwrap();
         let first = t.batch(&[(pool.faucet, 1 << 44), (pool_address, g.pool_lamports)], vec![create.clone(), create], &[]);
         assert!(first.results[0].is_ok() && first.results[1].is_err(), "an account is made once");
@@ -1774,7 +1789,7 @@ mod tests {
         let sk = [0x91; 32];
         let wallet = Wallet::from_seed(&[0x92; 32], &pool5_pk_prf(&sk));
         let address = wallet.address(&wallet.index(&[0; 8]));
-        t.batch(&[(me, 100 * SOL)], vec![MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(address.0) }], &[]);
+        t.batch(&[(address_of(&key), 100 * SOL)], vec![MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(address.0) }], &[]);
         let records: Vec<NoteRecord> = t
             .state
             .records
@@ -1820,7 +1835,7 @@ mod tests {
         let sealed = |nonce, slot, inst: &Root| {
             let (ciphertext, bits) = (vec![0xEE; 300], transfer_bits(1, 1));
             let lamports = blind_fee(&Prices { byte: 1, bit: 1, margin: 1_000 }, 300, bits, 7).unwrap();
-            let fee = blind_fee_message(inst, &me, &plain, nonce, slot, &ciphertext, lamports);
+            let fee = blind_fee_message(inst, key, &me, &plain, nonce, slot, &ciphertext, lamports);
             (SealedOrder { ticket: 0, payer: me, ciphertext, bits, tip: 7, fee_signature: user.sign(&fee).to_bytes(), fee, void: None, signature: [0; 64] }, lamports)
         };
         let inst = t.member.inst;

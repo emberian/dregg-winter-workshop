@@ -375,6 +375,8 @@ pub struct SlotSender {
 #[derive(Clone, Copy, Debug)]
 pub struct Payer<'k> {
     pub key: &'k SigningKey,
+    /// Its address in the ledger ([`crate::book::account_of`]).
+    pub account: Root,
     pub commitment: Root,
     pub nonce: u64,
     pub slot: u64,
@@ -423,7 +425,7 @@ impl SlotSender {
         let payer = by.key.verifying_key().to_bytes();
         let key_set = self.setup.key_set_len(self.seating.how().0) as u64;
         let fees = slot_fees(&asks.prices, key_set, ciphertext.len(), asks.bits, asks.tip).ok_or("an amount")?;
-        let [fee, void] = fees.map(|n| blind_fee_message(inst, &payer, &by.commitment, by.nonce, by.slot, &ciphertext, n));
+        let [fee, void] = fees.map(|n| blind_fee_message(inst, by.account, &payer, &by.commitment, by.nonce, by.slot, &ciphertext, n));
         let sign = |m: &[u8]| by.key.sign(m).to_bytes();
         let (fee_signature, void_signature) = (sign(&fee), sign(&void));
         let mut o = SealedOrder { ticket, payer, ciphertext, bits: asks.bits, tip: asks.tip, fee, fee_signature, void: Some((void, void_signature)), signature: [0; 64] };

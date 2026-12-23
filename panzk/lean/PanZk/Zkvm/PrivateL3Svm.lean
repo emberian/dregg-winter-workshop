@@ -29,7 +29,7 @@ claim. The parent is not shown it: it has the digest of all claims, and for each
 namespace PanZk.Zkvm.PrivateL3
 
 open PanZk.Zkvm.SolanaSquared (L2State Config Backend Action Exec Leg LegStatement Account Asset native net net_append supply apply applyAll solvent
-  ofDeltas amounts adjust net_adjust net_neg net_bump clear_some exec_clears rekey_some refund_some solanaSquared_zero_inflation Deposit neg bump)
+  ofDeltas amounts adjust net_adjust net_neg net_bump clear_some exec_clears rekey_some refund_some create_some solanaSquared_zero_inflation Deposit neg bump)
 open PanZk.Zkvm.SolanaSquared.Book
 open PanZk.Zkvm.PrivateRun (Call Layout Entry Cell linkCircuit linkCircuit_sound appKey commit cells quads layout layout_shaped)
 open PanZk.Zkvm.SemVmLinks HiddenPlacement HiddenBookSound HiddenSponge HiddenRows
@@ -393,11 +393,7 @@ theorem vault_moves {cfg : Config} {be : Backend P} {s s' : L2State} {act : Acti
     obtain ⟨_, _, _, _, _, _, _, _, _, rfl⟩ := clear_some (exec_clears h).2
     exact .inl ⟨rfl, by simp only [net_adjust, net_neg, exitsOf]; omega⟩
   | register vk => obtain rfl := (Option.some.inj h).symm; exact .inl ⟨rfl, by simp [exitsOf, amounts, net]⟩
-  | create k vk floor c p =>
-    simp only [apply] at h
-    split at h
-    · obtain rfl := (Option.some.inj h).symm; exact .inl ⟨rfl, by simp [exitsOf, amounts, net]⟩
-    · cases h
+  | create vk floor c n p => obtain ⟨_, _, _, _, rfl⟩ := create_some h; exact .inl ⟨rfl, by simp [exitsOf, amounts, net]⟩
   | upgrade k vk auth p =>
     simp only [apply] at h
     split at h

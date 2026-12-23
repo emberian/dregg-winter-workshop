@@ -23,7 +23,7 @@ use super::evidence::{Address, Exit, Proof, StepChain, VkDesc, World};
 use super::step::claims::{ClaimBundle, consent_digest, key_of, vk_of};
 use super::step::l1_claims::Wires;
 use super::step::settle::Settled;
-use super::step::{Auth, Batch, BatchZk, Ledger, Moves, Root, StepLeg, Transaction, short, tx_of, wide};
+use super::step::{Auth, Batch, BatchZk, Ledger, Moves, Root, StepLeg, Transaction, home_of, short, tx_of, wide};
 use super::vault::{self, FloorInterface, FloorRegistry, FloorSpec, VaultProof};
 use super::{Deposit, Digest, VkAccount, solana_key};
 use crate::floor_checker::FLOOR_PROFILE;
@@ -142,6 +142,12 @@ impl Treasury {
         self.desc_of(&self.circuit)
     }
 
+    /// The address of a treasury that `owner` makes with `circuit` for `floor`.
+    pub fn home(floor: &Digest, circuit: &CircuitDesc, owner: &SigningKey) -> Address {
+        let desc = VkDesc::Vault { floor: *floor, circuit: circuit.digest(), owner: owner.verifying_key().to_bytes() };
+        wide(&home_of(&vk_of(&desc), Some(&short(floor)), &short(&vault::commitment(0)), 0))[..32].try_into().expect("32 bytes")
+    }
+
     /// The wires of an update that pays `payouts`. An error when the circuit has none.
     pub fn witness(&self, payouts: &[u64]) -> Result<Witness, VkError> {
         let after = self.released + payouts.iter().sum::<u64>();
@@ -179,7 +185,7 @@ impl Draft {
     pub fn create(&mut self, t: &Treasury, c: &Candidate) -> Result<(), String> {
         let vk = vk_of(&t.desc());
         self.batch.register(vk).map_err(|e| format!("{e:?}"))?;
-        self.batch.create(key_of(&t.address), vk, Some(short(&t.floor)), short(&vault::commitment(0))).map_err(|e| format!("{e:?}"))?;
+        self.batch.create(vk, Some(short(&t.floor)), short(&vault::commitment(0)), 0).map_err(|e| format!("{e:?}"))?;
         self.proofs.push(Proof::Floor { desc: t.desc(), admission: Some((c.statement.clone(), c.cert.clone())) });
         Ok(())
     }
@@ -432,7 +438,7 @@ mod live {
         let mut live = Live { l1, op, committee: receiver(dir)?, say, steps: Vec::new(), refusals: Vec::new(), last: None };
         let owner = SigningKey::from_bytes(&[0x0A; 32]);
         let thief = SigningKey::from_bytes(&[0x7F; 32]);
-        let mut t = Treasury { address: [0x7E; 32], floor, owner, circuit: c.v1.circuit.clone(), released: 0 };
+        let mut t = Treasury { address: Treasury::home(&floor, &c.v1.circuit, &owner), floor, owner, circuit: c.v1.circuit.clone(), released: 0 };
         let people: [Address; 5] = [0xA1, 0xA2, 0xA3, 0xA4, 0xA5].map(|n| [n; 32]);
         for k in &people {
             // The rent of an empty account, which a payment below it could not open.

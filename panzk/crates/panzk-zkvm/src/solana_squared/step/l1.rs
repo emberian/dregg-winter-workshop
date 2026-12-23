@@ -159,10 +159,10 @@ impl Room {
             b.call(at(0), exits.max(1) as u64, ZERO, &t)?;
         }
         (0..self.registers as u64).try_for_each(|i| b.register([1 << 20 | i, 1, 0, 0]))?;
-        (0..self.creates as u64).try_for_each(|i| {
-            b.create([1 << 21 | i, 0, 0, 0], [1 << 20, 1, 0, 0], (i < self.floors as u64).then_some([9; 4]), ZERO)
-        })?;
-        (0..self.upgrades as u64).try_for_each(|i| b.upgrade([1 << 21 | i, 0, 0, 0], [1 << 20 | i, 1, 0, 0]))?;
+        let made = (0..self.creates as u64)
+            .map(|i| b.create([1 << 20, 1, 0, 0], (i < self.floors as u64).then_some([9; 4]), ZERO, i))
+            .collect::<Result<Vec<Root>, StepError>>()?;
+        made[..self.upgrades].iter().zip(0u64..).try_for_each(|(k, i)| b.upgrade(*k, [1 << 20 | i, 1, 0, 0]))?;
         for t in 0..self.transactions {
             let (n, exits) = if t == 0 { (most, self.exits) } else { (1, 0) };
             let salt = [t as u64, 0, 0, 0];

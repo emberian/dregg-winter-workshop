@@ -39,6 +39,8 @@ use pqtr_core::merkle::Path as MerklePath;
 use pqtr_sched::{Commitment, PublishedTicketKey, TicketRelease};
 use serde::{Deserialize, Serialize};
 
+use crate::l1_shown::Shown;
+
 /// Logical peer address across both `chaos_netsim` and TCP/HTTP daemons.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum PeerId {
@@ -1449,11 +1451,12 @@ pub struct ShieldedRecordWire {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MempoolAction {
-    /// Register a verifier key and create an account under it.
+    /// Register a verifier key and create an account under it, at the address [`panzk_zkvm::solana_squared::step::home_of`] makes of the two and `number`.
     CreateAccount {
-        key: Root,
         vk: Root,
         commitment: Root,
+        #[serde(default)]
+        number: u64,
         /// Optional Ed25519 pubkey when creating an Ed25519 `VkDesc::Signer` account.
         signer_pubkey_hex: Option<String>,
     },
@@ -1464,7 +1467,7 @@ pub enum MempoolAction {
         from_new_commitment: Root,
         to: Option<Root>,
         to_new_commitment: Option<Root>,
-        /// The receiver has no account: it is made first, under this key and in the state `to_new_commitment`.
+        /// The receiver has no account: it is made first, under this key and in the state `to_new_commitment`, and `to` is the address of that.
         #[serde(default)]
         to_new_vk: Option<Root>,
         exit_recipient_hex: Option<String>,
@@ -1530,9 +1533,8 @@ pub enum MempoolAction {
         funder_signer_pubkey_hex: Option<String>,
         private_leg_wire_hex: String,
     },
-    /// Create a `.zolean` floor-protected treasury (`VaultFloor`).
+    /// Create a `.zolean` floor-protected treasury (`VaultFloor`), at the address of its key and its floor.
     TreasuryCreate {
-        address_hex: String,
         owner_pubkey_hex: String,
         floor_hex: String,
         circuit_code_hex: String,
@@ -1732,6 +1734,9 @@ pub enum WireMsg {
         shielded_spent_hex: Vec<String>,
         shielded_records: Vec<ShieldedRecordWire>,
         ledger_snapshot_hex: Option<String>,
+        /// What shows L1 the claims it leaves ([`crate::l1_shown::Shown`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shown: Option<Shown>,
     },
     /// Light Client or permissionless Backup Prover samples DA for `seq` from a Committee member.
     SampleDa {
@@ -1745,6 +1750,8 @@ pub enum WireMsg {
         availability_wire_hex: String,
         data_hex: Option<String>,
         operator_sig_hex: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shown: Option<Shown>,
     },
     /// A member that caught up by a state asks for the certificate that a circuit in it was admitted by.
     FetchAdmission {

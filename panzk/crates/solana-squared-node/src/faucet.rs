@@ -128,7 +128,8 @@ impl Faucet {
         Ok(v["ok"]["nonce"].is_string())
     }
 
-    fn pay(&self, who: [u8; 32]) -> Result<Value, String> {
+    /// Pay the account `who` of the ledger, and `to` on L1.
+    fn pay(&self, who: [u8; 32], to: [u8; 32]) -> Result<Value, String> {
         let _one = self.pays.lock().unwrap_or_else(|e| e.into_inner());
         if self.paid().to.contains_key(&who) {
             return Err("the faucet has paid this account".into());
@@ -140,7 +141,7 @@ impl Faucet {
             return Err("the faucet is empty".into());
         }
         self.paid().begin(who, self.o.daily, now())?;
-        let signature = self.l1.give(&who, self.o.here, self.o.above).map_err(|e| match e {
+        let signature = self.l1.give(&who, &to, self.o.here, self.o.above).map_err(|e| match e {
             Unlanded::Refused(e) => {
                 self.paid().undo(who);
                 format!("Solana did not take the payment: {e}")
@@ -153,7 +154,9 @@ impl Faucet {
     async fn serve(self: Arc<Self>, req: Request<Incoming>) -> Reply {
         #[derive(Deserialize)]
         struct Asked {
+            /// The account of the ledger, and whose it is on L1.
             address: String,
+            to: String,
         }
         let done = |r: Result<Value, String>| match r {
             Ok(v) => reply(StatusCode::OK, json!({ "ok": v }).to_string().into_bytes(), true),
@@ -165,9 +168,10 @@ impl Faucet {
                 let Ok(Ok(body)) = tokio::time::timeout(Duration::from_secs(10), Limited::new(req.into_body(), 1024).collect()).await else {
                     return refuse(StatusCode::BAD_REQUEST, "a body that is no request");
                 };
-                let who = serde_json::from_slice::<Asked>(&body.to_bytes()).map_err(|e| e.to_string()).and_then(|a| decode_hex_exact::<32>("address", &a.address));
+                let who = serde_json::from_slice::<Asked>(&body.to_bytes()).map_err(|e| e.to_string());
+                let who = who.and_then(|a| Ok((decode_hex_exact::<32>("address", &a.address)?, decode_hex_exact::<32>("to", &a.to)?)));
                 match who {
-                    Ok(who) => done(tokio::task::spawn_blocking(move || self.pay(who)).await.unwrap_or_else(|e| Err(e.to_string()))),
+                    Ok((who, to)) => done(tokio::task::spawn_blocking(move || self.pay(who, to)).await.unwrap_or_else(|e| Err(e.to_string()))),
                     Err(e) => refuse(StatusCode::BAD_REQUEST, &e),
                 }
             }

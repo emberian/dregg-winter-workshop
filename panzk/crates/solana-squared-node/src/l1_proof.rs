@@ -6,6 +6,7 @@
 //! before it keeps it, against the header the proof is to settle.
 
 use dsig_solana_wire::bridge_vault::Header;
+use dsig_solana_wire::claim_run;
 use dsig_solana_wire::keccak::HostKeccak256;
 use dsig_solana_wire::ledger_run::{Crossing, wide};
 use dsig_solana_wire::semvm::machine::{self, CHECK_MAGIC, PROGRAM, Refused, c, k};
@@ -14,6 +15,7 @@ use panzk_zkvm::solana_squared::batch::Place;
 
 use crate::config::{L1ExecutionKind, NetworkManifest};
 use crate::l1::{execution_name, sealed_key_digest};
+use crate::l1_shown::Shown;
 
 /// More than a check of any room takes, and a bound on how long one call goes on.
 const BUDGET: u64 = 1 << 32;
@@ -36,8 +38,8 @@ pub struct Claimed<'a> {
     pub inbox: u64,
     pub deposits: &'a [Crossing],
     pub exits: &'a [Crossing],
-    /// Whether it leaves claims, which L1 has to be shown beside the proof.
-    pub leaves_claims: bool,
+    /// What L1 is shown beside the proof, if the batch leaves claims.
+    pub shown: Option<&'a Shown>,
 }
 
 /// Whether the vault of `m` would settle the batch by the proof `w`; why not, if it would not.
@@ -77,12 +79,9 @@ pub fn check(m: &NetworkManifest, w: Words<'_>, of: &Claimed<'_>) -> Result<(), 
         b.flows(&h, kind, &told).map_err(refused)?;
     }
     let key: [u64; 4] = std::array::from_fn(|i| u64::from_le_bytes(named[8 * i..8 * i + 8].try_into().expect("8 bytes")));
-    match b.is_whole(&h, &execution_name(m)?, &key, &named, None) {
-        Ok(()) => {}
-        // What the claims are shown by is the settlement's to bring.
-        Err(Refused::Claims) if of.leaves_claims => {}
-        Err(e) => return Err(refused(e)),
-    }
+    let claims = of.shown.map(|s| s.whole(&of.header.instance)).transpose()?;
+    let head = claims.as_deref().map(|c| claim_run::head(machine::bytes(c)).ok_or("an account of claims shorter than its head")).transpose()?;
+    b.is_whole(&h, &execution_name(m)?, &key, &named, head).map_err(refused)?;
     let x = of.header;
     if wide(&b.pre) != x.prev_state
         || wide(&b.post) != x.post_state

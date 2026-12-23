@@ -11,12 +11,12 @@ use dsig_solana_wire::ledger_run::Crossing;
 use ed25519_dalek::SigningKey;
 use panzk_zkvm::solana_squared::step::claims::{Claim, key_of};
 use panzk_zkvm::solana_squared::step::settle::{LightProof, Opening, light_verify};
-use panzk_zkvm::solana_squared::step::{Keys, Moves, Root, narrow, tx_of};
-use panzk_zkvm::solana_squared::{Account, NATIVE, net, solana_key};
+use panzk_zkvm::solana_squared::step::{Keys, Moves, Root, home_of, narrow, tx_of, wide};
+use panzk_zkvm::solana_squared::{Account, NATIVE, net};
 use serde_json::{Value, json};
 use solana_address::Address as Pubkey;
 
-use crate::book::flows_of;
+use crate::book::{address_of, flows_of};
 use crate::cli::fresh_secret;
 use crate::config::{NetworkManifest, RoleConfig, load_secret_32, write_secret_0600};
 use crate::l1::{L1Action, L1Adapter as _, SolanaRpcL1Client};
@@ -44,7 +44,7 @@ fn unhex(v: &Value) -> Result<Vec<u8>, String> {
     hex::decode(v.as_str().ok_or("not a text")?).map_err(|e| e.to_string())
 }
 
-/// A user: an address of L1, whose account here has one-time keys. Those a vault of any kind takes, and an Ed25519 key only one that takes its committee's word.
+/// A user: an address of L1, and an account here under one-time keys, at the address those make. Those a vault of any kind takes, and an Ed25519 key only one that takes its committee's word.
 struct User {
     address: [u8; 32],
     keys: Keys,
@@ -52,7 +52,7 @@ struct User {
 
 impl User {
     fn account(&self) -> Root {
-        key_of(&self.address)
+        home_of(&self.keys.vk(), None, &COMMITMENT, 0)
     }
 }
 
@@ -137,7 +137,7 @@ impl Journey {
     /// The account of `k` by the light client, checked under the manifest's committee; `None` when there is none.
     fn shown(&self, k: &User) -> Result<Option<(Account, u64)>, String> {
         let (handoff, key) = (self.m.handoff()?, k.account());
-        let v = match self.ask(&self.m.light_client_url, &format!("/light/account/{}", hex::encode(k.address)), None) {
+        let v = match self.ask(&self.m.light_client_url, &format!("/light/account/{}", hex::encode(address_of(&key))), None) {
             Ok(v) => v,
             Err(e) if e.contains("no account there") || e.contains("no certified batch yet") => return Ok(None),
             Err(e) => return Err(e),
@@ -219,14 +219,14 @@ pub fn journey(dir: &Path, payer_key: &Path, patience: Duration) -> Result<(), S
     for (name, k) in [("alice", &alice), ("bob", &bob)] {
         j.certified()?;
         if j.shown(k)?.is_none() {
-            let seq = j.act(|_| Ok(MempoolAction::CreateAccount { key: k.account(), vk: k.keys.vk(), commitment: COMMITMENT, signer_pubkey_hex: None }))?;
+            let seq = j.act(|_| Ok(MempoolAction::CreateAccount { vk: k.keys.vk(), commitment: COMMITMENT, number: 0, signer_pubkey_hex: None }))?;
             j.say(format_args!("{name} has an account, in batch {seq}"));
         }
     }
     j.certified()?;
     let (a, b) = (j.holds(&alice)?, j.holds(&bob)?);
 
-    let units = j.l1.deposit(IN, &solana_key(&alice.address), None)?;
+    let units = j.l1.deposit(IN, &wide(&alice.account()), None)?;
     j.say(format_args!("{IN} lamports are paid into the vault for alice: {units} units"));
     j.until("the deposit to be taken in", || Ok((j.holds(&alice)? == a + IN).then_some(())))?;
     j.say(format_args!("alice has them"));

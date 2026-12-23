@@ -447,6 +447,8 @@ pub struct Rules<'a> {
     pub names: &'a dyn Fn(&Digest) -> Option<Vec<Key>>,
     /// The digest a change of key is done under: of the account, its nonce and the next key.
     pub handover_tx: &'a dyn Fn(&Key, u64, &Digest) -> Digest,
+    /// The address of an account that is made: of its key, its floor, its first commitment and a number its maker chose.
+    pub home: &'a dyn Fn(&Digest, Option<&Digest>, &Digest, u64) -> Key,
 }
 
 /// An update of a [`VkAccount`].
@@ -526,8 +528,9 @@ pub enum Action<P> {
     Exec(Exec<P>),
     /// Any key may be registered.
     Register(Digest),
-    /// A new [`VkAccount`], empty. With a floor, a proof that its key refines it.
-    Create { key: Key, vk: Digest, floor: Option<Digest>, commitment: Digest, admission: Option<P> },
+    /// A new [`VkAccount`], at the address [`Rules::home`] gives it, with the lamports that came there before it. With a floor, a proof that its key
+    /// refines it.
+    Create { vk: Digest, floor: Option<Digest>, commitment: Digest, number: u64, admission: Option<P> },
     /// A new key for an account: authorized under the present one, and admitted by the floor. It names no
     /// transaction: it is done under a digest of what it does ([`Rules::handover_tx`]).
     Upgrade { key: Key, vk: Digest, auth: P, admission: Option<P> },
@@ -743,16 +746,19 @@ impl State {
         match act {
             Action::Exec(e) => return self.exec(cfg, be, e),
             Action::Register(vk) => insert(&mut s.registry, vk)?,
-            Action::Create { key, vk, floor, commitment, admission } => {
-                if self.accounts.get(key)?.is_some() {
-                    return Err(Refused::Taken);
-                }
+            Action::Create { vk, floor, commitment, number, admission } => {
+                let key = (cfg.home)(vk, floor.as_ref(), commitment, *number);
+                let port = match self.accounts.get(&key)? {
+                    None => Vec::new(),
+                    Some(Account::Svm { lamports, token: None, data }) if *data == cfg.empty => vec![(NATIVE, i128::from(*lamports))],
+                    Some(_) => return Err(Refused::Taken),
+                };
                 if !member(&self.registry, vk)? {
                     return Err(Refused::NotRegistered);
                 }
                 admits(floor, vk, admission)?;
-                let v = VkAccount { vk: *vk, floor: *floor, commitment: *commitment, port: Vec::new(), nonce: 0 };
-                s.accounts.put(*key, Account::Vk(v))?;
+                let v = VkAccount { vk: *vk, floor: *floor, commitment: *commitment, port, nonce: 0 };
+                s.accounts.put(key, Account::Vk(v))?;
             }
             Action::Upgrade { key, vk, auth, admission } => {
                 let mut v = self.accounts.get(key)?.and_then(Account::as_vk).ok_or(Refused::NoSuchKeyAccount)?.clone();
@@ -885,7 +891,7 @@ mod tests {
 
     fn with<R>(asset_of: Asset, f: impl FnOnce(&Rules<'_>) -> R) -> R {
         let deposits = [Deposit { asset: USD, ..Deposit::value(500, d(CELL)) }];
-        f(&Rules { bridged: &|a| a == USD, asset_of: &|_| Some(asset_of), first: 0, deposits: &deposits, empty: d(0), place: None, names: &names, handover_tx: &handover_tx })
+        f(&Rules { bridged: &|a| a == USD, asset_of: &|_| Some(asset_of), first: 0, deposits: &deposits, empty: d(0), place: None, names: &names, handover_tx: &handover_tx, home: &home })
     }
 
     /// Lean `Example.cfg.names`.
@@ -898,6 +904,10 @@ mod tests {
             _ => &[],
         };
         Some(of.iter().map(|k| d(*k)).collect())
+    }
+
+    fn home(vk: &Digest, floor: Option<&Digest>, commitment: &Digest, number: u64) -> Key {
+        super::evidence::home(vk, floor, commitment, number)
     }
 
     fn handover_tx(k: &Key, nonce: u64, vk: &Digest) -> Digest {
@@ -1028,7 +1038,7 @@ mod tests {
     #[test]
     fn lamports_are_always_taken_in() {
         let deposits = [9, 8].map(|k| Deposit::value(5, d(k)));
-        let cfg = Rules { bridged: &|_| true, asset_of: &|_| None, first: 0, deposits: &deposits, empty: d(0), place: None, names: &names, handover_tx: &handover_tx };
+        let cfg = Rules { bridged: &|_| true, asset_of: &|_| None, first: 0, deposits: &deposits, empty: d(0), place: None, names: &names, handover_tx: &handover_tx, home: &home };
         let mut s = start();
         s.accounts.put(d(8), Account::Mint { lamports: 1, asset: USD, supply: 0, data: d(0) }).unwrap();
         let s = s.apply_all(&cfg, &Be, &[Action::Deposit, Action::Deposit]).unwrap();

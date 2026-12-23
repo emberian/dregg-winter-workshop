@@ -18,11 +18,14 @@ use panzk_zkvm::sbpf_zk_exec::cpi::{Programs, Reserved};
 use panzk_zkvm::solana_slot::account_proof::AccountInfoSnapshot;
 use panzk_zkvm::solana_slot::partial_zk::{SPL_TOKEN_PROGRAM_ID as TOKEN, SYSTEM_PROGRAM_ID as SYSTEM};
 use panzk_zkvm::solana_squared::batch::{BatchError, BatchProof, Node, Proposer, receive};
-use panzk_zkvm::solana_squared::evidence::{Address, Chain, Instruction, Proof, Verifier, VkDesc, World, message};
+use panzk_zkvm::solana_squared::evidence::{Address, Chain, Instruction, Proof, Verifier, VkDesc, World, home, message};
 use panzk_zkvm::solana_squared::pq_wallet::{Aggregate, Keyset, WALLET_CTX, strip};
 use panzk_zkvm::solana_squared::*;
 
-const WALLET: Address = [0xA7; 32];
+/// Where the wallet of `keyset` is, which began with the state `[1; 50]`.
+fn wallet(keyset: &Keyset) -> Address {
+    home(&VkDesc::PqWallet(keyset.clone()).digest(), None, &[1; 50], 0)[..32].try_into().unwrap()
+}
 const FEE: u64 = 5_000;
 
 fn user(n: u8) -> SigningKey {
@@ -88,16 +91,16 @@ fn setup() -> Setup {
 
 /// A leg of the wallet with the devices' signatures in it.
 fn signed_leg(p: &Proposer<'_>, m: &[u8], keyset: &Keyset, signers: &[(u8, &Device)], after: Digest, deltas: Vec<Delta>) -> Leg<Proof> {
-    let st = p.leg_statement(m, solana_key(&WALLET), after, deltas.clone()).unwrap();
+    let st = p.leg_statement(m, solana_key(&wallet(keyset)), after, deltas.clone()).unwrap();
     let approval = signers.iter().map(|(at, d)| (*at, d.sign(&st.digest()))).collect();
-    Leg { key: solana_key(&WALLET), commitment: after, deltas, proof: Proof::PqSigned { desc: VkDesc::PqWallet(keyset.clone()), approval } }
+    Leg { key: solana_key(&wallet(keyset)), commitment: after, deltas, proof: Proof::PqSigned { desc: VkDesc::PqWallet(keyset.clone()), approval } }
 }
 
 /// A leg of the wallet without them, and the signatures its aggregate is proved from.
 fn stripped_leg(
     p: &Proposer<'_>, m: &[u8], keyset: &Keyset, signers: &[(u8, &Device)], after: Digest, deltas: Vec<Delta>,
 ) -> (Leg<Proof>, Vec<Signature>) {
-    let st = p.leg_statement(m, solana_key(&WALLET), after, deltas.clone()).unwrap();
+    let st = p.leg_statement(m, solana_key(&wallet(keyset)), after, deltas.clone()).unwrap();
     let (approval, signatures) = signers
         .iter()
         .map(|(at, d)| {
@@ -106,7 +109,7 @@ fn stripped_leg(
         })
         .unzip();
     let proof = Proof::PqStripped { desc: VkDesc::PqWallet(keyset.clone()), approval };
-    (Leg { key: solana_key(&WALLET), commitment: after, deltas, proof }, signatures)
+    (Leg { key: solana_key(&wallet(keyset)), commitment: after, deltas, proof }, signatures)
 }
 
 fn pay(p: &mut Proposer<'_>, by: &SigningKey, nonce: u64, ix: Instruction, leg: impl FnOnce(&Proposer<'_>, &[u8]) -> Leg<Proof>) -> Result<(), BatchError> {
@@ -139,6 +142,7 @@ fn signatures_refused(r: Result<impl Sized, BatchError>) -> bool {
 fn a_wallet_of_devices_signs_its_legs_or_a_batch_proves_them() {
     let Setup { world: w, chain, mut node, devices: dev, keyset, alice, bob } = setup();
     let config = &w.chains[&chain];
+    let at = wallet(&keyset);
     let vk = VkDesc::PqWallet(keyset.clone()).digest();
     let genesis = node.state.commitment();
 
@@ -146,13 +150,13 @@ fn a_wallet_of_devices_signs_its_legs_or_a_batch_proves_them() {
     let mut p = node.propose(&w, vec![Deposit::value(1_000_000, solana_key(&addr(&alice)))]);
     p.act(Action::Deposit).unwrap();
     p.act(Action::Register(vk)).unwrap();
-    p.act(Action::Create { key: solana_key(&WALLET), vk, floor: None, commitment: [1; 50], admission: None }).unwrap();
+    p.act(Action::Create { vk, floor: None, commitment: [1; 50], number: 0, admission: None }).unwrap();
     let fund = |p: &mut Proposer<'_>, nonce: u64, signers: &[(u8, &Device)]| {
-        pay(p, &alice, nonce, transfer(addr(&alice), true, WALLET, 1_000), |p, m| signed_leg(p, m, &keyset, signers, [2; 50], lamports(1_000)))
+        pay(p, &alice, nonce, transfer(addr(&alice), true, at, 1_000), |p, m| signed_leg(p, m, &keyset, signers, [2; 50], lamports(1_000)))
     };
     // The kernel refuses a leg one device signs, and one that states another commitment than was signed.
     assert!(is_leg(fund(&mut p, 0, &[(0, &dev[0])])));
-    assert!(is_leg(pay(&mut p, &alice, 1, transfer(addr(&alice), true, WALLET, 1_000), |p, m| {
+    assert!(is_leg(pay(&mut p, &alice, 1, transfer(addr(&alice), true, at, 1_000), |p, m| {
         let mut leg = signed_leg(p, m, &keyset, &[(0, &dev[0]), (2, &dev[2])], [2; 50], lamports(1_000));
         leg.commitment = [3; 50];
         leg
@@ -160,8 +164,8 @@ fn a_wallet_of_devices_signs_its_legs_or_a_batch_proves_them() {
     // The quorum itself: a device twice, a place the keyset has not, a place another device signs,
     // and a quorum of another keyset.
     {
-        let m = message(p.chain(), 2, &addr(&alice), &[transfer(addr(&alice), true, WALLET, 1_000)]);
-        let st = p.leg_statement(&m, solana_key(&WALLET), [2; 50], lamports(1_000)).unwrap();
+        let m = message(p.chain(), 2, &addr(&alice), &[transfer(addr(&alice), true, at, 1_000)]);
+        let st = p.leg_statement(&m, solana_key(&at), [2; 50], lamports(1_000)).unwrap();
         let be = Verifier::new(&w, &w.chains[&chain]);
         let accepts = |keyset: &Keyset, signers: &[(u8, &Device)]| be.leg(&vk, &st, &signed_leg(&p, &m, keyset, signers, [2; 50], lamports(1_000)).proof);
         assert!(accepts(&keyset, &[(0, &dev[0]), (2, &dev[2])]));
@@ -176,14 +180,14 @@ fn a_wallet_of_devices_signs_its_legs_or_a_batch_proves_them() {
     assert!(signed.pq.is_none());
     let got = receive(&w, config, &signed, &genesis).unwrap();
     assert_eq!(got.post.commitment(), node.state.commitment());
-    assert_eq!((port(&node, &WALLET), balance(&node, &addr(&alice))), (1_000, 1_000_000 - 1_000 - FEE));
+    assert_eq!((port(&node, &at), balance(&node, &addr(&alice))), (1_000, 1_000_000 - 1_000 - FEE));
 
     // --- Signatures stripped ---
     let before = node.state.commitment();
     let mut p = node.propose(&w, Vec::new());
     let mut signatures = Vec::new();
     for (nonce, amount, signers, after) in [(10, 300, [(0u8, &dev[0]), (1, &dev[1])], [4; 50]), (11, 200, [(2, &dev[2]), (1, &dev[1])], [5; 50])] {
-        pay(&mut p, &alice, nonce, transfer(WALLET, false, addr(&bob), amount), |p, m| {
+        pay(&mut p, &alice, nonce, transfer(at, false, addr(&bob), amount), |p, m| {
             let (leg, mut s) = stripped_leg(p, m, &keyset, &signers, after, lamports(-(amount as i64)));
             signatures.append(&mut s);
             leg
@@ -191,11 +195,11 @@ fn a_wallet_of_devices_signs_its_legs_or_a_batch_proves_them() {
         .unwrap();
     }
     // One device does not make a stripped quorum either.
-    assert!(is_leg(pay(&mut p, &alice, 12, transfer(WALLET, false, addr(&bob), 1), |p, m| {
+    assert!(is_leg(pay(&mut p, &alice, 12, transfer(at, false, addr(&bob), 1), |p, m| {
         stripped_leg(p, m, &keyset, &[(1, &dev[1])], [6; 50], lamports(-1)).0
     })));
     let mut batch = p.finish();
-    assert_eq!((port(&node, &WALLET), balance(&node, &addr(&bob))), (500, 500));
+    assert_eq!((port(&node, &at), balance(&node, &addr(&bob))), (500, 500));
 
     // Without the aggregate the receiver refuses the batch.
     assert!(signatures_refused(receive(&w, config, &batch, &before)));
@@ -250,7 +254,7 @@ fn a_wallet_of_devices_signs_its_legs_or_a_batch_proves_them() {
     assert!(is_leg(receive(&stranger, config, &batch, &before).map(|_| ())));
     // A stripped leg is no proof where nobody checks an aggregate.
     let Action::Exec(e) = &batch.actions[0] else { panic!("an execution") };
-    let v = node.state.accounts.get(&solana_key(&WALLET)).unwrap().unwrap().as_vk().unwrap().clone();
+    let v = node.state.accounts.get(&solana_key(&at)).unwrap().unwrap().as_vk().unwrap().clone();
     let st = LegStatement { tx: e.tx, key: e.legs[0].key, nonce: 1, slot: 0, before: [2; 50], after: [4; 50], deltas: e.legs[0].deltas.clone() };
     assert_eq!(v.vk, vk);
     assert!(Verifier::collecting(&w, config).leg(&vk, &st, &e.legs[0].proof));

@@ -37,7 +37,7 @@ use panzk_zkvm::solana_squared::shielded_note::{exit_binding, exit_notes, intent
 use panzk_zkvm::solana_squared::step::claims::{Claim, ClaimBundle, consent_digest, key_of, vk_of};
 use panzk_zkvm::solana_squared::step::l1_claims::escape_message;
 use panzk_zkvm::solana_squared::step::settle::{LightProof, Opening as AccountOpening, Settled, light_verify};
-use panzk_zkvm::solana_squared::step::{self, Auth, Batch, Keys, Ledger, Moves, Root, StepLeg, Transaction, tx_of, wide};
+use panzk_zkvm::solana_squared::step::{self, Auth, Batch, Keys, Ledger, Moves, Root, StepLeg, Transaction, home_of, tx_of, wide};
 use panzk_zkvm::solana_squared::vault::{self, VaultProof};
 use panzk_zkvm::solana_squared::{Account, NATIVE, net, solana_key};
 use serde_json::{Value, json};
@@ -46,7 +46,7 @@ use solana_instruction::{AccountMeta, Instruction as L1Instruction};
 use solana_keypair::Keypair;
 use solana_signer::Signer as _;
 use solana_squared_node::book::{
-    DeskState, Env, PoolEnv, PublicItem, PublicPart, assemble, blind_fee, blind_fee_message, blind_payload, flows_of, transfer_bits, accounts_of,
+    DeskState, Env, PoolEnv, PublicItem, PublicPart, address_of, assemble, blind_fee, blind_fee_message, blind_payload, flows_of, transfer_bits, accounts_of,
 };
 use solana_squared_node::cli::{GeneratedCluster, KeygenOptions, LocalnetHandle, LocalnetOptions, generate_cluster_configs, localnet_up};
 use solana_squared_node::config::{L1ExecutionKind, NetworkManifest, ProgramEntry, RoleConfig, load_ed25519_signing_key, load_secret_32};
@@ -388,13 +388,13 @@ impl Net {
     /// `from` moves lamports to another account here, whose key signs too, or to an address on L1.
     fn transfer(&self, salt: Root, from: &SigningKey, to: To<'_>, lamports: u64, nonce: Option<u64>, slot: u64) -> MempoolAction {
         let sign = |k: &SigningKey, tx: &Root, n: i64, nonce: Option<u64>| {
-            let (key, s) = (key_of(&addr(k)), self.shown(&key_of(&addr(k))));
+            let (key, s) = (account_of(k), self.shown(&account_of(k)));
             let m = self.leg(tx, &key, &s, &vk_of(&VkDesc::Signer(addr(k))), &COMMITMENT, Moves::lamports(n), nonce.unwrap_or(s.nonce), slot);
             hex::encode(k.sign(&wide(&m)).to_bytes())
         };
-        let (a, n) = (key_of(&addr(from)), lamports as i64);
+        let (a, n) = (account_of(from), lamports as i64);
         let (tx, second) = match to {
-            To::Account(b) => (tx_of(&salt, &[], [a, key_of(&addr(b))].into_iter()), Some(b)),
+            To::Account(b) => (tx_of(&salt, &[], [a, account_of(b)].into_iter()), Some(b)),
             To::Above(r) => (tx_of(&salt, &[Crossing::value(key_of(&r), lamports)], std::iter::once(a)), None),
         };
         let join = |x: String, y: Option<String>| y.map_or(x.clone(), |y| format!("{x},{y}"));
@@ -402,7 +402,7 @@ impl Net {
             salt,
             from: a,
             from_new_commitment: COMMITMENT,
-            to: second.map(|b| key_of(&addr(b))),
+            to: second.map(account_of),
             to_new_commitment: second.map(|_| COMMITMENT),
             to_new_vk: None,
             exit_recipient_hex: if let To::Above(r) = to { Some(hex::encode(r)) } else { None },
@@ -417,9 +417,9 @@ impl Net {
 
     fn open_account(&self, k: &SigningKey) {
         self.act(|_| MempoolAction::CreateAccount {
-            key: key_of(&addr(k)),
             vk: vk_of(&VkDesc::Signer(addr(k))),
             commitment: COMMITMENT,
+            number: 0,
             signer_pubkey_hex: Some(hex::encode(addr(k))),
         });
     }
@@ -427,6 +427,11 @@ impl Net {
 
 /// The commitment of every account of an Ed25519 key here.
 const COMMITMENT: Root = [1, 0, 0, 0];
+
+/// Where the account of an Ed25519 key is.
+fn account_of(k: &SigningKey) -> Root {
+    home_of(&vk_of(&VkDesc::Signer(addr(k))), None, &COMMITMENT, 0)
+}
 
 #[derive(Clone, Copy)]
 enum To<'a> {
@@ -539,11 +544,11 @@ fn the_transport_keeps_its_limits(n: &Net) {
 // --- 1. Deposits, transfers, sealed orders, exits ---
 
 fn a_sealed_order_is_opened_and_paid(n: &Net, events: &Events, alice: &SigningKey, bob: &SigningKey) {
-    let (a, b) = (key_of(&addr(alice)), key_of(&addr(bob)));
+    let (a, b) = (account_of(alice), account_of(bob));
     n.open_account(alice);
     n.open_account(bob);
-    n.deposit(&addr(alice), 50_000_000);
-    n.deposit(&addr(bob), 7_000_000);
+    n.deposit(&address_of(&a), 50_000_000);
+    n.deposit(&address_of(&b), 7_000_000);
     assert_eq!((n.shown(&a).lamports, n.shown(&b).lamports), (50_000_000, 7_000_000));
 
     let salt = n.salt();
@@ -593,7 +598,7 @@ fn a_sealed_order_is_opened_and_paid(n: &Net, events: &Events, alice: &SigningKe
     let bits = transfer_bits(1, 1);
     let prices = RoleConfig::load(n.of.dir.join("sequencer.toml")).unwrap().prices.as_prices();
     let pays = blind_fee(&prices, ciphertext.len(), bits, 0).unwrap();
-    let fee = blind_fee_message(&n.inst, &addr(alice), &COMMITMENT, me.nonce, open, &ciphertext, pays);
+    let fee = blind_fee_message(&n.inst, a, &addr(alice), &COMMITMENT, me.nonce, open, &ciphertext, pays);
     let fee_signature = alice.sign(&fee).to_bytes();
     let mut o = SealedOrder { ticket, payer: addr(alice), ciphertext, bits, tip: 0, fee, fee_signature, void: None, signature: [0; 64] };
     o.signature = alice.sign(&o.digest(&lane)).to_bytes();
@@ -660,7 +665,7 @@ fn record(r: &NoteRecord) -> Value {
 
 fn trades_in_the_open_and_shielded(n: &Net, alice: &SigningKey) {
     let env = PoolEnv::of(n.m()).unwrap().expect("a pool");
-    let (a, usd) = (key_of(&addr(alice)), env.amm.asset);
+    let (a, usd) = (account_of(alice), env.amm.asset);
     let had = n.shown(&a);
     // An order in the open, signed before anybody knows what it is paid.
     let pool = n.shown(&env.pool);
@@ -805,14 +810,16 @@ fn private_vault() -> App {
 
 fn a_private_child_settles(n: &Net, alice: &SigningKey) {
     let env = PoolEnv::of(n.m()).unwrap().expect("a pool");
-    let (a, child_key) = (key_of(&addr(alice)), key_of(&[0xd3; 32]));
-    let child = StepChain { id: wide(&child_key), profile: n.chain.profile, solana: None, floors: None };
+    let a = account_of(alice);
+    let child = StepChain { id: [0xd3; 50], profile: n.chain.profile, solana: None, floors: None };
     let inner = child.instance();
     let app = private_vault();
     let (keys, who, vault): (_, Root, Root) = (Keys::new([77; 32]), [0xa11ce, 0x5a17, 7, 8], [0x7a017, 0x5a18, 9, 10]);
     let mut data: Data = [0, 0, 0, 0, who[0], who[1], who[2], who[3]];
     let l3 = Ledger::genesis(vec![(who, step::account(&keys.vk(), &[0x5ec, 1, 2, 3])), (vault, private_l3::account(&app, &data))], &[]).unwrap();
-    n.act(|_| MempoolAction::CreateAccount { key: child_key, vk: vk_of(&VkDesc::PrivateStep(child.digest())), commitment: l3.root(), signer_pubkey_hex: None });
+    let child_vk = vk_of(&VkDesc::PrivateStep(child.digest()));
+    let child_key = home_of(&child_vk, None, &l3.root(), 0);
+    n.act(|_| MempoolAction::CreateAccount { vk: child_vk, commitment: l3.root(), number: 0, signer_pubkey_hex: None });
 
     let wire = |l: private_l3::PrivateLeg| {
         let mut w = BinWriter::new();
@@ -895,13 +902,12 @@ fn a_treasury_upgrades_itself(n: &Net) -> (Treasury, Candidates) {
     println!("a treasury: certificates at hand in {:.2?}", t.elapsed());
     let face = interface(&artifacts()).unwrap();
     let floor = face.floor_digest(&c.v1.floor);
-    let mut t = Treasury { address: [0x7e; 32], floor, owner: user(10), circuit: c.v1.circuit.clone(), released: 0 };
+    let mut t = Treasury { address: Treasury::home(&floor, &c.v1.circuit, &user(10)), floor, owner: user(10), circuit: c.v1.circuit.clone(), released: 0 };
     let (key, address_hex) = (key_of(&t.address), hex::encode(t.address));
     let owner_pubkey_hex = hex::encode(addr(&t.owner));
     // One member loses its power before the treasury is made, and does not see its circuit admitted.
     n.of.kill("committee-3").unwrap();
     n.act(|_| MempoolAction::TreasuryCreate {
-        address_hex: address_hex.clone(),
         owner_pubkey_hex: owner_pubkey_hex.clone(),
         floor_hex: hex::encode(floor),
         circuit_code_hex: hex::encode(c.v1.circuit.code()),
@@ -1394,14 +1400,14 @@ fn a_dead_committee_leaves_nothing_in_the_vault() {
     assert_eq!(n.see().vault_lamports, rent);
     // Two accounts of one-time keys, one of an Ed25519 key, and one of L1's own, which signs there.
     let keys = [Keys::new([31; 32]), Keys::new([32; 32])];
-    let hashes: [[u8; 32]; 2] = [[0x51; 32], [0x52; 32]];
-    let at = hashes.map(|a| key_of(&a));
+    let at = keys.each_ref().map(|k| home_of(&k.vk(), None, &COMMITMENT, 0));
+    let hashes: [[u8; 32]; 2] = at.map(|k| address_of(&k));
     let (holder, carol) = (user(66), addr(&user(67)));
-    for (k, key) in keys.iter().zip(at) {
-        n.act(|_| MempoolAction::CreateAccount { key, vk: k.vk(), commitment: COMMITMENT, signer_pubkey_hex: None });
+    for k in &keys {
+        n.act(|_| MempoolAction::CreateAccount { vk: k.vk(), commitment: COMMITMENT, number: 0, signer_pubkey_hex: None });
     }
     n.open_account(&holder);
-    for (to, amount) in [(hashes[0], 5_000_000), (addr(&holder), 3_000_000), (carol, 2_000_000)] {
+    for (to, amount) in [(hashes[0], 5_000_000), (address_of(&account_of(&holder)), 3_000_000), (carol, 2_000_000)] {
         n.deposit(&to, amount);
     }
     // One pays the other, and somebody on L1: transactions that L1 runs, with their one-time signatures.
@@ -1484,7 +1490,7 @@ fn a_dead_committee_leaves_nothing_in_the_vault() {
     escape(&c, thief, shows(&c, "self"), None, None).unwrap_err();
     escape(&c, carol, shows(&c, "self"), None, None).unwrap();
     escape(&c, carol, shows(&c, "self"), None, None).unwrap_err();
-    let h = key_of(&addr(&holder));
+    let h = account_of(&holder);
     let consent = holder.sign(&escape_message(&n.vault(), &h, &homes[0])).to_bytes();
     escape(&h, thief, shows(&h, "signer"), Some(consent), None).unwrap_err();
     escape(&h, homes[0], shows(&h, "signer"), Some(consent), None).unwrap();

@@ -70,8 +70,8 @@ export class Node {
   quote(sell: boolean, amount: bigint): Promise<{ pays: string }> { return this.#ask("/quote", JSON.stringify(encode({ sell, amount })), LOOK); }
   /** `/faucet`, `/swap` and `/exit`, answered when the batch is certified. */
   desk<T>(path: "/faucet" | "/swap" | "/exit", body: Record<string, unknown>): Promise<T> { return this.#ask(path, JSON.stringify(encode(body))); }
-  /** Lamports of the network's faucet: into the account at `address` here, and to that address on Solana. */
-  lamports(address: string): Promise<{ signature: string; lamports: string; above: string }> { return this.#ask("/faucet", JSON.stringify({ address })); }
+  /** Lamports of the network's faucet: into the account at `address` here, and to the address `to` on Solana. */
+  lamports(address: string, to: string): Promise<{ signature: string; lamports: string; above: string }> { return this.#ask("/faucet", JSON.stringify({ address, to })); }
   /** One of the node's `MempoolAction`s, answered with a receipt. */
   submit(action: Record<string, unknown>): Promise<Receipt> { return this.#ask("/submit", actionJson(action)); }
 }

@@ -686,7 +686,7 @@ impl Sim {
         let prices = &self.sequencer().unwrap().status()["prices"];
         let p = |k: &str| prices[k].as_u64().unwrap();
         let lamports = blind_fee(&Prices { byte: p("byte"), bit: p("bit"), margin: p("margin") }, ciphertext.len(), bits, tip).unwrap();
-        let fee = blind_fee_message(&self.inst(), &me, &PLAIN, self.account(u).nonce, self.slot(), &ciphertext, lamports);
+        let fee = blind_fee_message(&self.inst(), key_of(&me), &me, &PLAIN, self.account(u).nonce, self.slot(), &ciphertext, lamports);
         let mut o = SealedOrder { ticket, payer: me, ciphertext, bits, tip, fee_signature: u.sign(&fee).to_bytes(), fee, void: None, signature: [0; 64] };
         o.signature = u.sign(&o.digest(&lane)).to_bytes();
         o
@@ -1178,13 +1178,12 @@ fn a_member_that_missed_an_admission_asks_for_it_and_signs() {
     let kept = std::env::var_os("SSQ_ADMISSIONS").map_or_else(|| artifacts.join("../../../../target/solana-squared-certs"), PathBuf::from);
     let v1 = Candidates::load(&artifacts, Some(&kept)).unwrap().v1;
     let floor = interface(&artifacts).unwrap().floor_digest(&v1.floor);
-    let t = Treasury { address: [0x7e; 32], floor, owner: user(22), circuit: v1.circuit.clone(), released: 0 };
+    let t = Treasury { address: Treasury::home(&floor, &v1.circuit, &user(22)), floor, owner: user(22), circuit: v1.circuit.clone(), released: 0 };
     let (key, away, other) = (key_of(&t.address), PeerId::Committee(2), PeerId::Committee(0));
 
     s.until("batch 0", 30_000, |s| s.vault().seq == 1 && s.open() == Some(1));
     s.down(away, false);
     let made = s.submit(MempoolAction::TreasuryCreate {
-        address_hex: hex::encode(t.address),
         owner_pubkey_hex: hex::encode(address(&t.owner)),
         floor_hex: hex::encode(floor),
         circuit_code_hex: hex::encode(v1.circuit.code()),

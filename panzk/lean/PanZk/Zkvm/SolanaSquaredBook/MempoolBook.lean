@@ -130,7 +130,7 @@ theorem acts_at_least {k : Nat} {c : Cx} {x : Left} {r : Dg} (run : Run H Q k c 
             · rw [ite_eq_right fun q => kd q.1]; omega
           · rw [z, back_word, ite_eq_right (by simp)]; omega
     cases step with
-    | tick _ idle | register _ _ _ idle | create _ _ _ _ _ _ _ _ idle | upgrade _ _ _ _ _ _ _ _ _ _ _ idle =>
+    | tick _ idle | register _ _ _ idle | create _ _ _ _ _ _ _ _ _ _ _ idle | upgrade _ _ _ _ _ _ _ _ _ _ _ idle =>
       exact plain rfl rfl (fun _ m => nomatch m) (by simp [idle])
     | begin _ _ _ _ idle => exact plain rfl rfl (fun _ m => nomatch m) (by simp [idle])
     | write _ _ _ _ _ _ _ _ _ _ _ _ _ first => exact plain rfl rfl (fun _ m => nomatch m) (by simp [first])
@@ -217,7 +217,7 @@ theorem run_entries [Nonempty P] (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) (ho
       simp only [Left.add, hd, he, List.nil_append] at e
       omega
     cases step with
-    | tick _ idle | register _ _ _ idle | create _ _ _ _ _ _ _ _ idle | upgrade _ _ _ _ _ _ _ _ _ _ _ idle =>
+    | tick _ idle | register _ _ _ idle | create _ _ _ _ _ _ _ _ _ _ _ idle | upgrade _ _ _ _ _ _ _ _ _ _ _ idle =>
       exact ⟨fun _ _ e _ _ => (other rfl rfl rfl (by simp) e).elim, fun _ _ _ _ _ _ _ h _ _ _ => absurd idle h.busy⟩
     | begin _ _ _ _ idle => exact ⟨fun _ _ e _ _ => (other rfl rfl rfl (by simp) e).elim, fun _ _ _ _ _ _ _ h _ _ _ => absurd idle h.busy⟩
     | deposit _ k vk m fl cm pt pt' acc' data n idle room tag amount paid held_ old new put =>

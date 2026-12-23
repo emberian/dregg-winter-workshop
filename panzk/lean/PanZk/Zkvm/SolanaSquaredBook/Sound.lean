@@ -158,10 +158,10 @@ theorem run_refines [Nonempty P] (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {in
       · rw [is.account nb hd] at first
         obtain ⟨t, ap, h'⟩ := back_rel (be := be) h room first (.inr (.inr rfl))
         exact .after ap rfl rfl (go t idle h' (by rw [h'.inbox, succ_word room, ← h.inbox]; exact next))
-    | create _ k vk fl cm acc' r' floored idle some_ plain known new put hf =>
+    | create _ k vk fl cm acc' r' floored there number l idle some_ plain known home at_ old new put hf =>
       obtain ⟨go, _⟩ := ih rfl hy
       refine ⟨fun s _ h nd => ?_, fun _ _ _ _ _ _ h _ => absurd idle h.busy⟩
-      obtain ⟨a, t, ex, ap, h'⟩ := create_refines (cfg := cfg) nb h some_ plain known new put hf hx
+      obtain ⟨a, t, ex, ap, h'⟩ := create_refines nb bc h some_ plain known home at_ old new put hf hx
       exact .after ap (by rw [ex]; rfl) rfl (go t idle h' (by rw [h'.inbox, ← h.inbox]; exact nd))
     | register _ vk reg' idle some_ put =>
       obtain ⟨go, _⟩ := ih rfl hy
@@ -697,6 +697,7 @@ noncomputable def bookCfg (H : Comp) (Q : Asked) (deposits : List Deposit) : Con
   names := namesIn H Q
   salt := saltIn H Q
   handoverTx k n vk := wide (chain H (handoverOf (nar k) (nar vk) (w64 n)))
+  home vk floor cm n := wide (chain H (homeOf floor.isSome (nar vk) ((floor.map nar).getD Dg.zero) (nar cm) (w64 n)))
 
 theorem namesIn_eq (nb : ¬ Broken H Q) {salt : Dg} {ks : List Dg} (hq : ChainIn H Q Dg.zero (salt :: ks)) :
     namesIn H Q (wide (chain H (salt :: ks))) = some (ks.map wide) := by
@@ -707,6 +708,7 @@ theorem namesIn_eq (nb : ¬ Broken H Q) {salt : Dg} {ks : List Dg} (hq : ChainIn
 
 theorem bookCfg_ok (nb : ¬ Broken H Q) (ds : List Deposit) : BookCfg H Q (bookCfg H Q ds) := by
   refine ⟨fun _ => rfl, fun k => by simp only [bookCfg, nar_wide], rfl, fun _ => rfl, fun k vk n => ?_, fun salt ks hq => namesIn_eq nb hq,
+    fun floored vk fl cm n plain _ => by cases floored <;> simp [bookCfg, nar_wide, w64_of, plain],
     fun s pay ks hs hq => saltIn_eq nb hs hq⟩
   show wide (chain H (handoverOf (nar (wide k)) (nar (wide vk)) (w64 n.toNat))) = _
   rw [nar_wide, nar_wide, w64_of]
@@ -786,20 +788,40 @@ the flow as it was. -/
   · exact absurd h.1 (show ¬ (3#64 : Word) = 1#64 by decide)
   · exact h.2 rfl
 
-/-- **An account that is there is not made again**: `create` refuses an address whose place is taken, by itself or another, and so
-leaves its balances alone. -/
-#tooth tooth_create_over_an_account : ¬ Broken H Q → ∀ {c c' : Cx} {x : Left} {s : L2State}, Rel H Q c s → Step H Q 14 c x c' →
-    ∃ k R, R.head? = some k ∧ Put H Q (slotOf k) Dg.zero (chain H R) c.acc c'.acc ∧ (∀ e ∈ s.accounts, slot e.1 ≠ slotOf k) ∧
-      get (wide k) s.accounts = none := by
+/-- **An account is made at its own address, and over no other.** What `create` puts at `k` is an account under the key, the floor and the commitment that `k` is
+of: whoever has the address of an account of theirs, and hashed it, finds no other's there. And where it puts it nothing was, or lamports alone of a wallet at
+`k`, which the account then has. -/
+#tooth tooth_an_account_at_anothers_address : ¬ Broken H Q → ∀ {c c' : Cx} {x : Left} {s : L2State}, Rel H Q c s → Step H Q 14 c x c' →
+    ∃ (k vk fl cm pt old : Dg) (floored : Bool),
+      Put H Q (slotOf k) old (chain H [k, vk, ⟨if floored then tagFloor else tagPlain, 0#64, 0#64, 0#64⟩, fl, cm, pt]) c.acc c'.acc ∧
+      (∀ floored' vk' fl' cm' n', ChainIn H Q Dg.zero (homeOf floored' vk' fl' cm' n') → chain H (homeOf floored' vk' fl' cm' n') = k →
+        floored' = floored ∧ vk' = vk ∧ fl' = fl ∧ cm' = cm) ∧
+      ((pt = Dg.zero ∧ get (wide k) s.accounts = none ∧ ∀ e ∈ s.accounts, slot e.1 ≠ slotOf k) ∨
+        ∃ n : Nat, pt = ⟨1#64, w64 n, 0#64, 0#64⟩ ∧ get (wide k) s.accounts = some (.svm n none (wide emptyData))) := by
   intro nb c c' x s h step
   cases step with
-  | create _ k vk fl cm acc' r floored idle some_ plain known new put hf =>
+  | create _ k vk fl cm acc' r floored there number l idle some_ plain known home at_ old new put hf =>
     obtain ⟨sibs, hl, p, p'⟩ := id put
     have ht := h.within.ledger.tree
     have hr := h.acc
     rw [← hl] at ht hr
-    have away := absent_of_leaf nb h.within.ledger.records (path_opens nb ht p p' hr).2.1.symm
-    exact ⟨k, _, rfl, put, away, get_none away⟩
+    have ev := (path_opens nb ht p p' hr).2.1
+    refine ⟨k, vk, fl, cm, _, _, floored, put, fun floored' vk' fl' cm' n' q e => ?_, ?_⟩
+    · have t := chain_eq nb q home (e.trans at_)
+      simp only [homeOf, List.cons.injEq, Dg.mk.injEq, and_true] at t
+      refine ⟨?_, t.1, t.2.1, t.2.2.1⟩
+      have := t.2.2.2.1
+      cases floored' <;> cases floored <;> first | rfl | exact absurd this (by decide)
+    · cases there with
+      | true =>
+        simp only [ite_true] at ev ⊢
+        obtain ⟨a, ga, ea⟩ := get_of_leaf nb old rfl h.good.ledger.keys h.within.ledger.records ev.symm
+        obtain ⟨m, rfl, _, em⟩ := wallet_of_enc (good_get h.good.ledger ga) (by rw [nar_wide]; exact ea)
+        exact .inr ⟨m, by rw [em], ga⟩
+      | false =>
+        simp only [Bool.false_eq_true, ite_false] at ev ⊢
+        have away := absent_of_leaf nb h.within.ledger.records ev.symm
+        exact .inl ⟨trivial, get_none away, away⟩
 
 /-- **A key or a mint is registered once, and none for lamports**: what `register` adds was not there, nor anything at its place,
 and its first word, which is a mint's asset, is not zero. -/
@@ -840,7 +862,7 @@ def stepBookDigest : List UInt8 :=
 
 #assert_std_axioms run_refines step_refines solanaSquaredStepBook_regions solanaSquaredStepBook_semantics solanaSquaredStepBook_sound settles_with_claims settles settles_two
   chain_runs chain_claim book_claim_unrefuted fractal_book_settlement tooth_unbalanced_execution_refused tooth_exit_beyond_the_vault tooth_port_overdrawn
-  tooth_mint_of_the_bridged_asset tooth_create_over_an_account tooth_register_twice tooth_an_unregistered_mint a_run
+  tooth_mint_of_the_bridged_asset tooth_an_account_at_anothers_address tooth_register_twice tooth_an_unregistered_mint a_run
   bookCfg_ok sigBackend_ok
 
 end PanZk.Zkvm.SolanaSquared.Book

@@ -32,7 +32,7 @@ use panzk_zkvm::solana_squared::batch::{
 use panzk_zkvm::solana_squared::evidence::{
     BRIDGE_PROGRAM, Address, Chain, Exit, Instruction, InstanceProof, ProgramProof, Proof, StepChain, StepProof, Verifier, VkDesc, World,
     cell_commitment,
-    deposit_data, exit_data, handover_tx, message, message_accounts, SolanaProof, step_account, tx_digest,
+    deposit_data, exit_data, handover_tx, home, message, message_accounts, SolanaProof, step_account, tx_digest,
 };
 use panzk_zkvm::solana_squared::step::{self, Auth, Batch, BatchZk, Keys, Ledger as StepLedger, Moves, Root, StepError, StepLeg, Transaction, tx_of};
 use panzk_zkvm::solana_squared::pq_wallet::{Aggregate, Keyset, WALLET_CTX, strip};
@@ -61,7 +61,6 @@ const BRIDGED_MINT: Address = [0x0E; 32];
 /// Accounts that are keys', by the Solana address a message names them with.
 const CELL: Address = [0xCE; 32];
 const CHILD: Address = [0xC4; 32];
-const FOREIGN: Address = [0xF0; 32];
 /// What the debit program of `ZkLeanVkRefineEmit` takes: 64 times 3.
 const DEBIT: u64 = 192;
 const FEE: u64 = 5_000;
@@ -282,15 +281,30 @@ fn send_with(
     p.transaction(m, vec![signature], legs, [9; 32])
 }
 
+/// The address of a key of a ledger.
+fn at(k: &Root) -> Address {
+    step::wide(k)[..32].try_into().unwrap()
+}
+
+/// Where the account of [`with_foreign`]'s holder is.
+fn foreign() -> Address {
+    home(&VkDesc::Signer(addr(&user(66))).digest(), None, &[1; 50], 0)[..32].try_into().unwrap()
+}
+
+/// Begin the ledger with an account under `vk`, at an address that others name.
+fn begin_with(n: &mut Node, k: &Address, vk: Digest, commitment: Digest) {
+    n.state.accounts.put(solana_key(k), Account::Vk(VkAccount { vk, floor: None, commitment, port: vec![], nonce: 0 })).unwrap();
+}
+
 fn lamports(delta: i64) -> Vec<Delta> {
     vec![Delta { asset: NATIVE, delta }]
 }
 
 /// A leg of an account whose key is `holder`'s signature.
 fn signed_leg(p: &Proposer<'_>, m: &[u8], holder: &SigningKey, after: Digest, deltas: Vec<Delta>) -> Leg<Proof> {
-    let st = p.leg_statement(m, solana_key(&FOREIGN), after, deltas.clone()).unwrap();
+    let st = p.leg_statement(m, solana_key(&foreign()), after, deltas.clone()).unwrap();
     let proof = Proof::Signed { desc: VkDesc::Signer(addr(holder)), signature: holder.sign(&st.digest()).to_bytes() };
-    Leg { key: solana_key(&FOREIGN), commitment: after, deltas, proof }
+    Leg { key: solana_key(&foreign()), commitment: after, deltas, proof }
 }
 
 fn balance(n: &Node, k: &Address) -> u64 {
@@ -311,7 +325,7 @@ fn refused(r: Result<(), BatchError>) -> Refused {
     }
 }
 
-/// The parent with lamports taken in and an account FOREIGN of `holder`'s key that holds `escrow`.
+/// The parent with lamports taken in and an account [`foreign`] of `holder`'s key that holds `escrow`.
 fn with_foreign(escrow: u64) -> (World, Node, SigningKey) {
     let (w, chain, _) = world(&[0x11; 32], Vec::new());
     let (mut n, u, holder) = (parent_node(&w, chain), users(), user(66));
@@ -320,9 +334,9 @@ fn with_foreign(escrow: u64) -> (World, Node, SigningKey) {
     let vk = VkDesc::Signer(addr(&holder)).digest();
     p.act(Action::Deposit).unwrap();
     p.act(Action::Register(vk)).unwrap();
-    p.act(Action::Create { key: solana_key(&FOREIGN), vk, floor: None, commitment: [1; 50], admission: None }).unwrap();
+    p.act(Action::Create { vk, floor: None, commitment: [1; 50], number: 0, admission: None }).unwrap();
     if escrow > 0 {
-        send_with(&mut p, &u.alice, &[transfer(addr(&u.alice), true, FOREIGN, escrow)], |p, m| {
+        send_with(&mut p, &u.alice, &[transfer(addr(&u.alice), true, foreign(), escrow)], |p, m| {
             vec![signed_leg(p, m, &holder, [2; 50], lamports(escrow as i64))]
         })
         .unwrap();
@@ -868,22 +882,23 @@ fn deposit_batch_settle_withdraw() {
     let (u, holder) = (users(), user(50));
     let (alice, bob, carol) = (addr(&u.alice), addr(&u.bob), addr(&u.carol));
     let (mut n, mut c) = (parent_node(&w, parent), child_node(&w, child));
+    begin_with(&mut n, &CHILD, VkDesc::Instance(child).digest(), c.state.commitment());
     let genesis = n.state.commitment();
     let mut l = L1::open(&genesis);
     l.deposit(9_000_000, alice);
     l.deposit(1_000_000, alice);
 
     let [unrolled, folded] = admissions();
-    let (cell, floor) = (solana_key(&CELL), unrolled.prog.digest());
+    let floor = unrolled.prog.digest();
+    let cell = home(&unrolled.desc(&holder).digest(), Some(&floor), &cell_commitment(1_000), 0);
+    let cell_at: Address = cell[..32].try_into().unwrap();
     let t = Instant::now();
     let mut p = n.propose(&w, l.queue());
     p.act(Action::Deposit).unwrap();
     p.act(Action::Deposit).unwrap();
     let keys = [unrolled.desc(&holder), folded.desc(&holder), VkDesc::Instance(child)].map(|d| d.digest());
     keys.iter().for_each(|k| p.act(Action::Register(*k)).unwrap());
-    let create = |key, vk, floor, commitment, admission| Action::Create { key, vk, floor, commitment, admission };
-    p.act(create(cell, keys[0], Some(floor), cell_commitment(1_000), Some(unrolled.proof(&holder)))).unwrap();
-    p.act(create(solana_key(&CHILD), keys[2], None, c.state.commitment(), None)).unwrap();
+    p.act(Action::Create { vk: keys[0], floor: Some(floor), commitment: cell_commitment(1_000), number: 0, admission: Some(unrolled.proof(&holder)) }).unwrap();
     // (a) A transfer by the System program's rule: nothing is run.
     send(&mut p, &u.alice, &[transfer(alice, true, bob, 1_000_000)]).unwrap();
     // (b) A TransferChecked by the token program's bytecode.
@@ -896,12 +911,12 @@ fn deposit_batch_settle_withdraw() {
         let st = p.leg_statement(m, cell, cell_commitment(before - DEBIT), lamports(delta)).unwrap();
         vec![Leg { key: cell, commitment: st.after, deltas: lamports(delta), proof: by.leg(&holder, &st, before) }]
     };
-    send_with(&mut p, &u.alice, &[transfer(alice, true, CELL, 40_000)], |p, m| program_leg(p, m, unrolled, 1_000, 40_000)).unwrap();
+    send_with(&mut p, &u.alice, &[transfer(alice, true, cell_at, 40_000)], |p, m| program_leg(p, m, unrolled, 1_000, 40_000)).unwrap();
     let tx = handover_tx(&parent, &cell, 1, &keys[1]);
     let consent = holder.sign(&tx).to_bytes();
     let auth = Proof::Signed { desc: unrolled.desc(&holder), signature: consent };
     p.act(Action::Upgrade { key: cell, vk: keys[1], auth, admission: Some(folded.proof(&holder)) }).unwrap();
-    send_with(&mut p, &u.alice, &[transfer(CELL, false, bob, 15_000)], |p, m| program_leg(p, m, folded, 808, -15_000)).unwrap();
+    send_with(&mut p, &u.alice, &[transfer(cell_at, false, bob, 15_000)], |p, m| program_leg(p, m, folded, 808, -15_000)).unwrap();
     // (d) A child's batch: it takes a deposit in, and one of its accounts pays bob in the parent.
     let asked = [into_child(alice, 500_000, carol), transfer(CHILD, false, bob, 120_000)];
     let mut q = c.propose(&w, vec![Deposit::value_back(500_000, solana_key(&carol), addr(&u.alice))]);
@@ -1023,9 +1038,9 @@ fn a_key_mints_nothing() {
     let u = users();
     let mut p = n.propose(&w, Vec::new());
     // Legs alone: only the key's proof speaks, and it verifies.
-    let m = message(p.chain(), 0, &FOREIGN, &[]);
+    let m = message(p.chain(), 0, &foreign(), &[]);
     let leg = signed_leg(&p, &m, &holder, [3; 50], lamports(1));
-    let st = p.leg_statement(&m, solana_key(&FOREIGN), [3; 50], lamports(1)).unwrap();
+    let st = p.leg_statement(&m, solana_key(&foreign()), [3; 50], lamports(1)).unwrap();
     assert!(Verifier::new(&w, p.chain()).leg(&VkDesc::Signer(addr(&holder)).digest(), &st, &leg.proof));
     assert_eq!(refused(p.transaction(m, Vec::new(), vec![leg], [0; 32])), Refused::Unbalanced);
     // Beside a transaction that pays it nothing.
@@ -1034,7 +1049,7 @@ fn a_key_mints_nothing() {
     });
     assert!(matches!(r, Err(BatchError::Message(_))), "{r:?}");
     // Paid for, it is accepted.
-    send_with(&mut p, &u.alice, &[transfer(addr(&u.alice), true, FOREIGN, 1)], |p, m| {
+    send_with(&mut p, &u.alice, &[transfer(addr(&u.alice), true, foreign(), 1)], |p, m| {
         vec![signed_leg(p, m, &holder, [3; 50], lamports(1))]
     })
     .unwrap();
@@ -1077,6 +1092,7 @@ fn a_bridged_asset_has_no_mint() {
         place: None,
         names: &|_| Some(Vec::new()),
         handover_tx: &|k, n, vk| handover_tx(&chain, k, n, vk),
+        home: &home,
     };
     let issue = |mint: Address, supply: u64, bobs: u64| {
         let of = |a| config.account_of(&a).unwrap();
@@ -1100,7 +1116,7 @@ fn a_child_takes_no_more_than_it_put_in() {
     let u = users();
     let mut p = n.propose(&w, Vec::new());
     let claim = |p: &mut Proposer<'_>, amount: u64| {
-        send_with(p, &u.alice, &[transfer(FOREIGN, false, addr(&u.bob), amount)], |p, m| {
+        send_with(p, &u.alice, &[transfer(foreign(), false, addr(&u.bob), amount)], |p, m| {
             vec![signed_leg(p, m, &holder, [4; 50], lamports(-(amount as i64)))]
         })
     };
@@ -1110,7 +1126,7 @@ fn a_child_takes_no_more_than_it_put_in() {
     claim(&mut p, 4).unwrap();
     assert_eq!(refused(claim(&mut p, 1)), Refused::Port);
     p.finish();
-    assert_eq!((balance(&n, &addr(&u.bob)), port(&n, &FOREIGN)), (10, 0));
+    assert_eq!((balance(&n, &addr(&u.bob)), port(&n, &foreign())), (10, 0));
     // A child that runs the kernel cannot even make the batch: its own vault does not hold it.
     let (_, _, child) = world(&[0x11; 32], Vec::new());
     let mut c = child_node(&w, child);
@@ -1130,7 +1146,8 @@ fn an_upgrade_keeps_the_floor() {
     let ([unrolled, folded], owner, other) = (admissions(), user(50), user(51));
     let mut n = parent_node(&w, chain);
     let mut p = n.propose(&w, Vec::new());
-    let (cell, floor) = (solana_key(&CELL), unrolled.prog.digest());
+    let floor = unrolled.prog.digest();
+    let cell = home(&unrolled.desc(&owner).digest(), Some(&floor), &cell_commitment(1_000), 0);
     // The circuit without its floor's admission proof, under a name of its own.
     let stranger = VkDesc::Program { prog: floor, circuit: [6; 50], owner: addr(&owner) };
     let plain_key = VkDesc::Signer(addr(&owner));
@@ -1138,7 +1155,7 @@ fn an_upgrade_keeps_the_floor() {
         p.act(Action::Register(d.digest())).unwrap();
     }
     let vk = unrolled.desc(&owner).digest();
-    let create = |admission| Action::Create { key: cell, vk, floor: Some(floor), commitment: cell_commitment(1_000), admission };
+    let create = |admission| Action::Create { vk, floor: Some(floor), commitment: cell_commitment(1_000), number: 0, admission };
     assert_eq!(refused(p.act(create(None))), Refused::Floor);
     // One circuit's certificate with the other's statement.
     let crossed = Proof::Floor { desc: unrolled.desc(&owner), admission: Some((unrolled.statement.clone(), folded.cert.clone())) };
@@ -1304,12 +1321,12 @@ fn nothing_is_done_twice() {
 
     let (w, mut n, holder) = with_foreign(10);
     let mut p = n.propose(&w, Vec::new());
-    let m = message(p.chain(), 0, &addr(&u.alice), &[transfer(FOREIGN, false, addr(&u.bob), 3)]);
+    let m = message(p.chain(), 0, &addr(&u.alice), &[transfer(foreign(), false, addr(&u.bob), 3)]);
     let (leg, signature) = (signed_leg(&p, &m, &holder, [2; 50], lamports(-3)), u.alice.sign(&m).to_bytes());
     p.transaction(m.clone(), vec![signature], vec![leg.clone()], [0; 32]).unwrap();
     assert_eq!(refused(p.transaction(m, vec![signature], vec![leg.clone()], [0; 32])), Refused::Done);
     // The account's state and the amounts are as they were; the nonce and the transaction are not.
-    let again = [transfer(FOREIGN, false, addr(&u.bob), 3), transfer(addr(&u.alice), true, addr(&u.bob), 1)];
+    let again = [transfer(foreign(), false, addr(&u.bob), 3), transfer(addr(&u.alice), true, addr(&u.bob), 1)];
     assert_eq!(refused(send_with(&mut p, &u.alice, &again, |_, _| vec![leg.clone()])), Refused::Leg);
     // Two equal transfers are two transactions when their senders number them.
     for nonce in [1, 2] {
@@ -1418,10 +1435,10 @@ fn with_step_child(c: &Child) -> (World, Node) {
     let (mut w, chain, _) = world(&[0x11; 32], Vec::new());
     let vk = VkDesc::Step(w.add_step(c.chain)).digest();
     let (mut n, u) = (parent_node(&w, chain), users());
+    begin_with(&mut n, &CHILD, vk, c.ledger.commitment());
     let mut p = n.propose(&w, vec![Deposit::value(10_000_000, solana_key(&addr(&u.alice)))]);
     p.act(Action::Deposit).unwrap();
     p.act(Action::Register(vk)).unwrap();
-    p.act(Action::Create { key: solana_key(&CHILD), vk, floor: None, commitment: c.ledger.commitment(), admission: None }).unwrap();
     p.finish();
     (w, n)
 }
@@ -1521,7 +1538,6 @@ fn a_proved_child_takes_no_more_than_its_port() {
 // --- A child whose batch leaves claims ---
 
 /// A wallet of ML-DSA-65 devices, and a holder's own key, in the child.
-const WALLET: Address = [0xA7; 32];
 const HOLDER: Address = [0x4D; 32];
 
 struct Device {
@@ -1617,13 +1633,13 @@ fn a_child_settles_with_what_it_claims() {
         c.b.register(vk).unwrap();
     }
     let floor = step::short(&naive.prog.digest());
-    c.b.create(root_of(&WALLET), short(&pq), None, [1; 4]).unwrap();
-    c.b.create(root_of(&HOLDER), short(&signer), None, [1; 4]).unwrap();
-    c.b.create(root_of(&CELL), short(&naive.desc(&u.carol)), Some(floor), commitment(1_000)).unwrap();
+    let wallet_at = at(&c.b.create(short(&pq), None, [1; 4], 0).unwrap());
+    let holder_at = at(&c.b.create(short(&signer), None, [1; 4], 0).unwrap());
+    let cell_at = at(&c.b.create(short(&naive.desc(&u.carol)), Some(floor), commitment(1_000), 0).unwrap());
     c.proofs.push(naive.proof(&u.carol));
-    let mut squat = WALLET;
+    let mut squat = wallet_at;
     squat[31] ^= 1;
-    for (to, n) in [(alice, 100_000), (WALLET, 50_000), (HOLDER, 20_000)] {
+    for (to, n) in [(alice, 100_000), (wallet_at, 50_000), (holder_at, 20_000)] {
         c.deposit_back(to, n, alice);
     }
     c.b.deposit_back(root_of(&squat), 70_000, root_of(&alice)).unwrap();
@@ -1632,7 +1648,7 @@ fn a_child_settles_with_what_it_claims() {
     c.send(&u.alice, &[token_transfer(&u.alice, &u.bob, 250), transfer(alice, true, bob, 7), exit_to(alice, 30_000, carol)], None);
     // Two payments of the wallet, by two devices each: signatures in the leg, and stripped from it.
     let signed = |d: Digest| Proof::PqSigned { desc: pq.clone(), approval: [2, 0].map(|i| (i, devices[i as usize].sign(&d))).to_vec() };
-    c.send(&u.alice, &[transfer(WALLET, false, bob, 3_000)], Some((WALLET, [2; 4], -3_000, &signed)));
+    c.send(&u.alice, &[transfer(wallet_at, false, bob, 3_000)], Some((wallet_at, [2; 4], -3_000, &signed)));
     let kept = RefCell::new(Vec::new());
     let stripped = |d: Digest| {
         let one = |i: u8| {
@@ -1643,19 +1659,19 @@ fn a_child_settles_with_what_it_claims() {
         };
         Proof::PqStripped { desc: pq.clone(), approval: vec![one(0), one(1)] }
     };
-    c.send(&u.alice, &[transfer(WALLET, false, bob, 4_000)], Some((WALLET, [3; 4], -4_000, &stripped)));
+    c.send(&u.alice, &[transfer(wallet_at, false, bob, 4_000)], Some((wallet_at, [3; 4], -4_000, &stripped)));
     // The holder and the cell in one transaction of legs alone: the cell's program takes its state down.
-    let (tx, com, moves) = (tx_of(&[5; 4], &[], [HOLDER, CELL].iter().map(root_of)), [[4; 4], commitment(1_000 - DEBIT)], [-9i64, 9].map(Moves::lamports));
-    let usage = |i: usize| step::wide(&c.b.leg_digest(&tx, &root_of(&[HOLDER, CELL][i]), &com[i], &moves[i]).unwrap());
+    let (tx, com, moves) = (tx_of(&[5; 4], &[], [holder_at, cell_at].iter().map(root_of)), [[4; 4], commitment(1_000 - DEBIT)], [-9i64, 9].map(Moves::lamports));
+    let usage = |i: usize| step::wide(&c.b.leg_digest(&tx, &root_of(&[holder_at, cell_at][i]), &com[i], &moves[i]).unwrap());
     let ed = Proof::Signed { desc: signer.clone(), signature: holder.sign(&usage(0)).to_bytes() };
     let circuit = naive.leg_for(&u.carol, &usage(1), 1_000);
     c.proofs.extend([ed, circuit]);
-    let legs = (0..2).map(|i| StepLeg { key: root_of(&[HOLDER, CELL][i]), commitment: com[i], moves: moves[i], auth: Auth::Claimed }).collect();
+    let legs = (0..2).map(|i| StepLeg { key: root_of(&[holder_at, cell_at][i]), commitment: com[i], moves: moves[i], auth: Auth::Claimed }).collect();
     c.b.transaction(&Transaction { salt: [5; 4], legs, ..Transaction::default() }).unwrap();
     // The cell gets the other circuit of its floor's program, as its owner agrees.
     let next = short(&one_row.desc(&u.carol));
-    c.b.upgrade(root_of(&CELL), next).unwrap();
-    let agreed = claims::consent_digest(&of.instance(), &root_of(&CELL), &next, 1);
+    c.b.upgrade(root_of(&cell_at), next).unwrap();
+    let agreed = claims::consent_digest(&of.instance(), &root_of(&cell_at), &next, 1);
     c.proofs.push(Proof::Signed { desc: naive.desc(&u.carol), signature: u.carol.sign(&agreed).to_bytes() });
     c.proofs.push(one_row.proof(&u.carol));
 
@@ -1712,12 +1728,11 @@ fn a_child_settles_with_what_it_claims() {
     println!("proved in {:?}: {} bytes, {} actions", t.elapsed(), z.proof.byte_len(), z.acts);
     let vk = VkDesc::Step(w.add_step(of)).digest();
     let mut n = parent_node(&w, parent);
+    begin_with(&mut n, &CHILD, vk, ledger.commitment());
     let mut p = n.propose(&w, vec![Deposit::value(10_000_000, solana_key(&alice))]);
     p.act(Action::Deposit).unwrap();
-    p.act(Action::Register(vk)).unwrap();
-    p.act(Action::Create { key: solana_key(&CHILD), vk, floor: None, commitment: ledger.commitment(), admission: None }).unwrap();
     // The parent's message makes the child's deposits and pays its exits, the one it sends back among them.
-    let mut asked: Vec<_> = [(alice, 100_000), (WALLET, 50_000), (HOLDER, 20_000), (squat, 70_000)].map(|(to, n)| into_child(alice, n, to)).to_vec();
+    let mut asked: Vec<_> = [(alice, 100_000), (wallet_at, 50_000), (holder_at, 20_000), (squat, 70_000)].map(|(to, n)| into_child(alice, n, to)).to_vec();
     asked.extend([give_back(alice, 70_000, 3), transfer(CHILD, false, carol, 30_000)]);
     let leg = |z: &BatchZk, b: &ClaimBundle, m: &[u8]| {
         let proof = StepProof { chain: of.digest(), message: m.to_vec(), called: vec![], batch: z.clone(), claims: b.clone() };
@@ -3090,10 +3105,10 @@ fn claiming(vault: &Address, stolen: bool) -> Claimed {
     for vk in [short(&signer), short(&naive.desc(&u.carol)), short(&one_row.desc(&u.carol))] {
         c.b.register(vk).unwrap();
     }
-    c.b.create(root_of(&HOLDER), short(&signer), None, [1; 4]).unwrap();
-    c.b.create(root_of(&CELL), short(&naive.desc(&u.carol)), Some(step::short(&naive.prog.digest())), commitment(1_000)).unwrap();
+    let holder_at = at(&c.b.create(short(&signer), None, [1; 4], 0).unwrap());
+    let cell_at = at(&c.b.create(short(&naive.desc(&u.carol)), Some(step::short(&naive.prog.digest())), commitment(1_000), 0).unwrap());
     c.proofs.push(naive.proof(&u.carol));
-    let deposits = [(alice, 100_000), (HOLDER, 20_000)];
+    let deposits = [(alice, 100_000), (holder_at, 20_000)];
     deposits.iter().for_each(|(to, n)| c.deposit(*to, *n));
     let run = [token_transfer(&u.alice, &u.bob, 250), transfer(alice, true, bob, 7), exit_to(alice, 30_000, carol)];
     if stolen {
@@ -3115,16 +3130,16 @@ fn claiming(vault: &Address, stolen: bool) -> Claimed {
     }
     c.send(&u.alice, &run, None);
     let signed = |d: Digest| Proof::Signed { desc: signer.clone(), signature: holder.sign(&d).to_bytes() };
-    c.send(&u.alice, &[transfer(HOLDER, false, bob, 3_000)], Some((HOLDER, [2; 4], -3_000, &signed)));
-    let (tx, com, moves) = (tx_of(&[5; 4], &[], [HOLDER, CELL].iter().map(root_of)), [[4; 4], commitment(1_000 - DEBIT)], [-9i64, 9].map(Moves::lamports));
-    let usage = |i: usize| step::wide(&c.b.leg_digest(&tx, &root_of(&[HOLDER, CELL][i]), &com[i], &moves[i]).unwrap());
+    c.send(&u.alice, &[transfer(holder_at, false, bob, 3_000)], Some((holder_at, [2; 4], -3_000, &signed)));
+    let (tx, com, moves) = (tx_of(&[5; 4], &[], [holder_at, cell_at].iter().map(root_of)), [[4; 4], commitment(1_000 - DEBIT)], [-9i64, 9].map(Moves::lamports));
+    let usage = |i: usize| step::wide(&c.b.leg_digest(&tx, &root_of(&[holder_at, cell_at][i]), &com[i], &moves[i]).unwrap());
     let both = [signed(usage(0)), naive.leg_for(&u.carol, &usage(1), 1_000)];
     c.proofs.extend(both);
-    let legs = (0..2).map(|i| StepLeg { key: root_of(&[HOLDER, CELL][i]), commitment: com[i], moves: moves[i], auth: Auth::Claimed }).collect();
+    let legs = (0..2).map(|i| StepLeg { key: root_of(&[holder_at, cell_at][i]), commitment: com[i], moves: moves[i], auth: Auth::Claimed }).collect();
     c.b.transaction(&Transaction { salt: [5; 4], legs, ..Transaction::default() }).unwrap();
     let next = short(&one_row.desc(&u.carol));
-    c.b.upgrade(root_of(&CELL), next).unwrap();
-    let agreed = claims::consent_digest(&of.instance(), &root_of(&CELL), &next, 1);
+    c.b.upgrade(root_of(&cell_at), next).unwrap();
+    let agreed = claims::consent_digest(&of.instance(), &root_of(&cell_at), &next, 1);
     c.proofs.push(Proof::Signed { desc: naive.desc(&u.carol), signature: u.carol.sign(&agreed).to_bytes() });
     c.proofs.push(one_row.proof(&u.carol));
     let deposits = deposits.map(|(to, n)| entry(root_of(&to), n)).to_vec();
@@ -3348,12 +3363,13 @@ fn a_dead_committee_locks_nothing() {
     // Four accounts: of one-time keys, of an Ed25519 key, of a program's owner, and a Solana account.
     let (prog, circuit) = ([1; 50], [2; 50]);
     let (signer, program) = (claims::vk_of(&VkDesc::Signer(addr(&holder))), claims::vk_of(&VkDesc::Program { prog, circuit, owner: addr(&owner) }));
-    let taken = [(A, 5_000_000), (HOLDER, 700_000), (CELL, 60_000), (carol, 900_000)];
+    let [holder_at, cell_at] = [signer, program].map(|vk| at(&step::home_of(&vk, None, &[1; 4], 0)));
+    let taken = [(A, 5_000_000), (holder_at, 700_000), (cell_at, 60_000), (carol, 900_000)];
     taken.iter().for_each(|(to, n)| l.deposit(*n, *to));
     let mut b = c.batch();
-    for (k, vk) in [(HOLDER, signer), (CELL, program)] {
+    for vk in [signer, program] {
         b.register(vk).unwrap();
-        b.create(of(&k), vk, None, [1; 4]).unwrap();
+        b.create(vk, None, [1; 4], 0).unwrap();
     }
     taken.iter().for_each(|(to, n)| b.deposit(of(to), *n).unwrap());
     let t = c.transaction(&b, &[(0, -1_000_000), (1, 1_000_000)], vec![]);
@@ -3432,20 +3448,20 @@ fn a_dead_committee_locks_nothing() {
     let homes = [[0xE1; 32], [0xE2; 32], [0xE3; 32], [0xE4; 32]];
     let message = |k: &Address, to: &Address| l1_claims::escape_message(&vault.to_bytes(), &of(k), to).to_vec();
     let sign = |by: &SigningKey, k: &Address, to: &Address| (addr(by), by.sign(&message(k, to)).to_bytes(), message(k, to));
-    let data = last.escape(&of(&HOLDER), wind_out::SIGNER).unwrap();
-    custom(l.escape(place(&HOLDER), HOLDER, &last.escape(&of(&HOLDER), wind_out::SELF).unwrap(), None, None), Unshown::Rule);
-    assert!(denied(l.escape(place(&HOLDER), thief, &data, Some((sign(&owner, &HOLDER, &thief), vec![])), None)));
-    assert!(denied(l.escape(place(&HOLDER), thief, &data, Some((sign(&holder, &HOLDER, &homes[0]), vec![])), None)));
-    l.escape(place(&HOLDER), homes[0], &data, Some((sign(&holder, &HOLDER, &homes[0]), vec![])), None).unwrap();
-    assert!(bad_state(l.escape(place(&HOLDER), homes[0], &data, Some((sign(&holder, &HOLDER, &homes[0]), vec![])), None)));
-    let data = last.escape(&of(&CELL), wind_out::OWNER).unwrap();
+    let data = last.escape(&of(&holder_at), wind_out::SIGNER).unwrap();
+    custom(l.escape(place(&holder_at), holder_at, &last.escape(&of(&holder_at), wind_out::SELF).unwrap(), None, None), Unshown::Rule);
+    assert!(denied(l.escape(place(&holder_at), thief, &data, Some((sign(&owner, &holder_at, &thief), vec![])), None)));
+    assert!(denied(l.escape(place(&holder_at), thief, &data, Some((sign(&holder, &holder_at, &homes[0]), vec![])), None)));
+    l.escape(place(&holder_at), homes[0], &data, Some((sign(&holder, &holder_at, &homes[0]), vec![])), None).unwrap();
+    assert!(bad_state(l.escape(place(&holder_at), homes[0], &data, Some((sign(&holder, &holder_at, &homes[0]), vec![])), None)));
+    let data = last.escape(&of(&cell_at), wind_out::OWNER).unwrap();
     let desc = [prog, circuit].concat();
-    assert!(denied(l.escape(place(&CELL), thief, &data, Some((sign(&holder, &CELL, &thief), desc.clone())), None)));
+    assert!(denied(l.escape(place(&cell_at), thief, &data, Some((sign(&holder, &cell_at, &thief), desc.clone())), None)));
     // Less than an account's rent makes no new account here: it goes to one that is there, and the refusal spends nothing.
-    let small = error_of(l.escape(place(&CELL), homes[1], &data, Some((sign(&owner, &CELL, &homes[1]), desc.clone())), None));
+    let small = error_of(l.escape(place(&cell_at), homes[1], &data, Some((sign(&owner, &cell_at, &homes[1]), desc.clone())), None));
     assert!(small.contains("InsufficientFundsForRent"), "{small}");
     drop(l.svm.airdrop(&Pubkey::new_from_array(homes[1]), 1_000_000).unwrap());
-    l.escape(place(&CELL), homes[1], &data, Some((sign(&owner, &CELL, &homes[1]), desc)), None).unwrap();
+    l.escape(place(&cell_at), homes[1], &data, Some((sign(&owner, &cell_at, &homes[1]), desc)), None).unwrap();
     for (i, (k, to)) in [(A, homes[2]), (B, homes[3])].into_iter().enumerate() {
         let data = last.escape(&of(&k), wind_out::ONE_TIME).unwrap();
         // Another's keys sign for another's account; and no run that is unfinished, or of a batch, is a consent.

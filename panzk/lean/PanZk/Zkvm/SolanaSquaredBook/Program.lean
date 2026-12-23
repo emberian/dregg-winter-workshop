@@ -121,6 +121,9 @@ def floorOf (floor vk : Dg) : List Dg := [floor, vk, ⟨5#64, 0#64, 0#64, 0#64�
 /-- In the state with the root `root`, the entry of `n` lamports for `k` that carries `s` does not stay: by its kind, a message that does not run or an account that
 cannot be let in. -/
 def stuckOf (root k s : Dg) (n kind : Word) : List Dg := [root, k, s, ⟨11#64, n, kind, 0#64⟩]
+/-- What the address of a key's account is of: its key, its floor, its first commitment, and a number its maker chose. A deposit names an account by its
+address alone, so no other account may be made there. -/
+def homeOf (floored : Bool) (vk fl cm : Dg) (number : Word) : List Dg := [vk, fl, cm, ⟨if floored then tagFloor else tagPlain, number, 0#64, 0#64⟩]
 def evEnd (fee slot : Word) : Dg := ⟨9#64, fee, slot, 0#64⟩
 
 /-- The digest of an account of the System program without data: the first four words of
@@ -341,10 +344,14 @@ inductive Step : Nat → Cx → Left → Cx → Prop where
         (chain H (solRec k what ⟨1#64, l + n, 0#64, 0#64⟩)) c.acc acc') (hd : Q back what) :
       Step 18 c { deposits := [⟨k, n, kAccount, carried H back what⟩], acts := 1 }
         { c with acc := acc', inbox := c.inbox + 1#64, vault := c.vault + n }
-  | create (c : Cx) (k vk fl cm acc' r : Dg) (floored : Bool) (idle : c.op = 0#64) (some_ : vk ≠ Dg.zero)
+  /-- An account of a key, at the address of what it is made of (`homeOf`). `l` lamports are there already, or nothing is. -/
+  | create (c : Cx) (k vk fl cm acc' r : Dg) (floored there : Bool) (number l : Word) (idle : c.op = 0#64) (some_ : vk ≠ Dg.zero)
       (plain : floored = false → fl = Dg.zero) (known : Put H Q (slotOf vk) vk vk c.reg r)
-      (new : ChainIn H Q Dg.zero [k, vk, ⟨if floored then tagFloor else tagPlain, 0#64, 0#64, 0#64⟩, fl, cm, Dg.zero])
-      (put : Put H Q (slotOf k) Dg.zero (chain H [k, vk, ⟨if floored then tagFloor else tagPlain, 0#64, 0#64, 0#64⟩, fl, cm, Dg.zero]) c.acc acc')
+      (home : ChainIn H Q Dg.zero (homeOf floored vk fl cm number)) (at_ : k = chain H (homeOf floored vk fl cm number))
+      (old : ChainIn H Q Dg.zero (solRec k emptyData ⟨1#64, l, 0#64, 0#64⟩))
+      (new : ChainIn H Q Dg.zero [k, vk, ⟨if floored then tagFloor else tagPlain, 0#64, 0#64, 0#64⟩, fl, cm, if there then ⟨1#64, l, 0#64, 0#64⟩ else Dg.zero])
+      (put : Put H Q (slotOf k) (if there then chain H (solRec k emptyData ⟨1#64, l, 0#64, 0#64⟩) else Dg.zero)
+        (chain H [k, vk, ⟨if floored then tagFloor else tagPlain, 0#64, 0#64, 0#64⟩, fl, cm, if there then ⟨1#64, l, 0#64, 0#64⟩ else Dg.zero]) c.acc acc')
       (hf : ChainIn H Q Dg.zero (floorOf fl vk)) :
       Step 14 c { claims := if floored then [chain H (floorOf fl vk)] else [], acts := 1 } { c with acc := acc' }
   | register (c : Cx) (vk reg' : Dg) (idle : c.op = 0#64) (some_ : vk.a ≠ 0#64) (put : Put H Q (slotOf vk) Dg.zero vk c.reg reg') :
@@ -1235,8 +1242,8 @@ def arriveProg : SemM (W .u64) := do
   let q ← addKW p 8#64
   jumpM q { c with acc, inbox, vault, deposits, acts }
 
-/-- `14`: the address; its key; its floor; its commitment; `(siblings of the place, of the key in the registry)`,
-`(whether it has a floor, _)`. -/
+/-- `14`: the key; its floor; its commitment; `(siblings of the place, of the key in the registry)`, `(whether it has a floor, its maker's number)`,
+`(whether lamports are there, how many)`. The address is made here (`homeOf`). -/
 def createProg : SemM (W .u64) := do
   let p ← arg0W
   let c := cw
@@ -1244,18 +1251,19 @@ def createProg : SemM (W .u64) := do
   let one ← constW 1#64
   let z : DW := ⟨zero, zero, zero, zero⟩
   requireEqW c.op zero
-  let k ← readD p
+  let vk ← readD p
   let p₁ ← addKW p 2#64
-  let vk ← readD p₁
+  let fl₀ ← readD p₁
   let p₂ ← addKW p 4#64
-  let fl₀ ← readD p₂
+  let cm ← readD p₂
   let p₃ ← addKW p 6#64
-  let cm ← readD p₃
-  let p₄ ← addKW p 8#64
-  let (sib, rsib) ← consReadW p₄.toConsPtr
-  let p₅ ← addKW p 9#64
-  let (how, _) ← consReadW p₅.toConsPtr
+  let (sib, rsib) ← consReadW p₃.toConsPtr
+  let p₄ ← addKW p 7#64
+  let (how, number) ← consReadW p₄.toConsPtr
+  let p₅ ← addKW p 8#64
+  let (was, l) ← consReadW p₅.toConsPtr
   let floored ← bit0W how
+  let there ← bit0W was
   let fl ← muxD floored fl₀ z
   let a ← constW tagFloor
   let b ← constW tagPlain
@@ -1263,8 +1271,16 @@ def createProg : SemM (W .u64) := do
   let ok ← neZeroW vk.a
   requireW ok
   memberM rsib vk c.reg
-  let new ← chainM z [k, vk, ⟨tag, zero, zero, zero⟩, fl, cm, z]
-  let acc ← putM sib k z new c.acc
+  let k ← chainM z [vk, fl, cm, ⟨tag, number, zero, zero⟩]
+  let ea ← constW emptyData.a
+  let eb ← constW emptyData.b
+  let ec ← constW emptyData.c
+  let ed ← constW emptyData.d
+  let r₀ ← chainM z [k, ⟨ea, eb, ec, ed⟩, ⟨one, l, zero, zero⟩, z, z, z]
+  let old ← muxD there r₀ z
+  let pt ← muxD there ⟨one, l, zero, zero⟩ z
+  let new ← chainM z [k, vk, ⟨tag, zero, zero, zero⟩, fl, cm, pt]
+  let acc ← putM sib k old new c.acc
   let five ← constW 5#64
   let f ← chainM z [fl, vk, ⟨five, zero, zero, zero⟩]
   let cl ← withGuard floored (hashD c.claims f)

@@ -245,8 +245,8 @@ the batch that takes them. The bridge's instruction there takes lamports (0) or 
 
 `solana-squared-caller-sbf` is a small program that does all three, and `solana_squared_e2e` `calls::` runs it.
 
-**Not there yet.** The network of section 7 does not bring L1 the claims of a batch, so in a network whose vault settles by proofs a batch that takes a call, or gives an
-account back, does not settle; the vault itself takes such a batch (`solana_squared_e2e` `mempool::`). An instance cannot call a program of its parent; it pays
+**Not there yet.** A network of section 7 whose vault settles by proofs runs no Solana programs, so it gives every message back. It shows L1 that it had to (`l1_shown.rs`),
+as it does for an account whose place is taken. Nobody's entry stops the batches behind it. An instance cannot call a program of its parent; it pays
 accounts. A program of the ledger cannot make a call above by invoking the bridge: the message names it. A vault settled by L1's own runs of its batches gives every call back on its
 quorum's word that it had to; one settled by proofs establishes that.
 
@@ -544,7 +544,7 @@ host gets its own nodes' keys and no others. There is no container and no orches
 
 **What it does not do.** Where one sequencer has the seat the network does not choose another: when it is gone, provers settle what was certified and
 nothing new is sequenced. Somebody who stakes on L1 and is not in the manifest is in the draw, and the slots they win stay empty: nodes take blocks of the manifest's producers. Rosters do not change by themselves (`HANDOFF` is an L1 action that no role sends). A vault that asks for a run
-or a proof of each batch does not settle one with claims from this network. **`ESCAPE` pays accounts of a key or of L1's own.** The lamports
+or a proof of each batch takes no action from this network's users that leaves a claim; the claims that L1's queue forces on a proved batch are shown to L1 with it. **`ESCAPE` pays accounts of a key or of L1's own.** The lamports
 of a public pool and of shielded notes have no holder it knows, and the fees that the ledger collected are nobody's: they stay in a vault that is wound out. `keygen`
 gives a vault that names its step ledger neither pool nor notes, and a committee's vault none with `--no-pool`. A vault that no batch settles in for the lease and
 `--wind-slots` more (216,000, about a day, unless `keygen` is told another number) can be frozen by anybody, for good, and the watchtower does it.
@@ -555,6 +555,7 @@ gives a vault that names its step ledger neither pool nor notes, and a committee
 |---|---|---|
 | `SolanaSquaredL2.solanaSquared_zero_inflation`, `solanaSquared_bridged` | What the ledger holds changes by what the vault took in less what it paid, for every backend | `solana_squared.rs`, `State::apply` |
 | `SolanaSquaredL2.vkAccount_needs_its_key`, `no_foreign_tx_squatting` | An account changes by its own key, a consented upgrade or a deposit; nobody uses up another's transaction | the same |
+| `SolanaSquaredL2.no_stranger_can_squat_derived_account`, `lamports_before_the_account`, `SolanaSquaredBook/Sound.tooth_an_account_at_anothers_address` | An account of a key is made at the hash of its key, floor, first commitment and a number its maker chose, and nobody makes another there. Lamports that came first are the account's | `ledger_run::home_of`, `Batch::create` |
 | `SolanaSquaredL2.solanaSquared_upgrade_preserves_floor` | An account with a floor keeps it, and every update is one the floor allows | `Action::Upgrade`, `Verifier::check_floor` |
 | `SolanaSquaredL2.solanaSquared_court_never_slashes_honest`, `SolanaSquaredBook/Court` | The court refutes no honest trace, or a hash collision is at hand | `refutes` |
 | `SolanaSquaredBook/Sound.settles`, `settles_with_claims` | An accepted run of the book is a run of the kernel between the two roots, given the claims | `step.rs`, `step/claims.rs`, `StepChain::verify` |

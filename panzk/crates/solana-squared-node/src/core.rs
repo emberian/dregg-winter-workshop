@@ -47,7 +47,7 @@ use panzk_zkvm::solana_squared::blind_seq::{BlindBatch, Certificate as BlindCert
 use panzk_zkvm::solana_squared::operator::{Certificate, certified, signed_by};
 use panzk_zkvm::solana_squared::samasika::{Header as SlotHeader, SlotProof};
 use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Hash, Offer};
-use panzk_zkvm::solana_squared::step::claims::ClaimBundle;
+use panzk_zkvm::solana_squared::step::claims::{Claim, ClaimBundle};
 use panzk_zkvm::solana_squared::step::l1::{Opening1, Programs, ROOMS};
 use panzk_zkvm::solana_squared::step::settle::{LightProof, Settled, light_verify};
 use panzk_zkvm::solana_squared::step::{Batch, BatchZk, Ledger, ProvingTape, Root, prove_published_da_l1, verify_batch_zk, wide};
@@ -57,8 +57,9 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use crate::book::{CLEARING_FEE, DeskState, Env, accounts_of, flows_of, unhex};
-use crate::config::{NetworkManifest, RoleConfig, RoleKind, decode_hex_exact, load_ed25519_signing_key, load_secret_32};
+use crate::config::{L1ExecutionKind, NetworkManifest, RoleConfig, RoleKind, decode_hex_exact, load_ed25519_signing_key, load_secret_32};
 use crate::l1::{L1Action, L1VaultSnapshot, Warrant};
+use crate::l1_shown::Shown;
 use crate::slots::{self, SlotKeys};
 use crate::wal::{ReplayState, Wal, WalRecord};
 use crate::wire::{
@@ -183,16 +184,18 @@ pub struct Strip {
     pub operator_sig: [u8; 64],
     /// [`DeskState::to_bytes`] after it.
     pub state: Option<Vec<u8>>,
+    /// What shows L1 the claims it leaves, for whoever settles it. Nobody signs this: L1 finds out by itself whether it shows them.
+    pub shown: Option<Shown>,
 }
 
 impl Strip {
     fn read(msg: &WireMsg) -> Result<Self, String> {
-        let (header, cert, data, a, sig, state) = match msg {
-            WireMsg::PublishDaStrip { header_bytes_hex, cert_wire_hex, data_hex, availability_wire_hex, operator_sig_hex, ledger_snapshot_hex, .. } => {
-                (header_bytes_hex, cert_wire_hex, data_hex, availability_wire_hex, operator_sig_hex, ledger_snapshot_hex.as_ref())
+        let (header, cert, data, a, sig, state, shown) = match msg {
+            WireMsg::PublishDaStrip { header_bytes_hex, cert_wire_hex, data_hex, availability_wire_hex, operator_sig_hex, ledger_snapshot_hex, shown, .. } => {
+                (header_bytes_hex, cert_wire_hex, data_hex, availability_wire_hex, operator_sig_hex, ledger_snapshot_hex.as_ref(), shown)
             }
-            WireMsg::DaSampleReply { header_bytes_hex, cert_wire_hex, availability_wire_hex, data_hex: Some(data), operator_sig_hex, .. } => {
-                (header_bytes_hex, cert_wire_hex, data, availability_wire_hex, operator_sig_hex, None)
+            WireMsg::DaSampleReply { header_bytes_hex, cert_wire_hex, availability_wire_hex, data_hex: Some(data), operator_sig_hex, shown, .. } => {
+                (header_bytes_hex, cert_wire_hex, data, availability_wire_hex, operator_sig_hex, None, shown)
             }
             _ => return Err("not a published batch".into()),
         };
@@ -203,6 +206,7 @@ impl Strip {
             availability: decode_availability(&unhex("an opening", a)?).ok_or("not an opening")?,
             operator_sig: decode_hex_exact("the operator's signature", sig)?,
             state: state.map(|s| unhex("a state", s)).transpose()?,
+            shown: shown.clone(),
         })
     }
 
@@ -220,6 +224,7 @@ impl Strip {
             shielded_spent_hex: state.map_or(vec![], |s| s.spent.iter().map(|x| hex::encode(x.0)).collect()),
             shielded_records: state.map_or(vec![], |s| s.records.clone()),
             ledger_snapshot_hex: snapshot,
+            shown: self.shown.clone(),
         }
     }
 
@@ -231,6 +236,7 @@ impl Strip {
             availability_wire_hex: hex::encode(encode_availability(&self.availability)),
             data_hex: full.then(|| hex::encode(&self.data)),
             operator_sig_hex: hex::encode(self.operator_sig),
+            shown: self.shown.clone().filter(|_| full),
         }
     }
 }
@@ -436,6 +442,11 @@ impl Common {
         };
         self.shown = Some((n, since, if due { Some(self.now_ms) } else { sent }));
         Ok(if due { vec![NodeEffect::SubmitL1(action)] } else { vec![] })
+    }
+
+    /// What shows L1 the claims of a batch, in a vault that settles by proofs. In the others the committee checks them, and L1 is shown none.
+    fn shown(&self, claims: &[Claim], proofs: &[panzk_zkvm::solana_squared::evidence::Proof]) -> Result<Option<Shown>, String> {
+        if matches!(self.manifest.execution, L1ExecutionKind::L1ZkProof { .. }) { Shown::of(&self.env, claims, proofs) } else { Ok(None) }
     }
 
     /// By what batch `seq` settles on L1: `None` where its stakers have to certify it first.

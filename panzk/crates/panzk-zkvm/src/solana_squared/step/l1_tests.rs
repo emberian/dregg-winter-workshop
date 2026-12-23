@@ -24,7 +24,7 @@ fn batch_of(n: u64, every: bool) -> Batch {
         b.deposit([77, 0, 0, 0], 1).unwrap();
         b.deposit([1, 9, 9, 9], 2).unwrap();
         b.register([5, 5, 5, 5]).unwrap();
-        b.create([78, 0, 0, 0], [5; 4], None, ZERO).unwrap();
+        b.create([5; 4], None, ZERO, 0).unwrap();
     }
     for i in 0..n {
         for (salt, legs, exits, fee) in [(2 * i, &[(0, -305), (1, 300)][..], vec![], 5), (2 * i + 1, &[(1, -250)][..], vec![Crossing::value([900, 0, 0, 0], 250)], 0)] {

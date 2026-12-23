@@ -30,7 +30,7 @@ use super::{
     RoleConfig, RpcResponse, SlotProof, Strip, Value, View, Wal, WalRecord, WireMsg, WsEvent, alert, cert_message, decode_hex_exact, digest_of, digest50_framed, json, keep,
     lane_of_hex, send, signed_by, strip_message, to_all, unhex, why,
 };
-use crate::book::{Assembled, CLAIMLESS, Draft, Entry, PublicItem, PublicPart, assemble, blind_fee, blind_fee_message};
+use crate::book::{Assembled, CLAIMLESS, Draft, Entry, PublicItem, PublicPart, account_of, assemble, blind_fee, blind_fee_message};
 use crate::config::{L1ExecutionKind, load_ed25519_signing_key};
 use crate::l1::RUN_SHOWN;
 use crate::slots::{self, slot_fees};
@@ -40,7 +40,6 @@ use crate::wire::{
     self, BinReader, BinWriter, MempoolAction, PreconfReceipt, Sequencing, decode_settled_step_batch, decode_ticket_key, decode_ticket_release, decode_vote,
     encode_blind_batch, encode_blind_cert, encode_ticket_key, encode_ticket_release,
 };
-use panzk_zkvm::solana_squared::step::claims::key_of;
 use panzk_zkvm::solana_squared::step::narrow;
 use panzk_zkvm::solana_squared::Account;
 
@@ -597,10 +596,10 @@ impl Sequencer {
             None => fee,
         };
         let draft = self.draft.as_mut().ok_or("no draft")?;
-        let key = key_of(&o.payer);
+        let key = account_of(draft.ledger(), &o.payer);
         let v = draft.ledger().get(&key).and_then(Account::as_vk).ok_or("the payer has no account")?;
         let com = narrow(&v.commitment).ok_or("a commitment")?;
-        let of = |n| blind_fee_message(&c.env.inst, &o.payer, &com, v.nonce, draft.ledger().slot, &o.ciphertext, n);
+        let of = |n| blind_fee_message(&c.env.inst, key, &o.payer, &com, v.nonce, draft.ledger().slot, &o.ciphertext, n);
         if let Some((m, _)) = o.void.as_ref().filter(|m| m.0 != of(most)) {
             return Err(format!("the fee for a void is not of {most} lamports ({} bytes)", m.len()));
         }
@@ -1527,13 +1526,14 @@ impl Sequencer {
             }
             ProverOutput::L1TransparentSpan { first_seq, vk_words, book_words, proof_words, .. } => {
                 let Some(q) = self.behind.get_mut(&first_seq).filter(|q| q.l1_proof.is_none()) else { return Ok(vec![]) };
+                let shown = c.shown(&q.a.tape.claims, &q.a.proofs)?;
                 let of = Claimed {
                     header: &q.a.header,
                     place: &q.a.place,
                     inbox: q.a.inbox,
                     deposits: &q.a.tape.deposits,
                     exits: &q.a.tape.exits,
-                    leaves_claims: !q.a.tape.claims.is_empty(),
+                    shown: shown.as_ref(),
                 };
                 if let Err(e) = l1_proof::check(&c.manifest, Words { key: &vk_words, book: &book_words, proof: &proof_words }, &of) {
                     Self::passes(q, c, by);
@@ -1602,6 +1602,7 @@ impl Sequencer {
             availability: q.a.availability.clone(),
             operator_sig,
             state: Some(q.a.after.to_bytes()),
+            shown: c.shown(&q.a.tape.claims, &q.a.proofs)?,
         };
         let msg = strip.to_msg(Some(&q.a.after));
         let mut out: Effects = [BroadcastTarget::AllProducers, BroadcastTarget::AllCommittee, BroadcastTarget::AllLightClients, BroadcastTarget::AllWatchtowers, BroadcastTarget::AllProvers]
@@ -1668,7 +1669,8 @@ impl Sequencer {
             L1ExecutionKind::L1ZkProof { .. } => {
                 let Some((vk_words, book_words, proof_words)) = q.l1_proof.clone() else { return Ok(out) };
                 let (deposits, exits) = (q.a.tape.deposits.clone(), q.a.tape.exits.clone());
-                L1Action::SettleTrustlessProof { header, cert, vk_words, book_words, proof_words, deposits, exits }
+                let shown = c.shown(&q.a.tape.claims, &q.a.proofs)?;
+                L1Action::SettleTrustlessProof { header, cert, vk_words, book_words, proof_words, deposits, exits, shown }
             }
         };
         q.l1_ms = Some(c.now_ms);

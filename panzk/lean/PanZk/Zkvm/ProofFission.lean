@@ -683,6 +683,7 @@ def cfg : Config where
   empty := 0#400
   names tx := some (if tx = 9#400 then [user 0, user 1, user 2, hot] else [hot])
   handoverTx _ _ _ := 0#400
+  home vk _ _ _ := vk
 
 def start : L2State where
   accounts := [(user 0, .vk ⟨vkAny, none, 0#400, [(native, 50000), (usd, 9000)], 4⟩), (hot, hotAccount F vkAny none pool 7),

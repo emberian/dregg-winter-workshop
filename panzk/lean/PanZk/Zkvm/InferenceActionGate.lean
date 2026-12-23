@@ -389,7 +389,7 @@ private def start : L2State where
   bondPool := 0
   slot := 5
 
-private def cfg : Config := ⟨fun _ => true, fun _ => 0#64, [], 0#400, BitVec.toNat, fun _ => some [gateKey, thief], fun _ => none, fun k _ _ => k⟩
+private def cfg : Config := ⟨fun _ => true, fun _ => 0#64, [], 0#400, BitVec.toNat, fun _ => some [gateKey, thief], fun _ => none, fun k _ _ => k, fun vk _ _ _ => vk⟩
 
 /-- Accepts every leg: in particular the gate's release leg, true of the gate's own account, whatever the transaction. -/
 private def anyLeg : Backend Unit := ⟨fun _ _ => true, fun _ _ => true, fun _ _ => false, fun _ _ _ => true, fun _ _ _ _ _ _ => true, fun _ _ _ => true, fun _ _ _ => false⟩

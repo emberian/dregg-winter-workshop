@@ -86,8 +86,17 @@ together have 60 actions a minute. The faucet pays 50 accounts a day.
 name, and has given up all files and all TCP ports but two when it begins to listen (Landlock; it does not start on a kernel without version 4 of it).
 
 **What a stranger can still spoil.** Many addresses together can use up the day's faucet, and keep L1 busy: a batch takes five seconds to settle there, and two minutes with the program this vault has today (below), so
-settling falls behind by as much. They can use up the committee's keys, of which each batch takes one. `CreateAccount` needs no signature, so
-somebody can make the account at another's address first; the wallet says so and pays nothing in.
+settling falls behind by as much. They can use up the committee's keys, of which each batch takes one, and the
+payer's lamports, which each batch costs. The ledger's tree has 2^32 places and an address is in the one that its first four bytes name. So somebody who sees an address before anything is at it can
+take its place with a deposit of one lamport to an address like it. What is paid to the first address then goes back to its sender, and its owner opens an account under another number. An account that is there,
+or lamports, cannot be moved out of the way.
+
+**Addresses.** An account of a key is at the hash of what it is made of: its key, its first commitment and a number. So nobody has another account at it, and lamports that are paid to it
+before it is made are its own.
+
+**What L1's queue brings.** Anybody can post a message or send an empty address or a token account to the vault. This ledger runs no Solana programs, so a message goes back to its
+sender with its lamports. The proof leaves the claim that it had to, and the node shows L1 that claim beside the proof (`l1_shown.rs`).
+An empty address or a token account comes in, and has no way back while the vault lives, since going back is an instruction of a message. Nobody should send one here.
 
 **What one operator means.** All four keys of the committee are the operator's, so "3 of 4 signed" is one party's word: that a batch's data was published, and
 which batch is next. The operator can leave a payment out, stop, and replace the vault's program. It cannot make a batch settle that breaks the ledger's rules

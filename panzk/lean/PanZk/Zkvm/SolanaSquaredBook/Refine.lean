@@ -24,6 +24,9 @@ structure BookCfg (H : Comp) (Q : Asked) (cfg : Config) : Prop where
   place : ∀ k, cfg.place k = slot k
   handover : ∀ (k vk : Dg) (n : Word), cfg.handoverTx (wide k) n.toNat (wide vk) = wide (chain H (handoverOf k vk n))
   names : ∀ (salt : Dg) (ks : List Dg), ChainIn H Q Dg.zero (salt :: ks) → cfg.names (wide (chain H (salt :: ks))) = some (ks.map wide)
+  /-- An account is made at the address the book makes of it. -/
+  home : ∀ (floored : Bool) (vk fl cm : Dg) (n : Word), (floored = false → fl = Dg.zero) → ChainIn H Q Dg.zero (homeOf floored vk fl cm n) →
+    cfg.home (wide vk) (if floored then some (wide fl) else none) (wide cm) n.toNat = wide (chain H (homeOf floored vk fl cm n))
   salt : ∀ (s pay : Dg) (ks : List Dg), Q s pay → ChainIn H Q Dg.zero (H s pay :: ks) →
     cfg.salt (wide (chain H (H s pay :: ks))) = some (wide s)
 
@@ -401,39 +404,74 @@ theorem register_refines (nb : ¬ Broken H Q) {c : Cx} {s : L2State} (h : Rel H 
   exact ⟨_, rfl, ⟨h.good.ledger, h.good.done, fresh.2.1, h.good.vault, h.good.fees, h.good.inbox, h.good.slot, h.good.bond⟩,
     ⟨h.within.ledger, h.within.done, fresh.2.2.1, h.within.mints.cons _⟩, h.acc, h.done, fresh.2.2.2, h.vault, h.fees, h.inbox, h.slot, h.bond⟩
 
-theorem create_refines [Nonempty P] (nb : ¬ Broken H Q) {c : Cx} {s : L2State} (h : Rel H Q c s) {k vk fl cm acc' r : Dg} {floored : Bool}
+/-- A record of lamports alone is a wallet's. -/
+theorem wallet_of_enc {k : Key} {a : Account} {l : Word} (good : GoodAcc a) (e : enc k a = solRec (nar k) emptyData ⟨1#64, l, 0#64, 0#64⟩) :
+    ∃ m : Nat, a = .svm m none (wide emptyData) ∧ m < lim ∧ w64 m = l := by
+  cases good with
+  | svm m y hm hy =>
+    simp only [enc, solRec, List.cons.injEq, Dg.mk.injEq, and_true, true_and] at e
+    exact ⟨m, by rw [hy, e.1], hm, e.2⟩
+  | token m b x y hm hb hx hy => simp only [enc, solRec, List.cons.injEq, Dg.mk.injEq] at e; exact absurd e.2.2.1.1 (by decide)
+  | mint m b x y hm hb hx hy => simp only [enc, solRec, List.cons.injEq, Dg.mk.injEq] at e; exact absurd e.2.2.1.1 (by decide)
+  | vk v hv =>
+    simp only [enc, solRec, List.cons.injEq, Dg.mk.injEq] at e
+    have := e.2.2.1.1
+    split at this <;> exact absurd this (by decide)
+
+/-- **An account that is made**: the kernel makes it at the same address, with the lamports that were there. -/
+theorem create_refines [Nonempty P] (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {c : Cx} {s : L2State} (h : Rel H Q c s)
+    {k vk fl cm acc' r : Dg} {floored there : Bool} {number l : Word}
     (some_ : vk ≠ Dg.zero) (plain : floored = false → fl = Dg.zero) (known : Put H Q (slotOf vk) vk vk c.reg r)
-    (new : ChainIn H Q Dg.zero [k, vk, ⟨if floored then tagFloor else tagPlain, 0#64, 0#64, 0#64⟩, fl, cm, Dg.zero])
-    (put_ : Put H Q (slotOf k) Dg.zero (chain H [k, vk, ⟨if floored then tagFloor else tagPlain, 0#64, 0#64, 0#64⟩, fl, cm, Dg.zero]) c.acc acc')
+    (home : ChainIn H Q Dg.zero (homeOf floored vk fl cm number)) (at_ : k = chain H (homeOf floored vk fl cm number))
+    (old : ChainIn H Q Dg.zero (solRec k emptyData ⟨1#64, l, 0#64, 0#64⟩))
+    (new : ChainIn H Q Dg.zero [k, vk, ⟨if floored then tagFloor else tagPlain, 0#64, 0#64, 0#64⟩, fl, cm, if there then ⟨1#64, l, 0#64, 0#64⟩ else Dg.zero])
+    (put_ : Put H Q (slotOf k) (if there then chain H (solRec k emptyData ⟨1#64, l, 0#64, 0#64⟩) else Dg.zero)
+      (chain H [k, vk, ⟨if floored then tagFloor else tagPlain, 0#64, 0#64, 0#64⟩, fl, cm, if there then ⟨1#64, l, 0#64, 0#64⟩ else Dg.zero]) c.acc acc')
     (hf : ChainIn H Q Dg.zero (floorOf fl vk)) (held : ∀ x ∈ (if floored then [chain H (floorOf fl vk)] else []), Held H Q be c.inst x) :
     ∃ a t, exitsOf a = [] ∧ apply cfg be s a = some t ∧ Rel H Q { c with acc := acc' } t := by
-  let v : VkAccount := ⟨wide vk, if floored then some (wide fl) else none, wide cm, [], 0⟩
-  have fv : ∀ f, v.floor = some f → Narrow f := by
-    intro f e
-    cases floored with
-    | true => rw [← Option.some.inj e]; exact narrow_wide _
-    | false => cases e
-  have gv : GoodVk v := ⟨narrow_wide _, fv, narrow_wide _, Nat.two_pow_pos 64, .none⟩
-  have eq : enc (wide k) (.vk v) = [k, vk, ⟨if floored then tagFloor else tagPlain, 0#64, 0#64, 0#64⟩, fl, cm, Dg.zero] := by
-    cases floored with
-    | true => simp [enc, v, nar_wide, portW, w64]
-    | false => rw [plain rfl]; simp [enc, v, nar_wide, portW, w64]
-  rw [← eq] at new put_
   obtain ⟨sibs, hl, p, p'⟩ := id put_
   have ht := h.within.ledger.tree
   have hr := h.acc
   rw [← hl] at ht hr
   obtain ⟨_, ev, _, _⟩ := path_opens nb ht p p' hr
-  have away := absent_of_leaf nb h.within.ledger.records ev.symm
-  obtain ⟨_, _, gl, li, ha⟩ := ledger_put nb h.good.ledger h.within.ledger h.acc (.vk _ gv) new (.inl rfl) put_
+  -- What was there, and what the account has of it.
+  obtain ⟨port, wait, gp, ep, was⟩ : ∃ port : Balances, waiting cfg (get (wide k) s.accounts) = some port ∧ GoodPort port ∧
+      portW port = (if there then ⟨1#64, l, 0#64, 0#64⟩ else Dg.zero) ∧
+      ((if there then chain H (solRec k emptyData ⟨1#64, l, 0#64, 0#64⟩) else Dg.zero) = Dg.zero ∨
+        ∃ R, R.head? = some k ∧ ChainIn H Q Dg.zero R ∧ (if there then chain H (solRec k emptyData ⟨1#64, l, 0#64, 0#64⟩) else Dg.zero) = chain H R) := by
+    cases there with
+    | true =>
+      simp only [ite_true] at ev ⊢
+      obtain ⟨a, ga, ea⟩ := get_of_leaf nb old rfl h.good.ledger.keys h.within.ledger.records ev.symm
+      obtain ⟨m, rfl, hm, em⟩ := wallet_of_enc (good_get h.good.ledger ga) (by rw [nar_wide]; exact ea)
+      exact ⟨[(native, (m : Int))], by rw [ga]; simp [waiting, bc.empty], .one m hm, by simp only [portW, ofInt_nat, em], .inr ⟨_, rfl, old, rfl⟩⟩
+    | false =>
+      simp only [Bool.false_eq_true, ite_false] at ev ⊢
+      exact ⟨[], by rw [get_none (absent_of_leaf nb h.within.ledger.records ev.symm)]; rfl, .none, rfl, .inl trivial⟩
+  let v : VkAccount := ⟨wide vk, if floored then some (wide fl) else none, wide cm, port, 0⟩
+  have fv : ∀ f, v.floor = some f → Narrow f := by
+    intro f e
+    cases floored with
+    | true => rw [← Option.some.inj e]; exact narrow_wide _
+    | false => cases e
+  have gv : GoodVk v := ⟨narrow_wide _, fv, narrow_wide _, Nat.two_pow_pos 64, gp⟩
+  have eq : enc (wide k) (.vk v) = [k, vk, ⟨if floored then tagFloor else tagPlain, 0#64, 0#64, 0#64⟩, fl, cm,
+      if there then ⟨1#64, l, 0#64, 0#64⟩ else Dg.zero] := by
+    rw [← ep]
+    cases floored with
+    | true => simp [enc, v, nar_wide, w64]
+    | false => rw [plain rfl]; simp [enc, v, nar_wide, w64]
+  rw [← eq] at new put_
+  obtain ⟨_, _, gl, li, ha⟩ := ledger_put nb h.good.ledger h.within.ledger h.acc (.vk _ gv) new was put_
   have mem := set_mem nb (fun y m => (h.good.registry.all y m).1) h.within.registry h.reg some_ known
   have adm : ∃ q, admits be v.floor (wide vk) q = true := by
     cases floored with
     | true => exact floor_held (held_list nb hf (held _ (by simp)))
     | false => exact ⟨Classical.choice ‹_›, rfl⟩
   obtain ⟨q, hq⟩ := adm
-  refine ⟨.create (wide k) (wide vk) v.floor (wide cm) q, { s with accounts := put (wide k) (.vk v) s.accounts }, rfl, ?_, ?_⟩
-  · simp only [apply, get_none away, Option.isNone_none, List.contains_iff_mem.2 mem, hq, Bool.and_self, ite_true]; rfl
+  have eh : cfg.home (wide vk) v.floor (wide cm) number.toNat = wide k := by rw [at_]; exact bc.home floored vk fl cm number plain home
+  refine ⟨.create (wide vk) v.floor (wide cm) number.toNat q, { s with accounts := put (wide k) (.vk v) s.accounts }, rfl, ?_, ?_⟩
+  · simp only [apply, eh, wait, List.contains_iff_mem.2 mem, hq, Bool.and_self, ite_true]; rfl
   · exact ⟨⟨gl, h.good.done, h.good.registry, h.good.vault, h.good.fees, h.good.inbox, h.good.slot, h.good.bond⟩,
       ⟨li, h.within.done, h.within.registry, h.within.mints.put fun _ _ _ _ e => by cases e⟩, ha, h.done, h.reg, h.vault, h.fees, h.inbox,
       h.slot, h.bond⟩

@@ -152,6 +152,8 @@ choice! {
         SignerKey { me: Option<Hex<32>> },
         /// What the wallet's account is under in a ledger whose proof checks the signatures: the root of its one-time keys.
         OneTimeKey,
+        /// The address of the account that the wallet makes under `key`, one of the two above.
+        AccountAt { key: Hex<32> },
         /// The account that the seed of a payment link opens.
         Link { seed: Hex<32> },
         /// What an anchor says, for the user to compare.
@@ -209,6 +211,7 @@ pub fn call(request: &[u8], blob: &[u8]) -> Result<Value, String> {
         Call::Home { pins, lamports, nonce, me } => out(node::home(&pins, &asker(me)?, lamports, nonce)?),
         Call::SignerKey { me } => out(Hex(intent::KeyDesc::Signer { key: Hex(asker(me)?) }.digest())),
         Call::OneTimeKey => with_keys(|k| out(Hex(update::key(k.one_time())))),
+        Call::AccountAt { key } => out(Hex(engine::step::account_at(&engine::step::short(&key.0)))),
         Call::Link { seed } => out(update::link(&seed.0)),
         Call::Recovery(r) => out(r.check()?),
         Call::Address { nonce } => with_keys(|k| out(k.notes().address(nonce.0))),

@@ -41,6 +41,7 @@ use solana_transaction::versioned::VersionedTransaction;
 
 use crate::book::Entry;
 use crate::config::{L1ExecutionKind, NetworkManifest, load_solana_keypair};
+use crate::l1_shown::{self, Shown};
 
 /// Live L1 vault state & clock observed from Solana RPC or `LiteSVM`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -302,6 +303,8 @@ pub enum L1Action {
         proof_words: Vec<u64>,
         deposits: Vec<Crossing>,
         exits: Vec<Crossing>,
+        /// What shows L1 the claims it leaves (`CLAIMS_*`).
+        shown: Option<Shown>,
     },
     /// Settle a batch by a last proof that says its proof's runs accept ([`last_proof`], and what it does not say).
     #[cfg(feature = "last-proof")]
@@ -856,12 +859,12 @@ impl<R: L1Rpc> VaultClient<R> {
         self.stake_behind(amount, vrf, &self.operator()?.pubkey().to_bytes())
     }
 
-    /// Give lamports to whoever is at `to`: `here` for the account of the ledger at that address, and `above` to the address itself. The transaction's signature.
-    pub fn give(&self, to: &Address, here: u64, above: u64) -> Result<String, Unlanded> {
+    /// Give lamports to somebody: `here` for their account of the ledger at `account`, and `above` to their address `to`. The transaction's signature.
+    pub fn give(&self, account: &Address, to: &Address, here: u64, above: u64) -> Result<String, Unlanded> {
         let payer = self.payer().map_err(Unlanded::Refused)?;
         let who = Pubkey::new_from_array(*to);
         // It comes back to that address, and not to the payer, if no batch can take it in.
-        let data = [&[vault::DEPOSIT][..], &here.to_le_bytes(), &panzk_zkvm::solana_squared::solana_key(to), to].concat();
+        let data = [&[vault::DEPOSIT][..], &here.to_le_bytes(), &panzk_zkvm::solana_squared::solana_key(account), to].concat();
         let next = || -> Result<u64, Unlanded> { self.vault_data().and_then(|v| u64_at(&v, vault::V_DEPOSITS)).map_err(Unlanded::Refused) };
         let mut index = next()?;
         loop {
@@ -1388,8 +1391,8 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
             }
             L1Action::Remeasure => self.send(&[self.ix(vec![rw(self.vault())], vec![vault::CERTIFY])], &[self.payer()?], CALL_UNITS),
             L1Action::SettleBatch { header, cert } => self.settle(header, cert, Work::Vouched),
-            L1Action::SettleTrustlessProof { header, cert, vk_words, book_words, proof_words, deposits, exits } => {
-                self.settle(header, cert, Work::Check(Check { vk_words, book_words, proof_words, flows: [deposits, exits] }))
+            L1Action::SettleTrustlessProof { header, cert, vk_words, book_words, proof_words, deposits, exits, shown } => {
+                self.settle(header, cert, Work::Check(Check { vk_words, book_words, proof_words, flows: [deposits, exits], shown: shown.as_ref() }))
             }
             #[cfg(feature = "last-proof")]
             L1Action::SettleLastProof { header, cert, proof, deposits, exits } => {

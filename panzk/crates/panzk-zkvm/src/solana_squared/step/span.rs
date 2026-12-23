@@ -129,7 +129,7 @@ mod tests {
         b.tick();
         b.deposit(A, 1_000 + n).unwrap();
         b.register([50 + n, 1, 0, 0]).unwrap();
-        b.create([60 + n, 0, 0, 0], [50 + n, 1, 0, 0], Some([9; 4]), ZERO).unwrap();
+        b.create([50 + n, 1, 0, 0], Some([9; 4]), ZERO, 0).unwrap();
         for (salt, legs, exits, fee) in [(70, &[(0, -(n as i64) - 5), (1, n as i64)][..], vec![], 5), (71, &[(1, -(n as i64))][..], vec![Crossing::value(L1, n)], 0)] {
             let salt = [salt, n, 0, 0];
             let of = |i: usize| [A, B][i];

@@ -15,7 +15,7 @@ use panzk_zkvm::solana_squared::guarded_wallet::{Devices, Formula, Move, Policy,
 use panzk_zkvm::solana_squared::operator::signed_by;
 use panzk_zkvm::solana_squared::pq_wallet::{DeviceKeys, Keyset, check_signed};
 use panzk_zkvm::solana_squared::step::claims::{Claim, consent_digest};
-use panzk_zkvm::solana_squared::step::{Keys, Moves, Root, short, sig_ok, tx_of, wide};
+use panzk_zkvm::solana_squared::step::{Keys, Moves, Root, home_of, short, sig_ok, tx_of, wide};
 use panzk_zkvm::solana_squared::{Delta, Digest, LegStatement, solana_key};
 use pqtr_sched::Commitment;
 
@@ -82,15 +82,16 @@ fn the_browser_wallets_signatures_are_the_receivers() {
     of_ed25519("order", &order.signed_digest(&inst, &root(2), 3));
 }
 
-/// An account of one-time keys pays out to L1, into a link, and is paid out of one. The wallet's account is at `ed25519`, and the link's seed is `[6; 32]`.
+/// An account of one-time keys pays out to L1, into a link, and is paid out of one. The link's seed is `[6; 32]`.
 #[test]
 fn the_browser_wallets_one_time_keys_sign_the_legs_of_the_step_ledger() {
     let v = vectors();
     let root = |b: &[u8]| short(&solana_key(&b.try_into().unwrap()));
-    let (inst, me) = (root(&[10; 32]), root(&v["ed25519"][0]));
+    let inst = root(&[10; 32]);
     let keys = Keys::new([6; 32]);
-    let link = root(ed25519_dalek::SigningKey::from_bytes(&[6; 32]).verifying_key().as_bytes());
     let state: Root = [1, 0, 0, 0];
+    // Each account is at the address of its key; the first that signed is the wallet's own.
+    let [me, link] = [root(&v["update_leave"][1]), keys.vk()].map(|vk| home_of(&vk, None, &state, 0));
     for (name, exits, legs) in [
         ("update_leave", vec![Crossing::value(root(&[5; 32]), 5000)], vec![(me, -5007, 3)]),
         ("update_give", vec![], vec![(me, -5007, 3), (link, 5000, 0)]),

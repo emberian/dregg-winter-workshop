@@ -44,11 +44,12 @@ fn a_books_account_leaves_a_frozen_vault_by_its_proofs() {
     let genesis = chain.ledger.clone();
     let name: Vec<u8> = chain.chain.instance().iter().flat_map(|w| w.to_le_bytes()).collect();
     let mut l = L1::open_with(&genesis.commitment(), name.try_into().unwrap());
-    let (key, vk) = (root_of(&HOLDER), book_vk(&BOOK));
-    l.deposit(HELD, HOLDER);
+    let vk = book_vk(&BOOK);
+    let key = step::home_of(&vk, None, &[1; 4], 0);
+    l.deposit(HELD, at(&key));
     let mut b = chain.batch();
     b.register(vk).unwrap();
-    b.create(key, vk, None, [1; 4]).unwrap();
+    b.create(vk, None, [1; 4], 0).unwrap();
     b.deposit(key, HELD).unwrap();
     let r = l.open_run(1, &genesis).unwrap();
     l.run_batch(r, &b.l1_items(SHOWN).unwrap()).unwrap();

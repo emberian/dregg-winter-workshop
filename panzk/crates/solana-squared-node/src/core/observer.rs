@@ -146,6 +146,7 @@ impl Worker {
                 proof_words: proof_words.clone(),
                 deposits: deposits.clone(),
                 exits: exits.clone(),
+                shown: s.shown.clone(),
             };
             self.proved = Some((*first_seq, action.clone()));
             return Ok(vec![NodeEffect::SubmitL1(action)]);
