@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import Dreggference.MerkleOpening
 import Dreggference.Tactics
 import Dsig.Prelude.CollisionIn
 import Dsig.Tactics.StdAxioms
@@ -36,7 +37,7 @@ The bond's lock and withdrawal rules are in `VaultInvariants`.
 
 namespace Dreggference.ColDispute
 
-open Dreggference.Tactics
+open Dreggference.Tactics Dreggference.MerkleOpening
 
 set_option autoImplicit false
 
@@ -409,14 +410,6 @@ structure TileTreeHasher where
   leafHash : Nat → Nat → List UInt8 → Digest32
   nodeHash : Digest32 → Digest32 → Digest32
 
-/-- The `(left, right)` digest pairs `merkleFold nodeHash leaf idx path` passes to `nodeHash`. -/
-def merkleFoldNodeInputs (nodeHash : Digest32 → Digest32 → Digest32) :
-    Digest32 → Nat → List Digest32 → List (Digest32 × Digest32)
-  | _, _, [] => []
-  | leaf, idx, s :: r =>
-    let pair := if idx % 2 = 0 then (leaf, s) else (s, leaf)
-    pair :: merkleFoldNodeInputs nodeHash (nodeHash pair.1 pair.2) (idx / 2) r
-
 /-- The tile leaf preimages hashed by `importGroupSeq` starting at stored length `k`. -/
 def importGroupSeqLeafInputs (j : Nat) :
     Nat → List (List UInt8 × List Digest32) → List (Nat × Nat × List UInt8)
@@ -441,53 +434,6 @@ structure ShaMatrixHasher where
   rowLeaf : Nat → Vector (Vector (Vector UInt8 5) 128) 40 → Digest32
   outputLeaf : Nat → Nat → UInt64 → Digest32
   nodeHash : Digest32 → Digest32 → Digest32
-
-/-- Two paths of equal length at one index with the same root start from the same leaf digest, or
-two of the digest pairs hashed along those paths collide under `nodeHash`. -/
-theorem merkleFold_same_index_eq_or_collision (nodeHash : Digest32 → Digest32 → Digest32) :
-    ∀ (p₁ p₂ : List Digest32) (leaf₁ leaf₂ : Digest32) (idx : Nat),
-      p₁.length = p₂.length →
-      merkleFold nodeHash leaf₁ idx p₁ = merkleFold nodeHash leaf₂ idx p₂ →
-      leaf₁ = leaf₂ ∨
-        Dsig.CollisionIn (fun p => nodeHash p.1 p.2)
-          (merkleFoldNodeInputs nodeHash leaf₁ idx p₁ ++
-            merkleFoldNodeInputs nodeHash leaf₂ idx p₂)
-  | [], [], leaf₁, leaf₂, _, _, hEq => Or.inl hEq
-  | _ :: _, [], _, _, _, hLen, _ => absurd hLen (by simp)
-  | [], _ :: _, _, _, _, hLen, _ => absurd hLen (by simp)
-  | s₁ :: r₁, s₂ :: r₂, leaf₁, leaf₂, idx, hLen, hEq => by
-    simp only [List.length_cons, Nat.add_right_cancel_iff] at hLen
-    dsimp only [merkleFold] at hEq
-    rcases merkleFold_same_index_eq_or_collision nodeHash r₁ r₂ _ _ (idx / 2) hLen hEq with hPar | hColl
-    · by_cases hEven : idx % 2 = 0
-      · rw [ite_eq_left hEven, ite_eq_left hEven] at hPar
-        by_cases hl : leaf₁ = leaf₂
-        · exact Or.inl hl
-        · exact Or.inr ⟨(leaf₁, s₁),
-            List.mem_append_left _ (by simp [merkleFoldNodeInputs, hEven]),
-            (leaf₂, s₂),
-            List.mem_append_right _ (by simp [merkleFoldNodeInputs, hEven]),
-            fun e => hl (Prod.mk.inj e).1, hPar⟩
-      · rw [ite_eq_right hEven, ite_eq_right hEven] at hPar
-        by_cases hl : leaf₁ = leaf₂
-        · exact Or.inl hl
-        · exact Or.inr ⟨(s₁, leaf₁),
-            List.mem_append_left _ (by simp [merkleFoldNodeInputs, hEven]),
-            (s₂, leaf₂),
-            List.mem_append_right _ (by simp [merkleFoldNodeInputs, hEven]),
-            fun e => hl (Prod.mk.inj e).2, hPar⟩
-    · refine Or.inr (hColl.mono fun p hp => ?_)
-      by_cases hEven : idx % 2 = 0
-      · rw [ite_eq_left hEven, ite_eq_left hEven] at hp
-        simp only [merkleFoldNodeInputs, hEven, ↓reduceIte, List.mem_append, List.mem_cons] at hp ⊢
-        rcases hp with hp | hp
-        · exact .inl (.inr hp)
-        · exact .inr (.inr hp)
-      · rw [ite_eq_right hEven, ite_eq_right hEven] at hp
-        simp only [merkleFoldNodeInputs, hEven, ↓reduceIte, List.mem_append, List.mem_cons] at hp ⊢
-        rcases hp with hp | hp
-        · exact .inl (.inr hp)
-        · exact .inr (.inr hp)
 
 def extractColumnGroup (tile : List UInt8) (hSize : tile.length = tileBytes)
     (col : Fin 128) : Vector UInt8 29 :=
