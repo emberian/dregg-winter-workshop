@@ -12,6 +12,7 @@
 //! where a round reads it ([`packed`]), and becomes a table of elements after the first few rounds.
 
 mod packed;
+mod second;
 
 use crate::circuit::ROW;
 use crate::field::{E, P, wide};
@@ -843,45 +844,52 @@ impl Near {
     }
 }
 
-/// `eq` of the words and the places, a coordinate of an element at a time; and for sums that have grown, as elements.
+/// `eq` of the words and the places of the 26 words that have equations, a coordinate of an element at a time.
 struct ByCell {
     limbs: Vec<[[i64; 64]; 6]>,
-    whole: Vec<[E; 64]>,
 }
 
-/// The sums of a pair's cells at a point, each times its weight: the coordinates unreduced, and what was too large for that.
+impl ByCell {
+    fn new(r: &Round) -> ByCell {
+        ByCell { limbs: (0..26).map(|b| std::array::from_fn(|c| std::array::from_fn(|u| (r.eqw[b] * r.eqp[u]).0[c] as i64))).collect() }
+    }
+}
+
+/// The sum of cells' whole numbers, each times its weight: the coordinates unreduced.
 #[derive(Clone, Copy)]
 struct Summed {
     limbs: [i64; 6],
-    rest: E,
 }
 
 impl Summed {
-    const NONE: Summed = Summed { limbs: [0; 6], rest: E::ZERO };
-    /// A word's 64 values. Below `2^17` in size, 32 words of them stay within 63 bits.
+    const NONE: Summed = Summed { limbs: [0; 6] };
+    /// A word's 64 values. Below `2^17` in size, 32 words of them stay within 63 bits; larger ones go in two halves of 16 bits. A sum takes
+    /// a few hundred words.
     #[inline(always)]
     fn add(&mut self, f: &Ints, by: &ByCell, b: usize) {
         let most = f.iter().fold(0, |m, x| m | x.unsigned_abs());
         if most == 0 {
             return;
         }
-        if most < 1 << 17 {
-            for (s, w) in self.limbs.iter_mut().zip(&by.limbs[b]) {
+        for (s, w) in self.limbs.iter_mut().zip(&by.limbs[b]) {
+            if most < 1 << 17 {
                 let mut sum = 0i64;
                 for u in 0..64 {
                     sum += f[u] as i64 * w[u];
                 }
                 *s += sum;
-            }
-        } else {
-            for (x, w) in f.iter().zip(&by.whole[b]) {
-                let scaled = w.scale(x.unsigned_abs() % P);
-                self.rest = if *x < 0 { self.rest - scaled } else { self.rest + scaled };
+            } else {
+                let (mut low, mut high) = (0i64, 0i64);
+                for u in 0..64 {
+                    low += (f[u] & 0xffff) as i64 * w[u];
+                    high += (f[u] >> 16) as i64 * w[u];
+                }
+                *s += low % P as i64 + ((high % P as i64) << 16);
             }
         }
     }
     fn value(&self) -> E {
-        E(self.limbs.map(|x| x.rem_euclid(P as i64) as u32)) + self.rest
+        E(self.limbs.map(|x| x.rem_euclid(P as i64) as u32))
     }
 }
 
@@ -1061,10 +1069,7 @@ fn first_pairs(table: &[u8], r: &Round, by: &ByCell, from: usize, to: usize, w: 
 /// The first round, on a table of digits.
 fn first_round(table: &[u8], r: &Round) -> [E; 6] {
     const SOME: usize = 1 << 6;
-    let by = ByCell {
-        limbs: (0..26).map(|b| std::array::from_fn(|c| std::array::from_fn(|u| (r.eqw[b] * r.eqp[u]).0[c] as i64))).collect(),
-        whole: (0..26).map(|b| std::array::from_fn(|u| r.eqw[b] * r.eqp[u])).collect(),
-    };
+    let by = ByCell::new(r);
     let whole = || {
         let (rows, lanes) = ([[0; 64]; 32], [[0; 64]; 25]);
         Box::new(Whole { near: Near::new(), own: rows, up1: rows, up2: rows, state: lanes, chi1: lanes, chi2: lanes, first: [[0; 64]; 26], second: lanes })
@@ -1110,6 +1115,8 @@ pub(crate) fn check(table: &[u8], k: usize, digits: bool, wire: &mut Wire, told:
         let rest: Vec<E> = tau[m + 1..k].iter().rev().copied().collect();
         let r = Round { half, eqr: &eq_table(&rest), eqw: &eqw, eqp: &eqp, lam };
         let values = match &bound {
+            // The second round on the digits themselves, whatever the table is by then.
+            _ if m == 1 && digits && half >= 2 => second::round(table, &r, rounds.at[0]),
             None if m > 0 => Packed::new(table, k, &rounds.at).round(&r),
             None if digits => first_round(table, &r),
             None => round(&Bytes { table, factors: std::array::from_fn(|d| factor(E::base(d as u32)).0[0]) }, &r),
