@@ -204,7 +204,7 @@ try {
   assert.match((await ask(page, "transaction", { wire: t.wire, chain: "solana:mainnet" })).error, /test networks only/);
   const refused = async (run, why) => {
     const r = await answering(run, async w => {
-      assert.match(await w.locator("h1").textContent(), /BLIND SIGNING REFUSED/);
+      assert.match(await w.locator("h1").textContent(), /This request cannot be signed/);
       assert.deepEqual(await w.getByRole("button").allTextContents(), ["Close"], "there is nothing to approve");
       await press("Close")(w);
     });

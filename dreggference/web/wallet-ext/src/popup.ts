@@ -54,7 +54,7 @@ function act(title: string, fields: [HTMLElement, HTMLInputElement][], label: st
   out.setAttribute("role", "status");
   const b = button(label, "", async () => {
     b.disabled = true; out.textContent = "Working. The wallet asks you in a window of its own.";
-    try { out.textContent = (await send(await ask()) as Entry).detail; await after(); } catch (e) { out.textContent = said(e); await after().catch(() => {}); }
+    try { out.textContent = (await send(await ask()) as Entry).detail.replace(/(\d+) lamports/g, (_, n: string) => sol(n)) || "Done."; await after(); } catch (e) { out.textContent = said(e); await after().catch(() => {}); }
     finally { b.disabled = false; }
   });
   return el("section", "act", el("h3", "", title), ...fields.map(f => f[0]), el("div", "row", b), out);
@@ -68,7 +68,15 @@ function side(name: string): [HTMLElement, () => boolean] {
   return [el("label", "field", "Give", s), () => s.value === "sell"];
 }
 
-function ledger(account: Account, solanaToo: boolean): { panel: HTMLElement; refresh: () => Promise<void> } {
+/** Where the app of the network is, if it is on the node's own server as our front serves it: then a link can be opened there. */
+const site = (n: Network) => n.sequencer.endsWith("/node") ? n.sequencer.slice(0, -"/node".length) + "/#/take/" : "";
+function copies(text: string): HTMLButtonElement {
+  const b = button("Copy the link", "", async () => { try { await navigator.clipboard.writeText(text); b.textContent = "Copied"; } catch { b.textContent = "Not copied"; } setTimeout(() => { b.textContent = "Copy the link"; }, 1500); });
+  return b;
+}
+
+function ledger(account: Account, n: Network): { panel: HTMLElement; refresh: () => Promise<void> } {
+  const solanaToo = n.solana !== null, links = el("div", "exits");
   const facts = el("dl", "facts"), notes = el("ul", "notes"), exits = el("div", "exits"), list = el("ul", "activity"), problem = el("p", "danger");
   let last: Overview | undefined;
   const refresh = async () => {
@@ -92,27 +100,35 @@ function ledger(account: Account, solanaToo: boolean): { panel: HTMLElement; ref
       ...pool ? row("Pool", sol(pool.lamports) + " and " + of(o.asset ?? "?", pool.tokens)) : []);
     const live = o.notes.filter(n => !n.spent);
     notes.replaceChildren(...live.length ? live.map(n => el("li", "", el("strong", "", of(n.asset, n.amount)), el("code", "", " note " + n.leafIndex))) : [el("li", "quiet", "No shielded notes of yours.")]);
-    exits.replaceChildren(...o.exits.map(x => el("div", "exit", el("span", "", `${sol(x.lamports)}, batch ${x.seq}: ` + (x.claimed ? "claimed on Solana" : x.settled ? "settled on Solana" : "certified, not settled yet")),
+    exits.replaceChildren(...o.exits.map(x => el("div", "exit", el("span", "", `${sol(x.lamports)}, batch ${x.seq}: ` + (x.claimed ? "claimed on Solana" : x.settled ? "settled on Solana" : "not settled yet")),
       ...x.settled && !x.claimed ? [button("Claim", "", async () => { try { await send({ do: "claim", id: x.id }); } catch (e) { problem.textContent = said(e); } await refresh(); })] : [])));
+    links.replaceChildren(...o.links.filter(l => !l.taken).map(l => el("div", "exit", el("span", "", `${sol(l.lamports)} in a link that nobody has opened`), copies(site(n) + l.seed),
+      button("Take it back", "", async () => { try { await send({ do: "take", seed: l.seed }); } catch (e) { problem.textContent = said(e); } await refresh(); }))));
     list.replaceChildren(...o.activity.slice(0, 8).map(e => el("li", e.status, el("strong", "", e.title), el("span", "quiet", (e.status === "working" ? " under way" : e.status === "failed" ? " not done" : " done") + (e.seq === undefined ? "" : ", batch " + e.seq)), el("p", "", e.detail))));
     const none = a === null, plain = !!a && "held" in a && (a.plain || a.held !== null);
-    for (const [e, on] of [[opening, none], [deposit, !none || solanaToo], [order, !none && !plain], [withdraw, !none]] as const) e.hidden = !on;
+    for (const [e, on] of [[opening, none], [deposit, !none || solanaToo], [order, !none && !plain], [withdraw, !none], [give, !none && n.oneTime], [grab, n.oneTime]] as const) e.hidden = !on;
     for (const e of [faucet, swap, order]) if (!pool) e.hidden = true;
+    if (n.oneTime) faucet.hidden = none;
   };
   /** The least that is taken: 1 % under what the pool pays now. */
   const least = async (sell: boolean, amount: string) => String(BigInt(await send({ do: "quote", sell, amount }) as string) * 99n / 100n);
   const [way, sells] = side("way"), [way2, sells2] = side("orderWay");
-  const give = text("Amount: SOL, or units of the asset", "amount"), giveOpen = text("Amount: SOL, or units of the asset", "orderAmount"), out = text("SOL", "exitAmount"), to = text("To the Solana address", "exitTo", account.address);
+  const gives = text("Amount: SOL, or units of the asset", "amount"), giveOpen = text("Amount: SOL, or units of the asset", "orderAmount"), out = text("SOL", "exitAmount"), to = text("To the Solana address", "exitTo", account.address);
   const put = text("SOL", "depositAmount"), take = text("SOL", "withdrawAmount");
   const amount = (i: HTMLInputElement, sell: boolean) => units(i.value, sell ? 0 : 9);
   const trade = (what: "swap" | "order", i: HTMLInputElement, sell: () => boolean) => async () => { const n = amount(i, sell()); return { do: what, sell: sell(), amount: n, least: await least(sell(), n) }; };
-  const faucet = act("Test notes", [], "Get test notes", async () => ({ do: "faucet" }), refresh);
-  const swap = act("Swap a shielded note", [[way, give[1]], give], "Swap", trade("swap", give[1], sells), refresh);
+  const faucet = act(n.oneTime ? "Test SOL, once for each account" : "Test notes", [], n.oneTime ? "Get test SOL" : "Get test notes", async () => ({ do: "faucet" }), refresh);
+  const swap = act("Swap a shielded note", [[way, gives[1]], gives], "Swap", trade("swap", gives[1], sells), refresh);
   const exit = act("Take a shielded note out", [out, to], "Exit to Solana", async () => ({ do: "exit", address: to[1].value, amount: units(out[1].value, 9) }), refresh);
   const opening = act("Open a public account", [], "Open the account", async () => ({ do: "open" }), refresh);
   const deposit = act("Bring SOL from Solana", [put, ...solanaToo ? [[el("p", "quiet", "With no public account open, this makes a Solana account at your address there, for messages to the network's programs. The address has room for one of the two."), put[1]] as [HTMLElement, HTMLInputElement]] : []], "Deposit", async () => ({ do: "deposit", amount: units(put[1].value, 9) }), refresh);
   const order = act("Order in the open", [[way2, giveOpen[1]], giveOpen], "Order", trade("order", giveOpen[1], sells2), refresh);
-  const withdraw = act("Take SOL back to Solana", [take], "Withdraw", async () => ({ do: "withdraw", amount: units(take[1].value, 9) }), refresh);
+  const home = text("To the Solana address", "withdrawTo", account.address);
+  // Where accounts are under other keys than one-time ones, one that is a Solana account goes home to its own address.
+  const withdraw = act("Take SOL back to Solana", n.oneTime ? [take, home] : [take], "Withdraw", async () => ({ do: "withdraw", amount: units(take[1].value, 9), ...n.oneTime ? { address: home[1].value } : {} }), refresh);
+  const sum = text("SOL", "giveAmount"), found_ = text("The link, or the code at its end", "link");
+  const give = act("Send by link", [sum], "Make the link", async () => ({ do: "give", amount: units(sum[1].value, 9) }), refresh);
+  const grab = act("Take a payment", [found_], "Take it", async () => { const seed = found_[1].value.trim().match(/[0-9a-f]{64}$/)?.[0]; if (!seed) throw new Error("That is no payment link."); return { do: "take", seed }; }, refresh);
 
   const where = text("Address of an account", "crossing"), found = el("dl", "crossing");
   const crossing = el("section", "act", el("h3", "", "Where is an account?"), el("p", "quiet", "A Solana account can live on Solana or on the ledger, on one at a time."), where[0], el("div", "row", button("Look", "", async () => {
@@ -125,8 +141,8 @@ function ledger(account: Account, solanaToo: boolean): { panel: HTMLElement; ref
     } catch (e) { found.replaceChildren(...row("Not found out", said(e), "danger")); }
   })), found);
   const timer = setInterval(() => { if (!root.contains(facts)) clearInterval(timer); else if (last && document.visibilityState === "visible") void refresh(); }, 4000);
-  return { refresh, panel: el("div", "ledger", facts, problem, el("h2", "", "Shielded notes"), notes, exits, el("details", "", el("summary", "", "Shielded: receive, swap, exit"), faucet, swap, exit),
-    el("details", "", el("summary", "", "In the open: deposit, order, withdraw"), opening, deposit, order, withdraw), el("details", "", el("summary", "", "Accounts that cross"), crossing), el("h2", "", "What was done"), list) };
+  return { refresh, panel: el("div", "ledger", facts, problem, ...n.oneTime ? [faucet, give, grab, links, exits] : [el("h2", "", "Shielded notes"), notes, exits, el("details", "", el("summary", "", "Shielded: receive, swap, exit"), faucet, swap, exit)],
+    el("details", "", el("summary", "", n.oneTime ? "Open an account, add SOL, withdraw" : "In the open: deposit, order, withdraw"), opening, deposit, order, withdraw), el("details", "", el("summary", "", "Accounts that cross"), crossing), el("h2", "", "Activity"), list) };
 }
 
 function connect(network: Network | null, done: () => Promise<void>): HTMLElement {
@@ -141,7 +157,7 @@ async function overview(): Promise<void> {
   const s = await send({ do: "state" }) as State;
   if (!s.exists) return setup(root, async v => { await send({ do: "create", ...v }); await overview(); });
   if (!s.account) return draw(root, "unlock", { passkey: s.passkey }, { attempt: x => send({ do: "unlock", ...x as object }), decide: async a => { if (a) await overview(); else window.close(); } });
-  const sites = Object.entries(s.permissions), l = s.network ? ledger(s.account, s.network.solana !== null) : undefined;
+  const sites = Object.entries(s.permissions), l = s.network ? ledger(s.account, s.network) : undefined;
   root.replaceChildren(el("h1", "", "Solana² Cipherclerk"), el("p", "quiet", "Solana Devnet and local networks. The keys leave memory after ten minutes, or when the browser stops the wallet."),
     el("h2", "", s.network ? s.network.name : "No network"), ...l ? [l.panel] : [el("p", "", "Connect to a node of a SolanaSquared network. You are shown what is pinned before it is."), connect(null, overview)],
     el("h2", "", "Solana address"), el("code", "address", s.account.address), el("h2", "", "ML-DSA-65 device"), el("code", "device", s.account.pqDevice),

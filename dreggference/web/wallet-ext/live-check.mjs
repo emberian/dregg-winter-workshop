@@ -213,7 +213,7 @@ try {
   await rpc("requestAirdrop", other, 1_000_000_000);
   await form("Take a shielded note out").locator("input[name=exitAmount]").fill("0.5");
   await form("Take a shielded note out").locator("input[name=exitTo]").fill(other);
-  const [exit] = await act("Take a shielded note out", "Exit to Solana", /It is in a certified batch/, ["Take a shielded note out", "Approve"]);
+  const [exit] = await act("Take a shielded note out", "Exit to Solana", /^Done\.$/, ["Take a shielded note out", "Approve"]);
   assert.match(exit, new RegExp(`Leaves to L1\\s+0\\.5 SOL to ${other}`));
   assert.match(await claim(), new RegExp(`Claim an exit\\s+0\\.5 SOL to ${other}`));
   assert.equal(await balance(other), 1_500_000_000n, "Solana paid the exit");
@@ -221,9 +221,9 @@ try {
   await shot("shielded");
 
   // --- In the open ---
-  await act("Open a public account", "Open the account", /under your Ed25519 key/);
+  await act("Open a public account", "Open the account", /^Done\.$/);
   await form("Bring SOL from Solana").locator("input[name=depositAmount]").fill("2");
-  const [deposit] = await act("Bring SOL from Solana", "Deposit", /and the account has it/, ["Sign a transaction", "Approve"]);
+  const [deposit] = await act("Bring SOL from Solana", "Deposit", /^Done\.$/, ["Sign a transaction", "Approve"]);
   assert.match(deposit, /Deposit into SolanaSquared\s+2 SOL from .* \(you\) through the pinned vault/);
   await until("the deposit", async () => (await fact("Public account")).startsWith("2 SOL"));
   await form("Order in the open").locator("input[name=orderAmount]").fill("0.25");
@@ -231,7 +231,7 @@ try {
   assert.match(order, /Gives\s+0\.25 SOL/);
   await until("the order", async () => /^1\.749995 SOL and [\d,]+ units/.test(await fact("Public account")));
   await form("Take SOL back to Solana").locator("input[name=withdrawAmount]").fill("0.75");
-  const [withdraw] = await act("Take SOL back to Solana", "Withdraw", /It is in a certified batch/, ["Approve an update of an account", "Approve"]);
+  const [withdraw] = await act("Take SOL back to Solana", "Withdraw", /^Done\.$/, ["Approve an update of an account", "Approve"]);
   assert.match(withdraw, /Leaves to L1\s+0\.75 SOL to .* \(you\)/);
   await until("its settlement", () => wallet.getByRole("button", { name: "Claim" }).count());
   const poorer = await balance(address);
@@ -269,7 +269,7 @@ try {
   const second = await user("second"); await crossing(second);
   async function crossing({ context, wallet, opened, window_, code, address, me, fact, act, claim, form, shot }) {
   await form("Bring SOL from Solana").locator("input[name=depositAmount]").fill("0.2");
-  await act("Bring SOL from Solana", "Deposit", /and the account has it/, ["Sign a transaction", "Approve"]);
+  await act("Bring SOL from Solana", "Deposit", /^Done\.$/, ["Sign a transaction", "Approve"]);
   assert.match(await fact("Your account there"), /^0\.2 SOL, as a Solana account/);
   // The counter is made by another app that has the same key, for the wallet signs nothing of a program's own that it cannot read.
   const seed = un(code.replaceAll("-", "").slice(0, 64)), sk = createHash("sha512").update("solana2-wallet/v1/ed25519").update(seed).digest().subarray(0, 32);
@@ -334,7 +334,7 @@ try {
   await where(/On Solana\./);
   step("and came home, signed for by the wallet each time");
   await form("Take SOL back to Solana").locator("input[name=withdrawAmount]").fill("0.15");
-  const [taken_] = await act("Take SOL back to Solana", "Withdraw", /It is in a certified batch/, ["Sign a transaction", "Approve"]);
+  const [taken_] = await act("Take SOL back to Solana", "Withdraw", /^Done\.$/, ["Sign a transaction", "Approve"]);
   assert.match(taken_, /Exit\s+0\.15 SOL from .* \(you\) to the address above .* \(you\)/);
   await until("its settlement", () => wallet.getByRole("button", { name: "Claim" }).count());
   await claim();

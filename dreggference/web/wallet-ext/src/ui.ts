@@ -44,8 +44,8 @@ const MAY: Record<Method, string> = {
 function intent(root: HTMLElement, d: { origin: string; review: Review; network: string | null; proves?: boolean }, line: Line) {
   const { review } = d;
   if (review.refused !== null) {
-    root.replaceChildren(el("h1", "refused", "UNKNOWN PAYLOAD — BLIND SIGNING REFUSED"), site(d.origin),
-      el("p", "danger", "The wallet does not sign what it cannot read: " + review.refused + "."), effects(review),
+    root.replaceChildren(el("h1", "refused", "This request cannot be signed"), site(d.origin),
+      el("p", "danger", "The wallet signs only what it can read, and it cannot read this: " + review.refused + "."), effects(review),
       el("div", "row", button("Close", "primary", () => line.decide(null))));
     return;
   }
