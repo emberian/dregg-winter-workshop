@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dsig.Crypto.Hilbert90TracePackingK192
 import Dsig.Verifier.SealCModel
+import Dsig.Tactics.FieldAlg
 import Dsig.Tactics.StdAxioms
 
 /-!
@@ -27,6 +28,8 @@ whatever `M` is; the trace checks `Tr(U_k) = 0` are on the clear messages `U_k`.
   product and cross term are any functions of `δ` and whose opened values are any function of `δ`
   and `e` (they are sent after `e`): the batch's count for `δ`, and one `e` for each other `δ`.
 * `Trace192.sealed_batch`: over `GF(2^192)` that is `2 (2^192)^M` of `(2^192)^(M+1)` pairs.
+* `sealed_batch_complete`: with every claim of trace zero, the honest run (`honestPre`,
+  `honestOpened`) satisfies those hypotheses and is accepted at every pair of challenges.
 
 The statement is about the product the batch adds. The other products of a run, its bank fold and the
 opening that proves the bank are `SealCModel.check_binds`, `fold_binds` and the opening's theorems;
@@ -202,6 +205,111 @@ theorem sealed_batched_hilbert90_one_product (M : Nat) (Z U t : Nat → F) (r b 
 
 end Tie
 
+/-! ## The honest hiding run -/
+
+section Honest
+
+variable {F : Type} [LawfulField F]
+
+/-- The words of a run with no bank slot before it, no value received and one product. -/
+def honestWords : UInt64 → UInt64 := fun i => if i = 2 then 1 else 0
+
+theorem honestWords_0 : (honestWords 0).toNat = 0 := by decide
+theorem honestWords_1 : (honestWords 1).toNat = 0 := by decide
+theorem honestWords_2 : (honestWords 2).toNat = 1 := by decide
+
+/-- The honest run of the batch's square before the product check's challenge: one product with
+both factors the carried response `A`, the product `A · A` under the pad of slot `0`, and the cross
+term `A · bank 1` under the pad of slot `2`. -/
+def honestPre (A : F) (bank : Nat → F) : SealCModel.Env F where
+  w := honestWords
+  msg := fun tag =>
+    if tag = 0 then [add (mul A A) (bank 0)]
+    else if tag = 1 then [add (mul A (bank 1)) (bank 2)]
+    else []
+  e := zero
+  fac := fun _ _ => A
+  bank := bank
+  q := fun _ => zero
+
+/-- The honest opened value at the challenge `e`: `A e + bank 1`. -/
+def honestOpened (A e : F) (bank : Nat → F) : List F := [add (mul A e) (bank 1)]
+
+variable (h2 : ∀ x : F, add x x = zero)
+include h2
+
+theorem honest_wire (A : F) (bank : Nat → F) : wire (honestPre A bank) 0 = mul A A := by
+  show add (add (mul A A) (bank 0)) (bank 0) = mul A A
+  rw [add_assoc, h2, add_zero]
+
+/-- The compiled product check accepts the honest run at every challenge. -/
+theorem honest_sealOk (A e : F) (bank : Nat → F) :
+    sealOk (runAt (honestPre A bank) e (honestOpened A e bank)) = true := by
+  have hw : SealCModel.WordsOk (runAt (honestPre A bank) e (honestOpened A e bank)) := by
+    show (honestWords 0).toNat + (honestWords 1).toNat + 3 * (honestWords 2).toNat + 2 < 2 ^ 64
+    rw [honestWords_0, honestWords_1, honestWords_2]
+    decide
+  refine (SealCModel.check_ok hw).mpr (fun j hj => ?_)
+  have hj' : j < (honestWords 2).toNat := hj
+  rw [honestWords_2] at hj'
+  have hj0 : j = 0 := by omega
+  subst hj0
+  show SealCModel.opensAt (runAt (honestPre A bank) e (honestOpened A e bank))
+        ((honestWords 0).toNat + (honestWords 1).toNat) 0 = zero ∧
+      SealCModel.tiesAt (runAt (honestPre A bank) e (honestOpened A e bank))
+        ((honestWords 0).toNat + (honestWords 1).toNat) 0 = zero
+  rw [honestWords_0, honestWords_1]
+  constructor
+  · show add (add (mul A e) (bank 1)) (add (mul A e) (bank 1)) = zero
+    exact h2 _
+  · show add (add (mul A (add (mul A e) (bank 1))) (mul (add (add (mul A A) (bank 0)) (bank 0)) e))
+        (add (add (mul A (bank 1)) (bank 2)) (bank 2)) = zero
+    have id : add (add (mul A (add (mul A e) (bank 1)))
+          (mul (add (add (mul A A) (bank 0)) (bank 0)) e))
+        (add (add (mul A (bank 1)) (bank 2)) (bank 2))
+        = add (add (mul (add (bank 0) (bank 0)) e) (add (bank 2) (bank 2)))
+          (add (add (mul (mul A A) e) (mul (mul A A) e))
+            (add (mul A (bank 1)) (mul A (bank 1)))) := by
+      field_alg
+    rw [id]
+    simp only [h2, LawfulCommRing.zero_mul]
+
+end Honest
+
+section HonestBatch
+
+variable {F : Type} [LawfulField F] [DecidableEq F] (K : TraceField F)
+include K
+
+/-- **The honest hiding batch is accepted.** With every claim of trace zero, the prover of Figure 2
+whose response stays carried, with the honest run of its one product, satisfies the hypotheses of
+`sealed_batched_hilbert90_one_product` and is accepted at every pair of challenges. -/
+theorem sealed_batch_complete (M : Nat) (Z t : Nat → F) (r : F) (bank : Nat → F)
+    (hZ : ∀ k, k < M → K.basis.tr (Z k) = false) :
+    (∀ δ : List F, SealCModel.WordsOk (honestPre (add r (wsum δ t M)) bank)) ∧
+      (∀ δ : List F, 0 < ((honestPre (add r (wsum δ t M)) bank).w 2).toNat) ∧
+      (∀ δ : List F, (honestPre (add r (wsum δ t M)) bank).fac 0 0 = add r (wsum δ t M)) ∧
+      (∀ δ : List F, (honestPre (add r (wsum δ t M)) bank).fac 0 1 = add r (wsum δ t M)) ∧
+      ∀ (δ : List F) (e : F),
+        sealedRunAccept K M Z (fun k => add (Z k) (artinSchreier (t k))) t (mul r r)
+          (honestPre (add r (wsum δ t M)) bank) 0 δ e
+          (honestOpened (add r (wsum δ t M)) e bank) = true := by
+  refine ⟨fun δ => ?_, fun δ => ?_, fun _ => rfl, fun _ => rfl, fun δ e => ?_⟩
+  · show (honestWords 0).toNat + (honestWords 1).toNat + 3 * (honestWords 2).toNat + 2 < 2 ^ 64
+    rw [honestWords_0, honestWords_1, honestWords_2]
+    decide
+  · show 0 < (honestWords 2).toNat
+    rw [honestWords_2]
+    decide
+  · obtain ⟨hU, _, h9⟩ := of_decide_eq_true
+      (frigo_shelat_batched_hilbert90_complete K M Z t r δ hZ)
+    unfold sealedRunAccept
+    rw [honest_sealOk (addSelf K), Bool.true_and, honest_wire (addSelf K)]
+    unfold sealedAccept
+    exact decide_eq_true ⟨hU, h9⟩
+
+end HonestBatch
+
 end Seal
 
 namespace Trace192
@@ -234,6 +342,6 @@ theorem sealed_batch (M : Nat) (Z U t : Nat → K192) (r b : K192) (k : Nat) (hk
 end Trace192
 
 #assert_std_axioms Seal.sealed_square_binds Seal.sealed_batched_hilbert90_one_product
-  Trace192.sealed_batch
+  Seal.honest_sealOk Seal.sealed_batch_complete Trace192.sealed_batch
 
 end Dsig.Crypto.Hilbert90TracePacking
