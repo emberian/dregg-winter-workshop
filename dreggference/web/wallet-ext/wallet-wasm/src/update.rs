@@ -76,6 +76,8 @@ record! {
         pub uses: Vec<Use>,
         pub from: H32,
         pub to: Option<H32>,
+        /// The slot it is for, and for no other.
+        pub slot: Num,
     }
 }
 
@@ -184,6 +186,6 @@ impl Update {
             auth.push(Bytes(s.to_bytes()));
             uses.push(Use { account: Hex(g.address), nonce: Num(g.nonce), digest: Hex(bytes(&digest)) });
         }
-        Ok(Signed { auth, uses, from: Hex(legs[0].address), to: legs.get(1).map(|g| Hex(g.address)) })
+        Ok(Signed { auth, uses, from: Hex(legs[0].address), to: legs.get(1).map(|g| Hex(g.address)), slot: self.slot })
     }
 }

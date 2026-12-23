@@ -4,7 +4,7 @@
 //
 // The node is not believed: a state counts when the pinned committee signed its header, and an account when it opens under that header.
 // The list of notes is the node's word. One that is made up cannot be spent, and one kept back is missing here.
-import { Node, type NodeBatch, type NodeState, Solana, U64, words } from "./node.ts";
+import { Node, type NodeBatch, type NodeState, Solana, U64, Unanswered, words } from "./node.ts";
 import type { Core } from "./core.ts";
 import type { Holding, Network, ShieldedAccount, Store } from "./wallet.ts";
 import { address32, unhex } from "./wire.ts";
@@ -283,13 +283,28 @@ export class Ledger {
   async #update(at: { nonce: string; commitment: string }, lamports: bigint, fee: bigint, what: Record<string, Record<string, unknown>>, under?: string): Promise<bigint> {
     const { node, n } = await this.#pinned(), said = JSON.stringify([n.vault, at.nonce, String(lamports), String(fee), what]);
     const salt = [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(said)))].map(x => x.toString(16).padStart(2, "0")).join("");
-    const signed = await this.wallet.approve({ update: { nonce: at.nonce, commitment: at.commitment, lamports, fee, what, slot: 0n, salt } }) as { auth: string[]; from: string; to: string | null };
+    const signed = await this.wallet.approve({ update: { nonce: at.nonce, commitment: at.commitment, lamports, fee, what, slot: 0n, salt } }) as { auth: string[]; from: string; to: string | null; slot: string };
     const leave = what.leave as { to: string } | undefined, stays = words(PLAIN);
-    const { seq } = await node.submit({ kind: "transfer_or_exit", salt: words(salt), from: words(signed.from), from_new_commitment: stays, to: signed.to === null ? null : words(signed.to),
+    const action = { kind: "transfer_or_exit", salt: words(salt), from: words(signed.from), from_new_commitment: stays, to: signed.to === null ? null : words(signed.to),
       to_new_commitment: signed.to === null ? null : stays, to_new_vk: under === undefined ? null : words(under), exit_recipient_hex: leave?.to ?? null,
-      lamports: new U64(lamports), asset: new U64(0n), token_amount: new U64(0n), fee: new U64(fee), auth_hex: signed.auth.join(","), signer_pubkey_hex: null });
-    await this.#until(node, n, BigInt(seq));
-    return BigInt(seq);
+      lamports: new U64(lamports), asset: new U64(0n), token_amount: new U64(0n), fee: new U64(fee), auth_hex: signed.auth.join(","), signer_pubkey_hex: null };
+    const { seq: first } = await node.next(), paying = BigInt((what.take as { link: { nonce: string } } | undefined)?.link.nonce ?? at.nonce);
+    // One that was signed is handed in until it is answered, for as long as its slot is the next: another message would use the key again.
+    for (let tries = 1; ; tries++) {
+      try {
+        const { seq } = await node.submit(action);
+        await this.#until(node, n, BigInt(seq));
+        return BigInt(seq);
+      } catch (e) {
+        if (!(e instanceof Unanswered) && tries === 1) throw e;
+        await wait(4_000);
+        // It may be in a batch, though nobody said so: then the account that pays has gone on.
+        const now = await failing(this.#account(signed.from));
+        if (now && "nonce" in now && now.nonce !== null && BigInt(now.nonce) > paying) return BigInt(first);
+        const next = await failing(node.next());
+        if (!(e instanceof Unanswered) || tries > 15 || ("slot" in next && next.slot !== signed.slot)) throw e;
+      }
+    }
   }
 
   /** Lamports in the account that a link's seed opens: `null` when no batch has made it. */
@@ -301,7 +316,10 @@ export class Ledger {
   /** Pay whoever gets a link. The seed that opens it is in the list of what was done before anything is paid. */
   give(lamports: bigint): Promise<Entry> {
     return this.#do("Payment by a link", async id => {
-      const a = await this.#mine(), seed = [...crypto.getRandomValues(new Uint8Array(32))].map(x => x.toString(16).padStart(2, "0")).join("");
+      // A payment tried again at the same state of the account is into the same link, so that it is the same message.
+      const a = await this.#mine(), kept = await this.wallet.store.get("link") as { nonce: string; seed: string } | undefined;
+      const seed = kept?.nonce === a.nonce ? kept.seed : [...crypto.getRandomValues(new Uint8Array(32))].map(x => x.toString(16).padStart(2, "0")).join("");
+      await this.wallet.store.set("link", { nonce: a.nonce, seed });
       const to = this.wallet.core.call<{ address: string; key: string }>({ link: { seed } });
       await this.#note(id, { link: { seed, lamports: String(lamports), taken: false } });
       const seq = await this.#update({ nonce: a.nonce, commitment: a.commitment }, lamports, FEE, { give: { link: { seed, nonce: "0", commitment: PLAIN_STATE } } }, to.key);

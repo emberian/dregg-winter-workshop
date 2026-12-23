@@ -13,14 +13,18 @@ export function baseUrl(text: unknown, what: string): string {
   return u.href.replace(/\/+$/, "");
 }
 
+/** Something that says nothing of the request itself: it was let through by nobody, or nobody knows what became of it. */
+export class Unanswered extends Error {}
+
 async function asked(url: string, what: string, body: string | undefined, wait: number): Promise<Record<string, unknown>> {
   let r: Response;
   try {
     r = await fetch(url, { cache: "no-store", credentials: "omit", referrerPolicy: "no-referrer", redirect: "error", signal: AbortSignal.timeout(wait),
       ...(body === undefined ? {} : { method: "POST", headers: { "content-type": "application/json" }, body }) });
-  } catch (e) { throw new Error(what + (e instanceof DOMException && e.name === "TimeoutError" ? " did not answer in time." : " does not answer.")); }
+  } catch (e) { throw new Unanswered(what + (e instanceof DOMException && e.name === "TimeoutError" ? " did not answer in time." : " does not answer.")); }
   const v: unknown = await r.json().catch(() => undefined);
-  if (!v || typeof v !== "object") throw new Error(`${what} answered ${r.status} and nothing that can be read.`);
+  if (!v || typeof v !== "object") throw new Unanswered(`${what} answered ${r.status} and nothing that can be read.`);
+  if (typeof (v as { error?: unknown }).error === "string" && (r.status === 429 || r.status >= 500)) throw new Unanswered(what + ": " + (v as { error: string }).error);
   return v as Record<string, unknown>;
 }
 

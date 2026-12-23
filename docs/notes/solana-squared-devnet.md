@@ -54,6 +54,44 @@ solana-squared journey --dir <dir> --payer-key <dir>/keys/payer.key
 A checkout is where the binary looks for the room's verifier. Elsewhere `SSQ_L1_DIR` names the directory
 (`panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1`).
 
+## Open it to strangers
+
+What faces the outside is one process, `solana-squared front`. It serves the built web app at `/` and, under `/node`, what a browser needs of the light
+client. The nodes, the faucet and the front are user services of the machine that has the keys, and come back after a reboot (`loginctl enable-linger`).
+
+```sh
+# The app, for a node on its own server.
+(cd dreggference/web && npm ci && npm run build:wasm && VITE_SOLANA2_NODE=/node npm run build)
+
+# <dir>/front.toml
+bind_addr = "<address on the private network>:47931"
+web_root = "<the built app>"
+node = "http://127.0.0.1:<the light client's port>"
+faucet = "http://127.0.0.1:<the faucet's port>"
+behind = ["<address of the proxy that ends TLS, as the front sees it>"]
+
+solana-squared front --config <dir>/front.toml
+solana-squared faucet --network <dir>/network.toml --key-file <dir>/keys/faucet.key --ledger <dir>/faucet-paid.txt --bind-addr 127.0.0.1:<port>
+```
+
+Every node of the network has the same `auth_token` in its file, so that a process beside them is no peer. The sequencer has `gather_ms = 4000`: requests that come together
+share a batch, and the more batches wait for L1, the longer the next one takes in what comes, up to 30 seconds.
+
+**What a stranger can do through the front.** Read the ledger. Open accounts, pay, and take lamports out, by the account's own signatures. Have the
+faucet pay an account once. One address has 200 looks in ten seconds, 20 actions in ten minutes, 3 requests to the faucet a day and 4 sockets; all addresses
+together have 60 actions a minute. The faucet pays 50 accounts a day.
+
+**What a stranger cannot.** Reach `/peer`, `/rpc`, the provers' paths, the members, or a file of the machine: the front answers 404 to what it does not
+name, and has given up all files and all TCP ports but two when it begins to listen (Landlock; it does not start on a kernel without version 4 of it).
+
+**What a stranger can still spoil.** Many addresses together can use up the day's faucet, and keep L1 busy: a batch takes two minutes to settle there, so
+settling falls behind by as much. They can use up the committee's keys, of which each batch takes one. `CreateAccount` needs no signature, so
+somebody can make the account at another's address first; the wallet says so and pays nothing in.
+
+**What one operator means.** All four keys of the committee are the operator's, so "3 of 4 signed" is one party's word: that a batch's data was published, and
+which batch is next. The operator can leave a payment out, stop, and replace the vault's program. It cannot make a batch settle that breaks the ledger's rules
+while the program stays what it is. The page says all of this.
+
 ## Look after it
 
 * **Restart**: `localnet down`, then `up --on-cluster`. Nodes go on from their logs, and a settlement goes on from what L1 has of it.

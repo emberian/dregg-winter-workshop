@@ -61,7 +61,7 @@ export type ShieldedFeature = { readonly [Shielded]: {
   readonly exit: (input: { account: WalletAccount; of: ShieldedAccount; to: Uint8Array; lamports: bigint; fee: bigint }) => Promise<ProvedSpend>;
 } };
 /** Signed by one-time keys: of the account that pays, and of the one that is paid if it is in the ledger (`wallet-wasm/src/update.rs` `Signed`). */
-export type SignedUpdate = { auth: readonly Uint8Array[]; from: string; to: string | null };
+export type SignedUpdate = { auth: readonly Uint8Array[]; from: string; to: string | null; slot: string };
 export type OneTimeFeature = { readonly [OneTime]: {
   readonly version: "1.0.0";
   /** What the wallet's account is under in a ledger whose proof checks the signatures. */
@@ -144,8 +144,8 @@ export function createWallet(transport: Transport): SolanaSquaredWallet {
       [OneTime]: { version: "1.0.0" as const,
         key: async account => { own(account); return unhex(await transport.request({ method: "oneTimeKey" }) as string); },
         sign: async ({ account, update }) => {
-          const r = await transport.request({ method: "sign", account: own(account).address, request: { update } }) as { auth: string[]; from: string; to: string | null };
-          return { auth: r.auth.map(unhex), from: r.from, to: r.to };
+          const r = await transport.request({ method: "sign", account: own(account).address, request: { update } }) as { auth: string[]; from: string; to: string | null; slot: string };
+          return { auth: r.auth.map(unhex), from: r.from, to: r.to, slot: r.slot };
         } },
       [Shielded]: { version: "1.0.0" as const,
         notes: async of => await transport.request({ method: "notes", of }) as Holding[],
