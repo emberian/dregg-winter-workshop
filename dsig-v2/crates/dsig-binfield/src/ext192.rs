@@ -951,25 +951,25 @@ mod avx512 {
     }
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     fn xor3(a: __m512i, b: __m512i, c: __m512i) -> __m512i {
         _mm512_ternarylogic_epi64::<0x96>(a, b, c)
     }
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     fn vxor(a: V, b: V) -> V {
         [_mm512_xor_si512(a[0], b[0]), _mm512_xor_si512(a[1], b[1]), _mm512_xor_si512(a[2], b[2])]
     }
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     fn zero() -> A {
         [_mm512_setzero_si512(); 6]
     }
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     fn add(x: A, y: A) -> A {
         [
             _mm512_xor_si512(x[0], y[0]),
@@ -983,7 +983,7 @@ mod avx512 {
 
     /// Elements `p .. p + 8` (24 words) as planes.
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     unsafe fn load(p: *const BinExt192) -> V {
         let q = p.cast::<u64>();
         // SAFETY: the caller guarantees eight readable elements at `p`.
@@ -1002,7 +1002,7 @@ mod avx512 {
 
     /// Planes back to elements `p .. p + 8`.
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     unsafe fn store(p: *mut BinExt192, v: V) {
         let q = p.cast::<u64>();
         // Word `j` is plane `j mod 3`'s entry `j / 3`: from `(plane 0, plane 1)`, then plane 2.
@@ -1022,7 +1022,7 @@ mod avx512 {
 
     /// Elements `p .. p + 16` as the planes of the even ones and of the odd ones.
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     unsafe fn load_pairs(p: *const BinExt192) -> (V, V) {
         // SAFETY: the caller guarantees sixteen readable elements at `p`.
         let (a, b) = unsafe { (load(p), load(p.add(8))) };
@@ -1044,7 +1044,7 @@ mod avx512 {
 
     /// Eight `GF(2^64)` scalars at `p`.
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     unsafe fn load_g(p: *const GF2_64) -> __m512i {
         // SAFETY: the caller guarantees eight readable scalars at `p`.
         unsafe { _mm512_loadu_si512(p.cast()) }
@@ -1052,7 +1052,7 @@ mod avx512 {
 
     /// Scalars `p .. p + 16`, the even ones and the odd ones.
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     unsafe fn load_g_pairs(p: *const GF2_64) -> (__m512i, __m512i) {
         // SAFETY: the caller guarantees sixteen readable scalars at `p`.
         let (a, b) = unsafe { (load_g(p), load_g(p.add(8))) };
@@ -1064,20 +1064,20 @@ mod avx512 {
 
     /// One element in all eight places.
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     fn splat(e: &BinExt192) -> V {
         [_mm512_set1_epi64(e.0[0].0 as i64), _mm512_set1_epi64(e.0[1].0 as i64), _mm512_set1_epi64(e.0[2].0 as i64)]
     }
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     fn pre(b: V) -> Pre {
         Pre { b, s: [_mm512_xor_si512(b[0], b[1]), _mm512_xor_si512(b[0], b[2]), _mm512_xor_si512(b[1], b[2])] }
     }
 
     /// The four products of the elements whose words `IMM` selects, folded, unreduced.
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     fn half<const IMM: i32>(a: &V, sa: &V, b: &Pre) -> [__m512i; 3] {
         let p0 = _mm512_clmulepi64_epi128::<IMM>(a[0], b.b[0]);
         let p1 = _mm512_clmulepi64_epi128::<IMM>(a[1], b.b[1]);
@@ -1089,7 +1089,7 @@ mod avx512 {
     }
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     fn vmul(a: V, b: &Pre) -> A {
         let sa = [_mm512_xor_si512(a[0], a[1]), _mm512_xor_si512(a[0], a[2]), _mm512_xor_si512(a[1], a[2])];
         let e = half::<0x00>(&a, &sa, b);
@@ -1099,7 +1099,7 @@ mod avx512 {
 
     /// `a_i s_i` for eight scalars `s`.
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     fn mul_g(a: V, s: __m512i) -> A {
         [
             _mm512_clmulepi64_epi128::<0x00>(a[0], s),
@@ -1112,14 +1112,14 @@ mod avx512 {
     }
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     fn reduce(x: A) -> V {
         [reduce_pair_zmm(x[0], x[3]), reduce_pair_zmm(x[1], x[4]), reduce_pair_zmm(x[2], x[5])]
     }
 
     /// The sum of the eight products, as the narrow backend's accumulator.
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     fn hsum(x: A) -> [__m128i; 3] {
         [
             hxor4_128(_mm512_xor_si512(x[0], x[3])),
@@ -1132,24 +1132,24 @@ mod avx512 {
     const W: usize = 8;
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     fn gxor(a: __m512i, b: __m512i) -> __m512i {
         _mm512_xor_si512(a, b)
     }
 
     /// `v + g`, the scalars `g` in `GF(2^64)`: plane 0 only.
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     fn add_g0(v: V, g: __m512i) -> V {
         [_mm512_xor_si512(v[0], g), v[1], v[2]]
     }
 
     /// Eight elements times `X` of `GF(2^64)`, limb by limb.
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     fn vmul_x(v: V) -> V {
         #[inline]
-        #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+        #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
         fn mx(x: __m512i) -> __m512i {
             let carry = _mm512_and_si512(_mm512_srai_epi64::<63>(x), _mm512_set1_epi64(crate::gf64::MOD_POLY_LOW as i64));
             _mm512_xor_si512(_mm512_slli_epi64::<1>(x), carry)
@@ -1158,7 +1158,7 @@ mod avx512 {
     }
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     fn load_tw(tw: &[u64; W]) -> __m512i {
         // SAFETY: `tw` is eight words.
         unsafe { _mm512_loadu_si512(tw.as_ptr().cast()) }
@@ -1170,7 +1170,7 @@ mod avx512 {
         lut[0][jb[0] as usize].0 ^ lut[1][jb[1] as usize].0 ^ lut[2][jb[2] as usize].0 ^ lut[3][jb[3] as usize].0
     }
 
-    wide_kernels!("avx512f,avx512vl,vpclmulqdq");
+    wide_kernels!("avx512f,avx512vl,avx512bw,vpclmulqdq");
 }
 
 /// Two elements a step on `VPCLMULQDQ + AVX2` (a CPU with 256-bit `vpclmulqdq` and no AVX-512),
@@ -1385,13 +1385,7 @@ mod vpclmul {
     fn reduce_pair(a: __m256i, b: __m256i) -> __m256i {
         let l = _mm256_unpacklo_epi64(a, b);
         let h = _mm256_unpackhi_epi64(a, b);
-        let g = _mm256_xor_si256(
-            _mm256_xor_si256(h, _mm256_srli_epi64::<63>(h)),
-            _mm256_xor_si256(_mm256_srli_epi64::<61>(h), _mm256_srli_epi64::<60>(h)),
-        );
-        let lg = _mm256_xor_si256(l, g);
-        let g1 = _mm256_xor_si256(_mm256_slli_epi64::<1>(g), _mm256_slli_epi64::<3>(g));
-        _mm256_xor_si256(_mm256_xor_si256(lg, g1), _mm256_slli_epi64::<4>(g))
+        crate::clmul::reduce_ymm(l, h)
     }
 
     #[inline]

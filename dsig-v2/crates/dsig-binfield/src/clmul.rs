@@ -124,7 +124,7 @@ impl SimdLevel {
             let has_pclmul = std::arch::is_x86_feature_detected!("pclmulqdq");
             let has_vpclmul = has_pclmul && std::arch::is_x86_feature_detected!("vpclmulqdq");
             let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
-            if has_vpclmul && has_avx2 && std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("avx512vl") {
+            if has_vpclmul && has_avx2 && std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("avx512vl") && std::arch::is_x86_feature_detected!("avx512bw") {
                 tiers.push(SimdLevel::Avx512Vpclmul);
             }
             if has_vpclmul && has_avx2 {
@@ -858,10 +858,49 @@ fn additive_fft_chunk_portable(
     }
 }
 
+/// For the top four bits `n` of a word, what `1 + X + X^3 + X^4` takes of them past `X^64`: `n ^ (n >> 1) ^ (n >> 3)`.
+#[cfg(target_arch = "x86_64")]
+static OVER: [u8; 16] = {
+    let mut t = [0; 16];
+    let mut n = 0;
+    while n < 16 {
+        t[n] = (n ^ (n >> 1) ^ (n >> 3)) as u8;
+        n += 1;
+    }
+    t
+};
+
+/// `l + h X^64` in each lane, reduced as [`crate::gf64::reduce128`] does. `X^64 = 1 + X + X^3 + X^4 = (1 + X)(1 + X^3)`, so with the
+/// overflow of the top four bits from a table two shifts do for six: shifts are what a core has fewest units for, beside the products.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
+pub(crate) fn reduce_zmm(l: core::arch::x86_64::__m512i, h: core::arch::x86_64::__m512i) -> core::arch::x86_64::__m512i {
+    use core::arch::x86_64::*;
+    // SAFETY: `OVER` is sixteen bytes.
+    let over = _mm512_broadcast_i32x4(unsafe { _mm_loadu_si128(OVER.as_ptr().cast()) });
+    let g = _mm512_xor_si512(h, _mm512_shuffle_epi8(over, _mm512_srli_epi64::<60>(h)));
+    let x = _mm512_xor_si512(g, _mm512_add_epi64(g, g));
+    _mm512_ternarylogic_epi64::<0x96>(l, x, _mm512_slli_epi64::<3>(x))
+}
+
+/// [`reduce_zmm`] on vectors of 256 bits.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(crate) fn reduce_ymm(l: core::arch::x86_64::__m256i, h: core::arch::x86_64::__m256i) -> core::arch::x86_64::__m256i {
+    use core::arch::x86_64::*;
+    // SAFETY: `OVER` is sixteen bytes.
+    let over = _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(OVER.as_ptr().cast()) });
+    let g = _mm256_xor_si256(h, _mm256_shuffle_epi8(over, _mm256_srli_epi64::<60>(h)));
+    let x = _mm256_xor_si256(g, _mm256_add_epi64(g, g));
+    _mm256_xor_si256(_mm256_xor_si256(l, x), _mm256_slli_epi64::<3>(x))
+}
+
 /// Eight-wide `AVX-512 + VPCLMULQDQ` additive-FFT butterfly: computes 8 `GF(2^64)` products
 /// with two 512-bit `vpclmulqdq` instructions and reduces all 8 simultaneously via shift/`vpternlogq`.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+#[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
 unsafe fn additive_fft_chunk_avx512(
     src: &[crate::gf64::GF2_64],
     out_chunk: &mut [crate::gf64::GF2_64],
@@ -875,7 +914,7 @@ unsafe fn additive_fft_chunk_avx512(
     use core::arch::x86_64::*;
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     unsafe fn fft8_step(
         tw8: __m512i,
         o8: __m512i,
@@ -888,19 +927,7 @@ unsafe fn additive_fft_chunk_avx512(
         let p_odd = _mm512_clmulepi64_epi128::<0x11>(tw8, o8);
         let l = _mm512_unpacklo_epi64(p_even, p_odd);
         let h = _mm512_unpackhi_epi64(p_even, p_odd);
-        let t = _mm512_ternarylogic_epi64::<0x96>(
-            h,
-            _mm512_srli_epi64::<63>(h),
-            _mm512_srli_epi64::<61>(h),
-        );
-        let g = _mm512_xor_si512(t, _mm512_srli_epi64::<60>(h));
-        let lg = _mm512_ternarylogic_epi64::<0x96>(l, s8, g);
-        let lg13 = _mm512_ternarylogic_epi64::<0x96>(
-            lg,
-            _mm512_slli_epi64::<1>(g),
-            _mm512_slli_epi64::<3>(g),
-        );
-        let lo8 = _mm512_xor_si512(lg13, _mm512_slli_epi64::<4>(g));
+        let lo8 = _mm512_xor_si512(s8, reduce_zmm(l, h));
         let hi8 = _mm512_xor_si512(lo8, o8);
         let p0 = _mm512_unpacklo_epi64(lo8, hi8);
         let p1 = _mm512_unpackhi_epi64(lo8, hi8);
@@ -1464,13 +1491,7 @@ unsafe fn additive_fft_group_avx2<const G: usize>(
         let p_odd = _mm256_clmulepi64_epi128::<0x11>(a, b);
         let l = _mm256_unpacklo_epi64(p_even, p_odd);
         let h = _mm256_unpackhi_epi64(p_even, p_odd);
-        let g = _mm256_xor_si256(
-            _mm256_xor_si256(h, _mm256_srli_epi64::<63>(h)),
-            _mm256_xor_si256(_mm256_srli_epi64::<61>(h), _mm256_srli_epi64::<60>(h)),
-        );
-        let lg = _mm256_xor_si256(l, g);
-        let g13 = _mm256_xor_si256(_mm256_slli_epi64::<1>(g), _mm256_slli_epi64::<3>(g));
-        _mm256_xor_si256(_mm256_xor_si256(lg, g13), _mm256_slli_epi64::<4>(g))
+        reduce_ymm(l, h)
     }
 
     #[inline]
@@ -1524,13 +1545,7 @@ unsafe fn additive_fft_group_pclmul_avx2<const G: usize>(
         let p_odd = _mm256_set_m128i(_mm_clmulepi64_si128::<0x11>(a1, b1), _mm_clmulepi64_si128::<0x11>(a0, b0));
         let l = _mm256_unpacklo_epi64(p_even, p_odd);
         let h = _mm256_unpackhi_epi64(p_even, p_odd);
-        let g = _mm256_xor_si256(
-            _mm256_xor_si256(h, _mm256_srli_epi64::<63>(h)),
-            _mm256_xor_si256(_mm256_srli_epi64::<61>(h), _mm256_srli_epi64::<60>(h)),
-        );
-        let lg = _mm256_xor_si256(l, g);
-        let g13 = _mm256_xor_si256(_mm256_slli_epi64::<1>(g), _mm256_slli_epi64::<3>(g));
-        _mm256_xor_si256(_mm256_xor_si256(lg, g13), _mm256_slli_epi64::<4>(g))
+        reduce_ymm(l, h)
     }
     #[inline]
     #[target_feature(enable = "avx2")]
@@ -1561,7 +1576,7 @@ unsafe fn additive_fft_group_pclmul_avx2<const G: usize>(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+#[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
 unsafe fn additive_fft_group_avx512<const G: usize>(
     src: &[crate::gf64::GF2_64],
     dst: &mut [crate::gf64::GF2_64],
@@ -1574,22 +1589,18 @@ unsafe fn additive_fft_group_avx512<const G: usize>(
 
     /// Eight `GF(2^64)` products, as in `additive_fft_chunk_avx512`.
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     fn mul8(a: __m512i, b: __m512i) -> __m512i {
         let p_even = _mm512_clmulepi64_epi128::<0x00>(a, b);
         let p_odd = _mm512_clmulepi64_epi128::<0x11>(a, b);
         let l = _mm512_unpacklo_epi64(p_even, p_odd);
         let h = _mm512_unpackhi_epi64(p_even, p_odd);
-        let t = _mm512_ternarylogic_epi64::<0x96>(h, _mm512_srli_epi64::<63>(h), _mm512_srli_epi64::<61>(h));
-        let g = _mm512_xor_si512(t, _mm512_srli_epi64::<60>(h));
-        let lg = _mm512_xor_si512(l, g);
-        let lg13 = _mm512_ternarylogic_epi64::<0x96>(lg, _mm512_slli_epi64::<1>(g), _mm512_slli_epi64::<3>(g));
-        _mm512_xor_si512(lg13, _mm512_slli_epi64::<4>(g))
+        reduce_zmm(l, h)
     }
 
     /// One butterfly on eight lanes: `(u + w v, u + w v + v)`.
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     fn butterfly(u: __m512i, v: __m512i, w: __m512i) -> (__m512i, __m512i) {
         let lo = _mm512_xor_si512(u, mul8(w, v));
         (lo, _mm512_xor_si512(lo, v))
@@ -2006,13 +2017,7 @@ unsafe fn gf64_mul_add_avx2(dst: &mut [crate::gf64::GF2_64], src: &[crate::gf64:
             let p_odd = _mm256_clmulepi64_epi128::<0x11>(s4, x);
             let l = _mm256_unpacklo_epi64(p_even, p_odd);
             let h = _mm256_unpackhi_epi64(p_even, p_odd);
-            let g = _mm256_xor_si256(
-                _mm256_xor_si256(h, _mm256_srli_epi64::<63>(h)),
-                _mm256_xor_si256(_mm256_srli_epi64::<61>(h), _mm256_srli_epi64::<60>(h)),
-            );
-            let lg = _mm256_xor_si256(l, g);
-            let g13 = _mm256_xor_si256(_mm256_slli_epi64::<1>(g), _mm256_slli_epi64::<3>(g));
-            let red = _mm256_xor_si256(_mm256_xor_si256(lg, g13), _mm256_slli_epi64::<4>(g));
+            let red = reduce_ymm(l, h);
             let cur = _mm256_loadu_si256(dst_ptr.add(i).cast());
             _mm256_storeu_si256(dst_ptr.add(i).cast(), _mm256_xor_si256(cur, red));
         }
@@ -2039,13 +2044,7 @@ unsafe fn gf64_scale_avx2(dst: &mut [crate::gf64::GF2_64], scalar: u64) {
             let p_odd = _mm256_clmulepi64_epi128::<0x11>(s4, x);
             let l = _mm256_unpacklo_epi64(p_even, p_odd);
             let h = _mm256_unpackhi_epi64(p_even, p_odd);
-            let g = _mm256_xor_si256(
-                _mm256_xor_si256(h, _mm256_srli_epi64::<63>(h)),
-                _mm256_xor_si256(_mm256_srli_epi64::<61>(h), _mm256_srli_epi64::<60>(h)),
-            );
-            let lg = _mm256_xor_si256(l, g);
-            let g13 = _mm256_xor_si256(_mm256_slli_epi64::<1>(g), _mm256_slli_epi64::<3>(g));
-            let red = _mm256_xor_si256(_mm256_xor_si256(lg, g13), _mm256_slli_epi64::<4>(g));
+            let red = reduce_ymm(l, h);
             _mm256_storeu_si256(dst_ptr.add(i).cast(), red);
         }
         i += 4;
@@ -2056,7 +2055,7 @@ unsafe fn gf64_scale_avx2(dst: &mut [crate::gf64::GF2_64], scalar: u64) {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+#[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
 unsafe fn gf64_mul_add_avx512(dst: &mut [crate::gf64::GF2_64], src: &[crate::gf64::GF2_64], scalar: u64) {
     use core::arch::x86_64::*;
     let s8 = _mm512_set1_epi64(scalar as i64);
@@ -2072,12 +2071,8 @@ unsafe fn gf64_mul_add_avx512(dst: &mut [crate::gf64::GF2_64], src: &[crate::gf6
             let p_odd = _mm512_clmulepi64_epi128::<0x11>(s8, x);
             let l = _mm512_unpacklo_epi64(p_even, p_odd);
             let h = _mm512_unpackhi_epi64(p_even, p_odd);
-            let t = _mm512_ternarylogic_epi64::<0x96>(h, _mm512_srli_epi64::<63>(h), _mm512_srli_epi64::<61>(h));
-            let g = _mm512_xor_si512(t, _mm512_srli_epi64::<60>(h));
             let cur = _mm512_loadu_si512(dst_ptr.add(i).cast());
-            let lg = _mm512_ternarylogic_epi64::<0x96>(l, cur, g);
-            let lg13 = _mm512_ternarylogic_epi64::<0x96>(lg, _mm512_slli_epi64::<1>(g), _mm512_slli_epi64::<3>(g));
-            _mm512_storeu_si512(dst_ptr.add(i).cast(), _mm512_xor_si512(lg13, _mm512_slli_epi64::<4>(g)));
+            _mm512_storeu_si512(dst_ptr.add(i).cast(), _mm512_xor_si512(cur, reduce_zmm(l, h)));
         }
         i += 8;
     }
@@ -2087,7 +2082,7 @@ unsafe fn gf64_mul_add_avx512(dst: &mut [crate::gf64::GF2_64], src: &[crate::gf6
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+#[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
 unsafe fn gf64_scale_avx512(dst: &mut [crate::gf64::GF2_64], scalar: u64) {
     use core::arch::x86_64::*;
     let s8 = _mm512_set1_epi64(scalar as i64);
@@ -2102,11 +2097,7 @@ unsafe fn gf64_scale_avx512(dst: &mut [crate::gf64::GF2_64], scalar: u64) {
             let p_odd = _mm512_clmulepi64_epi128::<0x11>(s8, x);
             let l = _mm512_unpacklo_epi64(p_even, p_odd);
             let h = _mm512_unpackhi_epi64(p_even, p_odd);
-            let t = _mm512_ternarylogic_epi64::<0x96>(h, _mm512_srli_epi64::<63>(h), _mm512_srli_epi64::<61>(h));
-            let g = _mm512_xor_si512(t, _mm512_srli_epi64::<60>(h));
-            let lg = _mm512_xor_si512(l, g);
-            let lg13 = _mm512_ternarylogic_epi64::<0x96>(lg, _mm512_slli_epi64::<1>(g), _mm512_slli_epi64::<3>(g));
-            _mm512_storeu_si512(dst_ptr.add(i).cast(), _mm512_xor_si512(lg13, _mm512_slli_epi64::<4>(g)));
+            _mm512_storeu_si512(dst_ptr.add(i).cast(), reduce_zmm(l, h));
         }
         i += 8;
     }
@@ -2118,6 +2109,41 @@ unsafe fn gf64_scale_avx512(dst: &mut [crate::gf64::GF2_64], scalar: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The vectors' reductions are [`crate::gf64::reduce128`], for every pattern of the bits that overflow twice.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn vector_reductions_are_the_words() {
+        use core::arch::x86_64::*;
+        let mix = |i: u64| (i + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (i << 7);
+        for top in 0..16u64 {
+            for i in 0..8u64 {
+                let l: [u64; 8] = core::array::from_fn(|k| mix(8 * i + k as u64));
+                let h: [u64; 8] = core::array::from_fn(|k| match i {
+                    0 => top << 60,
+                    1 => (top << 60) | (!0 >> 4),
+                    _ => (top << 60) | (mix(1000 * i + k as u64) >> 4),
+                });
+                let want: [u64; 8] = core::array::from_fn(|k| crate::gf64::reduce128((h[k] as u128) << 64 | l[k] as u128));
+                let mut got = [0u64; 8];
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    for half in [0, 4] {
+                        // SAFETY: AVX2 was detected; four words at `half` of each array.
+                        unsafe {
+                            let at = |a: &[u64; 8]| _mm256_loadu_si256(a.as_ptr().add(half).cast());
+                            _mm256_storeu_si256(got.as_mut_ptr().add(half).cast(), reduce_ymm(at(&l), at(&h)));
+                        }
+                    }
+                    assert_eq!(got, want);
+                }
+                if SimdLevel::supported().contains(&SimdLevel::Avx512Vpclmul) {
+                    // SAFETY: the tier's features were detected; eight words of each array.
+                    unsafe { _mm512_storeu_si512(got.as_mut_ptr().cast(), reduce_zmm(_mm512_loadu_si512(l.as_ptr().cast()), _mm512_loadu_si512(h.as_ptr().cast()))) };
+                    assert_eq!(got, want);
+                }
+            }
+        }
+    }
     use crate::gf64::GF2_64;
     use dsig_field::rng::SplitMix64;
 

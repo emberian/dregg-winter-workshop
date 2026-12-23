@@ -1901,13 +1901,13 @@ mod avx512_vpclmul {
     }
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     unsafe fn zero4() -> Acc4 {
         [_mm512_setzero_si512(); 5]
     }
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     unsafe fn add4(x: Acc4, y: Acc4) -> Acc4 {
         [
             _mm512_xor_si512(x[0], y[0]),
@@ -1919,13 +1919,13 @@ mod avx512_vpclmul {
     }
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     unsafe fn xor_ext4(a: Ext4, b: Ext4) -> Ext4 {
         Ext4(_mm512_xor_si512(a.0, b.0), _mm512_xor_si512(a.1, b.1), _mm512_xor_si512(a.2, b.2))
     }
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     unsafe fn broadcast_ext4(s: &BinExt) -> Ext4 {
         let p = s.0.as_ptr().cast::<u64>();
         // SAFETY: `s` has 5 contiguous `u64` limbs.
@@ -1940,7 +1940,7 @@ mod avx512_vpclmul {
     }
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     unsafe fn precomp_scalar4(s: &BinExt) -> ScalarPre4 {
         let b = unsafe { broadcast_ext4(s) };
         let b32 = _mm512_shuffle_epi32::<0x4E>(b.1);
@@ -1957,7 +1957,7 @@ mod avx512_vpclmul {
     }
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     unsafe fn precomp_ext4(b: Ext4) -> ScalarPre4 {
         let b32 = _mm512_shuffle_epi32::<0x4E>(b.1);
         ScalarPre4 {
@@ -1974,7 +1974,7 @@ mod avx512_vpclmul {
 
     /// Load 4 contiguous `BinExt` elements (160 bytes = 20 `u64`s) into `Ext4` via 3 ZMM loads.
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     unsafe fn load4_contiguous(ptr: *const BinExt) -> Ext4 {
         let p = ptr.cast::<u64>();
         // SAFETY: caller guarantees at least 4 contiguous `BinExt` elements (20 `u64`s) at `ptr`.
@@ -1999,7 +1999,7 @@ mod avx512_vpclmul {
 
     /// Load 4 interleaved `(even, odd)` pairs (8 contiguous `BinExt`s) into `(even4, odd4)`.
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     unsafe fn load4_pairs(ptr: *const BinExt) -> (Ext4, Ext4) {
         let a = unsafe { load4_contiguous(ptr) };
         let b = unsafe { load4_contiguous(ptr.add(4)) };
@@ -2018,7 +2018,7 @@ mod avx512_vpclmul {
 
     /// Store `Ext4` back into 4 contiguous `BinExt` elements (exact 160 bytes, zero over-write).
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     unsafe fn store4_contiguous(ptr: *mut BinExt, v: Ext4) {
         let p = ptr.cast::<u64>();
         let idx_out0 = _mm512_set_epi64(10, 3, 2, 0, 9, 8, 1, 0);
@@ -2042,7 +2042,7 @@ mod avx512_vpclmul {
 
     /// 4-wide Karatsuba-5 with precomputed right-hand operand (`15` ZMM `vpclmulqdq` for 4 products).
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     unsafe fn mul4_precomp(a: Ext4, b: &ScalarPre4) -> Acc4 {
         let d0 = _mm512_clmulepi64_epi128::<0x00>(a.0, b.b01);
         let d1 = _mm512_clmulepi64_epi128::<0x11>(a.0, b.b01);
@@ -2091,7 +2091,7 @@ mod avx512_vpclmul {
     }
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     unsafe fn mul4(a: Ext4, b: Ext4) -> Acc4 {
         let bp = unsafe { precomp_ext4(b) };
         unsafe { mul4_precomp(a, &bp) }
@@ -2099,7 +2099,7 @@ mod avx512_vpclmul {
 
     /// 4-wide `BinExt * GF2_64` where `s_dup = [s0, s0 | s1, s1 | s2, s2 | s3, s3]`.
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     unsafe fn mul_gf64_4(a: Ext4, s_dup: __m512i) -> Acc4 {
         [
             _mm512_clmulepi64_epi128::<0x00>(a.0, s_dup),
@@ -2112,26 +2112,15 @@ mod avx512_vpclmul {
 
     /// Vectorized 8-limb shift/`vpternlogq` reduction of paired 128-bit coefficients `(a, b)`.
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     pub(super) fn reduce_pair_zmm(a: __m512i, b: __m512i) -> __m512i {
         let l = _mm512_unpacklo_epi64(a, b);
         let h = _mm512_unpackhi_epi64(a, b);
-        let t = _mm512_ternarylogic_epi64::<0x96>(
-            h,
-            _mm512_srli_epi64::<63>(h),
-            _mm512_srli_epi64::<61>(h),
-        );
-        let g = _mm512_xor_si512(t, _mm512_srli_epi64::<60>(h));
-        let lg1 = _mm512_ternarylogic_epi64::<0x96>(l, g, _mm512_slli_epi64::<1>(g));
-        _mm512_ternarylogic_epi64::<0x96>(
-            lg1,
-            _mm512_slli_epi64::<3>(g),
-            _mm512_slli_epi64::<4>(g),
-        )
+        crate::clmul::reduce_zmm(l, h)
     }
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     fn reduce4(x: Acc4) -> Ext4 {
         Ext4(
             reduce_pair_zmm(x[0], x[1]),
@@ -2142,7 +2131,7 @@ mod avx512_vpclmul {
 
     /// Horizontal XOR of the four 128-bit slots of a ZMM register into one XMM.
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     pub(super) fn hxor4_128(v: __m512i) -> __m128i {
         let lo256 = _mm512_castsi512_si256(v);
         let hi256 = _mm512_extracti64x4_epi64::<1>(v);
@@ -2152,7 +2141,7 @@ mod avx512_vpclmul {
 
     /// Reduce five 128-bit coefficients into one `BinExt` using a single ZMM shift-reduction.
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     fn reduce5_single(x: [__m128i; 5]) -> BinExt {
         let even = _mm512_inserti32x4::<2>(
             _mm512_inserti32x4::<1>(_mm512_castsi128_si512(x[0]), x[2]),
@@ -2167,7 +2156,7 @@ mod avx512_vpclmul {
     }
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     fn hxor_acc4(x: Acc4) -> [__m128i; 5] {
         [
             hxor4_128(x[0]),
@@ -2179,7 +2168,7 @@ mod avx512_vpclmul {
     }
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     fn add_single(a: [__m128i; 5], b: [__m128i; 5]) -> [__m128i; 5] {
         [
             _mm_xor_si128(a[0], b[0]),
@@ -2192,7 +2181,7 @@ mod avx512_vpclmul {
 
     /// Single-element Karatsuba-5 using just FOUR 512-bit `vpclmulqdq` instructions.
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     fn mul_unreduced_single(a: &BinExt, b: &BinExt) -> [__m128i; 5] {
         // SAFETY: `a` and `b` have 5 contiguous `u64` limbs (`mask = 0x1F`).
         let (a_raw, b_raw) = unsafe {
@@ -2257,7 +2246,7 @@ mod avx512_vpclmul {
     }
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     fn mul_gf64_unreduced_single(a: &BinExt, s: u64) -> [__m128i; 5] {
         // SAFETY: `a` has 5 contiguous `u64` limbs.
         let va = unsafe { _mm512_maskz_loadu_epi64(0x1F, a.0.as_ptr().cast()) };
@@ -2274,7 +2263,7 @@ mod avx512_vpclmul {
     }
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     unsafe fn load_gf64_dup4(ptr: *const GF2_64) -> __m512i {
         // SAFETY: caller guarantees at least 4 contiguous `GF2_64` elements.
         let raw = unsafe { _mm512_castsi256_si512(_mm256_loadu_si256(ptr.cast())) };
@@ -2289,7 +2278,7 @@ mod avx512_vpclmul {
     #[allow(unused_imports)]
     pub(super) use super::pclmul_avx2::{mul, mul_gf64, square};
 
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     pub(super) unsafe fn dot(a: &[BinExt], b: &[BinExt]) -> BinExt {
         let n = a.len();
         let mut acc4 = unsafe { zero4() };
@@ -2308,7 +2297,7 @@ mod avx512_vpclmul {
         reduce5_single(acc)
     }
 
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     pub(super) unsafe fn dot_gf64(a: &[BinExt], b: &[GF2_64]) -> BinExt {
         let n = a.len();
         let mut acc4 = unsafe { zero4() };
@@ -2327,7 +2316,7 @@ mod avx512_vpclmul {
         reduce5_single(acc)
     }
 
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     pub(super) unsafe fn pair_products(a: &[BinExt], b: &[BinExt]) -> [BinExt; 3] {
         let pairs = a.len() / 2;
         let (mut c0_4, mut c1_4, mut c2_4) = unsafe { (zero4(), zero4(), zero4()) };
@@ -2354,7 +2343,7 @@ mod avx512_vpclmul {
         [reduce5_single(c0), reduce5_single(c1), reduce5_single(c2)]
     }
 
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     pub(super) unsafe fn pair_products_c02(a: &[BinExt], b: &[BinExt]) -> [BinExt; 2] {
         let pairs = a.len() / 2;
         let (mut c0_4, mut c2_4) = unsafe { (zero4(), zero4()) };
@@ -2379,7 +2368,7 @@ mod avx512_vpclmul {
         [reduce5_single(c0), reduce5_single(c2)]
     }
 
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     pub(super) unsafe fn pair_products_c02_gf64(a: &[BinExt], b: &[GF2_64]) -> [BinExt; 2] {
         let pairs = a.len() / 2;
         let (mut c0_4, mut c2_4) = unsafe { (zero4(), zero4()) };
@@ -2409,7 +2398,7 @@ mod avx512_vpclmul {
         [reduce5_single(c0), reduce5_single(c2)]
     }
 
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     pub(super) unsafe fn pair_dot_diff(
         a0: &[BinExt],
         a1: &[BinExt],
@@ -2440,7 +2429,7 @@ mod avx512_vpclmul {
         [reduce5_single(c0), reduce5_single(c2)]
     }
 
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     pub(super) unsafe fn pair_dot_diff_gf64(
         a0: &[BinExt],
         a1: &[BinExt],
@@ -2468,7 +2457,7 @@ mod avx512_vpclmul {
         [reduce5_single(c0), reduce5_single(c2)]
     }
 
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     pub(super) unsafe fn weighted_pair_products(w: &[BinExt], a: &[BinExt], b: &[BinExt]) -> [BinExt; 2] {
         let pairs = w.len();
         let (mut c0_4, mut c2_4) = unsafe { (zero4(), zero4()) };
@@ -2498,7 +2487,7 @@ mod avx512_vpclmul {
         [reduce5_single(c0), reduce5_single(c2)]
     }
 
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     pub(super) unsafe fn weighted_pair_products_01inf(w: &[BinExt], a: &[BinExt], b: &[BinExt]) -> [BinExt; 3] {
         let pairs = w.len();
         let (mut c0_4, mut c1_4, mut c2_4) = unsafe { (zero4(), zero4(), zero4()) };
@@ -2532,7 +2521,7 @@ mod avx512_vpclmul {
         [reduce5_single(c0), reduce5_single(c1), reduce5_single(c2)]
     }
 
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     pub(super) unsafe fn weighted_zerocheck_t0_tinf(
         w: &[BinExt],
         a: &[BinExt],
@@ -2568,7 +2557,7 @@ mod avx512_vpclmul {
         [reduce5_single(c0), reduce5_single(c2)]
     }
 
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     pub(super) unsafe fn weighted_diff_products(w: &[BinExt], a: &[BinExt], b: &[BinExt]) -> BinExt {
         let pairs = w.len();
         let mut c2_4 = unsafe { zero4() };
@@ -2593,7 +2582,7 @@ mod avx512_vpclmul {
         reduce5_single(c2)
     }
 
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     pub(super) unsafe fn mul_gf64_add(s: BinExt, src: &[GF2_64], dst: &mut [BinExt]) {
         let n = dst.len();
         let s4 = unsafe { broadcast_ext4(&s) };
@@ -2613,7 +2602,7 @@ mod avx512_vpclmul {
         }
     }
 
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     pub(super) unsafe fn fold(src: &[BinExt], r: BinExt, dst: &mut [BinExt]) {
         let n = dst.len();
         let rp = unsafe { precomp_scalar4(&r) };
@@ -2633,7 +2622,7 @@ mod avx512_vpclmul {
         }
     }
 
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     pub(super) unsafe fn fold_gf64(src: &[GF2_64], r: BinExt, dst: &mut [BinExt]) {
         let n = dst.len();
         let r4 = unsafe { broadcast_ext4(&r) };
@@ -2659,7 +2648,7 @@ mod avx512_vpclmul {
         }
     }
 
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     pub(super) unsafe fn fold_pair(src0: &[BinExt], src1: &[BinExt], r: BinExt, dst: &mut [BinExt]) {
         let n = dst.len();
         let rp = unsafe { precomp_scalar4(&r) };
@@ -2680,7 +2669,7 @@ mod avx512_vpclmul {
         }
     }
 
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     pub(super) unsafe fn fold_pair_gf64(src0: &[GF2_64], src1: &[GF2_64], r: BinExt, dst: &mut [BinExt]) {
         let n = dst.len();
         let r4 = unsafe { broadcast_ext4(&r) };
@@ -2702,7 +2691,7 @@ mod avx512_vpclmul {
         }
     }
 
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     pub(super) unsafe fn scale(s: BinExt, src: &[BinExt], dst: &mut [BinExt]) {
         let n = dst.len();
         let sp = unsafe { precomp_scalar4(&s) };
@@ -2719,7 +2708,7 @@ mod avx512_vpclmul {
         }
     }
 
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     pub(super) unsafe fn mul_add(s: BinExt, src: &[BinExt], dst: &mut [BinExt]) {
         let n = dst.len();
         let sp = unsafe { precomp_scalar4(&s) };
@@ -2739,7 +2728,7 @@ mod avx512_vpclmul {
         }
     }
 
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     pub(super) unsafe fn dot2_shared_lhs(a: &[BinExt], b0: &[BinExt], b1: &[BinExt]) -> [BinExt; 2] {
         let n = a.len();
         let (mut c0_4, mut c1_4) = unsafe { (zero4(), zero4()) };
@@ -2761,7 +2750,7 @@ mod avx512_vpclmul {
         [reduce5_single(c0), reduce5_single(c1)]
     }
 
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     pub(super) unsafe fn dot3_shared_lhs(
         a: &[BinExt],
         b0: &[BinExt],
@@ -2791,7 +2780,7 @@ mod avx512_vpclmul {
         [reduce5_single(c0), reduce5_single(c1), reduce5_single(c2)]
     }
 
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     pub(super) unsafe fn coset_fold_ext(
         src: &[BinExt],
         r: BinExt,
@@ -2846,7 +2835,7 @@ mod avx512_vpclmul {
         }
     }
 
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     pub(super) unsafe fn lerp_gf64_ext(
         s_a: BinExt,
         a: &[GF2_64],
@@ -2873,7 +2862,7 @@ mod avx512_vpclmul {
         }
     }
 
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     pub(super) unsafe fn mul_slice(a: &[BinExt], b: &[BinExt], dst: &mut [BinExt]) {
         let n = dst.len();
         let mut i = 0usize;
@@ -2892,10 +2881,10 @@ mod avx512_vpclmul {
 
     /// Four elements times `X` of `GF(2^64)`, limb by limb.
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     fn mul_x4(a: Ext4) -> Ext4 {
         #[inline]
-        #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+        #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
         fn mx(v: __m512i) -> __m512i {
             let carry = _mm512_and_si512(_mm512_srai_epi64::<63>(v), _mm512_set1_epi64(crate::gf64::MOD_POLY_LOW as i64));
             _mm512_xor_si512(_mm512_slli_epi64::<1>(v), carry)
@@ -2903,7 +2892,7 @@ mod avx512_vpclmul {
         Ext4(mx(a.0), mx(a.1), mx(a.2))
     }
 
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     pub(super) unsafe fn product3(a: &[BinExt], b: &[BinExt], c: &[BinExt]) -> [BinExt; 3] {
         let pairs = a.len() / 2;
         let (mut c0, mut c2, mut c3) = unsafe { (zero4(), zero4(), zero4()) };
@@ -2934,7 +2923,7 @@ mod avx512_vpclmul {
     type Limbs3 = [__m128i; 3];
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     fn load_limbs3(e: &BinExt) -> Limbs3 {
         let p = e.0.as_ptr().cast::<u64>();
         // SAFETY: `e` has 5 contiguous `u64` limbs.
@@ -2943,14 +2932,14 @@ mod avx512_vpclmul {
 
     /// One element in all four slots.
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     fn broadcast_limbs3(e: Limbs3) -> Ext4 {
         Ext4(_mm512_broadcast_i32x4(e[0]), _mm512_broadcast_i32x4(e[1]), _mm512_broadcastq_epi64(e[2]))
     }
 
     /// Of the eight elements `(a, b)`, those at the even places and those at the odd places.
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     fn split_pairs(a: Ext4, b: Ext4) -> (Ext4, Ext4) {
         (
             Ext4(
@@ -2977,7 +2966,7 @@ mod avx512_vpclmul {
     }
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     fn fiber_fold4(plan: &FiberFold, first: usize) -> FiberFold4 {
         let zero = Ext4(_mm512_setzero_si512(), _mm512_setzero_si512(), _mm512_setzero_si512());
         let mut lo = Vec::with_capacity(plan.k);
@@ -3009,7 +2998,7 @@ mod avx512_vpclmul {
     /// Folds `1..k` of the fiber whose symbols after fold 0 are in `f.s` (four to a group, `k >= 3`),
     /// its value written to `out`, and the factors moved from fiber `o` to fiber `o + 1`.
     #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     unsafe fn finish_fiber4(plan: &FiberFold, f: &mut FiberFold4, o: usize, out: *mut BinExt) {
         for t in 1..plan.k {
             let pairs = 1usize << (plan.k - 1 - t);
@@ -3037,7 +3026,7 @@ mod avx512_vpclmul {
         }
     }
 
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     pub(super) unsafe fn fold_fibers_gf64(plan: &FiberFold, first: usize, code: &[GF2_64], dst: &mut [BinExt]) {
         let k = plan.k;
         if k < 3 {
@@ -3063,7 +3052,7 @@ mod avx512_vpclmul {
         }
     }
 
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
     pub(super) unsafe fn fold_fibers(plan: &FiberFold, first: usize, code: &[BinExt], dst: &mut [BinExt]) {
         let k = plan.k;
         if k < 3 {
