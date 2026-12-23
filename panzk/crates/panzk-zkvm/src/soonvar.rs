@@ -63,6 +63,8 @@ pub enum SoonError {
     MembraneStripped(MembraneId),
     OutsideEraWindow { open_era: u64, expiry_era: u64, now_era: u64 },
     IntervalViolation { value: i128, bound: IntervalBound },
+    /// A `Soonvar` this one depends on has not resolved.
+    DependencyUnresolved(SoonId),
     ConstraintRefused(&'static str),
     CrossSoonConservationViolation { expected_sum: i128, actual_sum: i128 },
     BusSaltZero,
@@ -114,7 +116,7 @@ impl PipelineMode {
 }
 
 /// Canonical `48 B` `DRGLINK/BUS/v1` `SoonPortHeader` committing every security-critical field of
-/// a `Soonvar` directly inside its verified statement (closing `C-4`, `H-5`, `H-6`, `M-1`).
+/// a `Soonvar` directly inside its verified statement.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SoonPortHeader {
     pub soon_id: SoonId,
@@ -572,7 +574,7 @@ impl SoonTable {
     }
 
     /// Allocate a `Soonvar` at an explicit `soon_id` (refuses any duplicate `soon_id` in `entries`
-    /// OR `settled_ids` — closing `H12`!).
+    /// OR `settled_ids`).
     #[allow(clippy::too_many_arguments)]
     pub fn allocate_with_id(
         &mut self,
@@ -736,11 +738,11 @@ impl SoonTable {
         Ok(early_fired)
     }
 
-    /// **Stage-Before-Proof Atomic Resolution (closing `C-4`, `H-5`, `H-6`, `H13`):**
+    /// **Stage-Before-Proof Atomic Resolution:**
     /// Validates `soon_id`, replay protection (`settled_ids`), exact `SoonPortHeader` & full 256-bit
     /// membrane root, liveness of all membranes, `[open_era, expiry_era]` window, all 7 constraint
-    /// modes, AND runs `stage_proof_fn` BEFORE mutating `self` (so any proof or entropy error leaves
-    /// `self` bit-for-bit unchanged!).
+    /// modes, that every dependency has resolved, and runs `stage_proof_fn` before mutating `self`, so a proof
+    /// or entropy error leaves `self` unchanged.
     #[allow(clippy::too_many_arguments)]
     pub fn resolve_staged<F>(
         &mut self,
@@ -779,6 +781,9 @@ impl SoonTable {
             return Err(SoonError::HeaderMismatch("full 256-bit membrane stack root mismatch"));
         }
         rec.check_live(registry, now_era)?;
+        if let Some(&dep) = rec.dependencies.iter().find(|dep| !self.entries.get(dep).is_some_and(Soonvar::is_resolved)) {
+            return Err(SoonError::DependencyUnresolved(dep));
+        }
         if !bounds.contains(scalar_value) {
             return Err(SoonError::IntervalViolation {
                 value: scalar_value,
@@ -1566,6 +1571,19 @@ mod tests {
                 test_salt(12),
             )
             .unwrap();
+
+        // A call pipelined on an unresolved promise settles only after the promise does.
+        let mut in_order = tbl.clone();
+        let resolve = |tbl: &mut SoonTable, id: SoonId| {
+            let rec = tbl.get(id).unwrap().clone();
+            tbl.resolve_staged(id, &rec.header, &rec.membrane_stack, &reg, 10, 7, [7, 0, 0, 0], None,
+                &SoonResolutionWitness::default(), |hdr, _| Ok(hdr.commit_port(BusPortDir::Export, test_salt(13))?.0))
+        };
+        assert_eq!(resolve(&mut in_order, child1.soon_id), Err(SoonError::DependencyUnresolved(cap_soon.soon_id)));
+        assert_eq!(resolve(&mut in_order, child2.soon_id), Err(SoonError::DependencyUnresolved(child1.soon_id)));
+        for id in [cap_soon.soon_id, child1.soon_id, child2.soon_id] {
+            resolve(&mut in_order, id).unwrap();
+        }
 
         // Advance `ClockWheel` to era 25 (> cap_soon.expiry_era = 20): expiry MUST cascade all 3 hops!
         let broken = tbl.evict_expired_and_cascade(25, &reg);

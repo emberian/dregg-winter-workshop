@@ -10,8 +10,7 @@ part, one host, separate batches, bound), whose soundness `pointer_link_sound` c
 proves that the program, at that shape (`OneShape`), accepts only when the model accepts.
 
 * `shapeOf L`: the model's shape of the link; `shapeOf_valid`: it is `One.Shape.Valid` when
-  `Link.ok` holds and the chunk widths are non-increasing (the one fact `Valid` asks that `Link.ok`
-  does not check: it makes the chunk offsets aligned).
+  `Link.ok` holds.
 * `chalOf S L cur`, `proverOf S L cur`: the model's challenges and prover messages read from the
   streams at the offsets the program reads them, from a duplex position `cur` after an absorb.
 * `rrVal_eq_nodeNext`, `scRun_rnd`: the program's round (Lagrange weights per node) is the model's
@@ -283,6 +282,7 @@ structure OneFacts (L : Link) (p : Part) (h : Host) : Prop where
   w32 : max p.entryVars 1 ≤ 32
   wsum : L.widths.sum = max p.entryVars 1
   wd6 : ∀ x ∈ L.widths, x ≤ 6
+  desc : L.widths.Pairwise fun a b => b ≤ a
   chunks64 : (L.widths.map (2 ^ ·)).sum ≤ 64
   tseg : p.seg.vars ≤ L.bitVars ∧ p.seg.sel < 2 ^ (L.bitVars - p.seg.vars)
   sv6 : 6 ≤ p.slotVars
@@ -304,12 +304,12 @@ theorem OneShape.facts {L : Link} {p : Part} {h : Host} (H : OneShape L p h) : O
     unfold Link.placement; simp [H.parts, ceilLog2_pow]
   have hok := H.ok
   simp [Link.ok, H.parts, H.hosts, H.indexed, Link.entryVars, hpl, Link.ncols] at hok
-  obtain ⟨⟨⟨⟨⟨⟨hws, hw32⟩, hwsum⟩, hwd⟩, h64⟩, ⟨⟨⟨⟨ht, hsv⟩, hfit⟩, hcne⟩, hcols⟩⟩, ⟨⟨⟨⟨⟨⟨hhs, hps⟩, hst⟩, hhv⟩, hpv⟩,
+  obtain ⟨⟨⟨⟨⟨⟨⟨hws, hw32⟩, hwsum⟩, hwd⟩, hdesc⟩, h64⟩, ⟨⟨⟨⟨ht, hsv⟩, hfit⟩, hcne⟩, hcols⟩⟩, ⟨⟨⟨⟨⟨⟨hhs, hps⟩, hst⟩, hhv⟩, hpv⟩,
     hpne⟩, hports⟩⟩ := hok
   exact
     { placement := hpl, ncols := by simp [Link.ncols, H.parts],
       coords := by simp [Link.coords, Link.ncols, H.parts, H.indexed], ws_ne := hws, w32 := hw32, wsum := hwsum,
-      wd6 := hwd, chunks64 := h64, tseg := ht, sv6 := hsv, fits := hfit, cols_ne := hcne, cols := hcols,
+      wd6 := hwd, desc := hdesc, chunks64 := h64, tseg := ht, sv6 := hsv, fits := hfit, cols_ne := hcne, cols := hcols,
       hseg := hhs, pseg := hps, st6 := hst, hvars := hhv, pvars := hpv, ports_ne := hpne, ports := hports }
 
 theorem OneShape.entryVars {L : Link} {p : Part} {h : Host} (H : OneShape L p h) :
@@ -329,11 +329,10 @@ theorem dvd_sum_of (a : Nat) : ∀ (l : List Nat), (∀ x ∈ l, a ∣ x) → a 
     rw [List.sum_cons]
     exact Nat.dvd_add (h x (List.mem_cons_self ..)) (dvd_sum_of a l fun y hy => h y (List.mem_cons_of_mem _ hy))
 
-/-- **The shape is valid.** `Link.ok` checks everything `One.Shape.Valid` asks except the chunk
-offsets' alignment, which follows from the chunk widths being non-increasing (as
-`PointerLinkCo::chunk_widths` makes them). -/
-theorem shapeOf_valid {L : Link} {p : Part} {h : Host} (H : OneShape L p h)
-    (hdesc : L.widths.Pairwise fun a b => b ≤ a) : (shapeOf L).Valid := by
+/-- **The shape is valid.** `Link.ok` checks everything `One.Shape.Valid` asks; the alignment of the chunk
+offsets follows from the chunk widths being non-increasing (as `PointerLinkCo::chunk_widths` makes them). -/
+theorem shapeOf_valid {L : Link} {p : Part} {h : Host} (H : OneShape L p h) :
+    (shapeOf L).Valid := by
   have F := H.facts
   rw [shapeOf_eq H]
   have hcol : ∀ c, c < p.columns.length → p.columns.getD c 0 ∈ p.columns := fun c hc => by
@@ -364,7 +363,7 @@ theorem shapeOf_valid {L : Link} {p : Part} {h : Host} (H : OneShape L p h)
     have hi' : i < L.widths.length := hi
     have hle : L.widths.getD i 0 ≤ L.widths[k] := by
       rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hi', Option.getD_some]
-      exact List.pairwise_iff_getElem.mp hdesc k i (by omega) hi' (by omega)
+      exact List.pairwise_iff_getElem.mp F.desc k i (by omega) hi' (by omega)
     exact Nat.pow_dvd_pow 2 hle
   · simp only [One.Shape.valW, One.Shape.P, List.length_map] at hq ⊢
     rw [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_eq_getElem hq]

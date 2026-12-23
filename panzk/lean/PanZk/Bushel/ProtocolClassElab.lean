@@ -75,7 +75,7 @@ structure NamedPortDecl where
   schemaId : BitVec 64
   deriving DecidableEq, Repr
 
-/-- One compiled operation entry inside a `protocol_class` `SVB6` region book. -/
+/-- One compiled operation entry inside a `protocol_class` `SVB7` region book. -/
 structure ProtocolOpDecl where
   name : String
   selector : BitVec 64
@@ -85,7 +85,7 @@ structure ProtocolOpDecl where
   cost : Nat
   src : SemSrc
 
-/-- Canonical public statement layout of an elaborated `protocol_class` `SVB6` book. -/
+/-- Canonical public statement layout of an elaborated `protocol_class` `SVB7` book. -/
 structure ProtocolStatementLayout where
   className : String
   stateFields : List NamedFieldDecl
@@ -96,6 +96,18 @@ structure ProtocolStatementLayout where
   hashKind : SemHashKind
   rootMode : SemRootMode
   deriving DecidableEq
+
+private theorem squeezeByteList_length :
+    ∀ (n pos : Nat) (st : Dsig.Emit.KeccakState), (Dsig.Emit.squeezeByteList n pos st).length = n
+  | 0, _, _ => rfl
+  | n + 1, pos, st => by
+      unfold Dsig.Emit.squeezeByteList
+      dsimp only
+      split <;> rw [List.length_cons, squeezeByteList_length n]
+
+/-- A book's digest is 48 bytes. -/
+theorem bookDigest_length (book : SemBook) : (bookDigest book).length = 48 :=
+  squeezeByteList_length _ _ _
 
 /-- Complete elaborated artifact of a `protocol_class` declaration. -/
 structure ProtocolClassArtifact where
@@ -110,6 +122,7 @@ structure ProtocolClassArtifact where
   semBook : SemBook
   semBookBytes : ByteArray
   bookDigest48 : List UInt8
+  bookDigest48_length : bookDigest48.length = 48
   statementLayout : ProtocolStatementLayout
 
 /-- Pure static validator checked both inside `elabProtocolClass` AND as a kernel theorem
@@ -159,8 +172,10 @@ def validateProtocolClassSpec
   pure ()
 
 /-- Compute a salted 256-bit `DRGLINK/BUS/v1` port commitment inside `SemM` for `schemaId` over
-four payload words `(p0, p1, p2, p3)`, reading the private 256-bit salt from arena cell `0` and
-allocating the commitment via `hashAllocW` (`ArenaHashPtr`). -/
+four payload words `(p0, p1, p2, p3)`, reading the private 256-bit salt from arena cell `0`. The four
+commitment words go to `hashAllocW`, whose pointer is returned. This is the 256-bit commitment of
+`busPortCommit256` (the first block ends in the salt's length tag `4#64`), not the 48-byte `DrgLinkPort.commit48`,
+whose first block has the tag `6#64`. -/
 def commitDrgLinkPortW (schemaId : BitVec 64) (p0 p1 p2 p3 : W .u64) : SemM (W .hashPtr) := do
   let saltPtr : W .hashPtr ← emitW .hashPtr (.const 0#64)
   let (s0, s1, s2, s3) ← hashReadW saltPtr
@@ -173,8 +188,8 @@ def commitDrgLinkPortW (schemaId : BitVec 64) (p0 p1 p2 p3 : W .u64) : SemM (W .
   hashAllocW c0 c1 c2 c3
 
 /-- Emit a salted `DRGLINK/BUS/v1` port commitment into the effect transcript AND return the
-exact packed 64-bit `nextState` in `ret0` (closing `C4` so stateful `protocol_class` ops return
-their exact post-state while authenticating the port commitment in `log`). -/
+packed 64-bit `nextState` in `ret0`, so an operation returns its post-state and its log carries the port
+commitment. -/
 def commitDrgLinkPortAndReturnW (schemaId : BitVec 64) (p0 p1 p2 p3 nextState : W .u64) :
     SemM (W .u64) := do
   let _portPtr ← commitDrgLinkPortW schemaId p0 p1 p2 p3
@@ -263,26 +278,24 @@ theorem wp_commitDrgLinkPortAndReturnW {V : Nat → BitVec 64} {g : W .mask} {n 
   refine (wp_commitDrgLinkPortW hp0 hp1 hp2 hp3 hlog0).step fun portPtr _ _ _ hPort => ?_
   exact ⟨fun _ _ _ _ _ => ⟨rfl, V portPtr.id, hPort⟩⟩
 
-/-- Checked lift of a 48-byte `SemVmBookDigest` (`List UInt8`) into `Digest50` (`BitVec 400`),
-requiring exact 48-byte length (`none` otherwise, eliminating arbitrary-length modular wrap). -/
-def digest48BytesToDigest50? (bs : List UInt8) : Option Digest50 :=
-  if bs.length == 48 then
-    let n := bs.foldl (fun acc b => acc * 256 + b.toNat) 0
-    some (BitVec.ofNat 400 n)
-  else
-    none
+/-- The 48-byte `Digest48` of a list of 48 bytes: six little-endian words. -/
+def digest48OfBytes (bs : List UInt8) (_h : bs.length = 48) : Digest48 :=
+  let word := fun k => BitVec.ofNat 64
+    (((bs.drop (8 * k)).take 8).foldr (fun b acc => b.toNat + 256 * acc) 0)
+  { lo := (word 0, word 1, word 2, word 3), w4 := word 4, w5 := word 5 }
 
-/-- Total helper keeping legacy signature while preserving exact 48-byte semantics on coherent artifacts. -/
-def digest48ToDigest50 (bs : List UInt8) : Digest50 :=
-  (digest48BytesToDigest50? bs).getD 0#400
+/-- A book digest as a `Digest50`, by the same packing as every other 48-byte digest
+(`PanZk.Bushel.digest48ToDigest50`). It takes a proof that there are 48 bytes, so no input falls back to a
+default value. -/
+def digest50OfBytes (bs : List UInt8) (h : bs.length = 48) : Digest50 :=
+  digest48ToDigest50 (digest48OfBytes bs h)
 
 /-- Coherence invariant on a `ProtocolClassArtifact`: every derived byte/digest field matches
-`semBook`, `bookDigest48` has exact length 48, `validateProtocolClassSpec` passes, and the
+`semBook`, `validateProtocolClassSpec` passes, and the
 singular floor op has `exitMethodBit` set and lives at `floorRegionId`. -/
 def ProtocolClassArtifact.Coherent (art : ProtocolClassArtifact) : Prop :=
   art.semBookBytes = encodeSemBook art.semBook ∧
   art.bookDigest48 = bookDigest art.semBook ∧
-  art.bookDigest48.length = 48 ∧
   (validateProtocolClassSpec art.stateFields art.ports
     (art.ops.map fun o => (o.name, o.selector, o.modality, o.isFloorExit))).isOk = true ∧
   (art.floorSelector &&& exitMethodBit) = exitMethodBit ∧
@@ -299,7 +312,7 @@ def FloorRegionLive (floorSrc : SemSrc) (LiveState : BitVec 64 → Prop) : Prop 
 /-- Build an anchor-free `PanZk.Bushel.MetaState` from a `ProtocolClassArtifact`. -/
 def ProtocolClassArtifact.toMetaState (art : ProtocolClassArtifact) (controller : PrincipalId)
     (layout : Digest50) : MetaState :=
-  let bkDigest := digest48ToDigest50 art.bookDigest48
+  let bkDigest := digest50OfBytes art.bookDigest48 art.bookDigest48_length
   let methodTable : List MethodEntry := art.ops.map fun op =>
     { selector := op.selector
       circuit := bkDigest
@@ -334,7 +347,7 @@ syntax (name := pcConfigItem)  ident " := " term : pcItem
 
 /-- Declarative Lean 4 `protocol_class` command elaborating named state fields, named
 `DRGLINK/BUS/v1` ports, `@confluent`/`@ordered` operations, and mandatory single `floor` exit
-directly into a validated `SVB6` `SemDsl` region book (`SemBook`), canonical
+directly into a validated `SVB7` `SemDsl` region book (`SemBook`), canonical
 `ProtocolStatementLayout`, and kernel theorem `<Class>.spec_valid`. -/
 syntax (name := protocolClassCmd) (Lean.Parser.Command.docComment)?
   "protocol_class " ident " where" sepByIndentSemicolon(pcItem) : command
@@ -662,6 +675,7 @@ private def elabModalityIdent (m : TSyntax `ident) : CommandElabM (OpModality ×
         semBook := $semBookId:ident
         semBookBytes := $semBytesId:ident
         bookDigest48 := $bookDigId:ident
+        bookDigest48_length := PanZk.Bushel.ProtocolClass.bookDigest_length _
         statementLayout := $layoutId:ident))
     elabCommand (← `(command|
       theorem $specValidId:ident :
@@ -907,7 +921,7 @@ theorem TokenHookEscrow.settle_circuit_sound (w : Nat → BitVec 64)
     (TokenHookEscrow.settle_wp (w wArg0) (w wArg1))).2
 
 /-- Host-composed `TokenHookEscrow` settlement acceptance: requires both the
-compiled `SVB6` region succeeding (returning exact `nextState` and emitting `hook_port`) AND a
+compiled `SVB7` region succeeding (returning exact `nextState` and emitting `hook_port`) AND a
 real verified `VerifiedIssuerHookDischarge` matching the class policy's hook digest, schema,
 `DrgLinkPort`, `actionDigest`, and `delta` (zero caller-controlled `hookOk` booleans). -/
 def TokenHookEscrow.HostSettleAccepted {Proof : Type} (verify : HookVerifier Proof)
@@ -973,10 +987,9 @@ theorem TokenHookEscrow.floor_exit_circuit_sound (w : Nat → BitVec 64)
       sem_vcgen
       exact ⟨by simp_all [TokenHookEscrow.State.unpack], by simp_all [TokenHookEscrow.State.unpack]⟩)).2
 
-/-- Negative tooth:
-Closing `C4`: call #1 settles `delta = 250` on `budget = 400, settled = 0` and returns the exact
+/-- Call #1 settles `delta = 250` on `budget = 400, settled = 0` and returns the exact
 updated packed post-state `r1.ret`; feeding `r1.ret` directly into call #2 (`delta = 250`,
-total `500 > 400`) strictly traps (`r2.status ≠ 0#64`). -/
+total `500 > 400`) traps (`r2.status ≠ 0#64`). -/
 #tooth tooth_tokenHookEscrow_sequential_overdraw_traps :
     ∀ (fuel1 fuel2 : BitVec 64) (rs1 rs2 : List Reply),
       let st0 := TokenHookEscrow.State.pack { budget := 400#64, settled := 0#64, notifyBadge := 5#64 }
@@ -995,9 +1008,8 @@ total `500 > 400`) strictly traps (`r2.status ≠ 0#64`). -/
   rw [hUnp1.1, hUnp1.2.1, hBud0, hSet0, hDel] at hCap2
   exact absurd hCap2 (by decide)
 
-/-- Negative tooth:
-Closing `H2`: even when the `SVB6` region succeeds, `TokenHookEscrow.HostSettleAccepted`
-strictly rejects any settlement for a hook-pinned asset that lacks a verified
+/-- Even when the `SVB7` region succeeds, `TokenHookEscrow.HostSettleAccepted`
+rejects any settlement for a hook-pinned asset that lacks a verified
 `VerifiedIssuerHookDischarge`. -/
 #tooth tooth_tokenHookEscrow_missing_hook_proof_rejected :
     ∀ (Proof : Type) (verify : HookVerifier Proof) (asset : AssetId)
@@ -1013,8 +1025,7 @@ strictly rejects any settlement for a hook-pinned asset that lacks a verified
   obtain ⟨h, hm, _⟩ := hHook hookDigest TokenHookEscrow.port_hook_port.schemaId rfl
   cases hm
 
-/-- Negative tooth:
-Attempting to settle `delta = 401` on `budget = 500, settled = 100` traps `TokenHookEscrow.settle`. -/
+/-- Attempting to settle `delta = 401` on `budget = 500, settled = 100` traps `TokenHookEscrow.settle`. -/
 #tooth tooth_tokenHookEscrow_overdraw_traps :
     ∀ (fuelIn : BitVec 64) (rs : List Reply),
       let st := TokenHookEscrow.State.pack { budget := 500#64, settled := 100#64, notifyBadge := 0#64 }
@@ -1030,8 +1041,8 @@ Attempting to settle `delta = 401` on `budget = 500, settled = 100` traps `Token
 
 /-! ## 4. Showcase Class 2: `PromiseStreamAgent` (Non-Blocking Multi-Soonvar Reactive Agent) -/
 
-/-- Packed command word for `PromiseStreamAgent.resolve_hole` (closing `H8` — no caller-supplied
-expiry. Deadline lives in cell state `deadlineEra`, and `soonBit` must be strictly one-hot):
+/-- Packed command word for `PromiseStreamAgent.resolve_hole`. The deadline is the cell state's
+`deadlineEra`, not the caller's, and `holeBit` must be one-hot:
 - `holeBit` (`16` bits): strictly ONE-HOT soonvar bit (`x ≠ 0 ∧ (x &&& (x - 1)) = 0`)
 - `nowEraLow` (`16` bits): host-authenticated verified anchor era (`≤ st.deadlineEra`)
 - `reserved` (`32` bits): must be `0` -/
@@ -1320,9 +1331,9 @@ theorem PromiseStreamAgent.resolve_circuit_sound (w : Nat → BitVec 64)
     (fun ret log => PromiseStreamAgent.ResolveSpec (w wArg0) (w wArg1) ret log)
     (PromiseStreamAgent.resolve_wp (w wArg0) (w wArg1))).2
 
-/-- Host-composed `PromiseStreamAgent` resolution acceptance (closing `H8` full 64-bit `AuthCtx.verifiedEra`
-binding — prevents 16-bit high-word truncation AND caller-forged `nowEraLow`):
-requires `ctx.verifiedEra.toNat < 2 ^ 16`, `cmd.nowEraLow = ctx.verifiedEra`, and region acceptance. -/
+/-- Host-composed `PromiseStreamAgent` resolution acceptance. The 16-bit `nowEraLow` of the command is the
+whole 64-bit `AuthCtx.verifiedEra`, so neither a truncated nor a caller-chosen era passes. It requires
+`ctx.verifiedEra.toNat < 2 ^ 16`, `cmd.nowEraLow = ctx.verifiedEra` and region acceptance. -/
 def PromiseStreamAgent.HostResolveAccepted (ctx : AuthCtx) (stRaw cmdRaw fuelIn : BitVec 64)
     (rs : List Reply) : Prop :=
   ctx.verifiedEra.toNat < 2 ^ 16 ∧
@@ -1404,8 +1415,7 @@ theorem PromiseStreamAgent.notify_eval_sound (stRaw sigRaw fuelIn : BitVec 64) (
   sem_vcgen
   exact ⟨by simp_all [NotifyBadgeCmd.padOk], by simp_all [NotifyBadgeCmd.unpack], by simp_all⟩
 
-/-- Negative tooth:
-Closing `H8`: presenting a multi-bit mask (`holeBit = 0x0003#64`) traps `resolve_hole` even when
+/-- Presenting a multi-bit mask (`holeBit = 0x0003#64`) traps `resolve_hole` even when
 both bits are open and fresh. -/
 #tooth tooth_promiseStreamAgent_multibit_mask_traps :
     ∀ (fuelIn : BitVec 64) (rs : List Reply),
@@ -1419,9 +1429,8 @@ both bits are open and fresh. -/
   rw [hb] at hOneHot
   exact absurd hOneHot (by decide)
 
-/-- Negative tooth:
-Closing `C4`: call #1 resolves `holeBit = 0x0002#64` and returns exact packed `r1.ret`; feeding
-`r1.ret` directly into call #2 with `holeBit = 0x0002#64` strictly traps. -/
+/-- Call #1 resolves `holeBit = 0x0002#64` and returns exact packed `r1.ret`; feeding
+`r1.ret` directly into call #2 with `holeBit = 0x0002#64` traps. -/
 #tooth tooth_promiseStreamAgent_sequential_double_resolve_traps :
     ∀ (fuel1 fuel2 : BitVec 64) (rs1 rs2 : List Reply),
       let st0 := PromiseStreamAgent.State.pack
@@ -1440,8 +1449,7 @@ Closing `C4`: call #1 resolves `holeBit = 0x0002#64` and returns exact packed `r
   rw [hUnp1.2.1, hR0, hB] at hFresh2
   exact absurd hFresh2 (by decide)
 
-/-- Negative tooth:
-Attempting to resolve past on-state `deadlineEra` (`nowEraLow = 25 > deadlineEra = 20`) traps. -/
+/-- Attempting to resolve past on-state `deadlineEra` (`nowEraLow = 25 > deadlineEra = 20`) traps. -/
 #tooth tooth_promiseStreamAgent_expired_hole_traps :
     ∀ (fuelIn : BitVec 64) (rs : List Reply),
       let st := PromiseStreamAgent.State.pack
@@ -1455,9 +1463,8 @@ Attempting to resolve past on-state `deadlineEra` (`nowEraLow = 25 > deadlineEra
   rw [h1, h2] at hexp
   exact absurd hexp (by decide)
 
-/-- Negative tooth:
-Closing `H8`: an `AuthCtx` whose verified era has high bits (`0x10005#64`, truncating to `5 ≤ 20`)
-is strictly rejected by `HostResolveAccepted`. -/
+/-- An `AuthCtx` whose verified era has high bits (`0x10005#64`, truncating to `5 ≤ 20`)
+is rejected by `HostResolveAccepted`. -/
 #tooth tooth_promiseStreamAgent_highbit_era_rejected :
     ∀ (stRaw cmdRaw fuelIn : BitVec 64) (rs : List Reply),
       let ctx := AuthCtx.self 1#64 ⟨10#64, ObjectName.index 1#64⟩ 0x10005#64
@@ -1465,8 +1472,7 @@ is strictly rejected by `HostResolveAccepted`. -/
   intro stRaw cmdRaw fuelIn rs ctx hAcc
   exact absurd hAcc.1 (by decide)
 
-/-- Negative tooth:
-Closing `H9`: `drain_expired_holes` strictly traps when `nowEraLow ≤ st.deadlineEra`. -/
+/-- `drain_expired_holes` traps when `nowEraLow ≤ st.deadlineEra`. -/
 #tooth tooth_promiseStreamAgent_drain_nonexpired_traps :
     ∀ (fuelIn : BitVec 64) (rs : List Reply),
       let st := PromiseStreamAgent.State.pack
@@ -1480,10 +1486,9 @@ Closing `H9`: `drain_expired_holes` strictly traps when `nowEraLow ≤ st.deadli
   rw [h1, h2] at hExp
   exact absurd hExp (by decide)
 
-/-- Negative tooth:
-Closing `H9`: after `drain_expired_holes` succeeds on an expired open bit `0x0001#64`, any
+/-- After `drain_expired_holes` succeeds on an expired open bit `0x0001#64`, any
 already-resolved bit (`0x0004#64`) remains set in `resolvedHoles`, so attempting to re-resolve
-`0x0004#64` strictly traps. -/
+`0x0004#64` traps. -/
 #tooth tooth_promiseStreamAgent_drain_preserves_resolved_replay_bits :
     ∀ (fuel1 fuel2 : BitVec 64) (rs1 rs2 : List Reply),
       let st0 := PromiseStreamAgent.State.pack
@@ -1502,8 +1507,7 @@ already-resolved bit (`0x0004#64`) remains set in `resolvedHoles`, so attempting
   rw [hVal] at hRes2
   exact absurd hRes2 (by decide)
 
-/-- Negative tooth:
-Closing `H4`: an always-trapping floor region fails `FloorRegionLive` even if a caller
+/-- An always-trapping floor region fails `FloorRegionLive` even if a caller
 sticks its digest into `MetaState.floorSpec`. -/
 def alwaysTrapFloorSrc : SemSrc :=
   SemM.region 0 "AlwaysTrap.floor" 1 (do
@@ -1522,8 +1526,7 @@ def alwaysTrapFloorSrc : SemSrc :=
       (fun V _ _ _ _ => by sem_vcgen) hok).2
   exact absurd hEq (by decide)
 
-/-- Negative tooth:
-Closing `H7`: `validateProtocolClassSpec` rejects missing floor, multiple floors, >64 state bits,
+/-- `validateProtocolClassSpec` rejects missing floor, multiple floors, >64 state bits,
 duplicate selectors with distinct op names, duplicate port schemas, and bad `exitMethodBit`. -/
 #tooth tooth_protocolClass_validate_rejects_bad_specs :
     (validateProtocolClassSpec

@@ -229,14 +229,14 @@ def wiring : Parse Wiring := do
          stridedZeros, slices }
 
 /-- The shape's words, then, for a child of any statement, the exports word of the free words' bits and the places of
-those words among `fixedWords`. `words` is the number of words of a field value of the proof. -/
+those words among `fixedWords`, each once. `words` is the number of words of a field value of the proof. -/
 def parse (words : Nat) (ps : List Nat) : Option Wiring :=
   match wiring.run ps with
   | some (W, []) => if W.ok then some W else none
   | some (W, bitsAt :: free) =>
     -- The free words lie on whole words of the header, in whole windows of a field value.
     if W.ok && !W.legacyFlat && W.equal.isEmpty && W.fixed.isEmpty && free.all (· < W.fixedWords.length) &&
-        words ≤ 2 * W.fixedWords.length then some { W with free, bitsAt } else none
+        decide free.Nodup && words ≤ 2 * W.fixedWords.length then some { W with free, bitsAt } else none
   | _ => none
 
 /-! ## The header -/

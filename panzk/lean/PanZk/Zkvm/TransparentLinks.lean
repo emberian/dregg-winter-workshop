@@ -142,12 +142,13 @@ def Link.chunkShift (L : Link) (i : Nat) : Nat := (L.widths.take i).sum
 def Link.rowDegree (L : Link) : Nat := max (L.widths.length + 2) 3
 
 /-- What `PointerLinkCo::check` and `LinkTarget::fits` require of a shape, and
-what `PointerLinkCo::new` makes of the widths. -/
+what `PointerLinkCo::new` makes of the widths. The widths do not increase, which aligns each chunk in the
+pointer word (`TransparentLinksSound.shapeOf_valid`). -/
 def Link.ok (L : Link) : Bool :=
   let w := L.entryVars
   let seg := fun (s : Seg) => s.vars ≤ L.bitVars && s.sel < 2 ^ (L.bitVars - s.vars)
   !L.parts.isEmpty && !L.hosts.isEmpty && !L.widths.isEmpty && w ≤ 32
-    && L.widths.sum == w && L.widths.all (· ≤ 6) && (L.widths.map (2 ^ ·)).sum ≤ 64
+    && L.widths.sum == w && L.widths.all (· ≤ 6) && decide (L.widths.Pairwise fun a b => b ≤ a) && (L.widths.map (2 ^ ·)).sum ≤ 64
     && L.parts.all (fun p =>
       seg p.seg && 6 ≤ p.slotVars && p.slotVars + p.entryVars ≤ p.seg.vars && !p.columns.isEmpty
         && p.columns.length == L.ncols

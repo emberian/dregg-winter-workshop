@@ -79,6 +79,8 @@ pub enum DefeasibleIntentError {
     OutcomeNotOk(SemOutcome),
     BusCommitMismatch,
     PermanentlyBlocked(PermanentBlockReason),
+    /// The world does not admit the policy the maker signed.
+    PolicyNotAdmitted,
     InvalidMerkleWitness(&'static str),
     RegistryError(&'static str),
 }
@@ -568,7 +570,8 @@ pub struct IntentionRef {
     pub note_cm: [u8; 32],
     pub leaf_idx: u32,
     pub nullifier: [u8; 32],
-    pub policy_digest: [u8; 32],
+    /// Digest of the policy's book ([`SemVmProgram::book_digest`]).
+    pub policy_digest: BinDigest,
     pub cap_id: [u8; 32],
     pub reg_slot: usize,
     pub expiry_slot: u64,
@@ -578,7 +581,7 @@ pub struct IntentionRef {
 impl IntentionRef {
     /// Cryptographic digest authorized once by the maker (`TurboSHAKE256("DRGINT/REF/v1" || ...)`).
     pub fn maker_auth_digest(&self) -> [u8; 32] {
-        let mut msg = Vec::with_capacity(INTENTION_REF_DOMAIN.len() + 32 * 4 + 32);
+        let mut msg = Vec::with_capacity(INTENTION_REF_DOMAIN.len() + 32 * 3 + 48 + 8 * 4);
         msg.extend_from_slice(INTENTION_REF_DOMAIN);
         msg.extend_from_slice(&self.note_cm);
         msg.extend_from_slice(&u64::from(self.leaf_idx).to_le_bytes());
@@ -704,6 +707,8 @@ pub struct ShieldedWorld {
     pub reg_tree: RegQuadTree,
     pub reg_cap_ids: BTreeMap<usize, ([u8; 32], bool)>,
     pub spent_nullifiers: BTreeSet<[u8; 32]>,
+    /// Digests of the policy books a pin may name (`admittedPolicies` in Lean).
+    pub admitted_policies: BTreeSet<BinDigest>,
     pub now_slot: u64,
 }
 
@@ -716,6 +721,7 @@ impl ShieldedWorld {
             reg_tree: RegQuadTree::new(reg_depth),
             reg_cap_ids: BTreeMap::new(),
             spent_nullifiers: BTreeSet::new(),
+            admitted_policies: BTreeSet::new(),
             now_slot,
         }
     }
@@ -753,6 +759,16 @@ impl ShieldedWorld {
             .set_leaf(reg_slot, leaf)
             .map_err(|_| DefeasibleIntentError::RegistryError("reg_slot out of range"))?;
         Ok(self.reg_tree.root())
+    }
+
+    /// Admit a policy book; pins that name it can then be anchored.
+    pub fn admit_policy(&mut self, book_digest: BinDigest) {
+        self.admitted_policies.insert(book_digest);
+    }
+
+    /// Withdraw a policy book. Pins that name it are refused until it is admitted again.
+    pub fn withdraw_policy(&mut self, book_digest: &BinDigest) {
+        self.admitted_policies.remove(book_digest);
     }
 
     /// Monotonically record a spent nullifier (irreversible!).
@@ -900,7 +916,7 @@ pub fn renew_pin(
 }
 
 /// Verify that `pin` is admissible against `world`:
-/// unspent, unexpired, valid `DRGPOOL5` leaf Merkle opening to `world.pool_tree.root()`,
+/// unspent, unexpired, signed under an admitted policy, valid `DRGPOOL5` leaf Merkle opening to `world.pool_tree.root()`,
 /// and valid active (`flag = 0`) capability non-revocation opening to `world.reg_tree.root()`.
 pub fn verify_pin_admissible(
     world: &ShieldedWorld,
@@ -911,6 +927,9 @@ pub fn verify_pin_admissible(
     }
     if let Some(reason) = world.permanent_block(&pin.intention_ref) {
         return Err(DefeasibleIntentError::PermanentlyBlocked(reason));
+    }
+    if !world.admitted_policies.contains(&pin.intention_ref.policy_digest) {
+        return Err(DefeasibleIntentError::PolicyNotAdmitted);
     }
     let live_pool_root = world.pool_tree.root();
     if pin.pool_root != live_pool_root
@@ -1474,12 +1493,14 @@ mod tests {
         let reg_slot = 7usize;
         world.register_cap(reg_slot, cap_id).unwrap();
 
+        let policy_digest = *pinned_defeasible_policy_program().unwrap().book_digest();
+        world.admit_policy(policy_digest);
         // Maker authorizes `IntentionRef` ONCE at slot 100 (root0).
         let intention_ref = IntentionRef {
             note_cm,
             leaf_idx,
             nullifier,
-            policy_digest: [0x55u8; 32],
+            policy_digest,
             cap_id,
             reg_slot,
             expiry_slot: 500,
@@ -1589,13 +1610,26 @@ mod tests {
             note_cm: note.commitment(),
             leaf_idx,
             nullifier: [0x77u8; 32],
-            policy_digest: [0x66u8; 32],
+            policy_digest: [0x66u8; 48],
             cap_id,
             reg_slot: 3,
             expiry_slot: 200,
             nonce: 9,
         };
+        assert_eq!(
+            base_world.anchor_pin(intention_ref.clone()),
+            Err(DefeasibleIntentError::PolicyNotAdmitted)
+        );
+        base_world.admit_policy(intention_ref.policy_digest);
         let pin = base_world.anchor_pin(intention_ref).unwrap();
+
+        // Withdrawing the policy refuses the pin, and admitting it again restores it.
+        let mut w_pol = base_world.clone();
+        w_pol.withdraw_policy(&pin.intention_ref.policy_digest);
+        assert_eq!(verify_pin_admissible(&w_pol, &pin), Err(DefeasibleIntentError::PolicyNotAdmitted));
+        assert_eq!(renew_pin(&w_pol, &pin), Err(DefeasibleIntentError::PolicyNotAdmitted));
+        w_pol.admit_policy(pin.intention_ref.policy_digest);
+        verify_pin_admissible(&w_pol, &pin).unwrap();
 
         // 1. Spent nullifier is permanently irreversible even after new deposits!
         let mut w_spent = base_world.clone();

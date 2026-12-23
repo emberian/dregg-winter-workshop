@@ -1789,8 +1789,7 @@ theorem proven_claim_unrefuted {Vk : Type} [DecidableEq Vk] {H : Commit} {cfg : 
     (Broken H Q ∨ ∃ c : Claim P, c.start = cl.preState ∧ Honest H cfg be c ∧
       c.steps.map (·.2) = (FixedPointTree.recFold selfVk out u cl cs).leafTransitions.map (·.2) ∧
       ∀ i t, refutes H cfg be c.start c.steps i t = true → Broken H (hashed t ++ Q)) := by
-  obtain ⟨_, sound⟩ := fixed_point_semvm_verifier_sound (.recFold selfVk out u cl cs)
-  obtain ⟨all, chain⟩ := sound selfVk out u cl cs rfl verified
+  obtain ⟨all, chain⟩ := fixed_point_semvm_verifier_sound verified
   refine ⟨all, ?_⟩
   rcases honest_of_chain chain leaves with br | ⟨s, steps, e, r, hs, sub⟩
   · exact .inl br

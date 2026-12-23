@@ -280,11 +280,11 @@ def compile (ctxt : Context) (prog : PanProg) : CrepProg :=
           .Dec (n + 1) pc (.Dec (n + 2) lc (.Dec (n + 3) pc' (.Dec (n + 4) lc'
             (.ExtCall function (n + 1) (n + 2) (n + 3) (n + 4)))))
       | _, _, _, _, _, _, _, _ => .Skip
-  | .ShMemStore size value addr =>
-      match compileExp ctxt value, compileExp ctxt addr with
-      | (e :: _, _), (a :: _, _) =>
-          let n := (varExp e).foldl max 0
-          .Dec (n + 1) a (.ShMem (storeOp size) (n + 1) e)
+  | .ShMemStore size addr value =>
+      match compileExp ctxt addr, compileExp ctxt value with
+      | (a :: _, _), (v :: _, _) =>
+          let n := (varExp a).foldl max 0
+          .Dec (n + 1) v (.ShMem (storeOp size) (n + 1) a)
       | _, _ => .Skip
   | .ShMemLoad size .Local name addr =>
       match compileExp ctxt addr with
@@ -308,6 +308,18 @@ where
     | .OpW => .Store
     | .Op32 => .Store32
 end
+
+/-- A shared-memory store compiles the value into a fresh register and leaves the address as the
+address expression of `Crep.Prog.ShMem`, whose register argument is the stored word. The register is
+above every variable of the address, so binding it does not change what the address evaluates to.
+This is `pan_to_crep`'s `ShMemStore` clause. -/
+theorem compile_shMemStore (ctxt : Context) (size : Pan.OpSize) (addr value : PanExp)
+    (a v : CrepExp) (as vs : List CrepExp) (sa sv : Pan.Shape)
+    (ha : compileExp ctxt addr = (a :: as, sa)) (hv : compileExp ctxt value = (v :: vs, sv)) :
+    compile ctxt (.ShMemStore size addr value) =
+      .Dec ((varExp a).foldl max 0 + 1) v
+        (.ShMem (compile.storeOp size) ((varExp a).foldl max 0 + 1) a) := by
+  rw [compile, ha, hv]
 
 def expIds : PanProg → List Name
   | .Raise event _ => [event]

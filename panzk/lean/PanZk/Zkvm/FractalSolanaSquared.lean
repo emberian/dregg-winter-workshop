@@ -142,20 +142,19 @@ theorem fractalTree_leaves : ∀ (k lo : Nat),
     omega
 
 /-- **Nested settlement.** For every depth `k + 1`, the binary settlement tree of `2 ^ (k + 1)`
-batches has a 15-word root statement, depth `k + 1`, one leaf per batch, every leaf run under
+batches has depth `k + 1`, one leaf per batch, every leaf run under
 `leafVk` with outcome `Ok` and the budget's plan guard, and leaf transitions that compose from the
 first frontier to the last. -/
 theorem fractal_settlement_sound (hplan : uniformPlanGuard budget plan = true) (k lo : Nat) :
     let t := fractalTree selfVk leafVk budget plan s (k + 1) lo
-    t.publicStatementArityWords = 15 ∧ t.depth = k + 1 ∧
+    t.depth = k + 1 ∧
     t.leafTransitions.length = 2 ^ (k + 1) ∧
     FixedPointTree.AllLeavesSound leafVk budget t ∧
     ChainTransitions t.leafTransitions (s lo) (s (lo + 2 ^ (k + 1))) := by
   intro t
-  have h := (fixed_point_semvm_verifier_sound t).2 selfVk 0 plan
-    ⟨selfVk, leafVk, budget, s lo, s (lo + 2 ^ (k + 1))⟩ _ rfl
+  have h := fixed_point_semvm_verifier_sound
     (fractalTree_verified selfVk leafVk budget plan s hplan (k + 1) lo)
-  exact ⟨rfl, fractalTree_depth selfVk leafVk budget plan s (k + 1) lo,
+  exact ⟨fractalTree_depth selfVk leafVk budget plan s (k + 1) lo,
     fractalTree_leaves selfVk leafVk budget plan s (k + 1) lo, h.1, h.2⟩
 
 /-- The deployed `Qrom148` plan at `2^20` bit variables passes the guard, so the nested settlement
@@ -166,7 +165,7 @@ theorem fractal_settlement_qrom148 (k lo : Nat) :
     FixedPointTree.AllLeavesSound leafVk FixedPointSecurityBudget.qrom148Cone20 t ∧
     ChainTransitions t.leafTransitions (s lo) (s (lo + 2 ^ (k + 1))) :=
   let h := fractal_settlement_sound selfVk leafVk _ _ s qrom148UniformPlan20_passes k lo
-  ⟨h.2.2.2.1, h.2.2.2.2⟩
+  ⟨h.2.2.1, h.2.2.2⟩
 
 end Nesting
 

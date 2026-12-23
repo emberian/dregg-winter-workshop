@@ -327,6 +327,7 @@ import PanZk.ZkLean.SemVmBookPins
 import PanZk.ZkLean.SemVmBookTraps
 import PanZk.ZkLean.SemVmBookLeafBounds
 import PanZk.ZkLean.SemVmBookSound
+import PanZk.ZkLean.CertValidator
 import PanZk.ZkLean.ClosureNbeAndPropErasure
 import PanZk.ZkLean.SpineCut
 import PanZk.ZkLean.SharedCert

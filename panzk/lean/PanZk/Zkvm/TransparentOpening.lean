@@ -66,13 +66,14 @@ def paramsWordsOf (desc : List Nat) : List (BitVec 64) :=
 `[version, bitVars, logInvRate, queries, target, powBits, finalVars, encoding, 2^d0, stages, folds..]`:
 among the rows of its width in every destination tier (`BinPcsVerify.descriptorRows`), with the
 descriptor's number of queries, the first whose descriptor (merged encoding, TurboSHAKE256 at the
-row's digest width) is `desc`, else the first `qrom128` row whose descriptor with `desc`'s target
-tag is `desc` (a `Qrom148` opening on its `Qrom128` row's folds). -/
+row's digest width) is `desc`, else the first `qrom128` row whose descriptor with the `Qrom148`
+target tag is `desc` (a `Qrom148` opening on its `Qrom128` row's folds). A descriptor of any other target
+must be a row's own. -/
 def openingRow (desc : List Nat) : Option Row :=
   let cands := (Dsig.Spine.BinPcsVerify.descriptorRows.filter fun r => r.bitVars == desc.getD 1 0).map
     fun r => { r with queries := desc.getD 3 0 }
   (cands.find? fun r => descriptorWordsEnc r .merged == desc) <|>
-    cands.find? fun r => r.target == .qrom128 && (descriptorWordsEnc r .merged).set 4 (desc.getD 4 0) == desc
+    cands.find? fun r => r.target == .qrom128 && (descriptorWordsEnc r .merged).set 4 (Dsig.Spine.BinPcsVerify.tag .qrom148) == desc
 
 /-- The opening's transcript plan: one claim, resuming from an aligned state. -/
 def openingPlan (r : Row) : TxPlan := txPlan r (.bound .merged) 1

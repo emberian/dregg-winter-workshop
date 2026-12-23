@@ -1,39 +1,30 @@
 import PanZk.ZkLean.SemVmBookSoundBase
 
 /-!
-# `PanZk.ZkLean.CertValidator`: Executable & Kernel-Proved `.zolean` Statement Translation Validator
+# `PanZk.ZkLean.CertValidator`: a checker for the statement of a `.zolean` certificate
 
-Eliminates untrusted Rust `zolean_export.rs` from the `.zolean` theorem-statement and inductive-header
-trusted computing base (TCB), and enables **ZK-Certified Extractable Software Supply Chains** where
-a binary/AST artifact + `.zolean` safety proof verify against a Lean `SafetySpec` with zero exporter
-trust:
+A `.zolean` certificate names its statement by digests that the Rust exporter computes. This module
+recomputes them from declarations the Lean kernel checker accepts, so the exporter need not be trusted
+for what the certificate states.
 
-1. **Exact Executable Holographic Commitment Mirror (`ZoleanTargetTriple`):**
-   Computes the exact 48-byte (`Digest48`) `(envRoot, goalExprHash, trustedInductivesDigest)` triple
-   matching `HolographicEnv::build` and `ZoleanWitness::compute_goal_hash` in `panzk-zkvm`:
-   - `ZoleanEnvEntry.leafHash`: all 5 holographic `ZLENVLF1` Merkle leaf formats (`DeclTyping`,
-     `DeclDelta`, `RecRuleSchema`, `NatConfig`, `OpaqueSubterm`), with an explicit ban on synthetic
-     `ZoleanDeclKind.axiomDecl` entries (`isSyntheticAxiomFree = true`);
-   - `buildMerkleSubtree`: deterministic bottom-up binary Merkle tree of depth `d` covering
-     `entries` padded with `zeroHash256`;
-   - `computeEnvRoot48`, `computeGoalHash48`, and `computeInductivesDigest48`.
-2. **Kernel-Checked Inductive & Declaration Replay (`replayValidatedDecls`):**
-   Replays a list of `ValidatedDecl` steps through `PanZk.ZkLean.checkDecl` (which enforces strict
-   positivity, universe fit, `smallOnlyOf` large-elimination guards, and kernel-synthesized recursors
-   via `synthBlock`!) and `PanZk.ZkLean.SemVmBook.admitStdAxiom` (the 3-constructor `{propext,
-   Classical.choice, Quot.sound}` whitelist, provably excluding `sorryAx`).
-3. **Holographic Entry Denotation & Supply-Chain Normal-Form Gate (`validateZoleanTarget`,
-   `validateSupplyChainCert`):**
-   Verifies that every `ZoleanEnvEntry` in the committed table denotes a genuine declaration of the
-   kernel-checked `Env`, that `goalExpr` is a closed proposition (`HasType ⟨env, []⟩ [] goalExpr (.sort u)`
-   with `Level.isZero u = true`), and for software supply chains (`SafetySpec artifactCode`), that
-   `artifactCode` is a closed constructor normal form (`isCtorNF env artifactCode = true`, Fable `T3`).
-4. **Mechanized Soundness & Adversarial Teeth (`#assert_std_axioms`):**
-   - `validateZoleanTarget_sound` (with trace-scoped `SpongeInjOn H Q` statement uniqueness and
-     kernel-synthesized recursor provenance `AllRecursorsSynthesized`);
-   - `validateSupplyChainCert_sound` (zero-exporter-trust extractable software supply chain theorem);
-   - `tooth_synthetic_axiom_entry_rejected`, `tooth_unnormalized_supply_chain_code_rejected`, and
-     `tooth_mismatched_goal_hash_rejected`.
+1. **The target (`ZoleanTargetTriple`).** Three 48-byte digests of the environment table, the goal and
+   the inductive declarations.
+   - `ZoleanEnvEntry.leafHash` hashes the five `ZLENVLF1` leaf kinds (`DeclTyping`, `DeclDelta`,
+     `RecRuleSchema`, `NatConfig`, `OpaqueSubterm`). `computeEnvRoot48` and `computeGoalHash48` follow
+     `HolographicEnv::build` and `ZoleanWitness::compute_goal_hash` in `panzk-zkvm`.
+   - `computeInductivesDigest48` chains the leaf hashes of the inductive, constructor and recursor
+     entries, carrying the whole 256-bit state. Only this module computes it. Two tables with equal
+     digests have the same such leaves in the same order, or two of the blocks hashed collide
+     (`computeInductivesDigest48_binding`).
+2. **Replay (`replayValidatedDecls`).** Each `ValidatedDecl` goes through `PanZk.ZkLean.checkDecl`
+   (positivity, universes, the large-elimination guard `smallOnlyOf`, recursors synthesized by
+   `synthBlock`) or `SemVmBook.admitStdAxiom` (`propext`, `Classical.choice`, `Quot.sound`).
+3. **The validators.** `validateZoleanTarget` checks that every table entry denotes a declaration of the
+   replayed environment, that no entry is a synthetic axiom, that the goal is a closed proposition, and
+   that the three digests are the target's. `validateSupplyChainCert` does so for a goal
+   `SafetySpec artifactCode` and also requires `artifactCode` to be a closed constructor normal form.
+4. **Soundness.** `validateZoleanTarget_sound`, `validateSupplyChainCert_sound`, and the `tooth_*`
+   theorems, each of which names an input the validators refuse.
 -/
 
 namespace PanZk.ZkLean.CertValidator
@@ -49,7 +40,7 @@ set_option autoImplicit false
 /-- Domain tag `"ZLINDDG1"` for the 48-byte `trusted_inductives_digest` sponge chain. -/
 def domIndDigest : BitVec 64 := 0x5A4C494E44444731#64
 
-/-- Declaration kind byte matching `ZoleanDeclKind` in `zolean.rs:379-386`. -/
+/-- Declaration kind byte matching `ZoleanDeclKind` in `zolean.rs`. -/
 inductive ZoleanDeclKind where
   | axiomDecl
   | defn
@@ -71,7 +62,7 @@ def ZoleanDeclKind.isInductiveHeader : ZoleanDeclKind → Bool
   | .inductiveTy | .ctor | .recursor => true
   | _ => false
 
-/-- Holographic Merkle leaf entry matching `ZoleanEnvEntry` in `zolean.rs:417-457`. -/
+/-- Holographic Merkle leaf entry matching `ZoleanEnvEntry` in `zolean.rs`. -/
 inductive ZoleanEnvEntry where
   | declTyping (constId : Nat) (numUs : Nat) (declKind : ZoleanDeclKind) (rawHash : Hash256)
   | declDelta (constId : Nat) (numUs : Nat) (rawHash : Hash256)
@@ -81,7 +72,7 @@ inductive ZoleanEnvEntry where
   | opaqueSubterm (summaryLo32 : BitVec 64) (eh : Hash256)
   deriving DecidableEq, Repr, Inhabited
 
-/-- Exact 256-bit `ZLENVLF1` leaf hash matching `ZoleanEnvEntry::leaf_hash` in `zolean.rs:460-528`. -/
+/-- 256-bit `ZLENVLF1` leaf hash matching `ZoleanEnvEntry::leaf_hash` in `zolean.rs`. -/
 def ZoleanEnvEntry.leafHash (H : Sponge64) : ZoleanEnvEntry → Hash256
   | .declTyping constId numUs dk rh =>
       let metaWord := (BitVec.ofNat 64 numUs &&& 0xFF#64) ||| (dk.toByte <<< 8)
@@ -117,7 +108,7 @@ def ZoleanEnvEntry.isInductiveSlice : ZoleanEnvEntry → Bool
   | _                    => false
 
 /-- Build a binary `MerkleTree H d` over `[base .. base + 2^d)` reading `leaves[i]` (padded with
-`zeroHash256`), matching `MerkleTable::build` in `zolean.rs:139-161`. -/
+`zeroHash256`), matching `MerkleTable::build` in `zolean.rs`. -/
 def buildMerkleSubtree (H : Sponge64) (leaves : List Hash256) :
     (d : Nat) → (base : Nat) → MerkleTree H d
   | 0, base => .leaf (leaves.getD base zeroHash256)
@@ -153,7 +144,7 @@ def merkleDepthOf (n : Nat) : Nat :=
       | fuel' + 1 => go fuel' (d + 1)
   go 30 0
 
-/-- Exact 48-byte `env_root` commitment matching `HolographicEnv::build` in `zolean.rs:539-571`. -/
+/-- 48-byte `env_root` commitment matching `HolographicEnv::build` in `zolean.rs`. -/
 def computeEnvRoot48 (H : Sponge64) (entries : List ZoleanEnvEntry) : Digest48 :=
   let normEntries :=
     if entries.isEmpty then [ZoleanEnvEntry.opaqueSubterm 0#64 zeroHash256] else entries
@@ -168,26 +159,137 @@ def computeEnvRoot48 (H : Sponge64) (entries : List ZoleanEnvEntry) : Digest48 :
   let w5 := (hi.2.1 &&& 0xFFFFFFFFFFFFFF00#64) ||| (dBv &&& 0xFF#64)
   { lo := lo, w4 := hi.1, w5 := w5 }
 
-/-- Exact 48-byte `goal_expr_hash` matching `expr_hash_to_digest48` in `zolean.rs:3075-3077`. -/
+/-- 48-byte `goal_expr_hash` matching `expr_hash_to_digest48` in `zolean.rs`. -/
 def computeGoalHash48 (H : Sponge64) (env : Env) (goalExpr : Expr) : Digest48 :=
   let eh := exprHash H env goalExpr
   let hi := H (domZoleanGoal ^^^ 1#64, eh.1, eh.2.1, eh.2.2.1, eh.2.2.2, 0#64, 0#64, 0#64)
   { lo := eh, w4 := hi.1, w5 := hi.2.1 }
 
-/-- Canonical 48-byte `trusted_inductives_digest` folding all inductive/constructor/recursor
-headers and recursor `ι` rule schemas in `entries`. -/
+/-- The leaf hashes of the inductive, constructor and recursor entries, in table order. -/
+def inductiveLeaves (H : Sponge64) (entries : List ZoleanEnvEntry) : List Hash256 :=
+  (entries.filter ZoleanEnvEntry.isInductiveSlice).map (ZoleanEnvEntry.leafHash H)
+
+/-- First block of the chain: the number of leaves. -/
+def indInitBlock (n : Nat) : Block64 :=
+  (domIndDigest, 0#64, BitVec.ofNat 64 n, 0#64, 0#64, 0#64, 0#64, 0#64)
+
+/-- First of the two blocks that absorb a leaf: the whole state and the leaf's first two words. -/
+def indStepBlockA (acc leaf : Hash256) : Block64 :=
+  (domIndDigest ^^^ 2#64, acc.1, acc.2.1, acc.2.2.1, acc.2.2.2, leaf.1, leaf.2.1, 0#64)
+
+/-- Second block: the whole intermediate state and the leaf's last two words. -/
+def indStepBlockB (mid leaf : Hash256) : Block64 :=
+  (domIndDigest ^^^ 3#64, mid.1, mid.2.1, mid.2.2.1, mid.2.2.2, leaf.2.2.1, leaf.2.2.2, 0#64)
+
+/-- Absorb one leaf into the 256-bit state. A tag, a state and a leaf are nine words, so this takes two
+blocks. -/
+def indAbsorb (H : Sponge64) (acc leaf : Hash256) : Hash256 :=
+  H (indStepBlockB (H (indStepBlockA acc leaf)) leaf)
+
+/-- The blocks hashed while absorbing `leaves` from state `acc`. -/
+def indChainBlocks (H : Sponge64) : Hash256 → List Hash256 → List Block64
+  | _, [] => []
+  | acc, leaf :: rest =>
+      indStepBlockA acc leaf :: indStepBlockB (H (indStepBlockA acc leaf)) leaf ::
+        indChainBlocks H (indAbsorb H acc leaf) rest
+
+/-- The final 256-bit state of the chain over `leaves`. -/
+def indChain (H : Sponge64) (leaves : List Hash256) : Hash256 :=
+  leaves.foldl (indAbsorb H) (H (indInitBlock leaves.length))
+
+/-- The blocks `indChain` hashes. -/
+def indDigestBlocks (H : Sponge64) (leaves : List Hash256) : List Block64 :=
+  indInitBlock leaves.length :: indChainBlocks H (H (indInitBlock leaves.length)) leaves
+
+/-- 48-byte `trusted_inductives_digest` of the inductive, constructor and recursor headers and the
+recursor rule schemas in `entries`. Its first 32 bytes are the whole final state of the chain. -/
 def computeInductivesDigest48 (H : Sponge64) (entries : List ZoleanEnvEntry) : Digest48 :=
-  let indEntries := entries.filter ZoleanEnvEntry.isInductiveSlice
-  let step (acc : Hash256 × Nat) (e : ZoleanEnvEntry) : Hash256 × Nat :=
-    let lh := e.leafHash H
-    let next := H (domIndDigest, BitVec.ofNat 64 acc.2, acc.1.1, acc.1.2.1,
-      lh.1, lh.2.1, lh.2.2.1, lh.2.2.2)
-    (next, acc.2 + 1)
-  let init := H (domIndDigest, 0#64, BitVec.ofNat 64 indEntries.length, 0#64, 0#64, 0#64, 0#64, 0#64)
-  let (lo, cnt) := indEntries.foldl step (init, 1)
+  let leaves := inductiveLeaves H entries
+  let lo := indChain H leaves
   let hi := H (domIndDigest ^^^ 1#64, lo.1, lo.2.1, lo.2.2.1, lo.2.2.2,
-    BitVec.ofNat 64 cnt, BitVec.ofNat 64 indEntries.length, 0#64)
+    BitVec.ofNat 64 leaves.length, 0#64, 0#64)
   { lo := lo, w4 := hi.1, w5 := hi.2.1 }
+
+private theorem indChainBlocks_append (H : Sponge64) (leaf : Hash256) :
+    ∀ (l : List Hash256) (acc : Hash256),
+      indChainBlocks H acc (l ++ [leaf]) =
+        indChainBlocks H acc l ++
+          [indStepBlockA (l.foldl (indAbsorb H) acc) leaf,
+           indStepBlockB (H (indStepBlockA (l.foldl (indAbsorb H) acc) leaf)) leaf]
+  | [], _ => rfl
+  | x :: l, acc => by
+      simp only [List.cons_append, indChainBlocks, List.foldl_cons]
+      rw [indChainBlocks_append H leaf l]
+
+/-- One absorption is injective in the state and the leaf when the four blocks do not collide. -/
+theorem indAbsorb_inj_on {H : Sponge64} {Q : Block64 → Prop} (hInj : SpongeInjOn H Q)
+    {a₁ a₂ x₁ x₂ : Hash256}
+    (hA₁ : Q (indStepBlockA a₁ x₁)) (hB₁ : Q (indStepBlockB (H (indStepBlockA a₁ x₁)) x₁))
+    (hA₂ : Q (indStepBlockA a₂ x₂)) (hB₂ : Q (indStepBlockB (H (indStepBlockA a₂ x₂)) x₂))
+    (h : indAbsorb H a₁ x₁ = indAbsorb H a₂ x₂) : a₁ = a₂ ∧ x₁ = x₂ := by
+  have hB := hInj _ _ hB₁ hB₂ h
+  simp only [indStepBlockB, Prod.mk.injEq] at hB
+  obtain ⟨-, m0, m1, m2, m3, l2, l3, -⟩ := hB
+  have hA := hInj _ _ hA₁ hA₂ (Prod.ext m0 (Prod.ext m1 (Prod.ext m2 m3)))
+  simp only [indStepBlockA, Prod.mk.injEq] at hA
+  obtain ⟨-, s0, s1, s2, s3, l0, l1, -⟩ := hA
+  exact ⟨Prod.ext s0 (Prod.ext s1 (Prod.ext s2 s3)), Prod.ext l0 (Prod.ext l1 (Prod.ext l2 l3))⟩
+
+/-- An absorption never ends in an initial state when the blocks do not collide: their tags differ. -/
+private theorem indAbsorb_ne_init {H : Sponge64} {Q : Block64 → Prop} (hInj : SpongeInjOn H Q)
+    {a x : Hash256} {n : Nat} (hB : Q (indStepBlockB (H (indStepBlockA a x)) x))
+    (hI : Q (indInitBlock n)) (h : indAbsorb H a x = H (indInitBlock n)) : False := by
+  have hb := congrArg Prod.fst (hInj _ _ hB hI h)
+  exact absurd hb (by simp only [indStepBlockB, indInitBlock, domIndDigest]; decide)
+
+private theorem indChain_rev_inj {H : Sponge64} {Q : Block64 → Prop} (hInj : SpongeInjOn H Q)
+    {n₁ n₂ : Nat} (hI₁ : Q (indInitBlock n₁)) (hI₂ : Q (indInitBlock n₂)) :
+    ∀ r₁ r₂ : List Hash256,
+      (∀ b ∈ indChainBlocks H (H (indInitBlock n₁)) r₁.reverse, Q b) →
+      (∀ b ∈ indChainBlocks H (H (indInitBlock n₂)) r₂.reverse, Q b) →
+      r₁.reverse.foldl (indAbsorb H) (H (indInitBlock n₁)) =
+        r₂.reverse.foldl (indAbsorb H) (H (indInitBlock n₂)) →
+      r₁ = r₂
+  | [], [], _, _, _ => rfl
+  | [], x :: r, _, h₂, h => by
+      rw [List.reverse_cons, indChainBlocks_append] at h₂
+      rw [List.reverse_cons, List.foldl_append] at h
+      exact (indAbsorb_ne_init hInj (h₂ _ (by simp)) hI₁ h.symm).elim
+  | x :: r, [], h₁, _, h => by
+      rw [List.reverse_cons, indChainBlocks_append] at h₁
+      rw [List.reverse_cons, List.foldl_append] at h
+      exact (indAbsorb_ne_init hInj (h₁ _ (by simp)) hI₂ h).elim
+  | x₁ :: r₁, x₂ :: r₂, h₁, h₂, h => by
+      rw [List.reverse_cons, indChainBlocks_append] at h₁ h₂
+      rw [List.reverse_cons, List.reverse_cons, List.foldl_append, List.foldl_append] at h
+      obtain ⟨hs, hx⟩ := indAbsorb_inj_on hInj (h₁ _ (by simp)) (h₁ _ (by simp))
+        (h₂ _ (by simp)) (h₂ _ (by simp)) h
+      rw [hx, indChain_rev_inj hInj hI₁ hI₂ r₁ r₂
+        (fun b hb => h₁ b (List.mem_append_left _ hb))
+        (fun b hb => h₂ b (List.mem_append_left _ hb)) hs]
+
+/-- **The inductives digest binds the leaves.** Two tables whose digests agree on the first 32 bytes have
+the same inductive, constructor and recursor leaves in the same order, or two of the blocks hashed for
+these two digests collide. -/
+theorem computeInductivesDigest48_binding (H : Sponge64) (e₁ e₂ : List ZoleanEnvEntry)
+    (h : (computeInductivesDigest48 H e₁).lo = (computeInductivesDigest48 H e₂).lo) :
+    CollisionAmong H (fun b => b ∈ indDigestBlocks H (inductiveLeaves H e₁) ++
+        indDigestBlocks H (inductiveLeaves H e₂)) ∨
+      inductiveLeaves H e₁ = inductiveLeaves H e₂ := by
+  rcases collisionAmong_or_injOn H (fun b => b ∈ indDigestBlocks H (inductiveLeaves H e₁) ++
+      indDigestBlocks H (inductiveLeaves H e₂)) with hCol | hInj
+  · exact Or.inl hCol
+  · refine Or.inr (List.reverse_inj.mp (indChain_rev_inj hInj
+      (n₁ := (inductiveLeaves H e₁).length) (n₂ := (inductiveLeaves H e₂).length)
+      (by simp [indDigestBlocks]) (by simp [indDigestBlocks]) _ _ ?_ ?_ ?_))
+    · intro b hb
+      rw [List.reverse_reverse] at hb
+      exact List.mem_append_left _ (List.mem_cons_of_mem _ hb)
+    · intro b hb
+      rw [List.reverse_reverse] at hb
+      exact List.mem_append_right _ (List.mem_cons_of_mem _ hb)
+    · rw [List.reverse_reverse, List.reverse_reverse]
+      exact h
 
 /-- Public `.zolean` verification statement triple validated by `CertValidator`. -/
 structure ZoleanTargetTriple where
@@ -214,8 +316,8 @@ def replayValidatedDecls : Env → List ValidatedDecl → Option Env
       let env' ← admitStdAxiom env name ax
       replayValidatedDecls env' rest
 
-/-- Every recursor constant in `env` was genuinely synthesized by `PanZk.ZkLean.synthBlock`
-from a strict-positivity-checked `IndBlock` obeying the `smallOnlyOf` large-elimination guard! -/
+/-- Every recursor constant in `env` was synthesized by `PanZk.ZkLean.synthBlock`
+from a strict-positivity-checked `IndBlock` obeying the `smallOnlyOf` large-elimination guard. -/
 def AllRecursorsSynthesized (env : Env) : Prop :=
   ∀ ci ∈ env.consts, ∀ ri : RecInfo, ci.kind = .recursor ri →
     ∃ preEnv blk cert entries,
@@ -363,7 +465,7 @@ theorem checkExprBounded64_sound : ∀ e : Expr, checkExprBounded64 e = true →
       simp only [checkExprBounded64, Bool.and_eq_true, decide_eq_true_eq] at h
       exact ⟨h.1.1, h.1.2, checkExprBounded64_sound x h.2⟩
 
-/-- Expected `ZoleanDeclKind` for a kernel `ConstInfo` (never `.axiomDecl`!). -/
+/-- Expected `ZoleanDeclKind` for a kernel `ConstInfo` (never `.axiomDecl`). -/
 def matchesDeclKind : ConstKind → ZoleanDeclKind → Bool
   | .defn _, .defn => true
   | .thm _, .defn | .thm _, .stdAxiom => true
@@ -395,7 +497,7 @@ def expectedInstRawHash? (H : Sponge64) (env : Env) (lps : List Nat) (body : Exp
       else none
   | .opaqueExpr _ => none
 
-/-- Canonical `Nat.rec` definition body for `Nat.add : Nat → Nat → Nat` (`REVIEW_06 H-6`). -/
+/-- Canonical `Nat.rec` definition body for `Nat.add : Nat → Nat → Nat`. -/
 def natAddBody (natId succId recId : Nat) : Expr :=
   let natTy := Expr.const natId []
   .lam natTy (.lam natTy
@@ -404,7 +506,7 @@ def natAddBody (natId succId recId : Nat) : Expr :=
       (.lam natTy (.lam natTy (.app (.const succId []) (.bvar 0)))))
       (.bvar 0)))
 
-/-- Canonical `Nat.rec` definition body for `Nat.mul : Nat → Nat → Nat` (`REVIEW_06 H-6`). -/
+/-- Canonical `Nat.rec` definition body for `Nat.mul : Nat → Nat → Nat`. -/
 def natMulBody (natId zeroId addId recId : Nat) (comm : Bool) : Expr :=
   let natTy := Expr.const natId []
   let step := if comm then .app (.app (.const addId []) (.bvar 3)) (.bvar 0)
@@ -417,7 +519,7 @@ def natMulBody (natId zeroId addId recId : Nat) (comm : Bool) : Expr :=
 
 /-- Check that `NatConfig` binds `(natId, zeroId, succId)` to `env.natIds` AND that `addId ≠ mulId`
 are monomorphic kernel definitions of type `Nat → Nat → Nat` with the canonical `Nat.rec` bodies
-for addition and multiplication (closing `REVIEW_06 H-6`). -/
+for addition and multiplication. -/
 def natArithConfigOk (env : Env) (natId zeroId succId addId mulId : Nat) : Bool :=
   (env.natIds == some (natId, zeroId, succId)) &&
   (addId != mulId) &&
@@ -437,7 +539,7 @@ def natArithConfigOk (env : Env) (natId zeroId succId addId mulId : Nat) : Bool 
     | _ => false
 
 /-- Check that one `ZoleanEnvEntry` faithfully denotes a true declaration of the kernel-checked
-`env : Env` (rejecting all synthetic `.axiomDecl` entries unconditionally!). -/
+`env : Env` (refusing every synthetic `.axiomDecl` entry). -/
 def checkEntryDenotesEnv (H : Sponge64) (env : Env) (entry : ZoleanEnvEntry)
     (wit : EntryWitness) : Bool :=
   entry.isSyntheticAxiomFree &&
@@ -491,15 +593,14 @@ def checkAllEntriesDenote (H : Sponge64) (env : Env)
   (entries.length == wits.length) &&
   (entries.zip wits).all (fun ew => checkEntryDenotesEnv H env ew.1 ew.2)
 
-/-- **Executable Lean 4 Kernel Translation Validator (`validateZoleanTarget`):**
-Checks in Lean 4 without trusting `zolean_export.rs` that:
+/-- Check a `.zolean` target without trusting `zolean_export.rs`:
 1. `replayValidatedDecls Env.empty decls = some env` (every inductive, recursor, definition, and
    whitelisted standard axiom passes the Lean kernel checker);
 2. Every `ZoleanEnvEntry` in `entries` is synthetic-axiom-free and denotes a true declaration of `env`;
 3. `goalExpr` is a closed, 64-bit-bounded proposition (`HasType ⟨env, []⟩ [] goalExpr (.sort u)`
    with `Level.isZero u = true`);
 4. `(computeEnvRoot48 H entries, computeGoalHash48 H env goalExpr, computeInductivesDigest48 H entries)`
-   equals `target : ZoleanTargetTriple` bit-for-bit! -/
+   equals `target : ZoleanTargetTriple`. -/
 def validateZoleanTarget (H : Sponge64)
     (decls : List ValidatedDecl)
     (entries : List ZoleanEnvEntry)
@@ -520,11 +621,10 @@ def validateZoleanTarget (H : Sponge64)
       (computeGoalHash48 H env goalExpr == target.goalExprHash) &&
       (computeInductivesDigest48 H entries == target.trustedInductivesDigest)
 
-/-- **ZK-Certified Extractable Software Supply Chain Validator (`validateSupplyChainCert`):**
-Validates that a `.zolean` target proves `SafetySpec artifactCode` (`Expr.app (.const safetySpecHead []) artifactCode`)
-over a kernel-validated environment AND that the extracted software artifact `artifactCode` is a
-closed constructor normal form (`isCtorNF env artifactCode = true`, Fable `T3` — zero hidden
-`β`/`δ`-thunks or unreduced definitions)! -/
+/-- Check that a `.zolean` target states `SafetySpec artifactCode` (`Expr.app (.const safetySpecHead []) artifactCode`)
+over a kernel-checked environment, and that the extracted software artifact `artifactCode` is a
+closed constructor normal form (`isCtorNF env artifactCode = true`: no `β`-redex and no
+unreduced definition). -/
 def validateSupplyChainCert (H : Sponge64)
     (decls : List ValidatedDecl)
     (entries : List ZoleanEnvEntry)
@@ -540,19 +640,18 @@ def validateSupplyChainCert (H : Sponge64)
       validateZoleanTarget H decls entries wits
         (.app (.const safetySpecHead []) artifactCode) goalSortCert target
 
-/-! ## 4. Mechanized Soundness Theorems & Adversarial Negative Teeth -/
+/-! ## 4. Soundness -/
 
-/-- **Master Translation-Validator Soundness Theorem (`validateZoleanTarget_sound`):**
-Whenever `validateZoleanTarget` accepts `(decls, entries, wits, goalExpr, goalSortCert, target)`:
+/-- **Soundness of `validateZoleanTarget`.** Whenever `validateZoleanTarget` accepts `(decls, entries, wits, goalExpr, goalSortCert, target)`:
 1. `replayValidatedDecls Env.empty decls = some env` where `AllRecursorsSynthesized env` holds
    (every recursor in `env` was kernel-synthesized by `synthBlock` and obeys `smallOnlyOf`);
 2. Every holographic `entry ∈ entries` is free of synthetic axioms (`entry.isSyntheticAxiomFree = true`);
 3. `goalExpr` is closed (`bvarRange = 0 ∧ hasFVar = false`), `exprBounded64 goalExpr`, and a
    well-typed proposition (`∃ u, Level.isZero u = true ∧ HasType ⟨env, []⟩ [] goalExpr (.sort u)`);
-4. `target` equals the exact 48-byte `(envRoot, goalExprHash, trustedInductivesDigest)` triple of
+4. `target` is the `(envRoot, goalExprHash, trustedInductivesDigest)` triple of
    `(entries, env, goalExpr)`, and under trace-scoped `SpongeInjOn H Q` (on `exprHashBlocks H env goalExpr`
-   and `exprHashBlocks H env anyExpr`), **no distinct bounded expression `anyExpr ≠ goalExpr` can
-   match `target.goalExprHash`**! -/
+   and `exprHashBlocks H env anyExpr`), no bounded expression other than `goalExpr` has
+   the hash `target.goalExprHash.lo`. -/
 theorem validateZoleanTarget_sound (H : Sponge64)
     (decls : List ValidatedDecl)
     (entries : List ZoleanEnvEntry)
@@ -614,15 +713,14 @@ theorem validateZoleanTarget_sound (H : Sponge64)
     dsimp only [computeGoalHash48] at hLoEq
     exact exprHash_inj_on hInj env hQA hQG hAB hEB hLoEq
 
-/-- **ZK-Certified Extractable Software Supply Chain Soundness (`validateSupplyChainCert_sound`):**
-When `validateSupplyChainCert` accepts `(safetySpecHead, artifactCode, target)` and a `.zolean`
+/-- **Soundness of `validateSupplyChainCert`.** When `validateSupplyChainCert` accepts `(safetySpecHead, artifactCode, target)` and a `.zolean`
 certificate proves `HasType ⟨env, []⟩ [] pf certGoal` for a bounded `certGoal` matching
 `target.goalExprHash.lo`:
 1. Either a **trace-scoped sponge collision** `CollisionAmong H Q` occurred over the explicit
    finite `exprHashBlocks` of `SafetySpec artifactCode` and `certGoal`, OR
 2. `artifactCode` is closed (`bvarRange = 0 ∧ hasFVar = false`), in **closed constructor normal
    form** (`isCtorNF env artifactCode = true`), every recursor in `env` is kernel-synthesized,
-   zero synthetic axioms exist in `entries`, AND **`HasType ⟨env, []⟩ [] pf (.app (.const safetySpecHead []) artifactCode)`** holds! -/
+   zero synthetic axioms exist in `entries`, AND **`HasType ⟨env, []⟩ [] pf (.app (.const safetySpecHead []) artifactCode)`** holds. -/
 theorem validateSupplyChainCert_sound (H : Sponge64)
     (decls : List ValidatedDecl)
     (entries : List ZoleanEnvEntry)
@@ -675,8 +773,7 @@ theorem validateSupplyChainCert_sound (H : Sponge64)
       subst hEq
       exact Or.inr hTyped
 
-/-- **Negative Tooth #1 (`tooth_synthetic_axiom_entry_rejected`):**
-Any holographic environment table containing an unchecked synthetic `ZoleanDeclKind.axiomDecl`
+/-- Any holographic environment table containing an unchecked synthetic `ZoleanDeclKind.axiomDecl`
 entry is unconditionally rejected by `validateZoleanTarget`. -/
 theorem tooth_synthetic_axiom_entry_rejected (H : Sponge64)
     (decls : List ValidatedDecl)
@@ -699,9 +796,8 @@ theorem tooth_synthetic_axiom_entry_rejected (H : Sponge64)
     simp [ZoleanEnvEntry.isSyntheticAxiomFree] at hBad
   · exact Bool.eq_false_iff.mpr hOk
 
-/-- **Negative Tooth #2 (`tooth_unnormalized_supply_chain_code_rejected`):**
-An extracted software artifact containing an unreduced `β`-redex `(fun x => x) e` is
-unconditionally rejected by `validateSupplyChainCert` (closing Fable `T3` on supply-chain artifacts). -/
+/-- An extracted software artifact containing an unreduced `β`-redex `(fun x => x) e` is
+unconditionally rejected by `validateSupplyChainCert`. -/
 theorem tooth_unnormalized_supply_chain_code_rejected (H : Sponge64)
     (decls : List ValidatedDecl)
     (entries : List ZoleanEnvEntry)
@@ -720,8 +816,7 @@ theorem tooth_unnormalized_supply_chain_code_rejected (H : Sponge64)
     rw [tooth_unnormalized_code_reflect_rejected env ty e]
     rfl
 
-/-- **Negative Tooth #3 (`tooth_mismatched_goal_hash_rejected`):**
-Any `.zolean` target whose `goalExprHash` differs from `computeGoalHash48 H env goalExpr` is
+/-- Any `.zolean` target whose `goalExprHash` differs from `computeGoalHash48 H env goalExpr` is
 unconditionally rejected by `validateZoleanTarget`. -/
 theorem tooth_mismatched_goal_hash_rejected (H : Sponge64)
     (decls : List ValidatedDecl)
@@ -743,8 +838,7 @@ theorem tooth_mismatched_goal_hash_rejected (H : Sponge64)
     exact absurd hGH hMismatch
   · exact Bool.eq_false_iff.mpr hOk
 
-/-- **Negative Tooth #4 (`tooth_bad_natConfig_add_mul_rejected`, `REVIEW_06 H-6`):**
-Any `NatConfig` entry aliasing `addId = mulId` (such as `NatConfig { addId := Nat.mul, mulId := Nat.mul }`)
+/-- Any `NatConfig` entry aliasing `addId = mulId` (such as `NatConfig { addId := Nat.mul, mulId := Nat.mul }`)
 is unconditionally rejected by `checkEntryDenotesEnv` and `validateZoleanTarget`. -/
 theorem tooth_bad_natConfig_add_mul_rejected (H : Sponge64)
     (decls : List ValidatedDecl)
@@ -789,6 +883,7 @@ end PanZk.ZkLean.CertValidator
 
 #assert_std_axioms
   PanZk.ZkLean.CertValidator.buildMerkleSubtree_getLeaf
+  PanZk.ZkLean.CertValidator.computeInductivesDigest48_binding
   PanZk.ZkLean.CertValidator.replayValidatedDecls_recursors
   PanZk.ZkLean.CertValidator.checkExprBounded64_sound
   PanZk.ZkLean.CertValidator.validateZoleanTarget_sound

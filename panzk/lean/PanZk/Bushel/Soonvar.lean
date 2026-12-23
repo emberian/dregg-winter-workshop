@@ -13,16 +13,20 @@ holds them.
 
 * **The header.** `SoonPortHeader` commits the identifier, the mode, the constraint book, the full membrane root,
   the open and expiry eras, and the digests of a stapled value and of the lattice bound, in one
-  `DRGLINK/BUS/v1` port. Two headers with one commitment are equal or give a collision
-  (`soonPortHeader_binding_or_collision`).
+  `DRGLINK/BUS/v1` port. Two ports with one commitment have equal payloads and salts, or give a collision
+  (`soonPortHeader_binding_or_collision`). The payload here folds 64-bit words through `Sponge64`; `soonvar.rs`
+  hashes a length-framed byte string (`ts256_32`, `DRGLINK/SOON/HEADER/v1`). The two commit the same fields and give
+  different payloads.
 * **Pipelining (`PipelineMode`).** An unresolved `Soonvar` may be an argument of a call or its target; membranes and
   causal dependencies carry over.
-* **Constraints.** (i) a predicate given by a `SemVmBook`; (ii) a provenance pin; (iii) a causal cone and a window
+* **Constraints.** The kinds are (i) a predicate given by a `SemVmBook`; (ii) a provenance pin; (iii) a causal cone and a window
   `[openEra, expiryEra]`; (iv) a stapled value note; (v) a veiled policy digest; (vi) conservation across
   `Soonvar`s, or a one-of-`K` race; (vii) `@confluent` narrowing of an interval (`IntervalBound.join`, a
-  semilattice), which breaks the promise as unsatisfiable when the intersection is empty.
-* **Resolution.** A live identifier is not allocated twice, a value must name the exact `(soonId, header)`, and each
-  settles once (`settledIds`). Expiry breaks the `Soonvar`s that depend on an expired one
+  semilattice), which breaks the promise as unsatisfiable when the intersection is empty. `SoonTable.resolve` checks the interval
+  itself and breaks the losers of a race. For the other kinds it takes the caller's verdict, `predicateOk`: this
+  model does not say how the caller reaches it.
+* **Resolution.** A live identifier is not allocated twice, a value must name the exact `(soonId, header)`, every
+  dependency must have resolved first (`resolve_requires_dependencies`), and each settles once (`settledIds`). Expiry breaks the `Soonvar`s that depend on an expired one
   (`.upstreamBroken cause`).
 * **Triggers.** A `ReactiveTrigger` on an `EventStream` fires for every `seq > cursorSeq`;
   `SlidingReactionBitmap512` refuses replays.
@@ -92,7 +96,7 @@ def membraneStackRoot (H : Sponge64) (ms : List MembraneId) : Hash256 :=
   spongeFoldWords H (domSoonMembraneRoot, BitVec.ofNat 64 ms.length, 0#64, 0#64)
     (ms.map fun m => BitVec.ofNat 64 m)
 
-/-- Full canonical word serialization of `SoonPortHeader`. -/
+/-- The words of a `SoonPortHeader`, every field included. -/
 def SoonPortHeader.canonicalWords (hdr : SoonPortHeader) : List (BitVec 64) :=
   [ domSoonHeader, hdr.soonId, hdr.mode.tag, hdr.openEra, hdr.expiryEra
   , hdr.fullMembraneRoot.1, hdr.fullMembraneRoot.2.1, hdr.fullMembraneRoot.2.2.1, hdr.fullMembraneRoot.2.2.2
@@ -100,7 +104,8 @@ def SoonPortHeader.canonicalWords (hdr : SoonPortHeader) : List (BitVec 64) :=
   , hdr.latticeBoundDigest.1, hdr.latticeBoundDigest.2.1, hdr.latticeBoundDigest.2.2.1, hdr.latticeBoundDigest.2.2.2 ]
   ++ d50Words hdr.constraintBookVk
 
-/-- Canonical 256-bit `DRGLINK/BUS/v1` payload of a `SoonPortHeader`. -/
+/-- 256-bit payload of a `SoonPortHeader`: its words folded through the one-block sponge `H`. The Rust host
+hashes the same fields as framed bytes, so the two payloads differ. -/
 def SoonPortHeader.payload (H : Sponge64) (hdr : SoonPortHeader) : Hash256 :=
   spongeFoldWords H (domSoonHeader, schemaSoonvarPortV1, 0#64, 0#64) hdr.canonicalWords
 
@@ -109,9 +114,8 @@ def SoonPortHeader.toDrgLinkPort (H : Sponge64) (dir : DrgLinkPortDir)
     (hdr : SoonPortHeader) (salt : Hash256) : DrgLinkPort :=
   DrgLinkPort.mkCanonical H dir schemaSoonvarPortV1 (hdr.payload H) salt
 
-/-- Header Commitment Binding or Finite Sponge Collision:
-Two `SoonPortHeader`s sharing the same 48-byte `DRGLINK/BUS/v1` commitment either have identical
-`(payload, salt)` OR exhibit an explicit finite `CollisionAmong H` over their 4 queried sponge blocks. -/
+/-- Two `SoonPortHeader`s with the same 48-byte `DRGLINK/BUS/v1` commitment have the same payload and salt, or
+two of the sponge blocks hashed for the commitments collide. -/
 theorem soonPortHeader_binding_or_collision (H : Sponge64)
     (h₁ h₂ : SoonPortHeader) (s₁ s₂ : Hash256)
     (hEq : (h₁.toDrgLinkPort H .exportPort s₁).commit48 =
@@ -324,8 +328,8 @@ def lookup (tbl : SoonTable) (sid : SoonId) : Option SoonEntry :=
 def containsId (tbl : SoonTable) (sid : SoonId) : Bool :=
   tbl.entries.any (fun e => e.soonId == sid) || tbl.settledIds.contains sid
 
-/-- Allocate a fresh `Soonvar` (closing `H12`: strictly refuses any duplicate `soonId` that already
-exists in `entries` OR `settledIds` — never silently overwrites an existing live `Soonvar`). -/
+/-- Allocate a fresh `Soonvar`. A `soonId` that is in `entries` or in `settledIds` is refused, so nothing is
+overwritten. -/
 def allocate (tbl : SoonTable) (reg : MembraneRegistry) (entry : SoonEntry) : Option SoonTable :=
   if tbl.containsId entry.soonId then
     none
@@ -373,14 +377,24 @@ private def breakRacePeers (winnerId : SoonId) (cs : List SoonConstraint)
       | _ => e
     else e
 
-/-- Exactly-once authenticated resolution of `sid`:
-1. `sid ∉ tbl.settledIds` (exactly-once replay guard);
+/-- Whether `sid` has an entry that settled with a value. -/
+def isResolved (tbl : SoonTable) (sid : SoonId) : Bool :=
+  match tbl.lookup sid with
+  | some e => match e.state with
+    | .resolved _ _ => true
+    | _ => false
+  | none => false
+
+/-- Resolve `sid`, once:
+1. `sid ∉ tbl.settledIds`;
 2. `e.header = presentedHeader` (exact `SoonPortHeader` correlation — another `Soonvar` sharing a
    port cannot hijack `sid`);
 3. Every membrane in `e.membranes` is live in `reg`;
 4. `e.header.openEra ≤ nowEra ≤ e.header.expiryEra` (dual lightcone/ClockWheel window);
-5. `value` satisfies `curBounds.contains value = true` and `predicateOk = true`;
-6. Atomically marks `sid` resolved, inserts `sid` into `settledIds`, and cancels any 1-of-K race losers. -/
+5. Every `Soonvar` in `e.dependencies` has resolved;
+6. `value` satisfies `curBounds.contains value = true`, and `predicateOk = true`: the caller's verdict on the
+   constraints this function does not evaluate (predicate, provenance, ancestor, stapled value, policy, sum);
+7. Marks `sid` resolved, inserts `sid` into `settledIds`, and cancels any 1-of-K race losers. -/
 def resolve (tbl : SoonTable) (reg : MembraneRegistry) (sid : SoonId)
     (presentedHeader : SoonPortHeader) (nowEra : BitVec 64)
     (value : Int) (portCommit48 : Digest48) (predicateOk : Bool) : Option SoonTable :=
@@ -396,6 +410,7 @@ def resolve (tbl : SoonTable) (reg : MembraneRegistry) (sid : SoonId)
             e.membranes.all (fun m => !reg.revoked m) &&
             decide (e.header.openEra.toNat ≤ nowEra.toNat) &&
             decide (nowEra.toNat ≤ e.header.expiryEra.toNat) &&
+            e.dependencies.all tbl.isResolved &&
             bounds.contains value &&
             predicateOk then
           let entries1 := tbl.entries.map fun x =>
@@ -444,8 +459,32 @@ def evictExpiredAndCascade (tbl : SoonTable) (reg : MembraneRegistry) (nowEra : 
     | _ => e
   { tbl with entries := propagateBroken reg expiredPass.length expiredPass }
 
-/-- Replay Prevention Theorem:
-Once `resolve` succeeds on `sid`, any subsequent `resolve` on `sid` is unconditionally refused (`none`). -/
+/-- A resolution is accepted only after every dependency has resolved, so a call pipelined on a promise cannot
+settle before the promise does, whether or not the expiry cascade has run. -/
+theorem resolve_requires_dependencies {tbl tbl' : SoonTable} {reg : MembraneRegistry}
+    {sid : SoonId} {hdr : SoonPortHeader} {now : BitVec 64} {v : Int} {c : Digest48} {p : Bool}
+    (h : tbl.resolve reg sid hdr now v c p = some tbl') :
+    ∃ e, tbl.lookup sid = some e ∧ ∀ dep ∈ e.dependencies, tbl.isResolved dep = true := by
+  unfold resolve at h
+  split at h
+  · cases h
+  · cases hl : tbl.lookup sid with
+    | none => simp [hl] at h
+    | some e =>
+      refine ⟨e, rfl, ?_⟩
+      simp only [hl] at h
+      cases hs : e.state with
+      | resolved _ _ => simp [hs] at h
+      | broken _ => simp [hs] at h
+      | narrowing bounds =>
+        simp only [hs] at h
+        split at h
+        · rename_i hc
+          simp only [Bool.and_eq_true, List.all_eq_true] at hc
+          exact hc.1.1.2
+        · cases h
+
+/-- Once `resolve` succeeds on `sid`, every later `resolve` on `sid` is refused. -/
 theorem resolve_prevents_second_resolve {tbl tbl' : SoonTable} {reg reg2 : MembraneRegistry}
     {sid : SoonId} {hdr hdr2 : SoonPortHeader} {now now2 : BitVec 64}
     {v v2 : Int} {c c2 : Digest48} {p p2 : Bool}
@@ -574,7 +613,7 @@ theorem fireOnEvent_stays_active_and_blocks_replay {t t' : ReactiveTrigger} {ev 
 
 end ReactiveTrigger
 
-/-! ## 5. Concrete Negative `#tooth` Refuters -/
+/-! ## 5. Inputs that are refused -/
 
 private def sampleHeader (sid openE expE : BitVec 64) (mode : PipelineMode := .arg) :
     SoonPortHeader where
@@ -589,9 +628,7 @@ private def sampleHeader (sid openE expE : BitVec 64) (mode : PipelineMode := .a
 
 private def dummyC48 : Digest48 := ⟨(1#64, 2#64, 3#64, 4#64), 5#64, 6#64⟩
 
-/-- Negative Tooth 1:
-Closing `H12`: allocating a second `Soonvar` with an already-live `SoonId` is strictly refused
-(`none`), never overwriting the original entry or its deadline/constraints. -/
+/-- Allocating a second `Soonvar` under a live `SoonId` is refused. -/
 #tooth tooth_duplicate_soon_id_overwrite_refused :
     let reg := MembraneRegistry.empty
     let e1 : SoonEntry :=
@@ -604,9 +641,8 @@ Closing `H12`: allocating a second `Soonvar` with an already-live `SoonId` is st
     ((SoonTable.empty).allocate reg e1 >>= fun tbl1 => tbl1.allocate reg e2) = none := by
   decide
 
-/-- Negative Tooth 2:
-Closing `H13`: a reply carrying a different `SoonPortHeader` (e.g. a sibling `Soonvar` sharing a
-port or modified mode/window) is strictly refused by `SoonTable.resolve`. -/
+/-- A reply carrying another `SoonPortHeader` (a sibling's, or one with a changed mode or window) is refused by
+`SoonTable.resolve`. -/
 #tooth tooth_wrong_header_cannot_resolve_soonvar :
     let reg := MembraneRegistry.empty
     let e1 : SoonEntry :=
@@ -619,8 +655,7 @@ port or modified mode/window) is strictly refused by `SoonTable.resolve`. -/
       tbl1.resolve reg 7#64 wrongHdr 10#64 42 dummyC48 true) = none := by
   decide
 
-/-- Negative Tooth 3:
-`@confluent` monotonic lattice narrowing `[10, 50] ⊔ [60, 100]` immediately collapses the
+/-- `@confluent` monotonic lattice narrowing `[10, 50] ⊔ [60, 100]` immediately collapses the
 `Soonvar` to `.broken .unsatisfiable`, refusing any subsequent resolution. -/
 #tooth tooth_empty_interval_narrowing_breaks_unsatisfiable :
     let reg := MembraneRegistry.empty
@@ -636,8 +671,7 @@ port or modified mode/window) is strictly refused by `SoonTable.resolve`. -/
     (narrowed >>= fun t2 => t2.resolve reg 11#64 e.header 10#64 30 dummyC48 true) = none := by
   decide
 
-/-- Negative Tooth 4:
-When `p1` (`expiryEra = 20`) expires at `nowEra = 25`, `evictExpiredAndCascade` marks both `p1`
+/-- When `p1` (`expiryEra = 20`) expires at `nowEra = 25`, `evictExpiredAndCascade` marks both `p1`
 (`.expired 25`) AND its callee-target dependent `p2` (`expiryEra = 500`, `.upstreamBroken 1`)
 as broken, blocking resolution of `p2`. -/
 #tooth tooth_expiry_cascades_across_pipelined_chain :
@@ -657,8 +691,25 @@ as broken, blocking resolution of `p2`. -/
     (afterOpt >>= fun t => t.resolve reg 2#64 p2.header 25#64 99 dummyC48 true) = none := by
   decide
 
-/-- Negative Tooth 5:
-Closing `H-6`: revoking membrane `55` carried on `Soonvar` `p` immediately refuses resolution. -/
+/-- `p2` depends on `p1`. While `p1` is open `p2` cannot resolve; after `p1` resolves it can. -/
+#tooth tooth_unresolved_dependency_blocks_resolution :
+    let reg := MembraneRegistry.empty
+    let p1 : SoonEntry :=
+      { soonId := 1#64, originLair := 1, resolverLair := 2, mode := .arg
+        header := sampleHeader 1#64 0#64 100#64, membranes := []
+        dependencies := [], constraints := [], state := .narrowing .unbounded }
+    let p2 : SoonEntry :=
+      { soonId := 2#64, originLair := 1, resolverLair := 3, mode := .calleeTarget
+        header := sampleHeader 2#64 0#64 100#64 .calleeTarget, membranes := []
+        dependencies := [1#64], constraints := [], state := .narrowing .unbounded }
+    let tblOpt := (SoonTable.empty).allocate reg p1 >>= fun t1 => t1.allocate reg p2
+    let after := tblOpt >>= fun t => t.resolve reg 1#64 p1.header 10#64 5 dummyC48 true
+    tblOpt.isSome = true ∧
+    (tblOpt >>= fun t => t.resolve reg 2#64 p2.header 10#64 7 dummyC48 true) = none ∧
+    (after >>= fun t => t.resolve reg 2#64 p2.header 10#64 7 dummyC48 true).isSome = true := by
+  decide
+
+/-- Revoking membrane `55`, which `p` carries, refuses its resolution. -/
 #tooth tooth_revoked_membrane_blocks_soonvar_resolution :
     let reg0 := MembraneRegistry.empty
     let p : SoonEntry :=
@@ -671,9 +722,7 @@ Closing `H-6`: revoking membrane `55` carried on `Soonvar` `p` immediately refus
       tbl.resolve regRev 3#64 p.header 10#64 7 dummyC48 true) = none := by
   decide
 
-/-- Negative Tooth 6:
-A standing `ReactiveTrigger` fires on `seq = 1` AND `seq = 2` (staying active), then strictly
-refuses replay of `seq = 1` or `seq = 2`. -/
+/-- A standing `ReactiveTrigger` fires on `seq = 1` and `seq = 2` (staying active), then refuses replay of `seq = 1` or `seq = 2`. -/
 #tooth tooth_standing_trigger_multifire_and_replay_refusal :
     let trig0 : ReactiveTrigger :=
       { triggerId := 1#64, streamId := 99#64, cursorSeq := 0
@@ -713,6 +762,7 @@ end PanZk.Bushel.Soonvar
   PanZk.Bushel.Soonvar.IntervalBound.join_assoc
   PanZk.Bushel.Soonvar.IntervalBound.join_preserves_lowerGuard
   PanZk.Bushel.Soonvar.IntervalBound.triggersLowerGuard_sound
+  PanZk.Bushel.Soonvar.SoonTable.resolve_requires_dependencies
   PanZk.Bushel.Soonvar.SoonTable.resolve_prevents_second_resolve
   PanZk.Bushel.Soonvar.SoonTable.evictExpiredAndCascade_preserves_settledIds
   PanZk.Bushel.Soonvar.SlidingReactionBitmap512.isSeen_markSeen_in_window
@@ -721,5 +771,6 @@ end PanZk.Bushel.Soonvar
   PanZk.Bushel.Soonvar.tooth_wrong_header_cannot_resolve_soonvar
   PanZk.Bushel.Soonvar.tooth_empty_interval_narrowing_breaks_unsatisfiable
   PanZk.Bushel.Soonvar.tooth_expiry_cascades_across_pipelined_chain
+  PanZk.Bushel.Soonvar.tooth_unresolved_dependency_blocks_resolution
   PanZk.Bushel.Soonvar.tooth_revoked_membrane_blocks_soonvar_resolution
   PanZk.Bushel.Soonvar.tooth_standing_trigger_multifire_and_replay_refusal

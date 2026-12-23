@@ -7,7 +7,7 @@ import Dsig.Tactics.StdAxioms
 # `PanZk.Zkvm.DagPcdAndMegacircuit` — Causal-Cone DAG PCD & Horizontal Megacircuit Sharding
 
 1. **`BinPcsParams` Parameter-Pinning Injectivity (`descriptorWordsEnc_injective`).**
-2. **Acyclic Causal-Cone DAG PCD (`dag_pcd_causal_cone_sound`, `dagPcdNodeBook`).**
+2. **Causal-Cone DAG PCD (`dag_pcd_causal_cone_sound`, `dagPcdNodeBook`).**
 3. **Horizontal Multi-Shard Megacircuit Continuations (`megacircuit_shard_stitch_sound`, `megacircuitShardBook`).**
 -/
 
@@ -224,15 +224,13 @@ theorem node_imports_match_parents_or_collision {V M W Salt D : Type}
       hfree ((logBusCollisionFree_iff_no_collision commitFn loggedOpenings).mpr hno)
 
 /-- **Causal-Cone DAG PCD Soundness (`dag_pcd_causal_cone_sound`).**
-For any acyclic causal-cone DAG (`WellFounded (fun p v => p ∈ parents v)`), if every node in
-`root`'s causal cone passes local PCD certificate verification (`NodeStepVerified`) and `commitFn`
-is collision-free on `loggedOpenings`, then by well-founded DAG induction **every** ancestor `u`
-in `root`'s causal cone (including `root`, reconvergent diamond ancestors, and `m = 0` leaves)
-satisfies local compliance `Φ` on the **authentic** parent outputs `(parents u).map outMsg`, with
-authentic schema tags throughout the cone. -/
+If every node in `root`'s causal cone passes local verification (`NodeStepVerified`) and `commitFn` has
+no collision on `loggedOpenings`, then every node `u` of the cone satisfies `Φ` on the payloads its
+parents really export, its export has the expected schema, and its imports are its parents' exports.
+The statement is about each node and its parents, so `parents` need not be acyclic; a consumer that
+composes `Φ` along the cone supplies its own induction. -/
 theorem dag_pcd_causal_cone_sound {V M W Salt D : Type}
     (parents : V → List V)
-    (hwf : WellFounded (fun p v => p ∈ parents v))
     (recOf : V → DagNodeRecord M W Salt)
     (commitFn : BusOpening M Salt → D)
     (loggedOpenings : List (BusOpening M Salt))
@@ -248,16 +246,7 @@ theorem dag_pcd_causal_cone_sound {V M W Salt D : Type}
         (recOf u).exportOpen.payload = true ∧
       (recOf u).exportOpen.schema = expectedSchema ∧
       (recOf u).imports = (parents u).map (fun p => (recOf p).exportOpen) := by
-  intro u
-  refine @WellFounded.induction _ _ hwf
-    (fun v => InCausalCone parents v root →
-      Φ ((parents v).map (fun p => (recOf p).exportOpen.payload))
-        (recOf v).localWit
-        (recOf v).exportOpen.payload = true ∧
-      (recOf v).exportOpen.schema = expectedSchema ∧
-      (recOf v).imports = (parents v).map (fun p => (recOf p).exportOpen))
-    u ?_
-  intro v ih hvCone
+  intro v hvCone
   have hver := hconeVer v hvCone
   obtain ⟨hexpMem, hexpSch, himpMem, hlink, hphi⟩ := hver
   -- Every parent `p ∈ parents v` is also in `root`'s causal cone and verified.
@@ -287,11 +276,6 @@ theorem dag_pcd_causal_cone_sound {V M W Salt D : Type}
       (parents v).map (fun p => (recOf p).exportOpen.payload) := by
     rw [himpEq, List.map_map]; rfl
   rw [hpayEq] at hphi
-  -- Invoke `ih` on all parents so well-founded recursion traverses the full causal cone.
-  have _hparentsOk : ∀ p (hp : p ∈ parents v),
-      Φ ((parents p).map (fun q => (recOf q).exportOpen.payload))
-        (recOf p).localWit (recOf p).exportOpen.payload = true :=
-    fun p hp => (ih p hp (hpCone p hp)).1
   exact ⟨hphi, hexpSch, himpEq⟩
 
 /-- **Constructive Dichotomy (`dag_pcd_cone_sound_or_log_collision`):** without assuming
@@ -300,7 +284,6 @@ inside the finite execution log `loggedOpenings`, or `Φ` holds on authentic par
 every node in `root`'s causal cone. -/
 theorem dag_pcd_cone_sound_or_log_collision {V M W Salt D : Type}
     (parents : V → List V)
-    (hwf : WellFounded (fun p v => p ∈ parents v))
     (recOf : V → DagNodeRecord M W Salt)
     (commitFn : BusOpening M Salt → D)
     (loggedOpenings : List (BusOpening M Salt))
@@ -317,15 +300,15 @@ theorem dag_pcd_cone_sound_or_log_collision {V M W Salt D : Type}
   by_cases hfree : LogBusCollisionFree commitFn loggedOpenings
   · right
     intro u hu
-    exact (dag_pcd_causal_cone_sound parents hwf recOf commitFn loggedOpenings expectedSchema
+    exact (dag_pcd_causal_cone_sound parents recOf commitFn loggedOpenings expectedSchema
       Φ hfree root hconeVer u hu).1
   · left
     exact Classical.byContradiction fun hno =>
       hfree ((logBusCollisionFree_iff_no_collision commitFn loggedOpenings).mpr hno)
 
-/-- **Tooth 1 (`tooth_forged_parent_payload_rejected`):** if a node claims an imported parent
-payload `imp.payload ≠ (recOf p).exportOpen.payload` on a collision-free log, `NodeStepVerified`
-is impossible (`False`). -/
+/-- **Tooth 1 (`tooth_forged_parent_payload_rejected`):** on a log without collisions, a
+verified node `v` imports the very opening each parent `p` exports. So a node whose imports lack
+`p`'s export, a forged payload among them, is not verified. -/
 theorem tooth_forged_parent_payload_rejected {V M W Salt D : Type}
     (parents : V → List V)
     (recOf : V → DagNodeRecord M W Salt)
@@ -723,8 +706,8 @@ def dagPcdParentRowSrc : SemSrc := SP.regionC 1 "dag_pcd_parent_row" 1 11 do
   let sumBal ← SP.carryIn 8
   let maxEpoch ← SP.carryIn 9
   let curParentCell ← SP.carryIn 10
-  -- Note: `schema` is pinned globally in Region 0 and passed as `pay3_cone` check or fixed schema `0x445043445F5631` ("DPCD_V1").
-  let schemaC ← SP.const 0x0044435044474144#64 -- "DAGPCD\x00"
+  -- Every opening is under one fixed schema, the little-endian bytes of "DAGDPCD\0".
+  let schemaC ← SP.const 0x0044435044474144#64
 
   let pw ← readCells one curParentCell 7
   let pay := pw.take 4

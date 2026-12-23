@@ -248,7 +248,7 @@ theorem sound (base : List Sequent)
       intro reach pass
       exact ih (inCausalCone_trans (inCausalCone_parent edge) reach)
         ((unroll _ reach pass).2 _ edge)
-  rcases dag_pcd_cone_sound_or_log_collision g.parents g.wf g.record g.commit
+  rcases dag_pcd_cone_sound_or_log_collision g.parents g.record g.commit
       g.openings g.schema g.check root cone with collision | authentic
   · exact Or.inl collision
   right

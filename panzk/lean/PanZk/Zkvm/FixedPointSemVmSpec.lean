@@ -16,7 +16,7 @@ port linking, and `CarriedMatrixClaim` RLC folding **single-source into Lean 4 `
    Enforces `J == 16` (`uniformRows = 16`), `2^padBits - queries >= 5` (full 320-bit `BinExt`
    per-row pad-kernel hiding), `UniformPlan.check_shape(1, queries)` syzygy column feasibility
    (`queries + ceil((344 + 20 * f0) / 11) + 2 <= 2^rowBits`), and `Qrom148` `[CDHZ25]` union-bound
-   headroom (`certifiedQromBits >= targetBits + headroomBits`, `certifiedRbrBits >= reqQromBits + 137`,
+   headroom (`certifiedQromBits >= targetBits + headroomBits`, `certifiedRbrBits >= reqQromBits + 136`,
    deployable `profileId` / `targetTag` pins). Includes concrete `qrom148UniformPlan20` witness and
    negative teeth (`tooth_degraded_uniform_rows_rejected`, `tooth_insufficient_pad_null_rejected`,
    `tooth_insufficient_qrom_headroom_rejected`).
@@ -28,14 +28,13 @@ port linking, and `CarriedMatrixClaim` RLC folding **single-source into Lean 4 `
    `AlignedLink`, `Wiring`, `Channel`, `Twist`) and disjoint `MaskBank` partitioning
    `Σ (sends + 3 * products) + 2 * bitVars = numMasks`.
 
-3. **Constant-Arity Closed Fixed-Point Self-Verification (`fixed_point_semvm_verifier_sound`):**
+3. **Closed Fixed-Point Self-Verification (`fixed_point_semvm_verifier_sound`):**
    Proves by structural induction over arbitrary-depth mixed leaf + self-recursive proof trees that
-   one fixed-point `SemVmZkProof` (whose public statement has constant fixed 15-word arity
-   independent of recursion depth `d` or fan-in `K`) establishes authentic `leafVk` compliance,
+   one fixed-point `SemVmZkProof` establishes authentic `leafVk` compliance,
    `SemOutcome.Ok` non-reversion, sequential frontier composition, and `Qrom148` zero-loss QROM
    headroom across the entire causal cone.
 
-4. **Single-Source 12-Region `SemBook` (`fixedPointSemVmVerifierBook`):**
+4. **Single-Source 13-Region `SemBook` (`fixedPointSemVmVerifierBook`):**
    Emits `fixed_point_semvm_verifier.sembook` with zero `IntMul` and zero handwritten Rust circuit
    twins.
 -/
@@ -186,8 +185,8 @@ Passing `uniformPlanGuard b u` establishes:
 3. Exact `UniformPlan.check_shape(1, queries)` syzygy column fit (`u.multiples = ceil((344 + 20 * f0)/11)`
    and `u.queries + u.multiples + 2 ≤ 2 ^ rowBits`);
 4. Per-node QROM & `[CDHZ25]` RBR headroom (`u.certifiedQromBits ≥ targetBits + headroomBits`,
-   `u.certifiedRbrBits ≥ targetBits + headroomBits + 137`), plus whole-cone QROM error `≤ 2^(-targetBits)`
-   across any causal cone of `|V| ≤ 2^headroomBits` verified nodes! -/
+   `u.certifiedRbrBits ≥ targetBits + headroomBits + 136`), plus whole-cone QROM error `≤ 2^(-targetBits)`
+   across any causal cone of `|V| ≤ 2^headroomBits` verified nodes. -/
 theorem uniformPlanGuard_sound (b : FixedPointSecurityBudget) (u : UniformPlanConfig)
     (hok : uniformPlanGuard b u = true) :
     u.uniformRows = 16 ∧
@@ -569,9 +568,6 @@ def leafTransitions {Vk State : Type} : FixedPointTree Vk State → List (State 
   | .baseLeaf _ _ _ pre post => [(pre, post)]
   | .recFold _ _ _ _ cs => cs.flatMap leafTransitions
 
-/-- Every `SemVmStatement` has constant fixed arity of `15` 64-bit words regardless of tree depth. -/
-def publicStatementArityWords {Vk State : Type} (_ : FixedPointTree Vk State) : Nat := 15
-
 /-- In-circuit per-child check enforced by `fpChildPlanRowSrc`:
 - `outcome == 0` (`SemOutcome.Ok`, preventing revert-to-`pre_root` forgery);
 - `uniformPlanGuard budget child.plan == true`;
@@ -677,23 +673,18 @@ termination_by node => sizeOf node
 decreasing_by exact _hsz
 
 /-- **Closed Fixed-Point Self-Verification Soundness (`fixed_point_semvm_verifier_sound`).**
-For any arbitrarily deep recursive proof tree `root = .recFold selfVk 0 rootPlan rootClaim cs`:
-1. The root public statement has constant fixed arity (`15` words) independent of `root.depth`;
-2. Every base leaf across the entire causal cone ran `rootClaim.leafVk` with `SemOutcome.Ok` (`0`)
-   and passed `uniformPlanGuard rootClaim.budget` (`J = 16`, `pad_null ≥ 5`, `Qrom148` headroom);
-3. All leaf frontier transitions compose sequentially from `rootClaim.preState` to `rootClaim.postState`. -/
+For a verified recursive proof tree `.recFold selfVk out u cl cs` of any depth:
+1. Every base leaf ran `cl.leafVk` with `SemOutcome.Ok` (`0`) and passed `uniformPlanGuard cl.budget`
+   (`J = 16`, `pad_null ≥ 5`, `Qrom148` headroom);
+2. All leaf frontier transitions compose sequentially from `cl.preState` to `cl.postState`. -/
 theorem fixed_point_semvm_verifier_sound {Vk State : Type} [DecidableEq Vk] [DecidableEq State]
-    (t : FixedPointTree Vk State) :
-    t.publicStatementArityWords = 15 ∧
-    (∀ selfVk out u cl cs,
-      t = .recFold selfVk out u cl cs →
-      FixedPointTree.TreeVerified t →
-      FixedPointTree.AllLeavesSound cl.leafVk cl.budget t ∧
-      ChainTransitions t.leafTransitions cl.preState cl.postState) := by
-  refine ⟨rfl, ?_⟩
-  intro selfVk out u cl cs hEq htv
-  subst hEq
-  exact fixedPointTree_sound_aux (.recFold selfVk out u cl cs) cl.selfVk cl.leafVk cl.budget ⟨rfl, rfl, rfl⟩ htv
+    {selfVk : Vk} {out : Nat} {u : UniformPlanConfig} {cl : FixedPointPublicClaim Vk State}
+    {cs : List (FixedPointTree Vk State)}
+    (htv : FixedPointTree.TreeVerified (.recFold selfVk out u cl cs)) :
+    FixedPointTree.AllLeavesSound cl.leafVk cl.budget (.recFold selfVk out u cl cs) ∧
+    ChainTransitions (FixedPointTree.recFold selfVk out u cl cs).leafTransitions
+      cl.preState cl.postState :=
+  fixedPointTree_sound_aux (.recFold selfVk out u cl cs) cl.selfVk cl.leafVk cl.budget ⟨rfl, rfl, rfl⟩ htv
 
 /-- **Tooth 5 (`tooth_reverted_child_outcome_rejected`):** any child proof whose `SemOutcome` is
 `OutOfFuel` (`1`) or `Trap` (`2`) — where `sem_vm`'s entry mux reverts `settled_root` to an

@@ -633,26 +633,26 @@ theorem book_claim_unrefuted {Vk : Type} [DecidableEq Vk] (bc : BookCfg H Q cfg)
         ∀ i t, Kept H Q t → refutes (commit H) cfg be c.start c.steps i t = false := by
   by_cases nb : Broken H Q
   · exact .inl nb
-  obtain ⟨all, chain⟩ := (fixed_point_semvm_verifier_sound (.recFold selfVk out u cl cs)).2 selfVk out u cl cs rfl verified
+  obtain ⟨all, chain⟩ := fixed_point_semvm_verifier_sound verified
   obtain ⟨steps, s', run, kept, hd, run', e'⟩ := chain_claim nb bc sigs chain leaves hs e
   exact .inr ⟨all, ⟨cl.preState, steps⟩, s', rfl, run, hd, run', e', fun i t ht =>
     by rw [← e]; exact (book_court_never_slashes_honest run kept i ht).resolve_left nb⟩
 
 /-- **Nested settlement over the step book.** The settlement tree of `2 ^ (k + 1)` batches between the headers `hd lo`,
 `hd (lo + 1)`, …, each proved by the book and of any number of actions: what `fractal_settlement_sound` says of the tree,
-`AllLeavesSound` and a statement of fifteen words included, and the kernel runs from a state under the first header to one
+`AllLeavesSound` included, and the kernel runs from a state under the first header to one
 under the last. -/
 theorem fractal_book_settlement {Vk : Type} [DecidableEq Vk] (bc : BookCfg H Q cfg) {inst : Dg} (sigs : TakesSigs H Q be inst) (selfVk leafVk : Vk)
     (budget : FixedPointSecurityBudget) (plan : UniformPlanConfig) (hplan : uniformPlanGuard budget plan = true) (hd : Nat → Header) (k lo : Nat)
     (leaves : ∀ x ∈ (fractalTree selfVk leafVk budget plan hd (k + 1) lo).leafTransitions, ∃ y, BookLeaf H Q cfg be inst x y)
     {s : L2State} (hs : Kept H Q s) (e : header (commit H) s = hd lo) :
     let t := fractalTree selfVk leafVk budget plan hd (k + 1) lo
-    t.publicStatementArityWords = 15 ∧ t.leafTransitions.length = 2 ^ (k + 1) ∧ FixedPointTree.AllLeavesSound leafVk budget t ∧
+    t.leafTransitions.length = 2 ^ (k + 1) ∧ FixedPointTree.AllLeavesSound leafVk budget t ∧
       (Broken H Q ∨ ∃ (acts : List (Action P)) (s' : L2State), applyAll cfg be s acts = some s' ∧
         header (commit H) s' = hd (lo + 2 ^ (k + 1))) := by
   intro t
-  obtain ⟨h₁, _, h₂, h₃, chain⟩ := fractal_settlement_sound selfVk leafVk budget plan hd hplan k lo
-  refine ⟨h₁, h₂, h₃, ?_⟩
+  obtain ⟨_, h₂, h₃, chain⟩ := fractal_settlement_sound selfVk leafVk budget plan hd hplan k lo
+  refine ⟨h₂, h₃, ?_⟩
   by_cases nb : Broken H Q
   · exact .inl nb
   obtain ⟨acts, s', run, _, e'⟩ := chain_runs nb bc sigs chain leaves hs e

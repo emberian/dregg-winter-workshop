@@ -5,7 +5,7 @@ import Dsig.Tactics.StdAxioms
 /-!
 # `PanZk.Zkvm.EqSatAndCfgBooks` — `@eqsat_cert` Congruence/Rewrite DAG Checker, Universal Knuth LCRS CFG Parse-Tree Checker & Cold-Arm Branch Outliner Showcase
 
-Single-source Lean 4 specification, `SemDsl` region books (`SVB6`), and kernel-checked soundness
+Single-source Lean 4 specification, `SemDsl` region books (`SVB7`), and kernel-checked soundness
 theorems (`#assert_std_axioms`) for three post-ISA semantic zkVM architectures:
 
 1. **`@eqsat_cert` E-Graph Equality-Saturation DAG Checker (`eqSatBook`):**
@@ -18,16 +18,22 @@ theorems (`#assert_std_axioms`) for three post-ISA semantic zkVM architectures:
    * Proves `eqSatBook_sound`: any accepted `BookSem` root `(e_start, e_opt)` implies
      `TermEquiv RtlAlgebraRule (termOf heap e_start) (termOf heap e_opt)`, plus negative
      cyclic-rank and unsound-rewrite falsifiability teeth.
+   * `evalRtlNat` reads terms as unbounded naturals, where all fifteen rules hold
+     (`rtlAlgebraRule_eval_sound`). Two of them, `divMulCancel` and `shrShlCancel`, fail for 64-bit words
+     when the product or the shift overflows; whoever applies the result to machine words must show that
+     it does not.
 
 2. **Universal Knuth LCRS Context-Free Grammar Parse-Tree Checker (`lcrsCfgSemBook`):**
-   * Authenticates any public CFG production table (`A -> B C`, terminal byte classes `A -> [lo..hi]`,
-     and `A -> ε`) and committed input byte string via `TurboShake12` sponge chains anchored into
-     the 256-bit `ArenaHashPtr` `settled_root`.
+   * Hashes the production table (`A -> B C`, terminal byte classes `A -> [lo..hi]`, and `A -> ε`) and
+     the input byte string in `TurboShake12` chains (`lcrs_verify_gram`, `lcrs_verify_input`) and settles
+     on the hash of the two digests.
    * Checks post-order Knuth LCRS parse-tree nodes (`lcrs_leaf_loop`, `lcrs_internal_loop`, 4 nodes/lane)
      with strict post-order rank (`leftId < u`, `rightId < u`), packed 48-bit symbol+span checks,
      and `0` timestamp range-checks.
-   * Proves `lcrsCfgBook_sound`: any accepted `BookSem` root implies the committed input byte string
-     belongs to `InCfgLang rules startSym inputBytes`, plus negative malformed-parse teeth.
+   * Proves `lcrsCfgBook_sound`: for any accepted `BookSem` root, the input bytes in the heap belong to
+     `InCfgLang rules startSym inputBytes` for the rules in the heap, plus negative malformed-parse teeth.
+     The theorem does not say that the two digests in the settled root are those of these rules and
+     bytes: that is a statement about the two chain regions, which the parse loops do not use.
 
 3. **`SemDsl` Cold-Arm Branch Outliner Showcase (`inlineBranchBook` vs `outlinedBranchBook`):**
    * Demonstrates `SemBookBuilder` + `sem_outline_arm` factoring a heavy cold branch arm into a
@@ -566,7 +572,9 @@ def binApp (opTag : BitVec 64) (x y : EqTerm) : EqTerm :=
 def constTerm (k : BitVec 64) : EqTerm :=
   .sym symTagConst k
 
-/-- Sound algebraic & RTL datapath rewrite relation (`15` specialized rules). -/
+/-- The fifteen rewrite rules. They are laws of arithmetic on unbounded naturals (`evalRtlNat`,
+`rtlAlgebraRule_eval_sound`). On 64-bit words `divMulCancel` holds only when `x * k < 2 ^ 64`, and
+`shrShlCancel` only when `x * 2 ^ k < 2 ^ 64`; the relation does not carry those conditions. -/
 inductive RtlAlgebraRule : EqTerm → EqTerm → Prop where
   | divMulCancel (x : EqTerm) (k : BitVec 64) (hk : k ≠ 0#64) :
       RtlAlgebraRule (binApp symTagDiv (binApp symTagMul x (constTerm k)) (constTerm k)) x
@@ -611,7 +619,8 @@ inductive TermEquiv (RuleRel : EqTerm → EqTerm → Prop) : EqTerm → EqTerm �
       TermEquiv RuleRel f₁ f₂ → TermEquiv RuleRel a₁ a₂ → TermEquiv RuleRel (.app f₁ a₁) (.app f₂ a₂)
   | rule {a b : EqTerm} : RuleRel a b → TermEquiv RuleRel a b
 
-/-- Total applicative arithmetic model on `Nat` validating all 15 `RtlAlgebraRule`s and congruence. -/
+/-- Application in the arithmetic model: an operator below `8` applied to its first argument is a code for the
+pair, and that code applied to the second argument is the result, on naturals without wraparound. -/
 def natApp (f a : Nat) : Nat :=
   if f < 8 then
     8 + 8 * a + f
@@ -628,6 +637,7 @@ def natApp (f a : Nat) : Nat :=
     | 6 => x ^^^ a
     | _ => x &&& a
 
+/-- The value of a term over unbounded naturals; `env` gives the variables. -/
 def evalRtlNat (env : BitVec 64 → Nat) : EqTerm → Nat
   | .sym tag lit =>
       if tag = symTagVar then env lit
@@ -2821,9 +2831,10 @@ theorem sliceBytes_concat (bytes : List UInt8) {s m e : Nat} (h1 : s ≤ m) (h2 
 
 /-! ### 2.2 `sem_packed` Layouts & Heap Decoders for `lcrsCfgSemBook` -/
 
-/-- Domain separators for `lcrsCfgSemBook` `TurboShake12` sponge commitments. -/
-def domLcrsGram : BitVec 64 := 0x4C43525347524D31#64 -- "LCRSGRM1"
-def domLcrsIn   : BitVec 64 := 0x4C435253494E5031#64 -- "LCRSINP1"
+/-- Domain separators of the two `TurboShake12` chains of `lcrsCfgSemBook`. Each literal spells its tag from the
+most significant byte down, so the sponge, which absorbs words little-endian, sees the bytes reversed. -/
+def domLcrsGram : BitVec 64 := 0x4C43525347524D31#64 -- "LCRSGRM1", absorbed as "1MRGSRCL"
+def domLcrsIn   : BitVec 64 := 0x4C435253494E5031#64 -- "LCRSINP1", absorbed as "1PNISRCL"
 
 /-- Packed root metadata word 0 (`arg0` of `lcrs_root`). -/
 sem_packed LcrsMeta0 where
@@ -3152,10 +3163,10 @@ def lcrsInternalLoopProg : SemM (W .u64) := do
 def lcrsInternalLoopSrc : SemSrc := SemM.region 4 "lcrs_internal_loop" 1 lcrsInternalLoopProg
 
 /-- Region `0: lcrs_root` (`rootMode := .arenaHashPtr`):
-authenticates the grammar table and input byte string via `TurboShake12`, verifies all leaf
+hashes the grammar table and input byte string (`TurboShake12` chains), verifies all leaf
 nodes `[0, numLeaves)` and all internal post-order LCRS nodes `[numLeaves, numNodes)`, checks
 root node `numNodes - 1` covers `(startSym, 0, inputLen)`, and commits
-`settled_root = TurboShake12(inputDigest || gramDigest)`! -/
+`settled_root = TurboShake12(inputDigest || gramDigest)`. -/
 def lcrsRootProg : SemM (W .u64) := do
   let m0W ← arg0W
   let m1W ← arg1W
@@ -3989,10 +4000,14 @@ private theorem lcrsRoot_pack_loopCtx (gb ib nb nr : BitVec 64)
 set_option maxHeartbeats 600000 in
 /-- **Main Theorem 2 (`lcrsCfgBook_sound`, `#assert_std_axioms`):**
 Any accepted `BookSem lcrsCfgSemBook heap sponge rec` root (`region = 0`, `status = 0`) certifies:
-1. The committed input byte string `inputBytes = inputBytesOfHeap heap inputBase inputLen`
-   belongs to the Context-Free Language **`InCfgLang rules startSym inputBytes`**!
-2. The settled 256-bit `ArenaHashPtr` root at `(heap rec.ret, heap (rec.ret ^^^ 1))` is a valid
-   `sponge` compression of `(inputDigest, gramDigest)` from the authenticated grammar & input chains! -/
+1. The input bytes `inputBytesOfHeap heap inputBase inputLen` belong to `InCfgLang rules startSym
+   inputBytes`, for the rules `cfgRulesOfHeap heap gramBase numRules`;
+2. The settled 256-bit root at `(heap rec.ret, heap (rec.ret ^^^ 1))` is the `sponge` hash of the cells at
+   some `inPtr` and `gramPtr`.
+
+`inPtr` and `gramPtr` are only said to exist. That those cells hold the digests of these bytes and rules is
+the contract of the chain regions `lcrs_verify_input` and `lcrs_verify_gram`, which this theorem does not
+state; a consumer that reads the root as a commitment to the grammar and the input needs it separately. -/
 theorem lcrsCfgBook_sound
     (heap : BitVec 64 → BitVec 64 × BitVec 64)
     (sponge : List (BitVec 64) → Prop)

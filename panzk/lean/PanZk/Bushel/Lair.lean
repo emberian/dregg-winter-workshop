@@ -18,10 +18,11 @@ A `Lair` hosts cells, keeps a latch on what it has signed, and exports capabilit
   Two different messages signed at one `(lairId, seq)` are `EquivocationEvidence`; the messages a latch emits have one
   payload per `seq` (`HistoryUnique`, `emit_preserves_historyUnique`).
 * **Calls.** `Anchorcall` goes down to the anchor (`.readRoots | .burnNullifiers | .emitCommits | .hostIo`).
-  `Powercall` comes up from a contract: `.consumePort`, or `.sendAsync`, which allocates a `SoonId` in the
-  lair's `SoonTable`.
+  `Powercall` comes up from a contract. `.consumePort` opens an import port with its salt; the lair records the
+  commitment and refuses it a second time (`consumePort_spec`, `consumePort_no_replay`). `.sendAsync` allocates a
+  `SoonId` in the lair's `SoonTable`.
 * **Exports.** `Lair.invokeSwissCap` requires the capability in `lair.exports`, with the same host and
-  `DrgLinkPort`, a live membrane, and an `AuthCtx` whose caveats are discharged (`AuthCtx.consumeUsedDischarges`).
+  `DrgLinkPort`, live membranes, and an `AuthCtx` whose caveats are discharged (`AuthCtx.consumeUsedDischarges`).
 * **Migration.** `Lair.freezeCell` needs an `AuthCtx` acting for the cell's controller; `Lair.activateCell` needs
   a vacant identifier and matching class metadata.
 * **Bonds.** `Lair.slashBond` requires `finder ≠ worker`: otherwise a worker would collect the finder's
@@ -38,7 +39,7 @@ open PanZk.Bushel.Soonvar (SoonId SoonPortHeader SoonEntry SoonTable PipelineMod
 
 set_option autoImplicit false
 
-/-! ## 1. `LairId`, `BeltLatch` (Monotonic Anti-Equivocation), `Anchorcall` & `Powercall` -/
+/-! ## 1. `LairId`, `BeltLatch`, `Anchorcall` and `Powercall` -/
 
 /-- Sovereign private execution & confinement home identifier. -/
 abbrev LairId := Nat
@@ -144,10 +145,10 @@ inductive Anchorcall where
   deriving DecidableEq, Repr
 
 /-- Upcall from an external host smart contract into a `Lair` / DreggOS:
-- `consumePort`: synchronous port consumption against a verified `DrgLinkPort`,
+- `consumePort`: consume an import port, given with the salt that opens its commitment,
 - `sendAsync`: offer-safe asynchronous callback returning a constrained `SoonId` allocated in `SoonTable`. -/
 inductive Powercall where
-  | consumePort (cellId : CellId) (port : DrgLinkPort)
+  | consumePort (cellId : CellId) (port : DrgLinkPort) (salt : Hash256)
   | sendAsync (cellId : CellId) (callbackEntry : SoonEntry)
   deriving DecidableEq, Repr
 
@@ -164,15 +165,14 @@ structure CellRecord where
   frozenTo : Option LairId
   deriving DecidableEq, Repr
 
-/-- Authoritative export entry stored on the exporting `Lair` (closing `H10` — raw `SwissCap`s
-not present in `Lair.exports` are strictly uninvokable). -/
+/-- An export recorded by the exporting `Lair`. A `SwissCap` that is not in `Lair.exports` cannot be invoked. -/
 structure LairExportEntry where
   swissId : Nat
   cap : SwissCap
   port : DrgLinkPort
   deriving DecidableEq, Repr
 
-/-- Bond escrow record for optimistic verification (closing `H14` — `finder ≠ worker`). -/
+/-- Bond escrow record for optimistic verification. -/
 structure BondRecord where
   worker : PrincipalId
   bond : Nat
@@ -185,6 +185,8 @@ structure Lair where
   cells : List CellRecord
   exports : List LairExportEntry
   consumedDischarges : List DischargeKey
+  /-- The 48-byte commitments of the ports consumed so far. -/
+  consumedPorts : List Digest48
   soons : SoonTable
   latch : BeltLatch
   deriving DecidableEq, Repr
@@ -196,6 +198,7 @@ def empty (lairId : LairId) (genesisHead : Digest50) : Lair :=
     cells := []
     exports := []
     consumedDischarges := []
+    consumedPorts := []
     soons := SoonTable.empty
     latch := BeltLatch.init lairId genesisHead }
 
@@ -205,8 +208,8 @@ def findCell (lair : Lair) (cid : CellId) : Option CellRecord :=
 def hasCell (lair : Lair) (cid : CellId) : Bool :=
   lair.cells.any fun c => c.cellId == cid
 
-/-- Register a fresh `Cell` inside `lair`, strictly enforcing one typed `CellKind` per `CellId`
-(closing `H-11`: refuses any duplicate `CellId` regardless of kind). -/
+/-- Register a fresh `Cell` inside `lair`. A `CellId` in use is refused whatever its kind, so each has one
+`CellKind`. -/
 def openCell (lair : Lair) (rec : CellRecord) : Option Lair :=
   if lair.hasCell rec.cellId then
     none
@@ -281,14 +284,29 @@ def activateCell (destLair : Lair) (snapshot : CellRecord) (expectedClassVk : Di
       { snapshot with epoch := snapshot.epoch + 1, frozenTo := none }
     some { destLair with cells := activated :: destLair.cells }
 
+/-- Consume `port` for cell `cid`. The cell must be here and not frozen; the port must be an import, be the port
+that `(schema, payload, salt)` commits to under `H` with a nonzero salt, and not have been consumed before. -/
+def consumePort (H : Sponge64) (lair : Lair) (cid : CellId) (port : DrgLinkPort)
+    (salt : Hash256) : Option Lair :=
+  match lair.findCell cid with
+  | none => none
+  | some cell =>
+    if cell.frozenTo.isNone &&
+        salt != (0#64, 0#64, 0#64, 0#64) &&
+        port == DrgLinkPort.mkCanonical H .importHyp port.schema port.payload salt &&
+        !lair.consumedPorts.contains port.commit48 then
+      some { lair with consumedPorts := port.commit48 :: lair.consumedPorts }
+    else
+      none
+
 /-- Handle an external `Powercall` upcall into `lair`:
+- `.consumePort` consumes the port (`Lair.consumePort`);
 - `.sendAsync` allocates the offer-safe callback `Soonvar` in `lair.soons` (returning updated `Lair`
   and its allocated `SoonId`, rejecting duplicate `SoonId`s or revoked membranes). -/
-def handlePowercall (lair : Lair) (reg : MembraneRegistry) (pc : Powercall) :
+def handlePowercall (H : Sponge64) (lair : Lair) (reg : MembraneRegistry) (pc : Powercall) :
     Option (Lair × Option SoonId) :=
   match pc with
-  | .consumePort cid _ =>
-    if lair.hasCell cid then some (lair, none) else none
+  | .consumePort cid port salt => (lair.consumePort H cid port salt).map fun lair' => (lair', none)
   | .sendAsync cid entry =>
     if !lair.hasCell cid then
       none
@@ -297,8 +315,73 @@ def handlePowercall (lair : Lair) (reg : MembraneRegistry) (pc : Powercall) :
       | none => none
       | some soons' => some ({ lair with soons := soons' }, some entry.soonId)
 
-/-- Verified `AuthorizedCellTurn` linking a `Lair` cell, an accepted `BushelSpec.step` (`PrivLeg.Opens`),
-and a fully validated `Pool5CellValuePort` (closing `C-1` & `F-1` in Lean). -/
+/-- What an accepted consumption establishes: the cell is here and live, the port is the import that
+`(schema, payload, salt)` commits to, its commitment is new, and the lair changes only by recording it. -/
+theorem consumePort_spec {H : Sponge64} {lair lair' : Lair} {cid : CellId} {port : DrgLinkPort}
+    {salt : Hash256} (h : lair.consumePort H cid port salt = some lair') :
+    (∃ cell, lair.findCell cid = some cell ∧ cell.frozenTo = none) ∧
+    port.dir = .importHyp ∧
+    salt ≠ (0#64, 0#64, 0#64, 0#64) ∧
+    port.commit48 = drglinkBusCommit48 H port.schema port.payload salt ∧
+    port.commit50 = digest48ToDigest50 port.commit48 ∧
+    port.commit48 ∉ lair.consumedPorts ∧
+    lair' = { lair with consumedPorts := port.commit48 :: lair.consumedPorts } := by
+  unfold consumePort at h
+  split at h
+  · cases h
+  · rename_i cell hcell
+    split at h
+    · rename_i hc
+      cases h
+      simp only [Bool.and_eq_true, Option.isNone_iff_eq_none, bne_iff_ne, ne_eq, beq_iff_eq,
+        Bool.not_eq_true', List.contains_eq_mem, decide_eq_false_iff_not] at hc
+      obtain ⟨⟨⟨hfr, hsalt⟩, hport⟩, hnew⟩ := hc
+      refine ⟨⟨cell, hcell, hfr⟩, ?_, hsalt, ?_, ?_, hnew, rfl⟩
+      · exact congrArg DrgLinkPort.dir hport
+      · exact congrArg DrgLinkPort.commit48 hport
+      · have h50 := congrArg DrgLinkPort.commit50 hport
+        have h48 := congrArg DrgLinkPort.commit48 hport
+        simp only [DrgLinkPort.mkCanonical] at h50 h48
+        rw [h50, h48]
+    · cases h
+
+/-- A recorded commitment is never forgotten by a powercall. -/
+theorem handlePowercall_keeps_consumedPorts {H : Sponge64} {lair lair' : Lair}
+    {reg : MembraneRegistry} {pc : Powercall} {out : Option SoonId}
+    (h : lair.handlePowercall H reg pc = some (lair', out)) :
+    ∀ c ∈ lair.consumedPorts, c ∈ lair'.consumedPorts := by
+  intro c hc
+  cases pc with
+  | consumePort cid port salt =>
+    simp only [handlePowercall, Option.map_eq_some_iff] at h
+    obtain ⟨l, hl, he⟩ := h
+    cases he
+    rw [(consumePort_spec hl).2.2.2.2.2.2]
+    exact List.mem_cons_of_mem _ hc
+  | sendAsync cid entry =>
+    simp only [handlePowercall] at h
+    split at h
+    · cases h
+    · split at h
+      · cases h
+      · cases h
+        exact hc
+
+/-- **A port is consumed once.** After `port` is consumed, any port with its commitment is refused in that lair, for
+every cell and salt; a port with the same `(schema, payload, salt)` has that commitment. -/
+theorem consumePort_no_replay {H : Sponge64} {lair lair' : Lair} {cid cid₂ : CellId}
+    {port port₂ : DrgLinkPort} {salt salt₂ : Hash256}
+    (h : lair.consumePort H cid port salt = some lair') (hsame : port₂.commit48 = port.commit48) :
+    lair'.consumePort H cid₂ port₂ salt₂ = none := by
+  cases h₂ : lair'.consumePort H cid₂ port₂ salt₂ with
+  | none => rfl
+  | some l =>
+    have hnew := (consumePort_spec h₂).2.2.2.2.2.1
+    rw [(consumePort_spec h).2.2.2.2.2.2, hsame] at hnew
+    exact absurd List.mem_cons_self hnew
+
+/-- A turn of a cell of this lair: the cell is here and live, `BushelSpec.step` accepts the operation
+(`PrivLeg.Opens`), and the `Pool5CellValuePort` that carries its value is valid. -/
 def AuthorizedCellTurn (B : BushelSpec) (HState : B.State → Digest50)
     (bridge : AssetBridge) (HBus : Sponge64) (depth : Nat)
     (params : B.Params) (lair : Lair) (cid : CellId)
@@ -315,8 +398,8 @@ def AuthorizedCellTurn (B : BushelSpec) (HState : B.State → Digest50)
     port.Valid bridge HBus depth knownRoots spentNullifiers existingCommitments inWits busSalt ∧
     (∃ consumed', ctx.consumeUsedDischarges lair.consumedDischarges cid.toTarget = some consumed')
 
-/-- Grief-repellent bond slashing (closing `H14` — prohibits `finder = worker` self-finding so the
-worker's net bond forfeiture is the full `b.bond ≥ b.valueAtRisk`). -/
+/-- Slash a bond. A worker may not be the finder of its own fault, so it loses the whole
+`b.bond ≥ b.valueAtRisk`. -/
 def slashBond (b : BondRecord) (finder : PrincipalId) : Option (Nat × Nat) :=
   if finder = b.worker then
     none
@@ -327,8 +410,7 @@ def slashBond (b : BondRecord) (finder : PrincipalId) : Option (Nat × Nat) :=
     let burned := b.bond - finderReward
     some (finderReward, burned)
 
-/-- Full Author Forfeiture Theorem:
-Whenever `slashBond b finder = some (reward, burned)`, `finder ≠ b.worker`, `reward + burned = b.bond`,
+/-- Whenever `slashBond b finder = some (reward, burned)`, `finder ≠ b.worker`, `reward + burned = b.bond`,
 and the worker's net bond loss is the full `b.bond ≥ b.valueAtRisk`. -/
 theorem slashBond_full_worker_loss {b : BondRecord} {finder : PrincipalId} {reward burned : Nat}
     (h : slashBond b finder = some (reward, burned)) :
@@ -345,7 +427,7 @@ theorem slashBond_full_worker_loss {b : BondRecord} {finder : PrincipalId} {rewa
 
 end Lair
 
-/-! ## 3. Concrete Negative `#tooth` Refuters -/
+/-! ## 3. Inputs that are refused -/
 
 private def sampleCell (cid : CellId) (kind : CellKind) (ctrl : PrincipalId) : CellRecord where
   cellId := cid
@@ -356,9 +438,7 @@ private def sampleCell (cid : CellId) (kind : CellKind) (ctrl : PrincipalId) : C
   epoch := 0
   frozenTo := none
 
-/-- Negative Tooth 1:
-Closing `H10`: a freshly constructed `SwissCap` not registered in `lair.exports` is strictly
-rejected by `Lair.invokeSwissCap` even when its membranes are empty and its `AuthCtx` is live. -/
+/-- A `SwissCap` that is not in `lair.exports` is refused by `Lair.invokeSwissCap` even when its membranes are empty and its `AuthCtx` is live. -/
 #tooth tooth_forged_unexported_swisscap_rejected :
     let lair := Lair.empty 1 0#400
     let target : Target := ⟨10#64, 1#400⟩
@@ -375,8 +455,7 @@ rejected by `Lair.invokeSwissCap` even when its membranes are empty and its `Aut
       (AuthCtx.self 5#64 target 10#64) target [] 0 = none := by
   decide
 
-/-- Negative Tooth 2:
-Closing `H15`: an attacker (`caller = 2#64`) cannot freeze a cell controlled by `1#64`, and a
+/-- A caller `2#64` cannot freeze a cell controlled by `1#64`, and a
 context targeting a sibling cell (`⟨10, 2⟩`) cannot freeze `⟨10, 1⟩`. -/
 #tooth tooth_unauthorized_migration_freeze_rejected :
     let cid : CellId := (10#64, 1#400)
@@ -388,11 +467,10 @@ context targeting a sibling cell (`⟨10, 2⟩`) cannot freeze `⟨10, 1⟩`. -/
     (lairOpt >>= fun lair => lair.freezeCell cid 2 (AuthCtx.self 1#64 sib 10#64)) = none := by
   decide
 
-/-- Negative Tooth 3:
-Closing `H-11`:
-1. Opening a `.classInstance` on a `CellId` already occupied by a `.tab` is strictly refused;
+/-- An occupied `CellId` is not reused:
+1. Opening a `.classInstance` on a `CellId` already occupied by a `.tab` is refused;
 2. Activating a frozen snapshot onto a destination `Lair` where `CellId` is already occupied
-   (even at equal epoch `0`) is strictly refused. -/
+   (even at equal epoch `0`) is refused. -/
 #tooth tooth_mixed_kind_and_occupied_target_migration_rejected :
     let cid : CellId := (10#64, 1#400)
     let tabCell := sampleCell cid .tab 1#64
@@ -404,9 +482,27 @@ Closing `H-11`:
     (destOpt >>= fun destLair => destLair.activateCell frozenSnap 77#400) = none := by
   decide
 
-/-- Negative Tooth 4:
-Closing `H14`: `finder = worker` with `bond = valueAtRisk = 10` is strictly refused (`none`),
-closing the 9-vs-10 net-forfeiture loophole. -/
+/-- An export port is not consumable, whatever its commitment says. -/
+#tooth tooth_export_port_not_consumable :
+    ∀ (H : Sponge64) (lair : Lair) (cid : CellId) (schema : BitVec 64) (payload salt : Hash256),
+      lair.consumePort H cid (DrgLinkPort.mkCanonical H .exportPort schema payload salt) salt = none := by
+  intro H lair cid schema payload salt
+  cases h : lair.consumePort H cid (DrgLinkPort.mkCanonical H .exportPort schema payload salt) salt with
+  | none => rfl
+  | some l => exact absurd (Lair.consumePort_spec h).2.1 (by simp [DrgLinkPort.mkCanonical])
+
+/-- A live cell consumes an import port once and is refused the second time. -/
+#tooth tooth_port_consumed_twice_rejected :
+    let H : Sponge64 := fun b => (b.1, b.2.1, b.2.2.1, b.2.2.2.1)
+    let cid : CellId := (10#64, 1#400)
+    let salt : Hash256 := (1#64, 0#64, 0#64, 0#64)
+    let port := DrgLinkPort.mkCanonical H .importHyp 7#64 (2#64, 3#64, 4#64, 5#64) salt
+    let once := (Lair.empty 1 0#400).openCell (sampleCell cid .tab 1#64) >>= fun lair =>
+      lair.consumePort H cid port salt
+    once.isSome = true ∧ (once >>= fun lair => lair.consumePort H cid port salt) = none := by
+  decide
+
+/-- A worker that is also the finder is refused; another finder takes the reward and the rest is burned. -/
 #tooth tooth_worker_self_finding_bond_slash_rejected :
     let b : BondRecord := { worker := 42#64, bond := 10, valueAtRisk := 10 }
     Lair.slashBond b 42#64 = none ∧
@@ -418,8 +514,13 @@ end PanZk.Bushel.Lair
 #assert_std_axioms
   PanZk.Bushel.Lair.BeltLatch.init_historyUnique
   PanZk.Bushel.Lair.BeltLatch.emit_preserves_historyUnique
+  PanZk.Bushel.Lair.Lair.consumePort_spec
+  PanZk.Bushel.Lair.Lair.handlePowercall_keeps_consumedPorts
+  PanZk.Bushel.Lair.Lair.consumePort_no_replay
   PanZk.Bushel.Lair.Lair.slashBond_full_worker_loss
   PanZk.Bushel.Lair.tooth_forged_unexported_swisscap_rejected
   PanZk.Bushel.Lair.tooth_unauthorized_migration_freeze_rejected
   PanZk.Bushel.Lair.tooth_mixed_kind_and_occupied_target_migration_rejected
+  PanZk.Bushel.Lair.tooth_export_port_not_consumable
+  PanZk.Bushel.Lair.tooth_port_consumed_twice_rejected
   PanZk.Bushel.Lair.tooth_worker_self_finding_bond_slash_rejected

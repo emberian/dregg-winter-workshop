@@ -707,7 +707,7 @@ challenge tuples `u` over `GF(2^320)` for which the lowered rows hold on some se
 streams of `P` at `u` are at most an `errorNumerator / 2^320` fraction (`pointer_link_sound_binExt`
 for `P`'s fit). -/
 theorem lowered_count {L : Link} {p : Part} {h : Host} (H : OneShape L p h)
-    (hdesc : L.widths.Pairwise fun a b => b ≤ a) (P : One.Prover BinExt320) (W : Nat → Nat)
+    (P : One.Prover BinExt320) (W : Nat → Nat)
     (hW : ∀ q, W q < 2 ^ 64) (hbad : ¬ One.Good (shapeOf L) (tablesOf L W)) :
     ((tuples BinExt320.elems (shapeOf L).N).filter fun u =>
         decide (∃ w, TransparentSheetpan.Good (TransparentSheetpan.lower (progOf L)) w (streamsOf L P u W))).length
@@ -715,7 +715,7 @@ theorem lowered_count {L : Link} {p : Part} {h : Host} (H : OneShape L p h)
   refine Nat.le_trans (Nat.mul_le_mul_right _ (length_filter_mono _
     (fun u => decide (One.V.Accepts (shapeOf L) (fitP (shapeOf L) P) binNode u ∧
       One.V.ClaimsHold (shapeOf L) (tablesOf L W) (fitP (shapeOf L) P) u)) _ fun u hu hp => ?_))
-    (One.pointer_link_sound_binExt (shapeOf L) (shapeOf_valid H hdesc) (tablesOf L W)
+    (One.pointer_link_sound_binExt (shapeOf L) (shapeOf_valid H) (tablesOf L W)
       (fun q => ⟨hW _, hW _⟩) (fitP (shapeOf L) P) hbad)
   obtain ⟨w, hw⟩ := of_decide_eq_true hp
   exact decide_eq_true (lowered_sound H P u (tuples_length _ _ _ hu) W w hw)
