@@ -42,6 +42,9 @@ pub enum Claim {
     Consent { vk: Root, key: Root, next: Root, nonce: u64 },
     Floor { floor: Root, vk: Root },
     Evidence { tx: Root, slot: u64, fee: u64, items: Vec<EvItem> },
+    /// In the state with this root the entry for `to` that carries `what` does not stay: by its kind, a message that does not run or an account that cannot be let in
+    /// (Lean `stuckOf`).
+    Stuck { root: Root, to: Root, what: Root, lamports: u64, kind: u64 },
 }
 
 /// The digest a change of key is done under (Lean `handoverOf`).
@@ -82,6 +85,7 @@ impl Claim {
                 l.push([9, *fee, *slot, 0]);
                 l
             }
+            Claim::Stuck { root, to, what, lamports, kind } => dsig_solana_wire::claim_run::stuck::blocks(root, to, what, *lamports, *kind).to_vec(),
         })
     }
 
@@ -235,6 +239,7 @@ fn check(v: &Verifier<'_>, solana: Option<&Chain>, claim: &Claim, p: &Proof) -> 
             let chain = solana.ok_or("evidence of writes for a ledger that runs no Solana programs")?;
             return check_evidence(chain, tx, *slot, *fee, items, p);
         }
+        Claim::Stuck { .. } => return Err("a call that does not run is shown by a run".into()),
     };
     if ok { Ok(()) } else { Err(v.why.take().unwrap_or_else(|| "a key's consent".into())) }
 }
@@ -256,7 +261,11 @@ pub fn stripped(world: &World, of: &StepChain, claims: &[Claim], proofs: &[Proof
     }
     let v = Verifier::of(world, Form::Step(of), Stripped::Collect(Default::default()));
     for (i, (c, p)) in claims.iter().zip(proofs).enumerate() {
-        check(&v, solana, c, p).map_err(|e| format!("claim {i}: {e}"))?;
+        let shown = match (c, p) {
+            (Claim::Stuck { .. }, Proof::Stuck(p)) => super::l1_claims::stuck_holds(world, of, c, p),
+            _ => check(&v, solana, c, p),
+        };
+        shown.map_err(|e| format!("claim {i}: {e}"))?;
     }
     v.orders.settle()?;
     let Stripped::Collect(left) = v.stripped else { unreachable!("a collecting verifier") };

@@ -440,6 +440,11 @@ impl L1 {
 
     /// The same; a vault of the step ledger with the name `execution`, if any, whose batches L1 runs.
     fn open_with(genesis: &Digest, execution: [u8; 32]) -> Self {
+        Self::open_queue(genesis, execution, &l1::Mempool::default())
+    }
+
+    /// The same, with what the vault asks of its queue. A vault of entries alone has no operator.
+    fn open_queue(genesis: &Digest, execution: [u8; 32], queue: &l1::Mempool) -> Self {
         let mut svm = LiteSVM::new();
         let so = std::env::var_os("SOLANA_SQUARED_SBF_SO")
             .map_or_else(|| root().join("dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so"), Into::into);
@@ -462,10 +467,14 @@ impl L1 {
         let mut l = L1 { svm, payer, operator, vault, committee, roster, checks: BTreeMap::new() };
         let wind = if execution == [0; 32] { 0 } else { WIND_SLOTS };
         let numbers = [LEASE_SLOTS, 50, BOND, wind].map(u64::to_le_bytes).concat();
-        let data = [&[l1::OPEN][..], &[7; 32], DREGG.as_ref(), genesis, &roster.body(), &numbers, &execution, &WINDOW.to_le_bytes()].concat();
+        let data = [&[l1::OPEN][..], &[7; 32], DREGG.as_ref(), genesis, &roster.body(), &numbers, &execution, &WINDOW.to_le_bytes(), &queue.to_bytes()].concat();
         let accounts = vec![AccountMeta::new(l.payer.pubkey(), true), rw(vault), ro(token_account(BOND_ACCOUNT)), ro(Pubkey::default())];
         l.send(&[l.ix(accounts, data)], false).unwrap();
-        l.bond().unwrap();
+        if queue.entries {
+            assert!(l.bond().is_err());
+        } else {
+            l.bond().unwrap();
+        }
         l
     }
 
@@ -2851,6 +2860,8 @@ mod crossing;
 #[path = "solana_squared_l1/elf.rs"]
 mod elf;
 use elf::load_elf;
+#[path = "solana_squared_l1/mempool.rs"]
+mod mempool;
 #[path = "solana_squared_l1/span.rs"]
 mod span;
 #[path = "solana_squared_l1/treasury.rs"]
@@ -2932,14 +2943,32 @@ impl L1 {
                 let accounts = vec![payer.clone(), rw(claims), ro(check)];
                 spent.add(self.send_in(&[self.ix(accounts, [&[l1::CLAIMS_ADMITTED][..], data].concat())], false, CRANK_LIMIT))?;
             }
-            Show::Transaction { message, accounts, begin, signed: by, .. } => {
+            Show::Stuck(p) => {
+                for (at, bytes) in [(0, &p.message), (claimed::data_at(s.stack, s.heap), &p.accounts)] {
+                    for (i, chunk) in bytes.chunks(CHUNK).enumerate() {
+                        let data = [&[l1::CLAIMS_WRITE][..], &((at + i * CHUNK) as u32).to_le_bytes(), chunk].concat();
+                        spent.add(self.send(&[self.ix(vec![payer.clone(), rw(claims)], data)], false))?;
+                    }
+                }
+                for (op, data) in std::iter::once((l1::CLAIMS_STUCK, &p.data)).chain(p.paths.iter().map(|d| (l1::CLAIMS_OPENED, d))) {
+                    spent.add(self.send_in(&[self.ix(vec![payer.clone(), rw(claims)], [&[op][..], data].concat())], false, CRANK_LIMIT))?;
+                }
+                while claimed::head(&self.svm.get_account(&claims).unwrap().data).unwrap().phase != claimed::IDLE {
+                    let data = [&[l1::CLAIMS_GO][..], &CRANK_LIMIT.to_le_bytes()].concat();
+                    spent.add(self.send_in(&[self.ix(vec![payer.clone(), rw(claims)], data)], false, CRANK_LIMIT))?;
+                }
+            }
+            Show::Transaction { message, accounts, begin, signed: by, ordered } => {
                 for (at, bytes) in [(0, message), (claimed::data_at(s.stack, s.heap), accounts)] {
                     for (i, chunk) in bytes.chunks(CHUNK).enumerate() {
                         let data = [&[l1::CLAIMS_WRITE][..], &((at + i * CHUNK) as u32).to_le_bytes(), chunk].concat();
                         spent.add(self.send(&[self.ix(vec![payer.clone(), rw(claims)], data)], false))?;
                     }
                 }
-                spent.add(self.send(&signed(self, l1::CLAIMS_BEGIN, begin, by), false))?;
+                // Nobody signs here what an entry of the queue ordered.
+                let begun = [&[l1::CLAIMS_BEGIN, 255][..], begin].concat();
+                let begun = if *ordered { vec![self.ix(vec![payer.clone(), rw(claims), ro(SYSVAR_INSTRUCTIONS)], begun)] } else { signed(self, l1::CLAIMS_BEGIN, begin, by).to_vec() };
+                spent.add(self.send(&begun, false))?;
                 let mut was = Vec::new();
                 loop {
                     let mut d = self.svm.get_account(&claims).unwrap().data;

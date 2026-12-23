@@ -146,8 +146,8 @@ One shape goes both ways (`ledger_run::Crossing`, Lean `Crossing`): lamports, fo
 | Given back (kind 3) | | `CLAIM` pays whom the entry named, by the entry's number |
 
 * **A message runs as it is taken in.** The batch that takes a call either runs its message as the next transaction, with evidence that says it was ordered
-  above and not signed here, or gives the lamports back (Lean `calls_answered`). That one was given back which could have run is
-  for the committee to refuse; L1 sees that it went back, and no lamports are lost either way.
+  above and not signed here, or gives the lamports back (Lean `calls_answered`). That it could not run is a claim, which the committee checks
+  or L1 establishes (`claim_run::stuck`).
 * **In time.** A vault has a window (`V_WINDOW`). No batch settles that leaves behind an entry older than that. So an entry made in slot `t` is taken in, or can
   be had back, from slot `t + window + lease + wind` on, whatever the operator and the committee do (`taken_or_returned`).
 * **Once.** An exit has one bit in its batch's record. A call that its program refuses has not happened, and waits. Whoever sends `INVOKE` pays for its compute.
@@ -233,11 +233,36 @@ the batch that takes them. The bridge's instruction there takes lamports (0) or 
 
 `solana-squared-caller-sbf` is a small program that does all three, and `solana_squared_e2e` `calls::` runs it.
 
-**Not there yet.** The network of section 7 runs programs for a vault of the first kind only; for one that names a step ledger it gives every message and
-account back. No room of L1's proof check (section 6) has a place
-for a call or for an entry given back. So a vault that names a step ledger settles one given back by its own run of the batch, and none that ran; a vault of the first kind settles either. An instance cannot call a program of its parent; it pays
-accounts. A program of the ledger cannot make a call above by invoking the bridge: the message names it. L1 does not check that a message given back could not run. Where Solana runs a batch's transactions again, a program
-may not invoke the token program, so tokens move there by a message's own instructions; and a network's manifest takes programs of SBPF version 3 only, which the token program is not.
+**Not there yet.** The network of section 7 does not bring L1 the claims of a batch, so in a network whose vault settles by proofs a batch that takes a call, or gives an
+account back, does not settle; the vault itself takes such a batch (`solana_squared_e2e` `mempool::`). An instance cannot call a program of its parent; it pays
+accounts. A program of the ledger cannot make a call above by invoking the bridge: the message names it. A vault settled by L1's own runs of its batches gives every call back on its
+quorum's word that it had to; one settled by proofs establishes that.
+
+### A vault whose mempool is Solana
+
+A vault opened with `Mempool { entries: true, .. }` takes entries of its queue and nothing else. Whoever wants something done posts it on Solana, with `DEPOSIT`, `POST` or
+`SEAL`. Solana's order is the order, and the ledger is what the entries make of its first state, whoever proves the batches and wherever they are cut
+(`Mempool.settled_is_replay`, `readers_agree`). `solana_squared::mempool` is a party that reads Solana's history and has the ledger.
+
+* **What L1 compares.** A proof says how many actions its batch has. An entry is one, and a call that ran is two. `CHECK_FLOWS` adds up what the entries come to, and a batch
+  with anything else in it has more (`MempoolBook.acts_at_least`, `entries_alone`). It settles on that proof, for whoever brings it: no certificate, no seat, no published data.
+* **Nothing is given back that stays.** `BOUNCE` leaves a claim: in the state with this root, this message does not run, or this account cannot be let in (`stuckOf`).
+  `claim_run::stuck` establishes it by carrying the message out until it stops. This holds in every vault, not in this kind alone.
+* **Sealed entries** (`SEAL` 84, `RESOLVE` 85). The entry shows who signs it, its lamports, a commitment and an envelope. The vault names `n` key holders, `t` of whom open it together. A
+  holder never gives a key out. Once the entry's place on Solana is final it gives out the 32-byte pad of that one envelope, so there are no tickets, rounds or votes, and an
+  order that never landed stays shut (`unplaced_stays_sealed`). L1 takes the key and the message on `t` signatures against the commitment. An envelope that is not sound is refused on
+  `t` signatures, and one nobody opened in `V_KEYS` slots is void by anybody's call. Both go back.
+* **What the holders can do** to a sound entry is open it or be silent until its time is over (`holders_open_or_are_silent`). The entries behind it wait as long, and keep their places.
+* **An entry is taken or returnable** by slot `t + window + keys + lease + wind`.
+
+What it asks of a message is that its effect is fixed when it is posted (`a_law_there_is`). One that needs a leg of a verifier key's account does not run here: that account's holder picks the next
+commitment later (`tooth_a_leg_picked_later`). So such an account takes lamports in this kind of vault and does not act. The ledger's clock stands still too: only a tick moves it, and that
+is no entry.
+
+No account comes down to such a vault (`crossing::TAKE` and `SEND_TOKEN` refuse): who reads it has Solana's instructions, and an account's bytes are in none of them.
+
+What has to be kept is Solana's history from the vault's first slot. A validator keeps some days of it. Whoever joins later needs an archive, or a copy of the ledger from
+somebody, which its root checks.
 
 ## 5. The roles
 
@@ -320,7 +345,7 @@ their own signatures and do not rest on it.
 in the instance's name. `localnet up` puts them on its L1, and opening the vault lets their accounts cross. Then:
 
 * An account that its program sends away on L1 arrives in the next batch, with its bytes, which every node reads from L1 and checks against the queue's digest.
-  An account of another program goes back.
+  One that finds its place taken goes back, and that it is taken is one of the batch's claims.
 * A `message` action is a legacy Solana message made for this ledger (`evidence::message`; what stands for the blockhash begins with the 24 bytes of `solana` in
   `GET /network`) with its signatures. A message that comes through L1's queue runs as it is taken in, or goes back.
 * Nobody proves a run. The evidence of a message is the message with its accounts as they were, and each member of the committee runs it itself, when it makes
@@ -379,6 +404,7 @@ gives a vault that names its step ledger neither pool nor notes, and a committee
 | `SolanaSquaredBook/L1Claims.corrupt_committee_cannot_settle_unverified_claim`, `WindOut.windout_solvent`, `no_permanent_lock_under_dead_committee` | In a vault that names a step ledger: no quorum settles a claim L1 has not established; a frozen vault has the lamports of everybody, and each move that pays them out needs neither the committee nor the operator | `claim_run.rs`, `wind_out.rs`, `bridge.rs` |
 | `WindOut.who_could_move_it_can_leave`, `unread_key_never_moves`, `frozen_treasury_keeps_its_floor`, `treasury_has_a_next_update` | Whoever could take lamports out of an account by a leg on L1 can take as many out of the frozen vault; an account whose key L1 does not read moved in neither; a treasury is paid by updates no larger than its floor lets one be, and has a next one from every count | `wind_out.rs`, `bridge.rs` |
 | `SolanaSquaredBook/Pays.calls_answered`, `Boundary.taken_or_returned`, `port_once`, `read_true`, `ran_true`, `below_is_a_port` | Section 4 | `bridge.rs` `post`, `invoke`, `read`, `settle`; `Batch::call`, `Batch::bounce` |
+| `SolanaSquaredBook/Mempool.settled_is_replay`, `anybody_can_settle`, `nobody_is_needed`, `sender_has_no_choice`; `MempoolBook.solana_settles` | A vault of entries alone has the state that Solana's entries make; anybody can settle the next one and resolve an old one; a sealed entry opens to what its envelope says or to nothing | `mempool.rs`, `sealed_queue.rs`, `sealed.rs`, `semvm/settle.rs` |
 | `SolanaSquaredBook/BatchSpan.span_is_one_run`, `span_settles_on_l1` | Batches one after another are one run of the book; one proof settles them, and the kernel goes through each one's root. A batch's claims or exits left out do not settle | `step/span.rs` |
 | `SolanaSquaredBook/OrderFill.records_agree`, `filled_is_delivered`, `expired_is_not_delivered`, `solver_takes_nothing_back` | An order from another chain has one record: filled, and its deposit is in the queue as its terms say, or expired, and it never is; a frozen vault gives the deposit to whom the terms name | `vault_order.rs`, `order.rs` |
 | `Dreggference/Evm/OrderEscrow.escrow_outcome`, `vouch_said` | Of the EVM escrow's bytes: a call that finishes funds a new order with its amount, or closes a funded one and pays once, by a record its gate knows; the members' gate knows what `t` of them sent | `evm-order-escrow` |

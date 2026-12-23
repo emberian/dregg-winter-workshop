@@ -61,6 +61,8 @@ pub struct Room {
     /// Accounts that come down, and calls or accounts given back.
     pub arrivals: usize,
     pub bounces: usize,
+    /// Calls that run. In a room without transactions they have the exits and the writes between them, else one write each.
+    pub calls: usize,
     pub registers: usize,
     /// No more than one when nothing is registered.
     pub creates: usize,
@@ -76,7 +78,7 @@ pub struct Room {
     pub upgrades: usize,
 }
 
-const NONE: Room = Room { ticks: 0, deposits: 0, credits: 0, refunds: 0, arrivals: 0, bounces: 0, registers: 0, creates: 0, transactions: 0, legs: 0, exits: 0, writes: 0, mints: 0, floors: 0, upgrades: 0 };
+const NONE: Room = Room { ticks: 0, deposits: 0, credits: 0, refunds: 0, arrivals: 0, bounces: 0, calls: 0, registers: 0, creates: 0, transactions: 0, legs: 0, exits: 0, writes: 0, mints: 0, floors: 0, upgrades: 0 };
 
 /// The rooms with programs beside the crate, the smallest first. `large` is the largest whose tables are no longer than `2^13` lanes,
 /// and `huge` the largest at `2^15`: a hundred transactions of 127 signed legs between them.
@@ -85,17 +87,19 @@ const NONE: Room = Room { ticks: 0, deposits: 0, credits: 0, refunds: 0, arrival
 /// `large` with every kind of item L1 takes: a vault names its key beside the others', and then no deposit, wherever it goes, is
 /// one that its proofs cannot take in. `claims` has room for what leaves claims too: Solana transactions, legs under keys the program
 /// does not read, floors and changes of key. L1 settles a batch of it with an account of the claims ([`super::l1_claims`]). `span`
-/// is for many batches at once ([`super::span`]): a thousand transactions, its tables no longer than `2^18` lanes.
-pub const ROOMS: [(&str, Room); 6] = [
+/// is for many batches at once ([`super::span`]): a thousand transactions, its tables no longer than `2^18` lanes. `queue` is of a vault that takes entries
+/// alone ([`super::super::mempool`]): what an entry can do, and nothing else.
+pub const ROOMS: [(&str, Room); 7] = [
     ("small", Room { ticks: 1, deposits: 1, transactions: 2, legs: 3, exits: 1, ..NONE }),
     ("large", Room { ticks: 4, deposits: 4, transactions: 20, legs: 31, exits: 16, ..NONE }),
     ("huge", Room { ticks: 4, deposits: 4, transactions: 100, legs: 127, exits: 64, ..NONE }),
     ("open", Room { ticks: 4, deposits: 4, credits: 4, refunds: 4, arrivals: 4, bounces: 4, registers: 2, creates: 2, transactions: 20, legs: 31, exits: 16, ..NONE }),
     ("claims", Room {
-        ticks: 4, deposits: 4, credits: 4, refunds: 4, arrivals: 4, bounces: 4, registers: 4, creates: 4, transactions: 8, legs: 15, exits: 8, writes: 16, mints: 2,
+        ticks: 4, deposits: 4, credits: 4, refunds: 4, arrivals: 4, bounces: 4, calls: 4, registers: 4, creates: 4, transactions: 8, legs: 15, exits: 8, writes: 16, mints: 2,
         floors: 2, upgrades: 2,
     }),
     ("span", Room { ticks: 16, deposits: 16, transactions: 1_000, legs: 1_023, exits: 128, ..NONE }),
+    ("queue", Room { deposits: 2, credits: 8, refunds: 2, arrivals: 2, bounces: 8, calls: 8, exits: 16, writes: 32, ..NONE }),
 ];
 
 /// What the keys of a room are made of.
@@ -137,6 +141,16 @@ impl Room {
         (0..self.refunds).try_for_each(|_| b.deposit([1, 1, 0, 0], 1))?;
         (0..self.arrivals as u64).try_for_each(|i| b.arrive([1 << 24 | i, 0, 0, 0], 1, ZERO, [5; 4]))?;
         (0..self.bounces).try_for_each(|_| b.send_back([1 << 24, 0, 0, 0], 1, ZERO, [5; 4]))?;
+        for i in 0..self.calls {
+            let alone = self.transactions == 0;
+            let (n, exits) = (if alone { self.writes / self.calls } else { 1 }, if alone && i == 0 { self.exits } else { 0 });
+            // The payer first, which has what it came with or pays it all above, and then accounts of nothing.
+            let at = |j: usize| -> Root { [1 << 25 | (i * n + j) as u64, 0, 0, 0] };
+            let kept = |j: usize| if j == 0 && exits == 0 { 1 } else { 0 };
+            let writes = (0..n).map(|j| (at(j), Account::Svm { lamports: kept(j), token: None, data: [0; 50] })).collect();
+            let t = Transaction { salt: [i as u64, 1, 0, 0], writes, exits: vec![Crossing::value(who(0), 1); exits], ..Transaction::default() };
+            b.call(at(0), exits.max(1) as u64, ZERO, &t)?;
+        }
         (0..self.registers as u64).try_for_each(|i| b.register([1 << 20 | i, 1, 0, 0]))?;
         (0..self.creates as u64).try_for_each(|i| {
             b.create([1 << 21 | i, 0, 0, 0], [1 << 20, 1, 0, 0], (i < self.floors as u64).then_some([9; 4]), ZERO)

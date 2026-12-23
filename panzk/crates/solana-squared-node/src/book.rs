@@ -13,7 +13,8 @@
 //!
 //! A network whose manifest names Solana programs runs them. Their accounts come down from L1 with their bytes, which the state keeps beside
 //! the ledger's digests of them ([`Held`]), and a message changes them as it would there. Nobody proves the run: whoever makes the batch again has
-//! the message and the accounts, and runs it. An entry of the queue that cannot be taken in goes back to who sent it.
+//! the message and the accounts, and runs it. An entry of the queue that cannot be taken in goes back to who sent it, and that it cannot is a claim
+//! like the others ([`stuck`](panzk_zkvm::solana_squared::step::stuck)): who makes a batch does not choose which those are.
 
 use dsig_solana_wire::crossing::marked;
 use dsig_solana_wire::ledger_run::{ACCOUNT, CALL, Crossing, EMPTY_DATA, VALUE, carried};
@@ -39,7 +40,9 @@ use panzk_zkvm::solana_squared::self_upgrade;
 use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Buy, Clearing, Hash, Intent, Offer, Opening, Shielded, ShieldedKey, Spend};
 use panzk_zkvm::solana_squared::shielded_note::{exit_binding, swap_binding};
 use panzk_zkvm::solana_squared::step::claims::{Claim, key_of, solana_run, stripped, vk_of};
+use panzk_zkvm::solana_squared::step::l1_claims;
 use panzk_zkvm::solana_squared::step::settle::header_of;
+use panzk_zkvm::solana_squared::step::stuck::{StuckProof, taken};
 use panzk_zkvm::solana_squared::step::{Auth, Batch, LIMIT, Ledger, Moves, ProvingTape, Root, StepError, StepLeg, Transaction, narrow, short, tx_of, wide};
 use panzk_zkvm::solana_squared::vault::{self, FloorRegistry};
 use panzk_zkvm::solana_squared::{Account, Deposit, Digest, NATIVE, net, solana_key};
@@ -161,11 +164,6 @@ impl Env {
 
     pub fn profile(&self) -> BinZkProfile {
         self.of.profile
-    }
-
-    /// Whether accounts of the program at `owner` live here: it runs here, on messages whose claims somebody checks.
-    fn runs(&self, owner: &[u8; 32]) -> bool {
-        !self.claimless && self.solana.as_ref().is_some_and(|c| c.programs.deployed.iter().any(|p| p.0 == *owner))
     }
 
     /// Randomness for one use, which `parts` name.
@@ -678,7 +676,17 @@ impl Work {
         Ok(())
     }
 
-    /// Take in L1's entry number `index`. One that is not what L1's chain has is no entry; one that cannot be here goes back.
+    /// What shows that the call of `lamports` for `to` with this message does not run here; `None` where it does.
+    fn stays_out(&self, env: &Env, to: &Root, lamports: u64, message: &[u8]) -> Option<StuckProof> {
+        let ledger = self.batch.ledger();
+        let named = env.solana.as_ref().and_then(|c| ledger_accounts(c, message, &[]).ok()).unwrap_or_default();
+        // An account of a key among them has no image, and is why the message does not run.
+        let before: Vec<_> = named.iter().filter_map(|k| self.state.image(ledger, k).ok().flatten()).collect();
+        let marks = named.iter().filter_map(|k| Some((*k, self.state.svm.get(k)?.mark))).collect();
+        l1_claims::stuck(&env.world, &env.of, ledger, to, lamports, Some(message), &before, &marks)
+    }
+
+    /// Take in L1's entry number `index`. One that is not what L1's chain has is no entry; one that cannot be here goes back, with what shows that.
     fn take_in(&mut self, env: &mut Env, index: u64, e: &Entry) -> Result<(), String> {
         let (d, brings) = (&e.of, &e.brings);
         let (to, back) = (narrow(&d.to).ok_or("a deposit to no key")?, key_of(&d.back));
@@ -691,15 +699,23 @@ impl Work {
                 let run = |env: &Env, w: &mut Work| w.message(env, brings, vec![], paid, |b, t| b.call(to, d.amount, back, t));
                 match tried(env, self, run, true) {
                     Ok((next, ())) => *self = next,
-                    Err(_) => self.batch.bounce(to, d.amount, back, d.what).map_err(why)?,
+                    Err(e) => {
+                        let p = self.stays_out(env, &to, d.amount, brings).ok_or_else(|| format!("entry {index} runs on L1 and not here: {e}"))?;
+                        self.batch.bounce(to, d.amount, back, d.what).map_err(why)?;
+                        self.proofs.push(Proof::Stuck(Box::new(p)));
+                    }
                 }
             }
             ACCOUNT => {
                 let h = e.held(index).ok_or("another account than the entry's")?;
-                let came = if env.runs(&h.owner) || h.owner == SYSTEM_PROGRAM_ID { self.batch.arrive(to, d.amount, back, d.what) } else { Err(StepError::Place) };
-                match came {
+                // L1 lets the accounts of this ledger's programs come and no others, and here one of any program is let in where there is room.
+                match self.batch.arrive(to, d.amount, back, d.what) {
                     Ok(()) => drop(self.state.svm.insert(address_of(&to), h)),
-                    Err(StepError::Place) => self.batch.send_back(to, d.amount, back, d.what).map_err(why)?,
+                    Err(StepError::Place) => {
+                        let p = taken(self.batch.ledger(), &to, d.amount, &d.what).ok_or("a place that is taken by nothing")?;
+                        self.batch.send_back(to, d.amount, back, d.what).map_err(why)?;
+                        self.proofs.push(Proof::Stuck(Box::new(p)));
+                    }
                     Err(e) => return Err(why(e)),
                 }
             }
@@ -1559,10 +1575,10 @@ mod tests {
         let count = |n: u8| Instruction { program: COUNTERS, accounts: vec![(COUNTER, false, true), (hers, true, false)], data: vec![n] };
         let signed = |m: Vec<u8>, by: &SigningKey| MempoolAction::Message { signatures_hex: vec![hex::encode(by.sign(&m).to_bytes())], message_hex: hex::encode(m) };
 
-        // The counter at 3; and an account of a program that does not run here, which goes back as it came.
+        // The counter at 3; and another account at its address, which goes back as it came.
         let purse = Entry { of: Deposit::value(100_000, solana_key(&hers)), brings: vec![] };
         let five = message(&chain, 0, &hers, &[count(5)]);
-        let a = t.take(vec![purse, account(1, COUNTER, COUNTERS, counted(3)), account(2, [0xC2; 32], [9; 32], vec![1])], vec![
+        let a = t.take(vec![purse, account(1, COUNTER, COUNTERS, counted(3)), account(2, COUNTER, [9; 32], vec![1])], vec![
             signed(five.clone(), &alice),
             signed(five, &alice),
             signed(message(&chain, 1, &hers, &[count(1)]), &SigningKey::from_bytes(&[0x62; 32])),
@@ -1571,20 +1587,31 @@ mod tests {
         assert_eq!(a.exits, [Exit::of(&Crossing::given_back(key_of(&[0x5e; 32]), HELD, 2))]);
         assert_eq!(t.state.svm, BTreeMap::from([(COUNTER, Held { owner: COUNTERS, data: counted(8), mark: 1 })]));
         // Its evidence is what a member reads from the network, and no proof is in it.
-        for p in &a.proofs {
-            let mut w = BinWriter::new();
-            crate::wire::write_claim_proof(&mut w, p, &[]).unwrap();
-            let b = w.finish();
-            println!("the evidence of a message on the network: {} bytes", b.len());
-            let read = read_claim_proof(&mut BinReader::new(&b)).unwrap();
-            assert!(stripped(&t.member.world, &t.member.of, a.batch.claims(), &[read]).unwrap().is_empty());
-        }
+        let crossed = |a: &Assembled| -> Vec<Proof> {
+            let read = |p: &Proof| {
+                let mut w = BinWriter::new();
+                crate::wire::write_claim_proof(&mut w, p, &[]).unwrap();
+                let b = w.finish();
+                println!("evidence on the network: {} bytes", b.len());
+                let mut r = BinReader::new(&b);
+                read_claim_proof(&mut r).filter(|_| r.is_empty()).unwrap()
+            };
+            a.proofs.iter().map(read).collect()
+        };
+        assert!(matches!(a.batch.claims(), [Claim::Stuck { kind: ACCOUNT, .. }, Claim::Evidence { .. }]));
+        assert!(stripped(&t.member.world, &t.member.of, a.batch.claims(), &crossed(&a)).unwrap().is_empty());
 
         // L1's queue orders a message, which its signer signed there; and one that the program refuses.
         let post = |m: Vec<u8>| Entry { of: Deposit { asset: NATIVE, amount: 50_000, to: solana_key(&hers), kind: CALL, back: hers, what: message_salt(&m) }, brings: m };
         let a = t.take(vec![post(message(&chain, 2, &hers, &[count(2)])), post(message(&chain, 3, &hers, &[count(0)]))], vec![], &[]);
         assert_eq!((a.exits.len(), &t.state.svm[&COUNTER].data), (1, &counted(10)), "the counter is made already, so the second goes back");
         assert_eq!(a.exits[0], Exit::of(&Crossing::given_back(key_of(&hers), 50_000, 4)));
+        // That the second does not run is shown to a member, and what shows it shows nothing about the first.
+        let [ran @ Claim::Evidence { .. }, Claim::Stuck { root, to, what, lamports, kind: CALL }] = a.batch.claims() else { panic!("{:?}", a.batch.claims()) };
+        let proofs = crossed(&a);
+        assert!(stripped(&t.member.world, &t.member.of, a.batch.claims(), &proofs).unwrap().is_empty());
+        let lie = Claim::Stuck { root: *root, to: *to, what: message_salt(&message(&chain, 2, &hers, &[count(2)])), lamports: *lamports, kind: CALL };
+        assert!(stripped(&t.member.world, &t.member.of, &[ran.clone(), lie], &proofs).is_err());
 
         // It leaves with what it became, and its bytes are in the data that names it.
         let data = t.state.svm[&COUNTER].data.clone();
@@ -1604,6 +1631,16 @@ mod tests {
         *wrong.brings.last_mut().unwrap() ^= 1;
         assert!(Draft::new(&mut t.member, &t.state, &[wrong]).is_err());
         t.take(vec![account(5, COUNTER, COUNTERS, counted(3))], vec![], &[]);
+
+        // A message that makes a large account, at an address that came down for it, and then stops: that it does is shown with as much room.
+        let place = [0xC3; 32];
+        let large = Instruction { program: SYSTEM_PROGRAM_ID, accounts: vec![(place, true, true)], data: [&8u32.to_le_bytes()[..], &100_000u64.to_le_bytes()].concat() };
+        let more = Instruction { program: SYSTEM_PROGRAM_ID, accounts: vec![(hers, true, true), (COUNTER, false, true)], data: [&2u32.to_le_bytes()[..], &(1u64 << 40).to_le_bytes()].concat() };
+        let a = t.take(vec![account(6, place, SYSTEM_PROGRAM_ID, vec![]), post(message(&chain, 5, &hers, &[large, more]))], vec![], &[]);
+        assert_eq!(a.exits, [Exit::of(&Crossing::given_back(key_of(&hers), 50_000, 7))]);
+        let [Proof::Stuck(p)] = &a.proofs[..] else { panic!("what shows it") };
+        assert!(p.accounts.len() > 100_000);
+        assert!(stripped(&t.member.world, &t.member.of, a.batch.claims(), &crossed(&a)).unwrap().is_empty());
         let mut other = t.state.clone();
         other.svm.get_mut(&COUNTER).unwrap().data[33] ^= 1;
         assert!(DeskState::from_bytes(&t.member, &other.to_bytes()).is_err());

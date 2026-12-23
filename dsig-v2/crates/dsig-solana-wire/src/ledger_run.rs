@@ -9,7 +9,8 @@
 //!
 //! A deposit is never in the way: it goes to a key's account ([`DEPOSIT`]), to a Solana account or a new one
 //! ([`CREDIT`]), or, where another address has its place, back to whom it names as an exit ([`REFUND`]). An entry that is a call may go back too
-//! ([`BOUNCE`]); running its message is a claim. One that is an account is put at its address with its data ([`ARRIVE`]), or goes back the same way.
+//! ([`BOUNCE`]); running its message is a claim. So is that it does not run, which nothing here establishes: a vault settled by runs gives every call back on its
+//! quorum's word that it had to, and a vault of entries alone settles on proofs. One that is an account is put at its address with its data ([`ARRIVE`]), or goes back the same way.
 //!
 //! What the book would leave as a claim is refused: writes to Solana accounts, a change of key, an account
 //! with a floor, and a leg without a signature. A finished run therefore needs nobody's word, a quorum's included.

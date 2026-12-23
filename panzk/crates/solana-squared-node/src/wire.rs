@@ -28,6 +28,7 @@ use panzk_zkvm::solana_squared::routed_nullifiers::{RoutedVerifier, spend_from_b
 use panzk_zkvm::solana_squared::shielded_amm::{
     Buy, Frontier, Hash, Op as ShieldedOp, Opening as TxOpening, Routed, ShieldedKey, ShieldedLeg, Spend, Swap as ShieldedSwap, View as ShieldedView,
 };
+use panzk_zkvm::solana_squared::step::stuck::StuckProof;
 use panzk_zkvm::solana_squared::step::claims::{Claim, ClaimBundle, EvItem};
 use panzk_zkvm::solana_squared::step::{
     BatchZk, HiddenBatch, Moves, ProvingTape, Root, Signature as OneTimeSig,
@@ -580,6 +581,12 @@ pub fn write_claim(w: &mut BinWriter, c: &Claim) {
             w.root(floor);
             w.root(vk);
         }
+        Claim::Stuck { root, to, what, lamports, kind } => {
+            w.u8(4);
+            [root, to, what].into_iter().for_each(|x| w.root(x));
+            w.u64(*lamports);
+            w.u64(*kind);
+        }
         Claim::Evidence { tx, slot, fee, items } => {
             w.u8(3);
             w.root(tx);
@@ -633,6 +640,7 @@ pub fn read_claim(r: &mut BinReader<'_>) -> Option<Claim> {
             floor: r.root()?,
             vk: r.root()?,
         }),
+        4 => Some(Claim::Stuck { root: r.root()?, to: r.root()?, what: r.root()?, lamports: r.u64()?, kind: r.u64()? }),
         3 => {
             let tx = r.root()?;
             let slot = r.u64()?;
@@ -919,6 +927,31 @@ pub fn read_buy(r: &mut BinReader<'_>) -> Option<Buy> {
 
 /// Encode a `Proof` inside a `ClaimBundle`. For `Proof::Shielded`, `prior_shielded_leaves` carries the public note
 /// commitments pushed before that leg so receivers reconstruct `Frontier` bit-for-bit identically.
+/// The most bytes that are mostly zeros here: sixteen accounts as large as they come, with room.
+const MOST_SPARSE: usize = 1 << 28;
+const BLOCK: usize = 1 << 10;
+
+/// Bytes that are mostly zeros, as the accounts of a message are with the room they may grow by: the blocks that are not.
+fn write_sparse(w: &mut BinWriter, b: &[u8]) {
+    let some: Vec<_> = b.chunks(BLOCK).enumerate().filter(|(_, c)| c.iter().any(|x| *x != 0)).collect();
+    w.u32(b.len() as u32);
+    w.u32(some.len() as u32);
+    for (i, c) in some {
+        w.u32(i as u32);
+        w.bytes(c);
+    }
+}
+
+fn read_sparse(r: &mut BinReader<'_>) -> Option<Vec<u8>> {
+    let mut b = vec![0; Some(r.u32()? as usize).filter(|n| *n <= MOST_SPARSE)?];
+    for _ in 0..r.u32()? {
+        let i = r.u32()? as usize;
+        let c = r.slice(BLOCK)?;
+        b.chunks_mut(BLOCK).nth(i).filter(|to| to.len() == c.len())?.copy_from_slice(c);
+    }
+    Some(b)
+}
+
 pub fn write_claim_proof(w: &mut BinWriter, p: &Proof, prior_shielded_leaves: &[Hash]) -> Result<(), String> {
     match p {
         Proof::Signed { desc, signature } => {
@@ -1084,6 +1117,14 @@ pub fn write_claim_proof(w: &mut BinWriter, p: &Proof, prior_shielded_leaves: &[
                 w.bytes(&a.data);
                 w.opt(p.aside.marks.get(&a.pubkey), |w, m| w.u64(*m));
             }
+        }
+        Proof::Stuck(p) => {
+            w.u8(8);
+            [&p.data, &p.message].into_iter().for_each(|b| w.bytes(b));
+            write_sparse(w, &p.accounts);
+            w.u32(p.paths.len() as u32);
+            p.paths.iter().for_each(|b| w.bytes(b));
+            w.u32(p.input as u32);
         }
         other => return Err(format!("unsupported Proof wire variant: {other:?}")),
     }
@@ -1298,6 +1339,16 @@ pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
                 before.push(a);
             }
             Proof::Solana(Box::new(SolanaProof { message, signatures, before, aside, runs: BTreeMap::new(), steps: None }))
+        }
+        8 => {
+            let [data, message] = [r.vec(1 << 16)?, r.vec(1 << 16)?];
+            let accounts = read_sparse(r)?;
+            let n = r.u32()? as usize;
+            let paths = (0..n.min(64)).map(|_| r.vec(1 << 12)).collect::<Option<Vec<_>>>()?;
+            if n != paths.len() {
+                return None;
+            }
+            Proof::Stuck(Box::new(StuckProof { data, message, accounts, paths, input: Some(r.u32()? as usize).filter(|n| *n <= MOST_SPARSE)? }))
         }
         _ => return None,
     })

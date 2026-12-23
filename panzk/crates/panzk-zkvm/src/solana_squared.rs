@@ -55,11 +55,13 @@ pub mod gate;
 #[cfg(feature = "devnet")]
 pub mod lifecycle;
 pub mod guarded_wallet;
+pub mod mempool;
 pub mod operator;
 pub mod payword;
 pub mod pq_wallet;
 pub mod qwen_gate;
 pub mod routed_nullifiers;
+pub mod sealed_queue;
 pub mod self_upgrade;
 #[cfg(any(test, feature = "deterministic-testing"))]
 pub mod simulator;

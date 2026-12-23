@@ -9,6 +9,7 @@ use crate::{
     claim_run::{Reader, Refused},
     keccak::{Digest, SolKeccak256 as H},
     ledger_run::{self, CALL, Counters, Crossing, Dg, RUN_LEN, RUN_SEED, Run, VALUE, ZERO, carried},
+    sealed::SEALED,
     wind_out::{self, Escape},
 };
 use pinocchio::{
@@ -140,6 +141,11 @@ fn open(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     if !sound {
         return Err(BAD);
     }
+    let queue = rest[72..].first_chunk().ok_or(BAD)?;
+    // A vault of entries alone settles on proofs, so it names what they are of.
+    if Mempool::read(queue).is_none_or(|q| q.entries && rest[32..64] == [0; 32]) {
+        return Err(BAD);
+    }
     // The bond's account: of the mint, the vault's alone.
     {
         let t = bond.try_borrow()?;
@@ -173,6 +179,7 @@ fn open(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     wr_u64(&mut v, V_WIND_SLOTS, wind);
     wr_u64(&mut v, V_SETTLED, Clock::get()?.slot);
     v[V_EXECUTION..V_WINDOW].copy_from_slice(&rest[32..64]);
+    v[V_KEYS..].copy_from_slice(queue);
     Ok(())
 }
 
@@ -239,11 +246,10 @@ pub(super) fn enqueue(id: &Address, payer: &AccountView, vault: &mut AccountView
     }
     let index = rd_u64(&v, V_DEPOSITS);
     let sum = rd_u64(&v, V_DEPOSITED).checked_add(amount).ok_or(OVERFLOW)?;
-    let chain = {
-        let data = ledger_run::bytes(&carried(&crate::claim_run::dg(back), &what));
-        (deposit_link(&H, &digest_at(&v, V_CHAIN), index, amount, to, kind, &data), data)
-    };
-    let (chain, data) = chain;
+    // Behind one that is sealed it waits, and has its link when its turn comes ([`crate::sealed::RESOLVE`]).
+    let resolved = kind != SEALED && rd_u64(&v, V_RESOLVED) == index;
+    let data = ledger_run::bytes(&if kind == SEALED { what } else { carried(&crate::claim_run::dg(back), &what) });
+    let chain = if resolved { deposit_link(&H, &digest_at(&v, V_CHAIN), index, amount, to, kind, &data) } else { [0; 32] };
     let (at, len) = (index.to_le_bytes(), DEPOSIT_LEN + message.len());
     create_pda_funded(id, payer, record, &[DEPOSIT_SEED, vault.address().as_ref(), &at], len, len)?;
     {
@@ -263,7 +269,10 @@ pub(super) fn enqueue(id: &Address, payer: &AccountView, vault: &mut AccountView
     }
     let mut v = vault.try_borrow_mut()?;
     wr_u64(&mut v, V_DEPOSITS, index + 1);
-    v[V_CHAIN..V_DEPOSITED].copy_from_slice(&chain);
+    if resolved {
+        wr_u64(&mut v, V_RESOLVED, index + 1);
+        v[V_CHAIN..V_DEPOSITED].copy_from_slice(&chain);
+    }
     wr_u64(&mut v, V_DEPOSITED, sum);
     Ok(index)
 }
@@ -360,7 +369,7 @@ fn run_close(id: &Address, a: &mut [AccountView]) -> ProgramResult {
 /// Whoever made it, it is not used up: it is of this one step of the vault. Who made it is returned: that key signed all its calls.
 fn executed(id: &Address, v: &[u8; VAULT_LEN], h: &Header, run: &AccountView) -> Result<[u8; 32], ProgramError> {
     if run.owned_by(id) && run.try_borrow()?.get(..8) == Some(&crate::semvm::machine::CHECK_MAGIC.to_le_bytes()[..]) {
-        return proved(v, h, run);
+        return proved(v, h, run, false);
     }
     let r = run_of(id, run)?;
     let c = &r.c;
@@ -377,13 +386,15 @@ fn executed(id: &Address, v: &[u8; VAULT_LEN], h: &Header, run: &AccountView) ->
     Ok(r.payer)
 }
 
-/// `check` is of a proof, under a key the vault names, that the vault's next batch does what the header says.
-fn proved(v: &[u8; VAULT_LEN], h: &Header, check: &AccountView) -> Result<[u8; 32], ProgramError> {
+/// `check` is of a proof, under a key the vault names, that the vault's next batch does what the header says; with `entries`, that it is of entries of the queue
+/// alone.
+fn proved(v: &[u8; VAULT_LEN], h: &Header, check: &AccountView, entries: bool) -> Result<[u8; 32], ProgramError> {
     use crate::semvm::{machine::c, settle::{digest, settled}};
     let d = check.try_borrow()?;
     let w = super::semvm::words(&d)?;
     let b = settled(w).ok_or(DENIED)?;
     if digest(&b.vault) != h.instance
+        || (entries && b.entries != 1)
         || b.seq != h.seq
         || ledger_run::wide(&b.pre)[..] != v[V_STATE..V_LAST_BATCH]
         || ledger_run::wide(&b.post) != h.post_state
@@ -401,7 +412,7 @@ fn proved(v: &[u8; VAULT_LEN], h: &Header, check: &AccountView) -> Result<[u8; 3
 #[inline(never)]
 fn settle(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let [prover, vault, batch, last, next, sysvar, system, run @ ..] = a else { return Err(BAD) };
-    if data.len() <= HEADER_BYTES || !prover.is_signer() || system.address() != &pinocchio_system::ID {
+    if data.len() < HEADER_BYTES || !prover.is_signer() || system.address() != &pinocchio_system::ID {
         return Err(BAD);
     }
     let (head, rest) = data.split_at(HEADER_BYTES);
@@ -414,15 +425,26 @@ fn settle(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
         || h.seq != seq
         || h.prev_state[..] != v[V_STATE..V_LAST_BATCH]
         || h.inbox < taken
+        || h.inbox > rd_u64(&v, V_RESOLVED)
     {
         return Err(STATE);
     }
     let digest = h.digest(&H);
-    certified(&c, &rest[1..], sysvar, rest[0], &cert_message(&digest))?;
-    let settler = match (v[V_EXECUTION..V_WINDOW] == [0; 32], run) {
-        (true, []) => *prover.address().as_array(),
-        (false, [run]) => executed(id, &v, &h, run)?,
-        _ => return Err(BAD),
+    let settler = if v[V_ENTRIES] == 1 {
+        // Nobody's word: a proof that the batch is of entries alone, and of one at least. What it is of is on this chain, so it publishes nothing.
+        let [check] = run else { return Err(BAD) };
+        if !rest.is_empty() || h.zoda != [0; 144] || !check.owned_by(id) {
+            return Err(BAD);
+        }
+        proved(&v, &h, check, true)?
+    } else {
+        let (&index, roster) = rest.split_first().ok_or(BAD)?;
+        certified(&c, roster, sysvar, index, &cert_message(&digest))?;
+        match (v[V_EXECUTION..V_WINDOW] == [0; 32], run) {
+            (true, []) => *prover.address().as_array(),
+            (false, [run]) => executed(id, &v, &h, run)?,
+            _ => return Err(BAD),
+        }
     };
     // The seat's lease.
     let now = Clock::get()?.slot;
@@ -432,10 +454,10 @@ fn settle(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     if !may_prove(seated.then_some(&operator), prover.address().as_array(), late) {
         return Err(DENIED);
     }
-    // Nothing is left behind that has waited longer than the window. The slots of the queue only grow, so its first speaks for the rest.
+    // Nothing is left behind that has waited longer than the window, and than the keys of what was sealed before it may take. The slots of the queue only grow, so its first speaks for the rest.
     if h.inbox < rd_u64(&v, V_DEPOSITS) {
         let r = deposit_of(id, vault, next)?;
-        if rd_u64(&r, D_INDEX) != h.inbox || now > rd_u64(&r, D_SLOT).saturating_add(rd_u64(&v, V_WINDOW)) {
+        if rd_u64(&r, D_INDEX) != h.inbox || now > rd_u64(&r, D_SLOT).saturating_add(rd_u64(&v, V_WINDOW)).saturating_add(rd_u64(&v, V_KEYS)) {
             return Err(STATE);
         }
     }
@@ -693,7 +715,8 @@ fn bond(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
         return Err(DENIED);
     }
     let amount = rd_u64(data, 0);
-    if digest_at(&v, V_OPERATOR) != [0; 32] || amount < rd_u64(&v, V_MIN_BOND) {
+    // A vault of entries alone has no seat.
+    if v[V_ENTRIES] == 1 || digest_at(&v, V_OPERATOR) != [0; 32] || amount < rd_u64(&v, V_MIN_BOND) {
         return Err(STATE);
     }
     token(3, from, bond, operator, amount, &[])?;

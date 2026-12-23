@@ -153,6 +153,10 @@ def legSt (tx key com : Dg) (d0 a d1 : Word) (before : Dg) (nonce slot : Word) :
 /-- Evidence that the message was ordered, and not signed, is what a transaction that an entry of the queue opened has, and no other. -/
 def OrderedAs (l : List EvItem) (e : Evidence P) : Prop := (∃ p, e = .ordered p) ↔ EvItem.posted ∈ l
 
+/-- The deposit that an entry of a kind with something beside lamports is. -/
+def entryOf (k s : Dg) (n kind : Word) : Deposit :=
+  if kind = kCall then ⟨native, n.toNat, wide k, some (wide s), none⟩ else ⟨native, n.toNat, wide k, none, some (wide s)⟩
+
 /-- The statement with the blocks `l` holds. -/
 inductive Meaning (H : Comp) (Q : Asked) (be : Backend P) (inst : Dg) : List Dg → Prop where
   | leg (tx key com : Dg) (d0 a d1 : Word) (before vk : Dg) (nonce slot : Word) (p : P)
@@ -165,6 +169,8 @@ inductive Meaning (H : Comp) (Q : Asked) (be : Backend P) (inst : Dg) : List Dg 
   | evidence (tx : Dg) (slot fee : Word) (l : List EvItem) (e : Evidence P) (once : ((l.filterMap EvItem.write?).map (·.1)).Nodup)
       (hl : ∀ x ∈ l, x.In H Q tx) (ord : OrderedAs l e) (h : evidenceOk be (stOf tx slot fee l) e = true) :
       Meaning H Q be inst (evBlocks H tx slot fee l)
+  | stuck (root k s : Dg) (n kind : Word) (p : P) (h : be.stuck (wide root) (entryOf k s n kind) p = true) :
+      Meaning H Q be inst (stuckOf root k s n kind)
 
 /-- The claim `x` was checked. -/
 def Held (H : Comp) (Q : Asked) (be : Backend P) (inst : Dg) (x : Dg) : Prop :=
@@ -191,6 +197,7 @@ theorem leg_held {tx key com : Dg} {d0 a d1 : Word} {before vk : Dg} {nonce slot
     exact ⟨p, h⟩
   | consent => simp [legOf, callOf, consentOf] at e
   | floor => simp [legOf, callOf, floorOf] at e
+  | stuck => simp [legOf, callOf, stuckOf] at e
   | evidence tx' slot' fee l' =>
     have := congrArg List.getLast? e
     rw [last_ev] at this
@@ -210,6 +217,7 @@ theorem consent_held (nb : ¬ Broken H Q) {vk key vk' : Dg} {n : Word} (hu : Cha
     exact ⟨p, h⟩
   | leg => simp [legOf, callOf, consentOf] at e
   | floor f vk₁ => simp [consentOf, floorOf] at e
+  | stuck => simp [consentOf, stuckOf] at e
   | evidence tx' slot' fee l' =>
     have := congrArg List.getLast? e
     rw [last_ev] at this
@@ -223,6 +231,7 @@ theorem floor_held {f vk : Dg} (h : Meaning H Q be inst (floorOf f vk)) : ∃ p,
     obtain ⟨rfl, rfl⟩ := e; exact ⟨p, h⟩
   | leg => simp [legOf, callOf, floorOf] at e
   | consent => simp [consentOf, floorOf] at e
+  | stuck => simp [stuckOf, floorOf] at e
   | evidence tx' slot' fee l' =>
     have := congrArg List.getLast? e
     rw [last_ev] at this
@@ -246,6 +255,22 @@ theorem evidence_held (nb : ¬ Broken H Q) {tx : Dg} {slot fee : Word} {l : List
   | leg => rw [e] at last; simp [legOf, callOf, evEnd] at last
   | consent => rw [e] at last; simp [consentOf, evEnd] at last
   | floor => rw [e] at last; simp [floorOf, evEnd] at last
+  | stuck => rw [e] at last; simp [stuckOf, evEnd] at last
+
+theorem stuck_held {root k s : Dg} {n kind : Word} (h : Meaning H Q be inst (stuckOf root k s n kind)) :
+    ∃ p, be.stuck (wide root) (entryOf k s n kind) p = true := by
+  generalize e : stuckOf root k s n kind = l at h
+  cases h with
+  | stuck root' k' s' n' kind' p h =>
+    simp only [stuckOf, List.cons.injEq, Dg.mk.injEq, and_true, true_and] at e
+    obtain ⟨rfl, rfl, rfl, rfl, rfl⟩ := e; exact ⟨p, h⟩
+  | leg => simp [legOf, callOf, stuckOf] at e
+  | consent => simp [consentOf, stuckOf] at e
+  | floor => simp [floorOf, stuckOf] at e
+  | evidence tx' slot' fee l' =>
+    have := congrArg List.getLast? e
+    rw [last_ev] at this
+    simp [stuckOf, evEnd] at this
 
 /-! ## The ledger under its tree -/
 

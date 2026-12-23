@@ -5,7 +5,7 @@ use super::bridge::{CLAIM_DATA, Entry, deposit_of, draw, enqueue, frozen, leave_
 use super::*;
 use dsig_solana_accounts::credit;
 use crate::bridge_vault::{
-    D_AMOUNT, D_INDEX, D_KIND, D_PAYER, V_AUTHORITY, V_DEPOSITED, V_DEPOSITS, V_ESCAPED, V_EXECUTION, V_EXITED, V_INBOX, V_LAST_BATCH, V_NAMESPACE, V_RECLAIMED, V_STATE,
+    D_AMOUNT, D_INDEX, D_KIND, D_PAYER, V_AUTHORITY, V_DEPOSITED, V_DEPOSITS, V_ENTRIES, V_ESCAPED, V_EXECUTION, V_EXITED, V_INBOX, V_LAST_BATCH, V_NAMESPACE, V_RECLAIMED, V_STATE,
     V_TAKEN, V_WINDOW, VAULT_LEN,
 };
 use crate::claim_run::{self, Reader, bytes, dg};
@@ -166,11 +166,17 @@ fn sealed_in(id: &Address, key: &mut AccountView, payer: &AccountView, shell: &m
     credit(vault, amount)
 }
 
+/// A vault of entries alone takes no account: who reads it has Solana's instructions, and an account's bytes are in none of them.
+fn takes_accounts(id: &Address, vault: &AccountView) -> ProgramResult {
+    if live(id, vault)?[V_ENTRIES] == 1 { Err(STATE) } else { Ok(()) }
+}
+
 /// What the shell has of the account `key` of `owner` is the vault's next entry, with `amount` lamports, which the caller moves in. It is away.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn departs(
     id: &Address, key: &Address, owner: &Address, payer: &AccountView, shell: &mut AccountView, vault: &mut AccountView, record: &mut AccountView, amount: u64,
 ) -> ProgramResult {
+    takes_accounts(id, vault)?;
     let mark = rd_u64(&live(id, vault)?, V_DEPOSITS);
     let x = marked(mark, owner.as_array(), &shell.try_borrow()?[S_DATA..]);
     let mut to = [0; 50];
@@ -407,6 +413,9 @@ fn mover(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
         return Err(BAD);
     }
     let v: [u8; VAULT_LEN] = vault_of(id, vault)?;
+    if v[V_ENTRIES] == 1 {
+        return Err(STATE);
+    }
     // The runtime's records: a program names its code, and code whose authority is none is there for good.
     let elf = code.try_borrow()?;
     {

@@ -85,7 +85,7 @@ theorem run_pays {k : Nat} {c : Cx} {x : Left} {r : Dg} (run : Run H Q k c x r) 
     | create _ _ _ _ _ _ _ _ idle => exact ⟨fun _ => plain idle rfl, fun b => absurd idle b⟩
     | register _ _ _ idle => exact ⟨fun _ => plain idle rfl, fun b => absurd idle b⟩
     | upgrade _ _ _ _ _ _ _ _ _ _ _ idle => exact ⟨fun _ => plain idle rfl, fun b => absurd idle b⟩
-    | refund _ k _ _ _ _ _ _ _ back what n idle _ _ _ _ _ hd | bounce _ k back what n _ _ idle _ _ hd =>
+    | refund _ k _ _ _ _ _ _ _ back what n idle _ _ _ _ _ hd | bounce _ k back what n _ _ idle _ _ hd _ _ _ =>
       refine ⟨fun _ => ?_, fun b => absurd idle b⟩
       obtain ⟨ps, h, all⟩ := ih.1 idle
       refine ⟨[givenBack back n c.inbox] :: ps, by simp only [Left.add, h, List.flatten_cons], fun xs m => ?_⟩
@@ -178,7 +178,7 @@ theorem run_answers {k : Nat} {c : Cx} {x : Left} {r : Dg} (run : Run H Q k c x 
       exact ⟨none_ (fun _ m => by rw [List.mem_singleton.1 m]; exact show kValue ≠ kCall by decide), fun b => absurd idle b⟩
     | arrive _ _ _ _ _ _ _ _ idle =>
       exact ⟨none_ (fun _ m => by rw [List.mem_singleton.1 m]; exact show kAccount ≠ kCall by decide), fun b => absurd idle b⟩
-    | bounce _ k back s n _ _ idle _ _ hd =>
+    | bounce _ k back s n _ _ idle _ _ hd _ _ _ =>
       refine ⟨fun e m kd => ?_, fun b => absurd idle b⟩
       rcases List.mem_cons.1 m with rfl | m
       · exact ⟨back, s, hd, rfl, .inl ⟨_, List.mem_append_left _ List.mem_cons_self⟩⟩

@@ -144,8 +144,8 @@ pub struct NetworkManifest {
     pub genesis_pool: Option<GenesisPoolConfig>,
     /// `step::Ledger::to_snapshot_bytes()` in hex.
     pub genesis_ledger_hex: String,
-    /// The Solana programs the ledger runs. They are in its name: another list is another instance. Their accounts and messages come down from L1
-    /// to it where the committee vouches for a batch ([`L1ExecutionKind::CommitteeFastPath`]); any other goes back as it came.
+    /// The Solana programs the ledger runs. They are in its name: another list is another instance. Only a ledger whose batches the committee vouches for
+    /// ([`L1ExecutionKind::CommitteeFastPath`]) may have any; in another no message runs.
     #[serde(default)]
     pub programs: Vec<ProgramEntry>,
 }
@@ -251,6 +251,9 @@ impl NetworkManifest {
     pub fn solana_chain(&self) -> Result<Option<Chain>, String> {
         if self.programs.is_empty() {
             return Ok(None);
+        }
+        if self.execution != L1ExecutionKind::CommitteeFastPath {
+            return Err("programs for a ledger whose batches L1 runs or checks itself".into());
         }
         let mut deployed: Vec<([u8; 32], Program)> = Vec::new();
         for p in &self.programs {

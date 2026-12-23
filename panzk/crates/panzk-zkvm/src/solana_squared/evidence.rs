@@ -356,6 +356,8 @@ pub enum Proof {
     Shielded(Box<ShieldedLeg>),
     /// A batch of a child ledger of private programs.
     PrivateStep(Box<PrivateLeg>),
+    /// That a call of the queue does not run.
+    Stuck(Box<step::stuck::StuckProof>),
 }
 
 #[derive(Clone, Debug)]

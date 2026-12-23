@@ -114,6 +114,8 @@ fn a_batch_is_checked_a_piece_at_a_time() {
             "small" => &[0, 1],
             "large" | "open" => &[1, 10],
             "claims" => &[1, 3],
+            // It has no transaction signed below: a batch here is its deposit alone.
+            "queue" => &[0],
             _ => &[42],
         };
         let mut key = None;

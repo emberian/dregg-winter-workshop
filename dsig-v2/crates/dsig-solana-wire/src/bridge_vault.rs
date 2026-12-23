@@ -84,6 +84,10 @@ pub const CLAIMS_PROGRAM: u8 = 59;
 /// first ([`crate::vault_floor`]).
 pub const CLAIMS_ADMITTED: u8 = 64;
 pub const CLAIMS_NUMERAL: u8 = 65;
+/// That a call which went back does not run: said, or begun to be carried out, and then an account of its message opened
+/// ([`crate::claim_run::stuck`]).
+pub const CLAIMS_STUCK: u8 = 86;
+pub const CLAIMS_OPENED: u8 = 87;
 
 /// The end of a vault whose committee is gone.
 pub const WIND_OUT: u8 = 60;
@@ -171,14 +175,26 @@ pub const V_ESCAPED: usize = V_RECLAIMED + 8;
 pub const V_EXECUTION: usize = V_ESCAPED + 8;
 /// Slots an entry of the queue may wait while batches settle: none settles that leaves an older one behind (Lean `Acts.settle`).
 pub const V_WINDOW: usize = V_EXECUTION + 32;
-pub const VAULT_LEN: usize = V_WINDOW + 8;
+/// How many entries of the queue are resolved ([`crate::sealed`]): the chain is of those, and a batch takes no other. All of them, but behind one that is
+/// sealed.
+pub const V_RESOLVED: usize = V_WINDOW + 8;
+/// Slots a sealed entry may wait for its keys; zero for a vault that takes none.
+pub const V_KEYS: usize = V_RESOLVED + 8;
+/// The key holders ([`crate::sealed::holders_root`]), how many, and how many of them open an entry.
+pub const V_HOLDERS: usize = V_KEYS + 8;
+pub const V_HOLDERS_N: usize = V_HOLDERS + 32;
+pub const V_HOLDERS_T: usize = V_HOLDERS_N + 1;
+/// 1 for a vault whose batches are entries of the queue alone (Lean `Mempool`): it settles on a proof that says so, by whoever brings it, and has no use for the
+/// committee, the seat or the published data. Its state is a function of what Solana holds.
+pub const V_ENTRIES: usize = V_HOLDERS_T + 1;
+pub const VAULT_LEN: usize = V_ENTRIES + 1;
 
 // A deposit's record, at `[DEPOSIT_SEED, vault, index]`.
 pub const D_INDEX: usize = 8;
 pub const D_AMOUNT: usize = 16;
 pub const D_TO: usize = 24;
 /// The chain and the sum with this deposit.
-pub const D_CHAIN: usize = D_TO + 50;
+pub const D_CHAIN: usize = D_TO + 50; // zero until the entry is resolved
 pub const D_SUM: usize = D_CHAIN + 32;
 /// Who gets it back from a frozen vault: whom the depositor named, or the address it was for.
 pub const D_BACK: usize = D_SUM + 8;
@@ -213,8 +229,38 @@ pub const MAX_EXITS: usize = 1 << EXIT_DEPTH;
 pub const MAX_MEMBERS: usize = 64;
 
 /// `OPEN` data after the opcode: namespace, mint, genesis state, committee body, lease slots,
-/// unbonding window, least bond, slots to the wind-out ([`V_WIND_SLOTS`]), the step ledger's name, slots an entry may wait.
-pub const OPEN_DATA: usize = 32 + 32 + 50 + HANDOFF_BODY + 32 + 32 + 8;
+/// unbonding window, least bond, slots to the wind-out ([`V_WIND_SLOTS`]), the step ledger's name, slots an entry may wait, the [`Mempool`].
+pub const OPEN_DATA: usize = 32 + 32 + 50 + HANDOFF_BODY + 32 + 32 + 8 + MEMPOOL;
+pub const MEMPOOL: usize = 8 + 32 + 1 + 1 + 1;
+
+/// What of a vault is about its queue: the vault's bytes from [`V_KEYS`] on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Mempool {
+    pub keys: u64,
+    pub holders: Digest,
+    pub n: u8,
+    pub t: u8,
+    pub entries: bool,
+}
+
+impl Mempool {
+    pub fn to_bytes(&self) -> [u8; MEMPOOL] {
+        let (mut b, mut at) = ([0; MEMPOOL], 0);
+        put(&mut b, &mut at, self.keys.to_le_bytes());
+        put(&mut b, &mut at, self.holders);
+        put(&mut b, &mut at, [self.n, self.t, u8::from(self.entries)]);
+        b
+    }
+
+    /// Of a vault's bytes from [`V_KEYS`] on, if they are sound: holders where there is a time for them, and no more to open an entry than there are.
+    pub fn read(b: &[u8; MEMPOOL]) -> Option<Self> {
+        let mut at = 0;
+        let (keys, holders, [n, t, entries]) = (u64::from_le_bytes(get(b, &mut at)), get(b, &mut at), get(b, &mut at));
+        let sound = entries <= 1
+            && if keys == 0 { (n, t, holders) == (0, 0, [0; 32]) } else { keys <= MAX_WIND_SLOTS && n as usize <= crate::sealed::MAX_HOLDERS && (1..=n).contains(&t) };
+        sound.then_some(Mempool { keys, holders, n, t, entries: entries == 1 })
+    }
+}
 /// The most slots a vault that ends may take, lease and all, before it can be frozen: some 300 days. Nobody deposits into one
 /// that never ends.
 pub const MAX_WIND_SLOTS: u64 = 1 << 26;

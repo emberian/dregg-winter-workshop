@@ -4,6 +4,7 @@ mod bridge;
 mod claims;
 mod crossing;
 mod order;
+mod sealed;
 mod semvm;
 mod token;
 
@@ -18,8 +19,9 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
     match op {
         op::OPEN..=op::RUN_CLOSE | op::WIND_OUT..=op::ESCAPE_CONSENT | op::DEPOSIT_CLOSE | op::POST..=op::READ => bridge::process(id, accounts, op, data),
         op::CHECK_OPEN..=op::CHECK_SETTLE => semvm::process(id, accounts, op, data),
-        op::CLAIMS_OPEN..=op::CLAIMS_PROGRAM | op::CLAIMS_ADMITTED | op::CLAIMS_NUMERAL => claims::process(id, accounts, op, data),
+        op::CLAIMS_OPEN..=op::CLAIMS_PROGRAM | op::CLAIMS_ADMITTED | op::CLAIMS_NUMERAL | op::CLAIMS_STUCK | op::CLAIMS_OPENED => claims::process(id, accounts, op, data),
         crate::vault_order::FILL | crate::vault_order::EXPIRE => order::process(id, accounts, op, data),
+        crate::sealed::SEAL | crate::sealed::RESOLVE => sealed::process(id, accounts, op, data),
         crate::crossing::TAKE..=crate::crossing::MOVER => crossing::process(id, accounts, op, data),
         crate::crossing::SEND_TOKEN | crate::crossing::FETCH_TOKEN => token::process(id, accounts, op, data),
         _ => key_account(id, accounts, op, data, |_, payload| admitted(payload)),

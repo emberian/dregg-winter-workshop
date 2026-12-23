@@ -328,6 +328,9 @@ structure Backend (P : Type) where
   handover : Digest → Digest → Key → Nat → Digest → P → Bool
   /-- A proof that a key refines a floor. -/
   floor : Digest → Digest → P → Bool
+  /-- That an entry with something beside lamports does not stay in the state with a commitment: a call does not run, an account cannot be let in. No action of
+  the kernel asks for it: a batch that gives such an entry back claims it. -/
+  stuck : Digest → Deposit → P → Bool := fun _ _ _ => false
 
 /-! ## The kernel -/
 

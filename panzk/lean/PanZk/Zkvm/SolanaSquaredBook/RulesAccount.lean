@@ -199,9 +199,9 @@ theorem creditM_bwp (hs : IsComp H Q sponge) {c : CW} {p zero one : W .u64} (hc 
 theorem backM_bwp (hs : IsComp H Q sponge) {c : CW} {k : DW} {p a kind zero one : W .u64} (hc : c.Lt n) (hk : k.Lt n) (hp : p.id < n)
     (ha : a.id < n) (hi : kind.id < n) (h0 : zero.id < n) (h1 : one.id < n) (v0 : V zero.id = 0#64) (v1 : V one.id = 1#64) :
     SemBWP mem sponge CallOk V g true n es (backM c p k a kind zero one) (fun o n' _ => n ≤ n' ∧
-      (o.1.id < n' ∧ o.2.1.Lt n' ∧ o.2.2.1.Lt n' ∧ o.2.2.2.id < n') ∧
-      ((V a.id).toNat < lim ∧ V c.inbox.id + 1#64 ≠ 0#64 ∧ V o.1.id = V c.inbox.id + 1#64 ∧ V o.2.2.2.id = V c.acts.id + 1#64) ∧
-      ∃ back what : Dg, Q back what ∧
+      (o.1.id < n' ∧ o.2.1.Lt n' ∧ o.2.2.1.Lt n' ∧ o.2.2.2.1.id < n' ∧ o.2.2.2.2.Lt n') ∧
+      ((V a.id).toNat < lim ∧ V c.inbox.id + 1#64 ≠ 0#64 ∧ V o.1.id = V c.inbox.id + 1#64 ∧ V o.2.2.2.1.id = V c.acts.id + 1#64) ∧
+      ∃ back what : Dg, o.2.2.2.2.v V = what ∧ Q back what ∧
         (o.2.1.v V = chainFrom H (c.deposits.v V) (inBlocks [⟨k.v V, V a.id, V kind.id, carried H back what⟩]) ∧
           ChainIn H Q (c.deposits.v V) (inBlocks [⟨k.v V, V a.id, V kind.id, carried H back what⟩])) ∧
         o.2.2.1.v V = chainFrom H (c.exits.v V) (outBlocks [givenBack back (V a.id) (V c.inbox.id)]) ∧
@@ -221,7 +221,7 @@ theorem backM_bwp (hs : IsComp H Q sponge) {c : CW} {k : DW} {p a kind zero one 
   bfrag chainM_bwp hs _ (by dlt) (by dall) with exits h10
   simp only [List.map_cons, List.map_nil, dwv, v0, h2, h3] at h10
   rw [h7.1] at h8 h9
-  exact .pure fun _ _ _ => ⟨by omega, ⟨by wlt, by dlt, by dlt, by wlt⟩, facts, back.v V, what.v V, h7.2, ⟨h8, h9⟩, h10⟩
+  exact .pure fun _ _ _ => ⟨by omega, ⟨by wlt, by dlt, by dlt, by wlt, by dlt⟩, facts, back.v V, what.v V, rfl, h7.2, ⟨h8, h9⟩, h10⟩
 
 #assert_std_axioms solM_bwp leaveM_bwp tokenM_bwp mintedM_bwp queueM_bwp creditM_bwp backM_bwp
 

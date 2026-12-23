@@ -201,11 +201,12 @@ theorem deposit_never_blocks {c : Cx} {s : L2State} (h : Rel H Q c s) (idle : c.
           amount paid hv (chainIn_all _ _) (chainIn_all _ _) p, rfl, idle, rfl⟩
       · exact away rfl ek
 
-/-- **Nor is a call or an account**, whoever sent it and whatever it is: it can go back. -/
+/-- **Nor is a call or an account**, whoever sent it and whatever it is: where it does not stay it can go back, on a claim that says so. -/
 theorem call_never_blocks {c : Cx} (idle : c.op = 0#64) (room : c.inbox + 1#64 ≠ 0#64) (k back s : Dg) {n kind : Word}
     (more : kind = kCall ∨ kind = kAccount) (amount : n.toNat < lim) :
     ∃ x, Step H All 17 c x { c with inbox := c.inbox + 1#64 } ∧ x.deposits = [⟨k, n, kind, carried H back s⟩] ∧
-      x.exits = [givenBack back n c.inbox] ∧ x.claims = [] := ⟨_, .bounce c k back s n kind more idle room amount trivial, rfl, rfl, rfl⟩
+      x.exits = [givenBack back n c.inbox] ∧ x.claims = [chain H (stuckOf (chain H (topBlocks H c)) k s n kind)] :=
+  ⟨_, .bounce c k back s n kind more idle room amount trivial (chainIn_all _ _) (chainIn_all _ _) (chainIn_all _ _), rfl, rfl, rfl⟩
 
 /-- **A deposit made to be in the way is paid back**: with an account of another address at the place of `k`, the book takes the
 deposit to `k` and pays it back above, to whom it names. That address's account, and every other, is as it was. -/

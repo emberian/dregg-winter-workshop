@@ -160,6 +160,7 @@ pub(super) fn process(id: &Address, a: &mut [AccountView], op: u8, data: &[u8]) 
                 None => None,
             };
             b.is_whole(&SolKeccak256, &v[V_EXECUTION..V_WINDOW], &key, data, shown).map_err(|e| ProgramError::Custom(e as u32))?;
+            b.entries = u64::from(b.is_of_entries(shown));
             w[c::PHASE] = SETTLED;
             Ok(())
         }

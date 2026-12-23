@@ -61,6 +61,9 @@ structure Native (M : Type) where
   /-- The same of a message without its signatures: its first item is `posted`, and the claim is one of a transaction that an entry of the queue
   opened, or of none. -/
   ordered : M → Option (Dg × Word × List EvItem)
+  /-- L1 carried the message with this salt out, on the accounts that paths open under a root, with these lamports for the account that pays for it, and
+  came to an instruction that it does not carry out; or for an account, a path shows what is in its place. -/
+  stuck : M → Dg → Dg → Dg → Word → Word → Bool
 
 /-- What L1 saw. -/
 inductive Seen (M : Type) where
@@ -108,6 +111,9 @@ noncomputable def l1Backend (H : Comp) (Q : Asked) (N : Native M) (inst : Dg) : 
     | .vault floor circuit owner _ _ _ =>
       decide (N.made (.vault floor circuit owner) = true ∧ f = wide floor ∧ vk = wide (N.vk (.vault floor circuit owner)) ∧ N.admitted floor circuit = true)
     | _ => false
+  stuck r d p := match p with
+    | .tx m => decide (∃ (root k s : Dg) (n kind : Word), r = wide root ∧ d = entryOf k s n kind ∧ N.stuck m root k s n kind = true)
+    | _ => false
 
 theorem l1Backend_sigs (N : Native M) (inst : Dg) : TakesSigs H Q (l1Backend H Q N inst) inst :=
   fun tx key com d0 a d1 before vk nonce slot ps path h => ⟨.oneTime ps path, by
@@ -126,6 +132,8 @@ inductive Call (M : Type) where
   | transaction (m : M) (slot : Word)
   /-- A message that nobody signed here, for a transaction that an entry of the queue opened. -/
   | order (m : M) (slot : Word)
+  /-- An entry that does not stay in the state with a root. -/
+  | stuck (m : M) (root k s : Dg) (n kind : Word)
 
 /-- What the program finds a call to show, or `none`: it refuses. -/
 def Call.finds (H : Comp) (N : Native M) (inst : Dg) : Call M → Option (Discharge (Seen M))
@@ -162,6 +170,7 @@ def Call.finds (H : Comp) (N : Native M) (inst : Dg) : Call M → Option (Discha
       if ((items.filterMap EvItem.write?).map (·.1)).Nodup ∧ items.all EvItem.good = true ∧ orderedAs items (Evidence.ordered (Seen.tx m)) = true then
         some (.evidence tx slot fee items (.ordered (.tx m))) else none
     | none => none
+  | .stuck m root k s n kind => if N.stuck m root k s n kind = true then some (.stuck root k s n kind (.tx m)) else none
 
 /-- **What a call shows holds**, for the verifiers that are L1's own sight. -/
 theorem Call.finds_ok {N : Native M} {inst : Dg} {c : Call M} {d : Discharge (Seen M)} (h : c.finds H N inst = some d) :
@@ -226,6 +235,12 @@ theorem Call.finds_ok {N : Native M} {inst : Dg} {c : Call M} {d : Discharge (Se
         simp only [Discharge.ok, evidenceOk, l1Backend, Bool.and_eq_true, decide_eq_true_eq]
         exact ⟨⟨⟨g.1, g.2.1⟩, g.2.2⟩, tx, fee, items, slot, e, rfl⟩
       · cases h
+    · cases h
+  | stuck m root k s n kind =>
+    simp only [Call.finds] at h
+    split at h
+    · rename_i g; cases h
+      exact decide_eq_true ⟨root, k, s, n, kind, rfl, rfl, g⟩
     · cases h
 
 /-- The statements the calls show, in order; `none` when one is refused. -/

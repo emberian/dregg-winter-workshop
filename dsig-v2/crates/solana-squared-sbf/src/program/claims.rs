@@ -129,6 +129,13 @@ pub(super) fn process(id: &Address, a: &mut [AccountView], op: u8, data: &[u8]) 
             let mut d = claims.try_borrow_mut()?;
             claim_run::floor(opened(payer, owned, &mut d)?.0, data).map_err(refused)
         }
+        // Data: what `claim_run::stuck::stuck` or `opened` reads. Accounts: payer (signer), claims.
+        (CLAIMS_STUCK | CLAIMS_OPENED, [payer, claims]) => {
+            let owned = claims.owned_by(id);
+            let mut d = claims.try_borrow_mut()?;
+            let (h, m) = opened(payer, owned, &mut d)?;
+            if op == CLAIMS_STUCK { claim_run::stuck::stuck(h, m, data) } else { claim_run::stuck::opened(h, m, data) }.map_err(refused)
+        }
         // Data: the numeral and the compute units to spend. Accounts: payer (signer), claims.
         (CLAIMS_NUMERAL, [payer, claims]) if data.len() == 12 => {
             let owned = claims.owned_by(id);

@@ -12,9 +12,9 @@
 
 use super::machine::{Refused, SETTLED, STATEMENT_WORDS, c, bytes};
 use crate::bridge_vault::{EXIT_DEPTH, deposit_link, exit_leaf};
-use crate::claim_run::{Head, shows};
+use crate::claim_run::{Head, of_the_queue, shows};
 use crate::keccak::{Digest, Keccak256Oracle};
-use crate::ledger_run::{Crossing, Dg, Frontier, LIMIT, ZERO, chain_from, push_exit, root_of_exits, wide};
+use crate::ledger_run::{BACK, CALL, Crossing, Dg, Frontier, LIMIT, ZERO, chain_from, push_exit, root_of_exits, wide};
 
 /// Lean `inBlocks` and `outBlocks`.
 pub const DEPOSIT: u8 = 1;
@@ -22,7 +22,7 @@ pub const EXIT: u8 = 2;
 /// Bytes of one of either ([`Crossing`]): to whom, lamports, the kind, the data.
 pub const FLOW: usize = 80;
 /// Words after the statement's.
-pub const WORDS: usize = 20 + 4 * (EXIT_DEPTH + 1) + 2;
+pub const WORDS: usize = 20 + 4 * (EXIT_DEPTH + 1) + 6;
 const TAG: &[u8; 8] = b"SSQKEYS1";
 /// Keys a vault may name.
 pub const MAX_KEYS: usize = 16;
@@ -57,8 +57,16 @@ pub struct Batch {
     pub exits_total: u64,
     frontier: [Dg; EXIT_DEPTH + 1],
     begun: u64,
-    _pad: u64,
+    /// The actions that its entries come to (Lean `owes`), and the kind of the last one told. An exit that gives a call back is told right after its entry; one
+    /// told at another time makes this [`NOT_TOLD`].
+    owes: u64,
+    last: u64,
+    /// Whether it is a batch of entries alone ([`Self::is_of_entries`]), once it is settled.
+    pub entries: u64,
+    _pad: [u64; 2],
 }
+
+const NOT_TOLD: u64 = u64::MAX;
 
 const _: () = assert!(size_of::<Batch>() == 8 * (STATEMENT_WORDS + WORDS) && STATEMENT_WORDS == 32);
 
@@ -114,7 +122,13 @@ impl Batch {
             if kind == DEPOSIT {
                 self.inbox_chain = words(&deposit_link(h, &digest(&self.inbox_chain), self.inbox, x.n, &wide(&x.to), x.kind, &digest(&x.data)));
                 self.inbox += 1;
+                self.last = x.kind;
+                self.owes = self.owes.saturating_add(1 + u64::from(x.kind == CALL));
             } else {
+                if x.kind == BACK {
+                    let own = x.data == [self.inbox.wrapping_sub(1), 0, 0, 0] && self.owes != NOT_TOLD;
+                    self.owes = if own { self.owes - u64::from(self.last == CALL) } else { NOT_TOLD };
+                }
                 push_exit(h, &mut frontier, &mut self.n, |i| exit_leaf(h, &vault, self.seq, i, &x)).map_err(|_| Refused::Flows)?;
                 self.exits_total = self.exits_total.checked_add(x.n).ok_or(Refused::Flows)?;
             }
@@ -136,6 +150,12 @@ impl Batch {
             return Err(Refused::Key);
         }
         Ok(())
+    }
+
+    /// Whether it is of entries of the queue alone, which it took in, one at least: it has as many actions as they come to (Lean `MempoolBook.entries_alone`), and what it leaves
+    /// to be claimed is about calls of the queue.
+    pub fn is_of_entries(&self, claims: Option<&Head>) -> bool {
+        self.owes != 0 && self.acts == self.owes && claims.is_none_or(of_the_queue)
     }
 
     pub fn exits_root(&self, h: &impl Keccak256Oracle) -> Digest {

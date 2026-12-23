@@ -35,6 +35,7 @@ noncomputable def withRuns (K : SbpfWordSem.Dig → SbpfWordSem.Dig → SbpfWord
   leg vk st p := p.elim (be.leg vk st) fun _ => false
   handover vk tx k n next p := p.elim (be.handover vk tx k n next) fun _ => false
   floor f vk p := p.elim (be.floor f vk) fun _ => false
+  stuck r d p := p.elim (be.stuck r d) fun _ => false
 
 theorem withRuns_sigs {H : Comp} {Q : Asked} {env : ExecEnv} {r : Reading} {be : Backend P} {inst : Dg} (h : TakesSigs H Q be inst) :
     TakesSigs H Q (withRuns K env r be) inst :=

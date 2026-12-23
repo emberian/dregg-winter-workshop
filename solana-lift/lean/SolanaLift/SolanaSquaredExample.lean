@@ -57,7 +57,7 @@ def ledger : L2State where
 def cfg : Config := ⟨fun _ => false, fun k => if k = name 3 then usd else 0#64, [], 0#400,
   BitVec.toNat, fun _ => some ([0, 1, 2, 3, 4].map name), fun _ => none, fun k _ _ => k⟩
 
-def be : Backend Unit := ⟨fun _ _ => true, fun _ _ => true, fun _ _ => false, fun _ _ _ => true, fun _ _ _ _ _ _ => true, fun _ _ _ => true⟩
+def be : Backend Unit := ⟨fun _ _ => true, fun _ _ => true, fun _ _ => false, fun _ _ _ => true, fun _ _ _ _ _ _ => true, fun _ _ _ => true, fun _ _ _ => false⟩
 
 def legs : List (Leg Unit) := [⟨name 4, 2#400, [⟨native, -30#64⟩], ()⟩]
 def written : List Nat := [0, 1, 2, 3]

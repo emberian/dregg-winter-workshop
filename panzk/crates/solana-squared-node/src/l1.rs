@@ -620,7 +620,7 @@ impl<R: L1Rpc> VaultClient<R> {
         // The ledger is a step ledger, whoever vouches for it, so the vault can end without its committee.
         // An entry of the queue may wait as long as the operator may take over a batch: then no batch settles without it.
         let numbers = [manifest.lease_slots, manifest.unbond_slots, manifest.min_bond, manifest.wind_slots].map(u64::to_le_bytes).concat();
-        let data = [&[vault::OPEN][..], &namespace, self.mint.as_ref(), &genesis, &manifest.handoff()?.body(), &numbers, &execution, &manifest.lease_slots.to_le_bytes()].concat();
+        let data = [&[vault::OPEN][..], &namespace, self.mint.as_ref(), &genesis, &manifest.handoff()?.body(), &numbers, &execution, &manifest.lease_slots.to_le_bytes(), &vault::Mempool::default().to_bytes()].concat();
         let accounts = vec![signer(authority), rw(self.vault()), ro(self.bond_account), ro(SYSTEM)];
         let opened = self.send(&[self.ix(accounts, data)], &[authority], CALL_UNITS).map_err(|e| format!("opening the vault: {e}"))?;
         let data = [&[vault::BOND][..], &manifest.min_bond.to_le_bytes()].concat();

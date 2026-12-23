@@ -109,7 +109,7 @@ theorem run_refines [Nonempty P] (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {in
     | finish _ fee done' opened some_ ran amount native other fees named paid put he =>
       obtain ⟨go, _⟩ := ih rfl hy
       refine ⟨fun _ idle _ _ => absurd idle opened, fun s salt items gs l₁ l h nd => ?_⟩
-      obtain ⟨e, t, ex, ap, h'⟩ := finish_refines nb bc h amount some_ native other fees named put he hx
+      obtain ⟨e, t, ex, _, ap, h'⟩ := finish_refines nb bc h amount some_ native other fees named put he hx
       exact .after ap (by rw [ex]; exact (List.append_nil _).symm) rfl
         (go t rfl h' (by rw [h'.inbox, show c.inbox.toNat = s.inbox from h.base.inbox.symm]; exact nd))
     | upgrade _ k vk m fl cm pt vk' acc' done' r' idle tag room some_ known old new put hu hc hf putDone =>
@@ -147,7 +147,7 @@ theorem run_refines [Nonempty P] (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {in
       rw [is.account nb hd] at first
       obtain ⟨t, ap, h'⟩ := arrive_refines (be := be) nb bc h room amount fresh total held_ old new put first
       exact .after ap rfl rfl (go t idle h' (by rw [h'.inbox, succ_word room, ← h.inbox]; exact nd))
-    | bounce _ k back s₀ n kind more idle room amount hd =>
+    | bounce _ k back s₀ n kind more idle room amount hd _ _ _ =>
       obtain ⟨go, _⟩ := ih rfl hy
       refine ⟨fun s _ h nd => ?_, fun _ _ _ _ _ _ h _ => absurd idle h.busy⟩
       obtain ⟨⟨d, first, is⟩, next⟩ := NextDeposits.tail nd
@@ -330,12 +330,14 @@ inductive Discharge (P : Type) where
   | consent (vk key next : Dg) (n : Word) (p : P)
   | floor (f vk : Dg) (p : P)
   | evidence (tx : Dg) (slot fee : Word) (items : List EvItem) (e : Evidence P)
+  | stuck (root k s : Dg) (n kind : Word) (p : P)
 
 def Discharge.blocks (H : Comp) (inst : Dg) : Discharge P → List Dg
   | .leg tx key com d0 a d1 before vk nonce slot _ => legOf tx key com d0 a d1 before vk inst nonce slot
   | .consent vk key next n _ => consentOf vk (chain H (handoverOf key next n))
   | .floor f vk _ => floorOf f vk
   | .evidence tx slot fee items _ => evBlocks H tx slot fee items
+  | .stuck root k s n kind _ => stuckOf root k s n kind
 
 /-- The claim it discharges. -/
 def Discharge.claim (H : Comp) (inst : Dg) (d : Discharge P) : Dg := chain H (d.blocks H inst)
@@ -388,6 +390,7 @@ def Discharge.ok (be : Backend P) : Discharge P → Bool
   | .floor f vk p => be.floor (wide f) (wide vk) p
   | .evidence tx slot fee items e =>
     decide ((items.filterMap EvItem.write?).map (·.1)).Nodup && items.all EvItem.good && orderedAs items e && evidenceOk be (stOf tx slot fee items) e
+  | .stuck root k s n kind p => be.stuck (wide root) (entryOf k s n kind) p
 
 /-- The blocks it hashed doing so. -/
 def EvItem.Hashed (H : Comp) (Q : Asked) (tx : Dg) : EvItem → Prop
@@ -408,6 +411,7 @@ theorem Discharge.held {inst : Dg} {d : Discharge P} (ok : d.ok (H := H) be = tr
   | leg tx key com d0 a d1 before vk nonce slot p => exact .leg _ _ _ _ _ _ _ _ _ _ p ok
   | consent vk key next n p => exact .consent _ _ _ _ p (hq.handover _ _ _ _ _ rfl) ok
   | floor f vk p => exact .floor _ _ p ok
+  | stuck root k s n kind p => exact .stuck _ _ _ _ _ p ok
   | evidence tx slot fee items e =>
     simp only [Discharge.ok, Bool.and_eq_true, decide_eq_true_eq] at ok
     refine .evidence tx slot fee items e ok.1.1.1 (fun x m => ?_) (orderedAs_ok ok.1.2) ok.2

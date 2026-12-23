@@ -36,6 +36,8 @@ use crate::ledger_run::{ACCOUNT, CALL, Crossing, Dg, LIMIT, ZERO, chain_from, co
 use crate::semvm::machine;
 use crate::vault_floor::{self, CHECKER, Checker, Circuit, Terms};
 
+pub mod stuck;
+
 pub type Key = [u8; 32];
 type D50 = [u8; 50];
 
@@ -124,6 +126,8 @@ pub enum Refused {
     Rule,
     /// A numeral of a floor's statement that is too long, or not made yet.
     Numeral,
+    /// A call said not to run, which nothing here stops.
+    Runs,
     /// The instance names no checker of floors, or the check is of another key, unfinished, or of another floor, circuit or environment.
     Floor,
 }
@@ -140,6 +144,8 @@ const WALK: u64 = 2;
 const RUN: u64 = 3;
 /// Reading the accounts as they are left.
 const AFTER: u64 = 4;
+/// Opening the accounts of a call that is said not to run ([`stuck`]).
+const OPENS: u64 = 5;
 
 /// Compute units of the work, over what it costs.
 pub mod price {
@@ -205,6 +211,9 @@ pub struct Head {
     pub claims: Dg,
     pub count: u64,
     pub phase: u64,
+    /// Claims among them that are not about a call of the queue alone: a key's leg or consent, a floor, a transaction that was signed here or has a leg.
+    foreign: u64,
+    stuck: stuck::Stuck,
     chain: [u64; 7],
     /// Whether the ledger has a checker of floors, it, and the terms made for its statements.
     floors: u64,
@@ -529,6 +538,12 @@ pub fn open(h: &mut Head, m: &[u8], payer: &Key, vault: &Key, data: &[u8], recor
     Ok(())
 }
 
+/// Whether all the claims of `h` are about calls of the queue, by themselves: so a batch that leaves them has nothing of anybody's choice in them
+/// (Lean `Mempool.Faithful`).
+pub fn of_the_queue(h: &Head) -> bool {
+    h.foreign == 0
+}
+
 /// Whether `h` is of `vault`'s ledger `inst`, has nothing under way, and established the claims with the digest `claims`.
 pub fn shows(h: &Head, vault: &Dg, inst: &Dg, claims: &Dg) -> bool {
     h.magic == MAGIC && h.phase == IDLE && h.vault == *vault && h.inst == *inst && h.claims == *claims && h.count != 0
@@ -636,6 +651,7 @@ pub fn leg(h: &mut Head, data: &[u8], signed: impl Fn(&Key, &[u8]) -> bool) -> R
     if !signed(pk, &wide(&chain(&blocks))) {
         return Err(Refused::Signature);
     }
+    h.foreign += 1;
     h.holds(&blocks);
     Ok(())
 }
@@ -661,6 +677,7 @@ pub fn consent(h: &mut Head, data: &[u8], signed: impl Fn(&Key, &[u8]) -> bool) 
     if !signed(pk, &digest50_framed(b"solana-squared.step-consent/v1", &[&wide(&h.inst), &wide(&to)])) {
         return Err(Refused::Signature);
     }
+    h.foreign += 1;
     h.holds(&[vk, to, [4, 0, 0, 0]]);
     Ok(())
 }
@@ -674,6 +691,7 @@ pub fn floor(h: &mut Head, data: &[u8]) -> Res {
     }
     let (prog, rest) = data.split_at(50);
     let (circuit, owner) = rest.split_at(50);
+    h.foreign += 1;
     h.holds(&[dg(&prog[..32]), program_vk(prog, circuit, owner.try_into().expect("32 bytes")), [5, 0, 0, 0]]);
     Ok(())
 }
@@ -707,6 +725,7 @@ pub fn admitted(h: &mut Head, data: &[u8], check: &[u64]) -> Res {
         return Err(Refused::Floor);
     }
     let floor = h.checker.floor(unit, count);
+    h.foreign += 1;
     h.holds(&[short(&floor), vault_vk(&floor, &circuit.digest(), owner), [5, 0, 0, 0]]);
     Ok(())
 }
@@ -946,35 +965,19 @@ pub fn data_at(stack: usize, heap: usize) -> usize {
 /// came down under or zero.
 pub const IMAGE_HEAD: usize = 72;
 
-/// Begin the evidence of a transaction (Lean `evBlocks`). Data: the message's bytes (`u16`), those the accounts take (`u32`), the
-/// slot, and for each account of a key with a leg in it, in the message's order, the key, its commitment after and the lamports
-/// it takes in. Without `signed` the message is one that an entry of the queue ordered: the claim says so (Lean `EvItem.posted`), and only a
-/// transaction that the entry opened has a claim that does, so nobody's word is taken here for its signers.
-pub fn begin(h: &mut Head, m: &mut [u8], data: &[u8], signed: Option<impl Fn(&Key, &[u8]) -> bool>) -> Res {
-    h.idle()?;
-    if h.solana != 1 {
-        return Err(Refused::Chain);
-    }
-    let mut r = Reader(data);
-    let n = u16::from_le_bytes(r.take(2)?.try_into().expect("2 bytes")) as usize;
-    let len = r.u32()? as usize;
-    h.slot = r.u64()?;
-    if n > MESSAGE || r.0.len() % 72 != 0 || r.0.len() / 72 > MAX_CALLS {
-        return Err(Refused::Shape);
-    }
-    h.calls = (r.0.len() / 72) as u64;
-    for c in &mut h.call[..h.calls as usize] {
-        *c = Call { key: r.dg()?, commitment: r.dg()?, lamports: r.u64()?, flow: 0 };
-    }
-    let b = &m[..n];
+/// Whether the account at place `i` of a message, with the key `k` and no leg, is one it writes: any that is no program.
+fn written(h: &Head, programs: &u64, i: usize, k: &Dg) -> bool {
+    !(programs >> i & 1 == 1 || *bytes(k) == SYSTEM || *bytes(k) == BRIDGE || h.program[..h.programs as usize].contains(k))
+}
+
+/// What the message `b` is to this ledger, whoever gives it: its parts, the programs it runs as a set of places, and the fee. A refusal is of the
+/// message itself. `calls` of its accounts have legs.
+fn plan<'a>(h: &Head, b: &'a [u8], calls: usize) -> Res<(Message<'a>, u64, u64)> {
+    let n = b.len();
     let msg = Message::read(b)?;
-    // Written for this ledger, and signed by all who must.
+    // Written for this ledger, each account named once, and the first one there to pay.
     if msg.lifetime[..24] != bytes50(&h.chain)[..24] {
         return Err(Refused::Chain);
-    }
-    h.ordered = signed.is_none() as u64;
-    if signed.is_some_and(|signed| !msg.keys[..msg.signers].iter().all(|k| signed(k, b))) {
-        return Err(Refused::Signature);
     }
     for (i, k) in msg.keys.iter().enumerate() {
         if msg.keys[..i].contains(k) {
@@ -1003,7 +1006,41 @@ pub fn begin(h: &mut Head, m: &mut [u8], data: &[u8], signed: Option<impl Fn(&Ke
         return Err(Refused::Message);
     }
     let priority = if priced == 0 { 0 } else { (priced * limit.ok_or(Refused::Message)?).div_ceil(1_000_000) };
-    h.fee = u64::try_from(priority + 5_000 * msg.signers as u128).map_err(|_| Refused::Amount)?;
+    let fee = u64::try_from(priority + 5_000 * msg.signers as u128).map_err(|_| Refused::Amount)?;
+    let images = msg.keys.iter().enumerate().filter(|(i, k)| written(h, &programs, *i, &dg(*k))).count();
+    if !msg.writable(0) || (calls == 0 && !written(h, &programs, 0, &dg(&msg.keys[0]))) || images > MAX_IMAGES + calls {
+        return Err(Refused::Message);
+    }
+    Ok((msg, programs, fee))
+}
+
+/// Begin the evidence of a transaction (Lean `evBlocks`). Data: the message's bytes (`u16`), those the accounts take (`u32`), the
+/// slot, and for each account of a key with a leg in it, in the message's order, the key, its commitment after and the lamports
+/// it takes in. Without `signed` the message is one that an entry of the queue ordered: the claim says so (Lean `EvItem.posted`), and only a
+/// transaction that the entry opened has a claim that does, so nobody's word is taken here for its signers.
+pub fn begin(h: &mut Head, m: &mut [u8], data: &[u8], signed: Option<impl Fn(&Key, &[u8]) -> bool>) -> Res {
+    h.idle()?;
+    if h.solana != 1 {
+        return Err(Refused::Chain);
+    }
+    let mut r = Reader(data);
+    let n = u16::from_le_bytes(r.take(2)?.try_into().expect("2 bytes")) as usize;
+    let len = r.u32()? as usize;
+    h.slot = r.u64()?;
+    if n > MESSAGE || r.0.len() % 72 != 0 || r.0.len() / 72 > MAX_CALLS {
+        return Err(Refused::Shape);
+    }
+    h.calls = (r.0.len() / 72) as u64;
+    for c in &mut h.call[..h.calls as usize] {
+        *c = Call { key: r.dg()?, commitment: r.dg()?, lamports: r.u64()?, flow: 0 };
+    }
+    let b = &m[..n];
+    let (msg, programs, fee) = plan(h, b, h.calls as usize)?;
+    h.fee = fee;
+    h.ordered = signed.is_none() as u64;
+    if signed.is_some_and(|signed| !msg.keys[..msg.signers].iter().all(|k| signed(k, b))) {
+        return Err(Refused::Signature);
+    }
     // The legs are of the message's accounts, each once, in its order; every other account that is no program is written.
     let (mut calls, mut images) = (0, 0);
     let end = m.len();
@@ -1015,7 +1052,7 @@ pub fn begin(h: &mut Head, m: &mut [u8], data: &[u8], signed: Option<impl Fn(&Ke
             calls += 1;
             continue;
         }
-        if programs >> i & 1 == 1 || *bytes(&k) == SYSTEM || *bytes(&k) == BRIDGE || h.program[..h.programs as usize].contains(&k) {
+        if !written(h, &programs, i, &k) {
             continue;
         }
         let head = m.get(at..at + IMAGE_HEAD).ok_or(Refused::Account)?;
@@ -1109,6 +1146,16 @@ impl<'a> Tx<'a> {
     /// Go on for `budget` compute units, with the program [`Self::wants`] when it wants one; whether the transaction is done, and
     /// its claim chained.
     pub fn go(&mut self, prog: Option<&Prog>, budget: u64) -> Res<bool> {
+        match self.on(prog, budget) {
+            Err(e) if self.h.stuck.is_on() && e.is_the_messages() => {
+                stuck::stops(self.h);
+                Ok(true)
+            }
+            r => r,
+        }
+    }
+
+    fn on(&mut self, prog: Option<&Prog>, budget: u64) -> Res<bool> {
         if self.h.magic != MAGIC || self.h.phase == IDLE {
             return Err(Refused::State);
         }
@@ -1160,9 +1207,6 @@ impl<'a> Tx<'a> {
         }
         // The fee, from the first signer.
         let msg = Message::read(self.message())?;
-        if !msg.writable(0) {
-            return Err(Refused::Message);
-        }
         self.pay(dg(&msg.keys[0]), 0, self.h.fee)?;
         self.h.phase = WALK;
         Ok(true)
@@ -1309,6 +1353,9 @@ impl<'a> Tx<'a> {
 
     /// Every write's digests, every leg and every exit, in order: the transaction's digest and its claim.
     fn finish(&mut self) -> Res<bool> {
+        if self.h.stuck.is_on() {
+            return Err(Refused::Runs);
+        }
         let b = &self.m[..self.h.message as usize];
         let msg = Message::read(b)?;
         let (exits, blocks) = exits(b, &msg)?;
@@ -1346,6 +1393,7 @@ impl<'a> Tx<'a> {
         x = compress(&x, &[9, self.h.fee, self.h.slot, 0]);
         self.h.claims = compress(&self.h.claims, &x);
         self.h.count += 1;
+        self.h.foreign += u64::from(self.h.ordered == 0 || self.h.calls != 0);
         self.h.phase = IDLE;
         Ok(true)
     }

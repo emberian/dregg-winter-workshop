@@ -19,6 +19,7 @@ pub mod meter;
 pub mod pcs;
 #[cfg(feature = "std")]
 pub mod prover;
+pub mod sealed;
 pub mod semvm;
 pub mod slab;
 pub mod slbc;

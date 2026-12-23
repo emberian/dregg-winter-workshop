@@ -40,6 +40,7 @@ pub mod l1_claims;
 pub mod l1_floor;
 pub mod settle;
 pub mod span;
+pub mod stuck;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
@@ -685,8 +686,8 @@ impl Batch {
         self.deposit_back(to, lamports, to)
     }
 
-    /// Take in the next entry made above, a call, and give it back: its message is not run. Any call may be, so none holds up the queue; that one was
-    /// which could run is for the committee to refuse.
+    /// Take in the next entry made above, a call, and give it back: its message is not run. That it does not run in the state the batch is in here is a claim
+    /// ([`stuck`]), so a call that runs cannot be given back.
     pub fn bounce(&mut self, to: Root, lamports: u64, back: Root, salt: Root) -> Result<(), StepError> {
         self.turn_back(to, lamports, back, salt, wire::CALL)
     }
@@ -728,6 +729,7 @@ impl Batch {
         self.tag(17);
         self.tape.extend([to, back, what].concat());
         self.tape.extend([lamports, kind, 0, 0]);
+        self.claims.push(Claim::Stuck { root: self.ledger.root(), to, what, lamports, kind });
         self.exits.push(Crossing::given_back(back, lamports, self.ledger.inbox));
         self.ledger.inbox += 1;
         self.deposits.push(Crossing { to, n: lamports, kind, data: carried(&back, &what) });

@@ -535,7 +535,9 @@ fn a_call_runs_or_goes_back() {
     assert_eq!(b.deposits, [entry(1_000), entry(5), put_in(r(1), 9)]);
     // The second entry went back whole.
     assert_eq!(b.exits, [ask, Crossing::given_back(home, 5, l.inbox + 1)]);
-    let [Claim::Evidence { tx, items, .. }] = &b.claims[..] else { panic!("the evidence of what the message did") };
+    let [Claim::Evidence { tx, items, .. }, Claim::Stuck { to, what, lamports: 5, .. }] = &b.claims[..] else { panic!("the evidence of what the message did") };
+    // That the second did not run is a claim about the state it was in.
+    assert_eq!((*to, *what), (payer, salt));
     assert_eq!((*tx, &items[0], items.last()), (t.digest(), &EvItem::Posted, Some(&EvItem::Exit(ask))));
     // The same transaction, signed here, leaves another claim: no evidence of the one passes for the other.
     let signed = Claim::Evidence { tx: *tx, slot: b.ledger().slot, fee: 100, items: items[1..].to_vec() };

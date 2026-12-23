@@ -13,6 +13,9 @@ set_option autoImplicit false
 
 variable {H : Comp} {Q : Asked} {P : Type} {cfg : Config} {be : Backend P}
 
+/-- The action is a message that an entry of the queue ordered, with evidence of what it wrote. -/
+def Ordered (a : Action P) : Prop := ∃ (e : Exec P) (p : P), a = .exec e ∧ e.evidence = .ordered p ∧ e.writes ≠ []
+
 /-- A transaction opened, by nobody's order (`o = []`) or by that of the entry taken in last. -/
 theorem open_refines {c : Cx} {s : L2State} (h : Rel H Q c s) {tx salt pay : Dg} {o : List EvItem} {wr : Word} (hn : ChainIn H Q Dg.zero [salt])
     (he : ChainIn H Q Dg.zero (tx :: o.flatMap (EvItem.blocks H tx))) (none_ : wr ≠ 1#64) (ho : o = [] ∨ o = [.posted])
@@ -364,7 +367,7 @@ theorem finish_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {c : Cx} {s :
     (native_ : c.fn + fee = 0#64) (other : c.fv = 0#64) (fees : (c.fees + fee).toNat < lim) (named : c.nm = c.tx)
     (put_ : Put H Q (slotOf c.tx) Dg.zero c.tx c.done done') (he : Q c.ev (evEnd fee c.slot))
     (held : ∀ y ∈ (if c.wr = 1#64 then [H c.ev (evEnd fee c.slot)] else []), Held H Q be c.inst y) :
-    ∃ e t, exitsOf e = items.filterMap EvItem.exit? ∧ apply cfg be s e = some t ∧
+    ∃ e t, exitsOf e = items.filterMap EvItem.exit? ∧ (EvItem.posted ∈ items → c.wr = 1#64 → Ordered e) ∧ apply cfg be s e = some t ∧
       Rel H Q { c with done := done', fees := c.fees + fee, op := 0#64 } t := by
   obtain ⟨ks, k₁, k₂, k₃⟩ := h.keys
   let ws : List (Key × Account) := (items.filterMap EvItem.write?).map fun w => (wide w.1, w.2.2)
@@ -439,7 +442,11 @@ theorem finish_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {c : Cx} {s :
     have a₁ := lt_lim hf; have a₂ := lt_lim amount
     simp only at a₁
     rw [BitVec.toNat_add]; omega
-  refine ⟨.exec e, { s with accounts := l, vault := [(native, (c.vault.toNat : Int))], fees := s.fees + fee.toNat, done := wide c.tx :: s.done }, rfl, ?_, ?_⟩
+  refine ⟨.exec e, { s with accounts := l, vault := [(native, (c.vault.toNat : Int))], fees := s.fees + fee.toNat, done := wide c.tx :: s.done }, rfl, ?_, ?_, ?_⟩
+  · intro mem w1
+    have ne : items.filterMap EvItem.write? ≠ [] := (h.wr.resolve_left fun q => q.1 w1).2
+    obtain ⟨p, ep⟩ := (evok.resolve_left ne).2.2 mem
+    exact ⟨e, p, rfl, ep, by simpa [e, ws] using ne⟩
   · show exec cfg be s e = some _
     unfold exec
     rw [ite_eq_left hd]

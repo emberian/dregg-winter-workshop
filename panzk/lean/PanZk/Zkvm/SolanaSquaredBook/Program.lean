@@ -18,7 +18,7 @@ lamports; that a new account takes no other's place; that the vault holds what l
 **What comes from above is never in the way** (`Liveness.lean`): `deposit` adds lamports to a key's account, `credit` to a Solana account or to
 a new one where the place is free, and `refund` gives them back where another account has the place. An entry may be a **call**: a Solana
 message whose signers signed it above. `call` takes one: its lamports go to the account that pays for the message, and the next thing
-to end is that message's transaction, whose evidence says `posted` where another's has signatures. `bounce` gives one back instead. A batch
+to end is that message's transaction, whose evidence says `posted` where another's has signatures. `bounce` gives one back instead, and claims that its message does not run (`stuckOf`). A batch
 that takes a call in has done one or the other. Or it may be an **account** of a Solana program, with its data: `arrive` puts it at its address, or
 `bounce` gives it back.
 
@@ -75,6 +75,9 @@ def handoverOf (key vk : Dg) (nonce : Word) : List Dg := [key, vk, ⟨3#64, nonc
 /-- The present key agrees to the change `u`. -/
 def consentOf (old u : Dg) : List Dg := [old, u, ⟨4#64, 0#64, 0#64, 0#64⟩]
 def floorOf (floor vk : Dg) : List Dg := [floor, vk, ⟨5#64, 0#64, 0#64, 0#64⟩]
+/-- In the state with the root `root`, the entry of `n` lamports for `k` that carries `s` does not stay: by its kind, a message that does not run or an account that
+cannot be let in. -/
+def stuckOf (root k s : Dg) (n kind : Word) : List Dg := [root, k, s, ⟨11#64, n, kind, 0#64⟩]
 def evEnd (fee slot : Word) : Dg := ⟨9#64, fee, slot, 0#64⟩
 
 /-- The digest of an account of the System program without data: the first four words of
@@ -185,6 +188,10 @@ variable (H : Comp) (Q : Asked)
 def Put (i : Nat) (v w r r' : Dg) : Prop :=
   ∃ sibs : List Dg, sibs.length = depth ∧ Path H Q sibs i v r ∧ Path H Q sibs i w r'
 
+/-- The blocks of the root of `c`: the trees and counters, then the registry, then what L1 holds. -/
+def accBlocks (c : Cx) : List Dg := [c.acc, c.done, ⟨c.fees, c.inbox, 0#64, 0#64⟩]
+def topBlocks (c : Cx) : List Dg := [chain H (accBlocks c), c.reg, ⟨c.vault, c.slot, c.bond, 0#64⟩]
+
 /-- One item, by its region. -/
 inductive Step : Nat → Cx → Left → Cx → Prop where
   | tick (c : Cx) (idle : c.op = 0#64) (room : c.slot + 1#64 ≠ 0#64) :
@@ -274,9 +281,13 @@ inductive Step : Nat → Cx → Left → Cx → Prop where
       Step 16 c { deposits := [⟨k, n, kCall, carried H back s⟩], acts := 1 }
         { c with acc := acc', inbox := c.inbox + 1#64, vault := c.vault + n, tx, nm := chain H [H s pay], ev := chain H [tx, posted], pay
                  fn := 0#64, fa := 0#64, fv := 0#64, op := 1#64, wr := 2#64 }
-  /-- A call that is not run goes back, and an account that is not let in, and nothing else happens. -/
-  | bounce (c : Cx) (k back s : Dg) (n kind : Word) (more : kind = kCall ∨ kind = kAccount) (idle : c.op = 0#64) (room : c.inbox + 1#64 ≠ 0#64) (amount : n.toNat < lim) (hd : Q back s) :
-      Step 17 c { deposits := [⟨k, n, kind, carried H back s⟩], exits := [givenBack back n c.inbox], acts := 1 }
+  /-- A call that does not run goes back, and an account that cannot be let in, and nothing else happens. That it is so is a claim about the state the batch is in
+  there: who makes the batch cannot give back one that stays. -/
+  | bounce (c : Cx) (k back s : Dg) (n kind : Word) (more : kind = kCall ∨ kind = kAccount) (idle : c.op = 0#64) (room : c.inbox + 1#64 ≠ 0#64) (amount : n.toNat < lim)
+      (hd : Q back s) (h₁ : ChainIn H Q Dg.zero (accBlocks c)) (h₂ : ChainIn H Q Dg.zero (topBlocks H c))
+      (hs : ChainIn H Q Dg.zero (stuckOf (chain H (topBlocks H c)) k s n kind)) :
+      Step 17 c { claims := [chain H (stuckOf (chain H (topBlocks H c)) k s n kind)], deposits := [⟨k, n, kind, carried H back s⟩]
+                  exits := [givenBack back n c.inbox], acts := 1 }
         { c with inbox := c.inbox + 1#64 }
   /-- An account of a Solana program comes down to its address, where nothing is or lamports alone. The data the ledger has of it is the
   entry's. -/
@@ -295,10 +306,6 @@ inductive Step : Nat → Cx → Left → Cx → Prop where
       Step 14 c { claims := if floored then [chain H (floorOf fl vk)] else [], acts := 1 } { c with acc := acc' }
   | register (c : Cx) (vk reg' : Dg) (idle : c.op = 0#64) (some_ : vk.a ≠ 0#64) (put : Put H Q (slotOf vk) Dg.zero vk c.reg reg') :
       Step 15 c { acts := 1 } { c with reg := reg' }
-
-/-- The blocks of the root of `c`: the trees and counters, then the registry, then what L1 holds. -/
-def accBlocks (c : Cx) : List Dg := [c.acc, c.done, ⟨c.fees, c.inbox, 0#64, 0#64⟩]
-def topBlocks (c : Cx) : List Dg := [chain H (accBlocks c), c.reg, ⟨c.vault, c.slot, c.bond, 0#64⟩]
 
 /-- From an item to the end of the tape: what was left, and the last root. -/
 inductive Run : Nat → Cx → Left → Dg → Prop where
@@ -1056,8 +1063,8 @@ def callProg : SemM (W .u64) := do
   jumpM q { c with acc, inbox, vault, deposits, acts, tx, nm, ev, pay, fn := zero, fa := zero, fv := zero, op := one, wr := two }
 
 /-- An entry goes back: at `p` who has it, and what it carried. `k` is whom it was for. What comes back is the queue's count, the digests of
-the entries and of the exits, and the number of actions. -/
-def backM (c : CW) (p : W .u64) (k : DW) (n kind zero one : W .u64) : SemM (W .u64 × DW × DW × W .u64) := do
+the entries and of the exits, the number of actions, and what it carried. -/
+def backM (c : CW) (p : W .u64) (k : DW) (n kind zero one : W .u64) : SemM (W .u64 × DW × DW × W .u64 × DW) := do
   let two ← constW 2#64
   let three ← constW 3#64
   let back ← readD p
@@ -1066,7 +1073,7 @@ def backM (c : CW) (p : W .u64) (k : DW) (n kind zero one : W .u64) : SemM (W .u
   let data ← hashD back what
   let (inbox, deposits, acts) ← queueM c k data n kind zero one
   let exits ← chainM c.exits [back, ⟨c.inbox, zero, zero, zero⟩, ⟨two, n, three, zero⟩]
-  pure (inbox, deposits, exits, acts)
+  pure (inbox, deposits, exits, acts, what)
 
 /-- `13`: the key an entry is for; the record at its place, another key's; `(amount, siblings)`, `_`; who has it back; what it carried. -/
 def refundProg : SemM (W .u64) := do
@@ -1093,11 +1100,11 @@ def refundProg : SemM (W .u64) := do
   let leaf ← chainM z [j, x, m, fl, cm, pt]
   let _ ← putM sib k leaf leaf c.acc
   let p₃ ← addKW p 16#64
-  let (inbox, deposits, exits, acts) ← backM c p₃ k n zero zero one
+  let (inbox, deposits, exits, acts, _) ← backM c p₃ k n zero zero one
   let q ← addKW p 20#64
   jumpM q { c with inbox, deposits, exits, acts }
 
-/-- `17`: whom a call or an account was for; who has it back; what it carried; `(amount, kind)`. -/
+/-- `17`: whom a call or an account was for; who has it back; what it carried; `(amount, kind)`. The claim names the root of the state it is in. -/
 def bounceProg : SemM (W .u64) := do
   let p ← arg0W
   let c := cw
@@ -1113,9 +1120,15 @@ def bounceProg : SemM (W .u64) := do
   let more ← call ||w account
   requireW more
   let p₂ ← addKW p 2#64
-  let (inbox, deposits, exits, acts) ← backM c p₂ k n kind zero one
+  let (inbox, deposits, exits, acts, s) ← backM c p₂ k n kind zero one
+  let z : DW := ⟨zero, zero, zero, zero⟩
+  let a ← chainM z [c.acc, c.done, ⟨c.fees, c.inbox, zero, zero⟩]
+  let r ← chainM z [a, c.reg, ⟨c.vault, c.slot, c.bond, zero⟩]
+  let eleven ← constW 11#64
+  let stuck ← chainM z [r, k, s, ⟨eleven, n, kind, zero⟩]
+  let claims ← hashD c.claims stuck
   let q ← addKW p 8#64
-  jumpM q { c with inbox, deposits, exits, acts }
+  jumpM q { c with inbox, deposits, exits, claims, acts }
 
 /-- `18`: the address; `(amount, siblings)`; `(whether an account is there, its lamports)`; who has the entry back; the account's digest. -/
 def arriveProg : SemM (W .u64) := do

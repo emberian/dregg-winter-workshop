@@ -110,7 +110,7 @@ theorem refund_region (hs : IsComp H Q sponge) :
   bfrag putM_bwp (by wlt) (by dlt) (by dlt) (by dlt) (by dlt) with r h18
   bstep p3 h19
   refine SemBWP.step (backM_bwp hs (cw_lt (by omega)) (by dlt) (by wlt) (by wlt) (by wlt) (by wlt) (by wlt) h0 h1) ?_
-  intro ⟨inbox, deposits, exits, acts⟩ _ _ _ ⟨_, ⟨_, _, _, _⟩, ⟨h32, h33, h34, h35⟩, back, what, hd, ⟨h36, h37⟩, h38, h39⟩
+  intro ⟨inbox, deposits, exits, acts, _⟩ _ _ _ ⟨_, ⟨_, _, _, _, _⟩, ⟨h32, h33, h34, h35⟩, back, what, _, hd, ⟨h36, h37⟩, h38, h39⟩
   dsimp only at *
   bstep q h40
   bjump next_ next
@@ -147,18 +147,27 @@ theorem bounce_region (hs : IsComp H Q sponge) :
   bstep u h24
   bstep p2 h6
   refine SemBWP.step (backM_bwp hs (cw_lt (by omega)) (by dlt) (by wlt) (by wlt) (by wlt) (by wlt) (by wlt) h0 h1) ?_
-  intro ⟨inbox, deposits, exits, acts⟩ _ _ _ ⟨_, ⟨_, _, _, _⟩, ⟨h32, h33, h34, h35⟩, back, what, hd, ⟨h36, h37⟩, h38, h39⟩
+  intro ⟨inbox, deposits, exits, acts, s⟩ _ _ _ ⟨_, ⟨_, _, _, _, _⟩, ⟨h32, h33, h34, h35⟩, back, what, es, hd, ⟨h36, h37⟩, h38, h39⟩
   dsimp only at *
+  bfrag chainM_bwp hs _ (by dlt) (by dall) with a h41
+  bfrag chainM_bwp hs _ (by dlt) (by dall) with r h42
+  bstep eleven h43
+  bfrag chainM_bwp hs _ (by dlt) (by dall) with stuck h44
+  bfrag hashD_bwp hs (by dlt) (by dlt) with claims h45
   bstep q h40
   bjump next_ next
   rw [h0] at h3
+  simp only [List.map_cons, List.map_nil, dw0 h0, dwv, h0, h43, es] at h41 h42 h44
+  rw [h41.1] at h42
+  rw [h42.1] at h44
+  rw [h44.1] at h45
   have kinds : V n.2.id = kCall ∨ V n.2.id = kAccount := by
     rw [h23, h22, h21, h20, h1, maskOf_or_maskOf, maskOf_getLsbD_zero] at h24
     show _ = 1#64 ∨ _ = 2#64
     simpa using h24
-  refine next.next' (.bounce (cw.cx V) (k.v V) back what (V n.1.id) (V n.2.id) kinds h3 h33 h32 hd) ?_ ?_ ⟨trivial, h37, h39⟩
+  refine next.next' (.bounce (cw.cx V) (k.v V) back what (V n.1.id) (V n.2.id) kinds h3 h33 h32 hd h41.2 h42.2 h44.2) ?_ ?_ ⟨⟨h45.2, trivial⟩, h37, h39⟩
   · simp only [CW.cx, h34]
-  · simp only [CW.ac, h35, h36, h38]; rfl
+  · simp only [CW.ac, h35, h36, h38, h45.1]; rfl
 
 set_option maxHeartbeats 1000000 in
 theorem arrive_region (hs : IsComp H Q sponge) :

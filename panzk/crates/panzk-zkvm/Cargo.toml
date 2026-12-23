@@ -82,6 +82,8 @@ ed25519-dalek = { version = "2.2", optional = true }
 # The committee's schedule of ML-KEM-768 keys and its votes (`solana_squared::blind_seq`).
 pqtr-sched = { git = "https://github.com/emberian/pqtr", rev = "756c413fcb9c4c6eb1c6316c92536dfdeed498f9", optional = true }
 pqtr-core = { git = "https://github.com/emberian/pqtr", rev = "756c413fcb9c4c6eb1c6316c92536dfdeed498f9", optional = true }
+# The envelopes of a queue's hidden entries (`solana_squared::sealed_queue`), with the version `pqtr` has.
+libcrux-ml-kem = { version = "0.0.13", default-features = false, features = ["mlkem768"], optional = true }
 # L1 in this process (`solana_squared::devnet`), and a post-quantum wallet's device keys for its demonstration.
 litesvm = { version = "0.18.3", optional = true }
 ml-dsa = { version = "0.1.1", default-features = false, features = ["alloc"], optional = true }
@@ -158,6 +160,7 @@ full = [
     "dep:ed25519-dalek",
     "dep:pqtr-sched",
     "dep:pqtr-core",
+    "dep:libcrux-ml-kem",
 ]
 # `cap_fold`, `tab` and `bushel_cap_fold`: zero-knowledge folded capability presentations as `BushelHost` call authority.
 cap-fold = ["full"]

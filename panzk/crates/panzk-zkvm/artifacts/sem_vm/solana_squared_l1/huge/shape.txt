@@ -5,7 +5,7 @@ encoding Merged
 bit_vars 30
 committed_vars 30
 pieces 470
-proof_bytes 393311
+proof_bytes 390527
 absorbed_words 20752
 squeeze_blocks 1398
 calls 2152

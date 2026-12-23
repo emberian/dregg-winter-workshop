@@ -76,8 +76,8 @@ theorem Run.same {k : Nat} {c : Cx} {x : Left} {r : Dg} (h : Run H Q k c x r) : 
         (ih ⟨idle, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩)
     | call _ k x m acc' back s tx pay there n _ room amount kind fresh total held old new put hd hs hn he =>
       exact .more (.call _ k x m acc' back s tx pay there n rfl room amount kind fresh total held old new put hd hs hn he) rest
-    | bounce _ k back s n kind more _ room amount hd =>
-      exact .more (.bounce _ k back s n kind more rfl room amount hd) (ih ⟨idle, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩)
+    | bounce _ k back s n kind more _ room amount hd h₁ h₂ hs =>
+      exact .more (.bounce _ k back s n kind more rfl room amount hd h₁ h₂ hs) (ih ⟨idle, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩)
     | arrive _ k acc' back what l n there _ room amount fresh total held old new put hd =>
       exact .more (.arrive _ k acc' back what l n there rfl room amount fresh total held old new put hd)
         (ih ⟨idle, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩)

@@ -16,12 +16,14 @@ use dsig_solana_wire::claim_run::{self as l1, HEAD, IMAGE_HEAD, MAX_IMAGES, MESS
 use dsig_solana_wire::semvm::machine;
 use dsig_solana_wire::vault_floor::{Circuit, Terms};
 
-use super::super::evidence::{Address, Chain, Proof, SolanaProof, StepChain, VkDesc, World, message_accounts, sizes};
+use super::super::evidence::{Address, Chain, Marks, Proof, SolanaProof, StepChain, VkDesc, World, message_accounts, sizes};
 use super::super::{Digest, solana_key};
 use super::claims::{Claim, EvItem, consent_digest, leg_usage_of};
-use super::{Root, StepError, step_book, wide};
+use super::stuck::StuckProof;
+use super::{Ledger, Root, StepError, step_book, wide};
 use crate::sbpf_zk_exec::cpi::{derive_address, on_curve};
 use crate::sem_vm::SemVmStatement;
+use crate::solana_slot::account_proof::AccountInfoSnapshot;
 use crate::vk_refine::{CanonProg, CircuitDesc, VkError, Witness};
 
 /// An Ed25519 signature: whose, and of what.
@@ -37,6 +39,8 @@ pub enum Show {
     /// That the circuit `circuit` is admitted for the floor `floor`: the long numerals to make first, ascending, and the data of
     /// `CLAIMS_ADMITTED`, which is called beside a finished check of a certificate of the statement about the two.
     Admitted { floor: Digest, circuit: Digest, numerals: Vec<u64>, data: Vec<u8> },
+    /// That a call does not run.
+    Stuck(StuckProof),
 }
 
 /// The wires of treasuries' updates, by their claims' places.
@@ -215,6 +219,10 @@ pub fn script(world: &World, of: &StepChain, claims: &[Claim], proofs: &[Proof],
                 most = most.max(data + input);
                 t
             }
+            (Claim::Stuck { .. }, Proof::Stuck(p)) => {
+                most = most.max(p.accounts.len() + p.input);
+                Show::Stuck((**p).clone())
+            }
             _ => return Err(no("nothing here shows L1 this claim".into())),
         });
     }
@@ -258,7 +266,7 @@ pub fn rehearse(world: &World, of: &StepChain, s: &Script, checks: &BTreeMap<(Di
     for (i, show) in s.shows.iter().enumerate() {
         let signed: &[Signed] = match show {
             Show::Call { signed, .. } | Show::Transaction { signed, .. } => signed,
-            Show::Admitted { .. } => &[],
+            Show::Admitted { .. } | Show::Stuck(_) => &[],
         };
         let by = |k: &Address, m: &[u8]| signed.iter().any(|s| s.0 == *k && s.2 == m && super::super::operator::signed_by(k, m, &s.1));
         let r = match show {
@@ -272,6 +280,7 @@ pub fn rehearse(world: &World, of: &StepChain, s: &Script, checks: &BTreeMap<(Di
                     Ok(())
                 })
                 .and_then(|()| l1::admitted(h, data, checks.get(&(*floor, *circuit)).map_or(&[], |c| c))),
+            Show::Stuck(p) => p.run(h, m, l1::data_at(s.stack, s.heap), &progs),
             Show::Transaction { message, accounts, begin, ordered, .. } => l1::write(h, m, 0, message)
                 .and_then(|()| l1::write(h, m, l1::data_at(s.stack, s.heap), accounts))
                 .and_then(|()| l1::begin(h, m, begin, (!ordered).then_some(by)))
@@ -288,6 +297,39 @@ pub fn rehearse(world: &World, of: &StepChain, s: &Script, checks: &BTreeMap<(Di
         r.map_err(|e| format!("claim {i}: {e:?}"))?;
     }
     Ok(h.claims)
+}
+
+/// Whether `p` shows the claim `c`, a call that does not run, to the L1 program run here.
+pub fn stuck_holds(world: &World, of: &StepChain, c: &Claim, p: &StuckProof) -> Result<(), String> {
+    let s = alone(p);
+    if Ok(rehearse(world, of, &s, &BTreeMap::new())?) == digest(of, std::slice::from_ref(c)) { Ok(()) } else { Err("another call's".into()) }
+}
+
+fn alone(p: &StuckProof) -> Script {
+    Script { shows: vec![Show::Stuck(p.clone())], stack: l1::STACK, heap: l1::HEAP, space: l1::space(l1::STACK, l1::HEAP, p.accounts.len(), p.input).next_multiple_of(8) }
+}
+
+/// Show that a call does not run in the state `ledger`, or that it does: `None`. `before` are the Solana accounts there that its message names.
+pub fn stuck(
+    world: &World, of: &StepChain, ledger: &Ledger, to: &Root, lamports: u64, message: Option<&[u8]>, before: &[AccountInfoSnapshot], marks: &Marks,
+) -> Option<StuckProof> {
+    let chain = of.solana.as_ref().and_then(|c| world.chains.get(c));
+    let ways = |room| super::stuck::ways(chain, ledger, to, lamports, message, before, marks, room);
+    let run = |p: &StuckProof| rehearse(world, of, &alone(p), &BTreeMap::new());
+    if let Some(p) = ways(None).into_iter().find(|p| run(p).is_ok()) {
+        return Some(p);
+    }
+    // That memory is short is about what was given and not about the message.
+    let short = format!("claim 0: {:?}", l1::Refused::Memory);
+    for room in super::stuck::ROOMS {
+        let p = ways(Some(room)).pop()?;
+        match run(&p) {
+            Ok(_) => return Some(p),
+            Err(e) if e == short => {}
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 fn bytes_mut(w: &mut [u64]) -> &mut [u8] {
