@@ -70,14 +70,6 @@ root = "SolanaClosePath"
 name = "solana-lift-mixed"
 root = "SolanaLiftMixed"
 
-# The syscall slices of recorded runs, one line each: kind, length, region, alignment, whether a
-# source is unwritten before the call, whether addresses and lengths are literals for the
-# executor, and how a written slice's bytes are read later (SolanaLift.Path.SliceCensus):
-# `solana-lift-slices <run.bin>...`.
-[[lean_exe]]
-name = "solana-lift-slices"
-root = "SolanaLiftSlices"
-
 # How much of a block's recorded runs lifts when each run is cut into segments at its syscalls
 # and loop heads (and calls), each lifted from an abstract entry state (SolanaLift.Path.SegCensus):
 # `solana-lift-segments [--calls] <run.bin>...`.

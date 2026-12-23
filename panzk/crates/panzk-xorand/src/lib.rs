@@ -36,7 +36,6 @@
 //! gap as the spine's gate and wiring coprocessors. Zero knowledge: none (a plain spine run).
 
 pub mod blake3;
-pub mod chacha20;
 pub mod simd;
 pub mod zk;
 
@@ -129,6 +128,7 @@ impl CircuitBuilder {
         Self { inputs, rows: Vec::new() }
     }
 
+    #[cfg(test)]
     pub(crate) fn input_bits(&self, offset: usize, len: usize) -> Vec<Lin> {
         assert!(offset + len <= self.inputs);
         (0..len).map(|i| Lin::wire((offset + i) as u32)).collect()
@@ -199,6 +199,7 @@ pub(crate) fn rotr_word32(x: &[Lin; 32], r: usize) -> [Lin; 32] {
     core::array::from_fn(|j| x[(j + r) % 32].clone())
 }
 
+#[cfg(test)]
 pub(crate) fn rotl_word32(x: &[Lin; 32], r: usize) -> [Lin; 32] {
     assert!(r > 0 && r < 32);
     rotr_word32(x, 32 - r)

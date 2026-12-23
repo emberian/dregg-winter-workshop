@@ -477,7 +477,7 @@ fn the_interpreter_is_the_only_slbc_loader() {
 ///   published in the block body), and the nullifier-tree insertions (public eternal
 ///   nullifiers and tree paths).
 /// * Hazards with no private-witness production caller (examples, the dev harness, tests), to be
-///   gated or deleted: `panzk-xorand` `prove_blake3_compress` / `prove_chacha20_poly1305` and the
+///   gated or deleted: `panzk-xorand` `prove_blake3_compress` and the
 ///   `BinPcs` / `OuterLab71` modes of `SemVmProgram::prove`.
 const TRANSPARENT_PROVER_ALLOWLIST: &[(&str, usize)] = &[
     ("dsig-v2/crates/dsig-sheetpan/src/nft_step.rs", 1),
@@ -489,7 +489,6 @@ const TRANSPARENT_PROVER_ALLOWLIST: &[(&str, usize)] = &[
     ("panzk/crates/panzk-voleith/examples/sha256_spine.rs", 1),
     ("panzk/crates/panzk-xorand/examples/sha256.rs", 2),
     ("panzk/crates/panzk-xorand/src/blake3.rs", 1),
-    ("panzk/crates/panzk-xorand/src/chacha20.rs", 1),
     ("panzk/crates/panzk-zkvm/src/sem_vm.rs", 2),
 ];
 

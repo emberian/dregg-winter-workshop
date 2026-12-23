@@ -32,7 +32,6 @@ What the promotion changed:
 |---|---|---|---|
 | `active` | `DarkCoord.DarkFbaSound`: `spdz_mac_forgery_bound`, `beaver_triple_sacrifice_sound` | model | no |
 | `authmesh_gate` | `PanZk.Bushel.AuthmeshPolicyGate`, `PanZk.Authmesh.DecisionSound` | model | sdk test |
-| `bundle_proof` | none | none | no |
 | `cce` | `DarkCoord.CceSound`: `collision_free_profile_farkas_locked` | model | no |
 | `circuit`, `witness`, `seal` | `DarkCoord.R1csGadgets`, `R1csBuilder` | through `tape_loader` | no |
 | `committee` | `DarkCoord.CollabProverPrivacy` | model | no |

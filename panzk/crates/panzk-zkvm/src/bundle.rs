@@ -229,18 +229,14 @@ impl WordBundle {
         out
     }
 
-    fn build_wiring(&self, layout: &Layout, stmt: &WordBundleStatement) -> Result<Wiring, BundleError> {
+    fn build_wiring(&self, layout: &Layout, words: &WordAndCo<'_>, stmt: &WordBundleStatement) -> Result<Wiring, BundleError> {
         self.check_statement(stmt)?;
         let mut w = Wiring::default();
-        let word_pos = |word_idx: usize, bit_idx: usize| -> usize {
-            let co = WordAndCo::new(layout, "word", &self.system).expect("word seg");
-            co.bit_position(layout, word_idx, bit_idx)
-        };
         for (&w_idx, &val) in self.spec.pub_input_words.iter().zip(&stmt.pub_inputs) {
-            w.fix_word(word_pos(w_idx, 0), val, 64);
+            w.fix_word(words.bit_position(layout, w_idx, 0), val, 64);
         }
         for (&w_idx, &val) in self.spec.pub_output_words.iter().zip(&stmt.pub_outputs) {
-            w.fix_word(word_pos(w_idx, 0), val, 64);
+            w.fix_word(words.bit_position(layout, w_idx, 0), val, 64);
         }
         Ok(w)
     }
@@ -465,6 +461,7 @@ pub fn prove_word_bundle_zk(
 }
 
 /// Deterministic test-only twin of [`prove_word_bundle_zk`] keyed solely on `seed`.
+#[cfg(any(test, feature = "deterministic-testing"))]
 pub fn prove_word_bundle_zk_with_fixed_seed_for_testing(
     bundle: &WordBundle,
     stmt: &WordBundleStatement,
@@ -492,6 +489,7 @@ pub fn prove_word_bundle_zk_with_context(
 }
 
 /// Deterministic test-only twin of [`prove_word_bundle_zk_with_context`] keyed solely on `seed`.
+#[cfg(any(test, feature = "deterministic-testing"))]
 pub fn prove_word_bundle_zk_with_context_with_fixed_seed_for_testing(
     bundle: &WordBundle,
     stmt: &WordBundleStatement,
@@ -525,7 +523,7 @@ fn prove_word_bundle_zk_inner(
     let word_co = WordAndCo::new(&layout, "word", &bundle.system)
         .map_err(|e| BundleError::Prove(format!("word co: {e:?}")))?;
     let mul_co = bundle.mul_co(&layout)?;
-    let wiring = bundle.build_wiring(&layout, stmt)?;
+    let wiring = bundle.build_wiring(&layout, &word_co, stmt)?;
 
     let stmt_bytes = statement_bytes_with_context(bundle, stmt, context);
     let mut rng = word_bundle_zk_rng(&stmt_bytes, wit, seed);
@@ -619,7 +617,7 @@ fn verify_word_bundle_zk_inner(
             reason: "presence mismatch".into(),
         });
     }
-    let wiring = bundle.build_wiring(&layout, stmt)?;
+    let wiring = bundle.build_wiring(&layout, &word_co, stmt)?;
 
     let mut shapes = vec![word_co.hidden_shape(&layout).mask_shape()];
     if let Some(co) = &mul_co {

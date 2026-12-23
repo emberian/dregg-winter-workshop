@@ -482,7 +482,6 @@ fn mainnet_section_costs() {
     let ports = proof.ports(&view(), slot, &held).unwrap();
     let profile = dsig_binfield::BinZkProfile::Everyday80;
     let circuit_proof = prove_batched_conservation_zk(&ports, &[&bank.commitment], profile, &mut rng).unwrap();
-    let rows = pinned_partial_conservation_bundle().unwrap();
     let mut ms = Vec::new();
     for _ in 0..reps {
         let t = Instant::now();
@@ -492,7 +491,7 @@ fn mainnet_section_costs() {
             "circuit-prove" => drop(prove_batched_conservation_zk(&ports, &[&bank.commitment], profile, &mut rng).unwrap()),
             "circuit-verify" => verify_batched_conservation_zk(&ports, &[&bank.commitment], profile, &circuit_proof).unwrap(),
             "rows" => ports.iter().for_each(|p| {
-                std::hint::black_box(solve_partial_conservation_witness(rows, p).unwrap());
+                std::hint::black_box(solve_partial_conservation_witness(p).unwrap());
             }),
             "account-prove" => drop(AccountInfoProof::prove(slot, &at, &table, record, first.clone(), &mut rng).unwrap()),
             "account-verify" => drop(account.verify(&anchor).unwrap()),

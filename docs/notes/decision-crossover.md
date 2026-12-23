@@ -1,6 +1,6 @@
 # Which distinctions can change a decision?
 
-16 December 2026. [Bonsai continuation](../../hfhss/lean/Hfhss/BonsaiContinuation.lean) · [Market composition](open-markets.md) · [Interface theorem](DecisionInterface.lean) · [Joint proof experiment](../../dsig-v2/crates/dsig-dark-coord/src/bundle_proof.rs)
+16 December 2026. [Bonsai continuation](../../hfhss/lean/Hfhss/BonsaiContinuation.lean) · [Market composition](open-markets.md) · [Interface theorem](DecisionInterface.lean) · [Joint proof experiment](https://github.com/emberian/dregg-winter-workshop/blob/d4e9847ea/dsig-v2/crates/dsig-dark-coord/src/bundle_proof.rs)
 
 The useful unit of optimization is a computation **together with the questions its consumers can still ask**. Four different questions follow. Which alternatives can win? Which scores must be evaluated? What could a downstream program infer through repeated queries? Can the proof bind the original program after eliminating computations that cancel?
 
@@ -87,4 +87,5 @@ From the repository root, run the following. No private capture is committed.
     python3 -B docs/notes/epoch-mpc/shared_cut.py
     python3 -B docs/notes/epoch-mpc/refine_plan.py
     python3 -B docs/notes/epoch-mpc/cycle_probe.py
+    # at the revision d4e9847ea
     DSIG_THREADS=1 RAYON_NUM_THREADS=1 cargo test --locked -j 2 -p dsig-dark-coord --lib bundle_proof:: -- --nocapture --test-threads=1

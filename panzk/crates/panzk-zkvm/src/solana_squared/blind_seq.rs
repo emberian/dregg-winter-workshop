@@ -751,7 +751,7 @@ impl Member {
     }
 
     /// A corrupt member's share of whatever it likes, for the simulator and tests.
-    #[doc(hidden)]
+    #[cfg(any(test, feature = "deterministic-testing"))]
     pub fn leak(&self, lane: &Lane, tickets: &[u32]) -> Result<TicketRelease, BlindError> {
         Ok(self.master.ticket_release(&self.epoch, lane.tag()?, tickets)?)
     }

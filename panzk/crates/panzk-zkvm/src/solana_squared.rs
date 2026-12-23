@@ -26,7 +26,7 @@
 //! * [`blind_seq`]: orders sealed to a round of the committee, ordered as ciphertexts and opened by the batch it locks
 //!   (`BlindSequencing.lean`);
 //! * [`economics`]: what an action pays, and how much a bonded sequencer may promise (`SequencerEconomics.lean`);
-//! * [`simulator`]: an instance over several epochs with people in it who cheat;
+//! * `simulator` (tests): an instance over several epochs with people in it who cheat;
 //! * [`vault`]: treasuries that count what they release, under circuits admitted for a floor;
 //! * [`self_upgrade`]: such a treasury replacing its own key by a proof, batch by batch;
 //! * `devnet` and `lifecycle` (feature `devnet`): the L1 vault in LiteSVM, and an instance's life against it, for the
@@ -59,6 +59,7 @@ pub mod pq_wallet;
 pub mod qwen_gate;
 pub mod routed_nullifiers;
 pub mod self_upgrade;
+#[cfg(any(test, feature = "deterministic-testing"))]
 pub mod simulator;
 pub mod private_l3;
 pub mod shielded_amm;

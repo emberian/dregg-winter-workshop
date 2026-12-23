@@ -6,7 +6,7 @@
 
 [What does a promise leave undecided?](unassigned-rights.md) separates feasibility, a promised distribution and secrecy, with small examples pricing local autonomy in extra capacity and communication.
 
-16 December 2026 · [Lean semantics](OpenMarket.lean) · [Private dispatch](epoch-mpc/hidden_elimination.py) · [Collaborative proof](../../dsig-v2/crates/dsig-dark-coord/src/bundle_proof.rs) · [Measurements](epoch-mpc/open-measurements.json)
+16 December 2026 · [Lean semantics](OpenMarket.lean) · [Private dispatch](epoch-mpc/hidden_elimination.py) · [Collaborative proof](https://github.com/emberian/dregg-winter-workshop/blob/d4e9847ea/dsig-v2/crates/dsig-dark-coord/src/bundle_proof.rs) · [Measurements](epoch-mpc/open-measurements.json)
 
 Three experiments answer different questions. A single-pair market handled one million standing tickets. A solver privately selected routes for a network of 4,096 participants. A smaller three-role computation produced a publicly checkable proof for 64 decisions over five participant schedules. The larger runs have no such proof.
 
@@ -71,7 +71,7 @@ At one million, client issuance, freeze and intake took 271, 84 and 172 seconds 
 
 ## What the three-role proof establishes
 
-The [Rust test](../../dsig-v2/crates/dsig-dark-coord/src/bundle_proof.rs) specializes the five-participant permit example. Each owner commits an ordered schedule with four price bit planes, a mask plane and two salt words. Each lane has its own permit. The circuit subtracts and compares in 64 parallel bit positions. Three socket-connected threads hold overlapping pairs of shares. They evaluate masked outputs and call the role-based WHIR prover. The public statement fixes the epoch, participant order, commitments and all masked decisions. Only the test harness knows the original openings.
+The [Rust test](https://github.com/emberian/dregg-winter-workshop/blob/d4e9847ea/dsig-v2/crates/dsig-dark-coord/src/bundle_proof.rs) specializes the five-participant permit example. Each owner commits an ordered schedule with four price bit planes, a mask plane and two salt words. Each lane has its own permit. The circuit subtracts and compares in 64 parallel bit positions. Three socket-connected threads hold overlapping pairs of shares. They evaluate masked outputs and call the role-based WHIR prover. The public statement fixes the epoch, participant order, commitments and all masked decisions. Only the test harness knows the original openings.
 
 The proof enforces all-or-nothing route selection, exclusivity, correct masking and a winner certificate. Idle wins at zero. The three-leg path wins positive ties. [Lean checks the arithmetic interpretation](OpenMarket.lean#L377) of the score and three slack inequalities. The broader Python solver has its own tie convention. The common five-owner example has a strict winner. No general equivalence between the programs is assumed.
 
@@ -95,5 +95,6 @@ Use the Python dependencies in [standing positions](standing-positions.md) and t
     python3 -B docs/notes/epoch-mpc/hidden_elimination.py
     python3 -B docs/notes/epoch-mpc/ingress_check.py
     bash docs/notes/epoch-mpc/run_panzk_probe.sh
+    # at the revision d4e9847ea
     DSIG_THREADS=1 RAYON_NUM_THREADS=1 cargo test --locked -j 2 -p dsig-dark-coord --lib bundle_proof:: -- --nocapture --test-threads=1
     python3 -B docs/notes/epoch-mpc/scale.py 100000 1000000

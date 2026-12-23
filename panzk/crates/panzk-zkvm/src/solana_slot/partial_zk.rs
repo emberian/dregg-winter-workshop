@@ -57,6 +57,8 @@ use dsig_slab::wiring::{Wiring, WiringProof};
 use dsig_slab::word_ops::{UniformWordBlock, WordAndCo, WordAndProof, WordBlockRef, WordCircuitBundle, WordSystem};
 use dsig_slab::zk::{PlanChoice, ZkSlabError, ZkSlabOpening, ZkSlabProver, ZkSlabVerifier};
 
+use crate::simd_jit::CompiledWordWitness;
+
 use super::account_proof::{
     AccountInfoSnapshot, BANK_REC_PACK_OFFSET, BankTable, BankWordOpeningProof, blake3_root_pack13, prove_bank_words, verify_bank_words,
 };
@@ -182,18 +184,78 @@ const PROTOCOL_PARTIAL_ZK: &[u8] = b"panzk-zkvm/solana-builtin-conservation/v2";
 const CONTEXT_PARTIAL_BANK_OPEN: &[u8] = b"panzk-zkvm/solana-partial-bank-open/v2";
 const MAX_GP_RETRIES: usize = 16;
 
-static PINNED_PARTIAL_BUNDLE: OnceLock<WordCircuitBundle> = OnceLock::new();
-
 fn hex_lower(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The step's circuit, its bytes checked against their pin once.
-pub fn pinned_partial_conservation_bundle() -> Result<&'static WordCircuitBundle, String> {
-    if let Some(b) = PINNED_PARTIAL_BUNDLE.get() {
-        return Ok(b);
+/// The words of a step after its ports that no row gives a value of, only a condition on: the masks, by the port and the value of
+/// it that each is set for, the mask of a fee at its maximum, the fee's quotient, the larger of that and the maximum, and the two
+/// products.
+const ADVICE_MASKS: [(usize, usize, u64); 9] = [
+    (76, W_KIND, KIND_TOKEN),
+    (77, W_KIND, KIND_CLOSE),
+    (78, W_KIND, KIND_BUDGET),
+    (79, W_KIND, KIND_FEE),
+    (80, W_TOKEN2022, 1),
+    (81, W_CHECKED, 1),
+    (82, W_USE_ALT, 1),
+    (83, W_NATIVE, 1),
+    (84, W_SELF, 1),
+];
+const ADVICE_CAPPED: usize = 85;
+const ADVICE_QUOTIENT: usize = 93;
+const ADVICE_OTHER: usize = 100;
+/// A word the rows make 10,000, a factor of the second product.
+const TEN_THOUSAND: usize = 73;
+
+/// The step's circuit as Lean emits it, and what proving and receiving make of it, made once.
+struct PartialConservationKernel {
+    bundle: WordCircuitBundle,
+    /// The circuit's products, `[lhs, rhs, lo, hi]` each.
+    mul_rows: Vec<u32>,
+    pin: [u8; 32],
+    /// The rest of a step's words from its ports, the advice and the products' words, by the circuit's rows.
+    solver: CompiledWordWitness,
+}
+
+impl PartialConservationKernel {
+    /// The words of the step with `ports`: they satisfy the circuit if any that begin with them do.
+    fn solve(&self, ports: &Ports) -> [u64; STEP_TOTAL_WORDS] {
+        let mut w = [0; STEP_TOTAL_WORDS];
+        w[..STEP_PORT_WORDS].copy_from_slice(ports);
+        for (at, port, value) in ADVICE_MASKS {
+            w[at] = if ports[port] == value { u64::MAX } else { 0 };
+        }
+        let quotient = (ports[W_AMOUNT] as u128 * ports[W_BPS] as u128).div_ceil(10_000);
+        w[ADVICE_QUOTIENT] = quotient as u64;
+        let capped = (ports[W_MAX_FEE] as u128) < quotient;
+        w[ADVICE_CAPPED] = if capped { u64::MAX } else { 0 };
+        w[ADVICE_OTHER] = if capped { quotient as u64 } else { ports[W_MAX_FEE] };
+        for m in self.mul_rows.as_chunks::<4>().0 {
+            // A factor is a port, the quotient or the constant the rows give it.
+            let factor = |i: u32| if i as usize == TEN_THOUSAND { 10_000 } else { w[i as usize] };
+            let product = factor(m[0]) as u128 * factor(m[1]) as u128;
+            (w[m[2] as usize], w[m[3] as usize]) = (product as u64, (product >> 64) as u64);
+        }
+        let known: Vec<u64> = self.solver.input_words().iter().map(|&i| w[i as usize]).collect();
+        self.solver.eval_1(&known, &mut w);
+        w
     }
-    let got = hex_lower(&sha256(PARTIAL_CONSERVATION_WPRG_BYTES));
+
+    /// Whether a step has these ports.
+    fn holds(&self, ports: &Ports) -> bool {
+        self.bundle.eval_check(&self.solve(ports))
+    }
+}
+
+/// The step's circuit, its bytes checked against their pin once.
+fn kernel() -> Result<&'static PartialConservationKernel, String> {
+    static KERNEL: OnceLock<PartialConservationKernel> = OnceLock::new();
+    if let Some(k) = KERNEL.get() {
+        return Ok(k);
+    }
+    let pin = sha256(PARTIAL_CONSERVATION_WPRG_BYTES);
+    let got = hex_lower(&pin);
     if got != PARTIAL_CONSERVATION_WPRG_SHA256 {
         return Err(format!(
             "solana_partial_token_conservation.wprg SHA-256 is {got}, not the pinned {PARTIAL_CONSERVATION_WPRG_SHA256} (scripts/emit-all solift/transfer-wprg)"
@@ -210,7 +272,15 @@ pub fn pinned_partial_conservation_bundle() -> Result<&'static WordCircuitBundle
     {
         return Err("solana_partial_token_conservation.wprg header does not match Lean spec".into());
     }
-    Ok(PINNED_PARTIAL_BUNDLE.get_or_init(|| b))
+    let lowered = b.lower_for_slab().map_err(|e| format!("conservation products: {e:?}"))?;
+    if lowered.and_system.word_count != STEP_TOTAL_WORDS {
+        return Err("a product of the step's circuit is not of its words".into());
+    }
+    let mul_rows = lowered.mul_rows();
+    let products = mul_rows.as_chunks::<4>().0.iter().flat_map(|m| [m[2] as usize, m[3] as usize]);
+    let known: Vec<usize> = (0..STEP_PORT_WORDS).chain(ADVICE_MASKS.map(|m| m.0)).chain([ADVICE_CAPPED, ADVICE_QUOTIENT, ADVICE_OTHER]).chain(products).collect();
+    let solver = CompiledWordWitness::compile(&b.and_system, &known).map_err(|e| format!("conservation solver: {e:?}"))?;
+    Ok(KERNEL.get_or_init(|| PartialConservationKernel { bundle: b, mul_rows, pin, solver }))
 }
 
 #[inline]
@@ -1205,100 +1275,13 @@ fn pair_act(items: &[SignedItem], sig: u32, b: &BlockSection, src: u16, dst: u16
 // --- The circuit proof ---
 
 /// The words of a step from its ports, refused unless they satisfy the circuit.
-pub fn solve_partial_conservation_witness(bundle: &WordCircuitBundle, ports: &Ports) -> Result<[u64; STEP_TOTAL_WORDS], String> {
-    let w = solve_trace(ports);
-    if !bundle.eval_check(&w) {
+pub fn solve_partial_conservation_witness(ports: &Ports) -> Result<[u64; STEP_TOTAL_WORDS], String> {
+    let k = kernel()?;
+    let w = k.solve(ports);
+    if !k.bundle.eval_check(&w) {
         return Err("the step breaks a rule of Lean partialConservationRows".into());
     }
     Ok(w)
-}
-
-/// `SolanaLift.PartialConservation.solveTrace`.
-fn solve_trace(g: &Ports) -> [u64; STEP_TOTAL_WORDS] {
-    let mask = |b: bool| if b { u64::MAX } else { 0 };
-    let pick = |b: bool, v: u64| if b { v } else { 0 };
-    let kind = |k: u64| g[W_KIND] == k;
-    let x = g[W_AMOUNT] as u128 * g[W_BPS] as u128;
-    let q = x.div_ceil(10_000);
-    let whole = q.wrapping_mul(10_000);
-    let r = whole.wrapping_sub(x) as u64;
-    let capped = (g[W_MAX_FEE] as u128) < q;
-    let other = if capped { q as u64 } else { g[W_MAX_FEE] };
-    let d01 = (g[1] ^ g[5]) | (g[2] ^ g[6]);
-    let d23 = (g[3] ^ g[7]) | (g[4] ^ g[8]);
-    let nz = d01 | d23 | g[W_SELF];
-    let apart = g[W_SELF] != 1;
-    let (amt, net, fee) = (pick(apart, g[W_AMOUNT]), pick(apart, g[W_NET]), pick(apart, g[W_FEE]));
-    let native = g[W_NATIVE] == 1;
-    let carries = kind(KIND_SYSTEM) || (kind(KIND_TOKEN) && native);
-    let by_alt = g[W_USE_ALT] == 1;
-    let (tok, close) = (kind(KIND_TOKEN), kind(KIND_CLOSE));
-    let one_tok = u64::from(tok);
-    let budget = u64::from(kind(KIND_BUDGET));
-
-    let mut w = [0u64; STEP_TOTAL_WORDS];
-    w[..STEP_PORT_WORDS].copy_from_slice(g);
-    w[STEP_PORT_WORDS..].copy_from_slice(&[
-        1,
-        10_000,
-        9_999,
-        4,
-        mask(tok),
-        mask(close),
-        mask(kind(KIND_BUDGET)),
-        mask(kind(KIND_FEE)),
-        mask(g[W_TOKEN2022] == 1),
-        mask(g[W_CHECKED] == 1),
-        mask(by_alt),
-        mask(native),
-        mask(!apart),
-        mask(capped),
-        d01,
-        d23,
-        d01 | d23,
-        nz,
-        nz.wrapping_sub(1),
-        x as u64,
-        (x >> 64) as u64,
-        q as u64,
-        whole as u64,
-        (whole >> 64) as u64,
-        r,
-        9_999u64.wrapping_sub(r),
-        10_000u64.wrapping_sub(g[W_BPS]),
-        ((x as u64 as u128 + r as u128) >> 64) as u64,
-        other,
-        other.wrapping_sub(g[W_FEE]),
-        amt,
-        net,
-        fee,
-        pick(tok, amt),
-        pick(close, g[W_SRC_BAL_PRE]),
-        pick(tok, amt) ^ pick(close, g[W_SRC_BAL_PRE]),
-        pick(tok, net),
-        pick(tok, g[W_AMOUNT]),
-        g[W_SRC_BAL_PRE].wrapping_sub(pick(tok, g[W_AMOUNT])),
-        pick(kind(KIND_SYSTEM), g[W_AMOUNT]),
-        g[W_SRC_LAMP_PRE].wrapping_sub(pick(kind(KIND_SYSTEM), g[W_AMOUNT])),
-        pick(by_alt, g[W_AMOUNT]),
-        g[W_ALLOW_PRE].wrapping_sub(pick(by_alt, g[W_AMOUNT])),
-        pick(by_alt, amt),
-        mask(tok && native),
-        pick(carries, amt),
-        pick(close, g[W_SRC_LAMP_PRE]),
-        pick(kind(KIND_FEE), g[W_AMOUNT]),
-        pick(carries, amt) ^ pick(close, g[W_SRC_LAMP_PRE]) ^ pick(kind(KIND_FEE), g[W_AMOUNT]),
-        pick(carries, net),
-        pick(carries, net) ^ pick(close, g[W_SRC_LAMP_PRE]),
-        mask(close && !native),
-        one_tok,
-        g[W_SRC_LAMP_POST].wrapping_sub(one_tok),
-        g[W_DST_LAMP_PRE].wrapping_sub(one_tok),
-        budget,
-        g[W_BUDGET_TAG].wrapping_sub(budget),
-        4u64.wrapping_sub(g[W_BUDGET_TAG]),
-    ]);
-    w
 }
 
 /// Words from one step's first to the next's: a power of two, for which the receiver evaluates the
@@ -1332,19 +1315,14 @@ struct StepsPlan<'a> {
 }
 
 impl<'a> StepsPlan<'a> {
-    fn new(bundle: &WordCircuitBundle, sys: &'a WordSystem, ports: &[Ports], banks: &[&BinCommitment]) -> Result<Self, String> {
+    fn new(kernel: &PartialConservationKernel, sys: &'a WordSystem, ports: &[Ports], banks: &[&BinCommitment]) -> Result<Self, String> {
         let layout = Layout::new(&[("steps", WordAndCo::segment_vars(sys)), ("mulmask", MulShape::WORD.mask_segment_vars())])
             .map_err(|e| format!("conservation layout: {e:?}"))?;
         let words = WordAndCo::new(&layout, "steps", sys).map_err(|e| format!("conservation rows: {e:?}"))?;
-        let one = bundle.lower_for_slab().map_err(|e| format!("conservation products: {e:?}"))?;
-        if one.and_system.word_count != STEP_TOTAL_WORDS {
-            return Err("a product of the step's circuit is not of its words".into());
-        }
-        let rows = one.mul_rows();
-        let rows = (0..ports.len()).flat_map(|i| rows.iter().map(move |&w| w + (i * STEP_STRIDE) as u32)).collect();
+        let rows = (0..ports.len()).flat_map(|i| kernel.mul_rows.iter().map(move |&w| w + (i * STEP_STRIDE) as u32)).collect();
         let products = IntMulCo::new(&layout, "steps", "mulmask", MulShape::WORD, rows).map_err(|e| format!("conservation products: {e:?}"))?;
         let mut wiring = Wiring::default();
-        let mut statement = sha256(PARTIAL_CONSERVATION_WPRG_BYTES).to_vec();
+        let mut statement = kernel.pin.to_vec();
         statement.extend_from_slice(&(banks.len() as u64).to_le_bytes());
         banks.iter().for_each(|b| statement.extend_from_slice(&b.root));
         statement.extend_from_slice(&(ports.len() as u64).to_le_bytes());
@@ -1368,8 +1346,7 @@ impl<'a> StepsPlan<'a> {
 
 /// What [`prove_batched_conservation_zk`] proves of `ports`, checked by evaluating the rows.
 pub fn check_conservation_steps(ports: &[Ports]) -> Result<(), String> {
-    let bundle = pinned_partial_conservation_bundle()?;
-    ports.iter().enumerate().try_for_each(|(k, p)| solve_partial_conservation_witness(bundle, p).map(|_| ()).map_err(|e| format!("step {k}: {e}")))
+    ports.iter().enumerate().try_for_each(|(k, p)| solve_partial_conservation_witness(p).map(|_| ()).map_err(|e| format!("step {k}: {e}")))
 }
 
 /// Prove that the steps with `ports` satisfy the circuit, bound to the bank commitments `banks`.
@@ -1377,13 +1354,13 @@ pub fn prove_batched_conservation_zk(ports: &[Ports], banks: &[&BinCommitment], 
     if ports.is_empty() {
         return Err("a conservation proof has at least one step".into());
     }
-    let bundle = pinned_partial_conservation_bundle()?;
+    let kernel = kernel()?;
     let mut trace = vec![0u64; ports.len() * STEP_STRIDE];
     for (k, (p, w)) in ports.iter().zip(trace.chunks_exact_mut(STEP_STRIDE)).enumerate() {
-        w[..STEP_TOTAL_WORDS].copy_from_slice(&solve_partial_conservation_witness(bundle, p).map_err(|e| format!("step {k}: {e}"))?);
+        w[..STEP_TOTAL_WORDS].copy_from_slice(&solve_partial_conservation_witness(p).map_err(|e| format!("step {k}: {e}"))?);
     }
-    let sys = steps_system(bundle, ports.len());
-    let plan = StepsPlan::new(bundle, &sys, ports, banks)?;
+    let sys = steps_system(&kernel.bundle, ports.len());
+    let plan = StepsPlan::new(kernel, &sys, ports, banks)?;
     let mut data = vec![0u64; plan.layout.words()];
     plan.words.fill(&plan.layout, &trace, &mut data);
     plan.products.fill_mask(&plan.layout, &mut data, rng);
@@ -1409,9 +1386,9 @@ pub fn verify_batched_conservation_zk(ports: &[Ports], banks: &[&BinCommitment],
     if ports.is_empty() {
         return Err("a conservation proof has at least one step".into());
     }
-    let bundle = pinned_partial_conservation_bundle()?;
-    let sys = steps_system(bundle, ports.len());
-    let plan = StepsPlan::new(bundle, &sys, ports, banks)?;
+    let kernel = kernel()?;
+    let sys = steps_system(&kernel.bundle, ports.len());
+    let plan = StepsPlan::new(kernel, &sys, ports, banks)?;
     let mut t = BinTranscript::new(PROTOCOL_PARTIAL_ZK);
     let choice = PlanChoice::Table(Destination::Offchain);
     let mut sv = ZkSlabVerifier::new_for_opening(plan.layout.clone(), &plan.shapes(), &proof.opening, &plan.statement, profile, &choice, &mut t)
@@ -1791,7 +1768,7 @@ fn change_index(b: &BlockData<'_>) -> BTreeMap<Key, usize> {
 }
 
 fn extract_block(block: u16, b: &BlockData<'_>, known: &Known<'_>) -> Result<BlockSection, String> {
-    let bundle = pinned_partial_conservation_bundle()?;
+    let kernel = kernel()?;
     let at = |key: &Key| b.accounts.binary_search_by_key(key, |c| c.0).ok();
     let start: Vec<Running> = b.accounts.iter().map(|(_, pre, _)| Running::of(pre.as_ref())).collect();
 
@@ -1836,7 +1813,7 @@ fn extract_block(block: u16, b: &BlockData<'_>, known: &Known<'_>) -> Result<Blo
                 continue;
             }
             match step_ports(act, &now[*s], &now[*d], known) {
-                Ok(p) if bundle.eval_check(&solve_trace(&p)) => advance(act, &p, &mut now, *s, *d),
+                Ok(p) if kernel.holds(&p) => advance(act, &p, &mut now, *s, *d),
                 _ => (kept[k], dropped) = (false, true),
             }
         }
@@ -1896,7 +1873,7 @@ fn extract_block(block: u16, b: &BlockData<'_>, known: &Known<'_>) -> Result<Blo
                 }
                 let act = Act::Token { program: pre.owner, src: *src, dst: *dst, auth, amount, checked: None };
                 let Ok(p) = step_ports(&act, &start[i], &start[d], known) else { return false };
-                if !bundle.eval_check(&solve_trace(&p)) {
+                if !kernel.holds(&p) {
                     return false;
                 }
                 let mut two = vec![start[i].clone(), start[d].clone()];
@@ -2003,14 +1980,13 @@ mod tests {
     /// rule leaves the circuit without one, and the proof is not one of the changed step.
     #[test]
     fn each_broken_rule_of_a_step_breaks_a_row() {
-        let bundle = pinned_partial_conservation_bundle().unwrap();
         let steps = held_steps();
         let find = |name: &str| steps.iter().position(|s| s.0 == name).unwrap();
         assert_eq!((steps[find("fee")].1[W_NET], steps[find("fee")].1[W_FEE]), (531_124_545, 5_364_895));
         assert_eq!(steps[find("capped fee")].1[W_FEE], 10_000_000);
         let held: Vec<Ports> = steps.iter().map(|s| s.1).collect();
         for (name, p) in &steps {
-            solve_partial_conservation_witness(bundle, p).unwrap_or_else(|e| panic!("{name}: {e}"));
+            solve_partial_conservation_witness(p).unwrap_or_else(|e| panic!("{name}: {e}"));
         }
         let bank = BinCommitment { root: [0u8; 48] };
         let mut rng = XofRng::from_seed([0x77; 32]);
@@ -2054,7 +2030,7 @@ mod tests {
         for (step, what, edit) in broken {
             let mut changed = held.clone();
             edit(&mut changed[find(step)]);
-            assert!(solve_partial_conservation_witness(bundle, &changed[find(step)]).is_err(), "{step}: {what}");
+            assert!(solve_partial_conservation_witness(&changed[find(step)]).is_err(), "{step}: {what}");
             assert!(receive(&changed).is_err(), "{step}: {what}");
         }
         assert!(receive(&held[1..]).is_err());

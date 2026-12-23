@@ -131,8 +131,8 @@ def sha256MsgWireOffset (d j : Nat) : Nat :=
 def blake3MsgWireOffset (d j : Nat) : Nat :=
   256 + 8 * (d % 64) + j
 
-/-- Exact bit offset of plaintext byte `d`, bit `j` (`j < 8`) in ChaCha20's layout
-(`crates/panzk-xorand/src/chacha20.rs`: `key` `0..256`, `ctr` `256..288`, `nonce` `288..384`, `pt` `384..896`). -/
+/-- Exact bit offset of plaintext byte `d`, bit `j` (`j < 8`) in a ChaCha20 circuit's layout
+(`key` `0..256`, `ctr` `256..288`, `nonce` `288..384`, `pt` `384..896`). -/
 def chacha20PtWireOffset (d j : Nat) : Nat :=
   384 + 8 * (d % 64) + j
 

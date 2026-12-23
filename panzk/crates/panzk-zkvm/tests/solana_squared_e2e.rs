@@ -2710,26 +2710,32 @@ fn l1_refuses_a_changed_proof_and_takes_the_header_from_its_key() {
 }
 
 /// A key whose program is `ops`, after the lists `lists`, on one turn of the transcript that takes `absorbed` words and draws
-/// `draws`, and a second that waits for one word more: the program ends waiting for it.
+/// `draws`, and a second that waits for eight words more: the program ends waiting for it.
 fn priced_key(lists: &[u16], ops: &[u16], absorbed: usize, draws: usize, scalars: &[u64]) -> Vec<u64> {
     use dsig_solana_wire::semvm::key;
     let mut k = vec![0u64; key_word::LEN];
-    (k[key_word::MAGIC], k[key_word::ABSORBED], k[key_word::DRAWS], k[key_word::REGS]) = (machine::KEY_MAGIC, absorbed as u64 + 1, draws as u64, 3_000);
+    (k[key_word::MAGIC], k[key_word::ABSORBED], k[key_word::DRAWS], k[key_word::REGS]) = (machine::KEY_MAGIC, absorbed as u64 + 8, draws as u64, 3_000);
+    // A header of eight words, and the least opening there is, of one query and one fold: the program never comes to it.
+    (k[key_word::HEADER], k[key_word::STATEMENT_LEN], k[key_word::ROOT]) = (8, 4, 4);
+    (k[key_word::DOMAIN], k[key_word::STAGES], k[key_word::QUERIES], k[key_word::STAGE_VARS]) = (2, 1, 1, 1);
     let mut table = |at: usize, words: Vec<u64>| {
         k[at] = k.len() as u64;
         k.extend(words);
     };
     let ops: Vec<u16> = lists.iter().chain(ops).copied().chain([machine::op::WORD as u16, absorbed as u16, 0, 0, 0, 0, machine::op::END as u16]).collect();
     table(key_word::OPS, ops.chunks(4).map(|c| c.iter().rev().fold(0, |w, u| w << 16 | *u as u64)).collect());
-    table(key_word::TURNS, key::packed(&[[absorbed as u64, draws as u64], [1, 0]]));
+    table(key_word::TURNS, key::packed(&[[absorbed as u64, draws as u64], [8, 0]]));
     table(key_word::SCALARS, scalars.iter().map(|x| key::scalar(*x)).collect());
     let (x, y) = key::ring_tables();
     table(key_word::FROB_X, x);
     table(key_word::FROB_Y, y);
+    table(key_word::HEADER_AT, vec![0; 8]);
+    table(key_word::STEPS, vec![1; 3]);
+    table(key_word::FOLDS, vec![0]);
     (k[key_word::OPS + 1], k[key_word::TURNS + 1], k[key_word::SCALARS + 1]) = (ops.len() as u64, 2, scalars.len() as u64);
     k[key_word::START] = lists.len() as u64;
     // One constant of the field.
-    k[key_word::CONSTS] = k[key_word::SCALARS];
+    (k[key_word::CONSTS], k[key_word::CONSTS + 1]) = (k[key_word::SCALARS], 1);
     k
 }
 
@@ -2836,7 +2842,7 @@ fn the_prices_of_a_check_cover_what_l1_counts() {
     for (what, ops, absorbed) in work {
         let mut key = priced_key(&lists, &[drawn.clone(), ops].concat(), absorbed, 12 * machine::LIMBS, &scalars);
         key[key_word::BOOK..key_word::BOOK + 4].copy_from_slice(&dsig_solana_wire::semvm::key::digest(&book));
-        let proof: Vec<u64> = (0..absorbed as u64 + 1).map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x5555).collect();
+        let proof: Vec<u64> = (0..absorbed as u64 + 8).map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x5555).collect();
         // By the machine's prices.
         let states = machine::state_words(&key).unwrap();
         let mut account = vec![0; states + proof.len()];

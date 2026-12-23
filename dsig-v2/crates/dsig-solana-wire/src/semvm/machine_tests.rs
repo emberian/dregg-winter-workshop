@@ -8,10 +8,15 @@ fn rng() -> dsig_field::rng::XofRng {
     dsig_field::rng::XofRng::from_seed([7; 32])
 }
 
-/// A key whose program is `ops`, and a check under it whose transcript is done and has drawn `draws`.
+/// A key whose program is `ops`, and a check under it whose transcript is done and has drawn `draws`. Its opening is of one query and one
+/// fold, on words that are zero where `draws` or `absorbed` has none.
 fn machine(ops: &[u16], draws: &[u64], absorbed: &[u64]) -> (alloc::vec::Vec<u64>, alloc::vec::Vec<u64>) {
+    let padded = |w: &[u64], n: usize| -> alloc::vec::Vec<u64> { w.iter().copied().chain(core::iter::repeat(0)).take(w.len().max(n)).collect() };
+    let (draws, absorbed) = (padded(draws, 2 * LIMBS), padded(absorbed, 8));
     let mut key = alloc::vec![0u64; k::LEN];
     (key[k::MAGIC], key[k::ABSORBED], key[k::DRAWS], key[k::REGS]) = (KEY_MAGIC, absorbed.len() as u64, draws.len() as u64, 200);
+    (key[k::HEADER], key[k::STATEMENT_LEN], key[k::ROOT]) = (8, 4, 4);
+    (key[k::DOMAIN], key[k::STAGES], key[k::QUERIES], key[k::STAGE_VARS]) = (2, 1, 1, 1);
     let mut table = |at: usize, words: alloc::vec::Vec<u64>| {
         key[at] = key.len() as u64;
         key.extend(words);
@@ -19,11 +24,15 @@ fn machine(ops: &[u16], draws: &[u64], absorbed: &[u64]) -> (alloc::vec::Vec<u64
     table(k::OPS, ops.chunks(4).map(|c| c.iter().rev().fold(0, |w, u| w << 16 | *u as u64)).collect());
     table(k::FROB_X, conjugates());
     table(k::FROB_Y, dual_y());
+    table(k::HEADER_AT, alloc::vec![0; 8]);
+    table(k::STEPS, alloc::vec![1; 3]);
+    table(k::FOLDS, alloc::vec![0]);
     key[k::OPS + 1] = ops.len() as u64;
     let n = state_words(&key).unwrap();
     let mut check = alloc::vec![0u64; n];
     (check[c::MAGIC], check[c::PHASE], check[c::PROOF]) = (CHECK_MAGIC, PROGRAM, absorbed.len() as u64);
-    check[c::LEN..c::LEN + draws.len()].copy_from_slice(draws);
+    (check[c::AT + TAKEN], check[c::AT + DRAWN]) = (absorbed.len() as u64, draws.len() as u64);
+    check[c::LEN..c::LEN + draws.len()].copy_from_slice(&draws);
     check.extend(absorbed);
     (key, check)
 }
@@ -70,11 +79,9 @@ fn the_ring_switch_is_its_definition() {
         // The same in calls of any size: the pieces are what the whole is.
         for budget in [700_000, 2_000_000] {
             let (key, mut check) = machine(&ops, &words, &[]);
-            check[c::AT + DRAWN] = words.len() as u64;
-            // The program ends in the openings, of which this key has none.
+            // The program ends in the openings, which wait for the proof.
             while check[c::PHASE] == PROGRAM {
-                let r = crank(&HostKeccak256, &key, &[], &mut check, budget, 0);
-                assert!(r == Ok(false) || check[c::PHASE] == FACTORS, "{r:?}");
+                assert_eq!(crank(&HostKeccak256, &key, &[], &mut check, budget, 0), Ok(false));
             }
             let at = c::LEN + words.len() + LIMBS * 150;
             let got: E = core::array::from_fn(|i| from_tower(check[at + i]));
@@ -119,15 +126,13 @@ fn sums_over_runs_of_words_are_their_definition() {
             ops.extend(&list);
             for budget in [50_000, 100_000, 1_000_000] {
                 let (key, mut check) = machine(&ops, &words, &[]);
-                check[c::AT + DRAWN] = words.len() as u64;
                 for _ in 0..100 {
                     if check[c::PHASE] != PROGRAM {
                         break;
                     }
-                    let r = crank(&HostKeccak256, &key, &[], &mut check, budget, 0);
-                    assert!(r == Ok(false) || check[c::PHASE] == FACTORS, "{r:?}");
+                    assert_eq!(crank(&HostKeccak256, &key, &[], &mut check, budget, 0), Ok(false));
                 }
-                assert_eq!(check[c::PHASE], FACTORS, "calls of {budget} do not get there");
+                assert!(check[c::PHASE] > PROGRAM, "calls of {budget} do not get there");
                 for (i, want) in want.iter().enumerate() {
                     let at = c::LEN + words.len() + LIMBS * (dst as usize + i);
                     let got: E = core::array::from_fn(|i| from_tower(check[at + i]));
@@ -135,5 +140,242 @@ fn sums_over_runs_of_words_are_their_definition() {
                 }
             }
         }
+    }
+}
+
+/// A key whose numbers name what it does not have, or an opening the machine has no room for, is none; whatever the number is.
+#[test]
+fn a_key_that_names_what_it_does_not_have_is_none() {
+    let (key, check) = machine(&[op::END as u16], &[], &[]);
+    let end = key.len() as u64;
+    let refused = |edits: &[(usize, u64)]| {
+        let mut key = key.clone();
+        edits.iter().for_each(|(at, x)| key[*at] = *x);
+        assert_eq!(state_words(&key), None, "{edits:?}");
+        assert_eq!(crank(&HostKeccak256, &key, &[], &mut check.clone(), 1_000_000, 8), Err(Refused::Key), "{edits:?}");
+        assert!(!weighing(&key, &check));
+    };
+    for at in [k::HEADER_AT, k::OPS, k::FROB_X, k::FROB_Y, k::STEPS, k::FOLDS] {
+        for x in [end, end + 1, 1 << 32, u64::MAX / 8, u64::MAX - 1, u64::MAX] {
+            refused(&[(at, x)]);
+        }
+    }
+    // Tables this key has none of: where they are is no matter until they have an entry.
+    for (at, n) in [(k::TURNS, 1), (k::CONSTS, 1), (k::SCALARS, 1), (k::CONSTS, u64::MAX / 3 + 1)] {
+        for x in [end, u64::MAX - 1, u64::MAX] {
+            refused(&[(at, x), (at + 1, n)]);
+        }
+        refused(&[(at + 1, u64::MAX)]);
+    }
+    refused(&[(k::OPS + 1, u64::MAX)]);
+    refused(&[(k::OPS + 1, 0)]);
+    refused(&[(k::START, 1)]);
+    for at in [k::HEADER, k::STATEMENT, k::STATEMENT_LEN, k::ROOT, k::REGS, k::DRAWS, k::DOMAIN, k::STAGES, k::QUERIES, k::FINAL_VARS, k::QUERY_DRAWS, k::FINAL_AT, k::START, k::STAGE_VARS, k::STAGE_ROOTS] {
+        for x in [1 << 17, 1 << 32, u64::MAX - 2, u64::MAX] {
+            refused(&[(at, x)]);
+        }
+    }
+    // One more than there is room for, or one less than there must be.
+    for (at, x) in [(k::STATEMENT_LEN, 3), (k::STATEMENT, 5), (k::ROOT, 5), (k::HEADER, 9), (k::STAGES, 0), (k::QUERIES, 0), (k::QUERY_DRAWS, 6), (k::FINAL_AT, 3), (k::STAGE_VARS, 0), (k::STAGE_VARS, 2), (k::STAGE_ROOTS, 5), (k::DOMAIN, 1), (k::FINAL_VARS, 1)] {
+        refused(&[(at, x)]);
+    }
+    refused(&[(key[k::FOLDS] as usize, 1)]);
+    refused(&[(key[k::FOLDS] as usize, u64::MAX)]);
+    for n in 0..k::LEN {
+        assert_eq!(state_words(&key[..n]), None);
+        assert!(!weighing(&key[..n], &check));
+    }
+}
+
+/// The units `u`, four a word.
+fn packed_units(u: &[u16]) -> alloc::vec::Vec<u64> {
+    u.chunks(4).map(|c| c.iter().rev().fold(0, |w, u| w << 16 | *u as u64)).collect()
+}
+
+/// The book of the entries `entries`.
+fn book(entries: &[&[u16]]) -> alloc::vec::Vec<u64> {
+    let ends = entries.iter().scan(0, |s, e| {
+        *s += e.len() as u64;
+        Some(*s)
+    });
+    [BOOK_MAGIC, entries.len() as u64, 0].into_iter().chain(ends).chain(packed_units(&entries.concat())).collect()
+}
+
+/// An operation that names a register, a constant, a unit or an entry of the book there is none of is refused, and nothing is read.
+#[test]
+fn an_operation_on_what_there_is_not_is_refused() {
+    let o = |op: u8, n: u16| op as u16 | n << 8;
+    let rows = book(&[&[0, 1, 2, 3, 4, 1, 200], &[0, 1, 2, 3, 4, 9, 0], &[0, 200, 1, 0], &[1 << 10, 0, 1, 200], &[0, 0, 9, 0], &[0, 1]]);
+    // Each is followed by the program's end; what is after the bar is a list, which starts at the unit 7.
+    let bar = 0xBAAA;
+    let programs: &[&[u16]] = &[
+        &[o(op::MUL, 0)],
+        &[o(op::MUL, 0), 0, 200, 0],
+        &[o(op::MUL, 0), 0, 0, NONE],
+        &[o(op::MUL, 0), 0, 0, CONST],
+        &[o(op::MUL, 0), 200, 0, 0],
+        &[o(op::ADD, 0), 0, u16::MAX, 0],
+        &[o(op::MUL_ADD, 0), 0, 0, 0, 200],
+        &[o(op::SUM, 255), 0, 0, 0],
+        &[o(op::SUM, 0), 1, 0, 1 | 1 << 8, 0, 200],
+        &[o(op::SUM, 0), 1, 0, 255 | 255 << 8, 0],
+        &[o(op::SUM, 0), 1 << 8, 0, 0, 0],
+        &[o(op::DOT, 0), u16::MAX, 0],
+        &[o(op::DOT, 1), 0, 0, 0, 200],
+        &[o(op::SELECT, 200), 0, 0, 0],
+        &[o(op::SELECT, 1), 0, 6, 0],
+        &[o(op::WORD, 0), 0, 0],
+        &[o(op::BITS, 64), 0, 0, 137],
+        &[o(op::GATHER, 9), 0, 0, NONE, 0],
+        &[o(op::PROD, 9), 0, 0, 0],
+        &[o(op::PROD, 1), 0, 7 << 13 | 195, 0],
+        &[o(op::LAY, 9), 0, 0, 1],
+        &[o(op::LAY, 1), 0, CONST, 1],
+        &[o(op::LAY, 1), 0, 199, 2],
+        &[o(op::LAY, 1), 199, 0, 2],
+        &[o(op::CALL, 3), 0, 0, 0, 0, 0],
+        &[o(op::CALL, 0), 0, u16::MAX, 0, 0],
+        &[o(op::RET, 0)],
+        &[o(op::MOVE, 0), 0, 201, 0],
+        &[o(op::COPY, 0), 0, 100, 0],
+        &[o(op::TABLE, 17), 0, 1, 0],
+        &[o(op::TABLE, 8), 0, 201, 0],
+        &[o(op::HALVE, 0), 0, 101, 0],
+        &[o(op::ROUNDS, 2), 0, 1, 0, 0, 0, 0],
+        &[o(op::ROUNDS, 2), 0, u16::MAX, 0, 0, 0, 0],
+        &[o(op::QUADS, 0), 0, 1, 200, 0, 0],
+        &[o(op::HORNER, 0), 0, 201, 0, 0],
+        &[o(op::SCALE, 0), 0, 1, 0, CONST],
+        &[o(op::INNER, 0), 0, 2, 199, 0],
+        &[o(op::FROB, 33), 0, 0],
+        &[o(op::FROB, 32), 0, 0, 0],
+        &[o(op::RING, 0), 0, 0, 0],
+        &[o(op::INDEX, 4), 0, 9, u16::MAX, 0, 0],
+        &[o(op::INDEX, 0), 0, 1, 7, 0, 190, bar, 10],
+        &[o(op::INDEX, 200), 0, 1, 7, 0, 0, bar, 0],
+        &[o(op::SELECTORS, 4), 0, 9, 7, 0, bar, 1, 0],
+        &[o(op::SELECTORS, 4), 0, 1, 6, 0, bar, 5, 0],
+        &[o(op::TILING, 8), 0, u16::MAX, 0, 0, 0],
+        &[o(op::TILING, 8), 0, 7, 0, 0, 0, bar, 1, 1, 1, 1, 0, 0, 0, 0, 200],
+        &[o(op::TILING, 8), 0, 7, 0, 0, 0, bar, 1, 90, 1, 90],
+        &[o(op::RUNS, 0), 0, u16::MAX, 0, 0, NONE],
+        &[o(op::RUNS, 0), 0, 7, 0, 0, NONE, bar, 1, 1, 1, 0, 0, 0, 90],
+        &[o(op::RUNS, 0), 0, 7, 0, 0, NONE, bar, 1, 1, 1, 0, 0, 0, 1, 200],
+        &[o(op::RUNS, 0), 0, 7, 0, 0, NONE, bar, 1, 1, 1, 1, 0, 0, 0, 200, 0],
+        &[o(op::RUNS, 0), 0, 7, 0, 0, NONE, bar, 1, 1, 1, 0, 0, 1, 0, NONE, 0, 1 << 15 | 0x7fff],
+        &[o(op::CONSTANTS, 0), 0, 0, 0, 0, 0, 0],
+        &[o(op::CONSTANTS, 0), 0, 1, 0, 0, 0, 0],
+        &[o(op::CONSTANTS, 0), 0, 6, 0, 0, 0, 0],
+        &[o(op::CONSTANTS, 0), 0, 0, 0, 137, 0, 0],
+        &[o(op::ROWS, 0), 0, 2, 0, 0, 0, 0, 0],
+        &[o(op::ROWS, 0), 0, 3, 0, 0, 0, 0, 0],
+        &[o(op::ROWS, 0), 0, 4, 0, 0, 0, 0, 0],
+        &[o(op::ROWS, 0), 0, 5, 0, 0, 0, 0, 0],
+        &[35],
+    ];
+    let run = |ops: &[u16], rows: &[u64]| {
+        let (code, list) = ops.split_at(ops.iter().position(|u| *u == bar).unwrap_or(ops.len()));
+        let (key, mut check) = machine(&[code, &[op::END as u16], list.get(1..).unwrap_or(&[])].concat(), &[], &[]);
+        crank(&HostKeccak256, &key, rows, &mut check, 100_000_000, 0)
+    };
+    for ops in programs {
+        assert_eq!(run(ops, &rows), Err(Refused::Key), "{ops:?}");
+    }
+    // The same operations on what there is.
+    let sound: &[&[u16]] = &[
+        &[o(op::MUL, 0), 199, 199, 0],
+        &[o(op::SELECT, 1), 0, 7, 0, 199],
+        &[o(op::BITS, 64), 0, 0, 136],
+        &[o(op::LAY, 1), 198, 198, 2],
+        &[o(op::INDEX, 0), 0, 1, 7, 0, 190, bar, 9],
+        &[o(op::SELECTORS, 4), 0, 1, 6, 0, bar, 4, 0],
+        &[o(op::TILING, 8), 0, 7, 0, 0, 0, bar, 1, 1, 1, 1, 0, 0, 0, 0, 199],
+        &[o(op::RUNS, 0), 0, 7, 0, 0, NONE, bar, 1, 1, 1, 0, 0, 0, 1, 1],
+    ];
+    for ops in sound {
+        assert_eq!(run(ops, &rows), Ok(false), "{ops:?}");
+    }
+    // The end of a book, its count or where its entries are, that is not in it.
+    let constants = [o(op::CONSTANTS, 0), 0, 0, 0, 0, 0, 0];
+    let of = |b: &[u64]| run(&constants, b);
+    let whole = book(&[&[0, 1, 2, 3, 4, 1, 0]]);
+    assert_eq!(of(&whole), Ok(false));
+    (0..whole.len()).for_each(|n| assert_eq!(of(&whole[..n]), Err(Refused::Key), "{n} words"));
+    for at in 0..4 {
+        for x in [u64::MAX, u64::MAX - 2, 1 << 40, 8] {
+            let mut b = whole.clone();
+            b[at] = x;
+            assert_eq!(of(&b), Err(Refused::Key), "word {at} is {x}");
+        }
+    }
+}
+
+/// Whatever the key, the program and the book are, a check ends, waits or is refused: nothing is read or written outside them.
+#[test]
+fn any_key_and_book_are_checked_or_refused() {
+    let mut rng = rng();
+    let mut ends = [0usize; 3];
+    for _ in 0..4_000 {
+        let mut pick = |n: u64| rng.next_u64() % n;
+        let mut unit = || match pick(8) {
+            0 => pick(1 << 16) as u16,
+            1 => CONST + pick(6) as u16,
+            2 => NONE,
+            3 => 190 + pick(12) as u16,
+            4 => pick(24) as u16,
+            _ => pick(6) as u16,
+        };
+        let mut ops: alloc::vec::Vec<u16> = (0..60).map(|_| unit()).collect();
+        let rows: alloc::vec::Vec<u16> = (0..40).map(|_| unit()).collect();
+        // Operations where the program comes to them if those before are of these lengths.
+        let mut at = 0;
+        while at < 40 {
+            let (kind, n) = (pick(35) as u16, [0, 1, 2, 3, 8, 255][pick(6) as usize]);
+            ops[at] = kind | n << 8;
+            at += [3, 4, 5, 6, 7, 8][pick(6) as usize];
+        }
+        let mut words = book(&[&rows[..13], &rows[13..]]);
+        let (mut key, mut check) = machine(&ops, &[3; 24], &[5; 300]);
+        (key[k::CONSTS + 1], key[k::SCALARS + 1]) = (4, 4);
+        if pick(4) == 0 {
+            let at = pick(k::LEN as u64) as usize;
+            key[at] = [0, 1, 2, 7, 40, 64, key.len() as u64, u64::MAX - pick(4)][pick(8) as usize];
+        }
+        if pick(8) == 0 {
+            let at = pick(words.len() as u64) as usize;
+            words[at] = [0, 5, 1 << 20, u64::MAX - pick(4)][pick(4) as usize];
+        }
+        let budget = [60_000, 400_000, 4_000_000][pick(3) as usize];
+        let mut last = Ok(false);
+        for _ in 0..12 {
+            last = crank(&HostKeccak256, &key, &words, &mut check, budget, 300);
+            if last != Ok(false) {
+                break;
+            }
+        }
+        ends[match last {
+            Err(Refused::Key) => 0,
+            Err(_) => 1,
+            Ok(_) => 2,
+        }] += 1;
+    }
+    assert!(ends.iter().all(|n| *n > 40), "the keys tried end alike: {ends:?}");
+}
+
+/// A statement of fifteen words, the last of what the proof has: the rest of the thirty-two are the key's words after it, then zeros.
+#[test]
+fn a_short_statement_ends_where_the_key_says() {
+    let statement: alloc::vec::Vec<u64> = (100..115).collect();
+    for after in [0usize, 3] {
+        let absorbed: alloc::vec::Vec<u64> = [&[9; 8][..], &statement, &[77; 3][..after]].concat();
+        let (mut key, mut check) = machine(&[op::END as u16], &[], &absorbed);
+        let at = key.len() as u64;
+        (key[k::HEADER], key[k::HEADER_AT], key[k::STATEMENT], key[k::STATEMENT_LEN]) = (absorbed.len() as u64, at, 8, 15);
+        key.extend((0..absorbed.len() as u64).map(|i| 1_000 + i));
+        (check[c::PHASE], check[c::AT + TAKEN], check[c::AT + DRAWN]) = (FINAL, 0, 0);
+        assert_eq!(crank(&HostKeccak256, &key, &[], &mut check, 1_000_000, u64::MAX), Ok(false));
+        assert_eq!(crank(&HostKeccak256, &key, &[], &mut check, 1_000_000, u64::MAX), Ok(true));
+        let want: alloc::vec::Vec<u64> = statement.iter().copied().chain((0..after as u64).map(|i| 1_023 + i)).chain([0; 32]).take(STATEMENT_WORDS).collect();
+        assert_eq!(check[c::LEN..c::LEN + STATEMENT_WORDS], want);
     }
 }

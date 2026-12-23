@@ -27,7 +27,7 @@ In [BLAKE3](../../panzk/crates/panzk-xorand/src/blake3.rs), each of 56 G calls h
 | Circuit | Existing rows | Candidate rows | Candidate wires incl. 896 inputs |
 |---|---:|---:|---:|
 | BLAKE3 | 11,264 | 112 × 61 + 112 × 31 + 512 = 10,816 | 11,712 |
-| [ChaCha20](../../panzk/crates/panzk-xorand/src/chacha20.rs) | 11,264 | 336 × 31 + 512 = 10,928 | 11,824 |
+| [ChaCha20](https://github.com/emberian/dregg-winter-workshop/blob/d4e9847ea/panzk/crates/panzk-xorand/src/chacha20.rs) | 11,264 | 336 × 31 + 512 = 10,928 | 11,824 |
 
 Both still require a 2¹⁴ segment. Only 112 of the 448 saved BLAKE3 rows are nonlinear. Check the sparse linear-form lengths, digest regeneration and a real padding threshold before spending time on a port. I exhaustively checked the identity for widths two through six with the following code.
 
