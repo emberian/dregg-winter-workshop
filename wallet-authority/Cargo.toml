@@ -1,0 +1,31 @@
+[package]
+name = "wallet-authority"
+description = "Custody by tiers of post-quantum devices: decoded transactions under a floor, bounded freezes, silent guardians, and settlement by proof or by threshold voucher"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+dsig-field = { workspace = true, features = ["std"] }
+dsig-realcrypto.workspace = true
+# The durable latch under one-time leaves and voucher nonces.
+dregg-belt = { workspace = true, features = ["std"] }
+# `ceil_bps_floor`, the one rounding of slippage and drawdown floors.
+keygate-solana-policy.workspace = true
+# Solana's message parser and fee, stripped ML-DSA-65 approvals and their aggregate, the ledger's legs.
+panzk-zkvm.workspace = true
+# Guardians' and clock authorities' schedules, and WOTS+C, at the revision `panzk-zkvm` uses.
+pqtr-core = { git = "https://github.com/emberian/pqtr", rev = "756c413fcb9c4c6eb1c6316c92536dfdeed498f9" }
+pqtr-sched = { git = "https://github.com/emberian/pqtr", rev = "756c413fcb9c4c6eb1c6316c92536dfdeed498f9" }
+rlp = "0.5"
+thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+ml-dsa = { version = "0.1.1", default-features = false, features = ["alloc"] }
+tempfile.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"

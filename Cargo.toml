@@ -87,6 +87,9 @@ members = [
     "identity/crates/dregg-belt",
     "identity/crates/dregg-mldsa44",
     "identity/crates/dregg-toolcall",
+
+    # wallet-authority (edition 2024)
+    "wallet-authority",
 ]
 
 # Standalone #![no_std] Solana SBF programs, Charon/Aeneas extraction roots,
@@ -195,6 +198,8 @@ dregg-authmesh = { path = "identity/crates/dregg-authmesh" }
 dregg-belt = { path = "identity/crates/dregg-belt" }
 dregg-mldsa44 = { path = "identity/crates/dregg-mldsa44" }
 dregg-toolcall = { path = "identity/crates/dregg-toolcall" }
+
+wallet-authority = { path = "wallet-authority" }
 
 # ---- Shared external crates ----
 # pqtlsn's own byte layouts (the receipt, the signed statement, the request templates, the record
