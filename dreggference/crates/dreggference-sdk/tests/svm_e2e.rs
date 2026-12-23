@@ -10,7 +10,7 @@ use dreggference_sdk::bond_dispute::{
 };
 use dreggference_sdk::pool_tab::{
     ix_open_anon_pool_tab, ix_zk_freeze_stage, ix_zk_freeze_vk, ix_zk_grow_stage, ix_zk_init_stage,
-    ix_zk_init_vk, ix_zk_verify_crank, ixs_zk_write_stage, ixs_zk_write_vk, pool_payword_chain,
+    ix_zk_init_vk, ix_zk_verify_crank_auto, ixs_zk_write_stage, ixs_zk_write_vk, pool_payword_chain,
     pool_spend_stage_len, pool_tab_address, zk_stage_pda, zk_stage_verified, zk_vk_frozen,
     zk_vk_pda,
 };
@@ -3496,12 +3496,12 @@ fn anon_pool_e2e_zk_spend_opens_a_tab_through_the_pinned_verifier_and_the_worker
     };
     send_tx_err(&mut env.svm, &open_ix(&args), &relayer, &[&relayer]);
 
-    // 6. Crank the verifier: one sub-step per transaction, each within the compute ceiling.
+    // 6. Crank the verifier: the counted crank clients send, each within the compute ceiling.
     let mut crank_cus = Vec::new();
     while !zk_stage_verified(&env.svm.get_account(&stage).unwrap().data) {
         let ixs = [
             ix_compute_unit_limit(1_400_000),
-            ix_zk_verify_crank(&verifier, &vk, &stage, 1, None),
+            ix_zk_verify_crank_auto(&verifier, &vk, &stage),
         ];
         crank_cus.push(send_tx(&mut env.svm, &ixs, &relayer, &[&relayer]));
         relayer_txs += 1;
