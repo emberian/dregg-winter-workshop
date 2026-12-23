@@ -355,6 +355,49 @@ theorem eqSteps_spec : ∀ (xs ys : List V) (xv yv : List F.E) (s : St F), Inv S
     exact (eqSteps_spec xs ys _ _ s1 hE1.inv (HoldsL.mono hE1 hx2) (HoldsL.mono hE1 hy2)).conseq Iff.rfl fun _ _ _ hq =>
       ⟨hq.1.trans c1, hq.2.trans e1⟩
 
+/-! ## The indices of a place -/
+
+/-- The indices of a place's nodes from its bits, the low one first: `idx_l = b_l + X idx_(l+1)`, `X` the constant `xc`. -/
+def chainVals (xc : F.E) : List F.E → List F.E
+  | [] => []
+  | [b] => [b]
+  | b :: b' :: bs => (0 + 1 * b + xc * (chainVals xc (b' :: bs)).getD 0 0) :: chainVals xc (b' :: bs)
+
+def chainSteps (xc : F.E) : List V → VM F (List V)
+  | [] => pure []
+  | [b] => pure [b]
+  | b :: b' :: bs => do
+    let rest ← chainSteps xc (b' :: bs)
+    let i ← lin 0 [(b, 1), (rest.getD 0 0, xc)]
+    pure (i :: rest)
+
+theorem chainVals_length (xc : F.E) : ∀ l : List F.E, (chainVals xc l).length = l.length
+  | [] => rfl
+  | [_] => rfl
+  | _ :: b' :: bs => by rw [chainVals, List.length_cons, chainVals_length xc (b' :: bs)]; rfl
+
+theorem chainSteps_spec (xc : F.E) : ∀ (bs : List V) (bv : List F.E) (s : St F), Inv S s → HoldsL S s bs bv →
+    Spec S s (chainSteps xc bs) True (fun vs s' => HoldsL S s' vs (chainVals xc bv) ∧ Same s s')
+  | [], _, s, h, hb => by cases hb; exact Spec.pure h _ ⟨.nil, rfl, rfl⟩
+  | [_], _, s, h, hb => by
+    cases hb with | cons h1 h2 => cases h2; exact Spec.pure h _ ⟨.cons h1 .nil, rfl, rfl⟩
+  | b :: b' :: bs, _, s, h, hb => by
+    cases hb with | cons h1 h2 =>
+    cases h2 with | cons h2 h3 =>
+    refine Spec.bindT (chainSteps_spec xc (b' :: bs) _ s h (.cons h2 h3)) ?_
+    rintro rest s1 hE1 ⟨hr, c1, e1⟩
+    have h0 := All₂.getD hr 0 0 0 (by rw [All₂.length hr, chainVals_length]; exact Nat.succ_pos _)
+    refine Spec.bindT (lin_spec' hE1.inv 0 (ts := [(b, 1), (rest.getD 0 0, xc)]) (.cons (h1.mono hE1) (.cons h0 .nil))) ?_
+    rintro i s2 hE2 ⟨hi, c2, e2⟩
+    exact Spec.pure hE2.inv _ ⟨.cons hi (HoldsL.mono hE2 hr), c2.trans c1, e2.trans e1⟩
+
+theorem All₂.append {α β : Type} {R : α → β → Prop} : ∀ {as : List α} {bs : List β} {as' : List α} {bs' : List β}, All₂ R as bs →
+    All₂ R as' bs' → All₂ R (as ++ as') (bs ++ bs')
+  | _, _, _, _, .nil, h => h
+  | _, _, _, _, .cons h1 h2, h => .cons h1 (All₂.append h2 h)
+
+#assert_std_axioms chainSteps_spec
+
 #assert_std_axioms mapM_rel readL_spec levelSteps_spec muxSteps_spec foldLevelSteps_spec stageSteps_spec pointsSteps_spec finalSteps_spec
   routeSteps_spec eqSteps_spec
 
