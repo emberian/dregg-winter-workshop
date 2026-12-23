@@ -1,6 +1,7 @@
 import PanZk.ZkHol.HolToLean
 import PanZk.ZkLean.ZkHolBookSound
-import PanZk.HolMeta.BaseModel
+import PanZk.ZkHol.HolBase
+import PanZk.ZkHol.HolBaseSound
 
 /-!
 # An accepted run of the HOL book proves the Lean translation of its sequent
@@ -117,6 +118,25 @@ theorem zkHolRun_admits (hS : HolStatement H mem hdr tb tablesDigest tree axs hy
     const_hasType (T := ⟨addTheorem env n (trSeq K V hyps concl) p, []⟩) (n := n)
       (ci := ⟨n, [], trSeq K V hyps concl, .thm p⟩) (by simp [addTheorem, Env.find?]) rfl hlvl Γ⟩
 
+/-- **A HOL4 theorem, declared.** `zkHolRun_admits` for a theory over HOL4's base: the thirteen axioms cost the receiver nothing, because
+`env`, which has the declarations of `HolBaseEnv.baseEnv`, proves them. `A` reads the type variables, the type operators and the
+names that are not the base's. -/
+theorem hol4Run_admits (hS : HolStatement H mem hdr tb tablesDigest tree axs hyps concl seqHash)
+    (hRun : ZkHolRootContract H (· ∈ trace) mem hdr mode ret) (hax : HolBase.OverBase axs) {env : Env}
+    (hT : HolBase.Extends ⟨env, []⟩) {A : Carriers} (hA : A.Ok ⟨env, []⟩ 0 []) (n : Nat)
+    (hlvl : (trSeq HolBaseEnv.baseKit (HolBase.withBase A).val hyps concl).instLevels [] [] =
+      trSeq HolBaseEnv.baseKit (HolBase.withBase A).val hyps concl) :
+    CollisionAmong H (fun b => b ∈ trace ∨ b ∈ holStatementBlocks H tb tablesDigest tree axs hyps concl) ∨
+      HolEmptyLeafPreimageAmong H (· ∈ trace) ∨
+      ∃ p, Clean 0 (trSeq HolBaseEnv.baseKit (HolBase.withBase A).val hyps concl) ∧
+        HasType ⟨env, []⟩ [] (trSeq HolBaseEnv.baseKit (HolBase.withBase A).val hyps concl) propE ∧
+        HasType ⟨env, []⟩ [] p (trSeq HolBaseEnv.baseKit (HolBase.withBase A).val hyps concl) ∧
+        ∀ Γ, HasType ⟨addTheorem env n (trSeq HolBaseEnv.baseKit (HolBase.withBase A).val hyps concl) p, []⟩ Γ (.const n [])
+          (trSeq HolBaseEnv.baseKit (HolBase.withBase A).val hyps concl) :=
+  have hK := HolBase.baseKit_ok hT
+  zkHolRun_admits hS hRun hK (theoryClass hK HolBase.baseDefs HolBase.baseDefs_noEq)
+    (axHolds_class hK HolBase.baseDefs_noEq (HolBase.overBase_holds hT hax)) (HolBase.withBase_mem hT hA) n hlvl
+
 end
 
 end PanZk.ZkHol.HolToLeanBridge
@@ -125,3 +145,4 @@ end PanZk.ZkHol.HolToLeanBridge
   PanZk.ZkHol.HolToLeanBridge.zkHolRun_to_lean
   PanZk.ZkHol.HolToLeanBridge.zkHolRun_to_lean_pure
   PanZk.ZkHol.HolToLeanBridge.zkHolRun_admits
+  PanZk.ZkHol.HolToLeanBridge.hol4Run_admits

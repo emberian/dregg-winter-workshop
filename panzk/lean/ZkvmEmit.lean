@@ -19,6 +19,7 @@ import PanZk.Zkvm.SemVmBookDigest
 import PanZk.Zkvm.SemVmTranscript
 import PanZk.Zkvm.SemVmQueryPhase
 import PanZk.ZkLean.SemVmBook
+import PanZk.ZkHol.HolBaseEmit
 import PanZk.ZkLean.ReflectiveTacticRegions
 import PanZk.Zkvm.EqSatAndCfgBooks
 import PanZk.Zkvm.DagPcdAndMegacircuit
@@ -257,6 +258,7 @@ def main (args : List String) : IO UInt32 := do
     return 0
   | ["zolean-artifacts", outDir] =>
     PanZk.ZkLean.SemVmBook.emitZoleanSemBooks outDir
+    PanZk.ZkHol.HolBaseEmit.emit outDir
     return 0
   | ["reflective-tactics-artifacts", outDir] =>
     PanZk.ZkLean.ReflectiveTacticBooks.emitReflectiveTacticsSemBook outDir

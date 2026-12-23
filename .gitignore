@@ -757,6 +757,7 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/witnessed_call_str_check.sembook
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/witnessed_call_value_commit.sembook
 /panzk/crates/panzk-zkvm/artifacts/zolean/zkhol_semvm.sembook
+/panzk/crates/panzk-zkvm/artifacts/zolean/hol_base.txt
 /panzk/crates/panzk-zkvm/artifacts/zolean/zklean_semvm.sembook
 /panzk/crates/panzk-zkvm/artifacts/zolean/reflective_tactics.sembook
 /panzk/crates/panzk-zkvm/artifacts/eqsat_cfg/branch_inline.sembook
