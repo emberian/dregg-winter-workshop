@@ -19,6 +19,12 @@ name = "RetentionCheck"
 srcDir = "retention"
 roots = ["RetentionAudit"]
 
+# The axiom check the audits use (`#assert_std_axioms`), from Dsig; it imports only Lean.
+[[lean_lib]]
+name = "AxiomCheck"
+srcDir = "../dsig-v2/lean"
+roots = ["Dsig.Tactics.StdAxioms"]
+
 # Inputs from other parts of the workshop, under their own module names.
 [[lean_lib]]
 name = "RecoveryInputs"

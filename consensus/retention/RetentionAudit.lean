@@ -1,9 +1,12 @@
+import Dsig.Tactics.StdAxioms
 import Retention
 import RetainActivity
 
-#print axioms Retention.select_sound
-#print axioms Retention.select_minimal
-#print axioms Retention.select_none_iff
-#print axioms RetainActivity.prerequisites
-#print axioms RetainActivity.reader_success
-#print axioms RetainActivity.protected_dispatch
+/-! The retention theorems depend only on the three standard axioms; anything else fails the build. -/
+
+#assert_std_axioms Retention.eligible_iff Retention.select_sound Retention.select_minimal
+  Retention.select_none_iff
+#assert_std_axioms ReceiptActivity.projected ReceiptActivity.suspended ReceiptActivity.conflict
+  ReceiptActivity.roots_insufficient
+#assert_std_axioms RetainActivity.prerequisites RetainActivity.reader_success
+  RetainActivity.protected_dispatch
