@@ -2,24 +2,23 @@ import Dsig.Piop.Core
 import Dsig.Piop.Ir
 import Dsig.Category.HypergraphOptic
 import Dsig.Category.OpenPiop
+import Dsig.Tactics.StdAxioms
 
-/-! # `Dsig.Compiler.Rvsdg` — Intrinsically Structured `RVSDG` <-> `OpenHypergraph` & `AdjointOptic` Core
+/-! # Structured regions with state tokens
 
-Replaces flat stringly-typed / AST gate lists with a genuine **Regionalized Value-State Dependence
-Graph (`RvsdgOp`, `RvsdgNode`, `RvsdgRegion`)** over any `CommRingOps R`:
-1. **Quantitative Wire Discipline (`WireQty`: `.zero`, `.one`, `.many` & `StatePort`)**:
-   - `.zero` erased compile-time witnesses occupy `0` wires;
-   - `.one` linear `StatePort` tokens enforce single-threaded state conservation across `stateRead`,
-     `stateWrite`, predicated `γ`-regions, and tail-controlled `θ`-loops (`checkRegionLinearity`),
-     connecting directly to Kirchhoff `OpenPiop` fractional buses (`falsifier theorem falsifier_state_wire_fork_rejected`).
-2. **Structured Control Without `PC`/`JUMP` Columns (`gamma` & `theta`)**:
-   - `gamma`: single-entry single-exit multi-arm predicated region choice (`mux` over live outputs);
-   - `theta`: tail-controlled structured loop with proved `Before` strict rank-descent termination
-     (`theta_rank_descent_terminates`, discharging fuel bounds via `checkBeforeBound_sound`).
-3. **Categorical `OpenHypergraph` / `AdjointOptic` Bridge (`rvsdgRegion_to_openHypergraph_sound`)**:
-   - Acyclic linear `RvsdgRegion`s compile to `OpenHypergraph` (`toAdjointOptic`) preserving exact
-     forward evaluation and reverse-mode cotangent pullbacks. The optic is a function, not a
-     circuit: nothing here counts or commits witness columns.
+A Regionalized Value-State Dependence Graph: a region is a list of nodes in evaluation order over any
+`CommRingOps R`. A node is a simple operation, a conditional over regions (`gamma`) or a
+tail-controlled loop (`theta`). A node yields a list of values, so a conditional with several results
+runs its arm once.
+
+* `evalRegion` is the meaning: output values and the final key-value store.
+* State operations are ordered by `StatePort` tokens. `checkRegionLinearity` checks that each token is
+  consumed once, and `checkRegionLinearity_balanced` says the region's token bus then balances.
+* `theta_rank_descent_stabilizes`: a loop whose continuing steps decrease a rank is not cut off by a
+  budget above that rank.
+* Acyclic linear regions also compile to an `AdjointOptic` through `OpenHypergraph`, with forward
+  value and transpose (`rvsdgRegion_to_openHypergraph_sound`). The optic is a function; nothing here
+  counts or commits witness columns.
 -/
 namespace Dsig.Compiler
 
@@ -30,28 +29,24 @@ open CommRingOps LawfulCommRing
 set_option autoImplicit false
 attribute [local instance high] instBEqOfDecidableEq
 
-/-! ## 1. Quantitative Wire Grades, Linear State Ports & Simple Dataflow Operations -/
+/-! ## 1. Ports, state tokens and simple operations -/
 
-/-- Quantitative usage grade on RVSDG ports (matching QTT / LCNF):
-* `.zero`: compile-time proof/type (erased to `0` physical wires),
-* `.one`: single-threaded linear state token (`StatePort`),
-* `.many`: unrestricted computational value wire. -/
+/-- How often a port may be used: `.zero` for erased types and proofs, `.one` for a state token,
+`.many` for a value. -/
 inductive WireQty where
   | zero
   | one
   | many
   deriving DecidableEq, Repr, Inhabited
 
-/-- Explicit linear state wire identifier (`StatePort`, `.one`-quantity token). -/
+/-- A state token: the state after `id` transitions. -/
 structure StatePort where
   id : Nat
   deriving DecidableEq, Repr, Inhabited
 
-/-- Value port reference inside an `RvsdgRegion`:
-* `.input idx`: region entry value argument `idx`,
-* `.node idx`: output of preceding SSA node `idx` in the region,
-* `.const val`: inline ring constant,
-* `.erased`: `.zero`-quantity erased port (`0` physical wires, evaluates to `zero`). -/
+/-- A value read inside a region. `.input i` is the region's argument `i`. `.node i` is value `i` of
+the list the earlier nodes have produced, each node appending its `RvsdgNode.numOuts` values. `.erased`
+stands for an erased argument and reads as `zero`; an index out of range also reads as `zero`. -/
 inductive PortRef (R : Type) where
   | input (idx : Nat)
   | node (idx : Nat)
@@ -59,13 +54,13 @@ inductive PortRef (R : Type) where
   | erased
   deriving DecidableEq, Repr
 
-/-- Static lookup / coprocessor environment for evaluating `lutQuery` and `coprocCall` hyperedges. -/
+/-- The tables, the coprocessors, and the reading of a ring element as a branch selector or address. -/
 structure RvsdgEnv (R : Type) [CommRingOps R] where
   lutLookup : Nat → R → R := fun _ _ => zero
   coprocEval : Nat → List R → R := fun _ _ => zero
   valToIndex : R → Nat := fun _ => 0
 
-/-- Linear single-threaded key-value store threaded along `StatePort` edges. -/
+/-- The key-value store that state operations read and write. -/
 abbrev LinStore (R : Type) := List (Nat × R)
 
 def readLinStore {R : Type} [CommRingOps R] (st : LinStore R) (addr : Nat) : R :=
@@ -76,12 +71,8 @@ def readLinStore {R : Type} [CommRingOps R] (st : LinStore R) (addr : Nat) : R :
 def writeLinStore {R : Type} (st : LinStore R) (addr : Nat) (val : R) : LinStore R :=
   (addr, val) :: st.filter (fun p => p.1 != addr)
 
-/-- Simple (non-regional) RVSDG operations (`RvsdgOp R`):
-* Ring arithmetic (`const`, `add`, `sub`, `mul`, `scale`),
-* Bitwise / zero-test operations (`bitAnd`, `bitXor`, `eqZero`),
-* Static LUT query (`lutQuery tableId idx`),
-* Coprocessor hyperedge (`coprocCall coprocId args`),
-* Linear state operations (`stateRead tokIn addr`, `stateWrite tokIn addr val`) consuming `.one` `StatePort`. -/
+/-- Operations without subregions. `eqZero` returns `one` or `zero`; `bitAnd` and `bitXor` act on the
+`valToIndex` readings; `stateRead` and `stateWrite` consume the token `tokIn`. -/
 inductive RvsdgOp (R : Type) where
   | const (val : R)
   | add (lhs rhs : PortRef R)
@@ -97,15 +88,12 @@ inductive RvsdgOp (R : Type) where
   | stateWrite (tokIn : StatePort) (addr val : PortRef R)
   deriving DecidableEq, Repr
 
-/-! ## 2. Mutual Inductive `RvsdgRegion` & `RvsdgNode` (`simple`, `gamma`, `theta`) -/
+/-! ## 2. Regions and nodes -/
 
 mutual
-/-- Single-entry single-exit (SESE) structured RVSDG region:
-* `numInputs`: number of computational value entry ports,
-* `stateIn`: optional entry linear `StatePort` (`some ⟨0⟩` when stateful),
-* `nodes`: topologically ordered simple, `γ`, and `θ` nodes,
-* `outputs`: exit value `PortRef`s,
-* `stateOut`: optional exit linear `StatePort` (must match final live token when stateful). -/
+/-- A region with `numInputs` value arguments. `nodes` are in evaluation order, `outputs` are read
+after the last one. `stateIn` and `stateOut` are the first and last state tokens, `none` for a region
+that touches no state. -/
 inductive RvsdgRegion (R : Type) where
   | mk
     (numInputs : Nat)
@@ -115,12 +103,11 @@ inductive RvsdgRegion (R : Type) where
     (stateOut : Option StatePort)
   deriving Repr
 
-/-- Structured RVSDG node inside a region:
-* `simple op stateOut?`: primitive dataflow / LUT / coprocessor / linear-state op,
-* `gamma pred inputs stateIn? arms stateOut?`: predicated multi-arm SESE region mux (0 `PC`/`JUMP` cols!),
-* `theta initInputs stateIn? maxIter body stateOut?`: tail-controlled structured loop region;
-  `body` takes `initInputs.length` loop-carried values (plus optional linear state) and outputs
-  `contFlag :: nextLoopVars` (`1 + initInputs.length` ports), repeating while `valToIndex contFlag ≠ 0`. -/
+/-- A node. `outIdxs` lists which results of the chosen arm, or of the finished loop, the node yields.
+
+* `gamma` evaluates the arm at index `valToIndex pred`, the last arm when the index is past the end.
+* `theta` runs `body` on the loop variables, at most `maxIter` times. `body` returns
+  `cont :: next variables` and the loop repeats while `valToIndex cont ≠ 0`. -/
 inductive RvsdgNode (R : Type) where
   | simple (op : RvsdgOp R) (stateOut : Option StatePort := none)
   | gamma
@@ -128,19 +115,28 @@ inductive RvsdgNode (R : Type) where
       (inputs : List (PortRef R))
       (stateIn : Option StatePort)
       (arms : List (RvsdgRegion R))
-      (outPortIdx : Nat := 0)
+      (outIdxs : List Nat := [0])
       (stateOut : Option StatePort := none)
   | theta
       (initInputs : List (PortRef R))
       (stateIn : Option StatePort)
       (maxIter : Nat)
       (body : RvsdgRegion R)
-      (outPortIdx : Nat := 0)
+      (outIdxs : List Nat := [0])
       (stateOut : Option StatePort := none)
   deriving Repr
 end
 
-/-! ## 3. Total Denotational Semantics of `RvsdgRegion` (`evalRegion`) & `Before` Loop Termination -/
+/-- The number of values a node appends. -/
+def RvsdgNode.numOuts {R : Type} : RvsdgNode R → Nat
+  | .simple _ _ => 1
+  | .gamma _ _ _ _ outIdxs _ | .theta _ _ _ _ outIdxs _ => outIdxs.length
+
+/-! ## 3. Evaluation -/
+
+/-- The entries of `vals` at the positions `idxs`, `zero` where there is none. -/
+def selectVals {R : Type} [CommRingOps R] (idxs : List Nat) (vals : List R) : List R :=
+  idxs.map (fun j => vals[j]?.getD zero)
 
 def RvsdgRegion.numInputs {R : Type} : RvsdgRegion R → Nat
   | .mk n _ _ _ _ => n
@@ -191,7 +187,7 @@ def evalSimpleOp {R : Type} [CommRingOps R] [DecidableEq R]
     (v, writeLinStore st a v)
 
 mutual
-/-- Evaluate an `RvsdgRegion` on `inVals` and linear store `st`, returning `(outVals, st')`. -/
+/-- The outputs of a region on `inVals` from store `st`, and the store it leaves. -/
 def evalRegion {R : Type} [CommRingOps R] [DecidableEq R]
     (env : RvsdgEnv R) : RvsdgRegion R → List R → LinStore R → List R × LinStore R
   | .mk _ _ ns outs _, inVals, st =>
@@ -200,34 +196,39 @@ def evalRegion {R : Type} [CommRingOps R] [DecidableEq R]
 termination_by r => (sizeOf r, 0)
 decreasing_by simp_wf; omega
 
+/-- Run the nodes in order, appending each node's values to `nodeVals`. -/
 def evalNodes {R : Type} [CommRingOps R] [DecidableEq R]
     (env : RvsdgEnv R) (inVals : List R) :
     List (RvsdgNode R) → List R → LinStore R → List R × LinStore R
   | [], nodeVals, st => (nodeVals, st)
   | n :: ns, nodeVals, st =>
-    let (v, st') := evalNode env inVals nodeVals st n
-    evalNodes env inVals ns (nodeVals ++ [v]) st'
+    let (vs, st') := evalNode env inVals nodeVals st n
+    evalNodes env inVals ns (nodeVals ++ vs) st'
 termination_by ns => (sizeOf ns, 0)
 decreasing_by
   all_goals simp_wf; omega
 
+/-- The values a node yields, `numOuts` of them, and the store after it. -/
 def evalNode {R : Type} [CommRingOps R] [DecidableEq R]
     (env : RvsdgEnv R) (inVals nodeVals : List R) (st : LinStore R) :
-    RvsdgNode R → R × LinStore R
-  | .simple op _ => evalSimpleOp env inVals nodeVals st op
-  | .gamma pred inputs _ arms outIdx _ =>
+    RvsdgNode R → List R × LinStore R
+  | .simple op _ =>
+    let (v, st') := evalSimpleOp env inVals nodeVals st op
+    ([v], st')
+  | .gamma pred inputs _ arms outIdxs _ =>
     let sel := env.valToIndex (evalPortRef inVals nodeVals pred)
     let armIn := inputs.map (evalPortRef inVals nodeVals)
     let (armOuts, st') := evalGammaArm env sel armIn st arms
-    (armOuts[outIdx]?.getD zero, st')
-  | .theta initInputs _ maxIter body outIdx _ =>
+    (selectVals outIdxs armOuts, st')
+  | .theta initInputs _ maxIter body outIdxs _ =>
     let initVals := initInputs.map (evalPortRef inVals nodeVals)
     let (finalVals, st') := evalThetaSteps env body maxIter initVals st
-    (finalVals[outIdx]?.getD zero, st')
+    (selectVals outIdxs finalVals, st')
 termination_by n => (sizeOf n, 0)
 decreasing_by
   all_goals simp_wf; omega
 
+/-- Evaluate the arm with the given index, the last one when the index is past the end. -/
 def evalGammaArm {R : Type} [CommRingOps R] [DecidableEq R]
     (env : RvsdgEnv R) : Nat → List R → LinStore R → List (RvsdgRegion R) → List R × LinStore R
   | _, _, st, [] => ([], st)
@@ -238,8 +239,7 @@ termination_by _ _ _ arms => (sizeOf arms, 0)
 decreasing_by
   all_goals simp_wf; omega
 
-/-- Tail-controlled `θ` loop execution: runs `body` up to `remIter` times; `body` outputs
-    `contFlag :: nextLoopVars`, repeating while `env.valToIndex contFlag ≠ 0`. -/
+/-- Run a loop body at most the given number of times, stopping when it returns a zero flag. -/
 def evalThetaSteps {R : Type} [CommRingOps R] [DecidableEq R]
     (env : RvsdgEnv R) (body : RvsdgRegion R) :
     Nat → List R → LinStore R → List R × LinStore R
@@ -255,11 +255,14 @@ decreasing_by
   all_goals simp_wf; omega
 end
 
-/-- **`θ`-Loop Rank-Descent Termination (`theta_rank_descent_stabilizes`)**:
-    Whenever every continuing iteration (`valToIndex cont ≠ 0`) strictly decreases a `Nat` rank
-    `rankOf nextVals < rankOf curVals` (certified in PIOP via `BeforeBound` / `checkBeforeBound_sound`),
-    `evalThetaSteps` terminates in at most `rankOf curVals + 1` iterations: any larger iteration
-    budget `M ≥ rankOf curVals + 1` yields the **exact same** output and linear store! -/
+/-- One node's values: as many as `numOuts` says. -/
+theorem evalNode_length {R : Type} [CommRingOps R] [DecidableEq R]
+    (env : RvsdgEnv R) (inVals nodeVals : List R) (st : LinStore R) (n : RvsdgNode R) :
+    (evalNode env inVals nodeVals st n).1.length = n.numOuts := by
+  cases n <;> simp [evalNode, RvsdgNode.numOuts, selectVals]
+
+/-- If every step that asks to continue decreases `rankOf`, a loop entered at rank at most `r` gives
+the same values and store under every budget `M ≥ r + 1`: it stops by its own flag. -/
 theorem theta_rank_descent_stabilizes {R : Type} [CommRingOps R] [DecidableEq R]
     (env : RvsdgEnv R) (body : RvsdgRegion R) (rankOf : List R → Nat)
     (hDesc : ∀ vals st,
@@ -298,8 +301,8 @@ theorem theta_rank_descent_stabilizes {R : Type} [CommRingOps R] [DecidableEq R]
         simp only [hb, Bool.false_eq_true, ↓reduceIte]
         exact ih ((evalRegion env body vals st).1.drop 1) (evalRegion env body vals st).2 m hlt (by omega)
 
-/-- Direct weld from `Dsig.Piop.Core.checkBeforeBound`: if each continuing step has a valid
-    `W`-bit `BeforeBound` witness on `rankOf nextVals < rankOf vals`, the `θ`-loop stabilizes! -/
+/-- `theta_rank_descent_stabilizes` with each decrease of the rank shown by an accepted `W`-bit
+`checkBeforeBound` witness. -/
 theorem theta_beforeBound_witness_terminates {R : Type} [CommRingOps R] [DecidableEq R]
     (env : RvsdgEnv R) (body : RvsdgRegion R) (rankOf : List R → Nat) (W : Nat)
     (bitsOf : List R → LinStore R → List Fp61)
@@ -313,12 +316,10 @@ theorem theta_beforeBound_witness_terminates {R : Type} [CommRingOps R] [Decidab
     (fun v s hc => checkBeforeBound_sound (hBefore v s hc))
     (rankOf vals) vals st M (Nat.le_refl _) hM
 
-/-! ## 4. Linear `StatePort` Checker (`checkRegionLinearity`), Kirchhoff Bus & State-Fork Falsifiers -/
+/-! ## 4. State tokens are used once, and the state bus balances -/
 
-/-- Check single-threaded `.one`-quantity `StatePort` consumption on a simple op:
-    * `stateRead tokIn _` / `stateWrite tokIn _ _`: must consume exact `liveTok = some tokIn`
-      and produce `stateOut = some ⟨tokIn.id + 1⟩` (advancing epoch strictly by 1).
-    * Pure dataflow / LUT / coprocessor ops: must have `stateOut = none` and leave `liveTok` intact. -/
+/-- The live token after a simple operation, or `none` if it breaks the discipline: a state operation
+must consume the live token and produce the next one; any other operation carries no token. -/
 def checkSimpleOpLinearity {R : Type} (liveTok : Option StatePort)
     (op : RvsdgOp R) (stateOut : Option StatePort) : Option (Option StatePort) :=
   match op with
@@ -333,8 +334,8 @@ def checkSimpleOpLinearity {R : Type} (liveTok : Option StatePort)
     | some _ => none
 
 mutual
-/-- Statically verify single-threaded `.one`-quantity `StatePort` conservation across an `RvsdgRegion`,
-    rejecting state-wire duplication, stale token reuse, or un-muxed `γ`-arm state forks. -/
+/-- The nodes of a region consume and produce state tokens in one chain from `stateIn` to `stateOut`,
+in its subregions as well. -/
 def checkRegionLinearity {R : Type} : RvsdgRegion R → Bool
   | .mk _ stateIn ns _ stateOut =>
     match checkNodesLinearity stateIn ns with
@@ -394,8 +395,7 @@ termination_by arms => (sizeOf arms, 0)
 decreasing_by
   all_goals simp_wf; omega
 
-/-- Every stateful `γ`-arm must consume the shared entry token `tokIn` and reconcile to `tokOut`
-    so the `γ` exit muxes a single linear state token out (zero forked state wires!). -/
+/-- Every arm of a stateful conditional starts at `tokIn` and ends at `tokOut`. -/
 def checkStatefulArms {R : Type} (tokIn tokOut : StatePort) : List (RvsdgRegion R) → Bool
   | [] => true
   | r :: rs =>
@@ -406,8 +406,8 @@ decreasing_by
   all_goals simp_wf; omega
 end
 
-/-- Emit Kirchhoff `OpenPiop` `Boundary` interactions for a sequence of linear state transitions:
-    entry supplies `tokIn`, exit demands `tokOut`, each step demands `tokIn_i` and supplies `tokOut_i`. -/
+/-- A node's interactions on the state bus: it demands the token it consumes and supplies the one it
+produces. A conditional or loop is one transition here; its body has its own bus. -/
 def stateNodeBus {R : Type} : RvsdgNode R → Boundary
   | .simple (.stateRead tokIn _) (some tokOut)
   | .simple (.stateWrite tokIn _ _) (some tokOut)
@@ -416,6 +416,8 @@ def stateNodeBus {R : Type} : RvsdgNode R → Boundary
     [.query (Fp61.ofNat tokIn.id), .table (Fp61.ofNat tokOut.id) 1]
   | _ => []
 
+/-- The state bus of a region: the entry token is supplied, the exit token demanded, and each node
+adds `stateNodeBus`. -/
 def regionStateBoundary {R : Type} (reg : RvsdgRegion R) : Boundary :=
   let entrySupply : Boundary := match reg.stateIn with
     | some t => [.table (Fp61.ofNat t.id) 1]
@@ -425,11 +427,103 @@ def regionStateBoundary {R : Type} (reg : RvsdgRegion R) : Boundary :=
     | none => []
   entrySupply ++ (reg.nodes.foldr (fun n acc => stateNodeBus n ++ acc) []) ++ exitDemand
 
-/-- `theorem` (`falsifier_state_wire_fork_rejected`):
-    Forking entry `StatePort ⟨0⟩` into two `stateWrite` nodes is rejected BOTH statically by
-    `checkRegionLinearity` (`= false`) AND algebraically on the Kirchhoff `OpenPiop` fractional bus
-    (`checkBoundary ... = false`), whereas linear chaining `⟨0⟩ → ⟨1⟩ → ⟨2⟩` passes both! -/
-theorem falsifier_state_wire_fork_rejected :
+private theorem balance_query (k a : Fp61) (es : Boundary) :
+    balance k (.query a :: es) = (if k = a then 1 else 0) + balance k es := by
+  by_cases h : k = a
+  · subst h
+    simp [balance, mass, BusInteraction.key, BusInteraction.demand, BusInteraction.supply]
+    omega
+  · simp [balance, mass, BusInteraction.key, h]
+
+private theorem balance_supply (k a : Fp61) (es : Boundary) :
+    balance k (.table a 1 :: es) = balance k es - (if k = a then 1 else 0) := by
+  by_cases h : k = a
+  · subst h
+    simp [balance, mass, BusInteraction.key, BusInteraction.demand, BusInteraction.supply]
+    omega
+  · simp [balance, mass, BusInteraction.key, h]
+
+private theorem balance_nil (k : Fp61) : balance k [] = 0 := rfl
+
+/-- What a live token contributes at key `k`. -/
+private def tokenAt (k : Fp61) : Option StatePort → Int
+  | some t => if k = Fp61.ofNat t.id then 1 else 0
+  | none => 0
+
+private theorem stateNodeBus_balance {R : Type} (k : Fp61) (tok tok' : Option StatePort)
+    (n : RvsdgNode R) (h : checkNodeLinearity tok n = some tok') :
+    balance k (stateNodeBus n) = tokenAt k tok - tokenAt k tok' := by
+  cases n with
+  | simple op stOut =>
+    cases op with
+    | stateRead _ _ | stateWrite _ _ _ =>
+      cases tok <;> cases stOut <;>
+        simp only [checkNodeLinearity, checkSimpleOpLinearity, reduceCtorEq] at h
+      split at h <;> cases h
+      rename_i hc
+      simp only [Bool.and_eq_true, beq_iff_eq] at hc
+      simp only [stateNodeBus, balance_query, balance_supply, balance_nil, tokenAt, hc.1]
+      omega
+    | _ =>
+      cases stOut <;> simp only [checkNodeLinearity, checkSimpleOpLinearity, reduceCtorEq] at h
+      cases h
+      simp only [stateNodeBus, balance_nil]
+      omega
+  | gamma _ _ stIn _ _ stOut =>
+    cases stIn <;> cases stOut <;> simp only [checkNodeLinearity, reduceCtorEq] at h <;>
+      split at h <;> cases h
+    · simp only [stateNodeBus, balance_nil]; omega
+    · rename_i hc
+      simp only [Bool.and_eq_true, beq_iff_eq] at hc
+      simp only [stateNodeBus, balance_query, balance_supply, balance_nil, tokenAt, hc.1.1.1]; omega
+  | theta _ stIn _ _ _ stOut =>
+    cases stIn <;> cases stOut <;> simp only [checkNodeLinearity, reduceCtorEq] at h <;>
+      split at h <;> cases h
+    · simp only [stateNodeBus, balance_nil]; omega
+    · rename_i hc
+      simp only [Bool.and_eq_true, beq_iff_eq] at hc
+      simp only [stateNodeBus, balance_query, balance_supply, balance_nil, tokenAt, hc.1.1.1.1]; omega
+
+private theorem nodesBus_balance {R : Type} (k : Fp61) :
+    ∀ (ns : List (RvsdgNode R)) (tok tok' : Option StatePort),
+      checkNodesLinearity tok ns = some tok' →
+      balance k (ns.foldr (fun n acc => stateNodeBus n ++ acc) []) = tokenAt k tok - tokenAt k tok'
+  | [], tok, tok', h => by
+    simp only [checkNodesLinearity, Option.some.injEq] at h
+    subst h
+    show (0 : Int) = _
+    omega
+  | n :: ns, tok, tok', h => by
+    simp only [checkNodesLinearity] at h
+    cases hn : checkNodeLinearity tok n with
+    | none => rw [hn] at h; cases h
+    | some t =>
+      rw [hn] at h
+      rw [List.foldr_cons, balance_append, stateNodeBus_balance k tok t n hn,
+        nodesBus_balance k ns t tok' h]
+      omega
+
+/-- A region that passes the linearity check has a balanced state bus: at every key, demand equals
+supply. The converse fails, since the bus records only token numbers modulo the field order and does
+not look inside subregions. -/
+theorem checkRegionLinearity_balanced {R : Type} (reg : RvsdgRegion R)
+    (h : checkRegionLinearity reg = true) (k : Fp61) : balance k (regionStateBoundary reg) = 0 := by
+  obtain ⟨numIn, stIn, ns, outs, stOut⟩ := reg
+  simp only [checkRegionLinearity] at h
+  cases hn : checkNodesLinearity stIn ns with
+  | none => rw [hn] at h; cases h
+  | some tok =>
+    rw [hn] at h
+    have ht : tok = stOut := beq_iff_eq.mp h
+    subst ht
+    simp only [regionStateBoundary, RvsdgRegion.stateIn, RvsdgRegion.stateOut, RvsdgRegion.nodes,
+      balance_append, nodesBus_balance k ns stIn tok hn]
+    cases stIn <;> cases tok <;>
+      simp only [balance_query, balance_supply, balance_nil, tokenAt] <;> omega
+
+/-- Two writes that both consume token 0 fail the check and unbalance the bus; chained as
+`0 → 1 → 2` they pass both. -/
+example :
     let forkedReg : RvsdgRegion Fp61 :=
       .mk 2 (some ⟨0⟩)
         [ .simple (.stateWrite ⟨0⟩ (.const Fp61.zero) (.input 0)) (some ⟨1⟩)
@@ -450,12 +544,9 @@ theorem falsifier_state_wire_fork_rejected :
   simp only [checkRegionLinearity, checkNodesLinearity, checkNodeLinearity, checkSimpleOpLinearity]
   decide
 
-/-- `theorem` (`falsifier_gamma_state_fork_rejected`):
-    1. A `γ`-node whose two arms exit with mismatched state tokens (`⟨1⟩` vs `⟨2⟩` instead of muxing
-       one unified `StatePort` out), OR
-    2. Reusing the pre-`γ` state token `⟨0⟩` after `γ` already consumed `⟨0⟩ → ⟨1⟩`,
-    is statically rejected by `checkRegionLinearity`! -/
-theorem falsifier_gamma_state_fork_rejected :
+/-- A conditional whose arms end at different tokens fails the check, and so does a read that reuses
+the token the conditional consumed. With equal arms and a read of the new token it passes. -/
+example :
     let armExit1 : RvsdgRegion Fp61 :=
       .mk 1 (some ⟨0⟩) [.simple (.stateWrite ⟨0⟩ (.const Fp61.zero) (.input 0)) (some ⟨1⟩)]
         [.node 0] (some ⟨1⟩)
@@ -466,16 +557,16 @@ theorem falsifier_gamma_state_fork_rejected :
         [.node 1] (some ⟨2⟩)
     let unmuxedGammaReg : RvsdgRegion Fp61 :=
       .mk 2 (some ⟨0⟩)
-        [.gamma (.input 0) [.input 1] (some ⟨0⟩) [armExit1, armExit2] 0 (some ⟨1⟩)]
+        [.gamma (.input 0) [.input 1] (some ⟨0⟩) [armExit1, armExit2] [0] (some ⟨1⟩)]
         [.node 0] (some ⟨1⟩)
     let postGammaReuseReg : RvsdgRegion Fp61 :=
       .mk 2 (some ⟨0⟩)
-        [ .gamma (.input 0) [.input 1] (some ⟨0⟩) [armExit1, armExit1] 0 (some ⟨1⟩)
+        [ .gamma (.input 0) [.input 1] (some ⟨0⟩) [armExit1, armExit1] [0] (some ⟨1⟩)
         , .simple (.stateRead ⟨0⟩ (.const Fp61.zero)) (some ⟨1⟩) ]
         [.node 1] (some ⟨1⟩)
     let validGammaStateReg : RvsdgRegion Fp61 :=
       .mk 2 (some ⟨0⟩)
-        [ .gamma (.input 0) [.input 1] (some ⟨0⟩) [armExit1, armExit1] 0 (some ⟨1⟩)
+        [ .gamma (.input 0) [.input 1] (some ⟨0⟩) [armExit1, armExit1] [0] (some ⟨1⟩)
         , .simple (.stateRead ⟨1⟩ (.const Fp61.zero)) (some ⟨2⟩) ]
         [.node 1] (some ⟨2⟩)
     checkRegionLinearity unmuxedGammaReg = false ∧
@@ -486,14 +577,46 @@ theorem falsifier_gamma_state_fork_rejected :
     checkSimpleOpLinearity, checkStatefulArms]
   decide
 
-/-- Pack `(epoch, value)` on the Kirchhoff state bus (`epoch + 1024 * value`). -/
+/-- A stateful conditional with two results: the chosen arm runs once, so it writes once, and the
+following node reads both results. -/
+example :
+    let env : RvsdgEnv Fp61 := { valToIndex := Fp61.val }
+    let arm : Fp61 → RvsdgRegion Fp61 := fun c =>
+      .mk 1 (some ⟨0⟩)
+        [ .simple (.stateRead ⟨0⟩ (.const Fp61.zero)) (some ⟨1⟩)
+        , .simple (.stateWrite ⟨1⟩ (.const Fp61.zero) (.const c)) (some ⟨2⟩) ]
+        [.node 0, .node 1] (some ⟨2⟩)
+    let reg : RvsdgRegion Fp61 :=
+      .mk 2 (some ⟨0⟩)
+        [ .gamma (.input 0) [.input 1] (some ⟨0⟩) [arm (Fp61.ofNat 10), arm (Fp61.ofNat 20)] [0, 1]
+            (some ⟨2⟩)
+        , .simple (.add (.node 0) (.node 1)) ]
+        [.node 2] (some ⟨2⟩)
+    checkRegionLinearity reg = true ∧
+    evalRegion env reg [Fp61.one, Fp61.zero] [(0, Fp61.ofNat 5)] =
+      ([Fp61.ofNat 25], [(0, Fp61.ofNat 20)]) := by
+  dsimp only
+  simp only [checkRegionLinearity, checkNodesLinearity, checkNodeLinearity, checkSimpleOpLinearity,
+    checkStatefulArms, evalRegion, evalNodes, evalNode, evalSimpleOp, evalPortRef]
+  rw [show Fp61.val (([Fp61.one, Fp61.zero] : List Fp61)[0]?.getD zero) = 0 + 1 from by decide]
+  simp only [evalGammaArm, evalRegion, evalNodes, evalNode, evalSimpleOp, evalPortRef]
+  decide
+
+/-- One field element for a token and the value it carries: `epoch + 1024 * value`. -/
 def packStateTuple (epoch : StatePort) (val : Fp61) : Fp61 :=
   Fp61.add (Fp61.ofNat epoch.id) (Fp61.mul (Fp61.ofNat 1024) val)
 
-/-- **Predicated `γ` State-Write Bus (`predicatedGammaWriteBus`)**:
-    Weights `armFalse` (`sel = 0`) by multiplicity `1 - sel` and `armTrue` (`sel = 1`) by `sel`
-    (`sel ∈ {0, 1}`): the untaken arm contributes multiplicity `0` (zero dead writes!) while
-    `(1 - sel) + sel = 1` conserves entry `tokIn` and supplies the exact active `(tokOut, v_active)`! -/
+private theorem packStateTuple_inj (t : StatePort) {a b : Fp61}
+    (h : packStateTuple t a = packStateTuple t b) : a = b := by
+  have h1 : mul (Fp61.ofNat 1024) a = mul (Fp61.ofNat 1024) b := add_left_cancel h
+  have h2 := congrArg (mul (Fp61.ofNat 2285594403076571137)) h1
+  rw [← mul_assoc, ← mul_assoc,
+    show mul (Fp61.ofNat 2285594403076571137) (Fp61.ofNat 1024) = (one : Fp61) by decide, one_mul, one_mul] at h2
+  exact h2
+
+/-- The state bus of a two-armed conditional with selector `sel`, 0 or 1: the arm for 0 enters with
+multiplicity `1 - sel` and the arm for 1 with `sel`, so only the arm that runs consumes `tokIn` and
+supplies its value under `tokOut`. -/
 def predicatedGammaWriteBus (sel : Nat) (tokIn tokOut : StatePort)
     (vInit vFalse vTrue vReadOut : Fp61) : Boundary :=
   let mFalse := 1 - sel
@@ -506,7 +629,36 @@ def predicatedGammaWriteBus (sel : Nat) (tokIn tokOut : StatePort)
   let exit : Boundary := [.query (packStateTuple tokOut vReadOut)]
   entry ++ falseArm ++ trueArm ++ exit
 
-/-- Unsound eager (unpredicated) 2-arm state bus emitting `mult = 1` from BOTH `γ` arms! -/
+/-- The bus balances exactly when the value read after the conditional is the one the arm that ran
+wrote, for every token and value. -/
+theorem predicatedGammaWriteBus_balanced_iff (sel : Bool) (tokIn tokOut : StatePort)
+    (vInit vFalse vTrue vReadOut : Fp61) :
+    (∀ k, balance k (predicatedGammaWriteBus sel.toNat tokIn tokOut vInit vFalse vTrue vReadOut) = 0) ↔
+      vReadOut = if sel then vTrue else vFalse := by
+  have key : ∀ (a b c : Fp61),
+      (∀ k, balance k [.table a 1, .query a, .table b 1, .query c] = 0) ↔ c = b := by
+    intro a b c
+    have hBal : ∀ k, balance k [.table a 1, .query a, .table b 1, .query c] =
+        (if k = c then 1 else 0) - (if k = b then 1 else 0) := by
+      intro k
+      simp only [balance_query, balance_supply, balance_nil]
+      omega
+    constructor
+    · intro h
+      have hc := h c
+      rw [hBal] at hc
+      by_cases hb : c = b
+      · exact hb
+      · simp [hb] at hc
+    · rintro rfl k
+      rw [hBal]
+      omega
+  cases sel
+  · exact (key _ _ _).trans ⟨packStateTuple_inj tokOut, fun h => h ▸ rfl⟩
+  · exact (key _ _ _).trans ⟨packStateTuple_inj tokOut, fun h => h ▸ rfl⟩
+
+/-- The bus with both arms at multiplicity 1 whatever the selector. It consumes `tokIn` twice, so it
+does not describe a conditional; the example below shows it unbalanced. -/
 def eagerUnpredicatedGammaWriteBus (tokIn tokOut : StatePort)
     (vInit vFalse vTrue vReadOut : Fp61) : Boundary :=
   [ .table (packStateTuple tokIn vInit) 1
@@ -516,41 +668,21 @@ def eagerUnpredicatedGammaWriteBus (tokIn tokOut : StatePort)
   , .table (packStateTuple tokOut vTrue) 1
   , .query (packStateTuple tokOut vReadOut) ]
 
-/-- `theorem` (`falsifier_eager_arms_run_dead_write`):
-    Executing both `γ` arms eagerly with unpredicated bus multiplicities (`mult = 1`) breaks
-    Kirchhoff conservation (`checkBoundary = false`, double-consuming `tokIn` and injecting a dead
-    state write), whereas `predicatedGammaWriteBus` (`1 - sel` / `sel` multiplicities) conserves the
-    bus (`= true`) on the active value and rejects reading the dead arm's value (`= false`)! -/
-theorem falsifier_eager_arms_run_dead_write :
-    let vInit := Fp61.ofNat 7
-    let vFalse := Fp61.ofNat 11
-    let vTrue := Fp61.ofNat 99
-    let poles :=
-      [ packStateTuple ⟨0⟩ vInit
-      , packStateTuple ⟨1⟩ vFalse
-      , packStateTuple ⟨1⟩ vTrue ]
-    let samples := [Fp61.ofNat 31, Fp61.ofNat 37, Fp61.ofNat 41]
-    checkBoundary poles samples (eagerUnpredicatedGammaWriteBus ⟨0⟩ ⟨1⟩ vInit vFalse vTrue vFalse) = false ∧
-    checkBoundary poles samples (predicatedGammaWriteBus 0 ⟨0⟩ ⟨1⟩ vInit vFalse vTrue vFalse) = true ∧
-    checkBoundary poles samples (predicatedGammaWriteBus 0 ⟨0⟩ ⟨1⟩ vInit vFalse vTrue vTrue) = false ∧
-    checkBoundary poles samples (predicatedGammaWriteBus 1 ⟨0⟩ ⟨1⟩ vInit vFalse vTrue vTrue) = true ∧
-    checkBoundary poles samples (predicatedGammaWriteBus 1 ⟨0⟩ ⟨1⟩ vInit vFalse vTrue vFalse) = false := by
-  dsimp only
+example :
+    balance (packStateTuple ⟨0⟩ (Fp61.ofNat 7))
+      (eagerUnpredicatedGammaWriteBus ⟨0⟩ ⟨1⟩ (Fp61.ofNat 7) (Fp61.ofNat 11) (Fp61.ofNat 99)
+        (Fp61.ofNat 11)) = 1 := by
   decide
 
-/-! ## 5. Piecewise Quadratic Spline Regions: 1-Prover `Shout` (`Shielded`/`Clear`) vs 3PC `DCF` (`Dark`)
+/-! ## 5. Quadratic splines
 
-Strict protocol separation between single-prover ZK LUT splines and 3-party `Dark` MPC splines:
-1. **1-Prover `Shielded`/`Clear` Mode (`compileOneProverSplineRegion`)**:
-   - One prover holds witness `x`, queries public interval spline tables `(c0, c1, c2, knot)` at `x`
-     via **1-prover `Shout(d, B)`**, and evaluates `c0 + c1 * (x - knot) + c2 * (x - knot)²` via `OpticGkr`.
-2. **3-Party `Dark` Mode (`evalThreePartyDcfSplineShare` + SPDZ MAC verification)**:
-   - Custodian 3 deals correlated DCF keys `(k₀, k₁)` for mask `r` and **MUST NEVER see `hat_x = x + r`**
-     (only Evaluators 1 & 2 reconstruct `hat_x`, otherwise `hat_x - r = x` leaks `x` immediately:
-     `falsifier theorem falsifier_dcf_dealer_seeing_hatx_leaks_secret`!), and no single party holds `x` to run 1-prover
-     `Shout`. Malicious security is enforced via **Verifiable DPF/DCF + SPDZ information-theoretic MACs**
-     (`mac_0 + mac_1 = α * (y_0 + y_1)`). -/
+`compileOneProverSplineRegion` reads the interval's coefficients and knot from public tables at `x`,
+so one party must hold `x`. When `x` is shared among three parties the evaluation uses distributed
+comparison keys instead: a dealer knows the mask `r`, the two evaluators open `x + r`, and the dealer
+must not see `x + r`, since subtracting `r` gives `x`. `checkSpdzMac` is the evaluators' check on
+the opened result. -/
 
+/-- Table numbers and contents of a piecewise quadratic: coefficients and knot of the interval of `x`. -/
 structure SplineTables (R : Type) where
   c0TblId   : Nat := 0
   c1TblId   : Nat := 1
@@ -569,8 +701,7 @@ def mkSplineEnv {R : Type} [CommRingOps R] (spec : SplineTables R) : RvsdgEnv R 
     else if tid == spec.knotTblId then spec.knotOf x
     else zero
 
-/-- **1-Prover `Shielded`/`Clear` Spline Region**: queries interval coefficients via `Shout` on `x`
-    and evaluates `c0(x) + c1(x) * (x - knot(x)) + c2(x) * (x - knot(x))²` with `0` internal committed wires. -/
+/-- `c0(x) + c1(x) * (x - knot(x)) + c2(x) * (x - knot(x))²`: four table reads and six ring operations. -/
 def compileOneProverSplineRegion (R : Type) (c0Id c1Id c2Id knotId : Nat) : RvsdgRegion R :=
   .mk 1 none
     [ .simple (.lutQuery c0Id (.input 0))
@@ -585,6 +716,7 @@ def compileOneProverSplineRegion (R : Type) (c0Id c1Id c2Id knotId : Nat) : Rvsd
     , .simple (.add (.node 8) (.node 7)) ]
     [.node 9] none
 
+/-- The spline region computes the quadratic, when the tables carry the numbers 0 to 3. -/
 theorem oneProverSplineRegion_eval_exact {R : Type} [LawfulCommRing R] [DecidableEq R]
     (spec : SplineTables R) (x : R)
     (hIds : spec.c0TblId = 0 ∧ spec.c1TblId = 1 ∧ spec.c2TblId = 2 ∧ spec.knotTblId = 3) :
@@ -596,35 +728,29 @@ theorem oneProverSplineRegion_eval_exact {R : Type} [LawfulCommRing R] [Decidabl
   simp [compileOneProverSplineRegion, evalRegion, evalNodes, evalNode, evalSimpleOp,
     evalPortRef, mkSplineEnv, h0, h1, h2, h3]
 
-/-- **3-Party `Dark` Mode SPDZ-Authenticated Share Check**: verifies additive shares `(y₀, y₁)` and
-    MAC shares `(m₀, m₁)` under global SPDZ key `α` (`m₀ + m₁ = α * (y₀ + y₁)`). -/
+/-- The authentication check on additive shares: the tag shares sum to `α` times the value. -/
 def checkSpdzMac {R : Type} [CommRingOps R] [DecidableEq R]
     (α y₀ y₁ m₀ m₁ : R) : Bool :=
   decide (add m₀ m₁ = mul α (add y₀ y₁))
 
-/-- `theorem` (`falsifier_dcf_dealer_seeing_hatx_leaks_secret`):
-    In 3-party `DCF`, Custodian 3 knows mask `r`; if `hat_x = x + r` were ever revealed to Custodian 3
-    (e.g. by conflating 3PC `DCF` with a public-transcript 1-prover `Shout` opening!), `sub hat_x r`
-    recovers the secret `x` deterministically (`∀ x r, sub (add x r) r = x`), and forging an additive
-    share `y₀ + δ` with `δ ≠ 0` and invertible SPDZ key `α ≠ 0` is caught by `checkSpdzMac`! -/
-theorem falsifier_dcf_dealer_seeing_hatx_leaks_secret :
-    let x := Fp61.ofNat 424242
-    let r := Fp61.ofNat 987654
-    let hatX := Fp61.add x r
-    let α := Fp61.ofNat 19
-    let y0 := Fp61.ofNat 100
-    let y1 := Fp61.ofNat 250
-    let m0 := Fp61.mul α y0
-    let m1 := Fp61.mul α y1
-    Fp61.sub hatX r = x ∧
-    checkSpdzMac α y0 y1 m0 m1 = true ∧
-    checkSpdzMac α (Fp61.add y0 Fp61.one) y1 m0 m1 = false := by
-  dsimp only
-  decide
+/-- If the check accepts `y₀, y₁` with tag shares `m₀, m₁`, it accepts the value moved by `δ` with the
+same tag shares exactly when `α * δ = 0`; in a field with `α ≠ 0`, only when nothing moved. An
+adversary that may also move the tag must guess `α * δ`, which is not treated here. -/
+theorem checkSpdzMac_shift_iff {R : Type} [LawfulCommRing R] [DecidableEq R]
+    (α y₀ y₁ m₀ m₁ δ : R) (h : checkSpdzMac α y₀ y₁ m₀ m₁ = true) :
+    checkSpdzMac α (add y₀ δ) y₁ m₀ m₁ = true ↔ mul α δ = zero := by
+  simp only [checkSpdzMac, decide_eq_true_eq] at h ⊢
+  rw [h, show add (add y₀ δ) y₁ = add (add y₀ y₁) δ by rw [add_assoc, add_comm δ, ← add_assoc],
+    left_distrib α (add y₀ y₁) δ]
+  constructor
+  · intro h1
+    exact (add_left_cancel ((add_zero _).trans h1)).symm
+  · intro h1
+    rw [h1, add_zero]
 
-/-! ## 6. Categorical `RVSDG` <-> `OpenHypergraph` & `AdjointOptic` Bridge (`rvsdgRegion_to_openHypergraph_sound`) -/
+/-! ## 6. Acyclic linear regions as open hypergraphs and adjoint optics -/
 
-/-- Acyclic linear RVSDG gate over `W` currently live SSA wires. -/
+/-- A linear operation over the `W` values computed so far. -/
 inductive LinearRvsdgOp (R : Type) (W : Nat) where
   | zeroConst
   | scale (c : R) (src : Fin W)
@@ -641,8 +767,8 @@ def evalLinearOp {R : Type} [CommRingOps R] {W : Nat}
 def snocVec {R : Type} {W : Nat} (w : Vec R W) (val : R) : Vec R (W + 1) :=
   appendVec w (fun _ : Fin 1 => val)
 
-/-- Uniform 1-layer `OpenHypergraph` extending `Vec R W` by `α₁ * w₀[s₁] + α₂ * w₀[s₂]`
-    (`wire 0` is an un-injected silent zero wire; `1..W` are input ports; `1+W..2W+1` are output ports). -/
+/-- One layer that copies `W` values and appends `α₁ * w₀[s₁] + α₂ * w₀[s₂]`. Wire 0 is never
+injected and reads zero, wires `1 .. W` are the inputs, wires `1 + W .. 2W + 1` the outputs. -/
 def twoTermExtendHypergraph {R : Type} [CommRingOps R] (W : Nat)
     (s₁ : Fin (1 + W)) (α₁ : R) (s₂ : Fin (1 + W)) (α₂ : R) :
     OpenHypergraph R ((1 + W) + (W + 1)) (W + 2) W (W + 1) where
@@ -660,7 +786,7 @@ def twoTermExtendHypergraph {R : Type} [CommRingOps R] (W : Nat)
     else if e.1 = W then α₁
     else α₂
 
-/-- Compile any `LinearRvsdgOp R W` into a single-stage `OpenHypergraph`! -/
+/-- A linear operation as one such layer. -/
 def linearOpToOpenHypergraph {R : Type} [CommRingOps R] {W : Nat} :
     LinearRvsdgOp R W → OpenHypergraph R ((1 + W) + (W + 1)) (W + 2) W (W + 1)
   | .zeroConst => twoTermExtendHypergraph W ⟨0, by omega⟩ zero ⟨0, by omega⟩ zero
@@ -800,7 +926,7 @@ private theorem evalFwd_twoTermExtend {R : Type} [LawfulCommRing R] (W : Nat)
     rw [hInitZero, zero_add, ite_eq_left htW, ite_eq_left htW1, hwW, hwW1, hsW, hsW1]
     simp [snocVec, appendVec, hj]
 
-/-- Single-node forward soundness: `evalFwd 1 (linearOpToOpenHypergraph op) w = snocVec w (evalLinearOp w op)`. -/
+/-- The layer of an operation copies the values and appends the result of the operation. -/
 theorem linearOpToOpenHypergraph_fwd_eq {R : Type} [LawfulCommRing R] {W : Nat}
     (op : LinearRvsdgOp R W) (w : Vec R W) :
     evalFwd 1 (linearOpToOpenHypergraph op) w = snocVec w (evalLinearOp w op) := by
@@ -818,12 +944,12 @@ theorem linearOpToOpenHypergraph_fwd_eq {R : Type} [LawfulCommRing R] {W : Nat}
     rw [twoTermExtendHypergraph, inject_twoTerm_port W w u, inject_twoTerm_port W w v,
         one_mul, neg_mul, one_mul, ← sub_eq_add_neg]
 
-/-- Acyclic linear RVSDG spine extending `I` entry wires to `W` live SSA wires. -/
+/-- A sequence of linear operations taking `I` inputs to `W` values, one appended by each. -/
 inductive LinearRvsdgSpine (R : Type) (I : Nat) : Nat → Type where
   | nil : LinearRvsdgSpine R I I
   | snoc {W : Nat} : LinearRvsdgSpine R I W → LinearRvsdgOp R W → LinearRvsdgSpine R I (W + 1)
 
-/-- Structured acyclic linear RVSDG region with `I` entry ports, SSA `spine`, and `O` exit ports. -/
+/-- A straight-line linear region: a spine and the values it returns. -/
 structure AcyclicLinearRvsdg (R : Type) (I O : Nat) where
   W : Nat
   spine : LinearRvsdgSpine R I W
@@ -840,14 +966,14 @@ def evalAcyclicLinearRvsdg {R : Type} [CommRingOps R] {I O : Nat}
     (reg : AcyclicLinearRvsdg R I O) (x : Vec R I) : Vec R O :=
   readOutputs reg.outPort (evalLinearSpine reg.spine x)
 
-/-- Compile a `LinearRvsdgSpine` into a composed `OpenHypergraph` `AdjointOptic` (`0` residual field wires!). -/
+/-- The composed optic of a spine, one hypergraph layer per operation. -/
 def compileLinearSpineOptic {R : Type} [CommRingOps R] {I : Nat} :
     {W : Nat} → LinearRvsdgSpine R I W → AdjointOptic R I W
   | _, .nil => idOptic R I
   | _, .snoc sp op =>
     composeOptic (compileLinearSpineOptic sp) (toAdjointOptic 1 (linearOpToOpenHypergraph op))
 
-/-- Compile an `AcyclicLinearRvsdg` to `AdjointOptic R I O` via `OpenHypergraph` layers + `readoutOptic`. -/
+/-- The optic of a region: its spine, then the readout of its outputs. -/
 def rvsdgRegionToOpenHypergraphOptic {R : Type} [CommRingOps R] {I O : Nat}
     (reg : AcyclicLinearRvsdg R I O) : AdjointOptic R I O :=
   composeOptic (compileLinearSpineOptic reg.spine) (readoutOptic reg.outPort)
@@ -870,11 +996,8 @@ private theorem compileLinearSpineOptic_adjoint {R : Type} [LawfulCommRing R] {I
       (compileLinearSpineOptic_adjoint sp)
       (fun w m q => toAdjointOptic_exact_pairing 1 (linearOpToOpenHypergraph op) w m q)
 
-/-- **Master Categorical / Denotational Bridge (`rvsdgRegion_to_openHypergraph_sound`)**:
-    Every acyclic linear RVSDG region compiles through `OpenHypergraph` (`toAdjointOptic`) to an
-    `AdjointOptic R I O` that:
-    1. Preserves exact forward evaluation (`(opt.fwd x).2 = evalAcyclicLinearRvsdg reg x`), AND
-    2. Satisfies exact reverse-mode cotangent pullback (`⟨q, evalAcyclicLinearRvsdg reg x⟩ = ⟨opt.rev (m, q), x⟩`). -/
+/-- The optic's forward pass is the region's evaluation, and its reverse pass is the transpose:
+`⟨q, eval x⟩ = ⟨rev (m, q), x⟩` for every input `x`, tape `m` and cotangent `q`. -/
 theorem rvsdgRegion_to_openHypergraph_sound {R : Type} [LawfulCommRing R] {I O : Nat}
     (reg : AcyclicLinearRvsdg R I O) (x : Vec R I)
     (m : (rvsdgRegionToOpenHypergraphOptic reg).Tape) (q : Vec R O) :
@@ -892,5 +1015,8 @@ theorem rvsdgRegion_to_openHypergraph_sound {R : Type} [LawfulCommRing R] {I O :
   refine ⟨hFwd, ?_⟩
   rw [← hFwd]
   exact hAdj x m q
+
+#assert_std_axioms theta_beforeBound_witness_terminates checkRegionLinearity_balanced
+  predicatedGammaWriteBus_balanced_iff checkSpdzMac_shift_iff rvsdgRegion_to_openHypergraph_sound
 
 end Dsig.Compiler
