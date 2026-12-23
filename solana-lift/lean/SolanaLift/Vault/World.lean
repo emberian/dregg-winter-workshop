@@ -1,5 +1,8 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import SolanaLift.Vault.Ends
+import SolanaLift.Vault.Claims
+import SolanaLift.Vault.Leaves
+import SolanaLift.Vault.Sends
+import SolanaLift.Vault.Settles
 
 /-!
 # Whatever anybody sends
@@ -51,11 +54,11 @@ abbrev Asks := Port → GuestMem → Nat → (Nat → Nat) → Nat → Nat → P
 /-- The runtime tells no other slot than this one. -/
 def Tells (S : Runtime) (now : Nat) : Prop := ∀ t, Clock S t → t = now
 
-/-- **The handler is the model's**: it goes through, from accounts as the runtime gives them, the vault being the port `P`; then the vault's account is a port after it, to which one instruction of the model
-leads from `P` in the slot that the runtime told, or `P`. -/
-def Refines (asks : Asks) (i : Nat) (s : Stm) : Prop :=
-  ∀ {g0 g g' : GuestMem} {c D l n : Nat} {A L : Nat → Nat}, Began g0 g c A L D l → s.eval S statements (n + 1) 1 g = .ok g' → ∀ {P : Port} {rent now : Nat}, Tells S now → Held P rent g (A i) →
-    Kept' P.v → asks P g c A D l → (∃ P' ps, (P' = P ∨ Acts H Q N vault now P ps P') ∧ Held P' rent g' (A i)) ∧ ∀ t, wd g tagAt = some t → wd g' tagAt = some t
+/-- **The handler is the model's**: it goes through, as the instruction `op`, from accounts as the runtime gives them, the vault being the port `P`, to which the model's instructions led; then the
+vault's account is a port after it, to which one more leads from `P` in the slot that the runtime told, or `P`. -/
+def Refines (asks : Asks) (op i : Nat) (s : Stm) : Prop :=
+  ∀ {g0 g g' : GuestMem} {c D l n : Nat} {A L : Nat → Nat}, Began g0 g c A L D l → wd g tagAt = some (.ofNat op) → s.eval S statements (n + 1) 1 g = .ok g' → ∀ {P : Port} {rent slot now : Nat},
+    slot ≤ now → Tells S now → Since H Q N vault slot P → Held P rent g (A i) → asks P g c A D l → (∃ P' ps, (P' = P ∨ Acts H Q N vault now P ps P') ∧ Held P' rent g' (A i)) ∧ TagSame g g'
 
 /-- The instructions that have a vault which was open before: all with a vault but `OPEN`. -/
 def onVault : List (Nat × Nat) := vaultAt.filterMap fun (op, i) => if op = Life.opOpen then none else i.map (op, ·)
@@ -71,35 +74,112 @@ variable {H Q N vault S}
 
 /-- **Whatever is sent.** A run of the deployed file that ends with success, from whatever input, was of one of its instructions; and if that has a vault that is the port `P`, the vault's account is a port
 that one instruction of the model leads to, or `P`. -/
-theorem any_run_is_the_models {asks : Asks} (all : ∀ op i s, (op, i) ∈ onVault → (op, s) ∈ handlers → Refines H Q N vault S asks i s) {out : Assembled} (b : build = .ok out) {h : SyscallHandler}
+theorem any_run_is_the_models {asks : Asks} (all : ∀ op i s, (op, i) ∈ onVault → (op, s) ∈ handlers → Refines H Q N vault S asks op i s) {out : Assembled} (b : build = .ok out) {h : SyscallHandler}
     (hS : Answers h S) {vm v : VmState} (V : Entry vm) (F : Flat vm.mem) {k : Nat} (e : runFuel out.prog h k vm = .halt .ok v) :
     ∃ m c A L D l, Began vm.mem m c A L D l ∧ ∃ op, op ∈ vaultAt.map (·.1) ∧ (at_ tagAt).val m = some (.ofNat op) ∧
-      ∀ i, (op, i) ∈ onVault → ∀ {P : Port} {rent now : Nat}, Tells S now → Held P rent m (A i) → Kept' P.v → asks P m c A D l →
+      ∀ i, (op, i) ∈ onVault → ∀ {P : Port} {rent slot now : Nat}, slot ≤ now → Tells S now → Since H Q N vault slot P → Held P rent m (A i) → asks P m c A D l →
         ∃ P' ps, (P' = P ∨ Acts H Q N vault now P ps P') ∧ Held P' rent v.mem (A i) := by
   obtain ⟨n, m, c, A, L, D, l, B, x, hx, t, m', r, fin⟩ := vault_began b hS V F e
-  refine ⟨m, c, A, L, D, l, B, x.1, by rw [the_table_is_whole]; exact List.mem_map_of_mem hx, t, fun i hi P rent now clk hV k q => ?_⟩
+  refine ⟨m, c, A, L, D, l, B, x.1, by rw [the_table_is_whole]; exact List.mem_map_of_mem hx, t, fun i hi P rent slot now on clk since hV q => ?_⟩
   cases n with
   | zero => cases r
   | succ n =>
-    obtain ⟨⟨P', ps, a, held⟩, kept⟩ := all x.1 i x.2 hi hx B r clk hV k q
-    have t' := t
-    rw [at_val] at t'
-    rw [fin (by rw [at_val]; exact kept _ t')]
+    rw [at_val] at t
+    obtain ⟨⟨P', ps, a, held⟩, kept⟩ := all x.1 i x.2 hi hx B t r on clk since hV q
+    rw [fin (by rw [at_val]; exact kept _ t)]
     exact ⟨P', ps, a, held⟩
 
 /-! ## Those that are proved -/
 
-theorem freeze_refines (T : Tidy' S) (asks : Asks) : Refines H Q N vault S asks 0 Life.freeze := fun B r _ _ now clk hV _ _ => by
+open Life Settle in
+/-- **What the instructions below take for granted** of the accounts beside the vault, each for itself: that the runtime gave different accounts where it says so, that a record of this program is the port's
+(at its address, for a deposit, a batch or the places paid), and, where a path is shown to an exit, that among what was hashed on it and in the batch's own tree no two inputs have one digest. `K` is the hash of the runtime, `Q` the blocks that the ledger hashed. -/
+structure Fit (Q : Asked) (S : Runtime) (K : List UInt8 → Nat → UInt64) (P : Port) (g : GuestMem) (_c : Nat) (A : Nat → Nat) (D l : Nat) : Prop where
+  deposit : wd g tagAt = some (.ofNat Life.opDeposit) → Whole g D l ∧ (∀ i j, i < 4 → j < 4 → i ≠ j → A i ≠ A j) ∧ (∀ e ∈ P.v.deposits, 0 < e.2) ∧ Slots S P
+  fill : wd g tagAt = some (.ofNat OrderFill.opFill) → Whole g D l ∧ (∀ i j, i < 5 → j < 5 → i ≠ j → A i ≠ A j) ∧ (∀ e ∈ P.v.deposits, 0 < e.2) ∧ Slots S P
+  reclaim : wd g tagAt = some (.ofNat Life.opReclaim) → (∃ who, (who = id ∨ who = payerToo) ∧ Same 4 A who) ∧
+    ((∀ j, j < 4 → ∀ x, wd g (A 1 + (aOwner + 8 * j)) = some x → ∀ y, wd g (D + l + 8 * j) = some y → x = y) → ∀ i, dw g (A 1) dIndex = some i → IsEntry P g (A 1) i.toNat) ∧
+    (∃ i, dw g (A 1) dIndex = some i) ∧ (∃ x : Nat → UInt64, ∀ j, j < 4 → wd g (A 2 + (aKey + 8 * j)) = some (x j)) ∧ ∃ y, wd g (A 2 + aLamports) = some y
+  claim : wd g tagAt = some (.ofNat Life.opClaim) → (∃ who, (who = id ∨ who = payerToo) ∧ Same 4 A who) ∧ Paid P g (A 0) ∧ ∃ (first : Nat) (es : List Exit),
+    ((∀ j, j < 4 → ∀ x, wd g (A 1 + (aOwner + 8 * j)) = some x → ∀ y, wd g (D + l + 8 * j) = some y → x = y) →
+      Derived S (dgOf g (.ofNat (D + l))) [tagB "SSQBATCH", dgB (dgOf g (.ofNat (A 0 + aKey))), leB 8 (wAt g (.ofNat (D + Crossing.cSeq)))] (dgOf g (.ofNat (A 1 + aKey))) →
+      IsBatch K P g (A 1) (dgOf g (.ofNat (A 0 + aKey))) (wAt g (.ofNat (D + Crossing.cSeq))) first es) ∧
+    ∀ i to, to = dgOf g (.ofNat (A 2 + aKey)) ∨ to = whoever → ¬ Collides K (dgOf g (.ofNat (A 0 + aKey))) (wAt g (.ofNat (D + Crossing.cSeq))) es (sibsOf g D) i (claimExit g D to)
+  escape : wd g tagAt = some (.ofNat Life.opEscape) → (∃ who, (who = id ∨ who = selfToo) ∧ Same 5 A who) ∧
+    ∀ i, i = slotOf (dgAt4 g (.ofNat (D + 98))) → (∀ b ∈ openBlocks g (D + 2) i P.v.inbox, Q b.1 b.2) ∧
+      (Derived S (dgOf g (.ofNat (D + l))) [tagB "SSQESCAP", dgB (dgOf g (.ofNat (A 1 + aKey))), leB 4 (.ofNat (i / 2048))] (dgOf g (.ofNat (A 2 + aKey))) →
+        ((∀ j, j < 4 → ∀ x, wd g (A 2 + (aOwner + 8 * j)) = some x → ∀ y, wd g (D + l + 8 * j) = some y → x = y) → Places P g (A 2) (i / 2048)) ∧
+        ((∀ j, j < 4 → wd g (A 2 + (aOwner + 8 * j)) = some 0) → ∀ j, j < 2048 → i / 2048 * 2048 + j ∉ placed P.v))
+  /-- The vault is one of entries alone, without key holders, and settles on a check that says what the batch paid. -/
+  settle : wd g tagAt = some (.ofNat Settle.opSettle) → Same 8 A id ∧ g.load .b1 (.ofNat (A 1 + (aData + vEntries))) = some 1 ∧ dw g (A 1) vKeys = some 0 ∧
+    (∀ x, dw g (A 1) vResolved = some x → x.toNat ≤ P.v.deposits.length) ∧ (Proof_ g A D l → ∃ es, Told K g (A 7) es) ∧
+    ((∀ j, j < 4 → ∀ x, wd g (A 4 + (aOwner + 8 * j)) = some x → ∀ y, wd g (D + l + 8 * j) = some y → x = y) → ∀ i, dw g (A 4) dIndex = some i →
+      Derived S (dgOf g (.ofNat (D + l))) [tagB "SSQDEPST", dgB (dgOf g (.ofNat (A 1 + aKey))), leB 8 i] (dgOf g (.ofNat (A 4 + aKey))) →
+      ∃ x, dw g (A 4) dSlot = some x ∧ P.sent[i.toNat]? = some x.toNat) ∧
+    ∀ i : UInt64, (∃ x, wd g (A 3 + aLen) = some x ∧ depositLen ≤ x.toNat) →
+      Derived S (dgOf g (.ofNat (D + l))) [tagB "SSQDEPST", dgB (dgOf g (.ofNat (A 1 + aKey))), leB 8 i] (dgOf g (.ofNat (A 3 + aKey))) →
+      ∃ x, dw g (A 3) dSum = some x ∧ x.toNat = amt (P.v.deposits.take (i.toNat + 1))
+
+variable {K : List UInt8 → Nat → UInt64}
+
+theorem freeze_refines (T : Tidy' S) (asks : Asks) : Refines H Q N vault S asks Life.opFreeze 0 Life.freeze := fun B _ r _ _ _ now _ clk _ hV _ => by
   obtain ⟨-, t, told, acts, held, -, kept⟩ := Life.freeze_acts (H := H) (Q := Q) (N := N) (vault := vault) T B r hV
   obtain rfl := clk t told
   exact ⟨⟨_, _, .inr acts, held⟩, kept⟩
 
+open Life Settle in
+theorem deposit_refines (T : Tidy' S) (Y : SystemDoes S) : Refines H Q N vault S (Fit Q S K) Life.opDeposit 1 Life.deposit := fun B t r _ _ _ _ _ clk since hV f => by
+  obtain ⟨W, four, pos, time⟩ := f.deposit t
+  obtain ⟨-, -, back, m, now', sent, -, -, -, kept⟩ := deposit_acts (H := H) (Q := Q) (N := N) (vault := vault) T Y B W r four hV (reached_kept (port_reached since)) pos time
+  obtain rfl := clk _ sent.clock
+  exact ⟨⟨_, _, .inr sent.acts, sent.held⟩, kept⟩
+
+open Life Settle in
+theorem fill_refines (T : Tidy' S) (Y : SystemDoes S) (hK : Hashes S K) : Refines H Q N vault S (Fit Q S K) OrderFill.opFill 1 OrderFill.fill := fun B t r _ _ _ _ _ clk since hV f => by
+  obtain ⟨W, five, pos, time⟩ := f.fill t
+  obtain ⟨-, back, m, now', k, t', here, sent, -, -, -, -, -, -, -, -, -, kept, -⟩ :=
+    fill_orders (H := H) (Q := Q) (N := N) (vault := vault) T Y hK B W r five hV (reached_kept (port_reached since)) pos time
+  obtain rfl := clk _ sent.clock
+  exact ⟨⟨_, _, .inr sent.acts, sent.held⟩, kept⟩
+
+open Life Settle in
+theorem reclaim_refines (T : Tidy' S) : Refines H Q N vault S (Fit Q S K) Life.opReclaim 0 Life.reclaim := fun B t r _ _ _ now _ _ since hV f => by
+  obtain ⟨⟨who, hw, q⟩, hrec, there, key, pay⟩ := f.reclaim t
+  obtain ⟨-, i, to, m, acts, held, -, y, y', -, -, -, kept⟩ :=
+    Life.reclaim_acts (H := H) (Q := Q) (N := N) (vault := vault) (now := now) T B r hw q hV (reached_kept (port_reached since)) hrec there key pay
+  exact ⟨⟨_, _, .inr acts, held⟩, kept⟩
+
+open Life Settle in
+theorem claim_refines (T : Tidy' S) (hK : Hashes S K) : Refines H Q N vault S (Fit Q S K) Life.opClaim 0 Life.claim := fun B t r _ _ _ now _ _ since hV f => by
+  obtain ⟨⟨who, hw, q⟩, paid, first, es, hrec, apart⟩ := f.claim t
+  obtain ⟨-, i, to, -, whom, bad | ⟨m, -, -, acts, held, -, -, kept, -⟩⟩ :=
+    claim_acts (H := H) (Q := Q) (N := N) (vault := vault) (now := now) T hK B r hw q hV paid (reached_kept (port_reached since)) hrec
+  · exact absurd bad (apart i to (whom.imp id (·.1)))
+  · exact ⟨⟨_, _, .inr acts, held⟩, kept⟩
+
+open Life Settle in
+/-- The ledger's own hash is the one that its program computes. -/
+theorem escape_refines (T : Tidy' S) (Y : SystemDoes S) : Refines PanZk.Zkvm.HiddenSponge.turbo Q N vault S (Fit Q S K) Life.opEscape 1 Life.escape := fun B t r _ _ _ now _ _ since hV f => by
+  obtain ⟨⟨who, hw, q⟩, rest⟩ := f.escape t
+  obtain ⟨asked, hrec⟩ := rest _ rfl
+  obtain ⟨-, n, -, acts, held, -, kept, -⟩ := escape_acts (Q := Q) (N := N) (vault := vault) (now := now) T Y B r hw q hV (reached_kept (port_reached since)) rfl asked hrec
+  exact ⟨⟨_, _, .inr acts, held⟩, kept⟩
+
+open Life Settle in
+theorem settle_refines (T : Tidy' S) (Y : SystemDoes S) (hK : Hashes S K) : Refines H Q N vault S (Fit Q S K) Settle.opSettle 1 Settle.settle := fun B t r _ _ _ _ _ clk since hV f => by
+  obtain ⟨q, ent, keys, res, chk, next, last⟩ := f.settle t
+  obtain ⟨-, now', inbox, more, es, told, -, ⟨x, hx, e⟩, kept, acts, held, -⟩ :=
+    settle_acts (H := H) (Q := Q) (N := N) (vault_ := vault) T Y hK B r q hV (reached_kept (port_reached since)) (since_timed since).all ent res chk next last
+  obtain rfl := clk _ told
+  rw [keys] at hx; cases hx
+  subst e
+  exact ⟨⟨_, _, .inr acts, held⟩, kept⟩
+
 /-- The instructions whose `Refines` is a theorem of this file. One that is added leaves `owed`. -/
-def shown : List Nat := [Life.opFreeze]
+def shown : List Nat := [Life.opDeposit, Settle.opSettle, Life.opClaim, Life.opFreeze, Life.opReclaim, Life.opEscape, OrderFill.opFill]
 /-- **What is still a premise of `whatever_anybody_sends`**, and all of it. -/
 def owed : List Nat := (onVault.map (·.1)).filter fun op => !shown.contains op
-example : owed = [Life.opDeposit, Settle.opSettle, Life.opClaim, Life.opHandOff, Settle.opFlows, Settle.opCheckSettle, Life.opReclaim, Life.opEscape, Life.opDepositClose, Life.opPost, OrderFill.opFill,
-  OrderFill.opExpire, SealedQueue.opSeal, SealedQueue.opResolve, Crossing.opTake, Crossing.opSeal, Crossing.opLand, Crossing.opEscape, Crossing.opReclaim] := by decide
+example : owed = [Life.opHandOff, Settle.opFlows, Settle.opCheckSettle, Life.opDepositClose, Life.opPost, OrderFill.opExpire, SealedQueue.opSeal, SealedQueue.opResolve, Crossing.opTake, Crossing.opSeal, Crossing.opLand, Crossing.opEscape, Crossing.opReclaim] := by decide
 
 /-! ## A life -/
 
@@ -139,7 +219,7 @@ inductive Lives (asks : Asks) (out : Assembled) (h : SyscallHandler) : Nat → G
   | ran {clock now k : Nat} {g : GuestMem} {vm v : VmState} {a a' : Nat} (was : Lives asks out h clock g a) (on : clock ≤ now) (clk : Tells S now)
       (V : Entry vm) (F : Flat vm.mem) (run : runFuel out.prog h k vm = .halt .ok v)
       (accounts_ : ∀ {m : GuestMem} {c D l op : Nat} {A L : Nat → Nat}, Began vm.mem m c A L D l → (at_ tagAt).val m = some (.ofNat op) → ∃ i, (op, i) ∈ onVault ∧ A i = a' ∧
-        ∀ {P : Port} {rent : Nat}, Held P rent g a → Held P rent m a' ∧ (Kept' P.v → asks P m c A D l)) : Lives asks out h now v.mem a'
+        ∀ {P : Port} {rent : Nat}, Held P rent g a → Held P rent m a' ∧ asks P m c A D l) : Lives asks out h now v.mem a'
   /-- Anything else that happened on Solana: the account's data is what it was, and it has no less. -/
   | other {clock now more : Nat} {g g₂ : GuestMem} {a a₂ : Nat} (was : Lives asks out h clock g a) (on : clock ≤ now)
       (data : ∀ w o, aData ≤ o → g₂.load w (.ofNat (a₂ + o)) = g.load w (.ofNat (a + o)))
@@ -149,18 +229,17 @@ variable {H Q N vault S}
 
 /-- **Whatever anybody sends, the vault is the model's.** At each moment of its life the account is a port that some instructions of the model led to, one after another in the slots that the runtime
 told, the last of them no later than this. -/
-theorem whatever_anybody_sends {asks : Asks} (all : ∀ op i s, (op, i) ∈ onVault → (op, s) ∈ handlers → Refines H Q N vault S asks i s) {out : Assembled} (b : build = .ok out) {h : SyscallHandler}
+theorem whatever_anybody_sends {asks : Asks} (all : ∀ op i s, (op, i) ∈ onVault → (op, s) ∈ handlers → Refines H Q N vault S asks op i s) {out : Assembled} (b : build = .ok out) {h : SyscallHandler}
     (hS : Answers h S) {clock : Nat} {g : GuestMem} {a : Nat} (life : Lives S asks out h clock g a) :
     ∃ P rent slot, slot ≤ clock ∧ Since H Q N vault slot P ∧ Held P rent g a := by
   induction life with
   | opened root now lease wind window gap is => exact ⟨_, _, now, Nat.le_refl _, .opened root now lease wind window gap, is⟩
   | @ran clock now k g vm v a a' _ on clk V F run accounts_ ih =>
     obtain ⟨P, rent, slot, le, since, held⟩ := ih
-    have k' := reached_kept (port_reached since)
     obtain ⟨m, c, A, L, D, l, B, op, -, tag, r⟩ := any_run_is_the_models all b hS V F run
     obtain ⟨i, is, rfl, laid⟩ := accounts_ B tag
     obtain ⟨held, met⟩ := laid held
-    obtain ⟨P', ps, step, held'⟩ := r i is clk held k' (met k')
+    obtain ⟨P', ps, step, held'⟩ := r i is (Nat.le_trans le on) clk since held met
     rcases step with rfl | act
     · exact ⟨P', _, slot, Nat.le_trans le on, since, held'⟩
     · exact ⟨P', _, now, Nat.le_refl _, .then_ now (Nat.le_trans le on) since act, held'⟩
@@ -169,13 +248,13 @@ theorem whatever_anybody_sends {asks : Asks} (all : ∀ op i s, (op, i) ∈ onVa
     exact ⟨P, rent + more, slot, Nat.le_trans le on, since, held.elsewhere data lam⟩
 
 /-- So it can pay whom it owes, pays nobody twice, and an entry is taken or returned by a slot that its sender can compute (`taken_or_returned`). -/
-theorem and_so_it_is_solvent {asks : Asks} (all : ∀ op i s, (op, i) ∈ onVault → (op, s) ∈ handlers → Refines H Q N vault S asks i s) {out : Assembled} (b : build = .ok out) {h : SyscallHandler}
+theorem and_so_it_is_solvent {asks : Asks} (all : ∀ op i s, (op, i) ∈ onVault → (op, s) ∈ handlers → Refines H Q N vault S asks op i s) {out : Assembled} (b : build = .ok out) {h : SyscallHandler}
     (hS : Answers h S) {clock : Nat} {g : GuestMem} {a : Nat} (life : Lives S asks out h clock g a) : ∃ P rent, Held P rent g a ∧
       P.v.lamports = still P.v.untaken P.v.inbox P.v.reclaimed + still P.v.exits 0 P.v.claimed + (P.v.taken - amt P.v.exits - P.v.left) ∧ P.v.claimed.Nodup ∧ P.v.reclaimed.Nodup := by
   obtain ⟨P, rent, _, _, since, held⟩ := whatever_anybody_sends all b hS life
   exact ⟨P, rent, held, (port_solvent since).1, (port_once since).1, (port_once since).2.1⟩
 
-#assert_std_axioms freeze_refines the_table_is_whole any_run_is_the_models whatever_anybody_sends and_so_it_is_solvent
+#assert_std_axioms freeze_refines deposit_refines fill_refines reclaim_refines claim_refines escape_refines settle_refines the_table_is_whole any_run_is_the_models whatever_anybody_sends and_so_it_is_solvent
 
 end
 end SolanaLift.Vault

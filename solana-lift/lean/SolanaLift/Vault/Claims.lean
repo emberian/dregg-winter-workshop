@@ -1191,10 +1191,11 @@ who is the one that it names, or for an exit to whoever settled (`whoever`) the 
 theorem claim_acts {M : Type} {H : Comp} {Q : Asked} {N : Native M} {vault : Dg} {S : Runtime} {K : List UInt8 → Nat → UInt64} (T : Tidy' S) (hK : Hashes S K)
     {g0 g g' : GuestMem} {c D l n d : Nat} {A L : Nat → Nat} (B : Began g0 g c A L D l) (h : claim.eval S statements (n + 1) d g = .ok g')
     {who : Nat → Nat} (hw : who = id ∨ who = payerToo) (q : Same 4 A who) {P : Port} {rent now : Nat} (hV : Held P rent g (A 0)) (hP : Paid P g (A 0)) (k : Kept' P.v)
+    {first : Nat} {es : List Exit}
     (hrec : (∀ j, j < 4 → ∀ x, wd g (A 1 + (aOwner + 8 * j)) = some x → ∀ y, wd g (D + l + 8 * j) = some y → x = y) →
       Derived S (dgOf g (.ofNat (D + l))) [tagB "SSQBATCH", dgB (dgOf g (.ofNat (A 0 + aKey))), leB 8 (wAt g (.ofNat (D + cSeq)))] (dgOf g (.ofNat (A 1 + aKey))) →
-      ∃ first es, IsBatch K P g (A 1) (dgOf g (.ofNat (A 0 + aKey))) (wAt g (.ofNat (D + cSeq))) first es) :
-    c = 4 ∧ ∃ i first es to, IsBatch K P g (A 1) (dgOf g (.ofNat (A 0 + aKey))) (wAt g (.ofNat (D + cSeq))) first es ∧
+      IsBatch K P g (A 1) (dgOf g (.ofNat (A 0 + aKey))) (wAt g (.ofNat (D + cSeq))) first es) :
+    c = 4 ∧ ∃ i to, IsBatch K P g (A 1) (dgOf g (.ofNat (A 0 + aKey))) (wAt g (.ofNat (D + cSeq))) first es ∧
       (to = dgOf g (.ofNat (A 2 + aKey)) ∨ to = whoever ∧ dgOf g (.ofNat (A 1 + sf claim.bSettler)) = dgOf g (.ofNat (A 2 + aKey))) ∧
       (Collides K (dgOf g (.ofNat (A 0 + aKey))) (wAt g (.ofNat (D + cSeq))) es (sibsOf g D) i (claimExit g D to) ∨
         ∃ m, P.v.exits[first + i]? = some (to, m) ∧ first + i ∉ P.v.claimed ∧ Acts H Q N vault now P [(to, m)] (claimedPort P (first + i) m) ∧
@@ -1214,8 +1215,8 @@ theorem claim_acts {M : Type} {H : Comp} {Q : Asked} {N : Native M} {vault : Dg}
     have := W.walk.low i hi; have t := W.walk.top i hi; simp only [span, aData, growth] at t; omega
   have a0 := ai 0 (by decide); have a1 := ai 1 (by decide); have a2 := ai 2 (by decide)
   obtain ⟨m, ix, to, Z, r⟩ := claim_looks T hK B hw q (Runs.list (Runs.one h))
-  obtain ⟨first, es, E⟩ := hrec Z.ours Z.place
-  refine ⟨ix.toNat, first, es, to, E, Z.whom, ?_⟩
+  have E := hrec Z.ours Z.place
+  refine ⟨ix.toNat, to, E, Z.whom, ?_⟩
   have shown := exit_shown (K := K) (vault := dgOf g (.ofNat (A 0 + aKey))) (seq := wAt g (.ofNat (D + cSeq))) (es := es) (sibs := sibsOf g D) (i := ix.toNat) (e := claimExit g D to) (by simp [sibsOf]) Z.small
     (Z.root.trans E.root)
   refine shown.imp id fun is => ?_
@@ -1453,11 +1454,11 @@ theorem claim_acts {M : Type} {H : Comp} {Q : Asked} {N : Native M} {vault : Dg}
 theorem vault_claims {M : Type} {H : Comp} {Q : Asked} {N : Native M} {vault : Dg} {S : Runtime} {K : List UInt8 → Nat → UInt64} (T : Tidy' S) (hK : Hashes S K) {out : Assembled} (b : build = .ok out)
     {h : SyscallHandler} (hS : Answers h S) {vm v : VmState} (E : Entry vm) (F : Flat vm.mem) {k : Nat} (e : runFuel out.prog h k vm = .halt .ok v) :
     ∃ g c A L D l, Began vm.mem g c A L D l ∧ ((at_ tagAt).val g = some (.ofNat opClaim) → ∀ {who : Nat → Nat}, who = id ∨ who = payerToo → Same 4 A who →
-      ∀ {P : Port} {rent now : Nat}, Held P rent g (A 0) → Paid P g (A 0) → Kept' P.v →
+      ∀ {P : Port} {rent now : Nat}, Held P rent g (A 0) → Paid P g (A 0) → Kept' P.v → ∀ {first : Nat} {es : List Exit},
       ((∀ j, j < 4 → ∀ x, wd g (A 1 + (aOwner + 8 * j)) = some x → ∀ y, wd g (D + l + 8 * j) = some y → x = y) →
         Derived S (dgOf g (.ofNat (D + l))) [tagB "SSQBATCH", dgB (dgOf g (.ofNat (A 0 + aKey))), leB 8 (wAt g (.ofNat (D + cSeq)))] (dgOf g (.ofNat (A 1 + aKey))) →
-        ∃ first es, IsBatch K P g (A 1) (dgOf g (.ofNat (A 0 + aKey))) (wAt g (.ofNat (D + cSeq))) first es) →
-      c = 4 ∧ ∃ i first es to, IsBatch K P g (A 1) (dgOf g (.ofNat (A 0 + aKey))) (wAt g (.ofNat (D + cSeq))) first es ∧
+        IsBatch K P g (A 1) (dgOf g (.ofNat (A 0 + aKey))) (wAt g (.ofNat (D + cSeq))) first es) →
+      c = 4 ∧ ∃ i to, IsBatch K P g (A 1) (dgOf g (.ofNat (A 0 + aKey))) (wAt g (.ofNat (D + cSeq))) first es ∧
         (to = dgOf g (.ofNat (A 2 + aKey)) ∨ to = whoever ∧ dgOf g (.ofNat (A 1 + sf claim.bSettler)) = dgOf g (.ofNat (A 2 + aKey))) ∧
         (Collides K (dgOf g (.ofNat (A 0 + aKey))) (wAt g (.ofNat (D + cSeq))) es (sibsOf g D) i (claimExit g D to) ∨
           ∃ m, P.v.exits[first + i]? = some (to, m) ∧ first + i ∉ P.v.claimed ∧ Acts H Q N vault now P [(to, m)] (claimedPort P (first + i) m) ∧
@@ -1466,10 +1467,10 @@ theorem vault_claims {M : Type} {H : Comp} {Q : Asked} {N : Native M} {vault : D
               Closed v.mem (A 1) ∧ still (flows es) first (claimedPort P (first + i) m).v.claimed = 0) ∧
             ∃ y y', wd g (A 2 + aLamports) = some y ∧ wd v.mem (A 2 + aLamports) = some y' ∧ y.toNat + m ≤ y'.toNat)) := by
   obtain ⟨g, c, A, L, D, l, B, r⟩ := vault_ran b hS E F e
-  refine ⟨g, c, A, L, D, l, B, fun t who hw q P rent now hV hP kp hrec => ?_⟩
+  refine ⟨g, c, A, L, D, l, B, fun t who hw q P rent now hV hP kp first es hrec => ?_⟩
   obtain ⟨n, g', r, fin⟩ := r _ claim (by simp only [handlers, List.mem_cons, true_or, or_true]) t
-  obtain ⟨c4, i, first, es, to, E, whom, z⟩ := claim_acts (H := H) (Q := Q) (N := N) (vault := vault) (now := now) T hK B r hw q hV hP kp hrec
-  refine ⟨c4, i, first, es, to, E, whom, z.imp id fun ⟨m, is, fresh, acts, held, paid, rec, tag, y, y', h1, h2, h3⟩ => ?_⟩
+  obtain ⟨c4, i, to, E, whom, z⟩ := claim_acts (H := H) (Q := Q) (N := N) (vault := vault) (now := now) T hK B r hw q hV hP kp hrec
+  refine ⟨c4, i, to, E, whom, z.imp id fun ⟨m, is, fresh, acts, held, paid, rec, tag, y, y', h1, h2, h3⟩ => ?_⟩
   rw [at_val] at t
   rw [fin (by rw [at_val]; exact tag _ t)]
   exact ⟨m, is, fresh, acts, held, paid, rec, y, y', h1, h2, h3⟩
