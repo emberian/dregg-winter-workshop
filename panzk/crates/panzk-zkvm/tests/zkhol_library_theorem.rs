@@ -32,10 +32,11 @@ use std::time::Instant;
 
 use dsig_binfield::{BinDigest, BinTarget, BinZkProfile};
 use panzk_zkvm::zkhol::article::{Article, slice};
-use panzk_zkvm::zkhol::{Builder, Dag, Tables, check_dag};
+use panzk_zkvm::zkhol::{Builder, Dag, Tables, Witness, check_dag};
+use panzk_zkvm::zolean::hol_to_lean::{LeanNames, Translated, admit_hol_theorem, base_axioms_of, base_env, base_theory, translate};
 use panzk_zkvm::zolean::{
-    HolTheory, ZoleanCert, ZoleanError, ZoleanProof, execute_hol_semvm, hol_sequent_hash48,
-    zkhol_semvm_program,
+    EMPTY_CTX_SENTINEL, HolTheory, HolographicEnv, ZoleanCert, ZoleanEnvEntry, ZoleanError, ZoleanExprKind, ZoleanFactRule,
+    ZoleanFactStep, ZoleanProof, ZoleanWitness, execute_hol_semvm, hol_sequent_hash48, zkhol_semvm_program,
 };
 
 /// HOL4's core theories in dependency order. Each article's imports that an earlier article
@@ -213,8 +214,9 @@ fn derivation(upto: &str, statement: fn(&mut Builder) -> u32) -> Dag {
     slice(&all, export)
 }
 
-/// The goal hash of `⊢ statement` from the theory's tables and nothing else of the prover's.
-fn receiver_goal(tables: &Tables, statement: fn(&mut Builder) -> u32) -> BinDigest {
+/// `⊢ statement` written down from the theory's tables and nothing else of the prover's: its arena, the empty list of
+/// hypotheses and the conclusion.
+fn receiver_statement(tables: &Tables, statement: fn(&mut Builder) -> u32) -> (Witness, u32, u32) {
     let mut b = Builder::new();
     for name in &tables.names {
         b.name(&name.iter().map(String::as_str).collect::<Vec<_>>());
@@ -226,7 +228,63 @@ fn receiver_goal(tables: &Tables, statement: fn(&mut Builder) -> u32) -> BinDige
     let hyps = b.hlist(&[]);
     let w = b.peek();
     assert_eq!(&w.tb, tables, "the statement uses only names and type variables of the theory");
+    (w, hyps, concl)
+}
+
+/// Its goal hash.
+fn receiver_goal(tables: &Tables, statement: fn(&mut Builder) -> u32) -> BinDigest {
+    let (w, hyps, concl) = receiver_statement(tables, statement);
     hol_sequent_hash48(&w.ar, hyps, concl)
+}
+
+/// A certificate of the CIC book that the constant `thm`, the last entry of `env`, proves its declared type `stmt`.
+fn cite(env: &HolographicEnv, thm: u64, stmt: &Translated) -> (ZoleanCert, BinDigest) {
+    let mut exprs = stmt.exprs.clone();
+    let a_expr = exprs.len() as u32;
+    exprs.push(ZoleanExprKind::Const { const_id: thm, ulst: 0, is_ctor_nf: false, ctor_env_idx: None });
+    let env_idx = env.entries.len() - 1;
+    let ZoleanEnvEntry::DeclTyping { decl_kind, raw_hash, .. } = env.entries[env_idx] else { panic!("a typing") };
+    let fact = |rank, cls, rule| ZoleanFactStep {
+        rank, cls, n3_or_cut: 0, op_tag: 0, g_ctx: EMPTY_CTX_SENTINEL, c_field: 0, a_expr, b_expr: stmt.root, f3_lo: 0,
+        f3_hi: 0, force_cut: false, rule,
+    };
+    let wit = ZoleanWitness {
+        levels: stmt.levels.clone(),
+        exprs,
+        facts: vec![
+            fact(1, 8, ZoleanFactRule::CiteEnv { sub: 0, decl_kind, env_idx, raw_hash, poly_prem: None }),
+            fact(2, 1, ZoleanFactRule::EqStruct { sub: 6, p1: Some(0), p2: None }),
+        ],
+        goal_fact_idx: 1,
+        goal_expr_idx: stmt.root,
+        bus_ports: Vec::new(),
+        nat_env_idx: None,
+        reflect: None,
+    };
+    let goal = wit.compute_goal_hash().expect("a closed statement");
+    (ZoleanCert::prove_zklean_zk(env, &wit, PROFILE, [0x32; 32]).expect("proves"), goal)
+}
+
+/// The HOL4 theorem of `cert` as a declaration of the CIC book's environment over HOL4's base, and a closed certificate of that
+/// book that cites it.
+fn cross_to_lean(cert: &ZoleanCert, upto: &str, statement: fn(&mut Builder) -> u32) {
+    const THM: u64 = 1_000;
+    let theory = HolTheory::from_dag(&derivation(upto, statement));
+    let (stmt, hyps, concl) = receiver_statement(&theory.tables, statement);
+    let axioms = base_axioms_of(&theory, &stmt).expect("every axiom is one of HOL4's base");
+    println!("  axioms of HOL4's base, by slot: {axioms:?}");
+    let names = LeanNames::default();
+    let entry = admit_hol_theorem(cert, &stmt, hyps, concl, &axioms, &names, THM, PROFILE, TARGET).expect("admits");
+    let env = HolographicEnv::build(base_env().unwrap().into_iter().chain([entry]).collect());
+    let (lean, goal) = cite(&env, THM, &translate(&stmt, hyps, concl, &names).unwrap());
+    lean.verify_closed(&env.env_root, &goal, PROFILE, TARGET).expect("verifies");
+
+    // The theory counts: without its axioms, or with one replaced, the certificate is of another root.
+    let mut others = vec![Vec::new(), axioms.clone()];
+    others[1][0] = (0..).find(|i| *i != axioms[0] && base_theory(&stmt, &[*i]).is_ok()).unwrap();
+    for other in others {
+        assert!(admit_hol_theorem(cert, &stmt, hyps, concl, &other, &names, THM, PROFILE, TARGET).is_err());
+    }
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -332,6 +390,7 @@ fn imp_antisym_ax_from_the_base_articles() {
         imp_antisym_ax,
         "17681f59571b68b0ef71b1ff1d0915f07edd6170e4626e6b787e4ed0f676ae4d6e378e2afcb1ad5e04c156286375634c",
     );
+    cross_to_lean(&cert, "prove_base_assums", imp_antisym_ax);
     // The converse-free statement `∀t1 t2. (t1 ⇒ t2) ⇒ (t1 ⇔ t2)` is a different goal.
     let theory = HolTheory::from_dag(&derivation("prove_base_assums", imp_antisym_ax));
     let weaker = receiver_goal(&theory.tables, |b| {
@@ -379,7 +438,7 @@ fn transitive_lex_from_the_core_theories() {
     );
 }
 
-/// The widest theorem here, with more memo rows than a 16-bit count holds, run by the book without a proof.
+/// The book takes the whole derivation of `WF_LEX`, every row checked, without a proof.
 #[test]
 fn wf_lex_runs_in_the_book() {
     let dag = derivation("pair", wf_lex);
