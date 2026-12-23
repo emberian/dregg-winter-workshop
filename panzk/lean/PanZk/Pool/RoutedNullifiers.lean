@@ -20,17 +20,15 @@ older block is a root (`View`).
 * `cover_length_le`: a note of age `h - born < 2^m` (`m ≤ L`) needs at most `2 m` openings.
 * `cover_level_le`, `cover_stop_le`: every block of the cover is on the ladder and closed by `h`.
 * `meeting_block_unique`: an epoch of `[born, h)` lies in exactly one block of the cover.
-* `routed_unique_spend`: a spend of a note already spent at `e₁ ≤ c` is accepted against the
-  honest view only with a Merkle collision. Either `e₁` is in the active window `[h, c]`, where the
-  level-0 tree of `e₁` holds the earlier value, or the cover has the block `(ℓ*, e₁ / 2^ℓ*)`, whose
-  closed tree holds `nf k ℓ* (e₁ / 2^ℓ*)`, contradicting the opening `lo < nf < hi`.
-* `history_unique_spends`: along a run of accepted spends, each naming the birth epoch its note
-  commitment fixes, no note key is spent twice without a Merkle collision.
+* That a note is spent once is stated where the trees are held as data, so that the collision is
+  computed and not merely said to exist: `Step.routed_unique_spend`, `Step.history_unique_spends`
+  (`PanZk.Pool.RoutedNullifiersStep`).
 * `honestView_spend`, `honestView_rollover`: the honest view is maintained. A spend appends its
   level-0 value to the current set and leaves every closed root alone; at the end of an epoch the
   current set becomes the previous one and the blocks that end there get the roots of their trees.
 * `late_born_double_spend`: a spend allowed to name a later birth epoch than its note's is a
-  double spend the honest view accepts, which is why `Run` binds `born` to the note.
+  double spend the honest view accepts, which is why the validator binds `born` to the note
+  (`Step.bornOk`).
 * `routed_complete`: an unspent note of any age below `2^L` has an accepted spend with at most
   `2 m` openings for age `< 2^m`, unless a spend of the history has a nullifier equal to one of
   the note's; `genesis_spend_accepted` instantiates every hypothesis.
@@ -395,29 +393,6 @@ theorem mtree_get_mem_active {d : Nat} (t : MTree d) {n i : Nat} (hi : i < n) :
   simp only [MTree.activeLeaves, List.mem_map, List.mem_range]
   exact ⟨i, hi, rfl⟩
 
-/-- **Opening soundness.** An accepted opening of `x` against an honest tree of `S` shows
-`x ∉ S`, or yields a Merkle collision. -/
-theorem Opening.sound {Digest : Type} [DecidableEq Digest]
-    {HLeaf : GapLeaf → Digest} {HNode : Digest → Digest → Digest} {MAX d : Nat}
-    {t : MTree d} {S : List Nat} {x : Nat} {o : Opening Digest}
-    (ht : HonestTree MAX t S) (hc : o.check HLeaf HNode d (t.root HLeaf HNode) x = true) :
-    x ∉ S ∨ Nonempty (MerkleCollision HLeaf HNode) := by
-  simp only [Opening.check, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hc
-  obtain ⟨⟨⟨⟨hidx, hlen⟩, hlo⟩, hhi⟩, hroot⟩ := hc
-  match merkle_path_update_sound_or_collision HLeaf HNode t o.idx o.leaf o.sibs hlen hroot with
-  | Sum.inr col => exact Or.inr ⟨col⟩
-  | Sum.inl ok =>
-    left
-    obtain ⟨next, _, hpart, htail⟩ := ht
-    by_cases hn : o.idx < next
-    · have hmem : o.leaf ∈ t.activeLeaves next := ok.leafEq ▸ mtree_get_mem_active t hn
-      exact spent_not_in_any_gap hpart hmem hlo hhi
-    · have he := htail o.idx (by omega) hidx
-      rw [ok.leafEq] at he
-      rw [he] at hlo hhi
-      simp only [GapLeaf.empty] at hlo hhi
-      omega
-
 /-! ### Routing and the honest view of a history -/
 
 /-- A history: the accepted spends in order, each as (nullifier key, epoch mined). -/
@@ -567,115 +542,7 @@ theorem honestView_rollover {Digest : Type} {HLeaf : GapLeaf → Digest}
       · next h => omega
       · exact hroot
 
-/-! ## 5. Uniqueness -/
-
-/-- **Routed uniqueness.** A note of key `k` spent at `e₁` (`born ≤ e₁ ≤ cur`) cannot be spent
-again at `cur` against the honest view without a Merkle collision. The two spends meet either in
-the active window or in the unique block of the cover that holds `e₁`. -/
-theorem routed_unique_spend {Digest : Type} [DecidableEq Digest]
-    {HLeaf : GapLeaf → Digest} {HNode : Digest → Digest → Digest}
-    {nf : Nat → Nat → Nat → Nat} {L MAX d : Nat} {hist : History} {V : View Digest}
-    (hv : HonestView HLeaf HNode nf L MAX d hist V) {s : Spend Digest} {e₁ : Nat}
-    (hprev : (s.key, e₁) ∈ hist) (hborn : s.born ≤ e₁) (hle : e₁ ≤ V.cur)
-    (hacc : accepts HLeaf HNode nf L d V s) :
-    Nonempty (MerkleCollision HLeaf HNode) := by
-  obtain ⟨hbh, hhc, hch, hact, hlen, hopen⟩ := hacc
-  obtain ⟨hcur, hprevSet, hroots⟩ := hv
-  by_cases hwin : s.horizon ≤ e₁
-  · -- the active window
-    exfalso
-    apply hact e₁ hwin hle
-    have hin : nf s.key 0 e₁ ∈ treeSet nf L hist 0 e₁ :=
-      mem_treeSet.mpr ⟨(s.key, e₁), hprev, Nat.zero_le _, by simp, rfl⟩
-    unfold View.active
-    split
-    · next he => rw [hcur, ← he]; exact hin
-    · next he =>
-      rw [hprevSet (by omega)]
-      have : e₁ = V.cur - 1 := by omega
-      rw [← this]; exact hin
-  · -- the closed past: the block of the cover that holds `e₁`
-    obtain ⟨b, hb, hce, -⟩ :=
-      meeting_block_unique L s.born s.horizon e₁ hbh hborn (by omega)
-    obtain ⟨i, hi, rfl⟩ := List.getElem_of_mem hb
-    have hcheck := hopen i hi (hlen ▸ hi)
-    have hstop := (cover_stop_le L s.born s.horizon hbh _ hb).2
-    have hlev := cover_level_le L s.born s.horizon _ hb
-    obtain ⟨t, hroot, ht⟩ := hroots _ hlev (by omega)
-    rw [← hroot] at hcheck
-    rcases Opening.sound ht hcheck with hnot | hcol
-    · exfalso
-      apply hnot
-      exact mem_treeSet.mpr ⟨(s.key, e₁), hprev, hlev, (Block.contains_iff _ _).mp hce, rfl⟩
-    · exact hcol
-
-/-! ### Runs of accepted spends -/
-
-/-- A run of accepted spends: each is accepted against the honest view of the history before it,
-at its own epoch, epochs do not decrease, and a spend names its note's birth epoch, which the note
-commitment fixes (`bornOf`). -/
-inductive Run {Digest : Type} [DecidableEq Digest]
-    (HLeaf : GapLeaf → Digest) (HNode : Digest → Digest → Digest)
-    (nf : Nat → Nat → Nat → Nat) (bornOf : Nat → Nat) (L MAX d : Nat) : History → Prop
-  | nil : Run HLeaf HNode nf bornOf L MAX d []
-  | snoc {hist : History} (V : View Digest) (s : Spend Digest) :
-      Run HLeaf HNode nf bornOf L MAX d hist →
-      (∀ p ∈ hist, p.2 ≤ V.cur) →
-      HonestView HLeaf HNode nf L MAX d hist V →
-      s.born = bornOf s.key →
-      accepts HLeaf HNode nf L d V s →
-      Run HLeaf HNode nf bornOf L MAX d (hist ++ [(s.key, V.cur)])
-
-/-- Every spend of a run is at or after its note's birth. -/
-theorem Run.born_le {Digest : Type} [DecidableEq Digest]
-    {HLeaf : GapLeaf → Digest} {HNode : Digest → Digest → Digest}
-    {nf : Nat → Nat → Nat → Nat} {bornOf : Nat → Nat} {L MAX d : Nat} {hist : History}
-    (hr : Run HLeaf HNode nf bornOf L MAX d hist) : ∀ p ∈ hist, bornOf p.1 ≤ p.2 := by
-  induction hr with
-  | nil => intro p hp; cases hp
-  | snoc V s _ _ _ hb hacc ih =>
-    intro p hp
-    rcases List.mem_append.mp hp with hp | hp
-    · exact ih p hp
-    · simp only [List.mem_singleton] at hp
-      subst hp
-      obtain ⟨h1, h2, -⟩ := hacc
-      show bornOf s.key ≤ V.cur
-      omega
-
-/-- **No double spend along a run.** Two entries of an accepted run with one note key exist only
-with a Merkle collision. -/
-theorem history_unique_spends {Digest : Type} [DecidableEq Digest]
-    {HLeaf : GapLeaf → Digest} {HNode : Digest → Digest → Digest}
-    {nf : Nat → Nat → Nat → Nat} {bornOf : Nat → Nat} {L MAX d : Nat} {hist : History}
-    (hr : Run HLeaf HNode nf bornOf L MAX d hist) :
-    (∀ (i j : Nat) (hi : i < hist.length) (hj : j < hist.length),
-      i < j → hist[i].1 ≠ hist[j].1) ∨ Nonempty (MerkleCollision HLeaf HNode) := by
-  induction hr with
-  | nil => left; intro i j hi; simp at hi
-  | snoc V s hrun hmono hv hb hacc ih =>
-    rename_i hist0
-    rcases ih with ih | col
-    · by_cases hdup : ∃ p ∈ hist0, p.1 = s.key
-      · obtain ⟨p, hp, hk⟩ := hdup
-        right
-        have hpm : (s.key, p.2) ∈ hist0 := by rw [← hk]; exact hp
-        have hbp : s.born ≤ p.2 := by rw [hb, ← hk]; exact hrun.born_le p hp
-        exact routed_unique_spend hv hpm hbp (hmono p hp) hacc
-      · left
-        intro i j hi hj hij
-        simp only [List.length_append, List.length_singleton] at hi hj
-        rw [List.getElem_append_left (by omega)]
-        by_cases hjl : j < hist0.length
-        · rw [List.getElem_append_left hjl]; exact ih i j (by omega) hjl hij
-        · rw [List.getElem_append_right (by omega)]
-          have hj' : j - hist0.length = 0 := by omega
-          simp only [hj', List.getElem_singleton]
-          intro heq
-          exact hdup ⟨hist0[i], List.getElem_mem _, heq⟩
-    · right; exact col
-
-/-! ## 6. Completeness -/
+/-! ## 5. Completeness -/
 
 /-- The sibling path of slot `idx`, top to bottom, as `merkleEvalPath` reads it. -/
 def treeSiblings {Digest : Type} (HLeaf : GapLeaf → Digest) (HNode : Digest → Digest → Digest) :
@@ -879,9 +746,9 @@ theorem honest_oneTree : HonestTree 2 oneTree [1] := by
 /-- **A spend that may name a later birth epoch double-spends.** Key `7` was spent at epoch 0
 (nullifiers all `1`). At epoch 1 a spend of key 7 that names birth epoch 1 has an empty cover, and
 the active window `[1, 1]` does not hold the epoch-0 spend, so the honest view accepts it, with no
-collision. `Run.snoc` refuses it: it requires `s.born = bornOf s.key`, the epoch the note
+collision. The validator refuses it (`Step.bornOk`): a spend names at most the epoch its note
 commitment fixes, here `0`, and for `born = 0` the cover is the block of epoch 0, whose tree holds
-the value (`routed_unique_spend`). -/
+the value (`Step.routed_unique_spend`). -/
 theorem late_born_double_spend {Digest : Type} [DecidableEq Digest]
     (HLeaf : GapLeaf → Digest) (HNode : Digest → Digest → Digest) :
     ∃ V : View Digest, HonestView HLeaf HNode (fun _ _ _ => 1) 3 2 1 [(7, 0)] V ∧
@@ -914,7 +781,7 @@ theorem late_born_double_spend {Digest : Type} [DecidableEq Digest]
       subst this; simp [View.active]
     · intro i hi; simp [hc] at hi
 
-#assert_std_axioms cover_chain cover_length_le meeting_block_unique routed_unique_spend
-  history_unique_spends routed_complete genesis_spend_accepted late_born_double_spend
+#assert_std_axioms cover_chain cover_length_le meeting_block_unique routed_complete
+  genesis_spend_accepted late_born_double_spend
 
 end PanZk.Pool.RoutedNullifiers

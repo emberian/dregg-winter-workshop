@@ -43,9 +43,12 @@ block, every spend is at or after its note's birth, and no note key repeats.
   `stepAdvance`'s.
 * `honestView_trace_sound`: from genesis, along any sequence of spends (accepted or refused) and
   rollovers, an honest ghost of the state reached, or a computed collision. `inv_consequences`: the
-  view is `HonestView` (so `routed_unique_spend` and `routed_complete` apply), no note key is spent
+  view is `HonestView` (so `routed_complete` applies), no note key is spent
   twice, and the state holds `L + 1` open runs, two active sets and exactly
   `closedCount L cur = Σ_{ℓ ≤ L} ⌊cur / 2^ℓ⌋ ≤ 2 cur` closed roots (`closedCount_le`).
+* `routed_unique_spend`: a spend that `stepInsert` takes although the history has its key is a
+  collision, the value this definition computes. `history_unique_spends`: along any events from
+  genesis, the accepted spends have no key twice, or the computed collision.
 * Teeth: dropping the outgoing epoch's set at rollover (`tooth_premature_drop`) or taking the
   ladder's insertion roots unverified (`tooth_unverified_merge`) accepts a second spend of a note
   that names its true birth epoch. Naming a later one is `late_born_double_spend`.
@@ -358,8 +361,8 @@ theorem inv_genesis (bornOf : Nat → Nat) (hM : 0 < MAX) : Inv nf L MAX d bornO
   · simp only [genesisG, List.length_nil, closedCount, Nat.zero_div]
     exact (sum_map_zero _).symm
 
-/-- **An invariant state's view is the honest view**, so `routed_unique_spend` and `routed_complete`
-apply to what a validator holds. -/
+/-- **An invariant state's view is the honest view**, so `routed_complete` applies to what a
+validator holds. -/
 theorem inv_honestView {bornOf : Nat → Nat} {hist : History} {G : GState d}
     (hinv : Inv nf L MAX d bornOf hist G) :
     HonestView HLeaf HNode nf L MAX d hist ((G.toV HLeaf HNode).view HLeaf HNode MAX d) := by
@@ -727,6 +730,31 @@ def honestView_trace_sound (bornOf : Nat → Nat) (hM : 0 < MAX) (es : List (Eve
   traceG HLeaf HNode nf L MAX d bornOf hM es (genesisState HLeaf HNode MAX d, []) (genesisG MAX d)
     (inv_genesis nf L MAX d bornOf hM) (genesisG_toV HLeaf HNode MAX d)
 
+/-- **A note is spent once.** If `stepInsert` takes a spend whose key the history already has, this
+is a Merkle collision, computed from the ghost's trees, the witnesses and the spend's openings: the
+earlier spend is in the active window, which refuses the second, or in the closed block of the
+cover that holds its epoch, whose tree the opening contradicts. -/
+def routed_unique_spend {bornOf : Nat → Nat} {hist : History} {G : GState d}
+    (hinv : Inv nf L MAX d bornOf hist G) (s : Spend Digest) (w : Nat → LevelInsert Digest)
+    {S' : VState Digest} (hstep : stepInsert HLeaf HNode nf L MAX d bornOf (G.toV HLeaf HNode) s w = some S')
+    (hprev : s.key ∈ hist.map Prod.fst) : MerkleCollision HLeaf HNode :=
+  match honestView_insert_preserved HLeaf HNode nf L MAX d hinv s w hstep with
+  | .inr col => col
+  | .inl ⟨_, hinv', _⟩ => False.elim (by
+      have h := hinv'.fresh
+      rw [List.map_append, List.nodup_append] at h
+      exact h.2.2 s.key hprev s.key (by simp) rfl)
+
+/-- **No note key twice along a trace.** From genesis, after any sequence of spends (each accepted
+or refused) and rollovers: the history of accepted spends has no note key twice, or a Merkle
+collision computed from the ghosts' trees and the events' witnesses. -/
+def history_unique_spends (bornOf : Nat → Nat) (hM : 0 < MAX) (es : List (Event Digest)) :
+    PSum ((runEvents HLeaf HNode nf L MAX d bornOf es).2.map Prod.fst).Nodup
+      (MerkleCollision HLeaf HNode) :=
+  match honestView_trace_sound HLeaf HNode nf L MAX d bornOf hM es with
+  | .inl ⟨_, hinv, _⟩ => .inl hinv.fresh
+  | .inr col => .inr col
+
 /-- An accepted spend with a lower bound of its note's birth epoch, whose witnesses verify is taken. With `inv_honestView` and
 `routed_complete`, every unspent note of age below `2^L` has an accepted spend. -/
 theorem stepInsert_of {bornOf : Nat → Nat} {S : VState Digest} {s : Spend Digest}
@@ -875,7 +903,8 @@ birth epoch 0 is accepted against that view. `stepInsert` refuses the same witne
 #assert_std_axioms stop_le_iff succ_div_pow stop_le_succ_iff treeSet_future treeSet_snoc
   sum_succ_div findRoot_mem findRoot_of_mem findRoot_rootsOf acceptsB_iff genesis_open inv_genesis
   inv_honestView inv_consequences openingCollision levelTrees honestView_insert_preserved advanceG_toV
-  honestView_rollover_preserved closedCount_le traceG honestView_trace_sound stepInsert_of
+  honestView_rollover_preserved closedCount_le traceG honestView_trace_sound routed_unique_spend
+  history_unique_spends stepInsert_of
   oneTree_open tooth_premature_drop tooth_unverified_merge
 
 end PanZk.Pool.RoutedNullifiers.Step
