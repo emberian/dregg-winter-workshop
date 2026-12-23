@@ -277,9 +277,11 @@ the fiber by the round's challenges, plus `β` times the leaf's mask value in th
 first round (`verifier::fold_opened`). -/
 def virt (P : Params F) (x : Stmt F) (i : Nat) (st : VState F) (q : Nat) : F :=
   let v := foldWs (P.rd i).w (P.rd i).d st.rs st.word q
-  match st.beta with
-  | some b => add v (mul b (x.mask q))
-  | none => v
+  if P.zk = true ∧ i = 0 then
+    match st.beta with
+    | some b => add v (mul b (x.mask q))
+    | none => v
+  else v
 
 variable [DecidableEq F]
 
