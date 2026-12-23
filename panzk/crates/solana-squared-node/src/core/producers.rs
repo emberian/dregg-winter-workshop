@@ -648,6 +648,31 @@ impl Chain {
         self.blocks = vec![b];
     }
 
+    fn signed_file(&self) -> PathBuf {
+        self.dir.join("signed")
+    }
+
+    /// This producer is about to sign a block of `slot`. It is on the disk by itself, whatever the log lets go of: also with an L1 that is behind after a
+    /// restart, it draws in no slot up to this one again.
+    pub fn signs(&self, slot: u64) -> Result<(), String> {
+        let (new, to) = (self.dir.join("new-signed"), self.signed_file());
+        let write = || {
+            std::fs::write(&new, slot.to_le_bytes())?;
+            std::fs::File::open(&new)?.sync_all()?;
+            std::fs::rename(&new, &to)
+        };
+        write().map_err(|e| format!("{}: {e}", to.display()))
+    }
+
+    /// The last slot this producer signed a block of.
+    pub fn signed(&self) -> Result<Option<u64>, String> {
+        match std::fs::read(self.signed_file()) {
+            Ok(b) => Ok(Some(u64::from_le_bytes(b.try_into().map_err(|_| format!("{}: not a slot", self.signed_file().display()))?))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("{}: {e}", self.signed_file().display())),
+        }
+    }
+
     /// Draw in the slots since the last draw, up to the one that L1's clock is in: the first that is won. Each is drawn once.
     pub fn draw(&self, by: &mut Draws, l1_slot: u64) -> Option<Win> {
         /// So far back a node draws that did not look for a while: an older block would come after everybody else's.

@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, VecDeque};
 use dsig_solana_wire::samasika::Preconf;
 use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::solana_squared::batch::Availability;
-use panzk_zkvm::solana_squared::blind_seq::{Ballot, Lane, Phase, Reservation, SealedOrder, Vote};
+use panzk_zkvm::solana_squared::blind_seq::{Ballot, Lane, MOST_SLOT_ORDERS, Phase, Reservation, SealedOrder, Vote};
 use panzk_zkvm::solana_squared::economics::{Answer, Desk, Prices, Risk};
 use panzk_zkvm::solana_squared::operator::Bond;
 use panzk_zkvm::solana_squared::slot_encrypt::Release;
@@ -326,7 +326,9 @@ impl Sequencer {
             (None, _) => {}
             (Some(k), i) => {
                 i.filter(|i| k.producers.keys().is_ok_and(|l| l.get(*i as usize) == Some(&me))).ok_or("the key is not the producer's in the manifest")?;
-                turn = Some(Turn { draws: Draws::new(&key), round: 0, wins: Wins::default(), heard: vec![], making: None, locked: BTreeMap::new(), asked_ms: 0, ahead: None });
+                let mut draws = Draws::new(&key);
+                k.signed()?.into_iter().for_each(|slot| draws.after(slot));
+                turn = Some(Turn { draws, round: 0, wins: Wins::default(), heard: vec![], making: None, locked: BTreeMap::new(), asked_ms: 0, ahead: None });
             }
         }
         // The faucet's key is beside the operator's.
@@ -553,6 +555,9 @@ impl Sequencer {
         let o = wire::read_sealed_order(&mut r).filter(|_| r.is_empty()).ok_or("not a sealed order")?;
         if self.blind.contains_key(&o.ticket) {
             return Err("the ticket has its order".into());
+        }
+        if o.slotted() && self.blind.values().filter(|o| o.slotted()).count() >= MOST_SLOT_ORDERS {
+            return Err("the batch has all the orders it can: seal it for the next".into());
         }
         if self.turn.is_some() && o.void.is_none() {
             return Err("tickets are not given here: seal the order to the round".into());
@@ -883,6 +888,7 @@ impl Sequencer {
                 return Err(e);
             }
         };
+        c.chain.as_ref().ok_or("no chain")?.signs(slot)?;
         let block = making.block(&c.env.instance, &self.key, proof);
         let round = self.round();
         self.won(c, &block)?;
@@ -1011,7 +1017,8 @@ impl Sequencer {
         if !block.names(&blind) || block.public != PublicPart::digest(&public) || (blind.prev, blind.pair) != (self.prev(), self.pair()) {
             return Err("a locked batch with another's parts".into());
         }
-        c.chain.as_ref().ok_or("no chain")?.fits(&block)?;
+        // With its proof, or this node could show the block to nobody who comes late.
+        c.chain.as_ref().ok_or("no chain")?.check(&block, c.l1_slot)?;
         // Who waits here for something in this batch is answered by it. The rest goes into the next.
         let items = PublicPart::from_bytes(&public)?.items;
         let of = |a: &MempoolAction| serde_json::to_vec(a).unwrap_or_default();

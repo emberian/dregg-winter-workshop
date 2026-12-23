@@ -279,6 +279,9 @@ impl Seat {
             if !block.names(batch) {
                 return Err("the block of another batch".into());
             }
+            if block.seq == chain.next_seq() {
+                chain.check(&block, c.l1_slot)?;
+            }
             chain.lock(block)?;
         }
         if let Some(was) = self.said.committee_releases.get(&seq) {
