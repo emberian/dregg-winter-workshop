@@ -93,12 +93,12 @@ pub enum Kind {
     Rounds { degree: u32, vars: u32 },
     /// Rounds `(c0, c2)` of degree 2, likewise.
     Quads { vars: u32 },
-    /// The weights of a region's places, from `gamma`, its square and `eq` of each row.
-    Places,
-    /// The constants of a region's rows and the terms of one, which the book has as entry `entry`: `places` weights of places, `words`
-    /// values by word, then those by shift.
-    Constants { entry: u16, places: u32 },
-    Rows { entry: u16, places: u32, words: u32 },
+    /// The constants of a region's rows, which the book has as entry `entry`: `eq` of each of `rows` rows, `eq` of each bit of a word,
+    /// then the weights of the second and third sides.
+    Constants { entry: u16, rows: u32 },
+    /// The terms of a region's rows, likewise: `eq` of each row, `eq` of each of `words` words, the forms of the shifts, then the
+    /// weights of the second and third sides.
+    Rows { entry: u16, rows: u32, words: u32 },
     /// A computation that occurs more than once, by its number: it leaves `outs` values.
     Body { body: u32, outs: u32 },
     /// `eq(x, i)` for the `n` indices `i` that the key's lists have from `list` on, from the tables of the low `low` coordinates and

@@ -55,36 +55,33 @@ def rowsP (n : Nat) : Parse (List Row) :=
 
 /-! ## Public scalars -/
 
-/-- The terms of rows: a term's place is its side's `rows.length` and its row's index. -/
+/-- The terms of rows, each with its side and its row. -/
 def terms (rows : List Row) : List TransparentRows.Term :=
   rows.zipIdx.flatMap fun (row, i) => (List.range 3).flatMap fun side =>
-    (row.sides.getD side []).map fun t => (t.word, t.op, side * rows.length + i)
+    (row.sides.getD side []).map fun t => (t.word, t.op, side, i)
 
-/-- The constants of rows that are not zero, each with its place. -/
-def constsOf (rows : List Row) : List (Nat × Nat) :=
+/-- The constants of rows that are not zero, each with its side and its row. -/
+def constsOf (rows : List Row) : List TransparentRows.Const :=
   rows.zipIdx.flatMap fun (row, i) => (List.range 3).filterMap fun side =>
     let c := row.consts.getD side 0
-    if c == 0 then none else some (c, side * rows.length + i)
+    if c == 0 then none else some (side, c, i)
 
-/-- The weights of the places of flat rows placed at `0`, from the point `r_i` of their row variables: `eq(r_i, i)`, and `γ` and
-`γ²` times it (`flat_scale` is one: the rows fill `r_i`). -/
-def placeWeights (rows : List Row) (rI : List V) (gamma g2 : V) : VM F (List V) := do
-  let eqRI ← marked .table [] rI id (eqTable rI)
-  let eqRI := eqRI.take rows.length
-  marked .places [] (gamma :: g2 :: eqRI) id (TransparentRows.places eqRI gamma g2)
+/-- The weight of a side after the first: `γ` of the second, `γ²` of the third. -/
+def sideWeight (gamma g2 : V) (side : Nat) : V := if side = 1 then gamma else g2
 
 /-- `word_ops::compute_const_sum` on flat rows: the rows' constants at `(r_j, r_i)`,
-`Σ_i eq(r_i, i) (A_i + γ B_i + γ² C_i)(r_j)`, from the `eq` table of `r_j` (`TransparentRows.constants_spec`). -/
-def constSum (rows : List Row) (eqRJ places : List V) : VM F V :=
-  let cs := TransparentRows.group (constsOf rows)
-  marked .constants (places.length :: TransparentRows.flat cs) (places ++ eqRJ) (fun v => [v])
-    (TransparentRows.constants (eqRJ.getD · 0) (places.getD · 0) cs)
+`Σ_i eq(r_i, i) (A_i + γ B_i + γ² C_i)(r_j)`, from the `eq` tables of `r_j` and of `r_i` (`TransparentRows.constants_spec`;
+`flat_scale` is one: the rows fill `r_i`). -/
+def constSum (rows : List Row) (eqRJ eqRI : List V) (gamma g2 : V) : VM F V :=
+  let cs := TransparentRows.bySide (constsOf rows)
+  marked .constants (eqRI.length :: TransparentRows.flatSides cs) (eqRI ++ eqRJ ++ [gamma, g2]) (fun v => [v])
+    (TransparentRows.constants (eqRJ.getD · 0) (eqRI.getD · 0) (sideWeight gamma g2) cs)
 
 /-- `word_ops::eval_step_weight` on flat rows: per row, side and term
 `eq(r_i, i) · γ^side · eq(ρ_w, word) · Σ_dst eq(r_j, dst) eq(ρ_j, src_op(dst))` (`TransparentRows.weight_spec`), from the points
-`r_j` and `ρ_j` and the `eq` table of `ρ_w`; one shift form per distinct shift (`TransparentShift.shift_spec`), over blocks the
-shifts share. -/
-def stepWeight (rows : List Row) (rJ rhoJ eqRhoW places : List V) : VM F V := do
+`r_j` and `ρ_j` and the `eq` tables of `r_i` and `ρ_w`; one shift form per distinct shift (`TransparentShift.shift_spec`), over
+blocks the shifts share. -/
+def stepWeight (rows : List Row) (rJ rhoJ eqRhoW eqRI : List V) (gamma g2 : V) : VM F V := do
   let both ← (rJ.zip rhoJ).mapM fun (x, y) => mul x y
   let ts := terms rows
   let mut known : TransparentShift.Known := []
@@ -93,11 +90,11 @@ def stepWeight (rows : List Row) (rJ rhoJ eqRhoW places : List V) : VM F V := do
     let (v, k) ← TransparentShift.shift (rJ.getD · 0) (rhoJ.getD · 0) (both.getD · 0) op known
     known := k
     shifts := shifts ++ [(op, v)]
-  let gs := TransparentRows.byWord ts
+  let gs := TransparentRows.byShift ts
   let forms := shifts
-  marked .rows (places.length :: eqRhoW.length :: TransparentRows.flat2 (forms.map (·.1)) gs)
-    (places ++ eqRhoW ++ forms.map (·.2)) (fun v => [v])
-    (TransparentRows.weight (eqRhoW.getD · 0) (fun op => (forms.lookup op).getD 0) (places.getD · 0) gs)
+  marked .rows (eqRI.length :: eqRhoW.length :: TransparentRows.flatShifts (forms.map (·.1)) gs)
+    (eqRI ++ eqRhoW ++ forms.map (·.2) ++ [gamma, g2]) (fun v => [v])
+    (TransparentRows.weight (eqRI.getD · 0) (eqRhoW.getD · 0) (fun op => (forms.lookup op).getD 0) (sideWeight gamma g2) gs)
 
 /-- The selector bits `Layout::lift` appends to a point of a segment of
 `segVars` variables at selector `sel`, in a table of `bitVars` variables. -/
@@ -227,13 +224,14 @@ def verifyRagged (G : Ragged) : VM F Unit := do
     let (rv, wv) := (R.rowVars, R.wordVars)
     let rI := (rOuter.drop bitVarsWord).take rv
     let rhoLane := (rOuter.drop (bitVarsWord + rv)).take R.laneVars
-    let places ← placeWeights R.rows rI gamma g2
-    let cSum ← constSum R.rows eqRJ places
+    -- `eq(r_i, i)` for each row: the rows fill `r_i`, so `flat_scale` is one.
+    let eqRI := (← marked .table [] rI id (eqTable rI)).take R.rows.length
+    let cSum ← constSum R.rows eqRJ eqRI gamma g2
     let target ← lin 0 [(fin.getD 0 0, 1), (← mul (fin.getD 1 0) gamma, 1), (← mul (fin.getD 2 0) g2, 1), (cSum, 1)]
     let (rho, fInner) ← verifyQuadRounds target (bitVarsWord + wv)
     let val ← recv1
     let eqRhoW ← marked .table [] (rho.drop bitVarsWord) id (eqTable (rho.drop bitVarsWord))
-    let wRho ← stepWeight R.rows (rOuter.take bitVarsWord) (rho.take bitVarsWord) eqRhoW places
+    let wRho ← stepWeight R.rows (rOuter.take bitVarsWord) (rho.take bitVarsWord) eqRhoW eqRI gamma g2
     assertZero (← add fInner (← mul val wRho))
     «export» (rho ++ rhoLane ++ (← liftBits G.bitVars R.segVars R.sel) ++ [val])
 

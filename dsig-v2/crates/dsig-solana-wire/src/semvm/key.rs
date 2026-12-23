@@ -95,17 +95,16 @@ mod kind {
     pub const TABLE: u8 = 0;
     pub const ROUNDS: u8 = 1;
     pub const QUADS: u8 = 2;
-    pub const PLACES: u8 = 3;
-    pub const CONSTANTS: u8 = 4;
-    pub const ROWS: u8 = 5;
-    pub const INDEX: u8 = 6;
-    pub const BODY: u8 = 7;
-    pub const SELECTORS: u8 = 8;
-    pub const TILING: u8 = 9;
-    pub const HORNER: u8 = 10;
-    pub const DOT: u8 = 11;
-    pub const COLUMNS: u8 = 12;
-    pub const SCALE: u8 = 13;
+    pub const CONSTANTS: u8 = 3;
+    pub const ROWS: u8 = 4;
+    pub const INDEX: u8 = 5;
+    pub const BODY: u8 = 6;
+    pub const SELECTORS: u8 = 7;
+    pub const TILING: u8 = 8;
+    pub const HORNER: u8 = 9;
+    pub const DOT: u8 = 10;
+    pub const COLUMNS: u8 = 11;
+    pub const SCALE: u8 = 12;
 }
 
 /// A run: its first absorbed word, one past its last, its operations, and those that are structured, an outer one before those inside.
@@ -548,41 +547,54 @@ impl Checks {
     }
 }
 
-/// The entries of a region's rows in a book: its constants, each with its places; and its terms, by word and then by shift.
+/// The entries of a region's rows in a book, as the machine's loops read them (`op::CONSTANTS`, `op::ROWS`): its constants by side, and its
+/// terms by shift and side, each a list of records. A record's first unit says where it is: the shift in the low eight bits, the side
+/// in the two above, whether its key is a row, and whether it ends its side and its shift.
 fn entry(span: &Span) -> Made<Option<Vec<u16>>> {
     let unit = |x: u64| u16::try_from(x).map_err(|_| "rows past what a book holds".to_string());
     let mut at = span.params.iter().copied();
     let mut next = || at.next().ok_or("rows that end early".to_string());
     let mut out = Vec::new();
+    let head = |shift: u64, side: u64, by_row: u64, end_side: bool, end_shift: bool| {
+        if shift > 0xff || side > 2 || by_row > 1 {
+            return Err("a shift, a side or an order past what a book numbers".to_string());
+        }
+        Ok(shift as u16 | (side as u16) << 8 | (by_row as u16) << 10 | u16::from(end_side) << 11 | u16::from(end_shift) << 12)
+    };
     match span.kind {
         kind::CONSTANTS => {
             next()?;
             for _ in 0..next()? {
-                let c = next()?;
-                out.extend((0..4).map(|i| (c >> (16 * i)) as u16));
-                let n = next()?;
-                out.push(unit(n)?);
-                for _ in 0..n {
-                    out.push(unit(next()?)?);
+                let (side, groups) = (next()?, next()?);
+                for g in 0..groups {
+                    out.push(head(0, side, 0, g + 1 == groups, false)?);
+                    let c = next()?;
+                    out.extend((0..4).map(|i| (c >> (16 * i)) as u16));
+                    let n = next()?;
+                    out.push(unit(n)?);
+                    for _ in 0..n {
+                        out.push(unit(next()?)?);
+                    }
                 }
             }
         }
         kind::ROWS => {
             (next()?, next()?);
             for _ in 0..next()? {
-                let word = unit(next()?)?;
-                let (mut n, mut total, mut shifts) = (0u16, 0u16, Vec::new());
-                for _ in 0..next()? {
-                    let shift = u8::try_from(next()?).map_err(|_| "more shifts than a book numbers")? as u16;
-                    let places = (0..next()?).map(|_| unit(next()?)).collect::<Made<Vec<_>>>()?;
-                    for places in places.chunks(255) {
-                        shifts.push(shift | (places.len() as u16) << 8);
-                        shifts.extend(places);
-                        (n, total) = (n + 1, total + places.len() as u16);
+                let (shift, sides) = (next()?, next()?);
+                for s in 0..sides {
+                    let (side, by_row, groups) = (next()?, next()?, next()?);
+                    for g in 0..groups {
+                        let last = g + 1 == groups;
+                        out.push(head(shift, side, by_row, last, last && s + 1 == sides)?);
+                        out.push(unit(next()?)?);
+                        let n = next()?;
+                        out.push(unit(n)?);
+                        for _ in 0..n {
+                            out.push(unit(next()?)?);
+                        }
                     }
                 }
-                out.extend([word, n, total]);
-                out.extend(shifts);
             }
         }
         _ => return Ok(None),
@@ -647,27 +659,23 @@ fn structured(g: &mut Graph, span: &Span, v: &[Id], words: (Option<u32>, Option<
             at = (words.0.ok_or("rounds without messages")?, words.1.ok_or("rounds without challenges")?);
             if span.kind == kind::QUADS { Kind::Quads { vars: param(0)? } } else { Kind::Rounds { degree: param(0)?, vars: param(1)? } }
         }
-        kind::PLACES => Kind::Places,
         kind::CONSTANTS | kind::ROWS => {
             let Some(e) = entry(span)? else { return Ok(None) };
             let entry = parts.entries.iter().position(|b| *b == e).ok_or("rows that are not in the book")? as u16;
-            // The places are the values of one operation, the first side's among them.
-            let places = param(0)?;
-            let Some(Node::Out(l, _)) = args.get(places as usize / 3).map(|x| g.get(*x).clone()) else { return Err("places nothing made".into()) };
-            for (i, x) in args[..places as usize].iter_mut().enumerate() {
-                *x = g.put(Node::Out(l, i as u32));
-            }
+            let rows = param(0)?;
             if span.kind == kind::ROWS {
-                // No value for a word past the last that a row reads.
+                // No value for a word past the last that a record reads: a record's key is a word or its items are.
                 let (all, mut words, mut i) = (param(1)?, 0, 0);
                 while i < e.len() {
-                    words = words.max(e[i] as u32 + 1);
-                    i += 3 + e[i + 1] as usize + e[i + 2] as usize;
+                    let (n, by_row) = (e[i + 2] as usize, e[i] >> 10 & 1 == 1);
+                    let read = if by_row { e[i + 3..i + 3 + n].iter().copied().max() } else { Some(e[i + 1]) };
+                    words = words.max(read.map_or(0, |w| w as u32 + 1));
+                    i += 3 + n;
                 }
-                args.drain((places + words) as usize..(places + all) as usize);
-                Kind::Rows { entry, places, words }
+                args.drain((rows + words) as usize..(rows + all) as usize);
+                Kind::Rows { entry, rows, words }
             } else {
-                Kind::Constants { entry, places }
+                Kind::Constants { entry, rows }
             }
         }
         kind::INDEX => return products(g, &span.params, &args, parts),
@@ -1094,10 +1102,6 @@ impl<'a> Writer<'a> {
             Kind::Table => (op::TABLE, n, used, vec![Unit::Is(used), self.row(&l.args)?]),
             Kind::Rounds { degree, vars } => (op::ROUNDS, degree, vars + 1, [&[Unit::Is(vars), Unit::At(self.value(l.args[0])?)][..], &at, &[Unit::Is(self.newton(degree) as u32)]].concat()),
             Kind::Quads { vars } => (op::QUADS, 0, vars + 1, [&[Unit::Is(vars), Unit::At(self.value(l.args[0])?)][..], &at].concat()),
-            Kind::Places => {
-                let sides = [Unit::At(self.value(l.args[0])?), Unit::At(self.value(l.args[1])?)];
-                (op::PLACES, 0, 3 * (n - 2), [&[Unit::Is(n - 2), self.row(&l.args[2..])?][..], &sides].concat())
-            }
             Kind::Horner => {
                 let (beta, values) = l.args.split_last().ok_or("a sum of nothing")?;
                 (op::HORNER, 0, 1, vec![Unit::Is(n - 1), self.row(values)?, Unit::At(self.value(*beta)?)])
@@ -1114,14 +1118,19 @@ impl<'a> Writer<'a> {
                 let (r, s) = r.split_at(point as usize);
                 (op::TILING, vars, 2 + covers, vec![Unit::Is(list as u32), self.row(z)?, self.row(r)?, self.row(s)?])
             }
-            Kind::Constants { entry, places } => {
-                let (p, b) = l.args.split_at(places as usize);
-                (op::CONSTANTS, 0, 1, vec![Unit::Is(entry as u32), self.row(p)?, self.row(b)?])
+            // Each leaves its sum in its first register; the others are what it keeps between calls.
+            Kind::Constants { entry, rows } => {
+                let (r, rest) = l.args.split_at(rows as usize);
+                let [bits @ .., gamma, g2] = rest else { return Err("constants without their sides".into()) };
+                let sides = [Unit::At(self.value(*gamma)?), Unit::At(self.value(*g2)?)];
+                (op::CONSTANTS, 0, 2, [&[Unit::Is(entry as u32), self.row(r)?, self.row(bits)?][..], &sides].concat())
             }
-            Kind::Rows { entry, places, words } => {
-                let (p, w) = l.args.split_at(places as usize);
-                let (w, f) = w.split_at(words as usize);
-                (op::ROWS, 0, 1, vec![Unit::Is(entry as u32), self.row(p)?, self.row(w)?, self.row(f)?])
+            Kind::Rows { entry, rows, words } => {
+                let (r, w) = l.args.split_at(rows as usize);
+                let (w, rest) = w.split_at(words as usize);
+                let [forms @ .., gamma, g2] = rest else { return Err("rows without their sides".into()) };
+                let sides = [Unit::At(self.value(*gamma)?), Unit::At(self.value(*g2)?)];
+                (op::ROWS, 0, 3, [&[Unit::Is(entry as u32), self.row(r)?, self.row(w)?, self.row(forms)?][..], &sides].concat())
             }
         };
         let dst = self.block(len);
@@ -2066,13 +2075,13 @@ pub fn profile(key: &[u64]) -> Made<Profile> {
                 p.read += m;
                 3
             }
-            op::TABLE | op::PLACES | op::ROUNDS | op::QUADS | op::CONSTANTS | op::ROWS | op::COPY => {
+            op::TABLE | op::ROUNDS | op::QUADS | op::CONSTANTS | op::ROWS | op::COPY => {
                 p.loops += 1;
                 match o {
                     op::TABLE => 4,
-                    op::CONSTANTS => 5,
-                    op::PLACES | op::ROWS | op::QUADS => 6,
-                    op::ROUNDS => 7,
+                    op::QUADS => 6,
+                    op::CONSTANTS | op::ROUNDS => 7,
+                    op::ROWS => 8,
                     _ => 3 + unit(pc + 2) as usize,
                 }
             }

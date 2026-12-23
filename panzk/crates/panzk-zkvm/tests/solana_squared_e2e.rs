@@ -2721,10 +2721,21 @@ fn the_prices_of_a_check_cover_what_l1_counts() {
     let mut l = L1::open_with(&[0; 50], [0; 32]);
     l.svm.airdrop(&l.payer.pubkey(), 1_000_000_000_000).unwrap();
     let mut salt = 100;
-    // Constants of a region's rows, and terms of 512 words, each through three shifts, each in three places.
-    let place = |i: u16| i.wrapping_mul(7) % 1_500;
-    let constants: Vec<u16> = (0..64).flat_map(|i| [0x5a5a, 0xffff, 0x1234, i, 4, place(i), place(i + 1), place(i + 2), place(i + 3)]).collect();
-    let terms: Vec<u16> = (0..512).flat_map(|w| [w, 3, 9].into_iter().chain((0..3).flat_map(move |s| [s | 3 << 8, place(w + s), place(w + s + 9), place(w + s + 20)]))).collect();
+    // Constants of a region's rows, 64 a side in four rows each; and its terms: three shifts, each of three sides, each of 170 rows or
+    // words with three of the other.
+    let place = |i: u16| i.wrapping_mul(7) % 1_000;
+    let constants: Vec<u16> = (0..192).flat_map(|i| [(i / 64) << 8 | u16::from(i % 64 == 63) << 11, 0x5a5a, 0xffff, 0x1234, i, 4, place(i), place(i + 1), place(i + 2), place(i + 3)]).collect();
+    let terms: Vec<u16> = (0..9u16)
+        .flat_map(|c| {
+            let (shift, side) = (c / 3, c % 3);
+            (0..170u16).flat_map(move |g| {
+                let last = g == 169;
+                let head = shift | side << 8 | (side & 1) << 10 | u16::from(last) << 11 | u16::from(last && side == 2) << 12;
+                let w = 170 * c + g;
+                [head, place(w), 3, place(w + 9), place(w + 20), place(w + 31)]
+            })
+        })
+        .collect();
     let ends = [0, constants.len() as u64, (constants.len() + terms.len()) as u64];
     let units = [constants, terms].concat();
     let book: Vec<u64> = [machine::BOOK_MAGIC, 2].into_iter().chain(ends).chain(units.chunks(4).map(|c| c.iter().rev().fold(0, |w, u| w << 16 | *u as u64))).collect();
@@ -2746,15 +2757,15 @@ fn the_prices_of_a_check_cover_what_l1_counts() {
     let drawn: Vec<u16> = (0..12).flat_map(|i| [op::DRAWN as u16 | 1 << 8, i, d * i]).collect();
     // The variables of the larger rooms' tables, and of the largest.
     let (n, most) = (22u16, 28u16);
-    // The table of ten of them, then a region's places.
-    let (table, places) = ([op::TABLE as u16 | 10 << 8, 100, 1 << 10, 0], [op::PLACES as u16, 1_200, 500, 100, 10, 11]);
-    let work: [(&str, Vec<u16>, usize); 19] = [
+    // The table of ten of them.
+    let table = [op::TABLE as u16 | 10 << 8, 100, 1 << 10, 0];
+    let work: [(&str, Vec<u16>, usize); 18] = [
         ("two tables of ten variables", [table, table].concat(), 0),
-        ("a table and the weights of 1,500 places", [&table[..], &places].concat(), 0),
         ("96 rounds of degree 2", (0..8).flat_map(|i| [op::ROUNDS as u16 | 2 << 8, 100, 12, 0, i * 24 * d, 0, 0]).collect(), 192 * machine::LIMBS),
         ("48 rounds of degree 6", (0..4).flat_map(|i| [op::ROUNDS as u16 | 6 << 8, 100, 12, 0, i * 72 * d, 0, 0]).collect(), 288 * machine::LIMBS),
         ("96 rounds of two messages", (0..8).flat_map(|i| [op::QUADS as u16, 100, 12, 0, i * 24 * d, 0]).collect(), 192 * machine::LIMBS),
-        ("the rows of a region", [&table[..], &places, &[op::CONSTANTS as u16, 50, 0, 1_200, 100, op::ROWS as u16, 51, 1, 1_200, 100, 0]].concat(), 0),
+        // The table is that of the rows, of the words and of a word's bits; the forms of the shifts are the drawn values.
+        ("the rows of a region", [&table[..], &[op::CONSTANTS as u16, 50, 0, 100, 100, 10, 11, op::ROWS as u16, 60, 1, 100, 100, 0, 10, 11]].concat(), 0),
         ("4 sums of 400 values by powers", [&table[..], &[op::HORNER as u16, 50, 400, 100, 1].repeat(4)].concat(), 0),
         ("400 values scaled, 4 times", [&table[..], &[op::SCALE as u16, 1_200, 400, 100, 1].repeat(4)].concat(), 0),
         ("4 times 400 products of two rows", [&table[..], &[op::INNER as u16, 50, 400, 100, 600].repeat(4)].concat(), 0),

@@ -2,18 +2,23 @@
 import PanZk.Zkvm.TransparentShift
 import Dsig.Tactics.StdAxioms
 
-/-! # The public weight of a region's rows, by word
+/-! # The public weight of a region's rows, by shift and side
 
 The verifier of a region's word rows needs two public sums over the rows, at drawn points: the
-step weight, a term for each word a row reads through a shift, and the constants. Row by row,
-each term is a product of its own. Here the terms are grouped by the word they read, and those
-of a word by the shift they read it through: a word costs one product, a shift of it one, and a
-term an addition. The groups are a function of the rows alone, so a program that holds them
-(`dsig_solana_wire::semvm`) runs both sums as loops over data.
+step weight, a term for each word a row reads through a shift, and the constants. A term is
+`(word, shift, side, row)` and weighs `eq(r_i, row) · γ^side · form(shift) · eq(ρ_w, word)`.
 
-A term is `(word, shift, place)`. Its place says which row and side it is in: the weight of a
-place is `eq(r_i, row) · γ^side` (`places`). `weight_spec` and `constants_spec` say that what the
-programs leave are the sums over the terms and the constants as they were listed. -/
+Row by row each term is a product of its own, and the rows' weights in the second and third
+sides are two more products a row. Here the terms are summed by shift, those of a shift by
+side, and those of a side as a matrix of rows by words: over its rows, each with the sum of the
+words it reads, or over its words, each with the sum of the rows that read it, whichever are
+fewer (`sideGroups`). A row or a word of a side costs one product, a side one and a shift one;
+a term costs an addition, and `γ` multiplies a side's sum once. The constants are summed the
+same way, by side and by constant. The groups are a function of the rows alone, so a program
+that holds them (`dsig_solana_wire::semvm`) runs both sums as loops over data.
+
+`weight_spec` and `constants_spec` say that what the programs leave are the sums over the terms
+and the constants as they were listed. -/
 
 namespace PanZk.Zkvm.TransparentRows
 
@@ -116,38 +121,74 @@ theorem group_ne_nil {β : Type} : ∀ (xs : List (Nat × β)), ∀ g ∈ group 
 
 /-! ## The programs -/
 
-/-- A term of a region's rows: a word, the shift it is read through, and the term's place. -/
-abbrev Term := Nat × Nat × Nat
+/-- A term of a region's rows: the word it reads, the shift it reads it through, its side and its row. -/
+abbrev Term := Nat × Nat × Nat × Nat
 
-/-- The terms by word, and those of a word by shift. -/
-def byWord (ts : List Term) : List (Nat × List (Nat × List Nat)) := (group ts).map fun g => (g.1, group g.2)
+/-- A constant of a region's rows: its side, the constant and its row. -/
+abbrev Const := Nat × Nat × Nat
 
-/-- The weights of the places: a row's `eq` in the first side, `γ` and `γ²` times it in the others. -/
-def places (eqRI : List V) (gamma g2 : V) : VM F (List V) := do
-  let b ← eqRI.mapM fun e => mul e gamma
-  let c ← eqRI.mapM fun e => mul e g2
-  return eqRI ++ b ++ c
+/-- The pairs of one matrix as groups, and whether they are the first components': each first with its seconds, or each second
+with its firsts, whichever are fewer groups. -/
+def sideGroups (ps : List (Nat × Nat)) : Bool × List (Nat × List Nat) :=
+  if (group ps).length ≤ (group (ps.map fun p => (p.2, p.1))).length then (true, group ps)
+  else (false, group (ps.map fun p => (p.2, p.1)))
 
-/-- The sum of the weights `at_` of the places `ps`. -/
+/-- The terms by shift, those of a shift by side, and those of a side as `sideGroups` of its rows and words. -/
+def byShift (ts : List Term) : List (Nat × List (Nat × Bool × List (Nat × List Nat))) :=
+  (group (ts.map fun t => (t.2.1, t.2.2.1, t.2.2.2, t.1))).map fun g => (g.1, (group g.2).map fun c => (c.1, sideGroups c.2))
+
+/-- The constants by side, and those of a side by constant. -/
+def bySide (cs : List Const) : List (Nat × List (Nat × List Nat)) := (group cs).map fun g => (g.1, group g.2)
+
+/-- The sum of the values `at_` of `ps`. -/
 def sumAt (at_ : Nat → V) (ps : List Nat) : VM F V := lin 0 ((ps.map at_).map fun r => (r, 1))
 
-/-- The terms of one word: a product for each shift. -/
-def wordTerms (shift place : Nat → V) (os : List (Nat × List Nat)) : VM F V := do
-  let ts ← os.mapM fun o => do mul (← sumAt place o.2) (shift o.1)
+/-- The sum of what `f` leaves for each item. -/
+def sumOver {β : Type} (f : β → VM F V) (l : List β) : VM F V := do
+  let ts ← l.mapM f
   lin 0 (ts.map fun r => (r, 1))
 
-/-- The step weight: a product for each word. -/
-def weight (word shift place : Nat → V) (gs : List (Nat × List (Nat × List Nat))) : VM F V := do
-  let ts ← gs.mapM fun g => do mul (← wordTerms shift place g.2) (word g.1)
-  lin 0 (ts.map fun r => (r, 1))
+theorem sumOver_map {β γ : Type} (f : β → VM F V) (g : γ → β) (l : List γ) :
+    sumOver f (l.map g) = sumOver (fun c => f (g c)) l := by
+  unfold sumOver; rw [List.mapM_map]; rfl
+
+/-- `Σ_g key(g) · Σ item`: a product for each group. -/
+def grouped (key item : Nat → V) (gs : List (Nat × List Nat)) : VM F V :=
+  sumOver (fun g => do mul (← sumAt item g.2) (key g.1)) gs
+
+/-- `x`, times the weight of side `k`: the first side's is one. -/
+def sided (side : Nat → V) (k : Nat) (x : V) : VM F V := if k = 0 then pure x else mul x (side k)
+
+/-- The terms of one side of a shift: over its rows, or over its words. -/
+def sideTerms (row word : Nat → V) (c : Bool × List (Nat × List Nat)) : VM F V :=
+  if c.1 then grouped row word c.2 else grouped word row c.2
+
+/-- The terms of one side of a shift, by the side's weight. -/
+def sideSum (row word side : Nat → V) (c : Nat × Bool × List (Nat × List Nat)) : VM F V := do
+  let x ← sideTerms row word c.2
+  sided side c.1 x
+
+/-- The terms of one shift, by its form `f`. -/
+def shiftSum (row word side : Nat → V) (f : V) (cs : List (Nat × Bool × List (Nat × List Nat))) : VM F V := do
+  let x ← sumOver (sideSum row word side) cs
+  mul x f
+
+/-- The step weight: `row` and `word` the `eq` tables of the row point and the word point, `shift` the forms of the shifts and
+`side` the weights of the sides after the first. -/
+def weight (row word shift side : Nat → V) (gs : List (Nat × List (Nat × Bool × List (Nat × List Nat)))) : VM F V :=
+  sumOver (fun g => shiftSum row word side (shift g.1) g.2) gs
 
 /-- The bits a constant has. -/
 def bitsOf (c : Nat) : List Nat := (List.range 64).filter c.testBit
 
-/-- The constants' sum: a product for each constant, `bit` the `eq` table of the bit point. -/
-def constants (bit place : Nat → V) (cs : List (Nat × List Nat)) : VM F V := do
-  let ts ← cs.mapM fun c => do mul (← sumAt place c.2) (← sumAt bit (bitsOf c.1))
-  lin 0 (ts.map fun r => (r, 1))
+/-- The constants of one side, by the side's weight: a product for each constant, `bit` the `eq` table of the bit point. -/
+def sideConsts (bit row side : Nat → V) (c : Nat × List (Nat × List Nat)) : VM F V := do
+  let x ← sumOver (fun k => do mul (← sumAt row k.2) (← sumAt bit (bitsOf k.1))) c.2
+  sided side c.1 x
+
+/-- The constants' sum. -/
+def constants (bit row side : Nat → V) (cs : List (Nat × List (Nat × List Nat))) : VM F V :=
+  sumOver (sideConsts bit row side) cs
 
 /-! ## What they leave -/
 
@@ -178,6 +219,15 @@ theorem lin_holds {s : St F} (h : Inv S s) {vs : List V} {es : List F.E} (hv : H
     have e : (0 : F.E) + total es = total es := by grind
     rwa [e] at h
 
+/-- The sum of what a program leaves for each item. -/
+theorem sumOver_spec {β : Type} (f : β → VM F V) (val : β → F.E) (l : List β) {s : St F} (h : Inv S s)
+    (hf : ∀ b ∈ l, ∀ s', Ext S s s' True → Spec S s' (f b) True (Val S s' (val b))) :
+    Spec S s (sumOver f l) True (Val S s (total (l.map val))) := by
+  unfold sumOver
+  refine Spec.bindT (mapM_holds f val s l hf s (Ext.refl h)) ?_
+  rintro ts s1 h1 ⟨ht, hc, he⟩
+  exact (lin_holds h1.inv ht).conseq Iff.rfl fun _ _ _ hq => ⟨hq.1, by rw [hq.2.1, hc], by rw [hq.2.2, he]⟩
+
 theorem sumAt_spec {s : St F} (h : Inv S s) (at_ : Nat → V) (w : Nat → F.E) (ps : List Nat)
     (hp : ∀ p ∈ ps, Holds S s (at_ p) (w p)) : Spec S s (sumAt at_ ps) True (Val S s (total (ps.map w))) :=
   lin_holds h (holdsAll_map at_ w ps hp)
@@ -186,17 +236,14 @@ theorem sumAt_spec {s : St F} (h : Inv S s) (at_ : Nat → V) (w : Nat → F.E) 
 theorem products_spec {β : Type} (f g : β → VM F V) (x y : β → F.E) (l : List β) {s : St F} (h : Inv S s)
     (hf : ∀ b ∈ l, ∀ s', Ext S s s' True → Spec S s' (f b) True (Val S s' (x b)))
     (hg : ∀ b ∈ l, ∀ s', Ext S s s' True → Spec S s' (g b) True (Val S s' (y b))) :
-    Spec S s (do let ts ← l.mapM fun b => do mul (← f b) (← g b)
-                 lin 0 (ts.map fun r => (r, 1))) True (Val S s (total (l.map fun b => x b * y b))) := by
-  refine Spec.bindT (mapM_holds _ (fun b => x b * y b) s l ?_ s (Ext.refl h)) ?_
-  · intro b hb s1 h1
-    refine Spec.bindT (hf b hb s1 h1) ?_
-    rintro u s2 h2 ⟨hu, hc2, he2⟩
-    refine Spec.bindT (hg b hb s2 ((h1.trans h2).congr (by simp))) ?_
-    rintro v s3 h3 ⟨hv, hc3, he3⟩
-    exact (mul_spec h3.inv (hu.mono h3) hv).conseq Iff.rfl fun _ _ _ hq => ⟨hq.1, by rw [hq.2.1, hc3, hc2], by rw [hq.2.2, he3, he2]⟩
-  · rintro ts s1 h1 ⟨ht, hc, he⟩
-    exact (lin_holds h1.inv ht).conseq Iff.rfl fun _ _ _ hq => ⟨hq.1, by rw [hq.2.1, hc], by rw [hq.2.2, he]⟩
+    Spec S s (sumOver (fun b => do mul (← f b) (← g b)) l) True (Val S s (total (l.map fun b => x b * y b))) := by
+  refine sumOver_spec _ (fun b => x b * y b) l h ?_
+  intro b hb s1 h1
+  refine Spec.bindT (hf b hb s1 h1) ?_
+  rintro u s2 h2 ⟨hu, hc2, he2⟩
+  refine Spec.bindT (hg b hb s2 ((h1.trans h2).congr (by simp))) ?_
+  rintro v s3 h3 ⟨hv, hc3, he3⟩
+  exact (mul_spec h3.inv (hu.mono h3) hv).conseq Iff.rfl fun _ _ _ hq => ⟨hq.1, by rw [hq.2.1, hc3, hc2], by rw [hq.2.2, he3, he2]⟩
 
 /-- A register that holds a value, as a program. -/
 theorem pure_spec {s0 s : St F} (h : Ext S s0 s True) {v : V} {x : F.E} (hv : Holds S s0 v x) :
@@ -220,44 +267,149 @@ theorem group_item {β : Type} {xs : List (Nat × β)} {g : Nat × List β} (hg 
   | nil => exact absurd rfl (group_ne_nil xs _ hg)
   | cons x l => exact ⟨x, mem_group hg List.mem_cons_self⟩
 
-theorem wordTerms_spec {s : St F} (h : Inv S s) (shift place : Nat → V) (sv pv : Nat → F.E) (ts : List (Nat × Nat))
-    (hs : ∀ t ∈ ts, Holds S s (shift t.1) (sv t.1)) (hp : ∀ t ∈ ts, Holds S s (place t.2) (pv t.2)) :
-    Spec S s (wordTerms shift place (group ts)) True (Val S s (total (ts.map fun t => pv t.2 * sv t.1))) := by
-  have key := products_spec (fun o : Nat × List Nat => sumAt place o.2) (fun o => pure (shift o.1))
-    (fun o => total (o.2.map pv)) (fun o => sv o.1) (group ts) h
-    (fun o ho s1 h1 => sumAt_spec h1.inv place pv o.2 fun p hpm => (hp _ (mem_group ho hpm)).mono h1)
-    (fun o ho s1 h1 => let ⟨_, hx⟩ := group_item ho; pure_spec h1 (hs _ hx))
-  rw [group_mul sv (fun _ p => pv p) ts] at key
-  simpa only [wordTerms, pure_bind] using key
+/-- **A matrix by its groups** is the sum over its pairs. -/
+theorem grouped_spec {s : St F} (h : Inv S s) (key item : Nat → V) (kv iv : Nat → F.E) (ts : List (Nat × Nat))
+    (hk : ∀ t ∈ ts, Holds S s (key t.1) (kv t.1)) (hi : ∀ t ∈ ts, Holds S s (item t.2) (iv t.2)) :
+    Spec S s (grouped key item (group ts)) True (Val S s (total (ts.map fun t => iv t.2 * kv t.1))) := by
+  have e := products_spec (fun o : Nat × List Nat => sumAt item o.2) (fun o => pure (key o.1))
+    (fun o => total (o.2.map iv)) (fun o => kv o.1) (group ts) h
+    (fun o ho s1 h1 => sumAt_spec h1.inv item iv o.2 fun p hpm => (hi _ (mem_group ho hpm)).mono h1)
+    (fun o ho s1 h1 => let ⟨_, hx⟩ := group_item ho; pure_spec h1 (hk _ hx))
+  rw [group_mul kv (fun _ p => iv p) ts] at e
+  simpa only [grouped, pure_bind] using e
 
-/-- **The step weight** is the sum over the terms: the word's value, the shift's form and the place's weight. -/
-theorem weight_spec {s : St F} (h : Inv S s) (word shift place : Nat → V) (wv sv pv : Nat → F.E) (ts : List Term)
-    (hw : ∀ t ∈ ts, Holds S s (word t.1) (wv t.1)) (hs : ∀ t ∈ ts, Holds S s (shift t.2.1) (sv t.2.1))
-    (hp : ∀ t ∈ ts, Holds S s (place t.2.2) (pv t.2.2)) :
-    Spec S s (weight word shift place (byWord ts)) True
-      (Val S s (total (ts.map fun t => pv t.2.2 * sv t.2.1 * wv t.1))) := by
-  have key := products_spec (fun g : Nat × List (Nat × Nat) => wordTerms shift place (group g.2)) (fun g => pure (word g.1))
-    (fun g => total (g.2.map fun t => pv t.2 * sv t.1)) (fun g => wv g.1) (group ts) h
-    (fun g hg s1 h1 => wordTerms_spec h1.inv shift place sv pv g.2 (fun t ht => (hs _ (mem_group hg ht)).mono h1)
-      fun t ht => (hp _ (mem_group hg ht)).mono h1)
-    (fun g hg s1 h1 => let ⟨_, hx⟩ := group_item hg; pure_spec h1 (hw _ hx))
-  rw [group_mul wv (fun _ t => pv t.2 * sv t.1) ts] at key
-  simp only [pure_bind] at key
-  unfold weight byWord
-  rw [List.mapM_map]
+/-- The groups of a side, by rows or by words, are the sum over its pairs. -/
+theorem sideGroups_spec {s : St F} (h : Inv S s) (row word : Nat → V) (rv wv : Nat → F.E) (ps : List (Nat × Nat))
+    (hr : ∀ p ∈ ps, Holds S s (row p.1) (rv p.1)) (hw : ∀ p ∈ ps, Holds S s (word p.2) (wv p.2)) :
+    Spec S s (sideTerms row word (sideGroups ps)) True (Val S s (total (ps.map fun p => rv p.1 * wv p.2))) := by
+  by_cases hle : (group ps).length ≤ (group (ps.map fun p => (p.2, p.1))).length
+  · have e : sideGroups ps = (true, group ps) := by simp only [sideGroups, hle, ↓reduceIte]
+    rw [e]
+    show Spec S s (grouped row word (group ps)) True _
+    have key := grouped_spec h row word rv wv ps hr hw
+    have em : (ps.map fun p => wv p.2 * rv p.1) = ps.map fun p => rv p.1 * wv p.2 :=
+      List.map_congr_left fun p _ => by grind
+    rw [em] at key
+    exact key
+  · have e : sideGroups ps = (false, group (ps.map fun p => (p.2, p.1))) := by simp only [sideGroups, hle, ↓reduceIte]
+    rw [e]
+    show Spec S s (grouped word row (group (ps.map fun p => (p.2, p.1)))) True _
+    have key := grouped_spec h word row wv rv (ps.map fun p => (p.2, p.1))
+      (fun t ht => by obtain ⟨p, hp, rfl⟩ := List.mem_map.mp ht; exact hw p hp)
+      (fun t ht => by obtain ⟨p, hp, rfl⟩ := List.mem_map.mp ht; exact hr p hp)
+    rw [List.map_map] at key
+    exact key
+
+/-- A value by a side's weight. -/
+theorem sided_spec {s0 s : St F} (h : Ext S s0 s True) (side : Nat → V) (gv : Nat → F.E) (hg0 : gv 0 = 1) (k : Nat) {x : V}
+    {e : F.E} (hx : Holds S s x e) (hs : k ≠ 0 → Holds S s0 (side k) (gv k)) :
+    Spec S s (sided side k x) True (Val S s (e * gv k)) := by
+  unfold sided
+  by_cases hk : k = 0
+  · subst hk
+    have e1 : e * gv 0 = e := by rw [hg0]; grind
+    rw [e1]
+    simp only [↓reduceIte]
+    exact Spec.pure h.inv x ⟨hx, rfl, rfl⟩
+  · simp only [hk, ↓reduceIte]
+    exact mul_spec h.inv hx ((hs hk).mono h)
+
+/-- One side of a shift's terms: the sum over its pairs, by the side's weight. -/
+theorem sideSum_spec {s : St F} (h : Inv S s) (row word side : Nat → V) (rv wv gv : Nat → F.E) (hg0 : gv 0 = 1) (k : Nat)
+    (ps : List (Nat × Nat)) (hr : ∀ p ∈ ps, Holds S s (row p.1) (rv p.1)) (hw : ∀ p ∈ ps, Holds S s (word p.2) (wv p.2))
+    (hs : k ≠ 0 → Holds S s (side k) (gv k)) :
+    Spec S s (sideSum row word side (k, sideGroups ps)) True (Val S s (total (ps.map fun p => rv p.1 * wv p.2) * gv k)) := by
+  unfold sideSum
+  refine Spec.bindT (sideGroups_spec h row word rv wv ps hr hw) ?_
+  rintro v s1 h1 ⟨hv, hc, he⟩
+  exact (sided_spec h1 side gv hg0 k hv hs).conseq Iff.rfl fun _ _ _ hq => ⟨hq.1, by rw [hq.2.1, hc], by rw [hq.2.2, he]⟩
+
+/-- One shift's terms `(side, row, word)`: the sum over them, by the shift's form. -/
+theorem shiftSum_spec {s : St F} (h : Inv S s) (row word side : Nat → V) (f : V) (rv wv gv : Nat → F.E) (fv : F.E)
+    (hg0 : gv 0 = 1) (xs : List (Nat × Nat × Nat)) (hr : ∀ x ∈ xs, Holds S s (row x.2.1) (rv x.2.1))
+    (hw : ∀ x ∈ xs, Holds S s (word x.2.2) (wv x.2.2)) (hs : ∀ x ∈ xs, x.1 ≠ 0 → Holds S s (side x.1) (gv x.1))
+    (hf : Holds S s f fv) :
+    Spec S s (shiftSum row word side f ((group xs).map fun c => (c.1, sideGroups c.2))) True
+      (Val S s (total (xs.map fun x => rv x.2.1 * wv x.2.2 * gv x.1) * fv)) := by
+  unfold shiftSum
+  rw [sumOver_map]
+  have key := sumOver_spec (fun c : Nat × List (Nat × Nat) => sideSum row word side (c.1, sideGroups c.2))
+    (fun c => total (c.2.map fun p => rv p.1 * wv p.2) * gv c.1) (group xs) h
+    (fun c hc s1 h1 => sideSum_spec h1.inv row word side rv wv gv hg0 c.1 c.2
+      (fun p hp => (hr _ (mem_group hc hp)).mono h1) (fun p hp => (hw _ (mem_group hc hp)).mono h1)
+      (fun hk => let ⟨_, hx⟩ := group_item hc; (hs _ hx hk).mono h1))
+  rw [group_mul gv (fun _ p => rv p.1 * wv p.2) xs] at key
+  refine Spec.bindT key ?_
+  rintro v s1 h1 ⟨hv, hc, he⟩
+  exact (mul_spec h1.inv hv (hf.mono h1)).conseq Iff.rfl fun _ _ _ hq => ⟨hq.1, by rw [hq.2.1, hc], by rw [hq.2.2, he]⟩
+
+/-- **The step weight** is the sum over the terms: the row's and the word's `eq`, the side's weight and the shift's form. -/
+theorem weight_spec {s : St F} (h : Inv S s) (row word shift side : Nat → V) (rv wv sv gv : Nat → F.E) (hg0 : gv 0 = 1)
+    (ts : List Term) (hr : ∀ t ∈ ts, Holds S s (row t.2.2.2) (rv t.2.2.2)) (hw : ∀ t ∈ ts, Holds S s (word t.1) (wv t.1))
+    (hs : ∀ t ∈ ts, Holds S s (shift t.2.1) (sv t.2.1))
+    (hg : ∀ t ∈ ts, t.2.2.1 ≠ 0 → Holds S s (side t.2.2.1) (gv t.2.2.1)) :
+    Spec S s (weight row word shift side (byShift ts)) True
+      (Val S s (total (ts.map fun t => rv t.2.2.2 * wv t.1 * gv t.2.2.1 * sv t.2.1))) := by
+  unfold weight byShift
+  rw [sumOver_map]
+  have key := sumOver_spec
+    (fun g : Nat × List (Nat × Nat × Nat) => shiftSum row word side (shift g.1) ((group g.2).map fun c => (c.1, sideGroups c.2)))
+    (fun g => total (g.2.map fun x => rv x.2.1 * wv x.2.2 * gv x.1) * sv g.1)
+    (group (ts.map fun t => (t.2.1, t.2.2.1, t.2.2.2, t.1))) h
+    (fun g hg' s1 h1 => by
+      have mem : ∀ x ∈ g.2, ∃ t ∈ ts, (t.2.1, t.2.2.1, t.2.2.2, t.1) = (g.1, x) := fun x hx =>
+        List.mem_map.mp (mem_group hg' hx)
+      refine shiftSum_spec h1.inv row word side (shift g.1) rv wv gv (sv g.1) hg0 g.2 ?_ ?_ ?_ ?_
+      · intro x hx
+        obtain ⟨t, ht, e⟩ := mem x hx
+        have e2 : x.2.1 = t.2.2.2 := by rw [← (Prod.mk.inj e).2]
+        rw [e2]; exact (hr t ht).mono h1
+      · intro x hx
+        obtain ⟨t, ht, e⟩ := mem x hx
+        have e2 : x.2.2 = t.1 := by rw [← (Prod.mk.inj e).2]
+        rw [e2]; exact (hw t ht).mono h1
+      · intro x hx hk
+        obtain ⟨t, ht, e⟩ := mem x hx
+        have e2 : x.1 = t.2.2.1 := by rw [← (Prod.mk.inj e).2]
+        rw [e2] at hk ⊢; exact (hg t ht hk).mono h1
+      · obtain ⟨x, hx⟩ := group_item hg'
+        obtain ⟨t, ht, e⟩ := List.mem_map.mp hx
+        have e1 : g.1 = t.2.1 := by rw [← (Prod.mk.inj e).1]
+        rw [e1]; exact (hs t ht).mono h1)
+  rw [group_mul sv (fun _ x => rv x.2.1 * wv x.2.2 * gv x.1) (ts.map fun t => (t.2.1, t.2.2.1, t.2.2.2, t.1)), List.map_map] at key
   exact key
 
-/-- **The constants' sum**: the bits of each constant at the bit point, by the constant's place. -/
-theorem constants_spec {s : St F} (h : Inv S s) (bit place : Nat → V) (bv pv : Nat → F.E) (cs : List (Nat × Nat))
-    (hb : ∀ j, j < 64 → Holds S s (bit j) (bv j)) (hp : ∀ c ∈ cs, Holds S s (place c.2) (pv c.2)) :
-    Spec S s (constants bit place (group cs)) True
-      (Val S s (total (cs.map fun c => pv c.2 * total ((bitsOf c.1).map bv)))) := by
-  have key := products_spec (fun c : Nat × List Nat => sumAt place c.2) (fun c => sumAt bit (bitsOf c.1))
-    (fun c => total (c.2.map pv)) (fun c => total ((bitsOf c.1).map bv)) (group cs) h
-    (fun c hc s1 h1 => sumAt_spec h1.inv place pv c.2 fun p hpm => (hp _ (mem_group hc hpm)).mono h1)
+/-- One side's constants `(constant, row)`: the bits of each at the bit point, by its row, and by the side's weight. -/
+theorem sideConsts_spec {s : St F} (h : Inv S s) (bit row side : Nat → V) (bv rv gv : Nat → F.E) (hg0 : gv 0 = 1) (k : Nat)
+    (cs : List (Nat × Nat)) (hb : ∀ j, j < 64 → Holds S s (bit j) (bv j)) (hr : ∀ c ∈ cs, Holds S s (row c.2) (rv c.2))
+    (hs : k ≠ 0 → Holds S s (side k) (gv k)) :
+    Spec S s (sideConsts bit row side (k, group cs)) True
+      (Val S s (total (cs.map fun c => rv c.2 * total ((bitsOf c.1).map bv)) * gv k)) := by
+  unfold sideConsts
+  have key := products_spec (fun c : Nat × List Nat => sumAt row c.2) (fun c => sumAt bit (bitsOf c.1))
+    (fun c => total (c.2.map rv)) (fun c => total ((bitsOf c.1).map bv)) (group cs) h
+    (fun c hc s1 h1 => sumAt_spec h1.inv row rv c.2 fun p hpm => (hr _ (mem_group hc hpm)).mono h1)
     (fun c _ s1 h1 => sumAt_spec h1.inv bit bv (bitsOf c.1) fun j hj =>
       (hb j (List.mem_range.mp (List.mem_filter.mp hj).1)).mono h1)
-  rw [group_mul (fun c => total ((bitsOf c).map bv)) (fun _ p => pv p) cs] at key
+  rw [group_mul (fun c => total ((bitsOf c).map bv)) (fun _ p => rv p) cs] at key
+  refine Spec.bindT key ?_
+  rintro v s1 h1 ⟨hv, hc, he⟩
+  exact (sided_spec h1 side gv hg0 k hv hs).conseq Iff.rfl fun _ _ _ hq => ⟨hq.1, by rw [hq.2.1, hc], by rw [hq.2.2, he]⟩
+
+/-- **The constants' sum**: the bits of each constant at the bit point, by its row and its side's weight. -/
+theorem constants_spec {s : St F} (h : Inv S s) (bit row side : Nat → V) (bv rv gv : Nat → F.E) (hg0 : gv 0 = 1) (cs : List Const)
+    (hb : ∀ j, j < 64 → Holds S s (bit j) (bv j)) (hr : ∀ c ∈ cs, Holds S s (row c.2.2) (rv c.2.2))
+    (hg : ∀ c ∈ cs, c.1 ≠ 0 → Holds S s (side c.1) (gv c.1)) :
+    Spec S s (constants bit row side (bySide cs)) True
+      (Val S s (total (cs.map fun c => rv c.2.2 * total ((bitsOf c.2.1).map bv) * gv c.1))) := by
+  unfold constants bySide
+  rw [sumOver_map]
+  have key := sumOver_spec (fun g : Nat × List (Nat × Nat) => sideConsts bit row side (g.1, group g.2))
+    (fun g => total (g.2.map fun c => rv c.2 * total ((bitsOf c.1).map bv)) * gv g.1) (group cs) h
+    (fun g hg' s1 h1 => sideConsts_spec h1.inv bit row side bv rv gv hg0 g.1 g.2 (fun j hj => (hb j hj).mono h1)
+      (fun c hc => (hr _ (mem_group hg' hc)).mono h1)
+      (fun hk => let ⟨_, hx⟩ := group_item hg'; (hg _ hx hk).mono h1))
+  rw [group_mul gv (fun _ c => rv c.2 * total ((bitsOf c.1).map bv)) cs] at key
   exact key
 
 #assert_std_axioms weight_spec constants_spec
@@ -267,8 +419,12 @@ theorem constants_spec {s : St F} (h : Inv S s) (bit place : Nat → V) (bv pv :
 /-- The groups as a list: how many, then of each its key, how many items, and the items. -/
 def flat (gs : List (Nat × List Nat)) : List Nat := gs.length :: gs.flatMap fun g => g.1 :: g.2.length :: g.2
 
-/-- `byWord`'s groups as a list, a shift by its place in `ops`. -/
-def flat2 (ops : List Nat) (gs : List (Nat × List (Nat × List Nat))) : List Nat :=
-  gs.length :: gs.flatMap fun g => g.1 :: flat (g.2.map fun o => (ops.idxOf o.1, o.2))
+/-- `bySide`'s groups as a list: how many sides, then of each the side and its constants' groups. -/
+def flatSides (cs : List (Nat × List (Nat × List Nat))) : List Nat := cs.length :: cs.flatMap fun c => c.1 :: flat c.2
+
+/-- `byShift`'s groups as a list, a shift by its place in `ops`: how many shifts, then of each its place, how many sides, and of
+each side the side, whether its groups are its rows', and the groups. -/
+def flatShifts (ops : List Nat) (gs : List (Nat × List (Nat × Bool × List (Nat × List Nat)))) : List Nat :=
+  gs.length :: gs.flatMap fun g => ops.idxOf g.1 :: g.2.length :: g.2.flatMap fun c => c.1 :: c.2.1.toNat :: flat c.2.2
 
 end PanZk.Zkvm.TransparentRows

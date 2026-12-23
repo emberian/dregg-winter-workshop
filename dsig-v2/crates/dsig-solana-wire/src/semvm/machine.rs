@@ -128,17 +128,19 @@ pub mod op {
     // Loops: each leaves its values in registers from `dst` on, and may take several calls.
     /// `(op, n) dst len x`: `eq(x, i)` for `i < len`, of the `n` coordinates in the registers from `x` on.
     pub const TABLE: u8 = 13;
-    /// `dst n x gamma g2`: the `n` values from `x` on, then `gamma` times each, then `g2` times each.
-    pub const PLACES: u8 = 14;
     /// `(op, d) dst n claim absorbed drawn w`: `n` rounds of a sum-check of degree `d`: the challenges, then the claim they leave. The
     /// constants of the degree ([`super::super::key`]) are those of the base field from `w` on.
     pub const ROUNDS: u8 = 15;
     /// `dst n claim absorbed drawn`: `n` rounds `(c0, c2)`.
     pub const QUADS: u8 = 16;
-    /// `dst entry places bits`: the constants of a region's rows, the entry of the book: `places` the weights of their places, `bits`
-    /// the `eq` table of the bits of a word.
+    /// `dst entry rows bits gamma g2`: the constants of a region's rows, the entry of the book, by side: `rows` the `eq` of each row,
+    /// `bits` the `eq` table of the bits of a word, `gamma` and `g2` the weights of the second and third sides. A record is
+    /// `(side, ends its side) c c c c n row..`: the constant `c` in the `n` rows.
     pub const CONSTANTS: u8 = 17;
-    /// `dst entry places words shifts`: the terms of a region's rows: `sum_word words[word] sum_shift shifts[shift] sum_place places[place]`.
+    /// `dst entry rows words shifts gamma g2`: the terms of a region's rows, by shift and side:
+    /// `sum_shift shifts[shift] sum_side gamma^side sum_record x[key] sum_item y[item]`, `x` the rows and `y` the words when the
+    /// record's keys are rows, and the other way when they are words. A record is `(shift, side, keys are rows, ends its side, ends
+    /// its shift) key n item..`.
     pub const ROWS: u8 = 18;
     /// `dst n`, then `n` operands: those, in a row.
     pub const COPY: u8 = 19;
@@ -895,7 +897,6 @@ impl<'a, H: Keccak256Oracle> Machine<'a, H> {
                 op::TABLE..=op::COPY => {
                     let done = match head as u8 {
                         op::TABLE => self.table(o, n)?,
-                        op::PLACES => self.places_of(o)?,
                         op::ROUNDS => self.rounds(o, n)?,
                         op::QUADS => self.quads(o)?,
                         op::CONSTANTS => self.constants(o)?,
@@ -907,9 +908,9 @@ impl<'a, H: Keccak256Oracle> Machine<'a, H> {
                     }
                     match head as u8 {
                         op::TABLE => 4,
-                        op::CONSTANTS => 5,
-                        op::PLACES | op::ROWS | op::QUADS => 6,
-                        op::ROUNDS => 7,
+                        op::QUADS => 6,
+                        op::CONSTANTS | op::ROUNDS => 7,
+                        op::ROWS => 8,
                         _ => 3 + look(o, 2) as usize,
                     }
                 }
@@ -1046,33 +1047,6 @@ impl<'a, H: Keccak256Oracle> Machine<'a, H> {
         Ok(done)
     }
 
-    /// [`op::PLACES`]. `PIECE`: values made.
-    #[inline(never)]
-    fn places_of(&mut self, o: &[u16]) -> Step<bool> {
-        let (l, n) = (LIMBS, look(o, 2) as usize);
-        let (t, x) = (self.row(look(o, 1), 3 * n)?, self.row(look(o, 3), n)?);
-        let mut i = self.at(PIECE);
-        while i < n && self.take(price::ADD) {
-            let v = self.load(x + l * i);
-            self.store(t + l * i, &v);
-            i += 1;
-        }
-        while i >= n && i < 3 * n && self.take(price::OP) {
-            let (by, end) = if i < 2 * n { (look(o, 4), 2 * n) } else { (look(o, 5), 3 * n) };
-            let by = self.operand(by).pre_mul();
-            while i < end && self.take(price::PRE) {
-                let v = Ext3::pre_mul_apply(&by, self.load(t + l * (i % n)));
-                self.store(t + l * i, &v);
-                i += 1;
-            }
-            if i < end {
-                break;
-            }
-        }
-        self.set(PIECE, if i == 3 * n { 0 } else { i });
-        Ok(i == 3 * n)
-    }
-
     /// [`op::ROUNDS`]: the polynomial of each round in Newton's form at the nodes `0, 1, ..` of the base field, whose first two
     /// coefficients are its value at 0 and the claim. `PIECE`: rounds done.
     #[inline(never)]
@@ -1173,22 +1147,36 @@ impl<'a, H: Keccak256Oracle> Machine<'a, H> {
         s
     }
 
-    /// [`op::CONSTANTS`]. `PIECE`: units of the entry done.
+    /// `v` times the weight of `side`: one for the first, the operands `o[at]` and `o[at + 1]` for the second and third.
+    #[inline(always)]
+    fn sided(&self, v: Ext3, side: u16, o: &[u16], at: usize) -> Ext3 {
+        match side {
+            0 => v,
+            1 => times(&v, &self.operand(look(o, at))),
+            _ => times(&v, &self.operand(look(o, at + 1))),
+        }
+    }
+
+    /// [`op::CONSTANTS`]. `PIECE`: units of the entry done. The register after the sum's has what is added up of the side under way.
     #[inline(never)]
     fn constants(&mut self, o: &[u16]) -> Step<bool> {
         let (b, start, end) = self.entry(look(o, 2) as usize)?;
-        let (dst, places, bits) = (self.row(look(o, 1), 1)?, self.row(look(o, 3), 0)?, self.row(look(o, 4), 64)?);
+        let (dst, rows, bits) = (self.row(look(o, 1), 2)?, self.row(look(o, 3), 0)?, self.row(look(o, 4), 64)?);
+        let side_at = dst + LIMBS;
         let mut i = start + self.at(PIECE);
         if i == start {
             self.store(dst, &Ext3::ZERO);
+            self.store(side_at, &Ext3::ZERO);
         }
+        let (mut total, mut side) = (self.load(dst), self.load(side_at));
+        let mut acc = [0u64; 5];
         while i < end {
             let e = &b[i..];
-            let n = e[4] as usize;
-            if !self.take(price::OP + price::MUL + price::TERM * (64 + n) as u64) {
+            let (head, n) = (e[0], e[5] as usize);
+            if !self.take(price::OP + price::PRODUCT + price::MUL + price::TERM * (64 + n) as u64) {
                 break;
             }
-            let mut c = e[..4].iter().rev().fold(0, |w, u| w << 16 | *u as u64);
+            let mut c = e[1..5].iter().rev().fold(0, |w, u| w << 16 | *u as u64);
             let mut s = Ext3::ZERO;
             let mut at = bits;
             while c != 0 {
@@ -1197,42 +1185,58 @@ impl<'a, H: Keccak256Oracle> Machine<'a, H> {
                 }
                 (c, at) = (c >> 1, at + LIMBS);
             }
-            let v = self.load(dst) ^ times(&s, &self.sum_at(places, &e[5..5 + n]));
-            self.store(dst, &v);
-            i += 5 + n;
+            product(&mut acc, &s, &self.sum_at(rows, &e[6..6 + n]));
+            if head >> 11 & 1 == 1 {
+                total ^= self.sided(side ^ ext3_combine(acc), head >> 8 & 3, o, 5);
+                (side, acc) = (Ext3::ZERO, [0; 5]);
+            }
+            i += 6 + n;
         }
+        self.store(dst, &total);
+        self.store(side_at, &(side ^ ext3_combine(acc)));
         self.set(PIECE, if i >= end { 0 } else { i - start });
         Ok(i >= end)
     }
 
-    /// [`op::ROWS`]. `PIECE`: units of the entry done.
+    /// [`op::ROWS`]. `PIECE`: units of the entry done. The two registers after the sum's have what is added up of the shift and of the
+    /// side under way.
     #[inline(never)]
     fn rows(&mut self, o: &[u16]) -> Step<bool> {
         let (b, start, end) = self.entry(look(o, 2) as usize)?;
         let l = LIMBS;
         let row = |i: usize| self.row(look(o, i), 0);
-        let (dst, places, words, shifts) = (self.row(look(o, 1), 1)?, row(3)?, row(4)?, row(5)?);
+        let (dst, rows, words, shifts) = (self.row(look(o, 1), 3)?, row(3)?, row(4)?, row(5)?);
+        let (shift_at, side_at) = (dst + l, dst + 2 * l);
         let mut i = start + self.at(PIECE);
         if i == start {
-            self.store(dst, &Ext3::ZERO);
+            for at in [dst, shift_at, side_at] {
+                self.store(at, &Ext3::ZERO);
+            }
         }
+        let (mut total, mut shift, mut side) = (self.load(dst), self.load(shift_at), self.load(side_at));
+        let mut acc = [0u64; 5];
         while i < end {
             let e = &b[i..];
-            let (word, n, total) = (e[0] as usize, e[1] as usize, e[2] as usize);
-            if !self.take(price::OP + price::MUL + price::PRODUCT * n as u64 + price::TERM * total as u64) {
+            let (head, key, n) = (e[0], e[1] as usize, e[2] as usize);
+            let (end_side, end_shift) = (head >> 11 & 1 == 1, head >> 12 & 1 == 1);
+            if !self.take(price::OP + price::PRODUCT + price::TERM * n as u64 + price::MUL * (u64::from(end_side) + u64::from(end_shift))) {
                 break;
             }
-            let (mut acc, mut at) = ([0u64; 5], 3);
-            for _ in 0..n {
-                let (shift, k) = ((e[at] & 0xff) as usize, (e[at] >> 8) as usize);
-                let s = self.sum_at(places, &e[at + 1..at + 1 + k]);
-                product(&mut acc, &s, &self.load(shifts + l * shift));
-                at += 1 + k;
+            let (x, y) = if head >> 10 & 1 == 1 { (rows, words) } else { (words, rows) };
+            product(&mut acc, &self.sum_at(y, &e[3..3 + n]), &self.load(x + l * key));
+            if end_side {
+                shift ^= self.sided(side ^ ext3_combine(acc), head >> 8 & 3, o, 6);
+                (side, acc) = (Ext3::ZERO, [0; 5]);
             }
-            let v = self.load(dst) ^ times(&ext3_combine(acc), &self.load(words + l * word));
-            self.store(dst, &v);
-            i += at;
+            if end_shift {
+                total ^= times(&shift, &self.load(shifts + l * (head & 0xff) as usize));
+                shift = Ext3::ZERO;
+            }
+            i += 3 + n;
         }
+        self.store(dst, &total);
+        self.store(shift_at, &shift);
+        self.store(side_at, &(side ^ ext3_combine(acc)));
         self.set(PIECE, if i >= end { 0 } else { i - start });
         Ok(i >= end)
     }

@@ -104,11 +104,11 @@ inductive Kind where
   | rounds
   /-- Rounds `(c0, c2)` of degree 2, likewise. -/
   | quads
-  /-- The rows' weights in the three sides (`TransparentRows.places`). -/
-  | places
-  /-- The constants of a region's rows (`TransparentRows.constants`). -/
+  /-- The constants of a region's rows, by side (`TransparentRows.constants`): the `eq` of each row, `params[0]` of them, that of
+  each bit of a word, and the weights of the second and third sides. -/
   | constants
-  /-- The terms of a region's rows (`TransparentRows.weight`). -/
+  /-- The terms of a region's rows, by shift and side (`TransparentRows.weight`): the `eq` of each row, `params[0]` of them, that
+  of each word, `params[1]`, the forms of the shifts, and the weights of the second and third sides. -/
   | rows
   /-- `eq(x, i)` for each index `i` of `params`. -/
   | index
