@@ -10,7 +10,7 @@ import Dreggference.Evm.P3ExitSound
 `P3NativeOrdinary.progLayout addr (plan S) sb fb` is the contract the verifier calls for the
 ordinary gates of relation `S`: S03 as `P3NativeOrdinary.prog addr (plan s03)`
 (`progLayout _ _ 1104 1456`, deployed by `P3LocalLink`), ExitP as `progLayout _ (plan exitp) 984 1144`
-(deployed by `ExitP.linkAt` with the plan read from `ExitP.json`).
+(deployed by `ExitP.linkAt`).
 
 `s03_frame` and `exitp_frame` are about the bytes `EvmProg.compile` gives for that program, run by
 `Jaune.Frame.run` from the first byte on an empty stack: if the frame returns normally, its output
@@ -30,7 +30,7 @@ after the fetch returns those words), and `Tactics.hoare_to_jaune_run` (on
 `evmCompile_sound_jaune_exit`) carries the result to the bytes.
 
 Hypotheses, and who discharges them: `tight S = true` is evaluated on every build
-(`#assert_pinned_tape` in `P3GraphPins`); the
+(`P3Checks`); the
 lengths of the points and the call-data layout `Calldata` (the transcript's points and `gamma` as
 field elements, then the statement words, or for ExitP the 20 statement projections
 `exitWords pub`) are the calling verifier's; `hc`, `hCode` say the frame runs the compiled
@@ -330,8 +330,7 @@ theorem exitp_returns (ht : tight exitp = true) (u v : List F) (g : F)
 #assert_std_axioms exitp_returns
 
 /-- **ExitP, the whole program.** From an empty stack, `progLayout addr (plan exitp) 984 1144` (the
-`exit_ordinary` contract `ExitP.linkAt` deploys, its plan read from `ExitP.json`, which
-`P3GraphPins` compares with `exitJson` on every build) returns the packed words of the ordinary
+`exit_ordinary` contract `ExitP.linkAt` deploys) returns the packed words of the ordinary
 ExitP gates' constant and matrix reading, or halts exceptionally or reverts, whatever the code at
 `addr`, unless the tape `tape exitp` has an explicit Keccak-256 collision. -/
 theorem whole_exitp (ht : tight exitp = true) (u v : List F) (g : F)

@@ -5,7 +5,7 @@ import Dreggference.Evm.P3ExitSpec
 # The ExitP ordinary tape computes the ordinary gates' share of the ExitP program
 
 The ExitP counterpart of `P3OrdinarySound`. `P3OrdinaryTape.program exitp` is
-the operation list whose bytes `ExitP.json` carries as `ordinaryTape`. Its
+the operation list whose bytes `tape exitp` is. Its
 two result registers hold, at a transcript's gate point `u` (20 coordinates:
 6 bit, 10 row, 4 top), table point `v` (20: 6 bit, 14 word), `gamma` and a
 statement, the part of `P3ExitProgram.system basis pub`'s constant and of the

@@ -9,7 +9,7 @@ import Dreggference.Evm.P3NativePCS
 import Dreggference.Evm.P3NativeRegular
 import Dreggference.Evm.P3NativeOrdinary
 import Dreggference.Evm.P3OrdinaryTape
-import Dreggference.Evm.P3S03Forms
+import Dreggference.Evm.P3S03Key
 import Dreggference.Evm.P3NativeAir
 import Lean.Data.Json
 
@@ -30,21 +30,19 @@ def create (sender nonce : Nat) : Nat :=
   let tag := if nonce = 0 then 0x80 else nonce
   (keccak256Word ([0xd6, 0x94] ++ natToBytesBE 20 sender ++ [UInt8.ofNat tag])).toNat % (2^160)
 
-/-- The S03 key of the graph Lean compiles (`P3S03Forms.key`), so it changes
-with the graph. The crate's build compares the emitted `P3S03Graph.key` with
-`dreggference_p3::transfer_key`, and `deployment::Schedule::read` compares a
-schedule's key with it again. -/
-def vk : Nat := bytesToNatBE P3S03Forms.key.data.toList
+/-- The S03 key: it changes with the graph. -/
+def vk : Nat := P3S03Key.key
+
+/-- The program whose runtime is the bytes of `tape`, which an ordinary evaluator fetches. -/
+def bookOf (tape : ByteArray) : EvmProg :=
+  P3NativeOrdinary.book tape.size <| (List.range ((tape.size + 31) / 32)).map fun i =>
+    let chunk := tape.extract (32 * i) (32 * i + 32)
+    bytesToNatBE chunk.data.toList <<< (8 * (32 - chunk.size))
 
 def linkAt (deployer first : Nat) (router : NativePayment.Links → EvmProg) :
     Except String (List (String × EvmProg)) := do
   if first + 21 ≥ 128 then throw "the schedule needs nonces below 128"
   let addr := fun i => create deployer (first + i)
-  let tape := P3OrdinaryTape.tape P3OrdinaryTape.s03
-  let mut words := #[]
-  for i in [0:(tape.size+31)/32] do
-    let chunk := tape.extract (32*i) (32*i+32)
-    words := words.push (bytesToNatBE chunk.data.toList <<< (8*(32-chunk.size)))
   let pcs : P3NativePCS.Modules :=
     ⟨true, 21, 27, 22, 17, addr 0, addr 1, addr 2, addr 3, addr 4⟩
   let pool := create (addr 11) 1
@@ -56,7 +54,7 @@ def linkAt (deployer first : Nat) (router : NativePayment.Links → EvmProg) :
     ("constraints", P3NativeConstraints.prog 8),
     ("pcs", P3NativePCS.profile true pcs false),
     ("regular", P3NativeRegular.prog),
-    ("book", P3NativeOrdinary.book tape.size words.toList),
+    ("book", bookOf (P3OrdinaryTape.tape P3OrdinaryTape.s03)),
     ("ordinary", P3NativeOrdinary.prog (addr 7) (P3OrdinaryTape.plan P3OrdinaryTape.s03)),
     ("air", P3NativeAir.profile true vk (addr 6) (addr 8) 0),
     ("router", router ⟨pool, addr 9, addr 5, vk⟩),
@@ -76,7 +74,7 @@ def hex (bytes : List UInt8) : String :=
   let d := "0123456789abcdef".toList
   "0x" ++ String.ofList (bytes.flatMap fun b => [d[b.toNat / 16]!, d[b.toNat % 16]!])
 
-/-- What `eth-deploy` needs besides the programs: the chain, the deployer and its first nonce,
+/-- What a deployment needs besides the programs: the chain, the deployer and its first nonce,
     whether every delivery publishes the root, whether the ExitP modules follow, and the S03
     key the router and AIR are linked to. -/
 def schedule (chain deployer first : Nat) (atomic exitP : Bool) : Lean.Json :=

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build the Lake executable emit-pool5 and write one Ethereum deployment's
 # Lean-authored programs and schedule.json (see dreggference/lean/EmitPool5.lean):
-#   scripts/emit-pool5 exitp CHAIN DEPLOYER NONCE DIR [GRAPH]
+#   scripts/emit-pool5 exitp CHAIN DEPLOYER NONCE DIR
 #   scripts/emit-pool5 s03 CHAIN DEPLOYER NONCE DIR
 set -euo pipefail
 lean="$(cd "$(dirname "$0")/../dreggference/lean" && pwd)"

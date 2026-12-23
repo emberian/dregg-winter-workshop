@@ -3,20 +3,13 @@ import Dreggference.Evm.ExitP
 import Dreggference.Evm.Zku1SemVmVerifier
 
 /-! `emit-pool5`: write the Lean-authored programs of one Ethereum deployment and its
-`schedule.json` for `eth-deploy`, using the linkers Lake compiled and checked.
+`schedule.json`, using the linkers Lake compiled and checked.
 
-* `exitp CHAIN DEPLOYER NONCE DIR [GRAPH]`: atomic S03 with the ExitP router and modules, and
+* `exitp CHAIN DEPLOYER NONCE DIR`: atomic S03 with the ExitP router and modules, and
   the P12 kernel (`Zku1.zku1Prog`) the inference escrow calls.
 * `s03 CHAIN DEPLOYER NONCE DIR`: atomic S03 alone, for the local measurement harness.
-
-The S03 ordinary tape is compiled in Lean (`P3OrdinaryTape`). The default ExitP graph is read
-from this Lake project, found from the executable's own path (`.lake/build/bin/emit-pool5`). -/
+-/
 open Dreggference.Evm
-
-private def project : IO System.FilePath := do
-  let some root := (← IO.appPath).parent >>= (·.parent) >>= (·.parent) >>= (·.parent)
-    | throw (IO.userError "cannot locate the Lake project from the executable path")
-  return root
 
 private def digit (c : Char) : Option Nat :=
   if '0' ≤ c ∧ c ≤ '9' then some (c.toNat - '0'.toNat)
@@ -49,14 +42,10 @@ def main : List String → IO Unit
       pure (← number "chain id" chain, ← address deployer, ← number "nonce" nonce)
     emit dir (P3LocalLink.linkAtomic c d n)
       (P3LocalLink.schedule c d n true false)
-  | "exitp" :: chain :: deployer :: nonce :: dir :: graph => do
+  | ["exitp", chain, deployer, nonce, dir] => do
     let (c, d, n) ← IO.ofExcept do
       pure (← number "chain id" chain, ← address deployer, ← number "nonce" nonce)
-    let graph ← match graph with
-      | [] => pure ((← project) / "Dreggference" / "Evm" / "ExitP.json")
-      | [g] => pure (System.FilePath.mk g)
-      | _ => throw (IO.userError "expected at most one ExitP graph")
-    emit dir ((· ++ [("p12", Zku1.zku1Prog)]) <$> ExitP.linkAt c d n (← IO.FS.readBinFile graph))
+    emit dir ((· ++ [("p12", Zku1.zku1Prog)]) <$> ExitP.linkAt c d n)
       (P3LocalLink.schedule c d n true true)
   | _ => throw (IO.userError
-      "expected exitp CHAIN DEPLOYER NONCE DIR [GRAPH] or s03 CHAIN DEPLOYER NONCE DIR")
+      "expected exitp CHAIN DEPLOYER NONCE DIR or s03 CHAIN DEPLOYER NONCE DIR")

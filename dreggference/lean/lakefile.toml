@@ -93,13 +93,7 @@ name = "evm-read-slab"
 srcDir = "../research/evm-read"
 root = "Slab"
 
-# The S03 and ExitP graphs, tapes and gate-form digests, which the library build
-# compares with their definitions (Dreggference.Evm.P3GraphPins).
-[[lean_exe]]
-name = "emit-p3-graphs"
-root = "Dreggference.Evm.P3GraphsMain"
-
-# The S03 hiding checker on one packet's tape (p3_native_hiding::tests::s03_tape_at_a_fixed_seed):
+# The S03 hiding checker on one packet's tape (the format is in P3HidingRunMain.lean):
 # proposes a certificate, runs each check of acceptsPlan and prints its result and time.
 [[lean_exe]]
 name = "s03-hiding-check"
@@ -117,7 +111,7 @@ root = "D12RoomRust"
 name = "d12-ledger-vectors"
 root = "D12LedgerVectors"
 
-# The S03 and ExitP deployment programs and schedule.json that pool5-plan plans from
+# The S03 and ExitP deployment programs and their schedule.json
 # (scripts/emit-pool5). Run from this directory.
 [[lean_exe]]
 name = "emit-pool5"

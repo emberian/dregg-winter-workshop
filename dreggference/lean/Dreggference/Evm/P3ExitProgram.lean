@@ -26,8 +26,7 @@ graph's structure that every gate index is below 2^14 and every gate reads
 table words below 2^14, and `gates_nodup` that the gate indices are
 distinct (`lane_inj`: the cells of the round states are distinct, and the
 two dummy ports sit in the spare words 25 to 28 of other ports' cells), for
-every statement. `P3ExitGraph.fits` still checks the emitted graph on every
-build for the Rust reader's sake.
+every statement.
 -/
 namespace Dreggference.Evm.P3ExitProgram
 set_option autoImplicit false

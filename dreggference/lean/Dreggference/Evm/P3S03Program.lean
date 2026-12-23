@@ -24,8 +24,7 @@ No fact about the concrete graph is assumed. `layout` proves from the
 structure of the checkpoints that the copies fit before the statement gates
 (at most 384 of the 512 rows: only the eight capacity lanes of each port's
 first state can be copies), and `words_length` the matching fact for the
-rows. `P3S03Graph.fits` still checks the emitted graph on every build for the
-Rust reader's sake.
+rows.
 -/
 namespace Dreggference.Evm.P3S03Program
 set_option autoImplicit false

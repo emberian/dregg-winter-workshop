@@ -777,10 +777,6 @@ def planOf (n0 : Nat) (p : Program) : P3NativeOrdinary.Plan :=
     constantAt := p.constant
     matrixAt := p.matrix }
 
-def hex (b : ByteArray) : String :=
-  let d := "0123456789abcdef".toList
-  String.ofList (b.data.toList.flatMap fun x => [d[x.toNat / 16]!, d[x.toNat % 16]!])
-
 variable (S : Shape)
 
 def tape : ByteArray := encode (program S)
@@ -789,19 +785,6 @@ def pubStart : Nat := S.gammaNode + 1
 
 def fits : Bool := fitsOf S.inputCount (pubStart S) (program S)
 def plan : P3NativeOrdinary.Plan := planOf S.inputCount (program S)
-
-/-- The `ordinaryTape` and `ordinaryFields` entries a reader needs to run the
-tape: input count, prefix bytes, registers, the two bit-weight blocks,
-constant and matrix. -/
-def entriesJson : String :=
-  let prog := program S
-  let p := planOf S.inputCount prog
-  let fields := [p.n, p.first, p.slots, p.bits0, p.bits1, p.constantAt, p.matrixAt]
-  "\"ordinaryTape\":\"" ++ hex (encode prog) ++ "\",\"ordinaryFields\":[" ++
-    ",".intercalate (fields.map toString) ++ "]"
-
-/-- The tape as the JSON object `dreggference-p3` reads. -/
-def json : String := "{" ++ entriesJson S ++ "}\n"
 
 /-- Every cheaper expression was accepted: each key has a proposal with the
 normal form of its plain sum, the scheduled program replays to the compiled
@@ -816,21 +799,5 @@ def tight : Bool :=
     p.2.norm = (keyNaive S key).norm
 
 end Emit
-
-open Lean Elab Command in
-/-- Compare `json` of a shape with the file `dreggference-p3` reads, and
-require `tight`. -/
-elab "#assert_pinned_tape " shape:ident path:str : command => do
-  let dir := (System.FilePath.mk (← getFileName)).parent.getD "."
-  let pinned ← IO.FS.readFile (dir / path.getString)
-  let s ← liftCoreM <| realizeGlobalConstNoOverload shape
-  let (got, ok) ← liftTermElabM <| unsafe do
-    let got ← Meta.evalExpr String (mkConst ``String) (mkApp (mkConst ``json) (mkConst s))
-    let ok ← Meta.evalExpr Bool (mkConst ``Bool) (mkApp (mkConst ``tight) (mkConst s))
-    pure (got, ok)
-  unless ok do
-    throwError "the ordinary tape fell back to an unoptimized expression or does not fit"
-  unless got == pinned do
-    throwError "the ordinary tape file differs from the compiled tape"
 
 end Dreggference.Evm.P3OrdinaryTape

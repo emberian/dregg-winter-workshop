@@ -471,12 +471,6 @@ dreggference/web/public/*.wasm
 /dsig-v2/crates/dsig-hypergraph/descriptors/clear_infer_nano.dsig.cbor
 
 # emit-all (dregg): written by scripts/emit-all, listed in scripts/artifacts.tsv
-/dreggference/lean/Dreggference/Evm/ExitP.json
-/dreggference/lean/Dreggference/Evm/ExitPForms.keccak
-/dreggference/lean/Dreggference/Evm/P3S03Forms.keccak
-/dreggference/lean/Dreggference/Evm/P3S03Graph.bin
-/dreggference/lean/Dreggference/Evm/P3S03Graph.key
-/dreggference/lean/Dreggference/Evm/P3S03Ordinary.json
 /dreggference/crates/dreggference-sdk/artifacts/evm/weth9_account_deep.pub
 /dreggference/crates/dreggference-sdk/artifacts/evm/weth9_account_deep.run
 /dreggference/crates/dreggference-sdk/artifacts/evm/weth9_account_deep.sec

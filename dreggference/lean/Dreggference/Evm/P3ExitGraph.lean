@@ -24,14 +24,9 @@ gates, written from the relation:
   20 and 21, the twelve statement equalities, and the initial states of ports
   22 and 23. Each initial-state row places the words of a hash preimage in a
   padded rate block (`frame`).
-* `k s` is the statement's projection `s` (`projections`). The emitted graph
-  carries `marker + s` in its place, and `dreggference-p3` substitutes
-  projection `s` of the request it proves or checks.
+* `k s` is the statement's projection `s` (`projections`).
 
-`json` writes `ExitP.json`, which `dreggference-p3` parses in `exit_plan.rs`
-and `p3_private_exit.rs`, and the ExitP linker in `ExitP.lean` reads. Its
-`ordinaryTape`, `ordinaryFields` and `extraKernel` entries (the EVM wiring
-schedule) are compiled from this graph in `P3ExitTape`.
+The EVM wiring schedule is compiled from this graph in `P3ExitTape`.
 
 ## Layout and the screen before release
 
@@ -97,7 +92,6 @@ def wordCount := 16384
 def maskAt := 15872
 def maskWords := 260
 def ordinaryAt := 15360
-def marker : Nat := 0xeeee000000000000
 
 /-! ## Keccak states -/
 
@@ -143,7 +137,7 @@ def roundRow (p r j : Nat) : SlabAndRow :=
     ((SlabLin.word (lane p (r + 1) j)).xor (bAt (lane p r) j)).xor
       (SlabLin.const (if j = 0 then rcAt p r else 0#64))⟩
 
-/-- Every round, port by port, in the order of the emitted `rounds`. -/
+/-- Every round, port by port, in order. -/
 def roundList : List (Nat × Nat) :=
   ([18, 19, 16, 17] ++ List.range 16 ++ [20, 21, 22, 23]).flatMap fun p =>
     (List.range (roundsOf p)).map (p, ·)
@@ -386,57 +380,19 @@ def gates (k : Nat → BitVec 64) : List (Nat × SlabAndRow) :=
 def Sat (pub : List (BitVec 64)) (table : Nat → BitVec 64) : Prop :=
   pub.length = 44 ∧ ∀ g ∈ gates (projections pub), g.2.Sat table
 
-/-! ## The emitted file -/
-
-/-- The graph `dreggference-p3` and the linker read: projection `s` is the
-constant `marker + s`. -/
-def emitted : Nat → BitVec 64 := fun s => BitVec.ofNat 64 (marker + s)
-
-def joinMap {α : Type} (f : α → String) (xs : List α) : String := ",".intercalate (xs.map f)
-
-def sideJson (l : SlabLin) : String :=
-  "[" ++ toString l.constWord.toNat ++ ",[" ++ joinMap (fun t : Nat × SlabShiftOp =>
-    "[" ++ ",".intercalate (toString t.1 :: t.2.bytes.map (toString ·.toNat)) ++ "]") l.terms ++ "]]"
-
-def rowJson (r : SlabAndRow) : String :=
-  "[" ++ sideJson r.a ++ "," ++ sideJson r.b ++ "," ++ sideJson r.c ++ "]"
-
-def roundJson (x : Nat × Nat) : String :=
-  "[[" ++ joinMap (fun j => toString (lane x.1 x.2 j)) (List.range 25) ++ "],[" ++
-    joinMap (fun j => toString (lane x.1 (x.2 + 1) j)) (List.range 25) ++ "]," ++
-    toString (rcAt x.1 x.2).toNat ++ "]"
-
-/-- Everything but the EVM wiring schedule. -/
-def graphJson : String :=
-  "{\"format\":\"Pool5/S03/private-dummy/528/experiment1\",\"words\":" ++ toString wordCount ++
-    ",\"maskAt\":" ++ toString maskAt ++ ",\"maskWords\":" ++ toString maskWords ++
-    ",\"ordinaryAt\":" ++ toString ordinaryAt ++ ",\"publicMarker\":" ++ toString marker ++
-    ",\"ordinary\":[" ++ joinMap rowJson (ordinary emitted) ++
-    "],\"rho\":[" ++ joinMap (fun l => toString (rhoOff l)) (List.range 25) ++
-    "],\"rounds\":[" ++ joinMap roundJson roundList ++ "]"
-
-/-- `ExitP.json`: the graph, then the entries of `schedule`, a JSON object. -/
-def json (schedule : String) : String :=
-  graphJson ++ "," ++ String.ofList ((schedule.toList.reverse.dropWhile Char.isWhitespace).reverse.drop 1)
-
 /-- Strictly increasing after sorting: no two gates share an index. -/
 def distinct (xs : List Nat) : Bool :=
   let a := xs.toArray.qsort (· < ·)
   (List.range (a.size - 1)).all fun i => a[i]! < a[i + 1]!
 
-/-- Everything the fixed-width fields, the gate ranges and the Rust reader
-rely on: 528 rounds and 724 rows, distinct gates below 2^14, terms that
-read table words outside the masks, fewer than 256 terms a side, and no
-constant of the graph that the reader would take for a projection. -/
+/-- 528 rounds and 724 rows, distinct gates below 2^14, and terms that read table words outside the
+masks. The statement enters only through constants (`ordinary_proj`), so this holds of every
+statement's gates when it holds of the zero statement's. -/
 def fits : Bool :=
-  let o := ordinary emitted
-  let literal := (ordinary fun _ => 0#64).flatMap fun r => [r.a, r.b, r.c]
-  let all := (gates emitted).flatMap fun g => [g.2.a, g.2.b, g.2.c]
-  roundList.length == 528 && o.length == 724 &&
-    distinct ((gates emitted).map (·.1)) &&
-    (gates emitted).all (fun g => g.1 < wordCount) &&
-    all.all (fun l => l.terms.length < 256 && l.terms.all fun t =>
-      t.1 < maskAt || (maskAt + maskWords ≤ t.1 && t.1 < wordCount)) &&
-    literal.all (fun l => l.constWord.toNat < marker || marker + 20 ≤ l.constWord.toNat)
+  let gs := gates fun _ => 0#64
+  roundList.length == 528 && (ordinary fun _ => 0#64).length == 724 &&
+    distinct (gs.map (·.1)) &&
+    gs.all fun g => g.1 < wordCount && [g.2.a, g.2.b, g.2.c].all fun l => l.terms.all fun t =>
+      t.1 < maskAt || (maskAt + maskWords ≤ t.1 && t.1 < wordCount)
 
 end Dreggference.Evm.P3ExitGraph

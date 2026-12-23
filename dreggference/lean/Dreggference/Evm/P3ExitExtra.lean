@@ -18,7 +18,7 @@ products marked by 1, at most 512 registers, result registers among them): from 
 inputs sit as `KIn` says, `extra plan` returns `word (val F off ^^^ rep (den 119 (opsOf plan) inp
 plan.offset)) ++ word (val F t2 ^^^ rep (den 119 (opsOf plan) inp plan.linearAt))`, or halts
 exceptionally. `kernel_fits` discharges `Fits` for `P3ExitTape.kernel` from `kernelTight`, which
-the build evaluates (`#assert_pinned_exit`), and `kernel_spec` composes with
+the build evaluates (`P3Checks`), and `kernel_spec` composes with
 `P3ExitTape.kernel_at_point`.
 -/
 
@@ -800,7 +800,7 @@ theorem kernel_dag : ∃ c m dag, kernelCompile.run {} = ((c, m), dag) ∧ Wf ke
   have := e₃.1
   exact ⟨w₃, by omega, l₃⟩
 
-/-- `kernelTight`, which the build evaluates (`#assert_pinned_exit`), gives `Fits kernel`. -/
+/-- `kernelTight`, which the build evaluates (`P3Checks`), gives `Fits kernel`. -/
 theorem kernel_fits (ht : kernelTight = true) : Fits kernel := by
   obtain ⟨c, m, dag, hK, w, hc, hm⟩ := kernel_dag
   have room : 119 + kernel.ops.length ≤ 512 := by

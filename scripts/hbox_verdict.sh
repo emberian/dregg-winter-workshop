@@ -92,7 +92,7 @@ lean_targets() {
 }
 
 # The jobs of scripts/artifacts.tsv a Lake project's own emitters write inside the project. Its modules
-# may compare those files with their definitions (Dreggference.Evm.P3GraphPins does), Git does not
+# may compare those files with their definitions, Git does not
 # hold them, and the sync keeps this tree's old copies: they are emitted before the project builds.
 lean_own_artifacts() {
   awk -F'\t' -v p="$1" '!/^#/ && $2 == "lean" && $3 == p {

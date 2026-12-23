@@ -19,12 +19,9 @@ The direct Pool5 transfer proves 2^16 word gates `a & b = c` over a table of
   each checkpoint lane whose word lives elsewhere, `publicGates` the 44
   statement words and `zeroGate` the shared zero.
 
-`encode` writes the part a prover or verifier cannot regenerate: constants,
-`address`, the copies and the relocated rows, in the `DRGBOOL1` layout that
-`dreggference-p3` parses in `p3_native_trace.rs`. `P3S03Graph.bin` beside
-this file holds those bytes. The crate includes that file and pins its digest,
-and `P3S03Pins` compares it with `encode` byte for byte on every build. The
-executable `emit-p3-graphs` writes it.
+`encode` is the part that determines the rest: constants, `address`, the copies and the
+relocated rows, in the `DRGBOOL1` layout. `P3LocalLink.vk`, the key the S03 router and AIR
+are linked to, hashes it.
 -/
 namespace Dreggference.Evm.P3S03Graph
 set_option autoImplicit false
@@ -118,7 +115,7 @@ def gates (pub : List (BitVec 64)) : List (Nat × SlabAndRow) :=
 def Sat (pub : List (BitVec 64)) (table : Nat → BitVec 64) : Prop :=
   pub.length = 44 ∧ ∀ g ∈ gates pub, g.2.Sat table
 
-/-! ## The pinned bytes -/
+/-! ## The bytes the key hashes -/
 
 def pushU16LE (buf : ByteArray) (v : Nat) : ByteArray :=
   (buf.push (UInt8.ofNat (v % 256))).push (UInt8.ofNat (v / 256 % 256))
@@ -138,7 +135,8 @@ def encode : ByteArray :=
   let buf := copies.foldl (fun acc c => pushU16LE (pushU16LE acc c.1) c.2) buf
   words.foldl encodeRow buf
 
-/-- Everything the fixed-width fields and the fixed gate ranges rely on. -/
+/-- Everything the fixed-width fields of `encode` and the fixed gate ranges rely on
+(evaluated by the build in `P3Checks`). -/
 def fits : Bool :=
   portCount == 48 && quarterWordCount == 6176 && copies.length == 384 &&
   glue.pubIoWords == List.range 44 && glue.mulRows.isEmpty && glue.shoutReads.isEmpty &&
@@ -146,19 +144,6 @@ def fits : Bool :=
   (List.range quarterWordCount).all (fun i => address i < 65536) &&
   ((List.range quarterWordCount).map address).eraseDups.length == quarterWordCount &&
   words.all fun r => [r.a, r.b, r.c].all fun l => l.terms.length < 256
-
-open Lean Elab Command in
-/-- Compare `encode` with the graph file the crate pins. -/
-elab "#assert_pinned_graph " path:str : command => do
-  let dir := (System.FilePath.mk (← getFileName)).parent.getD "."
-  let pinned ← IO.FS.readBinFile (dir / path.getString)
-  let (ok, got) ← liftTermElabM <| unsafe do
-    let ok ← Meta.evalExpr Bool (mkConst ``Bool) (mkConst ``fits)
-    let got ← Meta.evalExpr ByteArray (mkConst ``ByteArray) (mkConst ``encode)
-    pure (ok, got)
-  unless ok do throwError "the S03 graph does not fit its layout"
-  unless got.data == pinned.data do
-    throwError "the S03 graph is {got.size} bytes and differs from the pinned {pinned.size}"
 
 /-! ## What the gates say
 

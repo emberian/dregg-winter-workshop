@@ -120,36 +120,6 @@
         "reason": "`admit` is the binder name of the entry-admission predicate (`(admit : Entry \u2192 Prop)`), not the tactic."
       },
       {
-        "file": "dreggference/lean/Dreggference/Evm/P3ExitForms.lean",
-        "token": "unsafe",
-        "max": 1,
-        "reason": "Meta-level `liftTermElabM <| unsafe do` evaluation inside the file's pin-check command (reads the emitted bytes and compares them with the pinned file at elaboration); proves nothing."
-      },
-      {
-        "file": "dreggference/lean/Dreggference/Evm/P3ExitTape.lean",
-        "token": "unsafe",
-        "max": 1,
-        "reason": "Meta-level `liftTermElabM <| unsafe do` evaluation inside the file's pin-check command (reads the emitted bytes and compares them with the pinned file at elaboration); proves nothing."
-      },
-      {
-        "file": "dreggference/lean/Dreggference/Evm/P3OrdinaryTape.lean",
-        "token": "unsafe",
-        "max": 1,
-        "reason": "Meta-level `liftTermElabM <| unsafe do` evaluation inside the file's pin-check command (reads the emitted bytes and compares them with the pinned file at elaboration); proves nothing."
-      },
-      {
-        "file": "dreggference/lean/Dreggference/Evm/P3S03Forms.lean",
-        "token": "unsafe",
-        "max": 2,
-        "reason": "Meta-level `liftTermElabM <| unsafe ...` evaluation inside the file's two pin-check commands (`#assert_pinned_forms`, `#assert_pinned_key`: each reads a file and compares it with the pinned one at elaboration); proves nothing."
-      },
-      {
-        "file": "dreggference/lean/Dreggference/Evm/P3S03Graph.lean",
-        "token": "unsafe",
-        "max": 1,
-        "reason": "Meta-level `liftTermElabM <| unsafe do` evaluation inside the file's pin-check command (reads the emitted bytes and compares them with the pinned file at elaboration); proves nothing."
-      },
-      {
         "file": "panzk/lean/PanZk/Native/Words.lean",
         "token": "@[extern]",
         "max": 3,

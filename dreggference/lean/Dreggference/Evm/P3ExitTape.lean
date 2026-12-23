@@ -38,8 +38,6 @@ second and third from `P3ExitGraph`.
   proves from the dummy ports' rows. `kernelProposal` is the shorter
   expression the kernel evaluates, with each lane's weight formed once per
   side, accepted through `Form.checked` like the ordinary tape's proposals.
-
-`scheduleJson` is the EVM schedule `ExitP.json` carries after the graph.
 -/
 namespace Dreggference.Evm.P3ExitTape
 set_option autoImplicit false
@@ -250,41 +248,9 @@ def kernel : P3ExitRegular.Sparse :=
   let ((c, m), dag) := kernelCompile.run {}
   ⟨dag.ops.toList.map fun (k, a, b) => (if k then 1 else 0, a, b), c, m⟩
 
-/-- Both proposals were accepted and the kernel fits the 512 registers
-`ExitP.lean`'s reader allows. -/
+/-- Both proposals were accepted and the kernel fits its 512 registers. -/
 def kernelTight : Bool :=
   kernelProposal.1.norm = kernelNaive.1.norm &&
     kernelProposal.2.norm = kernelNaive.2.norm && kernelInputs + kernel.ops.length ≤ 512
-
-def kernelJson : String :=
-  let k := kernel
-  "{\"ops\":[" ++ ",".intercalate (k.ops.map fun (o, a, b) =>
-      "[" ++ toString o ++ "," ++ toString a ++ "," ++ toString b ++ "]") ++
-    "],\"offset\":" ++ toString k.offset ++ ",\"linear\":" ++ toString k.linearAt ++ "}"
-
-/-- The EVM schedule `ExitP.json` carries after the graph. -/
-def scheduleJson : String :=
-  "{" ++ entriesJson exitp ++ ",\"extraKernel\":" ++ kernelJson ++ "}\n"
-
-/-- `ExitP.json`. -/
-def exitJson : String := P3ExitGraph.json scheduleJson
-
-open Lean Elab Command in
-/-- Compare `exitJson` with the file `dreggference-p3` pins, and require the
-graph's `fits`, the ordinary tape's `tight` and `kernelTight`. -/
-elab "#assert_pinned_exit " path:str : command => do
-  let dir := (System.FilePath.mk (← getFileName)).parent.getD "."
-  let pinned ← IO.FS.readFile (dir / path.getString)
-  let (fit, ok, kernelOk, got) ← liftTermElabM <| unsafe do
-    let fit ← Meta.evalExpr Bool (mkConst ``Bool) (mkConst ``P3ExitGraph.fits)
-    let ok ← Meta.evalExpr Bool (mkConst ``Bool) (mkApp (mkConst ``tight) (mkConst ``exitp))
-    let kernelOk ← Meta.evalExpr Bool (mkConst ``Bool) (mkConst ``kernelTight)
-    let got ← Meta.evalExpr String (mkConst ``String) (mkConst ``exitJson)
-    pure (fit, ok, kernelOk, got)
-  unless fit do throwError "the ExitP graph does not fit its layout"
-  unless ok do throwError "the ExitP ordinary tape fell back to an unoptimized expression or does not fit"
-  unless kernelOk do throwError "the ExitP extra kernel is not accepted or too large"
-  unless got == pinned do
-    throwError "the ExitP graph is {got.length} characters and differs from the pinned {pinned.length}"
 
 end Dreggference.Evm.P3ExitTape
