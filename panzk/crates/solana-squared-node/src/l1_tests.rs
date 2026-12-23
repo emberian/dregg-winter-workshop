@@ -595,6 +595,7 @@ mod by_last_proof {
     use dsig_solana_wire::semvm::last_proof as at_l1;
     use panzk_zkvm::solana_squared::Deposit;
     use panzk_zkvm::solana_squared::step::l1::L1Proof;
+    use panzk_zkvm::solana_squared::step::last_wire::LastOpening;
     use std::time::Instant;
 
     const CHECKER: Address = [0xA5; 32];
@@ -618,6 +619,8 @@ mod by_last_proof {
         exits: [Exit; 1],
         checker: Vec<u8>,
         ledger_keys: [Keys; 2],
+        /// The batch as it was before it was proved.
+        batch: Batch,
     }
 
     impl Proved {
@@ -627,8 +630,8 @@ mod by_last_proof {
             let exits = [Exit::pay([0xE1; 32], 1_000_000)];
             let (n, ledger, ledger_keys) = step_net(|m| m.execution.clone());
             let b = batch(&n.manifest, &ledger, &ledger_keys, &exits[0].recipient);
-            let (proof, after) = b.prove_l1(Opening1::of_room(room), &counts, [5; 32]).unwrap();
-            Proved { n, proof, after, programs, exits, checker, ledger_keys }
+            let (proof, after) = b.clone().prove_l1(Opening1::of_room(room), &counts, [5; 32]).unwrap();
+            Proved { n, proof, after, programs, exits, checker, ledger_keys, batch: b }
         }
 
         /// A new L1 in the slot after the vault's first, whose vault names `key`, with the deposit the batch takes in, and the batch's header.
@@ -782,8 +785,9 @@ mod by_last_proof {
         assert_eq!(l.observe_vault().unwrap().state, p.after.commitment());
     }
 
-    /// A real batch in `large`, by its last proof and by the check of its proof, each with what it takes. `LAST_PROOF_ROOM` has the room's `lastproof.rows`,
-    /// `wired-17.plan`, and `last-proof.so`, the program for their commitment. The proof takes 33 GB.
+    /// A real batch in `large`, by its last proof and by the check of its proof, each with what it takes. The last proof is of the batch's proof on the
+    /// native wire (`LastOpening::ROOM`). `LAST_PROOF_ROOM` has the rows Lean emits for that proof's shape (`lastproof.rows`), `wired-18.plan`, and
+    /// `last-proof.so`, the program for their commitment. The last proof takes 26 GB.
     #[test]
     #[ignore = "the circuit of a room is too large for a test"]
     fn a_real_batch_both_ways() {
@@ -793,10 +797,13 @@ mod by_last_proof {
         let mut p = Proved::new("large", file("last-proof.so"));
         println!("{:.2?}: the batch and its proof", clock.elapsed());
         let clock = Instant::now();
-        let streams = p.proof.streams(&p.programs).unwrap();
-        println!("{:.2?}: its streams, of {:?} words", clock.elapsed(), streams.each_ref().map(Vec::len));
+        let counts = ROOMS.iter().find(|r| r.0 == "large").unwrap().1.counts().unwrap();
+        let (wire, after) = p.batch.clone().prove_last_wire(LastOpening::ROOM, &counts, [5; 32]).unwrap();
+        assert_eq!(after.commitment(), p.after.commitment(), "both proofs are of the batch");
+        let streams = wire.streams().unwrap();
+        println!("{:.2?}: its proof on the native wire and the streams, of {:?} words", clock.elapsed(), streams.each_ref().map(Vec::len));
         let clock = Instant::now();
-        let prover = LastProver::new(std::str::from_utf8(&file("wired-17.plan")).unwrap(), &file("lastproof.rows"), CHECKER).unwrap();
+        let prover = LastProver::new(std::str::from_utf8(&file("wired-18.plan")).unwrap(), &file("lastproof.rows"), CHECKER).unwrap();
         assert!(p.checker.windows(prover.commitment().len()).any(|w| w == prover.commitment()), "the program is of another circuit");
         println!("{:.2?}: the circuit's tree, once a room", clock.elapsed());
         let clock = Instant::now();
