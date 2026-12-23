@@ -8,8 +8,8 @@ import Dsig.Tactics.StdAxioms
 A mixture-of-experts receipt carries the exact products `Y = X Wᵀ`, and its verifier knows `X`. `rows_determine_weights`: rows of `X`
 that span determine `W`, whatever the proof hides. So hiding the block scales of a private `MXFP4` model (the leak that ePrint 2026/3228
 exploits, where a service publishes them as metadata) would not make such a receipt private: the products give away the weights, scales
-included (`tooth_scale_from_one_product`). A private model needs activations that stay committed, with the requantization proved under
-hidden scales (`Dsig.Infer.SingleHop.hiddenScale_requant_sound`).
+included (`tooth_scale_from_one_product`). A private model needs activations that stay committed, with every step on them proved: `Private`
+does it for a small network, and `Dsig.Infer.SingleHop.hiddenScale_requant_sound` is a requantization under hidden scales.
 -/
 
 namespace Dreggference.Moe.PublicRows

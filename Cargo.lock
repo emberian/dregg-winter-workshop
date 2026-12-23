@@ -2142,8 +2142,10 @@ name = "dreggference-moe-verify"
 version = "0.1.0"
 dependencies = [
  "dreggference-qwen-verify",
+ "dsig-binfield",
  "dsig-field",
  "dsig-projection",
+ "dsig-slab",
 ]
 
 [[package]]

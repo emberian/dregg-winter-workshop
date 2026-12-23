@@ -117,6 +117,12 @@ root = "D12LedgerVectors"
 name = "emit-pool5"
 root = "EmitPool5"
 
+# A routed MXFP4 network with private weights (Dreggference.Moe.Private), for dreggference-moe-verify:
+# `emit-moe-private EXPERTS FEATURES ACTIVATIONS FILE`.
+[[lean_exe]]
+name = "emit-moe-private"
+root = "EmitMoePrivate"
+
 # The Flappy DREGGon run attestation circuit (Dreggference.FlappyRunSlabEmit) that
 # flappy-dreggon/wasm loads:
 # `emit-flappy-run ../flappy-dreggon/wasm/descriptors/flappy_run_v1.slbc`.

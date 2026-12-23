@@ -8,5 +8,7 @@ description = "Receipts for a window of requests through routed MXFP4 expert blo
 
 [dependencies]
 dreggference-qwen-verify = { path = "../dreggference-qwen-verify" }
+dsig-binfield = { path = "../../../dsig-v2/crates/dsig-binfield" }
 dsig-field = { path = "../../../dsig-v2/crates/dsig-field" }
 dsig-projection = { path = "../../../dsig-v2/crates/dsig-projection" }
+dsig-slab = { path = "../../../dsig-v2/crates/dsig-slab" }

@@ -14,7 +14,7 @@
 //!   weights, one opening of each group of matrices.
 //! * The activations are in the receipt in the clear. Weights that must stay private cannot be proved
 //!   this way: `d` independent rows of `X` and `Y = X W^T` determine `W`
-//!   (`Dreggference.Moe.PublicRows.rows_determine_weights`).
+//!   (`Dreggference.Moe.PublicRows.rows_determine_weights`). [`private`] is for those.
 //!
 //! The blocks have no attention. A request is one vector, or in a hybrid network, whose blocks have a recurrent
 //! memory ([`memory`]), one token of the window's sequence.
@@ -23,5 +23,6 @@
 
 pub mod memory;
 pub mod net;
+pub mod private;
 pub mod receipt;
 pub mod screen;

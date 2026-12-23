@@ -18,6 +18,7 @@ import Dreggference.Moe.Window
 import Dreggference.Moe.Receipt
 import Dreggference.Moe.PublicRows
 import Dreggference.Moe.Memory
+import Dreggference.Moe.Private
 import Dreggference.Evm.VaultRefine
 import Dreggference.Evm.PikkuFoldMulKat
 import Dreggference.Evm.GuardKat
