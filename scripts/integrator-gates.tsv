@@ -446,3 +446,4 @@ ssq34-treasury	panzk-zkvm	test:solana_squared_e2e	-	treasury::l1_admits	heavy	-	
 webgpu	dsig-binfield	lib	-	pcs::code_device::tests	light	-	-
 authmesh	dsig-mldsa	lib	-	-	light	-	-
 mesh-market	dregg-belt	lib	std	-	light	-	-
+ssq33-routed-spends	panzk-zkvm	lib	-	solana_squared::routed_nullifiers solana_squared::shielded_amm::tests	light	-	--nocapture
