@@ -1,53 +1,31 @@
-//! Maliciously Secure General-`(t, N)` Homomorphic `Ring71` Collaborative Prover (`coOuterLab71`).
+//! A collaborative prover over `Ring71` (`coOuterLab71`): `N` seats (`2 <= N <= 256`) hold additive
+//! shares of a bounded integer, binary, ternary or gated witness and make one receipt that any
+//! single verifier checks ([`verify_co_outerlab71`]).
 //!
-//! Enables `N` mutually distrustful principals (`2 <= N <= 256`, privacy threshold `1 <= t < N`,
-//! including dishonest majority `t = N - 1`) holding secret-shared bounded integer, binary,
-//! ternary, or gated-payload witnesses (`dreggference` layer activations and `CircuitPsi` outputs)
-//! to collaboratively produce **one** standalone `< 64 KiB` (`SecurityTier::Standard128`,
-//! `beta_BKZ >= 499`, `>= 128.2`-bit quantum / `145.7`-bit classical Core-SVP) zero-knowledge
-//! `Ring71` receipt verifiable by any standard single verifier (`0`-of-`N` public soundness +
-//! `t`-of-`N` insider zero-knowledge + external HVZK) with **zero MPC hashes** in commitment
-//! aggregation (`t_x = sum_i t_{x, i} mod p61`).
+//! **What this file is.** The prover's arithmetic and messages, run for all seats by one function.
+//! [`prove_co_outerlab71`] takes every seat's share, and its network object holds every seat's MAC keys
+//! and deals the Beaver triples and random bits in the clear. The receipt, its verifier and their
+//! soundness do not depend on that. Hiding the witness from the seats does: it needs the seats
+//! apart, with a transport and an offline phase, and neither is here. The fault argument of
+//! [`prove_co_outerlab71_audited`] makes one seat deviate so that tests can see it named.
 //!
-//! # Five Ring-SIS Collaborative-SNARK Cryptanalytic Guardrails Enforced
-//!
-//! 1. **Zero Mod-`p61` Carry Wraparound (`CO_OUTERLAB_LIMBS = 4`, `CO_OUTERLAB_LIMB_BITS = 11`):**
-//!    Additive witness shares use 40-bit bounded integer smudging (`[-2^40, 2^40]`) across a
-//!    telescoping cycle (`[w]_0 = w + s_1`, `[w]_i = s_{i+1} - s_i`, `[w]_{N-1} = -s_{N-1}`), so
-//!    every share fits inside `4` balanced base-`2^11` limbs (`|[w]_i| <= 8.79e12 < 2^43`) and
-//!    `44 + log2(N) < 61` guarantees the exact integer sum `sum_{i=0}^{N-1} [w]_i = w` over `Z`
-//!    with **zero `mod p61` carry wraparound** across all `N <= CO_OUTERLAB_MAX_SEATS = 256` (and
-//!    algebraically up to `2^16 = 65_536`).
-//! 2. **Zero `FastBool` on Private Witness Shares:**
-//!    `FastBool` (`ePrint 2026/3264`) publishes `160` unmasked integer linear projections
-//!    `y = T * w` plus Hamming `weight`, leaking linear functionals of private shares. `coOuterLab71`
-//!    never invokes `FastBool`; range and gate constraints (`BooleanActivation`,
-//!    `TernaryActivation`, `HadamardGatedPayload`) run inside a Libra-masked `eq(tau, x)` sumcheck
-//!    paired with a Schnorr-polynomial masked final evaluation gate and `LNP-Lite` Module-LWE
-//!    trace-masked `Ring71` `coeff_dual` equations, leaking **zero** unmasked projections.
-//! 3. **Multi-Party Box-Sum / Rejection-Abort Side-Channel Immunity:**
-//!    Instead of naive per-seat box sums (which leak via discrete Irwin-Hall non-flatness) or
-//!    clear-open rejection retries (which leak secret share signs on out-of-box aborts), seats
-//!    evaluate a preprocessed single-box `Rabbit` (`GF(p61)` full-field bit-masked) + randomized
-//!    zero-test (`[lambda_box] * [bad_count] == 0`) **MPC pre-open bound check** before opening
-//!    any coordinate of `z = y + c * x`. Only the 1-bit `accept` outcome (whose probability
-//!    `(2A / (2 M_box))^D` is statistically independent of `x`) is revealed before opening `z`,
-//!    and accepted `z` is **exact `0`-distance uniform** on `[-A, A - 1]^D`.
-//! 4. **Gadget `G^{-1}` Non-Linearity Guard (`mlwe_hiding` Before `G^{-1}`):**
-//!    Because `G^{-1}(sum_i t_i) != sum_i G^{-1}(t_i)`, every seat blinds its Tier-1 `Ring71`
-//!    commitment share `t_{x, i} = A_x x_{msg, i} + A_bl e_{x, i}` with `mlwe_hiding_min_blinders`
-//!    short `Ring71` blinders (`[-7, 8]`, sized for `kappa_1 + 3` rows at `tier`) and exchanges
-//!    anti-rushing commitments `com(t_{x, i})` *before* summing `t_x = sum_i t_{x, i}` and
-//!    applying public `G^{-1}(t_x)` into `u_x = B_0 * G^{-1}(t_x)`.
-//! 5. **`ePrint 2025/1026` Pre-Opening Witness Gate & Per-Round Identifiable-Abort IT-MACs:**
-//!    - **Mandatory Pre-Opening Witness Gate:** Evaluates all gate and linear-claim residuals via
-//!      authenticated `Ext5` Beaver triples and checks `[lambda] * [R_batch] == 0` (`lambda`
-//!      uniform on `Ext5^*`, soundness error `<= 1 / p61^5 < 2^-304`, zero residual-magnitude
-//!      leakage) **before** opening `0` commitments or `0` sumcheck rounds!
-//!    - **Grief-Repellent Pairwise BDOZ `Ext5` IT-MACs:** Every multi-party opening commits shares
-//!      and tags before reveal and verifies pairwise `Ext5` IT-MACs against pre-committed verifier
-//!      keys `com_key[verifier][prover]`, raising `CoOuterLabError::IdentifiableAbort { culprit }` on
-//!      any tampering seat while blaming any corrupt verifier that attempts a false accusation.
+//! 1. **Shares.** Each scalar is shared additively over `GF(p61)`, all shares but one uniform
+//!    ([`share_witness`]), so any `N - 1` of them are uniform whatever the witness
+//!    (Lean `Dsig.Crypto.CoOuterLab71.additive_shares_hide`). A seat commits to the [`GENERAL_LIMBS`]
+//!    balanced base-`2^11` digits of its share. Digits recompose to the shares and the shares to the
+//!    witness modulo `p61`, which is all the relations need (`share_digits_recompose`); the witness's
+//!    size is proved by range bits, not by the size of the shares.
+//! 2. **No projection of a share is published.** `FastBool` would publish 160 integer projections of
+//!    the witness, so ranges and gates go through a masked sum-check and masked trace equations.
+//! 3. **One box.** The masked opening `z = y + c x` is checked to lie in its box before any of its
+//!    coordinates is opened; only whether it does is revealed, at a rate that does not depend on `x`,
+//!    and an accepted `z` is uniform on the box. The mask `y` is shared as the witness is.
+//! 4. **Blinded commitments.** `G^{-1}` of a sum is not the sum of the `G^{-1}`, so the seats' tier-1
+//!    commitments are summed first; each carries [`mlwe_hiding_min_blinders`] short blinders.
+//! 5. **The relation is checked before anything is opened**, by one random combination of its
+//!    residuals (after ePrint 2025/1026), and every opening is committed first and checked against
+//!    pairwise `Ext5` MACs under committed keys, so a deviation names its seat and a false accusation
+//!    names the accuser.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -71,31 +49,18 @@ use crate::outer_lab::{
 use crate::params::{DECOMP_BITS, DECOMP_INF, GENERAL_LIMBS, LEAF_SCALARS_PER_RING, balanced_coverage};
 use crate::ring71::{
     DEG71, RING71_WIRE_BYTES, Ring71Acc, Ring71Coeff, Ring71Ntt, SecurityTier,
-    add_mul_deg2_acc, decompose_balanced71_into, digit_pow2, dot71, exact_decomp_params,
+    add_mul_deg2_acc, centered_fp, decompose_balanced71_into, digit_pow2, dot71, exact_decomp_params,
     fp_from_signed, fp_from_small, mul_deg2_71, sample_chal71_for_tier, sample_deg2_71,
     sample_uniform71, sis_rank_ring71_for_tier,
 };
 
-/// Number of balanced base-`2^11` limbs per witness scalar share (`4 * 11 = 44` bits).
-pub const CO_OUTERLAB_LIMBS: usize = 4;
-/// Bit-width of each balanced witness share limb (`11` bits, digits in `[-1023, 1024]`).
+/// Balanced base-`2^11` digits of a share, enough for every element of `GF(p61)`.
+pub const CO_OUTERLAB_LIMBS: usize = GENERAL_LIMBS;
+/// Bit width of a digit, which lies in `[-1023, 1024]`.
 pub const CO_OUTERLAB_LIMB_BITS: u32 = DECOMP_BITS;
-/// Statistical smudging bit-width (`40` bits) on telescoping integer witness shares.
-pub const CO_OUTERLAB_SMUDGE_BITS: u32 = 40;
-/// Half-width `2^40` of each telescoping smudging draw `s_k in [-2^40, 2^40]`.
-pub const CO_OUTERLAB_SMUDGE_BOUND: i64 = 1i64 << CO_OUTERLAB_SMUDGE_BITS;
-/// Realistic maximum committee seat count `256` (`<= 2^16` algebraic non-wrap ceiling, keeping
-/// pairwise BDOZ key/commitment state under `8 MiB`).
+/// Largest committee.
 pub const CO_OUTERLAB_MAX_SEATS: usize = 256;
-/// Algebraic non-wraparound seat ceiling `2^16 = 65_536` (`N * balanced_coverage(11, 4) < (p61 - 1) / 2`).
-pub const CO_OUTERLAB_ALGEBRAIC_NONWRAP_SEATS: usize = 1usize << 16;
-/// Exact maximum representable share magnitude `balanced_coverage(11, 4) = 8_791_795_956_735`.
-pub const CO_OUTERLAB_SHARE_MAX: i64 = balanced_coverage(CO_OUTERLAB_LIMB_BITS, CO_OUTERLAB_LIMBS) as i64;
-const _: () = assert!(CO_OUTERLAB_SHARE_MAX == 8_791_795_956_735);
-const _: () = assert!(
-    (CO_OUTERLAB_ALGEBRAIC_NONWRAP_SEATS as u128) * (CO_OUTERLAB_SHARE_MAX as u128) < ((P - 1) / 2) as u128
-);
-/// Maximum absolute witness scalar allowed alongside 40-bit telescoping smudging inside 4 limbs.
+/// Largest witness scalar the 32 range bits certify.
 pub const CO_OUTERLAB_MAX_WITNESS_ABS: u64 = 1u64 << 30;
 /// Number of boolean subset-sum range bits (`2^5 = 32`) certifying `|w[x]| <= max_abs` (`max_abs <= 2^30`).
 pub const CO_OUTERLAB_RANGE_LOG_BITS: usize = 5;
@@ -107,7 +72,7 @@ pub const CO_OUTERLAB_TRACE_LAMBDA: usize = 3;
 /// Maximum pre-open single-box trials (`32` trials -> `<= 5` bits RO union-bound loss, covered by `C_{30, 11}`).
 pub const CO_OUTERLAB_MAX_BOX_TRIALS: u8 = 32;
 /// Wire format version tag for [`CoOuterLabReceipt`].
-pub const CO_OUTERLAB_WIRE_VERSION: u8 = 1;
+pub const CO_OUTERLAB_WIRE_VERSION: u8 = 2;
 
 const DOMAIN_KEY_COM: u8 = 0x51;
 const DOMAIN_OPEN_COM: u8 = 0x52;
@@ -332,13 +297,6 @@ fn uniform_u64_below(rng: &mut XofRng, n: u64) -> u64 {
     }
 }
 
-/// Unbiased uniform signed integer in `[-bound, bound]`.
-fn uniform_i64_sym(rng: &mut XofRng, bound: u64) -> i64 {
-    let span = 2u128 * (bound as u128) + 1;
-    debug_assert!(span <= u64::MAX as u128);
-    (uniform_u64_below(rng, span as u64) as i128 - bound as i128) as i64
-}
-
 /// Unbiased uniform signed integer in half-open power-of-two shifted box `[-bound, bound - 1]`.
 fn uniform_i64_half_open(rng: &mut XofRng, bound: u64) -> i64 {
     debug_assert!(bound > 0 && bound <= (u64::MAX / 2));
@@ -355,58 +313,53 @@ fn sample_nonzero_ext5(rng: &mut XofRng) -> Ext5 {
     }
 }
 
-/// One seat's 40-bit-smudged additive integer witness share (`4` balanced base-`2^11` limbs,
-/// exact integer sum across all `N` seats with **zero `mod p61` carry wraparound**).
+/// One seat's additive share of the witness over `GF(p61)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CoOuterLabWitnessShare {
     pub seat: usize,
+    /// The coalition size the committee claims privacy against. Any `N - 1` shares are uniform, so
+    /// every `threshold_t < num_seats` holds of the shares.
     pub threshold_t: usize,
     pub num_seats: usize,
-    /// Exact signed integer share `[w]_seat` with `|[w[k]]_seat| <= CO_OUTERLAB_SHARE_MAX`.
-    pub values: Vec<i64>,
+    pub values: Vec<Fp>,
 }
 
 impl CoOuterLabWitnessShare {
-    /// Decompose `self.values` into `CO_OUTERLAB_LIMBS = 4` balanced base-`2^11` digit vectors in
-    /// `[-1023, 1024]`, returning `Err(CoOuterLabError::InvalidWitness)` if any share exceeds 4 limbs.
-    pub fn decompose_4_limbs(&self) -> Result<[Vec<i16>; CO_OUTERLAB_LIMBS], CoOuterLabError> {
-        let m = self.values.len();
-        let mut limbs: [Vec<i16>; CO_OUTERLAB_LIMBS] = core::array::from_fn(|_| vec![0i16; m]);
+    /// The balanced base-`2^11` digits of each value's centered representative, by digit.
+    pub fn digits(&self) -> [Vec<i16>; CO_OUTERLAB_LIMBS] {
+        let mut limbs: [Vec<i16>; CO_OUTERLAB_LIMBS] = core::array::from_fn(|_| vec![0i16; self.values.len()]);
         for (k, &v) in self.values.iter().enumerate() {
-            if v.unsigned_abs() > CO_OUTERLAB_SHARE_MAX as u64 {
-                return Err(CoOuterLabError::InvalidWitness);
-            }
-            let mut cur = v;
-            for l in 0..CO_OUTERLAB_LIMBS {
+            let mut cur = centered_fp(v);
+            for limb in &mut limbs {
                 let (dig, next) = digit_pow2(cur, CO_OUTERLAB_LIMB_BITS);
-                debug_assert!((-DECOMP_INF + 1..=DECOMP_INF).contains(&dig));
-                limbs[l][k] = dig as i16;
+                limb[k] = dig as i16;
                 cur = next;
             }
-            if cur != 0 {
-                return Err(CoOuterLabError::InvalidWitness);
-            }
+            debug_assert_eq!(cur, 0);
         }
-        Ok(limbs)
+        limbs
     }
 }
 
-/// Share an integer witness `w` across `(t, N)` seats (`1 <= t < N <= 65_536`) using 40-bit
-/// telescoping integer smudging (`OS /dev/urandom` CSPRNG default), guaranteeing:
-/// 1. `sum_{i=0}^{N-1} shares[i].values[k] == witness[k]` **over `Z` (zero `mod p61` wraparound)**,
-/// 2. `|shares[i].values[k]| <= 2 * 2^40 + |witness[k]| <= CO_OUTERLAB_SHARE_MAX` (`4` base-`2^11` limbs),
-/// 3. Any coalition `C` of `|C| <= t` seats has statistical distance `<= (t + 1) |w - w'| / (2 * 2^40 + 1)`.
-pub fn share_witness_smudged40(
+/// `value` as `n` additive shares over `GF(p61)`, the first `n - 1` uniform.
+fn additive_shares(value: Fp, n: usize, rng: &mut XofRng) -> Vec<Fp> {
+    let mut out: Vec<Fp> = (1..n).map(|_| rng.fp()).collect();
+    out.push(out.iter().fold(value, |rest, &s| rest - s));
+    out
+}
+
+/// Shares an integer witness among `num_seats` seats with the operating system's randomness.
+pub fn share_witness(
     witness: &[i64],
     threshold_t: usize,
     num_seats: usize,
 ) -> Result<Vec<CoOuterLabWitnessShare>, CoOuterLabError> {
     let mut rng = co_outerlab_os_rng()?;
-    share_witness_smudged40_with_rng(witness, threshold_t, num_seats, &mut rng)
+    share_witness_with_rng(witness, threshold_t, num_seats, &mut rng)
 }
 
-/// Deterministic-RNG variant of [`share_witness_smudged40`] for reproducible KAT/audit tests.
-pub fn share_witness_smudged40_with_rng(
+/// [`share_witness`] with the caller's randomness.
+pub fn share_witness_with_rng(
     witness: &[i64],
     threshold_t: usize,
     num_seats: usize,
@@ -420,27 +373,18 @@ pub fn share_witness_smudged40_with_rng(
     {
         return Err(CoOuterLabError::Shape);
     }
+    if witness.iter().any(|w| w.unsigned_abs() > CO_OUTERLAB_MAX_WITNESS_ABS) {
+        return Err(CoOuterLabError::InvalidWitness);
+    }
+    let mut shares: Vec<_> = (0..num_seats)
+        .map(|seat| CoOuterLabWitnessShare { seat, threshold_t, num_seats, values: Vec::with_capacity(witness.len()) })
+        .collect();
     for &w in witness {
-        if w.unsigned_abs() > CO_OUTERLAB_MAX_WITNESS_ABS {
-            return Err(CoOuterLabError::InvalidWitness);
+        for (share, v) in shares.iter_mut().zip(additive_shares(fp_from_signed(w), num_seats, rng)) {
+            share.values.push(v);
         }
     }
-    let m = witness.len();
-    let mut seat_vals = vec![vec![0i64; m]; num_seats];
-    for (k, &wk) in witness.iter().enumerate() {
-        let mut prev_s = 0i64;
-        for seat in 0..(num_seats - 1) {
-            let next_s = uniform_i64_sym(rng, CO_OUTERLAB_SMUDGE_BOUND as u64);
-            seat_vals[seat][k] = if seat == 0 { wk + next_s } else { next_s - prev_s };
-            prev_s = next_s;
-        }
-        seat_vals[num_seats - 1][k] = -prev_s;
-    }
-    Ok(seat_vals
-        .into_iter()
-        .enumerate()
-        .map(|(seat, values)| CoOuterLabWitnessShare { seat, threshold_t, num_seats, values })
-        .collect())
+    Ok(shares)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -829,7 +773,7 @@ impl CoOuterLabShape {
 
     pub fn descriptor(&self, crs_seed: &[u8; 32]) -> Vec<u8> {
         let mut out = Vec::with_capacity(200);
-        out.extend_from_slice(b"coouterlab71/shape/v2");
+        out.extend_from_slice(b"coouterlab71/shape/v3");
         out.push(self.tier as u8);
         for v in [
             self.num_vars as u64,
@@ -2262,9 +2206,7 @@ fn build_trace_duals_and_targets<T: WordChannel>(
     };
     let lag_r: Vec<[Ext5; 5]> = z_star.iter().map(|&r| lagrange_deg_weights(r, sc_deg)).collect();
 
-    let radix4: [Fp; CO_OUTERLAB_LIMBS] =
-        core::array::from_fn(|l| Fp::new(1u64 << (CO_OUTERLAB_LIMB_BITS as usize * l)));
-    let radix6: [Fp; GENERAL_LIMBS] =
+    let radix: [Fp; GENERAL_LIMBS] =
         core::array::from_fn(|l| Fp::new(1u64 << (DECOMP_BITS as usize * l)));
     let aux_sc_vars = if rel.uses_range_bits() { shape.aux_sc_vars_max() } else { shape.num_vars };
     let aux_base = 5 * aux_sc_vars;
@@ -2332,7 +2274,7 @@ fn build_trace_duals_and_targets<T: WordChannel>(
         // 3. Convert `(w_fp, aux_fp, [range_fp])` into `shape.active_msg_rings(rel)` `Ring71Ntt` duals.
         let mut msg_duals = Vec::with_capacity(shape.active_msg_rings(rel));
         for l in 0..CO_OUTERLAB_LIMBS {
-            let rl = radix4[l];
+            let rl = radix[l];
             for blk in 0..shape.kw_rings {
                 let base = blk * LEAF_SCALARS_PER_RING;
                 let chunk: [Fp; LEAF_SCALARS_PER_RING] =
@@ -2341,7 +2283,7 @@ fn build_trace_duals_and_targets<T: WordChannel>(
             }
         }
         for l in 0..GENERAL_LIMBS {
-            let rl = radix6[l];
+            let rl = radix[l];
             for blk in 0..kaux_rel {
                 let base = blk * LEAF_SCALARS_PER_RING;
                 let chunk: [Fp; LEAF_SCALARS_PER_RING] =
@@ -2792,7 +2734,7 @@ pub fn verify_co_outerlab71(
 // ---------------------------------------------------------------------------------------------
 // Malicious `(t, N)` Collaborative Prover (`prove_co_outerlab71`).
 
-/// Pack `4` witness limb vectors (`[-1023, 1024]^M`), `5 * (num_vars + 5) + 8` auxiliary `Ext5`
+/// Pack the witness digit vectors (`[-1023, 1024]^M`), `5 * (num_vars + 5) + 8` auxiliary `Ext5`
 /// masks, and optional `32 * M` `Fp` range-bit shares into `shape.active_msg_rings(rel)` rings.
 fn pack_seat_msg_rings(
     shape: &CoOuterLabShape,
@@ -3027,18 +2969,14 @@ pub fn prove_co_outerlab71_audited(
         return Err(CoOuterLabError::Shape);
     }
 
-    // Guardrail 1: Decompose every seat's 40-bit-smudged share into `4` balanced base-`2^11` limbs.
-    let mut seat_limbs = Vec::with_capacity(num_seats);
-    for sh in shares {
-        seat_limbs.push(sh.decompose_4_limbs()?);
-    }
+    let seat_limbs: Vec<_> = shares.iter().map(CoOuterLabWitnessShare::digits).collect();
 
     let mut sid = [0u8; 32];
     rng.fill(&mut sid);
     let stmt_digest = compute_statement_digest(params, stmt);
     let mut bdoz = BdozNetwork::setup(sid, stmt_digest, num_seats, rng);
 
-    // Authenticate the 4 limb vectors in BDOZ and linearly reconstruct `w_auth = sum_l 2^{11 l} limb_l`.
+    // Authenticate the digit vectors in BDOZ and linearly reconstruct `w_auth = sum_l 2^{11 l} limb_l`.
     let limb_batches: [AuthBatch; CO_OUTERLAB_LIMBS] = core::array::from_fn(|l| {
         let sh_l: Vec<Vec<Ext5>> = (0..num_seats)
             .map(|i| seat_limbs[i][l].iter().map(|&d| Ext5::from_base(fp_from_small(d as i64))).collect())
@@ -3783,26 +3721,18 @@ pub fn prove_co_outerlab71_audited(
     for box_trial in 0..CO_OUTERLAB_MAX_BOX_TRIALS {
         telemetry.box_trials_run += 1;
 
-        // Preprocess ONE flat uniform box vector `Y in [-mask_half, mask_half - 1]^tot_coeffs`,
-        // shared across `num_seats` via 40-bit smudged integer shares (zero Irwin-Hall distortion!).
+        // One uniform box vector `Y in [-mask_half, mask_half - 1]^tot_coeffs`, shared as the witness is.
+        // (A sum of seats' own boxes would not be uniform.)
         let mut seat_y_rings = vec![vec![Ring71Coeff::ZERO; tot_rings]; num_seats];
         let mut y_coeff_shares = vec![vec![Ext5::ZERO; tot_coeffs]; num_seats];
         for r_idx in 0..tot_rings {
             let mh = if r_idx < s.msg_rings_for(rel) { s.mask_half } else { mh_narrow };
             for k in 0..DEG71 {
                 let y_val = uniform_i64_half_open(rng, mh);
-                let mut prev_s = 0i64;
-                for seat in 0..(num_seats - 1) {
-                    let next_s = uniform_i64_sym(rng, CO_OUTERLAB_SMUDGE_BOUND as u64);
-                    let share_int = if seat == 0 { y_val + next_s } else { next_s - prev_s };
-                    prev_s = next_s;
-                    let fp_v = fp_from_signed(share_int);
-                    seat_y_rings[seat][r_idx].0[k] = fp_v;
-                    y_coeff_shares[seat][r_idx * DEG71 + k] = Ext5::from_base(fp_v);
+                for (seat, share) in additive_shares(fp_from_signed(y_val), num_seats, rng).into_iter().enumerate() {
+                    seat_y_rings[seat][r_idx].0[k] = share;
+                    y_coeff_shares[seat][r_idx * DEG71 + k] = Ext5::from_base(share);
                 }
-                let last_fp = fp_from_signed(-prev_s);
-                seat_y_rings[num_seats - 1][r_idx].0[k] = last_fp;
-                y_coeff_shares[num_seats - 1][r_idx * DEG71 + k] = Ext5::from_base(last_fp);
             }
         }
         let y_coeff_auth = bdoz.authenticate_shares(y_coeff_shares);
@@ -3936,7 +3866,6 @@ pub fn prove_co_outerlab71_audited(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ring71::centered_fp;
 
     fn eval_claim_for(witness: &[i64], seed: u64) -> CoOuterLabLinearClaim {
         let mut rng = XofRng::from_seed([seed as u8; 32]);
@@ -3949,43 +3878,52 @@ mod tests {
     }
 
     #[test]
-    fn guardrail1_four_limb_smudged40_no_mod_p61_wraparound() {
-        // Verify exact integer sum == centered mod-p61 sum across `(1, 2)`, `(2, 3)`, `(3, 5)`, and `N = 64`.
+    fn digits_recompose_to_shares_and_shares_to_the_witness() {
         let mut rng = XofRng::from_seed([0x41; 32]);
-        let witness: Vec<i64> = (0..64).map(|i| ((i as i64 % 5) - 2) * 13_579).collect();
+        let mut witness: Vec<i64> = (0..64).map(|i| ((i as i64 % 5) - 2) * 13_579).collect();
+        witness[0] = CO_OUTERLAB_MAX_WITNESS_ABS as i64;
+        witness[1] = -witness[0];
+        let recompose = |limbs: &[Vec<i16>; CO_OUTERLAB_LIMBS], k: usize| -> Fp {
+            limbs.iter().enumerate().map(|(l, d)| fp_from_signed(d[k] as i64) * Fp::new(1 << (11 * l))).sum()
+        };
         for (t, n) in [(1, 2), (2, 3), (3, 5), (31, 64)] {
-            let shares = share_witness_smudged40_with_rng(&witness, t, n, &mut rng).unwrap();
+            let shares = share_witness_with_rng(&witness, t, n, &mut rng).unwrap();
             assert_eq!(shares.len(), n);
             for sh in &shares {
-                let limbs = sh.decompose_4_limbs().unwrap();
-                for k in 0..witness.len() {
-                    let mut recomp = 0i64;
-                    for l in 0..CO_OUTERLAB_LIMBS {
-                        assert!((limbs[l][k] as i64).abs() <= DECOMP_INF);
-                        recomp += (limbs[l][k] as i64) * (1i64 << (11 * l));
-                    }
-                    assert_eq!(recomp, sh.values[k]);
-                }
+                let limbs = sh.digits();
+                assert!(limbs.iter().flatten().all(|&d| (-DECOMP_INF + 1..=DECOMP_INF).contains(&(d as i64))));
+                assert!((0..64).all(|k| recompose(&limbs, k) == sh.values[k]));
             }
-            for (k, &wk) in witness.iter().enumerate() {
-                let exact_int_sum: i128 = shares.iter().map(|s| s.values[k] as i128).sum();
-                assert_eq!(exact_int_sum, wk as i128);
-                assert!(exact_int_sum.unsigned_abs() < (P / 2) as u128);
-                let mod_sum: Fp = shares.iter().map(|s| fp_from_signed(s.values[k])).sum();
-                assert_eq!(centered_fp(mod_sum) as i128, exact_int_sum);
+            for (k, &w) in witness.iter().enumerate() {
+                assert_eq!(shares.iter().map(|s| s.values[k]).sum::<Fp>(), fp_from_signed(w));
             }
         }
-        // Verify static worst-case `N = 2^16` 4-limb sum strictly below `(p61 - 1) / 2`.
-        let worst_n16 = (CO_OUTERLAB_MAX_SEATS as u128) * (CO_OUTERLAB_SHARE_MAX as u128);
-        assert!(worst_n16 < ((P - 1) / 2) as u128);
+        // The extreme representatives have digits too.
+        let ends = [Fp::new((P - 1) / 2), Fp::new(P.div_ceil(2)), Fp::new(P - 1), Fp::ZERO];
+        let share = CoOuterLabWitnessShare { seat: 0, threshold_t: 1, num_seats: 2, values: ends.to_vec() };
+        assert!((0..4).all(|k| recompose(&share.digits(), k) == ends[k]));
+    }
+
+    /// The first seat's share of the largest witness exceeds `p61 / 2` about as often as its share of
+    /// zero. (With integer shares of 40 random bits, `w = 2^30` showed in the top bits.)
+    #[test]
+    fn a_share_does_not_follow_the_witness() {
+        let mut rng = XofRng::from_seed([0x43; 32]);
+        let mut high = |w: i64| {
+            let shares = share_witness_with_rng(&vec![w; 1 << 14], 1, 2, &mut rng).unwrap();
+            shares.iter().map(|s| s.values.iter().filter(|v| v.value() > P / 2).count()).collect::<Vec<_>>()
+        };
+        for (a, b) in high(CO_OUTERLAB_MAX_WITNESS_ABS as i64).into_iter().zip(high(0)) {
+            assert!(a.abs_diff(1 << 13) < 512 && b.abs_diff(1 << 13) < 512, "{a} {b}");
+        }
     }
 
     #[test]
     fn collaborative_standard128_1of2_2of3_3of5_under_64kib_and_single_verifier() {
         let num_vars = 6; // 64 witness wires
         let params = CoOuterLabParams::setup_standard128(num_vars, 5, [0x71; 32]).unwrap();
-        // Verify `Standard128` shapes (`num_vars = 6, 8` -> `64..256` activations) stay `< 64 KiB`
-        // even under `OuterLab`'s conservative worst-case estimator, and live-prove `nv = 8` below!
+        // The estimate is a worst case: at 256 wires it is a little over 64 KiB, and the receipt
+        // proved below is under.
         for nv in [6, 8, 10] {
             let sh = CoOuterLabShape::standard128(nv, 5).unwrap();
             let est = sh.estimate_receipt_bytes(CoOuterLabRelation::BooleanActivation);
@@ -4000,7 +3938,7 @@ mod tests {
                 sh.out_digits,
                 sh.out_bits
             );
-            if nv <= 8 {
+            if nv == 6 {
                 assert!(est < 65_536, "Standard128 nv={nv} estimated {est} B >= 64 KiB");
             }
         }
@@ -4013,7 +3951,7 @@ mod tests {
             linear_claims: vec![eval_claim_for(&wit8, 19)],
         };
         let mut rng8 = XofRng::from_seed([0x28; 32]);
-        let shares8 = share_witness_smudged40_with_rng(&wit8, 2, 3, &mut rng8).unwrap();
+        let shares8 = share_witness_with_rng(&wit8, 2, 3, &mut rng8).unwrap();
         let (rec8, _) = prove_co_outerlab71_with_rng(&params8, &stmt8, &shares8, &mut rng8).unwrap();
         std::eprintln!(
             "coOuterLab71 (2, 3) Standard128 nv=8 live receipt: {} B ({:.2} KiB)",
@@ -4031,7 +3969,7 @@ mod tests {
 
         for (idx, (t, n)) in [(1usize, 2usize), (2, 3), (3, 5)].into_iter().enumerate() {
             let mut rng = XofRng::from_seed([0x10 + idx as u8; 32]);
-            let shares = share_witness_smudged40_with_rng(&witness, t, n, &mut rng).unwrap();
+            let shares = share_witness_with_rng(&witness, t, n, &mut rng).unwrap();
             let (receipt, tel) = prove_co_outerlab71_with_rng(&params, &stmt, &shares, &mut rng).unwrap();
 
             assert_eq!(tel.pre_open_chk, Some(Ext5::ZERO));
@@ -4081,7 +4019,7 @@ mod tests {
             relation: CoOuterLabRelation::TernaryActivation,
             linear_claims: vec![eval_claim_for(&trit_w, 77)],
         };
-        let trit_shares = share_witness_smudged40(&trit_w, 2, 3).unwrap();
+        let trit_shares = share_witness(&trit_w, 2, 3).unwrap();
         let trit_receipt = prove_co_outerlab71(&params, &trit_stmt, &trit_shares).unwrap();
         assert!(trit_receipt.wire_bytes() < 65_536);
         verify_co_outerlab71(&params, &trit_stmt, &trit_receipt).unwrap();
@@ -4102,7 +4040,7 @@ mod tests {
             linear_claims: vec![eval_claim_for(&psi_w, 93)],
         };
         let mut rng = XofRng::from_seed([0x88; 32]);
-        let psi_shares = share_witness_smudged40_with_rng(&psi_w, 3, 5, &mut rng).unwrap();
+        let psi_shares = share_witness_with_rng(&psi_w, 3, 5, &mut rng).unwrap();
         let (psi_receipt, _) = prove_co_outerlab71_with_rng(&params5, &psi_stmt, &psi_shares, &mut rng).unwrap();
         assert!(psi_receipt.wire_bytes() < 65_536);
         verify_co_outerlab71(&params5, &psi_stmt, &psi_receipt).unwrap();
@@ -4121,8 +4059,8 @@ mod tests {
         // BOTH must abort in Phase 0 with `commitments_opened == 0` and `sumcheck_rounds_opened == 0`!
         for delta in [2i64, 7i64] {
             let mut rng = XofRng::from_seed([0xA0 + delta as u8; 32]);
-            let mut shares = share_witness_smudged40_with_rng(&valid_w, 3, 5, &mut rng).unwrap();
-            shares[2].values[0] += delta;
+            let mut shares = share_witness_with_rng(&valid_w, 3, 5, &mut rng).unwrap();
+            shares[2].values[0] += fp_from_signed(delta);
             let mut tel = CoOuterLabTelemetry::default();
             let res = prove_co_outerlab71_audited(&params, &stmt, &shares, &mut rng, None, &mut tel);
             assert_eq!(res, Err(CoOuterLabError::InvalidWitness));
@@ -4141,7 +4079,7 @@ mod tests {
             linear_claims: Vec::new(),
         };
         let mut rng = XofRng::from_seed([0xB2; 32]);
-        let psi_shares = share_witness_smudged40_with_rng(&bad_psi, 2, 3, &mut rng).unwrap();
+        let psi_shares = share_witness_with_rng(&bad_psi, 2, 3, &mut rng).unwrap();
         let mut tel = CoOuterLabTelemetry::default();
         assert_eq!(
             prove_co_outerlab71_audited(&params, &psi_stmt, &psi_shares, &mut rng, None, &mut tel),
@@ -4175,7 +4113,7 @@ mod tests {
 
         for (idx, (fault, expected_culprit, expected_rounds)) in cases.into_iter().enumerate() {
             let mut rng = XofRng::from_seed([0xD0 + idx as u8; 32]);
-            let shares = share_witness_smudged40_with_rng(&witness, 3, 5, &mut rng).unwrap();
+            let shares = share_witness_with_rng(&witness, 3, 5, &mut rng).unwrap();
             let mut tel = CoOuterLabTelemetry::default();
             let res = prove_co_outerlab71_audited(&params, &stmt, &shares, &mut rng, Some(fault), &mut tel);
             assert_eq!(
@@ -4206,8 +4144,8 @@ mod tests {
         let s = &params.shape;
         let rel = stmt.relation;
         let m = s.num_scalars();
-        let shares = share_witness_smudged40_with_rng(witness, 1, 2, &mut rng).unwrap();
-        let seat_limbs: Vec<_> = shares.iter().map(|sh| sh.decompose_4_limbs().unwrap()).collect();
+        let shares = share_witness_with_rng(witness, 1, 2, &mut rng).unwrap();
+        let seat_limbs: Vec<_> = shares.iter().map(|sh| sh.digits()).collect();
 
         let aux_ext_len = s.aux_ext_len();
         let aux_base = 5 * s.aux_sc_vars_max();
@@ -4234,7 +4172,7 @@ mod tests {
         let mut bdoz = BdozNetwork::setup(sid, stmt_digest, 2, &mut rng);
 
         let w_sh: Vec<Vec<Ext5>> = (0..2)
-            .map(|i| shares[i].values.iter().map(|&v| Ext5::from_base(fp_from_signed(v))).collect())
+            .map(|i| shares[i].values.iter().map(|&v| Ext5::from_base(v)).collect())
             .collect();
         let w_auth = bdoz.authenticate_shares(w_sh);
         let b_sh: Vec<Vec<Ext5>> = (0..2)
@@ -4504,9 +4442,8 @@ mod tests {
                 let mh = if r_idx < s.msg_rings { s.mask_half } else { mh_narrow };
                 for k in 0..DEG71 {
                     let y_val = uniform_i64_half_open(&mut rng, mh);
-                    let s1 = uniform_i64_sym(&mut rng, CO_OUTERLAB_SMUDGE_BOUND as u64);
-                    let f0 = fp_from_signed(y_val + s1);
-                    let f1 = fp_from_signed(-s1);
+                    let f1 = rng.fp();
+                    let f0 = fp_from_signed(y_val) - f1;
                     seat_y_rings[0][r_idx].0[k] = f0;
                     seat_y_rings[1][r_idx].0[k] = f1;
                     y_coeff_shares[0][r_idx * DEG71 + k] = Ext5::from_base(f0);
@@ -4633,7 +4570,7 @@ mod tests {
             linear_claims: Vec::new(),
         };
         let mut rng = XofRng::from_seed([0xE1; 32]);
-        let shares_ok = share_witness_smudged40_with_rng(&valid_w1, 1, 2, &mut rng).unwrap();
+        let shares_ok = share_witness_with_rng(&valid_w1, 1, 2, &mut rng).unwrap();
         let (rec_ok, _) = prove_co_outerlab71_with_rng(&params, &stmt_b1, &shares_ok, &mut rng).unwrap();
         assert!(rec_ok.wire_bytes() < 65_536);
         verify_co_outerlab71(&params, &stmt_b1, &rec_ok).unwrap();
@@ -4643,7 +4580,7 @@ mod tests {
             relation: CoOuterLabRelation::BoundedLinearActivation { max_abs: 0 },
             linear_claims: Vec::new(),
         };
-        let shares_z = share_witness_smudged40_with_rng(&vec![0i64; 64], 1, 2, &mut rng).unwrap();
+        let shares_z = share_witness_with_rng(&vec![0i64; 64], 1, 2, &mut rng).unwrap();
         let (rec_z, _) = prove_co_outerlab71_with_rng(&params, &stmt_b0, &shares_z, &mut rng).unwrap();
         assert!(rec_z.wire_bytes() < 65_536);
         verify_co_outerlab71(&params, &stmt_b0, &rec_z).unwrap();
@@ -4653,7 +4590,7 @@ mod tests {
             relation: CoOuterLabRelation::BoundedLinearActivation { max_abs: 1u64 << 28 },
             linear_claims: vec![eval_claim_for(&wit28, 7)],
         };
-        let shares28 = share_witness_smudged40_with_rng(&wit28, 2, 3, &mut rng).unwrap();
+        let shares28 = share_witness_with_rng(&wit28, 2, 3, &mut rng).unwrap();
         let (rec28, _) = prove_co_outerlab71_with_rng(&params, &stmt28, &shares28, &mut rng).unwrap();
         assert!(rec28.wire_bytes() < 65_536);
         verify_co_outerlab71(&params, &stmt28, &rec28).unwrap();
@@ -4661,7 +4598,7 @@ mod tests {
         // 3. Negative aggregate-range counterexample: `num_vars = 6`, `(1, 2)`, `w[x] = 2` everywhere,
         //    `BoundedLinearActivation { max_abs: 1 }`, and `linear_claims = []` -> MUST REJECT with `0` commitments!
         let out_of_range_w2 = vec![2i64; 64];
-        let shares_w2 = share_witness_smudged40_with_rng(&out_of_range_w2, 1, 2, &mut rng).unwrap();
+        let shares_w2 = share_witness_with_rng(&out_of_range_w2, 1, 2, &mut rng).unwrap();
         let mut tel = CoOuterLabTelemetry::default();
         assert_eq!(
             prove_co_outerlab71_audited(&params, &stmt_b1, &shares_w2, &mut rng, None, &mut tel),
@@ -4673,7 +4610,7 @@ mod tests {
         // Also `max_abs = 0` with aggregate `w[0] = 1` and `linear_claims = []` -> MUST REJECT!
         let mut w_nonzero = vec![0i64; 64];
         w_nonzero[0] = 1;
-        let shares_nz = share_witness_smudged40_with_rng(&w_nonzero, 1, 2, &mut rng).unwrap();
+        let shares_nz = share_witness_with_rng(&w_nonzero, 1, 2, &mut rng).unwrap();
         let mut tel0 = CoOuterLabTelemetry::default();
         assert_eq!(
             prove_co_outerlab71_audited(&params, &stmt_b0, &shares_nz, &mut rng, None, &mut tel0),
@@ -4681,12 +4618,12 @@ mod tests {
         );
         assert_eq!(tel0.commitments_opened, 0);
 
-        // 4. `HadamardGatedPayload` aggregate payload overflow (`w_flag = 0, w_gated = 0`, valid 4-limb per-seat
+        // 4. `HadamardGatedPayload` aggregate payload overflow (`w_flag = 0, w_gated = 0`, per-seat
         //    shares summing to `CO_OUTERLAB_MAX_WITNESS_ABS + 5`, `linear_claims = []`) -> MUST REJECT!
         let mut base_had = vec![0i64; 64];
         base_had[16] = CO_OUTERLAB_MAX_WITNESS_ABS as i64;
-        let mut shares_had = share_witness_smudged40_with_rng(&base_had, 1, 2, &mut rng).unwrap();
-        shares_had[0].values[16] += 5; // individual share still << CO_OUTERLAB_SHARE_MAX, aggregate > 2^30!
+        let mut shares_had = share_witness_with_rng(&base_had, 1, 2, &mut rng).unwrap();
+        shares_had[0].values[16] += Fp::new(5);
         let stmt_had = CoOuterLabStatement {
             relation: CoOuterLabRelation::HadamardGatedPayload,
             linear_claims: Vec::new(),

@@ -13,7 +13,7 @@
 //!    (`evaluators_opened_cleartext_output == false`). Custodians apply the public ternary
 //!    projection matrix (`public_projection_matrix_seed`) locally on their shares (`0` wire bytes),
 //!    optionally extract ternary signs in MPC via a 30-bit authenticated ripple-borrow comparator,
-//!    lift shares from `F_p61` to 40-bit-smudged exact integers over `Z` (`0` mod-`p61` wraparound),
+//!    hand their additive `GF(p61)` shares to the collaborative prover as they are,
 //!    blind public linear claims with per-seat client-only one-time pads (`>= 416` bits / `>= 160`
 //!    bits of 1-honest-seat min-entropy via the Leftover Hash Lemma), and emit a standalone
 //!    `< 64 KiB` `Standard128` [`ConfidentialStapledReceipt`].
@@ -22,7 +22,7 @@
 //!    activations, or a tampered model/prompt/projection/output digest, standalone
 //!    [`verify_confidential_stapled_receipt`] rejects unconditionally.
 //! 3. **Grief-Repellent `IdentifiableAbort { culprit }` (`0` Leaked Sumcheck Rounds):**
-//!    Active tampering during the `Algebraic3` MPC pass, at the MPC-to-`coOuterLab71` share-lift seam,
+//!    Active tampering during the `Algebraic3` MPC pass, at the MPC-to-`coOuterLab71` seam,
 //!    or inside any phase of `coOuterLab71` pinpoints the deviating seat and aborts with `0` leaked
 //!    activations (and `0` sumcheck rounds opened on pre-sumcheck faults).
 
@@ -39,10 +39,10 @@ use dsig_field::rng::XofRng;
 use dsig_lattice_pcs::co_outerlab71::{
     CoOuterLabError, CoOuterLabFault, CoOuterLabLinearClaim, CoOuterLabParams, CoOuterLabReceipt, CoOuterLabRelation,
     CoOuterLabShape, CoOuterLabStatement, CoOuterLabTelemetry, CoOuterLabVerifyError, CoOuterLabWitnessShare,
-    CO_OUTERLAB_MAX_SEATS, CO_OUTERLAB_MAX_WITNESS_ABS, CO_OUTERLAB_SHARE_MAX, CO_OUTERLAB_SMUDGE_BOUND,
+    CO_OUTERLAB_MAX_SEATS,
     co_outerlab_os_rng, prove_co_outerlab71_audited, verify_co_outerlab71,
 };
-use dsig_lattice_pcs::ring71::{SecurityTier, centered_fp, fp_from_signed};
+use dsig_lattice_pcs::ring71::{SecurityTier, fp_from_signed};
 
 use crate::algebraic::{
     AlgebraicBonsaiModel, AlgebraicLayer, AlgebraicLayerMixer, AlgebraicPtq1Proj, EmbeddingStorage,
@@ -353,7 +353,7 @@ pub struct CoStapledTelemetry {
     pub co_outerlab: CoOuterLabTelemetry,
 }
 
-/// Adversarial fault-injection hooks across all three layers (MPC pass, handoff/lift seam, and `coOuterLab71`)
+/// Adversarial fault-injection hooks across all three layers (MPC pass, handoff seam, and `coOuterLab71`)
 /// plus `N`-of-`N` full-custodian collusion vectors for testing `0`-of-`N` public soundness.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CoStapledFault {
@@ -361,8 +361,6 @@ pub enum CoStapledFault {
     MpcPass(AlgebraicTamper),
     /// Custodian `seat` mutates its unopened `[h_final]_seat` share entering the weld seam.
     TamperHandoffHiddenShare { seat: usize },
-    /// Custodian `seat` corrupts its smudged-`Z` lift message `m_seat` (`F_p61 -> Z`).
-    TamperModToZLift { seat: usize },
     /// Custodian `seat` corrupts a boolean bit-decomposition share during MPC ternary sign extraction.
     TamperTernarySignBit { seat: usize },
     /// Custodian `seat` corrupts its share when opening the client-masked linear claim `c_out`.
@@ -1128,56 +1126,14 @@ fn mpc_extract_ternary_signs_and_client_pads(
     Ok(act_trits.concat(&pad_trits))
 }
 
-/// Zero-cleartext `F_p61 -> Z` 40-bit-smudged integer share lift producing `CoOuterLabWitnessShare`s
-/// with exact sum over `Z` (`0` mod-`p61` wraparound) and BDOZ consistency verification.
-fn lift_authenticated_shares_to_smudged_z(
-    bdoz: &mut SeamBdoz,
-    w_auth: &SeamAuthBatch,
-    threshold_t: usize,
-    rng: &mut XofRng,
-    lift_tamper_seat: Option<usize>,
-) -> Result<Vec<CoOuterLabWitnessShare>, CoStapledError> {
-    let n = bdoz.n;
-    let m = w_auth.len;
-    let smudge_bound = if n <= 8 {
-        CO_OUTERLAB_SMUDGE_BOUND as u64
-    } else {
-        ((CO_OUTERLAB_SHARE_MAX - CO_OUTERLAB_MAX_WITNESS_ABS as i64) / ((n - 1) as i64)) as u64
-    };
-
-    let mut z_vals = vec![vec![0i64; m]; n];
-    let mut eta_shares = vec![vec![Ext5::ZERO; m]; n];
-    for seat in 1..n {
-        for k in 0..m {
-            let eta = uniform_i64_sym(rng, smudge_bound);
-            z_vals[seat][k] = -eta;
-            eta_shares[seat][k] = Ext5::from_base(fp_from_signed(eta));
-        }
-    }
-    let eta_auth = bdoz.auth(eta_shares);
-    let masked_to_s0 = bdoz.open(
-        &w_auth.add(&eta_auth),
-        rng,
-        lift_tamper_seat,
-        "mod_to_z_smudged_lift",
-    )?;
-    for k in 0..m {
-        let fp = masked_to_s0[k].as_base().ok_or(CoStapledError::InvalidWitness)?;
-        z_vals[0][k] = centered_fp(fp);
-    }
-
-    // Verify BDOZ consistency `[w_auth] - sum_i [z_vals_i] == 0` before entering `co_outerlab71`.
-    let z_fp_shares: Vec<Vec<Ext5>> = (0..n)
-        .map(|i| z_vals[i].iter().map(|&v| Ext5::from_base(fp_from_signed(v))).collect())
-        .collect();
-    let z_auth = bdoz.auth(z_fp_shares);
-    bdoz.assert_zero_batch(&w_auth.sub(&z_auth), rng, "mod_to_z_consistency")?;
-
-    Ok(z_vals
-        .into_iter()
-        .enumerate()
-        .map(|(seat, values)| CoOuterLabWitnessShare { seat, threshold_t, num_seats: n, values })
-        .collect())
+/// The seats' shares of `w_auth` as the collaborative prover takes them. A share is an `Ext5` element
+/// whose coordinates past the first sum to zero over the seats, the witness being in `GF(p61)`.
+fn witness_shares(w_auth: &SeamAuthBatch, threshold_t: usize) -> Vec<CoOuterLabWitnessShare> {
+    let num_seats = w_auth.shares.len();
+    let first = |share: &[Ext5]| share.iter().map(|e| e.0[0]).collect();
+    (0..num_seats)
+        .map(|seat| CoOuterLabWitnessShare { seat, threshold_t, num_seats, values: first(&w_auth.shares[seat]) })
+        .collect()
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -1356,13 +1312,7 @@ fn prove_stapled_from_unopened_seats(
     let encrypted_client_output_commitment =
         compute_encrypted_output_commitment(&claim_targets, &client_ciphertext_digest);
 
-    // Lift `w_auth` to 40-bit-smudged integer `CoOuterLabWitnessShare`s (`0` cleartext openings!).
-    let lift_tamper = match fault {
-        Some(CoStapledFault::TamperModToZLift { seat }) => Some(seat),
-        _ => None,
-    };
-    let z_shares =
-        lift_authenticated_shares_to_smudged_z(&mut bdoz, &w_auth, threshold_t, rng, lift_tamper)?;
+    let z_shares = witness_shares(&w_auth, threshold_t);
 
     let crs_seed = derive_stapled_crs_seed(
         witness_mode,
@@ -2061,12 +2011,12 @@ mod tests {
             &rec.encrypted_client_output_commitment,
         );
         let params = CoOuterLabParams::setup_standard128(8, 3, crs_seed).unwrap();
-        let mut illegal_w = vec![1i64; 256];
-        illegal_w[0] = 2; // out of {-1, 0, +1}!
+        let mut illegal_w = vec![Fp::ONE; 256];
+        illegal_w[0] = Fp::TWO; // out of {-1, 0, +1}!
         let colluded_shares = vec![
             CoOuterLabWitnessShare { seat: 0, threshold_t: 2, num_seats: 3, values: illegal_w },
-            CoOuterLabWitnessShare { seat: 1, threshold_t: 2, num_seats: 3, values: vec![0; 256] },
-            CoOuterLabWitnessShare { seat: 2, threshold_t: 2, num_seats: 3, values: vec![0; 256] },
+            CoOuterLabWitnessShare { seat: 1, threshold_t: 2, num_seats: 3, values: vec![Fp::ZERO; 256] },
+            CoOuterLabWitnessShare { seat: 2, threshold_t: 2, num_seats: 3, values: vec![Fp::ZERO; 256] },
         ];
         let mut c_tel = CoOuterLabTelemetry::default();
         let stmt = CoOuterLabStatement { relation: CoOuterLabRelation::TernaryActivation, linear_claims: Vec::new() };
@@ -2091,7 +2041,6 @@ mod tests {
             (CoStapledFault::TamperHandoffHiddenShare { seat: 2 }, 2),
             (CoStapledFault::TamperTernarySignBit { seat: 1 }, 1),
             (CoStapledFault::TamperClientClaimOpen { seat: 0 }, 0),
-            (CoStapledFault::TamperModToZLift { seat: 2 }, 2),
             (CoStapledFault::CoOuterLab(CoOuterLabFault::TamperPreOpenGateShare { seat: 1 }), 1),
             (CoStapledFault::CoOuterLab(CoOuterLabFault::TamperTier1CommitReveal { seat: 0 }), 0),
             (CoStapledFault::CoOuterLab(CoOuterLabFault::SubstituteTier1Polynomial { seat: 2 }), 2),

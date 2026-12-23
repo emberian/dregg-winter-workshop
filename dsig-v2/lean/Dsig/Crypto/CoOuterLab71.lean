@@ -7,20 +7,17 @@ import Dsig.Prelude.CountingGame
 import Dsig.Prelude.ProbabilisticRelationalHoare
 
 /-!
-# `Dsig.Crypto.CoOuterLab71` — Mechanized Non-Wraparound, Homomorphic `Ring71` Commitment Aggregation, `pRHL` Smudging Drowning, `#tooth` `FastBool` Leakage Falsifier & `ePrint 2025/1026` Pre-Opening Gate Soundness
+# `Dsig.Crypto.CoOuterLab71`: what the collaborative `Ring71` prover's arithmetic guarantees
 
-Mechanizes the five cryptographic obligations of the malicious `(t, N)` homomorphic `Ring71`
-collaborative prover `coOuterLab71` (`dsig-v2/crates/dsig-lattice-pcs/src/co_outerlab71.rs`) with
-zero Mathlib, zero custom axioms, and complete proofs throughout:
+About `dsig-v2/crates/dsig-lattice-pcs/src/co_outerlab71.rs`, which runs all seats in one function;
+its header says what is missing for seats that do not trust each other.
 
-1. **4-Limb Base-`2^11` + 40-Bit Smudging Non-Wraparound Below `p61 = 2^61 - 2^54 + 1`:**
-   - `recompose4Limbs_natAbs_le`, `telescopingShare_exact_sum`, `telescopingShare_fits_coverage`:
-     telescoping 40-bit-smudged integer shares sum **identically** to `w` over `ℤ` and fit inside
-     `4` balanced base-`2^11` limbs (`≤ 8_791_795_956_735 < 2^43`).
-   - `no_mod_p61_wrap_of_bounded_shares`: for every `N ≤ 2^16 = 65_536` (covering the runtime cap
-     `coOuterLabProtocolMaxSeats = 256`) and any `N` 4-limb base-`2^11` shares,
-     `|∑_{i < N} [w]_i| < (p61 - 1) / 2` and the centered modulo-`p61` lift of
-     `∑_{i < N} ([w]_i mod p61)` equals the exact integer sum `∑_{i < N} [w]_i` (`0` wraparound!).
+1. **Shares and digits:**
+   - `additive_shares_sum`, `additive_shares_hide`: the seats' shares sum to the witness, and all but
+     one of them have a distribution that does not depend on it.
+   - `share_digits_recompose`, `six_digits_cover_p61`: the digits the seats commit to recompose to the
+     witness after the commitments are summed, and six digits reach every residue.
+   - `tooth_bounded_noise_share_leaks`: an integer share with bounded noise does depend on it.
    - `signed_subset_range_gate_sound`: boolean subset-sum range constraints `b_j (b_j - 1) = 0` and
      `w = ∑_{j < K} W_j b_j - maxAbs` with `∑ W_j = 2 · maxAbs` enforce `|w| ≤ maxAbs`.
 2. **Homomorphic `Ring71` Ajtai Commitment Aggregation, `pRHL` Smudging & Shifted-Box Conditioning:**
@@ -28,8 +25,8 @@ zero Mathlib, zero custom axioms, and complete proofs throughout:
      `LawfulCommRing R` (instantiating `Ring71 = Z_{p61}[X] / Φ_71(X)`),
      `∑_{i < N} (A · w_i) = A · (∑_{i < N} w_i)` and
      `∑_{i < N} (A_x w_i + A_bl e_i) = A_x (∑_i w_i) + A_bl (∑_i e_i)` (`0` MPC hashes).
-   - `smudging_drowning_prhl_triple`, `smudging_drowning_distinguisher_bound`, and
-     `smudging_drowning_40bit_frac_bound`: constructive `pRHL` coupling for 40-bit smudging.
+   - `smudging_drowning_prhl_triple`, `smudging_drowning_distinguisher_bound`: a `pRHL` coupling for
+     bounded noise, which `CuckooModuleBleRbe` uses.
    - `shifted_box_trial_prhl_zero_loss`, `shifted_box_accept_mass_eq`,
      `shifted_box_accept_prob_eq`, `conditionedShiftedBoxDist_mass_eq_trial_some_mass`, and
      `shifted_box_conditioned_prhl_zero_loss`: formalizes `Y ← [-M, M)`, shift `|δ| ≤ B`,
@@ -64,198 +61,140 @@ open Dsig.Prelude.CountingGame
 open Dsig.Prelude.ProbabilisticRelationalHoare
 open CommRingOps LawfulCommRing
 
-/-! ## 1. 4-Limb Base-`2^11` + 40-Bit Smudging Exact Integer-Sum Non-Wraparound Below `p61` -/
+/-! ## 1. Additive witness shares over a commutative ring, and their digits -/
 
 /-- Prime modulus `p61 = 2^61 - 2^54 + 1 = 2287828610704211969` of `Ring71 = Z_{p61}[X] / Φ_71(X)`. -/
 abbrev p61 : Nat := Dsig.Piop.p61
 
-/-- Centered lift half-modulus `(p61 - 1) / 2 = 1143914305352105984`. -/
-def halfP61 : Nat := 1143914305352105984
-
-theorem halfP61_eq : halfP61 = (p61 - 1) / 2 ∧ 2 * halfP61 + 1 = p61 := by
-  unfold halfP61 p61 Dsig.Piop.p61; decide
-
-/-- Witness share limb width (`11` bits) and count (`4` limbs = `44` bits). -/
-def coOuterLabLimbBits : Nat := 11
-def coOuterLabLimbs : Nat := 4
+/-- Magnitude bound of a balanced base-`2^11` digit. -/
 def coOuterLabLimbInf : Nat := 1024
-def coOuterLabSmudgeBound : Nat := 2 ^ 40
-def coOuterLabMaxWitnessAbs : Nat := 2 ^ 30
-def coOuterLabProtocolMaxSeats : Nat := 256
-def coOuterLabMaxSeats : Nat := 65536
 
-/-- Exact symmetric coverage `1023 * (2^44 - 1) / 2047 = 8_791_795_956_735` of 4 balanced base-`2^11`
-digits in `[-1023, 1024]`. -/
-def coOuterLabBalancedCoverage : Nat := 8791795956735
+/-- Six balanced base-`2^11` digits in `[-1023, 1024]` cover every centered residue modulo `p61`:
+`1023 (1 + 2^11 + ... + 2^55) ≥ (p61 - 1) / 2` (`CO_OUTERLAB_LIMBS`). -/
+theorem six_digits_cover_p61 : (p61 - 1) / 2 ≤ 1023 * ((2 ^ 66 - 1) / 2047) := by
+  unfold p61 Dsig.Piop.p61; decide
 
-theorem coOuterLabBalancedCoverage_eq :
-    coOuterLabBalancedCoverage = 1023 * (2 ^ 44 - 1) / 2047 := by
-  unfold coOuterLabBalancedCoverage; decide
+section AdditiveShares
 
-/-- Worst-case magnitude `1024 * (1 + 2^11 + 2^22 + 2^33) = 8_800_390_087_680` of any 4 digits
-with `|d_l| ≤ 1024`. -/
-def coOuterLab4LimbMax : Nat := 8800390087680
+variable {R : Type} [LawfulCommRing R]
 
-theorem coOuterLab4LimbMax_eq :
-    coOuterLab4LimbMax = coOuterLabLimbInf * (1 + 2 ^ 11 + 2 ^ 22 + 2 ^ 33) := by
-  unfold coOuterLab4LimbMax coOuterLabLimbInf; decide
+/-- `∑_{i < n} f i` in a commutative ring. -/
+def rsum : (n : Nat) → (Fin n → R) → R
+  | 0, _ => zero
+  | n + 1, f => add (rsum n fun i => f i.castSucc) (f (Fin.last n))
 
-/-- Recompose 4 base-`2^11` signed integer digits `(d₀, d₁, d₂, d₃)` over `ℤ`. -/
-def recompose4Limbs (d₀ d₁ d₂ d₃ : Int) : Int :=
-  d₀ + (2048 : Int) * d₁ + (4194304 : Int) * d₂ + (8589934592 : Int) * d₃
+theorem rsum_congr {n : Nat} {f g : Fin n → R} (h : ∀ i, f i = g i) : rsum n f = rsum n g := by
+  rw [show f = g from funext h]
 
-/-- Centered representative of `x mod p61` in `[-(p61 - 1)/2, (p61 - 1)/2]`. -/
-def centeredModP61 (x : Int) : Int :=
-  let r := x % (p61 : Int)
-  if r ≤ (halfP61 : Int) then r else r - (p61 : Int)
+private theorem add_add_add_comm' (a b c d : R) :
+    add (add a b) (add c d) = add (add a c) (add b d) := by
+  rw [add_assoc, ← add_assoc b c d, add_comm b c, add_assoc c b d, ← add_assoc a c]
 
-theorem recompose4Limbs_natAbs_le (d₀ d₁ d₂ d₃ : Int)
-    (h0 : d₀.natAbs ≤ coOuterLabLimbInf)
-    (h1 : d₁.natAbs ≤ coOuterLabLimbInf)
-    (h2 : d₂.natAbs ≤ coOuterLabLimbInf)
-    (h3 : d₃.natAbs ≤ coOuterLabLimbInf) :
-    (recompose4Limbs d₀ d₁ d₂ d₃).natAbs ≤ coOuterLab4LimbMax := by
-  unfold recompose4Limbs coOuterLab4LimbMax coOuterLabLimbInf at *
+theorem rsum_add : ∀ (n : Nat) (f g : Fin n → R),
+    rsum n (fun i => add (f i) (g i)) = add (rsum n f) (rsum n g)
+  | 0, _, _ => (zero_add zero).symm
+  | n + 1, f, g => by simp only [rsum]; rw [rsum_add n, add_add_add_comm']
+
+theorem rsum_zero : ∀ n : Nat, rsum n (fun _ => (zero : R)) = zero
+  | 0 => rfl
+  | n + 1 => by simp only [rsum]; rw [rsum_zero n, zero_add]
+
+/-- Changing one term by `d` changes the sum by `d`. -/
+theorem rsum_shift : ∀ (n : Nat) (f : Fin n → R) (j : Fin n) (d : R),
+    rsum n (fun i => if i = j then add (f i) d else f i) = add (rsum n f) d
+  | 0, _, j, _ => j.elim0
+  | n + 1, f, j, d => by
+    simp only [rsum]
+    by_cases hj : j = Fin.last n
+    · subst hj
+      have hne : ∀ i : Fin n, i.castSucc ≠ Fin.last n := fun i h => by
+        have hv := congrArg Fin.val h
+        simp only [Fin.val_castSucc, Fin.val_last] at hv
+        exact absurd hv (Nat.ne_of_lt i.isLt)
+      simp only [hne, ite_false, ite_true]
+      rw [add_assoc]
+    · have hlt : j.val < n := by
+        have h1 := j.isLt
+        have h2 : j.val ≠ n := fun h => hj (Fin.ext h)
+        omega
+      have hcast : ∀ i : Fin n, (i.castSucc = j) = (i = ⟨j.val, hlt⟩) := fun i => by
+        simp only [Fin.ext_iff, Fin.val_castSucc]
+      have hlast : ¬ Fin.last n = j := fun h => hj h.symm
+      simp only [hcast, hlast, ite_false]
+      rw [rsum_shift n (fun i => f i.castSucc) ⟨j.val, hlt⟩ d, add_assoc, add_comm d, ← add_assoc]
+
+/-- The shares of `w` among `m + 1` seats: the first `m` are the coins, the last is what is missing
+(`co_outerlab71.rs::additive_shares`). -/
+def additiveShare (m : Nat) (w : R) (s : Fin m → R) (i : Fin (m + 1)) : R :=
+  if h : i.val < m then s ⟨i.val, h⟩ else sub w (rsum m s)
+
+theorem additive_shares_sum (m : Nat) (w : R) (s : Fin m → R) :
+    rsum (m + 1) (additiveShare m w s) = w := by
+  have hfirst : rsum m (fun i => additiveShare m w s i.castSucc) = rsum m s :=
+    rsum_congr fun i => by simp [additiveShare, i.isLt]
+  have hlast : additiveShare m w s (Fin.last m) = sub w (rsum m s) := by simp [additiveShare]
+  simp only [rsum]
+  rw [hfirst, hlast, add_sub_cancel_left]
+
+/-- The coins that show every seat but `j` for the secret `w + d` what `s` shows it for `w`. -/
+def shiftCoins (m : Nat) (d : R) (j : Fin (m + 1)) (s : Fin m → R) : Fin m → R :=
+  fun i => if i.val = j.val then add (s i) d else s i
+
+/-- **All seats but one learn nothing.** For any two secrets and any seat `j` outside the
+coalition there is a bijection on the coins under which every other seat's share is the same. So
+over uniform coins the shares of any `N - 1` seats have one distribution whatever the witness; no
+bound on the witness is asked for and there is no statistical error. -/
+theorem additive_shares_hide (m : Nat) (w w' : R) (j : Fin (m + 1)) :
+    ∃ π ρ : (Fin m → R) → (Fin m → R),
+      (∀ s, ρ (π s) = s) ∧ (∀ s, π (ρ s) = s) ∧
+      ∀ s i, i ≠ j → additiveShare m w' (π s) i = additiveShare m w s i := by
+  refine ⟨shiftCoins m (sub w' w) j, shiftCoins m (neg (sub w' w)) j, ?_, ?_, ?_⟩
+  · intro s; funext i
+    by_cases h : i.val = j.val
+    · simp only [shiftCoins, h, ite_true]; rw [add_assoc, add_right_neg, add_zero]
+    · simp only [shiftCoins, h, ite_false]
+  · intro s; funext i
+    by_cases h : i.val = j.val
+    · simp only [shiftCoins, h, ite_true]; rw [add_assoc, add_left_neg, add_zero]
+    · simp only [shiftCoins, h, ite_false]
+  · intro s i hij
+    have hne : i.val ≠ j.val := fun h => hij (Fin.ext h)
+    by_cases hi : i.val < m
+    · simp only [additiveShare, hi, dite_eq_left, shiftCoins, hne, ite_false]
+    · have hjm : j.val < m := by have := i.isLt; have := j.isLt; omega
+      have hshift : rsum m (shiftCoins m (sub w' w) j s) = add (rsum m s) (sub w' w) := by
+        rw [← rsum_shift m s ⟨j.val, hjm⟩ (sub w' w)]
+        exact rsum_congr fun k => by simp only [shiftCoins, Fin.ext_iff]
+      simp only [additiveShare, hi, dite_eq_right, not_false_eq_true]
+      rw [hshift]
+      apply add_right_cancel (c := add (rsum m s) (sub w' w))
+      rw [sub_add_cancel, ← add_assoc, sub_add_cancel, add_sub_cancel_left]
+
+/-- **The committed digits open to the witness.** Seats commit to digits `d i l` of their shares,
+and the commitments are summed: the digits so committed recompose, in the ring, to the sum of the
+shares. Sums of digits may exceed the digit range and nothing here asks that they do not. -/
+theorem share_digits_recompose : ∀ (N L : Nat) (radix : Fin L → R) (d : Fin N → Fin L → R),
+    rsum L (fun l => mul (radix l) (rsum N fun i => d i l)) =
+      rsum N (fun i => rsum L fun l => mul (radix l) (d i l))
+  | 0, L, radix, _ => by
+    simp only [rsum]
+    exact (rsum_congr fun l => mul_zero (radix l)).trans (rsum_zero L)
+  | N + 1, L, radix, d => by
+    simp only [rsum]
+    rw [← share_digits_recompose N L radix, ← rsum_add]
+    exact rsum_congr fun l => left_distrib _ _ _
+
+end AdditiveShares
+
+/-- **An integer share with bounded noise does follow the witness.** With noise in `[-B, B]`, a
+seat that sees `w + s` tells `0` from `w` whenever the noise is above `B - w`: that is `w` of the
+`2 B + 1` coins, `2^-11` of them at `w = 2^30`, `B = 2^40`. -/
+theorem tooth_bounded_noise_share_leaks (B w : Nat) (hw : w ≤ 2 * B + 1) :
+    ∀ u : Fin (2 * B + 1), 2 * B + 1 - w ≤ u.val →
+      (B : Int) < ((u.val : Int) - B) + w ∧ ((u.val : Int) - B) + 0 ≤ B := by
+  intro u hu
+  have := u.isLt
   omega
-
-/-- Telescoping 40-bit-smudged `(t, N)` share (`N = m + 2 ≥ 2`):
-`[w]_0 = w + s_0`, `[w]_{k+1} = s_{k+1} - s_k` (`k < m`), `[w]_{m+1} = -s_m`. -/
-def telescopingShare (m : Nat) (w : Int) (s : Fin (m + 1) → Int) (i : Fin (m + 2)) : Int :=
-  if h0 : i.val = 0 then
-    w + s ⟨0, Nat.zero_lt_succ m⟩
-  else if hlast : i.val = m + 1 then
-    - s ⟨m, Nat.lt_succ_self m⟩
-  else
-    s ⟨i.val, by omega⟩ - s ⟨i.val - 1, by omega⟩
-
-private theorem telescoping_prefix_sum : ∀ (k m : Nat) (hk : k ≤ m) (w : Int) (s : Fin (m + 1) → Int),
-    qsumInt (k + 1) (fun j => telescopingShare m w s ⟨j.val, by omega⟩) =
-      w + s ⟨k, Nat.lt_succ_of_le hk⟩
-  | 0, m, _, w, s => by
-    simp [qsumInt, telescopingShare]
-  | k + 1, m, hk, w, s => by
-    have hk' : k ≤ m := Nat.le_of_succ_le hk
-    have ih := telescoping_prefix_sum k m hk' w s
-    rw [show qsumInt (k + 1 + 1) (fun j => telescopingShare m w s ⟨j.val, by omega⟩) =
-        qsumInt (k + 1) (fun j => telescopingShare m w s ⟨j.val, by omega⟩) +
-        telescopingShare m w s ⟨k + 1, by omega⟩ from rfl]
-    rw [ih]
-    unfold telescopingShare
-    have hne0 : ¬ (k + 1 = 0) := by omega
-    have hnelast : ¬ (k + 1 = m + 1) := by omega
-    simp only [hne0, hnelast, ↓reduceDIte]
-    have hidx : (⟨k + 1 - 1, by omega⟩ : Fin (m + 1)) = ⟨k, Nat.lt_succ_of_le hk'⟩ := by
-      apply Fin.ext; dsimp
-    rw [hidx]
-    omega
-
-/-- **Exact Integer Sum of Telescoping Smudged Shares (`telescopingShare_exact_sum`).** -/
-theorem telescopingShare_exact_sum (m : Nat) (w : Int) (s : Fin (m + 1) → Int) :
-    qsumInt (m + 2) (telescopingShare m w s) = w := by
-  have hstep : qsumInt (m + 2) (telescopingShare m w s) =
-      qsumInt (m + 1) (fun j => telescopingShare m w s ⟨j.val, by omega⟩) +
-      telescopingShare m w s ⟨m + 1, by omega⟩ := rfl
-  rw [hstep, telescoping_prefix_sum m m (Nat.le_refl m) w s]
-  unfold telescopingShare
-  have hne0 : ¬ (m + 1 = 0) := by omega
-  simp only [hne0, ↓reduceDIte]
-  omega
-
-/-- Every 40-bit-smudged telescoping share fits strictly inside `coOuterLabBalancedCoverage`
-(`4` balanced base-`2^11` limbs) for **all** `N = m + 2 ≥ 2`! -/
-theorem telescopingShare_fits_coverage (m : Nat) (w : Int) (s : Fin (m + 1) → Int)
-    (hw : w.natAbs ≤ coOuterLabMaxWitnessAbs)
-    (hs : ∀ k : Fin (m + 1), (s k).natAbs ≤ coOuterLabSmudgeBound)
-    (i : Fin (m + 2)) :
-    (telescopingShare m w s i).natAbs ≤ coOuterLabBalancedCoverage := by
-  have hsm : coOuterLabSmudgeBound = 1099511627776 := by unfold coOuterLabSmudgeBound; decide
-  have hmw : coOuterLabMaxWitnessAbs = 1073741824 := by unfold coOuterLabMaxWitnessAbs; decide
-  unfold telescopingShare
-  by_cases h0 : i.val = 0
-  · simp only [h0, ↓reduceDIte]
-    have h1 := hs ⟨0, Nat.zero_lt_succ m⟩
-    unfold coOuterLabBalancedCoverage at *
-    omega
-  · simp only [h0, ↓reduceDIte]
-    by_cases hlast : i.val = m + 1
-    · simp only [hlast, ↓reduceDIte]
-      have h1 := hs ⟨m, Nat.lt_succ_self m⟩
-      unfold coOuterLabBalancedCoverage at *
-      omega
-    · simp only [hlast, ↓reduceDIte]
-      have h1 := hs ⟨i.val, by omega⟩
-      have h2 := hs ⟨i.val - 1, by omega⟩
-      unfold coOuterLabBalancedCoverage at *
-      omega
-
-private theorem qsumInt_natAbs_le_sum : ∀ (n : Nat) (f : Fin n → Int),
-    (qsumInt n f).natAbs ≤ qsum n (fun i => (f i).natAbs)
-  | 0, _ => Nat.le_refl 0
-  | n + 1, f => by
-    simp only [qsumInt, qsum]
-    have htri := Int.natAbs_add_le (qsumInt n (fun i => f i.castSucc)) (f (Fin.last n))
-    have ih := qsumInt_natAbs_le_sum n (fun i => f i.castSucc)
-    omega
-
-private theorem qsumInt_emod_eq : ∀ (n : Nat) (M : Int) (f : Fin n → Int),
-    (qsumInt n (fun i => (f i) % M)) % M = (qsumInt n f) % M
-  | 0, M, _ => rfl
-  | n + 1, M, f => by
-    simp only [qsumInt]
-    rw [Int.add_emod, qsumInt_emod_eq n M (fun i => f i.castSucc),
-        Int.emod_emod, ← Int.add_emod]
-
-/-- Any integer `S` with `|S| ≤ halfP61` is recovered **identically** by `centeredModP61 S`
-with zero modular wraparound. -/
-theorem centeredModP61_of_natAbs_le_half (S : Int) (hS : S.natAbs ≤ halfP61) :
-    centeredModP61 S = S := by
-  unfold centeredModP61 p61 Dsig.Piop.p61 halfP61 at *
-  dsimp only
-  have hp : ((2287828610704211969 : Nat) : Int) = (2287828610704211969 : Int) := rfl
-  have hh : ((1143914305352105984 : Nat) : Int) = (1143914305352105984 : Int) := rfl
-  rw [hp, hh]
-  by_cases hnonneg : 0 ≤ S
-  · have hlt : S < 2287828610704211969 := by omega
-    have hmod : S % 2287828610704211969 = S := Int.emod_eq_of_lt hnonneg hlt
-    rw [hmod]
-    have hle : S ≤ 1143914305352105984 := by omega
-    simp [hle]
-  · have h1 : 0 ≤ S + 2287828610704211969 := by omega
-    have h2 : S + 2287828610704211969 < 2287828610704211969 := by omega
-    have hmod : S % 2287828610704211969 = S + 2287828610704211969 := by
-      have hm := Int.add_emod_right S (2287828610704211969 : Int)
-      rw [Int.emod_eq_of_lt h1 h2] at hm
-      exact hm.symm
-    rw [hmod]
-    have hnot : ¬ (S + 2287828610704211969 ≤ 1143914305352105984) := by omega
-    simp only [hnot, ↓reduceIte]
-    omega
-
-/-- **Guardrail 1 Main Theorem (`no_mod_p61_wrap_of_bounded_shares`).**
-For any seat count `N ≤ 2^16 = 65_536` and any `N` 4-limb base-`2^11` witness shares
-(`∀ i, |share i| ≤ coOuterLab4LimbMax`, covering both `coOuterLabBalancedCoverage` and `±1024` 4-limb
-digits):
-1. The exact integer sum `∑_{i < N} share_i` satisfies `|∑_{i < N} share_i| < (p61 - 1) / 2`, and
-2. The centered `mod p61` representative of the modular share sum `∑_{i < N} (share_i mod p61)`
-   is **identically equal** to the exact integer sum `∑_{i < N} share_i` (`0` wraparound!). -/
-theorem no_mod_p61_wrap_of_bounded_shares (N : Nat) (hN : N ≤ coOuterLabMaxSeats)
-    (share : Fin N → Int) (hBound : ∀ i : Fin N, (share i).natAbs ≤ coOuterLab4LimbMax) :
-    (qsumInt N share).natAbs < halfP61 ∧
-      centeredModP61 (qsumInt N (fun i => (share i) % (p61 : Int))) = qsumInt N share := by
-  have h1 : (qsumInt N share).natAbs ≤ qsum N (fun i => (share i).natAbs) :=
-    qsumInt_natAbs_le_sum N share
-  have h2 : qsum N (fun i => (share i).natAbs) ≤ N * coOuterLab4LimbMax :=
-    qsum_le_mul hBound
-  have h3 : N * coOuterLab4LimbMax ≤ coOuterLabMaxSeats * coOuterLab4LimbMax :=
-    Nat.mul_le_mul_right coOuterLab4LimbMax hN
-  have hlt : coOuterLabMaxSeats * coOuterLab4LimbMax < halfP61 := by
-    unfold coOuterLabMaxSeats coOuterLab4LimbMax halfP61
-    decide
-  have habs_lt : (qsumInt N share).natAbs < halfP61 := by omega
-  refine ⟨habs_lt, ?_⟩
-  unfold centeredModP61
-  rw [qsumInt_emod_eq N (p61 : Int) share]
-  exact centeredModP61_of_natAbs_le_half (qsumInt N share) (Nat.le_of_lt habs_lt)
 
 /-! ## 2. Homomorphic `Ring71` Ajtai Commitment Aggregation & `pRHL` Smudging Drowning -/
 
@@ -544,23 +483,6 @@ theorem smudging_drowning_distinguisher_bound (B Δ : Nat) (v₀ v₁ : Int)
     natAbsDiff ((smudgeDist B v₀).mass D) ((smudgeDist B v₁).mass D) ≤ Δ :=
   prhl_triple_distinguisher_bound (smudging_drowning_prhl_triple B Δ v₀ v₁ hDiff hΔ)
     D D (fun _ _ h => congrArg D h)
-
-/-- Concrete 40-bit smudging fractional distinguishing bound: for binary/ternary secrets
-`v₀, v₁ ∈ {-1, 0, 1}` (`|v₁ - v₀| ≤ 2`) and `B = 2^40`, distinguishing advantage is `≤ 2^-40`! -/
-theorem smudging_drowning_40bit_frac_bound (v₀ v₁ : Int)
-    (hDiff : (v₁ - v₀).natAbs ≤ 2) (D : Int → Bool) :
-    (⟨natAbsDiff ((smudgeDist coOuterLabSmudgeBound v₀).mass D)
-                 ((smudgeDist coOuterLabSmudgeBound v₁).mass D),
-      2 * coOuterLabSmudgeBound + 1, Nat.succ_pos (2 * coOuterLabSmudgeBound)⟩ : Frac) ≤
-      Frac.twoNeg 40 := by
-  have hΔ : 2 ≤ 2 * coOuterLabSmudgeBound + 1 := by
-    unfold coOuterLabSmudgeBound; omega
-  have hmass := smudging_drowning_distinguisher_bound coOuterLabSmudgeBound 2 v₀ v₁ hDiff hΔ D
-  rw [Frac.le_twoNeg_iff]
-  dsimp
-  have hmul := Nat.mul_le_mul_right (2 ^ 40) hmass
-  unfold coOuterLabSmudgeBound at *
-  omega
 
 /-- Reference uniform distribution on `[-(A : Int), (A : Int))` (`2 * A` equiprobable integers). -/
 def acceptedSingleBoxDist (A : Nat) : Dist (2 * A) Int :=
@@ -1367,16 +1289,15 @@ theorem ext5_pre_open_randomized_check_unconditional
 /-! ## 5. Standard-Axiom Audit (`propext`, `Classical.choice`, `Quot.sound` ONLY) -/
 
 #assert_std_axioms
-  recompose4Limbs_natAbs_le
-  telescopingShare_exact_sum
-  telescopingShare_fits_coverage
-  centeredModP61_of_natAbs_le_half
-  no_mod_p61_wrap_of_bounded_shares
+  six_digits_cover_p61
+  additive_shares_sum
+  additive_shares_hide
+  share_digits_recompose
+  tooth_bounded_noise_share_leaks
   homomorphic_ajtai_commit_sum
   homomorphic_blinded_ajtai_commit_sum
   smudging_drowning_prhl_triple
   smudging_drowning_distinguisher_bound
-  smudging_drowning_40bit_frac_bound
   shifted_box_trial_prhl_zero_loss
   shifted_box_accept_mass_eq
   shifted_box_accept_prob_eq

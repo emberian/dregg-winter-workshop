@@ -487,7 +487,7 @@ A committee that computed on shares often has to prove something about the resul
 
 `coOuterLab71` (`dsig-lattice-pcs/src/co_outerlab71.rs`) works with the lattice PCS over $"Ring"_(71) = ZZ_(p_(61))[X] \/ Phi_(71)(X)$. Because $p_(61)$ has order 70 modulo 71, $Phi_(71)$ is irreducible and the ring is the field $FF_(p_(61)^(70))$ (#link(<appC-mlwe-msis>)[Appendix C] covers Ajtai commitments). An Ajtai commitment is linear, so $N$ principals ($2 <= N <= 256$, any threshold $1 <= t < N$, including dishonest majority) can each commit their share and add the commitments: $t_x = sum_i t_(x, i)$, with no hashing inside MPC. The output is one receipt under 64 KiB at `Standard128` that an ordinary single verifier checks; the tests assert that bound for live receipts up to 256 activations.
 
-The guardrails are where the design lives. The 40-bit smudged integer shares fit four base-$2^(11)$ limbs, so their sum over $ZZ$ never wraps modulo $p_(61)$ for $N <= 256$. Each principal commits to its commitment share before any are summed, because the gadget inverse $G^(-1)$ is nonlinear and a rushing principal could otherwise choose its share after seeing the others'. A pre-opening gate checks a batched random linear relation over $"Ext"_5$ with pairwise IT-MACs, so a corrupt seat is identified before anything opens.
+The guardrails are where the design lives. Witness shares are additive over $"GF"(p_(61))$ and all but one of them uniform, so $N - 1$ seats learn nothing from theirs; each seat commits to the six base-$2^(11)$ digits of its share, which recompose modulo $p_(61)$. Each principal commits to its commitment share before any are summed, because the gadget inverse $G^(-1)$ is nonlinear and a rushing principal could otherwise choose its share after seeing the others'. A pre-opening gate checks a batched random linear relation over $"Ext"_5$ with pairwise IT-MACs, so a corrupt seat is identified before anything opens.
 
 === The shifted-box leak
 
@@ -586,9 +586,9 @@ To show $abs(w) <= "max_abs"$ for a shared $w$, `coOuterLab71` commits to 32 Boo
   "Committee proofs over shared witnesses",
   tag: "co_outerlab71 / cosnark_zoda",
   purpose: [Produce one ordinary succinct proof from a witness that no single party holds.],
-  inputs: [$N$ seats with integer shares (`coOuterLab71`, $2 <= N <= 256$) or XOR shares in $"GF"(2^(64))$ (`coZoda`); public statement; anti-rushing commitments.],
+  inputs: [$N$ seats with additive shares over $"GF"(p_(61))$ (`coOuterLab71`, $2 <= N <= 256$) or XOR shares in $"GF"(2^(64))$ (`coZoda`); public statement; anti-rushing commitments.],
   outputs: [`coOuterLab71` receipt under 64 KiB at `Standard128`; a standard `Qrom128` ZODA or `BinPcs` proof for `coZoda`.],
   law: [Commitments add homomorphically; the tightened box has zero pRHL loss; signed subset-sum range gate is sound for $"max_abs" <= 2^(30)$; soundness holds even if all seats collude.],
   refusals: [Pre-opening gate failure (`InvalidWitnessRelation`), MAC failure with identified seat, constraints outside the data region in hiding mode.],
-  proof: [dsig-v2/lean/Dsig/Crypto/CoOuterLab71.lean (shifted-box zero loss, no-wrap of bounded shares, range gate, pre-open check at $1 \/ p_(61)^5$)],
+  proof: [dsig-v2/lean/Dsig/Crypto/CoOuterLab71.lean (uniform shares, digit recomposition, shifted-box zero loss, range gate, pre-open check at $1 \/ p_(61)^5$)],
 )
