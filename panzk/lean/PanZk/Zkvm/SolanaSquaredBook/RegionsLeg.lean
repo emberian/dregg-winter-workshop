@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import PanZk.Zkvm.SolanaSquaredBook.Rules
+import PanZk.Zkvm.SolanaSquaredBook.RegionsSig
 
 /-! # The region of a leg meets its contract -/
 
@@ -15,27 +15,9 @@ set_option autoImplicit false
 
 variable {H : Comp} {Q : Asked} {sponge : SpongeRel}
 
-theorem sig_bounds {l z key : DW} {n : Nat} (hl : l.Lt n) (hz : z.Lt n) (hv : key.Lt n) :
-    ∀ w ∈ l.wires ++ z.wires ++ key.wires, w.id < n := by
-  intro w hw
-  simp only [DW.wires, List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil, or_false] at hw
-  rcases hw with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
-  · exact hl.a
-  · exact hl.b
-  · exact hl.c
-  · exact hl.d
-  · exact hz.a
-  · exact hz.b
-  · exact hz.c
-  · exact hz.d
-  · exact hv.a
-  · exact hv.b
-  · exact hv.c
-  · exact hv.d
-
-theorem sig_of_call {mem : Heap} {V : Nat → Word} {l z key : DW} {a0 ret : Word}
-    (h : stepContracts H Q (2#64).toNat mem a0 256#64 ((l.wires ++ z.wires ++ key.wires).map fun w => V w.id) ret) :
-    SigLeft H 256 (l.v V) (z.v V) (key.v V) := h
+theorem sig_of_call {mem : Heap} {V : Nat → Word} {l z : DW} {s : W .u64} {a0 ret : Word}
+    (h : stepContracts H Q (2#64).toNat mem a0 32#64 ((l.wires ++ z.wires ++ [s]).map fun w => V w.id) ret) :
+    SigLeft H Q 32 (l.v V) (z.v V) (V s.id) (recAt mem ret) := h
 
 set_option maxHeartbeats 1000000 in
 theorem leg_region (hs : IsComp H Q sponge) :
@@ -86,9 +68,10 @@ theorem leg_region (hs : IsComp H Q sponge) :
   bstep signed h32
   bstep bits h33
   refine bwp_withGuard_bind (by wlt) fun g₁ _ _ _ _ => ?_
+  bfrag hashD_bwp hs (by dlt) (by dlt) with msg hmsg
+  refine SemBWP.step (bwp_callW (by wlt) (by wlt) (by wlt) (sig_carry (by dlt) (by dlt) (by wlt))) ?_
+  intro o _ _ _ ⟨_, _, h34, _⟩
   bfrag readD_bwp (by wlt) with key hkey
-  refine SemBWP.step (bwp_callW (by wlt) (by wlt) (by wlt) (sig_bounds (by dlt) (by dlt) (by dlt))) ?_
-  intro _ _ _ _ ⟨_, _, h34, _⟩
   refine SemBWP.step (climbM_bwp (by wlt) (by wlt) (by dlt) (by dlt)) ?_
   intro o _ _ _ ⟨_, ⟨_, _⟩, hclimb⟩
   refine (sameD_bwp (by dlt) (by dlt)).weaken ?_
@@ -116,9 +99,9 @@ theorem leg_region (hs : IsComp H Q sponge) :
   have el : l.v V = chain H (legOf (cw.tx.v V) (k.v V) (cm'.v V) (V x.1.id) (V x.2.id) (V y.1.id) (cm.v V) (vk.v V) (cw.inst.v V) (m.v V).b (V cw.slot.id)) :=
     h28.1
   rw [h24.1, h25.1] at h26
-  rw [h32] at h34 hclimb hsame h37 h35
+  rw [h32] at hmsg h34 hkey hclimb hsame h37 h35
   rw [h35, maskOf_not_eq] at h36
-  rw [maskOf_getLsbD_zero] at h34 hclimb hsame h36 h37
+  rw [maskOf_getLsbD_zero] at hmsg h34 hkey hclimb hsame h36 h37
   rw [el] at h36
   refine next.next' (.leg (cw.cx V) (k.v V) (vk.v V) (m.v V) (fl.v V) (cm.v V) (pt.v V) (cm'.v V) (pt'.v V) (acc.v V)
     (V x.1.id) (V x.2.id) (V y.1.id) (V fn.id) (V f.1.id) (V f.2.id) ((V y.2.id).getLsbD 0) op h15 ne h19 ⟨h20, by rw [h20]; exact h21⟩ h22
@@ -126,12 +109,16 @@ theorem leg_region (hs : IsComp H Q sponge) :
   · have h34 := h34 (by simpa using t) rfl
     dsimp only at h34
     rw [h2, h33] at h34
-    obtain ⟨ps, hn, open_⟩ := sig_of_call (l := l) (z := ⟨zero, zero, zero, zero⟩) (key := key) h34
-    rw [el, dw0 h0] at open_
+    obtain ⟨xs, hn, hin, hch, open_, sum⟩ := sig_of_call (l := msg) (z := ⟨zero, zero, zero, zero⟩) (s := zero) h34 (by decide)
+    obtain ⟨em, qm⟩ := hmsg (by simpa using t)
+    have salt : DW.v V ⟨ks.2, zero, zero, zero⟩ = saltOf (V ks.2.id) := by simp only [DW.v, h0]; rfl
+    rw [salt, el] at em qm
+    rw [em] at hin
+    rw [dw0 h0, em] at hch open_
+    rw [h0, em] at sum
     obtain ⟨path, hp, up, _⟩ := hclimb (by simpa using t)
-    rw [hsame (by simpa using t)] at up
-    rw [← open_] at up
-    exact ⟨ps, path, hn, hp, up⟩
+    rw [hsame (by simpa using t), hkey (by simpa using t), ← open_] at up
+    exact ⟨⟨V ks.2.id, xs⟩, path, hn, hp, qm, sum_of_word sum, hin, hch, up⟩
   · simp only [CW.cx, h2, h31.1, h30.1]; rfl
   · simp only [CW.ac, Ac.after, h37, w64_zero]
     by_cases w : (V y.2.id).getLsbD 0 = true

@@ -59,6 +59,7 @@ elab "bstep" o:ident h:ident : tactic => withMainContext do
   else if n == ``neZeroW then w (← `(wp_neZeroW (by wlt)))
   else if n == ``bit0W then w (← `(wp_bit0W (by wlt)))
   else if n == ``eqW then w (← `(wp_eqW (by wlt) (by wlt)))
+  else if n == ``ltW then w (← `(wp_ltW (by wlt) (by wlt)))
   else if n == ``muxW then w (← `(wp_muxW (by wlt) (by wlt) (by wlt)))
   else if n == ``requireW then r (← `(wp_requireW (by wlt)))
   else if n == ``requireEqW then r (← `(wp_requireEqW (by wlt) (by wlt)))

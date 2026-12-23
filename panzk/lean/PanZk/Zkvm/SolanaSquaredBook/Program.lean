@@ -25,7 +25,7 @@ that takes a call in has done one or the other. Or it may be an **account** of a
 **What it leaves as claims**: a claim is a digest of a statement somebody else must check (`Meaning`, in `Sound`):
 accepted evidence for writes, the present key's consent to a change of key, that a key refines a floor, and a leg whose proof
 is not one the book reads. A leg may instead carry a one-time signature under the account's key, which `sig` checks here
-(`SigOk`). **A run without claims asks nothing further of its verifier.**
+(`SigOk`): hash chains, four to a lane. **A run without claims asks nothing further of its verifier.**
 
 The public outputs are the number of actions and the digests of the claims, of the entries taken in and of the exits.
 -/
@@ -43,23 +43,66 @@ set_option autoImplicit false
 /-! ## One-time signatures
 
 A key is the root of a tree of `2^keyDepth` one-time keys; the account's nonce says which one signs. A one-time key is the
-digest of 256 pairs of hashes, one pair a bit of the message; a signature shows the preimage of one of each pair. -/
+digest of the ends of `sigChains` hash chains, each three steps long. The digest to sign is hashed with a number the signer
+looks for, until the base-four digits of the result add up to `sigSum`. The signature shows one value of each chain: the one
+as many steps from the chain's start as the chain's digit. A greater digit is nearer the end, so whoever has a signature can
+walk on to the values of greater digits and to no others; digits that add up to the same and differ somewhere are smaller
+somewhere (`Sound`, `sig_once`). -/
 
 def keyDepth : Nat := 10
 
-/-- The message without its lowest bit. -/
-def shr1 (m : Dg) : Dg :=
-  ⟨m.a >>> 1 ||| m.b <<< 63, m.b >>> 1 ||| m.c <<< 63, m.c >>> 1 ||| m.d <<< 63, m.d >>> 1⟩
+/-- The chains of a one-time key: a digit of two bits each, of four words. -/
+def sigChains : Nat := 128
 
-/-- The one-time key that the pairs `(preimage, other hash)` open on the bits of `m`, on from `acc`. -/
-def openKey (H : Comp) : List (Dg × Dg) → Dg → Dg → Dg
-  | [], _, acc => acc
-  | (x, y) :: l, m, acc =>
-    openKey H l (shr1 m) (if m.a.getLsbD 0 then H (H acc y) (H x Dg.zero) else H (H acc (H x Dg.zero)) y)
+/-- What the digits of a signed message add up to. Of 128 digits drawn evenly, one message in about eight thousand has this sum,
+and its signature is checked by `3 * 128 - 234 = 150` steps. -/
+def sigSum : Nat := 234
 
-/-- `ps` and `path` sign `m` with key number `i` of `vk`. -/
-def SigOk (H : Comp) (Q : Asked) (vk : Dg) (i : Nat) (m : Dg) (ps : List (Dg × Dg)) (path : List Dg) : Prop :=
-  ps.length = 256 ∧ path.length = keyDepth ∧ Path H Q path i (openKey H ps m Dg.zero) vk
+/-- A digest as a number, its first word lowest. -/
+def Dg.nat (m : Dg) : Nat := m.a.toNat + 2 ^ 64 * (m.b.toNat + 2 ^ 64 * (m.c.toNat + 2 ^ 64 * m.d.toNat))
+
+/-- The value `k` steps along a chain from `x`. -/
+def walk (H : Comp) : Nat → Dg → Dg
+  | 0, x => x
+  | k + 1, x => walk H k (H x Dg.zero)
+
+/-- The blocks of those steps were asked. -/
+def WalkIn (H : Comp) (Q : Asked) : Nat → Dg → Prop
+  | 0, _ => True
+  | k + 1, x => Q x Dg.zero ∧ WalkIn H Q k (H x Dg.zero)
+
+/-- The ends of the chains that `xs` are values of, each at the place its digit of `m` says, the lowest digit first. -/
+def ends (H : Comp) : List Dg → Nat → List Dg
+  | [], _ => []
+  | x :: l, m => walk H (3 - m % 4) x :: ends H l (m / 4)
+
+def EndsIn (H : Comp) (Q : Asked) : List Dg → Nat → Prop
+  | [], _ => True
+  | x :: l, m => WalkIn H Q (3 - m % 4) x ∧ EndsIn H Q l (m / 4)
+
+/-- The sum of the `n` lowest digits of `m`. -/
+def digitSum : Nat → Nat → Nat
+  | 0, _ => 0
+  | n + 1, m => m % 4 + digitSum n (m / 4)
+
+/-- A one-time signature: the number its signer found, and one value of each chain. -/
+structure Sig where
+  salt : Word
+  shown : List Dg
+
+instance : Inhabited Sig := ⟨⟨0#64, []⟩⟩
+
+def saltOf (s : Word) : Dg := ⟨s, 0#64, 0#64, 0#64⟩
+
+/-- The number whose digits a signature of `m` with the salt `s` opens. -/
+def salted (H : Comp) (m : Dg) (s : Word) : Nat := (H m (saltOf s)).nat
+
+/-- `s` and `path` sign `m` with key number `i` of `vk`. -/
+def SigOk (H : Comp) (Q : Asked) (vk : Dg) (i : Nat) (m : Dg) (s : Sig) (path : List Dg) : Prop :=
+  s.shown.length = sigChains ∧ path.length = keyDepth ∧ Q m (saltOf s.salt) ∧
+    digitSum sigChains (salted H m s.salt) = sigSum ∧ EndsIn H Q s.shown (salted H m s.salt) ∧
+    ChainIn H Q Dg.zero (ends H s.shown (salted H m s.salt)) ∧
+    Path H Q path i (chain H (ends H s.shown (salted H m s.salt))) vk
 
 /-! ## Digests the book makes -/
 
@@ -462,9 +505,11 @@ def cw : CW where
 def Climbs (idx : Nat) (n : Nat) (v w r r' : Dg) : Prop :=
   ∃ sibs : List Dg, sibs.length = n ∧ Path H Q sibs idx v r ∧ Path H Q sibs idx w r'
 
-/-- `n` pairs of a signature left, on the message `m` from `acc`: they open to the one-time key `key`. -/
-def SigLeft (n : Nat) (m acc key : Dg) : Prop :=
-  ∃ ps : List (Dg × Dg), ps.length = n ∧ openKey H ps m acc = key
+/-- `n` lanes of a signature left, four chains each, on the digits of `m` from `acc` with the digits before them adding up to `sum`:
+the values open to the one-time key `key`. A signature has a lane or more. -/
+def SigLeft (n : Nat) (m acc : Dg) (sum : Word) (key : Dg) : Prop :=
+  n ≠ 0 → ∃ xs : List Dg, xs.length = 4 * n ∧ EndsIn H Q xs m.nat ∧ ChainIn H Q acc (ends H xs m.nat) ∧
+    chainFrom H acc (ends H xs m.nat) = key ∧ sum + w64 (digitSum (4 * n) m.nat) = w64 sigSum
 
 /-! ## The programs -/
 
@@ -573,44 +618,66 @@ def climbProg : SemM (W .u64) := do
     consAllocW x.fromHashPtr y.fromHashPtr)
   muxW more r (⟨e.id⟩ : W .u64)
 
-/-- `2`: one lane a bit of the message; carried are the message left, the one-time key so far, and the whole one. That the account's key
-has it is the caller's to check, once: what the last lane alone needs is in every lane. -/
+/-- A chain's value at `p`, walked to the chain's end from the place the two bits of `w` at `off` say, and hashed into `acc`; `sum`
+with those bits added. An even digit is one step from the next odd one, and a digit below two is two steps from the one two above. -/
+def linkM (zero : W .u64) (w : W .u64) (off : UInt8) (p : W .u64) (acc : DW) (sum : W .u64) : SemM (DW × W .u64) := do
+  let z : DW := ⟨zero, zero, zero, zero⟩
+  let x ← readD p
+  let s ← shrW w off
+  let three ← constW 3#64
+  let d ← s &&w three
+  let sum' ← sum +w d
+  let odd ← bit0W s
+  let even ← ~w odd
+  let h₁ ← withGuard even (hashD x z)
+  let v₁ ← muxD odd x h₁
+  let two ← constW 2#64
+  let low ← d <w two
+  let h₃ ← withGuard low (do
+    let h₂ ← hashD v₁ z
+    hashD h₂ z)
+  let v₃ ← muxD low h₃ v₁
+  let a ← hashD acc v₃
+  pure (a, sum')
+
+/-- `2`: one lane a byte of the message, four chains; carried are the message left, the one-time key so far and the sum of the digits
+so far. The lane of the last byte checks the sum and returns the one-time key, which the caller looks for under the account's key. -/
 def sigProg : SemM (W .u64) := do
   let p ← arg0W
   let n ← arg1W
   let m : DW := dwAt 2
   let acc : DW := dwAt 6
-  let key : DW := dwAt 10
+  let sum ← carryInW 8
   let zero ← constW 0#64
   let one ← constW 1#64
   let two ← constW 2#64
-  let more ← neZeroW n
-  let _ ← withGuard more (do
-    let x ← readD p
-    let q ← addKW p 2#64
-    let y ← readD q
-    let h ← hashD x ⟨zero, zero, zero, zero⟩
-    let bit ← bit0W m.a
-    let l ← muxD bit y h
-    let r ← muxD bit h y
-    let a₁ ← hashD acc l
-    let a₂ ← hashD a₁ r
-    let a₀ ← shrW m.a 1
-    let a₃ ← shlW m.b 63
-    let ma ← a₀ ||w a₃
-    let b₀ ← shrW m.b 1
-    let b₃ ← shlW m.c 63
-    let mb ← b₀ ||w b₃
-    let c₀ ← shrW m.c 1
-    let c₃ ← shlW m.d 63
-    let mc ← c₀ ||w c₃
-    let md ← shrW m.d 1
-    let p' ← addKW p 4#64
-    let n' ← n -w one
-    callNextW two p' n' ([ma, mb, mc, md] ++ a₂.wires ++ key.wires))
+  let l₀ ← linkM zero m.a 0 p acc sum
+  let p₁ ← addKW p 2#64
+  let l₁ ← linkM zero m.a 2 p₁ l₀.1 l₀.2
+  let p₂ ← addKW p 4#64
+  let l₂ ← linkM zero m.a 4 p₂ l₁.1 l₁.2
+  let p₃ ← addKW p 6#64
+  let l₃ ← linkM zero m.a 6 p₃ l₂.1 l₂.2
+  let a₀ ← shrW m.a 8
+  let a₃ ← shlW m.b 56
+  let ma ← a₀ ||w a₃
+  let b₀ ← shrW m.b 8
+  let b₃ ← shlW m.c 56
+  let mb ← b₀ ||w b₃
+  let c₀ ← shrW m.c 8
+  let c₃ ← shlW m.d 56
+  let mc ← c₀ ||w c₃
+  let md ← shrW m.d 8
+  let p' ← addKW p 8#64
+  let n' ← n -w one
+  let more ← neZeroW n'
+  let r ← withGuard more (callNextW two p' n' ([ma, mb, mc, md] ++ l₃.1.wires ++ [l₃.2]))
   let last ← ~w more
-  let _ ← withGuard last (sameD acc key)
-  pure zero
+  let e ← withGuard last (do
+    let t ← constW (BitVec.ofNat 64 sigSum)
+    requireEqW l₃.2 t
+    allocD l₃.1)
+  muxW more r (⟨e.id⟩ : W .u64)
 
 /-- `3`: the last root, and the digests. -/
 def haltProg : SemM (W .u64) := do
@@ -823,7 +890,7 @@ def writeProg : SemM (W .u64) := do
   jumpM q { c with acc, nm, ev, fn, fa := f₂.1, fv := f₂.2, wr := one }
 
 /-- `8`: the record; the commitment after; `(lamports, asset)`, `(amount, how)`, `(siblings, signature)`, `(siblings of the
-one-time key, the one-time key)`. -/
+one-time key, the signature's salt)`. -/
 def legProg : SemM (W .u64) := do
   let p ← arg0W
   let c := cw
@@ -843,7 +910,7 @@ def legProg : SemM (W .u64) := do
   let p₉ ← addKW p 16#64
   let (sib, sig) ← consReadW p₉.toConsPtr
   let p₁₀ ← addKW p 17#64
-  let (ksib, once) ← consReadW p₁₀.toConsPtr
+  let (ksib, salt) ← consReadW p₁₀.toConsPtr
   let _ ← tagM m.a
   let nonce ← m.b +w one
   let ok ← neZeroW nonce
@@ -862,10 +929,11 @@ def legProg : SemM (W .u64) := do
   let ev ← chainM c.ev [⟨seven, zero, zero, zero⟩, call]
   let nm ← hashD c.nm k
   let signed ← bit0W how
-  let bits ← constW 256#64
+  let lanes ← constW 32#64
   let _ ← withGuard signed (do
-    let key ← readD once
-    let _ ← callW two sig bits (l.wires ++ z.wires ++ key.wires)
+    let msg ← hashD l ⟨salt, zero, zero, zero⟩
+    let o ← callW two sig lanes (msg.wires ++ z.wires ++ [zero])
+    let key ← readD o
     let x ← climbM ksib m.b (BitVec.ofNat 64 keyDepth) key key
     sameD x.1 vk)
   let not ← ~w signed
@@ -1253,7 +1321,7 @@ def entryProg : SemM (W .u64) := do
 
 def entrySrc : SemSrc := SemM.regionC 0 "ssq_entry" 1 8 entryProg
 def climbSrc : SemSrc := SemM.regionC 1 "ssq_climb" 1 9 climbProg
-def sigSrc : SemSrc := SemM.regionC 2 "ssq_sig" 1 12 sigProg
+def sigSrc : SemSrc := SemM.regionC 2 "ssq_sig" 1 9 sigProg
 def haltSrc : SemSrc := SemM.regionC 3 "ssq_halt" 1 ncarry haltProg
 def tickSrc : SemSrc := SemM.regionC 4 "ssq_tick" 1 ncarry tickProg
 def depositSrc : SemSrc := SemM.regionC 5 "ssq_deposit" 1 ncarry depositProg
@@ -1291,7 +1359,7 @@ def stepContracts : BookContracts solanaSquaredStepBook
   | 0, mem, _, _, cs, ret => Entry H Q mem (dgAt cs 0) (dgAt cs 4) ret
   | 1, mem, _, n, cs, ret =>
       Climbs H Q (cs.getD 0 0#64).toNat n.toNat (dgAt cs 1) (dgAt cs 5) (recAt mem (mem ret).1) (recAt mem (mem ret).2)
-  | 2, _, _, n, cs, _ => SigLeft H n.toNat (dgAt cs 0) (dgAt cs 4) (dgAt cs 8)
+  | 2, mem, _, n, cs, ret => SigLeft H Q n.toNat (dgAt cs 0) (dgAt cs 4) (cs.getD 8 0#64) (recAt mem ret)
   | k + 3, mem, _, _, cs, ret => Item H Q (k + 3) mem (Cx.of cs) (Ac.of cs) ret
 
 end PanZk.Zkvm.SolanaSquared.Book

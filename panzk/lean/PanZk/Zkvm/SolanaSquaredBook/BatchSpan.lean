@@ -250,7 +250,7 @@ theorem span_settles_on_l1 (bc : BookCfg H Q cfg) (N : Native M) {state pre inst
         chain H (total ps).claims = claims → (total ps).deposits = ds →
         ∃ (as : List (List (Action (Seen M)))) (s' : L2State), Passes H cfg (l1Backend H Q N inst) s ps as s' ∧
           applyAll cfg (l1Backend H Q N inst) s as.flatten = some s' ∧ rootOf H s' = post := by
-  haveI : Nonempty (Seen M) := ⟨.oneTime [] []⟩
+  haveI : Nonempty (Seen M) := ⟨.oneTime default []⟩
   by_cases nb : Broken H Q
   · exact .inl nb
   obtain ⟨at_, outs, settled⟩ := moved

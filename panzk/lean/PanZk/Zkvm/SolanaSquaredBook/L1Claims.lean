@@ -74,7 +74,7 @@ inductive Seen (M : Type) where
   | vault (floor : Dg) (circuit owner : Digest) (before after : Nat) (wires : List (List Nat × Nat))
   | tx (m : M)
   /-- A one-time signature, which the book itself checks. -/
-  | oneTime (pairs : List (Dg × Dg)) (path : List Dg)
+  | oneTime (sig : Sig) (path : List Dg)
   /-- A finished check of a proof under the account's own key. -/
   | proof
 
@@ -307,7 +307,7 @@ theorem l1_claims_chain_settles {cfg : Config} (bc : BookCfg H Q cfg) (N : Nativ
     {s : L2State} (g : Good s) (w : StateIn H Q s) (ri : RootIn H Q s) (e : rootOf H s = pre) (nd : NextDeposits H Q cfg s.inbox ds) :
     Broken H Q ∨ ∃ (acts : List (Action (Seen M))) (s' : L2State), applyAll cfg (l1Backend H Q N inst) s acts = some s' ∧ Good s' ∧ StateIn H Q s' ∧
       RootIn H Q s' ∧ rootOf H s' = post ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => (native, e.n.toNat) := by
-  haveI : Nonempty (Seen M) := ⟨.oneTime [] []⟩
+  haveI : Nonempty (Seen M) := ⟨.oneTime default []⟩
   rcases settled.2 with rfl | a
   · exact settles bc (l1Backend_sigs N inst) h hin hd he outs g w ri e nd
   · obtain ⟨bundle, f, _, rfl⟩ := established_eq a

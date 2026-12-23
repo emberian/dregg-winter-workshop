@@ -713,7 +713,7 @@ theorem bookCfg_ok (nb : ¬ Broken H Q) (ds : List Deposit) : BookCfg H Q (bookC
 
 open Classical in
 /-- Verifiers that accept a leg on a one-time signature of its statement, and nothing else. -/
-noncomputable def sigBackend (H : Comp) (Q : Asked) (inst : Dg) : Backend (List (Dg × Dg) × List Dg) where
+noncomputable def sigBackend (H : Comp) (Q : Asked) (inst : Dg) : Backend (Sig × List Dg) where
   builtin _ _ := false
   bytecode _ _ := false
   leg vk st p := decide (∃ (tx key com : Dg) (d0 a d1 : Word) (before v : Dg) (nonce slot : Word), vk = wide v ∧
