@@ -386,6 +386,19 @@ theorem ascending_pairwise {t : Nat} {bs : List Block} (h : Ascending t bs) :
     · exact h.1
     · exact Nat.lt_trans h.1 ((List.pairwise_cons.mp k).1 u hu)
 
+/-- What a reader checks: the slots, the parent's first, strictly increase. -/
+theorem ascending_iff_pairwise {t : Nat} {bs : List Block} :
+    Ascending t bs ↔ (t :: bs.map Block.slot).Pairwise (· < ·) := by
+  refine ⟨ascending_pairwise, fun h => ?_⟩
+  induction bs generalizing t with
+  | nil => trivial
+  | cons b bs ih =>
+    rw [List.map_cons, List.pairwise_cons] at h
+    exact ⟨h.1 b.slot (by simp), ih h.2⟩
+
+theorem ascending_of_pairwise {t : Nat} {bs : List Block} (h : (t :: bs.map Block.slot).Pairwise (· < ·)) :
+    Ascending t bs := ascending_iff_pairwise.mpr h
+
 theorem replay_slot_le {p : Params} {mix : Dg → Dg → Dg} {bs : List Block} {s : SamasikaSummary}
     (h : Ascending s.globalSlot bs) : s.globalSlot ≤ (replay p mix s bs).globalSlot := by
   induction bs generalizing s with

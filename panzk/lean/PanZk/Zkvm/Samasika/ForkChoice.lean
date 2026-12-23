@@ -6,8 +6,8 @@ import PanZk.Zkvm.Samasika.WindowDensity
 
 Two tips are compared at the reader's clock slot `now`; a tip later than `now` is not a candidate.
 
-* `anchorAt`: the lock checkpoint of the epoch before `now`'s, as the summary has it. Equal anchors are a short-range
-  fork: the chains share the block the anchor names (`ConsensusSound.short_range_shares_lock`).
+* `anchorAt`: the lock checkpoint of the epoch before `now`'s, as the summary has it. Tips with equal
+  anchors count as a short-range fork.
 * Short range: the longer chain. Long range: the higher minimum window density at `now`, then the longer chain. Ties go
   to the larger last VRF output, then to the larger hash.
 
@@ -118,6 +118,9 @@ theorem betterChain_trans_short {p : Params} {now : Nat} {a b c : Tip} (hab : sh
     shortRange_iff.mpr ((shortRange_iff.mp hab).trans (shortRange_iff.mp hbc))
   rw [better_short hab] at h1; rw [better_short hbc] at h2; rw [better_short hac]; omega
 
+theorem Denser.of_density {p : Params} {now : Nat} {a b : Tip}
+    (h : densityAt p b.summary now < densityAt p a.summary now) : Denser p now a b := .inl h
+
 theorem Denser.trans {p : Params} {now : Nat} {a b c : Tip} (h1 : Denser p now a b) (h2 : Denser p now b c) :
     Denser p now a c := by unfold Denser at *; omega
 
@@ -177,6 +180,18 @@ def canonicalTip (p : Params) (now : Nat) (l : List Tip) : Option Tip :=
 
 /-- Tips with one hash are one tip: what a collision-free block hash gives for the tips at hand. -/
 def HashesName (l : List Tip) : Prop := ∀ a, a ∈ l → ∀ b, b ∈ l → a.hash = b.hash → a = b
+
+theorem hashesName_of_nodup {l : List Tip} (h : (l.map Tip.hash).Nodup) : HashesName l := by
+  induction l with
+  | nil => intro a ha; simp at ha
+  | cons t l ih =>
+    rw [List.map_cons, List.nodup_cons] at h
+    intro a ha b hb e
+    rcases List.mem_cons.mp ha with ea | ha' <;> rcases List.mem_cons.mp hb with eb | hb'
+    · exact ea.trans eb.symm
+    · exact absurd (List.mem_map.mpr ⟨b, hb', by rw [← e, ea]⟩) h.1
+    · exact absurd (List.mem_map.mpr ⟨a, ha', by rw [e, eb]⟩) h.1
+    · exact ih h.2 a ha' b hb' e
 
 theorem mem_candidates {now : Nat} {l : List Tip} {t : Tip} :
     t ∈ candidates now l ↔ t ∈ l ∧ t.summary.globalSlot ≤ now := by simp [candidates]
