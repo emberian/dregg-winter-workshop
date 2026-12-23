@@ -26,8 +26,12 @@ each chain in one window after the fork.
   (`density_le_fork_window`), so a reader whose own chain shows a density above what the other has in the window needs
   only the other side's records, and under the old margin both rules agree (`dense_chain_beats_fork_shown`).
 
-Not decided here: a fork whose own window is one in which the honest chain was weak
-(`tooth_an_outage_after_the_fork`). Ouroboros Genesis does not decide it either.
+Not decided by counting: a fork whose own window is one in which the honest chain was weak
+(`tooth_an_outage_after_the_fork`). Ouroboros Genesis does not decide it either. A checkpoint does: the digest of a
+header settled elsewhere. `checkpoint_or_count`: a tip that goes on from the checkpoint's records forks after every
+boundary they record, and is then compared in a window that lies after them; any other tip the checkpoint refuses. So
+the honest chain needs its margin only in windows after its last checkpoint, and an outage costs it nothing once a
+header after the outage is settled.
 -/
 
 namespace PanZk.Zkvm.Samasika
@@ -626,6 +630,94 @@ theorem fork_window_one_seed {p : Params} {mix : Dg → Dg → Dg} {s : Samasika
 theorem ssq_fork_window_fits : (1 + ssqParams.settleSubWindows + ssqParams.forkSubWindows) * ssqParams.subWindowSlots ≤
     ssqParams.slotsPerEpoch - ssqParams.seedCutoff := by decide
 
+/-! ## A checkpoint
+
+A header settled where nobody can rewrite it (for SolanaSquared, on Solana) is a checkpoint: its `boundaries` digest
+names the chain's blocks at every boundary up to it. A reader that has it refuses every tip whose records do not go on
+from that digest. -/
+
+/-- The tip `t` goes on from the records under the digest `x`: it is shown records that chain from `x` to its own. -/
+def Extends (H : Comp) (Q : Asked) (x : Dg) (t : Tip) : Prop :=
+  ∃ l, Recorded H Q x l ∧ chainFrom H x (l.map (Record.leaf H)) = t.summary.boundaries
+
+section
+variable {p : Params} {H : Comp} {Q : Asked} {seed stakes hash : Dg} {bsA bsB : List Block} {a b : Tip} {c : ForkCert}
+
+/-- A tip that goes on from a checkpoint has the checkpoint's records first. -/
+theorem Extends.records (nb : ¬ Broken H Q) (fb : Follows p H Q seed stakes hash bsB b) {P : List Record}
+    (cp : Recorded H Q Dg.zero P) (e : Extends H Q (chain H (P.map (Record.leaf H))) b) :
+    ∃ rest, recordsFrom p 1 0 bsB = P ++ rest := by
+  obtain ⟨l, hl, el⟩ := e
+  have rb := fb.recorded
+  obtain ⟨P', hP', dP'⟩ := records_suffix nb hl rb (el.trans fb.digest)
+  have cP' : ChainIn H Q Dg.zero (P'.map (Record.leaf H)) := by
+    have := rb.chained; rw [hP', List.map_append] at this; exact (ChainIn.append.1 this).1
+  have same : P' = P := leaves_inj nb
+    (fun r hr => ⟨rb.hashed r (by rw [hP']; simp [hr]), rb.fit r (by rw [hP']; simp [hr])⟩)
+    (fun r hr => ⟨cp.hashed r hr, cp.fit r hr⟩) (chain_eq nb cP' cp.chained dP')
+  exact ⟨l, by rw [hP', same]⟩
+
+/-- Two lists that begin with `P` and part at `x` and `y` after `C`: `P` is within `C`. -/
+theorem prefix_of_parted {P C la lb ra rb : List Record} {x y : Record} (ne : x ≠ y) :
+    P ++ ra = C ++ x :: la → P ++ rb = C ++ y :: lb → ∀ r ∈ P, r ∈ C := by
+  induction P generalizing C with
+  | nil => intro _ _ r hr; simp at hr
+  | cons u P ih =>
+    intro ha hb r hr
+    cases C with
+    | nil =>
+      simp only [List.cons_append, List.nil_append, List.cons.injEq] at ha hb
+      exact absurd (ha.1.symm.trans hb.1) ne
+    | cons v C =>
+      simp only [List.cons_append, List.cons.injEq] at ha hb
+      rcases List.mem_cons.mp hr with rfl | hr
+      · rw [ha.1]; simp
+      · exact List.mem_cons_of_mem _ (ih ha.2 hb.2 r hr)
+
+/-- **A fork between two tips that go on from a checkpoint is after every boundary the checkpoint records.** -/
+theorem fork_after_checkpoint (nb : ¬ Broken H Q) (fa : Follows p H Q seed stakes hash bsA a)
+    (fb : Follows p H Q seed stakes hash bsB b) (q : c.Hashed H Q) (ok : c.check H a b = true) {P : List Record}
+    (hA : ∃ rest, recordsFrom p 1 0 bsA = P ++ rest) (hB : ∃ rest, recordsFrom p 1 0 bsB = P ++ rest) :
+    ∀ r ∈ P, p.subWindow r.slot < c.forkAt p a b := by
+  obtain ⟨P₀, la, lb, eA, eB, _, _, _⟩ := ForkCert.parted nb fa fb q ok
+  obtain ⟨ra, hA⟩ := hA
+  obtain ⟨rb, hB⟩ := hB
+  have sa := marks_sorted p a.hash bsA 1 0 fa.ascending
+  have sb := marks_sorted p b.hash bsB 1 0 fb.ascending
+  rw [eA] at sa
+  rw [eB] at sb
+  rw [fa.marks, hA, List.append_assoc] at eA
+  rw [fb.marks, hB, List.append_assoc] at eB
+  intro r hr
+  have mem := prefix_of_parted (ForkCert.check_iff.mp ok).2.2.2.2 eA eB r hr
+  have h1 := (List.pairwise_append.mp sa).2.2 r mem (c.firstLeft a) (by simp)
+  have h2 := (List.pairwise_append.mp sb).2.2 r mem (c.firstRight b) (by simp)
+  unfold ForkCert.forkAt
+  omega
+
+/-- **A checkpoint and the count, together.** Let the honest tip `a` go on from a checkpoint's records `P`, and let `b`
+be any other tip that parted from it long ago, with a certificate that checks. Either the checkpoint refuses `b`, or
+`b` forks after every boundary the checkpoint records; and then `a` is better as soon as it has more blocks, in the one
+window after that fork, than producers off the rules won slots there. No window before the checkpoint enters: neither a
+weak one that both chains have, which the count passes, nor a weak one of the honest chain's own after an earlier fork,
+which the checkpoint refuses. -/
+theorem checkpoint_or_count (nb : ¬ Broken H Q) {ps : List Producer} {total now : Nat}
+    (fa : Follows p H Q seed stakes hash bsA a) (fb : Follows p H Q seed stakes hash bsB b) (q : c.Hashed H Q)
+    (ok : c.check H a b = true) (long : shortRange p now a b = false) {P : List Record} (cp : Recorded H Q Dg.zero P)
+    (held : ∃ rest, recordsFrom p 1 0 bsA = P ++ rest) :
+    ¬ Extends H Q (chain H (P.map (Record.leaf H))) b ∨
+      (∀ r ∈ P, p.subWindow r.slot < c.forkAt p a b) ∧
+        ((∀ x ∈ bsB, c.windowStart p a b ≤ x.slot → x.slot < c.windowEnd p a b → won ps total false x.slot = true) →
+          slotsIn (won ps total false) (c.windowStart p a b) (c.windowEnd p a b) <
+            blocksIn (bsA.map Block.slot) (c.windowStart p a b) (c.windowEnd p a b) →
+          betterWith p H now a b c = true) := by
+  by_cases e : Extends H Q (chain H (P.map (Record.leaf H))) b
+  · exact .inr ⟨fork_after_checkpoint nb fa fb q ok held (e.records nb fb cp),
+      fun slots more => honest_chain_beats_fork_shown nb fa fb q ok long slots more⟩
+  · exact .inl e
+
+end
+
 /-! ## Two chains, and what goes wrong otherwise
 
 Sub-windows of two slots (`toyParams`), one passed over after the fork's, ten compared. The two chains have the genesis
@@ -706,7 +798,19 @@ does. Such a fork is refused by a checkpoint, not by counting. -/
       shortRange toyParams 100 honest fork = false ∧ betterWith toyParams toyMix 100 fork honest c.swap = true := by
   decide +kernel
 
-#assert_std_axioms fork_window_one_seed ssq_fork_window_fits
+/-- **The outage after the fork, with a checkpoint.** In `tooth_an_outage_after_the_fork` the count prefers the fork. A
+header of the honest chain settled after the outage has four records; the honest tip's records go on from their
+digest, and the fork's do not: its third record is already another. The checkpoint refuses it. -/
+#tooth tooth_a_checkpoint_after_the_outage :
+    let honest := [(0, 25), (1, 26)] ++ (List.range 21).map fun i => (1, 2 * i + 60)
+    let settled := (toyRecords honest).take 4
+    let x := chain toyMix (settled.map (Record.leaf toyMix))
+    chainFrom toyMix x (((toyRecords honest).drop 4).map (Record.leaf toyMix)) = (toyTip honest).summary.boundaries ∧
+      (toyRecords toyFork).take 2 = settled.take 2 ∧ (toyRecords toyFork).take 3 ≠ settled.take 3 ∧
+      chain toyMix (((toyRecords toyFork).take 4).map (Record.leaf toyMix)) ≠ x := by decide +kernel
+
+#assert_std_axioms tooth_a_checkpoint_after_the_outage
+#assert_std_axioms fork_window_one_seed ssq_fork_window_fits Extends.records fork_after_checkpoint checkpoint_or_count
 #assert_std_axioms ForkCert.splits ForkCert.fork_point ForkCert.forkAt_unique ForkCert.counts better_long_iff
   betterWith_asymm verdict_ignores_history honest_chain_beats_fork_shown margin_beats_fork_shown density_le_fork_window
   dense_chain_beats_fork_shown tooth_a_weak_window_before_the_fork_is_passed
