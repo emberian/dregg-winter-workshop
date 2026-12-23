@@ -8927,12 +8927,17 @@ mod tests {
     /// Prove and verify a transparent `BinPcs` proof of `e` (optionally with one check switched off
     /// on both sides: the mutation half of a refusal test).
     pub(super) fn prove_verify(prog: &SemVmProgram, e: &SemExecution, skip: &'static str) -> Result<(), String> {
+        prove_verify_over::<BinExt>(prog, e, skip)
+    }
+
+    fn prove_verify_over<E: SemField>(prog: &SemVmProgram, e: &SemExecution, skip: &'static str) -> Result<(), String> {
+        let policy = SemBinPcsPolicy::new(BinTarget::Everyday80, Destination::Offchain).over::<E>();
         SKIP_CHECK.with(|c| c.set(skip));
         let out = (|| {
             let tbl = prog.assemble_plain_table(e, false).map_err(|x| format!("{x:?}"))?;
-            let proof = prog.prove(SemProveInput::PlainTable { statement: &e.statement, table: tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80, dsig_binfield::Destination::Offchain), [7; 32])).map_err(|x| format!("{x:?}"))?;
-            let proof = SemVmBinPcsProof::from_bytes(&proof.to_bytes()).ok_or("codec")?;
-            prog.verify(&e.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Everyday80, dsig_binfield::Destination::Offchain)).map_err(|x| format!("{x:?}"))
+            let proof = prog.prove(SemProveInput::PlainTable { statement: &e.statement, table: tbl }, &SemProveOptions::new(policy, [7; 32])).map_err(|x| format!("{x:?}"))?;
+            let proof = SemVmBinPcsProof::<E>::decode(&proof.to_bytes()).ok_or("codec")?;
+            prog.verify(&e.statement, &proof, &policy).map_err(|x| format!("{x:?}"))
         })();
         SKIP_CHECK.with(|c| c.set(""));
         out
@@ -9597,13 +9602,18 @@ mod tests {
         assert_eq!(exec.statement.outcome, SemOutcome::Ok);
         assert_eq!(exec.activation_counts, vec![1, n]);
         assert_eq!(exec.statement.ret0, perm_power(n)[0]);
-        prove_verify(&prog, &exec, "").unwrap();
-        // The permutation ports run over `GF(2^320)` only: over `GF(2^192)` the book has no proof, and says why.
-        let narrow = SemBinPcsPolicy::new(BinTarget::Everyday80, Destination::Offchain).over::<BinExt192>();
-        match prog.prove(&exec, &SemProveOptions::new(narrow, [0; 32])) {
-            Err(SemVmError::Prove(why)) => assert!(why.contains("perm") && why.contains("GF(2^320)"), "{why}"),
-            other => panic!("a permutation port over GF(2^192): {:?}", other.map(|_| ())),
-        }
+        // Over each challenge field a permutation port runs over.
+        let accepted = |e: &SemExecution, skip: &'static str| {
+            prove_verify_over::<BinExt>(&prog, e, skip).unwrap();
+            prove_verify_over::<BinExt192>(&prog, e, skip).unwrap();
+        };
+        let refused = |e: &SemExecution, check: &str, at: &[&str]| {
+            for out in [prove_verify_over::<BinExt>(&prog, e, ""), prove_verify_over::<BinExt192>(&prog, e, "")] {
+                let err = out.unwrap_err();
+                assert!(err.contains(check) && at.iter().any(|x| err.contains(x)), "{err}");
+            }
+        };
+        accepted(&exec, "");
 
         let chain = &prog.regions[1];
         let calls = subcalls(chain);
@@ -9639,9 +9649,8 @@ mod tests {
         return_lie(&mut lie, n - 1);
         lie.region_lane_inputs[1][n - 1][input_of(&prog, 1, out_words[0])] = lie_ret;
         holds(&lie);
-        let err = prove_verify(&prog, &lie, "").unwrap_err();
-        assert!(err.contains("perm") && (err.contains("Boundary") || err.contains("BatchFinal")), "{err}");
-        prove_verify(&prog, &lie, "perm").expect("without the permutation check the forgery verifies");
+        refused(&lie, "perm", &["Boundary", "BatchFinal"]);
+        accepted(&lie, "perm"); // without the permutation check the forgery verifies
 
         // One row more than there is: every row's count is one higher, so the last row's adjacent
         // call is enabled, with nothing after it (padding). Only the shift check sees it.
@@ -9658,9 +9667,8 @@ mod tests {
         lie.region_lane_inputs[1][n - 1][input_of(&prog, 1, next.status_word)] = 0;
         return_lie(&mut lie, n);
         holds(&lie);
-        let err = prove_verify(&prog, &lie, "").unwrap_err();
-        assert!(err.contains("adjacent_link") && err.contains("ShiftFinal"), "{err}");
-        prove_verify(&prog, &lie, "adjacent").expect("without the shift check the forgery verifies");
+        refused(&lie, "adjacent_link", &["ShiftFinal"]);
+        accepted(&lie, "adjacent"); // without the shift check the forgery verifies
 
         // A chain whose second row disagrees with the first row's port: row 1 is re-run on another
         // carried state (its own rows and permutation hold, its call answered as before).
@@ -9676,9 +9684,8 @@ mod tests {
         .unwrap();
         lie.region_lane_inputs[1][1] = chain.lane_inputs(&w);
         holds(&lie);
-        let err = prove_verify(&prog, &lie, "").unwrap_err();
-        assert!(err.contains("adjacent_link") && err.contains("ShiftFinal"), "{err}");
-        prove_verify(&prog, &lie, "adjacent").expect("without the shift check the forgery verifies");
+        refused(&lie, "adjacent_link", &["ShiftFinal"]);
+        accepted(&lie, "adjacent"); // without the shift check the forgery verifies
     }
 
     #[test]
