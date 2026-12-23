@@ -48,7 +48,6 @@ Commits a shared binary bit table inside a single Merkle tree using subfield-com
 | `Circle-P256` ECDSA passkey-linked | `Everyday80` / `Standard128` (Apple M2 Max) | **`106.4 ms`** / **`359.7 ms`** prove (`25.5` / `59.5 ms` verify) | **`80,749 B`** (`78.9 KiB`) / **`169,905 B`** (`165.9 KiB`) |
 | `Radix8-Ajtai-Dot4` WMMA (`5120 × 17408`) | `q_45` (`L=6`) / `q_49` (`L=7`), RDNA3.5 RADV | **`110.2 ms` (`9.94 TOPS`)** / **`134.0 ms` (`9.53 TOPS`)** | `18.4×` / `15.1×` vs Ring71 GPU · `0` VGPR spills · bit-exact |
 | `#![no_std]` `TTRP-PikkuFold` (`N = 2^28`) | `Everyday80` (`K_4`, `m_JL=320`) / `Standard128` (`K_8`, `m_JL=544`) | **`5,580 B` (`5.45 KiB`)** / **`7,630 B` (`7.45 KiB`)** | `14,452 B` / `18,548 B` PDA · exact `i64` Q16 `\|\|c\|\|_op <= 18` |
-| Legacy Ext5 `FBA1` (`N = 256`) | EPYC Milan + Agave 4.3.2 LiteSVM | `1,023.1 ms` clear · `25.0k / 31.2k CU` (`op1` / `op2`) | `1,428 B` cert · `1,014 B` tx (`UnixRing` 2-order e2e: `2.08 s`) |
 
 Lean 4 proofs in [`lean/Dsig/`](lean/Dsig/), [`lean-real/`](lean-real/), and [`lean-proximity/`](lean-proximity/) cover descriptor semantics, `CircleP256`, `PikkuFoldSound`, `WRegion`/`CatenaLower`, `ZeroCopyParser`, novel-basis BaseFold proximity (`[CWYZ26]` Theorem 4.10), and `Everyday80`/`Standard128` concrete security schedules; `lake exe dsig-emit --check` checks emitted `.dsig.cbor` pins byte-for-byte, and `dsig-satkat` cross-checks Lean `checkSatBool` against the Rust interpreter on honest and mutated witnesses.
 
@@ -58,8 +57,8 @@ Lean 4 proofs in [`lean/Dsig/`](lean/Dsig/), [`lean-real/`](lean-real/), and [`l
 # 1. Measure native Circle-P256 standalone & linked ECDSA proofs (Everyday80 + Standard128)
 cargo test --profile test -p dsig-sidecar --test measure -- measure_circle_p256 --ignored --nocapture
 
-# 2. Run the 3-custodian dark batch auction benchmark (Ext5 MAC + sacrifice, Farkas certificate)
-cargo run --release -p dsig-dark-coord --example bench_dark_fba_ext5
+# 2. Clear, prove and verify the 3-custodian dark batch auction
+cargo run --release -p dsig-dark-coord --example bench_dark_fba
 
 # 3. Verify Law #1 AST gate (OPEN_MOVES = 0) & cross-language Lean/Rust descriptor KATs
 cargo test --release -p dsig-piop --test law1_ast_gate && cargo test --release -p dsig-satkat --test sat_kat guardrail
@@ -76,7 +75,7 @@ Additional entry points: `cargo check --no-default-features -p dsig-field -p dsi
 | `dsig-keccak-gkr`, `dsig-twist`, `dsig-ring-switch` | Batched `Keccak-p[1600]` GKR over `GF(2^320)`, `Twist` R/W memory, `BitZ` ring-switching |
 | `dsig-lattice-pcs`, `dsig-compress`, `dsig-vulkan` | `#![no_std]` `Ring71`/`TTRP-PikkuFold`, `Radix8-Ajtai-Dot4`, OuterLab wrapping, Vulkan SPIR-V WMMA/packed/WHIR kernels |
 | `dsig-realcrypto`, `dsig-agg`, `dsig-certs`, `dsig-calltree` | SHA-256, AES-128-GCM, P-256, ML-DSA-65, leanSPHINCS/XMSS, AKIA NFA-absence, Farkas/LRAT/tropical/Datalog certs, call-tree receipts |
-| `dsig-hypergraph`, `dsig-catena`, `dsig-dark-coord`, `dsig-satkat` | Open-hypergraph tensor AD & `zero_copy_parser`, `dsigc` Catena bridge, 3-custodian dark FBA (`FBA1`)/Dispatch/CCE, Lean/Rust KATs |
+| `dsig-hypergraph`, `dsig-catena`, `dsig-dark-coord`, `dsig-satkat` | Open-hypergraph tensor AD & `zero_copy_parser`, `dsigc` Catena bridge, 3-custodian dark FBA/Dispatch/CCE, Lean/Rust KATs |
 | `lean/`, `lean-real/`, `lean-proximity/`, `notes/` | Lean 4 soundness proofs, concrete security certificates, `GROUNDING.md`, `notes/law1-inventory.md`, `notes/theorem-chain.md` |
 
 ## Assumptions & Scope
@@ -85,7 +84,7 @@ See [`GROUNDING.md`](GROUNDING.md) and [`notes/theorem-chain.md`](notes/theorem-
 
 - **Lean model vs. Rust interpreter refinement:** Lean theorems cover descriptor semantics, algebraic PIOP soundness over ideal oracles, and concrete security schedules; end-to-end refinement from Rust decoding/verification to `Dsig.Ir.Sat` and a composed zero-knowledge simulator across all shipped protocols remain open (cross-checked via `dsig-satkat` differential tests).
 - **Law #1 scope:** `OPEN_MOVES` in `law1_ast_gate.rs` is empty. Permanent exemptions (`IR_HOME`, `TAPE_HOME`, `SCOPED_HOMES`, and per-item `AUTHORING_ALLOWLIST` entries) are enumerated in [`notes/law1-inventory.md`](notes/law1-inventory.md); `dsig-dark-coord/src/proof.rs` retains a file-level `TAPE_HOME` exemption for its blinding rows.
-- **Dark FBA trust & visibility:** The `FBA1` path publishes plaintext orders for on-chain re-execution and assumes at most `1`-of-`3` corrupt custodians. The BLS12-381 Pedersen / `co-LegoGroth16` shielded variant (`FBA2`) was removed with its classical-curve dependencies, and so was its Lean model (`ShieldedFbaSound.lean`).
+- **Dark FBA trust & visibility:** three custodians clear over replicated shares and abort if one of them deviates; the proof shows the tick, the volume and each owner its own fill. A clearing certificate (`DarkFbaClearingCert`) is for a book in the open.
 - **Cryptographic & GPU boundaries:** P-256 circuits assume the standard NIST P-256 curve order `n` has cofactor 1; `ML-DSA-65` `verifyDecoded 2` covers 2-block `SampleInBall` challenges and its `KeccakPermutationRelation` discharge remains open; `dsig-lattice-pcs` is binding, not hiding; workspace provers default to CPU implementations (`dsig-vulkan` provides standalone GPU kernels and optional WHIR round-0 acceleration).
 
 ## Sibling Repositories

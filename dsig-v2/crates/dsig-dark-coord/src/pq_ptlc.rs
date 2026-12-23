@@ -174,21 +174,31 @@ impl Drop for PtlcOnionHopPayload {
 // 1. Symmetric Non-Execution Griefing Bond Escrow (`PtlcEscrowTerms`)
 // =================================================================================================
 
-/// Conservative per-network slot-to-UTC clock conversion parameters (`H-06`) enabling safe
-/// real-time timelock monotonicity checks across heterogeneous networks with different genesis
-/// timestamps and slot durations.
+/// A network's slot clock. A path's expiries are UTC seconds, one scale for every network on it; a
+/// hop's escrow program is given the slot this converts its expiry to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PtlcNetworkClockSpec {
-    /// Network genesis Unix timestamp in whole seconds.
     pub genesis_ts_sec: u64,
-    /// Conservative slot duration in milliseconds (`>= 1`).
     pub slot_duration_ms: u64,
-    /// Conservative clock-skew / finality safety margin in seconds.
-    pub clock_skew_margin_sec: u64,
+}
+
+impl PtlcNetworkClockSpec {
+    /// The first slot that starts at or after `ts_sec`. A network whose slots run slower than
+    /// `slot_duration_ms` reaches it later, which [`PtlcEscrowTerms::min_delta_sec`] has to cover.
+    pub fn first_slot_at(&self, ts_sec: u64) -> Result<u64, PtlcError> {
+        let since_ms = ts_sec
+            .checked_sub(self.genesis_ts_sec)
+            .and_then(|s| s.checked_mul(1_000))
+            .ok_or(PtlcError::TimelockViolation("expiry outside the network's clock"))?;
+        if self.slot_duration_ms == 0 {
+            return Err(PtlcError::TimelockViolation("slot_duration_ms must be positive"));
+        }
+        Ok(since_ms.div_ceil(self.slot_duration_ms))
+    }
 }
 
 /// Canonical session/hop context absorbed with explicit length prefixes into every
-/// [`PtlcHopLinkProof`] transcript (`H-06`, `H-08`, `X-03`).
+/// [`PtlcHopLinkProof`] transcript.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PtlcHopContext {
     /// Globally unique 32-byte escrow/session identifier for this hop.
@@ -235,7 +245,7 @@ impl PtlcHopContext {
         h.absorb_u32(hop_idx as u32);
         h.absorb_u32(desc.network_label.len() as u32);
         h.absorb(desc.network_label.as_bytes());
-        h.absorb_u64(desc.escrow.timelock_expiry_slot);
+        h.absorb_u64(desc.escrow.expiry_ts_sec);
         h.absorb_u32(desc.payment_msg.len() as u32);
         h.absorb(&desc.payment_msg);
         for y in &y_k_stmt.y_target {
@@ -245,7 +255,7 @@ impl PtlcHopContext {
             escrow_id: h.digest32(),
             network_scope: desc.network_label.clone(),
             hop_idx: hop_idx as u32,
-            expiry_ts_sec: desc.escrow.timelock_expiry_slot,
+            expiry_ts_sec: desc.escrow.expiry_ts_sec,
         }
     }
 
@@ -278,10 +288,10 @@ pub struct PtlcEscrowTerms {
     pub counterparty_liveness_bond: u64,
     /// Minimum required griefing bond ratio in basis points of `principal_amount` (e.g. `50` bps).
     pub min_grief_bond_bps: u16,
-    /// Absolute timeout slot on this hop's native network (strictly decreasing along the path).
-    pub timelock_expiry_slot: u64,
-    /// Minimum slot buffer required between inbound and outbound timelocks (`T_k - T_{k+1}`).
-    pub min_timelock_delta_slots: u64,
+    /// When the hop times out, in UTC seconds (earlier on each hop further along the path).
+    pub expiry_ts_sec: u64,
+    /// Least time between this hop's expiry and the next one's, `T_k - T_{k+1}`.
+    pub min_delta_sec: u64,
 }
 
 impl PtlcEscrowTerms {
@@ -294,9 +304,9 @@ impl PtlcEscrowTerms {
         if self.min_grief_bond_bps > 10_000 {
             return Err(PtlcError::EscrowTermsInvalid("min_grief_bond_bps exceeds 10_000"));
         }
-        if self.timelock_expiry_slot == 0 || self.min_timelock_delta_slots == 0 {
+        if self.expiry_ts_sec == 0 || self.min_delta_sec == 0 {
             return Err(PtlcError::TimelockViolation(
-                "timelock_expiry_slot and min_timelock_delta_slots must be positive",
+                "expiry_ts_sec and min_delta_sec must be positive",
             ));
         }
         let min_bond = ((u128::from(self.principal_amount) * u128::from(self.min_grief_bond_bps))
@@ -325,61 +335,15 @@ impl PtlcEscrowTerms {
         Ok(total)
     }
 
-    /// Convert `timelock_expiry_slot` to a conservative Unix timestamp in seconds using `clock` (`H-06`).
-    pub fn expiry_unix_ts_sec(&self, clock: &PtlcNetworkClockSpec) -> Result<u64, PtlcError> {
-        if clock.slot_duration_ms == 0 {
-            return Err(PtlcError::TimelockViolation("slot_duration_ms must be positive"));
-        }
-        let elapsed_ms = u128::from(self.timelock_expiry_slot)
-            .checked_mul(u128::from(clock.slot_duration_ms))
-            .ok_or(PtlcError::TimelockViolation("slot-to-timestamp overflow"))?;
-        let elapsed_sec = u64::try_from(elapsed_ms / 1_000)
-            .map_err(|_| PtlcError::TimelockViolation("timestamp seconds overflow"))?;
-        clock
-            .genesis_ts_sec
-            .checked_add(elapsed_sec)
-            .ok_or(PtlcError::TimelockViolation("unix timestamp overflow"))
-    }
-
-    /// Enforce strict real-time UTC timelock monotonicity across heterogeneous networks (`H-06`),
-    /// rejecting already-expired locks and accounting for per-network genesis, slot rates, and skew.
-    pub fn check_monotonic_utc_against_outbound(
-        &self,
-        inbound_clock: &PtlcNetworkClockSpec,
-        outbound: &Self,
-        outbound_clock: &PtlcNetworkClockSpec,
-        min_delta_sec: u64,
-        now_ts_sec: u64,
-    ) -> Result<(), PtlcError> {
-        let in_ts = self.expiry_unix_ts_sec(inbound_clock)?;
-        let out_ts = outbound.expiry_unix_ts_sec(outbound_clock)?;
-        if out_ts <= now_ts_sec || in_ts <= now_ts_sec {
-            return Err(PtlcError::TimelockViolation(
-                "PTLC hop timelock is already expired relative to current UTC time",
-            ));
-        }
-        let conservative_out = out_ts
-            .checked_add(outbound_clock.clock_skew_margin_sec)
-            .and_then(|v| v.checked_add(inbound_clock.clock_skew_margin_sec))
-            .and_then(|v| v.checked_add(min_delta_sec))
-            .ok_or(PtlcError::TimelockViolation("UTC timelock margin overflow"))?;
-        if in_ts < conservative_out {
-            return Err(PtlcError::TimelockViolation(
-                "inbound UTC expiry does not exceed outbound UTC expiry by required safety margin",
-            ));
-        }
-        Ok(())
-    }
-
-    /// Enforce strict timelock monotonicity `inbound.timelock_expiry_slot >= outbound + delta`.
+    /// Enforce strict timelock monotonicity `inbound.expiry_ts_sec >= outbound + delta`.
     pub fn check_monotonic_against_outbound(&self, outbound: &Self) -> Result<(), PtlcError> {
         let required_inbound = outbound
-            .timelock_expiry_slot
-            .checked_add(self.min_timelock_delta_slots)
+            .expiry_ts_sec
+            .checked_add(self.min_delta_sec)
             .ok_or(PtlcError::TimelockViolation("timelock overflow"))?;
-        if self.timelock_expiry_slot < required_inbound {
+        if self.expiry_ts_sec < required_inbound {
             return Err(PtlcError::TimelockViolation(
-                "inbound timelock does not exceed outbound timelock by min_timelock_delta_slots",
+                "inbound timelock does not exceed outbound timelock by min_delta_sec",
             ));
         }
         Ok(())
@@ -399,11 +363,11 @@ impl PtlcEscrowTerms {
 
     /// Canonical payout breakdown on non-execution timeout (principal + fee refunded to upstream;
     /// upstream's `sender_grief_bond` slashed to downstream LP to eliminate the free option!).
-    pub fn timeout_grief_payouts(&self, now_slot: u64) -> Result<PtlcEscrowPayouts, PtlcError> {
+    pub fn timeout_grief_payouts(&self, now_ts_sec: u64) -> Result<PtlcEscrowPayouts, PtlcError> {
         self.validate()?;
-        if now_slot < self.timelock_expiry_slot {
+        if now_ts_sec < self.expiry_ts_sec {
             return Err(PtlcError::TimelockViolation(
-                "cannot claim timeout grief compensation before timelock_expiry_slot",
+                "cannot claim timeout grief compensation before expiry_ts_sec",
             ));
         }
         Ok(PtlcEscrowPayouts {
@@ -439,7 +403,7 @@ pub struct PtlcEscrowPayouts {
 
 impl PtlcEscrowPayouts {
     /// Verify `upstream_receives + downstream_receives == terms.total_locked_collateral()` using
-    /// overflow-checked `u128` addition (`M-02`).
+    /// overflow-checked `u128` addition.
     pub fn verify_conservation(&self, terms: &PtlcEscrowTerms) -> Result<(), PtlcError> {
         let total = terms.total_locked_collateral()?;
         let sum = self
@@ -465,7 +429,7 @@ pub enum PtlcHopEscrowState {
         payouts: PtlcEscrowPayouts,
     },
     TimedOutAndCompensated {
-        settled_at_slot: u64,
+        settled_at_ts_sec: u64,
         payouts: PtlcEscrowPayouts,
     },
     CounterpartyDefaultSlashed {
@@ -1410,7 +1374,7 @@ pub fn prove_hop_link_with_rng(
 }
 
 /// Context-bound deterministic-RNG hop-link prover binding `(escrow_id, network_scope, hop_idx,
-/// y_target_digest, expiry_ts_sec)` directly into the Fiat-Shamir transcript (`H-08`, `X-03`).
+/// y_target_digest, expiry_ts_sec)` directly into the Fiat-Shamir transcript.
 pub fn prove_hop_link_with_context_and_rng(
     crs: &PtlcHopLinkCrs,
     y_k_stmt: &PqStatementY,
@@ -1653,7 +1617,7 @@ pub fn verify_hop_link(
 }
 
 /// Context-bound [`PtlcHopLinkProof`] verifier binding `(escrow_id, network_scope, hop_idx,
-/// y_target_digest, expiry_ts_sec)` (`H-08`, `H-10`, `M-03`, `X-03`).
+/// y_target_digest, expiry_ts_sec)`.
 pub fn verify_hop_link_with_context(
     crs: &PtlcHopLinkCrs,
     y_k_stmt: &PqStatementY,
@@ -1671,7 +1635,7 @@ pub fn verify_hop_link_with_context(
     {
         return Err(PtlcError::ProofVerificationFailed("parameter digest mismatch"));
     }
-    // M-03: verify both public statement targets have exact rank `k` before transcript/form construction!
+    // verify both public statement targets have exact rank `k` before transcript/form construction!
     if y_k_stmt.y_target.len() != k_rank || y_next_stmt.y_target.len() != k_rank {
         return Err(PtlcError::ProofVerificationFailed(
             "statement y_target length does not match module rank",
@@ -1683,7 +1647,7 @@ pub fn verify_hop_link_with_context(
     {
         return Err(PtlcError::ProofVerificationFailed("malformed proof vector length"));
     }
-    // H-10: use `unsigned_abs()` so `i64::MIN` never panics or wraps past the FastBool box gate!
+    // use `unsigned_abs()` so `i64::MIN` never panics or wraps past the FastBool box gate!
     if proof
         .z_proj
         .iter()
@@ -1783,7 +1747,8 @@ pub fn verify_hop_link_with_context(
 /// delta_k, rho_k)` and externally programmed verifier challenges, outputs a simulated
 /// [`PtlcHopLinkProof`] satisfying EVERY algebraic, norm, and trace check of [`verify_hop_link`]
 /// (matching the real prover's distribution with `0` statistical distance in the MLWE hybrid).
-pub fn simulate_hop_link_hvzk(
+#[cfg(test)]
+fn simulate_hop_link_hvzk(
     crs: &PtlcHopLinkCrs,
     y_k_stmt: &PqStatementY,
     y_next_stmt: &PqStatementY,
@@ -1931,7 +1896,7 @@ pub struct PtlcHopLock {
     pub escrow: PtlcEscrowTerms,
     pub statement_y: PqStatementY,
     pub presig: PqPreSignature,
-    /// Unique canonical hop context bound into `hop_link_proof` (`H-08`, `X-03`).
+    /// Unique canonical hop context bound into `hop_link_proof`.
     pub hop_context: PtlcHopContext,
     /// Onion payload `(delta_k, rho_k)` held by Vat `B_k` (`Some` for `k < H - 1`; `None` on final hop).
     pub onion_to_next: Option<PtlcOnionHopPayload>,
@@ -2151,7 +2116,7 @@ pub fn execute_ptlc_path_backward(
     let adaptor = crs.params.adaptor;
     let last_idx = h - 1;
 
-    // C-01 Transactional Phase 1: Preflight EVERY hop as `Locked`, validate escrow terms,
+    // Transactional Phase 1: Preflight EVERY hop as `Locked`, validate escrow terms,
     // timelock monotonicity, pre-signatures, and intermediate onion/proof presence BEFORE any mutation!
     for k in 0..h {
         let hop = &session.hops[k];
@@ -2194,7 +2159,7 @@ pub fn execute_ptlc_path_backward(
         }
     }
 
-    // C-01 Transactional Phase 2: Compute and verify ALL `H` backward adaptations, extractions,
+    // Transactional Phase 2: Compute and verify ALL `H` backward adaptations, extractions,
     // and payouts into a staging buffer without mutating ANY `session.hops[k].state`!
     struct PendingHopCommit {
         hop_index: usize,
@@ -2280,7 +2245,7 @@ pub fn execute_ptlc_path_backward(
         });
     }
 
-    // C-01 Transactional Phase 3: Commit infallibly ONLY AFTER every hop succeeded!
+    // Transactional Phase 3: Commit infallibly ONLY AFTER every hop succeeded!
     staged_rev.reverse();
     let mut records = Vec::with_capacity(h);
     for commit in staged_rev {
@@ -2321,15 +2286,15 @@ pub fn execute_ptlc_path_backward(
 /// eliminating the free American option on cross-asset hops while conserving every atomic unit.
 pub fn settle_ptlc_hop_timeout(
     hop: &mut PtlcHopLock,
-    now_slot: u64,
+    now_ts_sec: u64,
 ) -> Result<PtlcEscrowPayouts, PtlcError> {
     if !matches!(hop.state, PtlcHopEscrowState::Locked) {
         return Err(PtlcError::EscrowTermsInvalid("hop escrow is not in Locked state"));
     }
-    let payouts = hop.escrow.timeout_grief_payouts(now_slot)?;
+    let payouts = hop.escrow.timeout_grief_payouts(now_ts_sec)?;
     payouts.verify_conservation(&hop.escrow)?;
     hop.state = PtlcHopEscrowState::TimedOutAndCompensated {
-        settled_at_slot: now_slot,
+        settled_at_ts_sec: now_ts_sec,
         payouts,
     };
     Ok(payouts)
@@ -2389,7 +2354,13 @@ pub struct CycleNettingPlan {
     pub residual_sell_by_intent: Vec<u64>,
     pub total_intents_touched: usize,
     pub max_cycle_len_cleared: usize,
+    /// No search from a vertex stopped at [`MAX_CYCLE_SEARCH_NODES`]. When one did, a cycle may have
+    /// been left in the residual intents.
+    pub searched_whole: bool,
 }
+
+/// Steps of one depth-first search from one vertex.
+pub const MAX_CYCLE_SEARCH_NODES: usize = 200_000;
 
 /// Exact integer feasibility test for a directed cycle of edges `[e_0, ..., e_{K-1}]`:
 /// `prod_{j=0}^{K-1} min_buy(e_j) <= prod_{j=0}^{K-1} sell_amount(e_j)` (zero floating point!).
@@ -2554,6 +2525,7 @@ pub fn detect_and_clear_conservation_cycles(
     let mut remaining: Vec<u64> = intents.iter().map(|e| e.sell_amount).collect();
     let mut cleared_cycles = Vec::new();
     let mut touched = BTreeSet::new();
+    let mut searched_whole = true;
 
     // Iteratively discover the best feasible simple directed cycle (preferring longer clearing
     // rings when tied on feasibility, breaking ties deterministically) and clear maximal flow.
@@ -2571,10 +2543,12 @@ pub fn detect_and_clear_conservation_cycles(
                 path_edges: Vec<usize>,
                 best: &'a mut Option<(Vec<usize>, Vec<u64>, u128)>,
                 nodes_visited: usize,
+                cut_short: bool,
             }
 
             fn dfs(ctx: &mut DfsCtx<'_>, u: usize) {
-                if ctx.nodes_visited > 200_000 {
+                if ctx.nodes_visited == MAX_CYCLE_SEARCH_NODES {
+                    ctx.cut_short = true;
                     return;
                 }
                 ctx.nodes_visited += 1;
@@ -2627,8 +2601,10 @@ pub fn detect_and_clear_conservation_cycles(
                 path_edges: Vec::with_capacity(max_cycle_len),
                 best: &mut best_cycle,
                 nodes_visited: 0,
+                cut_short: false,
             };
             dfs(&mut ctx, start);
+            searched_whole &= !ctx.cut_short;
         }
 
         let Some((cycle, flows, _)) = best_cycle else {
@@ -2691,11 +2667,12 @@ pub fn detect_and_clear_conservation_cycles(
         residual_sell_by_intent: remaining,
         total_intents_touched: touched.len(),
         max_cycle_len_cleared,
+        searched_whole,
     })
 }
 
 /// Revalidate every linkage, uniqueness, and native-asset conservation invariant on a
-/// [`ConservationCycleClear`] before settling (`H-09`).
+/// [`ConservationCycleClear`] before settling.
 pub fn validate_conservation_cycle_clear(cycle: &ConservationCycleClear) -> Result<[u8; 32], PtlcError> {
     let k = cycle.cycle_len;
     if k < 2 || cycle.legs.len() != k {
@@ -2765,13 +2742,13 @@ pub fn validate_conservation_cycle_clear(cycle: &ConservationCycleClear) -> Resu
 /// Atomically settle a detected `K`-network [`ConservationCycleClear`] across all `K` networks
 /// using an unbounded-`H` constant-norm `Ring71` PTLC ring (`0` wrapped IOU tokens, `0` aborts,
 /// full context-bound [`PtlcHopLinkProof`] verification, length-prefixed non-replayable leg
-/// messages (`H-08`), and full cycle conservation revalidation (`H-09`)!).
+/// messages, and full cycle conservation revalidation!).
 pub fn settle_conservation_cycle_with_ptlc_ring(
     crs: &PtlcHopLinkCrs,
     cycle: &ConservationCycleClear,
     leg_payer_sks: &[&PqSecretKey],
-    base_expiry_slot: u64,
-    timelock_delta_slots: u64,
+    base_expiry_ts_sec: u64,
+    delta_sec: u64,
     min_grief_bond_bps: u16,
     rng: &mut XofRng,
 ) -> Result<PtlcPathSettlementReport, PtlcError> {
@@ -2781,7 +2758,7 @@ pub fn settle_conservation_cycle_with_ptlc_ring(
             "conservation cycle PTLC settlement requires K >= 2 legs and matching payer keys",
         ));
     }
-    // H-09: revalidate all cycle linkage, uniqueness, and zero-delta conservation invariants!
+    // revalidate all cycle linkage, uniqueness, and zero-delta conservation invariants!
     let cycle_digest = validate_conservation_cycle_clear(cycle)?;
     let mut ring_nonce = [0u8; 32];
     rng.fill(&mut ring_nonce);
@@ -2790,11 +2767,11 @@ pub fn settle_conservation_cycle_with_ptlc_ring(
     for (idx, leg) in cycle.legs.iter().enumerate() {
         let min_bond = ((u128::from(leg.sell_cleared) * u128::from(min_grief_bond_bps))
             .div_ceil(10_000)) as u64;
-        let expiry = base_expiry_slot
-            .checked_add(((k - idx) as u64).saturating_mul(timelock_delta_slots))
+        let expiry = base_expiry_ts_sec
+            .checked_add(((k - idx) as u64).saturating_mul(delta_sec))
             .ok_or(PtlcError::TimelockViolation("ring timelock overflow"))?;
 
-        // H-08: globally unique escrow ID + canonical length-prefixed message binding all terms!
+        // globally unique escrow ID + canonical length-prefixed message binding all terms!
         let escrow_id = {
             let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
             h.absorb(b"DRG/PTLC-CYCLE-ESCROW/v2");
@@ -2832,8 +2809,8 @@ pub fn settle_conservation_cycle_with_ptlc_ring(
                 sender_grief_bond: min_bond,
                 counterparty_liveness_bond: min_bond,
                 min_grief_bond_bps,
-                timelock_expiry_slot: expiry,
-                min_timelock_delta_slots: timelock_delta_slots,
+                expiry_ts_sec: expiry,
+                min_delta_sec: delta_sec,
             },
         });
     }
@@ -2878,8 +2855,8 @@ mod tests {
                     sender_grief_bond: bond,
                     counterparty_liveness_bond: bond,
                     min_grief_bond_bps: 50,
-                    timelock_expiry_slot: 10_000 + ((hop_count - k) as u64) * 100,
-                    min_timelock_delta_slots: 100,
+                    expiry_ts_sec: 10_000 + ((hop_count - k) as u64) * 100,
+                    min_delta_sec: 100,
                 },
             });
             sks.push(sk);
@@ -3051,8 +3028,8 @@ mod tests {
             sender_grief_bond: 0,
             counterparty_liveness_bond: 500,
             min_grief_bond_bps: 50,
-            timelock_expiry_slot: 5_000,
-            min_timelock_delta_slots: 100,
+            expiry_ts_sec: 5_000,
+            min_delta_sec: 100,
         };
         assert!(free_option.validate().is_err());
 
@@ -3192,8 +3169,8 @@ mod tests {
                         sender_grief_bond: 500,
                         counterparty_liveness_bond: 500,
                         min_grief_bond_bps: 50,
-                        timelock_expiry_slot: 10_000 + ((3 - k) as u64) * 100,
-                        min_timelock_delta_slots: 100,
+                        expiry_ts_sec: 10_000 + ((3 - k) as u64) * 100,
+                        min_delta_sec: 100,
                     },
                 });
                 sks.push(sk);
@@ -3202,7 +3179,7 @@ mod tests {
             setup_unbounded_ptlc_path_with_rng(&crs, &sk_refs, &descs, rng).unwrap()
         };
 
-        // C-01 test A: `timeout -> execute` MUST be rejected and leave timed-out hop terminal!
+        // `timeout -> execute` MUST be rejected and leave timed-out hop terminal!
         let mut sess_timeout = build_3hop(&mut rng);
         let _to = settle_ptlc_hop_timeout(&mut sess_timeout.hops[1], 10_250).unwrap();
         assert!(execute_ptlc_path_backward(&crs, &mut sess_timeout).is_err());
@@ -3213,12 +3190,12 @@ mod tests {
         ));
         assert!(matches!(sess_timeout.hops[2].state, PtlcHopEscrowState::Locked));
 
-        // C-01 test B: `execute -> execute` double-settlement MUST be rejected!
+        // `execute -> execute` double-settlement MUST be rejected!
         let mut sess_double = build_3hop(&mut rng);
         let _rep = execute_ptlc_path_backward(&crs, &mut sess_double).unwrap();
         assert!(execute_ptlc_path_backward(&crs, &mut sess_double).is_err());
 
-        // C-01 test C: intermediate onion corruption MUST fail atomically with ZERO hops mutated!
+        // intermediate onion corruption MUST fail atomically with ZERO hops mutated!
         let mut sess_corrupt = build_3hop(&mut rng);
         sess_corrupt.hops[1].onion_to_next = None;
         assert!(execute_ptlc_path_backward(&crs, &mut sess_corrupt).is_err());
@@ -3227,7 +3204,7 @@ mod tests {
             .iter()
             .all(|h| matches!(h.state, PtlcHopEscrowState::Locked)));
 
-        // H-10 negative test: `i64::MIN` in `z_proj` MUST return `Err`, never panic or bypass!
+        // `i64::MIN` in `z_proj` MUST return `Err`, never panic or bypass!
         let mut sess_ok = build_3hop(&mut rng);
         let mut min_proof = sess_ok.hops[0].hop_link_proof.clone().unwrap();
         min_proof.z_proj[0] = i64::MIN;
@@ -3241,7 +3218,7 @@ mod tests {
         );
         assert!(res.is_err(), "i64::MIN in z_proj must be rejected cleanly");
 
-        // X-03 negative test: cross-network replay of a valid hop-link proof with a different
+        // cross-network replay of a valid hop-link proof with a different
         // `network_scope` or `hop_idx` MUST fail verification!
         let mut cross_net_ctx = sess_ok.hops[0].hop_context.clone();
         cross_net_ctx.network_scope = "other-chain".to_string();
@@ -3255,7 +3232,7 @@ mod tests {
         )
         .is_err());
 
-        // M-03 negative test: empty / truncated `y_target` MUST return `Err` without panicking!
+        // empty / truncated `y_target` MUST return `Err` without panicking!
         let mut empty_stmt = sess_ok.hops[0].statement_y.clone();
         empty_stmt.y_target.clear();
         assert!(verify_hop_link_with_context(
@@ -3268,7 +3245,7 @@ mod tests {
         )
         .is_err());
 
-        // M-02 negative test: overflowing `u128::MAX` payout conservation returns `Err` cleanly!
+        // overflowing `u128::MAX` payout conservation returns `Err` cleanly!
         let bad_payout = PtlcEscrowPayouts {
             upstream_receives: u128::MAX,
             downstream_receives: 2,
@@ -3276,27 +3253,20 @@ mod tests {
         };
         assert!(bad_payout.verify_conservation(&sess_ok.hops[0].escrow).is_err());
 
-        // H-06 negative test: heterogeneous slot durations where inbound slot > outbound slot
-        // numerically YET inbound occurs EARLIER in real UTC seconds MUST be rejected!
-        let fast_chain = PtlcNetworkClockSpec {
-            genesis_ts_sec: 1_700_000_000,
-            slot_duration_ms: 400, // Solana-like 400ms
-            clock_skew_margin_sec: 5,
-        };
-        let slow_chain = PtlcNetworkClockSpec {
-            genesis_ts_sec: 1_700_000_000,
-            slot_duration_ms: 12_000, // Ethereum-like 12s
-            clock_skew_margin_sec: 12,
-        };
-        let mut in_terms = sess_ok.hops[0].escrow;
-        let mut out_terms = sess_ok.hops[1].escrow;
-        in_terms.timelock_expiry_slot = 5_000; // +2,000s UTC
-        out_terms.timelock_expiry_slot = 1_000; // +12,000s UTC!
-        assert!(in_terms
-            .check_monotonic_utc_against_outbound(&fast_chain, &out_terms, &slow_chain, 60, 1_700_000_100)
-            .is_err());
+        // Slot numbers of two networks do not compare: the later expiry has the smaller slot here.
+        let genesis_ts_sec = 1_700_000_000;
+        let fast = PtlcNetworkClockSpec { genesis_ts_sec, slot_duration_ms: 400 };
+        let slow = PtlcNetworkClockSpec { genesis_ts_sec, slot_duration_ms: 12_000 };
+        let (earlier, later) = (genesis_ts_sec + 2_000, genesis_ts_sec + 12_000);
+        assert_eq!((fast.first_slot_at(earlier), slow.first_slot_at(later)), (Ok(5_000), Ok(1_000)));
+        assert_eq!(slow.first_slot_at(genesis_ts_sec + 1), Ok(1));
+        assert!(fast.first_slot_at(genesis_ts_sec - 1).is_err());
+        let mut inbound = sess_ok.hops[0].escrow;
+        let mut outbound = sess_ok.hops[1].escrow;
+        (inbound.expiry_ts_sec, outbound.expiry_ts_sec) = (earlier, later);
+        assert!(inbound.check_monotonic_against_outbound(&outbound).is_err());
 
-        // H-09 negative test: forged non-conserving cycle clear MUST be rejected!
+        // forged non-conserving cycle clear MUST be rejected!
         let forged_cycle = ConservationCycleClear {
             cycle_len: 2,
             legs: vec![

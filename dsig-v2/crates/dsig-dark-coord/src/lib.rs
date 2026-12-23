@@ -1,10 +1,13 @@
-//! Bounded dark coordination & optimization protocols with succinct (`< 500 KiB`) collaborative
-//! `dsig-whir` + Libra-masked quadratic sumcheck proofs.
+//! Private coordination: three custodians clear an auction, a dispatch or an equilibrium over
+//! replicated shares and prove the public result (`dark_fba`, `dark_dispatch`, `cce`, `committee`);
+//! a `(t, N)` committee releases a key or an escrow on a condition (`sec_gated_release`,
+//! `gate_slot`); post-quantum adaptor signatures and payment hops (`pq_adaptor_sig`, `pq_ptlc`); a
+//! sequential beacon (`pq_vdf`); and exact optimisation certificates (`optcert`).
 //!
-//! Independent custodian roles communicate over authenticated private ring links (`UnixRing`).
-//! The batch-auction evaluation is secure with abort against one actively deviating custodian
-//! (every multiplication verified before any opening, `active`); the collaborative prover
-//! still trusts each custodian's products. The public proof rejects forged clearings.
+//! The three-custodian evaluation and the collaborative prover are secure with abort against one
+//! deviating custodian: every multiplication is verified before a dependent opening (`active`,
+//! `committee::Role::verified_dot_ext5_batch`). An abort names nobody. `UnixRing` frames messages
+//! over stream sockets the caller has authenticated; it authenticates nobody itself.
 #![forbid(unsafe_code)]
 #![deny(warnings)]
 

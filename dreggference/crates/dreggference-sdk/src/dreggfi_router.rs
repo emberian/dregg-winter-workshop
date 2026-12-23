@@ -5279,7 +5279,7 @@ pub struct IntersectingNetworkCycleAndPtlcRouter {
     pub ptlc_crs: PtlcHopLinkCrs,
     pub max_cycle_len: usize,
     pub max_crawl_hops: usize,
-    pub timelock_delta_slots: u64,
+    pub timelock_delta_sec: u64,
     pub min_grief_bond_bps: u16,
 }
 
@@ -5289,10 +5289,10 @@ impl IntersectingNetworkCycleAndPtlcRouter {
         ptlc_crs: PtlcHopLinkCrs,
         max_cycle_len: usize,
         max_crawl_hops: usize,
-        timelock_delta_slots: u64,
+        timelock_delta_sec: u64,
         min_grief_bond_bps: u16,
     ) -> Result<Self, DreggFiRouterError> {
-        if max_cycle_len < 2 || max_crawl_hops == 0 || timelock_delta_slots == 0 || min_grief_bond_bps > 10_000 {
+        if max_cycle_len < 2 || max_crawl_hops == 0 || timelock_delta_sec == 0 || min_grief_bond_bps > 10_000 {
             return Err(DreggFiRouterError::InvalidConfig(
                 "invalid IntersectingNetworkCycleAndPtlcRouter config",
             ));
@@ -5302,7 +5302,7 @@ impl IntersectingNetworkCycleAndPtlcRouter {
             ptlc_crs,
             max_cycle_len,
             max_crawl_hops,
-            timelock_delta_slots,
+            timelock_delta_sec,
             min_grief_bond_bps,
         })
     }
@@ -5364,7 +5364,7 @@ impl IntersectingNetworkCycleAndPtlcRouter {
         shielded_pools: &mut BTreeMap<String, ChainShieldedPool>,
         exchange_pools: &mut [IntersectingExchangePool],
         intents: &[ShieldedNetworkIntent],
-        base_expiry_slot: u64,
+        base_expiry_ts_sec: u64,
         rng: &mut XofRng,
     ) -> Result<IntersectingNetworkSettlementReport, DreggFiRouterError> {
         let snap_pools = shielded_pools.clone();
@@ -5377,7 +5377,7 @@ impl IntersectingNetworkCycleAndPtlcRouter {
             shielded_pools,
             exchange_pools,
             intents,
-            base_expiry_slot,
+            base_expiry_ts_sec,
             rng,
         );
         if res.is_err() {
@@ -5395,7 +5395,7 @@ impl IntersectingNetworkCycleAndPtlcRouter {
         shielded_pools: &mut BTreeMap<String, ChainShieldedPool>,
         exchange_pools: &mut [IntersectingExchangePool],
         intents: &[ShieldedNetworkIntent],
-        base_expiry_slot: u64,
+        base_expiry_ts_sec: u64,
         rng: &mut XofRng,
     ) -> Result<IntersectingNetworkSettlementReport, DreggFiRouterError> {
         if intents.is_empty() {
@@ -5564,8 +5564,8 @@ impl IntersectingNetworkCycleAndPtlcRouter {
                 &self.ptlc_crs,
                 &ring,
                 &leg_sks,
-                base_expiry_slot,
-                self.timelock_delta_slots,
+                base_expiry_ts_sec,
+                self.timelock_delta_sec,
                 self.min_grief_bond_bps,
                 rng,
             )
@@ -5678,8 +5678,8 @@ impl IntersectingNetworkCycleAndPtlcRouter {
                     )
                 };
                 let bond = ((u128::from(principal) * u128::from(bond_bps)).div_ceil(10_000)) as u64;
-                let expiry = base_expiry_slot
-                    .checked_add(((total_ptlc_hops - hop_idx) as u64).saturating_mul(self.timelock_delta_slots))
+                let expiry = base_expiry_ts_sec
+                    .checked_add(((total_ptlc_hops - hop_idx) as u64).saturating_mul(self.timelock_delta_sec))
                     .ok_or_else(|| DreggFiRouterError::DarkCoord("PTLC crawl timelock overflow".into()))?;
                 let mut msg = Vec::with_capacity(64 + net_label.len());
                 msg.extend_from_slice(b"DRG/PTLC-CRAWL-HOP/v1|");
@@ -5700,8 +5700,8 @@ impl IntersectingNetworkCycleAndPtlcRouter {
                         sender_grief_bond: bond,
                         counterparty_liveness_bond: bond,
                         min_grief_bond_bps: bond_bps,
-                        timelock_expiry_slot: expiry,
-                        min_timelock_delta_slots: self.timelock_delta_slots,
+                        expiry_ts_sec: expiry,
+                        min_delta_sec: self.timelock_delta_sec,
                     },
                 });
             }

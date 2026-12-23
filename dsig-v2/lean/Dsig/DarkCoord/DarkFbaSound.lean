@@ -7,8 +7,8 @@ import Dsig.Tactics.StdAxioms
 /-!
 # `Dsig.DarkCoord.DarkFbaSound` — Farkas / Complementary-Slackness Clearing Optimality & `Ext5` Active-Malicious SPDZ Integrity
 
-Mechanizes the sealed Frequent Batch Auction clearing engine (`crates/dsig-dark-coord/src/dark_fba.rs`)
-and byte-exact on-chain clearing verifier (`dreggference-darkfba`):
+About the certificate of an auction cleared in the open (`crates/dsig-dark-coord/src/dark_fba/cert.rs`),
+and about SPDZ MACs over `Ext5`:
 
 1. **Primal-Dual LP & Complementary-Slackness Optimality**:
    - `fba_dual_nonneg`, `fba_dual_feasibility_identity`: closed-form non-negative box multipliers
@@ -24,16 +24,15 @@ and byte-exact on-chain clearing verifier (`dreggference-darkfba`):
    - `fba_farkas_refutes_strictly_better_surplus`: materializes the `2N + 3` integer Farkas
      inequality system and nonnegative multipliers (mirroring `DarkFbaClearingCert::farkas_unsat_proof`)
      and invokes `Dsig.CertCheckers.FarkasCombination.infeasible_rat` to refute surplus `≥ S* + 1`.
-   - `checkDarkFbaCert_sound`: executable verifier mirroring `dreggference-darkfba::verify` and
+   - `checkDarkFbaCert_sound`: executable verifier mirroring
      `DarkFbaClearingCert::verify` implies exact volume conservation, individual rationality at
      `price`, strict ITM full fill + marginal slot-priority, global rational LP surplus optimality,
      maximum clearable volume across ticks `0..64`, and ties-low clearing price optimality.
 
 2. **`Ext5` (`304`-Bit) SPDZ-MAC Algebra & Unattributed Single-Share Tamper Detection**:
-   - **Scope note**: `clear_ext5_fba` in `dark_fba.rs` is a single-process `Ext5` SPDZ reference
-     simulator that checks replicated key/wire overlap, a single masked global MAC residual sum,
-     and aggregate triple sacrifice, returning unattributed `AuthenticationFailed { phase }` with
-     no pair-voting blame or dispute opening (while networked 3-process execution uses `evaluate_role`).
+   - **Scope**: algebra of a replicated SPDZ-MAC evaluation. No Rust runs one now: the custodians'
+     evaluation is `evaluate_role`, whose checks are `Checked` (`active.rs`) and
+     `verified_dot_ext5_batch` (`Dsig.DarkCoord.CollabProverPrivacy`).
    - `spdz_mac_linear_hom`, `spdz_beaver_mul_exact`: local linear ops and Beaver multiplications
      preserve the `Ext5` SPDZ MAC invariant `m = α * x` with exact additive error propagation.
    - `spdz_mac_forgery_bound`: over `Ext5` (`|Ext5| = p61^5 > 2^304`), any nonzero value tamper
@@ -45,8 +44,7 @@ and byte-exact on-chain clearing verifier (`dreggference-darkfba`):
      batched Beaver-triple sacrifice check reveals zero bits of honest triples and catches any
      nonzero triple error `e_j ≠ 0` for all but at most `M` challenges `χ ∈ S`.
    - `ext5_integrity_honest_passes`, `single_key_share_tamper_aborts`,
-     `single_wire_share_tamper_aborts`: exact unattributed detection/abort theorems matching Rust's
-     `AuthenticationFailed { phase }` for ANY single-share key (`alphaOwn` OR `alphaNext`) or wire
+     `single_wire_share_tamper_aborts`: exact unattributed detection/abort theorems for ANY single-share key (`alphaOwn` OR `alphaNext`) or wire
      (`valOwn`, `valNext`, `macOwn`, `macNext`) tamper.
    - `replicated_pair_identifies_corrupt_custodian`, `replicated_overlap_tamper_accuses_corrupt`,
      & `single_key_tamper_unattributable_when_batch_sum_zero`: honest single-share analysis of
@@ -55,7 +53,7 @@ and byte-exact on-chain clearing verifier (`dreggference-darkfba`):
      exhibiting the exact zero-batch counterexample showing why pair-voting attribution fails on
      single-share faults while unattributed `ext5IntegrityCheck` always aborts.
    - `spdz_triple_batch_mac_check_sound`: disjoint consecutive powers `(χ^{3k+1}, χ^{3k+2}, χ^{3k+3})`
-     for `(a_k, b_k, c_k)` in `Ext5Session::refill_triples` prevent adjacent-triple MAC cancellation.
+     for `(a_k, b_k, c_k)` prevent adjacent-triple MAC cancellation.
    - `fp61_lt_iff_top_all_ones_mul_lo_sum_eq_zero` & `fp61_three_share_reduction_exact`:
      canonicality check `< p61` on 61-bit share decompositions and exactness of two-subtraction
      `Fp61` 3-share bit reduction over `p61 = 2^61 - 2^54 + 1`.
@@ -74,7 +72,7 @@ open CommRingOps LawfulCommRing
 /-- Number of discrete price ticks (`0..63`); `64` is the no-trade sentinel tick. -/
 def numTicks : Nat := 64
 
-/-- A single-good bounded limit order matching `dark_fba::Order` and `dreggference-darkfba`. -/
+/-- A single-good bounded limit order matching `dark_fba::Order`. -/
 structure FbaOrder where
   buy : Bool
   tick : Nat
@@ -85,7 +83,7 @@ structure FbaOrder where
 def orderValid (o : FbaOrder) : Bool :=
   decide (o.tick < numTicks ∧ o.qty ≤ 65535) && (!(decide (o.qty = 0)) || (!o.buy && decide (o.tick = 0)))
 
-/-- Compact clearing certificate matching `DarkFbaClearingCert` / `dreggference-darkfba`. -/
+/-- Compact clearing certificate matching `DarkFbaClearingCert`. -/
 structure DarkFbaCert where
   orders : List FbaOrder
   fills : List Nat
@@ -658,7 +656,7 @@ def volumeAt (orders : List FbaOrder) (t : Nat) : Nat :=
   min (supplyAt orders t) (demandAt orders t)
 
 /-- Scan ticks `0..k-1` computing `(bestVolume, firstBestPrice, firstCrossDual)` matching
-`dreggference-darkfba/src/lib.rs::verify` and `dark_fba.rs::DarkFbaClearingCert::verify`. -/
+`dark_fba/cert.rs::DarkFbaClearingCert::verify`. -/
 def scanTicks (orders : List FbaOrder) : Nat → Nat × Nat × Nat
   | 0 => (0, numTicks, numTicks)
   | k + 1 =>
@@ -707,8 +705,8 @@ private theorem scanTicks_spec (orders : List FbaOrder) :
           have ⟨h1, h2, h3⟩ := ih.2.2 hpos
           exact ⟨Nat.lt_succ_of_lt h1, h2, h3⟩
 
-/-- Per-order check loop carrying `marginalClosedBuy`, `marginalClosedSell`, mirrors
-`dreggference-darkfba/src/lib.rs::verify` lines 36-66. -/
+/-- Per-order check loop carrying `marginalClosedBuy`, `marginalClosedSell`: the loop of
+`DarkFbaClearingCert::verify`. -/
 def checkOrdersLoop (price dual : Nat) (closedSell closedBuy : Bool) :
     List FbaOrder → List Nat → Bool
   | [], [] => true
@@ -1130,7 +1128,7 @@ def honestShare {R : Type} (v m : Fin 3 → R) (p : Fin 3) : ReplicatedShare R :
   ⟨v p, v (nextParty p), m p, m (nextParty p)⟩
 
 /-- Concrete recursive MAC residual accumulator for the pair `{p1, p2} = {0, 1, 2} \ {excluded}`,
-mirroring `Ext5Session::open_batch_and_verify` without reading custodian `excluded` or reconstructing `α`. -/
+without reading custodian `excluded` or reconstructing `α`. -/
 def pairMacCheckLoop {R : Type} [CommRingOps R] [DecidableEq R]
     (k1 k2 : ReplicatedKey R) (p1 p2 : Fin 3) (χ pow : R)
     (chk1Own chk1Next chk2Own chk2Next : R) :
@@ -1175,9 +1173,8 @@ def replicatedOverlapCheck {R : Type} [DecidableEq R]
       wires.all fun w =>
         decide ((w p).valNext = (w q).valOwn) && decide ((w p).macNext = (w q).macOwn)
 
-/-- Single masked global SPDZ MAC residual accumulator across all 3 parties (matching Rust's
-single-process `Ext5` simulator: one global masked residual sum, zero pair-voting and zero
-custodian attribution). -/
+/-- Single masked global SPDZ MAC residual accumulator across all 3 parties: one masked residual sum,
+with no pair voting, so it names nobody. -/
 def globalMaskedMacLoop {R : Type} [CommRingOps R] [DecidableEq R]
     (key : Fin 3 → ReplicatedKey R) (χ pow accVal accMac : R) :
     List (Fin 3 → ReplicatedShare R) → Bool
@@ -1434,8 +1431,7 @@ theorem ext5_integrity_honest_passes
   · exact globalMaskedMacLoop_honest α χ one zero zero (mask :: wires) (by rw [mul_zero]) hwires
 
 /-- **Single-Share Key Tamper Unattributed Detection (`single_key_share_tamper_aborts`)**:
-Matching Rust's single-share key fault injector (`tamper_mac_key` mutating ONLY `alphaOwn`, or a
-corrupt custodian mutating ONLY `alphaNext`), if corrupt custodian `corrupt` tampers EITHER
+If corrupt custodian `corrupt` tampers EITHER
 `alphaOwn ≠ α corrupt` OR `alphaNext ≠ α (nextParty corrupt)`, then `replicatedOverlapCheck` (and
 hence `ext5IntegrityCheck`) unconditionally returns `false` (`AuthenticationFailed`, no attribution). -/
 theorem single_key_share_tamper_aborts
@@ -1468,8 +1464,7 @@ theorem single_key_share_tamper_aborts
   exact ⟨hov, by simp [ext5IntegrityCheck, hov]⟩
 
 /-- **Single-Share Wire Tamper Unattributed Detection (`single_wire_share_tamper_aborts`)**:
-Matching Rust's single-share wire fault injectors (`tamper_order_mac`, `tamper_order_value_and_mac`,
-`tamper_cell_mac`), if corrupt custodian `corrupt` tampers ANY ONE of its four replicated shares
+If corrupt custodian `corrupt` tampers ANY ONE of its four replicated shares
 (`valOwn`, `valNext`, `macOwn`, or `macNext`) on ANY wire `w ∈ mask :: wires`, then
 `replicatedOverlapCheck` (and hence `ext5IntegrityCheck`) unconditionally returns `false`
 (`AuthenticationFailed`, no attribution). -/
@@ -1628,12 +1623,11 @@ private theorem pairMacCheckLoop_tampered_key_sum
       exact hih
 
 /-- **Necessity Falsifier (`single_key_tamper_unattributable_when_batch_sum_zero`)**:
-When `corrupt = 0` tampers ONLY `alphaOwn` (matching Rust `tamper_mac_key`, leaving `alphaNext`
+When `corrupt = 0` tampers ONLY `alphaOwn` (leaving `alphaNext`
 honest) and the wire batch is empty (`batchValEval [] χ = 0`), BOTH pair `{1, 2}` (`excluded = 0`)
 AND pair `{0, 1}` (`excluded = 2`) pass `pairCheckReplicated`, so `identifyCorrupt` returns `none`
 — whereas unattributed `replicatedOverlapCheck` STILL returns `false` unconditionally! This proves
-why `batchValEval ≠ 0` is essential for single-share attribution and why Rust's single-process
-`Ext5` simulator uses unattributed `AuthenticationFailed { phase }`. -/
+why `batchValEval ≠ 0` is essential for single-share attribution. -/
 theorem single_key_tamper_unattributable_when_batch_sum_zero
     (α : Fin 3 → R) (badOwn : R) (hBad : badOwn ≠ α 0) (χ : R) :
     let key' : Fin 3 → ReplicatedKey R := fun p =>
@@ -1670,8 +1664,7 @@ variable {R : Type} [LawfulIntegralDomain R] [DecidableEq R]
 
 /-- **Single-Share Key Tamper Pair Attribution (`replicated_overlap_tamper_accuses_corrupt`)**:
 Over an integral domain (`LawfulIntegralDomain R`, e.g. `Ext5`), if corrupt custodian `corrupt`
-tampers with **EITHER** a single key share `(key' corrupt).alphaOwn ≠ α corrupt` (matching Rust
-`tamper_mac_key`) **OR** `(key' corrupt).alphaNext ≠ α (nextParty corrupt)` (or both) while wires
+tampers with **EITHER** a single key share `(key' corrupt).alphaOwn ≠ α corrupt` **OR** `(key' corrupt).alphaNext ≠ α (nextParty corrupt)` (or both) while wires
 are honest with nonzero weighted opened sum `batchValEval wires' χ ≠ zero`, then:
 - the honest pair (`excluded = corrupt`) passes `pairCheckReplicated`;
 - one other pair fails the key-overlap check;
@@ -1813,7 +1806,7 @@ private theorem bitsVal_61_split (b : Nat → Nat) :
 /-- **Canonical `< p61` Bit-Decomposition Check (`fp61_lt_iff_top_all_ones_mul_lo_sum_eq_zero`)**:
 For any 61-bit boolean vector `b` (`∀ j, b j ∈ {0, 1}`), its integer value satisfies
 `bitsVal b 61 < p61` (`p61 = 2^61 - 2^54 + 1`) IF AND ONLY IF `(top7Prod b * bitsSum b 54) % p61 = 0`.
-Mechanizes the 7-multiplication zero-leakage canonicality check in `Ext5Session::fp61_to_bits_batch`. -/
+Mechanizes the 7-multiplication zero-leakage canonicality check. -/
 theorem fp61_lt_iff_top_all_ones_mul_lo_sum_eq_zero (b : Nat → Nat)
     (hb : ∀ j, b j = 0 ∨ b j = 1) :
     bitsVal b 61 < p61 ↔ (top7Prod b * bitsSum b 54) % p61 = 0 := by
@@ -1855,7 +1848,7 @@ theorem fp61_lt_iff_top_all_ones_mul_lo_sum_eq_zero (b : Nat → Nat)
 /-- **Apex Theorem 6 (`fp61_three_share_reduction_exact`)**:
 For any three canonical `Fp61` additive shares `x0, x1, x2 < p61` (`p61 = 2^61 - 2^54 + 1`),
 two conditional subtractions of `p61` from `s = x0 + x1 + x2` compute `(x0 + x1 + x2) % p61`
-exactly (mechanizing `Ext5Session::fp61_to_bits_batch` and `dark_fba::field_value`). -/
+exactly (`dark_fba::field_value`). -/
 theorem fp61_three_share_reduction_exact (x0 x1 x2 : Nat)
     (h0 : x0 < p61) (h1 : x1 < p61) (h2 : x2 < p61) :
     let s := x0 + x1 + x2

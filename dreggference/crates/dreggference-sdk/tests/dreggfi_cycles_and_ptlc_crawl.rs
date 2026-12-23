@@ -250,7 +250,7 @@ fn five_network_conservation_ring_and_four_pool_multihop_ptlc_crawl_zero_wrapped
         crs,
         8,   // max_cycle_len
         8,   // max_crawl_hops
-        120, // timelock_delta_slots
+        120, // timelock_delta_sec
         50,  // min_grief_bond_bps
     )
     .unwrap();

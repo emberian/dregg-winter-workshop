@@ -5,7 +5,7 @@
 //! Returned amounts are private inputs to note construction, not public events.
 
 use super::{
-    DREGGFERENCE_FBA_MAX_ORDERS, DarkFbaClearingCert, DarkFbaError, Order, compute_book_root,
+    MAX_CERT_ORDERS, DarkFbaClearingCert, DarkFbaError, Order, compute_book_root,
 };
 use std::collections::BTreeSet;
 
@@ -67,7 +67,7 @@ impl FundedBatch {
         terms: Terms,
         locks: &[FundedOrder],
     ) -> Result<Self, FundingError> {
-        if locks.is_empty() || locks.len() > DREGGFERENCE_FBA_MAX_ORDERS {
+        if locks.is_empty() || locks.len() > MAX_CERT_ORDERS {
             return Err(FundingError::InvalidBook);
         }
         let mut keys = BTreeSet::new();

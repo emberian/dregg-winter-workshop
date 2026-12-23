@@ -103,7 +103,7 @@ use crate::pq_vdf::{PqVdfCheckpointProof, verify_parallel_with_limit};
 pub type GatePredicateVerifierFn =
     Arc<dyn Fn(&GateCondition, &GatePredicateWitness) -> bool + Send + Sync>;
 
-/// Default upper bound on `TemporalEpoch` VDF steps verified by a committee seat (`M4` CPU cap).
+/// Default upper bound on `TemporalEpoch` VDF steps verified by a committee seat.
 pub const DEFAULT_MAX_TEMPORAL_VDF_STEPS: u64 = 1 << 20;
 
 /// RFC 9861 `TurboSHAKE256` domain byte (`0x1F`).
@@ -153,11 +153,6 @@ impl SecGatedProfile {
     /// Fixed Hamming weight `w_phi = 32` of each condition's selector support in `0..m_s`.
     pub const fn selector_weight(self) -> usize {
         32
-    }
-
-    /// Legacy alias returning [`Self::selector_weight`].
-    pub const fn cover_free_prime(self) -> usize {
-        self.selector_weight()
     }
 
     /// Number of columns `m_s = 256` in each seat's Module-LWE secret and abort key
@@ -263,17 +258,19 @@ pub enum GateReleaseError {
 /// be encrypted completely offline and non-interactively.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum GateCondition {
-    /// Theorem-gated release (`"zolean-verified"`): unlocks once a certificate proving
-    /// `goal_expr_hash` under `env_root` is signed by the encryptor-pinned `.zolean` kernel key
-    /// (`required_vk_or_cert_anchor == vk_anchor_digest(&kernel_pk)`) or matches the encryptor-pinned
-    /// certificate anchor digest.
+    /// Unlocks on a statement, signed under the key the encryptor pinned
+    /// (`required_vk_or_cert_anchor == vk_anchor_digest(&kernel_pk)`), that `goal_expr_hash` is
+    /// proved under `env_root`, or on the preimage of a certificate digest the encryptor pinned.
+    /// The seat checks the signature or the digest and no proof: a seat that checks the `.zolean`
+    /// itself does so in its `predicate_verifier`.
     TheoremVerified {
         env_root: [u8; 32],
         goal_expr_hash: [u8; 32],
         required_vk_or_cert_anchor: [u8; 32],
     },
-    /// External world-fact gate: unlocks once an attested notary quorum (`notary_quorum_root`)
-    /// certifies `predicate_digest` under encryptor-pinned `required_notary_anchor`.
+    /// Unlocks on a statement about `predicate_digest` signed under the one key pinned as
+    /// `required_notary_anchor`, or on the preimage of a pinned digest. `notary_quorum_root` is part
+    /// of what is signed; the seat does not check a quorum under it.
     AttestedWebFact {
         notary_quorum_root: [u8; 32],
         predicate_digest: [u8; 32],
@@ -306,10 +303,13 @@ pub enum GateCondition {
         seat_pins: Vec<[u8; 32]>,
         trust_anchors: Vec<Vec<u8>>,
     },
-    /// Pre-onboarding DKIM / JMAP email identity gate bound to `selector_domain_root`.
-    DkimEmail {
+    /// Unlocks on a statement, signed under the key pinned as `attestor`, that the holder of
+    /// `email_lc` named the claimant's one-time `eph_root`. How the attestor knows (a DKIM
+    /// signature, a mailbox login) is between it and the encryptor who pinned it.
+    AttestedEmail {
         email_lc: String,
-        selector_domain_root: [u8; 32],
+        /// [`GatePredicateWitness::vk_anchor_digest`] of the attestor's key.
+        attestor: [u8; 32],
     },
     /// `Authmesh` policy gate (`PanZk.Bushel.AuthmeshPolicyGate`): unlocks for a claimant who
     /// presents a grant from the pinned root key and acts for that root, on an object the gate's
@@ -322,7 +322,7 @@ pub enum GateCondition {
 
 impl GateCondition {
     /// Kind tag byte (`0x01` temporal, `0x02` `.zolean` theorem, `0x03` attested web fact,
-    /// `0x04` `pqtlsn` GitHub handle, `0x05` `pqtlsn` DNS origin, `0x06` DKIM email,
+    /// `0x04` `pqtlsn` GitHub handle, `0x05` `pqtlsn` DNS origin, `0x06` attested email,
     /// `0x07` `Authmesh` policy).
     pub const fn kind_tag(&self) -> u8 {
         match self {
@@ -331,7 +331,7 @@ impl GateCondition {
             Self::AttestedWebFact { .. } => 0x03,
             Self::PqtlsnGithubHandle { .. } => 0x04,
             Self::PqtlsnDnsOrigin { .. } => 0x05,
-            Self::DkimEmail { .. } => 0x06,
+            Self::AttestedEmail { .. } => 0x06,
             Self::AuthmeshPolicy(_) => 0x07,
         }
     }
@@ -343,12 +343,12 @@ impl GateCondition {
     pub const fn requires_eph_root_binding(&self) -> bool {
         matches!(
             self,
-            Self::PqtlsnGithubHandle { .. } | Self::PqtlsnDnsOrigin { .. } | Self::DkimEmail { .. }
+            Self::PqtlsnGithubHandle { .. } | Self::PqtlsnDnsOrigin { .. } | Self::AttestedEmail { .. }
         )
     }
 
     /// Validate canonical syntax of every [`GateCondition`] identically across encryption and
-    /// extraction (`M-12`: prevents encrypting to an uppercase or malformed identity that can never
+    /// extraction (prevents encrypting to an uppercase or malformed identity that can never
     /// be released).
     pub fn validate(&self) -> Result<(), GateReleaseError> {
         match self {
@@ -370,7 +370,7 @@ impl GateCondition {
                     return Err(GateReleaseError::InvalidParameters);
                 }
             }
-            Self::DkimEmail { email_lc, .. } => {
+            Self::AttestedEmail { email_lc, .. } => {
                 if !is_canonical_email(email_lc) {
                     return Err(GateReleaseError::InvalidParameters);
                 }
@@ -432,15 +432,12 @@ impl GateCondition {
                 h.absorb(well_known_path.as_bytes());
                 absorb_pinned_notary(&mut h, seat_pins, trust_anchors);
             }
-            Self::DkimEmail {
-                email_lc,
-                selector_domain_root,
-            } => {
-                h.absorb(b"DRG/WIBE/ID/v1/dkim-email");
+            Self::AttestedEmail { email_lc, attestor } => {
+                h.absorb(b"DRG/GATE/ID/attested-email");
                 let norm = email_lc.to_ascii_lowercase();
                 h.absorb_u64(norm.len() as u64);
                 h.absorb(norm.as_bytes());
-                h.absorb(selector_domain_root);
+                h.absorb(attestor);
             }
             Self::AuthmeshPolicy(gate) => {
                 h.absorb(b"DRG/WIBE/ID/v2/authmesh-policy");
@@ -456,14 +453,14 @@ impl GateCondition {
 /// [`crate::gate_slot::SeatPolicy`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GatePredicateWitness {
-    /// `.zolean` kernel proof transcript verified against `condition.required_vk_or_cert_anchor`
-    /// (either via post-quantum kernel signature `(kernel_pk, kernel_sig)` or exact anchor hash).
+    /// The certificate bytes of a [`GateCondition::TheoremVerified`]: signed by the pinned key, or
+    /// the preimage of the pinned digest.
     TheoremCertificate {
         proof_transcript: Vec<u8>,
         kernel_attestation: Option<(PqPublicKey, PqSignature)>,
     },
-    /// Attested notary quorum payload verified against `condition.required_notary_anchor`
-    /// (either via post-quantum notary signature `(notary_pk, notary_sig)` or exact anchor hash).
+    /// The payload of an [`GateCondition::AttestedWebFact`]: signed by the pinned key, or the
+    /// preimage of the pinned digest.
     WebFactAttestation {
         attestation_payload: Vec<u8>,
         notary_attestation: Option<(PqPublicKey, PqSignature)>,
@@ -485,12 +482,13 @@ pub enum GatePredicateWitness {
         receipt: Vec<u8>,
         eph_root: [u8; 32],
     },
-    /// DKIM / JMAP email ownership receipt binding `email_lc` and the claimant's one-time `eph_root`.
-    DkimEmailReceipt {
+    /// The attestor's signature over `email_lc`, the claimant's one-time `eph_root` and whatever
+    /// `evidence` the attestor chose to publish, which the seat does not read.
+    EmailAttestation {
         email_lc: String,
-        dkim_header_bytes: Vec<u8>,
+        evidence: Vec<u8>,
         eph_root: [u8; 32],
-        dkim_attestation: Option<(PqPublicKey, PqSignature)>,
+        attestation: (PqPublicKey, PqSignature),
     },
     /// A presented `Authmesh` grant: a chain of delegation links from the gate's root to the
     /// claimant, each tagged with `ML-DSA-44` by the holder before it, the discharges of its
@@ -587,12 +585,6 @@ fn absorb_pinned_notary(h: &mut TurboShake256, seat_pins: &[[u8; 32]], trust_anc
     }
 }
 
-/// Read a gate's `pqtlsn` receipt: it verifies under `seat_pins`, its chain validates to one of
-/// `trust_anchors` at the statement's time, its server is `server`, its one request opens with the
-/// public `request_line`, its statement's `context` (the 32 bytes the session signs for its
-/// caller) is the claimant's `eph_root`, and its response is one HTTP/1.1 `200 OK` with a JSON
-/// body. The response is read from the plaintext opened under the disclosed `SATS_0`; that
-/// disclosure is temporary: the witnessed-call proof replaces it.
 /// What names a `pqtlsn` receipt's session for replay: Keccak-256 of its signed message (the
 /// statement and its preimage), which re-serializing the receipt or dropping a signature does not
 /// change; the receipt's bytes when they do not parse (such a receipt never verifies).
@@ -603,6 +595,12 @@ fn receipt_session_digest(receipt: &[u8]) -> [u8; 32] {
     }
 }
 
+/// Read a gate's `pqtlsn` receipt: it verifies under `seat_pins`, its chain validates to one of
+/// `trust_anchors` at the statement's time, its server is `server`, its one request opens with the
+/// public `request_line`, its statement's `context` (the 32 bytes the session signs for its
+/// caller) is the claimant's `eph_root`, and its response is one HTTP/1.1 `200 OK` with a JSON
+/// body. The response is read from the plaintext opened under the disclosed `SATS_0`; that
+/// disclosure is temporary: the witnessed-call proof replaces it.
 fn read_gate_receipt(
     receipt: &[u8],
     seat_pins: &[[u8; 32]],
@@ -622,7 +620,7 @@ impl GatePredicateWitness {
         match self {
             Self::PqtlsnGithubReceipt { eph_root, .. }
             | Self::PqtlsnDnsReceipt { eph_root, .. }
-            | Self::DkimEmailReceipt { eph_root, .. } => Some(*eph_root),
+            | Self::EmailAttestation { eph_root, .. } => Some(*eph_root),
             Self::TheoremCertificate { .. }
             | Self::WebFactAttestation { .. }
             | Self::TemporalVdfProof { .. }
@@ -631,7 +629,7 @@ impl GatePredicateWitness {
     }
 
     /// Canonical 32-byte claim nullifier digest uniquely identifying this witness presentation
-    /// (`H-03` per-seat witness/receipt replay prevention).
+    /// (a seat refuses a replayed witness).
     pub fn claim_nullifier(&self, condition: &GateCondition, eph_root: &[u8; 32]) -> [u8; 32] {
         let mut h = claim_nullifier_hasher(&condition.gate_id(), eph_root);
         match self {
@@ -661,13 +659,13 @@ impl GatePredicateWitness {
                 h.absorb(r);
                 h.absorb(&receipt_session_digest(receipt));
             }
-            Self::DkimEmailReceipt { email_lc, dkim_header_bytes, eph_root: r, .. } => {
+            Self::EmailAttestation { email_lc, evidence, eph_root: r, .. } => {
                 h.absorb(&[0x06]);
                 h.absorb_u64(email_lc.len() as u64);
                 h.absorb(email_lc.as_bytes());
                 h.absorb(r);
-                h.absorb_u64(dkim_header_bytes.len() as u64);
-                h.absorb(dkim_header_bytes);
+                h.absorb_u64(evidence.len() as u64);
+                h.absorb(evidence);
             }
             Self::AuthmeshPresentation { claim, .. } => absorb_authmesh_claim(&mut h, claim),
         }
@@ -716,21 +714,21 @@ impl GatePredicateWitness {
         h.digest32()
     }
 
-    /// Compute canonical DKIM email witness digest bound to `(selector_domain_root, email_lc, eph_root, dkim_header_bytes)`.
-    pub fn dkim_receipt_digest(
-        selector_domain_root: &[u8; 32],
+    /// What an attestor signs for [`Self::EmailAttestation`].
+    pub fn email_attestation_digest(
+        attestor: &[u8; 32],
         email_lc: &str,
         eph_root: &[u8; 32],
-        dkim_header_bytes: &[u8],
+        evidence: &[u8],
     ) -> [u8; 32] {
         let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
-        h.absorb(b"DRG/WIBE/DKIM-WIT/v1");
-        h.absorb(selector_domain_root);
+        h.absorb(b"DRG/GATE/EMAIL-ATTESTATION/v1");
+        h.absorb(attestor);
         h.absorb_u64(email_lc.len() as u64);
         h.absorb(email_lc.as_bytes());
         h.absorb(eph_root);
-        h.absorb_u64(dkim_header_bytes.len() as u64);
-        h.absorb(dkim_header_bytes);
+        h.absorb_u64(evidence.len() as u64);
+        h.absorb(evidence);
         h.digest32()
     }
 
@@ -868,32 +866,14 @@ impl GatePredicateWitness {
                 call.json_str("eph_root").is_ok_and(|s| s == stated)
             }
             (
-                GateCondition::DkimEmail {
-                    email_lc,
-                    selector_domain_root,
-                },
-                Self::DkimEmailReceipt {
-                    email_lc: wit_email,
-                    dkim_header_bytes,
-                    eph_root,
-                    dkim_attestation,
-                },
+                GateCondition::AttestedEmail { email_lc, attestor },
+                Self::EmailAttestation { email_lc: wit_email, evidence, eph_root, attestation: (pk, sig) },
             ) => {
-                if !is_canonical_lower_ascii_nonempty(email_lc)
-                    || !email_lc.contains('@')
-                    || wit_email != email_lc
-                    || dkim_header_bytes.is_empty()
-                    || *eph_root == [0u8; 32]
-                {
-                    return false;
-                }
-                let digest = Self::dkim_receipt_digest(
-                    selector_domain_root,
-                    wit_email,
-                    eph_root,
-                    dkim_header_bytes,
-                );
-                check_anchor(digest, selector_domain_root, dkim_attestation)
+                is_canonical_email(email_lc)
+                    && wit_email == email_lc
+                    && *eph_root != [0u8; 32]
+                    && Self::vk_anchor_digest(pk) == *attestor
+                    && pq_verify(pk, &Self::email_attestation_digest(attestor, email_lc, eph_root, evidence), sig)
             }
             _ => false,
         }
@@ -1132,7 +1112,7 @@ pub struct SecGatedParams {
     pub profile: SecGatedProfile,
     pub crs_seed: [u8; 32],
     /// Canonical ceremony digest binding `(crs_seed, profile, sharing, share_key_rank)` against
-    /// cross-ceremony replay (`H-01`).
+    /// cross-ceremony replay.
     pub ceremony_id: [u8; 32],
     /// Public `k x k` CRS matrix `A` in NTT domain for fast matrix-vector products, plus power basis.
     pub a_coeff: Vec<Ring71Coeff>,
@@ -1164,7 +1144,7 @@ pub struct SecGatedParams {
     /// Worst-case decryption error infinity norm under any accepted condition key:
     /// `k * 140 * eta * (key_s_bound + key_e_bound) + eta` (guaranteed strictly `< QUARTER_MODULUS`).
     pub worst_case_accepted_noise: u128,
-    /// Maximum `TemporalEpoch` VDF steps a seat will evaluate during verification (`M4` CPU bound).
+    /// Maximum `TemporalEpoch` VDF steps a seat will evaluate during verification.
     pub max_temporal_vdf_steps: u64,
     /// Optional cryptographic / kernel predicate verifier callback enforced inside `verify_for`.
     pub predicate_verifier: Option<GatePredicateVerifierFn>,
@@ -1448,7 +1428,7 @@ pub struct SeatDkgBroadcast {
     pub proof: AmortizedSharingProof,
     /// Per-seat post-quantum public key authenticating DKG and release messages.
     pub auth_pk: PqPublicKey,
-    /// Signature over every field above (`H-01`).
+    /// Signature over every field above.
     pub auth_pop_sig: PqSignature,
 }
 
@@ -1461,7 +1441,7 @@ pub struct SeatDkgPrivatePackage {
     /// `P_from(x_to) = sum_r G[to, r] P_{from, r}` with `P_{from, 0} = S_from`: uniform in
     /// `R_q^{k x cols}` jointly over any set of seats too small to reconstruct.
     pub s_share: Vec<Ring71Coeff>,
-    /// Post-quantum signature by `from_seat`'s `auth_sk` over this package and its broadcast (`H-01`).
+    /// Post-quantum signature by `from_seat`'s `auth_sk` over this package and its broadcast.
     pub package_sig: PqSignature,
     /// Self-delivered per-seat signing key (`Some` iff `from_seat == to_seat`).
     auth_sk: Option<PqSecretKey>,
@@ -1507,24 +1487,24 @@ pub struct DkgComplaint {
 /// What a `SecGatedRelease` seat has released and consumed.
 #[derive(Clone, Default)]
 struct SeatReleaseState {
-    /// `(gate_id, support)` released by this seat (`H1` collision & isolation guard).
+    /// `(gate_id, support)` released by this seat.
     released_gates: Vec<([u8; 32], Vec<usize>)>,
     /// One-shot discharges consumed by admitted claims on `Authmesh` gates.
     consumed_discharges: ConsumedDischarges,
 }
 
 /// Aggregated long-term secret share held by seat `seat_idx` after dealer-free `(t, N)` DKG
-/// (secrets redacted in `Debug` and zeroized on `Drop`; tracks released selector supports `H1`).
+/// (secrets redacted in `Debug` and zeroized on `Drop`; tracks released selector supports).
 pub struct SeatSecretShare {
     pub seat_idx: usize,
-    /// Bound CRS seed, ceremony ID, and profile preventing cross-CRS share reuse (`H-04`).
+    /// Bound CRS seed, ceremony ID, and profile preventing cross-CRS share reuse.
     pub crs_seed: [u8; 32],
     pub ceremony_id: [u8; 32],
     pub profile: SecGatedProfile,
     /// Aggregated `k x m_s` share `S^{(j)} = sum_i P_i(x_j)` of the master secret, an element of
     /// `R_q^{k x m_s}` (not short).
     pub s_j: Vec<Ring71Coeff>,
-    /// Per-seat post-quantum signing key authenticating outgoing partial release shares (`M2`).
+    /// Per-seat post-quantum signing key authenticating outgoing partial release shares.
     auth_sk: PqSecretKey,
     release_state: Mutex<SeatReleaseState>,
 }
@@ -1670,7 +1650,7 @@ pub struct GatedCiphertext {
 }
 
 /// 1-round share of a condition key broadcast by an active seat, authenticated by the seat's
-/// post-quantum signing key `auth_sig` (`M2` zero-framing).
+/// post-quantum signing key `auth_sig`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PartialExtractionShare {
     pub seat_idx: usize,
@@ -1812,8 +1792,8 @@ pub fn encrypt_offline_os(
     Ok(encrypt_offline_with_rng(params, mpk, condition, payload, &mut rng))
 }
 
-/// Deterministic-RNG entrypoint for [`encrypt_offline_os`].
-pub fn encrypt_offline_with_rng(
+/// [`encrypt_offline_os`] after its checks, with the caller's coins.
+fn encrypt_offline_with_rng(
     params: &SecGatedParams,
     mpk: &MasterPublicKey,
     condition: &GateCondition,
@@ -1869,7 +1849,7 @@ pub fn encrypt_offline_with_rng(
 }
 
 /// Seat `share.seat_idx` verifies `witness` for `condition`, enforces selector collision / column
-/// isolation safety (`H1`), and emits **1** authenticated partial extraction share `z^{(i)}`.
+/// isolation safety, and emits **1** authenticated partial extraction share `z^{(i)}`.
 pub fn extract_partial_gated_os(
     params: &SecGatedParams,
     share: &SeatSecretShare,
@@ -1909,17 +1889,6 @@ pub fn extract_partial_presented_os<A: CallAuthenticator>(
     extract_partial_checked_with_rng(params, share, &gate_id, Some(&admitted), &mut rng)
 }
 
-/// Alias matching concise call-sites: verifies `witness` against `condition` and generates the
-/// seat's 1-round authenticated share of the condition key.
-pub fn release_partial_share_os(
-    params: &SecGatedParams,
-    share: &SeatSecretShare,
-    condition: &GateCondition,
-    witness: &GatePredicateWitness,
-) -> Result<PartialExtractionShare, GateReleaseError> {
-    extract_partial_gated_os(params, share, condition, witness)
-}
-
 /// Internal / KAT helper producing an authenticated partial share after selector collision check.
 pub(crate) fn extract_partial_checked_with_rng(
     params: &SecGatedParams,
@@ -1946,7 +1915,7 @@ pub(crate) fn extract_partial_checked_with_rng(
     share.sign_partial_payload_with_rng(params, *gate_id, z_s, rng)
 }
 
-/// Check a single seat's release share: its post-quantum signature FIRST (`M2` zero-framing: an
+/// Check a single seat's release share: its post-quantum signature FIRST (an
 /// unsigned or altered share returns [`GateReleaseError::UnauthenticatedPartialShare`] and never
 /// names the seat), then that the seat signed it for `gate_id` (a share signed for another condition
 /// is [`GateReleaseError::ShareForAnotherCondition`] and names nobody: anyone can show a seat's
@@ -1978,7 +1947,7 @@ pub fn verify_partial_share(
     {
         return Err(GateReleaseError::InsufficientOrInvalidQuorum);
     }
-    // M-09: reject malformed shapes neutrally BEFORE expensive hashing and PQ verification.
+    // reject malformed shapes neutrally BEFORE expensive hashing and PQ verification.
     if partial.z_s.len() != k {
         return Err(GateReleaseError::InvalidParameters);
     }
@@ -3003,7 +2972,7 @@ fn hnf_minimal_sec_kernel(
     Some((piv_last, lam))
 }
 
-/// Deterministic certified builder for `SecAccessPolicy::LosslessExpanderRamp` (`H2`):
+/// Deterministic certified builder for `SecAccessPolicy::LosslessExpanderRamp`:
 /// exhaustively verifies (1) `rank_{p61}(G_hat|_U) == privacy_threshold` across **every** coalition
 /// `U` of size `privacy_threshold` (so the shares of any set of at most `privacy_threshold` seats are
 /// uniform and independent of the secret) and (2) exact integer reconstruction
@@ -3602,7 +3571,7 @@ pub(crate) mod tests {
             let under_partials: Vec<PartialExtractionShare> = active[..t - 1]
                 .iter()
                 .map(|&idx| {
-                    release_partial_share_os(&params, &shares[idx], &cond, &witness)
+                    extract_partial_gated_os(&params, &shares[idx], &cond, &witness)
                         .expect("honest partial")
                 })
                 .collect();
@@ -3615,7 +3584,7 @@ pub(crate) mod tests {
             let partials: Vec<PartialExtractionShare> = active
                 .iter()
                 .map(|&idx| {
-                    release_partial_share_os(&params, &shares[idx], &cond, &witness)
+                    extract_partial_gated_os(&params, &shares[idx], &cond, &witness)
                         .expect("honest partial")
                 })
                 .collect();
@@ -3666,8 +3635,8 @@ pub(crate) mod tests {
         let witness = GatePredicateWitness::TemporalVdfProof { vdf_proof };
 
         // Quorum executes ONE `O(1)` 1-round release (2 partial shares total, independent of M=12!).
-        let p0 = release_partial_share_os(&params, &shares[0], &cond, &witness).unwrap();
-        let p2 = release_partial_share_os(&params, &shares[2], &cond, &witness).unwrap();
+        let p0 = extract_partial_gated_os(&params, &shares[0], &cond, &witness).unwrap();
+        let p2 = extract_partial_gated_os(&params, &shares[2], &cond, &witness).unwrap();
         let sk_id = aggregate_condition_key(&params, &mpk, &cond, &[p2, p0]).unwrap();
 
         // Single `sk_id` unlocks all `M = 12` ciphertexts locally!
@@ -3695,7 +3664,7 @@ pub(crate) mod tests {
             required_notary_anchor: [0x99; 32],
         };
 
-        // C1 regression: empty `[]` and bogus `[0x00]` transcripts MUST be rejected!
+        // empty `[]` and bogus `[0x00]` transcripts MUST be rejected!
         let bogus_zero_witness = GatePredicateWitness::TheoremCertificate {
             proof_transcript: vec![0x00],
             kernel_attestation: None,
@@ -3707,24 +3676,24 @@ pub(crate) mod tests {
         assert!(!bogus_zero_witness.verify_for(&params, &cond_a));
         assert!(!empty_witness.verify_for(&params, &cond_a));
         assert_eq!(
-            release_partial_share_os(&params, &shares[0], &cond_a, &bogus_zero_witness),
+            extract_partial_gated_os(&params, &shares[0], &cond_a, &bogus_zero_witness),
             Err(GateReleaseError::PredicateUnsatisfied)
         );
         // Custom verifier callback rejection check.
         let strict_params =
             params.clone().with_predicate_verifier(Arc::new(|_, _| false));
         assert_eq!(
-            release_partial_share_os(&strict_params, &shares[0], &cond_a, &witness_a),
+            extract_partial_gated_os(&strict_params, &shares[0], &cond_a, &witness_a),
             Err(GateReleaseError::PredicateUnsatisfied)
         );
 
         // Witness for theorem A cannot satisfy theorem B or web-fact condition.
         assert_eq!(
-            release_partial_share_os(&params, &shares[0], &cond_b, &witness_a),
+            extract_partial_gated_os(&params, &shares[0], &cond_b, &witness_a),
             Err(GateReleaseError::PredicateUnsatisfied)
         );
         assert_eq!(
-            release_partial_share_os(&params, &shares[0], &web_cond, &witness_a),
+            extract_partial_gated_os(&params, &shares[0], &web_cond, &witness_a),
             Err(GateReleaseError::PredicateUnsatisfied)
         );
 
@@ -3734,7 +3703,7 @@ pub(crate) mod tests {
         // Release valid key for condition A (`sk_A`).
         let partials_a: Vec<PartialExtractionShare> = [0usize, 1, 4]
             .iter()
-            .map(|&i| release_partial_share_os(&params, &shares[i], &cond_a, &witness_a).unwrap())
+            .map(|&i| extract_partial_gated_os(&params, &shares[i], &cond_a, &witness_a).unwrap())
             .collect();
         let sk_a = aggregate_condition_key(&params, &mpk, &cond_a, &partials_a).unwrap();
 
@@ -3769,17 +3738,17 @@ pub(crate) mod tests {
         let gate_id = cond.gate_id();
         let ct = encrypt_offline_os(&params, &mpk, &cond, b"attributed share").unwrap();
 
-        let p0 = release_partial_share_os(&params, &shares[0], &cond, &witness).unwrap();
-        let p1 = release_partial_share_os(&params, &shares[1], &cond, &witness).unwrap();
-        let p3_base = release_partial_share_os(&params, &shares[3], &cond, &witness).unwrap();
-        let p4 = release_partial_share_os(&params, &shares[4], &cond, &witness).unwrap();
+        let p0 = extract_partial_gated_os(&params, &shares[0], &cond, &witness).unwrap();
+        let p1 = extract_partial_gated_os(&params, &shares[1], &cond, &witness).unwrap();
+        let p3_base = extract_partial_gated_os(&params, &shares[3], &cond, &witness).unwrap();
+        let p4 = extract_partial_gated_os(&params, &shares[4], &cond, &witness).unwrap();
 
         // Every honest seat's share opens its own share key: nobody can have it named.
         for p in [&p0, &p1, &p3_base, &p4] {
             assert_eq!(verify_partial_share(&params, &mpk, &gate_id, p), Ok(()));
         }
 
-        // M2: a share altered by anyone but its seat is `UnauthenticatedPartialShare` and names no one.
+        // a share altered by anyone but its seat is `UnauthenticatedPartialShare` and names no one.
         let mut p3_framed = p3_base.clone();
         p3_framed.z_s[0].0[0] += Fp::ONE;
         assert_eq!(
@@ -3847,7 +3816,7 @@ pub(crate) mod tests {
             Err(GateReleaseError::ShareForAnotherCondition { seat: 4 })
         );
 
-        // M8 & H1 regression: Debug redacts secret shares, and distinct gate supports do not collide across 2048 gates.
+        // Debug redacts secret shares, and distinct gate supports do not collide across 2048 gates.
         assert!(format!("{:?}", shares[0]).contains("<redacted>"));
         let mut seen_supports = std::collections::BTreeSet::new();
         for idx in 0..2048u32 {
@@ -3870,7 +3839,7 @@ pub(crate) mod tests {
             [0x42u8; 32],
         )
         .expect("expander ramp setup");
-        // H2 regression: no unauthorized coalition of size `<= privacy_threshold` can certify reconstruction!
+        // no unauthorized coalition of size `<= privacy_threshold` can certify reconstruction!
         assert_eq!(
             params.sharing.reconstruction_weights(&[0, 1, 2]),
             Err(GateReleaseError::InsufficientOrInvalidQuorum)
@@ -3899,7 +3868,7 @@ pub(crate) mod tests {
         let active = [0usize, 1, 2, 4, 6, 8, 9];
         let partials: Vec<PartialExtractionShare> = active
             .iter()
-            .map(|&i| release_partial_share_os(&params, &shares[i], &cond, &witness).unwrap())
+            .map(|&i| extract_partial_gated_os(&params, &shares[i], &cond, &witness).unwrap())
             .collect();
         let sk_id = aggregate_condition_key(&params, &mpk, &cond, &partials)
             .expect("expander ramp integer HNF reconstruction");

@@ -2301,9 +2301,9 @@ fn gate_condition_digest(condition: &GateCondition) -> Zeroizing<[u8; 64]> {
             put(&mut pre, well_known_path.as_bytes());
             put_notary(&mut pre, seat_pins, trust_anchors);
         }
-        GateCondition::DkimEmail { email_lc, selector_domain_root } => {
+        GateCondition::AttestedEmail { email_lc, attestor } => {
             put(&mut pre, email_lc.to_ascii_lowercase().as_bytes());
-            put(&mut pre, selector_domain_root);
+            put(&mut pre, attestor);
         }
         GateCondition::AuthmeshPolicy(gate) => put(&mut pre, &gate.bytes()),
     }
@@ -4526,9 +4526,9 @@ mod tests {
     #[test]
     fn naming_gate_sequence_lease_and_replay() {
         let scope = [12; 32];
-        let gate = GateCondition::DkimEmail {
+        let gate = GateCondition::AttestedEmail {
             email_lc: "bob@example.org".into(),
-            selector_domain_root: [17; 32],
+            attestor: [17; 32],
         };
         let (custody, guardian, owner) = test_custody(19);
         let mut record = make_record(&custody, 66, 100, 1);

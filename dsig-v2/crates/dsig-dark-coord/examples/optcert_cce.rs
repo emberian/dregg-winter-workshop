@@ -4,7 +4,7 @@
 //! (dual simplex, float pivots then the exact basis solve), the δ = 1/2 margin LP by the dual
 //! simplex and by PDHG, each rounded to the smallest passing dyadic denominator, and the exact
 //! check of every weighting. Then CE lines per general seed at the small size, T = 64 and 512,
-//! the secret-operation counts, and a roofline row per accelerator for one Hedge round.
+//! and the secret-operation counts.
 use dsig_dark_coord::optcert::cce::*;
 use dsig_dark_coord::optcert::lp::{GapBound, Q, q, q_frac, to_f64};
 use num_traits::Zero;
@@ -159,40 +159,6 @@ fn counts(n: usize, m: usize, rounds: usize, pool: usize, iters: usize, eq: Equi
     );
 }
 
-/// Public datasheet figures: dense BF16 matrix TFLOP/s and HBM TB/s per chip. B300: NVIDIA
-/// lists FP4 gains for Blackwell Ultra, not BF16, so BF16 is taken equal to B200's. TPU v7:
-/// Google lists 4614 FP8 TFLOP/s; BF16 is taken as half.
-const ACCEL: [(&str, f64, f64); 6] = [
-    ("B200", 2250.0, 8.0),
-    ("GB300 (B300)", 2250.0, 8.0),
-    ("MI300X", 1307.0, 5.3),
-    ("MI355X", 2500.0, 8.0),
-    ("TPU v6e", 918.0, 1.64),
-    ("TPU v7 (Ironwood)", 2307.0, 7.37),
-];
-
-/// One Hedge round of one game: `n(n−1)` matrix–vector products `pen_ij σ_j` (`2·n(n−1)m²`
-/// flops); streaming the tables in BF16 is `2·n(n−1)m²` bytes, 1 flop per byte. Batching games
-/// does not raise the intensity (each game has its own tables); batching *rounds* cannot, since
-/// round `t + 1` needs round `t`'s strategies.
-fn roofline(n: usize, m: usize) {
-    let flops = 2.0 * (n * (n - 1) * m * m) as f64;
-    let bytes = 2.0 * (n * (n - 1) * m * m) as f64;
-    for (name, tflops, tbs) in ACCEL {
-        let t_compute_ns = flops / (tflops * 1e12) * 1e9;
-        let t_mem_ns = bytes / (tbs * 1e12) * 1e9;
-        // games per chip-second if bandwidth bound and the tables stream once per round
-        let rounds_per_s = 1e9 / t_mem_ns.max(t_compute_ns);
-        println!(
-            "{{\"kind\":\"roofline_hedge_round\",\"accel\":\"{name}\",\"n\":{n},\"m\":{m},\"flops\":{flops},\"bytes_bf16\":{bytes},\"intensity\":{:.2},\"compute_ns\":{:.4},\"memory_ns\":{:.3},\"game_rounds_per_s_bound\":{:.3e}}}",
-            flops / bytes,
-            t_compute_ns,
-            t_mem_ns,
-            rounds_per_s
-        );
-    }
-}
-
 fn main() {
     let args: Vec<usize> = std::env::args().skip(1).filter_map(|s| s.parse().ok()).collect();
     let seeds = args.first().copied().unwrap_or(4) as u64;
@@ -214,6 +180,5 @@ fn main() {
     for (n, m) in [(10, 20), (20, 20)] {
         counts(n, m, 512, 512, 128, Equilibrium::Cce);
         counts(n, m, 512, 512, 128, Equilibrium::Ce);
-        roofline(n, m);
     }
 }

@@ -156,10 +156,10 @@
       boundary: "Boundary: P-256 proofs do not re-prove curve order cofactor 1; ML-DSA-65 SampleInBall covers challenges completed within two SHAKE blocks.",
     },
     darkcoord: {
-      title: "dsig-dark-coord — Distributed Dark FBA and Ext5 Simulation, Dispatch & CCE",
-      body: "evaluate_role connects three UnixRing processes and checks multiplication batches by cut-and-choose. clear_ext5_fba holds all shares and keys in one process, checks Ext5 MACs and Beaver sacrifice, and emits Solana SBF clearing certificates. Its aborts report the failing phase.",
-      badges: ["DarkFbaSound.lean (0 sorry)", "304-bit Ext5 MAC", "FBA1 SBF wire parity", "CceSound.lean"],
-      boundary: "The distributed Checked protocol assumes at most one corrupt custodian and authenticated setup for pairwise tapes. SBF FBA1 settlement reveals resting orders after clearing.",
+      title: "dsig-dark-coord — Distributed Dark FBA, Dispatch & CCE",
+      body: "evaluate_role connects three UnixRing processes and checks multiplication batches by cut-and-choose. A deviating custodian makes the run abort. A book cleared in the open carries a Farkas certificate instead.",
+      badges: ["DarkFbaSound.lean (0 sorry)", "CceSound.lean"],
+      boundary: "The distributed Checked protocol assumes at most one corrupt custodian and authenticated setup for pairwise tapes. A clearing certificate reveals every order, filled or not.",
     },
     spine: {
       title: "dsig-spine, dsig-piop, dsig-whir & dsig-twist — Shared Bit-Table Engine",

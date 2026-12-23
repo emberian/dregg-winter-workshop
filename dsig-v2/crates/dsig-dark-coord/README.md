@@ -4,7 +4,7 @@
 outcome publicly. It is built on `dsig-field` (`p61 = 2^61 - 2^54 + 1`, `Ext5`), `dsig-whir`
 and the Lean-emitted circuits loaded by `tape_loader`.
 
-`evaluate_role` is the distributed clearing path. The separate `clear_ext5_fba` entry point keeps all three views in one process, checks Ext5 MAC and sacrifice residuals, and emits a Solana-compatible Farkas certificate. The simulator reports the phase of an integrity failure.
+`evaluate_role` is the distributed clearing path. A book cleared in the open (`DarkFbaClearingCert::clear`) carries a Farkas certificate instead, which discloses every order.
 
 ## What is built
 
@@ -29,11 +29,10 @@ and the Lean-emitted circuits loaded by `tape_loader`.
    bytes between custodians; the MPC crossing opens only the clearing tuple `(tick*, volume*)` and
    gives each owner private pro-rata fill shares. Without the joint proof, an owner checking only its own receipt
    cannot rule out feasible-looking clearings that violate global crossing optimality. The test
-   `residual_trust_forged_clearing_rejected_across_1125_candidates` enumerates alternative
+   `every_forged_clearing_of_a_crossed_book_is_rejected` enumerates alternative
    `(tick, volume, fill)` outcomes on a crossed three-order book and completes the clearing R1CS
    tape for each: exactly one (the canonical clearing) completes, and more than 50 feasible-looking
-   ones are rejected. It checks the relation the proof attests, not the collaborative prover; its
-   name and comment say 1,125 candidates, but its loops visit fewer, and the count is not pinned. The clearing R1CS tape is generated and proved sound in Lean
+   ones are rejected. It checks the relation the proof attests, not the collaborative prover. The clearing R1CS tape is generated and proved sound in Lean
    (`compileClearingR1cs_sound`) and loaded pinned (`load_pinned_clearing_tape`).
 
    **Admission by sketch.** A slot's cell vector `x` must be `qty e_index` for its sealed word.
@@ -127,20 +126,6 @@ The mechanism reveals `(tick*, volume*)` and each owner's own fill by design.
 - **Dispatch at real sizes.** The dispatch circuits are fixed at three periods and two buses.
 - **Settlement privacy.** Which accounts settle, fee payment and submission timing are not hidden
   by fixed-size note commitments; that needs a shielded settlement pool and relayer.
-
-## Legacy Spartan+WHIR benchmarks (`i9-12900`, 22 worker threads, `--release`, 128-bit QROM at `t = 2^64`)
-
-Measured at `ebc1fa9` (2026-11-28). The prover has changed since (`5364fe5`, `63947d5`,
-`1ddaaf2` refactor `proof.rs`), so these numbers are not current; a re-measurement at the current
-commit is queued.
-
-Command: `cargo run --release -p dsig-dark-coord --example bench_dark_coord` (`K = 64` price ticks):
-
-| Traders (`N`) | Price Ticks (`K`) | Local Reduce Wire Bytes | MPC Crossing (`ms`) | Collaborative Prove + Verify (`s`) | Proof Payload (`B` / `KiB`) |
-|---:|---:|---:|---:|---:|---:|
-| `64` | `64` | `0` | `61.2` | `3.716` | `241,391 B` (`235.7 KiB`) |
-| `256` | `64` | `0` | `126.5` | `7.825` | `298,909 B` (`291.9 KiB`) |
-| `1,024` | `64` | `0` | `571.3` | `15.855` | `356,615 B` (`348.3 KiB`) |
 
 ## License
 

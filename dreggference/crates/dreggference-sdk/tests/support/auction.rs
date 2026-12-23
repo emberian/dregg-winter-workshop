@@ -7,11 +7,9 @@ use dreggference_sdk::dreggfi_router::{
 use dreggference_wire::pool5::DrgPool5Note;
 use dreggference_wire::pool5_discovery::TREE_POOL5_L1;
 use dsig_dark_coord::dark_fba::{
-    clear_ext5_fba,
     funded::{FundedOrder, Holdings, Terms},
-    ingest_sealed_order, setup_ext5_committee, DarkFbaClearingCert, Order,
+    DarkFbaClearingCert, Order,
 };
-use dsig_field::rng::XofRng;
 use panzk_passkey_wasm::pool5::{DiscoveredPool5Note, WasmPool5Vault};
 
 pub const GOODS: [u8; 32] = [8; 32];
@@ -97,17 +95,8 @@ pub fn book_for_buyer(buyer: u8) -> Result<Book, String> {
 
 impl Book {
     pub fn clear(&self) -> Result<DarkFbaClearingCert, String> {
-        let mut rng = XofRng::from_seed(dreggference_wire::receipt::sha256(&[
-            b"dregg/local-clearing/v1",
-            &self.address,
-        ]));
-        let mut committee = setup_ext5_committee([3, 7], &mut rng);
-        for lock in &self.locks {
-            ingest_sealed_order(&mut committee, lock.order, &mut rng).map_err(err)?;
-        }
-        let cert = clear_ext5_fba(&committee, self.address, self.salt)
-            .map_err(err)?
-            .cert;
+        let orders = self.locks.iter().map(|lock| lock.order).collect();
+        let cert = DarkFbaClearingCert::clear(self.address, self.salt, orders).map_err(err)?;
         if (cert.price, cert.dual) != (2, 5) {
             return Err("unexpected auction clearing".into());
         }

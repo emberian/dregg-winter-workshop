@@ -6,8 +6,8 @@
 //! 1. **Zero Committee, Zero Trusted Escrow, Zero Elliptic Curves (`Ring71` Module-SIS/LWE):**
 //!    - Public random-oracle matrix `A_full = [A_left | I_k] in R_q^{k x m}` (`m = 2 * k + 4`,
 //!      `R_q = Z_{p61}[X] / Phi_71(X)`, `deg = 70`, `q = p61 = 2^61 - 2^54 + 1`), sized via
-//!      [`sis_rank_ring71_for_tier`] at both [`SecurityTier::Everyday80`] (`k = 6`, `m = 16`) and
-//!      [`SecurityTier::Standard128`] (`k = 8`, `m = 20`).
+//!      [`sis_rank_ring71_for_tier`] at both [`SecurityTier::Everyday80`] (`k = 17`, `m = 38`) and
+//!      [`SecurityTier::Standard128`] (`k = 23`, `m = 50`).
 //!    - Signer (buyer) keypair: short `s in [-eta_sk, eta_sk]^{70 * m}` sampled from OS CSPRNG
 //!      (`/dev/urandom` via [`XofRng::from_os`]) and exact syndrome `pk = A_full * s in R_q^k`.
 //!    - Hard relation statement `Y = A_full * y in R_q^k` for short witness `||y||_inf <= B_y`
@@ -93,7 +93,7 @@ pub enum AdaptorError {
 /// Public Module-SIS/LWE and rejection-sampling parameters for post-quantum adaptor signatures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PqAdaptorParams {
-    /// Post-quantum security tier (`Everyday80` -> `k = 6`, `Standard128` -> `k = 8`).
+    /// Security tier, which fixes [`Self::module_rank`].
     pub tier: SecurityTier,
     /// Public CRS seed defining `A_left in R_q^{k x (k + 4)}` in `A_full = [A_left | I_k]`.
     pub crs_seed: [u8; 32],
@@ -150,7 +150,7 @@ impl PqAdaptorParams {
         2 * self.module_rank() + WITNESS_KEY_RINGS
     }
 
-    /// Checked `i128` worst-case infinity norm `beta = 2 * ||c||_1 * eta_sk` (`M-01`).
+    /// Checked `i128` worst-case infinity norm `beta = 2 * ||c||_1 * eta_sk`.
     pub const fn checked_beta_sk(&self) -> Option<i64> {
         if self.eta_sk <= 0 {
             return None;
@@ -166,7 +166,7 @@ impl PqAdaptorParams {
         }
     }
 
-    /// Checked `i128` tightened pre-signature acceptance radius `gamma_pre = gamma_1 - beta - B_y` (`M-01`).
+    /// Checked `i128` tightened pre-signature acceptance radius `gamma_pre = gamma_1 - beta - B_y`.
     pub const fn checked_gamma_pre(&self) -> Option<i64> {
         let Some(beta) = self.checked_beta_sk() else { return None };
         if self.gamma_1 <= 0 || self.witness_bound <= 0 {
@@ -180,7 +180,7 @@ impl PqAdaptorParams {
         }
     }
 
-    /// Checked `i128` public signature acceptance radius `gamma_sig = gamma_1 - beta` (`M-01`).
+    /// Checked `i128` public signature acceptance radius `gamma_sig = gamma_1 - beta`.
     pub const fn checked_gamma_sig(&self) -> Option<i64> {
         let Some(beta) = self.checked_beta_sk() else { return None };
         if self.gamma_1 <= 0 {
@@ -244,7 +244,7 @@ impl PqAdaptorParams {
         ((self.vec_len() * DEG71) as u128).saturating_mul(two_eta.saturating_mul(two_eta))
     }
 
-    /// Validate norm bounds, checked `i128` parameter derivation (`M-01`), Module-SIS forgery rank,
+    /// Validate norm bounds, checked `i128` parameter derivation, Module-SIS forgery rank,
     /// and primal-uSVP BKZ Core-SVP resistance of both `pk = A_full * s` and `Y = A_full * y`.
     pub fn validate(&self) -> Result<(), AdaptorError> {
         let quarter_p = ((P - 1) / 4) as i64;
@@ -832,7 +832,7 @@ pub fn preverify(
 }
 
 /// Proof-carrying handle certifying that `presig` passed full [`preverify`] against
-/// `(pk, msg, statement_y)` (`H-07`: prevents raw adaptation from disclosing `y` on a forged
+/// `(pk, msg, statement_y)` (prevents raw adaptation from disclosing `y` on a forged
 /// `z_tilde = 0` pre-signature).
 #[derive(Clone, Copy, Debug)]
 pub struct VerifiedPreSignature<'a> {
@@ -862,7 +862,7 @@ impl<'a> VerifiedPreSignature<'a> {
     }
 
     /// Adapt this verified pre-signature with `witness_y` (`z = z_tilde + y`) AND confirm final
-    /// signature validity [`verify`] BEFORE returning `sig` (`H-07`).
+    /// signature validity [`verify`] BEFORE returning `sig`.
     pub fn adapt(&self, witness_y: &ShortWitness) -> Result<PqSignature, AdaptorError> {
         adapt(self, witness_y)
     }
@@ -879,7 +879,7 @@ impl<'a> VerifiedPreSignature<'a> {
 }
 
 /// Verify `(pk, msg, statement_y, presig)` and construct a [`VerifiedPreSignature`] required by
-/// [`adapt`] (`H-07`).
+/// [`adapt`].
 pub fn verify_presignature<'a>(
     pk: &'a PqPublicKey,
     msg: &'a [u8],
@@ -890,7 +890,7 @@ pub fn verify_presignature<'a>(
 }
 
 /// Seller adapts a [`VerifiedPreSignature`] with short witness `witness_y` (`z = z_tilde + y`)
-/// and verifies the final adapted signature against `(pk, msg)` BEFORE returning it (`H-07`).
+/// and verifies the final adapted signature against `(pk, msg)` BEFORE returning it.
 pub fn adapt(
     verified: &VerifiedPreSignature<'_>,
     witness_y: &ShortWitness,
@@ -1382,7 +1382,7 @@ mod tests {
         assert!(!preverify(&pk, msg, &stmt_y, &untightened_presig));
         assert!(verify_presignature(&pk, msg, &stmt_y, &untightened_presig).is_err());
 
-        // H-07 negative test: forged `z_tilde = 0` pre-signature CANNOT construct `VerifiedPreSignature`,
+        // forged `z_tilde = 0` pre-signature CANNOT construct `VerifiedPreSignature`,
         // preventing witness disclosure without a valid payment pre-signature!
         let forged_zero_presig = PqPreSignature {
             params_digest: presig.params_digest,
@@ -1399,11 +1399,11 @@ mod tests {
         bad_wit.y[0].0[0] = fp_from_signed(params.witness_bound + 1);
         assert_eq!(adapt(&verified_presig, &bad_wit), Err(AdaptorError::WitnessNormExceeded));
 
-        // H-07: Adapting with a valid-norm witness for the WRONG statement `other_stmt` now fails
+        // Adapting with a valid-norm witness for the WRONG statement `other_stmt` now fails
         // INSIDE `adapt` (before returning or disclosing any adapted signature)!
         assert_eq!(adapt(&verified_presig, &other_wit), Err(AdaptorError::SignatureInvalid));
 
-        // M-01 negative test: overflowing `eta_sk = 1 << 61` decoded from untrusted wire bytes MUST
+        // overflowing `eta_sk = 1 << 61` decoded from untrusted wire bytes MUST
         // return `Err(InvalidParameters)` without panicking or wrapping `beta_sk` to 0!
         let mut bad_pk_bytes = pk.to_bytes();
         bad_pk_bytes[33..41].copy_from_slice(&(1i64 << 61).to_le_bytes());

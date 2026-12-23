@@ -112,12 +112,12 @@ impl Circuit for Clear {
     }
 }
 
-/// A pairwise random tape: AES-128 in counter mode under a key derived from a 32-byte seed by
+/// A pairwise random tape: AES-256 in counter mode under a key derived from a 32-byte seed by
 /// BLAKE3, read in 8 KiB blocks. The tapes draw most of the evaluation's randomness (three
 /// words per `AND`, and the triples of the active verification), so they use the hardware block
 /// cipher rather than a software sponge.
 pub(crate) struct RandTape {
-    cipher: aes::Aes128,
+    cipher: aes::Aes256,
     counter: u64,
     block: [u8; 8192],
     used: usize,
@@ -125,10 +125,8 @@ pub(crate) struct RandTape {
 impl RandTape {
     pub fn from_seed(seed: [u8; 32]) -> Self {
         use aes::cipher::KeyInit;
-        let key = blake3::derive_key("dsig-dark-coord replicated tape v1", &seed);
-        let mut k = [0u8; 16];
-        k.copy_from_slice(&key[..16]);
-        Self { cipher: aes::Aes128::new(&k.into()), counter: 0, block: [0; 8192], used: 8192 }
+        let key = blake3::derive_key("dsig-dark-coord replicated tape v2", &seed);
+        Self { cipher: aes::Aes256::new(&key.into()), counter: 0, block: [0; 8192], used: 8192 }
     }
     pub fn next_u64(&mut self) -> u64 {
         if self.used == self.block.len() {
@@ -228,6 +226,7 @@ impl Circuit for Replicated {
             Some(Deviation::AndFrom { from, party, delta }) if index >= from => z.0[party] ^= delta,
             _ => {}
         }
+        #[cfg(not(test))]
         let _ = index;
         z
     }

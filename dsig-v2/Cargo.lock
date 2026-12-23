@@ -523,7 +523,6 @@ dependencies = [
  "blake3",
  "dsig-certs",
  "dsig-field",
- "dsig-piop",
  "dsig-whir",
  "num-bigint",
  "num-integer",

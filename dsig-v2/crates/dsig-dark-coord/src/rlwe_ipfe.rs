@@ -1,35 +1,25 @@
-//! 0-Round Post-Quantum Module/Ring-LWE Inner-Product Functional Encryption (`RLWE-IPFE`)
-//! over `Ring71 = Z_{p61}[X] / Phi_71(X)` with Explicit Smudging & `QuerySubspaceGuard`.
+//! Inner-product functional encryption from Module-LWE over `Ring71 = Z_{p61}[X] / Phi_71(X)`, after
+//! Agrawal, Libert and Stehlé, with a guard on which queries a master key answers.
 //!
-//! # Cryptographic Architecture
+//! * **Keys.** `b_i = A^T s_i + e_{p, i}` for each of the `d` coordinates, with short `s_i`; module
+//!   rank 43 (3,010 secret dimensions) at [`SecurityTier::Standard128`], 31 (2,170) at
+//!   [`SecurityTier::Everyday80`]. A functional key for `w` is `sk_w = sum_i w_i s_i`.
+//! * **Encryption** of a bounded integer vector `x`: `u = A r + e_u` and one carrier a coordinate,
+//!   `v_i = (<b_i, r>)_0 + e_{v, i} + Delta x_i`.
+//! * **Evaluation** without interaction: `sum_i w_i v_i - (<sk_w, u>)_0` rounds to `Delta <w, x>`
+//!   whenever `2 noise_bound < Delta` ([`IpfeParams::satisfies_exact_recovery_bound`]).
 //!
-//! 1. **Agrawal–Libert–Stehlé Ring/Module-LWE Inner-Product Functional Encryption (`Ring71`):**
-//!    - Operates over the zero-divisor-free prime-cyclotomic field ring
-//!      `R_q = Z_{p61}[X] / Phi_71(X)` (`deg = 70`, `q = p61 = 2^61 - 2^54 + 1`) scaled by
-//!      module rank `k` ([`SecurityTier::Everyday80`] `k = 4` -> `280` lattice dimensions;
-//!      [`SecurityTier::Standard128`] `k = 8` -> `560` lattice dimensions).
-//!    - Master public key `mpk = (crs_seed, {b_i}_{i < d})` with `b_i = A^T * s_i + e_{p, i} in R_q^k`
-//!      and short master secret `msk = {s_i}_{i < d}` (`||s_i||_inf <= eta_secret`), sampled by
-//!      default from operating-system CSPRNG entropy (`XofRng::from_os()`, `/dev/urandom`).
-//!    - **0-Round Encryption (`encrypt`):** Encrypts bounded integer feature / memory-embedding /
-//!      portfolio vector `x in [-B_x, B_x]^d` (`d` up to `256..1024+`) once onto untrusted storage
-//!      as `u = A * r + e_u in R_q^k` and `d` smudged scalar carriers
-//!      `v_i = (<b_i, r>)_0 + e_{v, i} + Delta * x_i (mod p61)` (`|e_{v, i}| <= B_smudge`).
-//!    - **0-Round Non-Interactive Inner-Product Evaluation (`eval_inner_product`):** Given a
-//!      restricted functional secret key `sk_w = sum_{i < d} w_i * s_i in R^k` for query vector
-//!      `w in [-B_w, B_w]^d`, evaluates
-//!      `round_Delta(centered_{p61}(sum_{i < d} w_i * v_i - (<sk_w, u>)_0)) == <w, x>`
-//!      in **0 rounds** whenever `|<w, x>| <= d * B_x * B_w < p61 / 4 - noise_bound` and
-//!      `2 * noise_bound < Delta`, leaking zero components of `x` orthogonal to `span(W)`.
+//! Security is indistinguishability under chosen plaintexts for vectors the issued keys do not tell
+//! apart. The holder of `sk_w` also sees the rounding residual, which depends on `r` and the noises.
+//! Hiding it by flooding would take carriers with `2^40` times the LWE noise (`2^17.6` at rank 43);
+//! `p61` has no room for that beside `Delta`, so `e_{v, i}` is ordinary noise and nothing here claims
+//! that a key holder's view can be simulated from `<w, x>` alone. Ciphertexts are malleable.
 //!
-//! 2. **Exact Fraction-Free `QuerySubspaceGuard` (Subspace Rank & Protected-Direction Isolation):**
-//!    - Issuing `d` linearly independent functional keys would allow reconstructing all of `x` by
-//!      solving `W * x = y` (`Dsig.Crypto.RlweIpfeAndPqAdaptor.tooth_full_rank_ipfe_queries_recover_x`).
-//!    - [`QuerySubspaceGuard`] maintains primitive exact `BigInt` row-echelon bases both globally
-//!      across the master key (`rank < max_subspace_rank < d`) and per [`IpfePolicyScope`]
-//!      (`scope_rank <= max_scope_rank`), and checks whether any scope-protected direction
-//!      `f in forbidden_directions` would fall into `span_Q(W union {w})` (catching multi-query
-//!      linear-combination reconstruction attacks such as querying `e_0 + e_1` followed by `e_1`).
+//! `d` independent keys determine `x` (`Dsig.Crypto.RlweIpfeAndPqAdaptor.
+//! tooth_full_rank_ipfe_queries_recover_x`). [`QuerySubspaceGuard`] keeps exact row-echelon bases of
+//! the issued queries, for the master key and per [`IpfePolicyScope`], bounds their ranks, and refuses
+//! a query that would put a protected direction in their span (`e_0 + e_1` followed by `e_1`).
+//! The master key is one party's.
 
 use core::fmt;
 use std::collections::BTreeMap;
@@ -92,7 +82,7 @@ pub enum IpfeError {
 /// Public cryptographic and norm parameters for `0`-round `RLWE-IPFE` over `Ring71`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IpfeParams {
-    /// Post-quantum Module-LWE security tier (`Everyday80` -> `k = 4`, `Standard128` -> `k = 8`).
+    /// Module-LWE security tier, which fixes [`Self::module_rank`].
     pub tier: SecurityTier,
     /// Embedding / feature vector dimension `d` (`2 <= d <= MAX_IPFE_DIMENSION`, e.g. `256..1024`).
     pub dimension: usize,
@@ -104,8 +94,8 @@ pub struct IpfeParams {
     pub eta_secret: i64,
     /// Short ciphertext randomness & header noise bound `eta_encrypt >= 1`.
     pub eta_encrypt: i64,
-    /// Explicit noise-flooding / smudging bound `B_smudge >= 1` on `e_{v, i} in [-B_smudge, B_smudge]`.
-    pub smudging_bound: i64,
+    /// Bound on the noise `e_{v, i}` of a carrier.
+    pub carrier_noise: i64,
     /// Hard global upper bound `< dimension` on `dim(span_Q(W))` across all issued functional keys.
     pub max_subspace_rank: usize,
 }
@@ -119,7 +109,7 @@ impl Default for IpfeParams {
             bound_w: 128,
             eta_secret: 4,
             eta_encrypt: 4,
-            smudging_bound: 32_768,
+            carrier_noise: 32_768,
             max_subspace_rank: 64,
         }
     }
@@ -140,7 +130,7 @@ impl IpfeParams {
             bound_w,
             eta_secret: 4,
             eta_encrypt: 4,
-            smudging_bound: 32_768,
+            carrier_noise: 32_768,
             max_subspace_rank,
         };
         p.validate()?;
@@ -161,7 +151,7 @@ impl IpfeParams {
             bound_w,
             eta_secret: 4,
             eta_encrypt: 4,
-            smudging_bound: 32_768,
+            carrier_noise: 32_768,
             max_subspace_rank,
         };
         p.validate()?;
@@ -186,10 +176,10 @@ impl IpfeParams {
             .saturating_mul(self.bound_w as u128)
     }
 
-    /// Worst-case per-coordinate LWE + smudging noise magnitude
-    /// `2 * k * 140 * eta_secret * eta_encrypt + B_smudge`.
+    /// Worst-case per-coordinate noise magnitude
+    /// `2 * k * 140 * eta_secret * eta_encrypt + carrier_noise`.
     pub const fn per_coord_noise_bound(&self) -> u128 {
-        if self.eta_secret <= 0 || self.eta_encrypt <= 0 || self.smudging_bound <= 0 {
+        if self.eta_secret <= 0 || self.eta_encrypt <= 0 || self.carrier_noise <= 0 {
             return 0;
         }
         let lwe = 2u128
@@ -197,7 +187,7 @@ impl IpfeParams {
             .saturating_mul(RING71_COEFF0_EXPANSION)
             .saturating_mul(self.eta_secret as u128)
             .saturating_mul(self.eta_encrypt as u128);
-        lwe.saturating_add(self.smudging_bound as u128)
+        lwe.saturating_add(self.carrier_noise as u128)
     }
 
     /// Worst-case inner-product decryption noise magnitude `noise_bound = d * B_w * per_coord_noise_bound`.
@@ -257,7 +247,7 @@ impl IpfeParams {
             || self.bound_w <= 0
             || self.eta_secret <= 0
             || self.eta_encrypt <= 0
-            || self.smudging_bound <= 0
+            || self.carrier_noise <= 0
         {
             return Err(IpfeError::InvalidParameters);
         }
@@ -278,7 +268,7 @@ impl IpfeParams {
             n_sec,
             n_sec + self.dimension,
             P as u128,
-            uniform_lwe_sigma(self.eta_encrypt.min(self.smudging_bound)),
+            uniform_lwe_sigma(self.eta_encrypt.min(self.carrier_noise)),
             self.tier,
         )
         .map_err(|_| IpfeError::InvalidParameters)?;
@@ -303,7 +293,7 @@ impl IpfeParams {
         h.absorb_u64(self.bound_w as u64);
         h.absorb_u64(self.eta_secret as u64);
         h.absorb_u64(self.eta_encrypt as u64);
-        h.absorb_u64(self.smudging_bound as u64);
+        h.absorb_u64(self.carrier_noise as u64);
         h.absorb_u64(self.max_subspace_rank as u64);
         h.absorb_u64(self.encoding_step_delta() as u64);
         h.absorb_u64(self.noise_bound() as u64);
@@ -609,7 +599,7 @@ pub struct IpfeCiphertext {
     pub noise_bound: u64,
     /// Module-LWE header `u = A * r + e_u in R_q^k` (`k` ring elements).
     pub u: Vec<Ring71Coeff>,
-    /// `d` smudged scalar payload carriers `v_i = (<b_i, r>)_0 + e_{v, i} + Delta * x_i (mod p61)`.
+    /// `d` scalar carriers `v_i = (<b_i, r>)_0 + e_{v, i} + Delta * x_i (mod p61)`.
     pub v: Vec<Fp>,
 }
 
@@ -763,7 +753,7 @@ pub fn encrypt_with_rng(
     for (i, &xi) in x.iter().enumerate() {
         let b_i = &mpk.b_cols[i * k..(i + 1) * k];
         let br0 = dot71_coeff0(b_i, &r_vec);
-        let e_vi = sample_bounded_scalar(rng, mpk.params.smudging_bound);
+        let e_vi = sample_bounded_scalar(rng, mpk.params.carrier_noise);
         let msg_term = delta_fp * fp_from_signed(xi);
         v.push(br0 + fp_from_signed(e_vi) + msg_term);
     }
@@ -1161,7 +1151,7 @@ mod tests {
         let other_sk = derive_functional_key(&other_msk, &w_c, &other_scope).expect("other sk");
         assert_eq!(eval_inner_product(&ct, &other_sk), Err(IpfeError::ParamsMismatch));
 
-        // M15 regression: tampering with `encoding_delta`, `noise_bound`, or `bound_x` while keeping
+        // tampering with `encoding_delta`, `noise_bound`, or `bound_x` while keeping
         // `params_digest` unchanged MUST be rejected as `ParamsMismatch`.
         let mut bad_delta_ct = ct.clone();
         bad_delta_ct.encoding_delta += 1;
@@ -1175,7 +1165,7 @@ mod tests {
         bad_bound_ct.bound_x += 1;
         assert_eq!(eval_inner_product(&bad_bound_ct, &sk_a), Err(IpfeError::ParamsMismatch));
 
-        // M8 & C2 regression: Debug redaction and BKZ rejection of weak `eta = 2` parameters.
+        // Debug redaction and BKZ rejection of weak `eta = 2` parameters.
         assert!(format!("{msk:?}").contains("<redacted>"));
         assert!(format!("{sk_a:?}").contains("<redacted>"));
         for tier in [SecurityTier::Everyday80, SecurityTier::Standard128] {

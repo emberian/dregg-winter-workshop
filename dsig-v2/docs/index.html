@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>dsig-v2 — Lean-Verified ZK Coprocessors &amp; 3-Custodian Dark FBA</title>
-<meta name="description" content="Lean-emitted ZK coprocessors, three-process Dark FBA over Unix sockets, and a single-process Ext5 active-MAC simulator with Solana SBF certificate parity.">
+<meta name="description" content="Lean-emitted ZK coprocessors, and a three-process Dark FBA over Unix sockets.">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -25,24 +25,14 @@
     <p class="kicker">Law #1 Lean 4 → dCBOR Coprocessors · Distributed Dark FBA</p>
     <h1>Verified ZK coprocessors.<br><em>Sealed batch clearing.</em></h1>
     <p class="lede">
-      <code>dsig-v2</code> runs pinned Lean descriptors for cryptography, automata and certificates. For sealed auctions, <code>evaluate_role</code> connects three processes over <code>UnixRing</code> with statistical cut-and-choose checks. A separate single-process active-MAC simulator, <code>clear_ext5_fba</code>, produces Farkas clearing certificates.
+      <code>dsig-v2</code> runs pinned Lean descriptors for cryptography, automata and certificates. For sealed auctions, <code>evaluate_role</code> connects three processes over <code>UnixRing</code> with statistical cut-and-choose checks. A book cleared in the open carries a Farkas certificate instead.
     </p>
 
     <div class="stat-grid">
       <div class="stat">
-        <div class="stat-val">31,178 CU</div>
-        <div class="stat-lbl">256-order Solana SBF Dark FBA</div>
-        <div class="stat-sub">1,014 B single-packet signed tx · 77 B state</div>
-      </div>
-      <div class="stat">
         <div class="stat-val">8,942</div>
         <div class="stat-lbl">Lean 4 theorems &amp; lemmas</div>
         <div class="stat-sub">334 modules · 0 sorry · 400-bit WHIR QROM</div>
-      </div>
-      <div class="stat">
-        <div class="stat-val">304-bit</div>
-        <div class="stat-lbl">Ext5 reference simulator</div>
-        <div class="stat-sub">Single process · batched active-MAC checks</div>
       </div>
       <div class="stat">
         <div class="stat-val">353,608 B</div>
@@ -70,7 +60,7 @@
       <div class="eyebrow">02 · Dark FBA Without Blind Trust</div>
       <h2>Sealed orders, mathematical clearing optimality.</h2>
       <p>
-        The distributed engine shares orders across three processes and checks multiplications before opening the clearing. The Ext5 simulator holds every share and random tape in one process. Its MAC and sacrifice checks detect inconsistencies and report the failing phase. Solana SBF checks the resulting certificate against the revealed order book.
+        The distributed engine shares orders across three processes and checks multiplications before opening the clearing. A deviating custodian makes the run abort; it is not named. The public proof shows the tick and the volume and refuses a forged clearing.
       </p>
     </article>
   </section>
@@ -123,8 +113,8 @@
       </div>
 
       <div class="callout warn">
-        <strong>Honest Privacy Boundary — Post-Clear Book Revelation:</strong>
-        Solana settlement reveals the plaintext orders, including unfilled orders, for verification. The 256-order single-packet settlement used 31,178 CU in LiteSVM. The standalone Ext5 simulation offers no process isolation for order contents.
+        <strong>What is revealed:</strong>
+        the clearing tick, the traded volume, and to each owner its own fill. Two custodians together can read every order.
       </div>
     </div>
   </section>
@@ -147,7 +137,7 @@
       </button>
       <button class="arch-node" data-layer="darkcoord" role="tab" aria-selected="false" type="button">
         <span class="tag">dsig-dark-coord</span>
-        <strong>Ext5 Dark FBA · Dispatch · CCE</strong>
+        <strong>Dark FBA · Dispatch · CCE</strong>
       </button>
       <button class="arch-node" data-layer="spine" role="tab" aria-selected="false" type="button">
         <span class="tag">dsig-spine · dsig-whir</span>
@@ -190,20 +180,6 @@
         </thead>
         <tbody>
           <tr>
-            <td><strong>Ext5 simulator clear (N=64)</strong></td>
-            <td>EPYC <code>--release</code> · <code>8b25583</code></td>
-            <td><code>712.47 ms</code></td>
-            <td><code>468 B</code> cert · <code>235 B</code> op2 ix</td>
-            <td>27/27 tests · byte-exact SBF match</td>
-          </tr>
-          <tr>
-            <td><strong>Ext5 simulator clear (N=256)</strong></td>
-            <td>EPYC <code>--release</code> · <code>8b25583</code></td>
-            <td><code>1,023.09 ms</code></td>
-            <td><code>1,428 B</code> cert · <code>811 B</code> op2 ix</td>
-            <td>LiteSVM SBF: <code>24,999 CU</code> (op1) / <code>31,178 CU</code> (op2, <code>1,014 B</code> tx)</td>
-          </tr>
-          <tr>
             <td><strong>AKIA NFA-Absence + XMSS Guardrail</strong></td>
             <td><code>keygate</code> broker · <code>eabae78</code></td>
             <td><code>16.51 ms</code> median verify</td>
@@ -233,14 +209,14 @@
     <div class="code-stack">
       <div class="code-card">
         <div class="code-head">
-          <span>1. Benchmark single-process Ext5 Dark FBA + Farkas UNSAT lock (N = 16, 64, 256)</span>
-          <button class="copy-btn" data-copy="cargo run --release -p dsig-dark-coord --example bench_dark_fba_ext5" type="button">Copy</button>
+          <span>1. Clear, prove and verify the 3-custodian dark batch auction</span>
+          <button class="copy-btn" data-copy="cargo run --release -p dsig-dark-coord --example bench_dark_fba" type="button">Copy</button>
         </div>
-        <pre><code>cargo run --release -p dsig-dark-coord --example bench_dark_fba_ext5</code></pre>
+        <pre><code>cargo run --release -p dsig-dark-coord --example bench_dark_fba</code></pre>
       </div>
       <div class="code-card">
         <div class="code-head">
-          <span>2. Execute adversarial Dark FBA tamper tests (custodian MAC tamper, MEV underfill, unbalanced fills)</span>
+          <span>2. Dark batch auction tests: a deviating custodian, forged clearings, forged certificates</span>
           <button class="copy-btn" data-copy="cargo test --release -p dsig-dark-coord dark_fba" type="button">Copy</button>
         </div>
         <pre><code>cargo test --release -p dsig-dark-coord dark_fba</code></pre>
@@ -294,7 +270,7 @@
     <div class="constellation-grid">
       <a class="c-card" href="https://emberian.github.io/dreggference/">
         <strong>dreggference</strong>
-        <span>Solana SBF dark inference marketplace, FBA1 &amp; PTJ1 fraud court</span>
+        <span>Solana SBF dark inference marketplace &amp; PTJ1 fraud court</span>
       </a>
       <a class="c-card" href="https://emberian.github.io/hfhss/">
         <strong>hfhss</strong>
@@ -306,7 +282,7 @@
       </a>
       <a class="c-card current" href="#">
         <strong>dsig-v2</strong>
-        <span>Law #1 Lean ZK coprocessors, shared bit table &amp; Ext5 Dark FBA</span>
+        <span>Law #1 Lean ZK coprocessors, shared bit table &amp; Dark FBA</span>
       </a>
       <a class="c-card" href="https://emberian.github.io/panzk/">
         <strong>panzk</strong>

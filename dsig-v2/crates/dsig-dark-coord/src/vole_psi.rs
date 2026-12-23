@@ -1,33 +1,23 @@
-//! 100% Post-Quantum (Zero Elliptic Curves) Malicious `VOLE-PSI` & `Circuit-PSI` Engine.
+//! Private set intersection from ML-KEM base OTs and subfield VOLE, with the receiver's encoded set
+//! committed before the sender's seed is revealed.
 //!
-//! # Architecture & Cryptographic Primitives (Zero Curve25519 / P-256, Zero Dark-Matter OPRF)
+//! * **Base OT** ([`AesopMlKemBaseOt`]): 1-of-2 and 1-of-4 OT from FIPS 203 ML-KEM and the key-space
+//!   operation of [`dsig_realcrypto::mlkem::offset_encapsulation_key`], after `AESOP` (ePrint
+//!   2026/3223, Fig. 6). Its ideal cipher is a 6-round Feistel network over TurboSHAKE256.
+//! * **Subfield VOLE** ([`run_silent_subfield_vole`]): `w = v + u Delta` with `u` over `GF(2^64)` and
+//!   `Delta` over `BinExt`: SoftSpoken COTs, one punctured tree a noise block, and an
+//!   expand-convolute code ([`LPN_BLOCKS`] for the noise weight).
+//! * **OKVS** ([`RbOkvs`]): random-band encoding with random free variables.
+//! * **PSI** ([`VolePsi`]): the receiver commits to its encoded set before it learns the seed the
+//!   final tags use, so it cannot fit a table to more keys than it may hold (ePrint 2024/1989,
+//!   2026/1772; Lean `Dsig.Crypto.AjtaiVerkleAndVolePsi`). The sender's seed is committed first.
 //!
-//! 1. **1-RTT Actively Secure FIPS 203 `ML-KEM` Base-OT (`AESOP`, `ePrint 2026/3223` Fig. 6):**
-//!    Implements 1-out-of-2 and 1-out-of-4 Endemic/Compressed Base-OT directly over
-//!    [`dsig_realcrypto::mlkem768`] / [`dsig_realcrypto::mlkem1024`] and the key-space group
-//!    operation [`dsig_realcrypto::mlkem::offset_encapsulation_key`], paired with a 6-round
-//!    256-bit balanced Feistel PRP (`TurboSHAKE256`) for straight-line active choice extraction
-//!    and strict FIPS 203 §7.2 encapsulation-key validation (`validate_ek`).
-//! 2. **Actively Secure Correlated Subfield-VOLE over `(GF2_64, BinExt)`:**
-//!    Expands `64` 1-out-of-4 ML-KEM Base-OTs into active-checked `SoftSpokenOT` (`w = 2`)
-//!    bit-COTs, punctured-GGM Single-Point VOLEs (`SP-VOLE`), and an Expand-Convolute Dual-LPN
-//!    linear compression (`ExConv7x24` over `GF2_64`), followed by an active `BinExt` consistency
-//!    check (`<= 2^-128` forgery error).
-//! 3. **Random-Band OKVS (`RbOkvs`, USENIX Sec '23) With Mandatory Commit-then-Seed Anti-Overfitting
-//!    (`ePrint 2024/1989` & `2026/1772`):**
-//!    Banded `GF(2)` Gaussian elimination with doubly-oblivious random free variables (OS CSPRNG
-//!    `/dev/urandom` by default) and guaranteed non-zero rows (`band[0] |= 1`). Type-state APIs
-//!    enforce that Receiver commits `(D, com_P)` to its encoded OKVS table `P` *before* Sender
-//!    reveals the fresh post-commit random-oracle seed `s_H` (itself pre-committed via `com_seed`
-//!    so neither peer can bias the final seed `seed_final = H(s_H || w_2)`), preventing offline
-//!    OKVS grinding/overfitting.
-//! 4. **Two Operating Modes:**
-//!    - **Plain Mutual-Discovery [`VolePsi`]:** Symmetric intersection `X ∩ Y` without revealing
-//!      any unmatched items in either direction.
-//!    - **Authenticated [`CircuitPsi`]:** 3-hash Cuckoo hashing + doubly-oblivious OKVS + active
-//!      `BinExt`-MAC-authenticated 64-bit equality tree & payload gating, outputting power-of-two
-//!      padded additive binary/payload shares ready to feed straight into `coZodaBinPcs` /
-//!      `dsig-binfield` collaborative proving without revealing *which* items matched.
+//! * **Shared PSI** ([`CircuitPsi`]): the match bits and gated payloads as authenticated shares.
+//!
+//! The base OT and the four PSI messages have a state and a message type for each side.
+//! [`run_silent_subfield_vole`] does not: it runs both roles in one call, so
+//! [`VolePsi::setup_session`] stands in for a correlation the two parties have yet to be given
+//! messages for. The code's security is the usual heuristic for expand-convolute codes.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -39,6 +29,7 @@ use dsig_realcrypto::{mlkem768, mlkem1024};
 
 use crate::Error;
 
+const DOMAIN_CUCKOO: u8 = 0x2B;
 const DOMAIN_OT_KEY: u8 = 0x21;
 const DOMAIN_OT_OFFSET: u8 = 0x22;
 const DOMAIN_OT_PAD: u8 = 0x23;
@@ -49,7 +40,6 @@ const DOMAIN_OKVS_ROW: u8 = 0x27;
 const DOMAIN_OKVS_VAL: u8 = 0x28;
 const DOMAIN_PSI_COM: u8 = 0x29;
 const DOMAIN_PSI_OPRF: u8 = 0x2A;
-const DOMAIN_CUCKOO: u8 = 0x2B;
 
 /// FIPS 203 ML-KEM security level used for 1-RTT Base-OT.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -168,6 +158,11 @@ fn delta_from_u64x2(d: [u64; 2]) -> BinExt {
     BinExt([GF2_64(d[0]), GF2_64(d[1]), GF2_64::ZERO, GF2_64::ZERO, GF2_64::ZERO])
 }
 
+/// The bit of a [`delta_from_u64x2`] that [`run_active_softspoken_cot`] can be asked to fix.
+fn delta_low_bit(x: &BinExt) -> bool {
+    x.0[0].0 & 1 == 1
+}
+
 /// Convert a `BinExt` element into 40 little-endian bytes for transcript hashing.
 fn binext_to_bytes(x: &BinExt) -> [u8; 40] {
     let mut out = [0u8; 40];
@@ -176,10 +171,6 @@ fn binext_to_bytes(x: &BinExt) -> [u8; 40] {
     }
     out
 }
-
-// ================================================================================================
-// 1. 1-RTT Actively Secure FIPS 203 ML-KEM Base-OT (AESOP ePrint 2026/3223 Fig. 6)
-// ================================================================================================
 
 enum KemDecapsKey {
     Kem768(Box<mlkem768::MlKem768DecapsKey>),
@@ -463,10 +454,6 @@ impl AesopMlKemBaseOt {
     }
 }
 
-// ================================================================================================
-// 2. Actively Secure Correlated Subfield-VOLE over (GF2_64, BinExt) via SoftSpokenOT + ExConv7x24
-// ================================================================================================
-
 fn ggm_expand_pair(seed: &[u8; 16], tweak: u64) -> ([u8; 16], [u8; 16]) {
     let mut input = [0u8; 24];
     input[..16].copy_from_slice(seed);
@@ -498,6 +485,19 @@ fn expand_leaf_bits(seed: &[u8; 16], num_words: usize) -> Vec<u64> {
     (0..num_words).map(|_| rng.next_u64()).collect()
 }
 
+/// COTs that pad the consistency check. The check shows the sender `sum_j chi_j u_j`, 320 bits of
+/// linear information about `u`; this many uniform bits more span `BinExt` over `GF(2)` except with
+/// probability `2^-64`, and then the sum says nothing of the COTs that are used.
+const CHECK_COTS: usize = 320 + 64;
+
+/// Blocks, each with one nonzero position, of the noise vector: its weight. The code has rate at
+/// most 1/2, so guessing a half without noise succeeds with probability `2^-LPN_BLOCKS`, and `256`
+/// leaves 128 bits against that guess under Grover search.
+pub const LPN_BLOCKS: usize = 256;
+
+/// VOLEs that pad the final check, one a coordinate of `BinExt`.
+const CHECK_VOLES: usize = 5;
+
 /// Active-checked `SoftSpokenOT` (`w = 2`, 64 × 1-of-4 ML-KEM Base-OTs) producing bit-COTs
 /// `(u_bits, w_cots, v_cots)` satisfying `w_cots[j] ^ v_cots[j] == u_bits[j] * Delta` (`Delta in BinExt`).
 struct CotBundle {
@@ -513,16 +513,16 @@ fn run_active_softspoken_cot(
     sid: [u8; 32],
     level: MlKemLevel,
     count: usize,
-    force_lsb_one: bool,
+    delta_low: Option<bool>,
     sender_rng: &mut XofRng,
     receiver_rng: &mut XofRng,
 ) -> Result<CotBundle, Error> {
     // 1. Sender chooses 128-bit global MAC key `Delta = (d0, d1)` -> 64 two-bit chunks.
     let mut d0 = sender_rng.next_u64();
-    let d1 = sender_rng.next_u64();
-    if force_lsb_one {
-        d0 |= 1;
+    if let Some(bit) = delta_low {
+        d0 = (d0 & !1) | u64::from(bit);
     }
+    let d1 = sender_rng.next_u64();
     let delta = delta_from_u64x2([d0, d1]);
     let mut choices = Vec::with_capacity(64);
     for i in 0..64usize {
@@ -598,12 +598,11 @@ fn run_active_softspoken_cot(
         sender_leaves.push(leaves);
     }
 
-    // 4. SoftSpokenOT extension for `total = count + 128` COTs (128 sacrificial check COTs).
-    let total = count + 128;
+    // 4. SoftSpokenOT extension, with `CHECK_COTS` more COTs than asked for: they pad the check.
+    let total = count + CHECK_COTS;
     let num_words = total.div_ceil(64);
 
     let mut u_ref_words = vec![0u64; num_words];
-    let mut corr_words: Vec<Vec<u64>> = Vec::with_capacity(64);
     let mut w_words = vec![[0u64; 2]; total];
     let mut v_words = vec![[0u64; 2]; total];
 
@@ -616,6 +615,7 @@ fn run_active_softspoken_cot(
         if i == 0 {
             u_ref_words.copy_from_slice(&u_i);
         }
+        // The receiver's message for this chunk.
         let corr_i: Vec<u64> = (0..num_words).map(|w| u_i[w] ^ u_ref_words[w]).collect();
 
         // Receiver's MAC shares for bits `2*i` and `2*i + 1`.
@@ -654,7 +654,6 @@ fn run_active_softspoken_cot(
                 s_b1[w] ^= corr_i[w];
             }
         }
-        corr_words.push(corr_i);
 
         let limb = if i < 32 { 0 } else { 1 };
         let bit_pos = (i % 32) * 2;
@@ -669,7 +668,6 @@ fn run_active_softspoken_cot(
             v_words[j][limb] |= (vb0 << bit_pos) | (vb1 << (bit_pos + 1));
         }
     }
-    let _ = corr_words;
 
     let u_bits: Vec<bool> = (0..total)
         .map(|j| ((u_ref_words[j >> 6] >> (j & 63)) & 1) != 0)
@@ -677,7 +675,8 @@ fn run_active_softspoken_cot(
     let w_cots: Vec<BinExt> = w_words.into_iter().map(delta_from_u64x2).collect();
     let v_cots: Vec<BinExt> = v_words.into_iter().map(delta_from_u64x2).collect();
 
-    // 5. Active consistency check (AESOP §5.2): verify random BinExt combination over all COTs.
+    // 5. Consistency check (AESOP §5.2): a random `BinExt` combination of all COTs. The sender sees
+    //    `u_chk`, which the bits of the last `CHECK_COTS` COTs make uniform.
     let chi_seed = fill_bytes32(sender_rng);
     let mut chi_rng = XofRng::from_seed(chi_seed);
     let mut u_chk = BinExt::ZERO;
@@ -798,9 +797,8 @@ pub fn run_silent_subfield_vole(
     if m == 0 {
         return Err(Error::Shape);
     }
-    // Reserve 1 extra VOLE slot for the final active VOLE consistency sacrifice.
-    let m_ext = m + 1;
-    let num_blocks = 32usize;
+    let m_ext = m + CHECK_VOLES;
+    let num_blocks = LPN_BLOCKS;
     let block_len = ((2 * m_ext).div_ceil(num_blocks)).next_power_of_two().max(4);
     let depth = block_len.trailing_zeros() as usize;
     let n_lpn = num_blocks * block_len;
@@ -812,7 +810,7 @@ pub fn run_silent_subfield_vole(
         sid,
         level,
         num_blocks * cots_per_block,
-        false,
+        None,
         sender_rng,
         receiver_rng,
     )?;
@@ -972,12 +970,17 @@ pub fn run_silent_subfield_vole(
     let w_full = exconv7x24_binext(&exconv_seed, &w_sparse, m_ext);
     let v_full = exconv7x24_binext(&exconv_seed, &v_sparse, m_ext);
 
-    // Active VOLE consistency check sacrificing slot `m`: checks `sum_j chi_j w_j == sum_j chi_j v_j ^ (sum_j chi_j u_j) * Delta`.
+    // Consistency check `sum_j chi_j w_j == sum_j chi_j v_j + (sum_j chi_j u_j) Delta`. The sender sees
+    // the sum of the `u_j`, which the last `CHECK_VOLES` of them, one a coordinate, make uniform.
     let chk_seed = fill_bytes32(sender_rng);
     let mut chi_rng = XofRng::from_seed(chk_seed);
-    let mut u_acc = BinExt::from_gf64(u_full[m]);
-    let mut w_acc = w_full[m];
-    let mut v_acc = v_full[m];
+    let coordinate = |i: usize| BinExt(core::array::from_fn(|k| GF2_64(u64::from(k == i))));
+    let (mut u_acc, mut w_acc, mut v_acc) = (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO);
+    for i in 0..CHECK_VOLES {
+        u_acc += coordinate(i) * BinExt::from_gf64(u_full[m + i]);
+        w_acc += coordinate(i) * w_full[m + i];
+        v_acc += coordinate(i) * v_full[m + i];
+    }
     for j in 0..m {
         let chi = BinExt(core::array::from_fn(|_| GF2_64(chi_rng.next_u64())));
         u_acc += chi * BinExt::from_gf64(u_full[j]);
@@ -1006,10 +1009,6 @@ pub fn run_silent_subfield_vole(
         SubfieldVoleReceiver { u: u_full[..m].to_vec(), w: w_full[..m].to_vec() },
     ))
 }
-
-// ================================================================================================
-// 3. Random-Band OKVS (`RbOkvs`, Bienstock et al. USENIX Sec '23) With Doubly-Oblivious Encoding
-// ================================================================================================
 
 /// Parameters of a Random-Band OKVS (`RbOkvs`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1190,10 +1189,6 @@ impl RbOkvs {
     }
 }
 
-// ================================================================================================
-// 4. Plain Malicious Mutual-Discovery VOLE-PSI (Mandatory Commit-then-Seed Anti-Overfitting)
-// ================================================================================================
-
 fn okvs_target_h1(tau: &[u8; 32], key: &[u8]) -> [GF2_64; 2] {
     let h = hash32(DOMAIN_OKVS_VAL, &[b"VOLE-PSI/H1/v1", tau, key]);
     [
@@ -1295,13 +1290,13 @@ pub struct VolePsiReceiverState {
     items: Vec<Vec<u8>>,
 }
 
-/// Zero-EC Malicious `VOLE-PSI` engine (`ML-KEM` 1-RTT Base-OT + Active Silent Subfield-VOLE +
-/// Commit-then-Seed `RbOkvs`).
+/// The PSI messages, in order: [`VolePsiSenderInit`], [`VolePsiReceiverCommit`],
+/// [`VolePsiSenderEval`], [`VolePsiMutualConfirm`].
 pub struct VolePsi;
 
 impl VolePsi {
-    /// Setup both parties' VOLE correlations and Sender's pre-commit `VolePsiSenderInit` using
-    /// OS CSPRNG (`/dev/urandom`).
+    /// The sender's state and first message, and the VOLE correlation of both sides, made here in one
+    /// place (see the module's header), from the operating system's randomness.
     pub fn setup_session(
         level: MlKemLevel,
         receiver_set_size: usize,
@@ -1531,10 +1526,6 @@ impl VolePsi {
     }
 }
 
-// ================================================================================================
-// 5. Authenticated Circuit-PSI (`BinExt` IT-MAC Shares Ready for `coZodaBinPcs` Proving)
-// ================================================================================================
-
 /// Authenticated binary share held by one party (`P_b`) under two-party `BinExt` IT-MAC keys
 /// `(Delta_0, Delta_1)` (`AESOP` / TinyOT style): `M_b = K_{1-b} ^ bit_b * Delta_{1-b}`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1601,8 +1592,8 @@ impl CircuitPsiPartyShares {
     }
 }
 
-/// Active two-party authenticated Boolean engine backed by two directional 1-RTT ML-KEM
-/// SoftSpokenOT COT streams (zero elliptic curves, active MAC verification on every opening!).
+/// Authenticated two-party Boolean evaluation over two COT streams, one in each direction. Both
+/// parties' halves are in it: the messages between them are not written yet.
 struct AuthBoolEngine {
     delta0: BinExt,
     delta1: BinExt,
@@ -1623,8 +1614,8 @@ impl AuthBoolEngine {
     ) -> Result<Self, Error> {
         let sid01 = hash32(DOMAIN_OT_KEY, &[b"CPSI/AUTH/01", &sid]);
         let sid10 = hash32(DOMAIN_OT_KEY, &[b"CPSI/AUTH/10", &sid]);
-        let cot_01 = run_active_softspoken_cot(sid01, level, num_auth_bits, true, p0_rng, p1_rng)?;
-        let cot_10 = run_active_softspoken_cot(sid10, level, num_auth_bits, true, p1_rng, p0_rng)?;
+        let cot_01 = run_active_softspoken_cot(sid01, level, num_auth_bits, Some(true), p0_rng, p1_rng)?;
+        let cot_10 = run_active_softspoken_cot(sid10, level, num_auth_bits, Some(false), p1_rng, p0_rng)?;
         Ok(Self {
             delta0: cot_01.delta,
             delta1: cot_10.delta,
@@ -1719,8 +1710,11 @@ impl AuthBoolEngine {
         Ok(x.p0.bit ^ x.p1.bit)
     }
 
-    /// Active authenticated `AND` gate via authenticated Beaver triple `(a, b, c = a & b)` using
-    /// `AESOP` / TinyOT half-gate cross-product + joint-`D` MAC verification!
+    /// `x & y` by a Beaver triple `(a, b, c = a & b)` made as in the leaky AND of KRRW (ePrint
+    /// 2018/578): a deviating party is caught, but the check failing or not can tell it one
+    /// bit of the other's `a`. Removing that leak takes bucketing of several triples, which is not
+    /// here, so this evaluation is private against parties who follow the protocol, and correct
+    /// against ones who do not.
     fn auth_and(&mut self, x: DualAuthBit, y: DualAuthBit) -> Result<DualAuthBit, Error> {
         let a = self.next_rand_bit()?;
         let b = self.next_rand_bit()?;
@@ -1753,11 +1747,9 @@ impl AuthBoolEngine {
         let s0 = (if a.p0.bit { phi0 } else { BinExt::ZERO }) + v0 + r_d0;
         let s1 = (if a.p1.bit { phi1 } else { BinExt::ZERO }) + v1 + r_d1;
 
-        // Check `s0 ^ s1 = d * (Delta0 ^ Delta1)` where `d = (a & b) ^ r`.
-        // Since `LSB(Delta0) = 1, LSB(Delta1) = 1` would make `LSB(D) = 0`, we check with the
-        // exact authenticated bit `d = (a0 & b0 ^ a0 & b1 ^ a1 & b0 ^ a1 & b1) ^ r0 ^ r1` via
-        // `t0 = s0 ^ d * Delta0`, `t1 = s1 ^ d * Delta1` and verify `t0 == t1`!
-        let d_bit = ((a.p0.bit ^ a.p1.bit) & (b.p0.bit ^ b.p1.bit)) ^ (r.p0.bit ^ r.p1.bit);
+        // `s0 + s1 = d (Delta0 + Delta1)` with `d = (a & b) ^ r`. The low bits of the two deltas are
+        // 1 and 0, so each party publishes the low bit of its own `s` and both have `d`.
+        let d_bit = delta_low_bit(&s0) ^ delta_low_bit(&s1);
         let t0 = s0 + if d_bit { self.delta0 } else { BinExt::ZERO };
         let t1 = s1 + if d_bit { self.delta1 } else { BinExt::ZERO };
         if t0 != t1 {
@@ -1826,12 +1818,13 @@ fn cuckoo_key(item: &[u8], hash_idx: u8) -> Vec<u8> {
     out
 }
 
-/// Post-Quantum Malicious `Circuit-PSI` producing `BinExt`-MAC-authenticated additive binary
-/// shares of matched indicators and associated `GF2_64` payloads (zero match-index leakage!).
+/// PSI whose result stays shared: each bin's match bit and the payloads it gates come out as
+/// authenticated XOR shares, a form a collaborative proof over `GF(2^64)` takes, and neither party
+/// learns which items matched. [`Self::run_with_rng`] runs both parties in one call.
 pub struct CircuitPsi;
 
 impl CircuitPsi {
-    /// Execute zero-EC `Circuit-PSI` with OS CSPRNG (`/dev/urandom`).
+    /// [`Self::run_with_rng`] with the operating system's randomness.
     pub fn run(
         level: MlKemLevel,
         sender_items: &[(Vec<u8>, GF2_64)],
@@ -1842,7 +1835,7 @@ impl CircuitPsi {
         Self::run_with_rng(level, sender_items, receiver_items, &mut s_rng, &mut r_rng)
     }
 
-    /// Execute zero-EC `Circuit-PSI` with explicit CSPRNGs.
+    /// Both parties, each with its own randomness.
     pub fn run_with_rng(
         level: MlKemLevel,
         sender_items: &[(Vec<u8>, GF2_64)],
@@ -1864,7 +1857,7 @@ impl CircuitPsi {
         let cuckoo = cuckoo_opt.ok_or(Error::Encoding)?;
 
         // Phase 1 & 2: Commit-then-Seed ML-KEM VOLE-OPRF on Receiver's Cuckoo-placed items.
-        let (mut s_state, vole_r, init) =
+        let (s_state, vole_r, init) =
             VolePsi::setup_session_with_rng(level, num_bins, sender_rng, receiver_rng)?;
 
         let mut cuckoo_keys = Vec::with_capacity(num_bins);
@@ -1963,7 +1956,7 @@ impl CircuitPsi {
             payload_y.push(cuckoo[b].as_ref().map_or(GF2_64::ZERO, |entry| entry.1));
         }
 
-        // Phase 3: Authenticated 64-bit equality tree + authenticated payload gating (`BinExt` IT-MACs!).
+        // Phase 3: Authenticated 64-bit equality tree + authenticated payload gating.
         // Per bin:
         // - 64 P0 inputs (`r_S`) + 64 P1 inputs (`r_R`) = 128 input bits
         // - 63 authenticated ANDs for 64-bit equality tree -> 63 * 3 = 189 random auth bits
@@ -2044,7 +2037,6 @@ impl CircuitPsi {
             sy_p1.push(AuthGf64Share { word: GF2_64(sy_w1), bits: sy_bits1 });
         }
 
-        let _ = &mut s_state;
         Ok((
             CircuitPsiPartyShares {
                 num_bins,
@@ -2202,7 +2194,7 @@ mod tests {
     }
 
     #[test]
-    fn vole_psi_exact_intersection_zero_knowledge_and_commit_then_seed_tamper_rejection() {
+    fn both_sides_learn_the_intersection_and_a_changed_commitment_is_refused() {
         let sender_items: Vec<Vec<u8>> = (0..40u32)
             .map(|i| format!("item-{i:03}").into_bytes())
             .collect();
@@ -2259,12 +2251,9 @@ mod tests {
         equivocated_eval.s_h[0] ^= 0x01;
         assert_eq!(VolePsi::receiver_finish(&r_state, &equivocated_eval), Err(Error::Deviation));
 
-        // (d) Unmatched-item zero-knowledge check: Receiver's OPRF tags on unmatched items NEVER
-        // collide with Sender's tag set; Sender's view `r_commit.d_table` hides `P` via VOLE mask `u`.
+        // (d) The receiver cannot compute the tag of a sender item it does not hold.
         let (got_isect, _) = VolePsi::receiver_finish(&r_state, &honest_eval).unwrap();
         assert_eq!(got_isect.into_iter().collect::<BTreeSet<_>>(), expected);
-        // Verify Receiver learns zero about unmatched Sender items `0..25`: their tags are absent
-        // from Receiver's local evaluation table.
         let seed_final = hash32(DOMAIN_PSI_COM, &[b"VOLE-PSI/SEED/v1", &honest_eval.s_h, &r_state.w_2]);
         let m = init.okvs_params.table_len;
         let sender_tag_set: BTreeSet<[u8; 32]> = honest_eval.sender_tags.iter().copied().collect();
@@ -2308,7 +2297,7 @@ mod tests {
         assert!(p0.num_bins.is_power_of_two());
         assert_eq!(p0.packed_indicator_words().len(), p0.num_bins.div_ceil(64));
 
-        // Reconstruct & verify ALL BinExt IT-MACs!
+        // Every MAC is checked on the way.
         let (indicators, payloads) = CircuitPsi::verify_and_reconstruct(&p0, &p1).unwrap();
         let matched_count: usize = indicators.iter().filter(|&&b| b).count();
         assert_eq!(matched_count, 2, "exactly 2 items intersect (rs202, rs404)");
@@ -2318,14 +2307,14 @@ mod tests {
             if q {
                 matched_pairs.push((payloads[idx].0.0, payloads[idx].1.0));
             } else {
-                // Unmatched bins MUST be zeroed out in gated payload shares!
+                // A bin with no match gates both payloads to zero.
                 assert_eq!(payloads[idx], (GF2_64::ZERO, GF2_64::ZERO));
             }
         }
         matched_pairs.sort_unstable();
         assert_eq!(matched_pairs, vec![(20, 200), (40, 400)]);
 
-        // Active IT-MAC tamper detection: flipping 1 indicator share bit without forging BinExt MAC fails!
+        // A flipped share without its MAC.
         let mut forged_p0 = p0.clone();
         forged_p0.indicator_shares[0].bit ^= true;
         assert_eq!(

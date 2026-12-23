@@ -2,7 +2,7 @@
 //! Release of one escrow to one claimant by a `(t, N)` committee, over committed ML-KEM slot keys
 //! (`pqtr-sched`).
 //!
-//! Each seat commits, per epoch, one ML-KEM-768 key for every slot. A slot is assigned to one
+//! Each seat commits, per epoch, one ML-KEM-1024 key for every slot. A slot is assigned to one
 //! [`GateCondition`], and every seat signs the assignment ([`SlotAssignment`]). A sender who holds
 //! all of them ([`GateSlot::new`]) seals a payload to any `t` of the seats' keys for that slot. A
 //! claimant shows each seat a witness for the condition; the seat checks it, seals its slot seed to
@@ -530,19 +530,18 @@ mod tests {
             .collect()
     }
 
-    fn dkim_gate(email: &str, eph_root: [u8; 32], rng: &mut XofRng) -> (GateCondition, GatePredicateWitness) {
+    fn email_gate(email: &str, eph_root: [u8; 32], rng: &mut XofRng) -> (GateCondition, GatePredicateWitness) {
         let (pk, sk) =
             PqSecretKey::keygen_with_rng(PqAdaptorParams::new(SecurityTier::Everyday80), rng).unwrap();
         let anchor = GatePredicateWitness::vk_anchor_digest(&pk);
-        let header = b"DKIM-Signature: v=1; d=dregg.org".to_vec();
-        let digest = GatePredicateWitness::dkim_receipt_digest(&anchor, email, &eph_root, &header);
+        let digest = GatePredicateWitness::email_attestation_digest(&anchor, email, &eph_root, &[]);
         (
-            GateCondition::DkimEmail { email_lc: email.into(), selector_domain_root: anchor },
-            GatePredicateWitness::DkimEmailReceipt {
+            GateCondition::AttestedEmail { email_lc: email.into(), attestor: anchor },
+            GatePredicateWitness::EmailAttestation {
                 email_lc: email.into(),
-                dkim_header_bytes: header,
+                evidence: Vec::new(),
                 eph_root,
-                dkim_attestation: Some((pk, pq_sign_with_rng(&sk, &digest, rng).unwrap())),
+                attestation: (pk, pq_sign_with_rng(&sk, &digest, rng).unwrap()),
             },
         )
     }
@@ -619,7 +618,7 @@ mod tests {
         let seats = seats(&mut rng);
         let (eph_root, _, dks, paths) = build_test_eph_tree(0x11, 3);
         let (other_root, _, other_dks, other_paths) = build_test_eph_tree(0x12, 3);
-        let (condition, witness) = dkim_gate("alice@dregg.org", eph_root, &mut rng);
+        let (condition, witness) = email_gate("alice@dregg.org", eph_root, &mut rng);
         let gate = GateSlot::new(&condition, slot(0), 2, assigned(&seats, slot(0), &condition, &mut rng)).unwrap();
         let ciphertext = gate.seal(b"claim_seed").unwrap();
 
