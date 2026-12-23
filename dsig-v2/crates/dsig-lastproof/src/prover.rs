@@ -6,7 +6,7 @@
 //! sum over the cells is a sum of small multiples, kept unreduced, and the first three rounds of the cells' check sort the pairs, fours
 //! and eights of digits into classes that share one polynomial.
 
-use crate::field::{Coset, E, P, Sum6, Transform, inverse, mul, pow, reversed, root, sub, wide};
+use crate::field::{Coset, E, P, Sum6, Transform, inverse, mul, pow, reversed, root, rows_of, sub, wide};
 use crate::run::{BASE, CARRIES, DIGITS, QUOTIENT, ROW, Run};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
@@ -165,8 +165,8 @@ fn bytes_of(row: &[u32]) -> &[u8] {
 
 /// A table committed row by row of its codewords.
 struct Committed {
-    /// The code's point `j + cosets t` is the `t`-th of coset `j`; its row lies at `words (j dim + t')`, for `t'` the `log` bits of `t`
-    /// reversed: the order the transforms give them in.
+    /// The code's point `j + cosets t` is the `t`-th of coset `j`. Symbol `w` of its row lies at `(j words + w) dim + t'`, for `t'` the
+    /// `log` bits of `t` reversed: word by word, as the transforms give them.
     rows: Vec<u32>,
     words: usize,
     log: usize,
@@ -203,24 +203,23 @@ impl Committed {
         let transform = Transform::new(log);
         let mut rows = vec![0u32; words << r.d];
         let mut leaves = vec![[0u8; 32]; 1 << r.d];
-        let mut values = vec![vec![0u32; dim]; words];
         lap(0);
         // The code's points are the cosets of the roots of order `dim`: the values on each are one transform of that size.
         const SPAN: usize = 64;
         for (j, (rows, leaves)) in rows.chunks_exact_mut(dim * words).zip(leaves.chunks_exact_mut(dim)).enumerate() {
             let coset = Coset::new(pow(root(r.d), j as u64), log);
-            values.par_iter_mut().zip(&coef).for_each(|(v, c)| transform.run(c, &coset, v));
+            rows.par_chunks_exact_mut(dim).zip(&coef).for_each(|(v, c)| transform.run(c, &coset, v));
             lap(1);
-            rows.par_chunks_mut(SPAN * words).zip(leaves.par_chunks_mut(SPAN)).enumerate().for_each(|(s, (rows, leaves))| {
-                for (w, v) in values.iter().enumerate() {
-                    for (u, x) in v[s * SPAN..].iter().take(leaves.len()).enumerate() {
-                        rows[u * words + w] = *x;
+            let rows = &*rows;
+            leaves.par_chunks_mut(SPAN).enumerate().for_each_init(
+                || vec![0u32; SPAN * words],
+                |block, (s, leaves)| {
+                    rows_of(rows, dim, s * SPAN, leaves.len(), block);
+                    for (row, leaf) in block.chunks_exact(words).zip(leaves) {
+                        *leaf = Sha256::digest(bytes_of(row)).into();
                     }
-                }
-                for (row, leaf) in rows.chunks_exact(words).zip(leaves) {
-                    *leaf = Sha256::digest(bytes_of(row)).into();
-                }
-            });
+                },
+            );
             lap(2);
         }
         // Two nodes under one differ in the coset's lowest bit while cosets are left, and then in the highest bit of their place.
@@ -255,7 +254,9 @@ impl Committed {
         (0..self.tree[top].len()).flat_map(|i| self.tree[top][self.place(top, i)]).collect()
     }
     fn open(&self, i: usize, out: &mut Vec<u8>) {
-        out.extend(bytes_of(&self.rows[self.place(0, i) * self.words..][..self.words]));
+        let (dim, at) = (1usize << self.log, self.place(0, i));
+        let row: Vec<u32> = (0..self.words).map(|w| self.rows[((at >> self.log) * self.words + w) * dim + at % dim]).collect();
+        out.extend(bytes_of(&row));
         for (l, level) in self.tree[..self.tree.len() - 1].iter().enumerate() {
             out.extend(level[self.place(l, (i >> l) ^ 1)]);
         }
@@ -396,6 +397,10 @@ fn cells(table: &[u8], tau: &[E], sorted: usize, wire: &mut Wire) -> (Vec<E>, E)
             .fold(
                 || [E::ZERO; 6],
                 |mut acc, (p, e)| {
+                    // Cells no equation reads are zero in an honest table, and so are their folds.
+                    if p[0] == E::ZERO && p[1] == E::ZERO {
+                        return acc;
+                    }
                     let d = p[1] - p[0];
                     let mut x = p[0];
                     for a in acc.iter_mut() {

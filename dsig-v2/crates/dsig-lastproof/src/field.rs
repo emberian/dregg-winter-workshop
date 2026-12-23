@@ -531,6 +531,61 @@ pub fn wide<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// `out[words u + w] = src[dim w + from + u]` for `u < count`: `count` rows of a table kept word by word.
+pub fn rows_of(src: &[u32], dim: usize, from: usize, count: usize, out: &mut [u32]) {
+    let words = src.len() / dim;
+    assert!(from + count <= dim && out.len() >= words * count);
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        /// Eight words by eight rows at a time.
+        #[target_feature(enable = "avx2")]
+        unsafe fn eights(src: &[u32], dim: usize, from: usize, count: usize, words: usize, out: &mut [u32]) {
+            unsafe {
+                for w in (0..words).step_by(8) {
+                    for u in (0..count).step_by(8) {
+                        let r: [__m256i; 8] = std::array::from_fn(|m| _mm256_loadu_si256(src.as_ptr().add((w + m) * dim + from + u).cast()));
+                        let t = [
+                            _mm256_unpacklo_epi32(r[0], r[1]),
+                            _mm256_unpackhi_epi32(r[0], r[1]),
+                            _mm256_unpacklo_epi32(r[2], r[3]),
+                            _mm256_unpackhi_epi32(r[2], r[3]),
+                            _mm256_unpacklo_epi32(r[4], r[5]),
+                            _mm256_unpackhi_epi32(r[4], r[5]),
+                            _mm256_unpacklo_epi32(r[6], r[7]),
+                            _mm256_unpackhi_epi32(r[6], r[7]),
+                        ];
+                        let v = [
+                            _mm256_unpacklo_epi64(t[0], t[2]),
+                            _mm256_unpackhi_epi64(t[0], t[2]),
+                            _mm256_unpacklo_epi64(t[1], t[3]),
+                            _mm256_unpackhi_epi64(t[1], t[3]),
+                            _mm256_unpacklo_epi64(t[4], t[6]),
+                            _mm256_unpackhi_epi64(t[4], t[6]),
+                            _mm256_unpacklo_epi64(t[5], t[7]),
+                            _mm256_unpackhi_epi64(t[5], t[7]),
+                        ];
+                        for k in 0..4 {
+                            let at = out.as_mut_ptr().add((u + k) * words + w);
+                            _mm256_storeu_si256(at.cast(), _mm256_permute2x128_si256(v[k], v[k + 4], 0x20));
+                            let at = out.as_mut_ptr().add((u + k + 4) * words + w);
+                            _mm256_storeu_si256(at.cast(), _mm256_permute2x128_si256(v[k], v[k + 4], 0x31));
+                        }
+                    }
+                }
+            }
+        }
+        if words % 8 == 0 && count % 8 == 0 && is_x86_feature_detected!("avx2") {
+            return unsafe { eights(src, dim, from, count, words, out) };
+        }
+    }
+    for (w, word) in src.chunks_exact(dim).enumerate() {
+        for (u, x) in word[from..from + count].iter().enumerate() {
+            out[u * words + w] = *x;
+        }
+    }
+}
+
 /// `i` of `log` bits, reversed.
 #[inline(always)]
 pub fn reversed(i: usize, log: usize) -> usize {
