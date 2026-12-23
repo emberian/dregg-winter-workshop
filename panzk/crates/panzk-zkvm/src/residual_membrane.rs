@@ -17,10 +17,10 @@
 //!      commitment `C_membrane = TurboShake12("MEMBRANE_V1" || hidden_owner_state || membrane_salt,
 //!      DOMAIN_MEMBRANE_V1, 50)` verified in-circuit by the Lean-emitted `SLBC` v1 sponge!
 //!    * `counterparty_holes`: Tier 2 dynamic runtime fill arguments supplied when proving a fill.
-//! 3. **Law-#1 Lean-Emitted `SLBC` v1 Circuits & Zero Meta-Leakage:**
+//! 3. **Law-#1 Lean-Emitted `SLBC` v1 Circuits:**
 //!    `vk_residual` IS the Lean-emitted `SLBC` v1 circuit (`Dsig.Compiler.FutamuraSlabEmit.encodeResidualMembraneSlbc`)
-//!    loaded through [`LoadedSlabCircuit::from_slbc_bytes`], proved to be bit-for-bit independent
-//!    of `hidden_owner_state` and `membrane_salt` (`residualSlbcBytes_independent_of_hiddenState`).
+//!    loaded through [`LoadedSlabCircuit::from_slbc_bytes`]. One circuit has a witness for every
+//!    `hidden_owner_state` and `membrane_salt` (`residualSlab_serves_every_owner`).
 //!    No constraint is authored here: this module only specializes, packs witness words, and
 //!    delegates proving/verification to `dsig_slab::slab_circuit`.
 

@@ -89,7 +89,7 @@ theorem accepts_iff (now : Word64) (age : Nat) (digest : Digest50) :
     accepts now age digest ↔
       ∃ stamp salt, commit stamp salt = digest ∧ interval now.toNat age stamp.toNat := by
   unfold accepts circuit
-  rw [futamuraSlabCircuit_sat_iff residual (by decide) _ _ _ (by rfl) (by rfl)]
+  rw [futamuraSlabCircuit_sat_iff residual (by decide) _ _ _ (by rfl)]
   constructor
   · rintro ⟨hid, salt, len, pinned, out, _⟩
     change hid.length = 1 at len

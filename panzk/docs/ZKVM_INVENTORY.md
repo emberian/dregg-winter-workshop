@@ -290,8 +290,8 @@ clearing (`2 <= k <= 8`), composed from two `BlindedPortZk` legs (`:50-55, 137-1
 membrane fill and the conservation circuits (`:64-73, 1129-1142, 1716-1728`); outputs a
 `TurnEnvelope`. Callers: `agent_continuation`, `dark_batch`, `settlement_wire`, `spined`,
 `bushel_host`, `layerless_spine`. Lean `PZ/Bushel/CoReceipt.lean`: a model with abstract hashes
-(`coReceipt_blind_assembly_sound_or_collision` `:257`,
-`batchCoReceipt_conserves_and_zero_leakage` `:767`).
+(`coReceipt_blind_assembly_sound_or_collision`,
+`batchCoReceipt_conserves_and_enforces_policies`).
 
 **`agent_continuation.rs`** (2,442 / 1,169) — **application**. [R] Agent tool calls as
 capability-guarded continuations (`verify_resume` `:901-999`, `ToolCallTree` `:1135-1168`); tool

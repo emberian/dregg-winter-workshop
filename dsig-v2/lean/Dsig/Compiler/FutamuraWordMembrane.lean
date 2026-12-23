@@ -2,39 +2,20 @@ import Dsig.Digest50
 import Dsig.Compiler.LcnfToRvsdg
 import Dsig.Compiler.WRegion
 
-/-! # `Dsig.Compiler.FutamuraWordMembrane` — Quantitative `LCNF → WRegion` & Two-Boundary `1st Futamura` Residual `Bushel` Membranes
+/-! # 64-bit policies specialized to their public parameters
 
-Replaces 5-constructor `NExpr` `Vault.Form` toys with real 64-bit `BitVec 64` word partial
-evaluation and privacy-preserving two-boundary residual membranes:
+Two parts over 64-bit words.
 
-1. **Quantitative `WordLcnfCode → WRegion` Bridge**:
-   - Supports `.zero`-quantity proof erasure (`0` physical nodes emitted, proved by
-     `wordLcnf_zero_erased_zero_nodes`), `.one`-quantity linear state tokens (`stateRead` /
-     `stateWrite` lowered to `WRegion`'s `ramLoad` / `ramStore`), exact 64-bit wrapping arithmetic
-     (`add64`, `sub64`, `mul64`), bitwise ops (`and64`, `or64`, `xor64`, `shl64`, `lsr64`),
-     unsigned comparisons (`ltu64`, `eq64`), predicated `γ`-conditionals, and guarded `SelfShout`
-     LUT lookups (`shoutRead`).
-   - Master lowering simulation `lowerWordLcnfToWRegion_sound` preserves both exact `Word64`
-     outputs, linear RAM state, and `WRegion.StateInv` (`RamTraceConsistent` + `ShoutTraceConsistent`).
-
-2. **Two-Boundary `1st Futamura` Residual `Bushel` Membrane (`captureBushelMembrane`)**:
-   - **Three input tiers**:
-     * `publicPolicyStatic : List Word64` — public parameters / caveat templates, partially
-       evaluated via 1st Futamura specialization (constant folding, identity simplification,
-       purity-guarded absorption, dead `γ`-arm pruning, and in-bounds static LUT folding);
-     * `hiddenOwnerState : List Word64` — private vault balances / keys, **NEVER** folded into
-       the public residual gate graph `vkResidual`, instead bound into a salted 50-byte `Digest50`
-       commitment `C_membrane = H("MEMBRANE_V1" || hiddenOwnerState || membraneSalt)`;
-     * `counterpartyHoles : List Word64` — dynamic fill arguments supplied at proving time.
-   - **Main verified theorems**:
-     * `futamuraMembrane_eval_eq`: exact semantic agreement between the specialized residual
-       circuit and full unspecialized evaluation;
-     * `futamuraMembrane_lutSafe_preserved`: exact preservation of guarded `SelfShout` LUT safety
-       (never dropping an active-path LUT check and cleanly pruning dead `γ`-arm LUTs);
-     * `residualTopology_independent_of_hiddenState`: zero meta-leakage through public circuit
-       topology (`vkResidual` is bit-for-bit identical across all `hiddenOwnerState` and salts);
-     * `membraneCommitment_binding` & `membraneFill_verified_sound`: constructive binding
-       (`Valid ∨ HasHashCollision H`, with zero injectivity assumptions on `H`).
+* `WordLcnfCode`, a small A-normal-form language, lowers to a `WRegion`. `lowerWordLcnfToWRegion_sound`:
+  the region returns the code's value, leaves its memory, and keeps `StateInv`.
+* A `BushelMembraneSpec` is a list of `MembraneExpr` over public parameters, the owner's hidden words
+  and the words a counterparty fills in. `captureBushelMembrane` specializes the expressions to the
+  public parameters, giving the key `ResidualCircuitVk`, and commits to the hidden words under a salt.
+  - `futamuraMembrane_eval_eq`, `futamuraMembrane_lutSafe_preserved`: the residual expressions return
+    the policy's outputs and have the same lookups in range.
+  - `residualVk_two_owners`: one key serves all owners, and separates two only where the policy does.
+  - `membraneFill_verified_sound`: a fill that opens the owner's commitment satisfies the policy on
+    the owner's words, or its opening and the owner's are a collision of the hash.
 -/
 
 namespace Dsig.Compiler.FutamuraWordMembrane
@@ -45,9 +26,9 @@ open Dsig.Compiler.WRegion
 set_option autoImplicit false
 attribute [local instance high] instBEqOfDecidableEq
 
-/-! ## 1. Quantitative 64-Bit Word LCNF (`WordLcnfCode`) & Lowering to `WRegion` -/
+/-! ## 1. The word language and its lowering to `WRegion` -/
 
-/-- Atomic argument in quantitative 64-bit word LCNF. -/
+/-- An argument: a de Bruijn variable, a constant, an erased term, or the state token `id`. -/
 inductive WordLcnfArg where
   | bvar (idx : Nat)
   | const64 (val : Word64)
@@ -55,7 +36,7 @@ inductive WordLcnfArg where
   | stateTok (id : Nat)
   deriving DecidableEq, Repr
 
-/-- Exact 64-bit binary word and unsigned-comparison operations. -/
+/-- Wrapping arithmetic, bitwise operations and unsigned comparisons. -/
 inductive WordLcnfBinOp where
   | add64
   | sub64
@@ -67,13 +48,13 @@ inductive WordLcnfBinOp where
   | eq64
   deriving DecidableEq, Repr
 
-/-- Exact 64-bit constant-amount shift operations (`amt % 64`). -/
+/-- Shifts by a constant, taken modulo 64. -/
 inductive WordLcnfShiftOp where
   | shl64
   | lsr64
   deriving DecidableEq, Repr
 
-/-- Evaluate a `WordLcnfBinOp` over exact wrapping `BitVec 64` (comparisons return `1#64` / `0#64`). -/
+/-- The value of a binary operation; a comparison returns 1 or 0. -/
 def WordLcnfBinOp.eval : WordLcnfBinOp → Word64 → Word64 → Word64
   | .add64, a, b => a + b
   | .sub64, a, b => a - b
@@ -84,12 +65,12 @@ def WordLcnfBinOp.eval : WordLcnfBinOp → Word64 → Word64 → Word64
   | .ltu64, a, b => if a.ult b then 1#64 else 0#64
   | .eq64, a, b => if a == b then 1#64 else 0#64
 
-/-- Evaluate a `WordLcnfShiftOp` over exact `BitVec 64` with shift count `amt % 64`. -/
+/-- The value of a shift by `amt % 64`. -/
 def WordLcnfShiftOp.eval : WordLcnfShiftOp → Word64 → Nat → Word64
   | .shl64, a, k => a <<< (k % 64)
   | .lsr64, a, k => a >>> (k % 64)
 
-/-- ANF `let`-binding right-hand side in quantitative 64-bit word LCNF. -/
+/-- What a `let` may bind. -/
 inductive WordLcnfLet where
   | arg (a : WordLcnfArg)
   | binOp (op : WordLcnfBinOp) (lhs rhs : WordLcnfArg)
@@ -99,20 +80,19 @@ inductive WordLcnfLet where
   | stateWrite (tok addr val : WordLcnfArg)
   deriving DecidableEq, Repr
 
-/-- Quantitative 64-bit word LCNF code block with `.zero` proof erasure, `.one` linear state,
-    and structured `γ`-conditionals. -/
+/-- A code block. A binding of quantity `.zero` is erased: its right side is neither evaluated nor lowered. -/
 inductive WordLcnfCode where
   | ret (a : WordLcnfArg)
   | letVal (qty : LcnfQty) (rhs : WordLcnfLet) (body : WordLcnfCode)
   | gamma (cond : WordLcnfArg) (whenTrue whenFalse : WordLcnfCode)
   deriving DecidableEq, Repr
 
-/-- Check whether a `WordLcnfLet` is stateless (does not touch linear state tokens). -/
+/-- The binding does not touch memory. -/
 def WordLcnfLet.isStateless : WordLcnfLet → Bool
   | .stateRead _ _ | .stateWrite _ _ _ => false
   | _ => true
 
-/-- Static `.one`-quantity linear state checker for `WordLcnfLet`. -/
+/-- The live token after a binding, or `none`: memory operations need quantity `.one` and the live token. -/
 def checkWordLcnfLetLinear (qty : LcnfQty) (tokId : Nat) (rhs : WordLcnfLet) : Option Nat :=
   match qty, rhs with
   | .zero, r => if r.isStateless then some tokId else none
@@ -124,8 +104,8 @@ def checkWordLcnfLetLinear (qty : LcnfQty) (tokId : Nat) (rhs : WordLcnfLet) : O
   | .many, .stateWrite _ _ _ => none
   | .many, _ => some tokId
 
-/-- Static `.one`-quantity linear state checker for `WordLcnfCode` (rejects state token forks
-    and requires `γ`-arms to agree on the outgoing token epoch). -/
+/-- The live token after a block that starts at `tokId`, or `none` if a memory operation uses another token
+or two branches end at different ones. -/
 def checkWordLcnfLinear (tokId : Nat) : WordLcnfCode → Option Nat
   | .ret (.stateTok id) => if id == tokId then some tokId else none
   | .ret _ => some tokId
@@ -137,26 +117,26 @@ def checkWordLcnfLinear (tokId : Nat) : WordLcnfCode → Option Nat
       | some t1, some t2 => if t1 == t2 then some t1 else none
       | _, _ => none
 
-/-- Evaluate an atomic `WordLcnfArg` against `varVals` (`.erased` and `.stateTok` carry `0#64`). -/
+/-- The value of an argument; erased terms and tokens read as 0. -/
 def evalWordLcnfArg (varVals : List Word64) : WordLcnfArg → Word64
   | .bvar idx => varVals[idx]?.getD 0#64
   | .const64 v => v
   | .erased => 0#64
   | .stateTok _ => 0#64
 
-/-- Check whether `(tableId, idx)` lies strictly within `tables[tableId]`. -/
+/-- Table `tableId` exists and has an entry `idx`. -/
 def lutInBounds (tables : List (List Word64)) (tableId : Nat) (idx : Word64) : Bool :=
   match tables[tableId]? with
   | some tbl => decide (idx.toNat < tbl.length)
   | none => false
 
-/-- Total table read returning `tables[tableId][idx]` when in bounds and `0#64` otherwise. -/
+/-- Entry `idx` of table `tableId`, 0 when there is none. -/
 def lutRead (tables : List (List Word64)) (tableId : Nat) (idx : Word64) : Word64 :=
   match tables[tableId]? with
   | some tbl => tbl[idx.toNat]?.getD 0#64
   | none => 0#64
 
-/-- Exact operational semantics of `WordLcnfLet` (returns `none` on an out-of-bounds `lutLookup`). -/
+/-- The value and memory after a binding, `none` for a lookup out of range. -/
 def evalWordLcnfLet (tables : List (List Word64)) (varVals : List Word64) (ram : Word64 → Word64) :
     WordLcnfLet → Option (Word64 × (Word64 → Word64))
   | .arg a => some (evalWordLcnfArg varVals a, ram)
@@ -180,9 +160,8 @@ def evalWordLcnfLet (tables : List (List Word64)) (varVals : List Word64) (ram :
       let v := evalWordLcnfArg varVals val
       some (v, fun x => if x = a then v else ram x)
 
-/-- Exact operational semantics of quantitative `WordLcnfCode`:
-    * `.letVal .zero _ body` erases its RHS completely (`0` runtime evaluation / `0` LUT effects);
-    * `.gamma cond wt wf` evaluates ONLY the active branch (`cond != 0#64` → `wt`, else `wf`). -/
+/-- The value a block returns and the memory it leaves, `none` if a lookup it makes is out of range. Only the
+branch taken is evaluated. -/
 def evalWordLcnf (tables : List (List Word64)) (varVals : List Word64) (ram : Word64 → Word64) :
     WordLcnfCode → Option (Word64 × (Word64 → Word64))
   | .ret a => some (evalWordLcnfArg varVals a, ram)
@@ -197,28 +176,27 @@ def evalWordLcnf (tables : List (List Word64)) (varVals : List Word64) (ram : Wo
       else
         evalWordLcnf tables varVals ram wf
 
-/-- Port binding environment used during `WordLcnfCode → WRegion` lowering so `.zero`-quantity
-    erased bindings emit **0 nodes** and **0 wires**. -/
+/-- What a variable stands for during lowering. Constants and erased variables have no node until used. -/
 inductive LowerBinding where
   | live (p : WPort)
   | const64 (v : Word64)
   | erased
   deriving DecidableEq, Repr
 
-/-- Resolve a `WordLcnfArg` against the lowering environment without allocating nodes. -/
+/-- The binding of an argument. -/
 def resolveLowerArg (env : List LowerBinding) : WordLcnfArg → LowerBinding
   | .bvar idx => env[idx]?.getD .erased
   | .const64 v => .const64 v
   | .erased => .erased
   | .stateTok _ => .erased
 
-/-- Materialize a `LowerBinding` into a concrete `WPort`, emitting `const64` only if needed. -/
+/-- The port of a binding, with the constant node it needs, if any, and the next free index. -/
 def materializeBinding (nextIdx : Nat) : LowerBinding → List WNode × WPort × Nat
   | .live p => ([], p, nextIdx)
   | .const64 v => ([.const64 v], .out nextIdx 0, nextIdx + 1)
   | .erased => ([.const64 0#64], .out nextIdx 0, nextIdx + 1)
 
-/-- Materialize a whole binding list into concrete `WPort`s for a `γ`-subregion argument list. -/
+/-- The ports of all variables, as arguments of a conditional. -/
 def materializeEnv (nextIdx : Nat) : List LowerBinding → List WNode × List WPort × Nat
   | [] => ([], [], nextIdx)
   | b :: bs =>
@@ -226,7 +204,7 @@ def materializeEnv (nextIdx : Nat) : List LowerBinding → List WNode × List WP
       let (ns2, ps, idx2) := materializeEnv idx1 bs
       (ns1 ++ ns2, p :: ps, idx2)
 
-/-- Lower a `WordLcnfBinOp` on two materialized `WPort`s into a single `WNode`. -/
+/-- The node of a binary operation. -/
 def lowerBinOpNode (op : WordLcnfBinOp) (pa pb : WPort) : WNode :=
   match op with
   | .add64 => .binOp .add pa pb
@@ -238,13 +216,13 @@ def lowerBinOpNode (op : WordLcnfBinOp) (pa pb : WPort) : WNode :=
   | .ltu64 => .cmpOp .ult pa pb
   | .eq64 => .cmpOp .eq pa pb
 
-/-- Lower a `WordLcnfShiftOp` on a materialized `WPort` into a `WNode.shiftConst` (`amt % 64 < 64`). -/
+/-- The node of a shift. -/
 def lowerShiftOpNode (op : WordLcnfShiftOp) (pa : WPort) (amt : Nat) : WNode :=
   match op with
   | .shl64 => .shiftConst .lsl pa (amt % 64)
   | .lsr64 => .shiftConst .lsr pa (amt % 64)
 
-/-- Lower a non-erased `WordLcnfLet` into `WRegion` `WNode`s + result `LowerBinding`. -/
+/-- The nodes of a binding, what its variable stands for, and the next free index. -/
 def lowerWordLcnfLet (env : List LowerBinding) (nextIdx : Nat) :
     WordLcnfLet → List WNode × LowerBinding × Nat
   | .arg a => ([], resolveLowerArg env a, nextIdx)
@@ -277,8 +255,7 @@ def lowerWordLcnfLet (env : List LowerBinding) (nextIdx : Nat) :
       (ns1 ++ ns2 ++ [liveNode, storeNode], .live pv, idx2 + 2)
 
 mutual
-/-- Lower `WordLcnfCode` into SSA `WNode`s + output `WPort`.
-    `.letVal .zero _ body` emits **`0` nodes** and binds `.erased`! -/
+/-- The nodes of a block and the port of its result. An erased binding adds none. -/
 def lowerWordLcnfNodes (env : List LowerBinding) (nextIdx : Nat) :
     WordLcnfCode → List WNode × WPort
   | .ret a =>
@@ -300,7 +277,7 @@ termination_by c => (sizeOf c, 0)
 decreasing_by
   all_goals simp_wf; omega
 
-/-- Lower a `WordLcnfCode` block with `numVars` `word64` parameters into a `WRegion`. -/
+/-- The region of a block with `numVars` word parameters. -/
 def lowerWordLcnfSubregion (numVars : Nat) (c : WordLcnfCode) : WRegion :=
   let initEnv := (List.range numVars).map (fun i => LowerBinding.live (.inp i))
   let (ns, outP) := lowerWordLcnfNodes initEnv 0 c
@@ -309,18 +286,84 @@ termination_by (sizeOf c, 1)
 decreasing_by simp_wf; omega
 end
 
-/-- Top-level quantitative `WordLcnfCode → WRegion` compiler. -/
+/-- The region of a block with `numParams` parameters. -/
 def lowerWordLcnfToWRegion (numParams : Nat) (c : WordLcnfCode) : WRegion :=
   lowerWordLcnfSubregion numParams c
 
-/-- **Quantitative `.zero` Erasure Theorem**:
-    Any `.letVal .zero rhs body` emits **`0` nodes** in the lowered `WRegion`! -/
-theorem wordLcnf_zero_erased_zero_nodes (numParams : Nat) (rhs : WordLcnfLet) (body : WordLcnfCode) :
-    (lowerWordLcnfToWRegion numParams (.letVal .zero rhs body)).nodes.length =
-      (lowerWordLcnfNodes (.erased :: (List.range numParams).map (fun i => LowerBinding.live (.inp i))) 0 body).1.length := by
-  simp [lowerWordLcnfToWRegion, lowerWordLcnfSubregion, lowerWordLcnfNodes, WRegion.nodes]
+/-- The right side of an erased binding does not occur in the lowered region. -/
+theorem lowerWordLcnf_erased_rhs (numParams : Nat) (rhs rhs' : WordLcnfLet) (body : WordLcnfCode) :
+    lowerWordLcnfToWRegion numParams (.letVal .zero rhs body) =
+      lowerWordLcnfToWRegion numParams (.letVal .zero rhs' body) := by
+  simp only [lowerWordLcnfToWRegion, lowerWordLcnfSubregion, lowerWordLcnfNodes]
 
-/-! ### Simulation proof: `lowerWordLcnfToWRegion_sound` -/
+/-- Code whose token does not advance leaves memory as it was. -/
+theorem checkWordLcnfLinear_ram {tables : List (List Word64)} :
+    ∀ {c : WordLcnfCode} {tok t : Nat}, checkWordLcnfLinear tok c = some t →
+      tok ≤ t ∧ ∀ {varVals : List Word64} {ram ram' : Word64 → Word64} {v : Word64},
+        t = tok → evalWordLcnf tables varVals ram c = some (v, ram') → ram' = ram
+  | .ret a, tok, t, h => by
+    have ht : t = tok := by
+      cases a <;> simp only [checkWordLcnfLinear, Option.some.injEq] at h
+      all_goals first
+        | exact h.symm
+        | (split at h <;> cases h; rfl)
+    refine ⟨by omega, fun _ he => ?_⟩
+    simp only [evalWordLcnf, Option.some.injEq, Prod.mk.injEq] at he
+    exact he.2.symm
+  | .letVal qty rhs body, tok, t, h => by
+    simp only [checkWordLcnfLinear, bind, Option.bind] at h
+    cases hv : checkWordLcnfLetLinear qty tok rhs with
+    | none => rw [hv] at h; cases h
+    | some mid =>
+      rw [hv] at h
+      have ih := checkWordLcnfLinear_ram (tables := tables) h
+      have hStep : tok ≤ mid ∧ (mid = tok → qty = .zero ∨ rhs.isStateless = true) := by
+        unfold checkWordLcnfLetLinear at hv
+        split at hv <;> (try split at hv) <;> cases hv <;>
+          simp_all [WordLcnfLet.isStateless]
+      refine ⟨by omega, fun {varVals ram ram' v} ht he => ?_⟩
+      rcases hStep.2 (by omega) with rfl | hs
+      · simp only [evalWordLcnf] at he
+        exact ih.2 (by omega) he
+      · have hLet : ∀ p, evalWordLcnfLet tables varVals ram rhs = some p → p.2 = ram := by
+          intro p hp
+          cases rhs <;> simp only [WordLcnfLet.isStateless, Bool.false_eq_true] at hs <;>
+            simp only [evalWordLcnfLet] at hp
+          case lutLookup =>
+            split at hp
+            · cases hp
+            · split at hp <;> cases hp
+              rfl
+          all_goals cases hp; rfl
+        cases qty with
+        | zero =>
+          simp only [evalWordLcnf] at he
+          exact ih.2 (by omega) he
+        | one | many =>
+          simp only [evalWordLcnf] at he
+          split at he
+          · cases he
+          · rename_i v1 ram1 hp
+            have h1 : ram1 = ram := hLet _ hp
+            subst h1
+            exact ih.2 (by omega) he
+  | .gamma _ wt wf, tok, t, h => by
+    rw [checkWordLcnfLinear] at h
+    cases h1 : checkWordLcnfLinear tok wt <;> cases h2 : checkWordLcnfLinear tok wf <;>
+      rw [h1, h2] at h <;> simp only [reduceCtorEq] at h
+    split at h <;> cases h
+    rename_i he
+    have he := beq_iff_eq.mp he
+    subst he
+    have ihT := checkWordLcnfLinear_ram (tables := tables) h1
+    have ihF := checkWordLcnfLinear_ram (tables := tables) h2
+    refine ⟨ihT.1, fun ht hev => ?_⟩
+    simp only [evalWordLcnf] at hev
+    split at hev
+    · exact ihT.2 ht hev
+    · exact ihF.2 ht hev
+
+/-! ### The lowered region computes the block -/
 
 private def WPortBounded (numIns numVals : Nat) : WPort → Prop
   | .inp i => i < numIns
@@ -847,10 +890,8 @@ termination_by (sizeOf c, 1)
 decreasing_by simp_wf; omega
 end
 
-/-- **Master Quantitative `WordLcnfCode → WRegion` Soundness Theorem (`lowerWordLcnfToWRegion_sound`)**:
-    For every `WordLcnfCode` block that evaluates cleanly to `(resV, ram')`, evaluating
-    `lowerWordLcnfToWRegion` via `WRegion.eval` produces a word equal to `resV`, transitions RAM
-    to `ram'`, and preserves `WRegion.StateInv` (`RamTraceConsistent` + `ShoutTraceConsistent`)! -/
+/-- If the block returns `resV` and leaves `ram'`, its region returns one word equal to `resV`, leaves
+`ram'`, and keeps `StateInv`, which ties the memory and lookup traces to the memory and the tables. -/
 theorem lowerWordLcnfToWRegion_sound (c : WordLcnfCode) (varVals : List Word64)
     (initRam : Word64 → Word64) (st : WExecState) (resV : Word64) (ram' : Word64 → Word64)
     (hInv : StateInv initRam st.tables st)
@@ -869,14 +910,10 @@ theorem lowerWordLcnfToWRegion_sound (c : WordLcnfCode) (varVals : List Word64)
   obtain ⟨st', wv, hEv, hWv, hRam', _⟩ := hSub
   exact ⟨st', wv, hEv, hWv, hRam', wregion_eval_preserves_inv initRam st.tables _ _ _ true _ _ hEv hInv⟩
 
-/-! ## 2. Three-Tier `1st Futamura` Residual `Bushel` Membrane (`MembraneExpr` & `captureBushelMembrane`) -/
+/-! ## 2. Policy expressions -/
 
-/-- Three-tier 64-bit word expression IR for `Bushel` membranes (`Forms`):
-    * `pubStatic i`: Tier 0 public static policy parameter (partially evaluated by 1st Futamura);
-    * `hiddenState i`: Tier 1 secret owner state (NEVER folded into public circuit topology!);
-    * `hole i`: Tier 2 dynamic counterparty fill input;
-    * exact 64-bit bitwise/wrapping arithmetic/unsigned comparisons, `γ`-conditionals, and
-      guarded `SelfShout` LUT lookups. -/
+/-- A policy expression. `pubStatic` is a public parameter, `hiddenState` a word of the owner's state,
+`hole` a word supplied by the counterparty. -/
 inductive MembraneExpr where
   | pubStatic (idx : Nat)
   | hiddenState (idx : Nat)
@@ -888,7 +925,7 @@ inductive MembraneExpr where
   | lutLookup (tableId : Nat) (idx : MembraneExpr)
   deriving DecidableEq, Repr
 
-/-- Exact 64-bit evaluation of a `MembraneExpr` across the three input tiers. -/
+/-- The value of an expression; a missing input or table entry reads as 0. -/
 def evalMembraneExpr (tables : List (List Word64))
     (pub hid holes : List Word64) : MembraneExpr → Word64
   | .pubStatic i => pub[i]?.getD 0#64
@@ -904,9 +941,7 @@ def evalMembraneExpr (tables : List (List Word64))
         evalMembraneExpr tables pub hid holes f
   | .lutLookup tid i => lutRead tables tid (evalMembraneExpr tables pub hid holes i)
 
-/-- Guarded `SelfShout` LUT domain safety predicate (`membraneLutSafe`):
-    every `lutLookup` reached on the active `γ`-control path MUST lie in bounds of `tables[tid]`;
-    dead `γ`-arms are NOT required to be in-bounds. -/
+/-- Every lookup on the arms taken is in range. -/
 def membraneLutSafe (tables : List (List Word64))
     (pub hid holes : List Word64) : MembraneExpr → Bool
   | .pubStatic _ | .hiddenState _ | .hole _ | .const64 _ => true
@@ -923,7 +958,7 @@ def membraneLutSafe (tables : List (List Word64))
       membraneLutSafe tables pub hid holes i &&
       lutInBounds tables tid (evalMembraneExpr tables pub hid holes i)
 
-/-- Check whether a `MembraneExpr` contains zero `lutLookup` nodes (unconditionally `lutSafe`). -/
+/-- The expression has no lookup. -/
 def isPureNoLut : MembraneExpr → Bool
   | .pubStatic _ | .hiddenState _ | .hole _ | .const64 _ => true
   | .binOp _ a b => isPureNoLut a && isPureNoLut b
@@ -931,6 +966,7 @@ def isPureNoLut : MembraneExpr → Bool
   | .gamma c t f => isPureNoLut c && isPureNoLut t && isPureNoLut f
   | .lutLookup _ _ => false
 
+/-- An expression without lookups is safe on every input. -/
 theorem isPureNoLut_implies_lutSafe (tables : List (List Word64))
     (pub hid holes : List Word64) :
     ∀ e : MembraneExpr, isPureNoLut e = true → membraneLutSafe tables pub hid holes e = true
@@ -948,7 +984,7 @@ theorem isPureNoLut_implies_lutSafe (tables : List (List Word64))
       · exact isPureNoLut_implies_lutSafe tables pub hid holes f h.2
   | .lutLookup _ _, h => Bool.noConfusion h
 
-/-- Gate count (non-leaf operations) of a `MembraneExpr`. -/
+/-- The number of operations. -/
 def MembraneExpr.gateCount : MembraneExpr → Nat
   | .pubStatic _ | .hiddenState _ | .hole _ | .const64 _ => 0
   | .binOp _ a b => 1 + a.gateCount + b.gateCount
@@ -956,7 +992,7 @@ def MembraneExpr.gateCount : MembraneExpr → Nat
   | .gamma c t f => 1 + c.gateCount + t.gateCount + f.gateCount
   | .lutLookup _ i => 1 + i.gateCount
 
-/-- Number of guarded `SelfShout` LUT nodes in a `MembraneExpr`. -/
+/-- The number of lookups. -/
 def MembraneExpr.lutCount : MembraneExpr → Nat
   | .pubStatic _ | .hiddenState _ | .hole _ | .const64 _ => 0
   | .binOp _ a b => a.lutCount + b.lutCount
@@ -964,15 +1000,14 @@ def MembraneExpr.lutCount : MembraneExpr → Nat
   | .gamma c t f => c.lutCount + t.lutCount + f.lutCount
   | .lutLookup _ i => 1 + i.lutCount
 
-/-- Resolve an atomic `WordLcnfArg` into a `MembraneExpr` under `env`. -/
+/-- The expression of an argument. -/
 def resolveMembraneArg (env : List MembraneExpr) : WordLcnfArg → MembraneExpr
   | .bvar idx => env[idx]?.getD (.const64 0#64)
   | .const64 v => .const64 v
   | .erased | .stateTok _ => .const64 0#64
 
-/-- Lower a stateless quantitative `WordLcnfCode` block into `MembraneExpr`, partitioning its
-    `numPub + numHidden + numHoles` parameters into the three input tiers and erasing `.zero`
-    bindings to `.const64 0#64`. -/
+/-- The expression a block without memory operations returns, `env` giving its variables. Each use of a
+variable copies its expression, so the result can be exponentially larger than the block. -/
 def lowerLcnfToMembraneAux (env : List MembraneExpr) : WordLcnfCode → Option MembraneExpr
   | .ret a => some (resolveMembraneArg env a)
   | .letVal .zero _ body =>
@@ -993,7 +1028,7 @@ def lowerLcnfToMembraneAux (env : List MembraneExpr) : WordLcnfCode → Option M
       let fExpr ← lowerLcnfToMembraneAux env wf
       return .gamma (resolveMembraneArg env cond) tExpr fExpr
 
-/-- Top-level bridge from stateless quantitative `WordLcnfCode` to three-tier `MembraneExpr`. -/
+/-- The expression of a block whose parameters are the public ones, then the hidden, then the holes. -/
 def compileWordLcnfToMembrane (numPub numHidden numHoles : Nat) (c : WordLcnfCode) :
     Option MembraneExpr :=
   let initEnv :=
@@ -1154,9 +1189,8 @@ private theorem eval_lowerLcnfToMembraneAux (tables : List (List Word64))
                 exact ⟨by simp [evalMembraneExpr, heC, hC, heF],
                   by simp [membraneLutSafe, hsC, heC, hC, hsF], hRam⟩
 
-/-- **Soundness of Quantitative `WordLcnfCode → MembraneExpr` Bridge**:
-    Compiling stateless quantitative `WordLcnfCode` (with `.zero` proof erasure) into a three-tier
-    `MembraneExpr` preserves exact 64-bit evaluation and guarded `SelfShout` LUT safety. -/
+/-- If the block returns `v` on `pub ++ hid ++ holes`, so does its expression, with every lookup in range,
+and the block leaves memory as it was. -/
 theorem compileWordLcnfToMembrane_sound (tables : List (List Word64))
     (pub hid holes : List Word64) (c : WordLcnfCode) (m : MembraneExpr)
     (hComp : compileWordLcnfToMembrane pub.length hid.length holes.length c = some m)
@@ -1192,12 +1226,10 @@ theorem compileWordLcnfToMembrane_sound (tables : List (List Word64))
     rcases he with (⟨_, _, rfl⟩ | ⟨_, _, rfl⟩) | ⟨_, _, rfl⟩ <;> rfl
   exact eval_lowerLcnfToMembraneAux tables pub hid holes c initEnv (pub ++ hid ++ holes) ram m hEnv hSafe hComp v ram' hEval
 
-/-! ## 3. First Futamura Partial Evaluator (`specializeMembraneExpr`) — Public Policy Only! -/
+/-! ## 3. Specialization to the public parameters -/
 
-/-- Algebraic + constant-folding smart constructor for `binOp` during 1st Futamura specialization.
-    Crucially, absorbing folds (`0 * e ↦ 0`, `0 & e ↦ 0`, `allOnes | e ↦ allOnes`) are ONLY fired
-    when the dropped subexpression satisfies `isPureNoLut e = true`, preserving guarded `lutSafe`
-    identically! -/
+/-- A binary operation with constants folded and units and zeros removed. A subexpression is dropped only
+if it has no lookup, so that safety is unchanged. -/
 def foldMembraneBinOp (op : WordLcnfBinOp) (lhs rhs : MembraneExpr) : MembraneExpr :=
   match op, lhs, rhs with
   | op, .const64 a, .const64 b => .const64 (op.eval a b)
@@ -1232,19 +1264,15 @@ def foldMembraneBinOp (op : WordLcnfBinOp) (lhs rhs : MembraneExpr) : MembraneEx
   | .xor64, a, .const64 b => if b == 0#64 then a else .binOp .xor64 a (.const64 b)
   | op, a, b => .binOp op a b
 
-/-- Constant-folding smart constructor for `shiftOp` (`amt % 64 = 0` is identity). -/
+/-- A shift with a constant folded, and a shift by a multiple of 64 removed. -/
 def foldMembraneShiftOp (op : WordLcnfShiftOp) (src : MembraneExpr) (amt : Nat) : MembraneExpr :=
   match src with
   | .const64 a => .const64 (op.eval a amt)
   | e => if amt % 64 == 0 then e else .shiftOp op e amt
 
-/-- **1st Futamura Specializer (`specializeMembraneExpr`)**:
-    Partially evaluates a `MembraneExpr` with respect to `publicPolicyStatic` ONLY:
-    * `pubStatic i` is substituted with `.const64 (pub[i]?.getD 0#64)`;
-    * `hiddenState i` and `hole i` are NEVER substituted and stay opaque symbolic wires;
-    * dead `γ`-arms are pruned whenever `cond` specializes to a constant;
-    * static `lutLookup`s are folded ONLY when strictly in bounds (`lutInBounds = true`), preserving
-      out-of-bounds rejections identically. -/
+/-- Substitute the public parameters and fold. A conditional with a constant condition keeps the arm it
+takes; a lookup at a constant index is folded if it is in range and kept otherwise. Hidden words and
+holes stay symbolic. -/
 def specializeMembraneExpr (tables : List (List Word64)) (pub : List Word64) :
     MembraneExpr → MembraneExpr
   | .pubStatic i => .const64 (pub[i]?.getD 0#64)
@@ -1495,7 +1523,7 @@ private theorem foldMembraneShiftOp_spec (tables : List (List Word64))
       · have hne : (k % 64 == 0) = false := beq_eq_false_iff_ne.mpr h0
         simp [hne, evalMembraneExpr, membraneLutSafe]
 
-/-- Simultaneous evaluation & guarded `SelfShout` LUT-safety preservation of `specializeMembraneExpr`. -/
+/-- The specialized expression has the value and the safety of the original. -/
 theorem specializeMembraneExpr_spec (tables : List (List Word64))
     (pub hid holes : List Word64) :
     ∀ e : MembraneExpr,
@@ -1587,26 +1615,73 @@ theorem specializeMembraneExpr_spec (tables : List (List Word64))
         rw [heI, hsI]
         exact ⟨rfl, rfl⟩
 
-/-! ### 3-Point Binding-Time Analysis (`PubPolicy < PrivFrozen < DynHole`) -/
+private theorem foldMembraneBinOp_size (op : WordLcnfBinOp) (a b : MembraneExpr) :
+    (foldMembraneBinOp op a b).gateCount ≤ 1 + a.gateCount + b.gateCount ∧
+    (foldMembraneBinOp op a b).lutCount ≤ a.lutCount + b.lutCount := by
+  unfold foldMembraneBinOp
+  split <;> (repeat' split) <;> simp only [MembraneExpr.gateCount, MembraneExpr.lutCount] <;> omega
 
-/-- Three-point binding-time lattice enforcing non-interference in partial evaluation & CSE:
-    * `pubPolicy`: static public policy expression (folded at membrane capture time);
-    * `privFrozen`: depends on `hiddenOwnerState` (committed into `C_membrane`, NEVER folded or
-      value-aliased into public circuit topology!);
-    * `dynHole`: depends on runtime `counterpartyHoles`. -/
+private theorem foldMembraneShiftOp_size (op : WordLcnfShiftOp) (a : MembraneExpr) (k : Nat) :
+    (foldMembraneShiftOp op a k).gateCount ≤ 1 + a.gateCount ∧
+    (foldMembraneShiftOp op a k).lutCount ≤ a.lutCount := by
+  unfold foldMembraneShiftOp
+  split
+  · simp [MembraneExpr.gateCount, MembraneExpr.lutCount]
+  · split
+    · omega
+    · exact ⟨Nat.le_refl _, Nat.le_refl _⟩
+
+/-- Specialization adds no operation and no lookup. -/
+theorem specializeMembraneExpr_size (tables : List (List Word64)) (pub : List Word64) :
+    ∀ e : MembraneExpr,
+      (specializeMembraneExpr tables pub e).gateCount ≤ e.gateCount ∧
+      (specializeMembraneExpr tables pub e).lutCount ≤ e.lutCount
+  | .pubStatic _ | .hiddenState _ | .hole _ | .const64 _ => ⟨Nat.le_refl _, Nat.le_refl _⟩
+  | .binOp op a b => by
+    have ha := specializeMembraneExpr_size tables pub a
+    have hb := specializeMembraneExpr_size tables pub b
+    have hf := foldMembraneBinOp_size op (specializeMembraneExpr tables pub a)
+      (specializeMembraneExpr tables pub b)
+    simp only [specializeMembraneExpr, MembraneExpr.gateCount, MembraneExpr.lutCount]
+    omega
+  | .shiftOp op a k => by
+    have ha := specializeMembraneExpr_size tables pub a
+    have hf := foldMembraneShiftOp_size op (specializeMembraneExpr tables pub a) k
+    simp only [specializeMembraneExpr, MembraneExpr.gateCount, MembraneExpr.lutCount]
+    omega
+  | .gamma c t f => by
+    have hc := specializeMembraneExpr_size tables pub c
+    have ht := specializeMembraneExpr_size tables pub t
+    have hf := specializeMembraneExpr_size tables pub f
+    simp only [specializeMembraneExpr, MembraneExpr.gateCount, MembraneExpr.lutCount]
+    split
+    · split <;> omega
+    · simp only [MembraneExpr.gateCount, MembraneExpr.lutCount]
+      omega
+  | .lutLookup tid i => by
+    have hi := specializeMembraneExpr_size tables pub i
+    simp only [specializeMembraneExpr, MembraneExpr.gateCount, MembraneExpr.lutCount]
+    split
+    · split <;> simp only [MembraneExpr.gateCount, MembraneExpr.lutCount] <;> omega
+    · simp only [MembraneExpr.gateCount, MembraneExpr.lutCount]
+      omega
+
+/-! ### What an expression depends on -/
+
+/-- The latest input an expression reads: a public parameter, a hidden word, or a hole. -/
 inductive BtaTier where
   | pubPolicy
   | privFrozen
   | dynHole
   deriving DecidableEq, Repr
 
-/-- Lattice join `max` on `PubPolicy < PrivFrozen < DynHole`. -/
+/-- The later of two. -/
 def btaJoin : BtaTier → BtaTier → BtaTier
   | .dynHole, _ | _, .dynHole => .dynHole
   | .privFrozen, _ | _, .privFrozen => .privFrozen
   | .pubPolicy, .pubPolicy => .pubPolicy
 
-/-- Static 3-point BTA classification of a `MembraneExpr`. -/
+/-- The latest input of an expression. -/
 def btaOf : MembraneExpr → BtaTier
   | .pubStatic _ | .const64 _ => .pubPolicy
   | .hiddenState _ => .privFrozen
@@ -1616,8 +1691,7 @@ def btaOf : MembraneExpr → BtaTier
   | .gamma c t f => btaJoin (btaOf c) (btaJoin (btaOf t) (btaOf f))
   | .lutLookup _ i => btaOf i
 
-/-- Every pure `pubPolicy`-tier expression folds completely to a single `.const64` under
-    `specializeMembraneExpr`! -/
+/-- An expression over public parameters alone, without lookups, specializes to a constant. -/
 theorem specializeMembraneExpr_pubPolicy_folds_const (tables : List (List Word64)) (pub : List Word64) :
     ∀ e : MembraneExpr, btaOf e = .pubPolicy → isPureNoLut e = true →
       ∃ v : Word64, specializeMembraneExpr tables pub e = .const64 v
@@ -1653,20 +1727,16 @@ theorem specializeMembraneExpr_pubPolicy_folds_const (tables : List (List Word64
       · exact ⟨vt, by simp [specializeMembraneExpr, hvc, hvt, hnz]⟩
       · exact ⟨vf, by simp [specializeMembraneExpr, hvc, hvf, hnz]⟩
 
-/-! ## 4. Salted `Digest50` Membrane Commitment, Constructive Collision Witness & `captureBushelMembrane` -/
+/-! ## 4. The commitment to the hidden words, and capture -/
 
-/-- 400-bit (`50`-byte) `TurboShake12` commitment digest (re-exporting canonical `Dsig.Digest50`). -/
+/-- The 50-byte digest of `Dsig.Digest50`. -/
 abbrev Digest50 := Dsig.Digest50
 
-/-- Existence of a hash collision for `H`. -/
-def HasHashCollision (H : List UInt8 → Digest50) : Prop :=
-  Nonempty (Dsig.Digest50.Collision H)
-
-/-- Canonical ASCII domain tag `"MEMBRANE_V1"` (11 bytes). -/
+/-- The domain tag `"MEMBRANE_V1"`, 11 bytes. -/
 def membraneTagBytes : List UInt8 :=
   "MEMBRANE_V1".toUTF8.toList
 
-/-- Little-endian 8-byte serialization of a `Word64`. -/
+/-- The 8 little-endian bytes of a word. -/
 def word64ToLeBytes (w : Word64) : List UInt8 :=
   [ UInt8.ofNat (w.toNat % 256),
     UInt8.ofNat ((w.toNat / 2 ^ 8) % 256),
@@ -1741,18 +1811,15 @@ private theorem flatMap_word64ToLeBytes_injective :
         simpa using hd
       rw [word64ToLeBytes_injective hHead, flatMap_word64ToLeBytes_injective hTail]
 
-/-- Canonical byte preimage `"MEMBRANE_V1" || hiddenOwnerState || membraneSalt`
-    (`11 + 8 * hiddenOwnerState.length + 32` bytes). -/
+/-- The hashed bytes: the tag, the hidden words, the four salt words; `11 + 8 * n + 32` in all. -/
 def encodeMembranePreimage (hiddenOwnerState : List Word64) (membraneSalt : Vector Word64 4) :
     List UInt8 :=
   membraneTagBytes ++
   hiddenOwnerState.flatMap word64ToLeBytes ++
   membraneSalt.toList.flatMap word64ToLeBytes
 
-/-- **Unambiguous Prefix-Free Encoding**:
-    Because `membraneTagBytes` has fixed length `11`, `membraneSalt` has fixed length `4 * 8 = 32`,
-    and each `Word64` is `8` LE bytes, `encodeMembranePreimage` is strictly injective over ALL
-    `hiddenOwnerState` lengths and salts! -/
+/-- The encoding determines the hidden words and the salt, for any two lengths: tag and salt have fixed
+length and every word takes 8 bytes. -/
 theorem encodeMembranePreimage_injective
     {h1 h2 : List Word64} {s1 s2 : Vector Word64 4}
     (hEq : encodeMembranePreimage h1 s1 = encodeMembranePreimage h2 s2) :
@@ -1786,24 +1853,28 @@ theorem encodeMembranePreimage_injective
     simpa [hi] using hGet
   exact ⟨hH, hS⟩
 
-/-- Salted 50-byte `Digest50` commitment to `hiddenOwnerState`:
-    `C_membrane = H("MEMBRANE_V1" || hiddenOwnerState || membraneSalt)`. -/
+/-- The salted commitment to the hidden words. -/
 def commitMembraneState (H : List UInt8 → Digest50)
     (hiddenOwnerState : List Word64) (membraneSalt : Vector Word64 4) : Digest50 :=
   H (encodeMembranePreimage hiddenOwnerState membraneSalt)
 
-/-- **Constructive Commitment Binding (no injectivity assumptions on `H`)**:
-    Any two openings matching the same `C_membrane` are either identical OR constructively exhibit
-    an explicit `Dsig.Digest50.Collision H`! -/
+/-- The preimages of two openings differ and `H` maps them to one digest. The statement names the two
+preimages; that some collision exists is true of every `H` that compresses. -/
+def OpeningCollision (H : List UInt8 → Digest50)
+    (h1 : List Word64) (s1 : Vector Word64 4) (h2 : List Word64) (s2 : Vector Word64 4) : Prop :=
+  encodeMembranePreimage h1 s1 ≠ encodeMembranePreimage h2 s2 ∧
+    H (encodeMembranePreimage h1 s1) = H (encodeMembranePreimage h2 s2)
+
+/-- Two openings of one commitment are equal, or their preimages collide. -/
 theorem membraneCommitment_binding (H : List UInt8 → Digest50)
     {h1 h2 : List Word64} {s1 s2 : Vector Word64 4}
     (hEq : commitMembraneState H h1 s1 = commitMembraneState H h2 s2) :
-    (h1 = h2 ∧ s1 = s2) ∨ HasHashCollision H := by
+    (h1 = h2 ∧ s1 = s2) ∨ OpeningCollision H h1 s1 h2 s2 := by
   by_cases hMsg : encodeMembranePreimage h1 s1 = encodeMembranePreimage h2 s2
   · exact Or.inl (encodeMembranePreimage_injective hMsg)
-  · exact Or.inr ⟨⟨encodeMembranePreimage h1 s1, encodeMembranePreimage h2 s2, hMsg, hEq⟩⟩
+  · exact Or.inr ⟨hMsg, hEq⟩
 
-/-- Multi-output `Bushel` membrane specification parameterized over the 3 input tiers. -/
+/-- A policy: the number of inputs of each kind and the output expressions. -/
 structure BushelMembraneSpec where
   numPubStatic : Nat
   numHiddenState : Nat
@@ -1811,9 +1882,8 @@ structure BushelMembraneSpec where
   outputs : List MembraneExpr
   deriving DecidableEq, Repr
 
-/-- Public residual circuit verifying key (`vk_residual`) emitted by `captureBushelMembrane`:
-    contains ONLY the 1st-Futamura-specialized residual expressions and gate/LUT topology,
-    100% independent of `hiddenOwnerState` and `membraneSalt`! -/
+/-- The specialized policy, with its size. It is a function of the policy, the tables and the public
+parameters (`buildResidualVk`). -/
 structure ResidualCircuitVk where
   numHiddenState : Nat
   numHoles : Nat
@@ -1822,24 +1892,23 @@ structure ResidualCircuitVk where
   lutCount : Nat
   deriving DecidableEq, Repr
 
-/-- Output of two-boundary `1st Futamura` membrane capture:
-    public `vkResidual` + salted 50-byte commitment `membraneCommitment`. -/
+/-- The specialized policy and the commitment to the owner's hidden words. -/
 structure CapturedBushelMembrane where
   vkResidual : ResidualCircuitVk
   membraneCommitment : Digest50
   deriving DecidableEq, Repr
 
-/-- Evaluate all outputs of a `BushelMembraneSpec` on `(pub, hid, holes)`. -/
+/-- The values of all outputs. -/
 def evalMembraneOutputs (tables : List (List Word64))
     (pub hid holes : List Word64) (outs : List MembraneExpr) : List Word64 :=
   outs.map (evalMembraneExpr tables pub hid holes)
 
-/-- Check guarded `SelfShout` LUT safety across all outputs of a membrane. -/
+/-- Every lookup made by any output is in range. -/
 def membraneOutputsLutSafe (tables : List (List Word64))
     (pub hid holes : List Word64) (outs : List MembraneExpr) : Bool :=
   outs.all (membraneLutSafe tables pub hid holes)
 
-/-- Build the public `ResidualCircuitVk` by 1st Futamura specialization on `publicPolicyStatic` ONLY. -/
+/-- Specialize every output to the public parameters. -/
 def buildResidualVk (tables : List (List Word64)) (spec : BushelMembraneSpec)
     (publicPolicyStatic : List Word64) : ResidualCircuitVk :=
   let resOuts := spec.outputs.map (specializeMembraneExpr tables publicPolicyStatic)
@@ -1849,21 +1918,17 @@ def buildResidualVk (tables : List (List Word64)) (spec : BushelMembraneSpec)
     gateCount := (resOuts.map MembraneExpr.gateCount).sum
     lutCount := (resOuts.map MembraneExpr.lutCount).sum }
 
-/-- **Two-Boundary `1st Futamura` Membrane Capture (`captureBushelMembrane`)**:
-    1. Specializes `spec` ONLY on `publicPolicyStatic` to obtain the shrunk public `vkResidual`;
-    2. Commits `hiddenOwnerState` with `membraneSalt` into `C_membrane = H("MEMBRANE_V1" || hiddenOwnerState || membraneSalt)`. -/
+/-- Specialize the policy to its public parameters and commit to the hidden words. The hidden words and the
+salt enter only the commitment. -/
 def captureBushelMembrane (H : List UInt8 → Digest50) (tables : List (List Word64))
     (spec : BushelMembraneSpec) (publicPolicyStatic : List Word64)
     (hiddenOwnerState : List Word64) (membraneSalt : Vector Word64 4) : CapturedBushelMembrane :=
   { vkResidual := buildResidualVk tables spec publicPolicyStatic
     membraneCommitment := commitMembraneState H hiddenOwnerState membraneSalt }
 
-/-! ## 5. Master Theorems: Evaluation, Guarded `lutSafe`, Zero Meta-Leakage & Constructive Fill Soundness -/
+/-! ## 5. What a captured policy guarantees -/
 
-/-- **Theorem 1 (`futamuraMembrane_eval_eq`)**:
-    Evaluating the 1st-Futamura-specialized residual circuit `vkResidual` on `(hiddenOwnerState, counterpartyHoles)`
-    yields the EXACT SAME `Word64` outputs as evaluating the full unspecialized `Bushel` specification
-    on `(publicPolicyStatic, hiddenOwnerState, counterpartyHoles)`. -/
+/-- The specialized outputs on the hidden words and holes are the policy's outputs. -/
 theorem futamuraMembrane_eval_eq (H : List UInt8 → Digest50) (tables : List (List Word64))
     (spec : BushelMembraneSpec)
     (publicPolicyStatic hiddenOwnerState counterpartyHoles : List Word64)
@@ -1875,9 +1940,7 @@ theorem futamuraMembrane_eval_eq (H : List UInt8 → Digest50) (tables : List (L
   exact List.map_congr_left fun e _ =>
     (specializeMembraneExpr_spec tables publicPolicyStatic hiddenOwnerState counterpartyHoles e).1
 
-/-- **Theorem 2 (`futamuraMembrane_lutSafe_preserved`)**:
-    1st Futamura specialization preserves guarded `SelfShout` LUT safety **identically**:
-    an active-path out-of-bounds LUT is never silently dropped, and dead `γ`-arm LUTs are pruned cleanly. -/
+/-- The specialized outputs have every lookup in range exactly when the policy's outputs do. -/
 theorem futamuraMembrane_lutSafe_preserved (H : List UInt8 → Digest50) (tables : List (List Word64))
     (spec : BushelMembraneSpec)
     (publicPolicyStatic hiddenOwnerState counterpartyHoles : List Word64)
@@ -1892,26 +1955,27 @@ theorem futamuraMembrane_lutSafe_preserved (H : List UInt8 → Digest50) (tables
       simp only [List.map_cons, List.all_cons,
         (specializeMembraneExpr_spec tables publicPolicyStatic hiddenOwnerState counterpartyHoles e).2, ih]
 
-/-- **Theorem 3 (`residualTopology_independent_of_hiddenState`)**:
-    **Zero Meta-Leakage Through Circuit Shape**:
-    For ANY two secret owner states `hidden1`, `hidden2` and ANY two salts `salt1`, `salt2`,
-    the public residual circuit verifying key `vkResidual` (its AST/gate graph, gate count, and LUT
-    count) is **100% identical**! -/
-theorem residualTopology_independent_of_hiddenState (H : List UInt8 → Digest50)
-    (tables : List (List Word64)) (spec : BushelMembraneSpec)
-    (publicPolicyStatic hidden1 hidden2 : List Word64)
-    (salt1 salt2 : Vector Word64 4) :
-    (captureBushelMembrane H tables spec publicPolicyStatic hidden1 salt1).vkResidual =
-      (captureBushelMembrane H tables spec publicPolicyStatic hidden2 salt2).vkResidual :=
-  rfl
+/-- One key, built from the policy and its public parameters, serves every owner. On any two hidden
+states and the same holes it returns what the policy returns on each, so its outputs agree exactly
+when the policy's do: the key separates two owners only where the policy itself does. That a proof
+under the key hides the state is the proof system's theorem. -/
+theorem residualVk_two_owners (tables : List (List Word64)) (spec : BushelMembraneSpec)
+    (publicPolicyStatic hidden1 hidden2 counterpartyHoles : List Word64) :
+    let run := fun hid => evalMembraneOutputs tables [] hid counterpartyHoles
+      (buildResidualVk tables spec publicPolicyStatic).residualOutputs
+    let policy := fun hid => evalMembraneOutputs tables publicPolicyStatic hid counterpartyHoles spec.outputs
+    (run hidden1 = policy hidden1 ∧ run hidden2 = policy hidden2) ∧
+      (run hidden1 = run hidden2 ↔ policy hidden1 = policy hidden2) := by
+  have h : ∀ hid, evalMembraneOutputs tables [] hid counterpartyHoles
+      (buildResidualVk tables spec publicPolicyStatic).residualOutputs =
+      evalMembraneOutputs tables publicPolicyStatic hid counterpartyHoles spec.outputs := fun hid =>
+    futamuraMembrane_eval_eq (fun _ => 0#400) tables spec publicPolicyStatic hid counterpartyHoles
+      (Vector.replicate 4 0#64)
+  exact ⟨⟨h _, h _⟩, by simp only [h]⟩
 
-/-- **Theorem 4 (`membraneFill_verified_sound`)**:
-    Constructive end-to-end soundness of a verified counterparty fill against a captured membrane
-    `(vkResidual, C_membrane)`:
-    if the prover opens `(hidFill, saltFill)` matching `C_membrane` and satisfying `vkResidual`
-    with `lutSafe = true`, then **EITHER** the fill enforces the exact original joint law on the
-    owner's genuine `(hiddenOwnerState, membraneSalt)` with `lutSafe = true`, **OR** we obtain an
-    explicit `Dsig.Digest50.Collision H`! -/
+/-- A fill `(hidFill, saltFill)` that opens the owner's commitment and gives `outs` under the key with every
+lookup in range: either it is the owner's own opening, and `outs` are the policy's outputs on the
+owner's words with every lookup in range, or its preimage and the owner's collide. -/
 theorem membraneFill_verified_sound (H : List UInt8 → Digest50)
     (tables : List (List Word64)) (spec : BushelMembraneSpec)
     (pub hidOwner hidFill holes outs : List Word64)
@@ -1926,7 +1990,7 @@ theorem membraneFill_verified_sound (H : List UInt8 → Digest50)
      saltFill = saltOwner ∧
      outs = evalMembraneOutputs tables pub hidOwner holes spec.outputs ∧
      membraneOutputsLutSafe tables pub hidOwner holes spec.outputs = true) ∨
-    HasHashCollision H := by
+    OpeningCollision H hidFill saltFill hidOwner saltOwner := by
   rcases membraneCommitment_binding H hCommit with ⟨rfl, rfl⟩ | hColl
   · refine Or.inl ⟨rfl, rfl, ?_, ?_⟩
     · rw [← hEval]
@@ -1935,10 +1999,10 @@ theorem membraneFill_verified_sound (H : List UInt8 → Digest50)
       exact (futamuraMembrane_lutSafe_preserved H tables spec pub hidFill holes saltFill).symm
   · exact Or.inr hColl
 
-/-! ## 6. Concrete Falsifiers & Circuit Shrinkage Witnesses -/
+/-! ## 6. Folding the hidden words, for comparison -/
 
-/-- Naive (INSECURE!) specializer that folds `hiddenOwnerState` directly into the public circuit,
-    included purely as a formal falsifier witnessing why two-boundary commitment is mandatory! -/
+/-- Specialization to the hidden words as well as the public ones. The result depends on them, so it must
+not be published; the examples compare it with `buildResidualVk`. -/
 def naiveInsecureFoldHidden (tables : List (List Word64)) (pub hid : List Word64) :
     MembraneExpr → MembraneExpr
   | .pubStatic i => .const64 (pub[i]?.getD 0#64)
@@ -1964,32 +2028,18 @@ def naiveInsecureFoldHidden (tables : List (List Word64)) (pub hid : List Word64
           else .lutLookup tid (.const64 kv)
       | _ => .lutLookup tid i'
 
-/-- **Privacy Falsifier (`naiveSecretFold_leaks_topology_falsifier`)**:
-    On `hidden[0] * hole[0]`:
-    1. Naively folding secret state yields `.const64 0#64` (0 gates!) for `hidden = [0]` versus
-       `.hole 0` / `.binOp .mul64 (.const64 7) (.hole 0)` (1 gate!) for `hidden = [7]`, leaking
-       whether the secret balance is zero through the public circuit topology!
-    2. `captureBushelMembrane` produces the **exact same** `vkResidual` (`gateCount = 1`) for
-       both `hidden = [0]` and `hidden = [7]`! -/
-theorem naiveSecretFold_leaks_topology_falsifier (H : List UInt8 → Digest50)
-    (salt1 salt2 : Vector Word64 4) :
+/-- On `hidden * hole`, folding the hidden word gives a constant for 0 and a multiplication for 7. The key of
+`buildResidualVk` keeps the one multiplication. -/
+example :
     let expr : MembraneExpr := .binOp .mul64 (.hiddenState 0) (.hole 0)
-    let spec : BushelMembraneSpec := ⟨0, 1, 1, [expr]⟩
-    naiveInsecureFoldHidden [] [] [0#64] expr ≠ naiveInsecureFoldHidden [] [] [7#64] expr ∧
-    (captureBushelMembrane H [] spec [] [0#64] salt1).vkResidual =
-      (captureBushelMembrane H [] spec [] [7#64] salt2).vkResidual := by
-  refine ⟨by decide, rfl⟩
+    (naiveInsecureFoldHidden [] [] [0#64] expr).gateCount = 0 ∧
+    (naiveInsecureFoldHidden [] [] [7#64] expr).gateCount = 1 ∧
+    (buildResidualVk [] ⟨0, 1, 1, [expr]⟩ []).gateCount = 1 := by
+  decide
 
-/-- **1st Futamura Circuit Shrinkage Witness (`futamuraMembrane_shrinks_dead_gamma`)**:
-    A `Bushel` caveat policy where `pubStatic[0] = 0` selects the fast transfer arm (checking
-    `hole[0] < hidden[0] + (pubStatic[1] & 0xFF)`) and kills an expensive dead `γ`-arm containing
-    an out-of-bounds `lutLookup`:
-    1. Original unspecialized `spec` has `6` gates and `1` LUT;
-    2. Specialized `vkResidual` shrinks to `2` gates and `0` LUTs (static `pubStatic[1] & 0xFF`
-       folded, dead `γ`-arm and dead out-of-bounds LUT completely pruned!);
-    3. Both `eval` and `lutSafe = true` are preserved! -/
-theorem futamuraMembrane_shrinks_dead_gamma (H : List UInt8 → Digest50)
-    (salt : Vector Word64 4) :
+/-- A public parameter of 0 selects the arm `hole < hidden + (pub & 0xFF)` over one with a lookup out of
+range. Specialization leaves two operations of six and no lookup, and the output is accepted. -/
+example :
     let tables : List (List Word64) := [[10#64, 20#64]]
     let liveArm : MembraneExpr :=
       .binOp .ltu64 (.hole 0)
@@ -1998,33 +2048,30 @@ theorem futamuraMembrane_shrinks_dead_gamma (H : List UInt8 → Digest50)
       .binOp .xor64 (.lutLookup 0 (.const64 99#64)) (.hiddenState 0)
     let policy : MembraneExpr := .gamma (.pubStatic 0) deadArm liveArm
     let spec : BushelMembraneSpec := ⟨2, 1, 1, [policy]⟩
-    let cap := captureBushelMembrane H tables spec [0#64, 0x1234#64] [100#64] salt
+    let vk := buildResidualVk tables spec [0#64, 0x1234#64]
     policy.gateCount = 6 ∧
     policy.lutCount = 1 ∧
-    cap.vkResidual.gateCount = 2 ∧
-    cap.vkResidual.lutCount = 0 ∧
-    evalMembraneOutputs tables [] [100#64] [150#64] cap.vkResidual.residualOutputs = [1#64] ∧
-    membraneOutputsLutSafe tables [] [100#64] [150#64] cap.vkResidual.residualOutputs = true := by
-  dsimp only [captureBushelMembrane, buildResidualVk]
+    vk.gateCount = 2 ∧
+    vk.lutCount = 0 ∧
+    evalMembraneOutputs tables [] [100#64] [150#64] vk.residualOutputs = [1#64] ∧
+    membraneOutputsLutSafe tables [] [100#64] [150#64] vk.residualOutputs = true := by
+  dsimp only [buildResidualVk]
   refine ⟨by decide, by decide, by decide, by decide, by decide, by decide⟩
 
-/-- **3-Point BTA Anti-Aliasing Theorem (`bta_privFrozen_no_secret_aliasing`)**:
-    Even when two `privFrozen` secret state slots hold equal values (`[42, 42]`) versus distinct
-    values (`[42, 99]`), `captureBushelMembrane` produces bit-for-bit identical `vkResidual`
-    (zero wire-reordering or secret-equality CSE leakage through circuit shape!), while naive
-    secret folding leaks `s_priv_0 == s_priv_1` immediately! -/
-theorem bta_privFrozen_no_secret_aliasing (H : List UInt8 → Digest50)
-    (salt1 salt2 : Vector Word64 4) :
+/-- Folding `(h₀ ⊕ h₁) + hole` gives different expressions when the two hidden words are equal and when they
+are not. The key keeps both words symbolic. -/
+example :
     let expr : MembraneExpr :=
       .binOp .add64 (.binOp .xor64 (.hiddenState 0) (.hiddenState 1)) (.hole 0)
-    let spec : BushelMembraneSpec := ⟨0, 2, 1, [expr]⟩
     btaOf (.binOp .xor64 (.hiddenState 0) (.hiddenState 1)) = .privFrozen ∧
     btaOf expr = .dynHole ∧
     naiveInsecureFoldHidden [] [] [42#64, 42#64] expr ≠
       naiveInsecureFoldHidden [] [] [42#64, 99#64] expr ∧
-    (captureBushelMembrane H [] spec [] [42#64, 42#64] salt1).vkResidual =
-      (captureBushelMembrane H [] spec [] [42#64, 99#64] salt2).vkResidual := by
-  refine ⟨rfl, rfl, by decide, rfl⟩
+    (buildResidualVk [] ⟨0, 2, 1, [expr]⟩ []).residualOutputs = [expr] := by
+  decide
+
+#assert_std_axioms lowerWordLcnfToWRegion_sound checkWordLcnfLinear_ram compileWordLcnfToMembrane_sound
+  specializeMembraneExpr_size residualVk_two_owners membraneFill_verified_sound
 
 end Dsig.Compiler.FutamuraWordMembrane
 

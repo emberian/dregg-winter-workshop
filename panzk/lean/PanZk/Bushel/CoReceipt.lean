@@ -15,8 +15,8 @@ Two parties, or up to eight, each prove their half of a balanced turn. Nobody ho
 * **The first party** publishes `legA = (before → after, delta_A)`, a salted commitment to its port value
   (`Dsig.Category.blindPortCommit`) with its `BlindedPortZk` proof, and a residual circuit
   `(vkResidual, cMembrane)` for its condition `HolePred(y_port)`
-  (`Dsig.Compiler.FutamuraWordMembrane`). The residual circuit does not depend on the hidden state or the salt
-  (`coReceipt_zero_meta_leakage`).
+  (`Dsig.Compiler.FutamuraWordMembrane`). One residual circuit serves every hidden state, and tells two of them
+  apart only where the condition does (`coReceipt_two_owners`).
 * **The second party (`CounterpartyFill`)** supplies the half-turn with `delta_B = -delta_A`, its own proof against
   the same commitment, and an input on which the residual circuit accepts.
 * **Assembly.** `assembleCoReceipt` gives a balanced two-party `MixedJoint`
@@ -25,7 +25,7 @@ Two parties, or up to eight, each prove their half of a balanced turn. Nobody ho
   first party's condition holds of its hidden state and the joint commits, or one of the two hashes collides.
   `coReceiptEnvelope` puts the turn in a `small` envelope that the spine accepts (`spineStep_carries_coReceipt`).
 * **Batches (`BatchCoReceipt`, `2 ≤ k ≤ 8`).** `k` makers post half-turns and a matcher fills every residual
-  circuit with one clearing vector (`assembleBatchCoReceipts`). `batchCoReceipt_conserves_and_zero_leakage` is the
+  circuit with one clearing vector (`assembleBatchCoReceipts`). `batchCoReceipt_conserves_and_enforces_policies` is the
   statement for a batch. Its envelope is padded to eight slots, so its shape does not show `k`
   (`batchEnvelope_silhouette`, `spineStep_carries_batchCoReceipt`).
 -/
@@ -176,17 +176,19 @@ theorem coReceipt_negated_deltas_commits (co : CoReceipt) (fill : CounterpartyFi
     rw [heq]; exact balanced_append_negateDeltas co.legA.deltas hneg
   exact (coReceipt_assembles_balanced_mixedJoint co fill hbal).1
 
-/-- Zero meta-leakage of `CoReceipt`'s published residual circuit:
-Publishing `vkResidual` from `captureBushelMembrane` leaks zero bits about the hidden owner state
-or membrane salt. -/
-theorem coReceipt_zero_meta_leakage
-    (HMem : List UInt8 → Digest50) (tables : List (List Word64)) (spec : BushelMembraneSpec)
-    (pub hidden1 hidden2 : List Word64) (salt1 salt2 : Vector Word64 4) :
-    (captureBushelMembrane HMem tables spec pub hidden1 salt1).vkResidual =
-      (captureBushelMembrane HMem tables spec pub hidden2 salt2).vkResidual :=
-  residualTopology_independent_of_hiddenState HMem tables spec pub hidden1 hidden2 salt1 salt2
+/-- A published circuit built from the condition and its public parameters runs the condition for every
+owner: on two hidden states and one fill its outputs agree exactly when the condition's do. -/
+theorem coReceipt_two_owners (tables : List (List Word64)) (spec : BushelMembraneSpec)
+    (pub hidden1 hidden2 : List Word64) (co : CoReceipt) (fill : CounterpartyFill)
+    (hVk : co.vkResidual = buildResidualVk tables spec pub) :
+    evalMembraneOutputs tables [] hidden1 fill.holes co.vkResidual.residualOutputs =
+        evalMembraneOutputs tables [] hidden2 fill.holes co.vkResidual.residualOutputs ↔
+      evalMembraneOutputs tables pub hidden1 fill.holes spec.outputs =
+        evalMembraneOutputs tables pub hidden2 fill.holes spec.outputs := by
+  rw [hVk]
+  exact (residualVk_two_owners tables spec pub hidden1 hidden2 fill.holes).2
 
-/-! ## 3. Constructive End-to-End Blind Assembly Soundness (`BlindedPortZk` + `FutamuraWordMembrane`) -/
+/-! ## 3. What an accepted assembly shows -/
 
 /-- Verified residual membrane fill opening witness against a captured membrane `(vkResidual, cMembrane)`. -/
 structure VerifiedMembraneFill
@@ -201,11 +203,9 @@ structure VerifiedMembraneFill
   lut_safe : membraneOutputsLutSafe tables [] hidFill fill.holes co.vkResidual.residualOutputs = true
   pred_accepts : fill.outputs.head? = some 1#64
 
-/-- Constructive `Type`-valued outcome of assembling an asynchronous 2-party `CoReceipt`:
-EITHER witnesses `(x_A, y_port, z_B, r_port)` satisfy both parties' hidden relations on
-the shared port, the original unspecialized membrane caveat holds on the owner state with
-`lutSafe = true`, and `assembleCoReceipt co fill` commits as a balanced `MixedJoint`;
-OR an explicit cryptographic collision in either `HPort` or `HMem` is constructively exhibited. -/
+/-- What an accepted assembly yields, as data. `valid`: witnesses satisfying both parties' relations on one
+port value, the first party's condition accepting on its hidden state with every lookup in range, and a
+committed joint. Otherwise two inputs that `HPort`, or `HMem`, maps to one digest. -/
 inductive CoReceiptAssemblyOutcome {X Z : Type}
     (HPort : ByteSeq → Anchor50)
     (HMem : List UInt8 → Digest50)
@@ -227,18 +227,11 @@ inductive CoReceiptAssemblyOutcome {X Z : Type}
       (hPolicySafe : membraneOutputsLutSafe tables pub hidOwner fill.holes spec.outputs = true)
       (hCommits : MixedJoint.Commits (assembleCoReceipt co fill))
   | portCollision (col : ConcreteCollision HPort)
-  | membraneCollision (col : HasHashCollision HMem)
+  | membraneCollision (col : Dsig.Digest50.Collision HMem)
 
-/-- Master Constructive Soundness Theorem:
-With ZERO central witness holder and ZERO hash-injectivity assumptions on `HPort` or `HMem`:
-if Party A proves `RelA(x_A, y_port)` against `co.portCommit`, Party B independently proves
-`RelB(y_port, z_B)` against the same `co.portCommit` and supplies a verified residual membrane
-fill satisfying the guarded hole predicate (`1#64`) and delta balance (`Balanced`), then
-constructively EITHER:
-* composed 2-party witnesses `(x_A, y_port, z_B, r_port)` satisfy both relations, the
-  original unspecialized membrane policy accepts on the hidden owner state with
-  `lutSafe = true`, and `assembleCoReceipt co fill` commits as a balanced `MixedJoint`; OR
-* an explicit `ConcreteCollision HPort` or `HasHashCollision HMem` is exhibited. -/
+/-- From both parties' accepted legs against one port commitment, a verified fill of the residual circuit
+and balanced deltas, compute the outcome. Nothing is assumed of `HPort` or `HMem`: a collision is
+returned as the pair of inputs found by comparing the two openings. -/
 def coReceipt_blind_assembly_sound_or_collision {X Z : Type}
     (HPort : ByteSeq → Anchor50)
     (HMem : List UInt8 → Digest50)
@@ -280,10 +273,10 @@ def coReceipt_blind_assembly_sound_or_collision {X Z : Type}
         (coReceipt_assembles_balanced_mixedJoint co fill hbal).1
     else
       .membraneCollision
-        ⟨⟨encodeMembranePreimage mFill.hidFill mFill.saltFill,
+        ⟨encodeMembranePreimage mFill.hidFill mFill.saltFill,
           encodeMembranePreimage hidOwner saltOwner,
           hPre,
-          mFill.commit_eq.trans hCapCm⟩⟩
+          mFill.commit_eq.trans hCapCm⟩
 
 /-! ## 4. Lifting an Assembled `CoReceipt` into a Spine `TurnEnvelope` -/
 
@@ -647,10 +640,9 @@ and assembles the `k` legs into one `MixedJoint`. The turn rides in a `large` en
 eight slots, so an observer does not learn `k`.
 
 * `assembleBatchCoReceipts_deltas?`: the joint's deltas are the makers' deltas, in order.
-* **`batchCoReceipt_conserves_and_zero_leakage`**: when the deltas balance, the joint commits and
+* **`batchCoReceipt_conserves_and_enforces_policies`**: when the deltas balance, the joint commits and
   conserves every asset across all owners; every maker's membrane policy holds on that maker's
-  hidden state under the one clearing vector, or the membrane hash collides; and every
-  published residual circuit is the same whatever the hidden state and salt it was captured from.
+  hidden state under the one clearing vector, or the fill's opening collides with the maker's.
 * **`batchCoReceipt_matcher_fee_conserves_and_enforces_maker_policies`**: when the matcher joins
   as one more half-turn credited a fee, the makers' net change is exactly minus that fee on its
   asset and zero elsewhere, and every maker's policy still holds under the one clearing vector.
@@ -712,13 +704,13 @@ structure BatchMaker (HMem : List UInt8 → Digest50) (tables : List (List Word6
   capCm : half.cMembrane =
     (captureBushelMembrane HMem tables spec pub hidOwner saltOwner).membraneCommitment
 
-/-- **One maker's policy under the clearing vector.** A verified fill of the maker's residual
-membrane with `clearing` shows the maker's own unspecialized policy accepting on the maker's
-hidden state with the same `clearing`, LUT-safe, or the membrane hash collides. -/
+/-- A verified fill of a maker's residual circuit with `clearing` shows the maker's own policy accepting on
+the maker's hidden state with the same `clearing`, every lookup in range, or the fill's opening of the
+commitment collides with the maker's. -/
 theorem batchFill_policy_or_collision {HMem : List UInt8 → Digest50}
     {tables : List (List Word64)} (m : BatchMaker HMem tables) (clearing outputs : List Word64)
     (f : VerifiedBatchFill HMem tables m.half clearing outputs) :
-    HasHashCollision HMem ∨
+    OpeningCollision HMem f.hidFill f.saltFill m.hidOwner m.saltOwner ∨
       (evalMembraneOutputs tables m.pub m.hidOwner clearing m.spec.outputs = outputs ∧
         outputs.head? = some 1#64 ∧
         membraneOutputsLutSafe tables m.pub m.hidOwner clearing m.spec.outputs = true) := by
@@ -736,20 +728,16 @@ theorem batchFill_policy_or_collision {HMem : List UInt8 → Digest50}
       rw [← h2]
       exact (futamuraMembrane_lutSafe_preserved HMem tables m.spec m.pub m.hidOwner clearing
         m.saltOwner).symm
-  · exact .inl ⟨⟨encodeMembranePreimage f.hidFill f.saltFill,
-      encodeMembranePreimage m.hidOwner m.saltOwner, hPre, f.commit_eq.trans m.capCm⟩⟩
+  · exact .inl ⟨hPre, f.commit_eq.trans m.capCm⟩
 
-/-- **`k`-party batch clearing: conservation, policies, zero leakage.** Let `k` makers post their
-half-turns and an untrusted matcher supply one clearing vector `clearing` with a verified fill of
-every maker's membrane. If the makers' deltas balance, then
+/-- `k` makers post half-turns and a matcher supplies one clearing vector with a verified fill of every
+maker's residual circuit. If the makers' deltas balance, then
 
-1. the assembled joint commits, and for every `n` above every maker's owner index it conserves
-   every asset across the `n` owners;
-2. for every maker, the maker's own policy accepts on the maker's hidden state under the
-   same `clearing`, LUT-safe, or the membrane hash collides;
-3. every maker's published residual circuit is the one captured from any hidden state and any
-   salt: it carries nothing of the maker's state. -/
-theorem batchCoReceipt_conserves_and_zero_leakage (HMem : List UInt8 → Digest50)
+1. the assembled joint commits, and for every `n` above every maker's owner index it conserves every
+   asset across the `n` owners;
+2. each maker's own policy accepts on the maker's hidden state under that clearing vector, every lookup
+   in range, or the fill's opening of the maker's commitment collides with the maker's. -/
+theorem batchCoReceipt_conserves_and_enforces_policies (HMem : List UInt8 → Digest50)
     (tables : List (List Word64)) (ms : List (BatchMaker HMem tables)) (clearing : List Word64)
     (outs : BatchMaker HMem tables → List Word64)
     (fills : ∀ m ∈ ms, VerifiedBatchFill HMem tables m.half clearing (outs m))
@@ -758,23 +746,19 @@ theorem batchCoReceipt_conserves_and_zero_leakage (HMem : List UInt8 → Digest5
       ∀ (n : Nat), (∀ m ∈ ms, m.half.owner < n) → ∀ (h : Holdings) (a : AssetId),
         ∃ es, MixedJoint.entries? (assembleBatchCoReceipts (ms.map BatchMaker.half)) = some es ∧
           total (settle h es) a n = total h a n) ∧
-    (∀ m ∈ ms, HasHashCollision HMem ∨
+    (∀ m (hm : m ∈ ms), OpeningCollision HMem (fills m hm).hidFill (fills m hm).saltFill
+        m.hidOwner m.saltOwner ∨
       (evalMembraneOutputs tables m.pub m.hidOwner clearing m.spec.outputs = outs m ∧
         (outs m).head? = some 1#64 ∧
-        membraneOutputsLutSafe tables m.pub m.hidOwner clearing m.spec.outputs = true)) ∧
-    (∀ m ∈ ms, ∀ (hid : List Word64) (salt : Vector Word64 4),
-      (captureBushelMembrane HMem tables m.spec m.pub hid salt).vkResidual = m.half.vkResidual) := by
+        membraneOutputsLutSafe tables m.pub m.hidOwner clearing m.spec.outputs = true)) := by
   have hComm : MixedJoint.Commits (assembleBatchCoReceipts (ms.map BatchMaker.half)) :=
     ⟨_, assembleBatchCoReceipts_deltas? _, hbal⟩
   refine ⟨⟨hComm, fun n hown h a => ?_⟩, fun m hm => batchFill_policy_or_collision m clearing
-    (outs m) (fills m hm), fun m _ hid salt => ?_⟩
+    (outs m) (fills m hm)⟩
   · refine MixedJoint.commit_conserves _ n (fun l hl => ?_) hComm h a
     obtain ⟨hh, hhm, rfl⟩ := List.mem_map.mp hl
     obtain ⟨m, hm, rfl⟩ := List.mem_map.mp hhm
     exact hown m hm
-  · rw [m.capVk]
-    exact residualTopology_independent_of_hiddenState HMem tables m.spec m.pub hid m.hidOwner
-      salt m.saltOwner
 
 theorem batchDeltas_append : ∀ xs ys : List BatchHalfTurn,
     batchDeltas (xs ++ ys) = batchDeltas xs ++ batchDeltas ys
@@ -783,19 +767,14 @@ theorem batchDeltas_append : ∀ xs ys : List BatchHalfTurn,
     show h.leg.deltas ++ batchDeltas (xs ++ ys) = (h.leg.deltas ++ batchDeltas xs) ++ batchDeltas ys
     rw [batchDeltas_append xs ys, List.append_assoc]
 
-/-- **A batch that pays its matcher: conservation, exact spread, maker policies, zero leakage.**
-Let `k` makers post their half-turns, and let the matcher join as one more half-turn whose only
-delta is a credit `fee` of `feeAsset` (`co_receipt::MatcherFeeClaim`; the matcher has no membrane
-of its own to satisfy). If the deltas of the makers and the matcher balance, then
+/-- The matcher joins the batch as one more half-turn whose only delta is a credit `fee` of `feeAsset`
+(`co_receipt::MatcherFeeClaim`). If the deltas of makers and matcher balance, then
 
 1. the assembled joint commits, and for every `n` above every owner index it conserves every asset
    across the `n` owners, the matcher included;
-2. the makers' own net change is exactly `-fee` on `feeAsset` and `0` on every other asset: what
-   the matcher receives is the spread the makers' signed deltas give up, no more;
-3. for every maker, the maker's own policy accepts on the maker's hidden state under the
-   one `clearing` vector, LUT-safe, or the membrane hash collides: paying the matcher weakens no
-   maker's limit;
-4. every maker's published residual circuit carries nothing of the maker's state. -/
+2. the makers' own net change is `-fee` on `feeAsset` and 0 on every other asset;
+3. each maker's own policy accepts on the maker's hidden state under the one clearing vector, every
+   lookup in range, or the fill's opening of the maker's commitment collides with the maker's. -/
 theorem batchCoReceipt_matcher_fee_conserves_and_enforces_maker_policies
     (HMem : List UInt8 → Digest50) (tables : List (List Word64))
     (ms : List (BatchMaker HMem tables)) (matcher : BatchHalfTurn)
@@ -812,16 +791,15 @@ theorem batchCoReceipt_matcher_fee_conserves_and_enforces_maker_policies
             total (settle h es) a n = total h a n) ∧
     (∀ a, DeltaVec.net (batchDeltas (ms.map BatchMaker.half)) a =
       if feeAsset = a then -fee.toInt else 0) ∧
-    (∀ m ∈ ms, HasHashCollision HMem ∨
+    (∀ m (hm : m ∈ ms), OpeningCollision HMem (fills m hm).hidFill (fills m hm).saltFill
+        m.hidOwner m.saltOwner ∨
       (evalMembraneOutputs tables m.pub m.hidOwner clearing m.spec.outputs = outs m ∧
         (outs m).head? = some 1#64 ∧
-        membraneOutputsLutSafe tables m.pub m.hidOwner clearing m.spec.outputs = true)) ∧
-    (∀ m ∈ ms, ∀ (hid : List Word64) (salt : Vector Word64 4),
-      (captureBushelMembrane HMem tables m.spec m.pub hid salt).vkResidual = m.half.vkResidual) := by
+        membraneOutputsLutSafe tables m.pub m.hidOwner clearing m.spec.outputs = true)) := by
   have hComm : MixedJoint.Commits (assembleBatchCoReceipts (ms.map BatchMaker.half ++ [matcher])) :=
     ⟨_, assembleBatchCoReceipts_deltas? _, hbal⟩
   refine ⟨⟨hComm, fun n hown hMatcherOwn h a => ?_⟩, fun a => ?_, fun m hm =>
-    batchFill_policy_or_collision m clearing (outs m) (fills m hm), fun m _ hid salt => ?_⟩
+    batchFill_policy_or_collision m clearing (outs m) (fills m hm)⟩
   · refine MixedJoint.commit_conserves _ n (fun l hl => ?_) hComm h a
     obtain ⟨hh, hhm, rfl⟩ := List.mem_map.mp hl
     rcases List.mem_append.mp hhm with hMaker | hIsMatcher
@@ -840,9 +818,6 @@ theorem batchCoReceipt_matcher_fee_conserves_and_enforces_maker_policies
       omega
     · simp only [hfa, ↓reduceIte] at hNet ⊢
       omega
-  · rw [m.capVk]
-    exact residualTopology_independent_of_hiddenState HMem tables m.spec m.pub hid m.hidOwner
-      salt m.saltOwner
 
 /-- Pad a list of digests to the eight slots of a `large` envelope with `pad 0, pad 1, …`. -/
 def padTo8 (xs : List Digest50) (pad : Nat → Digest50) : List Digest50 :=
@@ -926,7 +901,7 @@ theorem spineStep_carries_batchCoReceipt {P : SpineParams} {s s' : NecessityStat
 
 #assert_std_axioms tooth_coreceipt_handoff_salt_mismatch_collision
 
-#assert_std_axioms batchCoReceipt_conserves_and_zero_leakage
+#assert_std_axioms batchCoReceipt_conserves_and_enforces_policies
 #assert_std_axioms spineStep_carries_batchCoReceipt
 #assert_std_axioms batchCoReceipt_matcher_fee_conserves_and_enforces_maker_policies
 

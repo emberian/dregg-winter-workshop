@@ -1,28 +1,21 @@
 import Dsig.Compiler.SlabCircuit
 import Dsig.Compiler.FutamuraWordMembrane
 
-/-! # `Dsig.Compiler.FutamuraSlabEmit` — Verified `SlabCircuit` (`SLBC` v1) Emitter for `FutamuraWordMembrane`
+/-! # Specialized policies as slab circuits
 
-Lowers a 1st-Futamura-specialized `ResidualMembrane` directly into a unified Law-#1 `SlabCircuit`
-(`SLBC` v1) covering:
-1. Exact 64-bit bitwise, shift, wrapping arithmetic (`add64`, `sub64`, `mul64` via `SlabMul64Row`),
-   unsigned comparison (`ltu64`, `eq64`), and predicated `γ`-conditional lowering;
-2. Guarded `SelfShout` `.publicTable` lookups enforcing active-path `lutSafe` while cleanly
-   parking dead `γ`-arm lookups at slot `0`;
-3. Exact in-circuit 1-block and multi-block RFC 9861 `TurboShake12` (`Keccak-p[1600, 12]`, rate
-   `136` bytes, domain byte `0x29`, 50-byte `Digest50`) verification of `C_membrane`.
+`compileResidualMembraneToSlab` turns a specialized policy (`FutamuraWordMembrane.ResidualCircuitVk`)
+and its tables into a `SlabCircuit`; `encodeResidualMembraneSlbc` gives its `SLBC` v1 bytes, the
+verifying key. The circuit computes, over 64-bit words, the outputs of the policy, the table lookups
+on the arms taken (a lookup on the arm not taken reads slot 0), and the TurboSHAKE256 commitment to
+the hidden words with 12 rounds, rate 136 bytes, domain byte `0x29` and 50 bytes of output.
 
-The canonical `encodeSlabCircuitSlbc (compileResidualMembraneToSlab rm)` byte string IS the public
-`vk_residual` verifying key.
-
-Main verified theorems:
-* `compileResidualMembraneToSlab_wf`: emitted `SlabCircuit` is well-formed (`SlabCircuit.WF`);
-* `futamuraSlabCircuit_sat_iff`: exact `↔` soundness and completeness between `SlabCircuit.Sat`
-  and `(hid, salt)` matching `C_membrane`, `evalMembraneOutputs`, and guarded `lutSafe`;
-* `futamuraSlabCircuit_captured_sound`: end-to-end constructive soundness against a captured
-  `Bushel` membrane (`ValidMembraneFill ∨ HasHashCollision turboShake12Membrane`);
-* `residualSlbcBytes_independent_of_hiddenState`: zero meta-leakage — `encodeSlabCircuitSlbc`
-  bytes are bit-for-bit identical across arbitrary `hiddenOwnerState` and `membraneSalt`!
+* `compileResidualMembraneToSlab_wf`: the circuit is well formed.
+* `futamuraSlabCircuit_sat_iff`: it has a witness for given public words exactly when some hidden
+  words and salt open the commitment and give the outputs with every lookup in range.
+* `futamuraSlabCircuit_sat_opens`: those hidden words and salt are the first words of the witness.
+* `futamuraSlabCircuit_captured_sound`: against an owner's commitment, a witness shows the policy
+  holding on the owner's words, or its own opening collides with the owner's.
+* `residualSlab_serves_every_owner`: one circuit has a witness for every owner.
 -/
 
 namespace Dsig.Compiler.FutamuraSlabEmit
@@ -35,7 +28,7 @@ set_option autoImplicit false
 set_option exponentiation.threshold 512
 attribute [local instance high] instBEqOfDecidableEq
 
-/-! ## 1. `SlabLin` / `SlabAndRow` / `SlabMul64Row` / `ShoutReadRow` Algebraic Lemmas -/
+/-! ## 1. Linear combinations and rows -/
 
 private theorem foldl_xor_acc (w : Nat → BitVec 64) :
     ∀ (ts : List (Nat × SlabShiftOp)) (acc : BitVec 64),
@@ -206,7 +199,7 @@ private theorem setW_lt (w : Nat → BitVec 64) {idx k : Nat} (v : BitVec 64) (h
     setW w idx v k = w k := by
   simp [setW, show k ≠ idx by omega]
 
-/-! ## 2. 64-Bit `BitVec 64` Gadget Correctness (Add, Sub, Mul, Borrow/LTU, OR-Scan, Mux, Rotl) -/
+/-! ## 2. Word identities behind the rows -/
 
 private def bitVec64OfFn (f : Nat → Bool) : BitVec 64 :=
   BitVec.ofNat 64 (BitVec.ofBoolListLE ((List.range 64).map f)).toNat
@@ -753,18 +746,18 @@ private theorem rotlSlabLin_isRot (lin : SlabLin) (r : Nat) :
   rcases List.mem_map.mp ht with ⟨u, _, rfl⟩
   exact rotlShiftOp_isRot u.2 r
 
-/-! ## 3. Exact RFC 9861 `TurboShake12` (`Keccak-p[1600, 12]`, Rate 136, Domain `0x29`, 50-Byte `Digest50`) -/
+/-! ## 3. TurboSHAKE256 (RFC 9861), 50 bytes of output -/
 
-/-- Dedicated RFC 9861 `TurboShake12` domain separation byte for `C_membrane`. -/
+/-- The domain byte of the hidden-word commitment. -/
 def domainMembraneV1 : UInt8 := 0x29
 
-/-- 25-lane 64-bit Keccak-f[1600] state. -/
+/-- 25 lanes, lane `x + 5 * y` at that index. -/
 abbrev KeccakState := Fin 25 → Word64
 
-/-- Zero Keccak state. -/
+/-- The zero state. -/
 def zeroKeccakState : KeccakState := fun _ => 0#64
 
-/-- Last 12 round constants of `Keccak-f[1600]` used by `Keccak-p[1600, 12]` (RFC 9861 `TurboShake12`). -/
+/-- The last 12 round constants of Keccak-f[1600]. -/
 def keccakRC12 : Nat → Word64
   | 0  => 0x000000008000808B#64
   | 1  => 0x800000000000008B#64
@@ -780,7 +773,7 @@ def keccakRC12 : Nat → Word64
   | 11 => 0x8000000080008008#64
   | _  => 0#64
 
-/-- Keccak `ρ` lane rotation offsets (`RHO[x + 5y]`). -/
+/-- The rotation of each lane. -/
 def keccakRho : Nat → Nat
   | 0  => 0  | 1  => 1  | 2  => 62 | 3  => 28 | 4  => 27
   | 5  => 36 | 6  => 44 | 7  => 6  | 8  => 55 | 9  => 20
@@ -789,14 +782,14 @@ def keccakRho : Nat → Nat
   | 20 => 18 | 21 => 2  | 22 => 61 | 23 => 56 | 24 => 14
   | _  => 0
 
-/-- Keccak `π` source lane map: `PI_SRC[x + 5y] = (x + 3y) % 5 + 5 * x`. -/
+/-- The lane that moves to position `i`: `(x + 3y) % 5 + 5x` for `i = x + 5y`. -/
 def keccakPiSrc (i : Nat) : Nat :=
   (i % 5 + 3 * (i / 5)) % 5 + 5 * (i % 5)
 
 private theorem keccakPiSrc_lt (i : Nat) : keccakPiSrc i < 25 := by
   unfold keccakPiSrc; omega
 
-/-- One round of `Keccak-f[1600]` (`ι ∘ χ ∘ π ∘ ρ ∘ θ`) over `BitVec 64` lanes. -/
+/-- One round of Keccak-f[1600]. -/
 def keccakRound64 (a : KeccakState) (rc : Word64) : KeccakState :=
   let c : Nat → Word64 := fun x =>
     let x' := x % 5
@@ -817,36 +810,38 @@ def keccakRound64 (a : KeccakState) (rc : Word64) : KeccakState :=
     let iota := if i.val = 0 then rc else 0#64
     b i.val ^^^ (~~~(b i1) &&& b i2) ^^^ iota
 
-/-- `Keccak-p[1600, 12]`: apply the last 12 rounds of `Keccak-f[1600]`. -/
+/-- The first `n` of the last 12 rounds. -/
 def keccakP12Loop (st : KeccakState) : Nat → KeccakState
   | 0 => st
   | r + 1 => keccakRound64 (keccakP12Loop st r) (keccakRC12 r)
 
+/-- Keccak-p[1600, 12]. -/
 def keccakP12 (st : KeccakState) : KeccakState :=
   keccakP12Loop st 12
 
-/-- Number of 136-byte rate blocks required to absorb `msgLen` bytes under RFC 9861 padding. -/
+/-- The number of 136-byte blocks of a padded message of `msgLen` bytes. -/
 def turboShakeNumBlocks (msgLen : Nat) : Nat :=
   msgLen / 136 + 1
 
-/-- Byte `i` of the RFC 9861 `TurboShake12` padded message (`rate = 136`, domain byte `domain`). -/
+/-- Byte `i` of the padded message: the domain byte after the message, `0x80` in the last byte of the last
+block. -/
 def turboShakePadByte (domain : UInt8) (msg : List UInt8) (i : Nat) : UInt8 :=
   let totalBytes := turboShakeNumBlocks msg.length * 136
   (if i < msg.length then msg.getD i 0 else 0) ^^^
   (if i = msg.length then domain else 0) ^^^
   (if i = totalBytes - 1 then 0x80 else 0)
 
-/-- Pack 8 little-endian bytes `(b 0 .. b 7)` into a `Word64`. -/
+/-- The word with these 8 little-endian bytes. -/
 def leBytes8ToWord64 (b : Nat → UInt8) : Word64 :=
   BitVec.ofNat 64
     ((b 0).toNat + 2 ^ 8 * (b 1).toNat + 2 ^ 16 * (b 2).toNat + 2 ^ 24 * (b 3).toNat +
      2 ^ 32 * (b 4).toNat + 2 ^ 40 * (b 5).toNat + 2 ^ 48 * (b 6).toNat + 2 ^ 56 * (b 7).toNat)
 
-/-- `wordIdx`-th 64-bit little-endian rate word of the RFC 9861 padded message. -/
+/-- Word `wordIdx` of the padded message. -/
 def turboShakeRateWord (domain : UInt8) (msg : List UInt8) (wordIdx : Nat) : Word64 :=
   leBytes8ToWord64 fun k => turboShakePadByte domain msg (8 * wordIdx + k)
 
-/-- Absorb `k` 136-byte blocks of `msg` with `Keccak-p[1600, 12]`. -/
+/-- The state after `k` blocks. -/
 def turboShakeAbsorb (domain : UInt8) (msg : List UInt8) : Nat → KeccakState
   | 0 => zeroKeccakState
   | blk + 1 =>
@@ -856,13 +851,77 @@ def turboShakeAbsorb (domain : UInt8) (msg : List UInt8) : Nat → KeccakState
       else prev i
     keccakP12 absorbed
 
-/-- Exact RFC 9861 `TurboShake12` digest truncated to 50 bytes (`Digest50`). -/
+/-- TurboSHAKE256 of `msg` with the given domain byte, 50 bytes. -/
 def turboShake12 (domain : UInt8) (msg : List UInt8) : Digest50 :=
   let st := turboShakeAbsorb domain msg (turboShakeNumBlocks msg.length)
   Dsig.Digest50.ofWords (st ⟨0, by decide⟩) (st ⟨1, by decide⟩) (st ⟨2, by decide⟩)
     (st ⟨3, by decide⟩) (st ⟨4, by decide⟩) (st ⟨5, by decide⟩) (st ⟨6, by decide⟩)
 
-/-- Canonical `TurboShake12` membrane commitment hash (`domain = 0x29`, 50-byte `Digest50`). -/
+/-! A `KeccakState` is a function, so running the definitions above as written recomputes every
+earlier round for each lane read. The compiled code keeps the state in an array instead. -/
+
+private def keccakP12Array (v : Vector Word64 25) : Nat → Vector Word64 25
+  | 0 => v
+  | r + 1 =>
+    let prev := keccakP12Array v r
+    Vector.ofFn (keccakRound64 (fun i => prev[i]) (keccakRC12 r))
+
+private theorem getElem_ofFn_state (st : KeccakState) :
+    (fun i : Fin 25 => (Vector.ofFn st)[i]) = st := by
+  funext i
+  simp
+
+private theorem keccakP12Array_eq (st : KeccakState) :
+    ∀ n, keccakP12Array (Vector.ofFn st) n = Vector.ofFn (keccakP12Loop st n)
+  | 0 => by rw [keccakP12Array, keccakP12Loop]
+  | r + 1 => by
+    rw [keccakP12Array, keccakP12Loop, keccakP12Array_eq st r]
+    dsimp only
+    rw [getElem_ofFn_state]
+
+private def turboShakeAbsorbArray (domain : UInt8) (msg : List UInt8) : Nat → Vector Word64 25
+  | 0 => Vector.replicate 25 0#64
+  | blk + 1 =>
+    let prev := turboShakeAbsorbArray domain msg blk
+    keccakP12Array (Vector.ofFn fun i : Fin 25 =>
+      if i.val < 17 then prev[i] ^^^ turboShakeRateWord domain msg (blk * 17 + i.val)
+      else prev[i]) 12
+
+private theorem turboShakeAbsorbArray_eq (domain : UInt8) (msg : List UInt8) :
+    ∀ n, turboShakeAbsorbArray domain msg n = Vector.ofFn (turboShakeAbsorb domain msg n)
+  | 0 => by
+    apply Vector.ext
+    intro i hi
+    simp [turboShakeAbsorbArray, turboShakeAbsorb, zeroKeccakState]
+  | blk + 1 => by
+    have h : ∀ i : Fin 25, (Vector.ofFn (turboShakeAbsorb domain msg blk))[i] =
+        turboShakeAbsorb domain msg blk i := congrFun (getElem_ofFn_state _)
+    rw [turboShakeAbsorbArray, turboShakeAbsorb, turboShakeAbsorbArray_eq domain msg blk]
+    dsimp only
+    rw [keccakP12Array_eq, keccakP12]
+    simp only [h]
+
+private def turboShake12Array (domain : UInt8) (msg : List UInt8) : Digest50 :=
+  let st := turboShakeAbsorbArray domain msg (turboShakeNumBlocks msg.length)
+  Dsig.Digest50.ofWords st[0] st[1] st[2] st[3] st[4] st[5] st[6]
+
+@[csimp] private theorem turboShake12_eq_array : @turboShake12 = @turboShake12Array := by
+  funext domain msg
+  simp only [turboShake12, turboShake12Array, turboShakeAbsorbArray_eq]
+  simp
+
+/-- The message `00 01 … FA 00 01 …` of the test vectors of RFC 9861. -/
+private def rfcPattern (n : Nat) : List UInt8 :=
+  (List.range n).map fun i => UInt8.ofNat (i % 0xFB)
+
+-- The first 50 bytes of TurboSHAKE256 with domain byte 0x1F on the empty message (RFC 9861, section 5)
+-- and on 289 bytes of the pattern, three blocks.
+#guard turboShake12 0x1F [] ==
+  0xba2f007fdd06df326beb60ea912ee1c0ed11dbe7f8189af53510c663662cdc9576c513ae05f967ec02781c87eaaf9d327a36#400
+#guard turboShake12 0x1F (rfcPattern 289) ==
+  0x2cfe166311805860784bebe6b7e8837b5ee3cacf0593cdd4b9be75dfc631de2f881057c9fd727384c0240478908edb10b866#400
+
+/-- The hash of the hidden-word commitment. -/
 def turboShake12Membrane (msg : List UInt8) : Digest50 :=
   turboShake12 domainMembraneV1 msg
 
@@ -957,7 +1016,7 @@ private theorem wordsToDigest50_eq_digest50_iff (a0 a1 a2 a3 a4 a5 a6 : Word64) 
   rw [hRt, ← hWrap] at hIff
   exact hIff
 
-/-! ### Membrane preimage byte-to-word equivalence for arbitrary multi-block `hiddenOwnerState` -/
+/-! ### The padded preimage, word by word -/
 
 private theorem mod256_testBit_eq (m : Nat) {r : Nat} (hr : r < 8) :
     (m % 256).testBit r = m.testBit r := by
@@ -1053,7 +1112,8 @@ private theorem encodeMembranePreimage_len (hid : List Word64) (salt : Vector Wo
     flatMap_word64ToLeBytes_len, flatMap_word64ToLeBytes_len, Vector.length_toList]
   simp; omega
 
-/-- Base 64-bit linear combination (before the final `0x80` bit) for rate word `wordIdx`. -/
+/-- Word `wordIdx` of the padded preimage without the final `0x80`. The tag has 11 bytes, so each source
+word is split between two rate words. -/
 def membraneMsgWordBase (srcWords : List Nat) (wordIdx : Nat) : SlabLin :=
   let wLen := srcWords.length
   if wordIdx == 0 then
@@ -1070,8 +1130,8 @@ def membraneMsgWordBase (srcWords : List Nat) (wordIdx : Nat) : SlabLin :=
   else
     SlabLin.zero
 
-/-- Public 64-bit linear combination for rate word `wordIdx` of the padded membrane preimage
-    `"MEMBRANE_V1" || src[0..wLen-1] || 0x29 || 0* || 0x80` (`src = hiddenWords ++ saltWords`). -/
+/-- Word `wordIdx` of the padded preimage `"MEMBRANE_V1" || src || 0x29 || 0* || 0x80`, as a linear
+combination of the source words. -/
 def membraneMsgWordLin (srcWords : List Nat) (wordIdx : Nat) : SlabLin :=
   let totalRateWords := turboShakeNumBlocks (11 + 8 * srcWords.length) * 17
   let base := membraneMsgWordBase srcWords wordIdx
@@ -1329,9 +1389,9 @@ private theorem membraneMsgWordLin_eval_eq (hid : List Word64) (salt : Vector Wo
           have hmNe : m ≠ 11 + 8 * src.length := by dsimp only [m]; omega
           simp [hmGe, hmNe]
 
-/-! ## 4. Monadic `SlabCircuit` Builder & Verified 64-Bit Primitives -/
+/-! ## 4. The builder and its word operations -/
 
-/-- Incremental builder accumulating `SlabAndRow`, `SlabMul64Row`, and `ShoutReadRow` constraints. -/
+/-- A circuit under construction: the next free word and the rows so far, last first. -/
 structure SlabBuild where
   nextWord : Nat
   revAndRows : List SlabAndRow := []
@@ -1454,7 +1514,7 @@ private def emitAdd64 (a b : Nat) (st : SlabBuild) : Nat × SlabBuild :=
 private def emitAdd64Const (a : Nat) (k : BitVec 64) (st : SlabBuild) : Nat × SlabBuild :=
   emitAdd64Lin (SlabLin.word a) (SlabLin.const k) st
 
-/-- Exact 64-bit subtraction `dst = a - b`, constrained as `a = dst + b` in 1 `SlabAndRow`. -/
+/-- `dst = a - b`, stated as the addition `a = dst + b`; one row. -/
 private def emitSub64 (a b : Nat) (st : SlabBuild) : Nat × SlabBuild :=
   let dst := st.nextWord
   let st1 := { st with nextWord := dst + 1 }
@@ -1538,7 +1598,7 @@ private def emitNonzeroBitAndMask (cond : Nat) (st : SlabBuild) : Nat × Nat × 
   let r3 : SlabAndRow := SlabAndRow.eqLin (SlabLin.word nzMask) (SlabLin.shift c (.sar 63))
   (nzBit, nzMask, pushAnd r3 (pushAnd r2 (pushAnd r1 st1)))
 
-/-- Expand `bit ∈ {0#64, 1#64}` into `0#64` / `allOnes 64` via 1-row `0 = dst + bit`. -/
+/-- All ones if `bit` is 1 and zero if it is 0, stated as `0 = dst + bit`; one row. -/
 private def emitBit0ToMask (bit : Nat) (st : SlabBuild) : Nat × SlabBuild :=
   let dst := st.nextWord
   let st1 := { st with nextWord := dst + 1 }
@@ -1575,7 +1635,7 @@ private def emitMaskLow16 (src : Nat) (st : SlabBuild) : Nat × SlabBuild :=
   let st1 := { st with nextWord := out + 1 }
   (out, pushAnd ⟨SlabLin.word src, SlabLin.const 0xFFFF#64, SlabLin.word out⟩ st1)
 
-/-! ### Unified Soundness + Completeness Specs for Every 64-Bit Primitive -/
+/-! ### What each operation forces, and that it can be satisfied -/
 
 private theorem emitConst_spec {tables : List ShoutTableDecl}
     (hPub : ∀ t ∈ tables, ∃ rows, t.source = .publicTable rows)
@@ -2255,9 +2315,9 @@ private theorem emitMaskLow16_spec {tables : List ShoutTableDecl} {st : SlabBuil
       simp [w', setW_self]
     · exact hOld.1 r hm
 
-/-! ## 5. In-Circuit `TurboShake12` Sponge Lowering (1-Block & Multi-Block) -/
+/-! ## 5. The commitment in the circuit -/
 
-/-- `SlabLin` for column parity `C[x]`, theta offset `D[x]`, and `B[i] = rotl(theta[piSrc i], rho[piSrc i])`. -/
+/-- Lane `i` after the linear part of a round, as a linear combination of the lanes before it. -/
 private def keccakLaneB (cur : Fin 25 → Nat) (i : Nat) : SlabLin :=
   let cLin : Nat → SlabLin := fun x =>
     let x' := x % 5
@@ -2312,7 +2372,7 @@ private theorem keccakLaneB_eval (cur : Fin 25 → Nat) (w : Nat → Word64) (i 
     simp only [slabLin_eval_xor, slabLin_eval_word]
   · exact hXorRot _ _ (hWordRot _) (hXorRot _ _ (hCRot _) (rotlSlabLin_isRot _ 1))
 
-/-- Emit one Keccak-f[1600] round (`25` `SlabAndRow`s + `25` fresh output lane words). -/
+/-- One round: 25 new words and 25 rows. -/
 private def emitKeccakRound (cur : Fin 25 → Nat) (rc : Word64) (st : SlabBuild) :
     (Fin 25 → Nat) × SlabBuild :=
   let base := st.nextWord
@@ -2644,9 +2704,7 @@ private theorem emitSpongeAbsorb_spec {tables : List ShoutTableDecl} {st : SlabB
       have hm3 : m < st3.nextWord := Nat.lt_of_lt_of_le hm1 hSt13.le_next
       rw [hEq34 m hm3, hEq13 m hm1, hEq1 m hm]
 
-/-- Emit the complete 1-block or multi-block RFC 9861 `TurboShake12` sponge for
-    `C_membrane = TurboShake12("MEMBRANE_V1" || hidden || salt, 0x29, 50)`, returning the 7
-    committed digest words `[w0, w1, w2, w3, w4, w5, w6 & 0xFFFF]`. -/
+/-- The commitment to `hidden ++ salt`, as 7 words, the last one 16 bits. -/
 def emitMembraneCommitmentSponge (hiddenWords saltWords : List Nat) (st : SlabBuild) :
     List Nat × SlabBuild :=
   let srcWords := hiddenWords ++ saltWords
@@ -2744,13 +2802,14 @@ private theorem emitMembraneCommitmentSponge_spec {tables : List ShoutTableDecl}
         obtain ⟨w2, hEq2, hSat2⟩ := hMaskCmp w1 hSat1
         exact ⟨w2, fun m hm => (hEq2 m (Nat.lt_of_lt_of_le hm hSt1.le_next)).trans (hEq1 m hm), hSat2⟩
 
-/-! ## 6. Public Table Flattening, `MembraneExpr → SlabBuild`, and `compileResidualMembraneToSlab` -/
+/-! ## 6. Tables and expressions -/
 
-/-- Smallest even natural number `k ≥ 2` such that `n ≤ 2 ^ k` (for `SelfShout` base-4 digits). -/
+/-- The first of `k, k + 2, …` with `n ≤ 2 ^ k`, within `fuel` steps. -/
 def evenLog2AtLeast2Aux (n : Nat) (k : Nat) : Nat → Nat
   | 0 => k
   | fuel + 1 => if n ≤ 2 ^ k then k else evenLog2AtLeast2Aux n (k + 2) fuel
 
+/-- The least even `k ≥ 2` with `n ≤ 2 ^ k`. Lookup addresses are read in base-4 digits. -/
 def evenLog2AtLeast2 (n : Nat) : Nat :=
   evenLog2AtLeast2Aux n 2 n
 
@@ -2800,7 +2859,7 @@ theorem evenLog2AtLeast2_ge2 (n : Nat) : 2 ≤ evenLog2AtLeast2 n :=
 theorem evenLog2AtLeast2_even (n : Nat) : evenLog2AtLeast2 n % 2 = 0 :=
   evenLog2AtLeast2Aux_even n 2 n rfl
 
-/-- Flattened public `SelfShout` LUT arena descriptor for `tables : List (List Word64)`. -/
+/-- All tables in one array of `2 ^ lutLogK` words, with the offset and length of each. -/
 structure FlatTableInfo where
   offsets : List Nat
   lengths : List Nat
@@ -2814,14 +2873,14 @@ private def flattenAux (accOff : Nat) : List (List Word64) → List Nat × List 
     let (offs, lens, flat) := flattenAux (accOff + t.length) ts
     (accOff :: offs, t.length :: lens, t ++ flat)
 
-/-- Flatten all public tables into one zero-padded `2^lutLogK`-entry `SelfShout` `.publicTable`. -/
+/-- Concatenate the tables and pad with zeros. -/
 def flattenTables (tables : List (List Word64)) : FlatTableInfo :=
   let (offs, lens, flat) := flattenAux 0 tables
   let logK := evenLog2AtLeast2 flat.length
   let padded := flat ++ List.replicate (2 ^ logK - flat.length) 0#64
   ⟨offs, lens, padded, logK⟩
 
-/-- Build the `ShoutTableDecl` for a `FlatTableInfo` (`tupleWords = 1`, `.publicTable`). -/
+/-- The lookup table of the circuit. -/
 def FlatTableInfo.toShoutDecl (info : FlatTableInfo) : ShoutTableDecl :=
   ⟨info.lutLogK, 1, .publicTable (info.flatPadded.map fun v => [v])⟩
 
@@ -2918,7 +2977,8 @@ private theorem flattenTables_spec (tables : List (List Word64)) :
     · have hL := (hOut tid (by omega)).1
       omega
 
-/-- Emit `MembraneExpr` into `SlabBuild` under optional active-path guard `enWord`. -/
+/-- Emit an expression and return the word holding its value. `enWord` is a bit that is 1 when the
+expression is on the arms taken; a lookup is range-checked only then, and reads slot 0 otherwise. -/
 def emitMembraneExpr (info : FlatTableInfo) (hiddenWords holeWords : List Nat)
     (enWord : Option Nat) : MembraneExpr → SlabBuild → Nat × SlabBuild
   | .pubStatic _, st => emitConst 0#64 st
@@ -3124,7 +3184,7 @@ private theorem emitMembraneExpr_spec (tables : List (List Word64))
       cases enWord with
       | none => exact ⟨fun _ => trivial, fun _ => trivial⟩
       | some en => simp only [EnIsBool, EnActive, hEq en hEB]; exact ⟨id, id⟩
-    -- Factor out the 8 binary operations cleanly via one shared lemma!
+    -- Factor out the 8 binary operations cleanly via one shared lemma.
     have hOp :
         let (out, st3) := match (generalizing := false) op with
           | .add64 => emitAdd64 wa wb st2
@@ -3748,7 +3808,7 @@ private theorem emitMembraneExpr_spec (tables : List (List Word64))
       obtain ⟨hSt5, hBnd5, hEffB, hEffSnd, hEffCmp⟩ := hEff
       exact hPost _ _ hSt5 hBnd5 hEffB hEffSnd hEffCmp
 
-/-- Emit all outputs of a residual membrane into `SlabBuild`. -/
+/-- Emit every output, always on. -/
 def emitMembraneOutputs (info : FlatTableInfo) (hiddenWords holeWords : List Nat) :
     List MembraneExpr → SlabBuild → List Nat × SlabBuild
   | [], st => ([], st)
@@ -3812,21 +3872,16 @@ private theorem emitMembraneOutputs_spec (tables : List (List Word64))
       obtain ⟨w2, hEq2, hSat2⟩ := hCmpR hid holes w1 hHMap1 hHoleMap1 hSat1 hSafe.2
       exact ⟨w2, fun k hk => (hEq2 k (Nat.lt_of_lt_of_le hk hSt1.le_next)).trans (hEq1 k hk), hSat2⟩
 
-/-! ## 7. Top-Level `ResidualMembrane → SlabCircuit` (`SLBC` v1) Compiler & Master Theorems -/
+/-! ## 7. The circuit of a specialized policy -/
 
-/-- Public 1st-Futamura-specialized residual membrane paired with its public LUT tables. -/
+/-- A specialized policy with its tables. -/
 structure ResidualMembrane where
   tables : List (List Word64)
   vkResidual : ResidualCircuitVk
   deriving DecidableEq, Repr
 
-/-- Compile a specialized `ResidualMembrane` directly into a unified Law-#1 `SlabCircuit` (`SLBC` v1):
-    * words `0 .. numHidden - 1`: private `hiddenOwnerState`;
-    * words `numHidden .. numHidden + 3`: private `membraneSalt`;
-    * words `numHidden + 4 .. numHidden + 4 + numHoles - 1`: public `counterpartyHoles`;
-    * `TurboShake12` sponge verifying `C_membrane` (7 public commit words);
-    * specialized residual expressions + guarded `SelfShout` `.publicTable` lookups (public outputs).
-    `pubIoWords = holeWords ++ commitWords ++ outputWords`. -/
+/-- The circuit. Words `0 .. n - 1` are the hidden words, the next 4 the salt, then the holes. The public
+words are the holes, the 7 words of the commitment, and the outputs. -/
 def compileResidualMembraneToSlab (rm : ResidualMembrane) : SlabCircuit :=
   let nHid := rm.vkResidual.numHiddenState
   let nHole := rm.vkResidual.numHoles
@@ -3846,15 +3901,15 @@ def compileResidualMembraneToSlab (rm : ResidualMembrane) : SlabCircuit :=
     shoutTables := shoutTables
     shoutReads := shoutReads }
 
-/-- Canonical `SLBC` v1 bytes of a compiled `ResidualMembrane` (the public `vk_residual`). -/
+/-- The `SLBC` v1 bytes of the circuit, the verifying key. -/
 def encodeResidualMembraneSlbc (rm : ResidualMembrane) : ByteArray :=
   encodeSlabCircuitSlbc (compileResidualMembraneToSlab rm)
 
-/-- Public I/O vector for `compileResidualMembraneToSlab`: `holes ++ Dsig.Digest50.toWords cMembrane ++ outs`. -/
+/-- The public words: holes, commitment, outputs. -/
 def encodeMembranePubIo (holes : List Word64) (cMembrane : Digest50) (outs : List Word64) : List Word64 :=
   holes ++ Dsig.Digest50.toWords cMembrane ++ outs
 
-/-- Declarative validity of a counterparty fill against the original unspecialized `Bushel` spec. -/
+/-- `outs` are the policy's outputs on the owner's words, with every lookup in range. -/
 def ValidMembraneFill (tables : List (List Word64)) (spec : BushelMembraneSpec)
     (pub hidOwner holes outs : List Word64) : Prop :=
   outs = evalMembraneOutputs tables pub hidOwner holes spec.outputs ∧
@@ -3878,8 +3933,7 @@ private theorem pubIo_map_eq_iff (pubIoWords : List Nat) (pubIo : List Word64) (
     have := congrArg (fun l => l[k]?) hMap
     simpa [List.getElem?_map, List.getElem?_eq_getElem hk, List.getElem?_eq_getElem hkw] using this
 
-/-- **Well-Formedness Theorem (`compileResidualMembraneToSlab_wf`)**:
-    Every `compileResidualMembraneToSlab rm` satisfies `SlabCircuit.WF`. -/
+/-- The circuit is well formed when the padded tables have fewer than `2 ^ 64` entries. -/
 theorem compileResidualMembraneToSlab_wf (rm : ResidualMembrane)
     (hLogK : (flattenTables rm.tables).lutLogK < 64) :
     (compileResidualMembraneToSlab rm).WF := by
@@ -3935,23 +3989,30 @@ theorem compileResidualMembraneToSlab_wf (rm : ResidualMembrane)
       | cons _ _ => rfl
     simpa [hNonEmpty] using hBnd2.2.2 rd hMem
 
-/-- **Master Soundness & Completeness Theorem (`futamuraSlabCircuit_sat_iff`)**:
-    A compiled `ResidualMembrane` `SlabCircuit` is satisfiable on public I/O `(holes, cMembrane, outs)`
-    IF AND ONLY IF there exist private `(hid, salt)` matching `C_membrane = TurboShake12(...)`
-    whose specialized residual evaluation equals `outs` with guarded `SelfShout` `lutSafe = true`! -/
-theorem futamuraSlabCircuit_sat_iff (rm : ResidualMembrane)
+/-- The hidden words of a witness. -/
+def witnessHidden (rm : ResidualMembrane) (w : Nat → Word64) : List Word64 :=
+  (List.range rm.vkResidual.numHiddenState).map w
+
+/-- The salt of a witness. -/
+def witnessSalt (rm : ResidualMembrane) (w : Nat → Word64) : Vector Word64 4 :=
+  ⟨(((List.range 4).map (· + rm.vkResidual.numHiddenState)).map w).toArray, by simp⟩
+
+private theorem futamuraSlabCircuit_sat_aux (rm : ResidualMembrane)
     (hLogK : (flattenTables rm.tables).lutLogK < 64)
     (holes outs : List Word64) (cMembrane : Digest50)
-    (hHoles : holes.length = rm.vkResidual.numHoles)
-    (hOuts : outs.length = rm.vkResidual.residualOutputs.length) :
-    (∃ w, SlabCircuit.Sat (compileResidualMembraneToSlab rm)
-      (encodeMembranePubIo holes cMembrane outs) w) ↔
-    ∃ (hid : List Word64) (salt : Vector Word64 4),
-      hid.length = rm.vkResidual.numHiddenState ∧
-      commitMembraneState turboShake12Membrane hid salt = cMembrane ∧
-      evalMembraneOutputs rm.tables [] hid holes rm.vkResidual.residualOutputs = outs ∧
-      membraneOutputsLutSafe rm.tables [] hid holes rm.vkResidual.residualOutputs = true := by
-  have _ := hOuts
+    (hHoles : holes.length = rm.vkResidual.numHoles) :
+    (∀ w, SlabCircuit.Sat (compileResidualMembraneToSlab rm)
+        (encodeMembranePubIo holes cMembrane outs) w →
+      commitMembraneState turboShake12Membrane (witnessHidden rm w) (witnessSalt rm w) = cMembrane ∧
+      evalMembraneOutputs rm.tables [] (witnessHidden rm w) holes rm.vkResidual.residualOutputs = outs ∧
+      membraneOutputsLutSafe rm.tables [] (witnessHidden rm w) holes rm.vkResidual.residualOutputs = true) ∧
+    (∀ (hid : List Word64) (salt : Vector Word64 4),
+      hid.length = rm.vkResidual.numHiddenState →
+      commitMembraneState turboShake12Membrane hid salt = cMembrane →
+      evalMembraneOutputs rm.tables [] hid holes rm.vkResidual.residualOutputs = outs →
+      membraneOutputsLutSafe rm.tables [] hid holes rm.vkResidual.residualOutputs = true →
+      ∃ w, SlabCircuit.Sat (compileResidualMembraneToSlab rm)
+        (encodeMembranePubIo holes cMembrane outs) w) := by
   let nHid := rm.vkResidual.numHiddenState
   let nHole := rm.vkResidual.numHoles
   let hiddenWords := List.range nHid
@@ -4036,14 +4097,13 @@ theorem futamuraSlabCircuit_sat_iff (rm : ResidualMembrane)
       exact ⟨(List.append_inj h12.1 hL1).1, (List.append_inj h12.1 hL1).2, h12.2⟩
     · rintro ⟨h1, h2, h3⟩; rw [h1, h2, h3]
   constructor
-  · rintro ⟨w, hPubLen, hPubAll, hAnd, hMul, hSh⟩
+  · rintro w ⟨hPubLen, hPubAll, hAnd, hMul, hSh⟩
     have hMap := (pubIo_map_eq_iff _ _ w).mp ⟨hPubLen, hPubAll⟩
     obtain ⟨hHoleMap, hCommitMap, hOutMap⟩ := (hSplitMap w).mp hMap
     have hSat2 : st2.Sat shoutTbls w := (hSatBridge w).mp ⟨hAnd, hMul, hSh⟩
     have hSat1 : st1.Sat shoutTbls w := hSt2.sat hSat2
     let hid := hiddenWords.map w
     let salt : Vector Word64 4 := ⟨(saltWords.map w).toArray, by simp [saltWords]⟩
-    have hHidLen : hid.length = nHid := by simp [hid, hiddenWords]
     have hSaltMap : saltWords.map w = salt.toList := by simp [salt]
     have hSpCommit := (hSpSem hid salt (by simp [hid])).1 w rfl hSaltMap hSat1
     rw [hCommitMap] at hSpCommit
@@ -4053,8 +4113,8 @@ theorem futamuraSlabCircuit_sat_iff (rm : ResidualMembrane)
       rw [← hRt1, ← hSpCommit, hRt2]
     obtain ⟨hOutEval, hOutSafe⟩ := hOutSnd hid holes w rfl hHoleMap hSat2
     rw [hOutMap] at hOutEval
-    exact ⟨hid, salt, hHidLen, hCommitEq, hOutEval.symm, hOutSafe⟩
-  · rintro ⟨hid, salt, hHidLen, hCommitEq, hEvalEq, hSafeEq⟩
+    exact ⟨hCommitEq, hOutEval.symm, hOutSafe⟩
+  · intro hid salt hHidLen hCommitEq hEvalEq hSafeEq
     let w0 : Nat → Word64 := fun k =>
       if k < nHid then hid.getD k 0#64
       else if k < nHid + 4 then salt.toList.getD (k - nHid) 0#64
@@ -4109,60 +4169,86 @@ theorem futamuraSlabCircuit_sat_iff (rm : ResidualMembrane)
     have ⟨hAnd, hMul, hSh⟩ := (hSatBridge w2).mpr hSat2
     exact ⟨w2, hPubLen, hPubAll, hAnd, hMul, hSh⟩
 
-/-- **End-to-End Captured Membrane Soundness (`futamuraSlabCircuit_captured_sound`)**:
-    Any witness satisfying the `SLBC` v1 circuit emitted for a captured `Bushel` membrane either
-    proves `ValidMembraneFill` against the owner's genuine `hiddenOwnerState` and original
-    unspecialized `spec`, OR constructively exhibits a `TurboShake12` collision! -/
+/-- The first words of a witness are hidden words and a salt that open the commitment and give the
+outputs, with every lookup in range. -/
+theorem futamuraSlabCircuit_sat_opens (rm : ResidualMembrane)
+    (hLogK : (flattenTables rm.tables).lutLogK < 64)
+    (holes outs : List Word64) (cMembrane : Digest50)
+    (hHoles : holes.length = rm.vkResidual.numHoles) (w : Nat → Word64)
+    (hSat : SlabCircuit.Sat (compileResidualMembraneToSlab rm)
+      (encodeMembranePubIo holes cMembrane outs) w) :
+    commitMembraneState turboShake12Membrane (witnessHidden rm w) (witnessSalt rm w) = cMembrane ∧
+    evalMembraneOutputs rm.tables [] (witnessHidden rm w) holes rm.vkResidual.residualOutputs = outs ∧
+    membraneOutputsLutSafe rm.tables [] (witnessHidden rm w) holes rm.vkResidual.residualOutputs = true :=
+  (futamuraSlabCircuit_sat_aux rm hLogK holes outs cMembrane hHoles).1 w hSat
+
+/-- The circuit has a witness for the public words `(holes, cMembrane, outs)` exactly when some hidden
+words and salt open `cMembrane` and give `outs` on `holes` with every lookup in range. -/
+theorem futamuraSlabCircuit_sat_iff (rm : ResidualMembrane)
+    (hLogK : (flattenTables rm.tables).lutLogK < 64)
+    (holes outs : List Word64) (cMembrane : Digest50)
+    (hHoles : holes.length = rm.vkResidual.numHoles) :
+    (∃ w, SlabCircuit.Sat (compileResidualMembraneToSlab rm)
+      (encodeMembranePubIo holes cMembrane outs) w) ↔
+    ∃ (hid : List Word64) (salt : Vector Word64 4),
+      hid.length = rm.vkResidual.numHiddenState ∧
+      commitMembraneState turboShake12Membrane hid salt = cMembrane ∧
+      evalMembraneOutputs rm.tables [] hid holes rm.vkResidual.residualOutputs = outs ∧
+      membraneOutputsLutSafe rm.tables [] hid holes rm.vkResidual.residualOutputs = true := by
+  have h := futamuraSlabCircuit_sat_aux rm hLogK holes outs cMembrane hHoles
+  constructor
+  · rintro ⟨w, hw⟩
+    exact ⟨witnessHidden rm w, witnessSalt rm w, by simp [witnessHidden], h.1 w hw⟩
+  · rintro ⟨hid, salt, hLen, hC, hE, hS⟩
+    exact h.2 hid salt hLen hC hE hS
+
+/-- A witness for the public words with an owner's commitment: the outputs are the policy's outputs on
+the owner's words with every lookup in range, or the witness's own opening collides with the owner's. -/
 theorem futamuraSlabCircuit_captured_sound
     (tables : List (List Word64)) (spec : BushelMembraneSpec)
     (pub hidOwner holes outs : List Word64) (saltOwner : Vector Word64 4)
     (hLogK : (flattenTables tables).lutLogK < 64)
     (hHoles : holes.length = spec.numHoles)
-    (hOuts : outs.length = spec.outputs.length)
     (w : Nat → Word64)
     (hSat : SlabCircuit.Sat
-      (compileResidualMembraneToSlab
-        ⟨tables, (captureBushelMembrane turboShake12Membrane tables spec pub hidOwner saltOwner).vkResidual⟩)
-      (encodeMembranePubIo holes
-        (captureBushelMembrane turboShake12Membrane tables spec pub hidOwner saltOwner).membraneCommitment
-        outs) w) :
+      (compileResidualMembraneToSlab ⟨tables, buildResidualVk tables spec pub⟩)
+      (encodeMembranePubIo holes (commitMembraneState turboShake12Membrane hidOwner saltOwner) outs) w) :
     ValidMembraneFill tables spec pub hidOwner holes outs ∨
-    HasHashCollision turboShake12Membrane := by
-  let cap := captureBushelMembrane turboShake12Membrane tables spec pub hidOwner saltOwner
-  have hHoles' : holes.length = cap.vkResidual.numHoles := hHoles
-  have hOuts' : outs.length = cap.vkResidual.residualOutputs.length := by
-    simpa [cap, captureBushelMembrane, buildResidualVk] using hOuts
-  obtain ⟨hidFill, saltFill, _, hCommit, hEval, hSafe⟩ :=
-    (futamuraSlabCircuit_sat_iff ⟨tables, cap.vkResidual⟩ hLogK holes outs cap.membraneCommitment
-      hHoles' hOuts').mp ⟨w, hSat⟩
-  rcases membraneFill_verified_sound turboShake12Membrane tables spec pub hidOwner hidFill holes outs
-      saltOwner saltFill hCommit hEval hSafe with ⟨_, _, hOutEq, hSafeOrig⟩ | hColl
+    OpeningCollision turboShake12Membrane
+      (witnessHidden ⟨tables, buildResidualVk tables spec pub⟩ w)
+      (witnessSalt ⟨tables, buildResidualVk tables spec pub⟩ w) hidOwner saltOwner := by
+  obtain ⟨hCommit, hEval, hSafe⟩ :=
+    futamuraSlabCircuit_sat_opens ⟨tables, buildResidualVk tables spec pub⟩ hLogK holes outs _ hHoles w hSat
+  rcases membraneFill_verified_sound turboShake12Membrane tables spec pub hidOwner _ holes outs
+      saltOwner _ hCommit hEval hSafe with ⟨_, _, hOutEq, hSafeOrig⟩ | hColl
   · exact Or.inl ⟨hOutEq, hSafeOrig⟩
   · exact Or.inr hColl
 
-/-- **Zero Meta-Leakage Through `SLBC` v1 Bytes (`residualSlbcBytes_independent_of_hiddenState`)**:
-    The emitted `encodeSlabCircuitSlbc` bytes (literally the public `vk_residual` `.slbc` artifact!)
-    are **bit-for-bit identical** across arbitrary `hiddenOwnerState` and `membraneSalt`! -/
-theorem residualSlbcBytes_independent_of_hiddenState
-    (H : List UInt8 → Digest50) (tables : List (List Word64)) (spec : BushelMembraneSpec)
-    (publicPolicyStatic hidden1 hidden2 : List Word64)
-    (salt1 salt2 : Vector Word64 4) :
-    encodeSlabCircuitSlbc
-      (compileResidualMembraneToSlab
-        ⟨tables, (captureBushelMembrane H tables spec publicPolicyStatic hidden1 salt1).vkResidual⟩) =
-    encodeSlabCircuitSlbc
-      (compileResidualMembraneToSlab
-        ⟨tables, (captureBushelMembrane H tables spec publicPolicyStatic hidden2 salt2).vkResidual⟩) :=
-  rfl
+/-- One circuit, built from the policy and its public parameters, serves every owner: for any hidden
+words, salt and holes on which the policy's lookups are in range, it has a witness for the owner's
+commitment and the policy's outputs. -/
+theorem residualSlab_serves_every_owner (tables : List (List Word64)) (spec : BushelMembraneSpec)
+    (pub : List Word64) (hLogK : (flattenTables tables).lutLogK < 64)
+    (hid holes : List Word64) (salt : Vector Word64 4)
+    (hHid : hid.length = spec.numHiddenState) (hHoles : holes.length = spec.numHoles)
+    (hSafe : membraneOutputsLutSafe tables pub hid holes spec.outputs = true) :
+    ∃ w, SlabCircuit.Sat (compileResidualMembraneToSlab ⟨tables, buildResidualVk tables spec pub⟩)
+      (encodeMembranePubIo holes (commitMembraneState turboShake12Membrane hid salt)
+        (evalMembraneOutputs tables pub hid holes spec.outputs)) w :=
+  (futamuraSlabCircuit_sat_iff ⟨tables, buildResidualVk tables spec pub⟩ hLogK holes _ _ hHoles).mpr
+    ⟨hid, salt, hHid, rfl,
+      futamuraMembrane_eval_eq turboShake12Membrane tables spec pub hid holes salt,
+      (futamuraMembrane_lutSafe_preserved turboShake12Membrane tables spec pub hid holes salt).trans hSafe⟩
 
-/-! ## Pinned `SLBC` v1 Artifacts -/
+/-! ## 8. The circuits written by `futamura-emit` -/
 
-/-- Canonical vault caveat LUT tables: fee bps schedule and multiplier schedule. -/
+/-- A fee table and a multiplier table. -/
 def vaultCaveatTables : List (List Word64) :=
   [[5#64, 10#64, 25#64, 50#64], [1#64, 2#64, 3#64, 5#64]]
 
-/-- Canonical vault caveat `BushelMembraneSpec` exercising 64-bit arithmetic, `γ`-conditionals,
-    static dead-branch pruning, and guarded dynamic `SelfShout` LUT lookups. -/
+/-- A withdrawal limit: `hole 0`, times a multiplier looked up by the owner's tier, plus an optional looked-up
+fee, must stay below the balance less half a public floor. A public parameter of 0 disables the arm
+with a lookup out of range. -/
 def vaultCaveatSpec : BushelMembraneSpec :=
   let maskedTier := MembraneExpr.binOp .and64 (.hiddenState 1) (.pubStatic 1)
   let mult := MembraneExpr.lutLookup 1 maskedTier
@@ -4179,29 +4265,33 @@ def vaultCaveatSpec : BushelMembraneSpec :=
     numHoles := 3
     outputs := [policyOut, debit] }
 
-/-- Specialized vault caveat residual membrane under active public policy `[0, 0x3, 100]`. -/
+/-- `vaultCaveatSpec` with public parameters `[0, 3, 100]`. -/
 def vaultCaveatActiveResidual : ResidualMembrane :=
   ⟨vaultCaveatTables, buildResidualVk vaultCaveatTables vaultCaveatSpec [0#64, 3#64, 100#64]⟩
 
-/-- Specialized vault caveat residual membrane under alternate floor `[0, 0x3, 200]`. -/
+/-- `vaultCaveatSpec` with public parameters `[0, 3, 200]`. -/
 def vaultCaveatFloor200Residual : ResidualMembrane :=
   ⟨vaultCaveatTables, buildResidualVk vaultCaveatTables vaultCaveatSpec [0#64, 3#64, 200#64]⟩
 
-/-- Multi-block (14 hidden words, 155-byte sponge preimage) `.zero`-erased LCNF residual membrane. -/
+/-- `hidden 0 ⊕ hole 0` equals a public word. The 14 hidden words make the commitment's preimage 155 bytes,
+two blocks. -/
 def lcnfMultiblockXorEqSpec : BushelMembraneSpec :=
   { numPubStatic := 1
     numHiddenState := 14
     numHoles := 1
     outputs := [.binOp .eq64 (.binOp .xor64 (.hiddenState 0) (.hole 0)) (.pubStatic 0)] }
 
-/-- Specialized multi-block LCNF residual membrane for `target_xor = 0x1000000000000000 ^^^ 0xDEADBEEFCAFEBABE`. -/
+/-- `lcnfMultiblockXorEqSpec` with the public word `0x1000000000000000 ⊕ 0xDEADBEEFCAFEBABE`. -/
 def lcnfMultiblockXorEqResidual : ResidualMembrane :=
   ⟨[], buildResidualVk [] lcnfMultiblockXorEqSpec [0x1000000000000000#64 ^^^ 0xDEADBEEFCAFEBABE#64]⟩
 
-/-- `SLBC` v1 bytes of the pinned 1st-Futamura specialized residual membranes, by file name. -/
+/-- The bytes of the three circuits, by file name. -/
 def slbcArtifacts : List (String × ByteArray) :=
   [("futamura_membrane_vault_caveat_active.slbc", encodeResidualMembraneSlbc vaultCaveatActiveResidual),
    ("futamura_membrane_vault_caveat_floor200.slbc", encodeResidualMembraneSlbc vaultCaveatFloor200Residual),
    ("futamura_membrane_lcnf_multiblock_xor_eq.slbc", encodeResidualMembraneSlbc lcnfMultiblockXorEqResidual)]
+
+#assert_std_axioms compileResidualMembraneToSlab_wf futamuraSlabCircuit_sat_iff
+  futamuraSlabCircuit_captured_sound residualSlab_serves_every_owner
 
 end Dsig.Compiler.FutamuraSlabEmit
