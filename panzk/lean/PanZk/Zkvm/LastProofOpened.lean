@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.LastProofAccepted
+import PanZk.Zkvm.TransparentOpeningBitsMeaning
 
 /-!
 # An accepted last proof is of a binary proof whose opening its verifier accepts
@@ -23,8 +24,11 @@ Here that is said of the opening, whose program `LastProofSteps.opening` the emi
   stream 3; and the values of stream 5 among which a query's tops are chosen are the fourth words of the canopies' digests and of the
   digests at the tops of its ways up, a word a tree.
 
-So of the exports stream the opening takes nothing as given but the claim, its point and its value, which the claim batch's program states,
-and the given bits, of which `Opened` says what they are bits of. `accepted_opened` is `accepted_whole` with this beside its first case.
+* The values the exports stream gives for the positions of the drawn words are those words' bits
+  (`TransparentOpeningBitsMeaning.rest_bits`): a query's place is the low bits of the word drawn for it, and the grinding word is zero below
+  its bits.
+
+So of the exports stream the opening takes nothing as given but the claim, its point and its value, which the claim batch's program states. `accepted_opened` is `accepted_whole` with this beside its first case.
 -/
 
 namespace PanZk.Zkvm.LastProofSteps
@@ -35,6 +39,7 @@ open Dsig.Emit.Duplex (wordsBytes)
 open PanZk.Zkvm.TransparentOpeningClaim (Transposed Pads ringClaim laneAt start_ringClaim)
 open PanZk.Zkvm.TransparentOpeningWhole (Opened startOf openingWhole_accepts)
 open PanZk.Zkvm.TransparentOpeningPlan (Shape)
+open PanZk.Zkvm.TransparentOpeningBitsMeaning (DrawnBits rest_bits)
 open PanZk.Zkvm.TransparentOpeningNative
 
 set_option autoImplicit false
@@ -349,6 +354,9 @@ structure OpenedWhole (S : Streams) (sh : Shape) (rootPos rootLen g : Nat) (cur 
   /-- What the opening's steps check: the lanes' value, the rounds, the drawn words' bits, the queries, the canopies' blocks. -/
   opened : Opened S ⟨sh.folds, rootLen, sh.final⟩ (openingRest sh rootPos rootLen cur.apos cur.sblocks g) cur.apos cur.sblocks
     ((List.range n).map fun i => extAt S 2 (claimOff + exportWords bin192 * i)) (extAt S 2 (claimOff + exportWords bin192 * n))
+  /-- The values given for the drawn words' positions are the drawn words' bits, and the grinding word is zero below its bits. -/
+  bits : ∀ j, j < (sh.queries + 3) / 3 →
+    DrawnBits S sh (layout sh (openingPlaces sh rootPos rootLen cur.apos cur.sblocks g)) j
   /-- The claim the sum-check starts from is the lanes' claim at the coin drawn after them. -/
   start : startOf S (openingRest sh rootPos rootLen cur.apos cur.sblocks g) cur.sblocks =
     ringClaim (laneAt S cur.apos) (extAt S 1 (17 * cur.sblocks + bin192.words))
@@ -379,7 +387,7 @@ structure OpenedWhole (S : Streams) (sh : Shape) (rootPos rootLen g : Nat) (cur 
 /-- **Streams that are a binary proof's whole hold its opening**: where the opening's program is among the programs, the circuit's lanes are
 those the opening absorbs first, and the hashing has the opening's sponges and single words. -/
 theorem opened_of_whole (progs : List (List (VOp bin192))) (C : Circuit) (H : Hashing) (stmt : List Nat) (S : Streams) (sh : Shape)
-    (rootPos rootLen g : Nat) (cur : Cursor) (epos claimOff n R : Nat) (hn : 6 ≤ n)
+    (rootPos rootLen g : Nat) (cur : Cursor) (epos claimOff n R : Nat) (hn : 6 ≤ n) (hB : sh.placeBits < 64)
     (hprog : (opening sh rootPos rootLen g cur epos claimOff n).prog ∈ progs) (hlanes : C.lanes = some (cur.apos, R))
     (hsp : H.sponges = sponges bin192 sh) (hal : H.aliases = aliases bin192 sh) (hw : Whole progs C H stmt S) :
     OpenedWhole S sh rootPos rootLen g cur claimOff n := by
@@ -401,8 +409,8 @@ theorem opened_of_whole (progs : List (List (VOp bin192))) (C : Circuit) (H : Ha
     have h2 := word i 2 hi (by decide)
     rw [hv] at h0 h1 h2
     exact ⟨h0, pads_of h1 h2⟩
-  refine ⟨hopen, ?_, canopy_sponge sh hfrom, leaf_sponge sh hfrom, node_sponge sh hfrom, fun q u hq hu => ?_, fun q s hq hs => ?_,
-    fun j n e hj hn he hs => ?_, fun q j e hq hj he hs => ?_⟩
+  refine ⟨hopen, fun j hj => rest_bits S sh _ PanZk.Zkvm.TransparentOpeningWeight.dualZ192 4 0 hB hopen.2.1 j hj, ?_, canopy_sponge sh hfrom, leaf_sponge sh hfrom,
+    node_sponge sh hfrom, fun q u hq hu => ?_, fun q s hq hs => ?_, fun j n e hj hn he hs => ?_, fun q j e hq hj he hs => ?_⟩
   · exact start_ringClaim (F := bin192) (S := S) (a := cur.apos) (st := 4) (at_ := 0)
       (fun j hj => by rw [Nat.zero_add]; exact hpad j hj) htr _
   · obtain ⟨h1, h2⟩ := aliasVals_query sh q u hq (by unfold aliasCount; omega)
@@ -424,19 +432,19 @@ variable {E : Type} [LawfulIntegralDomain E] [DecidableEq E]
 
 /-- **An accepted last proof is of a binary proof that its verifier accepts, the opening with it**, or the coins fell in one of the fifteen
 cases `Counted`: `accepted_whole`, with what `Whole` says of the opening's program, lanes, trees and single words beside it. Besides the
-checks of `accepted_whole`, the emitter's: the opening's program is among the programs, the lanes are the opening's, and the hashing has the
-sponges and the single words of the opening's shape. -/
+checks of `accepted_whole`, the emitter's: the opening's program is among the programs, the lanes are the opening's, the hashing has the
+sponges and the single words of the opening's shape, and a place has fewer than 64 bits. -/
 theorem accepted_opened (progs : List (List (VOp bin192))) (C : Circuit) (H : Hashing) (hc : C.check progs = true)
     (hok : H.ok C.base C.k = true) (hpl : H.placed C = true) (stmt : List Nat) (T : Nat → E)
     (p : Nat) (hp : 81 < p) (hinj : ∀ a b : Nat, a < p → b < p → (natToRing a : E) = natToRing b → a = b)
     (hfix : Fixed C H T) (c : CoinsH E) (pr : SentH E) (h : AcceptsH C.k C.nch (pubOf stmt) (colsOf C) T c pr)
-    (sh : Shape) (rootPos rootLen g : Nat) (cur : Cursor) (epos claimOff n R : Nat) (hn : 6 ≤ n)
+    (sh : Shape) (rootPos rootLen g : Nat) (cur : Cursor) (epos claimOff n R : Nat) (hn : 6 ≤ n) (hB : sh.placeBits < 64)
     (hprog : (opening sh rootPos rootLen g cur epos claimOff n).prog ∈ progs) (hlanes : C.lanes = some (cur.apos, R))
     (hsp : H.sponges = sponges bin192 sh) (hal : H.aliases = aliases bin192 sh) :
     (Whole progs C H stmt (C.streams (memWord T)) ∧ OpenedWhole (C.streams (memWord T)) sh rootPos rootLen g cur claimOff n) ∨
       Counted C H stmt T c pr :=
   (accepted_whole progs C H hc hok hpl stmt T p hp hinj hfix c pr h).imp_left fun hw =>
-    ⟨hw, opened_of_whole progs C H stmt _ sh rootPos rootLen g cur epos claimOff n R hn hprog hlanes hsp hal hw⟩
+    ⟨hw, opened_of_whole progs C H stmt _ sh rootPos rootLen g cur epos claimOff n R hn hB hprog hlanes hsp hal hw⟩
 
 end Accepted
 

@@ -348,8 +348,9 @@ def openingShape (dir : String) : IO Shape := do
     ← one "opening_grinding_bits", ← one "opening_canopy_depth", 2⟩
   unless (← one "opening_digest_words") == bin192.words + 1 do
     throw (IO.userError "shape.txt: a digest of the native wire over bin192 is 4 words")
-  unless !folds.isEmpty ∧ folds.all (0 < ·) ∧ (List.range folds.length).all (fun s => sh.canopy ≤ sh.height s) ∧ 0 < sh.queries do
-    throw (IO.userError "shape.txt: an opening has a stage, a query, and trees no lower than their canopy")
+  unless !folds.isEmpty ∧ folds.all (0 < ·) ∧ (List.range folds.length).all (fun s => sh.canopy ≤ sh.height s) ∧ 0 < sh.queries ∧
+      sh.placeBits < 64 do
+    throw (IO.userError "shape.txt: an opening has a stage, a query, trees no lower than their canopy, and places of fewer than 64 bits")
   return sh
 
 /-- What a proof of the shape in `dir` hashes: `calls.txt` has a line `<words> <drawn from: 0 or 1>` for each call of its transcript, the
