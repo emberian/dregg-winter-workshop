@@ -7,8 +7,9 @@ import Dsig.Tactics.StdAxioms
 # `Dsig.LastProof.Arith` — a product of a binary field, checked over a prime field at one point
 
 Solana's machine has no carry-less product and one-instruction arithmetic modulo a 31-bit prime. The last proof before Solana is
-therefore over a prime field, and what it has to say of the proofs before it is mostly products of `GF(2^192)`. This file is
-the reduction of such a product to one equation of a prime field's extension `E`.
+therefore over a prime field, and what it has to say of the proofs before it is mostly products of a binary field. This file is
+the reduction of such a product to one equation of a prime field's extension `E`, for a field given by one modulus over `GF(2)`;
+`Dsig.LastProof.K192Row` is the same for `GF2_64[Z] / (Z^3 + Z + 1)`, three words a value, and is what the table uses.
 
 Write the elements of `K φ = GF(2)[X]/(φ)` as lists of small numbers, read modulo two. Over the *integers*,
 
@@ -19,12 +20,11 @@ with coefficients below the prime, so it holds in `ℤ[X]` when it holds modulo 
 where each side is a linear function of the committed cells.
 
 Nothing in (∗) asks that a coefficient of `a`, `b`, `q` or `v` be a bit: it is read modulo two. What the reduction needs is that no
-coefficient of either side reaches the prime. So a cell is a digit below five, and a carry is three such digits, `h < 125`; an honest
-row has bits and `h ≤ 99`.
+coefficient of either side reaches the prime. So a cell is a digit below five, and a carry is a few such digits.
 
 * `product_of_identity`: (∗) gives `v = a b + c` in `K φ`.
+* `evN_agree_le`: two polynomials with coefficients below the prime that differ agree at no more points than their degree.
 * `row_points`: where `v ≠ a b + c`, (∗) holds at no more than `D` points of `E`, whatever `q` and `h` are.
-* `chain_points`: the same of a whole run `V (i + 2) = V (i + 1) V i + c` with public ends, all rows at one point.
 -/
 
 namespace Dsig.LastProof
@@ -204,81 +204,8 @@ theorem row_points (φ : Modulus GF2) (p : Nat) (hp : 20 * φ.low.length + 4 < p
     (fun x hx => by have := hr.2 x hx; omega) (by omega) (by omega)
     (fun h => hne (product_of_identity φ a b q c v _ h)) S hS
 
-/-! ## A run of products -/
-
-/-- The run the thin thread is of: each value is the product of the two before it, and `c`. -/
-structure Run (φ : Modulus GF2) (N : Nat) (first second c last : K φ) (V : Nat → K φ) : Prop where
-  first : V 0 = first
-  second : V 1 = second
-  step : ∀ i, i + 2 < N → V (i + 2) = add (mul (V (i + 1)) (V i)) c
-  last : V (N - 1) = last
-
-/-- What is checked of all rows at the point `β`. The public values are given by their bits. -/
-structure At (φ : Modulus GF2) (N : Nat) (first second c last : List Nat) (V Q H : Nat → List Nat) (β : E) : Prop where
-  first : evN β (V 0) = evN β first
-  second : evN β (V 1) = evN β second
-  step : ∀ i, i + 2 < N → evN β (lhs φ (V (i + 1)) (V i) (Q i) c) = evN β (rhs (V (i + 2)) (H i))
-  last : evN β (V (N - 1)) = evN β last
-
-/-- Digits below five, `d` of them at most. A public value is given by its bits, which are such digits. -/
-def Digits (d : Nat) (l : List Nat) : Prop := (∀ x ∈ l, x ≤ 4) ∧ l.length ≤ d
-
-theorem ends_points (φ : Modulus GF2) (p : Nat) (hp : 4 < p)
-    (hinj : ∀ a b : Nat, a < p → b < p → (natToRing a : E) = natToRing b → a = b)
-    {u v : List Nat} (hu : Digits φ.low.length u) (hv : Digits φ.low.length v) (hne : reduce2phi φ u ≠ reduce2phi φ v)
-    (S : List E) (hS : S.Nodup) :
-    (S.filter fun β => decide (evN β u = evN β v)).length ≤ 2 * φ.low.length - 1 := by
-  have hd := φ.pos
-  have hu2 := hu.2
-  have hv2 := hv.2
-  exact evN_agree_le p _ (by omega) hinj _ _ (fun x hx => by have := hu.1 x hx; omega)
-    (fun x hx => by have := hv.1 x hx; omega) (by omega) (by omega)
-    (fun h => hne (by rw [reduce2phi_eq_evN, reduce2phi_eq_evN]; exact evN_congr _ _ _ h)) S hS
-
-open Classical in
-/-- **A run.** When the committed digits, read modulo two, are not a run between the public values, all the equations hold together at
-fewer than `2 d` points `β`, however many rows there are. -/
-theorem chain_points (φ : Modulus GF2) (p : Nat) (hp : 20 * φ.low.length + 4 < p) (hp' : 252 < p)
-    (hinj : ∀ a b : Nat, a < p → b < p → (natToRing a : E) = natToRing b → a = b)
-    (N : Nat) (first second c last : List Nat) (V Q H : Nat → List Nat)
-    (hf : Digits φ.low.length first) (hs : Digits φ.low.length second) (hc : Digits φ.low.length c)
-    (hl : Digits φ.low.length last) (hV : ∀ i, Digits φ.low.length (V i)) (hQ : ∀ i, Digits φ.low.length (Q i))
-    (hH : ∀ i, (∀ x ∈ H i, x ≤ 124) ∧ (H i).length ≤ 2 * φ.low.length)
-    (hbad : ¬ Run φ N (reduce2phi φ first) (reduce2phi φ second) (reduce2phi φ c) (reduce2phi φ last)
-      (fun i => reduce2phi φ (V i)))
-    (S : List E) (hS : S.Nodup) :
-    (S.filter fun β => decide (At φ N first second c last V Q H β)).length ≤ 2 * φ.low.length - 1 := by
-  have mono : ∀ (P : E → Prop), (∀ β, At φ N first second c last V Q H β → P β) →
-      (S.filter fun β => decide (P β)).length ≤ 2 * φ.low.length - 1 →
-      (S.filter fun β => decide (At φ N first second c last V Q H β)).length ≤ 2 * φ.low.length - 1 :=
-    fun P h hle => Nat.le_trans (Twist.length_filter_mono S _ _ (fun β _ hβ =>
-      decide_eq_true (h β (of_decide_eq_true hβ)))) hle
-  have conv : ∀ (u v : E → E), (S.filter fun β => decide (u β = v β)).length ≤ 2 * φ.low.length - 1 →
-      (S.filter fun β => @decide (u β = v β) (Classical.propDecidable _)).length ≤ 2 * φ.low.length - 1 := by
-    intro u v h
-    refine Nat.le_trans (Nat.le_of_eq ?_) h
-    congr 1
-    apply List.filter_congr
-    intro β _
-    exact decide_eq_decide.mpr Iff.rfl
-  by_cases h1 : reduce2phi φ (V 0) = reduce2phi φ first
-  · by_cases h2 : reduce2phi φ (V 1) = reduce2phi φ second
-    · by_cases h3 : reduce2phi φ (V (N - 1)) = reduce2phi φ last
-      · have h4 : ∃ i, i + 2 < N ∧ reduce2phi φ (V (i + 2)) ≠
-            add (mul (reduce2phi φ (V (i + 1))) (reduce2phi φ (V i))) (reduce2phi φ c) := by
-          apply Classical.byContradiction
-          intro hno
-          exact hbad ⟨h1, h2, fun i hi => Classical.byContradiction fun h => hno ⟨i, hi, h⟩, h3⟩
-        obtain ⟨i, hi, hne⟩ := h4
-        exact mono _ (fun β h => h.step i hi) (conv _ _ (row_points φ p hp hp' hinj
-          ⟨(hV _).1, (hV _).1, (hQ _).1, hc.1, (hV _).1, (hH i).1, (hV _).2, (hV _).2, (hQ _).2, hc.2, (hV _).2, (hH i).2⟩
-          hne S hS))
-      · exact mono _ (fun β h => h.last) (conv _ _ (ends_points φ p (by omega) hinj (hV _) hl h3 S hS))
-    · exact mono _ (fun β h => h.second) (conv _ _ (ends_points φ p (by omega) hinj (hV _) hs h2 S hS))
-  · exact mono _ (fun β h => h.first) (conv _ _ (ends_points φ p (by omega) hinj (hV _) hf h1 S hS))
-
 end Points
 
-#assert_std_axioms product_of_identity row_points chain_points
+#assert_std_axioms product_of_identity row_points
 
 end Dsig.LastProof

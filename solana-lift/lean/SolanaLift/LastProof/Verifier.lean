@@ -2,13 +2,15 @@
 import SolanaLift.LastProof.Field
 
 /-!
-# `SolanaLift.LastProof.Verifier` — the check of a last proof, as one sBPF program for a plan
+# `SolanaLift.LastProof.Verifier` — the functions and the common parts of the program that checks a last proof
 
-The one account of the instruction holds, from byte `64` of its data, the statement (four elements of `GF(2^192)`: the run's first value,
-its second, the constant, its last) and after it the proof, laid out as `Plan` says. The program returns when the proof is good and
-ends with a fault otherwise. It keeps its work in the heap and writes nothing to the account.
+The transcript, the trees, the rounds of a sum-check, the cells' check and the opening, as sBPF. `SolanaLift.LastProof.Wired` puts the
+whole check together from them.
 
-**The transcript** is one digest `s`. It starts as the plan's name. Taking in bytes makes it `sha256(s ‖ bytes)`, and a challenge drawn with
+The one account of the instruction holds, from byte `64` of its data, the statement and after it the proof, laid out as `Plan` says. The
+program returns when the proof is good and ends with a fault otherwise. It keeps its work in the heap and writes nothing to the account.
+
+**The transcript** is one digest `s`. It starts as the name of the plan and the circuit. Taking in bytes makes it `sha256(s ‖ bytes)`, and a challenge drawn with
 nothing taken in between makes it `sha256(s)`. The trees are of SHA-256 too: Solana charges it as it charges Keccak, and a prover's
 processor has instructions for it. A challenge in `E` is six fields of 40 bits of `s`, each modulo `p`: no value of
 a coordinate is likelier than `(1 + 2^-9) / p`.
@@ -137,28 +139,6 @@ def roundF (d : Nat) : Code :=
     ((List.range (d - 2)).reverse.flatMap fun i => [call3 fAdd claim claim (c (i + 1)), call3 fMul claim claim r]) ++
     [call3 fAdd claim claim t, call3 fMul claim claim r, call3 fAdd claim claim (c 0)]
 
-/-- `fWord`: `r1 := Σ bit_i β^i` over the 192 bits of the element of `GF(2^192)` at `r2`, from the powers of `β` below the 32nd at `r3` and
-the 32nd at `r4`. Thirty-two bits at a time, the highest first: each is a sum of at most 32 residues a coordinate, kept in six registers, and
-between two of them the sum so far is multiplied by `β^32`. -/
-def wordF : Code :=
-  let acc : Nat → Reg := fun l => if l < 3 then UInt8.ofNat l else UInt8.ofNat (3 + l)
-  -- the frame: where the result goes, the bits, the powers, `β^32`; then the element of the 32 bits in hand
-  let temp : Int16 := -56
-  .seq (.ops [st64 fp (-8) r1, st64 fp (-16) r2, st64 fp (-24) r3, st64 fp (-32) r4]) <|
-  .all <| (List.range 6).reverse.map fun j =>
-    .seq (.ops ([ld64 r4 fp (-16), ld32 r4 r4 (i16 (4 * j)), ld64 r3 fp (-24)] ++ (List.range 6).map fun l => movi (acc l) 0)) <|
-    .seq (.unless ⟨.eq, r4, .imm 0⟩ <| .loop
-      (.seq [mov r9 r4, andi r9 1] <|
-       .seq (.unless ⟨.eq, r9, .imm 0⟩ (.ops <| (List.range 6).flatMap fun l => [ld32 r9 r3 (i16 (4 * l)), add (acc l) r9]))
-        [rsh r4 1, addi r3 24])
-      ⟨.ne, r4, .imm 0⟩) <|
-    .seq (.ops <| (List.range 6).flatMap fun l => [modp (acc l), st32 fp (temp + i16 (4 * l)) (acc l)]) <|
-    if j = 5 then
-      .ops ([ld64 r1 fp (-8)] ++ (List.range 3).flatMap fun i => [ld64 r0 fp (temp + 8 * i16 i), st64 r1 (i16 (8 * i)) r0])
-    else
-      .seq [ld64 r1 fp (-8), mov r2 r1, ld64 r3 fp (-32)] <| .seq (.call fMul) <|
-      .seq [ld64 r1 fp (-8), mov r2 r1, mov r3 fp, addi r3 (-56)] (.call fAdd)
-
 def powMod (b e : Nat) : Nat := Id.run do
   let mut (r, b, e) := (1, b % prime, e)
   while e > 0 do
@@ -188,10 +168,15 @@ def rootPowerF : Code :=
 structure Build where
   code : Array Code := #[]
   next : Nat := heap + 128
+  /-- Log the units left at each `mark`, which a program for measuring does. -/
+  marks : Bool := false
 
 abbrev Gen := StateM Build
 
 def put (c : Code) : Gen Unit := modify fun b => { b with code := b.code.push c }
+
+/-- The end of a part of the check: `sol_log_compute_units_` in a program for measuring, nothing in any other. -/
+def mark : Gen Unit := do if (← get).marks then put (.ops [.callSyscall 0x52ba5096])
 
 /-- Room for `n` elements of `E`. -/
 def room (n : Nat) : Gen Nat := modifyGet fun b => (b.next, { b with next := b.next + 24 * n })
@@ -258,7 +243,6 @@ def eqPowersExt (one z xb count : Nat) : Gen Nat := do
 
 def accountData : Nat := 0x400000060
 def statementAt : Nat := accountData + 64
-def proofAt : Nat := statementAt + 96
 
 /-- What `fQueries + i` finds and leaves in the heap. -/
 structure Places where
@@ -273,18 +257,36 @@ structure Places where
   /-- The rows' nodes, for `fMerge`. -/
   nodes : Nat
 
+/-- The tree of the circuit's words: its commitment in the program, and room for the rows' nodes in it. -/
+structure Second where
+  cap : Nat
+  nodes : Nat
+
 /-- The rows of round `i`, whose part of the proof is at `at_`: a byte a row, the number of the draw it answers, then the rows, each with
 its own siblings. The places are drawn first, eight to a digest. A row's place with its number is more than that of the row before, so
 the rows are the drawn ones, in the one order that has their places increasing. Each row: its digest, to its node; its own path; its
 combination; its point. In the last round the combination is compared with the polynomial that was sent, at `final`. Then the nodes
-climb together to the commitment at `cap`. -/
-def queriesF (p : Plan) (i cap at_ final : Nat) (w : Places) : Code :=
+climb together to the commitment at `cap`.
+
+The first round reads two trees at the same places. Symbols `27 .. 31` and `59 .. 63` of a row are the circuit's words', a leaf of the
+tree `second`, and the others are a leaf of the prover's; the row's siblings in the one are followed by those in the other, and the
+nodes of the one climb before those of the other. -/
+def queriesF (p : Plan) (i cap at_ final : Nat) (w : Places) (second : Option Second) : Code :=
   let r := p.rounds[i]!
   let len := p.rowBytes i
   let own := Plan.own r
   let last := i + 1 = p.rounds.length
-  -- the row's node, at `d`
-  let node (d : Reg) : List Insn := [mov d r7, muli d 40, const r0 (.ofNat w.nodes), add d r0]
+  -- the row's node among those at `nodes`, at `d`
+  let nodeOf (nodes : Nat) (d : Reg) : List Insn := [mov d r7, muli d 40, const r0 (.ofNat nodes), add d r0]
+  let node := nodeOf w.nodes
+  -- the digest of two pieces of the row, `count` bytes each, to the row's node among those at `nodes`
+  let halves (nodes first second count : Nat) : Code := .seq (.ops (nodeOf nodes r3 ++
+    [addi r3 8, const r1 (.ofNat slices), mov r0 r6, addi r0 (Int32.ofNat first), st64 r1 0 r0, mov r0 r6, addi r0 (Int32.ofNat second),
+      st64 r1 16 r0, movi r0 (Int32.ofNat count), st64 r1 8 r0, st64 r1 24 r0, movi r2 2])) callHash
+  -- the node among those at `nodes` climbs `levels` by the siblings `from_` bytes into the row's part of the proof, and is given its place
+  let climb (nodes levels from_ : Nat) : Code := .all
+    [ .seq ([mov r1 r8, mov r2 r6, addi r2 (Int32.ofNat from_), movi r3 (Int32.ofNat levels)] ++ nodeOf nodes r4 ++ [addi r4 8]) (.call fPath),
+      .ops (nodeOf nodes r1 ++ [mov r0 r8, rsh r0 (Int32.ofNat levels), st64 r1 0 r0]) ]
   .seq [movi r7 0] <|
   .seq (.loop (.all
     [ .ops [mov r0 r7, andi r0 7], .unless ⟨.ne, r0, .imm 0⟩ (.call fNext),
@@ -296,10 +298,15 @@ def queriesF (p : Plan) (i cap at_ final : Nat) (w : Places) : Code :=
   .seq (.loop (.all
     [ .ops [const r1 (.ofNat at_), add r1 r7, ld8 r1 r1 0], require ⟨.lt, r1, .imm (Int32.ofNat r.t)⟩,
       .ops [lsh r1 3, const r0 (.ofNat w.drawn), add r1 r0, ld64 r8 r1 0], require ⟨.gt, r8, .reg r9⟩,
-      .ops ([mov r9 r8, rsh r8 8] ++ node r3 ++
-        [addi r3 8, const r1 (.ofNat slices), st64 r1 0 r6, const r0 (.ofNat len), st64 r1 8 r0, movi r2 1]), callHash,
-      .seq ([mov r1 r8, mov r2 r6, addi r2 (Int32.ofNat len), movi r3 (Int32.ofNat own)] ++ node r4 ++ [addi r4 8]) (.call fPath),
-      .ops (node r1 ++ [mov r0 r8, rsh r0 (Int32.ofNat own), st64 r1 0 r0]),
+      .ops [mov r9 r8, rsh r8 8],
+      (match second with
+      | none => .seq (.ops (node r3 ++
+          [addi r3 8, const r1 (.ofNat slices), st64 r1 0 r6, const r0 (.ofNat len), st64 r1 8 r0, movi r2 1])) callHash
+      | some _ => halves w.nodes 0 128 108),
+      climb w.nodes own len,
+      (match second with
+      | none => .ops []
+      | some f => .seq (halves f.nodes 108 236 20) (climb f.nodes p.ownFixed (len + 32 * own))),
       .ops [mov r1 r7, muli r1 24, const r0 (.ofNat w.values), add r1 r0, mov r2 r6, const r3 (.ofNat w.table)],
       if i = 0 then .seq [movi r4 (Int32.ofNat (2 ^ r.k / 4))] (.call fDotBase)
       else .seq [st64 fp (-8) r1, mov r2 r6, movi r3 (Int32.ofNat (2 ^ r.k))] <| .seq (.call fCanon)
@@ -311,41 +318,65 @@ def queriesF (p : Plan) (i cap at_ final : Nat) (w : Places) : Code :=
         .seq [mov r1 r7, muli r1 24, const r0 (.ofNat w.values), add r1 r0] <|
         .all <| (List.range 3).map fun j => .seq [ld64 r0 r1 (i16 (8 * j)), ld64 r3 fp (-40 + 8 * i16 j)] (require ⟨.eq, r0, .reg r3⟩)
       else .ops [],
-      .ops [addi r6 (Int32.ofNat (len + Plan.pathBytes r)), addi r7 1] ])
+      .ops [addi r6 (Int32.ofNat (len + p.pathBytes i)), addi r7 1] ])
     ⟨.ne, r7, .imm (Int32.ofNat r.t)⟩) <|
-  .seq [const r1 (.ofNat w.nodes), const r2 (.ofNat (w.nodes + 40 * r.t)), movi r3 (Int32.ofNat r.m), const r4 (.ofNat cap)] (.call fMerge)
+  let merge (nodes levels cap : Nat) : Code :=
+    .seq [const r1 (.ofNat nodes), const r2 (.ofNat (nodes + 40 * r.t)), movi r3 (Int32.ofNat levels), const r4 (.ofNat cap)] (.call fMerge)
+  match second with
+  | none => merge w.nodes r.m cap
+  | some f => .seq (merge w.nodes r.m cap) (merge f.nodes p.fixed.m f.cap)
 
-/-- The whole check. The functions of the queries come out beside it, and where the products of three end. -/
-def mainG (p : Plan) (name : List UInt64) : Gen (List Code × Nat) := do
-  let n := p.n
-  let k := p.k
+/-- What the parts of the check share: `1` and `0`, the point drawn on the commitment, the table's value sent for it, and `β`. -/
+structure Begun where
+  one : Nat
+  naught : Nat
+  zeta : Nat
+  ood : Nat
+  beta : Nat
+
+/-- The transcript from the name `name`, the `len` bytes of the statement and the commitment, to `β`. The proof is at `pr`. -/
+def startG (p : Plan) (name : List UInt64) (len pr : Nat) : Gen Begun := do
   let one ← constant 1
   let naught ← constant 0
-  put (.ops [const r1 (.ofNat pool), const r0 (.ofNat (proofAt + p.bytes)), st64 r1 0 r0])
-  -- The statement and the commitment.
+  put (.ops [const r1 (.ofNat pool), const r0 (.ofNat (pr + p.bytes)), st64 r1 0 r0])
   put (.ops (const r1 (.ofNat state) :: (name.zipIdx.flatMap fun (v, i) => [const r0 v, st64 r1 (i16 (8 * i)) r0])))
-  take statementAt 96
-  let cap0 := proofAt
-  take cap0 (32 <<< (p.rounds[0]!).cap)
-  let zeta0 ← room 1
-  challengeTo zeta0
-  let oodAt := proofAt + (32 <<< (p.rounds[0]!).cap)
-  canonical oodAt 1
-  take oodAt 24
+  take statementAt len
+  let cap := 32 <<< (p.rounds[0]!).cap
+  take pr cap
+  let zeta ← room 1
+  challengeTo zeta
+  canonical (pr + cap) 1
+  take (pr + cap) 24
   let beta ← room 1
   challengeTo beta
-  -- The cells.
+  return ⟨one, naught, zeta, pr + cap, beta⟩
+
+/-- `Σ γ^i v_i`, at `d`: Horner, the last first. -/
+def combineTo (d gamma : Nat) (values : List Nat) : Gen Unit := do
+  let last :: rest := values.reverse | return
+  copyTo d last
+  for v in rest do
+    mulTo d d gamma
+    addTo d d v
+
+/-- The rounds of a sum-check at `at_`, `count` elements each, whose polynomials the function `f` reads: the challenges, to `z`, and the
+claim at `claim` as it ends. -/
+def roundsG (f at_ rounds count claim z : Nat) : Gen Unit := do
+  for i in [0:rounds] do
+    take (at_ + 24 * count * i) (24 * count)
+    challengeTo (z + 24 * i)
+    at3 f claim (at_ + 24 * count * i) (z + 24 * i)
+
+/-- The cells' check, from the claim zero at `claim`: its point, and where the table's value there lies. -/
+def cellsG (p : Plan) (s : Begun) (pr claim : Nat) : Gen (Nat × Nat) := do
+  let n := p.n
   let tau ← room n
   for i in [0:n] do drawTo (tau + 24 * i)
-  let claim ← room 1
-  copyTo claim naught
+  copyTo claim s.naught
   let z ← room n
-  let cells := proofAt + p.cellsAt
+  let cells := pr + p.cellsAt
   canonical cells (6 * n + 1)
-  for i in [0:n] do
-    take (cells + 144 * i) 144
-    challengeTo (z + 24 * i)
-    at3 fRound6 claim (cells + 144 * i) (z + 24 * i)
+  roundsG fRound6 cells n 6 claim z
   let t1 := cells + 144 * n
   take t1 24
   -- `eq(τ, z) t (t - 1) (t - 2) (t - 3) (t - 4)`
@@ -355,80 +386,45 @@ def mainG (p : Plan) (name : List UInt64) : Gen (List Code × Nat) := do
   for j in [1:5] do
     subTo u t1 (← constant j)
     mulTo v v u
-  let eqz ← eqOf one tau z n
+  let eqz ← eqOf s.one tau z n
   mulTo v v eqz
   same v claim
-  -- The rows, at `beta`.
-  let rho ← room k
-  challengeTo rho
-  for i in [1:k] do drawTo (rho + 24 * i)
-  -- The powers of `beta` below the 32nd, and the 32nd, 64th, 128th and 192nd.
-  let powers ← room 32
-  copyTo powers one
-  for i in [1:32] do mulTo (powers + 24 * i) (powers + 24 * (i - 1)) beta
-  let b32 ← fMulNew (powers + 24 * 31) beta
-  let b64 ← fMulNew b32 b32
-  let b128 ← fMulNew b64 b64
-  let b192 ← fMulNew b128 b64
-  let power (j : Nat) : Nat := if j < 5 then powers + 24 * 2 ^ j else if j = 5 then b32 else if j = 6 then b64 else b128
-  let words ← room 4
-  for i in [0:4] do
-    put (.seq [const r1 (.ofNat (words + 24 * i)), const r2 (.ofNat (statementAt + 24 * i)), const r3 (.ofNat powers), const r4 (.ofNat b32)]
-      (.call fWord))
-  let modulus ← fAddNew b192 (powers + 24 * 7)
-  addTo modulus modulus (powers + 24 * 2)
-  addTo modulus modulus (powers + 24)
-  addTo modulus modulus one
-  copyTo claim naught
-  let r ← room k
-  let rows := proofAt + p.rowsAt
-  canonical rows (3 * k + 5)
-  for i in [0:k] do
-    take (rows + 72 * i) 72
-    challengeTo (r + 24 * i)
-    at3 fRound3 claim (rows + 72 * i) (r + 24 * i)
-  let five := rows + 72 * k
-  take five 120
-  let gamma ← room 1
-  challengeTo gamma
-  -- `eq(ρ, r)` less its part at the last two rows
-  let high ← fMulNew (rho + 24) (r + 24)
-  for i in [2:k] do
-    mulTo high high (rho + 24 * i)
-    mulTo high high (r + 24 * i)
-  let low ← eqOf one rho r 1
-  mulTo high high low
-  let sel ← eqOf one rho r k
-  subTo sel sel high
-  let s ← fMulNew five (five + 24)
-  let mq ← fMulNew modulus (five + 72)
-  addTo s s mq
-  addTo s s (words + 48)
-  subTo s s (five + 48)
-  subTo s s (five + 96)
-  mulTo s s sel
-  same s claim
-  -- One claim from the ten: Horner in `gamma`, the last first.
-  let values := [oodAt, t1, five + 24, five, five + 48, words, words + 24, words + 72, five + 72, five + 96]
-  copyTo claim values[9]!
-  for i in (List.range 9).reverse do
-    mulTo claim claim gamma
-    addTo claim claim values[i]!
-  -- The opening.
+  return (z, t1)
+
+/-- A round of the opening whose rows were read: its challenge, the point drawn on its new commitment, the rows' points and how many, and
+the variables bound before its new table. -/
+structure Batch where
+  g : Nat
+  ood : Nat
+  points : Nat
+  count : Nat
+  start : Nat
+
+/-- What the opening leaves: its last point, the claim's other side there without the weight, its batches, and the functions of its queries. -/
+structure Opened where
+  x : Nat
+  sent : Nat
+  batches : List Batch
+  queries : List Code
+
+/-- The opening of the claim at `claim`. The commitment to the table is at `cap0`, that to the circuit's words at `capAt`. -/
+def openingG (p : Plan) (pr cap0 capAt claim : Nat) : Gen Opened := do
+  let n := p.n
   let x ← room n
   let mut fs : List Code := []
   let mut cap := cap0
-  let mut batches : List (Nat × Nat × Nat × Nat × Nat) := []
+  let mut batches : List Batch := []
   let table ← room (2 ^ ((p.rounds.map (·.k)).foldl max p.fin))
   let most := (p.rounds.map (·.t)).foldl max 0
   let wvalues ← room most
   let drawn ← room ((most + 2) / 3)
   let nodes ← room ((5 * (most + 1) + 2) / 3)
+  let second : Second := ⟨capAt, ← room ((5 * ((p.rounds[0]!).t + 1) + 2) / 3)⟩
   let mut final := 0
   for i in [0:p.rounds.length] do
     let rd := p.rounds[i]!
     let start := p.bound i
-    let mut a := proofAt + p.roundAt i
+    let mut a := pr + p.roundAt i
     canonical a (2 * rd.k)
     for j in [0:rd.k] do
       take a 48
@@ -455,8 +451,10 @@ def mainG (p : Plan) (name : List UInt64) : Gen (List Code × Nat) := do
     take a 8
     put (.seq [const r1 (.ofNat state), ld64 r0 r1 0, const r2 (.ofNat (2 ^ p.grind - 1)), and r0 r2] (require ⟨.eq, r0, .imm 0⟩))
     a := a + 8
-    fs := fs ++ [queriesF p i cap a final ⟨table, wvalues, points, drawn, nodes⟩]
+    fs := fs ++ [queriesF p i cap a final ⟨table, wvalues, points, drawn, nodes⟩ (if i = 0 then some second else none)]
+    mark
     put (.call (fQueries + i))
+    mark
     if (p.rounds[i + 1]?).isSome then
       let g ← room 1
       drawTo g
@@ -469,10 +467,10 @@ def mainG (p : Plan) (name : List UInt64) : Gen (List Code × Nat) := do
       addTo acc acc value
       mulTo acc acc g
       addTo claim claim acc
-      batches := batches ++ [(g, ood, points, rd.t, p.bound (i + 1))]
+      batches := batches ++ [⟨g, ood, points, rd.t, p.bound (i + 1)⟩]
       cap := next
   -- The table that was sent, bound at the last point.
-  let finals := proofAt + p.roundAt p.rounds.length
+  let finals := pr + p.roundAt p.rounds.length
   let start := p.bound p.rounds.length
   canonical finals (2 * p.fin)
   for j in [0:p.fin] do
@@ -483,91 +481,21 @@ def mainG (p : Plan) (name : List UInt64) : Gen (List Code × Nat) := do
   put (.seq [const r1 (.ofNat table), const r2 (.ofNat (x + 24 * start)), movi r3 (Int32.ofNat p.fin)] (.call fMonomials))
   let sent ← room 1
   put (.seq [const r1 (.ofNat sent), const r2 (.ofNat final), const r3 (.ofNat table), movi r4 (Int32.ofNat (2 ^ p.fin))] (.call fDotExt))
-  -- The weight at the last point. `xb`: the pairs `(1 - x_i, 2 x_i - 1)`.
+  return ⟨x, sent, batches, fs⟩
+
+/-- The pairs `(1 - x_i, 2 x_i - 1)`. -/
+def pairsG (one x n : Nat) : Gen Nat := do
   let xb ← room (2 * n)
   for i in [0:n] do
     subTo (xb + 48 * i) one (x + 24 * i)
     subTo (xb + 48 * i + 24) (x + 24 * i) (xb + 48 * i)
-  let mut weights : Array Nat := #[]
-  weights := weights.push (← eqPowersExt one zeta0 xb n)
-  weights := weights.push (← eqOf one z x n)
-  -- Along a row: `P_m = Π_{j < m} ((1 - x_j) + x_j β^(2^j))`, the weight `β^i` of cell `i < 2^m`; kept for `m = 6, 7, 8`.
-  let along ← room 1
-  copyTo along one
-  let t ← room 1
-  let kept ← room 2
-  for j in [0:8] do
-    if j ≥ 6 then copyTo (kept + 24 * (j - 6)) along
-    mulTo t (x + 24 * j) (power j)
-    addTo t t (xb + 48 * j)
-    mulTo along along t
-  let p6 := kept
-  let p7 := kept + 24
-  -- The digits of a value or a quotient, `i < 192`: `(1 - x_7) P_7 + x_7 (1 - x_6) β^128 P_6`, where `x_9 = x_10 = 0`.
-  let digits ← fMulNew (xb + 48 * 7) p7
-  let high ← fMulNew (x + 24 * 7) (xb + 48 * 6)
-  mulTo high high b128
-  mulTo high high p6
-  addTo digits digits high
-  let first ← fMulNew (xb + 48 * 9) (xb + 48 * 10)
-  mulTo digits digits first
-  let colQ ← fMulNew digits (x + 24 * 8)
-  let colV ← fMulNew digits (xb + 48 * 8)
-  -- The digits of the carries, `i < 384`: `(1 - x_8) P_8 + x_8 (1 - x_7) β^256 P_7`, by `2, 10, 50` where `(x_9, x_10)` is `(1, 0), (0, 1), (1, 1)`:
-  -- `2 x_9 + 10 x_10 + 38 x_9 x_10`.
-  let b256 ← fMulNew b128 b128
-  let colH ← fMulNew (xb + 48 * 8) along
-  mulTo high (x + 24 * 8) (xb + 48 * 7)
-  mulTo high high b256
-  mulTo high high p7
-  addTo colH colH high
-  let planes ← fMulNew (x + 24 * 9) (x + 24 * 10)
-  mulTo planes planes (← constant 38)
-  mulTo t (x + 24 * 9) (← constant 2)
-  addTo planes planes t
-  mulTo t (x + 24 * 10) (← constant 10)
-  addTo planes planes t
-  mulTo colH colH planes
-  -- Across rows: `eq(r, ·)`, and one and two rows on.
-  let xr := x + 24 * 11
-  let eqs ← room (k + 1)
-  copyTo (eqs + 24 * k) one
-  for i in (List.range k).reverse do
-    let e ← eqOf one (r + 24 * i) (xr + 24 * i) 1
-    mulTo (eqs + 24 * i) (eqs + 24 * (i + 1)) e
-  let nr ← room k
-  for i in [0:k] do subTo (nr + 24 * i) one (r + 24 * i)
-  let nx (i : Nat) : Nat := xb + 48 * (11 + i)
-  -- `Σ_i (Π_{l < i} r_l (1 - x_l)) (1 - r_i) x_i Π_{l > i} eq_l`, over the variables from `from` on
-  let ahead (start : Nat) : Gen Nat := do
-    let d ← room 1
-    copyTo d naught
-    for i in ((List.range k).drop start).reverse do
-      -- d := r_i (1 - x_i) d + (1 - r_i) x_i eqs(i+1)
-      mulTo d d (r + 24 * i)
-      mulTo d d (nx i)
-      mulTo t (nr + 24 * i) (xr + 24 * i)
-      mulTo t t (eqs + 24 * (i + 1))
-      addTo d d t
-    return d
-  let one1 ← ahead 0
-  let two ← ahead 1
-  let lowEq ← eqOf one r xr 1
-  mulTo two two lowEq
-  let restZero ← room 1
-  copyTo restZero (nx 1)
-  for i in [2:k] do mulTo restZero restZero (nx i)
-  let row0 ← fMulNew restZero (nx 0)
-  let row1 ← fMulNew restZero xr
-  let rowLast ← fMulNew xr (xr + 24)
-  for i in [2:k] do mulTo rowLast rowLast (xr + 24 * i)
-  for (c, w) in [(colV, eqs), (colV, one1), (colV, two), (colV, row0), (colV, row1), (colV, rowLast), (colQ, eqs), (colH, eqs)] do
-    weights := weights.push (← fMulNew c w)
-  let weight ← room 1
-  copyTo weight weights[9]!
-  for i in (List.range 9).reverse do
-    mulTo weight weight gamma
-    addTo weight weight weights[i]!
+  return xb
+
+/-- The end: to the weight at `weight` of the claim the opening began with, those of its rounds; the claim at `claim` against it. `xb` is the
+pairs of the last point. Returns where the products of three end. -/
+def closingG (p : Plan) (s : Begun) (o : Opened) (xb weight claim : Nat) : Gen Nat := do
+  let n := p.n
+  let one := s.one
   -- The variables by threes, the last three last: the eight products of one of each pair.
   let threes := (n - p.bound 1) / 3
   let cubes ← room (8 * threes)
@@ -578,9 +506,9 @@ def mainG (p : Plan) (name : List UInt64) : Gen (List Code × Nat) := do
     for (q, i) in pairs.zipIdx do
       mulTo (cubes + 192 * j + 24 * i) q (at_ + 96)
       mulTo (cubes + 192 * j + 24 * (i + 4)) q (at_ + 120)
-  for (g, ood, points, count, start) in batches do
+  for ⟨g, ood, points, count, start⟩ in o.batches do
     let acc ← room 1
-    copyTo acc naught
+    copyTo acc s.naught
     let e ← room 1
     let by3 := (n - start) / 3
     for q in (List.range count).reverse do
@@ -592,22 +520,10 @@ def mainG (p : Plan) (name : List UInt64) : Gen (List Code × Nat) := do
     addTo acc acc o
     mulTo acc acc g
     addTo weight weight acc
-  mulTo sent sent weight
-  same sent claim
+  mulTo o.sent o.sent weight
+  same o.sent claim
   -- The last sibling read is the end of the account's data, whose length is the word before it.
   put (.seq [const r1 (.ofNat pool), ld64 r0 r1 0, const r1 (.ofNat accountData), ld64 r2 r1 (-8), add r2 r1] (require ⟨.eq, r0, .reg r2⟩))
-  return (fs, cubes + 192 * threes)
-
-/-- Eight little-endian words of the plan's name, padded; the digest it starts from is not hashed, being the program's own constant. -/
-def nameWords (p : Plan) : List UInt64 :=
-  -- FNV-1a in four lanes: a name, not a commitment; the program itself is what fixes the plan.
-  (List.range 4).map fun lane => p.describe.toUTF8.foldl (fun h b => (h ^^^ b.toUInt64) * 0x100000001b3) (0xcbf29ce484222325 + UInt64.ofNat lane)
-
-/-- The functions of the verifier of `p`, and the heap it uses. -/
-def verifier (p : Plan) : List Code × Nat :=
-  let ((fs, ends), b) := (mainG p (nameWords p)).run {}
-  ([.seq (.all b.code.toList) [movi r0 0], productF false, addF, subF, dotBaseF, dotExtF fMulAdd, canonF, tableF true fMul fSub, tableF false fMul fSub,
-    hornerBaseF, eqPowersF fMul (.ofNat ends), takeF, nextF, challengeF, pathF, roundF 3, roundF 2, wordF, rootPowerF, productF true, roundF 6, mergeF] ++ fs,
-    b.next - heap)
+  return cubes + 192 * threes
 
 end SolanaLift.LastProof

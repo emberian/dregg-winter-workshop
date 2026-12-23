@@ -3,7 +3,7 @@ name = "dsig-lastproof"
 version = "0.1.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
-description = "The prover of the last proof before Solana: runs of products of GF(2^192), proved over a 31-bit prime field for the program Lean writes."
+description = "The prover of the last proof before Solana: circuits of GF(2^192) gates, proved over a 31-bit prime field for the program Lean writes."
 
 [workspace]
 resolver = "2"

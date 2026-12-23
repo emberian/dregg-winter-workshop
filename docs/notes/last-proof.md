@@ -41,7 +41,7 @@ proximity bounds.
 |---|---|---|---|---|---|
 | Today's: binary, `GF(2^192)` | 55 to 77M | 61 to 84 | 194 to 300 KB | 0.4 to 2 s | ROM |
 | Today's, with products and their number cut (*estimate*) | 20 to 30M | the same: bytes set it | the same | the same | ROM |
-| **Prime field, one layer, saying "the binary check accepts"** (*estimate*) | 3 to 5M | 42 to 52 | 150 to 180 KB | 17 s of one core for the products of a batch, measured; see *The prover* | ROM |
+| **Prime field, one layer, saying "the binary check accepts"** (*estimate*; its runs and claim batch alone are measured: 1.8M units, 195 KB, see *A real batch*) | 3 to 5M | 55 and more | 195 KB and more | 67 s of one core for the steps of a batch, measured | ROM |
 | The same, two layers, the inner one hashed with Poseidon2 (*estimate*) | 1 to 1.5M | 22 to 25 | 75 to 85 KB | more | ROM, and Poseidon2 as a hash |
 | Lattice opening (OuterLab71; Akita's figures) | over 100M | 20 and more to carry it, 80 and more to compute | 59 to 76 KB | seconds | Module-SIS |
 | Lattice fold a batch (PikkuFold) with a decider now and then | 2 to 3.4M a fold, and the batch's sum-checks | 3 to 5 for the fold | 11 to 17 KB for the fold | small | Module-SIS; the decider is not built |
@@ -89,10 +89,81 @@ question, because a carry-less product is foreign to a prime field. `Dsig.LastPr
 for bits `q` and small carries `h` exactly when `v = a b + c`; the coefficients are far below the prime, so it is one equation in the extension at a
 random point, linear in committed bits on each side of one product.
 
-## The thin thread
+## The table
 
-A run `V[i+2] = V[i+1] V[i] + c` of `2^k` values of `GF(2^192)` with public ends. It is proved over `F_p[X]/(X^6 - 31)` and opened by WHIR on interleaved words, each round at `2^-128` in the
-proved Johnson regime with 20 bits of grinding (`Plan.plans_sound`), the convention of today's Common128. One transaction checks it.
+What the last proof is of is a **circuit**: rows of gates over `K192 = GF2_64[Z]/(Z^3 + Z + 1)`, the binary proofs' own field, that read their
+values by address (`Dsig.LastProof.Gate`). A row says `V = R_0 R_1 + κ + R_2 + R_3` of four values it reads and a constant word, or copies three
+words into a value, or compares two words. The steps Lean emits for a room's verifier (`TransparentRun.VOp`, the list today's check runs) compile to
+such rows, equal ones shared (`PanZk.Zkvm.LastProofSteps`, `ssq-lastproof-emit`). It is proved over `F_p[X]/(X^6 - 31)` and opened by WHIR on
+interleaved words, each round at `2^-128` in the proved Johnson regime with 20 bits of grinding (`wiredPlans_sound`).
+
+**A row** is 2,048 cells, 32 blocks of 64, each cell a digit below five, and a block is a word of `GF2_64` read modulo two. A product of `K192` is three
+identities over the integers, one a word, each three to five products of words with one quotient and its carries (`K192Row`); at `X^0`, `X^128`,
+`X^256` they are one identity of degree below 384, checked at a random point. So no change of basis stands between the binary proof's words and the
+table. Blocks 0 to 2 are the row's value, 3 to 5 the quotients, 6 to 25 the carries in base five, three digits a place and a fourth at the middle places
+of two identities.
+
+**The wiring** is the last five blocks of every row: the constant, and the four addresses one-hot by pairs of bits. It is public and fixed for a room,
+so it is not the prover's: it is committed once, in a tree whose commitment the program holds, and opened beside the prover's at the same places in the
+first round. Two sum-checks beside the cells' and the rows': the values the rows' check ended on are the words at the addresses (one sum over addresses),
+and the weights of that sum are what the one-hot cells say (one of degree 12 over rows). No lookup argument and no second commitment by the prover.
+
+**The streams.** The steps read three streams of words: what the binary proof's transcript absorbed, what it drew, and what one run hands another. A word
+of a stream is block 26 of a row, which no row's equation uses; a value read from a stream is a row that copies three. Sixteen rows are public: `1`,
+`Z`, `Z^2` and the statement's 39 words.
+
+* **Lean, proved.** `Dsig.LastProof.Wired.accepted_wired`: where the four checks pass and the opening is true of the committed table, every row holds in
+  `K192` and the public rows are the public values, or the coins fell in one of eleven cases, each counted. `LastProofSteps.Circuit.check_sound`: the
+  compiler checks its own output, and where the check holds and the rows hold, every step's program accepts the streams the table holds
+  (`TransparentRun.accepts`), the header's statement words are the public ones, and the wiring run's copies of them are the header's, which no step says.
+  `LastProofAccepted.accepted_steps` is the two together. `Multiproof.opened_paths`: the rows of a round, opened together, each have the path they would
+  have alone.
+* **Lean, the program** (`SolanaLift/LastProof`, `Wired.lean`): the whole check as sBPF, for a plan and a circuit's commitment.
+* **Rust** (`dsig-v2/crates/dsig-lastproof`): the prover; circuits of `2^6` to `2^8` rows accepted (744,934 to 849,263 units), each with a changed bit in
+  every word of the statement and about 200 places of the proof, all refused; a cell that is no digit, a value digit of the other parity, a quotient bit, a
+  carry, a public word that is not the statement's, and rows that differ from the committed ones in one address are each stopped by the check meant for
+  them; so are rows in another order, under another draw's number or sent twice.
+
+### A real batch
+
+`large`, the proof of a batch of 21 actions (Common128 at rate `2^-6`): its verifier's steps compiled by `ssq-lastproof-emit` from the shapes at
+`fe6d9a543`, 99,628 rows, so `2^17` rows and `2^28` cells; its three streams taken from the binary proof. Every row holds, the proof was made, and the
+program Lean writes for this circuit's commitment accepts it in LiteSVM.
+
+| | |
+|---|---|
+| Units, one call with the limit raised | 1,804,878 |
+| Proof | 194,641 B, 55 uploads |
+| One core at 4.0 GHz, isolated (the machine's other cores at load 20) | 66.7 s |
+| Instructions, the circuit's tree among them | 790 G |
+| Memory | 33.3 GB |
+| 8 threads of a machine at load 17 (the same room as first compiled, 99,121 rows) | 17.6 s |
+| The circuit's own tree, once a room | 14 s of one core |
+
+Of the 66.7 s: the first code and its tree 33.5 s, the cells' check 11.8 s, the second code and its tree 11.6 s, the three other sum-checks 2.1 s. Of
+the units: the rows read in the five rounds 1,027,340, the weights of the rounds and the last comparison 343,927, the weights of the claim 113,949, the
+four sum-checks 192,678, the folds 79,984, the public rows and the table that is sent 47,178. The check is more than one transaction's: cut after the
+second round's rows it is about 877,000 and 930,000 units, with 24,848 bytes of state between. That cut is not built. No time was taken on a quiet
+machine with many threads.
+
+**This is the runs and the claim batch of the binary check, not the whole of it.** The table does not yet say that the streams are the binary proof's
+transcript (its hashing), nor that the proof's opening checks: see the end of this note. Until it does, it cannot stand in for today's check.
+
+**The emitted steps are twice the machine's.** `large` has 81,832 products as Lean emits them, 66,938 after equal ones are shared; today's on-chain
+machine does 34,297, because its key maker loops and shares them in Rust and compares the result with the steps on random words. The table proves the
+steps. Rows by room, at `fe6d9a543`: small 79,465, large 99,628, huge 116,375 (`2^17` rows); open 133,075, claims 137,389, span 139,921, floor 144,375
+(`2^18`). Of these 11,000 to 17,000 a room are the copies of stream values.
+
+Not proved: WHIR's soundness over a prime field, which `accepted_wired` takes as its opening (outside this tree the mutual correlated agreement of a line
+in the Johnson regime is formalized over any field, and STIR and FRI, in ArkLib; WHIR is not); that `X^6 - 31` is irreducible; that the program computes
+`AcceptsW` (the assembler's semantics has no system calls yet); that the commitment a program holds is that of the rows Lean wrote (anyone can make it
+again). The trees' digests are 32 bytes of SHA-256.
+
+### The run that came first
+
+The first table was a run `V[i+2] = V[i+1] V[i] + c` of `2^k` values of `GF(2)[X]/(X^192 + X^7 + X^2 + X + 1)` with public ends, 1,536 cells of a
+2,048-cell row used; one transaction checked it. It is deleted with the commit that brought this section (`e64ac18ac` still has it). Its sizes, and
+the measurements of the next three sections, are of it:
 
 | Values | Units | Proof | Upload | The products alone on L1, at 1,241 |
 |---|---|---|---|---|
@@ -100,26 +171,6 @@ proved Johnson regime with 20 bits of grinding (`Plan.plans_sound`), the convent
 | 256 | 666,774 | 63,647 B | 18 tx | 0.32M |
 | 1,024 | 865,391 | 84,783 B | 24 tx | 1.27M |
 | 32,768 | 1,363,394 | 138,440 B | 39 tx | 40.7M |
-
-The units are of a statement with nearly every bit set, which costs about 10,000 more than a sparse one; the last row is 36,606 under a transaction's limit.
-A proof's length depends on the places its rows are drawn at, by a few hundred bytes.
-
-A row of the table is 2,048 cells, each a digit below five: 192 for a value, 192 for its quotient, and three for each of 384 carries. Nothing in the
-identity asks for bits, only that no coefficient reach the prime, so one check of degree six says every cell is a digit, and a carry costs three cells where it
-cost seven. The table of 32,768 products is `2^26` cells; it was `2^27`.
-
-* **Lean, proved** (`Dsig/LastProof`): the product identity over digits read modulo two; the table; both sum-checks against any prover; `accepted_run`: when
-  the checks pass and the opening is true of the committed table, the digits are a run between the public ends, or the coins fell in one of six cases whose
-  shares are bounded and sum to under `2^-170`.
-  `Multiproof.opened_paths`: the rows of a round, opened together, each have the path they would have alone.
-* **Lean, the program** (`SolanaLift/LastProof`): the field, the transcript, the paths and the whole check as sBPF, assembled and read back by trjitt's loader and verifier.
-* **Rust** (`dsig-v2/crates/dsig-lastproof`): the prover, and the runs above, each with a changed bit in 9 places of the statement and 151 of the proof, all refused;
-  tables with a cell that is no digit, or a row that is no product, are stopped by the check meant for them; so are rows in another order, under
-  another draw's number or sent twice, and siblings missing, added or moved.
-
-Not proved: WHIR's soundness over a prime field, which `accepted_run` takes as its opening; that `X^6 - 31` is irreducible; that the public factors the program
-evaluates in closed form are the extensions the theorem names; that the program computes `Accepts` (the assembler's semantics has no system calls yet).
-The trees' digests are 32 bytes of SHA-256.
 
 ### Rows opened together
 
@@ -194,15 +245,17 @@ was not measured.
 
 ## What is left for the real one
 
-1. The hashing of the binary proof in the same table: 2,500 to 3,600 permutations, about as many cells again as the products. The binary proof should then hash
-   with 12 rounds, which halves it.
-2. Wiring: which value goes where. The binary verifier is already a list of operations that Lean emits; it becomes a fixed committed column, read by a memory
-   argument. A `large` room's check has 38,105 products today, not 32,768, so one row a product is a table of `2^27` cells for the products alone and twice the
-   times above. 9,500 of them are already sums of products with one reduction, and a row holds a sum as well as a product, with one quotient and one set of
-   carries: rows, not products, are what the prover pays for.
-3. Fewer cells a row. A lookup for the carries would bring a row to 1,024 cells only with a second commitment or some 280 more rounds of sum-check on Solana
-   (*estimate*: 0.3M units), which the transaction has no room for. Digits of base ten and values packed three bits to a cell fit 1,024 cells with one
-   commitment, at a check of degree eleven, which costs the prover about what the smaller codes save (*estimate*).
-4. The check in two transactions, which opens the last two lines of the dial.
-5. Each doubling of the table costs the check some 60,000 units at the same rates (*estimate*: a node more on every path, a variable more in every row's
-   weight, and one more fold): at `2^27` cells one transaction holds the first line of the dial and not the plan in the tree.
+1. **The hashing of the binary proof in the same table.** The binary proof's transcript and trees should use the permutation at 12 rounds; today's
+   wire for L1 uses Keccak-256, 24 rounds, for both. A round over digits read modulo two: 320 cells for the sum of the two neighbouring columns with two
+   digits of carry each, 1,600 for the new state and 1,600 for its carries, 4,160 cells in all (*count, not built*). That is 25 rows a permutation, 75,000
+   rows for 3,000. The rows' check then runs over cells for those rows, and its last claims are the table at places moved by a lane's rotation. An absorbed
+   or drawn word is one block of such a row, which is why the memory is by word.
+2. **The binary proof's opening as steps.** The folds, the last polynomial and the ring switch's weight are not among the emitted steps: for proofs
+   over `GF(2^192)` Lean has them only as the Rust of `semvm/machine.rs`. They have to be written in Lean as the runs are.
+3. **The check in two transactions**, and the settlement by it: the L1 program takes a check's statement from this program's verdict where it takes it
+   from its own machine today.
+4. **Fewer rows.** The table is the emitted steps. Each loop the on-chain machine has and the Lean emitter lacks (tables of `eq` by doubling, the
+   rounds' interpolation, the links' runs) is rows to save, with its theorem; at the machine's count the steps of a room might fit `2^16` rows (*estimate*). A
+   fixed cell that switches a row's own equation off would let a stream's row hold 27 words and save the copies.
+5. **The prover.** At `2^28` cells the plan in the tree is 67 s of one core. The dial below applies: the rates `2^-2`, `2^-4` took 47% of the time
+   of the plan's at 41% more units on the run.

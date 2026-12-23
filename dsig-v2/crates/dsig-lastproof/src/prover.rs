@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The proof, in the order `SolanaLift.LastProof.Verifier.mainG` checks it.
+//! What a proof is made with: a plan, the transcript, committed codes, the cells' check and the opening, as `SolanaLift.LastProof.Verifier`
+//! checks them. [`crate::wired`] puts the proof together.
 //!
 //! What takes the time is the size of the first two codes: `2^(n + 4)` words for the table and `6 * 2^(n - 6 + 6)` for the table after
 //! the first folds. Everything else is arranged so that no pass is made over `2^n` elements of `E`: a cell is a digit below five, so a
 //! sum over the cells is a sum of small multiples, kept unreduced, and the first three rounds of the cells' check sort the pairs, fours
 //! and eights of digits into classes that share one polynomial.
 
+use crate::circuit::{BASE, ROW};
 use crate::field::{Coset, E, Fixed, P, Sum6, Transform, inverse, mul, pow, reversed, root, rows_of, sub, wide};
-use crate::run::{BASE, CARRIES, DIGITS, QUOTIENT, ROW, Run};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 
@@ -28,34 +29,54 @@ pub struct Plan {
     pub fin: usize,
     pub grind: usize,
     pub rounds: Vec<Round>,
+    /// The depth of the commitment to the circuit's words, and the levels below it that the rows climb together.
+    pub fixed: (usize, usize),
     pub bytes: usize,
-    pub name: [u64; 4],
+    /// The transcript starts from the digest of this and the circuit's commitment.
+    pub description: String,
 }
 
 impl Plan {
     pub fn read(text: &str) -> Option<Plan> {
         let mut lines = text.lines();
-        let words: Vec<&str> = lines.next()?.split_whitespace().collect();
+        let description = lines.next()?.to_string();
+        let words: Vec<&str> = description.split_whitespace().collect();
         let num = |i: usize| words.get(i).and_then(|w| w.parse::<usize>().ok());
         let mut rounds = vec![];
-        for r in words.get(7..)?.chunks(6) {
+        let fixed = words.get(7).filter(|w| **w == "fixed").and_then(|_| Some((num(8)?, num(9)?)))?;
+        for r in words.get(10..)?.chunks(6) {
             let [_, k, d, t, cap, m] = r else { return None };
             rounds.push(Round { k: k.parse().ok()?, d: d.parse().ok()?, t: t.parse().ok()?, cap: cap.parse().ok()?, m: m.parse().ok()? });
         }
         let bytes = lines.next()?.strip_prefix("bytes ")?.parse().ok()?;
-        let name: Vec<u64> = lines.next()?.strip_prefix("name ")?.split_whitespace().filter_map(|w| w.parse().ok()).collect();
-        Some(Plan { k: num(2)?, fin: num(4)?, grind: num(6)?, rounds, bytes, name: name.try_into().ok()? })
+        let (k, fin, grind) = (num(2)?, num(4)?, num(6)?);
+        Some(Plan { k, fin, grind, rounds, fixed, bytes, description })
+    }
+    /// The levels a row climbs alone, in the prover's tree of round `i` and, in the first round, in the circuit's.
+    fn own(&self, i: usize) -> (usize, usize) {
+        let r = &self.rounds[i];
+        (r.d - r.cap - r.m, if i == 0 { r.d - self.fixed.0 - self.fixed.1 } else { 0 })
     }
     /// The bytes of a row read in round `i`, and of the siblings it climbs alone by.
     pub fn row(&self, i: usize) -> (usize, usize) {
-        let r = &self.rounds[i];
-        ((if i == 0 { 4 } else { 24 }) << r.k, 32 * (r.d - r.cap - r.m))
+        let (own, fixed) = self.own(i);
+        ((if i == 0 { 4 } else { 24 }) << self.rounds[i].k, 32 * (own + fixed))
+    }
+    /// Pairs of bits of an address.
+    pub fn nch(&self) -> usize {
+        (self.k + 6) / 2
+    }
+    /// The bytes before the opening, by part: the commitment and the table's value at a random point; the cells' check; the rows'; the reads';
+    /// the wires'.
+    pub fn parts(&self) -> Vec<usize> {
+        let (n, k, nch) = (ROW + self.k, self.k, self.nch());
+        let checks = [6 * n + 1, 3 * k + 19, 2 * (k + 5) + 7, (nch + 1) * k + 4 * nch];
+        [vec![(32 << self.rounds[0].cap) + 24], checks.map(|c| 24 * c).to_vec()].concat()
     }
     /// Where the rows read in round `i` begin in the proof, at the numbers of their draws: `SolanaLift.LastProof.Plan.roundAt i` and
     /// what the round sends before its rows.
     pub fn rows_at(&self, i: usize) -> usize {
-        let n = ROW + self.k;
-        let mut at = (32 << self.rounds[0].cap) + 24 + (6 * 24 * n + 24) + (3 * 24 * self.k + 5 * 24);
+        let mut at = self.parts().iter().sum();
         for (j, r) in self.rounds.iter().enumerate().take(i + 1) {
             at += 2 * 24 * r.k + self.rounds.get(j + 1).map_or(24 << self.fin, |s| (32 << s.cap) + 24) + 8;
             if j < i {
@@ -68,38 +89,38 @@ impl Plan {
 }
 
 /// The transcript's digest and the proof so far.
-struct Wire {
-    state: [u8; 32],
-    out: Vec<u8>,
+pub(crate) struct Wire {
+    pub(crate) state: [u8; 32],
+    pub(crate) out: Vec<u8>,
 }
 
 impl Wire {
-    fn take(&mut self, bytes: &[u8]) {
+    pub(crate) fn take(&mut self, bytes: &[u8]) {
         self.state = Sha256::new().chain_update(self.state).chain_update(bytes).finalize().into();
     }
     fn next(&mut self) {
         self.state = Sha256::digest(self.state).into();
     }
-    fn challenge(&self) -> E {
+    pub(crate) fn challenge(&self) -> E {
         let mut s = [0u8; 40];
         s[..32].copy_from_slice(&self.state);
         E(std::array::from_fn(|i| ((u64::from_le_bytes(s[5 * i..5 * i + 8].try_into().unwrap()) & 0xff_ffff_ffff) % P as u64) as u32))
     }
-    fn draw(&mut self) -> E {
+    pub(crate) fn draw(&mut self) -> E {
         self.next();
         self.challenge()
     }
-    fn send(&mut self, bytes: &[u8]) {
+    pub(crate) fn send(&mut self, bytes: &[u8]) {
         self.take(bytes);
         self.out.extend(bytes);
     }
-    fn send_elements(&mut self, es: &[E]) {
+    pub(crate) fn send_elements(&mut self, es: &[E]) {
         self.send(&es.iter().flat_map(|e| e.bytes()).collect::<Vec<u8>>());
     }
 }
 
 /// `eq(point, ·)`, the first coordinate on the lowest bit.
-fn eq_table(point: &[E]) -> Vec<E> {
+pub(crate) fn eq_table(point: &[E]) -> Vec<E> {
     let mut t = vec![E::ONE];
     for r in point {
         let high: Vec<E> = t.par_iter().with_min_len(1 << 10).map(|v| *v * *r).collect();
@@ -122,11 +143,11 @@ fn eq_powers(y: u32, vars: usize) -> Vec<u32> {
     t
 }
 
-fn powers(z: E, n: usize) -> Vec<E> {
+pub(crate) fn powers(z: E, n: usize) -> Vec<E> {
     std::iter::successors(Some(z), |x| Some(*x * *x)).take(n).collect()
 }
 
-fn fold(t: &mut Vec<E>, r: E) {
+pub(crate) fn fold(t: &mut Vec<E>, r: E) {
     *t = t.par_chunks_exact(2).with_min_len(1 << 10).map(|p| p[0] + (p[1] - p[0]) * r).collect();
 }
 
@@ -134,21 +155,6 @@ fn mle(t: &[E], point: &[E]) -> E {
     let mut t = t.to_vec();
     point.iter().for_each(|r| fold(&mut t, *r));
     t[0]
-}
-
-/// The multilinear extension of a table of digits at `point`.
-fn mle_digits(table: &[u8], point: &[E]) -> E {
-    let l = point.len().min(12);
-    let (lo, hi) = (eq_table(&point[..l]), eq_table(&point[l..]));
-    table
-        .par_chunks_exact(1 << l)
-        .zip(&hi)
-        .map(|(cells, h)| {
-            let mut s = Sum6::default();
-            cells.iter().zip(&lo).for_each(|(d, e)| s.add(e, *d as u64));
-            s.value() * *h
-        })
-        .sum()
 }
 
 /// `a[i + half] -= a[i]` for each `i` whose bit `half` is clear, for the bits from `half` up to `len`.
@@ -184,12 +190,13 @@ fn bytes_of(row: &[u32]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(row.as_ptr().cast(), 4 * row.len()) }
 }
 
-/// A table committed row by row of its codewords.
-struct Committed {
+/// Words of a table's code, committed row by row.
+pub struct Committed {
     /// The code's point `j + cosets t` is the `t`-th of coset `j`. Symbol `w` of its row lies at `(j words + w) dim + t'`, for `t'` the
     /// `log` bits of `t` reversed: word by word, as the transforms give them.
     rows: Vec<u32>,
-    words: usize,
+    /// Which words of the code they are, in the order a leaf has their symbols.
+    which: Vec<usize>,
     log: usize,
     cosets: usize,
     /// The nodes of each depth, the leaves' digests first, each depth in the order `place` gives.
@@ -201,9 +208,13 @@ struct Committed {
 impl Committed {
     /// `table` has `coords` words an entry. Word `c + coords b` is the code word of coordinate `c` of the entries whose first `r.k`
     /// variables are `b`; a row has one symbol of each.
-    fn new(table: impl Fn(usize, usize) -> u32 + Sync, vars: usize, coords: usize, r: &Round) -> Committed {
-        let log = vars - r.k;
-        let (dim, words, cosets) = (1usize << log, coords << r.k, 1usize << (r.d - log));
+    pub(crate) fn new(table: impl Fn(usize, usize) -> u32 + Sync, vars: usize, coords: usize, r: &Round) -> Committed {
+        Committed::of((0..coords << r.k).collect(), |w, j| table(w / coords + (j << r.k), w % coords), vars - r.k, r.d, r.cap)
+    }
+    /// The words `which` of a code of dimension `2^log` on `2^d` points, entry `j` of word `w` being `entry(w, j)`; the commitment is the
+    /// tree's nodes at depth `cap`.
+    pub(crate) fn of(which: Vec<usize>, entry: impl Fn(usize, usize) -> u32 + Sync, log: usize, d: usize, cap: usize) -> Committed {
+        let (dim, words, cosets) = (1usize << log, which.len(), 1usize << (d - log));
         let mut spent = [0f64; 4];
         let mut clock = std::time::Instant::now();
         let mut lap = |part: usize| {
@@ -212,23 +223,22 @@ impl Committed {
         };
         // Eight words at a time, whose entries lie together.
         let mut coef = vec![vec![0u32; dim]; words];
-        coef.par_chunks_mut(8).enumerate().for_each(|(g, group)| {
+        coef.par_chunks_mut(8).zip(which.par_chunks(8)).for_each(|(group, which)| {
             for j in 0..dim {
-                for (o, a) in group.iter_mut().enumerate() {
-                    let w = 8 * g + o;
-                    a[j] = table(w / coords + (j << r.k), w % coords);
+                for (a, w) in group.iter_mut().zip(which) {
+                    a[j] = entry(*w, j);
                 }
             }
             group.iter_mut().for_each(|a| coefficients(a));
         });
         let transform = Transform::new(log);
-        let mut rows = vec![0u32; words << r.d];
-        let mut leaves = vec![[0u8; 32]; 1 << r.d];
+        let mut rows = vec![0u32; words << d];
+        let mut leaves = vec![[0u8; 32]; 1 << d];
         lap(0);
         // The code's points are the cosets of the roots of order `dim`: the values on each are one transform of that size.
         const SPAN: usize = 64;
         for (j, (rows, leaves)) in rows.chunks_exact_mut(dim * words).zip(leaves.chunks_exact_mut(dim)).enumerate() {
-            let coset = Coset::new(pow(root(r.d), j as u64), log);
+            let coset = Coset::new(pow(root(d), j as u64), log);
             rows.par_chunks_exact_mut(dim).zip(&coef).for_each(|(v, c)| transform.run(c, &coset, v));
             lap(1);
             let rows = &*rows;
@@ -245,7 +255,7 @@ impl Committed {
         }
         // Two nodes under one differ in the coset's lowest bit while cosets are left, and then in the highest bit of their place.
         let mut tree = vec![leaves];
-        while tree.last().unwrap().len() > 1 << r.cap {
+        while tree.last().unwrap().len() > 1 << cap {
             let below = tree.last().unwrap();
             let group = if below.len() > dim { 2 * dim } else { below.len() };
             let up = below
@@ -258,7 +268,7 @@ impl Committed {
             tree.push(up);
         }
         lap(3);
-        Committed { rows, words, log, cosets, tree, spent }
+        Committed { rows, which, log, cosets, tree, spent }
     }
     /// Where node `i` of depth `l` from the leaves lies in `tree[l]`.
     fn place(&self, l: usize, i: usize) -> usize {
@@ -270,23 +280,26 @@ impl Committed {
             reversed(i, self.log - (l - e))
         }
     }
-    fn root(&self) -> Vec<u8> {
+    pub fn root(&self) -> Vec<u8> {
         let top = self.tree.len() - 1;
         (0..self.tree[top].len()).flat_map(|i| self.tree[top][self.place(top, i)]).collect()
     }
-    /// The rows at `places`, each followed by the siblings of the first `own` levels of its path, to `out`. To `pool`, the siblings read
-    /// when their nodes then climb together to the commitment: `Dsig.LastProof.Multiproof.readAll`. A node at an even place followed by
-    /// the node at the next place needs none.
-    fn open(&self, places: &[usize], own: usize, out: &mut Vec<u8>, pool: &mut Vec<u8>) {
-        let dim = 1usize << self.log;
-        for i in places {
-            let at = self.place(0, *i);
-            let row: Vec<u32> = (0..self.words).map(|w| self.rows[((at >> self.log) * self.words + w) * dim + at % dim]).collect();
-            out.extend(bytes_of(&row));
-            for (l, level) in self.tree[..own].iter().enumerate() {
-                out.extend(level[self.place(l, (i >> l) ^ 1)]);
-            }
+    /// The symbols of row `i`, each to its word's place in `row`.
+    fn row(&self, i: usize, row: &mut [u32]) {
+        let (dim, at) = (1usize << self.log, self.place(0, i));
+        for (s, w) in self.which.iter().enumerate() {
+            row[*w] = self.rows[((at >> self.log) * self.which.len() + s) * dim + at % dim];
         }
+    }
+    /// The siblings of the first `own` levels of the path of row `i`.
+    fn path(&self, i: usize, own: usize, out: &mut Vec<u8>) {
+        for (l, level) in self.tree[..own].iter().enumerate() {
+            out.extend(level[self.place(l, (i >> l) ^ 1)]);
+        }
+    }
+    /// The siblings read when the nodes `own` levels above the rows at `places` climb together to the commitment:
+    /// `Dsig.LastProof.Multiproof.readAll`. A node at an even place followed by the node at the next place needs none.
+    fn together(&self, places: &[usize], own: usize, pool: &mut Vec<u8>) {
         let mut nodes: Vec<usize> = places.iter().map(|i| i >> own).collect();
         for (l, level) in self.tree.iter().enumerate().take(self.tree.len() - 1).skip(own) {
             let mut above = vec![];
@@ -397,7 +410,7 @@ fn by_class(table: &[u8], g: usize, point: &[E]) -> Vec<E> {
 
 /// The cells' check: `Σ_x eq(tau, x) Z(T(x)) = 0`. Returns its point and the table's value there. The first `sorted` rounds are made by
 /// classes, which a table of digits allows; a table with a cell that is no digit is given `sorted = 0`.
-fn cells(table: &[u8], tau: &[E], sorted: usize, wire: &mut Wire) -> (Vec<E>, E) {
+pub(crate) fn cells(table: &[u8], tau: &[E], sorted: usize, wire: &mut Wire) -> (Vec<E>, E) {
     let n = tau.len();
     let mut z: Vec<E> = vec![];
     // `eq` of the coordinates bound so far.
@@ -461,191 +474,51 @@ fn cells(table: &[u8], tau: &[E], sorted: usize, wire: &mut Wire) -> (Vec<E>, E)
     (z, t[0])
 }
 
-/// Which of a row's three sums cell `c` stands in (the value's, the quotient's, twice the carries'), by which power of `beta` and which
-/// number.
-fn column(c: usize) -> Option<(usize, usize, u32)> {
-    if c < 192 {
-        Some((0, c, 1))
-    } else if (QUOTIENT..QUOTIENT + 192).contains(&c) {
-        Some((1, c - QUOTIENT, 1))
-    } else if c >= CARRIES && c % CARRIES < 384 {
-        Some((2, c % CARRIES, 2 * BASE.pow((c / CARRIES - 1) as u32)))
-    } else {
-        None
-    }
-}
-
-struct Clock<'a> {
-    told: &'a mut dyn FnMut(&str, f64),
-    last: std::time::Instant,
+pub(crate) struct Clock<'a> {
+    pub(crate) told: &'a mut dyn FnMut(&str, f64),
+    pub(crate) last: std::time::Instant,
 }
 
 impl Clock<'_> {
-    fn part(&mut self, name: &str) {
+    pub(crate) fn part(&mut self, name: &str) {
         (self.told)(name, self.last.elapsed().as_secs_f64());
         self.last = std::time::Instant::now();
     }
-    fn within(&mut self, c: &Committed) {
+    pub(crate) fn within(&mut self, c: &Committed) {
         for (part, s) in [" words to coefficients", " transforms", " rows and their digests", " tree"].iter().zip(c.spent) {
             (self.told)(part, s);
         }
     }
 }
 
-/// The run's proof under `plan`, for the program Lean wrote for the same plan.
-pub fn prove(plan: &Plan, run: &Run) -> Vec<u8> {
-    prove_timed(plan, run, &mut |_, _| ())
+/// A round of the sum-check of `Σ_x f(x) w(x)`: its polynomial's coefficients of `1` and `X^2`.
+pub(crate) fn round2(f: &[E], w: &[E]) -> [E; 2] {
+    (0..f.len() / 2)
+        .into_par_iter()
+        .with_min_len(1 << 10)
+        .map(|i| [f[2 * i] * w[2 * i], (f[2 * i + 1] - f[2 * i]) * (w[2 * i + 1] - w[2 * i])])
+        .reduce(|| [E::ZERO; 2], |a, b| [a[0] + b[0], a[1] + b[1]])
 }
 
-/// As `prove`; `told` is given each part as it ends, and the seconds it took. A part whose name starts with a space is within the part
-/// told after it.
-pub fn prove_timed(plan: &Plan, run: &Run, told: &mut dyn FnMut(&str, f64)) -> Vec<u8> {
-    prove_in(plan, run, told, &|drawn| drawn.sort())
-}
+/// The order the rows of a round are sent in, from the drawn `(place, number of the draw)`.
+pub(crate) type Order<'a> = &'a dyn Fn(&mut Vec<(usize, usize)>);
 
-/// As `prove_timed`, with the rows of each round sent in the order `order` leaves the drawn `(place, number of the draw)` in. The program
-/// takes one order, that of `sort`: in any other the rows and every sibling are still the tree's, and the claims they make are combined
-/// with other powers of the round's challenge.
-pub fn prove_in(plan: &Plan, run: &Run, told: &mut dyn FnMut(&str, f64), order: &dyn Fn(&mut Vec<(usize, usize)>)) -> Vec<u8> {
-    let mut clock = Clock { told, last: std::time::Instant::now() };
-    let (k, n) = (plan.k, ROW + plan.k);
-    assert_eq!(run.table.len(), 1 << n);
-    assert!(DIGITS == 3 && plan.rounds[0].k <= 6);
-    let table = &run.table[..];
-    let rows = 1usize << k;
-    let mut wire = Wire { state: plan.name.map(u64::to_le_bytes).concat().try_into().unwrap(), out: vec![] };
-
-    wire.take(&run.statement());
-    let mut tree = Committed::new(|x, _| table[x] as u32, n, 1, &plan.rounds[0]);
-    wire.send(&tree.root());
-    clock.within(&tree);
-    clock.part("the table's code and tree");
-    let zeta0 = powers(wire.challenge(), n);
-    let ood = mle_digits(table, &zeta0);
-    wire.send_elements(&[ood]);
-    let beta = wire.challenge();
-    clock.part("its value at a random point");
-
-    // The cells.
-    let tau: Vec<E> = (0..n).map(|_| wire.draw()).collect();
-    let sorted = if table.iter().all(|d| (*d as u32) < BASE) { 3 } else { 0 };
-    let (z, _) = cells(table, &tau, sorted, &mut wire);
-    clock.part("the cells' check");
-
-    // The rows, at `beta`.
-    let mut rho = vec![wire.challenge()];
-    (1..k).for_each(|_| rho.push(wire.draw()));
-    let betas: Vec<E> = std::iter::successors(Some(E::ONE), |x| Some(*x * beta)).take(512).collect();
-    let word = |w: &[u64; 3]| (0..192).filter(|i| w[i / 64] >> (i % 64) & 1 == 1).map(|i| betas[i]).sum::<E>();
-    let modulus = betas[192] + betas[7] + betas[2] + betas[1] + E::ONE;
-    let parts: Vec<[E; 3]> = table
-        .par_chunks_exact(1 << ROW)
-        .map(|cells| {
-            let mut sums = [Sum6::default(); 3];
-            for (c, d) in cells.iter().enumerate().filter(|(_, d)| **d != 0) {
-                if let Some((p, i, by)) = column(c) {
-                    sums[p].add(&betas[i], *d as u64 * by as u64);
-                }
-            }
-            sums.map(|s| s.value())
-        })
-        .collect();
-    let value: Vec<E> = parts.iter().map(|p| p[0]).collect();
-    let ahead = |s: usize| (0..rows).map(|r| if r + s < rows { value[r + s] } else { E::ZERO }).collect::<Vec<E>>();
-    let mut r = vec![];
-    let mut five = [ahead(1), value.clone(), ahead(2), parts.iter().map(|p| p[1]).collect(), parts.iter().map(|p| p[2]).collect()];
-    let mut s: Vec<E> = eq_table(&rho).into_iter().enumerate().map(|(i, e)| if i + 2 < rows { e } else { E::ZERO }).collect();
-    let constant = word(&run.constant);
-    for _ in 0..k {
-        let mut c = [E::ZERO; 3];
-        for i in 0..s.len() / 2 {
-            let at = |t: &[E]| (t[2 * i], t[2 * i + 1] - t[2 * i]);
-            let (s0, ds) = at(&s);
-            let [(a0, da), (b0, db), (w0, dw), (q0, dq), (h0, dh)] = std::array::from_fn(|j| at(&five[j]));
-            let g0 = a0 * b0 + modulus * q0 + constant - w0 - h0;
-            let g1 = a0 * db + da * b0 + modulus * dq - dw - dh;
-            let g2 = da * db;
-            c[0] = c[0] + s0 * g0;
-            c[1] = c[1] + s0 * g2 + ds * g1;
-            c[2] = c[2] + ds * g2;
-        }
-        wire.send_elements(&c);
-        let x = wire.challenge();
-        r.push(x);
-        fold(&mut s, x);
-        five.iter_mut().for_each(|t| fold(t, x));
-    }
-    wire.send_elements(&five.each_ref().map(|t| t[0]));
-    let gamma = wire.challenge();
-    clock.part("the rows' check");
-
-    // One linear function of the table for all its claims. It is a sum of three products of a function of a cell's first six bits and a
-    // function of the rest: `eq` at the random point, `eq` at `z`, and the rows' sums, whose weight along a row is a power of `beta`.
-    let g: Vec<E> = std::iter::successors(Some(E::ONE), |x| Some(*x * gamma)).take(10).collect();
-    let er = eq_table(&r);
-    // The weights of the value, the quotient and the carries, row by row.
-    let across: [Vec<E>; 3] = {
-        let v = (0..rows)
-            .map(|x| {
-                let mut w = g[2] * er[x];
-                if x >= 1 {
-                    w = w + g[3] * er[x - 1];
-                }
-                if x >= 2 {
-                    w = w + g[4] * er[x - 2];
-                }
-                for (at, j) in [(0, 5), (1, 6), (rows - 1, 7)] {
-                    if x == at {
-                        w = w + g[j];
-                    }
-                }
-                w
-            })
-            .collect();
-        [v, er.iter().map(|e| g[8] * *e).collect(), er.iter().map(|e| g[9] * *e).collect()]
-    };
-    let k0 = plan.rounds[0].k;
-    let mut lows: [Vec<E>; 3] = [eq_table(&zeta0[..k0]), eq_table(&z[..k0]), betas[..1 << k0].to_vec()];
-    let highs: [Vec<E>; 3] = [
-        eq_table(&zeta0[k0..]),
-        eq_table(&z[k0..]).par_iter().map(|e| *e * g[1]).collect(),
-        (0..1usize << (n - k0))
-            .into_par_iter()
-            .map(|x| match column(x % (1 << (ROW - k0)) << k0) {
-                Some((p, i, by)) => (across[p][x >> (ROW - k0)] * betas[i]).scale(by),
-                None => E::ZERO,
-            })
-            .collect(),
-    ];
-    // The table summed against each function of the rest, for each value of the first bits.
-    let sums = table
-        .par_chunks_exact(1 << k0)
-        .enumerate()
-        .with_min_len(1 << 8)
-        .fold(
-            || vec![[Sum6::default(); 3]; 1 << k0],
-            |mut acc, (x, cells)| {
-                for (a, d) in acc.iter_mut().zip(cells).filter(|(_, d)| **d != 0) {
-                    (0..3).for_each(|t| a[t].add(&highs[t][x], *d as u64));
-                }
-                acc
-            },
-        )
-        .reduce(|| vec![[Sum6::default(); 3]; 1 << k0], |mut a, b| {
-            a.iter_mut().zip(&b).for_each(|(a, b)| (0..3).for_each(|t| a[t].join(&b[t])));
-            a
-        });
-    let mut against: [Vec<E>; 3] = std::array::from_fn(|t| sums.iter().map(|s| s[t].value()).collect());
-    clock.part("the weights");
-
-    // The opening.
-    let round2 = |f: &[E], w: &[E]| {
-        (0..f.len() / 2)
-            .into_par_iter()
-            .with_min_len(1 << 10)
-            .map(|i| [f[2 * i] * w[2 * i], (f[2 * i + 1] - f[2 * i]) * (w[2 * i + 1] - w[2 * i])])
-            .reduce(|| [E::ZERO; 2], |a, b| [a[0] + b[0], a[1] + b[1]])
-    };
+/// The opening of one linear function of the table, and the end of the proof. `trees`: the prover's words of the table's code, and
+/// the circuit's. The function is a sum of `terms`: each is the table summed against a function of its later variables, and the
+/// function of its first variables that goes with it, over the first `rounds[0].k` variables or a few more. `weight` makes the function over
+/// the rest from the second halves with those variables bound.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn opening(
+    plan: &Plan,
+    table: &[u8],
+    (mut tree, fixed): (Committed, &Committed),
+    mut terms: Vec<[Vec<E>; 2]>,
+    weights: impl Fn(&[Vec<E>]) -> Vec<E>,
+    mut wire: Wire,
+    clock: &mut Clock,
+    order: Order,
+) -> Vec<u8> {
+    let (n, k0) = (ROW + plan.k, plan.rounds[0].k);
     let (mut f, mut weight): (Vec<E>, Vec<E>) = (vec![], vec![]);
     let mut vars = n;
     // The siblings the rows of a round read together, which end the proof.
@@ -654,7 +527,7 @@ pub fn prove_in(plan: &Plan, run: &Run, told: &mut dyn FnMut(&str, f64), order: 
         let mut alpha = vec![];
         for _ in 0..rd.k {
             let c = if i == 0 {
-                (0..3).map(|t| round2(&against[t], &lows[t])).fold([E::ZERO; 2], |a, b| [a[0] + b[0], a[1] + b[1]])
+                terms.iter().map(|[a, low]| round2(a, low)).fold([E::ZERO; 2], |a, b| [a[0] + b[0], a[1] + b[1]])
             } else {
                 round2(&f, &weight)
             };
@@ -662,7 +535,7 @@ pub fn prove_in(plan: &Plan, run: &Run, told: &mut dyn FnMut(&str, f64), order: 
             let x = wire.challenge();
             alpha.push(x);
             if i == 0 {
-                against.iter_mut().chain(lows.iter_mut()).for_each(|t| fold(t, x));
+                terms.iter_mut().flatten().for_each(|t| fold(t, x));
             } else {
                 fold(&mut f, x);
                 fold(&mut weight, x);
@@ -680,7 +553,7 @@ pub fn prove_in(plan: &Plan, run: &Run, told: &mut dyn FnMut(&str, f64), order: 
                     s.value()
                 })
                 .collect();
-            weight = (0..1usize << vars).into_par_iter().map(|x| (0..3).map(|t| lows[t][0] * highs[t][x]).sum()).collect();
+            weight = weights(&terms.drain(..).map(|[_, low]| low).collect::<Vec<_>>());
             clock.part("the first folds");
         }
         let next = plan.rounds.get(i + 1).map(|s| Committed::new(|x, c| f[x].0[c], vars, 6, s));
@@ -726,7 +599,18 @@ pub fn prove_in(plan: &Plan, run: &Run, told: &mut dyn FnMut(&str, f64), order: 
         wire.out.extend(drawn.iter().map(|(_, q)| *q as u8));
         let read: Vec<usize> = drawn.iter().map(|(index, _)| *index).collect();
         assert_eq!(tree.tree.len() - 1, rd.d - rd.cap);
-        tree.open(&read, rd.d - rd.cap - rd.m, &mut wire.out, &mut pool);
+        let (own, own_fixed) = plan.own(i);
+        let fixed = (i == 0).then_some(fixed);
+        let mut row = vec![0u32; tree.which.len() + fixed.map_or(0, |f| f.which.len())];
+        for index in &read {
+            tree.row(*index, &mut row);
+            fixed.iter().for_each(|f| f.row(*index, &mut row));
+            wire.out.extend(bytes_of(&row));
+            tree.path(*index, own, &mut wire.out);
+            fixed.iter().for_each(|f| f.path(*index, own_fixed, &mut wire.out));
+        }
+        tree.together(&read, own, &mut pool);
+        fixed.iter().for_each(|f| f.together(&read, own_fixed, &mut pool));
         if let Some(c) = next {
             let g = wire.draw();
             // γ at the random point, γ^(q + 2) at row `q`: `eq` of the powers of the row's point, which is a word.

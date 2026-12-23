@@ -1,22 +1,34 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import SolanaLift.LastProof.Verifier
+import SolanaLift.LastProof.Wired
 
-/-! `solana-lift-last-proof OUT_DIR [K ...]` writes, for each plan (or those of `2^K` values) of `SolanaLift.LastProof.Plan`, the program that checks its proofs
-(`last-proof-<k>.so`) and what the prover reads (`last-proof-<k>.plan`: the plan's description, its proof's bytes, the four words the transcript
-starts from). -/
+/-! The programs that check last proofs, and what their prover (`dsig-v2/crates/dsig-lastproof`) reads.
 
-open SolanaLift.Asm SolanaLift.LastProof in
+* `solana-lift-last-proof plans OUT_DIR`: the files of the plans of `SolanaLift.LastProof.Plan` (`wired-<k>.plan`: a plan's description and
+  its proof's bytes).
+* `solana-lift-last-proof program K CAP OUT.so [marks]`: the program of the circuit of `2^K` rows whose words `CAP` commits to, which
+  `last-proof-wired cap` writes; with `marks`, a program that logs the units left after each part. -/
+
+open SolanaLift.Asm SolanaLift.LastProof
+
+def program (k : String) (capFile out : String) (marks : Bool) : IO UInt32 := do
+  let some p := plans.find? fun p => toString p.k = k | IO.eprintln s!"no plan of 2^{k} rows"; return 1
+  unless p.sound do IO.eprintln s!"{p.describe}: not at 128 bits"; return 1
+  let cap ← IO.FS.readBinFile capFile
+  if cap.size ≠ 32 <<< p.fixed.cap then IO.eprintln s!"{capFile} is not {2 ^ p.fixed.cap} digests"; return 1
+  let (fs, ro, heap) := verifier p cap marks
+  if heap > 32768 then IO.eprintln s!"{heap} bytes of heap"; return 1
+  match assemble fs ro with
+  | .error e => IO.eprintln e; return 1
+  | .ok made =>
+    IO.FS.writeBinFile out made.elf
+    IO.println s!"{out}: {made.elf.size} bytes (main {8 * (fs[0]!).len}), heap {heap}"
+    return 0
+
 def main (args : List String) : IO UInt32 := do
-  let dir :: ks := args | IO.eprintln "usage: solana-lift-last-proof OUT_DIR [K ...]"; return 2
-  for p in plans.filter fun p => ks.isEmpty || ks.contains (toString p.k) do
-    unless p.sound do IO.eprintln s!"{p.describe}: not at 128 bits"; return 1
-    let (fs, heap) := verifier p
-    if heap > 32768 then IO.eprintln s!"{heap} bytes of heap"; return 1
-    match assemble fs rootTable with
-    | .error e => IO.eprintln e; return 1
-    | .ok out =>
-      IO.FS.writeBinFile s!"{dir}/last-proof-{p.k}.so" out.elf
-      IO.FS.writeFile s!"{dir}/last-proof-{p.k}.plan" (s!"{p.describe}\nbytes {p.bytes}\nname" ++
-        String.join ((nameWords p).map fun w => s!" {w}") ++ "\n")
-      IO.println s!"2^{p.k} values: program {out.elf.size} bytes (main {8 * (fs[0]!).len}), heap {heap}, proof {p.bytes} bytes"
-  return 0
+  match args with
+  | ["plans", dir] =>
+    for p in plans do IO.FS.writeFile s!"{dir}/wired-{p.k}.plan" s!"{p.describe}\nbytes {p.bytes}\n"
+    return 0
+  | ["program", k, cap, out] => program k cap out false
+  | ["program", k, cap, out, "marks"] => program k cap out true
+  | _ => IO.eprintln "usage: solana-lift-last-proof plans OUT_DIR | program K CAP OUT.so [marks]"; return 2

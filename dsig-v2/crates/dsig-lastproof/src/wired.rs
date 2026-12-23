@@ -1,0 +1,411 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The proof that a circuit's rows hold on a table of digits, in the order `SolanaLift.LastProof.Wired.mainG` checks it: the cells' check,
+//! the rows', the reads', the wires', and one opening.
+//!
+//! No pass is made over the cells in the extension field. Every function the table is opened against is a
+//! function of a row's 2,048 cells times a function of the row, so the table is summed against it a row at a time, each row by one element.
+
+use crate::circuit::{BASE, BLOCKS, Circuit, FIXED, PUBLIC, ROW, WORDS};
+use crate::field::{E, P, Sum6, inverse, mul, sub, wide};
+use crate::prover::{Clock, Committed, Order, Plan, Wire, cells, eq_table, fold, opening, powers, round2};
+use rayon::prelude::*;
+use sha2::{Digest, Sha256};
+
+/// What a circuit's proofs are made with: its fixed words' code and tree, made once.
+pub struct Key {
+    pub plan: Plan,
+    pub circuit: Circuit,
+    fixed: Committed,
+    /// What the transcript starts from: the digest of the plan's description and the commitment.
+    pub name: [u8; 32],
+}
+
+/// Words of a row of the first code: a block, and the lowest bit of a place in it.
+const CODE_WORDS: usize = 64;
+
+impl Key {
+    pub fn new(plan: Plan, circuit: Circuit) -> Result<Key, String> {
+        circuit.check()?;
+        let (cap, _) = plan.fixed;
+        if plan.k != circuit.k {
+            return Err(format!("a plan of 2^{} rows for a circuit of 2^{}", plan.k, circuit.k));
+        }
+        let entry = |w: usize, j: usize| circuit.gate(j >> 5).fixed(circuit.nch, w % 32 - FIXED, w / 32 + 2 * (j % 32)) as u32;
+        let which = (0..CODE_WORDS).filter(|w| w % 32 >= FIXED).collect();
+        let fixed = Committed::of(which, entry, ROW + plan.k - plan.rounds[0].k, plan.rounds[0].d, cap);
+        let name = Sha256::new().chain_update(&plan.description).chain_update(fixed.root()).finalize().into();
+        Ok(Key { plan, circuit, fixed, name })
+    }
+    /// The commitment to the circuit, which its program has.
+    pub fn cap(&self) -> Vec<u8> {
+        self.fixed.root()
+    }
+}
+
+/// `Σ_r by[r] T(·, r)`, by cell of a row. `by` may be shorter than the table has rows.
+fn along_rows(table: &[u8], by: &[E]) -> Vec<E> {
+    const CELLS: usize = 1 << ROW;
+    // A cell is a byte: the sums of `2^19` rows stay below `2^58`.
+    let sums = table
+        .par_chunks_exact(CELLS)
+        .zip(by)
+        .with_min_len(1 << 8)
+        .fold(
+            || vec![0u64; 6 * CELLS],
+            |mut acc, (cells, by)| {
+                wide(
+                    #[inline(always)]
+                    || {
+                        for (acc, by) in acc.chunks_exact_mut(CELLS).zip(by.0) {
+                            acc.iter_mut().zip(cells).for_each(|(a, d)| *a += *d as u64 * by as u64);
+                        }
+                    },
+                );
+                acc
+            },
+        )
+        .reduce(|| vec![0u64; 6 * CELLS], |mut a, b| {
+            a.iter_mut().zip(&b).for_each(|(a, b)| *a += b);
+            a
+        });
+    (0..CELLS).map(|c| E(std::array::from_fn(|l| (sums[l * CELLS + c] % P as u64) as u32))).collect()
+}
+
+/// Every block of the table at `β`: `Σ_u β^u T(b, u, r)` at `b + 32 r`.
+fn blocks_at(table: &[u8], betas: &[E]) -> Vec<E> {
+    let mut out = vec![E::ZERO; table.len() >> 6];
+    out.par_chunks_exact_mut(1 << BLOCKS).zip(table.par_chunks_exact(1 << ROW)).with_min_len(1 << 6).for_each(|(out, cells)| {
+        let mut sums = [[0u64; 32]; 6];
+        wide(
+            #[inline(always)]
+            || {
+                for (cells, beta) in cells.chunks_exact(32).zip(betas) {
+                    for (sums, by) in sums.iter_mut().zip(beta.0) {
+                        sums.iter_mut().zip(cells).for_each(|(s, d)| *s += *d as u64 * by as u64);
+                    }
+                }
+            },
+        );
+        out.iter_mut().enumerate().for_each(|(b, o)| *o = Sum6(std::array::from_fn(|l| sums[l][b])).value());
+    });
+    out
+}
+
+/// The coefficients of the polynomial of degree below `v.len()` with the values `v` at `0, 1, …`.
+fn interpolate(v: &[E]) -> Vec<E> {
+    let n = v.len();
+    let mut out = vec![E::ZERO; n];
+    for (j, vj) in v.iter().enumerate() {
+        let mut l = vec![0u32; n];
+        l[0] = 1;
+        let mut den = 1;
+        for m in (0..n).filter(|m| *m != j) {
+            for i in (0..n).rev() {
+                l[i] = sub(if i > 0 { l[i - 1] } else { 0 }, mul(l[i], m as u32));
+            }
+            den = mul(den, sub(j as u32, m as u32));
+        }
+        let inv = inverse(den);
+        out.iter_mut().zip(l).for_each(|(o, l)| *o = *o + vj.scale(mul(l, inv)));
+    }
+    out
+}
+
+/// A sum-check of `Σ_x eq(point, x) q(x)` from its rounds' `q`: the factor `eq` of the round's variable is put in here, and the coefficient
+/// of `X` left out of what is sent.
+struct EqRounds<'a> {
+    point: &'a [E],
+    /// `eq` of the coordinates bound so far.
+    bound: E,
+    at: Vec<E>,
+}
+
+impl EqRounds<'_> {
+    fn new(point: &[E]) -> EqRounds<'_> {
+        EqRounds { point, bound: E::ONE, at: vec![] }
+    }
+    fn round(&mut self, q: &[E], wire: &mut Wire) -> E {
+        let tau = self.point[self.at.len()];
+        let (l0, l1) = (self.bound * (E::ONE - tau), self.bound * (tau + tau - E::ONE));
+        let mut s = vec![E::ZERO; q.len() + 1];
+        for (i, q) in q.iter().enumerate() {
+            s[i] = s[i] + l0 * *q;
+            s[i + 1] = s[i + 1] + l1 * *q;
+        }
+        s.remove(1);
+        wire.send_elements(&s);
+        let r = wire.challenge();
+        self.bound = self.bound * (E::ONE - tau - r + (tau * r).scale(2));
+        self.at.push(r);
+        r
+    }
+}
+
+/// `eq` of the coordinates after the first, from `eq` of all of them.
+fn halved(e: &[E]) -> Vec<E> {
+    e.par_chunks(2).with_min_len(1 << 10).map(|p| p.iter().copied().sum()).collect()
+}
+
+/// `β` as the rows' equation uses it.
+struct AtBeta {
+    b128: E,
+    b256: E,
+    modulus: E,
+}
+
+impl AtBeta {
+    fn comb(&self, x0: E, x1: E, x2: E) -> E {
+        x0 + self.b128 * x1 + self.b256 * x2
+    }
+    /// The part of degree two of `Dsig.LastProof.rowForm`, of the values in the order they are sent.
+    fn square(&self, x: &[E; 19]) -> E {
+        let [a0, a1, a2, b0, b1, b2, c0, c1, c2, d0, d1, d2, v, _, _, _, sv, cp, cm] = *x;
+        let b02 = b0 + b2;
+        a0 * self.comb(b0, b1, b2) + a1 * self.comb(b2, b02, b1) + a2 * self.comb(b1, b1 + b2, b02)
+            - (cp + cm) * self.comb(c0 + d0, c1 + d1, c2 + d2)
+            + cp * self.comb(b0, c0, d0)
+            + cm * (c0 + d0)
+            - sv * v
+    }
+    fn line(&self, x: &[E; 19]) -> E {
+        self.modulus * x[13] + x[15] + self.comb(x[6] + x[9], x[7] + x[10], x[8] + x[11]) - x[14]
+    }
+}
+
+/// The proof of `table` under `key`, for the program Lean wrote for its circuit.
+pub fn prove(key: &Key, table: &[u8], statement: &[u64; WORDS]) -> Vec<u8> {
+    prove_in(key, table, statement, &mut |_, _| (), &|drawn| drawn.sort())
+}
+
+/// The statement as the program reads it.
+pub fn statement_bytes(statement: &[u64; WORDS]) -> Vec<u8> {
+    statement.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+/// As `prove`. `told` is given each part as it ends, and the seconds it took; a part whose name starts with a space is within the part told
+/// after it. The rows of each round are sent in the order `order` leaves them in; the program takes that of `sort`.
+pub fn prove_in(key: &Key, table: &[u8], statement: &[u64; WORDS], told: &mut dyn FnMut(&str, f64), order: Order) -> Vec<u8> {
+    let mut clock = Clock { told, last: std::time::Instant::now() };
+    let (plan, nch) = (&key.plan, key.circuit.nch);
+    let (k, n) = (plan.k, ROW + plan.k);
+    let rows = 1usize << k;
+    assert_eq!(table.len(), 1 << n);
+    let gates: Vec<_> = (0..rows).map(|r| key.circuit.gate(r)).collect();
+    let mut wire = Wire { state: key.name, out: vec![] };
+    let k0 = plan.rounds[0].k;
+    assert_eq!(1 << k0, CODE_WORDS);
+
+    wire.take(&statement_bytes(statement));
+    let which = (0..CODE_WORDS).filter(|w| w % 32 < FIXED).collect();
+    let tree = Committed::of(which, |w, j| table[w + (j << k0)] as u32, n - k0, plan.rounds[0].d, plan.rounds[0].cap);
+    wire.send(&tree.root());
+    clock.within(&tree);
+    clock.part("the table's code and tree");
+    // `Σ_r eq(ζ, r) T(·, r)`, which the opening sums again.
+    let zeta = powers(wire.challenge(), n);
+    let (zeta_cells, zeta_rows) = (eq_table(&zeta[..ROW]), eq_table(&zeta[ROW..]));
+    let zeta_sums = along_rows(table, &zeta_rows);
+    wire.send_elements(&[zeta_sums.iter().zip(&zeta_cells).map(|(a, b)| *a * *b).sum()]);
+    let beta = wire.challenge();
+    clock.part("its value at a random point");
+
+    // The cells.
+    let tau: Vec<E> = (0..n).map(|_| wire.draw()).collect();
+    let sorted = if table.par_iter().all(|d| (*d as u32) < BASE) { 3 } else { 0 };
+    let (z, _) = cells(table, &tau, sorted, &mut wire);
+    clock.part("the cells' check");
+
+    // The rows, at `β`.
+    let mut xi = vec![wire.challenge()];
+    (1..4).for_each(|_| xi.push(wire.draw()));
+    let rho: Vec<E> = (0..k).map(|_| wire.draw()).collect();
+    let betas: Vec<E> = std::iter::successors(Some(E::ONE), |x| Some(*x * beta)).take(65).collect();
+    let b64 = betas[64];
+    let b128 = b64 * b64;
+    let at_beta = AtBeta { b128, b256: b128 * b128, modulus: b64 + betas[4] + betas[3] + betas[1] + E::ONE };
+    let comb = |x: [E; 3]| at_beta.comb(x[0], x[1], x[2]);
+    let words = blocks_at(table, &betas[..64]);
+    clock.part(" the words at beta");
+    // Twice the carries: the weight of each of a row's blocks 6 to 25.
+    let mut carry = [E::ZERO; 32];
+    for (e, by) in [E::ONE, b128, at_beta.b256].into_iter().enumerate() {
+        for j in 0..3 {
+            carry[6 + 6 * e + 2 * j] = by.scale(2 * BASE.pow(j as u32));
+            carry[7 + 6 * e + 2 * j] = (by * b64).scale(2 * BASE.pow(j as u32));
+        }
+        if e > 0 {
+            carry[23 + e] = (by * betas[32]).scale(2 * BASE.pow(3));
+        }
+    }
+    let mut values: Vec<[E; 19]> = gates
+        .par_iter()
+        .enumerate()
+        .map(|(r, g)| {
+            let own = &words[32 * r..32 * r + 32];
+            let flag = |u: usize| E::base(table[(r << ROW) + 31 + 32 * u] as u32);
+            let mut x = [E::ZERO; 19];
+            (0..12).for_each(|j| x[j] = words[g.addr[j / 3] as usize + j % 3]);
+            x[12] = comb([own[0], own[1], own[2]]);
+            x[13] = comb([own[3], own[4], own[5]]);
+            x[14] = (6..26).map(|b| carry[b] * own[b]).sum();
+            x[15] = own[FIXED];
+            (0..3).for_each(|u| x[16 + u] = flag(u));
+            x
+        })
+        .collect();
+    let mut rounds = EqRounds::new(&rho);
+    let mut e = halved(&eq_table(&rho));
+    for _ in 0..k {
+        let [q0, q1, q2] = values
+            .par_chunks_exact(2)
+            .zip(&e)
+            .with_min_len(1 << 6)
+            .map(|(x, e)| {
+                let d: [E; 19] = std::array::from_fn(|i| x[1][i] - x[0][i]);
+                [at_beta.square(&x[0]) + at_beta.line(&x[0]), at_beta.square(&x[1]) + at_beta.line(&x[1]), at_beta.square(&d)].map(|q| q * *e)
+            })
+            .reduce(|| [E::ZERO; 3], |a, b| std::array::from_fn(|i| a[i] + b[i]));
+        let x = rounds.round(&[q0, q1 - q0 - q2, q2], &mut wire);
+        values = values
+            .par_chunks_exact(2)
+            .with_min_len(1 << 6)
+            .map(|p| std::array::from_fn(|i| p[0][i] + (p[1][i] - p[0][i]) * x))
+            .collect();
+        e = halved(&e);
+    }
+    let r = rounds.at;
+    wire.send_elements(&values[0]);
+    drop(values);
+    clock.part("the rows' check");
+
+    // The reads. Slot `t` and word `i` have the power `μ^(3 t + i)`, so the sum over addresses is of one product.
+    let mu = wire.challenge();
+    let mus: Vec<E> = std::iter::successors(Some(E::ONE), |x| Some(*x * mu)).take(12).collect();
+    let er = eq_table(&r);
+    let mut readers = vec![E::ZERO; 32 * rows];
+    for (g, e) in gates.iter().zip(&er) {
+        (0..4).for_each(|t| readers[g.addr[t] as usize] = readers[g.addr[t] as usize] + mus[3 * t] * *e);
+    }
+    let mut read: Vec<E> = (0..32 * rows)
+        .into_par_iter()
+        .with_min_len(1 << 10)
+        .map(|s| (0..3).filter(|i| s % 32 + i < 32).map(|i| mus[i] * words[s + i]).sum())
+        .collect();
+    let mut s = vec![];
+    for _ in 0..k + BLOCKS {
+        wire.send_elements(&round2(&readers, &read));
+        let x = wire.challenge();
+        s.push(x);
+        fold(&mut readers, x);
+        fold(&mut read, x);
+    }
+    let (es_low, es) = (eq_table(&s[..BLOCKS]), eq_table(&s[BLOCKS..]));
+    let slots = gates
+        .par_iter()
+        .zip(&er)
+        .with_min_len(1 << 10)
+        .map(|(g, e)| g.addr.map(|a| es_low[a as usize % 32] * es[a as usize / 32] * *e))
+        .reduce(|| [E::ZERO; 4], |a, b| std::array::from_fn(|t| a[t] + b[t]));
+    let by_block = words
+        .par_chunks_exact(32)
+        .zip(&es)
+        .with_min_len(1 << 6)
+        .fold(|| [E::ZERO; 32], |a, (w, e)| std::array::from_fn(|b| a[b] + w[b] * *e))
+        .reduce(|| [E::ZERO; 32], |a, b| std::array::from_fn(|i| a[i] + b[i]));
+    let three: [E; 3] = std::array::from_fn(|i| (0..32 - i).map(|b| es_low[b] * by_block[b + i]).sum());
+    wire.send_elements(&[&slots[..], &three].concat());
+    drop(words);
+    clock.part("the reads' check");
+
+    // The wires. `pairs[c][j]`: `eq` of pair `c` of the coordinates of `s` at `j`; a coordinate `s` does not have is zero.
+    let nu = wire.challenge();
+    let nus = [E::ONE, nu, nu * nu, nu * nu * nu];
+    let pairs: Vec<[E; 4]> = (0..nch).map(|c| eq_table(&[s[2 * c], s.get(2 * c + 1).copied().unwrap_or(E::ZERO)]).try_into().unwrap()).collect();
+    let digit = |a: u32, c: usize| (a >> (2 * c) & 3) as usize;
+    // Slot by slot, a row's factors together.
+    let mut factors: Vec<Vec<E>> = (0..4)
+        .map(|t| gates.par_iter().with_min_len(1 << 8).flat_map_iter(|g| (0..nch).map(|c| pairs[c][digit(g.addr[t], c)])).collect())
+        .collect();
+    let mut rounds = EqRounds::new(&r);
+    let mut e = halved(&er);
+    for _ in 0..k {
+        let q = e
+            .par_iter()
+            .enumerate()
+            .with_min_len(1 << 4)
+            .fold(
+                || vec![E::ZERO; nch + 1],
+                |mut acc, (i, e)| {
+                    let mut sums = [E::ZERO; 13];
+                    for (factors, nu) in factors.iter().zip(&nus) {
+                        let (lo, hi) = factors[2 * nch * i..2 * nch * (i + 1)].split_at(nch);
+                        // The product at `0 .. nch`, the factors stepping by their differences.
+                        let mut x: [E; 12] = std::array::from_fn(|c| lo.get(c).copied().unwrap_or_default());
+                        let d: [E; 12] = std::array::from_fn(|c| if c < nch { hi[c] - lo[c] } else { E::ZERO });
+                        for sum in &mut sums[..nch + 1] {
+                            *sum = *sum + x[1..nch].iter().fold(x[0], |p, x| p * *x) * *nu;
+                            (0..nch).for_each(|c| x[c] = x[c] + d[c]);
+                        }
+                    }
+                    acc.iter_mut().zip(&sums).for_each(|(a, s)| *a = *a + *s * *e);
+                    acc
+                },
+            )
+            .reduce(|| vec![E::ZERO; nch + 1], |a, b| a.iter().zip(&b).map(|(a, b)| *a + *b).collect());
+        let x = rounds.round(&interpolate(&q), &mut wire);
+        for f in &mut factors {
+            *f = f
+                .par_chunks_exact(2 * nch)
+                .with_min_len(1 << 4)
+                .flat_map_iter(|p| (0..nch).map(move |c| p[c] + (p[nch + c] - p[c]) * x))
+                .collect();
+        }
+        e = halved(&e);
+    }
+    let r2 = rounds.at;
+    wire.send_elements(&factors.concat());
+    let gamma = wire.challenge();
+    clock.part("the wires' check");
+
+    // One linear function of the table for all the claims: a sum of functions of a row's cells, each times a function of the row.
+    let g: Vec<E> = std::iter::successors(Some(E::ONE), |x| Some(*x * gamma)).take(13 + 4 * nch).collect();
+    let cell = |b: usize, u: usize| b + 32 * u;
+    // The blocks' weights in the value and in the three words from an address, whose places weigh `β^u`.
+    let value = |b: usize| [E::ONE, b128, at_beta.b256].get(b).copied().unwrap_or(E::ZERO);
+    let places = |of: &dyn Fn(usize) -> E| {
+        let blocks: Vec<E> = (0..32).map(of).collect();
+        (0..1 << ROW).map(|c| blocks[c % 32] * betas[c / 32]).collect::<Vec<E>>()
+    };
+    let mut of_row = places(&|b| match b {
+        0..3 => g[2] * value(b),
+        3..6 => g[3] * value(b - 3),
+        FIXED => g[5],
+        _ => g[4] * carry[b],
+    });
+    (0..3).for_each(|u| of_row[cell(31, u)] = g[6 + u]);
+    let of_words = places(&|b| (0..3).filter(|i| b >= *i).map(|i| g[9 + i] * es_low[b - i]).sum());
+    let mut of_wires = vec![E::ZERO; 1 << ROW];
+    for (t, c, j) in (0..4).flat_map(|t| (0..nch).flat_map(move |c| (0..4).map(move |j| (t, c, j)))) {
+        let at = 12 * t + c;
+        of_wires[cell(28 + at / 16, 4 * (at % 16) + j)] = g[12 + nch * t + c] * pairs[c][j];
+    }
+    let of_public = places(&|b| g[12 + 4 * nch] * value(b));
+    let public_rows: Vec<E> = [vec![E::ZERO; PUBLIC], eq_table(&xi)].concat();
+    let z_cells: Vec<E> = eq_table(&z[..ROW]).iter().map(|e| *e * gamma).collect();
+    let by_rows = [zeta_rows, eq_table(&z[ROW..]), er, es, eq_table(&r2), public_rows];
+    let cells = [zeta_cells, z_cells, of_row, of_words, of_wires, of_public];
+    let mut zeta_sums = Some(zeta_sums);
+    let terms = by_rows.iter().zip(cells).map(|(by, cells)| [zeta_sums.take().unwrap_or_else(|| along_rows(table, by)), cells]).collect();
+    // With the first variables bound, a term's cells are the other places of each row.
+    let weight = |cells: &[Vec<E>]| {
+        let mut weight = vec![E::ZERO; 1 << (n - k0)];
+        weight.par_chunks_exact_mut(1 << (ROW - k0)).enumerate().for_each(|(r, w)| {
+            for (cells, by) in cells.iter().zip(&by_rows).filter(|(_, by)| r < by.len()) {
+                w.iter_mut().zip(cells).for_each(|(w, c)| *w = *w + *c * by[r]);
+            }
+        });
+        weight
+    };
+    clock.part("the weights");
+    opening(plan, table, (tree, &key.fixed), terms, weight, wire, &mut clock, order)
+}

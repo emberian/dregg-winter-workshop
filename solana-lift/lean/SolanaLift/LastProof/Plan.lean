@@ -2,9 +2,8 @@
 /-!
 # `SolanaLift.LastProof.Plan` — the shape of a last proof: its opening, its transcript's order, where each part lies
 
-The statement is a run of `2^k` values of `GF(2^192)` (`Dsig.LastProof.Arith.Run`). Its table has `n = 11 + k` variables
-(`Dsig.LastProof.Table`). The proof commits to it over `F_p`, `p = 15 · 2^27 + 1`, and draws its challenges in
-`E = F_p[X]/(X^6 - 31)`, of `185.4` bits.
+The table (`Dsig.LastProof.Wired`) has `2^k` rows of `2^11` cells, so `n = 11 + k` variables. The proof commits to it over `F_p`,
+`p = 15 · 2^27 + 1`, and draws its challenges in `E = F_p[X]/(X^6 - 31)`, of `185.4` bits.
 
 **The opening** folds the table `k_i` variables at a time. A table of `m` variables is committed as `2^{k_i}` words of the
 Reed–Solomon code of dimension `2^{m - k_i}` on the `2^{D_i}`-th roots of unity, one word for each value of the first `k_i`
@@ -17,6 +16,9 @@ interleaved words.
 with the number of the draw it answers, and each brings the siblings of the levels it climbs alone. The siblings of the `m` levels
 the rows climb together are read from the end of the proof, after everything a plan fixes the place of, and the proof ends with the
 last of them.
+
+**The circuit's cells.** The circuit fixes ten of the 64 words of the first code. They are in a tree of their own, whose commitment is the
+program's: `Plan.fixed` is its shape. The first round reads both trees at the same places.
 -/
 
 namespace SolanaLift.LastProof
@@ -38,6 +40,13 @@ structure Round where
   m : Nat
   deriving Repr, Inhabited
 
+/-- The tree of the words of the first code that are not the prover's (`SolanaLift.LastProof.Wired`): the program has its `2^cap` nodes at
+that depth, and the rows climb the last `m` levels to them together. -/
+structure Fixed where
+  cap : Nat
+  m : Nat
+  deriving Repr, Inhabited
+
 structure Plan where
   /-- `2^k` rows of the table. -/
   k : Nat
@@ -46,6 +55,8 @@ structure Plan where
   fin : Nat
   /-- Leading zero bits ground before each set of queries. -/
   grind : Nat
+  /-- The tree of the circuit's words. -/
+  fixed : Fixed
   deriving Repr, Inhabited
 
 namespace Plan
@@ -61,32 +72,43 @@ def symbol (i : Nat) : Nat := if i = 0 then 4 else fe
 def rowBytes (p : Plan) (i : Nat) : Nat := symbol i <<< (p.rounds[i]!).k
 /-- The levels a row climbs alone. -/
 def own (r : Round) : Nat := r.D - r.cap - r.m
-def pathBytes (r : Round) : Nat := 32 * own r
+/-- The levels a row of the first round climbs alone in the tree of the fixed words. -/
+def ownFixed (p : Plan) : Nat := (p.rounds[0]!).D - p.fixed.cap - p.fixed.m
+/-- The siblings that come with a row of round `i`: its own in the prover's tree, then in the fixed one. -/
+def pathBytes (p : Plan) (i : Nat) : Nat :=
+  32 * (own p.rounds[i]! + if i = 0 then p.ownFixed else 0)
 
 /-- Variables bound before round `i`. -/
 def bound (p : Plan) (i : Nat) : Nat := ((p.rounds.take i).map (·.k)).sum
 
+/-- Pairs of bits of an address: the table is `2^(k + 5)` words. -/
+def nch (p : Plan) : Nat := (p.k + 6) / 2
+
 def ok (p : Plan) : Bool :=
-  p.rounds.length > 0 && p.bound p.rounds.length + p.fin == p.n && p.grind ≤ 32 && 1 < p.k &&
-  p.rounds.all fun r => 1 ≤ r.k && r.cap + r.m ≤ r.D && r.cap < r.D && r.D ≤ 27 && 1 ≤ r.t && r.t < 255
+  p.rounds.length > 0 && p.bound p.rounds.length + p.fin == p.n && p.grind ≤ 32 && 5 < p.k && p.nch ≤ 12 &&
+  (p.rounds.all fun r => 1 ≤ r.k && r.cap + r.m ≤ r.D && r.cap < r.D && r.D ≤ 27 && 1 ≤ r.t && r.t < 255) &&
+  (p.rounds[0]!).k == 6 && p.fixed.cap + p.fixed.m ≤ (p.rounds[0]!).D && p.fixed.cap < (p.rounds[0]!).D
 
 /-- Bytes that round `i` of the opening adds to the proof before the siblings read together: a row comes with the number of its draw. -/
 def roundBytes (p : Plan) (i : Nat) : Nat :=
   let r := p.rounds[i]!
   2 * fe * r.k + (match p.rounds[i + 1]? with | some s => (32 <<< s.cap) + fe | none => fe <<< p.fin) + 8 +
-    r.t * (1 + p.rowBytes i + pathBytes r)
+    r.t * (1 + p.rowBytes i + p.pathBytes i)
 
 /-- Where the parts of the proof start, from its first byte. -/
 def cellsAt (p : Plan) : Nat := (32 <<< (p.rounds[0]!).cap) + fe
 def rowsAt (p : Plan) : Nat := p.cellsAt + 6 * fe * p.n + fe
-def openAt (p : Plan) : Nat := p.rowsAt + 3 * fe * p.k + 5 * fe
+/-- The reads' check after the rows' and its nineteen values, the wires' after the reads' and its seven, the opening after the wires'. -/
+def readsAt (p : Plan) : Nat := p.rowsAt + 3 * fe * p.k + 19 * fe
+def wiresAt (p : Plan) : Nat := p.readsAt + 2 * fe * (p.k + 5) + 7 * fe
+def openAt (p : Plan) : Nat := p.wiresAt + (p.nch + 1) * fe * p.k + 4 * p.nch * fe
 def roundAt (p : Plan) (i : Nat) : Nat := p.openAt + ((List.range i).map p.roundBytes).sum
 /-- The proof's bytes before the siblings read together, which are as many as the drawn places make them. -/
 def bytes (p : Plan) : Nat := p.roundAt p.rounds.length + 2 * fe * p.fin
 
 /-- What names the plan in the transcript, and what the prover reads. -/
 def describe (p : Plan) : String :=
-  s!"lastproof/v3 k {p.k} fin {p.fin} grind {p.grind}" ++
+  s!"lastproof/v3 k {p.k} fin {p.fin} grind {p.grind} fixed {p.fixed.cap} {p.fixed.m}" ++
     String.join (p.rounds.map fun r => s!" round {r.k} {r.D} {r.t} {r.cap} {r.m}")
 
 end Plan
@@ -117,15 +139,16 @@ def Plan.roundOk (p : Plan) (i : Nat) : Bool :=
 
 def Plan.sound (p : Plan) : Bool := p.ok && (List.range p.rounds.length).all p.roundOk
 
-/-- The plans, of `2^6`, `2^8`, `2^10` and `2^15` values. The check of a SolanaSquared batch over `GF(2^192)` has more than `2^15` products.
-The first table of `plan15` is encoded at rate `2^-4` and the second at `2^-6`: the prover's time is the size of those two codes. The last
-table has six variables: sending its 64 coefficients is cheaper to check than one more round of rows. -/
-def plan6 : Plan := ⟨6, [⟨6, 17, 37, 6, 5⟩, ⟨3, 18, 22, 5, 5⟩, ⟨2, 17, 20, 5, 5⟩], 6, 20⟩
-def plan8 : Plan := ⟨8, [⟨6, 19, 37, 6, 5⟩, ⟨4, 19, 22, 5, 5⟩, ⟨3, 17, 20, 5, 5⟩], 6, 20⟩
-def plan10 : Plan := ⟨10, [⟨6, 20, 44, 6, 5⟩, ⟨4, 20, 25, 5, 5⟩, ⟨3, 18, 22, 5, 5⟩, ⟨2, 17, 20, 5, 5⟩], 6, 20⟩
-def plan15 : Plan := ⟨15, [⟨6, 24, 55, 6, 5⟩, ⟨4, 22, 37, 5, 5⟩, ⟨4, 20, 28, 5, 5⟩, ⟨3, 20, 20, 5, 5⟩, ⟨3, 17, 20, 5, 5⟩], 6, 20⟩
+/-- The plans, of circuits of `2^6`, `2^7`, `2^8` and `2^17` rows. The first table of `plan17` is encoded at rate `2^-4` and the second at
+`2^-6`: the prover's time is the size of those two codes. The last table has six variables: sending its 64 coefficients is cheaper to check
+than one more round of rows. -/
+def plan6 : Plan := ⟨6, [⟨6, 17, 37, 6, 5⟩, ⟨3, 18, 22, 5, 5⟩, ⟨2, 17, 20, 5, 5⟩], 6, 20, ⟨6, 5⟩⟩
+def plan7 : Plan := ⟨7, [⟨6, 18, 37, 6, 5⟩, ⟨3, 19, 22, 5, 5⟩, ⟨3, 17, 20, 5, 5⟩], 6, 20, ⟨6, 5⟩⟩
+def plan8 : Plan := ⟨8, [⟨6, 19, 37, 6, 5⟩, ⟨4, 19, 22, 5, 5⟩, ⟨3, 17, 20, 5, 5⟩], 6, 20, ⟨6, 5⟩⟩
+def plan17 : Plan :=
+  ⟨17, [⟨6, 26, 55, 6, 5⟩, ⟨4, 24, 37, 5, 5⟩, ⟨4, 22, 28, 5, 5⟩, ⟨4, 20, 22, 5, 5⟩, ⟨4, 18, 19, 5, 5⟩], 6, 20, ⟨8, 4⟩⟩
 
-def plans : List Plan := [plan6, plan8, plan10, plan15]
+def plans : List Plan := [plan6, plan7, plan8, plan17]
 
 /-- Every round of every plan errs with probability at most `2^-128`. -/
 theorem plans_sound : plans.all Plan.sound = true := by decide +kernel
