@@ -316,7 +316,7 @@
     },
     {
       "package": "veil",
-      "module": "ClosedWorld.Ledger"
+      "module": "ClosedWorld.SovereignAgent"
     }
   ],
   "kat_exes": [

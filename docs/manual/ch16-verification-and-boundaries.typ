@@ -143,7 +143,7 @@ A compiler can faithfully implement a verifier that accepts the wrong statement.
 
 == Finding the relevant proof tree
 
-@fig-verif-roots maps the main packages used in Chapters 1–15. The toolchain pins come from `lean-toolchain` in each package. The source scan covers the directories listed in the manifest, with `aikwua/lean` outside that list and its own `Axioms.lean`. The built gate selects imports under `PanZk`, `Dsig`, `Dreggference`, `Hfhss`, `DragonsBreath`, `Qsag` and `CommonsMind`. A Veil check has its own evidence even when its module is imported.
+@fig-verif-roots maps the main packages used in Chapters 1–15. The toolchain pins come from `lean-toolchain` in each package. The source scan covers the directories listed in the manifest, with `aikwua/lean` outside that list and its own `Axioms.lean`. The built gate selects imports under `PanZk`, `Dsig`, `Dreggference`, `Hfhss`, `DragonsBreath`, `Qsag` and `ClosedWorld`. A Veil check has its own evidence even when its module is imported.
 
 #figure(
   fig-raw16(cetz.canvas(length: 1cm, {
@@ -205,7 +205,7 @@ A compiler can faithfully implement a verifier that accepts the wrong statement.
 The map covers selected roots. For example, `dsig-v2/lean-proximity`, `dsig-v2/lean-real` and `hfhss/lean-real` have separate Lake configurations with Mathlib dependencies. The Aeneas trees under `qsag/aeneas` and the short-close and settlement models in `docs/notes` also need their own checks. To locate a claim, find the declaration, its enclosing namespace, its imports and the command that builds or exercises it. Counting files or theorem names misses each of these distinctions.
 
 #rationale("What the second model buys")[
-  For the Public Operatorless Agent, `cmInv_reachable` ranges over action lists with the initial reserve covered. `#guard` evaluates particular model checks in Lean, and `#tooth` marks negative controls. Veil's `#model_check` explores finite instances, while `#check_invariants` sends proof obligations to the SMT backend. Check the policy in each model before comparing results. The Lean transition `fallbackAfterDormancy` and Veil's `no_silent_auto_downgrade` make the meaning of a change of substrate especially important.
+  For the Public Operatorless Agent, `reserve_never_touched` ranges over every run and every mind, and `episode_output_unique` over every run of a mind that is one function. Veil's model checker searches runs of the same `step` function to a bounded depth, and has to find a run for each of six planted faults. `#guard` evaluates known answers in Lean, and `#tooth` marks negative controls. A second model in another language would have to be kept in agreement by hand; a search over the definition itself does not.
 ]
 
 == Mechanization ledger for Chapters 1–15

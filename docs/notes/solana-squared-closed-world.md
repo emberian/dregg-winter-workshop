@@ -55,6 +55,7 @@ function does. There is no model for the search. `Ledger` steps by `apply`. `Vau
 | the kernel with `Config.home` | nothing in 5 actions |
 | the Rust vault before `844b0ad46` | eight deposits at once, or one message where the settler does not bring L1 the claim it leaves, and nothing settles any more |
 | both vaults with a gap between entries | the deposits stop nobody, in 6 rounds. A message stopped the Lean one, whose `CHECK_SETTLE` took no claims; it does since `5f4fde76e`, and the search has not been run on it again |
+| an agent without a key (`SovereignAgent.step`), among people who write, pay, cut, crank, collect and wait | nothing in the rule in 5 actions, with either kind of mind; a run for each of six planted faults (`veil/ClosedWorld/SovereignAgent.lean`) |
 
 A search finds things. That it found nothing says nothing of what is deeper, or of actions it was not given.
 

@@ -369,123 +369,95 @@ The Lean theorems here cover the circuit, multi-epoch accounting and tag uniquen
 
 In the late eighteenth century, the *Public Universal Friend* walked through New England as a preacher who had renounced a birth name, legal gender, and private proprietorship, answering to no human master while speaking and acting openly in the commons.
 
-A *Public Operatorless Agent* (`CommonsMind`) takes that stance as a design goal. Its charter specifies how to select the next input, how much to spend and when it may change its own rules. Any *keeper* should be able to propose a step for a bounded fee. No single operator should have an administrative key that permits rewriting the charter or withdrawing the treasury.
+A *Public Operatorless Agent* takes that stance as a design goal. Its terms say what it may spend and when it may change its mind. Any *keeper* can make its next step for a bounded fee. No one has an administrative key that permits rewriting the terms or withdrawing the treasury.
 
 #rationale("What can a keeper choose?")[
   A keeper who sees the next thought before selecting the mail can search for an inbox that produces a convenient answer. A sender who pays nothing can exhaust an agent that pays for every message. Even a perfectly verified computation leaves both choices open. The protocol must fix the order of decisions and identify who pays.
 ]
 
-We will distinguish the rules in the Lean and Veil models from the checks a participant can exercise in the Protocol Workbench. A private agent faces a related problem when its owner disconnects. There the owner's authority must survive the handoff in exactly the form the owner granted.
+=== An account that nobody has the key of
 
-=== Spatial survival floor and two gas pools
+On SolanaSquared an account belongs to a verifier key. An agent's key is the digest of its `Terms`: the least fee of a letter, the reserve, the epoch's spending cap and a few bounds. There is no secret behind it. A leg of the account is one move of the agent, such as taking a letter in or making an episode, and every receiver of the batch makes that move itself and compares the state after it. No consent to another key is ever accepted, so the account stays under these terms (`keyless`). Its commitment covers the mind, the memory, the letters that wait, the money and the payments it owes.
 
-An external caller sending `postMail` in the Lean model attaches `gasPaid >= minMailGas`. An external-mail step draws from `mailGasEscrow` only. The agent's `vaultFree` funds self-scheduled wakeups under an epoch cap and a survival reserve. @fig-poa-spatial shows the proposed spatial separation. If an exit already succeeds on the floor subtree and the extension is disjoint, the proof in Chapter 3 lets the exit run with the extension blinded.
+A mind is one of two things. A *reflex* is a small program of rules in the agent's state, and every receiver runs it. A *brain* is only a key. Whoever makes its episode shows the words that the brain gave and a proof that they are its answer to this prompt and this seed. What an episode may spend is checked after the thought and outside it, so the limits below are the same for both.
 
-#figure(
-  cetz.canvas(length: 1cm, {
-    import cetz.draw: *
-    rect((3.5, 4.75), (12.1, 5.55), radius: 0.12, fill: rgb("#eaf0f6"), stroke: 0.8pt + rgb("#1f4e78"))
-    content((7.8, 5.15), text(size: 8.5pt, weight: "bold")[Public Operatorless Agent `PrefixRadixUmem` root])
+=== One cut, one outcome
 
-    line((6.3, 4.75), (3.55, 3.85), stroke: 0.9pt + rgb("#2f6b3c"), mark: (end: ">", fill: rgb("#2f6b3c")))
-    rect((0.3, 0.25), (6.8, 3.85), radius: 0.14, fill: rgb("#f3faf4"), stroke: 0.9pt + rgb("#2f6b3c"))
-    content((3.55, 3.48), text(size: 8.5pt, weight: "bold", fill: rgb("#1e4d28"))[Genesis survival subtree $S_"floor"$])
-    line((0.6, 3.18), (6.5, 3.18), stroke: 0.4pt + rgb("#a3c9ab"))
-    content((3.55, 2.12), box(width: 5.9cm, {
-      set par(justify: false, leading: 0.42em)
-      set text(size: 7.5pt)
-      [• *Immutable `floorReserve`:* untouchable by any turn\
-       • *`vaultFree` treasury:* pays only for `SelfScheduledWakeup`s (`<= maxEpochSpend`), keeping `vaultFree >= floorReserve`]
-    }))
-    content((3.55, 0.68), box(width: 5.9cm, fill: rgb("#e3f3e6"), inset: 3.5pt, align(center, text(size: 7.2pt, weight: "bold", fill: rgb("#1e4d28"))[
-      A valid floor exit can ignore the disjoint extension
-    ])))
+An episode takes three blocks (@fig-poa-sequence). First somebody posts a letter with a fee. Then anybody has the waiting letters cut off. The *cut* holds everything the episode will read: the letters, the budget, the free places for payments and the epoch's meter. The first block after the cut draws a random value nobody could know before. From the block after that on, anybody can make the episode. Its seed is a hash of the whole cut and that one draw.
 
-    content((7.8, 2.25), text(size: 16pt, weight: "bold", fill: rgb("#1f4e78"))[$*$])
-    content((7.8, 1.70), text(size: 7.2pt, fill: luma(80))[disjoint prefixes])
-
-    line((9.3, 4.75), (12.05, 3.85), stroke: 0.9pt + rgb("#7a4b1e"), mark: (end: ">", fill: rgb("#7a4b1e")))
-    rect((8.8, 0.25), (15.3, 3.85), radius: 0.14, fill: rgb("#fdf8f2"), stroke: 0.9pt + rgb("#7a4b1e"))
-    content((12.05, 3.48), text(size: 8.5pt, weight: "bold", fill: rgb("#5c3612"))[Extension and inbox subtree $S_"ext"$])
-    line((9.1, 3.18), (15.0, 3.18), stroke: 0.4pt + rgb("#dcc0a3"))
-    content((12.05, 2.12), box(width: 5.9cm, {
-      set par(justify: false, leading: 0.42em)
-      set text(size: 7.5pt)
-      [• *`mailGasEscrow`:* external `postMail` attaches `gasPaid >= minMailGas` upfront\
-       • *`cortex` and I/O journal:* episodic memory, `Soonvar`s, and notarized `pqtlsn` exchanges]
-    }))
-    content((12.05, 0.68), box(width: 5.9cm, fill: rgb("#f7eadb"), inset: 3.5pt, align(center, text(size: 7.2pt, weight: "bold", fill: rgb("#5c3612"))[
-      Spamming 1,000,000 messages drains 0 units from `vaultFree`
-    ])))
-  }),
-  kind: image,
-  supplement: [Figure],
-  caption: [Proposed separation of floor and extension. The lab exercises a smaller layout with the cortex on the floor page, a blind extension and separate host accounting for gas and the `UserVault`.],
-) <fig-poa-spatial>
-
-#example-box("Spam, wakeups, and the floor in the protocol lab")[
-  Start at `reset` on `POST /v1/lab/poa/step`. Use `post_mail` with `amount = 25`, then `spam_1000_mails` with no amount. The lab immediately attempts each turn. The first 25 consume one unit each from the shared escrow, the next 975 fail, and the vault still holds 1,000. This demonstrates treasury isolation. Separate accounting would be needed to reserve a particular sender's gas for that sender's message.
-
-  Reset again and run `self_scheduled_wakeup`. Five wakeups at 10 each exhaust the epoch cap of 50. After `roll_epoch`, repeat the action. One wakeup brings the treasury to 940 and the next would cross the floor. These are the two exercises in `protocol_lab/poa.rs`.
-]
-
-#invariant-box(
-  "Floor reserve, mail pump, and refusal invariance",
-  [For every parameter set with `floorReserve <= initialTreasury` and every finite action list, the reachable state satisfies `floorReserve <= vaultFree`, the processed-mail mask is contained in the inbox mask, and an `.immutable` constitution still equals its genesis identifier. `postMail` never changes `vaultFree` or the settled total; any external-mail cognition step that proposes a positive spend is refused; and every refused step leaves cortex and treasury bit for bit unchanged. Projecting onto $S_"floor"$ keeps the floor exit runnable via `blindSibling` on $S_"ext"$.],
-  src: "PanZk/Bushel/CommonsMindModel.lean (cmInv_reachable, mail_pump_never_drains_treasury, cmNext_refused_invariant, floor_reserve_spatial_exit_preserved)",
+#counterexample-box(
+  "Any later block will do",
+  [Suppose the rule took the draw of any block after the cut. A keeper who dislikes the outcome waits a block and has another. The search below finds such a run. The draw therefore has to be that of the first block after the cut, and a receiver that does not know that block says so.],
+  src: "veil/ClosedWorld/SovereignAgent.lean (anyDraw)",
 )
 
-=== Two anti-grinding cognition substrates
-
-A keeper who can see the agent's next thought before committing to it can discard thoughts it dislikes and try again. The models consider two ways to limit that choice (@fig-poa-sequence).
-
-In the Lean *open-weights* model, `sealInboxFrontier` freezes the inbox mask before `revealBeacon` supplies $B_e$. The model derives its seed from the constitution, epoch, cortex, sealed mask and beacon. Its next cortex is a deterministic function of these inputs. The uniqueness theorem leaves room for different permitted spending amounts and wakeup choices.
-
-The Rust `DreggWorkerScanSlash` path uses a different encoding. In `commons_mind.rs`, `open_weights_seed` hashes the pre-step tree root, sealed inbox root and beacon under a fixed domain. The host supplies the seal slot and a later verified beacon independently of the bundle. The step opens its prompt as tokens (constitution, cortex and sealed mail, each against the digest the spec, the floor page and the sealed inbox hold) and carries one worker-signed replay receipt per generated token. Both draw nonces of every step are functions of the seed, so no party chooses the sampling. The envelope requires the post-state's floor page to commit to the old cortex with those tokens appended. A host that holds the weights recomputes every step and compares each receipt whole. A host without them checks that the bonded worker signed this thought for this episode and cannot tell whether the weights give it; a receipt that fails recomputation is signed evidence against the bond, and bringing it to the bond court is not built. The cap, floor, mail-gas and acceptance rules the envelope applies are functions compiled from `CommonsMindDecide.lean`. The lab generates its beacon locally and runs a four-layer synthetic model whose output means nothing; the registered Bonsai 2B takes the same path in an ignored test.
-
-For a *frontier API* the keeper has its own credentials. A deterministic request would let the keeper preview a reply in a private session before taking a lease. The protocol therefore requires positive temperature, a bonded lease and the deferred-decryption notary of #link(<ch-onion-zktls>)[Chapter 11]. Under the committee and network assumptions there, honest seats sign the first exchange before releasing their shares. A keeper controlling fewer than the threshold of seats must commit to the exchange before reading the response. The model charges the bond for abandonment. The Rust envelope checks the lease fields, HTTP request shape and threshold attestation, then calls a host verifier. The lab host declines frontier leases and zkML receipts.
-
-#invariant-box(
-  "Unique next thought, forfeited abandonment",
-  [Once `sealInboxFrontier` and `revealBeacon` have fixed the sealed mask and beacon, any two accepted open-weights steps from that same state yield equal `cortexHash`, equal processed mask, equal seed and equal prompt hash. Abandoning a notary lease always sets the holder's forfeited-bond bit, returns the phase to idle, and leaves `vaultFree` and `cortexHash` unchanged.],
-  src: "PanZk/Bushel/CommonsMindModel.lean (openWeights_unique_next_thought, frontier_abandon_always_forfeits_bond)",
-)
+Two keepers who race make the same episode. The first one in a batch has the fee, and the other's transaction is refused. There is no lease to hold, no claim to dispute and no bond to lose. Leases and courts are for thoughts that nobody else can recompute.
 
 #figure(
   sequence-ladder(
     (
-      ("Public caller", "External sender", rgb("#eef4fa")),
-      ("Untrusted keeper", "Permissionless stepper", rgb("#fdf8f2")),
-      ("Host / beacon", "Sealed inbox", rgb("#f3f7ee")),
-      ("Worker", "Open weights", rgb("#f6f2fa")),
+      ("Alice", "Has an account", rgb("#eef4fa")),
+      ("Any keeper", "Wants the fee", rgb("#fdf8f2")),
+      ("Ledger", "The agent's account", rgb("#f3f7ee")),
+      ("Producer", "Won the slot", rgb("#f6f2fa")),
     ),
     (
-      ("msg", 0, 2, "1. Post mail with gas", "Credit mail escrow"),
-      ("msg", 1, 2, "2. Request inbox seal", "Fix frontier before reveal"),
-      ("note", 2, "Later beacon fixes the seed"),
-      ("msg", 1, 3, "3. Submit prompt and seed", "Use the sealed inbox"),
-      ("msg", 3, 1, "4. Return signed receipt", "Bind the worker and query"),
-      ("msg", 1, 2, "5. Propose keeper step", "Host checks evidence and gas"),
+      ("msg", 0, 2, "1. Letter and fee", "One signature for both"),
+      ("msg", 1, 2, "2. Cut", "All that the episode reads"),
+      ("msg", 3, 2, "3. The next block", "Its draw is the beacon"),
+      ("msg", 1, 2, "4. Episode", "Every receiver makes it"),
+      ("msg", 2, 1, "5. The letters' fees", "In the same transaction"),
+      ("msg", 0, 2, "6. Collect", "What the agent decided to pay"),
     ),
     col-spacing: 3.9,
     row-step: 0.96,
   ),
   kind: image,
   supplement: [Figure],
-  caption: [Order of decisions on the open-weights path. The frontier API path uses a leased, notarized exchange in place of this worker interaction.],
+  caption: [An episode of a keyless agent. Nobody's word is asked for but Alice's for her own account and the keeper's for the account that takes the fee.],
 ) <fig-poa-sequence>
+
+#invariant-box(
+  "One cut has one outcome",
+  [Take an agent whose letters were cut off. Let two keepers make the episode, each after any moves by anybody and in a slot of their choice. Both arrive at the same memory, the same acts, the same payments and the same next mind, for the same reward. Of a brain this assumes that what is proved under its key is one function. The episode of a reflex can be made by anybody from the second block after the cut on, whatever the letters say. If nobody proves a brain's episode in time, anybody can pass it over, and no sooner.],
+  src: "PanZk/Zkvm/SovereignAgent.lean (episode_output_unique, crank_never_waits_for_anybody, brain_never_blocks, pass_is_after_every_crank)",
+)
+
+The draw is the output of the block producer's verifiable random function. A producer knows whether it won a slot before the others do, and can keep the block to itself. Whoever has a part of the stake can therefore pass over some draws, at the price of a block each time. The theorem says nothing about that.
+
+=== Whose money moves
+
+A letter's fee goes to whoever makes the episode that answers it, and is never in the treasury. An agent pays for an episode itself only at a wakeup that it asked for. The acts of an episode are checked one after another against the budget of the cut, the reserve and the epoch's cap. One that does not fit is passed over, and the next sees the same meter. The rule is a charge on Authmesh's meter for the agent's own grant.
+
+An episode pays nobody at once. An account of this ledger takes part in a transaction only with its holder's word, so an episode that paid others directly would wait for them. The payment is left to be collected: by its recipient here, by anybody for an address on L1, or as a letter to another agent. After a while an uncollected payment can go back to the treasury.
+
+Alice's signature is for a transaction, and the transaction's digest has the words of her letter. Nobody who carries the letter can put other words under her fee.
+
+#invariant-box(
+  "Reserve, cap and conservation, for every mind",
+  [Over any moves by anybody, a treasury that has its reserve does not fall below it, and one that has less does not fall. What an epoch's episodes spend stays within the cap. The account holds all that the agent has and owes. These statements hold whatever the mind gives, so a new mind has nothing to prove about them.],
+  src: "PanZk/Zkvm/SovereignAgent.lean (reserve_never_touched, epoch_cap, step_held, agent_keeps)",
+)
+
+=== Calls for which it has no key
+
+An agent cannot keep the key of an outside service, since everything it has is public. It names a request by its digest instead and sets lamports aside. Whoever has access makes the call, shows a receipt of the exchange and is paid. The answer comes to the agent as a letter. The money goes nowhere else, and returns to the treasury when nobody answers (`a_call_is_paid_on_a_receipt`). One receipt pays once (`a_receipt_pays_once`).
+
+=== Changing its mind
+
+An episode can name the digest of another mind. After `delay` slots anybody who has that mind can put it in, and nobody can put in one that no episode named (`a_mind_is_its_own_choice`). If nobody has it the agent goes on with the one it has. The terms never change.
+
+=== When the thought comes from a provider
+
+Some thoughts can be neither recomputed nor proved. The Rust `commons_mind.rs`, which the Protocol Workbench's lab runs, is for agents whose thoughts come from a bonded worker or a hosted model. There a keeper takes a lease, and evidence of the exchange has to be judged. A deterministic request would let the keeper preview a reply in a private session before taking the lease, so the protocol requires positive temperature, a bonded lease and the deferred-decryption notary of #link(<ch-onion-zktls>)[Chapter 11]. Under the committee and network assumptions there, honest seats sign the first exchange before releasing their shares. The Rust envelope checks the lease fields, HTTP request shape and threshold attestation, then calls a host verifier. The lab host declines frontier leases and zkML receipts. No formal model covers this path.
 
 === When the endpoint goes silent
 
-Suppose the provider disappears. `fallbackAfterDormancy` in `CommonsMindModel.lean` lets a caller switch to open weights after `dormancyEras`, preserving treasury and cortex. That policy makes an outage useful to anyone who wants the switch. Veil explores a different rule, also used by Rust's `observe_silent_era`. Silence causes hibernation. Keeper steps and new treasury wakeups stop and the substrate stays fixed.
+Suppose the provider disappears. An automatic switch to another model would make an outage useful to anyone who wants the switch. Rust's `observe_silent_era` has silence cause hibernation instead. Keeper steps and new treasury wakeups stop and the substrate stays fixed.
 
 There are two ways to reach `Migrated` in the Rust state machine. While active, the agent can reaffirm a successor across $K$ distinct episodes. The policy example uses $K = 2$. The host supplies a vote for the last applied episode at most once. Dissent drops the proposal. Alternatively, a claimant can post a bonded deprecation claim. Through the last era of the challenge window, another principal can refute the claim with a verified canary exchange returning `200 OK`. The resulting record names that principal as the recipient of the forfeited bond. An unrefuted claim can finalize strictly after that window.
 
 A migration decision still leaves the successor needing its working state, authenticated votes, account access and outstanding calls. Setting a lifecycle flag transfers none of them. We will return to that distinction for a privately owned machine.
-
-=== Constitution modes
-
-The constitution pins the agent's instructions and policies. In the Lean model `cmInv_reachable` preserves the genesis identifier under `.immutable`. Under `.selfTimelocked(d)`, `proposeSelfUpgrade` records the proposed identifier and an activation epoch $d$ epochs ahead. The model treats proposal as an action. A deployment must authenticate its origin in the agent's cognition. The finite check for $d = 1$ sees no upgrade in epoch 0 and exhibits one in epoch 1.
 
 === External I/O and fault localization
 
@@ -575,45 +547,34 @@ The policy treats `401`, `403` and `429` as credential faults, forfeiting the le
   caption: [Each row is a batch. In this run two distinct keepers report each rejected batch. The model assumes a stable poison classification and enough progress to resolve each quorum.],
 ) <fig-poa-split>
 
-=== Three checks on the protocol models
+=== Searching the rule that ships
 
-A protocol of this many moving parts invites a specific failure of formal methods: a proof that is correct about a model that is wrong. The agent is therefore checked three times, from angles chosen so that each covers a blind spot of the others.
+A proof can be correct about a statement that misses the point. Veil's model checker (`[PGK+25]`) gives a second look. It runs on `step`, the same definition the theorems are about, among people who write, pay, cut, crank, collect and wait in any order. There is no separate model that could drift from it. The search looks for an account that holds less than its agent says, a reserve that was spent, and an episode that would come out otherwise now than when it could first be made.
 
-The first angle is universal induction in Lean 4. `CommonsMindModel.lean` defines the transition function `cmStep` over all parameter sets and proves the theorems quoted above for every finite trace. These proofs are as strong as their statements and no stronger: if the model omitted a check, the theorems would still be true of the model.
-
-The second angle is a breadth-first search in the same file. Compile-time `#guard` checks explore more than 200 states apiece for a frontier-with-fallback model and an open-weights model with a one-epoch timelock. They check the invariant and whether idle work can start despite a keeper crash. Two further searches find floor violations in variants that omit the spending checks or charge the treasury for incoming mail. A separate `#tooth` computes two different next cortex values for inbox masks 1 and 3 under the same beacon.
-
-The third angle is an independent specification in Veil 2.0 (`[PGK+25]`). Five sub-protocols use finite model checks, expected mutation failures, bounded symbolic traces and SMT-based inductive checks of safety. The temporal result for mail uses a finite instance with two keepers and three messages. The coupled model has its own finite check and bounded traces. These results concern the stated transition systems. They leave the correspondence with a host's cryptographic checks to be established.
+It also gets six rules with one planted fault each, and has to find a run for every one of them.
 
 #manual-table(
-  (104pt, 1fr, 1fr),
-  [*Veil sub-protocol*], [*Safety properties (selection)*], [*Mutations and traces that must behave*],
-  [`CognitionAntiReroll`], [`no_forged_200_accepted`, `no_precommit_peek`, `no_frontier_grinding`, `sats0_only_after_quorum_commit`], [Single compromised enclave forges `200 OK`; temperature-0 shadow preview; early key release without deferred decryption; hardened system has no forgery or peek in 6 steps (`unsat trace`).],
-  [`HttpFaultBinarySplit`], [`no_honest_mail_censored`, `no_poison_mail_executed`, `cred_fault_forfeits_fee_and_5xx_zero_penalty`], [Without binary split, or with an unpinned header, honest mail is censored (`sat trace`); LTL `#temporal_check` that poison is isolated and honest mail eventually executes.],
-  [`MailGasTreasury`], [`mail_pump_zero_treasury_drain`, `treasury_conserved`, `floor_reserve_intact`, `epoch_spend_capped`], [Turning off `mail_pays_own_gas` drains the treasury (`sat trace`); hardened accounting shows zero drain in 6 steps (`unsat trace`).],
-  [`SuccessorDeprecation`], [`no_silent_auto_downgrade`, `single_injection_cannot_hijack`, `dissent_vetoes_pending_successor`, `live_endpoint_never_falsely_deprecated`], [With $K = 1$ a prompt injection hijacks succession; dead endpoint hibernates then migrates by beacon; false claim against a live endpoint is slashed by a canary.],
-  [`SpineRespondOrSlash`], [`no_payout_from_unfinalized_tip`, `no_payout_from_fraudulent_tip`, `finalized_tips_always_valid`, `anti_sybil_self_slash_loss`], [Three fault classes over `Sheetpan` spine tips; a fraudulent object-lane tip is slashed and rejected; a bogus challenge against a valid tip is defended and the challenger slashed.],
+  (150pt, 1fr),
+  [*Planted fault*], [*What the search finds*],
+  [The draw is of any later block], [A letter, a cut and some blocks: the same episode comes out in two ways.],
+  [The budget is what the treasury has at the crank], [A payment into the treasury after the cut changes what the episode does.],
+  [A letter's fee is promised and not taken in], [One letter: the account holds less than it owes.],
+  [Nothing keeps an act from the reserve], [One letter, one episode: the reserve is spent.],
+  [A brain's words are taken without their proof], [Two keepers show different words for one cut.],
+  [An episode is passed over that can still be proved], [One cut ends in two ways.],
 )
 
-The coupled model in `veil/CommonsMind.lean` joins all of them in one state space with every defense enabled and one enclave compromised, and its exhaustive check passes. Flipping the single toggle `single_enclave_mode` from a multi-vendor split key to one enclave produces, as an asserted expected failure, a violation of `no_forged_200_accepted` in the coupled protocol as well as in isolation.
-
-#counterexample-box(
-  "A single compromised enclave forges a server reply",
-  [With the TLS client inside one enclave (`single_enclave_mode = true`) and that enclave compromised, the adversary's `adv_forge_200` action is enabled in the first step from the initial state, and the agent accepts a fabricated `200 OK`. With a multi-vendor split key (one of two vendors compromised) and a deferred-decryption committee (one of three notaries corrupt, threshold two), the same action is never enabled, and the inductive check of `no_forged_200_accepted` succeeds.],
-  src: "veil/CommonsMind.lean · veil/CommonsMind/CognitionAntiReroll.lean",
-)
-
-What did running three methods buy? The universal proofs establish properties for every parameter set, which no finite check can. The mutation checks establish that the model is sensitive to the defenses it claims to need, which no universal proof can. The Veil specification, written separately and with a richer adversary, found a genuine policy question, automatic fallback on silence, on which the first model had taken the weaker position. None of the three replaces the others.
+The search is bounded, so finding nothing in the real rule says nothing about longer runs. The theorems cover those. Neither says anything about the hash functions, the proof system behind a brain, the chain of blocks or the Rust that receivers run.
 
 #spec-card(
-  "Public Operatorless Agent episode and constitutional discipline",
-  tag: "CommonsMind / ConstitutionMode",
-  purpose: [Specify how an untrusted keeper can propose one episode under fixed treasury and cognition rules.],
-  inputs: [Current root, epoch, episode number, inbox seal, gas or pending wakeup, vault and host-checked cognition evidence.],
-  outputs: [An accepted Rust step advances the root and episode counter and updates local accounting. A payout requires a separate consumer.],
-  law: [Given initial coverage, the Lean model preserves the reserve. External mail cannot spend treasury funds. Accepted open-weights steps from the same revealed state agree on the next cortex, mask, seed and prompt.],
-  refusals: [Rust rejects stale episodes, a mismatched inbox, an early worker beacon and excess spending. Silence alone cannot trigger migration in Rust or Veil.],
-  proof: [PanZk/Bushel/CommonsMindModel.lean · veil/CommonsMind.lean and the five models above · Rust exercises in `commons_mind.rs` and `protocol_lab/poa.rs`],
+  "Public Operatorless Agent",
+  tag: "SovereignAgent",
+  purpose: [Let anybody run an agent that nobody controls.],
+  inputs: [Letters with fees, payments, and the draw of the first block after a cut.],
+  outputs: [Payments to collect, letters to other agents, paid requests to outside services, calls of a tool plan, wakeups and a next mind.],
+  law: [A cut has one outcome. The reserve and the epoch's cap hold for every mind. The account covers what the agent has and owes.],
+  refusals: [An episode before its block, a second cut, a mind that no episode chose, a letter under another transaction's signature.],
+  proof: [PanZk/Zkvm/SovereignAgent.lean · SovereignReflex.lean · SovereignMind.lean · veil/ClosedWorld/SovereignAgent.lean],
 )
 
 == A private agent with work in flight <ch-poa-private>
