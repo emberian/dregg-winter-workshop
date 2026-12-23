@@ -410,7 +410,7 @@ theorem promise_pipelining_preserves_capability_seam {M W Salt D : Type}
     split at hpipe
     · rename_i hpCond
       cases hpipe
-      have hsound := dag_pcd_causal_cone_sound diamondParents recOf commitFn
+      have hsound := dag_pcd_causal_cone_sound diamondParents diamondParents_wf recOf commitFn
         loggedOpenings expectedSchema Φ hfree ⟨3, by omega⟩ hconeVer
       have hroot := hsound ⟨3, by omega⟩ (InCausalCone.refl _)
       refine ⟨hpCond.2.2.1, hpCond.2.2.2, rfl, ?_, ?_, ?_⟩
@@ -654,7 +654,7 @@ theorem multiverse_wormhole_admits_iff_ancestor_cone_conserves_floor {V Salt D :
       ∀ u, InCausalCone parents u tip →
         ObeysConservationFloor (recOf u).localWit ∧
         (recOf u).exportOpen.payload.physicsDomain = conservationFloorDomain := by
-  have hsound := dag_pcd_causal_cone_sound parents recOf commitFn loggedOpenings expectedSchema
+  have hsound := dag_pcd_causal_cone_sound parents hwf recOf commitFn loggedOpenings expectedSchema
     conservationCompliancePhi hfree tip hconeVer
   have hphiCone : ∀ u, InCausalCone parents u tip →
       conservationCompliancePhi
