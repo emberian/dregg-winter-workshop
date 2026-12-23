@@ -2,6 +2,7 @@
 import PanZk.Zkvm.SolanaSquaredBook.BatchSpan
 import PanZk.Zkvm.SolanaSquaredBook.L1Vault
 import PanZk.Zkvm.SolanaSquaredBook.WindOut
+import PanZk.Zkvm.SolanaSquaredBook.SettlerPay
 import PanZk.Zkvm.SolanaSquaredBook.Pays
 
 /-!
@@ -17,5 +18,6 @@ import PanZk.Zkvm.SolanaSquaredBook.Pays
 * `BatchSpan`: many batches are one run of the book, which L1 settles by one proof; no batch of them is left out.
 * `L1Vault`: a treasury replaces its verifier key in a vault where L1 checks the `.zolean` certificate itself.
 * `WindOut`: the end of a vault whose committee is gone: it pays everybody, once, and locks nothing.
+* `SettlerPay`: an exit for the work of settling a batch is paid to who did the work, whoever signs the settlement.
 * `Pays`: whom a batch pays is what its transactions' digests name.
 -/

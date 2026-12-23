@@ -607,10 +607,14 @@ impl L1 {
     }
 
     fn claim(&mut self, h: &Header, exits: &[Exit], i: usize, amount: u64) -> TransactionResult {
+        self.claim_to(h, exits, i, amount, exits[i].recipient)
+    }
+
+    fn claim_to(&mut self, h: &Header, exits: &[Exit], i: usize, amount: u64, to: Address) -> TransactionResult {
         let at = Place { instance: h.instance, epoch: h.epoch, seq: h.seq, inbox_chain: [0; 32] };
         let path = exit_tree(&at, exits).1[i];
         let data = [&[l1::CLAIM][..], &h.seq.to_le_bytes(), &(i as u32).to_le_bytes(), &amount.to_le_bytes(), path.as_flattened()].concat();
-        let accounts = vec![rw(self.vault), rw(self.record(l1::BATCH_SEED, h.seq)), rw(Pubkey::new_from_array(exits[i].recipient))];
+        let accounts = vec![rw(self.vault), rw(self.record(l1::BATCH_SEED, h.seq)), rw(Pubkey::new_from_array(to))];
         self.send(&[self.ix(accounts, data)], false)
     }
 
@@ -2290,6 +2294,72 @@ fn settle_paid<E: SemField>(name: &str, c: &Child, actions: usize, p: Paid, open
         cost
     });
     (cost, ran)
+}
+
+/// Exits 0 and 1 of the batch under `h` are of `n` lamports each to the settler. `worker` carried the batch and `signer`, another,
+/// signed its settlement: the first is paid, once for each, and neither `signer` nor the name itself is.
+fn pays_who_carried(l: &mut L1, h: &Header, exits: &[Exit], n: u64, worker: Pubkey, signer: Pubkey) {
+    assert_ne!(worker, signer);
+    let name = Pubkey::new_from_array(l1::SETTLER);
+    l.svm.airdrop(&name, 1_000_000).unwrap();
+    let held = [worker, signer, name].map(|k| l.svm.get_balance(&k).unwrap());
+    for to in [signer, name, Pubkey::new_from_array([0x7E; 32])] {
+        assert!(bad_state(l.claim_to(h, exits, 0, n, to.to_bytes())), "{to}");
+    }
+    assert!(bad_state(l.claim_to(h, exits, 0, n + 1, worker.to_bytes())), "another amount");
+    // The claims are sent by the payer, who pays their fees: the vault's lamports say what was paid.
+    let vault = l.svm.get_balance(&l.vault).unwrap();
+    l.claim_to(h, exits, 0, n, worker.to_bytes()).unwrap();
+    let after = l.svm.get_balance(&worker).unwrap();
+    assert!(after > held[0], "{after} after {}", held[0]);
+    assert!(bad_state(l.claim_to(h, exits, 0, n, worker.to_bytes())), "claimed twice");
+    l.claim_to(h, exits, 1, n, worker.to_bytes()).unwrap();
+    assert_eq!(l.svm.get_balance(&l.vault).unwrap(), vault - 2 * n);
+    assert_eq!([signer, name].map(|k| l.svm.get_balance(&k).unwrap()), [held[1], held[2]]);
+}
+
+/// The operator signs the settlement of a batch that somebody else ran. What the batch pays its settler goes to who ran it.
+#[test]
+fn a_run_pays_who_carried_it() {
+    let vault = L1::vault_address();
+    let mut c = step_ledger(solana_key(&vault.to_bytes()));
+    let genesis = c.ledger.clone();
+    let name: Vec<u8> = c.chain.instance().iter().flat_map(|w| w.to_le_bytes()).collect();
+    let mut l = L1::open_with(&genesis.commitment(), name.try_into().unwrap());
+    l.deposit(20_000_000, A);
+    let Paid { batch, exits, .. } = paid(&mut c, 2, l1::SETTLER);
+    let r = l.open_run(1, &genesis).unwrap();
+    l.run_batch(r, &batch.l1_items(PAIRS).unwrap()).unwrap();
+    let above: Vec<Exit> = exits.iter().map(|e| Exit { recipient: l1::SETTLER, amount: e.1 }).collect();
+    let h = header_of(&l, &genesis.commitment(), batch.ledger().commitment(), &above);
+    l.settle_with(&h, &l.certificate(&h, &[0, 1, 2]), true, &[r]).unwrap();
+    let (worker, signer) = (l.payer.pubkey(), l.operator.pubkey());
+    pays_who_carried(&mut l, &h, &above, 1_000_000, worker, signer);
+}
+
+/// The same of a batch whose proof somebody else had checked.
+#[test]
+fn a_check_pays_who_carried_it() {
+    let vault = L1::vault_address();
+    let mut c = step_ledger(solana_key(&vault.to_bytes()));
+    let genesis = c.ledger.clone();
+    let (counts, programs) = room::<BinExt>("large");
+    let Paid { batch, deposits, exits } = paid(&mut c, 2, l1::SETTLER);
+    let (proof, after) = batch.prove_l1_in::<BinExt>(Opening1::EVERYDAY, &counts, [5; 32]).unwrap();
+    let words = proof.words().unwrap();
+    let digest = H.keccak256(&[&[0xFF; 4][..], machine::bytes(&proof.key(&programs).unwrap())].concat());
+    let mut l = L1::open_with(&genesis.commitment(), step_name(&c, &[digest]));
+    l.svm.airdrop(&l.payer.pubkey(), 1_000_000_000_000).unwrap();
+    l.deposit(20_000_000, A);
+    let key = l.seal(&proof, &programs);
+    let (check, _) = l.upload(&key, &words, 50);
+    l.check(&key, check, &words).unwrap();
+    l.tell(check, &deposits, &exits, &[key.digest]).unwrap();
+    let above: Vec<Exit> = exits.iter().map(|e| Exit { recipient: l1::SETTLER, amount: e.1 }).collect();
+    let h = header_of(&l, &genesis.commitment(), after.commitment(), &above);
+    l.settle_with(&h, &l.certificate(&h, &[0, 1, 2]), true, &[check]).unwrap();
+    let (worker, signer) = (l.payer.pubkey(), l.operator.pubkey());
+    pays_who_carried(&mut l, &h, &above, 1_000_000, worker, signer);
 }
 
 /// L1 checks a real proof of a batch and settles it, in transactions below 1.35M units each, the proof written by the same

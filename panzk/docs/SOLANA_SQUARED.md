@@ -146,7 +146,13 @@ first batch's root to the last's, with one digest each for all their claims, dep
 | **Light client** | One roster it trusts | Follows hand-offs, checks a certificate, samples 144 bytes' worth of data, opens one account | It takes the batch's execution from the committee |
 | **Child instance** | An account of its parent, whose commitment is the child's state | Settles its batch in a leg: one proof, or its actions run again | It takes no more than its port, whatever it proves |
 
-Settling by proof (`CHECK_*`) needs no role: whoever pays for the calls may crank the check.
+Settling by proof (`CHECK_*`) needs no role to check the proof: anybody may open a check of it and carry it, and every call of one is
+signed by the key that opened it. Another cannot go on with it; they open their own.
+
+**Pay for settling.** An exit addressed to the 32 bytes `SSQ exit to whoever settled this` (`bridge_vault::SETTLER`) is paid to the key that carried
+the check, or the run, beside which its batch settled. Who signs `SETTLE` or `CLAIM` changes nothing about that; where a quorum alone settles, it is
+the signer of `SETTLE`. So a batch the committee certified with such an exit pays whoever brings it to L1, also after the operator's
+lease has lapsed. No node makes this exit yet, and the fees the kernel collects cannot be drawn to fund it.
 
 ## 5. The two kinds of vault
 
@@ -180,6 +186,7 @@ this program.
 | `SolanaSquaredBook/L1Claims.corrupt_committee_cannot_settle_unverified_claim`, `WindOut.windout_solvent`, `no_permanent_lock_under_dead_committee` | In a vault that names a step ledger: no quorum settles a claim L1 has not established; a frozen vault has the lamports of everybody, and each move that pays them out needs neither the committee nor the operator | `claim_run.rs`, `wind_out.rs`, `bridge.rs` |
 | `WindOut.who_could_move_it_can_leave`, `unread_key_never_moves`, `frozen_treasury_keeps_its_floor`, `treasury_has_a_next_update` | Whoever could take lamports out of an account by a leg on L1 can take as many out of the frozen vault; an account whose key L1 does not read moved in neither; a treasury is paid by updates no larger than its floor lets one be, and has a next one from every count | `wind_out.rs`, `bridge.rs` |
 | `SolanaSquaredBook/BatchSpan.span_is_one_run`, `span_settles_on_l1` | Batches one after another are one run of the book; one proof settles them, and the kernel goes through each one's root. A batch's claims or exits left out do not settle | `step/span.rs` |
+| `SolanaSquaredBook/SettlerPay.settler_is_who_carried`, `paying_the_signer_robs` | The settler's exit goes to a key that signed every call of the work, and nobody else signed one; paying the settlement's signer instead lets another take it all | `bridge.rs` `settle`, `claim`; `bridge_vault::paid_to` |
 | `SolanaSquaredBook/L1Vault.l1_treasury_conserves`, `corrupt_committee_cannot_upgrade_unadmitted` | Where L1 checks the certificates, a treasury keeps its floor and its books whoever signs; no quorum upgrades one to a circuit without a finished check for that floor | `vault_floor.rs`, `claim_run.rs`, `step/l1_floor.rs` |
 | `VaultFloor.Proofs.fixed_admitted`, `split_admitted` | The two treasury circuits are safe and live | exported as `.zolean`; `vault.rs` admits by them |
 | `SolanaSquaredVault.treasury_conserves`, `release_capped`, `admitted_can_pay` | Section 2 | `Verifier::check_vault` |

@@ -9,7 +9,9 @@
 //!   chain's value there.
 //! * A batch ([`Header`]) settles on a quorum of the committee over its digest, in order, from the
 //!   settled state. The vault itself checks that its lamports cover what the batch pays out.
-//! * An exit is claimed with a path under the batch's exit root ([`exit_leaf`]).
+//! * An exit is claimed with a path under the batch's exit root ([`exit_leaf`]). One addressed to [`SETTLER`] is for the work of
+//!   settling: it is paid to whoever carried the run or the check beside which the batch settled, every call of which that key signed,
+//!   and not to who signed the settlement (Lean `settler_is_who_carried`, `paying_the_signer_robs`).
 //! * The operator holds a lease on the next batch ([`may_prove`]). Two pre-confirmations of one
 //!   sequence number, or a lapsed lease, take the whole bond: nine tenths burned, a tenth to whoever
 //!   showed it ([`burn_and_bounty`]).
@@ -166,8 +168,10 @@ pub const DEPOSIT_LEN: usize = D_BACK + 32;
 pub const B_DIGEST: usize = 8;
 pub const B_EXITS: usize = B_DIGEST + 32;
 pub const B_ZODA: usize = B_EXITS + 32;
+/// Whom an exit to [`SETTLER`] is paid to: who opened the run or the check the batch settled by, or who settled it on a quorum alone.
+pub const B_SETTLER: usize = B_ZODA + 144;
 /// One bit an exit claimed.
-pub const B_CLAIMED: usize = B_ZODA + 144;
+pub const B_CLAIMED: usize = B_SETTLER + 32;
 pub const BATCH_LEN: usize = B_CLAIMED + MAX_EXITS / 8;
 
 pub const EXIT_DEPTH: usize = 8;
@@ -355,6 +359,14 @@ pub fn deposit_link(h: &impl Keccak256Oracle, chain: &Digest, index: u64, amount
 
 pub fn exit_leaf(h: &impl Keccak256Oracle, instance: &[u8; 32], seq: u64, index: u32, recipient: &[u8; 32], amount: u64) -> Digest {
     h.keccak256_slices(&[b"SSQEXIT1", instance, &seq.to_le_bytes(), &index.to_le_bytes(), recipient, &amount.to_le_bytes()])
+}
+
+/// The name an exit for the work of settling its batch is addressed to (Lean `settlerName`). It is nobody's address.
+pub const SETTLER: [u8; 32] = *b"SSQ exit to whoever settled this";
+
+/// Whom an exit addressed to `name` is paid to, by its batch's record (Lean `Desk.payee`).
+pub fn paid_to(batch: &[u8; BATCH_LEN], name: &[u8; 32]) -> [u8; 32] {
+    if *name == SETTLER { batch[B_SETTLER..B_CLAIMED].try_into().expect("32 bytes") } else { *name }
 }
 
 pub fn exit_node(h: &impl Keccak256Oracle, l: &Digest, r: &Digest) -> Digest {

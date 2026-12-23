@@ -316,13 +316,16 @@ impl Devnet {
         self.send(&[ed25519_ix(&sigs), ix(accounts, data)], operator, 400_000)
     }
 
-    /// Pay exit `i` of a settled batch to its recipient.
+    /// Pay exit `i` of a settled batch to its recipient, or to the batch's settler.
     pub fn claim(&mut self, h: &Header, exits: &[Exit], i: usize) -> Result<u64, String> {
         let at = Place { instance: h.instance, epoch: h.epoch, seq: h.seq, inbox_chain: [0; 32] };
         let path = exit_tree(&at, exits).1[i];
         let data =
             [&[l1::CLAIM][..], &h.seq.to_le_bytes(), &(i as u32).to_le_bytes(), &exits[i].amount.to_le_bytes(), path.as_flattened()].concat();
-        let accounts = vec![rw(self.vault), rw(self.record(l1::BATCH_SEED, h.seq)), rw(Pubkey::new_from_array(exits[i].recipient))];
+        let record = self.record(l1::BATCH_SEED, h.seq);
+        let batch = self.svm.get_account(&record).ok_or("the batch is not settled")?;
+        let to = l1::paid_to(batch.data.as_slice().try_into().map_err(|_| "a batch's record")?, &exits[i].recipient);
+        let accounts = vec![rw(self.vault), rw(record), rw(Pubkey::new_from_array(to))];
         self.send(&[ix(accounts, data)], false, 400_000)
     }
 

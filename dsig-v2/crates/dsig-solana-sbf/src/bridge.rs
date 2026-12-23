@@ -271,8 +271,8 @@ fn run_close(id: &Address, a: &mut [AccountView]) -> ProgramResult {
 }
 
 /// `run` is this program's of the vault's next batch, it is finished, and what it did is the header's.
-/// Whoever made it, it is not used up: it is of this one step of the vault.
-fn executed(id: &Address, v: &[u8; VAULT_LEN], h: &Header, run: &AccountView) -> ProgramResult {
+/// Whoever made it, it is not used up: it is of this one step of the vault. Who made it is returned: that key signed all its calls.
+fn executed(id: &Address, v: &[u8; VAULT_LEN], h: &Header, run: &AccountView) -> Result<[u8; 32], ProgramError> {
     if run.owned_by(id) && run.try_borrow()?.get(..8) == Some(&crate::semvm::machine::CHECK_MAGIC.to_le_bytes()[..]) {
         return proved(v, h, run);
     }
@@ -288,14 +288,15 @@ fn executed(id: &Address, v: &[u8; VAULT_LEN], h: &Header, run: &AccountView) ->
     {
         return Err(DENIED);
     }
-    Ok(())
+    Ok(r.payer)
 }
 
 /// `check` is of a proof, under a key the vault names, that the vault's next batch does what the header says.
-fn proved(v: &[u8; VAULT_LEN], h: &Header, check: &AccountView) -> ProgramResult {
-    use crate::semvm::settle::{digest, settled};
+fn proved(v: &[u8; VAULT_LEN], h: &Header, check: &AccountView) -> Result<[u8; 32], ProgramError> {
+    use crate::semvm::{machine::c, settle::{digest, settled}};
     let d = check.try_borrow()?;
-    let b = settled(super::semvm::words(&d)?).ok_or(DENIED)?;
+    let w = super::semvm::words(&d)?;
+    let b = settled(w).ok_or(DENIED)?;
     if digest(&b.vault) != h.instance
         || b.seq != h.seq
         || ledger_run::wide(&b.pre)[..] != v[V_STATE..V_LAST_BATCH]
@@ -305,7 +306,7 @@ fn proved(v: &[u8; VAULT_LEN], h: &Header, check: &AccountView) -> ProgramResult
     {
         return Err(DENIED);
     }
-    Ok(())
+    Ok(digest(&w[c::PAYER..c::KEY].try_into().expect("a key")))
 }
 
 /// Data: header, the signatures' instruction, the roster. Accounts: prover (signer), vault, batch
@@ -332,11 +333,11 @@ fn settle(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     }
     let digest = h.digest(&H);
     certified(&c, &rest[1..], sysvar, rest[0], &cert_message(&digest))?;
-    match (v[V_EXECUTION..] == [0; 32], run) {
-        (true, []) => {}
+    let settler = match (v[V_EXECUTION..] == [0; 32], run) {
+        (true, []) => *prover.address().as_array(),
         (false, [run]) => executed(id, &v, &h, run)?,
         _ => return Err(BAD),
-    }
+    };
     // The seat's lease.
     let now = Clock::get()?.slot;
     let seated = v[V_SEATED] == 1;
@@ -373,7 +374,8 @@ fn settle(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
         b[..8].copy_from_slice(BATCH_SEED);
         b[B_DIGEST..B_EXITS].copy_from_slice(&digest);
         b[B_EXITS..B_ZODA].copy_from_slice(&h.exits_root);
-        b[B_ZODA..B_CLAIMED].copy_from_slice(&h.zoda);
+        b[B_ZODA..B_SETTLER].copy_from_slice(&h.zoda);
+        b[B_SETTLER..B_CLAIMED].copy_from_slice(&settler);
     }
     let mut v = vault.try_borrow_mut()?;
     v[V_STATE..V_LAST_BATCH].copy_from_slice(&h.post_state);
@@ -390,7 +392,8 @@ fn settle(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     Ok(())
 }
 
-/// Data: batch, exit index, amount, path. Accounts: vault, batch record, recipient.
+/// Data: batch, exit index, amount, path. Accounts: vault, batch record, whom the exit is paid to: the one it is addressed to, or
+/// the batch's settler for an exit to [`SETTLER`].
 #[inline(never)]
 fn claim(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let [vault, batch, recipient] = a else { return Err(BAD) };
@@ -405,12 +408,17 @@ fn claim(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     }
     let mut path = [[0; 32]; EXIT_DEPTH];
     path.as_flattened_mut().copy_from_slice(&data[20..]);
-    let leaf = exit_leaf(&H, vault.address().as_array(), seq, index, recipient.address().as_array(), amount);
     let claimed = rd_u64(&v, V_CLAIMED).checked_add(amount).ok_or(OVERFLOW)?;
     {
         let mut b = batch.try_borrow_mut()?;
+        let b: &mut [u8; BATCH_LEN] = (&mut *b).try_into().map_err(|_| STATE)?;
         let (byte, bit) = (B_CLAIMED + index as usize / 8, 1 << (index % 8));
-        if exit_root_of_path(&H, leaf, index, &path)[..] != b[B_EXITS..B_ZODA] || b[byte] & bit != 0 {
+        let to = recipient.address().as_array();
+        let is = |name: &[u8; 32]| {
+            let leaf = exit_leaf(&H, vault.address().as_array(), seq, index, name, amount);
+            paid_to(b, name) == *to && exit_root_of_path(&H, leaf, index, &path)[..] == b[B_EXITS..B_ZODA]
+        };
+        if !(is(to) || is(&SETTLER)) || b[byte] & bit != 0 {
             return Err(STATE);
         }
         b[byte] |= bit;
