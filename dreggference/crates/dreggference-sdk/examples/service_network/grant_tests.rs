@@ -182,10 +182,9 @@ fn invalid_reservations_do_not_enroll_principals_or_reach_wallet() {
                 host.cap_turn_seq(BUYER)
             )
         );
-        // The host's Mldsa44Keyring holds verifying keys only, so no refusal leaves it able to
-        // sign as BUYER or AGENT; both keys stay enrolled for the valid award below.
+        // The host starts without keys, and `purchase` enrolls the two only for an order it checked.
         for who in [BUYER, AGENT] {
-            assert!(host.authenticator_mut().key(who).is_some());
+            assert!(host.authenticator_mut().key(who).is_none());
         }
     }
     // A valid award can still use the same controller after preflight refusals.
@@ -193,6 +192,9 @@ fn invalid_reservations_do_not_enroll_principals_or_reach_wallet() {
     let (amount, order) =
         purchase(host, &plan, &terms, SCOPE, CAP, NOW, tier, |_| Ok(17u64)).unwrap();
     assert_eq!((amount, order), (17, approved.digest));
+    for who in [BUYER, AGENT] {
+        assert!(host.authenticator_mut().key(who).is_some());
+    }
 
     // Identical funding terms do not identify the authorized order.
     let mut other = plan.clone();
