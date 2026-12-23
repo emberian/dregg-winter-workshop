@@ -5,7 +5,7 @@ import PanZk.Pool.PoolSpendSlabEmit
 /-!
 # Multi-Asset Variable-Amount `DRGPOOL5` (`2-in / 3-out`) Note Spend as One `SlabCircuit`
 
-Single-source Lean 4 specification, `SlabCircuit` construction, WPRG v1 emitter, and machine-checked
+Single-source Lean 4 specification, `SlabCircuit` construction, and machine-checked
 soundness proof (`0 sorry`) for `DRGPOOL5`:
 
 1. **Exact `135-Byte` One-Block Note (`note5Commit`):**
@@ -55,8 +55,7 @@ open PanZk.Pool.PoolSpend (hashRows hashRows_sound hashOut hash32Lo nodeTag pool
   quadNode QuadStep StepWF climb climb_zero climb_one climb_two climb_three pathRoot pathRoot_length
   treeNode treeNode_length pathIdx pathIdx_lt pathRoot_extract Pool poolLeaf poolLeaf_length
   SpongeQuery TraceCollision TraceCollision.pair pathQueries member_extract paths_collide_of_ne
-  emptyLeaf list4_congr eqWord_sat_iff onehot_some encodeSlabCircuitWprg
-  wprgTotalTerms)
+  emptyLeaf list4_congr eqWord_sat_iff onehot_some)
 
 set_option autoImplicit false
 
@@ -1309,26 +1308,6 @@ theorem tooth_spend_duplicate_nullifier_unsat (d : Nat) (hd : 2 * d < 64)
       cmOut0 cmOut1 cmOut2 pubAsset binding pubOut
       hRoot hScope hNf hNf hCm0 hCm1 hCm2 hPubA hBind w hsat
   exact hneq rfl
-
-/-! ## `WPRG` v1 Emission -/
-
-/-- Production depth-12 `DRGPOOL5` `2-in / 3-out` circuit (`11,992` words, `37` public words). -/
-def pool5SpendCircuit12 : SlabCircuit := pool5SpendCircuit pool5Depth
-
-/-- Canonical `WPRG` v1 bytes of `pool5SpendCircuit d` (`37` public words at offset `0`). -/
-def pool5SpendWprgAt (d : Nat) : ByteArray :=
-  encodeSlabCircuitWprg (pool5SpendCircuit d) 37 0 37
-
-/-- `WPRG` v1 bytes of `pool5SpendCircuit12`. -/
-def pool5SpendWprg : ByteArray :=
-  pool5SpendWprgAt pool5Depth
-
-/-- Emit `pool5SpendWprgAt d` to `outPath`. -/
-def emitPool5SpendWprg (d : Nat) (outPath : String) : IO Unit := do
-  let c := pool5SpendCircuit d
-  let bytes := pool5SpendWprgAt d
-  IO.FS.writeBinFile outPath bytes
-  IO.println s!"pool5-spend d={d} wprg: words={c.numWords} pubIo={c.pubIoWords.length} andRows={c.andRows.length} terms={wprgTotalTerms c} bytes={bytes.size}"
 
 end PanZk.Pool.Pool5Spend
 

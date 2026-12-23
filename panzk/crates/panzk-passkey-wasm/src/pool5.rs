@@ -1,6 +1,6 @@
 //! Browser WASM `DRGPOOL5` + `ShieldedCoReceipt` + `FaceIdPrfCustody` wallet lifecycle,
 //! `DRGDISC2` padded FIPS 203 `ML-KEM-1024` note discovery (ephemeral 16-bit blinded FMD hints),
-//! and in-WASM `pool5SpendWprg` (`d = 12` production `11,982`-word and `d = 2` fast `5,082`-word)
+//! and in-WASM `pool5SpendCircuit` (`d = 12` production `11,992`-word and `d = 2` fast `5,092`-word)
 //! `dsig-solana-wire` HVZK prover and local self-verifier.
 //!
 //! # Zero-IndexedDB-Secret Architecture
@@ -14,7 +14,7 @@
 //!   filtering out `99.9985%` of foreign memos in `O(1)` via unlinkable 16-bit ephemeral FMD hints
 //!   before decapsulation, verifying note ownership, and computing each discovered note's exact
 //!   `135 B` [`DrgPool5Note::commitment`] and `111 B` deployment-bound [`pool5_nullifier`].
-//! * Spend proofs synthesize the exact single-source Lean-emitted `pool5SpendWprg` witness
+//! * Spend proofs synthesize the exact single-source Lean-emitted spend witness
 //!   (`PanZk.Pool.Pool5Spend.pool5SpendCircuit`), generate the `dsig-solana-wire` HVZK proof
 //!   (`Everyday80` or `Standard128`), locally verify it against the pinned VK digest before
 //!   submission, and scrub the secret witness trace before returning.
@@ -76,13 +76,13 @@ static POOL5_JOINSPLIT_D2_WPRG_GZ: &[u8] =
 static JS_VK_CACHE_D12: OnceLock<(Vec<u8>, [u8; 32])> = OnceLock::new();
 static JS_VK_CACHE_D2: OnceLock<(Vec<u8>, [u8; 32])> = OnceLock::new();
 
-/// Supported 4-ary `DRGPOOL5` Merkle tree depths for in-WASM `pool5SpendWprg` proving.
+/// Supported 4-ary `DRGPOOL5` Merkle tree depths for in-WASM spend proving.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Pool5DepthMode {
-    /// Fast depth-2 4-ary pool (`16` leaves, `5,082` words, `5,047` AND rows, `word_vars = 13`).
+    /// Fast depth-2 4-ary pool (`16` leaves, `5,092` words, `5,060` AND rows, `word_vars = 13`).
     FastD2 = 2,
-    /// Production depth-12 4-ary pool (`16,777,216` leaves, `11,982` words, `12,067` AND rows, `word_vars = 14`).
+    /// Production depth-12 4-ary pool (`16,777,216` leaves, `11,992` words, `12,080` AND rows, `word_vars = 14`).
     ProductionD12 = 12,
 }
 
@@ -118,7 +118,7 @@ fn inflate_vk_payload(gz_bytes: &[u8], expected_raw_len: usize) -> (Vec<u8>, [u8
     let mut dec = GzDecoder::new(gz_bytes);
     let mut wprg = Vec::with_capacity(expected_raw_len);
     dec.read_to_end(&mut wprg)
-        .expect("embedded Lean pool5SpendWprg gzip must decompress");
+        .expect("embedded Lean JoinSplit WPRG gzip must decompress");
     encode_vk_payload(&wprg, &[], &[])
 }
 
@@ -574,7 +574,7 @@ impl Pool5ProofBundle {
         }
     }
 
-    /// Verify this proof bundle locally against the pinned Lean-emitted `pool5SpendWprg` VK while
+    /// Verify this proof bundle locally against the pinned banked spend VK while
     /// enforcing `self.tier >= min_tier` (refusing any `Everyday80 -> Standard128` downgrade!).
     pub fn verify(&self, min_tier: SolanaSecurityTier) -> Result<SolanaSecurityTier, String> {
         verify_pool5_proof(
@@ -1002,7 +1002,7 @@ impl WasmPool5Vault {
         discovered
     }
 
-    /// Synthesize the exact `pool5SpendWprg` witness (`11,982` words for `d = 12`, `5,082` words
+    /// Synthesize the exact `pool5SpendCircuit` witness (`11,992` words for `d = 12`, `5,092` words
     /// for `d = 2`) using this vault's in-memory `sk_spend`, generate the `dsig-solana-wire` HVZK
     /// proof bytes (`Everyday80` or `Standard128`), locally verify the proof before returning, and
     /// zeroize the witness trace.
@@ -1047,7 +1047,7 @@ impl WasmPool5Vault {
     }
 }
 
-/// Synthesize the exact `pool5SpendWprg` witness trace from an explicit [`Pool5SpendWitness`],
+/// Synthesize the exact `pool5SpendCircuit` witness trace from an explicit [`Pool5SpendWitness`],
 /// generate a `dsig-solana-wire` HVZK proof (`Everyday80` or `Standard128`), locally self-verify
 /// it against the pinned Lean-emitted VK, and zeroize the witness trace before returning.
 pub fn prove_pool5_witness(
@@ -1110,7 +1110,7 @@ pub fn prove_pool5_witness(
 }
 
 /// Verify a serialized `DRGPOOL5` `dsig-solana-wire` proof against `statement` and the pinned
-/// Lean-emitted `pool5SpendWprg` VK for `mode`, enforcing `tier >= min_tier` (refusing any
+/// The banked spend VK for `mode`, enforcing `tier >= min_tier` (refusing any
 /// `Everyday80 -> Standard128` downgrade!).
 pub fn verify_pool5_proof(
     mode: Pool5DepthMode,

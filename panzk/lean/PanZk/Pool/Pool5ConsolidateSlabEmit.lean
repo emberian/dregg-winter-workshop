@@ -13,8 +13,8 @@ proof (`0 sorry`) for consolidating up to `8` active `135 B` `DRGPOOL5` notes sh
 1. **Shared Two-Branch Ownership (`pkPrf5`, `ownerRoot5`):**
    Computes `pk_prf = TurboSHAKE256("DRGPOOL5/PK/v1" || sk_spend)[0..32]` and
    `owner_root = TurboSHAKE256("DRGOWN/v1" || pk_prf || guard_root)[0..32]` once and shares
-   `owner_root` across all `8` input slots and the consolidated output note (`11,889` total words
-   and `11,965` AND rows at `d = 2`, fitting inside `word_vars = 14`, `row_vars = 14`).
+   `owner_root` across all `8` input slots and the consolidated output note (`12,225` total words
+   and `12,361` AND rows at `d = 2`, fitting inside `word_vars = 14`, `row_vars = 14`).
 2. **Masked Active Input Slots (`en_0 .. en_7`):**
    * Each slot `i ∈ {0..7}` carries a certified boolean mask `en_i ∈ {0, allOnes}`.
    * When active (`en_i = allOnes`): enforces `asset_i = txAsset`, authenticates the `135 B` note
@@ -996,10 +996,6 @@ theorem tooth_consolidate_duplicate_active_nullifier_unsat {d : Nat}
   v.hdistinct.1 (v.in1.active, nf1) (by simp) ha0 ha1 heq
 
 /-! ## 5. Fast-Test (`d = 2`) `WPRG` v1 Emission -/
-
-/-- Fast-mode depth-2 `8-to-1` `DRGPOOL5` dust consolidation circuit
-(`12,225` words, `12,361` AND rows, `48` public words — fits inside `word_vars = 14`, `row_vars = 14`). -/
-def pool5ConsolidateCircuit2 : SlabCircuit := pool5ConsolidateCircuit 2
 
 /-- Canonical `WPRG` v1 bytes of `pool5ConsolidateCircuit d` (`48` public words at offset `0`). -/
 def pool5ConsolidateWprg (d : Nat) : ByteArray :=

@@ -4,8 +4,8 @@ import PanZk.Pool.CoReceiptFillSlabEmit
 /-!
 # `DRGPAYW/v1` Shielded PayWord Streaming Channel Sub-Protocol in `DRGPOOL5` (`SlabM` / `WPRG` v1)
 
-Single-source Lean 4 specification, zero-magic-offset `SlabM` circuit construction, `WPRG` v1
-emitter, negative falsifiability teeth, and machine-checked soundness proofs (`0 sorry`) collapsing
+Single-source Lean 4 specification, zero-magic-offset `SlabM` circuit construction, negative
+falsifiability teeth, and machine-checked soundness proofs (`0 sorry`) collapsing
 streaming `PayWord` micropayment tabs (`DTIK0001` / `DVCH0001` ticks for inference tokens &
 onion relays) directly onto `DRGPOOL5`'s `135 B` `DrgPool5Note`:
 
@@ -49,7 +49,7 @@ open Dsig.Compiler.SlabDsl
 open PanZk.Pool.PoolSpend
   (hash32Lo nodeTag poolDomain QuadStep StepWF pathRoot treeNode treeNode_length pathIdx
    Pool poolLeaf poolLeaf_length SpongeQuery TraceCollision TraceCollision.pair
-   TraceCollision.mono emptyLeaf encodeSlabCircuitWprg wprgTotalTerms)
+   TraceCollision.mono emptyLeaf)
 open PanZk.Pool.Pool5Spend
   (pk5Tag own5Tag pkPrf5 ownerRoot5 note5Tag nf5Tag pool5Depth note5Words note5Commit
    note5Nullifier QuadMemberAt pool5Root SlotResolved slotResolved_of_member four_pow_eq_two_pow
@@ -1255,30 +1255,6 @@ theorem tooth_payword_same_leaf_same_nullifier {d maxSteps : Nat}
         (fun heq => hown (congrArg (fun t => t.2.2.1) heq))).mono fun q hq => ?_
       simp only [List.mem_cons, List.not_mem_nil, or_false] at hq
       rcases hq with rfl | rfl <;> simp [payWordLeafQueries, own1, own2, ck1, ck2, tag1, tag2]
-
-/-! ## 7. Production (`d = 12, maxSteps = 16`) & Fast-Test (`d = 2, maxSteps = 16`) `WPRG` v1 Emission -/
-
-/-- Default maximum PayWord ticks per shielded settlement circuit (`16` steps). -/
-def defaultPayWordMaxSteps : Nat := 16
-
-/-- Fast test depth-2, 16-step `DRGPAYW/v1` PayWord settlement circuit. -/
-def pool5PayWordCircuit2 : SlabCircuit := pool5PayWordSettleCircuit 2 defaultPayWordMaxSteps
-
-/-- Production depth-12, 16-step `DRGPAYW/v1` PayWord settlement circuit (`16.7M` leaves). -/
-def pool5PayWordCircuit12 : SlabCircuit := pool5PayWordSettleCircuit pool5Depth defaultPayWordMaxSteps
-
-/-- Canonical `WPRG` v1 bytes of `pool5PayWordSettleCircuit d maxSteps` (`26` public words at offset `0`). -/
-def pool5PayWordWprg (d maxSteps : Nat) : ByteArray :=
-  encodeSlabCircuitWprg (pool5PayWordSettleCircuit d maxSteps) 26 0 26
-
-/-- Emit `pool5PayWordWprg d maxSteps` to `outPath`. -/
-def emitPool5PayWordWprg (d maxSteps : Nat) (outPath : String) : IO Unit := do
-  unless 2 * d < 64 && maxSteps < 2 ^ 64 do
-    throw (IO.userError "PayWord requires depth ≤ 31 and a 64-bit step bound")
-  let c := pool5PayWordSettleCircuit d maxSteps
-  let bytes := pool5PayWordWprg d maxSteps
-  IO.FS.writeBinFile outPath bytes
-  IO.println s!"pool5-payword d={d} maxSteps={maxSteps} wprg: words={c.numWords} pubIo={c.pubIoWords.length} andRows={c.andRows.length} terms={wprgTotalTerms c} bytes={bytes.size}"
 
 end PanZk.Pool.Pool5PayWord
 

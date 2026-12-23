@@ -4,8 +4,8 @@ import PanZk.Pool.Pool5SpendSlabEmit
 /-!
 # Unified Rolling Partial-Fill `ShieldedCoReceipt` Fill / Cancel / Reclaim (`DRGPOOL5`) in `SlabM`
 
-Single-source Lean 4 specification, zero-magic-offset `SlabM` circuit construction, `WPRG` v1
-emitter, negative falsifiability teeth, and machine-checked soundness proofs (`0 sorry`) for
+Single-source Lean 4 specification, zero-magic-offset `SlabM` circuit construction, negative
+falsifiability teeth, and machine-checked soundness proofs (`0 sorry`) for
 `dreggference_wire::coreceipt_flash`:
 
 1. **1-Note-1-Nullifier Law (`coReceiptFillKey`, `coReceiptNoteOwnerRoot`, `appTag ≠ 0`):**
@@ -50,8 +50,7 @@ open Dsig.Compiler.SlabDsl
 open PanZk.Pool.PoolSpend
   (hash32Lo nodeTag poolDomain quadNode QuadStep StepWF climb climb_zero climb_one climb_two
    climb_three pathRoot treeNode treeNode_length pathIdx pathIdx_lt Pool poolLeaf
-   poolLeaf_length SpongeQuery TraceCollision TraceCollision.pair TraceCollision.mono emptyLeaf
-   encodeSlabCircuitWprg wprgTotalTerms)
+   poolLeaf_length SpongeQuery TraceCollision TraceCollision.pair TraceCollision.mono emptyLeaf)
 open PanZk.Pool.Pool5Spend
   (pk5Tag own5Tag note5Tag nf5Tag pool5Depth pkPrf5 ownerRoot5 note5Words note5Commit note5Nullifier
    QuadMemberAt pool5Root SlotResolved slotResolved_of_member pathIdx_cons_zero four_pow_eq_two_pow
@@ -1503,25 +1502,6 @@ theorem tooth_fill_proceeds_openable_by_maker {d : Nat}
     rw [hfk]
     exact v.hfillProceeds rfl
   · exact Or.inr hc
-
-/-! ## 7. Production (`d = 12`) & Fast-Test (`d = 2`) `WPRG` v1 Emission -/
-
-/-- Fast test depth-2 unified `CoReceipt` Fill/Cancel/Reclaim circuit (`16` leaves, `4,379` words). -/
-def coReceiptFillCircuit2 : SlabCircuit := coReceiptFillCircuit 2
-
-/-- Production depth-12 unified `CoReceipt` Fill/Cancel/Reclaim circuit (`16,777,216` leaves, `7,829` words). -/
-def coReceiptFillCircuit12 : SlabCircuit := coReceiptFillCircuit pool5Depth
-
-/-- Canonical `WPRG` v1 bytes of `coReceiptFillCircuit d` (`50` public words at offset `0`). -/
-def coReceiptFillWprg (d : Nat) : ByteArray :=
-  encodeSlabCircuitWprg (coReceiptFillCircuit d) 50 0 50
-
-/-- Emit `coReceiptFillWprg d` to `outPath`. -/
-def emitCoReceiptFillWprg (d : Nat) (outPath : String) : IO Unit := do
-  let c := coReceiptFillCircuit d
-  let bytes := coReceiptFillWprg d
-  IO.FS.writeBinFile outPath bytes
-  IO.println s!"coreceipt-fill d={d} wprg: words={c.numWords} pubIo={c.pubIoWords.length} andRows={c.andRows.length} terms={wprgTotalTerms c} bytes={bytes.size}"
 
 end PanZk.Pool.CoReceiptFill
 

@@ -1853,7 +1853,7 @@ pub unsafe extern "C" fn pool5_vault_clear(ptr: *const u8, len: usize) -> i32 {
     })
 }
 
-/// Return the pinned `32 B` `dsig-solana-sbf` `vk_digest` for Lean-emitted `pool5SpendWprg`.
+/// Return the pinned `32 B` `dsig-solana-sbf` `vk_digest` of the banked spend key.
 /// Fields: `depth (1: 2 or 12)`. Answers `0` with `vk_digest (32)`.
 ///
 /// # Safety
@@ -1941,7 +1941,7 @@ pub unsafe extern "C" fn pool5_scan_discovery_memos(ptr: *const u8, len: usize) 
     })
 }
 
-/// Synthesize a `2-in / 3-out` `DRGPOOL5` `pool5SpendWprg` witness (`d = 2` or `d = 12`) inside
+/// Synthesize a `2-in / 3-out` `DRGPOOL5` `pool5SpendCircuit` witness (`d = 2` or `d = 12`) inside
 /// WASM linear memory using the unlocked `WasmPool5Vault`'s `sk_spend`, generate the
 /// `dsig-solana-wire` HVZK proof (`Everyday80` or `Standard128`), and self-verify locally before
 /// returning.
@@ -2043,7 +2043,7 @@ pub unsafe extern "C" fn pool5_prove_spend(ptr: *const u8, len: usize) -> i32 {
 }
 
 /// Locally verify a `DRGPOOL5` `dsig-solana-wire` HVZK proof against `statement` and the pinned
-/// Lean-emitted `pool5SpendWprg` VK, refusing any `tier < min_tier` downgrade.
+/// banked spend VK, refusing any `tier < min_tier` downgrade.
 ///
 /// Fields: `depth (1)`, `tier (1)`, `min_tier (1)`, `pool_root (32)`, `pool_scope (32)`,
 /// `nf0 (32)`, `nf1 (32)`, `cm_out0 (32)`, `cm_out1 (32)`, `cm_out2 (32)`, `pub_asset (32)`,

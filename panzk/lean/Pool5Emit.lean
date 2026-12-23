@@ -6,7 +6,7 @@ import PanZk.Pool.PoolBanked
 /-! `pool5-emit OUTDIR`: write every Pool5 program that `dreggference-wire` ships
 gzip-compressed in `crates/dreggference-wire/artifacts`, each from its Lean circuit:
 
-* `pool5_consolidate_d{2,12}.wprg` (`Pool5Consolidate.pool5ConsolidateWprg`),
+* `pool5_consolidate_d2.wprg` (`Pool5Consolidate.pool5ConsolidateWprg`),
 * `pool5_joinsplit_d{2,12,16}.wprg` and `pool5_joinsplit_banked_d{2,12,16}.slbc`
   (`Pool5JoinSplitAndPoi.pool5JoinSplitWprg`, `pool5JoinSplitBankedSlbc`),
 * `pool5_joinsplit_evm_keccak256_d{2,6}.wprg` (`Pool5JoinSplitEvm.pool5JoinSplitEvmWprg`),
@@ -32,8 +32,7 @@ open PanZk.Pool
 
 def main (args : List String) : IO UInt32 := do
   let out := args.headD "."
-  for d in [2, 12] do
-    Pool5Consolidate.emitPool5ConsolidateWprg d s!"{out}/pool5_consolidate_d{d}.wprg"
+  Pool5Consolidate.emitPool5ConsolidateWprg 2 s!"{out}/pool5_consolidate_d2.wprg"
   for d in [2, 12, 16] do
     Pool5JoinSplitAndPoi.emitPool5JoinSplitWprg d s!"{out}/pool5_joinsplit_d{d}.wprg"
     Pool5JoinSplitAndPoi.emitPool5JoinSplitBankedSlbc d s!"{out}/pool5_joinsplit_banked_d{d}.slbc"

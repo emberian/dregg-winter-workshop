@@ -1772,7 +1772,7 @@ pub fn synthesize_pool5_consolidate_witness(
 }
 
 /// Single-source Lean-emitted depth-2 `8-to-1` `DRGPOOL5` dust consolidation `WPRG` v1 circuit
-/// (`11,889` words, `11,965` AND rows, `48` public words), gzip-compressed.
+/// (`12,225` words, `12,361` AND rows, `48` public words), gzip-compressed.
 #[cfg(feature = "std")]
 pub static POOL5_CONSOLIDATE_D2_WPRG_GZ: &[u8] =
     include_bytes!("../artifacts/pool5_consolidate_d2.wprg.gz");

@@ -23,10 +23,10 @@
 //!   the receipt answers for that transfer's inputs and no other. The program logs
 //!   [`ASSOCIATION_EVENT_TAG`] with the publisher, the roots and the links.
 //!
-//! The key a pool pins is [`pool5_association_sbf_vk`]: the Lean `WPRG`
-//! `PanZk.Pool.Pool5JoinSplitAndPoi.pool5AssociationProofWprg d`, the association circuit with
-//! its Keccak bank unrolled into flat rows (`pool5AssociationProofFlat_sound`), emitted by
-//! `lake exe pool5-emit` into `artifacts/pool5_association_d{2,6}.wprg.gz`.
+//! The key a pool pins is [`pool5_association_sbf_vk`]: the banked form
+//! (Lean `PoolBanked.pool5AssociationBanked d`, [`crate::pool5_banked`]) of the association circuit
+//! `pool5AssociationProofFlat d` (`pool5AssociationProofFlat_sound`), emitted by
+//! `lake exe pool5-emit` into `artifacts/pool5_association_banked_d{2,6}.slbc.gz`.
 //!
 //! Which publisher a reader accepts is the reader's choice: the event names it, and its roots are
 //! public on chain. The circuit key is fixed by the pool; a publisher chooses sets, never the

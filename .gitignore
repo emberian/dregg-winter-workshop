@@ -560,7 +560,6 @@ dreggference/web/public/*.wasm
 /dreggference/evm/artifacts/kats/zku1_roundchain.json
 /dreggference/crates/dreggference-node/src/market/mandate/reserve.sembook
 /dreggference/crates/dreggference-wire/artifacts/pool_spend_q10.wprg
-/dreggference/crates/dreggference-wire/artifacts/pool5_consolidate_d12.wprg.gz
 /dreggference/crates/dreggference-wire/artifacts/pool5_consolidate_d2.wprg.gz
 /dreggference/crates/dreggference-wire/artifacts/pool5_joinsplit_banked_d12.slbc.gz
 /dreggference/crates/dreggference-wire/artifacts/pool5_spend_banked_d2.slbc.gz

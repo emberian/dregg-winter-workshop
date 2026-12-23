@@ -6,8 +6,8 @@ import PanZk.Pool.Pool5JoinSplitAndPoiSlabEmit
 `UniformRowBlock` whose instances sit `325` words apart. The Solana verifier's `SLIR` lowering
 addresses a block instance only through a stride whose odd part is at most `94`, so it cannot take
 that block. `pool5AssociationProofFlat d` is the same circuit with the block's instances unrolled
-into flat AND rows: the same words, the same public words, the same constraints, and a `WPRG` v1
-encoding (`pool5AssociationProofWprg d`) that the verifier reads like the flat JoinSplit's.
+into flat AND rows: the same words, the same public words, the same constraints.
+`PoolBanked.pool5AssociationBanked d` is its banked form, the key a pool registers.
 
 `unrollBlocks_sat_iff` says satisfaction is unchanged by unrolling, for every circuit, statement
 and trace, so `pool5AssociationProofFlat_sound` is `pool5AssociationProofCircuit_sound` for the
@@ -16,7 +16,7 @@ flat circuit. -/
 namespace PanZk.Pool.Pool5JoinSplitAndPoi
 
 open Dsig.Compiler.SlabCircuit
-open PanZk.Pool.PoolSpend (Pool encodeSlabCircuitWprg wprgTotalTerms)
+open PanZk.Pool.PoolSpend (Pool)
 open PanZk.Pool.Pool5Spend (pool5Root SlotResolved)
 
 /-- `c` with every block instance unrolled into its flat rows, in `allAndRows` and
@@ -59,22 +59,5 @@ theorem pool5AssociationProofFlat_sound (d : Nat) (hd : 2 * d < 64)
   pool5AssociationProofCircuit_sound d hd cleanLeaves badGapLeaves hclean hgap poolScope
     poiLinkCommit busSchema modeMask hScope hPoi w
     ((unrollBlocks_sat_iff _ _ _).1 hsat)
-
-/-- Canonical `WPRG` v1 bytes of `pool5AssociationProofFlat d` (`18` public words at offset `0`). -/
-def pool5AssociationProofWprg (d : Nat) : ByteArray :=
-  encodeSlabCircuitWprg (pool5AssociationProofFlat d) 18 0 18
-
-/-- Emit `pool5AssociationProofWprg d` to `outPath`. `WPRG` v1 carries AND rows only, so the
-emitter refuses a circuit with mul rows, tables or reads. -/
-def emitPool5AssociationWprg (d : Nat) (outPath : String) : IO Unit := do
-  unless 2 * d < 64 do
-    throw (IO.userError s!"association depth {d} exceeds the supported maximum of 31")
-  let c := pool5AssociationProofFlat d
-  unless c.mulRows.isEmpty && c.shoutTables.isEmpty && c.shoutReads.isEmpty &&
-      c.pubIoWords == List.range 18 do
-    throw (IO.userError s!"association d={d}: not a WPRG-only circuit with public words 0..17")
-  let bytes := pool5AssociationProofWprg d
-  IO.FS.writeBinFile outPath bytes
-  IO.println s!"pool5-association d={d} wprg: words={c.numWords} andRows={c.andRows.length} terms={wprgTotalTerms c} bytes={bytes.size}"
 
 end PanZk.Pool.Pool5JoinSplitAndPoi

@@ -557,7 +557,7 @@ fn drgpool5_d12_production_11982_word_prover_peak_ram_and_wasm_c_abi() {
     let discovered_nf: [u8; 32] = rec[4].as_slice().try_into().unwrap();
     assert_eq!(rec[5].as_slice(), b"d12-meta");
 
-    // 4. Prove full 11,982-word d=12 DRGPOOL5 spend via WASM C ABI (`pool5_prove_spend`),
+    // 4. Prove full 11,992-word d=12 DRGPOOL5 spend via WASM C ABI (`pool5_prove_spend`),
     //    measuring exact peak live heap delta (< 45 MiB!) and proving latency!
     let dummy = Pool5VaultInput::dummy(12, owner_root, [0x52; 24]);
     let out0 = DrgPool5Note::standard(asset, 30_000, [0x88; 32], [0x53; 24]);
@@ -602,7 +602,7 @@ fn drgpool5_d12_production_11982_word_prover_peak_ram_and_wasm_c_abi() {
     assert_eq!(pf.len(), 9);
     let proof_bytes = &pf[8];
     println!(
-        "[DRGPOOL5 d=12 E80 11,982w] prove+self_verify={d12_ms:.2} ms | proof={} B ({:.2} KiB) | peak_total={d12_peak_mib:.2} MiB | peak_delta={d12_delta_mib:.2} MiB",
+        "[DRGPOOL5 d=12 E80 11,992w] prove+self_verify={d12_ms:.2} ms | proof={} B ({:.2} KiB) | peak_total={d12_peak_mib:.2} MiB | peak_delta={d12_delta_mib:.2} MiB",
         proof_bytes.len(),
         proof_bytes.len() as f64 / 1024.0
     );
@@ -638,7 +638,7 @@ fn drgpool5_d12_production_11982_word_prover_peak_ram_and_wasm_c_abi() {
     println!("[DRGPOOL5 d=12 E80] verify_only={d12_verify_ms:.2} ms");
     assert_eq!(rc_ok, 0);
 
-    // 5b. Prove full 11,982-word d=12 DRGPOOL5 spend under Standard128 (`Ext5`, 48 B digests, 307 queries)
+    // 5b. Prove full 11,992-word d=12 DRGPOOL5 spend under Standard128 (`Ext5`, 48 B digests, 307 queries)
     //     and assert peak heap delta stays strictly < 45 MiB even at full 128-bit post-quantum tier!
     let base_s128 = reset_peak();
     let ts128 = Instant::now();
@@ -678,7 +678,7 @@ fn drgpool5_d12_production_11982_word_prover_peak_ram_and_wasm_c_abi() {
     );
     let s128_pf = unpack_fields(&s128_out);
     println!(
-        "[DRGPOOL5 d=12 S128 11,982w] prove+self_verify={d12_s128_ms:.2} ms | proof={} B ({:.2} KiB) | peak_total={d12_s128_peak_mib:.2} MiB | peak_delta={d12_s128_delta_mib:.2} MiB",
+        "[DRGPOOL5 d=12 S128 11,992w] prove+self_verify={d12_s128_ms:.2} ms | proof={} B ({:.2} KiB) | peak_total={d12_s128_peak_mib:.2} MiB | peak_delta={d12_s128_delta_mib:.2} MiB",
         s128_pf[8].len(),
         s128_pf[8].len() as f64 / 1024.0
     );
