@@ -338,7 +338,8 @@ theorem chalSplit_28_9_counts :
   decide +kernel
 
 /-- **Quadratic fold error in `C_{28, 9}` (`outer_lab.rs`).** A false degree-2 fold identity over
-`Fp61[X] / Phi_71` is accepted by at most 2 challenges, a fraction at most `2^-129` (`< 2^-128`). -/
+`Fp61[X] / Phi_71` is accepted by at most 2 challenges, a fraction at most `2^-129` of one draw
+(`2^-123` over the 64 fold nonces a verifier accepts: `LaBinius71Reduction.outerLab_fold_grind64_sound`). -/
 theorem outer_lab_fold_28_9_error (p : UniPoly (K m71)) (hlen : p.coeffs.length ≤ 3)
     (hne : ∃ c ∈ p.coeffs, c ≠ zero) :
     ((chalSplitSet 28 9).filter fun x => decide (p.eval x = zero)).length * 2 ^ 129

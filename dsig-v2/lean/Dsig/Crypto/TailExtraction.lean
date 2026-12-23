@@ -457,15 +457,17 @@ theorem arity2_residual_bound (m : Nat) (hm : 0 < m) (eps : Int) (heps : eps = 1
 1. `outer_lab_fold_residual_bound`: when folding `a` blocks `u_0, ..., u_{a-1}` with `||u_b||_2 <= U_b`,
    total squared norm `sum_b U_b^2 <= U_tot^2`, and challenge `l_1` bounds `||c_b||_1 <= L_b` with
    `sum_b L_b^2 <= L_tot^2`, Cauchy-Schwarz (`ip_le`) tightens `fold_residual_bound` to
-   `||z - sum_b c_b u_b||_2 <= Z + L_tot * U_tot` (matching `outer_lab::outer_lab_sis_bound_sq`
-   with `L_0 = 1`, `L_b = 46` for `b >= 1`, `L_tot^2 = 1 + (a - 1) * 46^2`).
+   `||z - sum_b c_b u_b||_2 <= Z + L_tot * U_tot`. This is the bound over `Z[X] / (X^m ± 1)`
+   (`conv m eps`). The Rust `outer_lab::outer_lab_sis_bound_sq_for_tier` works modulo `Phi_71` and
+   takes `L_b` to be the operator-norm ceiling there (`113` at `Everyday80`, `124` at
+   `Standard128`), not `||c||_1 = 46`: `OuterLabSound.multi_ring_outer_lab_sis_bound` is that one.
 2. `relaxed_two_transcript_binding_bound`: for the 2-tier `Ring71` PCS leaf matrix `A`, two
    relaxed openings `(d, f)` and `(d', f')` extracted from rewinding row challenge `c_k` satisfy
    `||d||_1, ||d'||_1 <= 2 L` and `||f||_2, ||f'||_2 <= 2 B_ext`, so their kernel difference
-   `d' * f - d * f'` satisfies `||d' * f - d * f'||_2 <= 8 L B_ext` (matching `params.rs`'s
-   `beta_a_sq = (8 * 46 * b_ext)^2`).
-3. `sisRankOk71`: exact conservative integer criterion matching `ring71::sis_rank_ring71`
-   at `delta_0 <= 1.0045`. That root-Hermite factor is first reached by BKZ at `beta ~ 335`
+   `d' * f - d * f'` satisfies `||d' * f - d * f'||_2 <= 8 L B_ext` (the shape of `params.rs`'s
+   `beta_a_sq = (8 * op2 * b_ext)^2`, whose `op2` is the `Phi_71` ceiling `113` or `124`).
+3. `sisRankOk71`: the integer criterion of `ring71::sis_rank_ring71_for_tier` at `Everyday80`,
+   `delta_0 <= 1.0045`. That root-Hermite factor is first reached by BKZ at `beta ~ 335`
    (`0.292 beta ~ 97.8` bits classical, `0.257 beta ~ 86.1` bits quantum Core-SVP), so this is the
    `Everyday80` tier, not a 128-bit tier. `sisRankOk71At` parameterises the target, and
    `sisRankOk71Standard128` checks `delta_0 <= 1.003409` (`beta ~ 499`, `0.257 * 499 ~ 128.2` bits
@@ -547,7 +549,7 @@ def ring71LdEveryday80 : Nat := 64_775
 `standard128_log2_delta_rational_certificate`). -/
 def ring71LdStandard128 : Nat := 49_096
 
-/-- The `ring71::sis_rank_ring71` criterion, `delta_0 <= 1.0045`: the `Everyday80` tier
+/-- The `ring71::sis_rank_ring71_for_tier` criterion at `delta_0 <= 1.0045`: the `Everyday80` tier
 (BKZ `beta ~ 335`, about 86 bits quantum Core-SVP). Kept under this name because
 `OuterLabSound.sisRankOk71Exact` calls it; `sisRankOk71_eq_everyday80` identifies it. -/
 def sisRankOk71 (lb8 kappa : Nat) : Bool :=
@@ -580,7 +582,9 @@ theorem sisRankOk71_standard128_imp_everyday80 (lb8 kappa : Nat)
 - `OuterLab` round 0 (`k = 5`, `log2 beta <= 23.0 -> lb8 <= 368`),
 - `OuterLab` round 1 (`k = 7`, `log2 beta <= 27.0 -> lb8 <= 432`),
 - `OuterLab` round 2 (`k = 9`, `log2 beta <= 31.0 -> lb8 <= 496`).
-Each rank is also the minimum for this tier (`kappa - 1` fails). -/
+Each rank is also the minimum for this tier (`kappa - 1` fails). The statement is about the five
+numbers `lb8`: that they bound the norms of a proof's matrices is the comment's, not the theorem's
+(`OuterLabSound.deployed_plans_nv_16_20_24_verified` recomputes norms from six whole schedules). -/
 theorem sis_rank_ring71_tiers_everyday80 :
     (sisRankOk71Everyday80 280 3 = true ∧ sisRankOk71Everyday80 280 2 = false) ∧
     (sisRankOk71Everyday80 400 6 = true ∧ sisRankOk71Everyday80 400 5 = false) ∧
@@ -745,8 +749,8 @@ private theorem chooseNat_162_46 :
 `R_243`, indexed by their support), matching `labinius71::R243_CHAL_WEIGHT = 46`. -/
 def chalSet243Card : Nat := chooseNat 162 46
 
-/-- The `Ring71` base field prime `p = 2^61 - 1`. -/
-def ring71Prime : Nat := 2 ^ 61 - 1
+/-- The `Ring71` base field prime `p = 2^61 - 2^54 + 1` (`dsig_field::fp::P`). -/
+def ring71Prime : Nat := 2 ^ 61 - 2 ^ 54 + 1
 
 /-- Exact sum of fractions `sum num_i / den_i`, as `(numerator, denominator)`. -/
 def fracSum : List (Nat × Nat) → Nat × Nat

@@ -22,7 +22,9 @@ Mechanizes `crates/dsig-lattice-pcs/src/outer_lab.rs` over `Ring71 = Fp61[X] / P
    Proves `folded_linear_poly_identity` and `outerLab_fold_multivar_28_9_sound`: if `<lane, u> ≠ rhs`,
    then across all `|C_{28, 9}|^{r-1}` challenge tuples `(c_1, ..., c_{r-1})`, strictly fewer than
    `2^-129` satisfy the folded linear identity (`2 / |C_{28, 9}| < 2^-129` for every arity `r >= 2`).
-   Composes with `buildNextLane_rlc_sound` into `outerLab_round_sound`.
+   Composes with `buildNextLane_rlc_sound` into `outerLab_round_sound`. That is one draw of the
+   tuple; the verifier accepts any of 64 fold nonces, and the figure with them counted is `2^-123`
+   (`LaBinius71Reduction.outerLab_fold_grind64_sound`, `outerLab_grind64_not_below_2_124`).
 3. **3-Copy JL Trace-Functional Binding (`jl_trace_3copy_sound`, `deg2_gamma_batch_sound`)**:
    Proves that if `p (mod p61) ≠ Pi u (mod p61)`, at most `1 / p61^3 < 2^-182` of `beta` triples
    in `(Fp61^{256})^3` satisfy all three trace equations `Tr(v_t) = <beta_t, p>`, and batching with
@@ -2196,7 +2198,7 @@ def geometryScaled71 (betaSq : Nat) : Nat :=
   (betaSq * 10_629 + 9_999) / 10_000
 
 /-- Exact `Everyday80` (`delta_0 <= 1.0045`, BKZ `beta ~ 335`, ~86 bits quantum / ~98 bits classical
-Core-SVP) Module-SIS rank check matching `ring71.rs::sis_rank_ring71`. -/
+Core-SVP) Module-SIS rank check matching `ring71.rs::sis_rank_ring71_for_tier` at that tier. -/
 def sisRankOk71Exact (betaSq kappa : Nat) : Bool :=
   let geoSq := max 1 (geometryScaled71 betaSq)
   let lb8 := ceilLog2X8 geoSq
