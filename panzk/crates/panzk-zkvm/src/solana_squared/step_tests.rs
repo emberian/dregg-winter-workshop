@@ -448,10 +448,22 @@ fn accounts_and_keys_are_made_in_a_batch() {
         both(&from, &b)
     };
     assert_eq!(changed(&|_| ()), Ok(()));
-    // Account 2's place, with its siblings; lamports that nobody sent there; another number, so another address, at the place of this one.
+    // Account 2's place, with its siblings; lamports that nobody sent there.
     assert_eq!(changed(&|b| b.far[DEPTH..2 * DEPTH].copy_from_slice(&from.acc.siblings(2))), Err(StepError::Refused));
     assert_eq!(changed(&|b| { let at = item_at(b, 14); b.tape[at + 16..at + 18].copy_from_slice(&[1, 5]) }), Err(StepError::Refused));
-    assert_eq!(changed(&|b| { let at = item_at(b, 14); b.tape[at + 15] = 1 }), Err(StepError::Refused));
+    // Another number is another address, and the account is made at that one: the ledger both leave is that of a batch with the number.
+    let made = |number: u64, tape: u64| {
+        let mut b = Batch::new(INST, &from);
+        b.register(vk).unwrap();
+        b.create(vk, None, r(1), number).unwrap();
+        let at = item_at(&b, 14);
+        b.tape[at + 15] = tape;
+        (b.run().map(|e| e.statement.settled_root), on_l1(&from, &b).unwrap().c.root())
+    };
+    let one = made(1, 1);
+    assert_eq!(one.0, Ok(one.1));
+    assert_eq!(made(0, 1), (Err(StepError::Shape("a ledger that is not the one the program leaves")), one.1));
+    assert_ne!(made(0, 0).1, one.1);
     // Another key than the one registered; the registered one over a key that is there.
     assert_eq!(changed(&|b| { let at = item_at(b, 14); b.tape[at] ^= 1 }), Err(StepError::Refused));
     assert_eq!(changed(&|b| {
