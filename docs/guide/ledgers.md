@@ -54,9 +54,11 @@ A key has the same address in every ledger, and what it signs is good in one of 
 A payment needs both holders, as everywhere in Solana²:
 
 ```sh
-solana-squared ledger pay    $L --key you.json --payee <account> --lamports 50000000 > payment.json
+solana-squared ledger pay    $N --in <account> --key you.json --payee <account> --lamports 50000000 > payment.json
 solana-squared ledger accept $L --key them.json --payment payment.json
 ```
+
+`pay` sends nothing: it prints the payment, for whoever is paid to sign as well and hand in.
 
 **What you sign.** A deposit, or a withdrawal to an account above, is part of one transaction above with the whole inner batch in its digest. Whoever runs the ledger makes and proves the batch first and then shows you what it is of. The program checks that it takes what you asked and no more, and signs. If the network has moved on by then, it asks again.
 
