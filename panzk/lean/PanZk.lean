@@ -177,9 +177,11 @@ import PanZk.Zkvm.ProofFission.OrderbookSound
 import PanZk.Zkvm.SolanaSquaredVault
 import PanZk.Zkvm.SolanaSquaredBounty
 import PanZk.Zkvm.SovereignAgent
+import PanZk.Zkvm.SovereignCall
 import PanZk.Zkvm.SovereignMind
 import PanZk.Zkvm.SovereignMindWeights
 import PanZk.Zkvm.SovereignReflex
+import PanZk.Zkvm.SovereignSpend
 import PanZk.Zkvm.SemVmHiddenSettlement
 import PanZk.Zkvm.TransparentRuns
 import PanZk.Zkvm.SemVmHiddenTwist

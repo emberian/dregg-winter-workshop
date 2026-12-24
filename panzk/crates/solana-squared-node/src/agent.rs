@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use clap::Subcommand;
 use panzk_zkvm::solana_squared::agent::brain::letter;
-use panzk_zkvm::solana_squared::agent::call::{Call, answer_words};
-use panzk_zkvm::solana_squared::agent::{Act, Agent, Amount, Brain, Does, Letter, Mind, Move, Receipt, Rule, Terms, Way, Whom};
+use panzk_zkvm::solana_squared::agent::call::{Call, context};
+use panzk_zkvm::solana_squared::agent::{Act, Agent, Amount, Ask, Brain, Does, Due, Letter, Mind, Move, Receipt, Rule, Terms, Way, Whom};
 use panzk_zkvm::solana_squared::step::claims::{Claim, key_of};
 use panzk_zkvm::solana_squared::step::{Keys, Moves, Root, home_of, narrow, short, wide};
 use panzk_zkvm::solana_squared::{Account, NATIVE, net};
@@ -34,9 +34,11 @@ pub fn shown(k: &Root, a: &AgentKept, slot: u64) -> Value {
             Way::Here => ("here", None),
             Way::Above => ("above", None),
             Way::Letter(w) => ("letter", Some(w)),
-            Way::Call => ("call", None),
+            Way::Call(_) => ("call", None),
         };
-        json!({ "to": at(&d.to), "lamports": dec(d.lamports), "way": way, "words": words, "last_slot": dec(d.last) })
+        // The number that a call for it has to be made for.
+        let ask = if let Way::Call(a) = &d.way { Some(json!({ "episode": dec(a.episode), "place": dec(a.place) })) } else { None };
+        json!({ "to": at(&d.to), "lamports": dec(d.lamports), "way": way, "words": words, "ask": ask, "last_slot": dec(d.last) })
     });
     // What anybody can do now to have it go on.
     let next = match &s.cut {
@@ -217,6 +219,18 @@ pub enum AgentCmd {
         #[arg(long)]
         key: Option<PathBuf>,
     },
+    /// What an agent offers for a call, and the context that the notarized session of it has to be made with for the account under `--key` to be paid.
+    Offers {
+        #[command(flatten)]
+        at: At,
+        #[arg(long)]
+        agent: String,
+        #[arg(long)]
+        key: PathBuf,
+        /// The call ([`Call::to_bytes`]).
+        #[arg(long)]
+        call: PathBuf,
+    },
     /// Be paid for the answer to a call that an agent offers money for. The call and its notarized receipt are in files.
     Fulfil {
         #[command(flatten)]
@@ -225,7 +239,7 @@ pub enum AgentCmd {
         agent: String,
         #[arg(long)]
         key: PathBuf,
-        /// The call, as `agent call` writes it ([`Call::to_bytes`]).
+        /// The call ([`Call::to_bytes`]).
         #[arg(long)]
         call: PathBuf,
         #[arg(long)]
@@ -279,6 +293,11 @@ fn keys(path: &Path) -> Result<Keys, String> {
     Ok(Keys::new(load_secret_32(path)?))
 }
 
+/// The account under a holder's keys.
+fn home_under(keys: &Keys) -> Root {
+    home_of(&keys.vk(), None, &PLAIN, 0)
+}
+
 /// The other account's word for `action` of the agent at `me`, which is as it is `before`: its holder signs the transaction of the move, and that has all of it.
 pub fn word(
     inst: &Root, me: &Root, before: &Agent, action: &Move, number: u64, account: &Root, moves: i64, (commitment, nonce, slot): (Root, u64, u64), vk: Root,
@@ -329,7 +348,7 @@ impl Desk {
     /// A move with the account under `keys`, which gains `lamports` by it.
     fn step_with(&self, agent: &str, before: &Agent, what: AgentAct, of: impl Fn([u8; 50]) -> Move, keys: &Keys, lamports: i64) -> Result<Value, String> {
         let me = key_of(&decode_hex_exact("an agent's address", agent)?);
-        let account = home_of(&keys.vk(), None, &PLAIN, 0);
+        let account = home_under(keys);
         let v = self.ask(&format!("/light/account/{}", hex::encode(address_of(&account))), None)?;
         let bytes = unhex("an account", text(&v, "account_hex").map_err(|_| "no account under this key")?)?;
         let a = Account::read(&mut &bytes[..]).ok_or("not an account")?;
@@ -444,20 +463,24 @@ pub fn run(cmd: AgentCmd) -> Result<(), String> {
             };
             println!("{done}");
         }
+        AgentCmd::Offers { at, agent, key, call } => {
+            let (d, call, keeper) = (Desk::new(&at)?, read_call(&call)?, wide(&home_under(&keys(&key)?)));
+            for (ask, due) in offers(&d.agent(&agent)?, &call) {
+                let made_with = context(&wide(&key_of(&decode_hex_exact("agent", &agent)?)), &ask, &call.digest(), &keeper);
+                println!("{}", json!({ "episode": ask.episode, "place": ask.place, "lamports": due.lamports, "last_slot": due.last, "context": hex::encode(made_with) }));
+            }
+        }
         AgentCmd::Fulfil { at, agent, key, call, receipt } => {
-            let read = |p: &Path| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
-            let (call, receipt) = (Call::from_bytes(&read(&call)?).ok_or("not a call")?, read(&receipt)?);
-            let (d, request) = (Desk::new(&at)?, call.digest());
+            let (d, call, keys) = (Desk::new(&at)?, read_call(&call)?, keys(&key)?);
+            let receipt = std::fs::read(&receipt).map_err(|e| format!("{}: {e}", receipt.display()))?;
             let v = d.agents()?.into_iter().find(|a| a["address"] == *agent).ok_or("no agent there")?;
-            let (before, most) = (d.agent(&agent)?, num(&v, "words")?);
-            let (value, _) = call.read(&receipt)?;
-            let words = answer_words(&value, usize::try_from(most).map_err(|_| "words")?);
-            let place = before.dues.iter().position(|x| x.way == Way::Call && x.to == request).ok_or("the agent offers nothing for this call")?;
-            let (offer, least) = (before.dues[place].lamports, num(&v, "least_fee")?);
-            let gains = i64::try_from(offer - least.min(offer)).map_err(|_| "an amount")?;
-            let (place, shown) = (place as u64, call.with(&receipt));
-            let what = AgentAct::Fulfil { place, words: words.clone(), receipt_hex: hex::encode(&shown) };
-            let done = d.step_with(&agent, &before, what, |keeper| Move::Fulfil { place, keeper, words: words.clone(), receipt: Receipt(shown.clone()) }, &keys(&key)?, gains)?;
+            let (before, me, keeper) = (d.agent(&agent)?, wide(&key_of(&decode_hex_exact("agent", &agent)?)), wide(&home_under(&keys)));
+            let (_, made) = call.read(&receipt)?;
+            let (ask, due) = offers(&before, &call).find(|(ask, _)| context(&me, ask, &call.digest(), &keeper) == made).ok_or("the agent offers this account nothing for this session")?;
+            let gains = i64::try_from(due.lamports - num(&v, "least_fee")?.min(due.lamports)).map_err(|_| "an amount")?;
+            let shown = call.with(&ask, &keeper, &receipt);
+            let what = AgentAct::Fulfil { receipt_hex: hex::encode(&shown) };
+            let done = d.step_with(&agent, &before, what, |keeper| Move::Fulfil { keeper, receipt: Receipt(shown.clone()) }, &keys, gains)?;
             println!("{done}");
         }
         AgentCmd::Seed { dir, payer_key, lamports } => {
@@ -466,6 +489,17 @@ pub fn run(cmd: AgentCmd) -> Result<(), String> {
         AgentCmd::Show { at } => println!("{}", serde_json::to_string_pretty(&Desk::new(&at)?.agents()?).expect("JSON")),
     }
     Ok(())
+}
+
+fn read_call(path: &Path) -> Result<Call, String> {
+    let b = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Call::from_bytes(&b).ok_or_else(|| "not a call".into())
+}
+
+/// The payments of an agent that wait for a receipt of `call`, with their numbers.
+fn offers<'a>(a: &'a Agent, call: &Call) -> impl Iterator<Item = (Ask, &'a Due)> {
+    let request = call.digest();
+    a.dues.iter().filter(move |d| d.to == request).filter_map(|d| if let Way::Call(ask) = d.way { Some((ask, d)) } else { None })
 }
 
 /// The address of an agent when it is made.

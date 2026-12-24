@@ -1459,9 +1459,7 @@ impl Work {
                 Move::Crank { keeper: party()?, shown }
             }
             AgentAct::Pass => Move::Pass,
-            AgentAct::Fulfil { place, words, receipt_hex } => {
-                Move::Fulfil { place: *place, keeper: party()?, words: words.clone(), receipt: Receipt(unhex("a receipt", receipt_hex)?) }
-            }
+            AgentAct::Fulfil { receipt_hex } => Move::Fulfil { keeper: party()?, receipt: Receipt(unhex("a receipt", receipt_hex)?) },
             AgentAct::Collect { place } => Move::Collect { place: *place },
             AgentAct::Lapse { place } => Move::Lapse { place: *place },
             AgentAct::Adopt { mind_hex } => Move::Adopt(Mind::from_bytes(&unhex("a mind", mind_hex)?).ok_or("not a mind")?),

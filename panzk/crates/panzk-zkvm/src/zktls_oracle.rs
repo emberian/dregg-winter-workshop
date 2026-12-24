@@ -1432,9 +1432,24 @@ pub(crate) mod tests {
             }
         }
 
-        /// The price fixture as a call that an agent of SolanaSquared asks for, and its receipt.
-        pub(crate) fn price_call() -> (crate::solana_squared::agent::call::Call, Vec<u8>) {
-            (crate::solana_squared::agent::call::Call(PqTlsnOracleCaveat { expected_value: vec![], ..price_terms(9, 1) }), PRICE.to_vec())
+        /// The price fixture as a call that an agent of SolanaSquared asks for, and the receipt of a session with the context that `made_for` gives for the call's digest: the
+        /// recorded session's statement with that context, signed by three seats of the test's own.
+        pub(crate) fn price_call(made_for: impl FnOnce(&Digest50) -> [u8; 32]) -> (crate::solana_squared::agent::call::Call, Vec<u8>) {
+            use panzk_zktls::pqtlsn_receipt::pqtlsn_wire::{receipt::SeatSignature, statement::{Statement, head_of}};
+            use panzk_zktls::pqtlsn_receipt::{seat_pins_digest, seat_sign};
+            let seats = [1, 2, 3].map(|n| seat_key_pair(&[n; 32]));
+            let seat_pins: Vec<_> = seats.iter().map(|(public, _)| seat_key_digest(public)).collect();
+            let call = crate::solana_squared::agent::call::Call(PqTlsnOracleCaveat { expected_value: vec![], seat_pins, ..price_terms(9, 1) });
+            let made = changed(&PqTlsnOracleTranscript { receipt: PRICE.to_vec() }, |r| {
+                let end = head_of(&r.signed_message).unwrap().len();
+                let Ok(Statement::Shared(mut st)) = Statement::from_bytes(&r.signed_message[..end]) else { panic!("the fixture's statement") };
+                (st.core.context, st.core.seat_keys) = (made_for(&call.digest()), seat_pins_digest(&call.0.seat_pins));
+                let signed = Statement::Shared(st).to_bytes().to_vec();
+                r.signatures = seats.iter().enumerate().map(|(seat, (public, secret))| SeatSignature { seat, signature: seat_sign(seat, public, secret, &signed).unwrap().signature }).collect();
+                r.seat_keys = seats.iter().map(|(public, _)| public.clone()).collect();
+                r.signed_message.splice(..end, signed);
+            });
+            (call, made.receipt)
         }
 
         fn token(caveat_id: u64) -> DischargeToken {

@@ -54,16 +54,14 @@ use crate::bushel_host::{
     digest50, words_bytes,
 };
 use crate::prefix_umem::{BitPrefix, BlindFrameSpine, PrefixUmemError, UmemRegionSlot};
+use crate::solana_squared::agent::{dww_agent_free_after, dww_agent_spend, dww_agent_spent_after};
 pub use dsig_hypergraph::clear_infer;
 
-// Compiled from panzk/lean/PanZk/Bushel/CommonsMindDecide.lean by build.rs. spend64_iff,
-// mail64_iff, openEnvelope64_iff, openWorker64_iff and openReceipt64_iff there relate each
-// export to its statement over natural numbers, and epoch_run bounds any run of dww_cm_spend.
+// Compiled from panzk/lean/PanZk/Bushel/CommonsMindDecide.lean by build.rs. mail64_iff, openEnvelope64_iff, openWorker64_iff and openReceipt64_iff there relate each
+// export to its statement over natural numbers. What a step may spend is every agent's rule
+// (`SovereignSpend.lean`), and epoch_run there bounds any run of it.
 // Words and bytes in, one word or byte out: every bit pattern is valid and no pointer crosses.
 unsafe extern "C" {
-    safe fn dww_cm_spend(epoch_spent: u64, proposed: u64, max_epoch_spend: u64, vault_free: u64, floor_reserve: u64) -> u8;
-    safe fn dww_cm_spent_after(epoch_spent: u64, proposed: u64) -> u64;
-    safe fn dww_cm_free_after(vault_free: u64, proposed: u64) -> u64;
     safe fn dww_cm_mail(escrow: u64, min_mail_gas: u64, proposed: u64) -> u8;
     safe fn dww_cm_mail_after(escrow: u64, min_mail_gas: u64) -> u64;
     #[allow(clippy::too_many_arguments)]
@@ -204,17 +202,17 @@ impl WakeupKind {
                 }
             }
             WakeupKind::SelfScheduledWakeup => {
-                match dww_cm_spend(epoch_spent, proposed, spec.max_epoch_spend, vault_free, spec.floor_reserve) {
+                match dww_agent_spend(epoch_spent, proposed, spec.max_epoch_spend, vault_free, spec.floor_reserve) {
                     0 => Ok((
-                        dww_cm_spent_after(epoch_spent, proposed),
-                        dww_cm_free_after(vault_free, proposed),
+                        dww_agent_spent_after(epoch_spent, proposed),
+                        dww_agent_free_after(vault_free, proposed),
                         None,
                     )),
                     1 => Err(CommonsMindError::EpochSpendCapExceeded { epoch_spent, proposed, max_epoch_spend: spec.max_epoch_spend }),
                     2 => Err(CommonsMindError::InsufficientVaultFree { proposed, vault_free }),
                     // Refusal 3 comes only after the balance covers the spend.
                     _ => Err(CommonsMindError::FloorReserveBreach {
-                        next_vault_free: dww_cm_free_after(vault_free, proposed),
+                        next_vault_free: dww_agent_free_after(vault_free, proposed),
                         floor_reserve: spec.floor_reserve,
                     }),
                 }
@@ -811,7 +809,7 @@ impl KeeperStepBundle {
     ///    alignment; `pre_tree_root` is the state's current root and `epoch` the current epoch;
     /// 3. The step is paid for ([`WakeupKind::paid`]): `ExternalMail` cannot draw from `UserVault`
     ///    (`proposed_spend == 0`) and deducts `min_mail_gas` from `mail_gas_escrow`
-    ///    (`CommonsMindDecide.mail64`); for `SelfScheduledWakeup` (`CommonsMindDecide.spend64`,
+    ///    (`CommonsMindDecide.mail64`); for `SelfScheduledWakeup` (`SovereignSpend.spend64`,
     ///    `CLOSURE` Theorem 2) `epoch_spent + proposed_spend <= max_epoch_spend`,
     ///    `proposed_spend <= vault.free_balance`, and
     ///    `vault.free_balance - proposed_spend >= floor_reserve`. Nothing a step

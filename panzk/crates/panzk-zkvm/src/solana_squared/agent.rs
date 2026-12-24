@@ -12,11 +12,12 @@
 //!   receiver. A [`Mind::Vk`] is a brain ([`brain`]) that the keeper runs, and receivers check its proof.
 //! * [`Move::Pass`]: an episode that nobody proved in [`Terms::lapse`] slots is over, with nothing done.
 //! * [`Move::Fulfil`]: money that an episode set aside for a call of a service outside is for whoever shows a receipt of it ([`call`]), and the answer is a letter.
+//!   Each call has a number of its own ([`Ask`]), which the notary signs with the session, so a receipt pays once and calls are answered in any order.
 //! * [`Move::Collect`]: a payment that an episode decided on leaves: to an account here whose holder signs for it, to an address on L1, or with a letter to another agent.
 //!   One that nobody collects goes back ([`Move::Lapse`]).
 //! * [`Move::Adopt`]: the mind that an episode chose is put in, some slots after.
 //!
-//! What the acts of an episode may spend is decided by the linked `spend64` of `CommonsMindDecide.lean`: the reserve and the epoch's cap hold whatever the mind is.
+//! What the acts of an episode may spend is decided by the linked `spend64` of `SovereignSpend.lean`: the reserve and the epoch's cap hold whatever the mind is.
 //!
 //! **What the draw is worth.** A producer knows whether it won a slot before the others do, and can keep the block to itself. So whoever has a part of the stake can
 //! pass over some draws, each at the price of a block.
@@ -34,9 +35,13 @@ pub mod brain;
 pub mod call;
 pub use brain::{Brain, Shown};
 
-// Compiled from panzk/lean/PanZk/Bushel/CommonsMindDecide.lean by build.rs: `spend64_iff` says that it is Lean `SpendOk`, and `admits_eq_spend64` that it is what admits an act.
+// Compiled from panzk/lean/PanZk/Zkvm/SovereignSpend.lean by build.rs: `spend64_iff` says that it is Lean `SpendOk`, and `admits_eq_spend64` that it is what admits an act. The other two are what an
+// accepted spend leaves (`spend64_after`).
 unsafe extern "C" {
-    safe fn dww_cm_spend(epoch_spent: u64, proposed: u64, max_epoch_spend: u64, vault_free: u64, floor_reserve: u64) -> u8;
+    /// 0 accepts, 1 is the epoch's cap, 2 what the treasury has, 3 its reserve.
+    pub(crate) safe fn dww_agent_spend(epoch_spent: u64, proposed: u64, max_epoch_spend: u64, vault_free: u64, floor_reserve: u64) -> u8;
+    pub(crate) safe fn dww_agent_spent_after(epoch_spent: u64, proposed: u64) -> u64;
+    pub(crate) safe fn dww_agent_free_after(vault_free: u64, proposed: u64) -> u64;
 }
 
 /// Bytes of a reflex, at most. It is in every leg.
@@ -92,14 +97,30 @@ pub enum Act {
     Ask { request: Digest, lamports: u64 },
 }
 
+/// The number of a call: the episode that asked for it, and its place among that episode's acts. An agent never has two calls of one number (Lean `Good.apart`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ask {
+    pub episode: u64,
+    pub place: u64,
+}
+
+/// What a receipt says: the call with the digest `request` was made for the number `ask`, by whom, and what the answer was.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Answer {
+    pub request: Digest,
+    pub ask: Ask,
+    pub keeper: Key,
+    pub words: Vec<u64>,
+}
+
 /// How a payment leaves the account.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Way {
     Here,
     Above,
     Letter(Vec<u64>),
-    /// For a receipt of the call that [`Due::to`] is the digest of.
-    Call,
+    /// For a receipt of the call that [`Due::to`] is the digest of, made for this number.
+    Call(Ask),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -187,8 +208,6 @@ pub struct Agent {
     pub dues: Vec<Due>,
     /// The mind it chose, and from which slot on it can be put in.
     pub next: Option<(Digest, u64)>,
-    /// The time of the last receipt that it took. It takes none that is not later, so a receipt pays once.
-    pub heard: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -200,8 +219,8 @@ pub enum Move {
     Crank { keeper: Key, shown: Option<Shown> },
     /// Nobody proved the episode in time.
     Pass,
-    /// The call that the payment at this place is for was answered with `words`, as the receipt shows ([`call::Call::with`]). `keeper` is paid.
-    Fulfil { place: u64, keeper: Key, words: Vec<u64>, receipt: Receipt },
+    /// `keeper` shows a receipt of a call ([`call::Call::with`]), and has what was set aside for it.
+    Fulfil { keeper: Key, receipt: Receipt },
     Collect { place: u64 },
     Lapse { place: u64 },
     Adopt(Mind),
@@ -358,7 +377,8 @@ macro_rules! bytes {
 
 bytes!(struct Terms { least, reserve, epoch_cap, epoch_slots, bounty, room, words, lapse, delay });
 bytes!(struct Letter { sender, words, fee });
-bytes!(enum Way { 0 => Here, 1 => Above, 2 => Letter(words), 3 => Call });
+bytes!(enum Way { 0 => Here, 1 => Above, 2 => Letter(words), 3 => Call(ask) });
+bytes!(struct Ask { episode, place });
 bytes!(enum Act {
     0 => Pay { to, lamports }, 1 => Send { to, lamports }, 2 => Write { to, words, fee }, 3 => Wake { after }, 4 => Become { mind }, 5 => Tool { intent },
     6 => Ask { request, lamports }
@@ -374,10 +394,10 @@ bytes!(enum Does {
     6 => Ask { request, lamports }
 });
 bytes!(struct Rule { tag, odds, times, does });
-bytes!(struct Agent { mind, memory, episode, inbox, cut, treasury, epoch, spent, wake_at, dues, next, heard });
+bytes!(struct Agent { mind, memory, episode, inbox, cut, treasury, epoch, spent, wake_at, dues, next });
 bytes!(enum Move {
     0 => Mail(l), 1 => Fund { from, lamports }, 2 => Cut, 3 => Crank { keeper, shown }, 4 => Collect { place }, 5 => Lapse { place }, 6 => Adopt(m), 7 => Pass,
-    8 => Fulfil { place, keeper, words, receipt }
+    8 => Fulfil { keeper, receipt }
 });
 
 impl Bytes for Mind {
@@ -493,12 +513,13 @@ impl Act {
         }
     }
 
-    fn due(&self, last: u64) -> Option<Due> {
+    /// The payment that the act is, for the act with this number.
+    fn due(&self, last: u64, ask: Ask) -> Option<Due> {
         let (to, lamports, way) = match self {
             Act::Pay { to, lamports } => (to, lamports, Way::Here),
             Act::Send { to, lamports } => (to, lamports, Way::Above),
             Act::Write { to, words, fee } => (to, fee, Way::Letter(words.clone())),
-            Act::Ask { request, lamports } => (request, lamports, Way::Call),
+            Act::Ask { request, lamports } => (request, lamports, Way::Call(ask)),
             Act::Wake { .. } | Act::Become { .. } | Act::Tool { .. } => return None,
         };
         Some(Due { to: *to, lamports: *lamports, way, last })
@@ -536,8 +557,8 @@ pub trait Outside {
     fn draw(&self, slot: u64) -> Option<Digest>;
     /// Whether `shown` is what the brain with this key gives on a prompt's words.
     fn verify(&self, brain: &Digest, given: &[u64], shown: &Shown) -> Result<(), String>;
-    /// The time at which the call was answered with these words, if this is a receipt of it, for an agent that reads `most` words.
-    fn answered(&self, request: &Digest, words: &[u64], receipt: &[u8], most: u64) -> Result<u64, String>;
+    /// What a receipt says, if it is one of a call that the agent at `me` asked for.
+    fn answered(&self, me: &Key, receipt: &[u8]) -> Result<Answer, String>;
 }
 
 /// The draws and the brains that a receiver knows. It knows [`Brain::letters`] without being told.
@@ -562,8 +583,8 @@ impl Outside for Host {
         self.brain(brain).ok_or("a brain that this receiver does not know")?.verify(given, shown)
     }
 
-    fn answered(&self, request: &Digest, words: &[u64], receipt: &[u8], most: u64) -> Result<u64, String> {
-        call::answered(request, words, receipt, usize::try_from(most).unwrap_or(usize::MAX))
+    fn answered(&self, me: &Key, receipt: &[u8]) -> Result<Answer, String> {
+        call::answered(me, receipt)
     }
 }
 
@@ -602,7 +623,7 @@ impl Terms {
     }
 
     fn admits(&self, spent: u64, n: u64, budget: u64, places: u64) -> bool {
-        0 < n && dww_cm_spend(spent, n, self.epoch_cap, budget, self.reserve) == 0 && 0 < places
+        0 < n && dww_agent_spend(spent, n, self.epoch_cap, budget, self.reserve) == 0 && 0 < places
     }
 }
 
@@ -641,7 +662,7 @@ impl Agent {
             let letters = std::mem::take(&mut s.inbox);
             let reward = letters.iter().try_fold(0, |n, l| sum(n, l.fee))?;
             s.cut = Some(Cut { slot, letters, woke, reward, budget: self.treasury, places });
-        } else if woke && t.bounty > 0 && dww_cm_spend(spent, t.bounty, t.epoch_cap, self.treasury, t.reserve) == 0 {
+        } else if woke && t.bounty > 0 && dww_agent_spend(spent, t.bounty, t.epoch_cap, self.treasury, t.reserve) == 0 {
             (s.treasury, s.spent) = (self.treasury - t.bounty, spent + t.bounty);
             s.cut = Some(Cut { slot, letters: vec![], woke, reward: t.bounty, budget: s.treasury, places });
         } else {
@@ -752,7 +773,7 @@ impl Agent {
                         _ => {}
                     }
                 }
-                s.dues.extend(o.acts.iter().filter_map(|a| a.due(c.slot + t.lapse)));
+                s.dues.extend((0..).zip(&o.acts).filter_map(|(place, a)| a.due(c.slot + t.lapse, Ask { episode: self.episode, place })));
                 s.wake_at = wake.or(if c.woke { None } else { self.wake_at });
                 s.next = next.or(self.next);
                 (s.memory, s.episode, s.cut) = (o.memory.clone(), self.episode + 1, None);
@@ -771,27 +792,24 @@ impl Agent {
                 (s.episode, s.cut, s.wake_at) = (self.episode + 1, None, if c.woke { None } else { self.wake_at });
                 0
             }
-            Move::Fulfil { place, words, receipt, .. } => {
-                let (i, d) = due(place)?;
-                if d.way != Way::Call {
-                    return Err("not a payment for a call".into());
+            Move::Fulfil { keeper, receipt } => {
+                let a = out.answered(me, &receipt.0)?;
+                let i = self.dues.iter().position(|d| d.to == a.request && d.way == Way::Call(a.ask)).ok_or("no payment waits for the call that this is a receipt of")?;
+                if a.keeper != *keeper {
+                    return Err("another keeper made this call".into());
                 }
-                if words.len() as u64 > t.words || self.inbox.len() as u64 >= t.room {
+                if self.inbox.len() as u64 >= t.room {
                     return Err("the answer does not fit before the next episode".into());
                 }
-                let time = out.answered(&d.to, words, &receipt.0, t.words)?;
-                if time <= self.heard {
-                    return Err("a receipt that is no later than the last one that the agent took".into());
-                }
-                let fee = t.reply(d.lamports);
-                s.dues.remove(i);
-                s.inbox.push(Letter { sender: d.to, words: words.clone(), fee });
-                s.heard = time;
+                let d = s.dues.remove(i);
+                let (fee, mut words) = (t.reply(d.lamports), a.words);
+                words.truncate(usize::try_from(t.words).unwrap_or(usize::MAX));
+                s.inbox.push(Letter { sender: d.to, words, fee });
                 -i128::from(d.lamports - fee)
             }
             Move::Collect { place } => {
                 let (i, d) = due(place)?;
-                if d.way == Way::Call {
+                if matches!(d.way, Way::Call(_)) {
                     return Err("this payment is for whoever shows a receipt of the call".into());
                 }
                 s.dues.remove(i);
@@ -868,7 +886,7 @@ impl Move {
                         let l = Move::Mail(Letter { sender: *me, words: words.clone(), fee: d.lamports });
                         Asks { salt: salt(&d.to, &bytes_of(&l), number), exits: vec![], touched: vec![*me, d.to] }
                     }
-                    Way::Call => return Err("this payment is for whoever shows a receipt of the call".into()),
+                    Way::Call(_) => return Err("this payment is for whoever shows a receipt of the call".into()),
                     way => {
                         let salt = salt(me, &[&bytes_of(self)[..], &bytes_of(d)].concat(), number);
                         let (exits, touched) = if *way == Way::Above { (vec![Crossing::value(short(&d.to), d.lamports)], vec![*me]) } else { (vec![], vec![*me, d.to]) };

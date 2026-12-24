@@ -1999,8 +1999,8 @@ pub enum AgentAct {
     },
     /// End an episode that nobody proved in time.
     Pass,
-    /// The call that the payment at this place is for was answered, as this shows ([`agent::call::Call::with`]). The other account is paid.
-    Fulfil { place: u64, words: Vec<u64>, receipt_hex: String },
+    /// A call that the agent asked for was answered, as this shows ([`agent::call::Call::with`]). The other account made it, and is paid.
+    Fulfil { receipt_hex: String },
     /// Have the payment at this place leave, for the other account if it is one here.
     Collect { place: u64 },
     Lapse { place: u64 },

@@ -1,6 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Authmesh.Decision
-import PanZk.Bushel.CommonsMindDecide
 import PanZk.Bushel.GuardedWallet
 import PanZk.Zkvm.SovereignMind
 
@@ -14,7 +13,7 @@ The receivers' `spend64`, which is linked from Lean, is `SpendOk` (`admits_eq_sp
 
 `host` is what is around such an agent in a ledger: digests of the bytes of a prompt and of a mind. `Agent.bytes` is what a commitment is of. `panzk_zkvm::solana_squared::agent` has the same functions, and the
 `#guard`s at the end are in its tests too: a run of two letters, an episode with a payment, a letter and a change of mind in it, and then a brain's episodes, one of them a call that is answered and one that nobody
-proves, digest by digest.
+proves, and then calls that are answered in another order than they were asked, digest by digest.
 -/
 
 namespace PanZk.Zkvm.SolanaSquared.Sovereign
@@ -28,19 +27,19 @@ set_option autoImplicit false
 
 /-- What an act costs is a charge on Authmesh's meter: the agent is the holder of its own grant of `cap` lamports an epoch, of which `spent` are used. -/
 theorem spend_debits_epoch_grant (spent n cap budget reserve : UInt64) (pos : 0 < n.toNat)
-    (ok : PanZk.Bushel.CommonsMindDecide.spend64 spent n cap budget reserve = 0) :
-    PanZk.Authmesh.Decision.debit64 cap spent n ≠ 0 ∧ PanZk.Authmesh.Decision.debit64 cap spent n = PanZk.Bushel.CommonsMindDecide.spentAfter64 spent n := by
-  have h := (PanZk.Bushel.CommonsMindDecide.spend64_iff spent n cap budget reserve).mp ok
+    (ok : spend64 spent n cap budget reserve = 0) :
+    PanZk.Authmesh.Decision.debit64 cap spent n ≠ 0 ∧ PanZk.Authmesh.Decision.debit64 cap spent n = spentAfter64 spent n := by
+  have h := (spend64_iff spent n cap budget reserve).mp ok
   have ne := (PanZk.Authmesh.Decision.debit64_ne_zero_iff cap spent n).mpr ⟨pos, h.1⟩
   refine ⟨ne, UInt64.toNat_inj.mp ?_⟩
-  rw [PanZk.Authmesh.Decision.debit64_toNat ne, (PanZk.Bushel.CommonsMindDecide.spend64_after ok).1]
+  rw [PanZk.Authmesh.Decision.debit64_toNat ne, (spend64_after ok).1]
 
 /-- On the words that a program has, an act with a cost is admitted when the linked `spend64` says so. -/
 theorem admits_eq_spend64 (T : Terms) (p : Purse) (a : Act) (spent n cap budget reserve : UInt64) (cost : a.cost = some n.toNat)
     (hs : p.spent = spent.toNat) (hb : p.budget = budget.toNat) (hc : T.epochCap = cap.toNat) (hr : T.reserve = reserve.toNat) :
-    p.admits T a = (decide (0 < n.toNat) && PanZk.Bushel.CommonsMindDecide.spend64 spent n cap budget reserve == 0 && decide (0 < p.places)) := by
-  have iff : PanZk.Bushel.CommonsMindDecide.spend64 spent n cap budget reserve = 0 ↔ SpendOk spent.toNat n.toNat cap.toNat budget.toNat reserve.toNat :=
-    PanZk.Bushel.CommonsMindDecide.spend64_iff spent n cap budget reserve
+    p.admits T a = (decide (0 < n.toNat) && spend64 spent n cap budget reserve == 0 && decide (0 < p.places)) := by
+  have iff : spend64 spent n cap budget reserve = 0 ↔ SpendOk spent.toNat n.toNat cap.toNat budget.toNat reserve.toNat :=
+    spend64_iff spent n cap budget reserve
   rw [Bool.eq_iff_iff]
   simp only [Purse.admits, cost, hs, hb, hc, hr, decide_eq_true_eq, Bool.and_eq_true, beq_iff_eq, iff, and_assoc]
 
@@ -147,7 +146,7 @@ def Way.bytes : Way → Bytes
   | .here => w 0
   | .above => w 1
   | .letter ws => w 2 ++ listed w ws
-  | .call => w 3
+  | .call a => w 3 ++ w a.episode ++ w a.place
 
 def Due.bytes (d : Due) : Bytes := key d.to ++ w d.lamports ++ d.way.bytes ++ w d.last
 
@@ -179,7 +178,7 @@ def Mind.bytes : Mind Reflex → Bytes
 
 def Agent.bytes (s : Agent Reflex) : Bytes :=
   s.mind.bytes ++ listed w s.memory ++ w s.episode ++ listed Letter.bytes s.inbox ++ maybe Cut.bytes s.cut ++ w s.treasury ++ w s.epoch ++ w s.spent ++ maybe w s.wakeAt ++
-    listed Due.bytes s.dues ++ maybe (fun (d, n) => key d ++ w n) s.next ++ w s.heard
+    listed Due.bytes s.dues ++ maybe (fun (d, n) => key d ++ w n) s.next
 
 def Prompt.bytes (p : Prompt Reflex) : Bytes := w p.episode ++ p.mind.bytes ++ listed w p.memory ++ w p.spent ++ p.cut.bytes
 
@@ -190,9 +189,9 @@ def Terms.digest (T : Terms) : Digest := Sovereign.digest "solana-squared.vk.age
 def Agent.commitment (s : Agent Reflex) : Digest := Sovereign.digest "solana-squared.agent/v1" [s.bytes]
 def Mind.digest (m : Mind Reflex) : Digest := Sovereign.digest "solana-squared.agent-mind/v1" [m.bytes]
 
-/-- What is around the agent at `me`, in a ledger whose blocks draw `beacon`, for a receiver that checks brains' proofs with `verify` and receipts with `answers`. -/
+/-- What is around the agent at `me`, in a ledger whose blocks draw `beacon`, for a receiver that checks brains' proofs with `verify` and reads receipts with `answers` (`SovereignCall.reads`). -/
 def host (T : Terms) (me : Key) (beacon : Nat → Option Digest) (verify : Digest → Prompt Reflex → Digest → Shown → Bool := fun _ _ _ _ => false)
-    (answers : Digest → List Nat → List UInt8 → Option Nat := fun _ _ _ => none) : Host Reflex where
+    (answers : List UInt8 → Option Answer := fun _ => none) : Host Reflex where
   beacon
   verify
   answers
@@ -234,9 +233,9 @@ def states : List (Agent Reflex) := runs (host terms me beacons) { mind } moves
 #guard states.getLast?.map (fun s => (s.held, s.treasury, s.memory, s.spent, s.mind == later, s.dues.map (·.lamports))) == some (2920001, 2520001, [1, 1, 1, 1], 486000, true, [400000])
 /-- The first eight bytes of each state's commitment. -/
 def firsts (l : List (Agent Reflex)) : List Nat := l.map fun s => num ((key s.commitment).take 8)
-def commitments : List Nat := 
-  [7852756799030871858, 9158807224304514371, 8107878306751283221, 2512938165795886564, 15867098151663763021, 10251456577641200362, 7370968883669785800,
-    17372227797513739662, 7557850191442668834, 16882574732143401380, 7130425071697315925, 9021534266109274007, 8086759783583338241]
+def commitments : List Nat :=
+  [16396153603218355443, 6799395943573074752, 6931547397279700490, 6275323601912086659, 7587339844786233062, 14775079288908807464, 3887583093055030267,
+    17791055554211019715, 18033706243383723441, 5285540538609995755, 1790738292210931420, 14136691155130307578, 822908164699631816]
 #guard firsts states == commitments
 #guard num ((key terms.digest).take 8) == 18365844037825924349
 
@@ -248,10 +247,13 @@ def brain : Digest := 0xb4a17#400
 def gives : List (BitVec 64) :=
   let act := fun (n : Nat) (k : Key) (amount : Nat) => BitVec.ofNat 64 n :: Brain.ofKey k ++ [BitVec.ofNat 64 amount, 0]
   [2, 11, 12] ++ List.replicate 6 0 ++ act 1 alice 400_000 ++ act 1 alice 200_000 ++ act 7 request 50_000 ++ List.replicate 50 0
-def proved : Host Reflex := host terms me beacons (fun d _ _ x => d == brain && x.proof == [1]) (fun d _ r => if d == request && r == [2] then some 9 else none)
+/-- The keeper, whose key is 50 bytes of 7. -/
+def keeper : Key := BitVec.ofNat 400 (num (List.replicate 50 7))
+def proves (d : Digest) (_ : Prompt Reflex) (_ : Digest) (x : Shown) : Bool := d == brain && x.proof == [1]
+def proved : Host Reflex := host terms me beacons proves fun r => if r == [2] then some ⟨request, ⟨0, 1⟩, keeper, [3, 7]⟩ else none
 
 def brainMoves : List (Nat × Move Reflex) :=
-  [(1, .fund 3_000_000), (2, .mail ⟨alice, [1, 3_000_000, 0x656d20796170], 5000⟩), (3, .cut), (5, .crank (some ⟨gives, [1]⟩)), (6, .fulfil 1 [3, 7] [2]), (7, .cut), (58, .pass), (59, .collect 0)]
+  [(1, .fund 3_000_000), (2, .mail ⟨alice, [1, 3_000_000, 0x656d20796170], 5000⟩), (3, .cut), (5, .crank (some ⟨gives, [1]⟩)), (6, .fulfil keeper [2]), (7, .cut), (58, .pass), (59, .collect 0)]
 
 def brainStates : List (Agent Reflex) := runs proved { mind := .vk brain } brainMoves
 
@@ -259,10 +261,37 @@ def brainStates : List (Agent Reflex) := runs proved { mind := .vk brain } brain
 -- The payment over the cap is not made. The call's money is the keeper's but for the answer's fee, which goes to the treasury when nobody proves the episode that would read it.
 #guard brainStates.getLast?.map (fun s => (s.held, s.treasury, s.memory, s.spent, s.episode, s.dues)) == some (2555000, 2555000, [11, 12], 450000, 2, [])
 #guard (inWords (({ mind := .vk brain, memory := [5] } : Agent Reflex).asks ⟨3, [⟨alice, [1, 2], 5000⟩], false, 5000, 7, 8⟩) bob).map (fun l => (l.length, l.foldl (fun h x => (h * 31 + x.toNat) % 2 ^ 64) 0)) == some (224, 10782233073417586279)
-def brainCommitments : List Nat := 
-  [3610503831426968722, 15285770974399794940, 4232102532998879086, 2250517097034756583, 8998874401192694245, 3100607387801886139, 2473316929782311054,
-    14253390572313888021, 7740987630912381308]
+def brainCommitments : List Nat :=
+  [10828486864380985231, 6794194400976429140, 1232618190506739126, 4769647853594337965, 11824066874847510646, 13751237668029580127, 9293858582828508883,
+    8114962024285626003, 15632033206011791837]
 #guard firsts brainStates == brainCommitments
+
+/-! And one that asks for the same call twice in each of two episodes. The receipt `[n]` is of the call number `n`, two to an episode. -/
+
+/-- Two calls with 50,000 for each. -/
+def gives2 : List (BitVec 64) :=
+  let act := BitVec.ofNat 64 7 :: Brain.ofKey request ++ [50_000, 0]
+  [2, 11, 12] ++ List.replicate 6 0 ++ act ++ act ++ List.replicate 60 0
+def answered : Host Reflex := host terms me beacons proves fun r => match r with
+  | [n] => some ⟨request, ⟨n.toNat / 2, n.toNat % 2⟩, keeper, [n.toNat, 1, 2, 3, 4, 5, 6, 7, 8]⟩
+  | _ => none
+def crank2 : Move Reflex := .crank (some ⟨gives2, [1]⟩)
+def callMoves : List (Nat × Move Reflex) :=
+  [(1, .fund 3_000_000), (2, .mail ⟨alice, [1], 5000⟩), (3, .cut), (5, crank2), (6, .fulfil keeper [1]), (6, .fulfil keeper [0]), (7, .cut), (9, crank2), (10, .fulfil keeper [3]), (10, .fulfil keeper [2])]
+def callStates : List (Agent Reflex) := runs answered { mind := .vk brain } callMoves
+
+-- The later call's receipt comes first, and both are taken. What the answer has over eight words is left out.
+#guard callStates.length == 11
+#guard callStates.getLast?.map (fun s => (s.held, s.dues, s.inbox.map fun l => (l.sender == request, l.words, l.fee))) ==
+  some (2_810_000, [], [(true, [3, 1, 2, 3, 4, 5, 6, 7], 5000), (true, [2, 1, 2, 3, 4, 5, 6, 7], 5000)])
+-- No receipt is taken again, not when the agent waits for the same call under other numbers; and nobody but the keeper whom it names is paid for it.
+#guard [0, 1].all fun n => [5, 6, 7, 8].all fun i => (callStates[i]?.bind fun s => step answered terms 9 s (.fulfil keeper [n])).isNone || (i == 5 && n == 0)
+#guard callStates[8]?.map (fun s => (s.dues.map (·.way), (step answered terms 10 s (.fulfil keeper [2])).isSome, (step answered terms 10 s (.fulfil bob [2])).isSome)) ==
+  some ([.call ⟨1, 0⟩, .call ⟨1, 1⟩], true, false)
+def callCommitments : List Nat :=
+  [10828486864380985231, 6794194400976429140, 110782865361703044, 1849261634376250886, 2570948704958461858, 18122505788161277898, 13811982155306458581,
+    16800241881076697748, 9617837499750783677, 9923670086960097995, 6769926017606140858]
+#guard firsts callStates == callCommitments
 
 end Kat
 

@@ -149,7 +149,7 @@ Alice's signature is for a transaction, and the transaction's digest has the wor
 
 === Calls for which it has no key
 
-An agent cannot keep the key of an outside service, since everything it has is public. It names a request by its digest instead and sets lamports aside. Whoever has access makes the call, shows a receipt of the exchange and is paid. The answer comes to the agent as a letter. The money goes nowhere else, and returns to the treasury when nobody answers (`a_call_is_paid_on_a_receipt`). One receipt pays once (`a_receipt_pays_once`).
+An agent cannot keep the key of an outside service, since everything it has is public. It names a request by its digest instead and sets lamports aside. Whoever has access makes the call, shows a receipt of the exchange and is paid. The answer comes to the agent as a letter. The money goes nowhere else, and returns to the treasury when nobody answers (`a_call_is_paid_on_a_receipt`). Two keepers may be at work for one agent at the same time, and the one who called first may be the last to show a receipt. So each request has a number, the episode and the place among its acts, and the agent never uses one twice. The keeper has the number signed: the notary's statement carries 32 bytes that are fixed before the session begins, and here they are a hash of the agent, the number, the request and the keeper (`askContext`). A receipt then pays its own keeper, once, however often the agent asks for the same thing (`receipt_pays_once`, `a_session_pays_once`). Answers are taken in any order (`fulfil_commutes_out_of_order`).
 
 === Changing its mind
 
@@ -257,9 +257,9 @@ The policy treats `401`, `403` and `429` as credential faults, forfeiting the le
 
 === Searching the rule that ships
 
-A proof can be correct about a statement that misses the point. Veil's model checker (`[PGK+25]`) gives a second look. It runs on `step`, the same definition the theorems are about, among people who write, pay, cut, crank, collect and wait in any order. There is no separate model that could drift from it. The search looks for an account that holds less than its agent says, a reserve that was spent, and an episode that would come out otherwise now than when it could first be made.
+A proof can be correct about a statement that misses the point. Veil's model checker (`[PGK+25]`) gives a second look. It runs on `step`, the same definition the theorems are about, among people who write, pay, cut, crank, collect and wait in any order. There is no separate model that could drift from it. The search looks for an account that holds less than its agent says, a reserve that was spent, an episode that would come out otherwise now than when it could first be made, a call whose receipt is refused, and a receipt that was paid twice.
 
-It also gets six rules with one planted fault each, and has to find a run for every one of them.
+It also gets eight rules with one planted fault each, and has to find a run for every one of them.
 
 #manual-table(
   (150pt, 1fr),

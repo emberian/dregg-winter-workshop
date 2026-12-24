@@ -513,8 +513,6 @@ bounty-contract	solana-squared-node	test:multi_node_e2e	-	bounty::a_contract_pay
 liftwhir	dsig-whir	lib	-	lift::	light	-	-
 liftwhir	dsig-whir	lib	-	plans::tests::lift_rows_build	light	-	-
 liftwhir	bonsai-model	lib	-	four_russians_sumcheck::whir::tests	light	-	-
-keyless-agent	panzk-zkvm	lib	-	solana_squared::agent::	light	-	-
-keyless-agent	solana-squared-node	test:samasika_consensus	-	agent::strangers_run_an_agent	light	-	--nocapture
 shared-rounds	dsig-slab	lib	-	pointer_link::	light	-	-
 settle-fast	dsig-solana-wire	lib	std	semvm::pieces:: semvm::last_proof::	light	-	-
 settle-fast	solana-squared-node	lib	-	l1::http_tests::	light	-	-

@@ -140,6 +140,8 @@ solana-squared agent show    --network net/network.toml
 
 `mail` writes the words `1 20000` with a fee of 5,000 lamports. `keep` cuts off the letters that wait and makes the episodes, for their fees. Whoever runs it has no say in what the agent does: one cut has one outcome, whoever makes it and whenever (`episode_output_unique`).
 
+An agent can also offer money for a call of a service outside. `agent offers --agent <address> --key keeper.seed --call call.bin` prints each offer for that call with a `context`. Have a pqtlsn notary watch the call in a session with that context, and hand in the receipt with `agent fulfil`. The context names the agent, the offer and your account, so the receipt pays you and nobody else, once (`receipt_pays_once`).
+
 ## Provers and peers
 
 `GET /v1/prover/lease` and `POST /v1/prover/submit` are in [Provers](provers.md#the-requests). `POST /peer` is between the nodes of a network, with the network's `auth_token`. `POST /rpc` takes the same requests as the paths above as one JSON object with a `method` (`RpcRequest`). The front passes none of them.

@@ -4,10 +4,21 @@
 //! An agent has no key of any service. A [`Call`] says which HTTPS call it means, which value of the answer, and whose word is taken for it: the seats of a notary
 //! ([`PqTlsnOracleCaveat`], with no value expected). Anybody who can make that call has it notarized and shows the receipt. The words that the agent gets are the value's
 //! ([`answer_words`]). Its secrets, an API key among them, stay with whoever made the call: the receipt shows the request with them left out.
+//!
+//! **A session is made for one offer.** The statement that the seats sign has 32 bytes that whoever makes the call fixes before the session's keys are there
+//! (`pqtlsn_mpc::session::Config::context`). For an agent's call they are [`context`]: of the agent, the number under which it asked, the call and the keeper to be paid. So a session answers one ask of one
+//! agent and pays one keeper, whatever is shown with it (Lean `SovereignCall.a_session_pays_once`).
+
+use panzk_zktls::pqtlsn_receipt::{PqtlsnKeccak, pqtlsn_wire::Keccak as _};
 
 use crate::zktls_oracle::{CaveatJsonSegment, PqTlsnOracleCaveat, PqTlsnOracleTranscript};
 
-use super::{Bytes, Digest};
+use super::{Answer, Ask, Bytes, Digest, Key};
+
+/// The context of the session in which `keeper` makes the call `request` that the agent at `me` has asked for under the number `ask` (Lean `askContext`).
+pub fn context(me: &Key, ask: &Ask, request: &Digest, keeper: &Key) -> [u8; 32] {
+    PqtlsnKeccak.hashv(&[b"solana-squared.agent-call/v1", me, &ask.episode.to_le_bytes(), &ask.place.to_le_bytes(), request, keeper])
+}
 
 /// The largest call and the largest receipt that a receiver reads.
 const MOST_CALL: usize = 1 << 14;
@@ -17,14 +28,14 @@ const MOST_RECEIPT: usize = 1 << 16;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Call(pub PqTlsnOracleCaveat);
 
-/// A value as words: how many bytes it has, and those of them that fit into `most` words with that one.
-pub fn answer_words(value: &[u8], most: usize) -> Vec<u64> {
+/// A value as words: how many bytes it has, and then those. An agent reads as many as its terms say.
+pub fn answer_words(value: &[u8]) -> Vec<u64> {
     let text = value.chunks(8).map(|c| {
         let mut b = [0; 8];
         b[..c.len()].copy_from_slice(c);
         u64::from_le_bytes(b)
     });
-    std::iter::once(value.len() as u64).chain(text).take(most).collect()
+    std::iter::once(value.len() as u64).chain(text).collect()
 }
 
 fn put(b: &mut Vec<u8>, x: &[u8]) {
@@ -109,35 +120,35 @@ impl Call {
         r.is_empty().then_some(Call(c))
     }
 
-    /// The value that a receipt shows, and the time of the session.
-    pub fn read(&self, receipt: &[u8]) -> Result<(Vec<u8>, u64), String> {
+    /// The value that a receipt of this call shows, and the context that its session was made with.
+    pub fn read(&self, receipt: &[u8]) -> Result<(Vec<u8>, [u8; 32]), String> {
         if receipt.len() > MOST_RECEIPT {
             return Err("a receipt larger than a receiver reads".into());
         }
         let t = PqTlsnOracleTranscript { receipt: receipt.to_vec() };
-        self.0.answer(&t).map(|(v, value)| (value, v.statement.core.time_unix)).map_err(|e| format!("not a receipt of the call: {e:?}"))
+        self.0.answer(&t).map(|(v, value)| (value, v.statement.core.context)).map_err(|e| format!("not a receipt of the call: {e:?}"))
     }
 
-    /// What a keeper hands in: the call and the receipt.
-    pub fn with(&self, receipt: &[u8]) -> Vec<u8> {
+    /// What a keeper hands in: the number and its own account, the call, and the session's receipt (Lean `hand`).
+    pub fn with(&self, ask: &Ask, keeper: &Key, receipt: &[u8]) -> Vec<u8> {
         let mut b = Vec::new();
+        ask.put(&mut b);
+        keeper.put(&mut b);
         put(&mut b, &self.to_bytes());
         b.extend(receipt);
         b
     }
 }
 
-/// The time at which the call `request` was answered with `words`, if `shown` ([`Call::with`]) is a receipt of it (Lean `Host.answers`). A value too long for `most` words is
-/// answered with those that fit.
-pub fn answered(request: &Digest, words: &[u64], shown: &[u8], most: usize) -> Result<u64, String> {
+/// What the agent at `me` is told by what a keeper hands in ([`Call::with`]; Lean `reads`): nothing, unless the session was made for that call, number and keeper of this agent.
+pub fn answered(me: &Key, shown: &[u8]) -> Result<Answer, String> {
     let mut rest = shown;
+    let (ask, keeper) = Ask::take(&mut rest).zip(Key::take(&mut rest)).ok_or("not a receipt")?;
     let call = take(&mut rest).and_then(|c| Call::from_bytes(&c)).ok_or("not a call")?;
-    if call.digest() != *request {
-        return Err("a receipt of another call".into());
+    let request = call.digest();
+    let (value, made) = call.read(rest)?;
+    if made != context(me, &ask, &request, &keeper) {
+        return Err("the session was made for another offer or another keeper".into());
     }
-    let (value, time) = call.read(rest)?;
-    if answer_words(&value, most) != words {
-        return Err("not the words of the answer".into());
-    }
-    Ok(time)
+    Ok(Answer { request, ask, keeper, words: answer_words(&value) })
 }

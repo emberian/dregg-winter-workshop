@@ -33,8 +33,22 @@ fn mind() -> Mind {
     ])
 }
 
-/// Lean `Kat.proved`: the brain's proof is `[1]`, and the receipt of the call is `[2]`.
-struct Kat(Draws);
+const KEEPER: Key = [7; 50];
+
+/// Lean `Kat.proved` and `Kat.answered`: the brain's proof is `[1]`, and a receipt says what the function has for it.
+struct Kat(Draws, fn(&[u8]) -> Option<Answer>);
+
+/// Lean `Kat.proved`: the receipt of the one call is `[2]`.
+fn one_call(receipt: &[u8]) -> Option<Answer> {
+    (receipt == [2]).then(|| Answer { request: key(REQUEST), ask: Ask { episode: 0, place: 1 }, keeper: KEEPER, words: vec![3, 7] })
+}
+
+/// Lean `Kat.answered`: the receipt `[n]` is of the call number `n`, two to an episode.
+fn two_an_episode(receipt: &[u8]) -> Option<Answer> {
+    let &[n] = receipt else { return None };
+    let n = u64::from(n);
+    Some(Answer { request: key(REQUEST), ask: Ask { episode: n / 2, place: n % 2 }, keeper: KEEPER, words: std::iter::once(n).chain(1..9).collect() })
+}
 
 impl Outside for Kat {
     fn draw(&self, slot: u64) -> Option<Digest> {
@@ -45,8 +59,8 @@ impl Outside for Kat {
         if *brain == key(BRAIN) && shown.proof == [1] { Ok(()) } else { Err("not a proof".into()) }
     }
 
-    fn answered(&self, request: &Digest, _: &[u64], receipt: &[u8], _: u64) -> Result<u64, String> {
-        if *request == key(REQUEST) && receipt == [2] { Ok(9) } else { Err("not a receipt".into()) }
+    fn answered(&self, _: &Key, receipt: &[u8]) -> Result<Answer, String> {
+        (self.1)(receipt).ok_or("not a receipt".into())
     }
 }
 
@@ -55,14 +69,14 @@ const REQUEST: u64 = 0xca11;
 
 /// Lean `Kat.beacons`.
 fn draws() -> Kat {
-    Kat((0..200).map(|t| (t, key(12_000 + t))).collect())
+    Kat((0..200).map(|t| (t, key(12_000 + t))).collect(), one_call)
 }
 
 fn mail(from: u64, words: &[u64], fee: u64) -> Move {
     Move::Mail(Letter { sender: key(from), words: words.to_vec(), fee })
 }
 
-const CRANK: Move = Move::Crank { keeper: [7; 50], shown: None };
+const CRANK: Move = Move::Crank { keeper: KEEPER, shown: None };
 
 /// Lean `Kat.moves`.
 fn moves() -> Vec<(u64, Move)> {
@@ -97,8 +111,8 @@ fn an_agent_does_what_lean_says() {
         s = t;
     }
     assert_eq!(seen, [
-        7852756799030871858, 9158807224304514371, 8107878306751283221, 2512938165795886564, 15867098151663763021, 10251456577641200362, 7370968883669785800,
-        17372227797513739662, 7557850191442668834, 16882574732143401380, 7130425071697315925, 9021534266109274007, 8086759783583338241,
+        16396153603218355443, 6799395943573074752, 6931547397279700490, 6275323601912086659, 7587339844786233062, 14775079288908807464, 3887583093055030267,
+        17791055554211019715, 18033706243383723441, 5285540538609995755, 1790738292210931420, 14136691155130307578, 822908164699631816,
     ]);
     assert_eq!((s.held(), s.treasury, &s.memory[..], s.spent, &s.mind), (2_920_001, 2_520_001, &[1, 1, 1, 1][..], 486_000, &later()));
     assert_eq!(first(terms().digest()), 18365844037825924349);
@@ -126,9 +140,9 @@ fn a_cut_has_one_outcome() {
     assert_eq!(paid, -19_000, "the letters' fees, and nothing else");
     // Before its block is there nobody knows the outcome, and one who does not have the draw says so.
     assert!(s.step(&t, &me, 4, &draws(), &CRANK).unwrap_err().contains("not there yet"));
-    assert!(s.step(&t, &me, 9, &Kat(Draws::new()), &CRANK).unwrap_err().contains("does not know the draw"));
+    assert!(s.step(&t, &me, 9, &Kat(Draws::new(), one_call), &CRANK).unwrap_err().contains("does not know the draw"));
     // The draw matters.
-    let outcomes: Vec<_> = (0..32).map(|d| s.episode(&t, &me, 5, &Kat([(4, key(d))].into()), None).unwrap().1.memory).collect();
+    let outcomes: Vec<_> = (0..32).map(|d| s.episode(&t, &me, 5, &Kat([(4, key(d))].into(), one_call), None).unwrap().1.memory).collect();
     assert!(outcomes.iter().any(|o| *o != outcomes[0]));
 }
 
@@ -213,8 +227,8 @@ fn an_agent_with_a_brain_does_what_lean_says() {
         (1, Move::Fund { from: key(ALICE), lamports: 3_000_000 }),
         (2, mail(ALICE, &[1, 3_000_000, 0x65_6d20_7961_70], 5000)),
         (3, Move::Cut),
-        (5, Move::Crank { keeper: [7; 50], shown: Some(shown.clone()) }),
-        (6, Move::Fulfil { place: 1, keeper: [7; 50], words: vec![3, 7], receipt: Receipt(vec![2]) }),
+        (5, Move::Crank { keeper: KEEPER, shown: Some(shown.clone()) }),
+        (6, Move::Fulfil { keeper: KEEPER, receipt: Receipt(vec![2]) }),
         (7, Move::Cut),
         (58, Move::Pass),
         (59, Move::Collect { place: 0 }),
@@ -231,23 +245,79 @@ fn an_agent_with_a_brain_does_what_lean_says() {
     }
     let firsts: Vec<u64> = all.iter().map(|s| u64::from_le_bytes(s.commitment()[..8].try_into().unwrap())).collect();
     assert_eq!(firsts, [
-        3610503831426968722, 15285770974399794940, 4232102532998879086, 2250517097034756583, 8998874401192694245, 3100607387801886139, 2473316929782311054,
-        14253390572313888021, 7740987630912381308,
+        10828486864380985231, 6794194400976429140, 1232618190506739126, 4769647853594337965, 11824066874847510646, 13751237668029580127, 9293858582828508883,
+        8114962024285626003, 15632033206011791837,
     ]);
     let no = |s: &Agent, slot, m: &Move| s.step(&t, &me, slot, &out, m).unwrap_err();
     // Nothing is taken without its proof, and nothing can be passed over that can still be proved.
     assert!(no(&all[3], 5, &CRANK).contains("needs a proof"));
-    assert!(no(&all[3], 5, &Move::Crank { keeper: [7; 50], shown: Some(Shown { proof: vec![2], ..shown.clone() }) }).contains("not a proof"));
+    assert!(no(&all[3], 5, &Move::Crank { keeper: KEEPER, shown: Some(Shown { proof: vec![2], ..shown.clone() }) }).contains("not a proof"));
     assert!(no(&all[3], 53, &Move::Pass).contains("can still be made"));
     assert!(no(&all[3], 54, &moves[3].1).contains("in time"));
-    // The call's money is for a receipt, and a receipt pays once.
+    // The call's money is for a receipt.
     assert!(no(&all[4], 6, &Move::Collect { place: 1 }).contains("receipt"));
-    let again = Agent { dues: all[4].dues.clone(), ..all[5].clone() };
-    assert!(no(&again, 6, &moves[4].1).contains("no later"));
 
     let cut = Cut { slot: 3, letters: vec![Letter { sender: key(ALICE), words: vec![1, 2], fee: 5000 }], woke: false, reward: 5000, budget: 7, places: 8 };
     let w = brain::given(&Agent { memory: vec![5], ..Agent::default() }, &cut, &key(BOB)).unwrap();
     assert_eq!((w.len(), w.iter().fold(0u64, |h, x| h.wrapping_mul(31).wrapping_add(*x))), (224, 10782233073417586279));
+}
+
+/// Lean `Kat.callStates`: a brain asks for the same call twice in each of two episodes, the later call is answered first each time, and no receipt is taken again.
+#[test]
+fn calls_are_answered_in_any_order_and_a_receipt_pays_once() {
+    let (t, me, out) = (terms(), key(ME), Kat(draws().0, two_an_episode));
+    let ask = [7, REQUEST, 0, 0, 0, 0, 0, 0, 50_000, 0];
+    let mut words = [&[2, 11, 12, 0, 0, 0, 0, 0, 0][..], &ask, &ask].concat();
+    words.resize(89, 0);
+    let crank = Move::Crank { keeper: KEEPER, shown: Some(Shown { words, proof: vec![1] }) };
+    let fulfil = |keeper, n| Move::Fulfil { keeper, receipt: Receipt(vec![n]) };
+    let moves = [
+        (1, Move::Fund { from: key(ALICE), lamports: 3_000_000 }), (2, mail(ALICE, &[1], 5000)), (3, Move::Cut), (5, crank.clone()), (6, fulfil(KEEPER, 1)),
+        (6, fulfil(KEEPER, 0)), (7, Move::Cut), (9, crank), (10, fulfil(KEEPER, 3)), (10, fulfil(KEEPER, 2)),
+    ];
+    let mut all = vec![Agent::new(Mind::Vk(key(BRAIN)))];
+    for (slot, m) in &moves {
+        let s = all.last().unwrap();
+        let (n, gain) = s.step(&t, &me, *slot, &out, m).unwrap();
+        assert_eq!(n.held() as i128, s.held() as i128 + gain);
+        assert_eq!(Agent::from_bytes(&n.to_bytes()).as_ref(), Some(&n));
+        let l = AgentLeg { terms: t, before: s.clone(), action: m.clone(), number: 1 };
+        assert_eq!(AgentLeg::from_bytes(&l.to_bytes()), Some(l));
+        all.push(n);
+    }
+    let firsts: Vec<u64> = all.iter().map(|s| u64::from_le_bytes(s.commitment()[..8].try_into().unwrap())).collect();
+    assert_eq!(firsts, [
+        10828486864380985231, 6794194400976429140, 110782865361703044, 1849261634376250886, 2570948704958461858, 18122505788161277898, 13811982155306458581,
+        16800241881076697748, 9617837499750783677, 9923670086960097995, 6769926017606140858,
+    ]);
+    let last = all.last().unwrap();
+    assert_eq!((last.held(), last.dues.len()), (2_810_000, 0));
+    assert_eq!(last.inbox.iter().map(|l| l.words.clone()).collect::<Vec<_>>(), [[3, 1, 2, 3, 4, 5, 6, 7], [2, 1, 2, 3, 4, 5, 6, 7]]);
+
+    // The other way round it is the same agent, but for the order of the two letters.
+    let two = |s: &Agent, a, b| {
+        let (s, x) = s.step(&t, &me, 6, &out, &fulfil(KEEPER, a)).unwrap();
+        let (s, y) = s.step(&t, &me, 6, &out, &fulfil(KEEPER, b)).unwrap();
+        (s, x + y)
+    };
+    let ((x, paid), (mut y, paid_too)) = (two(&all[4], 1, 0), two(&all[4], 0, 1));
+    assert_ne!(x, y);
+    y.inbox.reverse();
+    assert_eq!((x, paid), (y, paid_too));
+
+    // A receipt that was paid is for nothing again, not when the agent waits for the same call under other numbers; and it is its keeper's alone.
+    for s in &all[6..] {
+        for n in [0, 1] {
+            assert!(s.step(&t, &me, 10, &out, &fulfil(KEEPER, n)).unwrap_err().contains("no payment waits"));
+        }
+    }
+    assert_eq!(all[8].dues.iter().map(|d| d.way.clone()).collect::<Vec<_>>(), [0, 1].map(|place| Way::Call(Ask { episode: 1, place })));
+    assert!(all[8].step(&t, &me, 10, &out, &fulfil(key(BOB), 2)).unwrap_err().contains("another keeper"));
+    // An answer that finds no room waits, and is as good after the next cut.
+    let full = Agent { inbox: vec![Letter { sender: key(BOB), words: vec![], fee: 5000 }; 8], ..all[4].clone() };
+    assert!(full.step(&t, &me, 6, &out, &fulfil(KEEPER, 1)).unwrap_err().contains("does not fit"));
+    let after = full.step(&t, &me, 6, &out, &Move::Cut).unwrap().0;
+    assert!(after.step(&t, &me, 6, &out, &fulfil(KEEPER, 1)).is_ok());
 }
 
 /// The network that Lean emits reads letters, its thought is proved, and a letter that fools it gets no more than the terms let anybody have.
@@ -284,26 +354,52 @@ fn a_network_reads_letters_and_the_terms_hold_when_it_is_fooled() {
     assert!(t.suits(&s.mind) && !Terms { room: 9, ..t }.suits(&s.mind));
 }
 
-/// A receipt of a real session answers the call that it is of, and no other.
+/// The context that Lean `Kat` has for a call.
 #[test]
-fn a_notarized_call_is_an_answer() {
-    use crate::zktls_oracle::tests::pqtlsn::price_call;
-    let (call, receipt) = price_call();
-    assert_eq!(call::Call::from_bytes(&call.to_bytes()).as_ref(), Some(&call));
-    let (value, time) = call.read(&receipt).unwrap();
-    let words = call::answer_words(&value, 16);
-    println!("{:?} at {time}: {words:?}", String::from_utf8_lossy(&value));
-    assert_eq!(call::answered(&call.digest(), &words, &call.with(&receipt), 16), Ok(time));
-    let mut other = words.clone();
-    other[1] ^= 1;
-    assert!(call::answered(&call.digest(), &other, &call.with(&receipt), 16).is_err());
-    assert!(call::answered(&key(1), &words, &call.with(&receipt), 16).unwrap_err().contains("another call"));
+fn a_context_is_leans() {
+    let c = call::context(&key(ME), &Ask { episode: 3, place: 1 }, &key(REQUEST), &KEEPER);
+    assert_eq!(u64::from_le_bytes(c[..8].try_into().unwrap()), 16222958179319428218);
+}
 
-    // An agent that asked is told, and pays whoever told it.
+/// A receipt answers the offer that its session was made for: of that agent, under that number, for that keeper.
+#[test]
+fn a_notarized_call_answers_the_offer_it_was_made_for() {
+    use crate::zktls_oracle::tests::pqtlsn::price_call;
     let (t, me, host) = (terms(), key(ME), Host::default());
-    let due = Due { to: call.digest(), lamports: 50_000, way: Way::Call, last: 90 };
-    let s = Agent { dues: vec![due], ..Agent::default() };
-    let (s, gain) = s.step(&t, &me, 7, &host, &Move::Fulfil { place: 0, keeper: key(BOB), words: words.clone(), receipt: Receipt(call.with(&receipt)) }).unwrap();
-    assert_eq!((gain, s.dues.len(), s.heard), (-45_000, 0, time));
-    assert_eq!(s.inbox, [Letter { sender: call.digest(), words, fee: 5000 }]);
+    let ask = |episode, place| Ask { episode, place };
+    let made = |a: Ask, k: &Key| price_call(|request| call::context(&me, &a, request, k));
+    let (call, receipt) = made(ask(4, 0), &KEEPER);
+    assert_eq!(call::Call::from_bytes(&call.to_bytes()).as_ref(), Some(&call));
+    let shown = call.with(&ask(4, 0), &KEEPER, &receipt);
+    let a = call::answered(&me, &shown).unwrap();
+    assert_eq!((a.request, a.ask, a.keeper, &a.words), (call.digest(), ask(4, 0), KEEPER, &call::answer_words(&call.read(&receipt).unwrap().0)));
+    assert_eq!(a.words[0], 6, "187.42");
+    // The same session under another number, for another keeper, or shown to another agent.
+    let other = [(me, ask(4, 1), KEEPER), (me, ask(5, 0), KEEPER), (me, ask(4, 0), key(BOB)), (key(BOB), ask(4, 0), KEEPER)];
+    for (me, a, k) in other {
+        assert!(call::answered(&me, &call.with(&a, &k, &receipt)).unwrap_err().contains("another offer"));
+    }
+    // A session that was made for nobody, and one whose context was changed after the seats signed.
+    let (plain, untouched) = price_call(|_| [0; 32]);
+    assert!(call::answered(&me, &plain.with(&ask(4, 0), &KEEPER, &untouched)).unwrap_err().contains("another offer"));
+    let at = receipt.windows(32).position(|w| w == call::context(&me, &ask(4, 0), &call.digest(), &KEEPER)).unwrap();
+    let mut bent = receipt.clone();
+    bent[at..at + 32].copy_from_slice(&call::context(&me, &ask(4, 1), &call.digest(), &KEEPER));
+    assert!(call::answered(&me, &call.with(&ask(4, 1), &KEEPER, &bent)).unwrap_err().contains("not a receipt"));
+
+    // An agent that asked twice for the same call is told twice, in either order, and pays each session once.
+    let due = |place| Due { to: call.digest(), lamports: 50_000, way: Way::Call(ask(4, place)), last: 90 };
+    let s = Agent { episode: 5, dues: vec![due(0), due(1)], ..Agent::default() };
+    let (same, second) = made(ask(4, 1), &KEEPER);
+    assert_eq!(same, call);
+    let fulfil = |shown: &[u8]| Move::Fulfil { keeper: KEEPER, receipt: Receipt(shown.to_vec()) };
+    let shown_too = call.with(&ask(4, 1), &KEEPER, &second);
+    let (s, gain) = s.step(&t, &me, 7, &host, &fulfil(&shown_too)).unwrap();
+    assert_eq!((gain, &s.dues[..]), (-45_000, &[due(0)][..]));
+    assert!(s.step(&t, &me, 7, &host, &fulfil(&shown_too)).unwrap_err().contains("no payment waits"));
+    let (s, gain) = s.step(&t, &me, 7, &host, &fulfil(&shown)).unwrap();
+    assert_eq!((gain, s.dues.len()), (-45_000, 0));
+    let mut words = a.words;
+    words.truncate(8);
+    assert_eq!(s.inbox, vec![Letter { sender: call.digest(), words, fee: 5000 }; 2]);
 }

@@ -74,7 +74,7 @@ export type AgentLetter = { from: string; words: string[]; fee: string };
 /** An agent that nobody has the key of (`solana-squared-node/src/agent.rs`, `shown`). `next` is what anybody can do now to have it go on. */
 export type Agent = { address: string; terms: string; episodes: string; memory: string[]; treasury: string; held: string; reserve: string; spent: string; epoch_cap: string; epoch: string; epoch_slots: string; spent_epoch: string;
   least_fee: string; bounty: string; room: number; words: number; lapse: string; inbox: AgentLetter[]; next: "cut" | "crank" | "pass" | null; wake_at: string | null;
-  dues: { to: string; lamports: string; way: "here" | "above" | "letter" | "call"; words: number[] | null; last_slot: string }[];
+  dues: { to: string; lamports: string; way: "here" | "above" | "letter" | "call"; words: number[] | null; ask: { episode: string; place: string } | null; last_slot: string }[];
   cut: { slot: string; letters: AgentLetter[]; reward: string; woke: boolean } | null; next_mind: { mind: string; from_slot: string } | null;
   mind: { is: "reflex"; digest: string; rules: { tag: string | null; odds: number; times: string; does: string[] }[] } | { is: "brain"; digest: string; key: string; name: "letters" | null };
   /** The last episode: what was asked, what was done, and what the agent's mind wanted and its terms refused. */
