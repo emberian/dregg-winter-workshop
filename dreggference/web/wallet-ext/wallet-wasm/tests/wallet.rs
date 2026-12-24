@@ -982,7 +982,10 @@ fn vectors_for_the_receiver() {
     let mine = one_time();
     let other = opens(6)["key"].clone();
     let here = ask1("accountAt", json!({ "key": mine })).unwrap();
-    for (name, what) in [("update_leave", json!({ "leave": { "to": hex(&[5; 32]) } })), ("update_give", json!({ "give": link("0") })), ("update_take", json!({ "take": link("1") })),
+    // It was signed for before, so its next nonce is known and not drawn.
+    let mut again = link("1");
+    again["link"]["signed"] = json!(["0", "1"]);
+    for (name, what) in [("update_leave", json!({ "leave": { "to": hex(&[5; 32]) } })), ("update_give", json!({ "give": link("0") })), ("update_take", json!({ "take": again })),
         ("update_agent_mail", deed(json!({ "mail": { "words": LETTER } }))), ("update_agent_fund", deed(json!("fund"))), ("update_agent_crank", deed(json!("crank"))),
         ("update_agent_collect", deed(json!({ "collect": { "place": "2", "last": "77" } })))] {
         let mut u = update(what);

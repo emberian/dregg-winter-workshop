@@ -96,7 +96,7 @@ fn link_seed() -> [u8; 32] {
     out
 }
 
-/// An account of one-time keys pays out to L1, into a link, and is paid out of one.
+/// An account of one-time keys pays out to L1, into a link, and is paid out of one that somebody tried to take from before.
 #[test]
 fn the_browser_wallets_one_time_keys_sign_the_legs_of_the_step_ledger() {
     let v = vectors();
@@ -109,7 +109,7 @@ fn the_browser_wallets_one_time_keys_sign_the_legs_of_the_step_ledger() {
     for (name, exits, legs) in [
         ("update_leave", vec![Crossing::value(root(&[5; 32]), 5000)], vec![(me, -5007, 3)]),
         ("update_give", vec![], vec![(me, -5007, 3), (link, 5000, 0)]),
-        ("update_take", vec![], vec![(link, -5007, 1), (me, 5000, 3)]),
+        ("update_take", vec![], vec![(link, -5007, 2), (me, 5000, 3)]),
     ] {
         let tx = tx_of(&root(&[1; 32]), &exits, legs.iter().map(|g| g.0));
         assert_eq!(v[name].len(), 3 * legs.len(), "{name}");
