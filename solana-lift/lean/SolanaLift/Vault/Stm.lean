@@ -307,10 +307,24 @@ def E.fits : E → Bool
 /-- And the registers from `k` up to `r5` are enough. -/
 def E.ok (k : Nat) (e : E) : Bool := k + e.need < 6 && e.fits
 
+/-- How many registers each function of the runtime reads, from `r1` on (`syscalls/src/lib.rs`; a hash of the name is what a call has). None is asked for a function that is not here. -/
+def arity : UInt32 → Option Nat
+  | 0x48504a38 | 0xa22b9c85 => some 5 -- `sol_try_find_program_address`, `sol_invoke_signed_c`
+  | 0x9377323c | 0x5fdcde31 => some 4 -- `sol_create_program_address`, `sol_memcmp_`
+  | 0xd7793abb | 0x11f49d86 | 0xaa2607ca => some 3 -- `sol_keccak256`, `sol_sha256`, `sol_curve_validate_point`
+  | 0x717cc4a3 | 0x434371f8 | 0x3770fb22 => some 3 -- `sol_memcpy_`, `sol_memmove_`, `sol_memset_`
+  | 0xd56b5fe9 | 0xbf7188f6 => some 1 -- `sol_get_clock_sysvar`, `sol_get_rent_sysvar`
+  | _ => none
+
+theorem arity_few {name : UInt32} {n : Nat} (h : arity name = some n) : n ≤ 5 := by
+  unfold arity at h
+  split at h <;> cases h <;> decide
+
+/-- What the compiler can write: expressions that fit the registers, offsets that fit their field, and each function of the runtime asked with as many words as it reads. -/
 def Stm.ok : Stm → Bool
   | .skip | .refuse _ | .call _ => true
   | .st _ a o v => v.ok 1 && a.ok 2 && o < 32768
-  | .sys _ args | .ask _ args _ => args.length ≤ 5 && (args.zipIdx 1).all fun (e, k) => e.ok k
+  | .sys name args | .ask name args _ => arity name = some args.length && (args.zipIdx 1).all fun (e, k) => e.ok k
   | .seq a b => a.ok && b.ok
   | .unless t s | .loop s t => t.a.ok 1 && t.b.ok 2 && s.ok
   | .ite t a b => t.a.ok 1 && t.b.ok 2 && a.ok && b.ok

@@ -19,15 +19,46 @@ set_option autoImplicit false
 
 /-! ## The machine -/
 
-/-- The handler answers what `S` does, or finds no units left. The registers from `r6` on are the program's own. -/
+/-- The handler answers what `S` does, or finds no units left. The registers from `r6` on are the program's own. A function is asked with as many words as it reads (`arity`): a handler sees registers, and
+of a shorter list it could not know that the others are not meant. Every runtime has one (`handlerOf`). -/
 def Answers (h : SyscallHandler) (S : Runtime) : Prop :=
-  ∀ (name : UInt32) (args : List UInt64) (vm : VmState), vm.regs.size = 11 → args.length ≤ 5 →
+  ∀ (name : UInt32) (args : List UInt64) (vm : VmState), vm.regs.size = 11 → arity name = some args.length →
     (∀ i v, args[i]? = some v → vm.getReg (.ofNat (1 + i)) = v) →
     match S name args vm.mem with
     | some (r, g) => (∃ v, h name vm = .halt .outOfCompute v) ∨
         ∃ v, h name vm = .cont v ∧ v.regs.size = 11 ∧ v.mem = g ∧ v.getReg 0 = r ∧ v.pc = vm.pc ∧ v.frames = vm.frames ∧
           ∀ q, 6 ≤ q → q < 10 → v.getReg q = vm.getReg q
     | none => ∃ c v, h name vm = .halt c v ∧ c ≠ .ok
+
+/-- The handler that does what `S` does, for so many units. -/
+def handlerOf (S : Runtime) (cost : UInt32 → VmState → Int64) : SyscallHandler := fun name vm =>
+  match S name ((List.range ((arity name).getD 0)).map fun i => vm.getReg (.ofNat (1 + i))) vm.mem with
+  | none => .halt .syscallAbort vm
+  | some (r, g) => if vm.cu < cost name vm then .halt .outOfCompute vm else .cont { vm.setReg 0 r with mem := g, cu := vm.cu - cost name vm }
+
+/-- **Every runtime is answered**, whatever its functions cost. -/
+theorem answers_handlerOf (S : Runtime) (cost : UInt32 → VmState → Int64) : Answers (handlerOf S cost) S := by
+  intro name args vm sz len h
+  have e : ((List.range ((arity name).getD 0)).map fun i => vm.getReg (.ofNat (1 + i))) = args := by
+    rw [len]
+    refine List.ext_getElem (by simp) fun i h1 h2 => ?_
+    rw [List.getElem_map, List.getElem_range]
+    exact h i _ (List.getElem?_eq_getElem h2)
+  unfold handlerOf
+  rw [e]
+  cases S name args vm.mem with
+  | none => exact ⟨_, _, rfl, by decide⟩
+  | some x =>
+    obtain ⟨r, g⟩ := x
+    dsimp only
+    split
+    · exact .inl ⟨_, rfl⟩
+    · refine .inr ⟨_, rfl, by simp [VmState.setReg, sz], rfl, ?_, rfl, rfl, fun q h1 h2 => ?_⟩
+      · simp [VmState.getReg, VmState.setReg, sz]
+      · have six : 6 ≤ q.toNat := UInt8.le_iff_toNat_le.1 h1
+        show (vm.regs.set! 0 r)[q.toNat]! = vm.regs[q.toNat]!
+        simp only [Array.set!_eq_setIfInBounds, getElem!_def, Array.getElem?_setIfInBounds]
+        rw [ite_eq_right (by omega)]
 
 /-- The machine ends with success: a program that ends with another number than zero in `r0` has failed. -/
 def Accepts (prog : VerifiedProgram) (h : SyscallHandler) (k : Nat) (vm v : VmState) : Prop := runFuel prog h k vm = .halt .ok v ∧ v.getReg 0 = 0
@@ -627,7 +658,7 @@ theorem fn_does (P : Loaded prog fs) {f n : Nat} {b : Stm} (hf : fs[f]? = some b
       (qx 0 (by decide)).trans (Regs.set_self _ _ _), by rw [tx.pc]; exact A3.right.head⟩
 
 /-- The arguments, and a call of the runtime: the machine is past it, with the result in its first register, and constants where they were in the registers that are the program's own. -/
-theorem sys_goes {S : Runtime} (P : Loaded prog fs) (hS : Answers h S) {name : UInt32} {args : List E} (few : args.length ≤ 5) (ok : (args.zipIdx 1).all (fun (e, k) => e.ok k) = true)
+theorem sys_goes {S : Runtime} (P : Loaded prog fs) (hS : Answers h S) {name : UInt32} {args : List E} (few : arity name = some args.length) (ok : (args.zipIdx 1).all (fun (e, k) => e.ok k) = true)
     {C : Cache} (L : C.Low) {vm : VmState} (sz : vm.regs.size = 11) (A : At prog vm.pc (flat (argsComp C 1 args).1 ++ [some (.callSyscall name)])) (H : C.Has vm.mem (regsOf vm)) :
     match (vals vm.mem args).bind fun vs => S name vs vm.mem with
     | some (r, g) => Goes prog h 0 vm fun u => To vm (vm.pc + (flat (argsComp C 1 args).1).length + 1) u ∧ u.mem = g ∧ u.getReg 0 = r ∧ ((argsComp C 1 args).2.consts (6 ≤ ·)).Has g (regsOf u)
@@ -649,8 +680,9 @@ theorem sys_goes {S : Runtime} (P : Loaded prog fs) (hS : Answers h S) {name : U
         | some (r, g) => Goes prog h 1 w fun u => To w (w.pc + 1) u ∧ u.mem = g ∧ u.getReg 0 = r ∧ ∀ q, 6 ≤ q → q < 10 → u.getReg q = w.getReg q
         | none => ∀ n, Dies prog h n w := fun w ⟨tw, m, q⟩ => by
       have hi : prog.insns[w.pc]? = some (some (.callSyscall name)) := by rw [tw.pc]; exact A.right.head
-      have ans := fun (cu : Int64) => hS name vs { w with cu := cu, pc := w.pc + 1 } tw.size (by omega) (fun i v hv => by
+      have ans := fun (cu : Int64) => hS name vs { w with cu := cu, pc := w.pc + 1 } tw.size (few.trans (congrArg some ll.symm)) (fun i v hv => by
         have hi' : i < vs.length := (List.getElem?_eq_some_iff.1 hv).1
+        have := arity_few few
         exact (q (rg (1 + i)) (rg_lt11 (by omega))).trans (b2 i v hv))
       cases es : S name vs vm.mem with
       | none =>
