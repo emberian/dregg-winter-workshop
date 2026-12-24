@@ -420,6 +420,53 @@ theorem tooth_a_longer_chain_without_the_block :
       tipAfter (fun _ c l => decide (l.length < c.length)) [(6, [6, 5, 2, 1]), (6, [6, 5, 3])] = [6, 5, 2, 1] := by
   decide
 
+/-- `better` goes by length first among the chains `S`: those that parted lately (`ForkChoice.better_short`). -/
+def ByLength (better : Nat → List β → List β → Bool) (S : List β → Prop) : Prop :=
+  ∀ n c l, S c → S l → (l.length < c.length → better n c l = true) ∧ (better n c l = true → l.length ≤ c.length)
+
+theorem fold_longest {better : Nat → List β → List β → Bool} {S : List β → Prop} (hb : ByLength better S) (cert : List β) :
+    ∀ (evs : List (Nat × List β)) (cur : List β), S cur → (∀ e, e ∈ evs → cert <:+ e.2 → S e.2) →
+      let l := evs.foldl (fun cur e => if cert.isSuffixOf e.2 && better e.1 e.2 cur then e.2 else cur) cur
+      cur.length ≤ l.length ∧ ∀ e, e ∈ evs → cert <:+ e.2 → e.2.length ≤ l.length
+  | [], _, _, _ => ⟨Nat.le_refl _, fun _ h => absurd h (by simp)⟩
+  | e :: evs, cur, hc, hs => by
+    simp only [List.foldl_cons]
+    have rest : ∀ x, x ∈ evs → cert <:+ x.2 → S x.2 := fun x hx => hs x (by simp [hx])
+    by_cases c : (cert.isSuffixOf e.2 && better e.1 e.2 cur) = true
+    · rw [ite_eq_left c]
+      simp only [Bool.and_eq_true, List.isSuffixOf_iff_suffix] at c
+      have he := hs e (by simp) c.1
+      have ih := fold_longest hb cert evs e.2 he rest
+      refine ⟨Nat.le_trans ((hb _ _ _ he hc).2 c.2) ih.1, fun x hx h => ?_⟩
+      rcases List.mem_cons.mp hx with g | g
+      · rw [g]; exact ih.1
+      · exact ih.2 x g h
+    · rw [ite_eq_right c]
+      have ih := fold_longest hb cert evs cur hc rest
+      refine ⟨ih.1, fun x hx h => ?_⟩
+      rcases List.mem_cons.mp hx with g | g
+      · subst g
+        refine Nat.le_trans (Nat.le_of_not_lt fun lt => c ?_) ih.1
+        simp only [Bool.and_eq_true, List.isSuffixOf_iff_suffix]
+        exact ⟨h, (hb _ _ _ (hs x (by simp) h) hc).1 lt⟩
+      · exact ih.2 x g h
+
+/-- **No chain that a party was shown is longer than the one it holds**, of those that have the block and parted lately,
+in whatever order they came. -/
+theorem tipHaving_longest {better : Nat → List β → List β → Bool} {S : List β → Prop} (hb : ByLength better S)
+    {cert : List β} {evs : List (Nat × List β)} (hc : S cert) (hs : ∀ e, e ∈ evs → cert <:+ e.2 → S e.2) :
+    ∀ e, e ∈ evs → cert <:+ e.2 → e.2.length ≤ (tipHaving better cert evs).length :=
+  (fold_longest hb cert evs cert hc hs).2
+
+/-- **The better of two blocks, and a second one on the worse.** Block 5 is preferred to block 4 of the same number, and
+block 6 stands on block 4: whoever is shown all three chains holds the one with block 4. -/
+theorem tooth_a_second_block_on_the_worse_of_two :
+    let better := fun (_ : Nat) (c l : List Nat) =>
+      decide (l.length < c.length ∨ l.length = c.length ∧ l.headD 0 < c.headD 0)
+    tipHaving better [3] [(6, [4, 3]), (6, [5, 3])] = [5, 3] ∧
+      tipHaving better [3] [(6, [4, 3]), (6, [5, 3]), (6, [6, 4, 3])] = [6, 4, 3] := by
+  decide
+
 theorem fold_having (better : Nat → List β → List β → Bool) (cert : List β) : ∀ (evs : List (Nat × List β)) (cur : List β),
     evs.foldl (fun cur e => if cert.isSuffixOf e.2 && better e.1 e.2 cur then e.2 else cur) cur =
       (having Prod.snd cert evs).foldl (fun cur e => if better e.1 e.2 cur then e.2 else cur) cur
@@ -755,6 +802,22 @@ def PrevotesHeld (holds : ι → Nat → List β) (Tb : Table ι) (off : ι → 
   ∀ i r v, off i = false → V.prevote r i v = true →
     (∃ n, since ≤ n ∧ n ≤ upto ∧ v <:+ holds i n) ∨ ∃ r', r' < r ∧ Polka Tb V r' v
 
+/-- **A staker on the rules votes on a longest chain of all it was shown.** `shown i n` is what reached staker `i` by slot
+`n`, and it holds what the rule takes of that (`tipHaving`, above the last lock `cert`). A block it prevotes that no
+quorum prevoted before is on a chain than which it was shown none longer, of those that parted lately. So which of two
+blocks gets a number depends on what stands on them too. -/
+theorem prevote_is_on_a_longest_chain [DecidableEq β] {Tb : Table ι} {off : ι → Bool} {V : Votes ι (List β)}
+    {since upto : Nat} {better : Nat → List β → List β → Bool} {S : List β → Prop} (hb : ByLength better S)
+    {cert : List β} (hc : S cert) {shown : ι → Nat → List (Nat × List β)}
+    (hs : ∀ i n e, e ∈ shown i n → cert <:+ e.2 → S e.2)
+    (held : PrevotesHeld (fun i n => tipHaving better cert (shown i n)) Tb off V since upto) {r : Nat} {i : ι}
+    {v : List β} (hi : off i = false) (hv : V.prevote r i v = true) (first : ∀ r', r' < r → ¬ Polka Tb V r' v) :
+    ∃ n, since ≤ n ∧ n ≤ upto ∧ v <:+ tipHaving better cert (shown i n) ∧
+      ∀ e, e ∈ shown i n → cert <:+ e.2 → e.2.length ≤ (tipHaving better cert (shown i n)).length := by
+  rcases held i r v hi hv with ⟨n, h1, h2, h3⟩ | ⟨r', h1, h2⟩
+  · exact ⟨n, h1, h2, h3, tipHaving_longest hb hc (hs i n)⟩
+  · exact absurd h2 (first r' h1)
+
 /-- What the stakers on the rules hold from slot `since` on are chains that parties on the rules hold in the tree `T`
 of the chains above the last lock (`CertifiedRun.after`, `CertRun.tree`). -/
 def HoldsViable (T : Tree slot W delay upto) (off : ι → Bool) (holds : ι → Nat → List β) (since : Nat) : Prop :=
@@ -930,7 +993,8 @@ end Return
 
 #assert_std_axioms stakers_sign_one_statement lockedAhead_unique lockedAhead_one_block lockedAhead_height
   signsAhead_onward signsAhead_ruled certified_is_locked lock_is_at_a_lock holder_signs_locked signsSpans_ahead
-  lock_makes_next tooth_votes_follow_a_lock_not_a_certificate tipHaving_has tipHaving_eq_having
+  lock_makes_next tooth_votes_follow_a_lock_not_a_certificate tipHaving_has tipHaving_longest
+  prevote_is_on_a_longest_chain tooth_a_second_block_on_the_worse_of_two tipHaving_eq_having
   tooth_a_longer_chain_without_the_block keeps_every_lock no_locked_block_is_left CertifiedRun.has CertifiedRun.after CertifiedRun.genesis
   CertifiedRun.sound CertifiedRun.certRun polka_is_held locked_is_held lock_keeps_what_settled lock_keeps_what_grew a_returning_quorum_locks
   next_statements_are_held CertifiedRun.next_is_of_what_grew
