@@ -47,7 +47,7 @@ use crate::sorted_gap_nft::{
 };
 use crate::wire::{MAX_WIRE_BYTES, WireError, WireReader, WireWriter};
 use crate::zktls_oracle::{
-    PqTlsnOracleTranscript, ZkTlsDischargeTranscript, ZkTlsSessionTranscript, ZkTlsTranscript,
+    PqTlsnOracleTranscript, ZkTlsDischargeTranscript, ZkTlsSessionTranscript,
 };
 
 const MAX_WORDS: usize = MAX_WIRE_BYTES / 8;
@@ -629,95 +629,6 @@ impl BatchCoReceipt {
     }
 }
 
-impl ZkTlsTranscript {
-    pub fn to_wire_bytes(&self) -> Vec<u8> {
-        let attestation = &self.notarized.attestation;
-        let mut out = WireWriter::new();
-        out.raw(b"ZTL3");
-        out.raw(&self.request_nonce);
-        out.blob(&self.request_ciphertext);
-        out.raw(&self.request_tag);
-        out.raw(&self.response_nonce);
-        out.blob(&self.response_ciphertext);
-        out.raw(&self.response_tag);
-        out.blob(&attestation.proxy_public_key);
-        out.blob(&attestation.sni_hostname);
-        out.u64(attestation.timestamp_unix_s);
-        out.u64(attestation.request_record_seq);
-        out.u64(attestation.response_record_seq);
-        out.blob(&attestation.signature);
-        out.blob(&self.notarized.request_header_window);
-        out.u32(u32::try_from(self.notarized.request_redacted_values.len()).expect("redaction vector fits u32"));
-        for range in &self.notarized.request_redacted_values {
-            out.usize(range.start);
-            out.usize(range.end);
-        }
-        out.blob(&self.notarized.response_header_window);
-        out.blob(&self.notarized.request_receipt.to_bytes());
-        out.blob(&self.notarized.response_receipt.to_bytes());
-        out.finish()
-    }
-
-    pub fn from_wire_bytes(bytes: &[u8]) -> Result<Self, WireError> {
-        let mut r = WireReader::new(bytes)?;
-        if r.take(4)? != b"ZTL3" {
-            return invalid("zkTLS exchange transcript magic");
-        }
-        let request_nonce = r.arr()?;
-        let request_ciphertext = r.blob(MAX_WIRE_BYTES)?.to_vec();
-        let request_tag = r.arr()?;
-        let response_nonce = r.arr()?;
-        let response_ciphertext = r.blob(MAX_WIRE_BYTES)?.to_vec();
-        let response_tag = r.arr()?;
-        let attestation = panzk_zktls::ProxyExchangeAttestation {
-            proxy_public_key: r.blob(MLDSA44_PK_LEN)?.to_vec(),
-            sni_hostname: r.blob(panzk_zktls::provenance::MAX_SNI_LEN)?.to_vec(),
-            timestamp_unix_s: r.u64()?,
-            request_record_seq: r.u64()?,
-            response_record_seq: r.u64()?,
-            signature: r.blob(MLDSA44_SIG_LEN)?.to_vec(),
-        };
-        let request_header_window = r.blob(MAX_WIRE_BYTES)?.to_vec();
-        let n_redactions = r.count(16, 65_536)?;
-        let mut request_redacted_values = Vec::with_capacity(n_redactions);
-        for _ in 0..n_redactions {
-            let start = r.usize()?;
-            let end = r.usize()?;
-            if start >= end {
-                return invalid("empty or reversed request redaction range");
-            }
-            request_redacted_values.push(start..end);
-        }
-        let response_header_window = r.blob(MAX_WIRE_BYTES)?.to_vec();
-        let request_receipt = panzk_zktls::WordChaChaPolyReceipt::from_bytes(r.blob(MAX_WIRE_BYTES)?)
-            .map_err(WireError::nested)?;
-        let response_receipt = panzk_zktls::WordChaChaPolyReceipt::from_bytes(r.blob(MAX_WIRE_BYTES)?)
-            .map_err(WireError::nested)?;
-        r.end()?;
-        let notarized = panzk_zktls::NotarizedHttpExchangeReceipt {
-            attestation,
-            request_header_window,
-            request_redacted_values,
-            response_header_window,
-            request_receipt,
-            response_receipt,
-        };
-        let decoded = Self {
-            request_nonce,
-            request_ciphertext,
-            request_tag,
-            response_nonce,
-            response_ciphertext,
-            response_tag,
-            notarized,
-        };
-        if decoded.to_wire_bytes() != bytes {
-            return invalid("non-canonical zkTLS exchange transcript");
-        }
-        Ok(decoded)
-    }
-}
-
 fn put_zktls_ranges(out: &mut WireWriter, ranges: &[core::ops::Range<usize>]) {
     out.u32(u32::try_from(ranges.len()).expect("zkTLS redaction vector fits u32"));
     for range in ranges {
@@ -889,16 +800,13 @@ impl PqTlsnOracleTranscript {
 impl ZkTlsDischargeTranscript {
     pub fn to_wire_bytes(&self) -> Vec<u8> {
         match self {
-            Self::Legacy(transcript) => transcript.to_wire_bytes(),
             Self::Session(transcript) => transcript.to_wire_bytes(),
             Self::PqTlsn(transcript) => transcript.to_wire_bytes(),
         }
     }
 
     pub fn from_wire_bytes(bytes: &[u8]) -> Result<Self, WireError> {
-        if bytes.starts_with(b"ZTL3") {
-            ZkTlsTranscript::from_wire_bytes(bytes).map(Self::Legacy)
-        } else if bytes.starts_with(b"ZTS1") {
+        if bytes.starts_with(b"ZTS1") {
             ZkTlsSessionTranscript::from_wire_bytes(bytes).map(Self::Session)
         } else if bytes.starts_with(b"ZTP2") {
             PqTlsnOracleTranscript::from_wire_bytes(bytes).map(Self::PqTlsn)

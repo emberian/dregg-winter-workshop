@@ -3,7 +3,7 @@
 
 use super::{
     ChainedLearningReceipt, HypergraphComputeReceipt, PqAttestation, PqTlsnOracleTranscript,
-    ToolEvidence, Val, WorkerStreamReceiptBody, ZkTlsTranscript,
+    ToolEvidence, Val, WorkerStreamReceiptBody,
 };
 use crate::wire::{MAX_WIRE_BYTES, WireError, WireReader, WireWriter};
 use dsig_field::{Ext5, Fp, libra::MaskedSumcheck};
@@ -314,14 +314,6 @@ impl ToolEvidence {
                 out.u8(1);
                 receipt.put(&mut out)?;
             }
-            Self::NotarizedHttps {
-                transcript,
-                attested_slice,
-            } => {
-                out.u8(2);
-                blob(&mut out, &transcript.to_wire_bytes())?;
-                blob(&mut out, attested_slice)?;
-            }
             Self::PqTlsnHttps {
                 transcript,
                 json_value,
@@ -356,10 +348,6 @@ impl ToolEvidence {
             5 => Self::CallTree(r.blob(super::CallTreeSpec::MAX_RECEIPT_BYTES)?.to_vec()),
             0 => Self::Kernel(Box::new(HypergraphComputeReceipt::get(&mut r)?)),
             1 => Self::ChainedLearning(Box::new(ChainedLearningReceipt::get(&mut r)?)),
-            2 => Self::NotarizedHttps {
-                transcript: Box::new(ZkTlsTranscript::from_wire_bytes(r.blob(MAX_WIRE_BYTES)?)?),
-                attested_slice: r.blob(MAX_WIRE_BYTES)?.to_vec(),
-            },
             3 => Self::PqTlsnHttps {
                 transcript: Box::new(PqTlsnOracleTranscript::from_wire_bytes(
                     r.blob(MAX_WIRE_BYTES)?,

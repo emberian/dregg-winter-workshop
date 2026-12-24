@@ -309,7 +309,6 @@ pub use dregg_authmesh::MacKeyring;
 /// The discharge of a key-committed zkTLS session caveat ([`crate::zktls_oracle`]) also carries
 /// both records and their quorum-attested opening proof in `transcript`; its `tag` is then over
 /// [`crate::zktls_oracle::zktls_session_discharge_message`] instead of [`discharge_message`].
-/// Legacy free-key transcripts can be decoded for wire compatibility but never authorize a host call.
 pub type SignedDischarge = dregg_authmesh::SignedDischarge<crate::zktls_oracle::ZkTlsDischargeTranscript>;
 
 /// What a Bushel call presents besides the authority of its grant.
@@ -7341,22 +7340,8 @@ mod tests {
         );
         assert_eq!(h.submit(&wrong_call).unwrap().refusal(), bad_transcript);
 
-        // Even a well-formed legacy exchange is not a host authorization path.
-        let proxy = crate::zktls_oracle::tests::Proxy::new(0x71);
-        let (plaintext, at) = crate::zktls_oracle::tests:: oracle_record("187.42", "", None, 0x17);
-        let legacy = crate::zktls_oracle::tests:: transcript(&proxy, [0x44; 32], &plaintext, at);
-        let legacy = SignedDischarge {
-            token: token(7),
-            tag: local_tag(
-                &k,
-                ADMIN,
-                &zktls_session_discharge_message(&token(7), &honest.wire_commitment()))
-            .unwrap(),
-            transcript: Some(Box::new(ZkTlsDischargeTranscript::Legacy(legacy))),
-        };
-        assert_eq!(refused(&mut h, legacy), bad_transcript);
         assert_eq!(h.tab(TAB_BUSHEL, 1).unwrap().settled, 0);
-        for nonce in [3, 4, 6, 7] {
+        for nonce in [3, 4, 6] {
         assert!(!h.discharge_consumed(ADMIN, nonce));
         }
 

@@ -392,7 +392,6 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             ToolCallSpec::Kernel { kernel, .. } => self.agents.kernels.region(kernel).is_some(),
             ToolCallSpec::ChainedLearning { kernel, .. } => self.agents.kernels.chain(kernel).is_some(),
             ToolCallSpec::CallTree(_)
-            | ToolCallSpec::NotarizedHttps(_)
             | ToolCallSpec::PqTlsnHttps(_)
             | ToolCallSpec::ModelReceipt { .. } => true,
         };
