@@ -89,6 +89,8 @@ If no batch settles for the lease and the wind time after it, anybody may freeze
 | An account under ML-DSA device keys or a guarded wallet | | no way out: Solana checks neither signature |
 | What is in an order book, a pool, a market, a contract with a bounty, an agent, or a step between ledgers | | no way out: take it back into an account of a key while batches settle |
 
+Each way that works was run to its payment on the vault program that Lean writes; [which test runs which](../notes/solana-squared-closed-world.md#the-ways-out-run-to-their-end-on-the-program-that-lean-writes).
+
 Solana opens an address with the rent of an account or more. To take out less than that, send the address the rest first: the command says how much. The fees that the ledger collected are nobody's, and stay in a frozen vault.
 
 **From the web wallet** an account leaves by `solana-squared escape --recovery-code` ([Following a network](following.md)). The wallet has no page that does it, and for a wallet that a passkey opens there is no command yet. An account does not run out of one-time keys: the wallet changes its key long before, and the last of each key is kept for the exit.

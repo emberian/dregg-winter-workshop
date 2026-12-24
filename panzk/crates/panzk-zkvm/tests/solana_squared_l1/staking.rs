@@ -156,6 +156,30 @@ impl People {
     }
 }
 
+/// No batch settles any more and the vault is frozen. A stake in it leaves by its staker alone, as from any other vault, and nobody adds to it.
+#[test]
+fn a_stake_leaves_a_dead_vault() {
+    let (w, node, l) = plain();
+    let genesis = l.svm.get_account(&l.vault).unwrap().data[l1::V_STATE..l1::V_LAST_BATCH].try_into().unwrap();
+    // One of a step ledger, for the others never end.
+    let mut p = People::on(2, (w, node, L1::open_with(&genesis, [9; 32])));
+    p.stake(0, 3_000).unwrap();
+    p.stake(1, 2_000).unwrap();
+    p.l.warp(LEASE_SLOTS + WIND_SLOTS + 1);
+    p.l.wind_out().unwrap();
+    assert!(bad_state(p.stake(0, 1_000)), "nothing goes in");
+    p.unstake(0, 1_000).unwrap();
+    p.unstake(0, 2_000).unwrap();
+    let gone = p.of(0).unwrap();
+    assert_eq!((gone.bonded, gone.unbonding, p.sound().total), (0, 3_000, BOND + 2_000));
+    p.l.warp(gone.release - p.l.now());
+    assert!(bad_state(p.release(0)), "a slot too early");
+    p.l.warp(1);
+    p.release(0).unwrap();
+    assert_eq!(p.l.dregg(purse(&p.who[0])), HAS);
+    assert!(p.of(0).is_none() && p.release(0).is_err(), "once");
+}
+
 /// One staker takes its stake out and is not heard of again. The others stake, add and take out all the same, and anybody pays it back when its time is over
 /// (Lean `others_do_not_matter`, `released_by_anyone`).
 #[test]
@@ -295,7 +319,7 @@ fn to_be_away_costs_nothing() {
         assert!(bad_state(p.l.convict(&who, said, &me, &[])));
     }
     // One block is no evidence at all: not of a slot that another's block had.
-    assert!(error_of(p.l.convict(&who, &[won.clone()], &me, &[])).contains("InvalidInstructionData"));
+    assert!(refused_with(&error_of(p.l.convict(&who, &[won.clone()], &me, &[])), "InvalidInstructionData"));
     // Another's signatures, against it; and its own against another.
     let by = p.who[1].clone();
     assert!(denied(p.l.convict(&who, &[another.clone(), block(&by, 1, [0xCC; 32])], &by, &[])));
@@ -472,11 +496,11 @@ fn stakers_certify_what_settles() {
     let mut all = [0, 1, 3].map(|i| (&k[i], own(&p, i)));
     all.sort_by_key(|x| addr(x.0));
     let [a, b, c] = all;
-    assert!(refused(&mut p, &f, &[b, a, c]).contains("MissingRequiredSignature"), "out of order");
-    assert!(refused(&mut p, &f, &[a, (b.0, c.1), c]).contains("MissingRequiredSignature"), "another's account");
+    assert!(refused_with(&refused(&mut p, &f, &[b, a, c]), "MissingRequiredSignature"), "out of order");
+    assert!(refused_with(&refused(&mut p, &f, &[a, (b.0, c.1), c]), "MissingRequiredSignature"), "another's account");
     let stranger = user(240);
     let nobody = p.l.staker(&at(&stranger));
-    assert!(refused(&mut p, &f, &[a, b, c, (&stranger, nobody)]).contains("InvalidAccountData"));
+    assert!(refused_with(&refused(&mut p, &f, &[a, b, c, (&stranger, nobody)]), "InvalidAccountData"));
     // Signatures of another statement.
     let [sigs, _] = p.certificate(&Final { digest: [9; 32], ..f }, &all);
     let [_, ix] = p.certificate(&f, &all);
@@ -502,7 +526,7 @@ fn stakers_certify_what_settles() {
     assert_ne!(other.digest(&H), h.digest(&H));
     assert!(denied(p.settle(&other, &block)) && denied(p.settle(&h, &[7; 32])));
     let cert = p.l.certificate(&other, &[0, 1, 2]);
-    assert!(error_of(p.l.settle_now(&other, &cert, false, &[])).contains("InvalidInstructionData"));
+    assert!(refused_with(&error_of(p.l.settle_now(&other, &cert, false, &[])), "InvalidInstructionData"));
     assert!(bad_state(p.certify(&Final { number: 1, before: f.before, ..g }, &[0, 1, 3])), "a second statement of the number");
     // Certification goes ahead of settlement.
     let ahead = f.then(&H, slot + 1, [5; 32]).unwrap();
@@ -625,7 +649,7 @@ fn two_statements_of_a_number() {
         let ix = p.l.ix(a, [&[l1::STAKER_UNBOND][..], &500u64.to_le_bytes()].concat());
         error_of(p.l.send_by(&key, &[ix]))
     };
-    assert!(hidden.contains("InvalidInstructionData"));
+    assert!(refused_with(&hidden, "InvalidInstructionData"));
     // Whoever did not stand there then owes nothing, and goes on with its stake.
     for i in [1, 3, 4, 5] {
         assert!(bad_state(p.l.share(&at(&k[i]), &who)), "{i}");

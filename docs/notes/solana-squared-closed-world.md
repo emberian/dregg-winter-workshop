@@ -184,6 +184,28 @@ and nothing that is deployed does.
 Veil's generator of verification conditions was not used: it reads the bodies of actions in Veil's language, so the system would have to be written again there and proved equal to this one. The proofs here are by
 hand over the definitions, and the handlers' by running the program's text on symbols (`Vault/Trace`).
 
+## The ways out, run to their end on the program that Lean writes
+
+Each row was run to the payment on `vault_node.so`, and a second try is refused. The tests take the program that `SOLANA_SQUARED_SBF_SO` names, and without it the Rust one; the gate lines `ssq-node-on-lean`, `ssq-follow` and `ssq-child-ledgers`
+name Lean's. A test of `lean_vault` lays the settled state out by hand and gives the same transaction to both programs; the others have a ledger settle first.
+
+| What is in the vault | Its way out | Test |
+|---|---|---|
+| an entry that no batch took, a message among them | `reclaim` | `multi_node_e2e` `faults::a_committee_that_shrinks`; `solana_squared_e2e` `a_dead_committee`, `calls::a_message_is_taken_or_returned` |
+| an exit of a settled batch | `claim` | `a_dead_committee` |
+| an exit that is a call | `INVOKE` | `calls::a_program_sends_a_message_and_is_called_back`; `lean_vault` `invoke::` |
+| lamports at an address of Solana | `escape` | `follow::what_a_follower_kept_takes_everybody_out`, `a_dead_committee` |
+| an account of an Ed25519 key | `escape --to --signer-key`, `--from` or `--kept` | `follow::`, `faults::a_committee_that_shrinks` |
+| of a one-time key, or of a program's owner | `escape` | `a_dead_committee` |
+| a treasury with a floor; an account whose floor is a program | `ESCAPE` | `a_frozen_vault_keeps_the_floors` |
+| an account under a book's key | `ESCAPE`, by proofs | `proved::a_books_account` |
+| lamports at a key's address whose account was not made | `ESCAPE_UNMADE` | `lean_vault` `out::what_waits_for_a_key` |
+| a private note | `escape --notes` | `follow::a_private_note_leaves_a_dead_network`, `notes_leave_the_frozen_vault` |
+| a program's account that came down | `crossing::ESCAPE`, `RECLAIM` | `faults::a_committee_that_shrinks`, `mempool::solana_alone`; from two ledgers further down `lean_vault` `crossing::out_of_two_instances` |
+| a token account that came down | the same, then `FETCH_TOKEN` | `lean_vault` `tokens::a_token_account_leaves_a_dead_vault` |
+| an account in a ledger inside the network | `escape --below` | `ledgers::a_ledger_in_a_ledger`; at every depth and of each kind `lean_vault` `out::an_account_below` |
+| a stake | `STAKER_UNBOND`, `STAKER_RELEASE` | `staking::a_stake_leaves_a_dead_vault` |
+
 ## What no statement covers
 
 * **The program that a node's own L1 runs** (`SolanaLift.Vault.NodeProgram`) is the emitted one with more instructions: stakers, written bytes, consent by a one-time key and the ways out for accounts of
