@@ -1909,7 +1909,7 @@ def trial():
         p = subprocess.Popen([sys.executable, "-I", str(CODE / "check.py"), "_serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         p.stdin.write(json.dumps(req).encode() + b"\n" + buf.getvalue())
         p.stdin.flush()
-        threading.Timer(100, p.kill).start()
+        threading.Timer(300, p.kill).start()                  # 50 s on a quiet machine; at a load of 150 it took over 100, and good code was refused
         return p
     d, once = "dsig-v2/crates/dsig-field/src/", f"\n// {time.time()}\n".encode()      # new files each time, or the last trial's answer comes
     test = {"do": "test", "crate": ["-p", "dsig-field"], "target": ["--lib"]}
