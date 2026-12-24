@@ -35,6 +35,7 @@ function Of(p: { piece: Held }): JSX.Element {
     <Picture of={pixels.error ? undefined : pixels()} what={titleOf(p.piece)} /></Show>;
 }
 const titleOf = (x: { kind: number; number: number }) => `${KINDS[x.kind]} ${x.number}`;
+const took = (t: number) => t < 1000 ? ms(t) : (t / 1000).toFixed(1) + " s";
 const percent = (n: number) => Math.round(n / 2.56) + "%";
 /** Traits in words. */
 const traitWords = (t: readonly number[]): string[] => [t[0] ? `Rarity ${t[0]}, which one seed in ${count(2 ** t[0]!)} reaches` : "Rarity 0", `${percent(t[1]!)} light`, `Detail ${t[2]} of 15`, `Palette ${paletteName(t[3]!)}`];
@@ -82,13 +83,19 @@ function Make(p: { chain: Chain; session: Session; all: () => readonly Held[]; r
   }));
   void next().catch(e => setTrouble(said(e)));
   const short = () => { const t = draft()?.seed.trim() ?? ""; return !/^[0-9a-f]{64}$/.test(t) && t.length < 24; };
+  const [seconds, setSeconds] = createSignal(0);
   const mint = doing(async () => {
+    const from = Date.now(), clock = setInterval(() => setSeconds(Math.round((Date.now() - from) / 1000)), 500);
+    setSeconds(0);
+    try { await minted(); } finally { clearInterval(clock); }
+  });
+  const minted = async () => {
     const d = draft();
     if (!d?.seed.trim()) throw new Error("Enter a seed, or draw another picture.");
     if (!session.me()) await session.start("new");
     await session.mint(studio, await secretOf(d), shown(), setMade);
     p.minted();
-  });
+  };
   const mine = () => made() && p.all().find(x => x.process === made()!.ok.process), busy = () => mint.state().is === "busy", full = () => p.room() !== undefined && p.all().length >= p.room()!;
   return <><p class="outcome" data-is="failed" role="alert">{trouble()}</p><div class="easel">
     <div class="easel-picture"><Picture of={drawn()?.pixels} what="Your picture" />
@@ -103,14 +110,14 @@ function Make(p: { chain: Chain; session: Session; all: () => readonly Held[]; r
         <div class="who-sees" role="radiogroup" aria-label="Who sees the picture">
           <label><input type="radio" name="sees" checked={shown()} onChange={() => setShown(true)} /><span><strong>Show the picture</strong><small>Everybody sees it. Nobody is shown the seed it came from.</small></span></label>
           <label><input type="radio" name="sees" checked={!shown()} onChange={() => setShown(false)} /><span><strong>Keep the picture private</strong><small>Only its holder sees it. Everybody can check that this program drew it.</small></span></label></div>
-        <Show when={!busy()} fallback={<ol class="progress" role="status"><li data-is={made() ? "done" : "now"}>{made() ? `Proved on this device in ${ms(made()!.ms)}` : "Proving on this device, a few seconds"}</li><li data-is={made() ? "now" : "later"}>Waiting for the network to take it into a batch</li></ol>}>
+        <Show when={!busy()} fallback={<ol class="progress" role="status"><li data-is={made() ? "done" : "now"}>{made() ? `Proved on this device in ${took(made()!.ms)}` : `Proving on this device, ${count(seconds())} s${seconds() < 12 ? "" : ". Some browsers need about a minute"}`}</li><li data-is={made() ? "now" : "later"}>Waiting for the network to take it into a batch</li></ol>}>
           <button type="button" class="primary big" disabled={!drawn() || full()} onClick={() => void mint.start()}>{session.me() ? "Mint it" : "Open a free wallet and mint it"}</button></Show>
         <Outcome of={mint} />
         <p class="fine"><Show when={p.room()}>{n => <>{full() ? `All ${count(n())} places on this network are taken, and none can be minted now. ` : `Minting is free. ${count(n() - p.all().length)} of ${count(n())} places are left on this network. `}</>}</Show>
           <Show when={!open()}><button type="button" class="text" onClick={() => setOpen(true)}>Show the seed</button></Show></p>
         <Show when={open()}><Field name="Secret seed" value={draft()?.seed ?? ""} set={seed => change({ seed })} area help={short() ? "This is short. Everybody can see a digest of the seed and settings, so whoever guesses them can tell that they were right." : "Any text, or 64 hexadecimal digits. It is sent to nobody."} /></Show>
       </fieldset>}>{x => <div class="minted"><h2>{titleOf(x())} is yours</h2>
-        <p>{shown() ? "Everybody can see it now." : "Only you can see it."} The network was sent the picture{shown() ? "" : ", encrypted,"} and a proof of {size(made()!.ok.proofBytes)}, made here in {ms(made()!.ms)}{made()!.gpu ? ` with your GPU (${made()!.gpu})` : ""}. It was not sent the seed.</p>
+        <p>{shown() ? "Everybody can see it now." : "Only you can see it."} The network was sent the picture{shown() ? "" : ", encrypted,"} and a proof of {size(made()!.ok.proofBytes)}, made here in {took(made()!.ms)}{made()!.gpu ? ` with your GPU (${made()!.gpu})` : ""}. It was not sent the seed.</p>
         <div class="actions"><a class="button primary" href={"#/studio/" + x().number}>See its page</a><Share chain={p.chain} of={x()} /><button type="button" onClick={() => void next()}>Make another</button></div>
         <p class="fine">To draw it again without this wallet you need its seed and settings. <CopyButton text={JSON.stringify(draft())} name="Copy them" /></p></div>}</Show>
     </div></div></>;
@@ -184,7 +191,7 @@ function One(p: { chain: Chain; session: Session; of: Held; last: number; change
       <Show when={of.mine}>{m => <p class="traits"><For each={traitWords(traitsOf(m().traitWord))}>{t => <span>{t}</span>}</For></p>}</Show>
       <section class="proof" data-is={checked() ? "done" : undefined}>
         <Show when={checked()} fallback={<><Go of={check} name="Check the proof" busy="Checking it in this browser…" /><p class="fine">Your browser fetches the proof, about half a megabyte, and checks it itself.</p></>}>{c => <>
-          <h2>The proof holds</h2><p>This browser checked {size(c().proofBytes)} in {ms(c().ms)}, at {c().level ? 128 : 80} bits of security.</p></>}</Show>
+          <h2>The proof holds</h2><p>This browser checked {size(c().proofBytes)} in {took(c().ms)}, at {c().level ? 128 : 80} bits of security.</p></>}</Show>
         <h3>What it shows</h3><ul><li>The program {name} drew {of.shown ? "exactly this picture" : "the picture that its holder has"}, from some seed and settings.</li><li>It does so without showing the seed or the settings.</li></ul>
         <h3>What it does not show</h3><ul><li>Who made the piece, or who holds it now.</li><li>How the seed was chosen. Its maker may have tried many.</li><li>That a seed was minted only once. The network's members check that, and this browser checks that the piece is in the state they signed.</li></ul></section>
       <Show when={of.mine} fallback={<Show when={!of.shown}><Told of={of} at={at} /></Show>}><Tell of={of} at={at} /><Give session={session} of={of} changed={p.changed} /></Show>
@@ -206,7 +213,7 @@ function Tell(p: { of: Held; at: At }) {
     const { level, instance } = await p.at(), made = await studio.trait(p.of, k, [least, most], whom, level);
     const claim: Claim = { studio: instance, piece: p.of.number, trait: k, least, most, for: whom, level, proof: hex(made.blob) };
     keep(JSON.stringify(claim), `piece-${p.of.number}-${["rarity", "light", "detail", "palette"][k]}.json`);
-    return `Proved in ${ms(made.ms)}. Send the file from your downloads to ${whom}, who opens it on this piece's page.`;
+    return `Proved in ${took(made.ms)}. Send the file from your downloads to ${whom}, who opens it on this piece's page.`;
   });
   return <Panel title="Prove one thing about it" note="Whoever you send it to learns this one thing, and neither the picture nor the rest.">
     <div class="form"><div class="things" role="radiogroup" aria-label="What to prove"><For each={[3, ...(t[0] ? [0] : []), 1, 2]}>{k => <label><input type="radio" name="thing" checked={which() === k} onChange={() => setWhich(k)} /><span>{says(k, ...bounds(k)).replace(/^./, c => c.toUpperCase())}</span></label>}</For></div>

@@ -111,6 +111,6 @@ A collection of generative art whose process stays the artist's (`PanZk`'s ledge
 
 There are two ways to keep one. On a ledger whose committee checks claims, a collection is an account and its legs are claims, so a payment and a piece can change hands in one transaction. A vault that checks a proof of each batch takes no claim. There the committee keeps one collection beside the ledger, the *studio* of the web app: each member checks every mint and move, and one account's state has the root. Solana's proof does not cover those checks. Anybody can check a mint's proof for themselves, and the app does it in the browser.
 
-The app proves a mint in the browser too. A run is 477,023 instructions for an Agate, 853,073 for a Bloom and 838,815 for a Weave, and a proof at 80 bits is 420 to 470 KB. The page says how long yours took.
+The app proves a mint in the browser too. A run is 477,023 instructions for an Agate, 853,073 for a Bloom and 838,815 for a Weave, and a proof at 80 bits is 420 to 470 KB. On an M2 Max, busy with other work, one took 1.9 to 3.2 s in Chromium and WebKit and 36 to 52 s in Firefox. The page says how long yours took.
 
 The studio of a network has 512 places, for as long as the network lives, and a mint costs nothing.
