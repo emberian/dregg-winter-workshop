@@ -375,6 +375,9 @@ pub(super) struct Sequencer {
     held_back: Option<HeldBack>,
     /// Bytes of the state after the last batch, which goes whole to every member; none before the first.
     state_bytes: usize,
+    /// What a test has spoil a batch.
+    #[cfg(test)]
+    spoils: Option<fn(&PublicPart) -> bool>,
     /// The batch that was made when it was proposed, by the digest of its public part.
     made: Option<(Digest, Assembled)>,
     /// When L1 last settled a batch, or there was last none to settle.
@@ -515,6 +518,8 @@ impl Sequencer {
             unprovable: 0,
             held_back: None,
             state_bytes: 0,
+            #[cfg(test)]
+            spoils: None,
             made: None,
             moved_ms: 0,
         })
@@ -1020,6 +1025,10 @@ impl Sequencer {
 
     /// Make the batch of `public` with nothing sealed in it, and see that it can be proved.
     fn rehearse(&self, c: &mut Common, public: &PublicPart) -> Result<Assembled, String> {
+        #[cfg(test)]
+        if self.spoils.is_some_and(|spoils| spoils(public)) {
+            return Err("it is spoiled".into());
+        }
         c.know_draw(self.head.seq);
         let a = assemble(&mut c.env, &self.head, public, &[], true)?;
         a.provable(&mut c.env, public)?;
@@ -2194,10 +2203,14 @@ mod apart {
 
 #[cfg(all(test, feature = "litesvm-backend"))]
 mod tests {
-    use crate::cli::{KeygenOptions, generate_cluster_configs};
-    use crate::config::RoleConfig;
+    use super::super::{NodeIn, Role};
+    use super::*;
+    use crate::cli::{KeygenOptions, bootstrap_l1, generate_cluster_configs};
     use crate::core::NodeCore;
-    use crate::wal::{Wal, WalRecord};
+    use crate::l1::L1Adapter as _;
+    use crate::wire::RpcRequest;
+    use panzk_zkvm::solana_squared::solana_key;
+    use panzk_zkvm::solana_squared::step::Keys;
 
     /// A sequencer that went down after it logged a settlement and before the checkpoint makes that batch again, and lets go of its
     /// promise again. Until then the promise is at risk, or the bond would be promised twice.
@@ -2214,5 +2227,52 @@ mod tests {
         drop(wal);
         let node = NodeCore::open(&cfg, &made.manifest).unwrap();
         assert_eq!(node.covered().unwrap().1, 1_400);
+    }
+
+    /// A draft with an action and an entry of L1's queue that pass by themselves and spoil the batch: whoever sent the action is told, the entry and what is behind it wait, and everything
+    /// else is in the batch that is proposed.
+    #[test]
+    fn what_spoils_a_batch_is_left_out_and_nothing_else() {
+        let built = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so");
+        let so = std::fs::read(std::env::var_os("SOLANA_SQUARED_SBF_SO").unwrap_or_else(|| built.into())).expect("solana_squared_sbf.so");
+        let dir = tempfile::tempdir().unwrap();
+        let made = generate_cluster_configs(&KeygenOptions { max_seqs: 4, max_rounds: 1, ticket_bits: 0, pool: false, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+        let l1 = bootstrap_l1(&made.manifest, &so, &made.keys_dir).unwrap();
+        for n in 1..=4u8 {
+            l1.deposit(u64::from(n) * 1_000_000, &solana_key(&[n; 32]), None).unwrap();
+        }
+        let cfg = RoleConfig { wal_dir: dir.path().join("wal"), ..RoleConfig::load(&made.sequencer).unwrap() };
+        let mut node = NodeCore::open(&cfg, &made.manifest).unwrap();
+        let Role::Sequencer(s) = &mut node.of else { panic!("a sequencer") };
+        s.spoils = Some(|p| p.deposits.len() > 2 || p.items.iter().any(|i| matches!(i.action, MempoolAction::CreateAccount { number: 7, .. })));
+        let seen = l1.observe_vault().unwrap();
+        let (first, at) = (seen.inbox, seen.genesis + 10 * seen.slot_len);
+        assert!(seen.pending_deposits.len() >= 4);
+        node.handle(NodeIn::L1Observed(seen)).unwrap();
+        let mut told = vec![];
+        let mut hear = |out: Vec<NodeEffect>| {
+            let mut proposed = false;
+            for e in out {
+                match e {
+                    NodeEffect::RpcReply { req_id, resp } => told.push((req_id, resp)),
+                    NodeEffect::Broadcast { msg: WireMsg::ProposeBlind { .. }, .. } => proposed = true,
+                    _ => {}
+                }
+            }
+            proposed
+        };
+        for (req_id, number) in [(1, 0), (2, 7), (3, 0)] {
+            let action = MempoolAction::CreateAccount { vk: Keys::new([req_id as u8; 32]).vk(), commitment: [7, 0, 0, 0], number, signer_pubkey_hex: None };
+            hear(node.handle(NodeIn::ClientRpc { req_id, req: RpcRequest::SubmitAction { action } }).unwrap());
+        }
+        let proposed = (1..20).any(|n| hear(node.handle(NodeIn::Tick { now_ms: n * 60_000, l1_slot: at }).unwrap()));
+        assert!(proposed, "{:#?}", node.status());
+        let [(2, RpcResponse::Err(why))] = &told[..] else { panic!("who was told what: {told:?}") };
+        assert!(why.contains("could not be proved: it is spoiled"), "{why}");
+        let status = node.status();
+        assert_eq!((&status["unprovable"]["count"], &status["unprovable"]["held_back"]["entry"]), (&json!(2), &json!(first + 2)));
+        let Role::Sequencer(s) = &node.of else { panic!("a sequencer") };
+        let public = PublicPart::from_bytes(&s.flight.as_ref().unwrap().p.public).unwrap();
+        assert_eq!((public.deposits.len(), public.items.len()), (2, 2));
     }
 }
