@@ -1,4 +1,4 @@
-//! Fold a column of packed trits by adding signed cyclic shifts of short
+//! Fold a column of packed trits, or of bits, by adding signed cyclic shifts of short
 //! row challenges. The Fiat–Shamir draw and challenge rejection loop stay
 //! in the caller. No CRT image of a leaf is needed.
 
@@ -17,12 +17,12 @@ const _: () = assert!(MAX_ROWS * CHAL71_STD128_L1 as usize <= i16::MAX as usize)
 pub(super) fn fold(
     c_rows: &[Ring71Ntt],
     pos: &[u64],
-    neg: &[u64],
+    neg: Option<&[u64]>,
     n_col: usize,
 ) -> Vec<Ring71Coeff> {
     assert!(c_rows.len() <= MAX_ROWS);
     assert_eq!(pos.len(), c_rows.len() * n_col);
-    assert_eq!(neg.len(), pos.len());
+    assert!(neg.is_none_or(|n| n.len() == pos.len()));
 
     // Undo one transform per challenge. Duplicate the 71 cyclic slots
     // (coefficient 70 is zero) so every rotation is a contiguous slice.
@@ -49,7 +49,7 @@ pub(super) fn fold(
         for (row, slots) in shifts.iter().enumerate() {
             let idx = row * n_col + col;
             let mut p = pos[idx];
-            let mut n = neg[idx];
+            let mut n = neg.map_or(0, |n| n[idx]);
             debug_assert_eq!(p & n, 0);
             while p != 0 {
                 let start = IDX71 - p.trailing_zeros() as usize;

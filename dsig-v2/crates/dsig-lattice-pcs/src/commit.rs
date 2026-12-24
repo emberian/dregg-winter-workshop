@@ -73,10 +73,11 @@ pub enum PackedWitness {
 /// Prover commitment state retaining the 2-tier `Ring71` tree for `O(N)` opening.
 pub struct OuterLab71ProverState {
     pub kind: ColumnKind,
+    /// The column's values, empty for one that `packed` holds: a bit here takes 64 times its room.
     pub evals: Vec<Fp>,
     /// Packed 64-bit bit/trit words for `FastBool` & packed-word early sumcheck rounds.
     pub packed: PackedWitness,
-    /// Leaf witness limbs indexed `[row][limb * n_col + col]`.
+    /// Leaf witness limbs indexed `[row][limb * n_col + col]`, empty where `evals` is.
     pub leaf_limbs: Vec<Vec<Ring71Coeff>>,
     /// Tier-1 row commitments `[row][kappa_1]`.
     pub tier1: Vec<Vec<Ring71Coeff>>,
@@ -244,20 +245,14 @@ fn commit_bits_packed_inner(
     let n_col = shape.n_col;
     let kappa_1 = shape.kappa_1;
 
-    let rows: Vec<(Vec<Ring71Coeff>, Vec<Ring71Coeff>, usize)> = par::map_range(m_rows, 1, |row| {
+    let rows: Vec<(Vec<Ring71Coeff>, usize)> = par::map_range(m_rows, 1, |row| {
         let mut acc = vec![[0u128; IDX71]; kappa_1];
-        let mut limbs = vec![Ring71Coeff::ZERO; n_col];
         let mut adds = 0usize;
         for col in 0..n_col {
             let mut w = words[row * n_col + col];
-            if w == 0 {
-                continue;
-            }
-            let mut cf = [Fp::ZERO; DEG71];
             while w != 0 {
                 let k = w.trailing_zeros() as usize;
                 w &= w - 1;
-                cf[k] = Fp::ONE;
                 let shift = IDX71 - k;
                 for r in 0..kappa_1 {
                     let src = &params.a_double[r][col][shift..shift + IDX71];
@@ -268,7 +263,6 @@ fn commit_bits_packed_inner(
                 }
                 adds += 1;
             }
-            limbs[col] = Ring71Coeff(cf);
         }
         let t1: Vec<Ring71Coeff> = acc
             .iter()
@@ -277,23 +271,21 @@ fn commit_bits_packed_inner(
                 reduce_cyclic(&h)
             })
             .collect();
-        (limbs, t1, adds)
+        (t1, adds)
     });
 
-    let mut leaf_limbs = Vec::with_capacity(m_rows);
     let mut tier1 = Vec::with_capacity(m_rows);
     let mut total_adds = 0usize;
-    for (l, c, a) in rows {
-        leaf_limbs.push(l);
+    for (c, a) in rows {
         tier1.push(c);
         total_adds += a;
     }
     finish_root(
         params,
         ColumnKind::Bit,
-        bit_evals(params, words),
+        Vec::new(),
         PackedWitness::Bits(words.to_vec()),
-        leaf_limbs,
+        Vec::new(),
         tier1,
         masks,
         blinder_seed,
@@ -302,13 +294,16 @@ fn commit_bits_packed_inner(
     )
 }
 
-fn bit_evals(params: &OuterLab71Params, words: &[u64]) -> Vec<Fp> {
+/// A packed bit column's values.
+#[cfg(test)]
+pub(crate) fn bit_evals(params: &OuterLab71Params, words: &[u64]) -> Vec<Fp> {
     par::map_range(params.shape.num_scalars(), 8192, |idx| Fp::from(((words[idx >> 6] >> (idx & 63)) & 1) == 1))
 }
 
 /// Leaf rings of a packed bit column, `[row][col]`: word `row * n_col + col`, bit `k` the
 /// coefficient of `X^k`.
-fn bit_leaf_limbs(params: &OuterLab71Params, words: &[u64]) -> Vec<Vec<Ring71Coeff>> {
+#[cfg(test)]
+pub(crate) fn bit_leaf_limbs(params: &OuterLab71Params, words: &[u64]) -> Vec<Vec<Ring71Coeff>> {
     let n_col = params.shape.n_col;
     par::map_range(params.shape.m_rows, 1, |row| {
         (0..n_col)
@@ -337,9 +332,9 @@ pub fn commit_bits_packed_with_tier1(
     finish_root(
         params,
         ColumnKind::Bit,
-        bit_evals(params, words),
+        Vec::new(),
         PackedWitness::Bits(words.to_vec()),
-        bit_leaf_limbs(params, words),
+        Vec::new(),
         tier1,
         Vec::new(),
         blinder_seed,
@@ -362,24 +357,20 @@ pub fn commit_sparse_ones(
     let n_col = shape.n_col;
     let kappa_1 = shape.kappa_1;
 
-    let mut evals = vec![Fp::ZERO; n];
     let mut words = vec![0u64; shape.num_rings()];
-    let mut leaf_limbs: Vec<Vec<Ring71Coeff>> = (0..m_rows).map(|_| vec![Ring71Coeff::ZERO; n_col]).collect();
     let mut acc: Vec<Vec<[u128; IDX71]>> = (0..m_rows).map(|_| vec![[0u128; IDX71]; kappa_1]).collect();
     let mut total_adds = 0usize;
 
     for &idx in ones {
         assert!(idx < n, "sparse bit index out of range");
-        if evals[idx] == Fp::ONE {
-            continue;
-        }
-        evals[idx] = Fp::ONE;
         let ring_idx = idx >> 6;
         let k = idx & 63;
+        if words[ring_idx] >> k & 1 == 1 {
+            continue;
+        }
         words[ring_idx] |= 1u64 << k;
         let row = ring_idx >> shape.l_col;
         let col = ring_idx & (n_col - 1);
-        leaf_limbs[row][col].0[k] = Fp::ONE;
         let shift = IDX71 - k;
         for r in 0..kappa_1 {
             let src = &params.a_double[r][col][shift..shift + IDX71];
@@ -407,9 +398,9 @@ pub fn commit_sparse_ones(
     finish_root(
         params,
         ColumnKind::Bit,
-        evals,
+        Vec::new(),
         PackedWitness::Bits(words),
-        leaf_limbs,
+        Vec::new(),
         tier1,
         Vec::new(),
         blinder_seed,

@@ -731,8 +731,13 @@ pub fn prove_opening_sumcheck<T: WordChannel>(
     fastbool: Option<(&FastBoolForward, &[Ext5; FASTBOOL_OUT_LEN])>,
     tau: &[Ext5],
 ) -> (OpeningSumcheckMsgs, Vec<Ext5>, Ext5) {
-    let num_vars = w_base.len().trailing_zeros() as usize;
-    assert!(num_vars >= 1 && w_base.len() == (1usize << num_vars));
+    // A packed column is as long as its words say; `w_base` is read for one that is not packed, or shorter than its kernel takes.
+    let len = match packed {
+        PackedWitness::Bits(words) | PackedWitness::Ternary { pos: words, .. } => 64 * words.len(),
+        PackedWitness::None => w_base.len(),
+    };
+    let num_vars = len.trailing_zeros() as usize;
+    assert!(num_vars >= 1 && len == (1usize << num_vars));
 
     match (terms.zero, packed) {
         (ZeroCheck::FastBool, PackedWitness::Bits(words)) if num_vars >= 12 => {

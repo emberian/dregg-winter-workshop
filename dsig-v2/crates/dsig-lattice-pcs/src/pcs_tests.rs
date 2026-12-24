@@ -5,16 +5,17 @@
 use dsig_field::ext5::Ext5;
 use dsig_field::fp::Fp;
 use dsig_field::rng::SplitMix64;
-use dsig_field::transcript::Transcript;
+use dsig_field::transcript::{Transcript, WordChannel};
 
 use crate::commit::{
+    OuterLab71ProverState,
     commit_bits_packed, commit_bits_packed_with_mask, commit_fp_int16, commit_fp, commit_raw_limbs,
     commit_sparse_ones,
 };
 use crate::fold_rel::BridgeMaskClaim;
 use crate::outer_lab::{TCommitMsg, pack_l2_witness, unpack_l2_witness};
 use crate::params::{OuterLab71Params, BRIDGE_MASK_MAX, ColumnKind};
-use crate::prover::{prove_open, prove_open_linear, prove_open_linear_with_mask};
+use crate::prover::{LinearForm, prove_open, prove_open_linear, prove_open_linear_with_mask};
 use crate::ring71::{CHAL71_MAX_TRIALS, DEG71, Ring71Coeff, SecurityTier, fp_from_signed};
 use crate::jl::{TailError, ceil_sqrt};
 use crate::verifier::{
@@ -235,6 +236,58 @@ fn two_point_weights(p0: &[Ext5], p1: &[Ext5], c: Ext5) -> Vec<Ext5> {
     e0.iter().zip(&e1).map(|(&a, &b)| a + c * b).collect()
 }
 
+/// A bit column is opened from its packed words alone, and its proof is the one made with every word spread out into a
+/// ring element: at a point, at a dense form and at a factored one.
+#[test]
+fn a_packed_bit_column_opens_as_its_expanded_one_does() {
+    struct Split(Vec<Ext5>, Vec<Ext5>);
+    impl LinearForm for Split {
+        fn num_weights(&self) -> usize {
+            self.0.len() * self.1.len()
+        }
+        fn absorb<T: WordChannel>(&self, tr: &mut T) {
+            tr.absorb_field(b"test/lo", &self.0);
+            tr.absorb_field(b"test/hi", &self.1);
+        }
+        fn weights(&self) -> Vec<Ext5> {
+            self.1.iter().flat_map(|h| self.0.iter().map(move |l| *h * *l)).collect()
+        }
+        fn weight_at(&self, z: &[Ext5]) -> Ext5 {
+            dsig_field::poly::mle_eval(&self.weights(), z)
+        }
+        fn factored_weights(&self) -> Option<Vec<(Vec<Ext5>, Vec<Ext5>)>> {
+            Some(vec![(self.0.clone(), self.1.clone())])
+        }
+    }
+    let nv = 14;
+    let params = OuterLab71Params::setup_norm1_for_tier(nv, SecurityTier::Everyday80, [9u8; 32]).unwrap();
+    let mut rng = SplitMix64::new(71);
+    // Full words, empty ones, and ordinary ones.
+    let words: Vec<u64> = (0..params.shape.num_rings()).map(|i| [0, u64::MAX, rng.next_u64(), rng.next_u64()][i % 4]).collect();
+    let packed = commit_bits_packed(&params, &words, [6u8; 32]);
+    assert!(packed.evals.is_empty() && packed.leaf_limbs.is_empty());
+    let mut expanded = commit_bits_packed(&params, &words, [6u8; 32]);
+    expanded.evals = crate::commit::bit_evals(&params, &words);
+    expanded.leaf_limbs = crate::commit::bit_leaf_limbs(&params, &words);
+    let point = random_point(&mut rng, nv);
+    let dense: Vec<Ext5> = (0..1 << nv).map(|_| rng.ext5()).collect();
+    let mut side = |vars: usize| -> Vec<Ext5> { (0..1 << vars).map(|_| rng.ext5()).collect() };
+    let (word_split, bit_split) = (Split(side(nv - 3), side(3)), Split(side(4), side(nv - 4)));
+    let of = |st: &OuterLab71ProverState| {
+        let t = || Transcript::new(b"packed-bits");
+        [
+            prove_open(&params, st, &point, &mut t()).unwrap(),
+            prove_open_linear(&params, st, &dense[..], &mut t()).unwrap(),
+            prove_open_linear(&params, st, &word_split, &mut t()).unwrap(),
+            prove_open_linear(&params, st, &bit_split, &mut t()).unwrap(),
+        ]
+    };
+    for ((v, a), (w, b)) in of(&packed).into_iter().zip(of(&expanded)) {
+        assert_eq!(v, w);
+        assert!(a == b, "another proof");
+    }
+}
+
 #[test]
 fn linear_form_opening_and_blinded_mask_claim_and_falsifiers() {
     let nv = 13;
@@ -246,7 +299,8 @@ fn linear_form_opening_and_blinded_mask_claim_and_falsifiers() {
     let weights = two_point_weights(&p0, &p1, c);
 
     let (v, proof) = prove_open_linear(&params, &st, &weights[..], &mut Transcript::new(b"outerlab-lin")).unwrap();
-    let direct = dsig_field::poly::mle_eval_base(&st.evals, &p0) + c * dsig_field::poly::mle_eval_base(&st.evals, &p1);
+    let evals = crate::commit::bit_evals(&params, &words);
+    let direct = dsig_field::poly::mle_eval_base(&evals, &p0) + c * dsig_field::poly::mle_eval_base(&evals, &p1);
     assert_eq!(v, direct);
     verify_open_linear(&params, &st.root, &weights[..], v, ColumnKind::Bit, None, &proof, &mut Transcript::new(b"outerlab-lin"))
         .unwrap();

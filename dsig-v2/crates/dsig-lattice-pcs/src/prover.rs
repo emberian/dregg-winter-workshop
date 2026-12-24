@@ -196,6 +196,41 @@ pub fn prove_open<T: WordChannel + Clone>(
     Ok((v_claim, prove_open_after_header(params, state, weights, v_claim, None, tr)?))
 }
 
+/// `sum_x w[x] f(x)` over the committed column `f`, read off its packed words where it has them.
+fn dot_column(state: &OuterLab71ProverState, w: &[Ext5]) -> Ext5 {
+    let signed = |words: &[u64]| {
+        assert_eq!(64 * words.len(), w.len());
+        par::fold_range(
+            words.len(),
+            64,
+            || Ext5::ZERO,
+            |mut acc, i| {
+                let mut bits = words[i];
+                while bits != 0 {
+                    acc += w[64 * i + bits.trailing_zeros() as usize];
+                    bits &= bits - 1;
+                }
+                acc
+            },
+            |a, b| a + b,
+        )
+    };
+    match &state.packed {
+        PackedWitness::Bits(words) => signed(words),
+        PackedWitness::Ternary { pos, neg } => signed(pos) - signed(neg),
+        PackedWitness::None => {
+            assert_eq!(state.evals.len(), w.len());
+            par::fold_range(
+                w.len(),
+                4096,
+                || Ext5::ZERO,
+                |acc, x| if state.evals[x] == Fp::ZERO { acc } else { acc + w[x].mul_base(state.evals[x]) },
+                |a, b| a + b,
+            )
+        }
+    }
+}
+
 /// Open a public linear form of the committed column: proves `sum_x weights[x] f(x) = v`.
 pub fn prove_open_linear<T: WordChannel + Clone>(
     params: &OuterLab71Params,
@@ -265,27 +300,12 @@ pub(crate) fn prove_open_linear_with_mask_ref<T: WordChannel + Clone>(
             PackedWitness::Ternary { pos, neg } if word_slices => prepare_factored_ternary(pos, neg, terms),
             _ => {
                 let full = expand_factored(terms.iter().map(|(lo, hi)| (&lo[..], &hi[..])));
-                assert_eq!(state.evals.len(), full.len(), "a factored split below one word needs the dense column");
-                let v = par::fold_range(
-                    full.len(),
-                    4096,
-                    || Ext5::ZERO,
-                    |acc, x| if state.evals[x] == Fp::ZERO { acc } else { acc + full[x].mul_base(state.evals[x]) },
-                    |a, b| a + b,
-                );
-                (v, OpeningWeights::Dense(full))
+                (dot_column(state, &full), OpeningWeights::Dense(full))
             }
         }
     } else {
         let w = form.weights();
-        let v = par::fold_range(
-            w.len(),
-            4096,
-            || Ext5::ZERO,
-            |acc, x| if state.evals[x] == Fp::ZERO { acc } else { acc + w[x].mul_base(state.evals[x]) },
-            |a, b| a + b,
-        );
-        (v, OpeningWeights::Dense(w))
+        (dot_column(state, &w), OpeningWeights::Dense(w))
     };
     Ok((v_claim, prove_open_after_header(params, state, weights, v_claim, mask_claim, tr)?))
 }
@@ -333,19 +353,25 @@ fn prove_open_after_header<T: WordChannel + Clone>(
 
     let (terms, tau) = sample_opening_terms(tr, kind, s.num_vars);
     let fb_ref = fastbool_fwd.as_ref().zip(fastbool_lambda.as_ref());
-    // CompactTernaryState owns validated disjoint bitplanes. The ternary
-    // sumcheck needs no dense evaluations, even to determine the shape.
-    let compact = match &state.packed {
+    // A column kept as bit planes: a ternary one's are disjoint, a bit
+    // table's has no negative plane. Everything below reads the planes, so
+    // no word becomes a ring element of 70 coefficients.
+    let compact: Option<(&[u64], Option<&[u64]>)> = match &state.packed {
+        PackedWitness::Bits(words) if state.evals.is_empty() => {
+            assert_eq!(kind, ColumnKind::Bit);
+            assert_eq!(words.len(), s.num_rings());
+            Some((words, None))
+        }
         PackedWitness::Ternary { pos, neg } if state.evals.is_empty() => {
             assert_eq!(kind, ColumnKind::Ternary);
             assert_eq!(tau.len(), s.num_vars);
             assert_eq!(pos.len(), s.num_rings());
             assert_eq!(neg.len(), s.num_rings());
-            Some((pos, neg))
+            Some((pos, Some(neg)))
         }
         _ => None,
     };
-    let (sumcheck_msgs, z_star, sumcheck_final) = if let Some((pos, neg)) = compact {
+    let (sumcheck_msgs, z_star, sumcheck_final) = if let Some((pos, Some(neg))) = compact {
         crate::sumcheck::prove_ternary_packed(tr, pos, neg, weights, &terms, &tau)
     } else {
         prove_opening_sumcheck(tr, &state.evals, &state.packed, weights, &terms, fb_ref, &tau)
@@ -358,8 +384,8 @@ fn prove_open_after_header<T: WordChannel + Clone>(
     let e_col = eq_table(&z_star[6..6 + s.l_col]);
     let limb_w = limb_weights(kind);
 
-    // For a ternary row, transpose the column contraction. A[k] =
-    // sum_j e_col[j] * trit[j,k] is enough for both the scalar evaluation
+    // For a row of bit planes, transpose the column contraction. A[k] =
+    // sum_j e_col[j] * entry[j,k] is enough for both the scalar evaluation
     // and all three dual products below. At most 2^28 canonical terms per
     // coordinate fit in 89 bits. Zero padding never contributes.
     let collapsed = compact.map(|(pos, neg)| {
@@ -367,7 +393,7 @@ fn prove_open_after_header<T: WordChannel + Clone>(
             let mut sums = [[0u128; 5]; LEAF_SCALARS_PER_RING];
             for (col, &weight) in e_col.iter().enumerate() {
                 let idx = row * n_col + col;
-                for (mut bits, value) in [(pos[idx], weight), (neg[idx], -weight)] {
+                for (mut bits, value) in [(pos[idx], weight), (neg.map_or(0, |n| n[idx]), -weight)] {
                     let coordinates = value.to_raw_u64s();
                     while bits != 0 {
                         let dst = &mut sums[bits.trailing_zeros() as usize];
