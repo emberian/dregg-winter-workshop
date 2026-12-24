@@ -13,9 +13,10 @@
 //! catgrad-style: the derivative is a hypergraph over the same operations, with residuals `M`
 //! passed from the forward leg). The loss head and the update are linear or bilinear operations
 //! spliced between and after them. The step is not built here: Lean `Dsig.Hypergraph.trainingStep`
-//! builds it, `trainingStep_eval` proves its outputs, and [`training_step`] looks the emitted step
-//! up by pin ([`crate::step_of`]); a source, parameter count or learning rate with no emitted step
-//! is refused with [`HgError::Unpinned`]. [`prove_training_step`] proves the
+//! builds it, `trainingStep_eval` proves its outputs, and [`training_step`] has the Lean
+//! compiler write the step of the given source, parameter count and learning rate
+//! ([`crate::step_of`]); when that compiler gives no answer the error is [`HgError::NoCompiler`], and
+//! never a fault of the source. [`prove_training_step`] proves the
 //! composite with the reverse-adjoint sumcheck of [`prove_optic_adjoint`]: forward and backward
 //! passes are layers of ONE proof, and only the inputs `(W, x, t)` are committed; no activation,
 //! residual, cotangent or gradient wire is. [`verify_training_step`] accepts claimed public
@@ -74,7 +75,7 @@ pub fn training_step(f: &OpenHypergraph, n_params: usize, eta: Fp) -> Result<Tra
     if n_params > f.inputs().len() || f.input_sorts().iter().chain(&f.output_sorts()).any(|s| *s != Sort::Field) {
         return Err(HgError::Boundary);
     }
-    let s = step_of(f, n_params, eta).map_err(|_| HgError::Boundary)?;
+    let s = step_of(f, n_params, eta).map_err(LoadError::of_step)?;
     Ok(TrainingStep { hg: s.hg, n_params, n_data: f.inputs().len() - n_params, n_out: f.outputs().len(), eta })
 }
 

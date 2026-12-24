@@ -53,8 +53,8 @@ use dsig_field::rng::XofRng;
 use dsig_field::{Ext5, Fp, Transcript};
 use dsig_whir::{Commitment, ProverState, WhirError, WhirParams, WhirProof, commit, open, verify};
 
-use crate::open_hypergraph::loader::link_of;
-use crate::open_hypergraph::{HgError, OpenHypergraph};
+use crate::open_hypergraph::loader::{LoadError, link_of};
+use crate::open_hypergraph::OpenHypergraph;
 use crate::optic_adjoint::{
     AdjointError, ZkAdjointProof, ZkClaims, ZkLayout, ZkShape, hiding_params, hiding_table, hiding_vars, prove_zk_from_trace,
     verify_optic_adjoint_zk, zk_aux_table, zk_shape,
@@ -89,7 +89,7 @@ impl ChainStep {
 /// `f: W (n_params) ++ x -> y`, MSE loss, and learning rate `eta` via `dsigc`.
 pub fn chain_step(f: &OpenHypergraph, n_params: usize, eta: Fp) -> Result<ChainStep, AdjointError> {
     let step = training_step(f, n_params, eta)?;
-    let link = link_of(f, n_params, eta).map_err(|_| HgError::Boundary)?;
+    let link = link_of(f, n_params, eta).map_err(LoadError::of_step)?;
     let (p, d, o) = (step.n_params, step.n_data, step.n_out);
     let layout = ZkLayout { segments: vec![(p, true), (p, true), (d + o, false)] };
     let shape = zk_shape(&link, &layout)?;

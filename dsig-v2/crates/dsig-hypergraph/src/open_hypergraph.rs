@@ -104,8 +104,8 @@ pub enum HgError {
     Index { edge: usize },
     /// The operation is outside the fragment a pass supports.
     Unsupported { edge: usize },
-    /// No pinned Lean-emitted circuit has this source and these parameters.
-    Unpinned,
+    /// The Lean compiler that builds a derived circuit gave no answer ([`crate::LoadError::NoCompiler`]).
+    NoCompiler,
 }
 
 impl Op {

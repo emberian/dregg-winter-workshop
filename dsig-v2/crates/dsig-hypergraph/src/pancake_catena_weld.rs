@@ -2183,7 +2183,7 @@ pub fn pinned_region(region: &Region, spec: &ProofSpec) -> Result<&'static Pinne
     if let Some(&hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&req) {
         return Ok(hit);
     }
-    let resp = call(CMD_LOWER_REGION, &req).map_err(|_| LoadError::Unpinned)?;
+    let resp = call(CMD_LOWER_REGION, &req).map_err(|e| LoadError::of_exchange(e, LoadError::Unpinned))?;
     let item = canonical_cbor(&resp)?;
     let entry = weld_entry(&item, spec.input_bits.clone(), region_lean_term(region))?;
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());

@@ -46,10 +46,33 @@ pub enum LoadError {
     Order { edge: usize },
     /// The two legs of an optic do not fit together.
     Optic,
-    /// Dynamic Lean compiler (`dsigc`) refused the input or could not be reached.
+    /// The Lean compiler (`dsigc`) refused the region at these widths.
     Unpinned,
+    /// The Lean compiler gave no answer: its program is not there, or its exchange broke off. This
+    /// says nothing about the input.
+    NoCompiler,
     /// A training step or chain link does not fit its source.
     Step,
+}
+
+impl LoadError {
+    /// What a failed exchange with `dsigc` says: `refused` when the compiler answered and refused the
+    /// input, [`LoadError::NoCompiler`] when it gave no answer.
+    pub(crate) fn of_exchange(e: DsigcError, refused: LoadError) -> Self {
+        match e {
+            DsigcError::Compiler(_) => refused,
+            DsigcError::Spawn(_) | DsigcError::Io(_) | DsigcError::Protocol(_) => LoadError::NoCompiler,
+        }
+    }
+
+    /// The error of a training step or chain link that was to be compiled from a hypergraph.
+    pub(crate) fn of_step(self) -> HgError {
+        match self {
+            LoadError::NoCompiler => HgError::NoCompiler,
+            LoadError::Graph(e) => e,
+            _ => HgError::Boundary,
+        }
+    }
 }
 
 fn parse_pin(hex: &str) -> Result<[u8; 32], LoadError> {
@@ -521,8 +544,7 @@ pub fn model_circuit(name: &str) -> Result<OpenHypergraph, LoadError> {
     let req = model_req_for(name)?;
     let resp = call(CMD_COMPILE_MODEL, &req).map_err(|e| match e {
         DsigcError::Compiler(m) if m.contains("unknown circuit") => LoadError::Name,
-        DsigcError::Compiler(_) => LoadError::Shape,
-        _ => LoadError::Unpinned,
+        e => LoadError::of_exchange(e, LoadError::Shape),
     })?;
     let item = canonical_cbor(&resp)?;
     hypergraph_of(&item)
@@ -556,7 +578,7 @@ pub fn step_of(f: &OpenHypergraph, n_params: usize, eta: Fp) -> Result<PinnedSte
     write_hg_dcbor(&mut buf, f);
     buf.uint(n_params as u64);
     buf.uint(eta.value());
-    let resp = call(CMD_TRAINING_STEP, &buf.into_bytes()).map_err(|_| LoadError::Step)?;
+    let resp = call(CMD_TRAINING_STEP, &buf.into_bytes()).map_err(|e| LoadError::of_exchange(e, LoadError::Step))?;
     let item = canonical_cbor(&resp)?;
     let hg = hypergraph_of(&item)?;
     if hg.inputs.len() != n_in + n_out
@@ -586,7 +608,7 @@ pub fn link_of(f: &OpenHypergraph, n_params: usize, eta: Fp) -> Result<OpenHyper
     write_hg_dcbor(&mut buf, f);
     buf.uint(n_params as u64);
     buf.uint(eta.value());
-    let resp = call(CMD_CHAIN_LINK, &buf.into_bytes()).map_err(|_| LoadError::Step)?;
+    let resp = call(CMD_CHAIN_LINK, &buf.into_bytes()).map_err(|e| LoadError::of_exchange(e, LoadError::Step))?;
     let item = canonical_cbor(&resp)?;
     let link = hypergraph_of(&item)?;
     if link.inputs.len() != n_params + n_in + n_out
@@ -602,7 +624,7 @@ pub fn link_of(f: &OpenHypergraph, n_params: usize, eta: Fp) -> Result<OpenHyper
 /// `hg` via `dsigc to-optic`.
 pub fn optic_of(hg: &OpenHypergraph) -> Result<OpticHypergraph, LoadError> {
     let req = encode_hg_dcbor(hg);
-    let resp = call(CMD_TO_OPTIC, &req).map_err(|_| LoadError::Optic)?;
+    let resp = call(CMD_TO_OPTIC, &req).map_err(|e| LoadError::of_exchange(e, LoadError::Optic))?;
     let item = canonical_cbor(&resp)?;
     match array(&item)? {
         [f, r, res] => optic_of_entry(hypergraph_of(f)?, hypergraph_of(r)?, u32s(res)?),

@@ -545,6 +545,7 @@ descriptors	dsig-piop	test:wots_merkle_wiring	-	-	light	-	-
 descriptors	dsig-piop	test:zk_libra_kronecker	-	-	light	-	-
 descriptors	dsig-piop	test:zk_piop	-	-	light	-	-
 descriptors	dsig-realcrypto	test:mldsa65_residue_circuit	-	-	light	-	-
+descriptors	dsig-realcrypto	test:mldsa65_link	-	a_hidden_message_is_the_one_its_macs_name	heavy	-	--nocapture
 x509-chain	tee-verify-core	lib	-	tests::	light	-	-
 x509-chain	tee-verify-core	test:real_hardware_vectors	-	-	light	-	-
 tls-record	panzk-zktls	lib	-	tests::	light	-	-
@@ -643,8 +644,8 @@ census	dsig-lattice-pcs	lib	-	co_outerlab71::	light	-	-
 census	dsig-certs	all	-	-	light	-	-
 census	dsig-ring-switch	all	-	-	light	-	-
 census	dsig-satkat	all	-	-	light	-	-
-census	dsig-catena	all	-	-	light	-	-
-census	dsig-hypergraph	all	-	-	light	-	-
+census	dsig-catena	all	-	-	light	DSIGC_BIN=/tank/lanes/dww-integ-loop/src/dsig-v2/lean/.lake/build/bin/dsigc	-
+census	dsig-hypergraph	all	-	-	light	DSIGC_BIN=/tank/lanes/dww-integ-loop/src/dsig-v2/lean/.lake/build/bin/dsigc	-
 census	dark-3pc-core	all	-	-	light	-	-
 census	dark-nonlin	all	-	-	light	-	-
 census	dark-ram	all	-	-	light	-	-
