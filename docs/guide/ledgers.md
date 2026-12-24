@@ -37,6 +37,8 @@ solana-squared ledger serve $N --in <account> --key me.key --bind-addr 0.0.0.0:8
 
 The network asks 200,000 lamports for a batch of a ledger, for the prover that takes its proof in. The fee does not depend on how many acts the batch has, so wait for more of them with a longer `--every`. One batch has room for 20 transactions with 31 signatures, 8 deposits and 2 new accounts.
 
+How long things take, from the command to its end, on a desktop of 24 threads that did other work too, with a Solana of its own beside the network: a deposit into a ledger 10 s, one into a ledger inside that 56 s, and lamports from two ledgers down to Solana 36 s. Each level adds a proof that takes in the one below it, 25 to 45 s of eight threads and 5.5 GB. A proof of a batch in which nothing settled takes 2 s.
+
 Put TLS in front of the port if people reach it over the internet. What they send is signed, and nobody can change it, but it is not secret.
 
 ## Use one
