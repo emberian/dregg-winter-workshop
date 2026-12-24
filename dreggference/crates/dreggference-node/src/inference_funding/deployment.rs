@@ -98,6 +98,10 @@ fn every_committed_description_with_a_solana_section_names_a_deployment() {
     for dir in ["web/ops/network", "fixtures/network"] {
         for entry in std::fs::read_dir(dreggference.join(dir)).unwrap() {
             let path = entry.unwrap().path();
+            // The network's own manifest lies beside them.
+            if path.extension().is_none_or(|e| e != "json") {
+                continue;
+            }
             let description = Description::read(&path, Some(std::path::Path::new("/run"))).unwrap();
             if description.section("solana").unwrap().is_none() {
                 continue;
