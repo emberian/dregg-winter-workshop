@@ -37,6 +37,7 @@ export function YourName(p: { chain: Chain; session: Session }) {
       <Field name={names().length ? "Another name" : "Name"} value={name()} set={setName} placeholder="alice" help="3 to 63 letters, digits and hyphens" />
       <Go of={go} name="Take it" busy="Proving it and waiting for a batch…" quiet={names().length > 0} />
     </form>
+    <Show when={!names().length}><p class="fine">If you took a name with this wallet in another browser, enter it here and this browser finds it again.</p></Show>
     <p class="fine">Whoever looks your name up sees your account here and your address on Solana. The ledger does not show the name itself, but somebody who guesses it can check the guess.</p>
   </Panel>;
 }

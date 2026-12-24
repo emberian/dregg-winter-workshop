@@ -39,8 +39,8 @@ export type Entry = {
   link?: { seed: string; lamports: string; taken: boolean };
   /** An offer of a shielded note, by the intent's commitment and the note's nullifier. */
   offer?: { intent: string; nullifier: string; sell: boolean; amount: string; least: string; until: string };
-  /** The name that was paid or taken. */
-  name?: string;
+  /** The name that was paid or taken, and of one that was paid the key that it went by. */
+  name?: string; owner?: string;
   /** Deposits in the hall of baskets that this wallet has not taken out. */
   hall?: { deposit: string; batch: string; taken: boolean };
   proof?: VenueProof;
@@ -50,7 +50,8 @@ export type Entry = {
 export type Letter = { number: string; seed: string };
 /** An offer that no batch has filled yet. Its note is not spent. `over`: no batch fills it any more. */
 export type Waiting = { id: string; sell: boolean; amount: string; least: string; until: string; over: boolean };
-export type Payment = { id: string; seed: string; lamports: string; taken: boolean; name?: string };
+/** `untold`: it is paid to a name, and whoever has the name was not told, so that they cannot take it. */
+export type Payment = { id: string; seed: string; lamports: string; taken: boolean; name?: string; untold?: boolean };
 /** `ofNote`: a note paid it. Whoever then asks Solana for the payment signs for it there, beside the address that is paid. */
 export type Exit = { id: string; seq: string; to: string; lamports: string; settled: boolean; claimed: boolean; ofNote: boolean };
 type Or<T> = T | { error: string };
@@ -101,6 +102,8 @@ export interface Party {
   receive(nonce: bigint): Promise<string>;
   /** The payment links among `letters` that are for this wallet. */
   letters(letters: readonly { number: string; envelope: string }[]): Promise<readonly { number: string; seed: string }[]>;
+  /** Whether `letters` answers without a question to the user. */
+  readsLetters(): boolean;
   /** The studio's pieces among these that are the wallet's. */
   pieces(pieces: readonly SeenPiece[]): Promise<readonly Mine[]>;
 }
@@ -111,6 +114,7 @@ export class Ledger {
   readonly #working = new Set<string>();
   #writes: Promise<unknown> = Promise.resolve();
   readonly #names: Names;
+  #named: Promise<boolean> | undefined;
   /** The lists while something is under way: what became of it is noted also when the wallet is locked meanwhile. */
   #held: Store | undefined;
   constructor(wallet: Party, names: Names) { this.wallet = wallet; this.#names = names; }
@@ -192,7 +196,7 @@ export class Ledger {
       // One that was never paid. While the node does not answer, a payment that was made still counts.
       if (now === null || (typeof now === "object" && a.status !== "done")) return [];
       if (now === "0" && !taken) await this.#note(a.id, { link: { seed, lamports, taken: true } });
-      return [{ id: a.id, seed, lamports, taken: now === "0", ...(a.name === undefined ? {} : { name: a.name }) }];
+      return [{ id: a.id, seed, lamports, taken: now === "0", ...(a.name === undefined ? {} : { name: a.name, untold: a.status !== "done" }) }];
     }))).flat();
     const { names, letters } = await failing(this.#letters(node)).then(l => "error" in l ? { names: [], letters: [] } : l);
     return { names, letters, network: { name: n.name, node: node.url }, batch, notes, asset: s.of?.asset ?? null, pool: s.pool, account, solana: l1, exits, links, waiting: this.#waiting(s, activity), activity };
@@ -908,7 +912,10 @@ export class Ledger {
       const { node, n } = await this.#pinned(), address = await this.dealsAt();
       await this.#note(id, { name });
       await this.#dealer();
-      if (await this.find(name)) throw new Error(`Somebody has @${name} already.`);
+      const had = await this.find(name);
+      // Taken by this wallet in another browser, or here when the page closed too soon.
+      if (had?.account === address) { await this.#remember(name); return { title: "Found a name", detail: "It is this wallet's already." }; }
+      if (had) throw new Error(`Somebody has @${name} already.`);
       const { spend } = await this.wallet.approve({ name: { name, account: address, replaces: null } });
       let seq: number | undefined;
       try {
@@ -918,11 +925,12 @@ export class Ledger {
       } catch (e) { if ((await failing(this.find(name)) as Found | null | undefined)?.account !== address) throw e; }
       const now = await this.find(name);
       if (now?.account !== address) throw new Error(now ? `Somebody else took @${name} first.` : "The batch went without the name. Try again.");
-      const mine = (await this.#lists.get("names") ?? []) as string[];
-      await this.#lists.set("names", [...new Set([...mine, name])]);
+      await this.#remember(name);
       return { ...(seq === undefined ? {} : { seq: String(seq) }), detail: "" };
     });
   }
+
+  async #remember(name: string): Promise<void> { await this.#lists.set("names", [...new Set([...(await this.#lists.get("names") ?? []) as string[], name])]); }
 
   /** Hand in what is for no batch in particular, until one has room for it. */
   async #handIn(node: Node, action: Record<string, unknown>): Promise<{ seq: number }> {
@@ -938,10 +946,29 @@ export class Ledger {
       const now = await this.find(to.name);
       if (!now || now.owner !== to.owner || now.payment !== to.payment || !now.payment) throw new Error(`@${to.name} has changed since you looked. Look again before you pay.`);
       if (now.warning) throw new Error(now.warning);
-      await this.#note(id, { name: to.name });
-      const { seed } = await this.#given(id, lamports), { node } = await this.#pinned();
-      const { seq } = await this.#handIn(node, { kind: "name_letter", envelope_hex: await this.#names.seal(now.payment, seed) });
-      return { seq: String(seq), moved: String(-(lamports + FEE)), detail: "" };
+      await this.#note(id, { name: to.name, owner: to.owner });
+      const { seed } = await this.#given(id, lamports);
+      return { seq: await this.#tell(now.payment, seed), moved: String(-(lamports + FEE)), detail: "" };
+    });
+  }
+
+  /** The letter that a payment to a name is taken by. */
+  async #tell(payment: string, seed: string): Promise<string> {
+    const { node } = await this.#pinned();
+    return String((await this.#handIn(node, { kind: "name_letter", envelope_hex: await this.#names.seal(payment, seed) })).seq);
+  }
+
+  /** Send the letter of payment `id`, which was made and whose letter did not go out: to nobody but the owner that the name had then. */
+  async tell(id: string): Promise<Entry> {
+    const a = (await this.activity()).find(e => e.id === id);
+    if (!a?.link || !a.name || a.status === "done") throw new Error("There is no such payment that waits for its letter.");
+    const { name, owner, link } = a;
+    return this.#do(`Told @${name} of a payment`, async () => {
+      const now = await this.find(name);
+      if (!owner || now?.owner !== owner || now.warning || !now.payment) throw new Error(`@${name} has changed since you paid. Take the payment back, and look again.`);
+      const seq = await this.#tell(now.payment, link.seed);
+      await this.#note(id, { status: "done", detail: "" });
+      return { seq, detail: "" };
     });
   }
 
@@ -949,7 +976,8 @@ export class Ledger {
    *  another reader would not ask. */
   async #letters(node: Node): Promise<{ names: string[]; letters: Letter[] }> {
     const names = (await this.#lists.get("names") ?? []) as string[];
-    if (!names.length) return { names, letters: [] };
+    // A wallet that came by its recovery code knows of no name, and its letters are there all the same.
+    if (!names.length && !(this.wallet.readsLetters() && await this.#keepsNames(node))) return { names, letters: [] };
     const seen = await this.#seenLetters();
     const all = await node.letters(BigInt(seen.next)), next = all.length ? String(BigInt(all[all.length - 1]!.number) + 1n) : seen.next;
     const mine = all.length ? await this.wallet.letters(all.map(l => ({ number: l.number, envelope: l.envelope_hex }))) : [];
@@ -959,6 +987,8 @@ export class Ledger {
     await this.#lists.set("letters", { next, open });
     return { names, letters: open };
   }
+  /** Whether this network has names. */
+  #keepsNames(node: Node): Promise<boolean> { return this.#named ??= node.network().then(n => n.names === true).catch(e => { this.#named = undefined; throw e; }); }
   async #seenLetters(): Promise<{ next: string; open: Letter[] }> { return (await this.#lists.get("letters") ?? { next: "0", open: [] }) as { next: string; open: Letter[] }; }
   /** The payment of `seed` is taken, or its sender has it back. */
   async #ended(seed: string): Promise<void> {

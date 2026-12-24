@@ -352,6 +352,8 @@ export class Wallet {
     });
   }
 
+  /** The wallet asks itself for nothing. */
+  readsLetters(): boolean { return true; }
   /** The payment links among `letters` that are for this wallet. */
   async letters(letters: readonly { number: string; envelope: string }[]): Promise<{ number: string; seed: string }[]> { return this.core.call({ letters: { letters } }); }
 

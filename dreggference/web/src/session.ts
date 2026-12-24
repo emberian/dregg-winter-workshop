@@ -74,7 +74,7 @@ const pinsOf = ({ bridge, vault, chain, instance, solana, programs }: Network) =
 /** The ledger as anybody reads it. */
 function reader(core: Core, network: Network): Ledger {
   const nobody = async () => { throw new Error("Connect the wallet first."); };
-  return new Ledger({ core, account: undefined, lists: () => ({ get: nobody, set: nobody }), network: async () => network, pins: async () => pinsOf(network), approve: nobody, holdings: nobody, oneTimeKey: nobody, receive: nobody, letters: nobody, pieces: nobody }, names);
+  return new Ledger({ core, account: undefined, lists: () => ({ get: nobody, set: nobody }), network: async () => network, pins: async () => pinsOf(network), approve: nobody, holdings: nobody, oneTimeKey: nobody, receive: nobody, letters: nobody, pieces: nobody, readsLetters: () => false }, names);
 }
 
 /** Where this page keeps what a wallet did on a network: the network's vault, and the wallet's address. The seeds of its links are in it. */
@@ -88,7 +88,7 @@ function listsAt(at: string, key: CryptoKey, still: () => boolean): Store {
   return sealedIn({ get: async k => JSON.parse(localStorage.getItem(at + k) ?? "null") ?? undefined, set: async (k, v) => { if (still()) localStorage.setItem(at + k, JSON.stringify(v)); } }, Promise.resolve(key));
 }
 
-function party(wallet: SolanaSquaredWallet, core: Core, network: Network, me: Me, shows: () => boolean, handed: (admission: string) => void, lists: Store): Party {
+function party(wallet: SolanaSquaredWallet, core: Core, network: Network, me: Me, shows: () => boolean, ours: boolean, handed: (admission: string) => void, lists: Store): Party {
   let key: Promise<string> | undefined;
   return {
     core, account: me, lists: () => lists,
@@ -102,7 +102,7 @@ function party(wallet: SolanaSquaredWallet, core: Core, network: Network, me: Me
     // A site sees no notes until the user says so in the wallet.
     holdings: async of => shows() ? [...await wallet.features["solanasquared:shielded"].notes(of)] : [],
     oneTimeKey: () => key ??= oneTimeKeyOf(wallet).catch(e => { key = undefined; throw e; }),
-    letters: letters => wallet.features["solanasquared:names"].letters(letters),
+    letters: letters => wallet.features["solanasquared:names"].letters(letters), readsLetters: () => ours || shows(),
     pieces: async pieces => wallet.features["solanasquared:pieces"].held(pieces),
     receive: async nonce => hex((await wallet.features["solanasquared:receive"].address(nonce)).address),
   };
@@ -152,7 +152,7 @@ export function createSession(chain: Chain) {
     // The wallet in this page has a key for them. An extension keeps its own list of what it did, and this page's are apart from it, under a key of this browser.
     const key = await (keeper ? keeper.storeKey() : browserKey()), still = () => me()?.address === of.address;
     const lists = listsOf = (vault: string) => listsAt(placeOf(vault, of.address) + (keeper ? "" : "beside/"), key, still);
-    ledger = elsewhere() ? undefined : new Ledger(party(w, await checker(), network, of, showing, setHanded, lists(network.vault)), names);
+    ledger = elsewhere() ? undefined : new Ledger(party(w, await checker(), network, of, showing, keeper !== undefined, setHanded, lists(network.vault)), names);
     setMe(of);
     // Reading them seals what an older page left in the clear, on every network of this site.
     if (keeper) for (const k of Object.keys(localStorage)) { const m = LISTS.exec(k); if (m?.[2] === of.address && !k.slice(m[0].length).includes("/")) await listsAt(m[0], key, still).get(k.slice(m[0].length)); }
@@ -181,6 +181,8 @@ export function createSession(chain: Chain) {
     if (from === "solana") await keeper.keep(await solana.seed(chain.network()!.vault));
     else if (from === "new") await keeper.keep();
     else await keeper.restore(from.code);
+    // A browser may drop what a site keeps when its disk is full, unless the site has asked it not to.
+    void navigator.storage?.persist?.().catch(() => false);
     if (from === "solana") localStorage.setItem(SIGNED_FOR, JSON.stringify({ at: chain.url(), vault: chain.network()!.vault })); else localStorage.removeItem(SIGNED_FOR);
     await connect();
   }
