@@ -25,7 +25,7 @@ Two machines, one script:
   and the odd feature sets.
 * hbox, thread batch: the same for the gates of class heavy, those that need the GPU or a file of hbox's
   /tank, those of a feature set and those that need more memory than forge has.
-* both, slow workers: gates of over 90 seconds and the heavy ones, one at a time, from hard links to their
+* both, slow workers: gates of over 90 seconds and the heavy ones, as memory allows, from hard links to their
   executables and Solana programs, beside the batches.
 * the Mac: carries requests from the bus (`test <crate> [target] <filters...>`, one run in the next batch)
   and hbox's artifacts to forge, and writes one verdict of both, by cause, to ~/.dww-xbus/integrator.
@@ -68,7 +68,7 @@ SLICE = "dwwinteg.slice"
 BATCH_S = 480                                        # a batch older than this gives way to the newest commit
 BUILD_MEM, BUILD_JOBS = ("19G", 13) if FORGE else ("48G", 14)
 SLOW_S = 90                                          # a light gate that took longer leaves the batches
-HEAVY_MEM, HEAVY_S = "48G", 90 * 60
+HEAVY_GUESS, HEAVY_S = 9000, 90 * 60                 # MiB of a heavy gate that has not run
 WIDE_S = 3600                                        # gates of a feature set are built this often
 GATES = "scripts/integrator-gates.tsv"
 # No sccache: the targets here are kept, and the box's one sccache server shares a single job limit
@@ -305,9 +305,9 @@ class Memory:
     def __init__(self):
         self.free, self.cv = MEM_CHARGE, threading.Condition()
 
-    def run(self, key, go):
-        """`go(cap)` with a cap in GB, until it is not stopped for memory or had MEM_SUM."""
-        need = S["need"].get(key, 2300)
+    def run(self, key, go, guess=2300):
+        """`go(cap)` with a cap in GB, until it is not stopped for memory or had MEM_SUM. `guess` is the MiB of one that has not run."""
+        need = S["need"].get(key, guess)
         cap = min(MEM_SUM, max(1, -(-need * 4 // 3072)))
         while True:
             charge = min(cap, max(1, -(-need // 1024)))
@@ -1550,14 +1550,14 @@ def gate_lean_exes(src):
 
 
 def slow_loop(who, heavy):
-    """Runs queued gates one at a time: those of class heavy, or the others. A line of the file loop/first is a part of the rows
-    that go before the rest."""
+    """Runs queued gates: those of class heavy, or the others. Each worker has one at a time; what the workers of a machine run beside
+    each other fits its memory (MEMORY). A line of the file loop/first is a part of the rows that go before the rest."""
     while True:
         try:
             first = [x for x in (LOOP / "first").read_text().splitlines() if x.strip()] if (LOOP / "first").exists() else []
             with LOCK:
                 q = [(not any(x in S["gates"][k]["line"] for x in first), S["gates"][k].get("status") != "never-run", S["gates"][k].get("ranat", 0), k) for k in S["gates"] if S["gates"][k].get("queued")
-                     and (S["gates"][k]["line"].split("\t")[5:6] == ["heavy"] and not on_gpu(S["gates"][k]["line"])) == heavy]
+                     and S["gates"][k]["queued"]["own"] not in RUNNING and (S["gates"][k]["line"].split("\t")[5:6] == ["heavy"] and not on_gpu(S["gates"][k]["line"])) == heavy]
             if not q:
                 doing(who, "idle")
                 time.sleep(20)
@@ -1571,7 +1571,7 @@ def slow_loop(who, heavy):
                 continue
             with LOCK:
                 j = S["gates"].get(gid, {}).get("queued")
-                if not j:
+                if not j or j["own"] in RUNNING:         # another worker took it meanwhile
                     continue
                 RUNNING.add(j["own"])
             exes = [str(HEAVY_BINS / j["own"] / Path(x).name) for x in j["exes"]]
@@ -1583,8 +1583,8 @@ def slow_loop(who, heavy):
             doing(who, f"{j['line'].replace(chr(9), ' ')[:140]} ({len(q)} in the queue)")
             lg = LOOP / "logs/slow" / f"{time.strftime('%m%d-%H%M%S')}-{j['name']}-{gid[:6]}.log"
             def go(cap):
-                return run_gate(GATE / "src", j, exes, cap, HEAVY_S if heavy else HEAVY_S // 2, lg, who, 8 if heavy else 4, HEAVY_BINS / j["own"] / "sbf")
-            res = go(HEAVY_MEM) if heavy else MEMORY.run(gid, go)
+                return run_gate(GATE / "src", j, exes, cap, HEAVY_S if heavy else HEAVY_S // 2, lg, who, 6 if heavy else 4, HEAVY_BINS / j["own"] / "sbf")
+            res = MEMORY.run(gid, go, HEAVY_GUESS if heavy else 2300)
             shutil.rmtree(HEAVY_BINS / j["own"], ignore_errors=True)
             with LOCK:
                 RUNNING.discard(j["own"])
@@ -1732,7 +1732,7 @@ def run():
     signal.signal(signal.SIGTERM, leave)
     log("loop starts")
     loops = [(batch_loop, ()), (slow_loop, ("slow", False))]
-    for f, a in loops if FORGE else loops + [(lean_loop, ()), (slow_loop, ("heavy", True))]:
+    for f, a in loops if FORGE else loops + [(lean_loop, ())] + [(slow_loop, (f"heavy{i or ''}", True)) for i in (0, 2, 3)]:
         threading.Thread(target=f, args=a, daemon=True).start()
     while True:
         for _ in range(120):
