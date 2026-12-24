@@ -19,8 +19,8 @@ Two machines, one script:
   executable once for all the gates that name its tests, when it or its data changed. A target that does
   not compile costs its own gates only; for a library, the files its errors name (then its crate's
   directory) come from the last commit in which it compiled, and the verdict names each substitution.
-* hbox, thread batch: the same for the gates of class heavy, those that need the GPU, those of a feature
-  set and those that need more memory than forge has.
+* hbox, thread batch: the same for the gates of class heavy, those that need the GPU or a file of hbox's
+  /tank, those of a feature set and those that need more memory than forge has.
 * both, slow workers: gates of over 90 seconds and the heavy ones, one at a time, from hard links to their
   executables and Solana programs, beside the batches.
 * the Mac: carries requests from the bus (`test <crate> [target] <filters...>`, one run in the next batch)
@@ -1037,9 +1037,9 @@ def batch(c, wide=None):
         record(g, {"status": "bad-row", "note": why, "log": "", "secs": 0, "peak": 0}, c, bid, None, 0)
     # A feature set rebuilds its crate and what it depends on, so its gates have a batch of their own, at
     # most once in WIDE_S, while no new commit is ready (one that is asked for goes with the ordinary ones).
-    # hbox takes what needs its memory, its GPU or, for the builds of feature sets, its disk; forge the rest.
+    # hbox takes what needs its memory, its GPU, its /tank or, for the builds of feature sets, its disk; forge the rest.
     away = set(json.loads((LOOP / "extra.json").read_text())) if (LOOP / "extra.json").exists() else set(S["elsewhere"])
-    big = [g for g in good if (g["class"] == "heavy" or on_gpu(g["line"]) or g["features"] or g["id"] in away) and not g.get("request")]
+    big = [g for g in good if (g["class"] == "heavy" or on_gpu(g["line"]) or on_tank(g["env"]) or g["features"] or g["id"] in away) and not g.get("request")]
     good = [g for g in good if g not in big] if FORGE else big
     with LOCK:
         mine = {g["id"] for g in good} | {g["id"] for g, _ in bad if FORGE}
@@ -1175,6 +1175,12 @@ def queue(g, c, bid, seq):
 
 def on_gpu(line):
     return "DSIG_VULKAN_REQUIRE_GPU=1" in line
+
+
+def on_tank(env):
+    """A variable that is a path of hbox's /tank, as the compiled Lean of the loop's tree is: forge has no such file.
+    A list of directories that has another beside it is read where it is found."""
+    return any(re.fullmatch(r"[^=]+=/tank/[^:]+", x) for x in shlex.split(env))
 
 
 def slow_loop(who, heavy):
