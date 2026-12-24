@@ -1171,11 +1171,15 @@ def tree_gb(p=ROOT):
     return int(subprocess.run(["du", "-s", "-BG", str(p)], capture_output=True, text=True).stdout.split("G")[0] or 0)
 
 
-def clear_stale(names, targets, idle, keep, age):
+def clear_stale(names, targets, idle, keep, age, united=False, also=()):
     """What cargo and rustc wrote in `targets` for versions of our crates (`names`) that nothing builds any more: incremental state that no build
     touched for `idle` hours, and of each crate the files beyond its newest `keep` versions when they are older than `age` hours. What was still
-    wanted is built again. What a View or a queued gate needs it has under links of its own."""
-    now, ours = time.time(), {n.replace("-", "_") for n in names}
+    wanted is built again. What a View or a queued gate needs it has under links of its own.
+
+    UNITING's cargo has a directory for each thing it builds, debug/build/<crate>/<hash>, and leaves debug/deps to the other cargo. Where the
+    workspace is built by it (`united`), only a feature set, every four hours, writes in deps, so of our crates and their other targets (`also`)
+    nothing older than three is kept there: 23 GB lay there from before the change, and 22 in the new place that no clearing looked at."""
+    now, ours = time.time(), {n.replace("-", "_") for n in {*names, *also}}
     for t in targets:
         for x in (t / "debug/incremental").glob("*"):
             if now - x.stat().st_mtime > idle * 3600:
@@ -1186,20 +1190,33 @@ def clear_stale(names, targets, idle, keep, age):
             if m and m[1] in ours:
                 by.setdefault(m[1], {}).setdefault(m[2], []).append(f)
         for v in by.values():
-            for fs in sorted(v.values(), key=lambda fs: -max(f.stat().st_mtime for f in fs))[keep:]:
-                if now - max(f.stat().st_mtime for f in fs) > age * 3600:
+            for fs in sorted(v.values(), key=lambda fs: -max(f.stat().st_mtime for f in fs))[0 if united else keep:]:
+                if now - max(f.stat().st_mtime for f in fs) > (3 if united else age) * 3600:
                     for f in fs:
                         f.unlink()
+        made = {}                                    # (crate, what one directory of it has built) -> [(when, directory)]
+        for n in names:
+            for x in (t / "debug/build" / n).glob("*"):
+                if re.fullmatch(r"[0-9a-f]{16}", x.name):
+                    fs = [f for sub in ("out", "fingerprint") for f in (x / sub).glob("*")]
+                    what = tuple(sorted(f.name.replace(f"-{x.name}", "") for f in fs if f.parent.name == "out" and f.suffix != ".d")) or tuple(sorted(f.name for f in fs))
+                    made.setdefault((n, what), []).append((max([f.stat().st_mtime for f in fs] + [x.stat().st_mtime]), x))
+        for v in made.values():
+            for at, x in sorted(v, reverse=True)[keep:]:
+                if now - at > age * 3600:
+                    shutil.rmtree(x, ignore_errors=True)
 
 
-def keep_small(names):
+def keep_small(ws):
     """Bring this loop's root under CAP_GB, the least wanted first. Called by the batch thread before its build, when no cargo works in its targets."""
     was = tree_gb()
     if was <= CAP_GB:
         return
+    names, also = ws.member, {t["name"] for i in ws.member.values() for t in ws.pkg[i]["targets"]}
     side = [GATE / "target-standalone", *(GATE / "target-own").glob("*")]
-    for idle, keep, age in ((3, 4, 6), (1, 3, 1), (0, 2, 0.5)):
-        clear_stale(names, [GATE / "target", *side], idle, keep, age)
+    for idle, keep, age in ((3, 4, 6), (1, 3, 1), (0, 2, 0.5), (0, 1, 0.5)):
+        clear_stale(names, [GATE / "target"], idle, keep, age, united=bool(uniting(GATE / "src")), also=also)
+        clear_stale(names, side, idle, keep, age)
         if tree_gb() <= CAP_GB:
             break
     else:
@@ -1824,7 +1841,7 @@ def batch(c, wide=None, asked=False, alone=False):
     if time.time() - S.get("cleared", 0) > 1200:
         S["cleared"] = time.time()
         doing("batch", "measuring what this loop holds, and clearing what is gone")
-        keep_small(ws.member)
+        keep_small(ws)
     rnd = 0
     while True:
         if not FORGE:
