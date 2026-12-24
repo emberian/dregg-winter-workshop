@@ -687,7 +687,12 @@ pub fn write_proof(w: &mut BinWriter, p: &Proof) -> bool {
             b.u8(6);
             b.bytes(&l.to_bytes());
         }
-        _ => return false,
+        // Written by `write_claim_proof` itself, or in the batch of no network. A new kind of proof does not compile until it is written there, here, or named among these: a batch with one
+        // that has no form would be the last.
+        Proof::Solana(_) | Proof::Signed { .. } | Proof::Program(_) | Proof::Vault(_) | Proof::Instance(_) | Proof::Step(_) | Proof::Floor { .. } | Proof::PqSigned { .. } | Proof::PqStripped { .. }
+        | Proof::GuardedWallet(_) | Proof::House(_) | Proof::PayWord(_) | Proof::Dispatch(_) | Proof::Agent(_) | Proof::Gate(_) | Proof::QwenGate(_) | Proof::FissionedPool(_) | Proof::Filled(_)
+        | Proof::Shielded(_) | Proof::Collection(_) | Proof::PrivateStep(_) | Proof::Child(_) | Proof::Lane(_) | Proof::Book(_) | Proof::Bounty(_) | Proof::AgileFirst(_)
+        | Proof::Agile(_) | Proof::Stuck(_) => return false,
     }
     w.bytes(&b.finish());
     true

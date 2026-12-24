@@ -2024,14 +2024,16 @@ impl Draft {
         for (index, e) in (inbox..).zip(entries) {
             w.take_in(env, index, e)?;
         }
-        // A batch of the hall that cannot be resolved stops no batch of the ledger: its deposits go back when it is dead.
+        // What the venues do by themselves is tried as an action is. One that cannot be shown stops no batch of the ledger: the deposits of the hall go back when its batch is dead.
         let mut goes_on = false;
-        if let (Some(e), false) = (&env.markets, env.claimless) {
+        if env.markets.is_some() && !env.claimless {
             let mut then = w.clone();
-            if then.resolve(env).is_ok_and(|n| n != 0) && then.fits(env).is_ok() {
-                (w, goes_on) = (then, true);
+            if then.resolve(env).is_ok_and(|n| n != 0)
+                && let Ok((next, _)) = tried(env, &w, |env, w| w.resolve(env))
+            {
+                (w, goes_on) = (next, true);
             }
-            goes_on |= w.state.markets.as_ref().is_some_and(|m| m.waits(e, w.slot()));
+            goes_on |= env.markets.as_ref().zip(w.state.markets.as_ref()).is_some_and(|(e, m)| m.waits(e, w.slot()));
         }
         w.fits(env)?;
         let deposits = entries.iter().map(|e| e.of.clone()).collect();
@@ -2473,10 +2475,18 @@ fn tried<R>(env: &mut Env, w: &Work, f: impl Fn(&Env, &mut Work) -> Result<R, St
     Ok((next, r))
 }
 
-/// Whether `proofs` show the claims, as whoever receives the proved batch asks it.
+/// Whether `proofs` show the claims, as whoever receives the proved batch asks it: from the bytes that go to the others.
 fn all_shown(env: &mut Env, claims: &[Claim], proofs: &[Proof]) -> Result<(), String> {
-    env.prepare(claims.iter().zip(proofs))?;
-    if stripped(&env.world, &env.of, claims, proofs)?.is_empty() { Ok(()) } else { Err("a signature that nothing shows".into()) }
+    let read = |p: &Proof| {
+        let mut w = BinWriter::new();
+        crate::wire::write_claim_proof(&mut w, p)?;
+        let b = w.finish();
+        let mut r = BinReader::new(&b);
+        read_claim_proof(&mut r).filter(|_| r.is_empty()).ok_or_else(|| "a proof that nobody else can read".to_string())
+    };
+    let proofs = proofs.iter().map(read).collect::<Result<Vec<Proof>, String>>()?;
+    env.prepare(claims.iter().zip(&proofs))?;
+    if stripped(&env.world, &env.of, claims, &proofs)?.is_empty() { Ok(()) } else { Err("a signature that nothing shows".into()) }
 }
 
 // --- A whole batch ---
@@ -2508,13 +2518,6 @@ impl Assembled {
     /// the others can read. Nobody signs the header of one that cannot, so it is asked before a batch is proposed, and before it is promised.
     pub fn provable(&self, env: &mut Env, public: &PublicPart) -> Result<(), String> {
         self.tape.run().map_err(|e| format!("the ledger refuses it: {e:?}"))?;
-        for p in &self.proofs {
-            let mut w = BinWriter::new();
-            crate::wire::write_claim_proof(&mut w, p)?;
-            let b = w.finish();
-            let mut r = BinReader::new(&b);
-            read_claim_proof(&mut r).filter(|_| r.is_empty()).ok_or("a proof that nobody else can read")?;
-        }
         env.with_tables(public, |env| all_shown(env, self.batch.claims(), &self.proofs))
     }
 }
