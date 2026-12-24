@@ -169,7 +169,7 @@ Local names used throughout (defined once here):
 - **Lean**: `Dsig.ConcreteSecurity.Whir` (exact-fraction transcription of the calculator; `check`
   decided by kernel), `WhirShipped` (`shippedUD_rbr/qrom/rom`, `shippedJL_*`, `shippedPairs*`,
   negative checks such as `shipped_one_fewer_query_fails`, `shipped_envelope_fails_at_129_bits`),
-  `SecurityTier` (`tier_rbr_le`, `tier_qrom_and_rom_le`, `everyday80_shipped_sound`, rows for
+  `SecurityTier` (`tier_rbr_le`, `tier_qrom_and_rom_le`, `everyday80ZkRows_terms_le`, rows for
   `n = 8..20`, zk only) [R headers and theorem lists]. Named hypotheses (uninterpreted
   `Unmodelled` fields): `BCIKS20_Thm1_4_UniqueDecoding`, `BCIKS20_Thm1_5_Johnson`,
   `DKT26_Thm5_12_JohnsonLinear_Preprint`, `ACFY24_Thm5_2_RbrTerms`, `ProofOfWork_RbrTerms_AsAnalysed`,

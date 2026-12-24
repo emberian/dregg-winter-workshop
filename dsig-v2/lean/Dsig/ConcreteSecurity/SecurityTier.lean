@@ -1,20 +1,23 @@
 import Dsig.ConcreteSecurity.Whir
 import Dsig.ConcreteSecurity.WhirShipped
 
-/-! # `Dsig.ConcreteSecurity.SecurityTier`: Deployed `Everyday80` (Default) & `Standard128` (Reference) Parameters
+/-! # `Dsig.ConcreteSecurity.SecurityTier`: the WHIR calculator's terms at `Everyday80` and `Standard128`
 
-Formalizes the two-tier security profile (`Everyday80` default + `Standard128` reference) so the
-**exact deployed parameter structs flow directly as inputs into the formalized QROM & ROM
-soundness reduction theorems (`tier_qrom_and_rom_le`, `tier_rbr_le`) so there is no
-standalone soundness calculator gap:
+The two levels a WHIR schedule is sized for, and the sums that a schedule's terms come to at each:
 
-* **`Everyday80` (Default shipping tier):** `>= 80`-bit QROM soundness at `2^40` quantum queries
-  (`rbr <= 2^-169`, `qromEnvelope 40 k <= 2^-80`) and `>= 104`-bit classical ROM soundness at
-  `2^64` classical queries (`romEnvelope 64 <= 2^-104`), cutting WHIR query counts and proof bytes
-  by ~35% on `aikwua` and PIOP workloads.
-* **`Standard128` (Reference tier):** `>= 128`-bit QROM soundness at `2^64` quantum queries
-  (`rbr <= 2^-264`, `qromEnvelope 64 k <= 2^-128`) and `>= 200`-bit classical ROM soundness at
-  `2^64` classical queries, matching the existing `WhirShipped` plans.
+* **`Everyday80`:** `2^-80` against `2^40` quantum queries (`rbr ≤ 2^-168`) and `2^-104` against
+  `2^64` classical ones.
+* **`Standard128`:** `2^-128` against `2^64` quantum queries (`rbr ≤ 2^-264`) and `2^-200` against
+  `2^64` classical ones, the level of the `WhirShipped` plans.
+
+What is proved here is about the calculator and no protocol. `U.rbr`, `U.qrom` and `U.rom` are fields
+of an uninterpreted `Whir.Unmodelled`, and the hypotheses say of them what the cited papers say of
+WHIR; then a schedule that `checkForTier` takes has `U`'s errors below its level
+(`tier_rbr_le`, `tier_qrom_and_rom_le`, `everyday80ZkRows_terms_le`, `standard128ZkRows_terms_le`).
+So they hold of any schedule the calculator accepts, whatever a verifier does with it. The statement
+about the verifier's checks is `Dsig.Crypto.Whir.protocol_rbr_of_ok`
+(`Dsig.Crypto.WhirShippedSound`), which asks in addition that the schedule's dimensions are those the
+verifier holds a proof to.
 -/
 
 namespace Dsig.ConcreteSecurity.SecurityTier
@@ -24,7 +27,7 @@ open Dsig.ConcreteSecurity.Whir
 
 set_option autoImplicit false
 
-/-- Deployed security-tier parameter struct fed directly into the soundness reduction theorems. -/
+/-- A level: its targets, the queries it grants and the grinding. -/
 structure TierConfig where
   name : String
   /-- Target QROM security bits (`eps_QROM <= 2^-targetQromBits`). -/
@@ -110,11 +113,8 @@ theorem tier_rbr_le (U : Unmodelled) (hW : ACFY24_Thm5_2_RbrTerms U)
     · exact hG s (rads s) _ hz hne (by simp [rads]) hrads hterms'
   exact ⟨hrbr, Frac.le_trans hrbr hmin⟩
 
-/-- Tiered QROM and classical ROM soundness theorem:
-The deployed `tier : TierConfig` parameter struct flows DIRECTLY into the `[CDHZ25]` QROM and
-classical ROM bounds: any schedule `s` satisfying `checkForTier tier s = true` achieves:
-1. `U.qrom s tier.logQuantumQueries ≤ 2^-tier.targetQromBits`, AND
-2. `U.rom s 64 ≤ 2^-tier.targetRomBits`! -/
+/-- A schedule that `checkForTier tier` takes has `U.qrom` at the tier's quantum queries at most
+`2^-tier.targetQromBits`, and `U.rom` at `2^64` classical ones at most `2^-tier.targetRomBits`. -/
 theorem tier_qrom_and_rom_le (U : Unmodelled)
     (hW : ACFY24_Thm5_2_RbrTerms U)
     (hG : ProofOfWork_RbrTerms_AsAnalysed U)
@@ -133,11 +133,9 @@ theorem tier_qrom_and_rom_le (U : Unmodelled)
     Frac.le_trans (hR s (tierBudget tier (kBound s)) logQueryBudget hrbr) hrEnv
   exact ⟨hq, hr⟩
 
-/-! ## Concrete Deployed `Everyday80` & `Standard128` Schedules (`n = 8..20`, ZK = true)
+/-! ## The zero-knowledge schedules of both levels, `n = 8..20`
 
-Every schedule below is checked directly by kernel reduction against `checkForTier everyday80`
-(default shipping profile) and `checkForTier standard128` (reference profile), and flows straight
-into `tier_qrom_and_rom_le`! -/
+Each is checked by kernel reduction against `checkForTier`. -/
 
 /-- Shipped `Everyday80` (default) ZK schedules for `n = 8..20` (`JohnsonLinear`, `grind = 16`,
 `>= 80`-bit QROM at `2^40` quantum queries, `>= 104`-bit classical ROM at `2^64` queries),
@@ -171,10 +169,9 @@ theorem standard128ZkRows_checked :
     standard128ZkRows.all (checkForTier standard128) = true := by
   decide +kernel
 
-/-- Deployed `Everyday80` QROM + ROM soundness theorem:
-Every deployed `Everyday80` ZK schedule (`n = 8..20`) achieves `<= 2^-80` QROM error at `2^40`
-quantum queries AND `<= 2^-104` classical ROM error at `2^64` queries! -/
-theorem everyday80_shipped_sound (U : Unmodelled)
+/-- The calculator's terms of the `Everyday80` rows (`n = 8..20`) come to at most `2^-80` in the
+`[CDHZ25]` envelope at `2^40` quantum queries and `2^-104` in the classical one at `2^64`. -/
+theorem everyday80ZkRows_terms_le (U : Unmodelled)
     (hW : ACFY24_Thm5_2_RbrTerms U)
     (hG : ProofOfWork_RbrTerms_AsAnalysed U)
     (hQ : CDHZ25_QromEnvelope U)
@@ -190,10 +187,9 @@ theorem everyday80_shipped_sound (U : Unmodelled)
     exact eq_of_beq (List.all_eq_true.mp this s hs)
   exact tier_qrom_and_rom_le U hW hG hQ hR everyday80 s (by rw [hreg]; exact radOk_johnsonLinear hJL) hchk
 
-/-- Deployed `Standard128` QROM + ROM soundness theorem:
-Every deployed `Standard128` ZK schedule (`n = 8..20`) achieves `<= 2^-128` QROM error at `2^64`
-quantum queries AND `<= 2^-200` classical ROM error at `2^64` queries! -/
-theorem standard128_shipped_sound (U : Unmodelled)
+/-- The calculator's terms of the `Standard128` rows (`n = 8..20`) come to at most `2^-128` in the
+`[CDHZ25]` envelope at `2^64` quantum queries and `2^-200` in the classical one at `2^64`. -/
+theorem standard128ZkRows_terms_le (U : Unmodelled)
     (hW : ACFY24_Thm5_2_RbrTerms U)
     (hG : ProofOfWork_RbrTerms_AsAnalysed U)
     (hQ : CDHZ25_QromEnvelope U)
