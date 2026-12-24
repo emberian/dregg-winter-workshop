@@ -73,7 +73,9 @@ hand over the definitions, and the handlers' by running the program's text on sy
   wallet signed is the runtime's to say, and nobody has proved it of `Svm`.
 * **Accounts that stay in a frozen vault.** The model pays a shielded account's notes, each by a spend of it and once (`WindOut.Moves.note`,
   `NotesOut.a_frozen_vault_pays_every_note`, on `ShieldedFrozenExit`), and the accounts of an instance below that were made there (`Moves.below`); accounts that came
-  down from Solana go home (`Moves.home`). Neither program has the instructions for a note or for a plain account below yet, so those stay until it does. No statement
+  down from Solana go home (`Moves.home`). The Rust program pays an account that was made below (`ESCAPE_BELOW`, `bridge.rs` `escape_below`): whole and once, by what
+  its kind asks, where its holder signs for the instance. A treasury there is paid one update, and an account under a book's key there stays. The program that Lean
+  writes has no instruction for an account below, and neither program has those for a note yet, so these stay until it does. No statement
   and no program lets out an account under a keyset of ML-DSA devices or under a guarded wallet: L1 checks neither signature. And lamports sent to an address whose
   account was not made yet: L1 pays a Solana account at its address, and nobody has a key for that one.
 * **That a claim can always be shown.** A batch that takes an entry in leaves a claim that L1 has to establish within its limits. That it can, for every message that anybody can post, is tested and not proved.
