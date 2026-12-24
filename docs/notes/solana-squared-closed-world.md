@@ -92,9 +92,10 @@ can coincide. Some pairs are never one in an honest instruction, as a claim's va
   463,536,000 and 463,968,000, mainnet from 473,472,000 and 473,904,000). `SolanaLift.Layout.instructions_today_are_the_older_ones` has a run in the one layout as a run in the other: when all instructions of a
   transaction go through today, with everything that they invoke, they do over the one buffer, with the same units left, and leave the same transaction. It is about the specification of the runtime (`Svm.runInstructions`). It asks
   that no account is longer than an account may be, that an executable one is a loader's, and that the account of the instructions is the runtime's. It leaves out by name, of an instruction and of each that it invokes (`Skips`): the vote
-  program, the ZK ElGamal program and the loader's own instructions; files of sBPF v0, whose stack moves with the layout, of the deprecated loader, or in an account that is no loader's; calls of curves, pairings and big numbers; an
+  program, the ZK ElGamal program and the loader's own instructions; files of sBPF v0, whose stack moves with the layout, of the deprecated loader, or in an account that is no loader's; calls that compute on curves, pairings and
+  big numbers (a check that some bytes are a point of a curve is covered), or ask for an epoch's rewards or an instruction that ran before; an
   invocation in Rust's form of the arguments; and an invocation by a program that says that an account is shorter than it is, with bytes other than zero past that end, which the older layout shows again when the account grows. The
-  converse is false: a program that reads the padding after an account's data, or goes to the next account from there, runs over the one buffer and fails today.
+  converse is false: a program that reads the padding after an account's data, or goes to the next account from there, runs over the one buffer and fails today (`the_layouts_differ`).
 * *The file stays.* Every run is of one file. The program on Devnet has an upgrade authority, one key, and whoever holds it can put another program there. `Life` has no such step.
 * *The name in a new record* (`Turn.made`). What a run makes at the address of a record has that record's name. The program makes each record at the address that its name and seeds give, so another
   name there would be two lists of seeds with one address. That is a fact about the program and about hashing, though it stands among those of the runtime, and is not proved.
