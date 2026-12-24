@@ -1181,6 +1181,52 @@ def lagging(g, res, behind):
     res["held"] = held or not said                    # until it is green: record() keeps only what `res` says
 
 
+def likely(gs):
+    """MiB that one run of these gates will take: the most that the last run of one of them did."""
+    return max([S["need"].get(g["id"], 0) if len(gs) == 1 else 0 for g in gs] + [S["gates"].get(g["id"], {}).get("peak") or 0 for g in gs]) or 2300
+
+
+def in_turn(work, one, workers, fits):
+    """one((n, w)) for each w of `work`, by so many threads, each taking the first that fits now: a large one waiting for its memory does not
+    hold what is small behind it. After twelve have passed the first one, it is next, whatever fits. With nothing running it need not fit."""
+    todo, pick, running, passed = list(enumerate(work)), threading.Lock(), [0], [0]
+
+    def worker():
+        while True:
+            with pick:
+                if not todo:
+                    return
+                k = next((k for k, (_, w) in enumerate(todo[:1] if passed[0] >= 12 else todo) if fits(w)), None if running[0] else 0)
+                if k is not None:
+                    item = todo.pop(k)
+                    passed[0] = passed[0] + 1 if k else 0
+                    running[0] += 1
+            if k is None:
+                time.sleep(1)
+                continue
+            try:
+                one(item)
+            except Exception:
+                log("gate: " + traceback.format_exc()[-1500:])
+            finally:
+                with pick:
+                    running[0] -= 1
+    ts = [threading.Thread(target=worker, daemon=True) for _ in range(workers)]
+    for x in ts:
+        x.start()
+    for x in ts:
+        x.join()
+
+
+def room_for(gs):
+    gb = min(MEM_SUM, likely(gs) // 1024 + 1)
+    if FORGE:
+        with STARTING:
+            if available_gb() - sum(x for at, x, _ in STARTED if time.time() - at < 30) < FORGE_LEAVE_GB + min(6, gb):
+                return False
+    return MEMORY.free >= gb
+
+
 def mergeable(g):
     return len(g["exes"]) == 1 and not g.get("request") and set(g["args"].split()) <= {"--nocapture"}
 
@@ -1196,16 +1242,21 @@ def run_merged(src, gs, lg, who, view):
     names = [l[:-6] for l in names.splitlines() if l.endswith(": test")]
     want = {g["id"]: {n for n in names if not g["filters"] or any(f in n for f in g["filters"].split())} for g in gs}
     filters = [] if any(not g["filters"] for g in gs) else sorted({f for g in gs for f in g["filters"].split()})
-    key, tries = f"{g0['name']} {g0['targets'][0]} {g0['env']}", []
+    # What these gates need, not what the hungriest of the executable's does: at 6 GB for each part of a library only one ran at a time.
+    key, tries = "part " + sha(" ".join(sorted(g["id"] for g in gs))), []
+    guess = likely(gs)
+    with LOCK:
+        for k in [k for k in S["need"] if k.startswith("part ")][:-1000]:
+            del S["need"][k]
 
     def go(cap):
         """Four tests at once; two after the memory ran out, now or the last time."""
         tries.append(cap)
         few = len(tries) > 1 or S["need"].get(key, 0) >= MEM_SUM * 1024 * 3 // 4
         return run_gate(src, g0 | {"filters": " ".join(filters), "args": ""}, g0["exes"], cap, MERGED_S, lg, who, 2 if few else 4, view.at / "sbf", view)
-    res = MEMORY.run(key, go)
+    res = MEMORY.run(key, go, guess)
     if res["status"] == "oom" and len(tries) == 1:       # it had all the memory at once: again, two at a time
-        res = MEMORY.run(key, go)
+        res = MEMORY.run(key, go, guess)
     text = lg.read_text(errors="replace")
     # Not anchored: a test may print without a newline before its line. A test that runs its own binary
     # again prints the child's line first; the last one counts.
@@ -1576,12 +1627,7 @@ def batch(c, wide=None, asked=False, alone=False):
     def finish():
         doing("tests", f"testing {c[:9]}: {len(light)} light gates in {len(work)} runs")
         try:
-            with cf.ThreadPoolExecutor(LIGHT_JOBS) as ex:
-                for f in [ex.submit(one, x) for x in enumerate(work)]:
-                    try:
-                        f.result()
-                    except Exception:
-                        log("gate: " + traceback.format_exc()[-1500:])
+            in_turn(work, one, LIGHT_JOBS, room_for)
         finally:
             view and view.drop()
         t["tests"] = time.time() - t0 - sum(t.values())
