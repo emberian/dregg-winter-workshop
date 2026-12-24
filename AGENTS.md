@@ -108,7 +108,9 @@ A red on `main` is fixed forward by whoever can.
 
 * Register your narrow tests in `scripts/integrator-gates.tsv`, one line each, under
   `xbus lock <you> file:scripts/integrator-gates.tsv`. Class `heavy` (over 8 GB or 90 seconds) runs in a
-  slower loop beside the batches; a light test that passes those limits is moved there by itself.
+  slower loop beside the batches; a light test that passes those limits is moved there by itself. Each filter has to
+  name a test that runs, or the line is not green. A crate of `tree:<dir>` with the target `node`, `forge` or `tsc` is for
+  tests that are not cargo's. `scripts/gate_census.py [<crate>]` names the tests on main that no line reaches.
 * For one run, a bus message to `integrator`: `test <crate> [lib|all|test:<name>|bin:<name>] <filters...>`.
   It runs in the next batch, on `origin/main`, and the answer names the commit and the log.
 * The verdict is `~/.dww-xbus/integrator/verdict.txt`: the last batch of each machine and where its time
