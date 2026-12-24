@@ -7,7 +7,7 @@
 //! block out by the descriptor's head and runs the programs to fill the register files. Nothing here is trusted: the book
 //! checks the descriptor's hash and every row.
 
-use dsig_binfield::{BinExt192, ChallengeField, GF2_64};
+use dsig_binfield::{BinExt192, GF2_64};
 
 use crate::sem_vm::SemVmError;
 use crate::transparent_child::duplex_call;
