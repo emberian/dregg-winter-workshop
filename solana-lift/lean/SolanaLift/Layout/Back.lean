@@ -19,10 +19,10 @@ open Svm.Deserialize (M upd abiV1Step abiV1 u64At)
 set_option autoImplicit false
 
 /-- What is so of the memories and the accounts of the two runs, but for the accounts `amb` of the programs that wait for this one. -/
-structure Worlds (T₀ : TxnCtx) (instr : InstrInfo) (regions : Array RegionDesc) (amb : Nat → Prop) (T T' : TxnCtx) (a b : Memory) : Prop where
+structure Worlds (lag : Nat) (T₀ : TxnCtx) (instr : InstrInfo) (regions : Array RegionDesc) (amb : Nat → Prop) (T T' : TxnCtx) (a b : Memory) : Prop where
   tables : Tables (fun k => amb k ∨ ∃ j, j < instr.accounts.size ∧ Fresh instr j ∧ idxOf instr j = k ∧ T'.canDataBeChanged instr j = .ok ()) T T'
   delta : a.resizeDelta = T.resizeDelta
-  count : T.resizeDelta - tableSum instr regions T = b.resizeDelta - total b
+  count : T.resizeDelta - tableSum instr regions T + lag = b.resizeDelta - total b
   cap : b.resizeDelta ≤ maxAccountDataAllocsPerTxn
   plain : ∀ (k : Nat) (d : RegionDesc) (r : InputRegion), regions[k]? = some d → b.input[k]? = some r → d.account = none → r.data.size = d.regionSz
   headers : ∀ (k : Nat) (d : RegionDesc) (r : InputRegion), regions[k]? = some d → b.input[k]? = some r → d.account = none → r.writable = true
@@ -30,7 +30,7 @@ structure Worlds (T₀ : TxnCtx) (instr : InstrInfo) (regions : Array RegionDesc
     r.writable = (T'.canDataBeChanged instr j).isOk ∧ (r.writable = false → r.data = a'.data) ∧ (acctOf T instr j).data.size ≤ r.data.size
 
 section
-variable {instr : InstrInfo} {regions : Array RegionDesc} {metas : Array AccMeta} {amb L : Nat → Prop} {T T' T₀ : TxnCtx} {a b : Memory}
+variable {instr : InstrInfo} {regions : Array RegionDesc} {metas : Array AccMeta} {lag : Nat} {amb L : Nat → Prop} {T T' T₀ : TxnCtx} {a b : Memory}
 
 /-- The table when the regions before `q` were looked at. -/
 structure Pulled (T₀ T' : TxnCtx) (instr : InstrInfo) (regions : Array RegionDesc) (b : Memory) (q : Nat) (U : TxnCtx) : Prop where
@@ -52,7 +52,7 @@ theorem foldl_index {α β : Type} (f : β → α → β) (I : Nat → β → Pr
       exact ⟨by omega, by simpa [show q + 1 + i = q + (i + 1) by omega] using ex'⟩
   exact key l 0 b (fun i hi => ⟨by omega, by simp⟩) (by omega) h0
 
-theorem Worlds.pulled (K : Known T₀ instr regions metas) (W : Worlds T₀ instr regions amb T T' a b) (n : regions.size = b.input.size) : Pulled T₀ T' instr regions b regions.size (pullAccounts regions instr T' b) := by
+theorem Worlds.pulled (K : Known T₀ instr regions metas) (W : Worlds lag T₀ instr regions amb T T' a b) (n : regions.size = b.input.size) : Pulled T₀ T' instr regions b regions.size (pullAccounts regions instr T' b) := by
   unfold pullAccounts
   rw [← Array.foldl_toList]
   have len : (regions.zip b.input).toList.length = regions.size := by simp [n]
@@ -115,8 +115,8 @@ theorem Worlds.pulled (K : Known T₀ instr regions metas) (W : Worlds T₀ inst
 def Loose (amb : Nat → Prop) (instr : InstrInfo) (T' : TxnCtx) (k : Nat) : Prop := amb k ∨ ∃ j, j < instr.accounts.size ∧ Fresh instr j ∧ idxOf instr j = k ∧ T'.canDataBeChanged instr j = .ok ()
 
 /-- **The accounts as the runtime finds them when it looks.** -/
-theorem Worlds.pull (K : Known T₀ instr regions metas) (W : Worlds T₀ instr regions amb T T' a b) (n : regions.size = b.input.size) (away : ∀ j, j < instr.accounts.size → ¬ amb (idxOf instr j)) :
-    Pair instr regions (Loose amb instr T') T (pullAccounts regions instr T' b) := by
+theorem Worlds.pull (K : Known T₀ instr regions metas) (W : Worlds lag T₀ instr regions amb T T' a b) (n : regions.size = b.input.size) (away : ∀ j, j < instr.accounts.size → ¬ amb (idxOf instr j)) :
+    Pair lag instr regions (Loose amb instr T') T (pullAccounts regions instr T' b) := by
   have I := W.pulled K n
   generalize pullAccounts regions instr T' b = U at I
   have there : ∀ j, j < instr.accounts.size → Fresh instr j → ∃ m h d r a', Placed T₀ instr regions j m h d ∧ b.input[m + 1]? = some r ∧ T'.accounts[idxOf instr j]? = some a' ∧ r.writable = (T'.canDataBeChanged instr j).isOk ∧
@@ -235,6 +235,9 @@ theorem after_whole {sr : Serialized} {B : ByteArray} (hr : sr.regions = #[whole
   rw [w.size] at hi
   rw [w.get i hi, ite_eq_left (by omega)]; rfl
 
+/-- One table after another. -/
+theorem both {α β : Type} {a b c : α} {x y z : β} (h : c = b ∧ z = y) (g : b = a ∧ y = x) : c = a ∧ z = x := ⟨h.1.trans g.1, h.2.trans g.2⟩
+
 /-! ## Two loops -/
 
 /-- One loop over today's accounts, and one over the older ones: both go on, or both stop for the same reason, unless today's stops because the transaction's accounts grew as much as they may. -/
@@ -281,10 +284,14 @@ theorem Two.upd {f g : TxnCtx → Except InstrError TxnCtx} {R : TxnCtx → TxnC
 attribute [local irreducible] near compact
 
 /-- What the loop knows when it comes to place `i`: which accounts it has seen, and what those that it has not seen have. -/
-structure Reading (instr : InstrInfo) (regions : Array RegionDesc) (L : Nat → Prop) (D : Nat → ByteArray) (i : Nat) (seen : Array Nat) (T T' : TxnCtx) : Prop where
-  pair : Pair instr regions (fun k => L k ∧ ¬ k ∈ seen) T T'
-  seen : ∀ k, k ∈ seen ↔ ∃ j, j < i ∧ Fresh instr j ∧ idxOf instr j = k
+structure Reading (lag : Nat) (instr : InstrInfo) (regions : Array RegionDesc) (B B' : TxnCtx) (L : Nat → Prop) (D : Nat → ByteArray) (i : Nat) (been : Array Nat) (T T' : TxnCtx) : Prop where
+  pair : Pair lag instr regions (fun k => L k ∧ ¬ k ∈ been) T T'
+  seen : ∀ k, k ∈ been ↔ ∃ j, j < i ∧ Fresh instr j ∧ idxOf instr j = k
   data : ∀ j, i ≤ j → j < instr.accounts.size → Fresh instr j → ∃ x, T'.accounts[idxOf instr j]? = some x ∧ x.data = D j
+  /-- Those that it has not seen are as they were in `B` and `B'`, in both. -/
+  rest : ∀ k, ¬ k ∈ been → T'.accounts[k]? = B'.accounts[k]? ∧ T.accounts[k]? = B.accounts[k]?
+  kin : Kin B' T'
+  tame : ∀ (k : Nat) (x y : Account), B'.accounts[k]? = some x → T'.accounts[k]? = some y → Tame (B'.programKey? instr) (Writes instr k) x y
 
 /-- The two buffers when the program has ended: the same header at both places of each account, and in the older one its data after that, with zeros. -/
 structure Ended (t : TxnCtx) (instr : InstrInfo) (D : Nat → ByteArray) (B C : ByteArray) : Prop where
@@ -322,9 +329,10 @@ theorem two_guard {β : Type} {c c' : Prop} [Decidable c] [Decidable c'] (e : In
   · rw [ite_eq_right (fun n => h (hc.1 n)), ite_eq_right h]; exact hk h
 
 /-- The account's data, as each runtime takes it. -/
-theorem two_data {β : Type} (K : Known T₀ instr regions metas) (P : Pair instr regions L T T') {j : Nat} (hj : j < instr.accounts.size) (f : Fresh instr j) {a a' : Account} (e : T.accounts[idxOf instr j]? = some a)
+theorem two_data {β : Type} (K : Known T₀ instr regions metas) (P : Pair lag instr regions L T T') {j : Nat} (hj : j < instr.accounts.size) (f : Fresh instr j) {a a' : Account} (e : T.accounts[idxOf instr j]? = some a)
     (e' : T'.accounts[idxOf instr j]? = some a') {n : Nat} (small : n ≤ maxPermittedDataLength) {k k' : M β} {R : β → β → TxnCtx → TxnCtx → Prop}
-    (hk : ∀ U U', Pair instr regions (fun k => L k ∧ k ≠ idxOf instr j) U U' → (∀ k, k ≠ idxOf instr j → U'.accounts[k]? = T'.accounts[k]?) → U'.accounts[idxOf instr j]? = some { a' with data := sized a'.data n } → Two k k' U U' R) :
+    (hk : ∀ U U', Pair lag instr regions (fun k => L k ∧ k ≠ idxOf instr j) U U' → (∀ k, k ≠ idxOf instr j → U'.accounts[k]? = T'.accounts[k]? ∧ U.accounts[k]? = T.accounts[k]?) → U'.accounts[idxOf instr j]? = some { a' with data := sized a'.data n } → Kin T' U' →
+      (n = a'.data.size ∨ (T'.programKey? instr = some a'.owner ∧ Writes instr (idxOf instr j))) → Two k k' U U' R) :
     Two (get >>= fun t => match t.canDataBeResized instr j n with
         | .ok () => upd (fun t => t.setDataFromSlice instr j (sized a'.data n)) >>= fun _ => k
         | .error e => if a.data.size ≠ n ∨ a.data ≠ sized a'.data n then (MonadExcept.throw e : M Unit) >>= fun _ => k else k)
@@ -364,7 +372,8 @@ theorem two_data {β : Type} (K : Known T₀ instr regions metas) (P : Pair inst
   cases hm : measure_ T' instr j n with
   | ok U' =>
     obtain ⟨U, h1, h2, h3, h4⟩ := d2 U' hm
-    rw [h1]; exact hk U U' h2 h3 h4
+    obtain ⟨kn, ow⟩ := measure_kin hj e' hm
+    rw [h1]; exact hk U U' h2 h3 h4 kn ow
   | error x =>
     rcases d1 x hm with h | h
     · exact .inl h
@@ -373,9 +382,10 @@ theorem two_data {β : Type} (K : Known T₀ instr regions metas) (P : Pair inst
 theorem Two.left {α : Type} {x x' y : M α} {R : α → α → TxnCtx → TxnCtx → Prop} (e : x.run T = x'.run T) (h : Two x' y T T' R) : Two x y T T' R := by unfold Two at h ⊢; rw [e]; exact h
 
 /-- The same, by which way the older runtime goes. -/
-theorem two_data_ways {β : Type} (K : Known T₀ instr regions metas) (P : Pair instr regions L T T') {j : Nat} (hj : j < instr.accounts.size) (f : Fresh instr j) {a a' : Account} (e : T.accounts[idxOf instr j]? = some a)
+theorem two_data_ways {β : Type} (K : Known T₀ instr regions metas) (P : Pair lag instr regions L T T') {j : Nat} (hj : j < instr.accounts.size) (f : Fresh instr j) {a a' : Account} (e : T.accounts[idxOf instr j]? = some a)
     (e' : T'.accounts[idxOf instr j]? = some a') {n : Nat} (small : n ≤ maxPermittedDataLength) {k k' : M β} {R : β → β → TxnCtx → TxnCtx → Prop}
-    (hk : ∀ U U', Pair instr regions (fun k => L k ∧ k ≠ idxOf instr j) U U' → (∀ k, k ≠ idxOf instr j → U'.accounts[k]? = T'.accounts[k]?) → U'.accounts[idxOf instr j]? = some { a' with data := sized a'.data n } → Two k k' U U' R) :
+    (hk : ∀ U U', Pair lag instr regions (fun k => L k ∧ k ≠ idxOf instr j) U U' → (∀ k, k ≠ idxOf instr j → U'.accounts[k]? = T'.accounts[k]? ∧ U.accounts[k]? = T.accounts[k]?) → U'.accounts[idxOf instr j]? = some { a' with data := sized a'.data n } → Kin T' U' →
+      (n = a'.data.size ∨ (T'.programKey? instr = some a'.owner ∧ Writes instr (idxOf instr j))) → Two k k' U U' R) :
     (T.canDataBeResized instr j n = .ok () → Two (upd (fun t => t.setDataFromSlice instr j (sized a'.data n)) >>= fun _ => k) (if a'.data.size ≠ n then upd (fun t => t.setDataLength instr j n) >>= fun _ => k' else k') T T' R) ∧
     ∀ x, T.canDataBeResized instr j n = .error x → Two (if a.data.size ≠ n ∨ a.data ≠ sized a'.data n then (MonadExcept.throw x : M Unit) >>= fun _ => k else k)
       (if a'.data.size ≠ n then upd (fun t => t.setDataLength instr j n) >>= fun _ => k' else k') T T' R := by
@@ -383,26 +393,31 @@ theorem two_data_ways {β : Type} (K : Known T₀ instr regions metas) (P : Pair
   exact ⟨fun r => h.left (by rw [AlignedOutput.run_bind get, AlignedOutput.run_get]; dsimp only; rw [r]), fun x r => h.left (by rw [AlignedOutput.run_bind get, AlignedOutput.run_get]; dsimp only; rw [r])⟩
 
 /-- What the loop does last with an account. -/
-theorem two_owner {T₁ : TxnCtx} (P : Pair instr regions L T T₁) {j : Nat} (hj : j < instr.accounts.size) {a' : Account} (e' : T₁.accounts[idxOf instr j]? = some a') (nl : ¬ L (idxOf instr j)) (o1 : ∀ k, k ≠ idxOf instr j → T₁.accounts[k]? = T'.accounts[k]?)
+theorem two_owner {T₁ Tₒ : TxnCtx} (P : Pair lag instr regions L T T₁) {j : Nat} (hj : j < instr.accounts.size) {a' : Account} (e' : T₁.accounts[idxOf instr j]? = some a') (nl : ¬ L (idxOf instr j)) (o1 : ∀ k, k ≠ idxOf instr j → T₁.accounts[k]? = T'.accounts[k]? ∧ T.accounts[k]? = Tₒ.accounts[k]?)
     (o : Pubkey) (n n' : Nat) (seen : Array Nat) :
     Two (Deserialize.acctOf instr j >>= fun a => if a.owner ≠ o then upd (fun t => t.setOwner instr j o) >>= fun _ => pure (ForInStep.yield (n, seen)) else pure (ForInStep.yield (n, seen)))
       (Deserialize.acctOf instr j >>= fun a => if a.owner ≠ o then upd (fun t => t.setOwner instr j o) >>= fun _ => pure (ForInStep.yield (n', seen)) else pure (ForInStep.yield (n', seen))) T T₁
-      fun u v U U' => u = .yield (n, seen) ∧ v = .yield (n', seen) ∧ Pair instr regions L U U' ∧ ∀ k, k ≠ idxOf instr j → U'.accounts[k]? = T'.accounts[k]? := by
+      fun u v U U' => u = .yield (n, seen) ∧ v = .yield (n', seen) ∧ Pair lag instr regions L U U' ∧ (∀ k, k ≠ idxOf instr j → U'.accounts[k]? = T'.accounts[k]? ∧ U.accounts[k]? = Tₒ.accounts[k]?) ∧ Kin T₁ U' ∧
+        ∃ y, U'.accounts[idxOf instr j]? = some y ∧ Tame (T₁.programKey? instr) (Writes instr (idxOf instr j)) a' y := by
   obtain ⟨a, e⟩ := P.same.get e'
   obtain ⟨-, w, -, -⟩ := P.same.acct _ _ _ e e'
   refine (two_acct hj e e').bind fun u v W W' h => ?_
   obtain ⟨rfl, rfl, rfl, rfl⟩ := h
-  refine two_when (Q := fun U U' => Pair instr regions L U U' ∧ ∀ k, k ≠ idxOf instr j → U'.accounts[k]? = T'.accounts[k]?) (by rw [w]) (fun _ => ?_) (fun _ => ⟨P, o1⟩) fun X X' q => Two.pure ⟨rfl, rfl, q.1, q.2⟩
+  refine two_when (Q := fun U U' => Pair lag instr regions L U U' ∧ (∀ k, k ≠ idxOf instr j → U'.accounts[k]? = T'.accounts[k]? ∧ U.accounts[k]? = Tₒ.accounts[k]?) ∧ Kin T₁ U' ∧ ∃ y, U'.accounts[idxOf instr j]? = some y ∧ Tame (T₁.programKey? instr) (Writes instr (idxOf instr j)) a' y)
+    (by rw [w]) (fun _ => ?_) (fun _ => ⟨P, o1, .refl _, _, e', .refl _ _ _⟩) fun X X' q => Two.pure ⟨rfl, rfl, q⟩
   obtain ⟨h1, h2⟩ := P.owner hj e' nl o
-  exact Two.upd (fun x h => .inr (h1 x h)) fun U' h => by obtain ⟨U, a, b, c, d⟩ := h2 U' h; exact ⟨U, a, b, fun k ne => (c k ne).trans (o1 k ne)⟩
+  exact Two.upd (fun x h => .inr (h1 x h)) fun U' h => by
+    obtain ⟨U, a, b, c, d⟩ := h2 U' h
+    obtain ⟨kn, ow⟩ := owner_kin hj e' h
+    exact ⟨U, a, b, fun k ne => both (c k ne) (o1 k ne), kn, _, d, rfl, .inl rfl, .inr ow⟩
 
 set_option maxHeartbeats 1000000 in
 /-- **One account is read back the same.** -/
-theorem read_one {t : TxnCtx} (K : Known T₀ instr regions metas) {cfg cfg' : SerializeCfg} (hc : cfg.vasAdjust = false) (hv : cfg'.vasAdjust = true) (hd : cfg'.directMapping = true) (res : Resolves t instr) {D : Nat → ByteArray} {B C : ByteArray}
+theorem read_one {t B₀ B₀' : TxnCtx} (K : Known T₀ instr regions metas) {cfg cfg' : SerializeCfg} (hc : cfg.vasAdjust = false) (hv : cfg'.vasAdjust = true) (hd : cfg'.directMapping = true) (res : Resolves t instr) {D : Nat → ByteArray} {B C : ByteArray}
     (E : Ended t instr D B C) {pre pre' : Array Nat} (hp : ∀ j, j < instr.accounts.size → pre.getD j 0 = legacyPreLen t instr j) (hp' : ∀ j, j < instr.accounts.size → pre'.getD j 0 = legacyPreLen t instr j)
-    {i : Nat} (hi : i < instr.accounts.size) {seen : Array Nat} (G : Reading instr regions L D i seen T T') :
+    {i : Nat} (hi : i < instr.accounts.size) {seen : Array Nat} (G : Reading lag instr regions B₀ B₀' L D i seen T T') :
     Two (abiV1Step cfg instr pre B i (near t instr i, seen)) (abiV1Step cfg' instr pre' C i (compact instr i, seen)) T T'
-      fun u v U U' => ∃ seen', u = .yield (near t instr (i + 1), seen') ∧ v = .yield (compact instr (i + 1), seen') ∧ Reading instr regions L D (i + 1) seen' U U' := by
+      fun u v U U' => ∃ seen', u = .yield (near t instr (i + 1), seen') ∧ v = .yield (compact instr (i + 1), seen') ∧ Reading lag instr regions B₀ B₀' L D (i + 1) seen' U U' := by
   have known : seen.contains (idxOf instr i) = true ↔ ¬ Fresh instr i := by
     rw [Array.contains_iff_mem, G.seen]
     constructor
@@ -433,7 +448,7 @@ theorem read_one {t : TxnCtx} (K : Known T₀ instr regions metas) {cfg cfg' : S
     cases hdu : Serialize.duplicateOf instr.accounts i (instr.accounts.getD i default) with
     | none => exact (f hdu).elim
     | some first =>
-      refine Two.pure ⟨seen, by rw [near_again hdu], by rw [compact, hdu]; rfl, G.pair, fun k => (G.seen k).trans ⟨fun ⟨j, h, q⟩ => ⟨j, by omega, q⟩, fun ⟨j, h, q⟩ => ⟨j, ?_, q⟩⟩, fun j h => G.data j (by omega)⟩
+      refine Two.pure ⟨seen, by rw [near_again hdu], by rw [compact, hdu]; rfl, G.pair, fun k => (G.seen k).trans ⟨fun ⟨j, h, q⟩ => ⟨j, by omega, q⟩, fun ⟨j, h, q⟩ => ⟨j, ?_, q⟩⟩, fun j h => G.data j (by omega), G.rest, G.kin, G.tame⟩
       by_cases c : j = i
       · subst c; exact (f q.1).elim
       · omega
@@ -464,11 +479,11 @@ theorem read_one {t : TxnCtx} (K : Known T₀ instr regions metas) {cfg cfg' : S
   refine (two_acct hi e e').bind fun u v U U' h => ?_
   obtain ⟨rfl, rfl, rfl, rfl⟩ := h
   -- Its lamports.
-  refine two_when (Q := fun U U' => Pair instr regions (fun k => L k ∧ ¬ k ∈ seen) U U' ∧ (∀ k, k ≠ idxOf instr i → U'.accounts[k]? = T'.accounts[k]?) ∧ U'.accounts[idxOf instr i]? = some { a' with lamports := lam })
-    (by rw [g1]) (fun _ => ?_) (fun n => ⟨G.pair, fun _ _ => rfl, by rw [e']; have := Decidable.not_not.1 n; subst this; rfl⟩) fun U U' q => ?_
+  refine two_when (Q := fun U U' => Pair lag instr regions (fun k => L k ∧ ¬ k ∈ seen) U U' ∧ (∀ k, k ≠ idxOf instr i → U'.accounts[k]? = T'.accounts[k]? ∧ U.accounts[k]? = T.accounts[k]?) ∧ U'.accounts[idxOf instr i]? = some { a' with lamports := lam } ∧ Kin T' U')
+    (by rw [g1]) (fun _ => ?_) (fun n => ⟨G.pair, fun _ _ => ⟨rfl, rfl⟩, by rw [e']; have := Decidable.not_not.1 n; subst this; rfl, .refl _⟩) fun U U' q => ?_
   · obtain ⟨h1, h2⟩ := G.pair.lamports K hi e' lam
-    exact Two.upd (fun x h => .inr (h1 x h)) fun U' h => by obtain ⟨U, a, b, c, d⟩ := h2 U' h; exact ⟨U, a, b, c, d⟩
-  obtain ⟨P1, o1, e1'⟩ := q
+    exact Two.upd (fun x h => .inr (h1 x h)) fun U' h => by obtain ⟨U, a, b, c, d⟩ := h2 U' h; exact ⟨U, a, b, c, d, lamports_kin hi e' h⟩
+  obtain ⟨P1, o1, e1', k1⟩ := q
   obtain ⟨a1, e1⟩ := P1.same.get e1'
   refine two_guard _ Iff.rfl fun ok => ?_
   have ok1 : len ≤ (acctOf t instr i).data.size + 10240 := by unfold maxPermittedDataIncrease at ok; omega
@@ -481,25 +496,30 @@ theorem read_one {t : TxnCtx} (K : Known T₀ instr regions metas) {cfg cfg' : S
   -- Its owner, after its data.
   generalize hn : near t instr i + 88 + (maxPermittedDataIncrease + (acctOf t instr i).data.size + (Bytes.alignUp (acctOf t instr i).data.size bpfAlignOfU128 - (acctOf t instr i).data.size)) + AlignedRecord.rentEpochSize = n1
   generalize hn' : compact instr i + 88 + bpfAlignOfU128 + AlignedRecord.rentEpochSize = n2
-  refine Two.weaken (R := fun u v U U' => u = .yield (n1, seen.push (idxOf instr i)) ∧ v = .yield (n2, seen.push (idxOf instr i)) ∧ Pair instr regions (fun k => (L k ∧ ¬ k ∈ seen) ∧ k ≠ idxOf instr i) U U' ∧
-      ∀ k, k ≠ idxOf instr i → U'.accounts[k]? = T'.accounts[k]?) ?_ fun u v X X' q => ?_
+  refine Two.weaken (R := fun u v U U' => u = .yield (n1, seen.push (idxOf instr i)) ∧ v = .yield (n2, seen.push (idxOf instr i)) ∧ Pair lag instr regions (fun k => (L k ∧ ¬ k ∈ seen) ∧ k ≠ idxOf instr i) U U' ∧
+      (∀ k, k ≠ idxOf instr i → U'.accounts[k]? = T'.accounts[k]? ∧ U.accounts[k]? = T.accounts[k]?) ∧ Kin T' U' ∧ ∃ y, U'.accounts[idxOf instr i]? = some y ∧ Tame (T'.programKey? instr) (Writes instr (idxOf instr i)) a' y) ?_ fun u v X X' q => ?_
   · generalize Pubkey.ofBytes? (B.extract (near t instr i + 40) (near t instr i + 40 + 32)) = o
     cases o with
     | none =>
       dsimp only
       cases hr : U.canDataBeResized instr i len with
-      | ok u => exact (two_data_ways K P1 hi f e1 e1' ok2 fun _ _ _ _ _ => Two.throw _).1 hr
-      | error x => exact (two_data_ways K P1 hi f e1 e1' ok2 fun _ _ _ _ _ => Two.throw _).2 x hr
+      | ok u => exact (two_data_ways K P1 hi f e1 e1' ok2 fun _ _ _ _ _ _ _ => Two.throw _).1 hr
+      | error x => exact (two_data_ways K P1 hi f e1 e1' ok2 fun _ _ _ _ _ _ _ => Two.throw _).2 x hr
     | some o =>
       dsimp only
-      have owner := fun V V' (P2 : Pair instr regions (fun k => (L k ∧ ¬ k ∈ seen) ∧ k ≠ idxOf instr i) V V') (o2 : ∀ k, k ≠ idxOf instr i → V'.accounts[k]? = U'.accounts[k]?)
-        (e2' : V'.accounts[idxOf instr i]? = some { a' with lamports := lam, data := sized a'.data len }) => two_owner (T' := T') P2 hi e2' (fun h => h.2 rfl) (fun k ne => (o2 k ne).trans (o1 k ne)) o n1 n2 (seen.push (idxOf instr i))
+      have owner := fun V V' (P2 : Pair lag instr regions (fun k => (L k ∧ ¬ k ∈ seen) ∧ k ≠ idxOf instr i) V V') (o2 : ∀ k, k ≠ idxOf instr i → V'.accounts[k]? = U'.accounts[k]? ∧ V.accounts[k]? = U.accounts[k]?)
+        (e2' : V'.accounts[idxOf instr i]? = some { a' with lamports := lam, data := sized a'.data len }) (k2 : Kin U' V') (ow : len = a'.data.size ∨ (U'.programKey? instr = some a'.owner ∧ Writes instr (idxOf instr i))) =>
+        Two.weaken (R' := fun u v U U' => u = .yield (n1, seen.push (idxOf instr i)) ∧ v = .yield (n2, seen.push (idxOf instr i)) ∧ Pair lag instr regions (fun k => (L k ∧ ¬ k ∈ seen) ∧ k ≠ idxOf instr i) U U' ∧
+          (∀ k, k ≠ idxOf instr i → U'.accounts[k]? = T'.accounts[k]? ∧ U.accounts[k]? = T.accounts[k]?) ∧ Kin T' U' ∧ ∃ y, U'.accounts[idxOf instr i]? = some y ∧ Tame (T'.programKey? instr) (Writes instr (idxOf instr i)) a' y)
+          (two_owner (T' := T') (Tₒ := T) P2 hi e2' (fun h => h.2 rfl) (fun k ne => both (o2 k ne) (o1 k ne)) o n1 n2 (seen.push (idxOf instr i))) fun _ _ _ _ ⟨q1, q2, q3, q4, k3, y, q5, q6⟩ =>
+          ⟨q1, q2, q3, q4, (k1.trans k2).trans k3, y, q5, (Tame.sized lam ok2 (by rw [← k1.program instr]; exact ow)).trans (by rw [← (k1.trans k2).program instr]; exact q6)⟩
       cases hr : U.canDataBeResized instr i len with
       | ok u => exact (two_data_ways K P1 hi f e1 e1' ok2 owner).1 hr
       | error x => exact (two_data_ways K P1 hi f e1 e1' ok2 owner).2 x hr
-  obtain ⟨rfl, rfl, P3, o3⟩ := q
+  obtain ⟨rfl, rfl, P3, o3, k3, y, hy, ty⟩ := q
+  have new : ¬ idxOf instr i ∈ seen := fun h => known.1 (Array.contains_iff_mem.2 h) f
   subst hn; subst hn'
-  refine ⟨seen.push (idxOf instr i), ?_, ?_, ⟨?_, fun k => ?_, fun j h1 h2 f' => ?_⟩⟩
+  refine ⟨seen.push (idxOf instr i), ?_, ?_, ⟨?_, fun k => ?_, fun j h1 h2 f' => ?_, fun k no => ?_, G.kin.trans k3, fun k x z hx hz => ?_⟩⟩
   · rw [nx]
     unfold maxPermittedDataIncrease
     simp only [show AlignedRecord.rentEpochSize = 8 from rfl, show bpfAlignOfU128 = 8 from rfl]
@@ -521,14 +541,22 @@ theorem read_one {t : TxnCtx} (K : Known T₀ instr regions metas) {cfg cfg' : S
       · exact .inl ⟨j, by omega, q1, q2⟩
   · obtain ⟨x, hx, dx⟩ := G.data j (by omega) h2 f'
     refine ⟨x, ?_, dx⟩
-    rw [o3 _ fun c => by have := fresh_one K.few h2 hi f' f c; omega]; exact hx
+    rw [(o3 _ fun c => by have := fresh_one K.few h2 hi f' f c; omega).1]; exact hx
+  · simp only [Array.mem_push, not_or] at no
+    exact both (o3 k no.2) (G.rest k no.1)
+  · by_cases c : k = idxOf instr i
+    · subst c
+      rw [← (G.rest _ new).1, e'] at hx; rw [hy] at hz
+      cases hx; cases hz
+      rw [← G.kin.program instr]; exact ty
+    · rw [(o3 k c).1] at hz; exact G.tame k x z hx hz
 
 /-- **All of them.** -/
-theorem read_all {t : TxnCtx} (K : Known T₀ instr regions metas) {cfg cfg' : SerializeCfg} (hc : cfg.vasAdjust = false) (hv : cfg'.vasAdjust = true) (hd : cfg'.directMapping = true) (res : Resolves t instr) {D : Nat → ByteArray} {B C : ByteArray}
+theorem read_all {t B₀ B₀' : TxnCtx} (K : Known T₀ instr regions metas) {cfg cfg' : SerializeCfg} (hc : cfg.vasAdjust = false) (hv : cfg'.vasAdjust = true) (hd : cfg'.directMapping = true) (res : Resolves t instr) {D : Nat → ByteArray} {B C : ByteArray}
     (E : Ended t instr D B C) {pre pre' : Array Nat} (hp : ∀ j, j < instr.accounts.size → pre.getD j 0 = legacyPreLen t instr j) (hp' : ∀ j, j < instr.accounts.size → pre'.getD j 0 = legacyPreLen t instr j)
-    (G : Reading instr regions L D 0 #[] T T') : Two (abiV1 cfg instr pre B) (abiV1 cfg' instr pre' C) T T' fun _ _ U U' => ∃ seen, Reading instr regions L D instr.accounts.size seen U U' := by
-  have loop : ∀ (n i : Nat) (seen : Array Nat) (U U' : TxnCtx), i + n = instr.accounts.size → Reading instr regions L D i seen U U' →
-      Two (forIn (List.range' i n) (near t instr i, seen) (abiV1Step cfg instr pre B)) (forIn (List.range' i n) (compact instr i, seen) (abiV1Step cfg' instr pre' C)) U U' fun _ _ V V' => ∃ seen, Reading instr regions L D instr.accounts.size seen V V' := by
+    (G : Reading lag instr regions B₀ B₀' L D 0 #[] T T') : Two (abiV1 cfg instr pre B) (abiV1 cfg' instr pre' C) T T' fun _ _ U U' => ∃ seen, Reading lag instr regions B₀ B₀' L D instr.accounts.size seen U U' := by
+  have loop : ∀ (n i : Nat) (seen : Array Nat) (U U' : TxnCtx), i + n = instr.accounts.size → Reading lag instr regions B₀ B₀' L D i seen U U' →
+      Two (forIn (List.range' i n) (near t instr i, seen) (abiV1Step cfg instr pre B)) (forIn (List.range' i n) (compact instr i, seen) (abiV1Step cfg' instr pre' C)) U U' fun _ _ V V' => ∃ seen, Reading lag instr regions B₀ B₀' L D instr.accounts.size seen V V' := by
     intro n
     induction n with
     | zero => intro i seen U U' h g; simp only [Nat.add_zero] at h; subst h; exact Two.pure ⟨_, g⟩
@@ -544,7 +572,7 @@ theorem read_all {t : TxnCtx} (K : Known T₀ instr regions metas) {cfg cfg' : S
   have := loop instr.accounts.size 0 #[] T T' (by omega) G
   rw [n0, show compact instr 0 = 8 from by rw [compact]] at this
   simp only [Std.Legacy.Range.size, Nat.sub_zero, Nat.add_sub_cancel, Nat.div_one]
-  exact Two.bind this fun _ _ U U' q => Two.pure (R := fun _ _ U U' => ∃ seen, Reading instr regions L D instr.accounts.size seen U U') q
+  exact Two.bind this fun _ _ U U' q => Two.pure (R := fun _ _ U U' => ∃ seen, Reading lag instr regions B₀ B₀' L D instr.accounts.size seen U U') q
 
 end
 end SolanaLift.Layout

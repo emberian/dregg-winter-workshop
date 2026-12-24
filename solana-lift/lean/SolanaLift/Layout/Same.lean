@@ -84,15 +84,15 @@ theorem alike_table {n : String} (h : n ∈ alikeNames) : ∃ sc, (∀ invoke, S
 /-! ## What goes with the two machines -/
 
 /-- The two contexts and the accounts beside the machines `s` and `t`. -/
-structure Beside (T₀ : TxnCtx) (instr : InstrInfo) (regions : Array RegionDesc) (P : Plan) (amb : Nat → Prop) (c c' : InvokeCtx) (s t : VmState) : Prop where
+structure Beside (lag : Nat) (T₀ : TxnCtx) (instr : InstrInfo) (regions : Array RegionDesc) (P : Plan) (amb : Nat → Prop) (c c' : InvokeCtx) (s t : VmState) : Prop where
   ctx : CtxSame c c'
   ix : c'.instr = instr
   regs : c'.regions = regions
-  worlds : Worlds T₀ instr regions amb c.txn c'.txn s.mem t.mem
+  worlds : Worlds lag T₀ instr regions amb c.txn c'.txn s.mem t.mem
   cut : Cut P s.mem t.mem
 
-theorem Worlds.step {T₀ T T' : TxnCtx} {instr : InstrInfo} {regions : Array RegionDesc} {metas : Array AccMeta} {amb : Nat → Prop} {a b a' b' : Memory} (K : Known T₀ instr regions metas) {c : Chained regions} {ne : 0 < regions.size}
-    (W : Worlds T₀ instr regions amb T T' a b) (g : Grown b b') (d : a'.resizeDelta = a.resizeDelta) (C : Cut (planOf regions c ne) a' b') : Worlds T₀ instr regions amb T T' a' b' := by
+theorem Worlds.step {lag : Nat} {T₀ T T' : TxnCtx} {instr : InstrInfo} {regions : Array RegionDesc} {metas : Array AccMeta} {amb : Nat → Prop} {a b a' b' : Memory} (K : Known T₀ instr regions metas) {c : Chained regions} {ne : 0 < regions.size}
+    (W : Worlds lag T₀ instr regions amb T T' a b) (g : Grown b b') (d : a'.resizeDelta = a.resizeDelta) (C : Cut (planOf regions c ne) a' b') : Worlds lag T₀ instr regions amb T T' a' b' := by
   refine ⟨W.tables, d.trans W.delta, W.count.trans g.tally.symm, ?_, fun k x r' hx hr' no => ?_, fun k x r' hx hr' no => ?_, fun j m h x hj f p => ?_⟩
   · have := g.cap (by have := W.cap; unfold maxAccountDataAllocsPerTxn at this; unfold maxAccountDataGrowthPerTxn accSzMax; omega)
     unfold maxAccountDataGrowthPerTxn accSzMax at this; unfold maxAccountDataAllocsPerTxn; omega
@@ -116,13 +116,19 @@ theorem Worlds.step {T₀ T T' : TxnCtx} {instr : InstrInfo} {regions : Array Re
 theorem Tables.returned {L : Nat → Prop} {T T' : TxnCtx} (h : Tables L T T') (r : ReturnData) : Tables L { T with returnData := r } { T' with returnData := r } :=
   ⟨h.keys, rfl, h.stack, h.trace, h.current, h.datas, h.size, h.acct⟩
 
-theorem Worlds.returned {T₀ T T' : TxnCtx} {instr : InstrInfo} {regions : Array RegionDesc} {amb : Nat → Prop} {a b : Memory} (W : Worlds T₀ instr regions amb T T' a b) (r : ReturnData) :
-    Worlds T₀ instr regions amb { T with returnData := r } { T' with returnData := r } a b := ⟨W.tables.returned r, W.delta, W.count, W.cap, W.plain, W.headers, W.region⟩
+theorem Worlds.returned {lag : Nat} {T₀ T T' : TxnCtx} {instr : InstrInfo} {regions : Array RegionDesc} {amb : Nat → Prop} {a b : Memory} (W : Worlds lag T₀ instr regions amb T T' a b) (r : ReturnData) :
+    Worlds lag T₀ instr regions amb { T with returnData := r } { T' with returnData := r } a b := ⟨W.tables.returned r, W.delta, W.count, W.cap, W.plain, W.headers, W.region⟩
+
+theorem Same.imp {σ τ : Type} {P : Plan} {I J : σ → τ → VmState → VmState → Prop} {x : Outcome σ} {y : Outcome τ} (h : Same P I x y) (w : ∀ e e' s t, I e e' s t → J e e' s t) : Same P J x y := by
+  rcases y with ⟨r, t, e'⟩
+  cases r with
+  | ok u => obtain ⟨s, e, h1, h2, h3⟩ := h; exact ⟨s, e, h1, h2, w _ _ _ _ h3⟩
+  | error x => exact h
 
 /-- **A call that invokes nothing** is the same in both. -/
-theorem call_same {T₀ : TxnCtx} {instr : InstrInfo} {regions : Array RegionDesc} {metas : Array AccMeta} {c : Chained regions} {ne : 0 < regions.size} {amb : Nat → Prop} (K : Known T₀ instr regions metas) (F : Layouts f f') {m m' : MemCfg}
+theorem call_same {lag : Nat} {T₀ : TxnCtx} {instr : InstrInfo} {regions : Array RegionDesc} {metas : Array AccMeta} {c : Chained regions} {ne : 0 < regions.size} {amb : Nat → Prop} (K : Known T₀ instr regions metas) (F : Layouts f f') {m m' : MemCfg}
     (lo : m.lowerRodata = m'.lowerRodata) (ga : m.stackGaps = m'.stackGaps) (ol : m.vasAdjust = false) {invoke invoke' : Invoker} {k : U32} (al : alike f' k = true) {s t : VmState} {e e' : InvokeCtx} (v : VmSame (planOf regions c ne) s t)
-    (B : Beside T₀ instr regions (planOf regions c ne) amb e e' s t) : Same (planOf regions c ne) (Beside T₀ instr regions (planOf regions c ne) amb) (syscallHandler f m invoke k s e) (syscallHandler f' m' invoke' k t e') := by
+    (B : Beside lag T₀ instr regions (planOf regions c ne) amb e e' s t) : Same (planOf regions c ne) (fun x x' u v => Beside lag T₀ instr regions (planOf regions c ne) amb x x' u v ∧ Still e x ∧ Still e' x' ∧ Grown t.mem v.mem) (syscallHandler f m invoke k s e) (syscallHandler f' m' invoke' k t e') := by
   unfold syscallHandler
   unfold alike at al
   rw [show syscallByKey f false (UInt32.ofNat k.toNat) = syscallByKey f' false (UInt32.ofNat k.toNat) by unfold syscallByKey; rw [F.registered]]
@@ -154,7 +160,7 @@ theorem call_same {T₀ : TxnCtx} {instr : InstrInfo} {regions : Array RegionDes
     | ok u =>
       obtain ⟨u', s', h, r', st, -⟩ := h
       rw [h]
-      refine ⟨_, _, rfl, ⟨r'.reg, r'.pc, r'.frames, r'.cu, r'.mem⟩, r'.ctx, ?_, ?_, ?_, r'.mem⟩
+      refine ⟨_, _, rfl, ⟨r'.reg, r'.pc, r'.frames, r'.cu, r'.mem⟩, ⟨r'.ctx, ?_, ?_, ?_, r'.mem⟩, st.sctx, st.tctx, st.grown⟩
       · obtain ⟨_, _, h⟩ := st.tctx; rw [h]; exact B.ix
       · obtain ⟨_, _, h⟩ := st.tctx; rw [h]; exact B.regs
       · have W := B.worlds.step K st.grown st.delta r'.mem
@@ -168,15 +174,15 @@ theorem call_same {T₀ : TxnCtx} {instr : InstrInfo} {regions : Array RegionDes
 attribute [local irreducible] syscallHandler
 
 /-- Of a program's calls each is the same in both, or one of those that are left out. -/
-theorem calls_same {T₀ : TxnCtx} {instr : InstrInfo} {regions : Array RegionDesc} {metas : Array AccMeta} (K : Known T₀ instr regions metas) (F : Layouts f f') {l : Elf.Loaded} {c : Chained regions} {ne : 0 < regions.size} {invoke invoke' : Invoker}
-    (v : l.version.stackFrameGaps = false) (k : U32) (s t : VmState) (e e' : InvokeCtx) (sm : VmSame (planOf regions c ne) s t) (B : Beside T₀ instr regions (planOf regions c ne) (fun _ => False) e e' s t) :
-    alike f' k = false ∨ Same (planOf regions c ne) (Beside T₀ instr regions (planOf regions c ne) fun _ => False) (syscallHandler f (l.toProgram f).memCfg invoke k s e) (syscallHandler f' (l.toProgram f').memCfg invoke' k t e') := by
+theorem calls_same {lag : Nat} {T₀ : TxnCtx} {instr : InstrInfo} {regions : Array RegionDesc} {metas : Array AccMeta} (K : Known T₀ instr regions metas) (F : Layouts f f') {l : Elf.Loaded} {c : Chained regions} {ne : 0 < regions.size} {invoke invoke' : Invoker}
+    (v : l.version.stackFrameGaps = false) (k : U32) (s t : VmState) (e e' : InvokeCtx) (sm : VmSame (planOf regions c ne) s t) (B : Beside lag T₀ instr regions (planOf regions c ne) (fun _ => False) e e' s t) :
+    alike f' k = false ∨ Same (planOf regions c ne) (Beside lag T₀ instr regions (planOf regions c ne) fun _ => False) (syscallHandler f (l.toProgram f).memCfg invoke k s e) (syscallHandler f' (l.toProgram f').memCfg invoke' k t e') := by
   have pr := F.program l
   have v' : (l.toProgram f').version.stackFrameGaps = false := v
   cases al : alike f' k with
   | false => exact .inl rfl
   | true =>
-    refine .inr (call_same K F ?_ ?_ ?_ al sm B)
+    refine .inr ((call_same K F ?_ ?_ ?_ al sm B).imp fun _ _ _ _ h => h.1)
     · rw [pr]; rfl
     · rw [pr]; simp only [older, Program.memCfg, Program.stackGaps, v', Bool.false_and]
     · rw [pr]; rfl
@@ -227,18 +233,28 @@ theorem tables_eq {T T' : TxnCtx} (h : Tables (fun _ => False) T T') (d : T.resi
   simp only at h1 h2 h3 h4 h5 h6 a d
   subst h1; subst h2; subst h3; subst h4; subst h5; subst h6; subst a; subst d; rfl
 
+/-- What the runtime has when it took over what the program left: `T` is the older table before that, `T'` today's when the runtime looked, and `U` and `U'` the tables afterwards. -/
+structure Taken (lag : Nat) (instr : InstrInfo) (amb : Nat → Prop) (T T' U U' : TxnCtx) : Prop where
+  tables : Tables amb U U'
+  slack : U.resizeDelta + lag = U'.resizeDelta
+  cap : U'.resizeDelta ≤ maxAccountDataAllocsPerTxn
+  kin : Kin T' U'
+  tame : ∀ (k : Nat) (x y : Account), T'.accounts[k]? = some x → U'.accounts[k]? = some y → Tame (T'.programKey? instr) (Writes instr k) x y
+  /-- The older runtime changes no account that the instruction does not name. -/
+  rest : ∀ k, (∀ j, j < instr.accounts.size → Fresh instr j → idxOf instr j ≠ k) → U.accounts[k]? = T.accounts[k]?
+
 /-- **What the program left is taken over the same**, when it returned zero. -/
-theorem back_same {t T T' : TxnCtx} {instr : InstrInfo} {metas : Array AccMeta} {sr sr' : Serialized} {c : Chained sr'.regions} {ne : 0 < sr'.regions.size} (K : Known t instr sr'.regions metas) (F : Layouts f f') (res : Resolves t instr)
+theorem back_same {lag : Nat} {amb : Nat → Prop} {t T T' : TxnCtx} {instr : InstrInfo} {metas : Array AccMeta} {sr sr' : Serialized} {c : Chained sr'.regions} {ne : 0 < sr'.regions.size} (K : Known t instr sr'.regions metas) (F : Layouts f f') (res : Resolves t instr)
     {S : Shape} {L : ByteArray} (M : MappedOk t instr L S sr') (hr : sr.regions = #[wholeRegion sr.buffer.size]) (hs : sr.buffer.size = L.size)
     (hp : ∀ j, j < instr.accounts.size → sr.preLens.getD j 0 = legacyPreLen t instr j) (hp' : ∀ j, j < instr.accounts.size → sr'.preLens.getD j 0 = legacyPreLen t instr j) {a b : Memory} (C : Cut (planOf sr'.regions c ne) a b)
-    (en : (planOf sr'.regions c ne).end_ = L.size) (W : Worlds t instr sr'.regions (fun _ => False) T T' a b) :
+    (en : (planOf sr'.regions c ne).end_ = L.size) (W : Worlds lag t instr sr'.regions amb T T' a b) (away : ∀ j, j < instr.accounts.size → ¬ amb (idxOf instr j)) :
     let o := deserializeParameters (.ofFeatures f) (pullAccounts sr.regions instr T a) instr false sr.preLens (sr.bufferAfter a.input)
     let o' := deserializeParameters (.ofFeatures f') (pullAccounts sr'.regions instr T' b) instr false sr'.preLens (sr'.bufferAfter b.input)
-    o'.1 = .error .maxAccountsDataAllocationsExceeded ∨ (o.1 = o'.1 ∧ (o'.1 = .ok () → o.2 = o'.2)) := by
+    o'.1 = .error .maxAccountsDataAllocationsExceeded ∨ (o.1 = o'.1 ∧ (o'.1 = .ok () → Taken lag instr amb T (pullAccounts sr'.regions instr T' b) o.2 o'.2)) := by
   intro o o'
   have n : sr'.regions.size = b.input.size := C.count.symm
   have pulled := W.pulled K n
-  have P := W.pull K n fun _ _ => id
+  have P := W.pull K n away
   have pa : pullAccounts sr.regions instr T a = T := by
     unfold pullAccounts
     rw [hr, C.one, ← Array.foldl_toList, show (#[wholeRegion sr.buffer.size].zip #[(planOf sr'.regions c ne).whole (a.bytes (.input 0))]).toList = [(wholeRegion sr.buffer.size, (planOf sr'.regions c ne).whole (a.bytes (.input 0)))] by simp]
@@ -296,9 +312,9 @@ theorem back_same {t T T' : TxnCtx} {instr : InstrInfo} {metas : Array AccMeta} 
           exact s1 k c
         · rw [Cpi.get_append _ _ _ (by simp only [ByteArray.size_extract, Path.zeros_size]; omega), ite_eq_right (by simp only [ByteArray.size_extract]; omega), Cpi.get_zeros]
           exact s2 k (by omega) (by omega)
-  have G : Reading instr sr'.regions (Loose (fun _ => False) instr T') (fun j => (acctOf (pullAccounts sr'.regions instr T' b) instr j).data) 0 #[] T (pullAccounts sr'.regions instr T' b) := by
-    refine ⟨?_, fun k => ⟨fun h => by simp at h, fun ⟨j, h, _⟩ => absurd h (Nat.not_lt_zero j)⟩, fun j _ hj fj => ?_⟩
-    · have : (fun k => Loose (fun _ => False) instr T' k ∧ ¬ k ∈ (#[] : Array Nat)) = Loose (fun _ => False) instr T' := by funext k; simp
+  have G : Reading lag instr sr'.regions T (pullAccounts sr'.regions instr T' b) (Loose amb instr T') (fun j => (acctOf (pullAccounts sr'.regions instr T' b) instr j).data) 0 #[] T (pullAccounts sr'.regions instr T' b) := by
+    refine ⟨?_, fun k => ⟨fun h => by simp at h, fun ⟨j, h, _⟩ => absurd h (Nat.not_lt_zero j)⟩, fun j _ hj fj => ?_, fun _ _ => ⟨rfl, rfl⟩, .refl _, fun k x y hx hy => by rw [hx] at hy; cases hy; exact .refl _ _ _⟩
+    · have : (fun k => Loose amb instr T' k ∧ ¬ k ∈ (#[] : Array Nat)) = Loose amb instr T' := by funext k; simp
       rw [this]; exact P
     · obtain ⟨m, h, d, r, rh, p, x1, x2, x3, x4, x5⟩ := here j hj fj
       exact ⟨_, x4, rfl⟩
@@ -320,31 +336,31 @@ theorem back_same {t T T' : TxnCtx} {instr : InstrInfo} {metas : Array AccMeta} 
     obtain ⟨u', U, h, seen, R⟩ := key
     rw [oe, h]
     refine .inr ⟨rfl, fun _ => ?_⟩
-    have none_ : (fun k => Loose (fun _ => False) instr T' k ∧ ¬ k ∈ seen) = fun _ => False := by
-      funext k
-      simp only [eq_iff_iff, iff_false, not_and, Decidable.not_not]
-      rintro (h | ⟨j, hj, fj, e, -⟩)
-      · exact h.elim
-      · exact (R.seen k).2 ⟨j, hj, fj, e⟩
     have Q := R.pair
-    rw [none_] at Q
-    refine tables_eq Q.same ?_
-    have := Q.count
-    have sm : tableSum instr sr'.regions U = tableSum instr sr'.regions U' := by
-      unfold tableSum; congr 1; refine List.map_congr_left fun d _ => ?_
-      cases d.account with
-      | none => rfl
-      | some j =>
-        dsimp only [acctOf]
-        cases hx : U'.accounts[idxOf instr j]? with
-        | none => rw [Array.getElem?_eq_none (by rw [Q.same.size]; exact Array.getElem?_eq_none_iff.1 hx)]
-        | some x' =>
-          obtain ⟨x, hx1⟩ := Q.same.get hx
-          rw [hx1]
-          simp only [Option.getD_some]
-          rw [(Q.same.acct _ _ _ hx1 hx).2.2.2 id]
-    show U.resizeDelta = U'.resizeDelta
-    omega
+    have all_ : ∀ j, j < instr.accounts.size → Fresh instr j → ¬ (Loose amb instr T' (idxOf instr j) ∧ ¬ idxOf instr j ∈ seen) := fun j hj fj h => h.2 ((R.seen _).2 ⟨j, hj, fj, rfl⟩)
+    refine ⟨Q.same.weaken fun k x x' _ _ l => .inl ?_, ?_, Q.cap, R.kin, R.tame, fun k no => (R.rest k fun m => ?_).2⟩
+    · rcases l.1 with h | ⟨j, hj, fj, rfl, -⟩
+      · exact h
+      · exact (all_ j hj fj l).elim
+    · have := Q.count
+      have sm : tableSum instr sr'.regions U = tableSum instr sr'.regions U' := by
+        unfold tableSum; congr 1; refine List.map_congr_left fun d hd => ?_
+        cases hc : d.account with
+        | none => rfl
+        | some j =>
+          obtain ⟨k, hk⟩ := List.mem_iff_getElem?.1 hd
+          rw [Array.getElem?_toList] at hk
+          rcases K.table.of_ k d hk with y | ⟨j', m, h', hj, fj, -, p, -⟩
+          · rw [y.2.1] at hc; cases hc
+          · obtain rfl : j' = j := by have := p.dataOf.2.1; rw [hc] at this; exact (Option.some.inj this).symm
+            obtain ⟨x', hx'⟩ := Q.there j' hj fj
+            obtain ⟨x, hx⟩ := Q.same.get hx'
+            dsimp only
+            rw [get_acct hx, get_acct hx', (Q.same.acct _ _ _ hx hx').2.2.2 (all_ j' hj fj)]
+      show U.resizeDelta + (lag : Int) = U'.resizeDelta
+      omega
+    · obtain ⟨j, hj, fj, e⟩ := (R.seen k).1 m
+      exact no j hj fj e
 
 /-- What the older loader's loop has when it comes to place `i`. -/
 structure Notes (t : TxnCtx) (instr : InstrInfo) (i : Nat) (st : Serialize.St × Array AccMeta × Array Nat) : Prop where
@@ -512,6 +528,60 @@ theorem failed_same {env env' : ExecEnv} (dep : env.features.active .deplete_cu_
     | _ => simp only [none_, dep, cu]; exact ⟨rfl, rfl, fun h => by cases h⟩
   | _ => simp only [none_, dep, cu]; exact ⟨rfl, rfl, fun h => by cases h⟩
 
+/-- **When a program begins**, its regions have what the accounts have. The older table `T` may be that of a program that another invoked: it has older data for the accounts in `L`, which are not this program's, and counts less growth. -/
+theorem start_worlds {lag : Nat} {L : Nat → Prop} {T T' : TxnCtx} {instr : InstrInfo} {sr : Serialized} {B : ByteArray} {S : Shape} (Tb : Table T' instr instr.accounts.size sr.regions sr.metas) (M : MappedOk T' instr B S sr) (res : Resolves T' instr)
+    (tb : Tables L T T') (away : ∀ j, j < instr.accounts.size → ¬ L (idxOf instr j)) (behind : T.resizeDelta + lag = T'.resizeDelta)
+    (grew : T'.resizeDelta ≤ maxAccountDataAllocsPerTxn) {a b : Memory} (ha : a.resizeDelta = T.resizeDelta) (hb : b.input = sr.inputRegions T' instr) (hd : b.resizeDelta = T'.resizeDelta) : Worlds lag T' instr sr.regions L T T' a b := by
+  have there : ∀ j m h d, j < instr.accounts.size → Fresh instr j → Placed T' instr sr.regions j m h d → ∃ (r : InputRegion) (x x' : Account), b.input[m + 1]? = some r ∧ T.accounts[idxOf instr j]? = some x ∧ T'.accounts[idxOf instr j]? = some x' ∧
+      r.writable = (T'.canDataBeChanged instr j).isOk ∧ r.data = x'.data ∧ x.data = x'.data := fun j m h d hj f p => by
+    obtain ⟨hk, e⟩ := Array.getElem?_eq_some_iff.1 p.data
+    obtain ⟨x', hx'⟩ := Option.isSome_iff_exists.1 (res j hj f).1
+    have hx' : T'.accounts[idxOf instr j]? = some x' := hx'
+    obtain ⟨x, hx⟩ := tb.get hx'
+    have ia : T'.instrAccount? instr j = some x' := instrAccount_of hj hx'
+    refine ⟨_, x, x', by rw [hb]; simp only [Serialized.inputRegions, Array.getElem?_map, p.data, Option.map_some]; rfl, hx, hx', p.dataOf.2.2, ?_, (tb.acct _ _ _ hx hx').2.2.2 (away j hj)⟩
+    simp only [p.dataOf.1, p.dataOf.2.1, Option.bind_some, ia, ite_true]
+  refine ⟨tb.weaken fun _ _ _ _ _ l => .inl (.inl l), ha, ?_, by rw [hd]; exact grew, fun k d r h1 h2 no => ?_, fun k d r h1 h2 no => ?_, fun j m h d hj f p => ?_⟩
+  · have : tableSum instr sr.regions T = total b := by
+      unfold tableSum total
+      congr 1
+      rw [hb]
+      apply List.ext_getElem? fun k => ?_
+      simp only [List.getElem?_map, Array.getElem?_toList]
+      cases hd : sr.regions[k]? with
+      | none =>
+        rw [Array.getElem?_eq_none (xs := sr.inputRegions T' instr) (by have := Array.getElem?_eq_none_iff.1 hd; simpa [Serialized.inputRegions] using this)]; rfl
+      | some d =>
+        have hk := (Array.getElem?_eq_some_iff.1 hd).1
+        rcases Tb.of_ k d hd with x | ⟨j, m, h, hj, f, e, p, -⟩
+        · have hk' : k < (sr.inputRegions T' instr).size := by simpa [Serialized.inputRegions] using hk
+          rw [Array.getElem?_eq_getElem hk']
+          simp only [Option.map_some, x.2.1, Option.some.injEq]
+          rw [(inputRegions_get sr T' instr k hk').2.1, (M.regs k hk).size]
+          obtain ⟨_, e⟩ := Array.getElem?_eq_some_iff.1 hd; rw [e]
+        · obtain ⟨r, a, a', g1, g2, g2', -, g3, g4⟩ := there j m h d hj f p
+          rw [hb] at g1
+          rw [e, g1]
+          simp only [Option.map_some, p.dataOf.2.1, Option.some.injEq]
+          show (acctOf T instr j).data.size = _
+          rw [get_acct g2, g3, g4]
+    rw [this, hd]; omega
+  · have hk := (Array.getElem?_eq_some_iff.1 h1).1
+    rw [hb] at h2
+    obtain ⟨hk', e⟩ := Array.getElem?_eq_some_iff.1 h2
+    rw [← e, (inputRegions_get sr T' instr k hk').2.1, (M.regs k hk).size]
+    obtain ⟨_, e⟩ := Array.getElem?_eq_some_iff.1 h1; rw [e]
+  · rw [hb] at h2
+    obtain ⟨hk', e⟩ := Array.getElem?_eq_some_iff.1 h2
+    obtain ⟨_, e'⟩ := Array.getElem?_eq_some_iff.1 h1
+    rw [← e, (inputRegions_get sr T' instr k hk').2.2.2, e']
+    rcases Tb.of_ k d h1 with x | ⟨_, _, _, _, _, _, p, -⟩
+    · exact x.2.2.1
+    · rw [p.dataOf.2.1] at no; cases no
+  · obtain ⟨r, x, x', g1, g2, g2', g3, g4, g5⟩ := there j m h d hj f p
+    refine ⟨r, x', g1, g2', g3, fun _ => g4, ?_⟩
+    rw [get_acct g2, g4, g5]; exact Nat.le_refl _
+
 /-- **One run in Solana's present account layout is the same run in the older one**, or it leaves its accounts, or the transaction's accounts grew as much as they may, or it makes one of the calls that are left out. -/
 theorem same_outcome_across_layouts {invoke invoke' : Invoker} {env : ExecEnv} (F : Layouts env.features f') {t : TxnCtx} {instr : InstrInfo} (R : Ready t instr) (cu : Nat) {l : Elf.Loaded} (v : l.version.stackFrameGaps = false) :
     let now : ExecEnv := { env with features := f' }
@@ -543,8 +613,8 @@ theorem same_outcome_across_layouts {invoke invoke' : Invoker} {env : ExecEnv} (
   · simp only [h1, h2, ite_true, ite_false]; exact .inr (.inr (.inr ⟨rfl, rfl, fun h => by cases h⟩))
   simp only [h1, h2, ite_false]
   have s0 := start (cu - heapCost env.heapSize)
-  have H := calls_same K F (l := l) (c := M.chained) (ne := M.nonempty) (invoke := invoke) (invoke' := invoke') v
-  have key := run_same (P := planOf sr₂.regions M.chained M.nonempty) (q := l.toProgram f') v (I := Beside t instr sr₂.regions (planOf sr₂.regions M.chained M.nonempty) fun _ => False)
+  have H := calls_same (lag := 0) K F (l := l) (c := M.chained) (ne := M.nonempty) (invoke := invoke) (invoke' := invoke') v
+  have key := run_same (P := planOf sr₂.regions M.chained M.nonempty) (q := l.toProgram f') v (I := Beside 0 t instr sr₂.regions (planOf sr₂.regions M.chained M.nonempty) fun _ => False)
     (hs := syscallHandler env.features (l.toProgram env.features).memCfg invoke) (ht := syscallHandler f' (l.toProgram f').memCfg invoke') (allow := fun _ => true) (E := fun k _ _ => alike f' k = false)
     (by unfold Program.callsOnly; simp only [Bool.or_true]; refine Array.all_eq_true.2 fun _ _ => ?_; split <;> rfl)
     (fun B v st => ⟨B.ctx, B.ix, B.regs, B.worlds.step K st.grown st.delta v.mem, v.mem⟩) (fun _ B => ⟨B.ctx, B.ix, B.regs, B.worlds, B.cut⟩)
@@ -581,65 +651,16 @@ theorem same_outcome_across_layouts {invoke invoke' : Invoker} {env : ExecEnv} (
           have := s0.mem.long
           rw [← this]
           simp [Memory.bytes, startVm, Program.initState, inp, wholeInput, buf]
-        have k := back_same (c := M.chained) (ne := M.nonempty) K F res M regs (by rw [buf]) pre pre' sm.mem en B.worlds
+        have k := back_same (c := M.chained) (ne := M.nonempty) K F res M regs (by rw [buf]) pre pre' sm.mem en B.worlds fun _ _ => id
         dsimp only at k
         rcases k with k | ⟨k1, k2⟩
         · refine .inr (.inl ?_)
           rw [show (SerializeCfg.ofFeatures now.features) = .ofFeatures f' from rfl, k]; rfl
-        · refine .inr (.inr (.inr ⟨by rw [show (SerializeCfg.ofFeatures now.features) = .ofFeatures f' from rfl, k1]; rfl, sm.cu, fun h => k2 (Completion.ofExcept_ok.1 h)⟩))
+        · refine .inr (.inr (.inr ⟨by rw [show (SerializeCfg.ofFeatures now.features) = .ofFeatures f' from rfl, k1]; rfl, sm.cu, fun h => by
+            have T := k2 (Completion.ofExcept_ok.1 h)
+            exact tables_eq T.tables (by have := T.slack; rw [Int.natCast_zero, Int.add_zero] at this; exact this)⟩))
   · refine ⟨⟨rfl, rfl, rfl, rfl, rfl, F.rest, mets, rfl, rfl, rfl, rfl⟩, rfl, rfl, ?_, s0.mem⟩
-    -- Nothing has happened yet: the accounts have what their regions have.
-    have there : ∀ j m h d, j < instr.accounts.size → Fresh instr j → Placed t instr sr₂.regions j m h d → ∃ (r : InputRegion) (a : Account), (sr₂.inputRegions t instr)[m + 1]? = some r ∧ t.accounts[idxOf instr j]? = some a ∧
-        r.writable = (t.canDataBeChanged instr j).isOk ∧ r.data = a.data := fun j m h d hj f p => by
-      obtain ⟨hk, e⟩ := Array.getElem?_eq_some_iff.1 p.data
-      obtain ⟨x, hx⟩ := Option.isSome_iff_exists.1 (res j hj f).1
-      have hx : t.accounts[idxOf instr j]? = some x := hx
-      have ia : t.instrAccount? instr j = some x := instrAccount_of hj hx
-      refine ⟨_, x, by simp only [Serialized.inputRegions, Array.getElem?_map, p.data, Option.map_some]; rfl, hx, p.dataOf.2.2, ?_⟩
-      simp only [p.dataOf.1, p.dataOf.2.1, Option.bind_some, ia, ite_true]
-    refine ⟨⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, fun k a a' h1 h2 => ?_⟩, rfl, ?_, grew, fun k d r h1 h2 no => ?_, fun k d r h1 h2 no => ?_, fun j m h d hj f p => ?_⟩
-    · have h1 : t.accounts[k]? = some a := h1
-      have h2 : t.accounts[k]? = some a' := h2
-      rw [h1] at h2; cases h2; exact ⟨rfl, rfl, rfl, fun _ => rfl⟩
-    · show t.resizeDelta - _ = t.resizeDelta - _
-      congr 2
-      unfold tableSum total
-      congr 1
-      show _ = ((sr₂.inputRegions t instr).toList.map _)
-      apply List.ext_getElem? fun k => ?_
-      simp only [List.getElem?_map, Array.getElem?_toList]
-      cases hd : sr₂.regions[k]? with
-      | none =>
-        rw [Array.getElem?_eq_none (xs := sr₂.inputRegions t instr) (by have := Array.getElem?_eq_none_iff.1 hd; simpa [Serialized.inputRegions] using this)]; rfl
-      | some d =>
-        have hk := (Array.getElem?_eq_some_iff.1 hd).1
-        rcases T.of_ k d hd with x | ⟨j, m, h, hj, f, e, p, -⟩
-        · have hk' : k < (sr₂.inputRegions t instr).size := by simpa [Serialized.inputRegions] using hk
-          rw [Array.getElem?_eq_getElem hk']
-          simp only [Option.map_some, x.2.1, Option.some.injEq]
-          rw [(inputRegions_get sr₂ t instr k hk').2.1, (M.regs k hk).size]
-          obtain ⟨_, e⟩ := Array.getElem?_eq_some_iff.1 hd; rw [e]
-        · obtain ⟨r, a, g1, g2, -, g3⟩ := there j m h d hj f p
-          rw [e, g1]
-          simp only [Option.map_some, p.dataOf.2.1, Option.some.injEq]
-          show (acctOf t instr j).data.size = _
-          rw [get_acct g2, g3]
-    · have hk := (Array.getElem?_eq_some_iff.1 h1).1
-      have h2 : (sr₂.inputRegions t instr)[k]? = some r := h2
-      obtain ⟨hk', e⟩ := Array.getElem?_eq_some_iff.1 h2
-      rw [← e, (inputRegions_get sr₂ t instr k hk').2.1, (M.regs k hk).size]
-      obtain ⟨_, e⟩ := Array.getElem?_eq_some_iff.1 h1; rw [e]
-    · have h2 : (sr₂.inputRegions t instr)[k]? = some r := h2
-      obtain ⟨hk', e⟩ := Array.getElem?_eq_some_iff.1 h2
-      obtain ⟨_, e'⟩ := Array.getElem?_eq_some_iff.1 h1
-      rw [← e, (inputRegions_get sr₂ t instr k hk').2.2.2, e']
-      rcases T.of_ k d h1 with x | ⟨_, _, _, _, _, _, p, -⟩
-      · exact x.2.2.1
-      · rw [p.dataOf.2.1] at no; cases no
-    · obtain ⟨r, a, g1, g2, g3, g4⟩ := there j m h d hj f p
-      refine ⟨r, a, g1, g2, g3, fun _ => g4, ?_⟩
-      show (acctOf t instr j).data.size ≤ _
-      rw [get_acct g2, g4]; exact Nat.le_refl _
+    exact start_worlds T M res ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, fun k a a' h1 h2 => by rw [h1] at h2; cases h2; exact ⟨rfl, rfl, rfl, fun _ => rfl⟩⟩ (fun _ _ => id) (by rw [Int.natCast_zero, Int.add_zero]) grew rfl rfl rfl
 
 /-- **A success today is the same success in the older layout.** -/
 theorem success_is_the_older_success {invoke invoke' : Invoker} {env : ExecEnv} (F : Layouts env.features f') {t : TxnCtx} {instr : InstrInfo} (R : Ready t instr) (cu : Nat) {l : Elf.Loaded} (v : l.version.stackFrameGaps = false)

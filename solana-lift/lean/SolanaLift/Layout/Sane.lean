@@ -29,9 +29,9 @@ theorem Sane.same {T U : TxnCtx} (h : Sane T) (a : U.accounts = T.accounts) (k :
   ⟨by rw [a]; exact h.sizes, by rw [a]; exact h.flagged, by rw [a, k, c]; exact h.told⟩
 
 /-- A program that has none of the runtime's keys keeps that. -/
-theorem Sane.tame {T U : TxnCtx} (h : Sane T) (kin : Kin T U) {prog : Option Pubkey} (no : ∀ p, prog = some p → ¬ Keeper p) (t : ∀ (k : Nat) (x y : Account), T.accounts[k]? = some x → U.accounts[k]? = some y → Tame prog x y) : Sane U := by
+theorem Sane.tame {T U : TxnCtx} (h : Sane T) (kin : Kin T U) {prog : Option Pubkey} {w : Nat → Prop} (no : ∀ p, prog = some p → ¬ Keeper p) (t : ∀ (k : Nat) (x y : Account), T.accounts[k]? = some x → U.accounts[k]? = some y → Tame prog (w k) x y) : Sane U := by
   have back : ∀ (k : Nat) (y : Account), U.accounts[k]? = some y → ∃ x, T.accounts[k]? = some x := fun k y hy => ⟨_, Array.getElem?_eq_getElem (by rw [← kin.size]; exact (Array.getElem?_eq_some_iff.1 hy).1)⟩
-  have kept : ∀ (k : Nat) (x y : Account), T.accounts[k]? = some x → U.accounts[k]? = some y → Keeper x.owner → y.data = x.data ∧ y.owner = x.owner := fun k x y hx hy kp => (t k x y hx hy).owned.resolve_right fun e => no _ e kp
+  have kept : ∀ (k : Nat) (x y : Account), T.accounts[k]? = some x → U.accounts[k]? = some y → Keeper x.owner → y.data = x.data ∧ y.owner = x.owner := fun k x y hx hy kp => (t k x y hx hy).owned.resolve_right fun e => no _ e.1 kp
   refine ⟨fun k y hy => ?_, fun k y hy e => ?_, fun k y hk hy => ?_⟩
   · obtain ⟨x, hx⟩ := back k y hy
     rcases (t k x y hx hy).size with s | s
@@ -46,6 +46,11 @@ theorem Sane.tame {T U : TxnCtx} (h : Sane T) (kin : Kin T U) {prog : Option Pub
     obtain ⟨d, o⟩ := kept k x y hx hy kp
     rw [o, d, kin.current]; exact ⟨kp, m⟩
 
+/-- What is executable, and what may not be written, stays as it is. -/
+theorem Tame.rests {instr : InstrInfo} {prog : Option Pubkey} {k : Nat} {x y : Account} (t : Tame prog (Writes instr k) x y) (no : ∀ p, prog = some p → ¬ Keeper p) (c : Writes instr k → Keeper x.owner) : y.data = x.data ∧ y.owner = x.owner ∧ y.executable = x.executable := by
+  obtain ⟨a, b⟩ := t.owned.resolve_right fun e => no _ e.1 (c e.2)
+  exact ⟨a, b, t.flag⟩
+
 /-- No account's region is longer than an account may be. -/
 def Roomy (regions : Array RegionDesc) (b : Memory) : Prop := ∀ (k : Nat) (d : RegionDesc) (r : InputRegion) (j : Nat), regions[k]? = some d → b.input[k]? = some r → d.account = some j → r.data.size ≤ maxPermittedDataLength
 
@@ -57,14 +62,14 @@ theorem Roomy.step {regions : Array RegionDesc} {b b' : Memory} (h : Roomy regio
   · exact e
 
 section
-variable {instr : InstrInfo} {regions : Array RegionDesc} {metas : Array AccMeta} {amb L : Nat → Prop} {T T' T₀ : TxnCtx} {a b : Memory}
+variable {instr : InstrInfo} {regions : Array RegionDesc} {metas : Array AccMeta} {lag : Nat} {amb L : Nat → Prop} {T T' T₀ : TxnCtx} {a b : Memory}
 
 /-- **When the runtime looks**, an account has what its region has, and the program may change the same ones as before. -/
-theorem Worlds.looked (K : Known T₀ instr regions metas) (W : Worlds T₀ instr regions amb T T' a b) (n : regions.size = b.input.size) :
+theorem Worlds.looked (K : Known T₀ instr regions metas) (W : Worlds lag T₀ instr regions amb T T' a b) (n : regions.size = b.input.size) :
     (∀ j m h d (r : InputRegion) (x : Account), j < instr.accounts.size → Fresh instr j → Placed T₀ instr regions j m h d → b.input[m + 1]? = some r → (pullAccounts regions instr T' b).accounts[idxOf instr j]? = some x →
       r.data = x.data ∧ (pullAccounts regions instr T' b).canDataBeChanged instr j = T'.canDataBeChanged instr j) ∧
     Kin T' (pullAccounts regions instr T' b) ∧
-    (Roomy regions b → ∀ (k : Nat) (x y : Account), T'.accounts[k]? = some x → (pullAccounts regions instr T' b).accounts[k]? = some y → Tame (T'.programKey? instr) x y) := by
+    (Roomy regions b → ∀ (k : Nat) (x y : Account), T'.accounts[k]? = some x → (pullAccounts regions instr T' b).accounts[k]? = some y → Tame (T'.programKey? instr) (Writes instr k) x y) := by
   have I := W.pulled K n
   generalize pullAccounts regions instr T' b = U at I
   obtain ⟨f1, -, -, -, f5, -, -, f8⟩ := I.fields
@@ -90,12 +95,12 @@ theorem Worlds.looked (K : Known T₀ instr regions metas) (W : Worlds T₀ inst
         rw [hw] at w
         cases hc : T'.canDataBeChanged instr j with
         | error e => rw [hc] at w; cases w
-        | ok u => exact .inr (owned_key hj hx (TxnCtx.canDataBeChanged_ok hc).2)
+        | ok u => exact .inr ⟨owned_key hj hx (TxnCtx.canDataBeChanged_ok hc).2, j, hj, (TxnCtx.canDataBeChanged_ok hc).1, rfl⟩
     · rw [I.rest k fun j hj fj e => c ⟨j, hj, fj, e⟩, hx] at hy
-      cases hy; exact .refl _ _
+      cases hy; exact .refl _ _ _
 
 /-- The older runtime counts no more growth than today's. -/
-theorem Pair.lag (K : Known T₀ instr regions metas) (P : Pair instr regions L T T') : T.resizeDelta ≤ T'.resizeDelta := by
+theorem Pair.behind (K : Known T₀ instr regions metas) (P : Pair lag instr regions L T T') : T.resizeDelta ≤ T'.resizeDelta := by
   have le : tableSum instr regions T ≤ tableSum instr regions T' := by
     refine sum_le _ fun d hd => ?_
     cases hc : d.account with
@@ -128,7 +133,9 @@ structure Followed (instr : InstrInfo) (L : Nat → Prop) (U U' : TxnCtx) (o o' 
   slack : o'.txn.resizeDelta - o.txn.resizeDelta = U'.resizeDelta - U.resizeDelta
   cap : o'.txn.resizeDelta ≤ maxAccountDataAllocsPerTxn
   /-- An account that it could not write has its data and its owner afterwards, and so has an executable one. -/
-  still : ∀ k, (∀ j, j < instr.accounts.size → (instr.accounts.getD j default).isWritable = true → idxOf instr j = k → ∃ x, U'.accounts[k]? = some x ∧ x.executable = true) → Rests U o.txn k ∧ Rests U' o'.txn k
+  still : ∀ k, (Writes instr k → ∃ x, U'.accounts[k]? = some x ∧ x.executable = true) → Rests U' o'.txn k
+  /-- The older runtime does nothing to an account that was not given to it. -/
+  rest : ∀ k, (∀ j, j < instr.accounts.size → idxOf instr j ≠ k) → o.txn.accounts[k]? = U.accounts[k]?
   sane : Sane o'.txn
 
 /-- **What goes through today goes through in the older layout, and leaves the same**, unless `Out` holds of the instruction. In the older layout the accounts in `L` have older data: they are of programs that wait for this one, and are not
@@ -137,5 +144,5 @@ def Follows (Out : TxnCtx → InstrInfo → Nat → Prop) (invoke invoke' : Invo
   ∀ (L : Nat → Prop) (instr : InstrInfo) (cu : Nat) (U U' : TxnCtx), Tables L U U' → (∀ j, j < instr.accounts.size → ¬ L (idxOf instr j)) → U.resizeDelta ≤ U'.resizeDelta → U'.resizeDelta ≤ maxAccountDataAllocsPerTxn → Sane U' → Named U' instr →
     (invoke' U' instr cu).result = .ok () → Out U' instr cu ∨ Followed instr L U U' (invoke U instr cu) (invoke' U' instr cu)
 
-#assert_std_axioms Sane.tame Worlds.looked Pair.lag
+#assert_std_axioms Sane.tame Worlds.looked Pair.behind
 end SolanaLift.Layout

@@ -88,73 +88,11 @@ theorem lamports_get {instr : InstrInfo} {T U : TxnCtx} {j n : Nat} {x : Account
       · cases h; rw [set_get e, ite_eq_left rfl]
 
 section
-variable {T₀ : TxnCtx} {instr : InstrInfo} {regions : Array RegionDesc} {metas : Array AccMeta} {f f' : FeatureSet} {ch : Chained regions} {ne : 0 < regions.size} {s t : SysState}
+variable {T₀ : TxnCtx} {instr : InstrInfo} {regions : Array RegionDesc} {metas : Array AccMeta} {lag : Nat} {f f' : FeatureSet} {ch : Chained regions} {ne : 0 < regions.size} {s t : SysState}
 
 /-- The two states with other accounts are related, if the tables are. -/
 theorem Rel.with_txn {P : Plan} (r : Rel P s t) {L : Nat → Prop} {T T' : TxnCtx} (h : Tables L T T') : Rel P (at_ s 0 T s.vm.mem) (at_ t 0 T' t.vm.mem) :=
   { r with cu := rfl, ctx := { r.ctx with keys := h.keys, returnData := h.returnData, stack := h.stack, trace := h.trace } }
-
-/-! ### What becomes of today's accounts -/
-
-/-- The same transaction, but for what its accounts have. -/
-structure Kin (T U : TxnCtx) : Prop where
-  keys : U.keys = T.keys
-  current : U.currentIdx = T.currentIdx
-  size : U.accounts.size = T.accounts.size
-
-theorem Kin.refl (T : TxnCtx) : Kin T T := ⟨rfl, rfl, rfl⟩
-theorem Kin.trans {T U V : TxnCtx} (h : Kin T U) (g : Kin U V) : Kin T V := ⟨g.keys.trans h.keys, g.current.trans h.current, g.size.trans h.size⟩
-theorem Kin.program {T U : TxnCtx} (h : Kin T U) (instr : InstrInfo) : U.programKey? instr = T.programKey? instr := by simp only [TxnCtx.programKey?, h.keys]
-
-/-- **What the program `prog` may make of an account** `x`: only its owner changes its data or its owner, and nobody makes it longer than an account may be. -/
-structure Tame (prog : Option Pubkey) (x y : Account) : Prop where
-  flag : y.executable = x.executable
-  size : y.data.size = x.data.size ∨ y.data.size ≤ maxPermittedDataLength
-  owned : (y.data = x.data ∧ y.owner = x.owner) ∨ prog = some x.owner
-
-theorem Tame.refl (prog : Option Pubkey) (x : Account) : Tame prog x x := ⟨rfl, .inl rfl, .inl ⟨rfl, rfl⟩⟩
-theorem Tame.trans {prog : Option Pubkey} {x y z : Account} (h : Tame prog x y) (g : Tame prog y z) : Tame prog x z :=
-  ⟨g.flag.trans h.flag, by rcases g.size with a | a; rcases h.size with b | b; exact .inl (a.trans b); exact .inr (by omega); exact .inr a, by
-    rcases h.owned with ⟨a, b⟩ | a
-    · rcases g.owned with ⟨c, d⟩ | c
-      · exact .inl ⟨c.trans a, d.trans b⟩
-      · exact .inr (by rw [c, b])
-    · exact .inr a⟩
-
-theorem owned_key {instr : InstrInfo} {T : TxnCtx} {j : Nat} {x : Account} (hj : j < instr.accounts.size) (e : T.accounts[idxOf instr j]? = some x) (h : T.isOwnedByCurrentProgram instr j = true) : T.programKey? instr = some x.owner := by
-  rw [owned_eq hj e] at h
-  cases hk : T.programKey? instr with
-  | none => rw [hk] at h; cases h
-  | some k => rw [hk] at h; simp only [decide_eq_true_eq] at h; rw [h]
-
-theorem kin_set (T : TxnCtx) (k : Nat) (x : Account) : Kin T (T.setAccount k x) := ⟨rfl, rfl, by simp [TxnCtx.setAccount]⟩
-
-theorem lamports_kin {instr : InstrInfo} {T U : TxnCtx} {j n : Nat} {x : Account} (hj : j < instr.accounts.size) (e : T.accounts[idxOf instr j]? = some x) (h : T.setLamports instr j n = .ok U) : Kin T U := by
-  rw [(TxnCtx.setLamports_ok (idx := idxOf instr j) (a := x) (by rw [instrAcct_eq hj, e]; rfl) h).2.2]
-  split
-  · exact .refl T
-  · exact kin_set _ _ _
-
-theorem length_kin {instr : InstrInfo} {T U : TxnCtx} {j n : Nat} {x : Account} (hj : j < instr.accounts.size) (e : T.accounts[idxOf instr j]? = some x) (h : T.setDataLength instr j n = .ok U) : Kin T U ∧ T.programKey? instr = some x.owner := by
-  refine ⟨?_, owned_key hj e (TxnCtx.setDataLength_ok h).2.2⟩
-  unfold TxnCtx.setDataLength at h
-  cases hr : T.canDataBeResized instr j n with
-  | error e => simp [hr, bind, Except.bind] at h
-  | ok u =>
-    simp only [hr, instrAcct_eq hj, e, Option.map_some, bind, Except.bind, pure, Except.pure] at h
-    split at h
-    · cases h; exact .refl T
-    · cases h; exact ⟨rfl, rfl, by simp [TxnCtx.setAccount]⟩
-
-theorem owner_kin {instr : InstrInfo} {T U : TxnCtx} {j : Nat} {o : Pubkey} {x : Account} (hj : j < instr.accounts.size) (e : T.accounts[idxOf instr j]? = some x) (h : T.setOwner instr j o = .ok U) : Kin T U ∧ T.programKey? instr = some x.owner := by
-  have ia : T.instrAcct? instr j = some (idxOf instr j, x) := by rw [instrAcct_eq hj, e]; rfl
-  refine ⟨?_, owned_key hj e (TxnCtx.setOwner_ok ia h).1⟩
-  unfold TxnCtx.setOwner at h
-  simp only [ia, bind, Except.bind, pure, Except.pure] at h
-  repeat' split at h
-  all_goals first
-    | (simp [throw, throwThe, MonadExceptOf.throw] at h; done)
-    | (simp only [Except.ok.injEq] at h; subst h; first | exact .refl T | exact kin_set _ _ _)
 
 /-- What the older runtime reads of an account's data in its buffer. -/
 theorem serialized_read {P : Plan} {a : Memory} {l : Option Loc} {n c : Nat} {T : TxnCtx} : exec (Sys.readSerialized l n) (at_ s c T a) = (.ok (match l with | none => Bytes.zeros n | some l => (a.bytes l.region).extract l.off (l.off + n) ++ Bytes.zeros (n - ((a.bytes l.region).extract l.off (l.off + n)).size)), at_ s c T a) := by
@@ -179,10 +117,10 @@ theorem bytes_sized {P : Plan} {a b : Memory} (C : Cut P a b) {k : Nat} {r : Inp
       exact p.zero i (by omega) (by omega)
 
 /-- The data, as each runtime takes it from the caller. -/
-theorem take_same {α β : Type} (K : Known T₀ instr regions metas) {a b : Memory} {L : Nat → Prop} {T T' : TxnCtx} (P : Pair instr regions L T T') {j n : Nat} (hj : j < instr.accounts.size) (fj : Fresh instr j) {x x' : Account} (e : T.accounts[idxOf instr j]? = some x)
+theorem take_same {α β : Type} (K : Known T₀ instr regions metas) {a b : Memory} {L : Nat → Prop} {T T' : TxnCtx} (P : Pair lag instr regions L T T') {j n : Nat} (hj : j < instr.accounts.size) (fj : Fresh instr j) {x x' : Account} (e : T.accounts[idxOf instr j]? = some x)
     (e' : T'.accounts[idxOf instr j]? = some x') (small : x'.data.size ≤ maxPermittedDataLength) {k : SysM α} {k1 k2 : SysM β} {R : α → β → TxnCtx → TxnCtx → Prop}
-    (hk : ∀ U U', Pair instr regions (fun k => L k ∧ k ≠ idxOf instr j) U U' → (∀ k, k ≠ idxOf instr j → U'.accounts[k]? = T'.accounts[k]?) → U'.accounts[idxOf instr j]? = some { x' with data := sized x'.data n } → Kin T' U' →
-      (T'.programKey? instr = some x'.owner → n ≤ maxPermittedDataLength → Moves s t a b U U' k k1 R) ∧ (x'.data.size = n → Moves s t a b U U' k k2 R)) :
+    (hk : ∀ U U', Pair lag instr regions (fun k => L k ∧ k ≠ idxOf instr j) U U' → (∀ k, k ≠ idxOf instr j → U'.accounts[k]? = T'.accounts[k]? ∧ U.accounts[k]? = T.accounts[k]?) → U'.accounts[idxOf instr j]? = some { x' with data := sized x'.data n } → Kin T' U' →
+      (T'.programKey? instr = some x'.owner ∧ Writes instr (idxOf instr j) → n ≤ maxPermittedDataLength → Moves s t a b U U' k k1 R) ∧ (x'.data.size = n → Moves s t a b U U' k k2 R)) :
     (T.canDataBeResized instr j n = .ok () → Moves s t a b T T' (Sys.liftTxn (fun t => t.setDataFromSlice instr j (sized x'.data n)) >>= fun _ => k) (if x'.data.size ≠ n then Sys.liftTxn (fun t => t.setDataLength instr j n) >>= fun _ => k1 else k2) R) ∧
     ∀ err, T.canDataBeResized instr j n = .error err → Moves s t a b T T' (if x.data ≠ sized x'.data n then (Sys.fail (.instr err) : SysM Unit) >>= fun _ => k else k)
       (if x'.data.size ≠ n then Sys.liftTxn (fun t => t.setDataLength instr j n) >>= fun _ => k1 else k2) R := by
@@ -231,11 +169,11 @@ theorem take_same {α β : Type} (K : Known T₀ instr regions metas) {a b : Mem
       rw [ite_eq_right d]; cases h1; rfl
 
 /-- **One account is given what the caller made of its copy.** -/
-theorem sync_one (S : Seen T₀ instr regions metas ch ne f f' s t) {L : Nat → Prop} {T T' : TxnCtx} (P : Pair instr regions L T T') {lenAt j n : Nat} {w : Bool} {ca ca' : CallerAccount} (hj : j < instr.accounts.size) (fj : Fresh instr j)
+theorem sync_one (S : Seen T₀ instr regions metas ch ne f f' s t) {L : Nat → Prop} {T T' : TxnCtx} (P : Pair lag instr regions L T T') {lenAt j n : Nat} {w : Bool} {ca ca' : CallerAccount} (hj : j < instr.accounts.size) (fj : Fresh instr j)
     (C : Copy (planOf regions ch ne) T₀ instr regions lenAt j n w ca ca' t) {x' : Account} (e' : T'.accounts[idxOf instr j]? = some x') (live : ∀ m h d r, Placed T₀ instr regions j m h d → t.vm.mem.input[m + 1]? = some r → r.data = x'.data)
     (small : x'.data.size ≤ maxPermittedDataLength) :
-    Moves s t s.vm.mem t.vm.mem T T' (Sys.updateCalleeAccount ca) (Sys.updateCalleeAccount ca') fun _ r' U U' => Pair instr regions (fun k => L k ∧ k ≠ idxOf instr j) U U' ∧ (∀ k, k ≠ idxOf instr j → U'.accounts[k]? = T'.accounts[k]?) ∧ Kin T' U' ∧
-      ∃ y, U'.accounts[idxOf instr j]? = some y ∧ y.data = sized x'.data n ∧ (r' = false → n = x'.data.size ∧ y.owner = x'.owner) ∧ Tame (T'.programKey? instr) x' y := by
+    Moves s t s.vm.mem t.vm.mem T T' (Sys.updateCalleeAccount ca) (Sys.updateCalleeAccount ca') fun _ r' U U' => Pair lag instr regions (fun k => L k ∧ k ≠ idxOf instr j) U U' ∧ (∀ k, k ≠ idxOf instr j → U'.accounts[k]? = T'.accounts[k]? ∧ U.accounts[k]? = T.accounts[k]?) ∧ Kin T' U' ∧
+      ∃ y, U'.accounts[idxOf instr j]? = some y ∧ y.data = sized x'.data n ∧ (r' = false → n = x'.data.size ∧ y.owner = x'.owner) ∧ Tame (T'.programKey? instr) (Writes instr (idxOf instr j)) x' y := by
   have K := S.caller.known
   obtain ⟨x, e⟩ := P.same.get e'
   obtain ⟨g1, g2, -, -⟩ := P.same.acct _ _ _ e e'
@@ -251,8 +189,8 @@ theorem sync_one (S : Seen T₀ instr regions metas ch ne f f' s t) {L : Nat →
   rw [C.lamports'.1]
   refine Moves.bind (Moves.of_looks (Looks.load R0 C.lamports'.2)) fun lam lam' U U' q => ?_
   obtain ⟨⟨rfl, -⟩, rfl, rfl⟩ := q
-  refine Moves.when (Q := fun U U' => Pair instr regions L U U' ∧ (∀ k, k ≠ idxOf instr j → U'.accounts[k]? = T'.accounts[k]?) ∧ U'.accounts[idxOf instr j]? = some { x' with lamports := lam } ∧ U.accounts[idxOf instr j]? = some { x with lamports := lam } ∧ Kin T' U') (by rw [g1])
-    (fun _ => Moves.lift fun U' h => ?_) (fun n => ⟨P, fun _ _ => rfl, by rw [e']; have := Decidable.not_not.1 n; subst this; rfl, by rw [e]; have := Decidable.not_not.1 n; subst this; rw [← g1], .refl T'⟩) fun U U' q => ?_
+  refine Moves.when (Q := fun U U' => Pair lag instr regions L U U' ∧ (∀ k, k ≠ idxOf instr j → U'.accounts[k]? = T'.accounts[k]? ∧ U.accounts[k]? = T.accounts[k]?) ∧ U'.accounts[idxOf instr j]? = some { x' with lamports := lam } ∧ U.accounts[idxOf instr j]? = some { x with lamports := lam } ∧ Kin T' U') (by rw [g1])
+    (fun _ => Moves.lift fun U' h => ?_) (fun n => ⟨P, fun _ _ => ⟨rfl, rfl⟩, by rw [e']; have := Decidable.not_not.1 n; subst this; rfl, by rw [e]; have := Decidable.not_not.1 n; subst this; rw [← g1], .refl T'⟩) fun U U' q => ?_
   · obtain ⟨U, h1, h2, h3, h4⟩ := (P.lamports K hj e' lam).2 U' h
     exact ⟨U, h1, h2, h3, h4, lamports_get hj e h1, lamports_kin hj e' h⟩
   obtain ⟨P1, o1, e1', e1, k1⟩ := q
@@ -278,12 +216,12 @@ theorem sync_one (S : Seen T₀ instr regions metas ch ne f f' s t) {L : Nat →
   dsimp only
   rw [C.bytes.2]
   -- Its owner, after its data.
-  have tail : ∀ (b' : Bool), (b' = false → n = x'.data.size) → (n = x'.data.size ∨ (T'.programKey? instr = some x'.owner ∧ n ≤ maxPermittedDataLength)) → ∀ V V', Pair instr regions (fun k => L k ∧ k ≠ idxOf instr j) V V' → (∀ k, k ≠ idxOf instr j → V'.accounts[k]? = U'.accounts[k]?) →
+  have tail : ∀ (b' : Bool), (b' = false → n = x'.data.size) → (n = x'.data.size ∨ ((T'.programKey? instr = some x'.owner ∧ Writes instr (idxOf instr j)) ∧ n ≤ maxPermittedDataLength)) → ∀ V V', Pair lag instr regions (fun k => L k ∧ k ≠ idxOf instr j) V V' → (∀ k, k ≠ idxOf instr j → V'.accounts[k]? = U'.accounts[k]? ∧ V.accounts[k]? = U.accounts[k]?) →
       V'.accounts[idxOf instr j]? = some { x' with lamports := lam, data := sized x'.data n } → Kin U' V' →
       Moves s t s.vm.mem t.vm.mem V V' (Sys.readPubkey ca.owner >>= fun o => if x.owner ≠ o then Sys.liftTxn (fun t => t.setOwner instr j o) >>= fun _ => pure true else pure false)
         (Sys.getCtx >>= fun _ => Sys.readPubkey ca'.owner >>= fun o => if x'.owner ≠ o then Sys.liftTxn (fun t => t.setOwner instr j o) >>= fun _ => pure true else pure b')
-        fun _ r' U U' => Pair instr regions (fun k => L k ∧ k ≠ idxOf instr j) U U' ∧ (∀ k, k ≠ idxOf instr j → U'.accounts[k]? = T'.accounts[k]?) ∧ Kin T' U' ∧
-          ∃ y, U'.accounts[idxOf instr j]? = some y ∧ y.data = sized x'.data n ∧ (r' = false → n = x'.data.size ∧ y.owner = x'.owner) ∧ Tame (T'.programKey? instr) x' y := fun b' hb hw V V' P2 o2 e2 k2 => by
+        fun _ r' U U' => Pair lag instr regions (fun k => L k ∧ k ≠ idxOf instr j) U U' ∧ (∀ k, k ≠ idxOf instr j → U'.accounts[k]? = T'.accounts[k]? ∧ U.accounts[k]? = T.accounts[k]?) ∧ Kin T' U' ∧
+          ∃ y, U'.accounts[idxOf instr j]? = some y ∧ y.data = sized x'.data n ∧ (r' = false → n = x'.data.size ∧ y.owner = x'.owner) ∧ Tame (T'.programKey? instr) (Writes instr (idxOf instr j)) x' y := fun b' hb hw V V' P2 o2 e2 k2 => by
     have sz : (sized x'.data n).size = x'.data.size ∨ (sized x'.data n).size ≤ maxPermittedDataLength := by rw [sized_size]; exact hw.imp_right And.right
     refine Moves.right (v := { t.ctx with txn := V' }) (fun _ => rfl) ?_
     rw [C.owner'.1]
@@ -293,13 +231,13 @@ theorem sync_one (S : Seen T₀ instr regions metas ch ne f f' s t) {L : Nat →
     rw [g2]
     by_cases c : x'.owner = o
     · rw [ite_eq_right (by simpa using c), ite_eq_right (by simpa using c)]
-      exact Moves.pure ⟨P2, fun k nk => (o2 k nk).trans (o1 k nk), k1.trans k2, _, e2, rfl, fun h => ⟨hb h, rfl⟩, rfl, sz, hw.imp (fun h => ⟨by rw [h]; exact sized_self _, rfl⟩) And.left⟩
+      exact Moves.pure ⟨P2, fun k nk => both (o2 k nk) (o1 k nk), k1.trans k2, _, e2, rfl, fun h => ⟨hb h, rfl⟩, rfl, sz, hw.imp (fun h => ⟨by rw [h]; exact sized_self _, rfl⟩) And.left⟩
     · rw [ite_eq_left c, ite_eq_left c]
-      refine Moves.bind (Moves.lift (R := fun W W' => Pair instr regions (fun k => L k ∧ k ≠ idxOf instr j) W W' ∧ (∀ k, k ≠ idxOf instr j → W'.accounts[k]? = T'.accounts[k]?) ∧ Kin T' W' ∧ ∃ y, W'.accounts[idxOf instr j]? = some y ∧ y.data = sized x'.data n ∧ Tame (T'.programKey? instr) x' y) fun W' h => ?_)
+      refine Moves.bind (Moves.lift (R := fun W W' => Pair lag instr regions (fun k => L k ∧ k ≠ idxOf instr j) W W' ∧ (∀ k, k ≠ idxOf instr j → W'.accounts[k]? = T'.accounts[k]? ∧ W.accounts[k]? = T.accounts[k]?) ∧ Kin T' W' ∧ ∃ y, W'.accounts[idxOf instr j]? = some y ∧ y.data = sized x'.data n ∧ Tame (T'.programKey? instr) (Writes instr (idxOf instr j)) x' y) fun W' h => ?_)
         fun _ _ X X' q => Moves.pure ⟨q.1, q.2.1, q.2.2.1, by obtain ⟨y, h1, h2, h3⟩ := q.2.2.2; exact ⟨y, h1, h2, (fun h => by cases h), h3⟩⟩
       obtain ⟨W, h1, h2, h3, h4⟩ := (P2.owner hj e2 (fun h => h.2 rfl) o).2 W' h
       obtain ⟨k3, ow⟩ := owner_kin hj e2 h
-      exact ⟨W, h1, h2, fun k nk => (h3 k nk).trans ((o2 k nk).trans (o1 k nk)), (k1.trans k2).trans k3, _, h4, rfl, rfl, sz, .inr (by rw [← (k1.trans k2).program instr]; exact ow)⟩
+      exact ⟨W, h1, h2, fun k nk => both (h3 k nk) (both (o2 k nk) (o1 k nk)), (k1.trans k2).trans k3, _, h4, rfl, rfl, sz, .inr (by rw [← (k1.trans k2).program instr]; exact ow)⟩
   have ways := take_same (s := s) (t := t) (a := s.vm.mem) (b := t.vm.mem) K P1 hj fj e1 e1' (n := n) small (fun V V' h1 h2 h3 h4 => ⟨fun ow big => tail true (fun h => by cases h) (.inr ⟨by rw [← k1.program instr]; exact ow, big⟩) V V' h1 h2 h3 h4, fun sz => tail false (fun _ => sz.symm) (.inl sz.symm) V V' h1 h2 h3 h4⟩)
   cases hr : U.canDataBeResized instr j n with
   | ok u => exact ways.1 hr
@@ -331,24 +269,24 @@ theorem Moves.forIn_two {β γ ζ η : Type} {a b : Memory} {xs : Array ζ} {ys 
   exact go xs.toList ys.toList 0 u v T T' (by simp) (by simpa using sz) (fun i c hc => by simpa using hc) (fun i c hc => by simpa using hc) h
 
 /-- What is so when the first `q` accounts were given what the caller made of its copies. `V'` is the table over regions before that, and `fl` says for which of them the region has to be looked at again. -/
-structure Synced (instr : InstrInfo) (regions : Array RegionDesc) (L : Nat → Prop) (es : Array Entry) (V' : TxnCtx) (q : Nat) (fl : Array Bool) (U U' : TxnCtx) : Prop where
-  pair : Pair instr regions (fun k => L k ∧ ∀ (p : Nat) (e : Entry), p < q → es[p]? = some e → k ≠ idxOf instr e.j) U U'
-  rest : ∀ k, (∀ (p : Nat) (e : Entry), p < q → es[p]? = some e → k ≠ idxOf instr e.j) → U'.accounts[k]? = V'.accounts[k]?
+structure Synced (lag : Nat) (instr : InstrInfo) (regions : Array RegionDesc) (L : Nat → Prop) (es : Array Entry) (V V' : TxnCtx) (q : Nat) (fl : Array Bool) (U U' : TxnCtx) : Prop where
+  pair : Pair lag instr regions (fun k => L k ∧ ∀ (p : Nat) (e : Entry), p < q → es[p]? = some e → k ≠ idxOf instr e.j) U U'
+  rest : ∀ k, (∀ (p : Nat) (e : Entry), p < q → es[p]? = some e → k ≠ idxOf instr e.j) → U'.accounts[k]? = V'.accounts[k]? ∧ U.accounts[k]? = V.accounts[k]?
   size : fl.size = q
   kin : Kin V' U'
   each : ∀ (p : Nat) (e : Entry), p < q → es[p]? = some e → ∃ x y v, V'.accounts[idxOf instr e.j]? = some x ∧ U'.accounts[idxOf instr e.j]? = some y ∧ y.data = sized x.data e.n ∧ fl[p]? = some v ∧
-    (v = false → e.w = false ∧ e.n = x.data.size ∧ y.owner = x.owner) ∧ Tame (V'.programKey? instr) x y
+    (v = false → e.w = false ∧ e.n = x.data.size ∧ y.owner = x.owner) ∧ Tame (V'.programKey? instr) (Writes instr (idxOf instr e.j)) x y
 
 /-- **The callee gets the same accounts** in both runs. -/
-theorem synced (S : Seen T₀ instr regions metas ch ne f f' s t) {L : Nat → Prop} {T T' : TxnCtx} (P : Pair instr regions L T T') {infosVa cnt : Nat} {callee : InstrInfo} {i : Nat} {es : Array Entry} {cas cas' : Array CallerAccount}
+theorem synced (S : Seen T₀ instr regions metas ch ne f f' s t) {L : Nat → Prop} {T T' : TxnCtx} (P : Pair lag instr regions L T T') {infosVa cnt : Nat} {callee : InstrInfo} {i : Nat} {es : Array Entry} {cas cas' : Array CallerAccount}
     (C : Copies (planOf regions ch ne) T₀ instr regions infosVa cnt callee t i es cas cas')
     (live : ∀ j m h d (r : InputRegion) (x : Account), j < instr.accounts.size → Fresh instr j → Placed T₀ instr regions j m h d → t.vm.mem.input[m + 1]? = some r → T'.accounts[idxOf instr j]? = some x → r.data = x.data)
     (small : ∀ j x, j < instr.accounts.size → T'.accounts[idxOf instr j]? = some x → x.data.size ≤ maxPermittedDataLength) :
     Moves s t s.vm.mem t.vm.mem T T' (forIn cas (#[] : Array Bool) fun ca r => do let b ← Sys.updateCalleeAccount ca; pure (.yield (r.push (ca.writable || b))))
-      (forIn cas' (#[] : Array Bool) fun ca r => do let b ← Sys.updateCalleeAccount ca; pure (.yield (r.push (ca.writable || b)))) fun _ fl U U' => Synced instr regions L es T' es.size fl U U' := by
+      (forIn cas' (#[] : Array Bool) fun ca r => do let b ← Sys.updateCalleeAccount ca; pure (.yield (r.push (ca.writable || b)))) fun _ fl U U' => Synced lag instr regions L es T T' es.size fl U U' := by
   have sz : cas.size = cas'.size := C.size.1.trans C.size.2.symm
   rw [show es.size = cas.size from C.size.1.symm]
-  refine Moves.forIn_two sz (fun q _ fl U U' => Synced instr regions L es T' q fl U U') (fun q ca ca' u fl U U' hc hc' h => ?_) ⟨?_, fun _ _ => rfl, rfl, .refl _, fun p _ h => absurd h (Nat.not_lt_zero p)⟩
+  refine Moves.forIn_two sz (fun q _ fl U U' => Synced lag instr regions L es T T' q fl U U') (fun q ca ca' u fl U U' hc hc' h => ?_) ⟨?_, fun _ _ => ⟨rfl, rfl⟩, rfl, .refl _, fun p _ h => absurd h (Nat.not_lt_zero p)⟩
   · have hq : q < es.size := by rw [← C.size.1]; exact (Array.getElem?_eq_some_iff.1 hc).1
     have he := Array.getElem?_eq_getElem hq
     generalize es[q] = e at he
@@ -359,7 +297,7 @@ theorem synced (S : Seen T₀ instr regions metas ch ne f f' s t) {L : Nat → P
       exact C.oneJ q p e e' he h' (by omega) this
     obtain ⟨x, hx⟩ := h.pair.there e.j hj fj
     have hx0 := hx
-    rw [h.rest _ apart] at hx0
+    rw [(h.rest _ apart).1] at hx0
     refine Moves.bind (sync_one S h.pair hj fj cp hx (fun m h d r p hr => live _ m h d r x hj fj p hr hx0) (small _ x hj hx0)) fun _ b V V' r => Moves.pure ⟨_, _, rfl, rfl, ?_⟩
     obtain ⟨r1, r2, r3, y, hy, dy, fy, ty⟩ := r
     refine ⟨?_, fun k no => ?_, by simp [h.size], h.kin.trans r3, fun p e' hp he' => ?_⟩
@@ -374,7 +312,7 @@ theorem synced (S : Seen T₀ instr regions metas ch ne f f' s t) {L : Nat → P
           · exact b p e' (by omega) he'
         · rintro ⟨a, b⟩; exact ⟨⟨a, fun p e' hp he' => b p e' (by omega) he'⟩, b q e (by omega) he⟩
       rw [← this]; exact r1
-    · rw [r2 k (no q e (by omega) he)]; exact h.rest k fun p e' hp he' => no p e' (by omega) he'
+    · exact both (r2 k (no q e (by omega) he)) (h.rest k fun p e' hp he' => no p e' (by omega) he')
     · have szf := h.size
       by_cases c' : p = q
       · subst c'
@@ -384,7 +322,7 @@ theorem synced (S : Seen T₀ instr regions metas ch ne f f' s t) {L : Nat → P
         exact ⟨h.1, (fy h.2).1, (fy h.2).2⟩
       · obtain ⟨x1, y1, v1, g1, g2, g3, g4, g5⟩ := h.each p e' (by omega) he'
         have l := (Array.getElem?_eq_some_iff.1 g4).1
-        exact ⟨x1, y1, v1, g1, by rw [r2 _ (apart p e' (by omega) he').symm]; exact g2, g3, by rw [Array.getElem?_push_lt l, ← Array.getElem?_eq_getElem l]; exact g4, g5⟩
+        exact ⟨x1, y1, v1, g1, by rw [(r2 _ (apart p e' (by omega) he').symm).1]; exact g2, g3, by rw [Array.getElem?_push_lt l, ← Array.getElem?_eq_getElem l]; exact g4, g5⟩
   · have : (fun k => L k ∧ ∀ (p : Nat) (e : Entry), p < 0 → es[p]? = some e → k ≠ idxOf instr e.j) = L := by funext k; simp
     rw [this]; exact P
 

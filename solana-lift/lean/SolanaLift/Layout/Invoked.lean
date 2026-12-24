@@ -89,27 +89,29 @@ theorem runs_run (invoke : Invoker) (callee : InstrInfo) (cas : Array CallerAcco
   | ok x => rfl
 
 /-- Between the two worlds after a call. -/
-structure Again (P : Plan) (T₀ : TxnCtx) (instr : InstrInfo) (regions : Array RegionDesc) (amb : Nat → Prop) (s t s' t' : SysState) : Prop where
+structure Again (lag : Nat) (P : Plan) (T₀ : TxnCtx) (instr : InstrInfo) (regions : Array RegionDesc) (amb : Nat → Prop) (s t s' t' : SysState) : Prop where
   older : ∃ c V a, s' = at_ (zeroed s) c V a
   today : ∃ c V b, t' = at_ (zeroed t) c V b
   cu : s'.vm.cu = t'.vm.cu
-  worlds : Worlds T₀ instr regions amb s'.ctx.txn t'.ctx.txn s'.vm.mem t'.vm.mem
+  worlds : Worlds lag T₀ instr regions amb s'.ctx.txn t'.ctx.txn s'.vm.mem t'.vm.mem
   cut : Cut P s'.vm.mem t'.vm.mem
   kin : Kin t.ctx.txn t'.ctx.txn
   sane : Sane t'.ctx.txn
   roomy : Roomy regions t'.vm.mem
+  still : ∀ k, (Writes instr k → ∃ x, t.ctx.txn.accounts[k]? = some x ∧ x.executable = true) → Rests t.ctx.txn t'.ctx.txn k
+  rest : ∀ k, (∀ j, j < instr.accounts.size → idxOf instr j ≠ k) → s'.ctx.txn.accounts[k]? = s.ctx.txn.accounts[k]?
 
 theorem Tables.traced {L : Nat → Prop} {U U' : TxnCtx} (h : Tables L U U') (callee : InstrInfo) : Tables L (traced U callee) (traced U' callee) :=
   ⟨h.keys, h.returnData, h.stack, by simp only [SolanaLift.Layout.traced, TxnCtx.stackHeight, h.trace, h.stack], h.current, h.datas, h.size, h.acct⟩
 
 section
-variable {T₀ : TxnCtx} {instr : InstrInfo} {regions : Array RegionDesc} {metas : Array AccMeta} {f f' : FeatureSet} {ch : Chained regions} {ne : 0 < regions.size} {s t : SysState} {amb : Nat → Prop}
+variable {T₀ : TxnCtx} {instr : InstrInfo} {regions : Array RegionDesc} {metas : Array AccMeta} {lag : Nat} {f f' : FeatureSet} {ch : Chained regions} {ne : 0 < regions.size} {s t : SysState} {amb : Nat → Prop}
 
 /-- **An invocation that goes through today goes through in the older layout.** -/
 theorem invoked {Out : TxnCtx → InstrInfo → Nat → Prop} {invoke invoke' : Invoker} (fo : Follows Out invoke invoke') (C : Caller T₀ instr regions metas f f' s.ctx t.ctx) (r : Rel (planOf regions ch ne) s t) (small : (planOf regions ch ne).end_ ≤ 2 ^ 32)
-    (dep : t.ctx.isDeprecated = false) (gaps : t.memCfg.stackGaps = false) (res : Resolves t.ctx.txn instr) (W : Worlds T₀ instr regions amb s.ctx.txn t.ctx.txn s.vm.mem t.vm.mem) (away : ∀ j, j < instr.accounts.size → ¬ amb (idxOf instr j)) (sane : Sane t.ctx.txn)
+    (dep : t.ctx.isDeprecated = false) (gaps : t.memCfg.stackGaps = false) (res : Resolves t.ctx.txn instr) (W : Worlds lag T₀ instr regions amb s.ctx.txn t.ctx.txn s.vm.mem t.vm.mem) (away : ∀ j, j < instr.accounts.size → ¬ amb (idxOf instr j)) (sane : Sane t.ctx.txn)
     (room : Roomy regions t.vm.mem) (own : ∀ p, t.ctx.txn.programKey? instr = some p → ¬ Keeper p) {a b c d e : Nat} {t' : SysState} (ok : exec (Sys.invokeSigned .c invoke' a b c d e) t = (.ok (), t')) :
-    Litters a b c d e t ∨ (∃ callee U u, Invokes a b c d e t callee U u ∧ Out U callee u) ∨ ∃ s', exec (Sys.invokeSigned .c invoke a b c d e) s = (.ok (), s') ∧ Again (planOf regions ch ne) T₀ instr regions amb s t s' t' := by
+    Litters a b c d e t ∨ (∃ callee U u, Invokes a b c d e t callee U u ∧ Out U callee u) ∨ ∃ s', exec (Sys.invokeSigned .c invoke a b c d e) s = (.ok (), s') ∧ Again lag (planOf regions ch ne) T₀ instr regions amb s t s' t' := by
   have K := C.known
   have n : regions.size = t.vm.mem.input.size := r.mem.count.symm
   obtain ⟨look, kin1, tame1⟩ := W.looked K n
@@ -165,13 +167,13 @@ theorem invoked {Out : TxnCtx → InstrInfo → Nat → Prop} {invoke invoke' : 
   obtain ⟨c2, U', U, fl0, rfl, h7, Y⟩ := synced S₁ P₁ Cp live small1 c1 fl t₃ (by rw [e2, pe] at h5; exact h5)
   -- The callee.
   have kinU := kin1.trans Y.kin
-  have tameU : ∀ (k : Nat) (x y : Account), T₁.accounts[k]? = some x → U'.accounts[k]? = some y → Tame (T₁.programKey? instr) x y := fun k x y hx hy => by
+  have tameU : ∀ (k : Nat) (x y : Account), T₁.accounts[k]? = some x → U'.accounts[k]? = some y → Tame (T₁.programKey? instr) (Writes instr k) x y := fun k x y hx hy => by
     by_cases en : ∃ (q : Nat) (e : Entry), es[q]? = some e ∧ idxOf instr e.j = k
     · obtain ⟨q, e, he, rfl⟩ := en
       obtain ⟨x2, y2, _, g1, g2, -, -, -, g⟩ := Y.each q e (Array.getElem?_eq_some_iff.1 he).1 he
       rw [hx] at g1; rw [hy] at g2; cases g1; cases g2; exact g
-    · rw [Y.rest k fun q e _ he c => en ⟨q, e, he, c.symm⟩, hx] at hy
-      cases hy; exact .refl _ _
+    · rw [(Y.rest k fun q e _ he c => en ⟨q, e, he, c.symm⟩).1, hx] at hy
+      cases hy; exact .refl _ _ _
   have saneU : Sane U' := sane1.tame Y.kin (by rw [kin1.program instr]; exact own) tameU
   have fresh_es : ∀ (p : Nat) (e : Entry), es[p]? = some e → e.j < instr.accounts.size ∧ Fresh instr e.j ∧ e.n ≤ (acctOf T₀ instr e.j).data.size + 10240 := fun p e he => by
     obtain ⟨g1, g2, -, _, _, _, _, cp⟩ := Cp.copy p e he; exact ⟨g1, g2, cp.short⟩
@@ -213,15 +215,15 @@ theorem invoked {Out : TxnCtx → InstrInfo → Nat → Prop} {invoke invoke' : 
     | ok u => rfl
     | error h => rw [hr] at h6; cases h6
   rw [ran] at h6
-  rcases fo _ callee₀ c2 _ _ (Y.pair.same.traced callee₀) none_ (show U.resizeDelta ≤ U'.resizeDelta from Y.pair.lag K) Y.pair.cap (saneU.same rfl rfl rfl) named ran with out | F
+  rcases fo _ callee₀ c2 _ _ (Y.pair.same.traced callee₀) none_ (show U.resizeDelta ≤ U'.resizeDelta from Y.pair.behind K) Y.pair.cap (saneU.same rfl rfl rfl) named ran with out | F
   · refine .inl ⟨callee₀, _, c2, ⟨cas', t₂, fl, _, h1, h5, rfl, rfl⟩, out⟩
   refine .inr ?_
   generalize ho' : invoke' (traced U' callee₀) callee₀ c2 = o' at *
   generalize ho : invoke (traced U callee₀) callee₀ c2 = o at *
   obtain ⟨V', u', r'⟩ := o'
   obtain ⟨V, u, r0⟩ := o
-  obtain ⟨F1, F2, F3, F4, F5, F6, F7, F8⟩ := F
-  dsimp only at F1 F2 F3 F4 F5 F6 F7 F8 h6 ran
+  obtain ⟨F1, F2, F3, F4, F5, F6, F7, F9, F8⟩ := F
+  dsimp only at F1 F2 F3 F4 F5 F6 F7 F8 F9 h6 ran
   subst F2
   have kinV : Kin T₁ V' := Y.kin.trans ⟨F4.keys, F4.current, F4.size⟩
   -- The copies are written back.
@@ -298,7 +300,21 @@ theorem invoked {Out : TxnCtx → InstrInfo → Nat → Prop} {invoke invoke' : 
   rw [h11] at h9
   obtain rfl := (Prod.mk.inj h9).2
   -- Who may write what, afterwards.
-  have still : ∀ k, (∀ (p : Nat) (e : Entry), es[p]? = some e → e.w = true → idxOf instr e.j ≠ k) → Rests U V k ∧ Rests U' V' k := fun k no => F7 k fun j hj w ek => by
+  have wr_ : ∀ {j : Nat}, j < callee₀.accounts.size → TxnCtx.isWritableIdx callee₀ j = (callee₀.accounts.getD j default).isWritable := fun {j} hj => by
+    simp only [TxnCtx.isWritableIdx, Array.getD_eq_getD_getElem?, Array.getElem?_eq_getElem hj, Option.map_some, Option.getD_some]
+  have still : ∀ k, (∀ (p : Nat) (e : Entry), es[p]? = some e → e.w = true → idxOf instr e.j ≠ k) → Rests U V k ∧ Rests U' V' k := fun k no => by
+    have today : Rests U' V' k := F7 k fun ⟨j, hj, w, ek⟩ => ?_
+    · refine ⟨fun x y hx hy => ?_, today⟩
+      by_cases nm : ∃ j, j < callee₀.accounts.size ∧ idxOf callee₀ j = k
+      · obtain ⟨j, hj, rfl⟩ := nm
+        have hu := Array.getElem?_eq_getElem (xs := U'.accounts) (i := idxOf callee₀ j) (by rw [← Y.pair.same.size]; exact (Array.getElem?_eq_some_iff.1 hx).1)
+        have hv := Array.getElem?_eq_getElem (xs := V'.accounts) (i := idxOf callee₀ j) (by rw [← F3.size]; exact (Array.getElem?_eq_some_iff.1 hy).1)
+        obtain ⟨-, b2, b3, b4⟩ := Y.pair.same.acct _ _ _ hx hu
+        obtain ⟨-, d2, d3, d4⟩ := F3.acct _ _ _ hy hv
+        obtain ⟨e1, e2, e3⟩ := today _ _ hu hv
+        exact ⟨by rw [d4 (none_ j hj), e1, b4 (none_ j hj)], by rw [d2, e2, b2], by rw [d3, e3, b3]⟩
+      · have : V.accounts[k]? = U.accounts[k]? := F9 k fun j hj e => nm ⟨j, hj, e⟩
+        rw [this, hx] at hy; cases hy; exact ⟨rfl, rfl, rfl⟩
     rcases all_ hj with ⟨x, hx, ex⟩ | ⟨q, e, he, eq⟩
     · rw [ek] at hx
       have hs := (Array.getElem?_eq_some_iff.1 hx).1
@@ -306,7 +322,7 @@ theorem invoked {Out : TxnCtx → InstrInfo → Nat → Prop} {invoke invoke' : 
       exact ⟨_, hu, (tameU k x _ hx hu).flag.trans ex⟩
     · obtain ⟨a2, m2, i2, w2, -⟩ := Cp.from_ q e he
       have := al.alike a2 (List.mem_of_mem_take m2) _ (mem_ hj) (i2.trans eq)
-      exact absurd (eq.trans ek) (no q e he (by rw [← w2, this]; exact w))
+      exact absurd (eq.trans ek) (no q e he (by rw [← w2, this, ← wr_ hj]; exact w))
   have right : ∀ j m h d (rg : InputRegion), j < instr.accounts.size → Fresh instr j → Placed T₀ instr regions j m h d → b₁.input[m + 1]? = some rg → rg.writable = (V'.canDataBeChanged instr j).isOk := fun j m h d rg hj fj p hr => by
     by_cases fg : ∃ x ∈ (cas'.zip fl).toList, x.2 = true ∧ x.1.indexInCaller = j
     · obtain ⟨x, hx, ft, rfl⟩ := fg
@@ -349,10 +365,10 @@ theorem invoked {Out : TxnCtx → InstrInfo → Nat → Prop} {invoke invoke' : 
             by_cases qq : q' = q
             · subst qq; rw [he] at he'; cases he'; rw [w3] at w'; cases w'
             · exact Cp.oneJ q' q e' e he' he qq this).2 y2 v k2 hv
-          rw [this.2, w5]
+          rw [this.2.1, w5]
         · have no : ∀ (q : Nat) (e : Entry), es[q]? = some e → idxOf instr e.j ≠ idxOf instr j := fun q e he c => en ⟨q, e, he, fresh_one K.few (fresh_es q e he).1 hj (fresh_es q e he).2.1 fj c⟩
-          have e3 := Y.rest (idxOf instr j) fun q e _ he => (no q e he).symm
-          exact ((still (idxOf instr j) fun q e he _ => no q e he).2 x v (e3.trans hx) hv).2
+          have e3 := (Y.rest (idxOf instr j) fun q e _ he => (no q e he).symm).1
+          exact ((still (idxOf instr j) fun q e he _ => no q e he).2 x v (e3.trans hx) hv).2.1
       · rw [p.data] at q1; cases q1
         rw [p.dataOf.2.1] at q2; cases q2; rfl
   -- The two memories are one again.
@@ -362,7 +378,7 @@ theorem invoked {Out : TxnCtx → InstrInfo → Nat → Prop} {invoke invoke' : 
       · exact absurd ej (Cp.oneJ p p' e e' h h' pq)) fresh_es clean Y ⟨F3, F5, F6, F4.size, still⟩ Tu
   have pushed_ := push_eq K Rn hasV right
   have saneV : Sane V' := F8
-  refine ⟨Cpi.withMemory (at_ (zeroed s) u V a') { a' with resizeDelta := V.resizeDelta }, ?_, ⟨⟨u, V, _, rfl⟩, ⟨u, V', refreshed regions instr V' b', ?_⟩, ?_, ?_, ?_, ?_, ?_, ?_⟩⟩
+  refine ⟨Cpi.withMemory (at_ (zeroed s) u V a') { a' with resizeDelta := V.resizeDelta }, ?_, ⟨⟨u, V, _, rfl⟩, ⟨u, V', refreshed regions instr V' b', ?_⟩, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩⟩
   · rw [Cpi.invokeSigned_run]
     dsimp only
     rw [sp, core_eq, asked_leads, exec_step (show exec (asked a b c d e) s = _ by have := h3; rw [show with_ s t.vm.cu = s by rw [← r.cu]; rfl] at this; exact this), second_eq, exec_step (show exec (given cas) _ = _ from h7), runs_run, ho, F1]
@@ -373,8 +389,8 @@ theorem invoked {Out : TxnCtx → InstrInfo → Nat → Prop} {invoke invoke' : 
     rw [ite_eq_right (by rw [v1]; decide)]
     show (Except.ok (), Cpi.withMemory (at_ (zeroed s) u V a') (pushAccounts s.ctx.regions s.ctx.instr V a')) = _
     rw [Cpi.push_flat flat]
-  all_goals rw [← ok]
-  all_goals simp only [show (at_ (zeroed (pulled t)) u V' b₁).ctx.regions = regions from C.regs, show (at_ (zeroed (pulled t)) u V' b₁).ctx.instr = instr from C.ix, show (at_ (zeroed (pulled t)) u V' b₁).ctx.txn = V' from rfl, show (at_ (zeroed (pulled t)) u V' b₁).vm.mem = b₁ from rfl, pushed_]
+  all_goals try rw [← ok]
+  all_goals try simp only [show (at_ (zeroed (pulled t)) u V' b₁).ctx.regions = regions from C.regs, show (at_ (zeroed (pulled t)) u V' b₁).ctx.instr = instr from C.ix, show (at_ (zeroed (pulled t)) u V' b₁).ctx.txn = V' from rfl, show (at_ (zeroed (pulled t)) u V' b₁).vm.mem = b₁ from rfl, pushed_]
   · rfl
   · rfl
   · exact W'
@@ -394,6 +410,27 @@ theorem invoked {Out : TxnCtx → InstrInfo → Nat → Prop} {invoke invoke' : 
       · obtain rfl : j' = j := by have := p.dataOf.2.1; rw [ha] at this; exact (Option.some.inj this).symm
         obtain ⟨v, hv⟩ := hasV j' hj fj
         rw [get_acct hv]; exact saneV.sizes _ v hv
+  · intro k cls x v hx hv
+    change V'.accounts[k]? = some v at hv
+    have ow1 : ∀ p, T₁.programKey? instr = some p → ¬ Keeper p := by rw [kin1.program instr]; exact own
+    have h1 := Array.getElem?_eq_getElem (xs := T₁.accounts) (i := k) (by rw [kin1.size]; exact (Array.getElem?_eq_some_iff.1 hx).1)
+    have h2 := Array.getElem?_eq_getElem (xs := U'.accounts) (i := k) (by rw [kinU.size]; exact (Array.getElem?_eq_some_iff.1 hx).1)
+    obtain ⟨a1, a2, a3⟩ := (tame1 k _ _ hx h1).rests own fun w => by
+      obtain ⟨z, hz, ex⟩ := cls w; rw [hx] at hz; cases hz; exact sane.flagged k _ hx ex
+    obtain ⟨b1, b2, b3⟩ := (tameU k _ _ h1 h2).rests ow1 fun w => by
+      obtain ⟨z, hz, ex⟩ := cls w; rw [hx] at hz; cases hz; exact sane1.flagged k _ h1 (a3.trans ex)
+    obtain ⟨d1, d2, d3⟩ := F7 k (fun ⟨j, hj, w, ek⟩ => by
+      obtain ⟨g1, g2, g3⟩ := al.first _ (mem_ hj)
+      obtain ⟨z, hz, ex⟩ := cls ⟨_, g1, al.writes _ (mem_ hj) (by rw [← wr_ hj]; exact w), g3.trans ek⟩
+      rw [hx] at hz; cases hz
+      exact ⟨_, h2, b3.trans (a3.trans ex)⟩) _ v h2 hv
+    exact ⟨d1.trans (b1.trans a1), d2.trans (b2.trans a2), d3.trans (b3.trans a3)⟩
+  · intro k no
+    show V.accounts[k]? = _
+    have e1 : V.accounts[k]? = U.accounts[k]? := F9 k fun j hj e => by
+      obtain ⟨g1, -, g3⟩ := al.first _ (mem_ hj)
+      exact no _ g1 (g3.trans e)
+    exact e1.trans (Y.rest k fun p e _ he c => no e.j (fresh_es p e he).1 c.symm).2
 
 end
 #assert_std_axioms invoked

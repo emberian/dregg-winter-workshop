@@ -23,7 +23,7 @@ def refreshed (regions : Array RegionDesc) (instr : InstrInfo) (U' : TxnCtx) (b 
     | none => r }
 
 section
-variable {T₀ : TxnCtx} {instr : InstrInfo} {regions : Array RegionDesc} {metas : Array AccMeta} {ch : Chained regions} {ne : 0 < regions.size}
+variable {T₀ : TxnCtx} {instr : InstrInfo} {regions : Array RegionDesc} {metas : Array AccMeta} {lag : Nat} {ch : Chained regions} {ne : 0 < regions.size}
 
 /-- The region's place in the buffer has the account's bytes when its length is changed, if what is cut off was zeros. -/
 theorem Part.resize {P : Plan} {B : ByteArray} {i : Nat} {r r' : InputRegion} (p : Part P B i r) {n : Nat} (hn : n ≤ P.room i) (tidy : ∀ k, n ≤ k → k < r.data.size → r.data.get! k = 0) (e : r'.data = sized r.data n)
@@ -48,8 +48,8 @@ theorem sums_four {α : Type} {f g h k : α → Nat} : ∀ (l : List α), (∀ x
     have := sums_four l fun y m => e y (List.mem_cons_of_mem _ m)
     simp only [List.map_cons, List.sum_cons]; omega
 
-/-- The account `k` keeps its data and its owner. -/
-def Rests (T U : TxnCtx) (k : Nat) : Prop := ∀ x y : Account, T.accounts[k]? = some x → U.accounts[k]? = some y → y.data = x.data ∧ y.owner = x.owner
+/-- The account `k` keeps its data, its owner and its flag. -/
+def Rests (T U : TxnCtx) (k : Nat) : Prop := ∀ x y : Account, T.accounts[k]? = some x → U.accounts[k]? = some y → y.data = x.data ∧ y.owner = x.owner ∧ y.executable = x.executable
 
 /-- What the callee did, seen from the caller: `U` and `U'` are the accounts before it ran and `V`, `V'` after, over the one buffer and over regions. -/
 structure Ran (instr : InstrInfo) (es : Array Entry) (L : Nat → Prop) (U U' V V' : TxnCtx) : Prop where
@@ -62,19 +62,19 @@ structure Ran (instr : InstrInfo) (es : Array Entry) (L : Nat → Prop) (U U' V 
 
 /-- **After an invocation the two memories are one again.** `T'` is the table before anything, and `T₁` when the runtime has looked. -/
 theorem settled (K : Known T₀ instr regions metas) {amb : Nat → Prop} {T T' T₁ U U' V V' : TxnCtx} {a₀ b₀ a b : Memory} {es : Array Entry} {cas' : Array CallerAccount} {fl : Array Bool}
-    (W : Worlds T₀ instr regions amb T T' a₀ b₀) (n : regions.size = b₀.input.size) (P₁ : Pair instr regions (Loose amb instr T') T T₁)
+    (W : Worlds lag T₀ instr regions amb T T' a₀ b₀) (n : regions.size = b₀.input.size) (P₁ : Pair lag instr regions (Loose amb instr T') T T₁)
     (looked : ∀ j m h d (r : InputRegion) (x : Account), j < instr.accounts.size → Fresh instr j → Placed T₀ instr regions j m h d → b₀.input[m + 1]? = some r → T₁.accounts[idxOf instr j]? = some x → r.data = x.data ∧ T₁.canDataBeChanged instr j = T'.canDataBeChanged instr j)
     (program : V'.programKey? instr = T₁.programKey? instr) (tsize : U'.accounts.size = T₁.accounts.size) (one_es : ∀ (p p' : Nat) (e e' : Entry), es[p]? = some e → es[p']? = some e' → e.j = e'.j → e = e')
     (fresh_es : ∀ (p : Nat) (e : Entry), es[p]? = some e → e.j < instr.accounts.size ∧ Fresh instr e.j ∧ e.n ≤ (acctOf T₀ instr e.j).data.size + 10240)
-    (tidy : ∀ (p : Nat) (e : Entry) (x : Account), es[p]? = some e → T₁.accounts[idxOf instr e.j]? = some x → ∀ k, e.n ≤ k → k < x.data.size → x.data.get! k = 0) (Y : Synced instr regions (Loose amb instr T') es T₁ es.size fl U U')
+    (tidy : ∀ (p : Nat) (e : Entry) (x : Account), es[p]? = some e → T₁.accounts[idxOf instr e.j]? = some x → ∀ k, e.n ≤ k → k < x.data.size → x.data.get! k = 0) (Y : Synced lag instr regions (Loose amb instr T') es T T₁ es.size fl U U')
     (R : Ran instr es (fun k => Loose amb instr T' k ∧ ∀ (p : Nat) (e : Entry), p < es.size → es[p]? = some e → k ≠ idxOf instr e.j) U U' V V') {d₀ : Int} (I : Turns (planOf regions ch ne) T₀ instr regions V' es cas' d₀ b₀ es.size a b) :
-    Worlds T₀ instr regions amb V V' { a with resizeDelta := V.resizeDelta } (refreshed regions instr V' b) ∧ Cut (planOf regions ch ne) { a with resizeDelta := V.resizeDelta } (refreshed regions instr V' b) := by
+    Worlds lag T₀ instr regions amb V V' { a with resizeDelta := V.resizeDelta } (refreshed regions instr V' b) ∧ Cut (planOf regions ch ne) { a with resizeDelta := V.resizeDelta } (refreshed regions instr V' b) := by
   classical
   -- What is so of each account of the instruction.
   have each : ∀ j, j < instr.accounts.size → Fresh instr j → ∃ m h d r x v' v, Placed T₀ instr regions j m h d ∧ b₀.input[m + 1]? = some r ∧ b.input[m + 1]? = some r ∧ T₁.accounts[idxOf instr j]? = some x ∧ r.data = x.data ∧
       V'.accounts[idxOf instr j]? = some v' ∧ V.accounts[idxOf instr j]? = some v ∧ v.data.size ≤ v'.data.size ∧ (acctOf V instr j).data.size + (acctOf U' instr j).data.size = (acctOf V' instr j).data.size + (acctOf U instr j).data.size ∧
       ((∃ (p : Nat) (e : Entry), es[p]? = some e ∧ e.j = j ∧ e.w = true) ∨ (∃ q, q ≤ (acctOf T₀ instr j).data.size + 10240 ∧ (∀ k, q ≤ k → k < r.data.size → r.data.get! k = 0) ∧ v'.data = sized r.data q)) ∧
-      ((¬ ∃ (p : Nat) (e : Entry), es[p]? = some e ∧ e.j = j) → v'.data = x.data ∧ v'.owner = x.owner) := fun j hj fj => by
+      ((¬ ∃ (p : Nat) (e : Entry), es[p]? = some e ∧ e.j = j) → v'.data = x.data ∧ v'.owner = x.owner ∧ v'.executable = x.executable) := fun j hj fj => by
     obtain ⟨m, h, d, p, -⟩ := K.table.placed j hj fj
     obtain ⟨r, a', hr, ha, w, nw, g⟩ := W.region j m h d hj fj p
     obtain ⟨x, hx⟩ := P₁.there j hj fj
@@ -104,7 +104,7 @@ theorem settled (K : Known T₀ instr regions metas) {amb : Nat → Prop} {T T' 
         rw [dx] at h2 ⊢; exact tidy q e x he (by rw [ej]; exact hx) k h1 h2
     · have no : ∀ (q : Nat) (e : Entry), es[q]? = some e → idxOf instr e.j ≠ idxOf instr j := fun q e he c => en ⟨q, e, he, idx q e he c⟩
       obtain ⟨s1, s2⟩ := R.still (idxOf instr j) fun q e he _ => no q e he
-      have t1 := Y.rest (idxOf instr j) fun q e _ he => (no q e he).symm
+      have t1 := (Y.rest (idxOf instr j) fun q e _ he => (no q e he).symm).1
       have hu' := t1.trans hx
       obtain ⟨u, hu⟩ := Y.pair.same.get hu'
       have s1 := s1 u v hu hv0
@@ -126,7 +126,7 @@ theorem settled (K : Known T₀ instr regions metas) {amb : Nat → Prop} {T T' 
     cases b.input[k]? <;> rfl
   have unnamed : ∀ j, j < instr.accounts.size → Fresh instr j → (¬ ∃ (p : Nat) (e : Entry), es[p]? = some e ∧ e.j = j) → V'.canDataBeChanged instr j = T'.canDataBeChanged instr j := fun j hj fj no => by
     obtain ⟨m, h, d, r, x, v', v, p, hr, -, hx, -, hv, -, -, -, -, st⟩ := each j hj fj
-    rw [← (looked j m h d r x hj fj p hr hx).2, change_eq hj hv, change_eq hj hx, (st no).2, program]
+    rw [← (looked j m h d r x hj fj p hr hx).2, change_eq hj hv, change_eq hj hx, (st no).2.1, program]
   refine ⟨⟨R.tables.weaken fun k x x' hx hx' l => .inl ?_, rfl, ?_, R.cap, fun k d r hd hr no => ?_, fun k d r hd hr no => ?_, fun j m h d hj fj p => ?_⟩, ⟨I.cut.rodata, I.cut.stack, I.cut.heap, I.cut.one, I.cut.long, by simpa [refreshed, later] using I.cut.count, fun i r hr => ?_⟩⟩
   · obtain ⟨l, no⟩ := l
     rcases l with l | ⟨j, hj, fj, rfl, c⟩
@@ -169,7 +169,7 @@ theorem settled (K : Known T₀ instr regions metas) {amb : Nat → Prop} {T T' 
           exact g
     have c := Y.pair.count
     have sl := R.slack
-    show V.resizeDelta - _ = V'.resizeDelta - _
+    show V.resizeDelta - _ + (lag : Int) = V'.resizeDelta - _
     rw [total_]; omega
   · rw [plainly k d hd no] at hr
     have hk : k < b₀.input.size := by rw [← n']; exact (Array.getElem?_eq_some_iff.1 hr).1
