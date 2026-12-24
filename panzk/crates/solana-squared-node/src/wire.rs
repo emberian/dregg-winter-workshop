@@ -15,6 +15,14 @@ use dsig_binfield::{TensorZodaPlan, ZodaSampleProof, ZodaSecurityTarget};
 use dsig_realcrypto::mlkem_diversified::CT_BYTES;
 use dsig_slab::slab_circuit::SlabCircuitProof;
 use dsig_solana_wire::bridge_vault::{HEADER_BYTES, HANDOFF_BODY, HANDOFF_BYTES, HANDOFF_TAG, Handoff, Header};
+
+/// The header in `bytes`, as a node of a network gave it, which may be of another version than this program.
+pub fn read_header(bytes: &[u8]) -> Result<Header, String> {
+    let b: &[u8; HEADER_BYTES] = bytes.try_into().map_err(|_| {
+        format!("a header of {} bytes, and this program reads those of {HEADER_BYTES}: the network's nodes are of another version. Use a build of the version that they run (docs/guide/following.md names the public network's)", bytes.len())
+    })?;
+    Ok(Header::from_bytes(b))
+}
 use panzk_zkvm::sem_vm::SemVmZkProof;
 use panzk_zkvm::solana_slot::account_proof::AccountInfoSnapshot;
 use panzk_zkvm::solana_squared::atomic::wire::Wire as _;

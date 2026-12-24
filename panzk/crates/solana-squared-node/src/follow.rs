@@ -40,7 +40,7 @@ use crate::durable::Records;
 use crate::l1::{L1Adapter as _, L1VaultSnapshot, SolanaRpcL1Client, is_local, rpc_url};
 use crate::net::{Reply, query_num, refuse, reply};
 use crate::note_history::{Kept, Told};
-use crate::wire::{BinReader, BinWriter, decode_availability, encode_availability, read_op_cert, write_op_cert};
+use crate::wire::{read_header, BinReader, BinWriter, decode_availability, encode_availability, read_op_cert, write_op_cert};
 
 /// How often Solana is asked, a public RPC and one of this machine.
 const LOOK: Duration = Duration::from_secs(15);
@@ -101,7 +101,7 @@ impl Batch {
     /// What `GET /light/batch/<n>` answered, and the hand-overs with it. Nothing of it is checked but that it reads.
     fn of_json(v: &Value) -> Result<(Self, Vec<Step>), String> {
         let bytes = |name: &str| unhex(name, v[name].as_str().ok_or_else(|| format!("no {name}"))?);
-        let header = Header::from_bytes(&bytes("header_hex")?.try_into().map_err(|_| "not a header")?);
+        let header = read_header(&bytes("header_hex")?)?;
         let cert = bytes("cert_hex")?;
         let mut r = BinReader::new(&cert);
         let cert = read_op_cert(&mut r).filter(|_| r.is_empty()).ok_or("not a certificate")?;
