@@ -236,6 +236,8 @@ function Circuits(p: { chain: Chain; session: Session; at: string }) {
 export function Optimize(p: { chain: Chain; session: Session; at: string }) {
   const byCommittee = () => p.chain.status()?.settled_by !== "proof";
   return <>
+    {/* A network without an account whose verifier can be replaced has nothing of that to show. */}
+    <Show when={p.chain.state()?.cells?.length} fallback={<h1>Contracts that are upgraded by proof</h1>}><>
     <h1>Contracts that are upgraded by proof</h1>
     <p class="lead">Upgrading a contract usually means trusting whoever holds the upgrade key. Here the rules of an account are fixed, and the program that checks them can be replaced by any other that is proved to keep them. No team or committee approves a replacement. The network checks the proof.</p>
     <Verifiers chain={p.chain} session={p.session} at={p.at} />
@@ -249,6 +251,7 @@ export function Optimize(p: { chain: Chain; session: Session; at: string }) {
       <h3>What you still trust</h3>
       <p><Show when={byCommittee()} fallback="Solana checks every batch of this network by a proof.">The members of this network's committee check the certificates, and Solana takes the word of a quorum of them. {p.chain.producers() ? "They are its producers, and a quorum is more than two thirds of their stake." : "On this test network one operator holds all of their keys."}</Show> A certificate says that the owner's way out exists. It does not say that it is quick to compute, so a replacement needs the owner's signature unless the account was made to pay for fewer steps.</p>
     </Panel>
+    </></Show>
     <Circuits chain={p.chain} session={p.session} at={p.at} />
   </>;
 }
