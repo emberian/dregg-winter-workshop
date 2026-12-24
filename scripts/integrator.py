@@ -964,13 +964,15 @@ def gate_rows(src, asked=True):
 
 # What runs the tests of a `tree:` line, by its target: a shell command for the line's filters and arguments, and how many tests its
 # output says passed, and what names one that failed. Each fails by itself when a test does; a run of none is no green either.
+# The packages that the nearest lock file names, here or up to three directories above, are fetched once, without running a script of theirs, and kept
+# beside the tools. Where there is none nothing is fetched.
+PACKAGES = ('for L in . .. ../.. ../../..; do [ ! -f $L/package-lock.json ] || { M=%s/npm-$(sha256sum $L/package-lock.json | cut -c1-16); [ -d "$M" ] || { N="$M.$$"; mkdir "$N" && '
+            'cp $L/package.json $L/package-lock.json "$N" && (cd "$N" && npm ci --ignore-scripts --no-audit --no-fund) && { mv -T "$N" "$M" 2>/dev/null || rm -rf "$N"; }; } && '
+            'ln -sfn "$M/node_modules" $L/node_modules; break; }; done && ' % shlex.quote(str(ROOT / "tools")))
 RUNNERS = {
-    "node": (lambda f, a: "node --test " + " ".join(f + a), r"^\S+ pass (\d+)$", r"^✖ ([^\n(]+)"),
+    "node": (lambda f, a: PACKAGES + "node --test " + " ".join(f + a), r"^\S+ pass (\d+)$", r"^✖ ([^\n(]+)"),
     "forge": (lambda f, a: " ".join(["forge test -j 4", *(["--match-contract", shlex.quote(f"^({'|'.join(f)})$")] if f else []), *a]), r"(\d+) tests? passed", r"^\[FAIL[^\n]*\] (\w+)\("),
-    # The packages of a lock file are fetched once, without running a script of theirs, and kept beside the tools.
-    "tsc": (lambda f, a: 'M=%s/npm-$(sha256sum package-lock.json | cut -c1-16); [ -d "$M" ] || { rm -rf "$M.new"; mkdir "$M.new" && cp package.json package-lock.json "$M.new" && '
-                         '(cd "$M.new" && npm ci --ignore-scripts --no-audit --no-fund) && mv "$M.new" "$M"; } && ln -sfn "$M/node_modules" node_modules && '
-                         "node node_modules/typescript/bin/tsc --noEmit && echo 1 project checked" % shlex.quote(str(ROOT / "tools")), r"^(\d+) project checked$", r"^(\S+\.tsx?\(\d+,\d+\)): error"),
+    "tsc": (lambda f, a: PACKAGES + "node node_modules/typescript/bin/tsc --noEmit && echo 1 project checked", r"^(\d+) project checked$", r"^(\S+\.tsx?\(\d+,\d+\)): error"),
 }
 
 
