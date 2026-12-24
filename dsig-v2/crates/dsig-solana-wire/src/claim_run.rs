@@ -20,6 +20,8 @@
 //!   the instance names, of the statement about that floor and that circuit ([`admitted`]). No signer's word is taken for one;
 //! * **a leg under a book's key**: a check of a proof this program finished, under that key, of the leg's statement ([`proven_leg`]). So any rule that a `SemVm` book
 //!   can state, a wallet's of another signature or a pool's, is a key here;
+//! * **a leg of an account of private notes**, and of the pool that its owners trade with: the account's rule carried out here, beside checks of the owners' proofs that
+//!   the program its key names finished ([`shielded`]);
 //! * **a Solana transaction**: its signatures, and its message carried out here ([`Tx`]): the fee, lamports
 //!   moved by the System program and the ledger's bridge, and the deployed bytecode of every other
 //!   instruction, instruction by instruction. The rules are those of `sbpf_zk_exec` and of the runtime's
@@ -38,6 +40,7 @@ use crate::ledger_run::{ACCOUNT, CALL, Crossing, Dg, LIMIT, ZERO, chain_from, co
 use crate::semvm::machine;
 use crate::vault_floor::{self, CHECKER, Checker, Circuit, Terms};
 
+pub mod shielded;
 pub mod stuck;
 
 pub type Key = [u8; 32];
@@ -148,8 +151,13 @@ const RUN: u64 = 3;
 const AFTER: u64 = 4;
 /// Opening the accounts of a call that is said not to run ([`stuck`]).
 const OPENS: u64 = 5;
+/// Inside a leg of an account of private notes ([`shielded`]), or after one that gave a pool an order, which the pool's leg has yet to show.
+const SHIELDED: u64 = 6;
+const ORDERED: u64 = 7;
 
 /// Compute units of the work, over what it costs.
+use price::BLOCK;
+
 pub mod price {
     pub const CALL: u64 = 12_000;
     /// A block of the sponge.
@@ -253,6 +261,8 @@ pub struct Head {
     spent: u64,
     depth: u64,
     frame: [[u64; 6]; FRAMES],
+    // The order that a leg of private notes gave a pool, in the phase `ORDERED`.
+    order: shielded::Order,
 }
 
 pub const HEAD: usize = size_of::<Head>();

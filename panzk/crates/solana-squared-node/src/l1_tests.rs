@@ -796,6 +796,140 @@ fn a_strangers_message_does_not_stop_a_vault_of_proofs() {
     }
 }
 
+/// One ledger has public accounts and private notes, and L1 settles both by proofs, with nobody's word for either: a public account pays into notes, two owners trade
+/// theirs with the pool at one price, one takes lamports out to an address on L1. Whoever settles is told no more than what the batch's data says.
+#[test]
+fn accounts_and_private_notes_settle_by_proofs() {
+    use crate::book::{Assembled, DeskState, Env, PublicPart, assemble};
+    use crate::l1_proof::{Claimed, Words, check};
+    use crate::l1_shown::Shown;
+    use crate::wire::{MempoolAction, PaidNote, ProverJob, ProverOutput, ShieldedRecordWire, encode_proving_tape};
+    use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Offer, Owned};
+    use panzk_zkvm::solana_squared::shielded_note::{exit_binding, exit_notes};
+    use panzk_zkvm::solana_squared::step::claims::{Claim, key_of};
+    use panzk_zkvm::solana_squared::step::{Keys, Moves, home_of, tx_of};
+    use dreggference_wire::pool5::{DrgPool5Note, POOL5_QUAD_DEPTH, SparsePool5Tree};
+
+    const SOL: u64 = 1_000_000_000;
+    let dir = tempfile::tempdir().unwrap();
+    let execution = L1ExecutionKind::L1ZkProof { room: "open".into(), floors_enabled: false };
+    let options = KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 1, slot_len: 1, execution, ..KeygenOptions::new(dir.path().join("net")) };
+    let made = generate_cluster_configs(&options).unwrap();
+    let committee = (0..4).map(|i| load_ed25519_signing_key(made.keys_dir.join(format!("committee-{i}.ed25519.key"))).unwrap()).collect();
+    let n = Net { keys: made.keys_dir, manifest: made.manifest, committee, _dir: dir };
+    let t = std::time::Instant::now();
+    let l = n.open();
+    println!("L1 begins, with the circuits sealed: {} ms", t.elapsed().as_millis());
+    let mut env = Env::new(&n.manifest, [1; 32], None, &n.keys).unwrap();
+    let mut state = DeskState::genesis(&env, &n.manifest).unwrap();
+
+    // A batch of `actions`, made, proved, looked over as the sequencer does, and settled.
+    let batch = |env: &mut Env, state: &mut DeskState, actions: Vec<MempoolAction>| -> Assembled {
+        l.warp_slots(n.manifest.slot_len).unwrap();
+        let s = l.observe_vault().unwrap();
+        let public = PublicPart {
+            slot: s.slot_at(s.slot).unwrap(),
+            inbox: s.inbox,
+            deposits: s.pending_deposits.iter().map(|d| hex::encode(d.to_entry().unwrap().to_bytes())).collect(),
+            items: actions.into_iter().map(Into::into).collect(),
+            prices: [1, 1, 1_000],
+            keys: vec![],
+            tables: vec![],
+        };
+        let a = assemble(env, state, &public, &[], true).unwrap();
+        assert!(a.results.iter().all(Result::is_ok), "{:?}", a.results);
+        let L1ExecutionKind::L1ZkProof { room, .. } = &n.manifest.execution else { unreachable!() };
+        let job = ProverJob::L1TransparentSpan { job_id: 0, first_seq: s.seq, last_seq: s.seq, room_name: room.clone(), tape_wire_hex: hex::encode(encode_proving_tape(&a.tape)) };
+        let made = crate::core::execute_prover_job(&job, n.manifest.bin_profile(), 0, false).unwrap();
+        let ProverOutput::L1TransparentSpan { vk_words, book_words, proof_words, .. } = made else { unreachable!() };
+        let shown = Shown::of(env, a.batch.claims(), &a.proofs).unwrap();
+        assert_eq!(shown.as_ref().map(|s| Shown::from_bytes(&s.to_bytes()).unwrap()), shown);
+        let of = Claimed { header: &a.header, place: &a.place, inbox: a.inbox, deposits: &a.tape.deposits, exits: &a.tape.exits, shown: shown.as_ref() };
+        check(&n.manifest, Words { key: &vk_words, book: &book_words, proof: &proof_words }, &of).unwrap();
+        let (claims, checks, calls) = (a.batch.claims().len(), shown.as_ref().map_or(0, |s| s.checks.len()), shown.as_ref().map_or(0, |s| s.calls.len()));
+        let action = |shown| L1Action::SettleTrustlessProof {
+            header: a.header, cert: n.certify(&a.header, &[0, 1, 2]).into(), vk_words: vk_words.clone(), book_words: book_words.clone(), proof_words: proof_words.clone(),
+            deposits: a.tape.deposits.clone(), exits: a.tape.exits.clone(), shown,
+        };
+        if claims > 0 {
+            refused(l.execute_action(&action(None)), &format!("Custom({})", dsig_solana_wire::semvm::machine::Refused::Claims as u32));
+            assert_eq!(l.observe_vault().unwrap().seq, s.seq);
+        }
+        let t = std::time::Instant::now();
+        let units = l.execute_action(&action(shown)).unwrap();
+        println!("batch {}: {claims} claims, {checks} proofs of owners, {calls} calls: {units} units, {} ms", s.seq, t.elapsed().as_millis());
+        assert_eq!(l.observe_vault().unwrap().seq, s.seq + 1);
+        *state = a.after.clone();
+        a
+    };
+
+    // Alice has a public account, of one-time keys.
+    let (keys, plain) = (Keys::new([7; 32]), [1, 0, 0, 0]);
+    let alice = home_of(&keys.vk(), None, &plain, 0);
+    batch(&mut env, &mut state, vec![MempoolAction::CreateAccount { vk: keys.vk(), commitment: plain, number: 0, signer_pubkey_hex: None }]);
+    l.deposit(20 * SOL, &panzk_zkvm::solana_squared::step::wide(&alice), None).unwrap();
+    batch(&mut env, &mut state, vec![]);
+
+    // She pays into two notes. The payment is public.
+    let p = env.pool.clone().unwrap();
+    let own = |i: u8, n: u64| {
+        let (key, guard) = ([i; 32], [i ^ 0xFF; 32]);
+        Owned { note: DrgPool5Note::standard([0; 32], n, amm::owner_of(&key, &guard), [i; 24]), key, guard }
+    };
+    let mine = [own(1, 5 * SOL), own(2, 4 * SOL)];
+    let fee = 5_000;
+    let nonce = state.ledger.get(&alice).unwrap().as_vk().unwrap().nonce;
+    let salt = amm::shield_salt(&mine.map(|o| o.note), nonce);
+    let slot = |l: &InMemoryLiteSvmL1| { let s = l.observe_vault().unwrap(); s.slot_at(s.slot + n.manifest.slot_len).unwrap() };
+    let leg = Claim::Leg {
+        tx: tx_of(&salt, &[], [alice, p.notes].into_iter()), key: alice, commitment: plain, moves: Moves::lamports(-((9 * SOL + fee) as i64)),
+        before: plain, vk: keys.vk(), nonce, slot: slot(&l),
+    };
+    let shield = MempoolAction::Shield {
+        from: alice, from_new_commitment: plain, fee, signer_pubkey_hex: None, records: vec![],
+        notes: mine.iter().map(|o| PaidNote { asset: 0, amount: o.note.amount, owner_hex: hex::encode(o.note.owner_root), salt_hex: hex::encode(o.note.salt) }).collect(),
+        auth_hex: hex::encode(keys.sign(nonce, &leg.digest(&env.inst).unwrap()).unwrap().to_bytes()),
+    };
+    batch(&mut env, &mut state, vec![shield]);
+    let has = |s: &DeskState, k: &[u64; 4]| panzk_zkvm::solana_squared::net(&s.ledger.get(k).unwrap().holds(), 0);
+    assert_eq!((has(&state, &alice), has(&state, &p.notes)), (i128::from(11 * SOL - fee), i128::from(9 * SOL)));
+
+    // Two owners trade their notes with the public pool, in one order.
+    let blank = ShieldedRecordWire {
+        commitment_hex: "00".repeat(32), leaf_index: 0, ciphertext_hex: "11".repeat(dsig_realcrypto::mlkem_diversified::CT_BYTES), body_hex: "22".repeat(40), sealed_hex: None,
+    };
+    let until = slot(&l) + 1_000;
+    let swaps = mine.iter().enumerate().map(|(i, o)| {
+        let offer = Offer { sell: false, amount: o.note.amount - SOL, least: 1, owner: o.note.owner_root, salt_in: [0x40 + i as u8; 24], salt_out: [0x50 + i as u8; 24] };
+        let x = state.notes.as_ref().unwrap().intend_to(o, offer, (o.note.owner_root, [0x60 + i as u8; 24]), until, env.profile(), [i as u8; 32]).unwrap();
+        MempoolAction::ShieldedSwap {
+            sell: false, amount: offer.amount, least: 1, owner_hex: hex::encode(offer.owner), salt_in_hex: hex::encode(offer.salt_in), salt_out_hex: hex::encode(offer.salt_out), until,
+            spend_wire_hex: hex::encode(x.spend.to_bytes()), payout: blank.clone(), change: None,
+        }
+    }).collect();
+    let was = state.pool.unwrap();
+    batch(&mut env, &mut state, swaps);
+    let is = state.pool.unwrap();
+    assert!(is.lamports > was.lamports && is.tokens < was.tokens, "the pool traded with both at once");
+
+    // One takes the lamports that were left out, to an address on L1. Nobody is told whose note it was.
+    let left = Owned { note: DrgPool5Note::standard([0; 32], SOL, mine[0].note.owner_root, [0x60; 24]), ..mine[0] };
+    let (notes, to) = (state.notes.clone().unwrap(), [0x5A; 32]);
+    let mut tree = SparsePool5Tree::new(POOL5_QUAD_DEPTH).unwrap();
+    state.leaves.iter().for_each(|c| drop(tree.insert(*c).unwrap()));
+    let gone = SOL / 2;
+    let spend = amm::Spending::new(
+        notes.scope(), exit_binding(&notes.scope(), &key_of(&to), gone - fee, fee), &left, notes.find(&left.note.commitment()).unwrap(), &tree,
+        exit_notes(&left, gone, (left.note.owner_root, [0x70; 24])).unwrap(), gone,
+    ).unwrap().prove_for(env.profile(), [9; 32], true).unwrap();
+    let exit = MempoolAction::ShieldedExit { to_hex: hex::encode(to), lamports: gone - fee, fee, spend_wire_hex: hex::encode(spend.to_bytes()), change: None };
+    // A note is spent once, whatever else is asked for it.
+    let a = batch(&mut env, &mut state, vec![exit]);
+    l.execute_action(&L1Action::ClaimExit { header: a.header, exits: a.exits.clone(), index: 0 }).unwrap();
+    assert_eq!(l.balance(&to).unwrap(), gone - fee);
+    assert!(l.observe_vault().unwrap().vault_lamports >= 1);
+}
+
 /// An L1 whose answer to the `n`th question for accounts, from 0, is `answer(n, keys)`.
 struct Between<F> {
     l1: Arc<LiteSvmRpc>,

@@ -188,6 +188,8 @@ pub(super) fn blocks(ask: &Ask, limit: Option<u128>, paid: u64) -> Vec<Root> {
 #[derive(Clone, Debug)]
 pub struct PoolLeg {
     pub key: PoolKey,
+    /// The pool before them. The proof is of its commitment; the vault's program, which runs the order itself, is given it.
+    pub pool: Pool,
     pub orders: u64,
     /// The digest of the orders with what each was paid.
     pub fills: Root,
@@ -254,7 +256,7 @@ pub fn prove(key: &PoolKey, pool: &Pool, asks: &[Ask], profile: BinZkProfile, en
     let s = &exec.statement;
     let fills = chain(&asks.iter().zip(&outcome.paid).map(|(o, p)| block(o, *p)).collect::<Vec<_>>());
     let proof = book().prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(profile, Destination::Offchain), entropy))?;
-    let leg = PoolLeg { key: *key, orders: asks.len() as u64, fills, ret0: s.ret0, fuel_out: s.fuel_out, proof };
+    let leg = PoolLeg { key: *key, pool: *pool, orders: asks.len() as u64, fills, ret0: s.ret0, fuel_out: s.fuel_out, proof };
     debug_assert_eq!(leg.statement(&pool.commitment(), &outcome.after.commitment(), &outcome.gained), *s);
     Ok((outcome, leg))
 }

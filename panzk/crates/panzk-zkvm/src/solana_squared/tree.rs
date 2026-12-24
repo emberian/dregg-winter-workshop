@@ -178,6 +178,25 @@ impl Trie {
         }
     }
 
+    /// What a program that has the root alone is given to follow the path to `k` (`claim_run::shielded`): what is beside the path from the root down, and the entry of
+    /// another key where the path ends in one. `None` where this part does not reach it.
+    pub fn way(&self, k: &[u8; 50]) -> Option<(Vec<Hash>, Option<(Hash, Hash)>)> {
+        let p = place(k);
+        let (mut n, mut beside) = (&self.0, Vec::new());
+        loop {
+            match n {
+                Node::Empty => return Some((beside, None)),
+                Node::Stub(_) => return None,
+                Node::Leaf(q, v) => return Some((beside, (*q != p).then_some((*q, *v)))),
+                Node::Branch(_, kids) => {
+                    let way = bit(&p, beside.len()) as usize;
+                    beside.push(kids[1 - way].hash());
+                    n = &kids[way];
+                }
+            }
+        }
+    }
+
     /// The other side of each branch above the leaf of `k`, from the leaf up: with the leaf's hash they give the root. `None` where `k` has no
     /// value, or this part does not reach it.
     pub fn path(&self, k: &[u8; 50]) -> Option<Vec<Hash>> {

@@ -33,7 +33,7 @@ use super::{
     lane_of_hex, send, signed_by, strip_message, to_all, unhex, why,
 };
 use crate::markets::MarketAct;
-use crate::book::{Assembled, CLAIMLESS, Draft, Entry, PublicPart, account_of, assemble, blind_fee, blind_fee_message, intent_of, spends};
+use crate::book::{Assembled, Draft, Entry, PublicPart, account_of, assemble, blind_fee, blind_fee_message, intent_of, spends};
 use crate::config::{L1ExecutionKind, load_ed25519_signing_key};
 use crate::l1::RUN_SHOWN;
 use crate::slots::{self, slot_fees};
@@ -70,7 +70,7 @@ pub(super) fn lease_ms(c: &Common) -> u64 {
 fn desks(a: &MempoolAction) -> bool {
     matches!(
         a,
-        MempoolAction::ShieldedFaucet { .. } | MempoolAction::ShieldedSwap { .. } | MempoolAction::ShieldedExit { .. } | MempoolAction::ShieldedRenew { .. } | MempoolAction::Market { .. }
+        MempoolAction::Shield { .. } | MempoolAction::ShieldedFaucet { .. } | MempoolAction::ShieldedSwap { .. } | MempoolAction::ShieldedExit { .. } | MempoolAction::ShieldedRenew { .. } | MempoolAction::Market { .. }
     )
 }
 
@@ -694,9 +694,9 @@ impl Sequencer {
 
     fn sealed(&mut self, c: &mut Common, req_id: Option<u64>, action: MempoolAction) -> Result<(), String> {
         let MempoolAction::SubmitBlindOrder { lane_hex: lane, order_wire_hex: order } = &action else { return Err("not a sealed order".into()) };
-        // The payer's signature is one of the claims.
-        if c.env.claimless {
-            return Err(CLAIMLESS.into());
+        // The payer's signature is one of the claims, and a vault that L1 runs the batches of is shown none.
+        if c.env.claimless && !c.env.proved {
+            return Err("L1 runs this vault's batches itself, and nobody would show it a sealed order's fee".into());
         }
         let (want, (prev, pair)) = (c.com.lane(self.head.seq, self.round(c)), self.before(c));
         if lane_of_hex(lane)? != want {

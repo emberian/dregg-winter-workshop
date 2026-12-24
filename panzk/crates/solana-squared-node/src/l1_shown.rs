@@ -2,28 +2,77 @@
 //! What shows L1 the claims that a batch's proof leaves.
 //!
 //! A vault that settles by proofs takes nobody's word for a claim: its program establishes each ([`claim_run`]), in an account that `CHECK_SETTLE` reads beside the
-//! check of the proof. Here the ledger runs no Solana programs, and an action of the network's own that would leave a claim is refused
-//! ([`crate::book::CLAIMLESS`]). What is left is what somebody put into L1's queue and the ledger could not take in: a message, or an account whose place is taken.
-//! Anybody can put such an entry there, no batch may leave it out, and the claim that it does not stay is one call of the L1 program.
+//! check of the proof. An action that would leave a claim L1 cannot establish is refused before it is in a batch ([`crate::book::Env::shows`]), so three kinds are left:
+//!
+//! * what somebody put into L1's queue and the ledger could not take in: a message, or an account whose place is taken. Anybody can put such an entry there, no batch may leave
+//!   it out, and the claim that it does not stay is one call of the L1 program;
+//! * a leg of an account under an Ed25519 key, by its signature;
+//! * a leg of the account of private notes and of the pool that it trades with ([`claim_run::shielded`]). The program carries the account's rule out itself, in some tens of
+//!   calls, and the owners' proofs are checked beside it, each in an account of the verifier's program that the account's key names ([`SlabCheck`]).
 
-use dsig_solana_wire::bridge_vault::CLAIMS_STUCK;
-use dsig_solana_wire::claim_run::{self, stuck};
+use dsig_solana_wire::bridge_vault::{CLAIMS_CONSENT, CLAIMS_LEG, CLAIMS_NOTES, CLAIMS_NOTES_GO, CLAIMS_POOL, CLAIMS_SPENT, CLAIMS_STUCK, CLAIMS_WRITE};
+use dsig_solana_wire::claim_run::{self, Head, Refused, shielded, stuck};
+use dsig_solana_wire::keccak::HostKeccak256;
+use dsig_solana_wire::prover::ProvedSlab;
 use dsig_solana_wire::semvm::machine;
 use panzk_zkvm::solana_squared::evidence::{Address, Proof};
+use panzk_zkvm::solana_squared::operator::signed_by;
+use panzk_zkvm::solana_squared::shielded_amm::checked_stage;
 use panzk_zkvm::solana_squared::step::claims::Claim;
-use panzk_zkvm::solana_squared::step::l1_claims::{Show, opening, script};
+use panzk_zkvm::solana_squared::step::l1_claims::{Show, Signed, opening, script};
 use serde::{Deserialize, Serialize};
 
 use crate::book::Env;
+use crate::wire::{BinReader, BinWriter};
 
-/// Bytes of the account: the calls here keep nothing beside its head.
-pub const SPACE: usize = claim_run::space(0, 0, 0, 0).next_multiple_of(8);
+/// Bytes written in one call, and the compute units of one that carries a leg on.
+const PIECE: usize = 3_400;
+const LEG_UNITS: u32 = 1_300_000;
 
-/// The data of `CLAIMS_OPEN`, and the calls after it, each its opcode and data, in the claims' order.
+/// One call of the program on the account of claims.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Call {
+    /// Its opcode and data. Where `signed` is not empty the byte after the opcode is the place of the signatures' instruction, which whoever sends it fills in.
+    pub data: Vec<u8>,
+    pub signed: Vec<Signed>,
+}
+
+/// A proof that the verifier's program checks, in an account of its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlabCheck {
+    pub verifier: Address,
+    pub proof: ProvedSlab,
+}
+
+/// The data of `CLAIMS_OPEN` and the calls after it, in the claims' order.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(into = "String", try_from = "String")]
 pub struct Shown {
+    /// Bytes of the account.
+    pub space: usize,
     pub opening: Vec<u8>,
-    pub calls: Vec<Vec<u8>>,
+    pub calls: Vec<Call>,
+    /// By the order of the calls that take them.
+    pub checks: Vec<SlabCheck>,
+}
+
+impl From<Shown> for String {
+    fn from(s: Shown) -> String {
+        hex::encode(s.to_bytes())
+    }
+}
+
+impl TryFrom<String> for Shown {
+    type Error = String;
+    fn try_from(s: String) -> Result<Self, String> {
+        hex::decode(s).ok().and_then(|b| Shown::from_bytes(&b)).ok_or_else(|| "not what shows a batch's claims".into())
+    }
+}
+
+/// An account's words as bytes.
+fn slice(w: &mut [u64]) -> &mut [u8] {
+    // SAFETY: words are bytes.
+    unsafe { std::slice::from_raw_parts_mut(w.as_mut_ptr().cast(), 8 * w.len()) }
 }
 
 impl Shown {
@@ -33,43 +82,146 @@ impl Shown {
             return Ok(None);
         }
         let s = script(&env.world, &env.of, claims, proofs, &Default::default())?;
-        let call = |(i, show): (usize, &Show)| match show {
-            Show::Stuck(p) if p.message.is_empty() && p.accounts.is_empty() && p.paths.is_empty() => Ok([&[CLAIMS_STUCK][..], &p.data].concat()),
-            _ => Err(format!("claim {i}: a vault that settles by proofs leaves only what its queue could not bring in")),
-        };
-        Ok(Some(Shown { opening: opening(&env.world, &env.of, &s)?, calls: s.shows.iter().enumerate().map(call).collect::<Result<_, _>>()? }))
+        let (mut calls, mut checks) = (Vec::new(), Vec::new());
+        let plain = |data| Call { data, signed: vec![] };
+        for (i, show) in s.shows.iter().enumerate() {
+            match show {
+                Show::Stuck(p) if p.message.is_empty() && p.accounts.is_empty() && p.paths.is_empty() => calls.push(plain([&[CLAIMS_STUCK][..], &p.data].concat())),
+                Show::Call { op: CLAIMS_POOL, data, .. } => calls.push(plain([&[CLAIMS_POOL][..], data].concat())),
+                Show::Call { op: op @ (CLAIMS_LEG | CLAIMS_CONSENT), data, signed } => calls.push(Call { data: [&[*op, 0][..], data].concat(), signed: signed.clone() }),
+                Show::Notes { verifier, begin, leg } => {
+                    let at = claim_run::data_at(s.stack, s.heap);
+                    for (from, b) in leg.writes() {
+                        for (k, piece) in b.chunks(PIECE).enumerate() {
+                            calls.push(plain([&[CLAIMS_WRITE][..], &((at + from + k * PIECE) as u32).to_le_bytes(), piece].concat()));
+                        }
+                    }
+                    calls.push(plain([&[CLAIMS_NOTES][..], begin].concat()));
+                    calls.extend((0..leg.proofs.len()).map(|k| plain(vec![CLAIMS_SPENT, k as u8])));
+                    checks.extend(leg.proofs.iter().map(|p| SlabCheck { verifier: *verifier, proof: p.clone() }));
+                    // How many it takes is seen by carrying it out.
+                    let mut w = vec![0u64; s.space / 8];
+                    let (h, m) = claim_run::split(slice(&mut w)).ok_or("the size of an account of claims")?;
+                    claim_run::open(h, m, &[0; 32], &env.instance, &opening(&env.world, &env.of, &s)?, 0, |_| None).map_err(|e| format!("the opening of the claims: {e:?}"))?;
+                    let n = leg.run(h, m, at, begin, verifier, u64::from(LEG_UNITS)).map_err(|e| format!("claim {i}: {e:?}"))?;
+                    calls.extend((0..n).map(|_| plain([&[CLAIMS_NOTES_GO][..], &LEG_UNITS.to_le_bytes()].concat())));
+                }
+                _ => return Err(format!("claim {i}: one that L1 is not shown here")),
+            }
+        }
+        Ok(Some(Shown { space: s.space, opening: opening(&env.world, &env.of, &s)?, calls, checks }))
     }
 
-    /// The account of `payer` for `vault` after the opening and after each call, by the program's own code.
+    /// The account of `payer` for `vault` after the opening and after each call, by the program's own code. A signature has to be good. That the proofs of `checks` are is
+    /// the verifier's program's to say, and is taken here.
     pub fn states(&self, payer: &Address, vault: &Address) -> Result<Vec<Vec<u64>>, String> {
-        let mut w = vec![0u64; SPACE / 8];
-        // SAFETY: words are bytes.
-        let bytes = |w: &mut Vec<u64>| unsafe { std::slice::from_raw_parts_mut(w.as_mut_ptr().cast::<u8>(), 8 * w.len()) };
+        let mut all = Vec::new();
+        self.each(payer, vault, |w| all.push(w.to_vec()))?;
+        Ok(all)
+    }
+
+    fn each(&self, payer: &Address, vault: &Address, mut see: impl FnMut(&[u64])) -> Result<(), String> {
+        let mut w = vec![0u64; self.space / 8];
         {
-            let (h, m) = claim_run::split(bytes(&mut w)).ok_or("the size of an account of claims")?;
+            let (h, m) = claim_run::split(slice(&mut w)).ok_or("the size of an account of claims")?;
             claim_run::open(h, m, payer, vault, &self.opening, 0, |_| None).map_err(|e| format!("the opening of the claims: {e:?}"))?;
         }
-        let mut all = vec![w.clone()];
+        see(&w);
+        let mut checks = self.checks.iter();
         for (i, call) in self.calls.iter().enumerate() {
-            let (h, m) = claim_run::split(bytes(&mut w)).ok_or("the size of an account of claims")?;
-            let data = call.strip_prefix(&[CLAIMS_STUCK]).ok_or_else(|| format!("claim {i}: not a call that shows one here"))?;
-            stuck::stuck(h, m, data).map_err(|e| format!("claim {i}: {e:?}"))?;
-            all.push(w.clone());
+            let (h, m) = claim_run::split(slice(&mut w)).ok_or("the size of an account of claims")?;
+            let next = matches!(call.data.first(), Some(&CLAIMS_SPENT)).then(|| checks.next()).flatten();
+            run(h, m, call, next).map_err(|e| format!("call {i} of the claims: {e:?}"))?;
+            see(&w);
         }
-        Ok(all)
+        Ok(())
     }
 
     /// The account when all is shown, for whoever checks as L1 does and pays for nothing.
     pub fn whole(&self, vault: &Address) -> Result<Vec<u64>, String> {
-        self.states(&[0; 32], vault)?.pop().ok_or_else(|| "no account of claims".into())
+        let mut last = Vec::new();
+        self.each(&[0; 32], vault, |w| {
+            last.clear();
+            last.extend_from_slice(w);
+        })?;
+        Ok(last)
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        serde_json::to_vec(self).expect("calls are JSON")
+        let mut w = BinWriter::new();
+        w.u64(self.space as u64);
+        w.bytes(&self.opening);
+        w.u32(self.calls.len() as u32);
+        for c in &self.calls {
+            w.bytes(&c.data);
+            w.u32(c.signed.len() as u32);
+            for (k, s, m) in &c.signed {
+                w.fixed(k);
+                w.fixed(s);
+                w.bytes(m);
+            }
+        }
+        w.u32(self.checks.len() as u32);
+        for SlabCheck { verifier, proof: p } in &self.checks {
+            w.fixed(verifier);
+            w.fixed(&p.vk_digest);
+            w.fixed(&p.statements_root);
+            w.u8(p.security_tier);
+            w.bytes(&p.proof_bytes);
+        }
+        w.finish()
     }
 
     pub fn from_bytes(b: &[u8]) -> Option<Self> {
-        serde_json::from_slice(b).ok()
+        const MOST: usize = 1 << 16;
+        let mut r = BinReader::new(b);
+        let (space, opening) = (r.u64()? as usize, r.vec(MOST)?);
+        let mut s = Shown { space: Some(space).filter(|n| n % 8 == 0 && *n <= 10 << 20)?, opening, calls: vec![], checks: vec![] };
+        for _ in 0..r.u32()? {
+            let mut c = Call { data: r.vec(MOST)?, signed: vec![] };
+            for _ in 0..r.u32()? {
+                c.signed.push((r.fixed()?, r.fixed()?, r.vec(MOST)?));
+            }
+            s.calls.push(c);
+        }
+        for _ in 0..r.u32()? {
+            let (verifier, vk_digest, statements_root, security_tier) = (r.fixed()?, r.fixed()?, r.fixed()?, r.u8()?);
+            s.checks.push(SlabCheck { verifier, proof: ProvedSlab { proof_bytes: r.vec(4 << 20)?, vk_digest, statements_root, batch_count: 1, security_tier } });
+        }
+        r.is_empty().then_some(s)
+    }
+}
+
+/// Make `call` as the program does, with the finished check `beside` of the proof that it takes.
+fn run(h: &mut Head, m: &mut [u8], call: &Call, beside: Option<&SlabCheck>) -> Result<(), Refused> {
+    let (op, data) = call.data.split_first().ok_or(Refused::Shape)?;
+    let by = |k: &Address, m: &[u8]| call.signed.iter().any(|s| s.0 == *k && s.2 == m && signed_by(k, m, &s.1));
+    let word = |b: &[u8]| Some(u32::from_le_bytes(b.get(..4)?.try_into().ok()?));
+    match *op {
+        CLAIMS_STUCK => stuck::stuck(h, m, data),
+        CLAIMS_WRITE => claim_run::write(h, m, word(data).ok_or(Refused::Shape)? as usize, &data[4..]),
+        CLAIMS_LEG => claim_run::leg(h, data.get(1..).ok_or(Refused::Shape)?, by),
+        CLAIMS_CONSENT => claim_run::consent(h, data.get(1..).ok_or(Refused::Shape)?, by),
+        CLAIMS_NOTES => shielded::begin(h, m, data),
+        CLAIMS_NOTES_GO => shielded::go(h, m, u64::from(word(data).ok_or(Refused::Shape)?)).map(|_| ()),
+        CLAIMS_POOL => shielded::pool(h, data),
+        CLAIMS_SPENT => {
+            let c = beside.ok_or(Refused::Signature)?;
+            shielded::spent(h, m, &HostKeccak256, &c.verifier, &checked_stage(&c.proof), *data.first().ok_or(Refused::Shape)?)
+        }
+        _ => Err(Refused::Shape),
+    }
+}
+
+/// Compute units to ask for `call` where it is one of several in a transaction, over what it takes.
+pub fn units(call: &Call) -> u32 {
+    match call.data[0] {
+        CLAIMS_NOTES_GO => LEG_UNITS + 40_000,
+        CLAIMS_STUCK => 440_000,
+        CLAIMS_WRITE => 12_000,
+        CLAIMS_POOL => 120_000,
+        // Digests of a key, a statement of some 90 words, and the op read again.
+        _ => 200_000,
     }
 }
 

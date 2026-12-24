@@ -1036,7 +1036,7 @@ impl Common {
             json!({
                 "account": hex::encode(p.notes_address), "asset": dec(k.asset), "pool": hex::encode(k.pool), "slack": k.slack.map(dec), "floor": dec(k.floor),
                 "epochSlots": dec(k.epoch_slots), "profile": self.manifest.profile.to_ascii_lowercase(),
-                "exit": k.out.map(|o| json!({ "verifier": hex::encode(o.verifier), "key": hex::encode(o.key), "tier": dec(o.tier.into()) })),
+                "exit": k.out.map(|o| json!({ "verifier": hex::encode(o.verifier), "key": hex::encode(o.key), "tier": dec(o.tier.into()), "legs": o.legs })),
                 "leaves": hashes(&mut s.leaves.iter()), "spent": hashes(&mut s.spent.iter().map(|x| &x.0)), "records": records,
             })
         });

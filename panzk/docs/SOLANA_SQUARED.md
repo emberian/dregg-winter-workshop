@@ -438,7 +438,7 @@ encryption are of the first epoch, and orders are sealed to reserved tickets aft
 |---|---|---|
 | L1 settles on | a quorum of the committee, or the stakers' certificate | the quorum, and L1's own run of the batch or check of its proof |
 | A dishonest quorum | can settle a false state | cannot; it can still withhold data or stop |
-| A batch with claims | settles: each member checks them | settles when L1 has established the same claims itself (`CLAIMS_*`, `claim_run`): legs and consents of Ed25519 keys, legs of programs' keys, transactions of Solana programs, and, where the instance names a checker of floors, treasuries' updates and upgrades |
+| A batch with claims | settles: each member checks them | settles when L1 has established the same claims itself (`CLAIMS_*`, `claim_run`): legs and consents of Ed25519 keys, legs of programs' keys, transactions of Solana programs, and, where the instance names a checker of floors, treasuries' updates and upgrades; and legs of the account of private notes and of the pool it trades with |
 | A closed batch | | settles by its proof: it has no claims, and no `CLAIMS_*` call is made. Its vault names the key of the room `closed`, of `keyed` for batches with claims of keys, or of both |
 | Claims L1 cannot establish | | a leg under any other key: a post-quantum or guarded wallet, a shielded account, a collection, a pool or an order book, a market, a house, a payment channel, a dispatch cell, an agent, a gate, a bounty, a replaceable verifier, a step across instances, an instance below (`step/l1_claims.rs`, `holder` and `script`). Such a batch does not settle. A node whose vault L1 checks this way takes no action that leaves a claim, of these kinds or of those above (`Env::claimless`) |
 | A dead committee | the same as on the right, if whoever opened the vault named a time for it (`V_WIND_SLOTS`), whose word it then is that the state is a step ledger's: the state is the last one that the committee signed for. If not, the vault stops | anybody winds it out after the lease and `V_WIND_SLOTS` more (`WIND_OUT`): `RECLAIM` returns deposits, `ESCAPE` pays accounts: whole, but a treasury by updates its floor allows. An account under a key of the row above has no way out, and had none before |
@@ -565,6 +565,13 @@ the two kinds of section 6, or `l1-proof`, a proof of it that L1 checks, in the 
 and opens the vault, `localnet up --on-cluster` starts the nodes, and `journey` does what a user does and checks each step.
 [`solana-squared-devnet.md`](../../docs/notes/solana-squared-devnet.md) is the network on Solana Devnet, and how to make another.
 
+**Private notes on a network that settles by proofs.** The step book's proof says that every batch balances, and names a leg of the notes' account by a claim. L1 establishes it in
+two parts. The owners' proofs, one for each note that is spent and one for a clearing, are checked by the slab verifier's program (`dsig-solana-sbf`), each in an account of its own
+(`l1_slab.rs`); the account's key names that program and the digests of its two circuits, so nobody who settles chooses them. The rest is carried out by the vault's program
+(`claim_run::shielded`): the tree of notes, the nullifiers with their histories, the rate, and the pool's order, which it runs itself. So neither the operator nor the committee is
+believed about private notes. It costs units and transactions on L1 for every note that is spent. A clearing takes six offers at once there and sixteen where a committee
+checks it, for a larger circuit's key is over what the verifier's program takes. `L1` in LiteSVM needs that program too: `DSIG_SOLANA_SBF_SO` names it.
+
 **Between nodes** (`net.rs`). A message is a `POST /peer`, and what the receiver has to say to it at once comes back in the answer. So a prover
 needs no address: it asks for work. `auth_token` in a node's configuration, one for the whole network, keeps others from that endpoint;
 `keygen` sets none. It is sent as it is: between machines, put the nodes on a private network or behind TLS. Votes, headers, releases and promises carry
@@ -603,6 +610,7 @@ Answers are `{"ok": …}` or `{"error": "…"}`. What changes the ledger goes on
 | `GET /markets` | The pool with concentrated liquidity, the order books and the hall of baskets (`markets::view`): prices, offers, who waits, and the last batches of the hall with their certificates. `null` where the network began without them |
 | `POST /markets/quote` | What an order there would come to now, if nobody else came: `{venue: "clmm" \| "book" \| "hall", …}` |
 | `POST /market` | An act on them (`markets::MarketAct`), answered once the batch is certified: `order`, `quote`, `open_book`, `basket`, `collect`, `fund` |
+| `POST /submit` `{"kind": "shield", …}` | A public account's payment into private notes, on a network that has them. The payment is public |
 | `POST /renew` | A shielded note into a new one of its owner. It takes back an offer of the note that waits |
 | `POST /submit` | Any action. The operator's receipt, with its promise when the bond covers it |
 | `GET /ticket-keys?seq=&round=&ticket=` | The members' keys for a ticket, which the wallet checks against their registered roots |
@@ -636,9 +644,9 @@ host gets its own nodes' keys and no others. There is no container and no orches
 
 **What it does not do.** Where one sequencer has the seat the network does not choose another: when it is gone, provers settle what was certified and
 nothing new is sequenced. Somebody who stakes on L1 and is not in the manifest is in the draw, and the slots they win stay empty: nodes take blocks of the manifest's producers. The committee hands over to itself with new keys (section 5), and nobody changes its members but by hand; where the vault is its stakers' there is no hand-over, and tickets end with the first `max_seqs_per_epoch` batches. A vault that asks for a run
-or a proof of each batch takes no action from this network's users that leaves a claim; the claims that L1's queue forces on a proved batch are shown to L1 with it. **`ESCAPE` pays accounts of a key or of L1's own.** The lamports
+of each batch takes no action that leaves a claim. One that asks for a proof of each takes those that L1 can be shown (`l1_shown.rs`), and refuses the rest with the reason: a public account's own order for the pool, a treasury, a private child. **`ESCAPE` pays accounts of a key or of L1's own.** The lamports
 of a public pool and of shielded notes have no holder it knows, and the fees that the ledger collected are nobody's: they stay in a vault that is wound out. `keygen`
-gives a vault that names its step ledger neither pool nor notes, and a committee's vault none with `--no-pool`. A vault that no batch settles in for the lease and
+gives a vault whose batches L1 runs itself neither pool nor notes, and any other none with `--no-pool`. A vault that no batch settles in for the lease and
 `--wind-slots` more (216,000, which is 14 hours at 0.24 s a slot and a day at 0.4 s, unless `keygen` is told another number) can be frozen by anybody, for good, and the watchtower does it.
 
 ## 8. Lean and Rust
@@ -702,6 +710,8 @@ network with Solana programs every member runs a message's programs again; nothi
 * The Rust writer from a `CircuitDesc` to the word circuit that is proved (`vk_refine.rs`), and the Rust decoder of a statement's
   public words. Lean's circuits are over the naturals and the proved ones over 64-bit words, so `VaultLive` holds of the proved
   circuit only up to counts near `2^64`.
+* That what L1 carries out of a leg of the private notes' account (`claim_run::shielded`) is that account's rule. `RoutedNullifiersStep`, `Pool5Spend`, `SwapClear` and
+  `ProofFission` have its parts, `L1Claims` takes the whole as `Native.proves`, and the theorem between them is still to be written. Tests compare it with the engine's check.
 * The Rust receivers and the L1 program are compiled Rust. The theorems are about the Lean kernel, book and judge they follow.
 
 **What the demonstration does not make:** the Qwen3.5 receipt in `demo` is a recorded one, verified in the run and proved

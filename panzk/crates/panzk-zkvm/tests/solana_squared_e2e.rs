@@ -3046,6 +3046,7 @@ impl L1 {
                 let accounts = vec![payer.clone(), rw(claims), ro(check)];
                 spent.add(self.send_in(&[self.ix(accounts, [&[l1::CLAIMS_ADMITTED][..], data].concat())], false, CRANK_LIMIT))?;
             }
+            Show::Notes { .. } => return Err("a leg of private notes, whose proofs the slab verifier's program checks: the node's tests show those".into()),
             Show::Stuck(p) => {
                 for (at, bytes) in [(0, &p.message), (claimed::data_at(s.stack, s.heap), &p.accounts)] {
                     for (i, chunk) in bytes.chunks(CHUNK).enumerate() {

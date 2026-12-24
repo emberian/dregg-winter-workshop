@@ -513,6 +513,56 @@ impl RoutedVerifier {
         Ok(())
     }
 
+    /// The state as the vault's program has it (`claim_run::shielded::View`, from its first epoch on), and the values of its two active epochs.
+    pub(super) fn l1_image(&self) -> (Vec<u8>, Vec<u8>) {
+        let mut v = [self.start.to_le_bytes(), self.cur.to_le_bytes()].concat();
+        v.extend(self.closed.root());
+        for o in &self.open {
+            v.extend(o.run.to_le_bytes());
+            v.extend(o.root);
+            v.extend([0; 6]);
+            v.extend(o.next.to_le_bytes());
+        }
+        v.extend([self.prev.len() as u64, self.current.len() as u64].iter().flat_map(|n| n.to_le_bytes()));
+        (v, [self.prev.as_flattened(), self.current.as_flattened()].concat())
+    }
+
+    /// [`Self::advance_to`], and what shows that program each block it closes on the way.
+    pub(super) fn l1_advance(&mut self, epoch: u64, out: &mut Vec<u8>) -> Result<(), Refusal> {
+        while self.cur < epoch {
+            let mut closed = self.closed.clone();
+            for (l, run) in self.open.iter().enumerate().take_while(|(l, _)| (self.cur + 1) % (1u64 << l) == 0) {
+                let b = Block { level: l as u32, run: run.run };
+                let (beside, end) = closed.way(&b.key()).ok_or(Refusal::Unreached(b))?;
+                l1_beside(&beside, out);
+                out.push(end.is_some() as u8);
+                end.iter().for_each(|(q, v)| out.extend([&q[..], v].concat()));
+                closed.put(&b.key(), value_hash(&run.root)).ok_or(Refusal::Unreached(b))?;
+            }
+            self.end_epoch()?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::accept`] and [`Self::commit`], and what shows that program the same: the horizon, an opening for each block of the cover, and at each level the gap that
+    /// is cut and the leaf after it.
+    pub(super) fn l1_spend(&mut self, tx: &SpendTx, inserts: &[BatchInsertWitness], out: &mut Vec<u8>) -> Result<(), Refusal> {
+        self.accept(tx)?;
+        out.extend(tx.horizon.to_le_bytes());
+        for ((b, o), root) in cover(self.params.levels, tx.born, tx.horizon).iter().zip(&tx.openings).zip(&tx.roots) {
+            out.extend(root);
+            l1_beside(&self.closed.way(&b.key()).ok_or(Refusal::Unreached(*b))?.0, out);
+            out.extend(o.idx.to_le_bytes());
+            [&o.leaf.lo, &o.leaf.hi].into_iter().chain(&o.siblings).for_each(|d| out.extend(d));
+        }
+        for (l, w) in inserts.iter().enumerate() {
+            let ([run], [cut, next]) = (&w.runs[..], &w.updates[..]) else { return Err(Refusal::Insert(l as u32)) };
+            out.extend(run.slot.to_le_bytes());
+            [&run.pre_leaf.lo, &run.pre_leaf.hi].into_iter().chain(&cut.siblings).chain(&next.siblings).for_each(|d| out.extend(d));
+        }
+        self.commit(tx, inserts)
+    }
+
     /// End every epoch before `epoch`.
     pub fn advance_to(&mut self, epoch: u64) -> Result<(), Refusal> {
         while self.cur < epoch {
@@ -520,6 +570,12 @@ impl RoutedVerifier {
         }
         Ok(())
     }
+}
+
+/// What is beside a path in the map of closed blocks, for the vault's program.
+fn l1_beside(beside: &[[u8; 32]], out: &mut Vec<u8>) {
+    out.push(u8::try_from(beside.len()).expect("a map of fewer than 2^255 blocks"));
+    out.extend(beside.as_flattened());
 }
 
 /// Whoever keeps every block's full tree (a block producer or a sync service): it answers openings

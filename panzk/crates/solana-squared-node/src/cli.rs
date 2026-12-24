@@ -647,6 +647,8 @@ const NOTES: [u8; 32] = [0xc5; 32];
 const USD: u64 = 7_777;
 const POOL_LAMPORTS: u64 = 400_000_000_000;
 const POOL_TOKENS: u64 = 90_000_000_000;
+/// Slots of a nullifier epoch where L1 ends the epochs.
+const PROVED_EPOCH: u64 = 2_048;
 /// The faucet pays 5 SOL at once, two thousand times.
 const FAUCET_LAMPORTS: u64 = 10_000_000_000_000;
 const FAUCET_TOKENS: u64 = 1 << 50;
@@ -685,10 +687,10 @@ pub struct KeygenOptions {
     pub unbond_slots: u64,
     /// Slots of L1 in one of the ledger's.
     pub slot_len: u64,
-    /// Whether a committee's network begins with a public pool, a shielded account and a faucet.
+    /// Whether the network begins with a public pool, a shielded account and a faucet. One whose batches L1 runs itself has none either way.
     pub pool: bool,
-    /// Whether the members register keys of slot encryption, by which orders are sealed with no ticket reserved. A vault whose batches L1 runs or
-    /// checks takes no sealed order, and a committee where one honest member could open them has none. Many producers need them: nobody could give a
+    /// Whether the members register keys of slot encryption, by which orders are sealed with no ticket reserved. A vault whose batches L1 runs
+    /// itself takes no sealed order, and a committee where one honest member could open them has none. Many producers need them: nobody could give a
     /// ticket there.
     pub slot_orders: bool,
     /// The stakes of many producers, in least bonds, who then make the batches in the slots they win. Empty: the operator makes them all.
@@ -820,7 +822,7 @@ pub(crate) fn fresh_secret() -> Result<[u8; 32], String> {
 
 /// The genesis of the public pool, the shielded account that trades with it, and the faucet. Their lamports are L1 deposits, so the
 /// ledger begins without any.
-fn genesis_ledger(pool: &GenesisPoolConfig, markets: &MarketsConfig, faucet: [u8; 32], instance: Root) -> Result<Ledger, String> {
+fn genesis_ledger(pool: &GenesisPoolConfig, markets: Option<&MarketsConfig>, faucet: [u8; 32], instance: Root) -> Result<Ledger, String> {
     let terms = Terms { fee: Rate { parts: pool.pool_fee_parts, cap: LIMIT }, transfer: Rate { parts: 0, cap: 0 } };
     let start = Pool { lamports: pool.pool_lamports, tokens: pool.pool_tokens, fees: 0, withheld: 0 };
     let key = ShieldedKey {
@@ -841,7 +843,7 @@ fn genesis_ledger(pool: &GenesisPoolConfig, markets: &MarketsConfig, faucet: [u8
         (key_of(&POOL), account(&VkDesc::FissionedPool(PoolKey { terms, asset: pool.usd_asset }), start.commitment(), start.tokens)),
         (key_of(&NOTES), account(&VkDesc::Shielded(key), notes.commitment(), 0)),
     ];
-    accounts.extend(markets.accounts()?);
+    accounts.extend(markets.map(MarketsConfig::accounts).transpose()?.into_iter().flatten());
     Ledger::genesis(accounts, &[]).map_err(|e| format!("the genesis ledger: {e:?}"))
 }
 
@@ -955,6 +957,7 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
     };
     let list = (0..).zip(&o.producers).map(entry).collect::<Result<Vec<_>, _>>()?;
     let producers = (!list.is_empty()).then_some(ProducersConfig { seed_hex: hex::encode(fresh_secret()?), list });
+    let proved = matches!(o.execution, L1ExecutionKind::L1ZkProof { .. });
     let pool = GenesisPoolConfig {
         pool_address_hex: hex::encode(POOL),
         notes_address_hex: hex::encode(NOTES),
@@ -967,9 +970,11 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
         faucet_tokens: FAUCET_TOKENS,
         shielded_slack: [1 << 12; 2],
         shielded_floor: 200_000,
-        epoch_slots: 16,
+        // L1 ends each epoch itself in a vault that settles by proofs, however long nobody spent: so they are longer there.
+        epoch_slots: if proved { PROVED_EPOCH } else { 16 },
         exit_verifier_hex: hex::encode(exit_verifier),
         exit_tier: 1,
+        shown_to_l1: proved,
     };
     let mut manifest = NetworkManifest {
         name: o.name.clone(),
@@ -1021,12 +1026,13 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
         producers,
     };
     let chain = manifest.name_ledger()?;
-    // A vault can be frozen, and then an account leaves by its holder's word. A pool and a shielded account have no holder, so their lamports
-    // would stay for good. L1 is shown no claim of theirs by a network either, so only a committee's begins with them, unless it is asked not to.
-    let pool = (o.pool && o.execution == L1ExecutionKind::CommitteeFastPath).then_some(pool);
-    let markets = pool.as_ref().map(|p| MarketsConfig::standard(p.usd_asset, [p.pool_lamports, p.pool_tokens], house));
-    let genesis = match pool.as_ref().zip(markets.as_ref()) {
-        Some((p, m)) => genesis_ledger(p, m, faucet, chain.instance())?,
+    // L1 is shown what private notes and their pool do where it checks proofs, and nobody shows it where it runs the batches itself. A vault can be frozen, and then an
+    // account leaves by its holder's word: a pool and a shielded account have no holder, so what is in them then stays.
+    let pool = (o.pool && o.execution != L1ExecutionKind::StepLedgerRun).then_some(pool);
+    // The other markets' legs L1 cannot be shown yet, so they begin only where a committee checks them.
+    let markets = pool.as_ref().filter(|p| !p.shown_to_l1).map(|p| MarketsConfig::standard(p.usd_asset, [p.pool_lamports, p.pool_tokens], house));
+    let genesis = match &pool {
+        Some(p) => genesis_ledger(p, markets.as_ref(), faucet, chain.instance())?,
         None => Ledger::genesis(Vec::new(), &[]).map_err(|e| format!("the genesis ledger: {e:?}"))?,
     };
     manifest.genesis_ledger_hex = hex::encode(genesis.to_snapshot_bytes());
@@ -1126,6 +1132,7 @@ pub fn bootstrap_l1(manifest: &NetworkManifest, program: &[u8], keys_dir: &Path)
         l1.warp_slots(v.genesis.saturating_sub(v.slot))?;
     }
     if let Some(p) = &manifest.genesis_pool {
+        crate::l1::VaultClient::new(l1.rpc.clone(), manifest, Some(key("authority.key")?.into()), None)?.seal_circuits(manifest)?;
         for (to, lamports) in [(&p.faucet_pubkey_hex, p.faucet_lamports), (&p.pool_address_hex, p.pool_lamports)] {
             l1.deposit(lamports, &solana_key(&decode_hex_exact("genesis_pool address", to)?), None)?;
         }

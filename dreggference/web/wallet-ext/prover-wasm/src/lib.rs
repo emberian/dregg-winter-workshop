@@ -50,8 +50,8 @@ use credentials::{
     Admission, Credential, CredentialPolicy, GatedSpend, HeldCheck, HeldNotes, Innocence, Presentation, Presenting, Sets, admission_for_spend, context, door, door_scope,
     no_grants, present, trees,
 };
-use shielded_note::{Hash, Job};
-use shielded_spend::spend_circuit;
+use shielded_note::{Hash, Job, wide_circuit};
+use shielded_spend::{l1_spend_key, spend_circuit};
 use uniform_blind_vc::{IssuerFreshnessPolicy, UniformBlindVcCircuit, VerificationPolicy};
 
 /// The seed of one of the engine's proofs. The randomness came with the job, from the browser: this module has no source of its own.
@@ -98,11 +98,13 @@ fn forget(c: &mut Credential) {
 }
 
 fn prove_spend(job: &Job) -> Result<Vec<u8>, String> {
-    if *spend_circuit().digest50() != job.circuit {
+    // The circuit's digest says which form the account's key asks for: one that each receiver checks, or one that a program on Solana does.
+    let l1 = job.circuit == wide_circuit(&l1_spend_key().1);
+    if !l1 && *spend_circuit().digest50() != job.circuit {
         return Err("The account's notes are spent by another circuit than this prover's.".into());
     }
     let s = &job.spending;
-    let proved = s.prove(job.profile, job.seed).and_then(|p| p.check(&s.scope, s.out, &s.binding, job.profile).map(|()| p.to_bytes()));
+    let proved = s.prove_for(job.profile, job.seed, l1).and_then(|p| p.check_for(&s.scope, s.out, &s.binding, job.profile, l1).map(|()| p.to_bytes()));
     proved.map_err(|e| format!("The spend was not proved: {e}"))
 }
 

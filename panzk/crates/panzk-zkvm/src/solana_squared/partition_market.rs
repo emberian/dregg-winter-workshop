@@ -33,7 +33,7 @@ use super::partition_split::{self, evenly};
 use super::routed_nullifiers::{Block, RoutedArchive, closing, cover, spend_from_bytes, spend_to_bytes};
 use super::shielded_amm::{LADDER, Opening, Routed, View};
 use super::shielded_note::{Hash, NoteRecord, Owned, Spending, scope};
-use super::shielded_spend::{Spend, spend_circuit};
+use super::shielded_spend::{Proven, Spend, spend_circuit};
 use super::step::{LIMIT, Root, short, wide};
 use super::{Delta, Digest, Key, LegStatement, NATIVE};
 use crate::bushel_host::digest50;
@@ -100,7 +100,8 @@ fn check_spend(s: &Spend, view: &View, scope: &Hash, asset: Hash, amount: u64, b
         pub_out: amount,
         binding,
     };
-    verify_slab_circuit(spend_circuit(), &public.public_words(), &binding, profile, Destination::Offchain, &s.proof)
+    let Proven::Here(proof) = &s.proof else { return Err("a spend that is proved for the program on Solana".into()) };
+    verify_slab_circuit(spend_circuit(), &public.public_words(), &binding, profile, Destination::Offchain, proof)
         .map_err(|e| format!("a spend of a leg: {e:?}"))
 }
 

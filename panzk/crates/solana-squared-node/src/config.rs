@@ -93,12 +93,16 @@ pub struct GenesisPoolConfig {
     /// Where the slab verifier program is on L1, and the least tier of the proof it checks for a note that leaves the vault once it is frozen: 1 or 2.
     pub exit_verifier_hex: String,
     pub exit_tier: u8,
+    /// That program checks every spend and clearing, and L1 is shown each leg of the shielded account: where the vault settles by proofs.
+    #[serde(default)]
+    pub shown_to_l1: bool,
 }
 
 impl GenesisPoolConfig {
     /// How a note of the shielded account leaves when the vault is frozen.
     pub fn way_out(&self) -> Result<panzk_zkvm::solana_squared::shielded_note::WayOut, String> {
-        Ok(panzk_zkvm::solana_squared::shielded_note::WayOut::by(decode_hex_exact("exit_verifier_hex", &self.exit_verifier_hex)?, self.exit_tier))
+        let way = panzk_zkvm::solana_squared::shielded_note::WayOut::by(decode_hex_exact("exit_verifier_hex", &self.exit_verifier_hex)?, self.exit_tier);
+        Ok(if self.shown_to_l1 { way.for_legs() } else { way })
     }
 }
 
@@ -471,8 +475,10 @@ impl NetworkManifest {
             "contracts": self.execution == L1ExecutionKind::CommitteeFastPath,
             "layers": self.layers_url.is_some(),
             "settledBy": if self.execution == L1ExecutionKind::CommitteeFastPath { "committee" } else { "proof" },
-            // Accounts under one-time keys: where a proof that L1 checks has room for no other signature, and where there are no notes to hold instead.
-            "oneTime": self.genesis_pool.is_none(),
+            // Accounts under one-time keys, whose signatures a batch's proof checks itself: where L1 checks such proofs, and where there are no notes to hold instead.
+            "oneTime": self.genesis_pool.is_none() || matches!(self.execution, L1ExecutionKind::L1ZkProof { .. }),
+            // Whether the network has the account of private notes and the pool that they trade with.
+            "notes": self.genesis_pool.is_some(),
         }))
     }
 }

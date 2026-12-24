@@ -81,6 +81,8 @@ mod producers;
 mod studio;
 #[path = "multi_node/terms.rs"]
 mod terms;
+#[path = "multi_node/one_network.rs"]
+mod one_network;
 mod engine {
     pub use panzk_zkvm::solana_squared::operator;
 }
@@ -682,7 +684,7 @@ fn record(r: &NoteRecord) -> Value {
     json!({ "commitment": hex::encode(r.cm), "leafIndex": "0", "ciphertext": hex::encode(&r.kem[..]), "body": hex::encode(r.body), "sealed": null })
 }
 
-fn trades_in_the_open_and_shielded(n: &Net, alice: &SigningKey) {
+fn trades_in_the_open(n: &Net, alice: &SigningKey) {
     let env = PoolEnv::of(n.m()).unwrap().expect("a pool");
     let (a, usd) = (account_of(alice), env.amm.asset);
     let had = n.shown(&a);
@@ -715,7 +717,12 @@ fn trades_in_the_open_and_shielded(n: &Net, alice: &SigningKey) {
         MempoolAction::FissionOrder { owner_key, signer_pubkey_hex, sell, amount, least: 2, fee, until, signature_hex }
     });
 
-    // The wallet's way, at the gateway: two notes from the faucet, a swap of one of them, and an exit.
+}
+
+/// The wallet's way, at the gateway: two notes from the faucet, a swap of one of them, and an exit.
+fn notes_trade_and_leave(n: &Net) {
+    let env = PoolEnv::of(n.m()).unwrap().expect("a pool");
+    let (usd, l1) = (env.amm.asset, env.shielded.on_l1());
     let network = ask("GET", &format!("{}/network", n.gateway), None).unwrap();
     assert_eq!((text(&network["vault"]), text(&network["instance"])), (&*hex::encode(n.vault()), &*hex_of(&n.inst)));
     light::anchor(&unhex(&network["anchor"]).try_into().unwrap()).unwrap();
@@ -742,7 +749,7 @@ fn trades_in_the_open_and_shielded(n: &Net, alice: &SigningKey) {
     let last = num(&s["slot"]) + 20;
     let made = intent_notes(usd, &note, &offer, (change_to.owner_root(), change_note.salt)).unwrap();
     let t = Instant::now();
-    let spend = Spending::new(inst_scope, swap_binding(&inst_scope, &env.shielded.digest(), last), &note, at, &tree, made, 0).unwrap().prove(profile, [0x31; 32]).unwrap();
+    let spend = Spending::new(inst_scope, swap_binding(&inst_scope, &env.shielded.digest(), last), &note, at, &tree, made, 0).unwrap().prove_for(profile, [0x31; 32], l1).unwrap();
     println!("a shielded swap: the owner proves its spend in {:.2?}, {} bytes", t.elapsed(), spend.to_bytes().len());
     let request = |least: u64| {
         json!({
@@ -770,7 +777,7 @@ fn trades_in_the_open_and_shielded(n: &Net, alice: &SigningKey) {
     let (rest, change) = amm::pay_to(&w.payee(4), NATIVE, left, &[0xa3; 32]).unwrap();
     let made = exit_notes(&note, lamports + fee, (w.payee(4).owner_root(), rest.salt)).unwrap();
     let binding = exit_binding(&inst_scope, &key_of(&home), lamports, fee);
-    let spend = Spending::new(inst_scope, binding, &note, at, &tree, made, lamports + fee).unwrap().prove(profile, [0x32; 32]).unwrap();
+    let spend = Spending::new(inst_scope, binding, &note, at, &tree, made, lamports + fee).unwrap().prove_for(profile, [0x32; 32], l1).unwrap();
     let request = |to: [u8; 32]| {
         json!({ "to": hex::encode(to), "lamports": lamports.to_string(), "fee": fee.to_string(), "spend": hex::encode(spend.to_bytes()), "change": record(&change) })
     };
@@ -1214,7 +1221,8 @@ fn nine_processes_run_the_whole_ledger() {
     let events = Events::of(&n.sequencer);
     let (alice, bob) = (user(60), user(61));
     timed("deposits, transfers and a sealed order", || a_sealed_order_is_opened_and_paid(&n, &events, &alice, &bob));
-    timed("trades", || trades_in_the_open_and_shielded(&n, &alice));
+    timed("trades in the open", || trades_in_the_open(&n, &alice));
+    timed("trades of notes", || notes_trade_and_leave(&n));
     timed("a private child", || a_private_child_settles(&n, &alice));
     let (treasury, candidates) = timed("a treasury", || a_treasury_upgrades_itself(&n));
     timed("an equivocation", || two_promises_cost_the_bond(&n));

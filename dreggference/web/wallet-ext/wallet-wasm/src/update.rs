@@ -19,7 +19,9 @@ use crate::engine::step::{self, KEY_DEPTH, Keys, Root, chain, short, wide};
 use crate::engine::{Digest, solana_key};
 use crate::intent::{Effect, Level, Pins, effect, info, pinned, warn};
 use crate::json::{Bytes, Hex, Num};
+use crate::engine::shielded_note::{pay_to, shield_salt};
 use crate::keys::Account;
+use crate::notes::{NoteKeys, Record};
 use crate::solana::{account, sol};
 
 type H32 = Hex<32>;
@@ -64,6 +66,8 @@ choice! {
         Earn { contract: H32 },
         /// A move of the agent at this address, which the first eight bytes of the salt number.
         Agent { agent: H32, deed: Deed },
+        /// Lamports into a private note of this wallet, in the network's account of such notes at `account`.
+        Shield { account: H32 },
     }
 }
 
@@ -94,6 +98,17 @@ record! {
 }
 
 record! {
+    /// A private note that was paid for, in the clear, and the record by which its owner finds it.
+    #[derive(Debug)]
+    pub struct Paid {
+        pub amount: Num,
+        pub owner: H32,
+        pub salt: Hex<24>,
+        pub record: Record,
+    }
+}
+
+record! {
     #[derive(Debug)]
     pub struct Signed {
         /// Of the account that pays, and of the one that is paid if it is here.
@@ -103,6 +118,7 @@ record! {
         pub to: Option<H32>,
         /// The slot it is for, and for no other.
         pub slot: Num,
+        pub paid: Option<Paid>,
     }
 }
 
@@ -192,6 +208,7 @@ impl Update {
             What::Agent { agent, deed } => (5, [&agent.0[..], &deed.bytes(&[0; 50], self.lamports.0)].concat()),
             What::Fund { contract } => (3, contract.0.to_vec()),
             What::Earn { contract } => (4, contract.0.to_vec()),
+            What::Shield { account } => (6, account.0.to_vec()),
         };
         let n = [self.nonce.0, self.lamports.0, self.fee.0].map(u64::to_le_bytes);
         digest50(b"solana2-wallet.update/v1", &[n.as_flattened(), &self.commitment.0, &[kind], &other])
@@ -234,6 +251,16 @@ impl Update {
                 "Be paid",
                 vec![effect(Level::Receive, "Receives", n), info("From", account(&solana_key(&contract.0), &me.public_key.0))],
             ),
+            What::Shield { account: at } => (
+                "Pay into your private balance",
+                vec![
+                    effect(Level::Pay, "Pays", n),
+                    effect(Level::Receive, "Receives", "the same amount, as a private note of this wallet"),
+                    fee,
+                    warn("Everybody sees", "that your account paid this much in. What is done with the note after that shows neither you nor the amount"),
+                    info("Private notes are held by", account(&solana_key(&at.0), &me.public_key.0)),
+                ],
+            ),
             What::Agent { agent, deed } => {
                 if self.fee.0 != 0 {
                     return Err("an agent's move has no fee of its own".into());
@@ -257,11 +284,11 @@ impl Update {
         Ok((title, effects))
     }
 
-    pub fn sign(&self, pins: &Pins, mine: &Keys) -> Result<Signed, String> {
+    pub fn sign(&self, pins: &Pins, mine: &Keys, notes: &NoteKeys) -> Result<Signed, String> {
         let (all, n, inst) = (self.whole()?, self.lamports.0 as i64, short(&pinned(pins.instance, "instance name")?.0));
         let own = |moves| Leg { address: step::account_at(&mine.vk()), nonce: self.nonce.0, state: short(&self.commitment.0), moves, keys: mine };
         let other: Option<(Keys, &Link)> = match &self.what {
-            What::Leave { .. } | What::Fund { .. } | What::Earn { .. } | What::Agent { .. } => None,
+            What::Leave { .. } | What::Shield { .. } | What::Fund { .. } | What::Earn { .. } | What::Agent { .. } => None,
             What::Give { link } | What::Take { link } => Some((Keys::new(link.seed.0), link)),
         };
         let of_link = |moves| other.as_ref().map(|(keys, l)| Leg { address: step::account_at(&keys.vk()), nonce: l.nonce.0, state: short(&l.commitment.0), moves, keys });
@@ -271,17 +298,28 @@ impl Update {
             What::Take { .. } => ([of_link(-all), Some(own(n))].into_iter().flatten().collect(), vec![]),
             What::Fund { .. } => (vec![own(-all)], vec![]),
             What::Earn { .. } => (vec![own(n)], vec![]),
+            What::Shield { .. } => (vec![own(-all)], vec![]),
             What::Agent { deed, .. } => (vec![own(if deed.pays() { -all } else { n })], vec![]),
         };
         // The accounts of the transaction, the one that pays first.
         let mut keys: Vec<Root> = legs.iter().map(|g: &Leg<'_>| short(&g.address)).collect();
+        let (mut salt, mut paid) = (self.salt(&short(&step::account_at(&mine.vk()))), None);
         match &self.what {
             What::Fund { contract } => keys.push(short(&contract.0)),
             What::Earn { contract } => keys.insert(0, short(&contract.0)),
             What::Agent { agent, deed } => keys.insert(usize::from(deed.pays()), short(&agent.0)),
+            // The note is a function of the request, so the same payment tried again is of the same note.
+            What::Shield { account } => {
+                let of = |what: &[u8]| notes.secret(what, &[&self.salt.0, &self.nonce.0.to_le_bytes()]);
+                let to = notes.at(u64::from_le_bytes(of(b"shield/address")[..8].try_into().expect("8 bytes")));
+                let (note, record) = pay_to(&to, 0, self.lamports.0, &of(b"shield"))?;
+                salt = shield_salt(&[note], self.nonce.0);
+                keys.push(short(&account.0));
+                paid = Some(Paid { amount: self.lamports, owner: Hex(note.owner_root), salt: Hex(note.salt), record: record.into() });
+            }
             _ => {}
         }
-        let tx = step::tx_of(&self.salt(&short(&step::account_at(&mine.vk()))), &exits, &keys);
+        let tx = step::tx_of(&salt, &exits, &keys);
         let (mut auth, mut uses) = (Vec::new(), Vec::new());
         for g in &legs {
             let digest = chain(&[tx, short(&g.address), g.state, [g.moves as u64, 0, 0, 0], g.state, g.keys.vk(), inst, [1, g.nonce, self.slot.0, 0]]);
@@ -292,6 +330,6 @@ impl Update {
             auth.push(Bytes(s.to_bytes()));
             uses.push(Use { account: Hex(g.address), nonce: Num(g.nonce), digest: Hex(bytes(&digest)) });
         }
-        Ok(Signed { auth, uses, from: Hex(legs[0].address), to: legs.get(1).map(|g| Hex(g.address)), slot: self.slot })
+        Ok(Signed { auth, uses, from: Hex(legs[0].address), to: legs.get(1).map(|g| Hex(g.address)), slot: self.slot, paid })
     }
 }

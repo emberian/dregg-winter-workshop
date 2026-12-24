@@ -40,8 +40,6 @@ const HASH_FOR: Duration = Duration::from_secs(10);
 const ROUNDS: usize = 16;
 /// The first bytes of a check: how far it is, and the batch.
 const HEAD: usize = 8 * machine::c::LEN + size_of::<settle::Batch>();
-/// Claims shown in one transaction: each may open a path of the ledger's tree, which is some 300,000 units.
-const SHOWN_AT_ONCE: usize = 3;
 /// Records of deposits closed by one transaction.
 const CLOSED_AT_ONCE: usize = 16;
 /// The number of the run that settles a batch, among those of its payer ([`VaultClient::run_address`]).
@@ -516,10 +514,10 @@ impl<R: L1Rpc> Settling<'_, R> {
     fn claims(&mut self) -> Result<bool, String> {
         let Work::Check(Check { shown: Some(shown), .. }) = self.work else { return Ok(true) };
         let (l1, payer, (at, seed)) = (self.l1, self.l1.payer()?, self.l1.claims_address()?);
-        let states = shown.states(&payer.pubkey().to_bytes(), &self.h.instance)?;
+        let (states, space) = (shown.states(&payer.pubkey().to_bytes(), &self.h.instance)?, shown.space);
         let place = |held: &[u8]| states.iter().position(|s| l1_shown::bytes(s) == held);
         let ours = vec![signer(payer), rw(at)];
-        let mut held = self.now(&at, l1_shown::SPACE)?;
+        let mut held = self.now(&at, space)?;
         if held.as_ref().is_some_and(|h| place(h).is_none()) {
             if !self.sent_all(&[Call::new(vec![l1.ix(ours.clone(), vec![vault::CLAIMS_CLOSE])], CALL_UNITS)], true)? {
                 return Ok(false);
@@ -530,24 +528,41 @@ impl<R: L1Rpc> Settling<'_, R> {
         while done != Some(shown.calls.len()) {
             let mut all = vec![];
             if done.is_none() {
-                all = l1.made_at(at, &seed, l1_shown::SPACE)?;
+                all = l1.made_at(at, &seed, space)?;
                 all.push(l1.ix(vec![signer(payer), ro(l1.vault()), rw(at)], [&[vault::CLAIMS_OPEN][..], &shown.opening].concat()));
             }
             let (first, mut n) = (all.len(), done.unwrap_or(0));
-            for call in shown.calls[n..].iter().take(SHOWN_AT_ONCE) {
-                all.push(l1.ix(ours.clone(), call.clone()));
-                if !self.fit(&all) {
-                    all.pop();
+            let mut units = 100_000;
+            while let Some(call) = shown.calls.get(n) {
+                let mut more = Vec::new();
+                let mut accounts = ours.clone();
+                let mut data = call.data.clone();
+                if data[0] == vault::CLAIMS_SPENT {
+                    let which = shown.calls[..n].iter().filter(|c| c.data[0] == vault::CLAIMS_SPENT).count();
+                    let Some(stage) = self.checked(shown.checks.get(which).ok_or("a proof that nobody gave")?)? else { return Ok(false) };
+                    accounts.push(ro(stage));
+                }
+                if !call.signed.is_empty() {
+                    // The signatures are the instruction before it.
+                    data[1] = all.len() as u8;
+                    more.push(ed25519_ix(&call.signed)?);
+                    accounts.push(ro(SYSVAR_INSTRUCTIONS));
+                }
+                more.push(l1.ix(accounts, data));
+                let (len, more_units) = (all.len(), l1_shown::units(call));
+                all.extend(more);
+                if units + more_units > HEAVY_UNITS && n > done.unwrap_or(0) || !self.fit(&all) {
+                    all.truncate(len);
                     break;
                 }
-                n += 1;
+                (units, n) = (units + more_units, n + 1);
             }
             if all.len() == first && done.is_some() {
                 return self.no(format!("claim {n} is longer than a transaction"));
             }
             if !self.sent_all(&[Call::new(all, HEAVY_UNITS)], false)? {
                 // One of an earlier attempt landed after all: the next goes on from what is there.
-                let there = self.now(&at, l1_shown::SPACE)?;
+                let there = self.now(&at, space)?;
                 if there.as_deref().and_then(place) != done {
                     return Err(format!("the claims of batch {} moved on under this attempt: {}", self.h.seq, self.refused.join("; ")));
                 }
@@ -607,7 +622,7 @@ impl<R: L1Rpc> Settling<'_, R> {
         let last = if h.inbox == 0 { SYSTEM } else { l1.record(vault::DEPOSIT_SEED, h.inbox - 1) };
         let (batch, next) = (l1.record(vault::BATCH_SEED, h.seq), l1.record(vault::DEPOSIT_SEED, h.inbox));
         let mut accounts = vec![signer(self.by), rw(l1.vault()), rw(batch), ro(last), ro(next), ro(SYSVAR_INSTRUCTIONS), ro(SYSTEM)];
-        let (mut tells, mut close) = (Vec::new(), Vec::new());
+        let (mut tells, mut close, mut checks) = (Vec::new(), Vec::new(), Vec::new());
         if !matches!(self.work, Work::Vouched) {
             let at = self.address()?;
             accounts.push(ro(at));
@@ -617,6 +632,7 @@ impl<R: L1Rpc> Settling<'_, R> {
                 Work::Check(c) => {
                     let claims = c.shown.map(|_| l1.claims_address()).transpose()?.map(|a| a.0);
                     close.extend(claims.map(|a| l1.ix(vec![signer(self.by), rw(a)], vec![vault::CLAIMS_CLOSE])));
+                    checks = c.shown.map(|s| self.unchecked(&s.checks)).transpose()?.unwrap_or_default();
                     self.tells(at, c.flows, &sealed_key_digest(c.vk_words), claims)?
                 }
                 #[cfg(feature = "last-proof")]
@@ -638,6 +654,10 @@ impl<R: L1Rpc> Settling<'_, R> {
             }
         }
         if self.sent_all(&[Call::new(whole(&tells[before..]), HEAVY_UNITS)], true)? {
+            // The batch is settled whatever comes of these: what is left is rent, and a check of the same proof finds it.
+            for some in checks.chunks(CLOSED_AT_ONCE) {
+                let _ = self.sent_all(&[Call::new(some.to_vec(), CALL_UNITS)], false);
+            }
             return Ok(true);
         }
         // It was sent as soon as a block had the end of the check. If that block is gone it was refused for that, and the work is still to be gone on with.

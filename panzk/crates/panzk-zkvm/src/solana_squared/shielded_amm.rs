@@ -58,9 +58,12 @@ use dreggference_wire::pool5_banked::{BankedCircuit, prove_banked_sbf};
 use dsig_binfield::{BinZkProfile, Destination};
 use dsig_field::rng::XofRng;
 use dsig_sheetpan::sorted_gap_nft::BatchInsertWitness;
-use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit};
+use dsig_slab::slab_circuit::{LoadedSlabCircuit, prove_slab_circuit, verify_slab_circuit};
+use dsig_solana_wire::claim_run::{self, Head, Refused, shielded as on_l1};
 use dsig_solana_wire::pcs::SolanaSecurityTier;
-use dsig_solana_wire::prover::ProvedSlab;
+use dsig_solana_wire::keccak::HostKeccak256;
+use dsig_solana_wire::wire;
+use dsig_solana_wire::prover::{ProvedSlab, encode_slbc_vk_payload_for_sbf, extend_slbc_witness, prove_solana_slab_batch_for_sbf};
 
 use super::fission::{self, Ask, Book, Order, Pool, PoolKey};
 use super::fission_clmm::{self, ClmmKey, ClmmPool};
@@ -68,15 +71,15 @@ use super::fission_lob::{self, LobKey, Orderbook};
 use super::routed_nullifiers::{self, Block, Refusal, RoutedArchive, RoutedParams, RoutedVerifier, SpendTx, closing, cover};
 use super::shielded_note::{LADDER_DEPTH, LADDER_LEVELS, NEAR, SPREAD, TERMS_TAG, exit_binding, exit_notes, intent_notes, pay_binding, renew_binding, renew_notes, swap_binding};
 pub use super::shielded_note::{
-    Hash, NoteRecord, Offer, Owned, Rate, ShieldedKey, Spending, WayOut, bytes, note_asset, owner_of, pay_to, receive, scope, words,
+    CIRCUITS, CLEAR_KEY_SBF, Hash, NoteRecord, Offer, Owned, Rate, SPEND_KEY_SBF, ShieldedKey, Spending, WayOut, bytes, note_asset, owner_of, pay_to, receive, scope, shield_salt, words,
 };
-pub use super::shielded_spend::{Spend, spend_circuit};
+pub use super::shielded_spend::{Proven, Spend, l1_spend_key, spend_circuit, tier};
 use super::step::{LIMIT, Ledger, Root, short, tx_of, wide};
 use super::tape::Tape;
 use super::{Asset, Delta, Digest, Key, LegStatement, NATIVE};
 use crate::bushel_host::digest50;
 
-/// The intents one proof clears: those it fills and those it passes over.
+/// The most intents that one proof clears, those it fills and those it passes over ([`ShieldedKey::slots`]).
 pub const SLOTS: usize = 16;
 /// The nullifiers' ladder ([`super::shielded_note::LADDER_LEVELS`], [`super::shielded_note::LADDER_DEPTH`]).
 pub const LADDER: RoutedParams = RoutedParams { levels: LADDER_LEVELS, depth: LADDER_DEPTH };
@@ -94,21 +97,35 @@ fn salt_words(s: &[u8; 24]) -> [u64; 3] {
 fn clear_circuit() -> &'static LoadedSlabCircuit {
     static C: OnceLock<LoadedSlabCircuit> = OnceLock::new();
     C.get_or_init(|| {
-        LoadedSlabCircuit::from_slbc_bytes(include_bytes!("../../artifacts/private_defi/swap_clear_16.slbc")).expect("the clearing circuit loads")
+        let c = LoadedSlabCircuit::from_slbc_bytes(include_bytes!("../../artifacts/private_defi/swap_clear_16.slbc")).expect("the clearing circuit loads");
+        assert_eq!([spend_circuit().digest50(), c.digest50()], CIRCUITS.each_ref(), "the circuits that keys of accounts name");
+        c
     })
 }
 
-/// The trace of [`clear_circuit`] that a trace of Lean `clearCircuit 16` gives (`clearKey_complete`): its words, read at the kept ones.
-fn kept_words(flat: &[u64]) -> Vec<u64> {
-    let kept = include_bytes!("../../artifacts/private_defi/swap_clear_16.kept").as_chunks::<4>().0;
+const L1_CLEAR: &[u8] = include_bytes!("../../artifacts/private_defi/swap_clear_6.slbc");
+
+/// `SwapClear.clearKey 6` as the verifier on Solana has it, and the digest it is sealed under there.
+pub fn l1_clear_key() -> (&'static [u8], [u8; 32]) {
+    static K: OnceLock<(Vec<u8>, [u8; 32])> = OnceLock::new();
+    let k = K.get_or_init(|| encode_slbc_vk_payload_for_sbf(L1_CLEAR).expect("the clearing circuit lowers to the verifier on Solana"));
+    assert_eq!([l1_spend_key().1, k.1], [SPEND_KEY_SBF, CLEAR_KEY_SBF], "the circuits that keys of accounts name");
+    (&k.0, k.1)
+}
+
+/// The trace of `clearKey n` that a trace of Lean `clearCircuit n` gives (`clearKey_complete`), for the circuit of an account's key: its words, read at the kept ones.
+fn kept_words(flat: &[u64], l1: bool) -> Vec<u64> {
+    let (own, theirs): (&[u8], &[u8]) = (include_bytes!("../../artifacts/private_defi/swap_clear_16.kept"), include_bytes!("../../artifacts/private_defi/swap_clear_6.kept"));
+    let kept = if l1 { theirs } else { own }.as_chunks::<4>().0;
     kept.iter().map(|k| flat[u32::from_le_bytes(*k) as usize]).collect()
 }
 
 // --- The key and the commitment ---
 
 impl ShieldedKey {
-    pub fn digest(&self) -> Digest {
-        self.digest_of([spend_circuit().digest50(), clear_circuit().digest50()])
+    /// The intents that one clearing of the account names at most.
+    pub fn slots(&self) -> usize {
+        if self.on_l1() { on_l1::SLOTS } else { SLOTS }
     }
 }
 
@@ -543,13 +560,13 @@ fn last(lo: u64, hi: u64, yes: impl Fn(u64) -> bool) -> Option<u64> {
 }
 
 /// Clear `offers` against `venue`: the price at which what the served give, what they are paid and one order to the venue come out even, `fee`
-/// included. `None` when no price does: nobody's limit is met, there are none, or more than [`SLOTS`], or the venue is not deep enough.
+/// included. `None` when no price does: nobody's limit is met, there are none, or more than the account's key clears at once, or the venue is not deep enough.
 ///
 /// The larger the order, the worse its price: fewer who give what it gives are served, and those on the other side are owed more. So
 /// it is the largest order that what comes in still covers. Where even the least order is too large, both ways, the sides meet inside the
 /// venue's own spread.
 pub fn clear_on(key: &ShieldedKey, venue: PublicVenue<'_>, offers: &[Offer], fee: u64) -> Option<Clearing> {
-    if offers.is_empty() || offers.len() > SLOTS || offers.iter().any(|o| o.amount == 0 || o.amount >= LIMIT) {
+    if offers.is_empty() || offers.len() > key.slots() || offers.iter().any(|o| o.amount == 0 || o.amount >= LIMIT) {
         return None;
     }
     let of = Batch { offers, slack: key.slack };
@@ -609,7 +626,7 @@ fn clear_words(key: &ShieldedKey, m: [i64; 2], rate: &Rate, back: &Hash, slots: 
     p.extend(side(b, key.slack[1]));
     p.push(NEAR);
     p.extend(words(back));
-    for i in 0..SLOTS {
+    for i in 0..key.slots() {
         let (x, y) = slots.get(i).copied().unwrap_or(([0; 32], [0; 32]));
         p.extend([words(&x), words(&y)].concat());
     }
@@ -628,7 +645,7 @@ fn clear_witness(key: &ShieldedKey, m: [i64; 2], rate: &Rate, slots: &[(Offer, u
     t.nonzero(rd);
     // Gave lamports, gave tokens, got lamports, got tokens.
     let mut sums = [zero; 4];
-    for i in 0..SLOTS {
+    for i in 0..key.slots() {
         let (o, take) = slots.get(i).copied().unwrap_or((Offer { sell: false, amount: 0, least: 0, owner: [0; 32], salt_in: [0; 24], salt_out: [0; 24] }, 0));
         let (live, fill) = (i < slots.len(), take != 0);
         // `asksM`.
@@ -675,7 +692,7 @@ fn clear_witness(key: &ShieldedKey, m: [i64; 2], rate: &Rate, slots: &[(Offer, u
         let rest = t.word(have.checked_sub(gone)?);
         t.at_most(rest, slack);
     }
-    Some(kept_words(&t.0))
+    Some(kept_words(&t.0, key.on_l1()))
 }
 
 // --- Legs ---
@@ -729,12 +746,6 @@ impl Opening {
     }
 }
 
-/// The salt of a transaction that makes `notes`: whoever pays for them signs its digest.
-pub fn shield_salt(notes: &[DrgPool5Note], nonce: u64) -> Root {
-    let cms: Vec<Hash> = notes.iter().map(DrgPool5Note::commitment).collect();
-    short(&digest50(b"solana-squared.shield/v1", &[cms.as_flattened(), &nonce.to_le_bytes()]))
-}
-
 #[derive(Clone, Debug)]
 pub struct Swap {
     pub ask: Ask,
@@ -750,7 +761,7 @@ pub struct Swap {
     pub back: Hash,
     /// The intent notes of the offers that the rate does not reach. Nothing of theirs is spent.
     pub passed: Vec<Hash>,
-    pub proof: SlabCircuitProof,
+    pub proof: Proven,
 }
 
 impl Swap {
@@ -823,7 +834,7 @@ impl Op {
             }
             Op::Swap(s) => {
                 let n = s.intents.len();
-                if n == 0 || n + s.passed.len() > SLOTS || s.payouts.len() != n || s.until.len() != n {
+                if n == 0 || n + s.passed.len() > key.slots() || s.payouts.len() != n || s.until.len() != n {
                     return Err("a swap of too many intents, or without a payout and a last slot for each".into());
                 }
                 if s.until.iter().any(|u| st.slot > *u) {
@@ -847,10 +858,14 @@ impl Op {
                     let digest = key.digest();
                     let spends: Vec<_> = s.intents.iter().zip(&s.until).map(|(x, until)| {
                         let binding = swap_binding(scope, &digest, *until);
-                        sc.spawn(move || x.check(scope, 0, &binding, profile))
+                        sc.spawn(move || x.check_for(scope, 0, &binding, profile, key.on_l1()))
                     }).collect();
-                    verify_slab_circuit(clear_circuit(), &public, &st.digest(), profile, Destination::Offchain, &s.proof)
-                        .map_err(|e| format!("the clearing: {e:?}"))?;
+                    match (&s.proof, key.on_l1()) {
+                        (Proven::Here(p), false) => verify_slab_circuit(clear_circuit(), &public, &st.digest(), profile, Destination::Offchain, p).map_err(|e| format!("{e:?}")),
+                        (p @ Proven::OnL1(_), true) => p.check_l1(l1_clear_key(), &public, profile),
+                        _ => Err("a proof in another form than the account's key asks for".into()),
+                    }
+                    .map_err(|e| format!("the clearing: {e}"))?;
                     spends.into_iter().try_for_each(|h| h.join().map_err(|_| "a spend's verifier".to_string())?)
                 })?;
                 let nfs: Vec<Hash> = s.intents.iter().flat_map(|x| x.nullifiers).collect();
@@ -886,7 +901,7 @@ impl Op {
                 if !view.anchors.contains(&spend.anchor) {
                     return Err("a spend under a root the account does not keep".into());
                 }
-                spend.check(scope, out, &exit_binding(scope, to, *lamports, *fee), profile)?;
+                spend.check_for(scope, out, &exit_binding(scope, to, *lamports, *fee), profile, key.on_l1())?;
                 view.spend(&spend.nullifiers, routed)?;
                 view.add(spend.made)?;
                 [-(out as i64), 0]
@@ -899,7 +914,7 @@ impl Op {
                 if !view.anchors.contains(&spend.anchor) {
                     return Err("a spend under a root the account does not keep".into());
                 }
-                spend.check(scope, out, &pay_binding(scope, &short(&st.tx), out), profile)?;
+                spend.check_for(scope, out, &pay_binding(scope, &short(&st.tx), out), profile, key.on_l1())?;
                 view.spend(&spend.nullifiers, routed)?;
                 view.add(spend.made)?;
                 [-(out as i64), 0]
@@ -911,7 +926,7 @@ impl Op {
                 if !view.anchors.contains(&spend.anchor) {
                     return Err("a spend under a root the account does not keep".into());
                 }
-                spend.check(scope, 0, &renew_binding(scope), profile)?;
+                spend.check_for(scope, 0, &renew_binding(scope), profile, key.on_l1())?;
                 view.spend(&spend.nullifiers, routed)?;
                 view.add(spend.made)?;
                 [0, 0]
@@ -938,6 +953,141 @@ impl ShieldedLeg {
             return Err("the leg does not move what the notes do".into());
         }
         Ok(())
+    }
+}
+
+// --- What L1 is shown ---
+
+/// What shows the vault's program a leg (`dsig_solana_wire::claim_run::shielded`).
+#[derive(Clone, Debug)]
+pub struct OnL1 {
+    /// The active nullifiers that there is room for.
+    pub room: usize,
+    /// What is written into the memory: the account before, its active nullifiers, the op and the witness.
+    pub account: Vec<u8>,
+    pub active: Vec<u8>,
+    pub op: Vec<u8>,
+    pub witness: Vec<u8>,
+    /// The proofs that the verifier's program checks beside it.
+    pub proofs: Vec<ProvedSlab>,
+}
+
+impl View {
+    fn l1_image(&self) -> (Vec<u8>, Vec<u8>) {
+        let mut v = u64::from(self.notes.next).to_le_bytes().to_vec();
+        v.extend(self.notes.left.iter().flatten().flatten());
+        v.extend((self.anchors.len() as u64).to_le_bytes());
+        v.extend(self.anchors.as_flattened());
+        v.resize(v.len() + 32 * (ANCHORS + 1 - self.anchors.len()), 0);
+        let (nullifiers, active) = self.nullifiers.l1_image();
+        v.extend(nullifiers);
+        (v, active)
+    }
+}
+
+impl ShieldedLeg {
+    /// The parts of a proof on L1 of the leg `st` in the ledger `inst`. An account whose key names no program there has none.
+    pub fn on_l1(&self, inst: &Root, st: &LegStatement, profile: BinZkProfile) -> Result<OnL1, String> {
+        if !self.key.on_l1() {
+            return Err("an account of notes whose legs its key does not have L1 shown".into());
+        }
+        let k = &self.key;
+        // The key as a frozen vault is shown it, then the op.
+        let mut w: Vec<u8> = k.parts(CIRCUITS.each_ref()).concat();
+        // The head of a spend, as `Spend::to_bytes` begins.
+        let head = |s: &Spend| [&s.anchor[..], s.nullifiers.as_flattened(), s.made.as_flattened()].concat();
+        let scope = scope(inst, &short(&st.key));
+        let slab = |p: &Proven, key, words: &[u64]| p.slab(key, words, profile).ok_or("a proof in a form that L1 does not read");
+        let spent = |s: &Spend, out, binding: Hash| slab(&s.proof, SPEND_KEY_SBF, &s.words(&scope, out, &binding));
+        let mut proofs = Vec::new();
+        match &self.op {
+            Op::Shield { notes, nonce, opening } => {
+                let few = |n: usize| u8::try_from(n).map_err(|_| "more accounts or exits than a leg names");
+                w.push(0);
+                w.extend(nonce.to_le_bytes());
+                w.extend([few(notes.len())?, few(opening.keys.len())?, few(opening.exits.len())?]);
+                for n in notes {
+                    w.extend(&n.asset_id[..8]);
+                    w.extend(n.amount.to_le_bytes());
+                    w.extend(n.owner_root);
+                    w.extend(n.salt);
+                }
+                opening.keys.iter().for_each(|k| w.extend(bytes(k)));
+                opening.exits.iter().for_each(|x| w.extend([&bytes(&x.to)[..], &x.n.to_le_bytes(), &x.kind.to_le_bytes(), &bytes(&x.data)].concat()));
+            }
+            Op::Exit { spend, to, lamports, fee, salt } => {
+                w.push(1);
+                w.extend([&bytes(salt)[..], &bytes(to), &lamports.to_le_bytes(), &fee.to_le_bytes(), &head(spend)].concat());
+                proofs.push(spent(spend, lamports + fee, exit_binding(&scope, to, *lamports, *fee))?);
+            }
+            Op::Renew { spend, salt } => {
+                w.push(2);
+                w.extend([&bytes(salt)[..], &head(spend)].concat());
+                proofs.push(spent(spend, 0, renew_binding(&scope))?);
+            }
+            Op::Swap(s) => {
+                w.extend([3, s.ask.sell as u8]);
+                [s.ask.amount, s.ask.least, s.paid, s.fee].iter().chain(&s.rate).for_each(|n| w.extend(n.to_le_bytes()));
+                w.extend([s.intents.len() as u8, s.passed.len() as u8]);
+                s.until.iter().for_each(|u| w.extend(u.to_le_bytes()));
+                s.intents.iter().for_each(|x| w.extend(head(x)));
+                w.extend(s.payouts.as_flattened());
+                w.extend(s.back);
+                w.extend(s.passed.as_flattened());
+                for (x, until) in s.intents.iter().zip(&s.until) {
+                    proofs.push(spent(x, 0, swap_binding(&scope, &k.digest(), *until))?);
+                }
+                let m = moves(k, &s.ask, s.paid, s.fee).ok_or("a swap that moves nothing")?;
+                let filled = s.intents.iter().map(|x| x.made[0]).zip(s.payouts.iter().copied());
+                let slots: Vec<_> = filled.chain(s.passed.iter().map(|x| (*x, [0; 32]))).collect();
+                proofs.push(slab(&s.proof, CLEAR_KEY_SBF, &clear_words(k, m, &s.rate, &s.back, &slots))?);
+            }
+            Op::Bought(_) | Op::Pay { .. } => return Err("the orders of a private child, or a payment to a market, which L1 does not follow".into()),
+        }
+        let (account, active) = self.before.l1_image();
+        let (mut v, mut witness) = (self.before.nullifiers.clone(), Vec::new());
+        v.l1_advance(k.epoch(st.slot), &mut witness).map_err(|e| format!("a rollover of the nullifiers: {e:?}"))?;
+        for r in &self.routed {
+            v.l1_spend(&r.tx, &r.inserts, &mut witness).map_err(|e| format!("a nullifier's history: {e:?}"))?;
+        }
+        Ok(OnL1 { room: active.len() / 50 + self.routed.len(), account, active, op: w, witness, proofs })
+    }
+}
+
+/// The head of the account in which the verifier's program finished a check of `p`.
+pub fn checked_stage(p: &ProvedSlab) -> Vec<u8> {
+    let mut s = vec![0; wire::STAGE_STATE_OFF];
+    s[..8].copy_from_slice(wire::STAGE_MAGIC);
+    s[wire::STAGE_VK_DIGEST..wire::STAGE_STATEMENTS_ROOT].copy_from_slice(&p.vk_digest);
+    s[wire::STAGE_STATEMENTS_ROOT..wire::STAGE_TIER].copy_from_slice(&p.statements_root);
+    (s[wire::STAGE_TIER], s[wire::STAGE_PHASE], s[wire::STAGE_KIND]) = (p.security_tier, wire::PHASE_VERIFIED, wire::STAGE_KIND_SLAB);
+    s[wire::STAGE_BATCH_COUNT..wire::STAGE_RESERVED].copy_from_slice(&p.batch_count.to_le_bytes());
+    s
+}
+
+impl OnL1 {
+    /// Bytes of memory it takes.
+    pub fn space(&self) -> usize {
+        on_l1::space(self.room, self.op.len(), self.witness.len())
+    }
+
+    /// Carry it out by the vault program's own code, in calls of `units`, with the word of `verifier` for the proofs, whose checks are not made here
+    /// ([`Proven::check_l1`]): how many calls it takes. `data` is where the memory of the claims' account has it.
+    pub fn run(&self, h: &mut Head, m: &mut [u8], data: usize, begin: &[u8], verifier: &[u8; 32], units: u64) -> Result<usize, Refused> {
+        for (at, b) in self.writes() {
+            claim_run::write(h, m, data + at, b)?;
+        }
+        on_l1::begin(h, m, begin)?;
+        for (i, p) in self.proofs.iter().enumerate() {
+            on_l1::spent(h, m, &HostKeccak256, verifier, &checked_stage(p), i as u8)?;
+        }
+        (1..).find_map(|n| on_l1::go(h, m, units).map(|done| done.then_some(n)).transpose()).expect("it ends")
+    }
+
+    /// What is written, and where in its memory.
+    pub fn writes(&self) -> [(usize, &[u8]); 4] {
+        let at = on_l1::places(self.room, self.op.len());
+        [(at[0], &self.account), (at[1], &self.active), (at[2], &self.op), (at[3], &self.witness)]
     }
 }
 
@@ -1046,7 +1196,7 @@ impl Shielded {
     /// Prove that `owned`, a note of this account, becomes `made` and `out` lamports.
     fn spend(&self, owned: &Owned, made: [DrgPool5Note; 3], out: u64, binding: Hash, profile: BinZkProfile, seed: [u8; 32]) -> Result<Spend, String> {
         let at = self.find(&owned.note.commitment()).ok_or("no such note")?;
-        Spending::new(self.scope(), binding, owned, at, &self.tree, made, out).ok_or("no such note")?.prove(profile, seed)
+        Spending::new(self.scope(), binding, owned, at, &self.tree, made, out).ok_or("no such note")?.prove_for(profile, seed, self.key.on_l1())
     }
 
     /// The owner's part of a swap: `owned` becomes an intent note of `offer` and change, spendable in this account's swaps until the
@@ -1184,7 +1334,7 @@ impl Shielded {
     /// Prove a swap of `intents` cleared as `c`, for the leg `st`.
     pub fn swap(&self, st: &LegStatement, intents: Vec<Intent>, c: &Clearing, profile: BinZkProfile, seed: [u8; 32]) -> Result<Made, String> {
         let m = moves(&self.key, &c.ask, c.paid, c.fee).ok_or("a swap that moves nothing")?;
-        if c.fills.is_empty() || intents.len() > SLOTS || c.fills.len() + c.passed.len() != intents.len() || c.fills.iter().any(|f| f.at >= intents.len()) {
+        if c.fills.is_empty() || intents.len() > self.key.slots() || c.fills.len() + c.passed.len() != intents.len() || c.fills.iter().any(|f| f.at >= intents.len()) {
             return Err("a clearing of other intents".into());
         }
         let (payouts, back, nfs) = (self.payouts(&intents, c), self.back(&intents, c), Self::spent_by(&intents, c));
@@ -1195,8 +1345,15 @@ impl Shielded {
         let offers: Vec<(Offer, u64)> = c.fills.iter().map(|f| (f.at, f.take)).chain(c.passed.iter().map(|i| (*i, 0))).map(|(i, n)| (intents[i].offer, n)).collect();
         let w = clear_witness(&self.key, m, &c.rate, &offers, &public).ok_or("offers this clearing does not pay")?;
         let mut rng = XofRng::bound(seed, b"solana-squared/swap-clear/v2", &[&st.digest()], &[&w]);
-        let proof = prove_slab_circuit(clear_circuit(), &public, &w, &st.digest(), profile, Destination::Offchain, &mut rng)
-            .map_err(|e| format!("the clearing: {e:?}"))?;
+        let proof = if self.key.on_l1() {
+            let w = zeroize::Zeroizing::new(extend_slbc_witness(L1_CLEAR, &w).map_err(|e| format!("the clearing: {e:?}"))?);
+            let placed: Vec<(u16, u64)> = (0..).zip(public.iter().copied()).collect();
+            let entropy = bytes(&std::array::from_fn(|_| rng.next_u64()));
+            Proven::OnL1(prove_solana_slab_batch_for_sbf(l1_clear_key().0, &[&w], &[&placed], tier(profile), &entropy).proof_bytes)
+        } else {
+            let p = prove_slab_circuit(clear_circuit(), &public, &w, &st.digest(), profile, Destination::Offchain, &mut rng);
+            Proven::Here(p.map_err(|e| format!("the clearing: {e:?}"))?)
+        };
         let (spends, until) = c.fills.iter().map(|f| (intents[f.at].spend.clone(), intents[f.at].until)).unzip();
         let swap = Swap { ask: c.ask, paid: c.paid, fee: c.fee, rate: c.rate, intents: spends, until, payouts, back, passed, proof };
         self.made(Op::Swap(Box::new(swap)), &nfs, m, st.slot)
@@ -1387,7 +1544,7 @@ pub fn proof_bytes(op: &Op) -> BTreeMap<&'static str, usize> {
 mod tests {
     use super::*;
 
-    const WAY: WayOut = WayOut { verifier: [0xC1; 32], key: [0xC2; 32], tier: 1 };
+    const WAY: WayOut = WayOut { verifier: [0xC1; 32], key: [0xC2; 32], tier: 1, legs: false };
 
     fn account() -> Shielded {
         let key = ShieldedKey { asset: 7, pool: [0; 50], slack: [0; 2], floor: 1, epoch_slots: 2, out: Some(WAY) };
@@ -1615,5 +1772,206 @@ mod tests {
         assert!(v.nullifiers.accept_born_attested(&tx).is_ok());
         let late = Routed { inserts: Vec::new(), tx };
         assert!(v.spend(&[a], &[late]).unwrap_err().contains("a birth epoch other than the account's"));
+    }
+
+    // --- What L1 makes of a leg ---
+
+    use dsig_solana_wire::claim_run::{HEAD, MESSAGE};
+
+    const INST: Root = [5; 4];
+    const NOTES: Root = [8, 1, 1, 1];
+    const VERIFIER: Hash = [0x77; 32];
+
+    fn l1_key(epoch_slots: u64) -> ShieldedKey {
+        ShieldedKey { asset: 7, pool: wide(&[4, 4, 4, 4]), slack: [1 << 12; 2], floor: 1_000, epoch_slots, out: Some(WayOut::by(VERIFIER, 1).for_legs()) }
+    }
+
+    fn state(m: &Made, before: Root, slot: u64) -> LegStatement {
+        let tx = match &m.leg.op {
+            Op::Shield { notes, nonce, opening } => tx_of(&shield_salt(notes, *nonce), &opening.exits, opening.keys.iter().copied()),
+            Op::Exit { to, lamports, salt, .. } => tx_of(salt, &[Crossing::value(*to, *lamports)], [NOTES].into_iter()),
+            Op::Renew { salt, .. } => tx_of(salt, &[], [NOTES].into_iter()),
+            _ => [6; 4],
+        };
+        let deltas = vec![Delta { asset: NATIVE, delta: m.moved[0] }, Delta { asset: 7, delta: m.moved[1] }];
+        LegStatement { tx: wide(&tx), key: wide(&NOTES), nonce: 3, slot, before: wide(&before), after: wide(&m.after.commitment()), deltas }
+    }
+
+    /// An open account of claims of a ledger with the instance `INST`, with room for `n` bytes.
+    fn claims(n: usize) -> Vec<u64> {
+        let mut w = vec![0u64; (HEAD + MESSAGE + n).div_ceil(8)];
+        let (h, m) = claim_run::split(slice(&mut w)).unwrap();
+        let data = [&[0u8; 8][..], super::super::step::step_book().book_digest(), &[0, 0]].concat();
+        claim_run::open(h, m, &[1; 32], &[2; 32], &data, 0, |_| None).unwrap();
+        h.inst = INST;
+        w
+    }
+
+    fn slice(w: &mut [u64]) -> &mut [u8] {
+        // SAFETY: words are bytes.
+        unsafe { std::slice::from_raw_parts_mut(w.as_mut_ptr().cast(), 8 * w.len()) }
+    }
+
+    fn begun(st: &LegStatement, leg: &OnL1) -> Vec<u8> {
+        let d = |i: usize| st.deltas[i];
+        let dg = |x: &Digest| x[..32].to_vec();
+        let n = |l: &[u64]| l.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        let long = [leg.room, leg.op.len(), leg.witness.len()].iter().flat_map(|l| (*l as u32).to_le_bytes()).collect();
+        [dg(&st.tx), dg(&st.key), dg(&st.after), n(&[d(0).delta as u64, d(1).asset, d(1).delta as u64]), dg(&st.before), n(&[st.nonce, st.slot]), long].concat()
+    }
+
+    /// The claims after L1 has carried the leg out in calls of `units`, and how many it took.
+    fn on_chain(leg: &OnL1, st: &LegStatement, units: u64) -> Result<(Vec<u64>, usize), claim_run::Refused> {
+        let mut w = claims(leg.space());
+        let (h, m) = claim_run::split(slice(&mut w)).unwrap();
+        let calls = leg.run(h, m, MESSAGE, &begun(st, leg), &VERIFIER, units)?;
+        Ok((w, calls))
+    }
+
+    fn claim(key: &ShieldedKey, st: &LegStatement) -> Root {
+        use super::super::step::{chain, claims::Claim, Moves};
+        let of = Claim::Leg {
+            tx: short(&st.tx), key: short(&st.key), commitment: short(&st.after), moves: Moves { lamports: st.deltas[0].delta, asset: 7, amount: st.deltas[1].delta },
+            before: short(&st.before), vk: short(&key.digest()), nonce: st.nonce, slot: st.slot,
+        };
+        chain(&[of.digest(&INST).unwrap()])
+    }
+
+    /// A spend of the note `owned` whose proof is not one: for what does not check it.
+    fn unproved(s: &Shielded, owned: &Owned, made: [Hash; 3]) -> Spend {
+        let two = super::super::shielded_note::owner_of(&s.nullifier(owned).unwrap(), &[1; 32]);
+        Spend { anchor: *s.anchors().last().unwrap(), nullifiers: [s.nullifier(owned).unwrap(), two], made, proof: Proven::OnL1(b"SLAB".to_vec()) }
+    }
+
+    fn note(asset: Asset, amount: u64, n: u64) -> Owned {
+        let (key, guard) = (bytes(&[n, 1, 2, 3]), bytes(&[n, 4, 5, 6]));
+        let salt = bytes(&[n, 7, 8, 9])[..24].try_into().unwrap();
+        Owned { note: DrgPool5Note::standard(note_asset(asset), amount, owner_of(&key, &guard), salt), key, guard }
+    }
+
+    /// L1 follows the account through payments in, out and inside, and trades, over many epochs, as the engine does: the same claim, or both refuse.
+    #[test]
+    fn l1_follows_an_account_of_notes_as_the_engine_does() {
+        let profile = BinZkProfile::Everyday80;
+        let mut rng = XofRng::bound([3; 32], b"l1-notes", &[], &[]);
+        let key = l1_key(4);
+        let mut s = Shielded::new(key, INST, NOTES, 9);
+        let (mut slot, mut mine, mut made_so_far) = (9u64, Vec::<Owned>::new(), 0u64);
+        let mut fresh = || { made_so_far += 1; made_so_far };
+        let (mut kinds, mut most, mut widest) = ([0; 4], 0, 0);
+        for turn in 0..60 {
+            slot += [0, 1, 3, 9, 40][(rng.next_u64() % 5) as usize];
+            let before = s.commitment();
+            let kind = if turn < 4 { 0 } else { (rng.next_u64() % 4) as usize };
+            let made = match kind {
+                0 => {
+                    let of: Vec<Owned> = (0..1 + rng.next_u64() % 4).map(|i| note(if i % 2 == 0 { NATIVE } else { 7 }, 5_000_000 + rng.next_u64() % 1_000_000, fresh())).collect();
+                    let notes = of.iter().map(|o| o.note).collect();
+                    mine.extend(of);
+                    s.shield(notes, turn, Opening { exits: vec![], keys: vec![[9; 4], NOTES] }, slot).unwrap()
+                }
+                1 | 2 => {
+                    let Some(at) = mine.iter().position(|o| o.note.asset_id == note_asset(NATIVE)) else { continue };
+                    let owned = mine.remove(at);
+                    let out = if kind == 1 { 1_000_000 } else { 0 };
+                    let rest = note(NATIVE, owned.note.amount - out, fresh());
+                    let spend = unproved(&s, &owned, [rest.note, note(NATIVE, 0, fresh()).note, note(NATIVE, 0, fresh()).note].map(|n| n.commitment()));
+                    mine.push(rest);
+                    if kind == 1 { s.exited(spend, [3; 4], out - 5_000, 5_000, [turn, 1, 0, 0], slot).unwrap() } else { s.renewed(spend, [turn, 2, 0, 0], slot).unwrap() }
+                }
+                _ => {
+                    let sells: Vec<usize> = (0..mine.len()).filter(|i| mine[*i].note.asset_id == note_asset(NATIVE)).take(2).collect();
+                    if sells.is_empty() { continue }
+                    let intents: Vec<Intent> = sells.iter().rev().map(|i| {
+                        let o = mine.remove(*i);
+                        let to = note(7, 0, fresh());
+                        let offer = Offer { sell: false, amount: o.note.amount, least: 1, owner: to.note.owner_root, salt_in: [turn as u8; 24], salt_out: to.note.salt };
+                        let made = [offer.note(7).commitment(), note(NATIVE, 0, fresh()).note.commitment(), note(NATIVE, 0, fresh()).note.commitment()];
+                        Intent { offer, until: slot, spend: unproved(&s, &o, made) }
+                    }).collect();
+                    let pool = Pool { lamports: 1 << 40, tokens: 1 << 40, fees: 0, withheld: 0 };
+                    let terms = fission::Terms { fee: fission::Rate { parts: 30, cap: LIMIT }, transfer: fission::Rate { parts: 0, cap: 0 } };
+                    let offers: Vec<Offer> = intents.iter().map(|x| x.offer).collect();
+                    let c = clear(&key, &PoolKey { terms, asset: 7 }, &pool, &offers, 5_000).expect("a price");
+                    let (payouts, back, nfs) = (s.payouts(&intents, &c), s.back(&intents, &c), Shielded::spent_by(&intents, &c));
+                    let (intents, until) = c.fills.iter().map(|f| (intents[f.at].spend.clone(), intents[f.at].until)).unzip();
+                    let swap = Swap { ask: c.ask, paid: c.paid, fee: c.fee, rate: c.rate, intents, until, payouts, back, passed: vec![], proof: Proven::OnL1(b"SLAB".to_vec()) };
+                    let m = moves(&key, &c.ask, c.paid, c.fee).unwrap();
+                    s.made(Op::Swap(Box::new(swap)), &nfs, m, slot).unwrap()
+                }
+            };
+            kinds[kind] += 1;
+            let st = state(&made, before, slot);
+            let leg = made.leg.on_l1(&INST, &st, profile).unwrap();
+            let (mut w, calls) = on_chain(&leg, &st, 1_300_000).unwrap_or_else(|e| panic!("turn {turn}, kind {kind}: {e:?}"));
+            let h = claim_run::split(slice(&mut w)).unwrap().0;
+            assert_eq!(h.claims, claim(&key, &st), "turn {turn}, kind {kind}");
+            assert_eq!(h.phase == claim_run::IDLE, kind != 3, "an order waits for the pool's leg");
+            // However small the calls are, it is the same.
+            if turn % 7 == 0 {
+                assert_eq!(on_chain(&leg, &st, 1_000_000).unwrap().0[..HEAD / 8], w[..HEAD / 8]);
+            }
+            (most, widest) = (most.max(calls), widest.max(leg.space()));
+            // Another account after, another amount, another slot; and any word of what is shown.
+            for bent in [LegStatement { after: wide(&[1; 4]), ..st.clone() }, LegStatement { deltas: vec![Delta { asset: NATIVE, delta: 1 }, st.deltas[1]], ..st.clone() }, LegStatement { tx: wide(&[2; 4]), ..st.clone() }] {
+                assert!(kind == 3 && bent.tx != st.tx || on_chain(&leg, &bent, 1_300_000).is_err(), "turn {turn}, kind {kind}");
+            }
+            for part in 0..4 {
+                let mut bent = leg.clone();
+                let b = [&mut bent.account, &mut bent.active, &mut bent.op, &mut bent.witness].into_iter().nth(part).unwrap();
+                if b.is_empty() { continue }
+                let at = (rng.next_u64() % b.len() as u64) as usize;
+                b[at] ^= 1 << (rng.next_u64() % 8);
+                // A part of the account that its commitment does not name is one that nothing reads: then the claim is the same one.
+                let same = on_chain(&bent, &st, 1_300_000).is_ok_and(|(mut w, _)| part == 0 && claim_run::split(slice(&mut w)).unwrap().0.claims == claim(&key, &st));
+                assert!(same || on_chain(&bent, &st, 1_300_000).is_err(), "turn {turn}, kind {kind}, part {part}, byte {at}");
+            }
+            s = made.after;
+        }
+        println!("{kinds:?} payments in, out, inside and trades; at most {most} calls and {widest} bytes");
+        assert!(kinds.iter().all(|n| *n > 5));
+    }
+
+    /// A spend and a clearing proved for L1 are what the verifier's own code accepts, of their statements and no others.
+    #[test]
+    fn proofs_for_l1_are_what_its_verifier_accepts() {
+        let profile = BinZkProfile::Everyday80;
+        let key = l1_key(4);
+        let owned = [note(NATIVE, 5_000_000, 1), note(NATIVE, 7_000_000, 2)];
+        let s = Shielded::new(key, INST, NOTES, 9).shield(owned.iter().map(|o| o.note).collect(), 0, Opening { exits: vec![], keys: vec![NOTES] }, 9).unwrap().after;
+        let mut took = Vec::new();
+        let mut timed = |what: &'static str, t: std::time::Instant| took.push((what, t.elapsed().as_millis()));
+        let intents: Vec<Intent> = owned.iter().enumerate().map(|(i, o)| {
+            let offer = Offer { sell: false, amount: o.note.amount, least: 1, owner: o.note.owner_root, salt_in: [i as u8; 24], salt_out: [9; 24] };
+            let t = std::time::Instant::now();
+            let x = s.intend(o, offer, [3; 24], 20, profile, [i as u8; 32]).unwrap();
+            timed("a spend proved", t);
+            x
+        }).collect();
+        let pool = Pool { lamports: 1 << 40, tokens: 1 << 40, fees: 0, withheld: 0 };
+        let terms = fission::Terms { fee: fission::Rate { parts: 30, cap: LIMIT }, transfer: fission::Rate { parts: 0, cap: 0 } };
+        let c = clear(&key, &PoolKey { terms, asset: 7 }, &pool, &intents.iter().map(|x| x.offer).collect::<Vec<_>>(), 5_000).unwrap();
+        let (after, moved) = s.swapped(&intents, &c, 10).unwrap();
+        let mut st = LegStatement {
+            tx: wide(&[6; 4]), key: wide(&NOTES), nonce: 3, slot: 10, before: wide(&s.commitment()), after: wide(&after),
+            deltas: vec![Delta { asset: NATIVE, delta: moved[0] }, Delta { asset: 7, delta: moved[1] }],
+        };
+        let t = std::time::Instant::now();
+        let made = s.swap(&st, intents, &c, profile, [9; 32]).unwrap();
+        timed("a clearing proved", t);
+        let t = std::time::Instant::now();
+        made.leg.verify(&INST, &st, &Book::default(), profile).unwrap();
+        timed("the leg checked", t);
+        println!("{took:?} ms; {:?} bytes", proof_bytes(&made.leg.op));
+        let leg = made.leg.on_l1(&INST, &st, profile).unwrap();
+        assert_eq!(leg.proofs.iter().map(|p| p.vk_digest).collect::<Vec<_>>(), [SPEND_KEY_SBF, SPEND_KEY_SBF, CLEAR_KEY_SBF]);
+        on_chain(&leg, &st, 1_300_000).unwrap();
+        // The clearing is of what the leg moves.
+        let Op::Swap(swap) = &made.leg.op else { panic!("a swap") };
+        let mut other = made.leg.clone();
+        other.op = Op::Swap(Box::new(Swap { back: [1; 32], ..(**swap).clone() }));
+        assert!(other.verify(&INST, &st, &Book::default(), profile).is_err());
+        st.nonce += 1;
+        assert!(on_chain(&leg, &st, 1_300_000).is_ok(), "the number of an update is in the claim that L1 writes down, and is nobody's to prove");
     }
 }

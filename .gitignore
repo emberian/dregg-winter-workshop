@@ -947,6 +947,8 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/private_defi/split_6.slbc
 /panzk/crates/panzk-zkvm/artifacts/private_defi/swap_clear_16.kept
 /panzk/crates/panzk-zkvm/artifacts/private_defi/swap_clear_16.slbc
+/panzk/crates/panzk-zkvm/artifacts/private_defi/swap_clear_6.kept
+/panzk/crates/panzk-zkvm/artifacts/private_defi/swap_clear_6.slbc
 /panzk/crates/panzk-zkvm/artifacts/escrow_step.ports
 /panzk/crates/panzk-zkvm/artifacts/escrow_step.wprog
 /panzk/crates/panzk-zkvm/artifacts/voice_step.ports

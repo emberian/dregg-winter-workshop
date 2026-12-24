@@ -7,7 +7,7 @@
 use super::*;
 use super::semvm::{digest_words, key};
 use crate::bridge_vault::*;
-use crate::claim_run::{self, Head, Prog, RECORD, RECORD_SEED, Refused, Tx};
+use crate::claim_run::{self, Head, Prog, RECORD, RECORD_SEED, Refused, Tx, shielded};
 use pinocchio::sysvars::instructions::INSTRUCTIONS_ID;
 
 fn refused(e: Refused) -> ProgramError {
@@ -161,6 +161,27 @@ pub(super) fn process(id: &Address, a: &mut [AccountView], op: u8, data: &[u8]) 
             let mut d = claims.try_borrow_mut()?;
             let c = check.try_borrow()?;
             claim_run::proven_leg(opened(payer, owned, &mut d)?.0, data, super::semvm::words(&c)?).map_err(refused)
+        }
+        // Data: what `claim_run::shielded::{begin, pool}` read, or the compute units to spend. Accounts: payer (signer), claims.
+        (CLAIMS_NOTES | CLAIMS_NOTES_GO | CLAIMS_POOL, [payer, claims]) => {
+            let owned = claims.owned_by(id);
+            let mut d = claims.try_borrow_mut()?;
+            let (h, m) = opened(payer, owned, &mut d)?;
+            match op {
+                CLAIMS_NOTES => shielded::begin(h, m, data),
+                CLAIMS_NOTES_GO if data.len() == 4 => shielded::go(h, m, rd_u32(data, 0) as u64).map(|_| ()),
+                CLAIMS_POOL => shielded::pool(h, data),
+                _ => Err(Refused::Shape),
+            }
+            .map_err(refused)
+        }
+        // Data: which of the leg's proofs. Accounts: payer (signer), claims, the stage in which the verifier's program checked it.
+        (CLAIMS_SPENT, [payer, claims, stage]) if data.len() == 1 => {
+            let owned = claims.owned_by(id);
+            let mut d = claims.try_borrow_mut()?;
+            let (h, m) = opened(payer, owned, &mut d)?;
+            let of = *stage.owner().as_array();
+            shielded::spent(h, m, &crate::keccak::SolKeccak256, &of, &stage.try_borrow()?, data[0]).map_err(refused)
         }
         // Data: the index of the signatures' instruction, then what the call of `claim_run` reads. Accounts: payer (signer), claims,
         // instructions sysvar.

@@ -1,16 +1,22 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! A spend of a shielded note, proved by its owner and checked by a receiver: a hiding proof of Lean `Pool5Spend.pool5SpendCircuit 12`.
 //!
+//! It has two forms ([`Proven`]), of one statement and one circuit: one that whoever receives it checks at once, and one that the slab verifier on Solana checks in as
+//! many transactions as it takes, for an account whose key names that program (`shielded_note::WayOut::legs`).
+//!
 //! The browser wallet's `prover.wasm` (`dreggference/web/wallet-ext/prover-wasm`) is this file.
 
 use std::sync::OnceLock;
 
 use dreggference_wire::pool_spend::QuadStep;
 use dreggference_wire::pool5::{DrgPool5Note, POOL5_QUAD_DEPTH, Pool5InputWitness, Pool5SpendPublic, Pool5SpendWitness};
-use dreggference_wire::pool5_banked::{BankedCircuit, bank_map, banked_slbc};
+use dreggference_wire::pool5_banked::{BankedCircuit, bank_map, banked_sbf_vk, banked_slbc, prove_banked_sbf};
 use dsig_binfield::{BinZkProfile, Destination};
 use dsig_field::rng::XofRng;
 use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit};
+use dsig_solana_wire::pcs::SolanaSecurityTier;
+use dsig_solana_wire::prover::{ProvedSlab, encode_batched_statements, verify_solana_slab_host_min_tier};
+use dsig_solana_wire::slab::PROOF_MAGIC;
 use zeroize::Zeroizing;
 
 use super::shielded_note::{Hash, Spending, bytes, owner_of, words};
@@ -24,6 +30,63 @@ pub fn spend_circuit() -> &'static LoadedSlabCircuit {
     })
 }
 
+/// The key of the spend circuit on Solana, and the digest it is sealed under there.
+pub fn l1_spend_key() -> (&'static [u8], [u8; 32]) {
+    banked_sbf_vk(BankedCircuit::Spend, POOL5_QUAD_DEPTH).expect("the spend circuit lowers to the verifier on Solana")
+}
+
+/// A proof about an account's notes, in the form that its key asks for.
+#[derive(Clone, Debug)]
+pub enum Proven {
+    /// Each member of the committee checks it.
+    Here(SlabCircuitProof),
+    /// The program on Solana checks it.
+    OnL1(Vec<u8>),
+}
+
+/// The public words of a statement where they are a circuit's first.
+fn placed(words: &[u64]) -> Vec<(u16, u64)> {
+    (0..).zip(words.iter().copied()).collect()
+}
+
+/// The tier of the verifier on Solana that `profile` asks for.
+pub fn tier(profile: BinZkProfile) -> SolanaSecurityTier {
+    if profile == BinZkProfile::Standard128 { SolanaSecurityTier::Standard128 } else { SolanaSecurityTier::Everyday80 }
+}
+
+impl Proven {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        match self {
+            Proven::Here(p) => p.to_bytes(),
+            Proven::OnL1(b) => b.clone(),
+        }
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        if b.starts_with(PROOF_MAGIC) { Some(Proven::OnL1(b.to_vec())) } else { SlabCircuitProof::from_bytes(b).map(Proven::Here) }
+    }
+
+    pub fn byte_len(&self) -> usize {
+        match self {
+            Proven::Here(p) => p.byte_len(),
+            Proven::OnL1(b) => b.len(),
+        }
+    }
+
+    /// As the program on Solana is given it, of the statement `words` under the key with the digest `key`.
+    pub fn slab(&self, key: [u8; 32], words: &[u64], profile: BinZkProfile) -> Option<ProvedSlab> {
+        let Proven::OnL1(b) = self else { return None };
+        let statements_root = encode_batched_statements(&[&placed(words)]).1;
+        Some(ProvedSlab { proof_bytes: b.clone(), vk_digest: key, statements_root, batch_count: 1, security_tier: tier(profile).tag() })
+    }
+
+    /// Check it as that program does, by its code.
+    pub fn check_l1(&self, (payload, key): (&[u8], [u8; 32]), words: &[u64], profile: BinZkProfile) -> Result<(), String> {
+        let p = self.slab(key, words, profile).ok_or("a proof that the program on Solana does not read")?;
+        verify_solana_slab_host_min_tier(payload, &p, tier(profile)).map(|_| ()).map_err(|e| format!("the program on Solana refuses it: {e}"))
+    }
+}
+
 /// A spend as a receiver sees it: which note, it does not learn.
 #[derive(Clone, Debug)]
 pub struct Spend {
@@ -31,7 +94,7 @@ pub struct Spend {
     pub nullifiers: [Hash; 2],
     /// The notes it makes. The first of an intent is the intent note.
     pub made: [Hash; 3],
-    pub proof: SlabCircuitProof,
+    pub proof: Proven,
 }
 
 impl Spend {
@@ -43,11 +106,11 @@ impl Spend {
     pub fn from_bytes(b: &[u8]) -> Option<Self> {
         let (head, proof) = b.split_first_chunk::<192>()?;
         let at = |i: usize| <Hash>::try_from(&head[32 * i..32 * i + 32]).expect("32 bytes");
-        Some(Spend { anchor: at(0), nullifiers: [at(1), at(2)], made: [at(3), at(4), at(5)], proof: SlabCircuitProof::from_bytes(proof)? })
+        Some(Spend { anchor: at(0), nullifiers: [at(1), at(2)], made: [at(3), at(4), at(5)], proof: Proven::from_bytes(proof)? })
     }
 
     /// The statement of a spend that takes `out` lamports out of the notes.
-    fn words(&self, scope: &Hash, out: u64, binding: &Hash) -> Vec<u64> {
+    pub fn words(&self, scope: &Hash, out: u64, binding: &Hash) -> Vec<u64> {
         let public = Pool5SpendPublic {
             pool_root: self.anchor,
             pool_scope: *scope,
@@ -61,9 +124,19 @@ impl Spend {
         public.public_words().to_vec()
     }
 
+    /// [`Self::check_for`] receivers that check it at once.
     pub fn check(&self, scope: &Hash, out: u64, binding: &Hash, profile: BinZkProfile) -> Result<(), String> {
-        verify_slab_circuit(spend_circuit(), &self.words(scope, out, binding), binding, profile, Destination::Offchain, &self.proof)
-            .map_err(|e| format!("a spend: {e:?}"))
+        self.check_for(scope, out, binding, profile, false)
+    }
+
+    /// Whether it is one of `scope`'s, takes `out` lamports out and is bound to `binding`; `l1` says which form its account's key asks for.
+    pub fn check_for(&self, scope: &Hash, out: u64, binding: &Hash, profile: BinZkProfile, l1: bool) -> Result<(), String> {
+        let words = self.words(scope, out, binding);
+        match (&self.proof, l1) {
+            (Proven::Here(p), false) => verify_slab_circuit(spend_circuit(), &words, binding, profile, Destination::Offchain, p).map_err(|e| format!("a spend: {e:?}")),
+            (p @ Proven::OnL1(_), true) => p.check_l1(l1_spend_key(), &words, profile).map_err(|e| format!("a spend: {e}")),
+            _ => Err("a spend in another form than the account's key asks for".into()),
+        }
     }
 }
 
@@ -87,8 +160,13 @@ impl Spending {
         (key, guard, dummy)
     }
 
-    /// Prove it.
+    /// Prove it, for receivers that check it at once.
     pub fn prove(&self, profile: BinZkProfile, seed: [u8; 32]) -> Result<Spend, String> {
+        self.prove_for(profile, seed, false)
+    }
+
+    /// Prove it, for the program on Solana where `l1` says so.
+    pub fn prove_for(&self, profile: BinZkProfile, seed: [u8; 32], l1: bool) -> Result<Spend, String> {
         let (owned, asset) = (&self.owned, self.owned.note.asset_id);
         let (mut rng, key, guard, dummy) = self.made_with(seed);
         let empty = QuadStep { position: 0, siblings: [[0; 32]; 3] };
@@ -109,9 +187,15 @@ impl Spending {
         };
         let (st, flat) = w.build_statement_and_trace().map_err(|e| format!("{e:?}"))?;
         let flat = Zeroizing::new(flat);
+        if l1 {
+            let entropy = bytes(&std::array::from_fn(|_| rng.next_u64()));
+            let public = placed(&st.public_words());
+            let p = prove_banked_sbf(BankedCircuit::Spend, POOL5_QUAD_DEPTH, &[&flat], &[&public], tier(profile), &entropy).ok_or("a spend that does not prove")?;
+            return Ok(Spend { anchor: self.root, nullifiers: [st.nf0, st.nf1], made: st.cm_out, proof: Proven::OnL1(p.proof_bytes) });
+        }
         let trace = bank_map(BankedCircuit::Spend, POOL5_QUAD_DEPTH).and_then(|m| m.bank(&flat)).ok_or("the spend's trace")?;
         let proof = prove_slab_circuit(spend_circuit(), &st.public_words(), &trace, &self.binding, profile, Destination::Offchain, &mut rng)
             .map_err(|e| format!("a spend: {e:?}"))?;
-        Ok(Spend { anchor: self.root, nullifiers: [st.nf0, st.nf1], made: st.cm_out, proof })
+        Ok(Spend { anchor: self.root, nullifiers: [st.nf0, st.nf1], made: st.cm_out, proof: Proven::Here(proof) })
     }
 }

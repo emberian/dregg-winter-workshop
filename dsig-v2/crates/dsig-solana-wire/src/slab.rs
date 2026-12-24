@@ -728,7 +728,7 @@ pub fn compute_statements_root<H: Keccak256Oracle>(
             return None;
         }
         let num_pub = rd_u16(pub_blocks, pos) as usize;
-        if num_pub > 64 {
+        if num_pub > crate::slbc::MAX_SLBC_PUB {
             return None;
         }
         let blk_len = 2usize.checked_add(10 * num_pub)?;

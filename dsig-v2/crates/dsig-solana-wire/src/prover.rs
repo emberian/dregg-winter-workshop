@@ -1080,7 +1080,7 @@ fn outer_finals_masked<F: SlabExt>(r_j: &[F], r_rows_lo: &[F]) -> bool {
 
 /// Encode public I/O word constraints `[(word_idx, value)]` into canonical bytes and return `(bytes, digest)`.
 pub fn encode_public_io(pub_words: &[(u16, u64)]) -> (Vec<u8>, Digest) {
-    assert!(pub_words.len() <= 64);
+    assert!(pub_words.len() <= crate::slbc::MAX_SLBC_PUB);
     let mut out = Vec::with_capacity(2 + 10 * pub_words.len());
     out.extend_from_slice(&(pub_words.len() as u16).to_le_bytes());
     for &(w, v) in pub_words {

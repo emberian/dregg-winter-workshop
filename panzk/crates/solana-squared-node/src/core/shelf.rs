@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 use super::Strip;
 use super::standing::Course;
 use crate::l1_shown::Shown;
+#[cfg(test)]
+use crate::l1_shown::Call;
 use super::{BinReader, BinWriter, decode_availability, encode_availability, read_op_cert, write_op_cert};
 use dsig_solana_wire::bridge_vault::Header;
 
@@ -134,7 +136,7 @@ mod tests {
         let header = Header { seq: 12, ..Header::from_bytes(&[0; dsig_solana_wire::bridge_vault::HEADER_BYTES]) };
         let cert = Certificate { members: vec![[1; 32], [2; 32]], signatures: vec![(1, [3; 64])] };
         let availability = Availability::open_under(&[7; 50], &data, &publish(&data).unwrap().1).unwrap();
-        let s = Strip { header, cert, availability, data, operator_sig: [4; 64], state: Some(vec![5; 100]), shown: Some(Shown { opening: vec![6; 9], calls: vec![vec![7], vec![8; 3]] }) };
+        let s = Strip { header, cert, availability, data, operator_sig: [4; 64], state: Some(vec![5; 100]), shown: Some(Shown { space: 16, opening: vec![6; 9], calls: vec![Call { data: vec![7], signed: vec![([1; 32], [2; 64], vec![3])] }], checks: vec![] }) };
         shelf.put(&s).unwrap();
         // Another copy without the state does not take it away.
         shelf.put(&Strip { state: None, ..s.clone() }).unwrap();

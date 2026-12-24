@@ -39,8 +39,8 @@ pub const SLIR_HEADER_BYTES: usize = 32;
 /// stride u32`), `3 * n_rows` constants, `3 * n_rows + 1` term offsets and the 6-byte terms.
 pub const SLIR_BLOCK_HEADER_BYTES: usize = 28;
 pub const SLIR_REF_BYTES: usize = 12;
-/// Public words a statement pins (one `pub_io` block holds at most 64).
-pub const MAX_SLBC_PUB: usize = 64;
+/// Public words a statement pins (one `pub_io` block holds at most as many).
+pub const MAX_SLBC_PUB: usize = 96;
 /// Largest table address width lowered to a multiplexer tree.
 pub const MAX_SBF_ADDR_BITS: usize = 8;
 pub const MAX_SLBC_TABLES: usize = 16;

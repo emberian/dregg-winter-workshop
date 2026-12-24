@@ -150,6 +150,9 @@ fn holding(mint: &Address, owner: &Address, amount: u64) -> Vec<u8> {
     d
 }
 
+/// Where the embedded cluster has the slab verifier's program from.
+pub const VERIFIER_SO: &str = "DSIG_SOLANA_SBF_SO";
+
 /// The embedded cluster, with the vault program and those of the manifest.
 pub struct LiteSvmRpc {
     svm: Mutex<Svm>,
@@ -171,6 +174,11 @@ impl LiteSvmRpc {
         let rpc = Self::new(&m.program_id()?, so)?;
         for p in &m.programs {
             rpc.add_program(&crate::config::decode_hex_exact("programs.address_hex", &p.address_hex)?, &p.elf()?)?;
+        }
+        if let Some(v) = m.genesis_pool.as_ref().filter(|p| p.shown_to_l1).map(|p| &p.exit_verifier_hex) {
+            let so = std::env::var_os(VERIFIER_SO).ok_or_else(|| format!("${VERIFIER_SO} names dsig_solana_sbf.so, the program that checks the proofs of private notes"))?;
+            let so = std::fs::read(&so).map_err(|e| format!("{}: {e}", so.display()))?;
+            rpc.add_program(&crate::config::decode_hex_exact("exit_verifier_hex", v)?, &so)?;
         }
         Ok(rpc)
     }

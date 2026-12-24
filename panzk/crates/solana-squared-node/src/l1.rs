@@ -758,6 +758,8 @@ pub struct VaultClient<R> {
     mint: Pubkey,
     bond_account: Pubkey,
     operator_tokens: Pubkey,
+    /// The key that opened the vault.
+    authority: Address,
     /// The staker whose stake a snapshot tells of.
     staker: Address,
     /// Where there are many producers: who was in the table with this root.
@@ -789,6 +791,7 @@ impl<R: L1Rpc> VaultClient<R> {
             mint: Pubkey::new_from_array(mint),
             bond_account: Pubkey::new_from_array(manifest.bond_account()?),
             operator_tokens: Pubkey::new_from_array(tokens),
+            authority: manifest.authority_pubkey()?,
             staker,
             stakers: manifest.producers.as_ref().map(|_| Mutex::default()),
             finder_tokens: Pubkey::new_from_array(manifest.finder_tokens()?),
@@ -1629,6 +1632,9 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
 #[path = "l1_settle.rs"]
 mod settling;
 use settling::{Check, Steps, Work};
+
+#[path = "l1_slab.rs"]
+mod slab;
 
 #[cfg(feature = "last-proof")]
 #[path = "l1_last_proof.rs"]

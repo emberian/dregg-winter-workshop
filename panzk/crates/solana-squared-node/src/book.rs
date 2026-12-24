@@ -67,7 +67,7 @@ use crate::slots::slot_fees;
 use crate::child::{self, Brought, Kept};
 use crate::terms::Shares;
 use crate::wire::{
-    AcrossLeg, AgentAct, AgentParty, BinReader, BinWriter, MOST_AGENT, MOST_CIRCUIT, MOST_VERIFIER, MempoolAction, ShieldedRecordWire, decode_registration, SignedMessage, read_batch_zk, read_bounty_terms, read_claim_proof, read_contract, read_vk_desc,
+    AcrossLeg, AgentAct, AgentParty, BinReader, BinWriter, MOST_AGENT, MOST_CIRCUIT, MOST_PAID, MOST_VERIFIER, MempoolAction, PaidNote, ShieldedRecordWire, decode_registration, SignedMessage, read_batch_zk, read_bounty_terms, read_claim_proof, read_contract, read_vk_desc,
     write_bounty_terms, write_contract,
 };
 
@@ -77,7 +77,9 @@ pub const CLEARING_FEE: u64 = 5_000;
 const MOST_BRAINS: usize = 64;
 /// Most orders of one transaction with the pool.
 const MOST_ORDERS: usize = 64;
-/// Why a vault with [`Env::claimless`] refuses an action.
+/// Why a public account's own order, and one of the other venues, is refused where L1 checks proofs: L1 has no way yet to be shown the legs of either.
+const ALONE: &str = "on a network that settles by proofs the pool takes the orders of private notes alone, and there are no other markets";
+/// Why a vault that L1 runs the batches of refuses an action that leaves a claim.
 pub const CLAIMLESS: &str = "L1 runs this vault's batches itself, and nobody would show it what this action leaves to be shown";
 /// The salts of the transactions the proposer makes itself.
 const NET_SALT: u64 = u64::from_le_bytes(*b"ssq-net\0");
@@ -162,9 +164,11 @@ pub struct Env {
     /// The other venues, and the key of their house where this node has it.
     pub markets: Option<MarketsEnv>,
     pub house: Option<SigningKey>,
-    /// L1 runs this vault's batches or checks their proofs, and takes nobody's word for what they leave to be shown. So no action leaves anything; only an entry of
-    /// L1's queue that the ledger cannot take in does, and L1 is shown that ([`crate::l1_shown`]).
+    /// L1 runs this vault's batches or checks their proofs, and takes nobody's word for what they leave to be shown: an action leaves nothing, or what L1 can be shown
+    /// ([`Self::shows`]).
     pub claimless: bool,
+    /// L1 checks proofs of the batches, and then what they leave as well ([`crate::l1_shown`]).
+    pub proved: bool,
     /// Bytes of a batch's key set of slot encryption. Zero: the committee has no such keys.
     pub key_set: u64,
     /// What a proof for this vault has room for, where L1 checks proofs. A batch with more would never settle, nor any after it.
@@ -203,6 +207,7 @@ impl Env {
             markets: m.genesis_markets.as_ref().map(MarketsEnv::of).transpose()?,
             house: None,
             claimless: m.execution != L1ExecutionKind::CommitteeFastPath,
+            proved: matches!(m.execution, L1ExecutionKind::L1ZkProof { .. }),
             key_set: 0,
             room: match &m.execution {
                 L1ExecutionKind::L1ZkProof { room, .. } => Some(crate::core::room(crate::l1::room_name(room))?),
@@ -217,6 +222,17 @@ impl Env {
 
     pub fn profile(&self) -> BinZkProfile {
         self.of.profile
+    }
+
+    /// Whether L1 can be shown the claims `claims`, where it takes nobody's word for them.
+    fn shows(&self, claims: &[Claim], proofs: &[Proof]) -> Result<(), String> {
+        if !self.claimless || claims.is_empty() {
+            return Ok(());
+        }
+        if !self.proved {
+            return Err(CLAIMLESS.into());
+        }
+        crate::l1_shown::Shown::of(self, claims, proofs).map(|_| ()).map_err(|e| format!("L1 cannot be shown it: {e}"))
     }
 
     /// Whether `r` is a member's own, of its place and of the epoch it names.
@@ -1229,6 +1245,30 @@ impl Work {
                 self.run(&Transaction { salt: *salt, legs: legs.collect(), fee: *fee, ..Transaction::default() }, proofs).map(|()| Value::Null)
             }
             MempoolAction::ShieldedFaucet { payment_address_hex } => self.faucet(env, payment_address_hex, beside),
+            MempoolAction::Shield { from, from_new_commitment, notes, records, fee, auth_hex, signer_pubkey_hex } => {
+                let p = env.pool.as_ref().ok_or("no shielded account")?;
+                if notes.is_empty() || notes.len() > MOST_PAID || records.len() > notes.len() {
+                    return Err(format!("a payment into notes makes from one to {MOST_PAID}, with a record for each at most"));
+                }
+                let made = notes.iter().map(PaidNote::note).collect::<Result<Vec<_>, _>>()?;
+                let sum = |asset| made.iter().filter(|n| n.asset_id == amm::note_asset(asset)).try_fold(0u64, |s, n| s.checked_add(n.amount)).filter(|n| *n < LIMIT).ok_or("an amount");
+                let (lamports, tokens) = (sum(NATIVE)?, sum(p.shielded.asset)?);
+                // Its salt has the payer's number in it: whoever signs signs these notes, once.
+                let nonce = vk_account(self.batch.ledger(), from)?.nonce;
+                let (salt, keys) = (amm::shield_salt(&made, nonce), vec![*from, p.notes]);
+                let cms: Vec<Hash> = made.iter().map(DrgPool5Note::commitment).collect();
+                let m = self.state.notes.as_ref().ok_or("no shielded account")?.shield(made, nonce, Opening { exits: vec![], keys }, self.slot())?;
+                let (auth, shown) = authority(auth_hex, signer_pubkey_hex.as_deref())?;
+                let gone = signed(lamports.checked_add(*fee).ok_or("an amount")?)?;
+                let legs = vec![
+                    // As its holder signs any update: one of lamports alone names no asset.
+                    leg(*from, *from_new_commitment, -gone, if tokens == 0 { (NATIVE, 0) } else { (p.shielded.asset, -signed(tokens)?) }, auth),
+                    leg(p.notes, m.after.commitment(), m.moved[0], (p.shielded.asset, m.moved[1]), Auth::Claimed),
+                ];
+                self.notes_made(Some(m.after), shown.iter().len(), cms.clone(), records.clone());
+                self.run(&Transaction { salt, legs, fee: *fee, ..Transaction::default() }, shown.into_iter().chain([Proof::Shielded(Box::new(m.leg))]).collect())?;
+                Ok(json!({ "commitments": cms.iter().map(hex::encode).collect::<Vec<_>>() }))
+            }
             MempoolAction::ShieldedRenew { spend_wire_hex, kept, change } => {
                 let p = env.pool.as_ref().ok_or("no shielded account")?;
                 let spend = Spend::from_bytes(&unhex("a spend", spend_wire_hex)?).ok_or("not a spend")?;
@@ -1726,6 +1766,7 @@ fn records_of(a: &MempoolAction) -> Vec<&ShieldedRecordWire> {
     match a {
         MempoolAction::ShieldedSwap { payout, change, .. } => std::iter::once(payout).chain(change).collect(),
         MempoolAction::ShieldedExit { change, .. } => change.iter().collect(),
+        MempoolAction::Shield { records, .. } => records.iter().collect(),
         MempoolAction::ShieldedRenew { kept, change, .. } => kept.iter().chain(change).collect(),
         MempoolAction::Market { act: MarketAct::Basket { note: Some(n), .. } } => n.change.iter().collect(),
         _ => vec![],
@@ -1740,7 +1781,7 @@ pub(crate) fn fresh(s: &DeskState, notes: &Shielded, spend: &Spend, out: u64, bi
     if !notes.anchors().contains(&spend.anchor) {
         return Err("a spend under a root the account does not keep".into());
     }
-    spend.check(&notes.scope(), out, binding, profile).map_err(|_| "the proof is not of this spend".into())
+    spend.check_for(&notes.scope(), out, binding, profile, notes.key.on_l1()).map_err(|_| "the proof is not of this spend".into())
 }
 
 /// Every account an action names whose nonce it moves.
@@ -1754,6 +1795,7 @@ fn touches(env: &Env, a: &MempoolAction) -> Vec<Root> {
         MempoolAction::FissionOrder { owner_key, .. } => vec![*owner_key],
         MempoolAction::Market { act } => markets::touches(env, act),
         MempoolAction::ShieldedFaucet { .. } => env.pool.iter().map(|p| key_of(&p.faucet)).collect(),
+        MempoolAction::Shield { from, .. } => vec![*from],
         MempoolAction::PrivateL3Settle { child_account, funder_account, .. } => std::iter::once(*child_account).chain(*funder_account).collect(),
         MempoolAction::TreasuryPay { address_hex, .. } | MempoolAction::TreasuryUpgrade { address_hex, .. } | MempoolAction::BountyPay { address_hex, .. } => {
             address(address_hex).into_iter().collect()
@@ -1851,6 +1893,7 @@ impl Draft {
             MempoolAction::FissionOrder { sell, amount, fee, .. } => (if *sell { self.worth(*amount) } else { *amount }).saturating_add(*fee),
             MempoolAction::ShieldedSwap { sell, amount, .. } => if *sell { self.worth(*amount) } else { *amount },
             MempoolAction::ShieldedExit { lamports, fee, .. } => lamports.saturating_add(*fee),
+            MempoolAction::Shield { notes, fee, .. } => notes.iter().fold(*fee, |s, n| s.saturating_add(if n.asset == NATIVE { n.amount } else { self.worth(n.amount) })),
             MempoolAction::AgileMove { exits, fee, .. } => exits.iter().fold(*fee, |s, e| s.saturating_add(e.1)),
             MempoolAction::BountyPay { lamports, .. } => *lamports,
             MempoolAction::TreasuryPay { payouts, .. } => payouts.iter().fold(0, |s, p| s.saturating_add(p.1)),
@@ -1895,8 +1938,8 @@ impl Draft {
                 return Err("the account already moves in this batch: send it for the next".into());
             }
         }
-        if env.claimless && matches!(item.action, MempoolAction::ShieldedSwap { .. } | MempoolAction::FissionOrder { .. } | MempoolAction::Market { .. }) {
-            return Err(CLAIMLESS.into());
+        if env.claimless && matches!(item.action, MempoolAction::FissionOrder { .. } | MempoolAction::Market { .. }) {
+            return Err(if env.proved { ALONE } else { CLAIMLESS }.into());
         }
         match &item.action {
             MempoolAction::ShieldedSwap { .. } => {
@@ -1996,7 +2039,7 @@ impl Draft {
     /// Room for one more intent. Where there is none, the one whose limit is furthest from the pool's price goes: so nobody keeps others out by
     /// offers that nobody will take.
     fn make_room(&mut self, offer: &Offer) -> Result<(), String> {
-        if self.swaps.len() < amm::SLOTS {
+        if self.swaps.len() < self.w.state.notes.as_ref().map_or(0, |n| n.key.slots()) {
             return Ok(());
         }
         let pool = self.w.state.pool.as_ref().ok_or("no pool")?;
@@ -2224,9 +2267,7 @@ impl Draft {
 fn tried<R>(env: &mut Env, w: &Work, f: impl Fn(&Env, &mut Work) -> Result<R, String>) -> Result<(Work, R), String> {
     let mut alone = Work { batch: Batch::new(env.inst, w.batch.ledger()), proofs: vec![], ..w.clone() };
     f(env, &mut alone)?;
-    if env.claimless && !alone.batch.claims().is_empty() {
-        return Err(CLAIMLESS.into());
-    }
+    env.shows(alone.batch.claims(), &alone.proofs)?;
     alone.batch.proving_tape().run().map_err(|e| format!("the ledger refuses it: {e:?}"))?;
     all_shown(env, alone.batch.claims(), &alone.proofs)?;
     let mut next = w.clone();

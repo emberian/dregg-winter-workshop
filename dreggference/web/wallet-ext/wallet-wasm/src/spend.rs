@@ -19,7 +19,7 @@ use dsig_field::keccak::digest50_framed as digest50;
 use zeroize::Zeroizing;
 
 use crate::engine::shielded_note::{
-    CIRCUITS, Job, Offer, Owned, PROFILES, SPEND_KEY_SBF, ShieldedKey, Spending, WayOut, pay_binding, exit_binding, exit_notes, intent_notes, note_asset, pay_to, renew_binding, renew_notes, scope, swap_binding,
+    Job, Offer, Owned, PROFILES, SPEND_KEY_SBF, ShieldedKey, Spending, WayOut, pay_binding, exit_binding, exit_notes, intent_notes, note_asset, pay_to, renew_binding, renew_notes, scope, swap_binding,
 };
 use crate::credentials::{Gate, Gated, Sets};
 use crate::engine::credentials::GatedSpend;
@@ -77,6 +77,8 @@ record! {
         verifier: Hex<32>,
         key: Hex<32>,
         tier: Num,
+        /// That program checks every spend, and not only one of a note that leaves at the end: the network settles by proofs.
+        legs: Option<bool>,
     }
 }
 
@@ -188,6 +190,7 @@ pub struct Plan {
     pub effects: Vec<Effect>,
     pub public: Public,
     profile: BinZkProfile,
+    circuit: Digest,
     spending: Spending,
     gate: Option<Gated>,
 }
@@ -207,7 +210,7 @@ impl Plan {
 
     /// The job for the prover on this device, and what the page gets beside its answer. `None` for parameters that no prover here has.
     pub fn job(self, seed: [u8; 32]) -> Option<(Zeroizing<Vec<u8>>, Public)> {
-        let spend = Job { profile: self.profile, seed, circuit: CIRCUITS[0], spending: self.spending };
+        let spend = Job { profile: self.profile, seed, circuit: self.circuit, spending: self.spending };
         let bytes = match self.gate {
             None => spend.to_bytes(),
             Some(g) => GatedSpend { policy: g.policy, credential: g.credential, sets: g.sets, spend }.to_bytes(),
@@ -225,8 +228,8 @@ pub struct Mine {
 }
 
 impl Shielded {
-    fn key(&self) -> Digest {
-        let k = ShieldedKey {
+    fn key(&self) -> ShieldedKey {
+        ShieldedKey {
             asset: self.asset.0,
             pool: self.pool.0,
             slack: self.slack.map(|n| n.0),
@@ -234,9 +237,8 @@ impl Shielded {
             epoch_slots: self.epoch_slots.0,
             // The digest the wallet knows for the spend circuit's key, as it knows the circuits: an account that names another is of another key, which is
             // no ledger's. A tier above a byte is no tier.
-            out: self.exit.as_ref().map(|e| WayOut { verifier: e.verifier.0, key: SPEND_KEY_SBF, tier: u8::try_from(e.tier.0).unwrap_or(0) }),
-        };
-        k.digest_of(CIRCUITS.each_ref())
+            out: self.exit.as_ref().map(|e| WayOut { verifier: e.verifier.0, key: SPEND_KEY_SBF, tier: u8::try_from(e.tier.0).unwrap_or(0), legs: e.legs.unwrap_or(false) }),
+        }
     }
 
     pub fn scope(&self, pins: &Pins) -> Result<[u8; 32], String> {
@@ -303,7 +305,7 @@ impl Shielded {
         effects.push(spends(0, &mine, out));
         effects.extend(self.about(&me.public_key.0));
         let public = Public { offer: None, until: None, payout: None, change: change_record, nullifier: Hex(mine.nullifier), root: Hex(spending.root) };
-        Ok(Plan { title, effects, public, profile: self.profile.of(), spending, gate: None })
+        Ok(Plan { title, effects, public, profile: self.profile.of(), circuit: self.key().spend_circuit(), spending, gate: None })
     }
 }
 
@@ -357,7 +359,7 @@ impl Swap {
             return Err("an offer without a limit takes any price".into());
         }
         let at = self.of.scope(pins)?;
-        let binding = swap_binding(&at, &self.of.key(), self.until.0);
+        let binding = swap_binding(&at, &self.of.key().digest(), self.until.0);
         let mine = self.of.pick(keys, &at, give, self.amount.0, self.avoid.as_deref().unwrap_or(&[]), sets_of(&self.gate)?)?;
         let terms = [&[self.sell as u8][..], &self.amount.0.to_le_bytes(), &self.least.0.to_le_bytes(), self.to.as_ref().map_or(&[], |t| &t.0)].concat();
         let fresh = Fresh { keys, of: [&mine.nullifier, &binding, &terms] };
@@ -388,7 +390,7 @@ impl Swap {
             }),
             until: Some(self.until), payout: Some(record.into()), change: change_record, nullifier: Hex(mine.nullifier), root: Hex(spending.root),
         };
-        Ok(Plan { title: "Swap a shielded note", effects, public, profile: self.of.profile.of(), spending, gate })
+        Ok(Plan { title: "Swap a shielded note", effects, public, profile: self.of.profile.of(), circuit: self.of.key().spend_circuit(), spending, gate })
     }
 }
 
@@ -417,7 +419,7 @@ impl Renew {
         let gate = gated(&self.gate, &mut effects)?;
         effects.extend(self.of.about(&me.public_key.0));
         let public = Public { offer: None, until: None, payout: None, change: kept, nullifier: Hex(mine.nullifier), root: Hex(spending.root) };
-        Ok(Plan { title: "Take back an offer", effects, public, profile: self.of.profile.of(), spending, gate })
+        Ok(Plan { title: "Take back an offer", effects, public, profile: self.of.profile.of(), circuit: self.of.key().spend_circuit(), spending, gate })
     }
 }
 
@@ -440,6 +442,6 @@ impl Exit {
         let gate = gated(&self.gate, &mut effects)?;
         effects.extend(self.of.about(&me.public_key.0));
         let public = Public { offer: None, until: None, payout: None, change: change_record, nullifier: Hex(mine.nullifier), root: Hex(spending.root) };
-        Ok(Plan { title: "Take a shielded note out", effects, public, profile: self.of.profile.of(), spending, gate })
+        Ok(Plan { title: "Take a shielded note out", effects, public, profile: self.of.profile.of(), circuit: self.of.key().spend_circuit(), spending, gate })
     }
 }

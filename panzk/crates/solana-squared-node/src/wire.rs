@@ -28,12 +28,12 @@ use panzk_zkvm::solana_squared::collection::{CollectionKey, CollectionLeg};
 use panzk_zkvm::solana_squared::agile;
 use panzk_zkvm::solana_squared::bounty;
 use panzk_zkvm::solana_squared::evidence::{Aside, Exit, Proof, SolanaProof, StepProof, VkDesc};
-use panzk_zkvm::solana_squared::fission::{Ask, Filled, Order as FissionOrder, PoolKey, PoolLeg, Rate, Terms as PoolTerms};
+use panzk_zkvm::solana_squared::fission::{Ask, Filled, Order as FissionOrder, Pool, PoolKey, PoolLeg, Rate, Terms as PoolTerms};
 use panzk_zkvm::solana_squared::operator;
 use panzk_zkvm::solana_squared::private_l3::{HiddenCall, HiddenRun, Pays, PrivateLeg};
 use panzk_zkvm::solana_squared::routed_nullifiers::{RoutedVerifier, spend_from_bytes, spend_to_bytes};
 use panzk_zkvm::solana_squared::shielded_amm::{
-    ANCHORS, Buy, Frontier, Hash, Op as ShieldedOp, Opening as TxOpening, Routed, SLOTS, ShieldedKey, ShieldedLeg, Spend, Swap as ShieldedSwap, View as ShieldedView, WayOut,
+    ANCHORS, Buy, Frontier, Hash, Op as ShieldedOp, Opening as TxOpening, Proven, Routed, SLOTS, ShieldedKey, ShieldedLeg, Spend, Swap as ShieldedSwap, View as ShieldedView, WayOut,
 };
 use panzk_zkvm::solana_squared::step::stuck::StuckProof;
 use panzk_zkvm::solana_squared::step::claims::{Claim, ClaimBundle, EvItem};
@@ -829,6 +829,7 @@ pub fn write_shielded_key(w: &mut BinWriter, k: &ShieldedKey) {
             w.fixed(&o.verifier);
             w.fixed(&o.key);
             w.u8(o.tier);
+            w.bool(o.legs);
         }
         None => w.u8(0),
     }
@@ -843,7 +844,7 @@ pub fn read_shielded_key(r: &mut BinReader<'_>) -> Option<ShieldedKey> {
         epoch_slots: r.u64()?,
         out: match r.u8()? {
             0 => None,
-            1 => Some(WayOut { verifier: r.fixed::<32>()?, key: r.fixed::<32>()?, tier: r.u8()? }),
+            1 => Some(WayOut { verifier: r.fixed::<32>()?, key: r.fixed::<32>()?, tier: r.u8()?, legs: r.bool()? }),
             _ => return None,
         },
     })
@@ -1085,6 +1086,7 @@ pub fn write_claim_proof(w: &mut BinWriter, p: &Proof, prior_shielded_leaves: &[
         Proof::FissionedPool(pl) => {
             w.u8(3);
             write_pool_key(w, &pl.key);
+            [pl.pool.lamports, pl.pool.tokens, pl.pool.fees, pl.pool.withheld].iter().for_each(|n| w.u64(*n));
             w.u64(pl.orders);
             w.root(&pl.fills);
             w.u64(pl.ret0);
@@ -1404,6 +1406,7 @@ pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
         },
         3 => Proof::FissionedPool(Box::new(PoolLeg {
             key: read_pool_key(r)?,
+            pool: Pool { lamports: r.u64()?, tokens: r.u64()?, fees: r.u64()?, withheld: r.u64()? },
             orders: r.u64()?,
             fills: r.root()?,
             ret0: r.u64()?,
@@ -1493,7 +1496,7 @@ pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
                     }
                     let back = r.fixed::<32>()?;
                     let passed = (0..r.u32().filter(|n| *n as usize <= SLOTS)?).map(|_| r.fixed::<32>()).collect::<Option<Vec<_>>>()?;
-                    let proof = SlabCircuitProof::from_bytes(r.slice(16 << 20)?)?;
+                    let proof = Proven::from_bytes(r.slice(16 << 20)?)?;
                     ShieldedOp::Swap(Box::new(ShieldedSwap {
                         ask,
                         paid,
@@ -1727,6 +1730,25 @@ pub struct ShieldedRecordWire {
     pub sealed_hex: Option<String>,
 }
 
+/// Notes that one payment makes at most (`claim_run::shielded::MOST_NOTES`).
+pub const MOST_PAID: usize = dsig_solana_wire::claim_run::shielded::MOST_NOTES;
+
+/// A note that a public account pays for, in the clear.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaidNote {
+    pub asset: u64,
+    pub amount: u64,
+    pub owner_hex: String,
+    pub salt_hex: String,
+}
+
+impl PaidNote {
+    pub fn note(&self) -> Result<DrgPool5Note, String> {
+        let (owner, salt) = (crate::config::decode_hex_exact("owner_hex", &self.owner_hex)?, crate::config::decode_hex_exact("salt_hex", &self.salt_hex)?);
+        Ok(DrgPool5Note::standard(panzk_zkvm::solana_squared::shielded_amm::note_asset(self.asset), self.amount, owner, salt))
+    }
+}
+
 impl ShieldedRecordWire {
     /// Whether it is as long as a record is. Every node keeps it for good and sends it on with the state, whatever is in it.
     pub fn sized(&self) -> bool {
@@ -1818,6 +1840,19 @@ pub enum MempoolAction {
     /// Request devnet faucet notes to a diversified ML-KEM payment address (`Cipherclerk`).
     ShieldedFaucet {
         payment_address_hex: String,
+    },
+    /// Pay from a public account into notes of the shielded account. The payment in is public, and what is done with the notes after it is not.
+    Shield {
+        from: Root,
+        from_new_commitment: Root,
+        notes: Vec<PaidNote>,
+        /// By which their owner finds them.
+        records: Vec<ShieldedRecordWire>,
+        fee: u64,
+        /// As [`Self::TransferOrExit`] has them, of the transaction whose salt is `shielded_amm::shield_salt` of the notes and the account's number.
+        auth_hex: String,
+        #[serde(default)]
+        signer_pubkey_hex: Option<String>,
     },
     /// Submit a `ShieldedAmm` (`DRGPOOL5` + `swap_clear_16`) spend intent (`Cipherclerk` `/swap`).
     ShieldedSwap {

@@ -11,12 +11,14 @@
 
 use std::collections::BTreeMap;
 
-use dsig_solana_wire::bridge_vault::{CLAIMS_CONSENT, CLAIMS_FLOOR, CLAIMS_LEG};
+use dsig_solana_wire::bridge_vault::{CLAIMS_CONSENT, CLAIMS_FLOOR, CLAIMS_LEG, CLAIMS_POOL};
+use dsig_solana_wire::claim_run::shielded;
 use dsig_solana_wire::claim_run::{self as l1, HEAD, IMAGE_HEAD, MAX_IMAGES, MESSAGE, Prog, RECORD, Tx};
 use dsig_solana_wire::vault_floor::{Circuit, Terms};
 
 use super::super::evidence::{Address, Chain, Marks, Proof, SolanaProof, StepChain, VkDesc, World, message_accounts, sizes};
-use super::super::{Digest, solana_key};
+use super::super::shielded_amm::OnL1;
+use super::super::{Delta, Digest, LegStatement, NATIVE, solana_key};
 use super::claims::{Claim, EvItem, consent_digest, leg_usage_of};
 use super::stuck::StuckProof;
 use super::{Ledger, Root, StepError, step_book, wide};
@@ -39,6 +41,8 @@ pub enum Show {
     Admitted { floor: Digest, circuit: Digest, numbers: Vec<u64>, data: Vec<u8> },
     /// That a call does not run.
     Stuck(StuckProof),
+    /// A leg of an account of private notes: the data of `CLAIMS_NOTES`, what is written before it, and the proofs that the program at `verifier` checks beside it.
+    Notes { verifier: Address, begin: Vec<u8>, leg: Box<OnL1> },
 }
 
 /// The wires of treasuries' updates, by their claims' places.
@@ -158,7 +162,7 @@ pub fn script(world: &World, of: &StepChain, claims: &[Claim], proofs: &[Proof],
         return Err(format!("{} proofs of {} claims", proofs.len(), claims.len()));
     }
     let inst = of.instance();
-    let (mut shows, mut most) = (Vec::new(), 0);
+    let (mut shows, mut most, mut notes) = (Vec::new(), 0, 0);
     for (i, (c, p)) in claims.iter().zip(proofs).enumerate() {
         let no = |e: String| format!("claim {i}: {e}");
         shows.push(match (c, p) {
@@ -190,6 +194,23 @@ pub fn script(world: &World, of: &StepChain, claims: &[Claim], proofs: &[Proof],
                     _ => return Err(no("a signature of a key that is no signer's".into())),
                 };
                 Show::Call { op: CLAIMS_LEG, data: [&[kind][..], &pk, &front, &rest].concat(), signed: vec![(pk, signature, usage.to_vec())] }
+            }
+            (Claim::Leg { tx, key, commitment, moves, before, nonce, slot, .. }, Proof::Shielded(p)) => {
+                let deltas = vec![Delta { asset: NATIVE, delta: moves.lamports }, Delta { asset: moves.asset, delta: moves.amount }];
+                let st = LegStatement { tx: wide(tx), key: wide(key), nonce: *nonce, slot: *slot, before: wide(before), after: wide(commitment), deltas };
+                let leg = p.on_l1(&inst, &st, of.profile).map_err(no)?;
+                let numbers = [moves.lamports as u64, moves.asset, moves.amount as u64].map(u64::to_le_bytes).concat();
+                let long = |n: usize| u32::try_from(n).expect("a leg of less than 4 GB").to_le_bytes();
+                let begin = [words(&[*tx, *key, *commitment]), numbers, words(&[*before]), [*nonce, *slot].map(u64::to_le_bytes).concat(), [leg.room, leg.op.len(), leg.witness.len()].map(long).concat()].concat();
+                notes = notes.max(leg.space());
+                Show::Notes { verifier: p.key.out.ok_or_else(|| no("an account whose key names no verifier".into()))?.verifier, begin, leg: Box::new(leg) }
+            }
+            // One order, which the leg before gave it: a pool takes others' orders where members of a committee check them.
+            (Claim::Leg { commitment, moves, nonce, slot, .. }, Proof::FissionedPool(p)) if matches!(shows.last(), Some(Show::Notes { .. })) => {
+                let t = &p.key.terms;
+                let numbers = [moves.lamports as u64, moves.amount as u64, *nonce, *slot].map(u64::to_le_bytes).concat();
+                let pool = [t.fee.parts, t.fee.cap, t.transfer.parts, t.transfer.cap, p.pool.lamports, p.pool.tokens, p.pool.fees, p.pool.withheld].map(u64::to_le_bytes).concat();
+                Show::Call { op: CLAIMS_POOL, data: [&words(&[*commitment])[..], &numbers, super::super::fission::book().book_digest(), &pool].concat(), signed: Vec::new() }
             }
             (Claim::Consent { key, next, nonce, .. }, Proof::Signed { desc, signature }) => {
                 let (kind, pk, of) = holder(desc).map_err(no)?;
@@ -225,7 +246,7 @@ pub fn script(world: &World, of: &StepChain, claims: &[Claim], proofs: &[Proof],
         });
     }
     let (stack, heap) = if most == 0 { (0, 0) } else { (l1::STACK, l1::HEAP) };
-    Ok(Script { shows, stack, heap, space: (HEAD + MESSAGE + stack + heap + most).next_multiple_of(8) })
+    Ok(Script { shows, stack, heap, space: (HEAD + MESSAGE + stack + heap + most.max(notes)).next_multiple_of(8) })
 }
 
 /// A check L1 finished under the key with the digest `key`, as its account has it: the statement it is of. For [`rehearse`], where nobody
@@ -265,12 +286,14 @@ pub fn rehearse(world: &World, of: &StepChain, s: &Script, checks: &BTreeMap<(Di
     for (i, show) in s.shows.iter().enumerate() {
         let signed: &[Signed] = match show {
             Show::Call { signed, .. } | Show::Transaction { signed, .. } => signed,
-            Show::Admitted { .. } | Show::Stuck(_) => &[],
+            Show::Admitted { .. } | Show::Stuck(_) | Show::Notes { .. } => &[],
         };
         let by = |k: &Address, m: &[u8]| signed.iter().any(|s| s.0 == *k && s.2 == m && super::super::operator::signed_by(k, m, &s.1));
         let r = match show {
             Show::Call { op: CLAIMS_LEG, data, .. } => l1::leg(h, data, by),
             Show::Call { op: CLAIMS_CONSENT, data, .. } => l1::consent(h, data, by),
+            Show::Call { op: CLAIMS_POOL, data, .. } => shielded::pool(h, data),
+            Show::Notes { verifier, begin, leg } => leg.run(h, m, l1::data_at(s.stack, s.heap), begin, verifier, 1_300_000).map(|_| ()),
             Show::Call { data, .. } => l1::floor(h, data),
             Show::Admitted { floor, circuit, numbers, data } => numbers
                 .iter()

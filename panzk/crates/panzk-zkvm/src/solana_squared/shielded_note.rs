@@ -72,6 +72,9 @@ pub struct WayOut {
     pub key: Hash,
     /// The least tier of a proof, by the verifier's number: 1 for `Everyday80`, 2 for `Standard128`.
     pub tier: u8,
+    /// Every leg is shown the vault as well and not the last alone, for it settles by proofs and takes nobody's word (`dsig_solana_wire::claim_run::shielded`). Then spends and
+    /// clearings are proved for the verifier program, and the key names the circuits as that program has them.
+    pub legs: bool,
 }
 
 /// The nullifiers' ladder of every shielded account (`shielded_amm::LADDER`): runs of up to `2^8` epochs, blocks of up to `2^16`
@@ -89,8 +92,8 @@ pub const NEAR: u64 = 1 << 12;
 /// two directions meet between what the pool asks and what it pays.
 pub const SPREAD: u64 = 300;
 
-/// The digests of the circuits of a spend and of a clearing, for who holds neither circuit. The tests of `prover-wasm` hold them against
-/// the circuits.
+/// The digests of the circuits of a spend and of a clearing, for who holds neither circuit. The tests of `prover-wasm` and of `shielded_amm` hold these,
+/// [`SPEND_KEY_SBF`] and [`CLEAR_KEY_SBF`] against the circuits.
 pub const CIRCUITS: [Digest; 2] = [
     [
         0xfe, 0x0a, 0xd5, 0x38, 0x3a, 0x72, 0x78, 0x71, 0x40, 0x00, 0x19, 0xb9, 0x72, 0x1c, 0x29, 0x40, 0x4b,
@@ -107,7 +110,12 @@ pub const CIRCUITS: [Digest; 2] = [
 impl WayOut {
     /// By the verifier program at `verifier`, under the spend circuit's key, at `tier` or above.
     pub fn by(verifier: Hash, tier: u8) -> Self {
-        WayOut { verifier, key: SPEND_KEY_SBF, tier }
+        WayOut { verifier, key: SPEND_KEY_SBF, tier, legs: false }
+    }
+
+    /// The same, where every leg is shown the vault.
+    pub fn for_legs(self) -> Self {
+        WayOut { legs: true, ..self }
     }
 }
 
@@ -118,14 +126,28 @@ pub const SPEND_KEY_SBF: Hash = [
     0xb9, 0xb7, 0xac, 0xd1, 0xfb, 0x14, 0x2e, 0xc9,
 ];
 
+/// The digest that it seals the key of a clearing of six intents under, `SwapClear.clearKey 6`.
+pub const CLEAR_KEY_SBF: Hash = [
+    0x11, 0x67, 0xb1, 0xf2, 0x18, 0x13, 0x75, 0x26, 0x4a, 0x1d, 0xd6, 0x13, 0xde, 0x8c, 0xa0, 0x1d, 0xbe, 0xda, 0x0f, 0xda, 0x04, 0x40, 0x7c, 0x1f,
+    0x88, 0x8e, 0x1c, 0x0d, 0xce, 0xb4, 0xb8, 0xa2,
+];
+
+/// The digest of a key on Solana where a [`Digest`] is asked for.
+pub fn wide_circuit(d: &Hash) -> Digest {
+    std::array::from_fn(|i| d.get(i).copied().unwrap_or(0))
+}
+
 impl ShieldedKey {
     /// What the key's digest is of, in order, for the digests of the spend circuit and the clearing circuit: those two, the pool, nine words,
-    /// and the way out. A frozen vault is shown these (`dsig_solana_wire::note_out::KEY`).
+    /// and the way out. A frozen vault is shown these (`dsig_solana_wire::note_out::KEY`). Where every leg is shown it, the two circuits are those that the verifier program
+    /// has ([`WayOut::legs`]).
     pub fn parts(&self, circuits: [&Digest; 2]) -> [Vec<u8>; 5] {
         let w = [self.asset, self.slack[0], self.slack[1], self.floor, self.epoch_slots, LADDER_LEVELS as u64, LADDER_DEPTH as u64, NEAR, SPREAD]
             .iter()
             .flat_map(|w| w.to_le_bytes())
             .collect();
+        let sealed = self.out.map(|o| [&o.key, &CLEAR_KEY_SBF].map(wide_circuit));
+        let circuits = sealed.as_ref().filter(|_| self.on_l1()).map_or(circuits, |s| s.each_ref());
         let way = self.out.map_or(Vec::new(), |o| [&o.verifier[..], &o.key, &[o.tier]].concat());
         [circuits[0].to_vec(), circuits[1].to_vec(), self.pool.to_vec(), w, way]
     }
@@ -133,6 +155,21 @@ impl ShieldedKey {
     /// The key's digest, for the digests of the spend circuit and the clearing circuit.
     pub fn digest_of(&self, circuits: [&Digest; 2]) -> Digest {
         digest50(b"solana-squared.vk.shielded/v4", &self.parts(circuits).each_ref().map(|p| &p[..]))
+    }
+
+    /// Whether every leg of the account is shown the vault ([`WayOut::legs`]).
+    pub fn on_l1(&self) -> bool {
+        self.out.is_some_and(|o| o.legs)
+    }
+
+    /// The key's digest, by the circuits' of [`CIRCUITS`].
+    pub fn digest(&self) -> Digest {
+        self.digest_of(CIRCUITS.each_ref())
+    }
+
+    /// The digest by which a [`Job`] names the circuit that spends the account's notes.
+    pub fn spend_circuit(&self) -> Digest {
+        self.out.filter(|o| o.legs).map_or(CIRCUITS[0], |o| wide_circuit(&o.key))
     }
 
     /// The nullifier epoch of a slot.
@@ -158,6 +195,12 @@ pub fn renew_binding(scope: &Hash) -> Hash {
 
 pub fn exit_binding(scope: &Hash, to: &Root, lamports: u64, fee: u64) -> Hash {
     hash32(b"solana-squared.shielded-exit/v1", &[scope, &bytes(to), &lamports.to_le_bytes(), &fee.to_le_bytes()])
+}
+
+/// The salt of a transaction that makes `notes`: whoever pays for them signs its digest.
+pub fn shield_salt(notes: &[DrgPool5Note], nonce: u64) -> Root {
+    let cms: Vec<Hash> = notes.iter().map(DrgPool5Note::commitment).collect();
+    words(&hash32(b"solana-squared.shield/v1", &[cms.as_flattened(), &nonce.to_le_bytes()]))
 }
 
 /// What a payment to other accounts of the ledger is bound to: the transaction, which names them, and all that goes out of the notes.
