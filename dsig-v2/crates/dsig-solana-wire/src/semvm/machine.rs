@@ -504,11 +504,20 @@ pub fn checks<H: Keccak256Oracle>(h: &H, key: &[u64], book: &[u64], c: &mut [u64
 /// follow: a turn that absorbs laid words before they are laid, a word past the transcript.
 #[cfg(feature = "std")]
 pub fn follows<H: Keccak256Oracle>(h: &H, key: &[u64], book: &[u64], c: &mut [u64]) -> Step {
-    let mut m = Machine::new(h, key, book, c, u64::MAX)?;
+    transcript_at(h, key, book, c, u64::MAX)?;
+    if c[c::PHASE] == FACTORS { Ok(()) } else { Err(Refused::Key) }
+}
+
+/// The transcript of the check `c` under `key` where its program, run so from its start, has to stop for a word of the proof past
+/// the first `there`: the chain, how many words of it the last turn drew, and the words of the proof it has absorbed. Whoever
+/// changes a word of a proof and grinds it again runs the transcript up to the nonce's turn with this, whatever the check lays.
+#[cfg(feature = "std")]
+pub fn transcript_at<H: Keccak256Oracle>(h: &H, key: &[u64], book: &[u64], c: &mut [u64], there: u64) -> Step<([u64; 8], u8, usize)> {
+    let mut m = Machine::new(h, key, book, c, there)?;
     m.phase(PROGRAM);
     (m.left, m.spent, m.seen) = (u64::MAX, false, Some(alloc::vec::Vec::new()));
     m.program()?;
-    if m.c[c::PHASE] == FACTORS { Ok(()) } else { Err(Refused::Key) }
+    Ok((core::array::from_fn(|i| m.c[c::CHAIN + i]), m.c[c::CONSUMED] as u8, m.at(TAKEN)))
 }
 
 impl<'a, H: Keccak256Oracle> Machine<'a, H> {

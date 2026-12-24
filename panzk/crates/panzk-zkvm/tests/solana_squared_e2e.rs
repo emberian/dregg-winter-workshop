@@ -2117,36 +2117,26 @@ fn room(name: &str) -> (panzk_zkvm::sem_vm::SemTileCounts, RoomPrograms) {
 }
 
 /// One bit of a word changed, and the grinding done again: a proof whose transcript a verifier follows up to what the word says.
-fn changed(key: &[u64], proof: &[u64], at: usize) -> Vec<u64> {
+fn changed(key: &[u64], book: &[u64], proof: &[u64], at: usize) -> Vec<u64> {
     let mut w = proof.to_vec();
     w[at] ^= 1 << 9;
-    // The transcript up to the turn that absorbs the nonce, its last word.
-    let runs = &key[key[key_word::TURNS] as usize..][..key[key_word::TURNS + 1] as usize];
-    let turns: Vec<[usize; 2]> = runs.iter().flat_map(|t| vec![[*t as u16 as usize, (t >> 16) as u16 as usize]; (t >> 32) as usize]).collect();
-    let n = turns.len();
-    let (mut chain, mut consumed, mut from) = ([0u8; 64], 0u8, 0);
-    let close = |chain: &[u8; 64], op: u8, consumed: u8, words: &[u64]| -> [u8; 64] {
-        let half = |limb: u8| H.keccak256_slices(&[&[limb, op, consumed, b'D', b'R', b'G', b'F', b'1'], chain, machine::bytes(words)]);
-        [half(4), half(5)].concat().try_into().unwrap()
-    };
-    for (i, [absorb, draw]) in turns.into_iter().enumerate() {
-        if i + 1 == n {
-            let nonce = from + absorb - 1;
-            assert_eq!(nonce + 1, key[key_word::ABSORBED] as usize);
-            w[nonce] = (0..).find(|x| {
-                w[nonce] = *x;
-                let first = H.keccak256_slices(&[&[4, 0, consumed, b'D', b'R', b'G', b'F', b'1'], &chain, machine::bytes(&w[from..=nonce])]);
-                u64::from_le_bytes(first[..8].try_into().unwrap()) << 44 == 0
-            }).unwrap();
-            return w;
-        }
-        for b in 0..draw.div_ceil(8).max(1) {
-            chain = close(&chain, u8::from(draw == 0), consumed, if b == 0 { &w[from..from + absorb] } else { &[] });
-            consumed = (draw - 8 * b.min(draw / 8)).min(8) as u8;
-        }
-        from += absorb;
-    }
-    unreachable!("the nonce is absorbed")
+    // The transcript up to the turn that absorbs the nonce, its last word: the check's own, run over the changed words with nothing
+    // asked of them, so that what it lays for the claim batch is laid as L1 would.
+    let nonce = key[key_word::ABSORBED] as usize - 1;
+    let state = machine::state_words(key).unwrap();
+    let mut check = vec![0u64; state + w.len()];
+    (check[machine::c::MAGIC], check[machine::c::PHASE], check[machine::c::PROOF]) = (machine::CHECK_MAGIC, machine::PROGRAM, w.len() as u64);
+    check[state..].copy_from_slice(&w);
+    let (chain, consumed, from) = machine::transcript_at(&H, key, book, &mut check, nonce as u64).unwrap();
+    assert!(from < nonce, "the nonce's turn is the one the transcript stops before");
+    w[nonce] = (0..)
+        .find(|x| {
+            w[nonce] = *x;
+            let first = H.keccak256_slices(&[&[4, 0, consumed, b'D', b'R', b'G', b'F', b'1'], machine::bytes(&chain), machine::bytes(&w[from..=nonce])]);
+            u64::from_le_bytes(first[..8].try_into().unwrap()) << 44 == 0
+        })
+        .unwrap();
+    w
 }
 
 impl L1 {
@@ -2663,7 +2653,13 @@ fn l1_refuses_a_changed_proof_and_takes_the_header_from_its_key() {
     let cursors = std::fs::read_to_string(rooms_at().join("small/cursors.txt")).unwrap();
     let starts: Vec<(&str, usize)> = cursors.lines().filter(|l| !l.starts_with('#')).map(|l| (l.split(' ').next().unwrap(), l.split(' ').nth(1).unwrap().parse().unwrap())).collect();
     let header = key.words[key_word::HEADER] as usize;
-    let part = |name: &str, more: usize| header + starts.iter().find(|s| s.0 == name).unwrap().1 - starts[0].1 + more;
+    // The words the claim batch absorbs first are none of a proof's: those after them are as many places earlier.
+    let laid = proof.laid().unwrap();
+    let part = |name: &str, more: usize| {
+        let at = header + starts.iter().find(|s| s.0 == name).unwrap().1 - starts[0].1 + more;
+        assert!(!laid.contains(&at), "{name}: a word L1 lays");
+        if at < laid.start { at } else { at - laid.len() }
+    };
     let statement = key.words[key_word::STATEMENT] as usize;
     let absorbed = key.words[key_word::ABSORBED] as usize;
     let (program, tree) = (Unchecked::Program, Unchecked::Root);
@@ -2681,7 +2677,7 @@ fn l1_refuses_a_changed_proof_and_takes_the_header_from_its_key() {
     .into_iter()
     .enumerate()
     {
-        let bad = changed(&key.words, &words, at);
+        let bad = changed(&key.words, &programs.book, &words, at);
         let (check, _) = l.upload(&key, &bad, 60 + i as u8);
         assert!(refused_by(l.check(&key, check, &bad), want), "{what}");
     }

@@ -269,6 +269,12 @@ impl L1Proof {
         Ok((t, first..first + n))
     }
 
+    /// Which of the words the transcript absorbs L1 lays itself: no word of [`Self::words`], which has those after them as many
+    /// places earlier.
+    pub fn laid(&self) -> Result<core::ops::Range<usize>, SemVmError> {
+        Ok(self.absorbed()?.1)
+    }
+
     /// The words L1 is given.
     pub fn words(&self) -> Result<Vec<u64>, SemVmError> {
         let (t, laid) = self.absorbed()?;
