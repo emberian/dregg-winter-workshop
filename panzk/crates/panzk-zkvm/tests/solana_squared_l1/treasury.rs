@@ -17,7 +17,6 @@ use panzk_zkvm::zolean::zklean_semvm_program;
 use super::*;
 
 const ALL: [usize; 4] = [0, 1, 2, 3];
-const TREASURY: Address = [0x7E; 32];
 const FUNDS: u64 = 10_000_000;
 
 fn artifacts() -> std::path::PathBuf {
@@ -95,11 +94,13 @@ struct Bench {
     floors: L1Key,
     batches: [u8; 32],
     genesis: Digest,
+    /// Where the treasury is made: its first key, its floor and what it holds decide it.
+    home: Address,
 }
 
 impl Bench {
-    /// `key` is the certificates' key and `book` its circuits' rows, `batches` the digest of the batches'.
-    fn new(face: &FloorInterface, key: &[u64], book: &[u64], batches: [u8; 32]) -> Self {
+    /// `key` is the certificates' key and `book` its circuits' rows, `batches` the digest of the batches'; `home` gets the funds.
+    fn new(face: &FloorInterface, key: &[u64], book: &[u64], batches: [u8; 32], home: Address) -> Self {
         let vault = L1::vault_address();
         let mut world = receiver(&artifacts()).unwrap();
         let digest = H.keccak256(&[&[0xFF; 4][..], machine::bytes(key)].concat());
@@ -108,11 +109,11 @@ impl Bench {
         let genesis = op.ledger.commitment();
         let mut l = L1::open_with(&genesis, settle::name(&H, &op.of.instance(), &batches));
         l.svm.airdrop(&l.payer.pubkey(), 1_000_000_000_000).unwrap();
-        l.deposit(FUNDS, TREASURY);
+        l.deposit(FUNDS, home);
         people().iter().for_each(|k| drop(l.svm.airdrop(&Pubkey::new_from_array(*k), 1_000_000).unwrap()));
         let floors = l.seal_key(key.to_vec(), book);
         assert_eq!(floors.digest, digest);
-        Bench { l, world, op, floors, batches, genesis }
+        Bench { l, world, op, floors, batches, genesis, home }
     }
 
     /// Have L1 check a certificate, up to the end.
@@ -133,7 +134,7 @@ impl Bench {
         let (spent, _) = self.l.check(&key, check, &words).unwrap();
         let exits: Vec<Crossing> = s.exits.iter().map(|e| e.crossing()).collect();
         // The telling ends with a settlement without claims, which is refused.
-        assert_eq!(self.l.tell(check, &[entry(root_of(&TREASURY), FUNDS)], &exits, &[self.batches]).unwrap_err(), no(Unchecked::Claims));
+        assert_eq!(self.l.tell(check, &[entry(root_of(&self.home), FUNDS)], &exits, &[self.batches]).unwrap_err(), no(Unchecked::Claims));
         (check, header_of(&self.l, &self.genesis, after.commitment(), &s.exits), spent)
     }
 
@@ -164,14 +165,16 @@ fn l1_admits_a_treasurys_key_itself() {
     let c = Candidates::load(&artifacts(), std::env::var_os("SSQ_ADMISSIONS").map(std::path::PathBuf::from).as_deref()).unwrap();
     let programs = room_programs(l1_floor::ROOM);
     let owner = user(0x0A);
-    let treasury = || Treasury { address: TREASURY, floor: face.floor_digest(&c.v1.floor), owner: owner.clone(), circuit: c.v1.circuit.clone(), released: 0 };
+    let floor = face.floor_digest(&c.v1.floor);
+    let home = Treasury::home(&floor, &c.v1.circuit, &owner);
+    let treasury = || Treasury { address: home, floor, owner: owner.clone(), circuit: c.v1.circuit.clone(), released: 0 };
     let [fixed, split, over, dead] = ["fixed", "split", "over", "dead_weak"].map(|s| certificate(&face, &format!("zklean_vaultfloor_{s}")));
     let key = fixed.key(&programs).unwrap();
     for p in [&split, &over, &dead] {
         assert!(p.key(&programs).unwrap() == key, "a room has one key");
     }
     println!("four certificates proved for L1 in {:?}: {} to {} bytes; the key {} bytes", t0.elapsed(), 8 * fixed.words().unwrap().len(), 8 * split.words().unwrap().len(), 8 * key.len());
-    let queue = vec![Deposit::value(FUNDS, solana_key(&TREASURY))];
+    let queue = vec![Deposit::value(FUNDS, solana_key(&home))];
     let batches = {
         let mut op = Operator::new(&L1::vault_address().to_bytes(), E80);
         let mut t = treasury();
@@ -180,7 +183,7 @@ fn l1_admits_a_treasurys_key_itself() {
     };
 
     // The honest span.
-    let mut b = Bench::new(&face, &key, &programs.book, batches);
+    let mut b = Bench::new(&face, &key, &programs.book, batches, home);
     let mut t = treasury();
     let next = t.desc_of(&c.v2.circuit);
     let s = span(&mut b.op, &mut t, &c.v1, (&c.v2, next), true, queue.clone());
@@ -189,7 +192,6 @@ fn l1_admits_a_treasurys_key_itself() {
     claims::discharge(&b.world, &b.op.of, &made, &ClaimBundle { proofs: s.proofs.clone(), pq: None }).unwrap();
     let script = l1_claims::script(&b.world, &b.op.of, &made, &s.proofs, &s.wires).unwrap();
     let opening = l1_claims::opening(&b.world, &b.op.of, &script).unwrap();
-    let floor = face.floor_digest(&c.v1.floor);
     let of = |x: &Candidate| (floor, x.circuit.digest());
     // What L1 will find, found here first.
     let key_words = std::array::from_fn(|i| u64::from_le_bytes(b.floors.digest[8 * i..8 * i + 8].try_into().unwrap()));
@@ -246,7 +248,7 @@ fn l1_admits_a_treasurys_key_itself() {
     // Bad upgrades, each in a span whose own proof is good, all four signatures under its header.
     let lax = |circuit: &panzk_zkvm::vk_refine::CircuitDesc| VkDesc::Vault { floor, circuit: circuit.digest(), owner: addr(&owner) };
     for (what, bad, own) in [("one lamport over", &c.over, &over), ("never pays", &c.dead, &dead)] {
-        let mut b = Bench::new(&face, &key, &programs.book, batches);
+        let mut b = Bench::new(&face, &key, &programs.book, batches, home);
         let mut t = treasury();
         let s = span(&mut b.op, &mut t, &c.v1, (bad, lax(&bad.circuit)), false, queue.clone());
         let made = s.batch.claims().to_vec();
