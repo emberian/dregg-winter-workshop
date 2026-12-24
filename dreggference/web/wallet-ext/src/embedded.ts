@@ -39,7 +39,7 @@ export type Keeper = {
 export const extension = (): SolanaSquaredWallet | undefined => getWallets().get().find(w => w.name === WALLET_NAME) as SolanaSquaredWallet | undefined;
 
 /** `wasm` is the bytes of `wallet.wasm`, or where they are; `prover` is where `prover.wasm` is, or a prover, as of `inWorker`; `names` and `pieces`, beside the first, are where `names.wasm` and `art.wasm` are, for a page whose users take names or move pieces; `style` the text of `style.css`. */
-export function installEmbedded(options: { wasm: BufferSource | string | URL; prover: string | URL | Prove; names?: string | URL; pieces?: string | URL; style: string; network?: () => Network | undefined }): { wallet: SolanaSquaredWallet; keeper?: Keeper } {
+export function installEmbedded(options: { wasm: BufferSource | string | URL | (() => Promise<BufferSource>); prover: string | URL | Prove; names?: string | URL; pieces?: string | URL; style: string; network?: () => Network | undefined }): { wallet: SolanaSquaredWallet; keeper?: Keeper } {
   const other = extension();
   if (other) return { wallet: other };
 
@@ -72,34 +72,37 @@ export function installEmbedded(options: { wasm: BufferSource | string | URL; pr
 
   const needed = (at: string | URL | undefined) => async () => { if (!at) throw new Error("This page has no prover of that."); return fetched(at); };
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const started = (async () => {
+  let made: Promise<Wallet> | undefined;
+  /** The wallet, once its module is here. A module that did not come is asked for again by whoever needs it next. */
+  const started = () => made ??= (async () => {
     const at = options.wasm, prove = options.prover;
-    const core = await Core.load(typeof at === "string" || at instanceof URL ? await fetched(at) : at);
+    const core = await Core.load(typeof at === "function" ? await at() : typeof at === "string" || at instanceof URL ? await fetched(at) : at);
     const wallet: Wallet = new Wallet(core, {
       get: async key => JSON.parse(localStorage.getItem(PREFIX + key) ?? "null") ?? undefined,
       set: async (key, value) => localStorage.setItem(PREFIX + key, JSON.stringify(value)),
     }, ask, typeof prove === "function" ? prove : prover(() => fetched(prove), needed(options.names), needed(options.pieces)), () => { clearTimeout(timer); timer = setTimeout(() => wallet.lock(), LOCK_MINUTES * 60_000); }, true);
     return wallet;
-  })();
+  })().catch(e => { made = undefined; throw e; });
 
-  const keep = async (seed: Uint8Array) => { try { await (await started).keep(seed); } finally { seed.fill(0); } };
+  const keep = async (seed: Uint8Array) => { try { await (await started()).keep(seed); } finally { seed.fill(0); } };
   const keeper: Keeper = {
-    exists: async () => (await started).exists(),
+    // It takes no module to see whether a wallet is here.
+    exists: async () => localStorage.getItem(PREFIX + "vault") !== null,
     keep: seed => keep(seed ?? crypto.getRandomValues(new Uint8Array(32))),
     restore: async code => keep(await seedOf(code)),
-    backup: async () => (await started).backup(),
-    credentials: async () => (await started).whole(),
-    preview: async request => (await started).preview(request),
-    storeKey: async () => (await started).storeKey(),
+    backup: async () => (await started()).backup(),
+    credentials: async () => (await started()).whole(),
+    preview: async request => (await started()).preview(request),
+    storeKey: async () => (await started()).storeKey(),
     async remove() {
-      (await started).lock();
+      (await started()).lock();
       // How often each one-time key has signed stays: the wallet may come back.
       for (const k of Object.keys(localStorage)) if (k.startsWith(PREFIX) && k !== PREFIX + "oneTime") localStorage.removeItem(k);
     },
   };
   return { keeper, wallet: register(createWallet({
     request: async (r: PageRequest) => {
-      const wallet = await started;
+      const wallet = await started();
       if (!await wallet.exists()) {
         if (r.method === "connect") return { accounts: [] };
         throw new Error("There is no wallet in this browser yet.");

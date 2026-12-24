@@ -16,12 +16,11 @@ import type { SolanaSquaredWallet } from "../wallet-ext/src/provider";
 import { browserKey, sealedIn } from "../wallet-ext/src/vault";
 import type { Network, SeenPiece, Store } from "../wallet-ext/src/wallet";
 import { encode, hex, unhex } from "../wallet-ext/src/wire";
-import { type Chain, HOME, checker } from "./chain";
+import { type Chain, HOME, checker, walletBytes } from "./chain";
 import { plainly, said } from "./format";
 import { solanaWallets } from "./solana";
 import { bad, good } from "./ui";
 import namesModule from "./wasm/names.wasm?url";
-import walletModule from "./wasm/wallet.wasm?url";
 
 /** Whether an account's address is given out only once Solana has settled a batch that has the account. Until then, SOL sent to the address is out of reach if the
  *  vault is frozen for good first (`docs/notes/solana-squared-closed-world.md`). `false` gives it out at once. */
@@ -34,7 +33,7 @@ function signedFor(): { at: string; vault: string } | undefined {
   return s.startsWith("{") ? JSON.parse(s) as { at: string; vault: string } : { at: HOME, vault: s };
 }
 
-const KEPT = "This browser has a wallet that did not open. Its key is still here: reload the page to try again. A recovery code opens another wallet in its place. What went wrong: ";
+const KEPT = "This browser has a wallet that did not open. Its key is still here: try again, or reload the page. A recovery code opens another wallet in its place. What went wrong: ";
 
 export type Me = { address: string; publicKey: string };
 
@@ -133,7 +132,7 @@ export function createSession(chain: Chain) {
 
   function installed(): SolanaSquaredWallet {
     if (!wallet) {
-      ({ wallet, keeper } = installEmbedded({ wasm: walletModule, style: walletStyle, network: chain.network,
+      ({ wallet, keeper } = installEmbedded({ wasm: walletBytes, style: walletStyle, network: chain.network,
         prover: inWorker(() => new Worker(new URL("./prover.worker.ts", import.meta.url), { type: "module" })) }));
       wallet.features["standard:events"].on("change", ({ accounts }) => { if (!accounts?.length) left(); });
     }
