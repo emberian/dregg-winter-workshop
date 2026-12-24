@@ -585,6 +585,8 @@ def emit(commit, long=False):
     """Bring the Lean tree's artifacts to `commit` and store them in ARTS. The tree is claimed.
     True when a job of LATER_JOBS is stale and was left for a second call with long=True."""
     src, d = LEAN / "src", LOOP / "logs" / f"emit-{time.strftime('%m%d-%H%M%S')}-{commit[:9]}"
+    if tree_gb(ROOT / "target-head") > 8:            # this thread's own target: no cargo works in it now
+        clear_stale(Workspace.of(src, "Cargo.toml", commit).member, [ROOT / "target-head"], 0, 2, 1)
     jobs = art_jobs(src)
     # The emitters of each project that changed since they were last built, or whose list did, one lake call a project.
     prev = S["emitted"] and S["emitted"]["commit"]
@@ -1081,21 +1083,21 @@ def error_files(d):
     return out
 
 
-LOW_GB = 45 if FORGE else 60     # with less free on /, a batch first clears what its own targets hold of builds that are gone
+CAP_GB = 45 if FORGE else 25     # what this loop's root may hold; it had grown from 36 to 89 GB on forge in one night
 
 
-def clear_stale(names):
-    """What cargo and rustc wrote in this loop's targets for versions of our crates (`names`) that nothing builds any more: incremental state that
-    no build touched for three hours, and of each crate the files beyond its newest four versions when they are older than six; with less than
-    two thirds of LOW_GB free, one hour, three versions and one hour. What was still wanted is built again. Called where no cargo of this loop works in them: by the batch thread, before its build. What a View or a queued gate
-    needs it has under links of its own."""
-    now, gone = time.time(), 0
-    idle, keep, age = (3, 4, 6) if free_gb() > LOW_GB * 2 // 3 else (1, 3, 1)
-    ours = {n.replace("-", "_") for n in names}
-    for t in [GATE / "target", GATE / "target-standalone", *(GATE / "target-own").glob("*")]:
+def tree_gb(p=ROOT):
+    return int(subprocess.run(["du", "-s", "-BG", str(p)], capture_output=True, text=True).stdout.split("G")[0] or 0)
+
+
+def clear_stale(names, targets, idle, keep, age):
+    """What cargo and rustc wrote in `targets` for versions of our crates (`names`) that nothing builds any more: incremental state that no build
+    touched for `idle` hours, and of each crate the files beyond its newest `keep` versions when they are older than `age` hours. What was still
+    wanted is built again. What a View or a queued gate needs it has under links of its own."""
+    now, ours = time.time(), {n.replace("-", "_") for n in names}
+    for t in targets:
         for x in (t / "debug/incremental").glob("*"):
             if now - x.stat().st_mtime > idle * 3600:
-                gone += sum(f.stat().st_size for f in x.rglob("*") if f.is_file())
                 shutil.rmtree(x, ignore_errors=True)
         by = {}
         for f in (t / "debug/deps").glob("*"):
@@ -1106,9 +1108,25 @@ def clear_stale(names):
             for fs in sorted(v.values(), key=lambda fs: -max(f.stat().st_mtime for f in fs))[keep:]:
                 if now - max(f.stat().st_mtime for f in fs) > age * 3600:
                     for f in fs:
-                        gone += f.stat().st_size
                         f.unlink()
-    log(f"cleared {gone >> 20} MB of builds that are gone; {free_gb()} GB free on /")
+
+
+def keep_small(names):
+    """Bring this loop's root under CAP_GB, the least wanted first. Called by the batch thread before its build, when no cargo works in its targets."""
+    was = tree_gb()
+    if was <= CAP_GB:
+        return
+    side = [GATE / "target-standalone", *(GATE / "target-own").glob("*")]
+    for idle, keep, age in ((3, 4, 6), (1, 3, 1), (0, 2, 0.5)):
+        clear_stale(names, [GATE / "target", *side], idle, keep, age)
+        if tree_gb() <= CAP_GB:
+            break
+    else:
+        for t in side + ([] if CHECKING[0] and CHECKING[0].is_alive() or not FORGE else [CHECK_TARGET]):
+            shutil.rmtree(t, ignore_errors=True)
+            if tree_gb() <= CAP_GB:
+                break
+    log(f"cleared builds that are gone: {was} GB before, {tree_gb()} now, {CAP_GB} allowed; {free_gb()} GB free on /")
 
 
 def heal(src, commit, libs, ws, d, rnd, swaps):
@@ -1709,10 +1727,10 @@ def batch(c, wide=None, asked=False, alone=False):
         g for g in good if (not (wide or alone or g["crate"].startswith("path:")) if g.get("request") else (f"{g['crate']} {g['features']}" if g["features"] else None) == wide
                             and (not FORGE or g["crate"].startswith("path:") == alone))]
     swaps, ws = {}, Workspace.of(src, "Cargo.toml", c)
-    if free_gb() < LOW_GB and time.time() - S.get("cleared", 0) > 1200:
+    if time.time() - S.get("cleared", 0) > 1200:
         S["cleared"] = time.time()
-        doing("batch", "clearing builds that are gone")
-        clear_stale(ws.member)
+        doing("batch", "measuring what this loop holds, and clearing what is gone")
+        keep_small(ws.member)
     rnd = 0
     while True:
         if not FORGE:
