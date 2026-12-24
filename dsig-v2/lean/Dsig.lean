@@ -122,6 +122,7 @@ import Dsig.Crypto.HalfDimRingSwitch
 import Dsig.Crypto.BeltLatch
 import Dsig.Crypto.BeltWal
 import Dsig.Crypto.CutTheHash
+import Dsig.Crypto.DualHashCombiner
 import Dsig.Crypto.JortsKeccak
 import Dsig.Crypto.BitzMaskedRound
 import Dsig.Crypto.ZkSumcheckChar2
