@@ -1152,13 +1152,19 @@ impl Common {
         }))
     }
 
-    /// The directory of names that the last certified batch left, with what shows its root. The account is null until a name is registered.
+    /// What shows the root of all that is kept, in the account at `key`: null until something is ([`crate::names::untouched`]).
+    fn kept_proof(&self, key: &Root) -> Result<Value, String> {
+        let untouched = self.view().is_some_and(|v| crate::names::untouched(&v.state.ledger, key));
+        if untouched { Ok(Value::Null) } else { self.account_proof(key) }
+    }
+
+    /// The directory of names that the last certified batch left, with what shows its root. The account is null until something is kept.
     fn names(&self, whole: bool) -> Result<Value, String> {
         let s = self.state();
         let (_, key) = crate::names::current(&s.ledger).ok_or("the directory's accounts are used up")?;
         let (chain, sent) = s.names.mail();
         let mut v = json!({
-            "account": self.account_proof(&key)?, "key_hex": hex::encode(&wide(&key)[..32]), "root_hex": hex::encode(s.names.dir.directory_root().to_bytes()),
+            "account": self.kept_proof(&key)?, "key_hex": hex::encode(&wide(&key)[..32]), "root_hex": hex::encode(s.names.dir.directory_root().to_bytes()),
             "letters_chain_hex": hex::encode(chain), "letters": sent.to_string(), "names": s.names.dir.registered_count(),
             "studio_hex": hex::encode(s.studio.state().commitment()), "doors_hex": hex::encode(s.doors_digest(&self.env)),
         });
@@ -1190,7 +1196,7 @@ impl Common {
         let (_, key) = crate::names::current(&s.ledger).ok_or("the directory's accounts are used up")?;
         let at = s.studio.state();
         let mut v = json!({
-            "account": self.account_proof(&key)?, "key_hex": hex::encode(&wide(&key)[..32]), "names_hex": hex::encode(s.names.digest()),
+            "account": self.kept_proof(&key)?, "key_hex": hex::encode(&wide(&key)[..32]), "names_hex": hex::encode(s.names.digest()),
             "studio_hex": hex::encode(at.commitment()), "doors_hex": hex::encode(s.doors_digest(&self.env)), "pieces": at.count, "room": crate::names::STUDIO, "profile": self.manifest.profile.to_ascii_lowercase(),
         });
         if whole {

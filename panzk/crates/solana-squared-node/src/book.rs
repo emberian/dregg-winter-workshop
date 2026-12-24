@@ -1306,9 +1306,10 @@ impl Work {
             self.book.notes(d, e, from as u64, &self.state.leaves[from..], clean);
         }
         for mut r in records {
-            // A record counts where its commitment is a note.
-            if let Some(i) = self.state.leaves.iter().position(|l| hex::encode(l) == r.commitment_hex.to_ascii_lowercase()) {
-                r.leaf_index = i as u64;
+            // A record counts where its commitment is a note that this leg made.
+            let of = decode_hex_exact::<32>("commitment_hex", &r.commitment_hex).ok();
+            if let Some(i) = of.and_then(|c| self.state.leaves[from..].iter().position(|l| *l == c)) {
+                r.leaf_index = (from + i) as u64;
                 self.state.records.push(r);
             }
         }
@@ -2819,6 +2820,15 @@ mod tests {
         };
         let name = |name: &str, n: u8, replaces: Option<u64>| by(Qrom128, name, n, replaces);
         let before = t.state.names.clone();
+        // Deposits to addresses that begin like the directory's accounts, before anybody has a name, take none of their places.
+        let like = |g: u64| {
+            let mut a = [0; 32];
+            a[..4].copy_from_slice(&crate::book::address_of(&names::account(g))[..4]);
+            a[31] = 1;
+            a
+        };
+        t.batch(&[(like(0), 1), (like(1), 1), (like(15), 1)], vec![], &[]);
+        assert!([0, 1, 15].iter().all(|g| t.state.ledger.get(&key_of(&like(*g))).is_none()), "they go back");
         let a = t.batch(&[], vec![name("alice", 1, None), name("alice", 2, None), name("bob", 2, None), by(Fast128, "carol", 3, None)], &[]);
         assert_eq!(a.results.iter().map(Result::is_ok).collect::<Vec<_>>(), [true, false, true, false], "a name is one owner's, and its proof is as strong as the network's");
         assert!(a.results[3].as_ref().unwrap_err().contains("Fast128"));

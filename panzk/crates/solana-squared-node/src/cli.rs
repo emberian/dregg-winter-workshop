@@ -933,9 +933,9 @@ pub(crate) fn fresh_secret() -> Result<[u8; 32], String> {
     panzk_zkvm::fresh_zk_seed(b"solana-squared/keygen/v1", [0; 32]).map_err(|e| format!("the system's randomness: {e}"))
 }
 
-/// The genesis of the public pool, the shielded account that trades with it, and the faucet. Their lamports are L1 deposits, so the
+/// The accounts of the public pool, the shielded account that trades with it, and the faucet. Their lamports are L1 deposits, so the
 /// ledger begins without any.
-fn genesis_ledger(pool: &GenesisPoolConfig, markets: Option<&MarketsConfig>, faucet: [u8; 32], instance: Root) -> Result<Ledger, String> {
+fn genesis_pool(pool: &GenesisPoolConfig, markets: Option<&MarketsConfig>, faucet: [u8; 32], instance: Root) -> Result<Vec<(Root, Account)>, String> {
     let terms = Terms { fee: Rate { parts: pool.pool_fee_parts, cap: LIMIT }, transfer: Rate { parts: 0, cap: 0 } };
     let start = Pool { lamports: pool.pool_lamports, tokens: pool.pool_tokens, fees: 0, withheld: 0 };
     let key = ShieldedKey {
@@ -957,7 +957,7 @@ fn genesis_ledger(pool: &GenesisPoolConfig, markets: Option<&MarketsConfig>, fau
         (key_of(&NOTES), account(&VkDesc::Shielded(key), notes.commitment(), 0)),
     ];
     accounts.extend(markets.map(MarketsConfig::accounts).transpose()?.into_iter().flatten());
-    Ledger::genesis(accounts, &[]).map_err(|e| format!("the genesis ledger: {e:?}"))
+    Ok(accounts)
 }
 
 /// Make a cluster's secrets, its genesis and the configuration of each of its nodes. A directory that has a network keeps it: this never
@@ -1157,10 +1157,11 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
     let pool = (o.pool && o.execution != L1ExecutionKind::StepLedgerRun).then_some(pool);
     // The other markets' legs L1 cannot be shown yet, so they begin only where a committee checks them.
     let markets = pool.as_ref().filter(|p| !p.shown_to_l1).map(|p| MarketsConfig::standard(p.usd_asset, [p.pool_lamports, p.pool_tokens], house));
-    let genesis = match &pool {
-        Some(p) => genesis_ledger(p, markets.as_ref(), faucet, chain.instance())?,
-        None => Ledger::genesis(Vec::new(), &[]).map_err(|e| format!("the genesis ledger: {e:?}"))?,
-    };
+    let mut accounts = crate::names::genesis();
+    if let Some(p) = &pool {
+        accounts.extend(genesis_pool(p, markets.as_ref(), faucet, chain.instance())?);
+    }
+    let genesis = Ledger::genesis(accounts, &[]).map_err(|e| format!("the genesis ledger: {e:?}"))?;
     manifest.genesis_ledger_hex = hex::encode(genesis.to_snapshot_bytes());
     manifest.genesis_pool = pool;
     manifest.genesis_markets = markets;

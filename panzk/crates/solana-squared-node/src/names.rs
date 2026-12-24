@@ -9,6 +9,8 @@
 //! **Who may change it.** The account's keys are no secret ([`key_of_generation`]): everybody computes them. What makes a change good is that whoever makes the batch again
 //! gets the same root: each registration carries the proof that `obliviousNameCircuit` is satisfied, and [`Names`] applies it by the directory's own rules; each piece carries the proof of its
 //! RISC-V program, and the collection its own rules. No other action may touch the account ([`is_names`]). So a wrong directory or collection needs a quorum of the committee.
+//! Every ledger begins with all of these accounts ([`genesis`]). An account's place in a ledger is the first four bytes of its address, and these addresses are known to all,
+//! so a place that waited to be taken could be taken by anybody's deposit of one lamport to an address that begins like it.
 //! L1's proof does not speak of them: it says that the account's state is what the batch made it, and not what that state is of. A batch on a vault whose proofs L1
 //! checks leaves no claim to be shown, so a piece there is a move here and not a leg of a collection's own account.
 //!
@@ -28,7 +30,8 @@ use oblivious_naming::ledger::{self, DEPTH};
 use oblivious_naming::mail::ENVELOPE_BYTES;
 use oblivious_naming::{MAX_TX_BYTES, ObliviousDirectory, SEALED_ENTRY_WIRE_BYTES, SealedDirectoryEntry, ZeroRevealProofBackend, ZeroRevealTx};
 use panzk_zkvm::solana_squared::collection::{Book as Studio, CollectionKey, Given, STUDIO as NAME};
-use panzk_zkvm::solana_squared::step::{Auth, Batch, KEY_DEPTH, Keys, Ledger, Moves, Root, StepLeg, Transaction, tx_of, wide};
+use panzk_zkvm::solana_squared::step::{self, Auth, Batch, KEY_DEPTH, Keys, Ledger, Moves, Root, StepLeg, Transaction, tx_of, wide};
+use panzk_zkvm::solana_squared::Account;
 use panzk_zkvm::solana_squared::step::claims::key_of;
 
 use crate::doors::{DoorAct, Doors, DoorsEnv};
@@ -49,7 +52,7 @@ pub const STUDIO: u64 = 512;
 /// and pieces end before it does.
 const GENERATIONS: u64 = 16;
 const UPDATES: u64 = 1 << KEY_DEPTH;
-/// The state each account is made in, and the one it is left in when the next takes its place.
+/// The state in which each account waits for its turn, and the one it is left in when the next takes its place.
 const FRESH: Root = [u64::from_le_bytes(*b"ssqnames"), 0, 0, 0];
 pub const MOVED: Root = [u64::from_le_bytes(*b"ssqnames"), 1, 0, 0];
 const SALT: u64 = u64::from_le_bytes(*b"ssq-name");
@@ -76,9 +79,22 @@ pub fn is_names(k: &Root) -> bool {
     (0..GENERATIONS).any(|g| account(g) == *k)
 }
 
+/// The accounts, as every ledger begins with them.
+pub fn genesis() -> Vec<(Root, Account)> {
+    std::thread::scope(|s| {
+        let made: Vec<_> = (0..GENERATIONS).map(|g| s.spawn(move || (account(g), step::account(&key_of_generation(g).vk(), &FRESH)))).collect();
+        made.into_iter().map(|t| t.join().expect("the keys of an account")).collect()
+    })
+}
+
+/// Whether nothing kept has changed yet, so that the account at `k` has no root.
+pub fn untouched(l: &Ledger, k: &Root) -> bool {
+    l.get(k).and_then(|a| a.as_vk()).is_none_or(|v| v.commitment == wide(&FRESH))
+}
+
 /// The account that has the root now: the first that was not left.
 pub fn current(l: &Ledger) -> Option<(u64, Root)> {
-    (0..GENERATIONS).map(|g| (g, account(g))).find(|(_, k)| l.get(k).and_then(|a| a.as_vk()).is_none_or(|v| v.commitment != wide(&MOVED)))
+    (0..GENERATIONS).map(|g| (g, account(g))).find(|(_, k)| l.get(k).and_then(|a| a.as_vk()).is_some_and(|v| v.commitment != wide(&MOVED)))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -186,7 +202,7 @@ pub fn commitment(names: &Names, studio: &Studio, doors: &[u8; 32]) -> Root {
     key_of(&ledger::state(&names.digest(), &studio.state().commitment(), doors))
 }
 
-/// Whether the ledger's account has the state of these; a ledger without that account goes with a directory and a studio nobody has touched, and `closed`, the doors where nobody came.
+/// Whether the ledger's account has the state of these; an account that waits for its first root goes with a directory and a studio nobody has touched, and `closed`, the doors where nobody came.
 pub fn held_by(names: &Names, of: &Studio, doors: &[u8; 32], closed: &[u8; 32], inst: &Root, l: &Ledger) -> bool {
     let at = current(l).and_then(|(_, k)| Some(l.get(&k)?.as_vk()?.commitment)).filter(|c| *c != wide(&FRESH));
     at.unwrap_or_else(|| Names::new(inst).map_or([0; 50], |n| wide(&commitment(&n, &studio(), closed)))) == wide(&commitment(names, of, doors))
@@ -309,13 +325,6 @@ impl Book {
             }
             step(batch, g, key, MOVED, seq, 1)?;
             (g, key) = (g + 1, account(g + 1));
-        }
-        if nonce(batch, &key).is_none() {
-            let vk = key_of_generation(g).vk();
-            batch.register(vk).map_err(|e| format!("{e:?}"))?;
-            if batch.create(vk, None, FRESH, 0).map_err(|e| format!("{e:?}"))? != key {
-                return Err("the directory's account is elsewhere".into());
-            }
         }
         step(batch, g, key, state, seq, 0)
     }
