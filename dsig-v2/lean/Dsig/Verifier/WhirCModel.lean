@@ -11,7 +11,7 @@ meaning the theorems are about.
   words (`emb` a word as an element, `fmul`, `finv`); the hash (`leaf0`, `leaf`, `node` on digests
   `Dg`); the transcript on states `S` (`absorbW` a message of words under a label, `absorbD` a
   digest, `drawE` a challenge of `F`, `drawW` a word; `limbs` the words an element is absorbed as).
-* `Proof F Dg`: the proof as `WhirProof` holds it (base values as words, the salts by their count).
+* `Proof F Dg`: the proof as `WhirProof` holds it (base values as words, the salts as their bytes).
 * `Tok`: the transcript's state, the pending message, the scratch lists (the word list with a
   digest beside each word), and the class of the refusal (`0` while there is none). A list that
   would reach `2^32 - 1` entries refuses the evaluation, as the Rust arena does; a refused token
@@ -41,7 +41,7 @@ structure RoundPf (F Dg : Type) where
   nextOod : List F
   base : List UInt64
   ext : List F
-  salts : Nat
+  salts : List (List UInt8)
   siblings : List Dg
 
 /-- A proof (`WhirProof`). -/
@@ -59,9 +59,9 @@ structure World (F Dg S : Type) where
   finv : UInt64 → UInt64
   /-- The words an element is absorbed as. -/
   limbs : F → List UInt64
-  /-- The digest of leaf `k` of the first tree: its base values and, in zero-knowledge mode, its
-  mask value (the commitment's nonce and the leaf's salt are the hash's own). -/
-  leaf0 : UInt64 → List UInt64 → Option F → Dg
+  /-- The digest of a leaf of the first tree: in zero-knowledge mode its salt, then its base values,
+  then in zero-knowledge mode its mask value (the commitment's nonce is the hash's own). -/
+  leaf0 : Option (List UInt8) → List UInt64 → Option F → Dg
   /-- The digest of a later tree's leaf. -/
   leaf : List F → Dg
   node : Dg → Dg → Dg
@@ -116,7 +116,7 @@ variable [LawfulField F]
 
 /-- Round `r` of the proof, an empty round past them. -/
 def Proof.rd (pf : Proof F Dg) (r : UInt64) : RoundPf F Dg :=
-  pf.rounds.getD r.toNat ⟨[], none, none, [], [], [], 0, []⟩
+  pf.rounds.getD r.toNat ⟨[], none, none, [], [], [], [], []⟩
 
 /-- A value the proof sends, by kind (`WhirC`'s table), zero past what it holds. -/
 def pextM (W : World F Dg S) (pf : Proof F Dg) (k r i : UInt64) : F :=
@@ -148,7 +148,7 @@ def pwordM (pf : Proof F Dg) (k r i : UInt64) : UInt64 :=
        else if i = 3 then UInt64.ofNat (pf.rd r).nextOod.length
        else if i = 4 then UInt64.ofNat (pf.rd r).base.length
        else if i = 5 then UInt64.ofNat (pf.rd r).ext.length
-       else if i = 6 then UInt64.ofNat (pf.rd r).salts
+       else if i = 6 then UInt64.ofNat (pf.rd r).salts.length
        else if i = 7 then UInt64.ofNat (pf.rd r).siblings.length
        else 0)
      else 0)
@@ -176,9 +176,11 @@ def invM (a : F) : F := LawfulField.inv a
 def mulFM (W : World F Dg S) (h : F) (a : UInt64) : F := mul h (W.emb a)
 
 /-- The digest of leaf `k` of round `0`'s opening over its base values `b, …, b + n - 1`, with
-its mask value in zero-knowledge mode. -/
+the opening's salt `k` and mask value `k` in zero-knowledge mode (`H::leaf0(nonce, salt, values,
+mask)`; without zero knowledge neither, whatever `k` is). -/
 def leaf0M (W : World F Dg S) (words : List UInt64) (pf : Proof F Dg) (k b n : UInt64) : Dg :=
-  W.leaf0 k (((pf.rd 0).base.drop b.toNat).take n.toNat)
+  W.leaf0 (if words.getD 1 0 = 1 then some ((pf.rd 0).salts.getD k.toNat []) else none)
+    (((pf.rd 0).base.drop b.toNat).take n.toNat)
     (if words.getD 1 0 = 1 then some ((pf.rd 0).ext.getD k.toNat zero) else none)
 
 /-- The root round `r`'s opening is checked against. -/
