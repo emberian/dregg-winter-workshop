@@ -33,7 +33,7 @@ How a question is answered, the first that fits:
              one build with all of them, all their filters, and each lane's verdict from its own tests. When it does not
              compile, those whose files the errors name are taken out and go by themselves.
   run        In a private copy-on-write view of the newest snapshot, in turn. Four places are for questions of up to two
-             minutes, three for up to ten (four when no short one waits), two for longer ones, by what the question took before; one that outgrows its
+             minutes, three for up to ten (four when no short one waits), three for longer ones, by what the question took before; one that outgrows its
              place leaves it to the next and goes on with less of the machine. In each line the shorter go first, the
              lanes named critical (`critical`) have two places of each size to themselves, a lane that asks the same thing over and over last, and a
              minute of waiting counts as a minute less to run, so everybody's turn comes. You are told your place and an
@@ -243,7 +243,7 @@ def places(kind, short_waits=False):
     """How many run at once that have not outgrown their size; one that has holds no place."""
     if SECOND:
         return {"short": 2, "medium": 1 if short_waits else 2, "long": 0}[kind]
-    return {"short": 4, "medium": 3 if short_waits else 4, "long": 2}[kind]
+    return {"short": 4, "medium": 3 if short_waits else 4, "long": 3}[kind]
 
 
 KEEP_S = 900                                                  # a question whose caller went away keeps its place this long
@@ -576,10 +576,9 @@ def wait_turn(v, req, lock):
                 line = [r for r in line if r["critical"] == req["critical"]]     # those have two places of each size beside the others
                 pos = next((i for i, r in enumerate(line) if r["id"] == req["id"]), len(line))
                 avail = int(re.search(r"MemAvailable: +(\d+)", Path("/proc/meminfo").read_text())[1]) / 2**20
-                arc = 0 if SECOND else int(re.search(r"^size +\d+ +(\d+)", Path("/proc/spl/kstat/zfs/arcstats").read_text(), re.M)[1]) / 2**30
-                room = avail + max(0, arc - 16) > (6 if kind == "short" or SECOND else 12)
-                # What outgrew its place runs on a sliver of the machine and holds nobody up, except more long ones.
-                full = kind == "medium" and sum(1 for _, r in every.values() if r.get("began") and size(r) != "long") >= 14 or kind == "long" and late >= 10 and not req["critical"]
+                # As earlyoom counts it: under 12 GB, with swap full, it ends compilers. What ZFS holds is not free to it.
+                room = avail > ({"short": 6, "medium": 7, "long": 8} if SECOND else {"short": 15, "medium": 19, "long": 24})[kind] or bool(os.environ.get("CHECK_TRIAL"))
+                full = kind == "medium" and sum(1 for _, r in every.values() if r.get("began") and size(r) != "long") >= 14 or kind == "long" and late >= 16 and not req["critical"]
                 why = "soon" if o == "soon" else "line" if pos or sum(1 for r in busy if r["critical"] == req["critical"]) >= (2 if req["critical"] else here) or full else "" if room else "memory"
                 if os.environ.get("CHECK_TRIAL") and time.time() - req["born"] < 8:
                     why = "line"
@@ -821,7 +820,11 @@ def pass_on(pipe, src, cwd, lost, keep=None):
     remark = False
     for b in iter(pipe.readline, b""):
         if re.match(rb"\s+(Compiling|Checking) ", b):
-            BUILT.append(True)
+            BUILT.append("built")
+        if re.match(rb"running \d+ tests?$", b.strip()):
+            BUILT.append("ran")
+        if re.search(rb"\(signal: (9|15), SIG|exited with code (137|143)", b):
+            BUILT.append("killed")                            # by the machine, for memory: no verdict on the code
         if re.match(rb"(error|warning)", b) or not b.strip():     # a remark ends where the next thing said begins
             remark = re.match(rb"warning: (missing `\[lints\]`|unused workspace dependency)", b)
         if remark or re.match(rb"warning: .*\(manifest\) generated", b) or re.match(rb"\s+(Compiling|Checking|Blocking|Fresh|Locking|Adding|Running) ", b):
@@ -861,9 +864,11 @@ def work(v):
         lost = set()
         if req.get("with") and joint(v, req, src, at, res, t0):
             return
-        for attempt in (1, 2):
+        killed = 0
+        for attempt in (1, 2, 3, 4):
             lost.clear()
             BUILT.clear()
+            res.pop("note", None)
             rc, todo = 0, []
             try:
                 res["laid"] = lay(v, req, src, at)
@@ -890,10 +895,20 @@ def work(v):
             head, behind = tip()
             res |= {"status": "green" if rc == 0 else "timeout" if rc == 124 else "red", "rc": rc if rc > 0 else 128 - rc, "commit": at, "behind": None if req["at"] else behind}
             res["lost"] = sorted(lost)
-            if res["status"] == "green" and req["do"] in ("cargo", "test") and res["laid"] and not BUILT:
+            if res["status"] == "green" and req["do"] in ("cargo", "test") and res["laid"] and "built" not in BUILT:
                 res["note"] = ("NOTHING WAS COMPILED: none of your files is part of what this checks, so the answer is main's, not yours"
                                    + (" (a #[cfg(test)] module needs `test`, or `cargo <crate> --tests`)" if req["do"] == "cargo" else ""))
-            if res["status"] != "red" or lost or attempt == 2 or req["at"] or head == at or req["do"] == "run":
+            if "killed" in BUILT and res["status"] == "red":
+                res |= {"status": "stopped by the machine", "note": "it ran out of memory and ended the compiler: this says nothing about your files"}
+                if killed < 2 and req["do"] != "run":
+                    killed += 1
+                    print("check: the machine was out of memory and ended the compiler; this is no verdict. Again when there is room", flush=True)
+                    while int(re.search(r"MemAvailable: +(\d+)", Path("/proc/meminfo").read_text())[1]) / 2**20 < (8 if SECOND else 22) and time.time() - t0 < req["limit"] * 60 - 120:
+                        time.sleep(5)
+                    restore(v, req, src, at)
+                    continue
+                break
+            if res["status"] != "red" or lost or "ran" in BUILT or attempt == 4 or req["at"] or head == at or req["do"] == "run":
                 break
             print(f"check: red against {at[:9]}; main is at {head[:9]} now, trying there", flush=True)
             # The caller's files are put back to the old commit's first, so that the move applies cleanly.
@@ -1176,9 +1191,12 @@ def layer_loop():
         with open(LOGS / f"{name}.out", "w") as out:
             return subprocess.run(scope(f"dwwfollow-{name}-{os.getpid()}-{int(time.time())}", 14, 7200, 1000, [*NEW_MOUNTS, "bash", "-c", inner, "_", ":".join(stack), str(top), str(W / "rust"), *argv]),
                                   stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL).returncode
-    lib = {}
+    lib, born = {}, (CODE / "check.py").stat().st_mtime
     while True:
         try:
+            if (CODE / "check.py").stat().st_mtime != born:
+                time.sleep(2)
+                os.execv(sys.executable, [sys.executable, "-I", str(CODE / "check.py"), "_follow"])
             c = fetch()
             mark = (c, (I.LOOP / "emitted.json").read_text(), (W / "extra").stat().st_mtime)
             stage = "lib" if done.get("lib") != mark else "tests" if done.get("tests") != mark else None
