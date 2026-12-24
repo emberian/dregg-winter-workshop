@@ -2794,7 +2794,7 @@ fn priced_key(lists: &[u16], ops: &[u16], absorbed: usize, draws: usize, scalars
     };
     let ops: Vec<u16> = lists.iter().chain(ops).copied().chain([machine::op::WORD as u16, absorbed as u16, 0, 0, 0, 0, machine::op::END as u16]).collect();
     table(key_word::OPS, ops.chunks(4).map(|c| c.iter().rev().fold(0, |w, u| w << 16 | *u as u64)).collect());
-    table(key_word::TURNS, key::packed(&[[absorbed as u64, draws as u64], [UNWRITTEN as u64, 0]]));
+    table(key_word::TURNS, key::packed(&[[absorbed as u64, draws as u64], [UNWRITTEN as u64, 0]], None));
     table(key_word::SCALARS, scalars.iter().map(|x| key::scalar(*x)).collect());
     let (x, y) = key::ring_tables();
     table(key_word::FROB_X, x);

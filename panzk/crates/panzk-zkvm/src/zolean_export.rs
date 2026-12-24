@@ -10480,11 +10480,6 @@ mod tests {
             id
         }
 
-        fn raw_line(&mut self, line: &str) {
-            self.buf.push_str(line);
-            self.buf.push('\n');
-        }
-
         fn bvar(&mut self, i: u64) -> u32 {
             let id = self.next_e;
             self.next_e += 1;
