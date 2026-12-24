@@ -75,7 +75,7 @@ pub const TREASURY: u8 = 5;
 /// A proof under the book's key the account is under, for one leg of it.
 pub const PROVED: u8 = 6;
 
-/// Slots from the one a proof is for until it is shown, at most (Lean `proofAge`): about an hour.
+/// Slots from the one a proof is for until it is shown, at most (Lean `proofAge`): 36 minutes at 0.24 s a slot, an hour at 0.4 s.
 pub const PROOF_AGE: u64 = 9_000;
 
 /// What left an account of a key since the freeze, by whatever way, how many legs proofs have moved it, its commitment after the last of those, and how much was shown of it that it

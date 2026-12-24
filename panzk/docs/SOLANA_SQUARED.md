@@ -635,7 +635,7 @@ nothing new is sequenced. Somebody who stakes on L1 and is not in the manifest i
 or a proof of each batch takes no action from this network's users that leaves a claim; the claims that L1's queue forces on a proved batch are shown to L1 with it. **`ESCAPE` pays accounts of a key or of L1's own.** The lamports
 of a public pool and of shielded notes have no holder it knows, and the fees that the ledger collected are nobody's: they stay in a vault that is wound out. `keygen`
 gives a vault that names its step ledger neither pool nor notes, and a committee's vault none with `--no-pool`. A vault that no batch settles in for the lease and
-`--wind-slots` more (216,000, about a day, unless `keygen` is told another number) can be frozen by anybody, for good, and the watchtower does it.
+`--wind-slots` more (216,000, which is 14 hours at 0.24 s a slot and a day at 0.4 s, unless `keygen` is told another number) can be frozen by anybody, for good, and the watchtower does it.
 
 ## 8. Lean and Rust
 

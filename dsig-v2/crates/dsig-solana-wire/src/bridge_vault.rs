@@ -315,7 +315,7 @@ impl Mempool {
         sound.then_some(Mempool { keys, holders, n, t, entries: entries == 1 })
     }
 }
-/// The most slots a vault that ends may take, lease and all, before it can be frozen: some 300 days. Nobody deposits into one
+/// The most slots a vault that ends may take, lease and all, before it can be frozen: 186 days at 0.24 s a slot, 310 at 0.4 s. Nobody deposits into one
 /// that never ends.
 pub const MAX_WIND_SLOTS: u64 = 1 << 26;
 
