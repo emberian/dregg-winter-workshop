@@ -321,7 +321,7 @@ fn litesvm_sbfv3_sbpf_lifted_settlement_cu_benchmark() {
     let wprg = WprgView::parse(SBPF_LIFTED_SETTLEMENT_WPROG).expect("parse sbpf_lifted_token_settlement.wprog");
     assert_eq!(
         (wprg.num_words, wprg.output_offset, wprg.num_and_rows),
-        (104, 103, 89)
+        (45, 44, 30)
     );
     let status_word = (wprg.output_offset - 2) as u16;
     let (vk_payload, vk_digest) = encode_vk_payload(SBPF_LIFTED_SETTLEMENT_WPROG, &[], &[]);
