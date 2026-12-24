@@ -284,5 +284,5 @@ fn the_export_loader_builds_leans_roots() {
         assert_eq!((env.holo.entries.len().to_string(), hex(&env.env_root())), (count.into(), root.into()), "{name}");
         seen += 1;
     }
-    assert_eq!(seen, 8);
+    assert_eq!(seen, 9);
 }

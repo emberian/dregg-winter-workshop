@@ -504,6 +504,8 @@ zolean-reflect	panzk-zkvm	lib	-	zolean_live_composition_2	heavy	-	-
 zolean-reflect	panzk-zkvm	test:zklean_floor_upgrade	-	zklean_upgrade_gate_trace	light	-	--nocapture
 zolean-reflect	panzk-zkvm	test:zklean_floor_upgrade	-	zklean_floor_gates_bushel_upgrades	heavy	-	--nocapture
 agile-machine	panzk-zkvm	lib	-	agile_verifier::	light	-	-
+agile-account	panzk-zkvm	lib	-	solana_squared::agile::	light	-	-
+agile-account	solana-squared-node	test:multi_node_e2e	-	agile::an_account_outlives_its_verifiers	heavy	-	--nocapture --test-threads=1
 structured	dsig-slab	test:structured_kernels	-	-	light	-	-
 structured	dsig-catena	test:slab_kernels	-	-	light	DSIGC_BIN=/tank/lanes/dww-integ-loop/src/dsig-v2/lean/.lake/build/bin/dsigc	--nocapture
 structured	dsig-catena	test:wregion_exact64	-	-	light	DSIGC_BIN=/tank/lanes/dww-integ-loop/src/dsig-v2/lean/.lake/build/bin/dsigc	-

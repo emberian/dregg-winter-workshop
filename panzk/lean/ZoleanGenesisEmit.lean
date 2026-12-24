@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import PanZk.ZkLean.AgileVerifierEnv
 import PanZk.ZkLean.LeanExport
 import PanZk.ZkLean.EnvExport
 import PanZk.ZkLean.EnvGrounded
@@ -129,6 +130,7 @@ def upgrade : Name := `PanZk.ZkLean.UpgradeFloor
 def refine : Name := `PanZk.ZkLean.VkRefinement
 def vault : Name := `PanZk.ZkLean.VaultFloor
 def ratchet : Name := `PanZk.ZkLean.ParetoRatchetFloor
+def agile : Name := `PanZk.ZkLean.AgileVerifier
 
 def codeE (acts : List String) : Lean.Expr :=
   Lean.mkAppN (.const (upgrade ++ `Code.mk) []) (acts.map fun a => .const (upgrade ++ `Act ++ a.toName) []).toArray
@@ -174,6 +176,9 @@ def interfaces (lenv : Environment) : IO (List Interface) := do
   let dead ← statementOf lenv (vault ++ `Proofs.dead_weak_admitted) [numE 1000, numE 20]
   let steps ← statementOf lenv (ratchet ++ `Proofs.steps_ratchets) [numE 1000, numE 5, numE 2, numE 4, numE 20]
   let regress ← statementOf lenv (ratchet ++ `Proofs.regress_weak) [numE 1000, numE 5, numE 4, numE 20]
+  let none : Lean.Expr := .const (agile ++ `Lbls.nil) []
+  let direct ← statementOf lenv (agile ++ `Proofs.direct_admitted) [none]
+  let moved ← statementOf lenv (agile ++ `Proofs.migrate_a_b) []
   return [
     { stem := "floor", iface := floorKernel ++ [upgrade ++ `FloorStatement], marks := [[], upgradeCtors], goals := about `FloorStatement },
     { stem := "floor_weak", iface := floorKernel ++ [upgrade ++ `WeakFloorStatement], marks := [[], upgradeCtors], goals := about `WeakFloorStatement },
@@ -182,7 +187,10 @@ def interfaces (lenv : Environment) : IO (List Interface) := do
     { stem := "vaultfloor", iface := vaultKernel ++ [vault ++ `VaultAdmits], goals := [("fixed", fixed), ("split", split), ("over", over)] },
     { stem := "vaultfloor_weak", iface := vaultKernel ++ [vault ++ `WeakVaultAdmits], goals := [("dead", dead)] },
     { stem := "ratchet", iface := vaultKernel ++ [ratchet ++ `Ratchets], goals := [("steps", steps)] },
-    { stem := "ratchet_weak", iface := vaultKernel ++ [ratchet ++ `WeakRatchets], goals := [("regress", regress)] }]
+    { stem := "ratchet_weak", iface := vaultKernel ++ [ratchet ++ `WeakRatchets], goals := [("regress", regress)] },
+    -- One environment for the four statement formers of `zklean-agile-emit`.
+    { stem := "agile", iface := [``Eq, ``rfl, ``congrArg, ``And, ``Exists, ``True, ``Nat, vault ++ `num] ++
+        [`AdmitsVerifier, `CagedVerifier, `Refines, `Migrates].map (agile ++ ·), goals := [("direct", direct), ("migrate_a_b", moved)] }]
 
 /-! ## Expressions of every form -/
 
@@ -206,7 +214,7 @@ def main (args : List String) : IO UInt32 := do
   let check := args.contains "--check"
   let out := (args.filter (· != "--check")).headD "."
   initSearchPath (← findSysroot)
-  let lenv ← importModules #[{ module := upgrade }, { module := refine }, { module := vault }, { module := ratchet }] {} (trustLevel := 1024)
+  let lenv ← importModules #[{ module := upgrade }, { module := refine }, { module := vault }, { module := ratchet }, { module := agile }] {} (trustLevel := 1024)
   let mut genesis := #["ZLGENESIS 1"]
   let mut vectors := #["ZLVECTORS 1"]
   for (ctors, e) in samples do
@@ -220,6 +228,8 @@ def main (args : List String) : IO UInt32 := do
     if i.stem == "vaultfloor" then
       unless env == PanZk.ZkLean.VaultFloorEnv.env && ids == PanZk.ZkLean.HolographicVault.order do
         throw (IO.userError "the interface is not the one of HolographicVault")
+    if i.stem == "agile" then
+      unless env == PanZk.ZkLean.AgileVerifierEnv.env do throw (IO.userError "the interface is not AgileVerifierEnv.env")
     for marks in i.marks do
       let ctors ← marks.mapM fun n => match order.lookup n with | some c => pure c | none => throw (IO.userError s!"{n} is not declared")
       let entries := entriesOf (faceKind ctors) zeroOne env ids
