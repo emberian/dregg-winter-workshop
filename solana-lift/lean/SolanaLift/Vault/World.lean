@@ -191,7 +191,7 @@ theorem resolve_refines (T : Tidy' S) (Y : SystemDoes S) (asks : Asks) : Refines
 
 theorem crossing_reclaim_refines (T : Tidy' S) (Y : SystemDoes S) : Refines H Q N vault S (Fit Q S K) Crossing.opReclaim 0 Crossing.reclaim := fun B t r _ _ _ now _ _ since pos hV f => by
   obtain ⟨hrec, there⟩ := f.crossed t
-  obtain ⟨i, to, m, acts, held, kept⟩ := crossing_reclaim_acts (H := H) (Q := Q) (N := N) (vault := vault) (now := now) T Y B r (count_five T B r) hV (reached_kept (port_reached since)) hrec there
+  obtain ⟨i, to, m, acts, held, kept, -⟩ := crossing_reclaim_acts (H := H) (Q := Q) (N := N) (vault := vault) (now := now) T Y B r (count_five T B r) hV (reached_kept (port_reached since)) hrec there
   exact ⟨⟨_, _, .inr acts, pos, held⟩, kept⟩
 
 /-- A landing asks for eight accounts, after its notes. -/

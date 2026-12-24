@@ -61,20 +61,24 @@ theorem hand_off_leaves (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D
 /-- With or without claims. The account that has them is only read. -/
 theorem check_settle_runs : sweepsOf [0, 1, 2] (fun _ => checkSettleJ) checkSettle 2000 (fun who o => untouches o.at_ (who 1 + 1)) = true := by decide +kernel
 
+/-- It has three accounts at least. -/
+theorem check_settle_three (B : Began g0 g c A L D l) (r : checkSettle.eval S statements (n + 1) d g = .ok g') : 3 ≤ c := by
+  have few := B.walked.few
+  obtain ⟨m, h1, -⟩ := Res.bind_ok r
+  obtain ⟨t, ht, e⟩ := need_held h1
+  simp only [List.mem_cons, List.not_mem_nil, or_false] at ht
+  have go : ∀ {N : Nat}, 3 ≤ N → N < 2 ^ 64 → (Kit.eq (at_ countAt) (lit N)).val g = some true → 3 ≤ c := fun {N} h3 hN e => by
+    obtain ⟨x, e1, e2⟩ := eq_held e
+    rw [at_val, B.walked.count] at e1; cases e1
+    have e := congrArg UInt64.toNat (Option.some.inj e2)
+    rw [lit_toNat hN, lit_toNat (n := c) (by omega)] at e; omega
+  rcases ht with rfl | rfl
+  · exact go (N := 3) (by decide) (by decide) e
+  · exact go (N := 4) (by decide) (by decide) e
+
 theorem check_settle_leaves (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) (r : checkSettle.eval S statements (n + 1) d g = .ok g') (hV : Held P rent g (A 1)) : Held P rent g' (A 1) ∧ TagSame g g' := by
   have few := B.walked.few
-  have c3 : 3 ≤ c := by
-    obtain ⟨m, h1, -⟩ := Res.bind_ok r
-    obtain ⟨t, ht, e⟩ := need_held h1
-    simp only [List.mem_cons, List.not_mem_nil, or_false] at ht
-    have go : ∀ {N : Nat}, 3 ≤ N → N < 2 ^ 64 → (Kit.eq (at_ countAt) (lit N)).val g = some true → 3 ≤ c := fun {N} h3 hN e => by
-      obtain ⟨x, e1, e2⟩ := eq_held e
-      rw [at_val, B.walked.count] at e1; cases e1
-      have e := congrArg UInt64.toNat (Option.some.inj e2)
-      rw [lit_toNat hN, lit_toNat (n := c) (by omega)] at e; omega
-    rcases ht with rfl | rfl
-    · exact go (N := 3) (by decide) (by decide) e
-    · exact go (N := 4) (by decide) (by decide) e
+  have c3 := check_settle_three B r
   have lt : ∀ i ∈ [0, 1, 2], i < c := fun i hi => by have : ∀ i ∈ [0, 1, 2], i < 3 := by decide
                                                      have := this i hi; omega
   obtain ⟨who, o, ε, q, says, eb, -, e0, K, -, -⟩ := sweepsOf_ok T Y B (by decide) lt check_settle_runs r

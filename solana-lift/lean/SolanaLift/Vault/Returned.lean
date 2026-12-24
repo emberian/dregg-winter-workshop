@@ -32,7 +32,7 @@ theorem back_port {o : Trail} (K : Holds ε U o.at_.sym g') (e0 : ε.g0 = g) (h0
     (says : backSays r q o = true) {P : Port} {rent now : Nat} (hV : Held P rent g a) (kp : Kept' P.v)
     (hrec : (∀ j, j < 4 → ∀ x, wd g (b + (aOwner + 8 * j)) = some x → ∀ y, wd g (I + 8 * j) = some y → x = y) → ∀ i, dw g b dIndex = some i → IsEntry P g b i.toNat) (there : ∃ i, dw g b dIndex = some i) :
     ∃ i to m, Acts H Q N vault now P [(to, m)] ⟨{ P.v with reclaimed := i :: P.v.reclaimed, lamports := P.v.lamports - m }, P.sent, P.window, P.gap⟩ ∧
-      Held ⟨{ P.v with reclaimed := i :: P.v.reclaimed, lamports := P.v.lamports - m }, P.sent, P.window, P.gap⟩ rent g' a ∧ TagSame g g' := by
+      Held ⟨{ P.v with reclaimed := i :: P.v.reclaimed, lamports := P.v.lamports - m }, P.sent, P.window, P.gap⟩ rent g' a ∧ TagSame g g' ∧ ∃ x, dw g b dIndex = some x ∧ x.toNat = i := by
   simp only [backSays, Bool.and_eq_true, decide_eq_true_eq, List.all_cons, List.all_nil, Bool.and_true, List.all_eq_true, List.mem_range, List.any_eq_true] at says
   obtain ⟨⟨⟨⟨⟨⟨⟨kf, lr⟩, ll⟩, lf⟩, lt⟩, f1, f3, f4⟩, f2⟩, fk⟩ := says
   have rr : room r = 10328 := by unfold room; rw [ite_eq_right (by omega), ite_eq_left (by omega)]; rfl
@@ -80,7 +80,7 @@ theorem back_port {o : Trail} (K : Holds ε U o.at_.sym g') (e0 : ε.g0 = g) (h0
     | false => rw [y] at g1; exact absurd (show (0 : UInt64) = 1 from g1) (by decide)
   have ric := rich kp is lo E.fresh
   have gb := (gave_back is lo E.fresh).1
-  refine ⟨i.toNat, dg4 xb, m, .rest P _ _ (.reclaim P.v i.toNat _ m froz lo is E.fresh ric) rfl rfl rfl, ?_, fun t h => tag_kept K h0 lt (by rw [e0]; exact h)⟩
+  refine ⟨i.toNat, dg4 xb, m, .rest P _ _ (.reclaim P.v i.toNat _ m froz lo is E.fresh ric) rfl rfl rfl, ?_, fun t h => tag_kept K h0 lt (by rw [e0]; exact h), i, hi, rfl⟩
   have kw : ∀ o ∈ fields.erase vReclaimed, ∀ x, dw g a o = some x → dw g' a o = some x := fun o ho x e => by
     have := kept_word K hr kf ho (x := x) (by rw [hb, e0]; exact e)
     rwa [hb] at this
@@ -110,14 +110,14 @@ theorem crossing_reclaim_acts (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c
     (kp : Kept' P.v) (hrec : (∀ j, j < 4 → ∀ x, wd g (A 1 + (aOwner + 8 * j)) = some x → ∀ y, wd g (D + l + 8 * j) = some y → x = y) → ∀ i, dw g (A 1) dIndex = some i → IsEntry P g (A 1) i.toNat)
     (there : ∃ i, dw g (A 1) dIndex = some i) :
     ∃ i to m, Acts H Q N vault now P [(to, m)] ⟨{ P.v with reclaimed := i :: P.v.reclaimed, lamports := P.v.lamports - m }, P.sent, P.window, P.gap⟩ ∧
-      Held ⟨{ P.v with reclaimed := i :: P.v.reclaimed, lamports := P.v.lamports - m }, P.sent, P.window, P.gap⟩ rent g' (A 0) ∧ TagSame g g' := by
+      Held ⟨{ P.v with reclaimed := i :: P.v.reclaimed, lamports := P.v.lamports - m }, P.sent, P.window, P.gap⟩ rent g' (A 0) ∧ TagSame g g' ∧ ∃ x, dw g (A 1) dIndex = some x ∧ x.toNat = i := by
   subst c5
   obtain ⟨who, o, ε, q, says, eb, -, e0, K, -, -⟩ := sweepsOf_ok T Y B (K := [0, 1, 2, 3, 4]) (by decide) (by decide) crossing_reclaim_runs r
   have lt : ∀ i ∈ [0, 1, 2, 3, 4], i < 5 := by decide
   obtain ⟨f1, f2, f3⟩ := q.first 0 (by decide)
   obtain ⟨h1, h2, h3⟩ := q.first 1 (by decide)
   have := lt _ f1; have := lt _ h1
-  rw [f3] at hV ⊢; rw [h3] at hrec there
+  rw [f3] at hV ⊢; rw [h3] at hrec there ⊢
   exact back_port K e0 (mem_regionsOf.2 (.inl rfl)) (mem_regionsOf.2 (.inr (.inr (.inr ⟨who 0, f1, f2, rfl⟩)))) (by omega) (by rw [eb]; exact base_acct (by omega)) (by rw [eb]; exact base_acct (by omega))
     (by rw [eb]; rfl) says hV kp hrec there
 end

@@ -15,8 +15,17 @@ it, and a frozen vault paid it twice (`750ea41d2`).
 
 How the later eleven were done is `Vault/Sweep`: a handler is run on symbols to its end, through its loops, writes at an index and accounts of a size that is not known before, and `sweep_sound` says that the
 machine's memory is one of the states that the run comes to. Whoever sends an instruction may give one account twice; the run is made for every way in which those that the handler writes can coincide, so of these
-no premise says that accounts differ. What the older eight, and the landing, the return and the way home of an account that crossed, take for granted of the other accounts they are given, that a record of this program is the port's, is the
-structure `Fit`: that the program's own writes bring it about is not proved.
+no premise says that accounts differ. What
+these proofs take for granted of the other accounts they are given is the structure `Fit`: which of them differ, and what the records say.
+
+What the records say is being taken out of it. `Vault/Records` says what each account of the program at one of a vault's own addresses has to say of the port (`Rec`), and that an instruction of the model
+changes that for one address at most, or for two when an account comes home. `Vault/RecordsKept` proves of a handler's run that every account there is says the right thing afterwards (`Kept`). That is done for
+five of the twenty: the hand-over, the freeze, the check's flows and its settling, and giving back an account that no batch took. `unkept` is the list of the others, computed from the program's table. For
+those `Fit` still says it. Beside the records it takes for granted that a check tells the exits it was told (`Told`), and it speaks of batches of a vault of entries alone: how one with a committee settles is not
+covered.
+
+Two of `Fit`'s premises were false of some real lives until `a563eb1de`, and the theorem said nothing of those: the 2,048 places around an instance's, once an account had come home out of it, and the count of
+what left a place whose own account was paid. The program was right in both.
 
 **2. Safety is refinement to a ledger that has nothing but balances.** `SolanaSquaredIdeal`, about `apply`, the ledger's kernel, whose `Action`s are all that a batch can do. `every_run_is_ideal`: any
 actions, by anybody, in any order. An address has less after an action only if whoever has it agreed to that action, and of each asset nothing is made or lost but by what crosses.
@@ -56,6 +65,7 @@ function does. There is no model for the search. `Ledger` steps by `apply`. `Vau
 | the kernel with `Config.home` | nothing in 5 actions |
 | the Rust vault before `844b0ad46` | eight deposits at once, or one message where the settler does not bring L1 the claim it leaves, and nothing settles any more |
 | both vaults with a gap between entries | the deposits stop nobody, in 6 rounds. A message stopped the Lean one, whose `CHECK_SETTLE` took no claims; it does since `5f4fde76e`, and the search has not been run on it again |
+| both vaults to their end (`ClosedWorld/Ends`), over the kernel's ledger and an instance on it: people send, post, pay and take out, an account crosses, goes on into the instance and comes home by every way; and each of the vault's instructions with each of its accounts another. In each state a copy is frozen and drained, and everybody must have what is due | nothing, in 415 random lives of 7,352 steps in all. Each of three faults planted in the Lean program is found within a minute |
 | an agent without a key (`SovereignAgent.step`), among people who write, pay, cut, crank, collect and wait | nothing in the rule in 5 actions, with either kind of mind; a run for each of six planted faults (`veil/ClosedWorld/SovereignAgent.lean`) |
 
 A search finds things. That it found nothing says nothing of what is deeper, or of actions it was not given.
