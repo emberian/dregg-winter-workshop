@@ -85,6 +85,8 @@ const said = (e: unknown) => e instanceof Error ? e.message : String(e);
 const failing = <T>(p: Promise<T>): Promise<Or<T>> => p.catch(e => ({ error: said(e) }));
 /** A node's refusal of an action for want of room in the batch it is making. The next has room. */
 const full = (e: unknown) => /no room left|has all the names/.test(said(e));
+/** How long a batch is waited for that the node has taken an action into. Whoever pays for the batches may give no more than one every four minutes (`purse.rs`). */
+const PATIENCE = 300_000;
 const wait = (ms: number) => new Promise(r => setTimeout(r, ms));
 /** Batches after an action was handed in that may have it. */
 const LOOKS = 64n;
@@ -274,7 +276,7 @@ export class Ledger {
 
   /** Until the node has batch `seq`: the state then, checked. */
   async #until(node: Node, n: Network, seq: bigint): Promise<NodeState> {
-    for (const end = Date.now() + 120_000; ; await wait(300)) {
+    for (const end = Date.now() + PATIENCE; ; await wait(300)) {
       const s = await node.state();
       if (BigInt(s.batches) > seq) { this.#checked(n, s); return s; }
       if (Date.now() > end) throw new Error("The node has not shown batch " + seq + " yet.");
@@ -319,7 +321,7 @@ export class Ledger {
       if (n.oneTime) {
         const before = BigInt((await this.#mine()).lamports), got = await node.lamports(here, me), given = BigInt(got.lamports);
         const paid = { signature: got.signature, moved: got.lamports, detail: BigInt(got.above) ? `And ${got.above} lamports on Devnet, for this wallet's fees there.` : "" };
-        for (const end = Date.now() + 120_000; Date.now() < end; await wait(1000)) {
+        for (const end = Date.now() + PATIENCE; Date.now() < end; await wait(1000)) {
           const now = await this.#account(here);
           if (now && BigInt(now.lamports) >= before + given) return { seq: now.seq, ...paid };
         }
