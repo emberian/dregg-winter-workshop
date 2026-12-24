@@ -2979,6 +2979,16 @@ def first_copies():
                        check=True, capture_output=True, timeout=600)
 
 
+def programs():
+    """The Solana programs that forge built last, which it does at the tip for each batch and each request, to the check desk (its feed takes them to the
+    second machine from here). The desk had hbox's, of the last heavy batch: on 2026-12-24 every settlement failed there after a change of the vault."""
+    keep = ST / "sbf"
+    keep.mkdir(exist_ok=True)
+    far = "/home/hbox/lanes/dww-check/sbf/current/"
+    for src, dst in ((f"dregg-forge:{ROOTS['dregg-forge']}/sbf/current/", f"{keep}/"), (f"{keep}/", f"hbox:{far}")):
+        subprocess.run(["rsync", "-a", "--delete", "--timeout=60", f"--rsync-path=mkdir -p {dst.split(':')[-1] if ':' in dst else '/tmp'} && rsync", src, dst], check=True, capture_output=True, timeout=300)
+
+
 def named_by_format():
     """main has the reader that takes a kept certificate only when it accepts it, under a name made of all it was made from: one of an
     older proof format is then never taken for a current one."""
@@ -3002,6 +3012,7 @@ def relay_loop():
             if time.time() - at > 300 and named_by_format():
                 at = time.time()
                 admissions()
+            programs()
             relay()
             first_copies()
         except Exception as x:

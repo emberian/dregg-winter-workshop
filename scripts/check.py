@@ -130,7 +130,7 @@ def tool_env():
     if SECOND:
         return {"HOME": str(POOL.parent), "USER": POOL.parent.name, "LANG": "C.UTF-8", "TERM": "dumb", "RUSTUP_HOME": str(POOL / "rustup"), "CARGO_HOME": str(POOL / "cargo"), "ELAN_HOME": str(POOL / "elan"),
                 "PATH": f"{BASE}/bin:{POOL}/elan/bin:{POOL}/cargo/bin:/usr/local/bin:/usr/bin:/bin", "XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}"} \
-            | I.BUILD_ENV | {"CARGO_INCREMENTAL": "1", "CARGO_TARGET_DIR": str(W / "rust/target")} | I.sbf_env(I.SBF / "current")
+            | I.BUILD_ENV | {"CARGO_INCREMENTAL": "1", "CARGO_TARGET_DIR": str(W / "rust/target")} | I.sbf_env(BASE / "sbf/current")
     h = "/home/hbox"
     e = {"HOME": h, "USER": "hbox", "LANG": "C.UTF-8", "TERM": "dumb",
          "PATH": f"{BASE}/bin:" + ":".join(f"{h}/{p}" for p in (".cargo/bin", ".elan/bin", ".local/bin", ".foundry/bin",
@@ -139,7 +139,7 @@ def tool_env():
          # What one view or the follower compiled, by the hash of its inputs, is there for all: eight views were
          # compiling the same module at once. Restored, so that `lake env lean` finds it where it looks.
          "LAKE_ARTIFACT_CACHE": "true", "LAKE_RESTORE_ARTIFACTS": "true", "LAKE_CACHE_DIR": str(BASE / "lakecache")}
-    return e | I.BUILD_ENV | {"CARGO_INCREMENTAL": "1", "CARGO_TARGET_DIR": str(W / "rust/target")} | I.sbf_env(I.SBF / "current")
+    return e | I.BUILD_ENV | {"CARGO_INCREMENTAL": "1", "CARGO_TARGET_DIR": str(W / "rust/target")} | I.sbf_env(BASE / "sbf/current")
 
 
 def threads(n):
@@ -561,7 +561,7 @@ def plain(req, text):
 
 def wait_turn(v, req, lock):
     """Until this ticket may run (None), or has an answer (its result)."""
-    kind, said, held, patience, gone, seen, o = size(req), 0, "", time.time() + 900, False, None, None
+    kind, said, patience, gone, seen, o = size(req), 0, time.time() + 900, False, None, None
     rules = (code() / "check.py").stat().st_mtime
     while True:
         if (code() / "check.py").stat().st_mtime != rules and not req["leader"]:
@@ -648,7 +648,6 @@ def wait_turn(v, req, lock):
                 if req.get("held") != why:
                     req["held"] = why
                     put(v, req)
-        held = why
         if why and why not in req["why"]:
             req["why"].append(why)
         if why in ("same", "together"):
@@ -676,7 +675,7 @@ def wait_turn(v, req, lock):
                 return finish(req, res | {"quiet": True}, "shared")
             if why == "together":
                 print("check: together it did not compile, in files you may share the blame for: yours goes by itself now", flush=True)
-            req["leader"], req["alone"], held = None, req["alone"] or why == "together", ""
+            req["leader"], req["alone"] = None, req["alone"] or why == "together"
             put(v, req)
             continue
         if req["left"] and time.time() - req["left"] > KEEP_S:
@@ -1604,15 +1603,17 @@ def feed_once():
     FED.mkdir(parents=True, exist_ok=True)
     known = json.loads((FED / "files.json").read_text()) if (FED / "files.json").exists() and has != "none" else {}
     emitted = subprocess.run([*SSH, f"cat {I.ROOTS['hbox']}/loop/emitted.json"], capture_output=True, text=True).stdout
-    relay, now, send_ = BUS / "integrator/relay", dict(known), []
+    now, send_ = dict(known), []
+
+    def new(base, at):
+        for f in base.rglob("*"):
+            if f.is_file() and now.get(k := f"{at}/{f.relative_to(base)}") != (sig := f"{f.stat().st_size} {f.stat().st_mtime_ns}"):
+                now[k] = sig
+                send_.append((f, k))
+    new(BUS / "integrator/sbf", "sbf/current")           # what forge built last (scripts/integrator.py, programs())
     if emitted and emitted != known.get("emitted"):
-        subprocess.run(["rsync", "-a", f"hbox:{I.ROOTS['hbox']}/sbf/current/", f"{FED}/sbf/"], check=True, capture_output=True)
         subprocess.run(["rsync", "-a", f"hbox:{I.ROOTS['hbox']}/loop/outputs", f"hbox:{I.ROOTS['hbox']}/loop/emitted.json", f"{FED}/"], check=True, capture_output=True)
-        for base, at in ((relay, "artifacts"), (FED / "sbf", "sbf/current")):
-            for f in base.rglob("*"):
-                if f.is_file() and now.get(k := f"{at}/{f.relative_to(base)}") != (sig := f"{f.stat().st_size} {f.stat().st_mtime_ns}"):
-                    now[k] = sig
-                    send_.append((f, k))
+        new(BUS / "integrator/relay", "artifacts")
         send_ += [(FED / "outputs", "loop/outputs"), (FED / "emitted.json", "loop/emitted.json")]
         now["emitted"] = emitted
     if has != tip:
