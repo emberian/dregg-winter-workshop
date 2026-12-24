@@ -24,6 +24,7 @@ Use `/ready` for alerts and rollouts, and `/health` only to see whether to resta
 * the vault is frozen, unless the node is a light client or a watchtower, which still have work then;
 * the vault holds less than it owes;
 * it is a light client and lacks the last settled state;
+* it makes batches, and the account that pays for its transactions has less than 20,000,000 lamports, some 25 batches by proof;
 * it makes batches, and for three minutes none has settled while one waits. The reason names the batch, says whether it lacks a proof, signatures or Solana, and quotes the last refusal;
 * it makes batches, and nobody can prove a locked one. It then takes nothing more. No member has signed that batch's header, so a corrected node goes on from it after a restart.
 
@@ -49,6 +50,7 @@ Every name begins with `solana_squared_` and has the label `role`.
 | `headroom_lamports` | near zero. The bond covers no more promises, and receipts come without one |
 | `vault_operator_convicted`, `equivocation_seen` | 1 |
 | `alarms_total` | it rises. The label `kind` says what the node found: the table below |
+| `payer_lamports` | near what a day of batches costs (below). This account pays for the transactions, and lends Solana the account of each check. A sequencer is not ready under 20,000,000 |
 | `wal_bytes` | the disk is filling |
 
 An alarm is also a line `ALARM <kind>: …` in the node's log, and `alarms` in `/status` has the last sixteen and how many of each kind there were since the process began.
@@ -66,7 +68,7 @@ An alarm is also a line `ALARM <kind>: …` in the node's log, and `alarms` in `
 | `producer` | a producer | A slot it won made no block, or a tick failed |
 | `statement` | any | It could not keep or sign a statement about final blocks |
 
-Watch the payer's balance too: `payer.key` settles, and lends Solana the account of each check. Also watch `epoch_ends` in `/status`: around that batch the committee hands over, and a quorum of it has to be up.
+Watch `epoch_ends` in `/status`: around that batch the committee hands over, and a quorum of it has to be up.
 
 ## What it costs
 

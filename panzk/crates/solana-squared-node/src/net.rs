@@ -271,6 +271,10 @@ fn l1_loop(
                         eprintln!("[{}] L1 answers again", role.as_str());
                     }
                     slot.send_replace(snap.slot);
+                    // What it does not say now it is asked for at the next look.
+                    if let Some(Ok(n)) = watch.wants_payer().then(|| client.payer_lamports()).flatten() {
+                        watch.payer_has(n);
+                    }
                     if core.blocking_send(CoreCmd::Event(NodeIn::L1Observed(snap))).is_err() {
                         return;
                     }

@@ -801,6 +801,11 @@ impl<R: L1Rpc> VaultClient<R> {
         })
     }
 
+    /// What the account has that pays for this client's transactions. `None`: it only observes.
+    pub fn payer_lamports(&self) -> Option<Result<u64, String>> {
+        self.payer.as_ref().map(|p| self.balance(&p.pubkey().to_bytes()))
+    }
+
     fn payer(&self) -> Result<&Keypair, String> {
         self.payer.as_deref().ok_or_else(|| "no payer key: this L1 client only observes".into())
     }

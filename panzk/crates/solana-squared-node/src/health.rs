@@ -18,7 +18,14 @@ struct Seen {
     taken: u64,
     refused: u64,
     last_refusal: Option<String>,
+    /// What the payer had when it was last asked for.
+    payer: Option<(u64, Instant)>,
 }
+
+/// A sequencer whose payer has less than this many lamports cannot settle for long: a batch settled by proof cost 793,000 on Devnet (docs/guide/monitoring.md), so it is some 25 batches.
+pub const LEAST_PAYER: u64 = 20_000_000;
+/// How often the payer's balance is asked for: a provider counts the calls.
+const PAYER_EVERY: Duration = Duration::from_secs(30);
 
 /// A batch settles in seconds, and one that waits longer than this in milliseconds, with none before it settled meanwhile, stands.
 const STANDS_MS: u64 = 180_000;
@@ -47,6 +54,15 @@ impl L1Watch {
 
     pub fn silent(&self, why: &str) {
         self.seen().error = Some(why.into());
+    }
+
+    /// Whether it is time to ask for the payer's balance again.
+    pub fn wants_payer(&self) -> bool {
+        self.seen().payer.is_none_or(|p| p.1.elapsed() >= PAYER_EVERY)
+    }
+
+    pub fn payer_has(&self, lamports: u64) {
+        self.seen().payer = Some((lamports, Instant::now()));
     }
 
     pub fn begins(&self, action: &str) {
@@ -84,7 +100,7 @@ impl L1Watch {
         let s = self.seen();
         json!({
             "answered_ms_ago": s.answered.map(|t| t.elapsed().as_millis() as u64), "error": s.error, "actions_taken": s.taken, "actions_refused": s.refused,
-            "last_refusal": s.last_refusal, "doing": s.doing.as_ref().map(|d| json!({ "action": d.0, "for_ms": d.1.elapsed().as_millis() as u64 })),
+            "last_refusal": s.last_refusal, "payer_lamports": s.payer.map(|p| p.0.to_string()), "doing": s.doing.as_ref().map(|d| json!({ "action": d.0, "for_ms": d.1.elapsed().as_millis() as u64 })),
         })
     }
 }
@@ -140,6 +156,10 @@ pub fn unready(role: RoleKind, l1: &L1Watch, status: &Value) -> Vec<String> {
     if vault["solvent"] == false {
         why.push(format!("the vault holds {} lamports and owes {}", vault["held_lamports"], vault["owed_lamports"]));
     }
+    let payer = l1.seen().payer.map(|p| p.0).filter(|n| *n < LEAST_PAYER);
+    if let Some(n) = payer.filter(|_| role == RoleKind::Sequencer && vault["frozen"] != true) {
+        why.push(format!("the account that pays for its transactions has {n} lamports: fill it up before batches stop settling"));
+    }
     // The process is up and answers, and nothing settles. Nobody sees that unless it is said here.
     let s = &status["standing"];
     let for_ms = s["for_ms"].as_u64().unwrap_or(0);
@@ -157,6 +177,7 @@ const METRICS: &[(&str, bool, &str, &str)] = &[
     ("l1_action_milliseconds", false, "How long the L1 action in hand has taken so far; absent when there is none", "/l1/doing/for_ms"),
     ("l1_actions_taken_total", true, "L1 actions that were carried out", "/l1/actions_taken"),
     ("l1_actions_refused_total", true, "L1 actions that failed or had no answer", "/l1/actions_refused"),
+    ("payer_lamports", false, "What the account has that pays for this node's transactions; absent where there is none", "/l1/payer_lamports"),
     ("vault_seq", false, "Number of the batch L1 settles next", "/vault/seq"),
     ("vault_inbox", false, "First entry of L1's queue that no settled batch took in", "/vault/inbox"),
     ("vault_deposits_waiting", false, "Entries of L1's queue that no settled batch took in", "/vault/deposits_waiting"),
@@ -245,6 +266,13 @@ mod tests {
         assert!(standing(STANDS_MS, false).is_empty(), "it is on its way");
         assert!(standing(STANDS_MS + 1, false)[0].contains("batch 75 has not settled for 180 s: 7 proofs"));
         assert_eq!(standing(0, true).len(), 1, "one that nobody can prove waits for nothing");
+        assert!(l1.wants_payer());
+        l1.payer_has(LEAST_PAYER);
+        assert!(!l1.wants_payer() && unready(RoleKind::Sequencer, &l1, &good).is_empty());
+        l1.payer_has(LEAST_PAYER - 1);
+        assert!(unready(RoleKind::Sequencer, &l1, &good)[0].contains("19999999 lamports") && unready(RoleKind::Prover, &l1, &good).is_empty());
+        assert!(metrics(RoleKind::Sequencer, &[], &json!({ "l1": l1.to_json() })).contains("payer_lamports{role=\"sequencer\"} 19999999"));
+        l1.payer_has(u64::MAX);
         l1.ends(&Err::<u64, _>("no".to_string()));
         assert!(standing(STANDS_MS + 1, false)[0].contains("L1 last refused SettleBatch: no"));
         assert_eq!((&l1.to_json()["actions_refused"], &l1.to_json()["last_refusal"]), (&json!(1), &json!("SettleBatch: no")));
