@@ -20,7 +20,11 @@ bytes of `WhirKeccakVerifier`, of `WhirOrderGate.gate` pinned to it and of `Orde
 both leaves and settles both orders. Changed proofs, another key, another sequence number, unopened leaves, changed paths and changed
 records must revert; admitting a batch again changes nothing. Each call's gas is printed. Exits 1 naming a check that fails.
 
-**The last part is what this pinning does not give.** `made` is a tree over a record that no program wrote: a fill of the expired order for
+`evm-order-gate dry` needs no files: made-up terms and records, and for the verifier a stand-in that says yes to everything and one that
+says no. It runs what one opening cannot reach: batches in any order and again, the highest sequence number, key 0 as a root, an index past
+the tree, ether and short call data on every entry.
+
+**The last part of `run` is what this pinning does not give.** `made` is a tree over a record that no program wrote: a fill of the expired order for
 a stranger. Its opening is of another random table, made by the same command under the other statement, and the gate admits it and the
 escrow pays the stranger. An opening verifier accepts an opening under any statement, so with it pinned the gate's yes is anybody's
 (`WhirOrderGate`'s header). When the verifier of a circuit of Solana's finality is pinned, that call must revert and the part turns over.
@@ -222,9 +226,125 @@ def run (dir : System.FilePath) : IO UInt32 := do
   IO.println "an opening is accepted under any statement. A gate of finality pins the verifier of a circuit whose public input is the statement."
   return 0
 
+/-! ## Without a prover -/
+
+def be (n k : Nat) : List UInt8 := (abi [k]).drop (32 - n)
+
+/-- Terms that the escrow of `origin`, `target` takes from `maker`: a million wei for five million lamports, until 1000. -/
+def dryTerms (origin target maker nonce : Nat) : List UInt8 :=
+  be 32 origin ++ be 32 target ++ be 32 7 ++ be 32 0 ++ be 16 1000000 ++ be 32 0 ++ be 16 5000000 ++ be 32 0xabc ++ be 32 maker ++
+    be 32 0xabc ++ be 8 1000 ++ List.replicate 48 0 ++ be 32 nonce
+
+/-- A record of the order with the terms `t`, as the evidence path has it. -/
+def dryRecord (program genesis : Nat) (t : List UInt8) (kind time payee : Nat) : List UInt8 :=
+  be 32 program ++ be 32 genesis ++ be 32 0xadd ++ tag "JSP2REV1" ++ be 32 (keccakNat (tag "DRGXC/TERMS/v1" ++ t)) ++ be 1 kind ++
+    be 8 time ++ be 32 0x9a9e4 ++ be 20 payee
+
+/-- Gates pinned to the stand-in that says yes (at `0x7e5`) and to the one that says no (at `0x70`), and the escrow asking the first. -/
+def dryGate : Params := ⟨0x7e5, 0x5eed, 0x3333, 0x4444, by decide⟩
+def dryNoGate : Params := ⟨0x70, 0x5eed, 0x3333, 0x4444, by decide⟩
+def dryEscrow : OrderEscrow.Params := ⟨0x1111, 0x2222, 0x3333, 0x4444, gateA, by decide⟩
+
+def dry : IO UInt32 := do
+  let (makerA, payeeA, noGateA) := (0x3a4e4, 0x9a7ee, otherGateA)
+  let (pg, pn, pe) := (dryGate, dryNoGate, dryEscrow)
+  let (yesA, noA) := (pg.verifier, pn.verifier)
+  let (t1, t2) := (dryTerms pe.origin pe.target makerA 1, dryTerms pe.origin pe.target makerA 2)
+  let (r1, r2) := (dryRecord pg.program pg.genesis t1 1 1000 payeeA, dryRecord pg.program pg.genesis t2 2 1001 0)
+  let (e, g, gn) := (codeOf (OrderEscrow.escrow pe), codeOf (gate pg), codeOf (gate pn))
+  let (yes, no) := (codeOf (.ret (.ofList [1])), codeOf (.ret (.ofList [0])))
+  if e.size = 0 ∨ g.size = 0 ∨ gn.size = 0 ∨ yes.size = 0 ∨ no.size = 0 then throw (.userError "a contract does not compile")
+  IO.println s!"escrow {e.size} bytes, gate {g.size} bytes"
+  let (leaf1, leaf2) := (leafOf r1, leafOf r2)
+  let leaves := [leaf1, leaf2]
+  let (root, root2) := (rootOf leaves, rootOf [leaf2])
+  let mut w : Jaune.State := default
+  w := w.setCode (adr escrowA) e
+  w := w.setCode (adr gateA) g
+  w := w.setCode (adr noGateA) gn
+  w := w.setCode (adr yesA) yes
+  w := w.setCode (adr noA) no
+  w := w.addBalance (adr makerA) (Nat.toU256 (10 ^ 9))
+  let bal (w : Jaune.State) (a : Nat) : Nat := (w.get (adr a)).balance.toNat
+  let reads (w : Jaune.State) (sel k : Nat) : Nat := num (send w 2000 anyoneA gateA 0 (selector sel ++ abi [k])).output
+  let last (w : Jaune.State) : Nat := num (send w 2000 anyoneA gateA 0 (selector Sel.latest)).output
+  let check (what : String) (ok : Bool) : IO Unit := unless ok do throw (.userError what)
+  let does (what : String) (s : Sent) : IO Jaune.State := do
+    check what s.ok; IO.println s!"{what}: {s.gas} gas, {s.tx} as a transaction"; return s.world
+  let refuses (what : String) (s : Sent) : IO Unit := check s!"{what} was taken" (!s.ok)
+  let π : List UInt8 := List.replicate 100 7
+  check "the paths" (climbs leaf1 0 (pathOf leaves 0) == root && climbs leaf2 1 (pathOf leaves 1) == root)
+  w ← does "fund" (send w 900 makerA escrowA 1000000 (fundData t1))
+  w ← does "fund" (send w 900 makerA escrowA 1000000 (fundData t2))
+  -- Every entry: no ether, call data of its length.
+  check "a new gate knows nothing" (reads w OrderEscrow.Sel.known leaf1 == 0 && reads w Sel.admitted root == 0 && last w == 0)
+  for sel in [OrderEscrow.Sel.known, Sel.admitted] do
+    refuses "a question with ether" (send w 2000 makerA gateA 1 (selector sel ++ abi [7]))
+    refuses "a question cut short" (send w 2000 anyoneA gateA 0 (selector sel ++ (abi [7]).dropLast))
+    refuses "a question with more" (send w 2000 anyoneA gateA 0 (selector sel ++ abi [7, 7]))
+  refuses "the sequence number asked with ether" (send w 2000 makerA gateA 1 (selector Sel.latest))
+  refuses "the sequence number asked with an argument" (send w 2000 anyoneA gateA 0 (selector Sel.latest ++ abi [7]))
+  refuses "an unknown selector" (send w 2000 anyoneA gateA 0 (selector 0xdeadbeef ++ abi [7]))
+  refuses "a settlement with no root" (send w 2000 anyoneA escrowA 0 (settleData t1 r1))
+  refuses "a leaf under a root not admitted" (send w 2000 anyoneA gateA 0 (openData root leaf1 0 (pathOf leaves 0)))
+  -- A root is marked when the verifier says yes, and only then.
+  refuses "a batch the verifier says no to" (send w 2000 anyoneA noGateA 0 (admitData root 1 π))
+  refuses "a sequence number of 2^64" (send w 2000 anyoneA gateA 0 (admitData root (2 ^ 64) π))
+  refuses "a batch with ether" (send w 2000 makerA gateA 1 (admitData root 1 π))
+  refuses "a batch cut short" (send w 2000 anyoneA gateA 0 ((admitData root 1 π).take 200))
+  refuses "a proof at another offset" (send w 2000 anyoneA gateA 0 (selector Sel.admitBatch ++ abi [root, 1, 128, π.length, 0] ++ π))
+  w ← does "admitBatch" (send w 2000 anyoneA gateA 0 (admitData root 1 π))
+  let marks (w : Jaune.State) := (reads w Sel.admitted root, last w, reads w OrderEscrow.Sel.known leaf1, reads w OrderEscrow.Sel.known root,
+    reads w Sel.admitted leaf1)
+  check "the root is admitted" (marks w == (1, 1, 0, 0, 0))
+  w ← does "admitBatch, again" (send w 2000 anyoneA gateA 0 (admitData root 1 π))
+  check "the batch again changes nothing" (marks w == (1, 1, 0, 0, 0))
+  -- A leaf is marked by its own path of sixteen, at an index inside the tree.
+  refuses "a settlement before the leaf is opened" (send w 2000 anyoneA escrowA 0 (settleData t1 r1))
+  refuses "a leaf at another index" (send w 2000 anyoneA gateA 0 (openData root leaf1 1 (pathOf leaves 0)))
+  refuses "an index past the tree" (send w 2000 anyoneA gateA 0 (openData root leaf1 (2 ^ depth) (pathOf leaves 0)))
+  for k in [0:depth] do
+    refuses s!"a changed sibling, level {k}" (send w 2000 anyoneA gateA 0 (openData root leaf1 0 ((pathOf leaves 0).modify k (· ^^^ 1))))
+  refuses "a path one sibling short" (send w 2000 anyoneA gateA 0 (openData root leaf1 0 (pathOf leaves 0).dropLast))
+  refuses "a path one sibling long" (send w 2000 anyoneA gateA 0 (openData root leaf1 0 (pathOf leaves 0 ++ [0])))
+  refuses "a leaf with ether" (send w 2000 makerA gateA 1 (openData root leaf1 0 (pathOf leaves 0)))
+  w ← does "proveLeaf" (send w 2000 anyoneA gateA 0 (openData root leaf1 0 (pathOf leaves 0)))
+  check "the leaf is known" (marks w == (1, 1, 1, 0, 0) && reads w OrderEscrow.Sel.known leaf2 == 0)
+  w ← does "proveLeaf, again" (send w 2000 anyoneA gateA 0 (openData root leaf1 0 (pathOf leaves 0)))
+  check "the leaf again changes nothing" (marks w == (1, 1, 1, 0, 0))
+  -- The escrow pays by the opened record alone.
+  refuses "another order's record" (send w 2000 anyoneA escrowA 0 (settleData t2 r1))
+  refuses "the other order, its leaf unopened" (send w 2000 anyoneA escrowA 0 (settleData t2 r2))
+  for i in [0:r1.length] do
+    refuses s!"a changed record, byte {i}" (send w 2000 anyoneA escrowA 0 (settleData t1 (r1.modify i (· ^^^ 1))))
+  w ← does "settle, filled" (send w 2000 anyoneA escrowA 0 (settleData t1 r1))
+  check "the payee's ether" (bal w payeeA == 1000000 && bal w escrowA == 1000000)
+  refuses "settling twice" (send w 2000 anyoneA escrowA 0 (settleData t1 r1))
+  -- Batches in any order; the gate keeps the highest number, and the highest of all shuts nobody out.
+  w ← does "admitBatch 5" (send w 2000 anyoneA gateA 0 (admitData root2 5 π))
+  w ← does "admitBatch 3, after 5" (send w 2000 anyoneA gateA 0 (admitData 77 3 π))
+  check "three roots" (reads w Sel.admitted root == 1 && reads w Sel.admitted root2 == 1 && reads w Sel.admitted 77 == 1 && last w == 5 &&
+    reads w OrderEscrow.Sel.known leaf1 == 1)
+  w ← does "admitBatch at the highest number" (send w 2000 anyoneA gateA 0 (admitData 78 (2 ^ 64 - 1) π))
+  w ← does "admitBatch after it" (send w 2000 anyoneA gateA 0 (admitData 79 4 π))
+  check "the highest number" (last w == 2 ^ 64 - 1 && reads w Sel.admitted 78 == 1 && reads w Sel.admitted 79 == 1)
+  -- Key 0 holds the number, and is a root and a leaf like any other.
+  w ← does "admitBatch, root 0" (send w 2000 anyoneA gateA 0 (admitData 0 6 π))
+  check "key 0 as a root" (reads w Sel.admitted 0 == 1 && last w == 2 ^ 64 - 1 && reads w OrderEscrow.Sel.known 0 == 0)
+  w ← does "proveLeaf, leaf 0" (send w 2000 anyoneA gateA 0 (openData root 0 2 (pathOf leaves 2)))
+  check "key 0 as a leaf" (reads w OrderEscrow.Sel.known 0 == 1 && reads w Sel.admitted 0 == 1 && last w == 2 ^ 64 - 1)
+  -- The second order, under either of its roots.
+  w ← does "proveLeaf, under the second root" (send w 2000 anyoneA gateA 0 (openData root2 leaf2 0 (pathOf [leaf2] 0)))
+  let before := bal w makerA
+  w ← does "settle, expired" (send w 2000 anyoneA escrowA 0 (settleData t2 r2))
+  check "the maker's ether" (bal w makerA == before + 1000000 && bal w escrowA == 0)
+  IO.println "all checks passed"
+  return 0
+
 end Dreggference.Evm.WhirOrderGate.Run
 
 def main : List String → IO UInt32
   | ["statement", dir] => Dreggference.Evm.WhirOrderGate.Run.statements dir
   | ["run", dir] => Dreggference.Evm.WhirOrderGate.Run.run dir
-  | _ => do IO.eprintln "usage: evm-order-gate statement|run DIR"; return 2
+  | ["dry"] => Dreggference.Evm.WhirOrderGate.Run.dry
+  | _ => do IO.eprintln "usage: evm-order-gate statement DIR | run DIR | dry"; return 2
