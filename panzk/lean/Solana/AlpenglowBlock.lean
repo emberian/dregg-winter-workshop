@@ -700,19 +700,20 @@ private def mainnetId : Bytes := hex "3edf18b21d8b10d336483fd39b8150434fb8b4e1a3
 #guard (opens 473100911 50094 mainnetId mainnet).isNone
 #guard (opens 473100911 50093 (mainnetId.set 31 0) mainnet).isNone
 
-/-- **Alpenglow with the opening is safe** over a finite list of witnesses `ws`.
-`Consensus.alpenglow` with `opensTargetIn ws` is a safe regime when succession is functional,
+/-- **Alpenglow with the opening is safe** over a finite list of witnesses `ws`: two certificates
+received under `Consensus.alpenglow` with `opensTargetIn ws` agree when succession is functional,
 every table reached has less than a fifth of its stake faulty with honest voters notarizing one
-block per slot, and no two inputs hashed for `ws` collide under 20-byte-truncated SHA-256
-(`binding`). -/
+block per slot among the two certificates' aggregates, and no two inputs hashed for `ws` collide
+under 20-byte-truncated SHA-256 (`binding`). -/
 theorem alpenglow_safe {ws : List Witness} {transition : Votor.Schedule → Votor.Schedule → Prop}
-    {held : Votor.Schedule × List Votor.Schedule}
+    {held : Votor.Schedule × List Votor.Schedule} {e e' : Votor.Certificate × Votor.Footer}
     (canonical : Votor.Canonical (Consensus.checks (opensTargetIn ws) transition))
     (safe : ¬ Dsig.CollisionIn sha20 (ws.flatMap witnessInputs))
     (discipline : ∀ b, Votor.Chain (Consensus.checks (opensTargetIn ws) transition) held.1 held.2 b →
       ∃ bad : Votor.Voter → Bool, 5 * Votor.weight ((Votor.ranks b).filter bad) < Votor.weight (Votor.ranks b) ∧
-        Votor.HonestVotes (Consensus.checks (opensTargetIn ws) transition) b bad) :
-    (Consensus.alpenglow (opensTargetIn ws) transition).Safe held :=
+        Votor.HonestVotes (Consensus.checks (opensTargetIn ws) transition) b bad
+          (e.1.signatures ++ e'.1.signatures)) :
+    (Consensus.alpenglow (opensTargetIn ws) transition).Agree held e e' :=
   Consensus.alpenglow_safe canonical (binding ws transition safe) discipline
 
 end Solana.AlpenglowBlock

@@ -34,9 +34,9 @@ and 19 (the examples after the presets).
 
 What is proved here: the uniform step count, the call counts, and that the certificate regime is
 `Solana.Consensus.signed` over this scheme, so its safety is `signed_safe` (`certificate_safe`).
-What `HonestSigners` asks of qAx (an honest key verifies at most one hash per slot) holds when an
-honest validator uses each leaf once and the one-time signature is unforgeable for a single use;
-the reduction of the latter to the hash is not stated here yet.
+What `HonestSigners` asks of qAx (among the signatures shown, an honest key verifies at most one
+hash per slot) holds when an honest validator uses each leaf once and the one-time signature is
+unforgeable for a single use; the reduction of the latter to the hash is not stated here yet.
 -/
 
 namespace Solana.QAx
@@ -363,14 +363,15 @@ def certificate (p : Params) (ks : Kinds) (key : Voter → Bytes) (votesFor : By
   signed (scheme p ks) key votesFor num den
 
 /-- **Safety of qAx certificates**: two qAx certificates for one slot finalize one hash when the
-faulty stake is below `(2 num - den)/den` of the table (20% for `3 5`) and honest voters' keys verify
-one hash per slot. `honest` is the consensus assumption with qAx's unforgeability inside it;
-`faults` is Votor's fault bound. -/
+faulty stake is below `(2 num - den)/den` of the table (20% for `3 5`) and, among their votes,
+honest voters' keys verify one hash per slot. `honest` is the consensus assumption with qAx's
+unforgeability inside it; `faults` is Votor's fault bound. -/
 theorem certificate_safe {p : Params} {ks : Kinds} {key : Voter → Bytes}
-    {votesFor : Bytes → Nat → Bytes → Prop} {num den : Nat} {s : Schedule} (bad : Voter → Bool)
+    {votesFor : Bytes → Nat → Bytes → Prop} {num den : Nat} {s : Schedule} {e e' : Consensus.Votes}
+    (bad : Voter → Bool)
     (faults : den * weight ((ranks s).filter bad) + den * weight (ranks s) < 2 * num * weight (ranks s))
-    (honest : HonestSigners (scheme p ks) key votesFor s bad) :
-    (certificate p ks key votesFor num den).Safe s :=
+    (honest : HonestSigners (scheme p ks) key votesFor s bad (e.signed ++ e'.signed)) :
+    (certificate p ks key votesFor num den).Agree s e e' :=
   signed_safe bad faults honest
 
 /-- A certificate carried as a proof: the evidence is a receipt `r` for the statement
@@ -380,22 +381,24 @@ def proved (accepts : Bytes → Nat → Bytes → List Bool → Prop) : Regime w
   Evidence := Bytes × List Bool
   Finalizes _ e slot hash := accepts e.1 slot hash e.2
 
-/-- **A proved certificate is as safe as the votes it stands for.** `sound`: an accepted receipt
-implies votes with its bitmap that finalize under `certificate`; it is the soundness of the proof of
-the verification circuit compiled from `verify` and Votor's rule, discharged by that circuit's
-theorem, not here. -/
+/-- **Two proved certificates are as safe as the votes their proofs stand for.** `ext` and `ext'`
+are the votes an extractor finds in the two receipts shown, at a statement they are accepted at;
+`sound` and `sound'`: they finalize the statement under `certificate`. That is the knowledge
+soundness of the proof of the verification circuit compiled from `verify` and Votor's rule, at these
+two receipts, discharged by that circuit's theorem (`proved_safe_of_calls`). The honest voters'
+unforgeability is said of the signatures extracted. -/
 theorem proved_safe {p : Params} {ks : Kinds} {key : Voter → Bytes}
     {votesFor : Bytes → Nat → Bytes → Prop} {num den : Nat} {s : Schedule}
-    {accepts : Bytes → Nat → Bytes → List Bool → Prop}
-    (sound : ∀ r slot hash bits, accepts r slot hash bits →
-      ∃ e : Consensus.Votes, e.bits = bits ∧ (certificate p ks key votesFor num den).Finalizes s e slot hash)
+    {accepts : Bytes → Nat → Bytes → List Bool → Prop} {e e' : Bytes × List Bool}
+    {ext ext' : Nat → Bytes → Consensus.Votes}
+    (sound : ∀ slot hash, accepts e.1 slot hash e.2 →
+      (certificate p ks key votesFor num den).Finalizes s (ext slot hash) slot hash)
+    (sound' : ∀ slot hash, accepts e'.1 slot hash e'.2 →
+      (certificate p ks key votesFor num den).Finalizes s (ext' slot hash) slot hash)
     (bad : Voter → Bool)
     (faults : den * weight ((ranks s).filter bad) + den * weight (ranks s) < 2 * num * weight (ranks s))
-    (honest : HonestSigners (scheme p ks) key votesFor s bad) :
-    (proved accepts).Safe s := by
-  intro e e' slot x y fx fy
-  obtain ⟨v, _, hv⟩ := sound e.1 slot x e.2 fx
-  obtain ⟨v', _, hv'⟩ := sound e'.1 slot y e'.2 fy
-  exact certificate_safe bad faults honest v v' slot x y hv hv'
+    (honest : ∀ slot x y, HonestSigners (scheme p ks) key votesFor s bad ((ext slot x).signed ++ (ext' slot y).signed)) :
+    (proved accepts).Agree s e e' := fun slot x y fx fy =>
+  certificate_safe bad faults (honest slot x y) slot x y (sound slot x fx) (sound' slot y fy)
 
 end Solana.QAx

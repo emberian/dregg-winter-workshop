@@ -25,10 +25,16 @@ consensus, and Solana has changed how it reaches it:
   a local event each node records from the votes it verified rather than an aggregate on the wire.
 
 So the statement is over a **regime** (`Regime`): what the receiver holds, the evidence it is
-given, and when that evidence finalizes a bank hash at a slot. `Regime.Safe` is the regime's safety
-property: two pieces of evidence for one slot finalize one hash. `finalized_binds`: under any safe
-regime, two receipts finalized at one slot from one checkpoint bind the same account changes at
-every bank, or exhibit a SHA-256 collision or a lattice relation (`Chain.chain_binds`).
+given, and when that evidence finalizes a bank hash at a slot. `Regime.Agree` is the regime's safety
+property of two pieces of evidence: for one slot they finalize one hash. `finalized_binds`: of two
+pieces of evidence that agree, two receipts finalized at one slot from one checkpoint bind the same
+account changes at every bank, or exhibit a SHA-256 collision or a lattice relation
+(`Chain.chain_binds`).
+
+Safety is said of the evidence a receiver is shown, and so is the honesty it rests on. Of every
+signature that verifies under an honest key it would be false: under Ed25519, BLS or a hash-based
+scheme a valid signature exists on every message, whether or not its key's holder ever made it,
+and a premise that every one of them names one hash per slot holds of no voter with a real key.
 
 The regimes:
 
@@ -36,7 +42,8 @@ The regimes:
   each signed message naming a slot and a bank hash (`votesFor`), by ranked voters holding at
   least `num/den` of the stake. `signed_safe` proves it safe when the faulty stake is below
   `(2 num - den)/den` of the whole and every honest voter's key verifies messages naming at most one
-  hash per slot (`HonestSigners`: the signature scheme's unforgeability plus the voting rule).
+  hash per slot among the signatures shown (`HonestSigners`: the signature scheme's unforgeability
+  plus the voting rule).
   Tower votes are `tower votesFor` (Ed25519, `Dsig.Curves.Ed25519.Accepts`, two thirds); the
   Quantumglow form is `signed ax votesFor num den` for the Ax scheme once it is specified.
 * `alpenglow opens transition`: `Votor.receive` with the BLS check the executable specification
@@ -82,10 +89,13 @@ structure Regime where
   Evidence : Type
   Finalizes : Held → Evidence → Nat → Bytes → Prop
 
-/-- The regime's safety: two pieces of evidence for one slot finalize one bank hash. -/
-def Regime.Safe (r : Regime) (held : r.Held) : Prop :=
-  ∀ (e e' : r.Evidence) (slot : Nat) (x y : Bytes),
-    r.Finalizes held e slot x → r.Finalizes held e' slot y → x = y
+/-- The regime's safety for two pieces of evidence: for one slot they finalize one bank hash. -/
+def Regime.Agree (r : Regime) (held : r.Held) (e e' : r.Evidence) : Prop :=
+  ∀ (slot : Nat) (x y : Bytes), r.Finalizes held e slot x → r.Finalizes held e' slot y → x = y
+
+theorem Regime.Agree.symm {r : Regime} {held : r.Held} {e e' : r.Evidence} (h : r.Agree held e e') :
+    r.Agree held e' e :=
+  fun slot x y fx fy => (h slot y x fy fx).symm
 
 /-- A chain receipt from the checkpoint (opened with `inner` at `s0`) to a bank hash the
 evidence finalizes at `slot`. -/
@@ -97,8 +107,8 @@ def Finalized (r : Regime) (held : r.Held) (cp : Checkpoint) (inner : Bytes) (s0
 slot from one checkpoint, with chains of equal length, remove and add the same account images at
 every bank, unless two SHA-256 inputs hashed along the two receipts collide or a lattice relation
 is exhibited. -/
-theorem finalized_binds {r : Regime} {held : r.Held} (safe : r.Safe held) {cp : Checkpoint}
-    {inner inner' : Bytes} {s0 s0' : State} {bs bs' : List Block} {e e' : r.Evidence} {slot : Nat}
+theorem finalized_binds {r : Regime} {held : r.Held} {e e' : r.Evidence} (safe : r.Agree held e e')
+    {cp : Checkpoint} {inner inner' : Bytes} {s0 s0' : State} {bs bs' : List Block} {slot : Nat}
     (left : Finalized r held cp inner s0 bs e slot)
     (right : Finalized r held cp inner' s0' bs' e' slot)
     (len : bs.length = bs'.length) :
@@ -108,7 +118,7 @@ theorem finalized_binds {r : Regime} {held : r.Held} (safe : r.Safe held) {cp : 
       ∃ k : Nat, ∃ b b' : Block, bs[k]? = some b ∧ bs'[k]? = some b' ∧ Relation b.changes b'.changes := by
   obtain ⟨x, fx, o, s, ch, hs⟩ := left
   obtain ⟨y, fy, o', s', ch', hs'⟩ := right
-  have same := safe e e' slot x y fx fy
+  have same := safe slot x y fx fy
   subst same
   rcases chain_binds o o' ch ch' len (hs.trans hs'.symm) with ⟨_, all⟩ | c | rel
   · exact .inl fun k b b' hb hb' => (all k b b' hb hb').1
@@ -144,12 +154,14 @@ def signed (scheme : Scheme) (key : Voter → Bytes) (votesFor : Bytes → Nat �
       ∀ p ∈ (select (ranks s) e.bits).zip e.signed,
         scheme.verify p.2.1 (key p.1) p.2.2 ∧ votesFor p.2.1 slot hash
 
-/-- Honest voters' keys verify messages naming at most one hash per slot: the scheme's
-unforgeability (only the key's holder signs) and the voting rule (an honest voter votes once per
-slot). The consensus assumption; nothing here discharges it. -/
+/-- Among the signed messages `shown`, those that verify under an honest voter's key name at most
+one hash per slot: the scheme's unforgeability (a signature shown that verifies under the key was
+made by its holder) and the voting rule (an honest voter votes once per slot). The consensus
+assumption; nothing here discharges it. -/
 def HonestSigners (scheme : Scheme) (key : Voter → Bytes) (votesFor : Bytes → Nat → Bytes → Prop)
-    (s : Schedule) (bad : Voter → Bool) : Prop :=
+    (s : Schedule) (bad : Voter → Bool) (shown : List (Bytes × Bytes)) : Prop :=
   ∀ v ∈ ranks s, bad v = false → ∀ (m m' sig sig' : Bytes) (slot : Nat) (x y : Bytes),
+    (m, sig) ∈ shown → (m', sig') ∈ shown →
     scheme.verify m (key v) sig → scheme.verify m' (key v) sig' →
     votesFor m slot x → votesFor m' slot y → x = y
 
@@ -163,15 +175,15 @@ theorem mem_zip_of_mem {α β : Type} :
     · obtain ⟨y, hy⟩ := mem_zip_of_mem (by simpa using h) x hx
       exact ⟨y, by simp [hy]⟩
 
-/-- **Signed votes are safe** when the faulty stake `F` of a table of stake `W` satisfies
+/-- **Two sets of signed votes agree** when the faulty stake `F` of a table of stake `W` satisfies
 `den * F + den * W < 2 * num * W` (for two thirds: `F < W / 3`) and honest voters sign one hash
-per slot. -/
+per slot among the votes of the two. -/
 theorem signed_safe {scheme : Scheme} {key : Voter → Bytes} {votesFor : Bytes → Nat → Bytes → Prop}
-    {num den : Nat} {s : Schedule} (bad : Voter → Bool)
+    {num den : Nat} {s : Schedule} {e e' : Votes} (bad : Voter → Bool)
     (faults : den * weight ((ranks s).filter bad) + den * weight (ranks s) < 2 * num * weight (ranks s))
-    (honest : HonestSigners scheme key votesFor s bad) :
-    (signed scheme key votesFor num den).Safe s := by
-  intro e e' slot x y ⟨_, _, qe, le, se⟩ ⟨_, _, qe', le', se'⟩
+    (honest : HonestSigners scheme key votesFor s bad (e.signed ++ e'.signed)) :
+    (signed scheme key votesFor num den).Agree s e e' := by
+  intro slot x y ⟨_, _, qe, le, se⟩ ⟨_, _, qe', le', se'⟩
   have common : ∃ v ∈ select (ranks s) e.bits, v ∈ select (ranks s) e'.bits ∧ bad v = false := by
     apply Classical.byContradiction
     intro none
@@ -190,7 +202,9 @@ theorem signed_safe {scheme : Scheme} {key : Voter → Bytes} {votesFor : Bytes 
   obtain ⟨⟨m', sig'⟩, hm'⟩ := mem_zip_of_mem le' v hq
   obtain ⟨vm, fm⟩ := se _ hm
   obtain ⟨vm', fm'⟩ := se' _ hm'
-  exact honest v ((Votor.onlyRanks _ _).subset hp) good m m' sig sig' slot x y vm vm' fm fm'
+  exact honest v ((Votor.onlyRanks _ _).subset hp) good m m' sig sig' slot x y
+    (List.mem_append_left _ (List.of_mem_zip hm).2) (List.mem_append_right _ (List.of_mem_zip hm').2)
+    vm vm' fm fm'
 
 /-- Slots before this one were confirmed by tower votes; Alpenglow certificates from it on
 (mainnet, measured through Helius: the last slot with on-chain bank-hash votes is 459,652,998). -/
@@ -202,10 +216,11 @@ voter (`key`), two thirds of the stake. `votesFor m slot hash`: the transaction 
 def tower (key : Voter → Bytes) (votesFor : Bytes → Nat → Bytes → Prop) : Regime :=
   signed ed25519 key votesFor 2 3
 
-/-- Tower votes are safe when less than a third of the stake is faulty. -/
+/-- Two sets of tower votes agree when less than a third of the stake is faulty. -/
 theorem tower_safe {key : Voter → Bytes} {votesFor : Bytes → Nat → Bytes → Prop} {s : Schedule}
-    (bad : Voter → Bool) (faults : 3 * weight ((ranks s).filter bad) < weight (ranks s))
-    (honest : HonestSigners ed25519 key votesFor s bad) : (tower key votesFor).Safe s :=
+    {e e' : Votes} (bad : Voter → Bool) (faults : 3 * weight ((ranks s).filter bad) < weight (ranks s))
+    (honest : HonestSigners ed25519 key votesFor s bad (e.signed ++ e'.signed)) :
+    (tower key votesFor).Agree s e e' :=
   signed_safe bad (by omega) honest
 
 /-! ## Alpenglow -/
@@ -233,16 +248,17 @@ noncomputable def alpenglow (opens : Votor.Target → Prop)
 
 /-- **Alpenglow is safe** under Votor's premises: succession is functional (`Votor.Canonical`),
 a footer opening binds its target (`Votor.Binding`), and in every table reached less than a fifth
-of the stake is faulty and honest voters notarize one block per slot (`Votor.HonestVotes`). -/
+of the stake is faulty and honest voters notarize one block per slot among the aggregates of the
+two certificates (`Votor.HonestVotes`). -/
 theorem alpenglow_safe {opens : Votor.Target → Prop} {transition : Schedule → Schedule → Prop}
-    {held : Schedule × List Schedule}
+    {held : Schedule × List Schedule} {e e' : Votor.Certificate × Votor.Footer}
     (canonical : Votor.Canonical (checks opens transition))
     (binding : Votor.Binding (checks opens transition))
     (discipline : ∀ b, Votor.Chain (checks opens transition) held.1 held.2 b →
       ∃ bad : Voter → Bool, 5 * weight ((ranks b).filter bad) < weight (ranks b) ∧
-        Votor.HonestVotes (checks opens transition) b bad) :
-    (alpenglow opens transition).Safe held := by
-  intro e e' slot x y ⟨t, rt, st, ht⟩ ⟨t', rt', st', ht'⟩
+        Votor.HonestVotes (checks opens transition) b bad (e.1.signatures ++ e'.1.signatures)) :
+    (alpenglow opens transition).Agree held e e' := by
+  intro slot x y ⟨t, rt, st, ht⟩ ⟨t', rt', st', ht'⟩
   have := Votor.unique_received_given_honest rt rt' (st.trans st'.symm) canonical binding discipline
   rw [ht, ht', this]
 
@@ -295,13 +311,14 @@ theorem alpenglowCircuit_finalizes (hE : Dsig.Bls12381.EndoG1) {opens : Votor.Ta
 stated of the BLS check `blsVerify` itself. -/
 theorem alpenglowCircuit_safe (hE : Dsig.Bls12381.EndoG1) {opens : Votor.Target → Prop}
     {transition : Schedule → Schedule → Prop} {held : Schedule × List Schedule}
+    {e e' : Votor.Certificate × Votor.Footer}
     (canonical : Votor.Canonical (checks opens transition))
     (binding : Votor.Binding (checks opens transition))
     (discipline : ∀ b, Votor.Chain (checks opens transition) held.1 held.2 b →
       ∃ bad : Voter → Bool, 5 * weight ((ranks b).filter bad) < weight (ranks b) ∧
-        Votor.HonestVotes (checks opens transition) b bad) :
-    (alpenglowCircuit opens transition).Safe held := fun e e' slot x y fx fy =>
-  alpenglow_safe canonical binding discipline e e' slot x y
+        Votor.HonestVotes (checks opens transition) b bad (e.1.signatures ++ e'.1.signatures)) :
+    (alpenglowCircuit opens transition).Agree held e e' := fun slot x y fx fy =>
+  alpenglow_safe canonical binding discipline slot x y
     (alpenglowCircuit_finalizes hE fx) (alpenglowCircuit_finalizes hE fy)
 
 /-! ## What a receiver of the BLS proofs pins

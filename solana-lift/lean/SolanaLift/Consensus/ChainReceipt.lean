@@ -73,16 +73,17 @@ theorem chain_received_roots_are_execution {sched : List (Nat × Svm.Block)} {b 
     {held : Solana.Votor.Schedule × List Solana.Votor.Schedule}
     (canonical : Solana.Votor.Canonical (Solana.Consensus.checks (Solana.AlpenglowBlock.opensTargetIn ws) transition))
     (noCollision : ¬ Dsig.CollisionIn Solana.AlpenglowBlock.sha20 (ws.flatMap Solana.AlpenglowBlock.witnessInputs))
-    (discipline : ∀ s, Solana.Votor.Chain (Solana.Consensus.checks (Solana.AlpenglowBlock.opensTargetIn ws) transition)
-        held.1 held.2 s → ∃ bad : Solana.Votor.Voter → Bool,
-        5 * Solana.Votor.weight ((Solana.Votor.ranks s).filter bad) < Solana.Votor.weight (Solana.Votor.ranks s) ∧
-          Solana.Votor.HonestVotes (Solana.Consensus.checks (Solana.AlpenglowBlock.opensTargetIn ws) transition) s bad)
     {w : Solana.AlpenglowBlock.Witness} (hw : w ∈ ws)
     {c : Solana.Votor.Certificate} {ft : Solana.Votor.Footer} {t : Solana.Votor.Target}
     (received : Solana.Votor.receive (Solana.AlpenglowBlock.runChecks w) held.1 held.2 c ft = some t)
-    {e : (Solana.Consensus.alpenglow (Solana.AlpenglowBlock.opensTargetIn ws) transition).Evidence}
+    {e : Solana.Votor.Certificate × Solana.Votor.Footer}
     (fin : (Solana.Consensus.alpenglow (Solana.AlpenglowBlock.opensTargetIn ws) transition).Finalizes held e t.slot
       (final b h os).hash)
+    (discipline : ∀ s, Solana.Votor.Chain (Solana.Consensus.checks (Solana.AlpenglowBlock.opensTargetIn ws) transition)
+        held.1 held.2 s → ∃ bad : Solana.Votor.Voter → Bool,
+        5 * Solana.Votor.weight ((Solana.Votor.ranks s).filter bad) < Solana.Votor.weight (Solana.Votor.ranks s) ∧
+          Solana.Votor.HonestVotes (Solana.Consensus.checks (Solana.AlpenglowBlock.opensTargetIn ws) transition) s bad
+            (e.1.signatures ++ c.signatures))
     {bc : BankCircuit} (leafEnds : List Word → Ends)
     (hbc : ∀ s, SlotStart bc s → RootInv (dec s).h0 (dec s).h 1 (leafEnds s))
     (res : Residual (fun _ _ _ => False) (JoinRelation joinCircuit joinPorts) L H G k p ex)
@@ -111,7 +112,7 @@ theorem chain_received_roots_are_execution {sched : List (Nat × Svm.Block)} {b 
   · obtain ⟨inner, s0, s, bs, l, o, ch, hs⟩ := all cp hcp
     exact .inr ⟨inner, s0, s, bs, l.trans len, o, ch, hs.trans ends,
       Finality.received_roots_are_execution run finished noFork₀ sig₀ size₀ within trusted canonical
-        noCollision discipline hw received fin o ch (hs.trans ends) (l.trans len)⟩
+        noCollision hw received fin discipline o ch (hs.trans ends) (l.trans len)⟩
   · exact .inl col
 
 /-- **A folded chain of whole-image slots with one certificate at its tip states Svm's
@@ -127,16 +128,17 @@ theorem chain_received_is_execution {sched : List (Nat × Svm.Block)} {b : Svm.S
     {held : Solana.Votor.Schedule × List Solana.Votor.Schedule}
     (canonical : Solana.Votor.Canonical (Solana.Consensus.checks (Solana.AlpenglowBlock.opensTargetIn ws) transition))
     (noCollision : ¬ Dsig.CollisionIn Solana.AlpenglowBlock.sha20 (ws.flatMap Solana.AlpenglowBlock.witnessInputs))
-    (discipline : ∀ s, Solana.Votor.Chain (Solana.Consensus.checks (Solana.AlpenglowBlock.opensTargetIn ws) transition)
-        held.1 held.2 s → ∃ bad : Solana.Votor.Voter → Bool,
-        5 * Solana.Votor.weight ((Solana.Votor.ranks s).filter bad) < Solana.Votor.weight (Solana.Votor.ranks s) ∧
-          Solana.Votor.HonestVotes (Solana.Consensus.checks (Solana.AlpenglowBlock.opensTargetIn ws) transition) s bad)
     {w : Solana.AlpenglowBlock.Witness} (hw : w ∈ ws)
     {c : Solana.Votor.Certificate} {ft : Solana.Votor.Footer} {t : Solana.Votor.Target}
     (received : Solana.Votor.receive (Solana.AlpenglowBlock.runChecks w) held.1 held.2 c ft = some t)
-    {e : (Solana.Consensus.alpenglow (Solana.AlpenglowBlock.opensTargetIn ws) transition).Evidence}
+    {e : Solana.Votor.Certificate × Solana.Votor.Footer}
     (fin : (Solana.Consensus.alpenglow (Solana.AlpenglowBlock.opensTargetIn ws) transition).Finalizes held e t.slot
       (final b h os).hash)
+    (discipline : ∀ s, Solana.Votor.Chain (Solana.Consensus.checks (Solana.AlpenglowBlock.opensTargetIn ws) transition)
+        held.1 held.2 s → ∃ bad : Solana.Votor.Voter → Bool,
+        5 * Solana.Votor.weight ((Solana.Votor.ranks s).filter bad) < Solana.Votor.weight (Solana.Votor.ranks s) ∧
+          Solana.Votor.HonestVotes (Solana.Consensus.checks (Solana.AlpenglowBlock.opensTargetIn ws) transition) s bad
+            (e.1.signatures ++ c.signatures))
     {bc : BankCircuit} (leafEnds : List Word → Ends)
     (hbc : ∀ s, SlotStart bc s → BankInvAt (dec s).h0 (dec s).h 1 (leafEnds s))
     (res : Residual (fun _ _ _ => False) (JoinRelation joinCircuit joinPorts) L H G k p ex)
@@ -164,9 +166,8 @@ theorem chain_received_is_execution {sched : List (Nat × Svm.Block)} {b : Svm.S
     rw [ends] at rc
     have fin' := Solana.AlpenglowBlock.run_finalizes transition hw (s := held.1) (changes := held.2) received
     exact .inr ⟨inner, s0, bs, l.trans len, rc,
-      Finality.finalized_is_execution run finished noFork₀ sig₀ size₀ within trusted
-        (Solana.AlpenglowBlock.alpenglow_safe canonical noCollision discipline) fin
-        ⟨_, fin', rc⟩ (l.trans len)⟩
+      Finality.finalized_is_execution run finished noFork₀ sig₀ size₀ within trusted fin
+        ⟨_, fin', rc⟩ (Solana.AlpenglowBlock.alpenglow_safe canonical noCollision discipline) (l.trans len)⟩
   · exact .inl col
 
 section SlotRegistration
@@ -220,16 +221,17 @@ theorem slot_chain_is_execution {sched : List (Nat × Svm.Block)} {b : Svm.SlotB
     {held : Solana.Votor.Schedule × List Solana.Votor.Schedule}
     (canonical : Solana.Votor.Canonical (Solana.Consensus.checks (Solana.AlpenglowBlock.opensTargetIn ws) transition))
     (noCollision : ¬ Dsig.CollisionIn Solana.AlpenglowBlock.sha20 (ws.flatMap Solana.AlpenglowBlock.witnessInputs))
-    (discipline : ∀ s, Solana.Votor.Chain (Solana.Consensus.checks (Solana.AlpenglowBlock.opensTargetIn ws) transition)
-        held.1 held.2 s → ∃ bad : Solana.Votor.Voter → Bool,
-        5 * Solana.Votor.weight ((Solana.Votor.ranks s).filter bad) < Solana.Votor.weight (Solana.Votor.ranks s) ∧
-          Solana.Votor.HonestVotes (Solana.Consensus.checks (Solana.AlpenglowBlock.opensTargetIn ws) transition) s bad)
     {w : Solana.AlpenglowBlock.Witness} (hw : w ∈ ws)
     {c : Solana.Votor.Certificate} {ft : Solana.Votor.Footer} {t : Solana.Votor.Target}
     (received : Solana.Votor.receive (Solana.AlpenglowBlock.runChecks w) held.1 held.2 c ft = some t)
-    {e : (Solana.Consensus.alpenglow (Solana.AlpenglowBlock.opensTargetIn ws) transition).Evidence}
+    {e : Solana.Votor.Certificate × Solana.Votor.Footer}
     (fin : (Solana.Consensus.alpenglow (Solana.AlpenglowBlock.opensTargetIn ws) transition).Finalizes held e t.slot
       (final b h os).hash)
+    (discipline : ∀ s, Solana.Votor.Chain (Solana.Consensus.checks (Solana.AlpenglowBlock.opensTargetIn ws) transition)
+        held.1 held.2 s → ∃ bad : Solana.Votor.Voter → Bool,
+        5 * Solana.Votor.weight ((Solana.Votor.ranks s).filter bad) < Solana.Votor.weight (Solana.Votor.ranks s) ∧
+          Solana.Votor.HonestVotes (Solana.Consensus.checks (Solana.AlpenglowBlock.opensTargetIn ws) transition) s bad
+            (e.1.signatures ++ c.signatures))
     {bc : BankCircuit} (leafEnds : List Word → Ends)
     (hbc : ∀ s, SlotStart bc s → RootInv (dec s).h0 (dec s).h 1 (leafEnds s))
     (perm : List UInt64 → List UInt64) {Hd O Pf : Type} (ex : Experiment A PanZk.Zkvm.CycleBase.ι)
@@ -268,7 +270,7 @@ theorem slot_chain_is_execution {sched : List (Nat × Svm.Block)} {b : Svm.SlotB
                 Solana.Root.Relation y.delta (Solana.Root.block x).delta) ∨
               Dsig.CollisionIn compChain (xs.flatMap Solana.Root.blockBlake3Inputs))) :=
   chain_received_roots_are_execution run finished noFork₀ sig₀ size₀ within trusted canonical noCollision
-    discipline hw received fin leafEnds hbc
+    hw received fin discipline leafEnds hbc
     (slot_residual perm ex P k play bk rec hmap good hs tr hjc hjp hjh hd z hsel hp2 hp4 hk2 hk4 h2 h4 hg hgj
       hreg hp hnostep ext closes)
     ok clean (fun _ h => h) hcp ends len

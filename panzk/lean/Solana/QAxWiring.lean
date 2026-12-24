@@ -636,18 +636,25 @@ theorem holdsFrom_iff (H : Bytes → Bytes) (o : Nat → Bytes) (f : Nat → Nat
       have := h (i + 1) (by omega)
       simpa [show base + (i + 1) = base + 1 + i by omega] using this
 
+/-- The calls hold with the outputs and free bytes the table's rows carry (`tableOut`, `tableFree`). -/
+theorem holdsFrom_of_table (F : KeccakState → KeccakState) (dom : UInt8) (cs : List Call)
+    (hw : ∀ c ∈ cs, CallWired c) (tin tout : Nat → Nat → Bool)
+    (hrows : KeccakRows F (callsPerms cs) tin tout) (hH : CallsEqsHold dom cs tin tout) :
+    HoldsFrom (fun m => spongeWith F m dom 32) (tableOut cs tout) (tableFree cs tin tout) cs 0 := by
+  refine (holdsFrom_iff _ _ _ cs 0).mpr fun i hi => ?_
+  have hget : cs.getD i noCall = cs[i] := by simp [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hi]
+  have := call_holds F dom cs tin tout i hi (hget ▸ hw _ (List.getElem_mem hi)) hrows hH
+  rw [hget] at this
+  simpa using this
+
 /-- **The wiring and the Keccak rows make the calls hold.** If every committed output row is `F`
 of its input row and the table satisfies the equations of every block of every call (and the calls
 copy and fix whole lanes), the calls hold under the sponge over `F` with domain byte `dom`. -/
 theorem callsHold_of_table (F : KeccakState → KeccakState) (dom : UInt8) (cs : List Call)
     (hw : ∀ c ∈ cs, CallWired c) (tin tout : Nat → Nat → Bool)
     (hrows : KeccakRows F (callsPerms cs) tin tout) (hH : CallsEqsHold dom cs tin tout) :
-    CallsHold (fun m => spongeWith F m dom 32) cs := by
-  refine ⟨tableOut cs tout, tableFree cs tin tout, (holdsFrom_iff _ _ _ cs 0).mpr fun i hi => ?_⟩
-  have hget : cs.getD i noCall = cs[i] := by simp [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hi]
-  have := call_holds F dom cs tin tout i hi (hget ▸ hw _ (List.getElem_mem hi)) hrows hH
-  rw [hget] at this
-  simpa using this
+    CallsHold (fun m => spongeWith F m dom 32) cs :=
+  ⟨_, _, holdsFrom_of_table F dom cs hw tin tout hrows hH⟩
 
 /-! ## The scheme's sponges -/
 
@@ -823,11 +830,19 @@ theorem certCalls_wired (p : Params) (hp : p.Wired) (ks : Kinds) (msg : Bytes) :
 
 /-! ## The certificate -/
 
-/-- **What a certificate proof establishes about its table**: an accepted receipt for
-`(slot, hash, bits)` gives Votor's threshold over the schedule's stakes and, for the calls laid out
-for the included voters' keys with some hints, a table of permutation rows that are `F`'s
-(`KeccakRows`, `F` the scheme's permutation) and satisfy the equations of every block of every call
-(`CallsEqsHold`, at the scheme's domain byte).
+/-- What an extractor finds in a certificate proof at a statement: the hints and the table's input
+and output rows. -/
+structure CertTable where
+  hints : List (Option Bytes)
+  tin : Nat → Nat → Bool
+  tout : Nat → Nat → Bool
+
+/-- **What a certificate proof establishes about its table**, of the receipt `r` with the bitmap
+`bits` and the table `w slot hash` an extractor finds in it: accepted for `(slot, hash, bits)`, it
+gives Votor's threshold over the schedule's stakes and, for the calls laid out for the included
+voters' keys with the table's hints, permutation rows that are `F`'s (`KeccakRows`, `F` the scheme's
+permutation) and satisfy the equations of every block of every call (`CallsEqsHold`, at the scheme's
+domain byte). It is said of a receipt shown, as `CertCircuitSound` is.
 
 Who discharges each part: the threshold is `dsig_agg::qax::CertStatement::check` on the public
 roster; `KeccakRows` is the Keccak-GKR over the committed boundary table and its opening;
@@ -837,32 +852,49 @@ absorbed the statement digest (`hash_leaf` of `CertStatement::encode`: parameter
 threshold, roster commitment, message, bitmap) and the hints, of which the calls are a function
 (`certCalls`). The sumcheck's and the opening's soundness errors are outside this statement. -/
 def CertTableSound (p : Params) (ks : Kinds) (key : Voter → Bytes) (kind num den : Nat) (s : Schedule)
-    (accepts : Bytes → Nat → Bytes → List Bool → Prop) : Prop :=
-  ∀ r slot hash bits, accepts r slot hash bits →
+    (accepts : Bytes → Nat → Bytes → List Bool → Prop) (r : Bytes) (bits : List Bool)
+    (w : Nat → Bytes → CertTable) : Prop :=
+  ∀ slot hash, accepts r slot hash bits →
     bits.length ≤ (ranks s).length ∧ 0 < weight (ranks s) ∧
       num * weight (ranks s) ≤ den * weight (select (ranks s) bits) ∧
-      ∃ hints cs, certCalls p ks (message kind slot hash) ((select (ranks s) bits).map key) hints 0 = some cs ∧
-        ∃ tin tout, KeccakRows p.hash.perm (callsPerms cs) tin tout ∧ CallsEqsHold p.hash.dom cs tin tout
+      ∃ cs, certCalls p ks (message kind slot hash) ((select (ranks s) bits).map key) (w slot hash).hints 0 = some cs ∧
+        KeccakRows p.hash.perm (callsPerms cs) (w slot hash).tin (w slot hash).tout ∧
+          CallsEqsHold p.hash.dom cs (w slot hash).tin (w slot hash).tout
 
-/-- **The table obligations discharge `CertCircuitSound`**: the calls of an accepted receipt hold
-under the scheme's sponge (`callsHold_of_table`, the layout wired by `certCalls_wired`). -/
+/-- The witness of the calls that a table carries: its hints, and the outputs and free bytes of its
+rows for the calls those hints lay out. -/
+def tableWit (p : Params) (ks : Kinds) (key : Voter → Bytes) (kind : Nat) (s : Schedule) (bits : List Bool)
+    (w : Nat → Bytes → CertTable) (slot : Nat) (hash : Bytes) : CertWit :=
+  let cs := (certCalls p ks (message kind slot hash) ((select (ranks s) bits).map key) (w slot hash).hints 0).getD []
+  ⟨(w slot hash).hints, tableOut cs (w slot hash).tout, tableFree cs (w slot hash).tin (w slot hash).tout⟩
+
+/-- **The table obligations discharge `CertCircuitSound`**: the calls of a receipt shown hold
+under the scheme's sponge with the table's rows (`holdsFrom_of_table`, the layout wired by
+`certCalls_wired`). -/
 theorem certCircuitSound_of_table {p : Params} {ks : Kinds} {key : Voter → Bytes} {kind num den : Nat}
-    {s : Schedule} {accepts : Bytes → Nat → Bytes → List Bool → Prop} (hp : p.Wired)
-    (h : CertTableSound p ks key kind num den s accepts) : CertCircuitSound p ks key kind num den s accepts := by
-  intro r slot hash bits ha
-  obtain ⟨hlen, hpos, hq, hints, cs, hcs, tin, tout, hrows, hH⟩ := h r slot hash bits ha
-  refine ⟨hlen, hpos, hq, hints, cs, hcs, ?_⟩
+    {s : Schedule} {accepts : Bytes → Nat → Bytes → List Bool → Prop} {r : Bytes} {bits : List Bool}
+    {w : Nat → Bytes → CertTable} (hp : p.Wired)
+    (h : CertTableSound p ks key kind num den s accepts r bits w) :
+    CertCircuitSound p ks key kind num den s accepts r bits (tableWit p ks key kind s bits w) := by
+  intro slot hash ha
+  obtain ⟨hlen, hpos, hq, cs, hcs, hrows, hH⟩ := h slot hash ha
+  refine ⟨hlen, hpos, hq, cs, hcs, ?_⟩
+  simp only [tableWit, hcs, Option.getD_some]
   rw [Hash.eval_eq_sponge]
-  exact callsHold_of_table _ _ cs (certCalls_wired p hp ks _ _ hints 0 cs hcs) tin tout hrows hH
+  exact holdsFrom_of_table _ _ cs (certCalls_wired p hp ks _ _ _ 0 cs hcs) _ _ hrows hH
 
-/-- **A qAx certificate proof is as safe as the votes it stands for**, given the table obligations
-of its receipts (`CertTableSound`). -/
+/-- **Two qAx certificate proofs are as safe as the votes they stand for**, given the table
+obligations of each (`CertTableSound`); the votes are the signatures their tables' calls carry. -/
 theorem proved_safe_of_table {p : Params} {ks : Kinds} {key : Voter → Bytes} {kind num den : Nat}
-    {s : Schedule} {accepts : Bytes → Nat → Bytes → List Bool → Prop} (hp : p.Wired)
-    (table : CertTableSound p ks key kind num den s accepts) (bad : Voter → Bool)
+    {s : Schedule} {accepts : Bytes → Nat → Bytes → List Bool → Prop} {e e' : Bytes × List Bool}
+    {w w' : Nat → Bytes → CertTable} (hp : p.Wired)
+    (table : CertTableSound p ks key kind num den s accepts e.1 e.2 w)
+    (table' : CertTableSound p ks key kind num den s accepts e'.1 e'.2 w') (bad : Voter → Bool)
     (faults : den * weight ((ranks s).filter bad) + den * weight (ranks s) < 2 * num * weight (ranks s))
-    (honest : HonestSigners (scheme p ks) key (votesAs kind) s bad) :
-    (proved accepts).Safe s :=
-  proved_safe_of_calls (certCircuitSound_of_table hp table) bad faults honest
+    (honest : ∀ slot x y, HonestSigners (scheme p ks) key (votesAs kind) s bad
+      ((witVotes p ks key kind s e.2 (tableWit p ks key kind s e.2 w) slot x).signed ++
+        (witVotes p ks key kind s e'.2 (tableWit p ks key kind s e'.2 w') slot y).signed)) :
+    (proved accepts).Agree s e e' :=
+  proved_safe_of_calls (certCircuitSound_of_table hp table) (certCircuitSound_of_table hp table') bad faults honest
 
 end Solana.QAx

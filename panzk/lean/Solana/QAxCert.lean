@@ -14,12 +14,13 @@ chain's steps, the leaf, and the path to the voter's root (fixed to the key's ro
 `CallsHold H cs o f` is what the wiring and the sponge give a receiver: outputs `o` of every call
 and free bytes `f` (call, segment) of the declared lengths, every output `H` of its call's
 message, every fixed digest a prefix of its output. `qaxCalls_sound` proves that calls holding
-under the scheme's own sponge give a signature `verify` accepts; `certCalls_sound` does the same
-for every included voter of a certificate, and `proved_safe_of_calls` instantiates
-`Solana.QAx.proved_safe` with it.
+under the scheme's own sponge give the signature `voteSig` (read from the free bytes), which
+`verify` accepts; `certCalls_sound` does the same for every included voter of a certificate
+(`certSigs`), and `proved_safe_of_calls` instantiates `Solana.QAx.proved_safe` with it, the votes
+extracted from a receipt being those signatures (`certVotes`).
 
-What remains for the circuit is `CertCircuitSound`: an accepted receipt gives calls that hold
-under the sponge. `Solana.QAxWiring` discharges it (`certCircuitSound_of_table`) from what the
+What remains for the circuit is `CertCircuitSound`: a receipt shown, at a statement it is
+accepted at, has calls that hold under the sponge with the witness an extractor finds in it. `Solana.QAxWiring` discharges it (`certCircuitSound_of_table`) from what the
 proof establishes about its table (`CertTableSound`): every committed output row is the
 permutation of its input row (the Keccak-GKR), and the table satisfies the equations
 `blockInfo` that the wiring sumcheck reads off the calls (`callsHold_of_table`, the
@@ -496,11 +497,19 @@ theorem full_vote_sound (p : Params) (ks : Kinds) (msg key d : Bytes) (base : Na
     rw [Nat.add_mul]; omega
   · rw [hclimb, hroot]
 
-/-- **Calls laid out for a vote, holding under the scheme's sponge, give a signature `verify`
-accepts** for that message under that key. -/
+/-- The signature the calls of a vote carry in their free bytes `f`, as `qaxCalls` lays them out. -/
+def voteSig (p : Params) (ks : Kinds) (msg key : Bytes) (hint : Option Bytes) (base : Nat)
+    (f : Nat → Nat → Bytes) : Bytes :=
+  match ks.zeroBit (msg.headD 0).toNat, hint with
+  | true, none => zeroSig p msg base f
+  | false, some d => fullSig p msg key d base f
+  | _, _ => []
+
+/-- **Calls laid out for a vote, holding under the scheme's sponge, carry a signature `verify`
+accepts** for that message under that key (`voteSig`). -/
 theorem qaxCalls_sound (p : Params) (ks : Kinds) (msg key : Bytes) (hint : Option Bytes) (base : Nat)
     (cs : List Call) (hcs : qaxCalls p ks msg key hint base = some cs) (o : Nat → Bytes) (f : Nat → Nat → Bytes)
-    (h : HoldsFrom p.hash.eval o f cs base) : ∃ sig, verify p ks msg key sig = true := by
+    (h : HoldsFrom p.hash.eval o f cs base) : verify p ks msg key (voteSig p ks msg key hint base f) = true := by
   unfold qaxCalls at hcs
   split at hcs
   · next hg =>
@@ -510,12 +519,14 @@ theorem qaxCalls_sound (p : Params) (ks : Kinds) (msg key : Bytes) (hint : Optio
     · split at hcs
       · next hd =>
         cases hcs
-        exact ⟨_, full_vote_sound p ks msg key d base o f hkey hmsg hkind hleaf hleaf32 hb hd.1 hd.2 h⟩
+        simp only [voteSig, hb]
+        exact full_vote_sound p ks msg key d base o f hkey hmsg hkind hleaf hleaf32 hb hd.1 hd.2 h
       · simp at hcs
     · split at hcs
       · next hm =>
         cases hcs
-        exact ⟨_, zero_vote_sound p ks msg key base o f hkey hm hkind hleaf hleaf32 hb h⟩
+        simp only [voteSig, hb]
+        exact zero_vote_sound p ks msg key base o f hkey hm hkind hleaf hleaf32 hb h
       · simp at hcs
     · simp at hcs
   · simp at hcs
@@ -535,13 +546,24 @@ def certCalls (p : Params) (ks : Kinds) (msg : Bytes) : List Bytes → List (Opt
       | some rest => some (cs ++ rest)
   | _, _, _ => none
 
-/-- Calls laid out for a certificate and holding give every included voter a signature
-`verify` accepts, in order. -/
+/-- The signatures the calls of a certificate carry in their free bytes `f`, one per key, in order. -/
+def certSigs (p : Params) (ks : Kinds) (msg : Bytes) (f : Nat → Nat → Bytes) :
+    List Bytes → List (Option Bytes) → Nat → List Bytes
+  | [], _, _ => []
+  | _ :: _, [], _ => []
+  | key :: keys, h :: hs, base =>
+    match qaxCalls p ks msg key h base with
+    | none => []
+    | some cs => voteSig p ks msg key h base f :: certSigs p ks msg f keys hs (base + cs.length)
+
+/-- Calls laid out for a certificate and holding give every included voter the signature they
+carry (`certSigs`), which `verify` accepts, in order. -/
 theorem certCalls_sound (p : Params) (ks : Kinds) (msg : Bytes) (o : Nat → Bytes) (f : Nat → Nat → Bytes) :
     ∀ (keys : List Bytes) (hints : List (Option Bytes)) (base : Nat) (cs : List Call),
       certCalls p ks msg keys hints base = some cs → HoldsFrom p.hash.eval o f cs base →
-      ∃ sigs : List Bytes, sigs.length = keys.length ∧ ∀ q ∈ keys.zip sigs, verify p ks msg q.1 q.2 = true
-  | [], [], _, _, _, _ => ⟨[], rfl, by simp⟩
+      (certSigs p ks msg f keys hints base).length = keys.length ∧
+        ∀ q ∈ keys.zip (certSigs p ks msg f keys hints base), verify p ks msg q.1 q.2 = true
+  | [], [], _, _, _, _ => ⟨by simp [certSigs], by simp⟩
   | key :: keys, h :: hs, base, cs, hc, hh => by
     simp only [certCalls] at hc
     split at hc
@@ -552,9 +574,10 @@ theorem certCalls_sound (p : Params) (ks : Kinds) (msg : Bytes) (o : Nat → Byt
       · next rest hrest =>
         cases hc
         rw [holdsFrom_append] at hh
-        obtain ⟨sig, hsig⟩ := qaxCalls_sound p ks msg key h base one hone o f hh.1
-        obtain ⟨sigs, hl, hv⟩ := certCalls_sound p ks msg o f keys hs _ rest hrest hh.2
-        refine ⟨sig :: sigs, by simp [hl], ?_⟩
+        have hsig := qaxCalls_sound p ks msg key h base one hone o f hh.1
+        obtain ⟨hl, hv⟩ := certCalls_sound p ks msg o f keys hs _ rest hrest hh.2
+        simp only [certSigs, hone]
+        refine ⟨by simp [hl], ?_⟩
         intro q hq
         simp only [List.zip_cons_cons, List.mem_cons] at hq
         rcases hq with rfl | hq
@@ -581,19 +604,28 @@ theorem mem_zip_map {vs : List Voter} {key : Voter → Bytes} {msg : Bytes} :
       · exact ⟨rfl, Or.inl ⟨rfl, rfl⟩⟩
       · exact (ih h).imp id Or.inr
 
+/-- The votes that the calls of a certificate for `(slot, hash, bits)` carry with the hints `hints` and
+the free bytes `f`: the included voters' signatures `certSigs` on the kind-`kind` message. -/
+def certVotes (p : Params) (ks : Kinds) (key : Voter → Bytes) (kind : Nat) (s : Schedule) (slot : Nat)
+    (hash : Bytes) (bits : List Bool) (hints : List (Option Bytes)) (f : Nat → Nat → Bytes) : Votes :=
+  ⟨bits, (certSigs p ks (message kind slot hash) f ((select (ranks s) bits).map key) hints 0).map
+    fun sg => (message kind slot hash, sg)⟩
+
 /-- **A certificate from calls**: the public checks of the threshold and calls laid out for the
-included voters that hold under the sponge give votes with that bitmap that finalize under
-`certificate`. -/
+included voters that hold under the sponge with the free bytes `f` give the votes they carry
+(`certVotes`), which finalize under `certificate`. -/
 theorem certificate_of_calls {p : Params} {ks : Kinds} {key : Voter → Bytes} {num den kind : Nat}
     {s : Schedule} (slot : Nat) (hash : Bytes) (bits : List Bool) (hints : List (Option Bytes))
     (cs : List Call) (hlen : bits.length ≤ (ranks s).length) (hpos : 0 < weight (ranks s))
     (hq : num * weight (ranks s) ≤ den * weight (select (ranks s) bits))
     (hcs : certCalls p ks (message kind slot hash) ((select (ranks s) bits).map key) hints 0 = some cs)
-    (hold : CallsHold p.hash.eval cs) :
-    ∃ e : Votes, e.bits = bits ∧ (certificate p ks key (votesAs kind) num den).Finalizes s e slot hash := by
-  obtain ⟨o, f, hh⟩ := hold
-  obtain ⟨sigs, hl, hv⟩ := certCalls_sound p ks _ o f _ hints 0 cs hcs hh
-  refine ⟨⟨bits, sigs.map fun sg => (message kind slot hash, sg)⟩, rfl, ?_⟩
+    {o : Nat → Bytes} {f : Nat → Nat → Bytes} (hh : HoldsFrom p.hash.eval o f cs 0) :
+    (certificate p ks key (votesAs kind) num den).Finalizes s (certVotes p ks key kind s slot hash bits hints f) slot hash := by
+  obtain ⟨hl, hv⟩ := certCalls_sound p ks _ o f _ hints 0 cs hcs hh
+  show (certificate p ks key (votesAs kind) num den).Finalizes s
+    ⟨bits, (certSigs p ks (message kind slot hash) f ((select (ranks s) bits).map key) hints 0).map
+      fun sg => (message kind slot hash, sg)⟩ slot hash
+  generalize certSigs p ks (message kind slot hash) f ((select (ranks s) bits).map key) hints 0 = sigs at hl hv ⊢
   unfold certificate signed
   refine ⟨hlen, hpos, hq, ?_, ?_⟩
   · rw [List.length_map, hl, List.length_map]
@@ -603,34 +635,59 @@ theorem certificate_of_calls {p : Params} {ks : Kinds} {key : Voter → Bytes} {
   have hvk : verify p ks (message kind slot hash) (key v) sg = true := hv (key v, sg) hk
   exact ⟨hvk, rfl⟩
 
-/-- **What a certificate proof must establish**: an accepted receipt for `(slot, hash, bits)`
-gives Votor's threshold over the schedule's stakes (`bits` no longer than the ranks, positive
-total, `num * total <= den * signed`; the verifier checks these on the public roster) and calls
-laid out for the included voters' keys, with some hints, that hold under the scheme's sponge.
+/-- What an extractor finds in a certificate proof at a statement: the hints, and the outputs and
+free bytes of the calls. -/
+structure CertWit where
+  hints : List (Option Bytes)
+  out : Nat → Bytes
+  free : Nat → Nat → Bytes
+
+/-- **What a certificate proof must establish**, of the receipt `r` with the bitmap `bits` and
+the witness `w slot hash` an extractor finds in it: accepted for `(slot, hash, bits)`, it gives
+Votor's threshold over the schedule's stakes (`bits` no longer than the ranks, positive total,
+`num * total <= den * signed`; the verifier checks these on the public roster) and calls laid out
+for the included voters' keys, with the witness's hints, that hold under the scheme's sponge with
+the witness's outputs and free bytes.
+
+It is said of a receipt shown. Of every receipt the verifier would accept it is false of any proof
+shorter than its witness, which accepts proofs of false statements that nobody finds.
 
 Who discharges it: the threshold is `dsig_agg::qax::CertStatement::check`; the calls holding is
 `Solana.QAx.certCircuitSound_of_table` from the table obligations `CertTableSound` (the
 Keccak-GKR rows and the wiring sumcheck over the calls' block equations, its point drawn after
 the transcript absorbed the statement digest and the hints). -/
 def CertCircuitSound (p : Params) (ks : Kinds) (key : Voter → Bytes) (kind num den : Nat) (s : Schedule)
-    (accepts : Bytes → Nat → Bytes → List Bool → Prop) : Prop :=
-  ∀ r slot hash bits, accepts r slot hash bits →
+    (accepts : Bytes → Nat → Bytes → List Bool → Prop) (r : Bytes) (bits : List Bool)
+    (w : Nat → Bytes → CertWit) : Prop :=
+  ∀ slot hash, accepts r slot hash bits →
     bits.length ≤ (ranks s).length ∧ 0 < weight (ranks s) ∧
       num * weight (ranks s) ≤ den * weight (select (ranks s) bits) ∧
-      ∃ hints cs, certCalls p ks (message kind slot hash) ((select (ranks s) bits).map key) hints 0 = some cs ∧
-        CallsHold p.hash.eval cs
+      ∃ cs, certCalls p ks (message kind slot hash) ((select (ranks s) bits).map key) (w slot hash).hints 0 = some cs ∧
+        HoldsFrom p.hash.eval (w slot hash).out (w slot hash).free cs 0
 
-/-- **A qAx certificate proof is as safe as the votes it stands for**, given what its circuit
-must establish (`CertCircuitSound`): `proved_safe` with its `sound` hypothesis discharged by
-`qaxCalls_sound`. -/
+/-- The votes a receipt with the bitmap `bits` stands for, with the witness `w` extracted from it. -/
+def witVotes (p : Params) (ks : Kinds) (key : Voter → Bytes) (kind : Nat) (s : Schedule) (bits : List Bool)
+    (w : Nat → Bytes → CertWit) (slot : Nat) (hash : Bytes) : Votes :=
+  certVotes p ks key kind s slot hash bits (w slot hash).hints (w slot hash).free
+
+/-- **Two qAx certificate proofs are as safe as the votes they stand for**, given what their
+circuit must establish of each (`CertCircuitSound`): `proved_safe` with its `sound` hypotheses
+discharged by `certificate_of_calls`, the votes extracted being the signatures the calls carry. -/
 theorem proved_safe_of_calls {p : Params} {ks : Kinds} {key : Voter → Bytes} {kind num den : Nat}
-    {s : Schedule} {accepts : Bytes → Nat → Bytes → List Bool → Prop}
-    (circuit : CertCircuitSound p ks key kind num den s accepts) (bad : Voter → Bool)
+    {s : Schedule} {accepts : Bytes → Nat → Bytes → List Bool → Prop} {e e' : Bytes × List Bool}
+    {w w' : Nat → Bytes → CertWit}
+    (circuit : CertCircuitSound p ks key kind num den s accepts e.1 e.2 w)
+    (circuit' : CertCircuitSound p ks key kind num den s accepts e'.1 e'.2 w') (bad : Voter → Bool)
     (faults : den * weight ((ranks s).filter bad) + den * weight (ranks s) < 2 * num * weight (ranks s))
-    (honest : HonestSigners (scheme p ks) key (votesAs kind) s bad) :
-    (proved accepts).Safe s :=
-  proved_safe (fun r slot hash bits h => by
-    obtain ⟨hlen, hpos, hq, hints, cs, hcs, hold⟩ := circuit r slot hash bits h
-    exact certificate_of_calls slot hash bits hints cs hlen hpos hq hcs hold) bad faults honest
+    (honest : ∀ slot x y, HonestSigners (scheme p ks) key (votesAs kind) s bad
+      ((witVotes p ks key kind s e.2 w slot x).signed ++ (witVotes p ks key kind s e'.2 w' slot y).signed)) :
+    (proved accepts).Agree s e e' :=
+  proved_safe (ext := witVotes p ks key kind s e.2 w) (ext' := witVotes p ks key kind s e'.2 w')
+    (fun slot hash h => by
+      obtain ⟨hlen, hpos, hq, cs, hcs, hold⟩ := circuit slot hash h
+      exact certificate_of_calls slot hash e.2 _ cs hlen hpos hq hcs hold)
+    (fun slot hash h => by
+      obtain ⟨hlen, hpos, hq, cs, hcs, hold⟩ := circuit' slot hash h
+      exact certificate_of_calls slot hash e'.2 _ cs hlen hpos hq hcs hold) bad faults honest
 
 end Solana.QAx

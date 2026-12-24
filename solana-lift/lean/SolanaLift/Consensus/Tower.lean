@@ -65,13 +65,13 @@ authorized key, two thirds of the stake (`Solana.Consensus.tower`). -/
 def tower (key : Solana.Votor.Voter → Bytes) : Solana.Consensus.Regime :=
   Solana.Consensus.tower key votesFor
 
-/-- **Tower votes decoded by Svm are safe** when less than a third of the stake is faulty and
-honest voters sign one hash per slot (`Solana.Consensus.tower_safe`). -/
-theorem tower_safe {key : Solana.Votor.Voter → Bytes} {s : Solana.Votor.Schedule}
+/-- **Two sets of tower votes decoded by Svm agree** when less than a third of the stake is faulty
+and, among their votes, honest voters sign one hash per slot (`Solana.Consensus.tower_safe`). -/
+theorem tower_safe {key : Solana.Votor.Voter → Bytes} {s : Solana.Votor.Schedule} {e e' : Solana.Consensus.Votes}
     (bad : Solana.Votor.Voter → Bool)
     (faults : 3 * Solana.Votor.weight ((Solana.Votor.ranks s).filter bad) < Solana.Votor.weight (Solana.Votor.ranks s))
-    (honest : Solana.Consensus.HonestSigners Solana.Consensus.ed25519 key votesFor s bad) :
-    (tower key).Safe s :=
+    (honest : Solana.Consensus.HonestSigners Solana.Consensus.ed25519 key votesFor s bad (e.signed ++ e'.signed)) :
+    (tower key).Agree s e e' :=
   Solana.Consensus.tower_safe bad faults honest
 
 /-! ## A mainnet vote -/
