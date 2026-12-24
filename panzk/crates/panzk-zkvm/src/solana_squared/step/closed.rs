@@ -12,7 +12,8 @@
 //! And what a key says (Lean `Says`). The step's own region reads the one-time signature of a leg. Here are a leg under a key of several one-time keys, as many of
 //! which sign as the key asks ([`key_of_several`]); the present key's consent to a change of key, by its signature or by those of its several ([`consent_of`] is what
 //! they sign: the claim with the instance, [`seal`]); and a floor that is a list of the keys an account may have ([`KeyList`]), in which the next key is shown at its
-//! place. [`Closed::of`] names the first claim that is of none of these; such a batch is settled with its claims.
+//! place. And a leg under a key that is a program ([`program`]): the lane of that program runs it on the leg and on a message that stays here.
+//! [`Closed::of`] names the first claim that is of none of these; such a batch is settled with its claims.
 
 use std::sync::OnceLock;
 
@@ -30,6 +31,11 @@ use crate::solana_slot::partial_zk::SPL_TOKEN_PROGRAM_ID;
 use crate::solana_squared::evidence::{StepChain, step_account};
 use crate::solana_squared::{Account, Digest, VkAccount};
 
+#[path = "closed_program.rs"]
+pub mod program;
+
+use program::{Hint, Lane, ProgramKey};
+
 const CLOSED_SEMSTATE: &[u8] = include_bytes!("../../../artifacts/sem_vm/solana_squared_closed_step.semstate");
 
 /// The program, as Lean emits it.
@@ -44,7 +50,7 @@ pub fn closed_book() -> &'static SemVmProgram {
 
 /// Lean `feeW`.
 pub const FEE: u64 = 5_000;
-/// Lean `rEnd`, `rSent`, `rPaid`, `rConsent`, `rFloor`, `rLeg`, `rAgreed`.
+/// Lean `rEnd`, `rSent`, `rPaid`, `rConsent`, `rFloor`, `rLeg`, `rAgreed`; and `rProg`, the lane of the first program.
 const END: u64 = 20;
 const SENT: u64 = 21;
 const PAID: u64 = 22;
@@ -52,6 +58,7 @@ const CONSENT: u64 = 23;
 const LISTED: u64 = 24;
 const LEG: u64 = 25;
 const AGREED: u64 = 26;
+const PROGRAM: u64 = 28;
 /// Lean `listDepth`.
 pub const LIST_DEPTH: usize = 10;
 /// The words of the header that have where the claims' tape is and where the instance's opening: cell `9`.
@@ -233,6 +240,11 @@ pub enum Shown {
     Several { threshold: u64, members: Vec<(Root, Option<Signature>)> },
     /// A floor that lists keys: the list's root, the key's place in it and the siblings there ([`KeyList::shows`]).
     Listed { root: Root, place: u64, path: Vec<Root> },
+    /// A leg under a key that is a program: the key, the message the program takes the leg on, and the signatures it asks for.
+    Program { key: ProgramKey, message: Vec<Root>, signatures: Vec<Signature> },
+    /// The same, of a leg that the program refuses: what its lane would be told.
+    #[cfg(test)]
+    Told { key: ProgramKey, message: Vec<Root>, signatures: Vec<Signature> },
 }
 
 impl From<Order> for Shown {
@@ -247,6 +259,10 @@ struct Lanes {
     tape: Vec<u64>,
     far: Vec<Root>,
     refs: Vec<usize>,
+    /// Cells kept after the digests, the words of the tape that point to them, and their own words that point to digests.
+    cells: Vec<[u64; 2]>,
+    to_cells: Vec<usize>,
+    from_cells: Vec<(usize, usize)>,
 }
 
 impl Lanes {
@@ -277,6 +293,45 @@ impl Lanes {
         }
     }
 
+    /// A cell kept after the digests, each of whose words is a number or points to digests.
+    fn cell(&mut self, words: [Result<u64, &[Root]>; 2]) {
+        let at = self.cells.len();
+        let mut word = |(w, x): (usize, Result<u64, &[Root]>)| match x {
+            Ok(n) => n,
+            Err(l) => {
+                self.from_cells.push((at, w));
+                self.far.extend(l);
+                (self.far.len() - l.len()) as u64
+            }
+        };
+        let [a, b] = words;
+        let cell = [word((0, a)), word((1, b))];
+        self.cells.push(cell);
+    }
+
+    /// What the lane of a program reads of a leg: the table of its tapes, and its hints. The tape's two words point to them.
+    fn program(&mut self, lane: &Lane) {
+        self.to_cells.extend([self.tape.len(), self.tape.len() + 1]);
+        self.tape.extend([self.cells.len() as u64, (self.cells.len() + lane.tapes.len()) as u64]);
+        // A tape without words is where the next digest is kept, or the first of these cells: an address of the arena, which nothing is read from.
+        lane.tapes.iter().for_each(|t| self.cell([Err(&t[..]), Ok(t.len() as u64)]));
+        for hint in &lane.hints {
+            match hint {
+                Hint::Words(a, b) => self.cell([Ok(*a), Ok(*b)]),
+                Hint::Signature(i) => self.cell([Err(&lane.signatures[*i].shown[..]), Err(&lane.signatures[*i].path[..])]),
+            }
+        }
+    }
+
+    /// The lane of a leg under the key `by`, which is a program, and what that lane reads.
+    fn program_leg(&mut self, leg: &Claim, by: &ProgramKey, lane: &Lane) -> Option<()> {
+        let Claim::Leg { tx, key, commitment, moves, before, vk, nonce, slot } = leg else { return None };
+        let [lamports, asset, amount, _] = moves.words();
+        self.tape.extend([&[PROGRAM + by.program as u64, 0, 0, 0][..], tx, key, commitment, &[lamports, asset, amount, by.asset], before, vk, &[*nonce, *slot]].concat());
+        self.program(lane);
+        Some(())
+    }
+
     /// The lane of `claim`, which `shown` shows. `None` for a claim that the program does not check so.
     fn claim(&mut self, claim: &Claim, shown: &Shown, names: &Opening) -> Option<()> {
         match (claim, shown) {
@@ -294,6 +349,15 @@ impl Lanes {
                 let counts = [*nonce, *slot, *threshold, members.len() as u64];
                 self.tape.extend([&[LEG, 0, 0, 0][..], tx, key, commitment, &[lamports, asset, amount, 0], before, vk, &counts].concat());
                 self.members(*threshold, members);
+            }
+            #[cfg(test)]
+            (Claim::Leg { before, commitment, moves, .. }, Shown::Told { key: by, message, signatures }) => {
+                let lane = Lane::told(by, before, commitment, &claim.digest(&names.instance())?, moves, message, signatures, true)?;
+                self.program_leg(claim, by, &lane)?;
+            }
+            (Claim::Leg { before, commitment, moves, vk, .. }, Shown::Program { key: by, message, signatures }) if by.vk() == Some(*vk) => {
+                let lane = Lane::of(by, before, commitment, &claim.digest(&names.instance())?, moves, message, signatures)?;
+                self.program_leg(claim, by, &lane)?;
             }
             (Claim::Floor { floor, vk }, Shown::Listed { root, place, path }) if path.len() == LIST_DEPTH => {
                 self.tape.extend([&[LISTED, 0, 0, 0][..], floor, vk, root, &[*place]].concat());
@@ -315,6 +379,10 @@ pub struct Closed {
     tape: Vec<u64>,
     far: Vec<Root>,
     refs: Vec<usize>,
+    /// Cells after the digests, the words of the tape that point to them, and their words that point to digests.
+    cells: Vec<[u64; 2]>,
+    to_cells: Vec<usize>,
+    from_cells: Vec<(usize, usize)>,
 }
 
 /// Lamports of an account of the System program without data.
@@ -391,11 +459,12 @@ impl Closed {
         }
         let mut lanes = Lanes::default();
         for (i, (c, s)) in batch.claims.iter().zip(shown).enumerate() {
-            let what = "a transfer that the queue ordered, a leg or a change of key that the key says, or a key that the floor lists";
+            let what = "a transfer that the queue ordered, a leg or a change of key that the key says, a leg that the program its key is takes, or a key that the floor lists";
             lanes.claim(c, s, &names).ok_or_else(|| format!("claim {i} is not one that the program checks: {what}"))?;
         }
         lanes.tape.extend([END, 0, 0, 0]);
-        Ok(Closed { batch, names, tape: lanes.tape, far: lanes.far, refs: lanes.refs })
+        let Lanes { tape, far, refs, cells, to_cells, from_cells } = lanes;
+        Ok(Closed { batch, names, tape, far, refs, cells, to_cells, from_cells })
     }
 
     pub fn ledger(&self) -> &Ledger {
@@ -414,10 +483,15 @@ impl Closed {
         a[CLAIMS_AT] = a.len() as u64 / 2;
         let at = a.len();
         a.extend(&self.tape);
-        // Digests are pairs of cells from an even one: the tape is whole lanes, of four words each.
+        // Digests are pairs of cells from an even one: the tape is whole lanes, of four words each. The cells come after them.
         let far = a.len() as u64 / 2;
+        let cells = far + 2 * self.far.len() as u64;
         self.refs.iter().for_each(|i| a[at + i] = far + 2 * a[at + i]);
+        self.to_cells.iter().for_each(|i| a[at + i] += cells);
         a.extend(self.far.as_flattened());
+        let mut kept = self.cells.clone();
+        self.from_cells.iter().for_each(|(i, w)| kept[*i][*w] = far + 2 * kept[*i][*w]);
+        a.extend(kept.as_flattened());
         a
     }
 

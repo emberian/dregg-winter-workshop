@@ -58,6 +58,9 @@ theorem everything_takes (π : Permutation) (N : Native M) (inst : Dg) : Takes H
     { leg := fun tx key com d0 a d1 before vk nonce slot says =>
         let ⟨p, hp⟩ := (closedBackend_keys (P := π) inst).leg tx key com d0 a d1 before vk nonce slot says
         ⟨.inr p, hp⟩
+      ran := fun tx key com d0 a d1 before vk nonce slot took =>
+        let ⟨p, hp⟩ := (closedBackend_keys (P := π) inst).ran tx key com d0 a d1 before vk nonce slot took
+        ⟨.inr p, hp⟩
       consent := fun vk key next n hu says =>
         let ⟨p, hp⟩ := (closedBackend_keys (P := π) inst).consent vk key next n hu says
         ⟨.inr p, hp⟩

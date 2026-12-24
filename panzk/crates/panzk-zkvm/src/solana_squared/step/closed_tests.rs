@@ -3,6 +3,7 @@ use super::super::{account, sig_ok};
 use super::*;
 use crate::solana_squared::evidence::message_accounts;
 use crate::solana_squared::step::l1::shape_is;
+use dsig_solana_wire::ledger_run::SIG_CHAINS;
 
 const NAMES: Opening = Opening { id: [0xA5; 50], chain: *b"the digest of a configuration of fifty bytes ....." };
 const ALICE: Root = [101, 1, 1, 1];
@@ -167,7 +168,7 @@ fn the_program_checks_token_accounts() {
         let (own, other) = (words_of(&accounts[0].data), words_of(&accounts[1].data));
         let amounts = [amount, 10_000, 1_000, 7, 5, 7, 0, 0];
         let tape = [&[PAID, 0, 0, 0][..], &ALICE, &src, &dst, &t.life, &amounts, &own[..4], &own[9..], &other[4..8], &other[9..], &[END, 0, 0, 0]].concat();
-        assert_eq!(Closed { batch: b, names: NAMES, tape, far: vec![], refs: vec![] }.run().is_ok(), what == "as it was", "{what}");
+        assert_eq!(Closed { batch: b, names: NAMES, tape, far: vec![], refs: vec![], cells: vec![], to_cells: vec![], from_cells: vec![] }.run().is_ok(), what == "as it was", "{what}");
     }
 }
 
@@ -193,7 +194,7 @@ fn a_message_is_for_one_instance() {
     order(&mut other, &t, 10_000).unwrap();
     assert!(Closed::new(other.clone(), NAMES, &[Order { message: t.message(), accounts: vec![] }]).is_err());
     let tape = [&[SENT, 0, 0, 0][..], &t.src, &t.dst, &t.life, &[5, 1_010_000, 0, 0, 0, 0, 0, 0], &[END, 0, 0, 0]].concat();
-    assert!(Closed { batch: other, names: NAMES, tape, far: vec![], refs: vec![] }.run().is_err());
+    assert!(Closed { batch: other, names: NAMES, tape, far: vec![], refs: vec![], cells: vec![], to_cells: vec![], from_cells: vec![] }.run().is_err());
 }
 
 /// A step whose writes are not what the message does is one of the step book, and has no run here.
@@ -210,7 +211,7 @@ fn a_transfer_that_makes_lamports_is_refused() {
         assert!(Closed::new(b.clone(), NAMES, &[Order { message: t.message(), accounts: vec![] }]).is_err() || (left, more, fee) == (994_900, 100, FEE));
         // Its maker's own checks skipped.
         let tape = [&[SENT, 0, 0, 0][..], &t.src, &t.dst, &t.life, &[t.lamports, 1_000_000, 0, 0, 0, 0, 0, 0], &[END, 0, 0, 0]].concat();
-        Closed { batch: b, names: NAMES, tape, far: vec![], refs: vec![] }.run().is_ok()
+        Closed { batch: b, names: NAMES, tape, far: vec![], refs: vec![], cells: vec![], to_cells: vec![], from_cells: vec![] }.run().is_ok()
     };
     assert!(theft(994_900, 100, FEE));
     // Bob takes all of it; the operator takes a larger fee.
@@ -422,6 +423,159 @@ fn a_member_does_not_sign_for_all() {
     for sib in [before, members_digest(2, &members), [15, 0, 0, 0], half] {
         assert!((0..1 << KEY_DEPTH).all(|n| !sig_ok(&key, n, &m, &under(sib))));
     }
+}
+
+const WALLET: Root = [505, 5, 5, 5];
+
+/// A wallet whose key is program `program` (a chain's verifier, or a tree's), with a guard key; and an account under a key of one that pays it and is paid by it.
+struct Wallet {
+    key: ProgramKey,
+    guard: Keys,
+    payer: Keys,
+    commits: fn([u64; 2], &Root) -> Root,
+}
+
+fn wallet(program: usize) -> (Wallet, Ledger) {
+    let (guard, payer) = (Keys::new([21; 32]), Keys::new([22; 32]));
+    let commits = [program::wallet_chain, program::wallet_tree][program];
+    let key = ProgramKey { program, asset: 0, tape: vec![] };
+    let genesis = vec![(WALLET, account(&key.vk().unwrap(), &commits([0, 0], &guard.vk()))), (ONE, account(&payer.vk(), &ZERO))];
+    (Wallet { key, guard, payer, commits }, Ledger::genesis(genesis, &[]).unwrap())
+}
+
+/// One transaction between the wallet and the other account, in which the wallet's lamports go from `was` to `is` by `moves`. `signs` is whether the guard key
+/// signs the step, with its one-time key `number`. What shows the wallet's leg is returned.
+fn wallet_step(w: &Wallet, b: &mut Batch, salt: u64, was: u64, is: u64, moves: i64, signs: Option<u64>) -> Shown {
+    let (salt, g) = ([salt, 0, 0, 0], w.guard.vk());
+    let tx = tx_of(&salt, &[], [WALLET, ONE].into_iter());
+    let (before, after) = ((w.commits)([was, 0], &g), (w.commits)([is, 0], &g));
+    let (mine, others) = (Moves::lamports(moves), Moves::lamports(-moves - 5));
+    let leg = b.leg_digest(&tx, &WALLET, &after, &mine).unwrap();
+    let nonce = b.ledger().get(&ONE).and_then(Account::as_vk).unwrap().nonce;
+    let other = w.payer.sign(nonce, &b.leg_digest(&tx, &ONE, &ZERO, &others).unwrap()).unwrap();
+    let legs = vec![
+        StepLeg { key: WALLET, commitment: after, moves: mine, auth: Auth::Claimed },
+        StepLeg { key: ONE, commitment: ZERO, moves: others, auth: Auth::Signed(other) },
+    ];
+    b.transaction(&Transaction { salt, legs, fee: 5, ..Transaction::default() }).unwrap();
+    let signatures = signs.map(|n| w.guard.sign(n, &program::wallet_step(&before, &after, &leg, &mine)).unwrap()).into_iter().collect();
+    Shown::Program { key: w.key.clone(), message: program::wallet_message(([was, 0], g), ([is, 0], g), signs.unwrap_or(0)), signatures }
+}
+
+/// The wallet is paid 500 lamports, which nobody signs for it, and pays 205 of them, which its guard key signs.
+fn wallet_batch(program: usize) -> (Batch, Vec<Shown>) {
+    let (w, from) = wallet(program);
+    let mut b = Batch::new(NAMES.instance(), &from);
+    b.deposit(ONE, 1_000).unwrap();
+    let paid = wallet_step(&w, &mut b, 80, 0, 500, 500, None);
+    let pays = wallet_step(&w, &mut b, 81, 500, 295, -205, Some(0));
+    (b, vec![paid, pays])
+}
+
+/// Legs under a key that is a program leave no claim: the program's lane ran it on each, and the run says what the step says otherwise. Both programs of the
+/// wallet do.
+#[test]
+fn a_closed_batch_runs_the_program_of_a_key() {
+    for program in 0..program::programs().len() {
+        let (b, shown) = wallet_batch(program);
+        assert!(matches!(b.claims(), [Claim::Leg { .. }, Claim::Leg { .. }]));
+        let step = b.run().unwrap().statement;
+        let c = Closed::of(b, NAMES, &shown).unwrap();
+        let exec = c.run().unwrap();
+        let s = &exec.statement;
+        assert_ne!(step.outs[1..5], [0; 4]);
+        assert_eq!(s.outs[1..5], [0; 4]);
+        assert_eq!((s.pre_root, s.settled_root, s.outs[0], &s.outs[5..]), (step.pre_root, step.settled_root, step.outs[0], &step.outs[5..]));
+        println!("program {program}: {:?}", SemTileCounts::of(&exec));
+    }
+}
+
+/// What a program's lane refuses. The maker of a batch has no leg to show that the program does not take; and a lane that is told of one, or told otherwise
+/// than the leg is, stops: the run is refused, by each of the two programs.
+#[test]
+fn a_closed_batch_runs_no_program_wrongly() {
+    let refused = |c: Closed| matches!(c.run(), Err(StepError::Refused));
+    for program in 0..program::programs().len() {
+        let (w, from) = wallet(program);
+        let fresh = || {
+            let mut b = Batch::new(NAMES.instance(), &from);
+            b.deposit(ONE, 1_000).unwrap();
+            let paid = wallet_step(&w, &mut b, 80, 0, 500, 500, None);
+            (b, paid)
+        };
+        let told = |s: &Shown| match s.clone() {
+            Shown::Program { key, message, signatures } => Shown::Told { key, message, signatures },
+            other => other,
+        };
+        // Lamports leave without the guard's signature: there is no such leg to show, and a lane that is told of it stops.
+        let (mut b, paid) = fresh();
+        let unsigned = wallet_step(&w, &mut b, 81, 500, 295, -205, None);
+        assert!(Closed::of(b.clone(), NAMES, &[paid.clone(), unsigned.clone()]).is_err());
+        assert!(refused(Closed::of(b, NAMES, &[paid, told(&unsigned)]).unwrap()), "program {program}: unsigned");
+        // The guard signs a step to a state with more than is left: the commitment after opens to it, and the asset's equation does not hold.
+        let (mut b, paid) = fresh();
+        let more = wallet_step(&w, &mut b, 81, 500, 300, -205, Some(0));
+        assert!(Closed::of(b.clone(), NAMES, &[paid.clone(), more.clone()]).is_err());
+        assert!(refused(Closed::of(b, NAMES, &[paid, told(&more)]).unwrap()), "program {program}: lamports made");
+        // The other program's key; and a balance before that is not the one committed to.
+        let (mut b, paid) = fresh();
+        let Shown::Program { key, mut message, signatures } = wallet_step(&w, &mut b, 81, 500, 295, -205, Some(0)) else { unreachable!() };
+        let other = ProgramKey { program: 1 - program, ..key.clone() };
+        assert!(Closed::of(b.clone(), NAMES, &[paid.clone(), Shown::Program { key: other, message: message.clone(), signatures: signatures.clone() }]).is_err());
+        message[0][0] = 600;
+        let wrong = Shown::Told { key: key.clone(), message: message.clone(), signatures: signatures.clone() };
+        assert!(refused(Closed::of(b.clone(), NAMES, &[paid.clone(), wrong]).unwrap()), "program {program}: another balance");
+        message[0][0] = 500;
+        // What the lane is told, it checks: the batch that runs does not when a hint or a word of a tape is another.
+        let c = Closed::of(b, NAMES, &[paid, Shown::Program { key, message, signatures }]).unwrap();
+        assert!(c.run().is_ok());
+        // The second leg's cells: six tapes, the signature and its salt, and the side of the guard's `or` that holds.
+        let second = c.cells.len() - 9;
+        let cell = |i: usize, w: usize, x: u64| {
+            let mut cells = c.cells.clone();
+            cells[i][w] = x;
+            refused(Closed { cells, ..c.clone() })
+        };
+        assert_eq!(c.cells[second + 8], [0, 0]);
+        assert!(cell(second + 8, 0, 1), "the side on which no lamports leave");
+        assert!(cell(second + 7, 0, c.cells[second + 7][0] ^ 1), "another salt");
+        assert!(cell(second + 1, 1, 2), "a statement of two words");
+        assert!(cell(second + 4, 1, 1), "a challenge");
+        assert!(cell(second + 5, 1, 5), "a message without its key after");
+        // Each word of the statement and of the message that the program reads.
+        let (m, word) = (c.far.len(), |i: usize, w: usize| {
+            let mut far = c.far.clone();
+            far[i][w] ^= 1;
+            refused(Closed { far, ..c.clone() })
+        });
+        let sig = SIG_CHAINS + KEY_DEPTH;
+        // The digests kept last: the statement (3), what comes in (2), what goes out (2), the message (8), the signature.
+        let tapes = m - sig - 15;
+        for i in tapes..tapes + 13 {
+            assert!(word(i, 0), "word {} of the tapes", i - tapes);
+        }
+        assert!(word(m - 1, 3), "a sibling of the one-time key");
+        assert!(word(m - sig, 0), "a value of the signature");
+    }
+}
+
+/// A batch with legs of a program is one proof. Its receiver holds the root before and what the batch took in: neither the message that the program took each
+/// leg on nor the guard's signature is in it, and no claim is left for anybody to show.
+#[test]
+fn a_closed_batch_of_a_program_is_one_proof() {
+    const E80: BinZkProfile = BinZkProfile::Everyday80;
+    let (_, from) = wallet(0);
+    let (b, shown) = wallet_batch(0);
+    let (inst, pre, deposits) = (NAMES.instance(), from.root(), b.deposits.clone());
+    let t = std::time::Instant::now();
+    let (z, after) = Closed::of(b, NAMES, &shown).unwrap().prove(E80, [9; 32]).unwrap();
+    println!("a closed batch of a program's legs: proved in {:?}, {} bytes", t.elapsed(), z.proof.byte_len());
+    let ok = |inst: &Root, pre: &Root, deposits: &[Crossing], z: &ClosedZk| z.verify(inst, pre, deposits, &[], E80).is_ok();
+    assert!(ok(&inst, &pre, &deposits, &z));
+    assert_eq!((z.post, z.acts), (after.root(), 3));
+    assert!(!ok(&[1; 4], &pre, &deposits, &z));
+    assert!(!ok(&inst, &after.root(), &deposits, &z));
+    assert!(!ok(&inst, &pre, &[], &z));
 }
 
 /// The wider room has a batch of orders and of what keys say, which the room of orders has not.

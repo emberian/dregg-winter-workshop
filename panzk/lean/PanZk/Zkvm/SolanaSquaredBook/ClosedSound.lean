@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.SolanaSquaredBook.ClosedKeys
+import PanZk.Zkvm.SolanaSquaredBook.ClosedProgramLane
 import PanZk.Zkvm.SolanaSquaredBook.ClosedPaid
 import PanZk.Zkvm.SolanaSquaredBook.ClosedSent
 import PanZk.Zkvm.SolanaSquaredBook.ClosedStep
@@ -8,8 +9,9 @@ import PanZk.Zkvm.SolanaSquaredBook.ClosedStep
 # What a proof of the closed step book settles
 
 * `closedStepBook_semantics`, `closedStepBook_sound`: an accepted run is a step of the step book, every claim of which was checked (`Shown`): an order
-  that runs, a leg or a change of key that the account's key says, or a key that its floor lists. Its public outputs are the step's with zero for the claims.
-* `shown_blocks`: a claim that was checked is of one of those four forms, by its blocks, and what it says holds.
+  that runs, a leg or a change of key that the account's key says, a leg that the program its key is takes, or a key that its floor lists. Its public outputs
+  are the step's with zero for the claims.
+* `shown_blocks`: a claim that was checked is of one of those forms, by its blocks, and what it says holds.
 * `closed_settles`: who compares the outputs with a deposit list and an exit list, and holds nothing else, has a batch of the kernel under any verifiers
   that take such orders and what keys say (`TakesOrders`, `TakesKeys`). There is no bundle, and no account of claims that L1 established
   (`l1_claims_chain_settles` needs either).
@@ -36,6 +38,9 @@ variable {H : Comp} {Q : Asked} {P : Permutation} {sponge : SpongeRel} {E : Type
 theorem closedStepBook_anchors_ok : checkBookAnchors closedStepBook 0 = true := by
   apply PanZk.Zkvm.SemBookLookFree.checkBookAnchors_of_noLook <;> decide +kernel
 
+/-- The tape of a program's key is short. -/
+theorem programs_small : ∀ pr ∈ programs, pr.keyWords < 2 ^ 32 := by decide
+
 set_option maxRecDepth 20000 in
 /-- Every region of the book meets its contract. -/
 theorem closedStepBook_regions (hs : IsComp H Q sponge) (hp : IsPerm P sponge) :
@@ -44,18 +49,22 @@ theorem closedStepBook_regions (hs : IsComp H Q sponge) (hp : IsPerm P sponge) :
   rcases List.mem_cons.1 m with rfl | m
   · exact close_region hp
   rcases List.mem_append.1 m with m | m
-  · exact step_regions hs src m
-  simp only [List.mem_cons, List.not_mem_nil, or_false] at m
-  rcases m with m | m | m | m | m | m | m | m | m <;> rw [m]
-  · exact open_region hs
-  · exact end_region
-  · exact sent_region hs hp
-  · exact paid_region hs hp
-  · exact consent_region hs
-  · exact floor_region hs
-  · exact legClaim_region hs
-  · exact agreed_region hs
-  · exact member_region hs
+  · rcases List.mem_append.1 m with m | m
+    · exact step_regions hs src m
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at m
+    rcases m with m | m | m | m | m | m | m | m | m <;> rw [m]
+    · exact open_region hs
+    · exact end_region
+    · exact sent_region hs hp
+    · exact paid_region hs hp
+    · exact consent_region hs
+    · exact floor_region hs
+    · exact legClaim_region hs
+    · exact agreed_region hs
+    · exact member_region hs
+  · obtain ⟨x, hx, rfl⟩ := List.mem_map.1 m
+    have at_ : programs[x.2]? = some x.1 := List.mem_zipIdx_iff_getElem?.1 hx
+    exact prog_region hs at_ (programs_small x.1 (List.mem_of_getElem? at_))
 
 /-- **An accepted run of the book's semantics** from region `0` with status `0` is a step whose claims were checked. -/
 theorem closedStepBook_semantics (hs : IsComp H Q sponge) (hp : IsPerm P sponge) (mem : Heap) (rec : SRec)
@@ -105,10 +114,14 @@ theorem closedStepBook_sound (hs : IsComp H Q sponge) (hp : IsPerm P sponge) (ob
 def TakesOrders (H : Comp) (Q : Asked) (P : Permutation) (be : Backend E) (inst : Dg) : Prop :=
   ∀ o : Order, o.Runs H → RunsHere P inst o.here → o.Hashed H Q P → ∃ p, be.ordered (stOf (o.tx H P) o.slot feeW (o.items H P)) p = true
 
-/-- The verifiers take what a key says (`Says`): of a leg; of a change of key, for the instance; and they take a key that a floor lists. -/
+/-- The verifiers take what a key says (`Says`): of a leg; of a change of key, for the instance; they take a leg that the program its key is takes (`Ran`); and
+they take a key that a floor lists. -/
 structure TakesKeys (H : Comp) (Q : Asked) (be : Backend E) (inst : Dg) : Prop where
   leg : ∀ (tx key com : Dg) (d0 a d1 : Word) (before vk : Dg) (nonce slot : Word),
     Says H Q vk nonce.toNat (chain H (legOf tx key com d0 a d1 before vk inst nonce slot)) →
+      ∃ p, be.leg (wide vk) (legSt tx key com d0 a d1 before nonce slot) p = true
+  ran : ∀ (tx key com : Dg) (d0 a d1 : Word) (before vk : Dg) (nonce slot : Word),
+    Ran H Q before com d0 a d1 vk (chain H (legOf tx key com d0 a d1 before vk inst nonce slot)) →
       ∃ p, be.leg (wide vk) (legSt tx key com d0 a d1 before nonce slot) p = true
   consent : ∀ (vk key next : Dg) (n : Word), ChainIn H Q Dg.zero (handoverOf key next n) →
     Says H Q vk n.toNat (chain H (sealOf (chain H (consentOf vk (chain H (handoverOf key next n)))) inst)) →
@@ -191,6 +204,9 @@ theorem Shown.held {inst y : Dg} {here : Word × Word × Word} (takes : TakesOrd
   | leg tx key com d0 a d1 before vk nonce slot hashed says =>
     obtain ⟨p, ok⟩ := keys.leg tx key com d0 a d1 before vk nonce slot says
     exact ⟨_, .leg tx key com d0 a d1 before vk nonce slot p ok, hashed, rfl⟩
+  | ran tx key com d0 a d1 before vk nonce slot hashed took =>
+    obtain ⟨p, ok⟩ := keys.ran tx key com d0 a d1 before vk nonce slot took
+    exact ⟨_, .leg tx key com d0 a d1 before vk nonce slot p ok, hashed, rfl⟩
   | consent vk key next n hu hashed sealed says =>
     obtain ⟨p, ok⟩ := keys.consent vk key next n hu says
     exact ⟨_, .consent vk key next n p hu ok, hashed, rfl⟩
@@ -198,12 +214,13 @@ theorem Shown.held {inst y : Dg} {here : Word × Word × Word} (takes : TakesOrd
     obtain ⟨p, ok⟩ := keys.floor root vk i sibs len listed
     exact ⟨_, .floor _ vk p ok, hashed, rfl⟩
 
-/-- **What was checked of a claim, by its blocks**: it is the evidence of an order that runs, or a leg or a change of key that the key says, or a key that
-the floor lists. -/
+/-- **What was checked of a claim, by its blocks**: it is the evidence of an order that runs, or a leg that the key says or that the program the key is takes, or
+a change of key that the key says, or a key that the floor lists. -/
 theorem shown_blocks (nb : ¬ Broken H Q) {inst : Dg} {here : Word × Word × Word} {l : List Dg} (hl : ChainIn H Q Dg.zero l)
     (h : Shown H Q P inst here (chain H l)) :
     (∃ o : Order, o.Runs H ∧ o.here = here ∧ l = evBlocks H (o.tx H P) o.slot feeW (o.items H P)) ∨
-    (∃ tx key com d0 a d1 before vk nonce slot, l = legOf tx key com d0 a d1 before vk inst nonce slot ∧ Says H Q vk nonce.toNat (chain H l)) ∨
+    (∃ tx key com d0 a d1 before vk nonce slot, l = legOf tx key com d0 a d1 before vk inst nonce slot ∧
+      (Says H Q vk nonce.toNat (chain H l) ∨ Ran H Q before com d0 a d1 vk (chain H l))) ∨
     (∃ vk key next n, l = consentOf vk (chain H (handoverOf key next n)) ∧ Says H Q vk n.toNat (chain H (sealOf (chain H l) inst))) ∨
     (∃ root vk i sibs, l = floorOf (chain H (listOf root)) vk ∧ sibs.length = listDepth ∧ Path H Q sibs i vk root) := by
   generalize e : chain H l = y at h
@@ -211,7 +228,10 @@ theorem shown_blocks (nb : ¬ Broken H Q) {inst : Dg} {here : Word × Word × Wo
   | order o runs names hashed => exact .inl ⟨o, runs, names, chain_eq nb hl hashed.claim e⟩
   | leg tx key com d0 a d1 before vk nonce slot hashed says =>
     have el := chain_eq nb hl hashed e
-    exact .inr (.inl ⟨tx, key, com, d0, a, d1, before, vk, nonce, slot, el, says⟩)
+    exact .inr (.inl ⟨tx, key, com, d0, a, d1, before, vk, nonce, slot, el, .inl (el ▸ says)⟩)
+  | ran tx key com d0 a d1 before vk nonce slot hashed took =>
+    have el := chain_eq nb hl hashed e
+    exact .inr (.inl ⟨tx, key, com, d0, a, d1, before, vk, nonce, slot, el, .inr (el ▸ took)⟩)
   | consent vk key next n hu hashed sealed says =>
     have el := chain_eq nb hl hashed e
     exact .inr (.inr (.inl ⟨vk, key, next, n, el, says⟩))
@@ -352,14 +372,15 @@ abbrev Seal := Option Order
 
 open Classical in
 /-- **The verifiers a closed proof stands for**: an order that ran, of a message for this instance that the queue carried; a leg that the account's key says, by
-its one-time signature or by those of as many of its keys as it asks; a change of key that the present key says, for this instance; and a floor that lists the
-key. No other evidence is good. -/
+its one-time signature or by those of as many of its keys as it asks, or that the program the key is takes; a change of key that the present key says, for this
+instance; and a floor that lists the key. No other evidence is good. -/
 noncomputable def closedBackend (H : Comp) (Q : Asked) (P : Permutation) (inst : Dg) : Backend Seal where
   builtin _ _ := false
   bytecode _ _ := false
   ordered st p := p.elim false fun o => decide (o.Runs H ∧ RunsHere P inst o.here ∧ o.Hashed H Q P ∧ st = stOf (o.tx H P) o.slot feeW (o.items H P))
   leg vk st _ := decide (∃ (tx key com : Dg) (d0 a d1 : Word) (before v : Dg) (nonce slot : Word), vk = wide v ∧
-    st = legSt tx key com d0 a d1 before nonce slot ∧ Says H Q v nonce.toNat (chain H (legOf tx key com d0 a d1 before v inst nonce slot)))
+    st = legSt tx key com d0 a d1 before nonce slot ∧ (Says H Q v nonce.toNat (chain H (legOf tx key com d0 a d1 before v inst nonce slot)) ∨
+      Ran H Q before com d0 a d1 v (chain H (legOf tx key com d0 a d1 before v inst nonce slot))))
   handover vk u key n next _ := decide (∃ (v k x : Dg) (m : Word), vk = wide v ∧ key = wide k ∧ next = wide x ∧ n = m.toNat ∧
     ChainIn H Q Dg.zero (handoverOf k x m) ∧ u = wide (chain H (handoverOf k x m)) ∧
     Says H Q v m.toNat (chain H (sealOf (chain H (consentOf v (chain H (handoverOf k x m)))) inst)))
@@ -371,7 +392,9 @@ theorem closedBackend_orders (inst : Dg) : TakesOrders H Q P (closedBackend H Q 
 
 theorem closedBackend_keys (inst : Dg) : TakesKeys H Q (closedBackend H Q P inst) inst where
   leg tx key com d0 a d1 before vk nonce slot says :=
-    ⟨none, by classical exact decide_eq_true ⟨tx, key, com, d0, a, d1, before, vk, nonce, slot, rfl, rfl, says⟩⟩
+    ⟨none, by classical exact decide_eq_true ⟨tx, key, com, d0, a, d1, before, vk, nonce, slot, rfl, rfl, .inl says⟩⟩
+  ran tx key com d0 a d1 before vk nonce slot took :=
+    ⟨none, by classical exact decide_eq_true ⟨tx, key, com, d0, a, d1, before, vk, nonce, slot, rfl, rfl, .inr took⟩⟩
   consent vk key next n hu says := ⟨none, by classical exact decide_eq_true ⟨vk, key, next, n, rfl, rfl, rfl, rfl, hu, rfl, says⟩⟩
   floor root vk i sibs len listed := ⟨none, by classical exact decide_eq_true ⟨root, vk, i, sibs, rfl, rfl, len, listed⟩⟩
 

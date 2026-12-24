@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import PanZk.Zkvm.SolanaSquaredBook.Closed
+import PanZk.Zkvm.SolanaSquaredBook.ClosedProgram
 
 /-!
 # Rules for the closed step book's fragments, and its regions' contracts

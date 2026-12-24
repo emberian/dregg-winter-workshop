@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.SolanaSquaredBook.Sound
+import PanZk.Zkvm.SolanaSquaredBook.ClosedProgramSpec
 
 /-!
 # The step book with its claims checked in the same run
@@ -19,8 +20,10 @@ digest of the data, for the mint, the owner and the state. The message names thi
 
 And what a key says (`Says`): a one-time signature, or as many of them as a key of several asks (`quorumKey`). So a leg under a key of several is checked here, the
 step's own region having checked those of a key of one; and the present key's consent to a change of key, which is signed with the instance, a claim of consent
-naming none (`sealOf`). A floor may be a list of the keys an account may have (`listOf`), and the next key is shown at its place in it. Any other claim has no
-region here and the run does not end; such a batch is settled with its claims, as before.
+naming none (`sealOf`). A floor may be a list of the keys an account may have (`listOf`), and the next key is shown at its place in it.
+
+And a leg under a key that is a program (`Ran`, `ClosedProgramSpec`): the lane of that program runs it on the leg's statement and on a message that stays with
+whoever made the leg (`ClosedProgram`). Any other claim has no region here and the run does not end; such a batch is settled with its claims, as before.
 -/
 
 namespace PanZk.Zkvm.SolanaSquared.Book
@@ -372,6 +375,11 @@ inductive Shown (H : Comp) (Q : Asked) (P : Permutation) (inst : Dg) (here : Wor
       (hashed : ChainIn H Q Dg.zero (legOf tx key com d0 a d1 before vk inst nonce slot))
       (says : Says H Q vk nonce.toNat (chain H (legOf tx key com d0 a d1 before vk inst nonce slot))) :
       Shown H Q P inst here (chain H (legOf tx key com d0 a d1 before vk inst nonce slot))
+  /-- A leg under a key that is a program, which takes it. -/
+  | ran (tx key com : Dg) (d0 a d1 : Word) (before vk : Dg) (nonce slot : Word)
+      (hashed : ChainIn H Q Dg.zero (legOf tx key com d0 a d1 before vk inst nonce slot))
+      (took : Ran H Q before com d0 a d1 vk (chain H (legOf tx key com d0 a d1 before vk inst nonce slot))) :
+      Shown H Q P inst here (chain H (legOf tx key com d0 a d1 before vk inst nonce slot))
   /-- The present key says that the account is to have the key `next`, for this instance. -/
   | consent (vk key next : Dg) (n : Word) (hu : ChainIn H Q Dg.zero (handoverOf key next n))
       (hashed : ChainIn H Q Dg.zero (consentOf vk (chain H (handoverOf key next n))))
@@ -405,6 +413,8 @@ def rFloor : Nat := 24
 def rLeg : Nat := 25
 def rAgreed : Nat := 26
 def rMember : Nat := 27
+/-- The lane of the first program; the others follow in their order. -/
+def rProg : Nat := 28
 
 /-- Call the region of the next claim, whose tag is the first word of cell `p`. The regions up to `19` check none. Carried are the chain so far and where it is to
 end, and how the instance is named: by three words in its messages, and by its digest. -/
@@ -977,17 +987,6 @@ def floorSrc : SemSrc := SemM.regionC rFloor "ssq_listed" 1 15 floorProg
 def legClaimSrc : SemSrc := SemM.regionC rLeg "ssq_leg_of_several" 1 15 legClaimProg
 def agreedSrc : SemSrc := SemM.regionC rAgreed "ssq_agreed" 1 15 agreedProg
 def memberSrc : SemSrc := SemM.regionC rMember "ssq_member" 1 29 memberProg
-
-/-- The step book's regions but its entry. -/
-def stepSrcs : List SemSrc := [climbSrc, sigSrc, haltSrc, tickSrc, depositSrc, beginSrc, writeSrc, legSrc, exitSrc, finishSrc, upgradeSrc,
-    creditSrc, refundSrc, createSrc, registerSrc, callSrc, bounceSrc, arriveSrc]
-
-/-- **The closed step book.** -/
-def closedStepBook : SemBook where
-  name := "solana_squared_closed_step_v1"
-  hashKind := .turboShake12
-  rootMode := .arenaHashPtr
-  srcs := closeSrc :: (stepSrcs ++ [openSrc, endSrc, sentSrc, paidSrc, consentSrc, floorSrc, legClaimSrc, agreedSrc, memberSrc])
 
 #assert_std_axioms permW_bwp
 
