@@ -25,7 +25,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use std::collections::HashSet;
 use std::time::Instant;
 
-use dsig_binfield::{BIN_DIGEST_BYTES, BIN_EXT_BYTES, BinExt, BinPcsProof, BinTarget, BinTranscript, BinZkProfile};
+use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTarget, BinTranscript, BinZkProfile};
 use dsig_field::keccak::{RATE, RC12, State, hash_leaf, keccak_p, permutations, round};
 use dsig_field::rng::XofRng;
 use dsig_keccak_gkr::{BatchCommitProof, GkrError, Variant, prove_committed_with, verify_committed_with};
@@ -873,33 +873,10 @@ pub struct QromJortsBatchProof {
     pub commit_proof: BatchCommitProof,
 }
 
-fn bin_pcs_wire_len(pcs: &BinPcsProof) -> usize {
-    const W: usize = 8;
-    W + pcs.lane_evals.len() * 64 * BIN_EXT_BYTES
-        + W + pcs.sumcheck.len() * 2 * BIN_EXT_BYTES
-        + W + pcs.fold_terms.len() * 2 * BIN_EXT_BYTES
-        + W + pcs.inner_roots.len() * BIN_DIGEST_BYTES
-        + W + pcs.final_coeffs.len() * BIN_EXT_BYTES
-        + W + pcs
-            .openings
-            .iter()
-            .map(|op| {
-                W + op.base_fibers.len() * 8
-                    + W + op.ext_fibers.len() * BIN_EXT_BYTES
-                    + W + op.siblings.len() * BIN_DIGEST_BYTES
-            })
-            .sum::<usize>()
-        + W
-        + W + pcs.canopies.iter().map(|c| W + c.len() * BIN_DIGEST_BYTES).sum::<usize>()
-}
-
 impl QromJortsBatchProof {
+    /// Bytes of the proof on the wire.
     pub fn byte_len(&self) -> usize {
-        let cp_len = BIN_DIGEST_BYTES
-            + 2 * 8
-            + self.commit_proof.gkr_size_bytes()
-            + bin_pcs_wire_len(&self.commit_proof.pcs);
-        20 + self.hints.len() * JortsHint::BYTES + self.wiring.byte_len() + cp_len
+        self.to_bytes().len()
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -1576,7 +1553,6 @@ mod tests {
         let sigs: Vec<JortsSignature> = entries.into_iter().map(|e| e.2).collect();
         let proof = QromBatchSigAggregator::prove_jorts_qrom128(&stmt, &sigs).unwrap();
         let wire = proof.to_bytes();
-        assert_eq!(proof.byte_len(), wire.len(), "arithmetic QromJortsBatchProof::byte_len must match wire length");
         let decoded = QromJortsBatchProof::from_bytes(&wire).expect("roundtrip wire decode");
         assert_eq!(decoded, proof);
         QromBatchSigAggregator::verify_jorts_qrom128(&stmt, &decoded).unwrap();
